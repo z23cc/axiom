@@ -1,4 +1,5 @@
 mod audit_diff;
+mod docs;
 pub(crate) mod holes;
 mod nav;
 mod proof;
@@ -720,9 +721,12 @@ fn tool_text(text: &str, failed: bool) -> String {
     )
 }
 
-fn call_tool(state: &mut McpState, params: &json::Value) -> String {
+fn call_tool(state: &mut McpState, docs: &mut docs::Cache, params: &json::Value) -> String {
     let name = params.get("name").and_then(json::Value::as_str);
     let args = params.get("arguments").unwrap_or(&json::Value::Null);
+    if let Some(action) = name.and_then(|n| n.strip_prefix(docs::PREFIX)) {
+        return tool_result(docs.query(action, args));
+    }
     if name == Some("axiom_check") {
         return match tools::check(state, args) {
             Ok(report) => tool_text(&report, false),
@@ -747,16 +751,19 @@ pub fn run_mcp_worker(allow_tests: bool) -> io::Result<()> {
         sessions: hub.connect(),
         ..Default::default()
     };
+    let mut docs = docs::Cache::default();
     worker::serve(|params| {
         let params = json::parse(params).unwrap_or(json::Value::Null);
-        call_tool(&mut state, &params)
+        call_tool(&mut state, &mut docs, &params)
     })
 }
 
 /// Process one JSON-RPC 2.0 MCP line against `state` and return an optional JSON response line.
 pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
     rpc::answer(line.as_bytes(), |call| {
-        answer_mcp(call, &TOOLS, |params| call_tool(state, params))
+        answer_mcp(call, &TOOLS, |params| {
+            call_tool(state, &mut docs::Cache::default(), params)
+        })
     })
 }
 
@@ -786,8 +793,13 @@ fn answer_mcp(
                 schema.ok_or_else(|| (rpc::INVALID_PARAMS, format!("unknown tool '{name}'")))?;
             let none = json::Value::Object(BTreeMap::new());
             let args = call.params.get("arguments").unwrap_or(&none);
-            rpc::check_arguments(schema, args)
-                .map_err(|e| (rpc::INVALID_PARAMS, format!("{name}: {e}")))?;
+            // Documentation defaults to the embedded library without a source location.
+            if name.starts_with(docs::PREFIX) {
+                rpc::check_fields(schema, args)
+            } else {
+                rpc::check_arguments(schema, args)
+            }
+            .map_err(|e| (rpc::INVALID_PARAMS, format!("{name}: {e}")))?;
             Ok(run(call.params))
         }
         method => Err((rpc::METHOD_NOT_FOUND, format!("unknown method '{method}'"))),
@@ -799,10 +811,11 @@ static TOOLS: LazyLock<(String, json::Value)> = LazyLock::new(|| catalog(false))
 
 fn catalog(allow_tests: bool) -> (String, json::Value) {
     let mut list: serde_json::Value = serde_json::from_str(&tool_list()).expect("valid MCP tools");
-    list["tools"]
-        .as_array_mut()
-        .unwrap()
-        .extend(sessions::tools(allow_tests));
+    list["tools"].as_array_mut().unwrap().extend(
+        sessions::tools(allow_tests)
+            .into_iter()
+            .chain(docs::tools()),
+    );
     let list = list.to_string();
     let parsed = json::parse(&list).expect("the list of tools is JSON");
     (list, parsed)

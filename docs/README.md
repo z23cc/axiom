@@ -56,6 +56,7 @@ examples with the installed compiler.
 examples, or export the [versioned documentation index](doc-ir.md).
 Run the [documentation benchmark](../bench/doc/README.md) to measure
 search accuracy, response size and consistency across API views.
+Use the same queries through [MCP, Python and the language server](doc-integrations.md).
 
 Start with [editor and MCP tools](ai-tools.md). Use [semantic sessions](semantic-sessions.md)
 to check a draft and inspect affected callers before publishing it.

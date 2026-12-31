@@ -1,11 +1,13 @@
 //! LSP diagnostics, CodeLens, hover, code actions, formatting, inlay hints, and workspace symbols.
 
-use super::navigation::collect_workspace_docs;
+use super::names::{name_at, owner, uses, Meaning};
+use super::navigation::{collect_workspace_docs, doc_reference, in_doc_comment};
 use super::position::LineIndex;
 use super::LspState;
 use crate::acp;
 use crate::ast::{Block, FnDef, Item, Module, Span, Stmt};
 use crate::autofix::auto_fix_source;
+use crate::doc::Symbol;
 use crate::fmt;
 use crate::frontend::workspace::{import_span, LoadError, LoadedWorkspace};
 use crate::json::esc;
@@ -219,20 +221,95 @@ fn guidance(f: &FnDef, report: &crate::check::CheckResult) -> Vec<(String, &'sta
     tips
 }
 
+fn hover_symbol(ws: &LoadedWorkspace, offset: usize) -> Option<Symbol> {
+    let (_, src, entry) = ws.entry();
+    let name = name_at(src, offset)?;
+    let here = uses(src, name, Some((ws, &ws.entry_module)))
+        .ok()?
+        .into_iter()
+        .find(|u| u.start <= offset && offset <= u.end)?;
+    let mut declaration = None;
+    let module = if here.meaning == Some(Meaning::Other("a method")) {
+        // The name walker also marks calls as methods. Only a declaration has
+        // an unambiguous identity without resolving the receiver's type.
+        let index = LineIndex::new(src);
+        let matches = |span: Span| index.name(span, name) == Some((here.start, here.end));
+        declaration = Some(entry.items.iter().find_map(|item| {
+            match item {
+                Item::Impl(i) => i
+                    .methods
+                    .iter()
+                    .find(|m| m.name == name && matches(m.span))
+                    .map(|m| m.span),
+                Item::Trait(t) => t
+                    .methods
+                    .iter()
+                    .find(|m| m.name == name && matches(m.span))
+                    .map(|m| m.span),
+                _ => None,
+            }
+        })?);
+        ws.entry_module.as_str()
+    } else {
+        owner(&ws.names(), &ws.entry_module, name, &here.meaning)?
+    };
+    let mut symbols = crate::doc::collect::workspace(ws, Some(module), module != ws.entry_module)
+        .ok()?
+        .into_iter()
+        .filter(|s| {
+            s.name == name
+                && match declaration {
+                    Some(span) => {
+                        s.kind == "method"
+                            && s.source.line == span.line
+                            && s.source.column == span.col
+                    }
+                    None => s.parent.is_none() && s.kind != "impl",
+                }
+        });
+    let symbol = symbols.next()?;
+    symbols.next().is_none().then_some(symbol)
+}
+
 pub(super) fn build_hover_markdown(
     state: &LspState,
     uri: &str,
     target_line_1based: usize,
+    offset: usize,
 ) -> Option<String> {
     let ws = state.load(uri)?.ok()?;
     let m = &ws.entry().2;
-    // First check if hovering directly on a Z3 Refinement Type declaration!
+    let comment = in_doc_comment(&ws.entry().1, offset);
+    let symbol = if comment {
+        Some(doc_reference(&ws, &ws.entry().1, offset)?)
+    } else {
+        hover_symbol(&ws, offset)
+    };
+    let mut markdown = String::new();
+    if let Some(s) = &symbol {
+        markdown = format!("**`{}`**\n\n```axiom\n{}\n```", s.path, s.signature);
+        if !s.docs.is_empty() {
+            markdown.push_str("\n\n");
+            markdown.push_str(&s.docs);
+        }
+        // Analysis below is keyed by the entry module's unqualified names.
+        if comment || s.module != ws.entry_module || !matches!(s.kind.as_str(), "fn" | "type") {
+            return Some(markdown);
+        }
+    }
     for item in &m.items {
         if let Item::TypeAlias(td) = item {
-            if td.span.line == target_line_1based {
+            if symbol
+                .as_ref()
+                .map_or(td.span.line == target_line_1based, |s| {
+                    s.kind == "type" && s.name == td.name
+                })
+            {
+                if symbol.is_none() {
+                    markdown = format!("```axiom\n{}\n```", fmt::format_item(item));
+                }
                 return Some(format!(
-                    "```axiom\n{}\n```\n\n**Z3 Refinement Type**: `{}` refines `{}` with compile-time invariant `{}`",
-                    fmt::format_item(item),
+                    "{markdown}\n\n**Z3 Refinement Type**: `{}` refines `{}` with compile-time invariant `{}`",
                     td.name,
                     td.base_ty.display(),
                     fmt::format_expr(&td.predicate)
@@ -240,10 +317,18 @@ pub(super) fn build_hover_markdown(
             }
         }
     }
+    let f = if let Some(s) = &symbol {
+        m.items.iter().find_map(|item| match item {
+            Item::Fn(f) if f.name == s.name => Some(f),
+            _ => None,
+        })?
+    } else {
+        let f = function_at(m, target_line_1based)?;
+        markdown = format!("```axiom\n{}\n```", fmt::format_fn_signature(f));
+        f
+    };
     let rep = acp::analyze_module(&ws.merged);
     let perf = explain_module_perf(&ws.merged);
-    let f = function_at(m, target_line_1based)?;
-    let sig = fmt::format_fn_signature(f);
     let hash = rep
         .csg
         .nodes
@@ -289,8 +374,8 @@ pub(super) fn build_hover_markdown(
         extra.push_str(&format!("\n\n`{command}` — {reason}"));
     }
     Some(format!(
-        "```axiom\n{}\n```\n\n**CSG Hash**: `{}#{}`  \n**Z3 Verification**: {}{}",
-        sig, f.name, hash, z3, extra
+        "{markdown}\n\n**CSG Hash**: `{}#{}`  \n**Z3 Verification**: {}{}",
+        f.name, hash, z3, extra
     ))
 }
 

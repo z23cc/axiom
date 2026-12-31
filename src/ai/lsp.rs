@@ -68,21 +68,31 @@ impl LspState {
     }
 
     fn sources(&self) -> Sources {
+        self.sources_except(None)
+    }
+
+    fn sources_except(&self, entry: Option<&str>) -> Sources {
         let mut sources = if self.only_docs {
             Sources::default()
         } else {
             Sources::disk()
         };
         for (uri, text) in &self.docs {
-            sources.insert(&self.path_of(uri), text.clone());
+            if Some(uri.as_str()) != entry {
+                sources.insert(&self.path_of(uri), text.clone());
+            }
         }
         sources
     }
 
     /// The program that starts at the open document `uri`, with everything it imports.
     fn load(&self, uri: &str) -> Option<Result<LoadedWorkspace, LoadError>> {
-        self.docs.get(uri)?;
-        Some(self.sources().load(&self.path_of(uri)))
+        let text = self.docs.get(uri)?;
+        let path = self.path_of(uri);
+        // Distinct open URIs can canonicalize to this path. Offsets belong to this snapshot.
+        let mut sources = self.sources_except(Some(uri));
+        sources.insert(&path, text.clone());
+        Some(sources.load(&path))
     }
 
     /// The message with the diagnostics of `uri`, and whether the client has not seen them yet.
@@ -286,12 +296,14 @@ fn request(state: &mut LspState, method: &str, params: &Value) -> rpc::Answer {
     };
     let offset = LineIndex::new(text).offset(line, character);
     match method {
-        "textDocument/hover" => or_null(build_hover_markdown(state, uri, line + 1).map(|md| {
-            format!(
-                "{{\"contents\":{{\"kind\":\"markdown\",\"value\":{}}}}}",
-                esc(&md)
-            )
-        })),
+        "textDocument/hover" => or_null(build_hover_markdown(state, uri, line + 1, offset).map(
+            |md| {
+                format!(
+                    "{{\"contents\":{{\"kind\":\"markdown\",\"value\":{}}}}}",
+                    esc(&md)
+                )
+            },
+        )),
         "textDocument/definition" => or_null(build_definition(state, uri, text, offset)),
         "textDocument/references" => {
             let declaration = at(params, &["context", "includeDeclaration"]);

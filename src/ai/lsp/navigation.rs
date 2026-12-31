@@ -317,6 +317,92 @@ fn use_at(
     Some((all, meaning))
 }
 
+pub(super) fn in_doc_comment(src: &str, offset: usize) -> bool {
+    src[..offset]
+        .rsplit('\n')
+        .next()
+        .is_some_and(|line| line.trim_start().starts_with("///"))
+}
+
+// Expand from any component of module::Type.method, excluding sentence punctuation.
+fn doc_key(src: &str, offset: usize) -> Option<&str> {
+    let ident = name_at(src, offset)?;
+    let mut start = ident.as_ptr() as usize - src.as_ptr() as usize;
+    let mut end = start + ident.len();
+    while let Some(left) = src[..start]
+        .strip_suffix("::")
+        .or_else(|| src[..start].strip_suffix('.'))
+    {
+        let Some(name) = name_at(left, left.len()) else {
+            break;
+        };
+        start = left.len() - name.len();
+    }
+    while let Some(right) = src[end..]
+        .strip_prefix("::")
+        .or_else(|| src[end..].strip_prefix('.'))
+    {
+        let Some(name) = name_at(right, 0) else { break };
+        end = src.len() - right.len() + name.len();
+    }
+    Some(&src[start..end])
+}
+
+pub(super) fn doc_reference(
+    ws: &LoadedWorkspace,
+    src: &str,
+    offset: usize,
+) -> Option<crate::doc::Symbol> {
+    let key = doc_key(src, offset)?;
+    let qualified;
+    let key = if let Some((prefix, name)) = key.rsplit_once("::") {
+        let module = ws
+            .aliases
+            .get(&(ws.entry_module.clone(), prefix.to_owned()))
+            .map_or(prefix, String::as_str);
+        qualified = format!("{module}::{name}");
+        &qualified
+    } else {
+        key
+    };
+    let index = crate::doc::Index::project(ws, false).ok()?;
+    crate::doc::search::resolve(&index.symbols, key)
+        .ok()
+        .cloned()
+}
+
+fn doc_definition(
+    state: &LspState,
+    uri: &str,
+    ws: &LoadedWorkspace,
+    src: &str,
+    offset: usize,
+) -> Option<String> {
+    let symbol = doc_reference(ws, src, offset)?;
+    let (path, text, _) = ws.files.get(&symbol.module)?;
+    let uri = if symbol.module == ws.entry_module {
+        uri.to_owned()
+    } else {
+        state.uri_of(path)
+    };
+
+    // DocIR columns count characters. LineIndex takes byte offsets and emits UTF-16.
+    let line = symbol.source.line;
+    let col = symbol.source.column;
+    let row = text.lines().nth(line - 1)?;
+    let start = row.as_ptr() as usize - text.as_ptr() as usize + row.char_indices().nth(col - 1)?.0;
+    let span = Span {
+        line,
+        col,
+        start,
+        end: start,
+    };
+    Some(location(
+        &uri,
+        &LineIndex::new(text).name_range(span, &symbol.name),
+    ))
+}
+
 pub(crate) fn build_definition(
     state: &LspState,
     uri: &str,
@@ -324,8 +410,26 @@ pub(crate) fn build_definition(
     offset: usize,
 ) -> Option<String> {
     let (ident, qualifier) = ident_at(src, offset)?;
-    // 1. Local variable / parameter inside the enclosing function
     let ws = state.load(uri).and_then(Result::ok);
+    if in_doc_comment(src, offset) {
+        if let Some(ws) = &ws {
+            return doc_definition(state, uri, ws, src, offset);
+        }
+        // An unrelated missing import must not hide declarations in the open file.
+        let m = parse_module(src).ok()?;
+        let key = doc_key(src, offset)?;
+        let local = match key.rsplit_once("::") {
+            Some((module, name)) if module == m.name => name,
+            Some(_) => return None,
+            None => key,
+        };
+        let (owner, name) = local
+            .split_once('.')
+            .map_or((None, local), |(owner, name)| (Some(owner), name));
+        return find_top_level_def_in_module(uri, src, &m, name, owner);
+    }
+
+    // 1. Local variable / parameter inside the enclosing function
     let meaning = use_at(src, ident, offset, ws.as_ref()).map(|(_, meaning)| meaning);
     if meaning == Some(Meaning::Keyword) {
         return None;

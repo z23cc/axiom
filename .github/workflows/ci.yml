@@ -59,6 +59,7 @@ jobs:
         run: |
           python3 -B -m unittest discover -s bench/ai
           python3 -B -m unittest discover -s bench/stdlib
+          python3 -B tests/doc_sdk.py
           python3 -B -m unittest discover -s bench/doc
           python3 -B bench/doc/run.py offline --axiom target/debug/axiom
       - name: Exercise native hosts and the Component Model

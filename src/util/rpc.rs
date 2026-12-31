@@ -153,7 +153,7 @@ impl fmt::Display for Value {
 }
 
 /// Whether `args` are what the JSON schema `schema` of a tool wants.
-pub fn check_arguments(schema: &Value, args: &Value) -> Result<(), String> {
+pub(crate) fn check_fields(schema: &Value, args: &Value) -> Result<(), String> {
     let Value::Object(given) = args else {
         return Err("the arguments are not an object".into());
     };
@@ -172,12 +172,23 @@ pub fn check_arguments(schema: &Value, args: &Value) -> Result<(), String> {
     if let Some(key) = missing {
         return Err(format!("the argument '{key}' is missing"));
     }
+    Ok(())
+}
+
+/// Source-based tools also need at least one of their advertised input locations.
+pub fn check_arguments(schema: &Value, args: &Value) -> Result<(), String> {
+    check_fields(schema, args)?;
     let places = ["source", "file", "root", "entry"];
     let places: Vec<&str> = places
         .into_iter()
-        .filter(|p| known.contains_key(*p))
+        .filter(|p| {
+            schema
+                .get("properties")
+                .and_then(|props| props.get(p))
+                .is_some()
+        })
         .collect();
-    if !places.is_empty() && !places.iter().any(|p| given.contains_key(*p)) {
+    if !places.is_empty() && !places.iter().any(|p| args.get(p).is_some()) {
         return Err(format!("one of '{}' is needed", places.join("', '")));
     }
     Ok(())
