@@ -39,7 +39,10 @@
     "source": "pure module checked_multiplication\n\nfn triple(x: u64) -> u64\n    requires { x <= 100 }\n    ensures |r| { r < 300 }\n{\n    x * 3\n}\n",
     "valid": false,
     "note": "At x = 100, the product is 300, violating r < 300.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "unique_witness": {
+      "x": "100"
+    }
   },
   {
     "name": "wrapping_ops_valid",

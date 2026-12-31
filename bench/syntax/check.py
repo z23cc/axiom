@@ -48,7 +48,14 @@ def check(binary, path, case, row):
     if "reject" in case:
         require(
             proc.returncode == (1 if case["reject"] == "PARSE_ERROR" else 2)
-            and case["reject"] in errors,
+            and info["status"]
+            == ("FRONTEND_ERROR" if case["reject"] == "PARSE_ERROR" else "TIER0_ERROR")
+            and any(
+                d["severity"] == "ERROR"
+                and d["code"] == case["reject"]
+                and [d["line"], d["col"]] == case["location"]
+                for d in info["tier0_diagnostics"]
+            ),
             info,
         )
         row["frontend"] = case["reject"]
@@ -66,6 +73,11 @@ def check(binary, path, case, row):
         proof = proofs[0]
         actual = proof["status"]
         row["proof"] = actual
+        require(
+            (proc.returncode, info["status"])
+            == ((0, "OK") if actual == "PROVEN" else (2, actual)),
+            info,
+        )
         decisive = "PROVEN" if case["valid"] else "PROOF_FAILED"
         require(actual == decisive or actual == case["status"] == "FALLBACK_SIM", proof)
         if actual == "PROVEN":
@@ -81,21 +93,49 @@ def check(binary, path, case, row):
                 and proof["counterexample"]["fault"] == "postcondition_violated",
                 proof,
             )
+        if "unique_witness" in case:
+            require(
+                proof["counterexample"]["minimal_counterexample"]
+                == case["unique_witness"],
+                proof,
+            )
         return
     if case["expected"] is None:
-        require(info["status"] == "HAS_HOLES", info)
+        require(
+            proc.returncode == 0
+            and info["status"] == "HAS_HOLES"
+            and [(h["id"], h["expected_type"]) for h in info["typed_holes"]]
+            == [("missing", "u64")],
+            info,
+        )
         return
+    require(proc.returncode == 0 and info["status"] == "OK", info)
+    if "tests" in case:
+        test = invoke("test")
+        require(
+            test.returncode == 0
+            and f"test result: {case['tests']} passed; 0 failed" in test.stdout,
+            test.stdout,
+        )
+        row["tests"] = case["tests"]
     for engine, flags in [("interpreter", []), ("jit", ["--jit"])]:
         proc = invoke("run", *flags)
         output = proc.stdout + proc.stderr
         gap = GAPS.get(case["name"])
-        if flags and proc.returncode == 1 and gap and gap in output:
+        if (
+            flags
+            and proc.returncode == 1
+            and gap
+            and not proc.stdout
+            and proc.stderr.startswith("JIT error:")
+            and gap in proc.stderr
+        ):
             row[engine] = "unsupported"
             continue
+        prefix = "⚡ [Axiom Native Zero-Disk JIT " if flags else "[Deterministic World "
+        answer = re.fullmatch(re.escape(prefix) + r"[^\n]*\] => (\d+)\s*", proc.stdout)
         require(
-            proc.returncode == 0
-            and re.search(r"=> (\d+)\s*$", output)
-            and int(output.split("=>")[-1]) == case["expected"],
+            proc.returncode == 0 and answer and int(answer[1]) == case["expected"],
             output[-500:],
         )
         row[engine] = "matched"

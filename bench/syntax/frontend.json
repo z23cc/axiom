@@ -22,7 +22,11 @@
     "source": "pure module struct_field_type_error\nstruct Cell { value: u64 }\nfn main() -> u64 {\n    let c = new Cell { value: false };\n    c.value\n}\n",
     "expected": null,
     "note": "A Boolean initializer cannot populate a u64 field.",
-    "reject": "TYPE_MISMATCH"
+    "reject": "TYPE_MISMATCH",
+    "location": [
+      4,
+      31
+    ]
   },
   {
     "name": "typed_row_write",
@@ -47,7 +51,11 @@
     "source": "module wrong_table_key\n\ntable East { qty: u64 }\ntable West { qty: u64 }\n\nfn main() -> u64 uses { East, West } {\n    let e = East.insert(3);\n    let w = West.insert(4);\n    West[e].qty = 9;\n    West[w].qty\n}\n",
     "expected": null,
     "note": "A key for East cannot select a row of West even with identical schemas.",
-    "reject": "KEY_TYPE_MISMATCH"
+    "reject": "KEY_TYPE_MISMATCH",
+    "location": [
+      9,
+      10
+    ]
   },
   {
     "name": "typestate_payload_transfer",
@@ -72,7 +80,11 @@
     "source": "pure module bad_release\ntypestate Lock { Open { id: u64 }, Closed { id: u64 } }\nfn release(take lock: Lock<Closed>) -> Lock<Open> {\n    new Lock.Open { id: lock.id }\n}\nfn main() -> u64 {\n    let open = new Lock.Open { id: 5 };\n    let result = release(take open);\n    result.id\n}\n",
     "expected": null,
     "note": "The transition requires Closed. An Open value with the same payload layout must be rejected.",
-    "reject": "TYPE_MISMATCH"
+    "reject": "TYPE_MISMATCH",
+    "location": [
+      8,
+      26
+    ]
   },
   {
     "name": "effect_handle_pair",
@@ -97,7 +109,11 @@
     "source": "module handler_result_type_error\neffect Measure { fn width(n: u64) -> u64; }\nfn main() -> u64 {\n    handle Measure.width(4) with Measure { width(x) => x == 4, }\n}\n",
     "expected": null,
     "note": "The handler returns bool where the operation requires u64.",
-    "reject": "TYPE_MISMATCH"
+    "reject": "TYPE_MISMATCH",
+    "location": [
+      4,
+      44
+    ]
   },
   {
     "name": "extern_byte_status",
@@ -122,32 +138,43 @@
     "source": "module extern_missing_terminator\n\nextern fn byte_status(code: i32) -> u8\n\nfn main() -> u64 { 255 }\n",
     "expected": null,
     "note": "Missing required semicolon before main.",
-    "reject": "PARSE_ERROR"
+    "reject": "PARSE_ERROR",
+    "location": [
+      5,
+      1
+    ]
   },
   {
     "name": "quoted_test_equality",
     "source": "module quoted_test_equality\nfn main() -> u64 { 6 * 7 }\ntest \"product is exact\" { assert_eq(main(), 42); }\n",
     "expected": 42,
-    "note": "Quoted test name and integer equality."
+    "note": "Quoted test name and integer equality.",
+    "tests": 1
   },
   {
     "name": "named_test_predicate",
     "source": "module named_test_predicate\nfn main() -> u64 { 17 }\ntest in_range { let n = main(); assert(n > 10 && n < 20); }\n",
     "expected": 17,
-    "note": "Identifier test name and boolean assertion on a local."
+    "note": "Identifier test name and boolean assertion on a local.",
+    "tests": 1
   },
   {
     "name": "test_option_match",
     "source": "module test_option_match\nfn value(x: Option<u64>) -> u64 { match x { Some(n) => n, None => 0 } }\nfn main() -> u64 { value(Some(9)) }\ntest \"both variants\" { assert_eq(main(), 9); assert_eq(value(None), 0); }\n",
     "expected": 9,
-    "note": "Test both branches of an Option match."
+    "note": "Test both branches of an Option match.",
+    "tests": 1
   },
   {
     "name": "test_numeric_predicate",
     "source": "module test_numeric_predicate\nfn main() -> u64 { 1 }\ntest bad_predicate { assert(main()); }\n",
     "expected": null,
     "note": "A u64 cannot serve as a boolean assertion.",
-    "reject": "TYPE_MISMATCH"
+    "reject": "TYPE_MISMATCH",
+    "location": [
+      3,
+      29
+    ]
   },
   {
     "name": "bounded_local",
@@ -172,7 +199,11 @@
     "source": "pure module sample\ntype Digit = u64 where self < 10\nfn main() -> u64 { 3 }\n",
     "expected": null,
     "note": "A newline cannot replace the required alias semicolon.",
-    "reject": "PARSE_ERROR"
+    "reject": "PARSE_ERROR",
+    "location": [
+      3,
+      1
+    ]
   },
   {
     "name": "trait_method",
@@ -197,7 +228,11 @@
     "source": "pure module bad\ntrait Read { fn read(self) -> u64; }\nstruct Meter { value: u64 }\nimpl Read for Meter { fn read(self) -> bool { true } }\nfn main() -> u64 { 0 }\n",
     "expected": null,
     "note": "Implementation returns bool where the trait requires u64.",
-    "reject": "TRAIT_SIGNATURE_MISMATCH"
+    "reject": "TRAIT_SIGNATURE_MISMATCH",
+    "location": [
+      4,
+      23
+    ]
   },
   {
     "name": "signed_minimum",
@@ -222,7 +257,11 @@
     "source": "pure module sample\nfn main() -> u64 {\n    return -1;\n}\n",
     "expected": null,
     "note": "A negative literal cannot be returned as u64.",
-    "reject": "RETURN_TYPE_MISMATCH"
+    "reject": "RETURN_TYPE_MISMATCH",
+    "location": [
+      3,
+      5
+    ]
   },
   {
     "name": "f64_exact_add",
@@ -247,7 +286,11 @@
     "source": "pure module sample\nfn main() -> u64 { 1.5 }\n",
     "expected": null,
     "note": "A fractional f64 value cannot satisfy a u64 return type.",
-    "reject": "RETURN_TYPE_MISMATCH"
+    "reject": "RETURN_TYPE_MISMATCH",
+    "location": [
+      2,
+      18
+    ]
   },
   {
     "name": "quoted_escapes",
@@ -272,7 +315,11 @@
     "source": "pure module sample\nfn main() -> u64 {\n    let s = f\"bad }\";\n    Str.len(s)\n}\n",
     "expected": null,
     "note": "A single closing brace is invalid in a format string.",
-    "reject": "PARSE_ERROR"
+    "reject": "PARSE_ERROR",
+    "location": [
+      3,
+      19
+    ]
   },
   {
     "name": "unit_value",
@@ -297,7 +344,11 @@
     "source": "pure module sample\nfn main() -> u64 { let p = (3, true); p.1 }\n",
     "expected": null,
     "note": "A boolean tuple field cannot satisfy a numeric return type.",
-    "reject": "RETURN_TYPE_MISMATCH"
+    "reject": "RETURN_TYPE_MISMATCH",
+    "location": [
+      2,
+      18
+    ]
   },
   {
     "name": "union_unit_variant",
@@ -322,7 +373,11 @@
     "source": "pure module union_ambiguous_none\nfn pick(x: Option<bool> | Option<u64>) -> u64 { match x { Option<u64>.Some as n => n.value, _ => 0 } }\nfn main() -> u64 { pick(None) }\n",
     "expected": null,
     "note": "None supplies no payload to distinguish the two Option types.",
-    "reject": "CANNOT_INFER_TYPE"
+    "reject": "CANNOT_INFER_TYPE",
+    "location": [
+      3,
+      25
+    ]
   },
   {
     "name": "secret_roundtrip",
@@ -347,7 +402,11 @@
     "source": "pure module secret_branch\nfn main() -> u64 { let s: Secret<owner, u64> = secret(12); if s == 11 { 5 } else { 8 } }\n",
     "expected": null,
     "note": "A secret predicate cannot control a branch without release.",
-    "reject": "COND_NOT_BOOL"
+    "reject": "COND_NOT_BOOL",
+    "location": [
+      2,
+      63
+    ]
   },
   {
     "name": "tainted_scalar",
@@ -372,7 +431,11 @@
     "source": "pure module sample\nfn plain(n: u64) -> u64 { n }\nfn main() -> u64 { plain(taint(9)) }\n",
     "expected": null,
     "note": "A plain parameter cannot receive a tainted integer.",
-    "reject": "INFO_FLOW_TAINTED_SINK"
+    "reject": "INFO_FLOW_TAINTED_SINK",
+    "location": [
+      3,
+      26
+    ]
   },
   {
     "name": "tier_local",
@@ -397,7 +460,11 @@
     "source": "module tier_direct\n@server\nfn score(x: u64) -> u64 { x +% 5 }\n@client\nfn main() -> u64 uses { Net } { score(37) }\n",
     "expected": null,
     "note": "Net alone cannot authorize a direct client-to-server call.",
-    "reject": "TIER_BOUNDARY_VIOLATION"
+    "reject": "TIER_BOUNDARY_VIOLATION",
+    "location": [
+      5,
+      33
+    ]
   },
   {
     "name": "read_after_mut",
@@ -422,7 +489,11 @@
     "source": "module take_from_read\nfn consume(take xs: Vec<u64>) -> u64 { xs.len() }\nfn bad(xs: Vec<u64>) -> u64 { consume(take xs) }\nfn main() -> u64 {\n    let mut xs = Vec.new();\n    xs.push(1);\n    bad(xs)\n}\n",
     "expected": null,
     "note": "A read-only parameter cannot transfer ownership.",
-    "reject": "MVS_MOVE_FROM_BORROW"
+    "reject": "MVS_MOVE_FROM_BORROW",
+    "location": [
+      3,
+      44
+    ]
   },
   {
     "name": "tuple_mutable_slot",
@@ -447,7 +518,11 @@
     "source": "module tuple_immutable_write\nfn main() -> u64 {\n    let (a, mut b) = (6, 9);\n    a = a + b;\n    a\n}\n",
     "expected": null,
     "note": "Mutability of the second slot cannot authorize writing the first.",
-    "reject": "MVS_IMMUTABLE_WRITE"
+    "reject": "MVS_IMMUTABLE_WRITE",
+    "location": [
+      4,
+      5
+    ]
   },
   {
     "name": "if_tail_value",
@@ -472,7 +547,11 @@
     "source": "module if_arm_type_mismatch\n\nfn main() -> u64 {\n    if true { 5 } else { false }\n}\n",
     "expected": null,
     "note": "The else arm has type bool where u64 is required.",
-    "reject": "TYPE_MISMATCH"
+    "reject": "TYPE_MISMATCH",
+    "location": [
+      4,
+      5
+    ]
   },
   {
     "name": "while_break_threshold",
@@ -497,7 +576,11 @@
     "source": "module while_non_boolean_guard\n\nfn main() -> u64 {\n    let mut i: u64 = 1;\n    while i {\n        break;\n    }\n    i\n}\n",
     "expected": null,
     "note": "The loop guard has type u64 instead of bool.",
-    "reject": "COND_NOT_BOOL"
+    "reject": "COND_NOT_BOOL",
+    "location": [
+      5,
+      11
+    ]
   },
   {
     "name": "exclusive_sum",
@@ -522,7 +605,11 @@
     "source": "module inclusive_singleton\nfn main() -> u64 {\n    let mut total = 0;\n    for i in 7..=7 { total +%= i; }\n    total\n}\n",
     "expected": null,
     "note": "Inclusive for syntax is rejected at DotDotEq.",
-    "reject": "PARSE_ERROR"
+    "reject": "PARSE_ERROR",
+    "location": [
+      4,
+      15
+    ]
   },
   {
     "name": "collection_digits",
@@ -547,7 +634,11 @@
     "source": "module collection_wrong_element\n\nfn main() -> u64 {\n    let weights = [0.5, 1.5];\n    let mut total: u64 = 0;\n    for w in weights { total = w; }\n    total\n}\n",
     "expected": null,
     "note": "An f64 loop element cannot be assigned to a u64 accumulator.",
-    "reject": "TYPE_MISMATCH"
+    "reject": "TYPE_MISMATCH",
+    "location": [
+      6,
+      30
+    ]
   },
   {
     "name": "parallel_shadow",
@@ -572,7 +663,11 @@
     "source": "module par_for_split_keyword\nfn main() -> u64 uses { Task } {\n    let mut s: u64 = 0;\n    par for i in 0..8 reduce(+: s) { s += i; }\n    s\n}\n",
     "expected": null,
     "note": "The parser requires par_for as one token and rejects par for.",
-    "reject": "PARSE_ERROR"
+    "reject": "PARSE_ERROR",
+    "location": [
+      4,
+      9
+    ]
   },
   {
     "name": "arena_scalar_out",
@@ -597,7 +692,11 @@
     "source": "module spawn_wrong_type\nfn main() -> u64 uses { Task } {\n    spawn { let n: u64 = false; }\n    Task.join_all();\n    0\n}\n",
     "expected": null,
     "note": "A boolean cannot initialize a u64 inside spawn.",
-    "reject": "TYPE_MISMATCH"
+    "reject": "TYPE_MISMATCH",
+    "location": [
+      3,
+      13
+    ]
   },
   {
     "name": "variant_payload",
@@ -622,7 +721,11 @@
     "source": "module variant_wrong_type\nenum Packet { Data { n: u64 }, Stop, Idle }\nfn main() -> u64 {\n    let p = new Packet.Data { n: 9 };\n    match p {\n        Packet.Data as d => d.n, _ => false,\n    }\n}\n",
     "expected": null,
     "note": "The wildcard returns bool where u64 is required.",
-    "reject": "TYPE_MISMATCH"
+    "reject": "TYPE_MISMATCH",
+    "location": [
+      6,
+      39
+    ]
   },
   {
     "name": "or_last_literal",
@@ -647,7 +750,11 @@
     "source": "module tuple_range_bool\nfn main() -> u64 {\n    match (true, 13) { (4..=8, let y) => y, _ => 0 }\n}\n",
     "expected": null,
     "note": "An integer range cannot match a boolean tuple field.",
-    "reject": "TYPE_MISMATCH"
+    "reject": "TYPE_MISMATCH",
+    "location": [
+      3,
+      24
+    ]
   },
   {
     "name": "closure_capture",
@@ -672,7 +779,11 @@
     "source": "module closure_wrong_result\nfn apply(f: fn(u64) -> u64) -> u64 { f(9) }\nfn main() -> u64 { apply(|x| x == 3) }\n",
     "expected": null,
     "note": "The closure returns bool where the callback requires u64.",
-    "reject": "TYPE_MISMATCH"
+    "reject": "TYPE_MISMATCH",
+    "location": [
+      3,
+      26
+    ]
   },
   {
     "name": "comptime_product",
@@ -697,7 +808,11 @@
     "source": "module comptime_wrong_return\n\nfn main() -> u64 { comptime(true) }\n",
     "expected": null,
     "note": "A compile-time bool cannot satisfy a u64 return type.",
-    "reject": "RETURN_TYPE_MISMATCH"
+    "reject": "RETURN_TYPE_MISMATCH",
+    "location": [
+      3,
+      18
+    ]
   },
   {
     "name": "option_chain",
@@ -722,7 +837,11 @@
     "source": "module option_scalar_return\n\nfn pick(x: u64) -> Option<u64> {\n    if x == 0 { return Option<u64>.None; }\n    new Option<u64>.Some { value: x }\n}\n\nfn main() -> u64 {\n    let x = pick(5)?;\n    x\n}\n",
     "expected": null,
     "note": "A scalar return type cannot propagate None.",
-    "reject": "TRY_RETURN_MISMATCH"
+    "reject": "TRY_RETURN_MISMATCH",
+    "location": [
+      9,
+      20
+    ]
   },
   {
     "name": "literal_len",
@@ -747,7 +866,11 @@
     "source": "module bad_index\nfn main() -> u64 {\n    [9, 12].get(false)\n}\n",
     "expected": null,
     "note": "A boolean index violates the u64 parameter type of get.",
-    "reject": "TYPE_MISMATCH"
+    "reject": "TYPE_MISMATCH",
+    "location": [
+      3,
+      17
+    ]
   },
   {
     "name": "entry_value",
@@ -772,7 +895,11 @@
     "source": "pure module numeric_requirement\n\nfn main() -> u64\n    requires { 9 }\n{ 1 }\n",
     "expected": null,
     "note": "A precondition must be boolean.",
-    "reject": "CONTRACT_NOT_BOOL"
+    "reject": "CONTRACT_NOT_BOOL",
+    "location": [
+      4,
+      16
+    ]
   },
   {
     "name": "wrap_product_precedence",
@@ -797,6 +924,10 @@
     "source": "module ungrouped_shift_wrap\nfn main() -> u64 {\n    1 << 2 +% 3\n}\n",
     "expected": null,
     "note": "Mixing a shift and wrapping addition requires explicit grouping.",
-    "reject": "PARSE_ERROR"
+    "reject": "PARSE_ERROR",
+    "location": [
+      3,
+      12
+    ]
   }
 ]
