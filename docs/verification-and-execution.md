@@ -212,8 +212,15 @@ with no entry, step or exit counterexample is cached in the process.
 An unknown result or exhaustion of 32 rounds yields no new proposal.
 The compiler substitutes the actual initial value and positive constant
 stride, then checks the original function, including overflow and progress.
-The normalized proof alone cannot authorize an edit. See the
-[threshold benchmark](../bench/verification/threshold.md).
+The normalized proof alone cannot authorize an edit.
+
+A second positive constant rate is also supported when the condition
+tests the index and both branches update the same accumulator. If the
+normalized prefix count is `h`, the accumulator represents
+`start + h * early + (i - h) * late`. Before the threshold, `h == i`.
+In the later branch, `h == cap`. The later subtraction stays inside its
+guard. This allows thresholds above the final index without a stronger
+input contract. See the [threshold benchmark](../bench/verification/threshold.md).
 
 
 ### Observe an unfinished expression

@@ -53,3 +53,41 @@ fn learned_template_does_not_certify_an_incorrect_specialization() {
         assert_eq!(r.annotated_source, source);
     }
 }
+
+const RATES: &str = "pure module sample
+fn bounded(n: u64, cap: u64, start: u64) -> u64
+    requires { n <= (U64.MAX - start) / 5 }
+    ensures |r| { if n < cap { r == start + n * 2 } else { r == start + cap * 2 + (n - cap) * 5 } }
+{
+    let mut i: u64 = 0;
+    let mut a: u64 = start;
+    while i < n invariant { i <= n } {
+        if i < cap { a += 2; } else { a += 5; }
+        i += 1;
+    }
+    a
+}";
+
+#[test]
+fn changing_rates_need_only_an_input_bound_not_a_threshold_bound() {
+    newly_verified(RATES);
+    newly_verified(
+        &RATES
+            .replace("* 2", "* 5")
+            .replace(") * 5 }", ") * 2 }")
+            .replace("a += 2; } else { a += 5;", "a += 5; } else { a += 2;"),
+    );
+}
+
+#[test]
+fn a_wrong_second_rate_or_an_insufficient_bound_prevents_publication() {
+    for source in [
+        RATES.replace("a += 5;", "a += 4;"),
+        RATES.replace(" / 5 }", " / 2 }"),
+        RATES.replace("a += 5;", "a += 5; a += 1;"),
+    ] {
+        let r = infer_specs_source(&source).unwrap();
+        assert_eq!(r.proven_after, 0);
+        assert_eq!(r.annotated_source, source);
+    }
+}

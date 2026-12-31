@@ -100,7 +100,7 @@ pub(super) fn candidate(f: &FnDef, index: usize) -> Option<String> {
                 ..
             },
         then_blk,
-        else_blk: None,
+        else_blk,
         ..
     }, advance] = body.stmts.as_slice()
     else {
@@ -138,6 +138,18 @@ pub(super) fn candidate(f: &FnDef, index: usize) -> Option<String> {
     if test != counter && !(test == acc && seed == "0" && stride == 1) {
         return None;
     }
+    let later = if let Some(other) = else_blk {
+        let [change] = other.stmts.as_slice() else {
+            return None;
+        };
+        let (target, step) = update(change)?;
+        if other.tail.is_some() || target != acc || test != counter || step <= 0 || step == stride {
+            return None;
+        }
+        step
+    } else {
+        0
+    };
     let at = |x: &str| {
         let delta = if stride == 1 {
             x.to_owned()
@@ -150,11 +162,19 @@ pub(super) fn candidate(f: &FnDef, index: usize) -> Option<String> {
             format!("{acc} == {seed} + {delta}")
         }
     };
+    // A normalized count h means seed + h*stride + (i-h)*later.
+    // Keep the subtraction inside the selected arm so i < cap is safe.
+    let mut saturated = at(&cap);
+    let mut zero_count = format!("{acc} == {seed}");
+    if later != 0 {
+        saturated.push_str(&format!(" + ({counter} - {cap}) * {later}"));
+        zero_count.push_str(&format!(" + {counter} * {later}"));
+    }
     let predicates = [
         format!("{counter} < {cap}"),
         at(counter),
-        at(&cap),
-        format!("{acc} == {seed}"),
+        saturated,
+        zero_count,
     ];
     Some(render(classifier()?, u16::MAX, &predicates))
 }

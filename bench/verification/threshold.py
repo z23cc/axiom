@@ -13,7 +13,13 @@ BODY = "{\n        if "
 
 
 def program(
-    *, stride=1, offset=False, annotations="bound", renamed=False, overflow=False
+    *,
+    stride=1,
+    later=0,
+    offset=False,
+    annotations="bound",
+    renamed=False,
+    overflow=False,
 ):
     n, cap, i, a = (
         ("length", "limit", "index", "sum") if renamed else ("n", "cap", "i", "a")
@@ -23,15 +29,20 @@ def program(
     pre = ""
     if (offset or stride > 1) and not overflow:
         room = "(U64.MAX - start)" if offset else "U64.MAX"
-        bound = f"{room} / {stride}" if stride > 1 else room
-        pre = f"    requires {{ {n} <= {bound}, {cap} <= {bound} }}\n"
+        maximum = max(stride, later)
+        bound = f"{room} / {maximum}" if maximum > 1 else room
+        # No constraint on the threshold for two-rate programs. The branch
+        # that uses it must prove it cannot exceed the processed count.
+        limit = "" if later else f", {cap} <= {bound}"
+        pre = f"    requires {{ {n} <= {bound}{limit} }}\n"
 
     def value(count):
         growth = count if stride == 1 else f"{count} * {stride}"
         return f"start + {growth}" if offset else growth
 
     def relation(result, count):
-        return f"if {count} < {cap} {{ {result} == {value(count)} }} else {{ {result} == {value(cap)} }}"
+        suffix = f" + ({count} - {cap}) * {later}" if later else ""
+        return f"if {count} < {cap} {{ {result} == {value(count)} }} else {{ {result} == {value(cap)}{suffix} }}"
 
     upper = f" invariant {{ {i} <= {n} }}"
     rank = f" decreases {{ {n} - {i} }}"
@@ -49,8 +60,9 @@ fn bounded({params}) -> u64
     let mut {i}: u64 = 0;
     let mut {a}: u64 = {first};
     while {i} < {n}"""
+    other = f" else {{ {a} += {later}; }}" if later else ""
     body = f""" {{
-        if {i} < {cap} {{ {a} += {stride}; }}
+        if {i} < {cap} {{ {a} += {stride}; }}{other}
         {i} += 1;
     }}
     {a}
@@ -86,6 +98,14 @@ def programs():
             raise ValueError(f"expected one mutation site for {name}")
         yield name, "invalid", source.replace(old, new), None
     yield "overflow", "invalid", program(stride=3, overflow=True)[0], None
+    for early, late in [(1, 3), (3, 1), (2, 5), (5, 2), (4, 7), (8, 3)]:
+        source, complete = program(stride=early, later=late, offset=True)
+        name = f"rates_{early}_{late}"
+        yield name, "valid", source, complete
+        wrong = source.replace(
+            f"else {{ a += {late}; }}", f"else {{ a += {late + 1}; }}"
+        )
+        yield f"{name}_wrong", "invalid", wrong, None
 
 
 def invoke(binary, path, source, *flags):

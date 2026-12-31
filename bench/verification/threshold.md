@@ -17,7 +17,7 @@ results. Keep the executable SHA-256, host and Z3 version with each report.
 
 ## What is measured
 
-Each case has one top-level loop. The correct programs start the index at
+Each case has one top-level loop. The original nine inference targets start the index at
 zero, advance it by one per iteration up to `n`, and add a fixed positive
 stride to the accumulator only when the index is below `cap`. The result
 is the initial value plus the stride times the smaller of `n` and `cap`.
@@ -98,3 +98,20 @@ at stride 3. For example, `n = 1, cap = 0` distinguishes the inclusive
 guard and permits a stalled loop to run indefinitely. The checks concern
 this fixed family of scalar programs and do not establish termination
 or inference coverage for arbitrary loops.
+
+## Changing rates after the threshold
+
+The extended suite keeps the original 17 inputs and adds six pairs. Both
+branches update the same accumulator. The early and late rates are (1,3),
+(3,1), (2,5), (5,2), (4,7) and (8,3). For each pair, the initial value is a
+parameter. Only the number of iterations is bounded by the available space
+divided by the larger rate. The threshold may exceed the total iteration
+count. The second branch must establish that subtracting the threshold
+from the processed count is safe. Each negative control increments the late
+rate by one in the body without changing the contract.
+
+The pre-ICE executable built from the first benchmark commit left all
+15 targets unresolved, preserved the complete handwritten proof and left
+all 13 negative controls unchanged. The original 17-row results above
+describe the first version of the suite. Use the same extended script for
+both executables when comparing all 29 rows.
