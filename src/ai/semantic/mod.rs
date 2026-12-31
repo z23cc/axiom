@@ -160,7 +160,7 @@ fn validated(
         }
     }
     // Always link from the original root, even if a leaf was the only edit.
-    let after = Program::load_virtual(entry, &files)?;
+    let after = Program::load_from(entry, &files, Some(before))?;
     let mut cache = analysis.cache.clone();
     // Each staged replacement already passed strict validation. On replay
     // a fill can renumber anonymous holes even in a mixed operation log.
@@ -542,7 +542,7 @@ impl Transaction {
         }
         let mut files = base.files().clone();
         files.insert(base.entry().to_owned(), source);
-        let after = Program::load_virtual(base.entry(), &files)?;
+        let after = Program::load_from(base.entry(), &files, Some(before))?;
         let mut cache = IncrementalDb::new();
         let cache_hits = validate_graph(before, &after, &mut cache, false, false)?;
         Ok((

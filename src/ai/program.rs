@@ -55,7 +55,15 @@ impl Program {
         entry: &str,
         files: &BTreeMap<String, String>,
     ) -> Result<Loaded, String> {
-        let ws = Sources::load_virtual(entry, files)?;
+        Self::load_from(entry, files, None)
+    }
+
+    pub(crate) fn load_from(
+        entry: &str,
+        files: &BTreeMap<String, String>,
+        previous: Option<&Loaded>,
+    ) -> Result<Loaded, String> {
+        let ws = Sources::load_virtual(entry, files, previous.map(|p| &p.ws))?;
         let origins = ws.origins_in(ws.root_dir.clone());
         Ok(Loaded::new(ws, origins))
     }

@@ -125,6 +125,7 @@ impl Sources {
     pub(crate) fn load_virtual(
         entry: &str,
         files: &BTreeMap<String, String>,
+        previous: Option<&LoadedWorkspace>,
     ) -> Result<LoadedWorkspace, String> {
         validate_virtual_path(entry)?;
         if !files.contains_key(entry) {
@@ -139,6 +140,15 @@ impl Sources {
             sources.open.insert(PathBuf::from(path), text.clone());
         }
         let mut loader = Loader::new(&sources, true);
+        // Only the unlinked syntax belongs to a single file. Resolve imports
+        // and rebuild the joined module even when the importer is unchanged.
+        if let Some(previous) = previous {
+            for (path, text, module) in previous.files.values() {
+                if sources.open.get(path) == Some(text) {
+                    loader.parsed.insert(path, module);
+                }
+            }
+        }
         let name = loader.file(Path::new(entry))?;
         for path in sources.open.keys() {
             if !loader.visited.contains_key(path) {
@@ -292,6 +302,7 @@ pub fn load_workspace(path: &Path) -> Result<LoadedWorkspace, String> {
 
 struct Loader<'a> {
     sources: &'a Sources,
+    parsed: BTreeMap<&'a Path, &'a Module>,
     /// The program was named by its entry file. That file can be a new version of a standard module.
     one_file: bool,
     /// The declared name of each file, before its imports are followed, for import cycles.
@@ -305,6 +316,7 @@ impl<'a> Loader<'a> {
         Self {
             sources,
             one_file,
+            parsed: BTreeMap::new(),
             visited: BTreeMap::new(),
             files: BTreeMap::new(),
             aliases: BTreeMap::new(),
@@ -352,20 +364,24 @@ impl<'a> Loader<'a> {
             .sources
             .read(fpath)
             .map_err(|e| at(e, Span::default()))?;
-        let mut m = parse_module(&src).map_err(|e| {
-            let place = if fpath == Path::new(SOURCE) {
-                String::new()
-            } else {
-                format!("in '{}' ", fpath.display())
-            };
-            let (line, col) = (e.span.line, e.span.col);
-            LoadError {
-                code: "PARSE_ERROR",
-                message: format!("parse error {place}at {line}:{col}: {}", e.message),
-                file: Some(canon.clone()),
-                span: e.span,
-            }
-        })?;
+        let mut m = if let Some(&module) = self.parsed.get(canon.as_path()) {
+            module.clone()
+        } else {
+            parse_module(&src).map_err(|e| {
+                let place = if fpath == Path::new(SOURCE) {
+                    String::new()
+                } else {
+                    format!("in '{}' ", fpath.display())
+                };
+                let (line, col) = (e.span.line, e.span.col);
+                LoadError {
+                    code: "PARSE_ERROR",
+                    message: format!("parse error {place}at {line}:{col}: {}", e.message),
+                    file: Some(canon.clone()),
+                    span: e.span,
+                }
+            })?
+        };
         // Checking the standard library file directly must use the same intrinsic
         // boundary as an import. The declared name alone grants no privileges.
         let embedded = crate::stdlib::module_source(&m.name);
@@ -738,4 +754,43 @@ pub fn walk_ax_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     })?;
     files.sort();
     Ok(files)
+}
+
+#[cfg(test)]
+mod virtual_reload {
+    use super::*;
+
+    #[test]
+    fn unchanged_importer_resolves_the_current_declaration_and_rechecks_reachability() {
+        let mut files = BTreeMap::from([
+            (
+                "app.ax".to_string(),
+                "module app\nimport cost as c;\nfn f() -> u64 { c::fee() }".to_string(),
+            ),
+            (
+                "cost.ax".to_string(),
+                "module old_cost\npub fn fee() -> u64 { 1 }".to_string(),
+            ),
+        ]);
+        let original = Sources::load_virtual("app.ax", &files, None).unwrap();
+        files.insert(
+            "cost.ax".into(),
+            "module new_cost\npub fn fee() -> u64 { 2 }".into(),
+        );
+        let reload = |files: &BTreeMap<String, String>| {
+            Sources::load_virtual("app.ax", files, Some(&original))
+        };
+        let next = reload(&files).unwrap();
+        let cold = Sources::load_virtual("app.ax", &files, None).unwrap();
+        assert_ne!(original.aliases, next.aliases);
+        assert_eq!(next.aliases, cold.aliases);
+        assert_eq!(next.merged, cold.merged);
+        files.insert("cost.ax".into(), "module old_cost\npub fn fee(".into());
+        assert!(reload(&files).unwrap_err().contains("parse error"));
+        files.remove("cost.ax");
+        assert!(reload(&files).unwrap_err().contains("missing"));
+        files.insert("app.ax".into(), "module app\nfn f() -> u64 { 0 }".into());
+        files.insert("cost.ax".into(), original.files["old_cost"].1.clone());
+        assert!(reload(&files).unwrap_err().contains("unreachable"));
+    }
 }
