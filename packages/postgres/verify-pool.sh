@@ -25,7 +25,13 @@ if [ "$pkg" = sqlite ]; then
     compile -c sqlite.c -o "$tmp/sqlite.o"
     set -- --link-object "$tmp/sqlite.o" --link-lib sqlite3
 else
-    compile "$@" tests/pool.c -o "$tmp/test"
+    if [ "$pkg" = redis ]; then
+        export CPATH="$(pkg-config --variable=includedir openssl)${CPATH:+:$CPATH}"
+        export LIBRARY_PATH="$(pkg-config --variable=libdir openssl)${LIBRARY_PATH:+:$LIBRARY_PATH}"
+        compile "$@" tests/pool.c -lssl -lcrypto -o "$tmp/test"
+    else
+        compile "$@" tests/pool.c -o "$tmp/test"
+    fi
     for source in "$@"; do
         compile -c "$source" -o "$tmp/$source.o"
     done
@@ -34,6 +40,7 @@ else
     if [ "$(uname -s)" = Darwin ]; then archiver=$(xcrun --find ar); fi
     "$archiver" rcs "$tmp/adapter.a" "$tmp"/*.o
     set -- --link-object "$tmp/adapter.a"
+    if [ "$pkg" = redis ]; then set -- "$@" --link-lib ssl --link-lib crypto; fi
 fi
 "$tmp/test"
 "$ax" build "$example" "$@" -o "$tmp/consumer"

@@ -1,1 +1,1 @@
-{"sources":["redis.c"],"pkg_config":["hiredis"],"libraries":[],"cflags":[]}
+{"sources":["redis.c"],"pkg_config":["hiredis_ssl","hiredis","openssl"],"libraries":[],"cflags":[]}

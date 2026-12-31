@@ -1,4 +1,5 @@
 int axredis_open(const char *host, int port, int size);
+int axredis_open_tls(const char *host, int port, int size, const char *ca_file, const char *server_name);
 int axredis_set(int pool, const char *key, const char *value);
 int axredis_matches(int pool, const char *key, const char *value);
 int axredis_del(int pool, const char *key);
