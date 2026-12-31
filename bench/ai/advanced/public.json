@@ -1,0 +1,34 @@
+{
+  "even_midpoint": {
+    "prompt": "Return the integer nearest the exact arithmetic mean of a and b. At a half-integer choose the even neighbor. The inputs are unordered.",
+    "signature": "fn solve(a: u64, b: u64) -> u64"
+  },
+  "page_span": {
+    "prompt": "A 64-bit byte address space is divided into 4096-byte pages starting at zero. A read requests len bytes starting at start. Truncate at the last address without wrapping. Return the number of distinct pages touched. An empty read touches none.",
+    "signature": "fn solve(start: u64, len: u64) -> u64"
+  },
+  "ring_distance": {
+    "prompt": "On a ring of size n, move from src to dst in the shorter direction. Return the number of steps if moving forward (increasing index modulo n); return that number with bit 63 set if moving backward. Prefer forward on a tie. A stationary move is forward.",
+    "signature": "fn solve(n: u64, src: u64, dst: u64) -> u64",
+    "requires": "src < n, dst < n"
+  },
+  "replay_window": {
+    "prompt": "A receiver tracks the 64 most recent sequence positions ending at high. Bit k in mask records receipt of high minus k, with bit 0 the least significant bit. Process one receipt of seq and return the updated mask relative to the new highest sequence number. Preserve still-relevant bits, drop older positions, mark the new receipt, and ignore receipts too old to fit. Treat any initial mask as given.",
+    "signature": "fn solve(high: u64, mask: u64, seq: u64) -> u64"
+  },
+  "lease": {
+    "prompt": "Return the next lease. An active lease has a nonzero owner and an exclusive expiry strictly after now. Reject a zero requester, zero duration, or an active lease held by someone else, leaving both fields unchanged. An accepted request takes ownership. Extend an active lease from its current expiry, otherwise start at now. Cap the new expiry at the maximum u64, even if no future instant is representable.",
+    "setup": "struct Lease { owner: u64, expiry: u64 }",
+    "signature": "fn solve(prev: Lease, now: u64, requester: u64, duration: u64) -> Lease"
+  },
+  "refill": {
+    "prompt": "A bucket holds units up to cap. If now predates the recorded tick, ignore the entire request. Otherwise add three units per elapsed tick up to cap, record now, then deduct cost only if fully affordable. A failed debit still keeps the refill and time update. Return the next bucket.",
+    "setup": "struct Bucket { units: u64, tick: u64 }",
+    "signature": "fn solve(prev: Bucket, cap: u64, now: u64, cost: u64) -> Bucket",
+    "requires": "prev.units <= cap"
+  },
+  "settlement": {
+    "prompt": "Transfer amount from debit to credit, charging an additional fee to debit. The fee is the smaller of limit and 1 percent of amount rounded up to whole units. Return Ok with the remaining debit balance, or the first applicable Err code in this priority order: 1 for zero amount, 2 for insufficient funds including fee, 3 for overflow of the receiving balance. The receiving side gets only amount.",
+    "signature": "fn solve(debit: u64, credit: u64, amount: u64, limit: u64) -> Result<u64, u64>"
+  }
+}
