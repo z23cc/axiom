@@ -226,7 +226,7 @@ fn a_variable_hides_an_item() {
         pub fn twice(x: u64) -> u64 { x * 2 }
         pub fn n(x: u64) -> u64 { 1000 }
         priv fn hidden(x: u64) -> u64 { 1000 }
-        pub fn a(v: Vec<u64>) -> u64 { let total = v.wrapping_sum(); total(total) }
+        pub fn a(v: Vec<u64>) -> u64 { let total = v.wrapping_sum(); lib::total(total) }
         pub fn b(total: fn(u64) -> u64) -> u64 { total(1) }
         pub fn c(x: u64) -> u64 { let n = |y| y * 2; n(x) + x }
         pub fn d(v: Vec<u64>) -> u64 { let mut n = 0; for (i, helper) in v.enumerate() { n = n + helper * i; } n }
@@ -265,7 +265,7 @@ fn a_variable_hides_an_item() {
             if low(2, 5) * 10 + m(3) != 63 { return 11; }
             if n(1) != 2000 { return 12; }
             let total = total(5);
-            if total != 105 || total(1) != 101 { return 13; }
+            if total != 105 || lib::total(1) != 101 { return 13; }
             let twice = |x| x * 3;
             if twice(2) != 6 { return 14; }
             if call(|x| x + 1) != 2 { return 15; }

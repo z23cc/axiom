@@ -345,3 +345,23 @@ fn discarded_branch_and_loop_results_are_checked() {
         0,
     );
 }
+
+#[test]
+fn a_scalar_cannot_redirect_a_call_to_an_outer_callback_or_function() {
+    for param in ["f", "other"] {
+        let src = format!(
+            "module m
+          fn f(x:u64)->u64 {{9}}
+          fn apply({param}:fn(u64)->u64)->u64 {{let f=0; f(2)}}
+          fn main()->u64 {{apply(|x|x+1)}}"
+        );
+        let report = check(&src, 2);
+        assert_eq!(
+            report["tier0_diagnostics"][0]["code"], "AMBIGUOUS_CALL",
+            "{report}"
+        );
+        let fixed = src.replace("f(2)", "m::f(2)");
+        let (out, _) = support::cli(&fixed, &["run"], 0);
+        assert!(out.trim_end().ends_with("=> 9"), "{out}");
+    }
+}

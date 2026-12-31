@@ -527,6 +527,18 @@ impl Checker<'_> {
                 // The engines run the closure if a function has the same name.
                 let local = env.get(callee).cloned();
                 let hides = local.as_ref().is_some_and(hides_function);
+                if local.is_some()
+                    && !hides
+                    && (self.fns.contains_key(callee) || self.extern_fns.contains_key(callee))
+                {
+                    self.error(
+                        "AMBIGUOUS_CALL",
+                        &f.name,
+                        *span,
+                        format!("a non-callable local named `{callee}` hides a function of the same name"),
+                        vec![format!("rename the local binding or qualify the function `{callee}` with its module")],
+                    );
+                }
                 if let Some(target_fn) = self.fns.get(callee).filter(|_| !hides).copied() {
                     self.check_callable_invocation(
                         callee,
