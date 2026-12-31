@@ -26,13 +26,20 @@ pub(super) fn lower_closures(m: &mut Module) {
     });
     crate::opt::mono::lower_closures(m, &mut Default::default());
 
+    let mut ops = Vec::new();
+    for item in &m.items {
+        if let Item::Effect(effect) = item {
+            let op = |op: &EffectOpDef| (effect.name.clone(), op.name.clone());
+            ops.extend(effect.ops.iter().map(op));
+        }
+    }
     // A copy with a call that was refused is no use, and nor is what calls it.
     let mut refused = BTreeSet::new();
     let mut bad_copies = BTreeSet::new();
     loop {
         let count = refused.len();
         each_body(&mut m.items, &mut |id, body| {
-            if !refused.contains(&id) && calls_refused(body, &bad_copies) {
+            if !refused.contains(&id) && calls_refused(body, &bad_copies, &ops) {
                 if !known.contains(&id) {
                     bad_copies.insert(id.1.clone());
                 }
@@ -101,9 +108,21 @@ fn each_body(items: &mut [Item], visit: &mut dyn FnMut(Id, &mut Block)) {
     }
 }
 
-fn calls_refused(body: &mut Block, bad_copies: &BTreeSet<String>) -> bool {
+/// Whether `body` calls one of `bad_copies`, what the pass refused, or an operation of an effect:
+/// the pass leaves that where no handler is around the closure, only around its calls.
+fn calls_refused(
+    body: &mut Block,
+    bad_copies: &BTreeSet<String>,
+    ops: &[(String, String)],
+) -> bool {
     let mut found = false;
     each_expr(body, &mut |e| {
+        if let Expr::MethodCall {
+            receiver, method, ..
+        } = e
+        {
+            found |= ops.iter().any(|(e, op)| e == receiver && op == method);
+        }
         if let Expr::Call { callee: name, .. }
         | Expr::MethodCall { method: name, .. }
         | Expr::MethodCallExpr { method: name, .. } = e
