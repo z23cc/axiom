@@ -241,6 +241,7 @@ session ends.
 | `add_fn` | `session`, `code` containing one new function | `cache_hits` for the checked entry addition |
 | `add_test` | `session`, `code` containing one named test | `cache_hits` for this draft check |
 | `symbols` | `session` | Sorted canonical function names in `symbols` and `base_revision` |
+| `plan_rename` | `session`, `name`, `new_name` | Generate and validate a rename without changing the draft |
 | `migrate_fn` | `session`, `name`, `symbol_id`, `code`, `callers` | Stage a renamed function and caller bodies together |
 | `dependents` | `session`, `name` | Direct and transitive callers of one function in the draft |
 | `impact` | `session` | `base_revision`, `writes`, `direct_callers`, `transitive_callers`, `proofs` and `conservative` |
@@ -344,6 +345,39 @@ items. A matching string or contract can add a caller. It covers the current
 entry and its reachable modules. Consumers in other workspaces are outside
 that graph. Query again after editing. The query does not pin reads, change
 the draft or require a pending edit.
+
+## Plan a cross-module rename
+
+Use an unedited session to request a local replacement name. For example,
+after opening the two files and beginning session `a` in the example below,
+run this instead of manually writing the new declaration and caller bodies.
+
+```python
+plan = call(client, "plan_rename", session="a", name="rates::fee", new_name="charge")
+for edit in plan["callers"]:
+    print(edit["fn_name"], edit["code"])
+print(plan["code"])
+# After reviewing the plan, pass only the migration fields.
+args = {k: plan[k] for k in ("name", "symbol_id", "code", "callers")}
+call(client, "migrate_fn", session="a", **args)
+preview = call(client, "preview", session="a")
+assert (preview["head_revision"], preview["digest"]) == (plan["base_revision"], plan["digest"])
+call(client, "commit", session="a", expected_head=plan["base_revision"],
+     expected_digest=plan["digest"], commit_id="rename-fee")
+```
+
+The planner uses editor name resolution on the session files and validates
+the generated migration on a private copy of the session base. Planning
+does not pin reads, stage changes, run business tests or publish a revision.
+The sorted caller list contains only rewritten function bodies. Comments,
+ordinary strings and indirect callers need no edits. The declaration keeps
+its signature apart from the name. Use a local identifier for `new_name`
+and keep the same type-style or value-style spelling.
+
+The migration limits below apply. Ambiguous bindings, a direct use in a
+test or a contract that would need rewriting can prevent a plan. A plan
+belongs to its base. After another publication, start a new session,
+regenerate and review the new result before committing.
 
 ## Migrate a function and its callers together
 

@@ -881,7 +881,7 @@ pub(super) fn rename(
             // A file that uses the symbol imports its owner, so no other program has an edited file.
             others.retain(|(_, ws)| contains(ws, &owner));
             for (_, ws) in &others {
-                rename_symbol(ws, &owner, old, new, &mut edits)?;
+                rename_symbol(ws, &owner, old, new, &mut edits, Path::is_absolute)?;
             }
             checked.extend(others);
         }
@@ -1045,6 +1045,36 @@ fn other_files(state: &LspState, uri: &str, owner: &Path) -> Result<Vec<PathBuf>
     Ok(files)
 }
 
+/// Resolve against the supplied graph only. Virtual user paths are relative.
+pub(crate) fn virtual_rename(
+    ws: &LoadedWorkspace,
+    file: &Path,
+    old: &str,
+    new: &str,
+    editable: impl Fn(&Path) -> bool,
+) -> Result<BTreeMap<PathBuf, String>, String> {
+    if !is_valid_rename_ident(old)
+        || !is_valid_rename_ident(new)
+        || is_type_name(old) != is_type_name(new)
+    {
+        return Err("expected valid names of the same identifier class".into());
+    }
+    let mut edits = Edits::new();
+    rename_symbol(ws, file, old, new, &mut edits, editable)?;
+    edits
+        .into_iter()
+        .map(|(path, (mut src, found))| {
+            for u in found.iter().rev() {
+                if u.shorthand {
+                    return Err("cannot migrate a shorthand field".into());
+                }
+                src.replace_range(u.start..u.end, new);
+            }
+            Ok((path, src))
+        })
+        .collect()
+}
+
 /// Add each use of `old`, which `file` defines, in the files of `ws`.
 fn rename_symbol(
     ws: &LoadedWorkspace,
@@ -1052,6 +1082,7 @@ fn rename_symbol(
     old: &str,
     new: &str,
     edits: &mut Edits,
+    editable: impl Fn(&Path) -> bool,
 ) -> Result<(), String> {
     let names = ws.names();
     for (module, (path, src, _)) in &ws.files {
@@ -1075,7 +1106,7 @@ fn rename_symbol(
                 owner.is_some_and(|owner| ws.files[owner].0 == *file)
             })
             .collect();
-        if !found.is_empty() && !path.is_absolute() {
+        if !found.is_empty() && !editable(path) {
             return Err(format!("the standard library uses '{old}'"));
         }
         if !found.is_empty() {

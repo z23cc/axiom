@@ -15,6 +15,7 @@ pub(crate) mod features;
 pub(crate) mod hierarchy;
 mod intellisense;
 mod names;
+pub(crate) use names::virtual_rename;
 pub(crate) mod navigation;
 pub(crate) mod position;
 #[cfg(test)]

@@ -194,6 +194,11 @@ enum Request<'a> {
     Symbols {
         session: &'a str,
     },
+    PlanRename {
+        session: &'a str,
+        name: &'a str,
+        new_name: &'a str,
+    },
     MigrateFn {
         session: &'a str,
         name: &'a str,
@@ -550,6 +555,19 @@ impl Sessions {
                 return Ok(
                     json!({"ok":true, "base_revision":tx.base_revision(), "symbols":tx.symbols()}),
                 );
+            }
+            (
+                _,
+                PlanRename {
+                    session,
+                    name,
+                    new_name,
+                },
+            ) => {
+                let tx = self.active.get(session).ok_or_else(unknown_session)?;
+                return tx
+                    .plan_rename(name, new_name)
+                    .map_err(|e| error("rejected", e));
             }
             (
                 _,

@@ -10,6 +10,7 @@ mod items;
 pub mod protocol;
 mod reads;
 mod recovery;
+mod rename;
 #[cfg(unix)]
 pub(crate) mod runner;
 mod snapshot;
@@ -176,9 +177,16 @@ impl Workspace {
     }
 
     pub fn begin(&self) -> Transaction {
-        Transaction {
-            owner: self.identity.clone(),
-            base: self.head.lock().expect("workspace lock poisoned").clone(),
+        let base = self.head.lock().expect("workspace lock poisoned").clone();
+        Transaction::at(self.identity.clone(), base)
+    }
+}
+
+impl Transaction {
+    fn at(owner: Arc<()>, base: Head) -> Self {
+        Self {
+            owner,
+            base,
             reads: BTreeSet::new(),
             writes: BTreeSet::new(),
             fills: BTreeMap::new(),
@@ -188,7 +196,9 @@ impl Workspace {
             draft: None,
         }
     }
+}
 
+impl Workspace {
     /// Prepare the next revision on a captured head without publishing or consuming the draft.
     /// Pass the returned revision minus one to commit_if_head to pin that head.
     pub fn preview(&self, tx: &Transaction) -> Result<Snapshot, CommitError> {
