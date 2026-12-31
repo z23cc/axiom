@@ -1356,8 +1356,8 @@ impl Expr {
         }
     }
 
-    /// Array lowering uses an expression block before type checking. The internal
-    /// binding distinguishes it from a user-written `if true { x } else {}`.
+    /// Array lowering uses an expression block before type checking. The shared
+    /// block span distinguishes it from a user-written `if true { x } else {}`.
     pub(crate) fn array_block(&self) -> Option<&Block> {
         match self {
             Expr::IfExpr {
@@ -1366,7 +1366,8 @@ impl Expr {
                 else_blk,
                 ..
             } if matches!(**cond, Expr::BoolLit(true, _))
-                && matches!(then_blk.stmts.first(), Some(Stmt::Let { name, .. }) if name.starts_with("$array"))
+                && then_blk.span.start == else_blk.span.start
+                && matches!(then_blk.stmts.first(), Some(Stmt::Let { name, .. }) if name.starts_with("__array_"))
                 && then_blk.tail.is_some()
                 && else_blk.stmts.is_empty()
                 && else_blk.tail.is_none() =>

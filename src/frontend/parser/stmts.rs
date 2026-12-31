@@ -827,12 +827,17 @@ fn check_compound_target(lhs: &Expr, op: &TokenKind, rhs: &Expr) -> Result<(), P
         Expr::FieldAccess { expr, .. } => expr.as_ref(),
         other => other,
     };
-    if let Expr::TableIndex { key, .. } = base {
+    let key = match base {
+        Expr::TableIndex { key, .. } => key.as_ref(),
+        Expr::MethodCallExpr { method, args, .. } if method == "$index" => &args[0].expr,
+        _ => return Ok(()),
+    };
+    {
         // Native indexed += and -= evaluate the key once, then RHS, then read.
         if matches!(op, TokenKind::PlusEq | TokenKind::MinusEq) {
             return Ok(());
         }
-        for operand in [key.as_ref(), rhs] {
+        for operand in [key, rhs] {
             if !stable_operand(operand) {
                 return Err(ParseError {
                         message: "indexed compound assignment requires a simple key and value; evaluate complex expressions in let bindings first".into(),

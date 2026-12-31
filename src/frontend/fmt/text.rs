@@ -55,7 +55,8 @@ impl Fingerprint {
 
 /// The start of a name that the parser makes up, up to the number in it.
 fn made_up_prefix(name: &[u8]) -> Option<&'static str> {
-    const PREFIXES: [&str; 8] = [
+    const PREFIXES: [&str; 9] = [
+        "__array_",
         "__tup_",
         "__map_lit_",
         "__map_",

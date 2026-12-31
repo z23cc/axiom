@@ -61,7 +61,7 @@ impl Parser {
                         span,
                     })
                     .collect(),
-                origin_module: None,
+                origin_module: Some(m.name.clone()),
                 span,
             }));
             if let Some(r) = &mut ranges {
@@ -73,7 +73,7 @@ impl Parser {
             types: &types,
             vars: BTreeMap::new(),
             ret: None,
-            next: 0,
+            next: self.next_made_up,
         };
         for item in &mut m.items {
             match item {
@@ -102,12 +102,12 @@ struct Lower<'a> {
     types: &'a DeclaredTypes,
     vars: BTreeMap<String, Option<TypeExpr>>,
     ret: Option<TypeExpr>,
-    next: usize,
+    next: u64,
 }
 impl Lower<'_> {
     fn temp(&mut self) -> String {
         self.next += 1;
-        format!("$array{}", self.next)
+        format!("__array_{}", self.next)
     }
     fn ty(&self, e: &Expr) -> Option<TypeExpr> {
         self.types.expr_ty(e, &|v| self.vars.get(v).cloned())
@@ -135,11 +135,42 @@ impl Lower<'_> {
             Part::Block(b) => self.block(b, None),
         }
     }
+    fn loop_body(&mut self, var: &str, body: &mut Block) -> Result<(), ParseError> {
+        let saved = self.vars.clone();
+        self.vars.insert(var.to_owned(), None);
+        self.block(body, None)?;
+        self.vars = saved;
+        Ok(())
+    }
     fn block(&mut self, b: &mut Block, want: Option<&TypeExpr>) -> Result<(), ParseError> {
         let saved = self.vars.clone();
         let mut out = Vec::new();
         for mut s in std::mem::take(&mut b.stmts) {
             match &mut s {
+                Stmt::ForRange {
+                    var,
+                    start,
+                    end,
+                    body,
+                    ..
+                }
+                | Stmt::ParFor {
+                    var,
+                    start,
+                    end,
+                    body,
+                    ..
+                } => {
+                    self.expr(start, None)?;
+                    self.expr(end, None)?;
+                    self.loop_body(var, body)?;
+                }
+                Stmt::ForIn {
+                    var, iter, body, ..
+                } => {
+                    self.expr(iter, None)?;
+                    self.loop_body(var, body)?;
+                }
                 Stmt::Let {
                     name, ty, value, ..
                 } => {
@@ -173,9 +204,22 @@ impl Lower<'_> {
                     };
                     if let Some((place, key)) = place {
                         self.expr(key, None)?;
-                        if let Some((n, elem)) = self.ty(&place).as_ref().and_then(shape) {
+                        if let Some((n, elem)) = self
+                            .ty(&place)
+                            .as_ref()
+                            .and_then(|t| shape(&self.types.without_aliases(t)))
+                        {
                             self.expr(value, Some(&elem))?;
                             let index = self.index(key, n, &mut out)?;
+                            // The RHS may mutate the same record. Snapshot its field only afterwards.
+                            let rhs = self.temp();
+                            out.push(Stmt::Let {
+                                mutable: false,
+                                name: rhs.clone(),
+                                value: std::mem::replace(value, Expr::UnitLit(span)),
+                                ty: Some(elem),
+                                span,
+                            });
                             let (base, writeback) = match place {
                                 Expr::Var(v, _) => (v, None),
                                 Expr::FieldAccess {
@@ -203,14 +247,6 @@ impl Lower<'_> {
                                 }
                                 _ => unreachable!(),
                             };
-                            let rhs = self.temp();
-                            out.push(Stmt::Let {
-                                mutable: false,
-                                name: rhs.clone(),
-                                value: std::mem::replace(value, Expr::UnitLit(span)),
-                                ty: Some(elem),
-                                span,
-                            });
                             out.push(index.write(&base, *op, &rhs, span));
                             if let Some(target) = writeback {
                                 out.push(Stmt::Assign {
@@ -249,7 +285,7 @@ impl Lower<'_> {
     }
     fn expr(&mut self, e: &mut Expr, want: Option<&TypeExpr>) -> Result<(), ParseError> {
         let span = e.span();
-        let expected = want.and_then(shape);
+        let expected = want.and_then(|t| shape(&self.types.without_aliases(t)));
         match e {
             Expr::Call { callee, args, .. } if callee == "$repeat" => {
                 let Expr::IntLit(count, _) = args[1].expr else {
@@ -311,7 +347,7 @@ impl Lower<'_> {
                     .vars
                     .get(table)
                     .and_then(Option::as_ref)
-                    .and_then(shape)
+                    .and_then(|t| shape(&self.types.without_aliases(t)))
                 {
                     *e = self.read(Expr::Var(table.clone(), span), key, n, span)?;
                 }
@@ -323,7 +359,11 @@ impl Lower<'_> {
                 ..
             } if method == "$index" => {
                 self.expr(receiver, None)?;
-                let Some((n, _)) = self.ty(receiver).as_ref().and_then(shape) else {
+                let Some((n, _)) = self
+                    .ty(receiver)
+                    .as_ref()
+                    .and_then(|t| shape(&self.types.without_aliases(t)))
+                else {
                     return Err(ParseError {
                         message: "expected a fixed array".into(),
                         span,
@@ -347,9 +387,9 @@ impl Lower<'_> {
                     .vars
                     .get(receiver)
                     .and_then(Option::as_ref)
-                    .and_then(shape)
+                    .and_then(|t| shape(&self.types.without_aliases(t)))
                 {
-                    *e = length(Expr::Var(receiver.clone(), span), n, span);
+                    *e = length(self.temp(), Expr::Var(receiver.clone(), span), n, span);
                 }
             }
             Expr::MethodCallExpr {
@@ -359,12 +399,65 @@ impl Lower<'_> {
                 ..
             } if method == "len" && args.is_empty() => {
                 self.expr(receiver, None)?;
-                if let Some((n, _)) = self.ty(receiver).as_ref().and_then(shape) {
+                if let Some((n, _)) = self
+                    .ty(receiver)
+                    .as_ref()
+                    .and_then(|t| shape(&self.types.without_aliases(t)))
+                {
                     *e = length(
+                        self.temp(),
                         std::mem::replace(&mut **receiver, Expr::UnitLit(span)),
                         n,
                         span,
                     );
+                }
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                let owner = self.vars.get(receiver).cloned().flatten();
+                for (i, arg) in args.iter_mut().enumerate() {
+                    let ty = owner
+                        .as_ref()
+                        .and_then(|t| self.types.method_param(t, method, i));
+                    self.expr(&mut arg.expr, ty.as_ref())?;
+                }
+            }
+            Expr::Closure { params, body, .. } => {
+                let saved = self.vars.clone();
+                self.vars.extend(params.iter().map(|v| (v.clone(), None)));
+                self.expr(body, None)?;
+                self.vars = saved;
+            }
+            Expr::Handle { body, arms, .. } => {
+                self.expr(body, want)?;
+                for arm in arms {
+                    let saved = self.vars.clone();
+                    self.vars
+                        .extend(arm.params.iter().map(|v| (v.clone(), None)));
+                    self.expr(&mut arm.body, want)?;
+                    self.vars = saved;
+                }
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                self.expr(scrutinee, None)?;
+                for arm in arms {
+                    let saved = self.vars.clone();
+                    let bindings = self
+                        .types
+                        .pattern_vars(&arm.pattern, scrutinee, &|v| self.vars.get(v).cloned());
+                    self.vars
+                        .extend(bindings.into_iter().map(|(v, t)| (v.to_owned(), t)));
+                    if let Some(g) = &mut arm.guard {
+                        self.expr(g, None)?;
+                    }
+                    self.expr(&mut arm.body, want)?;
+                    self.vars = saved;
                 }
             }
             Expr::IfExpr {
@@ -464,10 +557,10 @@ fn literal(t: &TypeExpr, xs: impl Iterator<Item = Expr>, n: usize, span: Span) -
         span,
     }
 }
-fn length(base: Expr, n: usize, span: Span) -> Expr {
+fn length(name: String, base: Expr, n: usize, span: Span) -> Expr {
     Expr::IntLit(n as i128, span).in_block(vec![Stmt::Let {
         mutable: false,
-        name: "$arrayLen".into(),
+        name,
         ty: None,
         value: base,
         span,

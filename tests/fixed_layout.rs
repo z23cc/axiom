@@ -133,3 +133,42 @@ fn invalid_representations_report_the_layout_error() {
         check_rejects(&source, expected);
     }
 }
+
+#[test]
+fn field_updates_preserve_rhs_mutations_and_inner_bindings() {
+    let src = r#"module fixed
+struct P { a: [u64; 2] }
+fn change(mut p: P) -> u64 { p.a[0] = 100; 42 }
+fn apply(f: fn(Vec<u64>) -> u64, xs: Vec<u64>) -> u64 { f(xs) }
+fn main() -> u64 {
+    let mut p = new P { a: [2, 9] };
+    p.a[1] = change(mut p);
+    let a: [u64; 2] = [1, 2];
+    let __array_1 = apply(|a| a.len(), [1, 2, 3]);
+    p.a[0] + p.a[1] + __array_1
+}
+"#;
+    let (out, _) = support::cli(
+        src,
+        &["build", "--target", "native", "-o", "./prog", "--run"],
+        0,
+    );
+    assert!(out.trim_end().ends_with("[Axiom Native] 145"), "{out}");
+}
+
+#[test]
+fn field_compound_assignment_does_not_duplicate_effectful_keys() {
+    check_rejects(
+        r#"module fixed
+struct P { a: [u64; 2] }
+fn next(mut i: u64) -> u64 { let x = i; i += 1; x }
+fn main() -> u64 {
+    let mut p = new P { a: [2, 9] };
+    let mut i = 0;
+    p.a[next(mut i)] *= 3;
+    p.a[0]
+}
+"#,
+        "indexed compound assignment",
+    );
+}
