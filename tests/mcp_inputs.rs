@@ -122,6 +122,81 @@ fn session_defaults_to_entry_and_reads_uncommitted_imports() {
     assert_eq!(ok(state, "axiom_session_head", &json!({})), head);
 }
 
+fn navigate_draft_fee(tool: &str) -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("axiom.toml"),
+        "[package]\nname = 'app'\nversion = '0.1.0'\n[dependencies]\n\
+         prices = { path = '../prices' }\nbackup = { path = '../backup' }\n",
+    )
+    .unwrap();
+    let entry = "module app
+import prices as p;
+import backup as b;
+fn primary() -> u64 { p::fee() }
+fn secondary() -> u64 { b::fee() }
+fn main() -> u64 { primary() + secondary() }
+";
+    fs::write(app.join("src/main.ax"), entry).unwrap();
+    for (package, module) in [("prices", "rates"), ("backup", "backup")] {
+        let dep = dir.path().join(package);
+        fs::create_dir_all(dep.join("src")).unwrap();
+        fs::write(
+            dep.join("axiom.toml"),
+            format!("[package]\nname = '{package}'\nversion = '1.0.0'\n"),
+        )
+        .unwrap();
+        fs::write(
+            dep.join("src/lib.ax"),
+            format!("module {module}\npub fn fee() -> u64 {{ 1 }}\n"),
+        )
+        .unwrap();
+    }
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .args(["pkg", "resolve"])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let state = &mut McpState::default();
+    ok(state, "axiom_session_open_workspace", &json!({"root":app}));
+    ok(state, "axiom_session_begin", &json!({"session":"a"}));
+    let col = entry.lines().nth(3).unwrap().find("fee").unwrap() + 1;
+    ok(state, tool, &json!({"session":"a","line":4,"col":col}))
+}
+
+#[test]
+fn draft_definition_follows_the_package_alias_to_the_declared_module() {
+    let def = navigate_draft_fee("axiom_definition");
+    assert_eq!(def["found"], true, "{def}");
+    assert_eq!(
+        def["location"]["uri"], "file:///%3Cdependencies%3E/rates.ax",
+        "{def}"
+    );
+}
+
+#[test]
+fn draft_references_exclude_the_other_packages_fee() {
+    let refs = navigate_draft_fee("axiom_references");
+    let locations = refs["references"].as_array().unwrap();
+    assert_eq!(locations.len(), 2, "{refs}");
+    // MCP input is one-based, but the returned LSP ranges are zero-based.
+    for (uri, line) in [
+        ("file:///src/main.ax", 3),
+        ("file:///%3Cdependencies%3E/rates.ax", 1),
+    ] {
+        assert!(
+            locations
+                .iter()
+                .any(|loc| loc["uri"] == uri && loc["range"]["start"]["line"] == line),
+            "{refs}"
+        );
+    }
+}
+
 #[test]
 fn workspace_paths_resolve_imports_relative_to_the_selected_file() {
     let root = tempfile::tempdir().unwrap();
