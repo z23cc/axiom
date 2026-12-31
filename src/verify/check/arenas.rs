@@ -1505,12 +1505,12 @@ impl<'a, 'm> Walk<'a, 'm> {
                 ..self.fresh()
             },
             // A map copies its keys.
-            ("push" | "set" | "set_unchecked", Some(arg)) => {
+            ("push" | "set", Some(arg)) => {
                 let keeper = Keeper::Container(receiver.name);
                 self.store(&arg.expr, last, receiver.target, span, keeper);
                 Memory::PLAIN
             }
-            ("get" | "get_unchecked" | "pop", _) => receiver.value,
+            ("get" | "pop", _) => receiver.value,
             // The last argument is for a key that the map does not have.
             ("get_or", _) => receiver.value.or(last),
             _ => self.fresh(),

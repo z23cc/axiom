@@ -309,18 +309,16 @@ fn pure_mut_self_propagates_helper_and_drop_effects_to_callers() {
 }
 
 #[test]
-fn checked_and_unchecked_vector_writes_require_a_mutable_receiver_in_all_modules() {
+fn vector_writes_require_a_mutable_receiver_in_all_modules() {
     for prefix in ["", "pure "] {
-        for method in ["set", "set_unchecked"] {
-            let source = format!("{prefix}module demo\nfn touch(v: Vec) {{ v.{method}(0, 41); }}");
-            let result = check(&source);
-            assert!(
-                result.diagnostics.iter().any(|d| {
-                    d.code == "IMMUTABLE_MUTATION" && d.severity == "ERROR" && d.symbol == "touch"
-                }),
-                "{source}\n{result:?}"
-            );
-        }
+        let source = format!("{prefix}module demo\nfn touch(v: Vec) {{ v.set(0, 41); }}");
+        let result = check(&source);
+        assert!(
+            result.diagnostics.iter().any(|d| {
+                d.code == "IMMUTABLE_MUTATION" && d.severity == "ERROR" && d.symbol == "touch"
+            }),
+            "{source}\n{result:?}"
+        );
     }
 }
 

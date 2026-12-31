@@ -701,7 +701,7 @@ mod tests {
                         let mut v = Vec.with_capacity({limit});
                         for i in 0..{limit} {{ v.push(i); }}
                         let mut acc = 0;
-                        for i in 0..{limit} {{ acc = acc +% (v.get_unchecked(i) ^ k); }}
+                        for i in 0..{limit} {{ acc = acc +% (v.get(i) ^ k); }}
                         acc
                     }}"
                 ),

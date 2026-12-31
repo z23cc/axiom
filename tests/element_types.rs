@@ -62,7 +62,6 @@ fn an_untyped_vector_holds_only_words() {
         r#"let mut v: Vec = Vec.new(); v.push("abc"); v.len()"#,
         r#"let mut v = Vec.new(); let s: Name = "a"; v.push(s); v.len()"#,
         r#"let mut v = [1, 2]; v.set(0, "a"); v[0]"#,
-        r#"let mut v = [1, 2]; v.set_unchecked(0, "a"); v[0]"#,
         r#"let mut v = [1, 2]; v[0] = "a"; v[0]"#,
         r#"let v = [1, 2]; if v.contains("a") { 1 } else { 0 }"#,
         r#"let mut h = H { v: Vec.new(), w: Vec<str>.new() }; h.v.push("a"); h.v.len()"#,

@@ -13,16 +13,27 @@ impl Checker<'_> {
         sym: &str,
         span: Span,
     ) -> TypeExpr {
-        container_method_ty(container, method).unwrap_or_else(|| {
-            self.error(
-                "UNKNOWN_METHOD",
-                sym,
-                span,
-                format!("{container} has no method '{method}'"),
-                vec![],
-            );
-            TypeExpr::Unit
-        })
+        container_method_ty(container, method)
+            .unwrap_or_else(|| self.unknown_method(container, method, sym, span))
+    }
+
+    pub(super) fn unknown_method(
+        &mut self,
+        owner: &str,
+        method: &str,
+        sym: &str,
+        span: Span,
+    ) -> TypeExpr {
+        let checked = method.strip_suffix("_unchecked");
+        let advice = match checked.filter(|name| container_method_ty(owner, name).is_some()) {
+            Some(checked) => vec![format!(
+                "use `{checked}`; the compiler leaves out its check where it is proved"
+            )],
+            None => vec![],
+        };
+        let message = format!("{owner} has no method '{method}'");
+        self.error("UNKNOWN_METHOD", sym, span, message, advice);
+        TypeExpr::Unit
     }
 
     pub(super) fn check_expr_or_pipeline(

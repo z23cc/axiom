@@ -1087,14 +1087,12 @@ impl Checker<'_> {
             Expr::MethodCall {
                 receiver, method, ..
             } => {
-                matches!(method.as_str(), "get" | "get_unchecked")
+                method == "get"
                     && env
                         .get(receiver)
                         .is_some_and(|v| self.is_container_ty(&v.ty))
             }
-            Expr::MethodCallExpr { method, .. } => {
-                matches!(method.as_str(), "get" | "get_unchecked")
-            }
+            Expr::MethodCallExpr { method, .. } => method == "get",
             _ => false,
         }
     }

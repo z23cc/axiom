@@ -7,7 +7,7 @@ use super::*;
 use crate::opt::egraph::{collect_loop_mutated_vars, MutatedVars};
 use crate::opt::generic_fns::{lookup, Env};
 use crate::opt::walk::{expr_parts, stmt_parts, Part};
-use crate::verify::expr_ty::{container_method_ty, vec_elem_ty, DeclaredTypes};
+use crate::verify::expr_ty::{lowered_method_ty, vec_elem_ty, DeclaredTypes};
 
 /// What a function does with its variables.
 #[derive(Default)]
@@ -85,7 +85,7 @@ impl Names {
 
 fn is_vector_method(method: &str) -> bool {
     let mut vectors = ["Vec", "Vec<str>"].into_iter();
-    vectors.any(|vector| container_method_ty(vector, method).is_some())
+    vectors.any(|vector| lowered_method_ty(vector, method).is_some())
 }
 
 /// Whether `method` of a container keeps the elements that it has.

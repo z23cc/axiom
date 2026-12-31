@@ -3560,14 +3560,14 @@ module wave13_fast_math
 fn axpy_fast(y: Vec<f64>, x: Vec<f64>, s: f64) -> f64 {
     let mut acc: f64 = 0.0;
     for i in 0..y.len() {
-        acc = acc + (y.get_unchecked(i) + x.get_unchecked(i) * s);
+        acc = acc + (y.get(i) + x.get(i) * s);
     }
     acc
 }
 fn axpy_strict(y: Vec<f64>, x: Vec<f64>, s: f64) -> f64 {
     let mut acc: f64 = 0.0;
     for i in 0..y.len() {
-        acc = acc + (y.get_unchecked(i) + x.get_unchecked(i) * s);
+        acc = acc + (y.get(i) + x.get(i) * s);
     }
     acc
 }
@@ -3895,7 +3895,7 @@ fn main() -> u64 {
         .unwrap();
     assert!(String::from_utf8_lossy(&la_out.stdout).contains("22000"));
 
-    // 3. Auto-SoA DCE for local bindings (`let p = ps.get_unchecked(i); p.x + p.vx`):
+    // 3. Auto-SoA DCE for local bindings (`let p = ps.get(i); p.x + p.vx`):
     // Only 2 live columns (`x`, `vx`) allocated out of 8 struct fields!
     let soa_bind_src = r#"
 module wave14_soa_bind
@@ -3915,7 +3915,7 @@ fn main() -> u64 {
     }
     let mut sum: f64 = 0.0;
     for i in 0..ps.len() {
-        let p = ps.get_unchecked(i);
+        let p = ps.get(i);
         sum = sum + (p.x + p.vx);
     }
     if sum > 255.99 && sum < 256.01 { 256 } else { 0 }
@@ -4199,7 +4199,7 @@ fn main() -> u64 {
     }
     let mut s: f64 = 0.0;
     for i in 0..bs.len() {
-        let b = bs.get_unchecked(i);
+        let b = bs.get(i);
         s = s + b.x;
     }
     if s > 63.5 { v.len() } else { 0 }
@@ -4587,15 +4587,15 @@ fn simd_loops_kernel(n: u64) -> u64 {
     }
     for i in 0..n {
         // SIMD128 i64x2.add is a wrapping operation.
-        out.set_unchecked(i, a.get_unchecked(i) +% b.get_unchecked(i));
+        out.set(i, a.get(i) +% b.get(i));
     }
     let mut isum: u64 = 0;
     for i in 0..n {
-        isum = isum +% out.get_unchecked(i);
+        isum = isum +% out.get(i);
     }
     let dt: f64 = 0.5;
     for i in 0..n {
-        fout.set_unchecked(i, fa.get_unchecked(i) + fb.get_unchecked(i) * dt);
+        fout.set(i, fa.get(i) + fb.get(i) * dt);
     }
     let fsum = fout.sum();
     let fsum_ok: u64 = if fsum > 27.49 && fsum < 27.51 { 100 } else { 0 };
@@ -4719,7 +4719,7 @@ fn sum_x(n: u64) -> f64 {
     for i in 0..n { ps.push(Particle { x: 1.0, y: 2.0, z: 3.0 }); }
     let mut s: f64 = 0.0;
     for i in 0..n {
-        let p = ps.get_unchecked(i);
+        let p = ps.get(i);
         s = s + p.x;
     }
     s
@@ -4734,7 +4734,7 @@ fn sum_x(n: u64) -> f64 {
     for i in 0..n { ps.push(Particle { x: 1.0, y: 2.0, z: 3.0 }); }
     let mut s: f64 = 0.0;
     for i in 0..n {
-        let p = ps.get_unchecked(i);
+        let p = ps.get(i);
         s = s + p.x + p.y * 0.0 + p.z * 0.0;
     }
     s
@@ -5117,7 +5117,7 @@ fn soa_worker(n: u64) -> f64 {
     for i in 0..n { ps.push(Particle { x: 1.0, y: 2.0, z: 3.0 }); }
     let mut acc: f64 = 0.0;
     for i in 0..n {
-        let p = ps.get_unchecked(i);
+        let p = ps.get(i);
         acc = acc + p.x;
     }
     acc

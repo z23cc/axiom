@@ -929,7 +929,7 @@ impl<'e> Typer<'_, 'e> {
         }
         match types.resolve(&ty) {
             TypeExpr::Str => container_method_ty("str", method),
-            TypeExpr::Named(owner) => container_method_ty(owner, method)
+            TypeExpr::Named(owner) => lowered_method_ty(owner, method)
                 .or_else(|| types.method(owner, method, &mut || self.arg_tys(args)))
                 .or_else(|| types.bound_method(owner, method)),
             TypeExpr::Typestate(owner, arg) => types
@@ -1024,7 +1024,7 @@ impl<'e> Typer<'_, 'e> {
             return Some(types.effect_op(receiver, method)?.ret_ty.clone());
         }
         if types.tables.contains(receiver) {
-            return Some(table_method_ty(receiver, method));
+            return table_method_ty(receiver, method);
         }
         // `Vec<Point>.new()` / `Map<u64, i64>.with_capacity(n)`
         let is_container = container_method_ty(receiver, "len").is_some();
@@ -1262,11 +1262,7 @@ pub(crate) fn container_method_ty(container: &str, method: &str) -> Option<TypeE
             ("Vec<str>", "sort" | "reverse" | "clear") => TypeExpr::Unit,
             ("Vec<str>", "contains") => TypeExpr::Bool,
             ("Vec<str>", "slice") => named("Vec<str>"),
-            ("Vec<str>", "get_unchecked") => elem,
-            ("Vec<str>", "set_unchecked") => TypeExpr::Unit,
             ("Vec<str>", _) => return None,
-            (_, "set_unchecked") => TypeExpr::Unit,
-            (_, "get_unchecked") => elem,
             ("Vec" | "Vec<f64>" | "Vec<u8>" | "Vec<f32>", "bytes") => TypeExpr::U64,
             ("Vec" | "Vec<f64>", "sort" | "reverse" | "clear") => TypeExpr::Unit,
             ("Vec" | "Vec<f64>", "contains") => TypeExpr::Bool,
@@ -1278,8 +1274,6 @@ pub(crate) fn container_method_ty(container: &str, method: &str) -> Option<TypeE
             ("Vec", "any" | "all") => TypeExpr::Bool,
             ("Vec", "find") => TypeExpr::I64,
             ("Vec", "map" | "filter" | "collect" | "slice") => named("Vec"),
-            ("Vec" | "Vec<f64>" | "Vec<u8>" | "Vec<f32>", _) => return None,
-            (_, "__drop") => TypeExpr::Unit,
             _ => return None,
         });
     }
@@ -1296,19 +1290,34 @@ pub(crate) fn container_method_ty(container: &str, method: &str) -> Option<TypeE
     }
     let elem = parse_channel_elem_ty(container)?;
     Some(match method {
-        "send" | "__retain" => TypeExpr::Unit,
+        "send" => TypeExpr::Unit,
         "recv" => elem,
         "len" => TypeExpr::U64,
         _ => return None,
     })
 }
 
-pub(crate) fn table_method_ty(table: &str, method: &str) -> TypeExpr {
+/// What a method of a value of the built-in type `container` returns in a program that the
+/// compiler changed. The methods that only the compiler may call are here, and not in
+/// `container_method_ty`, so the checker knows none of them.
+pub(crate) fn lowered_method_ty(container: &str, method: &str) -> Option<TypeExpr> {
     match method {
+        "get_unchecked" => vec_elem_ty(container),
+        "set_unchecked" => vec_elem_ty(container).map(|_| TypeExpr::Unit),
+        "__drop" | "__retain" => Some(TypeExpr::Unit),
+        _ => container_method_ty(container, method),
+    }
+}
+
+pub(crate) fn table_method_ty(table: &str, method: &str) -> Option<TypeExpr> {
+    Some(match method {
         "insert" => TypeExpr::Key(table.into()),
         "len" | "sum" | "map_reduce_sum_gpu" => TypeExpr::U64,
-        _ => TypeExpr::Unit,
-    }
+        "clear" | "reserve" | "fill_seq" | "add_all" | "map_gpu" | "gpu_apply" | "gpu_apply2" => {
+            TypeExpr::Unit
+        }
+        _ => return None,
+    })
 }
 
 pub(crate) fn map_elem_vec_ty(ty: &TypeExpr) -> TypeExpr {

@@ -5,11 +5,10 @@ use crate::verify::expr_ty::{
     table_method_ty, vec_elem_arg, vec_elem_ty, view_projection_ty, view_receiver, wrong_elem,
 };
 
-// A checked and an unchecked store have the same effect on a borrowed value.
 fn mutates_vector(method: &str) -> bool {
     matches!(
         method,
-        "push" | "set" | "set_unchecked" | "pop" | "reserve" | "sort" | "reverse" | "clear"
+        "push" | "set" | "pop" | "reserve" | "sort" | "reverse" | "clear"
     )
 }
 
@@ -451,9 +450,6 @@ impl Checker<'_> {
                             "Drop is called automatically at scope exit".into(),
                             vec![],
                         );
-                        return TypeExpr::Unit;
-                    }
-                    if method == "__drop" {
                         return TypeExpr::Unit;
                     }
                     if vinfo.moved && !in_contract {
@@ -1042,6 +1038,7 @@ impl Checker<'_> {
                         }
                     }
                     table_method_ty(other, method)
+                        .unwrap_or_else(|| self.unknown_method(other, method, &f.name, *span))
                 } else if other.starts_with("Vec<")
                     && other.ends_with('>')
                     && (method == "new" || method == "with_capacity")
