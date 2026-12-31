@@ -161,12 +161,15 @@ pub(crate) fn modules<'a>(
                 continue;
             }
             let (symbol, private) = if let Item::Impl(i) = item {
-                let target = base_type(&i.target_ty);
-                let private = module
-                    .items
-                    .iter()
-                    .any(|it| fmt::item_name(it) == Some(target))
-                    && is_private(module, target);
+                let private = [&i.target_ty, &i.trait_name].into_iter().any(|ty| {
+                    let name = base_type(ty);
+                    !name.is_empty()
+                        && module
+                            .items
+                            .iter()
+                            .any(|it| fmt::item_name(it) == Some(name))
+                        && is_private(module, name)
+                });
                 let title = if i.trait_name.is_empty() {
                     i.target_ty.clone()
                 } else {
