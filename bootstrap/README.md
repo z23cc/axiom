@@ -83,14 +83,17 @@ through a borrowed parameter.
 
 LLVM supports `Result<Success, Error>` with named records for both payloads.
 Exhaustive matches bind each payload. The `?` operator propagates errors
-across different success types with the same error type. Contracts on
-Result functions remain unsupported.
+across different success types with the same error type. The ledger replay
+example checks both outcomes of a transfer and propagation through `?`.
+Strict verification proves four functions across the two modules. The
+native replay returns 42.
 
 The LLVM backend also supports signed 64-bit integers and named structs
 with `u64`, `bool` and other named struct fields. Recursive layouts are rejected. Ordinary functions pass and return structs by
-value. Bind a returned struct to a local variable before reading its fields. The prover supports flat records containing only `u64` fields.
+value. Bind a returned struct to a local variable before reading its fields.
+The prover supports nested records with `u64` leaves and optional record
+fields, including the ledger's `Option<Event>`.
 Signed proofs cover checked `i64` addition, subtraction and comparisons of like types.
-Nested records and `Option<Record>` remain outside its scope.
 LLVM stores optional records inline and supports exhaustive `Some` and
 `None` matches. Loop exits via `break` and `continue` release local vectors
 and close arenas up to the innermost loop boundary.

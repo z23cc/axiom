@@ -137,10 +137,44 @@ reject_llvm missing_some 'fn bad(x: Option<Event>) -> u64 { match x { None => 0 
 reject_llvm duplicate 'fn bad(x: Option<Event>) -> u64 { match x { None => 0, Some(e) => e.amount, None => 1 } }' \
     2 'duplicate Option match arm' MATCH_UNREACHABLE
 
-# Rust accepts these declarations, but bootstrap stores records inline and restricts contracts.
+# Bootstrap stores records inline.
 reject_llvm recursive 'struct Node { next: Option<Node> }' 3 'recursive struct' accepted
-reject_llvm contract 'fn bad(x: Option<Event>) -> u64 ensures |r| { r == 1 } { 1 }' \
-    3 'struct contracts require only u64 fields' accepted
+
+cat > "$out/contract.ax" <<'AX'
+module contract
+struct Event { amount: u64 }
+fn amount(x: Option<Event>) -> u64
+    ensures |r| { match x { Some(e) => r == e.amount, None => r == 0 } }
+{
+    match x { None => 0, Some(e) => e.amount }
+}
+fn main() -> u64 { 0 }
+AX
+sed 's/r == 0/r == 1/' "$out/contract.ax" > "$out/wrong_none.ax"
+
+expect() {
+    expected=$1
+    pattern=$2
+    shift 2
+    status=0
+    "$@" > "$out/log" 2>&1 || status=$?
+    if [ "$status" -ne "$expected" ] || ! grep -Eq "$pattern" "$out/log"; then
+        printf '%s: expected exit %s and /%s/, got exit %s\n' "$*" "$expected" "$pattern" "$status" >&2
+        cat "$out/log" >&2
+        exit 1
+    fi
+}
+
+if [ -n "${AXIOM:-}" ]; then
+    expect 0 'Proven .*amount#' "$AXIOM" check "$out/contract.ax"
+    expect 2 'postcondition_violated' "$AXIOM" check "$out/wrong_none.ax"
+fi
+expect 0 'Z3 Formal Verification: PROVEN functions: 1$' "$compiler" --verify-only "$out/contract.ax"
+expect 0 'Z3 Formal Verification: PROVEN functions: 1$' "$compiler" --llvm "$out/contract.ax" "$out/contract.ll"
+failure="Proof FAILED .*counterexample found.*\`amount\`"
+expect 5 "$failure" "$compiler" --verify-only "$out/wrong_none.ax"
+expect 5 "$failure" "$compiler" --llvm "$out/wrong_none.ax" "$out/wrong_none.ll"
+test ! -e "$out/wrong_none.ll"
 
 cat > "$out/signature.ax" <<'AX'
 module signature

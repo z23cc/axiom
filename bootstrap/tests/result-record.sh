@@ -182,16 +182,43 @@ reject wrong_pattern 'fn bad(x: Result<State, LedgerError>) -> u64 {
 }' \
     3 'expected Result<State, LedgerError>, found Result<Other, LedgerError>' TYPE_MISMATCH
 
-# Reject unsupported contracts both at the signature and inside a scalar function.
-reject contract 'fn bad(x: Result<State, LedgerError>) -> u64 ensures |r| { r == 1 } { 1 }' \
-    3 'contracts for functions using Result' accepted
-expect 3 'contracts for functions using Result' "$compiler" --verify-only "$out/contract.ax"
-reject proof 'fn load() -> Result<State, LedgerError> { Ok(new State { left: 42 }) }
-fn bad() -> u64 ensures |r| { r == 42 } {
+# Prove a Result parameter and a scalar function matching a constructor call.
+cat > "$out/contract.ax" <<'AX'
+module contract
+struct State { left: u64 }
+struct LedgerError { code: u64 }
+fn read(x: Result<State, LedgerError>) -> u64
+    ensures |r| { match x { Ok(s) => r == s.left, Err(e) => r == e.code } }
+{
+    match x { Err(e) => e.code, Ok(s) => s.left }
+}
+fn load() -> Result<State, LedgerError> { Ok(new State { left: 42 }) }
+fn balance() -> u64 ensures |r| { r == 42 } {
     match load() { Ok(s) => s.left, Err(_) => 0 }
-}' \
-    5 "UNPROVEN \`bad\`" accepted
-expect 5 "UNPROVEN \`bad\`" "$compiler" --verify-only "$out/proof.ax"
+}
+fn main() -> u64 { 0 }
+AX
+sed 's/r == e\.code/r != e.code/' "$out/contract.ax" > "$out/wrong_code.ax"
+sed 's/r == 42/r == 43/' "$out/contract.ax" > "$out/wrong_balance.ax"
+if [ -n "${AXIOM:-}" ]; then
+    expect 0 'Proven' "$AXIOM" check "$out/contract.ax"
+    for fn in read balance; do
+        grep -q "Proven .*$fn#" "$out/log" || { cat "$out/log" >&2; exit 1; }
+    done
+    for name in wrong_code wrong_balance; do
+        expect 2 'postcondition_violated' "$AXIOM" check "$out/$name.ax"
+    done
+fi
+expect 0 'Z3 Formal Verification: PROVEN functions: 2' "$compiler" --verify-only "$out/contract.ax"
+expect 0 'Z3 Formal Verification: PROVEN functions: 2' "$compiler" --llvm "$out/contract.ax" "$out/contract.ll"
+for name in wrong_code wrong_balance; do
+    case $name in
+        wrong_code) failure="Proof FAILED (counterexample found) for \`read\`" ;;
+        wrong_balance) failure="UNPROVEN \`balance\`: the contracts of the functions that it calls do not imply it" ;;
+    esac
+    expect 5 "$failure" "$compiler" --verify-only "$out/$name.ax"
+    expect 5 "$failure" "$compiler" --llvm "$out/$name.ax" "$out/rejected"
+done
 
 cat > "$out/signature.ax" <<'AX'
 module signature
@@ -204,4 +231,4 @@ for backend in --wasm --arm64 --x86_64; do
     expect 6 'use --llvm' "$compiler" "$backend" "$out/signature.ax" "$out/rejected"
 done
 
-echo 'PASS Result record payloads, error propagation, exhaustive match and proof rejection'
+echo 'PASS Result record payloads, error propagation, exhaustive match and contracts'

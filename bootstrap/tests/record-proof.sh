@@ -74,9 +74,12 @@ fn main() -> u64 { 0 }
 AX
 cat "$out/types" - > "$out/nested.ax" <<'AX'
 struct Wrapped { state: State, tag: u64 }
-fn wrap(s: State) -> Wrapped ensures |r| { r.tag == 0 } { new Wrapped { state: s, tag: 0 } }
+fn wrap(s: State) -> Wrapped
+    ensures |r| { r.tag == 0 && r.state.left == s.left }
+{ new Wrapped { state: s, tag: 0 } }
 fn main() -> u64 { 0 }
 AX
+sed 's/r\.state\.left/r.state.right/' "$out/nested.ax" > "$out/wrong_nested.ax"
 
 if [ -n "${AXIOM:-}" ]; then
     expect 0 'Proven .*main#' "$AXIOM" check "$out/transfer.ax"
@@ -90,6 +93,7 @@ if [ -n "${AXIOM:-}" ]; then
     expect 2 '\[RETURN_TYPE_MISMATCH\]' "$AXIOM" check "$out/return_type.ax"
     expect 0 'Proven .*get#' "$AXIOM" check "$out/mixed.ax"
     expect 0 'Proven .*wrap#' "$AXIOM" check "$out/nested.ax"
+    expect 2 'postcondition_violated' "$AXIOM" check "$out/wrong_nested.ax"
 fi
 
 expect 0 'Z3 Formal Verification: PROVEN functions: 2$' "$compiler" --verify-only "$out/transfer.ax"
@@ -117,8 +121,9 @@ done
 for name in argument_type return_type; do
     reject "$name" 3 'expected Command, found Event'
 done
-for name in mixed nested; do
-    reject "$name" 3 'struct contracts require only u64 fields'
-done
+reject mixed 3 'struct contracts require only u64 fields'
+expect 0 'Z3 Formal Verification: PROVEN functions: 1$' "$compiler" --verify-only "$out/nested.ax"
+expect 0 'Z3 Formal Verification: PROVEN functions: 1$' "$compiler" --llvm "$out/nested.ax" "$out/nested.ll"
+reject wrong_nested 5 "Proof FAILED .*counterexample found.*\`wrap\`"
 
-echo 'PASS flat u64 record contracts and ledger transfer'
+echo 'PASS flat and nested u64 record contracts and ledger transfer'
