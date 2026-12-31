@@ -437,7 +437,13 @@ fn emit_bulk_call(tbl: u64, target: u64, args: u64) -> u64
         return 0;
     }
     // Evaluate each value once before loading the table: an argument may grow it.
-    let values = emit_args(ListItems[args].next);
+    let mut value_args = ListItems[args].next;
+    let mut kernel: u64 = 0;
+    if target == 7 {
+        kernel = AstNodes[ListItems[value_args].node_id].e;
+        value_args = ListItems[value_args].next;
+    }
+    let values = emit_args(value_args);
     let base = new_tmp();
     Out.str("load ptr, ptr ");
     emit_table_col(tbl, 0);
@@ -454,11 +460,21 @@ fn emit_bulk_call(tbl: u64, target: u64, args: u64) -> u64
         Out.str(")\n");
         return total;
     }
-    Out.str("  call void @ax.map(ptr ");
+    if target == 7 {
+        Out.str("  call void @ax.apply");
+        Out.u64(Fns[kernel].param_count);
+        Out.str("(ptr ");
+        emit_fn_name(kernel);
+        Out.str(", ptr ");
+    } else {
+        Out.str("  call void @ax.map(ptr ");
+    }
     emit_tmp(base);
     Out.str(", i64 ");
     emit_tmp(len);
-    Out.str(", ");
+    if values != 0 {
+        Out.str(", ");
+    }
     if target == 5 {
         Out.str("i64 1, ");
     }
@@ -1142,10 +1158,33 @@ fn emit_bulk_helpers()
     Out.str("  %next = add i64 %i, 1\n  %more = icmp ult i64 %next, %n\n  br i1 %more, label %loop, label %finish\nfinish:\n");
     Out.str("  store i64 %end, ptr %len\n  br label %done\ndone:\n  ret void\n}\n\n");
 
-    Out.str("define internal void @ax.map(ptr %base, i64 %n, i64 %mul, i64 %add) {\nentry:\n");
+    emit_map_helper(0);
+    emit_map_helper(1);
+    emit_map_helper(2);
+}
+
+// Arity zero is the built-in affine map. User kernels use the ordinary
+// function ABI so each row goes through the function's requires checks.
+fn emit_map_helper(arity: u64)
+    uses { Out }
+{
+    if arity == 0 {
+        Out.str("define internal void @ax.map(ptr %base, i64 %n, i64 %mul, i64 %add) {\nentry:\n");
+    } else if arity == 1 {
+        Out.str("define internal void @ax.apply1(ptr %kernel, ptr %base, i64 %n) {\nentry:\n");
+    } else {
+        Out.str("define internal void @ax.apply2(ptr %kernel, ptr %base, i64 %n, i64 %arg) {\nentry:\n");
+    }
     Out.str("  %empty = icmp eq i64 %n, 0\n  br i1 %empty, label %done, label %loop\nloop:\n");
     Out.str("  %i = phi i64 [ 0, %entry ], [ %next, %loop ]\n  %p = getelementptr inbounds i64, ptr %base, i64 %i\n");
-    Out.str("  %x = load i64, ptr %p\n  %product = mul i64 %x, %mul\n  %value = add i64 %product, %add\n");
+    Out.str("  %x = load i64, ptr %p\n");
+    if arity == 0 {
+        Out.str("  %product = mul i64 %x, %mul\n  %value = add i64 %product, %add\n");
+    } else if arity == 1 {
+        Out.str("  %value = call i64 %kernel(i64 %x)\n");
+    } else {
+        Out.str("  %value = call i64 %kernel(i64 %x, i64 %arg)\n");
+    }
     Out.str("  store i64 %value, ptr %p\n  %next = add i64 %i, 1\n  %more = icmp ult i64 %next, %n\n");
     Out.str("  br i1 %more, label %loop, label %done\ndone:\n  ret void\n}\n\n");
 }

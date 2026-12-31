@@ -841,6 +841,7 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
     uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Fns, Io, Out, Console }
 {
     let first_node = AstNodes.len();
+    let is_gpu = self_ty == 0 && eat(90);
     let _fk = expect(2, "`fn`");
     let name = expect(20, "the name of a function");
     let count = parse_params(self_ty);
@@ -902,7 +903,7 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
         }
     }
     let body = parse_block(true);
-    let _f = Fns.insert(name, mi, params, count, body, ret, req_head, ens_head, ens_tok, uses_head, self_ty, impl_id, 0, 0, first_node, AstNodes.len(), 0);
+    let _f = Fns.insert(name, mi, params, count, body, ret, req_head, ens_head, ens_tok, uses_head, self_ty, impl_id, 0, 0, first_node, AstNodes.len(), 0, is_gpu);
 }
 
 fn parse_trait()
@@ -991,7 +992,7 @@ fn parse_all()
         let k = peek_k();
         if k == 1 || (k == 20 && tok_is(State[0].pos, "pure")) {
             mi = parse_module_head();
-        } else if k == 2 {
+        } else if k == 2 || k == 90 {
             parse_fn(mi, 0, 0);
         } else if k == 80 {
             parse_enum();

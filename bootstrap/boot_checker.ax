@@ -342,6 +342,28 @@ fn check_variable_method(nid: u64, sy: u64) -> u64
     check_call(nid, AstNodes[nid].a, fi, AstNodes[nid].b, AstNodes[nid].c, Params[Fns[fi].param_head].next, Fns[fi].param_count - 1)
 }
 
+fn check_kernel(nid: u64, arity: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Fns, Io, Out, Console }
+{
+    let tok = AstNodes[nid].tok;
+    if AstNodes[nid].kind != 2 {
+        refuse(tok, "expected the name of a `@gpu fn`");
+    }
+    let fi1 = fn_lookup(tok);
+    if fi1 == 0 {
+        refuse_name(tok, "undefined @gpu function ", "");
+    }
+    let fi = fi1 - 1;
+    if !Fns[fi].is_gpu {
+        refuse_name(tok, "`gpu_apply` requires a `@gpu fn`, found ", "");
+    }
+    if Fns[fi].param_count != arity {
+        refuse_name(tok, "", " is called with another number of arguments than it has parameters");
+    }
+    AstNodes[nid].kind = 70;
+    AstNodes[nid].e = fi;
+}
+
 fn check_bulk_method(nid: u64, tbl: u64, target: u64, arity: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
@@ -350,7 +372,8 @@ fn check_bulk_method(nid: u64, tbl: u64, target: u64, arity: u64) -> u64
     if Tables[tbl].col_count != 1 || Params[col].ty != 2 {
         refuse_name(meth, "", " requires a table with a single u64 column in the self-hosted subset");
     }
-    if AstNodes[nid].c != arity {
+    let count = AstNodes[nid].c;
+    if count != arity && !(target == 7 && count == arity + 1) {
         refuse_name(meth, "", " is called with another number of arguments than it has parameters");
     }
     let mut cur = AstNodes[nid].b;
@@ -364,6 +387,10 @@ fn check_bulk_method(nid: u64, tbl: u64, target: u64, arity: u64) -> u64
         if !same_tok(tok, Params[col].name_tok) {
             refuse_name(tok, "the table has no column ", "");
         }
+        cur = ListItems[cur].next;
+    }
+    if target == 7 {
+        check_kernel(ListItems[cur].node_id, count - 1);
         cur = ListItems[cur].next;
     }
     while cur != 0 {
@@ -403,13 +430,16 @@ fn check_table_method(nid: u64, tbl: u64) -> u64
     if tok_is(meth, "sum") {
         return check_bulk_method(nid, tbl, 6, 1);
     }
+    if tok_is(meth, "gpu_apply") {
+        return check_bulk_method(nid, tbl, 7, 2);
+    }
+    if !tok_is(meth, "len") && !tok_is(meth, "clear") {
+        refuse_name(meth, "table method ", " is not in the self-hosted subset");
+    }
     check_args(meth, args, count, 0, 0);
     if tok_is(meth, "len") {
         AstNodes[nid].e = 1;
         return 2;
-    }
-    if !tok_is(meth, "clear") {
-        refuse_name(meth, "table method ", " is not in the self-hosted subset");
     }
     1
 }
@@ -1114,6 +1144,17 @@ fn check_fn(fi: u64)
         refuse_name(name, "", " is defined twice");
     }
     let mut cur = Fns[fi].uses_head;
+    if Fns[fi].is_gpu {
+        if cur != 0 {
+            refuse_name(name, "@gpu fn ", " must be pure (cannot declare effects in `uses`)");
+        }
+        let first = Fns[fi].param_head;
+        if Fns[fi].param_count < 1 || Fns[fi].param_count > 2
+            || Params[first].ty != 2 || (Params[first].next != 0 && Params[Params[first].next].ty != 2)
+            || Fns[fi].ret != 2 {
+            refuse_name(name, "@gpu fn ", " must take one or two u64 parameters and return u64 in the self-hosted subset");
+        }
+    }
     if cur != 0 && LoadedMods[Fns[fi].module_id].is_pure {
         refuse_name(name, "a pure module cannot have effects, but ", " declares non-empty `uses`");
     }
@@ -1281,6 +1322,9 @@ fn check_backend(backend: u64)
     let _m = find_main();
     let mut fi: u64 = 0;
     while fi < Fns.len() {
+        if backend != 0 && Fns[fi].is_gpu {
+            refuse_name(Fns[fi].name_tok, "@gpu fn ", " is not in the subset of this backend: use --llvm");
+        }
         if backend != 0 && has_vec_param(Fns[fi].param_head) {
             refuse_name(Fns[fi].name_tok, "", " has a Vec<u64> parameter: use --llvm");
         }

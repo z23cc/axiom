@@ -633,12 +633,14 @@ fn report_proofs(proven: u64, verify_only: bool)
         let mut nid = Fns[fi].first_node;
         while Fns[fi].proof == 0 && nid < Fns[fi].last_node {
             let is_method = AstNodes[nid].kind == 7 && AstNodes[nid].d == 4;
-            if (is_method || AstNodes[nid].kind == 4) && Fns[AstNodes[nid].e].req_head != 0 {
+            let is_kernel = AstNodes[nid].kind == 70;
+            if (is_method || is_kernel || AstNodes[nid].kind == 4) && Fns[AstNodes[nid].e].req_head != 0 {
                 let mut name = AstNodes[nid].tok;
                 if is_method {
                     name = AstNodes[nid].a;
                 }
-                if is_method || !prove_call_inputs(fi, nid) {
+                // Table rows are runtime inputs, outside the prover's scalar model.
+                if is_method || is_kernel || !prove_call_inputs(fi, nid) {
                     if verify_only {
                         refuse_name(name, "UNPROVEN `requires` of ", ": could not prove the precondition from the caller's inputs");
                     }
