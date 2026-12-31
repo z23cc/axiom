@@ -127,3 +127,330 @@ long long axredis_get(int pool, const char *key) { return run(pool, GET_VALUE, k
 int axredis_len(long long handle) { return field_length(handle); }
 int axredis_byte(long long handle, int index) { return field_byte(handle, index); }
 int axredis_free(long long handle) { return field_free(handle); }
+
+// Share result.h's field_lock and monotonic last_id with scalar GET, so
+// handles cannot alias across kinds. Never hold this lock across Redis I/O.
+enum { MAX_ARGS = 64, MAX_COMMANDS = 64, MAX_REPLIES = 64 };
+typedef struct {
+    long long id;
+    int argc, busy;
+    const char *argv[MAX_ARGS + 1];
+} Command;
+
+typedef struct {
+    long long id;
+    redisReply *root, *node;
+} Reply;
+
+typedef struct {
+    long long id;
+    Slot *slot;
+    int busy;
+} Transaction;
+
+static Command commands[MAX_COMMANDS];
+static Reply replies[MAX_REPLIES];
+static Transaction transactions[MAX_CONNECTIONS];
+
+static Command *find_command(long long id) {
+    if (id > 0)
+        for (int i = 0; i < MAX_COMMANDS; i++)
+            if (commands[i].id == id) return &commands[i];
+    return NULL;
+}
+
+long long axredis_prepare(const char *name, int argc) {
+    // Only data commands: caller-controlled session state could escape to
+    // another borrower or end a pinned transaction behind the driver's back.
+    static const char *const names[] = {
+        "SET", "GET", "MSET", "MGET", "DEL", "EXISTS", "INCR", "INCRBY", "DECR",
+        "EXPIRE", "TTL", "HSET", "HGET", "HMGET", "HGETALL", "HDEL",
+        "LPUSH", "RPUSH", "LRANGE", "LLEN", "SADD", "SMEMBERS", "SREM", "PING", NULL
+    };
+    if (!name || argc < 0 || argc > MAX_ARGS) return -1;
+    int n = 0;
+    while (names[n] && strcmp(names[n], name)) n++;
+    if (!names[n]) return -1;
+
+    pthread_mutex_lock(&field_lock);
+    long long result = -3;
+    for (int i = 0; i < MAX_COMMANDS && last_id < LLONG_MAX; i++) {
+        if (commands[i].id) continue;
+        result = ++last_id;
+        commands[i] = (Command){.id = result, .argc = argc + 1, .argv = {names[n]}};
+        break;
+    }
+    pthread_mutex_unlock(&field_lock);
+    return result;
+}
+
+int axredis_bind(long long command, int index, const char *value) {
+    if (!value) return -1;
+    pthread_mutex_lock(&field_lock);
+    Command *cmd = find_command(command);
+    int result = -1;
+    if (cmd && cmd->busy) result = -3;
+    else if (cmd) {
+        result = -2;
+        if (index >= 0 && index < cmd->argc - 1) {
+            size_t size = strlen(value) + 1;
+            char *copy = malloc(size);
+            if (copy) {
+                memcpy(copy, value, size);
+                free((void *)cmd->argv[index + 1]);
+                cmd->argv[index + 1] = copy;
+                result = 0;
+            }
+        }
+    }
+    pthread_mutex_unlock(&field_lock);
+    return result;
+}
+
+int axredis_command_free(long long command) {
+    pthread_mutex_lock(&field_lock);
+    Command *cmd = find_command(command);
+    int result = -1;
+    if (cmd && cmd->busy) result = -3;
+    else if (cmd) {
+        for (int i = 1; i < cmd->argc; i++) free((void *)cmd->argv[i]);
+        *cmd = (Command){0};
+        result = 0;
+    }
+    pthread_mutex_unlock(&field_lock);
+    return result;
+}
+
+static int claim_command(long long id, Command **out) {
+    Command *cmd = find_command(id);
+    if (!cmd) return -1;
+    if (cmd->busy) return -3;
+    for (int i = 1; i < cmd->argc; i++)
+        if (!cmd->argv[i]) return -1;
+    cmd->busy = 1;
+    *out = cmd;
+    return 0;
+}
+
+// Reserve before sending a possibly mutating command. A reserved handle
+// isn't readable until its reply is published.
+static Reply *reserve_reply(void) {
+    for (int i = 0; i < MAX_REPLIES && last_id < LLONG_MAX; i++) {
+        if (replies[i].id) continue;
+        replies[i].id = ++last_id;
+        return &replies[i];
+    }
+    return NULL;
+}
+
+static long long publish(Reply *out, redisReply *root) {
+    if (!root) {
+        *out = (Reply){0};
+        return -2;
+    }
+    out->root = out->node = root;
+    return out->id;
+}
+
+static redisReply *send_command(Slot *slot, Command *cmd) {
+    return redisCommandArgv(slot->conn, cmd->argc, cmd->argv, NULL);
+}
+
+long long axredis_execute(int pool, long long command) {
+    pthread_mutex_lock(&field_lock);
+    Command *cmd;
+    int status = claim_command(command, &cmd);
+    Reply *out = NULL;
+    if (!status && !(out = reserve_reply())) {
+        cmd->busy = 0;
+        status = -3;
+    }
+    pthread_mutex_unlock(&field_lock);
+    if (status) return status;
+
+    Slot *slot;
+    status = acquire(pool, &slot);
+    redisReply *reply = NULL;
+    if (!status) {
+        reply = send_command(slot, cmd);
+        release(slot, !reply);
+    }
+    pthread_mutex_lock(&field_lock);
+    cmd->busy = 0;
+    long long result = publish(out, reply);
+    pthread_mutex_unlock(&field_lock);
+    return status ? status : result;
+}
+
+static Reply *find_reply(long long id) {
+    if (id > 0)
+        for (int i = 0; i < MAX_REPLIES; i++)
+            if (replies[i].id == id && replies[i].node) return &replies[i];
+    return NULL;
+}
+
+long long axredis_reply_at(long long reply, int index) {
+    pthread_mutex_lock(&field_lock);
+    Reply *parent = find_reply(reply);
+    long long result = -1;
+    if (parent) {
+        redisReply *node = parent->node;
+        result = -2;
+        if (node->type == REDIS_REPLY_ARRAY && index >= 0 && (size_t)index < node->elements) {
+            Reply *child = reserve_reply();
+            result = -3;
+            if (child) {
+                child->root = parent->root;
+                child->node = node->element[index];
+                result = child->id;
+            }
+        }
+    }
+    pthread_mutex_unlock(&field_lock);
+    return result;
+}
+
+enum Property { TYPE, COUNT, INTEGER, LENGTH, BYTE };
+
+static long long read_reply(long long id, enum Property property, int index) {
+    pthread_mutex_lock(&field_lock);
+    Reply *reply = find_reply(id);
+    long long result = -1;
+    if (reply) {
+        redisReply *node = reply->node;
+        result = -2;
+        if (property == TYPE) result = node->type;
+        else if (property == COUNT && node->type == REDIS_REPLY_ARRAY && node->elements <= INT_MAX)
+            result = (int)node->elements;
+        else if (property == INTEGER && node->type == REDIS_REPLY_INTEGER) result = node->integer;
+        else if (node->type == REDIS_REPLY_STRING || node->type == REDIS_REPLY_STATUS ||
+                 node->type == REDIS_REPLY_ERROR) {
+            if (property == LENGTH && node->len <= INT_MAX) result = (int)node->len;
+            if (property == BYTE && index >= 0 && (size_t)index < node->len)
+                result = (unsigned char)node->str[index];
+        }
+    }
+    pthread_mutex_unlock(&field_lock);
+    return result;
+}
+
+int axredis_reply_type(long long reply) { return (int)read_reply(reply, TYPE, 0); }
+int axredis_reply_count(long long reply) { return (int)read_reply(reply, COUNT, 0); }
+long long axredis_reply_integer(long long reply) { return read_reply(reply, INTEGER, 0); }
+int axredis_reply_len(long long reply) { return (int)read_reply(reply, LENGTH, 0); }
+int axredis_reply_byte(long long reply, int index) { return (int)read_reply(reply, BYTE, index); }
+
+int axredis_reply_free(long long reply) {
+    pthread_mutex_lock(&field_lock);
+    Reply *entry = find_reply(reply);
+    redisReply *root = NULL;
+    if (entry) {
+        root = entry->root;
+        *entry = (Reply){0};
+        // Each child retains the hiredis tree even after its parent is freed.
+        for (int i = 0; i < MAX_REPLIES; i++)
+            if (replies[i].root == root) { root = NULL; break; }
+    }
+    pthread_mutex_unlock(&field_lock);
+    if (root) freeReplyObject(root);
+    return entry ? 0 : -1;
+}
+
+static redisReply *control(Slot *slot, const char *name) {
+    return redisCommandArgv(slot->conn, 1, &name, NULL);
+}
+
+static int status_is(redisReply *reply, const char *expected) {
+    return reply && reply->type == REDIS_REPLY_STATUS && reply->len == strlen(expected) &&
+           !memcmp(reply->str, expected, reply->len);
+}
+
+long long axredis_multi(int pool) {
+    Slot *slot;
+    int status = acquire(pool, &slot);
+    if (status) return status;
+    pthread_mutex_lock(&field_lock);
+    long long id = last_id < LLONG_MAX ? ++last_id : -3;
+    pthread_mutex_unlock(&field_lock);
+    if (id < 0) {
+        release(slot, 0);
+        return id;
+    }
+
+    redisReply *reply = control(slot, "MULTI");
+    int ok = status_is(reply, "OK");
+    int failed = !ok && (!reply || reply->type != REDIS_REPLY_ERROR);
+    if (reply) freeReplyObject(reply);
+    if (!ok) {
+        release(slot, failed);
+        return -2;
+    }
+
+    // One entry per slot. The pool keeps the slot busy until termination.
+    pthread_mutex_lock(&field_lock);
+    transactions[slot - slots] = (Transaction){.id = id, .slot = slot};
+    pthread_mutex_unlock(&field_lock);
+    return id;
+}
+
+static Transaction *find_transaction(long long id) {
+    if (id > 0)
+        for (int i = 0; i < MAX_CONNECTIONS; i++)
+            if (transactions[i].id == id) return &transactions[i];
+    return NULL;
+}
+
+int axredis_queue(long long tx, long long command) {
+    pthread_mutex_lock(&field_lock);
+    Transaction *transaction = find_transaction(tx);
+    Command *cmd;
+    int status = !transaction ? -1 : transaction->busy ? -3 : claim_command(command, &cmd);
+    if (!status) transaction->busy = 1;
+    pthread_mutex_unlock(&field_lock);
+    if (status) return status;
+
+    Slot *slot = transaction->slot;
+    redisReply *reply = send_command(slot, cmd);
+    int queued = status_is(reply, "QUEUED");
+    // A Redis queue error leaves MULTI active. Let the caller DISCARD or
+    // obtain the server's EXECABORT. Never reuse a slot of unknown state.
+    int failed = !queued && (!reply || reply->type != REDIS_REPLY_ERROR);
+    if (reply) freeReplyObject(reply);
+    pthread_mutex_lock(&field_lock);
+    cmd->busy = 0;
+    if (failed) *transaction = (Transaction){0};
+    else transaction->busy = 0;
+    pthread_mutex_unlock(&field_lock);
+    if (failed) release(slot, 1);
+    return queued ? 0 : -2;
+}
+
+static long long finish_transaction(long long tx, int execute) {
+    pthread_mutex_lock(&field_lock);
+    Transaction *transaction = find_transaction(tx);
+    Reply *out = NULL;
+    int status = !transaction ? -1 : transaction->busy ? -3 : 0;
+    if (!status && execute && !(out = reserve_reply())) status = -3;
+    if (!status) transaction->busy = 1;
+    pthread_mutex_unlock(&field_lock);
+    if (status) return status;
+
+    Slot *slot = transaction->slot;
+    redisReply *reply = control(slot, execute ? "EXEC" : "DISCARD");
+    // A rejected control command (e.g. ACL denial) may leave MULTI active.
+    int ended = execute
+        ? reply && (reply->type == REDIS_REPLY_ARRAY || reply->type == REDIS_REPLY_NIL ||
+                    (reply->type == REDIS_REPLY_ERROR && !strncmp(reply->str, "EXECABORT ", 10)))
+        : status_is(reply, "OK");
+
+    pthread_mutex_lock(&field_lock);
+    *transaction = (Transaction){0};
+    long long result = execute ? publish(out, reply) : ended ? 0 : -2;
+    pthread_mutex_unlock(&field_lock);
+    if (!execute && reply) freeReplyObject(reply);
+    release(slot, !ended);
+    return result;
+}
+
+long long axredis_exec(long long tx) { return finish_transaction(tx, 1); }
+int axredis_discard(long long tx) { return (int)finish_transaction(tx, 0); }
