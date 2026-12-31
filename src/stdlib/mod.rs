@@ -807,6 +807,9 @@ fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
             out.insert(NEEDS_DESUGAR.into());
         }
     }
+    if shorthand::is_below_zero(e) {
+        out.insert(NEEDS_DESUGAR.into());
+    }
     if let Expr::MethodCall { method, .. } | Expr::MethodCallExpr { method, .. } = e {
         match method.as_str() {
             "get_opt" | "find_opt" | "find_byte_opt" => {

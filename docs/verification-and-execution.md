@@ -379,7 +379,9 @@ For `u64` and `i64`, binary `+`, `-` and `*` check overflow. Use `+%`, `-%` and 
 
 An integer literal in an `i64` context must be in the range `-9223372036854775808` through `9223372036854775807`. This applies on either side of a binary operator with an `i64` operand. Assigning an existing `u64` variable to an `i64` preserves all 64 bits. To interpret a larger positive literal as a signed bit pattern, write `I64.from_bits(18446744073709551615)`, which gives `-1`.
 
-An integer operation uses the types of its operands. For example, in a function returning `i64`, `(if b { 0 } else { U64.MAX }) >> 63` shifts an unsigned value and returns 1 when `b` is false. To shift the same bits as a signed value, use `I64.from_bits(U64.MAX) >> 63`, which gives -1.
+A calculation that only has literals, such as `0 - 7` or `(2 - 9) * 3`, is signed where the program needs an `i64`: in an argument, an element, a key, a field, a result, a variable with that type, or next to an `i64` operand. So `m.set(1, 0 - 7)` on a `Map<u64, i64>` stores -7. Without such a place it is a `u64`, and `let y = 0 - 7;` faults.
+
+An integer operation uses the types of its operands. A `u64` variable in it stays a `u64`: with `k: u64`, `let y: i64 = 0 - k;` faults if `k` is not 0. For example, in a function returning `i64`, `(if b { 0 } else { U64.MAX }) >> 63` shifts an unsigned value and returns 1 when `b` is false. To shift the same bits as a signed value, use `I64.from_bits(U64.MAX) >> 63`, which gives -1.
 
 On `Vec<u64>`, `Vec<i64>` and `Vec<u8>`, `v.wrapping_sum()` returns the low 64 bits of the total. The result is `i64` for signed elements and `u64` otherwise. Floating-point vectors use `v.sum()` and return an `f64`. A pipeline such as `v.map(|x| x).sum()` checks for overflow, as does a loop with ordinary `+`.
 

@@ -8,6 +8,8 @@
 //! A type that is not known yet is a variable `?n`, a name that a program cannot write. The place
 //! of a value, the value in it and the other branches of an `if` or `match` all decide it. What a
 //! statement leaves open is an error: a later use of a variable never decides its type.
+//!
+//! The place also decides that `0 - 7` is signed. It becomes `-7` where the program needs an `i64`.
 
 mod elements;
 mod places;
@@ -16,6 +18,7 @@ use crate::ast::*;
 use crate::opt::contracts::Refinements;
 use crate::opt::generic_types::{parse_generic_inst_str, subst_type_expr, unlabelled};
 use crate::opt::walk::each_enum;
+use crate::verify::builtins::lookup;
 use crate::verify::check::{parse_channel_elem_ty, parse_map_kv_tys, Diagnostic};
 use crate::verify::expr_ty::{
     closure_sig, hides_fn, pipeline_elem_ty, vec_elem_arg, vec_elem_ty, DeclaredTypes, TryKind,
@@ -689,12 +692,7 @@ impl<'a> Desugar<'a> {
                         self.decls.types.field(table, field).cloned()
                     }
                     LValue::Index { base, index, span } => {
-                        let key = self.in_scope(base).flatten().and_then(|ty| {
-                            let TypeExpr::Named(n) = self.decls.types.resolve(&ty) else {
-                                return None;
-                            };
-                            Some(parse_map_kv_tys(n)?.0)
-                        });
+                        let key = self.map_key(base);
                         self.place(index, key.as_ref(), Known::ToRunOnly);
                         let place = Expr::TableIndex {
                             table: base.clone(),
@@ -762,6 +760,10 @@ impl<'a> Desugar<'a> {
                 self.expr(start, None);
                 self.expr(end, None);
                 let ty = self.decls.types.range_ty(start, end, &|n| self.in_scope(n));
+                if self.is_signed(&ty) {
+                    make_signed(start);
+                    make_signed(end);
+                }
                 self.loop_body(var, Some(ty), body);
             }
             Stmt::ForIn {
@@ -778,6 +780,15 @@ impl<'a> Desugar<'a> {
             Stmt::ExprStmt { expr, .. } => {
                 self.expr(expr, None);
             }
+        }
+    }
+
+    /// The type of a key of the map in the variable `name`.
+    fn map_key(&self, name: &str) -> Option<TypeExpr> {
+        let ty = self.in_scope(name).flatten()?;
+        match self.decls.types.resolve(&ty) {
+            TypeExpr::Named(n) => Some(parse_map_kv_tys(n)?.0),
+            _ => None,
         }
     }
 
@@ -800,17 +811,28 @@ impl<'a> Desugar<'a> {
 
     // Expressions.
 
+    fn is_signed(&self, ty: &TypeExpr) -> bool {
+        self.decls.types.is_i64(&self.known(ty))
+    }
+
     /// Replaces the shorthands in `e`, which is in a place of type `expected`. The result is the
     /// type of `e` itself, or `None` if it is not known.
     fn expr(&mut self, e: &mut Expr, expected: Option<&TypeExpr>) -> Option<TypeExpr> {
         let written = self.written.len();
+        let is_signed_place = expected.is_some_and(|ty| self.is_signed(ty));
+        if is_signed_place {
+            make_signed(e);
+        }
         let ty = self.expr_in_place(e, expected);
+        if !is_signed_place && ty.as_ref().is_some_and(|ty| self.is_signed(ty)) {
+            make_signed(e);
+        }
         self.check_after(e, written, ty.as_ref());
         let ty = ty?;
         if let Some(expected) = expected {
             let known = [expected, &ty].iter().all(|ty| open_vars(ty).is_empty());
             if !known {
-                if ty == TypeExpr::U64 && matches!(e, Expr::IntLit(..)) {
+                if ty == TypeExpr::U64 && (matches!(e, Expr::IntLit(..)) || is_below_zero(e)) {
                     self.vars.push(TypeVar {
                         ty: Some(TypeExpr::U64),
                         literal: true,
@@ -837,6 +859,12 @@ impl<'a> Desugar<'a> {
                 if matches!(arg.expr, Expr::Closure { .. }) == closures {
                     types[nth] = self.expr(&mut arg.expr, params.get(nth));
                 }
+            }
+        }
+        // A later argument can decide a type parameter of the function.
+        for (arg, param) in args.iter_mut().zip(params) {
+            if self.is_signed(param) {
+                make_signed(&mut arg.expr);
             }
         }
         self.check_args(callee, args, params, &types);
@@ -907,7 +935,11 @@ impl<'a> Desugar<'a> {
                     BinOp::Eq | BinOp::Ne => Some(self.fresh()),
                     _ => None,
                 };
-                let of = [lhs, rhs].map(|e| self.expr(e, side.as_ref()));
+                let of = [&mut *lhs, &mut *rhs].map(|e| self.expr(e, side.as_ref()));
+                if op.is_comparison() && of.iter().flatten().any(|ty| self.is_signed(ty)) {
+                    make_signed(lhs);
+                    make_signed(rhs);
+                }
                 let shape = Expr::Binary {
                     op: *op,
                     lhs: Box::new(operand(0)),
@@ -926,7 +958,8 @@ impl<'a> Desugar<'a> {
                 self.type_of(&shape, &of)
             }
             Expr::TableIndex { table, key, .. } => {
-                self.expr(key, None);
+                let of = self.map_key(table);
+                self.expr(key, of.as_ref());
                 let shape = Expr::TableIndex {
                     table: table.clone(),
                     key: Box::new(Expr::UnitLit(span)),
@@ -984,6 +1017,9 @@ impl<'a> Desugar<'a> {
                         found
                     })
                     .collect();
+                if self.is_signed(&elem) {
+                    elems.iter_mut().for_each(make_signed);
+                }
                 if !is_declared {
                     elem = self.bare(elem);
                 } else if self.refinements.is_some() {
@@ -1022,7 +1058,7 @@ impl<'a> Desugar<'a> {
                 ..
             } => match self.in_scope(receiver) {
                 Some(ty) => {
-                    let ty = self.method_call(ty, method, args, span);
+                    let ty = self.method_call(ty, method, args, expected, span);
                     self.check_receiver(&Expr::Var(receiver.clone(), span), method);
                     ty
                 }
@@ -1038,7 +1074,7 @@ impl<'a> Desugar<'a> {
                 ..
             } => {
                 let ty = self.expr(receiver, None);
-                let ty = self.method_call(ty, method, args, span);
+                let ty = self.method_call(ty, method, args, expected, span);
                 self.check_receiver(receiver, method);
                 ty
             }
@@ -1443,10 +1479,21 @@ impl<'a> Desugar<'a> {
         if let Some(ty) = self.declared_method(&owner, method, args) {
             return Some(ty);
         }
-        let op = self.decls.types.effect_op(receiver, method);
-        let params = op.map_or(Vec::new(), |op| {
-            op.params.iter().map(|p| p.ty.clone()).collect()
-        });
+        let params: Vec<_> = match self.decls.types.effect_op(receiver, method) {
+            Some(op) => op.params.iter().map(|p| p.ty.clone()).collect(),
+            // `check_row` has the conditions of the columns.
+            None if self.refinements.is_some() => Vec::new(),
+            None => match (
+                self.decls.tables.get(receiver),
+                lookup(receiver, method, true),
+            ) {
+                (Some(columns), _) if method == "insert" => {
+                    columns.iter().map(|column| column.ty.clone()).collect()
+                }
+                (_, Some(op)) => (0..args.len()).map_while(|nth| op.param_ty(nth)).collect(),
+                _ => Vec::new(),
+            },
+        };
         let of = self.args(args, &params, Callee::Value);
         if method == "insert" {
             self.check_row(receiver, args, &of);
@@ -1494,6 +1541,7 @@ impl<'a> Desugar<'a> {
         receiver: Option<TypeExpr>,
         method: &str,
         args: &mut [CallArg],
+        expected: Option<&TypeExpr>,
         span: Span,
     ) -> Option<TypeExpr> {
         let owner = receiver.map(|ty| {
@@ -1513,8 +1561,8 @@ impl<'a> Desugar<'a> {
             params = takes;
         }
         if let ("fold", [init, step]) = (method, &mut *args) {
-            // The first value of the accumulator decides its type.
-            let init_ty = self.expr(&mut init.expr, None);
+            // The first value of the accumulator decides its type, and the result is the last one.
+            let init_ty = self.expr(&mut init.expr, expected);
             let init_ty = init_ty.map(|ty| self.bare(ty));
             let elem = owner.as_ref().and_then(|ty| self.elem_ty(&self.known(ty)));
             let sig = match (&init_ty, elem) {
@@ -2149,6 +2197,84 @@ pub(crate) fn is_empty_vec(e: &Expr) -> bool {
     is_vec_new(e) || matches!(e, Expr::VecLit { elems, ty: None, .. } if elems.is_empty())
 }
 
+/// The value of a calculation that only has literals, if an `i64` holds each step of it.
+fn literal_value(e: &Expr) -> Option<i128> {
+    let value = match e {
+        Expr::IntLit(value, _) => *value,
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+            ..
+        } => -literal_value(expr)?,
+        Expr::Binary { op, lhs, rhs, .. } => {
+            // In `x - 1 - 1` this is the short side.
+            let rhs = literal_value(rhs)?;
+            let lhs = literal_value(lhs)?;
+            match op {
+                BinOp::Add => lhs + rhs,
+                BinOp::Sub => lhs - rhs,
+                BinOp::Mul => lhs * rhs,
+                BinOp::Div => lhs.checked_div(rhs)?,
+                BinOp::Mod => lhs.checked_rem(rhs)?,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    i64::try_from(value).is_ok().then_some(value)
+}
+
+/// The value of a difference such as `0 - 7`, which no `u64` holds. With a negative operand, the
+/// calculation is signed already.
+fn below_zero(e: &Expr) -> Option<i128> {
+    let Expr::Binary {
+        op: BinOp::Sub,
+        lhs,
+        rhs,
+        ..
+    } = e
+    else {
+        return None;
+    };
+    let (rhs, lhs) = (literal_value(rhs)?, literal_value(lhs)?);
+    (lhs >= 0 && lhs < rhs).then_some(lhs - rhs)
+}
+
+pub(crate) fn is_below_zero(e: &Expr) -> bool {
+    below_zero(e).is_some()
+}
+
+/// Calculates the literals in `e`, whose value is an `i64`, as signed. A variable keeps its type.
+fn make_signed(e: &mut Expr) {
+    if let Some(value) = below_zero(e) {
+        *e = Expr::IntLit(value, e.span());
+        return;
+    }
+    let in_tail = |b: &mut Block| b.tail.iter_mut().for_each(|tail| make_signed(tail));
+    match e {
+        Expr::Unary { expr, .. }
+        | Expr::Old(expr, _)
+        | Expr::Comptime { expr, .. }
+        | Expr::Handle { body: expr, .. } => make_signed(expr),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            make_signed(lhs);
+            // The count of a shift has no sign.
+            if !matches!(op, BinOp::Shl | BinOp::Shr) {
+                make_signed(rhs);
+            }
+        }
+        Expr::IfExpr {
+            then_blk, else_blk, ..
+        } => {
+            in_tail(then_blk);
+            in_tail(else_blk);
+        }
+        Expr::Match { arms, .. } => arms.iter_mut().for_each(|arm| make_signed(&mut arm.body)),
+        Expr::TierRpc { body, .. } => in_tail(body),
+        _ => {}
+    }
+}
+
 fn block_has_shorthand(b: &mut Block) -> bool {
     let mut found = false;
     each_expr(b, &mut |e| found = found || has_shorthand(e));
@@ -2166,7 +2292,7 @@ fn has_shorthand(e: &mut Expr) -> bool {
         }
     }
     let mut found = match e {
-        _ if is_empty_vec(e) => true,
+        _ if is_empty_vec(e) || is_below_zero(e) => true,
         Expr::Var(name, _)
         | Expr::Call { callee: name, .. }
         | Expr::MethodCall { receiver: name, .. } => enum_of(name).is_some(),
