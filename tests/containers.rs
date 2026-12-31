@@ -1126,25 +1126,49 @@ fn a_change_of_a_copy_of_an_element_is_refused() {
 }
 
 #[test]
-fn replacing_a_vector_row_through_a_mut_argument_is_refused() {
-    for call in ["reset(mut v[0])", "forward(mut v[0])"] {
-        let source = format!(
-            "module m
-             fn reset(mut row: Vec<u64>) -> unit {{ row = [7]; }}
-             fn forward(mut row: Vec<u64>) -> unit {{ reset(mut row); }}
-             fn f() -> u64 {{
-                 let mut v: Vec<Vec<u64>> = [[1]];
-                 {call};
-                 v[0].get(0)
-             }}"
-        );
-        let mut found = check_module(&parse_module(&source).expect(call)).diagnostics;
-        found.retain(|d| d.severity == "ERROR");
-        assert!(
-            matches!(&found[..], [d] if d.code == "CHANGE_OF_COPY"),
-            "{call}: {found:?}"
-        );
-    }
+fn a_mut_vector_row_keeps_replacements_and_in_place_changes() {
+    let items = "
+        fn reset(mut row: Vec<u64>) -> unit { row = [7, 8]; }
+        fn forward(mut row: Vec<u64>) -> unit { reset(mut row); }
+        fn append(mut row: Vec<u64>) -> unit { row.push(9); }
+        fn next(mut calls: u64) -> u64 { calls = calls + 1; calls }";
+    let cases = [
+        (
+            "let mut v: Vec<Vec<u64>> = [[1]];
+             reset(mut v[0]);
+             v[0].len() * 100 + v[0].get(0) * 10 + v[0].get(1)",
+            278,
+        ),
+        (
+            "let mut v: Vec<Vec<u64>> = [[1], [2], [3]];
+             let mut calls = 0;
+             forward(mut v[next(mut calls)]);
+             calls * 1000 + v[0].get(0) * 100 + v[1].get(0) * 10 + v[2].get(0)",
+            1173,
+        ),
+        (
+            "let mut v: Vec<Vec<u64>> = [[1], [2], [3]];
+             let mut calls = 0;
+             append(mut v[next(mut calls)]);
+             calls * 100 + v[1].get(0) * 10 + v[1].get(1)",
+            129,
+        ),
+    ];
+    engines::runs(
+        &engines::all_cases(items, "", &cases),
+        engines::ALL,
+        &cases.len().to_string(),
+    );
+}
+
+#[test]
+fn a_read_only_vector_cannot_lend_a_row_for_replacement() {
+    engines::refused(
+        "module m
+         fn reset(mut row: Vec<u64>) -> unit { row = [7]; }
+         fn f(v: Vec<Vec<u64>>) -> unit { reset(mut v[0]); }",
+        "MVS_IMMUTABLE_BORROW_AS_MUT",
+    );
 }
 
 #[test]
