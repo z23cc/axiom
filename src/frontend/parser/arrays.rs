@@ -69,30 +69,44 @@ impl Parser {
             }
         }
         let types = DeclaredTypes::of(&m);
-        let mut pass = Lower {
-            types: &types,
-            vars: BTreeMap::new(),
-            ret: None,
-            next: self.next_made_up,
-        };
-        for item in &mut m.items {
-            match item {
-                Item::Fn(f) => pass.function(f)?,
-                Item::Impl(d) => {
-                    for f in &mut d.methods {
-                        pass.function(f)?
-                    }
-                }
-                Item::Test(t) => {
-                    pass.vars.clear();
-                    pass.ret = None;
-                    pass.block(&mut t.body, None)?
-                }
-                _ => {}
-            }
-        }
+        lower(&mut m.items, &types, self.next_made_up)?;
         Ok(m)
     }
+}
+
+pub(crate) fn generated(item: &Item) -> bool {
+    matches!(item, Item::Struct(s) if s.name.starts_with(PREFIX)
+        && s.fields.first().is_some_and(|field| field.span == s.span))
+}
+
+pub(crate) fn lower(
+    items: &mut [Item],
+    types: &DeclaredTypes,
+    next: u64,
+) -> Result<(), ParseError> {
+    let mut pass = Lower {
+        types,
+        vars: BTreeMap::new(),
+        ret: None,
+        next,
+    };
+    for item in items {
+        match item {
+            Item::Fn(f) => pass.function(f)?,
+            Item::Impl(d) => {
+                for f in &mut d.methods {
+                    pass.function(f)?
+                }
+            }
+            Item::Test(t) => {
+                pass.vars.clear();
+                pass.ret = None;
+                pass.block(&mut t.body, None)?
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn slot(i: usize) -> String {

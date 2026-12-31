@@ -12,6 +12,7 @@
 //! Only a table never gets another name, because its name can be in a database.
 
 use crate::ast::*;
+use crate::parser::arrays;
 use crate::verify::builtins;
 use crate::verify::check::BUILT_IN;
 use std::collections::{BTreeMap, BTreeSet};
@@ -289,12 +290,16 @@ impl<'a> Program<'a> {
     fn name_items(&mut self, reserved: &BTreeSet<String>) {
         self.texts.clear();
         self.taken = self.built_in_methods.clone();
+        // Keep one canonical declaration per length. Other generated structs
+        // retain distinct names to preserve source-to-merged item positions.
+        let mut arrays = BTreeSet::new();
         let (mut imported, mut own) = (Vec::new(), Vec::new());
         for (&module, definitions) in &self.definitions {
             for (&name, item) in definitions {
                 let is_entry = module == self.entry;
                 // The checker refuses a function with the name of a built-in one.
-                let keeps = self.linked.contains(module)
+                let keeps = arrays::generated(item) && arrays.insert(name)
+                    || self.linked.contains(module)
                     || BUILT_IN.contains(&name)
                     || is_entry && (name == "main" || matches!(item, Item::Table(_)));
                 if keeps {
@@ -715,7 +720,14 @@ impl<'p, 'a> Resolver<'p, 'a> {
                 ty.display()
             })
             .collect();
-        let base = self.reference(base);
+        let base = if self.program.definitions[self.module]
+            .get(base)
+            .is_some_and(|item| arrays::generated(item))
+        {
+            base.to_owned()
+        } else {
+            self.reference(base)
+        };
         *text = format!("{base}<{}>", args.join(","));
     }
 

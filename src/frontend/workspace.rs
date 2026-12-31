@@ -226,7 +226,7 @@ impl SourceSet<'_> {
                 ));
             }
         }
-        Ok(loader.link(name, previous))
+        Ok(loader.link(name, previous)?)
     }
 
     /// Load either a single `.ax` file (recursively resolving `import foo::bar [as alias];`
@@ -254,12 +254,12 @@ impl SourceSet<'_> {
         if one_file {
             let entry = loader.file(path)?;
             let root = path.parent().unwrap_or(Path::new("."));
-            return Ok(loader.finish(root, entry));
+            return loader.finish(root, entry);
         }
         if let Some(manifest) = self.manifest(path)? {
             if let Some(file) = self.package_entry(path, &manifest)? {
                 let entry = loader.file(&file)?;
-                return Ok(loader.finish(path, entry));
+                return loader.finish(path, entry);
             }
         }
         let mut ax_files: Vec<PathBuf> = fs::read_dir(path)
@@ -276,7 +276,7 @@ impl SourceSet<'_> {
             }
         }
         let entry = entry.ok_or_else(|| format!("no .ax files found in '{}'", path.display()))?;
-        Ok(loader.finish(path, entry))
+        loader.finish(path, entry)
     }
 
     fn manifest(&self, dir: &Path) -> Result<Option<Manifest>, LoadError> {
@@ -437,11 +437,15 @@ impl<'a> Loader<'a> {
         }
     }
 
-    fn finish(self, root: &Path, entry: String) -> LoadedWorkspace {
-        self.link(entry, None).into_owned(root)
+    fn finish(self, root: &Path, entry: String) -> Result<LoadedWorkspace, LoadError> {
+        Ok(self.link(entry, None)?.into_owned(root))
     }
 
-    fn link(self, entry: String, previous: Option<&SharedWorkspace>) -> SharedWorkspace {
+    fn link(
+        self,
+        entry: String,
+        previous: Option<&SharedWorkspace>,
+    ) -> Result<SharedWorkspace, LoadError> {
         let reusable = previous.filter(|old| {
             self.files.len() > 1
                 && old.single_pass
@@ -456,14 +460,43 @@ impl<'a> Loader<'a> {
                     })
                 })
         });
-        let (merged, single_pass) = merge_files(&entry, &self.files, &self.aliases, reusable);
-        SharedWorkspace {
+        let (mut merged, mut single_pass) =
+            merge_files(&entry, &self.files, &self.aliases, reusable);
+        if self.files.len() > 1 && merged.items.iter().any(crate::parser::arrays::generated) {
+            // Importers can only infer array types once qualified calls are resolved.
+            // A signature edit can change lowering even in an unchanged importer.
+            single_pass = false;
+            let types = crate::verify::expr_ty::DeclaredTypes::of(&merged);
+            let mut items = merged.items.as_mut_slice();
+            let others = self.files.iter().filter(|(name, _)| **name != entry);
+            for file in others.map(|(_, f)| f).chain(self.files.get(&entry)) {
+                let (current, rest) = items.split_at_mut(file.2.items.len());
+                items = rest;
+                if file.2.imports.is_empty() {
+                    continue;
+                }
+                // Parser-generated temporaries start above user-written u32 suffixes.
+                crate::parser::arrays::lower(current, &types, 1 << 48).map_err(|e| LoadError {
+                    code: "PARSE_ERROR",
+                    message: format!(
+                        "parse error in '{}' at {}:{}: {}",
+                        file.0.display(),
+                        e.span.line,
+                        e.span.col,
+                        e.message
+                    ),
+                    file: Some(file.0.clone()),
+                    span: e.span,
+                })?;
+            }
+        }
+        Ok(SharedWorkspace {
             item_ranges: self.item_ranges,
             single_pass,
             files: self.files,
             aliases: self.aliases,
             merged,
-        }
+        })
     }
 
     /// One name, one file.

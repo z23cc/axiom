@@ -513,7 +513,7 @@ impl Parser {
     }
 }
 
-mod arrays;
+pub(crate) mod arrays;
 mod exprs;
 mod items;
 mod stmts;
