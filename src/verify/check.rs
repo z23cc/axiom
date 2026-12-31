@@ -1505,11 +1505,25 @@ impl Checker<'_> {
             self.refine_match_bounds(&mut env, req, true);
         }
 
+        if let Some(dec) = &f.decreases {
+            self.check_decreases("function", dec, f, f.tier, &env);
+        }
+
         // Typecheck ensures clauses
         let mut ens_env = env.clone();
         if let Some(ref bind) = f.ensures_bind {
-            let vi = self.new_var(f.ret_ty.clone(), false, false, true);
-            self.bind(&mut ens_env, bind, vi, f, f.span);
+            if env.contains_key(bind) {
+                self.error(
+                    "ENSURES_SHADOW",
+                    &f.name,
+                    f.span,
+                    format!("the `ensures` result '{bind}' shadows a function parameter"),
+                    vec!["give the result a different name".into()],
+                );
+            } else {
+                let vi = self.new_var(f.ret_ty.clone(), false, false, true);
+                self.bind(&mut ens_env, bind, vi, f, f.span);
+            }
         }
         for ens in &f.ensures {
             self.check_condition("ensures", ens, f, f.tier, &ens_env);

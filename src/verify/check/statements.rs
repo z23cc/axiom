@@ -435,19 +435,7 @@ impl Checker<'_> {
                     self.check_condition("invariant", inv, f, active_tier, env);
                 }
                 if let Some(dec) = decreases {
-                    let dty = self.check_contract(dec, f, active_tier, env, &TypeExpr::U64);
-                    if !dty.is_numeric() {
-                        self.error(
-                            "TYPE_MISMATCH",
-                            &f.name,
-                            dec.span(),
-                            format!(
-                                "loop `decreases` measure must be numeric, found {}",
-                                dty.display()
-                            ),
-                            vec![],
-                        );
-                    }
+                    self.check_decreases("loop", dec, f, active_tier, env);
                 }
                 let cond = Some(cond);
                 self.check_loop_body(cond, body, f, active_tier, env, (&outer, &before));

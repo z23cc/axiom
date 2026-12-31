@@ -456,3 +456,41 @@ fn main() -> u64 { 0 }
         );
     }
 }
+
+fn contract_errors(item: &str) -> Vec<String> {
+    check(item)
+        .diagnostics
+        .into_iter()
+        .filter(|d| d.severity == "ERROR" && d.symbol == "f")
+        .map(|d| d.code.to_string())
+        .collect()
+}
+
+#[test]
+fn an_ensures_result_cannot_shadow_a_parameter() {
+    let item = "fn f(x: u64) -> u64 ensures |x| { x == 0 } { 0 }";
+    assert_eq!(contract_errors(item), ["ENSURES_SHADOW"], "{item}");
+    assert!(contract_errors("fn f(x: u64) -> u64 ensures |r| { r == x } { x }").is_empty());
+}
+
+#[test]
+fn old_cannot_read_an_entry_parameter_hidden_by_a_closure_parameter() {
+    let item = "fn f(x: u64) ensures { Range.new(0, 2).all(|x| old(x) == x) } {}";
+    assert_eq!(contract_errors(item), ["OLD_SHADOW"], "{item}");
+    let valid = "fn f(x: u64) ensures { Range.new(0, 2).all(|i| old(x) == x && i < 2) } {}";
+    assert!(contract_errors(valid).is_empty(), "{valid}");
+}
+
+#[test]
+fn function_and_loop_decreases_require_numeric_measures() {
+    for item in [
+        "fn f(n: u64) -> u64 decreases { n > 0 } { n }",
+        "fn f(n: u64) -> u64 { let mut i = n; while i > 0 decreases { i > 0 } { i -= 1; } i }",
+    ] {
+        assert_eq!(contract_errors(item), ["TYPE_MISMATCH"], "{item}");
+    }
+    let valid = "fn f(n: u64) -> u64 decreases { n } {
+        let mut i = n; while i > 0 decreases { i } { i -= 1; } i
+    }";
+    assert!(contract_errors(valid).is_empty(), "{valid}");
+}

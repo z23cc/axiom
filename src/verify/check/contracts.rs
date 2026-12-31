@@ -118,6 +118,29 @@ impl Checker<'_> {
         }
     }
 
+    pub(super) fn check_decreases(
+        &mut self,
+        kind: &str,
+        measure: &Expr,
+        f: &FnDef,
+        active_tier: Tier,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
+        let ty = self.check_contract(measure, f, active_tier, env, &TypeExpr::U64);
+        if !ty.is_numeric() {
+            self.error(
+                "TYPE_MISMATCH",
+                &f.name,
+                measure.span(),
+                format!(
+                    "{kind} `decreases` measure must be numeric, found {}",
+                    ty.display()
+                ),
+                vec![],
+            );
+        }
+    }
+
     /// Refuses an `old` of a variable that did not exist when the function started. The variables
     /// of the contract itself are the same at each time.
     pub(super) fn check_old(
@@ -129,6 +152,23 @@ impl Checker<'_> {
     ) {
         let mut names = BTreeSet::new();
         collect_free_vars_expr(inner, &BTreeSet::new(), &mut names);
+        // Contract binders can index entry values, but must not hide an entry parameter.
+        if let Some(name) = names.iter().find(|name| {
+            self.in_contract
+                && env
+                    .get(*name)
+                    .is_some_and(|info| info.binding_id >= self.contract_from)
+                && f.params.iter().any(|p| p.name == **name)
+        }) {
+            self.error(
+                "OLD_SHADOW",
+                &f.name,
+                span,
+                format!("a contract binding shadows parameter '{name}' in `old(...)`"),
+                vec![format!("rename the contract binding '{name}'")],
+            );
+            return;
+        }
         let is_new = |name: &&String| {
             let var = env.get(*name).map(|info| info.binding_id);
             var.is_some_and(|var| var < self.contract_from && !self.params.contains(&var))
