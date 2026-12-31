@@ -830,7 +830,8 @@ impl Json {
         let end_v: u64 = __json_skip_value(json, 0, n, 0);
         end_v <= n && __json_skip_ws(json, end_v, n) == n
     }
-    /// Escapes quotes, backslashes and control characters without adding enclosing quotes.
+    /// Escapes a JSON string by replacing quotes, backslashes and control characters.
+    /// The result excludes enclosing quotes.
     pub fn escape(s: str) -> str {
         __json_escape_str(s)
     }
@@ -839,8 +840,8 @@ impl Json {
     pub fn has_key(json: str, key: str) -> bool {
         __json_find_val_idx(json, key) < Str.len(json)
     }
-    /// Scans the first matching field for an unsigned integer followed by a comma or closing
-    /// brace. Returns tainted zero on failure.
+    /// Reads an unsigned integer from the first matching JSON field. The value must be
+    /// followed by a comma or closing brace. Returns tainted zero on failure.
     pub fn get_u64(json: str, key: str) -> Tainted<u64> {
         let n: u64 = Str.len(json);
         let start: u64 = __json_find_val_idx(json, key);

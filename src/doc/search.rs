@@ -22,7 +22,9 @@ impl Filter {
             && self.module.as_ref().is_none_or(|name| name == &symbol.module)
             && self.returns.as_ref().is_none_or(|ty| m.returns.as_ref() == Some(ty))
             && self.input.as_ref().is_none_or(|ty| m.parameters.iter().any(|p| &p.ty == ty))
-            && self.effect.as_ref().is_none_or(|effect| if user_extern {effect=="Ffi"} else {m.effects.contains(effect)})
+            && self.effect.as_ref().is_none_or(|effect| {
+                if user_extern { effect == "Ffi" } else { m.effects.contains(effect) }
+            })
             // Only callable declarations have a return type.
             && (!self.pure || (m.returns.is_some() && !user_extern && m.effects.is_empty()))
     }
@@ -35,7 +37,20 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 
 pub fn search<'a>(symbols: &'a [Symbol], query: &str, filter: &Filter) -> Vec<&'a Symbol> {
     let query = query.trim().to_lowercase();
-    let terms: Vec<_> = words(&query).collect();
+    let mut terms: Vec<_> = words(&query).collect();
+    // Keep short API names searchable. In prose, repeated articles should not
+    // outweigh a match in the declaration.
+    if query.contains(char::is_whitespace) {
+        terms.retain(|w| {
+            !matches!(
+                *w,
+                "a" | "an" | "the" | "of" | "to" | "from" | "with" | "and" | "for" | "in" | "by"
+            )
+        });
+    }
+    let first = words(&query).next();
+    terms.sort_unstable();
+    terms.dedup();
     let mut hits = Vec::new();
     for s in symbols.iter().filter(|s| filter.matches(s)) {
         let path = s.path.to_lowercase();
@@ -50,31 +65,39 @@ pub fn search<'a>(symbols: &'a [Symbol], query: &str, filter: &Filter) -> Vec<&'
             .chain(&s.metadata.returns)
             .map(|ty| ty.to_lowercase())
             .collect();
-        let mut coverage = 0;
         let mut score = 0;
-        for term in &terms {
-            let weight = if words(&name).any(|w| w == *term) {
-                8
-            } else if words(&path).any(|w| w == *term) {
+        let mut matched = 0;
+        let prose = docs.split("```").next().unwrap_or_default();
+        for &term in &terms {
+            let matches = |w: &str| {
+                w == term
+                    || (term.len() > 3
+                        && (w.strip_suffix('s') == Some(term)
+                            || term
+                                .strip_suffix("ing")
+                                .is_some_and(|stem| w.strip_suffix('e') == Some(stem))))
+            };
+            score += if words(&name).any(matches) {
+                6
+            } else if words(&path).any(matches) {
                 4
-            } else if types.iter().any(|ty| words(ty).any(|w| w == *term)) {
+            } else if words(prose).any(matches) || types.iter().any(|ty| words(ty).any(matches)) {
                 3
-            } else if words(&docs).any(|w| w == *term) {
-                2
-            } else if path.contains(term) || types.iter().any(|ty| ty.contains(term)) {
+            } else if docs.contains(term)
+                || path.contains(term)
+                || types.iter().any(|ty| ty.contains(term))
+            {
                 1
             } else {
                 continue;
             };
-            coverage += 1;
-            score += weight;
+            matched += 1;
         }
-        if query.is_empty() || exact || coverage > 0 {
-            // Prefer the verb in the leaf name over incidental mentions in prose.
-            let intent = terms
-                .first()
-                .is_some_and(|verb| words(&name).next() == Some(verb));
-            let rank = (exact, name == query, coverage, intent, score);
+        if query.is_empty() || exact || name == query || score > 0 {
+            if words(&name).next() == first && first.is_some() {
+                score += 3;
+            }
+            let rank = (exact, name == query, score, matched);
             hits.push((Reverse(rank), s));
         }
     }

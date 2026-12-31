@@ -49,6 +49,15 @@ axiom doc show devtools::seats_left --path examples/devtools.ax --public-only --
   Related records follow the requested symbol. A tight budget can reduce
   detail or omit records. A budget smaller than the envelope is an error.
 
+## Understand ranking
+
+Search is lexical and runs offline. Exact paths, IDs and names take priority.
+For English phrases, repeated words count once and common connecting words
+are ignored. A match in a symbol name counts more than one in the surrounding
+prose or a code example. The first word can help distinguish an operation
+such as `parse` from a mention in another declaration. For reproducible
+lookups, keep the selected ID and use `show` against the same index.
+
 ## Consume the result
 
 The CLI emits one JSON document on standard output when given `--json`.
