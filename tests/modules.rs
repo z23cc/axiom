@@ -420,6 +420,48 @@ fn a_copy_of_a_generic_type_has_a_name_that_no_program_can_write() {
     }
 }
 
+/// `Box<Option<u64>>` is in a message as a program writes it, and not with the name of its copy.
+#[test]
+fn a_message_shows_a_generic_type_as_a_program_writes_it() {
+    let items = "struct Box<T> { v: T }
+        struct P<A, B> { a: A, b: B }
+        fn id<T>(x: T) -> T { x }";
+    for (wrong, exit, message) in [
+        (
+            "fn f(b: Box<Option<u64>>) -> u64 { 1 }
+             fn g() -> u64 { f(Box<Option<str>> { v: Option<str>.Some { value: \"a\" } }) }",
+            2,
+            "argument for 'b' expects Box<Option<u64>>, found Box<Option<str>>",
+        ),
+        (
+            "fn f(b: P<Vec<u8>, Map<str, u64>>) -> u64 { b }",
+            2,
+            "body evaluates to P<Vec<u8>,Map<str,u64>>",
+        ),
+        (
+            "fn f() -> u64 { let t = id((1.5, 2)); t }",
+            2,
+            "body evaluates to Tuple2<f64,u64>",
+        ),
+        (
+            "fn f(b: Box<Box<Option<u64>>>, c: Box<u64>) -> u64 { b }",
+            2,
+            "body evaluates to Box<Box<Option<u64>>>",
+        ),
+        // The type of a hole, which is no error
+        (
+            "fn f(b: Box<u64>) -> u64 { let x: Box<Option<u64>> = ?; 1 }",
+            0,
+            "expects `Box<Option<u64>>`",
+        ),
+    ] {
+        let source = format!("module m\n{items}\n{wrong}\nfn main() -> u64 {{ 1 }}");
+        let (out, err) = workspace(&source, &[], &["check"], exit);
+        assert!(out.contains(message), "{source}\n{out}{err}");
+        assert!(!format!("{out}{err}").contains('$'), "{source}\n{out}{err}");
+    }
+}
+
 #[test]
 fn each_item_and_each_method_has_a_name_of_its_own_in_the_compiled_program() {
     let lib = "module lib

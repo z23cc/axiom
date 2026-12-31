@@ -882,6 +882,11 @@ fn an_enum_in_a_tuple_or_from_a_generic_function_has_its_type() {
                 "let b = Box<E> { v: E.B }; n(b.v)",
                 9,
             ),
+            (
+                "",
+                "let mut m = Map<u64, E>.new(); m.set(2, E.B); n(m[2])",
+                9,
+            ),
             // The type of the result is made from `E`, and not from `E.B`.
             (
                 "fn op<T>(x: T) -> Option<T> { Some(x) }",
