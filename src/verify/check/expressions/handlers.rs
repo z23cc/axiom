@@ -19,6 +19,21 @@ impl Checker<'_> {
             let ops = self.effects.get(effect).map(|def| &def.ops);
             let op = ops.and_then(|ops| ops.iter().find(|op| op.name == arm.op_name).cloned());
             if let Some(op) = op {
+                if arm.params.len() != op.params.len() {
+                    self.error(
+                        "ARG_COUNT_MISMATCH",
+                        &f.name,
+                        arm.span,
+                        format!(
+                            "handler arm '{effect}.{}' expects {} parameters, got {}",
+                            arm.op_name,
+                            op.params.len(),
+                            arm.params.len()
+                        ),
+                        vec![],
+                    );
+                    continue;
+                }
                 let checked = (effect, arm, &op);
                 let facts =
                     self.check_handler_arm(checked, &used, f, active_tier, env, in_contract);
