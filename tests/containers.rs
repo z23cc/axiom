@@ -604,10 +604,10 @@ fn every_engine_sorts_fractions_in_the_same_order() {
         (
             "[3.0, nan, 1.0, -nan, 2.0]",
             "if x == 1.0 { 1 } else if x == 2.0 { 2 } else if x == 3.0 { 3 } else { 9 }",
-            "12399",
+            12399,
         ),
-        ("[z, -z]", "if 1.0 / x > 0.0 { 1 } else { 2 }", "12"),
-        ("[-z, z]", "if 1.0 / x > 0.0 { 1 } else { 2 }", "21"),
+        ("[z, -z]", "if 1.0 / x > 0.0 { 1 } else { 2 }", 12),
+        ("[-z, z]", "if 1.0 / x > 0.0 { 1 } else { 2 }", 21),
     ] {
         let source = format!(
             "module m
@@ -617,8 +617,38 @@ fn every_engine_sorts_fractions_in_the_same_order() {
                  let mut digits = 0; for x in v {{ digits = digits * 10 + {digit}; }} digits
              }}"
         );
-        engines::runs(&source, engines::ALL, value);
+        engines::agree(&source, value);
     }
+}
+
+/// The sort divides a list with more than 17 elements. Zeros of both signs show its steps.
+#[test]
+fn every_engine_sorts_long_lists_in_the_same_order() {
+    let source = "module m
+        fn digit(x: f64) -> u64 {
+            if x != x { 5 } else if x == 0.0 { if 1.0 / x > 0.0 { 3 } else { 2 } }
+            else if x < 0.0 { if x == -1.5 { 1 } else { 0 } } else if x == 1.5 { 4 } else { 6 }
+        }
+        fn main() -> u64 {
+            let z = 0.0; let nan = z / z;
+            let some: Vec<f64> = [nan, -z, 1.0 / z, z, -nan, -1.5, z, 1.5, -1.0 / z, -z];
+            let mut h: u64 = 0; let mut r: u64 = 1;
+            for n in [2, 16, 17, 18, 40, 100, 1000] {
+                let mut v = Vec<f64>.new(); let mut w = Vec<u64>.new(); let mut t = Vec<str>.new();
+                for i in 0..n {
+                    r = (r * 1103515245 + 12345) % 2147483648;
+                    v.push(some[r / 65536 % 10]);
+                    w.push(r % 2 * 18446744073709551000 + r % 97);
+                    let mut b = StrBuf.new(); b.push_u64(r % 1013); t.push(b.as_str());
+                }
+                v.sort(); w.sort(); t.sort();
+                for i in 0..n {
+                    h = (h * 31 + digit(v[i]) * 1000 + w[i] % 1009 + Str.to_u64(t[i])) % 1000000007;
+                }
+            }
+            h
+        }";
+    engines::agree(source, 617056823);
 }
 
 /// The native engines have another order for a key that comes back and for keys of type `str`.

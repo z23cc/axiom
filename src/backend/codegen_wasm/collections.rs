@@ -10,10 +10,12 @@ use super::{
     IMPORT_CONSOLE_STR, VAL_F64, VAL_I32, VAL_I64,
 };
 use crate::ast::BinOp;
+use sort::SortKey;
 use std::collections::BTreeMap;
 
 mod map;
 pub(super) mod memory;
+pub(super) mod sort;
 
 const VAL_V128: u8 = 0x7B;
 
@@ -51,9 +53,8 @@ pub(super) enum RtHelper {
     VecDrop,
     StrBufDrop,
     VecPush,
-    VecSort,
-    VecSortF64,
-    VecSortStr,
+    VecSort(SortKey),
+    SortRange(SortKey),
     VecReverse,
     VecSlice,
     VecContains,
@@ -141,11 +142,10 @@ impl RtHelper {
             | RtHelper::SMapClear => (vec![VAL_I64], vec![]),
             RtHelper::VecWithCap | RtHelper::VecU8WithCap => (vec![VAL_I64], vec![VAL_I64]),
             RtHelper::VecPush => (vec![VAL_I64, VAL_I64], vec![]),
-            RtHelper::VecSort
-            | RtHelper::VecSortF64
-            | RtHelper::VecSortStr
-            | RtHelper::VecReverse
-            | RtHelper::MapClear => (vec![VAL_I64], vec![]),
+            RtHelper::VecSort(_) | RtHelper::VecReverse | RtHelper::MapClear => {
+                (vec![VAL_I64], vec![])
+            }
+            RtHelper::SortRange(_) => (vec![VAL_I32, VAL_I32], vec![]),
             RtHelper::VecSlice => (vec![VAL_I64, VAL_I64, VAL_I64], vec![VAL_I64]),
             RtHelper::AddU64
             | RtHelper::AddI64
@@ -229,7 +229,10 @@ impl RtHelper {
             StrCopy => &[Alloc, CopyWords],
             VecGrow | VecU8Grow | StrBufReserve => &[Alloc, CopyWords, Free],
             VecPush => &[VecGrow],
-            VecSortStr => &[StrGtI32],
+            VecSort(SortKey::U64) => &[SortRange(SortKey::U64)],
+            VecSort(SortKey::F64) => &[SortRange(SortKey::F64)],
+            VecSort(SortKey::Str) => &[SortRange(SortKey::Str)],
+            SortRange(SortKey::Str) => &[StrGtI32],
             VecContainsStr => &[StrEqI32],
             StrJoin | StrToLower | StrToUpper => &[StrAlloc],
             StrSplit => &[VecNew, StrAlloc, VecPush],
@@ -377,9 +380,15 @@ impl WasmRtHelpers {
             RtHelper::VecDrop => memory::emit_drop(self.idx(RtHelper::Free), VEC_DATA),
             RtHelper::StrBufDrop => memory::emit_drop(self.idx(RtHelper::Free), 0),
             RtHelper::VecPush => emit_vec_push(self.idx(RtHelper::VecGrow)),
-            RtHelper::VecSort => emit_vec_sort(VecSortKind::U64, 0),
-            RtHelper::VecSortF64 => emit_vec_sort(VecSortKind::F64, 0),
-            RtHelper::VecSortStr => emit_vec_sort(VecSortKind::Str, self.idx(RtHelper::StrGtI32)),
+            RtHelper::VecSort(key) => sort::emit_vec_sort(self.idx(RtHelper::SortRange(key))),
+            RtHelper::SortRange(key) => {
+                let compare = match key {
+                    SortKey::U64 => sort::Compare::U64,
+                    SortKey::F64 => sort::Compare::F64,
+                    SortKey::Str => sort::Compare::Str(self.idx(RtHelper::StrGtI32)),
+                };
+                sort::emit_sort_range(compare, self.idx(helper))
+            }
             RtHelper::VecReverse => emit_vec_reverse(),
             RtHelper::VecSlice => emit_vec_slice(
                 self.idx(RtHelper::VecWithCap),
@@ -792,8 +801,8 @@ impl WasmAsm {
     fn f64_reinterpret_i64(&mut self) {
         self.buf.push(0xBF);
     }
-    fn f64_gt(&mut self) {
-        self.buf.push(0x64);
+    fn f64_ge(&mut self) {
+        self.buf.push(0x66);
     }
     fn f64_eq(&mut self) {
         self.buf.push(0x61);
@@ -2851,150 +2860,6 @@ fn emit_str_gt_i32() -> Vec<u8> {
     a.i32_gt_u();
     a.finish(&[
         VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32,
-    ])
-}
-
-#[derive(Clone, Copy)]
-enum VecSortKind {
-    U64,
-    F64,
-    Str,
-}
-
-/// `(vec: i64) -> ()`: in-place iterative Shell sort for linear-memory `Vec` / `Vec<f64>` / `Vec<str>`.
-fn emit_vec_sort(kind: VecSortKind, str_gt_idx: u32) -> Vec<u8> {
-    let mut a = WasmAsm::new();
-    // param: 0=vec(i64)
-    // locals: 1=hdr(i32), 2=data(i32), 3=len(i32), 4=gap(i32), 5=i(i32), 6=j(i32), 7=key(i64), 8=prev(i64)
-    a.local_get(0);
-    a.i32_wrap_i64();
-    a.local_tee(1);
-    a.i32_eqz();
-    a.if_void();
-    a.ret();
-    a.end();
-
-    a.local_get(1);
-    a.i32_load(0);
-    a.local_set(2); // data
-    a.local_get(1);
-    a.i32_load(4);
-    a.local_tee(3); // len
-    a.i32_const(2);
-    a.i32_lt_u();
-    a.if_void();
-    a.ret();
-    a.end();
-
-    a.local_get(3);
-    a.i32_const(1);
-    a.i32_shr_u();
-    a.local_set(4); // gap = len >> 1
-
-    a.block();
-    a.loop_();
-    a.local_get(4);
-    a.i32_eqz();
-    a.br_if(1);
-
-    a.local_get(4);
-    a.local_set(5); // i = gap
-    a.block();
-    a.loop_();
-    a.local_get(5);
-    a.local_get(3);
-    a.i32_ge_u();
-    a.br_if(1);
-
-    a.local_get(2);
-    a.local_get(5);
-    a.i32_const(3);
-    a.i32_shl();
-    a.i32_add();
-    a.i64_load(0);
-    a.local_set(7); // key = data[i]
-    a.local_get(5);
-    a.local_set(6); // j = i
-
-    a.block();
-    a.loop_();
-    a.local_get(6);
-    a.local_get(4);
-    a.i32_lt_u();
-    a.br_if(1);
-    a.local_get(2);
-    a.local_get(6);
-    a.local_get(4);
-    a.i32_sub();
-    a.i32_const(3);
-    a.i32_shl();
-    a.i32_add();
-    a.i64_load(0);
-    a.local_set(8); // prev = data[j - gap]
-
-    match kind {
-        VecSortKind::U64 => {
-            a.local_get(8);
-            a.local_get(7);
-            a.i64_gt_u();
-        }
-        VecSortKind::F64 => {
-            a.local_get(8);
-            a.f64_reinterpret_i64();
-            a.local_get(7);
-            a.f64_reinterpret_i64();
-            a.f64_gt();
-        }
-        VecSortKind::Str => {
-            a.local_get(8);
-            a.local_get(7);
-            a.call(str_gt_idx);
-        }
-    }
-    a.i32_eqz();
-    a.br_if(1);
-
-    a.local_get(2);
-    a.local_get(6);
-    a.i32_const(3);
-    a.i32_shl();
-    a.i32_add();
-    a.local_get(8);
-    a.i64_store(0); // data[j] = prev
-    a.local_get(6);
-    a.local_get(4);
-    a.i32_sub();
-    a.local_set(6); // j -= gap
-    a.br(0);
-    a.end();
-    a.end();
-
-    a.local_get(2);
-    a.local_get(6);
-    a.i32_const(3);
-    a.i32_shl();
-    a.i32_add();
-    a.local_get(7);
-    a.i64_store(0); // data[j] = key
-
-    a.local_get(5);
-    a.i32_const(1);
-    a.i32_add();
-    a.local_set(5);
-    a.br(0);
-    a.end();
-    a.end();
-
-    a.local_get(4);
-    a.i32_const(1);
-    a.i32_shr_u();
-    a.local_set(4);
-    a.br(0);
-    a.end();
-    a.end();
-
-    a.finish(&[
-        VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I64, VAL_I64,
     ])
 }
 

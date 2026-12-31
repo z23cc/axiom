@@ -1,5 +1,6 @@
 //! WebAssembly Full-SSA `RuntimeCall` lowering (`Str.*`, `Vec.*`, `Map.*`, `SMap.*`).
 
+use super::super::collections::sort::SortKey;
 use super::*;
 
 /// Makes the value on the stack the word that a map or a vector keeps.
@@ -1208,9 +1209,9 @@ pub(super) fn emit_wasm_runtime_call(
                 "axiom_str_to_upper" => (RtHelper::StrToUpper, false),
                 "axiom_str_eq_slice" => (RtHelper::StrEqSlice, false),
                 "axiom_str_slice_eq" => (RtHelper::StrSliceEq, false),
-                "axiom_vec_sort" => (RtHelper::VecSort, true),
-                "axiom_vec_sort_f64" => (RtHelper::VecSortF64, true),
-                "axiom_vec_sort_str" => (RtHelper::VecSortStr, true),
+                "axiom_vec_sort" => (RtHelper::VecSort(SortKey::U64), true),
+                "axiom_vec_sort_f64" => (RtHelper::VecSort(SortKey::F64), true),
+                "axiom_vec_sort_str" => (RtHelper::VecSort(SortKey::Str), true),
                 "axiom_vec_reverse" => (RtHelper::VecReverse, true),
                 "axiom_vec_slice" => (RtHelper::VecSlice, false),
                 "axiom_vec_contains" => (RtHelper::VecContains, false),
