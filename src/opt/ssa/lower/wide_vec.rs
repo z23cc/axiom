@@ -143,15 +143,18 @@ impl FullLowerCtx<'_, '_> {
         if !self.has_user_drop(elem, &mut BTreeSet::new()) {
             return Ok(());
         }
-        // The drop pass generates replacement and final-release glue only for direct
-        // resource elements. A nested resource cannot use the outer vector's glue.
         if let TypeExpr::Named(name) = elem {
-            let def = self.module.structs.get(name.as_str());
-            let drop = self.module.fns.get(format!("{name}__drop").as_str());
-            if let (Some(def), Some(drop)) = (def, drop) {
-                if crate::verify::check::simple_vec_resource(def, drop, Clone::clone) {
-                    return Ok(());
-                }
+            let def = |name: &str| self.module.structs.get(name).copied();
+            let drop = |name: &str| {
+                self.module
+                    .fns
+                    .get(format!("{name}__drop").as_str())
+                    .copied()
+            };
+            if def(name).is_some_and(|s| {
+                crate::verify::check::simple_vec_resource(s, drop, def, Clone::clone)
+            }) {
+                return Ok(());
             }
         }
         Err(format!(

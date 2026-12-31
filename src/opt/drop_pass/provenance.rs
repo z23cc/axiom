@@ -54,13 +54,16 @@ pub(super) fn is_container_store_arg(
 }
 
 impl InterprocInfo {
+    pub(super) fn is_vec_resource(&self, ty: &TypeExpr) -> bool {
+        matches!(self.resolve_ty(ty), TypeExpr::Named(n) if self.vec_resources.contains(n))
+    }
+
     pub(super) fn resource_element(&self, ty: &TypeExpr) -> Option<TypeExpr> {
         let TypeExpr::Named(name) = self.resolve_ty(ty) else {
             return None;
         };
         let elem = vec_elem_ty(name)?;
-        matches!(self.resolve_ty(&elem), TypeExpr::Named(n) if self.user_drops.contains(n))
-            .then_some(elem)
+        self.is_vec_resource(&elem).then_some(elem)
     }
 }
 

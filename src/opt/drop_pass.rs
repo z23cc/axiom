@@ -115,8 +115,8 @@ pub(super) struct InterprocInfo {
     pub(super) enum_owned_fields: BTreeMap<(String, String), BTreeSet<String>>,
     pub(super) type_aliases: BTreeMap<String, TypeExpr>,
     pub(super) declared_types: DeclaredTypes,
-    /// The types with an `impl Drop`.
-    pub(super) user_drops: BTreeSet<String>,
+    /// Element types moved into a vector that invokes their drop function or field glue.
+    pub(super) vec_resources: BTreeSet<String>,
     pub(super) fn_take_params: BTreeMap<String, Vec<bool>>,
     /// `(type_name, method_name)` -> `take` flags for arguments AFTER optional `self`.
     pub(super) impl_method_take_params: BTreeMap<(String, String), Vec<bool>>,
@@ -239,7 +239,7 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
     let mut structs: BTreeMap<String, StructDef> = BTreeMap::new();
     let mut enums: BTreeMap<String, TypestateDef> = BTreeMap::new();
     let mut type_aliases: BTreeMap<String, TypeExpr> = BTreeMap::new();
-    let mut explicit_drop_uses: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut explicit_drops = BTreeMap::new();
     let mut existing_fns: BTreeSet<String> = BTreeSet::new();
     let mut table_names: BTreeSet<String> = BTreeSet::new();
 
@@ -258,12 +258,9 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
                 type_aliases.insert(td.name.clone(), td.base_ty.clone());
             }
             Item::Impl(im) if im.trait_name == "Drop" && im.type_params.is_empty() => {
-                let uses = im
-                    .methods
-                    .first()
-                    .map(|mf| mf.uses.clone())
-                    .unwrap_or_default();
-                explicit_drop_uses.insert(im.target_ty.clone(), uses);
+                if let Some(drop) = im.methods.first() {
+                    explicit_drops.insert(im.target_ty.clone(), drop);
+                }
             }
             Item::Fn(f) => {
                 existing_fns.insert(f.name.clone());
@@ -274,7 +271,7 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
 
     // Fixed-point discovery of all structs AND enums needing drop (explicit `impl Drop` OR
     // transitively owning any heap-handle / `Drop` field).
-    let mut needs_drop_set: BTreeSet<String> = explicit_drop_uses.keys().cloned().collect();
+    let mut needs_drop_set: BTreeSet<String> = explicit_drops.keys().cloned().collect();
     let max_iters = structs.len() + enums.len() + 1;
     for _ in 0..max_iters {
         let mut changed = false;
@@ -389,8 +386,8 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
     let mut glue_uses: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for sname in &custom {
         let mut effs = BTreeSet::new();
-        if let Some(u) = explicit_drop_uses.get(sname) {
-            effs.extend(u.iter().cloned());
+        if let Some(drop) = explicit_drops.get(sname) {
+            effs.extend(drop.uses.iter().cloned());
         }
         glue_uses.insert(sname.clone(), effs);
     }
@@ -448,7 +445,7 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
         let sp = structs.get(sname).map(|s| s.span).unwrap_or_default();
         let mut stmts = Vec::new();
         // Run the struct's own `impl Drop` first (matches Rust drop order), then drop owned fields.
-        if explicit_drop_uses.contains_key(sname) {
+        if explicit_drops.contains_key(sname) {
             stmts.push(Stmt::ExprStmt {
                 expr: Expr::Call {
                     callee: format!("{sname}__drop"),
@@ -717,6 +714,18 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
         }
     }
 
+    let vec_resources = structs
+        .values()
+        .filter(|s| {
+            crate::verify::check::simple_vec_resource(
+                s,
+                |name| explicit_drops.get(name).copied(),
+                |name| structs.get(name),
+                |ty| resolve_alias_map(ty, &type_aliases).clone(),
+            )
+        })
+        .map(|s| s.name.clone())
+        .collect();
     let declared_types = DeclaredTypes::of(m);
     drop_fn_names.extend(custom.iter().map(|name| elements::parts_fn("free", name)));
     let mut ip = InterprocInfo {
@@ -726,7 +735,7 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
         enum_owned_fields,
         type_aliases,
         declared_types,
-        user_drops: explicit_drop_uses.into_keys().collect(),
+        vec_resources,
         fn_take_params,
         impl_method_take_params,
         static_methods,
