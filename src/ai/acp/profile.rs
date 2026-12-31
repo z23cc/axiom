@@ -71,12 +71,13 @@ fn symbol(row: &Value) -> Option<&str> {
 pub(super) fn filter(args: &wire::Value, text: String) -> Result<String, String> {
     let compact = args.get("compact") != Some(&wire::Value::Bool(false));
     let errors = args.get("only_errors") == Some(&wire::Value::Bool(true));
-    let focus: BTreeSet<_> = args
+    let mut focus: BTreeSet<String> = args
         .get("focus_symbols")
         .and_then(wire::Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(wire::Value::as_str)
+        .map(str::to_owned)
         .collect();
     let limit = args.get("max_items").and_then(wire::Value::as_u64);
     if !compact && !errors && focus.is_empty() && limit.is_none() {
@@ -85,6 +86,30 @@ pub(super) fn filter(args: &wire::Value, text: String) -> Result<String, String>
     let mut remaining = limit.unwrap_or(if compact { 50 } else { u64::MAX });
     let mut report: serde_json::Map<String, Value> =
         serde_json::from_str(&text).map_err(|err| err.to_string())?;
+    // Resolve only hashes present in this report. A stale proof ID must not select
+    // a newer implementation, even though graph and recheck rows omit the hash.
+    if let Some(module) = report
+        .get("module")
+        .and_then(Value::as_str)
+        .filter(|_| !focus.is_empty())
+    {
+        let prefix = format!("{module}.");
+        let proofs = report.get("tier1_verifications").and_then(Value::as_array);
+        let exact = proofs
+            .into_iter()
+            .flatten()
+            .filter_map(symbol)
+            .filter(|id| focus.contains(*id))
+            .filter_map(|id| id.split_once('#').map(|(name, _)| name));
+        let locals: Vec<_> = focus
+            .iter()
+            .map(String::as_str)
+            .chain(exact)
+            .filter_map(|name| name.strip_prefix(&prefix))
+            .map(str::to_owned)
+            .collect();
+        focus.extend(locals);
+    }
     if compact || errors {
         for key in [
             "root",
@@ -136,7 +161,10 @@ pub(super) fn filter(args: &wire::Value, text: String) -> Result<String, String>
                     let bare = name.split('#').next().unwrap_or(name);
                     focus.contains(name)
                         || focus.contains(bare)
-                        || focus.contains(bare.rsplit('.').next().unwrap_or(bare))
+                        || (key == "tier1_verifications"
+                            && bare
+                                .split_once('.')
+                                .is_some_and(|(_, local)| focus.contains(local)))
                 });
             if !focus.is_empty() && !focused {
                 return false;
