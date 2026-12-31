@@ -205,6 +205,7 @@ extern "C" {
     pub fn axiom_ws_pool_steals() -> u64;
     pub(crate) fn axiom_thread_work_get(work: *mut *mut c_void);
     pub(crate) fn axiom_thread_work_set(work: *const *mut c_void);
+    pub(crate) fn ax_scope_stop_servers(scope: *mut c_void);
     pub fn axiom_net_http_serve_bg(port: u64, body: *const i8) -> u64;
     pub fn axiom_net_http_get(host: *const i8, port: u64, path: *const i8) -> *const i8;
     pub fn axiom_net_http_post(

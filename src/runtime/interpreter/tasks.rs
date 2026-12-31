@@ -51,23 +51,28 @@ fn stack_address() -> usize {
 
 /// The arena and the memory scope that the runtime keeps for a thread.
 #[derive(Clone, Copy)]
-struct ThreadWork([usize; 2]);
+pub(crate) struct ThreadWork([usize; 2]);
 
 impl ThreadWork {
-    fn of_this_thread() -> Self {
+    pub(crate) fn of_this_thread() -> Self {
         let mut work = [std::ptr::null_mut(); 2];
         unsafe { crate::backend::jit_rt::axiom_thread_work_get(work.as_mut_ptr()) };
         ThreadWork(work.map(|p| p as usize))
     }
 
     /// For a task: its memory counts for the program, but it is not in the arena of its parent.
-    fn without_arena(self) -> Self {
+    pub(crate) fn without_arena(self) -> Self {
         ThreadWork([0, self.0[1]])
     }
 
-    fn give_to_this_thread(self) {
+    pub(crate) fn give_to_this_thread(self) {
         let work = self.0.map(|p| p as *mut c_void);
         unsafe { crate::backend::jit_rt::axiom_thread_work_set(work.as_ptr()) };
+    }
+
+    /// Ends the servers of the program and waits for their handlers.
+    fn stop_servers(self) {
+        unsafe { crate::backend::jit_rt::ax_scope_stop_servers(self.0[1] as *mut c_void) };
     }
 }
 
@@ -306,6 +311,7 @@ impl<'a> Interpreter<'a> {
             task: nth,
             depth,
             rejected: false,
+            of_handler: self.of_handler,
             stack: Stack::default(),
             probe: None,
         };
@@ -416,6 +422,9 @@ impl<'a> Interpreter<'a> {
         } = std::mem::take(&mut self.tasks);
         drop(paused);
         threads.into_values().for_each(join);
+        if self.world.outside.is_real() && !self.of_handler {
+            ThreadWork::of_this_thread().stop_servers();
+        }
         result
     }
 }

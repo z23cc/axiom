@@ -2,7 +2,10 @@ use super::ForeignPtr;
 use crate::{
     ast::Module,
     backend::jit_rt,
-    runtime::{interpreter::checked, Interpreter, RuntimeFault, Text, Value, VirtualWorld},
+    runtime::{
+        interpreter::{checked, ThreadWork},
+        Interpreter, RuntimeFault, Text, Value, VirtualWorld,
+    },
 };
 use std::{
     ffi::{c_char, c_void},
@@ -32,6 +35,7 @@ impl RouteHandler {
     fn answer(&self, param: Text, body: Text) -> Result<Text, String> {
         let mut interp = Interpreter::new(&self.module, self.seed);
         interp.world.use_real_outside();
+        interp.of_handler = true;
         match interp.call_fn(&self.name, &mut [Value::Str(param), Value::Str(body)]) {
             Ok(Value::Str(reply)) => Ok(reply),
             Ok(other) => Ok(other.display().into()),
@@ -48,10 +52,14 @@ impl RouteHandler {
     ) -> *mut c_char {
         let handler = &*handler.cast::<RouteHandler>();
         let (param, body) = (Text::copy_of(param), Text::copy_of(body));
+        let work = ThreadWork::of_this_thread().without_arena();
         // The threads of the server have a small stack.
         let reply = std::thread::scope(|scope| {
             let thread = crate::parser::pass_thread()
-                .spawn_scoped(scope, || handler.answer(param, body))
+                .spawn_scoped(scope, || {
+                    work.give_to_this_thread();
+                    handler.answer(param, body)
+                })
                 .map_err(|e| format!("no thread: {e}"))?;
             thread
                 .join()

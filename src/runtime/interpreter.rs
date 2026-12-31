@@ -29,6 +29,7 @@ pub(crate) use memory::checked;
 use memory::{Container, Owners};
 pub use ordered_map::OrderedMap;
 use outside::Outside;
+pub(crate) use tasks::ThreadWork;
 use tasks::{Program, Stack, Tasks};
 pub use text::Text;
 use vector::arg_u64;
@@ -390,6 +391,8 @@ pub struct Interpreter<'a> {
     depth: usize,
     /// Whether the function called from outside refused its arguments.
     rejected: bool,
+    /// Whether it answers a request. The servers that it starts then end with the program.
+    pub(crate) of_handler: bool,
     stack: Stack,
     probe: Option<Box<live::Probe<'a>>>,
 }
@@ -469,6 +472,7 @@ impl<'a> Interpreter<'a> {
             task: 0,
             depth: 0,
             rejected: false,
+            of_handler: false,
             stack: Stack::default(),
             probe: None,
         }
