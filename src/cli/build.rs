@@ -13,7 +13,7 @@ use crate::codegen_wasm::{emit_wasi_module, emit_wasm_module, emit_wasm_module_w
 use crate::codegen_x86_64::{compile_to_x86_64_fast, jit_run_native_input};
 use crate::durable_sqlite::SqliteStore;
 use crate::incremental::IncrementalDb;
-use crate::runtime::{Interpreter, Outcome};
+use crate::runtime::{Interpreter, Outcome, Value};
 use crate::server;
 use crate::sim::simulate_with_replay;
 use crate::smt::VerifyStatus;
@@ -739,7 +739,10 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                         seed,
                         interp.world.steps,
                         interp.world.audit_log.len(),
-                        val.display()
+                        match val {
+                            Value::Key(_, id) => id.to_string(),
+                            _ => val.display(),
+                        }
                     );
                 }
                 Outcome::Exit(status) => process::exit(status as i32),
