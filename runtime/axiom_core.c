@@ -875,15 +875,20 @@ typedef struct {
     AxArenaFrame* arena;
     uint32_t jit_slot;
     // Compiled code appends bytes without a call. So look for a NUL only when somebody reads them.
-    uint32_t has_nul;
-    uint64_t searched;  // The bytes before this one.
+    // No byte before this one is a NUL, or AX_NUL_FOUND. Tasks can read a buffer at the same time. They
+    // find the same, and it is one word, so none of them sees half of it.
+    _Atomic uint64_t searched;
 } AxStrBuf;
 
+#define AX_NUL_FOUND UINT64_MAX
+
 static int ax_strbuf_has_nul(AxStrBuf* sb) {
-    if (!sb->has_nul && sb->searched < sb->len)
-        sb->has_nul = memchr(sb->data + sb->searched, 0, (size_t)(sb->len - sb->searched)) != NULL;
-    sb->searched = sb->len;
-    return (int)sb->has_nul;
+    uint64_t from = atomic_load_explicit(&sb->searched, memory_order_relaxed);
+    if (from < sb->len) {
+        from = memchr(sb->data + from, 0, (size_t)(sb->len - from)) ? AX_NUL_FOUND : sb->len;
+        atomic_store_explicit(&sb->searched, from, memory_order_relaxed);
+    }
+    return from == AX_NUL_FOUND;
 }
 
 static void* ax_vec_grow(void* data, uint64_t len, uint64_t cap, uint64_t new_cap,
@@ -1026,8 +1031,8 @@ void axiom_strbuf_clear(void* sbp) {
     AxStrBuf* sb = (AxStrBuf*)sbp;
     if (!sb) return;
     ax_str_len_forget(sb->data, sb->cap);
-    sb->len = sb->searched = 0;
-    sb->has_nul = 0;
+    sb->len = 0;
+    atomic_store_explicit(&sb->searched, 0, memory_order_relaxed);
     if (sb->data) sb->data[0] = '\0';
 }
 
