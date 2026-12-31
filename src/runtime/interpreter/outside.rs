@@ -23,10 +23,20 @@ pub(crate) struct Simulated {
     next_port: u64,
 }
 
-/// A file has `f32` numbers, and each one costs a step.
+/// A file costs as many steps as a tensor of the same size.
 const BYTES_OF_A_STEP: usize = 4;
 
 impl VirtualWorld {
+    pub(super) fn read_file(&mut self, path: &Text) -> Result<Text, RuntimeFault> {
+        self.spend(self.outside.file_size(path) / BYTES_OF_A_STEP)?;
+        Ok(self.outside.read(path))
+    }
+
+    pub(super) fn write_file(&mut self, path: &Text, bytes: &[u8]) -> Result<Value, RuntimeFault> {
+        self.spend(bytes.len() / BYTES_OF_A_STEP)?;
+        Ok(Value::Bool(self.outside.write(path, bytes)))
+    }
+
     /// Runs `f`, a function of the C runtime that reads or writes the whole file at `path`.
     pub(crate) fn with_file<R>(
         &mut self,
@@ -87,14 +97,14 @@ impl Outside {
     }
 
     /// The bytes of a file, or nothing if it cannot be read.
-    pub(super) fn read(&self, path: &Text) -> Text {
+    fn read(&self, path: &Text) -> Text {
         match self {
             Outside::Virtual(sim) => sim.files.get(path).cloned().unwrap_or_default(),
             Outside::Real => read_file(path.path()),
         }
     }
 
-    pub(super) fn write(&mut self, path: &Text, bytes: &[u8]) -> bool {
+    fn write(&mut self, path: &Text, bytes: &[u8]) -> bool {
         match self {
             Outside::Virtual(sim) => {
                 sim.files.insert(path.clone(), Text::new(bytes));

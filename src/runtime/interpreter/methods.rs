@@ -170,15 +170,14 @@ impl<'a> Interpreter<'a> {
             ("Time", "now_ns") => Ok(Value::U64(self.world.outside.now_ns())),
             // As `Str`, it ends at the first NUL. `Io.read_file` knows the length of the file.
             ("Fs", "read_text") => {
-                let file = self.world.outside.read(&arg_text(&eval_args, 0));
+                let file = self.world.read_file(&arg_text(&eval_args, 0))?;
                 let end = file.bytes().iter().position(|b| *b == 0);
                 let end = end.unwrap_or(file.bytes().len());
                 Ok(Value::Str(Text::new(&file.bytes()[..end])))
             }
             ("Fs", "write_text") => {
                 let (path, text) = (arg_text(&eval_args, 0), arg_text(&eval_args, 1));
-                let text = text.c_str().to_bytes();
-                Ok(Value::Bool(self.world.outside.write(&path, text)))
+                self.world.write_file(&path, text.c_str().to_bytes())
             }
             ("Io", "argc") => Ok(Value::U64(self.world.cli_args.len() as u64)),
             ("Io", "arg") => {
@@ -196,7 +195,7 @@ impl<'a> Interpreter<'a> {
             }
             ("Io", "read_file") => {
                 let path = arg_text(&eval_args, 0);
-                Ok(Value::Str(self.world.outside.read(&path)))
+                self.world.read_file(&path).map(Value::Str)
             }
             ("Io", "read_sibling") => {
                 let (base, source) = (arg_text(&eval_args, 0), arg_text(&eval_args, 1));
@@ -209,7 +208,7 @@ impl<'a> Interpreter<'a> {
                 let base = base.c_str().to_bytes();
                 let dir = base.iter().rposition(|b| *b == b'/').map_or(0, |at| at + 1);
                 let file = Text::new(&[&base[..dir], name, b".ax"].concat());
-                Ok(Value::Str(self.world.outside.read(&file)))
+                self.world.read_file(&file).map(Value::Str)
             }
             ("Io", "check_z3_buf") => Ok(Value::U64(2)),
             ("Out", "reset") => {
@@ -242,11 +241,10 @@ impl<'a> Interpreter<'a> {
             ("Out", "len") => Ok(Value::U64(self.world.out_buf.len() as u64)),
             ("Out", "write_file") | ("Out", "write_exec_file") => {
                 let path = arg_text(&eval_args, 0);
-                self.world.spend(self.world.out_buf.len())?;
-                let VirtualWorld {
-                    outside, out_buf, ..
-                } = &mut self.world;
-                Ok(Value::Bool(outside.write(&path, out_buf)))
+                let out_buf = std::mem::take(&mut self.world.out_buf);
+                let written = self.world.write_file(&path, &out_buf);
+                self.world.out_buf = out_buf;
+                written
             }
             (tbl, "clear") if self.tables_def.contains_key(tbl) => {
                 if let Some(rows) = self.world.tables.get_mut(tbl) {
