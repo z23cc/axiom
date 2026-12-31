@@ -1,8 +1,8 @@
-//! A rectangular traversal has a completed-row prefix and a partial row.
+//! A nested traversal has a completed-row prefix and a partial row.
 //! Publish both summaries together, after checking the actual nested body.
 use super::*;
 
-fn header(stmt: &Stmt) -> Option<(&str, &str, &Block)> {
+fn header(stmt: &Stmt) -> Option<(&str, &Expr, &Block)> {
     let Stmt::While {
         cond:
             Expr::Binary {
@@ -17,10 +17,10 @@ fn header(stmt: &Stmt) -> Option<(&str, &str, &Block)> {
     else {
         return None;
     };
-    let (Expr::Var(index, _), Expr::Var(limit, _)) = (&**lhs, &**rhs) else {
+    let Expr::Var(index, _) = &**lhs else {
         return None;
     };
-    body.tail.is_none().then_some((index, limit, body))
+    body.tail.is_none().then_some((index, rhs.as_ref(), body))
 }
 
 fn zero(stmt: &Stmt, index: &str) -> bool {
@@ -53,11 +53,13 @@ fn append(
 
 pub(super) fn infer(m: &Module, idx: usize, f: &FnDef) -> Option<(Block, Vec<InferredClause>)> {
     let (outer, prefix) = f.body.stmts.split_last()?;
-    let (i, n, row) = header(outer)?;
+    let (i, Expr::Var(n, _), row) = header(outer)? else {
+        return None;
+    };
     let [init, inner, next_row] = row.stmts.as_slice() else {
         return None;
     };
-    let (j, width, cell) = header(inner)?;
+    let (j, limit, cell) = header(inner)?;
     let [add, next_cell] = cell.stmts.as_slice() else {
         return None;
     };
@@ -75,7 +77,7 @@ pub(super) fn infer(m: &Module, idx: usize, f: &FnDef) -> Option<(Block, Vec<Inf
             .iter()
             .any(|p| p.name == x && p.mode == ParamMode::Read && p.ty == TypeExpr::U64)
     };
-    if !input(n) || !input(width) {
+    if !input(n) {
         return None;
     }
     let seed = prefix.iter().find_map(|s| match s {
@@ -94,18 +96,40 @@ pub(super) fn infer(m: &Module, idx: usize, f: &FnDef) -> Option<(Block, Vec<Inf
     if fn_status(m, &f.name) == VerifyStatus::Proven {
         return None;
     }
-    let relation = |count: String| {
+    let width = fmt::format_expr(limit);
+    let (rows, partial) = if matches!(limit, Expr::Var(name, _) if input(name)) {
+        let relation = |count: String| {
+            let delta = if step == 1 {
+                count
+            } else {
+                format!("({count}) * {step}")
+            };
+            let total = if seed == "0" {
+                delta
+            } else {
+                format!("{seed} + {delta}")
+            };
+            clause(m, idx, &format!("{acc} == {total}"))
+        };
+        (
+            relation(format!("{i} * {width}"))?,
+            relation(format!("{i} * {width} + {j}"))?,
+        )
+    } else {
+        // At the inner header, subtract the partial row to recover the
+        // accumulator at row entry. Both this subtraction and the row sum
+        // must be safe for every reachable iteration, including empty rows.
+        let term = parse_expr_str(&format!("({width}) * {step}")).ok()?;
+        let relation = |value: &str| {
+            let text = polynomial::relation(&term, i, value, &seed)?;
+            clause(m, idx, &text)
+        };
         let delta = if step == 1 {
-            count
+            j.to_string()
         } else {
-            format!("({count}) * {step}")
+            format!("{j} * {step}")
         };
-        let total = if seed == "0" {
-            delta
-        } else {
-            format!("{seed} + {delta}")
-        };
-        clause(m, idx, &format!("{acc} == {total}"))
+        (relation(acc)?, relation(&format!("({acc} - {delta})"))?)
     };
     let mut probe = m.clone();
     let Item::Fn(target) = &mut probe.items[idx] else {
@@ -115,10 +139,7 @@ pub(super) fn infer(m: &Module, idx: usize, f: &FnDef) -> Option<(Block, Vec<Inf
     let outer = target.body.stmts.last_mut()?;
     append(
         outer,
-        [
-            clause(m, idx, &format!("{i} <= {n}"))?,
-            relation(format!("{i} * {width}"))?,
-        ],
+        [clause(m, idx, &format!("{i} <= {n}"))?, rows],
         &mut found,
         &f.name,
     )?;
@@ -127,10 +148,7 @@ pub(super) fn infer(m: &Module, idx: usize, f: &FnDef) -> Option<(Block, Vec<Inf
     };
     append(
         &mut body.stmts[1],
-        [
-            clause(m, idx, &format!("{j} <= {width}"))?,
-            relation(format!("{i} * {width} + {j}"))?,
-        ],
+        [clause(m, idx, &format!("{j} <= ({width})"))?, partial],
         &mut found,
         &f.name,
     )?;
@@ -158,7 +176,7 @@ pub(super) fn infer(m: &Module, idx: usize, f: &FnDef) -> Option<(Block, Vec<Inf
         return None;
     };
     if decreases.is_none() {
-        *decreases = Some(clause(m, idx, &format!("{width} - {j}"))?);
+        *decreases = Some(clause(m, idx, &format!("({width}) - {j}"))?);
     }
     (fn_status(&probe, &f.name) == VerifyStatus::Proven).then_some((verified, found))
 }

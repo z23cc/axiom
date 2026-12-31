@@ -94,3 +94,24 @@ fn bad_inner_or_outer_step_contract_or_measure_never_publishes_a_partial_summary
         assert_eq!(report["annotated_source"], bad);
     }
 }
+
+#[test]
+fn quadratic_row_widths_need_a_cubic_prefix() {
+    let cube = GRID
+        .replace("j < m", "j < 3 * i * i + 3 * i + 1")
+        .replace("r == n * m", "r <= n * n * n, r >= n * n * n");
+    verify(&cube, 4);
+    let squares = GRID
+        .replace("j < m", "j < i * i")
+        .replace("r == n * m", "6 * r + 3 * n * n == 2 * n * n * n + n");
+    verify(&squares, 4);
+    for bad in [
+        cube.replace("3 * i + 1", "3 * i + 2"),
+        squares.replace("i * i", "i * j"),
+        squares.replace("1000", "10000000"),
+    ] {
+        let report = infer(&bad);
+        assert_eq!(report["inferred_count"], 0, "{report}");
+        assert_eq!(report["annotated_source"], bad);
+    }
+}

@@ -250,6 +250,22 @@ Only the invariants are appended. A failed inner proof blocks the whole group.
 The [CLI tests](../tests/nested_inference.rs) recheck the written source with
 the cache disabled and verify that a second pass leaves it unchanged.
 
+### Traverse rows of varying length
+
+The inner bound can also be a linear or quadratic polynomial in the row
+index, using the same operators and coefficient limits as the single-loop
+rule. For a row of length `width(i)` with cell increment `step`, the outer
+loop accumulates `width(i) * step` per row. At inner index `j`, the
+expression `a - j * step` recovers the value at the start of that row.
+This gives an inner invariant from the same prefix polynomial.
+
+For example, `j < i` visits no cells in row zero, while `j < i + 1`
+includes the diagonal. A width of `3*i*i + 3*i + 1` visits exactly
+`n*n*n` cells over the first `n` rows. Existing measures and invariants
+remain in force. Verification includes the partial-row subtraction and
+the safety of the bound itself. See the [triangular cases](../tests/triangular_inference.rs)
+and [quadratic rows](../tests/nested_inference.rs).
+
 ### Conditional invariants from ICE samples
 
 For example, an index starts at zero, increments by one and counts only
