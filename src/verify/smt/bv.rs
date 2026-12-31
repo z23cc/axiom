@@ -41,13 +41,44 @@ fn parts(term: &str) -> Option<Vec<&str>> {
 
 #[derive(Default)]
 struct Encoder<'a> {
-    ints: HashMap<&'a str, Int>,
+    // Keep the defining term for expressions named by Symbols::short.
+    ints: HashMap<&'a str, (Int, Option<&'a str>)>,
     bools: HashMap<&'a str, String>,
 }
 
 impl Encoder<'_> {
+    // Recognize only the two exact encodings of 1u64 << k. An unmasked
+    // bvshl, or a different base, could yield zero or a non-power of two.
+    fn shift_mask(&self, divisor: &str) -> Option<String> {
+        let term = self
+            .ints
+            .get(divisor)
+            .and_then(|(_, def)| *def)
+            .unwrap_or(divisor);
+        let ["mod", value, TWO_64] = *parts(term)?.as_slice() else {
+            return None;
+        };
+        match parts(value)?.as_slice() {
+            ["*", "1", factor] if factor.parse::<u64>().ok()?.is_power_of_two() => {}
+            ["bv2int", bits] => {
+                let ["bvshl", "((_ int2bv 64) 1)", count] = *parts(bits)?.as_slice() else {
+                    return None;
+                };
+                let ["(_ int2bv 64)", masked] = *parts(count)?.as_slice() else {
+                    return None;
+                };
+                if !matches!(parts(masked)?.as_slice(), ["mod", _, "64"]) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        let power = self.int(divisor)?.resize(64);
+        Some(format!("(bvsub {power} (_ bv1 64))"))
+    }
+
     fn int(&self, term: &str) -> Option<Int> {
-        if let Some(x) = self.ints.get(term) {
+        if let Some((x, _)) = self.ints.get(term) {
             return Some(x.clone());
         }
         if let Ok(n) = term.parse::<u128>() {
@@ -58,6 +89,19 @@ impl Encoder<'_> {
             });
         }
         match parts(term)?.as_slice() {
+            ["ite", cond, yes, no] => {
+                let (yes, no) = (self.int(yes)?, self.int(no)?);
+                let width = yes.width.max(no.width);
+                Some(Int {
+                    term: format!(
+                        "(ite {} {} {})",
+                        self.predicate(cond)?,
+                        yes.resize(width),
+                        no.resize(width)
+                    ),
+                    width,
+                })
+            }
             ["bv2int", expr] => {
                 let args = parts(expr)?;
                 let [op @ ("bvand" | "bvor" | "bvxor" | "bvshl" | "bvlshr" | "bvashr"), a, b] =
@@ -76,6 +120,13 @@ impl Encoder<'_> {
                     &format!("({op} {} {})", operand(a)?, operand(b)?),
                     64,
                 ))
+            }
+            ["mod", x, k] if k.starts_with('(') || self.ints.contains_key(k) => {
+                // A divisor of 2^64 gives the same Euclidean remainder
+                // before and after taking the low word, even for negative x.
+                let mask = self.shift_mask(k)?;
+                let word = self.int(x)?.resize(64);
+                Some(Int::unsigned(&format!("(bvand {word} {mask})"), 64))
             }
             [op @ ("mod" | "div"), x, k] => {
                 let k = k.parse::<u128>().ok()?;
@@ -136,6 +187,12 @@ impl Encoder<'_> {
         }
         match parts(term)?.as_slice() {
             ["not", x] => Some(format!("(not {})", self.predicate(x)?)),
+            ["ite", cond, yes, no] => Some(format!(
+                "(ite {} {} {})",
+                self.predicate(cond)?,
+                self.predicate(yes)?,
+                self.predicate(no)?
+            )),
             [op @ ("and" | "or" | "=>"), a, b] => Some(format!(
                 "({op} {} {})",
                 self.predicate(a)?,
@@ -235,13 +292,14 @@ impl Query {
                         return None;
                     };
                     writeln!(script, "(declare-const {id} (_ BitVec 64))").ok()?;
-                    enc.ints.insert(name, value);
+                    enc.ints.insert(name, (value, None));
                     inputs.insert(name.clone(), (id, kind));
                 }
                 ("Int", Some(term)) => {
                     let Int { term, width } = enc.int(term)?;
                     writeln!(script, "(define-fun {id} () (_ BitVec {width}) {term})").ok()?;
-                    enc.ints.insert(name, Int { term: id, width });
+                    enc.ints
+                        .insert(name, (Int { term: id, width }, symbol.term.as_deref()));
                 }
                 ("Bool", term) => {
                     if let Some(body) = term {
