@@ -2926,7 +2926,7 @@ fn a_local_name_hides_a_callback_or_a_function() {
              let mut t = 0; for f in 0..3 { t += f; } t * 100 + f(1)
          }
          fn param(f: fn(u64) -> u64, x: u64) -> u64 { let g = |f| f * 3; g(x) + f(x) }
-         fn arm(f: fn(u64) -> u64, o: O) -> u64 { match o { O.A as f => f.x * 2, O.B => f(5) } }
+         fn arm(f: fn(u64) -> u64, o: O) -> u64 { match o { O.A as row => row.x * 2, O.B => f(5) } }
          fn double(x: u64) -> u64 { x * 2 }
          fn local(double: u64) -> u64 { double + 1 }
          fn main() -> u64 {

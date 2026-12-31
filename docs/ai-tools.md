@@ -46,6 +46,27 @@ Use `v.wrapping_sum()` on `Vec<u64>` and `Vec<u8>` for addition modulo 2^64.
 For a checked integer total, use a pipeline such as `v.map(|x| x).sum()`
 or a loop with `+`. Floating-point vectors use `v.sum()`.
 
+## Integer vectors
+
+When a vector has only integer literals and no expected type, a negative
+literal anywhere selects `Vec<i64>`. Both `[0, -1]` and `[-1, 0]` are
+signed. Every element must fit. Write the type explicitly when you need
+unsigned arithmetic or when the elements include computed values.
+
+## Names and bindings
+
+Keep a module's own name free for local references. In `module app`, use
+`import lib as ext;` to distinguish `ext::run()` from `app::run()`.
+
+Avoid using an enum name as a variable. When `E` names a type and a
+local value, `E.X` could be a variant or a field. Rename the variable
+to `record` and use `record.X` for the field. The same check applies
+to `new E.X {}` with no fields.
+
+Use a fresh name for a pattern payload or an `as` binding. To compare a
+payload with an existing `x`, write
+`match opt { Some(y) if y == x => 1, _ => 0 }`.
+
 ## Format strings and propagation
 
 In format string text, write `{{` and `}}` for literal braces. For example,

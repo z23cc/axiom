@@ -4,6 +4,8 @@
 
 ### Moving existing programs
 
+- An unannotated vector of integer literals such as `[0, -1]` now infers `Vec<i64>` regardless of element order. Give an explicit type for unsigned arithmetic.
+- Use fresh names for payload and `as` bindings. Rename a local variable that makes a unit variant access ambiguous. Imports cannot take the current module's name for a different module.
 - Group a negated operand next to a bitwise operator or shift. Choose `(-x) >> 1` or `-(x >> 1)`. Negative numeric literals remain valid.
 - Escape literal closing braces in format strings as `}}`. After a statement-leading `if` or `match`, parenthesize the value before `?` or start a separate hole after `;`.
 - Write `|| value` for a zero-parameter closure. Separate nested parameter lists, as in `|x| |y| x`.
