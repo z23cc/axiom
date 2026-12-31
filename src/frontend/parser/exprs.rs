@@ -538,10 +538,13 @@ impl Parser {
         match (&self.peek_n(1).kind, &self.peek_n(2).kind) {
             // `{ ident: ... }` and `{ ident, ... }` can never start a block body.
             (TokenKind::Ident(_), TokenKind::Colon | TokenKind::Comma) => true,
-            // `{ }` and `{ ident }` are ambiguous with a block body in control-flow headers.
-            (TokenKind::RBrace, _) | (TokenKind::Ident(_), TokenKind::RBrace) => {
+            // Another body or a field access cannot follow an unadorned `{ ident }` block.
+            (TokenKind::Ident(_), TokenKind::RBrace) => {
                 !self.no_struct_lit
+                    || matches!(self.peek_n(3).kind, TokenKind::LBrace | TokenKind::Dot)
             }
+            // An empty match can itself be the scrutinee of an outer match.
+            (TokenKind::RBrace, _) => !self.no_struct_lit,
             _ => false,
         }
     }

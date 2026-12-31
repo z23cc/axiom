@@ -103,3 +103,30 @@ fn full(x: Option<u64>, n: u64) -> u64 {
 }";
     assert_eq!(check(source, 0)["status"], "OK");
 }
+
+#[test]
+fn shorthand_struct_literals_before_if_and_match_blocks() {
+    for body in [
+        "if p == Point { x } { 1 } else { 0 }",
+        "if Point { x }.x == x { 1 } else { 0 }",
+        "match Point { x } { _ => 1 }",
+        "match Point { x }.x { 7 => 1, _ => 0 }",
+    ] {
+        let source = format!(
+            "module m\nstruct Point {{ x: u64 }}\nfn f(p: Point, x: u64) -> u64 {{ {body} }}\nfn main() -> u64 {{ f(Point {{ x: 7 }}, 7) }}"
+        );
+        let text = axiom::fmt::format_source(&source).unwrap();
+        let (out, _) = support::cli(&text, &["run"], 0);
+        assert!(out.trim_end().ends_with("=> 1"), "{body}: {out}");
+    }
+}
+
+#[test]
+fn uppercase_conditions_and_nested_empty_match_keep_their_blocks() {
+    let source = "module m
+fn nested(V: ()) -> u64 { match match V {} { _ => 1 } }
+fn pick(Flag: bool, x: u64) -> u64 { if Flag { x } else { 0 } }
+fn main() -> u64 { pick(true, 42) + pick(false, 7) }";
+    let (out, _) = support::cli(source, &["run"], 0);
+    assert!(out.trim_end().ends_with("=> 42"), "{out}");
+}

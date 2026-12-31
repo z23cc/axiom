@@ -28,6 +28,15 @@ In `Some(x)`, `x` is the payload. In `Option<u64>.Some(x)`, it is the
 whole variant and the payload is `x.value`. Preserve the binding type
 when rewriting a pattern.
 
+## Constructors in control flow
+
+Single-field shorthand works before a body or a field access, as in
+`if p == Point { x } { 1 } else { 0 }` and `match Point { x }.x { _ => 1 }`.
+For other continuations, group the constructor, as in
+`if (Point { x }) == p { 1 } else { 0 }`. Group empty constructors
+too, for example `match (Empty {}) { _ => 1 }`. This keeps an empty
+match body distinct from an empty constructor.
+
 ## Reading local check results
 
 For a local `axiom check FILE --json`, a source loading or parsing failure
