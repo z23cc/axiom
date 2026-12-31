@@ -8,6 +8,11 @@ fn circular_preconditions_and_refinements_are_rejected() {
     for items in [
         "type A = u64 where g(self);
          fn g(x: A) -> bool { true }",
+        "fn g(x: B) -> bool { x < 50 }
+         type A = u64 where g(self);
+         type B = A where self < 100;",
+        "type A = u64 where g(taint(self));
+         fn g(x: Tainted<A>) -> bool { true }",
         "fn f(x: u64) -> u64 requires { f(x) > 0 } { 1 }",
         "fn f(x: u64) -> bool requires { g(x) } { true }
          fn g(x: u64) -> bool requires { f(x) } { true }",
