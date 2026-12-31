@@ -102,6 +102,7 @@ fn unescaped(text: &[(usize, char)]) -> Vec<(usize, char)> {
 
 fn holes(text: &[(usize, char)]) -> Vec<Vec<(usize, char)>> {
     let mut out = Vec::new();
+    let chars: Vec<_> = text.iter().map(|&(_, c)| c).collect();
     let mut i = 0;
     while i < text.len() {
         if text[i].1 != '{' {
@@ -114,16 +115,9 @@ fn holes(text: &[(usize, char)]) -> Vec<Vec<(usize, char)>> {
             continue;
         }
         let start = i;
-        let mut depth = 1;
-        while i < text.len() && depth > 0 {
-            match text[i].1 {
-                '{' => depth += 1,
-                '}' => depth -= 1,
-                _ => {}
-            }
-            i += 1;
-        }
-        out.push(text[start..i - (depth == 0) as usize].to_vec());
+        let end = crate::lexer::interpolation_end(&chars, start);
+        out.push(text[start..end].to_vec());
+        i = end + 1;
     }
     out
 }

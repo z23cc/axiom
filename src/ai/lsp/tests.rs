@@ -1287,3 +1287,14 @@ fn none_parameter_and_variant_have_distinct_meanings() {
     assert_eq!(uses[1].meaning, uses[0].meaning);
     assert_eq!(uses[2].meaning, Some(Other("a variant")));
 }
+
+#[test]
+fn references_in_interpolations_skip_braces_inside_strings_and_comments() {
+    let src = r#"module m
+fn f(n: u64) -> str { f"{Str.len(\"}\") + n} {1 /* } n */ + n}" }"#;
+    let refs = names::uses(src, "n", None).unwrap();
+    assert_eq!(refs.len(), 3);
+    assert!(refs
+        .iter()
+        .all(|r| r.meaning == Some(names::Meaning::Local(refs[0].start))));
+}

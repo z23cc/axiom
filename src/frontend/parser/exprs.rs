@@ -999,41 +999,7 @@ impl Parser {
                 }
                 i += 1;
                 let first = i;
-                // Only braces in code delimit the hole. Leave all characters in
-                // place for the inner lexer, including escapes and comments.
-                enum Mode {
-                    Code,
-                    Quoted,
-                    LineComment,
-                    BlockComment,
-                }
-                let mut mode = Mode::Code;
-                let mut depth = 0usize;
-                while i < chars.len() {
-                    match (&mode, chars[i], chars.get(i + 1)) {
-                        (Mode::Code, '}', _) if depth == 0 => break,
-                        (Mode::Code, '}', _) => depth -= 1,
-                        (Mode::Code, '{', _) => depth += 1,
-                        (Mode::Code, '"', _) => mode = Mode::Quoted,
-                        (Mode::Quoted, '\\', Some(_)) => i += 1,
-                        (Mode::Quoted, '"', _) => mode = Mode::Code,
-                        (Mode::Code, '/', Some('/')) => {
-                            mode = Mode::LineComment;
-                            i += 1;
-                        }
-                        (Mode::LineComment, '\n', _) => mode = Mode::Code,
-                        (Mode::Code, '/', Some('*')) => {
-                            mode = Mode::BlockComment;
-                            i += 1;
-                        }
-                        (Mode::BlockComment, '*', Some('/')) => {
-                            mode = Mode::Code;
-                            i += 1;
-                        }
-                        _ => {}
-                    }
-                    i += 1;
-                }
+                i = crate::lexer::interpolation_end(&chars, first);
                 let expr_src: String = chars[first..i].iter().collect();
                 let positions = &self.format_positions[&span.start];
                 // Inner tokens use UTF-8 byte offsets, while escapes and Unicode
