@@ -538,10 +538,13 @@ impl Parser {
         match (&self.peek_n(1).kind, &self.peek_n(2).kind) {
             // `{ ident: ... }` and `{ ident, ... }` can never start a block body.
             (TokenKind::Ident(_), TokenKind::Colon | TokenKind::Comma) => true,
-            // Another body or a field access cannot follow an unadorned `{ ident }` block.
+            // Only consume the braces when the continuation cannot start a new statement.
             (TokenKind::Ident(_), TokenKind::RBrace) => {
+                let next = &self.peek_n(3).kind;
                 !self.no_struct_lit
-                    || matches!(self.peek_n(3).kind, TokenKind::LBrace | TokenKind::Dot)
+                    || matches!(next, TokenKind::LBrace | TokenKind::Dot)
+                    || (binary_op(next).is_some()
+                        && !matches!(next, TokenKind::Minus | TokenKind::Pipe | TokenKind::OrOr))
             }
             // An empty match can itself be the scrutinee of an outer match.
             (TokenKind::RBrace, _) => !self.no_struct_lit,

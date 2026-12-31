@@ -32,8 +32,10 @@ when rewriting a pattern.
 
 Single-field shorthand works before a body or a field access, as in
 `if p == Point { x } { 1 } else { 0 }` and `match Point { x }.x { _ => 1 }`.
-For other continuations, group the constructor, as in
-`if (Point { x }) == p { 1 } else { 0 }`. Group empty constructors
+It also works before an unambiguous binary operator, as in
+`if p == Point { x } && ready { 1 } else { 0 }`. For stable edits use
+`(Point { x })` in headers, especially before `-`, `|` or `||`, which can
+also start a new expression. Group empty constructors
 too, for example `match (Empty {}) { _ => 1 }`. This keeps an empty
 match body distinct from an empty constructor.
 

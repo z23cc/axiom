@@ -108,6 +108,8 @@ fn full(x: Option<u64>, n: u64) -> u64 {
 fn shorthand_struct_literals_before_if_and_match_blocks() {
     for body in [
         "if p == Point { x } { 1 } else { 0 }",
+        "if p == Point { x } && true { 1 } else { 0 }",
+        "if Point { x } == p { 1 } else { 0 }",
         "if Point { x }.x == x { 1 } else { 0 }",
         "match Point { x } { _ => 1 }",
         "match Point { x }.x { 7 => 1, _ => 0 }",
