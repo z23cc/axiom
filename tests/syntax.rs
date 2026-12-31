@@ -615,7 +615,9 @@ fn a_binary_operator_groups_by_its_level_and_then_to_the_left() {
                     of(&format!("a {second} b")).0,
                 );
                 let bitwise = |k| matches!(k, 2..=4 | 6);
-                if (i < 2 && j < 2 && i != j)
+                let wrapping = |op| matches!(op, BinOp::WrapAdd | BinOp::WrapSub | BinOp::WrapMul);
+                if (i >= 7 && j >= 7 && wrapping(first) != wrapping(second))
+                    || (i < 2 && j < 2 && i != j)
                     || (i == 5 && j == 5)
                     || (i >= 2 && j >= 2 && first != second && (bitwise(i) || bitwise(j)))
                 {
@@ -653,11 +655,11 @@ fn a_binary_operator_has_the_value_of_its_level() {
         ("2 + 3 * 4", 14),      // 20
         ("10 - 3 - 2", 5),      // 9
         ("10 - 3 + 2", 9),      // 5
-        ("10 - 4 +% 1", 7),     // 5
+        ("(10 - 4) +% 1", 7),   // 5
         ("100 / 10 / 5", 2),    // 50
         ("20 % 7 % 5", 1),      // 0
         ("12 / 2 * 3", 18),     // 2
-        ("7 / 2 *% 2", 6),      // 1
+        ("(7 / 2) *% 2", 6),    // 1
         ("64 >> 2 >> 1", 8),    // 32
         ("1 << 2 << 1", 8),     // 16
         ("(16 >> 1) << 2", 32), // 4
@@ -899,6 +901,8 @@ fn main() -> u64 { score(Door.Open) }";
 #[test]
 fn ambiguous_spellings_are_rejected_at_the_source() {
     for (expr, hint) in [
+        ("a == b +% c §* d", "wrapping"),
+        ("x + y < a * b §-% c", "wrapping"),
         ("a && b == c && d §|| e", "parentheses"),
         ("a || f(b && c) §&& d", "parentheses"),
         ("false == false §== true", "&&"),
@@ -919,6 +923,7 @@ fn ambiguous_spellings_are_rejected_at_the_source() {
         refused(&format!("module m\nfn f() -> u64 {{ {expr} }}"), hint);
     }
     for expr in [
+        "a +% b == c + d && a * b < c *% d",
         "(flags & mask) == 0 && a + b < c",
         "a + (b << 1)",
         "(a + b) << 1",
@@ -935,7 +940,7 @@ fn explicit_comparisons_and_bit_groups_survive_printing() {
 fn main() -> u64 {
     let all_equal = false == false && false == true;
     let grouped = (false == false) == true;
-    if grouped && !all_equal { ((16 >> 1) << 2) | (3 & 1) } else { 0 }
+    if grouped && !all_equal && (U64.MAX +% 1) + 1 == 1 { ((16 >> 1) << 2) | (3 & 1) } else { 0 }
 }";
     let parsed = parse_module(source).unwrap();
     let text = axiom::fmt::format_module(&parsed);

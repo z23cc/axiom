@@ -31,7 +31,7 @@ fn vector_types_require_an_element_and_print_it_even_inside_generic_arguments() 
 
 #[test]
 fn wrapping_operators_share_arithmetic_precedence_and_associativity() {
-    let expr = parse_expr_str("a - b +% c *% d").unwrap();
+    let expr = parse_expr_str("(a - b) +% c *% d").unwrap();
     let Expr::Binary {
         op: BinOp::WrapAdd,
         lhs,

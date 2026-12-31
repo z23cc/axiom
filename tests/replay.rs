@@ -788,7 +788,7 @@ fn a_large_seed_or_number_does_not_overflow_the_inputs() {
 fn a_rare_fault_of_native_code_is_a_finding() {
     let source = "module rare
         fn f(x: u64) -> u64 ensures |r| { r <= 1 } {
-            if x *% 2654435761 % 50021 == 4321 { 1 / (x - x) } else { 1 }
+            if (x *% 2654435761) % 50021 == 4321 { 1 / (x - x) } else { 1 }
         }";
     let fuzzed = run(source, &["fuzz", "--iters", "3000000", "--json"]);
     let simulated = sims(source, &["--jit", "--seeds", "3000000"], 2);

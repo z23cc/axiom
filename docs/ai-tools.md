@@ -29,6 +29,11 @@ arithmetic or comparisons. Write `(flags & mask) == 0`. Choose between
 Wrapping operators such as `+%` count as arithmetic. The two sides of
 `&&` and `||` are independent expressions.
 
+Group wrapping operators (`+%`, `-%`, `*%`) separately from checked
+operators (`+`, `-`, `*`, `/`, `%`). In `(x +% y) * z`, the sum wraps
+before multiplication. In `x +% (y * z)`, the product must fit before
+addition. Comparisons separate the two sides, so `a +% b == c + d` is valid.
+
 Use `U64.MAX`, `U64.MIN`, `I64.MAX` and `I64.MIN`. Spell out the element
 type in annotations, including `Vec<u64>`. A call to `Vec.new()` can
 still infer its element type.

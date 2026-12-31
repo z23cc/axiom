@@ -195,7 +195,7 @@ b\t\"\\";
   match (new Empty {}) { Some(_) => 1, None => 2 , Ok(v) if v.x > 1 => 1 Opt<u64>.Some as q | St.Open as q => - - 1, St.Open => 5, -3..=-1 => 2, "a\"\n" => 3, (1, _) => 4 };
   handle g(1)? with E { op(a) => a, stop => 0 }.x;
   @server { 1 }; @edge { 2 }; audit declassify(sanitize(taint(x))); old(x); comptime(1 + 2);
-  t.0 = 3; t.0.1; (0..10).len();  x = (((a - b - c * (d - e) +% f) << 2) & 1) | (7 ^ 3); !!a;
+  t.0 = 3; t.0.1; (0..10).len();  x = ((((a - b - c * (d - e)) +% f) << 2) & 1) | (7 ^ 3); !!a;
   parallel { spawn { } arena { } }
   if a { b } else { (if c { d; } else { }) }
 }
@@ -326,10 +326,10 @@ const GRAMMAR: &[(char, &[&str], &[&str])] = &[
     // A chain of operators, of one level and of two levels.
     (
         'l',
-        &["x + 1 -% x - x +% 2", "x * x / x % x *% x"],
+        &["((x + 1) -% x) - (x +% 2)", "(x * x / x % x) *% x"],
         &[
-            "$r + $r - ($e) -% $r +% $r",
-            "$r * $r / ($l) % $r *% $r",
+            "($r + $r - ($e)) -% $r +% $r",
+            "($r * $r / ($l) % $r) *% $r",
             "($r == $r) != (($l) >= $r)",
             "(($r << $r) >> $r) << $r",
             "$r - $r * $r / $r + $r % $r - $r",
@@ -523,7 +523,7 @@ fn long_chains_closures_in_chains_and_variables_named_par_for_survive_printing()
         let chain = |ops: &str| ops.repeat(480 / ops.matches('x').count());
         for body in [
             format!("x{}", chain(" - x")),
-            format!("x{}", chain(" + x -% x")),
+            format!("x{}", chain(" +% x -% x")),
             format!("x{}", chain(" * x + x")),
             format!("x{}", chain(" && (x == x || x)")),
             format!("{}x", "!".repeat(300)),

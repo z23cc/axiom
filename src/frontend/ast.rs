@@ -881,6 +881,10 @@ impl BinOp {
         )
     }
 
+    pub(crate) fn is_wrapping(self) -> bool {
+        matches!(self, Self::WrapAdd | Self::WrapSub | Self::WrapMul)
+    }
+
     /// How tightly the operator binds within a legal chain.
     pub(crate) fn level(self) -> u8 {
         match self {

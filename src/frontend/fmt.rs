@@ -754,6 +754,7 @@ fn expr_at(e: &Expr, level: usize) -> String {
                 Expr::Binary { op: first, .. }
                     if first.level() == op.level()
                         && !op.is_comparison()
+                        && first.is_wrapping() == op.is_wrapping()
                         && (!op.is_bitwise() || first == op) =>
                 {
                     without_brackets(expr_at(lhs, level))

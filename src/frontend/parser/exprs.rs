@@ -36,6 +36,7 @@ fn binary_op(token: &TokenKind) -> Option<BinOp> {
 struct OperatorChain {
     logical: Option<BinOp>,
     operand: Option<BinOp>,
+    arithmetic: Option<BinOp>,
 }
 
 impl Parser {
@@ -58,6 +59,7 @@ impl Parser {
                 }
                 chain.logical = Some(op);
                 chain.operand = None;
+                chain.arithmetic = None;
             } else {
                 if let Some(first) = chain.operand {
                     if first.is_comparison() && op.is_comparison() {
@@ -72,6 +74,19 @@ impl Parser {
                             message: format!("use parentheses to group '{}' and '{}' when mixing a bitwise operator with another operator", first.as_str(), op.as_str()),
                         });
                     }
+                }
+                if op.is_comparison() {
+                    chain.arithmetic = None;
+                } else if !op.is_bitwise() {
+                    if let Some(first) = chain.arithmetic {
+                        if first.is_wrapping() != op.is_wrapping() {
+                            return Err(ParseError {
+                                span: self.peek().span,
+                                message: format!("use parentheses to group '{}' and '{}' when mixing wrapping and checked arithmetic", first.as_str(), op.as_str()),
+                            });
+                        }
+                    }
+                    chain.arithmetic = Some(op);
                 }
                 // Keep the comparison across arithmetic in its right operand.
                 if chain.operand.is_none() || op.is_comparison() {

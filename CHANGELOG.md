@@ -4,6 +4,7 @@
 
 ### Moving existing programs
 
+- Separate wrapping arithmetic from checked arithmetic with parentheses, as in `(x +% y) * z` or `x +% (y * z)`.
 - Group mixed logical operators explicitly. Choose `a || (b && c)` or `(a || b) && c`. Chains of only `&&` or only `||` remain valid.
 - Split chained comparisons into explicit tests such as `lo <= x && x < hi`. Use `(a == b) == expected` to compare the boolean result.
 - Group different bitwise operators explicitly, including opposite shifts. Write `(x >> 8) & 255`. Repeated uses of the same operator still group to the left.
