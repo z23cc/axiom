@@ -289,10 +289,10 @@ fn every_command_knows_the_options_that_the_usage_text_names() {
         let words = syntax.split([' ', '[', ']', '(', ')', '|']);
         named.extend(
             words
-                .filter(|w| w.starts_with('-'))
+                .filter(|w| w.starts_with('-') && *w != "--")
                 .map(|option| (command, option)),
         );
-        for option in ["--target", "--from"] {
+        for option in ["--target", "--from", "--emit"] {
             if let Some((_, rest)) = syntax.split_once(&format!("{option} ")) {
                 let list = rest.split([' ', ']']).next().unwrap();
                 values.extend(list.split('|').map(|value| (command, option, value)));
@@ -302,7 +302,11 @@ fn every_command_knows_the_options_that_the_usage_text_names() {
     for last in [("prove", "--json"), ("diff-fuzz", "--json")] {
         assert!(named.contains(&last), "{last:?} is not in {named:?}");
     }
-    for last in [("build", "--target", "wasi"), ("migrate", "--from", "rust")] {
+    for last in [
+        ("build", "--target", "wasi"),
+        ("build", "--emit", "component"),
+        ("migrate", "--from", "rust"),
+    ] {
         assert!(values.contains(&last), "{last:?} is not in {values:?}");
     }
     let mut wrong = Vec::new();

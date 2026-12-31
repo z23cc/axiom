@@ -344,6 +344,22 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 }
                 inputs.push(format!("-l{lib}").into());
             }
+            if let Some(kind) = flag_val(args, "--emit") {
+                let output = PathBuf::from(flag_val(args, "-o").expect("validated --emit output"));
+                let exports: Vec<_> = args
+                    .windows(2)
+                    .filter(|pair| pair[0] == "--export")
+                    .map(|pair| pair[1].clone())
+                    .collect();
+                build_library(&ws.merged, &kind, &exports, &output, &inputs).unwrap_or_else(
+                    |error| {
+                        eprintln!("axiom build: {error}");
+                        process::exit(2);
+                    },
+                );
+                println!("Built {kind} `{}`", output.display());
+                return true;
+            }
             if !inputs.is_empty()
                 && (target != "native" || cert_flag || args.iter().any(|a| a == "--emit-ssa"))
             {
@@ -879,4 +895,57 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
         _ => return false,
     }
     true
+}
+
+fn build_library(
+    module: &Module,
+    kind: &str,
+    exports: &[String],
+    output: &Path,
+    inputs: &[std::ffi::OsString],
+) -> Result<(), String> {
+    use crate::backend::{embed_component, embed_native};
+
+    if kind != "shared" && !inputs.is_empty() {
+        return Err(format!("--emit {kind} does not accept extra linker inputs"));
+    }
+    let sidecar = if kind == "component" { "wit" } else { "h" };
+    if output
+        .extension()
+        .is_some_and(|ext| ext == sidecar || ext == "ax")
+    {
+        return Err(format!(
+            "choose an output distinct from the .ax source and .{sidecar} interface"
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for name in exports {
+        if !seen.insert(name) {
+            return Err(format!("duplicate --export '{name}'"));
+        }
+        let function = module
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Fn(f) if f.name == *name => Some(f),
+                _ => None,
+            })
+            .ok_or_else(|| format!("unknown export '{name}': expected a defined function"))?;
+        if name == "main" || function.is_priv || !function.type_params.is_empty() {
+            return Err(format!("cannot export '{name}': expected a non-private, non-generic function other than main"));
+        }
+        // Foreign callers cannot discharge the assumptions used to verify this body.
+        if !function.requires.is_empty() {
+            return Err(format!(
+                "cannot export '{name}' with requires clauses: validate inputs inside a wrapper"
+            ));
+        }
+    }
+    match kind {
+        "component" => embed_component::build(module, exports, output),
+        "shared" | "static" => {
+            embed_native::build(module, exports, output, kind == "static", inputs)
+        }
+        _ => unreachable!("validated --emit kind"),
+    }
 }

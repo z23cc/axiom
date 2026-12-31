@@ -50,6 +50,8 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
                 ("--cert", Switch),
                 ("--sign-key", Text),
                 ("-o", Text),
+                ("--emit", OneOf(&["shared", "static", "component"])),
+                ("--export", RepeatedText),
                 ("--emit-ssa", Switch),
                 ("--emit-llvm", Switch),
                 ("--link-object", RepeatedText),
@@ -303,6 +305,10 @@ pub(super) fn arrange(command: &str, words: &[String]) -> Result<Option<Vec<Stri
     let mut arguments = Vec::new();
     let mut options: Vec<String> = Vec::new();
     let mut seen = Vec::new();
+    let (words, clang_args) = match command {
+        "bindgen" => words.split_at(words.iter().position(|w| w == "--").unwrap_or(words.len())),
+        _ => (words, &[][..]),
+    };
     let mut words = words.iter();
     while let Some(word) = words.next() {
         if !word.starts_with('-') {
@@ -362,6 +368,26 @@ pub(super) fn arrange(command: &str, words: &[String]) -> Result<Option<Vec<Stri
     if command == "test" && seen.contains(&"--jit") && seen.contains(&"--lcov") {
         return Err("--lcov requires the interpreter, omit --jit".into());
     }
+    if command == "build" {
+        if seen.contains(&"--emit") {
+            for required in ["--export", "-o"] {
+                if !seen.contains(&required) {
+                    return Err(format!("--emit requires {required}"));
+                }
+            }
+            for option in seen {
+                if !matches!(
+                    option,
+                    "--emit" | "--export" | "-o" | "--no-cache" | "--link-object" | "--link-lib"
+                ) {
+                    return Err(format!("--emit cannot be combined with {option}"));
+                }
+            }
+        } else if seen.contains(&"--export") {
+            return Err("--export requires --emit shared, static or component".into());
+        }
+    }
     arguments.append(&mut options);
+    arguments.extend_from_slice(clang_args);
     Ok(Some(arguments))
 }

@@ -26,18 +26,20 @@ pub(super) fn read(
     src: &str,
     folder: Option<&Path>,
     pkg_config: Option<&str>,
+    clang_flags: &[String],
 ) -> Result<Header, String> {
+    let mut clang = Clang::new(folder, pkg_config);
+    clang.add_flags(clang_flags)?;
     // The tree of a long expression is deep.
     std::thread::scope(|scope| {
         let thread = std::thread::Builder::new().stack_size(256 << 20);
-        let reader = thread.spawn_scoped(scope, || read_tree(src, folder, pkg_config));
+        let reader = thread.spawn_scoped(scope, || read_tree(src, &clang));
         let reader = reader.map_err(|e| e.to_string())?;
         reader.join().map_err(|_| "the header was not read")?
     })
 }
 
-fn read_tree(src: &str, folder: Option<&Path>, pkg_config: Option<&str>) -> Result<Header, String> {
-    let clang = Clang::new(folder, pkg_config);
+fn read_tree(src: &str, clang: &Clang) -> Result<Header, String> {
     let (tree, errors, ok) = clang.tree(src)?;
     if !ok {
         return Err(format!("the header is not valid C:\n{}", errors.trim_end()));
@@ -101,11 +103,50 @@ impl Clang {
         Clang { args }
     }
 
+    // Bindgen owns the input, output, action and ABI across all Clang invocations.
+    fn add_flags(&mut self, flags: &[String]) -> Result<(), String> {
+        let mut words = flags.iter();
+        while let Some(flag) = words.next() {
+            if matches!(flag.as_str(), "-nostdinc" | "-pthread")
+                || flag.starts_with("-std=")
+                || flag.starts_with("--sysroot=")
+            {
+                self.args.push(flag.clone());
+                continue;
+            }
+
+            // Split joined options so e.g. -isystem-after cannot consume -fsyntax-only.
+            let joined = ["-I", "-D", "-U", "-F", "-iquote", "-isystem", "-isysroot"];
+            let option = match flag.as_str() {
+                "-include" | "-imacros" => flag.as_str(),
+                _ => joined
+                    .into_iter()
+                    .find(|s| flag.starts_with(s))
+                    .ok_or_else(|| format!("unsupported Clang flag `{flag}` for bindgen"))?,
+            };
+            let value = if flag == option {
+                words.next().map(String::as_str).unwrap_or_default()
+            } else {
+                &flag[option.len()..]
+            };
+            if value.is_empty() || value.starts_with(['-', '@']) {
+                return Err(format!("Clang flag `{flag}` needs a value"));
+            }
+            self.args.extend([option.into(), value.into()]);
+        }
+        Ok(())
+    }
+
     /// The declarations, the messages, and whether `src` has no errors.
     fn tree(&self, src: &str) -> Result<(Value, String, bool), String> {
         let args = ["-fsyntax-only", "-Xclang", "-ast-dump=json"];
         let (tree, errors, ok) = self.run(&args, src)?;
-        let tree = parse_nested(&tree, 20_000).ok_or("the output of clang is not JSON")?;
+        let tree = parse_nested(&tree, 20_000).ok_or_else(|| {
+            format!(
+                "clang did not produce an AST in JSON: {}",
+                errors.trim_end()
+            )
+        })?;
         Ok((tree, errors, ok))
     }
 
@@ -128,9 +169,13 @@ impl Clang {
             .map_err(failed)?;
         let mut stdin = child.stdin.take().expect("the input is a pipe");
         // Clang reads all of its input before it writes.
-        stdin.write_all(src.as_bytes()).map_err(failed)?;
+        let written = stdin.write_all(src.as_bytes());
         drop(stdin);
         let out = child.wait_with_output().map_err(failed)?;
+        // Clang can reject a flag before it reads stdin. Keep its diagnostic in that case.
+        if out.status.success() {
+            written.map_err(failed)?;
+        }
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         Ok((text(&out.stdout), text(&out.stderr), out.status.success()))
     }

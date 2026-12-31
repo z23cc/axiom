@@ -277,6 +277,11 @@ pub(super) struct WasmRtHelpers {
 }
 
 impl WasmRtHelpers {
+    pub(super) fn uses_env(&self) -> bool {
+        self.indices.contains_key(&RtHelper::ClockNow)
+            || self.indices.contains_key(&RtHelper::ConsoleStr)
+    }
+
     pub(super) fn new(base_fn_idx: u32, rpc: BTreeMap<u32, WasmSignature>) -> Self {
         Self {
             base_fn_idx,

@@ -39,6 +39,7 @@ Build & Run
   axiom build        <file.ax|dir>
                      [--fast|--target native|arm64-fast|x86_64-fast|wasm|wasi]
                      [--cert [--sign-key seed.bin]] [-o out]
+                     [--emit shared|static|component --export NAME (repeatable) -o out]
                      [--emit-ssa] [--emit-llvm] [--run]
                      [--link-object file.o|file.a] [--link-lib name] (repeatable, native only)
   axiom doc          <file.ax|dir> [-o DIR] [--test]
@@ -49,6 +50,7 @@ Build & Run
   axiom fmt          <file.ax>
   axiom pkg          <dir> [--json]
   axiom bindgen      <header.h> [--module c_ffi] [-o out.ax] [--json]
+                     [--pkg-config PKG] [-- CLANG_FLAGS...]
   axiom split        <file.ax|dir> [-o dist_dir]
   axiom serve        <file.ax|dir> [--port 8787] [--db ./axiom_durable.db]
   axiom studio       [--port 8080]

@@ -78,8 +78,15 @@ pub struct WasmBuildResult {
 /// The endpoints of the server that a module calls, by name.
 pub type RpcImports = BTreeMap<String, ExternFnDef>;
 
+enum Target<'a> {
+    Web,
+    WebStrings,
+    Wasi,
+    Component(&'a [String]),
+}
+
 pub fn emit_wasm_module(m_in: &Module, rpc: &RpcImports) -> Result<WasmBuildResult, String> {
-    emit_wasm_module_impl(m_in, rpc, false, false)
+    emit_wasm_module_impl(m_in, rpc, Target::Web)
 }
 
 /// Compile an Axiom module to standalone WebAssembly 1.0 with full UTF-8 linear-memory
@@ -89,13 +96,25 @@ pub fn emit_wasm_module_with_str_abi(
     m_in: &Module,
     rpc: &RpcImports,
 ) -> Result<WasmBuildResult, String> {
-    emit_wasm_module_impl(m_in, rpc, true, false)
+    emit_wasm_module_impl(m_in, rpc, Target::WebStrings)
 }
 
 /// Compile an Axiom module to a standalone WASI preview1 binary (`wasi_snapshot_preview1.fd_write`,
 /// `memory`, and `_start` entrypoint) executable directly in `wasmtime`, `wasmer`, or Node.js `node:wasi`.
 pub fn emit_wasi_module(m_in: &Module) -> Result<WasmBuildResult, String> {
-    emit_wasm_module_impl(m_in, &BTreeMap::new(), false, true)
+    emit_wasm_module_impl(m_in, &BTreeMap::new(), Target::Wasi)
+}
+
+pub(super) fn component_core(m: &Module, exports: &[String]) -> Result<Vec<u8>, String> {
+    let core = emit_wasm_module_impl(m, &BTreeMap::new(), Target::Component(exports))?;
+    for name in exports {
+        if !core.exported_fns.contains(name) {
+            return Err(format!(
+                "wasm: cannot export `{name}` from the component core"
+            ));
+        }
+    }
+    Ok(core.bytes)
 }
 
 /// Minimal zero-dependency JS helper for passing UTF-8 strings to/from a WASM module
@@ -121,9 +140,11 @@ function readAxiomStr(exports, handle) {
 fn emit_wasm_module_impl(
     m_in: &Module,
     rpc: &RpcImports,
-    export_str_abi: bool,
-    is_wasi: bool,
+    target: Target<'_>,
 ) -> Result<WasmBuildResult, String> {
+    let is_wasi = matches!(target, Target::Wasi);
+    let export_str_abi = matches!(target, Target::WebStrings);
+    let component = matches!(target, Target::Component(_));
     let mut m_spec = m_in.clone();
     desugar::desugar(&mut m_spec);
     m_spec
@@ -133,7 +154,10 @@ fn emit_wasm_module_impl(
     let _ = crate::mono::specialize_module(&mut m_spec);
     print::keep_unit_main_silent(&mut m_spec);
     let m = &m_spec;
-    let public = public_fns(m_in);
+    let mut public = public_fns(m_in);
+    if let Target::Component(exports) = target {
+        public.retain(|name| exports.iter().any(|export| export == name));
+    }
     let has_wasm_types = if export_str_abi || is_wasi {
         is_wasm_str_abi_fn
     } else {
@@ -184,10 +208,11 @@ fn emit_wasm_module_impl(
         type_layout.as_ref(),
     );
     let prints = lowered.values().flatten().any(print::prints);
-    let rpc_base = match (is_wasi, prints) {
-        (true, _) => 11,
-        (false, true) => IMPORT_CONSOLE_STR + 1,
-        (false, false) => IMPORT_CONSOLE_STR,
+    let rpc_base = match target {
+        Target::Component(_) => 0,
+        Target::Wasi => 11,
+        _ if prints => IMPORT_CONSOLE_STR + 1,
+        _ => IMPORT_CONSOLE_STR,
     };
     let import_count = rpc_base + rpc.len() as u32;
     let export_count = exported_candidates.len();
@@ -321,6 +346,11 @@ fn emit_wasm_module_impl(
             }
 
             if helpers_ok {
+                if component && rt_helpers.uses_env() {
+                    return Err(
+                        "component exports cannot call host clock or console functions".into(),
+                    );
+                }
                 let mut abi_exports: Vec<(&'static str, u32)> = Vec::new();
                 let ssa_compiled_fns = code_bodies.len();
                 if export_str_abi {
@@ -372,12 +402,7 @@ fn emit_wasm_module_impl(
                     let start_idx = import_count + code_bodies.len() as u32;
                     fn_type_indices.push(type_index(&mut types, (Vec::new(), Vec::new())));
 
-                    let mut sbody = vec![0x00]; // 0 extra locals
-                    sbody.push(0x10); // call
-                    write_u32_leb(&mut sbody, *entry);
-                    sbody.push(0x1A); // drop unit i64
-                    sbody.push(0x0B); // end
-                    code_bodies.push(sbody);
+                    code_bodies.push(drop_result(0, *entry));
                     abi_exports.push(("_start", start_idx));
                 }
                 let mut user_fns: Vec<u32> =
@@ -394,6 +419,17 @@ fn emit_wasm_module_impl(
                         user_fns[at] = import_count + code_bodies.len() as u32;
                         fn_type_indices.push(fn_type_indices[at]);
                         code_bodies.push(body);
+                    }
+                }
+                if component {
+                    for (f, idx) in exported_candidates.iter().zip(&mut user_fns) {
+                        if f.ret_ty == TypeExpr::Unit {
+                            let params = f.params.iter().map(wasm_param_val_ty).collect();
+                            fn_type_indices.push(type_index(&mut types, (params, vec![])));
+                            let body = drop_result(f.params.len() as u32, *idx);
+                            *idx = code_bodies.len() as u32;
+                            code_bodies.push(body);
+                        }
                     }
                 }
                 break 'compile (
@@ -444,7 +480,7 @@ fn emit_wasm_module_impl(
         write_import_func(&mut sec2, "wasi_snapshot_preview1", "path_open", 4);
         write_import_func(&mut sec2, "wasi_snapshot_preview1", "fd_read", 0);
         write_import_func(&mut sec2, "wasi_snapshot_preview1", "fd_close", 5);
-    } else {
+    } else if !component {
         write_import_func(&mut sec2, "env", "clock_now", 0);
         if prints {
             write_import_func(&mut sec2, "env", "console_str", 1);
@@ -453,7 +489,9 @@ fn emit_wasm_module_impl(
     for (name, tidx) in rpc.keys().zip(rpc_type_indices) {
         write_import_func(&mut sec2, "rpc", name, tidx);
     }
-    write_section(&mut wasm, 2, &sec2);
+    if import_count != 0 {
+        write_section(&mut wasm, 2, &sec2);
+    }
 
     // Section 3: Function
     let mut sec3 = Vec::new();
@@ -489,7 +527,8 @@ fn emit_wasm_module_impl(
     // Wasm has one name space for all exports. The host needs the names of the backend, so a user
     // function with the same name stays callable only from inside the module.
     let backend_owns = |name: &str| {
-        name == WASM_MEMORY_EXPORT || backend_exports.iter().any(|(owned, _)| *owned == name)
+        (!component && name == WASM_MEMORY_EXPORT)
+            || backend_exports.iter().any(|(owned, _)| *owned == name)
     };
     let user_exports: Vec<(&str, u32)> = exported_candidates
         .iter()
@@ -500,9 +539,11 @@ fn emit_wasm_module_impl(
     let mut sec7 = Vec::new();
     write_u32_leb(
         &mut sec7,
-        (1 + user_exports.len() + backend_exports.len()) as u32,
+        (usize::from(!component) + user_exports.len() + backend_exports.len()) as u32,
     );
-    write_export(&mut sec7, WASM_MEMORY_EXPORT, 0x02, 0);
+    if !component {
+        write_export(&mut sec7, WASM_MEMORY_EXPORT, 0x02, 0);
+    }
     for (name, fidx) in user_exports.iter().chain(&backend_exports) {
         write_export(&mut sec7, name, 0x00, *fidx);
     }
@@ -544,6 +585,19 @@ fn emit_wasm_module_impl(
         ssa_compiled_fns,
         simd_loops_vectorized,
     })
+}
+
+/// Axiom returns an i64 for unit. WASI and canonical ABI callers expect no result.
+fn drop_result(params: u32, entry: u32) -> Vec<u8> {
+    let mut body = vec![0]; // no locals
+    for i in 0..params {
+        body.push(0x20); // local.get
+        write_u32_leb(&mut body, i);
+    }
+    body.push(0x10); // call
+    write_u32_leb(&mut body, entry);
+    body.extend([0x1a, 0x0b]); // drop, end
+    body
 }
 
 type WasmSignature = (Vec<u8>, Vec<u8>);
@@ -1391,13 +1445,13 @@ fn wasm_val_ty(ty: &TypeExpr) -> u8 {
     }
 }
 
-fn write_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+pub(super) fn write_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
     out.push(id);
     write_u32_leb(out, payload.len() as u32);
     out.extend_from_slice(payload);
 }
 
-fn write_str(out: &mut Vec<u8>, s: &str) {
+pub(super) fn write_str(out: &mut Vec<u8>, s: &str) {
     write_u32_leb(out, s.len() as u32);
     out.extend_from_slice(s.as_bytes());
 }
@@ -1415,7 +1469,7 @@ fn write_export(out: &mut Vec<u8>, name: &str, kind: u8, idx: u32) {
     write_u32_leb(out, idx);
 }
 
-fn write_u32_leb(out: &mut Vec<u8>, mut val: u32) {
+pub(super) fn write_u32_leb(out: &mut Vec<u8>, mut val: u32) {
     loop {
         let mut byte = (val & 0x7F) as u8;
         val >>= 7;

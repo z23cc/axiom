@@ -7,6 +7,8 @@ pub mod codegen_ssa_x86_64;
 pub mod codegen_wasm;
 pub mod codegen_x86_64;
 pub mod daemon;
+pub(crate) mod embed_component;
+pub(crate) mod embed_native;
 pub(crate) mod fast;
 pub mod inc_jit;
 pub(crate) mod integer;

@@ -120,6 +120,16 @@ pub fn bindgen_c_header_with_opts(
     pkg_config: Option<&str>,
     folder: Option<&Path>,
 ) -> Result<BindgenReport, String> {
+    bindgen_with_clang_flags(header_src, module_name, pkg_config, folder, &[])
+}
+
+pub(crate) fn bindgen_with_clang_flags(
+    header_src: &str,
+    module_name: &str,
+    pkg_config: Option<&str>,
+    folder: Option<&Path>,
+    clang_flags: &[String],
+) -> Result<BindgenReport, String> {
     if !is_valid_ident(module_name) {
         return Err(format!("a module cannot have the name `{module_name}`"));
     }
@@ -129,7 +139,7 @@ pub fn bindgen_c_header_with_opts(
             return Err(format!("`{package}` is not the name of a package"));
         }
     }
-    let header = c_header::read(header_src, folder, pkg_config)?;
+    let header = c_header::read(header_src, folder, pkg_config, clang_flags)?;
     let Header {
         constants,
         structs,

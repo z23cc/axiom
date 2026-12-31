@@ -10,6 +10,10 @@ inspect the same counterexample when a property fails.
 
 [Try the ledger](examples/ledger/README.md) · [Read the verification policy](docs/verification-and-execution.md) · [Use MCP or an editor](docs/ai-tools.md)
 
+[Embed Axiom in an existing application](docs/embedding.md) with a native
+shared library, static archive or Wasm Component. Try the
+[Python, Rust, Go and Node.js examples](examples/embedding/README.md).
+
 ## Check a function in a minute
 
 Use stable Rust and Cargo, Z3 on your PATH, Clang and the SQLite development
