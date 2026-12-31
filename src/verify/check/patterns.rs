@@ -236,47 +236,98 @@ impl Checker<'_> {
 /// Binding roles are lexical. Check the source before specialization can
 /// discard an unused template or make several copies of the same arm.
 pub(super) fn shadowed_bindings(m: &Module) -> Vec<Diagnostic> {
-    use crate::opt::generic_fns::Env;
-    use crate::opt::scoped::ScopedWalk;
+    use crate::opt::walk::{expr_parts, stmt_parts, Part};
 
     #[derive(Default)]
     struct Shadows {
-        types: DeclaredTypes,
         symbol: String,
+        locals: Vec<String>,
+        reported: BTreeSet<(usize, usize, String)>,
         errors: Vec<Diagnostic>,
     }
 
-    fn conflicts<'a>(pattern: &'a Pattern, env: &Env, names: &mut BTreeSet<&'a str>) {
-        match pattern {
-            Pattern::Bind(name) if env.contains_key(name) => {
-                names.insert(name);
+    impl Shadows {
+        fn part(&mut self, part: Part<'_>) {
+            match part {
+                Part::Expr(e) => self.expr(e),
+                Part::Block(b) => self.block(b),
             }
-            Pattern::Or(parts) | Pattern::Tuple(parts) => {
-                for part in parts {
-                    conflicts(part, env, names);
+        }
+
+        fn block(&mut self, block: &mut Block) {
+            let start = self.locals.len();
+            for stmt in &mut block.stmts {
+                let var = match stmt {
+                    Stmt::ForIn { var, .. }
+                    | Stmt::ForRange { var, .. }
+                    | Stmt::ParFor { var, .. } => Some(var.clone()),
+                    _ => None,
+                };
+                stmt_parts(stmt, &mut |part| match (&var, part) {
+                    (Some(name), Part::Block(body)) => {
+                        self.locals.push(name.clone());
+                        self.block(body);
+                        self.locals.pop();
+                    }
+                    (_, part) => self.part(part),
+                });
+                if let Stmt::Let { name, .. } = stmt {
+                    self.locals.push(name.clone());
                 }
             }
-            _ => {}
-        }
-    }
-
-    impl ScopedWalk for Shadows {
-        fn types(&self) -> &DeclaredTypes {
-            &self.types
+            if let Some(e) = &mut block.tail {
+                self.expr(e);
+            }
+            self.locals.truncate(start);
         }
 
-        fn expr(&mut self, e: &mut Expr, env: &Env) {
-            if let Expr::Match { arms, .. } = e {
-                for arm in arms {
-                    let mut names = BTreeSet::new();
-                    conflicts(&arm.pattern, env, &mut names);
-                    for name in names {
+        fn expr(&mut self, e: &mut Expr) {
+            let start = self.locals.len();
+            match e {
+                Expr::Match {
+                    scrutinee, arms, ..
+                } => {
+                    self.expr(scrutinee);
+                    for arm in arms {
+                        self.pattern(&arm.pattern, start, arm.span);
+                        if let Some(guard) = &mut arm.guard {
+                            self.expr(guard);
+                        }
+                        self.expr(&mut arm.body);
+                        self.locals.truncate(start);
+                    }
+                }
+                Expr::Handle { body, arms, .. } => {
+                    self.expr(body);
+                    for arm in arms {
+                        self.locals.extend_from_slice(&arm.params);
+                        self.expr(&mut arm.body);
+                        self.locals.truncate(start);
+                    }
+                }
+                Expr::Closure { params, body, .. } => {
+                    self.locals.extend_from_slice(params);
+                    self.expr(body);
+                    self.locals.truncate(start);
+                }
+                _ => expr_parts(e, &mut |part| self.part(part)),
+            }
+        }
+
+        fn pattern(&mut self, p: &Pattern, outer: usize, span: Span) {
+            match p {
+                Pattern::Bind(name) => {
+                    // Alternatives share a scope. Compound assignments can also
+                    // duplicate an index expression at the same source location.
+                    if self.locals[..outer].contains(name)
+                        && self.reported.insert((span.line, span.col, name.clone()))
+                    {
                         self.errors.push(Diagnostic {
                             code: "PATTERN_SHADOW".into(),
                             severity: "ERROR".into(),
                             symbol: self.symbol.clone(),
-                            line: arm.span.line,
-                            col: arm.span.col,
+                            line: span.line,
+                            col: span.col,
                             message: format!("bare pattern `{name}` hides an existing binding and matches any value"),
                             suggestions: vec![
                                 format!("use a fresh binding and compare it with `{name}` in an `if` guard"),
@@ -285,36 +336,58 @@ pub(super) fn shadowed_bindings(m: &Module) -> Vec<Diagnostic> {
                             auto_patches: vec![],
                         });
                     }
+                    self.locals.push(name.clone());
                 }
+                Pattern::Variant {
+                    bind: Some(name), ..
+                } => self.locals.push(name.clone()),
+                Pattern::Or(parts) | Pattern::Tuple(parts) => {
+                    for part in parts {
+                        self.pattern(part, outer, span);
+                    }
+                }
+                _ => {}
             }
-            self.walk_expr(e, env);
+        }
+
+        fn function(&mut self, f: &FnDef) {
+            self.symbol.clone_from(&f.name);
+            self.locals.extend(f.params.iter().map(|p| p.name.clone()));
+            for e in f.requires.iter().chain(&f.decreases) {
+                self.expr(&mut e.clone());
+            }
+            self.block(&mut f.body.clone());
+            self.locals.extend(f.ensures_bind.iter().cloned());
+            for e in &f.ensures {
+                self.expr(&mut e.clone());
+            }
         }
     }
 
-    let mut pass = Shadows::default();
+    let mut errors = Vec::new();
     for item in &m.items {
-        let functions = match item {
-            Item::Fn(f) => std::slice::from_ref(f),
-            Item::Impl(i) => i.methods.as_slice(),
+        let mut pass = Shadows::default();
+        match item {
+            Item::Fn(f) => pass.function(f),
+            Item::Impl(i) => {
+                for f in &i.methods {
+                    let mut method = Shadows::default();
+                    method.function(f);
+                    errors.extend(method.errors);
+                }
+            }
             Item::Test(t) => {
                 pass.symbol = format!("test::{}", t.name);
-                pass.block(&mut t.body.clone(), &Env::new());
-                continue;
+                pass.block(&mut t.body.clone());
             }
             Item::TypeAlias(t) => {
                 pass.symbol.clone_from(&t.name);
-                pass.expr(
-                    &mut t.predicate.clone(),
-                    &Env::from([("self".into(), None)]),
-                );
-                continue;
+                pass.locals.push("self".into());
+                pass.expr(&mut t.predicate.clone());
             }
-            _ => continue,
-        };
-        for f in functions {
-            pass.symbol.clone_from(&f.name);
-            pass.function(&mut f.clone());
+            _ => {}
         }
+        errors.extend(pass.errors);
     }
-    pass.errors
+    errors
 }

@@ -152,3 +152,34 @@ fn pattern_shadow_is_reported_once_in_decreases_unused_generics_and_or_patterns(
         assert_eq!(count, 1, "{item}\n{report}");
     }
 }
+
+#[test]
+fn a_bare_pattern_cannot_shadow_an_effect_handler_parameter() {
+    let source = "module m
+effect E { fn op(x: u64) -> u64; }
+fn main() -> u64 { handle E.op(42) with E { op(n) => match 5 { n => n } } }";
+    let report = check(source, 2);
+    assert_eq!(
+        report["tier0_diagnostics"][0]["code"], "PATTERN_SHADOW",
+        "{report}"
+    );
+
+    let fresh = source.replace("n => n", "x => n");
+    let (out, _) = support::cli(&fresh, &["run"], 0);
+    assert!(out.trim_end().ends_with("=> 42"), "{out}");
+}
+
+#[test]
+fn a_compound_assignment_reports_pattern_shadow_in_its_index_once() {
+    let source = "module m
+fn main() -> u64 {
+    let n = 2;
+    let mut y = [1];
+    y[match 4 { n => 0 }] *= 1;
+    y[0]
+}";
+    let report = check(source, 2);
+    let diagnostics = report["tier0_diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1, "{report}");
+    assert_eq!(diagnostics[0]["code"], "PATTERN_SHADOW");
+}
