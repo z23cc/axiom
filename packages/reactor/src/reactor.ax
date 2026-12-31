@@ -2,6 +2,7 @@ module reactor
 
 extern fn axiom_cancel_new() -> Ptr uses { Net };
 extern fn axiom_cancel_child(parent: Ptr) -> Ptr uses { Net };
+extern fn axiom_cancel_after(parent: Ptr, timeout_ms: u64) -> Ptr uses { Net };
 extern fn axiom_cancel_trigger(scope: Ptr) -> unit uses { Net };
 extern fn axiom_cancelled(scope: Ptr) -> u64 uses { Net };
 extern fn axiom_cancel_drop(scope: Ptr) -> unit uses { Net };
@@ -18,6 +19,9 @@ impl Cancellation {
     }
     pub fn child(self) -> Cancellation uses { Ffi, Net } {
         new Cancellation { raw: sanitize(axiom_cancel_child(self.raw)) }
+    }
+    pub fn after(self, timeout_ms: u64) -> Cancellation uses { Ffi, Net } {
+        new Cancellation { raw: sanitize(axiom_cancel_after(self.raw, timeout_ms)) }
     }
     pub fn cancel(self) uses { Ffi, Net } { axiom_cancel_trigger(self.raw); }
     pub fn cancelled(self) -> bool uses { Ffi, Net } {

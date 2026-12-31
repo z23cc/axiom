@@ -9,7 +9,8 @@ axiom build packages/reactor/src/echo.ax --target native -o /tmp/axiom-echo
 
 Send a short line with `nc 127.0.0.1 PORT` using the printed port. The example
 echoes the first available chunk and closes that connection. It exits on a
-30-second idle timeout or a stop signal. TCP can split a line over many reads.
+30-second idle timeout or a stop signal. Pass a total lifetime in milliseconds
+(e.g. `/tmp/axiom-echo 5000`) to bound the entire loop even under load. TCP can split a line over many reads.
 
 Put `src/reactor.ax` beside the importing module and use `import reactor;`.
 Callers need `uses { Ffi, Net }`. The package uses the native runtime linked
@@ -51,6 +52,11 @@ other clients. The API does not change how outbound HTTP requests run.
 | 3 | Server stopped |
 | 4 | Peer exceeded a buffer limit |
 | 5 | Invalid operation or I/O error |
+
+`scope.after(ms)` creates a child with a monotonic deadline. The earlier of
+the inherited and requested deadlines wins. Zero cancels the child immediately.
+`U64.MAX` inherits the parent deadline unchanged. Expiry returns the same
+status as cancellation. An earlier per-wait timeout leaves the scope live.
 
 Cancellation is permanent. A child retains its parent. Calling `cancel()`
 wakes waits in the scope and its descendants, leaving ancestors and siblings
