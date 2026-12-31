@@ -376,8 +376,8 @@ fn serve_sessions() -> std::io::Result<()> {
     use std::io::{self, BufRead, Write};
     let mut sessions = crate::ai::semantic::protocol::Sessions::default();
     let mut out = io::stdout().lock();
-    for line in io::stdin().lock().lines() {
-        let response = match serde_json::from_str(&line?) {
+    for line in io::stdin().lock().split(b'\n') {
+        let response = match serde_json::from_slice(&line?) {
             Ok(request) => sessions.handle(&request),
             Err(error) => serde_json::json!({
                 "ok": false, "error": {"code": "invalid_request", "message": error.to_string()}

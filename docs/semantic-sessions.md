@@ -3,7 +3,7 @@
 Run `axiom sessions` and keep the process open. Send one JSON object per line
 on stdin and read one reply per line from stdout, in order. Escape newlines
 inside strings as `\n`. The process holds one module in memory. It takes
-inline source without imports, has no file operations, and forgets all state
+inline source without imports, does not write source files, and forgets all state
 on exit. Save the `source` returned by `head` if you need the committed text.
 
 ## Try two edits
@@ -39,11 +39,11 @@ session ends.
 | `open` | `source` containing a valid module | `revision` (initially 0) |
 | `begin` | `session` | `base_revision` of this session's snapshot |
 | `patch` | `session`, `kind`, `fn_name`, `code`, and `hole_id` for `fill_hole` | None |
-| `observe` | `session`, `name` of a symbol to pin | None |
+| `observe` | `session`, `name` of a top-level function to pin | None |
 | `read` | `session` | `base_revision` and private `source` including staged edits |
 | `commit` | `session` | Published `revision` |
 | `abort` | `session` | None |
-| `head` | Optional `name` | Current committed `revision` and `source`. With `name`, also `version` (last revision that changed the symbol, or `null` if unknown) |
+| `head` | Optional `name` | Current committed `revision` and `source`. With `name`, also `version` (last revision that wrote the top-level function, even with identical text, or `null` if unknown) |
 
 A `replace_body` patch supplies a complete block including braces. A
 `fill_hole` patch supplies an expression and the hole identifier without
