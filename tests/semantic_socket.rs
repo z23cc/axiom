@@ -51,8 +51,14 @@ struct Server {
 
 impl Server {
     fn start(path: SocketPath) -> Self {
+        Self::with_options(path, &[])
+    }
+
+    fn with_options(path: SocketPath, options: &[&str]) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_axiom"))
-            .args(["sessions", "--socket"])
+            .arg("sessions")
+            .args(options)
+            .arg("--socket")
             .arg(&path.0)
             .current_dir(path.0.parent().unwrap())
             .stdin(Stdio::null())
@@ -274,4 +280,50 @@ fn refuses_to_replace_an_existing_regular_file() {
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(fs::read(&server.path.0).unwrap(), b"keep this file");
+}
+
+#[test]
+fn persistent_socket_recovers_the_winning_initializer_and_both_concurrent_writes() {
+    let state = SocketPath::new();
+    let dir = state.0.parent().unwrap();
+    let start = || Server::with_options(SocketPath::new(), &["--state-dir", dir.to_str().unwrap()]);
+    let mut server = start();
+    let mut a = server.connect();
+    let mut b = server.connect();
+    let other = SOURCE.replace("10", "99");
+    let (x, y) = race(
+        &mut a,
+        json!({"op":"open","source":SOURCE}),
+        &mut b,
+        json!({"op":"open","source":other}),
+    );
+    let initial = if x["ok"] == true {
+        assert_error(&y, "already_open");
+        SOURCE
+    } else {
+        assert_error(&x, "already_open");
+        assert_eq!(y["ok"], true);
+        &other
+    };
+    drop(server);
+    let mut server = start();
+    let mut a = server.connect();
+    let mut b = server.connect();
+    a.assert_head(0, initial);
+    a.edit("left", "{ 11 }");
+    b.edit("right", "{ 21 }");
+    let commit = json!({"op":"commit","session":"same"});
+    let (x, y) = race(&mut a, commit.clone(), &mut b, commit);
+    drop(server);
+    assert_eq!(x["ok"], true);
+    assert_eq!(y["ok"], true);
+    let mut server = start();
+    let mut c = server.connect();
+    c.assert_head(2, &SOURCE.replace("10", "11").replace("20", "21"));
+    for (name, reply) in [("left", x), ("right", y)] {
+        assert_eq!(
+            c.ok(json!({"op":"head","name":name}))["version"],
+            reply["revision"]
+        );
+    }
 }

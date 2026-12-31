@@ -4,8 +4,42 @@ Run `axiom sessions` and keep the process open. Send one JSON object per line
 on stdin and read one reply per line from stdout, in order. Escape newlines
 inside strings as `\n`. The process holds one workspace in memory. It accepts
 a single inline module or a fixed collection of source files. It does not
-write source files and forgets all state on exit. Use `checkpoint` to keep the committed
+write source files. By default it forgets all state on exit. Use `checkpoint` to keep the committed
 text together with its revision and function versions.
+
+## Keep committed work across restarts
+
+On Unix, give the server a dedicated, existing private directory on a
+local filesystem. Keep the same path for subsequent launches.
+
+```sh
+state=$(mktemp -d /tmp/ax-state.XXXXXX)
+echo "$state"
+axiom sessions --state-dir "$state"
+```
+
+This temporary path is for trying the feature. For long-lived work, use a
+directory with mode 0700 outside temporary storage. Add `--socket <path>`
+to share the service. Only one server can own a directory at a time.
+Keep it private and do not move it or edit its contents while in use.
+
+On first use, send `open` or `restore`. On restart the server validates
+`checkpoint.json`, recompiles the workspace and resumes its revision and
+function versions. Start with `head`. A corrupt checkpoint stops startup.
+The server never restores drafts, observations or the proof cache.
+
+Each successful initialization or commit replaces the full checkpoint
+before acknowledging the request. The server syncs a temporary file,
+renames it over the checkpoint and syncs the directory. Reads of the head
+can wait for that write. This keeps only the latest revision. Maintain
+separate backups if you need history.
+
+A save failure returns `storage_error` and leaves the in-memory head
+unchanged. A failed commit still consumes its session. If the directory
+sync fails after replacement, the new file may already be visible and the
+server refuses further saves until restarted. After an interrupted reply
+or an uncertain save, restart if needed and inspect `head` before retrying.
+A commit can survive even if the client never received its reply.
 
 ## Connect multiple local agents
 
@@ -50,7 +84,7 @@ The first successful `open` or `restore` initializes the shared workspace.
 Other initializers get `already_open`. Each connection owns its session
 names and drafts. Disconnecting drops those drafts. A commit can finish
 even if its response is lost. Reconnect and inspect `head` and `changes`
-before retrying. Save a checkpoint before stopping the server.
+before retrying. In memory-only mode, save a checkpoint before stopping the server.
 
 Only same-user peers are accepted. Any accepted peer can read and update
 the shared head. Use trusted clients. The server allows 32 concurrent
@@ -274,6 +308,7 @@ Branch on `error.code`. The message is for people.
 
 - `invalid_request` covers malformed JSON, unknown operations or patch kinds,
   unexpected fields and missing required fields.
+- `storage_error` reports a failed save in persistent mode. See [restart behavior](#keep-committed-work-across-restarts).
 - `not_open`, `invalid_source` and `already_open` concern workspace setup.
   You can retry a failed initial `open`. A second successful open would
   replace existing state, so the process rejects it.
@@ -303,7 +338,7 @@ The Rust API supports concurrent commits. Each connection processes lines in ord
 so one client can multiplex private drafts over a single stream. There is
 no authentication between sessions on the same stream. Only share the
 stream with trusted collaborators. A successful commit publishes a revision
-in memory. It does not run tests, execute the program, or update Git.
+to the shared workspace and, with `--state-dir`, to its checkpoint. It does not run tests, execute the program, or update Git.
 
 ## Revision and dependency rules
 

@@ -31,23 +31,28 @@ impl Payload {
     }
 }
 
-impl Workspace {
-    /// Capture one committed head, excluding transactions and compiler state.
-    pub fn checkpoint(&self) -> Value {
-        let head = self.snapshot();
+impl Snapshot {
+    pub(super) fn checkpoint(&self) -> Value {
         let payload = Payload {
             format: FORMAT,
-            inline: head.is_inline(),
-            entry: head.entry().to_owned(),
-            files: head.files().clone(),
-            revision: head.revision(),
-            versions: head.canonical_versions(),
+            inline: self.is_inline(),
+            entry: self.entry().to_owned(),
+            files: self.files().clone(),
+            revision: self.revision(),
+            versions: self.canonical_versions(),
         };
         serde_json::to_value(Checkpoint {
             checksum: payload.checksum(),
             payload,
         })
         .expect("JSON-compatible checkpoint")
+    }
+}
+
+impl Workspace {
+    /// Capture one committed head, excluding transactions and compiler state.
+    pub fn checkpoint(&self) -> Value {
+        self.snapshot().checkpoint()
     }
 
     /// Recompile a checkpoint into a fresh workspace. The checksum detects

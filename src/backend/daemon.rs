@@ -228,9 +228,16 @@ pub fn run_daemon(socket_path: &Path, cache_dir: Option<PathBuf>) -> Result<(), 
 /// Share one semantic workspace, keeping each client's drafts on its own connection.
 #[cfg(unix)]
 pub fn run_sessions(socket_path: &Path) -> Result<(), String> {
+    run_sessions_with_hub(socket_path, Default::default())
+}
+
+#[cfg(unix)]
+pub(crate) fn run_sessions_with_hub(
+    socket_path: &Path,
+    hub: crate::ai::semantic::protocol::SessionHub,
+) -> Result<(), String> {
     const MAX_CLIENTS: usize = 32;
     let listener = listen(socket_path)?;
-    let hub = crate::ai::semantic::protocol::SessionHub::default();
     let mut clients: Vec<thread::JoinHandle<io::Result<()>>> = Vec::new();
     for client in listener.incoming() {
         let Ok(client) = client else {

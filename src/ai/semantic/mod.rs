@@ -5,6 +5,8 @@
 mod checkpoint;
 pub mod protocol;
 mod snapshot;
+#[cfg(unix)]
+mod storage;
 pub use snapshot::{Snapshot, SymbolWrite};
 
 use crate::ai::program::Program;
@@ -54,6 +56,7 @@ pub enum CommitError {
     Conflict { symbol: String },
     StaleHead { expected: u64, actual: u64 },
     Rejected(String),
+    Storage(String),
     Foreign,
     Empty,
 }
@@ -65,7 +68,7 @@ impl fmt::Display for CommitError {
             Self::StaleHead { expected, actual } => {
                 write!(f, "expected head revision {expected}, found {actual}")
             }
-            Self::Rejected(reason) => f.write_str(reason),
+            Self::Rejected(reason) | Self::Storage(reason) => f.write_str(reason),
             Self::Foreign => f.write_str("transaction belongs to another workspace"),
             Self::Empty => f.write_str("transaction contains no edits"),
         }
@@ -170,12 +173,12 @@ impl Workspace {
 
     /// Replay against newer heads until publication succeeds or an edit conflicts.
     pub fn commit(&self, tx: Transaction) -> Result<Snapshot, CommitError> {
-        self.publish(tx, None)
+        self.publish(tx, None, |_| Ok(()))
     }
 
     /// Publish only if the workspace is still at the expected revision.
     pub fn commit_if_head(&self, tx: Transaction, expected: u64) -> Result<Snapshot, CommitError> {
-        self.publish(tx, Some(expected))
+        self.publish(tx, Some(expected), |_| Ok(()))
     }
 
     fn capture(&self, tx: &Transaction, expected: Option<u64>) -> Result<Head, CommitError> {
@@ -195,7 +198,12 @@ impl Workspace {
         Ok(current)
     }
 
-    fn publish(&self, mut tx: Transaction, expected: Option<u64>) -> Result<Snapshot, CommitError> {
+    fn publish(
+        &self,
+        mut tx: Transaction,
+        expected: Option<u64>,
+        persist: impl FnOnce(&Snapshot) -> Result<(), CommitError>,
+    ) -> Result<Snapshot, CommitError> {
         let mut current = self.capture(&tx, expected)?;
         let mut retry = None;
         loop {
@@ -204,6 +212,9 @@ impl Workspace {
             let mut head = self.head.lock().expect("workspace lock poisoned");
             let actual = head.snapshot.revision();
             if actual == current.snapshot.revision() {
+                // The durable checkpoint must describe the winning candidate.
+                // Keep readers on the previous revision until the save completes.
+                persist(&candidate.snapshot)?;
                 *head = candidate;
                 return Ok(head.snapshot.clone());
             }

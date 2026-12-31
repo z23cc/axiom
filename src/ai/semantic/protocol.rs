@@ -1,4 +1,4 @@
-//! In-memory request handler for the line-oriented `axiom sessions` protocol.
+//! Request handler for the line-oriented `axiom sessions` protocol.
 
 use super::{CommitError, Snapshot, Transaction, Workspace};
 use crate::patch::PatchOp;
@@ -12,9 +12,47 @@ use std::sync::{Arc, OnceLock};
 #[derive(Clone, Default)]
 pub struct SessionHub {
     workspace: Arc<OnceLock<Workspace>>,
+    #[cfg(unix)]
+    durable: Option<Arc<Durable>>,
+}
+
+#[cfg(unix)]
+struct Durable {
+    store: super::storage::Store,
+    initialize: std::sync::Mutex<()>,
 }
 
 impl SessionHub {
+    /// Hold exclusive ownership of a private directory and revalidate any saved head.
+    #[cfg(unix)]
+    pub fn persistent(dir: &std::path::Path) -> Result<Self, String> {
+        let (store, checkpoint) = super::storage::Store::open(dir)?;
+        let workspace = OnceLock::new();
+        if let Some(value) = checkpoint {
+            let restored =
+                Workspace::restore(value).map_err(|e| format!("invalid saved checkpoint: {e}"))?;
+            workspace.set(restored).unwrap_or_else(|_| unreachable!());
+        }
+        Ok(Self {
+            workspace: Arc::new(workspace),
+            durable: Some(Arc::new(Durable {
+                store,
+                initialize: Default::default(),
+            })),
+        })
+    }
+
+    fn persist(&self, _snapshot: &Snapshot) -> Result<(), CommitError> {
+        #[cfg(unix)]
+        if let Some(durable) = &self.durable {
+            durable
+                .store
+                .save(&_snapshot.checkpoint())
+                .map_err(CommitError::Storage)?;
+        }
+        Ok(())
+    }
+
     /// Start a connection with its own session names and uncommitted drafts.
     pub fn connect(&self) -> Sessions {
         Sessions {
@@ -24,7 +62,16 @@ impl SessionHub {
     }
 
     fn install(&self, workspace: Workspace) -> Result<(), Value> {
-        // Validation runs before publication, so concurrent initializers can race here.
+        // A losing initializer must never overwrite the winner's checkpoint.
+        #[cfg(unix)]
+        let _guard = self
+            .durable
+            .as_ref()
+            .map(|d| d.initialize.lock().expect("initialization lock poisoned"));
+        if self.workspace.get().is_some() {
+            return Err(already_open());
+        }
+        self.persist(&workspace.snapshot()).map_err(commit_error)?;
         self.workspace.set(workspace).map_err(|_| already_open())
     }
 }
@@ -162,6 +209,7 @@ fn commit_error(err: CommitError) -> Value {
             response
         }
         CommitError::Rejected(_) => error("rejected", err),
+        CommitError::Storage(_) => error("storage_error", err),
         CommitError::Foreign => error("foreign", err),
         CommitError::Empty => error("empty", err),
     }
@@ -302,11 +350,9 @@ impl Sessions {
                 },
             ) => {
                 let tx = self.active.remove(session).ok_or_else(unknown_session)?;
-                let snapshot = match expected_head {
-                    Some(expected) => workspace.commit_if_head(tx, expected),
-                    None => workspace.commit(tx),
-                }
-                .map_err(commit_error)?;
+                let snapshot = workspace
+                    .publish(tx, expected_head, |snapshot| self.hub.persist(snapshot))
+                    .map_err(commit_error)?;
                 return Ok(
                     json!({"ok": true, "revision": snapshot.revision(), "digest":snapshot.content_digest()}),
                 );
