@@ -185,7 +185,9 @@ fn build_methods()
 //      table methods: 0 clear, 1 len, 2 insert, 3 fill_seq, 4 map_gpu, 5 add_all, 6 sum, 7 gpu_apply
 //      for 4..7 the first argument is a column name, not a value
 //   70 kernel name e=function (second argument of gpu_apply, resolved by the checker)
-//  100 Vec parameter len, 101 get: same fields as a method of a variable
+//  100 Vec parameter len, 101 get, 112 contains: same fields as a method of a variable
+//  110 Range.all, 111 Range.any: a=lo b=hi c=predicate d=binder token e=slot
+//  113 Vec parameter index: same fields as 22
 //    8 column a=name token b=key e=table f=position of the column
 //   21 vector b=items c=count                22 index b=index e=slot
 //   25 if expression a=condition b=then value c=else value
@@ -224,6 +226,10 @@ fn build_constructs()
     construct(70, "a `gpu_apply` kernel", true, false, false, false, false);
     construct(100, "a Vec parameter length", true, false, false, false, true);
     construct(101, "a Vec parameter read", true, false, false, false, true);
+    construct(110, "a Range.all query", true, false, false, false, true);
+    construct(111, "a Range.any query", true, false, false, false, true);
+    construct(112, "a Vec parameter contains query", true, false, false, false, true);
+    construct(113, "a Vec parameter index", true, false, false, false, true);
     construct(8, "a table column", true, false, false, false, false);
     construct(21, "a vector", true, false, false, false, false);
     construct(22, "an index", true, false, false, false, false);

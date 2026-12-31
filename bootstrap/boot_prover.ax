@@ -64,6 +64,73 @@ fn smt_vec_len(slot: u64)
     Out.str(")");
 }
 
+fn smt_range_open(nid: u64, universal: bool)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
+{
+    let slot = AstNodes[nid].e;
+    if universal {
+        Out.str("(forall ((s");
+    } else {
+        Out.str("(exists ((s");
+    }
+    Out.u64(slot);
+    if universal {
+        Out.str(" Int)) (=> ");
+    } else {
+        Out.str(" Int)) (and ");
+    }
+    Out.str("(and (<= ");
+    smt_term(AstNodes[nid].a);
+    Out.str(" s");
+    Out.u64(slot);
+    Out.str(") (< s");
+    Out.u64(slot);
+    Out.str(" ");
+    smt_term(AstNodes[nid].b);
+    Out.str(")) ");
+}
+
+// all reaches this index only after a true prefix, any after a false one.
+// Rebind the predicate's slot locally, leaving the current index in scope outside.
+fn smt_reached(nid: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
+{
+    let slot = AstNodes[nid].e;
+    Out.str("(forall ((prior Int)) (=> (and (<= ");
+    smt_term(AstNodes[nid].a);
+    Out.str(" prior) (< prior s");
+    Out.u64(slot);
+    Out.str(")) (let ((s");
+    Out.u64(slot);
+    Out.str(" prior)) ");
+    if AstNodes[nid].kind == 111 {
+        Out.str("(not ");
+    }
+    smt_term(AstNodes[nid].c);
+    if AstNodes[nid].kind == 111 {
+        Out.str(")");
+    }
+    Out.str(")))");
+}
+
+fn vec_index(nid: u64) -> u64
+    uses { AstNodes, ListItems }
+{
+    if AstNodes[nid].kind == 113 {
+        return AstNodes[nid].b;
+    }
+    ListItems[AstNodes[nid].b].node_id
+}
+
+fn vec_slot(nid: u64) -> u64
+    uses { AstNodes }
+{
+    if AstNodes[nid].kind == 113 {
+        return AstNodes[nid].e;
+    }
+    AstNodes[nid].f
+}
+
 fn smt_term(nid: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
 {
@@ -81,13 +148,32 @@ fn smt_term(nid: u64)
         Out.u64(AstNodes[nid].e);
     } else if k == 100 {
         smt_vec_len(AstNodes[nid].f);
-    } else if k == 101 {
+    } else if k == 110 || k == 111 {
+        smt_range_open(nid, k == 110);
+        smt_term(AstNodes[nid].c);
+        Out.str("))");
+    } else if k == 101 || k == 113 || k == 112 {
+        let slot = vec_slot(nid);
+        if k == 112 {
+            Out.str("(exists ((pos Int)) (and (<= 0 pos) (< pos ");
+            smt_vec_len(slot);
+            Out.str(") (= ");
+        }
         // Restrict the arbitrary element function to u64 without quantified axioms.
         Out.str("(mod (vget s");
-        Out.u64(AstNodes[nid].f);
+        Out.u64(slot);
         Out.str(" ");
-        smt_term(ListItems[AstNodes[nid].b].node_id);
+        if k == 112 {
+            Out.str("pos");
+        } else {
+            smt_term(vec_index(nid));
+        }
         Out.str(") 18446744073709551616)");
+        if k == 112 {
+            Out.str(" ");
+            smt_term(ListItems[AstNodes[nid].b].node_id);
+            Out.str(")))");
+        }
     } else if k == 4 {
         Out.str("c");
         Out.u64(nid);
@@ -192,15 +278,33 @@ fn vc_open(nid: u64, guard: u64) -> u64
     if k == 6 {
         return vc_open(AstNodes[nid].a, guard);
     }
-    if k == 101 {
-        let index = ListItems[AstNodes[nid].b].node_id;
+    if k == 110 || k == 111 {
+        let mut opened = vc_open(AstNodes[nid].a, guard);
+        opened += vc_open(AstNodes[nid].b, guard);
+        Out.str("(and ");
+        smt_guard(guard);
+        smt_range_open(nid, true);
+        Out.str("(=> ");
+        smt_reached(nid);
+        Out.str(" ");
+        let inside = vc_open(AstNodes[nid].c, 0);
+        Out.str("true");
+        close_parens(inside + 4);
+        Out.str(" ");
+        return opened + 1;
+    }
+    if k == 112 {
+        return vc_open(ListItems[AstNodes[nid].b].node_id, guard);
+    }
+    if k == 101 || k == 113 {
+        let index = vec_index(nid);
         let opened = vc_open(index, guard);
         Out.str("(and ");
         smt_guard(guard);
         Out.str("(< ");
         smt_term(index);
         Out.str(" ");
-        smt_vec_len(AstNodes[nid].f);
+        smt_vec_len(vec_slot(nid));
         Out.str(")) ");
         return opened + 1;
     }
@@ -492,8 +596,8 @@ fn check_provable(fi: u64) -> bool
     calls
 }
 
-// Starts a formula with the parameters, the results of calls and `requires`.
-fn smt_header(fi: u64)
+// Declare inputs and call results before assuming any preconditions.
+fn smt_declarations(fi: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
     Guards.clear();
@@ -527,6 +631,12 @@ fn smt_header(fi: u64)
         }
         nid += 1;
     }
+}
+
+fn smt_header(fi: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+{
+    smt_declarations(fi);
     Out.str("(assert ");
     smt_conditions(Fns[fi].req_head);
     Out.str(")\n");
@@ -536,6 +646,33 @@ fn smt_header(fi: u64)
 fn has_input(fi: u64) -> bool
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
+    // Check evaluation before assuming truth. Only previous clauses can
+    // justify a read or arithmetic operation in the next precondition.
+    smt_declarations(fi);
+    Out.str("(assert (not ");
+    let mut cur = Fns[fi].req_head;
+    let mut guard: u64 = 0;
+    let mut opened: u64 = 0;
+    while cur != 0 {
+        let nid = ListItems[cur].node_id;
+        opened += vc_open(nid, guard);
+        let next = Guards.len();
+        let _g = Guards.insert(nid, true, guard);
+        guard = next;
+        cur = ListItems[cur].next;
+    }
+    if opened != 0 {
+        Out.str("true");
+        close_parens(opened);
+        Out.str("))\n(check-sat)\n");
+        let safe = Io.check_z3_buf();
+        if safe == 1 {
+            refuse_name(Fns[fi].name_tok, "Stage-2 Z3 Proof FAILED (unsafe `requires`) for ", "");
+        }
+        if safe != 0 {
+            unproven(fi, ": could not prove safety of `requires`");
+        }
+    }
     smt_header(fi);
     Out.str("(check-sat)\n");
     let answer = Io.check_z3_buf();
@@ -546,21 +683,31 @@ fn has_input(fi: u64) -> bool
 }
 
 // True if the prover can read the expression with just the function parameters in scope.
-fn is_term(nid: u64, params: u64) -> bool
+fn is_term(nid: u64, params: u64, binder: u64) -> bool
     uses { AstNodes, ListItems }
 {
     let k = AstNodes[nid].kind;
-    if k == 100 || k == 101 {
-        return AstNodes[nid].f < params && (k == 100 || is_term(ListItems[AstNodes[nid].b].node_id, params));
+    if k == 110 || k == 111 {
+        return is_term(AstNodes[nid].a, params, binder) && is_term(AstNodes[nid].b, params, binder)
+            && is_term(AstNodes[nid].c, params, AstNodes[nid].e + 1);
+    }
+    if k == 2 && AstNodes[nid].e + 1 == binder {
+        return true;
+    }
+    if k == 113 {
+        return AstNodes[nid].e < params && is_term(AstNodes[nid].b, params, binder);
+    }
+    if k == 100 || k == 101 || k == 112 {
+        return AstNodes[nid].f < params && (k == 100 || is_term(ListItems[AstNodes[nid].b].node_id, params, binder));
     }
     if k == 3 {
-        return is_term(AstNodes[nid].b, params) && is_term(AstNodes[nid].c, params);
+        return is_term(AstNodes[nid].b, params, binder) && is_term(AstNodes[nid].c, params, binder);
     }
     if k == 6 {
-        return is_term(AstNodes[nid].a, params);
+        return is_term(AstNodes[nid].a, params, binder);
     }
     if k == 25 {
-        return is_term(AstNodes[nid].a, params) && is_term(AstNodes[nid].b, params) && is_term(AstNodes[nid].c, params);
+        return is_term(AstNodes[nid].a, params, binder) && is_term(AstNodes[nid].b, params, binder) && is_term(AstNodes[nid].c, params, binder);
     }
     k == 1 || k == 9 || (k == 2 && AstNodes[nid].e < params && (AstNodes[nid].ty == 2 || AstNodes[nid].ty == 3 || AstNodes[nid].ty == 5))
 }
@@ -638,7 +785,7 @@ fn check_inputs()
             let mut readable = true;
             let mut cur = Fns[fi].req_head;
             while cur != 0 {
-                if !is_term(ListItems[cur].node_id, Fns[fi].param_count) {
+                if !is_term(ListItems[cur].node_id, Fns[fi].param_count, 0) {
                     readable = false;
                 }
                 cur = ListItems[cur].next;
@@ -661,7 +808,7 @@ fn prove_call_inputs(fi: u64, call: u64) -> bool
     }
     let mut arg = AstNodes[call].b;
     while arg != 0 {
-        if !is_term(ListItems[arg].node_id, Fns[fi].param_count) {
+        if !is_term(ListItems[arg].node_id, Fns[fi].param_count, 0) {
             return false;
         }
         arg = ListItems[arg].next;

@@ -67,7 +67,14 @@ fn emit_br_if(cond: u64, then_l: u64, else_l: u64)
     let b = new_tmp();
     Out.str("icmp ne i64 ");
     emit_tmp(cond);
-    Out.str(", 0\n  br i1 ");
+    Out.str(", 0\n");
+    emit_branch_i1(b, then_l, else_l);
+}
+
+fn emit_branch_i1(b: u64, then_l: u64, else_l: u64)
+    uses { Out }
+{
+    Out.str("  br i1 ");
     emit_tmp(b);
     Out.str(", label %L");
     Out.u64(then_l);
@@ -790,6 +797,70 @@ fn emit_struct_literal(nid: u64) -> u64
     aggregate
 }
 
+fn emit_range_query(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let all = AstNodes[nid].kind == 110;
+    let slot = AstNodes[nid].e;
+    let lo = emit_expr(AstNodes[nid].a);
+    let hi = emit_expr(AstNodes[nid].b);
+    let identity = new_tmp();
+    if all {
+        Out.str("add i64 0, 1\n");
+    } else {
+        Out.str("add i64 0, 0\n");
+    }
+    emit_store_slot(slot, 2, lo);
+    let header = new_label();
+    let body = new_label();
+    let step = new_label();
+    let done = new_label();
+    emit_br(header);
+    emit_label(header);
+    let index = emit_load_slot(slot, 2);
+    let within = new_tmp();
+    Out.str("icmp ult i64 ");
+    emit_tmp(index);
+    Out.str(", ");
+    emit_tmp(hi);
+    Out.str("\n");
+    emit_branch_i1(within, body, done);
+    emit_label(body);
+    let predicate = emit_expr(AstNodes[nid].c);
+    let from = State[0].cur_lbl;
+    if all {
+        emit_br_if(predicate, step, done);
+    } else {
+        emit_br_if(predicate, done, step);
+    }
+    emit_label(step);
+    // index < hi, even when hi is u64::MAX.
+    emit_store_slot(slot, 2, emit_cast("add nuw i64 ", index, ", 1\n"));
+    emit_br(header);
+    emit_label(done);
+    emit_phi(identity, header, predicate, from)
+}
+
+// The call has consumed its argument list. Reuse its rows for the stack of
+// temporaries so that named borrows survive and literals drop in reverse order.
+fn drop_call_literals(args: u64, values: u64)
+    uses { State, AstNodes, ListItems, CallTmps, Out }
+{
+    let mut cur = args;
+    let mut value = values;
+    let mut live: u64 = 0;
+    while cur != 0 {
+        let next = CallTmps[value].next;
+        if owns_vector(ListItems[cur].node_id) {
+            CallTmps[value].next = live;
+            live = value;
+        }
+        value = next;
+        cur = ListItems[cur].next;
+    }
+    emit_vector_drops(live, 0);
+}
+
 fn emit_expr(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
@@ -849,7 +920,11 @@ fn emit_expr(nid: u64) -> u64
         emit_fn_name(AstNodes[nid].e);
         Out.str("(");
         emit_arg_list(args);
+        drop_call_literals(AstNodes[nid].b, args);
         return t;
+    }
+    if k == 110 || k == 111 {
+        return emit_range_query(nid);
     }
     if k == 5 {
         let id = StrPool.len();
@@ -863,7 +938,7 @@ fn emit_expr(nid: u64) -> u64
     if k == 6 {
         return emit_cast("xor i64 ", emit_expr(AstNodes[nid].a), ", 1\n");
     }
-    if k == 7 || k == 100 || k == 101 {
+    if k == 7 || k == 100 || k == 101 || k == 112 {
         return emit_method_call(nid);
     }
     if k == 8 {
@@ -885,7 +960,7 @@ fn emit_expr(nid: u64) -> u64
         }
         return emit_cast("ptrtoint ptr ", vec, " to i64\n");
     }
-    if k == 22 {
+    if k == 22 || k == 113 {
         let index = emit_expr(AstNodes[nid].b);
         let vec = emit_ptr(emit_load_slot(AstNodes[nid].e, 5));
         return emit_binary("call i64 @axiom_vec_get(ptr ", vec, index);

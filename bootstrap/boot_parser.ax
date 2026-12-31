@@ -151,6 +151,31 @@ fn parse_struct_literal() -> u64
     new_node(41, name, 0, head, 0)
 }
 
+fn parse_range_query(name: u64, args: u64) -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    if list_len(args) != 2 {
+        refuse(name, "Range.new requires two bounds");
+    }
+    let _dot = expect(38, "`.all` or `.any`");
+    let method = expect(20, "`all` or `any`");
+    let mut kind: u64 = 110;
+    if tok_is(method, "any") {
+        kind = 111;
+    } else if !tok_is(method, "all") {
+        refuse(method, "expected `all` or `any`");
+    }
+    let _lp = expect(30, "`(`");
+    let _open = expect(47, "`|`");
+    let binder = expect(20, "a range index");
+    let _close = expect(47, "`|`");
+    let predicate = parse_expr();
+    let _rp = expect(31, "`)`");
+    let nid = new_node(kind, name, ListItems[args].node_id, ListItems[ListItems[args].next].node_id, predicate);
+    AstNodes[nid].d = binder;
+    nid
+}
+
 fn parse_name_expr() -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
@@ -172,12 +197,18 @@ fn parse_name_expr() -> u64
             return first;
         }
         let args = parse_list(31, "`,` or `)`");
+        if tok_is(name, "Range") && tok_is(meth, "new") {
+            return parse_range_query(name, args);
+        }
         if tok_is(meth, "view") && eat(38) {
             if State[0].pure_ctx != 1 || args != 0 {
                 refuse(meth, "only argument-free `view()` in a contract is in the self-hosted subset");
             }
             let read = expect(20, "`len` or `get`");
             let _lp = expect(30, "`(`");
+            if !tok_is(read, "len") && !tok_is(read, "get") {
+                refuse(read, "expected `len` or `get` on a vector view");
+            }
             let indices = parse_list(31, "`,` or `)`");
             return new_node(7, name, read, indices, list_len(indices));
         }

@@ -86,7 +86,7 @@ fn is_builtin_name(tok: u64) -> bool
         i += 1;
     }
     let ty = type_code(tok);
-    tok_is(tok, "Console") || (ty != 0 && !is_struct_type(ty) && !is_enum_type(ty))
+    tok_is(tok, "Console") || tok_is(tok, "Range") || (ty != 0 && !is_struct_type(ty) && !is_enum_type(ty))
 }
 
 // A name with two meanings could mean another thing here than in Stage-0.
@@ -249,8 +249,8 @@ fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64) ->
     let mut p = params;
     while cur != 0 {
         let arg = ListItems[cur].node_id;
-        if Params[p].ty == 5 && AstNodes[arg].kind != 2 {
-            refuse(AstNodes[arg].tok, "a borrowed argument must be a named Vec<u64> in the self-hosted subset");
+        if Params[p].ty == 5 && AstNodes[arg].kind != 2 && AstNodes[arg].kind != 21 {
+            refuse(AstNodes[arg].tok, "a borrowed argument must be a named Vec<u64> or a vector literal in the self-hosted subset");
         }
         if Params[p].ty == 8 {
             let ty = check_expr(arg);
@@ -536,10 +536,12 @@ fn check_method(nid: u64) -> u64
             AstNodes[nid].kind = 100;
         } else if tok_is(meth, "get") {
             AstNodes[nid].kind = 101;
+        } else if tok_is(meth, "contains") {
+            AstNodes[nid].kind = 112;
         }
     }
-    if State[0].pure_ctx == 1 && AstNodes[nid].kind == 7 {
-        refuse(tok, "only `len` and `get` on a Vec<u64> parameter are supported methods in a contract");
+    if State[0].pure_ctx != 0 && AstNodes[nid].kind == 7 {
+        refuse(tok, "expected `len`, `get` or `contains` on a Vec<u64> parameter in a contract or range query");
     }
     if sy1 != 0 {
         return check_variable_method(nid, sy1 - 1);
@@ -767,8 +769,11 @@ fn check_pure(nid: u64)
 {
     let k = AstNodes[nid].kind;
     let ctx = State[0].pure_ctx;
-    if ctx == 1 && !(k == 1 || k == 2 || k == 3 || k == 6 || k == 7 || k == 9 || k == 24 || k == 25) {
-        refuse_kind(AstNodes[nid].tok, k, " in a contract is not in the self-hosted subset");
+    if ctx == 1 && (k == 110 || k == 111) {
+        return;
+    }
+    if (ctx == 1 || ctx == 3) && !(k == 1 || k == 2 || k == 3 || k == 6 || k == 7 || k == 9 || k == 22 || k == 24 || k == 25) {
+        refuse_kind(AstNodes[nid].tok, k, " in a contract or range query is not in the self-hosted subset");
     }
     if ctx == 2 && !(k == 1 || k == 3 || k == 6 || k == 9 || k == 24) {
         refuse_kind(AstNodes[nid].tok, k, " in `comptime` is not in the self-hosted subset");
@@ -832,6 +837,18 @@ fn expr_type(nid: u64) -> u64
     }
     if k == 6 {
         check_expr_type(AstNodes[nid].a, 3);
+        return 3;
+    }
+    if k == 110 || k == 111 {
+        let outer = State[0].pure_ctx;
+        State[0].pure_ctx = 3;
+        check_expr_type(AstNodes[nid].a, 2);
+        check_expr_type(AstNodes[nid].b, 2);
+        let scope = SymTab.len();
+        AstNodes[nid].e = declare(AstNodes[nid].d, 0, 2);
+        check_expr_type(AstNodes[nid].c, 3);
+        close_scope(scope);
+        State[0].pure_ctx = outer;
         return 3;
     }
     if k == 7 {
@@ -920,6 +937,11 @@ fn expr_type(nid: u64) -> u64
     }
     if k == 22 {
         check_type(tok, SymTab[sy].ty, 5);
+        if SymTab[sy].slot < Fns[State[0].fn_id].param_count {
+            AstNodes[nid].kind = 113;
+        } else if State[0].pure_ctx != 0 {
+            refuse(tok, "only Vec<u64> parameters can be indexed in a contract or range query");
+        }
         check_expr_type(AstNodes[nid].b, 2);
         return 2;
     }
@@ -1308,7 +1330,7 @@ fn check_fn(fi: u64)
         p = Params[p].next;
     }
     State[0].pure_ctx = 1;
-    check_conditions(Fns[fi].req_head);
+    // Reserve result_slot immediately after parameters, before any range binders.
     let binder = Fns[fi].ens_tok;
     let scope = SymTab.len();
     if binder != 0 {
@@ -1322,6 +1344,7 @@ fn check_fn(fi: u64)
     }
     check_conditions(Fns[fi].ens_head);
     close_scope(scope);
+    check_conditions(Fns[fi].req_head);
     State[0].pure_ctx = 0;
     check_body(fi);
     if (Fns[fi].req_head != 0 || Fns[fi].ens_head != 0 || Fns[fi].proof != 0) && has_enum(fi) {
