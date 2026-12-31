@@ -74,13 +74,6 @@ pub fn emit_llvm_ir_with_debug(
                 structs.insert(s.name.as_str(), s);
             }
             Item::Table(t) => {
-                for field in &t.fields {
-                    let mut ty = &field.ty;
-                    while let TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) = ty {
-                        ty = inner;
-                    }
-                    crate::backend::table::check_column(t, field, ty)?;
-                }
                 soa_tables.push(t.name.clone());
                 tables.insert(t.name.as_str(), t);
             }
@@ -102,6 +95,7 @@ pub fn emit_llvm_ir_with_debug(
     }
 
     let layout = crate::backend::layout::NativeTypeLayout::from_module_unbounded(&m)?;
+    crate::backend::table::check_columns(&m, Some(&layout))?;
     let mut cg = LlvmCodegen {
         structs,
         tables,

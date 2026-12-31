@@ -454,16 +454,29 @@ fn preceding_unrelated_table_invalidates_embedded_table_id() {
 }
 
 #[test]
-fn a_compiled_table_refuses_a_column_that_holds_more_than_a_word() {
-    for (ty, value, get) in [
-        ("Vec", "[42]", "v.get(0)"),
-        ("Map", "one()", "v.get(1)"),
-        ("P", "P { a: 42, b: 1 }", "v.a"),
+fn a_compiled_table_refuses_a_column_that_it_cannot_keep() {
+    let types = "struct P { a: u64, b: u64 } type Pair = P; \
+        struct Q { s: Secret<owner, u64>, p: Pair } struct O { n: u64, v: Vec } \
+        struct D { n: u64 } impl Drop for D { fn drop(self) { } } struct W { n: u64, d: D }";
+    // LLVM keeps a whole struct or enum, if a row that owns nothing can have it.
+    for (ty, value, get, llvm) in [
+        ("Vec", "[42]", "v.get(0)", false),
+        ("Map", "one()", "v.get(1)", false),
+        ("P", "P { a: 42, b: 1 }", "v.a", true),
+        (
+            "Q",
+            "Q { s: secret(1), p: P { a: 42, b: 1 } }",
+            "v.p.a",
+            true,
+        ),
+        ("O", "O { n: 42, v: [1] }", "v.n", false),
+        ("D", "D { n: 42 }", "v.n", false),
+        ("W", "W { n: 42, d: D { n: 1 } }", "v.n", false),
     ] {
         let column = if ty == "Map" { "Map<u64, u64>" } else { ty };
         let source = format!(
             "module m
-struct P {{ a: u64, b: u64 }}
+{types}
 table T {{
     k: u64,
     v: {column},
@@ -476,7 +489,9 @@ fn main() -> u64 uses {{ T }} {{ add(); T[0].{get} }}"
         let message = format!(
             "line 5: a compiled program cannot keep a `{ty}` in the table column T.v; a column holds"
         );
-        for args in &ALL[1..] {
+        let refuse = if llvm { ALL.len() - 1 } else { ALL.len() };
+        runs(&source, &ALL[refuse..], "42");
+        for args in &ALL[1..refuse] {
             let (_, err) = support::cli(&source, args, 1);
             assert!(err.contains(&message), "{args:?}: {source}\n{err}");
         }

@@ -1,5 +1,6 @@
 //! Shared direct-backend ABI for runtime/ax_table.c.
-use crate::ast::{FieldDef, Item, Module, TableDef, TypeExpr};
+use crate::ast::{Item, Module, TableDef, TypeExpr};
+use crate::backend::layout::{FieldLayout, NativeTypeLayout};
 use crate::frontend::fn_key::{self, FnKey};
 use crate::opt::ssa::{SsaLowering, SsaOp, SsaTableOp, ValueId};
 use crate::util::sha256::sha256_bytes;
@@ -13,21 +14,57 @@ fn definitions(m: &Module) -> impl Iterator<Item = &TableDef> {
     })
 }
 
-/// A row keeps one word for each column and owns nothing: a container would be gone with the
-/// function that made it.
-pub(super) fn check_column(t: &TableDef, field: &FieldDef, ty: &TypeExpr) -> Result<(), String> {
+fn is_word(ty: &TypeExpr) -> bool {
     use TypeExpr::*;
     let is_word = |ty: &TypeExpr| matches!(ty, U64 | I64 | Key(_) | F64 | Bool | Str);
-    if is_word(ty) || matches!(ty, Union(types) if types.iter().all(is_word)) {
-        return Ok(());
+    is_word(ty) || matches!(ty, Union(types) if types.iter().all(is_word))
+}
+
+/// Whether each part of a `ty` is a word, and none has a destructor.
+fn is_made_of_words(ty: &TypeExpr, m: &Module, layout: &NativeTypeLayout) -> bool {
+    let all_words = |fields: &[FieldLayout]| {
+        fields
+            .iter()
+            .all(|(_, ty, ..)| is_made_of_words(ty, m, layout))
+    };
+    match ty {
+        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => is_made_of_words(inner, m, layout),
+        TypeExpr::Named(name) | TypeExpr::Typestate(name, _) => {
+            let is_drop = |item: &Item| matches!(item, Item::Impl(i) if i.trait_name == "Drop" && i.target_ty == *name);
+            let fields = layout.struct_field_layouts.get(name);
+            let variants = layout.enum_variant_layouts.get(name);
+            (fields.is_some_and(|fields| all_words(fields))
+                || variants.is_some_and(|all| all.iter().all(|(_, fields)| all_words(fields))))
+                && !m.items.iter().any(is_drop)
+        }
+        _ => is_word(ty),
     }
-    Err(format!(
-        "line {}: a compiled program cannot keep a `{}` in the table column {}.{}; a column holds a number, a `bool`, a `str` or a key",
-        field.span.line,
-        ty.display(),
-        t.name,
-        field.name
-    ))
+}
+
+/// A row owns nothing: a container would be gone with the function that made it, and nothing drops
+/// a value in a row. The direct backends, which have no `layout` here, keep one word for a column.
+pub(super) fn check_columns(m: &Module, layout: Option<&NativeTypeLayout>) -> Result<(), String> {
+    for t in definitions(m) {
+        for field in &t.fields {
+            let (fits, holds) = match layout {
+                Some(layout) => (
+                    is_made_of_words(&field.ty, m, layout),
+                    "a key, or a struct or an enum of these without `Drop`",
+                ),
+                None => (is_word(&field.ty), "or a key"),
+            };
+            if !fits {
+                return Err(format!(
+                    "line {}: a compiled program cannot keep a `{}` in the table column {}.{}; a column holds a number, a `bool`, a `str`, {holds}",
+                    field.span.line,
+                    field.ty.display(),
+                    t.name,
+                    field.name
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 // The normal key includes referenced definitions but an unrelated table can
@@ -135,11 +172,9 @@ impl Tables {
     }
 
     pub(super) fn new(m: &Module) -> Result<Self, String> {
+        check_columns(m, None)?;
         let mut tables = HashMap::new();
         for (id, t) in definitions(m).enumerate() {
-            for field in &t.fields {
-                check_column(t, field, &field.ty)?;
-            }
             tables.insert(t.name.clone(), (id as u64, t.clone()));
         }
         Ok(Self(Arc::new(tables)))
