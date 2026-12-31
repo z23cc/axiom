@@ -1,6 +1,6 @@
 //! The literals of structs, variants and vectors.
 use super::super::*;
-use crate::verify::expr_ty::{literal_ty, vec_elem_ty};
+use crate::verify::expr_ty::{literal_ty, signed_int_vector, vec_elem_ty};
 
 /// A struct or a variant that a literal makes.
 struct Made<'a> {
@@ -186,7 +186,7 @@ impl Checker<'_> {
     }
 
     /// Checks the elements of `literal` like values that `push` puts into the `expected` vector.
-    /// Without one, the first element says what the vector holds.
+    /// Without one, infer signed integer literals together before falling back to the first element.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::verify::check) fn check_vec_lit(
         &mut self,
@@ -204,7 +204,7 @@ impl Checker<'_> {
         }
         let mut vec = match place {
             Some(TypeExpr::Named(name)) if vec_elem_ty(name).is_some() => Some(name.clone()),
-            _ => None,
+            _ => signed_int_vector(elems),
         };
         let mut is_known = vec.is_some();
         for value in elems {

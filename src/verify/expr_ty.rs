@@ -1204,7 +1204,10 @@ impl<'e> Typer<'_, 'e> {
             Expr::VecLit { elems, ty, .. } => match (ty, elems.first()) {
                 (Some(ty), _) => ty.clone(),
                 (None, None) => TypeExpr::Named("Vec".into()),
-                (None, Some(first)) => types.literal_ty(&self.expr(first)?),
+                (None, Some(first)) => match signed_int_vector(elems) {
+                    Some(name) => TypeExpr::Named(name),
+                    None => types.literal_ty(&self.expr(first)?),
+                },
             },
         })
     }
@@ -1644,6 +1647,23 @@ pub(crate) fn vec_elem_ty(container: &str) -> Option<TypeExpr> {
     }
     let elem = container.strip_prefix("Vec<")?.strip_suffix('>')?;
     Some(loaded_ty(TypeExpr::parse(elem)))
+}
+
+/// Infer the sign before checking any element, including magnitudes before the first minus.
+pub(crate) fn signed_int_vector(elems: &[Expr]) -> Option<String> {
+    let mut signed = false;
+    for elem in elems {
+        match elem {
+            Expr::IntLit(n, _) => signed |= *n < 0,
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr,
+                ..
+            } if matches!(expr.as_ref(), Expr::IntLit(..)) => signed = true,
+            _ => return None,
+        }
+    }
+    signed.then(|| "Vec<i64>".into())
 }
 
 /// The type of a vector literal in no place with a type. `first` is the type of its first element,
