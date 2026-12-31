@@ -59,8 +59,9 @@ in ordinary functions without contracts. It supports `contains` and permits
 the caller to mutate the vector again after the call. Temporary arguments,
 escaping borrows and mutation through a borrowed parameter are rejected.
 
-The LLVM backend also supports signed 64-bit integers and local named
-structs with `u64` and `bool` fields. Signed arithmetic and structs are
+The LLVM backend also supports signed 64-bit integers and named structs
+with `u64` and `bool` fields. Ordinary functions pass and return structs by
+value. Bind a returned struct to a local variable before reading its fields. Signed arithmetic and structs are
 outside the self-hosted prover's supported subset.
 
 The LLVM subset accepts up to 80 payload-free enum types per compilation.
