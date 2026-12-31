@@ -89,7 +89,9 @@ Strict verification proves four functions across the two modules. The
 native replay returns 42.
 
 The LLVM backend also supports signed 64-bit integers and named structs
-with `u64`, `bool` and other named struct fields. Recursive layouts are rejected. Ordinary functions pass and return structs by
+with `u64`, `bool`, `str` and other named struct fields. String fields retain
+their underlying storage lifetime when copied. The checker rejects writes
+that would let a string escape its arena. Recursive layouts are rejected. Ordinary functions pass and return structs by
 value. Bind a returned struct to a local variable before reading its fields.
 The prover supports nested records with `u64` leaves and optional record
 fields, including the ledger's `Option<Event>`.

@@ -130,7 +130,7 @@ fn nearby() -> u64 { 42 }' > "$dir/app/transport.ax"
     echo '// changed' >> "$dir/std_json_value.ax"
     reject "$dir/gateway.ax" 'standard library' 'standard library'
 
-    subset examples/ledger/edge.ax 4 "gateway:5:36: only u64 and bool scalars, named structs and Option<Record>"
+    subset examples/ledger/edge.ax 4 "gateway:16:40: Result requires two named structs"
     subset examples/reactor/echo.ax 2 "echo:[0-9]+:[0-9]+: expected \`=>\`, found \`as\`"
     echo "PASS $mode module lookup for ledger and reactor"
 done
