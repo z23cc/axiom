@@ -194,6 +194,13 @@ enum Request<'a> {
     Symbols {
         session: &'a str,
     },
+    PlanAddParam {
+        session: &'a str,
+        name: &'a str,
+        new_name: &'a str,
+        param: &'a str,
+        default_value: u64,
+    },
     PlanRename {
         session: &'a str,
         name: &'a str,
@@ -555,6 +562,21 @@ impl Sessions {
                 return Ok(
                     json!({"ok":true, "base_revision":tx.base_revision(), "symbols":tx.symbols()}),
                 );
+            }
+            (
+                _,
+                PlanAddParam {
+                    session,
+                    name,
+                    new_name,
+                    param,
+                    default_value,
+                },
+            ) => {
+                let tx = self.active.get(session).ok_or_else(unknown_session)?;
+                return tx
+                    .plan_add_param(name, new_name, param, default_value)
+                    .map_err(|e| error("rejected", e));
             }
             (
                 _,

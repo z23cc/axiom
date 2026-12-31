@@ -241,6 +241,7 @@ session ends.
 | `add_fn` | `session`, `code` containing one new function | `cache_hits` for the checked entry addition |
 | `add_test` | `session`, `code` containing one named test | `cache_hits` for this draft check |
 | `symbols` | `session` | Sorted canonical function names in `symbols` and `base_revision` |
+| `plan_add_param` | `session`, `name`, `new_name`, `param`, `default_value` | Plan a rename with one extra trailing u64 argument |
 | `plan_rename` | `session`, `name`, `new_name` | Generate and validate a rename without changing the draft |
 | `migrate_fn` | `session`, `name`, `symbol_id`, `code`, `callers` | Stage a renamed function and caller bodies together |
 | `dependents` | `session`, `name` | Direct and transitive callers of one function in the draft |
@@ -379,6 +380,32 @@ The migration limits below apply. Ambiguous bindings, a direct use in a
 test or a contract that would need rewriting can prevent a plan. A plan
 belongs to its base. After another publication, start a new session,
 regenerate and review the new result before committing.
+
+## Plan a trailing parameter
+
+Use `plan_add_param` on an unedited session to evolve a function without
+changing the order or number of evaluations of its existing arguments.
+For the same pricing workspace, replace the `plan_rename` call above with
+
+```python
+plan = call(client, "plan_add_param", session="a", name="rates::fee",
+            new_name="charge", param="discount", default_value=3)
+```
+
+The proposed declaration is `pub fn charge(discount: u64) -> u64 { 10 }`.
+The caller becomes `{ p::charge(3) }`. The planner leaves the calculation
+unchanged. The number is a literal added to each existing call, so future
+callers must also provide the argument. Review the generated declaration
+and caller bodies, then use the same migration and preview steps. If you
+edit the proposal to use the parameter, review and test the new preview
+and commit with its digest.
+
+Supply a JSON integer from 0 through 18446744073709551615. The parameter
+must be a fresh identifier in the original declaration. Only direct calls
+with parentheses are supported, including nested calls. Generic targets,
+function values, calls inside string interpolation and changes to existing
+explicit contracts are outside this operation. The ordinary migration
+checks still apply. Planning leaves the draft and read set untouched.
 
 ## Migrate a function and its callers together
 

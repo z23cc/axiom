@@ -1045,6 +1045,10 @@ fn other_files(state: &LspState, uri: &str, owner: &Path) -> Result<Vec<PathBuf>
     Ok(files)
 }
 
+pub(crate) fn fresh_parameter(declaration: &str, name: &str) -> Result<bool, String> {
+    Ok(is_valid_rename_ident(name) && occurrences(declaration, name)?.is_empty())
+}
+
 /// Resolve against the supplied graph only. Virtual user paths are relative.
 pub(crate) fn virtual_rename(
     ws: &LoadedWorkspace,
