@@ -4,6 +4,7 @@
 
 ### Moving existing programs
 
+- Give vector literals an explicit type when combining `i64` and `u64` values. An inferred element type no longer authorizes an implicit change of sign.
 - An unannotated vector of integer literals such as `[0, -1]` now infers `Vec<i64>` regardless of element order. Give an explicit type for unsigned arithmetic.
 - Use fresh names for payload and `as` bindings. Rename a local variable that makes a unit variant access ambiguous. Imports cannot take the current module's name for a different module.
 - Group a negated operand next to a bitwise operator or shift. Choose `(-x) >> 1` or `-(x >> 1)`. Negative numeric literals remain valid.

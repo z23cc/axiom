@@ -206,6 +206,8 @@ impl Checker<'_> {
             Some(TypeExpr::Named(name)) if vec_elem_ty(name).is_some() => Some(name.clone()),
             _ => signed_int_vector(elems),
         };
+        // A type chosen by the first element must not authorize a change of sign.
+        let inferred_from_first = vec.is_none();
         let mut is_known = vec.is_some();
         for value in elems {
             let elem = vec.as_deref().and_then(vec_elem_ty);
@@ -222,7 +224,26 @@ impl Checker<'_> {
             });
             let elem = elem.or_else(|| vec_elem_ty(name));
             let fits = |elem| self.vec_takes(&found, elem, false);
-            if is_known && !is_guess && !elem.as_ref().is_some_and(fits) {
+            if !is_known || is_guess {
+                continue;
+            }
+            if inferred_from_first
+                && matches!(
+                    (elem.as_ref(), self.resolve_alias(&found)),
+                    (Some(TypeExpr::I64), TypeExpr::U64) | (Some(TypeExpr::U64), TypeExpr::I64)
+                )
+            {
+                self.error(
+                    "TYPE_MISMATCH",
+                    &f.name,
+                    value.span(),
+                    "mixing i64 and u64 requires an explicit vector type".into(),
+                    vec![
+                        "choose Vec<i64> for signed elements or Vec<u64> for unsigned elements"
+                            .into(),
+                    ],
+                );
+            } else if !elem.as_ref().is_some_and(fits) {
                 self.refuse_elem((literal, name), &found, f, value.span());
             }
         }

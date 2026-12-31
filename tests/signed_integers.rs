@@ -839,11 +839,11 @@ fn smt_wraps_signed_elements_stored_in_unsigned_vectors() {
         ),
         (
             "fn f(x: i64, a: u64, b: u64) -> u64 requires { x < 0 } {
-                 let v = [1, x]; let y = v[1]; a - b
+                 let v: Vec<u64> = [1, x]; let y = v[1]; a - b
              }",
             "fn f(x: i64, a: u64, b: u64) -> u64
                  requires { x == -1, a >= b } ensures |r| { r == 18446744073709551615 } {
-                 let v = [1, x]; let y = v[1]; let z = a - b; y
+                 let v: Vec<u64> = [1, x]; let y = v[1]; let z = a - b; y
              }",
         ),
     ] {

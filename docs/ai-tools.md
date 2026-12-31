@@ -50,8 +50,9 @@ or a loop with `+`. Floating-point vectors use `v.sum()`.
 
 When a vector has only integer literals and no expected type, a negative
 literal anywhere selects `Vec<i64>`. Both `[0, -1]` and `[-1, 0]` are
-signed. Every element must fit. Write the type explicitly when you need
-unsigned arithmetic or when the elements include computed values.
+signed. Every element must fit. When mixing signed and unsigned values, give the vector an explicit
+type. For example, if `n: i64`, use `let v: Vec<i64> = [0, n];` to
+preserve the sign or `let v: Vec<u64> = [0, n];` to store the bits.
 
 ## Names and bindings
 
