@@ -114,3 +114,16 @@ return normally on the positive program and trigger EnsuresViolated on the
 negative one. These hand-chosen inputs independently exercise the interpreter.
 They do not validate every value in a solver model. In particular, [7] and
 key 7 falsify the strict count bound even though its SMT result is inconclusive.
+
+### Recursive expressions
+
+Run `AXIOM_TYPED=1 cargo test --locked --test generated_backend_matrix -- --nocapture`.
+Each of 32 seeds generates 16 trees of depth 2 through 5. Each internal node
+takes a four-bit word and a Boolean. Independent operator tables indexed by
+`2*x + b` predict the result for all 32 inputs. The program checks each
+result and returns a sum checked by the host. Mismatch codes 1 through 512
+are below any successful sum. The interpreter, JIT, LLVM and Wasm run the
+same programs. A separate interpreter test checks both ASTs around e-graph
+optimization and requires each module to change. This samples compositions,
+without claiming equivalence for arbitrary programs or every rewrite.
+Set `AXIOM_MATRIX_SEED=7 AXIOM_MATRIX_CASES=1` to replay seed 7.
