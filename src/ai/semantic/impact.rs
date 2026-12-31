@@ -1,6 +1,5 @@
 use super::Transaction;
 use crate::ai::program::Loaded;
-use crate::frontend::fn_key::item_keys;
 use crate::incremental::IncrementalDb;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,8 +14,7 @@ impl Transaction {
     pub fn dependents(&self, name: &str) -> Result<Value, String> {
         let (key, path) = self.require_function(name)?;
         let base = &self.base.snapshot;
-        let loaded = &self.analysis().program;
-        let (direct, callers) = self.callers(loaded, |symbol| symbol == key);
+        let (direct, callers) = self.callers(|symbol| symbol == key);
         Ok(json!({
             "name": key,
             "path": path,
@@ -52,7 +50,7 @@ impl Transaction {
         }
         let draft = self.draft.as_ref().ok_or("missing draft")?;
         let loaded = &draft.analysis.program;
-        let (direct, callers) = self.callers(loaded, |name| self.writes.contains(name));
+        let (direct, callers) = self.callers(|name| self.writes.contains(name));
         let original = &self.base.analysis.program;
         let before = self.proofs(original, &self.base.analysis.cache);
         let after = self.proofs(loaded, &draft.analysis.cache);
@@ -70,20 +68,14 @@ impl Transaction {
         Ok(reply)
     }
 
-    fn callers(
-        &self,
-        loaded: &Loaded,
-        is_root: impl Fn(&str) -> bool,
-    ) -> (BTreeSet<&str>, BTreeSet<&str>) {
-        let symbols = self.item_symbols(loaded);
-        let mut reverse = vec![Vec::new(); symbols.len()];
+    fn callers(&self, is_root: impl Fn(&str) -> bool) -> (BTreeSet<&str>, BTreeSet<&str>) {
+        let dependencies = self.dependencies();
+        let symbols = &dependencies.symbols;
+        let reverse = &dependencies.reverse;
         let mut seen = vec![false; symbols.len()];
         let mut stack = Vec::new();
-        for (i, key) in item_keys(loaded.whole()).into_iter().enumerate() {
-            for target in key.mentions {
-                reverse[target].push(i);
-            }
-            if symbols[i].is_some_and(&is_root) {
+        for (i, key) in symbols.iter().enumerate() {
+            if key.as_deref().is_some_and(&is_root) {
                 seen[i] = true;
                 stack.push(i);
             }
@@ -94,7 +86,7 @@ impl Transaction {
             .iter()
             .flat_map(|&root| &reverse[root])
             .filter(|&&i| !seen[i])
-            .filter_map(|&i| symbols[i])
+            .filter_map(|&i| symbols[i].as_deref())
             .collect();
         let mut callers = BTreeSet::new();
         while let Some(i) = stack.pop() {
@@ -102,7 +94,7 @@ impl Transaction {
                 if !seen[next] {
                     seen[next] = true;
                     stack.push(next);
-                    if let Some(name) = symbols[next] {
+                    if let Some(name) = symbols[next].as_deref() {
                         callers.insert(name);
                     }
                 }

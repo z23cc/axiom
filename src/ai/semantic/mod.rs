@@ -37,6 +37,17 @@ pub struct Workspace {
 struct Analysis {
     program: Loaded,
     cache: IncrementalDb,
+    dependencies: std::sync::OnceLock<reads::Dependencies>,
+}
+
+impl Analysis {
+    fn shared(program: Loaded, cache: IncrementalDb) -> Arc<Self> {
+        Arc::new(Self {
+            program,
+            cache,
+            dependencies: Default::default(),
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -170,10 +181,7 @@ fn validated(
     let cache_hits = validate_graph(before, &after, &mut cache, fill, false)?;
     Ok(Draft {
         files,
-        analysis: Arc::new(Analysis {
-            program: after,
-            cache,
-        }),
+        analysis: Analysis::shared(after, cache),
         cache_hits,
     })
 }
@@ -200,10 +208,7 @@ impl Workspace {
             retries: Mutex::new(()),
             head: Mutex::new(Head {
                 snapshot,
-                analysis: Arc::new(Analysis {
-                    program: loaded,
-                    cache,
-                }),
+                analysis: Analysis::shared(loaded, cache),
                 barriers: Default::default(),
                 last_structure: 0,
             }),
@@ -549,10 +554,7 @@ impl Transaction {
             name,
             Draft {
                 files,
-                analysis: Arc::new(Analysis {
-                    program: after,
-                    cache,
-                }),
+                analysis: Analysis::shared(after, cache),
                 cache_hits,
             },
         ))

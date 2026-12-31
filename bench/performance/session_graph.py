@@ -4,6 +4,8 @@ Each round opens a fresh workspace per build, alternating build order.
 One private draft repeatedly drops and restores a call into an import.
 JSON lines report per-request medians in ms, including stdio and server
 validation but excluding setup and client-side result checks.
+With --queries N > 1, dependents_first measures the first query after each
+edit and dependents_warm pools the remaining N-1 requests per edit.
 """
 
 import argparse
@@ -29,7 +31,7 @@ def workspace(count):
     return files
 
 
-def sample(binary, files, edits):
+def sample(binary, files, edits, queries=1):
     samples, results = [], []
     with subprocess.Popen(
         [binary, "sessions"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
@@ -53,6 +55,18 @@ def sample(binary, files, edits):
             deps = request(
                 server, "dependents", times, session="edit", name="rates0::fee"
             )
+            if queries > 1:
+                times["dependents_warm"] = []
+                for query in range(2, queries + 1):
+                    repeat = {}
+                    reply = request(
+                        server, "dependents", repeat, session="edit", name="rates0::fee"
+                    )
+                    if reply != deps:
+                        raise RuntimeError(
+                            f"{binary}: dependents changed at edit {step + 1}, query {query}"
+                        )
+                    times["dependents_warm"].append(repeat["dependents"])
             impact = request(server, "impact", times, session="edit")
             expect(
                 deps,
@@ -97,13 +111,26 @@ def sample(binary, files, edits):
     return samples, (results, reader, preview, head)
 
 
-def compare(binaries, count, rounds, edits):
+def medians(rows, queries):
+    result = {
+        op: median(row[op] for row in rows)
+        for op in ("patch", "dependents", "impact")
+    }
+    if queries > 1:
+        result["dependents_first"] = result.pop("dependents")
+        result["dependents_warm"] = median(
+            elapsed for row in rows for elapsed in row["dependents_warm"]
+        )
+    return result
+
+
+def compare(binaries, count, rounds, edits, queries=1):
     files = workspace(count)
     reference = None
     samples = [[], []]
     for turn in range(rounds):
         for index in (0, 1) if turn % 2 == 0 else (1, 0):
-            times, outcome = sample(binaries[index], files, edits)
+            times, outcome = sample(binaries[index], files, edits, queries)
             if reference is None:
                 reference = outcome
             elif outcome != reference:
@@ -115,14 +142,9 @@ def compare(binaries, count, rounds, edits):
         "modules": count,
         "rounds": rounds,
         "edits": edits,
+        **({"queries": queries} if queries > 1 else {}),
         "median_ms": [
-            {
-                "binary": binary,
-                **{
-                    op: median(row[op] for row in rows)
-                    for op in ("patch", "dependents", "impact")
-                },
-            }
+            {"binary": binary, **medians(rows, queries)}
             for binary, rows in zip(binaries, samples)
         ],
     }
@@ -146,11 +168,16 @@ if __name__ == "__main__":
     parser.add_argument(
         "--edits", type=int, default=8, help="edits per draft (default 8)"
     )
+    parser.add_argument(
+        "--queries", type=int, default=1, help="dependents requests per edit (default 1)"
+    )
     args = parser.parse_args()
+    if args.queries < 1:
+        parser.error("queries must be positive")
     if min(args.rounds, args.edits, *args.modules) < 1:
         parser.error("rounds, edits and modules must be positive")
     for size in args.modules:
         print(
-            json.dumps(compare(args.binaries, size, args.rounds, args.edits)),
+            json.dumps(compare(args.binaries, size, args.rounds, args.edits, args.queries)),
             flush=True,
         )

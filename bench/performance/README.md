@@ -330,3 +330,8 @@ median milliseconds per request including JSON and stdio. Startup, opening
 the workspace and checking results are outside the measurements. The
 generated functions have no contracts, so these timings do not estimate
 the cost of solving new proof obligations.
+
+Add `--queries 8` to measure dependency index reuse. The driver checks all
+eight responses after each edit for equality. It reports the median first
+lookup as `dependents_first` and pools the other seven requests per edit
+for `dependents_warm`. The default single lookup keeps the `dependents` key.

@@ -198,10 +198,7 @@ impl Transaction {
         let cache_hits = validate_graph(before, &after, &mut cache, false, true)?;
         self.draft = Some(Draft {
             files,
-            analysis: Arc::new(Analysis {
-                program: after,
-                cache,
-            }),
+            analysis: Analysis::shared(after, cache),
             cache_hits,
         });
         self.test_appends.extend(appends);

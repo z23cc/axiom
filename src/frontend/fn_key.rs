@@ -74,8 +74,7 @@ pub(crate) struct ItemKey {
     pub mentions: Vec<usize>,
 }
 
-/// One key per item in module order.
-pub(crate) fn item_keys(m: &Module) -> Vec<ItemKey> {
+fn item_summaries(m: &Module) -> Vec<Summary> {
     let symbols = Symbols::new(m);
     let summarize = |(item, ranks): (&Item, &Vec<usize>)| {
         let mut h = KeyHasher::new(&symbols);
@@ -88,7 +87,17 @@ pub(crate) fn item_keys(m: &Module) -> Vec<ItemKey> {
             full_function: None,
         }
     };
-    let summaries: Vec<_> = m.items.iter().zip(&symbols.ranks).map(summarize).collect();
+    m.items.iter().zip(&symbols.ranks).map(summarize).collect()
+}
+
+/// Same edges as item_keys, without computing transitive digests.
+pub(crate) fn item_mentions(m: &Module) -> Vec<Vec<usize>> {
+    item_summaries(m).into_iter().map(|s| s.mentions).collect()
+}
+
+/// One key per item in module order.
+pub(crate) fn item_keys(m: &Module) -> Vec<ItemKey> {
+    let summaries = item_summaries(m);
     let digests = reachable_digests(&summaries);
     let keys = digests.into_iter().zip(summaries);
     keys.map(|(digest, Summary { mentions, .. })| ItemKey { digest, mentions })
