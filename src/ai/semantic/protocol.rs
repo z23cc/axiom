@@ -194,6 +194,13 @@ enum Request<'a> {
     Symbols {
         session: &'a str,
     },
+    MigrateFn {
+        session: &'a str,
+        name: &'a str,
+        symbol_id: &'a str,
+        code: String,
+        callers: Vec<Replacement>,
+    },
     Dependents {
         session: &'a str,
         name: &'a str,
@@ -543,6 +550,30 @@ impl Sessions {
                 return Ok(
                     json!({"ok":true, "base_revision":tx.base_revision(), "symbols":tx.symbols()}),
                 );
+            }
+            (
+                _,
+                MigrateFn {
+                    session,
+                    name,
+                    symbol_id,
+                    code,
+                    callers,
+                },
+            ) => {
+                let tx = self.active.get_mut(session).ok_or_else(unknown_session)?;
+                if callers
+                    .iter()
+                    .any(|item| !matches!(item, Replacement::Body { .. }))
+                {
+                    return Err(error(
+                        "invalid_request",
+                        "callers must contain only function names and bodies",
+                    ));
+                }
+                tx.migrate_fn(name, symbol_id, code, callers)
+                    .map_err(|e| error("rejected", e))?;
+                return Ok(json!({"ok":true, "cache_hits":tx.cache_hits()}));
             }
             (_, Dependents { session, name }) => {
                 let tx = self.active.get(session).ok_or_else(unknown_session)?;

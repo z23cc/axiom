@@ -241,6 +241,7 @@ session ends.
 | `add_fn` | `session`, `code` containing one new function | `cache_hits` for the checked entry addition |
 | `add_test` | `session`, `code` containing one named test | `cache_hits` for this draft check |
 | `symbols` | `session` | Sorted canonical function names in `symbols` and `base_revision` |
+| `migrate_fn` | `session`, `name`, `symbol_id`, `code`, `callers` | Stage a renamed function and caller bodies together |
 | `dependents` | `session`, `name` | Direct and transitive callers of one function in the draft |
 | `impact` | `session` | `base_revision`, `writes`, `direct_callers`, `transitive_callers`, `proofs` and `conservative` |
 | `symbol` | `session`, `name` | Draft declaration `code`, canonical `name`, source `path`, `symbol_id`, base `version` and `base_revision` |
@@ -343,6 +344,46 @@ items. A matching string or contract can add a caller. It covers the current
 entry and its reachable modules. Consumers in other workspaces are outside
 that graph. Query again after editing. The query does not pin reads, change
 the draft or require a pending edit.
+
+## Migrate a function and its callers together
+
+Start with an unedited draft. Use the socket helpers above with a fresh
+server running with `--require-tests` and trusted code.
+
+```python
+with connect() as client:
+    call(client, "open", entry="main.ax", files={
+        "main.ax": 'module app\nimport prices as p;\nfn total() -> u64 { p::fee() }\ntest "amount" { assert(total() == 10); }\n',
+        "prices.ax": "module rates\npub fn fee() -> u64 { 10 }\n",
+    })
+    call(client, "begin", session="a")
+    info = call(client, "dependents", session="a", name="rates::fee")
+    assert "total" in info["direct_callers"]
+    call(client, "migrate_fn", session="a", name=info["name"],
+         symbol_id=info["symbol_id"], code="pub fn charge(n: u64) -> u64 { n }",
+         callers=[{"fn_name": "total", "code": "{ p::charge(10) }"}])
+    candidate = call(client, "preview", session="a")
+    result = call(client, "commit", session="a", expected_head=candidate["head_revision"],
+                  expected_digest=candidate["digest"], commit_id="pricing-v2")
+    assert result["revision"] == 1 and result["digest"] == candidate["digest"]
+```
+
+Supply the complete new declaration in the same module and each caller
+body that needs editing. Send `callers: []` when none need changes. No calls
+are rewritten automatically. A test that still calls the old name blocks
+migration. To avoid silently changing name resolution, the new identifier
+must be absent from the original workspace and the old identifier must
+disappear from the candidate. Even unrelated local names can block a change.
+
+Preserve visibility, tier, capabilities and failures. A function with explicit
+requires, ensures or decreases clauses must also keep its signature and
+clauses. The entire linked program passes through the usual contract checks
+before any edit takes effect. A rejected migration leaves the draft intact.
+
+The symbol ID identifies the declaration across body edits. Read it in this
+session and check the preview before committing. Any intervening publication
+requires a fresh draft. History records the old function's removal, a new
+identity for its replacement and the caller writes at one revision.
 
 ## Inspect a private draft's impact
 

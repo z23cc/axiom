@@ -33,6 +33,14 @@ pub(super) enum Declaration {
 
 impl Transaction {
     pub(super) fn edit_items(&mut self, edits: Vec<Replacement>) -> Result<(), String> {
+        self.stage_items(edits, None)
+    }
+
+    fn stage_items(
+        &mut self,
+        edits: Vec<Replacement>,
+        retired: Option<&str>,
+    ) -> Result<(), String> {
         if self.adds_function() {
             return Err("AddFn must be the only edit in a transaction".into());
         }
@@ -159,6 +167,13 @@ impl Transaction {
                 text.replace_range(range, "");
             }
         }
+        if let Some(name) = retired {
+            if mentions(&files, name) {
+                return Err(format!(
+                    "retired identifier '{name}' remains in the workspace"
+                ));
+            }
+        }
         let before = Program::load_virtual(entry, self.files())?;
         let after = Program::load_virtual(entry, &files)?;
         let mut cache = IncrementalDb::new();
@@ -173,5 +188,95 @@ impl Transaction {
         self.writes.extend(writes);
         self.fills.clear();
         Ok(())
+    }
+}
+
+// A valid program can silently fall back to an import or a constructor after
+// removal. Check both spellings, including expressions inside format strings.
+fn mentions(files: &Files, name: &str) -> bool {
+    files.values().any(|source| {
+        crate::ai::evidence::code_tokens(source).iter().any(
+            |token| matches!(&token.kind, crate::lexer::TokenKind::Ident(word) if word == name),
+        )
+    })
+}
+
+impl Transaction {
+    pub(super) fn migrate_fn(
+        &mut self,
+        name: &str,
+        symbol_id: &str,
+        code: String,
+        callers: Vec<Replacement>,
+    ) -> Result<(), String> {
+        if self.draft.is_some() {
+            return Err("migration requires an unedited draft".into());
+        }
+        let base = &self.base.snapshot;
+        let (key, path) = self.require_function(name)?;
+        if base.symbol_id(key).as_deref() != Some(symbol_id) {
+            return Err("migration target identity mismatch".into());
+        }
+        let local = key.rsplit_once("::").map_or(key, |(_, name)| name);
+        let owner = parse_module(&base.files()[path]).map_err(|e| e.message)?;
+        let original = owner
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Fn(f) if f.name == local => Some(f),
+                _ => None,
+            })
+            .ok_or("missing migration target")?;
+        let replacement =
+            parse_module(&format!("module {}\n{code}\n", owner.name)).map_err(|e| e.message)?;
+        let [Item::Fn(next)] = replacement.items.as_slice() else {
+            return Err("expected a single replacement function".into());
+        };
+        if next.name == local || mentions(base.files(), &next.name) {
+            return Err(format!(
+                "expected a fresh function name, found '{}'",
+                next.name
+            ));
+        }
+        if owner.public_symbols.contains(local) != replacement.public_symbols.contains(&next.name)
+            || original.is_priv != next.is_priv
+            || original.uses != next.uses
+            || original.fails != next.fails
+            || original.tier != next.tier
+        {
+            return Err(
+                "migration must preserve visibility, tier, capabilities and failures".into(),
+            );
+        }
+        if !original.requires.is_empty()
+            || !original.ensures.is_empty()
+            || original.decreases.is_some()
+        {
+            let mut renamed = original.clone();
+            renamed.name.clone_from(&next.name);
+            renamed.body = next.body.clone();
+            if !crate::fmt::same_meaning(&renamed, next) {
+                return Err(
+                    "migration cannot change an existing explicit contract or its signature".into(),
+                );
+            }
+        }
+        let new_key = if path == base.entry() {
+            next.name.clone()
+        } else {
+            format!("{}::{}", owner.name, next.name)
+        };
+        let mut edits = vec![
+            Replacement::Declaration(Declaration::RemoveFn {
+                fn_name: key.to_owned(),
+            }),
+            Replacement::Declaration(Declaration::AddFn {
+                fn_name: new_key,
+                code,
+            }),
+        ];
+        edits.extend(callers);
+        let retired = local.to_owned();
+        self.stage_items(edits, Some(&retired))
     }
 }
