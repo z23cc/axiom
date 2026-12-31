@@ -1,8 +1,12 @@
 //! Exercise the native event loop on ephemeral loopback ports.
+#[path = "support/process.rs"]
+mod process;
+
 use axiom as _; // Link the runtime built by build.rs.
 use std::ffi::{c_char, c_void, CString};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::process::Command;
 use std::sync::{mpsc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,6 +15,7 @@ type Ptr = *mut c_void;
 unsafe extern "C" {
     fn axiom_cancel_new() -> Ptr;
     fn axiom_cancel_child(parent: Ptr) -> Ptr;
+    fn axiom_cancel_after(parent: Ptr, timeout_ms: u64) -> Ptr;
     fn axiom_cancelled(scope: Ptr) -> u64;
     fn axiom_cancel_trigger(scope: Ptr);
     fn axiom_cancel_drop(scope: Ptr);
@@ -153,6 +158,82 @@ fn cancellation_wakes_an_infinite_wait_through_a_dropped_intermediate_scope() {
         assert!(!late.is_null());
         assert_eq!(axiom_cancelled(late), 1);
         axiom_cancel_drop(late);
+    }
+}
+
+#[test]
+fn native_echo_exits_at_its_scope_deadline_without_connections() {
+    let dir = std::env::temp_dir().join(format!("axiom-echo-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut build = Command::new(env!("CARGO_BIN_EXE_axiom"));
+    build.args([
+        "build",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/packages/reactor/src/echo.ax"),
+        "--target",
+        "native",
+        "-o",
+        "./echo",
+    ]);
+    let (status, out, err) = process::run(build, &dir);
+    if !status.success() {
+        std::fs::remove_dir_all(&dir).unwrap();
+        panic!("echo build failed: {status}\n{out}\n{err}");
+    }
+
+    let mut echo = Command::new(dir.join("echo"));
+    echo.arg("40");
+    let start = Instant::now();
+    let (status, out, err) = process::run(echo, &dir);
+    let elapsed = start.elapsed();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(status.success(), "{status}\n{out}\n{err}");
+    assert!(
+        (Duration::from_millis(25)..WAIT).contains(&elapsed),
+        "{elapsed:?}"
+    );
+    let port = out
+        .lines()
+        .find_map(|line| line.strip_prefix("listening on 127.0.0.1 port "))
+        .and_then(|port| port.parse::<u16>().ok());
+    assert!(port.is_some_and(|port| port > 0), "{out}");
+    assert!(out.trim_end().ends_with("[Axiom Native] 0"), "{out}");
+}
+
+#[test]
+fn zero_and_unlimited_deadlines_are_local_to_the_child() {
+    let s = Server::new();
+    unsafe {
+        let immediate = axiom_cancel_after(s.scope, 0);
+        let unlimited = axiom_cancel_after(s.scope, u64::MAX);
+        assert!(!immediate.is_null() && !unlimited.is_null());
+        assert_eq!(axiom_cancelled(immediate), 1);
+        assert_eq!(axiom_tcp_wait_for(s.raw, immediate, WAIT_MS), 0);
+        assert_eq!(axiom_tcp_status(s.raw), CANCELLED);
+        assert_eq!(axiom_tcp_wait_for(s.raw, unlimited, 10), 0);
+        assert_eq!(axiom_tcp_status(s.raw), TIMEOUT);
+        assert_eq!(axiom_cancelled(unlimited), 0);
+        assert_eq!(axiom_cancelled(s.scope), 0);
+        axiom_cancel_drop(unlimited);
+        axiom_cancel_drop(immediate);
+    }
+}
+
+#[test]
+fn inherited_deadline_wakes_a_wait_after_the_parent_handle_is_dropped() {
+    let s = Server::new();
+    unsafe {
+        let start = Instant::now();
+        let parent = axiom_cancel_after(s.scope, 40);
+        assert!(!parent.is_null());
+        let child = axiom_cancel_after(parent, u64::MAX);
+        assert!(!child.is_null());
+        axiom_cancel_drop(parent);
+        assert_eq!(axiom_tcp_wait_for(s.raw, child, WAIT_MS), 0);
+        assert_eq!(axiom_tcp_status(s.raw), CANCELLED);
+        assert!((Duration::from_millis(25)..WAIT).contains(&start.elapsed()));
+        assert_eq!(axiom_cancelled(child), 1);
+        assert_eq!(axiom_cancelled(s.scope), 0);
+        axiom_cancel_drop(child);
     }
 }
 

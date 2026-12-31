@@ -1,9 +1,11 @@
 module echo
 import reactor;
 
-fn main() -> u64 uses { Ffi, Net, Console } {
+fn main() -> u64 uses { Ffi, Net, Console, Io } {
     let server = TcpServer.listen(0);
-    let scope = Cancellation.root();
+    let root = Cancellation.root();
+    let budget = if Io.argc() > 1 { Str.to_u64(Io.arg(1)) } else { U64.MAX };
+    let scope = root.after(budget);
     if server.port() == 0 || !server.limits(1024, 65536, 65536) { return 1; }
     Console.print("listening on 127.0.0.1 port", server.port());
     while !scope.cancelled() {

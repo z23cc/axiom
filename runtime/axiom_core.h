@@ -232,9 +232,19 @@ uint64_t axiom_fs_write_text(const char* path, const char* content);
 // Callers keep a handle alive across concurrent trigger/wait calls.
 void* axiom_cancel_new(void);
 void* axiom_cancel_child(void* parent);
+// Child with a monotonic deadline capped by its parent's. Zero cancels immediately.
+// UINT64_MAX only inherits the parent deadline, like axiom_cancel_child.
+void* axiom_cancel_after(void* parent, uint64_t timeout_ms);
 void axiom_cancel_trigger(void* scope);
 uint64_t axiom_cancelled(void* scope);
 void axiom_cancel_drop(void* scope);
+// A watch retains its scope until unwatch. Poll the borrowed fd for explicit cancellation.
+// Never drain or close it. Before each poll, cap its timeout by remaining_ms(scope):
+// -1 means unlimited, 0 means cancelled or expired. Deadlines do not write to the fd.
+void* axiom_cancel_watch(void* scope);
+int axiom_cancel_fd(void* watch);
+int axiom_cancel_remaining_ms(void* scope);
+void axiom_cancel_unwatch(void* watch);
 
 // The TCP server has one owner. Another thread can wake a wait by cancelling its scope.
 enum {
@@ -246,7 +256,8 @@ uint64_t axiom_tcp_port(void* server);
 // Before first wait only. Both byte limits are per connection.
 uint64_t axiom_tcp_limits(void* server, uint64_t clients, uint64_t input_bytes, uint64_t output_bytes);
 uint64_t axiom_tcp_wait(void* server);
-// Requires a live scope. Zero polls once and UINT64_MAX waits indefinitely.
+// Requires a live scope. Zero polls once and UINT64_MAX imposes no local timeout.
+// A scope deadline returns AX_TCP_CANCELLED unless the local timeout is earlier.
 uint64_t axiom_tcp_wait_for(void* server, void* scope, uint64_t timeout_ms);
 uint64_t axiom_tcp_status(void* server);
 const char* axiom_tcp_input(void* server);
