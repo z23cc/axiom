@@ -124,12 +124,21 @@ fn wrapping_products_keep_both_bounds_and_scalar_tails() {
             .unwrap()
             .words
     };
+    let unrolled = |s: &str| {
+        axiom::codegen_x86_64::compile_to_x86_64_jit_bytes(&parse_module(s).unwrap())
+            .unwrap()
+            .bytes
+            .windows(6)
+            .any(|w| w == [0x48, 0x0f, 0xaf, 0x44, 0xce, 24])
+    };
+    assert!(unrolled(&src));
     // The four accumulators start with MADD X9, X3, X5, X9.
     assert!(words(&src).contains(&0x9b05_2469));
     for changed in [
         src.replace("i +%= 1", "i +%= 2"),
         src.replace("total +%=", "total +="),
     ] {
+        assert!(!unrolled(&changed));
         assert!(!words(&changed).contains(&0x9b05_2469));
     }
 }

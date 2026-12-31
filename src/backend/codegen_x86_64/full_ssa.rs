@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 
 mod inst;
 mod layout;
+mod pairs;
 mod simd;
 
 use layout::*;
@@ -150,6 +151,7 @@ impl X86Emitter {
                 continue;
             }
 
+            self.emit_pair_groups(ssa, bb, &layout);
             if let Some((base, iv, limit, fill)) = crate::backend::vec_stream::full_fill(
                 ssa,
                 bb.id,

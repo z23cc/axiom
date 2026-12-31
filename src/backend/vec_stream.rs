@@ -158,3 +158,130 @@ pub(super) fn full_fill(
     let (base, fill) = pure_fill(ssa, header, &[then_bb], ints, &Default::default())?;
     Some((base, iv.id, limit, fill))
 }
+
+use crate::ast::BinOp;
+use crate::opt::ssa::{BasicBlock, SsaInst, SsaType, Terminator};
+use std::collections::HashMap;
+
+pub(super) struct PairReduction<B> {
+    pub iv: ValueId,
+    pub end: ValueId,
+    pub sum: ValueId,
+    pub bases: [B; 2],
+    pub op: BinOp,
+    pub fold: BinOp,
+}
+
+/// Exactly two reads, one pure lane operation, one associative fold and a unit
+/// step. Emitters must guard both ranges unless a cached base proves safety.
+pub(super) fn pair_reduction<B>(
+    ssa: &SsaFn,
+    head: &BasicBlock,
+    constants: &HashMap<ValueId, i128>,
+    types: &HashMap<ValueId, SsaType>,
+    resolve: impl Fn(ValueId, ValueId, bool) -> B,
+) -> Option<PairReduction<B>> {
+    let [test] = head.insts.as_slice() else {
+        return None;
+    };
+    let Terminator::Branch {
+        cond,
+        then_bb,
+        else_bb,
+    } = head.term
+    else {
+        return None;
+    };
+    let SsaOp::BinOp {
+        op: BinOp::Lt,
+        lhs: iv,
+        rhs: end,
+    } = test.op
+    else {
+        return None;
+    };
+    let body = &ssa.blocks[then_bb];
+    if cond != test.id
+        || then_bb == else_bb
+        || head.preds.len() != 2
+        || head.phis.len() != 2
+        || body.preds != [head.id]
+        || !body.phis.is_empty()
+        || !matches!(body.term,Terminator::Jump(t) if t==head.id)
+    {
+        return None;
+    }
+    let [a, b, pair, add, step] = body.insts.as_slice() else {
+        return None;
+    };
+    let base = |read: &SsaInst| match read.op {
+        SsaOp::VecGet {
+            idx,
+            vec_val,
+            unchecked,
+            ..
+        } if idx == iv => Some(resolve(vec_val, read.id, unchecked)),
+        _ => None,
+    };
+    let SsaOp::BinOp { op, lhs, rhs } = pair.op else {
+        return None;
+    };
+    let SsaOp::BinOp {
+        op: fold,
+        lhs: sum,
+        rhs: term,
+    } = add.op
+    else {
+        return None;
+    };
+    let SsaOp::BinOp {
+        op: BinOp::WrapAdd,
+        lhs: index,
+        rhs: one,
+    } = step.op
+    else {
+        return None;
+    };
+    let carried = |id, next| {
+        head.phis
+            .iter()
+            .any(|p| p.id == id && p.ty == SsaType::U64 && p.incoming.contains(&(then_bb, next)))
+    };
+    if (lhs, rhs) != (a.id, b.id)
+        || term != pair.id
+        || index != iv
+        || sum == iv
+        || end == sum
+        || end == iv
+        || constants.get(&one) != Some(&1)
+        || !carried(iv, step.id)
+        || !carried(sum, add.id)
+        || [a.id, b.id, pair.id, end]
+            .iter()
+            .any(|v| types.get(v) != Some(&SsaType::U64))
+    {
+        return None;
+    }
+
+    if !matches!(
+        op,
+        BinOp::WrapMul
+            | BinOp::WrapAdd
+            | BinOp::WrapSub
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+    ) || (fold != BinOp::WrapAdd
+        && (op == BinOp::WrapMul || !matches!(fold, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)))
+    {
+        return None;
+    }
+    Some(PairReduction {
+        iv,
+        end,
+        sum,
+        op,
+        fold,
+        bases: [base(a)?, base(b)?],
+    })
+}

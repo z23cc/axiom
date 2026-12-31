@@ -7,126 +7,6 @@ enum Base {
     Guard(ValueId),
 }
 
-struct Dot {
-    iv: ValueId,
-    end: ValueId,
-    sum: ValueId,
-    bases: [Base; 2],
-    lane_op: Option<u32>,
-    fold: BinOp,
-}
-
-fn plan(ssa: &SsaFn, head: &BasicBlock, layout: &FullSsaLayout) -> Option<Dot> {
-    let [test] = head.insts.as_slice() else {
-        return None;
-    };
-    let Terminator::Branch {
-        cond,
-        then_bb,
-        else_bb,
-    } = head.term
-    else {
-        return None;
-    };
-    let SsaOp::BinOp {
-        op: BinOp::Lt,
-        lhs: iv,
-        rhs: end,
-    } = test.op
-    else {
-        return None;
-    };
-    let body = &ssa.blocks[then_bb];
-    if cond != test.id
-        || then_bb == else_bb
-        || head.preds.len() != 2
-        || head.phis.len() != 2
-        || body.preds != [head.id]
-        || !body.phis.is_empty()
-        || !matches!(body.term,Terminator::Jump(t) if t==head.id)
-    {
-        return None;
-    }
-    let [a, b, pair, add, step] = body.insts.as_slice() else {
-        return None;
-    };
-    let base = |read: &SsaInst| match read.op {
-        SsaOp::VecGet {
-            idx,
-            vec_val,
-            unchecked,
-            ..
-        } if idx == iv => Some(match (unchecked, layout.cached_vec_data(read.id)) {
-            (true, Some(reg)) => Base::Cached(reg),
-            _ => Base::Guard(vec_val),
-        }),
-        _ => None,
-    };
-    let SsaOp::BinOp { op, lhs, rhs } = pair.op else {
-        return None;
-    };
-    let SsaOp::BinOp {
-        op: fold,
-        lhs: sum,
-        rhs: term,
-    } = add.op
-    else {
-        return None;
-    };
-    let SsaOp::BinOp {
-        op: BinOp::WrapAdd,
-        lhs: index,
-        rhs: one,
-    } = step.op
-    else {
-        return None;
-    };
-    let carried = |id, next| {
-        head.phis
-            .iter()
-            .any(|p| p.id == id && p.ty == SsaType::U64 && p.incoming.contains(&(then_bb, next)))
-    };
-    if (lhs, rhs) != (a.id, b.id)
-        || term != pair.id
-        || index != iv
-        || sum == iv
-        || end == sum
-        || end == iv
-        || layout.const_ints.get(&one) != Some(&1)
-        || !carried(iv, step.id)
-        || !carried(sum, add.id)
-        || [a.id, b.id, pair.id, end]
-            .iter()
-            .any(|v| layout.val_types.get(v) != Some(&SsaType::U64))
-    {
-        return None;
-    }
-    // Encodings for V0 = V0 op V2. Only multiplication needs scalar MADD.
-    let lane_op = match op {
-        BinOp::WrapMul => None,
-        BinOp::WrapAdd => Some(0x4ee2_8400),
-        BinOp::WrapSub => Some(0x6ee2_8400),
-        BinOp::BitAnd => Some(0x4e22_1c00),
-        BinOp::BitOr => Some(0x4ea2_1c00),
-        BinOp::BitXor => Some(0x6e22_1c00),
-        _ => return None,
-    };
-    // MADD combines the product with an addition, never a bitwise fold.
-    if fold != BinOp::WrapAdd
-        && (lane_op.is_none() || !matches!(fold, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor))
-    {
-        return None;
-    }
-    Some(Dot {
-        fold,
-        lane_op,
-        iv,
-        end,
-        sum,
-        bases: [base(a)?, base(b)?],
-    })
-}
-
 impl Arm64Emitter {
     pub(super) fn emit_dot_groups(
         &mut self,
@@ -134,8 +14,26 @@ impl Arm64Emitter {
         head: &BasicBlock,
         layout: &FullSsaLayout,
     ) -> Result<(), String> {
-        let Some(p) = plan(ssa, head, layout) else {
+        let Some(p) = crate::backend::vec_stream::pair_reduction(
+            ssa,
+            head,
+            &layout.const_ints,
+            &layout.val_types,
+            |vec, id, unchecked| match (unchecked, layout.cached_vec_data(id)) {
+                (true, Some(reg)) => Base::Cached(reg),
+                _ => Base::Guard(vec),
+            },
+        ) else {
             return Ok(());
+        };
+        let lane_op = match p.op {
+            BinOp::WrapMul => None,
+            BinOp::WrapAdd => Some(0x4ee2_8400u32),
+            BinOp::WrapSub => Some(0x6ee2_8400),
+            BinOp::BitAnd => Some(0x4e22_1c00),
+            BinOp::BitOr => Some(0x4ea2_1c00),
+            BinOp::BitXor => Some(0x6e22_1c00),
+            _ => return Ok(()),
         };
         self.emit_load_val_word(layout, p.iv, 0, 10);
         self.emit_load_val_word(layout, p.end, 0, 11);
@@ -170,7 +68,7 @@ impl Arm64Emitter {
             BinOp::BitXor => (0x6e20_1c00, 0xca00_0129),
             _ => (0x4ee0_8400, 0x8b00_0129),
         };
-        if p.lane_op.is_some() {
+        if lane_op.is_some() {
             self.simd_loops_vectorized += 1;
             if p.fold == BinOp::BitAnd {
                 self.emit(0x6ee4_8c84); // cmeq with itself gives all ones
@@ -185,7 +83,7 @@ impl Arm64Emitter {
             }
         }
         let top = self.words.len();
-        if let Some(op) = p.lane_op {
+        if let Some(op) = lane_op {
             self.emit(0xacc1_0580); // ldp q0,q1,[x12],#32
             self.emit(0xacc1_0da2); // ldp q2,q3,[x13],#32
             self.emit(op);
@@ -213,7 +111,7 @@ impl Arm64Emitter {
             top,
             cmp_cond_true(BinOp::Ne, false),
         )?);
-        if p.lane_op.is_some() {
+        if lane_op.is_some() {
             self.emit(combine | 0x0005_0084); // V4 op V5
             if p.fold == BinOp::WrapAdd {
                 self.emit(0x5ef1_b884); // addp d4,v4.2d
