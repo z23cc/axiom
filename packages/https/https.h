@@ -6,6 +6,15 @@ https_response https_open(const char *url, const char *ca_file);
 https_response https_tls13(const char *url, const char *ca_file);
 https_response https_h2(const char *url, const char *ca_file);
 https_response https_websocket(const char *url, const char *ca_file, const char *message);
+
+typedef struct ws_state *https_session;
+https_session https_ws_connect(const char *url, const char *ca_file, long long timeout_ms);
+long long https_ws_error(https_session session);
+long long https_ws_send(https_session session, const char *message);
+https_response https_ws_receive(https_session session);
+long long https_ws_close(https_session session);
+void https_ws_release(https_session session);
+
 long long https_error(https_response response);
 long long https_status(https_response response);
 long long https_size(https_response response);

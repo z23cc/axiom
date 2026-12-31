@@ -1,6 +1,11 @@
 module test_native
 import https as h;
 
+fn drop_open_socket(url: str, ca: str) uses { Ffi, Console } {
+    let ws = h::WebSocket.connect(url, ca, 2000);
+    Console.print("drop", sanitize(ws.error()), sanitize(ws.send("bye")));
+}
+
 fn main() -> i64 uses { Ffi, Io, Console } {
     let ca = Io.arg(1);
     let tls = h::HttpsResponse.tls13(Io.arg(2), ca);
@@ -15,5 +20,32 @@ fn main() -> i64 uses { Ffi, Io, Console } {
     Console.print("tls12", sanitize(legacy.error()), sanitize(legacy.status()), sanitize(legacy.size()), sanitize(legacy.byte(0)));
     let fallback = h::HttpsResponse.h2(Io.arg(5), ca);
     Console.print("http1", sanitize(fallback.error()), sanitize(fallback.status()), sanitize(fallback.size()), sanitize(fallback.byte(0)));
+
+    let ws = h::WebSocket.connect(Io.arg(6), ca, 1000);
+    Console.print("connect", sanitize(ws.error()));
+    Console.print("send1", sanitize(ws.send("first")));
+    let first = ws.receive();
+    Console.print("send2", sanitize(ws.send("second")));
+    let second = ws.receive();
+    Console.print("close", sanitize(ws.close()));
+    Console.print("close-again", sanitize(ws.close()));
+    // Responses own their bytes even after another receive and close.
+    Console.print("first", sanitize(first.error()), sanitize(first.status()), sanitize(first.size()), sanitize(first.byte(0)), sanitize(first.byte(1)));
+    Console.print("second", sanitize(second.error()), sanitize(second.status()), sanitize(second.size()), sanitize(second.byte(0)), sanitize(second.byte(1)));
+
+    let untrusted = h::WebSocket.connect(Io.arg(6), "", 2000);
+    Console.print("untrusted", sanitize(untrusted.error()));
+    let peer = h::WebSocket.connect(Io.arg(7), ca, 2000);
+    let partial = peer.receive();
+    Console.print("peer", sanitize(partial.error()), sanitize(partial.status()), sanitize(partial.size()), sanitize(partial.byte(0)));
+
+    let stalled = h::WebSocket.connect(Io.arg(8), ca, 500);
+    Console.print("stall", sanitize(stalled.error()));
+    let timed = stalled.receive();
+    Console.print("timeout", sanitize(timed.error()), sanitize(timed.status()), sanitize(timed.size()), sanitize(timed.byte(0)));
+    Console.print("poisoned", sanitize(stalled.error()), sanitize(stalled.send("late")));
+    let silent = h::WebSocket.connect(Io.arg(9), ca, 500);
+    Console.print("close-timeout", sanitize(silent.error()), sanitize(silent.close()));
+    drop_open_socket(Io.arg(10), ca);
     0
 }
