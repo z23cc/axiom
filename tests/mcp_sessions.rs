@@ -50,6 +50,27 @@ impl Mcp {
                 let schema = &tool["inputSchema"];
                 assert_eq!(schema["type"], "object", "{tool}");
                 assert!(schema["properties"].get("op").is_none(), "{tool}");
+                match op {
+                    "history" => {
+                        assert_eq!(schema["required"], json!([]));
+                        assert_eq!(schema["properties"]["since"]["maximum"], u64::MAX);
+                        assert_eq!(
+                            schema["properties"]["limit"],
+                            json!({"type":"integer","minimum":1,"maximum":128})
+                        );
+                    }
+                    "commit" => {
+                        assert_eq!(schema["properties"]["commit_id"]["maxLength"], 128);
+                        assert_eq!(
+                            schema["dependentRequired"]["commit_id"],
+                            json!(["expected_head", "expected_digest"])
+                        );
+                    }
+                    "receipt" => assert_eq!(schema["required"], json!(["commit_id"])),
+                    "symbols" => assert_eq!(schema["required"], json!(["session"])),
+                    "symbol" => assert_eq!(schema["required"], json!(["session", "name"])),
+                    _ => {}
+                }
                 ops.push(op);
             }
         }
@@ -61,6 +82,7 @@ impl Mcp {
             "checkpoint",
             "commit",
             "head",
+            "history",
             "impact",
             "observe",
             "observe_transitive",
@@ -69,7 +91,10 @@ impl Mcp {
             "preview",
             "read",
             "rebase",
+            "receipt",
             "restore",
+            "symbol",
+            "symbols",
         ];
         if allow_tests {
             expected.push("test");
@@ -119,6 +144,11 @@ fn session_tools_publish_the_guarded_multi_file_preview() {
     assert_eq!(open["revision"], 0);
     let session = json!({"session":"a"});
     assert_eq!(mcp.ok("begin", session.clone())["base_revision"], 0);
+    let list = mcp.ok("symbols", session.clone());
+    assert_eq!(list["symbols"], json!(["prices::amount", "total"]));
+    let function = mcp.ok("symbol", json!({"session":"a","name":"prices::amount"}));
+    assert_eq!(function["path"], "prices.ax");
+    assert_eq!(function["code"], "pub fn amount() -> u64 { 10 }");
     let observed = mcp.ok("observe_transitive", json!({"session":"a","name":"total"}));
     assert_eq!(observed["observed"], json!(["prices::amount", "total"]));
     let patch = mcp.ok(
@@ -140,13 +170,23 @@ fn session_tools_publish_the_guarded_multi_file_preview() {
     files["prices.ax"] = json!("module prices\npub fn amount() -> u64 { 12 }\n");
     assert_eq!(preview["files"], files);
     assert_eq!(preview["digest"].as_str().unwrap().len(), 64);
+    let missing_guard = mcp.call(
+        "commit",
+        json!({"session":"a","expected_head":0,"commit_id":"prices-1"}),
+    );
+    assert_eq!(
+        decode(&missing_guard, false)["error"]["code"],
+        "invalid_request"
+    );
     let commit = mcp.ok("commit", json!({
-        "session":"a","expected_head":preview["head_revision"],"expected_digest":preview["digest"]
+        "session":"a","expected_head":preview["head_revision"],"expected_digest":preview["digest"],
+        "commit_id":"prices-1"
     }));
     assert_eq!(
         commit,
         json!({"ok":true,"revision":1,"digest":preview["digest"]})
     );
+    assert_eq!(mcp.ok("receipt", json!({"commit_id":"prices-1"})), commit);
     preview.as_object_mut().unwrap().remove("head_revision");
     assert_eq!(mcp.ok("head", json!({})), preview);
 }
@@ -165,6 +205,26 @@ fn draft(mcp: &mut Mcp) {
             "session":"a","kind":"replace_body","fn_name":"amount","code":"{ 12 }"
         }),
     );
+}
+
+#[test]
+fn history_lists_only_published_commits_and_checks_page_size() {
+    let mut mcp = Mcp::start(&[]);
+    draft(&mut mcp);
+    let empty = mcp.ok("history", json!({}));
+    assert_eq!(empty["head_revision"], 0);
+    assert_eq!(empty["entries"], json!([]));
+    assert_eq!(empty["has_more"], false);
+    assert!(empty.get("floor").is_some() && empty.get("next_since").is_some());
+    for limit in [0, 129] {
+        let invalid = mcp.call("history", json!({"limit":limit}));
+        assert_eq!(invalid["error"]["code"], -32602, "{invalid}");
+    }
+    mcp.ok("commit", json!({"session":"a"}));
+    let page = mcp.ok("history", json!({"since":0,"limit":1}));
+    assert_eq!(page["head_revision"], 1);
+    assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(page["has_more"], false);
 }
 
 #[test]

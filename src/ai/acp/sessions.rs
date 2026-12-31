@@ -20,15 +20,23 @@ pub(super) fn call(sessions: &mut Sessions, op: &str, args: &json::Value) -> Str
 
 pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
     let string = json!({"type":"string"});
-    let revision = json!({"type":"integer","minimum":0});
+    let revision = json!({"type":"integer","minimum":0,"maximum":u64::MAX});
+    let commit_id = json!({"type":"string","pattern":"^[A-Za-z0-9._-]+$","maxLength":128});
     let draft = json!({"session":string});
     let observation = json!({"session":string,"name":string});
     let mut tools = Vec::new();
     let mut add = |op: &str, description: &str, properties: Value, required: &[&str]| {
+        let mut schema = json!({"type":"object","properties":properties,
+            "required":required,"additionalProperties":false});
+        if op == "commit" {
+            schema["dependentRequired"] = json!({
+                "expected_digest":["expected_head"],
+                "commit_id":["expected_head","expected_digest"]
+            });
+        }
         tools.push(json!({
             "name":format!("axiom_session_{op}"), "description":description,
-            "inputSchema":{"type":"object","properties":properties,
-                "required":required,"additionalProperties":false}
+            "inputSchema":schema
         }));
     };
     add("open", "Initialize one in-memory workspace with source or entry and a map of relative .ax paths to text (files).",
@@ -58,6 +66,18 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
         &["since"],
     );
     add(
+        "history",
+        "Read a page of published commits. Pass next_since as since for the next page.",
+        json!({"since":revision,"limit":{"type":"integer","minimum":1,"maximum":128}}),
+        &[],
+    );
+    add(
+        "receipt",
+        "Look up the published revision and digest for a commit ID.",
+        json!({"commit_id":commit_id}),
+        &["commit_id"],
+    );
+    add(
         "begin",
         "Start a named private draft at the current head.",
         draft.clone(),
@@ -68,6 +88,18 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
         "Read a private draft with staged edits.",
         draft.clone(),
         &["session"],
+    );
+    add(
+        "symbols",
+        "List functions in the draft without pinning them.",
+        draft.clone(),
+        &["session"],
+    );
+    add(
+        "symbol",
+        "Read a draft function and pin its version for conflict detection.",
+        observation.clone(),
+        &["session", "name"],
     );
     let declarations = ["add_fn", "remove_fn", "add_test", "remove_test"];
     let mut kinds = vec!["replace_body", "fill_hole"];
@@ -121,8 +153,13 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
     if allow_tests {
         add("test", "Run trusted candidate tests in a fresh worker without publishing. Check success before commit.", draft.clone(), &["session"]);
     }
-    add("commit", "Publish the draft. Guard with head_revision and digest from preview or test as expected_head and expected_digest.",
-        json!({"session":string,"expected_head":revision,"expected_digest":string}), &["session"]);
+    add(
+        "commit",
+        "Publish the draft. A commit_id requires both expected_head and expected_digest from preview or test.",
+        json!({"session":string,"expected_head":revision,"commit_id":commit_id,
+            "expected_digest":{"type":"string","pattern":"^[0-9a-f]{64}$","maxLength":64}}),
+        &["session"],
+    );
     add("abort", "Discard a private draft.", draft, &["session"]);
     tools
 }

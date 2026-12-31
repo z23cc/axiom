@@ -118,6 +118,24 @@ struct Payload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     test_revision: Option<u64>,
     versions: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    history: Vec<Record>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Record {
+    revision: u64,
+    parent_digest: String,
+    digest: String,
+    writes: Vec<HistoryWrite>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct HistoryWrite {
+    symbol: String,
+    path: String,
+    action: String,
+    symbol_id: Option<String>,
 }
 
 impl Payload {
@@ -191,6 +209,18 @@ fn restore_checks_integrity_then_validates_metadata_and_recompiles_source() {
             "accepted {versions}"
         );
     }
+    let mut broken = payload.clone();
+    broken.history[0].digest = "0".repeat(64);
+    assert!(Workspace::restore(broken.checkpoint()).is_err());
+
+    // A legacy checkpoint has no history digest to reject the source before compilation.
+    let mut payload = payload;
+    payload.history.clear();
+    let legacy = payload.checkpoint();
+    assert_eq!(
+        Workspace::restore(legacy.clone()).unwrap().checkpoint(),
+        legacy
+    );
     for source in [
         "module demo\nfn left(".to_owned(),
         SOURCE.replace("{ 10 }", "ensures |r| { r == 0 } { 10 }"),

@@ -245,6 +245,7 @@ session ends.
 | `commit` | `session`, optional unsigned integer `expected_head` and optional `expected_digest`, optional `commit_id` with both guards | Published `revision` and `digest` |
 | `receipt` | `commit_id` | Original publication `revision` and `digest` |
 | `abort` | `session` | None |
+| `history` | Optional unsigned `since` and `limit` (1–128, default 32) | One page of committed revisions, oldest first |
 | `changes` | `since` as an unsigned integer | Current `revision`, `digest` and `changes` since that revision |
 | `head` | Optional `name` | Committed `revision`, `entry`, entry `source`, `files` and content `digest`. With `name`, also `version` (last revision that wrote the top-level function, even with identical text, or `null` if unknown) |
 
@@ -352,6 +353,27 @@ The query leaves observations, draft, caches and publication state untouched.
 It uses the session's own base even if another writer has committed. Use
 `rebase` to refresh that base, `observe` to pin assumptions, and `preview`
 with commit guards to review the candidate for publication.
+
+## Follow individual publications
+
+Send `{"op":"history","limit":16}` to start at the oldest retained parent.
+Pass the returned `next_since` as `since` for the next page. A page reads one
+snapshot. Its `head_revision` can advance between calls. When `has_more` is
+false, save the cursor to check for subsequent publications.
+
+Each entry contains `revision`, `parent_digest`, `digest` and sorted `writes`.
+A write includes `symbol`, `path`, `action` (`add`, `write` or `remove`) and
+`symbol_id`. Removal records the previous function ID. Tests use
+`test:<path byte length>:<path>:<test name>` and a null ID. Same-text writes
+appear even when the digest stays unchanged. Previews, failed publications
+and retries answered from a receipt add no entries.
+
+A checkpoint retains at most 128 entries, without historical source.
+The exclusive lower bound `floor` is the head revision minus the entry count.
+Older checkpoints without history start at their restored head. A cursor
+below the floor returns `history_pruned` with `error.floor`. Refresh from
+`head` if you need the complete state. A future cursor returns
+`invalid_revision`. Receipt lookup remains independent of history retention.
 
 ## Find affected functions without downloading source
 

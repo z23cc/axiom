@@ -6,7 +6,7 @@ const INLINE_ENTRY: &str = "main.ax";
 
 /// An immutable view of one committed workspace revision.
 #[derive(Clone, Debug)]
-pub struct Snapshot(Arc<State>, Arc<Receipts>);
+pub struct Snapshot(Arc<State>, Arc<Receipts>, Arc<super::history::History>);
 
 pub(super) type Receipts = BTreeMap<String, Receipt>;
 
@@ -99,6 +99,14 @@ impl Snapshot {
         Self::build(entry, files, false)
     }
 
+    pub(super) fn history(&self) -> &[super::history::Record] {
+        &self.2
+    }
+
+    pub(super) fn set_history(&mut self, records: super::history::History) {
+        self.2 = Arc::new(records);
+    }
+
     pub(super) fn receipts(&self) -> &Receipts {
         &self.1
     }
@@ -118,7 +126,7 @@ impl Snapshot {
                 digest: self.content_digest().to_owned(),
             },
         );
-        Self(Arc::clone(&self.0), Arc::new(receipts))
+        Self(Arc::clone(&self.0), Arc::new(receipts), Arc::clone(&self.2))
     }
 
     pub(super) fn restore_metadata(
@@ -298,7 +306,7 @@ impl Snapshot {
             versions: vec![0; index.functions.len()],
             index: Arc::new(index),
         };
-        Ok(Self(Arc::new(state), Arc::default()))
+        Ok(Self(Arc::new(state), Arc::default(), Arc::default()))
     }
 
     pub(super) fn entry_key<'a>(&self, name: &'a str) -> &'a str {
@@ -372,7 +380,7 @@ impl Snapshot {
             other: self.0.other.clone(),
             versions,
         };
-        Ok(Self(Arc::new(state), Arc::clone(&self.1)))
+        Ok(Self(Arc::new(state), Arc::clone(&self.1), Arc::default()))
     }
 
     /// The exact user sources, keyed by workspace-relative path.

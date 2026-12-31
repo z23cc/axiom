@@ -83,6 +83,14 @@ TOOLS = {
         fields(("name",), name=TEXT),
     ),
     "changes": ("List functions written since the given revision.", fields(since=REVISION)),
+    "history": (
+        "Read a page of published commits. Pass next_since as since for the next page.",
+        fields(
+            optional=("since", "limit"),
+            since=REVISION,
+            limit={"type": "integer", "minimum": 1, "maximum": 128},
+        ),
+    ),
 }
 
 
@@ -110,7 +118,9 @@ def validate(value, schema, path="arguments"):
             validate(item, schema["items"], f"{path}[{index}]")
     elif kind == "integer":
         if type(value) is not int or not schema["minimum"] <= value <= schema["maximum"]:
-            raise ValueError(f"{path} must be an unsigned 64-bit integer")
+            raise ValueError(
+                f"{path} must be an integer from {schema['minimum']} to {schema['maximum']}"
+            )
     elif not isinstance(value, str) or (
         ("enum" in schema and value not in schema["enum"])
         or ("pattern" in schema and not re.fullmatch(schema["pattern"], value))

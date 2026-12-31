@@ -39,6 +39,8 @@ struct Payload {
     other: BTreeMap<String, (String, u64)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     births: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    history: super::history::History,
 }
 
 impl Payload {
@@ -71,6 +73,7 @@ impl Snapshot {
             receipts: self.receipts().clone(),
             other: self.other_writes().clone(),
             births: self.canonical_births(),
+            history: self.history().to_vec(),
         };
         serde_json::to_value(Checkpoint {
             checksum: payload.checksum(),
@@ -98,6 +101,19 @@ impl Workspace {
                 return Err("expected checkpoint receipt objects".into());
             }
         }
+        if let Some(records) = checkpoint["payload"]["history"].as_array() {
+            for record in records {
+                if !record.is_object()
+                    || record["writes"].as_array().is_some_and(|writes| {
+                        writes
+                            .iter()
+                            .any(|w| !w.is_object() || w.get("symbol_id").is_none())
+                    })
+                {
+                    return Err("expected history records and writes as objects".into());
+                }
+            }
+        }
         let Checkpoint { payload, checksum } =
             serde_json::from_value(checkpoint).map_err(|e| e.to_string())?;
         if payload.format != FORMAT {
@@ -115,6 +131,9 @@ impl Workspace {
             payload.versions,
             payload.other,
         )?;
-        Self::open(snapshot.restore_metadata(payload.receipts, payload.births)?)
+        let mut snapshot = snapshot.restore_metadata(payload.receipts, payload.births)?;
+        super::history::validate(&snapshot, &payload.history)?;
+        snapshot.set_history(payload.history);
+        Self::open(snapshot)
     }
 }

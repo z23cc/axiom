@@ -3,6 +3,7 @@
 //! implementation assumptions with Transaction::observe.
 
 mod checkpoint;
+mod history;
 mod holes;
 mod impact;
 mod items;
@@ -230,6 +231,20 @@ impl Workspace {
         Ok(current)
     }
 
+    // Both ordinary and tested commits arrive here with their parent locked.
+    fn install(
+        head: &mut Head,
+        mut candidate: Head,
+        tx: &Transaction,
+        persist: impl FnOnce(&mut Snapshot) -> Result<(), CommitError>,
+    ) -> Result<Snapshot, CommitError> {
+        let records = history::append(&head.snapshot, &candidate.snapshot, tx);
+        candidate.snapshot.set_history(records);
+        persist(&mut candidate.snapshot)?;
+        *head = candidate;
+        Ok(head.snapshot.clone())
+    }
+
     fn publish(
         &self,
         mut tx: Transaction,
@@ -240,15 +255,11 @@ impl Workspace {
         let mut retry = None;
         loop {
             let draft = tx.draft.take();
-            let mut candidate = tx.prepare(&current, draft)?;
+            let candidate = tx.prepare(&current, draft)?;
             let mut head = self.head.lock().expect("workspace lock poisoned");
             let actual = head.snapshot.revision();
             if actual == current.snapshot.revision() {
-                // The durable checkpoint must describe the winning candidate.
-                // Keep readers on the previous revision until the save completes.
-                persist(&mut candidate.snapshot)?;
-                *head = candidate;
-                return Ok(head.snapshot.clone());
+                return Self::install(&mut head, candidate, &tx, persist);
             }
             if let Some(expected) = expected {
                 return Err(CommitError::StaleHead { expected, actual });

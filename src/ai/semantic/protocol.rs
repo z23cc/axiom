@@ -112,7 +112,7 @@ impl SessionHub {
             .capture(&tx, expected_head)
             .map_err(commit_error)?;
         let draft = tx.draft.take();
-        let mut candidate = tx.prepare(&current, draft).map_err(commit_error)?;
+        let candidate = tx.prepare(&current, draft).map_err(commit_error)?;
         check_digest(&candidate.snapshot, expected_digest).map_err(commit_error)?;
         let report = run_tests(&candidate.snapshot)?;
         if report["success"] != true {
@@ -129,9 +129,7 @@ impl SessionHub {
         if actual != expected {
             return Err(commit_error(CommitError::StaleHead { expected, actual }));
         }
-        persist(&mut candidate.snapshot).map_err(commit_error)?;
-        *head = candidate;
-        Ok(head.snapshot.clone())
+        Workspace::install(&mut head, candidate, &tx, persist).map_err(commit_error)
     }
 
     /// Start a connection with its own session names and uncommitted drafts.
@@ -234,6 +232,12 @@ enum Request<'a> {
     Abort {
         session: &'a str,
     },
+    History {
+        #[serde(default, deserialize_with = "expected_revision")]
+        since: Option<u64>,
+        #[serde(default = "history_limit")]
+        limit: usize,
+    },
     Changes {
         since: u64,
     },
@@ -305,6 +309,10 @@ fn parse_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'de str, D::Error
 
 fn optional_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<&'de str>, D::Error> {
     parse_id(d).map(Some)
+}
+
+fn history_limit() -> usize {
+    32
 }
 
 fn expected_revision<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
@@ -613,6 +621,9 @@ impl Sessions {
             }
             (_, Abort { session }) => {
                 self.active.remove(session).ok_or_else(unknown_session)?;
+            }
+            (Some(workspace), History { since, limit }) => {
+                return super::history::page(&workspace.snapshot(), since, limit);
             }
             (Some(workspace), Changes { since }) => {
                 let snapshot = workspace.snapshot();

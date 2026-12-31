@@ -103,6 +103,9 @@ class SemanticMcp(unittest.TestCase):
             ("receipt", {"commit_id": COMMIT_ID}),
             ("receipt", {"commit_id": "1"}),
             ("changes", {"since": 2**64 - 1}),
+            ("history", {}),
+            ("history", {"since": 0, "limit": 1}),
+            ("history", {"limit": 128}),
             ("abort", SESSION),
         ]
         requests = [
@@ -121,6 +124,15 @@ class SemanticMcp(unittest.TestCase):
         for i, (name, args) in enumerate(operations, 1):
             requests.append(call(i, name, args))
             reply = {"ok": True, "index": i, "source": BODY["code"]}
+            if name == "history":
+                reply = {
+                    "ok": True,
+                    "head_revision": 0,
+                    "floor": 0,
+                    "entries": [],
+                    "next_since": 0,
+                    "has_more": False,
+                }
             if name == "commit" and "commit_id" not in args:
                 reply = {
                     "ok": False,
@@ -139,6 +151,11 @@ class SemanticMcp(unittest.TestCase):
             self.assertFalse(schema["additionalProperties"])
         self.assertEqual(schemas["symbol"]["required"], ["session", "name"])
         self.assertEqual(schemas["receipt"]["required"], ["commit_id"])
+        self.assertEqual(schemas["history"]["required"], [])
+        self.assertEqual(
+            schemas["history"]["properties"]["limit"],
+            {"type": "integer", "minimum": 1, "maximum": 128},
+        )
         self.assertEqual(
             schemas["commit"]["dependentRequired"]["commit_id"],
             ["expected_head", "expected_digest"],
@@ -192,6 +209,13 @@ class SemanticMcp(unittest.TestCase):
             ("changes", {"since": -1}),
             ("changes", {"since": 2**64}),
             ("changes", {"since": 1.0}),
+            ("history", {"since": -1}),
+            ("history", {"since": 2**64}),
+            ("history", {"limit": 0}),
+            ("history", {"limit": 129}),
+            ("history", {"limit": True}),
+            ("history", {"limit": None}),
+            ("history", SESSION),
         ]
         for bad_id in (None, 1, "", "a/b", "a b", "a\n", "é", COMMIT_ID + "a"):
             invalid.append(("commit", dict(GUARDS, commit_id=bad_id)))
