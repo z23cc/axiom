@@ -304,27 +304,10 @@ impl Scope<'_, '_> {
 
     /// Drops these owners after the value was calculated that leaves the block.
     fn leave(&mut self, value: Option<&mut Expr>, owners: &[Owner], prefix: &str, span: Span) {
-        // A call can read through an alias of a buffer or a vector element. It must
-        // also run before any observable side effects of a user-defined drop.
-        let must_keep = |(name, _): &Owner| match self.vars.kinds.get(name) {
-            Some(OwnedKind::Custom(_) | OwnedKind::StrBuf) => true,
-            Some(OwnedKind::Vec) => self
-                .vars
-                .types
-                .get(name)
-                .and_then(|ty| self.pass.ip.resource_element(ty))
-                .is_some(),
-            _ => false,
-        };
+        // Even a call with no arguments can observe a destructor. Keep calls in tail
+        // position only when no cleanup remains, including after a transfer of ownership.
         if let Some(value) = value {
-            // A call that needs no owner goes last, so that a recursion can become a loop.
-            let can_wait = is_constant(value)
-                || (matches!(value, Expr::Call { .. })
-                    && !expr_mentions_any(value, owners)
-                    && !self.reads_container(value)
-                    && !can_leave(value)
-                    && !owners.iter().any(must_keep));
-            if !owners.is_empty() && !can_wait {
+            if !owners.is_empty() && !is_constant(value) {
                 let name = self.new_name(prefix);
                 let result = Expr::Var(name.clone(), span);
                 self.out.push(Stmt::Let {

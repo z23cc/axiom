@@ -94,15 +94,6 @@ pub(super) fn make_clear_flag_stmt(flag_name: &str, span: Span) -> Stmt {
     }
 }
 
-pub(super) fn expr_mentions_any(e: &Expr, names: &[Owner]) -> bool {
-    if names.is_empty() {
-        return false;
-    }
-    let mut used = BTreeSet::new();
-    collect_all_vars_in_expr(e, &mut used);
-    names.iter().any(|(n, _)| used.contains(n))
-}
-
 fn wrap_arm_expr_in_block(expr: &mut Expr, visit: impl FnOnce(&mut Block)) {
     let sp = expr.span();
     let orig = std::mem::replace(expr, Expr::UnitLit(sp));

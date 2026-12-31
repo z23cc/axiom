@@ -42,7 +42,17 @@ impl Handles {
                 }
                 _ => {}
             }
-            each_stmt_part(stmt, &mut |part| self.part(part));
+            each_stmt_part(stmt, &mut |mut part| {
+                // A statement has no reader for its block's result. Give it ordinary
+                // expression-statement cleanup before collecting moves and escapes.
+                if let Part::Block(block) = &mut part {
+                    if let Some(tail) = block.tail.take() {
+                        let span = tail.span();
+                        block.stmts.push(Stmt::ExprStmt { expr: *tail, span });
+                    }
+                }
+                self.part(part);
+            });
         }
         if let Some(tail) = &mut blk.tail {
             self.part(Part::Expr(tail));
@@ -233,17 +243,6 @@ impl Scope<'_, '_> {
     fn has_container(&self, ty: &TypeExpr) -> bool {
         let ip = self.pass.ip;
         (ip.declared_types).has_part(ty, &|ty| ip.counts_owners(ty))
-    }
-
-    /// Whether `e` reads something from a container, whose owner can have another name than the
-    /// variable in `e`.
-    pub(super) fn reads_container(&self, e: &Expr) -> bool {
-        let mut used = BTreeSet::new();
-        if !matches!(e, Expr::Var(..)) {
-            collect_all_vars_in_expr(e, &mut used);
-        }
-        let mut types = used.iter().filter_map(|name| self.vars.types.get(name));
-        types.any(|ty| self.has_container(ty))
     }
 
     /// Whether changing one of `names` could invalidate a container read by `e`.
