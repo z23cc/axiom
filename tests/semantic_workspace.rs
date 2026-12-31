@@ -2,6 +2,7 @@ use std::{sync::Barrier, thread};
 
 use axiom::ai::semantic::{CommitError, Snapshot, Transaction, Workspace};
 use axiom::patch::PatchOp;
+use axiom::sha256::sha256_hex;
 
 const SOURCE: &str = "module demo
 fn left() -> u64 { 10 }
@@ -89,6 +90,69 @@ fn drafts_and_old_snapshots_are_isolated_and_drop_aborts() {
     assert_head(&workspace, &committed);
     assert_eq!(original.source(), SOURCE);
     assert_eq!(original.version("right"), Some(0));
+}
+
+#[test]
+fn inline_digest_hashes_only_source_bytes_before_and_after_commit() {
+    let workspace = Workspace::new(SOURCE.into()).unwrap();
+    let original = workspace.snapshot();
+    let edited = workspace
+        .commit(edit(&workspace, "left", "{ 11 }"))
+        .unwrap();
+    assert_eq!(original.content_digest(), sha256_hex(SOURCE.as_bytes()));
+    assert_eq!(
+        edited.content_digest(),
+        sha256_hex(edited.source().as_bytes())
+    );
+}
+
+fn project_digest(main: &str, fee: &str) -> String {
+    let mut bytes = vec![0xff];
+    for field in ["main.ax", "fee.ax", fee, "main.ax", main] {
+        bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
+        bytes.extend_from_slice(field.as_bytes());
+    }
+    sha256_hex(&bytes)
+}
+
+#[test]
+fn commits_share_untouched_files_and_isolate_edits_between_snapshots() {
+    let main = "module app\nimport fee as f;\nfn total() -> u64 { f::value() + 1 }\n";
+    let fee = "module fee\npub fn value() -> u64 { 10 }\n";
+    let files = [
+        ("main.ax".into(), main.into()),
+        ("fee.ax".into(), fee.into()),
+    ]
+    .into();
+    let workspace = Workspace::from_files("main.ax".into(), files).unwrap();
+    let original = workspace.snapshot();
+    let first = workspace
+        .commit(edit(&workspace, "total", "{ f::value() + 2 }"))
+        .unwrap();
+    let mut draft = edit(&workspace, "fee::value", "{ 20 }");
+    let error = draft
+        .patch(replace("fee::value", "{ missing_fee() }"))
+        .unwrap_err();
+    assert!(error.contains("Tier 0 safety error"), "{error}");
+    let second = workspace.commit(draft).unwrap();
+
+    let original_fee: &str = &original.files()["fee.ax"];
+    let first_fee: &str = &first.files()["fee.ax"];
+    let second_fee: &str = &second.files()["fee.ax"];
+    assert_eq!(original.source(), main);
+    assert_eq!(original_fee, fee);
+    assert_eq!(first.source(), main.replace("+ 1", "+ 2"));
+    assert_eq!(first_fee, fee);
+    assert_eq!(second.source(), first.source());
+    assert_eq!(second_fee, fee.replace("10", "20"));
+    assert_eq!(original.content_digest(), project_digest(main, fee));
+    assert_eq!(first.content_digest(), project_digest(first.source(), fee));
+    assert_eq!(
+        second.content_digest(),
+        project_digest(second.source(), second_fee)
+    );
+    assert!(std::ptr::eq(original_fee, first_fee));
+    assert!(std::ptr::eq(first.source(), second.source()));
 }
 
 #[test]
