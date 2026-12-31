@@ -47,7 +47,29 @@ impl Parser {
     /// Parses an expression of the operators that bind at least as tightly as `min`.
     fn parse_binary(&mut self, min: u8, chain: &mut OperatorChain) -> Result<Expr, ParseError> {
         let outer = std::mem::take(&mut self.height);
+        let start = self.pos;
         let mut lhs = self.parse_unary()?;
+        // Grouping and named constants disappear in the AST. Only a bare
+        // numeric token after '-' counts as a negative literal here.
+        if matches!(self.tokens[start].kind, TokenKind::Minus)
+            && !(self.pos == start + 2
+                && matches!(
+                    self.tokens[start + 1].kind,
+                    TokenKind::Int(_) | TokenKind::Float(_)
+                ))
+        {
+            let previous = chain.operand.filter(|op| op.is_bitwise());
+            let next = binary_op(&self.peek().kind).filter(|op| op.is_bitwise());
+            if let Some(op) = previous.or(next) {
+                return Err(ParseError {
+                    span: self.tokens[start].span,
+                    message: format!(
+                        "use parentheses to group unary '-' when mixing it with bitwise '{}'",
+                        op.as_str()
+                    ),
+                });
+            }
+        }
         while let Some(op) = binary_op(&self.peek().kind).filter(|op| op.level() >= min) {
             // Precedence recursion shares a chain. Parentheses start a new parse_expr.
             if matches!(op, BinOp::And | BinOp::Or) {
