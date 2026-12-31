@@ -108,9 +108,9 @@ pub fn verify_package_manifest(dir: &Path) -> Result<PackageAuditReport, String>
     if let Err(e) = load_workspace(dir) {
         audit.report("LOAD_ERROR", &name, &name, e);
     }
-    let packages: Vec<PathBuf> = audit.packages.keys().cloned().collect();
-    for package in &packages {
-        audit.link(package);
+    let mut open: BTreeSet<PathBuf> = audit.packages.keys().cloned().collect();
+    while let Some(package) = open.pop_first() {
+        open.extend(audit.link(&package));
     }
     audit.check_pins();
     audit.check_denied_names();
@@ -218,8 +218,10 @@ impl Audit {
         }
     }
 
-    /// Checks each file of the package at `root` with all that it imports.
-    fn link(&mut self, root: &Path) {
+    /// Checks each file of the package at `root` with all that it imports. Returns the other
+    /// packages that have a new file now.
+    fn link(&mut self, root: &Path) -> Vec<PathBuf> {
+        let mut changed = Vec::new();
         let package = &self.packages[root];
         let name = package.name.clone();
         let entry = package.manifest.package.entry.as_ref();
@@ -241,17 +243,41 @@ impl Audit {
             };
             for (path, ..) in ws.files.values().filter(|f| !is_stdlib(&f.0)) {
                 linked.insert(path.clone());
-                if !self.packages.values().any(|p| p.files.contains_key(path)) {
-                    let label = path.strip_prefix(root).unwrap_or(path);
-                    let label = label.display().to_string();
-                    let package = self.packages.get_mut(root).expect("this package");
-                    package.files.insert(path.clone(), label);
-                }
+                changed.extend(self.place(root, path));
             }
             self.check_effects(root, &ws);
             self.check_tests(root, &ws);
             self.check_tier0(root, &ws);
         }
+        changed.retain(|p| p != root);
+        changed
+    }
+
+    /// Gives `file`, which the package at `root` imports, to a package if none has it. A dependency
+    /// that is one file has the folder around it too: `import lib::other` reads from there.
+    /// Returns the packages that did not have it before.
+    fn place(&mut self, root: &Path, file: &Path) -> Vec<PathBuf> {
+        let has_file = |(root, package): (&PathBuf, &Package)| {
+            package.files.contains_key(file) && (root == file || !root.is_file())
+        };
+        if self.packages.iter().any(has_file) {
+            return Vec::new();
+        }
+        let is_around = |dir: Option<&Path>| dir.is_some_and(|d| file.starts_with(d));
+        let roots = self.packages.keys();
+        let around = roots.filter(|r| r.is_file() && is_around(r.parent()));
+        let mut owners: Vec<PathBuf> = around.cloned().collect();
+        if owners.is_empty() {
+            owners.push(root.to_owned());
+        }
+        owners.retain(|owner| {
+            let folder = owner.parent().filter(|_| owner.is_file()).unwrap_or(owner);
+            let label = file.strip_prefix(folder).unwrap_or(file);
+            let label = label.display().to_string();
+            let package = self.packages.get_mut(owner).expect("a known package");
+            package.files.insert(file.to_owned(), label).is_none()
+        });
+        owners
     }
 
     /// The package with `file`: that at `root` if it has it.
@@ -418,8 +444,8 @@ impl Audit {
     }
 
     /// Changes with the meaning of each file, with its path, and with the manifests and files of
-    /// the dependencies and inner packages. Not with comments and white space. The digest is whole: two packages with
-    /// the same first 48 bits take a minute to find.
+    /// the dependencies and inner packages. Not with comments and white space. The digest is whole:
+    /// two packages with the same first 48 bits take a minute to find.
     fn hash(&self, root: &Path, open: &mut Vec<PathBuf>) -> String {
         let Some(package) = self.packages.get(root) else {
             return String::new();

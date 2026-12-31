@@ -393,6 +393,48 @@ fn a_pinned_dependency_with_a_new_file_no_longer_matches() {
     assert!(has(&report, "CSG_HASH_MISMATCH", "lib", "lib"), "{report}");
 }
 
+/// `import lib::extra` reads the file next to `lib.ax`. The folder `a` comes before `app` and `z`
+/// after it, so the audit sees the dependency once before and once after its user.
+#[test]
+fn a_dependency_that_is_one_file_has_the_files_next_to_it() {
+    for vendor in ["a", "z"] {
+        let extra = "module extra\npub fn get() -> u64 { 1 }\n";
+        let library = format!("{vendor}/lib.ax");
+        let next = format!("{vendor}/extra.ax");
+        let root = folder(&[
+            (&library, "module lib\npub fn one() -> u64 { 1 }\n"),
+            (&next, extra),
+            (
+                "app/src/main.ax",
+                "module demo\nimport lib::extra;\nfn main() -> u64 { extra::get() }\n",
+            ),
+        ]);
+        let app = root.join("app");
+        let audit_with = |pin: &str| {
+            let spec = format!("lib = {{ path = \"../{library}\", csg_hash = \"{pin}\" }}");
+            let rest = format!("{CONSOLE}\n[dependencies]\n{spec}");
+            write(&app, &[("axiom.toml", &manifest("demo", &rest))]);
+            audit(&app)
+        };
+        let report = audit_with("#0");
+        let message = report["violations"][0]["message"].as_str().unwrap();
+        let pin = message.rsplit("computed ").next().unwrap();
+        let report = audit_with(pin);
+        assert_eq!(report["passed"], true, "{vendor}: {report}");
+
+        write(&root, &[(&next, &extra.replace('1', "999999"))]);
+        let report = audit_with(pin);
+        let changed = has(&report, "CSG_HASH_MISMATCH", "lib", "lib");
+        assert!(changed, "{vendor}: {report}");
+
+        let leaks = format!("{extra}pub {LEAK}\n");
+        write(&root, &[(&next, &leaks)]);
+        let report = audit_with(pin);
+        let denied = has(&report, DENIED, "lib", "leak");
+        assert!(denied, "{vendor}: {report}");
+    }
+}
+
 /// `lib` has the package `sub` in its folder and reaches it with an import alone.
 #[test]
 fn a_package_in_the_folder_of_another_is_a_part_of_it() {
