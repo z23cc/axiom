@@ -9,16 +9,7 @@ use crate::parser::parse_module;
 use std::collections::BTreeMap;
 
 pub(crate) fn format_call_hierarchy_item(uri: &str, src: &str, f: &FnDef) -> String {
-    let sig = format!(
-        "fn {}({}) -> {}",
-        f.name,
-        f.params
-            .iter()
-            .map(|p| format!("{}: {}", p.name, p.ty.display()))
-            .collect::<Vec<_>>()
-            .join(", "),
-        f.ret_ty.display()
-    );
+    let sig = crate::fmt::format_fn_signature(f);
     let range = LineIndex::new(src).name_range(f.span, &f.name);
     format!(
         "{{\"name\":{},\"kind\":12,\"detail\":{},\"uri\":{},\"range\":{},\"selectionRange\":{}}}",

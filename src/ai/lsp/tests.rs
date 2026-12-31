@@ -1326,3 +1326,20 @@ fn constructor_prefix_has_no_function_definition_or_references() {
         2
     );
 }
+
+#[test]
+fn vector_signature_labels_use_source_types() {
+    let src = "module m\nfn rows(v: Vec<u64>) -> Vec<Vec<u64>> { [v] }\nfn f() { rows([1]); }";
+    let help = build_signature_help(src, src.rfind("rows(").unwrap() + 5).unwrap();
+    assert!(help.contains("v: Vec<u64>"), "{help}");
+    assert!(!help.contains("v: Vec\""), "{help}");
+    let module = crate::parser::parse_module(src).unwrap();
+    let crate::ast::Item::Fn(f) = &module.items[0] else {
+        panic!()
+    };
+    let item = super::hierarchy::format_call_hierarchy_item("file:///m.ax", src, f);
+    assert!(
+        item.contains("rows(v: Vec<u64>) -> Vec<Vec<u64>>"),
+        "{item}"
+    );
+}

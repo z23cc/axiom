@@ -26,7 +26,7 @@ fn builtin_signature(op: &builtins::Op, receiver: &str) -> String {
         receiver,
         op.name,
         op.params.join(", "),
-        op.result(receiver).display()
+        fmt::type_source(&op.result(receiver))
     )
 }
 
@@ -141,7 +141,7 @@ pub(super) fn build_completions(
                     match item {
                         Item::Struct(s) if s.name == resolved_ty || s.name == base_ty => {
                             for fd in &s.fields {
-                                push_item(&fd.name, 5, &fd.ty.display());
+                                push_item(&fd.name, 5, &fmt::type_source(&fd.ty));
                             }
                         }
                         Item::Impl(im)
@@ -158,7 +158,7 @@ pub(super) fn build_completions(
                         }
                         Item::Effect(e) if e.name == recv => {
                             for op in &e.ops {
-                                push_item(&op.name, 2, &op.ret_ty.display());
+                                push_item(&op.name, 2, &fmt::type_source(&op.ret_ty));
                             }
                         }
                         _ => {}
@@ -176,7 +176,7 @@ pub(super) fn build_completions(
     if let Some(ref m) = m_opt {
         if let Some(f) = enclosing_fn(m, line0 + 1) {
             for p in &f.params {
-                push_item(&p.name, 6, &p.ty.display());
+                push_item(&p.name, 6, &fmt::type_source(&p.ty));
             }
             let mut lets = Vec::new();
             collect_local_lets(&f.body, line0 + 1, &mut lets);
@@ -200,7 +200,7 @@ pub(super) fn build_completions(
                     Item::Typestate(ts) => push_item(&ts.name, 13, "typestate"),
                     Item::Effect(e) => push_item(&e.name, 8, "effect"),
                     Item::Trait(tr) => push_item(&tr.name, 8, "trait"),
-                    Item::TypeAlias(ta) => push_item(&ta.name, 25, &ta.base_ty.display()),
+                    Item::TypeAlias(ta) => push_item(&ta.name, 25, &fmt::type_source(&ta.base_ty)),
                     _ => {}
                 }
             }
@@ -291,7 +291,7 @@ pub(super) fn format_param_label(p: &Param) -> String {
         crate::ast::ParamMode::Mut => "mut ",
         crate::ast::ParamMode::Take => "take ",
     };
-    format!("{}{}: {}", mode, p.name, p.ty.display())
+    format!("{}{}: {}", mode, p.name, fmt::type_source(&p.ty))
 }
 
 pub(super) fn build_signature_help(src: &str, offset: usize) -> Option<String> {
@@ -315,7 +315,7 @@ pub(super) fn build_signature_help(src: &str, offset: usize) -> Option<String> {
                             im.target_ty,
                             mf.name,
                             params.join(", "),
-                            mf.ret_ty.display()
+                            fmt::type_source(&mf.ret_ty)
                         );
                         found = Some((label, params));
                         break;
@@ -330,7 +330,7 @@ pub(super) fn build_signature_help(src: &str, offset: usize) -> Option<String> {
                             e.name,
                             op.name,
                             params.join(", "),
-                            op.ret_ty.display()
+                            fmt::type_source(&op.ret_ty)
                         );
                         found = Some((label, params));
                         break;
@@ -367,7 +367,7 @@ pub(super) fn build_signature_help(src: &str, offset: usize) -> Option<String> {
                             im.target_ty,
                             mf.name,
                             params.join(", "),
-                            mf.ret_ty.display()
+                            fmt::type_source(&mf.ret_ty)
                         );
                         found = Some((label, params));
                         break;
@@ -389,7 +389,7 @@ pub(super) fn build_signature_help(src: &str, offset: usize) -> Option<String> {
                         "extern fn {}({}) -> {}",
                         ef.name,
                         params.join(", "),
-                        ef.ret_ty.display()
+                        fmt::type_source(&ef.ret_ty)
                     );
                     found = Some((label, params));
                     break;
