@@ -510,7 +510,7 @@ fn resolve_tuple_literals(m: &mut Module) {
     }
 }
 
-/// The generic impls. The copies of their types get a copy of each.
+/// Generic impls to match against each concrete instance.
 pub(super) fn generic_impls(m: &Module) -> impl Iterator<Item = &ImplDef> {
     m.items.iter().filter_map(|item| match item {
         Item::Impl(im) if !im.type_params.is_empty() => Some(im),
@@ -533,20 +533,28 @@ impl GenericMonoCtx {
         self.gen_structs.contains_key(base) || self.gen_enums.contains_key(base)
     }
 
-    fn instantiate_matching_impls(&mut self, base: &str, norm_args: &[TypeExpr], mangled: &str) {
+    fn instantiate_matching_impls(&mut self, base: &str, args: &[TypeExpr], mangled: &str) {
         let impls = self.gen_impls.clone();
         for im in impls {
             let Some((im_base, im_args)) = parse_generic_inst_str(&im.target_ty) else {
                 continue;
             };
-            if im_base != base || im_args.len() != norm_args.len() {
+            if im_base != base || im_args.len() != args.len() {
                 continue;
             }
+            // Match before nested ADTs lose their arguments to name mangling.
+            let actual: Vec<_> = args.iter().map(|arg| self.aliases.expand(arg)).collect();
             let mut subst = BTreeMap::new();
-            for (ia, na) in im_args.iter().zip(norm_args.iter()) {
-                if let TypeExpr::Named(tp) = ia {
-                    subst.insert(tp.clone(), na.clone());
-                }
+            for (pattern, arg) in im_args.iter().zip(&actual) {
+                unify_type_params(pattern, arg, &im.type_params, &mut subst);
+            }
+            // Inference keeps the first binding. Check fixed arguments and repeated uses too.
+            if im.type_params.iter().any(|tp| !subst.contains_key(tp))
+                || im_args.iter().zip(&actual).any(|(pattern, arg)| {
+                    self.aliases.expand(&subst_type_expr(pattern, &subst)) != *arg
+                })
+            {
+                continue;
             }
             let mut concrete_methods = Vec::with_capacity(im.methods.len());
             for mf in &im.methods {
@@ -606,7 +614,7 @@ impl GenericMonoCtx {
                     origin_module: sdef.origin_module.clone(),
                     span: sdef.span,
                 }));
-                self.instantiate_matching_impls(base, &norm_args, &mangled);
+                self.instantiate_matching_impls(base, args, &mangled);
             }
             return Some(mangled);
         }
@@ -654,7 +662,7 @@ impl GenericMonoCtx {
                     variants,
                     span: tdef.span,
                 }));
-                self.instantiate_matching_impls(base, &norm_args, &mangled);
+                self.instantiate_matching_impls(base, args, &mangled);
             }
             return Some(mangled);
         }
