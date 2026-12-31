@@ -313,6 +313,22 @@ across builds and rounds. The generated functions have no contracts or
 business tests. These timings measure source edits and session validation,
 not solver throughput.
 
+### Compare scalar function rechecks
+
+```sh
+python3 -B bench/performance/session_scalar.py /tmp/axiom-before /tmp/axiom-after --functions 256 --rounds 8 --edits 6 --cpu
+```
+
+Each pair edits the last function beside unchanged arithmetic functions.
+The driver checks the initial program and every candidate with a fresh
+`check --no-cache`, compares both JSON reports, and requires a type error for
+the invalid addition. In the session it checks the draft after each edit and
+the final commit, alternating build order across rounds. Use matching builds.
+The accepted and rejected medians measure individual patch requests in ms.
+On Unix, `--cpu` adds the median child CPU time in ms for an entire session
+including startup, reads and commit, excluding the separate cold checks.
+The reported session cache hits count proof reuse, not skipped type checks.
+
 ### Compare pattern checks during edits
 
 ```sh
