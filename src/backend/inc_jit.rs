@@ -1,7 +1,7 @@
 //! Incremental JIT.
 //!
 //! Inline requests can reuse the last successfully checked source and linked image.
-//! Execution still gets a fresh mapping and runtime. Path requests reload imports.
+//! Each invocation still starts a fresh runtime. Path requests reload imports.
 //! Edits reuse individual functions by semantic key and relink call sites.
 
 use crate::ast::*;
@@ -160,7 +160,21 @@ type NativeUnit = u8;
 
 type Compiled<C> = (C, u8, usize, usize, usize, usize, usize);
 type IncCompiledOutput<T> = Compiled<Vec<T>>;
-type NativeImage = Compiled<Arc<Vec<NativeUnit>>>;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+mod image;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+type NativeImage = Compiled<Arc<image::Executable>>;
+#[cfg(not(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+)))]
+type NativeImage = ();
 
 impl IncrementalJitEngine {
     pub fn new() -> Self {
@@ -363,7 +377,7 @@ impl IncrementalJitEngine {
     }
 
     /// Incrementally compile & execute a module natively in-process (`MAP_JIT` on Apple Silicon,
-    /// `mmap(RWX)` on Linux x86_64), seamlessly falling back to the full JIT compiler for
+    /// `RW then RX` on Linux x86_64), seamlessly falling back to the full JIT compiler for
     /// non-SSA-direct modules (GPU, HttpRouter, GGUF, etc.)!
     pub fn run_incremental(&mut self, module: &Module) -> Result<IncrementalRunResult, JitError> {
         self.run_incremental_entry(module, "main")
@@ -402,7 +416,7 @@ impl IncrementalJitEngine {
         let Some((code, tag, n, hits, dirty, threads, loops)) = built else {
             return Ok(None);
         };
-        let code = Arc::new(code);
+        let code = Arc::new(image::Executable::new(&code)?);
         if let ModuleInput::Inline { source: owner, .. } = input {
             let warm = (code.clone(), tag, n, n, 0, 1, loops);
             self.linked = Some((Arc::downgrade(owner), warm));
@@ -418,33 +432,14 @@ impl IncrementalJitEngine {
         self.total_runs += 1;
         let t_total = Instant::now();
 
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
         {
-            use std::ffi::c_void;
-            const PROT_READ: i32 = 1;
-            const PROT_WRITE: i32 = 2;
-            const PROT_EXEC: i32 = 4;
-            const MAP_PRIVATE: i32 = 0x0002;
-            const MAP_ANON: i32 = 0x1000;
-            const MAP_JIT: i32 = 0x0800;
-
-            extern "C" {
-                fn mmap(
-                    addr: *mut c_void,
-                    len: usize,
-                    prot: i32,
-                    flags: i32,
-                    fd: i32,
-                    offset: i64,
-                ) -> *mut c_void;
-                fn munmap(addr: *mut c_void, len: usize) -> i32;
-                fn pthread_jit_write_protect_np(enabled: i32);
-                fn sys_icache_invalidate(start: *mut c_void, len: usize);
-            }
-
             let t_comp = Instant::now();
             if let Some((
-                words,
+                image,
                 entry_tag,
                 total_fns,
                 cache_hits,
@@ -454,39 +449,10 @@ impl IncrementalJitEngine {
             )) = self.prepare_native(&mut input, entry)?
             {
                 let compile_us = t_comp.elapsed().as_micros();
-                let code_bytes = words.len() * 4;
-                let map_sz = code_bytes.max(16).div_ceil(16384) * 16384;
-                let map_failed = (!0usize) as *mut c_void;
-                let ptr = unsafe {
-                    mmap(
-                        std::ptr::null_mut(),
-                        map_sz,
-                        PROT_READ | PROT_WRITE | PROT_EXEC,
-                        MAP_PRIVATE | MAP_ANON | MAP_JIT,
-                        -1,
-                        0,
-                    )
-                };
-                if ptr == map_failed || ptr.is_null() {
-                    return Err("MAP_JIT mmap failed in IncrementalJitEngine".into());
-                }
-                let raw_ret;
-                let exec_ns: u128;
-                unsafe {
-                    pthread_jit_write_protect_np(0);
-                    std::ptr::copy_nonoverlapping(
-                        words.as_ptr() as *const u8,
-                        ptr as *mut u8,
-                        code_bytes,
-                    );
-                    pthread_jit_write_protect_np(1);
-                    sys_icache_invalidate(ptr, code_bytes);
-                    let t_exec = Instant::now();
-                    raw_ret = crate::backend::jit_rt::run_code(ptr);
-                    exec_ns = t_exec.elapsed().as_nanos();
-                    munmap(ptr, map_sz);
-                }
-                let raw_ret = raw_ret?;
+                let t_exec = Instant::now();
+                // The exclusive engine borrow keeps the pinned strings alive.
+                let raw_ret = unsafe { crate::backend::jit_rt::run_code(image.entry()) }?;
+                let exec_ns = t_exec.elapsed().as_nanos();
                 let value = match entry_tag {
                     1 => JitValue::I64(raw_ret as i64),
                     2 => JitValue::F64(f64::from_bits(raw_ret)),
@@ -501,87 +467,7 @@ impl IncrementalJitEngine {
                     parallel_threads,
                     ssa_direct_fns: total_fns,
                     loops_unrolled,
-                    code_units: words.len(),
-                    compile_us,
-                    exec_ns,
-                    total_us: t_total.elapsed().as_micros(),
-                });
-            }
-        }
-
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            use std::ffi::c_void;
-            const PROT_READ: i32 = 1;
-            const PROT_WRITE: i32 = 2;
-            const PROT_EXEC: i32 = 4;
-            const MAP_PRIVATE: i32 = 0x02;
-            const MAP_ANONYMOUS: i32 = 0x20;
-
-            extern "C" {
-                fn mmap(
-                    addr: *mut c_void,
-                    len: usize,
-                    prot: i32,
-                    flags: i32,
-                    fd: i32,
-                    offset: i64,
-                ) -> *mut c_void;
-                fn munmap(addr: *mut c_void, len: usize) -> i32;
-            }
-
-            let t_comp = Instant::now();
-            if let Some((
-                bytes,
-                entry_tag,
-                total_fns,
-                cache_hits,
-                recompiled_fns,
-                parallel_threads,
-                loops_unrolled,
-            )) = self.prepare_native(&mut input, entry)?
-            {
-                let compile_us = t_comp.elapsed().as_micros();
-                let map_sz = bytes.len().max(16).div_ceil(4096) * 4096;
-                let map_failed = (!0usize) as *mut c_void;
-                let ptr = unsafe {
-                    mmap(
-                        std::ptr::null_mut(),
-                        map_sz,
-                        PROT_READ | PROT_WRITE | PROT_EXEC,
-                        MAP_PRIVATE | MAP_ANONYMOUS,
-                        -1,
-                        0,
-                    )
-                };
-                if ptr == map_failed || ptr.is_null() {
-                    return Err("mmap(RWX) failed in IncrementalJitEngine".into());
-                }
-                let raw_ret;
-                let exec_ns: u128;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
-                    let t_exec = Instant::now();
-                    raw_ret = crate::backend::jit_rt::run_code(ptr);
-                    exec_ns = t_exec.elapsed().as_nanos();
-                    munmap(ptr, map_sz);
-                }
-                let raw_ret = raw_ret?;
-                let value = match entry_tag {
-                    1 => JitValue::I64(raw_ret as i64),
-                    2 => JitValue::F64(f64::from_bits(raw_ret)),
-                    3 => JitValue::Bool(raw_ret != 0),
-                    _ => JitValue::U64(raw_ret),
-                };
-                return Ok(IncrementalRunResult {
-                    value,
-                    total_fns,
-                    cache_hits,
-                    recompiled_fns,
-                    parallel_threads,
-                    ssa_direct_fns: total_fns,
-                    loops_unrolled,
-                    code_units: bytes.len(),
+                    code_units: image.units,
                     compile_us,
                     exec_ns,
                     total_us: t_total.elapsed().as_micros(),
@@ -609,5 +495,95 @@ impl IncrementalJitEngine {
             exec_ns: res.exec_ns,
             total_us: t_total.elapsed().as_micros(),
         })
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )
+))]
+mod mapping_tests {
+    use super::{image::Executable, Arc, JitValue, Weak};
+    use crate::backend::daemon::AxiomDaemonEngine;
+    use crate::backend::jit_rt::VirtualHalGuard;
+    use crate::parser::parse_module;
+
+    const SOURCE: &str = r#"module strings
+        fn number() -> u64 { Str.to_u64("41") }
+        fn main() -> u64 { number() + 1 }"#;
+
+    fn mapping(daemon: &AxiomDaemonEngine) -> Weak<Executable> {
+        let (_, image) = daemon.jit.linked.as_ref().expect("linked native image");
+        Arc::downgrade(&image.0)
+    }
+
+    #[test]
+    fn repeat_reuses_mapping_until_a_string_edit() {
+        let mut daemon = AxiomDaemonEngine::new();
+        assert_eq!(daemon.run_source(SOURCE).unwrap().value, JitValue::U64(42));
+        let old = mapping(&daemon);
+        let warm = daemon.run_source(SOURCE).unwrap();
+        assert!(old.ptr_eq(&mapping(&daemon)));
+        assert_eq!(warm.value, JitValue::U64(42));
+        assert_eq!((warm.cache_hits, warm.recompiled_fns), (2, 0));
+
+        let edited = SOURCE.replace("41", "73");
+        let changed = daemon.run_source(&edited).unwrap();
+        assert!(old.upgrade().is_none());
+        assert_eq!(changed.value, JitValue::U64(74));
+        assert_eq!((changed.cache_hits, changed.recompiled_fns), (1, 1));
+        let current = mapping(&daemon);
+        assert_eq!(daemon.run_source(&edited).unwrap().value, changed.value);
+        assert!(current.ptr_eq(&mapping(&daemon)));
+    }
+
+    #[test]
+    fn public_compilers_release_the_linked_mapping() {
+        let mut daemon = AxiomDaemonEngine::new();
+        let other = parse_module(&SOURCE.replace("41", "73")).unwrap();
+        assert_eq!(daemon.run_source(SOURCE).unwrap().value, JitValue::U64(42));
+        let first = mapping(&daemon);
+        daemon
+            .jit
+            .compile_arm64_incremental(&other)
+            .unwrap()
+            .unwrap();
+        assert!(daemon.jit.linked.is_none());
+        assert!(first.upgrade().is_none());
+
+        assert_eq!(daemon.run_source(SOURCE).unwrap().value, JitValue::U64(42));
+        let second = mapping(&daemon);
+        daemon
+            .jit
+            .compile_x86_64_incremental(&other)
+            .unwrap()
+            .unwrap();
+        assert!(daemon.jit.linked.is_none());
+        assert!(second.upgrade().is_none());
+        assert_eq!(daemon.run_source(SOURCE).unwrap().value, JitValue::U64(42));
+    }
+
+    #[test]
+    fn runtime_fault_and_retry_use_the_same_mapping() {
+        let hal = VirtualHalGuard::enter(42);
+        let mut daemon = AxiomDaemonEngine::new();
+        let source = r#"module retry
+            fn main() -> u64 uses { Fs } {
+                let divisor: u64 = if Fs.write_text("probe", "ok") { 2 } else { 0 };
+                84 / divisor
+            }"#;
+        assert_eq!(daemon.run_source(source).unwrap().value, JitValue::U64(42));
+        let original = mapping(&daemon);
+        hal.inject_fs_write_fault(true);
+        let err = daemon.run_source(source).unwrap_err();
+        assert!(err.contains("division by zero"), "{err}");
+        assert!(original.ptr_eq(&mapping(&daemon)));
+
+        hal.inject_fs_write_fault(false);
+        assert_eq!(daemon.run_source(source).unwrap().value, JitValue::U64(42));
+        assert!(original.ptr_eq(&mapping(&daemon)));
     }
 }
