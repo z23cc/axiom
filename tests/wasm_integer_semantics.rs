@@ -44,11 +44,13 @@ fn scalar_arithmetic_matches_bigint_and_traps_on_checked_overflow() {
             ));
         }
     }
+    src.push_str("fn i_neg(a: i64) -> i64 { -a }\n");
     let wasm = emit_wasm_module(&parse_module(&src).unwrap(), &Default::default()).unwrap();
-    assert_eq!(wasm.ssa_compiled_fns, 16);
+    assert_eq!(wasm.ssa_compiled_fns, 17);
     run_in_v8(
         &wasm.bytes,
         r#"
+        assert.equal(f.i_neg(min), min);
         const ops = {add: (a,b) => a+b, sub: (a,b) => a-b, mul: (a,b) => a*b};
         for (const [kind, lo, hi] of [['i',min,max], ['u',0n,umax]]) {
             const values = [lo, lo+1n, -3n, -2n, -1n, 0n, 1n, 2n, 3n, 3037000499n,

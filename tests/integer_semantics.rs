@@ -52,6 +52,7 @@ fn implicit_i64_literals_must_fit_the_signed_range() {
     for (literal, rejected) in [
         ("9223372036854775807", false),
         ("-9223372036854775808", false),
+        ("-9223372036854775809", true),
         ("9223372036854775808", true),
         ("18446744073709551615", true),
     ] {
