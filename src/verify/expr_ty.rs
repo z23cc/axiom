@@ -1129,13 +1129,13 @@ impl<'e> Typer<'_, 'e> {
             Expr::TableIndex { table, .. } => TypeExpr::Named(table.clone()),
             Expr::StructLit { name, fields, .. } => {
                 if matches!(name.as_str(), "Tuple2" | "Tuple3" | "Tuple4") && !fields.is_empty() {
-                    let elems: Vec<String> = fields
-                        .iter()
-                        .map(|(_, fe)| match self.expr(fe) {
-                            Some(ty) => types.widened(ty).display(),
-                            None => TypeExpr::U64.display(),
-                        })
-                        .collect();
+                    let mut elems = vec![TypeExpr::U64.display(); fields.len()];
+                    for (field, fe) in fields {
+                        let slot = elems.get_mut(tuple_index(field)?)?;
+                        if let Some(ty) = self.expr(fe) {
+                            *slot = types.widened(ty).display();
+                        }
+                    }
                     TypeExpr::Named(format!("{}<{}>", name, elems.join(",")))
                 } else {
                     TypeExpr::Named(name.clone())

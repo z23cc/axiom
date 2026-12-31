@@ -66,12 +66,15 @@ fn made_up_prefix(name: &[u8]) -> Option<&'static str> {
         "__ei_",
         "__ev_",
     ];
-    PREFIXES.into_iter().find(|prefix| {
-        name.strip_prefix(prefix.as_bytes()).is_some_and(|rest| {
-            rest.first().is_some_and(u8::is_ascii_digit)
-                && rest.iter().all(|b| b.is_ascii_digit() || *b == b'_')
+    PREFIXES
+        .into_iter()
+        .chain(crate::ast::TUPLE_BINDINGS.map(|(_, prefix)| prefix))
+        .find(|prefix| {
+            name.strip_prefix(prefix.as_bytes()).is_some_and(|rest| {
+                rest.first().is_some_and(u8::is_ascii_digit)
+                    && rest.iter().all(|b| b.is_ascii_digit() || *b == b'_')
+            })
         })
-    })
 }
 
 /// The highest number in the texts of the user that `made_up_prefix` takes for names of the parser.

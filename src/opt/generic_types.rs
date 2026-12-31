@@ -304,13 +304,17 @@ fn resolve_tuple_literals(m: &mut Module) {
                     if matches!(name.as_str(), "Tuple2" | "Tuple3" | "Tuple4") =>
                 {
                     let exp_args = self.expected_tuple_args(expected, fields.len());
-                    let mut concrete = Vec::with_capacity(fields.len());
-                    for (i, (_, fe)) in fields.iter_mut().enumerate() {
+                    // Preserve initializer evaluation order while assigning types by field.
+                    let mut concrete = vec![TypeExpr::U64.display(); fields.len()];
+                    for (pos, (field, fe)) in fields.iter_mut().enumerate() {
+                        let i = tuple_index(field)
+                            .filter(|&i| i < concrete.len())
+                            .unwrap_or(pos);
                         let exp_i = exp_args.as_ref().and_then(|v| v.get(i));
                         self.resolve_expr(fe, env, exp_i);
                         let inferred = || Some(self.declared.widened(self.infer_ty(fe, env)?));
                         let chosen = exp_i.cloned().or_else(inferred);
-                        concrete.push(chosen.unwrap_or(TypeExpr::U64).display());
+                        concrete[i] = chosen.unwrap_or(TypeExpr::U64).display();
                     }
                     *name = format!("{}<{}>", name, concrete.join(","));
                 }

@@ -257,8 +257,12 @@ impl Parser {
                     ..
                 } = value
                 {
-                    if matches!(name.as_str(), "Tuple2" | "Tuple3" | "Tuple4")
+                    if name == &format!("Tuple{}", bindings.len())
                         && fields.len() == bindings.len()
+                        && fields
+                            .iter()
+                            .enumerate()
+                            .all(|(i, (key, _))| tuple_index(key) == Some(i))
                     {
                         let mut out = Vec::with_capacity(bindings.len() * 2);
                         let mut tmps = Vec::with_capacity(bindings.len());
@@ -290,7 +294,8 @@ impl Parser {
                 }
             }
 
-            let tmp = format!("__tup_{}", self.made_up());
+            let prefix = TUPLE_BINDINGS[bindings.len() - 2].1;
+            let tmp = format!("{prefix}{}", self.made_up());
             let mut out = Vec::with_capacity(1 + bindings.len());
             out.push(Stmt::Let {
                 mutable: false,

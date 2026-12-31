@@ -757,6 +757,15 @@ pub enum LValue {
     },
 }
 
+// Lowering drops wildcard projections. Keep the full pattern arity on the
+// temporary using a prefix that cannot occur in a source identifier.
+pub(crate) const TUPLE_BINDINGS: [(usize, &str); 3] =
+    [(2, "$tuple2_"), (3, "$tuple3_"), (4, "$tuple4_")];
+
+pub(crate) fn tuple_index(field: &str) -> Option<usize> {
+    ["_0", "_1", "_2", "_3"].iter().position(|&s| s == field)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Stmt {
     Let {

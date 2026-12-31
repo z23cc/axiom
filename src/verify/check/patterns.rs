@@ -155,7 +155,7 @@ impl Checker<'_> {
     }
 
     /// The types of the parts of a tuple.
-    fn tuple_types(&self, ty: &TypeExpr) -> Option<Vec<TypeExpr>> {
+    pub(super) fn tuple_types(&self, ty: &TypeExpr) -> Option<Vec<TypeExpr>> {
         let TypeExpr::Named(name) = self.resolve_alias(ty) else {
             return None;
         };
