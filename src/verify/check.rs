@@ -1174,12 +1174,17 @@ impl Checker<'_> {
             let captured = captured.filter(|source| borrows(&source.ty));
             sources.extend(captured.map(|source| source.binding_id));
         }
-        if !var.owned && self.borrows_resource(&var.ty) {
+        let closure = closure_sig(&var.ty).is_some();
+        // Only direct captures carry a loan. Capturing the container itself
+        // lets the closure read a fresh element when it runs.
+        if (!var.owned && self.borrows_resource(&var.ty))
+            || (closure && sources.iter().any(|id| self.element_borrows.contains(id)))
+        {
             self.element_borrows.insert(var.binding_id);
         }
         let mut others = self.moves.aliases(sources);
         // Nothing moves a closure, so two of them do not have to know each other.
-        if closure_sig(&var.ty).is_some() {
+        if closure {
             others.retain(|other| !self.closure_code.contains_key(other));
         }
         self.moves.set_value(var.binding_id, others);
@@ -1232,6 +1237,9 @@ impl Checker<'_> {
 
     /// Refuses to run a closure when a value that it borrows is gone. `closure` is its binding id.
     pub(super) fn refuse_moved_closure(&mut self, closure: usize, f: &FnDef, span: Span) {
+        if self.refuse_expired_element("closure", closure, f, span) {
+            return;
+        }
         if let Some(Move { line, .. }) = self.moves.moved.get(&closure) {
             self.error(
                 "AFFINE_USE_AFTER_MOVE",
