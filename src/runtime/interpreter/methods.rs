@@ -587,6 +587,9 @@ impl<'a> Interpreter<'a> {
             ("Mem", "live_allocs") => Ok(Value::U64(self.world.counters().live_allocs)),
             ("Mem", "freed_allocs") => Ok(Value::U64(self.world.counters().freed_allocs)),
             _ => {
+                if let (Some(container), "__last") = (&place, method) {
+                    return Ok(Value::Bool(self.world.release_unless_last(container)));
+                }
                 if let Some(Value::VecHandle(id)) = place {
                     return self.call_vec(id, method, &eval_args);
                 }

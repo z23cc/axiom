@@ -3,7 +3,7 @@
 //! the share of that one. A value of a type that the program declares has one owner.
 
 use super::*;
-use crate::opt::operands::{is_place, operands};
+use crate::opt::operands::{is_place, operands, Role};
 use crate::opt::shorthand::{each_part, each_stmt_part, Part};
 
 /// The variables of a function whose value does not stay with one name.
@@ -11,8 +11,10 @@ use crate::opt::shorthand::{each_part, each_stmt_part, Part};
 pub(in crate::opt) struct Handles {
     /// They can get another value: from an assignment, or from a function that has them as `mut`.
     pub(super) replaced: BTreeSet<String>,
-    /// The same, or a field of them can.
+    /// The same, or a field or an element of them can.
     pub(super) changed: BTreeSet<String>,
+    /// The types of all variables that can own something. No two of them have the same name.
+    pub(super) types: BTreeMap<String, TypeExpr>,
 }
 
 impl Handles {
@@ -24,13 +26,21 @@ impl Handles {
 
     fn block(&mut self, blk: &mut Block) {
         for stmt in &mut blk.stmts {
-            if let Stmt::Assign {
-                target: LValue::Var(name, _),
-                ..
-            } = stmt
-            {
-                self.replaced.insert(name.clone());
-                self.changed.insert(name.clone());
+            match stmt {
+                Stmt::Assign {
+                    target: LValue::Var(name, _),
+                    ..
+                } => {
+                    self.replaced.insert(name.clone());
+                    self.changed.insert(name.clone());
+                }
+                Stmt::Assign {
+                    target: LValue::Index { base, .. },
+                    ..
+                } => {
+                    self.changed.insert(base.clone());
+                }
+                _ => {}
             }
             each_stmt_part(stmt, &mut |part| self.part(part));
         }
@@ -44,6 +54,19 @@ impl Handles {
             Part::Expr(e) => e,
             Part::Block(blk) => return self.block(blk),
         };
+        // These drop a value of a map.
+        let drops = |method: &str| matches!(method, "set" | "remove" | "clear");
+        match e {
+            Expr::MethodCall {
+                receiver, method, ..
+            } if drops(method) => {
+                self.changed.insert(receiver.clone());
+            }
+            Expr::MethodCallExpr {
+                receiver, method, ..
+            } if drops(method) => self.changed.extend(projection_root(receiver).cloned()),
+            _ => {}
+        }
         match e {
             Expr::Call { args, .. }
             | Expr::MethodCall { args, .. }
@@ -68,9 +91,46 @@ impl InterprocInfo {
 
     /// Whether the variable of `let name: ty = value` has a share of its own in a container that
     /// somebody else has, too.
-    pub(super) fn takes_share(&self, name: &str, ty: Option<&TypeExpr>, value: &Expr) -> bool {
-        let is_shared = is_place(peel_transparent(value)) || self.handles.replaced.contains(name);
-        is_shared && !is_soa_read_binding(name) && ty.is_some_and(|ty| self.counts_owners(ty))
+    pub(super) fn takes_share(
+        &self,
+        name: &str,
+        ty: Option<&TypeExpr>,
+        value: &Expr,
+        types: &BTreeMap<String, TypeExpr>,
+    ) -> bool {
+        let is_shared = || {
+            is_place(peel_transparent(value))
+                || self.handles.replaced.contains(name)
+                || self.reads_map(value, types)
+        };
+        !is_soa_read_binding(name) && ty.is_some_and(|ty| self.counts_owners(ty)) && is_shared()
+    }
+
+    /// Whether `e` can be a value that a map has, or a part of it. The map can drop its value while
+    /// somebody still uses `e`.
+    pub(super) fn reads_map(&self, e: &Expr, types: &BTreeMap<String, TypeExpr>) -> bool {
+        let is_map = |ty: Option<&TypeExpr>| {
+            let kind = ty.and_then(|ty| self.kind_from_type(ty));
+            matches!(kind, Some(OwnedKind::Map | OwnedKind::StrMap))
+        };
+        let tail = |blk: &Block| (blk.tail.as_deref()).is_some_and(|e| self.reads_map(e, types));
+        match peel_transparent(e) {
+            Expr::MethodCall {
+                receiver, method, ..
+            } => reads_element(method) && is_map(types.get(receiver)),
+            Expr::MethodCallExpr {
+                receiver, method, ..
+            } => {
+                let ty = || infer_expr_type(receiver, None, types, &BTreeSet::new(), self);
+                reads_element(method) && is_map(ty().as_ref())
+            }
+            Expr::FieldAccess { expr, .. } => self.reads_map(expr, types),
+            Expr::IfExpr {
+                then_blk, else_blk, ..
+            } => tail(then_blk) || tail(else_blk),
+            Expr::Match { arms, .. } => arms.iter().any(|arm| self.reads_map(&arm.body, types)),
+            _ => false,
+        }
     }
 }
 
@@ -103,7 +163,7 @@ impl Scope<'_, '_> {
     }
 
     /// Gives each container in `of` one more owner, because a call that gets the variable of `of` as
-    /// `mut` can replace it there. Returns these owners. An enum keeps its containers.
+    /// `mut` can replace it there. Returns these owners.
     pub(super) fn own_parts(
         &mut self,
         of: Expr,
@@ -128,6 +188,24 @@ impl Scope<'_, '_> {
         let (TypeExpr::Named(owner) | TypeExpr::Typestate(owner, _)) = ip.resolve_ty(ty) else {
             return Vec::new();
         };
+        if let Some(kind) = ip.parts_kind(owner) {
+            let name = self.new_name("__ax_part_");
+            self.vars.kinds.insert(name.clone(), kind);
+            then.push(Stmt::Let {
+                mutable: false,
+                name: name.clone(),
+                ty: Some(ty.clone()),
+                value: of,
+                span,
+            });
+            let expr = Expr::Call {
+                callee: elements::parts_fn("keep", owner),
+                args: vec![CallArg::read(Expr::Var(name.clone(), span))],
+                span,
+            };
+            then.push(Stmt::ExprStmt { expr, span });
+            return vec![(name, span)];
+        }
         let mut owners = Vec::new();
         for field in ip.struct_owned_fields.get(owner).into_iter().flatten() {
             if let Some(ty) = ip.declared_types.field(owner, field) {
@@ -189,15 +267,30 @@ impl Scope<'_, '_> {
         after
     }
 
-    /// Which operands of `e` read a container that a later one replaces.
+    /// Which operands of `e` read a container that a later one, or the function that `e` calls,
+    /// replaces.
     pub(super) fn replaced_operands(&self, e: &mut Expr) -> Vec<bool> {
         let mut after = self.changed_after(e);
-        if after.iter().all(BTreeSet::is_empty) {
+        let mut called = BTreeSet::new();
+        if let Expr::Call { args, .. }
+        | Expr::MethodCall { args, .. }
+        | Expr::MethodCallExpr { args, .. } = e
+        {
+            let changed = args.iter().filter(|arg| arg.mode == ParamMode::Mut);
+            called.extend(changed.filter_map(|arg| projection_root(&arg.expr).cloned()));
+        }
+        if called.is_empty() && after.iter().all(BTreeSet::is_empty) {
             return Vec::new();
         }
         let operands = operands(e).into_iter();
         operands
-            .map(|(operand, _)| self.reads_any(operand, &after.pop().unwrap_or_default()))
+            .map(|(operand, role)| {
+                let mut names = after.pop().unwrap_or_default();
+                if role == Role::Value {
+                    names.extend(called.iter().cloned());
+                }
+                self.reads_any(operand, &names)
+            })
             .collect()
     }
 

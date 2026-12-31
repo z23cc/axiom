@@ -230,7 +230,9 @@ fn main() -> u64 {
 
 `let w = v` moves nothing. It gives the same vector a second name.
 
-The interpreter, the JIT and the native builds run vectors of enums, structs and containers. WebAssembly refuses them, and only the interpreter runs a vector whose elements have a `drop`. A container does not free its elements yet.
+The interpreter, the JIT and the native builds run vectors of enums, structs and containers. WebAssembly refuses them, and only the interpreter runs a vector whose elements have a `drop`.
+
+A map drops a value once: when another value takes its key, when `remove` or `clear` takes it out, or when the map ends, where the values go in the order in which their keys came in. A channel that ends drops what nobody received. A variable that got a value from a map can use it after that, because it has a share of the memory. A vector does not free its elements yet.
 
 ### Native code
 

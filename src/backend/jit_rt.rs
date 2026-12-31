@@ -254,10 +254,13 @@ extern "C" {
     pub fn axiom_vec_f32_retain(v: *mut c_void);
     pub fn axiom_map_drop(m: *mut c_void);
     pub fn axiom_map_retain(m: *mut c_void);
+    pub fn axiom_map_last(m: *mut c_void) -> u64;
     pub fn axiom_smap_drop(m: *mut c_void);
     pub fn axiom_smap_retain(m: *mut c_void);
+    pub fn axiom_smap_last(m: *mut c_void) -> u64;
     pub fn axiom_strbuf_retain(sb: *mut c_void);
     pub fn axiom_chan_drop(c: *mut c_void);
+    pub fn axiom_chan_last(c: *mut c_void) -> u64;
     pub fn axiom_tensor_drop(t: *mut c_void);
     pub fn axiom_tensor_retain(t: *mut c_void);
     pub fn axiom_kv_drop(kv: *mut c_void);
@@ -658,6 +661,9 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_smap_drop" => (axiom_smap_drop as *const () as usize as u64, false),
         "axiom_smap_retain" => (axiom_smap_retain as *const () as usize as u64, false),
         "axiom_strbuf_retain" => (axiom_strbuf_retain as *const () as usize as u64, false),
+        "axiom_map_last" => (axiom_map_last as *const () as usize as u64, false),
+        "axiom_smap_last" => (axiom_smap_last as *const () as usize as u64, false),
+        "axiom_chan_last" => (axiom_chan_last as *const () as usize as u64, false),
         "axiom_chan_drop" => (axiom_chan_drop as *const () as usize as u64, false),
         "axiom_tensor_drop" => (axiom_tensor_drop as *const () as usize as u64, false),
         "axiom_tensor_retain" => (axiom_tensor_retain as *const () as usize as u64, false),

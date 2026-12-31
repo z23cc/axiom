@@ -79,9 +79,16 @@ pub(super) fn reserve(count: u64, size: u64, refused: &str) -> Result<(), Runtim
 }
 
 #[derive(Debug)]
+struct Owned {
+    owners: usize,
+    /// Whether the runtime counts it as live. It does not do so for what an arena frees.
+    live: bool,
+}
+
+#[derive(Debug)]
 pub(super) struct Owners {
-    /// The number of owners of each container. The runtime counts the containers in here as live.
-    count: BTreeMap<Container, usize>,
+    /// The owners of each container.
+    count: BTreeMap<Container, Owned>,
     /// The number of owners of each tensor. The runtime counts and frees them itself.
     tensors: BTreeMap<usize, usize>,
     /// Whether a new container gets an owner.
@@ -111,7 +118,7 @@ impl Clone for Owners {
 impl Drop for Owners {
     /// A program that ends with a fault, or returns a container, does not free all of them.
     fn drop(&mut self) {
-        for _ in self.count.keys() {
+        for _ in self.count.values().filter(|owned| owned.live) {
             unsafe { ax_mem_track_free() };
         }
         for (&tensor, &owners) in &self.tensors {
@@ -264,11 +271,13 @@ impl VirtualWorld {
 
     /// Counts the new container `v`, which has one owner. An arena frees its vectors and maps itself.
     fn own(&mut self, v: Value) -> Value {
-        let in_arena = !matches!(v, Value::ChanHandle(_)) && tasks::in_arena();
-        let counts = self.owners.counting && !in_arena;
-        if let Some(container) = v.container().filter(|_| counts) {
-            self.owners.count.insert(container, 1);
-            unsafe { ax_mem_track_alloc() };
+        let live = matches!(v, Value::ChanHandle(_)) || !tasks::in_arena();
+        if let Some(container) = v.container().filter(|_| self.owners.counting) {
+            let owned = Owned { owners: 1, live };
+            self.owners.count.insert(container, owned);
+            if live {
+                unsafe { ax_mem_track_alloc() };
+            }
         }
         v
     }
@@ -281,9 +290,19 @@ impl VirtualWorld {
                 unsafe { axiom_tensor_retain(*p as *mut c_void) };
             }
         }
-        if let Some(owners) = v.container().and_then(|c| self.owners.count.get_mut(&c)) {
-            *owners += 1;
+        if let Some(owned) = v.container().and_then(|c| self.owners.count.get_mut(&c)) {
+            owned.owners += 1;
         }
+    }
+
+    /// Whether `v` has one owner. If it has more, one of them drops it.
+    pub(super) fn release_unless_last(&mut self, v: &Value) -> bool {
+        let owned = v.container().and_then(|c| self.owners.count.get(&c));
+        let last = owned.is_some_and(|owned| owned.owners == 1);
+        if !last {
+            self.release(v);
+        }
+        last
     }
 
     /// An owner of `v` drops it.
@@ -300,11 +319,13 @@ impl VirtualWorld {
         let Some(container) = v.container() else {
             return;
         };
-        if let Some(owners) = self.owners.count.get_mut(&container) {
-            *owners -= 1;
-            if *owners == 0 {
+        if let Some(owned) = self.owners.count.get_mut(&container) {
+            owned.owners -= 1;
+            if owned.owners == 0 {
+                if owned.live {
+                    unsafe { ax_mem_track_free() };
+                }
                 self.owners.count.remove(&container);
-                unsafe { ax_mem_track_free() };
             }
         }
     }

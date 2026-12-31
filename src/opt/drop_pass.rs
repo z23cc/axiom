@@ -4,6 +4,7 @@
 
 mod collect;
 mod desugar;
+mod elements;
 mod emit;
 mod hoist;
 mod provenance;
@@ -21,6 +22,8 @@ use shares::*;
 use views::*;
 
 use crate::ast::*;
+use crate::opt::generic_fns::Env;
+use crate::opt::scoped::ScopedWalk;
 use crate::verify::check::parse_channel_elem_ty;
 use crate::verify::expr_ty::DeclaredTypes;
 use std::collections::{BTreeMap, BTreeSet};
@@ -102,7 +105,8 @@ pub(super) fn resolve_alias_map<'a>(
 pub(super) struct InterprocInfo {
     /// Struct names that need drop (either explicit `impl Drop` or nested owned fields).
     pub(super) custom: Vec<String>,
-    /// Target drop function name for each entry in `custom` (`S__drop` or `__ax_drop_glue_S`).
+    /// Target drop function name for each entry in `custom` (`S__drop` or `__ax_drop_glue_S`), and
+    /// then the one that frees the containers in it.
     pub(super) drop_fn_names: Vec<String>,
     /// Struct name -> field names that take ownership of an owned value in `StructLit`.
     pub(super) struct_owned_fields: BTreeMap<String, BTreeSet<String>>,
@@ -132,6 +136,13 @@ impl InterprocInfo {
             .iter()
             .position(|n| n == name)
             .map(OwnedKind::Custom)
+    }
+
+    /// The kind of a variable that owns a share of each container in a value of the enum `name`.
+    fn parts_kind(&self, name: &str) -> Option<OwnedKind> {
+        let nth = self.custom.iter().position(|custom| custom == name)?;
+        let is_enum = (self.enum_owned_fields.keys()).any(|(owner, _)| owner == name);
+        is_enum.then_some(OwnedKind::Custom(self.custom.len() + nth))
     }
 
     pub(super) fn kind_from_type(&self, ty: &TypeExpr) -> Option<OwnedKind> {
@@ -704,6 +715,7 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
     }
 
     let declared_types = DeclaredTypes::of(m);
+    drop_fn_names.extend(custom.iter().map(|name| elements::parts_fn("free", name)));
     let mut ip = InterprocInfo {
         custom,
         drop_fn_names,
@@ -736,6 +748,7 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
         }
     }
     m.items.extend(synthesized_glues);
+    elements::drop_elements(m, &ip);
     (counts.inserted, counts.moves_tracked)
 }
 
@@ -746,13 +759,44 @@ fn insert_drops_in_fn(ip: &mut InterprocInfo, counts: &mut Counts, f: &mut FnDef
     insert_drops(ip, counts, &mut f.body, &f.params);
 }
 
+/// The types of the variables of a function that can own something.
+struct OwnerTypes<'a> {
+    ip: &'a InterprocInfo,
+    found: BTreeMap<String, TypeExpr>,
+}
+
+impl ScopedWalk for OwnerTypes<'_> {
+    fn types(&self) -> &DeclaredTypes {
+        &self.ip.declared_types
+    }
+
+    fn bind(&mut self, env: &mut Env, name: &str, ty: Option<TypeExpr>) {
+        if let Some(ty) = &ty {
+            if self.ip.kind_from_type(ty).is_some() {
+                self.found.insert(name.to_string(), ty.clone());
+            }
+        }
+        env.insert(name.to_string(), ty);
+    }
+}
+
 fn insert_drops(ip: &mut InterprocInfo, counts: &mut Counts, body: &mut Block, params: &[Param]) {
     let mut used: BTreeSet<String> = params.iter().map(|p| p.name.clone()).collect();
     alpha_rename_block(body, &mut used, &BTreeMap::new(), ip, &mut counts.names);
     ip.handles = Handles::of(body);
 
-    let pass = &mut Pass { ip, counts };
+    let scope = (params.iter())
+        .map(|p| (p.name.clone(), Some(p.ty.clone())))
+        .collect();
+    let mut owners = OwnerTypes {
+        ip,
+        found: BTreeMap::new(),
+    };
+    owners.block(body, &scope);
+    ip.handles.types = owners.found;
+
     let mut vars = Vars::default();
+    let pass = &mut Pass { ip, counts };
     let mut owned = Vec::new();
     for p in params {
         vars.types.insert(p.name.clone(), p.ty.clone());

@@ -770,7 +770,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         eval_args: &[ValueId],
         span: Span,
     ) -> Result<ValueId, String> {
-        if let "__drop" | "__retain" = method {
+        if let "__drop" | "__retain" | "__last" = method {
             let kind = match recv_ty {
                 TypeExpr::Named(n) if n.starts_with("Channel<") => "chan",
                 TypeExpr::Named(n) if n.starts_with("Map<str,") => "smap",
@@ -790,6 +790,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 _ => return Ok(self.emit_unit(span)),
             };
             let callee = format!("axiom_{kind}{}", &method[1..]);
+            if method == "__last" {
+                return Ok(self.emit_rt_bool_i64(&callee, &[h], span));
+            }
             return Ok(self.emit_rt(&callee, &[h], TypeExpr::Unit, span));
         }
 

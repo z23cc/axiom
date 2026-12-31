@@ -119,6 +119,12 @@ static inline int ax_share_end(uint32_t* shares) {
 static inline void ax_share_add(uint32_t* shares) {
     __atomic_fetch_add(shares, 1, __ATOMIC_RELAXED);
 }
+// The same, but the last owner stays: it drops what is in the object, and then the object.
+static inline int ax_share_last(uint32_t* shares) {
+    if (!ax_share_end(shares)) return 0;
+    __atomic_store_n(shares, 0, __ATOMIC_RELAXED);
+    return 1;
+}
 // Stops the program. The numbers are those of `Fault` in src/backend/integer.rs and of ax_table.c.
 _Noreturn void axiom_fault(int fault);
 

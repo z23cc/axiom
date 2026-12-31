@@ -803,18 +803,45 @@ pub(super) fn emit_retain() -> Vec<u8> {
     a.finish(&[VAL_I32])
 }
 
-/// Returns from the helper if the container in local `container` has another owner, which keeps it.
-pub(super) fn end_share(a: &mut WasmAsm, container: u32) {
+/// Pushes whether the container in local `container` has more than one owner.
+fn push_shared(a: &mut WasmAsm, container: u32) {
     a.local_get(container);
     a.i32_const(HEADER);
     a.i32_sub();
     a.i32_load(STATE);
     a.i32_const(LIVE_ZERO + LIVE_KINDS);
     a.i32_gt_u();
+}
+
+/// Returns from the helper if the container in local `container` has another owner, which keeps it.
+pub(super) fn end_share(a: &mut WasmAsm, container: u32) {
+    push_shared(a, container);
     a.if_void();
     change_state(a, container, -SHARE);
     a.ret();
     a.end();
+}
+
+/// `(container: i64) -> (last: i64)`: one owner less, unless it is the last one.
+pub(super) fn emit_last() -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // locals: 1=container
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(1);
+    a.i32_eqz();
+    a.if_void();
+    a.i64_const(0);
+    a.ret();
+    a.end();
+    push_shared(&mut a, 1);
+    a.if_void();
+    change_state(&mut a, 1, -SHARE);
+    a.i64_const(0);
+    a.ret();
+    a.end();
+    a.i64_const(1);
+    a.finish(&[VAL_I32])
 }
 
 /// `(container: i64) -> ()` for a `Vec` or a `StrBuf`: `[data: i32, ..]`, where the block of the data

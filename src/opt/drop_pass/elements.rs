@@ -1,0 +1,393 @@
+//! A map and a channel own what is in them. The runtime knows only words, so each type of them whose
+//! values need a drop gets its functions here: they drop a value when its map or channel ends, and
+//! when `set`, `remove` or `clear` takes it out of a map.
+//!
+//! A value that was read from a map can outlive it there, so whoever has it owns a share of each
+//! container in it. A struct or an enum gets the functions `keep` and `free` for that. They do not
+//! run the `drop` of a type: only the map does.
+
+use super::*;
+use crate::opt::generic_fns::{lookup, Env};
+use crate::opt::scoped::ScopedWalk;
+use crate::verify::check::{parse_channel_elem_ty, parse_map_kv_tys};
+
+/// `DROP` stands for the drop of a value of the element type, and `Of` for the type of a parameter.
+/// `__last` ends a share, unless it is the last one. So it is true for one owner only, also when the
+/// owners are in different tasks.
+const MAP: &str = "
+fn end(of: Of) {
+    if of.__last() {
+        let keys = of.keys();
+        for i in 0..keys.len() { let was = of.get(keys.get(i)); DROP(was); }
+        keys.__drop();
+        of.__drop();
+    }
+}
+fn clear(of: Of) {
+    let keys = of.keys();
+    for i in 0..keys.len() { let was = of.get(keys.get(i)); DROP(was); }
+    keys.__drop();
+    of.clear();
+}
+fn set(of: Of, key: Of, new: Of) {
+    if of.has(key) {
+        let was = of.get(key);
+        of.set(key, new);
+        DROP(was);
+    } else {
+        of.set(key, new);
+    }
+}
+fn remove(of: Of, key: Of) -> bool {
+    if of.has(key) {
+        let was = of.get(key);
+        of.remove(key);
+        DROP(was);
+        return true;
+    }
+    false
+}";
+
+const CHANNEL: &str = "
+fn end(of: Of) {
+    if of.__last() {
+        while of.len() > 0 { let was = of.recv(); DROP(was); }
+        of.__drop();
+    }
+}";
+
+/// Lets each map and channel in `m` drop its values. `ip` is from before the drops were inserted.
+pub(super) fn drop_elements(m: &mut Module, ip: &InterprocInfo) {
+    let mut pass = Elements {
+        ip,
+        fns: BTreeMap::new(),
+    };
+    for item in &mut m.items {
+        match item {
+            Item::Fn(f) if f.type_params.is_empty() => pass.function(f),
+            Item::Test(t) => pass.block(&mut t.body, &Env::new()),
+            Item::Impl(im) if im.type_params.is_empty() => {
+                im.methods.iter_mut().for_each(|f| pass.function(f));
+            }
+            _ => {}
+        }
+    }
+    let effects: BTreeSet<_> = (m.items.iter())
+        .filter_map(|item| match item {
+            Item::Impl(im) if im.trait_name == "Drop" => Some(&im.methods),
+            _ => None,
+        })
+        .flatten()
+        .flat_map(|f| f.uses.iter().cloned())
+        .collect();
+    for mut f in pass.fns.into_values() {
+        f.uses = effects.iter().cloned().collect();
+        m.items.push(Item::Fn(f));
+    }
+}
+
+/// The name of the function that keeps or frees the containers in a value of the type `name`. No
+/// type has a name that begins with a digit.
+pub(super) fn parts_fn(action: &str, name: &str) -> String {
+    format!("{PARTS}{action}_{name}")
+}
+
+/// Other passes know the drop of a value by the start of this prefix.
+const PARTS: &str = "__ax_drop_glue_0";
+
+struct Elements<'a> {
+    ip: &'a InterprocInfo,
+    /// The function for each type and action.
+    fns: BTreeMap<(String, String), FnDef>,
+}
+
+impl Elements<'_> {
+    /// The function that does what `method` of a value of type `of` does, and drops what it takes
+    /// out. `None` if nothing in such a value needs a drop.
+    fn function_for(&mut self, of: &TypeExpr, method: &str) -> Option<String> {
+        let of = self.ip.resolve_ty(of);
+        let TypeExpr::Named(name) = of else {
+            return None;
+        };
+        let (key, elem, source) = match parse_map_kv_tys(name) {
+            Some((key, elem)) => (key, elem, MAP),
+            None => (TypeExpr::Unit, parse_channel_elem_ty(name)?, CHANNEL),
+        };
+        let kind = self.ip.kind_from_type(&elem)?;
+        let action = match method {
+            "__drop" => "end",
+            "set" | "remove" | "clear" if source == MAP => method,
+            _ => return None,
+        };
+        let at = (name.clone(), action.to_string());
+        if !self.fns.contains_key(&at) {
+            let mut f = template(source, action);
+            for param in &mut f.params {
+                param.ty = match param.name.as_str() {
+                    "of" => of.clone(),
+                    "key" => key.clone(),
+                    _ => elem.clone(),
+                };
+            }
+            // The map that a value of the map has in itself drops its values, too.
+            let dropped = match kind {
+                OwnedKind::Custom(nth) => self.ip.drop_fn_names[nth].clone(),
+                _ => self.function_for(&elem, "__drop").unwrap_or_default(),
+            };
+            set_drops(&mut f.body, &elem, &dropped);
+            f.name = format!("__ax_drop_glue_{}_{action}", self.fns.len() + 1);
+            self.fns.insert(at.clone(), f);
+        }
+        Some(self.fns[&at].name.clone())
+    }
+
+    /// The function that does `action` with each container in a struct or an enum.
+    fn parts_of(&mut self, name: &str, action: &str) -> String {
+        let ip = self.ip;
+        let fn_name = parts_fn(action, name);
+        let at = (name.to_string(), action.to_string());
+        if self.fns.contains_key(&at) {
+            return fn_name;
+        }
+        let mut f = template("fn parts(one: Of) {}", "parts");
+        f.name = fn_name.clone();
+        f.params[0].ty = TypeExpr::Named(name.into());
+        // A type can have itself in a part.
+        self.fns.insert(at.clone(), f.clone());
+        let span = f.span;
+        if let Some(fields) = ip.struct_owned_fields.get(name) {
+            f.body.stmts = self.each_part(name, None, fields, action, span);
+        } else {
+            let mut arms = Vec::new();
+            for ((owner, variant), fields) in &ip.enum_owned_fields {
+                if owner != name {
+                    continue;
+                }
+                let stmts = self.each_part(name, Some(variant), fields, action, span);
+                arms.push(MatchArm {
+                    pattern: Pattern::Variant {
+                        typestate: name.into(),
+                        variant: variant.clone(),
+                        bind: Some("one".into()),
+                    },
+                    guard: None,
+                    body: Expr::IfExpr {
+                        cond: Box::new(Expr::BoolLit(true, span)),
+                        then_blk: unit_block(stmts, span),
+                        else_blk: unit_block(Vec::new(), span),
+                        span,
+                    },
+                    span,
+                });
+            }
+            arms.push(MatchArm {
+                pattern: Pattern::Wildcard,
+                guard: None,
+                body: Expr::UnitLit(span),
+                span,
+            });
+            let scrutinee = Box::new(Expr::Var("one".into(), span));
+            let expr = Expr::Match {
+                scrutinee,
+                arms,
+                span,
+            };
+            f.body.stmts.push(Stmt::ExprStmt { expr, span });
+        }
+        self.function(&mut f);
+        self.fns.insert(at, f);
+        fn_name
+    }
+
+    fn each_part(
+        &mut self,
+        owner: &str,
+        variant: Option<&str>,
+        fields: &BTreeSet<String>,
+        action: &str,
+        span: Span,
+    ) -> Vec<Stmt> {
+        let ip = self.ip;
+        let mut stmts = Vec::new();
+        for field in fields {
+            let ty = match variant {
+                Some(variant) => ip.declared_types.variant_field(owner, variant, field),
+                None => ip.declared_types.field(owner, field),
+            };
+            let Some((ty, kind)) = ty.and_then(|ty| Some((ty, ip.kind_from_type(ty)?))) else {
+                continue;
+            };
+            let part = format!("its_{field}");
+            stmts.push(Stmt::Let {
+                mutable: false,
+                name: part.clone(),
+                ty: Some(ty.clone()),
+                value: Expr::FieldAccess {
+                    expr: Box::new(Expr::Var("one".into(), span)),
+                    field: field.clone(),
+                    span,
+                },
+                span,
+            });
+            let expr = match kind {
+                OwnedKind::Custom(_) => {
+                    let name = self.type_name(ty);
+                    Expr::Call {
+                        callee: self.parts_of(&name, action),
+                        args: vec![CallArg::read(Expr::Var(part, span))],
+                        span,
+                    }
+                }
+                _ => Expr::MethodCall {
+                    receiver: part,
+                    method: match action {
+                        "keep" => "__retain".into(),
+                        _ => "__drop".into(),
+                    },
+                    args: Vec::new(),
+                    span,
+                },
+            };
+            stmts.push(Stmt::ExprStmt { expr, span });
+        }
+        stmts
+    }
+
+    fn type_name(&self, ty: &TypeExpr) -> String {
+        match self.ip.resolve_ty(ty) {
+            TypeExpr::Named(name) | TypeExpr::Typestate(name, _) => name.clone(),
+            ty => ty.display(),
+        }
+    }
+
+    fn call(&mut self, of: &Expr, method: &str, args: &[CallArg], env: &Env) -> Option<Expr> {
+        let ty = self.types().expr_ty(of, &lookup(env))?;
+        let callee = self.function_for(&ty, method)?;
+        let span = of.span();
+        let of = CallArg {
+            mode: ParamMode::Read,
+            expr: of.clone(),
+            span,
+        };
+        let args = std::iter::once(of).chain(args.iter().cloned()).collect();
+        Some(Expr::Call { callee, args, span })
+    }
+}
+
+impl ScopedWalk for Elements<'_> {
+    fn types(&self) -> &DeclaredTypes {
+        &self.ip.declared_types
+    }
+
+    fn expr(&mut self, e: &mut Expr, env: &Env) {
+        self.walk_expr(e, env);
+        let call = match e {
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                span,
+            } if env.contains_key(receiver) => {
+                let of = Expr::Var(receiver.clone(), *span);
+                self.call(&of, method, args, env)
+            }
+            Expr::MethodCallExpr {
+                receiver,
+                method,
+                args,
+                ..
+            } => self.call(receiver, method, args, env),
+            Expr::Call { callee, .. } => {
+                let part = callee.strip_prefix(PARTS).and_then(|it| it.split_once('_'));
+                if let Some((action, name)) = part {
+                    self.parts_of(name, action);
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(call) = call {
+            *e = call;
+        }
+    }
+
+    fn stmt(&mut self, stmt: &mut Stmt, env: &mut Env) {
+        self.walk_stmt(stmt, env);
+        let Stmt::Assign {
+            target: LValue::Index { base, index, .. },
+            value,
+            span,
+            ..
+        } = stmt
+        else {
+            return;
+        };
+        let span = *span;
+        let arg = |expr: &Expr| CallArg {
+            mode: ParamMode::Read,
+            expr: expr.clone(),
+            span,
+        };
+        let of = Expr::Var(base.clone(), span);
+        let args = [arg(index), arg(value)];
+        if let Some(expr) = self.call(&of, "set", &args, env) {
+            *stmt = Stmt::ExprStmt { expr, span };
+        }
+    }
+}
+
+fn unit_block(stmts: Vec<Stmt>, span: Span) -> Block {
+    Block {
+        stmts,
+        tail: Some(Box::new(Expr::UnitLit(span))),
+        span,
+    }
+}
+
+fn template(source: &str, name: &str) -> FnDef {
+    let fns = crate::parser::parse_module(source).expect("the source is part of the compiler");
+    let mut fns = fns.items.into_iter().filter_map(|item| match item {
+        Item::Fn(f) if f.name == name => Some(f),
+        _ => None,
+    });
+    fns.next()
+        .expect("the source has a function for each action")
+}
+
+/// Fills in the drop of each `was`, which has the type `elem`. It is a container if no function
+/// drops it.
+fn set_drops(blk: &mut Block, elem: &TypeExpr, dropped: &str) {
+    for stmt in &mut blk.stmts {
+        match stmt {
+            Stmt::Let { name, ty, .. } if name == "was" => *ty = Some(elem.clone()),
+            Stmt::ExprStmt { expr, .. } => {
+                let span = expr.span();
+                match expr {
+                    Expr::Call { callee, .. } if callee == "DROP" && !dropped.is_empty() => {
+                        *callee = dropped.to_string();
+                    }
+                    Expr::Call { callee, .. } if callee == "DROP" => {
+                        *expr = Expr::MethodCall {
+                            receiver: "was".into(),
+                            method: "__drop".into(),
+                            args: Vec::new(),
+                            span,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            Stmt::If {
+                then_blk, else_blk, ..
+            } => {
+                for blk in std::iter::once(then_blk).chain(else_blk) {
+                    set_drops(blk, elem, dropped);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::ForRange { body, .. } => {
+                set_drops(body, elem, dropped);
+            }
+            _ => {}
+        }
+    }
+}

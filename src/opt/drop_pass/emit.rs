@@ -80,13 +80,16 @@ pub(super) fn process_block(
     let ip = pass.ip;
     let stmts = std::mem::take(&mut blk.stmts);
     blk.stmts = bind_loop_vecs(stmts, &ip.handles.replaced, &mut pass.counts.names);
+    // The block can declare the container that something in it moves into.
+    let mut types = ip.handles.types.clone();
+    types.extend(vars.types.clone());
     let mut cond_moved = BTreeSet::new();
     // A variable that gets a new value after a move has something to drop again.
-    collect_any_moved_in_block(blk, ip, &vars.types, &mut cond_moved);
+    collect_any_moved_in_block(blk, ip, &types, &mut cond_moved);
     cond_moved.retain(|name| ip.handles.replaced.contains(name));
-    collect_cond_moved_in_block(blk, ip, &vars.types, false, false, &mut cond_moved);
+    collect_cond_moved_in_block(blk, ip, &types, false, false, &mut cond_moved);
     let mut escaped = BTreeSet::new();
-    collect_escaped_in_block(blk, ip, &vars.types, true, &cond_moved, &mut escaped);
+    collect_escaped_in_block(blk, ip, &types, true, &cond_moved, &mut escaped);
     escaped.extend(collect_viewed_outside(blk, ip, &vars.types, &initial_owned));
 
     let stmts_terminate = stmts_always_terminate(&blk.stmts);
@@ -502,7 +505,14 @@ impl Scope<'_, '_> {
             self.ctor(value, ty)
         };
         let var_ty = ty.cloned().or_else(|| self.ty(value));
-        let takes_share = self.pass.ip.takes_share(name, var_ty.as_ref(), value);
+        let takes_share =
+            (self.pass.ip).takes_share(name, var_ty.as_ref(), value, &self.vars.types);
+        // A variable for a value in a map has a share of each part of it.
+        let is_new = matches!(ctor, Some((_, _, Provenance::Owned)));
+        let shares_parts = !takes_share && !is_new && {
+            matches!(peel_transparent(value), Expr::Var(..)) && ctor.is_none()
+                || self.pass.ip.reads_map(value, &self.vars.types)
+        };
         if let (None, true, Some(ty)) = (&ctor, takes_share, &var_ty) {
             let kind = self.pass.ip.kind_from_type(ty);
             ctor = kind.map(|kind| (ty.clone(), kind, Provenance::Borrowed));
@@ -536,7 +546,7 @@ impl Scope<'_, '_> {
                 }
             }
         }
-        if let (Expr::Var(..), Some(ty), None) = (peel_transparent(value), &var_ty, &ctor) {
+        if let (true, Some(ty)) = (shares_parts, &var_ty) {
             if !is_returned_soa_vec(Some(ty)) {
                 let owners = self.own_parts(Expr::Var(name.into(), span), ty, &mut then);
                 self.owned.extend(owners);

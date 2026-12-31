@@ -1498,6 +1498,7 @@ pub(crate) fn lowered_method_ty(container: &str, method: &str) -> Option<TypeExp
         "get_unchecked" => vec_elem_ty(container),
         "set_unchecked" => vec_elem_ty(container).map(|_| TypeExpr::Unit),
         "__drop" | "__retain" => Some(TypeExpr::Unit),
+        "__last" => Some(TypeExpr::Bool),
         _ => container_method_ty(container, method),
     }
 }

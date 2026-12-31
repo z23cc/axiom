@@ -1198,6 +1198,8 @@ pub(super) fn emit_wasm_runtime_call(
                     | "axiom_smap_remove"
                     | "axiom_smap_keys"
                     | "axiom_smap_values"
+                    | "axiom_map_last"
+                    | "axiom_smap_last"
             ) =>
         {
             for (_, av) in args {
@@ -1236,6 +1238,7 @@ pub(super) fn emit_wasm_runtime_call(
                 "axiom_smap_get" => (RtHelper::SMapGet, false),
                 "axiom_smap_has" => (RtHelper::SMapHas, false),
                 "axiom_smap_remove" => (RtHelper::SMapRemove, false),
+                "axiom_map_last" | "axiom_smap_last" => (RtHelper::Last, false),
                 _ => unreachable!(),
             };
             let helper_idx = rt_helpers.require(helper, mem_pool);

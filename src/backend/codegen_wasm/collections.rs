@@ -51,6 +51,7 @@ pub(super) enum RtHelper {
     VecGrow,
     VecU8Grow,
     Retain,
+    Last,
     VecDrop,
     StrBufDrop,
     VecPush,
@@ -159,7 +160,7 @@ impl RtHelper {
             | RtHelper::VecContains
             | RtHelper::VecContainsF64
             | RtHelper::VecContainsStr => (vec![VAL_I64, VAL_I64], vec![VAL_I64]),
-            RtHelper::VecSumSimd => (vec![VAL_I64], vec![VAL_I64]),
+            RtHelper::VecSumSimd | RtHelper::Last => (vec![VAL_I64], vec![VAL_I64]),
             RtHelper::VecSumF64Simd => (vec![VAL_I64], vec![VAL_F64]),
             RtHelper::PrintEnd | RtHelper::WasiPrintEnd => (vec![VAL_I64], vec![]),
             RtHelper::PrintBegin
@@ -380,6 +381,7 @@ impl WasmRtHelpers {
                 helper == RtHelper::VecU8Grow,
             ),
             RtHelper::Retain => memory::emit_retain(),
+            RtHelper::Last => memory::emit_last(),
             RtHelper::VecDrop => memory::emit_drop(self.idx(RtHelper::Free), VEC_DATA),
             RtHelper::StrBufDrop => memory::emit_drop(self.idx(RtHelper::Free), 0),
             RtHelper::VecPush => emit_vec_push(self.idx(RtHelper::VecGrow)),

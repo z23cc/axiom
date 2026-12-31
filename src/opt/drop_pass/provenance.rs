@@ -18,6 +18,12 @@ pub(super) fn receiver_is_container(
         .is_some_and(is_container_kind)
 }
 
+/// Whether `method` of a container returns a value that stays in it. `get_or` can also return its
+/// argument, which keeps its owner.
+pub(super) fn reads_element(method: &str) -> bool {
+    matches!(method, "get" | "get_unchecked" | "get_or")
+}
+
 /// Whether some receiver keeps an argument of `method`. Only then the type of the receiver matters,
 /// which takes a walk through the whole chain of calls in it.
 pub(super) fn can_store(method: &str) -> bool {
@@ -141,7 +147,7 @@ pub(super) fn block_tail_provenance(
             if is_soa_read_binding(name) {
                 local_borrowed.insert(name.clone());
                 local_mixed.remove(name);
-            } else if ip.takes_share(name, local_tys.get(name), value) {
+            } else if ip.takes_share(name, local_tys.get(name), value, &local_tys) {
                 local_borrowed.remove(name);
                 local_mixed.remove(name);
             } else {
@@ -200,16 +206,14 @@ pub(super) fn expr_provenance_inner(
         Expr::MethodCall {
             receiver, method, ..
         } => {
-            if matches!(method.as_str(), "get" | "get_unchecked")
-                && receiver_is_container(receiver, var_types, ip)
-            {
+            if reads_element(method) && receiver_is_container(receiver, var_types, ip) {
                 Provenance::Borrowed
             } else {
                 Provenance::Owned
             }
         }
         Expr::MethodCallExpr { method, .. } => {
-            if matches!(method.as_str(), "get" | "get_unchecked") {
+            if matches!(method.as_str(), "get" | "get_unchecked") || ip.reads_map(val, var_types) {
                 Provenance::Borrowed
             } else {
                 Provenance::Owned
@@ -380,7 +384,7 @@ pub(super) fn mark_owned_arms_set_flag_block(
                     == Provenance::Borrowed
             };
             if is_soa_read_binding(name)
-                || (!ip.takes_share(name, local_tys.get(name), value) && is_borrowed())
+                || (!ip.takes_share(name, local_tys.get(name), value, &local_tys) && is_borrowed())
             {
                 local_borrowed.insert(name.clone());
             } else {

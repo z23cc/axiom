@@ -121,11 +121,16 @@ static void axiom_map_free(void*);
 static void axiom_smap_free(void*);
 static void ax_destroy_channel(void*);
 
-// The owners of a container. An arena frees its containers itself.
+// The owners of a container. An arena frees its containers itself, but the last owner of a map in an
+// arena drops the values of it, so all owners count.
 #define AX_OWNERS(kind, Container)                            \
     void axiom_##kind##_retain(void* p) {                     \
         Container* c = (Container*)p;                         \
-        if (c && !c->arena) ax_share_add(&c->shares);         \
+        if (c) ax_share_add(&c->shares);                      \
+    }                                                         \
+    uint64_t axiom_##kind##_last(void* p) {                   \
+        Container* c = (Container*)p;                         \
+        return c && ax_share_last(&c->shares);                \
     }                                                         \
     void axiom_##kind##_drop(void* p) {                       \
         Container* c = (Container*)p;                         \
@@ -3865,6 +3870,13 @@ void axiom_chan_drop(void* cp) {
     if (!ch) return;
     if (__atomic_sub_fetch(&ch->refcount, 1, __ATOMIC_ACQ_REL) > 0) return;
     ax_destroy_channel(cp);
+}
+
+uint64_t axiom_chan_last(void* cp) {
+    AxChannel* ch = (AxChannel*)cp;
+    if (!ch || __atomic_sub_fetch(&ch->refcount, 1, __ATOMIC_ACQ_REL) > 0) return 0;
+    __atomic_store_n(&ch->refcount, 1, __ATOMIC_RELAXED);
+    return 1;
 }
 
 // When an entire invocation fails no outstanding retain can outlive
