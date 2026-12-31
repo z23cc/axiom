@@ -1,5 +1,6 @@
 use super::*;
 
+const BASIC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-linux-basic"));
 const SMALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-linux-small"));
 const LINUX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-linux"));
 const SECTION: usize = 64;
@@ -162,16 +163,22 @@ pub(super) fn link(obj: &[u8]) -> Result<(Vec<u8>, u64)> {
     if LINUX.is_empty() {
         return Err("missing Linux x86-64 runtime: build Axiom on Linux x86-64 or package with AXIOM_BUNDLE_LINUX_X86_64=1".into());
     }
-    let mut runtime = Elf::read(SMALL)?;
-    let mut exports = runtime.exports()?;
     let (table, names) = object.symbols()?;
-    for sym in table.as_chunks::<SYMBOL>().0.iter().skip(1) {
-        if u16_at(sym, 6)? == 0 && !exports.contains_key(string(names, u32_at(sym, 0)?)?) {
-            runtime = Elf::read(LINUX)?;
-            exports = runtime.exports()?;
-            break;
+    let mut candidates = [BASIC, SMALL].into_iter();
+    let (runtime, exports) = 'pick: loop {
+        let candidate = candidates.next();
+        let runtime = Elf::read(candidate.unwrap_or(LINUX))?;
+        let exports = runtime.exports()?;
+        // The full image reports unresolved symbols during relocation.
+        if candidate.is_some() {
+            for sym in table.as_chunks::<SYMBOL>().0.iter().skip(1) {
+                if u16_at(sym, 6)? == 0 && !exports.contains_key(string(names, u32_at(sym, 0)?)?) {
+                    continue 'pick;
+                }
+            }
         }
-    }
+        break (runtime, exports);
+    };
     let image = runtime.data;
     let id = runtime.find(".axiom")?;
     let sec = runtime.section(id)?;

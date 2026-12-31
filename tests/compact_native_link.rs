@@ -24,13 +24,12 @@ fn fast_size(body: &str, expected: u64) -> u64 {
 #[test]
 fn byte_acceleration_and_map_operations_use_the_compact_runtime() {
     let baseline = fast_size("let mut v = Vec.new(); v.push(42); v.get(0)", 42);
-    #[cfg(target_os = "macos")]
     let baseline = {
         let compact = fast_size("let b = Bytes.zeroed(3); b.len()", 3);
-        assert!(
-            baseline + 16384 < compact,
-            "basic={baseline}, compact={compact}"
-        );
+        assert!(baseline < compact, "basic={baseline}, compact={compact}");
+        #[cfg(target_os = "macos")]
+        assert!(baseline + 16384 < compact);
+        #[cfg(target_os = "macos")]
         assert!(compact < 128 * 1024, "compact={compact}");
         compact
     };

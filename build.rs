@@ -212,6 +212,8 @@ fn bundle_fast_runtime(out: &Path, os: &str, cc: &str, sources: &[(&str, PathBuf
         "map_len",
     ];
     let compact = |cmd: &mut Command, apple: bool, extra: &[&str]| {
+        // Both object linkers resolve only external definitions.
+        cmd.arg("-Wl,-x");
         let prefix = if apple { "_" } else { "" };
         cmd.arg(if apple {
             "-Wl,-dead_strip"
@@ -268,11 +270,17 @@ fn bundle_fast_runtime(out: &Path, os: &str, cc: &str, sources: &[(&str, PathBuf
         link(&mut cmd, name);
     }
     if !linux && env::var("AXIOM_BUNDLE_LINUX_X86_64").as_deref() != Ok("1") {
+        fs::write(out.join("fast-linux-basic"), []).unwrap();
         fs::write(out.join("fast-linux-small"), []).unwrap();
         fs::write(out.join("fast-linux"), []).unwrap();
         return;
     }
-    for (name, small) in [("fast-linux-small", true), ("fast-linux", false)] {
+    for (name, roots) in [
+        ("fast-linux-basic", Some(&[][..])),
+        ("fast-linux-small", Some(EXTRA)),
+        ("fast-linux", None),
+    ] {
+        let small = roots.is_some();
         let mut cmd = Command::new(if linux { cc } else { "zig" });
         if linux {
             cmd.arg("-pie");
@@ -309,8 +317,8 @@ fn bundle_fast_runtime(out: &Path, os: &str, cc: &str, sources: &[(&str, PathBuf
             "-lm",
             "-lpthread",
         ]);
-        if small {
-            compact(&mut cmd, false, EXTRA);
+        if let Some(extra) = roots {
+            compact(&mut cmd, false, extra);
         } else {
             cmd.arg("-Wl,--no-gc-sections");
         }
