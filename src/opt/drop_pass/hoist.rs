@@ -309,12 +309,16 @@ impl Scope<'_, '_> {
         }
     }
 
+    fn moves(&self, e: &Expr) -> bool {
+        let mut moved = BTreeSet::new();
+        collect_moved_in_expr(e, self.pass.ip, &self.vars.types, &mut moved);
+        !moved.is_empty()
+    }
+
     /// Whether `e` makes an owner or ends one. A jump after `e` has other owners to drop than a
     /// jump before it.
     pub(super) fn changes_owners(&self, e: &Expr) -> bool {
-        let mut moved = BTreeSet::new();
-        collect_moved_in_expr(e, self.pass.ip, &self.vars.types, &mut moved);
-        !moved.is_empty() || self.ctor(e, None).is_some()
+        self.moves(e) || self.ctor(e, None).is_some()
     }
 
     /// The number of operands of `e` that need a variable, and what `e` does with its operands.
@@ -325,6 +329,9 @@ impl Scope<'_, '_> {
         }
         let uses = self.uses(e);
         let mut count = None;
+        // The flag of a variable is cleared in front of the expression that moves it. So nothing in
+        // that expression can leave.
+        let moves = self.moves(e);
         let mut owners_changed = false;
         for (nth, (operand, role)) in operands(e).into_iter().enumerate() {
             if role == Role::InPlace {
@@ -332,16 +339,16 @@ impl Scope<'_, '_> {
             }
             let is_new = role == Role::Value && self.ctor(operand, None).is_some();
             let moves_out = self.needs_place(operand);
-            if (is_new && uses[nth] == Use::Reads)
-                || moves_out
-                || (owners_changed && can_leave(operand))
-            {
-                count = Some(nth);
+            if (is_new && uses[nth] == Use::Reads) || moves_out {
+                count = count.max(Some(nth));
+            }
+            if (moves || owners_changed) && can_leave(operand) {
+                count = count.max(Some(nth + 1));
             }
             owners_changed |= role == Role::Value && (moves_out || self.changes_owners(operand));
         }
         if owners_changed && branches_can_leave(e) {
-            count = Some(1);
+            count = count.max(Some(1));
         }
         count.map(|count| (count, uses))
     }

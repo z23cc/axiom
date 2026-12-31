@@ -115,15 +115,11 @@ pub(super) fn process_block(
 }
 
 pub(super) fn flag_stmt(flag: String, live: bool, span: Span) -> Stmt {
-    flag_from(flag, Expr::BoolLit(live, span), span)
-}
-
-fn flag_from(flag: String, value: Expr, span: Span) -> Stmt {
     Stmt::Let {
         mutable: true,
         name: flag,
         ty: Some(TypeExpr::Bool),
-        value,
+        value: Expr::BoolLit(live, span),
         span,
     }
 }
@@ -196,18 +192,7 @@ impl Scope<'_, '_> {
         moved.extend(self.in_transit.intersection(&used).cloned());
         self.in_transit.retain(|name| !used.contains(name));
 
-        let mut vars = self.vars.clone();
-        if can_leave(e) {
-            // The flags are cleared before `e`, but a jump out of `e` comes before the move.
-            for name in &moved {
-                if let Some(flag) = self.vars.flags.get(name).cloned() {
-                    let copy = self.new_name(&format!("__ax_live_{name}_"));
-                    vars.flags.insert(name.clone(), copy.clone());
-                    self.out.push(flag_from(copy, Expr::Var(flag, span), span));
-                }
-            }
-        }
-        let live = self.live();
+        let (vars, live) = (self.vars.clone(), self.live());
         let pass = &mut *self.pass;
         visit_expr_blocks(e, match_is_value, &mut |blk, is_value, bound| {
             let (mut vars, live) = (vars.clone(), live.clone());
@@ -276,7 +261,8 @@ impl Scope<'_, '_> {
             matches!(kind, Some(OwnedKind::Custom(_) | OwnedKind::StrBuf))
         };
         if let Some(value) = value {
-            if expr_mentions_any(value, owners) || owners.iter().any(can_read) {
+            let reads = expr_mentions_any(value, owners) || can_leave(value);
+            if !owners.is_empty() && (reads || owners.iter().any(can_read)) {
                 let name = self.new_name(prefix);
                 let result = Expr::Var(name.clone(), span);
                 self.out.push(Stmt::Let {

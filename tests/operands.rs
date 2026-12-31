@@ -762,6 +762,36 @@ fn a_value_that_a_nested_block_moves_on_some_paths_is_dropped_once() {
             "4001 1",
             306,
         ),
+        (
+            "while true { let x = (if c { break; 0 } else { 1 }) + eat(take t, 1); return x; } 6",
+            "1",
+            "4001 1",
+            603,
+        ),
+        (
+            "while true { let x = eat(take t, if c { break; 0 } else { 1 }); return x; } 6",
+            "1",
+            "4001 1",
+            602,
+        ),
+        (
+            "while true { let x = (if c { break; 0 } else { 1 }) + eat(take t, 1); break; } 6",
+            "1",
+            "4001 1",
+            606,
+        ),
+        (
+            "while true { return eat(take t, 1) + (if c { break; 0 } else { 1 }); } 6",
+            "4001 1",
+            "4001 1",
+            603,
+        ),
+        (
+            "for i in [1, 2] { return (if c { break; 0 } else { 1 }); } 6",
+            "1",
+            "1",
+            601,
+        ),
     ] {
         let f =
             format!("fn f(c: bool) -> u64 uses {{ Console }} {{ let t = mk(1); {code} }}\n{TWICE}");

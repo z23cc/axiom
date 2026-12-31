@@ -103,6 +103,9 @@ pub(super) fn collect_cond_moved_in_block(
             }
             Stmt::Return { value, .. } | Stmt::Fail { message: value, .. } => {
                 if let Some(v) = value {
+                    if nested {
+                        collect_moved_in_expr(v, ip, var_types, out);
+                    }
                     collect_cond_moved_in_expr(v, ip, var_types, out);
                 }
             }
