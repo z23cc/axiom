@@ -2728,6 +2728,52 @@ fn heal_accepts_a_module_that_is_imported_under_another_name() {
 }
 
 #[test]
+fn explain_names_the_table_of_each_loop() {
+    let mut faults = Vec::new();
+    for (body, wanted) in [
+        (
+            "let mut acc: u64 = First.len(); for i in 0..Second.len() { acc = acc + Second[i].b; } acc",
+            &["Second"][..],
+        ),
+        (
+            "let mut acc: u64 = 0; for i in 0..Second.len() { acc = acc + Second[i].b + First.len(); } acc",
+            &["Second"],
+        ),
+        (
+            "let mut acc: u64 = Second.len(); for i in 0..First.len() { acc = acc + First[i].a; } acc",
+            &["First"],
+        ),
+        (
+            "let mut acc: u64 = 0;
+             for i in 0..First.len() { acc = acc + First[i].a; }
+             for i in 0..Second.len() { acc = acc + Second[i].b; } acc",
+            &["First", "Second"],
+        ),
+    ] {
+        let source = format!(
+            "module m
+             table First {{ a: u64 }}
+             table Second {{ b: u64 }}
+             fn work() -> u64 uses {{ First, Second }} {{ {body} }}"
+        );
+        support::cli(&source, &["check"], 0);
+        let (out, _) = support::cli(&source, &["explain", "--json"], 0);
+        let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let hints = &report["functions"][0]["missed_opportunities"];
+        let hints = hints.as_array().unwrap().iter();
+        let mut named: Vec<&str> = hints
+            .flat_map(|hint| hint.as_str().unwrap().split("`for i in 0..").skip(1))
+            .map(|text| text.split(".len()").next().unwrap())
+            .collect();
+        named.dedup();
+        if named != wanted {
+            faults.push(format!("{body}: {named:?}\n{out}"));
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n\n"));
+}
+
+#[test]
 fn the_loops_that_explain_recommends_are_offloaded() {
     let explain = |body: &str| -> serde_json::Value {
         let source = format!(
