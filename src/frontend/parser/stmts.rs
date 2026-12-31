@@ -107,32 +107,21 @@ impl Parser {
                         let op_tok = self.bump();
                         let value = self.parse_expr()?;
                         self.expect(&TokenKind::Semi, "';'")?;
+                        if op_tok.kind != TokenKind::Eq {
+                            check_compound_target(&expr, &op_tok.kind, &value)?;
+                        }
                         let (op, final_val) = match op_tok.kind {
                             TokenKind::Eq => (AssignOp::Assign, value),
                             TokenKind::PlusEq => (AssignOp::AddAssign, value),
                             TokenKind::MinusEq => (AssignOp::SubAssign, value),
-                            TokenKind::StarEq => (
+                            TokenKind::StarEq | TokenKind::SlashEq | TokenKind::PlusPctEq => (
                                 AssignOp::Assign,
                                 Expr::Binary {
-                                    op: BinOp::Mul,
-                                    lhs: Box::new(expr.clone()),
-                                    rhs: Box::new(value),
-                                    span: op_tok.span,
-                                },
-                            ),
-                            TokenKind::SlashEq => (
-                                AssignOp::Assign,
-                                Expr::Binary {
-                                    op: BinOp::Div,
-                                    lhs: Box::new(expr.clone()),
-                                    rhs: Box::new(value),
-                                    span: op_tok.span,
-                                },
-                            ),
-                            TokenKind::PlusPctEq => (
-                                AssignOp::Assign,
-                                Expr::Binary {
-                                    op: BinOp::WrapAdd,
+                                    op: match op_tok.kind {
+                                        TokenKind::StarEq => BinOp::Mul,
+                                        TokenKind::SlashEq => BinOp::Div,
+                                        _ => BinOp::WrapAdd,
+                                    },
                                     lhs: Box::new(expr.clone()),
                                     rhs: Box::new(value),
                                     span: op_tok.span,
@@ -766,4 +755,74 @@ fn end_with_if(stmts: &mut Vec<Stmt>, end: Stmt) -> Option<Box<Expr>> {
             None
         }
     }
+}
+
+// Desugaring reads the target before the RHS and evaluates its key again on store.
+// A call can change a table even without receiving it as an explicit argument.
+fn stable_operand(expr: &Expr) -> bool {
+    match expr {
+        Expr::Var(..)
+        | Expr::IntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::BoolLit(..)
+        | Expr::StrLit(..) => true,
+        Expr::FieldAccess { expr, .. }
+        | Expr::Unary { expr, .. }
+        | Expr::TableIndex { key: expr, .. } => stable_operand(expr),
+        Expr::Binary { lhs, rhs, .. } => stable_operand(lhs) && stable_operand(rhs),
+        _ => false,
+    }
+}
+
+fn check_compound_target(lhs: &Expr, op: &TokenKind, rhs: &Expr) -> Result<(), ParseError> {
+    use crate::opt::egraph::{collect_expr_mutated_vars, MutatedVars};
+
+    struct Target<'a> {
+        name: &'a str,
+        written: bool,
+    }
+    impl MutatedVars for Target<'_> {
+        fn rebound(&mut self, name: &str) {
+            self.written |= name == self.name;
+        }
+        fn changed_in_place(&mut self, name: &str) {
+            self.rebound(name);
+        }
+    }
+
+    let base = match lhs {
+        Expr::FieldAccess { expr, .. } => expr.as_ref(),
+        other => other,
+    };
+    match base {
+        Expr::TableIndex { key, .. } => {
+            // Native indexed += and -= evaluate the key once, then RHS, then read.
+            if matches!(op, TokenKind::PlusEq | TokenKind::MinusEq) {
+                return Ok(());
+            }
+            for operand in [key.as_ref(), rhs] {
+                if !stable_operand(operand) {
+                    return Err(ParseError {
+                        message: "indexed compound assignment requires a simple key and value; evaluate complex expressions in let bindings first".into(),
+                        span: operand.span(),
+                    });
+                }
+            }
+        }
+        Expr::Var(name, _) => {
+            let mut target = Target {
+                name,
+                written: false,
+            };
+            collect_expr_mutated_vars(rhs, &mut target);
+            if target.written {
+                return Err(ParseError {
+                    message: format!("compound assignment value may modify '{name}'; evaluate it in a let binding first"),
+                    span: rhs.span(),
+                });
+            }
+        }
+        _ => {} // expr_to_lvalue diagnoses unsupported targets.
+    }
+    Ok(())
 }
