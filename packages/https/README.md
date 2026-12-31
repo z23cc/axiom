@@ -44,6 +44,49 @@ upgrade), `size()` the byte count and `byte(index)` a byte from 0 to 255 or
 data before using it. The wrapper drops the response automatically.
 Do not manually release its handle.
 
+## Nonblocking HTTPS GET
+
+For a cancellable request, also copy `../reactor/src/reactor.ax` beside the
+caller and allow `Net`. Use `HttpsRequest.open`, `.tls13` or `.h2` with the
+same TLS and HTTP checks as the synchronous GET constructors.
+
+```ax
+module example
+import https as h;
+import reactor as r;
+
+fn main() -> i64 uses { Ffi, Net } {
+    let root = r::Cancellation.root();
+    let scope = root.after(3000);
+    let req = h::HttpsRequest.open("https://localhost:8443/", "", scope.borrow_ptr(), 5000);
+    while !req.wait_for(100) {
+        // Run other work between waits, or call root.cancel() to stop.
+    }
+    let response = req.response();
+    sanitize(response.error())
+}
+```
+
+- Pass only a live `Cancellation.borrow_ptr()` directly to the constructor.
+  The native watch retains the scope until completion or drop. Do not save
+  the borrowed pointer. Cancelling the scope or any ancestor wakes a blocked
+  wait and terminates the request with CURLcode 42. A scope deadline also
+  returns 42. The example inherits the earlier three-second deadline.
+- The last argument is a monotonic timeout in milliseconds from construction
+  (0–2,147,483,647). Zero expires immediately. An earlier request timeout
+  returns 28, even across partial reads and repeated waits.
+- Each request has one owner and its own libcurl multi handle. Construction
+  queues the transfer. Call `poll()` to advance it without waiting for I/O.
+  For concurrent requests poll each in turn. There is no background driver.
+  `wait_for(ms)` advances one transfer and waits for socket activity, cancellation
+  or the next deadline. Nonpositive values poll once and values above
+  2,147,483,647 are capped. A false return means the transfer is pending.
+  A true return means success or terminal error.
+- Take `response()` once after completion and check its `error()`. An early
+  call returns a separate error 81 without consuming the request. A second
+  take returns 43. Dropping a pending request aborts it. A taken response
+  remains valid after dropping the request.
+
 ## Persistent WebSocket sessions
 
 Use `WebSocket.connect(url, ca_file, timeout_ms)` to keep one verified
@@ -93,7 +136,9 @@ fn main() -> i64 uses { Ffi } {
 ## Build and verify
 
 Use a POSIX host, Clang, pkg-config and thread-safe libcurl 8.14.1+ with
-TLS 1.3, HTTP/2 and WSS enabled. On macOS select a full build such as
+TLS 1.3, HTTP/2 and WSS enabled. Nonblocking requests also require
+AsynchDNS (otherwise error 4) and an Axiom runtime with cancellation watches.
+On macOS select a full build such as
 Homebrew curl when the system TLS backend lacks TLS 1.3 support.
 
 ```sh
@@ -103,7 +148,8 @@ export PKG_CONFIG_PATH="/opt/homebrew/opt/curl/lib/pkgconfig:${PKG_CONFIG_PATH:-
 # From packages/https
 export LIBRARY_PATH="$(pkg-config --variable=libdir libcurl)${LIBRARY_PATH:+:$LIBRARY_PATH}"
 cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libcurl) -c https.c -o https.o
-axiom build src/example.ax --link-object https.o --link-lib curl -o example
+cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libcurl) -c request.c -o request.o
+axiom build src/example.ax --link-object https.o --link-object request.o --link-lib curl -o example
 ```
 
 Use only trusted objects and libraries. The Axiom module alone does not

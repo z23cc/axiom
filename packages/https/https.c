@@ -1,22 +1,14 @@
 #define _POSIX_C_SOURCE 200809L
-#include "https.h"
+#include "https_internal.h"
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
 #include <time.h>
-#include <curl/curl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
 enum { BODY_LIMIT = 8 * 1024 * 1024 };
-
-struct response {
-    CURLcode error;
-    long status;
-    unsigned char *body;
-    size_t size, capacity;
-};
 
 static size_t collect(char *data, size_t width, size_t count, void *context) {
     struct response *r = context;
@@ -40,8 +32,6 @@ static size_t collect(char *data, size_t width, size_t count, void *context) {
     return n;
 }
 
-enum transport { DEFAULT_GET, TLS13_GET, H2_GET, WSS };
-
 static long long millis(void) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
@@ -49,15 +39,15 @@ static long long millis(void) {
 }
 
 // Each successful global init belongs to one easy handle, including live sessions.
-static void disconnect(CURL *curl) {
+void https_disconnect(CURL *curl) {
     if (curl) {
         curl_easy_cleanup(curl);
         curl_global_cleanup();
     }
 }
 
-static CURLcode perform(CURL **handle, const char *url, const char *ca_file,
-                        enum transport mode, long timeout_ms, struct response *r) {
+CURLcode https_configure(CURL **handle, const char *url, const char *ca_file,
+                         enum transport mode, long timeout_ms, struct response *r) {
     const char *prefix = mode == WSS ? "wss://" : "https://";
     if (!url || strncasecmp(url, prefix, strlen(prefix)))
         return CURLE_UNSUPPORTED_PROTOCOL;
@@ -93,10 +83,12 @@ static CURLcode perform(CURL **handle, const char *url, const char *ca_file,
     SET(WRITEFUNCTION, collect);
     SET(WRITEDATA, r);
 #undef SET
-    code = curl_easy_perform(curl);
+    return CURLE_OK;
+}
+
+CURLcode https_result(CURL *curl, enum transport mode, struct response *r) {
     long status;
-    if (!code)
-        code = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    CURLcode code = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     if (code)
         return code;
     if (mode == WSS)
@@ -111,12 +103,20 @@ static CURLcode perform(CURL **handle, const char *url, const char *ca_file,
     return code;
 }
 
+static CURLcode perform(CURL **handle, const char *url, const char *ca_file,
+                        enum transport mode, long timeout_ms, struct response *r) {
+    CURLcode code = https_configure(handle, url, ca_file, mode, timeout_ms, r);
+    if (!code)
+        code = curl_easy_perform(*handle);
+    return code ? code : https_result(*handle, mode, r);
+}
+
 static https_response request(const char *url, const char *ca_file, enum transport mode) {
     struct response *r = calloc(1, sizeof *r);
     if (r) {
         CURL *curl = NULL;
         r->error = perform(&curl, url, ca_file, mode, 30000, r);
-        disconnect(curl);
+        https_disconnect(curl);
     }
     return r;
 }
@@ -141,7 +141,7 @@ struct ws_state {
 };
 
 static CURLcode finish(https_session s, CURLcode code) {
-    disconnect(s->curl);
+    https_disconnect(s->curl);
     s->curl = NULL;
     s->error = code;
     return code;
@@ -310,7 +310,7 @@ void https_ws_release(https_session s) {
     if (s && s->curl) {
         size_t sent;
         curl_ws_send(s->curl, "", 0, &sent, 0, CURLWS_CLOSE);
-        disconnect(s->curl);
+        https_disconnect(s->curl);
     }
     free(s);
 }
