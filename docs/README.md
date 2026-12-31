@@ -1,7 +1,13 @@
 # Axiom documentation
 
-Start with [Getting started](getting-started.md). Create a two-file program,
-break a contract, read the counterexample and turn it into a regression test.
+| Goal | Start here |
+| --- | --- |
+| Learn by writing a program | [The Axiom Book](book/README.md) takes a seat reservation from a first run to a verified public API. |
+| Look up a language rule | [Language Reference](reference/README.md) covers syntax, types, expressions, contracts, modules and effects. |
+| Solve a particular task | [Cookbook](cookbook/README.md) gives complete programs for bounds checks, byte input, regression tests and inspecting proof evidence. |
+
+For a short tour, [create a two-file program](getting-started.md),
+break a contract and turn the counterexample into a regression test.
 
 ## Build a program
 
@@ -60,3 +66,26 @@ to check a draft and inspect affected callers before publishing it.
 [Translation validation](translation-validation.md) walks through a specific
 Wasm backend check. The [original design draft](DESIGN.md) (Chinese) and
 [historical feature notes](history.md) record earlier designs and measurements.
+
+## Check changes to the guides
+
+From the repository root, with the [build prerequisites](../README.md#check-a-function-in-a-minute)
+and Python 3 installed, run the same checks as Linux CI.
+
+```sh
+cargo build --locked --bin axiom
+python3 -B -m unittest discover -s docs -p test_check_guides.py
+python3 -B docs/check_guides.py target/debug/axiom
+```
+
+Under `book/`, `reference/` and `cookbook/`, put complete programs in
+fenced blocks marked `axiom`. Each chapter or recipe needs at least one.
+Use inline code for fragments and describe intentional failures as edits
+to a working program. Use relative inline links for local destinations.
+
+The checker validates local links here and in the three guides. It checks,
+compiles and runs each program in a temporary directory. Each program needs
+at least one proved function with real obligations. A helper without a
+contract can be `UNCHECKED`. Check the proof for the specific function
+you describe. Include assertions in a test or a runnable API comment
+when the result matters.
