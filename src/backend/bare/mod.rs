@@ -2,6 +2,7 @@
 //! introduce machine operations. No hosted runtime declarations are imported.
 mod driver;
 mod hooks;
+mod interrupt;
 mod irq;
 mod memory;
 mod storage;
@@ -142,6 +143,11 @@ pub(super) fn prelude(m: &Module, target: &str) -> Result<String, String> {
                     return Err(format!("{name} requires uses {{ Ffi }}"));
                 }
                 let def = match name {
+                    _ if name.starts_with("bare_interrupt_")
+                        || name.starts_with("bare_exception_") =>
+                    {
+                        interrupt::emit(m, f, target)?
+                    }
                     "bare_naked" | "bare_asm" => {
                         if !matches!(
                             f.params.as_slice(),

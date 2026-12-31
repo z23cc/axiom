@@ -110,3 +110,50 @@ Freestanding builds use the integer LLVM path with no red zone and general
 registers only (RV64IMAC with LP64 on RISC-V). Hosted operations such as
 Console, threads and heap collections are outside this subset. Keep assembly
 and any external loader within the same machine constraints.
+
+## Interrupt entry and return
+
+A vector address is an FFI getter bound to a handler in the same module.
+For example, the RV64 demo installs the address from this declaration in
+`mtvec` in direct mode.
+
+```axiom
+extern fn vector() -> u64 uses { Ffi } = bare_interrupt_service;
+fn service(frame: u64) -> unit uses { Ffi } {
+    // Read the cause and acknowledge the device or advance the saved PC.
+}
+```
+
+The compiler emits the machine entry point `bare_vector_service` and calls
+the ordinary Axiom function with a pointer to its saved frame. The handler
+must take one read-mode u64 and return unit, with no type parameters,
+preconditions or fails clause. The frame is valid only during the call.
+Each slot is one 64-bit word. To change the interrupted context, write the
+saved slot before returning. Normal calls to the Axiom function use the
+ordinary function ABI.
+
+| Entry | Frame in increasing address order | Return |
+| --- | --- | --- |
+| AArch64 EL1h | x0 through x30, padding, ELR_EL1, SPSR_EL1, ESR_EL1, FAR_EL1 | eret |
+| RV64 M-mode | x0 through x31 including original sp at slot 2, mepc, mstatus, mcause, mtval | mret |
+| x86-64 long mode | r15 through r8, rdi, rsi, rbp, rbx, rdx, rcx, rax, error code, RIP, CS, RFLAGS, RSP, SS | iretq |
+
+On x86-64 use `bare_exception_NAME` for a vector whose CPU entry pushes an
+error code. Its machine entry is `bare_error_vector_NAME`. Other vectors use
+`bare_interrupt_NAME`, which supplies a zero in that slot. An incorrect
+choice shifts the return frame. On AArch64 use a direct branch from the
+appropriate vector slot, preserving all registers. RV64 ECALL leaves mepc
+on the instruction, so the example advances it by four.
+
+These are same-privilege, integer-only kernel entries. The interrupted
+stack must be writable with space for the frame and the handler. Keep it
+16-byte aligned on AArch64 and at least 8-byte aligned on RV64. Leave
+interrupts masked during save and restore, including MIE in the saved
+mstatus. The kernel supplies the vector table, privilege setup, device
+acknowledgement and any separate user/kernel stack switch. The stubs do
+not save FP, SIMD or other extended state.
+
+The [interrupt examples](interrupts/) trigger SVC, ECALL, an RV64 machine timer interrupt, INT3 and a
+general protection exception. They print only after the interrupted code
+resumes with the expected register value. The QEMU script runs these
+after each architecture's basic boot check.

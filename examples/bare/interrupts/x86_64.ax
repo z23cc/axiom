@@ -1,0 +1,44 @@
+module idt_demo
+
+extern fn bare_naked(code: str) -> unit uses { Ffi };
+extern fn vector() -> u64 uses { Ffi } = bare_interrupt_breakpoint;
+extern fn error_vector() -> u64 uses { Ffi } = bare_exception_protection;
+extern fn read(addr: u64) -> u64 uses { Ffi } = bare_volatile_read64;
+extern fn write(addr: u64, value: u64) -> unit uses { Ffi } = bare_volatile_write64;
+extern fn vga(addr: u64, value: u64) -> unit uses { Ffi } = bare_volatile_write32;
+
+// Vector 3 pushes no error. Loading selector 16 raises #GP on the demo GDT.
+fn _start() -> unit uses { Ffi } {
+    bare_naked("cli\ncld\nleaq __stack_top(%rip), %rsp\ncallq axiom_fn_install\nlidt 0x6000\nmovq $41, %rdi\nint3\nmovw $16, %ax\n.byte 0x8e, 0xd8\ncallq axiom_fn_report\n1: hlt\njmp 1b");
+}
+
+fn gate(addr: u64, entry: u64) -> unit uses { Ffi } {
+    write(addr, (entry & 65535) | 0x8e0000080000 | ((entry & 0xffff0000) << 32));
+    write(addr + 8, entry >> 32);
+}
+
+fn install() -> unit uses { Ffi } {
+    gate(0x5030, sanitize(vector()));
+    gate(0x50d0, sanitize(error_vector()));
+    write(0x6000, 0x50000fff);
+    write(0x6008, 0);
+}
+
+fn breakpoint(frame: u64) -> unit uses { Ffi } {
+    if sanitize(read(frame + 120)) == 0 && sanitize(read(frame + 64)) == 41 {
+        write(frame + 64, 42);
+    }
+}
+
+fn protection(frame: u64) -> unit uses { Ffi } {
+    if sanitize(read(frame + 120)) == 16 && sanitize(read(frame + 64)) == 42 {
+        write(frame + 64, 43);
+        write(frame + 128, sanitize(read(frame + 128)) + 2);
+    }
+}
+
+fn report(result: u64) -> unit uses { Ffi } {
+    if result == 43 {
+        vga(0xb8000, 0x074b074f);
+    }
+}

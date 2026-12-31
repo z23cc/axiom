@@ -1,0 +1,33 @@
+module ecall_demo
+
+extern fn bare_naked(code: str) -> unit uses { Ffi };
+extern fn vector() -> u64 uses { Ffi } = bare_interrupt_service;
+extern fn read(addr: u64) -> u64 uses { Ffi } = bare_volatile_read64;
+extern fn write(addr: u64, value: u64) -> unit uses { Ffi } = bare_volatile_write64;
+extern fn uart(addr: u64, value: u64) -> unit uses { Ffi } = bare_volatile_write32;
+
+// After ECALL, arm the virt machine timer in the past. Only an actual
+// asynchronous interrupt can change a0 to 43 and release the wait loop.
+fn _start() -> unit uses { Ffi } {
+    bare_naked(".option push\n.option norelax\nlla sp, __stack_top\n.option pop\ncall bare_interrupt_service\ncsrw mtvec, a0\nli a0, 41\necall\nli t0, 0x02004000\nsd zero, 0(t0)\nli t0, 128\ncsrs mie, t0\nli t0, 43\ncsrsi mstatus, 8\n2: bne a0, t0, 2b\ncsrci mstatus, 8\ncall axiom_fn_report\n1: j 1b");
+}
+
+// ECALL saves the address of the trapping instruction in mepc.
+fn service(frame: u64) -> unit uses { Ffi } {
+    let pc = sanitize(read(frame + 256));
+    let cause = sanitize(read(frame + 272));
+    if cause == 0x8000000000000007 && sanitize(read(frame + 80)) == 42 {
+        write(0x02004000, 0xffffffffffffffff);
+        write(frame + 80, 43);
+    }
+    if cause == 11 && sanitize(read(frame + 80)) == 41 {
+        write(frame + 80, 42);
+        write(frame + 256, pc + 4);
+    }
+}
+
+fn report(result: u64) -> unit uses { Ffi } {
+    if result == 43 {
+        uart(0x10000000, 82);
+    }
+}

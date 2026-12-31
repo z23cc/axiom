@@ -13,9 +13,9 @@ import time
 HERE = Path(__file__).resolve().parent
 
 
-def build(compiler, name, arch):
+def build(compiler, name, arch, source=HERE):
     subprocess.run([
-        compiler, "build", HERE / (name + ".ax"), "--target", arch + "-unknown-none",
+        compiler, "build", source / (name + ".ax"), "--target", arch + "-unknown-none",
         "--linker-script", HERE / (name + ".ld"), "-o", name + ".elf",
     ], check=True)
 
@@ -60,8 +60,8 @@ def observe(vm, arch, expected):
             vm.wait(timeout=3)
 
 
-def boot(compiler, arch, expected):
-    build(compiler, arch, arch)
+def boot(compiler, arch, expected, source):
+    build(compiler, arch, arch, source)
     args = {
         "aarch64": ["-machine", "virt", "-cpu", "cortex-a53", "-kernel", "aarch64.elf"],
         "riscv64": ["-machine", "virt", "-bios", "riscv64.elf"],
@@ -80,7 +80,7 @@ def boot(compiler, arch, expected):
     ]) as vm:
         try:
             observe(vm, arch, expected)
-            print(f"{arch} guest output {expected.decode()}")
+            print(f"{source.name}/{arch} guest output {expected.decode()}")
         finally:
             vm.terminate()
             try:
@@ -93,9 +93,10 @@ if __name__ == "__main__":
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/axiom").resolve()
     root = Path.cwd()
     for target, output in [("aarch64", b"A"), ("riscv64", b"R"), ("x86_64", b"OK")]:
-        with tempfile.TemporaryDirectory() as directory:
-            os.chdir(directory)
-            try:
-                boot(binary, target, output)
-            finally:
-                os.chdir(root)
+        for suite in (HERE, HERE / "interrupts"):
+            with tempfile.TemporaryDirectory() as directory:
+                os.chdir(directory)
+                try:
+                    boot(binary, target, output, suite)
+                finally:
+                    os.chdir(root)
