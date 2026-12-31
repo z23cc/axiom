@@ -212,7 +212,7 @@ impl<'a> Ranges<'a> {
             for (at, inst) in bb.insts.iter().enumerate() {
                 let after = (bb.id, at + 1);
                 match &inst.op {
-                    SsaOp::Assert { cond } => found.assume(after, *cond, true, &defs, &types),
+                    SsaOp::Assert { cond, .. } => found.assume(after, *cond, true, &defs, &types),
                     SsaOp::VecGet { idx, .. } | SsaOp::VecSet { idx, .. } => {
                         found
                             .indexes

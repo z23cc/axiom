@@ -10,13 +10,14 @@
 //! (`Version`).
 
 use super::analyze_module;
-use crate::ai::oracle::collect_ax_files;
 use crate::ast::*;
 use crate::backend::worker::program_starts;
 use crate::fmt::{self, same_meaning};
 use crate::frontend::fn_key::visit_strings;
 use crate::frontend::namespaces::{is_private, item_name, merge_namespaced_modules_with_aliases};
-use crate::frontend::workspace::{load_workspace, parse_import_spec, LoadedWorkspace, Sources};
+use crate::frontend::workspace::{
+    load_workspace, parse_import_spec, walk_ax_files, LoadedWorkspace, Sources,
+};
 use crate::json;
 use crate::mem_profile::{profile_memory_module, MemProfileReport};
 use crate::parser::parse_module;
@@ -1267,8 +1268,7 @@ fn skipped_files(
 ) -> Result<Vec<AxiomViolation>, String> {
     let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let reached: BTreeSet<_> = old_ws.files.values().map(|f| canonical(&f.0)).collect();
-    let mut paths = Vec::new();
-    collect_ax_files(old, &mut paths);
+    let paths = walk_ax_files(old)?;
     let read = |path: &Path| {
         std::fs::read_to_string(path)
             .map_err(|e| format!("error reading '{}': {e}", path.display()))
