@@ -604,7 +604,7 @@ fn prove_all() -> u64
 {
     let mut proven: u64 = 0;
     let mut fi: u64 = 0;
-    while fi < Fns.len() {
+    while fi < concrete_count() {
         if Fns[fi].ens_head != 0 || Fns[fi].proof == 1 {
             Fns[fi].proof = 1;
             proven += 1;
@@ -615,7 +615,7 @@ fn prove_all() -> u64
     while found {
         found = false;
         fi = 0;
-        while fi < Fns.len() {
+        while fi < concrete_count() {
             if Fns[fi].proof == 1 {
                 Fns[fi].proof = 2;
                 prove(fi);
@@ -633,7 +633,7 @@ fn check_inputs()
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
     let mut fi: u64 = 0;
-    while fi < Fns.len() {
+    while fi < concrete_count() {
         if Fns[fi].proof == 0 && Fns[fi].req_head != 0 {
             let mut readable = true;
             let mut cur = Fns[fi].req_head;
@@ -680,7 +680,7 @@ fn report_proofs(proven: u64, verify_only: bool)
 {
     let mut count: u64 = 0;
     let mut fi: u64 = 0;
-    while fi < Fns.len() {
+    while fi < concrete_count() {
         let mut nid = Fns[fi].first_node;
         while Fns[fi].proof == 0 && nid < Fns[fi].last_node {
             let is_method = AstNodes[nid].kind == 7 && AstNodes[nid].d == 4;

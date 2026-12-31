@@ -276,6 +276,10 @@ fn emit_fn_name(fi: u64)
         Out.str("@s1_impl_");
         Out.str(type_name(Fns[fi].self_ty));
         Out.str("_");
+    } else if Fns[fi].generic_def != 0 {
+        Out.str("@s1_generic_");
+        Out.str(type_name(Fns[fi].type_arg));
+        Out.str("_");
     } else {
         Out.str("@s1_fn_");
     }
@@ -1277,7 +1281,7 @@ fn emit_llvm_module() -> u64
         i += 1;
     }
     i = 0;
-    while i < Fns.len() {
+    while i < concrete_count() {
         emit_llvm_fn(i);
         i += 1;
     }

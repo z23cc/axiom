@@ -374,6 +374,9 @@ fn type_name(ty: u64) -> str
         }
         i += 1;
     }
+    if ty == 8 {
+        return "a generic type parameter";
+    }
     if ty >= 100 {
         return "the key of a table";
     }
@@ -798,7 +801,7 @@ fn has_vec_param(head: u64) -> bool
 }
 
 // Returns the number of parameters, which are the last rows of `Params`.
-fn parse_params(self_ty: u64) -> u64
+fn parse_params(self_ty: u64, binder: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Params, Io, Out, Console }
 {
     let _lp = expect(30, "`(`");
@@ -812,7 +815,12 @@ fn parse_params(self_ty: u64) -> u64
             add_param(name, self_ty, 0);
         } else {
             let _cl = expect(35, "`:`");
-            add_param(name, parse_param_type(self_ty), count);
+            if binder != 0 && peek_k() == 20 && same_tok(State[0].pos, binder) {
+                let _type = bump();
+                add_param(name, 8, count);
+            } else {
+                add_param(name, parse_param_type(self_ty), count);
+            }
         }
         count += 1;
         if peek_k() != 31 {
@@ -826,10 +834,14 @@ fn parse_params(self_ty: u64) -> u64
     count
 }
 
-fn parse_result(self_ty: u64) -> u64
+fn parse_result(self_ty: u64, binder: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Io, Out, Console }
 {
     if eat(37) {
+        if binder != 0 && peek_k() == 20 && same_tok(State[0].pos, binder) {
+            let _type = bump();
+            return 8;
+        }
         return parse_signature_type(self_ty == 0);
     }
     1
@@ -863,6 +875,48 @@ fn parse_uses() -> u64
     head
 }
 
+fn parse_generic(mi: u64, name: u64)
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
+{
+    if tok_is(name, "main") {
+        refuse(name, "a generic main is not in the self-hosted subset");
+    }
+    let binder = expect(20, "one type parameter");
+    if !eat(64) {
+        refuse(State[0].pos, "generic functions support one type parameter without bounds");
+    }
+    let count = parse_params(0, binder);
+    let params = first_param(count);
+    let ret = parse_result(0, binder);
+    if peek_k() >= 13 && peek_k() <= 15 {
+        refuse(State[0].pos, "generic functions cannot have effects or contracts in the self-hosted subset");
+    }
+    let mut p = params;
+    let mut inferred = false;
+    while p != 0 {
+        let ty = Params[p].ty;
+        if ty == 8 {
+            inferred = true;
+        } else if ty != 2 && ty != 3 {
+            refuse(Params[p].name_tok, "only direct type parameters, u64 and bool are supported in generic signatures");
+        }
+        p = Params[p].next;
+    }
+    if !inferred {
+        refuse_name(binder, "cannot infer ", " without a direct parameter of that type");
+    }
+    if ret != 8 && ret != 1 && ret != 2 && ret != 3 {
+        refuse(name, "only direct type parameters, u64 and bool are supported as generic results");
+    }
+    let def = new_node(64, name, mi, binder, params);
+    AstNodes[def].d = count;
+    AstNodes[def].ty = ret;
+    AstNodes[def].f = AstNodes[0].a;
+    AstNodes[0].a = def;
+    let body = parse_block(true);
+    AstNodes[def].e = body;
+}
+
 fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
     uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Fns, Io, Out, Console }
 {
@@ -870,9 +924,16 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
     let is_gpu = self_ty == 0 && eat(90);
     let _fk = expect(2, "`fn`");
     let name = expect(20, "the name of a function");
-    let count = parse_params(self_ty);
+    if eat(62) {
+        if is_gpu || self_ty != 0 {
+            refuse(name, "generic methods and @gpu functions are not in the self-hosted subset");
+        }
+        parse_generic(mi, name);
+        return;
+    }
+    let count = parse_params(self_ty, 0);
     let params = first_param(count);
-    let ret = parse_result(self_ty);
+    let ret = parse_result(self_ty, 0);
     if tok_is(name, "main") && (is_enum_type(ret) || has_enum_param(params)) {
         refuse(name, "the main function cannot have an enum parameter or result");
     }
@@ -933,7 +994,7 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
         }
     }
     let body = parse_block(true);
-    let _f = Fns.insert(name, mi, params, count, body, ret, req_head, ens_head, ens_tok, uses_head, self_ty, impl_id, 0, 0, first_node, AstNodes.len(), 0, is_gpu);
+    let _f = Fns.insert(name, mi, params, count, body, ret, req_head, ens_head, ens_tok, uses_head, self_ty, impl_id, 0, 0, first_node, AstNodes.len(), 0, is_gpu, 0, 0);
 }
 
 fn parse_trait()
@@ -953,9 +1014,12 @@ fn parse_trait()
             }
             i += 1;
         }
-        let count = parse_params(1);
+        if peek_k() == 62 {
+            refuse(name, "generic methods are not in the self-hosted subset");
+        }
+        let count = parse_params(1, 0);
         let params = first_param(count);
-        let ret = parse_result(1);
+        let ret = parse_result(1, 0);
         let _sc = expect(36, "`;`, as only a signature is in the self-hosted subset");
         let _m = TraitFns.insert(trait_id, name, params, count, ret);
     }

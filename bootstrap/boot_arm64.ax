@@ -48,7 +48,7 @@ fn a64_fault_unless(skip: u64, fault: u64)
     uses { Fns, A64Words, CallSites }
 {
     let _s = a64(skip + 64);
-    let _c = CallSites.insert(a64(0), Fns.len() + fault);
+    let _c = CallSites.insert(a64(0), concrete_count() + fault);
 }
 
 fn a64_imm(value: u64)
@@ -506,7 +506,7 @@ fn a64_code()
     a64_text("[Axiom ARM64 Direct] ");
 
     let mut fi: u64 = 0;
-    while fi < Fns.len() {
+    while fi < concrete_count() {
         let _o = FnOffsets.insert(A64Words.len());
         a64_fn(fi);
         fi += 1;

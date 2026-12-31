@@ -114,7 +114,7 @@ fn build_symbols()
     symbol("?", 98);
 }
 
-// Type codes: 1 no value, 2 u64, 3 bool, 4 str, 5 Vec, 6 Map, 7 i64.
+// Type codes: 1 no value, 2 u64, 3 bool, 4 str, 5 Vec, 6 Map, 7 i64, 8 the bound type in a generic signature.
 // 20..99 are nominal enums (19 + the declaration node).
 // 100 + 2*n is the key of table n, 101 + 2*n the struct declared by node n.
 // `in_signature`: also for parameters, results and columns. Only parse_param_type admits Vec<u64>.
@@ -204,6 +204,8 @@ fn build_methods()
 //   61 enum variant a=tag (resolved from a dotted name, kind 43)
 //   62 tail enum match a=scrutinee b=arms
 //   63 enum arm tok=enum name a=variant token b=result e=tag f=LLVM label
+//   64 generic function a=module b=type parameter token c=params d=count e=body f=next ty=result
+//      AstNodes[0].a heads the list of templates. The original body is checked but never emitted.
 fn build_constructs()
     uses { Constructs }
 {
@@ -244,6 +246,7 @@ fn build_constructs()
     construct(61, "an enum variant", true, false, false, false, false);
     construct(62, "an enum match", true, false, false, false, false);
     construct(63, "an enum match arm", true, false, false, false, false);
+    construct(64, "a generic function", true, true, true, true, true);
 }
 
 fn word(text: str, kind: u64)

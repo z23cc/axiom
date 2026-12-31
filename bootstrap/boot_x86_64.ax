@@ -61,7 +61,7 @@ fn x64_fault_unless(jump: u64, fault: u64)
     uses { Fns, CodeBytes, CallSites }
 {
     put2(jump, 5);
-    x64_call(Fns.len() + fault);
+    x64_call(concrete_count() + fault);
 }
 
 fn x64_imm(value: u64)
@@ -420,7 +420,7 @@ fn x64_code()
     put2(15, 5);
 
     let mut fi: u64 = 0;
-    while fi < Fns.len() {
+    while fi < concrete_count() {
         let _o = FnOffsets.insert(CodeBytes.len());
         x64_fn(fi);
         fi += 1;

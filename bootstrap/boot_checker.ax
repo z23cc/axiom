@@ -238,12 +238,13 @@ fn check_effect_name(tok: u64, name: u64)
     refuse_name(tok, "", " needs an effect that the function does not declare in `uses`");
 }
 
-fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64)
+fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     if count != param_count {
         refuse_name(tok, "", " is called with another number of arguments than it has parameters");
     }
+    let mut inferred: u64 = 0;
     let mut cur = args;
     let mut p = params;
     while cur != 0 {
@@ -251,16 +252,73 @@ fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64)
         if Params[p].ty == 5 && AstNodes[arg].kind != 2 {
             refuse(AstNodes[arg].tok, "a borrowed argument must be a named Vec<u64> in the self-hosted subset");
         }
-        check_expr_type(arg, Params[p].ty);
+        if Params[p].ty == 8 {
+            let ty = check_expr(arg);
+            if ty != 2 && ty != 3 && ty != 8 {
+                refuse(AstNodes[arg].tok, "generic functions support only u64 and bool type arguments");
+            }
+            if inferred == 0 {
+                inferred = ty;
+            } else {
+                check_type(AstNodes[arg].tok, ty, inferred);
+            }
+        } else {
+            check_expr_type(arg, Params[p].ty);
+        }
         cur = ListItems[cur].next;
         p = Params[p].next;
     }
+    inferred
+}
+
+fn generic_lookup(tok: u64) -> u64
+    uses { State, Tokens, AstNodes }
+{
+    let mut def = AstNodes[0].a;
+    while def != 0 {
+        if same_tok(tok, AstNodes[def].tok) {
+            return def;
+        }
+        def = AstNodes[def].f;
+    }
+    0
+}
+
+fn concrete_type(ty: u64, arg: u64) -> u64 {
+    if ty == 8 {
+        return arg;
+    }
+    ty
+}
+
+// Queue the concrete signature before checking its body. A recursive call
+// finds that same row, and a nested call cannot disturb the caller's scope.
+fn specialize(def: u64, arg: u64) -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, Params, Fns, Io, Out, Console }
+{
+    let mut fi: u64 = 0;
+    while fi < Fns.len() {
+        if Fns[fi].generic_def == def && Fns[fi].type_arg == arg {
+            return fi;
+        }
+        fi += 1;
+    }
+    let params = Params.len();
+    let mut p = AstNodes[def].c;
+    while p != 0 {
+        add_param(Params[p].name_tok, concrete_type(Params[p].ty, arg), Params.len() - params);
+        p = Params[p].next;
+    }
+    let ret = concrete_type(AstNodes[def].ty, arg);
+    let _f = Fns.insert(AstNodes[def].tok, AstNodes[def].a, params, AstNodes[def].d, 0, ret,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, def, arg);
+    fi
 }
 
 fn check_call(nid: u64, tok: u64, fi: u64, args: u64, count: u64, params: u64, param_count: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
-    check_args(tok, args, count, params, param_count);
+    let _arg = check_args(tok, args, count, params, param_count);
     let mut cur = Fns[fi].uses_head;
     while cur != 0 {
         check_effect_name(tok, ListItems[cur].node_id);
@@ -414,7 +472,7 @@ fn check_table_method(nid: u64, tbl: u64) -> u64
     AstNodes[nid].d = 3;
     AstNodes[nid].f = tbl;
     if tok_is(meth, "insert") {
-        check_args(meth, args, count, Tables[tbl].col_head, Tables[tbl].col_count);
+        let _arg = check_args(meth, args, count, Tables[tbl].col_head, Tables[tbl].col_count);
         AstNodes[nid].e = 2;
         return 100 + 2 * tbl;
     }
@@ -436,7 +494,7 @@ fn check_table_method(nid: u64, tbl: u64) -> u64
     if !tok_is(meth, "len") && !tok_is(meth, "clear") {
         refuse_name(meth, "table method ", " is not in the self-hosted subset");
     }
-    check_args(meth, args, count, 0, 0);
+    let _arg = check_args(meth, args, count, 0, 0);
     if tok_is(meth, "len") {
         AstNodes[nid].e = 1;
         return 2;
@@ -752,6 +810,19 @@ fn expr_type(nid: u64) -> u64
         return check_column(nid, AstNodes[nid].a);
     }
     if k == 4 {
+        let def = generic_lookup(tok);
+        if def != 0 {
+            if sym_lookup(tok) != 0 {
+                refuse_name(tok, "a local binding hides generic function ", "");
+            }
+            let arg = check_args(tok, AstNodes[nid].b, AstNodes[nid].c, AstNodes[def].c, AstNodes[def].d);
+            if Fns[State[0].fn_id].type_arg == 8 {
+                return concrete_type(AstNodes[def].ty, arg);
+            }
+            let target = specialize(def, arg);
+            AstNodes[nid].e = target;
+            return Fns[target].ret;
+        }
         let fi1 = fn_lookup(tok);
         if fi1 == 0 {
             refuse_name(tok, "undefined function ", "");
@@ -902,7 +973,13 @@ fn check_let(nid: u64)
     if annotation == 0 {
         ty = check_expr(value);
     } else {
-        ty = type_code(annotation);
+        let fi = State[0].fn_id;
+        let def = Fns[fi].generic_def;
+        if def != 0 && same_tok(annotation, AstNodes[def].b) {
+            ty = Fns[fi].type_arg;
+        } else {
+            ty = type_code(annotation);
+        }
         if ty == 0 {
             refuse_name(annotation, "type ", " is not in the self-hosted subset");
         }
@@ -1150,9 +1227,19 @@ fn check_fn(fi: u64)
     State[0].sym_start = SymTab.len();
     Fns[fi].first_sym = State[0].sym_start;
     check_new_name(name);
-    let same1 = method_lookup(Fns[fi].self_ty, name);
-    if same1 != fi + 1 {
-        refuse_name(name, "", " is defined twice");
+    let def = Fns[fi].generic_def;
+    if def == 0 {
+        if method_lookup(Fns[fi].self_ty, name) != fi + 1 {
+            refuse_name(name, "", " is defined twice");
+        }
+    } else if Fns[fi].body == 0 {
+        // Checking mutates nodes (slots, types, call targets and folding).
+        // Each concrete instance needs its own tree, parsed outside the caller.
+        State[0].pos = AstNodes[AstNodes[def].e].tok;
+        Fns[fi].first_node = AstNodes.len();
+        let body = parse_block(true);
+        Fns[fi].body = body;
+        Fns[fi].last_node = AstNodes.len();
     }
     let mut cur = Fns[fi].uses_head;
     if Fns[fi].is_gpu {
@@ -1300,11 +1387,44 @@ fn check_all()
         check_impl(i);
         i += 1;
     }
+    let mut def = AstNodes[0].a;
+    while def != 0 {
+        let name = AstNodes[def].tok;
+        check_new_name(name);
+        check_new_name(AstNodes[def].b);
+        if generic_lookup(name) != def || fn_lookup(name) != 0 {
+            refuse_name(name, "", " is defined twice");
+        }
+        def = AstNodes[def].f;
+    }
+    // Calls append new instances here, including calls inside other instances.
     i = 0;
     while i < Fns.len() {
         check_fn(i);
         i += 1;
     }
+    // Also check each original body with an opaque type, even if unused.
+    // Calls here validate the signature but never request another instance.
+    def = AstNodes[0].a;
+    while def != 0 {
+        let _f = Fns.insert(AstNodes[def].tok, AstNodes[def].a, AstNodes[def].c, AstNodes[def].d,
+            AstNodes[def].e, AstNodes[def].ty, 0, 0, 0, 0, 0, 0, 0, 0,
+            def + 1, AstNodes[def].e + 1, 0, false, def, 8);
+        check_fn(i);
+        i += 1;
+        def = AstNodes[def].f;
+    }
+}
+
+// The abstract rows form a suffix. Only the dense prefix has callable IDs.
+fn concrete_count() -> u64
+    uses { Fns }
+{
+    let mut n = Fns.len();
+    while n > 0 && Fns[n - 1].type_arg == 8 {
+        n -= 1;
+    }
+    n
 }
 
 fn find_main() -> u64
@@ -1331,8 +1451,9 @@ fn check_backend(backend: u64)
 {
     State[0].code = 6;
     let _m = find_main();
+    let count = concrete_count();
     let mut fi: u64 = 0;
-    while fi < Fns.len() {
+    while fi < count {
         if backend != 0 && Fns[fi].is_gpu {
             refuse_name(Fns[fi].name_tok, "@gpu fn ", " is not in the subset of this backend: use --llvm");
         }
@@ -1363,6 +1484,9 @@ fn check_backend(backend: u64)
         }
         if !ok {
             refuse_kind(AstNodes[nid].tok, kind, " is not in the subset of this backend: use --llvm");
+        }
+        if kind == 64 {
+            nid = AstNodes[nid].e;
         }
         nid += 1;
     }

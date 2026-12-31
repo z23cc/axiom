@@ -112,6 +112,8 @@ table Fns {
     last_node: u64,
     proof: u64,
     is_gpu: bool,
+    generic_def: u64,
+    type_arg: u64,
 }
 
 table Tables {
