@@ -236,7 +236,9 @@ fn jit(source: &str) -> Result<u64, String> {
 
 fn interpret(source: &str) -> Result<u64, String> {
     let module = parse_module(source).unwrap();
-    match Interpreter::new(&module, 1).call_fn("main", &mut []) {
+    let mut interpreter = Interpreter::new(&module, 1);
+    interpreter.world.use_real_outside();
+    match interpreter.call_fn("main", &mut []) {
         Ok(Value::U64(value)) => Ok(value),
         other => Err(format!("{other:?}")),
     }
