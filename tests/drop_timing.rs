@@ -212,6 +212,50 @@ fn a_later_argument_cannot_invalidate_an_earlier_borrow() {
     assert!(out.contains("wipe(mut m)"), "{out}");
 }
 
+fn expired_closure(tail: &str) {
+    let source = format!(
+        "{RESOURCE}
+        fn main() -> u64 uses {{ Console }} {{
+            {MAP}
+            let r = m.get(1);
+            let f = || read(r);
+            {tail}
+        }}"
+    );
+    let out = refused(&source, "DROP_EXPIRED_BORROW");
+    assert!(out.contains("m.remove"), "{out}");
+}
+
+#[test]
+fn a_closure_cannot_read_a_removed_element() {
+    expired_closure("m.remove(1); f()");
+}
+
+#[test]
+fn a_nested_closure_cannot_read_a_removed_element() {
+    expired_closure("let g = || f() + 1; m.remove(1); g()");
+}
+
+#[test]
+fn a_closure_can_keep_a_number_copied_before_removal() {
+    trace(
+        "",
+        &format!("{MAP} let n = read(m.get(1)); let f = || n; m.remove(1); f()"),
+        &["make 1", "use 1", "drop 1"],
+        1,
+    );
+}
+
+#[test]
+fn a_closure_capturing_the_map_reads_the_replacement() {
+    trace(
+        "",
+        &format!("{MAP} let f = || read(m.get(1)); m.set(1, make(2)); f()"),
+        &["make 1", "make 2", "drop 1", "use 2", "drop 2"],
+        2,
+    );
+}
+
 #[test]
 fn continue_cannot_carry_a_dropped_element_into_the_next_iteration() {
     let source = format!(
