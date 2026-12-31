@@ -90,6 +90,10 @@ The report tests one change at a time, including a tenfold change in a positive 
 - The analysis considers proven postconditions on read-only `u64`, `i64` and `bool` functions with simple contracts. Mutations cover scalar additions, subtractions, comparisons and boolean operators in supported straight-line and conditional code. The budget allows eight mutations per function and 64 probes per module including independent-result checks. See `truncated`, `vacuous` (null for unknown) and individual outcomes. Finding no survivor does not prove specification completeness.
 - MCP accepts `check_strength: true` on `axiom_check`, `axiom_infer_specs` and `axiom_audit_diff`. Incremental cache statistics describe the original verification. Optional probes run separately.
 
+### Infer bounds across sequential loops
+
+For top-level loops without explicit invariants, `infer-specs` tries the non-strict form of each strict guard. For example, a counter can climb to `n` and then descend to `low` under `low <= n`. The first exit establishes `i == n`, which the second loop needs to establish `i >= low`. Inference tries `i <= n` and `i >= low` together and retains them only if the entire function verifies. If the group fails, it tries individual bounds. It preserves user-written invariants and does not search all subsets.
+
 ### Observe an unfinished expression
 
 ```sh

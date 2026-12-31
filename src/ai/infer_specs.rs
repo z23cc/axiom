@@ -718,58 +718,75 @@ fn infer_while_invariants(
     m_base: &Module,
     fn_idx: usize,
 ) -> Vec<InferredClause> {
-    let mut found = Vec::new();
-    for stmt_idx in 0..blk.stmts.len() {
-        let cand_invs: Vec<String> = match &blk.stmts[stmt_idx] {
-            Stmt::While {
-                cond, invariants, ..
-            } if invariants.is_empty() => {
-                let mut cs = Vec::new();
-                if let Expr::Binary {
-                    op: BinOp::Lt,
-                    lhs,
-                    rhs,
-                    ..
-                } = cond
-                {
-                    let ls = fmt::format_expr(lhs);
-                    let rs = fmt::format_expr(rhs);
-                    if !ls.is_empty() && !rs.is_empty() {
-                        cs.push(format!("{ls} <= {rs}"));
-                    }
-                }
-                cs
-            }
-            _ => Vec::new(),
+    let mut candidates = Vec::new();
+    for (index, stmt) in blk.stmts.iter().enumerate() {
+        let Stmt::While {
+            cond: Expr::Binary { op, lhs, rhs, .. },
+            invariants,
+            ..
+        } = stmt
+        else {
+            continue;
         };
-        for c_str in cand_invs {
-            let Some(c_expr) = clause(m_base, fn_idx, &c_str) else {
-                continue;
-            };
-            if let Stmt::While { invariants, .. } = &mut blk.stmts[stmt_idx] {
-                invariants.push(c_expr);
-            }
-            let mut probe = m_base.clone();
-            if let Some(Item::Fn(pf)) = probe.items.get_mut(fn_idx) {
-                pf.body = Block {
-                    stmts: blk.stmts.clone(),
-                    tail: blk.tail.clone(),
-                    span: blk.span,
-                };
-            }
-            if fn_status(&probe, fn_name) == VerifyStatus::Proven {
-                found.push(InferredClause {
-                    fn_name: fn_name.to_string(),
-                    kind: "invariant".into(),
-                    clause: c_str,
-                    z3_proven: true,
-                });
-            } else if let Stmt::While { invariants, .. } = &mut blk.stmts[stmt_idx] {
-                invariants.pop();
-            }
+        if !invariants.is_empty() {
+            continue;
+        }
+        let bound = match op {
+            BinOp::Lt => "<=",
+            BinOp::Gt => ">=",
+            _ => continue,
+        };
+        let text = format!(
+            "{} {bound} {}",
+            fmt::format_expr(lhs),
+            fmt::format_expr(rhs)
+        );
+        if let Some(expr) = clause(m_base, fn_idx, &text) {
+            candidates.push((index, expr, text));
         }
     }
-    found
+    let try_group = |body: &mut Block, group: &[(usize, Expr, String)]| {
+        let mut probe = m_base.clone();
+        let Item::Fn(f) = &mut probe.items[fn_idx] else {
+            unreachable!()
+        };
+        f.body.clone_from(body);
+        for (index, expr, _) in group {
+            let Stmt::While { invariants, .. } = &mut f.body.stmts[*index] else {
+                unreachable!()
+            };
+            invariants.push(expr.clone());
+        }
+        if fn_status(&probe, fn_name) != VerifyStatus::Proven {
+            return Vec::new();
+        }
+        let Item::Fn(f) = &probe.items[fn_idx] else {
+            unreachable!()
+        };
+        body.clone_from(&f.body);
+        group
+            .iter()
+            .map(|(_, _, text)| InferredClause {
+                fn_name: fn_name.to_string(),
+                kind: "invariant".into(),
+                clause: text.clone(),
+                z3_proven: true,
+            })
+            .collect()
+    };
+    // A later loop can require the first loop's exit fact, so neither bound
+    // alone necessarily proves the function. Keep the single-loop fallback.
+    if candidates.is_empty() {
+        return vec![];
+    }
+    let found = try_group(blk, &candidates);
+    if !found.is_empty() || candidates.len() == 1 {
+        return found;
+    }
+    candidates
+        .chunks(1)
+        .flat_map(|group| try_group(blk, group))
+        .collect()
 }
 
 /// Automatically infer and Z3-prove missing `requires`, `ensures`, `decreases`, and `invariant`
