@@ -220,17 +220,27 @@ fn total() -> u64 ensures |r| { r <= limit() } { 10 }
 }
 
 #[test]
-fn guards_constructor_fallback_and_capture() {
-    for (old, new) in [("Some", "custom"), ("custom", "Some")] {
-        let mut cli = Sessions::default();
-        let source = format!("module app\nfn {old}(x: u64) -> Option<u64> {{ None }}\nfn value() -> Option<u64> {{ Some(1) }}\n");
-        ok(&mut cli, json!({"op":"open","source":source}));
-        ok(&mut cli, json!({"op":"begin","session":"a"}));
-        let id = symbol(&mut cli, old);
-        let request = json!({"op":"migrate_fn","session":"a","name":old,"symbol_id":id["symbol_id"],
-            "code":format!("fn {new}(x: u64) -> Option<u64> {{ None }}"),"callers":[]});
-        assert_unchanged(&mut cli, request, "rejected");
-    }
+fn reserved_constructor_is_rejected_at_open_and_during_migration() {
+    let mut cli = Sessions::default();
+    let source = "module app\nfn Some(x: u64) -> Option<u64> { None }\nfn value() -> Option<u64> { Some(1) }\n";
+    let invalid = cli.handle(&json!({"op":"open","source":source}));
+    assert_eq!(invalid["error"]["code"], "invalid_source", "{invalid}");
+    assert!(
+        invalid
+            .to_string()
+            .contains("reserved for the Option constructor"),
+        "{invalid}"
+    );
+
+    ok(
+        &mut cli,
+        json!({"op":"open","source":source.replacen("fn Some(", "fn custom(", 1)}),
+    );
+    ok(&mut cli, json!({"op":"begin","session":"a"}));
+    let id = symbol(&mut cli, "custom");
+    let request = json!({"op":"migrate_fn","session":"a","name":"custom","symbol_id":id["symbol_id"],
+        "code":"fn Some(x: u64) -> Option<u64> { None }","callers":[]});
+    assert_unchanged(&mut cli, request, "rejected");
 }
 
 #[test]
