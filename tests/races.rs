@@ -159,6 +159,8 @@ fn branches_of_parallel_that_have_nothing_in_common_run() {
             ("let c = Channel<u64>.new(); parallel { let g = |x| x + 1; c.send(g(1)); } c.recv()", 2),
             ("let mut a = 0; parallel { let n = 30; a = n; } a", 30),
             ("let mut v = [1]; let c = Channel<u64>.new(); parallel { v.push(2); c.send(v.len()) } c.recv()", 2),
+            // The change of a row is a change of `g`, so what follows waits for it.
+            ("let mut g = [[1], [2]]; let c = Channel<u64>.new(); parallel { g[0].push(2); c.send(g[0].len()) } c.recv()", 2),
         ],
     );
 }

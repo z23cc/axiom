@@ -130,6 +130,14 @@ pub fn lookup(owner: &str, name: &str, module: bool) -> Option<&'static Op> {
     op.filter(|op| is_offered(op, owner, family))
 }
 
+/// Whether `method` of an element, whose type is not known, can change it. An element has no methods
+/// of the program with `mut self`.
+pub(crate) fn can_change_element(method: &str) -> bool {
+    let mut known = OPS.iter().filter(|op| !op.module && op.name == method);
+    let first = known.next();
+    first.is_none_or(|op| op.mutates || known.any(|op| op.mutates))
+}
+
 /// Whether `method` is known to keep every element of a container of the type `owner`. The passes
 /// also call vector operations that a program cannot call on each type of vector.
 pub(crate) fn keeps_elements(owner: &str, method: &str) -> bool {

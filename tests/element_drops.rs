@@ -181,6 +181,52 @@ fn a_row_stays_when_a_later_argument_replaces_it() {
     gives(TYPES[0], &turns, 4 * turns.len());
 }
 
+/// The variable that a closure or the arm of a handler captures is the one at the start of the place.
+#[test]
+fn a_row_stays_when_a_closure_replaces_it() {
+    let rows = "let mut v: Vec<Vec<u64>> = Vec.new(); v.push(row(3));";
+    let grid = "let mut v: Vec<Vec<Vec<u64>>> = Vec.new(); v.push([row(3)]); v.push([row(5)]);";
+    let map = "let mut m = Map<u64, Vec<Vec<u64>>>.new(); m.set(1, [row(3)]);";
+    let set =
+        |place: &str| format!("if true {{ {place}.set(0, row(2)); noise(); 1 }} else {{ 0 }}");
+    let cases = [
+        (rows, "cut(mut v[0])".to_string(), "v[0]"),
+        (grid, "swap(mut v[0])".to_string(), "v[0].get(0)"),
+        (grid, set("v[0]"), "v[0].get(0)"),
+        (grid, set("v.get(0)"), "v.get(0).get(0)"),
+        (
+            grid,
+            set("(if n == 0 { v[0] } else { v[1] })"),
+            "v[0].get(0)",
+        ),
+        (map, set("m.get(1)"), "m.get(1).get(0)"),
+    ];
+    let turns = cases.iter().flat_map(|(vars, change, read)| {
+        [
+            format!("{vars} let f = |n| {change}; both({read}, f(0))"),
+            format!("{vars} let f = |n| {change}; let g = |n| f(n) + 0; both({read}, g(0))"),
+        ]
+    });
+    let turns: Vec<_> = turns.collect();
+    let turns: Vec<_> = turns.iter().map(String::as_str).collect();
+    gives(TYPES[0], &turns, 4 * turns.len());
+    let arms = cases.map(|(vars, change, read)| {
+        format!("{vars} let n = 0; both({read}, handle ask() with Ask {{ now(k) => {change} }})")
+    });
+    let items = ITEMS.replace("NEW", "row(n)").replace("SIZE", "x.len()");
+    let items = items.replace("module m", "").replace("<T>", "<Vec<u64>>");
+    let items = items.replace("<u64, T>", "<u64, Vec<u64>>");
+    let items = items
+        .replace(": T", ": Vec<u64>")
+        .replace("-> T", "-> Vec<u64>");
+    let ask = "effect Ask { fn now(k: u64) -> u64; } fn ask() -> u64 uses { Ask } { Ask.now(1) }";
+    engines::agree_all(
+        &format!("{items}{ask}"),
+        "",
+        &arms.each_ref().map(|arm| (arm.as_str(), 4)),
+    );
+}
+
 /// The guards run before the arm that reads the payload.
 #[test]
 fn a_payload_stays_through_the_guards_and_the_arm() {

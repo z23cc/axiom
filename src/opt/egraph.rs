@@ -7,6 +7,7 @@
 
 use crate::ast::*;
 use crate::opt::drop_pass::is_element_drop;
+use crate::verify::builtins::can_change_element;
 use crate::verify::check::parse_channel_elem_ty;
 use crate::verify::effects::root_var;
 use crate::verify::solver;
@@ -1162,10 +1163,61 @@ pub(crate) fn collect_stmt_mutated_vars(s: &Stmt, mutated: &mut impl MutatedVars
     }
 }
 
+/// Calls `found` with each variable that the place `e` is in: the one at the start of a path through
+/// fields, elements and methods that can give an element. A change of the place changes them all.
+fn each_holder(e: &Expr, found: &mut dyn FnMut(&str)) {
+    let mut of_tail = |block: &Block| {
+        if let Some(tail) = &block.tail {
+            each_holder(tail, found);
+        }
+    };
+    match e {
+        Expr::Var(name, _)
+        | Expr::TableIndex { table: name, .. }
+        | Expr::MethodCall { receiver: name, .. } => found(name),
+        Expr::FieldAccess { expr, .. }
+        | Expr::MethodCallExpr { receiver: expr, .. }
+        | Expr::Old(expr, _)
+        | Expr::Try { expr, .. }
+        | Expr::Declassify { expr, .. }
+        | Expr::Sanitize { expr, .. }
+        | Expr::Comptime { expr, .. }
+        | Expr::Handle { body: expr, .. } => each_holder(expr, found),
+        Expr::Call { args, .. } => args.iter().for_each(|a| each_holder(&a.expr, found)),
+        Expr::TierRpc { body, .. } => of_tail(body),
+        Expr::IfExpr {
+            then_blk, else_blk, ..
+        } => {
+            of_tail(then_blk);
+            of_tail(else_blk);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            each_holder(scrutinee, found);
+            arms.iter().for_each(|arm| each_holder(&arm.body, found));
+        }
+        // They make a new value.
+        Expr::IntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::BoolLit(..)
+        | Expr::StrLit(..)
+        | Expr::UnitLit(_)
+        | Expr::Hole { .. }
+        | Expr::Unary { .. }
+        | Expr::Binary { .. }
+        | Expr::StructLit { .. }
+        | Expr::VariantLit { .. }
+        | Expr::Closure { .. }
+        | Expr::FormatStr { .. }
+        | Expr::VecLit { .. } => {}
+    }
+}
+
 fn collect_args_mutated_vars(args: &[CallArg], mutated: &mut impl MutatedVars) {
     for a in args {
-        if let (ParamMode::Mut | ParamMode::Take, Some(name)) = (a.mode, root_var(&a.expr)) {
-            mutated.changed_in_place(name);
+        if a.mode != ParamMode::Read {
+            each_holder(&a.expr, &mut |name| mutated.changed_in_place(name));
         }
         collect_expr_mutated_vars(&a.expr, mutated);
     }
@@ -1212,8 +1264,12 @@ pub(crate) fn collect_expr_mutated_vars(e: &Expr, mutated: &mut impl MutatedVars
             args,
             ..
         } => {
-            if let (false, Some(name)) = (is_readonly_method(method), root_var(receiver)) {
-                mutated.changed_in_place(name);
+            let changes = match root_var(receiver) {
+                Some(_) => !is_readonly_method(method),
+                None => can_change_element(method),
+            };
+            if changes {
+                each_holder(receiver, &mut |name| mutated.changed_in_place(name));
             }
             collect_expr_mutated_vars(receiver, mutated);
             collect_args_mutated_vars(args, mutated);
@@ -1221,9 +1277,7 @@ pub(crate) fn collect_expr_mutated_vars(e: &Expr, mutated: &mut impl MutatedVars
         Expr::Call { callee, args, .. } => {
             mutated.called(callee, args);
             if let (true, Some(of)) = (is_element_drop(callee), args.first()) {
-                root_var(&of.expr)
-                    .into_iter()
-                    .for_each(|name| mutated.changed_in_place(name));
+                each_holder(&of.expr, &mut |name| mutated.changed_in_place(name));
             }
             collect_args_mutated_vars(args, mutated);
         }

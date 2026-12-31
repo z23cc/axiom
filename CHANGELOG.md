@@ -65,7 +65,7 @@
 - Temporaries survive to the end of their statement across vector literals, indexed writes, destructuring and field checks. Indexed writes to vectors of structs evaluate the index first. Contracts reject effectful temporary drops.
 - Proofs check for empty random ranges, integer range sum overflow and unrepresentable storage requests. Tensor operations with unknown output sizes can require simulation.
 - Vectors now release nested containers and owned fields of structs and enums on replacement and final release. Saved elements keep their shares across replacement.
-- A row that an argument, a `match` or a `for` reads from a vector or map stays valid when a later argument, a guard, the arm or the loop body replaces it, also through a call with `mut` or `mut self`. The interpreter and compiled programs now agree.
+- A row that an argument, a `match` or a `for` reads from a vector or map stays valid when a later argument, a guard, the arm or the loop body replaces it, also through a call with `mut` or `mut self`, a closure or the arm of a handler. The interpreter and compiled programs now agree.
 - Integer operations on `if` expressions keep the signedness of their operands when compiled. A signed return type no longer changes an unsigned right shift.
 - Verification keeps unused generic contracts and checks trait bounds across implementations, including in modules with specialized types or custom destructors.
 - The interpreter evaluates loop `decreases` arithmetic beyond 64 bits within the step budget. Calls in a measure and ordinary calls use separate `@memo` entries.
