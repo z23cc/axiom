@@ -540,7 +540,6 @@ fn a_map_takes_memory_for_its_entries_and_not_for_its_capacity() {
 
 #[test]
 fn a_map_without_the_key_has_only_the_zero_of_a_scalar_or_a_text() {
-    // Native code does not have this fault yet.
     for (ty, value) in [
         ("Post", "Post { id: 5 }"),
         ("Light", "Light.On"),
@@ -556,9 +555,12 @@ fn a_map_without_the_key_has_only_the_zero_of_a_scalar_or_a_text() {
                      let mut m = Map<u64, {ty}>.new(); m.set(1, {value}); let x = {read}; 7
                  }}"
             );
-            let (out, err) = support::cli(&source, &["run"], 1);
-            let fault = "the key is not in the map";
-            assert!(err.contains(fault), "{ty} {read}\n{out}{err}");
+            for args in engines::ALL {
+                let exit = if args[0] == "run" { 1 } else { 102 };
+                let (out, err) = support::cli(&source, args, exit);
+                let fault = "the key is not in the map";
+                assert!(err.contains(fault), "{args:?} {ty} {read}\n{out}{err}");
+            }
         }
     }
     for (ty, body, value) in [

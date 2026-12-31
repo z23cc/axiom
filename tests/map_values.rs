@@ -171,8 +171,6 @@ fn main() -> u64 {{
 }}"
         );
         for_each_key(&source, |source| {
-            // The interpreter faults where the program uses the value.
-            support::cli(source, ALL[0], 1);
             faults_without_the_key(source);
             traps(source);
         });
@@ -180,9 +178,9 @@ fn main() -> u64 {{
 }
 
 fn faults_without_the_key(source: &str) {
-    for args in &ALL[1..] {
-        let jit = args.contains(&"--jit");
-        let (out, err) = support::cli(source, args, if jit { 1 } else { 102 });
+    for args in ALL {
+        let exit = if args[0] == "run" { 1 } else { 102 };
+        let (out, err) = support::cli(source, args, exit);
         assert!(
             format!("{out}{err}").contains("the key is not in the map"),
             "{args:?}: {source}\n{out}{err}"
