@@ -472,6 +472,17 @@ fn check_method(nid: u64) -> u64
 {
     let tok = AstNodes[nid].tok;
     let sy1 = sym_lookup(tok);
+    if sy1 != 0 && SymTab[sy1 - 1].ty == 5 && SymTab[sy1 - 1].slot < Fns[State[0].fn_id].param_count {
+        let meth = AstNodes[nid].a;
+        if tok_is(meth, "len") {
+            AstNodes[nid].kind = 100;
+        } else if tok_is(meth, "get") {
+            AstNodes[nid].kind = 101;
+        }
+    }
+    if State[0].pure_ctx == 1 && AstNodes[nid].kind == 7 {
+        refuse(tok, "only `len` and `get` on a Vec<u64> parameter are supported methods in a contract");
+    }
     if sy1 != 0 {
         return check_variable_method(nid, sy1 - 1);
     }
@@ -667,13 +678,13 @@ fn check_operator(nid: u64) -> u64
     ty
 }
 
-// A contract and `comptime` have only values that need no code to run.
+// check_method restricts contract methods to reads of borrowed vectors.
 fn check_pure(nid: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, Io, Out, Console }
 {
     let k = AstNodes[nid].kind;
     let ctx = State[0].pure_ctx;
-    if ctx == 1 && !(k == 1 || k == 2 || k == 3 || k == 6 || k == 9 || k == 24 || k == 25) {
+    if ctx == 1 && !(k == 1 || k == 2 || k == 3 || k == 6 || k == 7 || k == 9 || k == 24 || k == 25) {
         refuse_kind(AstNodes[nid].tok, k, " in a contract is not in the self-hosted subset");
     }
     if ctx == 2 && !(k == 1 || k == 3 || k == 6 || k == 9 || k == 24) {

@@ -164,6 +164,15 @@ fn parse_name_expr() -> u64
             return new_node(43, name, meth, 0, 0);
         }
         let args = parse_list(31, "`,` or `)`");
+        if tok_is(meth, "view") && eat(38) {
+            if State[0].pure_ctx != 1 || args != 0 {
+                refuse(meth, "only argument-free `view()` in a contract is in the self-hosted subset");
+            }
+            let read = expect(20, "`len` or `get`");
+            let _lp = expect(30, "`(`");
+            let indices = parse_list(31, "`,` or `)`");
+            return new_node(7, name, read, indices, list_len(indices));
+        }
         return new_node(7, name, meth, args, list_len(args));
     }
     if eat(39) {
@@ -884,9 +893,6 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
         let k = Tokens[clause].kind;
         if k != 13 && struct_sig {
             refuse(clause, "contracts on functions with struct parameters or results are not in the self-hosted subset");
-        }
-        if k != 13 && has_vec_param(params) {
-            refuse(clause, "contracts on functions with Vec<u64> parameters are not in the self-hosted subset");
         }
         if (k == 13 && seen_uses) || (k == 14 && seen_req) {
             refuse_name(clause, "a second ", " clause is not in the self-hosted subset");

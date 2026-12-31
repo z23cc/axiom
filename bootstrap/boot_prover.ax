@@ -3,6 +3,7 @@ module boot_prover
 import boot_state;
 import boot_subset;
 import boot_diagnostics;
+import boot_parser;
 import boot_checker;
 import boot_parser;
 
@@ -55,8 +56,16 @@ fn smt_operator(op: u64) -> str {
     "(or "
 }
 
+fn smt_vec_len(slot: u64)
+    uses { Out }
+{
+    Out.str("(vlen s");
+    Out.u64(slot);
+    Out.str(")");
+}
+
 fn smt_term(nid: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
 {
     let k = AstNodes[nid].kind;
     if k == 1 {
@@ -70,6 +79,15 @@ fn smt_term(nid: u64)
     } else if k == 2 {
         Out.str("s");
         Out.u64(AstNodes[nid].e);
+    } else if k == 100 {
+        smt_vec_len(AstNodes[nid].f);
+    } else if k == 101 {
+        // Restrict the arbitrary element function to u64 without quantified axioms.
+        Out.str("(mod (vget s");
+        Out.u64(AstNodes[nid].f);
+        Out.str(" ");
+        smt_term(ListItems[AstNodes[nid].b].node_id);
+        Out.str(") 18446744073709551616)");
     } else if k == 4 {
         Out.str("c");
         Out.u64(nid);
@@ -97,7 +115,7 @@ fn smt_term(nid: u64)
 }
 
 fn smt_guard(guard: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, Guards, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Guards, Io, Out, Console }
 {
     Out.str("(=> (and true");
     let mut g = guard;
@@ -173,6 +191,18 @@ fn vc_open(nid: u64, guard: u64) -> u64
     let k = AstNodes[nid].kind;
     if k == 6 {
         return vc_open(AstNodes[nid].a, guard);
+    }
+    if k == 101 {
+        let index = ListItems[AstNodes[nid].b].node_id;
+        let opened = vc_open(index, guard);
+        Out.str("(and ");
+        smt_guard(guard);
+        Out.str("(< ");
+        smt_term(index);
+        Out.str(" ");
+        smt_vec_len(AstNodes[nid].f);
+        Out.str(")) ");
+        return opened + 1;
     }
     if k == 25 {
         let cond = AstNodes[nid].a;
@@ -399,6 +429,12 @@ fn declare_const(name: str, id: u64, ty: u64)
         Out.str(" Bool)\n");
         return;
     }
+    if ty == 5 {
+        Out.str(" Vec)\n(assert (<= 0 ");
+        smt_vec_len(id);
+        Out.str(" 18446744073709551615))\n");
+        return;
+    }
     Out.str(" Int)\n(assert (<= 0 ");
     Out.str(name);
     Out.u64(id);
@@ -431,8 +467,9 @@ fn check_provable(fi: u64) -> bool
             Out.str(Constructs[row].what);
             unproven(fi, Out.snapshot());
         }
-        if k == 2 && AstNodes[nid].ty != 2 && AstNodes[nid].ty != 3 {
-            unproven(fi, ": the self-hosted prover knows only u64 and bool variables");
+        let vec_param = AstNodes[nid].ty == 5 && AstNodes[nid].e < Fns[fi].param_count;
+        if k == 2 && AstNodes[nid].ty != 2 && AstNodes[nid].ty != 3 && !vec_param {
+            unproven(fi, ": the self-hosted prover knows only u64, bool and borrowed Vec<u64> variables");
         }
         if k == 14 && AstNodes[nid].c == 0 {
             unproven(fi, ": the self-hosted prover cannot use `while` without an `invariant`");
@@ -463,6 +500,10 @@ fn smt_header(fi: u64)
     let _g0 = Guards.insert(0, true, 0);
     Out.reset();
     Out.str("(set-option :timeout 10000)\n(set-logic ALL)\n");
+    // Passing the vector itself in smt_contract binds both observations to the same input.
+    if has_vec_param(Fns[fi].param_head) {
+        Out.str("(declare-sort Vec 0)\n(declare-fun vlen (Vec) Int)\n(declare-fun vget (Vec Int) Int)\n");
+    }
     let mut p = Fns[fi].param_head;
     let mut slot: u64 = 0;
     while p != 0 {
@@ -506,9 +547,12 @@ fn has_input(fi: u64) -> bool
 
 // True if the prover can read the expression with just the function parameters in scope.
 fn is_term(nid: u64, params: u64) -> bool
-    uses { AstNodes }
+    uses { AstNodes, ListItems }
 {
     let k = AstNodes[nid].kind;
+    if k == 100 || k == 101 {
+        return AstNodes[nid].f < params && (k == 100 || is_term(ListItems[AstNodes[nid].b].node_id, params));
+    }
     if k == 3 {
         return is_term(AstNodes[nid].b, params) && is_term(AstNodes[nid].c, params);
     }
@@ -518,7 +562,7 @@ fn is_term(nid: u64, params: u64) -> bool
     if k == 25 {
         return is_term(AstNodes[nid].a, params) && is_term(AstNodes[nid].b, params) && is_term(AstNodes[nid].c, params);
     }
-    k == 1 || k == 9 || (k == 2 && AstNodes[nid].e < params && (AstNodes[nid].ty == 2 || AstNodes[nid].ty == 3))
+    k == 1 || k == 9 || (k == 2 && AstNodes[nid].e < params && (AstNodes[nid].ty == 2 || AstNodes[nid].ty == 3 || AstNodes[nid].ty == 5))
 }
 
 // 0 proven, 1 a counterexample, 2 no answer.
