@@ -389,7 +389,7 @@ impl Program {
             7 => (format!("{i} != {limit}"), "+ 1"),
             8 => (format!("{i} > 0"), "- 1"),
             9 => (format!("{i} >= {limit}"), "- 1"),
-            10 => (format!("{i} < {limit} && {}", self.cond(1)), "+ 1"),
+            10 => (format!("{i} < {limit} && ({})", self.cond(1)), "+ 1"),
             11 => (format!("{i} < {limit}"), "+ 5 - 3"),
             _ => (format!("{i} < {limit}"), "+% 3"),
         };
