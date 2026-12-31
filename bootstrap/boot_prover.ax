@@ -1206,26 +1206,27 @@ fn local_call_inputs(fi: u64, call: u64) -> bool
     let mut head = AstNodes[body].a;
     let mut cur = head;
     let mut expr = AstNodes[body].b;
-    while cur != 0 {
+    let mut found = false;
+    while cur != 0 && !found {
         let stmt = ListItems[cur].node_id;
         let k = AstNodes[stmt].kind;
         if k == 10 && AstNodes[stmt].a == 0 && is_literal_value(AstNodes[stmt].c) {
             cur = ListItems[cur].next;
-            continue;
-        }
-        if k == 10 {
-            expr = AstNodes[stmt].c;
-        } else if k == 12 || k == 13 || k == 15 {
-            expr = AstNodes[stmt].a;
         } else {
-            expr = 0;
+            if k == 10 {
+                expr = AstNodes[stmt].c;
+            } else if k == 12 || k == 13 || k == 15 {
+                expr = AstNodes[stmt].a;
+            } else {
+                expr = 0;
+            }
+            found = call_path(expr, call) == 2;
+            if !found {
+                cur = ListItems[cur].next;
+                head = cur;
+                expr = AstNodes[body].b;
+            }
         }
-        if call_path(expr, call) == 2 {
-            break;
-        }
-        cur = ListItems[cur].next;
-        head = cur;
-        expr = AstNodes[body].b;
     }
     if cur == 0 && call_path(expr, call) != 2 {
         return false;
@@ -1288,9 +1289,10 @@ fn prove_call_inputs(fi: u64, call: u64) -> bool
             if !local_call_inputs(fi, call) {
                 return false;
             }
-            break;
+            arg = 0;
+        } else {
+            arg = ListItems[arg].next;
         }
-        arg = ListItems[arg].next;
     }
     Out.str("(assert (not ");
     let mut opened: u64 = 0;
