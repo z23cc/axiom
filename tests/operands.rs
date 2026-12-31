@@ -680,6 +680,102 @@ fn a_jump_drops_a_value_that_only_a_later_header_takes() {
 }
 
 #[test]
+fn a_function_with_the_name_of_a_destructor_only_reads_its_argument() {
+    prints(
+        "struct H { v: Vec<u64> }
+         impl H { fn drop(self, k: u64) -> u64 { self.v.len() + k } }
+         struct F { id: u64, v: Vec<u64> }
+         impl Drop for F { fn drop(self) uses { Console } { Console.print(self.id); } }
+         fn mkh(n: u64) -> H { let mut v: Vec<u64> = []; v.push(n); H { v: v } }
+         fn my__drop(h: H, w: H) -> u64 { h.v.len() + w.v.len() }
+         fn len__drop(n: u64) -> u64 { n }
+         fn main() -> u64 uses { Mem, Console } {
+             let before = Mem.live_allocs(); let mut s: u64 = 0;
+             for i in 0..100 {
+                 let h = mkh(i); let w = mkh(i);
+                 s += h.drop(1) + my__drop(h, w) + len__drop(mkh(1).v.len());
+             }
+             if s > 0 { let f = F { id: 5, v: [1, 2] }; s += f.v.len(); }
+             (Mem.live_allocs() - before) * 100000 + s
+         }",
+        "5",
+        502,
+    );
+}
+
+/// Each value is `Mem.live_allocs()` with a factor, and a sum. The channel is used once more at the
+/// end, because its last use would free it before the count.
+#[test]
+fn an_arena_drops_what_a_channel_gives() {
+    for (items, value) in [
+        (
+            "fn main() -> u64 uses { Task, Mem } {
+                 let ch = Channel<Vec<u64>>.new(); let before = Mem.live_allocs(); let mut s: u64 = 0;
+                 for i in 0..200 { let v = vec(i); ch.send(take v); arena { let got = ch.recv(); s += got.len(); } }
+                 let n = Mem.live_allocs() + 7 - before; ch.send(vec(1)); n * 1000 + s
+             }",
+            7400,
+        ),
+        // Every second vector is made in the arena.
+        (
+            "fn main() -> u64 uses { Task, Mem } {
+                 let ch = Channel<Vec<u64>>.new(); let before = Mem.live_allocs(); let mut s: u64 = 0;
+                 for i in 0..200 {
+                     ch.send(vec(i));
+                     arena {
+                         let got = if i % 2 == 0 { ch.recv() } else { vec(i) };
+                         s += got.len();
+                         if i % 2 == 1 { let r = ch.recv(); s += r[1]; }
+                     }
+                 }
+                 let n = Mem.live_allocs() + 7 - before; ch.send(vec(1)); n * 100000 + s
+             }",
+            710500,
+        ),
+        (
+            "fn f(n: u64) -> u64 uses { Task, Mem } {
+                 let ch = Channel<Vec<u64>>.new();
+                 for i in 0..n {
+                     ch.send(vec(i));
+                     arena {
+                         let got = ch.recv(); let own = vec(i);
+                         if got[0] == 5 { continue; }
+                         if own[0] == 8 { break; }
+                         if n == 4 && got[0] == 3 { return 1; }
+                     }
+                 }
+                 7
+             }
+             fn main() -> u64 uses { Task, Mem } {
+                 let before = Mem.live_allocs(); let a = f(4); let b = f(20); let c = f(8);
+                 Mem.live_allocs() * 1000 + a + b + c - before * 1000
+             }",
+            15,
+        ),
+        (
+            "struct H { v: Vec<u64>, n: u64 }
+             fn main() -> u64 uses { Task, Mem } {
+                 let before = Mem.live_allocs(); let mut s: u64 = 0;
+                 for i in 0..50 {
+                     arena {
+                         let a = vec(i);
+                         arena {
+                             let c = Channel<u64>.new(); c.send(a[1]); s += c.recv();
+                             let h = H { v: vec(i), n: 1 }; s += h.v.len();
+                         }
+                         let m = Map<u64, u64>.new(); s += m.len() + a.len();
+                     }
+                 }
+                 (Mem.live_allocs() - before) * 100000 + s
+             }",
+            1475,
+        ),
+    ] {
+        gives(items, value);
+    }
+}
+
+#[test]
 fn a_handle_drops_each_value_of_its_body_once() {
     let ask = "effect Ask { fn get() -> u64; }";
     for (code, lines, value) in [
