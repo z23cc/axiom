@@ -34,6 +34,16 @@ fn map_snapshots_keep_the_element_type_and_insertion_order() {
                 1,
             ),
             (
+                r#"let mut m = Map.new_str(); m.set("abc", 1);
+                 let keys = m.keys(); keys[0].len()"#,
+                3,
+            ),
+            (
+                r#"let mut m = Map.with_capacity_str(3); m.set("abc", 1);
+                 let keys = m.keys(); keys[0].len()"#,
+                3,
+            ),
+            (
                 "let mut h = new Holder { m: Map<u64, i64>.new() }; h.m.set(1, -14);
                  let v = h.m.values(); if v[0] / 2 == -7 { 1 } else { 0 }",
                 1,
