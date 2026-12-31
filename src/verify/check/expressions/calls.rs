@@ -17,7 +17,7 @@ impl Checker<'_> {
     ) -> TypeExpr {
         let sty = self.check_expr(scrutinee, f, active_tier, env, None, in_contract);
         let base_env = env.clone();
-        let base = self.moves.clone();
+        let mut base = self.moves.clone();
         let mut paths = Vec::new();
         let mut arm_ty: Option<TypeExpr> = None;
         let clean = self.types.untainted(&sty).cloned();
@@ -32,6 +32,20 @@ impl Checker<'_> {
         for arm in arms {
             let mut arm_env = base_env.clone();
             self.moves = base.clone();
+            if !base.pending.is_empty() {
+                let selected = match (scrutinee.transparent(), &arm.pattern) {
+                    (_, Pattern::Wildcard | Pattern::Bind(_)) => Some(true),
+                    (Expr::BoolLit(b, _), Pattern::Bool(p)) => Some(b == p),
+                    (Expr::IntLit(n, _), Pattern::Int(p)) => Some(n == p),
+                    (Expr::StrLit(s, _), Pattern::Str(p)) => Some(s == p),
+                    _ => None,
+                };
+                if selected == Some(false) {
+                    self.moves.pending.clear();
+                } else if selected == Some(true) && arm.guard.is_none() {
+                    base.pending.clear();
+                }
+            }
             let first_bound = self.next_binding_id;
             let matched = Matched {
                 value: scrutinee,
@@ -61,6 +75,7 @@ impl Checker<'_> {
                         self.unlabel_advice(&gty),
                     );
                 }
+                self.moves.on_condition(g, true);
             }
             let t = self.check_expr(
                 &arm.body,
@@ -85,6 +100,8 @@ impl Checker<'_> {
                 !Self::moves_out_of_variant(arm) && self.is_borrowed(&arm.body, &arm_env);
             self.note_tail(&arm.body, is_borrowed, first_bound, &arm_env);
             if !expr_always_leaves(&arm.body) {
+                self.moves
+                    .state_alias(StateAlias::BranchResult(span.place()), &arm.body, &arm_env);
                 paths.push(std::mem::take(&mut self.moves));
             }
             if !discarded && !arm_diverges {
@@ -117,7 +134,7 @@ impl Checker<'_> {
                 });
             }
         }
-        self.moves = Moves::after_paths(paths.into_iter()).unwrap_or(base);
+        self.moves = base.after_branches(paths.into_iter());
         self.sync_env_moved(env);
         arm_ty.unwrap_or(TypeExpr::Unit)
     }

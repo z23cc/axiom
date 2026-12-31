@@ -354,7 +354,21 @@ impl Checker<'_> {
                 let held = matches!(op, BinOp::Eq | BinOp::Ne)
                     .then(|| self.operand(lhs, &lty, ParamMode::Read, env));
                 let changes = self.changes.len();
+                let skipped = if matches!(op, BinOp::And | BinOp::Or)
+                    && !self.moves.pending.is_empty()
+                {
+                    let run_rhs = *op == BinOp::And;
+                    let skip = !matches!(lhs.transparent(), Expr::BoolLit(b, _) if *b == run_rhs);
+                    let skipped = skip.then(|| self.moves.pending.clone());
+                    self.moves.on_condition(lhs, run_rhs);
+                    skipped
+                } else {
+                    None
+                };
                 let raw_rty = self.check_expr(rhs, f, active_tier, env, Some(&lty), in_contract);
+                if let Some(skipped) = skipped {
+                    self.moves.join_pending(&skipped);
+                }
                 self.check_operands_stay(held.as_slice(), f);
                 let rty = self.resolve_alias(&raw_rty).clone();
                 // Only the right operand received the other operand's type as context.
@@ -909,13 +923,22 @@ impl Checker<'_> {
                 }
                 let base = self.moves.clone();
                 let mut then_env = env.clone();
+                self.moves.on_condition(cond, true);
                 self.refine_match_bounds(&mut then_env, cond, true);
                 let t1 = self.check_value_block(then_blk, f, active_tier, &mut then_env, expected);
+                let result = StateAlias::BranchResult(span.place());
+                if let Some(tail) = &then_blk.tail {
+                    self.moves.state_alias(result, tail, &then_env);
+                }
                 let then_moves = std::mem::replace(&mut self.moves, base.clone());
 
                 let mut else_env = env.clone();
+                self.moves.on_condition(cond, false);
                 self.refine_match_bounds(&mut else_env, cond, false);
                 let t2 = self.check_value_block(else_blk, f, active_tier, &mut else_env, expected);
+                if let Some(tail) = &else_blk.tail {
+                    self.moves.state_alias(result, tail, &else_env);
+                }
                 let else_moves = std::mem::take(&mut self.moves);
 
                 let then_term = block_always_terminates(then_blk);
@@ -937,7 +960,7 @@ impl Checker<'_> {
                     (!block_always_leaves(then_blk)).then_some(then_moves),
                     (!block_always_leaves(else_blk)).then_some(else_moves),
                 ];
-                self.moves = Moves::after_paths(paths.into_iter().flatten()).unwrap_or(base);
+                self.moves = base.after_branches(paths.into_iter().flatten());
                 self.sync_env_moved(env);
                 match (then_term, else_term) {
                     (true, false) => t2,
@@ -1052,6 +1075,9 @@ impl Checker<'_> {
                     env,
                 );
                 let ends_fn = self.check_try_target(f, *span);
+                if ends_fn {
+                    self.unconsumed.extend(self.moves.pending.keys());
+                }
                 let ret_kind = self.classify_try_ty(&f.ret_ty);
                 match kind {
                     TryKind::Option { ok_ty, .. } | TryKind::Result { ok_ty, .. } if !ends_fn => {

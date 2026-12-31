@@ -453,6 +453,10 @@ impl Checker<'_> {
                     (Self::is_guessed_ty(v, &ty, env), ty)
                 });
                 self.check_return(given, f, *span);
+                if matches!(self.body, Body::Function) {
+                    self.unconsumed.extend(self.moves.pending.keys());
+                    self.moves.pending.clear();
+                }
             }
             Stmt::Fail {
                 err_name,
@@ -475,6 +479,7 @@ impl Checker<'_> {
                 if let Some(m) = message {
                     self.check_expr(m, f, active_tier, env, Some(&TypeExpr::Str), false);
                 }
+                self.moves.pending.clear();
             }
             Stmt::If {
                 cond,
@@ -494,9 +499,11 @@ impl Checker<'_> {
                 }
                 let base = self.moves.clone();
                 let mut then_env = env.clone();
+                self.moves.on_condition(cond, true);
                 self.refine_match_bounds(&mut then_env, cond, true);
                 self.check_block(then_blk, f, active_tier, &mut then_env, None);
                 let then_moves = std::mem::replace(&mut self.moves, base.clone());
+                self.moves.on_condition(cond, false);
                 if let Some(eb) = else_blk {
                     let mut else_env = env.clone();
                     self.refine_match_bounds(&mut else_env, cond, false);
@@ -511,7 +518,7 @@ impl Checker<'_> {
                     (!block_always_leaves(then_blk)).then_some(then_moves),
                     (!else_leaves).then_some(else_moves),
                 ];
-                self.moves = Moves::after_paths(paths.into_iter().flatten()).unwrap_or(base);
+                self.moves = base.after_branches(paths.into_iter().flatten());
                 self.sync_env_moved(env);
                 if then_term != else_term {
                     self.refine_match_bounds(env, cond, else_term);
@@ -722,10 +729,12 @@ impl Checker<'_> {
             Stmt::Break(span) => {
                 self.check_loop_jump("BREAK_OUTSIDE_LOOP", "break", f, *span);
                 self.loop_exits.breaks.push(self.moves.clone());
+                self.moves.pending.clear();
             }
             Stmt::Continue(span) => {
                 self.check_loop_jump("CONTINUE_OUTSIDE_LOOP", "continue", f, *span);
                 self.loop_exits.continues.push(self.moves.clone());
+                self.moves.pending.clear();
             }
             Stmt::ExprStmt { expr, .. } => {
                 if let Expr::Match {

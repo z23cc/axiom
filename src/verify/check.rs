@@ -515,6 +515,7 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
         loop_depth: 0,
         next_binding_id: 1,
         moves: Moves::default(),
+        unconsumed: BTreeSet::new(),
         tails: BTreeMap::new(),
         changes: Vec::new(),
         parallel: 0,
@@ -911,6 +912,8 @@ struct Checker<'m> {
     loop_depth: usize,
     next_binding_id: usize,
     moves: Moves,
+    /// Linear parameters still live at an earlier return from the function.
+    unconsumed: BTreeSet<usize>,
     /// By the place of the value of a block or an arm.
     tails: BTreeMap<(usize, usize, usize, usize), Tail>,
     /// The variables that the code so far changed or moved, in this order, and whether it moved them.
@@ -956,11 +959,22 @@ struct Move {
     direct: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum StateAlias {
+    Binding(usize),
+    BranchResult((usize, usize, usize, usize)),
+}
+
+type PendingStates = BTreeMap<usize, BTreeSet<StateAlias>>;
+
 /// What is known about the values of the variables at one point of a function.
 #[derive(Clone, Default, PartialEq)]
 struct Moves {
-    /// The variables whose value was moved.
+    /// The variables whose value was moved on at least one path.
     moved: BTreeMap<usize, Move>,
+    /// Each linear take parameter still owed on some path, with the names that
+    /// refer to its original value on every path where it is still owed.
+    pending: PendingStates,
     /// Two variables that have the same value on one of the paths to this point, or of which one
     /// borrows from the other.
     shared: Pairs,
@@ -1034,6 +1048,41 @@ struct LoopExits {
 }
 
 impl Moves {
+    fn state_alias(&mut self, target: StateAlias, value: &Expr, env: &BTreeMap<String, VarInfo>) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let source = match value.transparent() {
+            Expr::Var(name, _) => env.get(name).map(|v| StateAlias::Binding(v.binding_id)),
+            Expr::IfExpr { span, .. } | Expr::Match { span, .. } => {
+                Some(StateAlias::BranchResult(span.place()))
+            }
+            _ => None,
+        };
+        for aliases in self.pending.values_mut() {
+            if source.is_some_and(|s| aliases.contains(&s)) {
+                aliases.insert(target);
+            } else {
+                aliases.remove(&target);
+            }
+        }
+    }
+
+    fn on_condition(&mut self, cond: &Expr, truth: bool) {
+        if matches!(cond.transparent(), Expr::BoolLit(b, _) if *b != truth) {
+            self.pending.clear();
+        }
+    }
+
+    fn join_pending(&mut self, other: &PendingStates) {
+        for (param, aliases) in other {
+            self.pending
+                .entry(*param)
+                .and_modify(|here| here.retain(|name| aliases.contains(name)))
+                .or_insert_with(|| aliases.clone());
+        }
+    }
+
     fn aliases(&self, sources: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
         let mut others = BTreeSet::new();
         for source in sources {
@@ -1055,6 +1104,9 @@ impl Moves {
 
     /// Moves the value of `var` away from all variables that share it.
     fn move_value(&mut self, var: usize, line: usize) {
+        // A possible alias suffices to forbid reuse, but cannot prove consumption.
+        self.pending
+            .retain(|_, aliases| !aliases.contains(&StateAlias::Binding(var)));
         let direct = Move { line, direct: true };
         self.moved.entry(var).or_insert(direct).direct = true;
         for other in self.shared.others(var) {
@@ -1070,8 +1122,16 @@ impl Moves {
         Some(moves)
     }
 
+    fn after_branches(mut self, paths: impl Iterator<Item = Moves>) -> Moves {
+        // Keep checking unreachable code with the old bindings, without
+        // manufacturing another return path after all branches have left.
+        self.pending.clear();
+        Self::after_paths(paths).unwrap_or(self)
+    }
+
     /// Adds what can be true on another path to the same point.
     fn join(&mut self, other: &Moves) {
+        self.join_pending(&other.pending);
         for (var, there) in &other.moved {
             let here = self.moved.entry(*var).or_insert_with(|| there.clone());
             here.direct |= there.direct;
@@ -1086,7 +1146,12 @@ impl Moves {
     fn for_next_turn(&self, outer: &BTreeSet<usize>) -> Moves {
         let moved = self.moved.iter();
         let moved = moved.filter(|(var, m)| !m.direct && outer.contains(var));
+        let mut pending = self.pending.clone();
+        for aliases in pending.values_mut() {
+            aliases.retain(|a| matches!(a, StateAlias::Binding(id) if outer.contains(id)));
+        }
         Moves {
+            pending,
             moved: moved.map(|(var, m)| (*var, m.clone())).collect(),
             shared: self.shared.among(outer),
             borrowed: self.borrowed.intersection(outer).copied().collect(),
@@ -1208,6 +1273,8 @@ impl Checker<'_> {
             sources.extend(captured.map(|source| source.binding_id));
         }
         let mut others = self.moves.aliases(sources);
+        self.moves
+            .state_alias(StateAlias::Binding(var.binding_id), value, env);
         // Nothing moves a closure, so two of them do not have to know each other.
         if closure_sig(&var.ty).is_some() {
             others.retain(|other| !self.closure_code.contains_key(other));
@@ -1536,6 +1603,7 @@ impl Checker<'_> {
                 .push(tr.clone());
         }
         self.moves = Moves::default();
+        self.unconsumed.clear();
         self.tails.clear();
         self.closure_code.clear();
         self.closure_runs.clear();
@@ -1545,6 +1613,7 @@ impl Checker<'_> {
         self.kept.clear();
         self.params.clear();
         let mut env: BTreeMap<String, VarInfo> = BTreeMap::new();
+        let mut linear_params = Vec::new();
         for p in &f.params {
             let linear = p.mode == ParamMode::Take || self.is_linear_type(&p.ty);
             if p.mode == ParamMode::Take {
@@ -1559,6 +1628,13 @@ impl Checker<'_> {
             );
             if p.mode == ParamMode::Read {
                 self.lent.insert(vi.binding_id);
+            }
+            if p.mode == ParamMode::Take && self.is_linear_type(&p.ty) {
+                let id = vi.binding_id;
+                linear_params.push((id, p));
+                self.moves
+                    .pending
+                    .insert(id, BTreeSet::from([StateAlias::Binding(id)]));
             }
             self.params.insert(vi.binding_id);
             self.bind(&mut env, &p.name, vi, f, p.span);
@@ -1641,29 +1717,22 @@ impl Checker<'_> {
             );
         }
 
-        // Check that all linear typestate `take` params were consumed!
-        // Note: if function ends with a return on every path, or moves them, they are consumed.
-        for p in &f.params {
-            if p.mode == ParamMode::Take
-                && p.ty.is_typestate()
-                && let Some(info) = env.get(&p.name)
-                && !info.moved
-                && !block_always_terminates(&f.body)
-            {
+        for (id, p) in linear_params {
+            if self.unconsumed.contains(&id) || self.moves.pending.contains_key(&id) {
                 self.error(
-                            "LINEAR_UNCONSUMED_STATE",
-                            &f.name,
-                            p.span,
-                            format!(
-                                "linear typestate parameter '{}' ({}) must be consumed or transitioned before returning",
-                                p.name,
-                                p.ty.display()
-                            ),
-                            vec![format!(
-                                "transition '{}' into a next state variant or pass it with `take {}`",
-                                p.name, p.name
-                            )],
-                        );
+                    "LINEAR_UNCONSUMED_STATE",
+                    &f.name,
+                    p.span,
+                    format!(
+                        "linear typestate parameter '{}' ({}) must be consumed or transitioned before returning",
+                        p.name,
+                        p.ty.display()
+                    ),
+                    vec![format!(
+                        "transition '{}' into a next state variant or pass it with `take {}`",
+                        p.name, p.name
+                    )],
+                );
             }
         }
     }
@@ -1702,7 +1771,11 @@ impl Checker<'_> {
         (outer, before): (&BTreeMap<String, VarInfo>, &Moves),
     ) {
         // With what the condition of a `while` moved.
-        let no_turn = self.moves.clone();
+        let mut no_turn = self.moves.clone();
+        if let Some(head) = &head {
+            self.moves.on_condition(head.cond, true);
+            no_turn.on_condition(head.cond, false);
+        }
         let taken_by_cond = |var: &usize| {
             let moved = |moves: &Moves| moves.moved.get(var).is_some_and(|m| m.direct);
             moved(&no_turn) && !moved(before)
@@ -1744,6 +1817,7 @@ impl Checker<'_> {
         self.loop_depth -= 1;
         self.loop_exits = outer_exits;
         self.moves = before.clone();
+        self.moves.pending.clear();
         if let Some(moves) = next_turn {
             if moves.borrowed.iter().any(taken_by_cond) {
                 self.error(
@@ -1774,6 +1848,10 @@ impl Checker<'_> {
                 }
             }
             self.moves.loans.join(&after.loans);
+        }
+        if let Some(head) = &head {
+            // Only a break can reach the code after a `while true`.
+            self.moves.on_condition(head.cond, false);
         }
         for path in breaks.iter().chain([&no_turn]) {
             self.moves.join(path);
