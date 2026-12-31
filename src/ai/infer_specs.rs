@@ -18,7 +18,7 @@ mod affine;
 mod coupled;
 mod ice;
 mod nested;
-mod series;
+mod polynomial;
 
 use crate::ai::evidence;
 use crate::ai::program::Program;

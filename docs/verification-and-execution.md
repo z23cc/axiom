@@ -203,6 +203,23 @@ type, progress and whole-function checks as other relations. The
 [series benchmark](../bench/verification/series.md) compares the inferred
 source with separately supplied manual controls.
 
+### Derive a cubic prefix from the update
+
+The same inference pass expands sums and products of a zero-based index
+and nonnegative integer literals. It inspects at most 64 expression nodes
+and accepts nonconstant polynomials of degree at most two. It rejects a
+higher-degree product instead of discarding its leading terms.
+
+For a summand `P(i) = a*i² + b*i + c`, the generator solves the exact
+coefficient equations `F(0) = 0` and `F(i+1) - F(i) = 6*P(i)`.
+It divides out common factors with six before emitting the invariant.
+For example, accumulating `i*i` gives
+`6 * sum + 3 * i * i == 2 * i * i * i + i`. Accumulating
+`3*i*i + 3*i + 1` gives `sum == i*i*i`.
+The accumulator seed is subtracted before scaling. Coefficient overflow
+stops generation, and a candidate whose intermediate arithmetic cannot
+be proved safe is withheld. See the [polynomial benchmark](../bench/verification/polynomial.md).
+
 ### Accumulate a changing term
 
 For a zero-based counter, the three updates `sum += term; term += k; i += 1;`

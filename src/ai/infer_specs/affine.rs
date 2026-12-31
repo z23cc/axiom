@@ -167,7 +167,7 @@ fn series_relation(
         return None;
     };
     let seed = initial.get(name)?;
-    super::series::relation(term, counter, name, seed)
+    super::polynomial::relation(term, counter, name, seed)
 }
 
 #[cfg(test)]
