@@ -115,6 +115,8 @@ fault sub_overflow -9223372036854775808 '- 1' i64_overflow 'arithmetic overflow'
 fault mul_overflow -9223372036854775808 '* -1' i64_overflow 'arithmetic overflow'
 fault div_zero -7 '/ 0' div_by_zero 'division by zero'
 fault mod_zero -7 '% 0' mod_by_zero 'division by zero'
+# A signed left operand does not change the unsigned context of the shift count.
+fault shift_underflow -2 '>> (0 - 1)' u64_underflow 'arithmetic underflow'
 
 reject() {
     expect_error "$2" "error: .*($3)" "$compiler" "$4" "$work/$1.ax" "$work/$1.out"
