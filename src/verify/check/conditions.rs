@@ -1,4 +1,35 @@
 use super::*;
+use crate::opt::walk::each_expr;
+
+/// The functions that the condition of a type calls or passes on, each with that type.
+pub(super) fn condition_fns(m: &Module) -> BTreeMap<String, String> {
+    let is_fn = |name: &str| {
+        m.items.iter().any(|item| match item {
+            Item::Fn(f) => f.name == name,
+            Item::ExternFn(f) => f.name == name,
+            _ => false,
+        })
+    };
+    let mut found = BTreeMap::new();
+    for item in &m.items {
+        let Item::TypeAlias(td) = item else { continue };
+        let mut condition = Block {
+            stmts: Vec::new(),
+            tail: Some(Box::new(td.predicate.clone())),
+            span: td.span,
+        };
+        each_expr(&mut condition, &mut |e| {
+            if let Expr::Call { callee: name, .. } | Expr::Var(name, _) = e {
+                if is_fn(name) {
+                    let ty = || td.name.clone();
+                    found.entry(name.clone()).or_insert_with(ty);
+                }
+            }
+            true
+        });
+    }
+    found
+}
 
 /// The functions that `e` calls whatever its values are. A call in `n == 0 || f(n - 1)` can come
 /// to an end.

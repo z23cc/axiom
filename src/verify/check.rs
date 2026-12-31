@@ -450,6 +450,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
         fns,
         extern_fns,
         type_aliases,
+        condition_fns: conditions::condition_fns(m),
         traits,
         impl_methods,
         impl_traits,
@@ -813,6 +814,7 @@ struct Checker<'m> {
     fns: BTreeMap<String, &'m FnDef>,
     extern_fns: BTreeMap<String, ExternFnDef>,
     type_aliases: BTreeMap<String, RefinementTypeDef>,
+    condition_fns: BTreeMap<String, String>,
     traits: BTreeMap<String, TraitDef>,
     impl_methods: BTreeMap<(String, String), FnDef>,
     impl_traits: BTreeSet<(String, String)>,
@@ -1016,7 +1018,8 @@ impl Checker<'_> {
     }
 
     /// Adds a variable to `env`. In `T.push(x)` or `T[i]` the passes do not agree on what `T` is
-    /// if it is a variable and also one of the names refused here.
+    /// if it is a variable and also one of the names refused here. The condition of a type is
+    /// checked in the function with the value, where a variable would hide what it calls.
     pub(super) fn bind(
         &mut self,
         env: &mut BTreeMap<String, VarInfo>,
@@ -1026,13 +1029,14 @@ impl Checker<'_> {
         span: Span,
     ) {
         let other_meaning = if builtins::is_module(name) {
-            Some("a built-in module")
+            Some("a built-in module".to_string())
         } else if self.tables.contains_key(name) {
-            Some("a table")
+            Some("a table".into())
         } else if self.effects.contains_key(name) {
-            Some("an effect")
+            Some("an effect".into())
         } else {
-            None
+            let ty = self.condition_fns.get(name);
+            ty.map(|ty| format!("a function that the condition of type `{ty}` calls"))
         };
         if let Some(other_meaning) = other_meaning {
             self.error(
