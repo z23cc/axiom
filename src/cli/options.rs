@@ -183,7 +183,7 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
         ),
         // Editors add this option to the command of every language server.
         "lsp" => (0..=0, &[("--stdio", Switch)]),
-        "mcp" | "bench" => (0..=0, &[]),
+        "mcp" | "sessions" | "bench" => (0..=0, &[]),
         "compare" => (
             0..=0,
             &[("--arena", Switch), ("--quick", Switch), ("--json", Switch)],

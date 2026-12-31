@@ -1,0 +1,163 @@
+//! In-memory request handler for the line-oriented `axiom sessions` protocol.
+
+use super::{CommitError, Transaction, Workspace};
+use crate::patch::PatchOp;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{btree_map::Entry, BTreeMap};
+use std::fmt::Display;
+
+#[derive(Default)]
+pub struct Sessions {
+    workspace: Option<Workspace>,
+    active: BTreeMap<String, Transaction>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Request<'a> {
+    Open { source: String },
+    Begin { session: &'a str },
+    Patch(#[serde(borrow)] Edit<'a>),
+    Observe { session: &'a str, name: &'a str },
+    Read { session: &'a str },
+    Commit { session: &'a str },
+    Abort { session: &'a str },
+    Head { name: Option<&'a str> },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Edit<'a> {
+    ReplaceBody {
+        session: &'a str,
+        fn_name: String,
+        code: String,
+    },
+    FillHole {
+        session: &'a str,
+        fn_name: String,
+        hole_id: String,
+        code: String,
+    },
+}
+
+fn error(code: &str, message: impl Display) -> Value {
+    json!({"ok": false, "error": {"code": code, "message": message.to_string()}})
+}
+
+fn unknown_session() -> Value {
+    error("unknown_session", "no active session with this name")
+}
+
+fn commit_error(err: CommitError) -> Value {
+    match err {
+        CommitError::Conflict { ref symbol } => {
+            let mut response = error("conflict", &err);
+            response["error"]["symbol"] = json!(symbol);
+            response
+        }
+        CommitError::Rejected(_) => error("rejected", err),
+        CommitError::Foreign => error("foreign", err),
+        CommitError::Empty => error("empty", err),
+    }
+}
+
+impl Sessions {
+    /// Handle one decoded JSON request. Keep the same handler for the entire stream.
+    pub fn handle(&mut self, request: &Value) -> Value {
+        match Request::deserialize(request) {
+            Ok(request) => self.dispatch(request).unwrap_or_else(|err| err),
+            Err(err) => error("invalid_request", err),
+        }
+    }
+
+    fn dispatch(&mut self, request: Request<'_>) -> Result<Value, Value> {
+        use Request::*;
+        match (self.workspace.as_ref(), request) {
+            (Some(_), Open { .. }) => return Err(error("already_open", "workspace already open")),
+            (None, Open { source }) => {
+                let workspace = Workspace::new(source).map_err(|e| error("invalid_source", e))?;
+                let revision = workspace.snapshot().revision();
+                self.workspace = Some(workspace);
+                return Ok(json!({"ok": true, "revision": revision}));
+            }
+            (None, _) => return Err(error("not_open", "open a workspace first")),
+            (Some(workspace), Begin { session }) => {
+                if session.trim().is_empty() {
+                    return Err(error("invalid_request", "session name cannot be blank"));
+                }
+                let Entry::Vacant(slot) = self.active.entry(session.to_owned()) else {
+                    return Err(error("duplicate_session", "session already active"));
+                };
+                let tx = slot.insert(workspace.begin());
+                return Ok(json!({"ok": true, "base_revision": tx.base_revision()}));
+            }
+            (_, Patch(edit)) => {
+                let (session, op) = match edit {
+                    Edit::ReplaceBody {
+                        session,
+                        fn_name,
+                        code,
+                    } => (
+                        session,
+                        PatchOp::ReplaceBody {
+                            fn_name,
+                            body_src: code,
+                        },
+                    ),
+                    Edit::FillHole {
+                        session,
+                        fn_name,
+                        hole_id,
+                        code,
+                    } => (
+                        session,
+                        PatchOp::FillHole {
+                            fn_name,
+                            hole_id,
+                            expr_src: code,
+                        },
+                    ),
+                };
+                self.active
+                    .get_mut(session)
+                    .ok_or_else(unknown_session)?
+                    .patch(op)
+                    .map_err(|e| error("rejected", e))?;
+            }
+            (_, Observe { session, name }) => {
+                self.active
+                    .get_mut(session)
+                    .ok_or_else(unknown_session)?
+                    .observe(name)
+                    .map_err(|e| error("rejected", e))?;
+            }
+            (_, Read { session }) => {
+                let tx = self.active.get(session).ok_or_else(unknown_session)?;
+                return Ok(json!({
+                    "ok": true, "base_revision": tx.base_revision(), "source": tx.source()
+                }));
+            }
+            (Some(workspace), Commit { session }) => {
+                let tx = self.active.remove(session).ok_or_else(unknown_session)?;
+                let snapshot = workspace.commit(tx).map_err(commit_error)?;
+                return Ok(json!({"ok": true, "revision": snapshot.revision()}));
+            }
+            (_, Abort { session }) => {
+                self.active.remove(session).ok_or_else(unknown_session)?;
+            }
+            (Some(workspace), Head { name }) => {
+                let snapshot = workspace.snapshot();
+                let mut response = json!({
+                    "ok": true, "revision": snapshot.revision(), "source": snapshot.source()
+                });
+                if let Some(name) = name {
+                    response["version"] = json!(snapshot.version(name));
+                }
+                return Ok(response);
+            }
+        }
+        Ok(json!({"ok": true}))
+    }
+}
