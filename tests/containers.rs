@@ -1126,6 +1126,28 @@ fn a_change_of_a_copy_of_an_element_is_refused() {
 }
 
 #[test]
+fn replacing_a_vector_row_through_a_mut_argument_is_refused() {
+    for call in ["reset(mut v[0])", "forward(mut v[0])"] {
+        let source = format!(
+            "module m
+             fn reset(mut row: Vec<u64>) -> unit {{ row = [7]; }}
+             fn forward(mut row: Vec<u64>) -> unit {{ reset(mut row); }}
+             fn f() -> u64 {{
+                 let mut v: Vec<Vec<u64>> = [[1]];
+                 {call};
+                 v[0].get(0)
+             }}"
+        );
+        let mut found = check_module(&parse_module(&source).expect(call)).diagnostics;
+        found.retain(|d| d.severity == "ERROR");
+        assert!(
+            matches!(&found[..], [d] if d.code == "CHANGE_OF_COPY"),
+            "{call}: {found:?}"
+        );
+    }
+}
+
+#[test]
 fn a_change_that_reaches_its_place_is_kept() {
     let cases = [
         // An element that is a container, or that has one.
