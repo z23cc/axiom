@@ -564,6 +564,19 @@ fn main() -> u64 { f(None) }
 }
 
 #[test]
+fn the_interpreter_prints_a_type_as_the_program_writes_it() {
+    let source = r#"module show
+enum E { A { n: u64 }, B }
+struct Bx<T> { v: T }
+struct R { o: Option<E>, b: Bx<u64> }
+fn main() -> R { R { o: Option<E>.Some { value: E.A { n: 4 } }, b: Bx<u64> { v: 3 } } }
+"#;
+    let (out, _) = support::cli(source, &["run"], 0);
+    let value = "=> R { b: Bx<u64> { v: 3 }, o: Option<E>.Some { value: E.A { n: 4 } } }";
+    assert!(out.trim_end().ends_with(value), "{out}");
+}
+
+#[test]
 fn a_compiled_program_names_the_line_of_a_union_that_does_not_say_its_type() {
     const ENUM: &str = "use an enum with a variant for each";
     // Wasm refuses the value in `main`, before the function that gets it.
