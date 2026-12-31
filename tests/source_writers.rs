@@ -305,6 +305,53 @@ pub fn part(c: bool, d: u64) -> u64 ensures |r| { r <= 10 } { if c { 10 / d } el
     assert_none(faults);
 }
 
+#[test]
+fn only_a_caller_that_does_not_meet_the_new_precondition_stops_the_write() {
+    let lib = "module lib\npub fn div(a: u64, b: u64) -> u64 { a / b }\n";
+    let mut faults = Vec::new();
+    for (caller, written) in [
+        ("fn g() -> u64 { div(8, 2) }", true),
+        ("fn g(b: u64) -> u64 requires { b > 3 } { div(8, b) }", true),
+        ("fn g(b: u64) -> u64 { div(8, b) }", false),
+        ("fn g() -> u64 { div(8, 2) + }", false),
+    ] {
+        for command in ["infer-specs", "heal"] {
+            let top = format!("module top\nimport lib;\n{caller}\n");
+            let folder = Folder::new(&[("lib.ax", lib), ("top.ax", &top)]);
+            let (code, out) = folder.axiom(&format!("{command} lib.ax --write"));
+            let text = folder.read("lib.ax");
+            let right = if written {
+                code == Some(0) && text.contains("requires { b != 0 }") && folder.checks("top.ax")
+            } else {
+                code == Some(1) && text == lib && out.contains("top.ax")
+            };
+            if !right {
+                faults.push(format!("{command}, {caller}: exit {code:?}\n{out}\n{text}"));
+            }
+        }
+    }
+    assert_none(faults);
+}
+
+fn half(a: u64, b: u64) -> u64 // note
+\t{ a / b }
+";
+    let mut faults = Vec::new();
+    for command in ["infer-specs", "heal"] {
+        let folder = Folder::new(&[("m.ax", old)]);
+        let (code, out) = folder.axiom(&format!("{command} m.ax --write"));
+        assert_eq!(code, Some(0), "{command}: {out}");
+        let text = folder.read("m.ax");
+        let is_clause =
+            |line: &&str| line.starts_with("    requires { ") || line.starts_with("    ensures |");
+        let (clauses, rest): (Vec<&str>, Vec<&str>) = text.lines().partition(is_clause);
+        if clauses.len() < 5 || rest != old.lines().collect::<Vec<_>>() {
+            faults.push(format!("{command}:\n{text}"));
+        }
+    }
+    assert_none(faults);
+}
+
 /// A library and, in a folder beside it, a program that calls it in the wrong order. The library
 /// has a link to its own parent folder and one to nothing, and with `linked` one to the program.
 #[cfg(unix)]
