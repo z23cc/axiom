@@ -494,3 +494,19 @@ fn function_and_loop_decreases_require_numeric_measures() {
     }";
     assert!(contract_errors(valid).is_empty(), "{valid}");
 }
+
+#[test]
+fn old_follows_the_enclosing_contract_through_nested_blocks() {
+    for clause in ["requires", "ensures"] {
+        for body in [
+            "old(x) == x",
+            "if true { old(x) == x } else { false }",
+            "if true { let y = old(x); y == x } else { false }",
+        ] {
+            let item = format!("fn f(x: u64) {clause} {{ {body} }} {{}}");
+            assert!(contract_errors(&item).is_empty(), "{item}");
+        }
+    }
+    let outside = "fn f(x: u64) -> u64 { if true { old(x) } else { x } }";
+    assert_eq!(contract_errors(outside), ["OLD_OUTSIDE_CONTRACT"]);
+}

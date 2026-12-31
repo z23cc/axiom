@@ -169,17 +169,19 @@ impl Checker<'_> {
             Expr::StrLit(_, _) => TypeExpr::Str,
             Expr::UnitLit(_) => TypeExpr::Unit,
             Expr::Old(inner, span) => {
-                if !in_contract {
+                // A nested block can reset the local expression flag, but the
+                // enclosing contract still defines the entry snapshot.
+                if !self.in_contract {
                     self.error(
                         "OLD_OUTSIDE_CONTRACT",
                         &f.name,
                         *span,
-                        "`old(...)` can only be used inside `ensures` contract clauses".into(),
+                        "`old(...)` can only be used inside a contract clause".into(),
                         vec![],
                     );
                 }
                 self.check_old(inner, f, env, *span);
-                self.check_expr(inner, f, active_tier, env, expected, in_contract)
+                self.check_expr(inner, f, active_tier, env, expected, self.in_contract)
             }
             Expr::Hole { name, span } => {
                 self.hole_counter += 1;
