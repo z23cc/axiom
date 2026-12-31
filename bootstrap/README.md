@@ -63,6 +63,11 @@ The LLVM backend also supports signed 64-bit integers and local named
 structs with `u64` and `bool` fields. Signed arithmetic and structs are
 outside the self-hosted prover's supported subset.
 
+The LLVM subset accepts up to 80 payload-free enum types per compilation.
+Ordinary functions can pass and return enum values. A function-tail
+`match` must list every variant exactly once. The selected arm computes
+its result before local vectors are released.
+
 Single-column `u64` tables support `fill_seq`, `map_gpu`, `add_all` and
 `sum`. The bootstrap compiler runs these operations on the CPU, including
 `map_gpu`. The ten-million-row example checks the numeric result only.

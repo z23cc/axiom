@@ -906,7 +906,7 @@ fn emit_ret(value: u64, live: u64)
     Out.str("\n");
 }
 
-fn emit_enum_match(nid: u64)
+fn emit_enum_match(nid: u64, live: u64)
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     let value = emit_expr(AstNodes[nid].a);
@@ -934,7 +934,7 @@ fn emit_enum_match(nid: u64)
     while cur != 0 {
         let arm = ListItems[cur].node_id;
         emit_label(AstNodes[arm].f);
-        emit_ret(AstNodes[arm].b);
+        emit_ret(AstNodes[arm].b, live);
         cur = ListItems[cur].next;
     }
 }
@@ -970,7 +970,7 @@ fn emit_block(blk: u64, outer: u64) -> bool
             emit_ret(AstNodes[nid].a, live);
             return true;
         } else if k == 62 {
-            emit_enum_match(nid);
+            emit_enum_match(nid, live);
             return true;
         } else if k == 13 {
             if emit_if(nid, live) {

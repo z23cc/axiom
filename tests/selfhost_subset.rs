@@ -446,9 +446,9 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (3, p("", "if true { 1 } else { 2 }"), "t:4:13: a block with a value"),
         // Items.
         (2, p("struct P { x: i64 }", "1"), "t:2:15: only u64 and bool struct fields"),
-        (2, p("enum E { A }", "1"), "t:2:1: `enum` is not in"),
+        (2, p("enum E {}", "1"), "t:2:6: an enum without variants"),
         (2, p("test \"a\" { assert(true); }", "1"), "t:2:1: `test` is not in"),
-        (2, p("const X: u64 = 3;", "1"), "t:2:1: expected `fn`, `table`, `struct`, `trait` or `impl`"),
+        (2, p("const X: u64 = 3;", "1"), "t:2:1: expected `fn`, `table`, `struct`, `enum`, `trait` or `impl`"),
         (2, p("@memo", "1"), "t:2:1: `@` is not in"),
         (2, p("fn f<T>(x: T) -> u64 { 1 }", "1"), "t:2:5: expected `(`"),
         (2, p("fn f(x: u64) -> u64 decreases { x } { x }", "1"), "t:2:21: `decreases` is not in"),

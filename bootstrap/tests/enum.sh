@@ -21,10 +21,11 @@ fn probe(x: Signal) -> Signal uses { Console } {
 }
 
 fn score(x: Signal) -> u64 uses { Console } {
+    let weights = [7, 3, 2];
     match probe(x) {
-        Signal.Green => 7,
-        Signal.Red => 3,
-        Signal.Yellow => 2,
+        Signal.Green => weights.get(0),
+        Signal.Red => weights.get(1),
+        Signal.Yellow => weights.get(2),
     }
 }
 
@@ -53,6 +54,8 @@ if [ -n "${AXIOM:-}" ]; then
 fi
 
 "$compiler" --llvm "$out/traffic.ax" "$out/traffic.ll"
+# All three returning arms must release the vector after reading it.
+[ "$(grep -c 'call void @axiom_vec_drop(' "$out/traffic.ll")" -eq 3 ]
 set -- "$out/traffic.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/traffic"
 case $(uname -s) in
     Darwin) set -- "$@" -Wl,-dead_strip ;;
