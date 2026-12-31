@@ -162,6 +162,9 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     | "axiom_smap_with_capacity"
                     | "axiom_strbuf_with_capacity"
                         if args.len() == 1 => {}
+                    "axiom_vec_get_wide" | "axiom_vec_set_wide" | "axiom_vec_reserve_wide"
+                        if args.len() == 3 => {}
+                    "axiom_vec_push_wide" if args.len() == 2 => {}
                     "axiom_vec_reserve"
                     | "axiom_vec_u8_reserve"
                     | "axiom_map_reserve"
@@ -226,6 +229,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     | "axiom_vec_retain"
                     | "axiom_map_retain"
                     | "axiom_smap_retain"
+                    | "axiom_vec_last"
                     | "axiom_map_last"
                     | "axiom_smap_last"
                     | "axiom_strbuf_retain"
@@ -1110,11 +1114,6 @@ pub(super) fn emit_wasm_body_from_full_ssa(
 /// Why a program that uses `op` is refused.
 fn unsupported(op: &SsaOp) -> String {
     let what = match op {
-        SsaOp::RuntimeCall { callee, .. }
-            if callee.starts_with("axiom_vec_") && callee.ends_with("_wide") =>
-        {
-            "a vector of structs, enums or containers".into()
-        }
         SsaOp::RuntimeCall { callee, .. } => format!("the runtime function `{callee}`"),
         SsaOp::MethodCall { method, .. } => format!("the method `{method}`"),
         SsaOp::Call { callee, .. } => format!("the function `{callee}`"),

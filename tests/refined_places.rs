@@ -290,15 +290,8 @@ fn refuses(engine: &str, name: &str) -> bool {
     match name {
         "insert row" | "a row with a generic column" => engine != "interpreter",
         "the only column is a struct" => !["interpreter", "./llvm"].contains(&engine),
-        // Wasm has no tables, and no vector of an enum or of a vector.
-        "insert"
-        | "column"
-        | "column +="
-        | "vec of some"
-        | "alias, vec in vec push"
-        | "alias, vec in vec lit"
-        | "u32 vec in vec"
-        | "a vector without a type" => engine == "Wasm",
+        // Wasm has no tables.
+        "insert" | "column" | "column +=" => engine == "Wasm",
         _ => false,
     }
 }

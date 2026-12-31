@@ -52,6 +52,9 @@ pub(super) enum RtHelper {
     VecU8WithCap,
     VecGrow,
     VecU8Grow,
+    VecReserveWords,
+    VecWidePush,
+    VecWideAt,
     Retain,
     Last,
     VecDrop,
@@ -154,7 +157,11 @@ impl RtHelper {
                 (vec![VAL_I64], vec![])
             }
             RtHelper::SortRange(_) => (vec![VAL_I32, VAL_I32], vec![]),
-            RtHelper::VecSlice => (vec![VAL_I64, VAL_I64, VAL_I64], vec![VAL_I64]),
+            RtHelper::VecReserveWords => (vec![VAL_I32, VAL_I64], vec![]),
+            RtHelper::VecWidePush => (vec![VAL_I64, VAL_I64], vec![VAL_I64]),
+            RtHelper::VecWideAt | RtHelper::VecSlice => {
+                (vec![VAL_I64, VAL_I64, VAL_I64], vec![VAL_I64])
+            }
             RtHelper::AddU64
             | RtHelper::AddI64
             | RtHelper::SubU64
@@ -236,7 +243,8 @@ impl RtHelper {
             HostAlloc => &[FromHost, Alloc],
             HostStrAlloc => &[FromHost, StrAlloc],
             StrCopy => &[Alloc, CopyWords],
-            VecGrow | VecU8Grow | StrBufReserve => &[Alloc, CopyWords, Free],
+            VecWidePush => &[VecReserveWords],
+            VecGrow | VecU8Grow | VecReserveWords | StrBufReserve => &[Alloc, CopyWords, Free],
             VecPush => &[VecGrow],
             VecSort(SortKey::U64) => &[SortRange(SortKey::U64)],
             VecSort(SortKey::F64) => &[SortRange(SortKey::F64)],
@@ -388,6 +396,13 @@ impl WasmRtHelpers {
                 self.idx(RtHelper::Free),
                 helper == RtHelper::VecU8Grow,
             ),
+            RtHelper::VecReserveWords => emit_vec_reserve_words(
+                self.idx(RtHelper::Alloc),
+                self.idx(RtHelper::CopyWords),
+                self.idx(RtHelper::Free),
+            ),
+            RtHelper::VecWideAt => emit_vec_wide_at(),
+            RtHelper::VecWidePush => emit_vec_wide_push(self.idx(RtHelper::VecReserveWords)),
             RtHelper::Retain => memory::emit_retain(),
             RtHelper::Last => memory::emit_last(),
             RtHelper::VecDrop => memory::emit_drop(self.idx(RtHelper::Free), VEC_DATA),
@@ -1019,7 +1034,30 @@ fn emit_vec_grow(alloc_idx: u32, copy_idx: u32, free_idx: u32, packed: bool) -> 
     a.i64_const(8);
     a.local_set(1);
     a.end();
-    push_vec_block_size(&mut a, 1, packed);
+    resize_vec(&mut a, alloc_idx, copy_idx, free_idx, packed);
+    a.finish(&[VAL_I64, VAL_I32, VAL_I32])
+}
+
+/// `(vec: i32, capacity: i64) -> ()` in words.
+fn emit_vec_reserve_words(alloc_idx: u32, copy_idx: u32, free_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // Check before multiplying by 8. Alloc checks the resulting byte size.
+    a.local_get(1);
+    a.trap_unless_u32();
+    a.local_get(1);
+    a.local_get(0);
+    a.i32_load(8);
+    a.i64_extend_i32_u();
+    a.i64_gt_u();
+    a.if_void();
+    resize_vec(&mut a, alloc_idx, copy_idx, free_idx, false);
+    a.end();
+    a.finish(&[VAL_I32, VAL_I32])
+}
+
+/// Locals 0=header, 1=new capacity in words or bytes, 2=new block, 3=old block.
+fn resize_vec(a: &mut WasmAsm, alloc_idx: u32, copy_idx: u32, free_idx: u32, packed: bool) {
+    push_vec_block_size(a, 1, packed);
     a.local_get(0);
     a.call(alloc_idx);
     a.local_set(2);
@@ -1051,7 +1089,86 @@ fn emit_vec_grow(alloc_idx: u32, copy_idx: u32, free_idx: u32, packed: bool) -> 
     a.local_get(1);
     a.i32_wrap_i64();
     a.i32_store(8);
-    a.finish(&[VAL_I64, VAL_I32, VAL_I32])
+}
+
+/// Pushes the address of word `offset` in the vector at `header`.
+fn vec_word_address(a: &mut WasmAsm, header: u32, offset: u32) {
+    a.local_get(header);
+    a.i32_load(0);
+    a.i64_extend_i32_u();
+    a.local_get(offset);
+    a.i64_const(3);
+    a.i64_shl();
+    a.i64_add();
+}
+
+/// `(vec, index, words) -> address`. Check in elements before multiplying: an
+/// out-of-range u64 index could otherwise wrap back into the vector.
+fn emit_vec_wide_at() -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    a.local_get(1);
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(3);
+    a.i32_load(4);
+    a.i64_extend_i32_u();
+    a.local_get(2);
+    a.i64_div_u();
+    a.i64_ge_u();
+    a.if_void();
+    a.unreachable();
+    a.end();
+    a.local_get(1);
+    a.local_get(2);
+    a.i64_mul();
+    a.local_set(1);
+    vec_word_address(&mut a, 3, 1);
+    a.finish(&[VAL_I32])
+}
+
+/// `(vec, words) -> address`. The SSA Store fills the whole slot at this address.
+fn emit_vec_wide_push(reserve: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // locals: 2=header, 3=old length, 4=new length, 5=capacity (all counts in words)
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(2);
+    a.i32_load(4);
+    a.i64_extend_i32_u();
+    a.local_tee(3);
+    a.local_get(1);
+    a.i64_add();
+    a.local_tee(4);
+    a.local_get(2);
+    a.i32_load(8);
+    a.i64_extend_i32_u();
+    a.local_tee(5);
+    a.i64_gt_u();
+    a.if_void();
+    a.local_get(5);
+    a.i64_const(1);
+    a.i64_shl();
+    a.local_tee(5);
+    a.i64_eqz();
+    a.if_void();
+    a.i64_const(16);
+    a.local_set(5);
+    a.end();
+    a.local_get(2);
+    a.local_get(4);
+    a.local_get(5);
+    a.local_get(4);
+    a.local_get(5);
+    a.i64_gt_u();
+    a.select();
+    a.call(reserve);
+    a.end();
+    a.local_get(2);
+    a.local_get(4);
+    a.i32_wrap_i64();
+    a.i32_store(4);
+    vec_word_address(&mut a, 2, 3);
+    a.finish(&[VAL_I32, VAL_I64, VAL_I64, VAL_I64])
 }
 
 /// `(capacity: i64) -> (vec: i64)`: header `[data: i32, len: i32, cap: i32, pad: i32]`.

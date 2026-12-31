@@ -91,8 +91,7 @@ fn nested_integer_vectors_with_mixed_signs_need_an_explicit_type() {
                 "module m fn main() -> u64 {{ let v: Vec<Vec<{ty}>> = {rows};
                  if v.get(1).get(1) < 0 {{ 1 }} else {{ 0 }} }}"
             );
-            // Wasm does not support nested vectors.
-            engines::runs(&source, engines::ALL, &expected.to_string());
+            engines::agree(&source, expected);
         }
     }
 }

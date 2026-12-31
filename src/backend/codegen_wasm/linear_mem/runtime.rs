@@ -449,6 +449,20 @@ pub(super) fn emit_wasm_runtime_call(
             code.push(0x10);
             write_u32_leb(code, rt_helpers.require(RtHelper::VecNew, mem_pool));
         }
+        SsaOp::RuntimeCall { callee, args } if callee == "axiom_vec_reserve_wide" => {
+            has_result = false;
+            get(&args[0].1, code)?;
+            code.push(0xA7); // i32.wrap_i64
+            get(&args[1].1, code)?;
+            get(&args[2].1, code)?;
+            code.push(0x10);
+            write_u32_leb(code, rt_helpers.require(RtHelper::MulU64, mem_pool));
+            code.push(0x10);
+            write_u32_leb(
+                code,
+                rt_helpers.require(RtHelper::VecReserveWords, mem_pool),
+            );
+        }
         SsaOp::RuntimeCall { callee, args }
             if matches!(callee.as_str(), "axiom_vec_push" | "axiom_vec_u8_push") =>
         {
@@ -1202,6 +1216,10 @@ pub(super) fn emit_wasm_runtime_call(
                     | "axiom_smap_remove"
                     | "axiom_smap_keys"
                     | "axiom_smap_values"
+                    | "axiom_vec_get_wide"
+                    | "axiom_vec_set_wide"
+                    | "axiom_vec_push_wide"
+                    | "axiom_vec_last"
                     | "axiom_map_last"
                     | "axiom_smap_last"
             ) =>
@@ -1242,7 +1260,9 @@ pub(super) fn emit_wasm_runtime_call(
                 "axiom_smap_get" => (RtHelper::SMapGet, false),
                 "axiom_smap_has" => (RtHelper::SMapHas, false),
                 "axiom_smap_remove" => (RtHelper::SMapRemove, false),
-                "axiom_map_last" | "axiom_smap_last" => (RtHelper::Last, false),
+                "axiom_vec_get_wide" | "axiom_vec_set_wide" => (RtHelper::VecWideAt, false),
+                "axiom_vec_push_wide" => (RtHelper::VecWidePush, false),
+                "axiom_vec_last" | "axiom_map_last" | "axiom_smap_last" => (RtHelper::Last, false),
                 _ => unreachable!(),
             };
             let helper_idx = rt_helpers.require(helper, mem_pool);
