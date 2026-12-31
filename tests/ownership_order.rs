@@ -513,3 +513,137 @@ fn a_pipeline_does_not_end_the_temporaries_of_its_statement() {
         7,
     );
 }
+
+#[test]
+fn a_vector_literal_in_an_expression_ends_with_its_statement() {
+    for (body, events, result) in [
+        (
+            "let n = [mk(1), mk(2)].len() + p(7); p(8); n",
+            &["make 1", "make 2", "p 7", "drop 1", "drop 2", "p 8"][..],
+            9,
+        ),
+        (
+            "let mut n = 0; n = [mk(1)].len() + p(7); p(8); n",
+            &["make 1", "p 7", "drop 1", "p 8"],
+            8,
+        ),
+        (
+            "let mut s = 0; for i in 0..2 { let n = [mk(1)].len(); p(i); s = s + n; } s",
+            &["make 1", "drop 1", "p 0", "make 1", "drop 1", "p 1"],
+            2,
+        ),
+        (
+            "let x = match [mk(1)].len() { 1 => p(8), _ => 0 }; p(9); x",
+            &["make 1", "p 8", "drop 1", "p 9"],
+            8,
+        ),
+        (
+            "let n = [[look(mk(1))], [2]].len() + p(7); p(8); n",
+            STATEMENT,
+            9,
+        ),
+    ] {
+        trace(
+            &format!("fn main() -> u64 uses {{ Console }} {{ {body} }}"),
+            events,
+            result,
+        );
+    }
+}
+
+#[test]
+fn what_a_pass_lifts_out_of_a_condition_or_bound_ends_before_the_branch() {
+    for (body, events, result) in [
+        (
+            "if [mk(1)].len() == 1 { p(8) } else { 0 }",
+            &["make 1", "drop 1", "p 8"][..],
+            8,
+        ),
+        (
+            "let mut x = 0; if [mk(1)].len() == 1 { x = p(8); } x",
+            &["make 1", "drop 1", "p 8"],
+            8,
+        ),
+        (
+            "if look(mk(1)) + (0..3).sum() == 4 { p(8) } else { 0 }",
+            &["make 1", "use 1", "drop 1", "p 8"],
+            8,
+        ),
+        (
+            "let mut s = 0; for i in 0..[mk(1)].len() + 1 { s += p(1); } s",
+            &["make 1", "drop 1", "p 1", "p 1"],
+            2,
+        ),
+        (
+            "let mut s = 0; for i in 0..look(mk(1)) + (0..2).sum() { s += p(1); } s",
+            &["make 1", "use 1", "drop 1", "p 1", "p 1"],
+            2,
+        ),
+    ] {
+        trace(
+            &format!("fn main() -> u64 uses {{ Console }} {{ {body} }}"),
+            events,
+            result,
+        );
+    }
+}
+
+#[test]
+fn what_runs_before_a_callback_lives_as_long_as_the_call() {
+    let program = |body: &str| {
+        format!(
+            "fn bump(mut k: u64) -> u64 uses {{ Console }} {{ k += 1; p(7) }}
+             fn ap(a: u64, f: fn(u64) -> u64, b: u64) -> u64 {{ f(a) + b }}
+             impl R {{
+                 fn ap(self, a: u64, f: fn(u64) -> u64, b: u64) -> u64 uses {{ Console }} {{
+                     look(self) + f(a) + b
+                 }}
+             }}
+             fn main() -> u64 uses {{ Console }} {{ let mut k = 1; let x = {body}; p(8); x }}"
+        )
+    };
+    trace(
+        &program("ap(look(mk(1)), |a| a + k, bump(mut k))"),
+        STATEMENT,
+        9,
+    );
+    trace(
+        &program("mk(2).ap(look(mk(1)), |a| a + k, bump(mut k))"),
+        &[
+            "make 2", "make 1", "use 1", "p 7", "use 2", "drop 1", "drop 2", "p 8",
+        ],
+        11,
+    );
+    trace(
+        &program("mk(2).ap(3, |a| a + k, bump(mut k)) + p(6)"),
+        &["make 2", "p 7", "use 2", "p 6", "drop 2", "p 8"],
+        19,
+    );
+}
+
+#[test]
+fn a_checked_compound_assignment_is_one_statement() {
+    trace(
+        "type Pct = u64 where self <= 100;
+         fn main() -> u64 uses { Console } {
+             let mut v: Vec<Pct> = [5, 5]; v[look(mk(1))] += p(7); p(8); v[1] + 1
+         }",
+        STATEMENT,
+        13,
+    );
+}
+
+#[test]
+fn a_proven_result_after_a_literal_in_a_condition_holds_in_compiled_code() {
+    proven(
+        "table Log { id: u64 }
+         struct R { id: u64 }
+         impl Drop for R { fn drop(self) uses { Log } { Log.insert(self.id); } }
+         fn look(r: R) -> u64 { r.id }
+         fn f() -> u64 uses { Log } requires { Log.len() == 0 } ensures |r| { r == 1 } {
+             if [look(new R { id: 1 }), 5].len() == 2 { Log.len() } else { 9 }
+         }
+         fn main() -> u64 uses { Log } { f() }",
+        "1",
+    );
+}

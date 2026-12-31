@@ -225,7 +225,7 @@ impl Names<'_> {
     fn open_block(&mut self, b: &mut Block) {
         // Record parser expansions before renaming their temporaries or
         // lowering an individual field into more than one statement.
-        crate::opt::drop_pass::mark_tuple_fields(&mut b.stmts);
+        crate::opt::drop_pass::mark_statement_parts(&mut b.stmts);
         for stmt in &mut b.stmts {
             self.stmt(stmt);
         }

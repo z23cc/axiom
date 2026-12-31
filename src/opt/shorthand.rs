@@ -21,7 +21,7 @@ use crate::verify::expr_ty::{
     closure_sig, hides_fn, pipeline_elem_ty, vec_elem_arg, vec_elem_ty, DeclaredTypes, TryKind,
     VarTy,
 };
-pub(crate) use places::check_places;
+pub(crate) use places::{check_places, is_compound_part};
 use places::{Callee, Known};
 use std::collections::{BTreeMap, BTreeSet};
 

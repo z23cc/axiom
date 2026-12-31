@@ -8,7 +8,7 @@ use super::dead_columns::{MadeHere, INDEX_CHECK};
 use super::replaced::{names_in, ReplacedParams};
 use super::walk::{expr_parts, stmt_parts, Part};
 use super::*;
-use crate::opt::drop_pass::boundary;
+use crate::opt::drop_pass::{boundary, run_before};
 use crate::opt::mono::REFUSED_CALL;
 use crate::verify::expr_ty::{closure_sig, hides_fn, vec_elem_ty, VarTy};
 
@@ -434,7 +434,7 @@ impl<'p> Lowering<'p> {
             _ => {
                 let mut stmts = Vec::new();
                 self.pack_after(e, layout, first, &mut stmts);
-                in_block(e, stmts);
+                run_before(stmts, e);
             }
         }
     }
@@ -803,7 +803,7 @@ impl<'p> Lowering<'p> {
         self.elements[element].used = (0..self.elements[element].layout.columns.len()).collect();
         stmts.extend(self.finish_read(read));
         let mut value = self.whole_struct(element, span);
-        in_block(&mut value, stmts);
+        run_before(stmts, &mut value);
         value
     }
 
@@ -1194,7 +1194,7 @@ impl<'p> Lowering<'p> {
                     let id = self.bind_vector(vector, &layout, "side", &mut stmts);
                     **side = Expr::Var(self.vectors[id].columns[0].clone(), span);
                 }
-                in_block(e, stmts);
+                run_before(stmts, e);
             }
             Expr::Call { .. } | Expr::MethodCall { .. } | Expr::MethodCallExpr { .. } => {
                 self.call_for_value(e)
@@ -1303,7 +1303,7 @@ impl<'p> Lowering<'p> {
                 let value = self.vector_method(id, &method, args, span, &mut stmts);
                 let layout = &self.vectors[id].layout;
                 *e = value.unwrap_or_else(|| refused_method(&method, layout, span));
-                in_block(e, stmts);
+                run_before(stmts, e);
                 return;
             }
         }
@@ -1321,7 +1321,7 @@ impl<'p> Lowering<'p> {
                 let args = std::mem::take(args);
                 let value = self.vector_method(id, method, args, span, &mut stmts);
                 *e = value.unwrap_or_else(|| refused_method(method, &layout, span));
-                in_block(e, stmts);
+                run_before(stmts, e);
                 return;
             }
         }
@@ -1370,7 +1370,7 @@ impl<'p> Lowering<'p> {
             }
             _ => {}
         }
-        in_block(e, stmts);
+        run_before(stmts, e);
     }
 
     fn args(&mut self, args: &mut Vec<CallArg>, sig: Option<&Signature>, out: &mut Vec<Stmt>) {
@@ -1503,14 +1503,6 @@ fn var_name(var: &Expr) -> &str {
     match var {
         Expr::Var(name, _) => name,
         _ => unreachable!("not a variable"),
-    }
-}
-
-fn in_block(e: &mut Expr, mut stmts: Vec<Stmt>) {
-    if !stmts.is_empty() {
-        stmts.insert(0, boundary(true, e.span()));
-        let unit = Expr::UnitLit(e.span());
-        *e = std::mem::replace(e, unit).in_block(stmts);
     }
 }
 

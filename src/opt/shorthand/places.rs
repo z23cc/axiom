@@ -16,6 +16,11 @@ const RESULT: &str = "$result";
 const KEY: &str = "$key";
 const BY: &str = "$by";
 
+/// Whether `write_out` made this variable.
+pub(crate) fn is_compound_part(name: &str) -> bool {
+    matches!(name, KEY | BY)
+}
+
 /// Whether a proof has an obligation of its own for a place.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Known {

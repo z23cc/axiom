@@ -14,6 +14,7 @@
 use super::captures::{self, free_vars, needs_function, ClosureParts, LastChanges};
 use super::ergonomics::Locals;
 use super::*;
+use crate::opt::drop_pass::run_before;
 use crate::opt::egraph::collect_expr_mutated_vars;
 use crate::opt::operands::is_place;
 use crate::opt::walk::{each_expr, expr_parts, Part};
@@ -936,10 +937,7 @@ impl<'t> Closures<'t> {
             Ok(copy) => {
                 *name = copy;
                 self.args(args, scope);
-                if !first.is_empty() {
-                    let unit = Expr::UnitLit(span);
-                    *call = std::mem::replace(call, unit).in_block(first);
-                }
+                run_before(first, call);
             }
             Err(reason) => *call = refused(name, &reason, span),
         }
@@ -1077,12 +1075,8 @@ impl<'t> Closures<'t> {
         scope.callbacks.extend(handlers);
         self.expr(body, scope);
         scope.callbacks = outer;
-        let body = std::mem::replace(&mut **body, Expr::UnitLit(span));
-        *e = if first.is_empty() {
-            body
-        } else {
-            body.in_block(first)
-        };
+        *e = std::mem::replace(&mut **body, Expr::UnitLit(span));
+        run_before(first, e);
     }
 }
 

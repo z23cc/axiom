@@ -4,6 +4,7 @@
 
 use super::captures::{keep_values, needs_function, LastChanges};
 use super::*;
+use crate::opt::drop_pass::run_before;
 use crate::opt::operands::is_constant;
 use crate::verify::expr_ty::{
     is_pipeline_method, pipeline_elem_ty, word_elem, DeclaredTypes, VarTy,
@@ -368,9 +369,8 @@ pub(super) fn typed_pipeline(
     // The source is an operand of the enclosing expression. A loop made
     // here must not turn it into a for-statement with an earlier lifetime.
     pipeline.bind_source(true, &mut run, |_| false);
-    run.insert(0, crate::opt::drop_pass::boundary(true, span));
     let name = format!("$pipeline_{}", pipeline.id);
-    let result = Expr::Var(name.clone(), span);
+    let mut result = Expr::Var(name.clone(), span);
     let assign = |op, value| Stmt::Assign {
         target: LValue::Var(name.clone(), span),
         op,
@@ -466,7 +466,9 @@ pub(super) fn typed_pipeline(
             let ignore =
                 |value, _: &TypeExpr| block(vec![Stmt::ExprStmt { expr: value, span }], span);
             run.push(pipeline.into_loop(ignore));
-            return Some(Expr::UnitLit(span).in_block(run));
+            let mut done = Expr::UnitLit(span);
+            run_before(run, &mut done);
+            return Some(done);
         }
         _ => {
             let call = |receiver: &str, method: &str, arg: Option<Expr>| Expr::MethodCall {
@@ -488,5 +490,6 @@ pub(super) fn typed_pipeline(
         }
     };
     run.push(looped);
-    Some(result.in_block(run))
+    run_before(run, &mut result);
+    Some(result)
 }

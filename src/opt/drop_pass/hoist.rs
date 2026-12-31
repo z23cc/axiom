@@ -415,16 +415,28 @@ impl Scope<'_, '_> {
         if marker(block.stmts.first()?) != Some(true) {
             return None;
         }
+        let result = match block.tail.as_deref() {
+            Some(Expr::Var(name, _)) => Some(name),
+            _ => None,
+        };
         let mut last = None;
         for (index, stmt) in block.stmts.iter_mut().enumerate().skip(1) {
             if marker(stmt).is_some() {
                 continue;
             }
-            let value = match stmt {
-                Stmt::Let { value, .. } | Stmt::ExprStmt { expr: value, .. } => value,
+            // What the block makes for itself lasts as long as the statement. Its result does not
+            // belong to it.
+            let (value, makes_owner) = match stmt {
+                Stmt::Let {
+                    name, ty, value, ..
+                } => {
+                    let is_owner = result != Some(name) && self.ctor(value, ty.as_ref()).is_some();
+                    (value, is_owner)
+                }
+                Stmt::ExprStmt { expr, .. } => (expr, false),
                 _ => break,
             };
-            if self.needs_place(value) {
+            if makes_owner || self.needs_place(value) {
                 last = Some(index);
             }
         }

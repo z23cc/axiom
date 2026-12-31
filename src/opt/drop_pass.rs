@@ -30,6 +30,17 @@ pub(super) fn boundary(start: bool, span: Span) -> Stmt {
     }
 }
 
+/// Makes `e` run `stmts` first, which a pass took out of it. They stay a part of the source
+/// statement of `e`, so what they own ends with it. No pass writes them to the block around `e`.
+pub(super) fn run_before(stmts: Vec<Stmt>, e: &mut Expr) {
+    if !stmts.is_empty() {
+        let span = e.span();
+        let value = std::mem::replace(e, Expr::UnitLit(span));
+        let stmts = [boundary(true, span)].into_iter().chain(stmts);
+        *e = value.in_block(stmts.collect());
+    }
+}
+
 pub(super) fn marker(stmt: &Stmt) -> Option<bool> {
     match stmt {
         Stmt::Let {
@@ -42,12 +53,16 @@ pub(super) fn marker(stmt: &Stmt) -> Option<bool> {
 }
 
 /// The parser evaluates tuple fields into temporaries before introducing
-/// the user's bindings. Only the field evaluations share a boundary.
-pub(super) fn mark_tuple_fields(stmts: &mut Vec<Stmt>) {
+/// the user's bindings. Only the field evaluations share a boundary. The key and the value of a
+/// checked `v[key] += value` are the same.
+pub(super) fn mark_statement_parts(stmts: &mut Vec<Stmt>) {
     fn group(stmt: &Stmt) -> Option<(u64, Span)> {
         let Stmt::Let { name, span, .. } = stmt else {
             return None;
         };
+        if crate::opt::shorthand::is_compound_part(name) {
+            return Some((0, *span));
+        }
         let (id, _) = name.strip_prefix("__tup_")?.rsplit_once('_')?;
         Some((id.parse().ok()?, *span))
     }

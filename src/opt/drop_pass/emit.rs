@@ -410,6 +410,17 @@ impl Scope<'_, '_> {
         }
     }
 
+    /// Moves the statements of a block that a pass made in front of the statement, which evaluates
+    /// `e` first and once. Their drops are in the block by now, so it has no use any more, and the
+    /// optimizer finds the same code as without it.
+    fn open_block(&mut self, e: &mut Expr) {
+        while let Some(block) = e.own_block() {
+            self.out.append(&mut block.stmts);
+            let value = block.tail.take().expect("the block has a value");
+            *e = *value;
+        }
+    }
+
     fn stmt(&mut self, mut stmt: Stmt) {
         let loop_mark = match stmt {
             Stmt::ParFor { .. } => PARALLEL_TURN,
@@ -506,6 +517,7 @@ impl Scope<'_, '_> {
             } => {
                 self.condition(cond);
                 self.eval(cond, true, *span);
+                self.open_block(cond);
                 self.inner(then_blk, self.vars.clone(), None);
                 if let Some(else_blk) = else_blk {
                     self.inner(else_blk, self.vars.clone(), None);
@@ -565,6 +577,10 @@ impl Scope<'_, '_> {
                 self.end_temps_since(of_statement);
                 self.eval(start, true, *span);
                 self.eval(end, true, *span);
+                self.open_block(start);
+                if is_constant(start) || matches!(start, Expr::Var(..)) {
+                    self.open_block(end);
+                }
                 self.inner(body, self.vars.clone(), Some((loop_mark.into(), *span)));
             }
             Stmt::Spawn { body, span } => self.spawn(body, *span),

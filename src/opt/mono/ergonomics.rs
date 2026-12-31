@@ -2,7 +2,7 @@ use super::loop_vectors::{gives_new_value, LoopBody, Names};
 use super::pipelines::{typed_pipeline, Pipeline};
 use super::*;
 use crate::opt::concurrent::collect_free_vars_expr;
-use crate::opt::drop_pass::boundary;
+use crate::opt::drop_pass::{boundary, run_before};
 use crate::opt::generic_fns::{lookup, Env};
 use crate::opt::operands::{
     cannot_fail, is_constant, move_out, only_reads, operands, InOrder, Role,
@@ -1176,11 +1176,7 @@ fn lower_ergo_in_place(
         counter,
         stats,
     );
-    if !literals.is_empty() {
-        literals.insert(0, boundary(true, e.span()));
-        let unit = Expr::UnitLit(e.span());
-        *e = std::mem::replace(e, unit).in_block(literals);
-    }
+    run_before(literals, e);
 }
 
 /// `lower_ergo_expr` for each of `operands`, which run in this order.
@@ -1247,15 +1243,16 @@ fn lower_ergo_expr(
             let tmp = format!("$veclit_{}", *counter);
             let vty = Some(vty);
             locals.vars.insert(tmp.clone(), vty.clone());
-            hoist.push(Stmt::Let {
+            let mut made = vec![Stmt::Let {
                 mutable: true,
                 name: tmp.clone(),
                 ty: vty,
                 value: new,
                 span: s,
-            });
-            hoist.extend(veclit_pushes(&tmp, elems, s));
+            }];
+            made.extend(veclit_pushes(&tmp, elems, s));
             *e = Expr::Var(tmp, s);
+            run_before(made, e);
         }
         Expr::TableIndex { table, key, span } if !table_names.contains(table) => {
             lower_ergo_expr(key, table_names, locals, bounds, hoist, counter, stats);
@@ -1286,7 +1283,8 @@ fn lower_ergo_expr(
             else_blk,
             ..
         } => {
-            lower_ergo_expr(cond, table_names, locals, bounds, hoist, counter, stats);
+            // A condition is a statement of its own.
+            lower_ergo_in_place(cond, table_names, locals, bounds, counter, stats);
             lower_ergo_block(then_blk, table_names, locals, bounds, counter, stats);
             lower_ergo_block(else_blk, table_names, locals, bounds, counter, stats);
         }
@@ -1917,18 +1915,11 @@ fn lower_ergo_block(
                 body,
                 ..
             } => {
-                lower_ergo_operands(
-                    [&mut *start, end].map(|e| (e, Role::Value)),
-                    table_names,
-                    locals,
-                    bounds,
-                    &mut hoist,
-                    counter,
-                    stats,
-                );
+                for bound in [&mut *start, end] {
+                    lower_ergo_in_place(bound, table_names, locals, bounds, counter, stats);
+                }
                 locals.vars.insert(var.clone(), Some(TypeExpr::U64));
                 lower_ergo_block(body, table_names, locals, bounds, counter, stats);
-                out.extend(hoist);
                 out.push(stmt);
                 if bounds.presize {
                     presize_fill(&mut out, bounds, stats);
@@ -1941,18 +1932,11 @@ fn lower_ergo_block(
                 body,
                 ..
             } => {
-                lower_ergo_operands(
-                    [&mut *start, end].map(|e| (e, Role::Value)),
-                    table_names,
-                    locals,
-                    bounds,
-                    &mut hoist,
-                    counter,
-                    stats,
-                );
+                for bound in [&mut *start, end] {
+                    lower_ergo_in_place(bound, table_names, locals, bounds, counter, stats);
+                }
                 locals.vars.insert(var.clone(), Some(TypeExpr::U64));
                 lower_ergo_block(body, table_names, locals, bounds, counter, stats);
-                out.extend(hoist);
                 out.push(stmt);
             }
             Stmt::If {
@@ -1961,20 +1945,11 @@ fn lower_ergo_block(
                 else_blk,
                 ..
             } => {
-                lower_ergo_expr(
-                    cond,
-                    table_names,
-                    locals,
-                    bounds,
-                    &mut hoist,
-                    counter,
-                    stats,
-                );
+                lower_ergo_in_place(cond, table_names, locals, bounds, counter, stats);
                 lower_ergo_block(then_blk, table_names, locals, bounds, counter, stats);
                 if let Some(eb) = else_blk {
                     lower_ergo_block(eb, table_names, locals, bounds, counter, stats);
                 }
-                out.extend(hoist);
                 out.push(stmt);
             }
             Stmt::While { cond, body, .. } => {
