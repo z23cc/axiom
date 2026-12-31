@@ -1,5 +1,5 @@
 use super::Transaction;
-use crate::ai::program::{Loaded, Program};
+use crate::ai::program::Loaded;
 use crate::frontend::fn_key::item_keys;
 use crate::incremental::IncrementalDb;
 use serde_json::{json, Value};
@@ -15,8 +15,8 @@ impl Transaction {
     pub fn dependents(&self, name: &str) -> Result<Value, String> {
         let (key, path) = self.require_function(name)?;
         let base = &self.base.snapshot;
-        let loaded = Program::load_virtual(base.entry(), self.files())?;
-        let (direct, callers) = self.callers(&loaded, |symbol| symbol == key);
+        let loaded = &self.analysis().program;
+        let (direct, callers) = self.callers(loaded, |symbol| symbol == key);
         Ok(json!({
             "name": key,
             "path": path,
@@ -51,11 +51,11 @@ impl Transaction {
             return Ok(reply);
         }
         let draft = self.draft.as_ref().ok_or("missing draft")?;
-        let loaded = Program::load_virtual(base.entry(), &draft.files)?;
-        let (direct, callers) = self.callers(&loaded, |name| self.writes.contains(name));
-        let original = Program::load_virtual(base.entry(), base.files())?;
-        let before = self.proofs(&original, &self.base.cache);
-        let after = self.proofs(&loaded, &draft.cache);
+        let loaded = &draft.analysis.program;
+        let (direct, callers) = self.callers(loaded, |name| self.writes.contains(name));
+        let original = &self.base.analysis.program;
+        let before = self.proofs(original, &self.base.analysis.cache);
+        let after = self.proofs(loaded, &draft.analysis.cache);
         for name in writes.into_iter().chain(callers.iter().copied()) {
             let old = before.get(name);
             let new = after.get(name);

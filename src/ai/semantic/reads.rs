@@ -1,5 +1,5 @@
 use super::Transaction;
-use crate::ai::program::{Loaded, Program};
+use crate::ai::program::Loaded;
 use crate::ast::Item;
 use crate::frontend::fn_key::item_keys;
 
@@ -26,9 +26,9 @@ impl Transaction {
     /// Returns the canonical names for this observation in sorted order.
     pub fn observe_transitive(&mut self, name: &str) -> Result<Vec<String>, String> {
         let (root, _) = self.require_function(name)?;
-        let loaded = Program::load_virtual(self.base.snapshot.entry(), self.files())?;
+        let loaded = &self.analysis().program;
         let module = loaded.whole();
-        let symbols = self.item_symbols(&loaded);
+        let symbols = self.item_symbols(loaded);
         let start = symbols
             .iter()
             .position(|&key| key == Some(root))

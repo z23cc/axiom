@@ -501,6 +501,13 @@ It uses the session's own base even if another writer has committed. Use
 `rebase` to refresh that base, `observe` to pin assumptions, and `preview`
 with commit guards to review the candidate for publication.
 
+Sessions share the verified program and its proof cache for each base.
+An accepted edit gives the draft its own pair. A rejected edit keeps the
+previous pair intact. Replaying against a newer head starts from that
+head's program, so changes to an imported helper are visible after rebase.
+Keeping drafts open retains their linked programs in memory. Checkpoints
+store source and metadata only. Restoring one rebuilds the program and proofs.
+
 ## Recover one function without rolling back its callers
 
 Save the `checkpoint` field from a trusted checkpoint response outside

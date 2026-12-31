@@ -1,4 +1,4 @@
-use super::{items::Replacement, symbols, Item, Program, Transaction};
+use super::{items::Replacement, symbols, Item, Transaction};
 use crate::{ai::lsp::virtual_rename, parser::parse_module, rewrite::Edits};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path};
@@ -31,7 +31,7 @@ impl Transaction {
         let (key, path) = self.require_function(name)?;
         let old = key.rsplit("::").next().unwrap();
         let id = base.symbol_id(key).ok_or("missing function identity")?;
-        let graph = Program::load_virtual(base.entry(), base.files())?;
+        let graph = &self.base.analysis.program;
         let mut changed = virtual_rename(&graph.ws, Path::new(path), old, new_name, |p| {
             p.to_str().is_some_and(|s| base.files().contains_key(s))
         })?;

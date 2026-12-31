@@ -192,13 +192,16 @@ impl Transaction {
                 ));
             }
         }
-        let before = Program::load_virtual(entry, self.files())?;
+        let before = &self.analysis().program;
         let after = Program::load_virtual(entry, &files)?;
         let mut cache = IncrementalDb::new();
-        let cache_hits = validate_graph(&before, &after, &mut cache, false, true)?;
+        let cache_hits = validate_graph(before, &after, &mut cache, false, true)?;
         self.draft = Some(Draft {
             files,
-            cache: Arc::new(cache),
+            analysis: Arc::new(Analysis {
+                program: after,
+                cache,
+            }),
             cache_hits,
         });
         self.test_appends.extend(appends);

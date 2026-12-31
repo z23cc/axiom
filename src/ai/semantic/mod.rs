@@ -19,7 +19,7 @@ mod storage;
 mod symbols;
 pub use snapshot::{Snapshot, SymbolWrite};
 
-use crate::ai::program::Program;
+use crate::ai::program::{Loaded, Program};
 use crate::ast::Item;
 use crate::incremental::IncrementalDb;
 use crate::patch::{apply_patch_op, validate_graph, PatchOp};
@@ -33,10 +33,16 @@ pub struct Workspace {
     retries: Mutex<()>,
 }
 
+// Keep the linked program and proof cache from the same successful validation.
+struct Analysis {
+    program: Loaded,
+    cache: IncrementalDb,
+}
+
 #[derive(Clone)]
 struct Head {
     snapshot: Snapshot,
-    cache: Arc<IncrementalDb>,
+    analysis: Arc<Analysis>,
     barriers: holes::Barriers,
     last_structure: u64,
 }
@@ -51,7 +57,7 @@ struct Edit {
 #[derive(Clone)]
 struct Draft {
     files: Files,
-    cache: Arc<IncrementalDb>,
+    analysis: Arc<Analysis>,
     cache_hits: usize,
 }
 
@@ -123,10 +129,10 @@ fn independent_bodies(edits: &[Edit]) -> Option<BTreeMap<&str, BTreeMap<&str, &s
 fn validated(
     entry: &str,
     sources: &Files,
-    cache: &IncrementalDb,
+    analysis: &Analysis,
     edits: &[Edit],
 ) -> Result<Draft, String> {
-    let before = Program::load_virtual(entry, sources)?;
+    let before = &analysis.program;
     let mut files = sources.clone();
     if let Some(groups) = independent_bodies(edits) {
         for (path, bodies) in groups {
@@ -155,16 +161,19 @@ fn validated(
     }
     // Always link from the original root, even if a leaf was the only edit.
     let after = Program::load_virtual(entry, &files)?;
-    let mut cache = cache.clone();
+    let mut cache = analysis.cache.clone();
     // Each staged replacement already passed strict validation. On replay
     // a fill can renumber anonymous holes even in a mixed operation log.
     let fill = edits
         .iter()
         .any(|edit| matches!(edit.op, PatchOp::FillHole { .. }));
-    let cache_hits = validate_graph(&before, &after, &mut cache, fill, false)?;
+    let cache_hits = validate_graph(before, &after, &mut cache, fill, false)?;
     Ok(Draft {
         files,
-        cache: Arc::new(cache),
+        analysis: Arc::new(Analysis {
+            program: after,
+            cache,
+        }),
         cache_hits,
     })
 }
@@ -191,7 +200,10 @@ impl Workspace {
             retries: Mutex::new(()),
             head: Mutex::new(Head {
                 snapshot,
-                cache: Arc::new(cache),
+                analysis: Arc::new(Analysis {
+                    program: loaded,
+                    cache,
+                }),
                 barriers: Default::default(),
                 last_structure: 0,
             }),
@@ -385,14 +397,14 @@ impl Transaction {
             }
         }
         if self.adds_function() {
-            return self.replay_addition(&current.snapshot).map(Some);
+            return self.replay_addition(current).map(Some);
         }
         // Re-resolve ranges against the new text and check the combination,
         // including callers outside the explicitly observed set.
         validated(
             current.snapshot.entry(),
             current.snapshot.files(),
-            &current.cache,
+            &current.analysis,
             if append_only {
                 &self.test_appends
             } else {
@@ -426,9 +438,15 @@ impl Transaction {
                 snapshot.revision()
             },
             snapshot,
-            cache: draft.cache,
+            analysis: draft.analysis,
             barriers: self.next_barriers(current),
         })
+    }
+
+    fn analysis(&self) -> &Analysis {
+        self.draft
+            .as_ref()
+            .map_or(&self.base.analysis, |draft| &draft.analysis)
     }
 
     pub fn base_revision(&self) -> u64 {
@@ -476,7 +494,8 @@ impl Transaction {
         Ok(())
     }
 
-    fn replay_addition(&self, current: &Snapshot) -> Result<Draft, CommitError> {
+    fn replay_addition(&self, head: &Head) -> Result<Draft, CommitError> {
+        let current = &head.snapshot;
         let base = &self.base.snapshot;
         let stale = || CommitError::StaleHead {
             expected: base.revision(),
@@ -505,13 +524,14 @@ impl Transaction {
         if mentions(suffix, &BTreeSet::from([name.as_str()])) || mentions(fn_src, &added) {
             return Err(stale());
         }
-        let (_, draft) = Self::checked_addition(current, op).map_err(CommitError::Rejected)?;
+        let (_, draft) = Self::checked_addition(head, op).map_err(CommitError::Rejected)?;
         Ok(draft)
     }
 
-    fn checked_addition(base: &Snapshot, op: &PatchOp) -> Result<(String, Draft), String> {
+    fn checked_addition(head: &Head, op: &PatchOp) -> Result<(String, Draft), String> {
+        let base = &head.snapshot;
         let (source, name, _) = apply_patch_op(base.source(), op)?;
-        let before = Program::load_virtual(base.entry(), base.files())?;
+        let before = &head.analysis.program;
         if before
             .ws
             .names()
@@ -524,12 +544,15 @@ impl Transaction {
         files.insert(base.entry().to_owned(), source);
         let after = Program::load_virtual(base.entry(), &files)?;
         let mut cache = IncrementalDb::new();
-        let cache_hits = validate_graph(&before, &after, &mut cache, false, false)?;
+        let cache_hits = validate_graph(before, &after, &mut cache, false, false)?;
         Ok((
             name,
             Draft {
                 files,
-                cache: Arc::new(cache),
+                analysis: Arc::new(Analysis {
+                    program: after,
+                    cache,
+                }),
                 cache_hits,
             },
         ))
@@ -537,7 +560,7 @@ impl Transaction {
 
     fn add_function(&mut self, op: PatchOp) -> Result<(), String> {
         let base = &self.base.snapshot;
-        let (name, draft) = Self::checked_addition(base, &op)?;
+        let (name, draft) = Self::checked_addition(&self.base, &op)?;
         let path = base.entry().to_owned();
         self.draft = Some(draft);
         self.writes.insert(name);
@@ -589,11 +612,12 @@ impl Transaction {
                 op,
             });
         }
-        let cache = self
-            .draft
-            .as_ref()
-            .map_or(self.base.cache.as_ref(), |draft| &draft.cache);
-        let draft = validated(self.base.snapshot.entry(), self.files(), cache, &edits)?;
+        let draft = validated(
+            self.base.snapshot.entry(),
+            self.files(),
+            self.analysis(),
+            &edits,
+        )?;
         // A change to an earlier function can retarget an ordinal. Pin
         // the file for numbered requests only, after the edit is accepted.
         for edit in &edits {
