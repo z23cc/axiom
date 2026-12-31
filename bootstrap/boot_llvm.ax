@@ -8,7 +8,7 @@ import boot_checker;
 // SECTION 8: LLVM IR CODE GENERATOR
 //
 // Scalars use i64: a bool is 0 or 1, and a str, Vec or Map is its address.
-// A local struct is an LLVM array of i64, copied by value.
+// A struct is an LLVM array of i64, copied by value.
 // ============================================================================
 
 fn emit_tok(tok: u64)
@@ -238,9 +238,10 @@ fn emit_args(args: u64) -> u64
     let mut tail: u64 = 0;
     let mut cur = args;
     while cur != 0 {
-        let t = emit_expr(ListItems[cur].node_id);
+        let arg = ListItems[cur].node_id;
+        let t = emit_expr(arg);
         let id = CallTmps.len();
-        let _k = CallTmps.insert(t, 0);
+        let _k = CallTmps.insert(t, AstNodes[arg].ty, 0);
         if head == 0 {
             head = id;
         } else {
@@ -252,15 +253,16 @@ fn emit_args(args: u64) -> u64
     head
 }
 
-fn emit_i64_list(head: u64)
-    uses { CallTmps, Out }
+fn emit_arg_list(head: u64)
+    uses { AstNodes, CallTmps, Out }
 {
     let mut cur = head;
     while cur != 0 {
         if cur != head {
             Out.str(", ");
         }
-        Out.str("i64 ");
+        emit_value_type(CallTmps[cur].ty);
+        Out.str(" ");
         emit_tmp(CallTmps[cur].tmp_id);
         cur = CallTmps[cur].next;
     }
@@ -387,7 +389,7 @@ fn emit_print(nid: u64)
     Out.str("  call i32 (ptr, ...) @printf(ptr @.s1_nl)\n");
 }
 
-fn emit_slot_type(ty: u64)
+fn emit_value_type(ty: u64)
     uses { AstNodes, Out }
 {
     if is_struct_type(ty) {
@@ -404,7 +406,7 @@ fn emit_load_slot(slot: u64, ty: u64) -> u64
 {
     let t = new_tmp();
     Out.str("load ");
-    emit_slot_type(ty);
+    emit_value_type(ty);
     Out.str(", ptr %slot_");
     Out.u64(slot);
     Out.str("\n");
@@ -415,7 +417,7 @@ fn emit_store_slot(slot: u64, ty: u64, value: u64)
     uses { AstNodes, Out }
 {
     Out.str("  store ");
-    emit_slot_type(ty);
+    emit_value_type(ty);
     Out.str(" ");
     emit_tmp(value);
     Out.str(", ptr %slot_");
@@ -433,7 +435,7 @@ fn emit_bulk_call(tbl: u64, target: u64, args: u64) -> u64
         Out.str(", ptr ");
         emit_table_name(tbl, ".len, ptr ");
         emit_table_name(tbl, ".cap, ");
-        emit_i64_list(values);
+        emit_arg_list(values);
         return 0;
     }
     // Evaluate each value once before loading the table: an argument may grow it.
@@ -478,7 +480,7 @@ fn emit_bulk_call(tbl: u64, target: u64, args: u64) -> u64
     if target == 5 {
         Out.str("i64 1, ");
     }
-    emit_i64_list(values);
+    emit_arg_list(values);
     0
 }
 
@@ -505,12 +507,12 @@ fn emit_method_call(nid: u64) -> u64
     }
     if class == 4 {
         let recv = CallTmps.len();
-        let _r = CallTmps.insert(emit_load_slot(AstNodes[nid].f, 2), args);
+        let _r = CallTmps.insert(emit_load_slot(AstNodes[nid].f, 2), Fns[target].self_ty, args);
         let t = new_tmp();
         Out.str("call i64 ");
         emit_fn_name(target);
         Out.str("(");
-        emit_i64_list(recv);
+        emit_arg_list(recv);
         return t;
     }
     if target == 0 {
@@ -526,7 +528,7 @@ fn emit_method_call(nid: u64) -> u64
     }
     Out.str("call i64 ");
     emit_table_name(tbl, ".insert(");
-    emit_i64_list(args);
+    emit_arg_list(args);
     t
 }
 
@@ -734,7 +736,7 @@ fn emit_struct_literal(nid: u64) -> u64
         let value = emit_expr(AstNodes[init].a);
         let t = new_tmp();
         Out.str("insertvalue ");
-        emit_slot_type(AstNodes[nid].ty);
+        emit_value_type(AstNodes[nid].ty);
         if aggregate == 0 {
             Out.str(" undef");
         } else {
@@ -798,10 +800,12 @@ fn emit_expr(nid: u64) -> u64
     if k == 4 {
         let args = emit_args(AstNodes[nid].b);
         let t = new_tmp();
-        Out.str("call i64 ");
+        Out.str("call ");
+        emit_value_type(AstNodes[nid].ty);
+        Out.str(" ");
         emit_fn_name(AstNodes[nid].e);
         Out.str("(");
-        emit_i64_list(args);
+        emit_arg_list(args);
         return t;
     }
     if k == 5 {
@@ -917,7 +921,9 @@ fn emit_ret(value: u64, live: u64)
         Out.str("  ret i64 0\n");
         return;
     }
-    Out.str("  ret i64 ");
+    Out.str("  ret ");
+    emit_value_type(AstNodes[value].ty);
+    Out.str(" ");
     emit_tmp(t);
     Out.str("\n");
 }
@@ -979,7 +985,7 @@ fn emit_block(blk: u64, outer: u64) -> bool
             }
             if owns_vector(rhs) {
                 let head = CallTmps.len();
-                let _owner = CallTmps.insert(value, live);
+                let _owner = CallTmps.insert(value, 5, live);
                 live = head;
             }
         } else if k == 12 {
@@ -1052,7 +1058,9 @@ fn emit_llvm_fn(fi: u64)
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
 {
     let params = Fns[fi].param_count;
-    Out.str("define i64 ");
+    Out.str("define ");
+    emit_value_type(Fns[fi].ret);
+    Out.str(" ");
     emit_fn_name(fi);
     Out.str("(");
     let mut i: u64 = 0;
@@ -1060,7 +1068,8 @@ fn emit_llvm_fn(fi: u64)
         if i > 0 {
             Out.str(", ");
         }
-        Out.str("i64 %arg_");
+        emit_value_type(SymTab[Fns[fi].first_sym + i].ty);
+        Out.str(" %arg_");
         Out.u64(i);
         i += 1;
     }
@@ -1071,13 +1080,15 @@ fn emit_llvm_fn(fi: u64)
         Out.str("  %slot_");
         Out.u64(i);
         Out.str(" = alloca ");
-        emit_slot_type(SymTab[Fns[fi].first_sym + i].ty);
+        emit_value_type(SymTab[Fns[fi].first_sym + i].ty);
         Out.str("\n");
         i += 1;
     }
     i = 0;
     while i < params {
-        Out.str("  store i64 %arg_");
+        Out.str("  store ");
+        emit_value_type(SymTab[Fns[fi].first_sym + i].ty);
+        Out.str(" %arg_");
         Out.u64(i);
         Out.str(", ptr %slot_");
         Out.u64(i);
@@ -1255,7 +1266,7 @@ fn emit_llvm_module() -> u64
     Out.reset();
     CallTmps.clear();
     StrPool.clear();
-    let _c0 = CallTmps.insert(0, 0);
+    let _c0 = CallTmps.insert(0, 0, 0);
     emit_llvm_prelude();
     if Tables.len() > 0 {
         emit_bulk_helpers();

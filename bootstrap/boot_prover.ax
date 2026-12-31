@@ -4,6 +4,7 @@ import boot_state;
 import boot_subset;
 import boot_diagnostics;
 import boot_checker;
+import boot_parser;
 
 // ============================================================================
 // SECTION 7: Z3 SMT-LIB2 CONTRACT PROVER
@@ -413,6 +414,9 @@ fn check_provable(fi: u64) -> bool
     if has_enum(fi) {
         unproven(fi, ": the self-hosted prover cannot use enums");
     }
+    if has_struct_signature(Fns[fi].param_head, Fns[fi].ret) {
+        unproven(fi, ": the self-hosted prover cannot use struct parameters or results");
+    }
     if has_i64(fi) {
         unproven(fi, ": the self-hosted prover cannot prove i64 arithmetic");
     }
@@ -436,6 +440,9 @@ fn check_provable(fi: u64) -> bool
         if k == 4 {
             calls = true;
             let callee = AstNodes[nid].e;
+            if has_struct_signature(Fns[callee].param_head, Fns[callee].ret) {
+                unproven(fi, ": it calls a function with struct parameters or result");
+            }
             if Fns[callee].uses_head != 0 || Fns[callee].ret == 4 {
                 unproven(fi, ": it calls a function with effects or with a str result");
             }
@@ -459,7 +466,7 @@ fn smt_header(fi: u64)
     let mut p = Fns[fi].param_head;
     let mut slot: u64 = 0;
     while p != 0 {
-        if Params[p].ty != 4 {
+        if Params[p].ty != 4 && !is_struct_type(Params[p].ty) {
             declare_const("s", slot, Params[p].ty);
         }
         slot += 1;
@@ -467,7 +474,7 @@ fn smt_header(fi: u64)
     }
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
-        if AstNodes[nid].kind == 4 && AstNodes[nid].ty != 1 {
+        if AstNodes[nid].kind == 4 && AstNodes[nid].ty != 1 && !is_struct_type(AstNodes[nid].ty) {
             declare_const("c", nid, AstNodes[nid].ty);
         }
         if AstNodes[nid].kind == 14 {

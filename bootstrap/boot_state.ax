@@ -161,6 +161,7 @@ table Conts {
 
 table CallTmps {
     tmp_id: u64,
+    ty: u64,
     next: u64,
 }
 
