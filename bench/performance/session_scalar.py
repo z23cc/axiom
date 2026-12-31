@@ -11,15 +11,20 @@ from session_incremental import expect
 from session_patterns import sample
 
 
-def workload(count, edits, calls=False, mixed=False):
+def workload(count, edits, calls=False, mixed=False, blocks=False):
     surrounding = ""
     if calls:
         surrounding += "fn summary(x: u64) -> u64 { quote0(x) }\n"
     callee = "total" if calls else ""
-    surrounding += "".join(
-        f"fn quote{i}(x: u64) -> u64 {{ {callee}(x + {i}) * 3 + x }}\n"
-        for i in range(count)
-    )
+    for i in range(count):
+        value = f"{callee}(x + {i})"
+        body = f"{value} * 3 + x"
+        if blocks:
+            body = (
+                f"let base = {value}; let scaled = base * 3; "
+                "if base > 100 { scaled } else { scaled + x }"
+            )
+        surrounding += f"fn quote{i}(x: u64) -> u64 {{ {body} }}\n"
     cases = []
     for i in range(1, edits + 1):
         # Alternate widths so editing total shifts every caller on each success.
@@ -76,8 +81,10 @@ def child_cpu_ms():
     return 1000 * (usage.ru_utime + usage.ru_stime)
 
 
-def compare(binaries, count, edits, rounds, cpu, calls=False, mixed=False):
-    prefix, cases, suffix = workload(count, edits, calls, mixed)
+def compare(
+    binaries, count, edits, rounds, cpu, calls=False, mixed=False, blocks=False
+):
+    prefix, cases, suffix = workload(count, edits, calls, mixed, blocks)
     cold_check(binaries, prefix, cases, suffix)
     times = [{"accepted": [], "rejected": []} for _ in binaries]
     baseline = None
@@ -98,6 +105,7 @@ def compare(binaries, count, edits, rounds, cpu, calls=False, mixed=False):
         "functions": count,
         **({"calls": True} if calls else {}),
         **({"mixed": True} if mixed else {}),
+        **({"blocks": True} if blocks else {}),
         "rounds": rounds,
         "edits": edits,
         "median_ms": [
@@ -123,6 +131,11 @@ if __name__ == "__main__":
         help="include an unrelated struct, function with a contract and test before total",
     )
     parser.add_argument(
+        "--blocks",
+        action="store_true",
+        help="use immutable let bindings and a trailing if/else in each quote function",
+    )
+    parser.add_argument(
         "--edits", type=int, default=4, help="rejected/accepted pairs per round"
     )
     parser.add_argument(
@@ -143,6 +156,7 @@ if __name__ == "__main__":
                 args.cpu,
                 args.calls,
                 args.mixed,
+                args.blocks,
             )
         )
     )
