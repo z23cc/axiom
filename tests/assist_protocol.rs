@@ -123,11 +123,12 @@ fn mcp_check_links_the_standard_library_and_refuses_other_imports() {
     let std = "module m\nimport std_math;\nfn main() -> i64 { std_math::max(1, 2) }";
     let other = "module m\nimport lib;\nfn main() -> u64 { 1 }";
     let [std, other] = [std, other].map(|source| call("axiom_check", json!({"source":source})));
+    assert_eq!(other["tier0_diagnostics"][0]["code"], "LOAD_ERROR");
     assert_eq!(
         (&std["status"], &other["status"], &other["error"]),
         (
             &json!("OK"),
-            &Value::Null,
+            &json!("FRONTEND_ERROR"),
             &json!("module 'm' imports 'lib', which is not in the source that was given. Name its folder or file.")
         )
     );
@@ -307,4 +308,35 @@ fn g(a:u64)->u64{
             assert!(formatted.contains(part), "no {part}: {formatted}");
         }
     }
+}
+
+#[test]
+fn mcp_check_reports_parse_errors_like_the_cli_and_returns_type_errors_normally() {
+    let check = |source: &str| {
+        mcp(
+            "tools/call",
+            json!({"name":"axiom_check", "arguments":{"source":source}}),
+        )
+    };
+    let source = "module m
+enum Door { Open, Shut }
+fn main() -> u64 { match Door.Open { Shut => 2 } }";
+    let (out, _) = support::cli(source, &["check", "--json"], 1);
+    let cli: Value = serde_json::from_str(&out).unwrap();
+    let result = check(source);
+    assert_eq!(result["isError"], true, "{result}");
+    let report = text(&result);
+    assert_eq!(report["ok"], false);
+    assert!(report["error"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(report["status"], "FRONTEND_ERROR");
+    let error = &report["tier0_diagnostics"][0];
+    assert_eq!(error["file"], "<source>");
+    assert_eq!(error["code"], "PARSE_ERROR");
+    for key in ["code", "line", "col"] {
+        assert_eq!(error[key], cli["tier0_diagnostics"][0][key], "{key}");
+    }
+
+    let result = check("module m\nfn main() -> u64 { \"text\" }");
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(text(&result)["status"], "TIER0_ERROR");
 }

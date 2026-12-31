@@ -47,20 +47,7 @@ fn build_input(path: &Path, json: bool) -> BuildInput {
                 .file
                 .as_deref()
                 .map(|p| p.strip_prefix(root).unwrap_or(p).to_string_lossy());
-            println!(
-                "{}",
-                serde_json::json!({
-                    "status": "FRONTEND_ERROR",
-                    "ok": false,
-                    "tier0_diagnostics": [{
-                        "severity": "ERROR", "code": e.code, "message": e.message,
-                        "file": file, "line": e.span.line, "col": e.span.col,
-                        "suggestions": [], "auto_patches": []
-                    }],
-                    "typed_holes": [],
-                    "tier1_verifications": []
-                })
-            );
+            println!("{}", acp::frontend_error(&e, file.as_deref()));
         } else {
             eprintln!("error: {}", e.message);
         }

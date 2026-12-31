@@ -71,21 +71,24 @@ fn checked_jit_run(module: &Module) -> Result<crate::codegen_arm64::Arm64JitResu
     Ok(jit_run_native(module)?)
 }
 
+pub(super) fn check(state: &mut McpState, args: &Value) -> Result<String, LoadError> {
+    let a = Args(args);
+    let strength = a.flag("check_strength", false);
+    let m = linked(a.source()?)?;
+    let (r, hits, z3_calls, cutoffs) = analyze_module_incremental(&mut state.proof_db, &m);
+    let rows = strength.then(|| strength::assess(&m, &r.tier1));
+    let base = strength::append_json(render_check_json(&r), rows.as_deref());
+    let trimmed = base.trim_end().strip_suffix('}').unwrap_or(&base);
+    Ok(format!(
+        "{trimmed},\n  \"z3_cache_hits\": {hits},\n  \"z3_invocations\": {z3_calls},\n  \"early_cutoffs\": {cutoffs}\n}}"
+            ))
+}
+
 pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<String, String> {
     let a = Args(args);
     let strength = a.flag("check_strength", false);
     Ok(match tool {
         "axiom_captures" | "axiom_prove" => proof::call(tool, args)?.to_string(),
-        "axiom_check" => {
-            let m = linked(a.source()?)?;
-            let (r, hits, z3_calls, cutoffs) = analyze_module_incremental(&mut state.proof_db, &m);
-            let rows = strength.then(|| strength::assess(&m, &r.tier1));
-            let base = strength::append_json(render_check_json(&r), rows.as_deref());
-            let trimmed = base.trim_end().strip_suffix('}').unwrap_or(&base);
-            format!(
-                "{trimmed},\n  \"z3_cache_hits\": {hits},\n  \"z3_invocations\": {z3_calls},\n  \"early_cutoffs\": {cutoffs}\n}}"
-            )
-        }
         "axiom_fix" => render_autofix_json(&auto_fix_source(a.source()?)?),
         "axiom_autofix_and_bench" => autofix_and_bench(a.source()?)?,
         "axiom_infer_specs" => match a.root(&["write"])? {

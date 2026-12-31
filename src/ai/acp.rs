@@ -177,6 +177,20 @@ pub fn proof_coverage(rows: &[FnVerification]) -> serde_json::Value {
     })
 }
 
+pub fn frontend_error(e: &LoadError, file: Option<&str>) -> serde_json::Value {
+    serde_json::json!({
+        "status": "FRONTEND_ERROR",
+        "ok": false,
+        "tier0_diagnostics": [{
+            "severity": "ERROR", "code": e.code, "message": e.message,
+            "file": file, "line": e.span.line, "col": e.span.col,
+            "suggestions": [], "auto_patches": []
+        }],
+        "typed_holes": [],
+        "tier1_verifications": []
+    })
+}
+
 pub fn render_check_json(report: &FullCheckReport) -> String {
     let diags = report.tier0.diagnostics.iter();
     let diags: Vec<String> = diags.map(|d| diag_to_json(d, &report.origins)).collect();
@@ -683,15 +697,29 @@ fn tool_result(result: Result<String, String>) -> String {
     let failed = result.is_err();
     let text =
         result.unwrap_or_else(|e| format!("{{\"ok\": false, \"error\": {}}}", json::esc(&e)));
+    tool_text(&text, failed)
+}
+
+fn tool_text(text: &str, failed: bool) -> String {
     format!(
         "{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"isError\":{failed}}}",
-        json::esc(&text)
+        json::esc(text)
     )
 }
 
 fn call_tool(state: &mut McpState, params: &json::Value) -> String {
     let name = params.get("name").and_then(json::Value::as_str);
     let args = params.get("arguments").unwrap_or(&json::Value::Null);
+    if name == Some("axiom_check") {
+        return match tools::check(state, args) {
+            Ok(report) => tool_text(&report, false),
+            Err(e) => {
+                let mut report = frontend_error(&e, Some(crate::frontend::workspace::SOURCE));
+                report["error"] = e.message.into();
+                tool_text(&report.to_string(), true)
+            }
+        };
+    }
     match name.unwrap_or_default().strip_prefix("axiom_session_") {
         Some(op) => sessions::call(&mut state.sessions, op, args),
         None => tool_result(tools::run(state, name.unwrap_or_default(), args)),

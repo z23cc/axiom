@@ -47,6 +47,12 @@ lexical errors), a message and a location. The file may be null and
 coordinates may be zero when no location is available. Empty proof and
 hole arrays at this stage mean analysis did not run.
 
+MCP `axiom_check` returns the same frontend status, diagnostic codes and
+coordinates inside `result.content[0].text`. Its input is named `<source>`.
+On a frontend failure, `result.isError` is true and the text still contains
+`ok: false` and the original `error` message. A type error is a completed
+check with `isError: false` and `status: "TIER0_ERROR"`.
+
 After loading, inspect diagnostics, typed holes and per-function proof
 status separately. A successful exit can still include warnings or holes.
 Use the ordinary local check for the full report. Incremental summaries,
