@@ -2,7 +2,7 @@
 use crate::ast::{AssignOp, BinOp, Expr, FnDef, LValue, ParamMode, Stmt, TypeExpr};
 use std::collections::{BTreeMap, BTreeSet};
 
-fn update(stmt: &Stmt) -> Option<(&str, i128)> {
+pub(super) fn update(stmt: &Stmt) -> Option<(&str, i128)> {
     let Stmt::Assign {
         target: LValue::Var(name, _),
         op,

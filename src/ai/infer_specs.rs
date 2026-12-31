@@ -15,6 +15,7 @@
 //! can be proved for an independent result under the same input constraints.
 
 mod affine;
+mod ice;
 
 use crate::ai::evidence;
 use crate::ai::program::Program;
@@ -867,6 +868,7 @@ fn infer_while_invariants(
         == 1;
     let mut candidates = Vec::new();
     let mut relations = Vec::new();
+    let mut threshold = None;
     for (index, stmt) in blk.stmts.iter().enumerate() {
         let Stmt::While {
             cond: Expr::Binary { op, lhs, rhs, .. },
@@ -928,6 +930,9 @@ fn infer_while_invariants(
                         let canonical = fmt::clause_source(&expr);
                         relations.push((index, expr, canonical));
                     }
+                }
+                if relations.len() < MAX_LOOP_RELATIONS {
+                    threshold = Some(index);
                 }
             }
         }
@@ -1013,6 +1018,18 @@ fn infer_while_invariants(
         for one in candidates.chunks(1).take(MAX_LOOP_GROUPS) {
             if let Ok(found) = run(one, &[]) {
                 return found;
+            }
+        }
+    }
+    // Only spend the remaining group budget on a conditional hypothesis
+    // after all cheaper affine attempts failed.
+    if let Some(index) = threshold {
+        if let Some(text) = ice::candidate(function, index) {
+            if let Some(expr) = clause(m_base, fn_idx, &text) {
+                let canonical = fmt::clause_source(&expr);
+                if let Ok(found) = run(&candidates, &[(index, expr, canonical)]) {
+                    return found;
+                }
             }
         }
     }

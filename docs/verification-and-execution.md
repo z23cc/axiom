@@ -175,6 +175,47 @@ one separate progress proof. A ninth relation can be missed. See the
 [regressions](../tests/inferred_loop_bounds.rs) and the
 [two-accumulator benchmark](../bench/verification/loops.md).
 
+### Conditional invariants from ICE samples
+
+For example, an index starts at zero, increments by one and counts only
+the iterations before a read-only threshold. An unconditional stride
+equality fails once the threshold is reached. Try `axiom infer-specs` on
+this program.
+
+```axiom
+pure module sample
+fn bounded(n: u64, cap: u64) -> u64
+    ensures |r| { if n < cap { r == n } else { r == cap } }
+{
+    let mut i: u64 = 0;
+    let mut a: u64 = 0;
+    while i < n invariant { i <= n } {
+        if i < cap { a += 1; }
+        i += 1;
+    }
+    a
+}
+```
+
+After affine attempts fail, the remaining budget can accommodate one
+conditional proposal. The ICE learner works over nonnegative integers
+with four predicates on the index, threshold and normalized count.
+They are `i < cap`, `a == i`, `a == cap` and `a == 0`. Z3 supplies missing
+initial states, forbidden exit states and implications from one state
+to its successor. For each sample set the learner minimizes decision tree
+size over the 65,536 possible Boolean functions of those predicates.
+One solution accepts `a == i` before the threshold and `a == cap` thereafter.
+
+The normalized system specifies the minimum of the index and threshold
+at every possible exit. It is shared across programs. Only a classifier
+with no entry, step or exit counterexample is cached in the process.
+An unknown result or exhaustion of 32 rounds yields no new proposal.
+The compiler substitutes the actual initial value and positive constant
+stride, then checks the original function, including overflow and progress.
+The normalized proof alone cannot authorize an edit. See the
+[threshold benchmark](../bench/verification/threshold.md).
+
+
 ### Observe an unfinished expression
 
 ```sh
