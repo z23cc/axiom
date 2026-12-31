@@ -181,6 +181,8 @@ session ends.
 | `begin` | `session` | `base_revision` of this session's snapshot |
 | `patch` | `session`, `kind`, `fn_name`, `code`, and `hole_id` for `fill_hole` | `cache_hits` for this draft check |
 | `batch` | `session` and `edits` with `fn_name` and `code` for each body | `cache_hits` for the combined draft |
+| `symbols` | `session` | Sorted canonical function names in `symbols` and `base_revision` |
+| `symbol` | `session`, `name` | Draft declaration `code`, canonical `name`, source `path`, base `version` and `base_revision` |
 | `observe_transitive` | `session`, `name` | Sorted canonical function names in `observed` |
 | `observe` | `session`, `name` of a top-level function to pin | None |
 | `read` | `session` | `base_revision` and private entry `source` and `files` including staged edits |
@@ -207,6 +209,13 @@ the private source does not pin every symbol. If an edit depends on the
 value of another symbol, send `{"op":"observe","session":"a","name":"g"}`
 for that symbol. A concurrent change to the observed symbol can then
 cause a conflict even if the edits target different functions.
+
+Use `{"op":"symbols","session":"a"}` to discover editable functions without
+pinning their implementations. Use `{"op":"symbol","session":"a","name":"g"}`
+to read one declaration from the current draft and observe it in one request.
+The version describes the base even when the draft contains private edits.
+A failed lookup adds no observation. Reading a function this way pins the
+whole function, including when filling different holes.
 
 To include helpers automatically, request
 `{"op":"observe_transitive","session":"a","name":"g"}`. This pins the

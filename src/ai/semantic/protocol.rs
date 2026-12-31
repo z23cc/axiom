@@ -166,6 +166,13 @@ enum Request<'a> {
         session: &'a str,
         edits: Vec<Replacement>,
     },
+    Symbols {
+        session: &'a str,
+    },
+    Symbol {
+        session: &'a str,
+        name: &'a str,
+    },
     ObserveTransitive {
         session: &'a str,
         name: &'a str,
@@ -477,6 +484,18 @@ impl Sessions {
                     })
                     .collect();
                 return self.patch(session, PatchOp::Batch(ops));
+            }
+            (_, Symbols { session }) => {
+                let tx = self.active.get(session).ok_or_else(unknown_session)?;
+                return Ok(
+                    json!({"ok":true, "base_revision":tx.base_revision(), "symbols":tx.symbols()}),
+                );
+            }
+            (_, Symbol { session, name }) => {
+                let tx = self.active.get_mut(session).ok_or_else(unknown_session)?;
+                let mut reply = tx.symbol(name).map_err(|e| error("rejected", e))?;
+                reply["ok"] = json!(true);
+                return Ok(reply);
             }
             (_, ObserveTransitive { session, name }) => {
                 let tx = self.active.get_mut(session).ok_or_else(unknown_session)?;

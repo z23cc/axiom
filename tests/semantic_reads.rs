@@ -194,3 +194,40 @@ fn sessions_report_the_canonical_read_set_and_enforce_it_on_commit() {
     assert_eq!(replies[8]["revision"], 1);
     assert_eq!(replies[8]["version"], 0);
 }
+
+#[test]
+fn reading_a_single_declaration_pins_the_draft_but_listing_does_not() {
+    let mut client = axiom::ai::semantic::protocol::Sessions::default();
+    let mut request = |q: Value| {
+        let response = client.handle(&q);
+        assert_eq!(response["ok"], true, "{q}: {response}");
+        response
+    };
+    request(json!({"op":"open","entry":"main.ax","files":files()}));
+    for session in ["reader", "lister", "writer"] {
+        request(json!({"op":"begin","session":session}));
+    }
+    let list = request(json!({"op":"symbols","session":"lister"}));
+    assert!(list["symbols"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("zeta::subtotal")));
+    let read = request(json!({"op":"symbol","session":"reader","name":"zeta::subtotal"}));
+    assert_eq!(read["code"], "pub fn subtotal() -> u64 { f::amount() }");
+    assert_eq!(read["version"], 0);
+    assert_eq!(read["path"], "prices.ax");
+    assert!(read.get("files").is_none());
+    for (session, name) in [
+        ("reader", "total"),
+        ("lister", "spare"),
+        ("writer", "zeta::subtotal"),
+    ] {
+        request(
+            json!({"op":"patch","session":session,"kind":"replace_body","fn_name":name,"code":"{ 8 }"}),
+        );
+    }
+    request(json!({"op":"commit","session":"writer"}));
+    request(json!({"op":"commit","session":"lister"}));
+    let conflict = client.handle(&json!({"op":"commit","session":"reader"}));
+    assert_eq!(conflict["error"]["symbol"], "zeta::subtotal");
+}

@@ -11,6 +11,7 @@ pub(crate) mod runner;
 mod snapshot;
 #[cfg(unix)]
 mod storage;
+mod symbols;
 pub use snapshot::{Snapshot, SymbolWrite};
 
 use crate::ai::program::Program;
