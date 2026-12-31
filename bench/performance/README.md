@@ -327,6 +327,13 @@ alternates binary order and compares patch replies and the final commit.
 It reports median milliseconds per patch, including stdio and excluding cold
 checks, draft reads and publication. Use the same build profile for both binaries.
 
+Pass `--reports` to time fresh `check --no-cache --json` and `audit --json`
+processes for the first rejected and accepted bodies in each round. The driver
+checks exit codes and compares the entire parsed JSON for each case across
+builds and rounds. The four extra medians (`check_valid`, `check_invalid`,
+`audit_valid`, `audit_invalid`) include process startup and output transfer.
+They exclude file preparation and JSON parsing in the driver.
+
 ### Compare edits and dependency queries
 
 Use two binaries built with the same Cargo profile.
