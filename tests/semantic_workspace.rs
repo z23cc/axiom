@@ -1,0 +1,216 @@
+use std::{sync::Barrier, thread};
+
+use axiom::ai::semantic::{CommitError, Snapshot, Transaction, Workspace};
+use axiom::patch::PatchOp;
+
+const SOURCE: &str = "module demo
+fn left() -> u64 { 10 }
+// Keep this comment between edits.
+fn right() -> u64 { 20 }
+";
+
+fn replace(name: &str, body: &str) -> PatchOp {
+    PatchOp::ReplaceBody {
+        fn_name: name.into(),
+        body_src: body.into(),
+    }
+}
+
+fn edit(workspace: &Workspace, name: &str, body: &str) -> Transaction {
+    let mut tx = workspace.begin();
+    tx.patch(replace(name, body)).unwrap();
+    tx
+}
+
+fn assert_head(workspace: &Workspace, expected: &Snapshot) {
+    let head = workspace.snapshot();
+    assert_eq!(head.revision(), expected.revision());
+    assert_eq!(head.source(), expected.source());
+    for name in ["left", "right"] {
+        assert_eq!(head.version(name), expected.version(name));
+    }
+}
+
+#[test]
+fn concurrent_disjoint_commits_preserve_both_edits_in_revision_order() {
+    let workspace = Workspace::new(SOURCE.into()).unwrap();
+    let left = edit(&workspace, "left", "{ 1111 }");
+    let right = edit(&workspace, "right", "{ 22 }");
+    assert_eq!((left.base_revision(), right.base_revision()), (0, 0));
+
+    let start = Barrier::new(2);
+    let (a, b) = thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            start.wait();
+            workspace.commit(left).unwrap()
+        });
+        start.wait();
+        let b = workspace.commit(right).unwrap();
+        (worker.join().unwrap(), b)
+    });
+
+    let (first, last, changed, other, before, after) = if a.revision() == 1 {
+        (&a, &b, "left", "right", "10", "1111")
+    } else {
+        (&b, &a, "right", "left", "20", "22")
+    };
+    assert_eq!(first.revision(), 1);
+    assert_eq!(first.source(), SOURCE.replace(before, after));
+    assert_eq!(first.version(changed), Some(1));
+    assert_eq!(first.version(other), Some(0));
+    assert_eq!(last.revision(), 2);
+    assert_eq!(
+        last.source(),
+        SOURCE.replace("10", "1111").replace("20", "22")
+    );
+    assert_eq!(last.version(changed), Some(1));
+    assert_eq!(last.version(other), Some(2));
+    assert_head(&workspace, last);
+}
+
+#[test]
+fn drafts_and_old_snapshots_are_isolated_and_drop_aborts() {
+    let workspace = Workspace::new(SOURCE.into()).unwrap();
+    let original = workspace.snapshot();
+    assert_eq!(original.revision(), 0);
+    assert_eq!(original.version("left"), Some(0));
+    assert_eq!(original.version("missing"), None);
+    let draft = edit(&workspace, "left", "{ 11 }");
+    assert_eq!(draft.source(), SOURCE.replace("10", "11"));
+    assert_head(&workspace, &original);
+
+    let other = edit(&workspace, "right", "{ 21 }");
+    assert_eq!(other.source(), SOURCE.replace("20", "21"));
+    let committed = workspace.commit(other).unwrap();
+    assert_eq!(committed.source(), SOURCE.replace("20", "21"));
+    assert_eq!(draft.source(), SOURCE.replace("10", "11"));
+    assert_eq!(draft.base_revision(), 0);
+    drop(draft);
+    assert_head(&workspace, &committed);
+    assert_eq!(original.source(), SOURCE);
+    assert_eq!(original.version("right"), Some(0));
+}
+
+#[test]
+fn overlapping_write_conflicts_without_publishing_other_edits() {
+    let workspace = Workspace::new(SOURCE.into()).unwrap();
+    let mut stale = edit(&workspace, "left", "{ 11 }");
+    stale.patch(replace("right", "{ 21 }")).unwrap();
+    let winner = workspace
+        .commit(edit(&workspace, "right", "{ 22 }"))
+        .unwrap();
+    assert!(matches!(
+        workspace.commit(stale),
+        Err(CommitError::Conflict { symbol }) if symbol == "right"
+    ));
+    assert_head(&workspace, &winner);
+}
+
+#[test]
+fn observed_read_conflicts_even_when_writes_are_disjoint() {
+    let workspace = Workspace::new(SOURCE.into()).unwrap();
+    let mut stale = workspace.begin();
+    stale.observe("left").unwrap();
+    stale.patch(replace("right", "{ 21 }")).unwrap();
+    let winner = workspace
+        .commit(edit(&workspace, "left", "{ 11 }"))
+        .unwrap();
+    assert!(matches!(
+        workspace.commit(stale),
+        Err(CommitError::Conflict { symbol }) if symbol == "left"
+    ));
+    assert_head(&workspace, &winner);
+}
+
+#[test]
+fn restoring_the_original_text_does_not_clear_a_write_conflict() {
+    let workspace = Workspace::new(SOURCE.into()).unwrap();
+    let stale = edit(&workspace, "left", "{ 12 }");
+    workspace
+        .commit(edit(&workspace, "left", "{ 11 }"))
+        .unwrap();
+    let restored = workspace
+        .commit(edit(&workspace, "left", "{ 10 }"))
+        .unwrap();
+    assert_eq!(restored.source(), SOURCE);
+    assert_eq!(restored.version("left"), Some(2));
+    assert!(matches!(
+        workspace.commit(stale),
+        Err(CommitError::Conflict { symbol }) if symbol == "left"
+    ));
+    assert_head(&workspace, &restored);
+}
+
+#[test]
+fn invalid_and_unsupported_patches_leave_the_previous_draft_intact() {
+    let workspace = Workspace::new(SOURCE.into()).unwrap();
+    let mut tx = edit(&workspace, "left", "{ 11 }");
+    let expected = tx.source().to_owned();
+    for op in [
+        replace("right", "{ true }"),
+        replace("missing", "{ 12 }"),
+        PatchOp::AddFn {
+            fn_src: "fn extra() -> u64 { 1 }".into(),
+        },
+        PatchOp::Batch(vec![replace("right", "{ 22 }")]),
+    ] {
+        assert!(tx.patch(op).is_err());
+        assert_eq!(tx.source(), expected);
+    }
+    let result = workspace.commit(tx).unwrap();
+    assert_eq!(result.source(), expected);
+    assert_eq!(result.version("right"), Some(0));
+}
+
+#[test]
+fn empty_and_foreign_transactions_leave_both_workspaces_unchanged() {
+    let a = Workspace::new(SOURCE.into()).unwrap();
+    let b = Workspace::new(SOURCE.into()).unwrap();
+    let original = a.snapshot();
+    assert!(matches!(a.commit(a.begin()), Err(CommitError::Empty)));
+    let foreign = edit(&a, "left", "{ 12 }");
+    assert!(matches!(b.commit(foreign), Err(CommitError::Foreign)));
+    assert_head(&a, &original);
+    assert_head(&b, &original);
+}
+
+#[test]
+fn filling_a_hole_and_replacing_a_body_publish_one_revision() {
+    let source = SOURCE.replace("10", "?answer");
+    let workspace = Workspace::new(source).unwrap();
+    let mut tx = workspace.begin();
+    tx.patch(PatchOp::FillHole {
+        fn_name: "left".into(),
+        hole_id: "answer".into(),
+        expr_src: "42".into(),
+    })
+    .unwrap();
+    tx.patch(replace("right", "{ 21 }")).unwrap();
+    let result = workspace.commit(tx).unwrap();
+    assert_eq!(result.revision(), 1);
+    assert_eq!(result.version("left"), Some(1));
+    assert_eq!(result.version("right"), Some(1));
+    assert_eq!(
+        result.source(),
+        SOURCE.replace("10", "42").replace("20", "21")
+    );
+}
+
+#[test]
+fn commit_rechecks_an_untouched_callers_contract_on_the_merged_source() {
+    let source = "module demo
+fn left() -> u64 { 0 }
+fn right() -> u64 { 0 }
+fn total() -> u64 ensures |r| { r <= 1 } { left() + right() }
+";
+    let workspace = Workspace::new(source.into()).unwrap();
+    let left = edit(&workspace, "left", "{ 1 }");
+    let right = edit(&workspace, "right", "{ 1 }");
+    let winner = workspace.commit(left).unwrap();
+    assert!(matches!(
+        workspace.commit(right),
+        Err(CommitError::Rejected(_))
+    ));
+    assert_head(&workspace, &winner);
+    assert_eq!(workspace.snapshot().version("total"), Some(0));
+}
