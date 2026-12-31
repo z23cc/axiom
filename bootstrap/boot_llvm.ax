@@ -416,7 +416,7 @@ fn emit_value_type(ty: u64)
     if ty == 9 {
         Out.str("ptr");
     } else if is_state_type(ty) {
-        emit_value_type(AstNodes[state_def(ty)].b);
+        emit_value_type(AstNodes[state_def(ty)].d);
     } else if is_struct_type(ty) {
         Out.str("%record.");
         Out.u64(struct_def(ty));
@@ -430,7 +430,13 @@ fn emit_struct_types()
 {
     let mut i: u64 = 0;
     while i < Types.len() {
-        let ty = Types[i].ty;
+        let mut ty = Types[i].ty;
+        if is_state_type(ty) {
+            let def = state_def(ty);
+            if AstNodes[def].kind == 121 && AstNodes[def].b > 1 {
+                ty = AstNodes[def].d;
+            }
+        }
         if is_struct_type(ty) {
             let def = struct_def(ty);
             emit_value_type(ty);
@@ -929,18 +935,14 @@ fn emit_expr(nid: u64) -> u64
         emit_secret_type(AstNodes[nid].b);
         return emit_load_slot(AstNodes[nid].e, AstNodes[nid].ty);
     }
-    if k == 2 || k == 124 || (k == 123 && AstNodes[nid].b == 0) {
+    if k == 2 || k == 124 || (k == 123 && !is_struct_type(AstNodes[nid].c)) {
         return emit_load_slot(AstNodes[nid].e, AstNodes[nid].ty);
     }
     if k == 41 || k == 125 {
         return emit_struct_literal(nid);
     }
     if k == 43 || k == 123 {
-        let mut field = nid;
-        if k == 123 {
-            field = AstNodes[nid].b;
-        }
-        let ptr = emit_field_ptr(field);
+        let ptr = emit_field_ptr(nid);
         let t = new_tmp();
         Out.str("load ");
         emit_value_type(AstNodes[nid].ty);

@@ -755,19 +755,18 @@ fn struct_field(def: u64, name: u64) -> u64
         }
         at += 1;
     }
+    if AstNodes[def].kind == 121 {
+        refuse_name(name, "this state has no field ", "");
+    }
     refuse_name(name, "the struct has no field ", "");
     0
 }
 
-fn check_struct_literal(nid: u64) -> u64
+fn check_fields(nid: u64, def: u64)
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     let tok = AstNodes[nid].tok;
-    let ty = type_code(tok);
-    if !is_struct_type(ty) {
-        refuse_name(tok, "undefined struct ", "");
-    }
-    let def = struct_def(ty);
+    let state = AstNodes[def].kind == 121;
     let head = AstNodes[def].a;
     let mut seen = Map.new();
     let mut cur = AstNodes[nid].b;
@@ -776,6 +775,9 @@ fn check_struct_literal(nid: u64) -> u64
         let name = AstNodes[init].tok;
         let at = struct_field(def, name);
         if seen.has(at) {
+            if state {
+                refuse_name(name, "duplicate typestate field ", "");
+            }
             refuse_name(name, "duplicate struct field ", "");
         }
         seen.set(at, 1);
@@ -787,7 +789,11 @@ fn check_struct_literal(nid: u64) -> u64
     while at < AstNodes[def].b {
         if !seen.has(at) {
             Out.reset();
-            Out.str("missing struct field `");
+            if state {
+                Out.str("missing typestate field `");
+            } else {
+                Out.str("missing struct field `");
+            }
             let name = Params[head + at].name_tok;
             Out.slice(State[0].text, Tokens[name].start, Tokens[name].len);
             Out.str("`");
@@ -795,7 +801,17 @@ fn check_struct_literal(nid: u64) -> u64
         }
         at += 1;
     }
-    ty
+}
+
+fn mark_payload(nid: u64)
+    uses { AstNodes, ListItems }
+{
+    AstNodes[nid].kind = 125;
+    let mut cur = AstNodes[nid].b;
+    while cur != 0 {
+        AstNodes[ListItems[cur].node_id].kind = 126;
+        cur = ListItems[cur].next;
+    }
 }
 
 fn variant_tag(ty: u64, variant: u64) -> u64
@@ -925,14 +941,6 @@ fn check_expr(nid: u64) -> u64
     AstNodes[nid].ty = ty;
     leave();
     ty
-}
-
-fn check_state_field(ty: u64, field: u64)
-    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
-{
-    if !same_tok(AstNodes[state_def(ty)].a, field) {
-        refuse_name(field, "this state has no field ", "");
-    }
 }
 
 // A constructor finishes reading its payload before it consumes any prior
@@ -1179,23 +1187,29 @@ fn expr_type(nid: u64) -> u64
         return ty;
     }
     if k == 41 {
-        return check_struct_literal(nid);
+        let ty = type_code(tok);
+        if !is_struct_type(ty) {
+            refuse_name(tok, "undefined struct ", "");
+        }
+        check_fields(nid, struct_def(ty));
+        return ty;
     }
     if k == 122 {
         let ty = resolve_state(tok, AstNodes[nid].a);
-        check_state_field(ty, AstNodes[nid].b);
-        let payload = AstNodes[state_def(ty)].b;
-        let value = AstNodes[nid].c;
-        check_expr_type(value, payload);
-        if is_struct_type(payload) {
-            if AstNodes[value].kind != 41 {
-                refuse(tok, "a struct payload requires a struct literal");
-            }
-            AstNodes[value].kind = 125;
-            let mut cur = AstNodes[value].b;
-            while cur != 0 {
-                AstNodes[ListItems[cur].node_id].kind = 126;
-                cur = ListItems[cur].next;
+        let def = state_def(ty);
+        check_fields(nid, def);
+        if AstNodes[def].b > 1 {
+            mark_payload(nid);
+        } else {
+            let init = ListItems[AstNodes[nid].b].node_id;
+            AstNodes[init].kind = 126;
+            let value = AstNodes[init].a;
+            AstNodes[nid].c = value;
+            if is_struct_type(AstNodes[def].d) {
+                if AstNodes[value].kind != 41 {
+                    refuse(tok, "a struct payload requires a struct literal");
+                }
+                mark_payload(value);
             }
         }
         transition_states(nid, ty);
@@ -1217,17 +1231,20 @@ fn expr_type(nid: u64) -> u64
         refuse_name(tok, "use of moved variable ", "");
     }
     if k == 123 {
-        check_state_field(SymTab[sy].ty, AstNodes[nid].a);
-        let payload = AstNodes[state_def(SymTab[sy].ty)].b;
+        let def = state_def(SymTab[sy].ty);
+        let payload = AstNodes[def].d;
         let field = AstNodes[nid].b;
-        if is_struct_type(payload) {
+        AstNodes[nid].c = payload;
+        AstNodes[nid].f = struct_field(def, AstNodes[nid].a);
+        if AstNodes[def].b == 1 && is_struct_type(payload) {
             if field == 0 || AstNodes[field].b != 0 {
                 refuse(tok, "a struct payload read requires one scalar field");
             }
+            // The wrapper has no runtime field. Keep just the payload index.
             AstNodes[field].kind = 123;
             AstNodes[field].e = SymTab[sy].slot;
-            AstNodes[field].c = payload;
-            AstNodes[field].f = struct_field(struct_def(payload), AstNodes[field].a);
+            AstNodes[nid].f = struct_field(struct_def(payload), AstNodes[field].a);
+            AstNodes[nid].b = 0;
         } else if field != 0 {
             refuse(AstNodes[nid].a, "a scalar typestate field has no fields");
         }
@@ -1781,8 +1798,8 @@ fn check_all()
             let node = state_def(ty);
             if AstNodes[node].kind == 120 {
                 def = node;
-            } else if is_struct_type(AstNodes[node].b) {
-                let record = struct_def(AstNodes[node].b);
+            } else if is_struct_type(AstNodes[node].d) {
+                let record = struct_def(AstNodes[node].d);
                 let mut at: u64 = 0;
                 while at < AstNodes[record].b {
                     let field = AstNodes[record].a + at;

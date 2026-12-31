@@ -164,11 +164,11 @@ fn smt_term(nid: u64)
             Out.str(")");
             cur = ListItems[cur].next;
         }
-    } else if k == 123 && AstNodes[nid].b != 0 {
+    } else if k == 123 && is_struct_type(AstNodes[nid].c) {
         Out.str("(select s");
         Out.u64(AstNodes[nid].e);
         Out.str(" ");
-        Out.u64(AstNodes[AstNodes[nid].b].f);
+        Out.u64(AstNodes[nid].f);
         Out.str(")");
     } else if k == 2 || k == 123 || k == 124 {
         Out.str("s");
@@ -568,8 +568,8 @@ fn declare_const(name: str, id: u64, ty: u64)
     Out.str("(declare-const ");
     Out.str(name);
     Out.u64(id);
-    if is_state_type(ty) && is_struct_type(AstNodes[state_def(ty)].b) {
-        let def = struct_def(AstNodes[state_def(ty)].b);
+    if is_state_type(ty) && is_struct_type(AstNodes[state_def(ty)].d) {
+        let def = struct_def(AstNodes[state_def(ty)].d);
         Out.str(" (Array Int Int))\n");
         let mut at: u64 = 0;
         while at < AstNodes[def].b {

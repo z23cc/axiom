@@ -133,24 +133,12 @@ fn parse_struct_literal() -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
     let name = bump();
+    let mut state: u64 = 0;
     if eat(38) {
-        let state = expect(20, "a state name");
-        let _lb = expect(32, "`{`");
-        let field = expect(20, "one typestate field");
-        let first = AstNodes.len();
-        let mut value: u64 = 0;
-        if eat(35) {
-            value = parse_expr();
-        } else {
-            value = new_node(2, field, 0, 0, 0);
-        }
-        let _comma = eat(34);
-        let _rb = expect(33, "`}` after the single typestate field");
-        let nid = new_node(122, name, state, field, value);
-        AstNodes[nid].d = first;
-        return nid;
+        state = expect(20, "a state name");
     }
     let _lb = expect(32, "`{`");
+    let first = AstNodes.len();
     let mut head: u64 = 0;
     let mut tail: u64 = 0;
     while peek_k() != 33 {
@@ -170,6 +158,11 @@ fn parse_struct_literal() -> u64
         }
     }
     let _rb = bump();
+    if state != 0 {
+        let nid = new_node(122, name, state, head, 0);
+        AstNodes[nid].d = first;
+        return nid;
+    }
     new_node(41, name, 0, head, 0)
 }
 
@@ -490,6 +483,10 @@ fn is_state_type(ty: u64) -> bool {
 
 fn is_struct_type(ty: u64) -> bool {
     ty < state_type(0) && ty >= 101 && ty % 2 == 1
+}
+
+fn struct_type(def: u64) -> u64 {
+    101 + 2 * def
 }
 
 fn struct_def(ty: u64) -> u64 {
@@ -864,7 +861,7 @@ fn register_nominal_types(keyword: u64)
                     refuse(name, "at most 80 enums are in the self-hosted subset");
                 }
             } else {
-                ty = 101 + 2 * new_node(40, name, 0, 0, 0);
+                ty = struct_type(new_node(40, name, 0, 0, 0));
             }
             Out.reset();
             Out.slice(State[0].text, Tokens[name].start, Tokens[name].len);
@@ -877,7 +874,7 @@ fn register_nominal_types(keyword: u64)
 // Parse these declarations ahead of signatures so later families are visible too.
 // A family's states occupy consecutive nodes. Only concrete states are value types.
 fn register_typestates()
-    uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Io, Out, Console }
 {
     let start = State[0].pos;
     while peek_k() != 99 {
@@ -903,17 +900,22 @@ fn register_typestates()
                     }
                     i += 1;
                 }
-                let _open = expect(32, "`{`");
-                let field = expect(20, "one typestate field");
-                let _cl = expect(35, "`:`");
-                let tok = expect(20, "a typestate field type");
-                let ty = type_code(tok);
-                if ty != 2 && !is_struct_type(ty) {
-                    refuse(tok, "a state requires one u64 or struct field");
+                let head = Params.len();
+                let count = parse_fields(true);
+                if count == 0 {
+                    refuse(state, "a state requires at least one field");
                 }
-                let _comma = eat(34);
-                let _close = expect(33, "`}` after the single typestate field");
-                let def = new_node(121, state, field, ty, family);
+                let def = new_node(121, state, head, count, family);
+                // A single field is unwrapped. Otherwise the state declaration
+                // itself supplies the record layout, without a public struct name.
+                if count == 1 {
+                    if Params[head].ty == 3 {
+                        refuse(Params[head].name_tok, "a state requires one u64 or struct field");
+                    }
+                    AstNodes[def].d = Params[head].ty;
+                } else {
+                    AstNodes[def].d = struct_type(def);
+                }
                 AstNodes[family].b += 1;
                 Out.reset();
                 Out.slice(State[0].text, Tokens[name].start, Tokens[name].len);
@@ -959,13 +961,10 @@ fn parse_enum()
     AstNodes[def].b = count;
 }
 
-fn parse_record(is_struct: bool)
-    uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Tables, Io, Out, Console }
+fn parse_fields(is_struct: bool) -> u64
+    uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Io, Out, Console }
 {
-    let _tk = bump();
-    let name = expect(20, "the name of a table or struct");
     let _lb = expect(32, "`{`");
-    let head = Params.len();
     let mut count: u64 = 0;
     while peek_k() != 33 {
         let col = expect(20, "the name of a column or field");
@@ -986,6 +985,16 @@ fn parse_record(is_struct: bool)
         }
     }
     let _rb = bump();
+    count
+}
+
+fn parse_record(is_struct: bool)
+    uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Tables, Io, Out, Console }
+{
+    let _tk = bump();
+    let name = expect(20, "the name of a table or struct");
+    let head = Params.len();
+    let count = parse_fields(is_struct);
     if is_struct {
         if count == 0 {
             refuse(name, "a struct without fields is not in the self-hosted subset");
