@@ -210,9 +210,11 @@ fn build_methods()
 //   64 generic function a=module b=type parameter token c=params d=count e=body f=next ty=result
 //      AstNodes[0].a heads the list of templates. The original body is checked but never emitted.
 //  120 typestate family a=first state b=count c=token after declaration
-//  121 state tok=state name a=field name
-//  122 state constructor tok=family a=state b=field c=initializer
-//  123 state field read (resolved from 43), 124 take: e=slot
+//  121 state tok=state name a=field name b=payload type c=family
+//  122 state constructor tok=family a=state b=field c=initializer d=first initializer node
+//  123 state field read (resolved from 43): b=payload field|0 e=slot
+//  124 take: e=slot
+//  125,126 checked state payload literal and initializer (layout as for 41,42)
 fn build_constructs()
     uses { Constructs }
 {
@@ -262,6 +264,8 @@ fn build_constructs()
     construct(122, "a typestate constructor", true, false, false, false, true);
     construct(123, "a typestate field", true, false, false, false, true);
     construct(124, "`take`", true, false, false, false, true);
+    construct(125, "a typestate payload", true, false, false, false, true);
+    construct(126, "a typestate payload field", true, false, false, false, true);
     construct(64, "a generic function", true, true, true, true, true);
 }
 

@@ -819,9 +819,6 @@ fn check_expr(nid: u64) -> u64
             }
             AstNodes[nid].kind = 61;
         } else if sy1 != 0 && is_state_type(SymTab[sy1 - 1].ty) {
-            if AstNodes[nid].b != 0 {
-                refuse(AstNodes[nid].a, "a scalar typestate field has no fields");
-            }
             AstNodes[nid].kind = 123;
         }
     }
@@ -838,6 +835,112 @@ fn check_state_field(ty: u64, field: u64)
     if !same_tok(AstNodes[state_def(ty)].a, field) {
         refuse_name(field, "this state has no field ", "");
     }
+}
+
+// A constructor finishes reading its payload before it consumes any prior
+// states. As in Stage-0, a sole predecessor can transition without a read
+// when the function returns this family.
+fn transition_states(nid: u64, ty: u64)
+    uses { State, AstNodes, Fns, SymTab }
+{
+    let family = AstNodes[state_def(ty)].c;
+    let ret = Fns[State[0].fn_id].ret;
+    let mut last: u64 = 0;
+    let mut count: u64 = 0;
+    let mut sy = State[0].sym_start;
+    while sy < SymTab.len() {
+        let prior = SymTab[sy].ty;
+        if SymTab[sy].active == 1 && !SymTab[sy].moved && is_state_type(prior)
+            && prior != ty && AstNodes[state_def(prior)].c == family {
+            count += 1;
+            last = sy;
+            let mut i = AstNodes[nid].d;
+            while i < nid {
+                if AstNodes[i].kind == 123 && AstNodes[i].e == SymTab[sy].slot {
+                    SymTab[sy].moved = true;
+                }
+                i += 1;
+            }
+        }
+        sy += 1;
+    }
+    if count == 1 && is_state_type(ret) && AstNodes[state_def(ret)].c == family {
+        SymTab[last].moved = true;
+    }
+}
+
+fn check_consumed()
+    uses { State, LoadedMods, Tokens, Fns, SymTab, Io, Out, Console }
+{
+    let mut sy = State[0].sym_start;
+    while sy < State[0].sym_start + Fns[State[0].fn_id].param_count {
+        if is_state_type(SymTab[sy].ty) && !SymTab[sy].moved {
+            refuse_name(SymTab[sy].name_tok, "unconsumed typestate parameter ", "");
+        }
+        sy += 1;
+    }
+}
+
+// Both arms see the same live states after the guard. Only a continuing
+// arm contributes to a join with an early return.
+fn check_branches(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    check_expr_type(AstNodes[nid].a, 3);
+    let mut live = Vec.new();
+    let mut sy = State[0].sym_start;
+    while sy < SymTab.len() {
+        if SymTab[sy].active == 1 && is_state_type(SymTab[sy].ty) && !SymTab[sy].moved {
+            live.push(sy);
+        }
+        sy += 1;
+    }
+    let yes = AstNodes[nid].b;
+    let no = AstNodes[nid].c;
+    let mut yes_ends = false;
+    let mut no_ends = false;
+    let mut ty: u64 = 0;
+    if AstNodes[nid].kind == 25 {
+        ty = check_expr(yes);
+        if ty != 2 && ty != 3 {
+            refuse(AstNodes[nid].tok, "only u64 and bool `if` expressions are in the self-hosted subset");
+        }
+    } else {
+        yes_ends = check_block(yes);
+    }
+    let mut taken = Vec.new();
+    let mut i: u64 = 0;
+    while i < live.len() {
+        let binding = live.get(i);
+        if SymTab[binding].moved {
+            taken.push(1);
+            SymTab[binding].moved = false;
+        } else {
+            taken.push(0);
+        }
+        i += 1;
+    }
+    if ty != 0 {
+        check_expr_type(no, ty);
+    } else if no != 0 {
+        no_ends = check_block(no);
+    }
+    i = 0;
+    while i < live.len() {
+        let binding = live.get(i);
+        let moved = taken.get(i) == 1;
+        if yes_ends == no_ends && moved != SymTab[binding].moved {
+            refuse_name(SymTab[binding].name_tok, "inconsistent typestate move of ", " across branches");
+        }
+        if no_ends {
+            SymTab[binding].moved = moved;
+        }
+        i += 1;
+    }
+    if yes_ends && no_ends {
+        return 1;
+    }
+    ty
 }
 
 fn expr_type(nid: u64) -> u64
@@ -870,13 +973,7 @@ fn expr_type(nid: u64) -> u64
         return check_operator(nid);
     }
     if k == 25 {
-        check_expr_type(AstNodes[nid].a, 3);
-        let ty = check_expr(AstNodes[nid].b);
-        if ty != 2 && ty != 3 {
-            refuse(tok, "only u64 and bool `if` expressions are in the self-hosted subset");
-        }
-        check_expr_type(AstNodes[nid].c, ty);
-        return ty;
+        return check_branches(nid);
     }
     if k == 6 {
         check_expr_type(AstNodes[nid].a, 3);
@@ -954,7 +1051,21 @@ fn expr_type(nid: u64) -> u64
     if k == 122 {
         let ty = resolve_state(tok, AstNodes[nid].a);
         check_state_field(ty, AstNodes[nid].b);
-        check_expr_type(AstNodes[nid].c, 2);
+        let payload = AstNodes[state_def(ty)].b;
+        let value = AstNodes[nid].c;
+        check_expr_type(value, payload);
+        if is_struct_type(payload) {
+            if AstNodes[value].kind != 41 {
+                refuse(tok, "a struct payload requires a struct literal");
+            }
+            AstNodes[value].kind = 125;
+            let mut cur = AstNodes[value].b;
+            while cur != 0 {
+                AstNodes[ListItems[cur].node_id].kind = 126;
+                cur = ListItems[cur].next;
+            }
+        }
+        transition_states(nid, ty);
         return ty;
     }
     if k == 124 {
@@ -974,6 +1085,19 @@ fn expr_type(nid: u64) -> u64
     }
     if k == 123 {
         check_state_field(SymTab[sy].ty, AstNodes[nid].a);
+        let payload = AstNodes[state_def(SymTab[sy].ty)].b;
+        let field = AstNodes[nid].b;
+        if is_struct_type(payload) {
+            if field == 0 || AstNodes[field].b != 0 {
+                refuse(tok, "a struct payload read requires one scalar field");
+            }
+            AstNodes[field].kind = 123;
+            AstNodes[field].e = SymTab[sy].slot;
+            AstNodes[field].c = payload;
+            AstNodes[field].f = struct_field(struct_def(payload), AstNodes[field].a);
+        } else if field != 0 {
+            refuse(AstNodes[nid].a, "a scalar typestate field has no fields");
+        }
         return 2;
     }
     if is_state_type(SymTab[sy].ty) {
@@ -1198,6 +1322,7 @@ fn check_stmt(nid: u64) -> bool
         } else {
             check_type(tok, 1, ret);
         }
+        check_consumed();
         return true;
     }
     if k == 62 {
@@ -1205,13 +1330,7 @@ fn check_stmt(nid: u64) -> bool
         return true;
     }
     if k == 13 {
-        check_expr_type(AstNodes[nid].a, 3);
-        let then_ends = check_block(AstNodes[nid].b);
-        if AstNodes[nid].c == 0 {
-            return false;
-        }
-        let else_ends = check_block(AstNodes[nid].c);
-        return then_ends && else_ends;
+        return check_branches(nid) == 1;
     }
     if k == 14 {
         check_expr_type(AstNodes[nid].a, 3);
@@ -1294,6 +1413,9 @@ fn check_body(fi: u64)
     } else if !ends && Fns[fi].ret != 1 {
         refuse_name(Fns[fi].name_tok, "", " can end without a result");
     }
+    if !ends {
+        check_consumed();
+    }
 }
 
 fn check_conditions(head: u64)
@@ -1346,7 +1468,7 @@ fn has_enum(fi: u64) -> bool
     false
 }
 
-// A single moved bit is sound only when execution never forks or revisits a slot.
+// Only if statements and expressions merge ownership across alternate paths.
 fn check_state_flow(fi: u64)
     uses { State, LoadedMods, Tokens, AstNodes, Params, Fns, Io, Out, Console }
 {
@@ -1362,13 +1484,13 @@ fn check_state_flow(fi: u64)
         let k = AstNodes[i].kind;
         let op = AstNodes[i].a;
         linear = linear || is_state_type(AstNodes[i].ty);
-        if k == 13 || k == 14 || k == 62 || (k == 3 && (op == 70 || op == 71)) {
+        if k == 14 || k == 62 || (k == 3 && (op == 70 || op == 71)) {
             branch = AstNodes[i].tok;
         }
         i += 1;
     }
     if linear && branch != 0 {
-        refuse(branch, "typestate requires straight-line control flow without branches or loops");
+        refuse(branch, "typestate does not support loops, enum matches or short-circuit operators");
     }
 }
 
@@ -1516,6 +1638,16 @@ fn check_all()
             let node = state_def(ty);
             if AstNodes[node].kind == 120 {
                 def = node;
+            } else if is_struct_type(AstNodes[node].b) {
+                let record = struct_def(AstNodes[node].b);
+                let mut at: u64 = 0;
+                while at < AstNodes[record].b {
+                    let field = AstNodes[record].a + at;
+                    if Params[field].ty != 2 {
+                        refuse(Params[field].name_tok, "only u64 fields are supported in a typestate payload struct");
+                    }
+                    at += 1;
+                }
             }
         } else if is_struct_type(ty) {
             def = struct_def(ty);

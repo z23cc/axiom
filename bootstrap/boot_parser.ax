@@ -137,11 +137,18 @@ fn parse_struct_literal() -> u64
         let state = expect(20, "a state name");
         let _lb = expect(32, "`{`");
         let field = expect(20, "one typestate field");
-        let _cl = expect(35, "`:`");
-        let value = parse_expr();
+        let first = AstNodes.len();
+        let mut value: u64 = 0;
+        if eat(35) {
+            value = parse_expr();
+        } else {
+            value = new_node(2, field, 0, 0, 0);
+        }
         let _comma = eat(34);
         let _rb = expect(33, "`}` after the single typestate field");
-        return new_node(122, name, state, field, value);
+        let nid = new_node(122, name, state, field, value);
+        AstNodes[nid].d = first;
+        return nid;
     }
     let _lb = expect(32, "`{`");
     let mut head: u64 = 0;
@@ -693,6 +700,26 @@ fn tail_if_value(nid: u64) -> u64
     new_node(25, AstNodes[nid].tok, AstNodes[nid].a, yes, no)
 }
 
+// A function-tail conditional with statements needs the lexical scope and
+// continuation of each arm. Lower its final values to ordinary returns.
+fn return_arm_value(blk: u64)
+    uses { AstNodes, ListItems }
+{
+    let value = AstNodes[blk].b;
+    if value == 0 {
+        return;
+    }
+    let mut tail = AstNodes[blk].a;
+    while tail != 0 && ListItems[tail].next != 0 {
+        tail = ListItems[tail].next;
+    }
+    let item = append_item(tail, new_node(12, AstNodes[value].tok, value, 0, 0));
+    if tail == 0 {
+        AstNodes[blk].a = item;
+    }
+    AstNodes[blk].b = 0;
+}
+
 // fn_ret is zero for nested blocks, otherwise the function result type.
 fn parse_block(fn_ret: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
@@ -722,6 +749,9 @@ fn parse_block(fn_ret: u64) -> u64
                 result = tail_if_value(stmt);
                 if result != 0 {
                     stmt = 0;
+                } else if AstNodes[stmt].c != 0 {
+                    return_arm_value(AstNodes[stmt].b);
+                    return_arm_value(AstNodes[stmt].c);
                 }
             }
         } else if k == 26 && fn_ret != 0 {
@@ -827,13 +857,14 @@ fn register_typestates()
                 let _open = expect(32, "`{`");
                 let field = expect(20, "one typestate field");
                 let _cl = expect(35, "`:`");
-                let ty = expect(20, "`u64`");
-                if type_code(ty) != 2 {
-                    refuse(ty, "only a single u64 field per state is supported");
+                let tok = expect(20, "a typestate field type");
+                let ty = type_code(tok);
+                if ty != 2 && !is_struct_type(ty) {
+                    refuse(tok, "a state requires one u64 or struct field");
                 }
                 let _comma = eat(34);
                 let _close = expect(33, "`}` after the single typestate field");
-                let def = new_node(121, state, field, 0, 0);
+                let def = new_node(121, state, field, ty, family);
                 AstNodes[family].b += 1;
                 Out.reset();
                 Out.slice(State[0].text, Tokens[name].start, Tokens[name].len);

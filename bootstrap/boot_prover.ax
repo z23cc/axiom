@@ -145,6 +145,31 @@ fn smt_term(nid: u64)
         }
     } else if k == 122 {
         smt_term(AstNodes[nid].c);
+    } else if k == 125 {
+        // A checked payload initializes every index exactly once. Use the
+        // declaration index even when the literal is in a different order.
+        let mut cur = AstNodes[nid].b;
+        while cur != 0 {
+            Out.str("(store ");
+            cur = ListItems[cur].next;
+        }
+        Out.str("((as const (Array Int Int)) 0)");
+        cur = AstNodes[nid].b;
+        while cur != 0 {
+            let init = ListItems[cur].node_id;
+            Out.str(" ");
+            Out.u64(AstNodes[init].f);
+            Out.str(" ");
+            smt_term(AstNodes[init].a);
+            Out.str(")");
+            cur = ListItems[cur].next;
+        }
+    } else if k == 123 && AstNodes[nid].b != 0 {
+        Out.str("(select s");
+        Out.u64(AstNodes[nid].e);
+        Out.str(" ");
+        Out.u64(AstNodes[AstNodes[nid].b].f);
+        Out.str(")");
     } else if k == 2 || k == 123 || k == 124 {
         Out.str("s");
         Out.u64(AstNodes[nid].e);
@@ -279,6 +304,15 @@ fn vc_open(nid: u64, guard: u64) -> u64
     let k = AstNodes[nid].kind;
     if k == 122 {
         return vc_open(AstNodes[nid].c, guard);
+    }
+    if k == 125 {
+        let mut opened: u64 = 0;
+        let mut cur = AstNodes[nid].b;
+        while cur != 0 {
+            opened += vc_open(AstNodes[ListItems[cur].node_id].a, guard);
+            cur = ListItems[cur].next;
+        }
+        return opened;
     }
     if k == 6 {
         return vc_open(AstNodes[nid].a, guard);
@@ -529,11 +563,26 @@ fn unproven(fi: u64, reason: str)
 }
 
 fn declare_const(name: str, id: u64, ty: u64)
-    uses { Out }
+    uses { AstNodes, Out }
 {
     Out.str("(declare-const ");
     Out.str(name);
     Out.u64(id);
+    if is_state_type(ty) && is_struct_type(AstNodes[state_def(ty)].b) {
+        let def = struct_def(AstNodes[state_def(ty)].b);
+        Out.str(" (Array Int Int))\n");
+        let mut at: u64 = 0;
+        while at < AstNodes[def].b {
+            Out.str("(assert (<= 0 (select ");
+            Out.str(name);
+            Out.u64(id);
+            Out.str(" ");
+            Out.u64(at);
+            Out.str(") 18446744073709551615))\n");
+            at += 1;
+        }
+        return;
+    }
     if ty == 3 {
         Out.str(" Bool)\n");
         return;
