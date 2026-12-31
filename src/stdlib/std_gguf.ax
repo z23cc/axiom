@@ -11,41 +11,59 @@ priv extern fn axiom_gguf_save(g: Ptr, path: str) -> u64 uses { Fs };
 priv extern fn axiom_gguf_count(g: Ptr) -> u64 uses {};
 priv extern fn axiom_gguf_get_tensor(g: Ptr, name: str) -> Tensor uses {};
 
+/// Owns a GGUF collection of named tensors and unsigned metadata.
+///
+/// ```axiom
+/// let mut model = Gguf.new();
+/// model.set_meta_u64("layers", 12);
+/// assert_eq(model.get_meta_u64("layers"), 12);
+/// assert_eq(model.count(), 0);
+/// ```
 pub struct Gguf {
     priv raw: Ptr,
 }
 
 impl Drop for Gguf {
+    /// Releases the collection and its tensor storage.
     fn drop(self) {
         axiom_gguf_drop(self.raw);
     }
 }
 
 impl Gguf {
+    /// Creates an empty collection in memory.
     pub fn new() -> Gguf {
         new Gguf { raw: sanitize(axiom_gguf_new()) }
     }
+    /// Loads a GGUF file. A failed open or parse yields an empty collection.
     pub fn open(path: str) -> Gguf uses { Fs } {
         new Gguf { raw: sanitize(axiom_gguf_open(path)) }
     }
+    /// Stores a copy of the tensor under name, replacing any previous entry.
     pub fn add_tensor(mut self, name: str, t: Tensor) -> unit {
         axiom_gguf_add_tensor(self.raw, name, t);
     }
+    /// Stores a Q4 copy under name, quantizing the input if necessary.
     pub fn add_q4_tensor(mut self, name: str, t: Tensor) -> unit {
         axiom_gguf_add_q4_tensor(self.raw, name, t);
     }
+    /// Inserts or replaces an unsigned metadata value.
     pub fn set_meta_u64(mut self, key: str, val: u64) -> unit {
         axiom_gguf_set_meta_u64(self.raw, key, val);
     }
+    /// Returns the metadata value or zero if the key is absent.
     pub fn get_meta_u64(self, key: str) -> u64 {
         sanitize(axiom_gguf_get_meta_u64(self.raw, key))
     }
+    /// Writes the collection to path and reports whether the write succeeded.
     pub fn save(self, path: str) -> bool uses { Fs } {
         sanitize(axiom_gguf_save(self.raw, path)) != 0
     }
+    /// Counts named tensors, excluding metadata entries.
     pub fn count(self) -> u64 {
         sanitize(axiom_gguf_count(self.raw))
     }
+    /// Returns a copy of the named tensor or a 0-by-0 tensor if absent.
     pub fn get_tensor(self, name: str) -> Tensor {
         sanitize(axiom_gguf_get_tensor(self.raw, name))
     }

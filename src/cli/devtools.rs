@@ -20,7 +20,7 @@ pub(super) fn dispatch(cmd: &str, path: &Path, args: &[String]) -> Result<(), St
         ..Default::default()
     };
     let mut out = Path::new("target/doc");
-    let mut doctest = false;
+    let mut docs = apidoc::Options::default();
     let (mut warmup, mut samples, mut iterations) = (5, 30, 100);
     let mut json = false;
     let mut words = args.iter().map(String::as_str);
@@ -37,7 +37,9 @@ pub(super) fn dispatch(cmd: &str, path: &Path, args: &[String]) -> Result<(), St
             "--junit" => opts.junit = Some(value().into()),
             "--lcov" => opts.lcov = Some(value().into()),
             "-o" => out = Path::new(value()),
-            "--test" => doctest = true,
+            "--test" => docs.test = true,
+            "--public-only" => docs.public_only = true,
+            "--deny-missing-docs" => docs.deny_missing = true,
             "--micro" => (),
             "--warmup" => warmup = value().parse().unwrap(),
             "--samples" => samples = value().parse().unwrap(),
@@ -46,7 +48,7 @@ pub(super) fn dispatch(cmd: &str, path: &Path, args: &[String]) -> Result<(), St
         }
     }
     match cmd {
-        "doc" => apidoc::run(path, out, doctest),
+        "doc" => apidoc::run(path, out, docs),
         "bench" => microbench::run(
             path,
             opts.filter.as_deref(),

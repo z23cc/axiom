@@ -1,17 +1,24 @@
 pure module std_math
 
+/// Returns the smaller of two signed integers.
 pub fn min(a: i64, b: i64) -> i64
     ensures |r| { r <= a && r <= b && (r == a || r == b) }
 {
     if a <= b { a } else { b }
 }
 
+/// Returns the larger of two signed integers.
 pub fn max(a: i64, b: i64) -> i64
     ensures |r| { r >= a && r >= b && (r == a || r == b) }
 {
     if a >= b { a } else { b }
 }
 
+/// Limits `x` to the inclusive interval from `lo` to `hi`. Returns `None` if `lo > hi`.
+/// ```axiom
+/// assert_eq(clamp(12, 0, 10).unwrap_or(-1), 10);
+/// assert(clamp(5, 8, 2).is_none());
+/// ```
 pub fn clamp(x: i64, lo: i64, hi: i64) -> Option<i64>
     ensures |r| {
         match r {
@@ -26,6 +33,7 @@ pub fn clamp(x: i64, lo: i64, hi: i64) -> Option<i64>
     new Option<i64>.Some { value: min(max(x, lo), hi) }
 }
 
+/// Returns the magnitude of `x`, or `None` for the minimum i64 whose magnitude exceeds the maximum i64.
 pub fn abs(x: i64) -> Option<i64>
     ensures |r| {
         match r {
@@ -40,6 +48,8 @@ pub fn abs(x: i64) -> Option<i64>
     new Option<i64>.Some { value: if x < 0 { -x } else { x } }
 }
 
+/// Returns the nonnegative greatest common divisor, counting two zeros as zero.
+/// Returns `None` when the divisor is 2^63.
 pub fn gcd(a: i64, b: i64) -> Option<i64>
     ensures |r| {
         match r {
@@ -72,6 +82,7 @@ pub fn gcd(a: i64, b: i64) -> Option<i64>
     new Option<i64>.Some { value: d }
 }
 
+/// Returns the square root rounded down to an integer, or `None` for negative input.
 pub fn isqrt(n: i64) -> Option<i64>
     ensures |r| {
         match r {
@@ -106,6 +117,7 @@ pub fn isqrt(n: i64) -> Option<i64>
     new Option<i64>.Some { value: lo }
 }
 
+/// Adds two residues in `[0, m)` modulo `m` without overflowing i64.
 fn math_add_mod(a: i64, b: i64, m: i64) -> i64
     requires { a >= 0, a < m, b >= 0, b < m }
     ensures |r| { r >= 0, r < m, if a >= m - b { r == a - (m - b) } else { r == a + b } }
@@ -114,6 +126,7 @@ fn math_add_mod(a: i64, b: i64, m: i64) -> i64
 }
 
 // Add reduced residues instead of forming a potentially 126-bit product.
+/// Multiplies two residues in `[0, m)` modulo `m` by repeated doubling and addition.
 fn math_mul_mod(a: i64, b: i64, m: i64) -> i64
     requires { a >= 0, a < m, b >= 0, b < m }
     ensures |r| { r >= 0, r < m }
@@ -135,6 +148,8 @@ fn math_mul_mod(a: i64, b: i64, m: i64) -> i64
     acc
 }
 
+/// Returns the least nonnegative residue of `base` raised to `exp` modulo `m`.
+/// A negative exponent or nonpositive modulus gives `None`. Exponent zero gives `1 % m`.
 pub fn pow_mod(base: i64, exp: i64, m: i64) -> Option<i64>
     ensures |r| {
         match r {
@@ -166,12 +181,14 @@ pub fn pow_mod(base: i64, exp: i64, m: i64) -> Option<i64>
     new Option<i64>.Some { value: acc }
 }
 
+/// Tests whether the mathematical sum falls outside the i64 range.
 fn math_add_overflows(a: i64, b: i64) -> bool
     ensures |r| { r == (if b > 0 { a > 9223372036854775807 - b } else { a < -9223372036854775808 - b }) }
 {
     if b > 0 { a > 9223372036854775807 - b } else { a < -9223372036854775808 - b }
 }
 
+/// Returns the exact sum, or `None` on signed overflow.
 pub fn checked_add(a: i64, b: i64) -> Option<i64>
     ensures |r| {
         match r {
@@ -186,6 +203,7 @@ pub fn checked_add(a: i64, b: i64) -> Option<i64>
     new Option<i64>.Some { value: a + b }
 }
 
+/// Adds the operands and clamps the sum to the nearest i64 bound on overflow.
 pub fn saturating_add(a: i64, b: i64) -> i64
     ensures |r| {
         if math_add_overflows(a, b) {
@@ -198,12 +216,14 @@ pub fn saturating_add(a: i64, b: i64) -> i64
     } else { a + b }
 }
 
+/// Tests whether the mathematical difference falls outside the i64 range.
 fn math_sub_overflows(a: i64, b: i64) -> bool
     ensures |r| { r == (if b > 0 { a < -9223372036854775808 + b } else { a > 9223372036854775807 + b }) }
 {
     if b > 0 { a < -9223372036854775808 + b } else { a > 9223372036854775807 + b }
 }
 
+/// Returns `a - b`, or `None` on signed overflow.
 pub fn checked_sub(a: i64, b: i64) -> Option<i64>
     ensures |r| {
         match r {
@@ -218,6 +238,7 @@ pub fn checked_sub(a: i64, b: i64) -> Option<i64>
     new Option<i64>.Some { value: a - b }
 }
 
+/// Subtracts `b` from `a` and clamps the difference to the i64 range.
 pub fn saturating_sub(a: i64, b: i64) -> i64
     ensures |r| {
         if math_sub_overflows(a, b) {
@@ -230,6 +251,7 @@ pub fn saturating_sub(a: i64, b: i64) -> i64
     } else { a - b }
 }
 
+/// Tests whether the mathematical product falls outside the i64 range.
 fn math_mul_overflows(a: i64, b: i64) -> bool
     ensures |r| { r == (if b > 0 {
             a > 9223372036854775807 / b || a < -9223372036854775808 / b
@@ -252,6 +274,7 @@ fn math_mul_overflows(a: i64, b: i64) -> bool
     }
 }
 
+/// Returns the exact product, or `None` on signed overflow.
 pub fn checked_mul(a: i64, b: i64) -> Option<i64>
     ensures |r| {
         match r {
@@ -266,6 +289,7 @@ pub fn checked_mul(a: i64, b: i64) -> Option<i64>
     new Option<i64>.Some { value: a * b }
 }
 
+/// Multiplies the operands and clamps the product to the i64 range.
 pub fn saturating_mul(a: i64, b: i64) -> i64
     ensures |r| {
         if math_mul_overflows(a, b) {

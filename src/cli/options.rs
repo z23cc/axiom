@@ -62,7 +62,16 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
                 ("--no-cache", Switch),
             ],
         ),
-        "doc" => (1..=1, &[("-o", Text), ("--test", Switch)]),
+        "doc" => (
+            1..=1,
+            &[
+                ("-o", Text),
+                ("--test", Switch),
+                ("--stdlib", Switch),
+                ("--public-only", Switch),
+                ("--deny-missing-docs", Switch),
+            ],
+        ),
         "test" => (
             1..=1,
             &[
@@ -331,6 +340,10 @@ pub(super) fn arrange(command: &str, words: &[String]) -> Result<Option<Vec<Stri
             return Err(format!("{name} may only be given once"));
         }
         seen.push(name);
+        if name == "--stdlib" && inline.is_none() {
+            arguments.push(name.to_owned());
+            continue;
+        }
         options.push(name.to_owned());
         if kind == Switch && inline.is_none() {
             continue;

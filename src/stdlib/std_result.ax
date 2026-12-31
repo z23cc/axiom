@@ -1,11 +1,17 @@
 module std_result
 
+/// An optional value. Use `Some` to carry a value and `None` to represent absence.
+/// ```axiom
+/// let missing: Option<u64> = Option<u64>.None;
+/// assert_eq(missing.unwrap_or(42), 42);
+/// ```
 enum Option<T> {
     Some { value: T },
     None,
 }
 
 impl<T> Option<T> {
+    /// Returns true if the option contains a value.
     pub fn is_some(self) -> bool {
         match self {
             Option<T>.Some => true,
@@ -13,6 +19,7 @@ impl<T> Option<T> {
         }
     }
 
+    /// Returns true if the option is empty.
     pub fn is_none(self) -> bool {
         match self {
             Option<T>.Some => false,
@@ -20,6 +27,7 @@ impl<T> Option<T> {
         }
     }
 
+    /// Returns the value in `Some` or passes through `default_val` for `None`.
     pub fn unwrap_or(self, default_val: T) -> T {
         match self {
             Option<T>.Some as s => s.value,
@@ -28,12 +36,14 @@ impl<T> Option<T> {
     }
 }
 
+/// The outcome of a fallible operation. `Ok` carries a value of type T and `Err` carries an error of type E.
 enum Result<T, E> {
     Ok { value: T },
     Err { error: E },
 }
 
 impl<T, E> Result<T, E> {
+    /// Returns true for a successful outcome.
     pub fn is_ok(self) -> bool {
         match self {
             Result<T, E>.Ok => true,
@@ -41,6 +51,7 @@ impl<T, E> Result<T, E> {
         }
     }
 
+    /// Returns true for a failed outcome.
     pub fn is_err(self) -> bool {
         match self {
             Result<T, E>.Ok => false,
@@ -48,6 +59,7 @@ impl<T, E> Result<T, E> {
         }
     }
 
+    /// Returns the value in `Ok` or discards the error and returns `default_val`.
     pub fn unwrap_or(self, default_val: T) -> T {
         match self {
             Result<T, E>.Ok as v => v.value,
@@ -58,6 +70,7 @@ impl<T, E> Result<T, E> {
 
 // Method templates specialized by the generic function pass. The callback
 // determines U independently of the type of the receiver.
+/// Implements `Option.map`. Applies `step` to the contained value and wraps the result in `Some`, skipping `None`.
 fn __axiom_option_map<T, U>(input: Option<T>, step: fn(T) -> U) -> Option<U> {
     match input {
         Option<T>.Some as s => new Option<U>.Some { value: step(s.value) },
@@ -65,6 +78,7 @@ fn __axiom_option_map<T, U>(input: Option<T>, step: fn(T) -> U) -> Option<U> {
     }
 }
 
+/// Implements `Option.and_then`. Returns the option produced by `step` for `Some` and propagates `None`.
 fn __axiom_option_and_then<T, U>(input: Option<T>, step: fn(T) -> Option<U>) -> Option<U> {
     match input {
         Option<T>.Some as s => step(s.value),
@@ -72,6 +86,7 @@ fn __axiom_option_and_then<T, U>(input: Option<T>, step: fn(T) -> Option<U>) -> 
     }
 }
 
+/// Implements `Result.map`. Transforms the success value and preserves any error.
 fn __axiom_result_map<T, E, U>(input: Result<T, E>, step: fn(T) -> U) -> Result<U, E> {
     match input {
         Result<T, E>.Ok as s => new Result<U, E>.Ok { value: step(s.value) },
@@ -79,6 +94,7 @@ fn __axiom_result_map<T, E, U>(input: Result<T, E>, step: fn(T) -> U) -> Result<
     }
 }
 
+/// Implements `Result.and_then`. Runs the fallible step only on success and returns its result directly.
 fn __axiom_result_and_then<T, E, U>(input: Result<T, E>, step: fn(T) -> Result<U, E>) -> Result<U, E> {
     match input {
         Result<T, E>.Ok as s => step(s.value),
@@ -86,6 +102,7 @@ fn __axiom_result_and_then<T, E, U>(input: Result<T, E>, step: fn(T) -> Result<U
     }
 }
 
+/// Implements `Result.map_err`. Transforms the error while preserving the success value.
 fn __axiom_result_map_err<T, E, F>(input: Result<T, E>, step: fn(E) -> F) -> Result<T, F> {
     match input {
         Result<T, E>.Ok as s => new Result<T, F>.Ok { value: s.value },
@@ -93,6 +110,7 @@ fn __axiom_result_map_err<T, E, F>(input: Result<T, E>, step: fn(E) -> F) -> Res
     }
 }
 
+/// Implements `get_opt` for indexed collections. Returns `None` for an out-of-bounds index.
 fn __axiom_vec_get_opt<C, T>(items: C, index: u64) -> Option<T> {
     if index < items.len() {
         new Option<T>.Some { value: items.get(index) }
@@ -101,6 +119,7 @@ fn __axiom_vec_get_opt<C, T>(items: C, index: u64) -> Option<T> {
     }
 }
 
+/// Implements `find_opt`. Returns the first matching item in index order or `None` if none match.
 fn __axiom_vec_find_opt<C, T>(items: C, predicate: fn(T) -> bool) -> Option<T> {
     for i in 0..items.len() {
         let item: T = items.get(i);
@@ -111,6 +130,7 @@ fn __axiom_vec_find_opt<C, T>(items: C, predicate: fn(T) -> bool) -> Option<T> {
     Option<T>.None
 }
 
+/// Implements `Map.get_opt`. Returns the value for a present key or `None` for a missing key.
 fn __axiom_map_get_opt<K, V>(items: Map<K, V>, key: K) -> Option<V> {
     if items.has(key) {
         new Option<V>.Some { value: items.get(key) }
@@ -119,6 +139,7 @@ fn __axiom_map_get_opt<K, V>(items: Map<K, V>, key: K) -> Option<V> {
     }
 }
 
+/// Implements `Str.find_byte_opt`. Searches from `start` inclusive and returns the first matching byte offset or `None`.
 fn __axiom_str_find_byte_opt(text: str, target: u64, start: u64) -> Option<u64> {
     let mut i = start;
     while i < Str.len(text) {

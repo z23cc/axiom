@@ -6,6 +6,7 @@ priv extern fn axiom_kv_append(kv: Ptr, k: Tensor, v: Tensor) -> unit uses {};
 priv extern fn axiom_kv_len(kv: Ptr) -> u64 uses {};
 priv extern fn axiom_kv_attend(kv: Ptr, q: Tensor) -> Tensor uses {};
 
+/// Formats an unsigned integer in decimal with no leading zeros.
 fn __kv_u64_to_str(n: u64) -> str {
     if n == 0 {
         return "0";
@@ -20,6 +21,7 @@ fn __kv_u64_to_str(n: u64) -> str {
     out
 }
 
+/// Fixed-capacity cache of key and value rows for attention.
 pub struct KvCache {
     priv raw: Ptr,
     priv max_seq: u64,
@@ -27,12 +29,14 @@ pub struct KvCache {
 }
 
 impl Drop for KvCache {
+    /// Releases the runtime cache and both row buffers.
     fn drop(self) {
         axiom_kv_drop(self.raw);
     }
 }
 
 impl KvCache {
+    /// Creates an empty cache. Each zero dimension is raised to one.
     pub fn new(max_seq: u64, head_dim: u64) -> KvCache {
         let cap: u64 = if max_seq > 0 { max_seq } else { 1 };
         let dim: u64 = if head_dim > 0 { head_dim } else { 1 };
@@ -42,21 +46,28 @@ impl KvCache {
             head_dim: dim,
         }
     }
+    /// Copies paired rows up to the remaining capacity. A width mismatch leaves the cache
+    /// unchanged.
     pub fn append(mut self, k: Tensor, v: Tensor) -> unit {
         axiom_kv_append(self.raw, k, v);
     }
+    /// Counts stored key-value pairs.
     pub fn len(self) -> u64 {
         sanitize(axiom_kv_len(self.raw))
     }
+    /// Returns the maximum number of row pairs.
     pub fn capacity(self) -> u64 {
         self.max_seq
     }
+    /// Returns the required column count for keys, values and queries.
     pub fn head_dim(self) -> u64 {
         self.head_dim
     }
+    /// Reports whether the cache has no room for another pair.
     pub fn is_full(self) -> bool {
         sanitize(axiom_kv_len(self.raw)) >= self.max_seq
     }
+    /// Returns the number of free row pairs, clamped at zero.
     pub fn remaining(self) -> u64 {
         let used: u64 = sanitize(axiom_kv_len(self.raw));
         if used >= self.max_seq {
@@ -65,6 +76,8 @@ impl KvCache {
             self.max_seq - used
         }
     }
+    /// Computes scaled dot-product attention over cached rows. An empty cache or wrong query
+    /// width yields a 0-by-0 tensor.
     pub fn attend(self, q: Tensor) -> Tensor {
         sanitize(axiom_kv_attend(self.raw, q))
     }
@@ -72,20 +85,32 @@ impl KvCache {
 
 // Pure-Axiom in-memory key-value store backed by `Map<str, str>`
 // (zero C FFI, automatic recursive drop glue, runs across Interpreter, JIT, LLVM, and WASM).
+/// In-memory string map with decimal counter operations.
+///
+/// ```axiom
+/// let mut counts = KvStore.new();
+/// assert_eq(counts.incr("visits", 2), 2);
+/// assert_eq(counts.incr("visits", 3), 5);
+/// assert_eq(counts.len(), 1);
+/// ```
 pub struct KvStore {
     priv store: Map<str, str>,
 }
 
 impl KvStore {
+    /// Creates an empty store.
     pub fn new() -> KvStore {
         new KvStore { store: Map<str, str>.new() }
     }
+    /// Inserts a string or replaces the previous value for key.
     pub fn set(mut self, key: str, value: str) -> unit {
         self.store.set(key, value);
     }
+    /// Reads the stored string. Use get_or to specify a fallback for absent keys.
     pub fn get(self, key: str) -> str {
         self.store.get(key)
     }
+    /// Returns default_val only when key is absent. An empty stored string is preserved.
     pub fn get_or(self, key: str, default_val: str) -> str {
         if self.store.has(key) {
             self.store.get(key)
@@ -93,9 +118,11 @@ impl KvStore {
             default_val
         }
     }
+    /// Stores value as an unsigned decimal string.
     pub fn set_u64(mut self, key: str, value: u64) -> unit {
         self.store.set(key, __kv_u64_to_str(value));
     }
+    /// Parses the stored text with Str.to_u64 or returns zero for a missing key.
     pub fn get_u64(self, key: str) -> u64 {
         if self.store.has(key) {
             Str.to_u64(self.store.get(key))
@@ -103,6 +130,8 @@ impl KvStore {
             0
         }
     }
+    /// Adds delta to the counter, stores the decimal result and returns it. Missing counters
+    /// start at zero.
     pub fn incr(mut self, key: str, delta: u64) -> u64 {
         let cur: u64 = if self.store.has(key) {
             Str.to_u64(self.store.get(key))
@@ -113,12 +142,15 @@ impl KvStore {
         self.store.set(key, __kv_u64_to_str(next));
         next
     }
+    /// Reports whether key exists, including keys with empty values.
     pub fn has(self, key: str) -> bool {
         self.store.has(key)
     }
+    /// Deletes key and reports whether it was present.
     pub fn remove(mut self, key: str) -> bool {
         self.store.remove(key)
     }
+    /// Counts distinct keys currently stored.
     pub fn len(self) -> u64 {
         self.store.len()
     }

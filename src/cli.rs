@@ -42,7 +42,8 @@ Build & Run
                      [--emit shared|static|component --export NAME (repeatable) -o out]
                      [--emit-ssa] [--emit-llvm] [--run]
                      [--link-object file.o|file.a] [--link-lib name] (repeatable, native only)
-  axiom doc          <file.ax|dir> [-o DIR] [--test]
+  axiom doc          (<file.ax|dir>|--stdlib) [-o DIR] [--test]
+                     [--public-only] [--deny-missing-docs]
       Write API docs to target/doc/index.html by default. --test checks and runs axiom fences.
   axiom test         <file.ax|dir> [--jit] [--incremental] [--jobs N]
                      [--filter TEXT] [--tag TAG]... [--json FILE] [--junit FILE] [--lcov FILE]

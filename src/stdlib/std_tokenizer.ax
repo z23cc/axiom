@@ -1,25 +1,41 @@
 module std_tokenizer
 
 // Pure-Axiom longest-match vocabulary tokenizer (zero C FFI, automatic recursive drop glue!).
+/// Greedy tokenizer whose vocabulary order determines token IDs.
+///
+/// ```axiom
+/// let mut tok = Tokenizer.new();
+/// tok.add_token("a");
+/// tok.add_token("ab");
+/// let ids = tok.encode("ab?a");
+/// assert_eq(ids.len(), 2);
+/// assert_eq(ids.get(0), 1);
+/// assert_eq(ids.get(1), 0);
+/// ```
 pub struct Tokenizer {
     priv vocab: Vec<str>,
 }
 
 impl Tokenizer {
+    /// Creates an empty vocabulary.
     pub fn new() -> Tokenizer {
         new Tokenizer { vocab: Vec.new_str() }
     }
 
+    /// Appends a piece and returns its zero-based ID, even for duplicate pieces.
     pub fn add_token(mut self, piece: str) -> u64 {
         let id: u64 = self.vocab.len();
         self.vocab.push(piece);
         id
     }
 
+    /// Counts all registered pieces, including duplicates.
     pub fn vocab_size(self) -> u64 {
         self.vocab.len()
     }
 
+    /// Takes the longest nonempty match at each byte position. Ties favor the first
+    /// registered ID. Unmatched bytes are skipped.
     pub fn encode(self, text: str) -> Vec<u64> {
         let vlen: u64 = self.vocab.len();
         let tlen: u64 = Str.len(text);
@@ -51,6 +67,7 @@ impl Tokenizer {
         ids
     }
 
+    /// Concatenates the pieces in order, skipping IDs outside the vocabulary.
     pub fn decode(self, ids: Vec<u64>) -> str {
         let vlen: u64 = self.vocab.len();
         let n: u64 = ids.len();

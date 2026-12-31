@@ -1,10 +1,18 @@
 pure module std_codec
 
+/// Byte-oriented encoders and decoders for integers, URL components and CSV records.
 pub struct Codec {
     priv _unused: u64,
 }
 
 impl Codec {
+    /// Encodes an unsigned integer in one to ten bytes, least significant seven-bit group first.
+    /// ```axiom
+    /// let encoded = Codec.varint_encode(300);
+    /// assert_eq(encoded.len(), 2);
+    /// assert_eq(encoded.get(0), 172);
+    /// assert_eq(encoded.get(1), 2);
+    /// ```
     pub fn varint_encode(value: u64) -> Bytes {
         let mut out = Bytes.with_capacity(10);
         let mut x: u64 = value;
@@ -16,6 +24,8 @@ impl Codec {
         out
     }
 
+    /// Decodes exactly one minimally encoded unsigned varint. Rejects overflow, redundant
+    /// groups and trailing bytes. An unfinished value reports the input length as its error offset.
     pub fn varint_decode(input: Bytes) -> Result<u64, BytesError> {
         let n = input.len();
         let mut value: u64 = 0;
@@ -38,14 +48,17 @@ impl Codec {
         new Result<u64, BytesError>.Err { error: new BytesError { offset: n } }
     }
 
+    /// Maps 0, −1, 1, −2 and so on to consecutive unsigned integers starting at zero.
     pub fn zigzag_encode(value: i64) -> u64 {
         U64.from_bits((value << 1) ^ (value >> 63))
     }
 
+    /// Reverses ZigZag encoding. Even inputs decode to nonnegative integers and odd inputs to negative ones.
     pub fn zigzag_decode(value: u64) -> i64 {
         I64.from_bits((value >> 1) ^ (0 -% (value & 1)))
     }
 
+    /// Percent-encodes bytes with uppercase hex digits, leaving ASCII letters, digits and `-._~` unchanged.
     pub fn url_encode(input: Bytes) -> Bytes {
         let mut out = Bytes.with_capacity(input.len());
         let mut i: u64 = 0;
@@ -63,6 +76,8 @@ impl Codec {
         out
     }
 
+    /// Decodes percent escapes in either hex case and preserves literal `+` bytes.
+    /// Reports the invalid digit offset or the input length for an incomplete escape.
     pub fn url_decode(input: Bytes) -> Result<Bytes, BytesError> {
         let n = input.len();
         let mut out = Bytes.with_capacity(n);
@@ -89,6 +104,8 @@ impl Codec {
         new Result<Bytes, BytesError>.Ok { value: out }
     }
 
+    /// Encodes one field without a delimiter. Fields containing commas, quotes, CR or LF
+    /// are enclosed in double quotes, with each internal double quote doubled.
     pub fn csv_encode_field(input: Bytes) -> Bytes {
         let mut quote = false;
         let mut i: u64 = 0;
@@ -113,6 +130,9 @@ impl Codec {
         out
     }
 
+    /// Parses comma-separated fields with LF or CRLF row endings and doubled quotes in quoted fields.
+    /// Empty input has no rows. A final comma adds an empty field. Malformed quoting or
+    /// a bare CR outside quotes produces a byte offset.
     pub fn csv_decode(input: Bytes) -> Result<Csv, BytesError> {
         let n = input.len();
         let mut data = Bytes.with_capacity(n);
@@ -181,6 +201,7 @@ impl Codec {
 }
 
 // Each index includes a final sentinel so empty fields need no special storage.
+/// Decoded CSV records indexed by zero-based row and column. Rows may have different widths.
 pub struct Csv {
     priv data: Bytes,
     priv fields: Vec<u64>,
@@ -188,15 +209,18 @@ pub struct Csv {
 }
 
 impl Csv {
+    /// Returns the number of records, excluding any extra row after a final line ending.
     pub fn rows(self) -> u64 {
         self.row_offsets.len() - 1
     }
 
+    /// Returns the number of fields in `row`, or zero if the row is out of range.
     pub fn cols(self, row: u64) -> u64 {
         if row >= self.rows() { return 0; }
         self.row_offsets.get(row + 1) - self.row_offsets.get(row)
     }
 
+    /// Copies the decoded field bytes. Missing coordinates give `None`, while an empty field gives `Some` with zero bytes.
     pub fn field(self, row: u64, col: u64) -> Option<Bytes> {
         if col >= self.cols(row) { return Option<Bytes>.None; }
         let i = self.row_offsets.get(row) + col;
@@ -204,6 +228,7 @@ impl Csv {
     }
 }
 
+/// Converts an ASCII hexadecimal digit to its value or returns 16 for an invalid byte.
 fn __codec_hex(b: u64) -> u64 {
     if b >= 48 && b <= 57 { return b - 48; }
     if b >= 65 && b <= 70 { return b - 55; }

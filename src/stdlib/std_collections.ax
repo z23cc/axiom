@@ -1,61 +1,81 @@
 pure module std_collections
 
+/// A set of distinct unsigned 64-bit keys.
 pub struct U64Set {
     priv keys: Map<u64, u64>,
 }
 
 impl U64Set {
+    /// Creates an empty integer set.
     pub fn new() -> U64Set {
         new U64Set { keys: Map<u64, u64>.new() }
     }
 
+    /// Counts the distinct keys currently in the set.
     pub fn len(self) -> u64 {
         self.keys.len()
     }
 
+    /// Tests whether the set contains `key`.
     pub fn contains(self, key: u64) -> bool {
         self.keys.has(key)
     }
 
+    /// Adds `key` and returns true only if it was absent.
     pub fn insert(mut self, key: u64) -> bool {
         if self.keys.has(key) { return false; }
         self.keys.set(key, 1);
         true
     }
 
+    /// Deletes `key` and returns true only if it was present.
     pub fn remove(mut self, key: u64) -> bool {
         self.keys.remove(key)
     }
 }
 
+/// A set of distinct string keys.
 pub struct StrSet {
     priv keys: Map<str, u64>,
 }
 
 impl StrSet {
+    /// Creates an empty string set.
     pub fn new() -> StrSet {
         new StrSet { keys: Map<str, u64>.new() }
     }
 
+    /// Counts the distinct strings currently in the set.
     pub fn len(self) -> u64 {
         self.keys.len()
     }
 
+    /// Tests whether the set contains `key`.
     pub fn contains(self, key: str) -> bool {
         self.keys.has(key)
     }
 
+    /// Adds `key` and returns false for a duplicate.
     pub fn insert(mut self, key: str) -> bool {
         if self.keys.has(key) { return false; }
         self.keys.set(key, 1);
         true
     }
 
+    /// Deletes `key` and returns false if it was absent.
     pub fn remove(mut self, key: str) -> bool {
         self.keys.remove(key)
     }
 }
 
+/// A growable double-ended queue of unsigned integers.
+/// ```axiom
+/// let mut queue = Deque.new();
+/// queue.push_back(7);
+/// queue.push_front(3);
+/// assert_eq(queue.pop_front().unwrap_or(0), 3);
+/// assert_eq(queue.len(), 1);
+/// ```
 pub struct Deque {
     priv slots: Vec<u64>,
     priv head: u64,
@@ -63,14 +83,17 @@ pub struct Deque {
 }
 
 impl Deque {
+    /// Creates an empty queue with room for four elements.
     pub fn new() -> Deque {
         new Deque { slots: [0, 0, 0, 0], head: 0, count: 0 }
     }
 
+    /// Counts the elements between the two ends of the queue.
     pub fn len(self) -> u64 {
         self.count
     }
 
+    /// Doubles the backing storage when full, preserving the order of wrapped elements.
     fn make_room(mut self) -> unit {
         if self.count == self.slots.len() {
             // Move the wrapped prefix to the new half, keeping head fixed.
@@ -83,6 +106,7 @@ impl Deque {
         }
     }
 
+    /// Appends `x` after the current last element.
     pub fn push_back(mut self, x: u64) -> unit {
         self.make_room();
         let i = (self.head + self.count) % self.slots.len();
@@ -90,6 +114,7 @@ impl Deque {
         self.count = self.count + 1;
     }
 
+    /// Prepends `x` before the current first element.
     pub fn push_front(mut self, x: u64) -> unit {
         self.make_room();
         let n = self.slots.len();
@@ -98,6 +123,7 @@ impl Deque {
         self.count = self.count + 1;
     }
 
+    /// Removes and returns the first element, or returns `None` if empty.
     pub fn pop_front(mut self) -> Option<u64> {
         if self.count == 0 { return Option<u64>.None; }
         let x = self.slots.get(self.head);
@@ -106,6 +132,7 @@ impl Deque {
         new Option<u64>.Some { value: x }
     }
 
+    /// Removes and returns the last element, or returns `None` if empty.
     pub fn pop_back(mut self) -> Option<u64> {
         if self.count == 0 { return Option<u64>.None; }
         self.count = self.count - 1;
@@ -114,24 +141,29 @@ impl Deque {
     }
 }
 
+/// A priority queue that returns the smallest unsigned integer first. Duplicate values are allowed.
 pub struct MinHeap {
     priv data: Vec<u64>,
 }
 
 impl MinHeap {
+    /// Creates an empty minimum heap.
     pub fn new() -> MinHeap {
         new MinHeap { data: Vec<u64>.new() }
     }
 
+    /// Counts all entries, including duplicates.
     pub fn len(self) -> u64 {
         self.data.len()
     }
 
+    /// Returns the minimum without removing it, or `None` if empty.
     pub fn peek(self) -> Option<u64> {
         if self.data.len() == 0 { return Option<u64>.None; }
         new Option<u64>.Some { value: self.data.get(0) }
     }
 
+    /// Inserts one occurrence of `x` and restores heap order.
     pub fn push(mut self, x: u64) -> unit {
         let mut i = self.data.len();
         self.data.push(x);
@@ -145,6 +177,7 @@ impl MinHeap {
         self.data.set(i, x);
     }
 
+    /// Removes one occurrence of the minimum and returns it, or returns `None` if empty.
     pub fn pop(mut self) -> Option<u64> {
         if self.data.len() == 0 { return Option<u64>.None; }
         let root = self.data.get(0);
@@ -168,6 +201,8 @@ impl MinHeap {
     }
 }
 
+/// Searches a vector sorted in nondecreasing order for `key`.
+/// Returns the first matching zero-based index or `None` if the key is absent.
 pub fn binary_search(values: Vec<u64>, key: u64) -> Option<u64>
     ensures |r| {
         match r {

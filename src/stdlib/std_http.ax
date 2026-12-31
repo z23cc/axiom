@@ -1,5 +1,6 @@
 module std_http
 
+/// Converts an ASCII uppercase byte to lowercase and leaves other values unchanged.
 fn __http_ascii_lower(b: u64) -> u64 {
     if b >= 65 && b <= 90 {
         b + 32
@@ -8,6 +9,7 @@ fn __http_ascii_lower(b: u64) -> u64 {
     }
 }
 
+/// Finds the first target byte at or after from, returning the string length on a miss.
 fn __http_find_byte(s: str, target: u64, from: u64) -> u64 {
     let found: i64 = Str.find_byte(s, target, from);
     if found >= 0 {
@@ -16,6 +18,7 @@ fn __http_find_byte(s: str, target: u64, from: u64) -> u64 {
     Str.len(s)
 }
 
+/// Returns the byte offset of the first CR or LF, or the string length.
 fn __http_first_line_end(s: str) -> u64 {
     let n: u64 = Str.len(s);
     let mut i: u64 = 0;
@@ -29,6 +32,7 @@ fn __http_first_line_end(s: str) -> u64 {
     n
 }
 
+/// Compares two byte ranges exactly, rejecting unequal lengths.
 fn __http_seg_eq(a: str, a_start: u64, a_len: u64, b: str, b_start: u64, b_len: u64) -> bool {
     if a_len != b_len {
         return false;
@@ -43,6 +47,7 @@ fn __http_seg_eq(a: str, a_start: u64, a_len: u64, b: str, b_start: u64, b_len: 
     true
 }
 
+/// Compares a byte range with the whole target using ASCII case folding.
 fn __http_ci_eq_slice(s: str, start: u64, len: u64, target: str) -> bool {
     if len != Str.len(target) {
         return false;
@@ -59,11 +64,21 @@ fn __http_ci_eq_slice(s: str, start: u64, len: u64, target: str) -> bool {
 
 // Pure-Axiom HTTP protocol parser, route matcher, query parser, and response builder
 // (zero C FFI — runs identically on Interpreter, Native JIT, LLVM, and WebAssembly).
+/// Parses HTTP request text and builds responses without opening a socket.
+///
+/// ```axiom
+/// let req = "GET /items/42?page=2 HTTP/1.1\r\n\r\n";
+/// assert_eq(Http.valid_request_line(req), true);
+/// assert_eq(Str.eq(Http.route_param("/items/:id", Http.parse_path(req), "id"), "42"), true);
+/// assert_eq(Str.eq(Http.parse_query(req, "page"), "2"), true);
+/// ```
 pub struct Http {
     priv _unused: u64,
 }
 
 impl Http {
+    /// Checks for a method token, visible ASCII target and HTTP/1.0 or HTTP/1.1 separated by
+    /// single spaces and terminated by CRLF. Ignores subsequent lines.
     pub fn valid_request_line(raw_req: str) -> bool {
         let sp: u64 = __http_find_byte(raw_req, 32, 0);
         if sp == 0 || sp == Str.len(raw_req) {
@@ -95,6 +110,8 @@ impl Http {
             || __http_seg_eq(raw_req, end + 1, 10, "HTTP/1.0\r\n", 0, 10)
     }
 
+    /// Returns text before the first space on the request line, or an empty string if there
+    /// is no space.
     pub fn parse_method(raw_req: str) -> str {
         let line_end: u64 = __http_first_line_end(raw_req);
         let sp: u64 = __http_find_byte(raw_req, 32, 0);
@@ -105,6 +122,8 @@ impl Http {
         }
     }
 
+    /// Extracts the second space-delimited field, including any query. A missing field yields
+    /// an empty string.
     pub fn parse_target(raw_req: str) -> str {
         let line_end: u64 = __http_first_line_end(raw_req);
         let sp1: u64 = __http_find_byte(raw_req, 32, 0);
@@ -119,12 +138,15 @@ impl Http {
         Str.slice(raw_req, start, sp2)
     }
 
+    /// Returns the target up to the first question mark without URL decoding.
     pub fn parse_path(raw_req: str) -> str {
         let target: str = Http.parse_target(raw_req);
         let q: u64 = __http_find_byte(target, 63, 0);
         Str.slice(target, 0, q)
     }
 
+    /// Reads the first matching key=value pair from a request or target. Keys are
+    /// case-sensitive and values stay encoded. Empty or absent keys yield an empty string.
     pub fn parse_query(raw_or_target: str, key: str) -> str {
         let klen: u64 = Str.len(key);
         if klen == 0 {
@@ -157,6 +179,8 @@ impl Http {
         ""
     }
 
+    /// Finds the first header by ASCII case-insensitive name and trims its value. Returns an
+    /// empty string on a miss.
     pub fn parse_header(raw_req: str, name: str) -> str {
         let n: u64 = Str.len(raw_req);
         let mut pos: u64 = __http_first_line_end(raw_req);
@@ -192,6 +216,8 @@ impl Http {
         ""
     }
 
+    /// Returns everything after the first double LF or double CRLF, or an empty string if
+    /// absent. Ignores Content-Length and transfer coding.
     pub fn parse_body(raw_req: str) -> str {
         let n: u64 = Str.len(raw_req);
         let mut lf: u64 = __http_find_byte(raw_req, 10, 0);
@@ -208,6 +234,8 @@ impl Http {
         ""
     }
 
+    /// Matches nonempty path segments, ignoring repeated slashes and the path query. A
+    /// pattern segment starting with a colon matches one segment.
     pub fn match_route(pattern: str, path: str) -> bool {
         let pn: u64 = Str.len(pattern);
         let plen: u64 = __http_find_byte(path, 63, 0);
@@ -249,6 +277,8 @@ impl Http {
         false
     }
 
+    /// Returns the last capture for name without its colon. A missing name or incomplete
+    /// route match yields an empty string.
     pub fn route_param(pattern: str, path: str, name: str) -> str {
         let pn: u64 = Str.len(pattern);
         let plen: u64 = __http_find_byte(path, 63, 0);
@@ -295,6 +325,8 @@ impl Http {
         ""
     }
 
+    /// Builds an HTTP/1.1 response with byte length and Connection set to close. Supply a
+    /// status such as 200 OK and a media type without line breaks.
     pub fn response(status: str, content_type: str, body: str) -> str {
         let mut out = StrBuf.with_capacity(96 + Str.len(status) + Str.len(content_type) + Str.len(body));
         out.push_str("HTTP/1.1 ");
@@ -318,32 +350,40 @@ priv extern fn axiom_http_router_route_fn(r: Ptr, method: str, path: str, handle
 priv extern fn axiom_http_router_serve(r: Ptr, port: u64) -> u64 uses { Net };
 priv extern fn axiom_http_router_serve_async(r: Ptr, port: u64) -> u64 uses { Net };
 
+/// Owns a runtime HTTP routing table for static bodies and request handlers.
 pub struct HttpRouter {
     priv raw: Ptr,
 }
 
 impl Drop for HttpRouter {
+    /// Releases the router handle.
     fn drop(self) uses { Net } {
         axiom_http_router_drop(self.raw);
     }
 }
 
 impl HttpRouter {
+    /// Creates an empty routing table.
     pub fn new() -> HttpRouter uses { Net } {
         new HttpRouter { raw: sanitize(axiom_http_router_new()) }
     }
+    /// Registers a fixed response body for any method at path.
     pub fn route(self, path: str, body: str) -> unit uses { Net } {
         axiom_http_router_route(self.raw, path, body);
     }
+    /// Registers a fixed response body for the given method and path.
     pub fn route_method(self, method: str, path: str, body: str) -> unit uses { Net } {
         axiom_http_router_route_method(self.raw, method, path, body);
     }
+    /// Registers a handler to compute the response for matching requests.
     pub fn route_fn(self, method: str, path: str, handler: HttpHandler) -> unit uses { Net } {
         axiom_http_router_route_fn(self.raw, method, path, handler);
     }
+    /// Starts a concurrent server and returns the bound port, or zero on startup failure.
     pub fn serve(self, port: u64) -> u64 uses { Net } {
         sanitize(axiom_http_router_serve(self.raw, port))
     }
+    /// Starts the event-loop server and returns the bound port, or zero on startup failure.
     pub fn serve_async(self, port: u64) -> u64 uses { Net } {
         sanitize(axiom_http_router_serve_async(self.raw, port))
     }

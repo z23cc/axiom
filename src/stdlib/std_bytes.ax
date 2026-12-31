@@ -1,28 +1,41 @@
 pure module std_bytes
 
 // Pure-Axiom owned byte buffer (zero C FFI, automatic recursive drop glue!).
+/// An owned, growable byte buffer. Offsets count bytes from zero.
+///
+/// ```axiom
+/// let mut bytes = Bytes.new();
+/// bytes.push_u16_be(258);
+/// assert_eq(bytes.get(0), 1);
+/// assert_eq(bytes.get(1), 2);
+/// ```
 pub struct Bytes {
     priv data: Vec<u8>,
 }
 
 // Byte offset of the invalid symbol, or the input length for a truncated group.
+/// A decoding error with a zero-based byte offset. Some decoders use the input length to signal missing data.
 pub struct BytesError {
     offset: u64,
 }
 
 impl Bytes {
+    /// Creates an empty buffer.
     pub fn new() -> Bytes {
         new Bytes { data: Vec<u8>.new() }
     }
 
+    /// Creates a buffer containing `n` zero bytes.
     pub fn zeroed(n: u64) -> Bytes {
         new Bytes { data: Vec<u8>.zeroed(n) }
     }
 
+    /// Reserves space for `n` bytes with an initial length of zero.
     pub fn with_capacity(n: u64) -> Bytes {
         new Bytes { data: Vec<u8>.with_capacity(n) }
     }
 
+    /// Copies the UTF-8 bytes of `s` without a trailing terminator.
     pub fn from_str(s: str) -> Bytes {
         let n: u64 = Str.len(s);
         let mut out = Vec<u8>.with_capacity(n);
@@ -34,22 +47,28 @@ impl Bytes {
         new Bytes { data: out }
     }
 
+    /// Appends the low eight bits of `b`.
     pub fn push(mut self, b: u64) -> unit {
         self.data.push(b & 0xFF);
     }
 
+    /// Returns the byte at index `i` as a u64. Use an index below `len()`.
     pub fn get(self, i: u64) -> u64 {
         self.data.get(i)
     }
 
+    /// Replaces the byte at an existing index `i` with the low eight bits of `b`.
     pub fn set(mut self, i: u64, b: u64) -> unit {
         self.data.set(i, b & 0xFF);
     }
 
+    /// Returns the number of stored bytes.
     pub fn len(self) -> u64 {
         self.data.len()
     }
 
+    /// Copies bytes from `start` inclusive to `end` exclusive, clipping the end to the buffer length.
+    /// Returns an empty buffer if the clipped end is at or before the start.
     pub fn slice(self, start: u64, end: u64) -> Bytes {
         let n: u64 = self.data.len();
         let hi: u64 = if end < n { end } else { n };
@@ -63,6 +82,7 @@ impl Bytes {
         new Bytes { data: out }
     }
 
+    /// Tests whether both buffers have the same length and identical bytes in order.
     pub fn eq(self, other: Bytes) -> bool {
         let n: u64 = self.data.len();
         if n != other.data.len() {
@@ -78,6 +98,7 @@ impl Bytes {
         true
     }
 
+    /// Tests for a byte prefix. An empty prefix always matches.
     pub fn starts_with(self, prefix: Bytes) -> bool {
         let pn: u64 = prefix.data.len();
         if pn > self.data.len() {
@@ -93,6 +114,7 @@ impl Bytes {
         true
     }
 
+    /// Finds the first occurrence of the low eight bits of `target` at or after `from`. Returns −1 if absent.
     pub fn find_byte(self, target: u64, from: u64) -> i64 {
         let n: u64 = self.data.len();
         let want: u64 = target & 0xFF;
@@ -106,16 +128,19 @@ impl Bytes {
         -1
     }
 
+    /// Appends the low 16 bits of `v` in little-endian order.
     pub fn push_u16_le(mut self, v: u64) -> unit {
         self.data.push(v & 0xFF);
         self.data.push((v >> 8) & 0xFF);
     }
 
+    /// Appends the low 16 bits of `v` in big-endian order.
     pub fn push_u16_be(mut self, v: u64) -> unit {
         self.data.push((v >> 8) & 0xFF);
         self.data.push(v & 0xFF);
     }
 
+    /// Appends the low 32 bits of `v` in little-endian order.
     pub fn push_u32_le(mut self, v: u64) -> unit {
         self.data.push(v & 0xFF);
         self.data.push((v >> 8) & 0xFF);
@@ -123,6 +148,7 @@ impl Bytes {
         self.data.push((v >> 24) & 0xFF);
     }
 
+    /// Appends the low 32 bits of `v` in big-endian order.
     pub fn push_u32_be(mut self, v: u64) -> unit {
         self.data.push((v >> 24) & 0xFF);
         self.data.push((v >> 16) & 0xFF);
@@ -130,6 +156,7 @@ impl Bytes {
         self.data.push(v & 0xFF);
     }
 
+    /// Appends all 64 bits of `v` in little-endian order.
     pub fn push_u64_le(mut self, v: u64) -> unit {
         self.data.push(v & 0xFF);
         self.data.push((v >> 8) & 0xFF);
@@ -141,6 +168,7 @@ impl Bytes {
         self.data.push((v >> 56) & 0xFF);
     }
 
+    /// Appends all 64 bits of `v` in big-endian order.
     pub fn push_u64_be(mut self, v: u64) -> unit {
         self.data.push((v >> 56) & 0xFF);
         self.data.push((v >> 48) & 0xFF);
@@ -152,6 +180,7 @@ impl Bytes {
         self.data.push(v & 0xFF);
     }
 
+    /// Reads a 16-bit little-endian integer at byte offset `off`, returning zero if fewer than 2 bytes remain.
     pub fn read_u16_le(self, off: u64) -> u64 {
         if !__bytes_in_range(self.data.len(), off, 2) {
             return 0;
@@ -159,6 +188,7 @@ impl Bytes {
         self.data.get(off) | (self.data.get(off + 1) << 8)
     }
 
+    /// Reads a 16-bit big-endian integer at byte offset `off`, returning zero if fewer than 2 bytes remain.
     pub fn read_u16_be(self, off: u64) -> u64 {
         if !__bytes_in_range(self.data.len(), off, 2) {
             return 0;
@@ -166,6 +196,7 @@ impl Bytes {
         (self.data.get(off) << 8) | self.data.get(off + 1)
     }
 
+    /// Reads a 32-bit little-endian integer at byte offset `off`, returning zero if fewer than 4 bytes remain.
     pub fn read_u32_le(self, off: u64) -> u64 {
         if !__bytes_in_range(self.data.len(), off, 4) {
             return 0;
@@ -176,6 +207,7 @@ impl Bytes {
             | (self.data.get(off + 3) << 24)
     }
 
+    /// Reads a 32-bit big-endian integer at byte offset `off`, returning zero if fewer than 4 bytes remain.
     pub fn read_u32_be(self, off: u64) -> u64 {
         if !__bytes_in_range(self.data.len(), off, 4) {
             return 0;
@@ -186,6 +218,7 @@ impl Bytes {
             | self.data.get(off + 3)
     }
 
+    /// Reads a 64-bit little-endian integer at byte offset `off`, returning zero if fewer than 8 bytes remain.
     pub fn read_u64_le(self, off: u64) -> u64 {
         if !__bytes_in_range(self.data.len(), off, 8) {
             return 0;
@@ -200,6 +233,7 @@ impl Bytes {
             | (self.data.get(off + 7) << 56)
     }
 
+    /// Reads a 64-bit big-endian integer at byte offset `off`, returning zero if fewer than 8 bytes remain.
     pub fn read_u64_be(self, off: u64) -> u64 {
         if !__bytes_in_range(self.data.len(), off, 8) {
             return 0;
@@ -214,6 +248,7 @@ impl Bytes {
             | self.data.get(off + 7)
     }
 
+    /// Encodes each byte as two lowercase hexadecimal digits with no separators.
     pub fn to_hex(self) -> str {
         let alphabet: str = "0123456789abcdef";
         let n: u64 = self.data.len();
@@ -231,6 +266,8 @@ impl Bytes {
         Str.slice(out.as_str(), 0, out.len())
     }
 
+    /// Decodes adjacent pairs of hexadecimal digits in either case. Reports the first invalid
+    /// byte offset or the input length for a missing final digit.
     pub fn try_from_hex(hex: str) -> Result<Bytes, BytesError> {
         let n: u64 = Str.len(hex);
         let mut out = Vec<u8>.with_capacity(n / 2);
@@ -253,6 +290,8 @@ impl Bytes {
         new Result<Bytes, BytesError>.Ok { value: new Bytes { data: out } }
     }
 
+    /// Decodes valid hex pairs in either case. On an invalid pair, advances one byte and retries.
+    /// Ignores a lone trailing digit. Use `try_from_hex` to reject malformed input.
     pub fn from_hex(hex: str) -> Bytes {
         let n: u64 = Str.len(hex);
         let mut out = Vec<u8>.with_capacity(n / 2);
@@ -270,6 +309,7 @@ impl Bytes {
         new Bytes { data: out }
     }
 
+    /// Encodes with the standard Base64 alphabet and trailing `=` padding as needed.
     pub fn to_base64(self) -> str {
         let alphabet: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let n: u64 = self.data.len();
@@ -315,6 +355,8 @@ impl Bytes {
     }
 
     // Standard alphabet, complete quartets and zero unused bits.
+    /// Decodes standard Base64 in complete quartets. Rejects whitespace, misplaced padding
+    /// and nonzero unused bits. An incomplete quartet reports the input length.
     pub fn try_from_base64(b64: str) -> Result<Bytes, BytesError> {
         let n: u64 = Str.len(b64);
         if n % 4 != 0 {
@@ -351,6 +393,8 @@ impl Bytes {
         new Result<Bytes, BytesError>.Ok { value: new Bytes { data: out } }
     }
 
+    /// Decodes standard Base64 until the first `=`, skipping unknown bytes and discarding leftover bits.
+    /// Use `try_from_base64` to check padding and reject invalid characters.
     pub fn from_base64(b64: str) -> Bytes {
         let n: u64 = Str.len(b64);
         let mut out = Vec<u8>.with_capacity(n / 4 * 3 + 2);
@@ -377,10 +421,12 @@ impl Bytes {
         new Bytes { data: out }
     }
 
+    /// Checks UTF-8 validity, allowing NUL bytes even though conversion to `str` rejects them.
     pub fn is_valid_utf8(self) -> bool {
         __bytes_utf8_prefix(self.data, false) == self.data.len()
     }
 
+    /// Consumes the buffer to produce a string. Reports the first NUL byte or start of a malformed UTF-8 sequence.
     pub fn into_utf8(take self) -> Result<str, BytesError> {
         let end = __bytes_utf8_prefix(self.data, true);
         if end < self.data.len() {
@@ -389,6 +435,7 @@ impl Bytes {
         new Result<str, BytesError>.Ok { value: self.data.__freeze_utf8() }
     }
 
+    /// Copies the buffer into a string, reporting the first NUL byte or start of a malformed UTF-8 sequence.
     pub fn to_utf8(self) -> Result<str, BytesError> {
         let end = __bytes_utf8_prefix(self.data, true);
         if end < self.data.len() {
@@ -397,14 +444,17 @@ impl Bytes {
         new Result<str, BytesError>.Ok { value: self.data.__copy_utf8() }
     }
 
+    /// Returns the IEEE CRC-32 checksum as an unsigned integer.
     pub fn crc32(self) -> u64 {
         __bytes_crc(self.data, 0xEDB88320)
     }
 
+    /// Returns the CRC-32C checksum using the Castagnoli polynomial.
     pub fn crc32c(self) -> u64 {
         __bytes_crc(self.data, 0x82F63B78)
     }
 
+    /// Returns the 32 raw bytes of the SHA-256 digest. Call `to_hex()` on the result for hexadecimal text.
     pub fn sha256(self) -> Bytes {
         let k: Vec<u64> = [
             0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
@@ -515,12 +565,14 @@ impl Bytes {
     }
 }
 
+/// Checks whether `width` bytes fit at `off` without adding the offset and width.
 fn __bytes_in_range(len: u64, off: u64, width: u64) -> bool {
     width <= len && off <= len - width
 }
 
 // RFC 3629. Return the start of the first malformed sequence. A native
 // string also needs to end at its only NUL, unlike a UTF-8 byte stream.
+/// Returns the length of the valid UTF-8 prefix, stopping at NUL if requested.
 fn __bytes_utf8_prefix(data: Vec<u8>, reject_nul: bool) -> u64 {
     let n: u64 = data.len();
     let mut i: u64 = 0;
@@ -553,10 +605,12 @@ fn __bytes_utf8_prefix(data: Vec<u8>, reject_nul: bool) -> u64 {
     n
 }
 
+/// Rotates the low 32 bits of a 32-bit word right by `bits` positions for SHA-256.
 fn __bytes_rotr(x: u64, bits: u64) -> u64 {
     (x >> bits) | ((x << (32 - bits)) & 0xFFFFFFFF)
 }
 
+/// Maps an ASCII hex digit to its value, using 16 for an invalid byte.
 fn __bytes_hex_nibble(b: u64) -> u64 {
     if b >= 0x30 && b <= 0x39 {
         return b - 0x30;
@@ -570,6 +624,7 @@ fn __bytes_hex_nibble(b: u64) -> u64 {
     16
 }
 
+/// Maps a standard Base64 alphabet byte to its six-bit value, using 64 for other bytes.
 fn __bytes_b64_val(b: u64) -> u64 {
     if b >= 0x41 && b <= 0x5A {
         return b - 0x41;
@@ -589,6 +644,7 @@ fn __bytes_b64_val(b: u64) -> u64 {
     64
 }
 
+/// Computes a reflected 32-bit CRC with all bits set initially and a final bitwise complement.
 fn __bytes_crc(data: Vec<u8>, polynomial: u64) -> u64 {
     let mut crc: u64 = 0xFFFFFFFF;
     let mut i: u64 = 0;

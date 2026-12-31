@@ -9,18 +9,22 @@ priv extern fn axiom_json_doc_get_u64(doc: Ptr, key: str) -> u64 uses {};
 priv extern fn axiom_json_doc_get_str(doc: Ptr, key: str) -> str uses {};
 priv extern fn axiom_json_doc_get_bool(doc: Ptr, key: str) -> u64 uses {};
 
+/// Recognizes space, tab, carriage return and line feed as JSON whitespace.
 fn __json_is_ws(b: u64) -> bool {
     b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
 }
 
+/// Checks whether a byte is an ASCII decimal digit.
 fn __json_is_digit(b: u64) -> bool {
     b >= 0x30 && b <= 0x39
 }
 
+/// Checks whether a byte is an ASCII hexadecimal digit.
 fn __json_is_hex(b: u64) -> bool {
     (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66) || (b >= 0x41 && b <= 0x46)
 }
 
+/// Advances from pos over whitespace up to the exclusive byte limit n.
 pub fn __json_skip_ws(s: str, pos: u64, n: u64) -> u64 {
     let mut i: u64 = pos;
     while i < n && __json_is_ws(Str.byte_at(s, i)) {
@@ -29,6 +33,7 @@ pub fn __json_skip_ws(s: str, pos: u64, n: u64) -> u64 {
     i
 }
 
+/// Tests for the exact literal at pos without reading past the byte limit n.
 fn __json_match_lit(s: str, pos: u64, n: u64, lit: str) -> bool {
     let m: u64 = Str.len(lit);
     if pos + m > n {
@@ -44,6 +49,8 @@ fn __json_match_lit(s: str, pos: u64, n: u64, lit: str) -> bool {
     true
 }
 
+/// Scans a quoted string and its escapes. Returns the byte after the closing quote or n +
+/// 1 on malformed input.
 pub fn __json_skip_string(s: str, pos: u64, n: u64) -> u64 {
     if pos >= n || Str.byte_at(s, pos) != 0x22 {
         return n + 1;
@@ -97,6 +104,8 @@ pub fn __json_skip_string(s: str, pos: u64, n: u64) -> u64 {
     n + 1
 }
 
+/// Scans a JSON number including any fraction and exponent. Returns its exclusive end or
+/// n + 1 on failure.
 fn __json_skip_number(s: str, pos: u64, n: u64) -> u64 {
     let mut i: u64 = pos;
     if i < n && Str.byte_at(s, i) == 0x2D {
@@ -141,6 +150,8 @@ fn __json_skip_number(s: str, pos: u64, n: u64) -> u64 {
     i
 }
 
+/// Skips leading whitespace and one value. Returns its exclusive byte end or n + 1 for
+/// invalid syntax or recursion depth above 64.
 pub fn __json_skip_value(s: str, pos: u64, n: u64, depth: u64) -> u64 {
     if depth > 64 {
         return n + 1;
@@ -232,6 +243,7 @@ pub fn __json_skip_value(s: str, pos: u64, n: u64, depth: u64) -> u64 {
     __json_skip_number(s, p, n)
 }
 
+/// Formats an unsigned integer as a decimal JSON number.
 pub fn __json_u64_to_str(v: u64) -> str {
     if v == 0 {
         return "0";
@@ -246,6 +258,7 @@ pub fn __json_u64_to_str(v: u64) -> str {
     out
 }
 
+/// Escapes string contents for JSON without adding surrounding quotes.
 fn __json_escape_str(s: str) -> str {
     let n: u64 = Str.len(s);
     let mut out: str = "";
@@ -305,6 +318,8 @@ fn __json_escape_str(s: str) -> str {
 }
 
 // Whether the text of a JSON number is an integer from 0 to 2^64-1.
+/// Checks that one to twenty decimal digits fit in a u64. Number syntax is checked
+/// separately.
 pub fn __json_is_u64_text(s: str) -> bool {
     let n: u64 = Str.len(s);
     if n == 0 || n > 20 {
@@ -329,12 +344,14 @@ pub fn __json_is_u64_text(s: str) -> bool {
     true
 }
 
+/// Collects UTF-8 bytes while decoding JSON string escapes.
 struct __JsonUtf8 {
     priv data: Vec<u8>,
 }
 
 impl __JsonUtf8 {
     // `c` is a Unicode scalar value, so the bytes stay valid UTF-8.
+    /// Appends the UTF-8 encoding of a Unicode scalar value.
     priv fn push_scalar(mut self, c: u64) -> unit {
         if c < 0x80 {
             self.data.push(c);
@@ -354,11 +371,13 @@ impl __JsonUtf8 {
         self.data.push(0x80 | (c & 0x3F));
     }
 
+    /// Copies the accumulated bytes into a string.
     priv fn text(self) -> str {
         self.data.__copy_utf8()
     }
 }
 
+/// Interprets four previously validated hexadecimal digits starting at pos.
 fn __json_hex4(s: str, pos: u64) -> u64 {
     let mut v: u64 = 0;
     let mut i: u64 = pos;
@@ -373,6 +392,9 @@ fn __json_hex4(s: str, pos: u64) -> u64 {
 
 // Decodes the string token `s[start..end]`. The result keeps its quotes. It is empty if there is
 // no such token, or if a `str` cannot hold the text: U+0000, or half of a surrogate pair.
+/// Decodes a complete quoted token in the half-open byte range from start to end,
+/// retaining both quotes. Returns empty text on invalid input, NUL or an unpaired
+/// surrogate.
 pub fn __json_decode_str(s: str, start: u64, end: u64) -> str {
     let n: u64 = Str.len(s);
     if end > n || __json_skip_string(s, start, n) != end {
@@ -422,6 +444,15 @@ pub fn __json_decode_str(s: str, start: u64, end: u64) -> str {
 // (zero C FFI, 4-field register-returnable layout, automatic recursive drop glue,
 // runs identically across Interpreter, JIT, LLVM, and WebAssembly).
 // `key_spans[0]` holds the `valid` flag (1=valid, 0=invalid); entries `1..` pack `(start << 32) | len`.
+/// Mutable JSON object that preserves first insertion order when keys are replaced.
+///
+/// ```axiom
+/// let mut obj = JsonObj.new();
+/// obj.set_u64("count", 1);
+/// obj.set_u64("count", 2);
+/// assert_eq(obj.len(), 1);
+/// assert_eq(obj.get_u64("count"), 2);
+/// ```
 pub struct JsonObj {
     priv kinds: Map<str, u64>,
     priv vals: Map<str, str>,
@@ -430,6 +461,7 @@ pub struct JsonObj {
 }
 
 impl JsonObj {
+    /// Creates an empty, valid object.
     pub fn new() -> JsonObj {
         let mut spans = Vec.new();
         spans.push(1);
@@ -441,6 +473,8 @@ impl JsonObj {
         }
     }
 
+    /// Parses one complete object. The last value wins for duplicate keys. Check is_valid
+    /// before reading because a failed parse can retain earlier fields.
     pub fn parse(json: str) -> JsonObj {
         let mut spans = Vec.new();
         spans.push(0);
@@ -539,18 +573,24 @@ impl JsonObj {
         obj
     }
 
+    /// Reports whether construction or parsing succeeded. Updating fields does not repair a
+    /// failed parse.
     pub fn is_valid(self) -> bool {
         self.key_spans.len() > 0 && self.key_spans.get(0) != 0
     }
 
+    /// Counts distinct stored keys.
     pub fn len(self) -> u64 {
         self.kinds.len()
     }
 
+    /// Tests for a key, including a field whose value is null.
     pub fn has(self, key: str) -> bool {
         self.kinds.has(key)
     }
 
+    /// Returns 0 for absent, 1 for u64, 2 for string, 3 for boolean, 4 for null and 5 for
+    /// other numbers or nested values.
     pub fn kind(self, key: str) -> u64 {
         if self.kinds.has(key) {
             self.kinds.get(key)
@@ -559,6 +599,7 @@ impl JsonObj {
         }
     }
 
+    /// Reads a u64 field, falling back to zero for a missing key or another kind.
     pub fn get_u64(self, key: str) -> u64 {
         if self.kind(key) == 1 {
             Str.to_u64(self.vals.get(key))
@@ -567,6 +608,8 @@ impl JsonObj {
         }
     }
 
+    /// Returns decoded strings, numeric or nested source text, 1 or 0 for booleans, and empty
+    /// text for null or a missing key.
     pub fn get_str(self, key: str) -> str {
         if self.kinds.has(key) {
             self.vals.get(key)
@@ -575,12 +618,14 @@ impl JsonObj {
         }
     }
 
+    /// Returns true only for a boolean field set to true.
     pub fn get_bool(self, key: str) -> bool {
         self.kind(key) == 3 && Str.eq(self.vals.get(key), "1")
     }
 
     // `kind` is 1 for an integer of a u64, 2 for a text, 3 for a bool, 4 for null, and 5 for every
     // other value. A number of kind 1 or 5 and what is nested keep their source text.
+    /// Stores a kind and payload, recording the key position only on first insertion.
     fn put(mut self, key: str, kind: u64, val: str) -> unit {
         if !self.kinds.has(key) {
             let ks: u64 = Str.len(self.keys_blob);
@@ -592,23 +637,29 @@ impl JsonObj {
         self.vals.set(key, val);
     }
 
+    /// Sets an unsigned number field, replacing any previous kind.
     pub fn set_u64(mut self, key: str, val: u64) -> unit {
         self.put(key, 1, __json_u64_to_str(val));
     }
 
+    /// Sets a string field from unescaped text.
     pub fn set_str(mut self, key: str, val: str) -> unit {
         self.put(key, 2, val);
     }
 
+    /// Sets a JSON boolean field.
     pub fn set_bool(mut self, key: str, val: bool) -> unit {
         let bs: str = if val { "1" } else { "0" };
         self.put(key, 3, bs);
     }
 
+    /// Stores explicit null while keeping the key present.
     pub fn set_null(mut self, key: str) -> unit {
         self.put(key, 4, "");
     }
 
+    /// Serializes stored fields in insertion order, preserving the original text of nested
+    /// values.
     pub fn to_json(self) -> str {
         let mut out: str = "{";
         let n: u64 = self.key_spans.len();
@@ -656,6 +707,8 @@ impl JsonObj {
 
 // Pure-Axiom JSON string-aware key scanner: skips escaped characters inside string literals
 // and returns the starting byte offset of `key`'s value (or `Str.len(json)` if not found).
+/// Scans for the first unescaped, nonempty key at any depth. Returns its value offset or
+/// the input length on a miss.
 fn __json_find_val_idx(json: str, key: str) -> u64 {
     let n: u64 = Str.len(json);
     let klen: u64 = Str.len(key);
@@ -715,59 +768,79 @@ fn __json_find_val_idx(json: str, key: str) -> u64 {
     n
 }
 
+/// Runtime-owned document for typed field lookups. Check is_valid before reading.
 pub struct JsonDoc {
     priv raw: Ptr,
 }
 
 impl Drop for JsonDoc {
+    /// Releases the runtime document.
     fn drop(self) {
         axiom_json_doc_drop(self.raw);
     }
 }
 
 impl JsonDoc {
+    /// Reports whether the runtime parser accepted the document.
     pub fn is_valid(self) -> bool {
         sanitize(axiom_json_doc_is_valid(self.raw)) != 0
     }
+    /// Counts fields in the parsed document, returning zero for invalid input.
     pub fn len(self) -> u64 {
         sanitize(axiom_json_doc_len(self.raw))
     }
+    /// Reports whether the runtime found a field with the given key.
     pub fn has(self, key: str) -> bool {
         sanitize(axiom_json_doc_has(self.raw, key)) != 0
     }
+    /// Returns a tainted unsigned value or zero for a missing or mismatched field.
     pub fn get_u64(self, key: str) -> Tainted<u64> {
         axiom_json_doc_get_u64(self.raw, key)
     }
+    /// Returns a tainted copy of the string field or empty text for a missing or mismatched
+    /// field.
     pub fn get_str(self, key: str) -> Tainted<str> {
         axiom_json_doc_get_str(self.raw, key)
     }
+    /// Returns true only for a matching boolean field whose value is true.
     pub fn get_bool(self, key: str) -> bool {
         sanitize(axiom_json_doc_get_bool(self.raw, key)) != 0
     }
 }
 
+/// JSON parsing, validation and direct key scans. Direct scans can match nested keys
+/// without validating the document.
 pub struct Json {
     priv _unused: u64,
 }
 
 impl Json {
+    /// Parses through the runtime and returns a document with an is_valid flag.
     pub fn parse(json: str) -> JsonDoc {
         new JsonDoc { raw: sanitize(axiom_json_parse(json)) }
     }
+    /// Parses a mutable object using JsonObj.parse.
     pub fn parse_obj(json: str) -> JsonObj {
         JsonObj.parse(json)
     }
+    /// Checks for exactly one JSON value surrounded only by optional whitespace, starting at
+    /// depth zero.
     pub fn is_valid(json: str) -> bool {
         let n: u64 = Str.len(json);
         let end_v: u64 = __json_skip_value(json, 0, n, 0);
         end_v <= n && __json_skip_ws(json, end_v, n) == n
     }
+    /// Escapes quotes, backslashes and control characters without adding enclosing quotes.
     pub fn escape(s: str) -> str {
         __json_escape_str(s)
     }
+    /// Looks for a nonempty, unescaped key followed by a colon and a value position at any
+    /// depth.
     pub fn has_key(json: str, key: str) -> bool {
         __json_find_val_idx(json, key) < Str.len(json)
     }
+    /// Scans the first matching field for an unsigned integer followed by a comma or closing
+    /// brace. Returns tainted zero on failure.
     pub fn get_u64(json: str, key: str) -> Tainted<u64> {
         let n: u64 = Str.len(json);
         let start: u64 = __json_find_val_idx(json, key);
@@ -782,6 +855,8 @@ impl Json {
         }
         Str.to_u64(number)
     }
+    /// Returns the first matching string as tainted text with escapes intact and outer quotes
+    /// removed. Returns empty text on failure.
     pub fn get_str(json: str, key: str) -> Tainted<str> {
         let n: u64 = Str.len(json);
         let start: u64 = __json_find_val_idx(json, key);

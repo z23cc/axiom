@@ -1,0 +1,61 @@
+</main></div>
+<script>
+const search = document.querySelector('input');
+const statusLine = document.querySelector('output');
+const modules = document.querySelector('nav');
+const results = document.createElement('nav');
+results.setAttribute('aria-label','Search results');
+modules.after(results);
+const sections = [...document.querySelectorAll('section')].map(section => {
+  const name = section.querySelector('h2').textContent;
+  const entries = [...section.querySelectorAll('article')].map(el => {
+    const label = el.querySelector('a').textContent;
+    const methods = [...el.querySelectorAll('h3')].map(heading => {
+      const docs = heading.nextElementSibling;
+      const title = label.replace(/^(impl|trait) /,'')+'.'+heading.textContent;
+      const text = name+' '+title+' '+(docs?.matches('.docs') ? docs.textContent : '');
+      return {heading,title,text:text.toLowerCase()};
+    });
+    const text = [name,el.textContent,...methods.map(m=>m.title)].join(' ').toLowerCase();
+    return {el,label,methods,text};
+  });
+  return {section,entries};
+});
+function filter(){
+  const query = search.value.trim().toLowerCase();
+  const terms = query.split(/\s+/);
+  const matches = text => terms.every(term=>text.includes(term));
+  modules.hidden = !!query;
+  results.hidden = !query;
+  results.replaceChildren();
+  function add(target,label){
+    const link = document.createElement('a');
+    link.href = '#'+target.id;
+    link.textContent = label;
+    results.append(link);
+  }
+  for(const {section,entries} of sections){
+    let visible = false;
+    for(const {el,label,methods,text} of entries){
+      el.hidden = !matches(text);
+      if(el.hidden) continue;
+      visible = true;
+      if(!query) continue;
+      const found = methods.filter(m=>matches(m.text));
+      if(!found.length) add(el,label);
+      for(const method of found) add(method.heading,method.title);
+    }
+    section.hidden = !!query && !visible;
+  }
+  const count = query ? results.childElementCount : sections.length;
+  const noun = query ? 'result' : 'module';
+  statusLine.textContent = count ? count+' '+noun+(count===1?'':'s') : 'No matches. Clear the search to see all modules.';
+}
+search.addEventListener('input',filter);
+document.addEventListener('keydown',event=>{
+  if(event.ctrlKey || event.altKey || event.metaKey) return;
+  if(event.key==='/' && event.target!==search){event.preventDefault();search.focus()}
+  if(event.key==='Escape'){search.value='';filter();search.blur()}
+});
+filter();
+</script></body></html>

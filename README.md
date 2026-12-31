@@ -8,7 +8,7 @@ programming language for software written with AI assistance. A person can
 specify a property, an agent can supply the implementation, and both can
 inspect the same counterexample when a property fails.
 
-[Try the ledger](examples/ledger/README.md) · [Read the verification policy](docs/verification-and-execution.md) · [Use MCP or an editor](docs/ai-tools.md)
+[Documentation](docs/README.md) · [Getting started](docs/getting-started.md) · [Try the ledger](examples/ledger/README.md) · [Read the verification policy](docs/verification-and-execution.md) · [Use MCP or an editor](docs/ai-tools.md)
 
 [Embed Axiom in an existing application](docs/embedding.md) with a native
 shared library, static archive or Wasm Component. Try the
@@ -86,6 +86,14 @@ To see how dropped or duplicated commands affect the same ledger, run
 `axiom cluster-sim examples/ledger/cluster.ax --nodes 3 --seeds 100 --json`.
 Inspect [the two kinds of sum checks](docs/cluster-sim.md) and the count
 of runs that reached the step limit.
+
+## Browse the standard library
+
+Run `axiom doc --stdlib --test` and open `target/doc/index.html`. Search by
+symbol, type or description. The reference comes from the standard library
+inside your installed compiler. See [writing API docs](docs/devtools.md)
+for your own modules and [library guides](docs/README.md#find-a-library-by-task)
+for worked examples.
 
 ## Pick a workflow
 
