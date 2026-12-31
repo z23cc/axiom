@@ -1,0 +1,282 @@
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
+
+const TRACE: &str = r#"
+struct R { id: u64 }
+impl Drop for R { fn drop(self) uses { Console } { Console.print("drop", self.id); } }
+fn mk(n: u64) -> R uses { Console } { Console.print("make", n); new R { id: n } }
+fn look(r: R) -> u64 uses { Console } { Console.print("use", r.id); r.id }
+fn p(n: u64) -> u64 uses { Console } { Console.print("p", n); n }
+struct H { a: u64, b: u64 }
+"#;
+
+const STATEMENT: &[&str] = &["make 1", "use 1", "p 7", "drop 1", "p 8"];
+
+fn trace(program: &str, events: &[&str], result: u64) {
+    let source = format!("{TRACE}{program}");
+    for args in engines::ALL {
+        let (out, _) = support::cli(&source, args, 0);
+        let actual: Vec<_> = out
+            .lines()
+            .filter(|line| {
+                ["make ", "use ", "p ", "drop "]
+                    .iter()
+                    .any(|s| line.starts_with(s))
+            })
+            .collect();
+        assert_eq!(actual, events, "{args:?}: {program}\n{out}");
+        assert!(
+            out.trim_end().ends_with(&format!(" {result}")),
+            "{args:?}: {program}\n{out}"
+        );
+    }
+}
+
+#[test]
+fn vector_temporaries_live_through_the_enclosing_call() {
+    trace(
+        "fn total(v: Vec<u64>, k: u64) -> u64 { v.len() + k }
+         fn main() -> u64 uses { Console } {
+             let x = total([look(mk(1)), p(7)], p(6)); p(8); x
+         }",
+        &["make 1", "use 1", "p 7", "p 6", "drop 1", "p 8"],
+        8,
+    );
+}
+
+#[test]
+fn column_vector_temporaries_live_through_the_enclosing_call() {
+    trace(
+        "fn add(a: u64, b: u64) -> u64 { a + b }
+         fn total(v: Vec<H>, k: u64) -> u64 { v.len() + k }
+         fn main() -> u64 uses { Console } {
+             let x = add(total([new H { a: look(mk(1)), b: 2 }], 0), p(7)); p(8); x
+         }",
+        STATEMENT,
+        8,
+    );
+}
+
+#[test]
+fn parallel_reduction_keeps_the_temporary_through_the_addition() {
+    trace(
+        "fn main() -> u64 uses { Console, Task } {
+             let mut t = 0;
+             par_for i in 0..1 reduce(+: t) { t = t + look(mk(1)) + p(7); }
+             p(8); t
+         }",
+        STATEMENT,
+        8,
+    );
+}
+
+#[test]
+fn signed_loop_bounds_are_one_statement_even_for_an_empty_range() {
+    trace(
+        "fn neg(n: u64) -> i64 { -2 }
+         fn main() -> u64 uses { Console } {
+             for i in neg(look(mk(1)))..neg(p(7)) { p(6); } p(8); 1
+         }",
+        STATEMENT,
+        1,
+    );
+}
+
+#[test]
+fn tuple_and_vector_elements_share_a_statement() {
+    trace(
+        "fn main() -> u64 uses { Console } {
+             let (a, b) = (look(mk(1)), p(7)); p(8);
+             let v = [look(mk(1)), p(7)]; p(8);
+             a + b + v.len()
+         }",
+        &STATEMENT.repeat(2),
+        10,
+    );
+}
+
+#[test]
+fn question_mark_keeps_the_temporary_on_success() {
+    trace(
+        "fn prod(n: u64) -> u64 fails { Bad } { if n == 0 { fail Bad; } n }
+         fn main() -> u64 uses { Console } fails { Bad } {
+             let v = [prod(look(mk(1)))?, p(7)]; p(8); v.len()
+         }",
+        STATEMENT,
+        2,
+    );
+}
+
+#[test]
+fn index_temporaries_survive_the_right_hand_side() {
+    trace(
+        "table T { x: u64 }
+         fn pick(k: Key<T>, n: u64) -> Key<T> { k }
+         fn main() -> u64 uses { Console, T } {
+             let mut v = [1, 2];
+             v[look(mk(1))] = p(7); p(8);
+             v[look(mk(1))] += p(7); p(8);
+             let mut m = Map<u64, u64>.new();
+             m[look(mk(1))] = p(7); p(8);
+             let k = T.insert(5);
+             T[pick(k, look(mk(1)))].x = p(7); p(8);
+             v[1] + m.len() + T[k].x
+         }",
+        &STATEMENT.repeat(4),
+        22,
+    );
+}
+
+#[test]
+fn column_writes_keep_temporaries_through_the_last_field() {
+    trace(
+        "fn main() -> u64 uses { Console } {
+             let mut ps = [new H { a: look(mk(1)), b: p(7) }]; p(8);
+             ps.push(new H { a: look(mk(1)), b: p(7) }); p(8);
+             ps.set(0, new H { a: look(mk(1)), b: p(7) }); p(8);
+             ps[1] = new H { a: look(mk(1)), b: p(7) }; p(8);
+             ps[0].b + ps[1].b
+         }",
+        &STATEMENT.repeat(4),
+        14,
+    );
+}
+
+#[test]
+fn column_assignment_evaluates_the_index_once_before_either_field() {
+    engines::runs(
+        "table Log { id: u64 }
+         struct Pt { a: u64, b: u64 }
+         fn next() -> u64 uses { Log } { Log.insert(1); Log.len() - 1 }
+         fn main() -> u64 uses { Log } {
+             let mut ps: Vec<Pt> = Vec.new();
+             ps.push(new Pt { a: 7, b: 7 });
+             ps.push(new Pt { a: 7, b: 7 });
+             ps.push(new Pt { a: 7, b: 7 });
+             ps[next()] = new Pt { a: next(), b: next() };
+             ps.get(0).a * 100 + ps.get(1).a * 10 + ps.get(2).a
+         }",
+        engines::ALL,
+        "177",
+    );
+}
+
+const LOG: &str = "
+table Log { id: u64 }
+struct R { id: u64 }
+impl Drop for R { fn drop(self) uses { Log } { Log.insert(self.id); } }
+fn look(r: R) -> u64 { r.id }
+";
+
+fn proven(source: &str, expected: &str) {
+    let (out, _) = support::cli(source, &["check"], 0);
+    assert!(
+        out.lines()
+            .any(|s| s.contains(" f#") && s.contains("Proven")),
+        "{out}"
+    );
+    engines::runs(source, engines::ALL, expected);
+}
+
+#[test]
+fn proven_vector_reads_the_log_before_drop() {
+    proven(
+        &format!(
+            "{LOG}
+        fn f(n: u64) -> u64 uses {{ Log }} ensures |r| {{ r == old(Log.len()) }}
+        {{ let v = [look(new R {{ id: n }}), Log.len()]; v.get(1) }}
+        fn main() -> u64 uses {{ Log }} {{ f(3) }}"
+        ),
+        "0",
+    );
+}
+
+#[test]
+fn proven_refined_fields_read_the_log_before_drop() {
+    proven(
+        &format!(
+            "{LOG}
+        type Small = u64 where self < 1000;
+        struct Two {{ a: Small, b: Small }}
+        fn f(n: u64) -> u64 uses {{ Log }}
+          requires {{ n < 1000 && Log.len() < 1000 }}
+          ensures |r| {{ r == old(Log.len()) }}
+        {{ let p = new Two {{ a: look(new R {{ id: n }}), b: Log.len() }}; p.b }}
+        fn main() -> u64 uses {{ Log }} {{ f(3) }}"
+        ),
+        "0",
+    );
+}
+
+#[test]
+fn contracts_cannot_run_effectful_drops() {
+    engines::refused(
+        &format!(
+            "{LOG}
+        fn f(n: u64) -> u64 uses {{ Log }}
+          requires {{ n < 9 && look(new R {{ id: n }}) == n }}
+        {{ Log.len() }}
+        fn main() -> u64 uses {{ Log }} {{ f(0) }}"
+        ),
+        "CONTRACT_EFFECT",
+    );
+}
+
+fn proof_fault(source: &str, fault: &str) {
+    let (out, _) = support::cli(source, &["check", "--json"], 2);
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let proof = &report["tier1_verifications"][0];
+    assert_eq!(proof["status"], "PROOF_FAILED", "{out}");
+    assert_eq!(proof["counterexample"]["fault"], fault, "{out}");
+}
+
+#[test]
+fn random_range_requires_strictly_ordered_bounds() {
+    proof_fault(
+        "fn f() -> u64 uses { Rand } ensures |r| { r == 1 } { Rand.range(5, 5); 1 }
+         fn main() -> u64 uses { Rand } { f() }",
+        "empty_random_range",
+    );
+    proven(
+        "fn f(lo: u64, hi: u64) -> u64 uses { Rand }
+           requires { lo < hi } ensures |r| { r == 1 }
+         { Rand.range(lo, hi); 1 }
+         fn main() -> u64 uses { Rand } { f(5, 6) }",
+        "1",
+    );
+}
+
+#[test]
+fn capacity_counts_the_enum_tag_and_payload() {
+    // 2^59 elements fit in one word each, but 16 bytes each exceed isize::MAX.
+    proof_fault(
+        "enum Shape { Square { side: u64 }, Empty }
+         fn f() -> u64 ensures |r| { r == 1 } {
+             let v = Vec<Shape>.with_capacity(576460752303423488); 1
+         }
+         fn main() -> u64 { f() }",
+        "capacity_overflow",
+    );
+}
+
+#[test]
+fn range_sum_requires_each_partial_sum_to_fit() {
+    for bounds in [
+        "18446744073709551613, 18446744073709551615",
+        "-4294967296, 4294967297",
+    ] {
+        proof_fault(
+            &format!(
+                "fn f() -> u64 ensures |r| {{ r == 1 }} {{ Range.new({bounds}).sum(); 1 }}
+                      fn main() -> u64 {{ f() }}"
+            ),
+            "overflow on range sum",
+        );
+    }
+    proven(
+        "fn f() -> u64 ensures |r| { r == 9 } { Range.new(2, 5).sum() }
+         fn main() -> u64 { f() }",
+        "9",
+    );
+}
