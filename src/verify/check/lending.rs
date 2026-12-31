@@ -221,11 +221,11 @@ impl Checker<'_> {
             }
             Some(map @ TypeExpr::Named(owner)) => {
                 let op = builtins::lookup(owner, method, false);
-                op.is_some_and(|op| match op.ret {
-                    // A channel gives away what it had.
-                    "T" | "V" => !op.mutates && op.owner != "Channel",
+                op.is_some_and(|op| match op.name {
+                    // Specialized vectors spell out the result type of get.
+                    "get" | "get_or" => op.owner == "Map" || op.owner.starts_with("Vec"),
                     // The vector is a new one, but not what it has from the map.
-                    "Vec<V>" => container_elem_ty(map).is_some_and(|ty| self.shares_storage(&ty)),
+                    "values" => container_elem_ty(map).is_some_and(|ty| self.shares_storage(&ty)),
                     _ => false,
                 })
             }

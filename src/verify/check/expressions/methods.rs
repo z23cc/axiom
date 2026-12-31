@@ -152,6 +152,9 @@ impl Checker<'_> {
         env: &mut BTreeMap<String, VarInfo>,
         in_contract: bool,
     ) -> Vec<TypeExpr> {
+        if op.owner == "Console" && op.name == "print" {
+            self.check_read_args("Console.print", args, f);
+        }
         let mut types = Vec::new();
         let mut operands = Vec::new();
         for (nth, arg) in args.iter().enumerate() {

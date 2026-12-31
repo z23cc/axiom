@@ -33,6 +33,23 @@ impl Checker<'_> {
         }
     }
 
+    fn check_read_args(&mut self, name: &str, args: &[CallArg], f: &FnDef) {
+        for arg in args {
+            let mode = match arg.mode {
+                ParamMode::Read => continue,
+                ParamMode::Mut => "mut",
+                ParamMode::Take => "take",
+            };
+            self.error(
+                "INVALID_ARGUMENT_MODE",
+                &f.name,
+                arg.span,
+                format!("'{name}' only reads its arguments and cannot accept `{mode}`"),
+                vec![format!("remove `{mode}` from this argument")],
+            );
+        }
+    }
+
     /// Refuses a value that has a secret in itself where everyone can see it. `goes` says how it
     /// gets there.
     fn refuse_secret(&mut self, ty: &TypeExpr, goes: &str, f: &FnDef, span: Span) -> bool {
@@ -471,6 +488,7 @@ impl Checker<'_> {
 
                 // Built-in test assertions: `assert(cond)` and `assert_eq(a, b)`
                 if callee == "assert" && args.len() == 1 {
+                    self.check_read_args(callee, args, f);
                     let cty = self.check_expr(
                         &args[0].expr,
                         f,
@@ -491,6 +509,7 @@ impl Checker<'_> {
                     return TypeExpr::Unit;
                 }
                 if callee == "assert_eq" && args.len() == 2 {
+                    self.check_read_args(callee, args, f);
                     let [lhs, rhs] = [&args[0].expr, &args[1].expr];
                     let lty = self.check_expr(lhs, f, active_tier, env, None, in_contract);
                     let changes = self.changes.len();

@@ -1293,3 +1293,47 @@ fn a_row_stays_with_the_vector_read_before_later_arguments() {
         "73",
     );
 }
+
+#[test]
+fn scalar_vector_reads_cannot_be_passed_as_mutable_places() {
+    for arg in ["a[0]", "a.get(0)"] {
+        let source = format!(
+            "module m
+             fn set(mut x: u64) -> unit {{ x = 7; }}
+             fn f() -> unit {{ let mut a = [1]; set(mut {arg}); }}"
+        );
+        let result = check_module(&parse_module(&source).unwrap());
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CHANGE_OF_COPY"),
+            "{arg}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn assertions_and_console_output_only_read_their_arguments() {
+    for call in ["assert_eq(v, v)", "Console.print(v)"] {
+        for mode in ["", "take ", "mut "] {
+            let call = call.replacen('v', &format!("{mode}v"), 1);
+            let source =
+                format!("module m\nfn f() -> unit uses {{ Console }} {{ let v = [1]; {call}; }}");
+            let result = check_module(&parse_module(&source).unwrap());
+            if mode.is_empty() {
+                assert!(!result.has_errors(), "{call}: {:?}", result.diagnostics);
+            } else {
+                assert!(
+                    result
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.code == "INVALID_ARGUMENT_MODE"),
+                    "{call}: {:?}",
+                    result.diagnostics
+                );
+            }
+        }
+    }
+}
