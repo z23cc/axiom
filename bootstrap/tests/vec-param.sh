@@ -26,6 +26,8 @@ fn main() -> u64 uses { Console } {
     Console.print(includes(values, 9));
     values.push(9);
     Console.print(includes(values, 9));
+    Console.print(includes([9, 1], 9));
+    Console.print(includes([9, 1], 2));
     values[1]
 }
 AX
@@ -36,6 +38,8 @@ false
 true
 false
 true
+true
+false
 [Axiom Stage-1 Native] 42
 TRACE
 
@@ -106,12 +110,9 @@ reject_llvm alias_mut 'fn bad(v: Vec<u64>) { let mut w = v; w.push(1); }' \
 reject_llvm escape 'fn bad(v: Vec<u64>) -> Vec<u64> { v }' \
     2 'may not be the type' MVS_BORROW_ESCAPE_RETURN
 
-# Rust also permits a plain alias and a temporary argument.
+# Rust also permits a plain alias.
 reject_llvm alias_read 'fn read(v: Vec<u64>) -> u64 { let w = v; w.len() }' \
     3 'copy of a container' accepted
-reject_llvm temporary 'fn read(v: Vec<u64>) -> u64 { v.len() }
-fn call() -> u64 { read([1, 2]) }' \
-    3 'named Vec<u64>' accepted
 
 # No vector literal or method call can mask a missing backend signature check.
 cat > "$out/signature.ax" <<'AX'

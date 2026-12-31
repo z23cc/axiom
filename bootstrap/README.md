@@ -11,7 +11,7 @@ The rebuilt compiler runs `--verify-only` on its own source. This checks
 explicit contracts and rejects unproved preconditions at call sites. It does
 not prove correctness of functions without contracts.
 
-After seven examples run and the rejection and contract tests pass, the script
+After eight examples run and the rejection and contract tests pass, the script
 publishes the tested executable at `target/bootstrap/axiomc`. A failed build
 leaves the last successful executable in place.
 
@@ -54,14 +54,15 @@ loop iteration and at exit against the remaining proof obligations.
 This establishes partial correctness. It does not prove termination.
 The inductive sum example must return 5050.
 
-The LLVM backend accepts named `Vec<u64>` arguments as read-only borrows
+The LLVM backend accepts named `Vec<u64>` values and vector literals as read-only borrows
 in ordinary functions. Contracts can use `v.view().len()` and
 `v.view().get(i)` to reason about reads. The verifier checks the index
 bound on each path. A caller whose preconditions cannot be proved still
 needs runtime checks and fails strict verification.
-The backend supports `contains` and permits
-the caller to mutate the vector again after the call. Temporary arguments,
-escaping borrows and mutation through a borrowed parameter are rejected.
+The caller can mutate a named vector after the call. Literal arguments
+are evaluated left to right and released in reverse order after the call.
+The backend supports `contains` and rejects escaping borrows and mutation
+through a borrowed parameter.
 
 The LLVM backend also supports signed 64-bit integers and named structs
 with `u64`, `bool` and other named struct fields. Recursive layouts are rejected. Ordinary functions pass and return structs by
@@ -84,6 +85,12 @@ as an argument or result type. The compiler checks the template even
 when unused and generates one instance per requested type (`u64` or
 `bool`). Generic methods, nested type arguments, effects and contracts
 are outside this subset.
+
+Range queries support `all` and `any` over half-open intervals with a single
+binding and a pure predicate. In `examples/quantifiers/queries.ax` the
+verifier proves four functions. The call to `ordered_pair` in `main` still
+requires a runtime check, so strict verification rejects the full example.
+The LLVM executable checks the precondition and returns 42.
 
 ## Seed provenance
 

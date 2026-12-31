@@ -24,6 +24,11 @@ fn result(n: u64) -> u64 uses { Console } {
     n
 }
 
+fn combine(a: Vec<u64>, b: Vec<u64>, c: Vec<u64>) -> u64 uses { Console } {
+    Console.print("inside", a[0], b[0], c[0]);
+    a[0] + b[0] + c[0]
+}
+
 fn choose(early: bool) -> u64 uses { Console } {
     let outer = [30];
     let mut i: u64 = 0;
@@ -63,6 +68,8 @@ fn main() -> u64 uses { Console } {
         b.push(12);
         Console.print("arena", first(a), first(b));
     }
+    let total = combine([result(14)], v, [result(21)]);
+    Console.print("after", total, v[0]);
     v[0]
 }
 AX
@@ -71,18 +78,26 @@ AX
 # Interleaving with program output checks scope boundaries as well as totals.
 cat > "$out/trace.c" <<'C'
 #include <stdio.h>
+#include <stdlib.h>
 extern void *axiom_vec_new(void);
 extern void axiom_vec_drop(void *);
 extern void axiom_arena_enter(void);
 extern void axiom_arena_exit(void);
 
+// All owners in this program have nested lifetimes, including call arguments.
+static void *live[16];
+static unsigned depth;
 void *trace_vec_new(void) {
     static unsigned created;
     printf("+ %u\n", ++created);
-    return axiom_vec_new();
+    if (depth == sizeof live / sizeof live[0]) abort();
+    void *v = axiom_vec_new();
+    live[depth++] = v;
+    return v;
 }
 void trace_vec_drop(void *v) {
     static unsigned dropped;
+    if (!depth || live[--depth] != v) abort();
     printf("- %u\n", ++dropped);
     axiom_vec_drop(v);
 }
@@ -135,7 +150,15 @@ arena 11 12
 - 11
 - 12
 - arena
++ 14
+returning 14
++ 15
+returning 21
+inside 14 7 21
 - 13
+- 14
+after 42 7
+- 15
 [Axiom Stage-1 Native] 7
 TRACE
 
