@@ -169,6 +169,7 @@ impl StructEq {
                 typestate: name,
                 variant: variant.clone(),
                 bind: None,
+                payload: false,
             };
             return Expr::Match {
                 scrutinee: Box::new(lhs),
@@ -221,6 +222,7 @@ impl StructEq {
                 typestate: name.into(),
                 variant: variant.name.clone(),
                 bind: (!variant.fields.is_empty()).then(|| bind.into()),
+                payload: false,
             },
             guard: None,
             body,

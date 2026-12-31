@@ -393,7 +393,7 @@ fn a_returned_temporary_is_owned_by_the_recipient() {
         ),
         (
             "fn f() -> Option<G> { Option<G>.Some { value: mk() } }",
-            "match f() { Option<G>.Some(g) => g.value.n, Option<G>.None => 0 }",
+            "match f() { Option<G>.Some as g => g.value.n, Option<G>.None => 0 }",
         ),
         (
             "fn id(take g: G) -> G uses { Console } { g }",
@@ -402,12 +402,12 @@ fn a_returned_temporary_is_owned_by_the_recipient() {
         (
             "fn o() -> Option<G> { Option<G>.Some { value: mk() } }
              fn f() -> Option<G> { Option<G>.Some { value: o()? } }",
-            "match f() { Option<G>.Some(g) => g.value.n, Option<G>.None => 0 }",
+            "match f() { Option<G>.Some as g => g.value.n, Option<G>.None => 0 }",
         ),
         (
             "fn r() -> Result<u64, G> { Result<u64, G>.Err { error: mk() } }
              fn f() -> Result<u64, G> { let v = r()?; Result<u64, G>.Ok { value: v } }",
-            "match f() { Result<u64, G>.Ok(v) => v.value, Result<u64, G>.Err(e) => e.error.n }",
+            "match f() { Result<u64, G>.Ok as v => v.value, Result<u64, G>.Err as e => e.error.n }",
         ),
     ] {
         let source = format!(

@@ -932,6 +932,8 @@ pub enum Pattern {
         typestate: String,
         variant: String,
         bind: Option<String>,
+        /// A source-level payload binding, cleared once field projections are inserted.
+        payload: bool,
     },
     Bind(String),
     Wildcard,

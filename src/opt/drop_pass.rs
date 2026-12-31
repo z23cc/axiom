@@ -554,6 +554,7 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
                         typestate: ename.clone(),
                         variant: vname.clone(),
                         bind: None,
+                        payload: false,
                     },
                     guard: None,
                     body: Expr::UnitLit(sp),
@@ -605,6 +606,7 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
                         typestate: ename.clone(),
                         variant: vname.clone(),
                         bind: Some(bind_name),
+                        payload: false,
                     },
                     guard: None,
                     body: Expr::IfExpr {

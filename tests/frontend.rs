@@ -99,7 +99,7 @@ fn fresh(x: u64) -> u64 { match x { n => n } }
 fn guarded(x: u64, n: u64) -> u64 { match x { v if v == n => v, _ => 0 } }
 fn payload(x: Option<u64>, n: u64) -> u64 { match x { Some(n) => n, None => 0 } }
 fn full(x: Option<u64>, n: u64) -> u64 {
-    match x { Option<u64>.Some(n) => n.value, Option<u64>.None => 0 }
+    match x { Option<u64>.Some as n => n.value, Option<u64>.None => 0 }
 }";
     assert_eq!(check(source, 0)["status"], "OK");
 }
@@ -202,4 +202,30 @@ fn f(n: u64) -> str { f"文\n{{ok}} {match 1 { n => n }} {match 2 { n => n }}" }
             source[..byte].rsplit('\n').next().unwrap().chars().count() + 1
         );
     }
+}
+
+#[test]
+fn qualifying_a_constructor_preserves_the_payload() {
+    for pat in ["Some(x)", "Option<u64>.Some(x)"] {
+        let src = format!(
+            r#"module m
+fn main() -> u64 {{ match Some(5) {{ {pat} => Str.len(f"{{x}}"), None => 0 }} }}"#
+        );
+        let (out, _) = support::cli(&src, &["run"], 0);
+        assert!(out.trim_end().ends_with("=> 1"), "{out}");
+    }
+    let src = "module m
+fn f(v: Result<u64, u64>) -> u64 {
+    match v {
+        Result<u64, u64>.Ok(x) if x > 0 => x,
+        Result<u64, u64>.Ok as y => y.value,
+        Result<u64, u64>.Err(e) => e,
+    }
+}
+fn main() -> u64 {
+    f(Result<u64, u64>.Ok { value: 40 }) + f(Result<u64, u64>.Err { error: 2 })
+}";
+    let formatted = axiom::fmt::format_source(src).unwrap();
+    let (out, _) = support::cli(&formatted, &["run"], 0);
+    assert!(out.trim_end().ends_with("=> 42"), "{out}");
 }

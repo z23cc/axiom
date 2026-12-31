@@ -498,6 +498,7 @@ fn lower_try_expr(
                                     typestate: enum_name.clone(),
                                     variant: "Some".into(),
                                     bind: Some(bind_v.clone()),
+                                    payload: false,
                                 },
                                 guard: None,
                                 body: Expr::FieldAccess {
@@ -512,6 +513,7 @@ fn lower_try_expr(
                                     typestate: enum_name,
                                     variant: "None".into(),
                                     bind: None,
+                                    payload: false,
                                 },
                                 guard: None,
                                 body: Expr::IfExpr {
@@ -574,6 +576,7 @@ fn lower_try_expr(
                                     typestate: enum_name.clone(),
                                     variant: "Ok".into(),
                                     bind: Some(bind_v.clone()),
+                                    payload: false,
                                 },
                                 guard: None,
                                 body: Expr::FieldAccess {
@@ -588,6 +591,7 @@ fn lower_try_expr(
                                     typestate: enum_name,
                                     variant: "Err".into(),
                                     bind: Some(bind_e),
+                                    payload: false,
                                 },
                                 guard: None,
                                 body: Expr::IfExpr {

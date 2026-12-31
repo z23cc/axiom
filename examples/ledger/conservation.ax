@@ -26,7 +26,7 @@ fn advance(left: u64, right: u64, state: State, command: Command) -> State
     }
 {
     match apply(state, command) {
-        Result<Transition, LedgerError>.Ok(ok) => ok.value.state,
+        Result<Transition, LedgerError>.Ok as ok => ok.value.state,
         Result<Transition, LedgerError>.Err(_) => state,
     }
 }

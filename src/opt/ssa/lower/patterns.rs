@@ -80,6 +80,7 @@ impl FullLowerCtx<'_, '_> {
                 typestate,
                 variant,
                 bind,
+                ..
             } => {
                 let nth = (self.module.typestates.get(typestate.as_str()))
                     .ok_or_else(|| format!("ssa lower: unknown enum {typestate}"))?

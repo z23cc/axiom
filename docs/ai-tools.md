@@ -27,9 +27,12 @@ fresh binding. Reusing a visible local or parameter here is a
 an existing value, use a guard such as
 `match n { x if x == expected => 1, _ => 0 }`.
 
-In `Some(x)`, `x` is the payload. In `Option<u64>.Some(x)`, it is the
-whole variant and the payload is `x.value`. Preserve the binding type
-when rewriting a pattern.
+Both `Some(x)` and `Option<u64>.Some(x)` bind the payload. The same
+rule applies to `Ok(x)` and `Err(e)` on `Result`. Use
+`Option<u64>.Some as x` for the whole variant, with payload `x.value`.
+When migrating old qualified patterns, replace the parentheses around
+the binding with `as` to keep the original type and field accesses.
+Custom enums such as `Door.Open(d)` retain their whole-variant binding.
 
 ## Constructors in control flow
 

@@ -223,7 +223,8 @@ fn referenced_items(m: &Module) -> Referenced {
     // Only `desugar` can remove these patterns, whatever the names in them mean.
     let patterns = refs.iter().filter_map(|name| shorthand::pattern_enum(name));
     let patterns: Vec<_> = patterns.map(String::from).collect();
-    let mut has_shorthand = !patterns.is_empty() || refs.contains("Vec.new()");
+    let mut has_shorthand =
+        !patterns.is_empty() || refs.contains("Vec.new()") || refs.contains("$payload");
     refs.extend(patterns);
     for name in shorthand::CONSTRUCTORS {
         if refs.contains(&shorthand_ref(name)) && !shorthand::is_defined(m, name) {
@@ -783,7 +784,12 @@ fn collect_block_refs(blk: &Block, out: &mut BTreeSet<String>) {
 
 fn collect_pattern_refs(pattern: &Pattern, out: &mut BTreeSet<String>) {
     match pattern {
-        Pattern::Variant { typestate, .. } => {
+        Pattern::Variant {
+            typestate, payload, ..
+        } => {
+            if *payload {
+                out.insert("$payload".into());
+            }
             collect_named_ref(typestate, out);
         }
         Pattern::Tuple(patterns) | Pattern::Or(patterns) => {

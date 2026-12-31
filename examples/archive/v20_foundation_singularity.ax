@@ -28,15 +28,15 @@ struct Point {
 
 fn unwrap_opt(o: Option<u64>) -> u64 {
     match o {
-        Option<u64>.Some(s) => s.val,
+        Option<u64>.Some as s => s.val,
         Option<u64>.None => 0,
     }
 }
 
 fn unwrap_res(r: Result<u64, u64>) -> u64 {
     match r {
-        Result<u64, u64>.Ok(ok) => ok.val,
-        Result<u64, u64>.Err(e) => e.err,
+        Result<u64, u64>.Ok as ok => ok.val,
+        Result<u64, u64>.Err as e => e.err,
     }
 }
 

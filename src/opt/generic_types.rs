@@ -384,6 +384,7 @@ fn resolve_tuple_literals(m: &mut Module) {
                                 typestate,
                                 variant,
                                 bind: Some(b),
+                                ..
                             } => {
                                 out.insert(
                                     b.clone(),

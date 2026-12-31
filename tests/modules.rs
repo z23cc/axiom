@@ -117,7 +117,7 @@ fn two_modules_can_have_types_of_the_same_name() {
         fn up(r: l::R) -> l::R { l::R { v: r.v * 10 } }
         fn value(r: Result<l::R, l::Bad>) -> u64 { match r { Ok(r) => r.v, Err(e) => e.c } }
         fn long(r: Result<l::R, l::Bad>) -> u64 {
-            match r { Result<l::R, l::Bad>.Ok(r) => r.value.v, Result<l::R, l::Bad>.Err(e) => 1000 }
+            match r { Result<l::R, l::Bad>.Ok as r => r.value.v, Result<l::R, l::Bad>.Err as e => 1000 }
         }
         fn main() -> u64 {
             let b = l::Box<l::R> { r: l::R.new(21) };

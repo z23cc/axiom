@@ -1477,6 +1477,7 @@ impl<'e> Typer<'_, 'e> {
                 typestate,
                 variant,
                 bind: Some(name),
+                ..
             } => {
                 let ty = TypeExpr::Typestate(typestate.clone(), variant.clone());
                 Some((name, Some(ty)))

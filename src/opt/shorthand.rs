@@ -2,7 +2,7 @@
 //!
 //! The parser does not know the type arguments of these, so this pass writes them out:
 //! `Some(x)` becomes `Option<u64>.Some { value: x }`, and the arm `Some(v) => v + 1` becomes
-//! `Option<u64>.Some(v) => v.value + 1`. It runs as the last step of linking the standard library,
+//! `Option<u64>.Some as v => v.value + 1`. It runs as the last step of linking the standard library,
 //! so the checker, the prover and every engine only see the full syntax.
 //!
 //! A type that is not known yet is a variable `?n`, a name that a program cannot write. The place
@@ -41,6 +41,7 @@ pub(crate) fn enum_of(name: &str) -> Option<&'static str> {
 /// The pattern `name(bind)` for a shorthand `name`. Only `desugar` finds its type.
 pub(crate) fn pattern(kind: &str, name: String, bind: Option<String>) -> Pattern {
     Pattern::Variant {
+        payload: bind.is_some(),
         typestate: format!("{PATTERN}{kind}"),
         variant: name,
         bind,
@@ -1710,6 +1711,7 @@ impl<'a> Desugar<'a> {
                 typestate,
                 variant,
                 bind,
+                payload: project,
             } if pattern_enum(typestate).is_some() => {
                 let place = matched.map(|ty| self.follow(ty).0);
                 let found = self.shorthand_ty(variant, place.as_ref(), None, true, span);
@@ -1736,12 +1738,35 @@ impl<'a> Desugar<'a> {
                     });
                 }
                 *typestate = enum_name(&kind).into();
+                *project = false;
             }
             Pattern::Variant {
                 typestate,
                 variant,
                 bind: Some(name),
+                payload: project,
             } => {
+                if std::mem::take(project) {
+                    let owner = TypeExpr::parse(typestate);
+                    if let Some(kind) = self.classify(&owner) {
+                        if let Some((field, ty)) = payload(&kind, variant) {
+                            self.bind(name, Some(ty.clone()));
+                            payloads.push(Payload {
+                                name: name.clone(),
+                                field: field.into(),
+                                ty: ty.clone(),
+                                hides_fn: false,
+                            });
+                            return;
+                        }
+                    }
+                    self.error(
+                        "PATTERN_BINDING",
+                        span,
+                        format!("cannot extract a payload from {typestate}.{variant}"),
+                        format!("use {typestate}.{variant} as {name} for the whole variant"),
+                    );
+                }
                 let ty = TypeExpr::Typestate(typestate.clone(), variant.clone());
                 self.bind(name, Some(ty));
             }
@@ -2144,7 +2169,9 @@ fn block_has_shorthand(b: &mut Block) -> bool {
 fn has_shorthand(e: &mut Expr) -> bool {
     fn in_pattern(pattern: &Pattern) -> bool {
         match pattern {
-            Pattern::Variant { typestate, .. } => pattern_enum(typestate).is_some(),
+            Pattern::Variant {
+                typestate, payload, ..
+            } => *payload || pattern_enum(typestate).is_some(),
             Pattern::Tuple(patterns) | Pattern::Or(patterns) => patterns.iter().any(in_pattern),
             _ => false,
         }

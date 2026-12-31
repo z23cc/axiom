@@ -751,6 +751,7 @@ impl Walk<'_> {
                 typestate,
                 variant,
                 bind,
+                ..
             } => {
                 self.ty(&TypeExpr::parse(typestate));
                 self.other(variant, "a variant");

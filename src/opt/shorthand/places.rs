@@ -359,6 +359,7 @@ impl Desugar<'_> {
             typestate: enum_name(&from).into(),
             variant: variant.into(),
             bind: Some(bind),
+            payload: false,
         };
         let name = self.value_name(e);
         let expr = Expr::Match {
@@ -548,6 +549,7 @@ impl Desugar<'_> {
                         typestate: ty.display(),
                         variant: variant.name.clone(),
                         bind: Some(bind),
+                        payload: false,
                     };
                     arms.push((pattern, checks));
                 }

@@ -656,7 +656,7 @@ case!(
     r#"module bytes_round_trip
 fn decoded(result: Result<Bytes, BytesError>, expected: Bytes) -> bool {
     match result {
-        Result<Bytes, BytesError>.Ok(ok) => ok.value.eq(expected),
+        Result<Bytes, BytesError>.Ok as ok => ok.value.eq(expected),
         Result<Bytes, BytesError>.Err(_) => false,
     }
 }

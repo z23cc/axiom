@@ -14,7 +14,7 @@ fn decode(s: str) -> Result<str, BytesError> {
 
 fn text_is(r: Result<str, BytesError>, expected: str) -> bool {
     match r {
-        Result<str, BytesError>.Ok(v) => Str.eq(v.value, expected) && Str.len(v.value) == Str.len(expected),
+        Result<str, BytesError>.Ok as v => Str.eq(v.value, expected) && Str.len(v.value) == Str.len(expected),
         Result<str, BytesError>.Err(_) => false,
     }
 }
@@ -23,7 +23,7 @@ fn max_scalar() -> bool {
     let b = Bytes.from_hex("f48fbfbf");
     let r = b.into_utf8();
     match r {
-        Result<str, BytesError>.Ok(v) => Bytes.from_str(v.value).eq(Bytes.from_hex("f48fbfbf")),
+        Result<str, BytesError>.Ok as v => Bytes.from_str(v.value).eq(Bytes.from_hex("f48fbfbf")),
         Result<str, BytesError>.Err(_) => false,
     }
 }
@@ -31,7 +31,7 @@ fn max_scalar() -> bool {
 fn url_text() -> bool {
     let decoded = Codec.url_decode(Bytes.from_str("%E4%BD%A0%E5%A5%BD"));
     let b: Bytes = match decoded {
-        Result<Bytes, BytesError>.Ok(v) => v.value,
+        Result<Bytes, BytesError>.Ok as v => v.value,
         Result<Bytes, BytesError>.Err(_) => Bytes.new(),
     };
     let r = b.to_utf8();
@@ -50,7 +50,7 @@ fn borrowed_snapshot() -> bool {
 fn has_offset(r: Result<str, BytesError>, offset: u64) -> bool {
     match r {
         Result<str, BytesError>.Ok(_) => false,
-        Result<str, BytesError>.Err(e) => e.error.offset == offset,
+        Result<str, BytesError>.Err as e => e.error.offset == offset,
     }
 }
 
@@ -96,7 +96,7 @@ fn grown(n: u64, byte: u64) -> str {
     }
     let r = b.into_utf8();
     match r {
-        Result<str, BytesError>.Ok(v) => v.value,
+        Result<str, BytesError>.Ok as v => v.value,
         Result<str, BytesError>.Err(_) => "failed",
     }
 }
@@ -206,7 +206,7 @@ fn frozen(n: u64) -> str {
     let mut b = Bytes.with_capacity(n);
     for i in 0..n { b.push(97 + i % 26); }
     match b.into_utf8() {
-        Result<str, BytesError>.Ok(v) => v.value,
+        Result<str, BytesError>.Ok as v => v.value,
         Result<str, BytesError>.Err(_) => "failed",
     }
 }

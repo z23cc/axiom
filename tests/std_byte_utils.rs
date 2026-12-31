@@ -196,15 +196,15 @@ fn a_payload_of_the_library_has_the_methods_of_its_type() {
         import std_codec;
         fn len(hex: str) -> u64 {
             match Bytes.try_from_hex(hex) {
-                Result<Bytes, BytesError>.Ok(v) => v.value.len(),
-                Result<Bytes, BytesError>.Err(e) => 90 + e.error.offset
+                Result<Bytes, BytesError>.Ok as v => v.value.len(),
+                Result<Bytes, BytesError>.Err as e => 90 + e.error.offset
             }
         }
-        fn first(o: Option<Bytes>) -> u64 { match o { Option<Bytes>.Some(b) => b.value.get(0), Option<Bytes>.None => 0 } }
+        fn first(o: Option<Bytes>) -> u64 { match o { Option<Bytes>.Some as b => b.value.get(0), Option<Bytes>.None => 0 } }
         fn main() -> u64 {
             let rows = match Codec.csv_decode(Bytes.from_str(\"a,b\")) {
-                Result<Csv, BytesError>.Ok(v) => v.value.rows(),
-                Result<Csv, BytesError>.Err(e) => 90
+                Result<Csv, BytesError>.Ok as v => v.value.rows(),
+                Result<Csv, BytesError>.Err as e => 90
             };
             len(\"abcd\") * 10000 + rows * 1000 + first(Option<Bytes>.Some { value: Bytes.from_str(\"AB\") })
         }";

@@ -321,6 +321,7 @@ impl Normalize<'_> {
                             typestate,
                             variant,
                             bind,
+                            ..
                         } if typestate == typ => {
                             if known.as_ref().is_some_and(|v| v != variant) {
                                 continue;

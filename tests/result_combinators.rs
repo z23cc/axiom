@@ -49,7 +49,7 @@ fn chain(input: Result<u64, u64>) -> Result<u64, u64> {
 fn error_code(r: Result<u64, u64>) -> u64 {
     match r {
         Result<u64, u64>.Ok => 0,
-        Result<u64, u64>.Err(e) => e.error,
+        Result<u64, u64>.Err as e => e.error,
     }
 }
 fn main() -> u64 {
@@ -175,7 +175,7 @@ fn chain(input: Result<u64, u64>) -> Result<u64, bool> {
 fn check_error(code: u64, expected: bool) -> bool {
     match chain(Result<u64, u64>.Err { error: code }) {
         Result<u64, bool>.Ok => false,
-        Result<u64, bool>.Err(e) => e.error == expected,
+        Result<u64, bool>.Err as e => e.error == expected,
     }
 }
 fn main() -> u64 {

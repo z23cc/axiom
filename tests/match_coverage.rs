@@ -112,8 +112,8 @@ fn a_pattern_has_the_type_of_the_value() {
         ("pattern Valve.Shut", "fn f() -> u64 { let d = Door.Shut; match d { Valve.Shut => 1, Valve.Open => 9 } }"),
         ("pattern Valve.Shut", "fn f(d: Door) -> u64 { match d { Valve.Shut => 1, _ => 9 } }"),
         ("pattern Q.A", "fn f(p: P) -> u64 { match p { Q.A(a) => a.x, _ => 4 } }"),
-        ("pattern Option<u64>.Some","fn f() -> u64 { let v = [1, 2]; match v.find(|x| x > 1) { Option<u64>.Some(s) => s.value, Option<u64>.None => 9 } }"),
-        ("pattern Option<u64>.Some","fn f(o: Option<str>) -> u64 { match o { Option<u64>.Some(s) => s.value, _ => 4 } }"),
+        ("pattern Option<u64>.Some","fn f() -> u64 { let v = [1, 2]; match v.find(|x| x > 1) { Option<u64>.Some as s => s.value, Option<u64>.None => 9 } }"),
+        ("pattern Option<u64>.Some","fn f(o: Option<str>) -> u64 { match o { Option<u64>.Some as s => s.value, _ => 4 } }"),
     ] {
         let source = format!("module m\n{KINDS}\n{items}");
         no_check(&source, "TYPE_MISMATCH", &format!("{words} cannot match a value of type "));
@@ -145,7 +145,7 @@ fn a_pattern_of_the_right_type_matches_on_every_engine() {
         "{KINDS}
          fn int(x: i64) -> u64 {{ match x {{ -1 => 1, 0..=5 => 2, _ => 4 }} }}
          fn max(x: u64) -> u64 {{ match x {{ 18446744073709551615 => 1, 0 => 2, _ => 4 }} }}
-         fn opt(o: Option<str>) -> u64 {{ match o {{ Option<str>.Some(s) => s.value.len(), Option<str>.None => 9 }} }}
+         fn opt(o: Option<str>) -> u64 {{ match o {{ Option<str>.Some as s => s.value.len(), Option<str>.None => 9 }} }}
          fn short(o: Option<str>) -> u64 {{ match o {{ Some(s) => s.len(), None => 9 }} }}
          fn door(d: Door) -> u64 {{ match (d, 3) {{ (Door.Shut, n) => n, _ => 4 }} }}
          fn small(x: Small) -> u64 {{ match x {{ 1 => 1, _ => 2 }} }}

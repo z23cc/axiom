@@ -201,7 +201,7 @@ fn arena_memory_cannot_be_shared_or_returned() {
         (
             "fn bad(n: u64) -> Result<u64, str> { if n > 1 { return Result<u64, str>.Err { error: f\"{n}\" }; } Result<u64, str>.Ok { value: n } }
              fn f(n: u64) -> Result<u64, str> { let mut s = 0; arena { s = bad(n)?; } Result<u64, str>.Ok { value: s } }",
-            "match f(3) { Result<u64, str>.Ok(o) => o.value, Result<u64, str>.Err(e) => Str.to_u64(e.error) }",
+            "match f(3) { Result<u64, str>.Ok as o => o.value, Result<u64, str>.Err as e => Str.to_u64(e.error) }",
             "f — cannot return arena-scoped value (str)",
         ),
     ]);
@@ -382,7 +382,7 @@ fn what_does_not_point_into_the_arena_can_leave_it() {
             ("let c: Channel<P> = Channel.new(); arena { c.send(P { a: 6, b: 7 }); } junk(); let p: P = c.recv(); p.a * 10 + p.b", 67),
             // A number that was read from a string in the arena.
             ("let mut r = R { s: \"4\", n: 1 }; arena { let t = f\"{12}\"; r = R { s: \"13\", n: Str.to_u64(t) }; } junk(); r.n * 100 + Str.to_u64(r.s)", 1213),
-            ("let mut o: Result<u64, str> = Result<u64, str>.Ok { value: 1 }; arena { o = read(f\"{12}\"); } junk(); match o { Result<u64, str>.Ok(o) => o.value, Result<u64, str>.Err(e) => 0 }", 12),
+            ("let mut o: Result<u64, str> = Result<u64, str>.Ok { value: 1 }; arena { o = read(f\"{12}\"); } junk(); match o { Result<u64, str>.Ok as o => o.value, Result<u64, str>.Err as e => 0 }", 12),
             // Only the key was made in the arena, and the result is not from it.
             ("let mut m = Map<str, str>.new(); m.set(\"k1\", \"12\"); let mut s = \"0\"; arena { s = look(m, f\"k{1}\"); } junk(); Str.to_u64(s)", 12),
             // A string builder and the keys of a map copy the text.
@@ -392,7 +392,7 @@ fn what_does_not_point_into_the_arena_can_leave_it() {
             ("let mut m = Map<str, str>.new(); arena { m.set(f\"{1}\", if true { \"6\" } else { \"7\" }); } junk(); Str.to_u64(m.get(\"1\"))", 6),
             ("let k = 3; let mut s = \"0\"; arena { s = match k { 1 | 2 => \"1\", 3..=5 => \"44\", _ => \"2\" }; } junk(); Str.to_u64(s)", 44),
             ("let mut v = Vec<str>.new(); for i in 0..3 { arena { let mut s = \"1\"; for j in 0..2 { v.push(s); s = \"2\"; } } } junk(); v.len() * 100 + Str.to_u64(v.get(1))", 602),
-            ("match work(30) { Result<u64, str>.Ok(o) => o.value, Result<u64, str>.Err(e) => Str.to_u64(e.error) }", 404),
+            ("match work(30) { Result<u64, str>.Ok as o => o.value, Result<u64, str>.Err as e => Str.to_u64(e.error) }", 404),
             ("let mut s = \"1\"; let mut n = 0; arena { s = same(\"6\"); n = same(4); } junk(); n * 10 + Str.to_u64(s)", 46),
             // What is older than the arena.
             ("let mut s = \"\"; let w = f\"{123}\"; arena { s = pick(w, \"45\"); } junk(); Str.to_u64(s)", 123),

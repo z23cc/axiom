@@ -11,7 +11,7 @@ import std_codec;
 fn main() -> u64 {
     let encoded = Codec.varint_encode(300);
     match Codec.varint_decode(encoded) {
-        Result<u64, BytesError>.Ok(v) => v.value,
+        Result<u64, BytesError>.Ok as v => v.value,
         Result<u64, BytesError>.Err(_) => 0,
     }
 }

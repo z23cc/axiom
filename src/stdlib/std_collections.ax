@@ -171,7 +171,7 @@ impl MinHeap {
 pub fn binary_search(values: Vec<u64>, key: u64) -> Option<u64>
     ensures |r| {
         match r {
-            Option<u64>.Some(hit) => hit.value < values.len()
+            Option<u64>.Some as hit => hit.value < values.len()
                 && values.get(hit.value) == key
                 && (hit.value == 0 || values.get(hit.value - 1) < key),
             Option<u64>.None => true,

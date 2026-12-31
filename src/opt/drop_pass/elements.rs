@@ -198,6 +198,7 @@ impl Elements<'_> {
                         typestate: name.into(),
                         variant: variant.clone(),
                         bind: Some("one".into()),
+                        payload: false,
                     },
                     guard: None,
                     body: Expr::IfExpr {

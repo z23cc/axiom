@@ -942,7 +942,11 @@ impl Parser {
                     let (v, _) = self.expect_ident("enum variant")?;
                     v
                 };
-                let bind = if self.eat(&TokenKind::LParen) {
+                let whole = matches!(&self.peek().kind, TokenKind::Ident(word) if word == "as");
+                let bind = if whole {
+                    self.bump();
+                    Some(self.expect_ident("whole variant binding")?.0)
+                } else if self.eat(&TokenKind::LParen) {
                     let b = if self.eat(&TokenKind::Underscore) {
                         None
                     } else {
@@ -954,10 +958,15 @@ impl Parser {
                 } else {
                     None
                 };
+                let payload = !whole
+                    && bind.is_some()
+                    && shorthand::enum_of((self.original_name)(&variant))
+                        .is_some_and(|owner| ts.split('<').next() == Some(owner));
                 Ok(Pattern::Variant {
                     typestate: ts,
                     variant,
                     bind,
+                    payload,
                 })
             }
             _ => Err(ParseError {

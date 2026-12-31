@@ -12,6 +12,7 @@ pub(super) fn arm_extracts_owned_variant_field(arm: &MatchArm, ip: &InterprocInf
         typestate,
         variant,
         bind: Some(bname),
+        ..
     } = &arm.pattern
     else {
         return false;

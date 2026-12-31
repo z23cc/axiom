@@ -917,6 +917,7 @@ pub(crate) fn format_pattern(p: &Pattern) -> String {
             typestate,
             variant,
             bind,
+            ..
         } if crate::opt::shorthand::pattern_enum(typestate).is_some() => match bind {
             _ if variant == "None" => variant.clone(),
             bind => format!("{variant}({})", bind.as_deref().unwrap_or("_")),
@@ -925,6 +926,7 @@ pub(crate) fn format_pattern(p: &Pattern) -> String {
             typestate,
             variant,
             bind,
+            payload,
         } => {
             let word = |c: char| c.is_alphanumeric() || c == '_';
             let state = if variant.chars().all(word) {
@@ -933,6 +935,13 @@ pub(crate) fn format_pattern(p: &Pattern) -> String {
                 format!("{typestate}<{variant}>")
             };
             match bind {
+                Some(b)
+                    if !payload
+                        && crate::opt::shorthand::enum_of(variant)
+                            .is_some_and(|owner| typestate.split('<').next() == Some(owner)) =>
+                {
+                    format!("{state} as {b}")
+                }
                 Some(b) => format!("{state}({b})"),
                 None => state,
             }

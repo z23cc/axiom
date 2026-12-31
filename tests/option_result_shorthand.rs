@@ -213,7 +213,7 @@ fn convert(c: bool) -> Result<u64, u64> {
     match lookup(c) { Some(v) => Ok(v), Option<u64>.None => Err(2), }
 }
 fn score(x: Result<u64, u64>) -> u64 {
-    match x { Result<u64, u64>.Ok(s) => s.value, Err(e) => e, }
+    match x { Result<u64, u64>.Ok as s => s.value, Err(e) => e, }
 }
 fn main() -> u64 { score(convert(true)) + score(convert(false)) }
 "#,
@@ -302,7 +302,7 @@ fn shorthand_uses_the_field_declared_by_a_user_option() {
 enum Option<T> { None, Some { inner: T } }
 fn main() -> u64 {
     let x: Option<u64> = Some(40);
-    let n = match x { Option<u64>.Some(s) => s.inner, None => 0, };
+    let n = match x { Option<u64>.Some as s => s.inner, None => 0, };
     let y = Option<u64>.Some { inner: n + 2 };
     match y { Some(v) => v, Option<u64>.None => 1, }
 }
@@ -429,7 +429,7 @@ fn shorthand_and_full_syntax_prove_the_same_contract() {
             .map(|(status, _)| status.trim().to_owned())
             .unwrap_or_else(|| panic!("{out}"))
     }
-    let full = verdict("let y = Option<u64>.Some { value: x }; match y { Option<u64>.Some(s) => s.value, Option<u64>.None => 0, }");
+    let full = verdict("let y = Option<u64>.Some { value: x }; match y { Option<u64>.Some as s => s.value, Option<u64>.None => 0, }");
     let short = verdict("let y = Some(x); match y { Some(v) => v, None => 0, }");
     assert!(full.contains("Proven"), "{full}");
     assert_eq!(short, full);
@@ -509,14 +509,14 @@ fn union_members_are_selected_by_payload_type_in_either_order() {
     for ty in ["Option<u64> | Option<str>", "Option<str> | Option<u64>"] {
         only_interpreted(&format!(
             r#"module number
-fn f(x: {ty}) -> u64 {{ match x {{ Option<u64>.Some(n) => n.value, _ => 0 }} }}
+fn f(x: {ty}) -> u64 {{ match x {{ Option<u64>.Some as n => n.value, _ => 0 }} }}
 fn main() -> u64 {{ f(Some(42)) }}
 "#
         ));
         only_interpreted(&format!(
             r#"module text
 fn f(x: {ty}) -> u64 {{
-    match x {{ Option<str>.Some(s) => if Str.eq(s.value, "yes") {{ 42 }} else {{ 1 }}, _ => 0 }}
+    match x {{ Option<str>.Some as s => if Str.eq(s.value, "yes") {{ 42 }} else {{ 1 }}, _ => 0 }}
 }}
 fn main() -> u64 {{ f(Some("yes")) }}
 "#
@@ -525,7 +525,7 @@ fn main() -> u64 {{ f(Some("yes")) }}
     only_interpreted(
         r#"module typed_number
 fn f(x: Option<u64> | Option<i64>) -> u64 {
-    match x { Option<u64>.Some(n) => n.value, _ => 0 }
+    match x { Option<u64>.Some as n => n.value, _ => 0 }
 }
 fn main() -> u64 { let n: u64 = 42; f(Some(n)) }
 "#,
@@ -593,7 +593,7 @@ fn a_compiled_program_names_the_line_of_a_union_that_does_not_say_its_type() {
 fn f(
     x: Option<u64> | Option<str>,
 ) -> u64 {
-    match x { Option<u64>.Some(n) => n.value, _ => 0 }
+    match x { Option<u64>.Some as n => n.value, _ => 0 }
 }
 fn main() -> u64 {
     let n = 42;
@@ -721,8 +721,8 @@ fn closure_results_can_constrain_none_without_guessing_arithmetic_types() {
 #[test]
 fn full_patterns_decide_the_type_of_none_when_they_agree() {
     for arms in [
-        "Option<u64>.Some(s) => s.value, None => 42",
-        "None => 42, Option<u64>.Some(s) => s.value",
+        "Option<u64>.Some as s => s.value, None => 42",
+        "None => 42, Option<u64>.Some as s => s.value",
     ] {
         check_and_run_with_wasm(&format!(
             "module arms\nfn main() -> u64 {{ match None {{ {arms} }} }}"
@@ -731,12 +731,12 @@ fn full_patterns_decide_the_type_of_none_when_they_agree() {
     check_and_run(
         r#"module tuple
 fn main() -> u64 {
-    match (None, 1) { (None, _) => 42, (Option<u64>.Some(s), _) => 1 }
+    match (None, 1) { (None, _) => 42, (Option<u64>.Some as s, _) => 1 }
 }
 "#,
     );
     refused(
-        "fn main() -> u64 { match None { Option<u64>.Some(s) => s.value, Option<str>.None => 42 } }",
+        "fn main() -> u64 { match None { Option<u64>.Some as s => s.value, Option<str>.None => 42 } }",
         "CANNOT_INFER_TYPE",
         "type of `None`",
     );

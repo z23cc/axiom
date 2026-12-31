@@ -315,6 +315,7 @@ impl<'a> Interpreter<'a> {
                         typestate,
                         variant,
                         bind,
+                        ..
                     },
                     Value::Variant(st, svar, _),
                 ) if (typestate == st || typestate.split('<').next() == st.split('<').next())

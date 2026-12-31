@@ -571,7 +571,7 @@ fn a_table_of_the_entry_does_not_take_a_built_in_name_from_an_import() {
             if n % 2 == 0 { Result<u64, str>.Ok { value: n / 2 } } else { Result<u64, str>.Err { error: \"odd\" } }
         }
         pub fn code(n: u64) -> u64 {
-            match half(n) { Result<u64, str>.Ok(o) => o.value, Result<u64, str>.Err(e) => 9 }
+            match half(n) { Result<u64, str>.Ok as o => o.value, Result<u64, str>.Err as e => 9 }
         }
         pub fn now() -> u64 uses { Clock } { Clock.now_ms() }";
     for table in ["Result", "Clock", "Json"] {

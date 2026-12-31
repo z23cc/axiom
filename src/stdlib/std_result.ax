@@ -22,7 +22,7 @@ impl<T> Option<T> {
 
     pub fn unwrap_or(self, default_val: T) -> T {
         match self {
-            Option<T>.Some(s) => s.value,
+            Option<T>.Some as s => s.value,
             Option<T>.None => default_val,
         }
     }
@@ -50,7 +50,7 @@ impl<T, E> Result<T, E> {
 
     pub fn unwrap_or(self, default_val: T) -> T {
         match self {
-            Result<T, E>.Ok(v) => v.value,
+            Result<T, E>.Ok as v => v.value,
             Result<T, E>.Err => default_val,
         }
     }
@@ -60,36 +60,36 @@ impl<T, E> Result<T, E> {
 // determines U independently of the type of the receiver.
 fn __axiom_option_map<T, U>(input: Option<T>, step: fn(T) -> U) -> Option<U> {
     match input {
-        Option<T>.Some(s) => Option<U>.Some { value: step(s.value) },
+        Option<T>.Some as s => Option<U>.Some { value: step(s.value) },
         Option<T>.None => Option<U>.None,
     }
 }
 
 fn __axiom_option_and_then<T, U>(input: Option<T>, step: fn(T) -> Option<U>) -> Option<U> {
     match input {
-        Option<T>.Some(s) => step(s.value),
+        Option<T>.Some as s => step(s.value),
         Option<T>.None => Option<U>.None,
     }
 }
 
 fn __axiom_result_map<T, E, U>(input: Result<T, E>, step: fn(T) -> U) -> Result<U, E> {
     match input {
-        Result<T, E>.Ok(s) => Result<U, E>.Ok { value: step(s.value) },
-        Result<T, E>.Err(e) => Result<U, E>.Err { error: e.error },
+        Result<T, E>.Ok as s => Result<U, E>.Ok { value: step(s.value) },
+        Result<T, E>.Err as e => Result<U, E>.Err { error: e.error },
     }
 }
 
 fn __axiom_result_and_then<T, E, U>(input: Result<T, E>, step: fn(T) -> Result<U, E>) -> Result<U, E> {
     match input {
-        Result<T, E>.Ok(s) => step(s.value),
-        Result<T, E>.Err(e) => Result<U, E>.Err { error: e.error },
+        Result<T, E>.Ok as s => step(s.value),
+        Result<T, E>.Err as e => Result<U, E>.Err { error: e.error },
     }
 }
 
 fn __axiom_result_map_err<T, E, F>(input: Result<T, E>, step: fn(E) -> F) -> Result<T, F> {
     match input {
-        Result<T, E>.Ok(s) => Result<T, F>.Ok { value: s.value },
-        Result<T, E>.Err(e) => Result<T, F>.Err { error: step(e.error) },
+        Result<T, E>.Ok as s => Result<T, F>.Ok { value: s.value },
+        Result<T, E>.Err as e => Result<T, F>.Err { error: step(e.error) },
     }
 }
 

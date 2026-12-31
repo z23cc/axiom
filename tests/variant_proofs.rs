@@ -22,8 +22,8 @@ fn explicit_option_keeps_the_payload_and_guard_after_a_join() {
          fn f(x: u64) -> u64 ensures |r| { if x > 10 { r == 10 } else { r == x } } {
              let n = if x == 0 { Option<u64>.None } else { Option<u64>.Some { value: x } };
              match n {
-                 Option<u64>.Some(s) if s.value > 10 => 10,
-                 Option<u64>.Some(s) => s.value,
+                 Option<u64>.Some as s if s.value > 10 => 10,
+                 Option<u64>.Some as s => s.value,
                  Option<u64>.None => 0,
              }
          }",

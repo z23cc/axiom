@@ -268,6 +268,7 @@ impl Views<'_> {
                         typestate,
                         variant,
                         bind: Some(name),
+                        ..
                     } = &arm.pattern
                     {
                         let ty = TypeExpr::Typestate(typestate.clone(), variant.clone());

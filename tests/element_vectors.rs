@@ -81,7 +81,7 @@ const ELEMENTS: &[[&str; 3]] = &[
     [
         "Option<u64>",
         "if n == 0 { Option<u64>.None } else { Option<u64>.Some { value: n } }",
-        "match x { Option<u64>.Some(s) => s.value, Option<u64>.None => 0 }",
+        "match x { Option<u64>.Some as s => s.value, Option<u64>.None => 0 }",
     ],
 ];
 

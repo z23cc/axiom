@@ -760,7 +760,7 @@ fn formatting_and_printing_keep_what_a_program_computes() {
         ),
         (
             "fn find(v: Vec<u64>, x: u64) -> Option<u64> { v.find_opt(|y| y == x) }
-fn val(v: Vec<u64>, x: u64) -> u64 { match find(v, x) { Option<u64>.Some(s) => s.value, Option<u64>.None => 0 } }
+fn val(v: Vec<u64>, x: u64) -> u64 { match find(v, x) { Option<u64>.Some as s => s.value, Option<u64>.None => 0 } }
 fn main() -> u64 { val([1, 2], 2) + low(9) }",
             "4",
         ),

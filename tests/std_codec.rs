@@ -9,7 +9,7 @@ import std_codec;
 fn url_value(s: str, expected: Bytes) -> bool {
     let result = Codec.url_decode(Bytes.from_str(s));
     match result {
-        Result<Bytes, BytesError>.Ok(v) => v.value.eq(expected),
+        Result<Bytes, BytesError>.Ok as v => v.value.eq(expected),
         Result<Bytes, BytesError>.Err(_) => false,
     }
 }
@@ -17,7 +17,7 @@ fn url_error(s: str, offset: u64) -> bool {
     let result = Codec.url_decode(Bytes.from_str(s));
     match result {
         Result<Bytes, BytesError>.Ok(_) => false,
-        Result<Bytes, BytesError>.Err(e) => e.error.offset == offset,
+        Result<Bytes, BytesError>.Err as e => e.error.offset == offset,
     }
 }
 fn encoded_field(s: str, expected: str) -> bool {
@@ -26,7 +26,7 @@ fn encoded_field(s: str, expected: str) -> bool {
 fn field_is(csv: Csv, row: u64, col: u64, expected: str) -> bool {
     let field = csv.field(row, col);
     match field {
-        Option<Bytes>.Some(v) => v.value.eq(Bytes.from_str(expected)),
+        Option<Bytes>.Some as v => v.value.eq(Bytes.from_str(expected)),
         Option<Bytes>.None => false,
     }
 }
@@ -43,14 +43,14 @@ fn check_rows(csv: Csv) -> u64 {
 fn check_csv() -> u64 {
     let result = Codec.csv_decode(Bytes.from_str("a,b\r\n\"x,y\",\"a\nb\",\"say \"\"hi\"\"\"\n,"));
     match result {
-        Result<Csv, BytesError>.Ok(v) => check_rows(v.value),
+        Result<Csv, BytesError>.Ok as v => check_rows(v.value),
         Result<Csv, BytesError>.Err(_) => 20,
     }
 }
 fn csv_rows(s: str, expected: u64) -> bool {
     let result = Codec.csv_decode(Bytes.from_str(s));
     match result {
-        Result<Csv, BytesError>.Ok(v) => v.value.rows() == expected,
+        Result<Csv, BytesError>.Ok as v => v.value.rows() == expected,
         Result<Csv, BytesError>.Err(_) => false,
     }
 }
@@ -63,7 +63,7 @@ fn varint(n: u64, hex: str) -> bool {
     if !Codec.varint_encode(n).eq(bytes) { return false; }
     let result = Codec.varint_decode(bytes);
     match result {
-        Result<u64, BytesError>.Ok(v) => v.value == n,
+        Result<u64, BytesError>.Ok as v => v.value == n,
         Result<u64, BytesError>.Err(_) => false,
     }
 }

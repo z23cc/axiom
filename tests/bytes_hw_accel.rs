@@ -46,7 +46,7 @@ fn rejected(prefix: u64, tail: str, valid: bool) -> bool {
     let decoded = b.into_utf8();
     match decoded {
         Result<str, BytesError>.Ok(_) => false,
-        Result<str, BytesError>.Err(e) => e.error.offset == prefix,
+        Result<str, BytesError>.Err as e => e.error.offset == prefix,
     }
 }
 
@@ -82,7 +82,7 @@ fn cases() -> u64 {
     if !b.is_valid_utf8() { return 30; }
     let decoded = b.to_utf8();
     let same = match decoded {
-        Result<str, BytesError>.Ok(v) => Str.eq(v.value, text),
+        Result<str, BytesError>.Ok as v => Str.eq(v.value, text),
         Result<str, BytesError>.Err(_) => false,
     };
     if !same { return 31; }

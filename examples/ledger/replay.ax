@@ -24,7 +24,7 @@ fn replay() -> Result<Transition, LedgerError>
 
 fn main() -> u64 {
     match replay() {
-        Result<Transition, LedgerError>.Ok(ok) => ok.value.state.left,
-        Result<Transition, LedgerError>.Err(err) => err.error.code,
+        Result<Transition, LedgerError>.Ok as ok => ok.value.state.left,
+        Result<Transition, LedgerError>.Err as err => err.error.code,
     }
 }

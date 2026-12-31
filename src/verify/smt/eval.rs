@@ -811,6 +811,7 @@ impl<'a> SmtBuilder<'a> {
                     typestate,
                     variant,
                     bind,
+                    ..
                 },
                 SymVal::Variant(ts, held, _),
             ) if typestate == ts => {

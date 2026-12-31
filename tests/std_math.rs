@@ -18,7 +18,7 @@ import std_math;
 
 fn has_value(result: Option<i64>, expected: i64) -> bool {
     match result {
-        Option<i64>.Some(s) => s.value == expected,
+        Option<i64>.Some as s => s.value == expected,
         Option<i64>.None => false,
     }
 }

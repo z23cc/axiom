@@ -52,6 +52,7 @@ impl Checker<'_> {
                 typestate,
                 variant,
                 bind,
+                ..
             } => {
                 let named = TypeExpr::parse(typestate);
                 let named = self.resolve_alias(&named).display();
@@ -204,6 +205,7 @@ impl Checker<'_> {
                 typestate,
                 variant,
                 bind: Some(name),
+                ..
             } => {
                 let variants = self.typestates.get(typestate).map(|def| &def.variants);
                 let mut variants = variants.into_iter().flatten();

@@ -63,7 +63,7 @@ fn correct_state(s: State, left: u64, right: u64, cmd: Command) -> bool {
 
 fn correct_event(event: Option<Event>, cmd: Command) -> bool {
     match event {
-        Option<Event>.Some(e) => e.value.id == cmd.id && e.value.from == cmd.from && e.value.amount == cmd.amount,
+        Option<Event>.Some as e => e.value.id == cmd.id && e.value.from == cmd.from && e.value.amount == cmd.amount,
         Option<Event>.None => false,
     }
 }
@@ -97,8 +97,8 @@ fn round_trip(last: Command) -> Result<Transition, LedgerError> {
 fn main() -> u64 {
     let last = Command { id: 18446744073709551615, from: 1, amount: 7 };
     match round_trip(last) {
-        Result<Transition, LedgerError>.Ok(ok) => if replay_ok(ok.value, 7, 18446744073709551608, last) { 42 } else { 12 },
-        Result<Transition, LedgerError>.Err(err) => err.error.code,
+        Result<Transition, LedgerError>.Ok as ok => if replay_ok(ok.value, 7, 18446744073709551608, last) { 42 } else { 12 },
+        Result<Transition, LedgerError>.Err as err => err.error.code,
     }
 }
 "#;
@@ -113,7 +113,7 @@ import ledger;
 fn code(s: State, id: u64, from: u64, amount: u64) -> u64 {
     match apply(s, Command { id: id, from: from, amount: amount }) {
         Result<Transition, LedgerError>.Ok => 0,
-        Result<Transition, LedgerError>.Err(e) => e.error.code,
+        Result<Transition, LedgerError>.Err as e => e.error.code,
     }
 }
 

@@ -343,7 +343,7 @@ enum Option<T> {
 }
 fn bad(o: Option<u64>) -> u64 {
     match o {
-        Option<u64>.Some(s) => s.val,
+        Option<u64>.Some as s => s.val,
     }
 }
 "#;
@@ -383,15 +383,15 @@ struct Point {
 
 fn eval_opt(o: Option<u64>) -> u64 {
     match o {
-        Option<u64>.Some(s) => s.val,
+        Option<u64>.Some as s => s.val,
         Option<u64>.None => 100,
     }
 }
 
 fn eval_res(r: Result<u64, u64>) -> u64 {
     match r {
-        Result<u64, u64>.Ok(ok) => ok.val,
-        Result<u64, u64>.Err(e) => e.err,
+        Result<u64, u64>.Ok as ok => ok.val,
+        Result<u64, u64>.Err as e => e.err,
     }
 }
 
@@ -708,14 +708,14 @@ enum Option<T> {
 impl<T> Option<T> {
     fn unwrap_or(self, def: T) -> T {
         match self {
-            Option<T>.Some(s) => s.val,
+            Option<T>.Some as s => s.val,
             Option<T>.None => def,
         }
     }
 
     fn is_some(self) -> bool {
         match self {
-            Option<T>.Some(_s) => true,
+            Option<T>.Some as _s => true,
             Option<T>.None => false,
         }
     }
@@ -729,8 +729,8 @@ enum Result<T, E> {
 impl<T, E> Result<T, E> {
     fn unwrap_or(self, def: T) -> T {
         match self {
-            Result<T, E>.Ok(ok) => ok.val,
-            Result<T, E>.Err(_e) => def,
+            Result<T, E>.Ok as ok => ok.val,
+            Result<T, E>.Err as _e => def,
         }
     }
 }
@@ -1179,7 +1179,7 @@ fn verified_opt_chain(a: u64) -> Option<u64>
     requires { a <= 1000 }
     ensures |r| {
         match r {
-            Option<u64>.Some(s) => s.value == a / 2 + 1,
+            Option<u64>.Some as s => s.value == a / 2 + 1,
             Option<u64>.None => false,
         }
     }
@@ -1192,8 +1192,8 @@ fn verified_res_chain(a: u64, d: u64) -> Result<u64, u64>
     requires { a <= 1000 }
     ensures |r| {
         match r {
-            Result<u64, u64>.Ok(v) => d > 0 && v.value == a / d + 1,
-            Result<u64, u64>.Err(e) => d == 0 && e.error == 400,
+            Result<u64, u64>.Ok as v => d > 0 && v.value == a / d + 1,
+            Result<u64, u64>.Err as e => d == 0 && e.error == 400,
         }
     }
 {
@@ -1231,7 +1231,7 @@ fn run_owned_work() -> u64 {
     let r_ok_v: u64 = r_ok.unwrap_or(0);
     let r_err_v: u64 = match r_err {
         Result<u64, u64>.Ok(_) => 0,
-        Result<u64, u64>.Err(e) => e.error,
+        Result<u64, u64>.Err as e => e.error,
     };
     let flags: u64 = if r_ok.is_ok() && r_err.is_err() { 1000 } else { 0 };
     r_ok_v + r_err_v + big_sum + flags
@@ -1718,11 +1718,11 @@ fn drop_unused_enums() -> u64 {
 fn extract_from_owned_match() -> u64 {
     let opt_local: Option<Vec> = make_opt_vec(true);
     let v1: Vec = match opt_local {
-        Option<Vec>.Some(s) => s.value,
+        Option<Vec>.Some as s => s.value,
         Option<Vec>.None => Vec.new(),
     };
     let b1: Bytes = match make_opt_bytes(true) {
-        Option<Bytes>.Some(s) => s.value,
+        Option<Bytes>.Some as s => s.value,
         Option<Bytes>.None => Bytes.new(),
     };
     v1.sum() + b1.len()
@@ -1733,13 +1733,13 @@ fn run_all() -> u64 {
     let m1: u64 = extract_from_owned_match();
     let r_ok: Result<u64, ErrPayload> = try_chain_owned(true);
     let v_ok: u64 = match r_ok {
-        Result<u64, ErrPayload>.Ok(o) => o.value,
-        Result<u64, ErrPayload>.Err(e) => e.error.code,
+        Result<u64, ErrPayload>.Ok as o => o.value,
+        Result<u64, ErrPayload>.Err as e => e.error.code,
     };
     let r_err: Result<u64, ErrPayload> = try_chain_owned(false);
     let v_err: u64 = match r_err {
-        Result<u64, ErrPayload>.Ok(o) => o.value,
-        Result<u64, ErrPayload>.Err(e) => e.error.code,
+        Result<u64, ErrPayload>.Ok as o => o.value,
+        Result<u64, ErrPayload>.Err as e => e.error.code,
     };
     d1 + m1 + v_ok + v_err
 }
@@ -1810,8 +1810,8 @@ fn prop() -> Result<u64, ErrGuard> {
 fn run_once() -> u64 uses { Out } {
     let r: Result<u64, ErrGuard> = prop();
     match r {
-        Result<u64, ErrGuard>.Ok(o) => o.value,
-        Result<u64, ErrGuard>.Err(e) => e.error.code,
+        Result<u64, ErrGuard>.Ok as o => o.value,
+        Result<u64, ErrGuard>.Err as e => e.error.code,
     }
 }
 fn main() -> u64 uses { Out } {
@@ -1848,7 +1848,7 @@ fn main() -> u64 uses { Out } {
     let borrow_match = r#"module b3_bad_borrow_match
 fn f(opt: Option<Vec>) -> Vec {
     match opt {
-        Option<Vec>.Some(s) => s.value,
+        Option<Vec>.Some as s => s.value,
         Option<Vec>.None => Vec.new(),
     }
 }
@@ -1884,7 +1884,7 @@ fn f(opt: Option<Vec>) -> Option<u64> {
 fn f() -> u64 {
     let opt: Option<Vec> = Option<Vec>.Some { value: Vec.new() };
     let v: Vec = match opt {
-        Option<Vec>.Some(s) => s.value,
+        Option<Vec>.Some as s => s.value,
         Option<Vec>.None => Vec.new(),
     };
     let _again: Option<Vec> = opt;

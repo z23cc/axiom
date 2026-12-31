@@ -15,7 +15,7 @@ pub fn max(a: i64, b: i64) -> i64
 pub fn clamp(x: i64, lo: i64, hi: i64) -> Option<i64>
     ensures |r| {
         match r {
-            Option<i64>.Some(s) => lo <= hi && s.value == min(max(x, lo), hi),
+            Option<i64>.Some as s => lo <= hi && s.value == min(max(x, lo), hi),
             Option<i64>.None => lo > hi,
         }
     }
@@ -29,7 +29,7 @@ pub fn clamp(x: i64, lo: i64, hi: i64) -> Option<i64>
 pub fn abs(x: i64) -> Option<i64>
     ensures |r| {
         match r {
-            Option<i64>.Some(s) => if x < 0 { s.value == -x } else { s.value == x },
+            Option<i64>.Some as s => if x < 0 { s.value == -x } else { s.value == x },
             Option<i64>.None => x == -9223372036854775808,
         }
     }
@@ -43,7 +43,7 @@ pub fn abs(x: i64) -> Option<i64>
 pub fn gcd(a: i64, b: i64) -> Option<i64>
     ensures |r| {
         match r {
-            Option<i64>.Some(s) => if s.value == 0 { a == 0 && b == 0 } else {
+            Option<i64>.Some as s => if s.value == 0 { a == 0 && b == 0 } else {
                 s.value > 0 && a % s.value == 0 && b % s.value == 0
             },
             Option<i64>.None => (a == -9223372036854775808 && (b == 0 || b == a))
@@ -75,7 +75,7 @@ pub fn gcd(a: i64, b: i64) -> Option<i64>
 pub fn isqrt(n: i64) -> Option<i64>
     ensures |r| {
         match r {
-            Option<i64>.Some(s) => if n < 0 { false } else {
+            Option<i64>.Some as s => if n < 0 { false } else {
                 if s.value == 0 { n == 0 } else {
                     s.value > 0 && s.value <= n / s.value && s.value + 1 > n / (s.value + 1)
                 }
@@ -138,7 +138,7 @@ fn math_mul_mod(a: i64, b: i64, m: i64) -> i64
 pub fn pow_mod(base: i64, exp: i64, m: i64) -> Option<i64>
     ensures |r| {
         match r {
-            Option<i64>.Some(s) => exp >= 0 && s.value >= 0 && s.value < m
+            Option<i64>.Some as s => exp >= 0 && s.value >= 0 && s.value < m
                 && (if exp == 0 { s.value == 1 % m } else { true }),
             Option<i64>.None => exp < 0 || m <= 0,
         }
@@ -175,7 +175,7 @@ fn math_add_overflows(a: i64, b: i64) -> bool
 pub fn checked_add(a: i64, b: i64) -> Option<i64>
     ensures |r| {
         match r {
-            Option<i64>.Some(s) => s.value == a + b,
+            Option<i64>.Some as s => s.value == a + b,
             Option<i64>.None => math_add_overflows(a, b),
         }
     }
@@ -207,7 +207,7 @@ fn math_sub_overflows(a: i64, b: i64) -> bool
 pub fn checked_sub(a: i64, b: i64) -> Option<i64>
     ensures |r| {
         match r {
-            Option<i64>.Some(s) => s.value == a - b,
+            Option<i64>.Some as s => s.value == a - b,
             Option<i64>.None => math_sub_overflows(a, b),
         }
     }
@@ -255,7 +255,7 @@ fn math_mul_overflows(a: i64, b: i64) -> bool
 pub fn checked_mul(a: i64, b: i64) -> Option<i64>
     ensures |r| {
         match r {
-            Option<i64>.Some(s) => s.value == a * b,
+            Option<i64>.Some as s => s.value == a * b,
             Option<i64>.None => math_mul_overflows(a, b),
         }
     }

@@ -85,7 +85,7 @@ fn main() -> u64 {
     let parsed: Result<JsonValue, JsonReadError> = json_parse_value("{\"n\":0,\"b\":false,\"s\":\"\"}");
     match parsed {
         Result<JsonValue, JsonReadError>.Err => 2,
-        Result<JsonValue, JsonReadError>.Ok(v) => check_fields(v.value),
+        Result<JsonValue, JsonReadError>.Ok as v => check_fields(v.value),
     }
 }
 "#;
