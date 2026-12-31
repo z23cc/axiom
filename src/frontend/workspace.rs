@@ -97,6 +97,7 @@ enum SourceMode {
 pub struct SourceSet<'src> {
     open: BTreeMap<PathBuf, Cow<'src, str>>,
     mode: SourceMode,
+    imports: Option<Arc<ImportMap>>,
 }
 
 /// One name for a file, also for one that is not saved yet.
@@ -116,10 +117,15 @@ pub fn canonical(path: &Path) -> PathBuf {
 pub type Sources = SourceSet<'static>;
 
 impl SourceSet<'_> {
-    pub(crate) fn virtual_files() -> Self {
+    pub(crate) fn is_virtual(&self) -> bool {
+        self.mode == SourceMode::Virtual
+    }
+
+    pub(crate) fn virtual_files(imports: Option<&ImportMap>) -> Self {
         Self {
             open: BTreeMap::new(),
             mode: SourceMode::Virtual,
+            imports: imports.cloned().map(Arc::new),
         }
     }
 
@@ -127,6 +133,7 @@ impl SourceSet<'_> {
         Sources {
             open: BTreeMap::new(),
             mode: SourceMode::Disk,
+            imports: None,
         }
     }
 
@@ -202,10 +209,7 @@ impl SourceSet<'_> {
         if !files.contains_key(entry) {
             return Err(format!("virtual entry '{entry}' is missing"));
         }
-        let mut sources = SourceSet {
-            open: BTreeMap::new(),
-            mode: SourceMode::Virtual,
-        };
+        let mut sources = SourceSet::virtual_files(None);
         for (path, text) in files {
             validate_virtual_path(path)?;
             sources
@@ -468,7 +472,7 @@ impl<'a> Loader<'a> {
     fn new(sources: &'a SourceSet<'a>, one_file: bool) -> Self {
         Self {
             sources,
-            imports: None,
+            imports: sources.imports.as_deref(),
             session_root: None,
             in_dependency: false,
             dependencies: BTreeSet::new(),

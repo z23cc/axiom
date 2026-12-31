@@ -31,7 +31,7 @@ pub(crate) struct Loaded {
 
 impl Program {
     pub(crate) fn draft(path: &str, files: &crate::ai::semantic::Files) -> Self {
-        let mut sources = Sources::virtual_files();
+        let mut sources = Sources::virtual_files(files.imports());
         for (name, text) in files.iter() {
             sources.insert(Path::new(name), text.as_ref().clone());
         }
@@ -61,7 +61,11 @@ impl Program {
         let mut sources = self.sources.clone();
         sources.insert(&self.path, text.to_owned());
         let ws = sources.load(&self.path)?;
-        let origins = ws.origins();
+        let origins = if sources.is_virtual() {
+            ws.origins_in(ws.root_dir.clone())
+        } else {
+            ws.origins()
+        };
         Ok(Loaded::new(ws, origins))
     }
 

@@ -16,6 +16,10 @@ pub(super) struct Graph {
 }
 
 impl Files {
+    pub(crate) fn imports(&self) -> Option<&ImportMap> {
+        self.1.as_ref().map(|graph| &graph.imports)
+    }
+
     pub(super) fn link(
         &self,
         entry: &str,

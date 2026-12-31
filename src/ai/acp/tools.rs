@@ -218,7 +218,7 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
                     true,
                 )?),
                 None => render_context_pack_json(&crate::oracle::focused_context_pack(
-                    &parsed(a.source()?)?,
+                    &a.module()?,
                     focus,
                 )?),
             }
@@ -262,7 +262,7 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
             )
         }
         "axiom_slice" if a.focus_only()? => render_slice_json(&crate::oracle::focused_slice(
-            &parsed(a.source()?)?,
+            &a.module()?,
             a.need("symbol")?,
             a.size("budget", 600),
         )?),
