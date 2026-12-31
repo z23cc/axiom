@@ -187,3 +187,29 @@ template references. The assembler checks instruction syntax. Authors
 must describe every modified register, write the output on every path
 and preserve stack and control flow. The interrupt demos check the
 returned value with a constrained addition on each target.
+
+## Struct representation
+
+Put the attribute before the visibility modifier. The LLVM backend
+keeps fields in declaration order and uses the target's natural alignment
+for C layout. This affects storage, not the function calling convention.
+
+```axiom
+#[repr(C)]
+pub struct Header { ready: bool, value: u64 }
+
+#[repr(packed)]
+struct WireHeader { ready: bool, value: u64 }
+
+#[repr(C, align(4096))]
+struct Page { first: u64 }
+```
+
+On the three supported 64-bit targets, Header occupies 16 bytes with
+value at offset 8. WireHeader occupies 9 bytes with value at offset 1.
+Page has 4096-byte alignment and 4096-byte stride, including tail padding.
+Explicit alignment must be a power of two between 1 and 4096. It can
+increase natural alignment. Packing instead places fields at byte
+boundaries. Avoid naturally aligned MMIO or atomic operations at unaligned
+offsets. Use nonempty records of fixed-layout scalar or nested record
+fields. The freestanding path excludes floating-point operations.
