@@ -18,6 +18,7 @@ mod affine;
 mod coupled;
 mod ice;
 mod nested;
+mod partition;
 mod polynomial;
 mod scan;
 
@@ -918,6 +919,7 @@ fn infer_while_invariants(
             if single_loop && relations.len() < MAX_LOOP_RELATIONS {
                 let mut proposals = affine::candidates(function, index);
                 proposals.extend(coupled::candidates(function, index));
+                proposals.extend(partition::candidates(stmt));
                 proposals.extend(scan::candidates(function, index));
                 // The verifier can already summarize some unannotated loops.
                 // Do not replace that proof with unnecessary explicit facts.
