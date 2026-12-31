@@ -493,7 +493,7 @@ inlined helper normally invalidates both the helper and its caller.
 Build the loopback echo server and run the client from the repository root.
 
 ```sh
-axiom build packages/reactor/src/echo.ax --target native -o /tmp/axiom-echo
+axiom build examples/reactor --target native --no-native -o /tmp/axiom-echo
 python3 bench/performance/reactor.py /tmp/axiom-echo --clients 1024 --runs 5
 ```
 
