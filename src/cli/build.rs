@@ -140,13 +140,14 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 let rows = check_strength.then(|| strength::assess(&ws.merged, &rep.verifications));
                 if json_flag {
                     let base = format!(
-                        "{{\"ok\":{},\"module\":{},\"files\":{},\"tier0_errors\":{},\"proven\":{},\"failed\":{},\"z3_cache_hits\":{},\"z3_invocations\":{},\"early_cutoffs\":{},\"elapsed_us\":{}}}",
+                        "{{\"ok\":{},\"module\":{},\"files\":{},\"tier0_errors\":{},\"proven\":{},\"failed\":{},\"proof_coverage\":{},\"z3_cache_hits\":{},\"z3_invocations\":{},\"early_cutoffs\":{},\"elapsed_us\":{}}}",
                         !failed,
                         crate::util::json::esc(&rep.module_name),
                         ws.file_count,
                         rep.tier0.diagnostics.len(),
                         proven,
                         failed_cnt,
+                        acp::proof_coverage(&rep.verifications),
                         rep.cache_hits,
                         rep.z3_invocations,
                         rep.early_cutoffs,

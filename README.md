@@ -53,7 +53,7 @@ axiom check wrong.ax --json
 The first postcondition still holds. The second fails. With one item in
 stock and one requested, the function returns 1 when it must return 0.
 Look for `minimal_counterexample` in the JSON. Checking the original file
-again gives `PROVEN` for all four obligations of `remaining`. The entry point
+again gives `PROVEN` for all generated obligations of `remaining`. The entry point
 has no contract and appears as `UNCHECKED`. Inspect each function before
 treating a successful command as evidence.
 

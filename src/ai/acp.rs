@@ -155,6 +155,27 @@ fn proven_hash<'a>(csg: &'a SemanticGraph, name: &str) -> Option<&'a str> {
     Some(&node.hash)
 }
 
+/// Counts only reported Tier 1 results, including functions without obligations.
+pub fn proof_coverage(rows: &[FnVerification]) -> serde_json::Value {
+    let (mut proven, mut unchecked, mut failed, mut fallback) = (0usize, 0usize, 0usize, 0usize);
+    let (mut checked, mut discharged) = (0usize, 0usize);
+    for row in rows {
+        match row.status {
+            VerifyStatus::Proven => proven += 1,
+            VerifyStatus::Unchecked => unchecked += 1,
+            VerifyStatus::ProofFailed => failed += 1,
+            VerifyStatus::FallbackSim => fallback += 1,
+        }
+        checked += row.obligations_checked;
+        discharged += row.obligations_proven;
+    }
+    serde_json::json!({
+        "functions": rows.len(), "proven": proven, "unchecked": unchecked,
+        "proof_failed": failed, "fallback_sim": fallback,
+        "obligations_checked": checked, "obligations_proven": discharged,
+    })
+}
+
 pub fn render_check_json(report: &FullCheckReport) -> String {
     let diags = report.tier0.diagnostics.iter();
     let diags: Vec<String> = diags.map(|d| diag_to_json(d, &report.origins)).collect();
@@ -203,12 +224,13 @@ pub fn render_check_json(report: &FullCheckReport) -> String {
     };
 
     format!(
-        "{{\n  \"module\": {},\n  \"status\": {},\n  \"symbols\": {},\n  \"tier0_diagnostics\": {},\n  \"typed_holes\": {},\n  \"tier1_verifications\": {}\n}}",
+        "{{\n  \"module\": {},\n  \"status\": {},\n  \"symbols\": {},\n  \"tier0_diagnostics\": {},\n  \"typed_holes\": {},\n  \"proof_coverage\": {},\n  \"tier1_verifications\": {}\n}}",
         json::esc(&report.module_name),
         json::esc(status),
         json::raw_array(&symbols),
         json::raw_array(&diags),
         json::raw_array(&holes),
+        proof_coverage(&report.tier1),
         json::raw_array(&verifs)
     )
 }

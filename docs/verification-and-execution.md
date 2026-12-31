@@ -39,7 +39,9 @@ Proofs cover the generated obligations under the function's assumptions. For exa
 
 A contract runs like other code, so it can fault, and Tier 1 proves that it does not. A caller proves that the callee's `requires` can be evaluated, and a function proves the same for its `ensures` and its loop invariants. For example, `ensures |r| { r <= a + b }` needs a `requires` that keeps `a + b` in range. Write `a +% b` if the sum modulo 2^64 is what you mean. A guard such as `b != 0 && a / b > 1` counts. A `decreases` measure never runs and uses unbounded integers.
 
-To inspect proof coverage, run `axiom check main.ax --json` and read each entry in `tier1_verifications`. A module with status `OK` can contain `UNCHECKED` functions with zero obligations. The incremental JSON summary counts only `PROVEN` functions under `proven` and counts both blocking statuses under `failed`. Shipping also requires resolved verification obligations.
+Both ordinary and incremental JSON checks return `proof_coverage`. Its `functions` count is the sum of `proven`, `unchecked`, `fallback_sim` and `proof_failed`. The separate `obligations_checked` and `obligations_proven` totals include partial results. These counts cover reported Tier 1 rows only. Zero rows give no evidence, and proving all generated obligations says nothing about missing specifications.
+
+To inspect individual results, run `axiom check main.ax --json` and read each entry in `tier1_verifications`. A module with status `OK` can contain `UNCHECKED` functions with zero obligations. The incremental JSON summary counts only `PROVEN` functions under `proven` and counts both blocking statuses under `failed`. Shipping also requires resolved verification obligations.
 
 `run --db` requires the interpreter and reports database initialization and write errors before printing a successful result.
 
