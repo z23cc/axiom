@@ -29,17 +29,20 @@ impl Checker<'_> {
         };
         match unlabelled(self.resolve_alias(&key)) {
             // The engines make a map of integers for `Map.new()` / `Map.with_capacity()`.
-            TypeExpr::Str if receiver == "Map" => self.error_with_fix(
-                "UNSUPPORTED_MAP_KEY",
-                &f.name,
-                span,
-                format!("`Map.{method}()` makes a map with integer keys, not a {name}"),
-                vec![format!("write `{name}.{method}()`")],
-                Some(crate::parser::QuickFix {
+            TypeExpr::Str if receiver == "Map" => {
+                let name = crate::fmt::type_source(&TypeExpr::Named(name.into()));
+                self.error_with_fix(
+                    "UNSUPPORTED_MAP_KEY",
+                    &f.name,
                     span,
-                    replacement: name.replacen(',', ", ", 1),
-                }),
-            ),
+                    format!("`Map.{method}()` makes a map with integer keys, not a {name}"),
+                    vec![format!("write `{name}.{method}()`")],
+                    Some(crate::parser::QuickFix {
+                        span,
+                        replacement: name.replacen(',', ", ", 1),
+                    }),
+                );
+            }
             TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool | TypeExpr::Str | TypeExpr::Key(_) => {}
             // The copies of a generic function are checked with the types it gets.
             TypeExpr::Named(n) if self.active_type_params.contains(&n) => {}
