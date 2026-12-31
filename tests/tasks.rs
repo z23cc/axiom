@@ -1275,6 +1275,25 @@ fn a_branch_waits_for_a_message_of_another_branch() {
     runs(&talk(join), &ENGINES[..1], "52");
 }
 
+#[test]
+fn a_spawn_in_parallel_can_wait_for_a_message_after_the_block() {
+    // Only join_all waits for the spawned task. Check the reply before recv can wait for it.
+    runs(
+        &talk(
+            "let mut signal = 0;
+             parallel {
+                 spawn { pass(c, d); }
+                 signal = 41;
+             }
+             c.send(signal);
+             Task.join_all();
+             if d.len() == 1 { d.recv() } else { 0 }",
+        ),
+        ALL,
+        "42",
+    );
+}
+
 fn talk(body: &str) -> String {
     format!(
         "module m
