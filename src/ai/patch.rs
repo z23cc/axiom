@@ -1,5 +1,5 @@
 use crate::acp::{self, FullCheckReport};
-use crate::ai::evidence;
+use crate::ai::evidence::{self, EditScope};
 use crate::ai::program::{Loaded, Program};
 use crate::ast::*;
 use crate::check::{check_module, TypedHoleInfo};
@@ -67,7 +67,7 @@ pub fn apply_patch(program: &Program, src: &str, op: &PatchOp) -> Result<PatchOu
     let Validation {
         axioms_preserved,
         rejection,
-    } = validate(&orig, &patched, &report, fill);
+    } = validate(&orig, &patched, &report, fill, EditScope::Entry);
     let committed = rejection.is_none();
     let verification = patched.verification(&report, &fn_name).cloned();
     let summary = if let Some(reason) = rejection {
@@ -106,7 +106,7 @@ pub(super) fn validate_graph(
     fill: bool,
 ) -> Result<usize, String> {
     let (report, hits, _, _) = acp::analyze_module_incremental(cache, after.whole());
-    validate(before, after, &report, fill)
+    validate(before, after, &report, fill, EditScope::Graph)
         .rejection
         .map_or(Ok(hits), Err)
 }
@@ -116,8 +116,14 @@ struct Validation {
     rejection: Option<String>,
 }
 
-fn validate(before: &Loaded, after: &Loaded, report: &FullCheckReport, fill: bool) -> Validation {
-    let changed = evidence::changed_promise(before, after);
+fn validate(
+    before: &Loaded,
+    after: &Loaded,
+    report: &FullCheckReport,
+    fill: bool,
+    scope: EditScope,
+) -> Validation {
+    let changed = evidence::changed_promise(before, after, scope);
     let axioms_preserved = changed.is_none();
     let rejection = if report.tier0.has_errors() {
         Some(format!(

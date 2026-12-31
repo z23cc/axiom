@@ -377,12 +377,23 @@ fn function_or_method(used: String) -> (bool, String) {
     }
 }
 
+pub(super) enum EditScope {
+    Entry,
+    Graph,
+}
+
 /// Find a changed promise across the joined graph. Body edits keep item order, and
 /// single-file patches may also append items to the entry, which is merged last.
 /// Signatures, refinements and contracts lock all helpers they call transitively.
 /// A function with a hole meant nothing yet.
-pub(crate) fn changed_promise(before: &Loaded, after: &Loaded) -> Option<String> {
-    let (old, new) = (&before.whole().items, &after.whole().items);
+pub(super) fn changed_promise(before: &Loaded, after: &Loaded, scope: EditScope) -> Option<String> {
+    let whole = before.whole().items.as_slice();
+    // Appending an entry definition can rename imported locals during linking.
+    // Only fixed-declaration graph edits can directly modify imported bodies.
+    let (old, new) = match scope {
+        EditScope::Entry => (before.own_items(), after.own_items()),
+        EditScope::Graph => (whole, after.whole().items.as_slice()),
+    };
     let same_types =
         |(a, b): &(&Item, &Item)| !matches!(a, Item::TypeAlias(_)) || fmt::same_meaning(*a, *b);
     let mut items = old.iter().zip(new);
@@ -406,12 +417,12 @@ pub(crate) fn changed_promise(before: &Loaded, after: &Loaded) -> Option<String>
         names.collect()
     };
     let mut promised = Vec::new();
-    for item in old {
+    for item in whole {
         if let Item::TypeAlias(alias) = item {
             promised.extend(used_by_expr(&alias.predicate, &BTreeSet::new()));
         }
     }
-    for (_, f) in functions(old) {
+    for (_, f) in functions(whole) {
         let mut variables = params(f);
         for clause in &f.requires {
             promised.extend(used_by_expr(clause, &variables));
@@ -429,7 +440,8 @@ pub(crate) fn changed_promise(before: &Loaded, after: &Loaded) -> Option<String>
         if !seen.insert(next.clone()) {
             continue;
         }
-        for (_, f) in functions(old).filter(|(method, f)| (*method, &f.name) == (next.0, &next.1)) {
+        for (_, f) in functions(whole).filter(|(method, f)| (*method, &f.name) == (next.0, &next.1))
+        {
             promised.extend(used_by_block(&f.body, &params(f)));
         }
     }

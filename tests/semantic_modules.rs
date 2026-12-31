@@ -228,3 +228,17 @@ fn sessions_use_only_supplied_files_and_expose_private_and_published_views() {
     assert_eq!(replies[7]["files"], json!(files(9, 2)));
     assert_eq!(replies[7]["version"], 1);
 }
+
+#[test]
+fn adding_an_entry_function_may_rename_an_imported_parameter() {
+    let source = "module app\nimport std_math;\nfn keep() -> u64 { 0 }\n";
+    let patch = PatchOp::AddFn {
+        fn_src: "fn lo() -> u64 { 1 }".into(),
+    };
+    let result = axiom::patch::apply_transactional_patch(source, &patch).unwrap();
+    assert!(
+        result.committed && result.axioms_preserved,
+        "{}",
+        result.summary
+    );
+}
