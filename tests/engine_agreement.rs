@@ -1888,7 +1888,13 @@ fn swap(p: (u64, u64, u64)) -> u64 { match p { (1, x, y) | (2, y, x) => x * 10 +
 fn guard(p: (u64, u64, u64)) -> u64 { match p { (1, x, y) | (x, 1, y) if x > 1 => x * 10 + y, (_, x, _) => x } }
 fn state(e: E, n: u64) -> u64 { match (e, n) { (E.A(a), 1) | (E.A(a), 2) if a.x > 5 => a.x, (E.A(_), k) | (E.C, k) => k, (E.B(b), k) => b.y + k } }
 fn deep(p: (u64, (u64, u64))) -> u64 { match p { (1, (x, _)) | (2, (_, x)) => x, (_, (1, x) | (x, 1)) => x * 10, _ => 0 } }
-fn hide(p: (u64, u64)) -> u64 { let x = 100; let y = match p { (1, x) | (x, 1) => x, _ => 0 }; x + y }
+fn hide(p: (u64, u64)) -> u64 {
+    let x = 100;
+    let y = match p { (1, v) | (v, 1) => v, _ => 0 };
+    let wrapped: Option<u64> = Some(y);
+    let z = match wrapped { Some(x) => x, None => 0 };
+    x + z
+}
 fn lead(p: (u64, u64)) -> u64 { match p { (0 | 1, x) | (x, 7..9) => x, _ => 9 } }
 fn main() -> u64 {
     if place((1, 5, 6)) * 100 + place((3, 1, 7)) * 10 + place((8, 2, 1)) != 578 { return 1; }

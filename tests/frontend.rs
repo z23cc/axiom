@@ -140,6 +140,7 @@ fn pattern_shadow_is_reported_once_in_decreases_unused_generics_and_or_patterns(
         generic,
         &with_option,
         "fn f<T>(x: Option<T>, n: u64) -> u64 { match x { n => 1 } }",
+        "fn hide(p: (u64, u64)) -> u64 { let x = 100; let y = match p { (1, x) | (x, 1) => x, _ => 0 }; x + y }",
         "fn f(x: u64, n: u64) -> u64 { match (x, 1) { (n, 0) | (n, 1) => n, _ => 0 } }",
     ] {
         let report = check(&format!("module m\n{item}"), 2);
