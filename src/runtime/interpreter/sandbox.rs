@@ -32,6 +32,7 @@ impl VirtualWorld {
         let Some(op) = crate::verify::builtins::lookup(owner, method, true) else {
             return Ok(());
         };
+        let owner = op.owner;
         if op.effect.is_empty() && owner != "Tensor" {
             return Ok(());
         }

@@ -62,14 +62,6 @@ impl<'a> Interpreter<'a> {
         if self.probe.is_some() {
             return Err(live::unsupported("method calls"));
         }
-        if self.world.sandbox.is_some()
-            && matches!(
-                method,
-                "map_gpu" | "map_reduce_sum_gpu" | "gpu_apply" | "gpu_apply2"
-            )
-        {
-            return Err(RuntimeFault::RuntimeError("sandbox denied GPU".into()));
-        }
         if let Some(value) = self.eval_stage(receiver, method, args, env)? {
             return Ok(value);
         }
@@ -105,6 +97,11 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                     return Ok(Value::Unit);
+                }
+                "map_gpu" | "map_reduce_sum_gpu" | "gpu_apply" | "gpu_apply2"
+                    if self.world.sandbox.is_some() =>
+                {
+                    return Err(RuntimeFault::RuntimeError("sandbox denied GPU".into()));
                 }
                 "map_gpu" => {
                     let mul = self.eval_expr(&args[1].expr, env)?.as_i128().unwrap_or(1) as u64;
