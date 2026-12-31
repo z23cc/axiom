@@ -301,3 +301,19 @@ fn ordinary_push_preserves_every_element_through_growth() {
         "1025",
     );
 }
+
+#[test]
+fn packed_sort_expands_both_banks_at_odd_lengths() {
+    for mask in 1u32..16 {
+        let varying = (0..4)
+            .filter(|b| mask & (1 << b) != 0)
+            .fold(0u64, |bits, b| bits | (255 << (8 * b)));
+        for n in [2049, 4095] {
+            check_sort(
+                (0..n)
+                    .map(|i: u64| 0xffff_ffff_0000_0000 | ((i * 0x9e37_79b9) & varying))
+                    .collect(),
+            );
+        }
+    }
+}

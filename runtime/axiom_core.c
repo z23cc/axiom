@@ -1627,42 +1627,51 @@ static void ax_radix_offsets(uint32_t* pos) {
     }
 }
 
-// When all high halves match, only the low halves need scratch space.
-// Alternate stable passes between packed scratch and the original slots.
-static int ax_radix_low32(uint64_t* a, size_t n, uint32_t diff) {
-    uint32_t* tmp = malloc(n * sizeof(*tmp));
-    if (!tmp) return 0;
-    uint64_t high = a[0] & UINT64_C(0xffffffff00000000);
+// Equal high words leave room for two packed banks in the original allocation.
+// Use byte copies so the backing uint64_t array needs no type punning.
+static void ax_radix_low32(uint64_t* a, size_t n, uint32_t diff) {
+    const uint64_t high = a[0] & UINT64_C(0xffffffff00000000);
+    unsigned char* front = (unsigned char*)a;
+    unsigned char* src = front;
+    unsigned char* dst = front + n * sizeof(uint32_t);
     uint32_t counts[4][256] = {{0}};
     for (size_t i = 0; i < n; ++i) {
         uint32_t x = (uint32_t)a[i];
+        memcpy(src + i * sizeof(x), &x, sizeof(x));
         for (unsigned b = 0; b < 4; ++b)
             ++counts[b][(uint8_t)(x >> (8 * b))];
     }
-    int packed = 0;
     for (unsigned b = 0; b < 4; ++b) {
         unsigned shift = 8 * b;
         if (!(uint8_t)(diff >> shift)) continue;
         uint32_t* pos = counts[b];
         ax_radix_offsets(pos);
-        if (packed) {
-            for (size_t i = 0; i < n; ++i) {
-                uint32_t x = tmp[i];
-                a[pos[(uint8_t)(x >> shift)]++] = high | x;
-            }
-        } else {
-            for (size_t i = 0; i < n; ++i) {
-                uint32_t x = (uint32_t)a[i];
-                tmp[pos[(uint8_t)(x >> shift)]++] = x;
-            }
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t x;
+            memcpy(&x, src + i * sizeof(x), sizeof(x));
+            size_t j = pos[(uint8_t)(x >> shift)]++;
+            memcpy(dst + j * sizeof(x), &x, sizeof(x));
         }
-        packed = !packed;
+        unsigned char* swap = src;
+        src = dst;
+        dst = swap;
     }
-    if (packed) {
-        for (size_t i = 0; i < n; ++i) a[i] = high | tmp[i];
+    // Expand away from unread keys. Odd pass counts finish in the rear bank.
+    size_t i = src == front ? n : 0;
+    for (size_t pairs = n / 2; pairs; --pairs) {
+        if (src == front) i -= 2;
+        uint32_t pair[2];
+        memcpy(pair, src + i * sizeof(uint32_t), sizeof(pair));
+        a[i] = high | pair[0];
+        a[i + 1] = high | pair[1];
+        if (src != front) i += 2;
     }
-    free(tmp);
-    return 1;
+    if (n & 1) {
+        uint32_t x;
+        size_t last = src == front ? 0 : n - 1;
+        memcpy(&x, src + last * sizeof(x), sizeof(x));
+        a[last] = high | x;
+    }
 }
 
 // Keep the in-place fallback on OOM.
@@ -1670,7 +1679,10 @@ static int ax_radix_u64(uint64_t* a, size_t n) {
     uint64_t diff = 0;
     for (size_t i = 1; i < n; ++i) diff |= a[i] ^ a[0];
     if (!diff) return 1;
-    if (diff <= UINT32_MAX) return ax_radix_low32(a, n, (uint32_t)diff);
+    if (diff <= UINT32_MAX) {
+        ax_radix_low32(a, n, (uint32_t)diff);
+        return 1;
+    }
     uint64_t* tmp = malloc(n * sizeof(*tmp));
     if (!tmp) return 0;
 
