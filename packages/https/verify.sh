@@ -33,7 +33,7 @@ entry = "$name.ax"
 https = { path = "$PWD" }
 EOF
     if [[ $name == test_request ]]; then
-        cp ../reactor/src/reactor.ax "$tmp/$name/"
+        printf 'reactor = { path = "%s/../reactor" }\n' "$PWD" >> "$tmp/$name/axiom.toml"
     fi
     "$ax" build "$tmp/$name" "$@" -o "$tmp/$output"
 }

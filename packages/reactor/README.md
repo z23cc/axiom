@@ -3,7 +3,7 @@
 Build the text echo example from the repository root with the Axiom CLI on PATH.
 
 ```sh
-axiom build examples/reactor --target native --no-native -o /tmp/axiom-echo
+axiom build examples/reactor --target native -o /tmp/axiom-echo
 /tmp/axiom-echo
 ```
 
@@ -14,8 +14,7 @@ total lifetime in milliseconds. For example, `/tmp/axiom-echo 5000` stops
 after five seconds even when clients continuously send data. TCP can split a
 line over many reads.
 
-For TCP alone, use `--no-native` to skip the optional TLS adapter, or put
-`src/reactor.ax` beside the importing module and use `import reactor;`.
+For TCP alone, depend on `reactor` and use `import reactor;`.
 Callers need `uses { Ffi, Net }`. The package uses the native runtime linked
 by the LLVM build. The C declarations are in `runtime/axiom_core.h`.
 
@@ -87,9 +86,17 @@ wait observes scope cancellation too.
 
 ## HTTPS on loopback
 
-Use the [example manifest](../../examples/reactor/axiom.toml) as a template
-and build the consumer with `axiom build <project> -o <binary>`. This enables
-the [native recipe](native.json). It requires pkg-config, OpenSSL 3.0+,
+Add both dependencies to the [example manifest](../../examples/reactor/axiom.toml)
+and import both modules in your program.
+
+```toml
+[dependencies]
+reactor = { path = "../../packages/reactor" }
+reactor_tls = { path = "../../packages/reactor_tls" }
+```
+
+Build with `axiom build <project> -o <binary>`. This enables
+the [native recipe](../reactor_tls/native.json). It requires pkg-config, OpenSSL 3.0+,
 libnghttp2 1.52+ and llhttp 9+ (pkg-config name `libllhttp`). On macOS,
 `brew install pkgconf openssl@3 libnghttp2 llhttp` provides these libraries.
 See [the tested consumer](tests/server.ax.in) for a complete request loop.

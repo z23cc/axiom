@@ -14,7 +14,8 @@ the built-in standard library can still build without these dependencies.
 | [postgres](postgres/README.md) | Pooled parameterized queries, multi-row results, prepared statements and explicit transactions | libpq |
 | [sqlite](sqlite/README.md) | Pooled queries, multi-row results, prepared statements and explicit transactions | sqlite3 |
 | [redis](redis/README.md) | TLS, typed RESP2 replies, reusable commands and MULTI/EXEC/DISCARD | hiredis with TLS and matching OpenSSL |
-| [reactor](reactor/README.md) | TCP waits, cancellation, TLS and HTTP serving | OpenSSL ≥3.0, libnghttp2 ≥1.52, llhttp ≥9 |
+| [reactor](reactor/README.md) | TCP waits, cancellation and deadlines | Built-in runtime |
+| [reactor_tls](reactor/README.md#https-on-loopback) | TLS and HTTP serving | OpenSSL ≥3.0, libnghttp2 ≥1.52, llhttp ≥9 |
 | [textobs](textobs/README.md) | UTF-8 scalar iteration, grapheme counts, regex, structured stderr logs, counters and gauges | Cargo, regex, unicode-segmentation and serde_json |
 
 ## Build a consumer

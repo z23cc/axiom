@@ -39,7 +39,7 @@ fn bundled(package: &ResolvedPackage) -> bool {
                 | "osio"
                 | "postgres"
                 | "proc"
-                | "reactor"
+                | "reactor_tls"
                 | "redis"
                 | "sqlite"
                 | "temporal"

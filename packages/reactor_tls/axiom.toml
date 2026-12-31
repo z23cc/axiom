@@ -1,0 +1,10 @@
+[package]
+name = "reactor_tls"
+version = "0.1.0"
+entry = "src/reactor_tls.ax"
+
+[dependencies]
+reactor = { path = "../reactor" }
+
+[capabilities]
+allow = ["Ffi", "Net"]

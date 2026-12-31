@@ -47,8 +47,8 @@ Do not manually release its handle.
 
 ## Nonblocking HTTPS GET
 
-For a cancellable request, also copy `../reactor/src/reactor.ax` beside the
-caller and allow `Net`. Use `HttpsRequest.open`, `.tls13` or `.h2` with the
+For a cancellable request, add the `reactor` path dependency to the
+consumer manifest and allow `Net`. Use `HttpsRequest.open`, `.tls13` or `.h2` with the
 same TLS and HTTP checks as the synchronous GET constructors.
 
 ```ax

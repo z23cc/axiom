@@ -7,6 +7,8 @@ export AXIOM=${AXIOM:-axiom}
 
 "$AXIOM" pkg .
 "$AXIOM" check .
+"$AXIOM" pkg ../reactor_tls
+"$AXIOM" check ../reactor_tls
 
 # Keep the reactor separate from the consumer's Io and Console capabilities.
 mkdir "$tmp/src"
@@ -19,6 +21,7 @@ entry = "src/main.ax"
 
 [dependencies]
 reactor = { path = "$PWD" }
+reactor_tls = { path = "$PWD/../reactor_tls" }
 
 [capabilities]
 allow = ["Ffi", "Net", "Io", "Console"]

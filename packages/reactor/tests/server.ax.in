@@ -1,5 +1,6 @@
 module server
 import reactor;
+import reactor_tls;
 
 fn main() -> u64 uses { Ffi, Net, Io, Console } {
     let server = TlsServer.listen(0, Io.arg(1), Io.arg(2));
