@@ -1,13 +1,39 @@
 use crate::ast::*;
 use crate::frontend::manifest::Manifest;
-use crate::frontend::namespaces::{merge_namespaced_modules_with_aliases, Names};
+use crate::frontend::namespaces::{merge_files, Names};
 use crate::lexer::{tokenize, TokenKind};
 use crate::parser::parse_module;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-type Files = BTreeMap<String, (PathBuf, String, Module)>;
+use std::sync::Arc;
+
+pub(crate) type SourceFile = (PathBuf, String, Module);
+type Files = BTreeMap<String, SourceFile>;
+
+#[derive(Debug)]
+pub(crate) struct SharedWorkspace {
+    pub files: BTreeMap<String, Arc<SourceFile>>,
+    pub aliases: BTreeMap<(String, String), String>,
+    pub merged: Module,
+}
+
+impl SharedWorkspace {
+    fn into_owned(self, root: &Path) -> LoadedWorkspace {
+        LoadedWorkspace {
+            root_dir: root.to_path_buf(),
+            entry_module: self.merged.name.clone(),
+            files: self
+                .files
+                .into_iter()
+                .map(|(name, file)| (name, Arc::unwrap_or_clone(file)))
+                .collect(),
+            aliases: self.aliases,
+            merged: self.merged,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct LoadedWorkspace {
@@ -125,20 +151,15 @@ impl Sources {
     pub(crate) fn load_virtual(
         entry: &str,
         files: &BTreeMap<String, String>,
-        previous: Option<&LoadedWorkspace>,
     ) -> Result<LoadedWorkspace, String> {
-        Self::reload_virtual(
-            entry,
-            files,
-            previous.into_iter().flat_map(|ws| ws.files.values()),
-        )
+        Ok(Self::reload_virtual(entry, files, std::iter::empty())?.into_owned(Path::new("")))
     }
 
     pub(crate) fn reload_virtual<'a>(
         entry: &str,
         files: &BTreeMap<String, String>,
-        previous: impl Iterator<Item = &'a (PathBuf, String, Module)>,
-    ) -> Result<LoadedWorkspace, String> {
+        previous: impl Iterator<Item = &'a Arc<SourceFile>>,
+    ) -> Result<SharedWorkspace, String> {
         validate_virtual_path(entry)?;
         if !files.contains_key(entry) {
             return Err(format!("virtual entry '{entry}' is missing"));
@@ -154,9 +175,10 @@ impl Sources {
         let mut loader = Loader::new(&sources, true);
         // Only the unlinked syntax belongs to a single file. Resolve imports
         // and rebuild the joined module even when the importer is unchanged.
-        for (path, text, module) in previous {
-            if sources.open.get(path) == Some(text) {
-                loader.parsed.insert(path, module);
+        for file in previous {
+            let (path, text, _) = file.as_ref();
+            if sources.open.get(path) == Some(text) || path.starts_with("<stdlib>") {
+                loader.parsed.insert(path, file);
             }
         }
         let name = loader.file(Path::new(entry))?;
@@ -168,7 +190,7 @@ impl Sources {
                 ));
             }
         }
-        Ok(loader.finish(Path::new(""), name))
+        Ok(loader.link(name))
     }
 
     /// Load either a single `.ax` file (recursively resolving `import foo::bar [as alias];`
@@ -312,12 +334,12 @@ pub fn load_workspace(path: &Path) -> Result<LoadedWorkspace, String> {
 
 struct Loader<'a> {
     sources: &'a Sources,
-    parsed: BTreeMap<&'a Path, &'a Module>,
+    parsed: BTreeMap<&'a Path, &'a Arc<SourceFile>>,
     /// The program was named by its entry file. That file can be a new version of a standard module.
     one_file: bool,
     /// The declared name of each file, before its imports are followed, for import cycles.
     visited: BTreeMap<PathBuf, String>,
-    files: Files,
+    files: BTreeMap<String, Arc<SourceFile>>,
     aliases: BTreeMap<(String, String), String>,
 }
 
@@ -334,10 +356,12 @@ impl<'a> Loader<'a> {
     }
 
     fn finish(self, root: &Path, entry: String) -> LoadedWorkspace {
-        let merged = merge_namespaced_modules_with_aliases(&entry, &self.files, &self.aliases);
-        LoadedWorkspace {
-            root_dir: root.to_path_buf(),
-            entry_module: entry,
+        self.link(entry).into_owned(root)
+    }
+
+    fn link(self, entry: String) -> SharedWorkspace {
+        let merged = merge_files(&entry, &self.files, &self.aliases);
+        SharedWorkspace {
             files: self.files,
             aliases: self.aliases,
             merged,
@@ -345,11 +369,11 @@ impl<'a> Loader<'a> {
     }
 
     /// One name, one file.
-    fn own(&mut self, name: &str, file: (PathBuf, String, Module)) -> Result<(), String> {
+    fn own(&mut self, name: &str, file: Arc<SourceFile>) -> Result<(), String> {
         match self.files.get(name) {
-            Some((other, ..)) if *other != file.0 => Err(format!(
+            Some(other) if other.0 != file.0 => Err(format!(
                 "module '{name}' has two files: '{}' and '{}'",
-                other.display(),
+                other.0.display(),
                 file.0.display()
             )),
             _ => {
@@ -370,14 +394,14 @@ impl<'a> Loader<'a> {
             file: Some(canon.clone()),
             span,
         };
-        let src = self
-            .sources
-            .read(fpath)
-            .map_err(|e| at(e, Span::default()))?;
-        let mut m = if let Some(&module) = self.parsed.get(canon.as_path()) {
-            module.clone()
+        let file = if let Some(file) = self.parsed.get(canon.as_path()) {
+            Arc::clone(file)
         } else {
-            parse_module(&src).map_err(|e| {
+            let src = self
+                .sources
+                .read(fpath)
+                .map_err(|e| at(e, Span::default()))?;
+            let mut m = parse_module(&src).map_err(|e| {
                 let place = if fpath == Path::new(SOURCE) {
                     String::new()
                 } else {
@@ -390,19 +414,22 @@ impl<'a> Loader<'a> {
                     file: Some(canon.clone()),
                     span: e.span,
                 }
-            })?
+            })?;
+            // Checking the standard library file directly must use the same intrinsic
+            // boundary as an import. The declared name alone grants no privileges.
+            let embedded = crate::stdlib::module_source(&m.name);
+            if m.name == "std_bytes" && embedded == Some(src.as_str()) {
+                crate::stdlib::stamp_stdlib_origin(&mut m, "std_bytes", false);
+            }
+            Arc::new((canon.clone(), src, m))
         };
-        // Checking the standard library file directly must use the same intrinsic
-        // boundary as an import. The declared name alone grants no privileges.
+        let (_, src, m) = file.as_ref();
         let embedded = crate::stdlib::module_source(&m.name);
-        if m.name == "std_bytes" && embedded == Some(src.as_str()) {
-            crate::stdlib::stamp_stdlib_origin(&mut m, "std_bytes", false);
-        }
         let name = m.name.clone();
         let alone = self.one_file && self.visited.is_empty();
-        if embedded
-            .is_some_and(|text| self.sources.mode == SourceMode::Virtual || (!alone && text != src))
-        {
+        if embedded.is_some_and(|text| {
+            self.sources.mode == SourceMode::Virtual || (!alone && text != src.as_str())
+        }) {
             return Err(at(
                 format!(
                     "'{}' declares module '{name}', which is a module of the standard library",
@@ -422,11 +449,10 @@ impl<'a> Loader<'a> {
             self.import(&canon, &name, import, package.as_ref())
                 .map_err(|e| match e.file {
                     Some(_) => e,
-                    None => at(e.message, import_span(&src, nth)),
+                    None => at(e.message, import_span(src, nth)),
                 })?;
         }
-        self.own(&name, (canon.clone(), src, m))
-            .map_err(|e| at(e, Span::default()))?;
+        self.own(&name, file).map_err(|e| at(e, Span::default()))?;
         Ok(name)
     }
 
@@ -483,11 +509,20 @@ impl<'a> Loader<'a> {
         let target = if let Some(found) = found {
             self.file(&found)?
         } else if let Some(text) = crate::stdlib::module_source(path) {
-            let mut m = parse_module(text)
-                .map_err(|e| format!("invalid standard library module {path}: {}", e.message))?;
-            crate::stdlib::stamp_stdlib_origin(&mut m, path, path != "std_ffi");
             let file = PathBuf::from(format!("<stdlib>/{path}.ax"));
-            self.own(path, (file, text.into(), m))?;
+            // Virtual paths cannot enter this reserved directory. Reuse only
+            // the stamped tree for this exact embedded source.
+            let source = match self.parsed.get(file.as_path()) {
+                Some(old) if old.1 == text => Arc::clone(old),
+                _ => {
+                    let mut m = parse_module(text).map_err(|e| {
+                        format!("invalid standard library module {path}: {}", e.message)
+                    })?;
+                    crate::stdlib::stamp_stdlib_origin(&mut m, path, path != "std_ffi");
+                    Arc::new((file, text.into(), m))
+                }
+            };
+            self.own(path, source)?;
             path.to_owned()
         } else if sources.mode == SourceMode::Virtual {
             return Err(format!(
@@ -782,16 +817,17 @@ mod virtual_reload {
                 "module old_cost\npub fn fee() -> u64 { 1 }".to_string(),
             ),
         ]);
-        let original = Sources::load_virtual("app.ax", &files, None).unwrap();
+        let original = Sources::reload_virtual("app.ax", &files, std::iter::empty()).unwrap();
         files.insert(
             "cost.ax".into(),
             "module new_cost\npub fn fee() -> u64 { 2 }".into(),
         );
         let reload = |files: &BTreeMap<String, String>| {
-            Sources::load_virtual("app.ax", files, Some(&original))
+            Sources::reload_virtual("app.ax", files, original.files.values())
         };
         let next = reload(&files).unwrap();
-        let cold = Sources::load_virtual("app.ax", &files, None).unwrap();
+        let cold = Sources::load_virtual("app.ax", &files).unwrap();
+        assert!(Arc::ptr_eq(&original.files["app"], &next.files["app"]));
         assert_ne!(original.aliases, next.aliases);
         assert_eq!(next.aliases, cold.aliases);
         assert_eq!(next.merged, cold.merged);

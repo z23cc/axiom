@@ -1280,7 +1280,7 @@ pub fn count(n: u64) -> u64 {
             ("app.ax".into(), entry.to_owned()),
             ("rows.ax".into(), rows.to_owned()),
         ]);
-        Sources::load_virtual("app.ax", &files, None).unwrap()
+        Sources::load_virtual("app.ax", &files).unwrap()
     };
     let ws = load(source);
     let after = load(&annotated).merged;

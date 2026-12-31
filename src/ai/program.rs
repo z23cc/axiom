@@ -4,7 +4,9 @@ use crate::ast::*;
 use crate::check::Diagnostic;
 use crate::frontend::fn_key::visit_strings;
 use crate::frontend::namespaces::item_name;
-use crate::frontend::workspace::{parse_import_spec, LoadedWorkspace, Origins, Sources, SOURCE};
+use crate::frontend::workspace::{
+    parse_import_spec, LoadedWorkspace, Origins, SourceFile, Sources, SOURCE,
+};
 use crate::smt::{FnVerification, VerifyStatus};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -54,7 +56,7 @@ impl Program {
         entry: &str,
         files: &BTreeMap<String, String>,
     ) -> Result<Loaded, String> {
-        let ws = Sources::load_virtual(entry, files, None)?;
+        let ws = Sources::load_virtual(entry, files)?;
         let origins = ws.origins_in(ws.root_dir.clone());
         Ok(Loaded::new(ws, origins))
     }
@@ -75,18 +77,22 @@ impl Program {
 
 impl Loaded {
     fn new(ws: LoadedWorkspace, origins: Origins) -> Self {
-        let names = Self::linked_names(&ws);
+        let names = Self::linked_names(&ws.files, &ws.merged);
         Loaded { origins, names, ws }
     }
 
-    fn linked_names(ws: &LoadedWorkspace) -> BTreeMap<String, (String, String)> {
-        let entry = &ws.entry_module;
-        let others = ws.files.iter().filter(|(name, _)| *name != entry);
-        let files = others.chain(ws.files.get_key_value(entry));
-        let items = files.flat_map(|(module, (_, _, m))| m.items.iter().map(move |i| (module, i)));
+    fn linked_names<F: std::borrow::Borrow<SourceFile>>(
+        files: &BTreeMap<String, F>,
+        merged: &Module,
+    ) -> BTreeMap<String, (String, String)> {
+        let entry = &merged.name;
+        let others = files.iter().filter(|(name, _)| *name != entry);
+        let files = others.chain(files.get_key_value(entry));
+        let items =
+            files.flat_map(|(module, file)| file.borrow().2.items.iter().map(move |i| (module, i)));
         let mut names = BTreeMap::new();
         // The merge keeps the items of a file together and puts the entry last.
-        for ((module, item), joined) in items.zip(&ws.merged.items) {
+        for ((module, item), joined) in items.zip(&merged.items) {
             let (Some(name), Some(joined)) = (item_name(item), item_name(joined)) else {
                 continue;
             };
@@ -235,8 +241,6 @@ impl LinkedProgram for Loaded {
     }
 }
 
-type SourceFile = (PathBuf, String, Module);
-
 /// Share only unlinked files. Each candidate owns a fresh name map and linked tree.
 pub(crate) struct SessionProgram {
     files: BTreeMap<String, Arc<SourceFile>>,
@@ -251,23 +255,11 @@ impl SessionProgram {
         files: &BTreeMap<String, String>,
         previous: Option<&Self>,
     ) -> Result<Self, String> {
-        let prior = previous
-            .into_iter()
-            .flat_map(|p| p.files.values().map(Arc::as_ref));
+        let prior = previous.into_iter().flat_map(|p| p.files.values());
         let ws = Sources::reload_virtual(entry, files, prior)?;
-        let names = Loaded::linked_names(&ws);
-        let files = ws
-            .files
-            .into_iter()
-            .map(|(name, file)| {
-                let unchanged = previous
-                    .and_then(|p| p.files.get(&name))
-                    .filter(|old| old.0 == file.0 && old.1 == file.1);
-                (name, unchanged.cloned().unwrap_or_else(|| Arc::new(file)))
-            })
-            .collect();
+        let names = Loaded::linked_names(&ws.files, &ws.merged);
         Ok(Self {
-            files,
+            files: ws.files,
             names,
             aliases: ws.aliases,
             merged: ws.merged,
@@ -335,7 +327,7 @@ mod session_files {
         let mut files = BTreeMap::from([
             (
                 "app.ax".into(),
-                "module app\nimport cost;\nfn f() -> u64 { cost::fee() }".into(),
+                "module app\nimport std_bytes;\nimport cost;\nfn f() -> u64 { cost::fee() }".into(),
             ),
             (
                 "cost.ax".into(),
@@ -349,6 +341,10 @@ mod session_files {
         );
         let next = SessionProgram::load("app.ax", &files, Some(&base)).unwrap();
         assert!(Arc::ptr_eq(&base.files["app"], &next.files["app"]));
+        assert!(Arc::ptr_eq(
+            &base.files["std_bytes"],
+            &next.files["std_bytes"]
+        ));
         assert!(!Arc::ptr_eq(&base.files["cost"], &next.files["cost"]));
         assert_ne!(base.whole(), next.whole());
         let cold = Program::load_virtual("app.ax", &files).unwrap();
