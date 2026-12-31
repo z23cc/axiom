@@ -173,6 +173,11 @@ enum Request<'a> {
     Begin {
         session: &'a str,
     },
+    RestoreBody {
+        session: &'a str,
+        name: &'a str,
+        checkpoint: Value,
+    },
     Patch(#[serde(borrow)] Edit<'a>),
     AddFn {
         session: &'a str,
@@ -485,6 +490,19 @@ impl Sessions {
                 };
                 let tx = slot.insert(workspace.begin());
                 return Ok(json!({"ok": true, "base_revision": tx.base_revision()}));
+            }
+            (
+                _,
+                RestoreBody {
+                    session,
+                    name,
+                    checkpoint,
+                },
+            ) => {
+                let tx = self.active.get_mut(session).ok_or_else(unknown_session)?;
+                tx.restore_body(name, checkpoint)
+                    .map_err(|e| error("rejected", e))?;
+                return Ok(json!({"ok": true, "cache_hits": tx.cache_hits()}));
             }
             (_, Patch(Edit { session, action })) => {
                 let edit = match action {

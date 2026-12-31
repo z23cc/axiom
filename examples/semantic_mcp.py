@@ -25,6 +25,7 @@ TEXT = {"type": "string", "pattern": r"\s*\S[\s\S]*"}
 REVISION = {"type": "integer", "minimum": 0, "maximum": 2**64 - 1}
 SESSION = fields(session=TEXT)
 NAMED = fields(session=TEXT, name=TEXT)
+CHECKPOINT = {"type": "object"}
 PATCH = fields(
     optional=("hole_id",),
     session=TEXT,
@@ -62,6 +63,11 @@ TOOLS = {
     "read": ("Read the draft source, files and base revision.", SESSION),
     "symbol": ("Read a draft function and pin it as a read dependency.", NAMED),
     "symbols": ("List functions in the private draft.", SESSION),
+    "restore_body": (
+        "Stage one function body from a trusted checkpoint older than the draft base. "
+        "The function identity and signature must match.",
+        fields(session=TEXT, name=TEXT, checkpoint=CHECKPOINT),
+    ),
     "patch": ("Replace a function body including braces or fill a hole with an expression.", PATCH),
     "observe": ("Pin a function as a read dependency of the draft.", NAMED),
     "observe_transitive": ("Pin a function and its transitive dependencies.", NAMED),
@@ -99,6 +105,9 @@ def validate(value, schema, path="arguments"):
     if kind == "object":
         if not isinstance(value, dict):
             raise ValueError(f"{path} must be an object")
+        if schema is CHECKPOINT:
+            # The sessions server validates the checkpoint format and its history.
+            return
         for key in schema["required"]:
             if key not in value:
                 raise ValueError(f"missing {path}.{key}")

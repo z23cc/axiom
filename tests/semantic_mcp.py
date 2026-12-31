@@ -87,6 +87,11 @@ class SemanticMcp(unittest.TestCase):
             ("read", SESSION),
             ("symbols", SESSION),
             ("symbol", FUNCTION),
+            (
+                "restore_body",
+                dict(FUNCTION, checkpoint={"revision": 0, "files": {"fees.ax": BODY["code"]}}),
+            ),
+            ("restore_body", dict(FUNCTION, checkpoint={})),
             ("observe", FUNCTION),
             ("observe_transitive", FUNCTION),
             ("patch", PATCH),
@@ -124,6 +129,14 @@ class SemanticMcp(unittest.TestCase):
         for i, (name, args) in enumerate(operations, 1):
             requests.append(call(i, name, args))
             reply = {"ok": True, "index": i, "source": BODY["code"]}
+            if name == "restore_body":
+                if args["checkpoint"]:
+                    reply = {"ok": True, "cache_hits": 1}
+                else:
+                    reply = {
+                        "ok": False,
+                        "error": {"code": "rejected", "message": "invalid checkpoint"},
+                    }
             if name == "history":
                 reply = {
                     "ok": True,
@@ -150,6 +163,9 @@ class SemanticMcp(unittest.TestCase):
             self.assertEqual(schema["type"], "object")
             self.assertFalse(schema["additionalProperties"])
         self.assertEqual(schemas["symbol"]["required"], ["session", "name"])
+        restore = schemas["restore_body"]
+        self.assertEqual(restore["required"], ["session", "name", "checkpoint"])
+        self.assertEqual(restore["properties"]["checkpoint"], {"type": "object"})
         self.assertEqual(schemas["receipt"]["required"], ["commit_id"])
         self.assertEqual(schemas["history"]["required"], [])
         self.assertEqual(
@@ -186,6 +202,11 @@ class SemanticMcp(unittest.TestCase):
             ("read", {}),
             ("symbols", FUNCTION),
             ("symbol", SESSION),
+            ("restore_body", FUNCTION),
+            ("restore_body", dict(SESSION, checkpoint={})),
+            ("restore_body", dict(FUNCTION, checkpoint=[])),
+            ("restore_body", dict(FUNCTION, checkpoint=None)),
+            ("restore_body", dict(FUNCTION, checkpoint={}, op="restore")),
             ("begin", {"session": "  "}),
             ("abort", {"session": 1}),
             ("patch", dict(PATCH, kind="other")),

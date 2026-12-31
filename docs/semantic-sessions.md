@@ -227,6 +227,7 @@ session ends.
 | --- | --- | --- |
 | `open` | `source` containing a module without imports, or both `entry` and `files` | `revision` (initially 0) |
 | `checkpoint` | None | `checkpoint` object for the published revision |
+| `restore_body` | `session`, `name`, `checkpoint` | Stage one historical body and return `cache_hits` |
 | `restore` | `checkpoint` object, before opening a workspace | Restored `revision` and content `digest` |
 | `begin` | `session` | `base_revision` of this session's snapshot |
 | `patch` | `session`, `kind`, and the fields for that edit (see declaration and body examples) | `cache_hits` for this draft check |
@@ -353,6 +354,41 @@ The query leaves observations, draft, caches and publication state untouched.
 It uses the session's own base even if another writer has committed. Use
 `rebase` to refresh that base, `observe` to pin assumptions, and `preview`
 with commit guards to review the candidate for publication.
+
+## Recover one function without rolling back its callers
+
+Save the `checkpoint` field from a trusted checkpoint response outside
+the service. The history feed contains metadata only. Use the socket
+helpers above on a fresh server to undo a change to `f` and keep `g`.
+
+```python
+with connect() as client:
+    call(client, "open", source="module demo\nfn f() -> u64 { 1 }\nfn g() -> u64 { 0 }\n")
+    saved = call(client, "checkpoint")["checkpoint"]
+    call(client, "begin", session="edit")
+    for name in ("f", "g"):
+        call(client, "patch", session="edit", kind="replace_body", fn_name=name, code="{ 2 }")
+    call(client, "commit", session="edit")
+    call(client, "begin", session="repair")
+    call(client, "restore_body", session="repair", name="f", checkpoint=saved)
+    candidate = call(client, "preview", session="repair")
+    call(client, "commit", session="repair", expected_head=candidate["head_revision"],
+         expected_digest=candidate["digest"])
+    head = call(client, "head")
+    assert head["revision"] == 2 and "f() -> u64 { 1 }" in head["source"]
+    assert "g() -> u64 { 2 }" in head["source"]
+```
+
+Use an earlier revision from the same workspace lineage. The service
+revalidates the checkpoint and checks identity and declaration compatibility.
+IDs and checksums cannot establish provenance. Supply only trusted
+checkpoints, which include all source files and may be large.
+
+The recovered body goes through ordinary patch verification in the current
+draft. Other edits remain in place. A rejection preserves the draft.
+Publication creates a new revision and can conflict with another writer.
+Run tests on the combined candidate before committing when behavior depends
+on contracts the compiler cannot check.
 
 ## Follow individual publications
 

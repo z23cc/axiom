@@ -67,6 +67,10 @@ impl Mcp {
                         );
                     }
                     "receipt" => assert_eq!(schema["required"], json!(["commit_id"])),
+                    "restore_body" => {
+                        assert_eq!(schema["required"], json!(["session", "name", "checkpoint"]));
+                        assert_eq!(schema["properties"]["checkpoint"]["type"], "object");
+                    }
                     "symbols" => assert_eq!(schema["required"], json!(["session"])),
                     "symbol" => assert_eq!(schema["required"], json!(["session", "name"])),
                     _ => {}
@@ -93,6 +97,7 @@ impl Mcp {
             "rebase",
             "receipt",
             "restore",
+            "restore_body",
             "symbol",
             "symbols",
         ];
@@ -205,6 +210,24 @@ fn draft(mcp: &mut Mcp) {
             "session":"a","kind":"replace_body","fn_name":"amount","code":"{ 12 }"
         }),
     );
+}
+
+#[test]
+fn restore_body_stages_an_older_body_without_replacing_the_head() {
+    let mut mcp = Mcp::start(&[]);
+    draft(&mut mcp);
+    let saved = mcp.ok("checkpoint", json!({}));
+    let args = json!({"session":"a","name":"amount","checkpoint":saved["checkpoint"]});
+    let same_base = mcp.call("restore_body", args.clone());
+    assert_eq!(decode(&same_base, false)["error"]["code"], "rejected");
+    mcp.ok("commit", json!({"session":"a"}));
+    mcp.ok("begin", json!({"session":"a"}));
+    let head = mcp.ok("head", json!({}));
+    assert_ne!(head["source"], SOURCE);
+    let restored = mcp.ok("restore_body", args);
+    assert!(restored["cache_hits"].is_u64());
+    assert_eq!(mcp.ok("read", json!({"session":"a"}))["source"], SOURCE);
+    assert_eq!(mcp.ok("head", json!({})), head);
 }
 
 #[test]

@@ -101,6 +101,12 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
         observation.clone(),
         &["session", "name"],
     );
+    add(
+        "restore_body",
+        "Stage one function body from a trusted checkpoint older than the draft base. The function identity and signature must match.",
+        json!({"session":string,"name":string,"checkpoint":{"type":"object"}}),
+        &["session", "name", "checkpoint"],
+    );
     let declarations = ["add_fn", "remove_fn", "add_test", "remove_test"];
     let mut kinds = vec!["replace_body", "fill_hole"];
     kinds.extend(declarations);

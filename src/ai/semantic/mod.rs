@@ -9,6 +9,7 @@ mod impact;
 mod items;
 pub mod protocol;
 mod reads;
+mod recovery;
 #[cfg(unix)]
 pub(crate) mod runner;
 mod snapshot;
