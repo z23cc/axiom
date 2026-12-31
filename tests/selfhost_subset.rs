@@ -430,6 +430,7 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (2, text("module t\nfn main() -> u64 { let s = \"abc; 1 }\n"), "t:2:28: a string must end"),
         // Types.
         (3, p("", "let x: i64 = 9223372036854775808; 1"), "t:4:16: integer literal is out of range for i64"),
+        (3, p("fn f() -> u64 requires { true } { let _x: i64 = 1; 1 }", "1"), "t:2:4: contracts for functions using i64"),
         (2, p("fn f(x: u8) -> u64 { 1 }", "1"), "t:2:9: type `u8` is not in"),
         (2, p("table T { a: f64 }", "1"), "t:2:14: type `f64` is not in"),
         // Expressions and statements.
@@ -441,13 +442,13 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (2, p("", "let x = if true { 1 } else { 2 }; x"), "t:4:11: expected an expression, found `if`"),
         (2, p("", "let (a, b) = (1, 2); 1"), "t:4:7: expected a name"),
         (2, p("", "let f = |x| { x }; 1"), "t:4:11: expected an expression"),
-        (2, p("", "1 = 2; 1"), "t:4:5: only a variable or a table column"),
+        (2, p("", "1 = 2; 1"), "t:4:5: only a variable, struct field or table column"),
         (3, p("", "if true { 1 } else { 2 }"), "t:4:13: a block with a value"),
         // Items.
-        (2, p("struct P { x: u64 }", "1"), "t:2:1: `struct` is not in"),
+        (2, p("struct P { x: i64 }", "1"), "t:2:15: only u64 and bool struct fields"),
         (2, p("enum E { A }", "1"), "t:2:1: `enum` is not in"),
         (2, p("test \"a\" { assert(true); }", "1"), "t:2:1: `test` is not in"),
-        (2, p("const X: u64 = 3;", "1"), "t:2:1: expected `fn`, `table`, `trait` or `impl`"),
+        (2, p("const X: u64 = 3;", "1"), "t:2:1: expected `fn`, `table`, `struct`, `trait` or `impl`"),
         (2, p("@memo", "1"), "t:2:1: `@` is not in"),
         (2, p("fn f<T>(x: T) -> u64 { 1 }", "1"), "t:2:5: expected `(`"),
         (2, p("fn f(x: u64) -> u64 decreases { x } { x }", "1"), "t:2:21: `decreases` is not in"),

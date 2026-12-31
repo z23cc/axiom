@@ -85,7 +85,8 @@ fn is_builtin_name(tok: u64) -> bool
         }
         i += 1;
     }
-    tok_is(tok, "Console") || type_code(tok) != 0
+    let ty = type_code(tok);
+    tok_is(tok, "Console") || (ty != 0 && !is_struct_type(ty))
 }
 
 // A name with two meanings could mean another thing here than in Stage-0.
@@ -94,6 +95,9 @@ fn check_new_name(tok: u64)
 {
     if is_builtin_name(tok) {
         refuse_name(tok, "", " is a builtin name");
+    }
+    if is_struct_type(type_code(tok)) {
+        refuse_name(tok, "", " is also the name of a struct");
     }
     let table1 = table_lookup(tok);
     if table1 != 0 && Tables[table1 - 1].name_tok != tok {
@@ -382,7 +386,7 @@ fn check_table_method(nid: u64, tbl: u64) -> u64
     if tok_is(meth, "insert") {
         check_args(meth, args, count, Tables[tbl].col_head, Tables[tbl].col_count);
         AstNodes[nid].e = 2;
-        return 100 + tbl;
+        return 100 + 2 * tbl;
     }
     if tok_is(meth, "fill_seq") {
         return check_bulk_method(nid, tbl, 3, 2);
@@ -469,7 +473,7 @@ fn check_column(nid: u64, col_tok: u64) -> u64
     let tbl =table1 - 1;
     check_effect_name(tok, tok);
     let key = check_expr(AstNodes[nid].b);
-    if key != 100 + tbl {
+    if key != 100 + 2 * tbl {
         check_type(AstNodes[AstNodes[nid].b].tok, key, 2);
     }
     let mut p = Tables[tbl].col_head;
@@ -485,6 +489,60 @@ fn check_column(nid: u64, col_tok: u64) -> u64
     }
     refuse_name(col_tok, "the table has no column ", "");
     0
+}
+
+// Params stores each declaration contiguously, in layout order.
+fn struct_field(def: u64, name: u64) -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, Params, Io, Out, Console }
+{
+    let mut at: u64 = 0;
+    while at < AstNodes[def].b {
+        if same_tok(name, Params[AstNodes[def].a + at].name_tok) {
+            return at;
+        }
+        at += 1;
+    }
+    refuse_name(name, "the struct has no field ", "");
+    0
+}
+
+fn check_struct_literal(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[nid].tok;
+    let ty = type_code(tok);
+    if !is_struct_type(ty) {
+        refuse_name(tok, "undefined struct ", "");
+    }
+    let def = struct_def(ty);
+    let head = AstNodes[def].a;
+    let mut seen = Map.new();
+    let mut cur = AstNodes[nid].b;
+    while cur != 0 {
+        let init = ListItems[cur].node_id;
+        let name = AstNodes[init].tok;
+        let at = struct_field(def, name);
+        if seen.has(at) {
+            refuse_name(name, "duplicate struct field ", "");
+        }
+        seen.set(at, 1);
+        AstNodes[init].f = at;
+        check_expr_type(AstNodes[init].a, Params[head + at].ty);
+        cur = ListItems[cur].next;
+    }
+    let mut at: u64 = 0;
+    while at < AstNodes[def].b {
+        if !seen.has(at) {
+            Out.reset();
+            Out.str("missing struct field `");
+            let name = Params[head + at].name_tok;
+            Out.slice(State[0].text, Tokens[name].start, Tokens[name].len);
+            Out.str("`");
+            refuse(tok, Out.snapshot());
+        }
+        at += 1;
+    }
+    ty
 }
 
 fn check_operator(nid: u64) -> u64
@@ -622,7 +680,10 @@ fn expr_type(nid: u64) -> u64
         }
         return ty;
     }
-    if k != 2 && k != 22 {
+    if k == 41 {
+        return check_struct_literal(nid);
+    }
+    if k != 2 && k != 22 && k != 43 {
         refuse_kind(tok, k, " has no type");
     }
     let sy1 = sym_lookup(tok);
@@ -631,6 +692,16 @@ fn expr_type(nid: u64) -> u64
     }
     let sy = sy1 - 1;
     AstNodes[nid].e = SymTab[sy].slot;
+    if k == 43 {
+        let ty = SymTab[sy].ty;
+        if !is_struct_type(ty) {
+            refuse_name(tok, "", " is not a struct");
+        }
+        let def = struct_def(ty);
+        let at = struct_field(def, AstNodes[nid].a);
+        AstNodes[nid].f = at;
+        return Params[AstNodes[def].a + at].ty;
+    }
     if k == 22 {
         check_type(tok, SymTab[sy].ty, 5);
         check_expr_type(AstNodes[nid].b, 2);
@@ -720,10 +791,15 @@ fn check_let(nid: u64)
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     let value = AstNodes[nid].c;
-    let mut ty = AstNodes[nid].b;
-    if ty == 0 {
+    let annotation = AstNodes[nid].b;
+    let mut ty: u64 = 0;
+    if annotation == 0 {
         ty = check_expr(value);
     } else {
+        ty = type_code(annotation);
+        if ty == 0 {
+            refuse_name(annotation, "type ", " is not in the self-hosted subset");
+        }
         check_expr_type(value, ty);
     }
     let tok = AstNodes[nid].tok;
@@ -733,6 +809,7 @@ fn check_let(nid: u64)
     if (ty == 5 || ty == 6) && AstNodes[value].kind == 2 {
         refuse_name(tok, "", " is a copy of a container, which is not in the self-hosted subset");
     }
+    AstNodes[nid].ty = ty;
     AstNodes[nid].e = declare(tok, AstNodes[nid].a, ty);
 }
 
@@ -755,8 +832,8 @@ fn check_assignment(nid: u64)
     if ty == 4 && SymTab[sy].arenas < State[0].arenas {
         refuse_name(tok, "", " would keep a str from an `arena`, which is not in the self-hosted subset");
     }
-    check_expr_type(AstNodes[nid].a, ty);
-    check_expr_type(AstNodes[nid].c, ty);
+    let target_ty = check_expr(AstNodes[nid].a);
+    check_expr_type(AstNodes[nid].c, target_ty);
     AstNodes[nid].e = SymTab[sy].slot;
 }
 
@@ -930,7 +1007,7 @@ fn has_i64(fi: u64) -> bool
     }
     let mut n = Fns[fi].first_node;
     while n < Fns[fi].last_node {
-        if AstNodes[n].ty == 7 || (AstNodes[n].kind == 10 && AstNodes[n].b == 7) {
+        if AstNodes[n].ty == 7 {
             return true;
         }
         n += 1;
@@ -945,6 +1022,7 @@ fn check_fn(fi: u64)
     State[0].fn_id = fi;
     State[0].slot = 0;
     State[0].sym_start = SymTab.len();
+    Fns[fi].first_sym = State[0].sym_start;
     check_new_name(name);
     let same1 = method_lookup(Fns[fi].self_ty, name);
     if same1 != fi + 1 {
@@ -1048,6 +1126,16 @@ fn check_all()
 {
     SymTab.clear();
     let mut i: u64 = 0;
+    while i < Types.len() {
+        if is_struct_type(Types[i].ty) {
+            let tok = AstNodes[struct_def(Types[i].ty)].tok;
+            if is_builtin_name(tok) || trait_lookup(tok) != 0 {
+                refuse_name(tok, "", " is also a builtin or trait name");
+            }
+        }
+        i += 1;
+    }
+    i = 0;
     while i < Tables.len() {
         let name = Tables[i].name_tok;
         check_new_name(name);

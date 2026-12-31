@@ -7,7 +7,8 @@ import boot_checker;
 // ============================================================================
 // SECTION 8: LLVM IR CODE GENERATOR
 //
-// Every value is an i64: a bool is 0 or 1, and a str, Vec or Map is its address.
+// Scalars use i64: a bool is 0 or 1, and a str, Vec or Map is its address.
+// A local struct is an LLVM array of i64, copied by value.
 // ============================================================================
 
 fn emit_tok(tok: u64)
@@ -386,20 +387,36 @@ fn emit_print(nid: u64)
     Out.str("  call i32 (ptr, ...) @printf(ptr @.s1_nl)\n");
 }
 
-fn emit_load_slot(slot: u64) -> u64
-    uses { State, Out }
+fn emit_slot_type(ty: u64)
+    uses { AstNodes, Out }
+{
+    if is_struct_type(ty) {
+        Out.str("[");
+        Out.u64(AstNodes[struct_def(ty)].b);
+        Out.str(" x i64]");
+    } else {
+        Out.str("i64");
+    }
+}
+
+fn emit_load_slot(slot: u64, ty: u64) -> u64
+    uses { State, AstNodes, Out }
 {
     let t = new_tmp();
-    Out.str("load i64, ptr %slot_");
+    Out.str("load ");
+    emit_slot_type(ty);
+    Out.str(", ptr %slot_");
     Out.u64(slot);
     Out.str("\n");
     t
 }
 
-fn emit_store_slot(slot: u64, value: u64)
-    uses { Out }
+fn emit_store_slot(slot: u64, ty: u64, value: u64)
+    uses { AstNodes, Out }
 {
-    Out.str("  store i64 ");
+    Out.str("  store ");
+    emit_slot_type(ty);
+    Out.str(" ");
     emit_tmp(value);
     Out.str(", ptr %slot_");
     Out.u64(slot);
@@ -467,12 +484,12 @@ fn emit_method_call(nid: u64) -> u64
         return emit_runtime_call(target, 0, args);
     }
     if class == 2 {
-        let self_ptr = emit_ptr(emit_load_slot(AstNodes[nid].f));
+        let self_ptr = emit_ptr(emit_load_slot(AstNodes[nid].f, 2));
         return emit_runtime_call(target, self_ptr, args);
     }
     if class == 4 {
         let recv = CallTmps.len();
-        let _r = CallTmps.insert(emit_load_slot(AstNodes[nid].f), args);
+        let _r = CallTmps.insert(emit_load_slot(AstNodes[nid].f, 2), args);
         let t = new_tmp();
         Out.str("call i64 ");
         emit_fn_name(target);
@@ -678,6 +695,47 @@ fn emit_cell(tbl: u64, at: u64, key: u64) -> u64
     t
 }
 
+fn emit_field_ptr(nid: u64) -> u64
+    uses { State, AstNodes, Out }
+{
+    let t = new_tmp();
+    Out.str("getelementptr inbounds i64, ptr %slot_");
+    Out.u64(AstNodes[nid].e);
+    Out.str(", i64 ");
+    Out.u64(AstNodes[nid].f);
+    Out.str("\n");
+    t
+}
+
+// Build the complete value before storing it: a later initializer may read the old slot.
+fn emit_struct_literal(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let mut cur = AstNodes[nid].b;
+    let mut aggregate: u64 = 0;
+    while cur != 0 {
+        let init = ListItems[cur].node_id;
+        let value = emit_expr(AstNodes[init].a);
+        let t = new_tmp();
+        Out.str("insertvalue ");
+        emit_slot_type(AstNodes[nid].ty);
+        if aggregate == 0 {
+            Out.str(" undef");
+        } else {
+            Out.str(" ");
+            emit_tmp(aggregate);
+        }
+        Out.str(", i64 ");
+        emit_tmp(value);
+        Out.str(", ");
+        Out.u64(AstNodes[init].f);
+        Out.str("\n");
+        aggregate = t;
+        cur = ListItems[cur].next;
+    }
+    aggregate
+}
+
 fn emit_expr(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
@@ -690,7 +748,13 @@ fn emit_expr(nid: u64) -> u64
         return t;
     }
     if k == 2 {
-        return emit_load_slot(AstNodes[nid].e);
+        return emit_load_slot(AstNodes[nid].e, AstNodes[nid].ty);
+    }
+    if k == 41 {
+        return emit_struct_literal(nid);
+    }
+    if k == 43 {
+        return emit_cast("load i64, ptr ", emit_field_ptr(nid), "\n");
     }
     if k == 32 {
         return emit_cast("sub i64 0, ", emit_expr(AstNodes[nid].a), "\n");
@@ -760,7 +824,7 @@ fn emit_expr(nid: u64) -> u64
     }
     if k == 22 {
         let index = emit_expr(AstNodes[nid].b);
-        let vec = emit_ptr(emit_load_slot(AstNodes[nid].e));
+        let vec = emit_ptr(emit_load_slot(AstNodes[nid].e, 5));
         return emit_binary("call i64 @axiom_vec_get(ptr ", vec, index);
     }
     refuse_node(nid);
@@ -821,7 +885,18 @@ fn emit_block(blk: u64) -> bool
         let nid = ListItems[cur].node_id;
         let k = AstNodes[nid].kind;
         if k == 10 || k == 11 {
-            emit_store_slot(AstNodes[nid].e, emit_expr(AstNodes[nid].c));
+            let rhs = AstNodes[nid].c;
+            let value = emit_expr(rhs);
+            if k == 11 && AstNodes[AstNodes[nid].a].kind == 43 {
+                let ptr = emit_field_ptr(AstNodes[nid].a);
+                Out.str("  store i64 ");
+                emit_tmp(value);
+                Out.str(", ptr ");
+                emit_tmp(ptr);
+                Out.str("\n");
+            } else {
+                emit_store_slot(AstNodes[nid].e, AstNodes[rhs].ty, value);
+            }
         } else if k == 12 {
             emit_ret(AstNodes[nid].a);
             return true;
@@ -876,7 +951,7 @@ fn emit_block(blk: u64) -> bool
 }
 
 fn emit_llvm_fn(fi: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
 {
     let params = Fns[fi].param_count;
     Out.str("define i64 ");
@@ -897,7 +972,9 @@ fn emit_llvm_fn(fi: u64)
     while i < Fns[fi].slots {
         Out.str("  %slot_");
         Out.u64(i);
-        Out.str(" = alloca i64\n");
+        Out.str(" = alloca ");
+        emit_slot_type(SymTab[Fns[fi].first_sym + i].ty);
+        Out.str("\n");
         i += 1;
     }
     i = 0;
@@ -1054,7 +1131,7 @@ fn emit_llvm_prelude()
 }
 
 fn emit_llvm_module() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
 {
     let main_fi = find_main();
     Out.reset();
