@@ -361,12 +361,43 @@ impl Lower<'_> {
             })
     }
 
+    fn closure(
+        &mut self,
+        params: &[String],
+        body: &mut Expr,
+        types: &[Option<TypeExpr>],
+    ) -> Result<(), ParseError> {
+        let saved = self.vars.clone();
+        for (i, name) in params.iter().enumerate() {
+            self.vars
+                .insert(name.clone(), types.get(i).cloned().flatten());
+        }
+        self.expr(body, None)?;
+        self.vars = saved;
+        Ok(())
+    }
+
     fn expr_expected(
         &mut self,
         e: &mut Expr,
         expected: Option<ExpectedArray>,
     ) -> Result<(), ParseError> {
         let span = e.span();
+        // Resolve callback parameters in the caller's scope before entering any closure.
+        let callbacks = match &*e {
+            Expr::Call { args, .. } | Expr::MethodCall { args, .. }
+                if args.iter().any(|a| matches!(a.expr, Expr::Closure { .. })) =>
+            {
+                self.types.callbacks(e, &|v| self.vars.get(v).cloned())
+            }
+            _ => Vec::new(),
+        };
+        let callback_params = |i: usize| {
+            callbacks
+                .get(i)
+                .and_then(Option::as_deref)
+                .unwrap_or_default()
+        };
         match e {
             Expr::Call { callee, args, .. } if callee == "$repeat" => {
                 let Expr::IntLit(count, _) = args[1].expr else {
@@ -418,6 +449,10 @@ impl Lower<'_> {
             }
             Expr::Call { callee, args, .. } => {
                 for (i, a) in args.iter_mut().enumerate() {
+                    if let Expr::Closure { params, body, .. } = &mut a.expr {
+                        self.closure(params, body, callback_params(i))?;
+                        continue;
+                    }
                     let ty = self
                         .types
                         .param_ty(callee, i, &|v| self.vars.get(v).cloned());
@@ -508,18 +543,17 @@ impl Lower<'_> {
             } => {
                 let owner = self.vars.get(receiver).cloned().flatten();
                 for (i, arg) in args.iter_mut().enumerate() {
+                    if let Expr::Closure { params, body, .. } = &mut arg.expr {
+                        self.closure(params, body, callback_params(i))?;
+                        continue;
+                    }
                     let ty = owner
                         .as_ref()
                         .and_then(|t| self.types.method_param(t, method, i));
                     self.expr(&mut arg.expr, ty.as_ref())?;
                 }
             }
-            Expr::Closure { params, body, .. } => {
-                let saved = self.vars.clone();
-                self.vars.extend(params.iter().map(|v| (v.clone(), None)));
-                self.expr(body, None)?;
-                self.vars = saved;
-            }
+            Expr::Closure { params, body, .. } => self.closure(params, body, &[])?,
             Expr::Handle { body, arms, .. } => {
                 self.expr_expected(body, expected.clone())?;
                 for arm in arms {

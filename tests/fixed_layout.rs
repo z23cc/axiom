@@ -97,6 +97,23 @@ fn generic_fixed_array_infers_match_argument() {
 }
 
 #[test]
+fn generic_fixed_array_branches_infer_the_callback_parameter_type() {
+    for argument in [
+        "if b { [x, x] } else { [v; 2] }",
+        "match b { true => [x, x], false => [v; 2] }",
+    ] {
+        let items = format!(
+            r#"{PICK}
+fn invoke<T>(x: T, f: fn(T) -> T) -> T {{ f(x) }}
+fn wrap<T>(v: T, b: bool) -> T {{
+    invoke(v, |x| pick({argument}, 1))
+}}"#
+        );
+        assert_array_result(&items, "wrap(5, true)", &[], 5);
+    }
+}
+
+#[test]
 fn generic_fixed_array_literal_infers_the_loop_variable_type() {
     let wrap = r#"fn wrap<T>(a: Vec<T>, d: T) -> T {
     for x in a { return pick([x, x], 1); }
