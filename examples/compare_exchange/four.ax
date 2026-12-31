@@ -1,0 +1,45 @@
+pure module four
+
+// key is arbitrary and only appears in the postcondition.
+
+fn sort(take v: Vec, key: u64) -> Vec requires { v.len() == 4 }
+    ensures |r| {
+        r.len() == 4,
+        r.get(0) <= r.get(1), r.get(1) <= r.get(2), r.get(2) <= r.get(3),
+        (if r.get(0) == key { 1 } else { 0 }) +
+        (if r.get(1) == key { 1 } else { 0 }) +
+        (if r.get(2) == key { 1 } else { 0 }) +
+        (if r.get(3) == key { 1 } else { 0 }) ==
+        (if old(v.get(0)) == key { 1 } else { 0 }) +
+        (if old(v.get(1)) == key { 1 } else { 0 }) +
+        (if old(v.get(2)) == key { 1 } else { 0 }) +
+        (if old(v.get(3)) == key { 1 } else { 0 })
+    }
+{
+    if v.get(0) > v.get(1) {
+        let t = v.get(0);
+        v.set(0, v.get(1));
+        v.set(1, t);
+    }
+    if v.get(2) > v.get(3) {
+        let t = v.get(2);
+        v.set(2, v.get(3));
+        v.set(3, t);
+    }
+    if v.get(0) > v.get(2) {
+        let t = v.get(0);
+        v.set(0, v.get(2));
+        v.set(2, t);
+    }
+    if v.get(1) > v.get(3) {
+        let t = v.get(1);
+        v.set(1, v.get(3));
+        v.set(3, t);
+    }
+    if v.get(1) > v.get(2) {
+        let t = v.get(1);
+        v.set(1, v.get(2));
+        v.set(2, t);
+    }
+    v
+}

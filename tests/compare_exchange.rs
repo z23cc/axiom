@@ -23,3 +23,29 @@ fn comparison_must_order_preserve_and_leave_other_positions_untouched() {
         check(&bad, "PROOF_FAILED");
     }
 }
+
+#[test]
+fn four_wire_sort_preserves_the_count_of_every_key() {
+    let source = include_str!("../examples/compare_exchange/four.ax");
+    let check = |program: &str, exit| {
+        let (json, _) = support::cli(program, &["check", "--json", "--no-cache"], exit);
+        let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let expected = if exit == 0 { "PROVEN" } else { "PROOF_FAILED" };
+        assert_eq!(
+            report["tier1_verifications"][0]["status"], expected,
+            "{report}"
+        );
+    };
+    check(source, 0);
+    // Omitting the last comparator preserves counts but can leave an inversion.
+    let (before, _) = source.rsplit_once("    if v.get(1) > v.get(2)").unwrap();
+    check(&format!("{before}    v\n}}\n"), 2);
+    // Cloning the smaller neighbor keeps the output ordered but loses a value.
+    check(
+        &source.replace(
+            "v.set(2, t);\n    }\n    v",
+            "v.set(2, v.get(1));\n    }\n    v",
+        ),
+        2,
+    );
+}
