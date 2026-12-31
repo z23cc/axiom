@@ -208,3 +208,79 @@ fn the_eighth_relation_is_tried_but_the_ninth_is_out_of_budget() {
         VerifyStatus::Proven
     );
 }
+
+#[test]
+fn remove_only_refuted_relations_and_keep_both_inductive_facts() {
+    // At n=4 all three equations hold on exit. The first fails at entry
+    // and the second fails after one step. Neither useful fact suffices alone.
+    let source = "module paired
+fn total(n: u64) -> u64
+    requires { n == 4 }
+    ensures |r| { r == n + 4, r == n * n / 2, r == n * 2 }
+{
+    let mut a: u64 = 0;
+    let mut b: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n invariant { i <= n } {
+        a += 2;
+        b += 3;
+        i += 1;
+    }
+    a
+}";
+    for fact in ["a == i * 2", "b == i * 3"] {
+        let alone = source.replace("i <= n", &format!("i <= n, {fact}"));
+        assert_ne!(
+            analyze_source(&alone).unwrap().tier1[0].status,
+            VerifyStatus::Proven
+        );
+    }
+    let result = infer_specs_source(source).unwrap();
+    assert_eq!((result.proven_before, result.proven_after), (0, 1));
+    let facts: Vec<_> = result.inferred.iter().map(|c| c.clause.as_str()).collect();
+    assert_eq!(facts, ["a == (i * 2)", "b == (i * 3)"]);
+    assert_eq!(
+        result.annotated_source,
+        source.replace(
+            "i <= n } {",
+            "i <= n }\n        invariant { a == (i * 2), b == (i * 3) }\n    {"
+        )
+    );
+    let again = infer_specs_source(&result.annotated_source).unwrap();
+    assert_eq!(again.annotated_source, result.annotated_source);
+    assert!(again.inferred.is_empty());
+
+    let wrong = source.replace("r == n + 4", "r == n + 5");
+    let rejected = infer_specs_source(&wrong).unwrap();
+    assert_eq!(rejected.annotated_source, wrong);
+    assert_eq!(rejected.proven_after, 0);
+}
+
+#[test]
+fn intermittent_update_is_not_an_unconditional_stride() {
+    let source = "module records
+fn total(start: u64, n: u64) -> u64
+    requires { n <= (U64.MAX - start) / 10 }
+    ensures |r| { r <= start + n * 10 }
+{
+    let mut a: u64 = start;
+    let mut b: u64 = 0;
+    let mut capped: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n invariant { i <= n } {
+        if capped < 10 { capped += 1; }
+        a += 8;
+        b += 2;
+        i += 1;
+    }
+    a + b
+}";
+    let result = infer_specs_source(source).unwrap();
+    assert_eq!((result.proven_before, result.proven_after), (0, 1));
+    assert_eq!(result.inferred.len(), 2);
+    assert!(!result.annotated_source.contains("capped =="));
+    assert_eq!(
+        analyze_source(&result.annotated_source).unwrap().tier1[0].status,
+        VerifyStatus::Proven
+    );
+}

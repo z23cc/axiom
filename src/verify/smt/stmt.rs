@@ -620,9 +620,10 @@ impl<'a> SmtBuilder<'a> {
         };
         for (i, inv) in invariants.iter().enumerate() {
             let holds = self.in_mode(checked, |this| this.eval_scalar(inv, &mut cur, initial))?;
+            let (label, fault) = InvariantFailure::Entry(i).diagnostic(&fmt::format_expr(inv));
             self.prove(
-                format!("loop invariant base[{i}]: {}", fmt::format_expr(inv)),
-                "loop_invariant_entry_violated".into(),
+                label,
+                fault.into(),
                 holds,
                 vec!["ensure loop invariant holds before entering the loop".into()],
                 &cur,
@@ -672,9 +673,10 @@ impl<'a> SmtBuilder<'a> {
             for (i, inv) in invariants.iter().enumerate() {
                 let holds =
                     self.in_mode(checked, |this| this.eval_scalar(inv, &mut sp, initial))?;
+                let (label, fault) = InvariantFailure::Step(i).diagnostic(&fmt::format_expr(inv));
                 self.prove(
-                    format!("loop invariant step[{i}]: {}", fmt::format_expr(inv)),
-                    "loop_invariant_not_preserved".into(),
+                    label,
+                    fault.into(),
                     holds,
                     vec![
                         "strengthen or correct loop invariant so one iteration preserves it".into(),

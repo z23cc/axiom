@@ -14,6 +14,8 @@
 //! Check candidate clauses with Tier 1. Discard scalar postconditions that
 //! can be proved for an independent result under the same input constraints.
 
+mod affine;
+
 use crate::ai::evidence;
 use crate::ai::program::Program;
 use crate::ast::*;
@@ -820,6 +822,25 @@ fn proves_progress(mut probe: Module, fn_idx: usize, indices: impl Iterator<Item
     !added || fn_status(&probe, &name) == VerifyStatus::Proven
 }
 
+fn refuted_relation(
+    proof: &crate::smt::FnVerification,
+    original: &Block,
+    bounds: &[LoopCandidate],
+    extra: &[LoopCandidate],
+) -> Option<usize> {
+    use crate::smt::{invariant_failure, InvariantFailure};
+    let slot = match invariant_failure(proof)? {
+        InvariantFailure::Entry(i) | InvariantFailure::Step(i) => i,
+    };
+    let Stmt::While { invariants, .. } = &original.stmts[extra.first()?.0] else {
+        return None;
+    };
+    let index = slot.checked_sub(invariants.len() + bounds.len())?;
+    let expected = fmt::format_expr(&extra.get(index)?.1);
+    let label = &proof.counterexample.as_ref()?.violated_clause;
+    (label.split_once(": ")?.1 == expected).then_some(index)
+}
+
 fn infer_while_invariants(
     blk: &mut Block,
     fn_name: &str,
@@ -838,6 +859,12 @@ fn infer_while_invariants(
     {
         return vec![];
     }
+    let single_loop = blk
+        .stmts
+        .iter()
+        .filter(|s| matches!(s, Stmt::While { .. }))
+        .count()
+        == 1;
     let mut candidates = Vec::new();
     let mut relations = Vec::new();
     for (index, stmt) in blk.stmts.iter().enumerate() {
@@ -876,6 +903,33 @@ fn infer_while_invariants(
                     relations.push((index, expr, text));
                 }
             }
+            if single_loop && relations.len() < MAX_LOOP_RELATIONS {
+                let proposals = affine::candidates(function, index);
+                // The verifier can already summarize some unannotated loops.
+                // Do not replace that proof with unnecessary explicit facts.
+                if invariants.is_empty()
+                    && !proposals.is_empty()
+                    && fn_status(m_base, fn_name) == VerifyStatus::Proven
+                {
+                    continue;
+                }
+                for text in proposals {
+                    if relations.len() == MAX_LOOP_RELATIONS {
+                        break;
+                    }
+                    let Some(expr) = clause(m_base, fn_idx, &text) else {
+                        continue;
+                    };
+                    if !invariants
+                        .iter()
+                        .chain(relations.iter().map(|r| &r.1))
+                        .any(|old| same_meaning(old, &expr))
+                    {
+                        let canonical = fmt::clause_source(&expr);
+                        relations.push((index, expr, canonical));
+                    }
+                }
+            }
         }
     }
     let try_group = |bounds: &[LoopCandidate], extra: &[LoopCandidate]| {
@@ -890,15 +944,23 @@ fn infer_while_invariants(
             };
             invariants.push(expr.clone());
         }
-        if fn_status(&probe, fn_name) != VerifyStatus::Proven || check_module(&probe).has_errors() {
-            return None;
+        if check_module(&probe).has_errors() {
+            return Err(None);
+        }
+        let proof = verify_single_fn(&with_concrete_types(&probe), fn_name).ok_or(None)?;
+        if proof.status != VerifyStatus::Proven {
+            // An entry or step witness refutes one conjunct. Never drop an
+            // original annotation or treat a failed safety check as evidence.
+            return Err(
+                refuted_relation(&proof, &function.body, bounds, extra).filter(|_| single_loop)
+            );
         }
         let Item::Fn(f) = &probe.items[fn_idx] else {
             unreachable!()
         };
         let verified = f.body.clone();
         if !proves_progress(probe, fn_idx, group.clone().map(|c| c.0)) {
-            return None;
+            return Err(None);
         }
         let found = group
             .map(|(_, _, text)| InferredClause {
@@ -908,31 +970,50 @@ fn infer_while_invariants(
                 z3_proven: true,
             })
             .collect();
-        Some((verified, found))
+        Ok((verified, found))
     };
-    // Try coupled facts first. Some postconditions hold only on exit, so a
-    // failed group need not disqualify every relation in it.
-    let mut groups: Vec<(&[LoopCandidate], &[LoopCandidate])> = Vec::new();
+    // Conjunctive Houdini elimination. Removing a refuted relation weakens
+    // the induction hypothesis, so check the entire remaining set again.
+    let mut active = relations;
+    let mut attempts = 0;
+    let mut run = |bounds: &[LoopCandidate], extra: &[LoopCandidate]| {
+        if attempts == MAX_LOOP_GROUPS {
+            return Err(None);
+        }
+        attempts += 1;
+        try_group(bounds, extra).map(|(verified, found)| {
+            *blk = verified;
+            found
+        })
+    };
     if !candidates.is_empty() {
-        groups.push((&candidates, &[]));
+        if let Ok(found) = run(&candidates, &[]) {
+            return found;
+        }
     }
-    if !relations.is_empty() {
-        groups.push((&candidates, &relations));
-        if relations.len() > 1 {
-            for one in relations.chunks(1) {
-                groups.push((&candidates, one));
+    while !active.is_empty() {
+        match run(&candidates, &active) {
+            Ok(found) => return found,
+            Err(Some(index)) => {
+                active.remove(index);
+            }
+            Err(None) => break,
+        }
+    }
+    // Unsupported arithmetic or missing provenance can prevent elimination.
+    // Retain the bounded single-relation fallback in those cases.
+    if active.len() > 1 {
+        for one in active.chunks(1) {
+            if let Ok(found) = run(&candidates, one) {
+                return found;
             }
         }
     }
     if candidates.len() > 1 {
-        for one in candidates.chunks(1).take(MAX_LOOP_GROUPS - groups.len()) {
-            groups.push((one, &[]));
-        }
-    }
-    for (bounds, extra) in groups {
-        if let Some((verified, found)) = try_group(bounds, extra) {
-            *blk = verified;
-            return found;
+        for one in candidates.chunks(1).take(MAX_LOOP_GROUPS) {
+            if let Ok(found) = run(one, &[]) {
+                return found;
+            }
         }
     }
     vec![]

@@ -146,15 +146,34 @@ discards that candidate and proves the original two postconditions with
 the second relation. It never discards a user invariant or postcondition
 to make a candidate pass.
 
-Each pass considers up to eight new relations per function in loop and
-postcondition order. It tries at most ten groups, starting with all missing
-bounds, then the bounds with all relations, then the bounds with each
-individual relation. Remaining trials can try individual bounds. Each group
-requires at most one whole-function proof and one progress proof. The first
-successful group wins. A ninth relation or a combination requiring a
-particular subset can be missed. The tests in
-[`inferred_loop_bounds.rs`](../tests/inferred_loop_bounds.rs) exercise both
-sides of the eight-relation limit.
+### Learn a conjunction from counterexamples
+
+When one top-level loop advances a counter by a constant step, inference
+also proposes affine equalities for mutable integers initialized from
+constants or read-only integer parameters. A counter advancing from zero
+by one while two totals grow by two and three suggests both
+`a == i * 2` and `b == i * 3`. These can establish the safety of both
+updates and the value of `a + b` even when neither equality alone suffices.
+Only integral ratios are proposed. An update under a branch contributes
+a hypothesis, never an assumption about which paths run.
+
+Each pass admits up to eight relations, considering postconditions before
+update patterns. It tries missing bounds first, then the conjunction.
+For a single top-level loop an entry or induction-step counterexample
+can identify a proposed relation by its position and expression. Inference
+removes that proposal and rechecks the entire remaining conjunction.
+A failed arithmetic check, unknown verdict or missing attribution cannot
+justify removing a particular fact. Inference can still try individual
+relations or bounds within the remaining budget. It never deletes user
+clauses. With several top-level loops it does not use loop-local diagnostic
+indices to prune proposals.
+
+This is bounded conjunctive elimination (Houdini). It does not learn
+arbitrary disjunctions or search every subset. At most ten groups are
+tried per function per pass, each with a whole-function proof and at most
+one separate progress proof. A ninth relation can be missed. See the
+[regressions](../tests/inferred_loop_bounds.rs) and the
+[two-accumulator benchmark](../bench/verification/loops.md).
 
 ### Observe an unfinished expression
 

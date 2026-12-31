@@ -84,6 +84,48 @@ pub struct FnVerification {
     pub note: Option<String>,
 }
 
+/// Zero-based within a loop. The diagnostic does not identify which loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InvariantFailure {
+    Entry(usize),
+    Step(usize),
+}
+
+impl InvariantFailure {
+    fn diagnostic(self, expr: &str) -> (String, &'static str) {
+        match self {
+            Self::Entry(i) => (
+                format!("loop invariant base[{i}]: {expr}"),
+                "loop_invariant_entry_violated",
+            ),
+            Self::Step(i) => (
+                format!("loop invariant step[{i}]: {expr}"),
+                "loop_invariant_not_preserved",
+            ),
+        }
+    }
+}
+
+pub(crate) fn invariant_failure(v: &FnVerification) -> Option<InvariantFailure> {
+    if v.status != VerifyStatus::ProofFailed {
+        return None;
+    }
+    let ce = v.counterexample.as_ref()?;
+    let (_, rest) = ce.violated_clause.split_once('[')?;
+    let (index, expr) = rest.split_once("]: ")?;
+    let i = index.parse::<usize>().ok()?;
+    if expr.is_empty() || expr.trim() != expr {
+        return None;
+    }
+    // Round-trip the complete label to reject embedded labels and noncanonical indices.
+    [InvariantFailure::Entry(i), InvariantFailure::Step(i)]
+        .into_iter()
+        .find(|failure| {
+            let (label, fault) = failure.diagnostic(expr);
+            ce.fault == fault && ce.violated_clause == label
+        })
+}
+
 /// `m` with stdlib types linked and every generic struct and enum replaced by its instances.
 /// A proof needs the declared type of each field.
 pub(crate) fn with_concrete_types(m: &Module) -> Cow<'_, Module> {
@@ -698,5 +740,90 @@ fn verify_fn(
             "all {} SMT obligations mathematically proven",
             total
         )),
+    }
+}
+
+#[cfg(test)]
+mod invariant_failure_tests {
+    use super::*;
+
+    fn verify(invariants: &str) -> FnVerification {
+        let source = format!(
+            "module test_loop
+             fn f() -> u64 {{
+                 let mut i: u64 = 0;
+                 while i < 3 invariant {{ {invariants} }} {{ i += 1; }}
+                 i
+             }}"
+        );
+        verify_single_fn(&crate::parser::parse_module(&source).unwrap(), "f").unwrap()
+    }
+
+    #[test]
+    fn identifies_induction_phase_and_zero_based_index() {
+        for (invariants, expected, prefix, fault) in [
+            (
+                "i > 0",
+                InvariantFailure::Entry(0),
+                "loop invariant base[0]: ",
+                "loop_invariant_entry_violated",
+            ),
+            (
+                "i <= 3, i <= 2",
+                InvariantFailure::Step(1),
+                "loop invariant step[1]: ",
+                "loop_invariant_not_preserved",
+            ),
+        ] {
+            let v = verify(invariants);
+            assert_eq!(invariant_failure(&v), Some(expected), "{v:?}");
+            let ce = v.counterexample.unwrap();
+            assert!(ce.violated_clause.starts_with(prefix));
+            assert_eq!(ce.fault, fault);
+        }
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_incomplete_evidence() {
+        let mut v = verify("i <= 2");
+        assert_eq!(invariant_failure(&v), Some(InvariantFailure::Step(0)));
+        for status in [
+            VerifyStatus::Proven,
+            VerifyStatus::Unchecked,
+            VerifyStatus::FallbackSim,
+        ] {
+            v.status = status;
+            assert_eq!(invariant_failure(&v), None);
+        }
+        v.status = VerifyStatus::ProofFailed;
+        let ce = v.counterexample.take().unwrap();
+        assert_eq!(invariant_failure(&v), None);
+        for fault in [
+            "loop_invariant_entry_violated",
+            "loop_termination_not_decreasing",
+        ] {
+            v.counterexample = Some(Counterexample {
+                fault: fault.into(),
+                ..ce.clone()
+            });
+            assert_eq!(invariant_failure(&v), None);
+        }
+        for label in [
+            "loop invariant base[0]: false",
+            "ensures[0]: loop invariant step[0]: false",
+            "other loop invariant step[0]: false",
+            "loop invariant step[+1]: false",
+            "loop invariant step[01]: false",
+            "loop invariant step[18446744073709551616]: false",
+            "loop invariant step[1x]: false",
+            "loop invariant step[1]:false",
+            "loop invariant step[1]: ",
+        ] {
+            v.counterexample = Some(Counterexample {
+                violated_clause: label.into(),
+                ..ce.clone()
+            });
+            assert_eq!(invariant_failure(&v), None, "{label}");
+        }
     }
 }
