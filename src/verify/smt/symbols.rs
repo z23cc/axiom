@@ -156,6 +156,7 @@ pub(super) struct Symbols {
     pub(super) list: Vec<Symbol>,
     pub(super) by_name: HashMap<String, usize>,
     pub(super) by_term: HashMap<String, usize>,
+    pub(super) occurrences: occurrences::Occurrences,
     /// The results of `array_sources`.
     pub(super) sources: HashMap<String, BTreeSet<usize>>,
     /// The numbers of the string literals.

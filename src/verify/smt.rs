@@ -3,6 +3,7 @@ mod containers;
 mod eval;
 mod fp;
 pub(crate) mod index;
+mod occurrences;
 mod octagon;
 pub(crate) mod proof;
 mod quantifiers;

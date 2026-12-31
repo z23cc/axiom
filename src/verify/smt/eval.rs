@@ -1840,6 +1840,11 @@ impl<'a> SmtBuilder<'a> {
                 args,
                 ..
             } => {
+                if method == "count" && args.is_empty() {
+                    if let Some(count) = self.occurrence_count(receiver, state) {
+                        return Some(count);
+                    }
+                }
                 if let Some(query) = self.range_query(receiver, method, args, state) {
                     return Some(query);
                 }

@@ -125,9 +125,7 @@ impl SmtBuilder<'_> {
                 let Some(word) = self.stored_word(elem, ty_name, &elem_ty) else {
                     return self.untracked(|this| this.any_vec("elems", ty_name, len));
                 };
-                arr = self
-                    .symbols
-                    .short(INT_ARRAY, format!("(store {arr} {i} {word})"));
+                arr = self.symbols.vector_store(arr, &i.to_string(), word);
             }
         }
         Some(SymVal::Vec {
@@ -325,8 +323,7 @@ impl SmtBuilder<'_> {
             self.unsupported_reason = Some(format!("a `{ty_name}` cannot hold such an element"));
             return None;
         };
-        let store = format!("(store {arr} {at} {word})");
-        Some(self.symbols.short(INT_ARRAY, store))
+        Some(self.symbols.vector_store(arr, at, word))
     }
 
     /// `container` after `container[index] = value`.

@@ -12,6 +12,8 @@ pub(super) fn has_range_query(expr: &Expr) -> bool {
             receiver, method, ..
         }) = node
         {
+            found |= method == "count"
+                && matches!(&**receiver, Expr::MethodCall {method, ..} if method == "filter");
             found |= matches!(method.as_str(), "any" | "all")
                 && matches!(&**receiver, Expr::MethodCall {receiver, method, ..}
                     if receiver == "Range" && method == "new");
