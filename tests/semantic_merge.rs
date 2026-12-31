@@ -170,3 +170,119 @@ fn observing_the_function_blocks_an_otherwise_independent_merge() {
     ok(&mut cli, json!({"op":"observe","session":"b","name":"sum"}));
     assert_blocked(&mut cli, "conflict");
 }
+
+fn assert_pair_merges(source: &str, edits: [Value; 2], expected: &[&str]) {
+    for (first, second) in [("a", "b"), ("b", "a")] {
+        let mut cli = open(source);
+        for (session, edit) in ["a", "b"].into_iter().zip(&edits) {
+            ok(&mut cli, json!({"op":"begin","session":session}));
+            ok(
+                &mut cli,
+                json!({"op":"batch","session":session,"edits":[edit]}),
+            );
+        }
+        ok(&mut cli, json!({"op":"commit","session":first}));
+        let preview = ok(&mut cli, json!({"op":"preview","session":second}));
+        ok(&mut cli, json!({"op":"commit","session":second}));
+        let head = ok(&mut cli, json!({"op":"head"}));
+        assert_eq!(head["revision"], 2);
+        assert_eq!(head["source"], preview["source"]);
+        let merged = head["source"].as_str().unwrap();
+        for fragment in expected {
+            assert_eq!(
+                merged.matches(fragment).count(),
+                1,
+                "{fragment} in {merged}"
+            );
+        }
+    }
+}
+
+const MATCH_BODY: &str = "{ match flag { true => 1, false => 2 } }";
+
+#[test]
+fn different_match_arms_merge_in_both_orders() {
+    assert_pair_merges(
+        &format!("module app\nfn pick(flag: bool) -> u64 {MATCH_BODY}\n"),
+        [
+            json!({"fn_name":"pick","code":MATCH_BODY.replace('1', "10")}),
+            json!({"fn_name":"pick","code":MATCH_BODY.replace('2', "20")}),
+        ],
+        &["{ match flag { true => 10, false => 20 } }"],
+    );
+}
+
+#[test]
+fn independent_if_blocks_merge_in_both_orders() {
+    let body = "{ if flag { let x = 1; x } else { let y = 2; y } }";
+    assert_pair_merges(
+        &format!("module app\nfn pick(flag: bool) -> u64 {body}\n"),
+        [
+            json!({"fn_name":"pick","code":body.replace('1', "10")}),
+            json!({"fn_name":"pick","code":body.replace('2', "20")}),
+        ],
+        &["{ if flag { let x = 10; x } else { let y = 20; y } }"],
+    );
+}
+
+#[test]
+fn distinct_fields_and_variants_append_to_the_same_declaration_in_both_orders() {
+    assert_pair_merges(
+        "module app\nstruct Point { x: u64 }\nfn keep() -> u64 { 1 }\n",
+        [
+            json!({"kind":"replace_struct","name":"Point","code":"struct Point { x: u64, y: u64 }"}),
+            json!({"kind":"replace_struct","name":"Point","code":"struct Point { x: u64, z: bool }"}),
+        ],
+        &["struct Point", "x: u64", "y: u64", "z: bool"],
+    );
+    assert_pair_merges(
+        "module app\nenum Color { Red }\nfn keep() -> u64 { 1 }\n",
+        [
+            json!({"kind":"replace_enum","name":"Color","code":"enum Color { Red, Green }"}),
+            json!({"kind":"replace_enum","name":"Color","code":"enum Color { Red, Blue }"}),
+        ],
+        &["enum Color", "Red", "Green", "Blue"],
+    );
+}
+
+#[test]
+fn function_and_struct_additions_to_one_module_merge_in_both_orders() {
+    assert_pair_merges(
+        "module app\nfn keep() -> u64 { 1 }\n",
+        [
+            json!({"kind":"add_fn","fn_name":"app::extra","code":"fn extra() -> u64 { 2 }"}),
+            json!({"kind":"add_struct","name":"app::Point","code":"struct Point { x: u64 }"}),
+        ],
+        &[
+            "fn keep() -> u64 { 1 }",
+            "fn extra() -> u64 { 2 }",
+            "struct Point { x: u64 }",
+        ],
+    );
+}
+
+#[test]
+fn overlapping_match_arm_reports_change_slot_and_current_rebase_base() {
+    let mut cli = open(&format!(
+        "module app\nfn pick(flag: bool) -> u64 {MATCH_BODY}\n"
+    ));
+    draft(&mut cli, "a", "pick", &MATCH_BODY.replace('1', "10"));
+    draft(&mut cli, "b", "pick", &MATCH_BODY.replace('1', "11"));
+    ok(&mut cli, json!({"op":"commit","session":"a"}));
+    let head = ok(&mut cli, json!({"op":"head"}));
+    assert_eq!(head["revision"], 1);
+    for op in ["preview", "rebase", "commit"] {
+        let reply = cli.handle(&json!({"op":op,"session":"b"}));
+        let error = &reply["error"];
+        assert_eq!(error["code"], "conflict", "{op} returned {reply}");
+        assert_eq!(error["symbol"], "pick");
+        for field in ["change", "slot"] {
+            assert!(
+                error[field].as_str().is_some_and(|s| !s.trim().is_empty()),
+                "{op} returned {reply}"
+            );
+        }
+        assert_eq!(error["rebase_base"], head["revision"]);
+        assert_eq!(ok(&mut cli, json!({"op":"head"})), head);
+    }
+}

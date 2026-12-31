@@ -210,7 +210,7 @@ fn a_test_append_blocks_only_drafts_started_before_it() {
 }
 
 #[test]
-fn declaration_patches_remain_structural_in_both_directions() {
+fn standalone_and_patch_additions_merge_unless_the_patch_also_edits_a_body() {
     for mixed in [false, true] {
         for legacy_first in [false, true] {
             let mut cli = open();
@@ -234,7 +234,16 @@ fn declaration_patches_remain_structural_in_both_directions() {
                 ("patch", "legacy")
             };
             commit(&mut cli, winner);
-            assert_blocked(&mut cli, stale, "conflict");
+            if mixed {
+                assert_blocked(&mut cli, stale, "conflict");
+            } else {
+                assert_eq!(commit(&mut cli, stale)["revision"], 2);
+                let head = ok(&mut cli, json!({"op":"head"}));
+                let source = head["source"].as_str().unwrap();
+                for declaration in ["fn extra() -> u64 { 2 }", "fn other() -> u64 { 3 }"] {
+                    assert_eq!(source.matches(declaration).count(), 1, "{source}");
+                }
+            }
         }
     }
 }
