@@ -218,6 +218,21 @@ the right. The generator uses a positive integer literal step and cancels
 a factor of two for even steps. The existing proof checks still cover
 intermediate overflow and progress. See the [paired recurrence benchmark](../bench/verification/coupled.md).
 
+### Compose two rectangular loops
+
+For an outer index `i` and an inner index `j` reset to zero in each row,
+the number of completed cells is `i * width` at the outer header and
+`i * width + j` at the inner header. Inference proposes the two index bounds
+and both accumulator relations as one group. Each cell adds a fixed positive
+literal to an accumulator initialized from a literal or a read-only parameter.
+Both dimensions are read-only u64 parameters, and both indices advance by one.
+
+The checker verifies the resulting function, then checks progress for both
+loops using any existing measures or temporary distances to their bounds.
+Only the invariants are appended. A failed inner proof blocks the whole group.
+The [CLI tests](../tests/nested_inference.rs) recheck the written source with
+the cache disabled and verify that a second pass leaves it unchanged.
+
 ### Conditional invariants from ICE samples
 
 For example, an index starts at zero, increments by one and counts only

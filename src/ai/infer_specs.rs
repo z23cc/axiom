@@ -17,6 +17,7 @@
 mod affine;
 mod coupled;
 mod ice;
+mod nested;
 mod series;
 
 use crate::ai::evidence;
@@ -868,6 +869,12 @@ fn infer_while_invariants(
         .filter(|s| matches!(s, Stmt::While { .. }))
         .count()
         == 1;
+    if single_loop {
+        if let Some((verified, found)) = nested::infer(m_base, fn_idx, function) {
+            *blk = verified;
+            return found;
+        }
+    }
     let mut candidates = Vec::new();
     let mut relations = Vec::new();
     let mut threshold = None;
@@ -1187,20 +1194,7 @@ pub(crate) fn project_inferred_specs_to_files(
                 let measure = new.decreases.clone();
                 f.decreases = measure.map(|e| in_own_module(e, &functions, &in_source));
             }
-            for (at, stmt) in f.body.stmts.iter_mut().enumerate() {
-                if let (
-                    Stmt::While { invariants, .. },
-                    Some(Stmt::While {
-                        invariants: old, ..
-                    }),
-                    Some(Stmt::While {
-                        invariants: new, ..
-                    }),
-                ) = (stmt, old.body.stmts.get(at), new.body.stmts.get(at))
-                {
-                    invariants.extend(added(old, new));
-                }
-            }
+            project_loop_invariants(&mut f.body, &old.body, &new.body, &added);
         }
         if !same_meaning(module, &wanted) {
             updated_files.insert(path.display().to_string(), rewrite(src, &wanted)?);
@@ -1209,14 +1203,100 @@ pub(crate) fn project_inferred_specs_to_files(
     Ok(updated_files)
 }
 
-/// The variables that a contract of `f` or an invariant of an outer loop can have, in their order.
+fn project_loop_invariants(
+    source: &mut Block,
+    before: &Block,
+    after: &Block,
+    added: &impl Fn(&[Expr], &[Expr]) -> Vec<Expr>,
+) {
+    let merged = before.stmts.iter().zip(&after.stmts);
+    for (stmt, (old, new)) in source.stmts.iter_mut().zip(merged) {
+        if let (
+            Stmt::While {
+                invariants, body, ..
+            },
+            Stmt::While {
+                invariants: prior,
+                body: old_body,
+                ..
+            },
+            Stmt::While {
+                invariants: current,
+                body: new_body,
+                ..
+            },
+        ) = (stmt, old, new)
+        {
+            invariants.extend(added(prior, current));
+            project_loop_invariants(body, old_body, new_body, added);
+        }
+    }
+}
+
+/// Match bindings in source order, including counters declared inside an enclosing loop.
 fn variables(f: &FnDef) -> impl Iterator<Item = &String> {
+    fn locals<'a>(block: &'a Block, names: &mut Vec<&'a String>) {
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Let { name, .. } => names.push(name),
+                Stmt::While { body, .. } => locals(body, names),
+                _ => {}
+            }
+        }
+    }
     let params = f.params.iter().map(|p| &p.name);
-    let locals = f.body.stmts.iter().filter_map(|stmt| match stmt {
-        Stmt::Let { name, .. } => Some(name),
-        _ => None,
-    });
-    f.ensures_bind.iter().chain(params).chain(locals)
+    let mut names = Vec::new();
+    locals(&f.body, &mut names);
+    f.ensures_bind.iter().chain(params).chain(names)
+}
+
+#[test]
+fn project_nested_invariants_preserves_source_names_and_comments() {
+    use crate::workspace::Sources;
+
+    // The entry function named j forces the imported loop's local j to be renamed.
+    let entry = "module app\nimport rows;\nfn j() -> u64 { 0 }";
+    let source = "module rows
+pub fn count(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    while i < n // outer
+    {
+        let mut j: u64 = 0;
+        while j < i invariant { i <= n } // inner
+        {
+            j += 1;
+        }
+        i += 1;
+    }
+    i
+}";
+    let annotated = source
+        .replace("// outer", "// outer\n        invariant { i <= n }")
+        .replace("// inner", "// inner\n            invariant { j <= i }");
+    let load = |rows: &str| {
+        let files = BTreeMap::from([
+            ("app.ax".into(), entry.to_owned()),
+            ("rows.ax".into(), rows.to_owned()),
+        ]);
+        Sources::load_virtual("app.ax", &files, None).unwrap()
+    };
+    let ws = load(source);
+    let after = load(&annotated).merged;
+    let Item::Fn(f) = &after.items[0] else {
+        unreachable!()
+    };
+    let inner = variables(f).last().unwrap();
+    assert_ne!(inner, "j");
+    let mut inferred = [InferredClause {
+        fn_name: f.name.clone(),
+        kind: "invariant".into(),
+        clause: format!("{inner} <= i"),
+        z3_proven: true,
+    }];
+    let updated =
+        project_inferred_specs_to_files(&ws.files, &ws.merged, &after, &mut inferred).unwrap();
+    assert_eq!(updated, BTreeMap::from([("rows.ax".to_owned(), annotated)]));
+    assert_eq!(inferred[0].clause, "j <= i");
 }
 
 /// `e` with the names of the source. Both maps go from the names in the joined module to these.
