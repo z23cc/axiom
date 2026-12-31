@@ -936,6 +936,8 @@ fn insert_drops(ip: &mut InterprocInfo, counts: &mut Counts, body: &mut Block, p
     alpha_rename_block(body, &mut used, &BTreeMap::new(), ip, &mut counts.names);
     // Even scalar locals can shadow one another, so rename before skipping cleanup.
     if scalar_body(body, params) {
+        // Scalar tuple fields can still carry boundaries normally consumed by process_body.
+        body.stmts.retain(|s| marker(s).is_none());
         return;
     }
     ip.handles = Handles::of(body);

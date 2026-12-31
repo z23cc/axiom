@@ -388,3 +388,12 @@ fn range_sum_requires_each_partial_sum_to_fit() {
         "9",
     );
 }
+
+#[test]
+fn scalar_tuple_does_not_leave_markers_in_the_optimized_body() {
+    let mut module =
+        axiom::parser::parse_module("fn f(n: u64) -> u64 { let (a, b) = (n, 5); a + b }").unwrap();
+    axiom::mono::specialize_module(&mut module);
+    let lowered = axiom::fmt::format_module(&module);
+    assert!(!lowered.contains("$statement"), "{lowered}");
+}
