@@ -11,13 +11,18 @@ const PREFIX: &str = "AxiomFixedArray";
 pub(super) fn array_type(elem: &TypeExpr, n: usize) -> TypeExpr {
     TypeExpr::Named(format!("{PREFIX}{n}<{}>", elem.display()))
 }
+pub(super) fn generated_length(name: &str) -> Option<usize> {
+    let n = name.strip_prefix(PREFIX)?.parse().ok()?;
+    (1..=MAX_LEN).contains(&n).then_some(n)
+}
+
 fn shape(ty: &TypeExpr) -> Option<(usize, TypeExpr)> {
     let TypeExpr::Named(name) = ty else {
         return None;
     };
     let (base, mut args) = parse_generic_inst_str(name)?;
-    let n = base.strip_prefix(PREFIX)?.parse().ok()?;
-    if !(1..=MAX_LEN).contains(&n) || args.len() != 1 {
+    let n = generated_length(&base)?;
+    if args.len() != 1 {
         return None;
     }
     Some((n, args.pop()?))

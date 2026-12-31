@@ -644,7 +644,7 @@ impl<'a> Edits<'a> {
                 if old_receiver != receiver {
                     let token = self.tokens[self.token_at(span.start)?].span;
                     if &self.src[token.start..token.end] == old_receiver {
-                        self.replace(token.start..token.end, receiver);
+                        self.replace(token.start..token.end, fmt::generic_source(receiver));
                     }
                 }
                 self.args(a, b)

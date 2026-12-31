@@ -191,7 +191,8 @@ impl Parser {
                         }
                     }
                     self.expect_gt()?;
-                    if args.len() == 1 {
+                    // Printed fixed arrays are generic records even for a bare parameter T.
+                    if args.len() == 1 && super::arrays::generated_length(&name).is_none() {
                         if let TypeExpr::Named(ref single) = args[0] {
                             if !single.contains('<') && !single.contains("::") {
                                 return Ok(TypeExpr::Typestate(name, single.clone()));

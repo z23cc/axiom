@@ -135,7 +135,7 @@ pub(crate) fn type_source(ty: &TypeExpr) -> String {
 
 // Generic arguments are stored as internal type text, where Vec means Vec<u64>.
 // Only expand arguments here: Vec itself can be a method namespace.
-fn generic_source(name: &str) -> String {
+pub(crate) fn generic_source(name: &str) -> String {
     let Some((base, args)) = name.strip_suffix('>').and_then(|s| s.split_once('<')) else {
         return name.into();
     };
