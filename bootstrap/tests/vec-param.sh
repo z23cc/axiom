@@ -77,16 +77,23 @@ AX
         status=0
         "$AXIOM" check "$out/$1.ax" > "$out/rust" 2>&1 || status=$?
         case $5 in
-            accepted) expected=0 ;;
-            *) expected=2 ;;
+            accepted) expected=0; diagnostic='' ;;
+            syntax) expected=1; diagnostic='expected type name' ;;
+            *) expected=2; diagnostic="[$5]" ;;
         esac
-        if [ "$status" -ne "$expected" ] || { [ "$5" != accepted ] && ! grep -Fq "[$5]" "$out/rust"; }; then
+        if [ "$status" -ne "$expected" ] || { [ -n "$diagnostic" ] && ! grep -Fq "$diagnostic" "$out/rust"; }; then
             printf '%s: expected Rust %s, got exit %s\n' "$1" "$5" "$status" >&2
             cat "$out/rust" >&2
             exit 1
         fi
     fi
 }
+
+# String tokens carry the same text as identifiers after lexing.
+reject_llvm quoted_vec 'fn bad(v: "Vec"<u64>) -> u64 { 1 }' \
+    2 'expected a type' syntax
+reject_llvm quoted_element 'fn bad(v: Vec<"u64">) -> u64 { 1 }' \
+    2 "expected \`u64\` in \`Vec<u64>\`" syntax
 
 reject_llvm push 'fn bad(v: Vec<u64>) { v.push(1); }' \
     3 'cannot mutate immutable binding' IMMUTABLE_MUTATION
