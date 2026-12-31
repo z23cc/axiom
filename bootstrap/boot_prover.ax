@@ -182,6 +182,9 @@ fn smt_term(nid: u64)
     } else if k == 2 || k == 123 || k == 124 {
         Out.str("s");
         Out.u64(AstNodes[nid].e);
+    } else if k == 21 {
+        Out.str("lit");
+        Out.u64(nid);
     } else if k == 100 {
         smt_vec_len(AstNodes[nid].f);
     } else if k == 110 || k == 111 {
@@ -776,6 +779,12 @@ fn check_provable(fi: u64, prefix: u64) -> bool
     calls
 }
 
+fn smt_vec_sort()
+    uses { Out }
+{
+    Out.str("(declare-sort Vec 0)\n(declare-fun vlen (Vec) Int)\n(declare-fun vget (Vec Int) Int)\n");
+}
+
 // Declare inputs and call results before assuming any preconditions.
 fn smt_declarations(fi: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
@@ -786,7 +795,7 @@ fn smt_declarations(fi: u64)
     Out.str("(set-option :timeout 10000)\n(set-logic ALL)\n");
     // Passing the vector itself in smt_contract binds both observations to the same input.
     if has_param_type(Fns[fi].param_head, 5) {
-        Out.str("(declare-sort Vec 0)\n(declare-fun vlen (Vec) Int)\n(declare-fun vget (Vec Int) Int)\n");
+        smt_vec_sort();
     }
     let mut p = Fns[fi].param_head;
     let mut slot: u64 = 0;
@@ -1015,6 +1024,181 @@ fn check_inputs()
     }
 }
 
+// Only follow a top-level expression up to the call. A preceding operand
+// may borrow a vector only through a proved, effect-free function.
+// 0 unknown, 1 safe to pass, 2 reached the call.
+fn call_path(nid: u64, call: u64) -> u64
+    uses { AstNodes, ListItems, Fns }
+{
+    if nid == call {
+        return 2;
+    }
+    let k = AstNodes[nid].kind;
+    if k == 1 || k == 2 || k == 9 || k == 71 {
+        return 1;
+    }
+    if k == 6 {
+        return call_path(AstNodes[nid].a, call);
+    }
+    if k == 3 {
+        let left = call_path(AstNodes[nid].b, call);
+        if left != 1 {
+            return left;
+        }
+        return call_path(AstNodes[nid].c, call);
+    }
+    if k == 4 {
+        let mut arg = AstNodes[nid].b;
+        while arg != 0 {
+            let path = call_path(ListItems[arg].node_id, call);
+            if path != 1 {
+                return path;
+            }
+            arg = ListItems[arg].next;
+        }
+        let fi = AstNodes[nid].e;
+        if Fns[fi].proof == 2 && Fns[fi].uses_head == 0 {
+            return 1;
+        }
+    }
+    0
+}
+
+fn is_literal_value(nid: u64) -> bool
+    uses { AstNodes, ListItems }
+{
+    if AstNodes[nid].kind != 21 {
+        return AstNodes[nid].kind == 1 || AstNodes[nid].kind == 9;
+    }
+    let mut item = AstNodes[nid].b;
+    while item != 0 {
+        if AstNodes[ListItems[item].node_id].kind != 1 {
+            return false;
+        }
+        item = ListItems[item].next;
+    }
+    true
+}
+
+// Use ground facts for each cell. The callee's ordinary range and bounds
+// obligations still apply to the same vector, including unselected cells.
+fn smt_literal_vector(nid: u64)
+    uses { AstNodes, ListItems, Out }
+{
+    Out.str("(declare-const lit");
+    Out.u64(nid);
+    Out.str(" Vec)\n(assert (= (vlen lit");
+    Out.u64(nid);
+    Out.str(") ");
+    Out.u64(AstNodes[nid].c);
+    Out.str("))\n");
+    let mut item = AstNodes[nid].b;
+    let mut i: u64 = 0;
+    while item != 0 {
+        Out.str("(assert (= (vget lit");
+        Out.u64(nid);
+        Out.str(" ");
+        Out.u64(i);
+        Out.str(") ");
+        Out.u64(AstNodes[ListItems[item].node_id].a);
+        Out.str("))\n");
+        i += 1;
+        item = ListItems[item].next;
+    }
+}
+
+// vc_open will check nested preconditions before using these postconditions.
+fn literal_args(call: u64, head: u64, end: u64) -> bool
+    uses { AstNodes, ListItems, Fns, Out }
+{
+    let mut arg = AstNodes[call].b;
+    while arg != 0 {
+        let nid = ListItems[arg].node_id;
+        let k = AstNodes[nid].kind;
+        if k == 2 {
+            let mut cur = head;
+            while cur != end && AstNodes[ListItems[cur].node_id].e != AstNodes[nid].e {
+                cur = ListItems[cur].next;
+            }
+            if cur == end {
+                return false;
+            }
+        } else if k == 4 {
+            let fi = AstNodes[nid].e;
+            if Fns[fi].proof != 2 || Fns[fi].uses_head != 0 || Fns[fi].ens_head == 0
+                || !literal_args(nid, head, end) {
+                return false;
+            }
+        } else if !is_literal_value(nid) {
+            return false;
+        } else if k == 21 {
+            smt_literal_vector(nid);
+        }
+        arg = ListItems[arg].next;
+    }
+    true
+}
+
+// Keep only the contiguous immutable literal bindings immediately before
+// the expression. No facts cross a branch, loop, write or unknown alias.
+fn local_call_inputs(fi: u64, call: u64) -> bool
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
+{
+    if has_i64(fi) {
+        return false;
+    }
+    let body = Fns[fi].body;
+    let mut head = AstNodes[body].a;
+    let mut cur = head;
+    let mut expr = AstNodes[body].b;
+    while cur != 0 {
+        let stmt = ListItems[cur].node_id;
+        let k = AstNodes[stmt].kind;
+        if k == 10 && AstNodes[stmt].a == 0 && is_literal_value(AstNodes[stmt].c) {
+            cur = ListItems[cur].next;
+            continue;
+        }
+        if k == 10 {
+            expr = AstNodes[stmt].c;
+        } else if k == 12 || k == 13 || k == 15 {
+            expr = AstNodes[stmt].a;
+        } else {
+            expr = 0;
+        }
+        if call_path(expr, call) == 2 {
+            break;
+        }
+        cur = ListItems[cur].next;
+        head = cur;
+        expr = AstNodes[body].b;
+    }
+    if cur == 0 && call_path(expr, call) != 2 {
+        return false;
+    }
+    if !has_param_type(Fns[fi].param_head, 5) {
+        smt_vec_sort();
+    }
+    if !literal_args(call, head, cur) {
+        return false;
+    }
+    let mut item = head;
+    while item != cur {
+        let stmt = ListItems[item].node_id;
+        let value = AstNodes[stmt].c;
+        if AstNodes[value].kind == 21 {
+            smt_literal_vector(value);
+        }
+        declare_const("s", AstNodes[stmt].e, AstNodes[stmt].ty);
+        Out.str("(assert (= s");
+        Out.u64(AstNodes[stmt].e);
+        Out.str(" ");
+        smt_term(value);
+        Out.str("))\n");
+        item = ListItems[item].next;
+    }
+    true
+}
+
 // Typestate slots are immutable and unique. A constructor using only inputs
 // can be replayed at a take without assuming anything about the caller's path.
 fn taken_constructor(fi: u64, slot: u64) -> u64
@@ -1043,15 +1227,22 @@ fn prove_call_inputs(fi: u64, call: u64) -> bool
         return false;
     }
     smt_header(fi);
-    Out.str("(assert (not ");
-    let mut opened: u64 = 0;
     let mut arg = AstNodes[call].b;
     while arg != 0 {
-        let value = ListItems[arg].node_id;
-        if !is_term(value, Fns[fi].param_count, 0) {
-            if AstNodes[value].kind != 124 {
+        if AstNodes[ListItems[arg].node_id].kind != 124 && !is_term(ListItems[arg].node_id, Fns[fi].param_count, 0) {
+            if !local_call_inputs(fi, call) {
                 return false;
             }
+            break;
+        }
+        arg = ListItems[arg].next;
+    }
+    Out.str("(assert (not ");
+    let mut opened: u64 = 0;
+    arg = AstNodes[call].b;
+    while arg != 0 {
+        let value = ListItems[arg].node_id;
+        if AstNodes[value].kind == 124 && !is_term(value, Fns[fi].param_count, 0) {
             let init = taken_constructor(fi, AstNodes[value].e);
             if init == 0 {
                 return false;
