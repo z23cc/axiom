@@ -6,23 +6,37 @@ pub mod protocol;
 mod snapshot;
 pub use snapshot::Snapshot;
 
-use crate::patch::{apply_transactional_patch, PatchOp};
+use crate::ai::program::Program;
+use crate::incremental::IncrementalDb;
+use crate::patch::{apply_patch_with_cache, parse_source, PatchOp};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
 pub struct Workspace {
     identity: Arc<()>,
-    head: Mutex<Snapshot>,
+    head: Mutex<Head>,
+}
+
+#[derive(Clone)]
+struct Head {
+    snapshot: Snapshot,
+    cache: Arc<IncrementalDb>,
+}
+
+struct Draft {
+    source: String,
+    cache: IncrementalDb,
+    cache_hits: usize,
 }
 
 pub struct Transaction {
     owner: Arc<()>,
-    base: Snapshot,
+    base: Head,
     reads: BTreeSet<String>,
     writes: BTreeSet<String>,
     operations: Vec<PatchOp>,
-    draft: Option<String>,
+    draft: Option<Draft>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -46,35 +60,51 @@ impl fmt::Display for CommitError {
 
 impl std::error::Error for CommitError {}
 
-fn validated(source: &str, op: &PatchOp) -> Result<String, String> {
-    let outcome = apply_transactional_patch(source, op)?;
-    if outcome.committed {
-        Ok(outcome.patched_source)
-    } else {
-        Err(outcome.summary)
+fn validated(source: &str, cache: &IncrementalDb, op: &PatchOp) -> Result<Draft, String> {
+    // A rejected check can still cache results for some functions.
+    let mut cache = cache.clone();
+    let (outcome, cache_hits) =
+        apply_patch_with_cache(&Program::alone(), source, op, Some(&mut cache))?;
+    if !outcome.committed {
+        return Err(outcome.summary);
     }
+    Ok(Draft {
+        source: outcome.patched_source,
+        cache,
+        cache_hits,
+    })
 }
 
 impl Workspace {
     pub fn new(source: String) -> Result<Self, String> {
-        let base = Snapshot::initial(source)?;
-        if !crate::acp::analyze_source(base.source())?.allows_codegen() {
+        let snapshot = Snapshot::initial(source)?;
+        let mut cache = IncrementalDb::new();
+        let module = parse_source(snapshot.source())?;
+        let (report, ..) = crate::acp::analyze_module_incremental(&mut cache, &module);
+        if !report.allows_codegen() {
             return Err("initial module failed verification".into());
         }
         Ok(Self {
             identity: Arc::new(()),
-            head: Mutex::new(base),
+            head: Mutex::new(Head {
+                snapshot,
+                cache: Arc::new(cache),
+            }),
         })
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        self.head.lock().expect("workspace lock poisoned").clone()
+        self.head
+            .lock()
+            .expect("workspace lock poisoned")
+            .snapshot
+            .clone()
     }
 
     pub fn begin(&self) -> Transaction {
         Transaction {
             owner: self.identity.clone(),
-            base: self.snapshot(),
+            base: self.head.lock().expect("workspace lock poisoned").clone(),
             reads: BTreeSet::new(),
             writes: BTreeSet::new(),
             operations: Vec::new(),
@@ -93,18 +123,23 @@ impl Workspace {
         let mut current = tx.base.clone();
         loop {
             let next = current
-                .next(draft, &tx.writes)
+                .snapshot
+                .next(draft.source, &tx.writes)
                 .map_err(CommitError::Rejected)?;
-            {
+            let candidate = Head {
+                snapshot: next.clone(),
+                cache: Arc::new(draft.cache),
+            };
+            current = {
                 let mut head = self.head.lock().expect("workspace lock poisoned");
-                if head.revision() == current.revision() {
-                    *head = next.clone();
+                if head.snapshot.revision() == current.snapshot.revision() {
+                    *head = candidate;
                     return Ok(next);
                 }
-                current = head.clone();
-            }
+                head.clone()
+            };
             for symbol in tx.writes.union(&tx.reads) {
-                if current.version(symbol) != tx.base.version(symbol) {
+                if current.snapshot.version(symbol) != tx.base.snapshot.version(symbol) {
                     return Err(CommitError::Conflict {
                         symbol: symbol.clone(),
                     });
@@ -112,22 +147,32 @@ impl Workspace {
             }
             // Re-resolve ranges against the new text and check the combination,
             // including callers outside the explicitly observed set.
-            draft = validated(current.source(), &batch).map_err(CommitError::Rejected)?;
+            draft = validated(current.snapshot.source(), &current.cache, &batch)
+                .map_err(CommitError::Rejected)?;
         }
     }
 }
 
 impl Transaction {
     pub fn base_revision(&self) -> u64 {
-        self.base.revision()
+        self.base.snapshot.revision()
     }
 
     pub fn source(&self) -> &str {
-        self.draft.as_deref().unwrap_or_else(|| self.base.source())
+        self.draft
+            .as_ref()
+            .map_or_else(|| self.base.snapshot.source(), |draft| &draft.source)
+    }
+
+    /// Reused function results (including Unchecked) in the last accepted
+    /// draft check, or zero before the first successful edit.
+    pub fn cache_hits(&self) -> usize {
+        self.draft.as_ref().map_or(0, |draft| draft.cache_hits)
     }
 
     fn require_function(&self, name: &str) -> Result<(), String> {
         self.base
+            .snapshot
             .version(name)
             .map(|_| ())
             .ok_or_else(|| format!("unknown function '{name}'"))
@@ -147,10 +192,14 @@ impl Transaction {
             _ => return Err("expected ReplaceBody or FillHole".into()),
         };
         self.require_function(name)?;
-        let source = validated(self.source(), &op)?;
+        let cache = self
+            .draft
+            .as_ref()
+            .map_or(self.base.cache.as_ref(), |draft| &draft.cache);
+        let draft = validated(self.source(), cache, &op)?;
         self.writes.insert(name.clone());
         self.operations.push(op);
-        self.draft = Some(source);
+        self.draft = Some(draft);
         Ok(())
     }
 }

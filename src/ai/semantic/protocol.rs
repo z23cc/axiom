@@ -120,11 +120,9 @@ impl Sessions {
                         },
                     ),
                 };
-                self.active
-                    .get_mut(session)
-                    .ok_or_else(unknown_session)?
-                    .patch(op)
-                    .map_err(|e| error("rejected", e))?;
+                let tx = self.active.get_mut(session).ok_or_else(unknown_session)?;
+                tx.patch(op).map_err(|e| error("rejected", e))?;
+                return Ok(json!({"ok": true, "cache_hits": tx.cache_hits()}));
             }
             (_, Observe { session, name }) => {
                 self.active

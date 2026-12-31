@@ -4,6 +4,7 @@ use crate::ai::program::Program;
 use crate::ast::*;
 use crate::check::{check_module, TypedHoleInfo};
 use crate::fmt;
+use crate::incremental::IncrementalDb;
 use crate::json;
 use crate::parser::{parse_block_str, parse_expr_str, parse_module};
 use crate::rewrite::{accept, rewrite, Edits};
@@ -58,6 +59,15 @@ pub fn apply_transactional_patch(src: &str, op: &PatchOp) -> Result<PatchOutcome
 
 /// `apply_transactional_patch` for the text `src` of the file of `program`.
 pub fn apply_patch(program: &Program, src: &str, op: &PatchOp) -> Result<PatchOutcome, String> {
+    apply_patch_with_cache(program, src, op, None).map(|(outcome, _)| outcome)
+}
+
+pub(super) fn apply_patch_with_cache(
+    program: &Program,
+    src: &str,
+    op: &PatchOp,
+    cache: Option<&mut IncrementalDb>,
+) -> Result<(PatchOutcome, usize), String> {
     let orig = program.load(src)?;
     let (patched_source, fn_name, op_kind) = apply_patch_op(src, op)?;
     let patched = program.load(&patched_source)?;
@@ -68,7 +78,14 @@ pub fn apply_patch(program: &Program, src: &str, op: &PatchOp) -> Result<PatchOu
         changed_promise.map(|name| orig.own_name(&name).unwrap_or(&name).to_owned());
     let axioms_preserved = changed_promise.is_none();
 
-    let report: FullCheckReport = patched.analyze();
+    let (report, cache_hits) = match cache {
+        Some(db) => {
+            let (mut report, hits, _, _) = acp::analyze_module_incremental(db, patched.whole());
+            report.origins = patched.ws.origins();
+            (report, hits)
+        }
+        None => (patched.analyze(), 0),
+    };
     let check_json = acp::render_check_json(&report);
 
     let tier0_ok = !report.tier0.has_errors();
@@ -114,7 +131,7 @@ pub fn apply_patch(program: &Program, src: &str, op: &PatchOp) -> Result<PatchOu
         )
     };
 
-    Ok(PatchOutcome {
+    let outcome = PatchOutcome {
         committed,
         axioms_preserved,
         fn_name,
@@ -128,7 +145,8 @@ pub fn apply_patch(program: &Program, src: &str, op: &PatchOp) -> Result<PatchOu
         verification,
         check_json,
         summary,
-    })
+    };
+    Ok((outcome, cache_hits))
 }
 
 /// A function without the proof that it needs, if the patch has changed it or it had the proof.
@@ -253,7 +271,7 @@ fn apply_patch_op(src: &str, op: &PatchOp) -> Result<(String, String, String), S
     Ok((accept(src, edits.apply()?, &wanted)?, name, kind.into()))
 }
 
-fn parse_source(src: &str) -> Result<Module, String> {
+pub(super) fn parse_source(src: &str) -> Result<Module, String> {
     parse_module(src).map_err(|e| {
         format!(
             "source parse error at {}:{}: {}",

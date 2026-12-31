@@ -38,7 +38,7 @@ session ends.
 | --- | --- | --- |
 | `open` | `source` containing a valid module | `revision` (initially 0) |
 | `begin` | `session` | `base_revision` of this session's snapshot |
-| `patch` | `session`, `kind`, `fn_name`, `code`, and `hole_id` for `fill_hole` | None |
+| `patch` | `session`, `kind`, `fn_name`, `code`, and `hole_id` for `fill_hole` | `cache_hits` for this draft check |
 | `observe` | `session`, `name` of a top-level function to pin | None |
 | `read` | `session` | `base_revision` and private `source` including staged edits |
 | `commit` | `session` | Published `revision` |
@@ -86,3 +86,39 @@ Keep a copy of desired edits before committing. After a conflict, read
 `head`, begin a fresh session, reconsider the edits against the new source
 and repeat any observations before retrying. Use `abort` to discard a
 session without publishing.
+
+## What a successful edit guarantees
+
+Each patch checks the whole candidate module with the existing patch policy.
+The verifier may reuse results for unchanged proof inputs. A cache hit can
+also return `UNCHECKED`. The count measures reused function results, never
+the number of proved obligations. It describes the draft, which can differ
+from the final combination. See [verification policy](verification-and-execution.md).
+
+The Rust API supports concurrent commits. The CLI processes lines in order,
+so one client can multiplex private drafts over a single stream. There is
+no authentication between sessions in the same process. Only share the
+stream with trusted collaborators. A successful commit publishes a revision
+in memory. It does not run tests, execute the program, or update Git.
+
+## Revision and dependency rules
+
+A snapshot retains exact source bytes and their digest. A function slot
+identifies a declaration within this workspace while its revision records
+writes. Restoring an older implementation still advances that revision.
+A compiler proof key answers a different question, whether the same proof
+inputs are available. Neither the source digest nor a cache hit can replace
+a revision check.
+
+The coordinator captures one immutable head. If the head has advanced, it
+compares the versions of all written and explicitly observed functions with
+the starting snapshot. It replays compatible edits against the latest text
+and rechecks the combination outside the publication lock. A new head that
+wins that race forces another comparison. Readers see the entire old or new
+revision. Two edits to different holes of one function still conflict.
+
+For example, if lowering one fee relies on another fee staying positive,
+observe the other fee function before submitting. If it delegates to a
+helper whose implementation matters, observe that helper too. Observations
+pin exactly the named functions. Encode shared business rules in contracts
+or tests where possible.
