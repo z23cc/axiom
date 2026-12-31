@@ -81,7 +81,12 @@ are evaluated left to right and released in reverse order after the call.
 The backend supports `contains` and rejects escaping borrows and mutation
 through a borrowed parameter.
 
+Modules with explicit `pub` exports restrict which declarations importers can
+use. Fields marked `priv` can only be accessed within the declaring module.
+
 LLVM supports `Result<Success, Error>` with named records for both payloads.
+A payload-free error enum also allows a record, `u64`, `bool` or `str` as
+the success type. Contracts on enum-backed results remain unsupported.
 Exhaustive matches bind each payload. The `?` operator propagates errors
 across different success types with the same error type. The ledger replay
 example checks both outcomes of a transfer and propagation through `?`.

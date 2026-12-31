@@ -174,6 +174,12 @@ reject non_enum 'fn bad() -> Result<u64, u64> { Ok(1) }' 2 'Result requires' acc
 reject arena_escape 'fn bad() { let mut x: Result<str, E> = Err(E.Missing); arena { x = Ok("escape"); } }' \
     3 'arena' accepted
 
+reject record_escape 'struct Reply { body: str }
+fn bad() uses { Out } {
+    let mut reply: Result<Reply, E> = Err(E.Missing);
+    arena { reply = Ok(new Reply { body: Out.snapshot() }); }
+}' 3 'would keep a str' ARENA_ESCAPE_VIOLATION
+
 # No explicit enum expression is needed to bring an unmodeled type into a proof.
 reject proof 'fn bad(x: Result<str, E>) -> u64 ensures |r| { r == 1 } { 1 }' \
     3 'contracts for functions using enums' accepted
