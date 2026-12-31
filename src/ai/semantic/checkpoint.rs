@@ -37,6 +37,8 @@ struct Payload {
 
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     other: BTreeMap<String, (String, u64)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    births: BTreeMap<String, u64>,
 }
 
 impl Payload {
@@ -68,6 +70,7 @@ impl Snapshot {
             versions,
             receipts: self.receipts().clone(),
             other: self.other_writes().clone(),
+            births: self.canonical_births(),
         };
         serde_json::to_value(Checkpoint {
             checksum: payload.checksum(),
@@ -112,6 +115,6 @@ impl Workspace {
             payload.versions,
             payload.other,
         )?;
-        Self::open(snapshot.restore_receipts(payload.receipts)?)
+        Self::open(snapshot.restore_metadata(payload.receipts, payload.births)?)
     }
 }

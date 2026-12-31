@@ -48,6 +48,7 @@ struct Index {
 struct Function {
     path: Arc<str>,
     slot: usize,
+    birth: u64,
 }
 
 impl Index {
@@ -120,7 +121,23 @@ impl Snapshot {
         Self(Arc::clone(&self.0), Arc::new(receipts))
     }
 
-    pub(super) fn restore_receipts(mut self, receipts: Receipts) -> Result<Self, String> {
+    pub(super) fn restore_metadata(
+        mut self,
+        receipts: Receipts,
+        births: BTreeMap<String, u64>,
+    ) -> Result<Self, String> {
+        let state = Arc::get_mut(&mut self.0).expect("fresh snapshot");
+        let index = Arc::get_mut(&mut state.index).expect("fresh index");
+        for (name, birth) in births {
+            let function = index
+                .functions
+                .get_mut(&name)
+                .ok_or("unknown canonical function in checkpoint births")?;
+            if birth == 0 || birth > state.versions[function.slot] {
+                return Err("invalid checkpoint function birth revision".into());
+            }
+            function.birth = birth;
+        }
         let mut revisions = BTreeSet::new();
         for (id, receipt) in &receipts {
             if !super::checkpoint::valid_receipt_id(id) {
@@ -155,6 +172,16 @@ impl Snapshot {
             .functions
             .iter()
             .map(|(name, function)| (name.clone(), self.0.versions[function.slot]))
+            .collect()
+    }
+
+    pub(super) fn canonical_births(&self) -> BTreeMap<String, u64> {
+        self.0
+            .index
+            .functions
+            .iter()
+            .filter(|(_, function)| function.birth != 0)
+            .map(|(name, function)| (name.clone(), function.birth))
             .collect()
     }
 
@@ -247,6 +274,7 @@ impl Snapshot {
                         Function {
                             path: Arc::clone(&path),
                             slot,
+                            birth: 0,
                         },
                     );
                 }
@@ -311,11 +339,15 @@ impl Snapshot {
                     other.insert(key.clone(), (path.clone(), revision));
                 }
             }
-            for (key, function) in &state.index.functions {
+            let index = Arc::get_mut(&mut state.index).expect("fresh index");
+            for (key, function) in &mut index.functions {
+                // Structural edits can move slots. Only a live predecessor keeps its identity.
+                let previous = self.0.index.functions.get(key);
+                function.birth = previous.map_or(revision, |old| old.birth);
                 state.versions[function.slot] = if writes.contains(key) {
                     revision
                 } else {
-                    self.version(key).ok_or("unexpected new function")?
+                    self.0.versions[previous.ok_or("unexpected new function")?.slot]
                 };
             }
             state.other = Arc::new(other);
@@ -372,6 +404,19 @@ impl Snapshot {
     pub fn version(&self, name: &str) -> Option<u64> {
         let (_, function) = self.0.index.lookup(name)?;
         Some(self.0.versions[function.slot])
+    }
+
+    /// Identity within a workspace lineage, stable until the function is removed.
+    /// Initial functions and those restored without birth metadata have birth zero.
+    pub fn symbol_id(&self, name: &str) -> Option<String> {
+        let (key, function) = self.0.index.lookup(name)?;
+        let mut bytes = Vec::new();
+        for part in [function.path.as_ref(), key] {
+            bytes.extend_from_slice(&(part.len() as u64).to_be_bytes());
+            bytes.extend_from_slice(part.as_bytes());
+        }
+        bytes.extend_from_slice(&function.birth.to_be_bytes());
+        Some(sha256_hex(&bytes))
     }
 
     /// Return the latest write per function strictly after `since`, in canonical

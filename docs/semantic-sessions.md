@@ -235,7 +235,7 @@ session ends.
 | `add_test` | `session`, `code` containing one named test | `cache_hits` for this draft check |
 | `symbols` | `session` | Sorted canonical function names in `symbols` and `base_revision` |
 | `impact` | `session` | `base_revision`, `writes`, `direct_callers`, `transitive_callers`, `proofs` and `conservative` |
-| `symbol` | `session`, `name` | Draft declaration `code`, canonical `name`, source `path`, base `version` and `base_revision` |
+| `symbol` | `session`, `name` | Draft declaration `code`, canonical `name`, source `path`, `symbol_id`, base `version` and `base_revision` |
 | `observe_transitive` | `session`, `name` | Sorted canonical function names in `observed` |
 | `observe` | `session`, `name` of a top-level function to pin | None |
 | `read` | `session` | `base_revision` and private entry `source` and `files` including staged edits |
@@ -260,7 +260,13 @@ in an active session.
 To introduce a function, use a fresh draft and send
 `{"op":"add_fn","session":"a","code":"fn twice(x: u64) -> u64 { x +% x }"}`.
 The function must be the only edit in that transaction. It appears in
-`symbols` immediately. Its draft `symbol` version is `null` until publication.
+`symbols` immediately. Its draft `version` and `symbol_id` are `null` until publication.
+
+Within a workspace lineage, `symbol_id` survives edits, reindexing and
+checkpoint recovery. Removing a function and adding it again gives it
+a new ID. The ID hashes its path, canonical key and creation revision
+(initial and legacy functions use zero). Separate workspaces can share
+IDs. Use versions to detect writes.
 Adding a function requires an unchanged head. Other drafts crossing this
 namespace change also receive `stale_head` and must start over to avoid
 silently changing name resolution. Subsequent drafts can edit the new body.

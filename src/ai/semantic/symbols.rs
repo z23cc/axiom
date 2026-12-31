@@ -65,6 +65,7 @@ impl Transaction {
             "name": key,
             "path": path,
             "version": self.base.snapshot.version(key),
+            "symbol_id": self.base.snapshot.symbol_id(key),
             "code": code,
             "base_revision": self.base_revision(),
         });
@@ -99,7 +100,7 @@ mod tests {
         assert!(tx.reads.is_empty());
         assert_eq!(
             tx.symbol("rates::fee").unwrap(),
-            json!({"name":"rates::fee", "path":"prices.ax", "version":0, "code":code, "base_revision":0})
+            json!({"name":"rates::fee", "symbol_id":workspace.snapshot().symbol_id("rates::fee"), "path":"prices.ax", "version":0, "code":code, "base_revision":0})
         );
         assert_eq!(tx.reads, ["rates::fee".to_owned()].into());
         assert_eq!(tx.symbol("app::total").unwrap()["name"], "total");
@@ -131,7 +132,7 @@ mod tests {
         assert_eq!(tx.symbol("g").unwrap()["version"], 1);
         assert_eq!(
             tx.symbol("app::f").unwrap(),
-            json!({"name":"f", "path":"main.ax", "version":0, "code":"fn f() -> u64 {  4  }", "base_revision":1})
+            json!({"name":"f", "symbol_id":workspace.snapshot().symbol_id("f"), "path":"main.ax", "version":0, "code":"fn f() -> u64 {  4  }", "base_revision":1})
         );
     }
 }
