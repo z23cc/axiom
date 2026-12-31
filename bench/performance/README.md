@@ -260,3 +260,25 @@ in milliseconds. Hits include reused `UNCHECKED` results. Rejections report
 `full_check` timing includes CLI startup and JSON decoding and excludes writing
 the file. Compare like operations across builds. P50 is the median, P95 and
 P99 use nearest rank. Use at least 20 rounds for P95 and 100 for P99.
+
+### Two renames sharing the same callers
+
+On Unix, run the driver with a trusted Axiom binary.
+
+```sh
+python3 bench/performance/mcp_rename.py target/debug/axiom --callers 32
+```
+
+Two MCP clients independently rename different imported functions used
+together by 1 to 128 entry functions. Both plans start at revision zero.
+Each client stages its proposal and compares the preview with the plan.
+Only one guarded commit can succeed on that parent. The client receiving
+`stale_head` starts over on revision one and generates new caller bodies
+that preserve the winner's edits. The server runs a business test before
+each publication.
+
+`plan_and_stage_ms` covers the two initial sessions through preview.
+`publish_and_retry_ms` covers the commit race and the losing client's
+second attempt including replanning. After timing, the driver checks the
+complete entry source, both receipts and both history records. Compare
+runs with the same caller count and build profile.
