@@ -267,7 +267,7 @@ impl SourceSet<'_> {
         loader.session_root = Some(root);
         let name = loader.file(&entry)?;
         let dependencies = std::mem::take(&mut loader.dependencies);
-        Ok((loader.finish(root, name), dependencies))
+        Ok((loader.finish(root, name)?, dependencies))
     }
 
     /// Load either a single `.ax` file (recursively resolving `import foo::bar [as alias];`
@@ -537,6 +537,7 @@ impl<'a> Loader<'a> {
                         ),
                         file: Some(file.0.clone()),
                         span: e.span,
+                        quick_fix: None,
                     }
                 })?;
             }
