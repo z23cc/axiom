@@ -86,3 +86,50 @@ fn a_later_check_on_b_cannot_prove_a_is_still_in_bounds() {
         }
     }
 }
+
+#[test]
+fn wrapping_products_keep_both_bounds_and_scalar_tails() {
+    let mut src = String::from(
+        "module products
+        fn dot(mut a: Vec, b: Vec, start: u64, end: u64) -> u64 {
+            let mut total = a.get(end) +% b.get(end);
+            let mut i = start;
+            while i < end {
+                total +%= a.get(i) *% b.get(i);
+                i +%= 1;
+            }
+            total
+        }
+        fn main() -> u64 {
+            let mut a = Vec.new();
+            let mut b = Vec.new();
+            for i in 0..20 { a.push(0 -% (i +% 3)); b.push(i +% 5); }
+            let mut hits = 0;
+        ",
+    );
+    let mut cases = 0;
+    for start in [0u64, 3, 19] {
+        for end in 0..19u64 {
+            let expected = (start..end).fold(2u64, |s, i| s.wrapping_sub((i + 3) * (i + 5)));
+            src.push_str(&format!(
+                "if dot(mut a, b, {start}, {end}) == {expected} {{ hits += 1; }}\n"
+            ));
+            cases += 1;
+        }
+    }
+    src.push_str("hits }");
+    engines::runs(&src, engines::ALL, &cases.to_string());
+    let words = |s: &str| {
+        compile_to_arm64_jit_words(&parse_module(s).unwrap())
+            .unwrap()
+            .words
+    };
+    // The four accumulators start with MADD X9, X3, X5, X9.
+    assert!(words(&src).contains(&0x9b05_2469));
+    for changed in [
+        src.replace("i +%= 1", "i +%= 2"),
+        src.replace("total +%=", "total +="),
+    ] {
+        assert!(!words(&changed).contains(&0x9b05_2469));
+    }
+}

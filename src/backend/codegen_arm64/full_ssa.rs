@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 
 use crate::backend::codegen_ssa_arm64::conditional;
 mod data;
+mod dot;
 mod inst;
 mod layout;
 mod simd;
@@ -210,6 +211,7 @@ impl Arm64Emitter {
                 continue;
             }
 
+            self.emit_dot_groups(ssa, bb, &layout)?;
             if let Some((p, data)) =
                 conditional::plan(ssa, bb, &layout.val_types, &layout.const_ints)
                     .and_then(|p| layout.cached_vec_data(p.element).map(|data| (p, data)))
