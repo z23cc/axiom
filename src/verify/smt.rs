@@ -92,6 +92,9 @@ pub(crate) fn with_concrete_types(m: &Module) -> Cow<'_, Module> {
     if concrete.items.iter().any(is_extern) {
         crate::opt::c_abi::resolve_c_signatures(concrete.to_mut());
     }
+    if let Some(with_places) = crate::opt::contracts::with_places_for_proof(&concrete) {
+        concrete = Cow::Owned(with_places);
+    }
     if crate::opt::generic_types::has_generic_adts(&concrete) {
         monomorphize_generic_fns(concrete.to_mut(), OnUnknownType::KeepCall);
         crate::opt::generic_types::monomorphize_generic_types(concrete.to_mut());

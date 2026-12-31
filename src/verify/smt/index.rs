@@ -205,7 +205,7 @@ impl<'a> ObligationIndex<'a> {
         }
     }
 
-    /// Whether `ty` itself has a predicate. One inside of `Vec<T>` is not checked.
+    /// Whether `ty` or a type argument in it has a predicate.
     fn is_refined(&self, ty: &TypeExpr) -> bool {
         let mut found = false;
         visit_strings(ty, |name| found |= self.refinements.contains(name));

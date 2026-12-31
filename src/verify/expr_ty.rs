@@ -440,19 +440,25 @@ impl DeclaredTypes {
         variants.is_some_and(|(_, variants)| variants.iter().any(|v| v.name == variant))
     }
 
-    /// The representation type behind aliases and security wrappers.
+    /// The representation type behind aliases and security wrappers. Its type arguments keep the
+    /// names that the program gives them, which can have a condition.
     pub(crate) fn resolve<'t>(&'t self, mut ty: &'t TypeExpr) -> &'t TypeExpr {
         // This ends, because `Aliases` leaves out the ones on a cycle.
         loop {
             ty = match ty {
                 TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => inner,
-                TypeExpr::Named(n) => match self.aliases.target(n) {
+                TypeExpr::Named(n) => match self.aliases.declared(n) {
                     Some(target) => target,
                     None => return ty,
                 },
                 _ => return ty,
             };
         }
+    }
+
+    /// `ty` without the name of any alias, also in its type arguments.
+    pub(crate) fn without_aliases(&self, ty: &TypeExpr) -> TypeExpr {
+        self.aliases.expand(ty)
     }
 
     /// Whether `let b = a` makes `b` and `a` two names of one container, and not two values.
@@ -1026,7 +1032,7 @@ impl<'e> Typer<'_, 'e> {
                 expr: base, field, ..
             } => types.member(&self.expr(base)?, field)?,
             Expr::TableIndex { table, .. } if !types.tables.contains(table) => {
-                container_elem_ty(&self.var(table)??)?
+                container_elem_ty(types.resolve(&self.var(table)??))?
             }
             Expr::TableIndex { table, .. } => TypeExpr::Named(table.clone()),
             Expr::StructLit { name, fields, .. } => {

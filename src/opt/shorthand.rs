@@ -9,14 +9,19 @@
 //! of a value, the value in it and the other branches of an `if` or `match` all decide it. What a
 //! statement leaves open is an error: a later use of a variable never decides its type.
 
+mod places;
+
 use crate::ast::*;
-use crate::opt::generic_types::{parse_generic_inst_str, subst_type_expr};
+use crate::opt::contracts::Refinements;
+use crate::opt::generic_types::{parse_generic_inst_str, subst_type_expr, unlabelled};
 use crate::opt::walk::each_enum;
 use crate::verify::check::{parse_channel_elem_ty, parse_map_kv_tys, Diagnostic};
 use crate::verify::expr_ty::{
     closure_sig, hides_fn, pipeline_elem_ty, vec_elem_arg, vec_elem_ty, DeclaredTypes, TryKind,
     VarTy,
 };
+pub(crate) use places::check_places;
+use places::{Callee, Known};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const CONSTRUCTORS: [&str; 4] = ["Some", "None", "Ok", "Err"];
@@ -123,7 +128,7 @@ fn desugar_fn(decls: &Decls, f: &mut FnDef, this: Option<&TypeExpr>, out: &mut V
     let ret = subst_type_expr(&f.ret_ty, &this);
     let mut pass = Desugar::new(decls, f.name.clone(), Some(ret.clone()));
     for p in &f.params {
-        pass.bind(&p.name, Some(subst_type_expr(&p.ty, &this)));
+        pass.declare(&p.name, Some(subst_type_expr(&p.ty, &this)));
     }
     for e in f.requires.iter_mut() {
         pass.expr(e, Some(&TypeExpr::Bool));
@@ -188,6 +193,7 @@ struct Method {
     target: TypeExpr,
     type_params: Vec<String>,
     sig: Signature,
+    writes_self: bool,
 }
 
 struct Variants {
@@ -204,6 +210,7 @@ struct Decls {
     methods: BTreeMap<(String, String), Vec<Method>>,
     structs: BTreeMap<String, (Vec<String>, Vec<FieldDef>)>,
     enums: BTreeMap<String, Variants>,
+    tables: BTreeMap<String, Vec<FieldDef>>,
 }
 
 fn base_name(ty: &str) -> &str {
@@ -221,6 +228,7 @@ impl Decls {
             methods: BTreeMap::new(),
             structs: BTreeMap::new(),
             enums: BTreeMap::new(),
+            tables: BTreeMap::new(),
         };
         for item in &m.items {
             match item {
@@ -230,10 +238,13 @@ impl Decls {
                 Item::Impl(im) => {
                     for f in &im.methods {
                         let key = (base_name(&im.target_ty).to_string(), f.name.clone());
+                        let first = f.params.first();
                         decls.methods.entry(key).or_default().push(Method {
                             target: TypeExpr::Named(im.target_ty.clone()),
                             type_params: im.type_params.clone(),
                             sig: Signature::of_method(f),
+                            writes_self: first
+                                .is_some_and(|p| p.name == "self" && p.mode == ParamMode::Mut),
                         });
                     }
                 }
@@ -248,6 +259,9 @@ impl Decls {
                         variants: t.variants.clone(),
                     };
                     decls.enums.insert(t.name.clone(), def);
+                }
+                Item::Table(t) => {
+                    decls.tables.insert(t.name.clone(), t.fields.clone());
                 }
                 _ => {}
             }
@@ -327,6 +341,14 @@ struct Desugar<'a> {
     vars: Vec<TypeVar>,
     open: Vec<Open>,
     diagnostics: Vec<Diagnostic>,
+    /// Set by `check_places`, which runs when no shorthand is left.
+    refinements: Option<&'a Refinements>,
+    type_params: Vec<String>,
+    /// What to do right before and right after the current statement.
+    before: Vec<Stmt>,
+    after: Vec<Stmt>,
+    /// The checks of the places that the current call writes to.
+    written: Vec<Stmt>,
 }
 
 /// A variable that stands for operand `nth` of an expression, in place of the expression itself.
@@ -358,6 +380,11 @@ impl<'a> Desugar<'a> {
             vars: Vec::new(),
             open: Vec::new(),
             diagnostics: Vec::new(),
+            refinements: None,
+            type_params: Vec::new(),
+            before: Vec::new(),
+            after: Vec::new(),
+            written: Vec::new(),
         }
     }
 
@@ -374,8 +401,13 @@ impl<'a> Desugar<'a> {
         });
     }
 
-    fn bind(&mut self, name: &str, ty: Option<TypeExpr>) {
+    /// Brings a variable into scope whose type the program writes.
+    fn declare(&mut self, name: &str, ty: Option<TypeExpr>) {
         self.env.push((name.into(), ty));
+    }
+
+    fn bind(&mut self, name: &str, ty: Option<TypeExpr>) {
+        self.declare(name, ty.map(|ty| self.bare(ty)));
     }
 
     fn in_scope(&self, name: &str) -> VarTy {
@@ -621,11 +653,7 @@ impl<'a> Desugar<'a> {
     /// The type of the value of `b`.
     fn block(&mut self, b: &mut Block, expected: Option<&TypeExpr>) -> Option<TypeExpr> {
         let outer = self.env.len();
-        for stmt in &mut b.stmts {
-            let start = self.open.len();
-            self.stmt(stmt);
-            self.settle(start);
-        }
+        self.stmts(&mut b.stmts);
         let ty = match &mut b.tail {
             Some(tail) => self.expr(tail, expected),
             None => Some(TypeExpr::Unit),
@@ -649,14 +677,24 @@ impl<'a> Desugar<'a> {
                 let is_shorthand = self.is_shorthand_value(value);
                 let found = self.expr(value, ty.as_ref());
                 self.settle(start);
-                let found = ty.clone().or_else(|| found.map(|ty| self.known(&ty)));
+                if let Some(ty) = ty {
+                    self.check_variable(name, value, ty, found.as_ref());
+                    self.declare(name, Some(ty.clone()));
+                    return;
+                }
+                let found = found.map(|ty| self.known(&ty));
                 if is_shorthand {
                     // Without it, the variable could only hold this variant.
                     *ty = found.clone();
                 }
                 self.bind(name, found);
             }
-            Stmt::Assign { target, value, .. } => {
+            Stmt::Assign {
+                target,
+                op,
+                value,
+                span,
+            } => {
                 let place = match target {
                     LValue::Var(name, _) => self.in_scope(name).flatten(),
                     LValue::Field { base, field, span } => {
@@ -683,12 +721,13 @@ impl<'a> Desugar<'a> {
                         self.type_of(&place, &[])
                     }
                 };
-                self.expr(value, place.as_ref());
+                let found = self.expr(value, place.as_ref());
+                self.check_assigned(target, op, value, [place, found], *span);
             }
             Stmt::Return { value, .. } => {
                 if let Some(value) = value {
                     let ret = self.ret.clone();
-                    self.expr(value, ret.as_ref());
+                    self.place(value, ret.as_ref(), Known::ToProof);
                 }
             }
             Stmt::Fail { message, .. } => {
@@ -781,7 +820,10 @@ impl<'a> Desugar<'a> {
     /// Replaces the shorthands in `e`, which is in a place of type `expected`. The result is the
     /// type of `e` itself, or `None` if it is not known.
     fn expr(&mut self, e: &mut Expr, expected: Option<&TypeExpr>) -> Option<TypeExpr> {
-        let ty = self.expr_in_place(e, expected)?;
+        let written = self.written.len();
+        let ty = self.expr_in_place(e, expected);
+        self.check_after(e, written, ty.as_ref());
+        let ty = ty?;
         if let Some(expected) = expected {
             let known = [expected, &ty].iter().all(|ty| open_vars(ty).is_empty());
             if !known {
@@ -799,7 +841,12 @@ impl<'a> Desugar<'a> {
         Some(ty)
     }
 
-    fn args(&mut self, args: &mut [CallArg], params: &[TypeExpr]) -> Vec<Option<TypeExpr>> {
+    fn args(
+        &mut self,
+        args: &mut [CallArg],
+        params: &[TypeExpr],
+        callee: Callee,
+    ) -> Vec<Option<TypeExpr>> {
         // The values decide what a closure gets.
         let mut types = vec![None; args.len()];
         for closures in [false, true] {
@@ -809,6 +856,7 @@ impl<'a> Desugar<'a> {
                 }
             }
         }
+        self.check_args(callee, args, params, &types);
         types
     }
 
@@ -907,6 +955,7 @@ impl<'a> Desugar<'a> {
             Expr::Try { expr, .. } => {
                 let place = self.tried_place(expected);
                 let of = [self.expr(expr, place.as_ref())];
+                self.check_early_return(expr, of[0].as_ref());
                 let shape = Expr::Try {
                     expr: Box::new(operand(0)),
                     span,
@@ -935,11 +984,22 @@ impl<'a> Desugar<'a> {
             Expr::VecLit { elems, .. } => {
                 let place = expected.map(|ty| self.known(ty));
                 let place = place.and_then(|ty| self.elem_ty(&ty));
-                let elem = place.unwrap_or_else(|| self.fresh());
-                let of: Vec<_> = elems
-                    .iter_mut()
-                    .map(|e| self.expr(e, Some(&elem)))
+                let is_declared = place.is_some();
+                let mut elem = place.unwrap_or_else(|| self.fresh());
+                let of: Vec<_> = (elems.iter_mut())
+                    .map(|e| {
+                        if is_declared {
+                            return self.element(e, &elem);
+                        }
+                        let found = self.expr(e, Some(&elem));
+                        let ty = self.bare(elem.clone());
+                        self.check_value(e, &ty, found.as_ref(), Known::ToRunOnly);
+                        found
+                    })
                     .collect();
+                if !is_declared {
+                    elem = self.bare(elem);
+                }
                 let (elem, _) = self.follow(&elem);
                 if self.holds_enum(&elem) {
                     // `expr_ty` only has the elements that an engine can compile, and a plain
@@ -971,7 +1031,11 @@ impl<'a> Desugar<'a> {
                 args,
                 ..
             } => match self.in_scope(receiver) {
-                Some(ty) => self.method_call(ty, method, args, span),
+                Some(ty) => {
+                    let ty = self.method_call(ty, method, args, span);
+                    self.check_receiver(&Expr::Var(receiver.clone(), span), method);
+                    ty
+                }
                 None => self.static_call(receiver, method, args, span),
             },
             Expr::MethodCallExpr {
@@ -981,7 +1045,9 @@ impl<'a> Desugar<'a> {
                 ..
             } => {
                 let ty = self.expr(receiver, None);
-                self.method_call(ty, method, args, span)
+                let ty = self.method_call(ty, method, args, span);
+                self.check_receiver(receiver, method);
+                ty
             }
             Expr::Closure { params, body, .. } => {
                 let place = expected.map(|ty| self.known(ty));
@@ -991,7 +1057,8 @@ impl<'a> Desugar<'a> {
                     let ty = sig.as_ref().and_then(|(takes, _)| takes.get(nth));
                     self.bind(name, ty.cloned());
                 }
-                let body_ty = self.expr(body, sig.as_ref().map(|(_, ret)| ret));
+                let ret = sig.as_ref().map(|(_, ret)| ret);
+                let body_ty = self.place(body, ret, Known::ToRunOnly);
                 self.env.truncate(outer);
                 match (sig, body_ty) {
                     (Some((takes, _)), Some(ret)) => {
@@ -1047,7 +1114,8 @@ impl<'a> Desugar<'a> {
                         let param = op.and_then(|op| op.params.get(nth));
                         self.bind(name, param.map(|p| p.ty.clone()));
                     }
-                    self.expr(&mut arm.body, op.map(|op| &op.ret_ty));
+                    let ret = op.map(|op| &op.ret_ty);
+                    self.place(&mut arm.body, ret, Known::ToRunOnly);
                     self.env.truncate(outer);
                 }
                 ty
@@ -1075,7 +1143,12 @@ impl<'a> Desugar<'a> {
             };
             joined = self.type_of(&shape, &[branch.clone(), joined]);
         }
-        joined
+        let known = |ty: &Option<TypeExpr>| ty.as_ref().map(|ty| self.known(ty));
+        if self.refinements.is_none() || rest.iter().all(|ty| known(ty) == known(last)) {
+            return joined;
+        }
+        // Not each branch has the conditions of the others.
+        joined.map(|ty| self.decls.types.without_aliases(&self.known(&ty)))
     }
 
     /// The place of the operand of `?`, whose value goes into `value`: the function decides which
@@ -1265,7 +1338,11 @@ impl<'a> Desugar<'a> {
         for (name, value) in values {
             let field = fields.iter().find(|f| f.name == *name);
             let ty = field.map(|f| subst_type_expr(&f.ty, subst));
-            self.expr(value, ty.as_ref());
+            let known = match field {
+                Some(f) if ty.as_ref() == Some(&f.ty) => Known::ToProof,
+                _ => Known::ToRunOnly,
+            };
+            self.place(value, ty.as_ref(), known);
         }
     }
 
@@ -1314,7 +1391,7 @@ impl<'a> Desugar<'a> {
         subst.extend(outer.clone());
         let params = sig.params.iter().map(|ty| subst_type_expr(ty, &subst));
         let params: Vec<_> = params.collect();
-        self.args(args, &params);
+        self.args(args, &params, Callee::Function(&sig.params));
         subst_type_expr(&sig.ret, &subst)
     }
 
@@ -1326,6 +1403,7 @@ impl<'a> Desugar<'a> {
         span: Span,
     ) -> Option<TypeExpr> {
         let decls = self.decls;
+        let mut kind = Callee::Reader;
         let params = match (self.in_scope(callee), callee) {
             (_, "assert") => vec![TypeExpr::Bool],
             (_, "assert_eq") => vec![self.fresh(); 2],
@@ -1338,16 +1416,20 @@ impl<'a> Desugar<'a> {
             }
             (var, _) => match (var, decls.fns.get(callee), decls.types.extern_fn(callee)) {
                 (Some(Some(ty)), ..) if closure_sig(&ty).is_some() => {
+                    kind = Callee::Value;
                     // The checker only guesses the parameters of a closure in a variable.
                     ty.fn_signature().map_or(Vec::new(), |(params, _)| params)
                 }
                 (Some(ty), ..) if ty.as_ref().is_none_or(|ty| as_var(ty).is_some()) => Vec::new(),
                 (_, Some(sig), _) => return Some(self.call_of(sig, &Subst::new(), args)),
-                (_, None, Some(f)) => f.params.iter().map(|p| p.ty.clone()).collect(),
+                (_, None, Some(f)) => {
+                    kind = Callee::Extern;
+                    f.params.iter().map(|p| p.ty.clone()).collect()
+                }
                 _ => Vec::new(),
             },
         };
-        let of = self.args(args, &params);
+        let of = self.args(args, &params, kind);
         let shape = Expr::Call {
             callee: callee.into(),
             args: operand_args(0, of.len()),
@@ -1372,7 +1454,10 @@ impl<'a> Desugar<'a> {
         let params = op.map_or(Vec::new(), |op| {
             op.params.iter().map(|p| p.ty.clone()).collect()
         });
-        let of = self.args(args, &params);
+        let of = self.args(args, &params, Callee::Value);
+        if method == "insert" {
+            self.check_row(receiver, args, &of);
+        }
         if (receiver, method) == ("Str", "find_byte_opt") {
             return Some(TypeExpr::Named("Option<u64>".into()));
         }
@@ -1429,7 +1514,7 @@ impl<'a> Desugar<'a> {
             }
             let (takes, ret) = self.built_in_method(owner, method);
             if ret.is_some() {
-                self.args(args, &takes);
+                self.args(args, &takes, Callee::of_built_in(method));
                 return ret;
             }
             params = takes;
@@ -1437,6 +1522,7 @@ impl<'a> Desugar<'a> {
         if let ("fold", [init, step]) = (method, &mut *args) {
             // The first value of the accumulator decides its type.
             let init_ty = self.expr(&mut init.expr, None);
+            let init_ty = init_ty.map(|ty| self.bare(ty));
             let elem = owner.as_ref().and_then(|ty| self.elem_ty(&self.known(ty)));
             let sig = match (&init_ty, elem) {
                 (Some(acc), Some(elem)) => Some(fn_type(&[acc.clone(), elem], acc)),
@@ -1445,7 +1531,7 @@ impl<'a> Desugar<'a> {
             self.expr(&mut step.expr, sig.as_ref());
             return init_ty;
         }
-        let mut of = self.args(args, &params);
+        let mut of = self.args(args, &params, Callee::of_built_in(method));
         let shape = Expr::MethodCallExpr {
             receiver: Box::new(operand(of.len())),
             method: method.into(),

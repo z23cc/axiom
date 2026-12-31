@@ -1330,7 +1330,10 @@ impl<'m> AliasSearch<'m> {
 /// by itself has no such type, so it is left out.
 #[derive(Clone, Default)]
 pub(crate) struct Aliases {
+    /// Without the names of other aliases.
     targets: BTreeMap<String, TypeExpr>,
+    /// As the program declares them.
+    declared: BTreeMap<String, TypeExpr>,
     brackets: Brackets,
 }
 
@@ -1338,19 +1341,20 @@ impl Aliases {
     pub(crate) fn of(m: &Module) -> Self {
         let search = AliasSearch::of(m);
         let target = |td: &&RefinementTypeDef| (td.name.clone(), td.base_ty.clone());
-        let mut declared = Aliases {
+        let mut aliases = Aliases {
             targets: search.aliases.values().map(target).collect(),
+            declared: BTreeMap::new(),
             brackets: search.brackets,
         };
         for td in search.cycles.into_iter().flatten() {
-            declared.targets.remove(&td.name);
+            aliases.targets.remove(&td.name);
         }
-        let mut targets = declared.targets.clone();
+        let mut targets = aliases.targets.clone();
         // Each round follows one more name; stop early as soon as expansion converges.
         for _ in 1..targets.len() {
             let mut changed = false;
             for ty in targets.values_mut() {
-                let next = declared.expand(ty);
+                let next = aliases.expand(ty);
                 if next != *ty {
                     *ty = next;
                     changed = true;
@@ -1360,10 +1364,8 @@ impl Aliases {
                 break;
             }
         }
-        Aliases {
-            targets,
-            ..declared
-        }
+        aliases.declared = std::mem::replace(&mut aliases.targets, targets);
+        aliases
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -1372,6 +1374,11 @@ impl Aliases {
 
     pub(crate) fn target(&self, name: &str) -> Option<&TypeExpr> {
         self.targets.get(name)
+    }
+
+    /// The type that the program gives the alias `name`, which can name other aliases.
+    pub(crate) fn declared(&self, name: &str) -> Option<&TypeExpr> {
+        self.declared.get(name)
     }
 
     /// `ty` with the type behind every alias that it names.

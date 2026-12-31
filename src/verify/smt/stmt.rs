@@ -21,6 +21,38 @@ impl<'a> SmtBuilder<'a> {
         Some(value)
     }
 
+    /// The value of a block in an expression. A statement that could return, assign or fail is not
+    /// translated.
+    pub(super) fn eval_block(
+        &mut self,
+        block: &Block,
+        state: &mut SymState,
+        initial: &SymState,
+    ) -> Option<SymVal> {
+        let depth = state.shadowed.len();
+        let followed = block.stmts.iter().try_for_each(|stmt| {
+            match stmt {
+                Stmt::Let {
+                    name, ty, value, ..
+                } => {
+                    let v = self.eval_binding(value, state, initial)?;
+                    self.let_var(name, ty.as_ref(), v, state)?;
+                }
+                Stmt::ExprStmt { expr, .. } => {
+                    self.eval_expr(expr, state, initial)?;
+                }
+                _ => return None,
+            }
+            Some(())
+        });
+        let value = followed.and_then(|()| match &block.tail {
+            Some(tail) => self.eval_binding(tail, state, initial),
+            None => Some(SymVal::Unit),
+        });
+        state.leave_scope(depth);
+        value
+    }
+
     /// Copying an SMT array into another binding loses shared mutations.
     pub(super) fn not_shared(&mut self, expr: &Expr, value: &SymVal) -> Option<()> {
         if value.holds_container() && matches!(expr, Expr::Var(..) | Expr::FieldAccess { .. }) {
@@ -60,6 +92,10 @@ impl<'a> SmtBuilder<'a> {
                 ..
             }) = tail
             {
+                if matches!(**cond, Expr::BoolLit(true, _)) {
+                    out_paths.extend(self.exec_block(then_blk, cur, initial)?);
+                    return Some(());
+                }
                 if arm_has_statements(then_blk) || arm_has_statements(else_blk) {
                     let csmt = self.eval_scalar(cond, &mut cur, initial)?;
                     let (then_state, else_state) = cur.split(&csmt);
@@ -253,7 +289,7 @@ impl<'a> SmtBuilder<'a> {
                         self.unsupported_reason = saved_unsup;
                     }
                     self.unsupported_reason = Some(
-                        "loop without `invariant { ... }` or `decreases` deferred to Tier 2 Deterministic Simulation"
+                        "loop without `invariant { ... }` or `decreases` deferred to Tier 2 Deterministic Simulation: write an `invariant` for it and for each loop inside of it"
                             .into(),
                     );
                     return None;

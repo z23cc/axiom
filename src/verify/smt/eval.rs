@@ -1912,6 +1912,9 @@ impl<'a> SmtBuilder<'a> {
                 else_blk,
                 ..
             } => {
+                if matches!(**cond, Expr::BoolLit(true, _)) {
+                    return self.eval_block(then_blk, state, initial);
+                }
                 // Only the tails are translated. A statement could return, assign or fail.
                 if !then_blk.stmts.is_empty() || !else_blk.stmts.is_empty() {
                     return None;
