@@ -5,11 +5,12 @@ use crate::check::Diagnostic;
 use crate::frontend::fn_key::visit_strings;
 use crate::frontend::namespaces::item_name;
 use crate::frontend::workspace::{
-    parse_import_spec, LoadedWorkspace, Origins, SourceFile, Sources, SOURCE,
+    parse_import_spec, LoadedWorkspace, Origins, SharedWorkspace, SourceFile, Sources, SOURCE,
 };
 use crate::smt::{FnVerification, VerifyStatus};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::Arc;
 
 /// The program around a file that a tool writes again. The tool changes the text of this file only,
@@ -241,12 +242,9 @@ impl LinkedProgram for Loaded {
     }
 }
 
-/// Share only unlinked files. Each candidate owns a fresh name map and linked tree.
 pub(crate) struct SessionProgram {
-    files: BTreeMap<String, Arc<SourceFile>>,
-    aliases: BTreeMap<(String, String), String>,
+    ws: SharedWorkspace,
     names: BTreeMap<String, (String, String)>,
-    merged: Module,
 }
 
 impl SessionProgram {
@@ -255,23 +253,18 @@ impl SessionProgram {
         files: &BTreeMap<String, String>,
         previous: Option<&Self>,
     ) -> Result<Self, String> {
-        let prior = previous.into_iter().flat_map(|p| p.files.values());
-        let ws = Sources::reload_virtual(entry, files, prior)?;
+        let ws = Sources::reload_virtual(entry, files, previous.map(|p| &p.ws))?;
         let names = Loaded::linked_names(&ws.files, &ws.merged);
-        Ok(Self {
-            files: ws.files,
-            names,
-            aliases: ws.aliases,
-            merged: ws.merged,
-        })
+        Ok(Self { ws, names })
     }
 
     pub(super) fn whole(&self) -> &Module {
-        &self.merged
+        &self.ws.merged
     }
 
     fn owned_files(&self) -> BTreeMap<String, SourceFile> {
-        self.files
+        self.ws
+            .files
             .iter()
             .map(|(name, file)| (name.clone(), file.as_ref().clone()))
             .collect()
@@ -279,21 +272,21 @@ impl SessionProgram {
 
     pub(super) fn in_scope(&self, name: &str) -> bool {
         crate::frontend::namespaces::Names::from_files(
-            &self.merged.name,
-            &self.files,
-            &self.aliases,
+            &self.ws.merged.name,
+            &self.ws.files,
+            &self.ws.aliases,
         )
-        .owner(&self.merged.name, name)
+        .owner(&self.ws.merged.name, name)
         .is_some()
     }
 
     pub(super) fn workspace(&self) -> LoadedWorkspace {
         LoadedWorkspace {
             root_dir: PathBuf::new(),
-            entry_module: self.merged.name.clone(),
+            entry_module: self.ws.merged.name.clone(),
             files: self.owned_files(),
-            aliases: self.aliases.clone(),
-            merged: self.merged.clone(),
+            aliases: self.ws.aliases.clone(),
+            merged: self.ws.merged.clone(),
         }
     }
 
@@ -306,15 +299,15 @@ impl SessionProgram {
 
 impl LinkedProgram for SessionProgram {
     fn whole(&self) -> &Module {
-        &self.merged
+        &self.ws.merged
     }
     fn own_items(&self) -> &[Item] {
-        let items = &self.merged.items;
-        &items[items.len() - self.files[&self.merged.name].2.items.len()..]
+        let items = &self.ws.merged.items;
+        &items[items.len() - self.ws.files[&self.ws.merged.name].2.items.len()..]
     }
     fn own_name(&self, joined: &str) -> Option<&str> {
         let (module, name) = self.names.get(joined)?;
-        (*module == self.merged.name).then_some(name)
+        (*module == self.ws.merged.name).then_some(name)
     }
 }
 
@@ -340,12 +333,12 @@ mod session_files {
             "module cost\npub fn fee() -> u64 { 2 }".into(),
         );
         let next = SessionProgram::load("app.ax", &files, Some(&base)).unwrap();
-        assert!(Arc::ptr_eq(&base.files["app"], &next.files["app"]));
+        assert!(Arc::ptr_eq(&base.ws.files["app"], &next.ws.files["app"]));
         assert!(Arc::ptr_eq(
-            &base.files["std_bytes"],
-            &next.files["std_bytes"]
+            &base.ws.files["std_bytes"],
+            &next.ws.files["std_bytes"]
         ));
-        assert!(!Arc::ptr_eq(&base.files["cost"], &next.files["cost"]));
+        assert!(!Arc::ptr_eq(&base.ws.files["cost"], &next.ws.files["cost"]));
         assert_ne!(base.whole(), next.whole());
         let cold = Program::load_virtual("app.ax", &files).unwrap();
         assert_eq!(next.whole(), cold.whole());

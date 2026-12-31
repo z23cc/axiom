@@ -36,27 +36,37 @@ pub fn merge_namespaced_modules_with_aliases(
     files: &Files,
     import_aliases: &BTreeMap<(String, String), String>,
 ) -> Module {
-    merge_files(entry, files, import_aliases)
+    merge_files(entry, files, import_aliases, None).0
 }
 
 pub(crate) fn merge_files<F: std::borrow::Borrow<SourceFile>>(
     entry: &str,
     files: &BTreeMap<String, F>,
     import_aliases: &BTreeMap<(String, String), String>,
-) -> Module {
+    previous: Option<&crate::frontend::workspace::SharedWorkspace>,
+) -> (Module, bool) {
     let mut program = Program::new(entry, files, import_aliases);
     let modules: Vec<&String> = files
         .keys()
         .filter(|name| *name != entry)
         .chain(files.keys().filter(|name| *name == entry))
         .collect();
-    let join = |program: &Program| {
+    let join = |program: &Program, reuse: Option<&crate::frontend::workspace::SharedWorkspace>| {
         let mut items = Vec::new();
         let mut reserved = BTreeSet::new();
         let mut violations = Vec::new();
         for name in &modules {
+            let file = files[*name].borrow();
+            if let Some(old) = reuse {
+                if std::ptr::eq(old.files[*name].as_ref(), file) {
+                    // The module order and item counts were checked before linking.
+                    let start = items.len();
+                    items.extend_from_slice(&old.merged.items[start..start + file.2.items.len()]);
+                    continue;
+                }
+            }
             let mut resolver = Resolver::new(program, name, import_aliases);
-            for item in &files[*name].borrow().2.items {
+            for item in &file.2.items {
                 items.push(resolver.resolved(item));
             }
             violations.append(&mut resolver.violations);
@@ -66,24 +76,35 @@ pub(crate) fn merge_files<F: std::borrow::Borrow<SourceFile>>(
         }
         (items, reserved, violations)
     };
-    let (mut items, reserved, mut visibility_violations) = join(&program);
-    if reserved.iter().any(|name| program.has(entry, name)) {
+    let (mut items, reserved, mut visibility_violations) = join(&program, previous);
+    let collision = reserved.iter().any(|name| program.has(entry, name));
+    if collision {
+        // A changed importer can force entry names to move. Recollect all
+        // reservations, including those from the modules skipped above.
+        let reserved = if previous.is_some() {
+            join(&program, None).1
+        } else {
+            reserved
+        };
         program.name_items(&reserved);
-        (items, _, visibility_violations) = join(&program);
+        (items, _, visibility_violations) = join(&program, None);
     }
 
-    Module {
-        name: entry.to_string(),
-        imports: Vec::new(),
-        items,
-        public_symbols: BTreeSet::new(),
-        private_symbols: BTreeSet::new(),
-        pure_modules: files
-            .values()
-            .flat_map(|file| file.borrow().2.pure_modules.iter().cloned())
-            .collect(),
-        visibility_violations,
-    }
+    (
+        Module {
+            name: entry.to_string(),
+            imports: Vec::new(),
+            items,
+            public_symbols: BTreeSet::new(),
+            private_symbols: BTreeSet::new(),
+            pure_modules: files
+                .values()
+                .flat_map(|file| file.borrow().2.pure_modules.iter().cloned())
+                .collect(),
+            visibility_violations,
+        },
+        !collision,
+    )
 }
 
 /// What the names in the modules of a workspace refer to.

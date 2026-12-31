@@ -17,6 +17,7 @@ pub(crate) struct SharedWorkspace {
     pub files: BTreeMap<String, Arc<SourceFile>>,
     pub aliases: BTreeMap<(String, String), String>,
     pub merged: Module,
+    single_pass: bool,
 }
 
 impl SharedWorkspace {
@@ -152,13 +153,13 @@ impl Sources {
         entry: &str,
         files: &BTreeMap<String, String>,
     ) -> Result<LoadedWorkspace, String> {
-        Ok(Self::reload_virtual(entry, files, std::iter::empty())?.into_owned(Path::new("")))
+        Ok(Self::reload_virtual(entry, files, None)?.into_owned(Path::new("")))
     }
 
-    pub(crate) fn reload_virtual<'a>(
+    pub(crate) fn reload_virtual(
         entry: &str,
         files: &BTreeMap<String, String>,
-        previous: impl Iterator<Item = &'a Arc<SourceFile>>,
+        previous: Option<&SharedWorkspace>,
     ) -> Result<SharedWorkspace, String> {
         validate_virtual_path(entry)?;
         if !files.contains_key(entry) {
@@ -175,7 +176,7 @@ impl Sources {
         let mut loader = Loader::new(&sources, true);
         // Only the unlinked syntax belongs to a single file. Resolve imports
         // and rebuild the joined module even when the importer is unchanged.
-        for file in previous {
+        for file in previous.into_iter().flat_map(|ws| ws.files.values()) {
             let (path, text, _) = file.as_ref();
             if sources.open.get(path) == Some(text) || path.starts_with("<stdlib>") {
                 loader.parsed.insert(path, file);
@@ -190,7 +191,7 @@ impl Sources {
                 ));
             }
         }
-        Ok(loader.link(name))
+        Ok(loader.link(name, previous))
     }
 
     /// Load either a single `.ax` file (recursively resolving `import foo::bar [as alias];`
@@ -332,6 +333,23 @@ pub fn load_workspace(path: &Path) -> Result<LoadedWorkspace, String> {
     Ok(Sources::disk().load(path)?)
 }
 
+// Only function implementations and signatures may differ. The resolver uses
+// a function's name and generic family across modules, never its body or types.
+fn same_namespace(old: &Module, new: &Module) -> bool {
+    old.name == new.name
+        && old.imports == new.imports
+        && old.public_symbols == new.public_symbols
+        && old.private_symbols == new.private_symbols
+        && old.pure_modules == new.pure_modules
+        && old.items.len() == new.items.len()
+        && old.items.iter().zip(&new.items).all(|(a, b)| match (a, b) {
+            (Item::Fn(a), Item::Fn(b)) => {
+                a.name == b.name && a.type_params == b.type_params && a.is_priv == b.is_priv
+            }
+            _ => a == b,
+        })
+}
+
 struct Loader<'a> {
     sources: &'a Sources,
     parsed: BTreeMap<&'a Path, &'a Arc<SourceFile>>,
@@ -356,12 +374,27 @@ impl<'a> Loader<'a> {
     }
 
     fn finish(self, root: &Path, entry: String) -> LoadedWorkspace {
-        self.link(entry).into_owned(root)
+        self.link(entry, None).into_owned(root)
     }
 
-    fn link(self, entry: String) -> SharedWorkspace {
-        let merged = merge_files(&entry, &self.files, &self.aliases);
+    fn link(self, entry: String, previous: Option<&SharedWorkspace>) -> SharedWorkspace {
+        let reusable = previous.filter(|old| {
+            self.files.len() > 1
+                && old.single_pass
+                && old.merged.visibility_violations.is_empty()
+                && old.merged.name == entry
+                && old.aliases == self.aliases
+                && old.files.len() == self.files.len()
+                && self.files.iter().all(|(name, file)| {
+                    old.files.get(name).is_some_and(|prior| {
+                        Arc::ptr_eq(prior, file)
+                            || (prior.0 == file.0 && same_namespace(&prior.2, &file.2))
+                    })
+                })
+        });
+        let (merged, single_pass) = merge_files(&entry, &self.files, &self.aliases, reusable);
         SharedWorkspace {
+            single_pass,
             files: self.files,
             aliases: self.aliases,
             merged,
@@ -817,13 +850,13 @@ mod virtual_reload {
                 "module old_cost\npub fn fee() -> u64 { 1 }".to_string(),
             ),
         ]);
-        let original = Sources::reload_virtual("app.ax", &files, std::iter::empty()).unwrap();
+        let original = Sources::reload_virtual("app.ax", &files, None).unwrap();
         files.insert(
             "cost.ax".into(),
             "module new_cost\npub fn fee() -> u64 { 2 }".into(),
         );
         let reload = |files: &BTreeMap<String, String>| {
-            Sources::reload_virtual("app.ax", files, original.files.values())
+            Sources::reload_virtual("app.ax", files, Some(&original))
         };
         let next = reload(&files).unwrap();
         let cold = Sources::load_virtual("app.ax", &files).unwrap();
