@@ -286,9 +286,9 @@ impl SessionProgram {
     }
 
     pub(super) fn in_scope(&self, name: &str) -> bool {
-        crate::frontend::namespaces::Names::new(
+        crate::frontend::namespaces::Names::from_files(
             &self.merged.name,
-            &self.owned_files(),
+            &self.files,
             &self.aliases,
         )
         .owner(&self.merged.name, name)

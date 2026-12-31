@@ -17,7 +17,8 @@ use crate::verify::check::BUILT_IN;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-type Files = BTreeMap<String, (PathBuf, String, Module)>;
+type SourceFile = (PathBuf, String, Module);
+type Files = BTreeMap<String, SourceFile>;
 
 /// Whether no other module may use the item `name` of `m`: a `priv` one, and once something is
 /// `pub`, each that is not.
@@ -35,6 +36,14 @@ pub fn merge_namespaced_modules_with_aliases(
     files: &Files,
     import_aliases: &BTreeMap<(String, String), String>,
 ) -> Module {
+    merge_files(entry, files, import_aliases)
+}
+
+pub(crate) fn merge_files<F: std::borrow::Borrow<SourceFile>>(
+    entry: &str,
+    files: &BTreeMap<String, F>,
+    import_aliases: &BTreeMap<(String, String), String>,
+) -> Module {
     let mut program = Program::new(entry, files, import_aliases);
     let modules: Vec<&String> = files
         .keys()
@@ -47,7 +56,7 @@ pub fn merge_namespaced_modules_with_aliases(
         let mut violations = Vec::new();
         for name in &modules {
             let mut resolver = Resolver::new(program, name, import_aliases);
-            for item in &files[*name].2.items {
+            for item in &files[*name].borrow().2.items {
                 items.push(resolver.resolved(item));
             }
             violations.append(&mut resolver.violations);
@@ -71,7 +80,7 @@ pub fn merge_namespaced_modules_with_aliases(
         private_symbols: BTreeSet::new(),
         pure_modules: files
             .values()
-            .flat_map(|(_, _, m)| m.pure_modules.iter().cloned())
+            .flat_map(|file| file.borrow().2.pure_modules.iter().cloned())
             .collect(),
         visibility_violations,
     }
@@ -87,6 +96,14 @@ impl<'a> Names<'a> {
     pub fn new(
         entry: &'a str,
         files: &'a Files,
+        aliases: &'a BTreeMap<(String, String), String>,
+    ) -> Self {
+        Self::from_files(entry, files, aliases)
+    }
+
+    pub(crate) fn from_files<F: std::borrow::Borrow<SourceFile>>(
+        entry: &'a str,
+        files: &'a BTreeMap<String, F>,
         aliases: &'a BTreeMap<(String, String), String>,
     ) -> Self {
         Self {
@@ -151,7 +168,7 @@ pub(crate) fn method_symbol(target: &str, method: &str) -> String {
 
 struct Program<'a> {
     entry: &'a str,
-    files: &'a Files,
+    files: BTreeMap<&'a str, &'a Module>,
     definitions: BTreeMap<&'a str, BTreeMap<&'a str, &'a Item>>,
     /// The number of modules with a test of this name.
     tests: BTreeMap<&'a str, usize>,
@@ -170,14 +187,14 @@ struct Program<'a> {
 }
 
 impl<'a> Program<'a> {
-    fn new(
+    fn new<F: std::borrow::Borrow<SourceFile>>(
         entry: &'a str,
-        files: &'a Files,
+        files: &'a BTreeMap<String, F>,
         aliases: &'a BTreeMap<(String, String), String>,
     ) -> Self {
         let mut program = Self {
             entry,
-            files,
+            files: BTreeMap::new(),
             definitions: BTreeMap::new(),
             tests: BTreeMap::new(),
             linked: BTreeSet::new(),
@@ -187,7 +204,9 @@ impl<'a> Program<'a> {
             taken: BTreeSet::new(),
             families: BTreeSet::new(),
         };
-        for (name, (path, _, module)) in files {
+        for (name, file) in files {
+            let (path, _, module) = file.borrow();
+            program.files.insert(name, module);
             if path.starts_with("<stdlib>") && crate::stdlib::is_linked_by_name(name) {
                 program.linked.insert(name);
             }
@@ -208,7 +227,8 @@ impl<'a> Program<'a> {
         }
         let mut methods: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         let mut built_in_methods = BTreeSet::new();
-        for (module, (_, _, parsed)) in files {
+        for (module, file) in files {
+            let parsed = &file.borrow().2;
             let resolver = Resolver::new(&program, module, aliases);
             for item in &parsed.items {
                 let Item::Impl(im) = item else { continue };
@@ -416,20 +436,20 @@ impl<'p, 'a> Resolver<'p, 'a> {
     ) -> Self {
         let mut prefixes = BTreeMap::new();
         let mut imports = BTreeSet::new();
-        for spec in &program.files[module].2.imports {
+        for spec in &program.files[module].imports {
             let (path, alias) = crate::workspace::parse_import_spec(spec);
             let leaf = path.rsplit("::").next().unwrap_or(path);
             let declared = aliases.get(&(module.to_string(), path.to_string()));
-            let Some((target, _)) = [declared.map_or(path, String::as_str), leaf]
+            let Some((&target, _)) = [declared.map_or(path, String::as_str), leaf]
                 .iter()
                 .find_map(|name| program.files.get_key_value(*name))
             else {
                 continue;
             };
             if target != module {
-                imports.insert(target.as_str());
+                imports.insert(target);
             }
-            prefixes.insert(path, target.as_str());
+            prefixes.insert(path, target);
             prefixes.insert(alias.unwrap_or(leaf), target);
         }
         // The name that a module declares gives way to the names that an import binds.
@@ -491,7 +511,7 @@ impl<'p, 'a> Resolver<'p, 'a> {
                         Some(Item::Fn(_) | Item::ExternFn(_))
                     )
             })
-            .filter(|m| self.program.has(m, name) && !is_private(&self.program.files[*m].2, name))
+            .filter(|m| self.program.has(m, name) && !is_private(self.program.files[*m], name))
             .collect()
     }
 
@@ -507,7 +527,7 @@ impl<'p, 'a> Resolver<'p, 'a> {
                 self.report(module, name, NameProblem::Missing);
                 return None;
             }
-            if module != self.module && is_private(&program.files[module].2, name) {
+            if module != self.module && is_private(program.files[module], name) {
                 self.report(module, name, NameProblem::Private);
             }
             return Some((module, name.to_string()));
