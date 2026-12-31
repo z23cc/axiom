@@ -24,6 +24,16 @@ fn fast_size(body: &str, expected: u64) -> u64 {
 #[test]
 fn byte_acceleration_and_map_operations_use_the_compact_runtime() {
     let baseline = fast_size("let mut v = Vec.new(); v.push(42); v.get(0)", 42);
+    #[cfg(target_os = "macos")]
+    let baseline = {
+        let compact = fast_size("let b = Bytes.zeroed(3); b.len()", 3);
+        assert!(
+            baseline + 16384 < compact,
+            "basic={baseline}, compact={compact}"
+        );
+        assert!(compact < 128 * 1024, "compact={compact}");
+        compact
+    };
     // Allow one payload page for extra call sites, plus the Mach-O signature hashes.
     let allowance = if cfg!(target_os = "macos") {
         16384 + 4 * 32

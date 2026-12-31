@@ -2,6 +2,7 @@ use super::*;
 use crate::backend::native_obj::sign;
 use crate::sha256::sha256_bytes;
 
+const BASIC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-macos-basic"));
 const SMALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-macos-small"));
 const MAC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-macos"));
 const METAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-metal"));
@@ -171,24 +172,33 @@ fn move_tables(header: &mut [u8], commands: &[(u32, usize)], shift: u32) -> Resu
     Ok(())
 }
 
+fn select_runtime(object: &Mach<'_>, metal: bool) -> Result<(Mach<'static>, Symbols<'static>)> {
+    let (table, names) = object.symbols()?;
+    'pick: for data in [BASIC, SMALL] {
+        let image = Mach::read(data, 2)?;
+        let exports = image.exports()?;
+        for sym in table.as_chunks::<16>().0 {
+            if sym[4] == 1 {
+                let name = string(names, u32_at(sym, 0)?)?;
+                if !exports.contains_key(name.strip_prefix('_').unwrap_or(name)) {
+                    continue 'pick;
+                }
+            }
+        }
+        return Ok((image, exports));
+    }
+    // The full runtime's relocation step reports any unresolved symbol.
+    let image = Mach::read(if metal { METAL } else { MAC }, 2)?;
+    let exports = image.exports()?;
+    Ok((image, exports))
+}
+
 pub(super) fn link(obj: &[u8], metal: bool) -> Result<(Vec<u8>, u64)> {
     let object = Mach::read(obj, 1)?;
     if MAC.is_empty() {
         return Err("ARM64 runtime linking requires a macOS arm64 compiler build".into());
     }
-    let mut image = Mach::read(SMALL, 2)?;
-    let mut exports = image.exports()?;
-    let (table, names) = object.symbols()?;
-    for sym in table.as_chunks::<16>().0 {
-        if sym[4] == 1 {
-            let name = string(names, u32_at(sym, 0)?)?;
-            if !exports.contains_key(name.strip_prefix('_').unwrap_or(name)) {
-                image = Mach::read(if metal { METAL } else { MAC }, 2)?;
-                exports = image.exports()?;
-                break;
-            }
-        }
-    }
+    let (image, exports) = select_runtime(&object, metal)?;
     let runtime = image.data;
     let text = image.segment("__TEXT")?;
     let payload = image.segment("__AXIOM")?;

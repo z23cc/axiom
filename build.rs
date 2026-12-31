@@ -152,70 +152,73 @@ fn bundle_fast_runtime(out: &Path, os: &str, cc: &str, sources: &[(&str, PathBuf
     };
     // Keep common entry points and let the platform linker retain their
     // transitive dependencies. The object linker checks actual exports.
-    let compact = |cmd: &mut Command, apple: bool| {
+    const BASIC: &[&str] = &[
+        "io_set_args",
+        "program_end",
+        "fault",
+        "print_ret_u64",
+        "vec_with_capacity",
+        "vec_new",
+        "vec_drop",
+        "vec_clear",
+        "vec_push",
+        "vec_get",
+        "vec_set",
+        "vec_len",
+        "vec_zeroed",
+        "vec_sum",
+        "vec_get_unchecked",
+        "vec_set_unchecked",
+    ];
+    const EXTRA: &[&str] = &[
+        "arena_enter",
+        "arena_exit",
+        "print_ret_bool",
+        "print_ret_f64",
+        "print_ret_i64",
+        "console_bool",
+        "console_f64",
+        "console_i64",
+        "console_u64",
+        "console_str",
+        "console_end",
+        "checked_reduce",
+        "vec_sort",
+        "vec_reserve",
+        "vec_u8_zeroed",
+        "vec_u8_new",
+        "vec_u8_with_capacity",
+        "vec_u8_crc32c",
+        "vec_u8_crc32",
+        "vec_u8_to_base64",
+        "vec_u8_from_base64",
+        "vec_u8_sha256",
+        "str_len",
+        "vec_u8_drop",
+        "vec_u8_get",
+        "vec_u8_set",
+        "vec_u8_get_unchecked",
+        "vec_u8_set_unchecked",
+        "vec_u8_push",
+        "vec_u8_len",
+        "map_new",
+        "map_with_capacity",
+        "map_remove",
+        "map_reserve",
+        "map_drop",
+        "map_set",
+        "map_get",
+        "map_has",
+        "map_len",
+    ];
+    let compact = |cmd: &mut Command, apple: bool, extra: &[&str]| {
         let prefix = if apple { "_" } else { "" };
         cmd.arg(if apple {
             "-Wl,-dead_strip"
         } else {
             "-Wl,--gc-sections"
         });
-        for suffix in [
-            "io_set_args",
-            "program_end",
-            "fault",
-            "arena_enter",
-            "arena_exit",
-            "print_ret_bool",
-            "print_ret_f64",
-            "print_ret_i64",
-            "print_ret_u64",
-            "console_bool",
-            "console_f64",
-            "console_i64",
-            "console_u64",
-            "console_str",
-            "console_end",
-            "vec_new",
-            "vec_drop",
-            "vec_clear",
-            "vec_with_capacity",
-            "vec_zeroed",
-            "vec_sum",
-            "checked_reduce",
-            "vec_sort",
-            "vec_reserve",
-            "vec_u8_zeroed",
-            "vec_u8_new",
-            "vec_u8_with_capacity",
-            "vec_u8_crc32c",
-            "vec_u8_crc32",
-            "vec_u8_to_base64",
-            "vec_u8_from_base64",
-            "vec_u8_sha256",
-            "str_len",
-            "vec_u8_drop",
-            "vec_u8_get",
-            "vec_u8_set",
-            "vec_u8_get_unchecked",
-            "vec_u8_set_unchecked",
-            "vec_u8_push",
-            "vec_u8_len",
-            "vec_push",
-            "vec_get",
-            "vec_set",
-            "vec_get_unchecked",
-            "vec_set_unchecked",
-            "vec_len",
-            "map_new",
-            "map_with_capacity",
-            "map_remove",
-            "map_reserve",
-            "map_drop",
-            "map_set",
-            "map_get",
-            "map_has",
-            "map_len",
-        ] {
+        for suffix in BASIC.iter().chain(extra) {
             cmd.arg(format!("-Wl,-u,{prefix}axiom_{suffix}"));
         }
     };
@@ -227,6 +230,7 @@ fn bundle_fast_runtime(out: &Path, os: &str, cc: &str, sources: &[(&str, PathBuf
         if !mac {
             if !metal {
                 fs::write(out.join("fast-macos-small"), []).unwrap();
+                fs::write(out.join("fast-macos-basic"), []).unwrap();
             }
             fs::write(out.join(name), []).unwrap();
             continue;
@@ -246,7 +250,11 @@ fn bundle_fast_runtime(out: &Path, os: &str, cc: &str, sources: &[(&str, PathBuf
                     small.arg(obj);
                 }
             }
-            compact(&mut small, true);
+            let mut basic = Command::new(cc);
+            basic.args(small.get_args());
+            compact(&mut basic, true, &[]);
+            link(&mut basic, "fast-macos-basic");
+            compact(&mut small, true, EXTRA);
             link(&mut small, "fast-macos-small");
         }
         for (source, obj) in sources {
@@ -302,7 +310,7 @@ fn bundle_fast_runtime(out: &Path, os: &str, cc: &str, sources: &[(&str, PathBuf
             "-lpthread",
         ]);
         if small {
-            compact(&mut cmd, false);
+            compact(&mut cmd, false, EXTRA);
         } else {
             cmd.arg("-Wl,--no-gc-sections");
         }
