@@ -3,46 +3,45 @@
 //! the share of that one. A value of a type that the program declares has one owner.
 
 use super::*;
+use crate::opt::mono::loop_vectors::Names;
 use crate::opt::operands::{is_place, operands, Role};
-use crate::opt::shorthand::{each_part, each_stmt_part, Part};
+use crate::opt::walk::{expr_parts, stmt_parts, Part};
 
 /// The variables of a function whose value does not stay with one name.
 #[derive(Default)]
 pub(in crate::opt) struct Handles {
     /// They can get another value: from an assignment, or from a function that has them as `mut`.
     pub(super) replaced: BTreeSet<String>,
-    /// The same, or a field or an element of them can.
-    pub(super) changed: BTreeSet<String>,
     /// The types of all variables that can own something. No two of them have the same name.
     pub(super) types: BTreeMap<String, TypeExpr>,
+    /// All variables, with their types as far as they are known.
+    pub(super) variables: Env,
+    /// The variables that can stand for the vector of another one.
+    pub(super) names: Names,
+    /// Whether something in the function can end a container that somebody reads.
+    pub(super) can_end: bool,
 }
 
 impl Handles {
     pub(super) fn of(body: &mut Block) -> Self {
-        let mut handles = Handles::default();
+        let mut handles = Handles {
+            names: Names::of(body),
+            ..Handles::default()
+        };
         handles.block(body);
         handles
     }
 
     fn block(&mut self, blk: &mut Block) {
         for stmt in &mut blk.stmts {
-            match stmt {
-                Stmt::Assign {
-                    target: LValue::Var(name, _),
-                    ..
-                } => {
-                    self.replaced.insert(name.clone());
-                    self.changed.insert(name.clone());
-                }
-                Stmt::Assign {
-                    target: LValue::Index { base, .. },
-                    ..
-                } => {
-                    self.changed.insert(base.clone());
-                }
-                _ => {}
+            if let Stmt::Assign {
+                target: LValue::Var(name, _),
+                ..
+            } = stmt
+            {
+                self.replaced.insert(name.clone());
             }
-            each_stmt_part(stmt, &mut |mut part| {
+            stmt_parts(stmt, &mut |mut part| {
                 // A statement has no reader for its block's result. Give it ordinary
                 // expression-statement cleanup before collecting moves and escapes.
                 if let Part::Block(block) = &mut part {
@@ -64,19 +63,6 @@ impl Handles {
             Part::Expr(e) => e,
             Part::Block(blk) => return self.block(blk),
         };
-        // These drop a value of a map.
-        let drops = |method: &str| matches!(method, "set" | "remove" | "clear");
-        match e {
-            Expr::MethodCall {
-                receiver, method, ..
-            } if drops(method) => {
-                self.changed.insert(receiver.clone());
-            }
-            Expr::MethodCallExpr {
-                receiver, method, ..
-            } if drops(method) => self.changed.extend(projection_root(receiver).cloned()),
-            _ => {}
-        }
         match e {
             Expr::Call { args, .. }
             | Expr::MethodCall { args, .. }
@@ -85,12 +71,11 @@ impl Handles {
                     if let Expr::Var(name, _) = peel_transparent(&arg.expr) {
                         self.replaced.insert(name.clone());
                     }
-                    self.changed.extend(projection_root(&arg.expr).cloned());
                 }
             }
             _ => {}
         }
-        each_part(e, &mut |part| self.part(part));
+        expr_parts(e, &mut |part| self.part(part));
     }
 }
 
@@ -237,78 +222,74 @@ impl Scope<'_, '_> {
         (ip.declared_types).has_part(ty, &|ty| ip.counts_owners(ty))
     }
 
-    /// Whether changing one of `names` could invalidate a container read by `e`.
-    fn reads_any(&self, e: &Expr, names: &BTreeSet<String>) -> bool {
-        if names.is_empty() {
-            return false;
-        }
-        let reads_owner =
-            || is_place(peel_transparent(e)) || self.provenance(e) == Provenance::Borrowed;
-        let mut used = BTreeSet::new();
-        collect_all_vars_in_expr(e, &mut used);
-        // A later argument can replace the slot through another name for
-        // the same container. The element needs its own share across the call.
-        (!used.is_disjoint(names) || self.pass.ip.reads_owned_element(e, &self.vars.types))
-            && reads_owner()
+    /// Whether `e` gives a container that somebody else owns.
+    fn reads_container(&self, e: &Expr) -> bool {
+        (projection_root(e).is_some() || self.provenance(e) != Provenance::Owned)
             && self.ty(e).is_some_and(|ty| self.has_container(&ty))
     }
 
-    /// For each operand of `e` the variables that a later one, or an arm, gives another container.
-    /// The last operand comes first.
-    fn changed_after(&self, e: &mut Expr) -> Vec<BTreeSet<String>> {
-        if self.pass.ip.handles.changed.is_empty() {
+    /// Which operands of `e` read a container that can end before `e` is done: through a later
+    /// operand, in the guards and the arms of a `match`, or in the function that `e` calls.
+    pub(super) fn replaced_operands(&self, e: &mut Expr) -> Vec<bool> {
+        if !self.pass.ip.handles.can_end {
             return Vec::new();
         }
-        let mut later = Handles::default();
-        if let Expr::Match { arms, .. } = e {
-            (arms.iter_mut()).for_each(|arm| later.part(Part::Expr(&mut arm.body)));
+        let reads = operands(e).into_iter();
+        let reads: Vec<_> = reads
+            .map(|(operand, role)| role != Role::InPlace && self.reads_container(operand))
+            .collect();
+        if !reads.contains(&true) {
+            return Vec::new();
         }
-        let mut after = Vec::new();
-        for (operand, _) in operands(e).into_iter().rev() {
-            after.push(later.changed.clone());
+        let finder = || Finder {
+            ip: self.pass.ip,
+            types: &self.vars.types,
+            found: Endings::default(),
+        };
+        let mut inside = finder();
+        inside.expr(e);
+        if let Expr::Match { arms, .. } = e {
+            for arm in arms {
+                (arm.guard.iter_mut()).for_each(|guard| inside.part(Part::Expr(guard)));
+                inside.part(Part::Expr(&mut arm.body));
+            }
+        }
+        let mut later = finder();
+        let mut ending = Vec::new();
+        for ((operand, role), reads) in operands(e).into_iter().zip(reads).rev() {
+            // `e` itself needs a place as it is, to change it.
+            let in_e = role == Role::Value && inside.found.can_end(operand);
+            ending.push(reads && (in_e || later.found.can_end(operand)));
             later.part(Part::Expr(operand));
         }
-        after
-    }
-
-    /// Which operands of `e` read a container that a later one, or the function that `e` calls,
-    /// replaces.
-    pub(super) fn replaced_operands(&self, e: &mut Expr) -> Vec<bool> {
-        let mut after = self.changed_after(e);
-        let mut called = BTreeSet::new();
-        if let Expr::Call { args, .. }
-        | Expr::MethodCall { args, .. }
-        | Expr::MethodCallExpr { args, .. } = e
-        {
-            let changed = args.iter().filter(|arg| arg.mode == ParamMode::Mut);
-            called.extend(changed.filter_map(|arg| projection_root(&arg.expr).cloned()));
-        }
-        if called.is_empty() && after.iter().all(BTreeSet::is_empty) {
-            return Vec::new();
-        }
-        let operands = operands(e).into_iter();
-        operands
-            .map(|(operand, role)| {
-                let mut names = after.pop().unwrap_or_default();
-                if role == Role::Value {
-                    names.extend(called.iter().cloned());
-                }
-                self.reads_any(operand, &names)
-            })
-            .collect()
+        ending.reverse();
+        ending
     }
 
     /// Puts the container that `operand` reads into a variable, with an owner for the statement.
     pub(super) fn keep(&mut self, operand: &mut Expr) {
         let Some(ty) = self.ty(operand) else { return };
         let span = operand.span();
+        if let Some(ctor) = self.ctor(operand, None) {
+            // Only some branches give a new value. The others read one that needs a share.
+            let is_container = self.pass.ip.counts_owners(&ty);
+            self.hoist_temp(operand, ctor, is_container, false);
+            if !is_container {
+                self.keep_parts(operand.clone(), &ty);
+            }
+            return;
+        }
         let name = self.new_name("__ax_ord_");
         let mut value = std::mem::replace(operand, Expr::Var(name.clone(), span));
         self.eval(&mut value, true, span);
         self.define(&name, Some(ty.clone()), value, span);
         self.vars.borrowed.insert(name.clone());
+        self.keep_parts(Expr::Var(name, span), &ty);
+    }
+
+    fn keep_parts(&mut self, of: Expr, ty: &TypeExpr) {
         let mut then = Vec::new();
-        let owners = self.own_parts(Expr::Var(name, span), &ty, &mut then);
+        let owners = self.own_parts(of, ty, &mut then);
         self.out.extend(then);
         self.temps.extend(owners);
     }

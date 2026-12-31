@@ -17,6 +17,14 @@ fn size(x: T) -> u64 { SIZE }
 fn noise() { let a = row(7); let b = row(9); let c = cell(5); }
 fn wipe(mut m: Map<u64, T>) -> u64 { m.clear(); noise(); 1 }
 fn both(x: T, n: u64) -> u64 { size(x) + n }
+fn same(n: u64) -> u64 { n }
+struct Net { items: Vec<T> }
+trait Step { fn step(mut self) -> u64; }
+impl Step for Net { fn step(mut self) -> u64 { swap(mut self.items) } }
+fn swap(mut v: Vec<T>) -> u64 { v.set(0, new(2)); noise(); 1 }
+fn swapped(mut v: Vec<T>) -> bool { swap(mut v) == 1 }
+fn cut(mut row: Vec<u64>) -> u64 { row = [9]; noise(); 1 }
+fn cleared(mut m: Map<u64, T>) -> bool { wipe(mut m) == 1 }
 ";
 
 const TYPES: &[[&str; 3]] = &[
@@ -139,6 +147,100 @@ fn a_value_from_a_map_stays_when_the_map_drops_it() {
     // The checker lets no variable have a struct or an enum from `m[1]`.
     let turn = "let mut m = Map<u64, T>.new(); m[1] = new(4); let x = m[1]; m[1] = new(3); noise(); size(x)";
     gives(TYPES[0], &[turn], 4);
+}
+
+/// A later part of the statement can replace an element that an earlier part reads.
+#[test]
+fn a_reader_has_its_element_until_the_statement_ends() {
+    let vec = "let mut v: Vec<T> = Vec.new(); v.push(new(3)); v.push(new(3)); ";
+    let turns = [
+        "both(v[0], swap(mut v))",
+        "both(v.get(0), same(same(swap(mut v))))",
+        "both(v[0], if swapped(mut v) { 1 } else { 9 })",
+        "let k = v.len(); both(if k == 2 { v[0] } else { new(9) }, swap(mut v))",
+        "let k = v.len(); both(if k == 3 { v[0] } else { new(3) }, swap(mut v))",
+        "let f = || swap(mut v); both(v[0], f())",
+        "size(v[0]) + size(v[1]) + both(v[0], swap(mut v)) - 6",
+        "let mut net = new Net { items: v }; both(net.items.get(0), net.step())",
+        "let mut grid: Vec<Vec<T>> = Vec.new(); grid.push(v); both(grid.get(0).get(0), swap(mut grid[0]))",
+    ]
+    .map(|turn| format!("{vec}{turn}"));
+    let turns: Vec<_> = turns.iter().map(String::as_str).collect();
+    for ty in TYPES {
+        gives(*ty, &turns, 4 * turns.len());
+    }
+}
+
+#[test]
+fn a_row_stays_when_a_later_argument_replaces_it() {
+    let turns = [
+        "let mut v: Vec<Vec<u64>> = Vec.new(); v.push(row(3)); both(v[0], cut(mut v[0]))",
+        "let mut v: Vec<Vec<u64>> = Vec.new(); v.push(row(3)); v[0].get(same(swap(mut v))) + 1",
+        "let mut v = row(3); both(v, cut(mut v))",
+    ];
+    gives(TYPES[0], &turns, 4 * turns.len());
+}
+
+/// The guards run before the arm that reads the payload.
+#[test]
+fn a_payload_stays_through_the_guards_and_the_arm() {
+    let vec = "let mut v: Vec<T> = Vec.new(); v.push(new(4));";
+    let map = "let mut m = Map<u64, T>.new(); m.set(1, new(4));";
+    let turns = [
+        format!("{vec} match v[0] {{ Some(p) if swapped(mut v) => p.len(), Some(p) => 9, None => 0 }}"),
+        format!("{vec} match v.get(0) {{ Some(p) if !swapped(mut v) => 9, Some(p) => p.len(), None => 0 }}"),
+        format!("{map} match m.get(1) {{ Some(p) if cleared(mut m) => p.len(), Some(p) => 9, None => 0 }}"),
+        format!("{vec} match v[0] {{ Some(p) => swap(mut v) + p.len() - 1, None => 0 }}"),
+    ];
+    let turns: Vec<_> = turns.iter().map(String::as_str).collect();
+    gives(TYPES[3], &turns, 4 * turns.len());
+}
+
+/// A turn can replace its own element and one that comes later.
+#[test]
+fn a_loop_has_each_element_from_its_start() {
+    let vec = "let mut v: Vec<T> = Vec.new(); v.push(new(1)); v.push(new(3)); let mut s = 0; ";
+    let turns = [
+        "for x in v { v.set(0, new(5)); noise(); s += size(x); } s",
+        "for x in v { v.set(1, new(5)); noise(); s += size(x); } s",
+        "for x in v { v[1] = new(5); noise(); s += size(x); } s",
+        "for x in v { swap(mut v); s += size(x); } s",
+        "for x in v { v.set(1, new(5)); s += size(x); if s == 4 { return s; } } 9",
+        "for x in v { v.set(1, new(5)); s += size(x); if s == 1 { continue; } break; } s",
+        "for i in 0..2 { for x in v { if i == 0 { v.set(1, new(3)); } s += size(x); } } s / 2",
+    ]
+    .map(|turn| format!("{vec}{turn}"));
+    let turns: Vec<_> = turns.iter().map(String::as_str).collect();
+    for ty in TYPES {
+        gives(*ty, &turns, 4 * turns.len());
+    }
+    // A function can give a row of the vector another value.
+    let turns = [
+        "for x in v { cut(mut v[1]); s += size(x); } s",
+        "for x in v { cut(mut v[1]); s += size(x); } swap(mut v); s",
+        "let mut w = v; for x in v { cut(mut w[1]); s += size(x); } s",
+    ]
+    .map(|turn| format!("{vec}{turn}"));
+    let turns: Vec<_> = turns.iter().map(String::as_str).collect();
+    gives(TYPES[0], &turns, 4 * turns.len());
+}
+
+/// A `Tensor` has its memory outside of the interpreter.
+#[test]
+fn a_tensor_stays_when_its_place_gets_another_one() {
+    let items = "fn t(n: u64) -> Tensor { Tensor.fill(n, 1, 1.0) }
+        fn both(x: Tensor, n: u64) -> u64 { x.rows() * 10 + n }
+        struct Net { w: Vec<Tensor> }
+        impl Net { fn step(mut self) -> u64 { self.w.set(0, t(5)); 1 } }
+        fn swap(mut v: Vec<Tensor>) -> u64 { v.set(0, t(5)); 1 }";
+    let cases = [
+        ("let mut v: Vec<Tensor> = Vec.new(); v.push(t(3)); both(v[0], swap(mut v))", 31),
+        ("let mut n = new Net { w: [t(3)] }; both(n.w.get(0), n.step())", 31),
+        ("let mut v = [t(3), t(4)]; let mut s = 0; for x in v { v.set(0, t(5)); s += x.rows(); } s", 7),
+        ("let mut v = [t(3), t(4)]; let mut s = 0; for x in v { v.set(1, t(5)); s += x.rows(); } s", 7),
+        ("let mut v = [[t(3)], [t(4)]]; let mut s = 0; for x in v { v.set(1, [t(5)]); s += x[0].rows(); } s", 7),
+    ];
+    runs(&engines::all_cases(items, "", &cases), ALL, "5");
 }
 
 /// `Log` has the number of each value in the order of the drops.

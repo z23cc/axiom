@@ -954,11 +954,7 @@ pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats)
             _ => None,
         })
         .collect();
-    let is_container = |ty: &TypeExpr| types.is_container(ty);
-    let calls_change = m.items.iter().any(|item| match item {
-        Item::Table(t) => (t.fields.iter()).any(|c| types.has_part(&c.ty, &is_container)),
-        _ => false,
-    });
+    let calls_change = loop_vectors::calls_change(m, &types);
     let mut bodies: Vec<(&[Param], Option<&str>, &mut Block)> = Vec::new();
     for item in &mut m.items {
         match item {

@@ -80,7 +80,7 @@ pub(super) fn process_block(
 ) {
     let ip = pass.ip;
     let stmts = std::mem::take(&mut blk.stmts);
-    blk.stmts = bind_loop_vecs(stmts, &ip.handles.replaced, &mut pass.counts.names);
+    blk.stmts = bind_loop_vecs(stmts, ip, &mut pass.counts.names);
     // The block can declare the container that something in it moves into.
     let mut merged;
     let types = if ip.handles.types.is_empty() {

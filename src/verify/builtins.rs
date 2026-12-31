@@ -55,6 +55,12 @@ impl Op {
         }
     }
 
+    /// Whether an element of the receiver can end. An operation that only adds elements keeps the
+    /// others, and a callback can do anything.
+    fn can_end_element(&self) -> bool {
+        self.mutates && !matches!(self.name, "push" | "reserve") || self.params.contains(&"Fn")
+    }
+
     /// The type of the argument `nth`, if it is the same for each receiver.
     pub(crate) fn param_ty(&self, nth: usize) -> Option<TypeExpr> {
         let name = self.params.get(nth)?.trim_end_matches('?');
@@ -122,6 +128,15 @@ pub fn lookup(owner: &str, name: &str, module: bool) -> Option<&'static Op> {
     let family = family(owner, module);
     let op = BY_NAME.get(&(module, family, name)).copied();
     op.filter(|op| is_offered(op, owner, family))
+}
+
+/// Whether `method` is known to keep every element of a container of the type `owner`. The passes
+/// also call vector operations that a program cannot call on each type of vector.
+pub(crate) fn keeps_elements(owner: &str, method: &str) -> bool {
+    let method = method.strip_suffix("_unchecked").unwrap_or(method);
+    let of_vectors = || vec_elem_ty(owner).and_then(|_| lookup("Vec", method, false));
+    let op = lookup(owner, method, false).or_else(of_vectors);
+    op.is_some_and(|op| !op.can_end_element())
 }
 
 pub fn is_module(owner: &str) -> bool {

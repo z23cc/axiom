@@ -1,6 +1,8 @@
 //! Gives each variable of a function a name of its own, and each vector of a `for` a variable.
 
 use super::*;
+use crate::opt::generic_fns::lookup;
+use crate::opt::mono::loop_vectors::LoopBody;
 
 /// Renames the free variable `from` of `e` to `to`. What `e` itself binds under one of these names
 /// gets a new name, so it cannot hide the variable.
@@ -305,23 +307,62 @@ pub(super) fn alpha_rename_expr(
     }
 }
 
-/// Gives the vector of each `for` a variable in front of the loop, which owns it. The body of the
-/// loop can replace the ones in `replaced`.
+/// Gives the vector of each `for` a variable in front of the loop, which owns it. If the body can
+/// change an element, the loop runs over a copy that has a share of each one, as in compiled code.
 pub(super) fn bind_loop_vecs(
     stmts: Vec<Stmt>,
-    replaced: &BTreeSet<String>,
+    ip: &InterprocInfo,
     counter: &mut usize,
 ) -> Vec<Stmt> {
     let mut out = Vec::with_capacity(stmts.len());
     for mut stmt in stmts {
-        if let Stmt::ForIn { iter, .. } = &mut stmt {
-            if !matches!(iter, Expr::Var(name, _) if !replaced.contains(name)) {
+        if let Stmt::ForIn {
+            iter, body, span, ..
+        } = &mut stmt
+        {
+            let vars = &ip.handles.variables;
+            let ty = ip.declared_types.expr_ty(iter, &lookup(vars));
+            let copies = ip.copies_loop_vecs
+                && ty.as_ref().is_some_and(|ty| ip.owned_element(ty).is_some())
+                && LoopBody {
+                    names: &ip.handles.names,
+                    types: &ip.declared_types,
+                    vars,
+                    vector: iter,
+                    ty: ty.as_ref(),
+                    calls_change: ip.calls_change,
+                }
+                .changes_vector(body);
+            if !matches!(iter, Expr::Var(name, _) if !ip.handles.replaced.contains(name)) {
                 out.push(bind_loop_input(iter, counter));
+            }
+            if copies {
+                *counter += 1;
+                let name = format!("{LOOP_SNAPSHOT}{counter}");
+                let of = std::mem::replace(iter, Expr::Var(name.clone(), *span));
+                out.push(copy_all(name, ty, of, *span));
             }
         }
         out.push(stmt);
     }
     out
+}
+
+/// `let name: ty = of.slice(0, of.len())`
+fn copy_all(name: String, ty: Option<TypeExpr>, of: Expr, span: Span) -> Stmt {
+    let call = |method: &str, args: Vec<Expr>| Expr::MethodCallExpr {
+        receiver: Box::new(of.clone()),
+        method: method.into(),
+        args: args.into_iter().map(CallArg::read).collect(),
+        span,
+    };
+    Stmt::Let {
+        mutable: false,
+        name,
+        ty,
+        value: call("slice", vec![Expr::IntLit(0, span), call("len", vec![])]),
+        span,
+    }
 }
 
 /// Replaces `e` by a variable, and returns the statement that gives it the value of `e`.

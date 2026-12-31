@@ -124,12 +124,12 @@ pub(crate) fn lower_with_drops(m: &mut Module, target: Target<'_>) -> MonoStats 
         }
     }
 
-    let insert = crate::opt::drop_pass::insert_deterministic_drops;
     if let Target::Proof { sources } = target {
-        *sources = crate::smt::write_drops(m, insert);
+        *sources = crate::smt::write_drops(m, crate::opt::drop_pass::insert_deterministic_drops);
         m.items.extend(open_impls);
     } else {
-        (stats.auto_drops_inserted, stats.ownership_moves_tracked) = insert(m);
+        (stats.auto_drops_inserted, stats.ownership_moves_tracked) =
+            crate::opt::drop_pass::insert_drops_to_run(m);
     }
 
     if code && !scalar {
@@ -260,7 +260,7 @@ mod closures;
 mod comptime;
 mod ergonomics;
 pub(super) mod helper_uses;
-mod loop_vectors;
+pub(super) mod loop_vectors;
 mod pipelines;
 mod traits;
 

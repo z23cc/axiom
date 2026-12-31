@@ -151,13 +151,7 @@ impl Elements<'_> {
             "set" | "set_unchecked" if source == VECTOR => "set",
             // A mutating for-in loop copies the vector words. Its snapshot needs
             // a share of each row before the loop can replace any original.
-            "slice"
-                if source == VECTOR
-                    && matches!(kind, OwnedKind::Custom(_))
-                    && !self.ip.has_user_drop(&elem) =>
-            {
-                "snapshot"
-            }
+            "slice" if source == VECTOR && !self.ip.has_user_drop(&elem) => "snapshot",
             "values" | "set" | "remove" | "clear" if source == MAP => method,
             _ => return None,
         };

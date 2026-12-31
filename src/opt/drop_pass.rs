@@ -6,6 +6,7 @@ mod collect;
 mod desugar;
 mod elements;
 mod emit;
+mod endings;
 mod hoist;
 mod provenance;
 mod shares;
@@ -74,6 +75,7 @@ pub(super) const LOOP_SNAPSHOT: &str = "$forin_c_";
 use collect::*;
 use desugar::*;
 use emit::*;
+use endings::*;
 use hoist::*;
 use provenance::*;
 use shares::*;
@@ -184,6 +186,10 @@ pub(super) struct InterprocInfo {
     pub(super) static_methods: BTreeSet<(String, String)>,
     pub(super) fn_names: BTreeSet<String>,
     pub(super) table_names: BTreeSet<String>,
+    callees: Callees,
+    copies_loop_vecs: bool,
+    /// Whether a call can change a vector that it does not get.
+    calls_change: bool,
     /// About the function that the pass is in.
     pub(super) handles: Handles,
 }
@@ -291,6 +297,16 @@ pub(super) fn infer_expr_type(
 /// tracking interprocedural `take` ownership moves, nested struct ownership, and conditional moves.
 /// Returns `(auto_drops_inserted, ownership_moves_tracked)`.
 pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
+    insert(m, false)
+}
+
+/// The same for a program that runs. A `for` that is still there gets a copy of its vector if its
+/// body can change it, which a proof does not have to know.
+pub(crate) fn insert_drops_to_run(m: &mut Module) -> (usize, usize) {
+    insert(m, true)
+}
+
+fn insert(m: &mut Module, copies_loop_vecs: bool) -> (usize, usize) {
     let mut structs: BTreeMap<String, StructDef> = BTreeMap::new();
     let mut enums: BTreeMap<String, TypestateDef> = BTreeMap::new();
     let mut type_aliases: BTreeMap<String, TypeExpr> = BTreeMap::new();
@@ -777,6 +793,8 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
     }
 
     let declared_types = DeclaredTypes::of(m);
+    let callees = Callees::of(m, &declared_types);
+    let calls_change = crate::opt::mono::loop_vectors::calls_change(m, &declared_types);
     drop_fn_names.extend(custom.iter().map(|name| elements::parts_fn("free", name)));
     let mut ip = InterprocInfo {
         custom,
@@ -791,6 +809,9 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
         static_methods,
         fn_names: existing_fns,
         table_names,
+        callees,
+        copies_loop_vecs,
+        calls_change,
         handles: Handles::default(),
     };
 
@@ -825,6 +846,8 @@ fn insert_drops_in_fn(ip: &mut InterprocInfo, counts: &mut Counts, f: &mut FnDef
 struct OwnerTypes<'a> {
     ip: &'a InterprocInfo,
     found: BTreeMap<String, TypeExpr>,
+    /// All variables.
+    all: Env,
 }
 
 impl ScopedWalk for OwnerTypes<'_> {
@@ -869,6 +892,7 @@ impl ScopedWalk for OwnerTypes<'_> {
                 self.found.insert(name.to_string(), ty.clone());
             }
         }
+        self.all.insert(name.to_string(), ty.clone());
         env.insert(name.to_string(), ty);
     }
 }
@@ -942,15 +966,26 @@ fn insert_drops(ip: &mut InterprocInfo, counts: &mut Counts, body: &mut Block, p
     }
     ip.handles = Handles::of(body);
 
-    let scope = (params.iter())
+    let scope: Env = (params.iter())
         .map(|p| (p.name.clone(), Some(p.ty.clone())))
         .collect();
     let mut owners = OwnerTypes {
         ip,
         found: BTreeMap::new(),
+        all: scope.clone(),
     };
     owners.block(body, &scope);
-    ip.handles.types = owners.found;
+    let (types, variables) = (owners.found, owners.all);
+    ip.handles.types = types;
+    ip.handles.variables = variables;
+    let mut finder = Finder {
+        ip,
+        types: &BTreeMap::new(),
+        found: Endings::default(),
+    };
+    finder.part(crate::opt::walk::Part::Block(body));
+    let can_end = !finder.found.is_empty();
+    ip.handles.can_end = can_end;
 
     let mut vars = Vars::default();
     let pass = &mut Pass { ip, counts, params };

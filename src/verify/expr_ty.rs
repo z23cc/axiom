@@ -553,7 +553,7 @@ impl DeclaredTypes {
         self.typer(outer).callbacks(call).unwrap_or_default()
     }
 
-    pub(super) fn is_effect(&self, name: &str) -> bool {
+    pub(crate) fn is_effect(&self, name: &str) -> bool {
         self.effects.contains_key(name)
     }
 

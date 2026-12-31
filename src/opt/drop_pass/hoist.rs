@@ -665,7 +665,7 @@ impl Scope<'_, '_> {
     }
 
     /// Puts an owner that nobody keeps into a variable, which ends with the statement.
-    fn hoist_temp(
+    pub(super) fn hoist_temp(
         &mut self,
         operand: &mut Expr,
         (ty, kind, prov): (TypeExpr, OwnedKind, Provenance),

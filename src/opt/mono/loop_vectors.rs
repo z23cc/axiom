@@ -1,24 +1,25 @@
 //! Whether the body of `for x in v` can change an element of `v`. After `let w = v` both names
 //! stand for one vector. So the body must leave alone each value that can be `v` or have `v` in it:
-//! only the methods in `keeps_elements` do, and everything else counts as a change.
+//! only the operations that `keeps_elements` knows do, and everything else counts as a change.
 
 use super::captures::free_vars;
 use super::*;
 use crate::opt::egraph::{collect_loop_mutated_vars, MutatedVars};
 use crate::opt::generic_fns::{lookup, Env};
 use crate::opt::walk::{expr_parts, stmt_parts, Part};
+use crate::verify::builtins::keeps_elements;
 use crate::verify::expr_ty::{lowered_method_ty, vec_elem_ty, DeclaredTypes};
 
 /// What a function does with its variables.
 #[derive(Default)]
-pub(super) struct Names {
+pub(in crate::opt) struct Names {
     made: BTreeSet<String>,
     /// The ones that are used as a value, which can give it another name.
     used: BTreeSet<String>,
 }
 
 impl Names {
-    pub(super) fn of(body: &mut Block) -> Self {
+    pub(in crate::opt) fn of(body: &mut Block) -> Self {
         let mut names = Self::default();
         names.block(body);
         names
@@ -88,28 +89,6 @@ fn is_vector_method(method: &str) -> bool {
     vectors.any(|vector| lowered_method_ty(vector, method).is_some())
 }
 
-/// Whether `method` of a container keeps the elements that it has.
-fn keeps_elements(method: &str) -> bool {
-    matches!(
-        method,
-        "get"
-            | "get_unchecked"
-            | "get_or"
-            | "len"
-            | "contains"
-            | "has"
-            | "slice"
-            | "keys"
-            | "values"
-            | "sum"
-            | "wrapping_sum"
-            | "bytes"
-            | "push"
-            | "send"
-            | "recv"
-    )
-}
-
 fn makes_vector(e: &Expr) -> bool {
     match e {
         Expr::VecLit { .. } => true,
@@ -123,21 +102,31 @@ fn makes_vector(e: &Expr) -> bool {
     }
 }
 
+/// Whether a table has a container, so that a call can change one that the program does not give to
+/// it.
+pub(in crate::opt) fn calls_change(m: &Module, types: &DeclaredTypes) -> bool {
+    let is_container = |ty: &TypeExpr| types.is_container(ty);
+    m.items.iter().any(|item| match item {
+        Item::Table(t) => (t.fields.iter()).any(|c| types.has_part(&c.ty, &is_container)),
+        _ => false,
+    })
+}
+
 /// The body of a loop over `vector`.
-pub(super) struct LoopBody<'a> {
-    pub(super) names: &'a Names,
-    pub(super) types: &'a DeclaredTypes,
+pub(in crate::opt) struct LoopBody<'a> {
+    pub(in crate::opt) names: &'a Names,
+    pub(in crate::opt) types: &'a DeclaredTypes,
     /// The variables of the function.
-    pub(super) vars: &'a Env,
-    pub(super) vector: &'a Expr,
-    pub(super) ty: Option<&'a TypeExpr>,
+    pub(in crate::opt) vars: &'a Env,
+    pub(in crate::opt) vector: &'a Expr,
+    pub(in crate::opt) ty: Option<&'a TypeExpr>,
     /// Whether a call can change a vector that the program does not give to it: one in a table.
-    pub(super) calls_change: bool,
+    pub(in crate::opt) calls_change: bool,
 }
 
 impl LoopBody<'_> {
     /// Whether `body` can change or remove an element of the vector.
-    pub(super) fn changes_vector(&self, body: &mut Block) -> bool {
+    pub(in crate::opt) fn changes_vector(&self, body: &mut Block) -> bool {
         self.in_part(Part::Block(body))
     }
 
@@ -162,7 +151,7 @@ impl LoopBody<'_> {
 
     /// Whether the call `e` can change an element. Its operands are not in the answer.
     fn changed_by(&self, e: &Expr) -> bool {
-        let gets_vector = |args: &[CallArg]| args.iter().any(|a| self.can_be(&a.expr));
+        let gets_vector = |args: &[CallArg]| args.iter().any(|a| self.is_changed_as(a));
         match e {
             Expr::Call { args, .. } => self.calls_change || gets_vector(args),
             Expr::MethodCall {
@@ -197,12 +186,37 @@ impl LoopBody<'_> {
         args: &[CallArg],
     ) -> bool {
         // A container keeps its arguments, and changes nothing in them.
-        if ty.is_some_and(|ty| self.types.is_container(ty)) {
-            return !keeps_elements(method) && self.can_be(receiver);
+        if let Some(TypeExpr::Named(owner)) = ty
+            .filter(|ty| self.types.is_container(ty))
+            .map(|ty| self.types.resolve(ty))
+        {
+            return !keeps_elements(owner, method) && self.can_be(receiver);
         }
         let is_scalar = ty.is_some_and(|ty| self.is_scalar(ty));
         !is_scalar && (self.calls_change || self.can_be(receiver))
-            || args.iter().any(|a| self.can_be(&a.expr))
+            || args.iter().any(|a| self.is_changed_as(a))
+    }
+
+    /// Whether the callee can change the vector through `arg`. It can also give a `mut` place
+    /// another value, which changes everything that the place is in.
+    fn is_changed_as(&self, arg: &CallArg) -> bool {
+        self.can_be(&arg.expr) || arg.mode == ParamMode::Mut && self.has_place(&arg.expr)
+    }
+
+    fn has_place(&self, place: &Expr) -> bool {
+        let is_in = |around: &Expr| self.can_be(around) || self.has_place(around);
+        match place {
+            Expr::Var(..) => false,
+            Expr::FieldAccess { expr, .. } => is_in(expr),
+            Expr::MethodCallExpr { receiver, .. } => is_in(receiver),
+            Expr::MethodCall { receiver, span, .. }
+            | Expr::TableIndex {
+                table: receiver,
+                span,
+                ..
+            } => is_in(&Expr::Var(receiver.clone(), *span)),
+            _ => true,
+        }
     }
 
     /// Whether the value of `e` can be the vector, or can have it in itself.
