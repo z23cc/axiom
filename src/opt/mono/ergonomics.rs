@@ -1323,6 +1323,20 @@ fn lower_ergo_expr(
     }
 }
 
+/// Match adjacent instructions without moving lifetime boundaries. Keep physical
+/// indices for rewrites that insert a binding before a matched statement.
+fn instructions(stmts: &mut [Stmt]) -> impl DoubleEndedIterator<Item = (usize, &mut Stmt)> {
+    stmts
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, s)| crate::opt::drop_pass::marker(s).is_none())
+}
+
+fn split_last_instruction(stmts: &mut [Stmt]) -> Option<(&mut Stmt, &mut [Stmt])> {
+    let (at, _) = instructions(stmts).next_back()?;
+    stmts[..=at].split_last_mut()
+}
+
 /// Reserve once for an immediately following, fixed-size fill. Keep push
 /// checked unless the SSA pass independently proves it safe to elide.
 fn presize_fill(stmts: &mut [Stmt], bounds: &Bounds<'_>, stats: &mut MonoStats) {
@@ -1335,7 +1349,7 @@ fn presize_fill(stmts: &mut [Stmt], bounds: &Bounds<'_>, stats: &mut MonoStats) 
         }
     }
 
-    let Some((last, before)) = stmts.split_last_mut() else {
+    let Some((last, before)) = split_last_instruction(stmts) else {
         return;
     };
     let (prefix, pushes, start, end, step, index) = match last {
@@ -1347,7 +1361,7 @@ fn presize_fill(stmts: &mut [Stmt], bounds: &Bounds<'_>, stats: &mut MonoStats) 
             ..
         } if body.tail.is_none() => (
             before,
-            body.stmts.as_slice(),
+            body.stmts.as_mut_slice(),
             &*first,
             &*end,
             1,
@@ -1378,7 +1392,7 @@ fn presize_fill(stmts: &mut [Stmt], bounds: &Bounds<'_>, stats: &mut MonoStats) 
                     ..
                 },
                 prefix,
-            )) = before.split_last_mut()
+            )) = split_last_instruction(before)
             else {
                 return;
             };
@@ -1390,7 +1404,7 @@ fn presize_fill(stmts: &mut [Stmt], bounds: &Bounds<'_>, stats: &mut MonoStats) 
                     ..
                 },
                 pushes,
-            )) = body.stmts.split_last()
+            )) = split_last_instruction(&mut body.stmts)
             else {
                 return;
             };
@@ -1424,10 +1438,7 @@ fn presize_fill(stmts: &mut [Stmt], bounds: &Bounds<'_>, stats: &mut MonoStats) 
         Expr::Var(a, _) if a != index && bounds.limits.contains(a.as_str()) => None,
         _ => return,
     };
-    if pushes.is_empty()
-        || !(1..=u64::MAX as i128).contains(&step)
-        || matches!(end, Expr::Var(n, _) if n == index)
-    {
+    if !(1..=u64::MAX as i128).contains(&step) || matches!(end, Expr::Var(n, _) if n == index) {
         return;
     }
 
@@ -1435,7 +1446,7 @@ fn presize_fill(stmts: &mut [Stmt], bounds: &Bounds<'_>, stats: &mut MonoStats) 
     // repeated pushes separately and reject the whole loop on a side exit,
     // call or conditional. No pointer or length assumptions are needed.
     let mut per_iter = BTreeMap::<&str, i128>::new();
-    for stmt in pushes {
+    for (_, stmt) in instructions(pushes) {
         let Stmt::ExprStmt {
             expr:
                 Expr::MethodCall {
@@ -1461,13 +1472,19 @@ fn presize_fill(stmts: &mut [Stmt], bounds: &Bounds<'_>, stats: &mut MonoStats) 
 
     // Only scan adjacent fresh constructors, once per distinct destination.
     // A named bound may be the immutable literal immediately before them.
-    let Some(first) = prefix.len().checked_sub(per_iter.len()) else {
+    if per_iter.is_empty() {
+        return;
+    }
+    let Some((first, _)) = instructions(prefix).nth_back(per_iter.len() - 1) else {
         return;
     };
     let limit = match end {
         Expr::IntLit(n, _) => Some(*n),
         Expr::Var(bound, _) if !per_iter.contains_key(bound.as_str()) => {
-            match prefix[..first].last() {
+            match instructions(&mut prefix[..first])
+                .next_back()
+                .map(|(_, s)| &*s)
+            {
                 Some(Stmt::Let {
                     name,
                     mutable: false,
@@ -1492,7 +1509,7 @@ fn presize_fill(stmts: &mut [Stmt], bounds: &Bounds<'_>, stats: &mut MonoStats) 
     // A final increment out of range would trap instead of leaving the loop.
     let mut bytes_per_trip = 0i128;
     let mut planned = Vec::new();
-    for stmt in &mut prefix[first..] {
+    for (_, stmt) in instructions(&mut prefix[first..]) {
         let Stmt::Let {
             name,
             value:
@@ -1654,7 +1671,7 @@ fn lower_ergo_block(
     let mut out = Vec::with_capacity(orig.len());
     for mut stmt in orig {
         let span = *stmt.span_mut();
-        let from = out.len();
+        let mut from = out.len();
         let mut hoist = Vec::new();
         match &mut stmt {
             Stmt::Let {
@@ -1850,15 +1867,18 @@ fn lower_ergo_block(
                 let mut before_loop = out.len();
                 // If the loop fills a vector of this length, both use one value for it, which shows
                 // the optimiser that every `push` fits.
-                if let Some(Stmt::Let {
-                    value: Expr::MethodCall { method, args, .. },
-                    ..
-                }) = out.last_mut()
+                if let Some((
+                    at,
+                    Stmt::Let {
+                        value: Expr::MethodCall { method, args, .. },
+                        ..
+                    },
+                )) = instructions(&mut out).next_back()
                 {
                     if let ("with_capacity", [capacity]) = (method.as_str(), args.as_mut_slice()) {
                         if capacity.expr == len {
                             capacity.expr = Expr::Var(len_name.clone(), s);
-                            before_loop -= 1;
+                            before_loop = at;
                         }
                     }
                 }
@@ -1869,6 +1889,11 @@ fn lower_ergo_block(
                     value: len,
                     span: s,
                 };
+                // Inserting before a previous constructor also shifts the
+                // start of this statement past that constructor's closing marker.
+                if before_loop < from {
+                    from += 1;
+                }
                 out.insert(before_loop, len);
                 out.push(Stmt::ForRange {
                     var: idx_name,

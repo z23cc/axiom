@@ -311,6 +311,28 @@ fn range_over_a_read_parameter_and_a_local_limit() {
 }
 
 #[test]
+fn literal_and_column_constructors_are_adjacent_to_the_fill() {
+    for source in [
+        "fn fill(n: u64) -> u64 {
+            let mut v: Vec<u64> = [];
+            for i in 0..n { v.push(i); }
+            v.get(n - 1) + v.len()
+        }",
+        "struct P { x: u64, y: u64 }
+        fn fill(n: u64) -> u64 {
+            let mut v = Vec<P>.new();
+            for i in 0..n { v.push(new P { x: i, y: i }); }
+            v.get(n - 1).x + v.get(n - 1).y + v.len()
+        }",
+    ] {
+        let module = specialize(source, 1);
+        let (ir, ..) = axiom::codegen_llvm::emit_llvm_ir(&module, &Default::default()).unwrap();
+        assert!(ir.contains("call ptr @axiom_vec_with_capacity"), "{ir}");
+        assert!(!ir.contains("call ptr @axiom_vec_new"), "{ir}");
+    }
+}
+
+#[test]
 fn stride_capacity_proof_requires_space_for_every_push() {
     fn fill_ir(source: &str, presized: usize) -> String {
         let module = specialize(source, presized);
