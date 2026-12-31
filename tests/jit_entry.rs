@@ -61,11 +61,13 @@ fn runtime_names() -> BTreeSet<String> {
 fn the_jit_knows_every_runtime_function_that_is_lowered() {
     // No call for the JIT has these names.
     let not_for_the_jit = [
-        "axiom_fault",         // Object files only. The JIT has fault stubs of its own.
-        "axiom_io_set_args",   // The start of an executable.
-        "axiom_print_ret_f64", // The end of an executable, which prints what `main` returns.
+        "axiom_fault",          // Object files only. The JIT has fault stubs of its own.
+        "axiom_io_set_args",    // The start of an executable.
+        "axiom_print_ret_bool", // The end of an executable, which prints what `main` returns.
+        "axiom_print_ret_f64",
         "axiom_print_ret_i64",
         "axiom_print_ret_u64",
+        "axiom_program_end",       // There, too: it waits for the tasks.
         "axiom_strbuf_push_bytes", // `strbuf_borrow.rs` matches it. Only LLVM calls it.
     ];
     let names = runtime_names();
