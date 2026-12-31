@@ -374,8 +374,10 @@ Stopping or losing the worker loses its drafts and head. Save committed
 work with `axiom_session_checkpoint` and use `axiom_session_restore` on a
 fresh worker. Commits do not write source files.
 
+Use MCP only with trusted clients and code. The standalone `axiom_test`
+tool accepts a draft via `session` even without `--allow-tests`.
 Use `axiom mcp --profile full --allow-tests` on Unix for `axiom_session_test`.
-Enable it only for trusted clients and code. Tests run in a fresh worker
+This session operation runs tests in a fresh worker
 with access to host resources. A completed but unsuccessful test run sets
 `isError` and returns `ok: true` with `success: false`. See
 [candidate tests](semantic-sessions.md#test-the-candidate-on-the-server)

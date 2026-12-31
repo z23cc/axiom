@@ -8,7 +8,13 @@
 Start `axiom mcp --profile full` for all documentation tools, separate
 `axiom_session_*` tools, advanced analyses and code generators. The Rust
 `handle_mcp_message` helper uses the full catalog. Changing profiles does
-not change report defaults or grant permission to execute session tests.
+not change report defaults or enable the session worker's test operations.
+
+Use MCP only with trusted clients and code. The standalone `axiom_test`
+tool runs tests in both profiles, including when `session` supplies a draft.
+It remains available without `--allow-tests`. That flag controls the
+session operations `test` and `edit_and_verify` and their full-profile
+counterparts. Omitting it does not disable code execution across MCP.
 
 ## Work on a draft
 
