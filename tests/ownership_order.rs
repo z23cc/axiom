@@ -397,3 +397,90 @@ fn scalar_tuple_does_not_leave_markers_in_the_optimized_body() {
     let lowered = axiom::fmt::format_module(&module);
     assert!(!lowered.contains("$statement"), "{lowered}");
 }
+
+#[test]
+fn a_move_in_a_condition_disarms_the_outer_owner() {
+    for test in [
+        "pass(take r).id == 3",
+        "r.me().id == 3",
+        "1 == 2 || pass(take r).id == 3",
+        "if pass(take r).id == 3 { true } else { false }",
+    ] {
+        trace(
+            &format!(
+                "fn pass(take r: R) -> R uses {{ Console }} {{ r }}
+                impl R {{ fn me(take self) -> R uses {{ Console }} {{ self }} }}
+                fn main() -> u64 uses {{ Console }} {{
+                    let r = mk(3);
+                    let result = if {test} {{ p(5) }} else {{ 6 }};
+                    result
+                }}"
+            ),
+            &["make 3", "drop 3", "p 5"],
+            5,
+        );
+    }
+    trace(
+        "fn pass(take r: R) -> R uses { Console } { r }
+         fn main() -> u64 uses { Console } {
+             let r = mk(3);
+             if 1 == 1 || pass(take r).id == 3 { p(5) } else { 6 }
+         }",
+        &["make 3", "p 5", "drop 3"],
+        5,
+    );
+}
+
+#[test]
+fn a_moved_vector_field_is_not_released_again_after_the_if() {
+    engines::runs(
+        "struct P { v: Vec<u64>, n: u64 }
+         fn pass(take p: P) -> P { p }
+         fn main() -> u64 {
+             let p = new P { v: [1], n: 2 };
+             if pass(take p).n == 2 { 1 } else { 0 }
+         }",
+        engines::ALL,
+        "1",
+    );
+}
+
+#[test]
+fn a_range_bound_keeps_the_left_side_of_and_through_the_right() {
+    for (setup, left) in [("let r = mk(3);", "pass(take r)"), ("", "mk(3)")] {
+        trace(
+            &format!(
+                "fn pass(take r: R) -> R uses {{ Console }} {{ r }}
+                 fn turns(both: bool) -> u64 {{ if both {{ 2 }} else {{ 1 }} }}
+                 fn main() -> u64 uses {{ Console }} {{
+                     {setup}
+                     let mut n = 0;
+                     for i in 0..turns({left}.id == 3 && look(mk(4)) == 4) {{ n = n + 1; }}
+                     n
+                 }}"
+            ),
+            &["make 3", "make 4", "use 4", "drop 4", "drop 3"],
+            2,
+        );
+    }
+}
+
+#[test]
+fn only_a_move_in_a_nested_block_needs_a_drop_flag() {
+    let flags = |body: &str| {
+        let source = format!(
+            "struct R {{ id: u64 }}
+             impl Drop for R {{ fn drop(self) uses {{ Console }} {{ Console.print(self.id); }} }}
+             fn eat(take r: R) -> u64 uses {{ Console }} {{ r.id }}
+             fn f(n: u64) -> u64 uses {{ Console }} {{ let r = new R {{ id: n }}; {body} }}"
+        );
+        let mut module = axiom::parser::parse_module(&source).unwrap();
+        axiom::mono::specialize_module(&mut module);
+        axiom::fmt::format_module(&module).contains("__ax_live_")
+    };
+    assert!(!flags("eat(take r)"));
+    assert!(!flags(
+        "if n == 1 { return 1; } let got = eat(take r); got + n"
+    ));
+    assert!(flags("if eat(take r) == n { 1 } else { 2 }"));
+}

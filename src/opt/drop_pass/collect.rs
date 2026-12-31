@@ -116,9 +116,8 @@ pub(super) fn collect_cond_moved_in_block(
                 else_blk,
                 ..
             } => {
-                if nested {
-                    collect_moved_in_expr(cond, ip, var_types, out);
-                }
+                // `Scope::condition` gives a condition that moves something a block of its own.
+                collect_moved_in_expr(cond, ip, var_types, out);
                 collect_cond_moved_in_expr(cond, ip, var_types, out);
                 collect_cond_moved_in_block(then_blk, ip, var_types, true, false, out);
                 if let Some(eb) = else_blk {
@@ -196,6 +195,7 @@ pub(super) fn collect_cond_moved_in_expr(
             else_blk,
             ..
         } => {
+            collect_moved_in_expr(cond, ip, var_types, out);
             collect_cond_moved_in_expr(cond, ip, var_types, out);
             collect_cond_moved_in_block(then_blk, ip, var_types, true, true, out);
             collect_cond_moved_in_block(else_blk, ip, var_types, true, true, out);

@@ -438,18 +438,23 @@ impl Scope<'_, '_> {
             || self.to_bind(e).is_some()
     }
 
+    /// Finish a condition in its own scope, before selecting a branch. Split
+    /// short circuits inside that scope so the left side survives the right.
+    pub(super) fn condition(&self, cond: &mut Expr) {
+        if self.needs_place(cond) || self.changes_owners(cond) {
+            let value = std::mem::replace(cond, Expr::UnitLit(cond.span()));
+            *cond = value.in_block(Vec::new());
+        } else {
+            self.split_short_circuits(cond);
+        }
+    }
+
     /// Makes an `if` of each `&&` and `||` in `e` whose right side, which does not run every time,
     /// makes or ends an owner, or can leave after the left side did so.
     pub(super) fn split_short_circuits(&self, e: &mut Expr) {
-        // An if condition has its own lifetime, even when the if is an operand.
-        // Give it a block before turning && and || into synthetic branches:
-        // their left sides must stay alive through the right side.
-        if let Expr::IfExpr { cond, span, .. } = e {
-            if self.needs_place(cond) {
-                let value = std::mem::replace(&mut **cond, Expr::UnitLit(*span));
-                **cond = value.in_block(Vec::new());
-                return;
-            }
+        if let Expr::IfExpr { cond, .. } = e {
+            self.condition(cond);
+            return;
         }
         for (operand, _) in operands(e) {
             self.split_short_circuits(operand);

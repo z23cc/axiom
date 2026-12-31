@@ -244,6 +244,12 @@ impl Scope<'_, '_> {
     fn disarm(&mut self, name: &str, span: Span) {
         if let Some(flag) = self.vars.flags.get(name) {
             self.out.push(make_clear_flag_stmt(flag, span));
+        } else {
+            // The scope that owns it still drops it, and only a flag can tell that scope.
+            assert!(
+                !self.outer.iter().any(|(owner, _)| owner == name),
+                "a nested block moves `{name}`, which has no drop flag"
+            );
         }
         // Its flag tells whether a new value came after this one.
         let stays = self.pass.ip.handles.replaced.contains(name);
@@ -485,20 +491,8 @@ impl Scope<'_, '_> {
                 else_blk,
                 span,
             } => {
-                self.hoist(cond);
+                self.condition(cond);
                 self.eval(cond, true, *span);
-                if !self.temps.is_empty() {
-                    let name = self.new_name("__ax_cond_");
-                    let result = Expr::Var(name.clone(), *span);
-                    self.out.push(Stmt::Let {
-                        mutable: false,
-                        name,
-                        ty: Some(TypeExpr::Bool),
-                        value: std::mem::replace(cond, result),
-                        span: *span,
-                    });
-                    self.end_temps();
-                }
                 self.inner(then_blk, self.vars.clone(), None);
                 if let Some(else_blk) = else_blk {
                     self.inner(else_blk, self.vars.clone(), None);
@@ -507,12 +501,7 @@ impl Scope<'_, '_> {
             Stmt::While {
                 cond, body, span, ..
             } => {
-                self.split_short_circuits(cond);
-                if self.needs_place(cond) || self.changes_owners(cond) {
-                    // The condition runs in each turn, and so does what it needs before it.
-                    let whole = std::mem::replace(cond, Expr::UnitLit(*span));
-                    *cond = whole.in_block(Vec::new());
-                }
+                self.condition(cond);
                 self.eval(cond, true, *span);
                 self.inner(body, self.vars.clone(), Some((loop_mark.into(), *span)));
             }
@@ -548,14 +537,15 @@ impl Scope<'_, '_> {
                 span,
                 ..
             } => {
-                self.split_short_circuits(start);
-                self.split_short_circuits(end);
                 let needs_place = |e: &mut Expr| self.needs_place(e) || self.changes_owners(e);
                 if needs_place(start) || needs_place(end) {
                     for bound in [&mut *start, &mut *end] {
                         let bind = bind_loop_input(bound, &mut self.pass.counts.names);
                         self.stmt(bind);
                     }
+                } else {
+                    self.split_short_circuits(start);
+                    self.split_short_circuits(end);
                 }
                 self.end_temps();
                 self.eval(start, true, *span);
