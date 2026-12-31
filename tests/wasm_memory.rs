@@ -284,12 +284,37 @@ fn a_container_that_grows_in_an_arena_outlives_it() {
             arena { for i in 0..n { b.push_u64(i); } }
             let s = junk(n); let x = b.as_str();
             s + x.len() + Str.byte_at(x, 150)
+        }
+        struct P { a: u64, b: u64 }
+        fn structs(n: u64) -> u64 {
+            let mut m = Map<u64, P>.new(); let mut s: u64 = 0;
+            arena { for i in 0..n { m.set(i, P { a: i, b: i * 3 }); } }
+            s += junk(n);
+            for i in 0..n { let p = m.get(i); s += p.a + p.b; }
+            s
+        }
+        fn named(n: u64) -> u64 {
+            let mut m = Map<str, P>.new(); let mut s: u64 = 0;
+            arena {
+                for i in 0..n {
+                    let mut b = StrBuf.new(); b.push_u64(i);
+                    m.set(b.as_str(), P { a: i, b: i * 3 });
+                }
+            }
+            s += junk(n);
+            for i in 0..n {
+                let mut b = StrBuf.new(); b.push_u64(i);
+                let p = m.get(b.as_str()); s += p.a + p.b;
+            }
+            s
         }"#;
     let calls = [
         ("vecs", 200, 84660),
         ("maps", 200, 44860),
         ("keys", 60, 4090),
         ("bufs", 100, 3306),
+        ("structs", 60, 9340),
+        ("named", 60, 9340),
     ];
     on_every_engine(program, &calls);
     steady(program, &calls, 100, 2000);
