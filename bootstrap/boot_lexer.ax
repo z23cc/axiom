@@ -8,19 +8,6 @@ import boot_loader;
 // SECTION 4: Z3-PROVEN LEXER
 // ============================================================================
 
-fn classify_word(text: str, start: u64, len: u64) -> u64
-    uses { Words }
-{
-    let mut i: u64 = 0;
-    while i < Words.len() {
-        if Str.eq_slice(text, start, len, Words[i].text) {
-            return Words[i].kind;
-        }
-        i += 1;
-    }
-    20
-}
-
 fn find_symbol(text: str, start: u64) -> u64
     uses { Symbols }
 {
