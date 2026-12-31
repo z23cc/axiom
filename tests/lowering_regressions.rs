@@ -2212,7 +2212,7 @@ fn main() -> u64 uses { Console, Mem } {
         "92",
     );
 
-    // 4. Review A P1: SoA `Vec<DropStruct>` reads (`s1`, `s2`, `s5`, `g1`, `g2`, `g6` both arms)
+    // 4. Both backends must reject Vec<Guard> before SoA lowering.
     let soa_src = r#"
 module r3_soa_drop
 struct Guard { id: u64 }
@@ -2240,57 +2240,33 @@ fn main() -> u64 uses { Console } {
 "#;
     let soa_path = dir.join("soa_drop.ax");
     fs::write(&soa_path, soa_src).unwrap();
-    let expected_soa = vec![
-        "mk 1", "peek 1", "mid", "peek 1", "peek 1", "mk 10", "drop 10", "mk 30", "drop 30",
-        "drop 1",
-    ];
+    let assert_rejected = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_axiom"))
+            .env("TMPDIR", &dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("[DROP_IN_VEC]"),
+            "{args:?}: {output:?}"
+        );
+    };
+    let path = soa_path.to_str().unwrap();
     #[cfg(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     ))]
-    {
-        let sj = Command::new(env!("CARGO_BIN_EXE_axiom"))
-            .env("TMPDIR", &dir)
-            .args(["run", soa_path.to_str().unwrap(), "--jit"])
-            .output()
-            .unwrap();
-        assert!(sj.status.success(), "soa jit failed: {:?}", sj);
-        let sjs = String::from_utf8_lossy(&sj.stdout);
-        let sj_lines: Vec<&str> = sjs
-            .lines()
-            .filter(|l| !l.contains("[Axiom Native Zero-Disk JIT"))
-            .map(str::trim)
-            .collect();
-        assert_eq!(sj_lines, expected_soa, "soa jit:\n{sjs}");
-        assert!(sjs.trim_end().ends_with("=> 45"), "soa jit val:\n{sjs}");
-    }
-
+    assert_rejected(&["run", path, "--jit"]);
     let soa_bin = dir.join("soa_drop_bin");
-    let sb = Command::new(env!("CARGO_BIN_EXE_axiom"))
-        .args([
-            "build",
-            soa_path.to_str().unwrap(),
-            "--target",
-            "native",
-            "-o",
-            soa_bin.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(sb.status.success(), "soa llvm build failed: {:?}", sb);
-    let sl = Command::new(&soa_bin).output().unwrap();
-    assert!(sl.status.success(), "soa llvm run failed: {:?}", sl);
-    let sls = String::from_utf8_lossy(&sl.stdout);
-    let sl_lines: Vec<&str> = sls
-        .lines()
-        .filter(|l| !l.starts_with("[Axiom Native]"))
-        .map(str::trim)
-        .collect();
-    assert_eq!(sl_lines, expected_soa, "soa llvm:\n{sls}");
-    assert!(
-        sls.trim_end().ends_with("[Axiom Native] 45"),
-        "soa llvm val:\n{sls}"
-    );
+    assert_rejected(&[
+        "build",
+        path,
+        "--target",
+        "native",
+        "-o",
+        soa_bin.to_str().unwrap(),
+    ]);
 
     let _ = fs::remove_dir_all(&dir);
 }
