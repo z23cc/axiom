@@ -13,12 +13,13 @@
 
 use crate::acp;
 use crate::ai::evidence;
+use crate::ai::program::Program;
 use crate::ast::{Item, Module};
-use crate::autofix::{auto_fix_source, AutoFixReport};
+use crate::autofix::{auto_fix, auto_fix_source, AutoFixReport};
 use crate::check::check_module;
 use crate::frontend::namespaces::merge_namespaced_modules_with_aliases;
 use crate::infer_specs::{
-    infer_module, infer_specs_source, own_modules, project_inferred_specs_to_files, InferredClause,
+    infer_file, infer_module, own_modules, project_inferred_specs_to_files, InferredClause,
 };
 use crate::json::{self, esc};
 use crate::mem_profile::{profile_memory_module, MemProfileReport};
@@ -70,14 +71,22 @@ struct Health {
     blocked: BTreeSet<String>,
     /// Whether the program has no error, no hole and no failed proof.
     sound: bool,
-    /// Whether it is sound, and at least one function has a complete proof.
+    /// Whether it is sound, and at least one function of its own modules has a complete proof.
     verified: bool,
     memory: Option<MemProfileReport>,
 }
 
 impl Health {
-    fn of(m: &Module) -> Self {
+    /// `own` are the modules that belong to the user.
+    fn of(m: &Module, own: &BTreeSet<String>) -> Self {
         let report = acp::analyze_module(m);
+        let is_own = |v: &FnVerification| {
+            m.items.iter().any(|item| {
+                matches!(item, Item::Fn(f) if f.name == v.fn_name
+                    && f.origin_module.as_ref().is_some_and(|module| own.contains(module)))
+            })
+        };
+        let mut proofs = report.tier1.iter().filter(|v| evidence::proof_complete(v));
         let named = |test: fn(&FnVerification) -> bool| {
             let reports = report.tier1.iter().filter(|v| test(v));
             reports.map(|v| v.fn_name.clone()).collect()
@@ -87,7 +96,7 @@ impl Health {
             proven: named(|v| v.status == VerifyStatus::Proven),
             blocked: named(|v| v.status.blocks_codegen()),
             sound: report.allows_codegen() && report.tier0.holes.is_empty(),
-            verified: evidence::module_verified(&report),
+            verified: evidence::module_verified(&report) && proofs.any(is_own),
             memory: profile_memory_module(m, false).ok(),
         }
     }
@@ -146,46 +155,55 @@ fn count_user_fns(m: &Module) -> usize {
 
 /// Heal a single in-memory Axiom source string (Auto-Fix + Z3 Spec Inference + Memory Gate).
 pub fn heal_source(src: &str, check_mem: bool) -> Result<HealReport, String> {
-    let base_mod = parse_module(src).map_err(|e| {
+    heal_file(&Program::alone(), src, check_mem)
+}
+
+/// `heal_source` for the text `src` of the file of `program`. No other file changes.
+fn heal_file(program: &Program, src: &str, check_mem: bool) -> Result<HealReport, String> {
+    parse_module(src).map_err(|e| {
         format!(
             "parse error at {}:{}: {}",
             e.span.line, e.span.col, e.message
         )
     })?;
-    let before = Health::of(&base_mod);
+    let base = program.load(src)?;
+    let base_mod = base.whole();
+    let own = BTreeSet::from([base.ws.entry_module.clone()]);
+    let before = Health::of(base_mod, &own);
     let mut cur_src = src.to_string();
     let mut actions = Vec::new();
     let mut autofixes_applied = 0usize;
 
     // Stage 1: Auto-Fix (when Tier 0 errors, Z3 failures, or `?` holes exist)
     if !before.sound {
-        let fixed = auto_fix_source(&cur_src)?;
+        let fixed = auto_fix(program, &cur_src)?;
         actions.extend(autofix_actions(&fixed, &base_mod.name));
         autofixes_applied = fixed.applied_fixes.len();
         cur_src = fixed.fixed_source;
     }
 
     // Stage 2: Bottom-up Z3 specification inference
-    let mut final_mod = parse_module(&cur_src).map_err(|e| e.message)?;
+    let mut healed = program.load(&cur_src)?;
     let mut inferred = Vec::new();
-    if !check_module(&final_mod).has_errors() {
-        let specs = infer_specs_source(&cur_src)?;
+    if !check_module(healed.whole()).has_errors() {
+        let specs = infer_file(program, &cur_src, false)?;
         (inferred, cur_src) = (specs.inferred, specs.annotated_source);
-        final_mod = parse_module(&cur_src).map_err(|e| e.message)?;
+        healed = program.load(&cur_src)?;
     }
     actions.extend(spec_actions(&inferred));
 
     // Stage 3: Final verification + static memory profile gate
-    let after = Health::of(&final_mod);
-    let no_regression = after.keeps(&base_mod, &before, &final_mod, check_mem);
+    let final_mod = healed.whole();
+    let after = Health::of(final_mod, &own);
+    let no_regression = after.keeps(base_mod, &before, final_mod, check_mem);
     let mut updated_files = BTreeMap::new();
     if cur_src != src {
         updated_files.insert("<memory>".into(), cur_src.clone());
     }
-    let mut report = HealReport::new(&before, &after, no_regression, actions, &final_mod);
+    let mut report = HealReport::new(&before, &after, no_regression, actions, final_mod);
     report.files_scanned = vec!["<memory>".into()];
     report.updated_files = updated_files;
-    report.total_fns = count_user_fns(&base_mod);
+    report.total_fns = count_user_fns(base_mod);
     report.autofixes_applied = autofixes_applied;
     report.clauses_inferred = inferred.len();
     report.healed_source = Some(cur_src);
@@ -241,7 +259,7 @@ pub fn heal_workspace(
     if path.is_file() {
         let orig = fs::read_to_string(path)
             .map_err(|e| format!("error reading '{}': {}", path.display(), e))?;
-        let mut rep = heal_source(&orig, check_mem)?;
+        let mut rep = heal_file(&Program::at(path), &orig, check_mem)?;
         let pstr = path.display().to_string();
         rep.files_scanned = vec![pstr.clone()];
         rep.updated_files.clear();
@@ -259,7 +277,7 @@ pub fn heal_workspace(
 
     let ws = load_workspace(path)?;
     let own = own_modules(&ws.root_dir, &ws.files);
-    let before = Health::of(&ws.merged);
+    let before = Health::of(&ws.merged, &own);
     let mut working_files = ws.files.clone();
     let mut actions: Vec<HealAction> = Vec::new();
     let mut autofixes_applied = 0usize;
@@ -286,8 +304,9 @@ pub fn heal_workspace(
     if !check_module(&merged).has_errors() {
         inferred = infer_module(&mut merged, false, Some(&own))?.0.inferred;
     }
+    let new_texts =
+        project_inferred_specs_to_files(&working_files, &unspecified, &merged, &mut inferred)?;
     actions.extend(spec_actions(&inferred));
-    let new_texts = project_inferred_specs_to_files(&working_files, &unspecified, &merged)?;
     for (path, src, module) in working_files.values_mut() {
         if let Some(new) = new_texts.get(&path.display().to_string()) {
             *module = parse_module(new).map_err(|e| e.message)?;
@@ -297,7 +316,7 @@ pub fn heal_workspace(
 
     // Stage 3: Final verification + static memory profile gate
     let final_merged = merge_namespaced_modules_with_aliases(entry, &working_files, &ws.aliases);
-    let after = Health::of(&final_merged);
+    let after = Health::of(&final_merged, &own);
     let no_regression = after.keeps(&ws.merged, &before, &final_merged, check_mem);
 
     // Stage 4: Optional disk writeback

@@ -6,10 +6,10 @@
 //!      Takes a spec-only module (`requires`/`ensures`/`test` + `?synth`/`?hole` bodies) and
 //!      synthesizes a Z3-proven, test-passing implementation automatically.
 
-use crate::acp;
 use crate::ai::evidence::{proof_complete, run_tests};
+use crate::ai::program::{Loaded, Program};
 use crate::ast::*;
-use crate::autofix::auto_fix_source;
+use crate::autofix::{auto_fix, module_tests_pass};
 use crate::fmt;
 use crate::json;
 use crate::parser::parse_module;
@@ -379,8 +379,10 @@ pub struct SynthReport {
     pub notes: Vec<String>,
 }
 
-fn module_proven(module: &Module, reports: &[FnVerification]) -> bool {
-    let mut names = module
+/// Whether every function of the file has a complete proof, and nothing is wrong in its imports.
+fn module_proven(loaded: &Loaded, reports: &[FnVerification]) -> bool {
+    let mut names = loaded
+        .own
         .items
         .iter()
         .filter_map(|item| match item {
@@ -394,17 +396,26 @@ fn module_proven(module: &Module, reports: &[FnVerification]) -> bool {
         .map(|r| r.fn_name.as_str())
         .collect();
     names.peek().is_some()
-        && names.all(|name| proven.contains(name))
-        && reports.iter().all(proof_complete)
+        && names.all(|name| proven.contains(loaded.joined_name(name)))
+        && reports.iter().all(|r| {
+            proof_complete(r) || !loaded.is_own_symbol(&r.fn_name) && !r.status.blocks_codegen()
+        })
 }
 
 /// Synthesize complete Z3-proven, test-passing function implementations from a spec-only
 /// Axiom file (`requires`/`ensures`/`test` + `?synth`/`?hole` bodies).
+///
+/// `spec_src` is the text of a file that imports nothing but the standard library.
 pub fn synth_from_spec(spec_src: &str) -> Result<SynthReport, String> {
+    synth(&Program::alone(), spec_src)
+}
+
+/// `synth_from_spec` for the text `spec_src` of the file of `program`.
+pub fn synth(program: &Program, spec_src: &str) -> Result<SynthReport, String> {
     let mut synthesized_fns = Vec::new();
     let orig_mod = parse_module(spec_src).map_err(|e| format!("parse error: {}", e.message))?;
 
-    let fix_rep = auto_fix_source(spec_src)?;
+    let fix_rep = auto_fix(program, spec_src)?;
     let mut current_src = fix_rep.fixed_source;
     let mut module =
         parse_module(&current_src).map_err(|e| format!("parse error: {}", e.message))?;
@@ -455,37 +466,16 @@ pub fn synth_from_spec(spec_src: &str) -> Result<SynthReport, String> {
             let Ok(trial_src) = rewrite(&current_src, &trial) else {
                 continue;
             };
-            let Ok(rep) = acp::analyze_source(&trial_src) else {
+            let Ok(loaded) = program.load(&trial_src) else {
                 continue;
             };
-            if rep.tier0.has_errors() {
-                continue;
-            }
-
-            // Fast deterministic test pruning (ignore incomplete hole faults from other fns!)
-            let mut tests_ok = true;
-            for it in &trial.items {
-                if let Item::Test(t) = it {
-                    let mut interp = Interpreter::new(&trial, 42);
-                    if let Err(fault) = interp.run_test(t) {
-                        if !fault.display().contains("incomplete typed hole") {
-                            tests_ok = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            if !tests_ok {
+            let rep = loaded.analyze();
+            if rep.tier0.has_errors() || !module_tests_pass(loaded.whole()) {
                 continue;
             }
 
             // Z3 Tier 1 formal proof check on this function!
-            let z3_ok = rep
-                .tier1
-                .iter()
-                .find(|v| v.fn_name == *fname)
-                .is_some_and(proof_complete);
-            if z3_ok {
+            if loaded.verification(&rep, fname).is_some_and(proof_complete) {
                 module = trial;
                 current_src = trial_src;
                 notes.push(format!(
@@ -518,12 +508,13 @@ pub fn synth_from_spec(spec_src: &str) -> Result<SynthReport, String> {
     }
 
     // Final full verification & test execution
-    let tests = run_tests(&module);
-    let final_rep = acp::analyze_source(&current_src)?;
+    let loaded = program.load(&current_src)?;
+    let tests = run_tests(loaded.whole());
+    let final_rep = loaded.analyze();
     let fully_proven = !final_rep.tier0.has_errors()
         && final_rep.tier0.holes.is_empty()
         && tests.failures.is_empty()
-        && module_proven(&module, &final_rep.tier1);
+        && module_proven(&loaded, &final_rep.tier1);
 
     Ok(SynthReport {
         synthesized_source: current_src,
@@ -535,7 +526,7 @@ pub fn synth_from_spec(spec_src: &str) -> Result<SynthReport, String> {
     })
 }
 
-fn fn_has_hole(f: &FnDef) -> bool {
+pub(crate) fn fn_has_hole(f: &FnDef) -> bool {
     block_has_hole(&f.body)
 }
 
@@ -724,7 +715,8 @@ mod tests {
 
     #[test]
     fn module_proof_requires_one_complete_report_per_function() {
-        let module = parse_module("module m\nfn f() -> u64 { 0 }\nfn g() -> u64 { 1 }").unwrap();
+        let source = "module m\nfn f() -> u64 { 0 }\nfn g() -> u64 { 1 }";
+        let module = Program::alone().load(source).unwrap();
         let proven = FnVerification {
             fn_name: "f".into(),
             status: VerifyStatus::Proven,

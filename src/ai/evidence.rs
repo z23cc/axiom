@@ -2,8 +2,11 @@
 //! nothing was found.
 
 use crate::acp::FullCheckReport;
+use crate::ai::program::Loaded;
+use crate::ai::synth::fn_has_hole;
 use crate::ast::*;
 use crate::fmt;
+use crate::frontend::namespaces::item_name;
 use crate::fuzzer::FuzzReport;
 use crate::lexer::{tokenize, Token, TokenKind};
 use crate::parser::parse_expr_str;
@@ -52,11 +55,6 @@ pub(crate) fn proof_complete(report: &FnVerification) -> bool {
     report.status == VerifyStatus::Proven
         && report.obligations_checked > 0
         && report.obligations_checked == report.obligations_proven
-}
-
-pub(crate) fn proves(report: &FullCheckReport, fn_name: &str) -> bool {
-    let mut reports = report.tier1.iter().filter(|r| r.fn_name == fn_name);
-    reports.next().is_some_and(proof_complete)
 }
 
 /// The errors of Tier 0, without the warnings.
@@ -121,7 +119,7 @@ pub(crate) fn run_tests(module: &Module) -> TestRun {
 }
 
 /// Whether `body` can reach an assertion, or a function with an `ensures`, which a call checks.
-fn checks_something(module: &Module, body: &Block) -> bool {
+pub(crate) fn checks_something(module: &Module, body: &Block) -> bool {
     let mut calls = BTreeSet::new();
     collect_block_calls(body, &mut calls);
     let mut seen = BTreeSet::new();
@@ -324,6 +322,94 @@ fn function_values(body: &Block, names: &BTreeSet<String>, params: &[Param]) -> 
         }
     }
     values
+}
+
+/// The functions and the methods of `items`, each with whether it is a method.
+fn functions(items: &[Item]) -> impl Iterator<Item = (bool, &FnDef)> {
+    items.iter().flat_map(|item| {
+        let (method, functions) = match item {
+            Item::Fn(f) => (false, std::slice::from_ref(f)),
+            Item::Impl(im) => (true, im.methods.as_slice()),
+            _ => (false, [].as_slice()),
+        };
+        functions.iter().map(move |f| (method, f))
+    })
+}
+
+/// The functions of `names` in the code `text`, and the names of the methods that it calls.
+fn called(text: &str, names: &BTreeSet<String>, params: &[Param]) -> BTreeSet<(bool, String)> {
+    let tokens = code_tokens(text);
+    let functions = (0..tokens.len()).filter_map(|at| functions_at(&tokens, at, names, params));
+    let methods = tokens.windows(3).filter_map(|t| match &t[1].kind {
+        TokenKind::Ident(name) if t[0].kind == TokenKind::Dot => {
+            (t[2].kind == TokenKind::LParen).then(|| name.clone())
+        }
+        _ => None,
+    });
+    let functions = functions.map(|name| (false, name));
+    functions.chain(methods.map(|name| (true, name))).collect()
+}
+
+/// The item of the file that makes a promise of `before` mean something else in `after`, whose file
+/// only has more items at its end. A signature and a refinement type are promises, and so is
+/// everything that these or a contract call. A function with a hole meant nothing yet.
+pub(crate) fn changed_promise(before: &Loaded, after: &Loaded) -> Option<String> {
+    let (old, new) = (before.own_items(), after.own_items());
+    let same_types =
+        |(a, b): &(&Item, &Item)| !matches!(a, Item::TypeAlias(_)) || fmt::same_meaning(*a, *b);
+    let mut items = old.iter().zip(new);
+    if let Some((item, _)) = items.find(|pair| !same_types(pair)) {
+        return item_name(item).map(str::to_owned);
+    }
+    let mut changed = BTreeSet::new();
+    for ((method, f), (_, now)) in functions(old).zip(functions(new)) {
+        let mut same_body = now.clone();
+        same_body.body = f.body.clone();
+        if !fmt::same_meaning(f, &same_body) {
+            return Some(f.name.clone());
+        }
+        if !fn_has_hole(f) && !fmt::same_meaning(f, now) {
+            changed.insert((method, f.name.clone()));
+        }
+    }
+
+    let whole = &before.whole().items;
+    let names = functions(whole).map(|(_, f)| f.name.clone()).collect();
+    let mut promised = Vec::new();
+    for item in whole {
+        if let Item::TypeAlias(_) = item {
+            promised.extend(called(&fmt::format_item(item), &names, &[]));
+        }
+    }
+    for (_, f) in functions(whole) {
+        for clause in &f.requires {
+            promised.extend(called(&fmt::format_expr(clause), &names, &f.params));
+        }
+        let mut variables = f.params.clone();
+        variables.extend(f.ensures_bind.iter().map(|name| Param {
+            mode: ParamMode::Read,
+            name: name.clone(),
+            ty: f.ret_ty.clone(),
+            span: f.span,
+        }));
+        for clause in &f.ensures {
+            promised.extend(called(&fmt::format_expr(clause), &names, &variables));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(next) = promised.pop() {
+        if changed.contains(&next) {
+            return Some(next.1);
+        }
+        if !seen.insert(next.clone()) {
+            continue;
+        }
+        for (_, f) in functions(whole).filter(|(method, f)| (*method, &f.name) == (next.0, &next.1))
+        {
+            promised.extend(called(&fmt::format_block(&f.body, 0), &names, &f.params));
+        }
+    }
+    None
 }
 
 /// The functions that have more `requires` clauses in `after` than in `before`.

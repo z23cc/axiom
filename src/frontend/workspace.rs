@@ -44,7 +44,7 @@ impl From<String> for LoadError {
 }
 
 /// The file name of a text that came without one.
-const SOURCE: &str = "<source>";
+pub(crate) const SOURCE: &str = "<source>";
 
 /// Where the text of a file comes from: the documents that are open in an editor, then the disk.
 #[derive(Debug, Default, Clone)]

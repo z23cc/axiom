@@ -2,7 +2,8 @@
 
 use super::{argument, cert_error, flag_val, key_arg, parse_seed};
 use crate::acp;
-use crate::autofix::{auto_fix_source, render_autofix_json};
+use crate::ai::program::Program;
+use crate::autofix::{auto_fix, render_autofix_json};
 use crate::csg::SemanticGraph;
 use crate::fmt;
 use crate::migrate::{
@@ -14,7 +15,7 @@ use crate::oracle::{
     render_perf_explain_human, render_perf_explain_json, render_workspace_context_pack_json,
     trace_module_counterexamples,
 };
-use crate::patch::{apply_transactional_patch, render_patch_json, PatchOp};
+use crate::patch::{apply_patch, render_patch_json, PatchOp};
 use crate::rewrite::{write_output, write_sources, SourceChange};
 use crate::superopt::read_module;
 use crate::workspace::load_workspace;
@@ -92,7 +93,7 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
             let iters = flag_val(args, "--iters")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(50_000);
-            match crate::ai::cert::run_verify_loop(&src, iters) {
+            match crate::ai::cert::verify_loop(&Program::at(path), &src, iters) {
                 Ok(rep) => {
                     if write_disk {
                         write_source(path, &src, &rep.final_source);
@@ -302,7 +303,7 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 .unwrap_or(50_000);
             let fast = args.iter().any(|a| a == "--fast");
             let write_disk = args.iter().any(|a| a == "--write");
-            match crate::ai::ship::ship_project(&src, &out_bin, iters, fast) {
+            match crate::ai::ship::ship(&Program::at(path), &src, &out_bin, iters, fast) {
                 Ok(rep) => {
                     if write_disk {
                         write_source(path, &src, &rep.final_source);
@@ -351,7 +352,7 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 process::exit(1);
             });
             let write_disk = args.iter().any(|a| a == "--write");
-            match crate::ai::synth::synth_from_spec(&src) {
+            match crate::ai::synth::synth(&Program::at(path), &src) {
                 Ok(rep) => {
                     if write_disk {
                         write_source(path, &src, &rep.synthesized_source);
@@ -387,7 +388,7 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 process::exit(1);
             });
             let write_disk = args.iter().any(|a| a == "--write");
-            match auto_fix_source(&src) {
+            match auto_fix(&Program::at(path), &src) {
                 Ok(rep) => {
                     if write_disk {
                         write_source(path, &src, &rep.fixed_source);
@@ -520,7 +521,7 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                     eprintln!("error reading '{}': {}", path.display(), e);
                     process::exit(1);
                 });
-                match crate::infer_specs::infer_source_with_strength(&src, check_strength) {
+                match crate::infer_specs::infer_file(&Program::at(path), &src, check_strength) {
                     Ok(rep) => {
                         if write_disk {
                             write_source(path, &src, &rep.annotated_source);
@@ -607,7 +608,7 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 }
             };
             let write_disk = args.iter().any(|a| a == "--write");
-            match apply_transactional_patch(&src, &op) {
+            match apply_patch(&Program::at(path), &src, &op) {
                 Ok(outcome) => {
                     if outcome.committed && write_disk {
                         write_source(path, &src, &outcome.patched_source);

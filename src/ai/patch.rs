@@ -1,8 +1,8 @@
 use crate::acp::{self, FullCheckReport};
 use crate::ai::evidence;
+use crate::ai::program::Program;
 use crate::ast::*;
 use crate::check::{check_module, TypedHoleInfo};
-use crate::csg::semantic_hash;
 use crate::fmt;
 use crate::json;
 use crate::parser::{parse_block_str, parse_expr_str, parse_module};
@@ -42,49 +42,36 @@ pub struct PatchOutcome {
     pub op_kind: String,
     pub patched_source: String,
     pub report: FullCheckReport,
+    /// What `report` says about the proof of the function `fn_name`.
+    pub verification: Option<FnVerification>,
     pub check_json: String,
     pub summary: String,
 }
 
 /// Apply an atomic AST-level semantic patch (or batch of patches) with Axiom Lock & transactional verification.
 /// If Tier 0 fails or Tier 1 Z3 proof fails, `committed` is false (caller must not overwrite disk).
+///
+/// `src` is the text of a file that imports nothing but the standard library.
 pub fn apply_transactional_patch(src: &str, op: &PatchOp) -> Result<PatchOutcome, String> {
-    let orig_mod = parse_source(src)?;
+    apply_patch(&Program::alone(), src, op)
+}
 
-    // Axiom Lock snapshot: ALL existing function signatures + contracts MUST remain immutable!
-    let specs_before: Vec<(String, String)> = orig_mod
-        .items
-        .iter()
-        .filter_map(|it| match it {
-            Item::Fn(f) => Some((
-                f.name.clone(),
-                semantic_hash(&fmt::format_fn_signature(f), &[]),
-            )),
-            _ => None,
-        })
-        .collect();
-
+/// `apply_transactional_patch` for the text `src` of the file of `program`.
+pub fn apply_patch(program: &Program, src: &str, op: &PatchOp) -> Result<PatchOutcome, String> {
+    let orig = program.load(src)?;
     let (patched_source, fn_name, op_kind) = apply_patch_op(src, op)?;
-    let patched_mod = parse_source(&patched_source)?;
+    let patched = program.load(&patched_source)?;
 
-    let axioms_preserved = specs_before.iter().all(|(name, before_h)| {
-        patched_mod
-            .items
-            .iter()
-            .find_map(|it| match it {
-                Item::Fn(f) if &f.name == name => {
-                    Some(semantic_hash(&fmt::format_fn_signature(f), &[]) == *before_h)
-                }
-                _ => None,
-            })
-            .unwrap_or(false)
-    });
+    let mut old_holes = check_module(orig.whole()).holes;
+    let changed_promise = evidence::changed_promise(&orig, &patched);
+    let changed_promise =
+        changed_promise.map(|name| orig.own_name(&name).unwrap_or(&name).to_owned());
+    let axioms_preserved = changed_promise.is_none();
 
-    let report: FullCheckReport = acp::analyze_source(&patched_source)?;
+    let report: FullCheckReport = patched.analyze();
     let check_json = acp::render_check_json(&report);
 
     let tier0_ok = !report.tier0.has_errors();
-    let mut old_holes = check_module(&orig_mod).holes;
     let new_hole = report.tier0.holes.iter().any(|hole| {
         let same = |old: &TypedHoleInfo| old.fn_name == hole.fn_name && old.id == hole.id;
         let old = old_holes.iter().position(same);
@@ -94,15 +81,13 @@ pub fn apply_transactional_patch(src: &str, op: &PatchOp) -> Result<PatchOutcome
     let new_hole = new_hole || unfilled;
     let refuted = |v: &FnVerification| v.status == VerifyStatus::ProofFailed;
     let tier1_ok = !report.tier1.iter().any(refuted)
-        && newly_blocked(&orig_mod, &patched_mod, &report).is_none();
+        && newly_blocked(orig.whole(), patched.whole(), &report).is_none();
     let committed = axioms_preserved && tier0_ok && tier1_ok && !new_hole;
 
-    let target_status = report
-        .tier1
-        .iter()
-        .find(|v| v.fn_name == fn_name)
-        .map(|v| v.status.badge().to_string())
-        .unwrap_or_else(|| "Tier 0 Checked".into());
+    let verification = patched.verification(&report, &fn_name).cloned();
+    let target_status = verification
+        .as_ref()
+        .map_or("Tier 0 Checked", |v| v.status.badge());
 
     let summary = if committed {
         format!(
@@ -116,8 +101,10 @@ pub fn apply_transactional_patch(src: &str, op: &PatchOp) -> Result<PatchOutcome
             fn_name,
             evidence::error_count(&report)
         )
-    } else if !axioms_preserved {
-        format!("ROLLED BACK ({op_kind}) on `{fn_name}` | a signature or a contract has changed")
+    } else if let Some(name) = changed_promise {
+        format!(
+            "ROLLED BACK ({op_kind}) on `{fn_name}` | the signature or contract of `{name}` has changed, or a contract that calls `{name}` now means something else"
+        )
     } else if new_hole {
         format!("ROLLED BACK ({op_kind}) on `{fn_name}` | the patch adds a hole")
     } else {
@@ -138,6 +125,7 @@ pub fn apply_transactional_patch(src: &str, op: &PatchOp) -> Result<PatchOutcome
             src.to_string()
         },
         report,
+        verification,
         check_json,
         summary,
     })

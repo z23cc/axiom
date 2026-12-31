@@ -1,15 +1,16 @@
 //! The formatter, the printer of programs and the tools that edit source text, over the programs in
 //! the repository.
 
+use axiom::ai::program::Program;
 use axiom::ast::{Item, Module};
-use axiom::autofix::auto_fix_source;
+use axiom::autofix::auto_fix;
 use axiom::check::check_module;
 use axiom::fmt::{comments, format_module, format_source, same_program};
-use axiom::infer_specs::infer_specs_source;
+use axiom::infer_specs::{infer_file, infer_specs_source};
 use axiom::lexer::{tokenize, TokenKind};
 use axiom::parser::parse_module;
 use axiom::runtime::Interpreter;
-use axiom::workspace::load_workspace;
+use axiom::workspace::{load_workspace, Sources};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -822,17 +823,33 @@ fn adds_only_clauses(old: &str, new: &str) -> Result<(), String> {
         .map_or(Ok(()), |line| Err(format!("{line:?} is new")))
 }
 
-/// Run infer-specs or fix on `src` and tell whether the text changed.
-fn check_tool(infer: bool, src: &str) -> Result<bool, String> {
-    let (new, changes) = if infer {
-        if check_module(&parse_module(src).unwrap()).has_errors() {
-            assert!(infer_specs_source(src).is_err(), "{src}");
-            return Ok(false);
+/// Run infer-specs or fix on the text `src` of `file` and tell whether the text changed.
+fn check_tool(infer: bool, file: Option<&Path>, src: &str) -> Result<bool, String> {
+    let (program, ws) = match file {
+        Some(file) => {
+            let mut sources = Sources::disk();
+            sources.insert(file, src.to_owned());
+            (Program::at(file), sources.load(file))
         }
-        let report = infer_specs_source(src)?;
+        None => (Program::alone(), Sources::link_text(src)),
+    };
+    if !ws
+        .as_ref()
+        .is_ok_and(|ws| !infer || !check_module(&ws.merged).has_errors())
+    {
+        let is_refused = if infer {
+            infer_file(&program, src, false).is_err()
+        } else {
+            auto_fix(&program, src).is_err()
+        };
+        assert!(is_refused, "{src}");
+        return Ok(false);
+    }
+    let (new, changes) = if infer {
+        let report = infer_file(&program, src, false)?;
         (report.annotated_source, report.inferred.len())
     } else {
-        let report = auto_fix_source(src)?;
+        let report = auto_fix(&program, src)?;
         if !report.refused.is_empty() {
             return Err(format!("refused {:?}", report.refused));
         }
@@ -914,7 +931,8 @@ fn tools_on_corpus() {
                     }
                     cases.push((false, broken));
                     for (infer, text) in cases {
-                        match check_tool(infer, &text) {
+                        let file = is_file(name).then_some(Path::new(name));
+                        match check_tool(infer, file, &text) {
                             Ok(new) => {
                                 changed[usize::from(infer)]
                                     .fetch_add(usize::from(new), Ordering::Relaxed);

@@ -337,9 +337,9 @@ impl<'a> Program<'a> {
 
     /// Whether a variable of `module` cannot have the name `name` in the joined module.
     fn is_taken(&self, module: &str, name: &str) -> bool {
-        // Any other item of the entry module gives way to the variables of an import.
-        let is_table = module != self.entry && self.is_entry_table(name);
-        self.taken.contains(name) && (name.contains("__") || is_table)
+        // An engine may look for an item of this name first.
+        let is_entry_item = module != self.entry && self.has(self.entry, name);
+        self.taken.contains(name) && (name.contains("__") || is_entry_item)
     }
 
     fn is_entry_table(&self, name: &str) -> bool {
@@ -564,12 +564,9 @@ impl<'p, 'a> Resolver<'p, 'a> {
         Some((module, name))
     }
 
-    fn local(&mut self, name: &str) -> Option<String> {
+    fn local(&self, name: &str) -> Option<String> {
         let (_, text) = self.locals.iter().rev().find(|(local, _)| local == name)?;
-        let text = text.clone();
-        // An engine may look for an item of this name first.
-        self.reserved.insert(text.clone());
-        Some(text)
+        Some(text.clone())
     }
 
     /// A call by the name of a variable runs the variable if it is a closure, and otherwise the

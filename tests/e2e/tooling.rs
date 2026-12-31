@@ -158,6 +158,14 @@ fn autofix_repairs_effects_overflow_and_synthesizes_hole_to_proven() {
 
 #[test]
 fn autofix_repairs_syntax_slips_only_in_code_and_only_if_there_are_any() {
+    let dir = std::env::temp_dir().join(format!("axiom_autofix_slips_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("lib.ax"),
+        "module lib\npub fn pay(x: u64) -> u64 { x }\n",
+    )
+    .unwrap();
+    let program = axiom::ai::program::Program::at(&dir.join("m.ax"));
     let mut faults = Vec::new();
     for body in [
         "/* the 6\" pipe */\nfn main() -> u64 { Str.len(\"std::io -> ()\") }",
@@ -167,7 +175,7 @@ fn autofix_repairs_syntax_slips_only_in_code_and_only_if_there_are_any() {
     ] {
         let src = format!("module m\n{body}\n");
         parse_module(&src).unwrap();
-        match auto_fix_source(&src) {
+        match axiom::autofix::auto_fix(&program, &src) {
             Ok(fixed) if fixed.fixed_source == src => {}
             other => faults.push(format!("{src} became {other:?}")),
         }
@@ -188,10 +196,11 @@ fn f(x: u64) -> u64 {
         .replace("s :=", "s =")
         .replace("let d = Shape::", "let d = Shape.")
         .replace("} elif", "} else if");
-    match auto_fix_source(slips) {
+    match axiom::autofix::auto_fix(&program, slips) {
         Ok(fixed) if fixed.fixed_source == repaired => {}
         other => faults.push(format!("{slips} became {other:?}")),
     }
+    let _ = std::fs::remove_dir_all(&dir);
     assert!(faults.is_empty(), "{}", faults.join("\n\n"));
 }
 

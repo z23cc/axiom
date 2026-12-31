@@ -14,9 +14,10 @@
 //!    capabilities, and exact AI token savings vs scanning the whole repo.
 
 use crate::acp;
-use crate::ai::evidence::{error_count, fuzz_executed, module_verified, run_tests};
+use crate::ai::evidence::{error_count, fuzz_executed, run_tests};
+use crate::ai::program::Program;
 use crate::ast::*;
-use crate::autofix::auto_fix_source;
+use crate::autofix::auto_fix;
 use crate::cert::{embed_proof_certificate, verify_proof_binary};
 use crate::codegen_llvm::compile_to_native;
 use crate::csg::SemanticGraph;
@@ -26,7 +27,7 @@ use crate::json;
 use crate::parser::parse_module;
 use crate::rewrite::files_that_can_call;
 use crate::smt::VerifyStatus;
-use crate::synth::synth_from_spec;
+use crate::synth::synth;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -57,10 +58,6 @@ pub struct ShipReport {
     pub elapsed_us: u128,
     pub stages: Vec<String>,
     pub error: Option<String>,
-}
-
-fn module_has_holes(m: &Module) -> bool {
-    !acp::analyze_module(m).tier0.holes.is_empty()
 }
 
 fn compile_native_target(
@@ -95,13 +92,24 @@ pub fn ship_project(
     fuzz_iters: u64,
     fast: bool,
 ) -> Result<ShipReport, String> {
+    ship(&Program::alone(), src, out_bin, fuzz_iters, fast)
+}
+
+/// `ship_project` for the text `src` of the file of `program`.
+pub fn ship(
+    program: &Program,
+    src: &str,
+    out_bin: &Path,
+    fuzz_iters: u64,
+    fast: bool,
+) -> Result<ShipReport, String> {
     let t0 = Instant::now();
     let mut stages = Vec::new();
     let mut cur_src = src.to_string();
     let mut auto_fixes_applied = 0usize;
 
     // Stage 1: Auto-fix syntax / effects / guards / typed holes / invariants
-    let fix = auto_fix_source(&cur_src)?;
+    let fix = auto_fix(program, &cur_src)?;
     if !fix.applied_fixes.is_empty() && fix.fixed_source != cur_src {
         auto_fixes_applied += fix.applied_fixes.len();
         cur_src = fix.fixed_source;
@@ -109,28 +117,22 @@ pub fn ship_project(
     }
 
     // Stage 2: Spec-driven synthesis if any typed holes remain
-    if let Ok(m_chk) = parse_module(&cur_src) {
-        if module_has_holes(&m_chk) {
-            if let Ok(syn) = synth_from_spec(&cur_src) {
-                if syn.fully_proven || !syn.synthesized_fns.is_empty() {
-                    auto_fixes_applied += syn.synthesized_fns.len();
-                    cur_src = syn.synthesized_source;
-                    stages.push(format!(
-                        "spec-synth: {} fn(s) synthesized",
-                        syn.synthesized_fns.len()
-                    ));
-                }
+    if !fix.final_check.tier0.holes.is_empty() {
+        if let Ok(syn) = synth(program, &cur_src) {
+            if syn.fully_proven || !syn.synthesized_fns.is_empty() {
+                auto_fixes_applied += syn.synthesized_fns.len();
+                cur_src = syn.synthesized_source;
+                stages.push(format!(
+                    "spec-synth: {} fn(s) synthesized",
+                    syn.synthesized_fns.len()
+                ));
             }
         }
     }
 
-    let cur_mod = parse_module(&cur_src).map_err(|e| {
-        format!(
-            "parse error at {}:{}: {}",
-            e.span.line, e.span.col, e.message
-        )
-    })?;
-    let mut report = acp::analyze_module(&cur_mod);
+    let loaded = program.load(&cur_src)?;
+    let cur_mod = loaded.whole();
+    let mut report = loaded.analyze();
 
     let fuzz_executions = Cell::new(0);
     let failed_early = |err: String,
@@ -176,7 +178,7 @@ pub fn ship_project(
                 "Tier 0 static safety failed ({} error(s))",
                 error_count(&report)
             ),
-            &cur_mod,
+            cur_mod,
             cur_src,
             &report,
             stages,
@@ -190,9 +192,7 @@ pub fn ship_project(
             hole.id, hole.fn_name
         );
         stages.push("holes: FAILED".into());
-        return Ok(failed_early(
-            error, &cur_mod, cur_src, &report, stages, 0, 0,
-        ));
+        return Ok(failed_early(error, cur_mod, cur_src, &report, stages, 0, 0));
     }
     if report.tier1.iter().any(|v| v.status.blocks_codegen()) {
         stages.push("z3: initial proof failed".into());
@@ -208,7 +208,7 @@ pub fn ship_project(
     }
 
     // Stage 3: Concolic `--jit` Fuzzer. Only the author knows the right value for a counterexample.
-    let frep = fuzz_module(&cur_mod, None, fuzz_iters);
+    let frep = fuzz_module(cur_mod, None, fuzz_iters);
     fuzz_executions.set(fuzz_executed(&frep));
     if frep.found_bug() {
         let findings: Vec<String> = frep
@@ -224,7 +224,7 @@ pub fn ship_project(
         stages.push(format!("fuzz: FAILED ({})", findings.join("; ")));
         return Ok(failed_early(
             format!("the fuzzer found a bug: {}", findings.join("; ")),
-            &cur_mod,
+            cur_mod,
             cur_src,
             &report,
             stages,
@@ -252,7 +252,7 @@ pub fn ship_project(
                 "neither the prover nor the fuzzer could check: {}",
                 unchecked.join(", ")
             ),
-            &cur_mod,
+            cur_mod,
             cur_src,
             &report,
             stages,
@@ -262,12 +262,12 @@ pub fn ship_project(
     }
 
     // Stage 4: Final Tier 0 + Z3 + Embedded Tests check
-    report = acp::analyze_module(&cur_mod);
+    report = loaded.analyze();
     if !report.allows_codegen() {
         stages.push("z3: verification incomplete or failed".into());
         return Ok(failed_early(
             "Tier 1 Z3 safety/termination proof failed".into(),
-            &cur_mod,
+            cur_mod,
             cur_src,
             &report,
             stages,
@@ -275,13 +275,13 @@ pub fn ship_project(
             0,
         ));
     }
-    let tests = run_tests(&cur_mod);
+    let tests = run_tests(cur_mod);
     let (tests_passed, tests_total) = (tests.passed.len(), tests.total);
     stages.push(tests.summary());
     if let Some(failure) = tests.failures.first() {
         return Ok(failed_early(
             failure.clone(),
-            &cur_mod,
+            cur_mod,
             cur_src,
             &report,
             stages,
@@ -289,11 +289,11 @@ pub fn ship_project(
             tests_total,
         ));
     }
-    if tests_passed == 0 && !module_verified(&report) {
+    if !loaded.has_own_test() && !loaded.has_own_proof(&report) {
         return Ok(failed_early(
             "nothing shows that the program is right: it has no contract with a proof and no test that checks something"
                 .into(),
-            &cur_mod,
+            cur_mod,
             cur_src,
             &report,
             stages,
@@ -309,10 +309,10 @@ pub fn ship_project(
         .filter(|v| v.status == VerifyStatus::Proven)
         .map(|v| v.fn_name.clone())
         .collect();
-    let target = compile_native_target(&cur_mod, &proven_set, out_bin, fast)?;
+    let target = compile_native_target(cur_mod, &proven_set, out_bin, fast)?;
     stages.push(format!("build: {} -> {}", target, out_bin.display()));
 
-    let cert = embed_proof_certificate(out_bin, &cur_mod, &report, &target)?;
+    let cert = embed_proof_certificate(out_bin, cur_mod, &report, &target)?;
     let verify = verify_proof_binary(out_bin)?;
     if verify.status != "INTEGRITY_ONLY" {
         return Err(format!(

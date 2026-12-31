@@ -1,12 +1,13 @@
 use crate::acp::{self, FullCheckReport};
 use crate::ai::evidence::{self, proof_complete};
+use crate::ai::program::{Loaded, Program};
 use crate::ast::*;
-use crate::check::Diagnostic;
+use crate::check::{Diagnostic, TypedHoleInfo};
 use crate::fmt;
 use crate::json;
 use crate::lexer::{tokenize, TokenKind};
 use crate::parser::{parse_expr_str, parse_module};
-use crate::patch::{apply_transactional_patch, PatchOp, PatchOutcome};
+use crate::patch::{apply_patch, PatchOp, PatchOutcome};
 use crate::rewrite::{rewrite, Edits};
 use crate::runtime::{Interpreter, Value};
 use crate::smt::VerifyStatus;
@@ -32,7 +33,14 @@ pub struct AutoFixReport {
 ///   3. Incomplete typed holes `?hole` via Z3-verified SyGuS-lite candidate synthesis (Tier 1)
 ///   4. `u64_overflow` / `u64_underflow` failures via automatic guard / precondition synthesis (Tier 1)
 ///   5. Missing inductive `while` loop invariants via postcondition generalization + Z3 proof (Tier 1)
+///
+/// `src` is the text of a file that imports nothing but the standard library.
 pub fn auto_fix_source(src: &str) -> Result<AutoFixReport, String> {
+    auto_fix(&Program::alone(), src)
+}
+
+/// `auto_fix_source` for the text `src` of the file of `program`. No other file changes.
+pub fn auto_fix(program: &Program, src: &str) -> Result<AutoFixReport, String> {
     let (src, slips) = match parse_module(src) {
         Ok(_) => (src.to_string(), Vec::new()),
         Err(e) => normalize_ai_syntax(src).ok_or_else(|| {
@@ -42,16 +50,16 @@ pub fn auto_fix_source(src: &str) -> Result<AutoFixReport, String> {
             )
         })?,
     };
-    let original = parse_module(&src).map_err(|e| e.message)?;
+    let original = program.load(&src)?;
     // Functions that must keep their preconditions, since a caller does not meet a stronger one.
     let mut settled = BTreeSet::new();
-    let (best, refused) = loop {
-        let (best, refused) = repair_rounds(&src, &settled)?;
-        let fixed = parse_module(&best.src).map_err(|e| e.message)?;
-        let stronger = evidence::strengthened(&original, &fixed);
-        let unmet = evidence::unmet_preconditions(&fixed, &stronger);
+    let (best, refused, fixed) = loop {
+        let (best, refused) = repair_rounds(program, &src, &settled)?;
+        let fixed = program.load(&best.src)?;
+        let stronger = evidence::strengthened(original.whole(), fixed.whole());
+        let unmet = evidence::unmet_preconditions(fixed.whole(), &stronger);
         if unmet.is_empty() {
-            break (best, refused);
+            break (best, refused, fixed);
         }
         let known = settled.len();
         settled.extend(unmet);
@@ -69,7 +77,7 @@ pub fn auto_fix_source(src: &str) -> Result<AutoFixReport, String> {
             .collect(),
         refused,
         fully_clean,
-        fully_proven: evidence::module_verified(&final_check),
+        fully_proven: evidence::module_verified(&final_check) && fixed.has_own_proof(&final_check),
         final_check,
     })
 }
@@ -101,7 +109,12 @@ impl Repaired {
     /// Go back to the first version of every function that is as good as the last one. A round only
     /// sees that the program got better, not which function did it. `versions` is the program
     /// `src` and what it was after each round.
-    fn drop_idle_changes(&mut self, src: &str, versions: &[Module]) -> Result<(), String> {
+    fn drop_idle_changes(
+        &mut self,
+        program: &Program,
+        src: &str,
+        versions: &[Module],
+    ) -> Result<(), String> {
         let mut places = (0..versions[0].items.len())
             .flat_map(|at| (0..versions.len()).map(move |round| (at, round)))
             .collect::<Vec<_>>()
@@ -119,7 +132,7 @@ impl Repaired {
                 continue;
             };
             let mut without = Repaired {
-                report: acp::analyze_source(&text)?,
+                report: program.analyze(&text)?,
                 src: text,
                 fixes: Vec::new(),
             };
@@ -147,11 +160,15 @@ impl Repaired {
 }
 
 /// The best text of up to eight rounds, and the changes that could not be written.
-fn repair_rounds(src: &str, settled: &BTreeSet<String>) -> Result<(Repaired, Vec<String>), String> {
+fn repair_rounds(
+    program: &Program,
+    src: &str,
+    settled: &BTreeSet<String>,
+) -> Result<(Repaired, Vec<String>), String> {
     let mut best = Repaired {
         src: src.to_string(),
         fixes: Vec::new(),
-        report: acp::analyze_source(src)?,
+        report: program.analyze(src)?,
     };
     let mut cur_src = src.to_string();
     let mut versions = vec![parse_module(src).map_err(|e| e.message)?];
@@ -159,14 +176,15 @@ fn repair_rounds(src: &str, settled: &BTreeSet<String>) -> Result<(Repaired, Vec
     let mut refused: Vec<String> = Vec::new();
     for round in 1..=8 {
         let mut applied = Vec::new();
-        let Some(next) = repair_round(&cur_src, &mut applied, &mut refused, settled)? else {
+        let next = repair_round(program, &cur_src, &mut applied, &mut refused, settled)?;
+        let Some(next) = next else {
             break;
         };
         fixes.extend(applied.into_iter().map(|fix| (round, fix)));
         cur_src = next.src;
         versions.push(parse_module(&cur_src).map_err(|e| e.message)?);
         let reached = Repaired {
-            report: acp::analyze_source(&cur_src)?,
+            report: program.analyze(&cur_src)?,
             src: cur_src.clone(),
             fixes: fixes.clone(),
         };
@@ -175,7 +193,7 @@ fn repair_rounds(src: &str, settled: &BTreeSet<String>) -> Result<(Repaired, Vec
             best = reached;
         }
     }
-    best.drop_idle_changes(src, &versions)?;
+    best.drop_idle_changes(program, src, &versions)?;
     Ok((best, refused))
 }
 
@@ -187,13 +205,15 @@ struct Round {
 
 /// One round of repairs, or `None` if there is nothing that `fix` can repair.
 fn repair_round(
+    program: &Program,
     cur_src: &str,
     applied_fixes: &mut Vec<String>,
     refused: &mut Vec<String>,
     settled: &BTreeSet<String>,
 ) -> Result<Option<Round>, String> {
-    let mut m = parse_module(cur_src).map_err(|e| e.message)?;
-    let report = acp::analyze_module(&m);
+    let loaded = program.load(cur_src)?;
+    let mut m = loaded.own.clone();
+    let report = loaded.analyze();
     let mut refuse = |why: String| {
         if !refused.contains(&why) {
             refused.push(why);
@@ -203,9 +223,10 @@ fn repair_round(
     // Pass A: Tier 0 Auto-Repair (missing effects, missing failures, missing mut/take)
     if report.tier0.has_errors() {
         let mut next = None;
-        for diag in &report.tier0.diagnostics {
+        let diagnostics = report.tier0.diagnostics.iter();
+        for diag in diagnostics.filter(|diag| loaded.is_own(diag)) {
             let mut trial = m.clone();
-            let Some(fix) = repair_diagnostic(&mut trial, diag) else {
+            let Some(fix) = repair_diagnostic(&mut trial, &loaded, diag) else {
                 continue;
             };
             match rewrite(cur_src, &trial) {
@@ -223,26 +244,29 @@ fn repair_round(
 
     // Pass B: SyGuS + Z3 CEGIS (Counterexample-Guided Inductive Synthesis) Hole Synthesis!
     // A test stops at the next hole, so the holes are filled in order.
-    let first_hole = report.tier0.holes.first().and_then(|hole| {
-        let target_fn = m.items.iter().find_map(|it| match it {
-            Item::Fn(f) if f.name == hole.fn_name => Some(f),
+    let own = |joined: &str| {
+        let name = loaded.own_name(joined)?;
+        m.items.iter().find_map(|it| match it {
+            Item::Fn(f) if f.name == name => Some(f),
             _ => None,
-        });
-        // Without a postcondition every value would be as good as any other.
-        Some((hole, target_fn.filter(|f| !f.ensures.is_empty())?))
-    });
+        })
+    };
+    let mut holes = report.tier0.holes.iter();
+    let first_hole = holes.find_map(|hole| Some((hole, own(&hole.fn_name)?)));
+    // Without a postcondition every value would be as good as any other.
+    let first_hole = first_hole.filter(|(_, f)| !f.ensures.is_empty());
     if let Some((hole, f)) = first_hole {
         let (contract_consts, contract_preds) = extract_contract_hints(f);
 
         // Stage B1: Fast single-expression candidates (verified by Z3 + all module `test` blocks!)
         for cand in build_hole_candidates(&hole.in_scope, &contract_consts) {
-            let Some(outcome) = fill_hole(cur_src, &hole.fn_name, &hole.id, &cand) else {
+            let Some(outcome) = fill_hole(program, cur_src, &f.name, &hole.id, &cand) else {
                 continue;
             };
-            if fills_hole(&outcome) {
+            if fills_hole(program, &outcome) {
                 applied_fixes.push(format!(
                     "[Tier 1 SyGuS] Synthesized & Z3-proved `?{}` = `{}` in `fn {}`",
-                    hole.id, cand, hole.fn_name
+                    hole.id, cand, f.name
                 ));
                 return Ok(Some(Round {
                     src: outcome.patched_source,
@@ -253,17 +277,17 @@ fn repair_round(
 
         // Stage B2: Z3 CEGIS Branched Synthesis (`if g { e1 } else { e2 }` and 2-level nested `if`)!
         if let Some((src, cand_expr, ce_rounds)) = synthesize_cegis_branched_hole(
+            program,
             cur_src,
-            &m,
+            &loaded,
             f,
-            &hole.id,
-            &hole.in_scope,
+            hole,
             &contract_consts,
             &contract_preds,
         ) {
             applied_fixes.push(format!(
                 "[Tier 1 CEGIS] Synthesized & Z3-proved branched `?{}` = `{}` in `fn {}` ({} CEGIS round(s))",
-                hole.id, cand_expr, hole.fn_name, ce_rounds
+                hole.id, cand_expr, f.name, ce_rounds
             ));
             return Ok(Some(Round { src, proven: true }));
         }
@@ -277,10 +301,14 @@ fn repair_round(
         if failed.status != VerifyStatus::ProofFailed || settled.contains(&failed.fn_name) {
             continue;
         }
+        let Some(name) = loaded.own_name(&failed.fn_name) else {
+            continue;
+        };
         let mut trial = m.clone();
         let Some(fix) = synthesize_overflow_guard(
             &mut trial,
-            &failed.fn_name,
+            &loaded,
+            name,
             &ce.fault,
             &ce.suggested_constraints,
         ) else {
@@ -296,49 +324,57 @@ fn repair_round(
     }
 
     // Pass D: Automatic Inductive Loop Invariant & Termination (`decreases`) Synthesis!
-    let fallback_fn = report.tier1.iter().find(|v| {
+    let fallback_fn = report.tier1.iter().find_map(|v| {
         let note = v.note.as_deref();
-        v.status == VerifyStatus::FallbackSim && note.is_some_and(|n| n.contains("loop without"))
+        let is_loop = v.status == VerifyStatus::FallbackSim
+            && note.is_some_and(|n| n.contains("loop without"));
+        own(&v.fn_name).filter(|_| is_loop)
     });
-    let invariants = fallback_fn.and_then(|v| synthesize_loop_invariants(cur_src, &m, &v.fn_name));
+    let invariants =
+        fallback_fn.and_then(|f| synthesize_loop_invariants(program, cur_src, &m, &f.name));
     // Pass D2: Synthesize missing `decreases { ... }` termination measure on verified `while` loops!
-    let loops = invariants.or_else(|| synthesize_missing_loop_decreases(cur_src, &m));
+    let loops = invariants.or_else(|| synthesize_missing_loop_decreases(program, cur_src, &m));
     Ok(loops.map(|(src, fix)| {
         applied_fixes.push(fix);
         Round { src, proven: true }
     }))
 }
 
-fn fill_hole(src: &str, fn_name: &str, hole_id: &str, expr_src: &str) -> Option<PatchOutcome> {
+fn fill_hole(
+    program: &Program,
+    src: &str,
+    fn_name: &str,
+    hole_id: &str,
+    expr_src: &str,
+) -> Option<PatchOutcome> {
     let op = PatchOp::FillHole {
         fn_name: fn_name.to_string(),
         hole_id: hole_id.to_string(),
         expr_src: expr_src.to_string(),
     };
-    apply_transactional_patch(src, &op).ok()
+    apply_patch(program, src, &op).ok()
 }
 
 /// Whether the function itself is proven with the new expression, and the tests pass.
-fn fills_hole(outcome: &PatchOutcome) -> bool {
+fn fills_hole(program: &Program, outcome: &PatchOutcome) -> bool {
     outcome.committed
-        && evidence::proves(&outcome.report, &outcome.fn_name)
-        && module_tests_pass(&outcome.patched_source)
+        && outcome.verification.as_ref().is_some_and(proof_complete)
+        && program
+            .load(&outcome.patched_source)
+            .is_ok_and(|loaded| module_tests_pass(loaded.whole()))
 }
 
-/// Change the function that `diag` is about, and tell what was changed.
-fn repair_diagnostic(m: &mut Module, diag: &Diagnostic) -> Option<String> {
-    let functions: Vec<FnDef> = m
-        .items
-        .iter()
-        .filter_map(|it| match it {
-            Item::Fn(f) => Some(f.clone()),
-            _ => None,
-        })
-        .collect();
-    let f = function_at(m, diag)?;
+/// Change the function that `diag` is about, and tell what was changed. `m` is a new version of the
+/// file of `loaded`, and its functions have the same parameters.
+fn repair_diagnostic(m: &mut Module, loaded: &Loaded, diag: &Diagnostic) -> Option<String> {
+    let mut diag = diag.clone();
+    if let Some(name) = loaded.own_name(&diag.symbol) {
+        diag.symbol = name.to_owned();
+    }
+    let f = function_at(m, &diag)?;
     match diag.code.as_str() {
         "UNDECLARED_EFFECT" => {
-            let eff = extract_quoted_effect(&diag.message)?;
+            let eff = loaded.source_name(&extract_quoted_effect(&diag.message)?)?;
             if f.uses.contains(&eff) {
                 return None;
             }
@@ -349,7 +385,7 @@ fn repair_diagnostic(m: &mut Module, diag: &Diagnostic) -> Option<String> {
             ))
         }
         "UNDECLARED_FAILURE" => {
-            let err = extract_quoted_failure(&diag.message)?;
+            let err = loaded.source_name(&extract_quoted_failure(&diag.message)?)?;
             if f.fails.contains(&err) {
                 return None;
             }
@@ -397,7 +433,7 @@ fn repair_diagnostic(m: &mut Module, diag: &Diagnostic) -> Option<String> {
             } else {
                 ParamMode::Take
             };
-            fix_call_modes_in_block(&mut f.body, &functions, mode).then(|| {
+            fix_call_modes_in_block(&mut f.body, loaded, mode).then(|| {
                 format!(
                     "[Tier 0] Inserted explicit `{}` at call site in `fn {}`",
                     mode.prefix().trim(),
@@ -530,17 +566,17 @@ fn extract_quoted_failure(msg: &str) -> Option<String> {
     None
 }
 
-fn fix_call_modes_in_block(blk: &mut Block, all_fns: &[FnDef], mode: ParamMode) -> bool {
+fn fix_call_modes_in_block(blk: &mut Block, loaded: &Loaded, mode: ParamMode) -> bool {
     let mut fixed = false;
     for stmt in &mut blk.stmts {
         match stmt {
             Stmt::Let { value, .. }
             | Stmt::Assign { value, .. }
             | Stmt::ExprStmt { expr: value, .. } => {
-                fixed |= fix_call_modes_in_expr(value, all_fns, mode);
+                fixed |= fix_call_modes_in_expr(value, loaded, mode);
             }
             Stmt::Return { value: Some(v), .. } => {
-                fixed |= fix_call_modes_in_expr(v, all_fns, mode);
+                fixed |= fix_call_modes_in_expr(v, loaded, mode);
             }
             Stmt::If {
                 cond,
@@ -548,41 +584,41 @@ fn fix_call_modes_in_block(blk: &mut Block, all_fns: &[FnDef], mode: ParamMode) 
                 else_blk,
                 ..
             } => {
-                fixed |= fix_call_modes_in_expr(cond, all_fns, mode);
-                fixed |= fix_call_modes_in_block(then_blk, all_fns, mode);
+                fixed |= fix_call_modes_in_expr(cond, loaded, mode);
+                fixed |= fix_call_modes_in_block(then_blk, loaded, mode);
                 if let Some(eb) = else_blk {
-                    fixed |= fix_call_modes_in_block(eb, all_fns, mode);
+                    fixed |= fix_call_modes_in_block(eb, loaded, mode);
                 }
             }
             Stmt::While { body, .. } | Stmt::ForRange { body, .. } => {
-                fixed |= fix_call_modes_in_block(body, all_fns, mode);
+                fixed |= fix_call_modes_in_block(body, loaded, mode);
             }
             _ => {}
         }
     }
     if let Some(ref mut t) = blk.tail {
-        fixed |= fix_call_modes_in_expr(t, all_fns, mode);
+        fixed |= fix_call_modes_in_expr(t, loaded, mode);
     }
     fixed
 }
 
-fn fix_call_modes_in_expr(expr: &mut Expr, all_fns: &[FnDef], mode: ParamMode) -> bool {
+fn fix_call_modes_in_expr(expr: &mut Expr, loaded: &Loaded, mode: ParamMode) -> bool {
     let mut fixed = false;
     match expr {
         Expr::Call { callee, args, .. } => {
-            if let Some(target) = all_fns.iter().find(|f| &f.name == callee) {
+            if let Some(target) = loaded.callee(callee) {
                 for (arg, param) in args.iter_mut().zip(target.params.iter()) {
                     if param.mode == mode && arg.mode != mode {
                         arg.mode = mode;
                         fixed = true;
                     }
-                    fixed |= fix_call_modes_in_expr(&mut arg.expr, all_fns, mode);
+                    fixed |= fix_call_modes_in_expr(&mut arg.expr, loaded, mode);
                 }
             }
         }
         Expr::Binary { lhs, rhs, .. } => {
-            fixed |= fix_call_modes_in_expr(lhs, all_fns, mode);
-            fixed |= fix_call_modes_in_expr(rhs, all_fns, mode);
+            fixed |= fix_call_modes_in_expr(lhs, loaded, mode);
+            fixed |= fix_call_modes_in_expr(rhs, loaded, mode);
         }
         _ => {}
     }
@@ -674,13 +710,10 @@ fn extract_contract_hints(f: &FnDef) -> (Vec<i128>, Vec<String>) {
     (consts.into_iter().take(6).collect(), preds)
 }
 
-fn module_tests_pass(src: &str) -> bool {
-    let Ok(m) = parse_module(src) else {
-        return false;
-    };
+pub(crate) fn module_tests_pass(m: &Module) -> bool {
     for item in &m.items {
         if let Item::Test(t) = item {
-            let mut interp = Interpreter::new(&m, 42);
+            let mut interp = Interpreter::new(m, 42);
             if let Err(fault) = interp.run_test(t) {
                 // Allow unrelated functions that still contain unfilled `?hole`s during multi-hole repair!
                 if !fault.display().contains("incomplete typed hole") {
@@ -693,13 +726,14 @@ fn module_tests_pass(src: &str) -> bool {
 }
 
 fn eval_candidate_on_points(
-    base_mod: &Module,
+    loaded: &Loaded,
     fn_name: &str,
     hole_id: &str,
     expr_ast: &Expr,
     ce_points: &[Vec<Value>],
 ) -> bool {
-    let mut m = base_mod.clone();
+    let fn_name = loaded.joined_name(fn_name);
+    let mut m = loaded.whole().clone();
     if let Some(f) = find_fn_mut(&mut m, fn_name) {
         if !replace_hole_in_block(&mut f.body, hole_id, expr_ast) {
             return false;
@@ -819,15 +853,17 @@ fn parse_z3_ce_inputs(
 /// piecewise expressions, pruning 99% of candidates in microseconds using accumulated Z3 counterexamples
 /// before proving the surviving candidate with Z3!
 fn synthesize_cegis_branched_hole(
+    program: &Program,
     cur_src: &str,
-    base_mod: &Module,
+    loaded: &Loaded,
     f: &FnDef,
-    hole_id: &str,
-    in_scope: &[(String, String, String)],
+    hole: &TypedHoleInfo,
     contract_consts: &[i128],
     contract_preds: &[String],
 ) -> Option<(String, String, usize)> {
-    let nums: Vec<&str> = in_scope
+    let hole_id = hole.id.as_str();
+    let nums: Vec<&str> = hole
+        .in_scope
         .iter()
         .filter(|(_, _, ty)| ty == "u64" || ty == "i64")
         .map(|(n, _, _)| n.as_str())
@@ -909,8 +945,9 @@ fn synthesize_cegis_branched_hole(
         if f.requires.is_empty() {
             return true;
         }
-        let mut m2 = base_mod.clone();
-        if let Some(f2) = find_fn_mut(&mut m2, &f.name) {
+        let mut m2 = loaded.whole().clone();
+        let name = loaded.joined_name(&f.name);
+        if let Some(f2) = find_fn_mut(&mut m2, name) {
             f2.ensures.clear();
             f2.body = Block {
                 stmts: Vec::new(),
@@ -920,7 +957,7 @@ fn synthesize_cegis_branched_hole(
         }
         let mut i2 = Interpreter::new(&m2, 42);
         let mut a = pts.clone();
-        i2.call_fn(&f.name, &mut a).is_ok()
+        i2.call_fn(name, &mut a).is_ok()
     });
 
     let mut cegis_rounds = 0usize;
@@ -937,20 +974,19 @@ fn synthesize_cegis_branched_hole(
                 let Ok(expr_ast) = parse_expr_str(&cand) else {
                     continue;
                 };
-                if !eval_candidate_on_points(base_mod, &f.name, hole_id, &expr_ast, &ce_points) {
+                if !eval_candidate_on_points(loaded, &f.name, hole_id, &expr_ast, &ce_points) {
                     continue;
                 }
                 cegis_rounds += 1;
                 if cegis_rounds > max_z3_probes {
                     break;
                 }
-                if let Some(outcome) = fill_hole(cur_src, &f.name, hole_id, &cand) {
-                    if fills_hole(&outcome) {
+                if let Some(outcome) = fill_hole(program, cur_src, &f.name, hole_id, &cand) {
+                    if fills_hole(program, &outcome) {
                         return Some((outcome.patched_source, cand, cegis_rounds));
                     }
                     // Extract fresh Z3 counterexample to prune future candidates!
-                    let failed = outcome.report.tier1.iter().find(|v| v.fn_name == f.name);
-                    if let Some(fv) = failed {
+                    if let Some(fv) = &outcome.verification {
                         if let Some(ref ce) = fv.counterexample {
                             if let Some(pts) = parse_z3_ce_inputs(f, &ce.values) {
                                 if !ce_points.contains(&pts) {
@@ -990,7 +1026,7 @@ fn synthesize_cegis_branched_hole(
                                 continue;
                             };
                             if !eval_candidate_on_points(
-                                base_mod, &f.name, hole_id, &expr_ast, &ce_points,
+                                loaded, &f.name, hole_id, &expr_ast, &ce_points,
                             ) {
                                 continue;
                             }
@@ -998,13 +1034,13 @@ fn synthesize_cegis_branched_hole(
                             if cegis_rounds > max_z3_probes + 10 {
                                 return None;
                             }
-                            if let Some(outcome) = fill_hole(cur_src, &f.name, hole_id, &cand) {
-                                if fills_hole(&outcome) {
+                            if let Some(outcome) =
+                                fill_hole(program, cur_src, &f.name, hole_id, &cand)
+                            {
+                                if fills_hole(program, &outcome) {
                                     return Some((outcome.patched_source, cand, cegis_rounds));
                                 }
-                                let failed =
-                                    outcome.report.tier1.iter().find(|v| v.fn_name == f.name);
-                                if let Some(fv) = failed {
+                                if let Some(fv) = &outcome.verification {
                                     if let Some(ref ce) = fv.counterexample {
                                         if let Some(pts) = parse_z3_ce_inputs(f, &ce.values) {
                                             if !ce_points.contains(&pts) {
@@ -1136,6 +1172,7 @@ fn promote_let_to_mut_in_block(blk: &mut Block, target: &str) -> bool {
 
 fn synthesize_overflow_guard(
     m: &mut Module,
+    loaded: &Loaded,
     fn_name: &str,
     fault: &str,
     suggestions: &[String],
@@ -1155,12 +1192,17 @@ fn synthesize_overflow_guard(
         .strip_prefix("callee_precondition_violated(")
         .and_then(|s| s.strip_suffix(')'))
     {
-        let callee_fn = m.items.iter().find_map(|it| match it {
-            Item::Fn(cf) if cf.name == callee_name => Some(cf.clone()),
-            _ => None,
-        })?;
+        let function = |name: &str| {
+            loaded.whole().items.iter().find_map(|it| match it {
+                Item::Fn(f) if f.name == name => Some(f),
+                _ => None,
+            })
+        };
+        let callee_fn = function(callee_name)?;
+        let joined = function(loaded.joined_name(fn_name))?;
+        let call_args = find_first_call_args(&joined.body, callee_name);
         let caller = find_fn_mut(m, fn_name)?;
-        if let Some(call_args) = find_first_call_args(&caller.body, callee_name) {
+        if let Some(call_args) = call_args {
             let mut added = Vec::new();
             for req in &callee_fn.requires {
                 let mut inst = req.clone();
@@ -1315,7 +1357,12 @@ fn speaks_of_params(e: &Expr, params: &[Param], tables: &BTreeSet<String>) -> bo
 /// Automatic Inductive Loop Invariant Inference via Dijkstra/Gries Postcondition Generalization!
 /// Inspects `while i < n` + function `ensures |res| { P(res, n) }` + tail accumulator `acc`,
 /// generates candidate inductive invariants `[i <= n, P(acc, i)]`, and verifies them with Z3!
-fn synthesize_loop_invariants(src: &str, m: &Module, fn_name: &str) -> Option<(String, String)> {
+fn synthesize_loop_invariants(
+    program: &Program,
+    src: &str,
+    m: &Module,
+    fn_name: &str,
+) -> Option<(String, String)> {
     let f = m.items.iter().find_map(|it| match it {
         Item::Fn(f) if f.name == fn_name => Some(f),
         _ => None,
@@ -1383,15 +1430,7 @@ fn synthesize_loop_invariants(src: &str, m: &Module, fn_name: &str) -> Option<(S
     }
 
     let trial_src = rewrite(src, &trial_mod).ok()?;
-    let check = acp::analyze_source(&trial_src).ok()?;
-    let proved = check
-        .tier1
-        .iter()
-        .find(|v| v.fn_name == fn_name)
-        .map(|v| v.status == VerifyStatus::Proven)
-        .unwrap_or(false);
-
-    if proved {
+    if program.proves(&trial_src, fn_name) {
         let inv_str: Vec<String> = candidate_invs.iter().map(fmt::format_expr).collect();
         let desc = format!(
             "[Tier 1 Auto-Invariant] Inferred & Z3-proved inductive loop invariant {{ {} }} in `fn {}`",
@@ -1579,7 +1618,11 @@ fn fix_int_lit_to_f64_in_block(blk: &mut Block, ret_ty: &TypeExpr) -> bool {
 
 /// AutoFix 3.0: Synthesize missing `decreases { ... }` termination measures for `while` loops
 /// that already carry invariants and verify with Z3 that termination holds!
-fn synthesize_missing_loop_decreases(src: &str, m: &Module) -> Option<(String, String)> {
+fn synthesize_missing_loop_decreases(
+    program: &Program,
+    src: &str,
+    m: &Module,
+) -> Option<(String, String)> {
     for item in &m.items {
         let Item::Fn(f) = item else { continue };
         for (idx, st) in f.body.stmts.iter().enumerate() {
@@ -1636,15 +1679,7 @@ fn synthesize_missing_loop_decreases(src: &str, m: &Module) -> Option<(String, S
             let Ok(trial_src) = rewrite(src, &trial) else {
                 continue;
             };
-            let Ok(check) = acp::analyze_source(&trial_src) else {
-                continue;
-            };
-            let proved = check
-                .tier1
-                .iter()
-                .find(|v| v.fn_name == f.name)
-                .is_some_and(|v| v.status == VerifyStatus::Proven);
-            if proved {
+            if program.proves(&trial_src, &f.name) {
                 let desc = format!(
                     "[Tier 1 AutoFix 3.0 Termination] Synthesized & Z3-proved `decreases {{ {} }}` in `fn {}`",
                     fmt::format_expr(&dec_expr),

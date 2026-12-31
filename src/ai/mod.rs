@@ -16,6 +16,7 @@ pub mod oracle;
 pub mod ownership_fuzz;
 pub mod package;
 pub mod patch;
+pub mod program;
 pub mod rewrite;
 pub mod ship;
 pub mod studio;

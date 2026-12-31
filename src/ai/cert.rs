@@ -8,17 +8,17 @@
 //! Embedded Tests, In-Process `--jit` Concolic Fuzzing, AI Performance Oracle, and Proof
 //! Certificate Metadata in a single closed-loop call.
 
-use crate::acp::{self, FullCheckReport};
-use crate::ai::evidence::{error_count, fuzz_executed, proof_complete, run_tests, TestRun};
+use crate::acp::FullCheckReport;
+use crate::ai::evidence::{error_count, fuzz_executed, run_tests, TestRun};
+use crate::ai::program::Program;
 use crate::ast::{Item, Module};
-use crate::autofix::auto_fix_source;
+use crate::autofix::auto_fix;
 use crate::fuzzer::{fuzz_module, FuzzStatus};
 use crate::json;
 use crate::oracle::explain_module_perf;
-use crate::parser::parse_module;
 use crate::sha256::sha256_hex;
 use crate::smt::VerifyStatus;
-use crate::synth::synth_from_spec;
+use crate::synth::synth;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use std::collections::BTreeSet;
 use std::fs;
@@ -497,7 +497,17 @@ pub struct VerifyLoopReport {
     pub total_ms: u128,
 }
 
+/// `src` is the text of a file that imports nothing but the standard library.
 pub fn run_verify_loop(src: &str, fuzz_iters: u64) -> Result<VerifyLoopReport, String> {
+    verify_loop(&Program::alone(), src, fuzz_iters)
+}
+
+/// `run_verify_loop` for the text `src` of the file of `program`.
+pub fn verify_loop(
+    program: &Program,
+    src: &str,
+    fuzz_iters: u64,
+) -> Result<VerifyLoopReport, String> {
     let t0 = Instant::now();
     let mut phases = Vec::new();
     let mut cur_src = src.to_string();
@@ -505,7 +515,7 @@ pub fn run_verify_loop(src: &str, fuzz_iters: u64) -> Result<VerifyLoopReport, S
     let mut synth_applied = Vec::new();
 
     // Phase 1: Auto-Fix (cross-language syntax normalization, effect/failure repair, CEGIS)
-    match auto_fix_source(&cur_src) {
+    match auto_fix(program, &cur_src) {
         Ok(fix_rep) => {
             if !fix_rep.applied_fixes.is_empty() {
                 fixes_applied = fix_rep.applied_fixes;
@@ -525,10 +535,10 @@ pub fn run_verify_loop(src: &str, fuzz_iters: u64) -> Result<VerifyLoopReport, S
 
     // Phase 2: Spec-Driven Whole-Module Synthesis if any typed holes remain
     if cur_src.contains('?') {
-        if let Ok(m_probe) = parse_module(&cur_src) {
-            let chk_probe = crate::check::check_module(&m_probe);
+        if let Ok(probe) = program.load(&cur_src) {
+            let chk_probe = crate::check::check_module(probe.whole());
             if !chk_probe.holes.is_empty() {
-                if let Ok(srep) = synth_from_spec(&cur_src) {
+                if let Ok(srep) = synth(program, &cur_src) {
                     if !srep.synthesized_fns.is_empty() {
                         synth_applied = srep.synthesized_fns;
                         cur_src = srep.synthesized_source;
@@ -544,13 +554,9 @@ pub fn run_verify_loop(src: &str, fuzz_iters: u64) -> Result<VerifyLoopReport, S
     }
 
     // Phase 3: Full Tier 0 Safety + Multi-Core Z3 Formal Verification
-    let module = parse_module(&cur_src).map_err(|e| {
-        format!(
-            "verify-loop parse error at {}:{}: {}",
-            e.span.line, e.span.col, e.message
-        )
-    })?;
-    let report = acp::analyze_module(&module);
+    let loaded = program.load(&cur_src)?;
+    let module = loaded.whole();
+    let report = loaded.analyze();
     let tier0_errors = error_count(&report);
     let z3_proven_fns: Vec<String> = report
         .tier1
@@ -573,7 +579,7 @@ pub fn run_verify_loop(src: &str, fuzz_iters: u64) -> Result<VerifyLoopReport, S
 
     // Phase 4: Embedded `test "..."` execution
     let tests = if tier0_errors == 0 {
-        let tests = run_tests(&module);
+        let tests = run_tests(module);
         phases.push(tests.summary());
         phases.extend(tests.failures.iter().cloned());
         tests
@@ -588,7 +594,7 @@ pub fn run_verify_loop(src: &str, fuzz_iters: u64) -> Result<VerifyLoopReport, S
     let mut fuzz_total_execs = 0;
     let mut fuzz_failures = 0;
     if tier0_errors == 0 && z3_failed_fns.is_empty() && fuzz_iters > 0 {
-        let frep = fuzz_module(&module, None, fuzz_iters);
+        let frep = fuzz_module(module, None, fuzz_iters);
         fuzz_failures = frep.with_status(FuzzStatus::Failed).count();
         fuzz_total_execs = fuzz_executed(&frep);
         if frep.functions.is_empty() {
@@ -613,7 +619,7 @@ pub fn run_verify_loop(src: &str, fuzz_iters: u64) -> Result<VerifyLoopReport, S
     }
 
     // Phase 6: AI Performance Oracle
-    let perf = explain_module_perf(&module);
+    let perf = explain_module_perf(module);
     let perf_optimizations: usize = perf
         .functions
         .iter()
@@ -627,8 +633,8 @@ pub fn run_verify_loop(src: &str, fuzz_iters: u64) -> Result<VerifyLoopReport, S
 
     // Phase 7: Proof-Carrying Certificate Metadata
     let csg_merkle_root = compute_csg_merkle_root(&report);
-    let capabilities_allowed = collect_module_capabilities(&module);
-    let evidence = report.tier1.iter().any(proof_complete) || !tests.passed.is_empty();
+    let capabilities_allowed = collect_module_capabilities(module);
+    let evidence = loaded.has_own_proof(&report) || loaded.has_own_test();
     let failed = tier0_errors > 0
         || !report.tier0.holes.is_empty()
         || !z3_failed_fns.is_empty()
@@ -636,7 +642,7 @@ pub fn run_verify_loop(src: &str, fuzz_iters: u64) -> Result<VerifyLoopReport, S
         || fuzz_refutes;
 
     Ok(VerifyLoopReport {
-        module_name: module.name,
+        module_name: module.name.clone(),
         passed: evidence && !failed,
         failed,
         final_source: cur_src,

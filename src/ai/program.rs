@@ -1,0 +1,179 @@
+use crate::acp::{self, FullCheckReport};
+use crate::ai::evidence::{checks_something, proof_complete};
+use crate::ast::*;
+use crate::check::Diagnostic;
+use crate::frontend::namespaces::item_name;
+use crate::frontend::workspace::{parse_import_spec, LoadedWorkspace, Origins, Sources, SOURCE};
+use crate::smt::{FnVerification, VerifyStatus};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// The program around a file that a tool writes again. The tool changes the text of this file only,
+/// but nothing is known about that text without the files that it imports.
+pub struct Program {
+    path: PathBuf,
+    sources: Sources,
+}
+
+/// A program with one text for the file that the tool writes.
+pub(crate) struct Loaded {
+    /// The module of the file, with the names of its source.
+    pub own: Module,
+    pub ws: LoadedWorkspace,
+    origins: Origins,
+    /// The module and the name in the source of each item, by its name in the joined module.
+    names: BTreeMap<String, (String, String)>,
+}
+
+impl Program {
+    /// A text without a file. It can import the standard library.
+    pub fn alone() -> Self {
+        Program {
+            path: PathBuf::from(SOURCE),
+            sources: Sources::default(),
+        }
+    }
+
+    /// The file `path`, with its imports on the disk.
+    pub fn at(path: &Path) -> Self {
+        Program {
+            path: path.to_path_buf(),
+            sources: Sources::disk(),
+        }
+    }
+
+    pub(crate) fn load(&self, text: &str) -> Result<Loaded, String> {
+        let mut sources = self.sources.clone();
+        sources.insert(&self.path, text.to_owned());
+        let ws = sources.load(&self.path)?;
+        let entry = &ws.entry_module;
+        let others = ws.files.iter().filter(|(name, _)| *name != entry);
+        let files = others.chain(ws.files.get_key_value(entry));
+        let items = files.flat_map(|(module, (_, _, m))| m.items.iter().map(move |i| (module, i)));
+        let mut names = BTreeMap::new();
+        // The merge keeps the items of a file together and puts the entry last.
+        for ((module, item), joined) in items.zip(&ws.merged.items) {
+            let (Some(name), Some(joined)) = (item_name(item), item_name(joined)) else {
+                continue;
+            };
+            names.insert(joined.to_owned(), (module.clone(), name.to_owned()));
+        }
+        Ok(Loaded {
+            own: ws.entry().2.clone(),
+            origins: ws.origins(),
+            names,
+            ws,
+        })
+    }
+
+    pub(crate) fn analyze(&self, text: &str) -> Result<FullCheckReport, String> {
+        Ok(self.load(text)?.analyze())
+    }
+
+    /// Whether the function `name` of the file `text` is proven.
+    pub(crate) fn proves(&self, text: &str, name: &str) -> bool {
+        self.load(text).is_ok_and(|loaded| {
+            let report = loaded.analyze();
+            let found = loaded.verification(&report, name);
+            found.is_some_and(|v| v.status == VerifyStatus::Proven)
+        })
+    }
+}
+
+impl Loaded {
+    /// The program, which is what a check, a proof, a test and a run need.
+    pub fn whole(&self) -> &Module {
+        &self.ws.merged
+    }
+
+    pub fn analyze(&self) -> FullCheckReport {
+        let mut report = acp::analyze_module(self.whole());
+        report.origins = self.origins.clone();
+        report
+    }
+
+    /// The name in the file of its item that the joined module and the reports call `joined`.
+    pub fn own_name(&self, joined: &str) -> Option<&str> {
+        let (module, name) = self.names.get(joined)?;
+        (*module == self.ws.entry_module).then_some(name)
+    }
+
+    /// The name in the joined module and in the reports of the item `own` of the file.
+    pub fn joined_name<'a>(&'a self, own: &'a str) -> &'a str {
+        let mut names = self.names.iter();
+        let is_it =
+            |(module, name): &(String, String)| *module == self.ws.entry_module && name == own;
+        let found = names.find(|(_, item)| is_it(item));
+        found.map_or(own, |(joined, _)| joined)
+    }
+
+    /// What `report` says about the proof of the function `name` of the file.
+    pub fn verification<'r>(
+        &self,
+        report: &'r FullCheckReport,
+        name: &str,
+    ) -> Option<&'r FnVerification> {
+        let joined = self.joined_name(name);
+        report.tier1.iter().find(|v| v.fn_name == joined)
+    }
+
+    /// Whether `diag` can be about a place in the file.
+    pub fn is_own(&self, diag: &Diagnostic) -> bool {
+        let files = self.origins.files(&diag.symbol, diag.line, diag.col);
+        files.is_empty() || files.iter().any(|file| *file == self.ws.entry().0)
+    }
+
+    /// Whether the file itself has the function or method `symbol` of a report.
+    pub fn is_own_symbol(&self, symbol: &str) -> bool {
+        let place = self.origins.place(symbol);
+        place.is_some_and(|(file, _)| file == self.ws.entry().0)
+    }
+
+    /// The items of the file in the joined module, which has them last.
+    pub fn own_items(&self) -> &[Item] {
+        let items = &self.whole().items;
+        &items[items.len() - self.own.items.len()..]
+    }
+
+    /// Whether the file itself has a function with a complete proof. A proof in an import says
+    /// nothing about the file.
+    pub fn has_own_proof(&self, report: &FullCheckReport) -> bool {
+        let mut proofs = report.tier1.iter().filter(|v| proof_complete(v));
+        proofs.any(|v| self.own_name(&v.fn_name).is_some())
+    }
+
+    /// Whether the file itself has a test that checks something.
+    pub fn has_own_test(&self) -> bool {
+        let mut items = self.own_items().iter();
+        items.any(|i| matches!(i, Item::Test(t) if checks_something(self.whole(), &t.body)))
+    }
+
+    /// The function that a call of `callee` in the file runs.
+    pub fn callee(&self, callee: &str) -> Option<&FnDef> {
+        let owner = self.ws.names().owner(&self.ws.entry_module, callee)?;
+        let name = callee.rsplit("::").next()?;
+        let is_it = |(module, own): &(String, String)| module == owner && own == name;
+        self.whole().items.iter().find_map(|item| match item {
+            Item::Fn(f) if self.names.get(&f.name).is_some_and(is_it) => Some(f),
+            _ => None,
+        })
+    }
+
+    /// How the file writes the name `joined` of the joined module, if it can.
+    pub fn source_name(&self, joined: &str) -> Option<String> {
+        let entry = &self.ws.entry_module;
+        let Some((module, name)) = self.names.get(joined) else {
+            return Some(joined.to_owned());
+        };
+        if module == entry {
+            return Some(name.clone());
+        }
+        let prefixes = self.own.imports.iter().map(|spec| {
+            let (path, alias) = parse_import_spec(spec);
+            alias.or(path.rsplit("::").next()).unwrap_or(path)
+        });
+        let mut texts = prefixes.map(|prefix| format!("{prefix}::{name}"));
+        let names = self.ws.names();
+        texts.find(|text| names.owner(entry, text) == Some(module.as_str()))
+    }
+}
