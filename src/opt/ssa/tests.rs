@@ -159,6 +159,186 @@ fn reentered_fill_requires_a_clear_on_every_entry_for_direct_stores() {
     }
 }
 
+fn lower_vec_sum(source: &str) -> SsaFn {
+    let mut module = parse_module(source).unwrap();
+    crate::opt::drop_pass::insert_deterministic_drops(&mut module);
+    let Item::Fn(f) = &module.items[0] else {
+        panic!("expected function")
+    };
+    let (ssa, _) = SsaLowering::new(&module).lower_full(f, &mut 0).unwrap();
+    ssa.verify_ssa().unwrap();
+    ssa
+}
+
+#[test]
+fn fuse_vec_sum_accumulates_the_stored_value_from_zero_on_each_fill() {
+    fn effects(f: &SsaFn) -> Vec<(BlockId, String, Vec<ValueId>)> {
+        let mut ops = Vec::new();
+        for b in &f.blocks {
+            for i in &b.insts {
+                let name = match &i.op {
+                    SsaOp::RuntimeCall { callee, .. } if callee != "axiom_vec_sum" => {
+                        callee.as_str()
+                    }
+                    SsaOp::BinOp { op: BinOp::Div, .. } => "division",
+                    _ => continue,
+                };
+                ops.push((b.id, name.to_owned(), i.op.operands()));
+            }
+        }
+        ops
+    }
+
+    let reused = "module reused
+        fn fill(n: u64, d: u64) -> u64 {
+            let mut v = Vec.with_capacity(n);
+            let mut total = 0;
+            for r in 0..4 {
+                v.clear();
+                for i in 0..n { v.push((i +% r) / (i -% d)); }
+                total +%= v.sum();
+            }
+            total
+        }";
+    for source in [
+        include_str!("../../../bench/performance/mod_fill.ax"),
+        reused,
+    ] {
+        let mut ssa = lower_vec_sum(source);
+        let (index, element) = instructions(&ssa)
+            .find_map(|i| match i.op {
+                SsaOp::VecSet {
+                    idx,
+                    val,
+                    unchecked: true,
+                    ..
+                } => Some((idx, val)),
+                _ => None,
+            })
+            .expect("expected a capacity-proven fill");
+        let header = ssa
+            .blocks
+            .iter()
+            .find(|b| b.phis.iter().any(|p| p.id == index))
+            .unwrap()
+            .id;
+        let before = effects(&ssa);
+        let has = |name: &str| before.iter().any(|(_, op, _)| op == name);
+        assert!(has("axiom_vec_with_capacity") && has("axiom_vec_drop"));
+        if source == reused {
+            assert!(has("axiom_vec_clear") && has("division"));
+        }
+        assert_eq!(ssa.fuse_vec_sum(), 1, "{}", ssa.dump());
+        ssa.verify_ssa().unwrap();
+        assert_eq!(ssa.fuse_vec_sum(), 0);
+        assert_eq!(effects(&ssa), before);
+        assert!(
+            !instructions(&ssa).any(|i| match &i.op {
+                SsaOp::VecSet { .. } => true,
+                SsaOp::MethodCall { method, .. } => method == "__set_len",
+                SsaOp::RuntimeCall { callee, .. } => callee == "axiom_vec_sum",
+                _ => false,
+            }),
+            "{}",
+            ssa.dump()
+        );
+
+        // Follow the live recurrence even if the old sum result became a copy.
+        ssa.run_copy_prop_and_dce();
+        ssa.verify_ssa().unwrap();
+        let acc = ssa.blocks[header]
+            .phis
+            .iter()
+            .find(|p| p.id != index)
+            .unwrap();
+        assert_eq!(acc.ty, SsaType::U64);
+        assert_eq!(acc.incoming.len(), 2);
+        for &(pred, value) in &acc.incoming {
+            let def = instructions(&ssa).find(|i| i.id == value).unwrap();
+            if ssa.dominates(header, pred) {
+                assert!(
+                    matches!(def.op, SsaOp::BinOp { op: BinOp::WrapAdd, lhs, rhs }
+                    if (lhs, rhs) == (acc.id, element) || (rhs, lhs) == (acc.id, element))
+                );
+            } else {
+                assert!(matches!(def.op, SsaOp::ConstInt(0)));
+            }
+        }
+        let Terminator::Branch { else_bb, .. } = ssa.blocks[header].term else {
+            panic!("missing fill exit")
+        };
+        assert!(ssa.blocks[else_bb].insts.iter().any(|i| matches!(i.op,
+            SsaOp::BinOp { op: BinOp::WrapAdd, lhs, rhs } if lhs == acc.id || rhs == acc.id)));
+    }
+}
+
+#[test]
+fn fuse_vec_sum_runs_in_direct_codegen() {
+    let mut module = parse_module(
+        "module direct
+        fn fill() -> u64 {
+            let mut v = Vec.with_capacity(64);
+            for i in 0..64 { v.push(18446744073709551615 -% i); }
+            v.sum()
+        }",
+    )
+    .unwrap();
+    crate::opt::drop_pass::insert_deterministic_drops(&mut module);
+    let Item::Fn(f) = &module.items[0] else {
+        panic!("expected function")
+    };
+    let ssa = SsaLowering::new(&module).for_codegen(f).unwrap();
+    ssa.verify_ssa().unwrap();
+    let calls: Vec<_> = instructions(&ssa)
+        .filter_map(|i| match &i.op {
+            SsaOp::MethodCall {
+                receiver_name,
+                method,
+                ..
+            } => Some((receiver_name.as_str(), method.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [("Vec", "with_capacity"), ("v", "__drop")],
+        "{}",
+        ssa.dump()
+    );
+    assert!(!instructions(&ssa).any(|i| matches!(i.op, SsaOp::VecSet { .. })));
+}
+
+#[test]
+fn fuse_vec_sum_rejects_unproven_fills_and_other_vector_uses() {
+    for (capacity, push, tail) in [
+        (7, "v.push(i);", "v.sum()"),
+        (8, "if i != 3 { v.push(i); }", "v.sum()"),
+        (8, "v.push(i);", "v.set(0, 42); v.sum()"),
+        (8, "v.push(i);", "v.sum() +% v.get(0)"),
+        (8, "v.push(i);", "v.sum() +% v.len()"),
+        (8, "v.push(i);", "v.sum() +% v.sum()"),
+        (
+            8,
+            "v.push(i);",
+            "let s = v.sum(); let alias = v; s +% observe(alias)",
+        ),
+    ] {
+        let mut ssa = lower_vec_sum(&format!(
+            "module rejected
+            fn fill() -> u64 {{
+                let mut v = Vec.with_capacity({capacity});
+                for i in 0..8 {{ {push} }}
+                {tail}
+            }}
+            fn observe(x: Vec) -> u64 {{ x.get(0) }}"
+        ));
+        let before = ssa.dump();
+        assert_eq!(ssa.fuse_vec_sum(), 0, "{before}");
+        ssa.verify_ssa().unwrap();
+        assert_eq!(ssa.dump(), before);
+    }
+}
+
 #[test]
 fn gvn_shares_permutations_without_materializing_another_tree() {
     for ty in ["i64", "u64"] {

@@ -29,6 +29,7 @@ mod alias;
 mod cfg_build;
 mod desugar;
 mod dom;
+mod fusion;
 mod gvn;
 mod inline;
 mod liveness;
@@ -954,6 +955,7 @@ impl<'a> SsaLowering<'a> {
             ssa_fn.run_copy_prop_and_dce();
         }
         ssa_fn.merge_linear_blocks();
+        ssa_fn.fuse_vec_sum();
         ssa_fn.verify_ssa().is_ok().then_some(ssa_fn)
     }
 

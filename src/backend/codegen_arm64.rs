@@ -1068,8 +1068,8 @@ impl Arm64Emitter {
         }
 
         // Lower 100% of Axiom constructs into unified Middle-End SSA IR
-        let (mut full_ssa, mut extra_workers) =
-            lowering.lower_full_native(f, &mut self.par_counter)?;
+        let (mut full_ssa, mut extra_workers, _) =
+            lowering.lower_full_fast(f, &mut self.par_counter)?;
         crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(&mut full_ssa);
         for w in &mut extra_workers {
             crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(w);
@@ -1689,7 +1689,7 @@ pub(crate) fn compile_single_fn_arm64_jit(
         }
     }
     let mut par_counter = 0usize;
-    let (mut full_ssa, extra_workers) = lowering.lower_full_native(f, &mut par_counter)?;
+    let (mut full_ssa, extra_workers, _) = lowering.lower_full_fast(f, &mut par_counter)?;
     if !extra_workers.is_empty() {
         return Ok(None);
     }

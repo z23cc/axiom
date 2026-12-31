@@ -819,8 +819,8 @@ impl X86Emitter {
             }
         }
 
-        let (mut full_ssa, mut extra_workers) =
-            lowering.lower_full_native(f, &mut self.par_counter)?;
+        let (mut full_ssa, mut extra_workers, fused) =
+            lowering.lower_full_fast(f, &mut self.par_counter)?;
         crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(&mut full_ssa);
         for w in &mut extra_workers {
             crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(w);
@@ -828,20 +828,28 @@ impl X86Emitter {
         let mut simd_loops = detect_ssa_simd_loops(&full_ssa, self.jit_mode || self.obj_mode);
 
         // Fast-path: 3-Operand Register-Allocated SSA x86_64 Codegen (4x Unroll + CMOV + Inline AxVec)
-        if !tried_direct
+        if (fused || !tried_direct)
             && !f.memo
             && !ssa_is_self_recursive(&full_ssa)
             && simd_loops.is_empty()
             && extra_workers.is_empty()
         {
-            if let Some(mut ssa_fn) = lowering.for_codegen(f) {
-                crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(&mut ssa_fn);
-                self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
+            // Re-lowering the AST loses reductions proved only in full SSA.
+            let alternate = if fused {
+                None
+            } else {
+                lowering.for_codegen(f).map(|mut s| {
+                    crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(&mut s);
+                    s
+                })
+            };
+            if let Some(ssa_fn) = alternate.as_ref().or(fused.then_some(&full_ssa)) {
+                self.ssa_opt_stats.record_ssa_fn_stats(ssa_fn);
                 let ssa_code_opt = if self.obj_mode {
-                    crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_obj(&ssa_fn)
+                    crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_obj(ssa_fn)
                 } else {
                     crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_with_rt(
-                        &ssa_fn,
+                        ssa_fn,
                         self.jit_mode,
                     )
                 };
@@ -1340,7 +1348,7 @@ pub(crate) fn compile_single_fn_x86_64_jit(
         }
     }
     let mut par_counter = 0usize;
-    let (mut full_ssa, extra_workers) = lowering.lower_full_native(f, &mut par_counter)?;
+    let (mut full_ssa, extra_workers, _) = lowering.lower_full_fast(f, &mut par_counter)?;
     if !extra_workers.is_empty() {
         return Ok(None);
     }
