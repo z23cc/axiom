@@ -2,6 +2,8 @@ use crate::{ast::Item, fmt::item_name, parser::parse_module, sha256::sha256_hex}
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+const INLINE_ENTRY: &str = "main.ax";
+
 /// An immutable view of one committed workspace revision.
 #[derive(Clone, Debug)]
 pub struct Snapshot(Arc<State>);
@@ -71,7 +73,7 @@ impl Index {
 
 impl Snapshot {
     pub(super) fn initial(source: String) -> Result<Self, String> {
-        let entry = String::from("main.ax");
+        let entry = String::from(INLINE_ENTRY);
         Self::build(entry.clone(), BTreeMap::from([(entry, source)]), true)
     }
 
@@ -81,6 +83,50 @@ impl Snapshot {
         files: BTreeMap<String, String>,
     ) -> Result<Self, String> {
         Self::build(entry, files, false)
+    }
+
+    pub(super) fn is_inline(&self) -> bool {
+        self.0.index.inline
+    }
+
+    pub(super) fn canonical_versions(&self) -> BTreeMap<String, u64> {
+        self.0
+            .index
+            .functions
+            .iter()
+            .map(|(name, function)| (name.clone(), self.0.versions[function.slot]))
+            .collect()
+    }
+
+    pub(super) fn from_checkpoint(
+        entry: String,
+        files: BTreeMap<String, String>,
+        inline: bool,
+        revision: u64,
+        versions: BTreeMap<String, u64>,
+    ) -> Result<Self, String> {
+        if inline && (entry != INLINE_ENTRY || files.len() != 1) {
+            return Err("invalid inline checkpoint file set".into());
+        }
+        // A nonempty commit always stamps at least one function with its revision.
+        if versions.values().copied().max().unwrap_or(0) != revision {
+            return Err("checkpoint versions do not match revision".into());
+        }
+        let mut snapshot = Self::build(entry, files, inline)?;
+        let state = Arc::get_mut(&mut snapshot.0).expect("fresh snapshot");
+        let functions = &state.index.functions;
+        if !functions.keys().eq(versions.keys()) {
+            return Err("checkpoint must name exactly the canonical functions".into());
+        }
+        // Canonical key order can differ from source declaration order.
+        for (function, version) in functions.values().zip(versions.into_values()) {
+            *state
+                .versions
+                .get_mut(function.slot)
+                .ok_or("invalid function slot")? = version;
+        }
+        state.revision = revision;
+        Ok(snapshot)
     }
 
     fn build(entry: String, files: BTreeMap<String, String>, inline: bool) -> Result<Self, String> {

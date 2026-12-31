@@ -4,8 +4,8 @@ Run `axiom sessions` and keep the process open. Send one JSON object per line
 on stdin and read one reply per line from stdout, in order. Escape newlines
 inside strings as `\n`. The process holds one workspace in memory. It accepts
 a single inline module or a fixed collection of source files. It does not
-write source files and forgets all state on exit. Save the `files` returned
-by `head` to keep the committed text.
+write source files and forgets all state on exit. Use `checkpoint` to keep the committed
+text together with its revision and function versions.
 
 ## Try two edits
 
@@ -86,6 +86,8 @@ session ends.
 | `op` | Other request fields | Additional success fields |
 | --- | --- | --- |
 | `open` | `source` containing a module without imports, or both `entry` and `files` | `revision` (initially 0) |
+| `checkpoint` | None | `checkpoint` object for the published revision |
+| `restore` | `checkpoint` object, before opening a workspace | Restored `revision` and content `digest` |
 | `begin` | `session` | `base_revision` of this session's snapshot |
 | `patch` | `session`, `kind`, `fn_name`, `code`, and `hole_id` for `fill_hole` | `cache_hits` for this draft check |
 | `batch` | `session` and `edits` with `fn_name` and `code` for each body | `cache_hits` for the combined draft |
@@ -126,13 +128,58 @@ The `changes` field lists the two writes in canonical symbol order.
 
 Save the returned revision as the next `since` value for this workspace.
 The lower bound is exclusive. A query at the current head returns an empty
-array. A future revision returns `invalid_revision`. Start over when opening
-a new workspace, since revision numbers are local to a process.
+array. A future revision returns `invalid_revision`. Only reuse a revision with the same workspace history. A fresh `open`
+starts at zero, even when given the same source.
 
 Each function appears at most once with its latest write revision, even
 if the original text was restored. Drafts and previews are private.
 This query does not enumerate callers, cache invalidations or intermediate
 versions of a function.
+
+## Resume in another process
+
+Send `{"op":"checkpoint"}` and keep the `checkpoint` object from the
+response in client storage. Send it in a `restore` request to a fresh
+process. For example, this Python client saves the object in memory across
+two separate invocations.
+
+```python
+import json
+import subprocess
+
+def run(*requests):
+    lines = "".join(json.dumps(request) + "\n" for request in requests)
+    out = subprocess.check_output(["axiom", "sessions"], input=lines, text=True)
+    replies = [json.loads(line) for line in out.splitlines()]
+    assert len(replies) == len(requests) and all(r["ok"] for r in replies), replies
+    return replies
+
+first = run(
+    {"op": "open", "source": "module demo\nfn f() -> u64 { 1 }"},
+    {"op": "begin", "session": "a"},
+    {"op": "patch", "session": "a", "kind": "replace_body", "fn_name": "f", "code": "{ 2 }"},
+    {"op": "commit", "session": "a"},
+    {"op": "checkpoint"},
+)
+restored, head = run(
+    {"op": "restore", "checkpoint": first[-1]["checkpoint"]},
+    {"op": "head", "name": "f"},
+)
+assert restored["digest"] == first[-2]["digest"]
+assert head["version"] == head["revision"] == 1
+```
+
+Only the committed head is captured. Drafts, observations, earlier source
+versions and verifier caches stay out of the checkpoint. Restore validates
+the format, checksum and version metadata and checks the source again.
+A failed restore returns `invalid_checkpoint` and leaves the process ready
+to retry. An open workspace rejects replacement with `already_open`.
+
+The checksum detects accidental corruption. Anyone who controls the
+checkpoint can replace its metadata and recompute the checksum. Use a
+trusted storage location for history you rely on. Separate processes
+restored from the same checkpoint evolve independently. Refresh the head
+and begin new transactions after restoring.
 
 ## Review before publishing
 

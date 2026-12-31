@@ -17,6 +17,10 @@ pub struct Sessions {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request<'a> {
     Open(Input),
+    Checkpoint {},
+    Restore {
+        checkpoint: Value,
+    },
     Begin {
         session: &'a str,
     },
@@ -151,7 +155,21 @@ impl Sessions {
     fn dispatch(&mut self, request: Request<'_>) -> Result<Value, Value> {
         use Request::*;
         match (self.workspace.as_ref(), request) {
-            (Some(_), Open(_)) => return Err(error("already_open", "workspace already open")),
+            (Some(_), Open(_) | Restore { .. }) => {
+                return Err(error("already_open", "workspace already open"))
+            }
+            (None, Restore { checkpoint }) => {
+                let workspace =
+                    Workspace::restore(checkpoint).map_err(|e| error("invalid_checkpoint", e))?;
+                let snapshot = workspace.snapshot();
+                self.workspace = Some(workspace);
+                return Ok(
+                    json!({"ok":true, "revision":snapshot.revision(), "digest":snapshot.content_digest()}),
+                );
+            }
+            (Some(workspace), Checkpoint {}) => {
+                return Ok(json!({"ok":true, "checkpoint":workspace.checkpoint()}));
+            }
             (None, Open(input)) => {
                 let workspace = match input {
                     Input::Inline { source } => Workspace::new(source),
@@ -162,7 +180,7 @@ impl Sessions {
                 self.workspace = Some(workspace);
                 return Ok(json!({"ok": true, "revision": revision}));
             }
-            (None, _) => return Err(error("not_open", "open a workspace first")),
+            (None, _) => return Err(error("not_open", "open or restore a workspace first")),
             (Some(workspace), Begin { session }) => {
                 if session.trim().is_empty() {
                     return Err(error("invalid_request", "session name cannot be blank"));

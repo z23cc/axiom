@@ -1,0 +1,76 @@
+use super::{Files, Snapshot, Workspace};
+use crate::sha256::sha256_hex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+const FORMAT: u64 = 1;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Checkpoint {
+    payload: Payload,
+    checksum: String,
+}
+
+// Field order and sorted map keys define the compact JSON hashed for format 1.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Payload {
+    format: u64,
+    inline: bool,
+    entry: String,
+    files: Files,
+    revision: u64,
+    versions: BTreeMap<String, u64>,
+}
+
+impl Payload {
+    fn checksum(&self) -> String {
+        sha256_hex(&serde_json::to_vec(self).expect("JSON-compatible checkpoint payload"))
+    }
+}
+
+impl Workspace {
+    /// Capture one committed head, excluding transactions and compiler state.
+    pub fn checkpoint(&self) -> Value {
+        let head = self.snapshot();
+        let payload = Payload {
+            format: FORMAT,
+            inline: head.is_inline(),
+            entry: head.entry().to_owned(),
+            files: head.files().clone(),
+            revision: head.revision(),
+            versions: head.canonical_versions(),
+        };
+        serde_json::to_value(Checkpoint {
+            checksum: payload.checksum(),
+            payload,
+        })
+        .expect("JSON-compatible checkpoint")
+    }
+
+    /// Recompile a checkpoint into a fresh workspace. The checksum detects
+    /// corruption but does not authenticate the supplied source or history.
+    pub fn restore(checkpoint: Value) -> Result<Self, String> {
+        // Serde also accepts positional arrays for structs.
+        if !checkpoint["payload"].is_object() {
+            return Err("expected a checkpoint with a payload object".into());
+        }
+        let Checkpoint { payload, checksum } =
+            serde_json::from_value(checkpoint).map_err(|e| e.to_string())?;
+        if payload.format != FORMAT {
+            return Err("unsupported checkpoint format".into());
+        }
+        if payload.checksum() != checksum {
+            return Err("checkpoint checksum mismatch".into());
+        }
+        Self::open(Snapshot::from_checkpoint(
+            payload.entry,
+            payload.files,
+            payload.inline,
+            payload.revision,
+            payload.versions,
+        )?)
+    }
+}

@@ -2,6 +2,7 @@
 //! Validation covers compiler obligations. Callers must pin any additional
 //! implementation assumptions with Transaction::observe.
 
+mod checkpoint;
 pub mod protocol;
 mod snapshot;
 pub use snapshot::{Snapshot, SymbolWrite};
