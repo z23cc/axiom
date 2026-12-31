@@ -219,6 +219,10 @@ fn bundle_fast_runtime(out: &Path, os: &str, cc: &str, sources: &[(&str, PathBuf
             cmd.arg(format!("-Wl,-u,{prefix}axiom_{suffix}"));
         }
     };
+    // The HAL constructor roots the network dispatch table even under dead stripping.
+    // Programs importing any HAL operation still select the full runtime.
+    let compact_source =
+        |path: &str| matches!(path, "runtime/axiom_core.c" | "runtime/ax_bytes_hw.c");
     for (name, metal) in [("fast-macos", false), ("fast-metal", true)] {
         if !mac {
             if !metal {
@@ -234,6 +238,17 @@ fn bundle_fast_runtime(out: &Path, os: &str, cc: &str, sources: &[(&str, PathBuf
             "-Wl,-adhoc_codesign",
             "runtime/fast_macos.s",
         ]);
+        if !metal {
+            let mut small = Command::new(cc);
+            small.args(cmd.get_args());
+            for (source, obj) in sources {
+                if compact_source(source) {
+                    small.arg(obj);
+                }
+            }
+            compact(&mut small, true);
+            link(&mut small, "fast-macos-small");
+        }
         for (source, obj) in sources {
             if metal || !matches!(*source, "runtime/axiom_silicon.m" | "runtime/ax_tensor.c") {
                 cmd.arg(obj);
@@ -242,56 +257,55 @@ fn bundle_fast_runtime(out: &Path, os: &str, cc: &str, sources: &[(&str, PathBuf
         if metal {
             cmd.args(["-framework", "Metal", "-framework", "Foundation"]);
         }
-        if !metal {
-            let mut small = Command::new(cc);
-            small.args(cmd.get_args());
-            compact(&mut small, true);
-            link(&mut small, "fast-macos-small");
-        }
         link(&mut cmd, name);
     }
-    let mut cmd = if linux {
-        let mut cmd = Command::new(cc);
-        cmd.arg("-pie").args(sources.iter().map(|(_, obj)| obj));
-        cmd
-    } else if env::var("AXIOM_BUNDLE_LINUX_X86_64").as_deref() == Ok("1") {
-        // Opt-in cross packaging. Zig supplies the Linux headers, CRT and musl.
-        let mut cmd = Command::new("zig");
-        cmd.args([
-            "cc",
-            "-target",
-            "x86_64-linux-musl",
-            "-static",
-            "-O3",
-            "-g0",
-        ]);
-        for (source, _) in sources {
-            cmd.arg(if *source == "runtime/axiom_silicon.m" {
-                "runtime/axiom_portable.c"
-            } else {
-                source
-            });
-        }
-        cmd
-    } else {
+    if !linux && env::var("AXIOM_BUNDLE_LINUX_X86_64").as_deref() != Ok("1") {
         fs::write(out.join("fast-linux-small"), []).unwrap();
         fs::write(out.join("fast-linux"), []).unwrap();
         return;
-    };
-    cmd.args([
-        "runtime/fast_linux.S",
-        "-Wl,-T,runtime/fast_linux.ld",
-        "-Wl,--build-id=none",
-        "-lm",
-        "-lpthread",
-    ]);
-    let mut small = Command::new(cmd.get_program());
-    small.args(cmd.get_args());
-    if !linux {
-        small.args(["-ffunction-sections", "-fdata-sections"]);
     }
-    compact(&mut small, false);
-    link(&mut small, "fast-linux-small");
-    cmd.arg("-Wl,--no-gc-sections");
-    link(&mut cmd, "fast-linux");
+    for (name, small) in [("fast-linux-small", true), ("fast-linux", false)] {
+        let mut cmd = Command::new(if linux { cc } else { "zig" });
+        if linux {
+            cmd.arg("-pie");
+        } else {
+            // Opt-in cross packaging. Zig supplies the Linux headers, CRT and musl.
+            cmd.args([
+                "cc",
+                "-target",
+                "x86_64-linux-musl",
+                "-static",
+                "-O3",
+                "-g0",
+            ]);
+            if small {
+                cmd.args(["-ffunction-sections", "-fdata-sections"]);
+            }
+        }
+        for (source, obj) in sources {
+            if small && !compact_source(source) {
+                continue;
+            }
+            if linux {
+                cmd.arg(obj);
+            } else if *source == "runtime/axiom_silicon.m" {
+                cmd.arg("runtime/axiom_portable.c");
+            } else {
+                cmd.arg(source);
+            }
+        }
+        cmd.args([
+            "runtime/fast_linux.S",
+            "-Wl,-T,runtime/fast_linux.ld",
+            "-Wl,--build-id=none",
+            "-lm",
+            "-lpthread",
+        ]);
+        if small {
+            compact(&mut cmd, false);
+        } else {
+            cmd.arg("-Wl,--no-gc-sections");
+        }
+        link(&mut cmd, name);
+    }
 }

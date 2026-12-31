@@ -317,3 +317,22 @@ fn identical_fast_images_reuse_only_regular_executables() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn compact_programs_do_not_link_the_hal_dispatch_table() {
+    let root = test_dir("hal-roots");
+    let app = root.join("app");
+    let build = |body: &str| {
+        let source = format!("module demo\nfn main() -> u64 {{ {body} }}");
+        build_fast(&root, &root, &source, &[]);
+        let bytes = fs::read(&app).unwrap();
+        let sym = b"axiom_hal_set_virtual";
+        bytes.windows(sym.len()).any(|w| w == sym)
+    };
+    assert!(!build("let b = Bytes.zeroed(17); b.crc32c()"));
+    assert!(build(
+        r#"let doc = Json.parse("{\"n\":42}"); sanitize(doc.get_u64("n"))"#
+    ));
+    assert!(run_app(&app).trim_end().ends_with(" 42"));
+    fs::remove_dir_all(root).unwrap();
+}
