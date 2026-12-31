@@ -370,6 +370,41 @@ fn find_byte_stays_within_the_current_string() {
     runs(source, ENGINES, "42");
 }
 
+#[test]
+fn runtime_parse_u64_at_matches_scalar_at_every_offset() {
+    use axiom::jit_rt::axiom_str_parse_u64_at;
+    use std::ffi::CString;
+
+    // Each separator falls in every lane of an 8- or 16-byte block as the start moves.
+    let mut input = Vec::new();
+    for stop in (1..=u8::MAX).filter(|b| !b.is_ascii_digit()) {
+        input.extend_from_slice(b"314159265358979323846264338327950");
+        input.push(stop);
+    }
+    // End on digits to exercise short tails and repeated overflow without a separator.
+    input.extend_from_slice(&b"98765432101234567".repeat(17));
+    let text = CString::new(input).unwrap();
+    let bytes = text.as_bytes();
+    for start in 0..=bytes.len() {
+        let expected = bytes[start..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .fold(0u64, |n, &b| {
+                n.wrapping_mul(10).wrapping_add(u64::from(b - b'0'))
+            });
+        // SAFETY: text stays alive and immutable for all calls using its cached length.
+        let actual = unsafe { axiom_str_parse_u64_at(text.as_ptr().cast(), start as u64) };
+        assert_eq!(actual, expected, "start={start}");
+    }
+
+    // SAFETY: the runtime accepts null and checks the position before indexing.
+    unsafe {
+        assert_eq!(axiom_str_parse_u64_at(text.as_ptr().cast(), u64::MAX), 0);
+        assert_eq!(axiom_str_parse_u64_at(c"".as_ptr().cast(), 0), 0);
+        assert_eq!(axiom_str_parse_u64_at(std::ptr::null(), 0), 0);
+    }
+}
+
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")

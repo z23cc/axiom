@@ -818,18 +818,36 @@ static inline int ax_range_in_bounds(size_t slen, uint64_t start, uint64_t len) 
     return start <= slen && len <= (uint64_t)(slen - (size_t)start);
 }
 
-uint64_t axiom_str_parse_u64_at(const char* s, uint64_t pos) {
-    if (!s) return 0;
-    size_t slen = ax_strlen_fast(s);
+static inline uint64_t ax_parse_digits(const char* s, uint64_t pos, size_t slen) {
     if (pos >= slen) return 0;
     const uint8_t* p = (const uint8_t*)s + (size_t)pos;
     const uint8_t* end = (const uint8_t*)s + slen;
     uint64_t acc = 0;
+    // One bounds check per group. Each byte can still terminate the number.
+    while (end - p >= 8) {
+#pragma unroll 8
+        for (unsigned i = 0; i < 8; ++i) {
+            unsigned digit = p[i] - (unsigned)'0';
+            if (digit > 9) return acc;
+            acc = acc * 10 + digit;
+        }
+        p += 8;
+    }
     while (p < end && *p >= (uint8_t)'0' && *p <= (uint8_t)'9') {
         acc = acc * 10u + (uint64_t)(*p - (uint8_t)'0');
         p++;
     }
     return acc;
+}
+
+// Keep the TLS lookup and length measurement off the cache-hit path.
+static __attribute__((noinline)) uint64_t ax_parse_digits_slow(const char* s, uint64_t pos) {
+    return ax_parse_digits(s, pos, ax_strlen_fast(s));
+}
+
+uint64_t axiom_str_parse_u64_at(const char* s, uint64_t pos) {
+    const AxStrLen* known = ax_str_len_lookup(ax_str_len_cheap(), s);
+    return known ? ax_parse_digits(s, pos, known->len) : ax_parse_digits_slow(s, pos);
 }
 
 uint64_t axiom_str_eq(const char* a, const char* b) {
