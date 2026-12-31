@@ -320,7 +320,7 @@ fn continues(previous: Option<&Piece>, code: &Piece, in_block: bool) -> bool {
     let word =
         |kind: &TokenKind, words: &[&str]| matches!(kind, Ident(w) if words.contains(&w.as_str()));
     match &code.token {
-        Some(LBrace | Else) => false,
+        Some(LBrace | Else | Hash) => false,
         Some(Uses | Fails | Requires | Ensures | Invariant | Dot | Arrow) => true,
         Some(kind) if word(kind, &["decreases", "where"]) => true,
         Some(

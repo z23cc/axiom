@@ -78,6 +78,13 @@ fn _start() -> unit uses { Ffi } {
 }
 
 #[test]
+fn fmt_keeps_repr_at_column_one_after_the_module_header() {
+    let source = "module layout\n#[repr(C)]\npub struct Foo { x: u64 }\n";
+    let (out, _) = support::cli(source, &["fmt"], 0);
+    assert_eq!(out, source);
+}
+
+#[test]
 fn repr_preserves_c_field_order_packs_fields_and_aligns_stack_storage() {
     let ir = bare_ir(
         r#"module layout
