@@ -1,0 +1,57 @@
+pure module transaction
+
+struct Debit { before: u64, after: u64 }
+
+typestate Transaction {
+    Open { balance: u64 },
+    Prepared { debit: Debit },
+    Committed { balance: u64 },
+    RolledBack { balance: u64 },
+}
+
+fn begin(balance: u64) -> Transaction<Open>
+    ensures |t| { t.balance == balance }
+{
+    Transaction.Open { balance }
+}
+
+fn prepare(take tx: Transaction<Open>, amount: u64) -> Transaction<Prepared>
+    requires { amount > 0, amount <= tx.balance }
+    ensures |p| { p.debit.before == tx.balance, p.debit.after == tx.balance - amount }
+{
+    Transaction.Prepared { debit: Debit { before: tx.balance, after: tx.balance - amount } }
+}
+
+fn commit(take tx: Transaction<Prepared>) -> Transaction<Committed>
+    ensures |done| { done.balance == tx.debit.after }
+{
+    Transaction.Committed { balance: tx.debit.after }
+}
+
+fn rollback(take tx: Transaction<Prepared>) -> Transaction<RolledBack>
+    ensures |done| { done.balance == tx.debit.before }
+{
+    Transaction.RolledBack { balance: tx.debit.before }
+}
+
+fn settle(balance: u64, amount: u64, accept: bool) -> u64
+    requires { amount > 0, amount <= balance }
+    ensures |r| { r == (if accept { balance - amount } else { balance }) }
+{
+    let open = begin(balance);
+    let pending = prepare(take open, amount);
+    if accept {
+        let done = commit(take pending);
+        done.balance
+    } else {
+        let cancelled = rollback(take pending);
+        cancelled.balance
+    }
+}
+
+fn main() -> u64
+    ensures |r| { r == 42 }
+{
+    if settle(50, 8, false) != 50 { return 0; }
+    settle(50, 8, true)
+}

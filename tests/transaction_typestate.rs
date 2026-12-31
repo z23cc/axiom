@@ -1,0 +1,100 @@
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
+
+use axiom::{acp::analyze_source, smt::VerifyStatus};
+
+const TRANSACTION: &str = include_str!("../examples/typestate/transaction.ax");
+const TICKET: &str = include_str!("../examples/typestate/ticket.ax");
+
+#[test]
+fn transactions_and_admission_are_proven_and_run() {
+    for (source, functions) in [(TRANSACTION, 6), (TICKET, 2)] {
+        let report = analyze_source(source).unwrap();
+        assert!(!report.tier0.has_errors(), "{:?}", report.tier0.diagnostics);
+        assert_eq!(report.tier1.len(), functions);
+        for proof in report.tier1 {
+            assert_eq!(proof.status, VerifyStatus::Proven, "{proof:?}");
+            assert!(proof.obligations_checked > 0, "{proof:?}");
+            assert_eq!(
+                proof.obligations_checked, proof.obligations_proven,
+                "{proof:?}"
+            );
+        }
+        engines::runs(source, engines::ENGINES, "42");
+    }
+}
+
+#[track_caller]
+fn rejected(example: &str, misuse: &str, code: &str) {
+    let source = format!("{example}\n{misuse}");
+    let (out, _) = support::cli(&source, &["check", "--json"], 2);
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["status"], "TIER0_ERROR", "{misuse}: {out}");
+    let diagnostics = report["tier0_diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d["symbol"] == "bad" && d["severity"] == "ERROR" && d["code"] == code),
+        "{misuse}: expected {code}, got {diagnostics:?}"
+    );
+}
+
+#[test]
+fn only_prepared_transactions_can_finish() {
+    for body in [
+        "let tx = begin(50); commit(take tx).balance",
+        "let tx = begin(50); rollback(take tx).balance",
+        "let tx = begin(50); let p = prepare(take tx, 8);
+         let done = commit(take p); rollback(take done).balance",
+        "let tx = begin(50); let p = prepare(take tx, 8);
+         let done = rollback(take p); commit(take done).balance",
+    ] {
+        rejected(
+            TRANSACTION,
+            &format!("fn bad() -> u64 {{ {body} }}"),
+            "TYPE_MISMATCH",
+        );
+    }
+}
+
+#[test]
+fn preparing_or_finishing_consumes_the_input() {
+    for body in [
+        "let p = prepare(take tx, 8); tx.balance",
+        "let p = prepare(take tx, 8); let first = commit(take p); commit(take p).balance",
+        "let p = prepare(take tx, 8); let first = rollback(take p); commit(take p).balance",
+    ] {
+        rejected(
+            TRANSACTION,
+            &format!("fn bad() -> u64 {{ let tx = begin(50); {body} }}"),
+            "AFFINE_USE_AFTER_MOVE",
+        );
+    }
+    rejected(
+        TRANSACTION,
+        "fn bad(take tx: Transaction<Prepared>) -> u64 { tx.debit.before }",
+        "LINEAR_UNCONSUMED_STATE",
+    );
+}
+
+#[test]
+fn admission_requires_an_explicit_move_of_an_issued_ticket() {
+    for (body, code) in [
+        ("admit(ticket).seat", "AFFINE_MISSING_TAKE"),
+        (
+            "let first = admit(take ticket); admit(take ticket).seat",
+            "AFFINE_USE_AFTER_MOVE",
+        ),
+        (
+            "let entry = admit(take ticket); admit(take entry).seat",
+            "TYPE_MISMATCH",
+        ),
+    ] {
+        rejected(
+            TICKET,
+            &format!("fn bad() -> u64 {{ let ticket = Ticket.Issued {{ seat: 42 }}; {body} }}"),
+            code,
+        );
+    }
+}
