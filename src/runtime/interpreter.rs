@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{c_void, CStr};
 use std::sync::Arc;
 
+mod closures;
 mod expr;
 mod gpu;
 mod input;
@@ -408,6 +409,7 @@ impl<'a> Interpreter<'a> {
         // The calls that keep the name of a generic function run it as it is.
         lowered.items.extend(templates);
         crate::opt::generic_types::erase_labels(&mut lowered);
+        closures::lower_closures(&mut lowered);
         crate::opt::mono::lower_tries_and_ranges(&mut lowered);
         crate::opt::drop_pass::insert_deterministic_drops(&mut lowered);
         let mut fns = BTreeMap::new();

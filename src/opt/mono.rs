@@ -204,8 +204,7 @@ mod loop_vectors;
 mod pipelines;
 mod traits;
 
-use closures::lower_closures;
-pub(crate) use closures::REFUSED_CALL;
+pub(crate) use closures::{lower_closures, REFUSED_CALL};
 use comptime::{eval_comptime_exprs, lower_refinement_types};
 use ergonomics::lower_ergonomics_and_bounds;
 pub(crate) use ergonomics::lower_tries_and_ranges;

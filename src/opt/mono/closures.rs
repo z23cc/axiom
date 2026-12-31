@@ -161,7 +161,7 @@ fn op_name(effect: &str, op: &str) -> String {
     format!("{effect}.{op}")
 }
 
-pub(super) fn lower_closures(m: &mut Module, stats: &mut MonoStats) {
+pub(crate) fn lower_closures(m: &mut Module, stats: &mut MonoStats) {
     let types = DeclaredTypes::of(m);
     let dropped = super::ergonomics::dropped_types(m);
     let mut effects = BTreeMap::new();
