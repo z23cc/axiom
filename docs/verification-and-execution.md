@@ -231,6 +231,8 @@ A batch accepts up to 16 samples. Each uses an independent deterministic world w
 
 For `u64` and `i64`, binary `+`, `-` and `*` check overflow. Use `+%`, `-%` and `*%` to keep the low 64 bits. Division and remainder by zero fault. Signed division truncates toward zero, with `i64::MIN / -1` returning `i64::MIN` and remainder zero. Shifts use the low six bits of the shift count. Signed right shift extends the sign bit.
 
+Integer vector and pipeline `sum()` keep the low 64 bits. For a checked total, use a loop with ordinary `+`.
+
 ### Runtime faults
 
 An arithmetic fault, a failed assertion, a declared `fail` or an index out of bounds ends the program. The native JIT returns the fault to its caller after joining child tasks, so `axiom test --jit`, the daemon and the MCP server report it and go on. `run --jit` prints it as an error and exits with code 1. On a fault the runtime restores nested arenas and releases live Vec, Map, StrBuf and Channel handles tracked for the invocation. Standalone native binaries print the fault on standard error and exit with code 101 for arithmetic and tables and 102 for the others. WebAssembly traps.
@@ -358,7 +360,7 @@ fn main() -> u64 {
 
 `let w = v` moves nothing. It gives the same vector a second name.
 
-The interpreter, the JIT and the native builds run vectors of enums, structs and containers. WebAssembly refuses them, and only the interpreter runs a vector whose elements have a `drop`.
+The interpreter, the JIT and the native builds run vectors of enums, structs and containers. WebAssembly refuses them. The checker rejects storing elements with a custom `drop`, including one on a nested field, in a vector (`DROP_IN_VEC`). Keep the resource outside the vector and store its index instead.
 
 A map drops a value once: when another value takes its key, when `remove` or `clear` takes it out, or when the map ends, where the values go in the order in which their keys came in. A channel that ends drops what nobody received. A variable that got a value from a map can use it after that, because it has a share of the memory. A vector does not free its elements yet.
 

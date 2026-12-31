@@ -199,7 +199,7 @@ impl Checker<'_> {
         for value in elems {
             let elem = vec.as_deref().and_then(vec_elem_ty);
             let found = self.check_expr(value, f, active_tier, env, elem.as_ref(), in_contract);
-            self.keep_value(value, &found, f, env, in_contract);
+            self.keep_vec_element(value, &found, f, env, in_contract);
             let is_guess = Self::is_guessed_ty(value, &found, env);
             let name = vec.get_or_insert_with(|| {
                 is_known = !is_guess;

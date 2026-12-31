@@ -251,11 +251,13 @@ impl Checker<'_> {
                     let ty = env.get(base).map(|info| &info.ty);
                     matches!(ty, Some(TypeExpr::Named(n)) if vec_elem_ty(n).is_some())
                 };
-                if !matches!(target, LValue::Index { base, .. } if is_element(base)) {
+                if matches!(target, LValue::Index { base, .. } if is_element(base)) {
+                    self.keep_vec_element(value, &target_ty, f, env, false);
+                } else {
                     self.require_drop_effects(&target_ty, f, *span);
-                }
-                if matches!(target, LValue::Index { .. } | LValue::TableField { .. }) {
-                    self.keep_value(value, &target_ty, f, env, false);
+                    if matches!(target, LValue::Index { .. } | LValue::TableField { .. }) {
+                        self.keep_value(value, &target_ty, f, env, false);
+                    }
                 }
                 self.check_operands_stay(base.as_slice(), f);
                 if closure_sig(self.resolve_alias(&target_ty)).is_some() {

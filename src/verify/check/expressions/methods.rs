@@ -37,7 +37,7 @@ impl Checker<'_> {
                 continue;
             };
             if elements::keeps_value(method) {
-                self.keep_value(&a.expr, elem, f, env, in_contract);
+                self.keep_vec_element(&a.expr, elem, f, env, in_contract);
             }
             // Only `u64` is a guess, and what is made of it: `-x`, `[x]`. The native backends and the
             // interpreter refuse the wrong values among these.

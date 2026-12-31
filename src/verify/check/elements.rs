@@ -7,6 +7,34 @@ pub(super) fn keeps_value(method: &str) -> bool {
 }
 
 impl Checker<'_> {
+    // Vectors cannot yet run a destructor when an element is replaced or removed.
+    pub(super) fn keep_vec_element(
+        &mut self,
+        e: &Expr,
+        elem: &TypeExpr,
+        f: &FnDef,
+        env: &mut BTreeMap<String, VarInfo>,
+        in_contract: bool,
+    ) {
+        if self
+            .types
+            .has_part(elem, &|part| self.custom_drop(part).is_some())
+        {
+            self.error(
+                "DROP_IN_VEC",
+                &f.name,
+                e.span(),
+                format!(
+                    "a vector cannot own a value of type {} with a custom drop",
+                    elem.display()
+                ),
+                vec!["keep the resource outside the vector and store its index instead".into()],
+            );
+            return;
+        }
+        self.keep_value(e, elem, f, env, in_contract);
+    }
+
     /// Moves the value of `e` into a container of `elem`. Refuses it if another value still owns
     /// this one.
     pub(super) fn keep_value(
