@@ -115,6 +115,8 @@ struct Payload {
     entry: String,
     files: BTreeMap<String, String>,
     revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    test_revision: Option<u64>,
     versions: BTreeMap<String, u64>,
 }
 
@@ -123,6 +125,29 @@ impl Payload {
         let checksum = sha256_hex(&serde_json::to_vec(self).unwrap());
         json!({"payload":self,"checksum":checksum})
     }
+}
+
+#[test]
+fn a_test_only_revision_needs_a_matching_marker_and_an_appended_entry_test() {
+    let workspace = Workspace::new(SOURCE.into()).unwrap();
+    let mut payload: Payload =
+        serde_json::from_value(workspace.checkpoint()["payload"].clone()).unwrap();
+    payload.revision = 1;
+    payload.test_revision = Some(1);
+    assert!(Workspace::restore(payload.checkpoint()).is_err());
+    payload
+        .files
+        .get_mut("main.ax")
+        .unwrap()
+        .push_str("test \"valid\" { assert(true); }\n");
+    assert!(Workspace::restore(payload.checkpoint()).is_ok());
+    for marker in [None, Some(0), Some(2)] {
+        payload.test_revision = marker;
+        assert!(Workspace::restore(payload.checkpoint()).is_err());
+    }
+    payload.test_revision = Some(1);
+    payload.versions.insert("left".into(), 1);
+    assert!(Workspace::restore(payload.checkpoint()).is_err());
 }
 
 #[test]

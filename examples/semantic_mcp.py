@@ -65,6 +65,7 @@ TOOLS = {
     "patch": ("Replace a function body including braces or fill a hole with an expression.", PATCH),
     "observe": ("Pin a function as a read dependency of the draft.", NAMED),
     "observe_transitive": ("Pin a function and its transitive dependencies.", NAMED),
+    "add_test": ("Append a named test to the entry module.", fields(session=TEXT, code=TEXT)),
     "batch": ("Stage body replacements together in one draft check.", BATCH),
     "rebase": ("Replay the draft on the latest head without publishing.", SESSION),
     "preview": ("Review the candidate, head_revision and digest before publishing.", SESSION),

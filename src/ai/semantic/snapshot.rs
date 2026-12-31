@@ -159,16 +159,23 @@ impl Snapshot {
         files: BTreeMap<String, String>,
         inline: bool,
         revision: u64,
+        test_revision: Option<u64>,
         versions: BTreeMap<String, u64>,
     ) -> Result<Self, String> {
         if inline && (entry != INLINE_ENTRY || files.len() != 1) {
             return Err("invalid inline checkpoint file set".into());
         }
-        // A nonempty commit always stamps at least one function with its revision.
-        if versions.values().copied().max().unwrap_or(0) != revision {
+        let last_write = versions.values().copied().max().unwrap_or(0);
+        if last_write > revision || test_revision != (revision > last_write).then_some(revision) {
             return Err("checkpoint versions do not match revision".into());
         }
         let mut snapshot = Self::build(entry, files, inline)?;
+        if test_revision.is_some() {
+            let module = crate::patch::parse_source(snapshot.source())?;
+            if !matches!(module.items.last(), Some(Item::Test(_))) {
+                return Err("test-only revision must append an entry test".into());
+            }
+        }
         let state = Arc::get_mut(&mut snapshot.0).expect("fresh snapshot");
         let functions = &state.index.functions;
         if !functions.keys().eq(versions.keys()) {
@@ -245,14 +252,14 @@ impl Snapshot {
         Ok(Self(Arc::new(state), Arc::default()))
     }
 
-    /// Advance from the published head after the caller validates the body edits.
+    /// Advance from the published head after the caller validates the edits.
     pub(super) fn next(
         &self,
         files: BTreeMap<String, String>,
         writes: &BTreeSet<String>,
     ) -> Result<Self, String> {
         if !self.files().keys().eq(files.keys()) {
-            return Err("body edits cannot change the workspace file set".into());
+            return Err("edits cannot change the workspace file set".into());
         }
         let revision = self.revision().checked_add(1).ok_or("revision overflow")?;
         let mut versions = self.0.versions.clone();
@@ -308,6 +315,7 @@ impl Snapshot {
 
     /// Return the latest write per function strictly after `since`, in canonical
     /// symbol order. Writes count even when the source is unchanged or restored.
+    /// Appending tests advances the revision without writing any functions.
     pub fn changes_since(&self, since: u64) -> Result<Vec<SymbolWrite>, String> {
         let current = self.revision();
         if since > current {

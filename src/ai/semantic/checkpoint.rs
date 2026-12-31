@@ -29,6 +29,8 @@ struct Payload {
     entry: String,
     files: Files,
     revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    test_revision: Option<u64>,
     versions: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     receipts: Receipts,
@@ -42,13 +44,19 @@ impl Payload {
 
 impl Snapshot {
     pub(super) fn checkpoint(&self) -> Value {
+        let versions = self.canonical_versions();
+        let revision = self.revision();
+        // Test-only commits advance the head without stamping a function.
+        let test_revision =
+            (revision > versions.values().copied().max().unwrap_or(0)).then_some(revision);
         let payload = Payload {
             format: FORMAT,
             inline: self.is_inline(),
             entry: self.entry().to_owned(),
             files: self.files().clone(),
-            revision: self.revision(),
-            versions: self.canonical_versions(),
+            revision,
+            test_revision,
+            versions,
             receipts: self.receipts().clone(),
         };
         serde_json::to_value(Checkpoint {
@@ -90,6 +98,7 @@ impl Workspace {
             payload.files,
             payload.inline,
             payload.revision,
+            payload.test_revision,
             payload.versions,
         )?;
         Self::open(snapshot.restore_receipts(payload.receipts)?)

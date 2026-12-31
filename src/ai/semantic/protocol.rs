@@ -162,6 +162,10 @@ enum Request<'a> {
         session: &'a str,
     },
     Patch(#[serde(borrow)] Edit<'a>),
+    AddTest {
+        session: &'a str,
+        code: String,
+    },
     Batch {
         session: &'a str,
         edits: Vec<Replacement>,
@@ -474,6 +478,9 @@ impl Sessions {
                     ),
                 };
                 return self.patch(session, op);
+            }
+            (_, AddTest { session, code }) => {
+                return self.patch(session, PatchOp::AddTest { test_src: code });
             }
             (_, Batch { session, edits }) => {
                 let ops = edits

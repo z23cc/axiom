@@ -197,6 +197,7 @@ session ends.
 | `restore` | `checkpoint` object, before opening a workspace | Restored `revision` and content `digest` |
 | `begin` | `session` | `base_revision` of this session's snapshot |
 | `patch` | `session`, `kind`, `fn_name`, `code`, and `hole_id` for `fill_hole` | `cache_hits` for this draft check |
+| `add_test` | `session`, `code` containing one named test | `cache_hits` for this draft check |
 | `batch` | `session` and `edits` with `fn_name` and `code` for each body | `cache_hits` for the combined draft |
 | `symbols` | `session` | Sorted canonical function names in `symbols` and `base_revision` |
 | `symbol` | `session`, `name` | Draft declaration `code`, canonical `name`, source `path`, base `version` and `base_revision` |
@@ -220,6 +221,14 @@ in an active session.
 ```json
 {"op":"patch","session":"a","kind":"fill_hole","fn_name":"f","hole_id":"answer","code":"42"}
 ```
+
+Append a test to the entry module with
+`{"op":"add_test","session":"a","code":"test \"fee\" { assert(fee() == 2); }"}`.
+The name must be unique across the linked suite, including on replay.
+The server runs the new test on commit only with `--require-tests`.
+Test-only commits advance the revision and digest but leave function
+versions unchanged. The `changes` list can therefore be empty even if
+the revision advanced.
 
 A session keeps its starting snapshot as other sessions commit. Reading
 the private source does not pin every symbol. If an edit depends on the

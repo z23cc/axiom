@@ -15,6 +15,7 @@ mod symbols;
 pub use snapshot::{Snapshot, SymbolWrite};
 
 use crate::ai::program::Program;
+use crate::ast::Item;
 use crate::incremental::IncrementalDb;
 use crate::patch::{apply_patch_op, validate_graph, PatchOp};
 use std::collections::{BTreeMap, BTreeSet};
@@ -96,9 +97,23 @@ fn validated(
 ) -> Result<Draft, String> {
     let before = Program::load_virtual(entry, sources)?;
     let mut files = sources.clone();
+    let mut added_tests = BTreeSet::new();
     for edit in edits {
         let text = files.get_mut(&edit.path).ok_or("missing edit target")?;
-        *text = apply_patch_op(text, &edit.op)?.0;
+        let (patched, name, _) = apply_patch_op(text, &edit.op)?;
+        // The runner reports tests from the entire graph by unqualified name.
+        // Repeat this check on replay so concurrent appends cannot collide.
+        if matches!(edit.op, PatchOp::AddTest { .. })
+            && (before
+                .whole()
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::Test(test) if test.name == name))
+                || !added_tests.insert(name.clone()))
+        {
+            return Err(format!("duplicate test '{name}'"));
+        }
+        *text = patched;
     }
     // Always link from the original root, even if a leaf was the only edit.
     let after = Program::load_virtual(entry, &files)?;
@@ -337,7 +352,14 @@ impl Transaction {
                 PatchOp::ReplaceBody { fn_name, .. } => fn_name,
                 _ if batch => return Err("batch accepts only ReplaceBody".into()),
                 PatchOp::FillHole { fn_name, .. } => fn_name,
-                _ => return Err("expected ReplaceBody or FillHole".into()),
+                PatchOp::AddTest { .. } => {
+                    edits.push(Edit {
+                        path: self.base.snapshot.entry().to_owned(),
+                        op,
+                    });
+                    continue;
+                }
+                _ => return Err("expected ReplaceBody, FillHole or AddTest".into()),
             };
             let (key, path) = self.require_function(name)?;
             if !writes.insert(key.to_owned()) {
