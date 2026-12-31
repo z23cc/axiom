@@ -615,7 +615,8 @@ fn a_binary_operator_groups_by_its_level_and_then_to_the_left() {
                     of(&format!("a {second} b")).0,
                 );
                 let bitwise = |k| matches!(k, 2..=4 | 6);
-                if (i == 5 && j == 5)
+                if (i < 2 && j < 2 && i != j)
+                    || (i == 5 && j == 5)
                     || (i >= 2 && j >= 2 && first != second && (bitwise(i) || bitwise(j)))
                 {
                     let err = parse_expr_str(&source).unwrap_err();
@@ -641,10 +642,11 @@ fn a_binary_operator_groups_by_its_level_and_then_to_the_left() {
 fn a_binary_operator_has_the_value_of_its_level() {
     // The comment is the value of the other grouping.
     let cases = [
-        ("yes(true || false && false)", 1),     // 0
-        ("yes(false && no() == 1 || true)", 1), // 0
-        ("1 | (1 ^ 1)", 1),                     // 0
-        ("1 ^ (1 & 0)", 1),                     // 0
+        ("yes(true || (false && false))", 1),
+        ("yes((true || false) && false)", 0),
+        ("yes((false && no() == 1) || true)", 1), // 0
+        ("1 | (1 ^ 1)", 1),                       // 0
+        ("1 ^ (1 & 0)", 1),                       // 0
         ("yes(1 < (1 << 1))", 1),
         ("yes((3 > 2) == true)", 1),
         ("1 << (1 + 1)", 4),    // 3
@@ -897,6 +899,8 @@ fn main() -> u64 { score(Door.Open) }";
 #[test]
 fn ambiguous_spellings_are_rejected_at_the_source() {
     for (expr, hint) in [
+        ("a && b == c && d §|| e", "parentheses"),
+        ("a || f(b && c) §&& d", "parentheses"),
         ("false == false §== true", "&&"),
         ("0 <= i + 2 * n §< end", "chained comparisons"),
         ("(a < b §< c)", "chained comparisons"),

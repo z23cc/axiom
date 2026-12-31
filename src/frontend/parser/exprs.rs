@@ -32,21 +32,34 @@ fn binary_op(token: &TokenKind) -> Option<BinOp> {
     })
 }
 
+#[derive(Default)]
+struct OperatorChain {
+    logical: Option<BinOp>,
+    operand: Option<BinOp>,
+}
+
 impl Parser {
     pub(super) fn parse_expr(&mut self) -> Result<Expr, ParseError> {
-        self.nested(|p| p.parse_binary(0, &mut None))
+        self.nested(|p| p.parse_binary(0, &mut OperatorChain::default()))
     }
 
     /// Parses an expression of the operators that bind at least as tightly as `min`.
-    fn parse_binary(&mut self, min: u8, group: &mut Option<BinOp>) -> Result<Expr, ParseError> {
+    fn parse_binary(&mut self, min: u8, chain: &mut OperatorChain) -> Result<Expr, ParseError> {
         let outer = std::mem::take(&mut self.height);
         let mut lhs = self.parse_unary()?;
         while let Some(op) = binary_op(&self.peek().kind).filter(|op| op.level() >= min) {
             // Precedence recursion shares a chain. Parentheses start a new parse_expr.
             if matches!(op, BinOp::And | BinOp::Or) {
-                *group = None;
+                if chain.logical.is_some_and(|first| first != op) {
+                    return Err(ParseError {
+                        span: self.peek().span,
+                        message: "use parentheses to group '&&' and '||': choose which condition to evaluate as a unit".into(),
+                    });
+                }
+                chain.logical = Some(op);
+                chain.operand = None;
             } else {
-                if let Some(first) = *group {
+                if let Some(first) = chain.operand {
                     if first.is_comparison() && op.is_comparison() {
                         return Err(ParseError {
                             span: self.peek().span,
@@ -61,12 +74,12 @@ impl Parser {
                     }
                 }
                 // Keep the comparison across arithmetic in its right operand.
-                if group.is_none() || op.is_comparison() {
-                    *group = Some(op);
+                if chain.operand.is_none() || op.is_comparison() {
+                    chain.operand = Some(op);
                 }
             }
             self.bump();
-            let rhs = self.parse_binary(op.level() + 1, group)?;
+            let rhs = self.parse_binary(op.level() + 1, chain)?;
             self.grow()?;
             let span = lhs.span();
             lhs = Expr::Binary {

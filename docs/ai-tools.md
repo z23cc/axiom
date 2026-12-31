@@ -8,7 +8,11 @@ Use MCP `tools/list` for argument schemas. The following example calls the in-pr
 
 Parse the JSON text in `result.content[0].text`. Check for `error` before using the report. Both `axiom_prove` and `axiom_captures` require complete, well-typed source. They reject extra arguments, including paths, and never run a supplied command.
 
-## Numeric expressions
+## Logical and numeric expressions
+
+Group mixed `&&` and `||` with parentheses. In `admin || (member && active)`,
+an admin always passes. In `(admin || member) && active`, an admin must
+also be active. A chain like `a && b && c` needs no parentheses.
 
 Use one comparison per operand of `&&` or `||`. Write `lo <= x && x < hi`
 for an interval and `a == b && b == c` for three equal values. Bind a

@@ -57,7 +57,7 @@ fn a_loop_adds_the_values_that_its_variable_has_there() {
                     let mut hash = 0;
                     for n in 0..12 {
                         let (mut i, mut sum) = (0, 9);
-                        while i < n || inclusive && i == n {
+                        while i < n || (inclusive && i == n) {
                             i += if step_first { step } else { 0 };
                             sum += term(i);
                             i += if step_first { 0 } else { step };

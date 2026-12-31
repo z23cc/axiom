@@ -151,7 +151,7 @@ fn old_reads_a_container_as_it_was_on_entry() {
     }
     let recursive = "module m
         fn f(mut v: Vec<u64>, s: str, n: u64) -> u64
-            ensures |r| { n > 9 || old(v.len()) > 9 || v.len() == old(v.len()) + n && Str.len(Str.trim(s)) == 2 }
+            ensures |r| { n > 9 || old(v.len()) > 9 || (v.len() == old(v.len()) + n && Str.len(Str.trim(s)) == 2) }
             decreases { n }
         { if n > 0 { v.push(n); f(mut v, s, n - 1); } 1 }
         fn main() -> u64 { let mut v = [7]; f(mut v, \"ab\", 3) }";
