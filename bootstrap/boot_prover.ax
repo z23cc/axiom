@@ -408,8 +408,11 @@ fn declare_const(name: str, id: u64, ty: u64)
 // it calls another function. A proof is good only if each callee has a result, so each needs a
 // proof too, also without `ensures`.
 fn check_provable(fi: u64) -> bool
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, Fns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, Fns, Params, Io, Out, Console }
 {
+    if has_i64(fi) {
+        unproven(fi, ": the self-hosted prover cannot prove i64 arithmetic");
+    }
     let mut calls = false;
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {

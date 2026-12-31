@@ -114,11 +114,90 @@ fn check_type(tok: u64, got: u64, want: u64)
     }
 }
 
+// Stage-0 interprets a literal difference such as 0 - 7 as negative in
+// an i64 context. Each operand must be a constant that fits in i64.
+// 2^63 is the sentinel for a nonconstant or out-of-range operand.
+fn literal_magnitude(nid: u64) -> u64
+    uses { AstNodes }
+{
+    let limit = 9223372036854775808;
+    if AstNodes[nid].kind == 1 && AstNodes[nid].a < limit {
+        return AstNodes[nid].a;
+    }
+    if AstNodes[nid].kind != 3 {
+        return limit;
+    }
+    let op = AstNodes[nid].a;
+    let l = literal_magnitude(AstNodes[nid].b);
+    let r = literal_magnitude(AstNodes[nid].c);
+    if l == limit || r == limit {
+        return limit;
+    }
+    if op == 40 && l < limit - r {
+        return l + r;
+    }
+    if op == 41 && l >= r {
+        return l - r;
+    }
+    if op == 42 && (r == 0 || l <= (limit - 1) / r) {
+        return l * r;
+    }
+    if op == 43 && r != 0 {
+        return l / r;
+    }
+    if op == 44 && r != 0 {
+        return l % r;
+    }
+    limit
+}
+
+fn signed_context(nid: u64)
+    uses { AstNodes }
+{
+    let k = AstNodes[nid].kind;
+    if AstNodes[nid].ty != 2 || (k != 3 && k != 33) {
+        return;
+    }
+    let op = AstNodes[nid].a;
+    let l = AstNodes[nid].b;
+    let r = AstNodes[nid].c;
+    signed_context(l);
+    if op != 77 && op != 78 {
+        signed_context(r);
+    }
+    if AstNodes[l].ty == 7 || AstNodes[r].ty == 7 {
+        AstNodes[nid].ty = 7;
+    } else if op == 41 {
+        let right = literal_magnitude(r);
+        if right < 9223372036854775808 && literal_magnitude(l) < right {
+            AstNodes[nid].ty = 7;
+        }
+    }
+}
+
+// A u64 variable keeps its bits and its own arithmetic. Only a bare
+// positive literal needs a range check when used as i64.
+fn as_signed(nid: u64, shift_count: bool)
+    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
+{
+    if AstNodes[nid].kind == 1 && AstNodes[nid].a > 9223372036854775807 {
+        refuse(AstNodes[nid].tok, "integer literal is out of range for i64");
+    }
+    // A shift count is range-checked, but its calculation keeps its sign.
+    if !shift_count {
+        signed_context(nid);
+    }
+}
+
 fn check_expr_type(nid: u64, want: u64)
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     let got = check_expr(nid);
-    check_type(AstNodes[nid].tok, got, want);
+    if want == 7 && got == 2 {
+        as_signed(nid, false);
+    } else {
+        check_type(AstNodes[nid].tok, got, want);
+    }
 }
 
 // The current function must declare the builtin effect `needs`.
@@ -295,8 +374,8 @@ fn check_print(nid: u64) -> u64
     while cur != 0 {
         let arg = ListItems[cur].node_id;
         let ty = check_expr(arg);
-        if ty < 2 || ty > 4 {
-            refuse(AstNodes[arg].tok, "`Console.print` prints u64, bool and str in the self-hosted subset");
+        if ty < 2 || (ty > 4 && ty != 7) {
+            refuse(AstNodes[arg].tok, "`Console.print` prints u64, i64, bool and str in the self-hosted subset");
         }
         cur = ListItems[cur].next;
     }
@@ -367,24 +446,33 @@ fn check_operator(nid: u64) -> u64
     let op = AstNodes[nid].a;
     let lhs = AstNodes[nid].b;
     let rhs = AstNodes[nid].c;
-    if op == 60 || op == 61 {
-        let ty = check_expr(lhs);
-        if ty != 2 && ty != 3 {
-            refuse(AstNodes[nid].tok, "`==` and `!=` compare u64 and bool in the self-hosted subset");
-        }
-        check_expr_type(rhs, ty);
+    if op == 70 || op == 71 {
+        check_expr_type(lhs, 3);
+        check_expr_type(rhs, 3);
         return 3;
     }
+    let l = check_expr(lhs);
+    if l == 3 && (op == 60 || op == 61) {
+        check_expr_type(rhs, 3);
+        return 3;
+    }
+    if l != 2 && l != 7 {
+        refuse(AstNodes[lhs].tok, "expected u64 or i64");
+    }
+    let r = check_expr(rhs);
+    if r != 2 && r != 7 {
+        check_type(AstNodes[rhs].tok, r, l);
+    }
     let mut ty: u64 = 2;
-    if op == 70 || op == 71 {
-        ty = 3;
+    if l == 7 || r == 7 {
+        as_signed(lhs, false);
+        as_signed(rhs, op == 77 || op == 78);
+        ty = 7;
     }
-    check_expr_type(lhs, ty);
-    check_expr_type(rhs, ty);
-    if op >= 40 && op <= 44 {
-        return 2;
+    if op >= 60 && op <= 65 {
+        return 3;
     }
-    3
+    ty
 }
 
 // A contract and `comptime` have only values that need no code to run.
@@ -426,7 +514,19 @@ fn expr_type(nid: u64) -> u64
     if k == 5 {
         return 4;
     }
-    if k == 3 {
+    if k == 32 {
+        let inner = AstNodes[nid].a;
+        let ty = check_expr(inner);
+        if ty != 2 && ty != 7 {
+            refuse(tok, "unary `-` expects u64 or i64");
+        }
+        if AstNodes[inner].kind == 1 && AstNodes[inner].a > 9223372036854775808 {
+            refuse(tok, "negative integer literal is out of range for i64");
+        }
+        signed_context(inner);
+        return 7;
+    }
+    if k == 3 || k == 33 {
         return check_operator(nid);
     }
     if k == 25 {
@@ -573,13 +673,15 @@ fn check_let(nid: u64)
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     let value = AstNodes[nid].c;
-    let ty = check_expr(value);
+    let mut ty = AstNodes[nid].b;
+    if ty == 0 {
+        ty = check_expr(value);
+    } else {
+        check_expr_type(value, ty);
+    }
     let tok = AstNodes[nid].tok;
     if ty == 1 {
         refuse_name(tok, "", " gets no value");
-    }
-    if AstNodes[nid].b != 0 {
-        check_type(AstNodes[value].tok, ty, AstNodes[nid].b);
     }
     if (ty == 5 || ty == 6) && AstNodes[value].kind == 2 {
         refuse_name(tok, "", " is a copy of a container, which is not in the self-hosted subset");
@@ -694,7 +796,8 @@ fn check_stmt(nid: u64) -> bool
     }
     if k == 16 {
         let ty = check_column(nid, AstNodes[nid].d);
-        if AstNodes[nid].a != 50 {
+        AstNodes[nid].ty = ty;
+        if AstNodes[nid].a != 50 && ty != 7 {
             check_type(tok, ty, 2);
         }
         check_expr_type(AstNodes[nid].c, ty);
@@ -764,6 +867,30 @@ fn check_conditions(head: u64)
     }
 }
 
+// Check signatures too: an unused parameter has no variable expression.
+fn has_i64(fi: u64) -> bool
+    uses { Fns, Params, AstNodes }
+{
+    if Fns[fi].ret == 7 {
+        return true;
+    }
+    let mut p = Fns[fi].param_head;
+    while p != 0 {
+        if Params[p].ty == 7 {
+            return true;
+        }
+        p = Params[p].next;
+    }
+    let mut n = Fns[fi].first_node;
+    while n < Fns[fi].last_node {
+        if AstNodes[n].ty == 7 || (AstNodes[n].kind == 10 && AstNodes[n].b == 7) {
+            return true;
+        }
+        n += 1;
+    }
+    false
+}
+
 fn check_fn(fi: u64)
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
@@ -809,6 +936,9 @@ fn check_fn(fi: u64)
     close_scope(scope);
     State[0].pure_ctx = 0;
     check_body(fi);
+    if (Fns[fi].req_head != 0 || Fns[fi].ens_head != 0) && has_i64(fi) {
+        refuse(name, "contracts for functions using i64 are not in the self-hosted subset");
+    }
     close_scope(State[0].sym_start);
     Fns[fi].slots = State[0].slot;
 }
@@ -901,14 +1031,14 @@ fn find_main() -> u64
     let mut i: u64 = 0;
     while i < Fns.len() {
         if Fns[i].self_ty == 0 && tok_is(Fns[i].name_tok, "main") {
-            if Fns[i].param_count != 0 || Fns[i].ret != 2 {
-                refuse(Fns[i].name_tok, "the self-hosted subset has only `fn main() -> u64`");
+            if Fns[i].param_count != 0 || (Fns[i].ret != 2 && Fns[i].ret != 7) {
+                refuse(Fns[i].name_tok, "the self-hosted subset has only `fn main() -> u64` or `fn main() -> i64`");
             }
             return i;
         }
         i += 1;
     }
-    refuse_at(0, "the program has no `fn main() -> u64`");
+    refuse_at(0, "the program has no `fn main() -> u64` or `fn main() -> i64`");
     0
 }
 
@@ -919,6 +1049,22 @@ fn check_backend(backend: u64)
 {
     State[0].code = 6;
     let _m = find_main();
+    let mut fi: u64 = 0;
+    while fi < Fns.len() {
+        if backend != 0 && has_vec_param(Fns[fi].param_head) {
+            refuse_name(Fns[fi].name_tok, "", " has a Vec<u64> parameter: use --llvm");
+        }
+        if backend != 0 && has_i64(fi) {
+            refuse(Fns[fi].name_tok, "i64 is not in the subset of this backend: use --llvm");
+        }
+        if (backend == 2 && Fns[fi].param_count > 8) || (backend == 3 && Fns[fi].param_count > 6) {
+            refuse_name(Fns[fi].name_tok, "", " has more parameters than this backend can pass: use --llvm");
+        }
+        if Fns[fi].slots > 500 {
+            refuse_name(Fns[fi].name_tok, "", " has more than 500 variables");
+        }
+        fi += 1;
+    }
     let mut nid: u64 = 1;
     while nid < AstNodes.len() {
         let kind = AstNodes[nid].kind;
@@ -934,19 +1080,6 @@ fn check_backend(backend: u64)
             refuse_kind(AstNodes[nid].tok, kind, " is not in the subset of this backend: use --llvm");
         }
         nid += 1;
-    }
-    let mut fi: u64 = 0;
-    while fi < Fns.len() {
-        if backend != 0 && has_vec_param(Fns[fi].param_head) {
-            refuse_name(Fns[fi].name_tok, "", " has a Vec<u64> parameter: use --llvm");
-        }
-        if (backend == 2 && Fns[fi].param_count > 8) || (backend == 3 && Fns[fi].param_count > 6) {
-            refuse_name(Fns[fi].name_tok, "", " has more parameters than this backend can pass: use --llvm");
-        }
-        if Fns[fi].slots > 500 {
-            refuse_name(Fns[fi].name_tok, "", " has more than 500 variables");
-        }
-        fi += 1;
     }
 }
 

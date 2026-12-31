@@ -11,7 +11,8 @@ import boot_state;
 //   12 table, 13 uses, 14 requires, 15 ensures, 16 trait, 17 impl, 18 for, 19 comptime, 25 arena,
 //   20 name, 21 integer, 22 string, 26 match, 27 _ (reserved), 28 invariant,
 //   30..39 and 45 punctuation, 40..44 arithmetic, 46 !, 47 |, 48 =>,
-//   50..52 assignment, 60..65 comparison, 70 &&, 71 ||, 99 the end
+//   50..55 assignment, 60..65 comparison, 70 &&, 71 ||, 72..74 wrapping arithmetic,
+//   75 &, 76 ^, 77 <<, 78 >>, 99 the end
 fn build_words()
     uses { Words }
 {
@@ -65,7 +66,7 @@ fn build_words()
 fn build_symbols()
     uses { Symbols }
 {
-    symbol("+%=", 98);
+    symbol("+%=", 55);
     symbol("..=", 98);
     symbol("->", 37);
     symbol("==", 60);
@@ -79,14 +80,14 @@ fn build_symbols()
     symbol("::", 98);
     symbol("..", 98);
     symbol("=>", 48);
-    symbol("+%", 98);
-    symbol("-%", 98);
-    symbol("*%", 98);
-    symbol("*=", 98);
-    symbol("/=", 98);
+    symbol("+%", 72);
+    symbol("-%", 73);
+    symbol("*%", 74);
+    symbol("*=", 53);
+    symbol("/=", 54);
     symbol("/*", 98);
-    symbol("<<", 98);
-    symbol(">>", 98);
+    symbol("<<", 77);
+    symbol(">>", 78);
     symbol("(", 30);
     symbol(")", 31);
     symbol("{", 32);
@@ -107,18 +108,19 @@ fn build_symbols()
     symbol("=", 50);
     symbol("<", 62);
     symbol(">", 64);
-    symbol("&", 98);
-    symbol("^", 98);
+    symbol("&", 75);
+    symbol("^", 76);
     symbol("?", 98);
     symbol("@", 98);
 }
 
-// Type codes: 1 no value, 2 u64, 3 bool, 4 str, 5 Vec, 6 Map, 100 + n the key of table n.
+// Type codes: 1 no value, 2 u64, 3 bool, 4 str, 5 Vec, 6 Map, 7 i64, 100 + n the key of table n.
 // `in_signature`: also for parameters, results and columns. Only parse_param_type admits Vec<u64>.
 fn build_types()
     uses { Types }
 {
     let _u = Types.insert("u64", 2, true);
+    let _i = Types.insert("i64", 7, true);
     let _b = Types.insert("bool", 3, true);
     let _s = Types.insert("str", 4, true);
     let _v = Types.insert("Vec", 5, false);
@@ -173,6 +175,7 @@ fn build_methods()
 // it. The parser makes no other kind. Fields of a node (`tok` is its place in the source):
 //    1 integer a=value                        9 bool a=0|1
 //    2 variable e=slot                        3 operator a=token kind b,c=operands
+//   32 negate a=operand                     33 wrapping or bitwise operator, fields as for 3
 //    4 call b=arguments c=count e=function    5 string
 //    6 not a=operand                         24 comptime a=operand, becomes 1 or 9
 //    7 method a=name token b=arguments c=count d=1 builtin,2 of a variable,3 table,4 impl,5 print
@@ -194,6 +197,8 @@ fn build_constructs()
     construct(9, "a bool", true, true, true, true, true);
     construct(2, "a variable", true, true, true, true, true);
     construct(3, "an operator", true, true, true, true, true);
+    construct(32, "unary `-` (i64)", true, false, false, false, false);
+    construct(33, "a wrapping or bitwise operator", true, false, false, false, false);
     construct(4, "a call", true, true, true, true, true);
     construct(5, "a string", true, false, false, false, false);
     construct(6, "`!`", true, true, true, true, true);
