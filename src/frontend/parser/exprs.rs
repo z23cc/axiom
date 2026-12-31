@@ -1160,7 +1160,7 @@ impl Parser {
                     });
                 }
                 i += 1;
-                inner.original_name = self.original_name;
+                inner.original_name = self.original_name.clone();
                 inner.depth = self.depth;
                 inner.next_made_up = self.next_made_up;
                 let e = inner.parse_expr()?;

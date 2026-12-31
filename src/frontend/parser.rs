@@ -2,6 +2,7 @@ use crate::ast::*;
 use crate::frontend::fmt::made_up_number;
 use crate::lexer::{tokenize, Token, TokenKind};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 #[derive(Debug, Clone)]
 pub struct ParseError {
@@ -37,10 +38,10 @@ pub(crate) fn parse_with_tokens(src: &str) -> Result<(Module, Vec<Token>), Parse
 /// Return marks consumed as contextual keywords separately from identifiers in the tree.
 pub(crate) fn parse_marked_module(
     src: &str,
-    original_name: fn(&str) -> &str,
+    original_name: impl Fn(&str) -> &str + 'static,
 ) -> Result<(Module, Vec<String>), ParseError> {
     let mut parser = Parser::new(src)?;
-    parser.original_name = original_name;
+    parser.original_name = Rc::new(original_name);
     Ok((parser.parse_module(None)?, parser.marked_keywords))
 }
 
@@ -82,7 +83,7 @@ struct Parser {
     format_positions: BTreeMap<usize, Vec<Span>>,
     tokens: Vec<Token>,
     marked_keywords: Vec<String>,
-    original_name: fn(&str) -> &str,
+    original_name: Rc<dyn Fn(&str) -> &str>,
     pos: usize,
     no_struct_lit: bool,
     /// Where the last statement that is an expression starts.
@@ -184,7 +185,7 @@ impl Parser {
             format_positions,
             tokens,
             marked_keywords: Vec::new(),
-            original_name: |name| name,
+            original_name: Rc::new(|name| name),
             pos: 0,
             no_struct_lit: false,
             statement: usize::MAX,

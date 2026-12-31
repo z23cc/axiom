@@ -123,7 +123,18 @@ fn holes(text: &[(usize, char)]) -> Vec<Vec<(usize, char)>> {
     out
 }
 
-const MARK: &str = "__axiom_use_";
+// Format holes may decode escapes before identifiers reach the parser.
+fn fresh_mark(src: &str) -> String {
+    let decoded = src.replace('\\', "");
+    let mut nonce = 0;
+    loop {
+        let mark = format!("__axiom_use_{nonce}Z");
+        if !decoded.contains(&mark) {
+            return mark;
+        }
+        nonce += 1;
+    }
+}
 
 /// The meaning of each occurrence of `name` in `src`, which is this module of a program, or a file
 /// whose imports cannot be loaded.
@@ -136,16 +147,19 @@ pub(super) fn uses(
     if name == "self" {
         return uses_of_self(src, places);
     }
+    let mark = fresh_mark(src);
     let mut marked = String::with_capacity(src.len());
     let mut done = 0;
     for (nth, (_, end)) in places.iter().enumerate() {
         marked.push_str(&src[done..*end]);
-        marked.push_str(&format!("{MARK}{nth}_"));
+        marked.push_str(&format!("{mark}{nth}_"));
         done = *end;
     }
     marked.push_str(&src[done..]);
-    let (module, keywords) = crate::parser::parse_marked_module(&marked, |word| {
-        word.rsplit_once(MARK).map_or(word, |(name, _)| name)
+    let parser_mark = mark.clone();
+    let (module, keywords) = crate::parser::parse_marked_module(&marked, move |word| {
+        word.rsplit_once(&parser_mark)
+            .map_or(word, |(name, _)| name)
     })
     .map_err(|e| e.message)?;
     let alone;
@@ -167,6 +181,7 @@ pub(super) fn uses(
         ),
     };
     let mut walk = Walk {
+        mark: &mark,
         uses: places
             .into_iter()
             .map(|(start, end)| Use {
@@ -183,7 +198,7 @@ pub(super) fn uses(
         types: Vec::new(),
     };
     for keyword in keywords {
-        for (nth, ..) in marks(&keyword) {
+        for (nth, ..) in marks(&keyword, &mark) {
             walk.set(nth, Meaning::Keyword);
         }
     }
@@ -221,17 +236,17 @@ fn uses_of_self(src: &str, places: Vec<(usize, usize)>) -> Result<Vec<Use>, Stri
 }
 
 /// The marks in `text`, each with the text before and after it.
-fn marks(text: &str) -> impl Iterator<Item = (usize, &str, &str)> {
-    text.match_indices(MARK).filter_map(move |(at, _)| {
-        let (nth, after) = text[at + MARK.len()..].split_once('_')?;
+fn marks<'a>(text: &'a str, mark: &'a str) -> impl Iterator<Item = (usize, &'a str, &'a str)> {
+    text.match_indices(mark).filter_map(move |(at, _)| {
+        let (nth, after) = text[at + mark.len()..].split_once('_')?;
         let is_name = |c: char| c.is_alphanumeric() || c == '_';
         let before = text[..at].trim_end_matches(is_name);
         Some((nth.parse().ok()?, before, after))
     })
 }
 
-fn unmarked(text: &str) -> String {
-    let mut parts = text.split(MARK);
+fn unmarked(text: &str, mark: &str) -> String {
+    let mut parts = text.split(mark);
     let mut out = parts.next().unwrap_or_default().to_owned();
     for part in parts {
         out.push_str(part.split_once('_').map_or(part, |(_, after)| after));
@@ -240,6 +255,7 @@ fn unmarked(text: &str) -> String {
 }
 
 struct Walk<'a> {
+    mark: &'a str,
     uses: Vec<Use>,
     mixed: Vec<usize>,
     /// Whether a type is a typestate that has a variant with the name.
@@ -260,7 +276,7 @@ impl Walk<'_> {
     }
 
     fn other(&mut self, text: &str, what: &'static str) {
-        for (nth, ..) in marks(text) {
+        for (nth, ..) in marks(text, self.mark) {
             self.set(nth, Meaning::Other(what));
         }
     }
@@ -275,13 +291,13 @@ impl Walk<'_> {
     }
 
     fn named(&mut self, text: &str, param: Option<usize>) {
-        for (nth, before, after) in marks(text) {
+        for (nth, before, after) in marks(text, self.mark) {
             let meaning = if after.starts_with("::") {
                 Meaning::Other("a module")
             } else if let Some(path) = before.strip_suffix("::") {
                 let is_path = |c: char| c.is_alphanumeric() || c == '_' || c == ':';
                 let start = path.trim_end_matches(is_path).len();
-                Meaning::Symbol(Some(unmarked(&path[start..])))
+                Meaning::Symbol(Some(unmarked(&path[start..], self.mark)))
             } else if let Some(binding) = param {
                 Meaning::Local(binding)
             } else {
@@ -292,7 +308,7 @@ impl Walk<'_> {
     }
 
     fn binding(&self, text: &str) -> Option<(usize, usize)> {
-        let (nth, before, after) = marks(text).next()?;
+        let (nth, before, after) = marks(text, self.mark).next()?;
         let alone = before.is_empty() && after.is_empty();
         Some((nth, *self.vars.last().filter(|_| alone)?))
     }
@@ -311,7 +327,11 @@ impl Walk<'_> {
 
     /// Bind one variable that `names` can spell more than once, as in `A(x) | B(x)`.
     fn bind_all(&mut self, names: &[&str]) {
-        let found: Vec<usize> = names.iter().flat_map(|n| marks(n)).map(|m| m.0).collect();
+        let found: Vec<usize> = names
+            .iter()
+            .flat_map(|n| marks(n, self.mark))
+            .map(|m| m.0)
+            .collect();
         if let Some(first) = found.first() {
             for nth in &found {
                 self.set(*nth, Meaning::Local(self.uses[*first].start));
@@ -328,7 +348,11 @@ impl Walk<'_> {
     }
 
     fn type_params(&mut self, names: &[String]) {
-        for (nth, ..) in names.iter().flat_map(|n| marks(n)).collect::<Vec<_>>() {
+        for (nth, ..) in names
+            .iter()
+            .flat_map(|n| marks(n, self.mark))
+            .collect::<Vec<_>>()
+        {
             let binding = self.uses[nth].start;
             self.set(nth, Meaning::Local(binding));
             self.types.push(binding);
@@ -459,7 +483,7 @@ impl Walk<'_> {
 
     fn applied(&mut self, base: &str, args: &str) {
         self.type_name(base);
-        if (self.has_state)(&unmarked(base)) {
+        if (self.has_state)(&unmarked(base, self.mark)) {
             return self.other(args, "a variant");
         }
         for arg in split_top_level(args, ',') {
@@ -611,7 +635,7 @@ impl Walk<'_> {
 
     fn labelled(&mut self, fields: &[(String, Expr)]) {
         for (label, value) in fields {
-            match (marks(label).next(), value) {
+            match (marks(label, self.mark).next(), value) {
                 (Some((nth, ..)), Expr::Var(name, _)) if name == label => {
                     self.uses[nth].shorthand = true;
                 }
