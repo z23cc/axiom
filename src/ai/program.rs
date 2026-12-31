@@ -353,3 +353,40 @@ mod session_files {
         assert_eq!(next.workspace().files, cold.ws.files);
     }
 }
+
+#[cfg(test)]
+mod relinking {
+    use super::*;
+
+    #[test]
+    fn successive_edits_match_cold_resolution_even_when_an_import_reserves_an_entry_name() {
+        let mut files = BTreeMap::from([
+            ("app.ax".into(), "module app\nimport cost as c;\nimport other;\nfn extra() -> u64 { 0 }\nfn total() -> u64 { c::fee() + other::tax() }".into()),
+            ("cost.ax".into(), "module rates\npub fn fee() -> u64 { 1 }".into()),
+            ("other.ax".into(), "module other\npub fn tax() -> u64 { 2 }".into()),
+        ]);
+        let mut last = SessionProgram::load("app.ax", &files, None).unwrap();
+        for (path, source) in [
+            ("cost.ax", "module rates\npub fn fee() -> u64 { 3 }"),
+            ("cost.ax", "module rates\npub fn fee() -> u64 { extra() }"),
+            ("other.ax", "module other\npub fn tax() -> u64 { 4 }"),
+            ("cost.ax", "module rates\npub fn fee() -> u64 { 5 }"),
+            ("cost.ax", "module rates\npub fn helper() -> u64 { 6 }\nfn fee() -> u64 { helper() }"),
+            ("cost.ax", "module rates\npub fn helper() -> u64 { 6 }\npub fn fee() -> u64 { helper() }"),
+            ("app.ax", "module app\nimport cost as r;\nimport other;\nfn total() -> u64 { r::fee() + other::tax() }"),
+        ] {
+            files.insert(path.into(),source.into());
+            let next = SessionProgram::load("app.ax",&files,Some(&last)).unwrap();
+            let cold = Program::load_virtual("app.ax",&files).unwrap();
+            assert_eq!(next.whole(),cold.whole(),"{source}");
+            assert_eq!(next.names,cold.names);
+            if source.contains("extra() }") {
+                assert_ne!(next.qualified_name("extra").as_deref(),Some("app::extra"));
+            }
+            if source.contains("helper() ->") {
+                assert_eq!(next.whole().visibility_violations.is_empty(),source.contains("pub fn fee"));
+            }
+            last = next;
+        }
+    }
+}
