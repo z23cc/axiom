@@ -517,7 +517,7 @@ impl Scope<'_, '_> {
         let is_new = matches!(ctor, Some((_, _, Provenance::Owned)));
         let shares_parts = !takes_share && !is_new && {
             matches!(peel_transparent(value), Expr::Var(..)) && ctor.is_none()
-                || self.pass.ip.reads_map(value, &self.vars.types)
+                || self.pass.ip.reads_owned_element(value, &self.vars.types)
         };
         if let (None, true, Some(ty)) = (&ctor, takes_share, &var_ty) {
             let kind = self.pass.ip.kind_from_type(ty);

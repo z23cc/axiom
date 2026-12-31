@@ -101,34 +101,41 @@ impl InterprocInfo {
         let is_shared = || {
             is_place(peel_transparent(value))
                 || self.handles.replaced.contains(name)
-                || self.reads_map(value, types)
+                || self.reads_owned_element(value, types)
         };
         !is_soa_read_binding(name) && ty.is_some_and(|ty| self.counts_owners(ty)) && is_shared()
     }
 
-    /// Whether `e` can be a value that a map has, or a part of it. The map can drop its value while
+    /// Whether a map or row vector can drop the value of `e` while
     /// somebody still uses `e`.
-    pub(super) fn reads_map(&self, e: &Expr, types: &BTreeMap<String, TypeExpr>) -> bool {
-        let is_map = |ty: Option<&TypeExpr>| {
+    pub(super) fn reads_owned_element(&self, e: &Expr, types: &BTreeMap<String, TypeExpr>) -> bool {
+        let drops_elements = |ty: Option<&TypeExpr>| {
             let kind = ty.and_then(|ty| self.kind_from_type(ty));
             matches!(kind, Some(OwnedKind::Map | OwnedKind::StrMap))
+                || ty.is_some_and(crate::verify::expr_ty::owns_vector_rows)
         };
-        let tail = |blk: &Block| (blk.tail.as_deref()).is_some_and(|e| self.reads_map(e, types));
+        let tail =
+            |blk: &Block| (blk.tail.as_deref()).is_some_and(|e| self.reads_owned_element(e, types));
         match peel_transparent(e) {
+            Expr::TableIndex { table, .. } => types
+                .get(table)
+                .is_some_and(crate::verify::expr_ty::owns_vector_rows),
             Expr::MethodCall {
                 receiver, method, ..
-            } => reads_element(method) && is_map(types.get(receiver)),
+            } => reads_element(method) && drops_elements(types.get(receiver)),
             Expr::MethodCallExpr {
                 receiver, method, ..
             } => {
                 let ty = || infer_expr_type(receiver, None, types, &BTreeSet::new(), self);
-                reads_element(method) && is_map(ty().as_ref())
+                reads_element(method) && drops_elements(ty().as_ref())
             }
-            Expr::FieldAccess { expr, .. } => self.reads_map(expr, types),
+            Expr::FieldAccess { expr, .. } => self.reads_owned_element(expr, types),
             Expr::IfExpr {
                 then_blk, else_blk, ..
             } => tail(then_blk) || tail(else_blk),
-            Expr::Match { arms, .. } => arms.iter().any(|arm| self.reads_map(&arm.body, types)),
+            Expr::Match { arms, .. } => arms
+                .iter()
+                .any(|arm| self.reads_owned_element(&arm.body, types)),
             _ => false,
         }
     }

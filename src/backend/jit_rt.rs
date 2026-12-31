@@ -254,6 +254,7 @@ extern "C" {
     pub(crate) fn ax_mem_track_alloc();
     pub(crate) fn ax_mem_track_free();
     pub fn axiom_vec_drop(v: *mut c_void);
+    pub fn axiom_vec_last(v: *mut c_void) -> u64;
     pub fn axiom_vec_retain(v: *mut c_void);
     pub fn axiom_vec_u8_retain(v: *mut c_void);
     pub fn axiom_vec_f32_retain(v: *mut c_void);
@@ -665,6 +666,7 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_mem_live_allocs" => (axiom_mem_live_allocs as *const () as usize as u64, false),
         "axiom_mem_freed_allocs" => (axiom_mem_freed_allocs as *const () as usize as u64, false),
         "axiom_vec_drop" => (axiom_vec_drop as *const () as usize as u64, false),
+        "axiom_vec_last" => (axiom_vec_last as *const () as usize as u64, false),
         "axiom_vec_retain" => (axiom_vec_retain as *const () as usize as u64, false),
         "axiom_vec_u8_retain" => (axiom_vec_u8_retain as *const () as usize as u64, false),
         "axiom_vec_f32_retain" => (axiom_vec_f32_retain as *const () as usize as u64, false),

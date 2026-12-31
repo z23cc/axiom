@@ -1223,3 +1223,58 @@ fn a_change_that_reaches_its_place_is_kept() {
         &cases.len().to_string(),
     );
 }
+
+#[test]
+fn replacing_a_vector_row_releases_only_its_own_share() {
+    engines::runs(
+        "module m
+         fn reset(mut row: Vec<u64>) -> u64 { row = [7]; 3 }
+         fn work() -> u64 {
+             let mut v: Vec<Vec<u64>> = [[1]];
+             let previous = v[0];
+             let n = reset(mut v[0]);
+             reset(mut v[0]);
+             previous.get(0) * 100 + n * 10 + v[0].get(0)
+         }
+         fn main() -> u64 uses { Mem } {
+             let live = Mem.live_allocs();
+             let freed = Mem.freed_allocs();
+             let result = work();
+             if Mem.live_allocs() != live || Mem.freed_allocs() - freed != 4 { return 0; }
+             result
+         }",
+        engines::ALL,
+        "137",
+    );
+}
+
+#[test]
+fn replacing_a_row_through_a_copy_is_still_refused() {
+    for arg in ["v.get(0)", "m[0]"] {
+        engines::refused(
+            &format!(
+                "module m
+             fn reset(mut row: Vec<u64>) {{ row = [7]; }}
+             fn f(mut v: Vec<Vec<u64>>, mut m: Map<u64, Vec<u64>>) {{ reset(mut {arg}); }}"
+            ),
+            "CHANGE_OF_COPY",
+        );
+    }
+}
+
+#[test]
+fn a_row_stays_with_the_vector_read_before_later_arguments() {
+    engines::runs(
+        "module m
+         fn reset(mut row: Vec<u64>, x: u64) { row = [x]; }
+         fn replace(mut a: Vec<Vec<u64>>) -> u64 { a = [[3]]; 7 }
+         fn main() -> u64 {
+             let mut v: Vec<Vec<u64>> = [[1]];
+             let original = v;
+             reset(mut v[0], replace(mut v));
+             original[0].get(0) * 10 + v[0].get(0)
+         }",
+        engines::ALL,
+        "73",
+    );
+}

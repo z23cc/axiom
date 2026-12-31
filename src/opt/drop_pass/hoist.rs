@@ -305,6 +305,23 @@ impl Scope<'_, '_> {
             Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
                 vec![Use::Keeps; fields.len()]
             }
+            Expr::VecLit { elems, .. }
+                if self
+                    .ty(e)
+                    .as_ref()
+                    .is_some_and(crate::verify::expr_ty::owns_vector_rows) =>
+            {
+                elems
+                    .iter()
+                    .map(|el| {
+                        if self.is_shared(el) {
+                            Use::Shares
+                        } else {
+                            Use::Keeps
+                        }
+                    })
+                    .collect()
+            }
             Expr::VecLit { elems, .. } => vec![Use::Keeps; elems.len()],
             Expr::FormatStr { parts, .. } => vec![Use::Keeps; parts.len()],
             _ => vec![Use::Keeps],
@@ -433,6 +450,7 @@ impl Scope<'_, '_> {
         };
         let is_call = matches!(e, Expr::Call { .. } | Expr::MethodCall { .. });
         let is_method_call = matches!(e, Expr::MethodCallExpr { .. });
+        let mut rows = Vec::new();
         let mut named_later = names_after(e);
         let mut replaced = self.replaced_operands(e).into_iter();
         for (nth, (operand, role)) in operands(e).into_iter().enumerate() {
@@ -449,7 +467,11 @@ impl Scope<'_, '_> {
             }
             if uses[nth] == Use::Changes {
                 if role == Role::Value {
+                    let row = self.row_place(operand);
                     self.hoist_changed(operand);
+                    if let Some((base, index)) = row {
+                        rows.push((base, index, operand.clone()));
+                    }
                 }
                 continue;
             }
@@ -474,6 +496,26 @@ impl Scope<'_, '_> {
                 }
                 _ if nth < count => self.bind(operand, uses[nth], &named_later),
                 _ => {}
+            }
+        }
+        if !rows.is_empty() {
+            // Save the result before the stores, including when the call is a subexpression.
+            self.bind(e, Use::Keeps, &BTreeSet::new());
+            for (receiver, index, row) in rows {
+                let span = row.span();
+                let Expr::Var(name, _) = &row else {
+                    unreachable!()
+                };
+                self.out.push(make_retain_stmt(name, span));
+                self.out.push(Stmt::ExprStmt {
+                    expr: Expr::MethodCall {
+                        receiver,
+                        method: "set".into(),
+                        args: vec![CallArg::read(index), CallArg::read(row)],
+                        span,
+                    },
+                    span,
+                });
             }
         }
         if let Expr::MethodCallExpr {
@@ -513,6 +555,35 @@ impl Scope<'_, '_> {
             self.bind(first, Use::Keeps, &BTreeSet::new());
             self.share(then);
         }
+    }
+
+    // Native lowering has already turned indexing into get. Freeze the index at
+    // the point of the read, even when a later argument changes its variable.
+    fn row_place(&mut self, operand: &mut Expr) -> Option<(String, Expr)> {
+        let (base, index) = match operand {
+            Expr::TableIndex { table, key, .. } => (table, key.as_mut()),
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } if method == "get" && args.len() == 1 => (receiver, &mut args[0].expr),
+            _ => return None,
+        };
+        if !crate::verify::expr_ty::owns_vector_rows(self.vars.types.get(base)?) {
+            return None;
+        }
+        self.bind(index, Use::Reads, &BTreeSet::new());
+        // A later argument can rebind the outer variable. The row still
+        // belongs to the vector we read, which must live through the store.
+        if self.pass.ip.handles.replaced.contains(base) {
+            let mut saved = Expr::Var(base.clone(), index.span());
+            self.keep(&mut saved);
+            if let Expr::Var(name, _) = saved {
+                *base = name;
+            }
+        }
+        Some((base.clone(), index.clone()))
     }
 
     /// Puts a `mut` argument that has no variable into one. The function that gets it can replace a

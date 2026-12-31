@@ -306,7 +306,7 @@ pub fn emit_llvm_ir_with_debug(
         header.push_str(&format!("declare void @axiom_{kind}_drop(ptr)\n"));
         header.push_str(&format!("declare void @axiom_{kind}_retain(ptr)\n"));
     }
-    for kind in ["map", "smap", "chan"] {
+    for kind in ["vec", "map", "smap", "chan"] {
         header.push_str(&format!("declare i64 @axiom_{kind}_last(ptr)\n"));
     }
     header.push_str("declare noalias ptr @axiom_strbuf_new()\n");

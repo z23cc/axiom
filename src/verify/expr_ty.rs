@@ -1602,6 +1602,10 @@ pub(crate) fn map_elem_vec_ty(ty: &TypeExpr) -> TypeExpr {
     }
 }
 
+pub(crate) fn owns_vector_rows(ty: &TypeExpr) -> bool {
+    matches!(ty, TypeExpr::Named(name) if matches!(name.as_str(), "Vec<Vec<u64>>" | "Vec<Vec>"))
+}
+
 pub(crate) fn vec_elem_ty(container: &str) -> Option<TypeExpr> {
     if container == "Vec" {
         return Some(TypeExpr::U64);

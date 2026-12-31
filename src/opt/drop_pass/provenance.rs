@@ -213,7 +213,9 @@ pub(super) fn expr_provenance_inner(
             }
         }
         Expr::MethodCallExpr { method, .. } => {
-            if matches!(method.as_str(), "get" | "get_unchecked") || ip.reads_map(val, var_types) {
+            if matches!(method.as_str(), "get" | "get_unchecked")
+                || ip.reads_owned_element(val, var_types)
+            {
                 Provenance::Borrowed
             } else {
                 Provenance::Owned

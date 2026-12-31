@@ -48,6 +48,19 @@ fn remove(of: Of, key: Of) -> bool {
     false
 }";
 
+const ROWS: &str = "
+fn end(of: Of) {
+    if of.__last() {
+        for i in 0..of.len() { let was = of.get(i); DROP(was); }
+        of.__drop();
+    }
+}
+fn set(of: Of, key: Of, new: Of) {
+    let was = of.get(key);
+    of.set(key, new);
+    DROP(was);
+}";
+
 const CHANNEL: &str = "
 fn end(of: Of) {
     if of.__last() {
@@ -118,11 +131,17 @@ impl Elements<'_> {
         };
         let (key, elem, source) = match parse_map_kv_tys(name) {
             Some((key, elem)) => (key, elem, MAP),
+            None if crate::verify::expr_ty::owns_vector_rows(of) => (
+                TypeExpr::U64,
+                crate::verify::expr_ty::vec_elem_ty(name)?,
+                ROWS,
+            ),
             None => (TypeExpr::Unit, parse_channel_elem_ty(name)?, CHANNEL),
         };
         let kind = self.ip.kind_from_type(&elem)?;
         let action = match method {
             "__drop" => "end",
+            "set" | "set_unchecked" if source == ROWS => "set",
             "set" | "remove" | "clear" if source == MAP => method,
             _ => return None,
         };
