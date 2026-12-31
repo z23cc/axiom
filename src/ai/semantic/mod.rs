@@ -97,6 +97,29 @@ impl fmt::Display for CommitError {
 
 impl std::error::Error for CommitError {}
 
+// Replaying several accepted patches can touch the same function twice.
+// Keep that order, and the order of fills and test appends, on the serial path.
+fn independent_bodies(edits: &[Edit]) -> Option<BTreeMap<&str, BTreeMap<&str, &str>>> {
+    if edits.len() < 2 {
+        return None;
+    }
+    let mut files = BTreeMap::<&str, BTreeMap<&str, &str>>::new();
+    for edit in edits {
+        let PatchOp::ReplaceBody { fn_name, body_src } = &edit.op else {
+            return None;
+        };
+        if files
+            .entry(&edit.path)
+            .or_default()
+            .insert(fn_name, body_src)
+            .is_some()
+        {
+            return None;
+        }
+    }
+    Some(files)
+}
+
 fn validated(
     entry: &str,
     sources: &Files,
@@ -105,23 +128,30 @@ fn validated(
 ) -> Result<Draft, String> {
     let before = Program::load_virtual(entry, sources)?;
     let mut files = sources.clone();
-    let mut added_tests = BTreeSet::new();
-    for edit in edits {
-        let text = files.get_mut(&edit.path).ok_or("missing edit target")?;
-        let (patched, name, _) = apply_patch_op(text, &edit.op)?;
-        // The runner reports tests from the entire graph by unqualified name.
-        // Repeat this check on replay so concurrent appends cannot collide.
-        if matches!(edit.op, PatchOp::AddTest { .. })
-            && (before
-                .whole()
-                .items
-                .iter()
-                .any(|item| matches!(item, Item::Test(test) if test.name == name))
-                || !added_tests.insert(name.clone()))
-        {
-            return Err(format!("duplicate test '{name}'"));
+    if let Some(groups) = independent_bodies(edits) {
+        for (path, bodies) in groups {
+            let text = files.get_mut(path).ok_or("missing edit target")?;
+            *text = crate::patch::replace_bodies(text, bodies)?;
         }
-        *text = patched;
+    } else {
+        let mut added_tests = BTreeSet::new();
+        for edit in edits {
+            let text = files.get_mut(&edit.path).ok_or("missing edit target")?;
+            let (patched, name, _) = apply_patch_op(text, &edit.op)?;
+            // The runner reports tests from the entire graph by unqualified name.
+            // Repeat this check on replay so concurrent appends cannot collide.
+            if matches!(edit.op, PatchOp::AddTest { .. })
+                && (before
+                    .whole()
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, Item::Test(test) if test.name == name))
+                    || !added_tests.insert(name.clone()))
+            {
+                return Err(format!("duplicate test '{name}'"));
+            }
+            *text = patched;
+        }
     }
     // Always link from the original root, even if a leaf was the only edit.
     let after = Program::load_virtual(entry, &files)?;

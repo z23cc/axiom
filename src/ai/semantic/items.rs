@@ -70,6 +70,7 @@ impl Transaction {
         let mut writes = BTreeSet::new();
         let mut declarations = self.declarations.clone();
         let mut appends = Vec::new();
+        let mut callers = BTreeMap::<&str, BTreeMap<&str, String>>::new();
         for edit in edits {
             use Declaration::*;
             let (name, test_path, add, body) = match edit {
@@ -95,6 +96,19 @@ impl Transaction {
                     ),
                 },
             };
+            // Migration callers are existing functions, all following the
+            // remove/add pair. Resolve them against the same immutable index.
+            if retired.is_some() {
+                if let Some(code) = body {
+                    let (key, path) = self.require_function(&name)?;
+                    if !writes.insert(key.to_owned()) {
+                        return Err(format!("duplicate batch target '{key}'"));
+                    }
+                    let local = key.rsplit("::").next().unwrap();
+                    callers.entry(path).or_default().insert(local, code);
+                    continue;
+                }
+            }
             let test = test_path.is_some();
             let (path, local) = if let Some(path) = test_path {
                 (path, name.as_str())
@@ -166,6 +180,10 @@ impl Transaction {
                 }
                 text.replace_range(range, "");
             }
+        }
+        for (path, bodies) in callers {
+            let text = files.get_mut(path).ok_or("unknown caller file")?;
+            *text = crate::patch::replace_bodies(text, bodies)?;
         }
         if let Some(name) = retired {
             if mentions(&files, name) {

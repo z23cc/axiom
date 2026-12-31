@@ -315,12 +315,7 @@ pub(super) fn apply_patch_op(src: &str, op: &PatchOp) -> Result<(String, String,
             (fn_name.clone(), "fill_hole")
         }
         PatchOp::ReplaceBody { fn_name, body_src } => {
-            let new_body = parse_block_str(body_src).map_err(|e| {
-                format!(
-                    "patch body parse error at {}:{}: {}",
-                    e.span.line, e.span.col, e.message
-                )
-            })?;
+            let new_body = replacement_body(body_src)?;
             let body = &mut target(&mut wanted, fn_name)?.body;
             edits.replace(edits.block_range(body)?, body_src.trim());
             *body = new_body;
@@ -346,6 +341,43 @@ pub(super) fn apply_patch_op(src: &str, op: &PatchOp) -> Result<(String, String,
         }
     };
     Ok((accept(src, edits.apply()?, &wanted)?, name, kind.into()))
+}
+
+fn replacement_body(body_src: &str) -> Result<Block, String> {
+    parse_block_str(body_src).map_err(|e| {
+        format!(
+            "patch body parse error at {}:{}: {}",
+            e.span.line, e.span.col, e.message
+        )
+    })
+}
+
+/// Use one set of original source ranges for disjoint function replacements.
+pub(super) fn replace_bodies(
+    src: &str,
+    mut bodies: BTreeMap<&str, impl AsRef<str>>,
+) -> Result<String, String> {
+    let mut wanted = parse_source(src)?;
+    let mut edits = Edits::of(src)?;
+    for f in functions(&mut wanted) {
+        let Some(text) = bodies.remove(f.name.as_str()) else {
+            continue;
+        };
+        let text = text.as_ref();
+        let body = replacement_body(text)?;
+        let range = edits.block_range(&f.body)?;
+        // A comment added to another body must not mask a deletion here.
+        crate::rewrite::keeps_comments(&src[range.clone()], text)?;
+        edits.replace(range, text.trim());
+        f.body = body;
+    }
+    if let Some(name) = bodies.keys().next() {
+        return Err(format!(
+            "function '{name}' not found in module '{}'",
+            wanted.name
+        ));
+    }
+    accept(src, edits.apply()?, &wanted)
 }
 
 pub(super) fn parse_source(src: &str) -> Result<Module, String> {

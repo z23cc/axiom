@@ -242,3 +242,29 @@ fn spare() -> u64 { 7 }
     assert_eq!(replies[7]["revision"], 1);
     assert_eq!(replies[7]["source"], swapped);
 }
+
+#[test]
+fn repeated_targets_across_batches_replay_in_order_on_a_new_head() {
+    let ws = Workspace::new(
+        "module app\nfn a() -> u64 { 0 }\nfn b() -> u64 { 0 }\nfn spare() -> u64 { 0 }\n".into(),
+    )
+    .unwrap();
+    let mut pending = ws.begin();
+    let mut concurrent = ws.begin();
+    pending
+        .patch(PatchOp::Batch(vec![
+            replace("b", "{ 1 }"),
+            replace("a", "{ 2 }"),
+        ]))
+        .unwrap();
+    pending.patch(replace("b", "{ 3 }")).unwrap();
+    concurrent.patch(replace("spare", "{ 4 }")).unwrap();
+    ws.commit(concurrent).unwrap();
+    let preview = ws.preview(&pending).unwrap();
+    assert_eq!(
+        preview.source(),
+        "module app\nfn a() -> u64 { 2 }\nfn b() -> u64 { 3 }\nfn spare() -> u64 { 4 }\n"
+    );
+    let published = ws.commit(pending).unwrap();
+    assert_eq!(preview.content_digest(), published.content_digest());
+}

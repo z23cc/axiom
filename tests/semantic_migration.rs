@@ -269,3 +269,28 @@ fn guards_visibility_and_canonical_caller_set() {
     request["callers"][2] = json!({"kind":"remove_fn","fn_name":"spare"});
     assert_unchanged(&mut cli, request, "invalid_request");
 }
+
+#[test]
+fn multiple_callers_preserve_local_comments_and_crlf_in_source_order() {
+    let mut cli = Sessions::default();
+    let source="module app\r\nfn fee() -> u64 { 4 }\r\nfn z() -> u64 { // coût\r\n fee() }\r\nfn a() -> u64 { fee() }\r\n";
+    ok(&mut cli, json!({"op":"open","source":source}));
+    ok(&mut cli, json!({"op":"begin","session":"a"}));
+    let old = symbol(&mut cli, "fee");
+    // Moving the comment to a different function would pass a file-wide
+    // comment subsequence check even though the original body lost it.
+    let mut request = json!({"op":"migrate_fn","name":"fee","session":"a","symbol_id":old["symbol_id"],
+        "code":"fn charge() -> u64 { 4 }","callers":[
+        {"fn_name":"z","code":"{ charge() }"},
+        {"fn_name":"a","code":"{ // coût\n charge() }"}]});
+    assert_unchanged(&mut cli, request.clone(), "rejected");
+    request["callers"] = json!([
+        {"fn_name":"a","code":"{ charge() }"},
+        {"fn_name":"z","code":"{ // coût\n charge() }"}]);
+    ok(&mut cli, request);
+    let preview = ok(&mut cli, json!({"op":"preview","session":"a"}));
+    assert!(preview["source"]
+        .as_str()
+        .unwrap()
+        .contains("fn z() -> u64 { // coût\r\n charge() }\r\nfn a() -> u64 { charge() }"));
+}
