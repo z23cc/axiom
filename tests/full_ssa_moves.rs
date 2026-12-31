@@ -125,3 +125,84 @@ fn partition_keeps_unproven_bounds_and_checked_addition() {
         }
     }
 }
+
+// The bounds failure call must not change the register cache seen by the
+// successful store. Keep the surrounding code to reproduce register pressure.
+fn check_live_after_set(source: &str, expected: u64) {
+    for (args, marker) in [(JIT, "JIT"), (FAST, "Built Direct")] {
+        let (out, err) = support::cli(source, args, 0);
+        assert!(
+            out.contains(marker) && out.trim_end().ends_with(&format!(" {expected}")),
+            "{args:?} expected {expected}, got {out} {err}"
+        );
+    }
+}
+
+#[test]
+fn checked_field_store_preserves_live_operands_with_cached_vector_base() {
+    let source = r#"module repro
+struct Bx { q: Vec<u64>, z: u64 }
+fn fresh(k: u64) -> Vec<u64> { let mut q: Vec<u64> = Vec.with_capacity(2); q.push(k); q.push(k); q }
+fn work(mut v: Vec<u64>, n: u64) -> u64 {
+    let mut b: Bx = Bx { q: fresh(n), z: n };
+    let i: u64 = (n *% 7 +% 1) % 2;
+    let x: u64 = n *% 13 +% 5;
+    b.q.set(i, x);
+    if x *% 1000 +% i > 7000 { return 77; }
+    if n > 1 {
+        let p: u64 = v.get(n - 1);
+        let mut j: u64 = 0;
+        while j < n - 1 {
+            v.set(j, p);
+            j = j + 1;
+        }
+        return 1 +% work(mut v, n / 2);
+    }
+    5
+}
+fn main() -> u64 {
+    let mut v: Vec<u64> = Vec.with_capacity(16);
+    let mut i: u64 = 0;
+    while i < 16 { v.push(i); i = i + 1; }
+    work(mut v, 16)
+}
+"#;
+    check_live_after_set(source, 77);
+}
+
+#[test]
+fn checked_store_preserves_live_operands_across_recursive_calls() {
+    let source = r#"fn work(mut v: Vec<u64>, mut u: Vec<u64>, n: u64, d: u64, p0: u64, p1: u64) -> u64 {
+    let mut acc: u64 = 7;
+    let t1: u64 = (p1 *% 13 +% 47) % 16;
+    acc = acc *% 31 +% p0;
+    let t2: u64 = t1 *% 87 +% p1;
+    v.set(t1, p0);
+    let t4: u64 = p0 *% 76 +% t2;
+    if n > 1 {
+        let t7: u64 = u.get(n - 1);
+        let mut t5: u64 = 0;
+        let mut t10: u64 = t4;
+        let mut t11: u64 = t4;
+        while t5 < n - 1 {
+            t5 = t5 + 1;
+        }
+        acc = acc *% 17 +% t10;
+        acc = acc *% 17 +% t11;
+        if d > 0 { acc = acc *% 3 +% work(mut v, mut u, n - 1, d - 1, p1, p0); }
+    }
+    acc +% v.len()
+}
+fn main() -> u64 {
+    let mut v: Vec<u64> = Vec.with_capacity(16);
+    let mut u: Vec<u64> = Vec.with_capacity(16);
+    let mut i: u64 = 0;
+    while i < 16 { v.push((i * 7 + 71) % 23); u.push((i * 5 + 3) % 19); i = i + 1; }
+    let blocker: Vec<u64> = Vec.with_capacity(64);
+    let z: u64 = work(mut v, mut u, 16, 3, 63, 582);
+    let mut h: u64 = z; let mut k: u64 = 0;
+    h +% blocker.len()
+}
+"#;
+    check_live_after_set(source, 5_313_104);
+}
