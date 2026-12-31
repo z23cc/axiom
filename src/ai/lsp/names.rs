@@ -23,6 +23,7 @@ pub(super) enum Meaning {
     Local(usize),
     /// A symbol of a module, with the text before `::`.
     Symbol(Option<String>),
+    Keyword,
     /// Anything else, for the message.
     Other(&'static str),
 }
@@ -143,7 +144,7 @@ pub(super) fn uses(
         done = *end;
     }
     marked.push_str(&src[done..]);
-    let module = crate::parser::parse_marked_module(&marked, |word| {
+    let (module, keywords) = crate::parser::parse_marked_module(&marked, |word| {
         word.rsplit_once(MARK).map_or(word, |(name, _)| name)
     })
     .map_err(|e| e.message)?;
@@ -181,6 +182,11 @@ pub(super) fn uses(
         vars: Vec::new(),
         types: Vec::new(),
     };
+    for keyword in keywords {
+        for (nth, ..) in marks(&keyword) {
+            walk.set(nth, Meaning::Keyword);
+        }
+    }
     walk.module(&module);
     // A call prefers one of the two, and no rename may depend on which.
     if modules.iter().any(|m| defines(m, name).is_some()) {
@@ -827,6 +833,7 @@ pub(super) fn rename(
     let mut checked = Vec::new();
     match here.meaning.clone() {
         None => return Err(format!("it is not clear what '{old}' means here")),
+        Some(Meaning::Keyword) => return Err(format!("'{old}' belongs to the language here")),
         Some(Meaning::Other(what)) => {
             return Err(format!("'{old}' is {what}, and only variables, functions, types and other symbols of a module can be renamed"));
         }

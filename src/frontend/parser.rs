@@ -34,14 +34,14 @@ pub(crate) fn parse_with_tokens(src: &str) -> Result<(Module, Vec<Token>), Parse
 }
 
 /// Navigation marks identifiers to recover their locations in the AST.
-/// Use the original spelling only to classify patterns, retaining marks in the tree.
+/// Return marks consumed as contextual keywords separately from identifiers in the tree.
 pub(crate) fn parse_marked_module(
     src: &str,
     original_name: fn(&str) -> &str,
-) -> Result<Module, ParseError> {
+) -> Result<(Module, Vec<String>), ParseError> {
     let mut parser = Parser::new(src)?;
     parser.original_name = original_name;
-    parser.parse_module(None)
+    Ok((parser.parse_module(None)?, parser.marked_keywords))
 }
 
 pub(crate) fn parse_with_ranges(
@@ -81,6 +81,7 @@ struct Parser {
     /// Original source positions indexed by decoded character, including the closing quote.
     format_positions: BTreeMap<usize, Vec<Span>>,
     tokens: Vec<Token>,
+    marked_keywords: Vec<String>,
     original_name: fn(&str) -> &str,
     pos: usize,
     no_struct_lit: bool,
@@ -182,6 +183,7 @@ impl Parser {
         Ok(Self {
             format_positions,
             tokens,
+            marked_keywords: Vec::new(),
             original_name: |name| name,
             pos: 0,
             no_struct_lit: false,
@@ -381,6 +383,18 @@ impl Parser {
             name = format!("{name}::{sub}");
         }
         Ok(name)
+    }
+
+    fn eat_contextual(&mut self, word: &str) -> bool {
+        if !matches!(&self.peek().kind, TokenKind::Ident(s) if (self.original_name)(s) == word) {
+            return false;
+        }
+        if let TokenKind::Ident(s) = self.bump().kind {
+            if s != word {
+                self.marked_keywords.push(s);
+            }
+        }
+        true
     }
 
     fn expect_ident(&mut self, label: &str) -> Result<(String, Span), ParseError> {

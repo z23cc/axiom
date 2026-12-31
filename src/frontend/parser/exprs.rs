@@ -493,7 +493,11 @@ impl Parser {
                 if (self.original_name)(&name) == "new"
                     && matches!(self.peek().kind, TokenKind::Ident(_))
                 {
-                    if let Some((name, variant, span)) = self.speculate(Self::constructor_head) {
+                    if let Some((ty, variant, span)) = self.speculate(Self::constructor_head) {
+                        if name != "new" {
+                            self.marked_keywords.push(name);
+                        }
+                        let name = ty;
                         if variant.is_none() && (name == "Map" || name.starts_with("Map<")) {
                             return self.with_struct_lit(true, |p| p.parse_map_lit(name, span));
                         }
@@ -983,9 +987,8 @@ impl Parser {
                     let (v, _) = self.expect_ident("enum variant")?;
                     v
                 };
-                let whole = matches!(&self.peek().kind, TokenKind::Ident(word) if word == "as");
+                let whole = self.eat_contextual("as");
                 let bind = if whole {
-                    self.bump();
                     Some(self.expect_ident("whole variant binding")?.0)
                 } else if self.eat(&TokenKind::LParen) {
                     let b = if self.eat(&TokenKind::Underscore) {
@@ -1065,6 +1068,7 @@ impl Parser {
                 inner.next_made_up = self.next_made_up;
                 let e = inner.parse_expr()?;
                 inner.expect_end()?;
+                self.marked_keywords.extend(inner.marked_keywords);
                 self.next_made_up = inner.next_made_up;
                 self.height = self.height.max(inner.height);
                 parts.push(FormatPart::Expr(e));

@@ -103,8 +103,7 @@ impl Parser {
                 let (seg, _) = self.expect_ident("imported submodule name")?;
                 imp = format!("{imp}::{seg}");
             }
-            if matches!(self.peek().kind, TokenKind::Ident(ref kw) if kw == "as") {
-                self.bump();
+            if self.eat_contextual("as") {
                 let (alias, _) = self.expect_ident("import alias")?;
                 imp = format!("{imp} as {alias}");
             }

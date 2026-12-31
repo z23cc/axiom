@@ -327,6 +327,9 @@ pub(crate) fn build_definition(
     // 1. Local variable / parameter inside the enclosing function
     let ws = state.load(uri).and_then(Result::ok);
     let meaning = use_at(src, ident, offset, ws.as_ref()).map(|(_, meaning)| meaning);
+    if meaning == Some(Meaning::Keyword) {
+        return None;
+    }
     if let Some(Meaning::Local(at)) = meaning {
         let range = LineIndex::new(src).range(at, at + ident.len());
         return Some(location(uri, &range));
@@ -425,6 +428,9 @@ pub(crate) fn build_references(
     let Some((all, meaning)) = use_at(src, ident, offset, ws.as_ref()) else {
         return Vec::new();
     };
+    if meaning == Meaning::Keyword {
+        return Vec::new();
+    }
     if let Meaning::Local(at) = meaning {
         let same = all.iter().filter(|u| u.meaning == Some(Meaning::Local(at)));
         let shown = same.filter(|u| include_decl || u.start != at);

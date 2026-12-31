@@ -1257,6 +1257,7 @@ fn embedded_library_completions_and_reserved_names() {
         ("j.", "get_u64"),
         ("Http.", "parse_method"),
         ("KvStore.", "set"),
+        ("ne", "new"),
         ("By", "Bytes"),
         ("Js", "Json"),
     ] {
@@ -1297,4 +1298,33 @@ fn f(n: u64) -> str { f"{Str.len(\"}\") + n} {1 /* } n */ + n}" }"#;
     assert!(refs
         .iter()
         .all(|r| r.meaning == Some(names::Meaning::Local(refs[0].start))));
+}
+
+#[test]
+fn contextual_keywords_do_not_participate_in_local_renames() {
+    for (before, new) in [
+        ("module m\nstruct P { x: u64 }\nfn @new() -> u64 { 42 }\nfn main() -> u64 { new P { x: @new() }.x }", "fresh"),
+        ("module m\nstruct P { x: u64 }\nfn f(@new: u64) -> u64 { new P { x: @new }.x }", "count"),
+        ("module m\nstruct P { x: u64 }\nfn f(@new: u64) -> str { f\"{new P { x: @new }.x}\" }", "count"),
+        ("module m\nfn f(@as: u64, x: Option<u64>) -> u64 { match x { Option<u64>.Some as s => s.value, None => @as } }", "fallback"),
+    ] {
+        let (after, expected) = rename_marked("contextual", &[], &[("m.ax", before)], new).unwrap();
+        assert_eq!(after, expected);
+    }
+}
+
+#[test]
+fn constructor_prefix_has_no_function_definition_or_references() {
+    let uri = "file:///constructor.ax";
+    let src = "module m\nstruct P { x: u64 }\nfn new() -> u64 { 42 }\nfn main() -> u64 { new P { x: new() }.x }";
+    let mut editor = Editor::default();
+    editor.show(uri, src);
+    let prefix = src.find("new P").unwrap();
+    assert!(build_definition(&editor.0, uri, src, prefix).is_none());
+    assert!(build_references(&editor.0, uri, src, prefix, true).is_empty());
+    let function = src.find("new()").unwrap();
+    assert_eq!(
+        build_references(&editor.0, uri, src, function, true).len(),
+        2
+    );
 }

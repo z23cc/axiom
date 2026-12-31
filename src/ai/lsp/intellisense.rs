@@ -206,6 +206,11 @@ pub(super) fn build_completions(
             }
         }
     }
+    push_item(
+        "new",
+        14,
+        "new Type { fields } or new Type.Variant { fields }",
+    );
     for im in crate::stdlib::public_impls() {
         push_item(&im.target_ty, 22, "standard library");
     }
@@ -433,7 +438,6 @@ pub(super) fn is_reserved_or_builtin(name: &str) -> bool {
             | "Key"
             | "Secret"
             | "Tainted"
-            | "as"
             | "pure"
             | "reduce"
             | "pub"
