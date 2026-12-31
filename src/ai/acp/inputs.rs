@@ -90,7 +90,8 @@ impl<'a> Location<'a> {
                 sources.insert(path, text.clone());
                 sources.load(path)
             }
-            Self::Draft { tx, .. } => Ok(tx.linked_workspace()),
+            Self::Draft { tx, path } if *path == tx.entry_path() => Ok(tx.linked_workspace()),
+            Self::Draft { .. } => Ok(self.program().load(self.source())?.ws),
         }
     }
 

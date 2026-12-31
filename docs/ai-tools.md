@@ -325,9 +325,8 @@ file. These are alternative argument objects for `axiom_check`.
 Use a relative `.ax` file inside the workspace. Disk requests load imports
 using the compiler's disk loader. Keep a session open for repeated edits.
 A session sees its own accepted changes, even before a commit. Check, test,
-proof and JIT operate on the linked draft from the session entry. For tools
-such as `axiom_fmt`, pass `file_path` to select another draft file. Omitting
-it selects the entry. A read does not pin a symbol for conflict detection.
+proof and JIT link imports from the selected file. Pass `file_path` to
+select another draft file. Omitting it selects the entry. A read does not pin a symbol for conflict detection.
 
 `axiom_patch` and `axiom_fix` return proposals. To change the private draft
 use the session's editing operations. Publish with `commit` and explicitly
