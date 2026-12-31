@@ -302,12 +302,35 @@ impl Scope<'_, '_> {
         self.temps.iter().rev().chain(owners).cloned().collect()
     }
 
+    // A call may stay in tail position across cleanup only when none of its
+    // arguments can reach an owner and no destructor can observe the reordering.
+    fn independent_call(&self, value: &Expr, owners: &[Owner]) -> bool {
+        let Expr::Call { callee, args, .. } = value else {
+            return false;
+        };
+        let ip = self.pass.ip;
+        let scalar = |e: &Expr| {
+            self.ty(e).is_some_and(|ty| {
+                let ty = ip.resolve_ty(&ty);
+                ty.is_numeric() || *ty == TypeExpr::Bool
+            })
+        };
+        ip.fn_names.contains(callee)
+            && args
+                .iter()
+                .all(|arg| scalar(&arg.expr) && scalar_expr(&arg.expr, &scalar))
+            && owners.iter().all(|(name, _)| {
+                self.vars
+                    .types
+                    .get(name)
+                    .is_some_and(|ty| !ip.declared_types.has_custom_drop(ty))
+            })
+    }
+
     /// Drops these owners after the value was calculated that leaves the block.
     fn leave(&mut self, value: Option<&mut Expr>, owners: &[Owner], prefix: &str, span: Span) {
-        // Even a call with no arguments can observe a destructor. Keep calls in tail
-        // position only when no cleanup remains, including after a transfer of ownership.
         if let Some(value) = value {
-            if !owners.is_empty() && !is_constant(value) {
+            if !owners.is_empty() && !is_constant(value) && !self.independent_call(value, owners) {
                 let name = self.new_name(prefix);
                 let result = Expr::Var(name.clone(), span);
                 self.out.push(Stmt::Let {
