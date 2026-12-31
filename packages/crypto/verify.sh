@@ -1,11 +1,11 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-export CARGO_TARGET_DIR="$PWD/target"
-cargo build --offline --locked
+export CARGO_TARGET_DIR="$PWD/../../target/adapters/crypto"
+export CARGO_NET_OFFLINE=true
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-"${AXIOM:-axiom}" build example --link-object "$CARGO_TARGET_DIR/debug/libaxiom_crypto.a" -o "$tmp/consumer"
+"${AXIOM:-axiom}" build example -o "$tmp/consumer"
 result=$("$tmp/consumer")
 printf '%s\n' "$result"
 test "$result" = '[Axiom Native] true'

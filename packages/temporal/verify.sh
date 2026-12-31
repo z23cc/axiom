@@ -16,7 +16,7 @@ cmp src/temporal.ax "$tmp/temporal.ax"
 "$ax" check example
 cc -std=c11 -Wall -Wextra -Werror -pedantic "${flags[@]}" -c temporal.c -o "$tmp/temporal.o"
 export LIBRARY_PATH="$(pkg-config --variable=libdir icu-i18n)${LIBRARY_PATH:+:$LIBRARY_PATH}"
-"$ax" build example --link-object "$tmp/temporal.o" --link-lib icui18n -o "$tmp/example"
+"$ax" build example -o "$tmp/example"
 result=$("$tmp/example")
 echo "$result"
 test "$result" = '[Axiom Native] true'

@@ -15,7 +15,7 @@ cmp "$tmp/generated" "$tmp/checked"
 "$ax" check example
 cc -std=c11 -Wall -Wextra -Werror -pedantic -c osio.c -o "$tmp/osio.o"
 cc -std=c11 -Wall -Wextra -Werror -pedantic -I. tests/test.c "$tmp/osio.o" -o "$tmp/test"
-"$ax" build example --link-object "$tmp/osio.o" -o "$tmp/consumer"
+"$ax" build example -o "$tmp/consumer"
 mkdir "$tmp/native" "$tmp/axiom"
 (cd "$tmp/native" && ../test)
 result=$(cd "$tmp/axiom" && ../consumer)

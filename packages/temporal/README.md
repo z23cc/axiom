@@ -38,7 +38,5 @@ and runs the native consumer and runs the C tests. To link another consumer
 with the same ICU installation, use
 
 ```sh
-cc -std=c11 $(pkg-config --cflags icu-i18n) -c temporal.c -o temporal.o
-LIBRARY_PATH="$(pkg-config --variable=libdir icu-i18n)${LIBRARY_PATH:+:$LIBRARY_PATH}" \
-  axiom build example --link-object temporal.o --link-lib icui18n -o temporal-example
+axiom build example -o temporal-example
 ```

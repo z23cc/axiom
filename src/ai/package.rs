@@ -8,11 +8,12 @@ use crate::check::{check_module, Diagnostic};
 use crate::frontend::fn_key::module_digest;
 use crate::frontend::manifest::{Capabilities, Manifest};
 use crate::frontend::namespaces::merge_namespaced_modules_with_aliases;
+use crate::frontend::resolve::{for_audit, Resolution};
 use crate::json;
 use crate::parser::parse_module;
 use crate::sha256::sha256_hex;
 use crate::verify::builtins::builtin_effects;
-use crate::workspace::{canonical, dependency_path, is_ax, load_workspace, walk, LoadedWorkspace};
+use crate::workspace::{canonical, dependency_path, is_ax, walk, LoadedWorkspace, Sources};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -85,7 +86,8 @@ struct Package {
 }
 
 #[derive(Default)]
-struct Audit {
+struct Audit<'a> {
+    resolution: Option<&'a Resolution>,
     /// By the canonical folder, or the file of a dependency that is one file.
     packages: BTreeMap<PathBuf, Package>,
     violations: BTreeSet<PkgViolation>,
@@ -93,6 +95,14 @@ struct Audit {
 
 /// Audits the package in `dir`, which has an `axiom.toml`.
 pub fn verify_package_manifest(dir: &Path) -> Result<PackageAuditReport, String> {
+    let resolution = for_audit(dir, &[])?;
+    verify_resolved(dir, resolution.as_ref())
+}
+
+pub(crate) fn verify_resolved(
+    dir: &Path,
+    resolution: Option<&Resolution>,
+) -> Result<PackageAuditReport, String> {
     let path = dir.join("axiom.toml");
     let text = fs::read_to_string(&path)
         .map_err(|e| format!("failed reading `{}`: {e}", path.display()))?;
@@ -102,11 +112,14 @@ pub fn verify_package_manifest(dir: &Path) -> Result<PackageAuditReport, String>
     let name = name.unwrap_or_else(|| "unnamed".into());
 
     let root = canonical(dir);
-    let mut audit = Audit::default();
+    let mut audit = Audit {
+        resolution,
+        ..Audit::default()
+    };
     audit.add(root.clone(), &name, &Limits::default());
     // A wrong entry of the root stops every other command too.
-    if let Err(e) = load_workspace(dir) {
-        audit.report("LOAD_ERROR", &name, &name, e);
+    if let Err(e) = Sources::disk().load_resolved(dir, resolution) {
+        audit.report("LOAD_ERROR", &name, &name, e.message);
     }
     let mut open: BTreeSet<PathBuf> = audit.packages.keys().cloned().collect();
     while let Some(package) = open.pop_first() {
@@ -136,7 +149,7 @@ fn is_stdlib(path: &Path) -> bool {
     path.starts_with("<stdlib>")
 }
 
-impl Audit {
+impl Audit<'_> {
     fn report(&mut self, code: &str, package: &str, symbol: &str, message: String) {
         self.violations.insert(PkgViolation {
             code: code.into(),
@@ -176,7 +189,7 @@ impl Audit {
         let limits = outer.within(&Limits::of(&manifest.capabilities));
         let mut dependencies = Vec::new();
         for name_of_dependency in manifest.dependencies.keys() {
-            match dependency_path(&root, &manifest, name_of_dependency) {
+            match dependency_path(self.resolution, &root, &manifest, name_of_dependency) {
                 Ok(Some(path)) => {
                     dependencies.push((name_of_dependency.clone(), canonical(&path)));
                 }
@@ -233,11 +246,11 @@ impl Audit {
             if linked.contains(&file) {
                 continue;
             }
-            let ws = match load_workspace(&file) {
+            let ws = match Sources::disk().load_resolved(&file, self.resolution) {
                 Ok(ws) => ws,
                 Err(e) => {
                     linked.insert(file);
-                    self.report("LOAD_ERROR", &name, &name, e);
+                    self.report("LOAD_ERROR", &name, &name, e.message);
                     continue;
                 }
             };
@@ -505,7 +518,7 @@ fn collect_files(
     walk(dir, |entry| {
         let path = entry.path();
         let real = canonical(&path);
-        if own.contains(&real) {
+        if own.contains(&real) || path == dir.join(".axiom/packages") {
             return false;
         }
         let label = path.strip_prefix(dir).unwrap_or(&path);

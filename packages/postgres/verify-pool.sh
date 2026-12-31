@@ -25,8 +25,7 @@ compile() {
 }
 if [ "$pkg" = sqlite ]; then
     compile "$@" tests/pool.c -lsqlite3 -o "$tmp/test"
-    compile -c sqlite.c -o "$tmp/sqlite.o"
-    set -- --link-object "$tmp/sqlite.o" --link-lib sqlite3
+    set --
 else
     if [ "$pkg" = redis ]; then
         export CPATH="$(pkg-config --variable=includedir openssl)${CPATH:+:$CPATH}"
@@ -42,7 +41,7 @@ else
     archiver=ar
     if [ "$(uname -s)" = Darwin ]; then archiver=$(xcrun --find ar); fi
     "$archiver" rcs "$tmp/adapter.a" "$tmp"/*.o
-    set -- --link-object "$tmp/adapter.a"
+    set -- --no-native --link-object "$tmp/adapter.a"
     if [ "$pkg" = redis ]; then set -- "$@" --link-lib ssl --link-lib crypto; fi
 fi
 "$tmp/test"

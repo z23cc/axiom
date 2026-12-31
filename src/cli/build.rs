@@ -13,6 +13,7 @@ use crate::codegen_llvm::compile_with_inputs;
 use crate::codegen_wasm::{emit_wasi_module, emit_wasm_module, emit_wasm_module_with_str_abi};
 use crate::codegen_x86_64::jit_run_native_input;
 use crate::durable_sqlite::SqliteStore;
+use crate::frontend::resolve::{resolve, Resolution};
 use crate::runtime::{Interpreter, Outcome, Value};
 use crate::server;
 use crate::sim::simulate_with_replay;
@@ -35,7 +36,15 @@ struct BuildInput {
 }
 
 fn build_input(path: &Path, json: bool) -> BuildInput {
-    let ws = Sources::disk().load(path).unwrap_or_else(|e| {
+    input(Sources::disk().load(path), path, json)
+}
+
+fn input(
+    loaded: Result<crate::workspace::LoadedWorkspace, crate::workspace::LoadError>,
+    path: &Path,
+    json: bool,
+) -> BuildInput {
+    let ws = loaded.unwrap_or_else(|e| {
         if json {
             let entry = canonical(path);
             let root = if path.is_dir() {
@@ -147,6 +156,40 @@ fn fast_build<T>(
 }
 
 pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag: bool) -> bool {
+    if cmd != "build" {
+        return dispatch_one(cmd, path, args, json_flag, None);
+    }
+    let resolution = resolve(path, args).unwrap_or_else(|e| {
+        eprintln!("axiom build: {e}");
+        process::exit(1);
+    });
+    let multiple = resolution.members.len() > 1;
+    if multiple && args.iter().any(|s| matches!(s.as_str(), "-o" | "--run")) {
+        eprintln!("axiom build: select one workspace member for -o or --run");
+        process::exit(2);
+    }
+    for member in &resolution.members {
+        let mut options = args.to_owned();
+        if multiple {
+            let output = if matches!(flag_val(args, "--target").as_deref(), Some("wasm" | "wasi")) {
+                "app.wasm"
+            } else {
+                "app"
+            };
+            options.extend(["-o".into(), member.join(output).display().to_string()]);
+        }
+        dispatch_one(cmd, member, &options, json_flag, Some(&resolution));
+    }
+    true
+}
+
+fn dispatch_one(
+    cmd: &str,
+    path: &Path,
+    args: &[String],
+    json_flag: bool,
+    resolution: Option<&Resolution>,
+) -> bool {
     match cmd {
         "check" => {
             use crate::synth::strength;
@@ -286,7 +329,9 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             }
             let timings = std::env::var_os("AXIOM_BUILD_TIMINGS").as_deref()
                 == Some(std::ffi::OsStr::new("1"));
-            let ws = timed(timings, "workspace", || build_input(path, false));
+            let ws = timed(timings, "workspace", || {
+                input(Sources::disk().load_resolved(path, resolution), path, false)
+            });
             let no_cache = args.iter().any(|a| a == "--no-cache");
             let checks = timed(timings, "verify", || {
                 if no_cache {
@@ -344,7 +389,18 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 }
                 inputs.push(format!("-l{lib}").into());
             }
-            if !inputs.is_empty()
+            let adapters = if target == "native" && !args.iter().any(|a| a == "--emit-ssa") {
+                let graph = resolution
+                    .expect("build resolved the workspace")
+                    .for_member(path);
+                super::native::Plan::load(graph, args).unwrap_or_else(|e| {
+                    eprintln!("axiom build: {e}");
+                    process::exit(2);
+                })
+            } else {
+                super::native::Plan::default()
+            };
+            if (!inputs.is_empty() || !adapters.is_empty())
                 && (target != "native" || cert_flag || args.iter().any(|a| a == "--emit-ssa"))
             {
                 eprintln!(
@@ -571,14 +627,20 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             let embed_debug = args.iter().any(|a| a == "--debug");
             let run_after = args.iter().any(|a| a == "--run");
 
-            match compile_with_inputs(
+            let objects = adapters.compile(&mut inputs).unwrap_or_else(|e| {
+                eprintln!("axiom build: {e}");
+                process::exit(1);
+            });
+            let result = compile_with_inputs(
                 &ws.merged,
                 &proven,
                 &out_bin,
                 emit_ll,
                 embed_debug.then_some(path),
                 &inputs,
-            ) {
+            );
+            drop(objects);
+            match result {
                 Ok(res) => {
                     println!(
                         "✓ Built native ARM64 binary `{}` in {} ms{}",

@@ -6,4 +6,5 @@ pub mod lexer;
 pub mod manifest;
 pub mod namespaces;
 pub mod parser;
+pub mod resolve;
 pub mod workspace;

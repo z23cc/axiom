@@ -24,7 +24,11 @@ jobs:
         with:
           node-version: "22"
       - name: Install native dependencies (z3, clang, libsqlite3)
-        run: sudo apt-get update && sudo apt-get install -y z3 clang libsqlite3-dev
+        run: sudo apt-get update && sudo apt-get install -y z3 clang libsqlite3-dev libicu-dev pkg-config
+      - name: Build and run native C adapters
+        run: |
+          cargo build --locked --bin axiom
+          AXIOM="$PWD/target/debug/axiom" bash packages/example/verify.sh
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy
@@ -44,8 +48,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Install Z3
-        run: brew install z3
+      - name: Install Z3 and native adapter dependencies
+        run: brew install z3 pkgconf icu4c curl libpq hiredis sqlite
+      - name: Build and run all native C and Rust adapters
+        run: |
+          cargo build --locked --bin axiom
+          target/debug/axiom pkg native packages/example
+          target/debug/axiom build packages/all_native -o target/all-native
+          test "$(target/all-native)" = '[Axiom Native] true'
       - name: Run full test suite (with Apple Silicon Metal GPU runtime)
         run: cargo test --no-fail-fast -- --nocapture
       - name: Replay language diagnostics, proof pairs and execution results

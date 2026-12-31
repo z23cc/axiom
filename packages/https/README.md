@@ -4,8 +4,9 @@ Use the LLVM native backend and allow `Ffi` in the caller's manifest. This
 capability grants native code access, including networking. The adapter uses
 libcurl for TLS, HTTP/2 and WebSocket framing.
 
-Copy `src/https.ax` next to the importing module. Save this example as
-`src/example.ax` and adjust the endpoint for your server.
+Add `https = { path = "../packages/https" }` under `[dependencies]`, adjusting
+the path to your checkout. Save this example as the project entry point
+and adjust the endpoint for your server.
 
 ```ax
 module example
@@ -142,18 +143,10 @@ On macOS select a full build such as
 Homebrew curl when the system TLS backend lacks TLS 1.3 support.
 
 ```sh
-# On Apple Silicon with Homebrew curl
-export PKG_CONFIG_PATH="/opt/homebrew/opt/curl/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
-
-# From packages/https
-export LIBRARY_PATH="$(pkg-config --variable=libdir libcurl)${LIBRARY_PATH:+:$LIBRARY_PATH}"
-cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libcurl) -c https.c -o https.o
-cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libcurl) -c request.c -o request.o
-axiom build src/example.ax --link-object https.o --link-object request.o --link-lib curl -o example
+axiom build /path/to/project -o example
 ```
 
-Use only trusted objects and libraries. The Axiom module alone does not
-link the adapter. The offline checks require Python 3.9+, the openssl CLI
+The offline checks require Python 3.9+, the openssl CLI
 and Node.js. They use loopback servers and temporary certificates.
 
 ```sh

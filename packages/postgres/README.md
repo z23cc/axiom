@@ -43,9 +43,8 @@ run `axiom bindgen postgres.h -o src/postgres.ax` in this directory.
 
 Install the libpq development headers and library visible to pkg-config.
 With `axiom` on PATH, run `packages/postgres/example/build.sh` from the
-repository root. It builds the trusted adapter with the local libpq headers
-and uses `axiom build example --link-object postgres.o --link-lib pq` to
-link `target/pg-example` without executing it. Running this binary opens
+repository root. It runs `axiom build example -o ../../target/pg-example` from
+the package directory without executing the binary. Running this binary opens
 a real connection using libpq defaults (empty conninfo), executes
 `SELECT $1::text`, and prints whether the result contained one row.
 
@@ -65,10 +64,9 @@ target/pg-typed
 
 ## Pooled queries
 
-See [the pooled consumer](pooled_example/src/main.ax). Compile both
-`postgres.c` and `pg_scalar.c` with libpq headers and link libpq for the
-full package. The original single-call example only needs postgres.c.
-verify.sh also runs the pool tests and pooled consumer with fake libpq.
+See [the pooled consumer](pooled_example/src/main.ax). Axiom compiles both
+`postgres.c` and `pg_scalar.c` and links libpq.
+`verify.sh` also runs the pool tests and pooled consumer with fake libpq.
 
 Use `axpg_open(conninfo, size)` and pass the returned pool ID to
 `axpg_rows(pool, sql, value)` or `axpg_scalar(pool, sql, value)`.

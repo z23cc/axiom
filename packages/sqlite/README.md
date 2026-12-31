@@ -7,8 +7,8 @@ See the [native Axiom example](typed_example/src/main.ax).
 ## Single-call queries
 
 See [the consumer](example/src/main.ax) and its path dependency manifest.
-Compile sqlite.c with SQLite development headers and link sqlite3.
-Run `AXIOM=/absolute/path/to/axiom bash packages/sqlite/verify.sh` from
+Install SQLite development headers and run `axiom build example` from this
+directory. Run `AXIOM=/absolute/path/to/axiom bash packages/sqlite/verify.sh` from
 the repository root for binding, package, C and native consumer checks
 against real SQLite. The adapter shares the pool, statement and result headers with postgres.
 
