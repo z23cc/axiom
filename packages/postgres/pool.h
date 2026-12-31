@@ -14,14 +14,15 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static Slot slots[MAX_CONNECTIONS];
 static int generation, capacity, next_slot, broken;
 
-static void *connect_one(const char *endpoint, int option);
+// The driver owns endpoint. It is borrowed only while opening the pool.
+static void *connect_one(const void *endpoint, int option);
 static void disconnect_one(void *conn);
 
 static void drain(void) {
     while (capacity) disconnect_one(slots[--capacity].conn);
 }
 
-static int pool_open(const char *endpoint, int option, int size) {
+static int pool_open(const void *endpoint, int option, int size) {
     if (!endpoint || size < 1 || size > MAX_CONNECTIONS) return -1;
     pthread_mutex_lock(&lock);
     int result = -3;
