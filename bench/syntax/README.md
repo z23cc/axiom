@@ -141,3 +141,16 @@ fixture input and the solver model must be in range and independently
 trigger a postcondition violation. They may be different inputs.
 `closure_contracts` and `range_control` also check shadowing, reachable
 division faults, nested breaks, sequential guards and path exhaustion.
+
+### Long conditional updates
+
+A leading continue guard followed by one pure u64 variable update can
+rejoin the two branches with a conditional value. The arithmetic checks
+still run under the condition that reaches the update. Other bodies keep
+the existing path budget.
+
+Run `cargo test --locked --test conditional_contracts long_continues`.
+The 96 pairs cover six comparisons, eight lengths (9 through 16) and two
+accumulation rules. Each valid contract is also interpreted on all 256
+input pairs. Each invalid contract must fail with both a supplied witness
+and the solver's own model. The 16-iteration limit still applies.

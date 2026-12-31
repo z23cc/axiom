@@ -13,9 +13,9 @@ struct Pair {
     witness: [u64; 2],
 }
 
-fn check_pairs(data: &str) {
+fn check_pairs(data: &str, count: usize) {
     let rows: Vec<Pair> = serde_json::from_str(data).unwrap();
-    assert_eq!(rows.len(), 32);
+    assert_eq!(rows.len(), count);
     for row in rows {
         for (claim, valid) in [(&row.claim, true), (&row.wrong, false)] {
             let src = format!(
@@ -70,9 +70,14 @@ fn check_pairs(data: &str) {
 
 #[test]
 fn captured_words() {
-    check_pairs(include_str!("../bench/syntax/captures.json"));
+    check_pairs(include_str!("../bench/syntax/captures.json"), 32);
 }
 #[test]
 fn symbolic_range_guards() {
-    check_pairs(include_str!("../bench/syntax/guards.json"));
+    check_pairs(include_str!("../bench/syntax/guards.json"), 32);
+}
+
+#[test]
+fn long_continues() {
+    check_pairs(include_str!("../bench/syntax/long_continues.json"), 96);
 }

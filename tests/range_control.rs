@@ -81,8 +81,26 @@ fn symbolic_exits_keep_the_suffix_and_the_path_budget() {
     assert_eq!(
         verify(
             "for i in 0..6 { if i == x { continue; } s += 1; }",
+            "r == (if x < 6 { 5 } else { 6 })"
+        ),
+        VerifyStatus::Proven
+    );
+    assert_eq!(
+        verify(
+            "for i in 0..6 { if i == x { continue; } s += 1; s += i; }",
             "r == r"
         ),
         VerifyStatus::FallbackSim
     );
+}
+
+#[test]
+fn joined_writes_only_check_arithmetic_on_the_taken_path() {
+    for (guard, expected) in [
+        ("==", VerifyStatus::Proven),
+        ("!=", VerifyStatus::ProofFailed),
+    ] {
+        let body = format!("for i in 0..9 {{ if x {guard} 0 {{ continue; }} s += 1 / x; }}");
+        assert_eq!(verify(&body, "r <= 9"), expected);
+    }
 }

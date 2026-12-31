@@ -98,6 +98,43 @@ fn range_step<'a>(mut stmts: &'a [Stmt], var: &str, k: i128) -> RangeStep<'a> {
 }
 
 impl<'a> SmtBuilder<'a> {
+    // Join a single scalar write at the end of the iteration. Evaluate it
+    // only on the fallthrough path so skipped arithmetic cannot raise faults.
+    fn join_continue(
+        &mut self,
+        test: &str,
+        remaining: &[Stmt],
+        state: &mut SymState,
+        initial: &SymState,
+    ) -> Option<bool> {
+        let [Stmt::Assign {
+            target: target @ LValue::Var(name, _),
+            op,
+            value,
+            ..
+        }] = remaining
+        else {
+            return Some(false);
+        };
+        let Some(SymVal::Int(old, TypeExpr::U64)) = state.vars.get(name) else {
+            return Some(false);
+        };
+        if !scalar_body(value, "", state) {
+            return Some(false);
+        }
+        let mut update = state.clone();
+        update.assume(format!("(not {test})"));
+        self.assign(target, *op, value, &mut update, initial)?;
+        let SymVal::Int(new, TypeExpr::U64) = update.vars.get(name)? else {
+            return None;
+        };
+        let joined = self
+            .symbols
+            .short("Int", format!("(ite {test} {old} {new})"));
+        self.set_var(name, SymVal::Int(joined, TypeExpr::U64), state)?;
+        Some(true)
+    }
+
     fn immediate_word<'b>(
         &self,
         stmt: &'b Stmt,
@@ -498,6 +535,13 @@ impl<'a> SmtBuilder<'a> {
                                         break;
                                     };
                                     let test = self.eval_scalar(cond, &mut st, initial)?;
+                                    if !stop
+                                        && body.tail.is_none()
+                                        && self.join_continue(&test, more, &mut st, initial)?
+                                    {
+                                        pending = &[];
+                                        break;
+                                    }
                                     let (mut taken, fallthrough) = st.split(&test);
                                     taken.leave_scope(depth);
                                     if stop {
