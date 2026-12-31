@@ -19,6 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 MAIN = re.compile(r"^\s*(?:pub\s+)?fn\s+main\s*\(", re.MULTILINE)
 EMITTED = {
+    "examples/proof_views.ax",
     "examples/typestate/transaction.ax",
     "examples/typestate/ticket.ax",
     "examples/quantifiers/queries.ax",
@@ -36,7 +37,6 @@ CHECKED = EMITTED | {
     "examples/ledger/edge.ax",
     "examples/ledger/native.ax",
     "examples/ledger/replay.ax",
-    "examples/proof_views.ax",
     "examples/reactor/echo.ax",
     "examples/resp_kv/server.ax",
     "examples/systems/zero_trust_ffi.ax",

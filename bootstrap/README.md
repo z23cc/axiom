@@ -49,6 +49,23 @@ result binding, scalar `if` expressions in functions and contracts and exhaustiv
 boolean `match` at the end of a function. The rebuild runs
 `examples/pure_core.ax` and checks that it returns 42.
 
+Imports search the importing file’s directory for `name.ax` and
+`name/mod.ax`. A local `axiom.toml` also enables the `src` directory and
+single-line relative path dependencies. Built-in modules use the checkout’s
+`src/stdlib` as a fallback. Run from the repository root. The loader compares
+paths literally and cannot distinguish empty files from missing files.
+
+The LLVM subset accepts pure, contract-free `fn(u64) -> u64` callbacks.
+A `Secret<label, u64>` parameter may only be read through an explicit
+`audit declassify`. LLVM comments mark those reads. Passing secret arguments
+to another function is unsupported.
+
+The verifier recognizes a fresh local vector filled by pushing consecutive
+indices starting at zero. It checks the loop and the final read against
+the postcondition. In `examples/proof_views.ax`, three functions are proved.
+Two call preconditions in `main` are checked at runtime, so strict verification
+still rejects the program. The executable must return 16.
+
 For annotated loops the verifier checks the invariant on entry, after a
 loop iteration and at exit against the remaining proof obligations.
 This establishes partial correctness. It does not prove termination.
