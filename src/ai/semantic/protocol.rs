@@ -194,6 +194,10 @@ enum Request<'a> {
     Symbols {
         session: &'a str,
     },
+    Dependents {
+        session: &'a str,
+        name: &'a str,
+    },
     Impact {
         session: &'a str,
     },
@@ -539,6 +543,12 @@ impl Sessions {
                 return Ok(
                     json!({"ok":true, "base_revision":tx.base_revision(), "symbols":tx.symbols()}),
                 );
+            }
+            (_, Dependents { session, name }) => {
+                let tx = self.active.get(session).ok_or_else(unknown_session)?;
+                let mut reply = tx.dependents(name).map_err(|e| error("rejected", e))?;
+                reply["ok"] = json!(true);
+                return Ok(reply);
             }
             (_, Impact { session }) => {
                 let tx = self.active.get(session).ok_or_else(unknown_session)?;

@@ -11,6 +11,24 @@ struct Proof {
 }
 
 impl Transaction {
+    /// Find callers in the current draft without pinning the function or its callers.
+    pub fn dependents(&self, name: &str) -> Result<Value, String> {
+        let (key, path) = self.require_function(name)?;
+        let base = &self.base.snapshot;
+        let loaded = Program::load_virtual(base.entry(), self.files())?;
+        let (direct, callers) = self.callers(&loaded, |symbol| symbol == key);
+        Ok(json!({
+            "name": key,
+            "path": path,
+            "symbol_id": base.symbol_id(key),
+            "version": base.version(key),
+            "base_revision": self.base_revision(),
+            "conservative": true,
+            "direct_callers": direct,
+            "transitive_callers": callers,
+        }))
+    }
+
     /// Conservative reverse references from the draft's write set, relative to
     /// its base. This does not observe functions or replay against a newer head.
     pub fn impact(&self) -> Result<Value, String> {
@@ -34,7 +52,7 @@ impl Transaction {
         }
         let draft = self.draft.as_ref().ok_or("missing draft")?;
         let loaded = Program::load_virtual(base.entry(), &draft.files)?;
-        let (direct, callers) = self.callers(&loaded);
+        let (direct, callers) = self.callers(&loaded, |name| self.writes.contains(name));
         let original = Program::load_virtual(base.entry(), base.files())?;
         let before = self.proofs(&original, &self.base.cache);
         let after = self.proofs(&loaded, &draft.cache);
@@ -52,7 +70,11 @@ impl Transaction {
         Ok(reply)
     }
 
-    fn callers(&self, loaded: &Loaded) -> (BTreeSet<&str>, BTreeSet<&str>) {
+    fn callers(
+        &self,
+        loaded: &Loaded,
+        is_root: impl Fn(&str) -> bool,
+    ) -> (BTreeSet<&str>, BTreeSet<&str>) {
         let symbols = self.item_symbols(loaded);
         let mut reverse = vec![Vec::new(); symbols.len()];
         let mut seen = vec![false; symbols.len()];
@@ -61,14 +83,13 @@ impl Transaction {
             for target in key.mentions {
                 reverse[target].push(i);
             }
-            if symbols[i].is_some_and(|name| self.writes.contains(name)) {
+            if symbols[i].is_some_and(&is_root) {
                 seen[i] = true;
                 stack.push(i);
             }
         }
 
-        // Mark all roots first. A cycle or another edited caller must not
-        // reintroduce a write as its own dependent.
+        // Mark all roots first so cycles cannot reintroduce a root as a dependent.
         let direct = stack
             .iter()
             .flat_map(|&root| &reverse[root])
@@ -114,5 +135,79 @@ impl Transaction {
                 ))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Workspace;
+    use crate::patch::PatchOp;
+    use serde_json::json;
+
+    #[test]
+    fn clean_draft_reports_sorted_callers_across_aliases_without_observing() {
+        let files = [
+            (
+                "main.ax".into(),
+                "module app
+                import prices as p;
+                fn subtotal() -> u64 { p::fee() }
+                fn total() -> u64 { subtotal() }
+                fn quote() -> u64 { p::fee() + p::fee() }"
+                    .into(),
+            ),
+            (
+                "prices.ax".into(),
+                "module rates\npub fn fee() -> u64 { 1 }".into(),
+            ),
+        ];
+        let ws = Workspace::from_files("main.ax".into(), files.into()).unwrap();
+        let tx = ws.begin();
+        assert!(tx.dependents("p::fee").is_err());
+        assert_eq!(
+            tx.dependents("rates::fee").unwrap(),
+            json!({
+                "name": "rates::fee",
+                "path": "prices.ax",
+                "symbol_id": ws.snapshot().symbol_id("rates::fee").unwrap(),
+                "version": 0,
+                "base_revision": 0,
+                "conservative": true,
+                "direct_callers": ["quote", "subtotal"],
+                "transitive_callers": ["quote", "subtotal", "total"],
+            })
+        );
+        assert_eq!(tx.dependents("app::subtotal").unwrap()["name"], "subtotal");
+        assert!(tx.reads.is_empty());
+    }
+
+    #[test]
+    fn draft_callers_include_edited_functions_but_exclude_the_root_in_a_cycle() {
+        let ws = Workspace::new(
+            "module demo
+            fn leaf() -> u64 { mid() }
+            fn mid() -> u64 { 1 }
+            fn top() -> u64 { mid() }"
+                .into(),
+        )
+        .unwrap();
+        let mut tx = ws.begin();
+        assert_eq!(
+            tx.dependents("leaf").unwrap()["transitive_callers"],
+            json!([])
+        );
+        tx.patch(PatchOp::ReplaceBody {
+            fn_name: "mid".into(),
+            body_src: "{ leaf() }".into(),
+        })
+        .unwrap();
+        let query = tx.dependents("leaf").unwrap();
+        assert_eq!(query["direct_callers"], json!(["mid"]));
+        assert_eq!(query["transitive_callers"], json!(["mid", "top"]));
+        assert_eq!(
+            tx.impact().unwrap()["transitive_callers"],
+            json!(["leaf", "top"])
+        );
+        assert!(tx.reads.is_empty());
     }
 }

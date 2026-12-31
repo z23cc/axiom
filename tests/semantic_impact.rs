@@ -185,3 +185,47 @@ fn declaration_edits_only_report_function_proofs() {
         json!({"two":{"before":"UNCHECKED","after":null,"inputs_changed":true}})
     );
 }
+
+#[test]
+fn dependents_can_plan_before_editing_and_follows_draft_changes() {
+    let mut client = Sessions::default();
+    let files = json!({
+        "main.ax": "module app\nimport prices as p;\nfn subtotal() -> u64 { p::fee() }\nfn total() -> u64 { subtotal() }",
+        "prices.ax": "module rates\npub fn fee() -> u64 { 1 }",
+    });
+    ok(
+        &mut client,
+        json!({"op":"open","entry":"main.ax","files":files}),
+    );
+    let query = json!({"op":"dependents","session":"plan","name":"rates::fee"});
+    assert_eq!(client.handle(&query)["error"]["code"], "unknown_session");
+    ok(&mut client, json!({"op":"begin","session":"plan"}));
+    let result = ok(&mut client, query.clone());
+    assert_eq!(result["name"], "rates::fee");
+    assert_eq!(result["path"], "prices.ax");
+    assert_eq!(result["version"], 0);
+    assert_eq!(result["base_revision"], 0);
+    assert_eq!(result["conservative"], true);
+    assert_eq!(result["symbol_id"].as_str().unwrap().len(), 64);
+    assert_eq!(result["direct_callers"], json!(["subtotal"]));
+    assert_eq!(result["transitive_callers"], json!(["subtotal", "total"]));
+    assert_eq!(
+        client.handle(&json!({"op":"preview","session":"plan"}))["error"]["code"],
+        "empty"
+    );
+    ok(
+        &mut client,
+        json!({"op":"patch","session":"plan","kind":"replace_body","fn_name":"subtotal","code":"{ 7 }"}),
+    );
+    assert_eq!(ok(&mut client, query)["transitive_callers"], json!([]));
+    ok(&mut client, json!({"op":"begin","session":"other"}));
+    ok(
+        &mut client,
+        json!({"op":"patch","session":"other","kind":"replace_body","fn_name":"rates::fee","code":"{ 2 }"}),
+    );
+    ok(&mut client, json!({"op":"commit","session":"other"}));
+    assert_eq!(
+        ok(&mut client, json!({"op":"commit","session":"plan"}))["revision"],
+        2
+    );
+}

@@ -241,6 +241,7 @@ session ends.
 | `add_fn` | `session`, `code` containing one new function | `cache_hits` for the checked entry addition |
 | `add_test` | `session`, `code` containing one named test | `cache_hits` for this draft check |
 | `symbols` | `session` | Sorted canonical function names in `symbols` and `base_revision` |
+| `dependents` | `session`, `name` | Direct and transitive callers of one function in the draft |
 | `impact` | `session` | `base_revision`, `writes`, `direct_callers`, `transitive_callers`, `proofs` and `conservative` |
 | `symbol` | `session`, `name` | Draft declaration `code`, canonical `name`, source `path`, `symbol_id`, base `version` and `base_revision` |
 | `observe_transitive` | `session`, `name` | Sorted canonical function names in `observed` |
@@ -327,6 +328,21 @@ module name can add an observation and cause an extra conflict. For
 example, a module named `main` can cause `main()` and its helpers to be
 observed even from an unrelated function. It cannot infer
 assumptions outside the program or track external data.
+
+## Find callers before changing an interface
+
+Start a draft and send `{"op":"dependents","session":"a","name":"rates::fee"}`.
+Use the declared module name even when callers import it under an alias.
+The reply includes the canonical name, path, base revision, function version
+and identity. `direct_callers` lists immediate references and
+`transitive_callers` includes both direct and indirect references. Both
+lists exclude the requested function and contain editable functions only.
+
+This conservative query follows compiler references through intermediate
+items. A matching string or contract can add a caller. It covers the current
+entry and its reachable modules. Consumers in other workspaces are outside
+that graph. Query again after editing. The query does not pin reads, change
+the draft or require a pending edit.
 
 ## Inspect a private draft's impact
 
