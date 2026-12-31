@@ -181,14 +181,14 @@ pub(super) fn enc_ldp_post16(rt1: u32, rt2: u32, rn: u32) -> u32 {
     0xa8c1_0000 | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31)
 }
 
-// Frame-pointer [X29, #slot*8] spill loads/stores (GPR & FPR)
+// Stack-pointer [SP, #slot*8] spill loads/stores (GPR & FPR)
 #[inline]
-pub(super) fn enc_ldr_x_fp(rd: u32, slot: usize) -> u32 {
-    0xf940_03a0 | (((slot as u32) & 0xfff) << 10) | (rd & 31)
+pub(super) fn enc_ldr_x_sp(rd: u32, slot: usize) -> u32 {
+    0xf940_03e0 | (((slot as u32) & 0xfff) << 10) | (rd & 31)
 }
 #[inline]
-pub(super) fn enc_str_x_fp(rs: u32, slot: usize) -> u32 {
-    0xf900_03a0 | (((slot as u32) & 0xfff) << 10) | (rs & 31)
+pub(super) fn enc_str_x_sp(rs: u32, slot: usize) -> u32 {
+    0xf900_03e0 | (((slot as u32) & 0xfff) << 10) | (rs & 31)
 }
 #[inline]
 pub(super) fn enc_ldr_x_uoff(rd: u32, rn: u32, word_off: u32) -> u32 {
@@ -211,12 +211,12 @@ pub(super) fn enc_blr(rn: u32) -> u32 {
     0xd63f_0000 | ((rn & 31) << 5)
 }
 #[inline]
-pub(super) fn enc_ldr_d_fp(dd: u32, slot: usize) -> u32 {
-    0xfd40_03a0 | (((slot as u32) & 0xfff) << 10) | (dd & 31)
+pub(super) fn enc_ldr_d_sp(dd: u32, slot: usize) -> u32 {
+    0xfd40_03e0 | (((slot as u32) & 0xfff) << 10) | (dd & 31)
 }
 #[inline]
-pub(super) fn enc_str_d_fp(ds: u32, slot: usize) -> u32 {
-    0xfd00_03a0 | (((slot as u32) & 0xfff) << 10) | (ds & 31)
+pub(super) fn enc_str_d_sp(ds: u32, slot: usize) -> u32 {
+    0xfd00_03e0 | (((slot as u32) & 0xfff) << 10) | (ds & 31)
 }
 
 // IEEE-754 double-precision FP instructions

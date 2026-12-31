@@ -3,8 +3,8 @@
 //! Compiles verified Middle-End SSA IR (`SsaFn`) DIRECTLY to AArch64 machine words —
 //! completely eliminating AST expression stack traffic (`STR/LDR [SP]`):
 //!   - **Poletto–Sarkar Linear-Scan Register Allocation + Stack Spilling**:
-//!     - 16 GPRs (`X9..X14` leaf + `X19..X28` callee-saved) + 16 IEEE-754 FPRs (`D16..D23` leaf +
-//!       `D8..D15` callee-saved) with automatic eviction of longest-lived intervals to `[X29, #off]`
+//!     - 16 GPRs (`X9..X14` caller-saved + `X19..X28` callee-saved) + 16 IEEE-754 FPRs (`D16..D23` caller-saved +
+//!       `D8..D15` callee-saved) with automatic eviction of longest-lived intervals to `[SP, #off]`
 //!       spill slots — supporting arbitrary 30+/50+/100+ live-variable functions with ZERO AST fallback!
 //!   - **Native IEEE-754 `f64` Hardware FP Codegen**:
 //!     - Direct `FADD`/`FSUB`/`FMUL`/`FDIV`/`FNEG`/`FCMP`/`FMOV` in `D8..D23`, including `f64`
@@ -316,10 +316,10 @@ fn emit_ssa_fn_arm64_inner(
         }
     }
 
-    // Save frame pointer (whenever calls OR spills exist!) + callee-saved GPR & FPR pairs!
+    // Only calls overwrite LR. Spill accesses use SP directly.
     let save_gpr_pairs: Vec<(u32, u32)> = {
         let mut pairs = Vec::new();
-        if has_calls || spill_frame > 0 {
+        if has_calls {
             pairs.push((29, 30));
         }
         for p in [(19, 20), (21, 22), (23, 24), (25, 26), (27, 28)] {
@@ -342,7 +342,6 @@ fn emit_ssa_fn_arm64_inner(
     }
     if spill_frame > 0 {
         words.push(enc_sub_imm(31, 31, spill_frame as u32)); // SUB SP, SP, #spill_frame
-        words.push(enc_add_imm(29, 31, 0)); // MOV X29, SP (stable frame base for spills!)
     }
 
     for (&value, &reg) in &division_constants {
@@ -375,7 +374,7 @@ fn emit_ssa_fn_arm64_inner(
                         let _ = pty;
                     }
                     PhysLoc::Spill(slot) => {
-                        words.push(enc_str_x_fp(arg_x, slot));
+                        words.push(enc_str_x_sp(arg_x, slot));
                     }
                 }
             }
@@ -395,7 +394,7 @@ fn emit_ssa_fn_arm64_inner(
         match *loc_of.get(&vid)? {
             PhysLoc::Gpr(r) => Some(r),
             PhysLoc::Spill(slot) => {
-                words.push(enc_ldr_x_fp(scratch, slot));
+                words.push(enc_ldr_x_sp(scratch, slot));
                 Some(scratch)
             }
             PhysLoc::Fpr(d) => {
@@ -416,7 +415,7 @@ fn emit_ssa_fn_arm64_inner(
             match *loc_of.get(&vid)? {
                 PhysLoc::Fpr(d) => Some(d),
                 PhysLoc::Spill(slot) => {
-                    words.push(enc_ldr_d_fp(dscratch, slot));
+                    words.push(enc_ldr_d_sp(dscratch, slot));
                     Some(dscratch)
                 }
                 PhysLoc::Gpr(r) => {
@@ -433,7 +432,7 @@ fn emit_ssa_fn_arm64_inner(
                 words.push(enc_mov_reg(rd, src_r));
             }
         }
-        PhysLoc::Spill(slot) => words.push(enc_str_x_fp(src_r, slot)),
+        PhysLoc::Spill(slot) => words.push(enc_str_x_sp(src_r, slot)),
         PhysLoc::Fpr(dd) => words.push(enc_fmov_d_from_x(dd, src_r)),
     };
 
@@ -444,7 +443,7 @@ fn emit_ssa_fn_arm64_inner(
                 words.push(enc_fmov_d(dd, src_d));
             }
         }
-        PhysLoc::Spill(slot) => words.push(enc_str_d_fp(src_d, slot)),
+        PhysLoc::Spill(slot) => words.push(enc_str_d_sp(src_d, slot)),
         PhysLoc::Gpr(rd) => words.push(enc_fmov_x_from_d(rd, src_d)),
     };
 
@@ -479,22 +478,22 @@ fn emit_ssa_fn_arm64_inner(
             if is_fp {
                 match (dst, src) {
                     (PhysLoc::Fpr(dd), PhysLoc::Fpr(ds)) => words.push(enc_fmov_d(dd, ds)),
-                    (PhysLoc::Fpr(dd), PhysLoc::Spill(sl)) => words.push(enc_ldr_d_fp(dd, sl)),
-                    (PhysLoc::Spill(sl), PhysLoc::Fpr(ds)) => words.push(enc_str_d_fp(ds, sl)),
+                    (PhysLoc::Fpr(dd), PhysLoc::Spill(sl)) => words.push(enc_ldr_d_sp(dd, sl)),
+                    (PhysLoc::Spill(sl), PhysLoc::Fpr(ds)) => words.push(enc_str_d_sp(ds, sl)),
                     (PhysLoc::Spill(dl), PhysLoc::Spill(sl)) => {
-                        words.push(enc_ldr_d_fp(5, sl));
-                        words.push(enc_str_d_fp(5, dl));
+                        words.push(enc_ldr_d_sp(5, sl));
+                        words.push(enc_str_d_sp(5, dl));
                     }
                     _ => {}
                 }
             } else {
                 match (dst, src) {
                     (PhysLoc::Gpr(rd), PhysLoc::Gpr(rs)) => words.push(enc_mov_reg(rd, rs)),
-                    (PhysLoc::Gpr(rd), PhysLoc::Spill(sl)) => words.push(enc_ldr_x_fp(rd, sl)),
-                    (PhysLoc::Spill(sl), PhysLoc::Gpr(rs)) => words.push(enc_str_x_fp(rs, sl)),
+                    (PhysLoc::Gpr(rd), PhysLoc::Spill(sl)) => words.push(enc_ldr_x_sp(rd, sl)),
+                    (PhysLoc::Spill(sl), PhysLoc::Gpr(rs)) => words.push(enc_str_x_sp(rs, sl)),
                     (PhysLoc::Spill(dl), PhysLoc::Spill(sl)) => {
-                        words.push(enc_ldr_x_fp(15, sl));
-                        words.push(enc_str_x_fp(15, dl));
+                        words.push(enc_ldr_x_sp(15, sl));
+                        words.push(enc_str_x_sp(15, dl));
                     }
                     _ => {}
                 }
@@ -529,7 +528,7 @@ fn emit_ssa_fn_arm64_inner(
                 PhysLoc::Gpr(rd) => emit_imm64_reg(words, rd, c),
                 PhysLoc::Spill(sl) => {
                     emit_imm64_reg(words, 15, c);
-                    words.push(enc_str_x_fp(15, sl));
+                    words.push(enc_str_x_sp(15, sl));
                 }
                 PhysLoc::Fpr(dd) => {
                     emit_imm64_reg(words, 15, c);
@@ -541,7 +540,7 @@ fn emit_ssa_fn_arm64_inner(
             emit_imm64_reg(words, 15, bits);
             match dst {
                 PhysLoc::Fpr(dd) => words.push(enc_fmov_d_from_x(dd, 15)),
-                PhysLoc::Spill(sl) => words.push(enc_str_x_fp(15, sl)),
+                PhysLoc::Spill(sl) => words.push(enc_str_x_sp(15, sl)),
                 PhysLoc::Gpr(rd) => words.push(enc_mov_reg(rd, 15)),
             }
         }
@@ -917,25 +916,6 @@ fn emit_ssa_fn_arm64_inner(
                 }
             }
             SsaOp::RuntimeCall { callee, args }
-                if matches!(
-                    callee.as_str(),
-                    "axiom_str_find_byte" | "axiom_str_parse_u64_at" | "axiom_strbuf_push_str"
-                ) =>
-            {
-                // Runtime calls allocate live values in callee-saved registers.
-                for (i, (_, arg)) in args.iter().enumerate() {
-                    let dst = i as u32;
-                    let src = mat_gpr(words, *arg, dst)?;
-                    if src != dst {
-                        words.push(enc_mov_reg(dst, src));
-                    }
-                }
-                emit_rt_call(words, ext_call_patches, callee)?;
-                if let Some(dst) = dst_opt {
-                    store_gpr(words, dst, 0);
-                }
-            }
-            SsaOp::RuntimeCall { callee, args }
                 if callee == "axiom_strbuf_push_u64" && args.len() == 2 =>
             {
                 let rsb = mat_gpr(words, args[0].1, 15)?;
@@ -1044,19 +1024,19 @@ fn emit_ssa_fn_arm64_inner(
                 }
             }
             SsaOp::RuntimeCall { callee, args } | SsaOp::Call { callee, args, .. } => {
-                // Stage all args (u64/i64/bool & f64 raw bits) via stack push/pop into X0..X7!
-                for (_, av) in args {
-                    let r = if val_types.get(av) == Some(&SsaType::F64) {
-                        let d = mat_fpr(words, *av, 5, 15)?;
-                        words.push(enc_fmov_x_from_d(15, d));
-                        15
+                // X0..X7 are outside both allocation pools. Keeping SP fixed also
+                // lets later arguments reload spills directly from the current frame.
+                for (i, (_, av)) in args.iter().enumerate() {
+                    let dst = i as u32;
+                    if val_types.get(av) == Some(&SsaType::F64) {
+                        let d = mat_fpr(words, *av, 5, dst)?;
+                        words.push(enc_fmov_x_from_d(dst, d));
                     } else {
-                        mat_gpr(words, *av, 15)?
-                    };
-                    words.push(0xf81f_0fe0 | (r & 31)); // STR X_r, [SP, #-16]!
-                }
-                for ai in (0..args.len()).rev() {
-                    words.push(0xf841_07e0 | (ai as u32)); // LDR X_ai, [SP], #16
+                        let src = mat_gpr(words, *av, dst)?;
+                        if src != dst {
+                            words.push(enc_mov_reg(dst, src));
+                        }
+                    }
                 }
                 if matches!(inst.op, SsaOp::RuntimeCall { .. }) {
                     emit_rt_call(words, ext_call_patches, callee)?;
@@ -1072,7 +1052,7 @@ fn emit_ssa_fn_arm64_inner(
                     if inst.ty == SsaType::F64 {
                         match dst {
                             PhysLoc::Fpr(dd) => words.push(enc_fmov_d_from_x(dd, 0)),
-                            PhysLoc::Spill(sl) => words.push(enc_str_x_fp(0, sl)),
+                            PhysLoc::Spill(sl) => words.push(enc_str_x_sp(0, sl)),
                             PhysLoc::Gpr(rd) => {
                                 if rd != 0 {
                                     words.push(enc_mov_reg(rd, 0));
@@ -1176,7 +1156,7 @@ fn emit_ssa_fn_arm64_inner(
                         words.push(enc_ldr_x_reg_lsl3(15, 17, ri));
                         match dst {
                             PhysLoc::Fpr(dd) => words.push(enc_fmov_d_from_x(dd, 15)),
-                            PhysLoc::Spill(sl) => words.push(enc_str_x_fp(15, sl)),
+                            PhysLoc::Spill(sl) => words.push(enc_str_x_sp(15, sl)),
                             PhysLoc::Gpr(rd) => {
                                 if rd != 15 {
                                     words.push(enc_mov_reg(rd, 15));

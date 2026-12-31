@@ -154,6 +154,14 @@ impl<'a> LiveRanges<'a> {
     /// the other in `rpo`. A definition comes before all its uses in this order. The phis of a block
     /// are defined at its start, and all parameters at 0.
     pub(crate) fn intervals(&self) -> BTreeMap<ValueId, (usize, usize)> {
+        self.intervals_with_positions(|_, _| {})
+    }
+
+    /// Report instruction positions in the same coordinate system as the intervals.
+    pub(crate) fn intervals_with_positions(
+        &self,
+        mut visit: impl FnMut(&SsaInst, usize),
+    ) -> BTreeMap<ValueId, (usize, usize)> {
         let mut intervals = BTreeMap::new();
         let mut pos = 0;
         let lives_to = |intervals: &mut BTreeMap<ValueId, (usize, usize)>, v, pos: usize| {
@@ -168,6 +176,7 @@ impl<'a> LiveRanges<'a> {
             }
             for inst in &bb.insts {
                 pos += 1;
+                visit(inst, pos);
                 self.reads(inst, |v| lives_to(&mut intervals, v, pos));
                 if self.is_located(inst.id) {
                     let is_param = matches!(inst.op, SsaOp::Param(..));

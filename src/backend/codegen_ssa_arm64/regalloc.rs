@@ -40,15 +40,6 @@ pub(super) fn allocate_arm64_regs<'a>(
                 )
             })
         });
-    let has_calls = rpo.iter().any(|&b| {
-        ssa.blocks[b].insts.iter().any(|i| {
-            matches!(
-                i.op,
-                SsaOp::RuntimeCall { .. } | SsaOp::Call { .. } | SsaOp::MethodCall { .. }
-            )
-        })
-    });
-
     // Collect constants & types & use counts
     let mut const_ints: HashMap<ValueId, i128> = HashMap::new();
     let mut const_floats: HashMap<ValueId, u64> = HashMap::new();
@@ -181,7 +172,15 @@ pub(super) fn allocate_arm64_regs<'a>(
     }
 
     let live = LiveRanges::new(ssa, rpo, &fused_cmps, is_const);
-    let mut intervals = live.intervals();
+    let mut calls = Vec::new();
+    let mut intervals = live.intervals_with_positions(|inst, pos| {
+        if matches!(
+            inst.op,
+            SsaOp::RuntimeCall { .. } | SsaOp::Call { .. } | SsaOp::MethodCall { .. }
+        ) {
+            calls.push(pos);
+        }
+    });
 
     // Phi-Latch Coalescing
     let loops = ssa.detect_natural_loops();
@@ -194,20 +193,6 @@ pub(super) fn allocate_arm64_regs<'a>(
             }
         }
     }
-
-    // Separate Poletto–Sarkar Linear-Scan Allocation with Spilling for GPRs & FPRs!
-    let gpr_pool: Vec<u32> = if has_calls {
-        vec![19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
-    } else {
-        vec![
-            9, 10, 11, 12, 13, 14, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
-        ]
-    };
-    let fpr_pool: Vec<u32> = if has_calls {
-        vec![8, 9, 10, 11, 12, 13, 14, 15]
-    } else {
-        vec![16, 17, 18, 19, 20, 21, 22, 23, 8, 9, 10, 11, 12, 13, 14, 15]
-    };
 
     let mut loc_of: BTreeMap<ValueId, PhysLoc> = BTreeMap::new();
     let mut used_callee_gpr: BTreeSet<u32> = BTreeSet::new();
@@ -226,127 +211,72 @@ pub(super) fn allocate_arm64_regs<'a>(
     sorted_gpr.sort_by_key(|&(_, s, e)| (s, e));
     sorted_fpr.sort_by_key(|&(_, s, e)| (s, e));
 
-    // Allocate GPRs with longest-end eviction spilling!
-    {
+    for (sorted, volatile, preserved, used, is_float) in [
+        (sorted_gpr, 9..=14, 19..=28, &mut used_callee_gpr, false),
+        (sorted_fpr, 16..=23, 8..=15, &mut used_callee_fpr, true),
+    ] {
+        let location = if is_float {
+            PhysLoc::Fpr as fn(u32) -> PhysLoc
+        } else {
+            PhysLoc::Gpr
+        };
         let mut active: Vec<(usize, u32, ValueId)> = Vec::new();
-        let mut free_regs: Vec<u32> = gpr_pool.iter().rev().copied().collect();
-        for (vid, start, end) in sorted_gpr {
-            active.retain(|&(aend, areg, _)| {
+        let mut free_regs: Vec<_> = volatile.clone().chain(preserved.clone()).collect();
+        for (vid, start, end) in sorted {
+            active.retain(|&(aend, reg, _)| {
                 if aend < start {
-                    free_regs.push(areg);
-                    false
-                } else {
-                    true
+                    free_regs.push(reg);
                 }
+                aend >= start
             });
-            if let Some(&phi_id) = phi_coalesce_target.get(&vid) {
-                if let Some(&PhysLoc::Gpr(phi_reg)) = loc_of.get(&phi_id) {
-                    loc_of.insert(vid, PhysLoc::Gpr(phi_reg));
+            if let Some(phi) = phi_coalesce_target.get(&vid) {
+                if let Some(&loc @ (PhysLoc::Gpr(_) | PhysLoc::Fpr(_))) = loc_of.get(phi) {
+                    loc_of.insert(vid, loc);
                     continue;
                 }
             }
-            if let Some(reg) = free_regs.pop() {
-                if reg >= 19 {
-                    used_callee_gpr.insert(reg);
-                }
-                loc_of.insert(vid, PhysLoc::Gpr(reg));
-                active.push((end, reg, vid));
-            } else {
-                // Among longer intervals, prefer spilling a single-use value over
-                // repeatedly reloading a shared operand such as a vector base.
-                let spill_idx = active
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|(_, &(aend, _, id))| {
-                        (aend > end && use_count.get(&id) == Some(&1), aend)
-                    })
-                    .map(|(i, _)| i);
-                if let Some(si) = spill_idx {
-                    if active[si].0 > end {
-                        let (_ev_end, ev_reg, ev_vid) = active.remove(si);
-                        let slot = next_spill_slot;
-                        next_spill_slot += 1;
-                        loc_of.insert(ev_vid, PhysLoc::Spill(slot));
-                        // If any phi-coalesced latch was sharing `ev_vid`'s reg, move it to `slot` too
-                        for (&latch_v, &target_phi) in &phi_coalesce_target {
-                            if target_phi == ev_vid
-                                && loc_of.get(&latch_v) == Some(&PhysLoc::Gpr(ev_reg))
-                            {
-                                loc_of.insert(latch_v, PhysLoc::Spill(slot));
-                            }
-                        }
-                        loc_of.insert(vid, PhysLoc::Gpr(ev_reg));
-                        active.push((end, ev_reg, vid));
-                    } else {
-                        let slot = next_spill_slot;
-                        next_spill_slot += 1;
-                        loc_of.insert(vid, PhysLoc::Spill(slot));
-                    }
-                } else {
-                    let slot = next_spill_slot;
-                    next_spill_slot += 1;
-                    loc_of.insert(vid, PhysLoc::Spill(slot));
-                }
-            }
-        }
-    }
 
-    // Allocate FPRs (`f64`) with longest-end eviction spilling!
-    {
-        let mut active: Vec<(usize, u32, ValueId)> = Vec::new();
-        let mut free_regs: Vec<u32> = fpr_pool.iter().rev().copied().collect();
-        for (vid, start, end) in sorted_fpr {
-            active.retain(|&(aend, areg, _)| {
-                if aend < start {
-                    free_regs.push(areg);
-                    false
-                } else {
-                    true
-                }
-            });
-            if let Some(&phi_id) = phi_coalesce_target.get(&vid) {
-                if let Some(&PhysLoc::Fpr(phi_reg)) = loc_of.get(&phi_id) {
-                    loc_of.insert(vid, PhysLoc::Fpr(phi_reg));
-                    continue;
-                }
-            }
-            if let Some(reg) = free_regs.pop() {
-                if (8..=15).contains(&reg) {
-                    used_callee_fpr.insert(reg);
-                }
-                loc_of.insert(vid, PhysLoc::Fpr(reg));
-                active.push((end, reg, vid));
-            } else {
-                let spill_idx = active
+            // Arguments die before the call clobbers registers, results start after it.
+            let crosses_call = calls
+                .get(calls.partition_point(|&p| p <= start))
+                .is_some_and(|&p| p < end);
+            let eligible = |reg: &u32| !crosses_call || preserved.contains(reg);
+            let available = free_regs
+                .iter()
+                .enumerate()
+                .filter(|(_, reg)| eligible(reg))
+                .min_by_key(|(_, reg)| (preserved.contains(reg), **reg))
+                .map(|(i, _)| i);
+            let available = available.map(|i| free_regs.swap_remove(i));
+            let reg = available.or_else(|| {
+                // Eviction must obey the same ABI constraint as a free register.
+                let (i, _) = active
                     .iter()
                     .enumerate()
-                    .max_by_key(|(_, &(aend, _, _))| aend)
-                    .map(|(i, _)| i);
-                if let Some(si) = spill_idx {
-                    if active[si].0 > end {
-                        let (_ev_end, ev_reg, ev_vid) = active.remove(si);
-                        let slot = next_spill_slot;
-                        next_spill_slot += 1;
-                        loc_of.insert(ev_vid, PhysLoc::Spill(slot));
-                        for (&latch_v, &target_phi) in &phi_coalesce_target {
-                            if target_phi == ev_vid
-                                && loc_of.get(&latch_v) == Some(&PhysLoc::Fpr(ev_reg))
-                            {
-                                loc_of.insert(latch_v, PhysLoc::Spill(slot));
-                            }
-                        }
-                        loc_of.insert(vid, PhysLoc::Fpr(ev_reg));
-                        active.push((end, ev_reg, vid));
-                    } else {
-                        let slot = next_spill_slot;
-                        next_spill_slot += 1;
-                        loc_of.insert(vid, PhysLoc::Spill(slot));
+                    .filter(|(_, (last, reg, _))| *last > end && eligible(reg))
+                    .max_by_key(|(_, (last, _, id))| {
+                        (!is_float && use_count.get(id) == Some(&1), *last)
+                    })?;
+                let (_, reg, evicted) = active.swap_remove(i);
+                let spill = PhysLoc::Spill(next_spill_slot);
+                next_spill_slot += 1;
+                loc_of.insert(evicted, spill);
+                for (&latch, &phi) in &phi_coalesce_target {
+                    if phi == evicted && loc_of.get(&latch) == Some(&location(reg)) {
+                        loc_of.insert(latch, spill);
                     }
-                } else {
-                    let slot = next_spill_slot;
-                    next_spill_slot += 1;
-                    loc_of.insert(vid, PhysLoc::Spill(slot));
                 }
+                Some(reg)
+            });
+            if let Some(reg) = reg {
+                if preserved.contains(&reg) {
+                    used.insert(reg);
+                }
+                loc_of.insert(vid, location(reg));
+                active.push((end, reg, vid));
+            } else {
+                loc_of.insert(vid, PhysLoc::Spill(next_spill_slot));
+                next_spill_slot += 1;
             }
         }
     }
@@ -380,7 +310,7 @@ pub(super) fn allocate_arm64_regs<'a>(
 
     Some(Arm64RegAlloc {
         uses_jit_rt,
-        has_calls,
+        has_calls: !calls.is_empty(),
         const_ints,
         const_floats,
         const_bools,
