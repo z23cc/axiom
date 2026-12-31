@@ -1,0 +1,195 @@
+//! Observe each use and drop against the statement or return that owns it.
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
+use engines::{refused, ALL};
+use support::cli;
+
+const RESOURCE: &str = r#"module timing
+struct R { id: u64 }
+impl Drop for R { fn drop(self) uses { Console } { Console.print("drop", self.id); } }
+fn make(n: u64) -> R uses { Console } { Console.print("make", n); new R { id: n } }
+fn read(r: R) -> u64 uses { Console } { Console.print("use", r.id); r.id }
+fn mark(n: u64) uses { Console } { Console.print("mark", n); }
+"#;
+
+fn trace(items: &str, body: &str, events: &[&str], result: u64) {
+    let source = format!("{RESOURCE}{items}\nfn main() -> u64 uses {{ Console }} {{ {body} }}");
+    for args in ALL {
+        let (out, _) = cli(&source, args, 0);
+        let found: Vec<_> = out
+            .lines()
+            .filter(|line| {
+                matches!(
+                    line.split_once(' '),
+                    Some(("make" | "use" | "drop" | "mark", _))
+                )
+            })
+            .collect();
+        assert_eq!(found, events, "{args:?}: {source}\n{out}");
+        assert!(
+            out.trim_end().ends_with(&format!(" {result}")),
+            "{args:?}: {source}\n{out}"
+        );
+    }
+}
+
+const MAP: &str = "let mut m = Map<u64, R>.new(); m.set(1, make(1));";
+const VEC: &str = "let mut v = Vec<R>.new(); v.push(make(1));";
+
+#[test]
+fn the_return_call_reads_the_element_before_its_owner_drops_it() {
+    let order = ["make 1", "use 1", "drop 1"];
+    for tail in [
+        "read(x)",
+        "return read(x);",
+        "if m.len() == 1 { read(x) } else { 0 }",
+    ] {
+        trace("", &format!("{MAP} let x = m.get(1); {tail}"), &order, 1);
+    }
+    trace(
+        "fn last(take m: Map<u64, R>) -> u64 uses { Console } { let x = m.get(1); read(x) }",
+        &format!("{MAP} last(take m)"),
+        &order,
+        1,
+    );
+    trace(
+        "impl R { fn seen(self) -> u64 uses { Console } { read(self) } }",
+        &format!("{MAP} let x = m.get(1); x.seen()"),
+        &order,
+        1,
+    );
+    trace("", &format!("{VEC} let x = v.get(0); read(x)"), &order, 1);
+}
+
+#[test]
+fn discarded_blocks_drop_the_selected_value_before_the_next_statement() {
+    trace(
+        "",
+        "if true { make(1) } else { make(9) };
+         mark(1);
+         if false { make(9) } else { if true { make(2) } }
+         mark(2);
+         arena { make(3) }
+         mark(3);
+         0",
+        &[
+            "make 1", "drop 1", "mark 1", "make 2", "drop 2", "mark 2", "make 3", "drop 3",
+            "mark 3",
+        ],
+        0,
+    );
+}
+
+#[test]
+fn loop_tails_die_each_iteration_and_jumps_skip_them() {
+    trace(
+        "",
+        "for i in 0..5 {
+             if i == 1 { continue; }
+             if i == 3 { break; }
+             if i < 4 { make(i) }
+         }
+         for n in [3, 4] { make(n) }
+         let mut j = 4;
+         while j < 6 { j += 1; make(j) }
+         mark(7);
+         0",
+        &[
+            "make 0", "drop 0", "make 2", "drop 2", "make 3", "drop 3", "make 4", "drop 4",
+            "make 5", "drop 5", "make 6", "drop 6", "mark 7",
+        ],
+        0,
+    );
+}
+
+#[test]
+fn a_borrowed_tail_and_a_bound_result_stay_with_their_owners() {
+    trace(
+        "",
+        &format!(
+            "{MAP}
+            if m.len() == 1 {{ m.get(1) }} else {{ m.get(2) }};
+            let kept = if m.len() == 1 {{ make(2) }} else {{ make(3) }};
+            mark(7);
+            read(kept)"
+        ),
+        &["make 1", "make 2", "mark 7", "use 2", "drop 2", "drop 1"],
+        2,
+    );
+}
+
+#[test]
+fn take_self_transfers_the_only_drop_to_the_method() {
+    let finish = "impl R { fn finish(take self) -> u64 uses { Console } { read(self) } }";
+    trace(
+        finish,
+        "let x = make(1); x.finish()",
+        &["make 1", "use 1", "drop 1"],
+        1,
+    );
+    trace(
+        finish,
+        "let x = make(1);
+         let n = if true { x.finish() } else { 0 };
+         mark(7);
+         n",
+        &["make 1", "use 1", "drop 1", "mark 7"],
+        1,
+    );
+}
+
+#[test]
+fn a_write_ends_borrows_of_resources_even_through_branches_and_aliases() {
+    let map = "let x = m.get(1);";
+    let vec = "let x = v.get(0);";
+    for (setup, borrow, write, cause) in [
+        (MAP, map, "m.clear();", "m.clear"),
+        (MAP, map, "m.remove(1);", "m.remove"),
+        (MAP, map, "m.set(1, make(2));", "m.set"),
+        (MAP, map, "m[1] = make(2);", "m[...] = ..."),
+        (MAP, map, "m = Map.new();", "m = ..."),
+        (VEC, vec, "v.set(0, make(2));", "v.set"),
+        (VEC, vec, "v[0] = make(2);", "v[...] = ..."),
+        (VEC, vec, "v = Vec.new();", "v = ..."),
+        (MAP, map, "wipe(mut m);", "wipe"),
+        (MAP, map, "if m.len() == 1 { m.clear(); }", "m.clear"),
+        (
+            MAP,
+            "let other = m; let x = other.get(1);",
+            "m.clear();",
+            "m.clear",
+        ),
+    ] {
+        let source = format!(
+            "{RESOURCE}
+            fn wipe(mut m: Map<u64, R>) uses {{ Console }} {{ m.clear(); }}
+            fn main() -> u64 uses {{ Console }} {{ {setup} {borrow} {write} read(x) }}"
+        );
+        let out = refused(&source, "DROP_EXPIRED_BORROW");
+        assert!(
+            out.contains("'x'") && out.contains(cause) && out.contains("hint:"),
+            "{source}\n{out}"
+        );
+    }
+}
+
+#[test]
+fn a_copied_number_and_a_shared_vector_survive_clear() {
+    trace(
+        "",
+        &format!(
+            "{MAP}
+            let n = read(m.get(1));
+            m.clear();
+            let mut rows = Map<u64, Vec<u64>>.new();
+            rows.set(1, [7, 8]);
+            let row = rows.get(1);
+            rows.clear();
+            mark(n);
+            n + row.get(1)"
+        ),
+        &["make 1", "use 1", "drop 1", "mark 1"],
+        9,
+    );
+}

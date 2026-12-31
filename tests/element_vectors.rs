@@ -441,14 +441,11 @@ fn main() -> u64 {
     borrowed.len()
 }
 "#;
-    for args in ALL {
-        let exit = if args[0] == "run" { 1 } else { 102 };
-        let (out, err) = cli(source, args, exit);
-        assert!(
-            out.contains("JsonDoc is no longer live") || err.contains("JsonDoc is no longer live"),
-            "{args:?}\n{out}\n{err}"
-        );
-    }
+    let out = refused(source, "DROP_EXPIRED_BORROW");
+    assert!(
+        out.contains("'borrowed'") && out.contains("docs.set"),
+        "{out}"
+    );
 }
 
 #[test]
