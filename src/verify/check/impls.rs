@@ -22,6 +22,14 @@ pub(super) fn duplicate_impls(m: &Module) -> Vec<Diagnostic> {
         return Vec::new();
     }
     let aliases = Aliases::of(m);
+    let mut variants = BTreeSet::new();
+    for item in &m.items {
+        if let Item::Typestate(def) = item {
+            for variant in &def.variants {
+                variants.insert((def.name.as_str(), variant.name.as_str()));
+            }
+        }
+    }
     let mut known: BTreeMap<(String, usize, Name), Vec<Given>> = BTreeMap::new();
     let mut found = Vec::new();
     let impls = m.items.iter().filter_map(|item| match item {
@@ -41,7 +49,32 @@ pub(super) fn duplicate_impls(m: &Module) -> Vec<Diagnostic> {
         }
         let (base, args) = parse_generic_inst_str(&target).unwrap_or((target.clone(), Vec::new()));
         let only_for = im.type_params.is_empty().then_some(target);
-        let mut is_new = |name, span| {
+        let mut is_new = |name, span: Span| {
+            if let Name::Method(method) = name {
+                let conflict = if variants.contains(&(base.as_str(), method)) {
+                    Some("an enum variant")
+                } else if builtin_method(&base, only_for.as_deref(), method) {
+                    Some("a built-in method")
+                } else {
+                    None
+                };
+                if let Some(kind) = conflict {
+                    let target = &im.target_ty;
+                    found.push(Diagnostic {
+                        code: "DUPLICATE_METHOD".into(),
+                        severity: "ERROR".into(),
+                        symbol: target.clone(),
+                        line: span.line,
+                        col: span.col,
+                        message: format!(
+                            "method '{method}' conflicts with {kind} of type '{target}'"
+                        ),
+                        suggestions: vec!["remove or rename the method".into()],
+                        auto_patches: Vec::new(),
+                    });
+                    return false;
+                }
+            }
             let others = known.entry((base.clone(), args.len(), name)).or_default();
             let overlaps = |other: &&Given| match (&other.only_for, &only_for) {
                 (Some(other), Some(this)) => other == this,
@@ -66,6 +99,19 @@ pub(super) fn duplicate_impls(m: &Module) -> Vec<Diagnostic> {
         }
     }
     found
+}
+
+fn builtin_method(base: &str, only_for: Option<&str>, method: &str) -> bool {
+    if let Some(target) = only_for {
+        return builtins::lookup(target, method, false).is_some()
+            || builtins::lookup(target, method, true).is_some();
+    }
+    // A blanket impl also covers specialized receivers such as Vec<f64>.
+    builtins::OPS.iter().any(|op| {
+        op.name == method
+            && op.owner.split('<').next() == Some(base)
+            && builtins::lookup(op.owner, method, op.module).is_some()
+    })
 }
 
 fn duplicate(name: Name, first: &Given, second: &Given) -> Diagnostic {
