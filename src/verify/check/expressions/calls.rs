@@ -87,7 +87,8 @@ impl Checker<'_> {
                 paths.push(std::mem::take(&mut self.moves));
             }
             if !discarded && !arm_diverges {
-                if let Some(exp) = expected {
+                // Seed the join once. Later arms must never erase an incompatible earlier arm.
+                if let Some(exp) = expected.filter(|_| arm_ty.is_none()) {
                     if matches!(self.resolve_alias(exp), TypeExpr::Union(_))
                         && self.type_assignable(&t, exp)
                     {

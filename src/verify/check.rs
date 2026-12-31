@@ -1333,11 +1333,9 @@ impl Checker<'_> {
         false
     }
 
-    /// Type of an `if` or `match` with compatible branches. A `u64` branch converts to `i64`
-    /// but not back, so their join is `i64` in either order.
+    /// Keep the wider branch type when assignment is possible in only one direction.
     pub(super) fn join_branch_types(&self, first: TypeExpr, next: TypeExpr) -> TypeExpr {
-        let is = |ty, int| self.resolve_alias(ty) == int;
-        if is(&first, &TypeExpr::U64) && is(&next, &TypeExpr::I64) {
+        if !self.type_assignable(&next, &first) && self.type_assignable(&first, &next) {
             next
         } else {
             first
