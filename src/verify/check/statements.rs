@@ -3,6 +3,39 @@ use super::*;
 use crate::verify::expr_ty::{container_elem_ty, pipeline_elem_ty, vec_elem_ty};
 
 impl Checker<'_> {
+    fn check_discarded_result(&mut self, expr: &Expr, f: &FnDef) {
+        match expr {
+            Expr::Binary { op, span, .. } if op.is_comparison() => self.error(
+                "DISCARDED_COMPARISON",
+                &f.name,
+                *span,
+                format!("the result of `{}` is discarded", op.as_str()),
+                vec![
+                    "use the comparison in a condition or assertion, or write `=` for assignment"
+                        .into(),
+                ],
+            ),
+            Expr::IfExpr {
+                then_blk, else_blk, ..
+            } => {
+                self.check_discarded_tail(then_blk, f);
+                self.check_discarded_tail(else_blk, f);
+            }
+            Expr::Match { arms, .. } => {
+                for arm in arms {
+                    self.check_discarded_result(&arm.body, f);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_discarded_tail(&mut self, block: &Block, f: &FnDef) {
+        if let Some(tail) = &block.tail {
+            self.check_discarded_result(tail, f);
+        }
+    }
+
     pub(super) fn check_stmt(
         &mut self,
         stmt: &Stmt,
@@ -14,6 +47,23 @@ impl Checker<'_> {
             stmt
         {
             self.require_effect("Task", f, *span);
+        }
+        // Follow only discarded results, never conditions, arguments or closure bodies.
+        match stmt {
+            Stmt::ExprStmt { expr, .. } => self.check_discarded_result(expr, f),
+            Stmt::If {
+                then_blk, else_blk, ..
+            } => {
+                self.check_discarded_tail(then_blk, f);
+                if let Some(block) = else_blk {
+                    self.check_discarded_tail(block, f);
+                }
+            }
+            Stmt::ForRange { body, .. }
+            | Stmt::ForIn { body, .. }
+            | Stmt::While { body, .. }
+            | Stmt::ParFor { body, .. } => self.check_discarded_tail(body, f),
+            _ => {}
         }
         match stmt {
             Stmt::Let {
@@ -673,17 +723,6 @@ impl Checker<'_> {
                     );
                 } else {
                     let ty = self.check_expr_or_pipeline(expr, f, active_tier, env, None, false);
-                    if let Expr::Binary { op, span, .. } = expr {
-                        if op.is_comparison() && ty == TypeExpr::Bool {
-                            self.error(
-                                "DISCARDED_COMPARISON",
-                                &f.name,
-                                *span,
-                                format!("the result of `{}` is discarded", op.as_str()),
-                                vec!["use the comparison in a condition or assertion, or write `=` for assignment".into()],
-                            );
-                        }
-                    }
                     self.check_dropped(expr, &ty, f, env);
                 }
             }

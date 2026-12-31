@@ -322,3 +322,26 @@ fn comparisons_are_not_updates_and_double_signs_are_not_operators() {
     check("module m fn f() -> bool { let mut x = 3; x -= 1; x += 1; x = 4; assert(x == 4); -(-x) == 4 }", 0);
     check(r#"module m fn f() -> str { /* -- */ "--" }"#, 0);
 }
+
+#[test]
+fn discarded_branch_and_loop_results_are_checked() {
+    for stmt in [
+        "if true {x==1}",
+        "if true {} else {x==1}",
+        "match x {0=>x==1,_=>false};",
+        "while false {x==1}",
+        "for i in 0..1 {if true {x==1} else {false}}",
+        "if true {match x {0=>x==1,_=>false}}",
+    ] {
+        let src = format!("module m fn f()->u64 {{let mut x=0; {stmt} x}}");
+        let report = check(&src, 2);
+        assert_eq!(
+            report["tier0_diagnostics"][0]["code"], "DISCARDED_COMPARISON",
+            "{report}"
+        );
+    }
+    check(
+        "module m fn f(x:u64)->bool {if x==0 {x==1} else {match x {1=>x==2,_=>false}}}",
+        0,
+    );
+}
