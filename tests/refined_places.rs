@@ -904,6 +904,115 @@ fn a_number_for_a_column_of_a_union_or_a_vector_is_refused() {
     }
 }
 
+const FIELDS: &str = "module m
+type Pct = u64 where self <= 100;
+type Never = u64 where self < 0;
+struct S { a: Pct, n: i32 }
+struct O { s: S }
+struct B<T> { v: T }
+enum E { A { a: Pct }, C { b: u64 } }
+enum N { A { a: Never }, C { b: u64 } }
+table T { c: Pct }
+fn id(n: i32) -> i32 { n }
+";
+
+#[test]
+fn a_proof_knows_the_condition_of_a_field_that_every_caller_meets() {
+    use axiom::smt::{verify_module, VerifyStatus};
+
+    for (nth, (function, name, call, right, wrong)) in [
+        (
+            "fn f(s: S) -> u64 USES ensures |r| { r <= 100 } { PRINT s.a }",
+            "f",
+            "f(S { a: X, n: 1 })",
+            "100",
+            "101",
+        ),
+        (
+            "fn f(o: O) -> u64 USES ensures |r| { r <= 100 } { PRINT o.s.a }",
+            "f",
+            "f(O { s: S { a: X, n: 1 } })",
+            "100",
+            "101",
+        ),
+        (
+            "fn f(e: E) -> u64 USES ensures |r| { r <= 100 } {
+                 PRINT match e { E.A(v) => v.a, E.C(w) => 0 }
+             }",
+            "f",
+            "f(E.A { a: X })",
+            "100",
+            "101",
+        ),
+        // The place that needs the condition is the argument of `id`.
+        (
+            "impl S { fn f(self) -> i32 USES { PRINT id(self.n) } }",
+            "S.f",
+            "S { a: 1, n: X }.f()",
+            "2147483647",
+            "2147483648",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let proof = function.replace("USES", "").replace("PRINT", "");
+        let found = verify_module(&parse_module(&format!("{FIELDS}{proof}")).unwrap());
+        let f = found.iter().find(|v| v.fn_name == name).unwrap();
+        assert_eq!(f.status, VerifyStatus::Proven, "{function}: {f:?}");
+
+        let function = function
+            .replace("USES", "uses { Console }")
+            .replace("PRINT", "Console.print(\"reached\");");
+        let main = |x: &str| {
+            let call = call.replace('X', x);
+            format!("{FIELDS}{function} fn main() -> i64 uses {{ Console }} {{ {call} }}")
+        };
+        for (x, printed, end) in [(right, "reached", right), (wrong, "", "assertion failed")] {
+            for (engine, out, found) in ends(&format!("field{nth}"), &main(x)) {
+                assert_eq!(found, end, "{engine}: {call}, {x}");
+                let is_right = out.as_ref().is_none_or(|out| out == printed);
+                assert!(is_right, "{engine}: {call}, {x}: {out:?}");
+            }
+        }
+        // No proof covers a test, or follows the number that the loop gives.
+        let test = format!(
+            "{FIELDS}{function} fn main() -> u64 {{ 0 }}
+             test \"wrong\" {{ let mut x = 1; while x < {wrong} {{ x = x * 2; }} {}; }}",
+            call.replace('X', "x")
+        );
+        let (out, err) = support::cli(&test, &["test"], 1);
+        let out = out + &err;
+        assert!(out.contains("assertion failed"), "{out}");
+        assert!(!out.contains("reached"), "{out}");
+    }
+}
+
+/// None of these values has to meet the condition where a proof meets it, or the condition belongs
+/// to another variant.
+#[test]
+fn a_proof_does_not_assume_a_condition_that_is_not_on_a_field() {
+    use axiom::smt::{verify_module, VerifyStatus};
+
+    for function in [
+        "fn f() -> u64 uses { T } requires { T.len() > 0 } ensures |r| { r <= 100 } { T[0].c }",
+        "fn f(v: Vec<Pct>) -> u64 requires { v.len() > 0 } ensures |r| { r <= 100 } { v[0] }",
+        "fn f(o: Option<Pct>) -> u64 ensures |r| { r <= 100 } {
+             match o { Some(x) => x, None => 0 }
+         }",
+        "fn f(b: B<Pct>) -> u64 ensures |r| { r <= 100 } { b.v }",
+        "fn f(e: E) -> u64 ensures |r| { r <= 100 } { match e { E.A(v) => v.a, E.C(w) => w.b } }",
+        // No value is an `N.A`, which says nothing about an `N.C`.
+        "fn f(e: N) -> u64 ensures |r| { r <= 100 } { match e { N.A(v) => 0, N.C(w) => w.b } }",
+    ] {
+        let found = verify_module(&parse_module(&format!("{FIELDS}{function}")).unwrap());
+        let f = found.iter().find(|v| v.fn_name == "f").unwrap();
+        assert_eq!(f.status, VerifyStatus::ProofFailed, "{function}: {f:?}");
+        let fault = &f.counterexample.as_ref().unwrap().fault;
+        assert_eq!(fault, "postcondition_violated", "{function}");
+    }
+}
+
 /// Functions that put `value` into a place of type `place`, where `v` is a parameter of type `from`.
 fn conversions(from: &str, value: &str, place: &str) -> Vec<String> {
     let v = if value == "v" { "take v" } else { "v" };

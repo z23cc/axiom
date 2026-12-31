@@ -28,6 +28,10 @@ fn contradictory_entry_cannot_prove_a_body_or_hide_behind_no_obligations() {
          fn f(x: Positive) -> u64 requires { x == 0 } { x }",
         "type Impossible = u64 where self < 0;
          fn f(x: Impossible) -> u64 ensures |r| { r == x } { x }",
+        "type Impossible = u64 where self < 0;
+         struct S { a: Impossible }
+         struct O { n: u64, s: S }
+         fn f(o: O) -> u64 ensures |r| { r == 5 } { o.n }",
     ] {
         let v = check(function);
         assert_eq!(v.status, VerifyStatus::ProofFailed, "{function}: {v:?}");
