@@ -183,3 +183,19 @@ Each function has four obligations under its stated preconditions. These
 independent certificates cover the two scalar helpers. The Tier 1 proof of
 `apply` covers one transition. Host authorization, delivery and persistence
 still rely on the tests and bounded simulations above.
+
+## Conservation for arbitrary finite histories
+
+Run `axiom check examples/ledger/conservation.ax --no-cache --json`.
+Inspect `start`, `advance` and the imported `ledger__apply` for `PROVEN`.
+The [proof harness](conservation.ax) keeps both opening balances fixed.
+The base case uses the real initializer. The induction step takes any
+state satisfying conservation and any command. It keeps the input state
+on error and uses the returned state on success, including retries.
+
+The relation compares opposite changes in the two balances. Each difference
+subtracts the smaller value from the larger, so it also covers totals above
+`U64.MAX` without wrapping. By induction every finite sequence using this
+update rule preserves the opening total and never decreases the last ID.
+The harness proves the base and step separately. It does not model storage,
+event delivery or overlapping host updates.

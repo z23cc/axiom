@@ -1,0 +1,32 @@
+pure module conservation
+
+import ledger;
+
+fn start(left: u64, right: u64) -> State
+    ensures |s| { s.left == left, s.right == right, s.last_id == 0 }
+{
+    initial(left, right)
+}
+
+fn advance(left: u64, right: u64, state: State, command: Command) -> State
+    requires {
+        if state.left >= left {
+            state.right <= right && state.left - left == right - state.right
+        } else {
+            state.right >= right && left - state.left == state.right - right
+        }
+    }
+    ensures |s| {
+        s.last_id >= state.last_id,
+        if s.left >= left {
+            s.right <= right && s.left - left == right - s.right
+        } else {
+            s.right >= right && left - s.left == s.right - right
+        }
+    }
+{
+    match apply(state, command) {
+        Result<Transition, LedgerError>.Ok(ok) => ok.value.state,
+        Result<Transition, LedgerError>.Err(_) => state,
+    }
+}

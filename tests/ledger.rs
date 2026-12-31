@@ -136,3 +136,39 @@ fn main() -> u64 {
 "#;
     assert_native_and_wasm("errors", source, 42);
 }
+
+#[test]
+fn arbitrary_opening_balances_and_one_step_prove_conservation() {
+    let source = include_str!("../examples/ledger/conservation.ax");
+    let ledger = include_str!("../examples/ledger/ledger.ax");
+    let check = |program: &str, exit| {
+        let (out, _) = support::workspace(
+            program,
+            &[("ledger.ax", ledger)],
+            &["check", "--no-cache", "--json"],
+            exit,
+        );
+        let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let rows = report["tier1_verifications"].as_array().unwrap();
+        rows.iter()
+            .map(|v| {
+                let name = v["symbol"].as_str().unwrap().split_once('#').unwrap().0;
+                (name.to_owned(), v["status"].as_str().unwrap().to_owned())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let statuses = check(source, 0);
+    for name in [
+        "conservation.start",
+        "conservation.advance",
+        "conservation.ledger__apply",
+    ] {
+        assert_eq!(statuses[name], "PROVEN");
+    }
+    let reset = source.replace(
+        "Err(_) => state",
+        "Err(_) => State { left: 0, right: state.right, last_id: state.last_id,
+          last_from: state.last_from, last_amount: state.last_amount }",
+    );
+    assert_eq!(check(&reset, 2)["conservation.advance"], "PROOF_FAILED");
+}
