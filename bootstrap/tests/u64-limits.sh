@@ -67,7 +67,7 @@ if [ -n "${AXIOM:-}" ]; then
         expect 2 "u64_$name" "$AXIOM" check "$out/$name.ax"
     done
     for name in local param result; do
-        expect 2 'RESERVED_SYMBOL.*`U64`' "$AXIOM" check "$out/$name.ax"
+        expect 2 "RESERVED_SYMBOL.*\`U64\`" "$AXIOM" check "$out/$name.ax"
     done
 fi
 
@@ -88,9 +88,9 @@ reject() {
     test ! -e "$out/$1.ll"
 }
 for name in overflow underflow; do
-    reject "$name" 5 'Proof FAILED .*counterexample found.*`main`'
+    reject "$name" 5 "Proof FAILED .*counterexample found.*\`main\`"
 done
 for name in local param result; do
-    reject "$name" 3 '`U64` is a builtin module name'
+    reject "$name" 3 "\`U64\` is a builtin module name"
 done
 echo 'PASS unsigned limits, ledger credit and reserved bindings'
