@@ -11,22 +11,29 @@ impl Checker<'_> {
         let TypeExpr::Named(name) = self.resolve_alias(elem) else {
             return false;
         };
-        self.custom_drop(elem).is_some()
-            && self.structs.get(name).is_some_and(|s| {
-                s.type_params.is_empty()
-                    && s.fields
-                        .iter()
-                        .all(|field| match self.resolve_alias(&field.ty) {
-                            TypeExpr::U64
-                            | TypeExpr::I64
-                            | TypeExpr::Bool
-                            | TypeExpr::F64
-                            | TypeExpr::Str => true,
-                            TypeExpr::Named(n) => {
-                                matches!(n.as_str(), "u8" | "u16" | "u32" | "i32" | "f32")
-                            }
-                            _ => false,
-                        })
+        let (Some(drop), Some(s)) = (self.custom_drop(elem), self.structs.get(name)) else {
+            return false;
+        };
+        if !s.type_params.is_empty() {
+            return false;
+        }
+        // Json.parse wraps the private pointer in a shared ForeignPtr. Drop takes it
+        // once, and the interpreter copies strings returned by document getters.
+        if name == "JsonDoc" && s.origin_module.as_deref() == Some("<stdlib>/std_json") {
+            return drop.origin_module == s.origin_module
+                && matches!(s.fields.as_slice(), [field] if field.is_priv && field.name == "raw"
+                    && field.ty == TypeExpr::Named("Ptr".into()));
+        }
+        s.fields
+            .iter()
+            .all(|field| match self.resolve_alias(&field.ty) {
+                TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool | TypeExpr::F64 | TypeExpr::Str => {
+                    true
+                }
+                TypeExpr::Named(n) => {
+                    matches!(n.as_str(), "u8" | "u16" | "u32" | "i32" | "f32")
+                }
+                _ => false,
             })
     }
 

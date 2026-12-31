@@ -401,7 +401,7 @@ fn main() -> u64 {
 
 `let w = v` moves nothing. It gives the same vector a second name.
 
-The interpreter, the JIT and the native builds run vectors of enums, structs and containers. WebAssembly refuses them. Only the interpreter supports a vector of structs with a custom `drop` and plain scalar or string fields. A literal, `push`, `set` or indexed assignment transfers the element to the vector. Replacement drops the old value immediately. The last owner of the vector drops the remaining elements in index order. Returning a local vector transfers ownership to the caller. Compiled targets and nested resource elements are refused (`DROP_IN_VEC`).
+The interpreter, the JIT and the native builds run vectors of enums, structs and containers. WebAssembly refuses them. Only the interpreter supports vectors of `JsonDoc` and of structs with a custom `drop` and plain scalar or string fields. Read a borrowed `JsonDoc` before its slot is replaced or the vector ends. Later reads raise a runtime error. A literal, `push`, `set` or indexed assignment transfers the element to the vector. Replacement drops the old value immediately. The last owner of the vector drops the remaining elements in index order. Returning a local vector transfers ownership to the caller. Compiled targets and nested resource elements are refused (`DROP_IN_VEC`).
 
 A map drops a value once: when another value takes its key, when `remove` or `clear` takes it out, or when the map ends, where the values go in the order in which their keys came in. A channel that ends drops what nobody received. A variable that got a value from a map can use it after that, because it has a share of the memory. A `Vec<Vec<u64>>` releases its share of each row on replacement or final release.
 

@@ -397,6 +397,12 @@ impl Checker<'_> {
         f: &FnDef,
         env: &BTreeMap<String, VarInfo>,
     ) {
+        if matches!(&arg.expr, Expr::TableIndex { table, .. }
+            if env.get(table).is_some_and(|v| crate::verify::expr_ty::owns_vector_rows(&v.ty)))
+        {
+            // The drop pass gives this row a slot and stores its final value.
+            return;
+        }
         let part = Self::peel_transparent_expr(&arg.expr);
         if let Expr::Var(name, _) = part {
             if env
@@ -409,11 +415,6 @@ impl Checker<'_> {
                     .or_default()
                     .push(parameter(f, name));
             }
-        } else if matches!(&arg.expr, Expr::TableIndex { table, .. }
-            if env.get(table).is_some_and(|v| crate::verify::expr_ty::owns_vector_rows(&v.ty)))
-        {
-            // The drop pass gives this row a slot and stores its final value.
-            return;
         } else if let Some(element) = self.element(part, env) {
             if self.copied_element(part, ty, env).is_none() {
                 self.replacements.elements.push((

@@ -151,6 +151,11 @@ pub(crate) fn call_extern_runtime(
             }
             Ok(Value::Unit)
         }
+        // A borrowed document can survive a vector slot replacement. All aliases
+        // observe the same emptied ForeignPtr; never treat it as an empty document.
+        op if op.starts_with("axiom_json_doc_") && ptr_arg(0).is_null() => Err(
+            RuntimeFault::RuntimeError("JsonDoc is no longer live".into()),
+        ),
         "axiom_json_doc_is_valid" => Ok(Value::U64(unsafe {
             jit_rt::axiom_json_doc_is_valid(ptr_arg(0))
         })),
