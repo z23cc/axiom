@@ -650,7 +650,9 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 return true;
             }
             let mut interp = Interpreter::new(&ws.merged, seed);
-            interp.world.use_real_outside();
+            if explicit_seed.is_none() {
+                interp.world.use_real_outside();
+            }
             let store_opt = if let Some(ref db_p) = db_opt {
                 let s = SqliteStore::open(db_p).unwrap_or_else(|e| {
                     eprintln!("sqlite open error: {}", e);
