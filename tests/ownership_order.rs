@@ -484,3 +484,32 @@ fn only_a_move_in_a_nested_block_needs_a_drop_flag() {
     ));
     assert!(flags("if eat(take r) == n { 1 } else { 2 }"));
 }
+
+#[test]
+fn a_pipeline_does_not_end_the_temporaries_of_its_statement() {
+    for value in [
+        "look(mk(1)) + (0..3).map(|i| i).sum() + p(7)",
+        "look(mk(1)) + (0..3).count() + p(7)",
+        "look(mk(1)) + (0..look(mk(2))).map(|i| i).sum() + p(7)",
+    ] {
+        let program = format!("fn main() -> u64 uses {{ Console }} {{ let x = {value}; p(8); x }}");
+        let (events, result): (&[_], _) = if value.contains("mk(2)") {
+            (
+                &[
+                    "make 1", "use 1", "make 2", "use 2", "p 7", "drop 2", "drop 1", "p 8",
+                ],
+                9,
+            )
+        } else {
+            (STATEMENT, 11)
+        };
+        trace(&program, events, result);
+    }
+    trace(
+        "fn main() -> u64 uses { Console } {
+             let v = [look(mk(1)), (0..3).sum(), p(7)]; p(8); v[2]
+         }",
+        STATEMENT,
+        7,
+    );
+}

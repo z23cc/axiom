@@ -281,7 +281,12 @@ impl Scope<'_, '_> {
 
     /// Drops the owners that live until the end of the statement.
     pub(super) fn end_temps(&mut self) {
-        for owner in std::mem::take(&mut self.temps).iter().rev() {
+        self.end_temps_since(0);
+    }
+
+    /// Drops the owners in `temps` from `first` on.
+    fn end_temps_since(&mut self, first: usize) {
+        for owner in self.temps.split_off(first).iter().rev() {
             self.drop_owner(owner);
         }
     }
@@ -545,6 +550,8 @@ impl Scope<'_, '_> {
                 span,
                 ..
             } => {
+                // A pipeline puts its loop into the statement that reads the result.
+                let of_statement = self.temps.len();
                 let needs_place = |e: &mut Expr| self.needs_place(e) || self.changes_owners(e);
                 if needs_place(start) || needs_place(end) {
                     for bound in [&mut *start, &mut *end] {
@@ -555,7 +562,7 @@ impl Scope<'_, '_> {
                     self.split_short_circuits(start);
                     self.split_short_circuits(end);
                 }
-                self.end_temps();
+                self.end_temps_since(of_statement);
                 self.eval(start, true, *span);
                 self.eval(end, true, *span);
                 self.inner(body, self.vars.clone(), Some((loop_mark.into(), *span)));
