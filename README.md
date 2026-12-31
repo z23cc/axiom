@@ -112,6 +112,14 @@ generated programs with an independent evaluator and see backend skips.
 Run `axiom --help` for the full command list. The [examples index](examples/README.md)
 also points to the versioned showcases.
 
+## Reproduce the verification experiments
+
+- Check whether a [scalar contract allows two distinct results](docs/ai-tools.md#can-two-results-satisfy-the-same-contract) for the same input, even when no tested mutation survives.
+- [Infer the relation between a counter and a byte offset](docs/verification-and-execution.md#relate-the-counter-to-an-accumulator) and verify the annotated function.
+- [Explore a finite protocol](docs/finite-model.md) and replay a deadlock or infinite retry cycle.
+- [Check an emitted Wasm export](docs/translation-validation.md) for a mismatch in return bits or traps over its full input domain.
+- [Evaluate seven advanced programming tasks](bench/ai/advanced/README.md) with separate proof and execution verdicts.
+
 ## Standard library and evidence
 
 - [Integer math](docs/std-math.md) links each contract to the property it checks.

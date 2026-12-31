@@ -5,6 +5,8 @@ Replay **trusted, reviewed** offline attempts for 18 tasks or
 The included bodies are handwritten fixtures. No model measurements ship
 with this suite. Both tools run offline and make no model calls.
 
+See [Advanced](advanced/README.md) for seven separate tasks with held-out cases and independent oracles. The two suites use different capture formats.
+
 ## Run from the repository root
 
 Use Python 3.9+, a local Z3 on PATH, and an Axiom build with a working host JIT.
