@@ -6,9 +6,11 @@
 
 use super::check::{parse_channel_elem_ty, parse_dropped_elem_ty, parse_map_kv_tys};
 use crate::ast::*;
+use crate::opt::generic_fns::{lookup, Env};
 use crate::opt::generic_types::{
     generic_instance, parse_generic_inst_str, subst_type_expr, unify_type_params, Aliases,
 };
+use crate::opt::scoped::ScopedWalk;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -625,6 +627,14 @@ impl DeclaredTypes {
         }
     }
 
+    pub(crate) fn closure_result(
+        &self,
+        body: &Expr,
+        outer: &dyn Fn(&str) -> VarTy,
+    ) -> Option<TypeExpr> {
+        self.typer(outer).closure_result(body)
+    }
+
     pub(crate) fn expr_ty(&self, e: &Expr, outer: &dyn Fn(&str) -> VarTy) -> Option<TypeExpr> {
         self.typer(outer).expr(e)
     }
@@ -1019,6 +1029,44 @@ fn instance<'d, D>(
     Some((def, type_params.iter().cloned().zip(args).collect()))
 }
 
+/// Explicit exits need the bindings at the return site, including loop and pattern variables.
+struct ClosureReturns<'a> {
+    types: &'a DeclaredTypes,
+    values: Vec<Option<TypeExpr>>,
+}
+
+impl ScopedWalk for ClosureReturns<'_> {
+    fn types(&self) -> &DeclaredTypes {
+        self.types
+    }
+
+    fn expr(&mut self, e: &mut Expr, env: &Env) {
+        match e {
+            Expr::Closure { .. } | Expr::Comptime { .. } | Expr::TierRpc { .. } => {}
+            Expr::Handle { body, .. } => self.expr(body, env),
+            _ => self.walk_expr(e, env),
+        }
+    }
+
+    fn stmt(&mut self, stmt: &mut Stmt, env: &mut Env) {
+        match stmt {
+            Stmt::Spawn { .. } => return,
+            Stmt::ParFor { start, end, .. } => {
+                self.expr(start, env);
+                self.expr(end, env);
+                return;
+            }
+            Stmt::Return { value, .. } => match value {
+                Some(e) if expr_always_terminates(e) => {}
+                Some(e) => self.values.push(self.types.expr_ty(e, &lookup(env))),
+                None => self.values.push(Some(TypeExpr::Unit)),
+            },
+            _ => {}
+        }
+        self.walk_stmt(stmt, env);
+    }
+}
+
 struct Typer<'a, 'e> {
     types: &'a DeclaredTypes,
     outer: &'a dyn Fn(&str) -> VarTy,
@@ -1032,6 +1080,30 @@ impl<'e> Typer<'_, 'e> {
             Some((_, ty)) => Some(ty.clone()),
             None => (self.outer)(name),
         }
+    }
+
+    fn closure_result(&mut self, body: &'e Expr) -> Option<TypeExpr> {
+        let mut names = BTreeSet::new();
+        crate::opt::concurrent::collect_free_vars_expr(body, &BTreeSet::new(), &mut names);
+        let env = names
+            .iter()
+            .filter_map(|name| {
+                let name = name.strip_prefix("fn:").unwrap_or(name);
+                self.var(name).map(|ty| (name.to_owned(), ty))
+            })
+            .collect();
+        let mut exits = ClosureReturns {
+            types: self.types,
+            values: Vec::new(),
+        };
+        exits.expr(&mut body.clone(), &env);
+        if exits.values.is_empty() {
+            return self.expr(body);
+        }
+        if !expr_always_terminates(body) {
+            exits.values.push(self.expr(body));
+        }
+        self.types.join(exits.values)
     }
 
     fn expr(&mut self, e: &'e Expr) -> Option<TypeExpr> {
@@ -1180,7 +1252,7 @@ impl<'e> Typer<'_, 'e> {
                     (name.as_str(), Some(TypeExpr::Named(closure_param(nth))))
                 };
                 self.locals.extend(params.iter().enumerate().map(param));
-                let ret = self.expr(body);
+                let ret = self.closure_result(body);
                 self.locals.truncate(outer);
                 // A variant literal returns the enum, not another generic argument
                 // named after the variant (e.g. Option<bool><Some>).
@@ -1404,7 +1476,7 @@ impl<'e> Typer<'_, 'e> {
                 let gets = gets.into_iter().map(Some);
                 self.locals
                     .extend(params.iter().map(String::as_str).zip(gets));
-                let ret = self.expr(body);
+                let ret = self.closure_result(body);
                 self.locals.truncate(outer);
                 ret
             }

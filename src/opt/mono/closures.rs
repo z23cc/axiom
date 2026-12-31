@@ -571,10 +571,10 @@ impl<'t> Closures<'t> {
             );
         };
         let tys: Vec<_> = tys.iter().map(|ty| self.variable_ty(ty)).collect();
+        let scope = self.closure_scope(closure, &tys);
         let ret = self
-            .closure_scope(closure, &tys)
-            .locals
-            .ty_of(&closure.body);
+            .types
+            .closure_result(&closure.body, &|name| scope.locals.vars.get(name).cloned());
         let Some(ret) = ret else {
             return Err("the type that the closure returns is not known".into());
         };

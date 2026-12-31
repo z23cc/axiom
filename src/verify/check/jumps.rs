@@ -81,7 +81,12 @@ impl Checker<'_> {
                 );
             }
         }
-        ty.clone()
+        returned
+            .values()
+            .filter(|((guess, _), _)| !guess)
+            .fold(ty.clone(), |joined, ((_, other), _)| {
+                self.join_branch_types(joined, other.clone())
+            })
     }
 
     fn run_body<T>(&mut self, body: Body, check: impl FnOnce(&mut Self) -> T) -> (T, Body) {
