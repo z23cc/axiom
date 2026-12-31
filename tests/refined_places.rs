@@ -217,34 +217,32 @@ fn effects(body: &str) -> &str {
     }
 }
 
-/// The places that the interpreter runs and the other engines refuse, with or without a condition:
-/// they have no vector of an enum or of a vector and no `insert` of a struct so far.
-const INTERPRETER_ONLY: &[&str] = &[
-    "vec of some",
-    "alias, vec in vec push",
-    "alias, vec in vec lit",
-    "insert row",
-];
-
-/// The same for Wasm, which has no tables.
-const NOT_ON_WASM: &[&str] = &[
-    "vec of some",
-    "alias, vec in vec push",
-    "alias, vec in vec lit",
-    "insert row",
-    "insert",
-    "column",
-    "column +=",
-];
+/// Whether `engine` refuses the one of `PLACES` or `PROGRAMS` with this name, also without a
+/// condition. The interpreter runs them all.
+fn refuses(engine: &str, name: &str) -> bool {
+    match name {
+        "insert row" | "a method of a part of a result" | "a row with a generic column" => {
+            engine != "interpreter"
+        }
+        "the only column is a struct" => !["interpreter", "./llvm"].contains(&engine),
+        // Wasm has no tables, and no vector of an enum or of a vector.
+        "insert"
+        | "column"
+        | "column +="
+        | "vec of some"
+        | "alias, vec in vec push"
+        | "alias, vec in vec lit"
+        | "a vector without a type" => engine == "Wasm",
+        _ => false,
+    }
+}
 
 type Places = Vec<(&'static str, &'static str)>;
 
-/// The places that an engine runs, and the ones that it refuses.
-fn split(refused: &[&str]) -> (Places, Places) {
-    let runs = |(name, _): &(&str, &str)| !refused.contains(name);
-    let (runs, others) = PLACES.iter().copied().partition::<Vec<_>, _>(runs);
-    assert_eq!(others.len(), refused.len());
-    (runs, others)
+/// The places that `engine` runs, and the ones that it refuses.
+fn split(engine: &str) -> (Places, Places) {
+    let runs = |(name, _): &(&str, &str)| !refuses(engine, name);
+    PLACES.iter().copied().partition(runs)
 }
 
 /// Faults for another reason than a condition, if the wrong value 1000 gets here.
@@ -295,7 +293,7 @@ fn the_jit_checks_each_place() {
         let module = parse_module(&(source + &entry)).unwrap();
         jit_run_native_entry(&module, "e").map(|_| ())
     };
-    let (places, refused) = split(INTERPRETER_ONLY);
+    let (places, refused) = split("JIT");
     for (nth, (name, _)) in places.iter().enumerate() {
         assert_eq!(run(&places, nth, 50), Ok(()), "{name}");
         match run(&places, nth, 1000) {
@@ -356,15 +354,14 @@ fn the_native_engines_check_each_place() {
         }
         parse_module(&(source + "0 }")).unwrap()
     };
-    let (places, refused) = split(INTERPRETER_ONLY);
-    let module = program(&places);
     let root = folder("table");
     for (engine, build) in native_engines() {
-        for place in &refused {
-            let built = build(&program(&[*place]), &root.join("refused"));
-            assert!(built.is_err(), "{engine}, {}", place.0);
+        let (places, refused) = split(engine);
+        for place in refused {
+            let built = build(&program(&[place]), &root.join("refused"));
+            assert!(built.is_err(), "{engine} runs it: {}", place.0);
         }
-        build(&module, &root.join(engine)).unwrap();
+        build(&program(&places), &root.join(engine)).unwrap();
         for (nth, (name, _)) in places.iter().enumerate() {
             for (x, code) in [("50", 0), ("1000", 102)] {
                 let mut command = Command::new(engine);
@@ -790,15 +787,6 @@ fn a_program_checks_the_places_that_its_shape_can_hide() {
                 "assertion failed",
             ),
         };
-        // The other engines refuse these.
-        let interpreter_only = [
-            "a method of a part of a result",
-            "a row with a generic column",
-            "the only column is a struct",
-            "a vector without a type",
-            "get_or",
-        ]
-        .contains(name);
         let uses = if source.contains("table Tab") {
             "uses { Tab }"
         } else {
@@ -810,7 +798,8 @@ fn a_program_checks_the_places_that_its_shape_can_hide() {
                 source.replace("LIMIT", x),
                 main.replace('X', x)
             );
-            let found = verify_module(&parse_module(&source).unwrap());
+            let module = parse_module(&source).unwrap();
+            let found = verify_module(&module);
             let f = found.iter().find(|v| v.fn_name == "f").unwrap();
             let fault = f.counterexample.as_ref().map_or("", |c| &c.fault);
             let is_place = fault.starts_with("refinement_violated");
@@ -818,20 +807,22 @@ fn a_program_checks_the_places_that_its_shape_can_hide() {
                 differences.push(format!("{name}, {x}: {:?} {fault}", f.status));
             }
             let mut found = ends(&format!("program{nth}"), &source);
-            if interpreter_only {
-                for (engine, _, end) in found.drain(1..) {
-                    if end == "assertion failed" || end.parse::<u64>().is_ok() {
-                        differences.push(format!("{name}, {x}, {engine} runs it: {end}"));
-                    }
+            let wasm = match axiom::codegen_wasm::emit_wasm_module(&module, &Default::default()) {
+                Ok(_) => {
+                    let code = "let end; try { end = main().toString(); } catch (e) { end =
+                        e instanceof WebAssembly.RuntimeError ? 'assertion failed' : String(e);
+                    } process.stdout.write(end);";
+                    engines::wasm(&source, code)
                 }
-            } else {
-                let code = "let end; try { end = main().toString(); } catch (e) {
-                    end = e instanceof WebAssembly.RuntimeError ? 'assertion failed' : String(e);
-                } process.stdout.write(end);";
-                found.push(("Wasm", None, engines::wasm(&source, code)));
-            }
+                Err(refused) => format!("refused: {refused}"),
+            };
+            found.push(("Wasm", None, wasm));
             for (engine, _, found) in found {
-                if found != end {
+                if refuses(engine, name) {
+                    if found == "assertion failed" || found.parse::<u64>().is_ok() {
+                        differences.push(format!("{name}, {x}, {engine} runs it: {found}"));
+                    }
+                } else if found != end {
                     differences.push(format!("{name}, {x}, {engine}: {found}"));
                 }
             }
@@ -897,7 +888,13 @@ fn a_right_value_is_not_refused() {
         ),
     ] {
         let source = format!(
-            "{TYPES}impl P {{ fn both(mut self, a: u64, b: u64) -> unit {{ self.a = a; self.b = b; }} }}
+            "module m
+             type Pct = u64 where self <= 100;
+             type Nm = str where self.len() > 0;
+             type Plain = Vec<u64>;
+             struct P {{ a: u64, b: u64 }}
+             type PP = P where self.a <= self.b;
+             impl P {{ fn both(mut self, a: u64, b: u64) -> unit {{ self.a = a; self.b = b; }} }}
              fn main() -> u64 {{ {body} }}"
         );
         engines::agree(&source, value);
@@ -907,7 +904,7 @@ fn a_right_value_is_not_refused() {
 #[test]
 fn wasm_checks_each_place() {
     let after = "Console.print(\"after\");";
-    let (places, refused) = split(NOT_ON_WASM);
+    let (places, refused) = split("Wasm");
     for place in refused {
         let module = parse_module(&functions(&[place], after)).unwrap();
         let built = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default());
