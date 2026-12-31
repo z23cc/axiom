@@ -258,6 +258,15 @@ impl SessionProgram {
         Ok(Self { ws, names })
     }
 
+    // File names need not match declared module names. Never edit the
+    // linked tree: its identifiers and positions can belong to other files.
+    pub(super) fn original(&self, path: &str, text: &str) -> Option<&Module> {
+        self.ws.files.values().find_map(|file| {
+            let (name, source, module) = file.as_ref();
+            (name == Path::new(path) && source == text).then_some(module)
+        })
+    }
+
     pub(super) fn whole(&self) -> &Module {
         &self.ws.merged
     }

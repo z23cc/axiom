@@ -369,9 +369,17 @@ fn replacement_body(body_src: &str) -> Result<Block, String> {
 /// Use one set of original source ranges for disjoint function replacements.
 pub(super) fn replace_bodies(
     src: &str,
-    mut bodies: BTreeMap<&str, impl AsRef<str>>,
+    bodies: BTreeMap<&str, impl AsRef<str>>,
 ) -> Result<String, String> {
-    let mut wanted = parse_source(src)?;
+    replace_parsed_bodies(src, parse_source(src)?, bodies, true)
+}
+
+pub(super) fn replace_parsed_bodies(
+    src: &str,
+    mut wanted: Module,
+    mut bodies: BTreeMap<&str, impl AsRef<str>>,
+    batch: bool,
+) -> Result<String, String> {
     let mut edits = Edits::of(src)?;
     for f in functions(&mut wanted) {
         let Some(text) = bodies.remove(f.name.as_str()) else {
@@ -381,7 +389,9 @@ pub(super) fn replace_bodies(
         let body = replacement_body(text)?;
         let range = edits.block_range(&f.body)?;
         // A comment added to another body must not mask a deletion here.
-        crate::rewrite::keeps_parsed_comments(&src[range.clone()], text)?;
+        if batch {
+            crate::rewrite::keeps_parsed_comments(&src[range.clone()], text)?;
+        }
         edits.replace(range, text.trim());
         f.body = body;
     }

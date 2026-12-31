@@ -130,7 +130,7 @@ impl std::error::Error for CommitError {}
 // Replaying several accepted patches can touch the same function twice.
 // Keep that order, and the order of fills and test appends, on the serial path.
 fn independent_bodies(edits: &[Edit]) -> Option<BTreeMap<&str, BTreeMap<&str, &str>>> {
-    if edits.len() < 2 {
+    if edits.is_empty() {
         return None;
     }
     let mut files = BTreeMap::<&str, BTreeMap<&str, &str>>::new();
@@ -161,7 +161,15 @@ fn validated(
     if let Some(groups) = independent_bodies(edits) {
         for (path, bodies) in groups {
             let text = files.get_mut(path).ok_or("missing edit target")?;
-            *text = crate::patch::replace_bodies(text, bodies)?;
+            let original = before
+                .original(path, text)
+                .ok_or("edit source does not match analysis")?;
+            *text = crate::patch::replace_parsed_bodies(
+                text,
+                original.clone(),
+                bodies,
+                edits.len() > 1,
+            )?;
         }
     } else {
         let mut added_tests = BTreeSet::new();
