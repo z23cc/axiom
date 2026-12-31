@@ -83,7 +83,7 @@ impl Verification {
         db: &mut crate::incremental::IncrementalDb,
         m: &Module,
     ) -> (Self, usize, usize, usize) {
-        let inc = db.check_incremental(m);
+        let inc = db.check_in_place(m);
         let verification = Self {
             tier0: inc.tier0,
             tier1: inc.verifications,

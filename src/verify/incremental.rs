@@ -105,6 +105,14 @@ pub struct IncrementalCheckReport {
     pub elapsed_us: u128,
 }
 
+pub(crate) struct CheckOutcome {
+    pub tier0: CheckResult,
+    pub verifications: Vec<FnVerification>,
+    pub z3_invocations: usize,
+    pub cache_hits: usize,
+    pub early_cutoffs: usize,
+}
+
 #[derive(Debug, Clone)]
 struct VerifiedSource {
     source: Arc<str>,
@@ -151,9 +159,9 @@ pub struct IncrementalDb {
     proof_cache: Arc<ProofIndex>,
     proof_cache_changed: bool,
     /// Tracks previous `spec_hash` per symbol to count genuine Early Cutoff events
-    last_spec_hashes: BTreeMap<String, String>,
+    last_spec_hashes: Arc<BTreeMap<String, String>>,
     /// Tracks previous `full_hash` per symbol
-    last_full_hashes: BTreeMap<String, String>,
+    last_full_hashes: Arc<BTreeMap<String, String>>,
     // Disk entries alone never describe a checked snapshot.
     last_complete: bool,
 }
@@ -216,8 +224,8 @@ impl IncrementalDb {
                     };
                     let checked = parts[4].parse().unwrap_or(0);
                     let proven = parts[5].parse().unwrap_or(0);
-                    db.last_spec_hashes.insert(name.clone(), spec_hash.clone());
-                    db.last_full_hashes.insert(name.clone(), full_hash.clone());
+                    Arc::make_mut(&mut db.last_spec_hashes).insert(name.clone(), spec_hash.clone());
+                    Arc::make_mut(&mut db.last_full_hashes).insert(name.clone(), full_hash.clone());
                     Arc::make_mut(&mut db.proof_cache).insert(
                         Arc::new((name, full_hash.clone())),
                         Arc::new(CachedProof {
@@ -326,8 +334,24 @@ impl IncrementalDb {
     }
 
     pub fn check_incremental(&mut self, m: &Module) -> IncrementalCheckReport {
-        self.source = None;
         let t0 = Instant::now();
+        let outcome = self.check_in_place(m);
+        IncrementalCheckReport {
+            module_name: m.name.clone(),
+            tier0: outcome.tier0,
+            verifications: outcome.verifications,
+            spec_hashes: (*self.last_spec_hashes).clone(),
+            full_hashes: (*self.last_full_hashes).clone(),
+            z3_invocations: outcome.z3_invocations,
+            cache_hits: outcome.cache_hits,
+            early_cutoffs: outcome.early_cutoffs,
+            elapsed_us: t0.elapsed().as_micros(),
+        }
+    }
+
+    /// Session checks need the outcome but do not export a copy of the hash tables.
+    pub(crate) fn check_in_place(&mut self, m: &Module) -> CheckOutcome {
+        self.source = None;
         let tier0 = check_module(m);
         let m = &*with_concrete_types(m);
         let keys = proof_keys(m);
@@ -432,19 +456,15 @@ impl IncrementalDb {
         self.last_complete = !tier0.has_errors()
             && verifications.len() == full_hashes.len()
             && verifications.iter().all(|v| cacheable(&v.status));
-        self.last_spec_hashes.clone_from(&spec_hashes);
-        self.last_full_hashes.clone_from(&full_hashes);
+        self.last_spec_hashes = Arc::new(spec_hashes);
+        self.last_full_hashes = Arc::new(full_hashes);
 
-        IncrementalCheckReport {
-            module_name: m.name.clone(),
+        CheckOutcome {
             tier0,
             verifications,
-            spec_hashes,
-            full_hashes,
             z3_invocations,
             cache_hits,
             early_cutoffs,
-            elapsed_us: t0.elapsed().as_micros(),
         }
     }
 }
@@ -464,9 +484,17 @@ mod current_proofs {
         let mut base = IncrementalDb::new();
         let first = base.check_incremental(&program(1));
         let mut draft = base.clone();
+        assert!(Arc::ptr_eq(&base.last_full_hashes, &draft.last_full_hashes));
+        assert!(Arc::ptr_eq(&base.last_spec_hashes, &draft.last_spec_hashes));
         assert_eq!(draft.check_incremental(&program(1)).cache_hits, 2);
         assert!(Arc::ptr_eq(&base.proof_cache, &draft.proof_cache));
-        let edited = draft.check_incremental(&program(2));
+        let edited = draft.check_in_place(&program(2));
+        assert_eq!(*base.last_full_hashes, first.full_hashes);
+        assert_ne!(*draft.last_full_hashes, first.full_hashes);
+        assert_eq!(*base.last_spec_hashes, first.spec_hashes);
+        let cold = IncrementalDb::new().check_incremental(&program(2));
+        assert_eq!(*draft.last_spec_hashes, cold.spec_hashes);
+        assert_eq!(*draft.last_full_hashes, cold.full_hashes);
         assert_eq!(edited.cache_hits, 1);
         let fixed = ("fixed".to_owned(), first.full_hashes["fixed"].clone());
         assert!(Arc::ptr_eq(
