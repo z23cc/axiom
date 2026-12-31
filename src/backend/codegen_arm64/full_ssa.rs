@@ -29,6 +29,21 @@ use layout::*;
 fn emission_order(ssa: &SsaFn) -> Vec<BlockId> {
     let mut order = Vec::with_capacity(ssa.blocks.len());
     let mut seen = vec![false; ssa.blocks.len()];
+    // Keep the entry guard: a preheader still jumps to the test, but a
+    // latch can now fall through to it and branch back to the loop body.
+    let mut defer = vec![false; ssa.blocks.len()];
+    for (_, header, body) in ssa.detect_natural_loops() {
+        if let Terminator::Branch {
+            then_bb, else_bb, ..
+        } = ssa.blocks[header].term
+        {
+            defer[header] = header != 0
+                && body.contains(&then_bb)
+                && !body.contains(&else_bb)
+                && ssa.blocks[then_bb].phis.is_empty()
+                && ssa.blocks[else_bb].phis.is_empty();
+        }
+    }
     let mut pending = Vec::new();
     for root in 0..ssa.blocks.len() {
         if seen[root] {
@@ -36,6 +51,13 @@ fn emission_order(ssa: &SsaFn) -> Vec<BlockId> {
         }
         pending.push(root);
         while let Some(id) = pending.pop() {
+            if std::mem::take(&mut defer[id]) {
+                if let Terminator::Branch { then_bb, .. } = ssa.blocks[id].term {
+                    pending.push(id);
+                    pending.push(then_bb);
+                    continue;
+                }
+            }
             if std::mem::replace(&mut seen[id], true) {
                 continue;
             }
