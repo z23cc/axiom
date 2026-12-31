@@ -98,16 +98,23 @@ impl Studio {
             let page = STUDIO_HTML.as_bytes();
             return http::respond(stream, "200 OK", "text/html; charset=utf-8", page);
         }
-        let folder = Scratch::new().map_err(io::Error::other)?;
+        let reply = self.answer(&request).into_json();
+        http::respond(stream, "200 OK", "application/json", reply.as_bytes())
+    }
+
+    fn answer(&self, request: &Request) -> worker::Outcome {
+        let folder = match Scratch::new() {
+            Ok(folder) => folder,
+            Err(e) => {
+                let (result, output) = (Err(e), String::new());
+                return worker::Outcome { result, output };
+            }
+        };
         let place = folder.path().display();
         let work = format!("{} {place}\n{}", request.path, request.body);
-        let one = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = self.work.lock().unwrap_or_else(|e| e.into_inner());
         // A native program can leave processes behind. They end with the worker.
-        let outcome = Worker::new(vec!["studio".into()]).ask(&work, Some(worker::REQUEST));
-        drop(one);
-        drop(folder);
-        let reply = outcome.into_json();
-        http::respond(stream, "200 OK", "application/json", reply.as_bytes())
+        Worker::new(vec!["studio".into()]).ask(&work, Some(worker::REQUEST))
     }
 
     /// The page itself is public on this machine. Everything else needs the token of the start URL.

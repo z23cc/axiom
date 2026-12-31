@@ -17,7 +17,19 @@ pub(crate) fn own_user() -> u32 {
 
 /// A folder that no other user can read or change. It stays there for the next run.
 pub(crate) fn own_folder() -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("axiom-{}", own_user()));
+    let shared = std::env::temp_dir();
+    let place = shared.display();
+    let unusable = |e| format!("no temporary files in '{place}': {e}");
+    // A link in the path could get another target later.
+    let shared = shared.canonicalize().map_err(unusable)?;
+    let found = fs::metadata(&shared).map_err(unusable)?;
+    let sticky = found.mode() & 0o1000 != 0;
+    if ![0, own_user()].contains(&found.uid()) || (found.mode() & 0o022 != 0 && !sticky) {
+        return Err(format!(
+            "no temporary files in '{place}': other users can replace what is in it; set TMPDIR to another folder"
+        ));
+    }
+    let dir = shared.join(format!("axiom-{}", own_user()));
     let fault = |e| format!("no private folder at {}: {e}", dir.display());
     match create(&dir) {
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {}

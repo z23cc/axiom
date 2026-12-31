@@ -742,15 +742,13 @@ fallback:\n\
 /// avoiding redundant archive writes on every native/fast build.
 pub fn cached_runtime_archive_path() -> Result<PathBuf, String> {
     static RUNTIME: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libaxiom_rt.a"));
-    static CACHED_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    if let Some(p) = CACHED_PATH.get() {
-        if p.exists() {
-            return Ok(p.clone());
-        }
-    }
-    let hash = crate::util::sha256::sha256_hex(RUNTIME);
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let name = NAME.get_or_init(|| {
+        let hash = crate::util::sha256::sha256_hex(RUNTIME);
+        format!("axiom_rt_cache_{}.a", &hash[..16])
+    });
     let folder = crate::util::own_folder::own_folder()?;
-    let target = folder.join(format!("axiom_rt_cache_{}.a", &hash[..16]));
+    let target = folder.join(name);
     if !target.exists() {
         static WRITE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = WRITE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -764,7 +762,6 @@ pub fn cached_runtime_archive_path() -> Result<PathBuf, String> {
             }
         }
     }
-    let _ = CACHED_PATH.set(target.clone());
     Ok(target)
 }
 
