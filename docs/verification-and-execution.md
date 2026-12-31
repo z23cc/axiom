@@ -344,7 +344,11 @@ Declare an `extern fn` with the number types of its C prototype: `i32` for `int`
 
 ### What a container keeps
 
-A vector owns its elements, and a map owns its values. When the type of `x` needs an owner (a vector, a map, a channel, or a struct or enum that has one of these or a `drop`), `v.push(x)`, `v.set(i, x)`, `v[i] = x`, `m.set(k, x)`, `m[k] = x` and the literal `[x]` move `x` into the container. A later use of `x`, or of another name for the same value, is the error `AFFINE_USE_AFTER_MOVE`. A vector or a map in a variable can get a new value after that: `rows.push(row); row = Vec.new();`.
+An unannotated literal beginning with an `i64` value, such as `[-8]`, infers `Vec<i64>`. A bare `Vec.new()` can also infer this type when its first use is a direct `push` of an `i64` in the same block. Specify the element type when the first write happens in a branch or another function.
+
+A function can mutate a row in place with `push`. If it can replace the row itself, passing `mut rows[i]` reports `CHANGE_OF_COPY`. Assign the new row directly with `rows[i] = [7, 8, 9]`.
+
+A vector owns its elements, and a map owns its values. For supported element types, when the type of `x` needs an owner (a vector, a map, a channel, or a struct or enum that has one of these or a `drop`), `v.push(x)`, `v.set(i, x)`, `v[i] = x`, `m.set(k, x)`, `m[k] = x` and the literal `[x]` move `x` into the container. A later use of `x`, or of another name for the same value, is the error `AFFINE_USE_AFTER_MOVE`. A vector or a map in a variable can get a new value after that: `rows.push(row); row = Vec.new();`.
 
 A value that is only borrowed cannot go into a container, because it already has an owner. The error is `MVS_MOVE_FROM_BORROW`. Borrowed values are a parameter without `take`, a field of a struct, an element (`v[i]`, `v.get(i)`), the variable of a `for` over a vector, and the parameters and captures of a closure. A variable that gets one of these with `y = x` borrows it too. Take the value over, or keep a copy:
 
