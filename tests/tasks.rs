@@ -1113,7 +1113,7 @@ fn an_outer_variable_keeps_what_a_parallel_branch_gives_it() {
             "let k = 1; let mut a: Option<u64> = None; let mut b: E = new E.A { n: 2 };
              parallel { if k == 1 { a = Some(7); } if k == 1 { b = E.B; } }
              let x = match a { Some(n) => n, None => 0 };
-             let y = match b { E.A(s) => s.n, E.B => 5 };
+             let y = match b { E.A as s => s.n, E.B => 5 };
              x * 10 + y",
             75,
         ),
@@ -1419,7 +1419,7 @@ fn a_parallel_body_reads_every_kind_of_value_of_its_parent() {
         (
             "let t = (3, 4); let e: E = new E.A { n: 4 }; let mut s = 0;
              par_for i in 0..1500 reduce(+: s) {
-                 let (a, b) = t; s += a * b + match e { E.A(v) => v.n, E.B => 0 };
+                 let (a, b) = t; s += a * b + match e { E.A as v => v.n, E.B => 0 };
              }
              s",
             24000,
@@ -1443,7 +1443,7 @@ fn a_parallel_body_reads_every_kind_of_value_of_its_parent() {
              let k = 1; let mut a = 0; let mut b = 0; let mut c = 0; let mut d = 0;
              parallel {
                  if k == 1 { a = p.x + p.y; }
-                 if k == 1 { b = match e { E.A(v) => v.n, E.B => 0 }; }
+                 if k == 1 { b = match e { E.A as v => v.n, E.B => 0 }; }
                  if k == 1 { c = match o { Some(n) => n, None => 0 }; }
                  if k == 1 { let (x, y) = t; d = x + y; }
              }

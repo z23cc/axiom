@@ -191,8 +191,8 @@ let x = (if v.len()>1 { 1 } else { 2 }).max(3);
      kept
 b\t\"\\";
   let n = [i64.MIN, u64.MAX, 0xFF, 1_000]; let q = ?; let z = ?name ;
-  Box<(u64, u64)>.field; match x { St<Box<(u64, u64)>> => 1, St<A | B>(q) => 2, St<A | B>.C => 3 };
-  match (new Empty {}) { Some(_) => 1, None => 2 , Ok(v) if v.x > 1 => 1 Opt<u64>.Some(q) | St<Open>(q) => - - 1, St<Open> => 5, -3..=-1 => 2, "a\"\n" => 3, (1, _) => 4 };
+  Box<(u64, u64)>.field; match x { St<Box<(u64, u64)>> => 1, St<A | B> as q => 2, St<A | B>.C => 3 };
+  match (new Empty {}) { Some(_) => 1, None => 2 , Ok(v) if v.x > 1 => 1 Opt<u64>.Some as q | St<Open> as q => - - 1, St<Open> => 5, -3..=-1 => 2, "a\"\n" => 3, (1, _) => 4 };
   handle g(1)? with E { op(a) => a, stop => 0 }.x;
   @server { 1 }; @edge { 2 }; audit declassify(sanitize(taint(x))); old(x); comptime(1 + 2);
   t.0 = 3; t.0.1; (0..10).len();  x = a - b - c * (d - e) +% f << 2 & 1 | 7 ^ 3; !!a;
@@ -411,18 +411,18 @@ const GRAMMAR: &[(char, &[&str], &[&str])] = &[
     (
         'p',
         &[
-            "_", "1", "-2", "true", "\"s\"", "None", "let v#", "Some(v#)", "Ok(_)", "T.A", "T.A(v#)",
+            "_", "1", "-2", "true", "\"s\"", "None", "let v#", "Some(v#)", "Ok(_)", "T.A", "T.A as v#",
         ],
         &[
             "($p, $p)",
             "($p, $p, $p)",
             "1 | -3..=-2 | 5..9",
-            "Some(v#) | T.B(v#)",
-            "T<S>(v#)",
+            "Some(v#) | T.B as v#",
+            "T<S> as v#",
             "T<$t>",
-            "Opt<$t>.Some(v#)",
+            "Opt<$t>.Some as v#",
             "lib::Opt<$t, $t>.A",
-            "lib::T<S>(_)",
+            "lib::T<S>",
         ],
     ),
     (
@@ -605,7 +605,7 @@ fn a_program_of_several_modules_survives_printing() {
             pub enum S { A, B { p: P<S> } }
             pub table T { k: Key<T>, s: Secret<Bob, Vec<P<S>>> }
             pub fn p() -> P<S> { new P<S> { v: S.A, f: |g, x| (x, S.A) } }
-            pub fn f(s: S) -> u64 { match s { S.A => 1, S.B(b) => 2 } }
+            pub fn f(s: S) -> u64 { match s { S.A => 1, S.B as b => 2 } }
             impl P<u64> { fn g(self) -> u64 { self.v } }
             test \"a\" { let (a, b) = (1, 2); assert(f(S.A) == a); }";
         let main = "module main

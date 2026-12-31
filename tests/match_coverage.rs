@@ -111,7 +111,7 @@ fn a_pattern_has_the_type_of_the_value() {
         ("bool pattern", "fn f(x: u64 | bool) -> u64 { match x { true => 1, _ => 4 } }"),
         ("pattern Valve.Shut", "fn f() -> u64 { let d = Door.Shut; match d { Valve.Shut => 1, Valve.Open => 9 } }"),
         ("pattern Valve.Shut", "fn f(d: Door) -> u64 { match d { Valve.Shut => 1, _ => 9 } }"),
-        ("pattern Q.A", "fn f(p: P) -> u64 { match p { Q.A(a) => a.x, _ => 4 } }"),
+        ("pattern Q.A", "fn f(p: P) -> u64 { match p { Q.A as a => a.x, _ => 4 } }"),
         ("pattern Option<u64>.Some","fn f() -> u64 { let v = [1, 2]; match v.find(|x| x > 1) { Option<u64>.Some as s => s.value, Option<u64>.None => 9 } }"),
         ("pattern Option<u64>.Some","fn f(o: Option<str>) -> u64 { match o { Option<u64>.Some as s => s.value, _ => 4 } }"),
     ] {
@@ -127,7 +127,7 @@ fn a_pattern_has_the_type_of_the_value() {
         (
             "PATTERN_BINDING",
             "`a` names a value",
-            "fn f(q: Q) -> u64 { match q { Q.A(a) | Q.S(a) => 1, _ => 4 } }",
+            "fn f(q: Q) -> u64 { match q { Q.A as a | Q.S as a => 1, _ => 4 } }",
         ),
         (
             "PATTERN_BINDING",

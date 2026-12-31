@@ -1596,7 +1596,7 @@ fn wasm_enum_state_unions_keep_payload_and_refuse_mixed_unions() {
             r#"module m
 enum E { A { x: u64 }, B { y: u64 } }
 fn mk(n: u64) -> E<A> | E<B> { if n == 0 { return new E.A { x: 5 }; } new E.B { y: 6 } }
-fn g(e: E<A> | E<B>) -> u64 { match e { E.A(a) => a.x, E.B(b) => b.y } }
+fn g(e: E<A> | E<B>) -> u64 { match e { E.A as a => a.x, E.B as b => b.y } }
 fn main() -> u64 { let k = mk(1); let j = mk(0); g(k) + g(j) + 1 }"#,
             12_u64,
         ),
@@ -1604,21 +1604,21 @@ fn main() -> u64 { let k = mk(1); let j = mk(0); g(k) + g(j) + 1 }"#,
             r#"module m
 enum E { A { x: u64 }, B { y: u64 } }
 fn mk(n: u64) -> E<A> | E<B> { if n == 0 { return new E.A { x: 5 }; } new E.B { y: 6 } }
-fn main() -> u64 { match mk(0) { E.A(a) => a.x, E.B(b) => b.y } }"#,
+fn main() -> u64 { match mk(0) { E.A as a => a.x, E.B as b => b.y } }"#,
             5_u64,
         ),
         (
             r#"module m
 enum E { A { x: u64 }, B { y: u64 } }
 struct S { e: E<A> | E<B>, n: u64 }
-fn main() -> u64 { let s = new S { e: new E.A { x: 5 }, n: 4 }; s.n + (match s.e { E.A(a) => a.x, E.B(b) => b.y }) }"#,
+fn main() -> u64 { let s = new S { e: new E.A { x: 5 }, n: 4 }; s.n + (match s.e { E.A as a => a.x, E.B as b => b.y }) }"#,
             9_u64,
         ),
         (
             r#"module m
 enum E { A { x: u64 }, B { y: u64 } }
 fn mk(n: u64) -> E<A> | E<B> { if n == 0 { return new E.A { x: 5 }; } new E.B { y: 6 } }
-fn g(k: u64, e: E<A> | E<B>) -> u64 { match e { E.A(a) => a.x, E.B(b) => b.y } }
+fn g(k: u64, e: E<A> | E<B>) -> u64 { match e { E.A as a => a.x, E.B as b => b.y } }
 fn main() -> u64 { g(9, mk(1)) }"#,
             6_u64,
         ),
@@ -1635,7 +1635,7 @@ fn main() -> u64 { g(9, mk(6)) }"#,
 enum E { A { x: u64 }, B { y: u64 } }
 fn mk(n: u64) -> E<A> | E<B> { if n == 0 { return new E.A { x: 5 }; } new E.B { y: 6 } }
 fn pick(n: u64) -> E<A> | E<B> { match n { 0 => mk(0), _ => mk(1) } }
-fn g(e: E<A> | E<B>) -> u64 { match e { E.A(a) => a.x, E.B(b) => b.y + 100 } }
+fn g(e: E<A> | E<B>) -> u64 { match e { E.A as a => a.x, E.B as b => b.y + 100 } }
 fn main() -> u64 { g(pick(0)) * 1000 + g(pick(1)) }"#,
             5106_u64,
         ),
@@ -1692,7 +1692,7 @@ type Any = Live | Conn<Gone>;
 struct Link { a: u64, c: Any }
 fn mk(n: u64) -> Live { if n > 2 { return new Conn.Open { n: n }; } new Conn.Shut { why: \"abc\" } }
 fn any(n: u64) -> Any { if n == 0 { return Conn.Gone; } mk(n) }
-fn score(c: Any) -> u64 { match c { Conn.Open(o) => o.n, Conn.Shut(w) => w.why.len(), Conn.Gone => 9 } }
+fn score(c: Any) -> u64 { match c { Conn.Open as o => o.n, Conn.Shut as w => w.why.len(), Conn.Gone => 9 } }
 fn field(l: Link) -> u64 { l.a * 10 + score(l.c) }
 fn some(o: Option<Live>) -> u64 { match o { Some(c) => score(c), None => 1 } }
 fn ok(n: u64) -> Result<Live, str> { if n > 9 { return Err(\"no\"); } let c = mk(n); Ok(c) }";
@@ -1712,7 +1712,7 @@ type Live = Conn<Open> | Conn<Shut>;
 type Any = Live | Conn<Gone>;
 struct Link { a: u64, c: Any }
 fn mk(n: u64) -> Any { if n > 2 { return new Conn.Open { n: n, s: "xy" }; } if n == 2 { return Conn.Gone; } new Conn.Shut { why: "abc" } }
-fn score(c: Any) -> u64 { match c { Conn.Open(o) => o.n + o.s.len(), Conn.Shut(w) => w.why.len(), Conn.Gone => 9 } }
+fn score(c: Any) -> u64 { match c { Conn.Open as o => o.n + o.s.len(), Conn.Shut as w => w.why.len(), Conn.Gone => 9 } }
 fn field(l: Link) -> u64 { l.a * 10 + score(l.c) }
 fn main() -> u64 { score(mk(5)) * 10000 + score(mk(1)) * 1000 + score(mk(2)) * 100 + field(new Link { a: 3, c: mk(4) }) }"#;
     runs(wide, &[ALL[0], ALL[ALL.len() - 1]], "73936");
@@ -1723,7 +1723,7 @@ fn main() -> u64 { score(mk(5)) * 10000 + score(mk(1)) * 1000 + score(mk(2)) * 1
 fn a_compiled_union_of_states_frees_what_it_owns() {
     for turn in [
         "t += size(mk(i));",
-        "t += match mk(i) { R.Has(h) => h.v.len(), R.Not(w) => w.why.len() };",
+        "t += match mk(i) { R.Has as h => h.v.len(), R.Not as w => w.why.len() };",
         "let b = new Link { c: mk(i) }; t += size(b.c);",
         "let c = mk(i); if i < 5 { t += i + 1; }",
     ] {
@@ -1733,7 +1733,7 @@ typestate R {{ Has {{ v: Vec<u64> }}, Not {{ why: str }} }}
 type Either = R<Has> | R<Not>;
 struct Link {{ c: Either }}
 fn mk(n: u64) -> R<Has> | R<Not> {{ if n > 2 {{ return new R.Has {{ v: [n, n] }}; }} new R.Not {{ why: "abc" }} }}
-fn size(c: Either) -> u64 {{ match c {{ R.Has(h) => h.v.len(), R.Not(w) => w.why.len() }} }}
+fn size(c: Either) -> u64 {{ match c {{ R.Has as h => h.v.len(), R.Not as w => w.why.len() }} }}
 fn main() -> u64 uses {{ Mem }} {{ let m = Mem.live_allocs(); let mut t = 0; for i in 0..6 {{ {turn} }} t * 100 + Mem.live_allocs() - m }}"#
         );
         runs(&source, &ALL[1..], "1500");
@@ -1762,8 +1762,8 @@ fn given(g: fn(Pair) -> u64, p: Pair) -> u64 { g(p) }
 fn made(g: fn(u64) -> Pair, n: u64) -> u64 { let p = g(n); p.a * 10 + p.b }
 fn real(g: fn(Real) -> Real, x: Real) -> Real { g(x) }";
     for (body, value) in [
-        ("state(|c| match c { Conn.Open(o) => o.n, Conn.Shut(w) => w.why.len(), Conn.Gone => 9 }, 5)", 5),
-        ("variant(|e| match e { E.A(a) => a.x, E.B => 1 }, 5)", 5),
+        ("state(|c| match c { Conn.Open as o => o.n, Conn.Shut as w => w.why.len(), Conn.Gone => 9 }, 5)", 5),
+        ("variant(|e| match e { E.A as a => a.x, E.B => 1 }, 5)", 5),
         ("given(|p| p.a * 10 + p.b, new P { a: 4, b: 2 })", 42),
         ("made(|n| new P { a: n, b: 2 }, 4)", 42),
         ("if real(|x| x * 2.0, 1.5) == 3.0 { 42 } else { 1 }", 42),
@@ -1886,7 +1886,7 @@ enum E { A { x: u64 }, B { y: u64 }, C }
 fn place(p: (u64, u64, u64)) -> u64 { match p { (1, let x, _) | (_, 1, let x) | (let x, _, 1) => x, _ => 0 } }
 fn swap(p: (u64, u64, u64)) -> u64 { match p { (1, let x, let y) | (2, let y, let x) => x * 10 + y, _ => 0 } }
 fn guard(p: (u64, u64, u64)) -> u64 { match p { (1, let x, let y) | (let x, 1, let y) if x > 1 => x * 10 + y, (_, let x, _) => x } }
-fn state(e: E, n: u64) -> u64 { match (e, n) { (E.A(a), 1) | (E.A(a), 2) if a.x > 5 => a.x, (E.A(_), let k) | (E.C, let k) => k, (E.B(b), let k) => b.y + k } }
+fn state(e: E, n: u64) -> u64 { match (e, n) { (E.A as a, 1) | (E.A as a, 2) if a.x > 5 => a.x, (E.A, let k) | (E.C, let k) => k, (E.B as b, let k) => b.y + k } }
 fn deep(p: (u64, (u64, u64))) -> u64 { match p { (1, (let x, _)) | (2, (_, let x)) => x, (_, (1, let x) | (let x, 1)) => x * 10, _ => 0 } }
 fn hide(p: (u64, u64)) -> u64 {
     let x = 100;
@@ -1915,11 +1915,11 @@ fn main() -> u64 {
             "3600",
         ),
         (
-            "(e, n) { (E.A(a), 3) | (E.A(a), 4) => a.v.len() * 10, (_, let z) => z }",
+            "(e, n) { (E.A as a, 3) | (E.A as a, 4) => a.v.len() * 10, (_, let z) => z }",
             "4800",
         ),
         (
-            "(e, n) { (E.A(a), 3) | (E.A(a), 4) if a.v.get(0) > 3 => a.v.len() * 10, (_, let z) => z }",
+            "(e, n) { (E.A as a, 3) | (E.A as a, 4) if a.v.get(0) > 3 => a.v.len() * 10, (_, let z) => z }",
             "3100",
         ),
     ] {
@@ -1927,7 +1927,7 @@ fn main() -> u64 {
             r#"module m
 enum E {{ A {{ v: Vec<u64> }}, B }}
 fn mk(n: u64) -> E {{ if n == 0 {{ E.B }} else {{ new E.A {{ v: [n, n + 1] }} }} }}
-fn size(e: E) -> u64 {{ match e {{ E.A(a) => a.v.len(), E.B => 0 }} }}
+fn size(e: E) -> u64 {{ match e {{ E.A as a => a.v.len(), E.B => 0 }} }}
 fn score(take e: E, n: u64) -> u64 {{ match {score} }}
 fn main() -> u64 uses {{ Mem }} {{ let m = Mem.live_allocs(); let mut t = 0; for i in 0..6 {{ t += score(take mk(i), i); }} t * 100 + Mem.live_allocs() - m }}"#
         );
@@ -1943,14 +1943,14 @@ fn alternatives_of_a_pattern_bind_values_of_one_type() {
     };
     let program = |a: &str, b: &str, arm: &str, main: &str| {
         [
-            ("e", "E.A(v) | E.B(v)"),
-            ("(e, n)", "(E.A(v), 1) | (E.B(v), _)"),
+            ("e", "E.A as v | E.B as v"),
+            ("(e, n)", "(E.A as v, 1) | (E.B as v, _)"),
         ]
         .map(|(value, alternatives)| {
             format!(
                 "module m
 enum E {{ A {{ {a} }}, B {{ {b} }}, C }}
-fn which(e: E) -> u64 {{ match e {{ E.A(a) => 1, E.B(b) => 2, E.C => 7 }} }}
+fn which(e: E) -> u64 {{ match e {{ E.A as a => 1, E.B as b => 2, E.C => 7 }} }}
 fn f(e: E, n: u64) -> u64 {{ match {value} {{ {alternatives} => {arm}, _ => 0 }} }}
 fn main() -> u64 {{ {main} }}"
             )
@@ -2107,7 +2107,7 @@ fn wasm_refuses_nested_mixed_enum_union() {
 enum E1 { A { x: u64 }, B { y: u64 } }
 enum E2 { C { z: u64 }, D { w: u64 } }
 type U1 = E1<A> | E1<B>;
-fn f(x: U1 | E2<C>) -> u64 { match x { E1.A(a) => a.x, E1.B(b) => b.y, E2.C(c) => c.z + 100 } }
+fn f(x: U1 | E2<C>) -> u64 { match x { E1.A as a => a.x, E1.B as b => b.y, E2.C as c => c.z + 100 } }
 fn main() -> u64 { f(new E2.C { z: 7 }) }
 "#;
     let module = axiom::parser::parse_module(source).unwrap();
@@ -2128,7 +2128,7 @@ fn wasm_unit_fields_do_not_overrun_page() {
             r#"module m
 enum E { A { x: u64, u: () }, B }
 fn mk(n: u64) -> E { new E.A { x: n, u: () } }
-fn main() -> u64 { let mut s = 0; for i in 0..9000 { s = s + (match mk(i) { E.A(a) => a.x, E.B => 0 }); } s }"#,
+fn main() -> u64 { let mut s = 0; for i in 0..9000 { s = s + (match mk(i) { E.A as a => a.x, E.B => 0 }); } s }"#,
             "40495500",
         ),
         (
@@ -2215,7 +2215,7 @@ fn a_broken_precondition_stops_whoever_calls() {
         ),
         (
             "enum Op { Add { n: u64 }, Nop }
-             fn weight(op: Op) -> u64 { match op { Op.Add(a) => a.n, Op.Nop => 0 } }
+             fn weight(op: Op) -> u64 { match op { Op.Add as a => a.n, Op.Nop => 0 } }
              fn step(op: Op, x: u64) -> u64 requires { weight(op) < 5 } { weight(op) +% x }
              fn both(f: fn(Op, u64) -> u64, n: u64) -> u64 {
                  f(new Op.Add { n: n }, 1) * 100 + f(Op.Nop, 2)
@@ -2579,7 +2579,7 @@ fn a_vector_literal_waits_for_the_operands_on_its_left() {
     // Only the interpreter and LLVM have a variant with more than one field.
     let variant =
         "let e = new E.Some { a: lg(mut c, 1), n: [lg(mut c, 2), 5].len(), b: lg(mut c, 3) };
-        match e { E.Some(s) => c * 1000 + s.a * 100 + s.n * 10 + s.b, E.None => 0 }";
+        match e { E.Some as s => c * 1000 + s.a * 100 + s.n * 10 + s.b, E.None => 0 }";
     runs(
         &logged("enum E { None, Some { a: u64, n: u64, b: u64 } }", variant),
         &[ALL[0], ALL[ALL.len() - 1]],
@@ -2926,7 +2926,7 @@ fn a_local_name_hides_a_callback_or_a_function() {
              let mut t = 0; for f in 0..3 { t += f; } t * 100 + f(1)
          }
          fn param(f: fn(u64) -> u64, x: u64) -> u64 { let g = |f| f * 3; g(x) + f(x) }
-         fn arm(f: fn(u64) -> u64, o: O) -> u64 { match o { O.A(f) => f.x * 2, O.B => f(5) } }
+         fn arm(f: fn(u64) -> u64, o: O) -> u64 { match o { O.A as f => f.x * 2, O.B => f(5) } }
          fn double(x: u64) -> u64 { x * 2 }
          fn local(double: u64) -> u64 { double + 1 }
          fn main() -> u64 {
@@ -3344,7 +3344,7 @@ fn an_or_pattern_matches_the_variants_of_a_generic_enum() {
          }
          fn pair(a: Option<u64>, b: u64) -> u64 { match (a, b) { (None | Some(_), 1) => 1, _ => 2 } }
          fn result(a: Result<u64, u64>) -> u64 { match a { Ok(_) | Err(_) => 1, _ => 0 } }
-         fn own(a: Box<u64>) -> u64 { match a { Box<u64>.Full(_) | Box<u64>.Empty => 1, _ => 2 } }
+         fn own(a: Box<u64>) -> u64 { match a { Box<u64>.Full | Box<u64>.Empty => 1, _ => 2 } }
          fn main() -> u64 {
              let mut r = short(Some(3)) * 10 + short(None);
              r = r * 100 + long(Some(3)) * 10 + long(None);

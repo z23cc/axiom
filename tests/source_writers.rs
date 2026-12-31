@@ -828,7 +828,7 @@ fn main() -> u64 { let j = new Json { v: 3 }; j.v + next(4) }
 import std_math;
 enum Option { No, Yes { v: u64 } }
 fn next(x: u64) -> u64 requires { x < 9 } ensures |r| { r == x + 1 } { ?h }
-fn main() -> u64 { let o = new Option.Yes { v: 3 }; match o { Option.No => 0, Option.Yes(y) => y.v + next(4) } }
+fn main() -> u64 { let o = new Option.Yes { v: 3 }; match o { Option.No => 0, Option.Yes as y => y.v + next(4) } }
 ";
     let mut faults = Vec::new();
     for (main, name) in [(method, "A__get"), (json, "next"), (option, "next")] {

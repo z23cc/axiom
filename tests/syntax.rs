@@ -240,9 +240,12 @@ fn the_names_of_one_list_differ() {
         (pattern("(¶let a, §let a)"), "pattern binding 'a'"),
         (pattern("(¶let a, §(let b, let a))"), "pattern binding 'a'"),
         (pattern("(_, (¶let a, §let a))"), "pattern binding 'a'"),
-        (pattern("(¶S.A(p), §S.B(p))"), "pattern binding 'p'"),
+        (pattern("(¶S.A as p, §S.B as p)"), "pattern binding 'p'"),
         (pattern("(¶Some(p), §Ok(p))"), "pattern binding 'p'"),
-        (pattern("(¶S.A(p) | S.B(p), §let p)"), "pattern binding 'p'"),
+        (
+            pattern("(¶S.A as p | S.B as p, §let p)"),
+            "pattern binding 'p'",
+        ),
         (
             handle("¶n(x, y) => 10, §n(x, y) => 20"),
             "handler of the operation 'n'",
@@ -259,8 +262,10 @@ fn the_names_of_one_list_differ() {
 #[test]
 fn an_equal_name_somewhere_else_is_legal() {
     // Both alternatives bind the same name.
-    parse_module("module m\nfn f(s: S) -> u64 { match (s, 1) { (S.A(p) | S.B(p), let q) => q } }")
-        .unwrap();
+    parse_module(
+        "module m\nfn f(s: S) -> u64 { match (s, 1) { (S.A as p | S.B as p, let q) => q } }",
+    )
+    .unwrap();
     agree(
         "module m
          enum S { A { x: u64 }, B { x: u64 }, C }
@@ -301,10 +306,10 @@ fn the_alternatives_of_a_pattern_bind_the_same_names() {
         ("(1 | §let p, let p)", "'p'", "nothing"),
         ("(1, (2, let p | §_))", "nothing", "'p'"),
         ("(let p, let q) | §(let p, 1)", "'p'", "'p', 'q'"),
-        ("S.A(q) | §S.B(p)", "'p'", "'q'"),
-        ("(S.A(q) | §S.B(p), let p)", "'p'", "'q'"),
-        ("S.A(p) | §S.B(_)", "nothing", "'p'"),
-        ("S.C | §S.A(p)", "'p'", "nothing"),
+        ("S.A as q | §S.B as p", "'p'", "'q'"),
+        ("(S.A as q | §S.B as p, let p)", "'p'", "'q'"),
+        ("S.A as p | §S.B", "nothing", "'p'"),
+        ("S.C | §S.A as p", "'p'", "nothing"),
         ("Some(p) | §None", "nothing", "'p'"),
     ] {
         refused(
@@ -314,7 +319,7 @@ fn the_alternatives_of_a_pattern_bind_the_same_names() {
     }
     for pattern in [
         "(let p, let q) | (let q, let p)",
-        "(S.A(p) | S.B(p), None)",
+        "(S.A as p | S.B as p, None)",
         "Ok(p) | Err(p)",
     ] {
         let source = format!("module m\nfn f(s: S) -> u64 {{ match s {{ {pattern} => 1 }} }}");
@@ -322,7 +327,7 @@ fn the_alternatives_of_a_pattern_bind_the_same_names() {
     }
     let source = "module m
         enum S { A { x: u64 }, B { x: u64 }, C }
-        fn f(s: S) -> u64 { match s { S.A(p) | S.B(p) => p.x, S.C => 2 } }
+        fn f(s: S) -> u64 { match s { S.A as p | S.B as p => p.x, S.C => 2 } }
         fn main() -> u64 { f(S.C) }";
     cli(source, &["check"], 0);
 }
@@ -336,7 +341,7 @@ fn a_pattern_can_have_none_more_than_once() {
          fn three(a: Option<u64>, b: Option<u64>, n: u64) -> u64 {
              match (a, (b, n)) { (None, (None, let x)) => x, _ => 7 }
          }
-         fn wild(s: S) -> u64 { match s { S.A(_) | S.B(_) => 1, S.C => 2 } }
+         fn wild(s: S) -> u64 { match s { S.A | S.B => 1, S.C => 2 } }
          fn main() -> u64 {
              if two(Some(1), None) + two(None, Some(1)) + two(Some(1), Some(1)) != 21 { return 1; }
              if three(None, Some(1), 5) + three(Some(1), None, 5) != 14 { return 2; }
@@ -730,7 +735,7 @@ struct Box<T> { item: T }
 enum Tag { Hit { x: u64 }, miss }
 fn new() -> u64 { 7 }
 fn select(new: u64, t: Tag) -> u64 {
-    match t { Tag.Hit(v) => new Tag.miss => 0 }
+    match t { Tag.Hit as v => new Tag.miss => 0 }
 }
 fn main() -> u64 {
     let x = new();
@@ -854,7 +859,7 @@ fn main() -> u64 {
     let value = 42;
     let item = new S::Token.hit { value };
     match new S::Box<S::Token> { item }.item {
-        S::Token.hit(t) => t.value,
+        S::Token.hit as t => t.value,
         S::Token.miss => 0,
     }
 }";

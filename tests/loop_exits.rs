@@ -132,13 +132,13 @@ fn an_exit_can_be_in_a_value() {
         ("let mut i = 0; while i < 4 { i += 1; let v = mk(i); let x = if i == 3 { break; 3 } else { v[1] }; s += x; }", 5),
         ("for i in 0..6 { let v = mk(i); let x = if i == 2 { let t = mk(9); if t[0] == 9 { continue; } t } else { mk(i) }; s += x[1] + v[0]; }", 31),
         ("for i in 0..4 { let v = mk(i); s += match i { 1 => if v[0] == 1 { continue; 5 } else { 3 }, _ => v[1] }; }", 8),
-        ("for i in 0..6 { let o = opt(i); s += match o { O.Has(h) => if i == 2 { continue; 5 } else { len(h.v) }, O.No => 100 }; }", 108),
+        ("for i in 0..6 { let o = opt(i); s += match o { O.Has as h => if i == 2 { continue; 5 } else { len(h.v) }, O.No => 100 }; }", 108),
         // With temporaries in the same statement.
         ("for i in 0..6 { s += len(mk(i)) + (if i == 2 { continue; 5 } else { 1 }); }", 15),
         ("for i in 0..6 { if len(mk(i)) + (if i == 2 { continue; 5 } else { 1 }) == 3 { s += 1; } }", 5),
         ("for i in 0..6 { let z = len(mk(i)) + len(if i == 2 { continue; mk(1) } else { mk(2) }); s += z; }", 20),
         ("for i in 0..6 { s += len(mk(i)) + (if i == 2 { continue; 5 } else { 1 }) + len(mk(3)); }", 25),
-        ("for i in 0..6 { s += match opt(i) { O.Has(h) => if i == 2 { continue; 5 } else { len(h.v) }, O.No => 1 }; }", 9),
+        ("for i in 0..6 { s += match opt(i) { O.Has as h => if i == 2 { continue; 5 } else { len(h.v) }, O.No => 1 }; }", 9),
         // The condition of a loop is not in the body of the loop.
         ("for i in 0..4 { let v = mk(i); let mut n = 0; while (if i == 1 { continue; true } else { n < 2 }) { let w = mk(n); n += 1; s += w[0]; } s += v[0]; }", 8),
     ]);

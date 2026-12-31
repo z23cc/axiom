@@ -74,7 +74,7 @@ fn comptime_folds_in_fields_methods_closures_and_loops() {
             let f = |k| k + comptime(twice(500));
             let mut s = 0;
             for x in [1] { s += x * comptime(twice(5000)); }
-            p.go() + match o { O.A(a) => a.x, O.B => 0 } + f(0) + s
+            p.go() + match o { O.A as a => a.x, O.B => 0 } + f(0) + s
         }",
     )
     .unwrap();

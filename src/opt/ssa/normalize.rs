@@ -524,7 +524,7 @@ struct Pair { x: u64, y: u64, }
 enum Maybe { None, Some { val: u64 }, }
 fn score(p: Pair) -> u64 { p.x * 2 + p.y }
 fn unwrap(m: Maybe) -> u64 {
-    match m { Maybe.Some(v) => v.val + 1, Maybe.None => 5, }
+    match m { Maybe.Some as v => v.val + 1, Maybe.None => 5, }
 }
 fn lookup(n: u64) -> u64 {
     let mut m = Map.new();

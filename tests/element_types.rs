@@ -133,7 +133,7 @@ fn each_element_of_a_literal_fits_into_the_vector_of_its_place() {
         ),
         (
             "Vec<str>",
-            "match new E.A { w: [5] } { E.A(a) => a.w.get(0).len(), _ => 0 }",
+            "match new E.A { w: [5] } { E.A as a => a.w.get(0).len(), _ => 0 }",
         ),
         (
             "Vec<str>",
@@ -241,7 +241,7 @@ fn a_vector_of_bools_holds_bools_on_every_engine() {
             ("if second([false, true]) { 1 } else { 0 }", 1),
             ("let mut v = [true, false]; v[1] = v[0]; v.set(0, 1 > 2); if v[1] == true && v[0] == false { v.len() } else { 0 }", 2),
             ("let mut n = 0; for b in [true, false, true] { if b { n += 1; } } n", 2),
-            ("let e = new E.F { f: [true] }; match e { E.F(a) => if a.f.get(0) { 5 } else { 6 }, _ => 0 }", 5),
+            ("let e = new E.F { f: [true] }; match e { E.F as a => if a.f.get(0) { 5 } else { 6 }, _ => 0 }", 5),
         ],
     );
 }

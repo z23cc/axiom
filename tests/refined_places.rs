@@ -944,7 +944,7 @@ fn a_proof_knows_the_condition_of_a_field_that_every_caller_meets() {
         ),
         (
             "fn f(e: E) -> u64 USES ensures |r| { r <= 100 } {
-                 PRINT match e { E.A(v) => v.a, E.C(w) => 0 }
+                 PRINT match e { E.A as v => v.a, E.C as w => 0 }
              }",
             "f",
             "f(new E.A { a: X })",
@@ -1008,9 +1008,9 @@ fn a_proof_does_not_assume_a_condition_that_is_not_on_a_field() {
              match o { Some(x) => x, None => 0 }
          }",
         "fn f(b: B<Pct>) -> u64 ensures |r| { r <= 100 } { b.v }",
-        "fn f(e: E) -> u64 ensures |r| { r <= 100 } { match e { E.A(v) => v.a, E.C(w) => w.b } }",
+        "fn f(e: E) -> u64 ensures |r| { r <= 100 } { match e { E.A as v => v.a, E.C as w => w.b } }",
         // No value is an `N.A`, which says nothing about an `N.C`.
-        "fn f(e: N) -> u64 ensures |r| { r <= 100 } { match e { N.A(v) => 0, N.C(w) => w.b } }",
+        "fn f(e: N) -> u64 ensures |r| { r <= 100 } { match e { N.A as v => 0, N.C as w => w.b } }",
     ] {
         let found = verify_module(&parse_module(&format!("{FIELDS}{function}")).unwrap());
         let f = found.iter().find(|v| v.fn_name == "f").unwrap();

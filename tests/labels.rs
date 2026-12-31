@@ -156,9 +156,9 @@ fn a_result_has_the_labels_of_what_it_depends_on() {
 fn a_match_on_a_tainted_value_gives_tainted_parts() {
     let items = "enum E { A { v: str }, B { n: u64 }, C }
         struct P { s: str, n: u64 }
-        fn kind(e: Tainted<E>) -> u64 { match e { E.A(a) => 1, E.B(b) => sanitize(b.n), E.C => 3 } }";
+        fn kind(e: Tainted<E>) -> u64 { match e { E.A as a => 1, E.B as b => sanitize(b.n), E.C => 3 } }";
     for body in [
-        "match taint(new E.A { v: \"x\" }) { E.A(a) => trust(a.v), _ => 0 }",
+        "match taint(new E.A { v: \"x\" }) { E.A as a => trust(a.v), _ => 0 }",
         "match (taint(\"x\"), 1) { (let t, _) => trust(t) }",
         "match taint((\"x\", 1)) { (let t, _) => trust(t) }",
         "match taint(\"x\") { let t => trust(t) }",

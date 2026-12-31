@@ -58,7 +58,7 @@ fn another_name_for_a_moved_container_cannot_be_used() {
         "let v = mk(1); let g = |x| v[0] + x; let k = g; eat(take v); k(1)",
         // The closure changes only its own copy of `v`.
         "let mut v = mk(1); let w = v; let g = |x| if x > 5 { v = [x]; x } else { 0 }; g(1); eat(take w); v[0]",
-        "let q = mkq(1); match q { Q.A(p) => if 1 == 1 { eatq(take q); p.v.len() } else { 0 }, Q.B => 9 }",
+        "let q = mkq(1); match q { Q.A as p => if 1 == 1 { eatq(take q); p.v.len() } else { 0 }, Q.B => 9 }",
     ]);
 }
 
@@ -229,7 +229,7 @@ fn a_value_with_an_owner_is_moved_from_no_place() {
         ("", "let h = new H { f: SRC }; h.f.first()"),
         (
             "",
-            "match new E.A { f: SRC } { E.A(x) => x.f.first(), E.B => 0 }",
+            "match new E.A { f: SRC } { E.A as x => x.f.first(), E.B => 0 }",
         ),
         (
             "",
@@ -319,7 +319,7 @@ impl H {
 fn mk(n: u64) -> Vec { [n, n + 1] }
 fn mkq(n: u64) -> Q { new Q.A { v: mk(n) } }
 fn eat(take v: Vec) -> u64 { v.len() }
-fn eatq(take q: Q) -> u64 { match q { Q.A(p) => p.v.len(), Q.B => 0 } }
+fn eatq(take q: Q) -> u64 { match q { Q.A as p => p.v.len(), Q.B => 0 } }
 fn eath(take h: H) -> u64 { h.v.len() }
 fn both(w: Vec, take v: Vec) -> u64 { let n = eat(take v); n + w[0] }
 fn field(w: Vec, take h: H) -> u64 { let n = eath(take h); n + w[0] }
@@ -379,18 +379,18 @@ fn a_matched_variant_only_borrows_the_value() {
         "MVS_MOVE_FROM_BORROW",
         "cannot move borrowed value 'd'",
         &[
-            "let q = mkq(1); match q { Q.A(d) => eatq(take d), Q.B => 9 }",
-            "match mkq(1) { Q.A(d) => eatq(take d), Q.B => 9 }",
-            "let q = mkq(1); match q { Q.A(d) => if 1 == 1 { let w = new W { q: d }; 1 } else { 0 }, Q.B => 9 }",
-            "let c = Channel<Q>.new(2); let q = mkq(1); match q { Q.A(d) => if 1 == 1 { c.send(take d); 1 } else { 0 }, Q.B => 9 }",
+            "let q = mkq(1); match q { Q.A as d => eatq(take d), Q.B => 9 }",
+            "match mkq(1) { Q.A as d => eatq(take d), Q.B => 9 }",
+            "let q = mkq(1); match q { Q.A as d => if 1 == 1 { let w = new W { q: d }; 1 } else { 0 }, Q.B => 9 }",
+            "let c = Channel<Q>.new(2); let q = mkq(1); match q { Q.A as d => if 1 == 1 { c.send(take d); 1 } else { 0 }, Q.B => 9 }",
         ],
     );
     not_owned(
         "MVS_BORROW_ESCAPE_RETURN",
         "cannot return borrowed value 'd'",
-        &["let q = mkq(1); let r = match q { Q.A(d) => d, Q.B => mkq(5) }; eatq(take r)"],
+        &["let q = mkq(1); let r = match q { Q.A as d => d, Q.B => mkq(5) }; eatq(take r)"],
     );
-    let param = "fn f(q: Q) -> u64 { match q { Q.A(d) => eatq(take d), Q.B => 9 } }";
+    let param = "fn f(q: Q) -> u64 { match q { Q.A as d => eatq(take d), Q.B => 9 } }";
     let source = format!("module m{OWNERS}{param}\nfn main() -> u64 {{ f(mkq(1)) }}");
     no_check(
         &source,
@@ -543,9 +543,9 @@ fn a_value_with_one_owner_at_a_time_runs() {
             ("let h = new H { v: mk(40) }; h.join(take new H { v: mk(3) }) + h.end()", 44),
             ("let h = new H { v: mk(1) }; let mut n = 5; n = h.v.get(1); n + eath(take h)", 4),
             ("let h = new H { v: mk(1) }; let mut o = mk(5); o = mk(h.v.get(1)); o[0] + eath(take h)", 4),
-            ("let q = mkq(1); let n = match q { Q.A(d) => d.v.get(1), Q.B => 9 }; n + eatq(take q)", 4),
-            ("let q = mkq(1); match q { Q.A(d) => d.v.len() + eatq(take q), Q.B => 9 }", 4),
-            ("let q = mkq(1); let w = match q { Q.A(d) => d.v, Q.B => mk(5) }; eat(take w)", 2),
+            ("let q = mkq(1); let n = match q { Q.A as d => d.v.get(1), Q.B => 9 }; n + eatq(take q)", 4),
+            ("let q = mkq(1); match q { Q.A as d => d.v.len() + eatq(take q), Q.B => 9 }", 4),
+            ("let q = mkq(1); let w = match q { Q.A as d => d.v, Q.B => mk(5) }; eat(take w)", 2),
             ("let v = mk(1); let w = if v[0] == 1 { v } else { mk(5) }; eat(take w)", 2),
             ("let v = mk(1); let w = mk(6); handle E.two(w, take v) with E { op(v) => 1, two(w, v) => w[0] + v.len() }", 8),
             ("ap(|x| x.len()) * 10 + apt(|x| x.len())", 32),
@@ -559,6 +559,6 @@ fn a_value_with_one_owner_at_a_time_runs() {
         ),
     ];
     runs(&all_cases(&items, "Net", &tiers), ALL, "2");
-    let tasks = [("let q = mkq(1); let c = Channel<Q>.new(2); c.send(take q); let r = c.recv(); match r { Q.A(d) => d.v.get(1), Q.B => 9 }", 2)];
+    let tasks = [("let q = mkq(1); let c = Channel<Q>.new(2); c.send(take q); let r = c.recv(); match r { Q.A as d => d.v.get(1), Q.B => 9 }", 2)];
     runs(&all_cases(&items, "Task", &tasks), ALL, "1");
 }

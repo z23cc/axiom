@@ -339,7 +339,7 @@ fn sim_makes_correct_functions_inputs_that_a_program_can_build() {
         struct Host { port: Port }
         fn vector(x: Vec<u64>, s: str) -> u64 ensures |r| { r == x.len() + Str.len(s) } { x.len() + Str.len(s) }
         fn map(x: Map<u64, u64>) -> u64 ensures |r| { r == x.len() } { x.len() }
-        fn shape(x: Shape) -> u64 ensures |r| { r < 2 } { match x { Shape.Circle(c) => 1, Shape.Empty => 0 } }
+        fn shape(x: Shape) -> u64 ensures |r| { r < 2 } { match x { Shape.Circle as c => 1, Shape.Empty => 0 } }
         fn option(x: Option<u64>) -> u64 ensures |r| { r == x.unwrap_or(0) } { x.unwrap_or(0) }
         fn tuple(x: (u64, bool)) -> u64 ensures |r| { r <= x.0 } { if x.1 { x.0 } else { 0 } }
         fn refined(x: Port) -> bool ensures |r| { r } { x >= 1 && x <= 65535 }
@@ -371,7 +371,7 @@ fn simplified_inputs_meet_the_predicates_of_their_types() {
         (
             "Link",
             "true",
-            "match x { Link.Up(u) => u.port, Link.Down => 0 }",
+            "match x { Link.Up as u => u.port, Link.Down => 0 }",
             "Link.Up { port: 1 }",
         ),
         (

@@ -1103,7 +1103,7 @@ fn fuzz_calls_a_function_with_values_of_its_parameter_types() {
         ("Host", "x.port", "Host { port: 1 }"),
         (
             "Link",
-            "match x { Link.Up(u) => u.port, Link.Down => 0 }",
+            "match x { Link.Up as u => u.port, Link.Down => 0 }",
             "Link.Up { port: 1 }",
         ),
         (

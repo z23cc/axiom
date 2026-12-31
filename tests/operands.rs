@@ -101,7 +101,7 @@ fn a_new_value_waits_for_the_operands_on_its_left() {
         ),
         (
             "match new E.A { t: new T { r: mk(1), n: mk(2).add(p(3), look(mk(4), 0)) } } {
-                 E.A(e) => look(e.t.r, e.t.n), E.B => 0
+                 E.A as e => look(e.t.r, e.t.n), E.B => 0
              }",
             "1001 1002 5003 1004 3004 3002 3001 1 4 2",
             10,
@@ -210,7 +210,7 @@ fn a_value_for_a_call_is_dropped_when_a_later_operand_leaves() {
         ),
         (
             "fn f(c: bool) -> u64 uses { Console } {
-                 match new E.A { t: new T { r: mk(1), n: if c { return 7; } else { 2 } } } { E.A(e) => e.t.n, E.B => 0 }
+                 match new E.A { t: new T { r: mk(1), n: if c { return 7; } else { 2 } } } { E.A as e => e.t.n, E.B => 0 }
              }",
             "1001 1 1001 1",
             702,

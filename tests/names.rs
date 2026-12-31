@@ -266,14 +266,14 @@ fn the_server_that_split_writes_uses_an_extern_function_and_types_of_an_import()
         import lib;
         fn main() -> i64 uses { Ffi } { 
             let p = new lib::P { v: new lib::S.B { n: sanitize(lib::labs(-4)) } };
-            match p.v { lib::S.A => 0, lib::S.B(b) => b.n * 10 + lib::f(lib::S.A) }
+            match p.v { lib::S.A => 0, lib::S.B as b => b.n * 10 + lib::f(lib::S.A) }
         }
         @client fn add(a: u64) -> u64 { a + 1 }";
     let lib = "module lib
         pub extern fn labs(x: i64) -> i64 uses { Ffi };
         pub enum S { A, B { n: i64 } }
         pub struct P { v: S }
-        pub fn f(s: S) -> i64 uses { Ffi } { match s { S.A => sanitize(labs(-3)), S.B(b) => b.n } }";
+        pub fn f(s: S) -> i64 uses { Ffi } { match s { S.A => sanitize(labs(-3)), S.B as b => b.n } }";
     support::write_files(&root, &[("main.ax", main), ("lib.ax", lib)]);
     let mut split = std::process::Command::new(env!("CARGO_BIN_EXE_axiom"));
     split.args(["split", "main.ax", "-o", "out"]);

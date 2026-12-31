@@ -94,7 +94,7 @@ fn a_closure_is_called_in_a_struct_and_a_variant() {
         ),
         (
             "str",
-            r#"let g = |x| f"{x}!"; let e = new E.A { s: g("a") }; match e { E.A(a) => a.s, E.B => "z" }"#,
+            r#"let g = |x| f"{x}!"; let e = new E.A { s: g("a") }; match e { E.A as a => a.s, E.B => "z" }"#,
             r#""a!""#,
         ),
         (
@@ -119,12 +119,12 @@ fn a_closure_is_called_in_a_match() {
         // The type of the argument is of the field that the pattern binds.
         (
             "str",
-            r#"let t = "k"; let g = |x| f"{x}{t}"; let e = new E.A { s: "ab" }; match e { E.A(a) => g(a.s), E.B => "z" }"#,
+            r#"let t = "k"; let g = |x| f"{x}{t}"; let e = new E.A { s: "ab" }; match e { E.A as a => g(a.s), E.B => "z" }"#,
             r#""abk""#,
         ),
         (
             "f64",
-            "let t = 2.5; let g = |x| x * t; let e = new F.A { f: 3.0 }; match e { F.A(a) if g(a.f) > 5.0 => g(a.f), F.A(a) => 0.5, F.B => 1.0 }",
+            "let t = 2.5; let g = |x| x * t; let e = new F.A { f: 3.0 }; match e { F.A as a if g(a.f) > 5.0 => g(a.f), F.A as a => 0.5, F.B => 1.0 }",
             "7.5",
         ),
         (
@@ -154,7 +154,7 @@ fn a_name_that_is_bound_again_hides_the_closure_or_what_it_captured() {
         ),
         (
             "u64",
-            r#"let t = 7; let g = |x| Str.len(x) + t; let e = new E.A { s: "ab" }; match e { E.A(t) => g(t.s), E.B => 0 }"#,
+            r#"let t = 7; let g = |x| Str.len(x) + t; let e = new E.A { s: "ab" }; match e { E.A as t => g(t.s), E.B => 0 }"#,
             "9",
         ),
         (
@@ -513,7 +513,7 @@ fn a_callback_gets_and_returns_text_fractions_bools_and_enums() {
         fn signed(f: fn(i64) -> i64, x: i64) -> i64 { f(x) / 2 }
         fn yes(f: fn(u64) -> bool, x: u64) -> u64 { if f(x) { 1 } else { 0 } }
         fn shape(f: fn(u64) -> Shape, n: u64) -> u64 {
-            match f(n) { Shape.Dot => 1, Shape.Sq(s) => s.n }
+            match f(n) { Shape.Dot => 1, Shape.Sq as s => s.n }
         }
         fn main() -> u64 {
             let p = "ab"; let s = text(|t| f"{p}-{t}", "xyz");

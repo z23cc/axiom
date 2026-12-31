@@ -33,7 +33,11 @@ rule applies to `Ok(x)` and `Err(e)` on `Result`. Use
 `Option<u64>.Some as x` for the whole variant, with payload `x.value`.
 When migrating old qualified patterns, replace the parentheses around
 the binding with `as` to keep the original type and field accesses.
-Custom enums such as `Door.Open(d)` retain their whole-variant binding.
+For a custom enum or typestate, write `Door.Open as d` to access fields
+such as `d.id`, or just `Door.Open` to test the tag. Parentheses only
+extract the payload of `Some`, `Ok` or `Err` on Option and Result.
+A custom variant with the same name still requires `as`, for example
+`Maybe.Some as s => s.val`.
 
 ## Constructors in control flow
 

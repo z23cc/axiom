@@ -525,7 +525,7 @@ fn structs_and_enums_in_frames_keep_their_values() {
             E.C
         }
         fn ev(e: E) -> u64 {
-            match e { E.A(a) => a.x, E.B(b) => b.p.a * 9 + b.p.b, E.C => 1 }
+            match e { E.A as a => a.x, E.B as b => b.p.a * 9 + b.p.b, E.C => 1 }
         }
         fn enums(n: u64) -> u64 {
             let mut s: u64 = 0; let mut last = mk(0);

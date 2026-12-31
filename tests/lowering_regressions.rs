@@ -160,7 +160,7 @@ fn main() -> u64 {{
         ),
         (
             "let h = new Holder { one: new One.Some { a: next(mut c) }, x: next(mut c) };
-    let a = match h.one { One.Some(p) => p.a, One.None => 0 };
+    let a = match h.one { One.Some as p => p.a, One.None => 0 };
     a * 10 + h.x",
             12,
         ),
@@ -185,7 +185,7 @@ fn next(mut c: u64) -> u64 { c = c + 1; c }
 fn main() -> u64 {
     let mut c = 0;
     let t = new Two.Both { b: next(mut c), a: next(mut c) };
-    match t { Two.Both(p) => p.b * 10 + p.a, Two.None => 0 }
+    match t { Two.Both as p => p.b * 10 + p.a, Two.None => 0 }
 }";
     let llvm = engines::ALL[engines::ALL.len() - 1];
     engines::runs(variant, &[&["run"], llvm], "12");
@@ -402,8 +402,8 @@ fn bump(mut o: Outer, d: u64) -> u64 {
 
 fn eval_choice(c: Choice, lim: u64) -> u64 {
     match c {
-        Choice.Val(v) if v.n > lim => v.n * 2,
-        Choice.Val(v) => v.n + 1,
+        Choice.Val as v if v.n > lim => v.n * 2,
+        Choice.Val as v => v.n + 1,
         Choice.None => 7,
     }
 }
@@ -480,8 +480,8 @@ fn pick_union(c: bool) -> Val<A> | Val<B> {
 fn eval_union(c: bool) -> u64 {
     let u = pick_union(c);
     match u {
-        Val.A(a) => a.n,
-        Val.B(b) => b.n,
+        Val.A as a => a.n,
+        Val.B as b => b.n,
     }
 }
 fn str_eq_test(a: str, b: str) -> u64 {
@@ -676,7 +676,7 @@ fn main() -> u64 {
     let e = new Combo { left: new Empty {}, right: 42 };
     let mp = new MaybePair.Some { val: new Pair { a: 3, b: 77 } };
     let pv = match mp {
-        MaybePair.Some(s) => s.val.b,
+        MaybePair.Some as s => s.val.b,
         MaybePair.None => 0,
     };
     let p1 = make_pair(7);
@@ -1806,11 +1806,11 @@ fn r2_arm64_enum_cache_invalidation_and_x86_f64_vec_index() {
                 "reorder",
                 r#"module demo
 enum Color { Red, Blue, }
-fn pick(c: Color, n: u64) -> u64 { if n > 0 { return pick(c, n - 1); } match c { Color.Red(r) => 111, Color.Blue(b) => 222, } }
+fn pick(c: Color, n: u64) -> u64 { if n > 0 { return pick(c, n - 1); } match c { Color.Red as r => 111, Color.Blue as b => 222, } }
 fn main() -> u64 { pick(Color.Red, 3) }"#,
                 r#"module demo
 enum Color { Blue, Red, }
-fn pick(c: Color, n: u64) -> u64 { if n > 0 { return pick(c, n - 1); } match c { Color.Red(r) => 111, Color.Blue(b) => 222, } }
+fn pick(c: Color, n: u64) -> u64 { if n > 0 { return pick(c, n - 1); } match c { Color.Red as r => 111, Color.Blue as b => 222, } }
 fn main() -> u64 { pick(Color.Red, 4) }"#,
                 "=> 111",
                 "[Axiom ARM64 Fast] 111",
@@ -1832,11 +1832,11 @@ fn main() -> u64 { ev(Op.Mul, 6, 7, 1) }"#,
                 "payload",
                 r#"module demo
 enum M { V { x: u64 }, None, }
-fn conv(m: M, n: u64) -> f64 { if n > 0 { return conv(m, n - 1); } match m { M.V(s) => s.x * 1.0, M.None => 0.0, } }
+fn conv(m: M, n: u64) -> f64 { if n > 0 { return conv(m, n - 1); } match m { M.V as s => s.x * 1.0, M.None => 0.0, } }
 fn main() -> f64 { conv(new M.V { x: 7 }, 3) }"#,
                 r#"module demo
 enum M { V { x: f64 }, None, }
-fn conv(m: M, n: u64) -> f64 { if n > 0 { return conv(m, n - 1); } match m { M.V(s) => s.x * 1.0, M.None => 0.0, } }
+fn conv(m: M, n: u64) -> f64 { if n > 0 { return conv(m, n - 1); } match m { M.V as s => s.x * 1.0, M.None => 0.0, } }
 fn main() -> f64 { conv(new M.V { x: 7.5 }, 3) }"#,
                 "=> 7.5",
                 "[Axiom Native] 7.5",
@@ -2105,7 +2105,7 @@ enum E { A { v: i64 }, B, }
 fn m_lit_first(x: u64, i: i64) -> u64 { let y = match x { 0 => 0, _ => i, }; if y < 0 { 1 } else { 2 } }
 fn m_i64_first(x: u64, i: i64) -> u64 { let y = match x { 1 => i, _ => 0, }; if y < 0 { 1 } else { 2 } }
 fn m_div_first(x: u64, i: i64) -> u64 { let y = match x { 0 => if i > 5 { return 9; } else { return 8; }, 1 => 0, _ => i, }; if y < 0 { 1 } else { 2 } }
-fn m_enum_i64(e: E) -> u64 { let s = match e { E.B => 0, E.A(a) => a.v, }; if s < 0 { 1 } else { 2 } }
+fn m_enum_i64(e: E) -> u64 { let s = match e { E.B => 0, E.A as a => a.v, }; if s < 0 { 1 } else { 2 } }
 fn m_sdiv(k: u64, d: i64) -> u64 { let s = match k { 0 => 0, _ => d, }; let q: i64 = s / 2; if q == -2 { 1 } else { 2 } }
 fn if_both_orders(k: u64, d: i64) -> u64 { let s = if k == 0 { 0 } else { d }; let r = if k == 0 { d } else { 0 }; if s < 0 && r == 0 { 1 } else { 2 } }
 fn main() -> u64 {

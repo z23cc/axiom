@@ -146,7 +146,7 @@ fn arena_memory_cannot_be_kept_in_an_older_value() {
         ),
         (
             e,
-            "let mut o = \"\"; arena { let e = new E.A { s: f\"{42}\" }; o = match e { E.A(a) => a.s, E.B => \"\" }; } Str.to_u64(o)",
+            "let mut o = \"\"; arena { let e = new E.A { s: f\"{42}\" }; o = match e { E.A as a => a.s, E.B => \"\" }; } Str.to_u64(o)",
             "outer variable 'o'",
         ),
         // The second time, `s` has the string that the loop made last.
@@ -398,7 +398,7 @@ fn what_does_not_point_into_the_arena_can_leave_it() {
             ("let mut s = \"\"; let w = f\"{123}\"; arena { s = pick(w, \"45\"); } junk(); Str.to_u64(s)", 123),
             ("let w = [f\"{4}\", f\"{5}\"]; let mut v = Vec<str>.new(); arena { for s in w { v.push(s); } v.push(w[0]); v.push(w.get(1)); } junk(); let mut n = 0; for s in v { n = n * 10 + Str.to_u64(s); } n", 4545),
             ("let w = [\"4\", \"5\", \"6\"]; let mut v = Vec<str>.new(); arena { for (i, s) in w.enumerate() { if i > 0 { v.push(s); } } } junk(); v.len() * 10 + Str.to_u64(v.get(1))", 26),
-            ("let w = [f\"{4}\", f\"{5}\"]; let mut s = \"\"; arena { let e = new Opt.Som { v: w[1] }; s = match e { Opt.Som(b) => b.v, Opt.Non => \"\" }; } junk(); Str.to_u64(s)", 5),
+            ("let w = [f\"{4}\", f\"{5}\"]; let mut s = \"\"; arena { let e = new Opt.Som { v: w[1] }; s = match e { Opt.Som as b => b.v, Opt.Non => \"\" }; } junk(); Str.to_u64(s)", 5),
             ("let mut m = Map<u64, str>.new(); m.set(1, f\"{42}\"); let mut s = \"\"; arena { s = m.get_or(1, \"7\"); } let mut t = \"\"; arena { t = m.get_or(2, \"7\"); } junk(); Str.to_u64(s) * 10 + Str.to_u64(t)", 427),
             // What a task allocates is not in the arena, and neither is a channel.
             ("let c = Channel<str>.new(2); arena { spawn { c.send(f\"{6}\"); } } junk(); Str.to_u64(c.recv())", 6),

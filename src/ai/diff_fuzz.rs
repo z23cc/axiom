@@ -467,10 +467,10 @@ fn gen_payload_enum_match(rng: &mut Rng, idx: usize) -> String {
                  return {bias} + 3;\n\
              }}\n\
              match p {{\n\
-                 Packet.Signed(s) if s.v < -{thresh} => s.v / 2 - k,\n\
-                 Packet.Signed(s) => s.v * 3 + {bias},\n\
-                 Packet.Raw(r) if r.u > 20 => (r.u % 19) - k,\n\
-                 Packet.Raw(r) => r.u + 5,\n\
+                 Packet.Signed as s if s.v < -{thresh} => s.v / 2 - k,\n\
+                 Packet.Signed as s => s.v * 3 + {bias},\n\
+                 Packet.Raw as r if r.u > 20 => (r.u % 19) - k,\n\
+                 Packet.Raw as r => r.u + 5,\n\
                  Packet.Empty => -7,\n\
              }}\n\
          }}\n\

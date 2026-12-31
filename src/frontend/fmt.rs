@@ -946,14 +946,8 @@ pub(crate) fn format_pattern(p: &Pattern) -> String {
                 format!("{typestate}<{variant}>")
             };
             match bind {
-                Some(b)
-                    if !payload
-                        && crate::opt::shorthand::enum_of(variant)
-                            .is_some_and(|owner| typestate.split('<').next() == Some(owner)) =>
-                {
-                    format!("{state} as {b}")
-                }
-                Some(b) => format!("{state}({b})"),
+                Some(b) if *payload => format!("{state}({b})"),
+                Some(b) => format!("{state} as {b}"),
                 None => state,
             }
         }

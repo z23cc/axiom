@@ -1058,7 +1058,7 @@ fn a_variable_cannot_hide_a_function_that_a_condition_calls() {
         "fn f() -> u64 uses { Task } {
              let mut n = 0; par_for NAME in 0..3 reduce(+: n) { n += NAME; } n
          }",
-        "fn f(e: E) -> u64 { match e { E.A(NAME) => NAME.x, E.B => 0 } }",
+        "fn f(e: E) -> u64 { match e { E.A as NAME => NAME.x, E.B => 0 } }",
         "fn f(o: Option<u64>) -> u64 { match o { Some(NAME) => NAME, None => 0 } }",
         "fn f() -> u64 { each(|NAME| NAME) }",
         "fn f(v: Vec<u64>) -> Vec<u64> { v.map(|NAME| NAME + 1) }",

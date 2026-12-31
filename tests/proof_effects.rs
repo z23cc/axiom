@@ -68,7 +68,7 @@ fn match_result_type_includes_unselected_arms() {
             "enum E { A { v: u64 }, B { w: i64 } }
              fn f() -> u64 CLAIM {
                  let e = new E.A { v: 0 };
-                 let z = match e { E.A(p) => p.v, E.B(p) => p.w };
+                 let z = match e { E.A as p => p.v, E.B as p => p.w };
                  if z -% 1 > 3 { 1 } else { 0 }
              }",
             "r == 1",
@@ -566,7 +566,7 @@ fn checker_rejects_builtin_collisions_and_impure_memoization() {
         (
             "effect E { fn op() -> u64; }
              enum S { A { value: u64 } }
-             fn c(x: S) -> u64 { match x { S.A(E) => E.value } }",
+             fn c(x: S) -> u64 { match x { S.A as E => E.value } }",
             Some("RESERVED_SYMBOL"),
         ),
         (

@@ -64,8 +64,8 @@ fn main() -> u64
     let alice_bal = render_balance(alice);
     let bob_bal = render_balance(bob);
     let outcome = match res {
-        Payment.Settled(done) => f"settled, receipt {done.receipt}",
-        Payment.Rejected(refused) => refused.reason,
+        Payment.Settled as done => f"settled, receipt {done.receipt}",
+        Payment.Rejected as refused => refused.reason,
     };
     Console.print("Settlement result:", outcome);
     Console.print("Alice balance:", alice_bal, "| Bob balance:", bob_bal);

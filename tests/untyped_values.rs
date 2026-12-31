@@ -108,7 +108,7 @@ fn a_vector_literal_holds_strings_without_a_written_type() {
         ),
         (
             "str",
-            r#"let e = new E.A { s: "e" }; let v = [match e { E.A(a) => a.s, E.B => "z" }]; f"{v[0]}""#,
+            r#"let e = new E.A { s: "e" }; let v = [match e { E.A as a => a.s, E.B => "z" }]; f"{v[0]}""#,
             r#""e""#,
         ),
         (
@@ -251,12 +251,12 @@ fn a_function_gets_what_its_closure_captures() {
         ),
         (
             "str",
-            r#"let e = new E.A { s: "e" }; let t = match e { E.A(a) => a.s, E.B => "z" }; text(|x| t)"#,
+            r#"let e = new E.A { s: "e" }; let t = match e { E.A as a => a.s, E.B => "z" }; text(|x| t)"#,
             r#""e""#,
         ),
         (
             "str",
-            r#"let e = new E.A { s: "e" }; match e { E.A(a) => text(|x| f"{x}{a.s}"), E.B => "z" }"#,
+            r#"let e = new E.A { s: "e" }; match e { E.A as a => text(|x| f"{x}{a.s}"), E.B => "z" }"#,
             r#""1e""#,
         ),
         (
@@ -759,7 +759,7 @@ impl H { fn both(self, f: fn(u64) -> u64, take v: Vec) -> u64 { eat(take v) + f(
         "let g = |x| if x > 0 { v.push(x); v.len() } else { v[0] }; g(5); g(0);",
         "let g = |x| if x > 0 { let mut w = [x]; w.push(v[1]); new H { v: w } } else { new H { v: [x] } }; g(1); g(0); v.push(1);",
         "v.push(made(|x| keep(take [x, v[0]])));",
-        "v.push(made(|x| match some() { E.A(a) => a.v, E.B => [x] }));",
+        "v.push(made(|x| match some() { E.A as a => a.v, E.B => [x] }));",
     ];
     for code in used {
         runs(&program(code), ENGINES, "3");
@@ -769,7 +769,7 @@ impl H { fn both(self, f: fn(u64) -> u64, take v: Vec) -> u64 { eat(take v) + f(
 
 const VARIANTS: &str = "enum E { A { v: Vec<u64> }, P { x: u64 }, B }
 typestate Pay { Pending { amount: u64 }, Settled { receipt: u64 } }
-fn f(e: E) -> u64 { match e { E.A(a) => a.v.len(), E.P(p) => p.x, E.B => 0 } }";
+fn f(e: E) -> u64 { match e { E.A as a => a.v.len(), E.P as p => p.x, E.B => 0 } }";
 
 #[test]
 fn a_variant_literal_gives_each_field_once() {
@@ -862,7 +862,7 @@ fn a_new_value_of_an_enum_moves_no_other_value() {
             ("let a = new Option<u64>.Some { value: 4 }; let b = new Option<u64>.Some { value: 0 }; a.unwrap_or(0) + b.unwrap_or(0)", 4),
             ("let a = new Result<u64, str>.Ok { value: 4 }; let b = new Result<u64, str>.Err { error: \"x\" }; a.unwrap_or(0) * 10 + b.unwrap_or(3)", 43),
             ("let a = new E.P { x: 7 }; let b = E.B; let c = new E.A { v: [1, 2, 3] }; f(a) * 100 + f(b) * 10 + f(c)", 703),
-            ("let a = new E.P { x: 7 }; match a { E.P(p) => f(E.B) + p.x, _ => 9 }", 7),
+            ("let a = new E.P { x: 7 }; match a { E.P as p => f(E.B) + p.x, _ => 9 }", 7),
             ("let a = new E.P { x: 7 }; let b = new E.P { x: f(a) + 1 }; f(b) * 10 + f(a)", 87),
             ("let s = settle(take new Pay.Pending { amount: 50 }); s.receipt", 51),
             ("let s = close(take new Pay.Pending { amount: 50 }); s.receipt", 7),
@@ -1016,7 +1016,7 @@ fn an_enum_in_a_tuple_or_from_a_generic_function_has_its_type() {
             (
                 "enum F { X { v: u64 }, Y }
                  fn g(k: u64) -> (F, u64) { if k > 0 { (new F.X { v: k }, 1) } else { (F.Y, 2) } }
-                 fn m(f: F) -> u64 { match f { F.X(x) => x.v, F.Y => 7 } }",
+                 fn m(f: F) -> u64 { match f { F.X as x => x.v, F.Y => 7 } }",
                 "let (a, b) = g(4); let (c, d) = g(0); m(a) * 1000 + b * 100 + m(c) * 10 + d",
                 4172,
             ),

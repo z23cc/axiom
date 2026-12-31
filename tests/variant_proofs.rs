@@ -74,7 +74,7 @@ fn named_enum_argument_is_safe_only_after_the_guard() {
          enum Rate { Divide { by: u64 }, Free }
          fn f(rate: Rate) -> u64 ensures |r| { r <= 100 } {
              match rate {
-                 Rate.Divide(d) if d.by > 0 => 100 / d.by,
+                 Rate.Divide as d if d.by > 0 => 100 / d.by,
                  Rate.Divide => 0,
                  Rate.Free => 100,
              }
@@ -125,7 +125,7 @@ fn nested_records_keep_same_named_payloads_distinct() {
          fn f(add: bool) -> u64 ensures |r| { if add { r == 3 } else { r == 5 } } {
              let change = if add { new Update.Added { data: new Row { detail: new Detail { value: 3 } } } }
                           else { new Update.Removed { data: new Row { detail: new Detail { value: 5 } } } };
-             match change { Update.Added(p) => p.data.detail.value, Update.Removed(p) => p.data.detail.value }
+             match change { Update.Added as p => p.data.detail.value, Update.Removed as p => p.data.detail.value }
          }",
         "f",
         Proven,

@@ -252,8 +252,8 @@ enum ExprVal {
 fn eval_val(v: ExprVal) -> u64 {
     match v {
         ExprVal.Zero => 0,
-        ExprVal.Lit(l) => l.val * 2,
-        ExprVal.PairVal(pv) => pv.p.sum(),
+        ExprVal.Lit as l => l.val * 2,
+        ExprVal.PairVal as pv => pv.p.sum(),
     }
 }
 

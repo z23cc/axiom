@@ -50,7 +50,7 @@ struct P { a: u64, b: u64 }
 struct S { n: u64, s: str, f: f64, b: bool }
 struct V { n: u64, v: Vec<u64> }
 enum E { A { p: P }, B { s: str }, C }
-fn size(e: E) -> u64 { match e { E.A(a) => a.p.a * a.p.b, E.B(b) => b.s.len(), E.C => 9 } }
+fn size(e: E) -> u64 { match e { E.A as a => a.p.a * a.p.b, E.B as b => b.s.len(), E.C => 9 } }
 fn main() -> u64 {
     let mut t = Map<KEY, (u64, u64, u64)>.new();
     t.set(key(1), (0, 0, 0)); t.set(key(1), (5, 6, 7));
@@ -237,7 +237,7 @@ enum L { N, C { t: L } }
 fn main() -> u64 {
     let l = new L.C { t: L.N };
     let mut m = Map<u64, L>.new(); m.set(1, l);
-    match m.get(1) { L.N => 0, L.C(c) => 1 }
+    match m.get(1) { L.N => 0, L.C as c => 1 }
 }";
     // A compiler that runs out of its stack would end this test program too.
     let wasm: &[&str] = &["build", "--target", "wasm", "-o", "./m.wasm"];

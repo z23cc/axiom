@@ -103,7 +103,7 @@ fn main() -> u64 {
     let entry = new Entry { key: None };
     if entry.key.is_some() { return 2; }
     let reply = new Reply.Ready { item: Ok(x.unwrap_or(3)) };
-    match reply { Reply.Ready(r) => r.item.unwrap_or(4), Reply.Empty => 5, }
+    match reply { Reply.Ready as r => r.item.unwrap_or(4), Reply.Empty => 5, }
 }
 "#,
     );
@@ -610,7 +610,7 @@ enum F { A { x: u64 }, B { x: u64 } }
 fn f(
     v: E | F,
 ) -> u64 {
-    match v { E.A(e) => e.x, E.B(e) => 2, F.A(e) => e.x + 1, F.B(e) => 4 }
+    match v { E.A as e => e.x, E.B as e => 2, F.A as e => e.x + 1, F.B as e => 4 }
 }
 fn main() -> u64 {
     let e = new F.A { x: 41 };

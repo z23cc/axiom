@@ -657,12 +657,12 @@ fn main() -> u64 {
     let m1 = wrap_even(8); // Some(80)
     let m2 = wrap_even(3); // None
     let r1 = match m1 {
-        Maybe.Some(v) if v.val >= 50 => v.val + 7, // 87
-        Maybe.Some(v) => v.val,
+        Maybe.Some as v if v.val >= 50 => v.val + 7, // 87
+        Maybe.Some as v => v.val,
         Maybe.None => 0,
     };
     let r2 = match m2 {
-        Maybe.Some(v) => v.val,
+        Maybe.Some as v => v.val,
         Maybe.None => 13,
     };
     // fib_m(20) = 6765 (hits L1 @memo cache on both ARM64 and x86_64!)

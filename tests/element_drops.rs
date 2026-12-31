@@ -36,7 +36,7 @@ const TYPES: &[[&str; 3]] = &[
     [
         "Item",
         "if n == 0 { Item.One } else { new Item.Many { row: row(n) } }",
-        "match x { Item.One => 0, Item.Many(m) => m.row.len() }",
+        "match x { Item.One => 0, Item.Many as m => m.row.len() }",
     ],
 ];
 

@@ -35,8 +35,8 @@ fn bump_key(k: u64) -> u64
 
 fn area_units(g: Geometry) -> u64 {
     match g {
-        Geometry.Circle(c) => c.radius * c.radius * 3,
-        Geometry.Rect(r) => r.w * r.h,
+        Geometry.Circle as c => c.radius * c.radius * 3,
+        Geometry.Rect as r => r.w * r.h,
         Geometry.Point => 0,
     }
 }

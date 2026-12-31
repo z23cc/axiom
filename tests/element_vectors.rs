@@ -48,7 +48,7 @@ fn in_bag(b: Bag) -> u64 {
 fn three(n: u64) -> Three {
     if n == 0 { Three.One } else if n % 2 == 1 { new Three.Two { n: n } } else { new Three.Owner { row: row(n) } }
 }
-fn in_three(t: Three) -> u64 { match t { Three.One => 0, Three.Two(x) => x.n, Three.Owner(o) => o.row.len() } }
+fn in_three(t: Three) -> u64 { match t { Three.One => 0, Three.Two as x => x.n, Three.Owner as o => o.row.len() } }
 fn new(n: u64) -> T { NEW }
 fn k(x: T) -> u64 { K }
 fn made(n: u64) -> Vec<T> { let mut v = Vec<T>.new(); for i in 0..n { v.push(new(i)); } v }
@@ -386,7 +386,7 @@ fn an_index_counts_elements_and_not_words() {
     ] {
         let source = format!(
             "enum Shape {{ Square {{ side: u64 }}, Empty }}
-fn k(s: Shape) -> u64 {{ match s {{ Shape.Square(q) => q.side, Shape.Empty => 0 }} }}
+fn k(s: Shape) -> u64 {{ match s {{ Shape.Square as q => q.side, Shape.Empty => 0 }} }}
 fn f(z: u64) -> u64 {{
     let mut v = [Shape.Empty, new Shape.Square {{ side: 5 }}, Shape.Empty];
     {body}

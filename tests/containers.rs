@@ -16,7 +16,7 @@ struct Port { c: Channel<Vec> }
 struct Hub { p: Port, m: Map<u64, Vec> }
 fn pair(k: u64) -> Pair { new Pair { v: [k, 1], n: k } }
 fn nest(k: u64) -> Nest { new Nest { p: pair(k) } }
-fn open(b: Holder) -> u64 { match b { Holder.Full(f) => f.v.len(), Holder.Empty => 0, } }
+fn open(b: Holder) -> u64 { match b { Holder.Full as f => f.v.len(), Holder.Empty => 0, } }
 fn len(v: Vec) -> u64 { v.len() }
 fn floats(v: Vec<f64>) -> u64 { v.len() }
 fn eat(take v: Vec) -> u64 { v.len() }

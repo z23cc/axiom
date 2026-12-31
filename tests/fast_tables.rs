@@ -118,7 +118,7 @@ fn table_columns_of_every_type_keep_their_values_as_they_grow() {
         enum E { None, One { v: u64 }, Two { v: u64, w: u64 } }
         table Row { p: P, e: E, on: bool, x: f64 }
         fn number(e: E) -> u64 {
-            match e { E.None => 0, E.One(one) => one.v, E.Two(two) => two.v * 10000 + two.w }
+            match e { E.None => 0, E.One as one => one.v, E.Two as two => two.v * 10000 + two.w }
         }";
     let read_back = format!(
         "{decls}

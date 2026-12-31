@@ -121,7 +121,7 @@ fn generic_arguments_from_branches_and_patterns() {
         ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n = if false { 0 } else { -7 }; half(n) }", -3),
         ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n = match 3 { 1 => 0, _ => -7 }; half(n) }", -3),
         ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; match n { 0 => 0, let y => half(y) } }", -3),
-        ("enum E { A { v: i64 }, B { w: i64 } }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let e = new E.A { v: -7 }; match e { E.A(q) => half(q.v), E.B(q) => q.w } }", -3),
+        ("enum E { A { v: i64 }, B { w: i64 } }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let e = new E.A { v: -7 }; match e { E.A as q => half(q.v), E.B as q => q.w } }", -3),
     ] {
         for source in generic_variants(program) {
             check_all(&source, expected);
@@ -255,7 +255,7 @@ fn generic_type_arguments_use_alias_targets() {
           struct User { id: UserId }
           fn some<T>(x: T) -> Opt<T> { new Opt<T>.Some { v: x } }
           fn find(u: User) -> Opt<u64> { some(u.id) }
-          fn main() -> u64 { match find(new User { id: 7 }) { Opt<u64>.Some(s) => s.v, _ => 0 } }",
+          fn main() -> u64 { match find(new User { id: 7 }) { Opt<u64>.Some as s => s.v, _ => 0 } }",
             7,
         ),
         (
@@ -331,7 +331,7 @@ fn signed_arithmetic_and_type_propagation() {
         ("field", "struct P { a: i64 }\nfn main() -> u64 { let p = new P { a: 0 }; if p.a -% 1 > 3 { 1 } else { 0 } }", 0),
         ("field_assign", "struct P { a: i64 }\nfn main() -> u64 { let mut p = new P { a: 7 }; p.a = 0; if p.a -% 1 > 3 { 1 } else { 0 } }", 0),
         ("var_assign", "fn main() -> u64 { let mut x: i64 = 7; x = 0; if x -% 1 > 3 { 1 } else { 0 } }", 0),
-        ("variant", "enum E { A { v: i64 }, B }\nfn main() -> u64 { let e = new E.A { v: 0 }; match e { E.A(p) => if p.v -% 1 > 3 { 1 } else { 0 }, E.B => 9, } }", 0),
+        ("variant", "enum E { A { v: i64 }, B }\nfn main() -> u64 { let e = new E.A { v: 0 }; match e { E.A as p => if p.v -% 1 > 3 { 1 } else { 0 }, E.B => 9, } }", 0),
         ("sub_checked", "fn main() -> i64 { let x: i64 = 0; x - 1 }", -1),
         ("sub_assign", "fn main() -> i64 { let mut x: i64 = 0; x -= 1; x }", -1),
         ("mul", "fn main() -> i64 { let x: i64 = 3; let m: i64 = 0 - x; m * 2 }", -6),

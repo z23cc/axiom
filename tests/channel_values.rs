@@ -25,30 +25,30 @@ fn p(n: u64) -> P { new P { n: n, b: true, s: "abc", f: 2.5, i: -4, last: 6 } }
 fn of_p(p: P) -> u64 {
     if p.b && p.f == 2.5 && p.i == -4 { p.n * 100 + Str.len(p.s) * 10 + p.last } else { 0 }
 }
-fn of_num(e: Num) -> u64 { match e { Num.Some(q) => q.n, Num.Nil => 3 } }
+fn of_num(e: Num) -> u64 { match e { Num.Some as q => q.n, Num.Nil => 3 } }
 fn of_unit(e: Unit) -> u64 { match e { Unit.X => 1, Unit.Y => 2, Unit.Z => 3 } }
-fn of_list(e: List) -> u64 { match e { List.V(q) => q.v.sum(), List.E => 3 } }
+fn of_list(e: List) -> u64 { match e { List.V as q => q.v.sum(), List.E => 3 } }
 fn list(n: u64) -> List { new List.V { v: [n, 1] } }
 fn of_mixed(m: Mixed) -> u64 { m.a * 1000 + of_num(m.e) * 100 + of_unit(m.u) * 10 + m.b }
 fn mixed() -> Mixed { new Mixed { a: 1, e: new Num.Some { n: 5 }, u: Unit.Z, b: 2 } }
 fn of_any(e: Any) -> u64 {
     match e {
-        Any.S(q) => Str.len(q.s),
-        Any.F(q) => if q.f == 2.5 { 5 } else { 0 },
-        Any.I(q) => if q.i == -3 { 6 } else { 0 },
-        Any.B(q) => if q.b { 7 } else { 0 },
+        Any.S as q => Str.len(q.s),
+        Any.F as q => if q.f == 2.5 { 5 } else { 0 },
+        Any.I as q => if q.i == -3 { 6 } else { 0 },
+        Any.B as q => if q.b { 7 } else { 0 },
         Any.N => 8
     }
 }
 fn of_wide(e: Wide) -> u64 {
-    match e { Wide.A(q) => of_p(q.p), Wide.B(q) => q.w.v.sum() + q.w.k, Wide.C(q) => of_num(q.e), Wide.D => 9 }
+    match e { Wide.A as q => of_p(q.p), Wide.B as q => q.w.v.sum() + q.w.k, Wide.C as q => of_num(q.e), Wide.D => 9 }
 }
 fn conn(n: u64) -> Conn<Open> | Conn<Closed> {
     if n > 0 { return new Conn.Open { n: n }; }
     return new Conn.Closed { c: "abc" };
 }
 fn of_conn(e: Conn<Open> | Conn<Closed>) -> u64 {
-    match e { Conn.Open(q) => q.n, Conn.Closed(q) => Str.len(q.c) }
+    match e { Conn.Open as q => q.n, Conn.Closed as q => Str.len(q.c) }
 }
 fn put(c: Channel<Num>, n: u64) uses { Task } { c.send(new Num.Some { n: n }); }
 fn get(c: Channel<Num>) -> Num uses { Task } { c.recv() }
@@ -87,18 +87,18 @@ fn all_give(cases: &[(&str, u64)]) {
 #[test]
 fn a_channel_carries_an_enum() {
     all_give(&[
-        ("let c = Channel<Num>.new(); c.send(new Num.Some { n: 5 }); match c.recv() { Num.Some(q) => q.n, Num.Nil => 3 }", 5),
-        ("let c = Channel<Num>.new(); c.send(new Num.Some { n: 5 }); let r = c.recv(); match r { Num.Some(q) => q.n, Num.Nil => 3 }", 5),
+        ("let c = Channel<Num>.new(); c.send(new Num.Some { n: 5 }); match c.recv() { Num.Some as q => q.n, Num.Nil => 3 }", 5),
+        ("let c = Channel<Num>.new(); c.send(new Num.Some { n: 5 }); let r = c.recv(); match r { Num.Some as q => q.n, Num.Nil => 3 }", 5),
         ("let c = Channel<Num>.new(); put(c, 7); c.send(Num.Nil); put(c, 8);
           of_num(get(c)) * 100 + of_num(get(c)) * 10 + of_num(get(c))", 738),
         ("let c = Channel<Unit>.new(); c.send(Unit.Z); c.send(Unit.X); of_unit(c.recv()) * 10 + of_unit(c.recv())", 31),
         ("let c = Channel<Any>.new(); c.send(new Any.S { s: \"abcd\" }); c.send(new Any.F { f: 2.5 }); c.send(new Any.I { i: -3 });
           c.send(new Any.B { b: true }); c.send(Any.N); let mut all = 0; for i in 0..5 { all = all * 10 + of_any(c.recv()); } all", 45678),
         ("let c = Channel<Opt<u64>>.new(); c.send(new Opt<u64>.Some { val: 6 }); c.send(Opt<u64>.None);
-          let a = match c.recv() { Opt<u64>.Some(q) => q.val, Opt<u64>.None => 1 };
-          let b = match c.recv() { Opt<u64>.Some(q) => q.val, Opt<u64>.None => 1 }; a * 10 + b", 61),
+          let a = match c.recv() { Opt<u64>.Some as q => q.val, Opt<u64>.None => 1 };
+          let b = match c.recv() { Opt<u64>.Some as q => q.val, Opt<u64>.None => 1 }; a * 10 + b", 61),
         ("let c = Channel<Res<u64, str>>.new(); c.send(new Res<u64, str>.Err { err: \"abc\" });
-          match c.recv() { Res<u64, str>.Ok(q) => q.val, Res<u64, str>.Err(q) => Str.len(q.err) }", 3),
+          match c.recv() { Res<u64, str>.Ok as q => q.val, Res<u64, str>.Err as q => Str.len(q.err) }", 3),
         ("let c = Channel<Num>.new(); let k = 2; c.send(if k == 2 { new Num.Some { n: 5 } } else { Num.Nil });
           c.send(match k { 1 => Num.Nil, _ => new Num.Some { n: 7 } }); of_num(c.recv()) * 10 + of_num(c.recv())", 57),
         ("let c = Channel<Num>.new(); let e = new Num.Some { n: 5 }; c.send(e); c.send(e);
@@ -127,7 +127,7 @@ fn a_message_can_have_any_name() {
         ),
         (
             "enum Ctx { A { n: u64 }, B }",
-            "let c = Channel<Ctx>.new(); c.send(new Ctx.A { n: 5 }); match c.recv() { Ctx.A(q) => q.n, Ctx.B => 1 }",
+            "let c = Channel<Ctx>.new(); c.send(new Ctx.A { n: 5 }); match c.recv() { Ctx.A as q => q.n, Ctx.B => 1 }",
             "5",
         ),
         (
@@ -172,7 +172,7 @@ fn a_message_that_owns_memory_has_one_owner() {
         ("let c = Channel<W>.new(); c.send(new W { v: [1, 2], k: 4 }); c.recv().k", 4),
         ("let h = new Lists { c: Channel<List>.new() }; let e = list(6); h.c.send(take e); h.c.send(list(7)); let z = [9, 9];
           of_list(h.c.recv()) * 10 + of_list(h.c.recv())", 78),
-        ("let c = Channel<List>.new(); c.send(list(6)); let v = match c.recv() { List.V(q) => q.v, List.E => [0] };
+        ("let c = Channel<List>.new(); c.send(list(6)); let v = match c.recv() { List.V as q => q.v, List.E => [0] };
           let z = [9, 9]; v.sum()", 7),
         ("let before = Mem.live_allocs();
           if true { let c = Channel<List>.new();
@@ -189,7 +189,7 @@ fn a_received_value_is_dropped_once() {
         enum E { A { g: G }, B }
         fn main() -> u64 uses { Console, Task } {
             let c = Channel<E>.new(); for i in 0..3 { c.send(new E.A { g: new G { id: i + 10 } }); }
-            c.recv(); let r = c.recv(); match c.recv() { E.A(q) => q.g.id, E.B => 1 }
+            c.recv(); let r = c.recv(); match c.recv() { E.A as q => q.g.id, E.B => 1 }
         }";
     for args in ENGINES.iter().copied().chain([LLVM]) {
         let (out, _) = cli(source, args, 0);
@@ -261,7 +261,7 @@ fn a_channel_refuses_what_it_cannot_carry() {
         fn main() -> u64 uses { Task } { let c = Channel<R | U>.new(); c.send(new R.A { n: 5 }); c.recv(); 1 }";
     let two = "module m\nenum R { A { a: u64, b: u64 }, B }
         fn main() -> u64 uses { Task } { let c = Channel<R>.new(); c.send(new R.A { a: 1, b: 2 });
-            match c.recv() { R.A(q) => q.a * 10 + q.b, R.B => 0 } }";
+            match c.recv() { R.A as q => q.a * 10 + q.b, R.B => 0 } }";
     for args in &ENGINES[1..] {
         let (_, err) = cli(union, args, 1);
         assert!(

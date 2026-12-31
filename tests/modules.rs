@@ -93,7 +93,7 @@ fn two_modules_can_have_types_of_the_same_name() {
         pub fn work(x: u64) -> u64 uses { Log } { Log.note(x) + 1 }
         pub fn quiet(x: u64) -> u64 { handle work(x) with Log { note(x) => x * 5 } }
         pub fn shown<T: Show>(x: T) -> u64 { x.show() }
-        pub fn pick(s: S) -> u64 { match s { S.A => 1, S.B(b) => b.r.v } }
+        pub fn pick(s: S) -> u64 { match s { S.A => 1, S.B as b => b.r.v } }
         pub fn apply(f: fn(R) -> R, r: R) -> R { f(r) }
         pub fn all() -> Vec<R> { [new R { v: 1 }, new R { v: 2 }] }
         pub fn some(x: u64) -> Option<R> { if x > 0 { Some(new R { v: x }) } else { None } }
@@ -713,7 +713,7 @@ fn a_program_can_define_a_name_of_the_library() {
         enum Result { Lost, Won { n: u64 } }
         fn abs(x: i64) -> i64 { 1000 }
         fn max(a: i64, b: i64) -> i64 { 90 }
-        fn won(r: Result) -> u64 { match r { Result.Lost => 1, Result.Won(w) => w.n } }
+        fn won(r: Result) -> u64 { match r { Result.Lost => 1, Result.Won as w => w.n } }
         fn main() -> u64 {
             let b = new Bytes { n: 2 };
             if b.n * 10 + lib::bytes(\"abc\") != 23 { return 1; }

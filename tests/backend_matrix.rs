@@ -420,7 +420,7 @@ enum Pay { Pending { id: u64, amt: f64, ok: bool }, Settled { q: Q, tag: u64, na
 fn mk(n: u64) -> Pay { if n == 0 { return new Pay.Pending { id: 7, amt: 2.5, ok: true }; } if n == 1 { return new Pay.Settled { q: new Q { a: 30, b: 0.5 }, tag: 400, name: "hello" }; } Pay.Open }
 fn pend(id: u64, amt: f64, ok: bool) -> u64 { let mut r = id * 10; if amt == 2.5 { r = r + 1; } if ok { r = r + 2; } r }
 fn sett(q: Q, tag: u64, name: str) -> u64 { let mut r = q.a + tag + Str.len(name); if q.b == 0.5 { r = r + 1000; } r }
-fn val(p: Pay) -> u64 { match p { Pay.Pending(x) => pend(x.id, x.amt, x.ok), Pay.Settled(s) => sett(s.q, s.tag, s.name), Pay.Open(o) => 5 } }
+fn val(p: Pay) -> u64 { match p { Pay.Pending as x => pend(x.id, x.amt, x.ok), Pay.Settled as s => sett(s.q, s.tag, s.name), Pay.Open as o => 5 } }
 fn main() -> u64 { val(mk(0)) * 1000000 + val(mk(1)) * 10 + val(mk(2)) }
 "#;
     let (out, _) = support::cli(multi, &["run"], 0);

@@ -69,7 +69,7 @@ fn struct_and_variant_field_shorthand_and_control_flow_disambiguation() {
         fn match_unit() -> u64 {
             match Boxed.None {
                 Boxed.None => 1,
-                Boxed.Some(v) => v.value,
+                Boxed.Some as v => v.value,
             }
         }
         fn for_over_struct_lit(k: u64) -> u64 {

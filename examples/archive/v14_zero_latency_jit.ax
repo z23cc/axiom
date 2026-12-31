@@ -39,7 +39,7 @@ fn safe_scale(v: u64, flag: bool) -> CalcRes {
 
 fn unwrap_or_zero(r: CalcRes) -> u64 {
     match r {
-        CalcRes.Ok(x) => x.val,
+        CalcRes.Ok as x => x.val,
         CalcRes.None => 0,
     }
 }
