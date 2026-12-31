@@ -16,11 +16,11 @@ use crate::fmt::{self, same_meaning};
 use crate::frontend::fn_key::visit_strings;
 use crate::frontend::namespaces::{is_private, item_name, merge_namespaced_modules_with_aliases};
 use crate::frontend::workspace::{
-    load_workspace, parse_import_spec, walk_ax_files, LoadedWorkspace, Sources,
+    load_workspace, parse_import_spec, walk_ax_files, LoadedWorkspace, SourceFile, Sources,
 };
 use crate::json;
 use crate::mem_profile::{profile_memory_module, MemProfileReport};
-use crate::parser::parse_module;
+use crate::parser::{align_temporaries, parse_module};
 use crate::smt::index::{walk_block, Node};
 use crate::smt::VerifyStatus;
 use crate::synth::strength;
@@ -145,7 +145,7 @@ struct Part<'v> {
 }
 
 impl<'a> Version<'a> {
-    fn new(ws: &'a LoadedWorkspace) -> Self {
+    fn new(ws: &'a LoadedWorkspace, mut files: BTreeMap<String, SourceFile>) -> Self {
         let nothing = Module {
             name: String::new(),
             imports: Vec::new(),
@@ -155,7 +155,6 @@ impl<'a> Version<'a> {
             pure_modules: BTreeSet::new(),
             visibility_violations: Vec::new(),
         };
-        let mut files = ws.files.clone();
         files.insert(String::new(), (PathBuf::new(), String::new(), nothing));
         let mut version = Version {
             ws,
@@ -1342,7 +1341,10 @@ fn skipped_files(
         } else {
             let (was, is) = (read(path)?, read(&is_now)?);
             let same = match (parse_module(&was), parse_module(&is)) {
-                (Ok(was), Ok(is)) => same_meaning(&was, &is),
+                (Ok(mut left), Ok(mut right)) => {
+                    align_temporaries(&was, &is, &mut left, &mut right);
+                    same_meaning(&left, &right)
+                }
                 _ => was == is,
             };
             if same {
@@ -1368,7 +1370,23 @@ fn audit_diff_workspaces(
     (check_mem, check_perf, check_strength): (bool, bool, bool),
 ) -> AuditDiffReport {
     let (old_mod, new_mod) = (&old_ws.merged, &new_ws.merged);
-    let (old_version, new_version) = (Version::new(old_ws), Version::new(new_ws));
+    let (mut before, mut after) = (old_ws.files.clone(), new_ws.files.clone());
+    for (name, (path, src, module)) in &mut before {
+        if path.starts_with("<stdlib>") {
+            continue;
+        }
+        let peer = if name == &old_ws.entry_module {
+            &new_ws.entry_module
+        } else if name == &new_ws.entry_module {
+            continue;
+        } else {
+            name
+        };
+        if let Some((_, other, next)) = after.get_mut(peer) {
+            align_temporaries(src, other, module, next);
+        }
+    }
+    let (old_version, new_version) = (Version::new(old_ws, before), Version::new(new_ws, after));
     let mut comparison = Comparison::new(&old_version, &new_version);
     let (old_files, new_files) = (old_version.files(), new_version.files());
     let names: BTreeSet<&str> = old_files.keys().chain(new_files.keys()).copied().collect();

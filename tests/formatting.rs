@@ -648,11 +648,18 @@ fn formatting_refuses_what_it_would_change() {
         // The last byte is a token to the lexer, until a line break follows it.
         "module m\nfn f() {\n/* comment }",
         "module m\ntype T = Res where x/* comment ?",
-        // `same_program` takes these names for names of the parser, so it could miss a change.
+    ] {
+        assert!(format_source(src).is_err(), "{src}");
+    }
+    for src in [
         "module m\nfn f(p: (u64, u64), __tup_71: (u64, u64)) -> (u64, u64) {\n        let (a, b) = p;\n    __tup_71\n}\n",
         "module m\nfn f(s: S) -> str { f\"a{s.__map_2_1}\" }\n",
     ] {
-        assert!(format_source(src).is_err(), "{src}");
+        let formatted = format_source(src).unwrap();
+        assert!(same_program(
+            &parse_module(src).unwrap(),
+            &parse_module(&formatted).unwrap()
+        ));
     }
 }
 

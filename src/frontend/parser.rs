@@ -14,6 +14,27 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
     Parser::new(src)?.parse_module(None)
 }
 
+/// Compare two revisions with the same temporary numbers, avoiding names
+/// written in either revision. Only the lower-numbered tree needs rebuilding.
+pub(crate) fn align_temporaries(a: &str, b: &str, old: &mut Module, new: &mut Module) {
+    if a == b || !(a.contains("__") || b.contains("__")) {
+        return;
+    }
+    let (Ok(mut left), Ok(mut right)) = (Parser::new(a), Parser::new(b)) else {
+        return;
+    };
+    let (parser, module, start) = match left.first_made_up.cmp(&right.first_made_up) {
+        std::cmp::Ordering::Equal => return,
+        std::cmp::Ordering::Less => (&mut left, old, right.first_made_up),
+        std::cmp::Ordering::Greater => (&mut right, new, left.first_made_up),
+    };
+    parser.first_made_up = start;
+    parser.next_made_up = start;
+    if let Ok(parsed) = parser.parse_module(None) {
+        *module = parsed;
+    }
+}
+
 /// Preserve exactly the token boundaries accepted by the parser for source layout.
 pub(crate) fn parse_with_tokens(src: &str) -> Result<(Module, Vec<Token>), ParseError> {
     let mut parser = Parser::new(src)?;

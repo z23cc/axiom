@@ -27,9 +27,8 @@ fn normal_comment(text: &str) -> String {
         .join("\n")
 }
 
-/// Whether two modules are the same program. Positions do not count, and neither do the numbers in
-/// the names that the parser makes up (`__tup_5`), because a part of a function can have moved behind
-/// another one that has such names. Writers refuse ambiguous user identifiers (`pieces`).
+/// Ignore positions and renumbering of internal tuple bindings. Names that can
+/// appear in source must compare literally, even when lowering also uses them.
 pub fn same_program(a: &Module, b: &Module) -> bool {
     same_meaning(a, b)
 }
@@ -66,15 +65,12 @@ fn made_up_prefix(name: &[u8]) -> Option<&'static str> {
         "__ei_",
         "__ev_",
     ];
-    PREFIXES
-        .into_iter()
-        .chain(crate::ast::TUPLE_BINDINGS.map(|(_, prefix)| prefix))
-        .find(|prefix| {
-            name.strip_prefix(prefix.as_bytes()).is_some_and(|rest| {
-                rest.first().is_some_and(u8::is_ascii_digit)
-                    && rest.iter().all(|b| b.is_ascii_digit() || *b == b'_')
-            })
+    PREFIXES.into_iter().find(|prefix| {
+        name.strip_prefix(prefix.as_bytes()).is_some_and(|rest| {
+            rest.first().is_some_and(u8::is_ascii_digit)
+                && rest.iter().all(|b| b.is_ascii_digit() || *b == b'_')
         })
+    })
 }
 
 /// The highest number in the texts of the user that `made_up_prefix` takes for names of the parser.
@@ -102,7 +98,10 @@ impl Hasher for Fingerprint {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        let Some(prefix) = made_up_prefix(bytes) else {
+        let Some((_, prefix)) = crate::ast::TUPLE_BINDINGS
+            .into_iter()
+            .find(|(_, prefix)| bytes.starts_with(prefix.as_bytes()))
+        else {
             self.bytes.extend_from_slice(bytes);
             return;
         };
@@ -213,39 +212,10 @@ pub(crate) fn rename_expr(text: &str, rename: &mut impl FnMut(&str) -> Option<St
     out
 }
 
-fn ambiguous_name(kind: &TokenKind, formatted: bool) -> bool {
-    match kind {
-        TokenKind::Ident(_) => made_up_number(kind).is_some(),
-        TokenKind::Str(raw) if formatted && raw.contains("__") => {
-            let mut found = false;
-            map_holes(raw, |expr| {
-                rename_expr(expr, &mut |name| {
-                    found |= made_up_prefix(name.as_bytes()).is_some();
-                    None
-                })
-            });
-            found
-        }
-        _ => false,
-    }
-}
-
 fn pieces(src: &str, tokens: Vec<Token>) -> Result<Vec<Piece<'_>>, ParseError> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut at = 0;
-    let mut prefix = None;
     for Token { kind, span } in tokens {
-        let formatted = prefix == Some(span.start);
-        prefix = matches!(&kind, TokenKind::Ident(name) if name == "f").then_some(span.end);
-        if ambiguous_name(&kind, formatted) {
-            return Err(ParseError {
-                message: format!(
-                    "`{}` looks like a name that the compiler makes up",
-                    &src[span.start..span.end]
-                ),
-                span,
-            });
-        }
         let gap = loop {
             let rest = &src[at..span.start];
             let (gap, rest) = rest.split_at(rest.len() - rest.trim_start().len());
