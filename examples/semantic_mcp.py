@@ -26,25 +26,40 @@ REVISION = {"type": "integer", "minimum": 0, "maximum": 2**64 - 1}
 SESSION = fields(session=TEXT)
 NAMED = fields(session=TEXT, name=TEXT)
 CHECKPOINT = {"type": "object"}
-PATCH = fields(
-    optional=("hole_id",),
-    session=TEXT,
-    kind={"type": "string", "enum": ["replace_body", "fill_hole"]},
-    fn_name=TEXT,
-    code=TEXT,
-    hole_id=TEXT,
-)
-PATCH.update(
-    {
-        "if": {"properties": {"kind": {"const": "fill_hole"}}},
-        "then": {"required": ["hole_id"]},
-        "else": {"not": {"required": ["hole_id"]}},
+
+
+def edit_schema(batch):
+    variants = {
+        "add_fn": fields(fn_name=TEXT, code=TEXT),
+        "remove_fn": fields(fn_name=TEXT),
+        "add_test": fields(("path",), test_name=TEXT, path=TEXT, code=TEXT),
+        "remove_test": fields(("path",), test_name=TEXT, path=TEXT),
     }
-)
-BATCH = fields(
-    session=TEXT,
-    edits={"type": "array", "minItems": 1, "items": fields(fn_name=TEXT, code=TEXT)},
-)
+    if batch:
+        variants[None] = fields(fn_name=TEXT, code=TEXT)
+    else:
+        variants["replace_body"] = fields(fn_name=TEXT, code=TEXT)
+        variants["fill_hole"] = fields(fn_name=TEXT, code=TEXT, hole_id=TEXT)
+    properties = {}
+    for kind, variant in variants.items():
+        if not batch:
+            variant["properties"]["session"] = TEXT
+            variant["required"].append("session")
+        properties.update(variant["properties"])
+        if kind is not None:
+            variant["properties"]["kind"] = {"type": "string", "enum": [kind]}
+            variant["required"].append("kind")
+    properties["kind"] = {"type": "string", "enum": [k for k in variants if k is not None]}
+    schema = fields(
+        tuple(properties) if batch else ("fn_name", "test_name", "path", "code", "hole_id"),
+        **properties,
+    )
+    schema["oneOf"] = list(variants.values())
+    return schema
+
+
+PATCH = edit_schema(False)
+BATCH = fields(session=TEXT, edits={"type": "array", "minItems": 1, "items": edit_schema(True)})
 COMMIT_ID = {"type": "string", "pattern": "^[A-Za-z0-9._-]+$", "maxLength": 128}
 COMMIT = fields(
     optional=("expected_head", "expected_digest", "commit_id"),
@@ -64,16 +79,24 @@ TOOLS = {
     "symbol": ("Read a draft function and pin it as a read dependency.", NAMED),
     "symbols": ("List functions in the private draft.", SESSION),
     "restore_body": (
-        "Stage one function body from a trusted checkpoint older than the draft base. "
-        "The function identity and signature must match.",
+        (
+            "Stage one function body from a trusted checkpoint older than the draft base. "
+            "The function identity and signature must match."
+        ),
         fields(session=TEXT, name=TEXT, checkpoint=CHECKPOINT),
     ),
-    "patch": ("Replace a function body including braces or fill a hole with an expression.", PATCH),
+    "patch": ("Replace a body, fill a hole, or add or remove a function or test.", PATCH),
     "observe": ("Pin a function as a read dependency of the draft.", NAMED),
     "observe_transitive": ("Pin a function and its transitive dependencies.", NAMED),
-    "add_fn": ("Append one entry function as the only edit in a draft.", fields(session=TEXT, code=TEXT)),
+    "add_fn": (
+        "Append one entry function as the only edit in a draft.",
+        fields(session=TEXT, code=TEXT),
+    ),
     "add_test": ("Append a named test to the entry module.", fields(session=TEXT, code=TEXT)),
-    "batch": ("Stage body replacements together in one draft check.", BATCH),
+    "batch": (
+        "Stage body replacements and declaration changes together in one draft check.",
+        BATCH,
+    ),
     "rebase": ("Replay the draft on the latest head without publishing.", SESSION),
     "impact": ("Inspect draft callers and proof changes relative to the private base.", SESSION),
     "preview": ("Review the candidate, head_revision and digest before publishing.", SESSION),
@@ -115,8 +138,13 @@ def validate(value, schema, path="arguments"):
             if key not in schema["properties"]:
                 raise ValueError(f"unexpected {path}.{key}")
             validate(item, schema["properties"][key], f"{path}.{key}")
-        if schema is PATCH and (value["kind"] == "fill_hole") != ("hole_id" in value):
-            raise ValueError("hole_id is required only for fill_hole")
+        if "oneOf" in schema:
+            # Edit variants are disjoint by kind. Batch body edits omit kind.
+            for variant in schema["oneOf"]:
+                tag = variant["properties"].get("kind")
+                if value.get("kind") == (tag["enum"][0] if tag else None):
+                    return validate(value, variant, path)
+            raise ValueError(f"invalid edit kind for {path}")
         for key, dependencies in schema.get("dependentRequired", {}).items():
             if key in value and not all(field in value for field in dependencies):
                 raise ValueError(f"{key} requires {' and '.join(dependencies)}")
@@ -224,7 +252,7 @@ class Bridge:
         try:
             params = request.get("params", {})
             if not isinstance(params, dict) or not isinstance(params.pop("_meta", {}), dict):
-                raise ValueError("expected object params and metadata")
+                return failure(request_id, -32602, "expected object params and metadata")
             result = self.dispatch(method, params)
         except ValueError as exc:
             return failure(request_id, -32602, str(exc))

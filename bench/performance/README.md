@@ -200,6 +200,11 @@ The timed interval includes publishing, stale retries and mandatory tests.
 - `--mode automatic` sends concurrent unguarded commits without previews
   or receipts. The server chooses and tests each combined candidate.
 
+Add `--declarations` to use `patch` with `kind: "add_test"` through the
+Python bridge. After timing, the driver checks each test's returned
+publication revision against both `changes` and `history`. Without that
+option the driver uses entry-only `add_test`, which has no version slot.
+
 Compare the same mode across builds. Each run checks the final suite and
 reports retries, milliseconds, revision and digest. Order can change the digest.
 These scripted clients make no model calls.

@@ -69,7 +69,7 @@ def connect(stack, path):
     return call
 
 
-def measure(axiom, count, mode="guarded"):
+def measure(axiom, count, mode="guarded", declarations=False):
     with tempfile.TemporaryDirectory(dir="/tmp") as root, ExitStack() as stack:
         path = str(Path(root) / "s")
         server = launch(
@@ -112,11 +112,17 @@ def measure(axiom, count, mode="guarded"):
             base = call("begin", session="a")["base_revision"]
             symbol = call("symbol", session="a", name=f"double{i}")
             check(symbol["version"] == i + 1, symbol)
-            call(
-                "add_test",
-                session="a",
-                code=f'test "check{i}" {{ assert(double{i}(5) == 10); }}',
-            )
+            code = f'test "check{i}" {{ assert(double{i}(5) == 10); }}'
+            if declarations:
+                call(
+                    "patch",
+                    session="a",
+                    kind="add_test",
+                    test_name=f"check{i}",
+                    code=code,
+                )
+            else:
+                call("add_test", session="a", code=code)
             return base
 
         # Capture every initial guard before any writer starts publishing.
@@ -179,7 +185,27 @@ def measure(axiom, count, mode="guarded"):
             ),
             "incorrect final revision or suite size",
         )
+        if declarations:
+            expected = {
+                f"test:7:main.ax:check{i}": r for i, (r, _) in enumerate(results)
+            }
+            changes = clients[0]("changes", since=count)["changes"]
+            check(
+                len(changes) == count
+                and {c["symbol"]: c["revision"] for c in changes} == expected,
+                changes,
+            )
+            page = clients[0]("history", since=count, limit=count)
+            check(len(page["entries"]) == count and not page["has_more"], page)
+            for entry in page["entries"]:
+                (write,) = entry["writes"]
+                check(
+                    write["action"] == "add"
+                    and expected[write["symbol"]] == entry["revision"],
+                    entry,
+                )
         return {
+            "declarations": declarations,
             "mode": mode,
             "clients": count,
             "revision": head["revision"],
@@ -196,5 +222,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--mode", choices=("guarded", "coordinated", "automatic"), default="guarded"
     )
+    parser.add_argument(
+        "--declarations",
+        action="store_true",
+        help="Stage versioned test declarations and check history after timing",
+    )
     args = parser.parse_args()
-    print(json.dumps(measure(args.axiom, args.clients, args.mode)))
+    print(json.dumps(measure(args.axiom, args.clients, args.mode, args.declarations)))

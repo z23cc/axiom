@@ -96,6 +96,28 @@ class SemanticMcp(unittest.TestCase):
             ("observe_transitive", FUNCTION),
             ("patch", PATCH),
             ("patch", FILL),
+            (
+                "patch",
+                dict(
+                    SESSION,
+                    kind="add_test",
+                    test_name="ok",
+                    path="lib.ax",
+                    code='test "ok" { assert(true); }',
+                ),
+            ),
+            ("patch", dict(SESSION, kind="remove_fn", fn_name="fees::sum")),
+            (
+                "batch",
+                dict(
+                    SESSION,
+                    edits=[
+                        BODY,
+                        {"kind": "remove_test", "test_name": "ok"},
+                        {"kind": "add_fn", "fn_name": "f", "code": "fn f() -> u64 { 0 }"},
+                    ],
+                ),
+            ),
             ("add_fn", dict(SESSION, code="fn twice() -> u64 { 2 }")),
             ("add_test", dict(SESSION, code='test "value" { assert(true); }')),
             ("batch", dict(SESSION, edits=[BODY])),
@@ -210,6 +232,14 @@ class SemanticMcp(unittest.TestCase):
             ("begin", {"session": "  "}),
             ("abort", {"session": 1}),
             ("patch", dict(PATCH, kind="other")),
+            ("patch", dict(PATCH, kind="remove_fn")),
+            ("patch", dict(PATCH, kind="add_test")),
+            ("patch", dict(SESSION, kind="remove_test", test_name="x", path=1)),
+            (
+                "batch",
+                dict(SESSION, edits=[{"kind": "remove_test", "test_name": "x", "code": "bad"}]),
+            ),
+            ("batch", dict(SESSION, edits=[dict(BODY, kind="replace_body")])),
             ("patch", dict(PATCH, hole_id="x")),
             ("patch", dict(PATCH, kind="fill_hole")),
             ("patch", dict(FILL, code=None)),
