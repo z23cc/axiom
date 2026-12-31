@@ -30,6 +30,97 @@ fn check_rejects(source: &str, expected: &str) {
     );
 }
 
+fn assert_array_result(items: &str, body: &str, files: &[(&str, &str)], expected: u64) {
+    let source = format!("module main\n{items}\nfn main() -> u64 {{ {body} }}\n");
+    for args in [
+        &["run"][..],
+        &["build", "--target", "native", "-o", "./prog", "--run"],
+    ] {
+        let (out, _) = support::workspace(&source, files, args, 0);
+        assert!(
+            out.trim_end().ends_with(&format!(" {expected}")),
+            "{args:?}: {source}\n{out}"
+        );
+    }
+}
+
+#[test]
+fn match_binding_keeps_the_fixed_array_inside_some() {
+    assert_array_result(
+        "",
+        "let a: [u64; 2] = [1, 2]; let val = Some(a); match val { Some(x) => x[0], None => 0 }",
+        &[],
+        1,
+    );
+}
+
+const PICK: &str = "fn pick<T>(a: [T; 2], i: u64) -> T { a[i] }";
+
+#[test]
+fn generic_fixed_array_parameter_infers_the_element_type() {
+    assert_array_result(PICK, "pick([1, 2], 1)", &[], 2);
+    assert_array_result(PICK, "let a: [u64; 2] = [5, 6]; pick(a, 1)", &[], 6);
+}
+
+#[test]
+fn generic_fixed_array_arguments_require_consistent_types_and_length() {
+    for (argument, error) in [
+        ("[1, false]", "[TYPE_MISMATCH]"),
+        ("[true, false]", "[RETURN_TYPE_MISMATCH]"),
+        ("[1, 2, 3]", "array length"),
+    ] {
+        let source = format!("module main\n{PICK}\nfn main() -> u64 {{ pick({argument}, 1) }}");
+        check_rejects(&source, error);
+    }
+}
+
+#[test]
+fn imports_share_fixed_array_types_for_returns_and_arguments() {
+    let lib = r#"module lib
+pub fn words() -> [u64; 2] { [3, 4] }
+pub fn head(a: [u64; 2]) -> u64 { a[0] }
+"#;
+    for (body, expected) in [
+        ("let a: [u64; 2] = lib::words(); a[0]", 3),
+        ("let a = lib::words(); a[0]", 3),
+        ("let a: [u64; 2] = [5, 6]; lib::head(a)", 5),
+    ] {
+        assert_array_result("import lib;", body, &[("lib.ax", lib)], expected);
+    }
+}
+
+#[test]
+fn fixed_array_aliases_and_method_parameters_preserve_indexing() {
+    assert_array_result(
+        "type Words = [u64; 3];",
+        "let a: Words = [1; 3]; a[1]",
+        &[],
+        1,
+    );
+    assert_array_result(
+        "struct P { v: u64 } impl P { fn get(self, a: [u64; 3]) -> u64 { a[1] } }",
+        "let t = new P { v: 1 }; t.get([2, 9, 17])",
+        &[],
+        9,
+    );
+}
+
+#[test]
+fn fixed_array_field_writes_and_closure_shadowing_preserve_values() {
+    assert_array_result(
+        "struct P { a: [u64; 2] } fn change(mut p: P) -> u64 { p.a[0] = 100; 42 }",
+        "let mut p = new P { a: [2, 9] }; p.a[1] = change(mut p); p.a[0] + p.a[1]",
+        &[],
+        142,
+    );
+    assert_array_result(
+        "fn apply(f: fn(Vec<u64>) -> u64, xs: Vec<u64>) -> u64 { f(xs) }",
+        "let a: [u64; 2] = [1, 2]; apply(|a| a.len(), [1, 2, 3])",
+        &[],
+        3,
+    );
+}
+
 #[test]
 fn fixed_arrays_support_lists_repetition_indexing_and_length() {
     let source = r#"module fixed
