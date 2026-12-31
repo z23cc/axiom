@@ -432,7 +432,9 @@ pub(super) fn collect_escaped_in_expr(
                 cond_moved,
                 escaped,
             );
-            let of = infer_expr_type(receiver, None, var_types, &BTreeSet::new(), ip);
+            let of = can_store(method)
+                .then(|| infer_expr_type(receiver, None, var_types, &BTreeSet::new(), ip));
+            let of = of.flatten();
             for (idx, a) in args.iter().enumerate() {
                 let is_take =
                     a.mode == ParamMode::Take || moves_into_container(of.as_ref(), method, idx, ip);
@@ -705,7 +707,9 @@ pub(super) fn collect_moved_in_expr(
             ..
         } => {
             collect_moved_in_expr(receiver, ip, var_types, moved);
-            let of = infer_expr_type(receiver, None, var_types, &BTreeSet::new(), ip);
+            let of = can_store(method)
+                .then(|| infer_expr_type(receiver, None, var_types, &BTreeSet::new(), ip));
+            let of = of.flatten();
             for (idx, a) in args.iter().enumerate() {
                 if a.mode == ParamMode::Take || moves_into_container(of.as_ref(), method, idx, ip) {
                     if let Expr::Var(v, _) = peel_transparent(&a.expr) {

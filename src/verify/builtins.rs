@@ -2,7 +2,8 @@
 use super::check::{parse_channel_elem_ty, parse_map_kv_tys};
 use super::expr_ty::{map_elem_vec_ty, vec_elem_ty};
 use crate::ast::{Item, Module, TypeExpr};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::LazyLock;
 
 /// Internal receiver and effect placeholder. No source identifier can spell it.
 pub const TABLE: &str = "<table>";
@@ -91,18 +92,29 @@ fn family(owner: &str, module: bool) -> &str {
     owner
 }
 
+/// The operations by kind, receiver and name. The typer needs one for each call of a method, so it
+/// must not go through all of them.
+static BY_NAME: LazyLock<HashMap<(bool, &str, &str), &Op>> = LazyLock::new(|| {
+    let key = |op: &'static Op| ((op.module, op.owner, op.name), op);
+    OPS.iter().map(key).collect()
+});
+
+/// Whether a program can call `op`, an operation of `family`, on `owner`.
+fn is_offered(op: &Op, owner: &str, family: &str) -> bool {
+    !op.name.starts_with("__") && (!op.module || owner == family || op.ret == family)
+}
+
 pub fn methods(owner: &str, module: bool) -> impl Iterator<Item = &'static Op> + '_ {
     let family = family(owner, module);
     OPS.iter().filter(move |op| {
-        op.module == module
-            && op.owner == family
-            && !op.name.starts_with("__")
-            && (!module || owner == family || op.ret == family)
+        op.module == module && op.owner == family && is_offered(op, owner, family)
     })
 }
 
 pub fn lookup(owner: &str, name: &str, module: bool) -> Option<&'static Op> {
-    methods(owner, module).find(|op| op.name == name)
+    let family = family(owner, module);
+    let op = BY_NAME.get(&(module, family, name)).copied();
+    op.filter(|op| is_offered(op, owner, family))
 }
 
 pub fn is_module(owner: &str) -> bool {

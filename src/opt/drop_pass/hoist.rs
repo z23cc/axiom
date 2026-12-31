@@ -278,7 +278,7 @@ impl Scope<'_, '_> {
                 args: list,
                 ..
             } => {
-                let of = self.ty(receiver);
+                let of = can_store(method).then(|| self.ty(receiver)).flatten();
                 let mut uses = vec![Use::Reads];
                 uses.extend(args(list, None, &|nth| {
                     is_container_store_arg(of.as_ref(), method, nth, ip)

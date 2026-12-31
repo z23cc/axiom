@@ -18,7 +18,14 @@ pub(super) fn receiver_is_container(
         .is_some_and(is_container_kind)
 }
 
-/// Whether a receiver of this type keeps the argument, so that the caller must not free it.
+/// Whether some receiver keeps an argument of `method`. Only then the type of the receiver matters,
+/// which takes a walk through the whole chain of calls in it.
+pub(super) fn can_store(method: &str) -> bool {
+    matches!(method, "send" | "push" | "set" | "set_unchecked")
+}
+
+/// Whether a receiver of this type keeps the argument, so that the caller must not free it. The
+/// receiver can be `None` for a method that no receiver `can_store` with.
 pub(super) fn is_container_store_arg(
     receiver: Option<&TypeExpr>,
     method: &str,
