@@ -780,11 +780,6 @@ impl Checker<'_> {
                 ];
                 self.moves = Moves::after_paths(paths.into_iter().flatten()).unwrap_or(base);
                 self.sync_env_moved(env);
-                if then_term && else_term {
-                    for v in env.values_mut() {
-                        v.moved = true;
-                    }
-                }
                 match (then_term, else_term) {
                     (true, false) => t2,
                     (false, false) => self.join_branch_types(t1, t2),

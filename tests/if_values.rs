@@ -125,6 +125,12 @@ fn a_branch_can_leave_the_function_instead() {
             1020,
         ),
         (
+            "fn dead(n: u64, x: i64) -> i64 { if n == 1 { return 1; } else { return x; } x }
+             fn part(n: u64) -> u64 { let v = [n]; let m = if n == 1 { return 1; } else { return v[0]; }; v[0] }",
+            "if dead(1, 5) == 1 && dead(2, 5) == 5 { part(1) * 100 + part(2) } else { 0 }",
+            102,
+        ),
+        (
             "fn b(n: u64) -> u64 { if n == 1 { return 10; } else { 20 } }",
             "b(1) * 100 + b(2)",
             1020,

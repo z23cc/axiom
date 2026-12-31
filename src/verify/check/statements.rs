@@ -402,11 +402,6 @@ impl Checker<'_> {
                 if then_term != else_term {
                     self.refine_match_bounds(env, cond, else_term);
                 }
-                if then_term && else_term {
-                    for v in env.values_mut() {
-                        v.moved = true;
-                    }
-                }
             }
             Stmt::While {
                 cond,
