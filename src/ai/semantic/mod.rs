@@ -212,8 +212,10 @@ impl Workspace {
     fn open(snapshot: Snapshot) -> Result<Self, String> {
         let mut cache = IncrementalDb::new();
         let loaded = SessionProgram::load(snapshot.entry(), snapshot.files(), None)?;
-        let (report, ..) = crate::acp::Verification::incremental(&mut cache, loaded.whole());
-        if !report.allows_codegen() {
+        if !cache
+            .check_candidate(loaded.whole())
+            .is_ok_and(|report| crate::acp::allows_codegen(&report.tier0, &report.verifications))
+        {
             return Err("initial module failed verification".into());
         }
         Ok(Self {

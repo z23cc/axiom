@@ -351,8 +351,25 @@ impl IncrementalDb {
 
     /// Session checks need the outcome but do not export a copy of the hash tables.
     pub(crate) fn check_in_place(&mut self, m: &Module) -> CheckOutcome {
-        self.source = None;
         let (tier0, linked) = check_and_link(m);
+        self.finish_check(tier0, linked)
+    }
+
+    /// Rejected session candidates never export hashes or replace the last valid inputs.
+    pub(crate) fn check_candidate(&mut self, m: &Module) -> Result<CheckOutcome, Box<CheckResult>> {
+        let (tier0, linked) = check_and_link(m);
+        if tier0.has_errors() {
+            return Err(Box::new(tier0));
+        }
+        Ok(self.finish_check(tier0, linked))
+    }
+
+    fn finish_check(
+        &mut self,
+        tier0: CheckResult,
+        linked: std::borrow::Cow<'_, Module>,
+    ) -> CheckOutcome {
+        self.source = None;
         let m = &*concrete_from_linked(linked);
         let keys = proof_keys(m);
         let hex_by_name = |pick: fn(&crate::frontend::fn_key::FnKey) -> Digest| {
@@ -488,6 +505,24 @@ mod current_proofs {
             assert_eq!(report.tier0.has_errors(), invalid);
             assert_eq!(report.verifications.is_empty(), invalid);
         }
+    }
+
+    #[test]
+    fn rejected_candidate_preserves_inputs_but_full_reports_track_invalid_source() {
+        let parse = |body| {
+            crate::parser::parse_module(&format!("module app\nfn f() -> u64 {{ {body} }}")).unwrap()
+        };
+        let mut db = IncrementalDb::new();
+        let good = parse("1");
+        let bad = parse("true");
+        let first = db.check_incremental(&good);
+        let hashes = db.last_full_hashes.clone();
+        assert!(db.check_candidate(&bad).is_err());
+        assert!(Arc::ptr_eq(&hashes, &db.last_full_hashes));
+        assert_eq!(db.check_candidate(&good).unwrap().cache_hits, 1);
+        let report = db.check_incremental(&bad);
+        assert!(report.tier0.has_errors());
+        assert_ne!(report.full_hashes["f"], first.full_hashes["f"]);
     }
 
     #[test]

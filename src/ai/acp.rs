@@ -50,7 +50,7 @@ pub struct FullCheckReport {
     pub origins: Origins,
 }
 
-fn allows_codegen(tier0: &CheckResult, tier1: &[FnVerification]) -> bool {
+pub(super) fn allows_codegen(tier0: &CheckResult, tier1: &[FnVerification]) -> bool {
     !tier0.has_errors() && !tier1.iter().any(|v| v.status.blocks_codegen())
 }
 

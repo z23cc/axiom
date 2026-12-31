@@ -115,12 +115,14 @@ pub(super) fn validate_graph(
     fill: bool,
     declarations: bool,
 ) -> Result<usize, String> {
-    let (report, hits, _, _) = acp::Verification::incremental(cache, after.whole());
+    let report = cache
+        .check_candidate(after.whole())
+        .map_err(|errors| safety_error(&errors))?;
     validate(
         before,
         after,
         &report.tier0,
-        &report.tier1,
+        &report.verifications,
         fill,
         if declarations {
             EditScope::Declarations
@@ -129,12 +131,16 @@ pub(super) fn validate_graph(
         },
     )
     .rejection
-    .map_or(Ok(hits), Err)
+    .map_or(Ok(report.cache_hits), Err)
 }
 
 struct Validation {
     axioms_preserved: bool,
     rejection: Option<String>,
+}
+
+fn safety_error(tier0: &CheckResult) -> String {
+    format!("{} Tier 0 safety error(s)", evidence::tier0_errors(tier0))
 }
 
 fn validate(
@@ -148,10 +154,7 @@ fn validate(
     let changed = evidence::changed_promise(before, after, scope);
     let axioms_preserved = changed.is_none();
     let rejection = if tier0.has_errors() {
-        Some(format!(
-            "{} Tier 0 safety error(s)",
-            evidence::tier0_errors(tier0)
-        ))
+        Some(safety_error(tier0))
     } else if let Some(name) = changed {
         let name = before.own_name(&name).unwrap_or(&name);
         Some(format!(
