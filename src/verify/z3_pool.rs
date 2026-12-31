@@ -70,7 +70,7 @@ pub(crate) fn close_inherited_descriptors(command: &mut Command) {
 #[cfg(target_os = "linux")]
 pub(crate) fn close_inherited_descriptors(command: &mut Command) {
     use std::os::unix::process::CommandExt;
-    extern "C" {
+    unsafe extern "C" {
         fn syscall(number: i64, ...) -> i64;
     }
     const CLOSE_RANGE: i64 = 436;

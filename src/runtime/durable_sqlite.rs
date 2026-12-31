@@ -334,7 +334,7 @@ mod store {
     /// How long a connection waits for a lock that another one holds.
     const BUSY_TIMEOUT_MS: c_int = 10_000;
 
-    extern "C" {
+    unsafe extern "C" {
         fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut Sqlite3) -> c_int;
         fn sqlite3_close(db: *mut Sqlite3) -> c_int;
         fn sqlite3_busy_timeout(db: *mut Sqlite3, ms: c_int) -> c_int;

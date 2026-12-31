@@ -7,7 +7,7 @@ fn raise_stack_limit() {
         soft: c_ulong,
         hard: c_ulong,
     }
-    extern "C" {
+    unsafe extern "C" {
         fn getrlimit(resource: i32, limit: *mut Limit) -> i32;
         fn setrlimit(resource: i32, limit: *const Limit) -> i32;
     }

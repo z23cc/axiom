@@ -1478,7 +1478,7 @@ fn jit_run_x86_64_entry(module: Cow<'_, Module>, entry: &str) -> Result<Arm64Jit
     const MAP_PRIVATE: i32 = 0x02;
     const MAP_ANONYMOUS: i32 = 0x20;
 
-    extern "C" {
+    unsafe extern "C" {
         fn mmap(
             addr: *mut c_void,
             len: usize,

@@ -297,7 +297,7 @@ pub fn run_worker(cache_dir: Option<&Path>) -> std::io::Result<()> {
 fn user_of(client: &UnixStream) -> io::Result<u32> {
     use std::ffi::{c_int, c_void};
     use std::os::fd::AsRawFd;
-    extern "C" {
+    unsafe extern "C" {
         fn getsockopt(
             socket: c_int,
             level: c_int,
