@@ -71,6 +71,17 @@ impl Checker<'_> {
         } else if known.is_none() {
             let message = format!("typestate '{typestate}' has no variant '{variant}'");
             self.error("UNKNOWN_VARIANT", &f.name, span, message, vec![]);
+        } else if given.is_empty() && env.contains_key(typestate) {
+            // The parser treats Upper.Upper as a unit variant before bindings are known.
+            self.error(
+                "AMBIGUOUS_NAME",
+                &f.name,
+                span,
+                format!(
+                    "ambiguous `{typestate}.{variant}`: `{typestate}` names both a value and a type"
+                ),
+                vec![format!("rename the variable `{typestate}`")],
+            );
         }
         let name = format!("{typestate}.{variant}");
         let made = known.map(|known| Made {
