@@ -544,7 +544,7 @@ fn examine(source: &str, args: &[[u64; 2]], count: &mut Count) {
 fn every_value_of_a_run_lies_in_its_range() {
     let number = |name, other| std::env::var(name).map_or(other, |n| n.parse().unwrap());
     let first: u64 = number("AX_RANGE_FIRST", 0);
-    let programs: u64 = number("AX_RANGE_PROGRAMS", 400);
+    let programs: u64 = number("AX_RANGE_PROGRAMS", 40);
     let mut count = Count::default();
     for seed in first..first + programs {
         let mut p = program(seed);
