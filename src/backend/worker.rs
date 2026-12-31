@@ -28,6 +28,7 @@ const TICK: Duration = Duration::from_millis(50);
 
 const STARTED: u8 = 1;
 const ANSWER: u8 = 2;
+const ENDED: u8 = 3;
 type Nonce = [u8; 16];
 
 const POLLIN: i16 = 1;
@@ -179,7 +180,11 @@ impl Group {
         text
     }
 
-    fn turn(&mut self, channel: Option<&UnixStream>, end: &Option<End>) -> Result<Turn, String> {
+    fn turn(
+        &mut self,
+        channel: Option<&UnixStream>,
+        ends: [&Option<End>; 2],
+    ) -> Result<Turn, String> {
         let [printed, spoke] = match channel {
             Some(channel) => ready([&self.output, channel], TICK),
             None => [ready([&self.output], TICK)[0], false],
@@ -193,7 +198,8 @@ impl Group {
         if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
             return Ok(Turn::Ended(status));
         }
-        if let Some(end) = end.as_ref().filter(|end| end.since.elapsed() > end.limit) {
+        let mut ends = ends.into_iter().flatten();
+        if let Some(end) = ends.find(|end| end.since.elapsed() > end.limit) {
             let seconds = end.limit.as_secs();
             return Err(format!("the {} was stopped after {seconds} s", end.what));
         }
@@ -301,13 +307,14 @@ fn exchange(
     let fault = |e: io::Error| format!("the connection to the worker broke: {e}");
     let nonce: Nonce = random().map_err(fault)?;
     send(channel, &nonce, ANSWER, request.as_bytes()).map_err(fault)?;
-    let mut end = limit.map(|limit| end_of("request", limit));
+    let whole = limit.map(|limit| end_of("request", limit));
+    let mut program = None;
+    let mut running = 0u32;
     let mut incoming = Vec::new();
     let mut buffer = [0; 1 << 16];
     let mut open = true;
-    let mut started = false;
     loop {
-        match group.turn(open.then_some(&*channel), &end)? {
+        match group.turn(open.then_some(&*channel), [&program, &whole])? {
             Turn::Quiet => {}
             Turn::Ended(status) => {
                 return Err(format!("the program ended its process ({status})"));
@@ -317,11 +324,16 @@ fn exchange(
                 open = n > 0;
                 incoming.extend_from_slice(&buffer[..n]);
                 while let Some((kind, text)) = take_frame(&mut incoming, &nonce)? {
-                    if kind == ANSWER {
-                        return String::from_utf8(text).map_err(|e| e.to_string());
+                    match kind {
+                        ANSWER => return String::from_utf8(text).map_err(|e| e.to_string()),
+                        ENDED => running = running.saturating_sub(1),
+                        _ => running += 1,
                     }
-                    if !std::mem::replace(&mut started, true) {
-                        end = Some(end_of("program", PROGRAM));
+                    // A start while a program runs gives no more time.
+                    if running == 0 {
+                        program = None;
+                    } else {
+                        program.get_or_insert_with(|| end_of("program", PROGRAM));
                     }
                 }
             }
@@ -368,11 +380,32 @@ fn take_frame(incoming: &mut Vec<u8>, nonce: &Nonce) -> Result<Option<(u8, Vec<u
 /// The request that this process works on, when it is a worker.
 static CURRENT: Mutex<Option<(UnixStream, Nonce)>> = Mutex::new(None);
 
-/// Call this right before a program starts. From the first one on, the limit of a program counts for
-/// the rest of the request.
-pub fn program_starts() {
+fn tell_server(kind: u8) {
     if let Ok(Some((channel, nonce))) = CURRENT.lock().as_deref_mut() {
-        let _ = send(channel, nonce, STARTED, &[]);
+        let _ = send(channel, nonce, kind, &[]);
+    }
+}
+
+/// Call this right before a program starts. The limit of a program counts for the rest of the
+/// request.
+pub fn program_starts() {
+    tell_server(STARTED);
+}
+
+/// A program runs while this value lives, and the limit of a program counts for this time only.
+#[must_use]
+pub struct Running(());
+
+impl Running {
+    pub fn start() -> Self {
+        program_starts();
+        Running(())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        tell_server(ENDED);
     }
 }
 

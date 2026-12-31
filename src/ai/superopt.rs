@@ -13,6 +13,7 @@
 
 use crate::ast::*;
 use crate::autofix::function_at;
+use crate::backend::worker::Running;
 use crate::check::{check_module, AutoPatch, Diagnostic};
 use crate::codegen_x86_64::jit_run_native;
 use crate::csg::SemanticGraph;
@@ -797,7 +798,9 @@ fn race_function_candidates(
     let measure = |harness: &Module, optimized: bool| {
         let mut runs = Vec::with_capacity(3);
         for _ in 0..3 {
+            let running = Running::start();
             let run = jit_run_native(harness).ok()?;
+            drop(running);
             if run.value.display() != reference {
                 return None;
             }
