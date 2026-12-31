@@ -1,8 +1,13 @@
+#[path = "support/engines.rs"]
+mod engines;
 mod support;
 
 use axiom::codegen_arm64::JitValue;
 use axiom::codegen_x86_64::jit_run_native;
+use axiom::jit_rt::axiom_net_set_client_idle_ms;
 use axiom::parser::parse_module;
+use axiom::runtime::{Interpreter, Value};
+use engines::ALL;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
@@ -48,16 +53,21 @@ impl Gate {
     /// The number that the program sent, and the connection on which it waits for an answer.
     fn told(&self) -> (u16, TcpStream) {
         let mut socket = self.accept();
-        let mut request = Vec::new();
-        let mut byte = [0];
-        while !request.ends_with(b"\r\n\r\n") {
-            socket.read_exact(&mut byte).unwrap();
-            request.push(byte[0]);
-        }
-        let request = String::from_utf8(request).unwrap();
+        let request = read_request(&mut socket);
         let path = request.split(' ').nth(1).unwrap();
         (path[1..].parse().unwrap(), socket)
     }
+}
+
+/// A request without a body.
+fn read_request(socket: &mut TcpStream) -> String {
+    let mut request = Vec::new();
+    let mut byte = [0];
+    while !request.ends_with(b"\r\n\r\n") {
+        socket.read_exact(&mut byte).unwrap();
+        request.push(byte[0]);
+    }
+    String::from_utf8(request).unwrap()
 }
 
 fn go_on(mut gate: TcpStream) {
@@ -221,6 +231,126 @@ fn jit(source: &str) -> Result<u64, String> {
     match jit_run_native(&parse_module(source).unwrap())?.value {
         JitValue::U64(value) => Ok(value),
         other => panic!("{other:?}"),
+    }
+}
+
+fn interpret(source: &str) -> Result<u64, String> {
+    let module = parse_module(source).unwrap();
+    match Interpreter::new(&module, 1).call_fn("main", &mut []) {
+        Ok(Value::U64(value)) => Ok(value),
+        other => Err(format!("{other:?}")),
+    }
+}
+
+#[test]
+fn a_request_gives_a_whole_reply_or_one_line_that_says_why() {
+    let chunked = "Transfer-Encoding: chunked\r\n\r\n5\r\nhel";
+    // What the server sends after the status line, in two parts, then the body and the reason.
+    let replies = [
+        (
+            ["Content-Length: 20\r\n\r\n", "hello"],
+            "",
+            "the reply is not complete: got 5 of 20 bytes",
+        ),
+        (
+            ["", "Con"],
+            "",
+            "the reply is not complete: got 20 bytes and not the end of its head",
+        ),
+        (
+            [chunked, "lo\r\n"],
+            "",
+            "the reply is not complete: got 5 bytes and not the last chunk",
+        ),
+        (
+            ["Content-Length: 99999999999\r\n\r\n", ""],
+            "",
+            "the reply is too large: more than 16 MiB",
+        ),
+        (
+            [chunked, "lo\r\n6\r\n world\r\n0\r\n\r\n"],
+            "hello world",
+            "",
+        ),
+    ];
+    let mut seen = Vec::new();
+    let mut expected = Vec::new();
+    for args in ALL {
+        let gate = Gate::new();
+        let port = gate.port();
+        // Nobody listens on port 1.
+        let mut calls = get(1, "/refused");
+        let mut lines = vec!["got []".to_string()];
+        let mut reasons =
+            "Net.http_get 127.0.0.1:1/refused: cannot connect: connection refused\n".to_string();
+        for (i, (_, body, reason)) in replies.iter().enumerate() {
+            calls += &get(port, &format!("/{i}"));
+            lines.push(format!("got [{body}]"));
+            if !reason.is_empty() {
+                reasons += &format!("Net.http_get 127.0.0.1:{port}/{i}: {reason}\n");
+            }
+        }
+        let source = format!("module m\nfn main() -> u64 uses {{ Net, Console }} {{\n{calls}0\n}}");
+        let (out, err) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for ([first, second], ..) in &replies {
+                    let mut socket = gate.accept();
+                    socket.set_nodelay(true).unwrap();
+                    read_request(&mut socket);
+                    let first = format!("HTTP/1.1 200 OK\r\n{first}");
+                    socket.write_all(first.as_bytes()).unwrap();
+                    std::thread::sleep(Duration::from_millis(50));
+                    // The client does not wait for the rest of a reply that is too large.
+                    let _ = socket.write_all(second.as_bytes());
+                }
+            });
+            support::cli(&source, args, 0)
+        });
+        assert!(!out.contains("Net.http"), "{args:?}: {out}");
+        let got = out.lines().filter(|l| l.starts_with("got "));
+        seen.push((args, got.map(str::to_string).collect::<Vec<_>>(), err));
+        expected.push((args, lines, reasons));
+    }
+    assert_eq!(seen, expected);
+}
+
+/// Statements that print what a request gives.
+fn get(port: u16, path: &str) -> String {
+    let name = format!("r{}", &path[1..]);
+    format!(
+        r#"let {name} = sanitize(Net.http_get("127.0.0.1", {port}, "{path}?token=secret"));
+        Console.print(f"got [{{{name}}}]");
+        "#
+    )
+}
+
+#[test]
+fn a_server_that_goes_silent_ends_a_request() {
+    let limit = Duration::from_millis(300);
+    for reply in ["", "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nhello"] {
+        for run in [jit, interpret] {
+            let gate = Gate::new();
+            let source = format!(
+                r#"module m
+                fn main() -> u64 uses {{ Net }} {{
+                    Str.len(sanitize(Net.http_get("127.0.0.1", {}, "/")))
+                }}"#,
+                gate.port()
+            );
+            let (tell, told) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                unsafe { axiom_net_set_client_idle_ms(limit.as_millis() as u64) };
+                let start = Instant::now();
+                let value = run(&source);
+                let _ = tell.send((value, start.elapsed()));
+            });
+            let mut socket = gate.accept();
+            read_request(&mut socket);
+            socket.write_all(reply.as_bytes()).unwrap();
+            let (value, time) = told.recv_timeout(TIMEOUT).expect("the request goes on");
+            assert_eq!(value, Ok(0), "{reply}");
+            assert!(time >= limit, "{reply}: {time:?}");
+        }
     }
 }
 
