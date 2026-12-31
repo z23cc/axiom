@@ -58,6 +58,13 @@ append members. Reusing a member name conflicts. New members must leave
 constructors and exhaustive matches valid. Type writes use the key
 `type:<path byte length>:<path>:<name>` in changes and history.
 
+Replay checks resolved references before returning a preview, rebasing or
+publishing. A draft cannot bind a reference to a declaration introduced by
+the other writer. For example, if a function or test constructs an imported
+`P`, a concurrent local `struct P` could silently change which destructor
+runs. Either commit order produces a conflict for the second writer.
+An unrelated declaration can still merge.
+
 Removal, migration and mixed body/declaration edits still require a fresh
 base. A body draft can also receive `stale_head` after function additions.
 Test-only appends retain their separate replay checks.

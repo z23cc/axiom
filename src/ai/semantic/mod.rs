@@ -464,6 +464,12 @@ impl Transaction {
             return Ok(None);
         }
         // A declaration can change name resolution even for untouched bodies.
+        let replay = self.replay_edits(current)?;
+        self.check_replay_bindings(current, &replay.draft.analysis.program)?;
+        Ok(Some(replay))
+    }
+
+    fn replay_edits(&self, current: &Head) -> Result<Replay, CommitError> {
         let append_only = self.only_test_appends();
         if (!self.declarations.is_empty() && !append_only && !self.only_appends())
             || current.last_structure > self.base_revision()
@@ -528,19 +534,15 @@ impl Transaction {
             .ok_or_else(conflict)?;
         }
         if self.only_appends() {
-            return self.replay_appends(current).map(|draft| {
-                Some(Replay {
-                    draft,
-                    merged: None,
-                })
+            return self.replay_appends(current).map(|draft| Replay {
+                draft,
+                merged: None,
             });
         }
         if self.adds_function() {
-            return self.replay_addition(current).map(|draft| {
-                Some(Replay {
-                    draft,
-                    merged: None,
-                })
+            return self.replay_addition(current).map(|draft| Replay {
+                draft,
+                merged: None,
             });
         }
         // Re-resolve ranges against the new text and check the combination,
@@ -555,7 +557,7 @@ impl Transaction {
                 merged.as_deref().unwrap_or(&self.operations)
             },
         )
-        .map(|draft| Some(Replay { draft, merged }))
+        .map(|draft| Replay { draft, merged })
         .map_err(CommitError::Rejected)
     }
 

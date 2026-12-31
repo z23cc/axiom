@@ -187,44 +187,87 @@ impl Transaction {
             && self.writes.iter().eq(self.declarations.keys())
     }
 
-    // Neither independently validated side could have referenced a function
-    // introduced only by its peer. A new cross-edge means name capture.
-    fn check_append_bindings(
+    // Removals and mixed edits cannot cross the structural barrier. Within
+    // each source module the base items, head additions and replay additions
+    // therefore occupy consecutive ranges, even when linking renames symbols.
+    pub(super) fn check_replay_bindings(
         &self,
-        head: &Snapshot,
+        current: &Head,
         merged: &SessionProgram,
     ) -> Result<(), CommitError> {
-        if !self.appends.iter().any(|a| !a.key.starts_with("type:")) {
+        let base = self.base.analysis.program.shared();
+        let head = current.analysis.program.shared();
+        let candidate = merged.shared();
+        if base.merged.items.len() == candidate.merged.items.len() {
             return Ok(());
         }
-        let keys: Vec<_> = merged
-            .whole()
-            .items
+
+        struct Origin {
+            key: String,
+            added_by_head: bool,
+            added_by_draft: bool,
+            written_by_head: bool,
+            written_by_draft: bool,
+        }
+        // Match resolved_edges' order: imported modules first, then entry.
+        let entry = &candidate.merged.name;
+        let mut origins = Vec::with_capacity(candidate.merged.items.len());
+        for (module, file) in candidate
+            .files
             .iter()
-            .map(|item| {
-                let Item::Fn(f) = item else { return None };
-                let qualified = merged.qualified_name(&f.name)?;
-                Some(head.entry_key(&qualified).to_owned())
-            })
-            .collect();
-        for (i, edges) in merged.resolved_edges().iter().enumerate() {
-            let Some(caller) = &keys[i] else { continue };
-            for &target in edges {
-                let Some(callee) = &keys[target] else {
+            .filter(|(m, _)| *m != entry)
+            .chain(candidate.files.get_key_value(entry))
+        {
+            let base_len = base.files[module].2.items.len();
+            let head_len = head.files[module].2.items.len();
+            let path = file.0.to_string_lossy();
+            for (index, item) in file.2.items.iter().enumerate() {
+                let key = match item {
+                    Item::Fn(f) if module == entry => f.name.clone(),
+                    Item::Fn(f) => format!("{module}::{}", f.name),
+                    Item::Test(t) => format!("test:{}:{path}:{}", path.len(), t.name),
+                    Item::Struct(s) => format!("type:{}:{path}:{}", path.len(), s.name),
+                    Item::Typestate(e) => format!("type:{}:{path}:{}", path.len(), e.name),
+                    _ => {
+                        origins.push(None);
+                        continue;
+                    }
+                };
+                let added_by_head = (base_len..head_len).contains(&index);
+                let added_by_draft = index >= head_len;
+                let version = current.snapshot.version(&key).or_else(|| {
+                    current
+                        .snapshot
+                        .other_writes()
+                        .get(&key)
+                        .map(|(_, rev)| *rev)
+                });
+                origins.push(Some(Origin {
+                    added_by_head,
+                    added_by_draft,
+                    written_by_head: added_by_head
+                        || version.is_some_and(|v| v > self.base_revision()),
+                    written_by_draft: added_by_draft || self.writes.contains(&key),
+                    key,
+                }));
+            }
+        }
+        // Each side validated independently. A reference to a declaration
+        // introduced only by the other side must have changed its binding.
+        for (source, edges) in origins.iter().zip(merged.resolved_edges()) {
+            let Some(source) = source else { continue };
+            for index in edges {
+                let Some(target) = &origins[index] else {
                     continue;
                 };
-                let ours = self.declarations.contains_key(caller);
-                let captured = if ours {
-                    head.version(callee).is_some() && self.base.snapshot.version(callee).is_none()
-                } else {
-                    self.declarations.contains_key(callee)
-                        && head
-                            .version(caller)
-                            .is_some_and(|v| v > self.base_revision())
-                };
-                if captured {
+                if source.written_by_draft && target.added_by_head {
                     return Err(CommitError::Conflict {
-                        symbol: if ours { callee.clone() } else { caller.clone() },
+                        symbol: target.key.clone(),
+                    });
+                }
+                if source.written_by_head && target.added_by_draft {
+                    return Err(CommitError::Conflict {
+                        symbol: source.key.clone(),
                     });
                 }
             }
@@ -241,7 +284,6 @@ impl Transaction {
         let after = files
             .link(current.snapshot.entry(), Some(before), &[])
             .map_err(CommitError::Rejected)?;
-        self.check_append_bindings(&current.snapshot, &after)?;
         let mut cache = IncrementalDb::new();
         let hits = validate_graph(before, &after, &mut cache, false, true)
             .map_err(CommitError::Rejected)?;

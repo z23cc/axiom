@@ -503,3 +503,61 @@ fn concurrent_member_appends_keep_both_sets_of_comments_with_their_members() {
         );
     }
 }
+
+#[test]
+fn concurrent_type_shadowing_preserves_imported_drop_bindings_in_both_orders() {
+    let body = "{ let p = new P { x: 5 }; p.x }";
+    for edit in [
+        json!({"kind":"replace_body","fn_name":"base","code":body}),
+        json!({"kind":"add_fn","fn_name":"extra","code":format!("fn extra() -> u64 {body}")}),
+        json!({"kind":"add_test","test_name":"read","code":r#"test "read" { let p = new P { x: 5 }; assert(p.x == 5); }"#}),
+    ] {
+        for (first, second) in [("type", "use"), ("use", "type")] {
+            for name in ["P", "Unrelated"] {
+                let mut cli = Sessions::default();
+                ok(
+                    &mut cli,
+                    json!({"op":"open","entry":"main.ax","files":{
+                        "main.ax":"module app\nimport prices;\nfn base() -> u64 { 0 }\n",
+                        "prices.ax":"module prices\npub fn note() -> u64 { 1 }\npub struct P { x: u64 }\nimpl Drop for P { fn drop(self) { let _v = note(); } }\n"
+                    }}),
+                );
+                for session in ["type", "use"] {
+                    ok(&mut cli, json!({"op":"begin","session":session}));
+                }
+                ok(
+                    &mut cli,
+                    json!({"op":"batch","session":"type","edits":[{"kind":"add_struct","name":name,"code":format!("struct {name} {{ x: u64 }}")}]}),
+                );
+                let request = if edit["kind"] == "replace_body" {
+                    json!({"op":"patch","session":"use","kind":"replace_body","fn_name":"base","code":body})
+                } else {
+                    json!({"op":"batch","session":"use","edits":[edit]})
+                };
+                ok(&mut cli, request);
+                if let Some(caller) = edit["fn_name"].as_str() {
+                    let deps = ok(
+                        &mut cli,
+                        json!({"op":"dependents","session":"use","name":"prices::note"}),
+                    );
+                    assert_eq!(deps["transitive_callers"], json!([caller]));
+                }
+                ok(&mut cli, json!({"op":"commit","session":first}));
+                let head = ok(&mut cli, json!({"op":"head"}));
+                for op in ["preview", "rebase", "commit"] {
+                    let request = json!({"op":op,"session":second});
+                    if name == "P" {
+                        let reply = cli.handle(&request);
+                        assert_eq!(
+                            reply["error"]["code"], "conflict",
+                            "{edit} {first} first {op}: {reply}"
+                        );
+                        assert_eq!(ok(&mut cli, json!({"op":"head"})), head);
+                    } else {
+                        ok(&mut cli, request);
+                    }
+                }
+            }
+        }
+    }
+}
