@@ -538,7 +538,7 @@ impl Checker<'_> {
             operands.push(self.operand(&arg.expr, &aty, arg.mode, env));
         }
         self.check_operands_overlap(call_name, receiver, &operands, f);
-        self.check_operands_stay(&operands, f);
+        self.check_operands_stay_during(&target_fn.uses, &operands, f);
         self.check_lent_unchanged(call_name, args, &changed, f, env);
         for arg in args.iter().filter(|arg| arg.mode == ParamMode::Mut) {
             let what = format!("{call_name}(mut {})", fmt::format_expr(&arg.expr));

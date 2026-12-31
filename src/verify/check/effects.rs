@@ -16,6 +16,13 @@ pub(super) struct ClosureFacts {
     pub(super) performs: performed::Performs,
 }
 
+/// An effect with a `handle` around the code.
+pub(super) struct Handled {
+    pub(super) effect: String,
+    /// What its arms change when the code performs it.
+    pub(super) changes: BTreeSet<loans::Change>,
+}
+
 /// The type of an argument of a closure, and whether it is only a guess.
 pub(super) type ArgTy = (TypeExpr, bool);
 
@@ -127,7 +134,7 @@ impl Checker<'_> {
 
     /// Whether something around the code accounts for its `effect`.
     fn takes_effect(&mut self, effect: &str, f: &FnDef) -> bool {
-        if self.handled_effects.iter().any(|h| h == effect) {
+        if self.run_arms(effect) {
             return true;
         }
         if let Some(closure) = &mut self.closure {
@@ -135,6 +142,48 @@ impl Checker<'_> {
             return true;
         }
         f.uses.iter().any(|u| u == effect)
+    }
+
+    /// Makes the changes of the arms that can run when the code here performs `effect`. Tells
+    /// whether there is a `handle` for it.
+    fn run_arms(&mut self, effect: &str) -> bool {
+        let mut handled = self.handled_effects.iter().rev();
+        let changes = handled.find(|handled| handled.effect == effect);
+        let Some(changes) = changes.map(|handled| handled.changes.clone()) else {
+            return false;
+        };
+        self.change_places(changes);
+        true
+    }
+
+    /// Refuses a call that performs the effects `uses` when its `operands` lose what they hold
+    /// before it can read them.
+    pub(super) fn check_operands_stay_during(
+        &mut self,
+        uses: &[String],
+        operands: &[Operand],
+        f: &FnDef,
+    ) {
+        for effect in uses {
+            self.run_arms(effect);
+        }
+        self.check_operands_stay(operands, f);
+    }
+
+    /// What the arms with these `facts` change when one of them runs, also through the arms of the
+    /// handlers around them.
+    pub(super) fn changes_of_arms<'a>(
+        &self,
+        facts: impl Iterator<Item = &'a ClosureFacts>,
+    ) -> BTreeSet<loans::Change> {
+        let mut changes = BTreeSet::new();
+        for facts in facts {
+            changes.extend(facts.drops.iter().cloned());
+            let outer = self.handled_effects.iter();
+            let outer = outer.filter(|handled| facts.uses.contains(&handled.effect));
+            changes.extend(outer.flat_map(|handled| handled.changes.iter().cloned()));
+        }
+        changes
     }
 
     fn effect_advice(&self, effect: &str, f: &FnDef) -> Vec<String> {
@@ -219,13 +268,24 @@ impl Checker<'_> {
             if gets.iter().any(|(ty, _)| self.shares_storage(ty)) {
                 self.refuse_one_of_several(name, "what it does with this value", f, span);
             }
-            // Something can borrow from a container after the closures were made.
-            let changes = self.closure_changes.get(&closure).cloned();
-            self.change_places(changes.unwrap_or_default());
+            // Something can borrow from a container after the closures were made. They can also
+            // perform each effect that has a handler here.
+            let mut changes = (self.closure_changes.get(&closure).cloned()).unwrap_or_default();
+            let arms = self.handled_effects.iter();
+            changes.extend(arms.flat_map(|handled| handled.changes.iter().cloned()));
+            self.change_places(changes);
             return None;
         };
         let run = self.check_run((name, closure), &code, gets, f, active_tier, span);
-        self.run_closure(name, &run.as_ref()?.facts, f, span);
+        let facts = &run.as_ref()?.facts;
+        if !self.moves.loans.is_expired(closure) {
+            for effect in &facts.uses {
+                self.run_arms(effect);
+            }
+            // It can read what it borrows after an arm ran.
+            self.refuse_expired_element(name, closure, f, span);
+        }
+        self.run_closure(name, facts, f, span);
         run.map(|run| run.ret)
     }
 

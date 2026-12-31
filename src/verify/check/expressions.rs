@@ -736,7 +736,11 @@ impl Checker<'_> {
                                 );
                             }
                         }
-                        self.check_operands_stay(&operands, f);
+                        let uses = match &cinfo.ty {
+                            TypeExpr::Fn { uses, .. } => uses.as_slice(),
+                            _ => &[],
+                        };
+                        self.check_operands_stay_during(uses, &operands, f);
                         return fret;
                     }
                     if let Some((takes, ret)) = closure_sig(&cinfo.ty) {

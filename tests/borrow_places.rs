@@ -16,6 +16,7 @@ effect Ask { fn get(k: u64) -> u64; fn put(k: u64) -> u64; }
 fn make(n: u64) -> R { new R { id: n } }
 fn read(r: R) -> u64 uses { Console } { Console.print("use", r.id); r.id }
 fn both(r: R, n: u64) -> u64 uses { Console } { read(r) + n }
+fn late(r: R) -> u64 uses { Ask, Console } { let n = Ask.get(1); n + read(r) }
 fn wipe(mut m: Map<u64, R>) -> u64 uses { Console } { m.clear(); 0 }
 fn put_row(mut m: Map<u64, Vec<R>>) uses { Console } { m.get(1).set(0, make(9)); }
 fn maps() -> S uses { Console } {
@@ -353,6 +354,32 @@ fn a_handler_arm_cannot_read_what_an_arm_ended() {
         handle Ask.put(1) + Ask.get(1) with Ask { get(k) => f(), put(k) => wipe(mut m) }",
         "f",
         "wipe(mut m)",
+    );
+}
+
+#[test]
+fn handled_code_cannot_read_an_element_after_an_arm_dropped_it() {
+    // The closure has the container that `other` still names, so the arm changes no name that the
+    // handled code uses.
+    let setup = &format!(
+        "{MAP} let other = m; let g = || m.remove(1); m = Map.new(); let r = other.get(1);"
+    );
+    let with = "with Ask { get(k) => if g() { 1 } else { 0 }, put(k) => 0 }";
+    let handle = |body: &str| format!("handle {body} {with}");
+    ends(setup, &handle("Ask.get(1) + read(r)"), "r", "m.remove");
+    ends(setup, &handle("late(r)"), "r", "m.remove");
+    let element = &handle("late(other.get(1))");
+    ends(setup, element, "other.get(1)", "m.remove");
+    let closure = format!("let f = || Ask.get(1) + read(r); {}", handle("f()"));
+    ends(setup, &closure, "f", "m.remove");
+    let turns = "if true { let mut i = 0; let mut t = 0;
+        while i < 2 { t += read(r); t += Ask.get(1); i += 1; } t } else { 0 }";
+    ends(setup, &handle(turns), "r", "m.remove");
+    keeps(
+        setup,
+        &handle("read(r) + Ask.get(1)"),
+        &["use 1", "drop 1"],
+        2,
     );
 }
 

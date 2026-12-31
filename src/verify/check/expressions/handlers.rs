@@ -49,7 +49,10 @@ impl Checker<'_> {
         }
         let changes = self.changes.len();
         let moved = self.moves.moved.clone();
-        self.handled_effects.push(effect.to_string());
+        self.handled_effects.push(Handled {
+            effect: effect.to_string(),
+            changes: self.changes_of_arms(checked_arms.iter().map(|(_, facts, _)| facts)),
+        });
         let ty = self.check_handled(handler, |checker| {
             checker.check_expr(body, f, active_tier, env, expected, in_contract)
         });

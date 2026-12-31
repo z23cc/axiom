@@ -89,7 +89,7 @@ impl Checker<'_> {
     pub(super) fn leaves_contract(&self, effect: &str) -> bool {
         self.in_contract
             && !self.tables.contains_key(effect)
-            && !self.handled_effects.iter().any(|h| h == effect)
+            && !self.handled_effects.iter().any(|h| h.effect == effect)
     }
 
     /// Checks a `clause` of `kind`, which holds or does not.

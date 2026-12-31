@@ -675,7 +675,7 @@ impl Checker<'_> {
                                 );
                             }
                         }
-                        self.check_operands_stay(&operands, f);
+                        self.check_operands_stay_during(&[other.to_string()], &operands, f);
                         op.ret_ty.clone()
                     } else {
                         self.error(

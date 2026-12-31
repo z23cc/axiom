@@ -43,7 +43,7 @@ use crate::verify::{
     expr_ty::{base_name, closure_sig, DeclaredTypes},
 };
 pub(crate) use arenas::unsafe_arenas;
-use effects::{ClosureFacts, ClosureFrame, ClosureRun, RunKey};
+use effects::{ClosureFacts, ClosureFrame, ClosureRun, Handled, RunKey};
 use jumps::Body;
 use loans::{Gets, Held, Loans};
 use ownership::{Goes, Operand, Owner};
@@ -883,7 +883,7 @@ struct Checker<'m> {
     traits: BTreeMap<String, TraitDef>,
     impl_methods: BTreeMap<(String, String), FnDef>,
     impl_traits: BTreeSet<(String, String)>,
-    handled_effects: Vec<String>,
+    handled_effects: Vec<Handled>,
     closure: Option<ClosureFrame>,
     /// What the closures in variables do, for each use that is already checked.
     closure_runs: BTreeMap<RunKey, ClosureRun>,
