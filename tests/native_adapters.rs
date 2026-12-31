@@ -296,3 +296,37 @@ fn no_native_allows_a_manually_linked_mock() {
     success(&root, cc);
     build_and_run(&root, &["--no-native", "--link-object", "mock.o"], "17");
 }
+
+#[test]
+fn locked_single_file_dependency_has_no_native_adapter() {
+    let root = temp_folder();
+    write(
+        &root,
+        "util.ax",
+        "module util\npub fn answer() -> u64 { 42 }\n",
+    );
+    consumer(
+        &root,
+        "util",
+        r#"path = "../util.ax""#,
+        "fn main() -> u64 { dep::answer() }",
+    );
+    success(&root, axiom(&["pkg", "resolve", "app"]));
+    let lock = root.join("app/axiom.lock");
+    let before = fs::read(&lock).unwrap();
+
+    let out = success(
+        &root,
+        guarded(
+            &root,
+            &["pkg", "native", "app", "--locked", "--offline", "--json"],
+        ),
+    );
+    assert_no_tools(&root);
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["native"], serde_json::json!([]), "{out}");
+    assert_eq!(fs::read(&lock).unwrap(), before);
+
+    build_and_run(&root, &["--locked", "--offline"], "42");
+    assert_eq!(fs::read(&lock).unwrap(), before);
+}

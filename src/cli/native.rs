@@ -55,6 +55,9 @@ impl Plan {
             return Ok(Self(adapters));
         }
         for package in graph.packages {
+            if !package.root.is_dir() {
+                continue;
+            }
             let path = package.root.join("native.json");
             if !path
                 .try_exists()
