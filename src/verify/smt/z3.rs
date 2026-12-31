@@ -120,7 +120,61 @@ pub(super) fn batch_precheck_obligations(
         assert_counterexample(&mut check, ob);
         checks.push(check);
     }
-    z3_pool::query_z3_batch_statuses(&header, &checks).ok()
+    static PROVEN: std::sync::LazyLock<ProvenChecks> = std::sync::LazyLock::new(Default::default);
+    PROVEN.check(&header, checks, |pending| {
+        z3_pool::query_z3_batch_statuses(&header, pending).ok()
+    })
+}
+
+// Only the internally generated push/pop scopes here are independent.
+// Keep the full declaration context in the key, even for an unchanged assertion.
+type CheckKey = ([u8; 32], [u8; 32]);
+
+#[derive(Default)]
+struct ProvenChecks(std::sync::RwLock<std::collections::HashSet<CheckKey>>);
+
+impl ProvenChecks {
+    fn check(
+        &self,
+        header: &str,
+        checks: Vec<String>,
+        solve: impl FnOnce(&[String]) -> Option<Vec<String>>,
+    ) -> Option<Vec<String>> {
+        use crate::sha256::sha256_bytes;
+        const LIMIT: usize = 16384;
+        let context = sha256_bytes(header.as_bytes());
+        let mut statuses = vec![String::from("unsat"); checks.len()];
+        let mut missing = Vec::new();
+        let mut pending = Vec::new();
+        {
+            let known = self.0.read().ok()?;
+            for (i, check) in checks.into_iter().enumerate() {
+                let key = (context, sha256_bytes(check.as_bytes()));
+                if !known.contains(&key) {
+                    missing.push((i, key));
+                    pending.push(check);
+                }
+            }
+        }
+        if pending.is_empty() {
+            return Some(statuses);
+        }
+        let answers = solve(&pending)?;
+        if answers.len() != missing.len() {
+            return None;
+        }
+        let mut known = self.0.write().ok()?;
+        for ((i, key), answer) in missing.into_iter().zip(answers) {
+            if answer == "unsat" {
+                if known.len() >= LIMIT {
+                    known.clear();
+                }
+                known.insert(key);
+            }
+            statuses[i] = answer;
+        }
+        Some(statuses)
+    }
 }
 
 /// Loop inference can use the same local proofs as the final obligation check.

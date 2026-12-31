@@ -41,6 +41,8 @@ A contract runs like other code, so it can fault, and Tier 1 proves that it does
 
 Both ordinary and incremental JSON checks return `proof_coverage`. Its `functions` count is the sum of `proven`, `unchecked`, `fallback_sim` and `proof_failed`. The separate `obligations_checked` and `obligations_proven` totals include partial results. These counts cover reported Tier 1 rows only. Zero rows give no evidence, and proving all generated obligations says nothing about missing specifications.
 
+For batched SMT checks, the running process also remembers up to 16,384 individually proved obligations. Reuse requires matching digests of both the shared solver declarations and the full counterexample assertion block, including path conditions. Changing one assertion can leave others reusable. A changed declaration context invalidates reuse for the entire group. This in-memory layer stores only `unsat` results, separately from the existing whole-query caches. CLI function hit counts do not include individual obligations.
+
 To inspect individual results, run `axiom check main.ax --json` and read each entry in `tier1_verifications`. A module with status `OK` can contain `UNCHECKED` functions with zero obligations. The incremental JSON summary counts only `PROVEN` functions under `proven` and counts both blocking statuses under `failed`. Shipping also requires resolved verification obligations.
 
 `run --db` requires the interpreter and reports database initialization and write errors before printing a successful result.
