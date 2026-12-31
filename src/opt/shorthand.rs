@@ -25,7 +25,6 @@ pub(crate) use places::check_places;
 use places::{Callee, Known};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) const CONSTRUCTORS: [&str; 4] = ["Some", "None", "Ok", "Err"];
 /// Not the start of a name that a program can write.
 const PATTERN: &str = "$Shorthand";
 
@@ -51,21 +50,6 @@ pub(crate) fn pattern(kind: &str, name: String, bind: Option<String>) -> Pattern
 /// The enum of a pattern that `pattern` made.
 pub(crate) fn pattern_enum(typestate: &str) -> Option<&str> {
     typestate.strip_prefix(PATTERN)
-}
-
-/// Whether an item of `m` is called `name`, so that `name` is not the shorthand.
-pub(crate) fn is_defined(m: &Module, name: &str) -> bool {
-    m.items.iter().any(|item| match item {
-        Item::Struct(s) => s.name == name,
-        Item::Table(t) => t.name == name,
-        Item::Typestate(t) => t.name == name,
-        Item::Effect(e) => e.name == name,
-        Item::Fn(f) => f.name == name,
-        Item::ExternFn(f) => f.name == name,
-        Item::TypeAlias(t) => t.name == name,
-        Item::Trait(t) => t.name == name,
-        Item::Test(_) | Item::Impl(_) => false,
-    })
 }
 
 /// Replaces every shorthand in `m`, which must have `Option` and `Result` linked. One that is
@@ -207,7 +191,6 @@ struct Variants {
 /// What the module declares, by name. `methods` has the name of the type without its arguments.
 struct Decls {
     types: DeclaredTypes,
-    defined: BTreeSet<&'static str>,
     fns: BTreeMap<String, Signature>,
     methods: BTreeMap<(String, String), Vec<Method>>,
     structs: BTreeMap<String, (Vec<String>, Vec<FieldDef>)>,
@@ -223,9 +206,6 @@ impl Decls {
     fn of(m: &Module) -> Self {
         let mut decls = Decls {
             types: DeclaredTypes::of(m),
-            defined: (CONSTRUCTORS.into_iter())
-                .filter(|name| is_defined(m, name))
-                .collect(),
             fns: BTreeMap::new(),
             methods: BTreeMap::new(),
             structs: BTreeMap::new(),
@@ -417,14 +397,8 @@ impl<'a> Desugar<'a> {
         Some(ty.as_ref().map(|ty| self.known(ty)))
     }
 
-    fn is_shorthand(&self, name: &str) -> bool {
-        enum_of(name).is_some()
-            && !self.decls.defined.contains(name)
-            && self.env.iter().all(|(n, _)| n != name)
-    }
-
-    fn is_shorthand_value(&self, e: &Expr) -> bool {
-        matches!(e, Expr::Var(name, _) | Expr::Call { callee: name, .. } if self.is_shorthand(name))
+    fn is_shorthand_value(e: &Expr) -> bool {
+        matches!(e, Expr::Var(name, _) | Expr::Call { callee: name, .. } if enum_of(name).is_some())
     }
 
     // Types.
@@ -676,7 +650,7 @@ impl<'a> Desugar<'a> {
                 name, ty, value, ..
             } => {
                 let start = self.open.len();
-                let is_shorthand = self.is_shorthand_value(value);
+                let is_shorthand = Self::is_shorthand_value(value);
                 let found = self.expr(value, ty.as_ref());
                 self.settle(start);
                 if let Some(ty) = ty {
@@ -864,8 +838,7 @@ impl<'a> Desugar<'a> {
 
     fn expr_in_place(&mut self, e: &mut Expr, expected: Option<&TypeExpr>) -> Option<TypeExpr> {
         let span = e.span();
-        if matches!(e, Expr::MethodCall { receiver, .. } if receiver == "None" && self.is_shorthand("None"))
-        {
+        if matches!(e, Expr::MethodCall { receiver, .. } if receiver == "None") {
             let Expr::MethodCall { method, args, .. } = std::mem::replace(e, Expr::UnitLit(span))
             else {
                 unreachable!()
@@ -878,11 +851,11 @@ impl<'a> Desugar<'a> {
             };
         }
         match e {
-            Expr::Var(name, _) if self.is_shorthand(name) => {
+            Expr::Var(name, _) if enum_of(name).is_some() => {
                 let name = std::mem::take(name);
                 return self.construct(e, name, None, span, expected);
             }
-            Expr::Call { callee, args, .. } if self.is_shorthand(callee) => {
+            Expr::Call { callee, args, .. } if enum_of(callee).is_some() => {
                 let (name, args) = (std::mem::take(callee), std::mem::take(args));
                 return self.construct(e, name, Some(args), span, expected);
             }
@@ -1384,7 +1357,7 @@ impl<'a> Desugar<'a> {
             self.unify(&ty, &expected);
         }
         let is_tuple = matches!(name.as_str(), "Tuple2" | "Tuple3" | "Tuple4");
-        let has_shorthand = values.iter().any(|(_, e)| self.is_shorthand_value(e));
+        let has_shorthand = values.iter().any(|(_, e)| Self::is_shorthand_value(e));
         self.fields(values, fields, &subst);
         if is_tuple && has_shorthand {
             // Without them, the element could only hold this variant.

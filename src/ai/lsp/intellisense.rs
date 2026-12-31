@@ -430,11 +430,7 @@ pub(super) fn is_reserved_or_builtin(name: &str) -> bool {
             | "unit"
             | "Ptr"
             | "Option"
-            | "Some"
-            | "None"
             | "Result"
-            | "Ok"
-            | "Err"
             | "Key"
             | "Secret"
             | "Tainted"
@@ -452,7 +448,8 @@ pub(super) fn is_reserved_or_builtin(name: &str) -> bool {
             | "arena"
             | "comptime"
             | "decreases"
-    ) || builtins::OPS.iter().any(|op| op.owner == name)
+    ) || crate::opt::shorthand::enum_of(name).is_some()
+        || builtins::OPS.iter().any(|op| op.owner == name)
         || crate::stdlib::public_impls().any(|im| im.target_ty == name)
 }
 

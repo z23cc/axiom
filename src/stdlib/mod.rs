@@ -209,10 +209,9 @@ struct Referenced {
     shorthand: bool,
 }
 
-/// How `collect_expr_refs` notes the use of `Some`, which is not the name of a type.
-fn shorthand_ref(name: &str) -> String {
-    format!("{name}()")
-}
+// Cannot collide with a source name. Both constructors and payload patterns
+// require the same desugaring pass after linking their owner types.
+const NEEDS_DESUGAR: &str = "$desugar";
 
 fn referenced_items(m: &Module) -> Referenced {
     let mut pure = BTreeSet::new();
@@ -220,18 +219,7 @@ fn referenced_items(m: &Module) -> Referenced {
     let mut refs = BTreeSet::new();
     collect_module_refs(m, &mut refs);
 
-    // Only `desugar` can remove these patterns, whatever the names in them mean.
-    let patterns = refs.iter().filter_map(|name| shorthand::pattern_enum(name));
-    let patterns: Vec<_> = patterns.map(String::from).collect();
-    let mut has_shorthand =
-        !patterns.is_empty() || refs.contains("Vec.new()") || refs.contains("$payload");
-    refs.extend(patterns);
-    for name in shorthand::CONSTRUCTORS {
-        if refs.contains(&shorthand_ref(name)) && !shorthand::is_defined(m, name) {
-            has_shorthand = true;
-            refs.extend(shorthand::enum_of(name).map(String::from));
-        }
-    }
+    let has_shorthand = refs.contains("Vec.new()") || refs.contains(NEEDS_DESUGAR);
 
     let mut defined_structs = BTreeSet::new();
     let mut defined_typestates = BTreeSet::new();
@@ -787,10 +775,15 @@ fn collect_pattern_refs(pattern: &Pattern, out: &mut BTreeSet<String>) {
         Pattern::Variant {
             typestate, payload, ..
         } => {
-            if *payload {
-                out.insert("$payload".into());
+            if let Some(owner) = shorthand::pattern_enum(typestate) {
+                out.insert(owner.into());
+                out.insert(NEEDS_DESUGAR.into());
+            } else {
+                if *payload {
+                    out.insert(NEEDS_DESUGAR.into());
+                }
+                collect_named_ref(typestate, out);
             }
-            collect_named_ref(typestate, out);
         }
         Pattern::Tuple(patterns) | Pattern::Or(patterns) => {
             for pattern in patterns {
@@ -806,8 +799,9 @@ fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
     | Expr::Call { callee: name, .. }
     | Expr::MethodCall { receiver: name, .. } = e
     {
-        if shorthand::enum_of(name).is_some() {
-            out.insert(shorthand_ref(name));
+        if let Some(owner) = shorthand::enum_of(name) {
+            out.insert(owner.into());
+            out.insert(NEEDS_DESUGAR.into());
         }
     }
     if let Expr::MethodCall { method, .. } | Expr::MethodCallExpr { method, .. } = e {
