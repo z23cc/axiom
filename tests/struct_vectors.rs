@@ -38,7 +38,7 @@ const FORMS: &[(&str, u64)] = &[
     // Other variables with the same name.
     ("let v = mk(2); let x = at(v, 1); if x > 0 { let v = [new D { a: B, b: C }]; if k(v[0].b) == 0 { return 0; } } let v = [7, 8]; v[0] * 100 + x", 712),
     ("let v = mk(2); let p = [new D { a: C, b: B }]; let mut s = 0; for p in v { s += p.n; } s * 10 + k(p[0].a)", 33),
-    ("let v = mk(2); let mut s = 0; for p in v { s = s * 10 + match new E.X { n: 6 } { E.X as p => p.n, E.Y => k(p.a) }; } s", 66),
+    ("let v = mk(2); let mut s = 0; for p in v { s = s * 10 + match new E.X { n: 6 } { E.X as item => item.n, E.Y => k(p.a) }; } s", 66),
 ];
 
 const ITEMS: &str = "

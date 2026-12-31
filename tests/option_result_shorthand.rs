@@ -154,12 +154,12 @@ fn main() -> u64 { score(true) + score(false) }
 }
 
 #[test]
-fn nested_match_rebinds_the_outer_payload_name() {
+fn nested_match_binds_the_inner_payload() {
     check_and_run(
         r#"module nested
 fn score(x: Option<Result<u64, str>>) -> u64 {
     match x {
-        Some(v) => match v { Ok(v) => v, Err(_) => 2, },
+        Some(result) => match result { Ok(v) => v, Err(_) => 2, },
         None => 1,
     }
 }
@@ -230,7 +230,7 @@ fn main() -> u64 {
     let nested = v.get_opt(0).map(|n| Some(n + 1));
     let inner = match nested { Some(x) => x, None => None, };
     let next = inner.and_then(|x| Some(x + 1));
-    match next { Some(v) => v, None => 2, }
+    match next { Some(n) => n, None => 2, }
 }
 "#,
     );

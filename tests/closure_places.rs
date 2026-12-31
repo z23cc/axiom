@@ -144,17 +144,16 @@ fn a_closure_is_called_in_a_match() {
 }
 
 #[test]
-fn a_name_that_is_bound_again_hides_the_closure_or_what_it_captured() {
+fn closures_keep_captures_across_match_arms_and_loop_bindings() {
     all_give(&[
-        // `t` in the arm is not the `t` in the closure.
         (
             "u64",
-            "let t = 7; let g = |x| x + t; match Some(9) { Some(t) => g(t) * 10 + t, None => 0 }",
+            "let t = 7; let g = |x| x + t; match Some(9) { Some(n) => g(n) * 10 + n, None => 0 }",
             "169",
         ),
         (
             "u64",
-            r#"let t = 7; let g = |x| Str.len(x) + t; let e = new E.A { s: "ab" }; match e { E.A as t => g(t.s), E.B => 0 }"#,
+            r#"let t = 7; let g = |x| Str.len(x) + t; let e = new E.A { s: "ab" }; match e { E.A as a => g(a.s), E.B => 0 }"#,
             "9",
         ),
         (

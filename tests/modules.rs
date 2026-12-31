@@ -115,9 +115,9 @@ fn two_modules_can_have_types_of_the_same_name() {
         fn mine<T: Show>(x: T) -> u64 { x.show() }
         fn note() -> u64 uses { Log } { Log.note(2) }
         fn up(r: l::R) -> l::R { new l::R { v: r.v * 10 } }
-        fn value(r: Result<l::R, l::Bad>) -> u64 { match r { Ok(r) => r.v, Err(e) => e.c } }
+        fn value(r: Result<l::R, l::Bad>) -> u64 { match r { Ok(row) => row.v, Err(e) => e.c } }
         fn long(r: Result<l::R, l::Bad>) -> u64 {
-            match r { Result<l::R, l::Bad>.Ok as r => r.value.v, Result<l::R, l::Bad>.Err as e => 1000 }
+            match r { Result<l::R, l::Bad>.Ok as ok => ok.value.v, Result<l::R, l::Bad>.Err as e => 1000 }
         }
         fn main() -> u64 {
             let b = new l::Box<l::R> { r: l::R.new(21) };
@@ -136,7 +136,7 @@ fn two_modules_can_have_types_of_the_same_name() {
             if v.len() * 10 + r.v != 22 { return 6; }
             let r = l::apply(up, new l::R { v: 2 });
             if r.v != 20 { return 7; }
-            let o = match l::some(8) { Some(r) => r.v, None => 0 };
+            let o = match l::some(8) { Some(row) => row.v, None => 0 };
             if o * 100 + value(l::result(0)) * 10 + long(l::result(6)) != 896 { return 8; }
             42
         }";

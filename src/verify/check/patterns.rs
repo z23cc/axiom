@@ -318,7 +318,10 @@ pub(super) fn shadowed_bindings(m: &Module) -> Vec<Diagnostic> {
 
         fn pattern(&mut self, p: &Pattern, outer: usize, span: Span) {
             match p {
-                Pattern::Bind(name) => {
+                Pattern::Bind(name)
+                | Pattern::Variant {
+                    bind: Some(name), ..
+                } => {
                     // Alternatives share a scope. Compound assignments can also
                     // duplicate an index expression at the same source location.
                     if self.locals[..outer].contains(name)
@@ -330,7 +333,11 @@ pub(super) fn shadowed_bindings(m: &Module) -> Vec<Diagnostic> {
                             symbol: self.symbol.clone(),
                             line: span.line,
                             col: span.col,
-                            message: format!("pattern `let {name}` hides an existing binding and matches any value"),
+                            message: if matches!(p, Pattern::Bind(_)) {
+                                format!("pattern `let {name}` hides an existing binding and matches any value")
+                            } else {
+                                format!("variant pattern binding `{name}` hides an existing binding")
+                            },
                             suggestions: vec![
                                 format!("use a fresh binding and compare it with `{name}` in an `if` guard"),
                                 "to bind the value, choose a fresh name, or use `_` to ignore it".into(),
@@ -340,9 +347,6 @@ pub(super) fn shadowed_bindings(m: &Module) -> Vec<Diagnostic> {
                     }
                     self.locals.push(name.clone());
                 }
-                Pattern::Variant {
-                    bind: Some(name), ..
-                } => self.locals.push(name.clone()),
                 Pattern::Or(parts) | Pattern::Tuple(parts) => {
                     for part in parts {
                         self.pattern(part, outer, span);

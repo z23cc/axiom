@@ -1892,7 +1892,7 @@ fn hide(p: (u64, u64)) -> u64 {
     let x = 100;
     let y = match p { (1, let v) | (let v, 1) => v, _ => 0 };
     let wrapped: Option<u64> = Some(y);
-    let z = match wrapped { Some(x) => x, None => 0 };
+    let z = match wrapped { Some(n) => n, None => 0 };
     x + z
 }
 fn lead(p: (u64, u64)) -> u64 { match p { (0 | 1, let x) | (let x, 7..9) => x, _ => 9 } }

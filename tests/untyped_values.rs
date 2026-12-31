@@ -468,7 +468,7 @@ fn an_index_is_checked_when_its_name_or_the_one_of_its_vector_is_hidden() {
         "let v = [i]; sum += v[1];",
         "let v = [v[0]]; sum += v[i];",
         "for i in 1..3 { sum += v[i]; }",
-        "sum += match Some(9) { Some(i) => v[i], None => 0 };",
+        "let i = match Some(9) { Some(index) => index, None => 0 }; sum += v[i];",
     ] {
         let source = format!(
             "module m\nfn main() -> u64 {{ let v = [1, 9]; let mut sum = 0; \

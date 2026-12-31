@@ -382,7 +382,7 @@ fn what_does_not_point_into_the_arena_can_leave_it() {
             ("let c: Channel<P> = Channel.new(); arena { c.send(new P { a: 6, b: 7 }); } junk(); let p: P = c.recv(); p.a * 10 + p.b", 67),
             // A number that was read from a string in the arena.
             ("let mut r = new R { s: \"4\", n: 1 }; arena { let t = f\"{12}\"; r = new R { s: \"13\", n: Str.to_u64(t) }; } junk(); r.n * 100 + Str.to_u64(r.s)", 1213),
-            ("let mut o: Result<u64, str> = new Result<u64, str>.Ok { value: 1 }; arena { o = read(f\"{12}\"); } junk(); match o { Result<u64, str>.Ok as o => o.value, Result<u64, str>.Err as e => 0 }", 12),
+            ("let mut o: Result<u64, str> = new Result<u64, str>.Ok { value: 1 }; arena { o = read(f\"{12}\"); } junk(); match o { Result<u64, str>.Ok as ok => ok.value, Result<u64, str>.Err as e => 0 }", 12),
             // Only the key was made in the arena, and the result is not from it.
             ("let mut m = Map<str, str>.new(); m.set(\"k1\", \"12\"); let mut s = \"0\"; arena { s = look(m, f\"k{1}\"); } junk(); Str.to_u64(s)", 12),
             // A string builder and the keys of a map copy the text.
