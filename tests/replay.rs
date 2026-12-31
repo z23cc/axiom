@@ -377,7 +377,7 @@ fn simplified_inputs_meet_the_predicates_of_their_types() {
         (
             "Option<Port>",
             "true",
-            "x.unwrap_or(0)",
+            "match x { Some(p) => p, None => 0 }",
             "Option<Port>.Some { value: 1 }",
         ),
         ("Vec<Port>", "true", "x.len()", "[1]"),
