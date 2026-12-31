@@ -133,3 +133,44 @@ pub(super) fn emit(
     }
     Some([past_end, short])
 }
+
+/// Sum four affine remainders per round. PMULUDQ takes the low dword
+/// of each qword, so keep two pairs of numerators in XMM0 and XMM1.
+/// XMM0..7 and RAX/RCX are scratch. Return the prefix sum in RAX.
+pub(super) fn emit_narrow(code: &mut Vec<u8>, plan: &crate::backend::narrow::Plan, offset: u8) {
+    const PMULUDQ: u8 = 0xf4;
+    let scale = u64::from(plan.scale);
+    emit_movq_xmm_gpr(code, 0, offset);
+    splat(code, 1, scale);
+    packed(code, PADDQ, 1, 0);
+    packed(code, 0x6c, 0, 1); // PUNPCKLQDQ: [offset, offset + scale]
+    splat(code, 1, 2 * scale);
+    packed(code, PADDQ, 1, 0);
+    splat(code, 4, u64::from(plan.multiplier));
+    splat(code, 5, u64::from(plan.divisor));
+    packed(code, PXOR, 6, 6);
+    splat(code, 7, 4 * scale);
+    emit_mov_ri64(code, RCX, u64::from(plan.count / 4));
+
+    let top = code.len();
+    for pair in 0..2 {
+        packed(code, MOVDQA, pair + 2, pair);
+        packed(code, PMULUDQ, pair + 2, 4);
+    }
+    for product in [2, 3] {
+        // The shared plan proves this quotient exact over the entire loop.
+        packed(code, 0x73, 2, product); // PSRLQ /2, imm8
+        code.push((32 + plan.shift) as u8);
+        packed(code, PMULUDQ, product, 5);
+    }
+    for pair in 0..2 {
+        packed(code, PADDQ, 6, pair);
+        packed(code, PADDQ, pair, 7);
+        packed(code, PSUBQ, 6, pair + 2);
+    }
+    emit_alu_ri32(code, 5, RCX, 1);
+    code.extend([0x0f, 0x80 | CC_NE]);
+    let back = top as i32 - code.len() as i32 - 4;
+    code.extend(back.to_le_bytes());
+    horizontal(code, RAX, 6);
+}

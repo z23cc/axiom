@@ -31,6 +31,8 @@ pub struct SsaX86Code {
 }
 
 mod enc;
+#[cfg(test)]
+mod narrow_tests;
 mod reduction;
 #[cfg(test)]
 mod reductions_tests;
@@ -1209,7 +1211,22 @@ fn emit_ssa_fn_x86_64_inner(
                 }
             }
         }
-        if let Some(plan) = unroll_plans.get(&bid) {
+        if let Some(plan) = super::narrow::plan(ssa, bid) {
+            // Tail backedges must not restart the zero-based vector prefix.
+            let iv = mat_gpr(&mut code, plan.iv, RCX)?;
+            emit_test_rr(&mut code, iv, iv);
+            code.extend([0x0f, 0x80 | CC_NE]);
+            let tail = code.len();
+            code.extend([0; 4]);
+            let offset = mat_gpr(&mut code, plan.offset, RAX)?;
+            reduction::emit_narrow(&mut code, &plan, offset);
+            store_gpr(&mut code, *loc_of.get(&plan.acc)?, RAX);
+            emit_mov_ri64(&mut code, RCX, u64::from(plan.count & !3));
+            store_gpr(&mut code, *loc_of.get(&plan.iv)?, RCX);
+            let skip = (code.len() - tail - 4) as i32;
+            code[tail..tail + 4].copy_from_slice(&skip.to_le_bytes());
+            loops_vectorized += 1;
+        } else if let Some(plan) = unroll_plans.get(&bid) {
             {
                 if let Some(&PhysLoc::Gpr(iv_reg)) = loc_of.get(&plan.iv_phi) {
                     let const_lim = const_ints.get(&plan.limit_val).copied();
