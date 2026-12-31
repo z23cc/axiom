@@ -438,7 +438,8 @@ pub fn render_repo_spec_json(idx: &RepoSpecIndex) -> String {
 
 pub fn render_repo_spec_human(idx: &RepoSpecIndex) -> String {
     let mut out = format!(
-        "=== Axiom v3.0 Spec-First Repo Semantic Index (`{}`) ===\n",
+        "=== Axiom v{} Spec-First Repo Semantic Index (`{}`) ===\n",
+        env!("CARGO_PKG_VERSION"),
         idx.root
     );
     out.push_str(&format!(

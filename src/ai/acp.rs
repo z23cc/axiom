@@ -753,7 +753,12 @@ fn answer_mcp(
     run: impl FnOnce(&json::Value) -> String,
 ) -> rpc::Answer {
     match call.method {
-        "initialize" => Ok("{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"axiomd\",\"version\":\"3.2.0\"}}".into()),
+        "initialize" => Ok(serde_json::json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "axiomd", "version": env!("CARGO_PKG_VERSION") }
+        })
+        .to_string()),
         "ping" => Ok("{}".into()),
         "tools/list" => Ok(catalog.0.clone()),
         // Nobody would read the result.
@@ -764,9 +769,8 @@ fn answer_mcp(
             let tool = tools.find(|t| t.get("name").and_then(json::Value::as_str) == name);
             let schema = tool.and_then(|tool| tool.get("inputSchema"));
             let name = name.unwrap_or_default();
-            let schema = schema.ok_or_else(|| {
-                (rpc::INVALID_PARAMS, format!("unknown tool '{name}'"))
-            })?;
+            let schema =
+                schema.ok_or_else(|| (rpc::INVALID_PARAMS, format!("unknown tool '{name}'")))?;
             let none = json::Value::Object(BTreeMap::new());
             let args = call.params.get("arguments").unwrap_or(&none);
             rpc::check_arguments(schema, args)
