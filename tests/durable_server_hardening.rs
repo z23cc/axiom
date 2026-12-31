@@ -253,6 +253,11 @@ fn split_and_wasm_keep_secrets_out_of_client() {
             "module m\nstruct Boxed { p: Secret<owner, u64> }\n@client fn f(b: Boxed) -> u64 { 0 }",
         ),
         (
+            "struct field with an alias",
+            "4:",
+            "module m\ntype Pin = Secret<owner, u64>;\nstruct Boxed { p: Pin }\n@client fn f(b: Boxed) -> u64 { 0 }",
+        ),
+        (
             "parameter",
             "2:",
             "module m\n@client fn f(p: Secret<owner, u64>) -> u64 { 0 }",
@@ -916,6 +921,19 @@ mod sqlite {
         stream.shutdown(Shutdown::Write).unwrap();
         reply(stream, 400);
         assert_eq!(rpc(port, "calc", json!([-5, 7]))["result"], 1007);
+    }
+
+    /// Browsers open spare connections and send nothing. The server drops each after 5 seconds.
+    #[test]
+    fn silent_connections_do_not_hold_up_the_others() {
+        let mut db = Database::new();
+        let port = db.start(&module(CALC));
+        let mut open: Vec<_> = (0..3).map(|_| connect(port)).collect();
+        write!(open[2], "POST /rpc/__rpc_ui_calc_0 HTTP/1.1\r\n").unwrap();
+        let start = Instant::now();
+        assert_eq!(rpc(port, "calc", json!([-5, 7]))["result"], 1007);
+        let time = start.elapsed();
+        assert!(time < Duration::from_secs(4), "{time:?}");
     }
 
     #[test]

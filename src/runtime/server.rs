@@ -10,32 +10,40 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex, PoisonError,
 };
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
-/// For a whole request, because one connection is served at a time.
+/// For a whole request, because a client keeps one of the threads until then.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The number of connections that are served at a time. The others wait.
+const THREADS: usize = 32;
 
 pub struct RunningServer {
     pub port: u16,
     pub base_url: String,
     pub bundle: SplitBundle,
     stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
+    threads: Vec<thread::JoinHandle<()>>,
 }
 
 impl RunningServer {
-    pub fn stop(mut self) {
+    pub fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
-        // Wake up accept loop
-        let _ = TcpStream::connect(("127.0.0.1", self.port));
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        // Each thread ends after the next connection that it accepts.
+        for _ in &self.threads {
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+        }
+        self.wait();
+    }
+
+    fn wait(self) {
+        for thread in self.threads {
+            let _ = thread.join();
         }
     }
 }
@@ -58,39 +66,49 @@ pub fn start_server_background(
         .map_err(|e| format!("failed binding 127.0.0.1:{}: {}", port, e))?;
     let actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_clone = stop.clone();
-    let service = Service {
+    let listener = Arc::new(listener);
+    let service = Arc::new(Service {
         module: with_refinement_checks(&bundle.server_module),
         bundle: bundle.clone(),
         db_path: db_path.to_path_buf(),
-    };
-
-    let answer = move || {
-        for stream_res in listener.incoming() {
-            if stop_clone.load(Ordering::SeqCst) {
-                break;
-            }
-            match stream_res {
-                Ok(mut stream) => handle_connection(&mut stream, &service),
-                Err(e) => {
-                    eprintln!("serve: cannot accept a connection: {e}");
-                    // Without free file descriptors the next accept fails at once too.
-                    thread::sleep(Duration::from_millis(50));
-                }
-            }
-        }
-    };
-    let handle = (crate::parser::pass_thread().spawn(answer))
-        .map_err(|e| format!("cannot start the server: {e}"))?;
-
-    Ok(RunningServer {
+        turn: Mutex::new(()),
+    });
+    let mut server = RunningServer {
         port: actual_port,
         base_url: format!("http://127.0.0.1:{}", actual_port),
         bundle,
-        stop,
-        handle: Some(handle),
-    })
+        stop: Arc::new(AtomicBool::new(false)),
+        threads: Vec::new(),
+    };
+    for _ in 0..THREADS {
+        let (listener, service) = (listener.clone(), service.clone());
+        let stop = server.stop.clone();
+        let answer = move || accept_connections(&listener, &service, &stop);
+        match crate::parser::pass_thread().spawn(answer) {
+            Ok(thread) => server.threads.push(thread),
+            Err(e) => {
+                server.stop();
+                return Err(format!("cannot start the server: {e}"));
+            }
+        }
+    }
+    Ok(server)
+}
+
+fn accept_connections(listener: &TcpListener, service: &Service, stop: &AtomicBool) {
+    for stream_res in listener.incoming() {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        match stream_res {
+            Ok(mut stream) => handle_connection(&mut stream, service),
+            Err(e) => {
+                eprintln!("serve: cannot accept a connection: {e}");
+                // Without free file descriptors the next accept fails at once too.
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
 }
 
 /// Creates or checks the tables and reads all rows once, so that a server never starts on data it
@@ -117,13 +135,15 @@ fn fill_database(store: &SqliteStore, m: &Module, bootstrap: bool) -> Result<(),
     })
 }
 
-/// What the server thread needs to answer requests.
+/// What the server threads need to answer requests.
 struct Service {
     bundle: SplitBundle,
     /// The server module of `bundle`, what it uses of the standard library, and a function for each
     /// `where` of a type.
     module: Module,
     db_path: PathBuf,
+    /// Held by the endpoint that runs. One at a time, so that none waits for the database.
+    turn: Mutex<()>,
 }
 
 /// Whether `alias` is only another name, without a `where`.
@@ -261,9 +281,7 @@ pub fn serve_blocking(
             srv.base_url, ep.name, ep.client_fn
         );
     }
-    if let Some(h) = srv.handle {
-        let _ = h.join();
-    }
+    srv.wait();
     Ok(())
 }
 
@@ -501,7 +519,11 @@ fn respond(request: &Request, service: &Service) -> Result<Response, String> {
                 ));
             };
             match decode_args(&request.body, endpoint) {
-                Ok(args) => call_rpc(endpoint, args, service)?,
+                Ok(args) => {
+                    // A panic in another call leaves nothing behind that this one uses.
+                    let _turn = (service.turn.lock()).unwrap_or_else(PoisonError::into_inner);
+                    call_rpc(endpoint, args, service)?
+                }
                 Err(e) => Response::rpc_error(name, &e),
             }
         }
