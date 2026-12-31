@@ -562,6 +562,14 @@ impl Transaction {
             .map_or(&self.base.analysis, |draft| &draft.analysis)
     }
 
+    pub(crate) fn entry_path(&self) -> &str {
+        self.base.snapshot.entry()
+    }
+
+    pub(crate) fn linked_workspace(&self) -> crate::frontend::workspace::LoadedWorkspace {
+        self.analysis().program.workspace()
+    }
+
     pub fn base_revision(&self) -> u64 {
         self.base.snapshot.revision()
     }

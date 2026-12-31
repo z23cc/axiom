@@ -417,6 +417,12 @@ fn commit_error(err: CommitError) -> Value {
 }
 
 impl Sessions {
+    pub(crate) fn transaction(&self, name: &str) -> Result<&Transaction, String> {
+        self.active
+            .get(name)
+            .ok_or_else(|| format!("unknown session '{name}'"))
+    }
+
     pub(crate) fn handle_line(&mut self, line: &[u8]) -> Value {
         match serde_json::from_slice(line) {
             Ok(request) => self.handle(&request),

@@ -158,8 +158,7 @@ pub(crate) fn print_samples(samples: &[Sample]) {
     }
 }
 
-pub(super) fn mcp(args: &json::Value, source: &str) -> Result<String, String> {
-    let m = parse_module(source).map_err(|e| e.message)?;
+pub(super) fn mcp(args: &json::Value, m: Module) -> Result<String, String> {
     let check = check_module(&m);
     if check.stopped {
         return Err("typed holes are unavailable until Tier 0 errors are fixed".into());

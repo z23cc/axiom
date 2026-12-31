@@ -424,7 +424,7 @@ pub struct ImpactReport {
     pub token_savings_pct: f64,
 }
 
-fn analyze_modules_impact(
+pub(crate) fn analyze_modules_impact(
     root_label: &str,
     parsed_files: &[(String, String, Module)],
     symbol: &str,

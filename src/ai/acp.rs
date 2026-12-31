@@ -1,6 +1,7 @@
 mod audit_diff;
 mod docs;
 pub(crate) mod holes;
+mod inputs;
 mod nav;
 mod proof;
 mod sessions;
@@ -731,7 +732,15 @@ fn call_tool(state: &mut McpState, docs: &mut docs::Cache, params: &json::Value)
         return match tools::check(state, args) {
             Ok(report) => tool_text(&report, false),
             Err(e) => {
-                let mut report = frontend_error(&e, Some(crate::frontend::workspace::SOURCE));
+                let file = if args.get("workspace_root").is_some() {
+                    e.file
+                        .as_deref()
+                        .and_then(|p| p.to_str())
+                        .or_else(|| args.get("file_path").and_then(json::Value::as_str))
+                } else {
+                    Some(crate::frontend::workspace::SOURCE)
+                };
+                let mut report = frontend_error(&e, file);
                 report["error"] = e.message.into();
                 tool_text(&report.to_string(), true)
             }
@@ -811,6 +820,7 @@ static TOOLS: LazyLock<(String, json::Value)> = LazyLock::new(|| catalog(false))
 
 fn catalog(allow_tests: bool) -> (String, json::Value) {
     let mut list: serde_json::Value = serde_json::from_str(&tool_list()).expect("valid MCP tools");
+    inputs::advertise(list["tools"].as_array_mut().unwrap());
     list["tools"].as_array_mut().unwrap().extend(
         sessions::tools(allow_tests)
             .into_iter()

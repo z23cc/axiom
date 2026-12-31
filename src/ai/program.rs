@@ -30,6 +30,17 @@ pub(crate) struct Loaded {
 }
 
 impl Program {
+    pub(crate) fn draft(path: &str, files: &crate::ai::semantic::Files) -> Self {
+        let mut sources = Sources::virtual_files();
+        for (name, text) in files.iter() {
+            sources.insert(Path::new(name), text.as_ref().clone());
+        }
+        Self {
+            path: path.into(),
+            sources,
+        }
+    }
+
     /// A text without a file. It can import the standard library.
     pub fn alone() -> Self {
         Program {

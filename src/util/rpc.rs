@@ -178,6 +178,14 @@ pub(crate) fn check_fields(schema: &Value, args: &Value) -> Result<(), String> {
 /// Source-based tools also need at least one of their advertised input locations.
 pub fn check_arguments(schema: &Value, args: &Value) -> Result<(), String> {
     check_fields(schema, args)?;
+    if schema
+        .get("properties")
+        .and_then(|p| p.get("workspace_root"))
+        .is_some()
+        && (args.get("session").is_some() || args.get("workspace_root").is_some())
+    {
+        return Ok(());
+    }
     let places = ["source", "file", "root", "entry"];
     let places: Vec<&str> = places
         .into_iter()

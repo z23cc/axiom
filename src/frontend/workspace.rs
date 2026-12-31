@@ -113,6 +113,13 @@ pub fn canonical(path: &Path) -> PathBuf {
 pub type Sources = SourceSet<'static>;
 
 impl SourceSet<'_> {
+    pub(crate) fn virtual_files() -> Self {
+        Self {
+            open: BTreeMap::new(),
+            mode: SourceMode::Virtual,
+        }
+    }
+
     pub fn disk() -> Self {
         Sources {
             open: BTreeMap::new(),

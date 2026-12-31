@@ -288,7 +288,7 @@ coordinates may be zero when no location is available. Empty proof and
 hole arrays at this stage mean analysis did not run.
 
 MCP `axiom_check` returns the same frontend status, diagnostic codes and
-coordinates inside `result.content[0].text`. Its input is named `<source>`.
+coordinates inside `result.content[0].text`. Inline input is named `<source>`.
 On a frontend failure, `result.isError` is true and the text still contains
 `ok: false` and the original `error` message. A type error is a completed
 check with `isError: false` and `status: "TIER0_ERROR"`.
@@ -303,13 +303,35 @@ daemon replies and MCP tool errors have their own envelopes.
 - **Postcondition** — `axiom_prove` requires `fn` and an `ensures` clause for ordinary Tier 1 proof. A successful result identifies the function, property, `PROVEN` status and positive obligation count. Supported functions are pure, scalar and loop-free, with read-only parameters, no calls and no failure clauses.
 - **Public return** — Set `noninterference: true` for `prove --noninterference`. The verifier compares implementations with identical public inputs and independent `Secret` values, ignoring the target's postconditions. At least one secret parameter and no preconditions are required. The check covers public return equality and arithmetic safety. Timing, resource use and concurrent observations are outside its scope.
 - **Portable evidence** — `--alethe` is CLI-only. For example, run `axiom prove examples/proof_views.ax --fn public_value --noninterference --alethe NEW_DIR --json` with a fresh output directory, cvc5 and Carcara. An MCP proof produces no bundle. See [evidence and replay](certificates.md#per-function-alethe-evidence).
-- **Captures** — Pass only `source` to `axiom_captures` for the same conservative report as `axiom captures FILE --json`. Inspect effects, callback uses, parameter escapes and limitations. Empty summaries cannot establish purity.
+- **Captures** — Pass a program to `axiom_captures` for the same conservative report as `axiom captures FILE --json`. Inspect effects, callback uses, parameter escapes and limitations. Empty summaries cannot establish purity.
 - **Typed holes** — `axiom_holes` defaults to static inspection. Add `live: true` for `holes --live` using test blocks, or provide `fn` and `inputs` for named samples. Each bounded run stops at its first hole, completes or faults. Methods, external calls, spawned tasks and arenas are unsupported.
 - **Contract strength** — Set `check_strength: true` on `axiom_check`, `axiom_infer_specs` or `axiom_audit_diff` for `--strength`. Inspect `contract_strength` for vacuity, surviving mutations and truncation. These bounded scalar checks cannot establish completeness. Warnings leave ordinary verification unchanged but fail the strength-enabled audit of the proposed module.
 
 ## Editor behavior
 
 Hover over a top-level function or request code actions at its line. Functions with typed holes show live sampling guidance. Other functions show analysis commands and proof prerequisites. Replace `FILE` and `NEW_DIR` manually. These hints do not certify eligibility or run the commands. The corresponding `source.axiom.guidance` actions are disabled and contain neither edits nor executable commands. Clients that hide disabled actions can use hover. Existing synthesis, inference and repair actions remain separate.
+
+## Choose the source once
+
+A tool that accepts Axiom source can read it from an active draft or a disk
+file. These are alternative argument objects for `axiom_check`.
+
+```jsonl
+{"source":"module demo\nfn f() -> u64 { 1 }"}
+{"workspace_root":"/work/shop","file_path":"src/main.ax"}
+{"session":"pricing"}
+```
+
+Use a relative `.ax` file inside the workspace. Disk requests load imports
+using the compiler's disk loader. Keep a session open for repeated edits.
+A session sees its own accepted changes, even before a commit. Check, test,
+proof and JIT operate on the linked draft from the session entry. For tools
+such as `axiom_fmt`, pass `file_path` to select another draft file. Omitting
+it selects the entry. A read does not pin a symbol for conflict detection.
+
+`axiom_patch` and `axiom_fix` return proposals. To change the private draft
+use the session's editing operations. Publish with `commit` and explicitly
+use `flush` for a disk workspace.
 
 ## Semantic sessions over MCP
 

@@ -1,16 +1,18 @@
-//! Source-only requests. Evidence export needs external checkers and stays in the CLI.
+//! Evidence export needs external checkers and stays in the CLI.
 use crate::{check, json::Value, smt};
 use serde_json::json;
 
-pub(super) fn call(tool: &str, args: &Value) -> Result<serde_json::Value, String> {
+pub(super) fn call(
+    tool: &str,
+    args: &Value,
+    module: crate::ast::Module,
+) -> Result<serde_json::Value, String> {
     let prove = tool == "axiom_prove";
     let string = |key| {
         args.get(key)
             .and_then(Value::as_str)
             .ok_or_else(|| format!("expected string argument: {key}"))
     };
-    let source = string("source")?;
-    let module = super::linked(source)?;
     let report = check::check_module(&module);
     if let Some(d) = report.diagnostics.iter().find(|d| d.severity == "ERROR") {
         return Err(format!("{}: {}", d.code, d.message));

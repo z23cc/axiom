@@ -1,5 +1,6 @@
 //! What each tool of the MCP server does. The arguments already fit the schema of the tool.
 
+use super::inputs::Location;
 use super::*;
 use crate::ai::evidence::run_tests;
 use crate::ai::{
@@ -10,7 +11,7 @@ use crate::parser::ParseError;
 use crate::util::own_folder::{own_folder, Scratch};
 use std::path::Path;
 
-struct Args<'a>(&'a Value);
+struct Args<'a>(&'a Value, Option<Location<'a>>);
 
 impl Args<'_> {
     fn text(&self, key: &str) -> Option<&str> {
@@ -23,7 +24,25 @@ impl Args<'_> {
     }
 
     fn source(&self) -> Result<&str, String> {
-        self.need("source")
+        match &self.1 {
+            Some(location) => Ok(location.source()),
+            None => self.need("source"),
+        }
+    }
+
+    fn load(&self) -> Result<crate::frontend::workspace::LoadedWorkspace, LoadError> {
+        match &self.1 {
+            Some(location) => location.load(),
+            None => Sources::link_text(self.source()?),
+        }
+    }
+
+    fn module(&self) -> Result<Module, String> {
+        if self.1.is_some() {
+            Ok(self.load()?.merged)
+        } else {
+            parsed(self.source()?)
+        }
     }
 
     /// The folder of a workspace. Without it the tool works on `source` alone, and the arguments
@@ -72,12 +91,18 @@ fn checked_jit_run(module: &Module) -> Result<crate::codegen_arm64::Arm64JitResu
 }
 
 pub(super) fn check(state: &mut McpState, args: &Value) -> Result<String, LoadError> {
-    let a = Args(args);
+    let a = Args(args, Location::resolve(&state.sessions, args)?);
     let strength = a.flag("check_strength", false);
-    let m = linked(a.source()?)?;
-    let (mut r, hits, z3_calls, cutoffs) = analyze_module_incremental(&mut state.proof_db, &m);
-    r.recheck(&m);
-    let rows = strength.then(|| strength::assess(&m, &r.tier1));
+    let ws = a.load()?;
+    let m = &ws.merged;
+    let (mut r, hits, z3_calls, cutoffs) = analyze_module_incremental(&mut state.proof_db, m);
+    r.origins = match a.1 {
+        Some(Location::Draft { .. }) => ws.origins_in(ws.root_dir.clone()),
+        Some(Location::Disk { .. }) => ws.origins(),
+        None => Origins::default(),
+    };
+    r.recheck(m);
+    let rows = strength.then(|| strength::assess(m, &r.tier1));
     let base = strength::append_json(render_check_json(&r), rows.as_deref());
     let trimmed = base.trim_end().strip_suffix('}').unwrap_or(&base);
     Ok(format!(
@@ -86,11 +111,14 @@ pub(super) fn check(state: &mut McpState, args: &Value) -> Result<String, LoadEr
 }
 
 pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<String, String> {
-    let a = Args(args);
+    let a = Args(args, Location::resolve(&state.sessions, args)?);
     let strength = a.flag("check_strength", false);
     Ok(match tool {
-        "axiom_captures" | "axiom_prove" => proof::call(tool, args)?.to_string(),
-        "axiom_fix" => render_autofix_json(&auto_fix_source(a.source()?)?),
+        "axiom_captures" | "axiom_prove" => proof::call(tool, args, a.load()?.merged)?.to_string(),
+        "axiom_fix" => render_autofix_json(&match &a.1 {
+            Some(loc) => crate::autofix::auto_fix(&loc.program(), loc.source())?,
+            None => auto_fix_source(a.source()?)?,
+        }),
         "axiom_autofix_and_bench" => autofix_and_bench(a.source()?)?,
         "axiom_infer_specs" => match a.root(&["write"])? {
             Some(root) => {
@@ -115,7 +143,7 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
         "axiom_profile_mem" => mem_profile::render_mem_profile_json(
             &mem_profile::profile_memory_source(a.source()?, a.flag("live", true))?,
         ),
-        "axiom_holes" => holes::mcp(args, a.source()?)?,
+        "axiom_holes" => holes::mcp(args, a.module()?)?,
         "axiom_synth" => synth::render_synth_json(&synth::synth_from_spec(a.source()?)?),
         "axiom_diff_verify" => synth::render_diff_verify_json(&synth::diff_verify_modules(
             a.need("old_source")?,
@@ -126,10 +154,10 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
             a.text("from").unwrap_or("auto"),
         )?),
         "axiom_debug_trace" => {
-            render_debug_trace_json(&trace_module_counterexamples(&linked(a.source()?)?))
+            render_debug_trace_json(&trace_module_counterexamples(&a.load()?.merged))
         }
         "axiom_jit_run" => {
-            let m = linked(a.source()?)?;
+            let m = a.load()?.merged;
             if a.flag("incremental", false) {
                 let (report, z3_hits, _, _) = analyze_module_incremental(&mut state.proof_db, &m);
                 if !report.allows_codegen() {
@@ -161,9 +189,7 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
                 )
             }
         }
-        "axiom_perf_explain" => {
-            render_perf_explain_json(&explain_module_perf(&linked(a.source()?)?))
-        }
+        "axiom_perf_explain" => render_perf_explain_json(&explain_module_perf(&a.load()?.merged)),
         "axiom_tournament" => {
             let candidates = args.get("candidates").and_then(Value::as_array);
             let candidates = candidates.into_iter().flatten().filter_map(Value::as_str);
@@ -180,10 +206,10 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
                 a.text("focus"),
                 a.size("hops", 1),
             )?),
-            None => render_context_pack_json(&build_context_pack(&parsed(a.source()?)?)),
+            None => render_context_pack_json(&build_context_pack(&a.module()?)),
         },
         "axiom_build_fast" => {
-            let m = linked(a.source()?)?;
+            let m = a.load()?.merged;
             let folder = Scratch::new()?;
             let r = compile_to_arm64_fast(&m, &folder.path().join("program"))?;
             format!(
@@ -198,7 +224,7 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
             )
         }
         "axiom_test" => {
-            let m = linked(a.source()?)?;
+            let m = a.load()?.merged;
             let report = analyze_module(&m);
             if !report.allows_codegen() {
                 return Err(render_check_human(&report));
@@ -214,7 +240,7 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
         }
         "axiom_slice" => {
             let symbol = a.need("symbol")?;
-            let csg = SemanticGraph::build(&parsed(a.source()?)?);
+            let csg = SemanticGraph::build(&a.module()?);
             let slice = csg.slice(symbol, a.size("budget", 600));
             render_slice_json(&slice.ok_or_else(|| format!("symbol not found: {symbol}"))?)
         }
@@ -234,7 +260,10 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
                     expr_src: code,
                 },
             };
-            render_patch_json(&apply_transactional_patch(a.source()?, &op)?)
+            render_patch_json(&match &a.1 {
+                Some(loc) => crate::patch::apply_patch(&loc.program(), loc.source(), &op)?,
+                None => apply_transactional_patch(a.source()?, &op)?,
+            })
         }
         "axiom_sim" => render_sim_json(&crate::runtime::sim::simulate_with_replay(
             &checked(a.source()?)?,
@@ -287,6 +316,15 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
             let symbol = a.need("symbol")?;
             ship::render_impact_json(&match a.root(&[])? {
                 Some(root) => ship::analyze_workspace_impact(root, symbol)?,
+                None if a.1.is_some() => {
+                    let ws = a.load()?;
+                    let files = ws
+                        .files
+                        .into_values()
+                        .map(|(p, s, m)| (p.display().to_string(), s, m))
+                        .collect::<Vec<_>>();
+                    ship::analyze_modules_impact(&ws.root_dir.display().to_string(), &files, symbol)
+                }
                 None => ship::analyze_source_impact(a.source()?, symbol)?,
             })
         }
@@ -319,10 +357,10 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
             "{{\"ok\": true, \"formatted\": {}}}",
             json::esc(&fmt::format_source(a.source()?).map_err(with_place)?)
         ),
-        "axiom_symbols" => nav::handle_axiom_symbols(args)?,
-        "axiom_definition" => nav::handle_axiom_definition(args)?,
-        "axiom_references" => nav::handle_axiom_references(args)?,
-        "axiom_call_hierarchy" => nav::handle_axiom_call_hierarchy(args)?,
+        "axiom_symbols" => nav::handle_axiom_symbols(args, a.1.as_ref())?,
+        "axiom_definition" => nav::handle_axiom_definition(args, a.1.as_ref())?,
+        "axiom_references" => nav::handle_axiom_references(args, a.1.as_ref())?,
+        "axiom_call_hierarchy" => nav::handle_axiom_call_hierarchy(args, a.1.as_ref())?,
         _ => return Err(format!("unknown tool '{tool}'")),
     })
 }

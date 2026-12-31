@@ -1,6 +1,7 @@
 //! Semantic navigation MCP tool handlers (`axiom_symbols`, `axiom_definition`,
 //! `axiom_references`, `axiom_call_hierarchy`) backed directly by Axiom's LSP semantic engine.
 
+use super::inputs::Location;
 use crate::ai::lsp::features::build_workspace_symbols;
 use crate::ai::lsp::hierarchy::{
     build_incoming_calls, build_outgoing_calls, build_prepare_call_hierarchy,
@@ -18,9 +19,35 @@ use std::path::Path;
 
 /// Build a transient `LspState` from an optional workspace `root`, optional active `file`,
 /// and/or inline `source`. Returns `(state, active_uri, active_source)`.
-fn build_nav_state(args: &Value) -> Result<(LspState, String, String), String> {
+fn build_nav_state(
+    args: &Value,
+    location: Option<&Location>,
+) -> Result<(LspState, String, String), String> {
     let inline_source = args.get("source").and_then(Value::as_str);
     let mut lsp = LspState::default();
+    if let Some(location) = location {
+        let active = match location {
+            Location::Draft { tx, path } => {
+                lsp.only_docs = true;
+                let uri = |name: &str| path_to_file_uri(&Path::new("/").join(name));
+                for (name, text) in tx.files().iter() {
+                    lsp.docs.insert(uri(name), text.as_ref().clone());
+                }
+                uri(path)
+            }
+            Location::Disk { root, path, .. } => {
+                for file in walk_ax_files(root)? {
+                    if let Ok(text) = std::fs::read_to_string(&file) {
+                        lsp.docs.insert(path_to_file_uri(&file), text);
+                    }
+                }
+                path_to_file_uri(path)
+            }
+        };
+        let text = location.source().to_owned();
+        lsp.docs.insert(active.clone(), text.clone());
+        return Ok((lsp, active, text));
+    }
     if let Some(root_str) = args.get("root").and_then(Value::as_str) {
         for f in walk_ax_files(Path::new(root_str))? {
             if let Ok(text) = std::fs::read_to_string(&f) {
@@ -76,13 +103,16 @@ fn offset_of(src: &str, line1: usize, col1: usize) -> usize {
     start + column.unwrap_or(length)
 }
 
-pub(super) fn handle_axiom_symbols(args: &Value) -> Result<String, String> {
-    let (lsp, _uri, src) = build_nav_state(args)?;
+pub(super) fn handle_axiom_symbols(
+    args: &Value,
+    location: Option<&Location>,
+) -> Result<String, String> {
+    let (lsp, _uri, src) = build_nav_state(args, location)?;
     let query = args
         .get("query")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let syms = if args.get("root").is_some() || !query.is_empty() {
+    let syms = if location.is_some() || args.get("root").is_some() || !query.is_empty() {
         build_workspace_symbols(&lsp, query)
     } else {
         build_document_symbols(&src)
@@ -95,8 +125,11 @@ pub(super) fn handle_axiom_symbols(args: &Value) -> Result<String, String> {
     ))
 }
 
-pub(super) fn handle_axiom_definition(args: &Value) -> Result<String, String> {
-    let (lsp, uri, src) = build_nav_state(args)?;
+pub(super) fn handle_axiom_definition(
+    args: &Value,
+    location: Option<&Location>,
+) -> Result<String, String> {
+    let (lsp, uri, src) = build_nav_state(args, location)?;
 
     let loc = if let Some(sym) = args.get("symbol").and_then(Value::as_str) {
         let (qual, ident) = match sym.split_once('.') {
@@ -135,8 +168,11 @@ pub(super) fn handle_axiom_definition(args: &Value) -> Result<String, String> {
     })
 }
 
-pub(super) fn handle_axiom_references(args: &Value) -> Result<String, String> {
-    let (lsp, uri, src) = build_nav_state(args)?;
+pub(super) fn handle_axiom_references(
+    args: &Value,
+    location: Option<&Location>,
+) -> Result<String, String> {
+    let (lsp, uri, src) = build_nav_state(args, location)?;
     let include_decl = match args.get("include_declaration") {
         Some(Value::Bool(b)) => *b,
         _ => true,
@@ -175,8 +211,11 @@ pub(super) fn handle_axiom_references(args: &Value) -> Result<String, String> {
     ))
 }
 
-pub(super) fn handle_axiom_call_hierarchy(args: &Value) -> Result<String, String> {
-    let (lsp, uri, src) = build_nav_state(args)?;
+pub(super) fn handle_axiom_call_hierarchy(
+    args: &Value,
+    location: Option<&Location>,
+) -> Result<String, String> {
+    let (lsp, uri, src) = build_nav_state(args, location)?;
 
     let (item_json, target_uri, target_name) = if let Some(sym) =
         args.get("symbol").and_then(Value::as_str)
