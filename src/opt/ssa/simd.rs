@@ -565,7 +565,9 @@ fn match_simd_loop(
             alloca_ids,
         )
         .or_else(|| {
-            if acc_inst.ty != SsaType::U64 {
+            // Leave wrapping sums and XOR folds eligible for SSA promotion.
+            // The inline NEON/SSE2 pair kernels need the resulting loop phis.
+            if acc_inst.ty != SsaType::U64 || matches!(op, BinOp::WrapAdd | BinOp::BitXor) {
                 return None;
             }
             super::fusion::match_map_reduce(
