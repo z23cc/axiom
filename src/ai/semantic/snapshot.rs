@@ -317,8 +317,24 @@ impl Snapshot {
     }
 
     pub(super) fn same_namespace(&self, other: &Self) -> bool {
-        // The only structural operation appends exactly one entry function.
+        // Other declaration edits are rejected by the structural barrier first.
         self.0.index.functions.len() == other.0.index.functions.len()
+    }
+
+    // With general declaration edits already excluded by last_structure,
+    // only an exclusive entry append can add a function, at most one per revision.
+    pub(super) fn entry_additions_since(&self, base: &Self) -> Option<BTreeSet<&str>> {
+        let count = usize::try_from(self.revision().checked_sub(base.revision())?).ok()?;
+        let functions = &self.0.index.functions;
+        if functions.len().checked_sub(base.0.index.functions.len())? != count {
+            return None;
+        }
+        let added: BTreeSet<_> = functions
+            .iter()
+            .filter(|(_, f)| f.birth > base.revision() && f.path.as_ref() == self.entry())
+            .map(|(key, _)| key.as_str())
+            .collect();
+        (added.len() == count).then_some(added)
     }
 
     /// Advance from the published head after the caller validates the edits.

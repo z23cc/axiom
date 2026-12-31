@@ -315,7 +315,7 @@ impl Transaction {
             });
         }
         // New declarations can change name resolution even for untouched callers.
-        if self.adds_function() || !self.base.snapshot.same_namespace(&current.snapshot) {
+        if !self.adds_function() && !self.base.snapshot.same_namespace(&current.snapshot) {
             return Err(CommitError::StaleHead {
                 expected: self.base_revision(),
                 actual: current.snapshot.revision(),
@@ -343,6 +343,9 @@ impl Transaction {
                     symbol: symbol.clone(),
                 });
             }
+        }
+        if self.adds_function() {
+            return self.replay_addition(&current.snapshot).map(Some);
         }
         // Re-resolve ranges against the new text and check the combination,
         // including callers outside the explicitly observed set.
@@ -433,9 +436,41 @@ impl Transaction {
         Ok(())
     }
 
-    fn add_function(&mut self, op: PatchOp) -> Result<(), String> {
+    fn replay_addition(&self, current: &Snapshot) -> Result<Draft, CommitError> {
         let base = &self.base.snapshot;
-        let (source, name, _) = apply_patch_op(base.source(), &op)?;
+        let stale = || CommitError::StaleHead {
+            expected: base.revision(),
+            actual: current.revision(),
+        };
+        let op = &self.operations[0].op;
+        let PatchOp::AddFn { fn_src } = op else {
+            unreachable!()
+        };
+        let name = self.writes.first().expect("exclusive addition");
+        let suffix = current
+            .source()
+            .strip_prefix(base.source())
+            .ok_or_else(stale)?;
+        let added = current.entry_additions_since(base).ok_or_else(stale)?;
+
+        // Neither declaration may change the binding of a name used by the other.
+        let mentions = |text: &str, names: &BTreeSet<&str>| {
+            // Both inputs are already parsed. Include interpolation expressions
+            // but ignore words in ordinary strings and comments.
+            let tokens = crate::ai::evidence::code_tokens(text);
+            tokens.is_empty() || tokens.iter().any(|token| {
+                matches!(&token.kind, crate::lexer::TokenKind::Ident(word) if names.contains(word.as_str()))
+            })
+        };
+        if mentions(suffix, &BTreeSet::from([name.as_str()])) || mentions(fn_src, &added) {
+            return Err(stale());
+        }
+        let (_, draft) = Self::checked_addition(current, op).map_err(CommitError::Rejected)?;
+        Ok(draft)
+    }
+
+    fn checked_addition(base: &Snapshot, op: &PatchOp) -> Result<(String, Draft), String> {
+        let (source, name, _) = apply_patch_op(base.source(), op)?;
         let before = Program::load_virtual(base.entry(), base.files())?;
         if before
             .ws
@@ -446,16 +481,25 @@ impl Transaction {
             return Err(format!("definition '{name}' already in scope"));
         }
         let mut files = base.files().clone();
-        let path = base.entry().to_owned();
-        files.insert(path.clone(), source);
+        files.insert(base.entry().to_owned(), source);
         let after = Program::load_virtual(base.entry(), &files)?;
         let mut cache = IncrementalDb::new();
         let cache_hits = validate_graph(&before, &after, &mut cache, false, false)?;
-        self.draft = Some(Draft {
-            files,
-            cache: Arc::new(cache),
-            cache_hits,
-        });
+        Ok((
+            name,
+            Draft {
+                files,
+                cache: Arc::new(cache),
+                cache_hits,
+            },
+        ))
+    }
+
+    fn add_function(&mut self, op: PatchOp) -> Result<(), String> {
+        let base = &self.base.snapshot;
+        let (name, draft) = Self::checked_addition(base, &op)?;
+        let path = base.entry().to_owned();
+        self.draft = Some(draft);
         self.writes.insert(name);
         self.operations.push(Edit { path, op });
         Ok(())

@@ -275,9 +275,20 @@ checkpoint recovery. Removing a function and adding it again gives it
 a new ID. The ID hashes its path, canonical key and creation revision
 (initial and legacy functions use zero). Separate workspaces can share
 IDs. Use versions to detect writes.
-Adding a function requires an unchanged head. Other drafts crossing this
-namespace change also receive `stale_head` and must start over to avoid
-silently changing name resolution. Subsequent drafts can edit the new body.
+
+Multiple standalone `add_fn` drafts can start on the same revision.
+If all intervening commits are standalone entry additions, the server
+checks each new name against the identifiers in the other declarations
+in both directions. This includes expressions in interpolated strings.
+A local variable can conservatively block replay. The server re-links
+the combined program and checks it with a fresh verification cache.
+
+The same function name returns `conflict`. An identifier overlap or an
+intervening body edit or test addition requires a new base (`stale_head`).
+An explicit `expected_head` always requires that exact parent. Drafts
+using `patch` or `batch` to change the function namespace retain their
+structural conflict rules. To add a function and then edit a caller,
+commit the addition first and begin a new draft, or use one atomic batch.
 
 Append a test to the entry module with
 `{"op":"add_test","session":"a","code":"test \"fee\" { assert(fee() == 2); }"}`.
