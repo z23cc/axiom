@@ -2315,10 +2315,10 @@ static inline uint64_t ax_map_room(uint64_t cap) { return cap - cap / 8; }
 
 static inline uint64_t ax_swiss_next_pow2_for(uint64_t want_elems) {
     if (want_elems > PTRDIFF_MAX / sizeof(AxMapEntry)) ax_map_alloc_failed();
-    // Keep the existing limit on speculative reservations. Actual insertions
-    // may grow beyond it, with a size check at each table allocation.
+    // A reservation takes at most 640 MB, because Linux refuses more than the computer has.
+    // Insertions grow beyond it, with a size check at each table allocation.
     uint64_t cap = 16;
-    while (want_elems > ax_map_room(cap) && cap < (1ULL << 30)) cap *= 2;
+    while (want_elems > ax_map_room(cap) && cap < (1ULL << 25)) cap *= 2;
     return cap;
 }
 

@@ -3,14 +3,14 @@ use super::*;
 use crate::check::{parse_channel_elem_ty, parse_map_kv_tys};
 use std::io::Write;
 
-/// `axiom_map_with_capacity` stores 16 bytes for each entry, and takes memory for at most 2^30 of
+/// `axiom_map_with_capacity` stores 16 bytes for each entry, and takes memory for at most 2^25 of
 /// them before they are there.
 fn check_map_capacity(args: &[Value]) -> Result<(), RuntimeFault> {
     let refused = "Map allocation failed or capacity exceeded";
     let wanted = arg_u64(args, 0);
     match wanted > i64::MAX as u64 / 16 {
         true => Err(RuntimeFault::RuntimeError(refused.into())),
-        false => memory::reserve(wanted.min(1 << 30), 16, refused),
+        false => memory::reserve(wanted.min(1 << 25), 16, refused),
     }
 }
 
