@@ -4,7 +4,7 @@
 
 use super::captures::{keep_values, needs_function, LastChanges};
 use super::*;
-use crate::opt::drop_pass::run_before;
+use crate::opt::drop_pass::{run_before, Known};
 use crate::opt::operands::is_constant;
 use crate::verify::expr_ty::{
     is_pipeline_method, pipeline_elem_ty, word_elem, DeclaredTypes, VarTy,
@@ -467,7 +467,7 @@ pub(super) fn typed_pipeline(
                 |value, _: &TypeExpr| block(vec![Stmt::ExprStmt { expr: value, span }], span);
             run.push(pipeline.into_loop(ignore));
             let mut done = Expr::UnitLit(span);
-            run_before(run, &mut done);
+            run_before(run, &mut done, Known { types, vars });
             return Some(done);
         }
         _ => {
@@ -490,6 +490,6 @@ pub(super) fn typed_pipeline(
         }
     };
     run.push(looped);
-    run_before(run, &mut result);
+    run_before(run, &mut result, Known { types, vars });
     Some(result)
 }

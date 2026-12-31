@@ -2,12 +2,12 @@ use super::loop_vectors::{gives_new_value, LoopBody, Names};
 use super::pipelines::{typed_pipeline, Pipeline};
 use super::*;
 use crate::opt::concurrent::collect_free_vars_expr;
-use crate::opt::drop_pass::{boundary, for_boundary, run_before};
+use crate::opt::drop_pass::{group, run_before, Group, Known};
 use crate::opt::generic_fns::{lookup, Env};
 use crate::opt::operands::{
     cannot_fail, is_constant, move_out, only_reads, operands, InOrder, Role,
 };
-use crate::verify::expr_ty::{pipeline_elem_ty, vec_elem_ty, DeclaredTypes, TryKind};
+use crate::verify::expr_ty::{pipeline_elem_ty, vec_elem_ty, DeclaredTypes, TryKind, VarTy};
 use std::collections::VecDeque;
 
 // PART 0A-0: REAL `?` (`Expr::Try`) PROPAGATION LOWERING FOR `Option<T>` / `Result<T, E>`
@@ -97,7 +97,7 @@ pub(crate) fn lower_tries_and_ranges(m: &mut Module) -> RangeLowering {
 }
 
 /// Replaces a range over `i64` by a loop that every engine counts right.
-fn push_signed_range(range: Stmt, counter: &mut usize, out: &mut Vec<Stmt>) {
+fn push_signed_range(range: Stmt, known: Known, counter: &mut usize, out: &mut Vec<Stmt>) {
     *counter += 1;
     let local = |name: &str| format!("$range_{name}_{counter}");
     let bind = |mutable, name: &str, ty, value: Expr| Stmt::Let {
@@ -125,10 +125,10 @@ fn push_signed_range(range: Stmt, counter: &mut usize, out: &mut Vec<Stmt>) {
             span,
         } => {
             let (next, stop) = (local("next"), local("stop"));
-            out.push(boundary(true, span));
+            let from = out.len();
             out.push(bind(true, &next, TypeExpr::I64, start));
             out.push(bind(false, &stop, TypeExpr::I64, end));
-            out.push(boundary(false, span));
+            group(out, from, Group::Statement, span, known);
             let step = Stmt::Assign {
                 target: LValue::Var(next.clone(), span),
                 op: AssignOp::Assign,
@@ -156,10 +156,10 @@ fn push_signed_range(range: Stmt, counter: &mut usize, out: &mut Vec<Stmt>) {
         } => {
             let (first, stop) = (local("first"), local("stop"));
             let (count, nth) = (local("count"), local("nth"));
-            out.push(boundary(true, span));
+            let from = out.len();
             out.push(bind(false, &first, TypeExpr::I64, start));
             out.push(bind(false, &stop, TypeExpr::I64, end));
-            out.push(boundary(false, span));
+            group(out, from, Group::Statement, span, known);
             let block = |tail| Block {
                 stmts: Vec::new(),
                 tail: Some(Box::new(tail)),
@@ -296,10 +296,8 @@ fn lower_try_block(
                     }
                 }));
                 pass.pipelines += 1;
-                if first.len() > 1 {
-                    first.insert(0, for_boundary(true, *span));
-                    first.push(for_boundary(false, *span));
-                }
+                let known = Known { types, vars: &vars };
+                group(&mut first, 0, Group::For, *span, known);
                 for stmt in first.into_iter().rev() {
                     rest.push_front(stmt);
                 }
@@ -416,7 +414,9 @@ fn lower_try_block(
             | Stmt::Continue(_) => {}
         }
         if signed_range {
-            push_signed_range(stmt, &mut pass.counter, &mut stmts);
+            let vars = lookup(locals);
+            let known = Known { types, vars: &vars };
+            push_signed_range(stmt, known, &mut pass.counter, &mut stmts);
         } else {
             stmts.push(stmt);
         }
@@ -1018,6 +1018,12 @@ impl<'t> Locals<'t> {
         }
     }
 
+    /// What a group of statements has to know. `vars` is `lookup(&self.vars)`.
+    pub(super) fn known<'k>(&'k self, vars: &'k dyn Fn(&str) -> VarTy) -> Known<'k> {
+        let types = self.types;
+        Known { types, vars }
+    }
+
     pub(super) fn ty_of(&self, e: &Expr) -> Option<TypeExpr> {
         self.types.expr_ty(e, &lookup(&self.vars))
     }
@@ -1173,7 +1179,7 @@ fn lower_ergo_in_place(
         counter,
         stats,
     );
-    run_before(literals, e);
+    run_before(literals, e, locals.known(&lookup(&locals.vars)));
 }
 
 /// `lower_ergo_expr` for each of `operands`, which run in this order.
@@ -1249,7 +1255,7 @@ fn lower_ergo_expr(
             }];
             made.extend(veclit_pushes(&tmp, elems, s));
             *e = Expr::Var(tmp, s);
-            run_before(made, e);
+            run_before(made, e, locals.known(&lookup(&locals.vars)));
         }
         Expr::TableIndex { table, key, span } if !table_names.contains(table) => {
             lower_ergo_expr(key, table_names, locals, bounds, hoist, counter, stats);
@@ -1713,11 +1719,10 @@ fn lower_ergo_block(
                     }
                     (locals.vars).insert(name.clone(), made.or_else(|| ty.clone()));
                     *value = new;
-                    out.push(boundary(true, s));
                     out.extend(hoist);
                     out.push(stmt);
                     out.extend(pushes);
-                    out.push(boundary(false, s));
+                    group(&mut out, from, Group::Statement, s, locals.known(&lookup(&locals.vars)));
                     continue;
                 }
                 let known = ty.clone().or_else(|| locals.ty_of(value));
@@ -1785,13 +1790,12 @@ fn lower_ergo_block(
                             span: s,
                         },
                     };
-                    out.push(boundary(true, s));
                     out.extend(hoist);
                     out.push(Stmt::ExprStmt {
                         expr: method_call(base, "set", [idx_expr, new_val], s),
                         span: s,
                     });
-                    out.push(boundary(false, s));
+                    group(&mut out, from, Group::Statement, s, locals.known(&lookup(&locals.vars)));
                     continue;
                 }
                 out.extend(hoist);
@@ -1860,7 +1864,6 @@ fn lower_ergo_block(
                     span: s,
                 });
                 loop_stmts.extend(std::mem::take(&mut body.stmts));
-                out.push(for_boundary(true, s));
                 out.extend(hoist);
                 let len = method_call(&recv_name, "len", [], s);
                 let mut before_loop = out.len();
@@ -1905,7 +1908,7 @@ fn lower_ergo_block(
                     },
                     span: s,
                 });
-                out.push(for_boundary(false, s));
+                group(&mut out, from, Group::For, s, locals.known(&lookup(&locals.vars)));
             }
             Stmt::ForRange {
                 var,
@@ -1978,10 +1981,13 @@ fn lower_ergo_block(
             | Stmt::Break(_)
             | Stmt::Continue(_) => out.push(stmt),
         }
-        if out.len() > from + 1 {
-            out.insert(from, boundary(true, span));
-            out.push(boundary(false, span));
-        }
+        group(
+            &mut out,
+            from,
+            Group::Statement,
+            span,
+            locals.known(&lookup(&locals.vars)),
+        );
     }
     if let Some(tail) = &mut blk.tail {
         let mut hoist = Vec::new();
@@ -1999,10 +2005,9 @@ fn lower_ergo_block(
         for made in &mut hoist {
             *made.span_mut() = span;
         }
-        if !hoist.is_empty() {
-            out.push(boundary(true, span));
-        }
+        let from = out.len();
         out.extend(hoist);
+        group(&mut out, from, Group::Tail, span, locals.known(&lookup(&locals.vars)));
     }
     blk.stmts = out;
 }

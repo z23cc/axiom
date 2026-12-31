@@ -7,6 +7,7 @@ mod desugar;
 mod elements;
 mod emit;
 mod endings;
+mod groups;
 mod hoist;
 mod provenance;
 mod release;
@@ -15,93 +16,8 @@ mod views;
 
 pub(crate) use desugar::rename_free;
 pub(crate) use elements::is_element_drop;
+pub(super) use groups::{group, group_statement_parts, group_untyped, marker, run_before, Group, Known};
 pub(crate) use release::is_release_work;
-
-const STATEMENT: &str = "$statement";
-/// The part of a statement that is the expansion of a `for`.
-const FOR: &str = "$statement_for";
-
-/// Preserve the boundary of a source statement across lowering. A binding is
-/// inert until drop insertion consumes it, even after copying or alpha renaming.
-/// An open group at the end of a block includes its tail.
-pub(super) fn boundary(start: bool, span: Span) -> Stmt {
-    marker_named(STATEMENT, start, span)
-}
-
-/// The boundary of what a `for` expands to: the variables for its container, then the loop. All
-/// that these variables own is a temporary of the `for`, and ends with it.
-pub(super) fn for_boundary(start: bool, span: Span) -> Stmt {
-    marker_named(FOR, start, span)
-}
-
-fn marker_named(name: &str, start: bool, span: Span) -> Stmt {
-    Stmt::Let {
-        mutable: false,
-        name: name.into(),
-        ty: None,
-        value: Expr::BoolLit(start, span),
-        span,
-    }
-}
-
-/// Makes `e` run `stmts` first, which a pass took out of it. They stay a part of the source
-/// statement of `e`, so what they own ends with it. No pass writes them to the block around `e`.
-pub(super) fn run_before(stmts: Vec<Stmt>, e: &mut Expr) {
-    if !stmts.is_empty() {
-        let span = e.span();
-        let value = std::mem::replace(e, Expr::UnitLit(span));
-        let stmts = [boundary(true, span)].into_iter().chain(stmts);
-        *e = value.in_block(stmts.collect());
-    }
-}
-
-pub(super) fn marker(stmt: &Stmt) -> Option<bool> {
-    match stmt {
-        Stmt::Let {
-            name,
-            value: Expr::BoolLit(start, _),
-            ..
-        } if name.contains(STATEMENT) => Some(*start),
-        _ => None,
-    }
-}
-
-/// Whether a marker is a `for_boundary`.
-pub(super) fn is_for_marker(stmt: &Stmt) -> bool {
-    matches!(stmt, Stmt::Let { name, .. } if name.contains(FOR))
-}
-
-/// The parser evaluates tuple fields into temporaries before introducing
-/// the user's bindings. Only the field evaluations share a boundary. The key and the value of a
-/// checked `v[key] += value` are the same.
-pub(super) fn mark_statement_parts(stmts: &mut Vec<Stmt>) {
-    fn group(stmt: &Stmt) -> Option<(u64, Span)> {
-        let Stmt::Let { name, span, .. } = stmt else {
-            return None;
-        };
-        if crate::opt::shorthand::is_compound_part(name) {
-            return Some((0, *span));
-        }
-        let (id, _) = name.strip_prefix("__tup_")?.rsplit_once('_')?;
-        Some((id.parse().ok()?, *span))
-    }
-    let Some(first) = stmts.iter().position(|s| group(s).is_some()) else {
-        return;
-    };
-    let mut rest = stmts.split_off(first).into_iter().peekable();
-    while let Some(stmt) = rest.next() {
-        let Some((id, span)) = group(&stmt) else {
-            stmts.push(stmt);
-            continue;
-        };
-        stmts.push(boundary(true, span));
-        stmts.push(stmt);
-        while rest.peek().and_then(group) == Some((id, span)) {
-            stmts.push(rest.next().unwrap());
-        }
-        stmts.push(boundary(false, span));
-    }
-}
 
 /// Loop snapshots own their backing storage but only borrow custom Drop elements.
 pub(super) const LOOP_SNAPSHOT: &str = "$forin_c_";
@@ -110,6 +26,7 @@ use collect::*;
 use desugar::*;
 use emit::*;
 use endings::*;
+use groups::is_for_marker;
 use hoist::*;
 use provenance::*;
 use shares::*;

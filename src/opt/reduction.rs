@@ -3,6 +3,7 @@
 //! never an operand that a pass reads early.
 
 use super::concurrent::collect_free_vars_expr;
+use super::drop_pass::Group;
 use super::shorthand::{each_part, each_stmt_part, Part};
 use crate::ast::*;
 use std::collections::BTreeSet;
@@ -110,9 +111,8 @@ impl Terms {
                 span: *span,
             });
         }
-        lets.insert(0, super::drop_pass::boundary(true, *span));
         lets.extend(adds);
-        lets.push(super::drop_pass::boundary(false, *span));
+        super::drop_pass::group_untyped(&mut lets, 0, Group::Statement, *span);
         Some(lets)
     }
 }

@@ -2,6 +2,7 @@
 //! compare names without looking at scopes.
 
 use crate::ast::*;
+use crate::opt::drop_pass::{group_untyped, Group};
 use crate::opt::generic_fns::{lookup, Env};
 use crate::verify::expr_ty::{
     base_name, container_method_ty, hides_fn, is_pipeline_method, pipeline_elem_ty, vec_elem_ty,
@@ -225,7 +226,7 @@ impl Names<'_> {
     fn open_block(&mut self, b: &mut Block) {
         // Record parser expansions before renaming their temporaries or
         // lowering an individual field into more than one statement.
-        crate::opt::drop_pass::mark_statement_parts(&mut b.stmts);
+        crate::opt::drop_pass::group_statement_parts(&mut b.stmts);
         for stmt in &mut b.stmts {
             self.stmt(stmt);
         }
@@ -430,9 +431,7 @@ impl Names<'_> {
                     then_blk.tail.as_deref(),
                 ) {
                     if name == result && name.starts_with("__map_lit_") && first == span {
-                        then_blk
-                            .stmts
-                            .insert(0, crate::opt::drop_pass::boundary(true, *span));
+                        group_untyped(&mut then_blk.stmts, 0, Group::Tail, *span);
                         else_blk.tail = None;
                     }
                 }

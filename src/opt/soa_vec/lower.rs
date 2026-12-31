@@ -8,7 +8,7 @@ use super::dead_columns::{MadeHere, INDEX_CHECK};
 use super::replaced::{names_in, ReplacedParams};
 use super::walk::{expr_parts, stmt_parts, Part};
 use super::*;
-use crate::opt::drop_pass::{boundary, for_boundary, run_before};
+use crate::opt::drop_pass::{group, run_before, Group, Known};
 use crate::opt::mono::REFUSED_CALL;
 use crate::verify::expr_ty::{closure_sig, hides_fn, vec_elem_ty, VarTy};
 
@@ -284,6 +284,17 @@ impl<'p> Lowering<'p> {
     }
 
     /// The type of an expression that is not rewritten yet.
+    /// See `drop_pass::group`.
+    fn group(&self, out: &mut Vec<Stmt>, from: usize, kind: Group, span: Span) -> usize {
+        let (types, vars) = (&self.program.types, &|name: &str| self.var_ty(name));
+        group(out, from, kind, span, Known { types, vars })
+    }
+
+    fn run_before(&self, stmts: Vec<Stmt>, e: &mut Expr) {
+        let (types, vars) = (&self.program.types, &|name: &str| self.var_ty(name));
+        run_before(stmts, e, Known { types, vars });
+    }
+
     fn ty_of(&self, e: &Expr) -> Option<TypeExpr> {
         self.program.types.expr_ty(e, &|name| self.var_ty(name))
     }
@@ -434,7 +445,7 @@ impl<'p> Lowering<'p> {
             _ => {
                 let mut stmts = Vec::new();
                 self.pack_after(e, layout, first, &mut stmts);
-                run_before(stmts, e);
+                self.run_before(stmts, e);
             }
         }
     }
@@ -803,7 +814,7 @@ impl<'p> Lowering<'p> {
         self.elements[element].used = (0..self.elements[element].layout.columns.len()).collect();
         stmts.extend(self.finish_read(read));
         let mut value = self.whole_struct(element, span);
-        run_before(stmts, &mut value);
+        self.run_before(stmts, &mut value);
         value
     }
 
@@ -853,12 +864,9 @@ impl<'p> Lowering<'p> {
             let (span, from) = (*stmt.span_mut(), out.len());
             let first_read = reads.len();
             self.stmt(stmt, &mut out, &mut reads);
-            if out.len() > from + 1 {
-                out.insert(from, boundary(true, span));
-                for (at, _) in &mut reads[first_read..] {
-                    *at += 1;
-                }
-                out.push(boundary(false, span));
+            let moved = self.group(&mut out, from, Group::Statement, span);
+            for (at, _) in &mut reads[first_read..] {
+                *at += moved;
             }
             // In a `parallel` block they are one branch.
             for made in &mut out[from..] {
@@ -871,9 +879,7 @@ impl<'p> Lowering<'p> {
                 Tail::Vector { layout, first } => {
                     let from = out.len();
                     self.pack_after(value, layout, *first, &mut out);
-                    if out.len() > from {
-                        out.insert(from, boundary(true, value.span()));
-                    }
+                    self.group(&mut out, from, Group::Tail, value.span());
                 }
             }
         }
@@ -1061,7 +1067,7 @@ impl<'p> Lowering<'p> {
             });
             return;
         };
-        out.push(for_boundary(true, span));
+        let from = out.len();
         let id = self.bind_vector(iter, &layout, "iter", out);
         let is_aliased =
             id < self.params && self.program.aliased.contains(layout.struct_name.as_str());
@@ -1111,7 +1117,7 @@ impl<'p> Lowering<'p> {
             body,
             span,
         });
-        out.push(for_boundary(false, span));
+        self.group(out, from, Group::For, span);
     }
 
     fn copy_column(&mut self, column: &str, repr: Repr, len: &Expr, out: &mut Vec<Stmt>) -> String {
@@ -1196,7 +1202,7 @@ impl<'p> Lowering<'p> {
                     let id = self.bind_vector(vector, &layout, "side", &mut stmts);
                     **side = Expr::Var(self.vectors[id].columns[0].clone(), span);
                 }
-                run_before(stmts, e);
+                self.run_before(stmts, e);
             }
             Expr::Call { .. } | Expr::MethodCall { .. } | Expr::MethodCallExpr { .. } => {
                 self.call_for_value(e)
@@ -1305,7 +1311,7 @@ impl<'p> Lowering<'p> {
                 let value = self.vector_method(id, &method, args, span, &mut stmts);
                 let layout = &self.vectors[id].layout;
                 *e = value.unwrap_or_else(|| refused_method(&method, layout, span));
-                run_before(stmts, e);
+                self.run_before(stmts, e);
                 return;
             }
         }
@@ -1323,7 +1329,7 @@ impl<'p> Lowering<'p> {
                 let args = std::mem::take(args);
                 let value = self.vector_method(id, method, args, span, &mut stmts);
                 *e = value.unwrap_or_else(|| refused_method(method, &layout, span));
-                run_before(stmts, e);
+                self.run_before(stmts, e);
                 return;
             }
         }
@@ -1372,7 +1378,7 @@ impl<'p> Lowering<'p> {
             }
             _ => {}
         }
-        run_before(stmts, e);
+        self.run_before(stmts, e);
     }
 
     fn args(&mut self, args: &mut Vec<CallArg>, sig: Option<&Signature>, out: &mut Vec<Stmt>) {

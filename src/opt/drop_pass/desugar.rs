@@ -350,10 +350,14 @@ pub(super) fn bind_loop_vecs(
             continue;
         }
         let span = *stmt.span_mut();
-        out.push(for_boundary(true, span));
+        let from = out.len();
         out.append(&mut made);
         out.push(stmt);
-        out.push(for_boundary(false, span));
+        let known = Known {
+            types: &ip.declared_types,
+            vars: &lookup(&ip.handles.variables),
+        };
+        group(&mut out, from, Group::For, span, known);
     }
     out
 }
@@ -409,9 +413,13 @@ pub(super) fn end_unused(stmt: &mut Stmt) {
     let Stmt::ExprStmt { expr, span } = stmt else {
         return;
     };
-    let is_lifted = |block: &Block| block.stmts.first().and_then(marker).is_some();
+    if let Some(block) = expr.own_block() {
+        let is_group = block.stmts.first().and_then(marker).is_some();
+        if is_group || !block.tail.as_deref().is_some_and(has_statements) {
+            return;
+        }
+    }
     match expr {
-        Expr::IfExpr { then_blk, .. } if is_lifted(then_blk) => {}
         Expr::IfExpr { .. } => {
             let Expr::IfExpr {
                 cond,

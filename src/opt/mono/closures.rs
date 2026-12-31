@@ -16,6 +16,7 @@ use super::ergonomics::Locals;
 use super::*;
 use crate::opt::drop_pass::run_before;
 use crate::opt::egraph::collect_expr_mutated_vars;
+use crate::opt::generic_fns::lookup;
 use crate::opt::operands::is_place;
 use crate::opt::walk::{each_expr, expr_parts, Part};
 use crate::verify::expr_ty::{is_pipeline_method, pipeline_elem_ty, DeclaredTypes};
@@ -937,7 +938,7 @@ impl<'t> Closures<'t> {
             Ok(copy) => {
                 *name = copy;
                 self.args(args, scope);
-                run_before(first, call);
+                run_before(first, call, scope.locals.known(&lookup(&scope.locals.vars)));
             }
             Err(reason) => *call = refused(name, &reason, span),
         }
@@ -1076,7 +1077,7 @@ impl<'t> Closures<'t> {
         self.expr(body, scope);
         scope.callbacks = outer;
         *e = std::mem::replace(&mut **body, Expr::UnitLit(span));
-        run_before(first, e);
+        run_before(first, e, scope.locals.known(&lookup(&scope.locals.vars)));
     }
 }
 
