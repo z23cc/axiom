@@ -399,28 +399,28 @@
     "source": "module closure_application\nfn halve(x: u64) -> u64\n    ensures |r| { r == x / 2 }\n{\n    let half = |v| v / 2;\n    half(x)\n}\n",
     "valid": true,
     "note": "Applying half to x returns x / 2 for every u64.",
-    "status": "FALLBACK_SIM"
+    "status": "PROVEN"
   },
   {
     "name": "closure_application_false",
     "source": "module closure_application\nfn halve(x: u64) -> u64\n    ensures |r| { r == x }\n{\n    let half = |v| v / 2;\n    half(x)\n}\n",
     "valid": false,
     "note": "At x = 2 the closure returns 1, violating r == x.",
-    "status": "FALLBACK_SIM"
+    "status": "PROOF_FAILED"
   },
   {
     "name": "comptime_threshold_valid",
     "source": "pure module folded_threshold\nfn below(x: u64) -> bool\n    ensures |r| { r == (x < 5) }\n{\n    x < comptime(2 + 3)\n}\n",
     "valid": true,
     "note": "The compile-time sum 2 + 3 is 5, so the comparison holds exactly for x below 5.",
-    "status": "FALLBACK_SIM"
+    "status": "PROVEN"
   },
   {
     "name": "comptime_threshold_false",
     "source": "pure module folded_threshold\nfn below(x: u64) -> bool\n    ensures |r| { r == (x < 6) }\n{\n    x < comptime(2 + 3)\n}\n",
     "valid": false,
     "note": "At x = 5 the function returns false, but 5 < 6 is true.",
-    "status": "FALLBACK_SIM"
+    "status": "PROOF_FAILED"
   },
   {
     "name": "f64_comparison_valid",

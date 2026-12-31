@@ -9,7 +9,69 @@ fn arm_has_statements(arm: &Block) -> bool {
             if arm_has_statements(then_blk) || arm_has_statements(else_blk))
 }
 
+// With no intervening statement the argument still has its binding-time value.
+// Only scalar expressions without captures or effects can use this shortcut.
+fn closed_scalar(expr: &Expr, param: &str) -> bool {
+    match expr {
+        Expr::Var(n, _) => n == param,
+        Expr::IntLit(n, _) => u64::try_from(*n).is_ok(),
+        Expr::BoolLit(..) => true,
+        Expr::Binary { lhs, rhs, .. } => closed_scalar(lhs, param) && closed_scalar(rhs, param),
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            closed_scalar(cond, param)
+                && [then_blk, else_blk].iter().all(|b| {
+                    b.stmts.is_empty() && b.tail.as_deref().is_some_and(|e| closed_scalar(e, param))
+                })
+        }
+        _ => false,
+    }
+}
+
 impl<'a> SmtBuilder<'a> {
+    fn immediate_word<'b>(
+        &self,
+        stmt: &'b Stmt,
+        tail: Option<&Expr>,
+        state: &SymState,
+    ) -> Option<(&'b str, &'b Expr, SymVal)> {
+        let Stmt::Let {
+            name,
+            mutable: false,
+            ty: None,
+            value: Expr::Closure { params, body, .. },
+            ..
+        } = stmt
+        else {
+            return None;
+        };
+        let Expr::Call { callee, args, .. } = tail? else {
+            return None;
+        };
+        let ([param], [arg]) = (params.as_slice(), args.as_slice()) else {
+            return None;
+        };
+        let Expr::Var(actual, _) = &arg.expr else {
+            return None;
+        };
+        if name != callee
+            || self.fns.contains_key(name)
+            || name == actual
+            || arg.mode != ParamMode::Read
+            || !closed_scalar(body, param)
+        {
+            return None;
+        }
+        let value @ SymVal::Int(_, TypeExpr::U64) = state.vars.get(actual)? else {
+            return None;
+        };
+        Some((param, body, value.clone()))
+    }
+
     pub(super) fn eval_binding(
         &mut self,
         expr: &Expr,
@@ -127,6 +189,17 @@ impl<'a> SmtBuilder<'a> {
             return Some(());
         };
 
+        if rest.is_empty() {
+            if let Some((param, body, value)) = self.immediate_word(first, tail, &cur) {
+                let depth = cur.shadowed.len();
+                cur.bind(param, value, None);
+                let result = self.eval_expr(body, &mut cur, initial)?;
+                cur.leave_scope(depth);
+                cur.return_val = Some(result);
+                out_paths.push(cur);
+                return Some(());
+            }
+        }
         match first {
             Stmt::Let {
                 name, ty, value, ..

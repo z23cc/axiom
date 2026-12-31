@@ -20,17 +20,19 @@ pub fn check(backend: &str, run: impl Fn(&str) -> String) {
         for g in inner.iter().chain([f]) {
             writeln!(source, "{}", g.source).unwrap();
         }
-        source.push_str("fn main() -> u64 {\n    for x in 0..16 {\n");
+        source.push_str("fn main() -> u64 {\n    let mut total: u64 = 0;\n    for x in 0..16 {\n");
         // Each nibble is an expected result. Report the first mismatching input
         // without folding unrelated results into a lossy checksum.
+        let mut expected = 0u64;
         let mut compare = |call: String, values: [u8; 16], slot: usize| {
+            expected += values.iter().map(|v| 16 + u64::from(*v)).sum::<u64>();
             let word = values
                 .into_iter()
                 .rev()
                 .fold(0u64, |a, b| (a << 4) | u64::from(b));
             writeln!(
                 source,
-                "        if {call} != (({word} >> (4 * x)) & 15) {{ return {} + x; }}",
+                "        let result{slot} = {call};\n        if result{slot} != (({word} >> (4 * x)) & 15) {{ return {} + x; }}\n        total += 16 + result{slot};",
                 slot * 16 + 1
             )
             .unwrap();
@@ -46,11 +48,11 @@ pub fn check(backend: &str, run: impl Fn(&str) -> String) {
                 i,
             );
         }
-        source.push_str("    }\n    0\n}\n");
+        source.push_str("    }\n    total\n}\n");
         eprintln!("{backend} outer{j} 32 pairs x 16 inputs");
         assert_eq!(
             run(&source),
-            "0",
+            expected.to_string(),
             "{backend} outer{j}, mismatch code = slot * 16 + x + 1\n{source}"
         );
     }

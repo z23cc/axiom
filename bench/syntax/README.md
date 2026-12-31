@@ -71,7 +71,7 @@ The extended corpus has 229 inputs. The closed arithmetic subset of
 at x = 5. It covers integer literals and checked addition, subtraction,
 multiplication, division and remainder, with all intermediates in
 0 through i64::MAX. Unsupported expressions retain the fallback.
-Five of 64 contract cases remain inconclusive. Except for an explicitly
+Three of 64 contract cases remain inconclusive. Except for an explicitly
 pinned unique witness, the runner checks the kind of failure, not the
 individual values in a solver model.
 
@@ -86,6 +86,15 @@ Look for 32 outer functions per backend and check for SKIP lines on hosts
 missing Node, clang or a supported JIT. Each module checks one outer function
 and all 32 inner functions composed with it at every input from 0 to 15.
 Expected values come from independently specified tables in compositions.json.
-A nonzero return encodes 1 + 16 * slot + input. Slots 0–31 identify composed
+Each successful comparison adds 16 plus its result to a host-checked sum, so an empty run cannot pass. A mismatch encodes 1 + 16 * slot + input. Slots 0–31 identify composed
 calls, 32–63 standalone inner calls and 64 the standalone outer call.
 This measures 1,024 scalar call pairs in 32 modules, not arbitrary syntax trees.
+
+## Immediate scalar closures
+
+`cargo test --locked --test closure_contracts` checks 32 pairs from
+closures.json. Each pair uses x in 0..=100. The test requires a proof,
+a refutation of the alternate claim and another refutation with x fixed
+to the provided witness. The SMT path handles a final immutable local
+closure applied immediately to one u64 variable. Captures, nested calls
+and statements in its branches stay outside this rule.
