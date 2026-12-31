@@ -1,0 +1,22 @@
+pure module insertion
+
+fn argsort(v: Vec<u64>) -> Vec<u64> {
+    let mut ids: Vec<u64> = Vec.new();
+    let mut next: u64 = 0;
+    while next < v.len() {
+        ids.push(next);
+        next += 1;
+    }
+    let mut i: u64 = 0;
+    while i < ids.len() {
+        let mut j = i;
+        while j > 0 && v.get(ids.get(j - 1)) > v.get(ids.get(j)) {
+            let t = ids.get(j - 1);
+            ids.set(j - 1, ids.get(j));
+            ids.set(j, t);
+            j -= 1;
+        }
+        i += 1;
+    }
+    ids
+}
