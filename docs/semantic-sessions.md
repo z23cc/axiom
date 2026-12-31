@@ -301,7 +301,8 @@ assumptions outside the program or track external data.
 
 ## Inspect a private draft's impact
 
-Send `{"op":"impact","session":"a"}` after staging edits. For example,
+Send `{"op":"impact","session":"a"}` after staging edits, or call
+`axiom_session_impact` on the native MCP server. For example,
 changing a contracted fee function while preserving its contract can return
 the following result when `total` calls `fee`.
 
@@ -336,7 +337,7 @@ predict runtime calls, external consumers, test coverage or cache misses.
 `proofs` covers writes and callers. `before` and `after` are Tier 1 statuses
 for the base and draft respectively (`PROVEN`, `UNCHECKED`, `FALLBACK_SIM`
 or `PROOF_FAILED`). A missing result is `null`, including the base of a new
-function. `UNCHECKED` supplies no proof. `inputs_changed` compares verifier
+function or the draft result of a removed function. `UNCHECKED` supplies no proof. `inputs_changed` compares verifier
 cache keys, including whether a key is present. A changed key can still
 produce the same status. The query checks both versions using private cache
 copies and may invoke the solver for uncached results.

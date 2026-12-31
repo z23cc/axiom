@@ -97,6 +97,18 @@ compiler can link a program that uses `Vec` and `Map` with an empty `PATH`.
 | Native integrations | [HTTPS GET with libcurl](packages/https/README.md) and [parameterized PostgreSQL queries with libpq](packages/postgres/README.md) use generated C bindings and the native LLVM linker. |
 | Bench & Sim | [Compare two builds](bench/performance/README.md) or run `axiom cluster-sim examples/distributed_buggy.ax` and [replay a failure](docs/verification-and-execution.md#replaying-a-failure). |
 
+For a contract that accepts a wrong implementation, try
+[adding expectations from independent examples](bench/ai/README.md#suggest-a-stronger-scalar-contract-from-independent-examples).
+For code with multiple loops, [infer bounds together](docs/verification-and-execution.md#infer-bounds-across-sequential-loops).
+The [transaction and ticket examples](examples/typestate/README.md) show
+how types restrict which operations can consume a value.
+
+Before publishing an edit, [inspect affected callers and their proof results](docs/semantic-sessions.md#inspect-a-private-drafts-impact).
+Use [the incremental benchmark](bench/performance/README.md#incremental-semantic-verification)
+to compare draft decisions with full checks. For compiler changes, run
+`cargo test --test generated_backend_matrix -- --nocapture` to compare
+generated programs with an independent evaluator and see backend skips.
+
 Run `axiom --help` for the full command list. The [examples index](examples/README.md)
 also points to the versioned showcases.
 

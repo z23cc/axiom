@@ -61,6 +61,7 @@ impl Mcp {
             "checkpoint",
             "commit",
             "head",
+            "impact",
             "observe",
             "observe_transitive",
             "open",
@@ -127,6 +128,9 @@ fn session_tools_publish_the_guarded_multi_file_preview() {
         }),
     );
     assert!(patch["cache_hits"].is_u64());
+    let impact = mcp.ok("impact", session.clone());
+    assert_eq!(impact["writes"], json!(["prices::amount"]));
+    assert_eq!(impact["direct_callers"], json!(["total"]));
     let mut preview = mcp.ok("preview", session);
     assert_eq!(preview["head_revision"], 0);
     assert_eq!(preview["revision"], 1);

@@ -107,6 +107,12 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
         &["session"],
     );
     add(
+        "impact",
+        "Inspect conservative draft callers and proof changes against the private base.",
+        draft.clone(),
+        &["session"],
+    );
+    add(
         "preview",
         "Check the candidate and return its digest and head_revision without publishing.",
         draft.clone(),

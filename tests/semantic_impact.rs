@@ -158,3 +158,30 @@ fn new_functions_have_no_base_proof_and_tests_do_not_claim_function_writes() {
     assert_eq!(tests.impact().unwrap(), ws.begin().impact().unwrap());
     assert_eq!(ws.commit(tests).unwrap().revision(), 1);
 }
+
+#[test]
+fn declaration_edits_only_report_function_proofs() {
+    let mut client = Sessions::default();
+    ok(
+        &mut client,
+        json!({"op":"open","source":"module app\nfn keep() -> u64 { 1 }\nfn two() -> u64 { 2 }\n"}),
+    );
+    ok(&mut client, json!({"op":"begin","session":"a"}));
+    let query = json!({"op":"impact","session":"a"});
+    let empty = ok(&mut client, query.clone());
+    ok(
+        &mut client,
+        json!({"op":"patch","session":"a","kind":"add_test","test_name":"one","code":"test \"one\" { assert(keep() == 1); }"}),
+    );
+    assert_eq!(ok(&mut client, query.clone()), empty);
+    ok(
+        &mut client,
+        json!({"op":"patch","session":"a","kind":"remove_fn","fn_name":"two"}),
+    );
+    let mixed = ok(&mut client, query);
+    assert_eq!(mixed["writes"], json!(["two"]));
+    assert_eq!(
+        mixed["proofs"],
+        json!({"two":{"before":"UNCHECKED","after":null,"inputs_changed":true}})
+    );
+}

@@ -14,30 +14,31 @@ impl Transaction {
     /// Conservative reverse references from the draft's write set, relative to
     /// its base. This does not observe functions or replay against a newer head.
     pub fn impact(&self) -> Result<Value, String> {
+        let base = &self.base.snapshot;
+        let writes: Vec<_> = self
+            .writes
+            .iter()
+            .map(String::as_str)
+            .filter(|name| base.resolve(name).is_some() || self.require_function(name).is_ok())
+            .collect();
         let mut reply = json!({
             "base_revision": self.base_revision(),
-            "writes": self.writes,
+            "writes": writes,
             "conservative": true,
             "direct_callers": [],
             "transitive_callers": [],
             "proofs": {},
         });
-        if self.writes.is_empty() {
+        if writes.is_empty() {
             return Ok(reply);
         }
         let draft = self.draft.as_ref().ok_or("missing draft")?;
-        let base = &self.base.snapshot;
         let loaded = Program::load_virtual(base.entry(), &draft.files)?;
         let (direct, callers) = self.callers(&loaded);
         let original = Program::load_virtual(base.entry(), base.files())?;
         let before = self.proofs(&original, &self.base.cache);
         let after = self.proofs(&loaded, &draft.cache);
-        for name in self
-            .writes
-            .iter()
-            .map(String::as_str)
-            .chain(callers.iter().copied())
-        {
+        for name in writes.into_iter().chain(callers.iter().copied()) {
             let old = before.get(name);
             let new = after.get(name);
             reply["proofs"][name] = json!({
@@ -97,7 +98,12 @@ impl Transaction {
             .verifications
             .into_iter()
             .filter_map(|v| {
-                let name = self.workspace_name(loaded, &v.fn_name)?;
+                // A removed function can only be resolved in the base snapshot.
+                let name = self.workspace_name(loaded, &v.fn_name).or_else(|| {
+                    let base = &self.base.snapshot;
+                    let qualified = loaded.qualified_name(&v.fn_name)?;
+                    base.resolve(base.canonical(&qualified)).map(|(key, _)| key)
+                })?;
                 let input = check.full_hashes.remove(&v.fn_name)?;
                 Some((
                     name,

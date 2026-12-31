@@ -31,7 +31,8 @@ omitting `op`. For example, send these JSON-RPC lines in order.
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"axiom_session_open","arguments":{"source":"module demo\nfn f() -> u64 { 1 }"}}}
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"axiom_session_begin","arguments":{"session":"a"}}}
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"axiom_session_patch","arguments":{"session":"a","kind":"replace_body","fn_name":"f","code":"{ 2 }"}}}
-{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"axiom_session_preview","arguments":{"session":"a"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"axiom_session_impact","arguments":{"session":"a"}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"axiom_session_preview","arguments":{"session":"a"}}}
 ```
 
 Parse `result.content[0].text` as the session JSON reply. Pass the preview's
