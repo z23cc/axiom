@@ -10,25 +10,50 @@ fn arm_has_statements(arm: &Block) -> bool {
 }
 
 // With no intervening statement the argument still has its binding-time value.
-// Only scalar expressions without captures or effects can use this shortcut.
-fn closed_scalar(expr: &Expr, param: &str) -> bool {
+// Captured words cannot change between definition and this immediate call.
+fn scalar_body(expr: &Expr, param: &str, state: &SymState) -> bool {
     match expr {
-        Expr::Var(n, _) => n == param,
+        Expr::Var(n, _) => {
+            n == param || matches!(state.vars.get(n), Some(SymVal::Int(_, TypeExpr::U64)))
+        }
         Expr::IntLit(n, _) => u64::try_from(*n).is_ok(),
         Expr::BoolLit(..) => true,
-        Expr::Binary { lhs, rhs, .. } => closed_scalar(lhs, param) && closed_scalar(rhs, param),
+        Expr::Binary { lhs, rhs, .. } => {
+            scalar_body(lhs, param, state) && scalar_body(rhs, param, state)
+        }
         Expr::IfExpr {
             cond,
             then_blk,
             else_blk,
             ..
         } => {
-            closed_scalar(cond, param)
+            scalar_body(cond, param, state)
                 && [then_blk, else_blk].iter().all(|b| {
-                    b.stmts.is_empty() && b.tail.as_deref().is_some_and(|e| closed_scalar(e, param))
+                    b.stmts.is_empty()
+                        && b.tail
+                            .as_deref()
+                            .is_some_and(|e| scalar_body(e, param, state))
                 })
         }
         _ => false,
+    }
+}
+
+// A taken guard exits this iteration without executing any other statement.
+fn exit_guard(stmt: &Stmt) -> Option<(&Expr, bool)> {
+    let Stmt::If {
+        cond,
+        then_blk,
+        else_blk: None,
+        ..
+    } = stmt
+    else {
+        return None;
+    };
+    match (then_blk.stmts.as_slice(), &then_blk.tail) {
+        ([Stmt::Break(_)], None) => Some((cond, true)),
+        ([Stmt::Continue(_)], None) => Some((cond, false)),
+        _ => None,
     }
 }
 
@@ -42,26 +67,15 @@ enum RangeStep<'a> {
 // Once another statement runs, the same spelling might name a new binding.
 fn range_step<'a>(mut stmts: &'a [Stmt], var: &str, k: i128) -> RangeStep<'a> {
     while let Some((first, rest)) = stmts.split_first() {
-        let Stmt::If {
-            cond: Expr::Binary { lhs, op, rhs, .. },
-            then_blk,
-            else_blk: None,
-            ..
-        } = first
-        else {
+        let Some((Expr::Binary { lhs, op, rhs, .. }, stop)) = exit_guard(first) else {
             break;
         };
         let (Expr::Var(name, _), Expr::IntLit(n, _)) = (&**lhs, &**rhs) else {
             break;
         };
-        if name != var || then_blk.tail.is_some() || u64::try_from(*n).is_err() {
+        if name != var || u64::try_from(*n).is_err() {
             break;
         }
-        let action = match then_blk.stmts.as_slice() {
-            [Stmt::Break(_)] => RangeStep::Break,
-            [Stmt::Continue(_)] => RangeStep::Continue,
-            _ => break,
-        };
         let taken = match op {
             BinOp::Eq => k == *n,
             BinOp::Ne => k != *n,
@@ -72,7 +86,11 @@ fn range_step<'a>(mut stmts: &'a [Stmt], var: &str, k: i128) -> RangeStep<'a> {
             _ => break,
         };
         if taken {
-            return action;
+            return if stop {
+                RangeStep::Break
+            } else {
+                RangeStep::Continue
+            };
         }
         stmts = rest;
     }
@@ -109,7 +127,7 @@ impl<'a> SmtBuilder<'a> {
             || self.fns.contains_key(name)
             || name == actual
             || arg.mode != ParamMode::Read
-            || !closed_scalar(body, param)
+            || !scalar_body(body, param, state)
         {
             return None;
         }
@@ -454,6 +472,7 @@ impl<'a> SmtBuilder<'a> {
                     if (0..=16).contains(&iters) {
                         let iv_ty = sv.ty();
                         let mut active = vec![cur];
+                        let mut exits = Vec::new();
                         for k in lo..hi {
                             let remaining = if iv_ty == TypeExpr::U64 {
                                 match range_step(&body.stmts, var, k) {
@@ -473,9 +492,32 @@ impl<'a> SmtBuilder<'a> {
                             for mut st in active {
                                 let depth = st.shadowed.len();
                                 st.bind(var, SymVal::Int(kval_smt.clone(), iv_ty.clone()), None);
+                                let mut pending = remaining;
+                                while let Some((first, more)) = pending.split_first() {
+                                    let Some((cond, stop)) = exit_guard(first) else {
+                                        break;
+                                    };
+                                    let test = self.eval_scalar(cond, &mut st, initial)?;
+                                    let (mut taken, fallthrough) = st.split(&test);
+                                    taken.leave_scope(depth);
+                                    if stop {
+                                        exits.push(taken);
+                                    } else {
+                                        next_active.push(taken);
+                                    }
+                                    if exits.len() + next_active.len() >= 32 {
+                                        self.unsupported_reason = Some(
+                                            "for-range guard exceeded path limit (>32 paths)"
+                                                .into(),
+                                        );
+                                        return None;
+                                    }
+                                    st = fallthrough;
+                                    pending = more;
+                                }
                                 let mut paths = Vec::new();
                                 self.exec_stmts(
-                                    remaining,
+                                    pending,
                                     body.tail.as_deref(),
                                     st,
                                     initial,
@@ -489,7 +531,7 @@ impl<'a> SmtBuilder<'a> {
                                         next_active.push(after);
                                     }
                                 }
-                                if next_active.len() > 32 {
+                                if exits.len() + next_active.len() > 32 {
                                     self.unsupported_reason = Some(
                                         "for-range unrolling exceeded path limit (>32 paths); deferred to Tier 2 Simulation"
                                             .into(),
@@ -499,7 +541,7 @@ impl<'a> SmtBuilder<'a> {
                             }
                             active = next_active;
                         }
-                        for st in active {
+                        for st in active.into_iter().chain(exits) {
                             self.exec_stmts(rest, tail, st, initial, out_paths)?;
                         }
                         return Some(());

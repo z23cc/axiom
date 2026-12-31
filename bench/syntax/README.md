@@ -95,14 +95,18 @@ This measures 1,024 scalar call pairs in 32 modules, not arbitrary syntax trees.
 closures.json. Each pair uses x in 0..=100. The test requires a proof,
 a refutation of the alternate claim and another refutation with x fixed
 to the provided witness. The SMT path handles a final immutable local
-closure applied immediately to one u64 variable. Captures, nested calls
-and statements in its branches stay outside this rule.
+closure applied immediately to one u64 variable. The body can read captured u64
+values. Nested calls and statements in its branches stay outside this rule.
+Immediate application prevents mutation between capture and use.
 
-## Constant range guards
+## Range guards
 
 Within the existing 16-iteration unrolling limit, a u64 range may begin
 each iteration with a sequence of comparisons of the loop variable with
-integer literals. Each guard must contain only a break or a continue and
+integer literals. For symbolic conditions the verifier splits the paths,
+saving breaks for the code after the loop and advancing continues to
+the next iteration. The 32-path budget counts infeasible branches too.
+Each guard must contain only a break or a continue and
 have no else branch. Processing stops at the first other statement, so a
 shadowed index or an earlier side effect cannot be bypassed.
 
