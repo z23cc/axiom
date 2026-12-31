@@ -159,7 +159,10 @@ impl SmtBuilder<'_> {
     pub(super) fn conform_container(&mut self, v: SymVal, ty_name: &str) -> SymVal {
         let is_shared = v.is_shared();
         let converted = match v {
-            SymVal::Vec {
+            SymVal::LengthOnly {
+                ty_name: ref ty, ..
+            }
+            | SymVal::Vec {
                 ty_name: ref ty, ..
             }
             | SymVal::Map {

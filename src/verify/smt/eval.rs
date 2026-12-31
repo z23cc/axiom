@@ -475,7 +475,9 @@ impl<'a> SmtBuilder<'a> {
         Some(())
     }
 
-    /// The length of a text or a container. No memory holds more than `i64::MAX` bytes.
+    /// Each stored byte, element or row occupies at least one byte. Even x86-64
+    /// with five-level paging has only 56 user address bits, including reserved
+    /// pages. This bounds existing storage, never a requested count or a range.
     fn any_len(
         &mut self,
         prefix: &str,
@@ -484,7 +486,7 @@ impl<'a> SmtBuilder<'a> {
         inspect: &mut Vec<(String, String)>,
     ) -> String {
         let len = self.symbols.fresh(&format!("{prefix}.len"), "Int");
-        assumptions.extend([i64_domain(&len), format!("(>= {len} 0)")]);
+        assumptions.push(format!("(and (>= {len} 0) (< {len} {}))", 1u64 << 56));
         inspect.push((format!("{human_prefix}.len"), len.clone()));
         len
     }
@@ -552,6 +554,13 @@ impl<'a> SmtBuilder<'a> {
                         vec => vec,
                     };
                     return container.expect("a vector or a map");
+                }
+                if sname == "StrBuf" || crate::verify::check::parse_map_kv_tys(sname).is_some() {
+                    return SymVal::LengthOnly {
+                        ty_name: sname.clone(),
+                        len: self.any_len(prefix, human_prefix, assumptions, inspect),
+                        shared: false,
+                    };
                 }
                 let fields = self.structs.get(sname).map_or(&[][..], |s| &s.fields);
                 let fields =
@@ -2519,10 +2528,12 @@ fn same_text(a: &SymVal, b: &SymVal, state: &mut SymState) -> Option<String> {
     Some(same)
 }
 
-/// The result of a method of `str`, if a proof follows it.
+/// Text operations and length reads for containers with untracked contents.
 fn text_method(method: &str, args: &[&SymVal], state: &mut SymState) -> Option<SymVal> {
     match (method, args) {
-        ("len", [SymVal::Text { len, .. }]) => Some(SymVal::Int(len.clone(), TypeExpr::U64)),
+        ("len", [SymVal::Text { len, .. } | SymVal::LengthOnly { len, .. }]) => {
+            Some(SymVal::Int(len.clone(), TypeExpr::U64))
+        }
         ("eq", [a, b]) => same_text(a, b, state).map(SymVal::Bool),
         _ => None,
     }

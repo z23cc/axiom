@@ -20,6 +20,13 @@ pub(super) enum SymVal {
     Variant(String, String, BTreeMap<String, SymVal>),
     /// One concrete Variant per constructor, with disjoint, exhaustive guards.
     Variants(String, Vec<(String, SymVal)>),
+    /// A mutable buffer or map whose contents are not modeled. Its length still
+    /// changes through aliases, just like those of vectors and tracked maps.
+    LengthOnly {
+        ty_name: String,
+        len: String,
+        shared: bool,
+    },
     /// A `Vec` of any type. `arr` holds the elements if they are integers and is empty if not.
     /// A container is `shared` if the program can have a second name for it. A change through one
     /// name is a change of all, so `SmtBuilder::changed` then forgets the others.
@@ -59,7 +66,9 @@ impl SymVal {
             SymVal::Unit => TypeExpr::Unit,
             SymVal::Struct(n, _) | SymVal::Variants(n, _) => TypeExpr::Named(n.clone()),
             SymVal::Variant(ts, v, _) => TypeExpr::Typestate(ts.clone(), v.clone()),
-            SymVal::Vec { ty_name, .. } => TypeExpr::Named(ty_name.clone()),
+            SymVal::LengthOnly { ty_name, .. } | SymVal::Vec { ty_name, .. } => {
+                TypeExpr::Named(ty_name.clone())
+            }
             SymVal::Map { ty_name, .. } => TypeExpr::Named(ty_name.clone()),
         }
     }
@@ -107,15 +116,15 @@ impl SymVal {
         }
     }
 
-    /// Whether this is a vector or a map, or a struct or an enum that owns one.
+    /// Whether this is a container, or a struct or an enum that owns one.
     pub(super) fn holds_container(&self) -> bool {
         self.any_container(&|_| true)
     }
 
-    /// Calls `visit` with each vector and map in this value.
+    /// Calls `visit` with each container in this value.
     pub(super) fn containers_mut(&mut self, visit: &mut dyn FnMut(&mut SymVal)) {
         match self {
-            SymVal::Vec { .. } | SymVal::Map { .. } => visit(self),
+            SymVal::LengthOnly { .. } | SymVal::Vec { .. } | SymVal::Map { .. } => visit(self),
             SymVal::Struct(_, fields) | SymVal::Variant(_, _, fields) => {
                 fields.values_mut().for_each(|v| v.containers_mut(visit));
             }
@@ -129,7 +138,10 @@ impl SymVal {
     /// Notes that each container in this value can have a second name.
     pub(super) fn share(&mut self) {
         self.containers_mut(&mut |v| {
-            if let SymVal::Vec { shared, .. } | SymVal::Map { shared, .. } = v {
+            if let SymVal::LengthOnly { shared, .. }
+            | SymVal::Vec { shared, .. }
+            | SymVal::Map { shared, .. } = v
+            {
                 *shared = true;
             }
         });
@@ -139,7 +151,9 @@ impl SymVal {
         self.any_container(&|v| {
             matches!(
                 v,
-                SymVal::Vec { shared: true, .. } | SymVal::Map { shared: true, .. }
+                SymVal::LengthOnly { shared: true, .. }
+                    | SymVal::Vec { shared: true, .. }
+                    | SymVal::Map { shared: true, .. }
             )
         })
     }
@@ -160,7 +174,7 @@ impl SymVal {
 
     fn any_container(&self, is_found: &dyn Fn(&SymVal) -> bool) -> bool {
         match self {
-            SymVal::Vec { .. } | SymVal::Map { .. } => is_found(self),
+            SymVal::LengthOnly { .. } | SymVal::Vec { .. } | SymVal::Map { .. } => is_found(self),
             SymVal::Struct(_, fields) | SymVal::Variant(_, _, fields) => {
                 fields.values().any(|v| v.any_container(is_found))
             }
