@@ -182,3 +182,26 @@ ensures |r| { r <= amount }
         assert_eq!(row["warning"].is_null(), outcome != "survived");
     }
 }
+
+#[test]
+fn determinacy_can_distinguish_two_allowed_results_without_a_surviving_mutant() {
+    let src = "module choices
+fn f(x: u64) -> u64 ensures |r| { r == x || r == 999 } { x }
+fn fixed(x: u64) -> u64 ensures |r| { r >= x, r <= x } { x }
+fn any(__left_result: bool) -> bool ensures |r| { r || !r } { __left_result }
+fn unsupported(x: u64) -> u64 ensures |r| { if x > 4 { r == x } else { r == 4 } } { if x > 4 { x } else { 4 } }";
+    let report = check(src, &["check", "--strength", "--json"], 0);
+    let rows = &report["contract_strength"];
+    let f = &rows[0];
+    assert!(f["warning"].is_null(), "{f}");
+    let d = &f["determinacy"];
+    assert_eq!(d["status"], "multiple", "{d}");
+    let x = &d["inputs"]["x"];
+    assert_ne!(d["results"][0], d["results"][1]);
+    for v in d["results"].as_array().unwrap() {
+        assert!(v == x || v == "999");
+    }
+    assert_eq!(rows[1]["determinacy"]["status"], "unique");
+    assert_eq!(rows[2]["determinacy"]["status"], "multiple", "{}", rows[2]);
+    assert_eq!(rows[3]["determinacy"]["status"], "inconclusive");
+}

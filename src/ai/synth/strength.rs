@@ -30,10 +30,22 @@ pub struct Mutant {
 }
 
 #[derive(Clone, Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Determinacy {
+    Unique,
+    Multiple {
+        inputs: BTreeMap<String, String>,
+        results: [String; 2],
+    },
+    Inconclusive,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct Assessment {
     pub function: String,
     /// None means unsupported or inconclusive.
     pub vacuous: Option<bool>,
+    pub determinacy: Determinacy,
     pub mutants: Vec<Mutant>,
     pub truncated: bool,
     pub warning: Option<&'static str>,
@@ -113,6 +125,82 @@ pub(crate) fn vacuous(f: &FnDef, clauses: &[Expr]) -> Option<bool> {
         VerifyStatus::ProofFailed if v.counterexample.is_some() => Some(false),
         _ => None,
     }
+}
+
+// Ask if two arbitrary results can both satisfy the postconditions for one input.
+// The implementation is deliberately absent from this query.
+fn determinacy(f: &FnDef) -> Option<Determinacy> {
+    fn rename(expr: &mut Expr, bind: &str, replacement: &str) {
+        match expr {
+            Expr::Var(n, _) if n == bind => replacement.clone_into(n),
+            Expr::Binary { lhs, rhs, .. } => {
+                rename(lhs, bind, replacement);
+                rename(rhs, bind, replacement);
+            }
+            Expr::Unary { expr, .. } | Expr::Old(expr, _) => rename(expr, bind, replacement),
+            _ => {}
+        }
+    }
+    let bind = f.ensures_bind.as_deref()?;
+    let mut probe = f.clone();
+    let mut names = ["__left_result".to_owned(), "__right_result".to_owned()];
+    for name in &mut names {
+        while f.params.iter().any(|p| p.name == *name) || name == bind {
+            name.push('_');
+        }
+        probe.params.push(Param {
+            name: name.clone(),
+            ty: f.ret_ty.clone(),
+            mode: ParamMode::Read,
+            span: f.span,
+        });
+    }
+    let var = |n: usize| Expr::Var(names[n].clone(), f.span);
+    let binary = |op, a, b| Expr::Binary {
+        op,
+        lhs: Box::new(a),
+        rhs: Box::new(b),
+        span: f.span,
+    };
+    let both = names
+        .iter()
+        .flat_map(|name| {
+            f.ensures.iter().cloned().map(move |mut e| {
+                rename(&mut e, bind, name);
+                e
+            })
+        })
+        .reduce(|a, b| binary(BinOp::And, a, b))?;
+    probe.body.stmts.clear();
+    probe.body.tail = Some(Box::new(var(0)));
+    probe.ensures_bind = None;
+    probe.ensures = vec![binary(
+        BinOp::Or,
+        binary(BinOp::Eq, var(0), var(1)),
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr: Box::new(both),
+            span: f.span,
+        },
+    )];
+    let result = prove(probe);
+    if result.status == VerifyStatus::Proven && result.obligations_checked > 0 {
+        return Some(Determinacy::Unique);
+    }
+    let c = result.counterexample?;
+    if c.fault != "postcondition_violated" {
+        return None;
+    }
+    let results = [
+        c.values.get(&names[0])?.clone(),
+        c.values.get(&names[1])?.clone(),
+    ];
+    let inputs = f
+        .params
+        .iter()
+        .map(|p| Some((p.name.clone(), c.values.get(&p.name)?.clone())))
+        .collect::<Option<_>>()?;
+    Some(Determinacy::Multiple { inputs, results })
 }
 
 fn replacement(op: BinOp) -> Option<BinOp> {
@@ -264,6 +352,7 @@ fn assess_one(f: &FnDef, budget: &mut usize) -> Assessment {
     let mut report = Assessment {
         function: f.name.clone(),
         vacuous: None,
+        determinacy: Determinacy::Inconclusive,
         mutants: vec![],
         truncated: false,
         warning: None,
@@ -328,15 +417,27 @@ pub fn assess(m: &Module, proofs: &[FnVerification]) -> Vec<Assessment> {
         .map(|v| v.fn_name.as_str())
         .collect();
     let mut budget = PER_MODULE;
-    m.items
-        .iter()
-        .filter_map(|item| match item {
-            Item::Fn(f) if !f.ensures.is_empty() && proven.contains(f.name.as_str()) => {
-                Some(assess_one(f, &mut budget))
-            }
-            _ => None,
-        })
-        .collect()
+    let functions = m.items.iter().filter_map(|item| match item {
+        Item::Fn(f) if !f.ensures.is_empty() && proven.contains(f.name.as_str()) => Some(f),
+        _ => None,
+    });
+    // Give the original mutation checks first use of the shared module budget.
+    let mut rows: Vec<_> = functions
+        .clone()
+        .map(|f| assess_one(f, &mut budget))
+        .collect();
+    for (f, row) in functions.zip(&mut rows) {
+        if !eligible(f) {
+            continue;
+        }
+        if budget == 0 {
+            row.truncated = true;
+            continue;
+        }
+        budget -= 1;
+        row.determinacy = determinacy(f).unwrap_or(Determinacy::Inconclusive);
+    }
+    rows
 }
 
 /// Preserve the existing JSON schema and the cost of ordinary checks unless
@@ -376,6 +477,14 @@ pub(crate) fn human(rows: &[Assessment]) -> String {
                 ""
             }
         )
+        .unwrap();
+        match &row.determinacy {
+            Determinacy::Unique => writeln!(out, "    unique result per input"),
+            Determinacy::Multiple { inputs, results } => {
+                writeln!(out, "    allowed results {results:?} for {inputs:?}")
+            }
+            Determinacy::Inconclusive => writeln!(out, "    result uniqueness inconclusive"),
+        }
         .unwrap();
         for m in &row.mutants {
             writeln!(

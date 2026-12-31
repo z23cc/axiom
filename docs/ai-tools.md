@@ -50,3 +50,32 @@ with access to host resources. A completed but unsuccessful test run sets
 `isError` and returns `ok: true` with `success: false`. See
 [candidate tests](semantic-sessions.md#test-the-candidate-on-the-server)
 for the commit guards and isolation limits.
+
+## Can two results satisfy the same contract?
+
+Use `axiom check FILE.ax --strength --json` or set `check_strength: true`
+in the MCP check. Inspect `contract_strength[].determinacy`. For example,
+
+```axiom
+module choices
+fn f(x: u64) -> u64 ensures |r| { r == x || r == 999 } { x }
+```
+
+The implementation passes, and the bounded mutations can all be rejected
+or equivalent. The separate query still finds a permitted input such as
+`998` with two acceptable results, `998` and `999`.
+
+- `multiple` includes `inputs` and two distinct `results` as strings.
+  A specification may intentionally allow a choice, so this does not
+  trigger a warning or change the audit decision.
+- `unique` proves at most one permitted result per legal input under the
+  verifier's scalar semantics. It cannot establish that the intended
+  requirements were chosen or that execution terminates.
+- `inconclusive` includes unsupported contracts, missing witnesses, solver
+  limits and exhausted budgets. A result-dependent arithmetic fault can
+  also prevent classification.
+
+For eligible proven read-only scalar functions the query keeps the input
+constraints, replaces the implementation with two arbitrary result values
+and checks that distinct values cannot both satisfy all postconditions.
+It runs after mutation checks using the remaining 64-probe module budget.
