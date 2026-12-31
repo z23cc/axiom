@@ -244,18 +244,24 @@ fn interpret(source: &str) -> Result<u64, String> {
 
 #[test]
 fn a_request_gives_a_whole_reply_or_one_line_that_says_why() {
-    let chunked = "Transfer-Encoding: chunked\r\n\r\n5\r\nhel";
-    // What the server sends after the status line, in two parts, then the body and the reason.
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel";
+    let go_on = "HTTP/1.1 100 Continue\r\n\r\n";
+    // What the server sends, in two parts, then the body and the reason.
     let replies = [
         (
-            ["Content-Length: 20\r\n\r\n", "hello"],
+            ["HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n", "hello"],
             "",
             "the reply is not complete: got 5 of 20 bytes",
         ),
         (
-            ["", "Con"],
+            ["HTTP/1.1 200 OK\r\n", "Con"],
             "",
             "the reply is not complete: got 20 bytes and not the end of its head",
+        ),
+        (
+            ["HTTP/1.1 200 OK\nContent-Length: 20\r\n\r\n", "hello"],
+            "",
+            "the reply is not complete: its head is broken",
         ),
         (
             [chunked, "lo\r\n"],
@@ -263,9 +269,30 @@ fn a_request_gives_a_whole_reply_or_one_line_that_says_why() {
             "the reply is not complete: got 5 bytes and not the last chunk",
         ),
         (
-            ["Content-Length: 99999999999\r\n\r\n", ""],
+            [
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\n\r\n",
+                "0\r\n\r\nBODY",
+            ],
+            "",
+            "the reply has a transfer encoding that is not chunked",
+        ),
+        (
+            ["HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\n", ""],
             "",
             "the reply is too large: more than 16 MiB",
+        ),
+        (
+            [go_on, &go_on.repeat(9_999)],
+            "",
+            "the reply is too large: more than 64 KiB besides its body",
+        ),
+        (
+            [
+                chunked,
+                &format!("lo\r\n0\r\n{}", "T: 1234567\r\n".repeat(20_000)),
+            ],
+            "",
+            "the reply is too large: more than 64 KiB besides its body",
         ),
         (
             [chunked, "lo\r\n6\r\n world\r\n0\r\n\r\n"],
@@ -279,12 +306,13 @@ fn a_request_gives_a_whole_reply_or_one_line_that_says_why() {
         let gate = Gate::new();
         let port = gate.port();
         // Nobody listens on port 1.
-        let mut calls = get(1, "/refused");
-        let mut lines = vec!["got []".to_string()];
+        let mut calls = get("url", 1, "http://user:SECRET@127.0.0.1/x?q=1");
+        calls += &get("refused", 1, "/refused?token=secret");
+        let mut lines = vec!["got []".to_string(); 2];
         let mut reasons =
             "Net.http_get 127.0.0.1:1/refused: cannot connect: connection refused\n".to_string();
         for (i, (_, body, reason)) in replies.iter().enumerate() {
-            calls += &get(port, &format!("/{i}"));
+            calls += &get(&format!("r{i}"), port, &format!("/{i}?token=secret"));
             lines.push(format!("got [{body}]"));
             if !reason.is_empty() {
                 reasons += &format!("Net.http_get 127.0.0.1:{port}/{i}: {reason}\n");
@@ -297,7 +325,6 @@ fn a_request_gives_a_whole_reply_or_one_line_that_says_why() {
                     let mut socket = gate.accept();
                     socket.set_nodelay(true).unwrap();
                     read_request(&mut socket);
-                    let first = format!("HTTP/1.1 200 OK\r\n{first}");
                     socket.write_all(first.as_bytes()).unwrap();
                     std::thread::sleep(Duration::from_millis(50));
                     // The client does not wait for the rest of a reply that is too large.
@@ -307,18 +334,25 @@ fn a_request_gives_a_whole_reply_or_one_line_that_says_why() {
             support::cli(&source, args, 0)
         });
         assert!(!out.contains("Net.http"), "{args:?}: {out}");
+        let (url, err) = err.split_once('\n').unwrap_or_default();
+        assert!(
+            url.ends_with("/x: cannot connect: connection refused")
+                && !url.contains("SECRET")
+                && !url.contains("q=1"),
+            "{args:?}: {url}"
+        );
         let got = out.lines().filter(|l| l.starts_with("got "));
-        seen.push((args, got.map(str::to_string).collect::<Vec<_>>(), err));
+        let got: Vec<_> = got.map(str::to_string).collect();
+        seen.push((args, got, err.to_string()));
         expected.push((args, lines, reasons));
     }
     assert_eq!(seen, expected);
 }
 
 /// Statements that print what a request gives.
-fn get(port: u16, path: &str) -> String {
-    let name = format!("r{}", &path[1..]);
+fn get(name: &str, port: u16, path: &str) -> String {
     format!(
-        r#"let {name} = sanitize(Net.http_get("127.0.0.1", {port}, "{path}?token=secret"));
+        r#"let {name} = sanitize(Net.http_get("127.0.0.1", {port}, "{path}"));
         Console.print(f"got [{{{name}}}]");
         "#
     )
