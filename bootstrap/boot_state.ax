@@ -146,6 +146,7 @@ table SymTab {
     active: u64,
     ty: u64,
     arenas: u64,
+    moved: bool,
 }
 
 table Guards {

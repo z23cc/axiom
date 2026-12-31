@@ -86,7 +86,7 @@ fn is_builtin_name(tok: u64) -> bool
         i += 1;
     }
     let ty = type_code(tok);
-    tok_is(tok, "Console") || tok_is(tok, "Range") || (ty != 0 && !is_struct_type(ty) && !is_enum_type(ty))
+    tok_is(tok, "Console") || tok_is(tok, "Range") || (ty >= 2 && ty <= 7)
 }
 
 // A name with two meanings could mean another thing here than in Stage-0.
@@ -95,6 +95,9 @@ fn check_new_name(tok: u64)
 {
     if is_builtin_name(tok) {
         refuse_name(tok, "", " is a builtin name");
+    }
+    if is_state_type(type_code(tok)) {
+        refuse_name(tok, "", " is also the name of a typestate");
     }
     if is_enum_type(type_code(tok)) {
         refuse_name(tok, "", " is also the name of an enum");
@@ -238,6 +241,27 @@ fn check_effect_name(tok: u64, name: u64)
     refuse_name(tok, "", " needs an effect that the function does not declare in `uses`");
 }
 
+fn check_move(arg: u64, want: u64)
+    uses { State, LoadedMods, Tokens, Types, AstNodes, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[arg].tok;
+    if AstNodes[arg].kind != 124 {
+        refuse(tok, "a typestate argument requires `take`");
+    }
+    let sy1 = sym_lookup(tok);
+    if sy1 == 0 {
+        refuse_name(tok, "undefined variable ", "");
+    }
+    let sy = sy1 - 1;
+    if SymTab[sy].moved {
+        refuse_name(tok, "use of moved variable ", "");
+    }
+    check_type(tok, SymTab[sy].ty, want);
+    AstNodes[arg].e = SymTab[sy].slot;
+    AstNodes[arg].ty = want;
+    SymTab[sy].moved = true;
+}
+
 fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
@@ -252,7 +276,9 @@ fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64) ->
         if Params[p].ty == 5 && AstNodes[arg].kind != 2 && AstNodes[arg].kind != 21 {
             refuse(AstNodes[arg].tok, "a borrowed argument must be a named Vec<u64> or a vector literal in the self-hosted subset");
         }
-        if Params[p].ty == 8 {
+        if is_state_type(Params[p].ty) {
+            check_move(arg, Params[p].ty);
+        } else if Params[p].ty == 8 {
             let ty = check_expr(arg);
             if ty != 2 && ty != 3 && ty != 8 {
                 refuse(AstNodes[arg].tok, "generic functions support only u64 and bool type arguments");
@@ -769,7 +795,7 @@ fn check_pure(nid: u64)
 {
     let k = AstNodes[nid].kind;
     let ctx = State[0].pure_ctx;
-    if ctx == 1 && (k == 110 || k == 111) {
+    if ctx == 1 && (k == 110 || k == 111 || k == 123) {
         return;
     }
     if (ctx == 1 || ctx == 3) && !(k == 1 || k == 2 || k == 3 || k == 6 || k == 7 || k == 9 || k == 22 || k == 24 || k == 25) {
@@ -784,17 +810,34 @@ fn check_expr(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     enter(AstNodes[nid].tok);
-    if AstNodes[nid].kind == 43 && is_enum_type(type_code(AstNodes[nid].tok)) {
-        if AstNodes[nid].b != 0 {
-            refuse(AstNodes[nid].a, "an enum variant has no fields");
+    if AstNodes[nid].kind == 43 {
+        let tok = AstNodes[nid].tok;
+        let sy1 = sym_lookup(tok);
+        if is_enum_type(type_code(tok)) {
+            if AstNodes[nid].b != 0 {
+                refuse(AstNodes[nid].a, "an enum variant has no fields");
+            }
+            AstNodes[nid].kind = 61;
+        } else if sy1 != 0 && is_state_type(SymTab[sy1 - 1].ty) {
+            if AstNodes[nid].b != 0 {
+                refuse(AstNodes[nid].a, "a scalar typestate field has no fields");
+            }
+            AstNodes[nid].kind = 123;
         }
-        AstNodes[nid].kind = 61;
     }
     check_pure(nid);
     let ty = expr_type(nid);
     AstNodes[nid].ty = ty;
     leave();
     ty
+}
+
+fn check_state_field(ty: u64, field: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
+{
+    if !same_tok(AstNodes[state_def(ty)].a, field) {
+        refuse_name(field, "this state has no field ", "");
+    }
 }
 
 fn expr_type(nid: u64) -> u64
@@ -908,7 +951,16 @@ fn expr_type(nid: u64) -> u64
     if k == 41 {
         return check_struct_literal(nid);
     }
-    if k != 2 && k != 22 && k != 43 {
+    if k == 122 {
+        let ty = resolve_state(tok, AstNodes[nid].a);
+        check_state_field(ty, AstNodes[nid].b);
+        check_expr_type(AstNodes[nid].c, 2);
+        return ty;
+    }
+    if k == 124 {
+        refuse(tok, "`take` requires a typestate parameter");
+    }
+    if k != 2 && k != 22 && k != 43 && k != 123 {
         refuse_kind(tok, k, " has no type");
     }
     let sy1 = sym_lookup(tok);
@@ -917,6 +969,16 @@ fn expr_type(nid: u64) -> u64
     }
     let sy = sy1 - 1;
     AstNodes[nid].e = SymTab[sy].slot;
+    if SymTab[sy].moved {
+        refuse_name(tok, "use of moved variable ", "");
+    }
+    if k == 123 {
+        check_state_field(SymTab[sy].ty, AstNodes[nid].a);
+        return 2;
+    }
+    if is_state_type(SymTab[sy].ty) {
+        refuse_name(tok, "cannot copy typestate variable ", "");
+    }
     if k == 43 {
         let mut ty = SymTab[sy].ty;
         AstNodes[nid].c = ty;
@@ -1011,7 +1073,7 @@ fn declare(tok: u64, is_mut: u64, ty: u64) -> u64
     check_new_name(tok);
     let slot = State[0].slot;
     State[0].slot = slot + 1;
-    let _s = SymTab.insert(tok, is_mut, slot, 1, ty, State[0].arenas);
+    let _s = SymTab.insert(tok, is_mut, slot, 1, ty, State[0].arenas, false);
     slot
 }
 
@@ -1036,7 +1098,9 @@ fn check_let(nid: u64)
     } else {
         let fi = State[0].fn_id;
         let def = Fns[fi].generic_def;
-        if def != 0 && same_tok(annotation, AstNodes[def].b) {
+        if is_state_type(annotation) {
+            ty = annotation;
+        } else if def != 0 && same_tok(annotation, AstNodes[def].b) {
             ty = Fns[fi].type_arg;
         } else {
             ty = type_code(annotation);
@@ -1047,6 +1111,9 @@ fn check_let(nid: u64)
         check_expr_type(value, ty);
     }
     let tok = AstNodes[nid].tok;
+    if is_state_type(ty) && AstNodes[nid].a != 0 {
+        refuse(tok, "typestate bindings must be immutable in the self-hosted subset");
+    }
     if ty == 1 {
         refuse_name(tok, "", " gets no value");
     }
@@ -1279,6 +1346,32 @@ fn has_enum(fi: u64) -> bool
     false
 }
 
+// A single moved bit is sound only when execution never forks or revisits a slot.
+fn check_state_flow(fi: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Params, Fns, Io, Out, Console }
+{
+    let mut linear = is_state_type(Fns[fi].ret);
+    let mut p = Fns[fi].param_head;
+    while p != 0 {
+        linear = linear || is_state_type(Params[p].ty);
+        p = Params[p].next;
+    }
+    let mut branch: u64 = 0;
+    let mut i = Fns[fi].first_node;
+    while i < Fns[fi].last_node {
+        let k = AstNodes[i].kind;
+        let op = AstNodes[i].a;
+        linear = linear || is_state_type(AstNodes[i].ty);
+        if k == 13 || k == 14 || k == 62 || (k == 3 && (op == 70 || op == 71)) {
+            branch = AstNodes[i].tok;
+        }
+        i += 1;
+    }
+    if linear && branch != 0 {
+        refuse(branch, "typestate requires straight-line control flow without branches or loops");
+    }
+}
+
 fn check_fn(fi: u64)
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
@@ -1347,6 +1440,7 @@ fn check_fn(fi: u64)
     check_conditions(Fns[fi].req_head);
     State[0].pure_ctx = 0;
     check_body(fi);
+    check_state_flow(fi);
     if (Fns[fi].req_head != 0 || Fns[fi].ens_head != 0 || Fns[fi].proof != 0) && has_enum(fi) {
         refuse(name, "contracts for functions using enums are not in the self-hosted subset");
     }
@@ -1418,7 +1512,12 @@ fn check_all()
     while i < Types.len() {
         let ty = Types[i].ty;
         let mut def: u64 = 0;
-        if is_struct_type(ty) {
+        if is_state_type(ty) {
+            let node = state_def(ty);
+            if AstNodes[node].kind == 120 {
+                def = node;
+            }
+        } else if is_struct_type(ty) {
             def = struct_def(ty);
             check_struct_layout(def);
         } else if is_enum_type(ty) {

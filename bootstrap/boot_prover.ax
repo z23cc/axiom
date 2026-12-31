@@ -143,7 +143,9 @@ fn smt_term(nid: u64)
         } else {
             Out.str("false");
         }
-    } else if k == 2 {
+    } else if k == 122 {
+        smt_term(AstNodes[nid].c);
+    } else if k == 2 || k == 123 || k == 124 {
         Out.str("s");
         Out.u64(AstNodes[nid].e);
     } else if k == 100 {
@@ -224,7 +226,7 @@ fn smt_contract(call: u64, fi: u64, head: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
 {
     let mut arg = AstNodes[call].b;
-    let has_result = Fns[fi].ret == 2 || Fns[fi].ret == 3;
+    let has_result = Fns[fi].ret == 2 || Fns[fi].ret == 3 || is_state_type(Fns[fi].ret);
     if arg != 0 || has_result {
         Out.str("(let (");
         let mut slot: u64 = 0;
@@ -275,6 +277,9 @@ fn vc_open(nid: u64, guard: u64) -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
 {
     let k = AstNodes[nid].kind;
+    if k == 122 {
+        return vc_open(AstNodes[nid].c, guard);
+    }
     if k == 6 {
         return vc_open(AstNodes[nid].a, guard);
     }
@@ -687,6 +692,9 @@ fn is_term(nid: u64, params: u64, binder: u64) -> bool
     uses { AstNodes, ListItems }
 {
     let k = AstNodes[nid].kind;
+    if k == 123 || k == 124 {
+        return AstNodes[nid].e < params;
+    }
     if k == 110 || k == 111 {
         return is_term(AstNodes[nid].a, params, binder) && is_term(AstNodes[nid].b, params, binder)
             && is_term(AstNodes[nid].c, params, AstNodes[nid].e + 1);

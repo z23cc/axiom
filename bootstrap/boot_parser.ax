@@ -112,7 +112,12 @@ fn parse_list(close: u64, what: str) -> u64
     let mut head: u64 = 0;
     let mut tail: u64 = 0;
     while peek_k() != close {
-        tail = append_item(tail, parse_expr());
+        if close == 31 && eat(93) {
+            let name = expect(20, "a variable after `take`");
+            tail = append_item(tail, new_node(124, name, 0, 0, 0));
+        } else {
+            tail = append_item(tail, parse_expr());
+        }
         if head == 0 {
             head = tail;
         }
@@ -128,6 +133,16 @@ fn parse_struct_literal() -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
     let name = bump();
+    if eat(38) {
+        let state = expect(20, "a state name");
+        let _lb = expect(32, "`{`");
+        let field = expect(20, "one typestate field");
+        let _cl = expect(35, "`:`");
+        let value = parse_expr();
+        let _comma = eat(34);
+        let _rb = expect(33, "`}` after the single typestate field");
+        return new_node(122, name, state, field, value);
+    }
     let _lb = expect(32, "`{`");
     let mut head: u64 = 0;
     let mut tail: u64 = 0;
@@ -422,8 +437,20 @@ fn type_name(ty: u64) -> str
     "no value"
 }
 
+fn state_type(def: u64) -> u64 {
+    4294967296 + def
+}
+
+fn state_def(ty: u64) -> u64 {
+    ty - state_type(0)
+}
+
+fn is_state_type(ty: u64) -> bool {
+    ty >= state_type(0)
+}
+
 fn is_struct_type(ty: u64) -> bool {
-    ty >= 101 && ty % 2 == 1
+    !is_state_type(ty) && ty >= 101 && ty % 2 == 1
 }
 
 fn struct_def(ty: u64) -> u64 {
@@ -438,14 +465,45 @@ fn enum_def(ty: u64) -> u64 {
     ty - 19
 }
 
+fn resolve_state(name: u64, state: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
+{
+    let ty = type_code(name);
+    if !is_state_type(ty) {
+        refuse_name(name, "undefined typestate ", "");
+    }
+    let family = state_def(ty);
+    let mut i = AstNodes[family].a;
+    while i < AstNodes[family].a + AstNodes[family].b {
+        if same_tok(AstNodes[i].tok, state) {
+            return state_type(i);
+        }
+        i += 1;
+    }
+    refuse_name(state, "unknown typestate state ", "");
+    0
+}
+
+fn parse_state_type(name: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
+{
+    let _lt = expect(62, "`<State>` after a typestate name");
+    let state = expect(20, "a state name");
+    let _gt = expect(64, "`>`");
+    resolve_state(name, state)
+}
+
 fn parse_signature_type(free_fn: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
 {
     let tok = expect(20, "a type");
     let mut i: u64 = 0;
     while i < Types.len() {
         if tok_is(tok, Types[i].name) {
             let ty = Types[i].ty;
+            if free_fn && is_state_type(ty) {
+                return parse_state_type(tok);
+            }
             if !Types[i].in_signature && !(free_fn && (is_enum_type(ty) || is_struct_type(ty))) {
                 refuse_name(tok, "", " may not be the type of this parameter, result or column in the self-hosted subset");
             }
@@ -490,6 +548,9 @@ fn parse_let() -> u64
     if eat(35) {
         // Resolve local annotations after all struct declarations have been read.
         ty = expect(20, "a type");
+        if is_state_type(type_code(ty)) {
+            ty = parse_state_type(ty);
+        }
     }
     let _eq = expect(50, "`=`");
     let value = parse_expr();
@@ -734,6 +795,66 @@ fn register_nominal_types(keyword: u64)
     }
 }
 
+// Parse these declarations ahead of signatures so later families are visible too.
+// A family's states occupy consecutive nodes. Only concrete states are value types.
+fn register_typestates()
+    uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
+{
+    let start = State[0].pos;
+    while peek_k() != 99 {
+        if !eat(92) {
+            let _skip = bump();
+        } else {
+            let name = expect(20, "a typestate name");
+            if type_code(name) != 0 {
+                refuse_name(name, "", " is defined twice");
+            }
+            let family = new_node(120, name, 0, 0, 0);
+            Out.reset();
+            Out.slice(State[0].text, Tokens[name].start, Tokens[name].len);
+            let _ty = Types.insert(Out.snapshot(), state_type(family), false);
+            let _lb = expect(32, "`{`");
+            AstNodes[family].a = AstNodes.len();
+            while peek_k() != 33 {
+                let state = expect(20, "a state name");
+                let mut i = AstNodes[family].a;
+                while i < AstNodes.len() {
+                    if same_tok(AstNodes[i].tok, state) {
+                        refuse_name(state, "", " is defined twice");
+                    }
+                    i += 1;
+                }
+                let _open = expect(32, "`{`");
+                let field = expect(20, "one typestate field");
+                let _cl = expect(35, "`:`");
+                let ty = expect(20, "`u64`");
+                if type_code(ty) != 2 {
+                    refuse(ty, "only a single u64 field per state is supported");
+                }
+                let _comma = eat(34);
+                let _close = expect(33, "`}` after the single typestate field");
+                let def = new_node(121, state, field, 0, 0);
+                AstNodes[family].b += 1;
+                Out.reset();
+                Out.slice(State[0].text, Tokens[name].start, Tokens[name].len);
+                Out.str("<");
+                Out.slice(State[0].text, Tokens[state].start, Tokens[state].len);
+                Out.str(">");
+                let _state = Types.insert(Out.snapshot(), state_type(def), false);
+                if peek_k() != 33 {
+                    let _sep = expect(34, "`,` or `}`");
+                }
+            }
+            if AstNodes[family].b == 0 {
+                refuse(name, "expected at least one state");
+            }
+            let _rb = bump();
+            AstNodes[family].c = State[0].pos;
+        }
+    }
+    State[0].pos = start;
+}
+
 fn parse_enum()
     uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Io, Out, Console }
 {
@@ -821,7 +942,7 @@ fn add_param(name: u64, ty: u64, count: u64)
 
 // Only a free function can borrow a vector. Its element type must be explicit.
 fn parse_param_type(self_ty: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
 {
     if self_ty != 0 || peek_k() != 20 || !tok_is(State[0].pos, "Vec") {
         return parse_signature_type(self_ty == 0);
@@ -880,11 +1001,12 @@ fn has_vec_param(head: u64) -> bool
 
 // Returns the number of parameters, which are the last rows of `Params`.
 fn parse_params(self_ty: u64, binder: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, Params, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Io, Out, Console }
 {
     let _lp = expect(30, "`(`");
     let mut count: u64 = 0;
     while peek_k() != 31 {
+        let takes = eat(93);
         let name = expect(20, "the name of a parameter");
         if self_ty != 0 && count == 0 {
             if !tok_is(name, "self") || peek_k() == 35 {
@@ -900,6 +1022,9 @@ fn parse_params(self_ty: u64, binder: u64) -> u64
                 add_param(name, parse_param_type(self_ty), count);
             }
         }
+        if takes != is_state_type(Params[Params.len() - 1].ty) {
+            refuse(name, "exactly the typestate parameters require `take` in the self-hosted subset");
+        }
         count += 1;
         if peek_k() != 31 {
             let _c = expect(34, "`,` or `)`");
@@ -913,7 +1038,7 @@ fn parse_params(self_ty: u64, binder: u64) -> u64
 }
 
 fn parse_result(self_ty: u64, binder: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
 {
     if eat(37) {
         if binder != 0 && peek_k() == 20 && same_tok(State[0].pos, binder) {
@@ -1076,7 +1201,7 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
 }
 
 fn parse_trait()
-    uses { State, LoadedMods, Tokens, Types, Params, Traits, TraitFns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Traits, TraitFns, Io, Out, Console }
 {
     let _tk = bump();
     let trait_id = Traits.len();
@@ -1160,6 +1285,7 @@ fn parse_all()
     let _p0 = Params.insert(0, 0, 0);
     register_nominal_types(80);
     register_nominal_types(29);
+    register_typestates();
     let mut mi: u64 = 0;
     while peek_k() != 99 {
         let k = peek_k();
@@ -1167,6 +1293,9 @@ fn parse_all()
             mi = parse_module_head();
         } else if k == 2 || k == 90 {
             parse_fn(mi, 0, 0);
+        } else if k == 92 {
+            let family = state_def(type_code(State[0].pos + 1));
+            State[0].pos = AstNodes[family].c;
         } else if k == 80 {
             parse_enum();
         } else if k == 12 || k == 29 {

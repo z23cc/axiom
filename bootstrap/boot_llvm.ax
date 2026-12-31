@@ -872,7 +872,11 @@ fn emit_expr(nid: u64) -> u64
         Out.str("\n");
         return t;
     }
-    if k == 2 {
+    // The state tag is static. The single field is the entire runtime value.
+    if k == 122 {
+        return emit_expr(AstNodes[nid].c);
+    }
+    if k == 2 || k == 123 || k == 124 {
         return emit_load_slot(AstNodes[nid].e, AstNodes[nid].ty);
     }
     if k == 41 {

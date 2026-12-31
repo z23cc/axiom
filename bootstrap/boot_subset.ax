@@ -12,7 +12,7 @@ import boot_state;
 //   20 name, 21 integer, 22 string, 26 match, 27 _ (reserved), 28 invariant, 29 struct,
 //   30..39 and 45 punctuation, 40..44 arithmetic, 46 !, 47 |, 48 =>,
 //   50..55 assignment, 60..65 comparison, 70 &&, 71 ||, 72..74 wrapping arithmetic,
-//   75 &, 76 ^, 77 <<, 78 >>, 80 enum, 90 @gpu, 99 the end
+//   75 &, 76 ^, 77 <<, 78 >>, 80 enum, 90 @gpu, 92 typestate, 93 take, 99 the end
 fn build_words()
     uses { Words }
 {
@@ -42,7 +42,7 @@ fn build_words()
     word("struct", 29);
     word("@gpu", 90);
     word("durable", 98);
-    word("typestate", 98);
+    word("typestate", 92);
     word("enum", 80);
     word("effect", 98);
     word("handle", 98);
@@ -50,7 +50,7 @@ fn build_words()
     word("test", 98);
     word("extern", 98);
     word("reactive", 98);
-    word("take", 98);
+    word("take", 93);
     word("fails", 98);
     word("decreases", 98);
     word("old", 98);
@@ -117,6 +117,7 @@ fn build_symbols()
 // Type codes: 1 no value, 2 u64, 3 bool, 4 str, 5 Vec, 6 Map, 7 i64, 8 the bound type in a generic signature.
 // 20..99 are nominal enums (19 + the declaration node).
 // 100 + 2*n is the key of table n, 101 + 2*n the struct declared by node n.
+// 2^32 + n identifies a typestate family or concrete state by declaration node.
 // `in_signature`: also for parameters, results and columns. Only parse_param_type admits Vec<u64>.
 fn build_types()
     uses { Types }
@@ -208,6 +209,10 @@ fn build_methods()
 //   63 enum arm tok=enum name a=variant token b=result e=tag f=LLVM label
 //   64 generic function a=module b=type parameter token c=params d=count e=body f=next ty=result
 //      AstNodes[0].a heads the list of templates. The original body is checked but never emitted.
+//  120 typestate family a=first state b=count c=token after declaration
+//  121 state tok=state name a=field name
+//  122 state constructor tok=family a=state b=field c=initializer
+//  123 state field read (resolved from 43), 124 take: e=slot
 fn build_constructs()
     uses { Constructs }
 {
@@ -252,6 +257,11 @@ fn build_constructs()
     construct(61, "an enum variant", true, false, false, false, false);
     construct(62, "an enum match", true, false, false, false, false);
     construct(63, "an enum match arm", true, false, false, false, false);
+    construct(120, "a typestate", true, false, false, false, true);
+    construct(121, "a typestate state", true, false, false, false, true);
+    construct(122, "a typestate constructor", true, false, false, false, true);
+    construct(123, "a typestate field", true, false, false, false, true);
+    construct(124, "`take`", true, false, false, false, true);
     construct(64, "a generic function", true, true, true, true, true);
 }
 
