@@ -36,6 +36,7 @@ impl Handles {
 
     fn block(&mut self, blk: &mut Block) {
         for stmt in &mut blk.stmts {
+            end_unused(stmt);
             if let Stmt::Assign {
                 target: LValue::Var(name, _),
                 ..

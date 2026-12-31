@@ -647,3 +647,77 @@ fn a_proven_result_after_a_literal_in_a_condition_holds_in_compiled_code() {
         "1",
     );
 }
+
+#[test]
+fn an_unused_value_ends_in_its_own_block_at_any_depth() {
+    let program =
+        |body: &str| format!("fn main() -> u64 uses {{ Console }} {{ let n = 1; {body} p(9); 0 }}");
+    let inner = "{ let a = mk(1); mk(2) }";
+    for body in [
+        format!("if n > 0 {{ if n == 1 {inner} else {{ mk(3) }} }}"),
+        format!("if n > 0 {{ if n > 0 {{ if n == 1 {inner} else {{ mk(3) }} }} }}"),
+        format!("for i in 0..1 {{ if n == 1 {inner} else {{ mk(3) }} }}"),
+        format!("if n > 0 {{ match n {{ 1 => if n == 1 {inner} else {{ mk(4) }}, _ => mk(3) }} }}"),
+    ] {
+        trace(
+            &program(&body),
+            &["make 1", "make 2", "drop 2", "drop 1", "p 9"],
+            0,
+        );
+    }
+    // Another arm of the same `match` has a value without a block.
+    trace(
+        &program("if n > 0 { match n { 2 => if n == 1 { mk(1) } else { mk(4) }, _ => mk(3) } }"),
+        &["make 3", "drop 3", "p 9"],
+        0,
+    );
+}
+
+#[test]
+fn an_unused_question_mark_gives_its_error_to_the_caller_once() {
+    let program = |body: &str| {
+        format!(
+            "fn owner(n: u64) -> Result<u64, R> uses {{ Console }} {{
+                 if n == 1 {{ Err(mk(1)) }} else {{ Ok(n) }}
+             }}
+             fn f(n: u64) -> Result<u64, R> uses {{ Console }} {{ {body} p(7); Ok(3) }}
+             fn main() -> u64 uses {{ Console }} {{
+                 match f(1) {{ Ok(x) => x, Err(r) => p(look(r)) }}
+             }}"
+        )
+    };
+    for body in [
+        "owner(n)?;",
+        "if n > 0 { if n < 3 { owner(n)? } else { 0 } }",
+        "if n > 0 { match n { 1 => if n < 3 { owner(n)? } else { 0 }, _ => 0 } }",
+    ] {
+        trace(&program(body), &["make 1", "use 1", "p 1", "drop 1"], 1);
+    }
+    engines::runs(
+        "fn owner(n: u64) -> Result<u64, Vec<u64>> { if n == 1 { Err([4, 5]) } else { Ok(n) } }
+         fn f() -> Result<u64, Vec<u64>> { owner(1)?; Ok(3) }
+         fn main() -> u64 { match f() { Ok(x) => x, Err(v) => v[1] } }",
+        engines::ALL,
+        "5",
+    );
+}
+
+#[test]
+fn a_proof_sees_the_order_of_unused_nested_values() {
+    for unused in [
+        "if n > 0 { let a = new R { id: 1 }; new R { id: 2 } } else { new R { id: 3 } }",
+        "let a = new R { id: 1 }; match n { 3 => if n > 0 { new R { id: 2 } } else { new R { id: 3 } }, _ => new R { id: 4 } }",
+    ] {
+        proven(
+            &format!(
+                "{LOG}
+        fn f(n: u64) -> u64 uses {{ Log }} requires {{ n == 3 && Log.len() == 0 }} ensures |r| {{ r == 2 }} {{
+            if n > 0 {{ {unused} }}
+            Log.len()
+        }}
+        fn main() -> u64 uses {{ Log }} {{ f(3) }}"
+            ),
+            "2",
+        );
+    }
+}

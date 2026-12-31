@@ -378,3 +378,58 @@ pub(super) fn bind_loop_input(e: &mut Expr, counter: &mut usize) -> Stmt {
         span,
     }
 }
+
+/// Whether a block that gives the value of `e` has statements, so that it can own something. What
+/// always leaves gives no value, and can move what a pattern binds.
+fn has_statements(e: &Expr) -> bool {
+    let in_block = |b: &Block| !b.stmts.is_empty() || b.tail.as_deref().is_some_and(has_statements);
+    !expr_always_terminates(e)
+        && match e {
+            Expr::IfExpr {
+                then_blk, else_blk, ..
+            } => in_block(then_blk) || in_block(else_blk),
+            Expr::Match { arms, .. } => arms.iter().any(|arm| has_statements(&arm.body)),
+            _ => false,
+        }
+}
+
+/// Nobody reads the value of an expression statement. If it is an `if` or a `match`, nobody reads
+/// the values of its blocks either, so each of them ends in its own block.
+pub(super) fn end_unused(stmt: &mut Stmt) {
+    let Stmt::ExprStmt { expr, span } = stmt else {
+        return;
+    };
+    let is_lifted = |block: &Block| block.stmts.first().and_then(marker).is_some();
+    match expr {
+        Expr::IfExpr { then_blk, .. } if is_lifted(then_blk) => {}
+        Expr::IfExpr { .. } => {
+            let Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                span,
+            } = std::mem::replace(expr, Expr::UnitLit(*span))
+            else {
+                unreachable!()
+            };
+            *stmt = Stmt::If {
+                cond: *cond,
+                then_blk,
+                else_blk: Some(else_blk),
+                span,
+            };
+        }
+        // The prover follows an arm whose blocks have no statements, so those stay as they are.
+        // Otherwise all arms with a value change, because they have one type.
+        Expr::Match { arms, .. } if arms.iter().any(|arm| has_statements(&arm.body)) => {
+            for arm in arms {
+                if !expr_always_terminates(&arm.body) {
+                    let span = arm.body.span();
+                    let expr = std::mem::replace(&mut arm.body, Expr::UnitLit(span));
+                    arm.body = Expr::UnitLit(span).in_block(vec![Stmt::ExprStmt { expr, span }]);
+                }
+            }
+        }
+        _ => {}
+    }
+}
