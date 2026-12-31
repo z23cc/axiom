@@ -381,7 +381,7 @@ pub(super) fn replace_bodies(
         let body = replacement_body(text)?;
         let range = edits.block_range(&f.body)?;
         // A comment added to another body must not mask a deletion here.
-        crate::rewrite::keeps_comments(&src[range.clone()], text)?;
+        crate::rewrite::keeps_parsed_comments(&src[range.clone()], text)?;
         edits.replace(range, text.trim());
         f.body = body;
     }

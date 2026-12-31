@@ -38,7 +38,7 @@ pub fn accept(old: &str, new: String, wanted: &Module) -> Result<String, String>
     if !fmt::same_program(&parse(&new)?, wanted) {
         return Err("the change cannot be written as an edit of the source text".into());
     }
-    keeps_comments(old, &new)?;
+    keeps_parsed_comments(old, &new)?;
     Ok(new)
 }
 
@@ -47,6 +47,15 @@ fn parse(src: &str) -> Result<Module, String> {
         let Span { line, col, .. } = e.span;
         format!("parse error at {line}:{col}: {}", e.message)
     })
+}
+
+/// Both texts have already parsed. Only tokenize again if the old text
+/// could contain a comment. Markers inside strings take the usual path.
+pub(crate) fn keeps_parsed_comments(old: &str, new: &str) -> Result<(), String> {
+    if old.contains("//") || old.contains("/*") {
+        keeps_comments(old, new)?;
+    }
+    Ok(())
 }
 
 /// An error if a comment of `old` is not in `new`.
