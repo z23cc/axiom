@@ -8,18 +8,25 @@ from statistics import median
 from session_incremental import expect, request
 
 
-def sample(binary, count, drafts, imported):
+def sample(binary, count, drafts, location):
     functions = "".join(
         f"fn quote{i}(v: u64) -> u64 {{ v + {i} }}\n" for i in range(count)
     )
-    entry = "module app\n"
+    prefix = "module app\n"
     files = {}
-    if imported:
-        entry += "import prices;\n"
-        files["prices.ax"] = "module prices\n" + functions
+    if location == "entry":
+        prefix += functions
     else:
-        entry += functions
-    files["app.ax"] = entry + "fn subtotal() -> u64 { 0 }\n"
+        prefix += "import prices;\n"
+        files["prices.ax"] = "module prices\n" + functions
+    target, name = "app.ax", "subtotal"
+    if location == "edit_import":
+        files["app.ax"] = (
+            prefix + "import rates;\nfn total() -> u64 { rates::subtotal() }\n"
+        )
+        target, name = "rates.ax", "rates::subtotal"
+        prefix = "module rates\n"
+    files[target] = prefix + "fn subtotal() -> u64 { 0 }\n"
     with subprocess.Popen(
         [binary, "sessions"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     ) as server:
@@ -39,16 +46,16 @@ def sample(binary, count, drafts, imported):
                 "patch",
                 session=str(i),
                 kind="replace_body",
-                fn_name="subtotal",
+                fn_name=name,
                 code=f"{{ {i + 1} }}",
             )
             expect(reply, ok=True)
         edited = rss()
         for i in range(drafts):
-            expected = entry + f"fn subtotal() -> u64 {{ {i + 1} }}\n"
+            expected = prefix + f"fn subtotal() -> u64 {{ {i + 1} }}\n"
             expect(
                 request(server, "read", session=str(i)),
-                files={**files, "app.ax": expected},
+                files={**files, target: expected},
             )
         expect(request(server, "head"), files=files, revision=0)
         server.communicate(timeout=10)
@@ -63,15 +70,20 @@ if __name__ == "__main__":
     parser.add_argument("--functions", type=int, default=256)
     parser.add_argument("--drafts", type=int, default=16)
     parser.add_argument("--rounds", type=int, default=4)
+    parser.add_argument(
+        "--edit-import",
+        action="store_true",
+        help="only edit a small imported module alongside a large unchanged import",
+    )
     args = parser.parse_args()
     if min(args.functions, args.drafts, args.rounds) < 1:
         parser.error("functions, drafts and rounds must be positive")
-    for imported in (False, True):
+    for location in ("edit_import",) if args.edit_import else ("entry", "import"):
         rows = [[], []]
         for turn in range(args.rounds):
             for index in (0, 1) if turn % 2 == 0 else (1, 0):
                 rows[index].append(
-                    sample(args.binaries[index], args.functions, args.drafts, imported)
+                    sample(args.binaries[index], args.functions, args.drafts, location)
                 )
         for binary, samples in zip(args.binaries, rows):
             clean, edited = zip(*samples)
@@ -82,7 +94,7 @@ if __name__ == "__main__":
                         "functions": args.functions,
                         "rounds": args.rounds,
                         "binary": binary,
-                        "location": "import" if imported else "entry",
+                        "location": location,
                         "clean_kib": median(clean),
                         "edited_kib": median(edited),
                     }

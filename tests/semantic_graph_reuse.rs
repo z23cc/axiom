@@ -108,3 +108,55 @@ fn rebase_and_restore_link_the_local_call_to_the_updated_import() {
     let restored = Workspace::restore(ws.checkpoint()).unwrap();
     assert_merged_graph(&mut restored.begin());
 }
+
+#[test]
+fn rename_after_stale_commit_uses_both_imports_current_callers() {
+    let main = "module app
+import quotes as q;
+fn total() -> u64 { q::quote() }
+";
+    let quotes = "module orders
+import prices as p;
+pub fn quote() -> u64 { p::subtotal() }
+";
+    let prices = "module rates
+pub fn fee() -> u64 { 1 }
+pub fn subtotal() -> u64 { 10 }
+";
+    let ws = Workspace::from_files(
+        "main.ax".into(),
+        [
+            ("main.ax".into(), main.into()),
+            ("quotes.ax".into(), quotes.into()),
+            ("prices.ax".into(), prices.into()),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let mut first = ws.begin();
+    let mut stale = ws.begin();
+    first
+        .patch(replace("rates::subtotal", "{ 10 + fee() }"))
+        .unwrap();
+    stale
+        .patch(replace("orders::quote", "{ p::subtotal() + p::fee() }"))
+        .unwrap();
+    for (tx, caller) in [(&first, "rates::subtotal"), (&stale, "orders::quote")] {
+        assert_eq!(
+            tx.dependents("rates::fee").unwrap()["direct_callers"],
+            json!([caller])
+        );
+    }
+
+    ws.commit(first).unwrap();
+    ws.commit(stale).unwrap();
+    let plan = ws.begin().plan_rename("rates::fee", "charge").unwrap();
+    assert_eq!(plan["base_revision"], 2);
+    assert_eq!(
+        plan["callers"],
+        json!([
+            {"fn_name":"orders::quote","code":"{ p::subtotal() + p::charge() }"},
+            {"fn_name":"rates::subtotal","code":"{ 10 + charge() }"}
+        ])
+    );
+}

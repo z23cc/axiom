@@ -351,3 +351,7 @@ It checks every draft and the unchanged head. The JSON lines report median
 process RSS in KiB from `ps` after opening the drafts and after editing all
 of them. RSS includes the runtime and allocator. These samples measure live
 memory at two points. Peak memory may be higher.
+
+Use `--edit-import` to edit a small imported module while the large
+`prices.ax` import and its sibling's entry caller remain unchanged. This
+runs only the `edit_import` case and checks every draft against all three files.
