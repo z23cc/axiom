@@ -92,6 +92,20 @@ impl Checker<'_> {
         }
     }
 
+    /// Whether `value` reads something that another one owns, on each path. A branch of an `if` or a
+    /// `match` can also give a new value.
+    pub(super) fn is_only_borrowed(&self, value: &Expr, env: &BTreeMap<String, VarInfo>) -> bool {
+        let is_read = matches!(
+            Self::peel_transparent_expr(value),
+            Expr::Var(..)
+                | Expr::FieldAccess { .. }
+                | Expr::TableIndex { .. }
+                | Expr::MethodCall { .. }
+                | Expr::MethodCallExpr { .. }
+        );
+        is_read && self.is_borrowed(value, env)
+    }
+
     /// Whether the variable owns its value here. What it got last decides, not only its `let`.
     pub(super) fn is_owned(&self, var: &VarInfo) -> bool {
         var.owned && !self.moves.borrowed.contains(&var.binding_id)

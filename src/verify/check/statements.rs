@@ -114,7 +114,11 @@ impl Checker<'_> {
                         );
                     }
                 }
-                self.require_drop_effects(&final_ty, f, *span);
+                // What a contract only borrows cannot end there, because nothing in it changes a
+                // container.
+                if !self.in_contract || !self.is_only_borrowed(value, env) {
+                    self.require_drop_effects(&final_ty, f, *span);
+                }
                 self.check_named(value, &final_ty, name, f, env);
                 let linear = self.is_linear_type(&final_ty);
                 let guessed = ty.is_none() && Self::is_guess(value, env);

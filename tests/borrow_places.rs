@@ -446,3 +446,39 @@ fn a_loop_over_one_field_can_change_another() {
         2,
     );
 }
+
+#[test]
+fn a_contract_can_name_a_borrowed_element() {
+    let source = format!(
+        "{ITEMS}fn first(v: Vec<R>) -> u64
+            requires {{ v.len() > 0 }}
+            ensures |r| {{ if r > 0 {{ let x = v.get(0); x.id == r }} else {{ true }} }}
+        {{ v.get(0).id }}
+        fn main() -> u64 uses {{ Console }} {{ let v = [make(4)]; first(v) }}"
+    );
+    // The solver cannot translate a `let`, and only the interpreter runs such a contract.
+    let (out, _) = cli(&source, &["run"], 0);
+    assert!(
+        out.contains("drop 4") && out.trim_end().ends_with(" 4"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_contract_cannot_own_a_resource() {
+    for value in [
+        "make(r)",
+        "if r > 1 { v.get(0) } else { make(r) }",
+        "if r > 1 { make(r) } else { v.get(0) }",
+    ] {
+        refused(
+            &format!(
+                "{ITEMS}fn first(v: Vec<R>) -> u64
+                    ensures |r| {{ if r > 0 {{ let x = {value}; x.id == r }} else {{ true }} }}
+                {{ v.get(0).id }}
+                fn main() -> u64 uses {{ Console }} {{ let v = [make(4)]; first(v) }}"
+            ),
+            "CONTRACT_EFFECT",
+        );
+    }
+}
