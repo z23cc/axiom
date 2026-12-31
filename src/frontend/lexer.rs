@@ -236,6 +236,17 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                     closed = true;
                     break;
                 }
+                if c == '\0' {
+                    return Err(LexError {
+                        message: "a string literal cannot contain a NUL byte".into(),
+                        span: Span {
+                            line,
+                            col,
+                            start: i,
+                            end: i + clen,
+                        },
+                    });
+                }
                 if c == '\\' {
                     let Some(escaped) = src[i + 1..].chars().next() else {
                         break;
