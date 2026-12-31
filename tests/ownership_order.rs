@@ -59,6 +59,53 @@ fn column_vector_temporaries_live_through_the_enclosing_call() {
 }
 
 #[test]
+fn pipeline_source_lives_through_the_enclosing_call() {
+    trace(
+        "fn add(a: u64, b: u64) -> u64 { a + b }
+         fn main() -> u64 uses { Console } {
+             let x = add([look(mk(1))].map(|x| x).sum(), p(7)); p(8); x
+         }",
+        STATEMENT,
+        8,
+    );
+}
+
+#[test]
+fn value_if_drops_condition_temporaries_before_the_branch() {
+    let branch = "if yes(look(mk(1))) { p(7) } else { p(6) }";
+    let program = |body: &str| {
+        format!(
+            "fn yes(n: u64) -> bool {{ n > 0 }}
+             fn add(a: u64, b: u64) -> u64 {{ a + b }}
+             fn main() -> u64 uses {{ Console }} {{ {body} }}"
+        )
+    };
+    for body in [
+        format!("let x = {branch}; x"),
+        branch.to_owned(),
+        format!("return {branch};"),
+        format!("if false {{ 0 }} else {branch}"),
+        format!("match true {{ true => {branch}, false => 0 }}"),
+    ] {
+        trace(&program(&body), &["make 1", "use 1", "drop 1", "p 7"], 7);
+    }
+    trace(
+        &program(&format!("add(look(mk(2)), {branch})")),
+        &[
+            "make 2", "use 2", "make 1", "use 1", "drop 1", "p 7", "drop 2",
+        ],
+        9,
+    );
+    trace(
+        &program("if yes(look(mk(1))) && yes(look(mk(2))) { p(7) } else { p(6) }"),
+        &[
+            "make 1", "use 1", "make 2", "use 2", "drop 2", "drop 1", "p 7",
+        ],
+        7,
+    );
+}
+
+#[test]
 fn parallel_reduction_keeps_the_temporary_through_the_addition() {
     trace(
         "fn main() -> u64 uses { Console, Task } {
@@ -177,6 +224,22 @@ fn proven(source: &str, expected: &str) {
         "{out}"
     );
     engines::runs(source, engines::ALL, expected);
+}
+
+#[test]
+fn proven_if_branch_observes_the_condition_drop() {
+    proven(
+        &format!(
+            "{LOG}
+         fn yes(n: u64) -> bool {{ n > 0 }}
+         fn f() -> u64 uses {{ Log }} requires {{ Log.len() == 0 }} ensures |r| {{ r == 1 }} {{
+             let x = if yes(look(new R {{ id: 1 }})) {{ Log.len() }} else {{ 0 }};
+             x
+         }}
+         fn main() -> u64 uses {{ Log }} {{ f() }}"
+        ),
+        "1",
+    );
 }
 
 #[test]
