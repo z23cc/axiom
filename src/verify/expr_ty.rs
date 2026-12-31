@@ -142,6 +142,34 @@ pub(crate) fn base_name(ty: &str) -> &str {
     ty.split_once('<').map_or(ty, |(base, _)| base).trim()
 }
 
+/// Native storage for an aggregate, in words. A scalar is already a word.
+/// The prover and SSA must agree about how much space a reservation needs.
+pub(crate) fn packet_words<'a>(
+    mut ty: &TypeExpr,
+    structure: &impl Fn(&str) -> Option<&'a StructDef>,
+    enumeration: &impl Fn(&str) -> Option<&'a TypestateDef>,
+) -> Option<usize> {
+    while let TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) = ty {
+        ty = inner;
+    }
+    let (TypeExpr::Named(name) | TypeExpr::Typestate(name, _)) = ty else {
+        return None;
+    };
+    let words = |fields: &[FieldDef]| -> usize {
+        fields
+            .iter()
+            .map(|f| packet_words(&f.ty, structure, enumeration).unwrap_or(1))
+            .sum()
+    };
+    if let Some(def) = structure(name) {
+        return Some(words(&def.fields));
+    }
+    // LLVM keeps a payload word also in an enum without fields.
+    let def = enumeration(name)?;
+    let payload = def.variants.iter().map(|v| words(&v.fields)).max();
+    Some(1 + payload.unwrap_or(0).max(1))
+}
+
 /// The type of the variable of `for v in start..end`, for bounds of these resolved types. A `u64`
 /// bound converts to `i64` but not back.
 pub(crate) fn range_var_ty(start: &TypeExpr, end: &TypeExpr) -> TypeExpr {

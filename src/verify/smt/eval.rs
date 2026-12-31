@@ -2051,6 +2051,11 @@ impl<'a> SmtBuilder<'a> {
                 args,
                 ..
             } => {
+                // Arguments may mutate this very receiver (e.g. v.push(v.pop())).
+                // Read its current contents only after evaluating them, exactly once.
+                let before = state.vars.get(receiver).cloned();
+                let values = self.eval_args(args, state, initial)?;
+                self.require_builtin(receiver, before.as_ref(), method, &values, state)?;
                 if !state.vars.contains_key(receiver)
                     && !self.is_declared_method(receiver, method)
                     && (method.starts_with("new") || method.starts_with("with_capacity"))
@@ -2058,15 +2063,10 @@ impl<'a> SmtBuilder<'a> {
                     let ty = self.types.expr_ty(expr, &state.var_tys());
                     if let Some(TypeExpr::Named(ty)) = ty {
                         if let Some(empty) = self.empty_container(&ty) {
-                            self.eval_args(args, state, initial)?;
                             return Some(empty);
                         }
                     }
                 }
-                // Arguments may mutate this very receiver (e.g. v.push(v.pop())).
-                // Read its current contents only after evaluating them, exactly once.
-                let before = state.vars.get(receiver).cloned();
-                let values = self.eval_args(args, state, initial)?;
                 if let Some(recv_val @ (SymVal::Vec { .. } | SymVal::Map { .. })) =
                     state.vars.get(receiver).cloned()
                 {
@@ -2126,6 +2126,21 @@ impl<'a> SmtBuilder<'a> {
                 args,
                 ..
             } => {
+                if method == "sum" && args.is_empty() {
+                    if let Expr::MethodCall {
+                        receiver: owner,
+                        method: ctor,
+                        args: bounds,
+                        ..
+                    } = receiver.as_ref()
+                    {
+                        if owner == "Range" && ctor == "new" && !state.vars.contains_key(owner) {
+                            let [first, end] =
+                                self.eval_args(bounds, state, initial)?.try_into().ok()?;
+                            return self.range_sum(first, end, state);
+                        }
+                    }
+                }
                 if method == "count" && args.is_empty() {
                     if let Some(count) = self.occurrence_count(receiver, state) {
                         return Some(count);
@@ -2151,6 +2166,7 @@ impl<'a> SmtBuilder<'a> {
                 }
                 let recv_val = self.eval_expr(receiver, state, initial)?;
                 let values = self.eval_args(args, state, initial)?;
+                self.require_builtin("", Some(&recv_val), method, &values, state)?;
                 if matches!(recv_val, SymVal::Vec { .. } | SymVal::Map { .. }) {
                     let label = match method.as_str() {
                         "get" | "get_unchecked" | "set" | "set_unchecked" => self.label(receiver),

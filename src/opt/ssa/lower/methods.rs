@@ -58,22 +58,11 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
     /// The words that a packet with a value of type `ty` needs on every backend, or `None` for a
     /// type that is a word itself.
     pub(super) fn packet_words(&self, ty: &TypeExpr) -> Option<usize> {
-        let ty = unwrap_ty(ty);
-        let name = match &ty {
-            TypeExpr::Named(name) | TypeExpr::Typestate(name, _) => name,
-            _ => return None,
-        };
-        let words = |fields: &[FieldDef]| -> usize {
-            let field_words = |field: &FieldDef| self.packet_words(&field.ty).unwrap_or(1);
-            fields.iter().map(field_words).sum()
-        };
-        if let Some(def) = self.module.structs.get(name.as_str()) {
-            return Some(words(&def.fields));
-        }
-        // LLVM keeps a payload word also in an enum without fields.
-        let def = self.module.typestates.get(name.as_str())?;
-        let payload = def.variants.iter().map(|v| words(&v.fields)).max();
-        Some(1 + payload.unwrap_or(0).max(1))
+        crate::verify::expr_ty::packet_words(
+            ty,
+            &|name| self.module.structs.get(name).copied(),
+            &|name| self.module.typestates.get(name).copied(),
+        )
     }
 
     pub(super) fn lower_method_call(

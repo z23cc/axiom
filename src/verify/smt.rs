@@ -1,3 +1,4 @@
+mod builtin_faults;
 mod bv;
 mod containers;
 mod drops;
