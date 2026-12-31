@@ -664,6 +664,8 @@ fn a_contract_is_proven_only_if_it_holds() {
         (f("ensures |r| { r == 1 }", "if x == 1 { return x; } if x == 2 { return 2; } 1"), failed),
         (f("ensures |r| { x == 1 }", "1"), failed),
         (f("requires { x > 5 && x < 3 } ensures |r| { r == 99 }", "x"), "no input satisfies `requires`"),
+        (f("requires { x > 5, x < 3 }", "x"), "no input satisfies `requires`"),
+        ("module t\nfn main() -> u64 requires { false } { 0 }\n".to_owned(), "no input satisfies `requires`"),
         (f("ensures |r| { r == 0 }", "let mut i = x; while i > 0 { i -= 1; } i"), "cannot use `while`"),
         // Only the contract of a callee counts.
         (calls(&format!("{positive} {{ x }}"), &format!("{one} {{ g(x) }}")), weak),
@@ -688,6 +690,7 @@ fn a_contract_is_proven_only_if_it_holds() {
         (calls(&format!("{one} {{ if x > 0 {{ return x; }} 1 }}"), &format!("{one} {{ g(x) }}")), 2),
         (calls(&format!("{positive} {{ x }}"), &format!("{positive} {{ g(x) }}")), 2),
         (calls("requires { x < 10 } { 1 / (x + 1) }", &zero("g(9)")), 1),
+        (f("requires { x < 10 }", "x"), 0),
     ];
     let mut wrong = Vec::new();
     for (source, reason) in &refused {

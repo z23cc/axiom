@@ -2775,20 +2775,39 @@ fn smt_header(fi: u64)
     Out.str(")\n");
 }
 
-// 0 proven, 1 a counterexample, 2 no answer, 3 no input has `requires`.
+// Ends the compiler if no input has `requires`. Returns false without an answer from Z3.
+fn has_input(fi: u64) -> bool
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+{
+    smt_header(fi);
+    Out.str("(check-sat)\n");
+    let answer = Io.check_z3_buf();
+    if answer == 0 {
+        refuse_name(Fns[fi].name_tok, "Stage-2 Z3 Proof FAILED (no input satisfies `requires`) for ", "");
+    }
+    answer == 1
+}
+
+// True if the prover can read the expression.
+fn is_term(nid: u64) -> bool
+    uses { AstNodes }
+{
+    let k = AstNodes[nid].kind;
+    if k == 3 {
+        return is_term(AstNodes[nid].b) && is_term(AstNodes[nid].c);
+    }
+    if k == 6 {
+        return is_term(AstNodes[nid].a);
+    }
+    k == 1 || k == 9 || (k == 2 && (AstNodes[nid].ty == 2 || AstNodes[nid].ty == 3))
+}
+
+// 0 proven, 1 a counterexample, 2 no answer.
 fn solve(fi: u64) -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
 {
-    if Fns[fi].req_head != 0 {
-        smt_header(fi);
-        Out.str("(check-sat)\n");
-        let inputs = Io.check_z3_buf();
-        if inputs == 0 {
-            return 3;
-        }
-        if inputs != 1 {
-            return 2;
-        }
+    if Fns[fi].req_head != 0 && !has_input(fi) {
+        return 2;
     }
     Conts.clear();
     let _c0 = Conts.insert(0, 0, 0);
@@ -2805,9 +2824,7 @@ fn prove(fi: u64)
 {
     let calls = check_provable(fi);
     let answer = solve(fi);
-    if answer == 3 {
-        refuse_name(Fns[fi].name_tok, "Stage-2 Z3 Proof FAILED (no input satisfies `requires`) for ", "");
-    } else if answer == 1 && !calls {
+    if answer == 1 && !calls {
         refuse_name(Fns[fi].name_tok, "Stage-2 Z3 Proof FAILED (counterexample found) for ", "");
     } else if answer == 1 {
         unproven(fi, ": the contracts of the functions that it calls do not imply it");
@@ -2844,7 +2861,31 @@ fn prove_all() -> u64
             fi += 1;
         }
     }
+    check_inputs();
     proven
+}
+
+// The other functions have no proof, but a `requires` that nothing satisfies is an error in each.
+fn check_inputs()
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+{
+    let mut fi: u64 = 0;
+    while fi < Fns.len() {
+        if Fns[fi].proof == 0 && Fns[fi].req_head != 0 {
+            let mut readable = true;
+            let mut cur = Fns[fi].req_head;
+            while cur != 0 {
+                if !is_term(ListItems[cur].node_id) {
+                    readable = false;
+                }
+                cur = ListItems[cur].next;
+            }
+            if readable {
+                let _known = has_input(fi);
+            }
+        }
+        fi += 1;
+    }
 }
 
 // A call from a function without a proof has no proof of `requires`: the program checks it when it
