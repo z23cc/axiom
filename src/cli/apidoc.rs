@@ -1,11 +1,18 @@
 //! Source documentation and executable examples for the loaded workspace.
 mod doctest;
 use crate::doc::collect::{self, anchor};
-use crate::doc::examples;
+use crate::doc::{examples::visible_line, Symbol};
 use crate::workspace::{load_workspace, LoadedWorkspace};
-use std::fmt::Write;
-use std::fs;
+use std::ops::Range;
 use std::path::Path;
+
+mod links;
+mod markdown;
+mod relations;
+mod search;
+mod site;
+mod source;
+use site::{module_url, symbol_url};
 
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -22,10 +29,16 @@ pub(super) struct Options {
     pub deny_missing: bool,
 }
 
+struct Module {
+    name: String,
+    source: Option<String>,
+    range: Range<usize>,
+}
+
 #[derive(Default)]
 struct Reference {
-    nav: String,
-    body: String,
+    modules: Vec<Module>,
+    symbols: Vec<Symbol>,
     public: usize,
     missing: Vec<String>,
     tests: doctest::Suite,
@@ -53,8 +66,11 @@ pub(super) fn run(path: &Path, out: &Path, mut options: Options) -> Result<(), S
                 crate::workspace::Sources::link_text(&format!("module consumer\nimport {name};"))?;
             reference.workspace(&ws, Some(name), &options)?;
         }
+        crate::doc::relations::link(&mut reference.symbols, None);
     } else {
-        reference.workspace(&load_workspace(path)?, None, &options)?;
+        let ws = load_workspace(path)?;
+        reference.workspace(&ws, None, &options)?;
+        crate::doc::relations::link(&mut reference.symbols, Some(&ws.names()));
     }
     let covered = reference.public - reference.missing.len();
     let summary = format!("{covered}/{} public symbols documented", reference.public);
@@ -65,20 +81,9 @@ pub(super) fn run(path: &Path, out: &Path, mut options: Options) -> Result<(), S
     if options.test {
         reference.tests.summary();
     }
-    let html = format!(
-        r#"{}<small>v{} · {summary}</small></header>
-<div class="layout"><aside><input type="search" aria-label="Search API" placeholder="Search API   /">
-<output aria-live="polite"></output><nav aria-label="Modules">{}</nav></aside><main>{}{}"#,
-        include_str!("apidoc/header.html"),
-        env!("CARGO_PKG_VERSION"),
-        reference.nav,
-        reference.body,
-        include_str!("apidoc/footer.html")
-    );
-    let index = out.join("index.html");
-    fs::create_dir_all(out).map_err(|e| format!("{}: {e}", index.display()))?;
-    super::devtools::publish(&index, &html)?;
-    println!("{}", index.display());
+
+    site::publish(out, &reference, &summary, options.public_only)?;
+    println!("{}", out.join("index.html").display());
     Ok(())
 }
 
@@ -93,97 +98,25 @@ impl Reference {
         if options.test {
             self.tests.run(ws, library, &modules)?;
         }
-        let mut html = String::new();
         for (name, symbols) in modules {
-            let (file, _, _) = &ws.files[name];
-            let module_id = anchor(name);
-            write!(
-                self.nav,
-                r##"<a href="#module-{module_id}">{}</a>"##,
-                escape(name)
-            )
-            .unwrap();
-            writeln!(html, r##"<section id="module-{module_id}"><h2><a href="#module-{module_id}">{}</a></h2>"##, escape(name)).unwrap();
-
-            let filename = file.file_name().unwrap_or_default().to_string_lossy();
-            let mut article = None;
-            for symbol in &symbols {
-                let id = &symbol.id;
-                let private = symbol.visibility == "private";
-                let line = symbol.source.line;
-                let title = if symbol.kind == "method" {
-                    writeln!(
-                        html,
-                        r##"<h3 id="{id}"><a href="#{id}">{}</a></h3>"##,
-                        escape(&symbol.name)
-                    )
-                    .unwrap();
-                    format!("{}.{}", article.unwrap(), symbol.name)
-                } else {
-                    if article.replace(&symbol.name).is_some() {
-                        html.push_str("</article>\n");
-                    }
-                    let label = if private { "private · " } else { "" };
-                    let kind = &symbol.kind;
-                    writeln!(html,r##"<article id="{id}"><div><a href="#{id}">{label}{kind} {}</a><small>{}:{line}</small></div><pre><code>{}</code></pre>"##,escape(&symbol.name),escape(&filename),escape(&symbol.signature)).unwrap();
-                    symbol.name.clone()
-                };
-                if !private && symbol.kind != "impl" {
-                    self.record(!symbol.docs.trim().is_empty(), file, line, &title);
-                }
-                if !symbol.docs.is_empty() {
-                    render_docs(&mut html, &symbol.docs);
+            let (file, source, _) = &ws.files[name];
+            for s in &symbols {
+                if s.visibility == "public" && s.kind != "impl" {
+                    let title = s
+                        .parent
+                        .as_ref()
+                        .map_or_else(|| s.name.clone(), |p| format!("{p}.{}", s.name));
+                    self.record(!s.docs.trim().is_empty(), file, s.source.line, &title);
                 }
             }
-            if article.is_some() {
-                html.push_str("</article>\n");
-            }
-            html.push_str("</section>\n");
+            let start = self.symbols.len();
+            self.symbols.extend(symbols);
+            self.modules.push(Module {
+                name: name.to_owned(),
+                source: (!options.public_only).then(|| source.to_string()),
+                range: start..self.symbols.len(),
+            });
         }
-        self.body.push_str(&html);
         Ok(())
     }
-}
-
-fn render_docs(html: &mut String, docs: &str) {
-    html.push_str(r#"<div class="docs">"#);
-    let mut lines = docs.split('\n');
-    while let Some(text) = lines.next() {
-        if !text.trim().starts_with("```") {
-            let mut rest = text;
-            while let Some((before, code, after)) =
-                rest.split_once('`').and_then(|(before, tail)| {
-                    tail.split_once('`')
-                        .map(|(code, after)| (before, code, after))
-                })
-            {
-                write!(html, "{}<code>{}</code>", escape(before), escape(code)).unwrap();
-                rest = after;
-            }
-            writeln!(html, "{}", escape(rest)).unwrap();
-            continue;
-        };
-        let info = text.trim()[3..].trim();
-        let axiom = examples::is_axiom(info);
-        if axiom && info != "axiom" {
-            write!(html, "<small>{}</small>", escape(info)).unwrap();
-        }
-        html.push_str(r#"<pre class="example">"#);
-        for line in lines.by_ref() {
-            if line.trim() == "```" {
-                break;
-            }
-            let line = if axiom {
-                let Some(visible) = examples::visible_line(line) else {
-                    continue;
-                };
-                visible
-            } else {
-                line
-            };
-            writeln!(html, "{}", escape(line)).unwrap();
-        }
-        html.push_str("</pre>");
-    }
-    html.push_str("</div>");
 }

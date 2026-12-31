@@ -11,9 +11,14 @@ axiom doc --stdlib --test --deny-missing-docs -o target/stdlib
 
 Open `target/stdlib/index.html` in a browser. The page works offline. Search
 matches all words across a declaration, its module, signature and comments.
-Press `/` for search or `Esc` to clear it. Select the declaration or method
-name to copy a permanent fragment from the address bar. With scripting turned
-off, the full reference and module navigation remain available.
+Try `kind:method type:u64 push_u16_be`. The kind must match exactly and the
+type filter matches part of a type. Press `/` to search, use the arrow keys
+to select a result, press Enter to open it or Esc to clear the search.
+
+Select a declaration to open its own page. The `#` link points to its
+location on the current page. The file and line number open a source view.
+With scripting disabled, the full reference and module navigation remain
+available. Keep the generated files together when copying the reference.
 
 `--stdlib` uses the compiler's embedded modules, always shows the public API,
 and tests examples as a caller importing each module. It takes the place of
@@ -30,7 +35,10 @@ The generator follows the entry point's imports. The default project view
 includes private declarations. Use `--public-only` to omit private symbols,
 fields and methods. In a module with at least one explicit `pub`, unmarked
 top-level declarations are private. Otherwise only `priv` hides a declaration.
-Review the remaining prose and signatures before publishing.
+The default source view includes entire files. Public builds and the
+standard library show only public signatures at their original line numbers.
+Use a fresh output directory for a public build to avoid carrying over private
+pages. Review the remaining prose and signatures before publishing.
 
 The summary counts named public declarations and methods, including trait
 methods. Each needs its own nonblank `///` comment for `--deny-missing-docs`.

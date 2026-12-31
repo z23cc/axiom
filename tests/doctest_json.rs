@@ -72,15 +72,22 @@ fn json_preserves_raw_examples_and_first_body_lines_for_every_mode() {
 }
 
 #[test]
-fn schema_requires_mode_and_nullable_expected() {
+fn schema_preserves_v1_and_defines_mode_and_nullable_expected() {
     let schema: Value =
         serde_json::from_str(include_str!("../docs/schema/axiom.doc.v1.json")).unwrap();
     let example = &schema["$defs"]["Example"];
     let required = example["required"].as_array().unwrap();
-    for field in ["line", "language", "code", "mode", "expected"] {
+    for field in ["line", "language", "code"] {
         assert!(required.contains(&json!(field)), "missing {field}");
     }
+    for field in ["mode", "expected"] {
+        assert!(
+            !required.contains(&json!(field)),
+            "earlier v1 omits {field}"
+        );
+    }
     let properties = &example["properties"];
+    assert_eq!(properties["mode"]["default"], "run");
     let modes = properties["mode"]["enum"].as_array().unwrap();
     assert_eq!(modes.len(), MODES.len());
     for mode in MODES {

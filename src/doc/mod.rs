@@ -6,7 +6,7 @@ pub mod collect;
 pub mod examples;
 pub mod metadata;
 pub mod query;
-mod relations;
+pub(crate) mod relations;
 pub mod search;
 pub mod verification;
 
