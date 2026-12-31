@@ -20,7 +20,8 @@ pub enum Elem {
 
 #[derive(Debug, Clone)]
 enum Items {
-    List(Vec<Value>),
+    /// Iterators keep the entry snapshot while aliases mutate the live vector.
+    List(Arc<Vec<Value>>),
     /// The numbers of a `Range`, which no program can change.
     Range(u64, u64),
 }
@@ -133,7 +134,7 @@ impl Vector {
     pub(super) fn new(elem: Elem) -> Self {
         Vector {
             elem,
-            items: Items::List(Vec::new()),
+            items: Items::List(Arc::default()),
         }
     }
 
@@ -141,7 +142,7 @@ impl Vector {
         let items: Result<_, _> = items.iter().map(|item| elem.hold(item)).collect();
         Ok(Vector {
             elem,
-            items: Items::List(items?),
+            items: Items::List(Arc::new(items?)),
         })
     }
 
@@ -165,7 +166,7 @@ impl Vector {
     /// Calls `f` for each element that is stored. The numbers of a `Range` are not.
     pub(super) fn for_each_mut(&mut self, f: impl FnMut(&mut Value)) {
         if let Items::List(items) = &mut self.items {
-            items.iter_mut().for_each(f);
+            Arc::make_mut(items).iter_mut().for_each(f);
         }
     }
 
@@ -203,11 +204,25 @@ impl Vector {
         }
     }
 
-    fn list(&mut self) -> Result<&mut Vec<Value>, RuntimeFault> {
+    fn storage(&mut self) -> Result<&mut Arc<Vec<Value>>, RuntimeFault> {
         match &mut self.items {
             Items::List(items) => Ok(items),
             Items::Range(..) => Err(RuntimeFault::RuntimeError("cannot change a Range".into())),
         }
+    }
+
+    fn list(&mut self) -> Result<&mut Vec<Value>, RuntimeFault> {
+        self.storage().map(Arc::make_mut)
+    }
+
+    fn clear(&mut self) -> Result<(), RuntimeFault> {
+        let items = self.storage()?;
+        if let Some(unique) = Arc::get_mut(items) {
+            unique.clear();
+        } else {
+            *items = Arc::default();
+        }
+        Ok(())
     }
 
     /// The element type of the place that the vector is in: `Vec.new()` does not say what it is
@@ -311,11 +326,11 @@ impl Vector {
     }
 
     fn bytes(&mut self, take: bool) -> Result<Value, RuntimeFault> {
-        let items = self.list()?;
+        let items = self.storage()?;
         let bytes = items.iter().map(|item| word(item).unwrap_or(0) as u8);
         let text = Text::new(&bytes.collect::<Vec<_>>());
         if take {
-            items.clear();
+            self.clear()?;
         }
         Ok(Value::Str(text))
     }
@@ -349,7 +364,7 @@ impl Interpreter<'_> {
             }
             "sort" => vec.sort()?,
             "reverse" => vec.list()?.reverse(),
-            "clear" => vec.list()?.clear(),
+            "clear" => vec.clear()?,
             "contains" => {
                 let needle = vec.elem.hold(arg(0))?;
                 return Ok(Value::Bool(vec.contains(&needle)));
@@ -364,9 +379,9 @@ impl Interpreter<'_> {
                     // Slices are mutable even when the source is a lazy range.
                     Items::Range(lo, _) => Vector {
                         elem: vec.elem,
-                        items: Items::List(
+                        items: Items::List(Arc::new(
                             (start..end).map(|i| Value::U64(*lo + i as u64)).collect(),
-                        ),
+                        )),
                     },
                 };
                 let slice = self.world.new_vec(slice);
