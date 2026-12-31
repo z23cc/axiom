@@ -800,6 +800,7 @@ pub struct Origins {
     root: PathBuf,
     entry: PathBuf,
     symbols: BTreeMap<String, Vec<Origin>>,
+    pub(crate) renamed_functions: BTreeMap<String, String>,
     /// The length of each line of each file.
     widths: BTreeMap<PathBuf, Vec<usize>>,
 }
@@ -896,9 +897,15 @@ impl LoadedWorkspace {
         let others = self.files.iter().filter(|(n, _)| **n != self.entry_module);
         // The merge keeps the items of a file together and puts the entry last.
         let mut merged = self.merged.items.iter();
+        let mut renamed_functions = BTreeMap::new();
         for (file, text, m) in others.map(|(_, f)| f).chain(entry) {
             let last = text.lines().count() + 1;
             for (nth, item) in merged.by_ref().take(m.items.len()).enumerate() {
+                if let (Item::Fn(joined), Item::Fn(source)) = (item, &m.items[nth]) {
+                    if joined.name != source.name {
+                        renamed_functions.insert(joined.name.clone(), source.name.clone());
+                    }
+                }
                 let next = m.items.get(nth + 1);
                 let end = next.map_or(last, |i| item_span(i).line);
                 for (symbol, first_line, end_line) in item_symbols(item, end) {
@@ -915,6 +922,7 @@ impl LoadedWorkspace {
             root,
             entry: self.entry().0.clone(),
             symbols,
+            renamed_functions,
             widths,
         }
     }

@@ -67,6 +67,14 @@ impl FullCheckReport {
         allows_codegen(&self.tier0, &self.tier1)
     }
 
+    fn source_advice(&self, name: &str) -> Option<std::borrow::Cow<'_, advice::Advice>> {
+        let advice = self.advice.get(name)?;
+        Some(match self.origins.renamed_functions.get(name) {
+            Some(source) => std::borrow::Cow::Owned(advice.for_source(name, source)),
+            None => std::borrow::Cow::Borrowed(advice),
+        })
+    }
+
     /// Runs the functions that are proven. `m` is the module of this report.
     pub(crate) fn recheck(&mut self, m: &Module) {
         self.rechecks = recheck::recheck(m, &mut self.tier1);
@@ -231,7 +239,12 @@ pub fn render_check_json(report: &FullCheckReport) -> String {
         .iter()
         .map(|v| {
             let hash = proven_hash(&report.csg, &v.fn_name).unwrap_or("#00000000");
-            verif_to_json(&report.module_name, v, hash, report.advice.get(&v.fn_name))
+            verif_to_json(
+                &report.module_name,
+                v,
+                hash,
+                report.source_advice(&v.fn_name).as_deref(),
+            )
         })
         .collect();
     let symbols: Vec<String> = report
@@ -343,7 +356,7 @@ pub fn render_check_human(report: &FullCheckReport) -> String {
                 v.obligations_proven,
                 v.obligations_checked
             ));
-            if let Some(a) = report.advice.get(&v.fn_name) {
+            if let Some(a) = report.source_advice(&v.fn_name) {
                 a.human(&mut out);
             }
             if let Some(ref note) = v.note {

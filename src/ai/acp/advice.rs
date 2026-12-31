@@ -11,6 +11,34 @@ pub(super) struct Advice {
 }
 
 impl Advice {
+    pub(super) fn for_source(&self, joined: &str, source: &str) -> Self {
+        let mut advice = self.clone();
+        // Only change the two name slots emitted by Case::regression_test.
+        // Arguments, setup expressions and user-written double underscores are data.
+        if let Some(test) = &mut advice.repro {
+            *test = test
+                .replacen(
+                    &format!("test \"fuzz_regression_{joined}\""),
+                    &format!("test \"fuzz_regression_{source}\""),
+                    1,
+                )
+                .replacen(
+                    &format!("\n    let _r = {joined}("),
+                    &format!("\n    let _r = {source}("),
+                    1,
+                );
+        }
+        for patch in &mut advice.patches {
+            if let Some(suffix) = patch["target"]
+                .as_str()
+                .and_then(|t| t.strip_prefix(joined))
+            {
+                patch["target"] = format!("{source}{suffix}").into();
+            }
+        }
+        advice
+    }
+
     pub(super) fn fields(&self) -> String {
         format!(
             ", \"root_cause\": {}, \"repro_assertion\": {}, \"contract_patches\": {}",
