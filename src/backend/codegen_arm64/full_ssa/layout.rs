@@ -70,6 +70,7 @@ pub(super) struct FullSsaLayout {
     pub(super) val_offs: HashMap<ValueId, usize>,
     /// Byte distance BELOW X29 where word 0 of `Alloca` storage lives.
     pub(super) alloca_offs: HashMap<ValueId, usize>,
+    pub(super) inline_strbuf_pushes: bool,
     pub(super) const_strs: HashMap<ValueId, String>,
     pub(super) const_ints: HashMap<ValueId, i128>,
     pub(super) memo_key_off: Option<usize>,
@@ -139,6 +140,7 @@ impl Arm64Emitter {
         let mut val_words: HashMap<ValueId, usize> = HashMap::new();
         let mut val_offs: HashMap<ValueId, usize> = HashMap::new();
         let mut alloca_offs: HashMap<ValueId, usize> = HashMap::new();
+        let mut pushes = 0;
         let mut const_strs: HashMap<ValueId, String> = HashMap::new();
         let mut const_ints: HashMap<ValueId, i128> = HashMap::new();
         let mut frame_bytes = ARM64_CALLEE_SAVE_BYTES;
@@ -182,6 +184,11 @@ impl Arm64Emitter {
                 }
             }
             for inst in &bb.insts {
+                if matches!(&inst.op, SsaOp::RuntimeCall { callee, .. }
+                    if matches!(callee.as_str(), "axiom_strbuf_push_str" | "axiom_strbuf_push_u64" | "axiom_strbuf_push_byte"))
+                {
+                    pushes += 1;
+                }
                 if let SsaOp::ConstStr(ref s) = inst.op {
                     const_strs.insert(inst.id, s.clone());
                 }
@@ -220,6 +227,9 @@ impl Arm64Emitter {
             val_words,
             val_offs,
             alloca_offs,
+            // Each inline append duplicates up to ~40 instructions plus its slow call.
+            // Keep long interpolations on shared runtime helpers.
+            inline_strbuf_pushes: pushes <= 16,
             const_strs,
             const_ints,
             memo_key_off,

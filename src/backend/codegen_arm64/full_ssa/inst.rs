@@ -778,7 +778,7 @@ impl Arm64Emitter {
                     self.emit_store_val_word(layout, inst.id, 0, 0);
                     return Ok(());
                 }
-                if callee == "axiom_strbuf_push_str"
+                if layout.inline_strbuf_pushes && callee == "axiom_strbuf_push_str"
                     && args.len() == 2
                     && (self.jit_mode || self.obj_mode)
                     // The copy ends at a NUL, and only a literal cannot have one inside.
@@ -832,7 +832,8 @@ impl Arm64Emitter {
                     self.words[j_after_slow] = enc_b(j_after_slow, done);
                     return Ok(());
                 }
-                if callee == "axiom_strbuf_push_u64"
+                if layout.inline_strbuf_pushes
+                    && callee == "axiom_strbuf_push_u64"
                     && args.len() == 2
                     && (self.jit_mode || self.obj_mode)
                 {
@@ -886,7 +887,8 @@ impl Arm64Emitter {
                     self.words[j_done] = enc_b(j_done, done);
                     return Ok(());
                 }
-                if callee == "axiom_strbuf_push_byte"
+                if layout.inline_strbuf_pushes
+                    && callee == "axiom_strbuf_push_byte"
                     && args.len() == 2
                     && (self.jit_mode || self.obj_mode)
                 {
