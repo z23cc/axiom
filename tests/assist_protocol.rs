@@ -122,7 +122,8 @@ fn mcp_captures_returns_the_cli_report() {
 fn mcp_check_links_the_standard_library_and_refuses_other_imports() {
     let std = "module m\nimport std_math;\nfn main() -> i64 { std_math::max(1, 2) }";
     let other = "module m\nimport lib;\nfn main() -> u64 { 1 }";
-    let [std, other] = [std, other].map(|source| call("axiom_check", json!({"source":source})));
+    let [std, other] =
+        [std, other].map(|source| call("axiom_check", json!({"source":source,"compact":false})));
     assert_eq!(other["tier0_diagnostics"][0]["code"], "LOAD_ERROR");
     assert_eq!(
         (&std["status"], &other["status"], &other["error"]),
@@ -244,7 +245,7 @@ fn mcp_names_a_test_without_a_check_and_does_not_count_it() {
 fn f() -> u64 { 1 }
 test \"right\" { assert(f() == 1); }
 test \"nothing\" { }";
-    let report = call("axiom_test", json!({"source":source}));
+    let report = call("axiom_test", json!({"source":source,"compact":false}));
     assert_eq!(
         (&report["passed"], &report["failed"]),
         (&json!(1), &json!(0)),
@@ -315,7 +316,7 @@ fn mcp_check_reports_parse_errors_like_the_cli_and_returns_type_errors_normally(
     let check = |source: &str| {
         mcp(
             "tools/call",
-            json!({"name":"axiom_check", "arguments":{"source":source}}),
+            json!({"name":"axiom_check", "arguments":{"source":source,"compact":false}}),
         )
     };
     let source = "module m

@@ -281,7 +281,7 @@ fn run_db_reports_disabled_sqlite_feature_cleanly() {
 fn mcp_parse_error_keeps_stream_usable() {
     use std::{io::Write, process::Stdio};
     let mut child = Command::new(env!("CARGO_BIN_EXE_axiom"))
-        .arg("mcp")
+        .args(["mcp", "--profile", "full"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

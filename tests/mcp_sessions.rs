@@ -25,6 +25,10 @@ impl Mcp {
         }
     }
 
+    fn full() -> Self {
+        Self::start(&["--profile", "full"])
+    }
+
     fn request(&mut self, method: &str, params: Value) -> Value {
         self.id += 1;
         let request = json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params});
@@ -51,6 +55,10 @@ impl Mcp {
                 assert_eq!(schema["type"], "object", "{tool}");
                 assert!(schema["properties"].get("op").is_none(), "{tool}");
                 match op {
+                    "open_workspace" => assert_eq!(schema["required"], json!(["root"])),
+                    "edit_and_verify" => {
+                        assert_eq!(schema["required"], json!(["session", "edits"]))
+                    }
                     "add_fn" => assert_eq!(schema["required"], json!(["session", "code"])),
                     "plan_add_param" => {
                         assert_eq!(
@@ -117,6 +125,7 @@ impl Mcp {
             "checkpoint",
             "commit",
             "dependents",
+            "flush",
             "head",
             "history",
             "impact",
@@ -124,6 +133,7 @@ impl Mcp {
             "observe",
             "observe_transitive",
             "open",
+            "open_workspace",
             "patch",
             "plan_add_param",
             "plan_rename",
@@ -137,17 +147,26 @@ impl Mcp {
             "symbols",
         ];
         if allow_tests {
-            expected.push("test");
+            expected.extend(["edit_and_verify", "test"]);
+            expected.sort_unstable();
         }
         ops.sort_unstable();
         assert_eq!(ops, expected);
     }
 
+    fn tool(&mut self, name: &str, args: Value) -> Value {
+        self.request("tools/call", json!({"name":name,"arguments":args}))
+    }
+
+    fn report(&mut self, name: &str, args: Value) -> Value {
+        let reply = self.tool(name, args);
+        let result = &reply["result"];
+        assert_eq!(result["isError"], false, "{reply}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
     fn call(&mut self, op: &str, args: Value) -> Value {
-        self.request(
-            "tools/call",
-            json!({"name":format!("axiom_session_{op}"),"arguments":args}),
-        )
+        self.tool(&format!("axiom_session_{op}"), args)
     }
 
     fn ok(&mut self, op: &str, args: Value) -> Value {
@@ -173,8 +192,179 @@ fn decode(reply: &Value, ok: bool) -> Value {
 }
 
 #[test]
-fn session_tools_publish_the_guarded_multi_file_preview() {
+fn default_profile_lists_and_dispatches_a_single_session_tool() {
     let mut mcp = Mcp::start(&[]);
+    let list = mcp.request("tools/list", json!({}));
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert!((8..=10).contains(&tools.len()), "{list}");
+    let schema = |name: &str| {
+        &tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name}"))["inputSchema"]
+    };
+    let session = schema("axiom_session");
+    assert!(session["required"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("op")));
+    assert!(tools
+        .iter()
+        .all(|t| !t["name"].as_str().unwrap().starts_with("axiom_session_")));
+    for name in ["axiom_check", "axiom_test", "axiom_impact"] {
+        let props = &schema(name)["properties"];
+        assert_eq!(props["compact"]["type"], "boolean", "{name}");
+        assert_eq!(props["only_errors"]["type"], "boolean", "{name}");
+        assert_eq!(props["focus_symbols"]["type"], "array", "{name}");
+        assert_eq!(props["focus_symbols"]["items"]["type"], "string", "{name}");
+        assert_eq!(props["max_items"]["type"], "integer", "{name}");
+        assert_eq!(props["max_items"]["minimum"], 1, "{name}");
+    }
+
+    let opened = mcp.tool("axiom_session", json!({"op":"open","source":SOURCE}));
+    assert_eq!(decode(&opened, true)["revision"], 0);
+    let hidden = mcp.call("head", json!({}));
+    assert_eq!(hidden["error"]["code"], -32602, "{hidden}");
+    let head = mcp.tool("axiom_session", json!({"op":"head"}));
+    assert_eq!(decode(&head, true)["source"], SOURCE);
+}
+
+#[test]
+fn invalid_profile_is_rejected_before_serving_requests() {
+    let output = Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .args(["mcp", "--profile", "unknown"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("profile"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn report_filters_reject_invalid_types_and_nonpositive_limits() {
+    let mut mcp = Mcp::start(&[]);
+    for tool in ["axiom_check", "axiom_test", "axiom_impact"] {
+        for mut args in [
+            json!({"compact":"true"}),
+            json!({"only_errors":1}),
+            json!({"focus_symbols":"amount"}),
+            json!({"focus_symbols":["amount",1]}),
+            json!({"max_items":0}),
+            json!({"max_items":-1}),
+            json!({"max_items":1.5}),
+        ] {
+            args["source"] = json!(SOURCE);
+            if tool == "axiom_impact" {
+                args["symbol"] = json!("amount");
+            }
+            let reply = mcp.tool(tool, args.clone());
+            assert_eq!(reply["error"]["code"], -32602, "{tool} {args}: {reply}");
+        }
+    }
+}
+
+#[test]
+fn compact_check_keeps_errors_and_only_requested_symbols() {
+    let mut mcp = Mcp::start(&[]);
+    let source = "module demo
+fn amount() -> u64 ensures |r| { r == 1 } { 1 }
+fn total() -> u64 { amount() }";
+    let compact = mcp.report("axiom_check", json!({"source":source}));
+    assert_eq!(compact["status"], "OK", "{compact}");
+    assert!(compact.get("symbols").is_none(), "{compact}");
+    assert!(compact["proof_rechecks"][0].is_null(), "{compact}");
+    let full = mcp.report("axiom_check", json!({"source":source,"compact":false}));
+    assert_eq!(full["proof_rechecks"][0]["result"], "AGREES", "{full}");
+    assert_eq!(full["symbols"].as_array().unwrap().len(), 2);
+    let focused = mcp.report(
+        "axiom_check",
+        json!({"source":source,"focus_symbols":["total"]}),
+    );
+    assert_eq!(focused["symbols"].as_array().unwrap().len(), 1);
+    assert_eq!(focused["symbols"][0]["name"], "total");
+    let errors = mcp.report(
+        "axiom_check",
+        json!({"source":source,"compact":false,"only_errors":true}),
+    );
+    assert!(errors["proof_rechecks"][0].is_null(), "{errors}");
+
+    let bad = "module demo\nfn amount() -> u64 { \"text\" }\nfn total() -> u64 { false }";
+    let report = mcp.report("axiom_check", json!({"source":bad}));
+    assert_eq!(report["tier0_diagnostics"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        report["tier0_diagnostics"][0]["code"], "RETURN_TYPE_MISMATCH",
+        "{report}"
+    );
+    let limited = mcp.report("axiom_check", json!({"source":bad,"max_items":1}));
+    assert_eq!(limited["tier0_diagnostics"].as_array().unwrap().len(), 1);
+    assert_eq!(limited["truncated"], true, "{limited}");
+}
+
+#[test]
+fn compact_test_keeps_failures_and_marks_truncation() {
+    let mut mcp = Mcp::start(&[]);
+    let source = r#"module demo
+fn amount() -> u64 { 10 }
+test "right" { assert(amount() == 10); }
+test "first" { assert(amount() == 11); }
+test "second" { assert(amount() == 12); }
+test "empty" { }"#;
+    let compact = mcp.report("axiom_test", json!({"source":source}));
+    assert!(compact.get("passed").is_none(), "{compact}");
+    assert_eq!(compact["failures"].as_array().unwrap().len(), 2);
+    let full = mcp.report("axiom_test", json!({"source":source,"compact":false}));
+    assert_eq!(full["passed"], 1);
+    assert_eq!(full["failed"], 2);
+    assert_eq!(full["without_a_check"], json!(["empty"]));
+    assert_eq!(full["failures"], compact["failures"]);
+    let errors = mcp.report("axiom_test", json!({"source":source,"only_errors":true}));
+    assert!(errors.get("without_a_check").is_none(), "{errors}");
+    assert_eq!(errors["failures"], full["failures"]);
+    let focused = mcp.report(
+        "axiom_test",
+        json!({"source":source,"focus_symbols":["second"]}),
+    );
+    assert_eq!(focused["failures"], json!([full["failures"][1]]));
+    let limited = mcp.report("axiom_test", json!({"source":source,"max_items":1}));
+    assert_eq!(limited["failures"], json!([full["failures"][0]]));
+    assert_eq!(limited["truncated"], true, "{limited}");
+}
+
+#[test]
+fn compact_impact_keeps_affected_callers_and_tests() {
+    let mut mcp = Mcp::start(&[]);
+    let source = r#"module demo
+fn amount() -> u64 { 10 }
+fn total() -> u64 { amount() }
+fn subtotal() -> u64 { amount() }
+test "affected" { assert(total() == 10); }
+test "unrelated" { assert(true); }"#;
+    let mut impact = |mut options: Value| {
+        options["source"] = json!(source);
+        options["symbol"] = json!("amount");
+        mcp.report("axiom_impact", options)
+    };
+    let compact = impact(json!({}));
+    assert_eq!(compact["direct_callers"], json!(["subtotal", "total"]));
+    assert_eq!(compact["affected_tests"], json!(["affected"]));
+    assert!(compact.get("repo_tokens_est").is_none(), "{compact}");
+    let full = impact(json!({"compact":false}));
+    assert!(full["repo_tokens_est"].is_u64(), "{full}");
+    assert_eq!(full["direct_callers"], compact["direct_callers"]);
+    let errors = impact(json!({"only_errors":true}));
+    assert_eq!(errors, json!({"symbol":"amount","found":true}));
+    let focused = impact(json!({"focus_symbols":["subtotal"]}));
+    assert_eq!(focused["direct_callers"], json!(["subtotal"]));
+    let limited = impact(json!({"max_items":1}));
+    assert_eq!(limited["direct_callers"], json!(["subtotal"]));
+    assert_eq!(limited["truncated"], true, "{limited}");
+}
+
+#[test]
+fn session_tools_publish_the_guarded_multi_file_preview() {
+    let mut mcp = Mcp::full();
     mcp.check_tools(false);
     let mut files = json!({
         "main.ax":"module app\nimport prices;\nfn total() -> u64 { prices::amount() }\n",
@@ -249,7 +439,7 @@ fn draft(mcp: &mut Mcp) {
 
 #[test]
 fn plan_rename_leaves_the_draft_clean_and_predicts_the_migration_digest() {
-    let mut mcp = Mcp::start(&[]);
+    let mut mcp = Mcp::full();
     let source = "module demo\nfn fee() -> u64 { 2 }\nfn total() -> u64 { fee() }\nfn subtotal() -> u64 { fee() }\n";
     mcp.ok("open", json!({"source":source}));
     let session = json!({"session":"a"});
@@ -295,7 +485,7 @@ fn plan_rename_leaves_the_draft_clean_and_predicts_the_migration_digest() {
 
 #[test]
 fn plan_add_param_appends_a_literal_and_predicts_the_migration_digest() {
-    let mut mcp = Mcp::start(&[]);
+    let mut mcp = Mcp::full();
     let source = "module demo\nfn fee(x: u64) -> u64 { x }\nfn total() -> u64 { fee(3) }\n";
     mcp.ok("open", json!({"source":source}));
     let session = json!({"session":"a"});
@@ -342,7 +532,7 @@ fn plan_add_param_appends_a_literal_and_predicts_the_migration_digest() {
 
 #[test]
 fn migrate_fn_uses_draft_dependents_and_stages_the_caller_edits_together() {
-    let mut mcp = Mcp::start(&[]);
+    let mut mcp = Mcp::full();
     let source = "module demo\nfn fee() -> u64 { 2 }\nfn subtotal() -> u64 { fee() }\nfn total() -> u64 { subtotal() }\n";
     mcp.ok("open", json!({"source":source}));
     mcp.ok("begin", json!({"session":"a"}));
@@ -396,7 +586,7 @@ fn migrate_fn_uses_draft_dependents_and_stages_the_caller_edits_together() {
 
 #[test]
 fn restore_body_stages_an_older_body_without_replacing_the_head() {
-    let mut mcp = Mcp::start(&[]);
+    let mut mcp = Mcp::full();
     draft(&mut mcp);
     let saved = mcp.ok("checkpoint", json!({}));
     let args = json!({"session":"a","name":"amount","checkpoint":saved["checkpoint"]});
@@ -414,7 +604,7 @@ fn restore_body_stages_an_older_body_without_replacing_the_head() {
 
 #[test]
 fn history_lists_only_published_commits_and_checks_page_size() {
-    let mut mcp = Mcp::start(&[]);
+    let mut mcp = Mcp::full();
     draft(&mut mcp);
     let empty = mcp.ok("history", json!({}));
     assert_eq!(empty["head_revision"], 0);
@@ -434,7 +624,7 @@ fn history_lists_only_published_commits_and_checks_page_size() {
 
 #[test]
 fn session_tools_reject_disabled_tests_and_op_overrides_and_preserve_errors() {
-    let mut mcp = Mcp::start(&[]);
+    let mut mcp = Mcp::full();
     draft(&mut mcp);
     let disabled = mcp.call("test", json!({"session":"a"}));
     assert_eq!(disabled["error"]["code"], -32602, "{disabled}");
@@ -461,7 +651,7 @@ fn session_tools_reject_disabled_tests_and_op_overrides_and_preserve_errors() {
 #[cfg(unix)]
 #[test]
 fn allow_tests_runs_the_draft_without_publishing_it() {
-    let mut mcp = Mcp::start(&["--allow-tests"]);
+    let mut mcp = Mcp::start(&["--profile", "full", "--allow-tests"]);
     mcp.check_tools(true);
     draft(&mut mcp);
     let session = json!({"session":"a"});
@@ -479,7 +669,7 @@ fn allow_tests_runs_the_draft_without_publishing_it() {
 
 #[test]
 fn declaration_edits_round_trip_through_mcp() {
-    let mut mcp = Mcp::start(&[]);
+    let mut mcp = Mcp::full();
     mcp.ok(
         "open",
         json!({"source":"module demo\nfn keep() -> u64 { 1 }\n"}),
@@ -509,7 +699,7 @@ fn declaration_edits_round_trip_through_mcp() {
 
 #[test]
 fn independent_entry_additions_can_share_an_mcp_base() {
-    let mut mcp = Mcp::start(&[]);
+    let mut mcp = Mcp::full();
     mcp.ok("open", json!({"source":"module app"}));
     for name in ["alpha", "beta", "guarded"] {
         let base = mcp.ok("begin", json!({"session":name}));

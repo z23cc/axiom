@@ -793,7 +793,7 @@ fn main() -> u64 uses { Console } { Console.print(\"hello\", 1); 1 }
     fn an_endless_program_in_a_server_ends_at_the_limit_of_a_program() {
         let folder = temp_folder();
         let child = Command::new(env!("CARGO_BIN_EXE_axiom"))
-            .arg("mcp")
+            .args(["mcp", "--profile", "full"])
             .current_dir(&folder)
             .env("TMPDIR", &*folder)
             .stdin(Stdio::piped())

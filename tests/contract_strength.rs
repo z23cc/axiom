@@ -126,6 +126,8 @@ fn mcp_exposes_the_same_checks_even_on_a_warm_proof_cache() {
     {
         let args = if *tool == "axiom_audit_diff" {
             json!({"old_source":WEAK,"new_source":WEAK,"check_strength":true})
+        } else if *tool == "axiom_check" {
+            json!({"source":WEAK,"check_strength":true,"compact":false})
         } else {
             json!({"source":WEAK,"check_strength":true})
         };

@@ -162,7 +162,7 @@ fn a_tournament_has_a_stack_for_a_deep_candidate() {
         "arguments": {"source": source, "fn_name": "f", "candidates": [body]},
     }});
     let mut mcp = Command::new(env!("CARGO_BIN_EXE_axiom"))
-        .arg("mcp")
+        .args(["mcp", "--profile", "full"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

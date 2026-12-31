@@ -76,7 +76,7 @@ struct Mcp {
 
 impl Mcp {
     fn start() -> Mcp {
-        let mut server = Server::start(&["mcp"]);
+        let mut server = Server::start(&["mcp", "--profile", "full"]);
         let input = server.child.stdin.take().unwrap();
         let output = BufReader::new(server.child.stdout.take().unwrap());
         let (sender, lines) = channel();
@@ -461,7 +461,7 @@ fn mcp_check_runs_proven_functions() {
     let mut mcp = Mcp::start();
     let source = "module m\nfn f() -> u64 ensures |r| { r == 1 } { 1 }";
     mcp.send(&json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
-        "params":{"name":"axiom_check", "arguments":{"source":source}}}));
+        "params":{"name":"axiom_check", "arguments":{"source":source,"compact":false}}}));
     let report = answer(&mcp.line());
     let row = &report["proof_rechecks"][0];
     assert_eq!(row["fn"], "f", "{report}");
