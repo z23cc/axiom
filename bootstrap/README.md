@@ -45,7 +45,7 @@ sh bootstrap/compare-seed.sh "$PWD/target/debug/axiom" "$PWD/target/bootstrap/ax
 ```
 
 The subset supports pure modules, multiple `ensures` clauses sharing one
-result binding, boolean `if` expressions in contracts and exhaustive two-arm
+result binding, scalar `if` expressions in functions and contracts and exhaustive two-arm
 boolean `match` at the end of a function. The rebuild runs
 `examples/pure_core.ax` and checks that it returns 42.
 
@@ -64,7 +64,7 @@ the caller to mutate the vector again after the call. Temporary arguments,
 escaping borrows and mutation through a borrowed parameter are rejected.
 
 The LLVM backend also supports signed 64-bit integers and named structs
-with `u64` and `bool` fields. Ordinary functions pass and return structs by
+with `u64`, `bool` and other named struct fields. Recursive layouts are rejected. Ordinary functions pass and return structs by
 value. Bind a returned struct to a local variable before reading its fields. Signed arithmetic and structs are
 outside the self-hosted prover's supported subset.
 

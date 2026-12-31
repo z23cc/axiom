@@ -1276,7 +1276,7 @@ fn check_fn(fi: u64)
         // Each concrete instance needs its own tree, parsed outside the caller.
         State[0].pos = AstNodes[AstNodes[def].e].tok;
         Fns[fi].first_node = AstNodes.len();
-        let body = parse_block(true);
+        let body = parse_block(Fns[fi].ret);
         Fns[fi].body = body;
         Fns[fi].last_node = AstNodes.len();
     }

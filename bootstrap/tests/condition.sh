@@ -71,10 +71,10 @@ postcondition call_in_dead_arm rejected \
 
 cat >"$src" <<'AX'
 module condition
-fn main() -> u64 {
+fn main() -> u64 ensures |r| { r == 1 } {
     let result = if true { true } else { false };
     if result { return 1; }
     0
 }
 AX
-verify runtime_expression rejected
+verify runtime_expression proven
