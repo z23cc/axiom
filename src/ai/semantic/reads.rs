@@ -1,9 +1,26 @@
 use super::Transaction;
-use crate::ai::program::Program;
+use crate::ai::program::{Loaded, Program};
 use crate::ast::Item;
 use crate::frontend::fn_key::item_keys;
 
 impl Transaction {
+    pub(super) fn workspace_name(&self, loaded: &Loaded, joined: &str) -> Option<&str> {
+        let qualified = loaded.qualified_name(joined)?;
+        self.require_function(&qualified).ok().map(|(key, _)| key)
+    }
+
+    pub(super) fn item_symbols(&self, loaded: &Loaded) -> Vec<Option<&str>> {
+        loaded
+            .whole()
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::Fn(f) => self.workspace_name(loaded, &f.name),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Pin the root and all workspace functions reachable in the current draft.
     /// The compiler's conservative graph includes mentions in contracts and types.
     /// Returns the canonical names for this observation in sorted order.
@@ -11,15 +28,7 @@ impl Transaction {
         let (root, _) = self.require_function(name)?;
         let loaded = Program::load_virtual(self.base.snapshot.entry(), self.files())?;
         let module = loaded.whole();
-        let symbols: Vec<_> = module
-            .items
-            .iter()
-            .map(|item| {
-                let Item::Fn(f) = item else { return None };
-                let qualified = loaded.qualified_name(&f.name)?;
-                self.require_function(&qualified).ok().map(|(key, _)| key)
-            })
-            .collect();
+        let symbols = self.item_symbols(&loaded);
         let start = symbols
             .iter()
             .position(|&key| key == Some(root))

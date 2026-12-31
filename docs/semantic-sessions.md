@@ -105,10 +105,11 @@ Set the MCP command to `python3` and pass two arguments, the absolute path
 to `examples/semantic_mcp.py` and the socket path. The bridge connects once.
 It exposes the session operations below as tools with the same names and
 arguments except for `op`. Initialization, checkpoint and restore stay with
-the operator. The bridge is separate from the compiler's `axiom mcp`.
+the operator. The bridge
+is separate from the compiler's `axiom mcp`.
 
 Start with `begin`, discover names with `symbols`, then read and pin a
-function with `symbol`. After a `patch`, use `preview` or `test` and pass
+function with `symbol`. After a `patch`, inspect callers with `impact`, use `preview` or `test` and pass
 the two guards plus a fresh `commit_id` to `commit`. Check `success` on test
 results even if the tool call succeeded. On `connection_lost`, restart
 the bridge and check `receipt` before retrying. The bridge never silently
@@ -201,6 +202,7 @@ session ends.
 | `add_test` | `session`, `code` containing one named test | `cache_hits` for this draft check |
 | `batch` | `session` and `edits` with `fn_name` and `code` for each body | `cache_hits` for the combined draft |
 | `symbols` | `session` | Sorted canonical function names in `symbols` and `base_revision` |
+| `impact` | `session` | `base_revision`, `writes`, `direct_callers`, `transitive_callers`, `proofs` and `conservative` |
 | `symbol` | `session`, `name` | Draft declaration `code`, canonical `name`, source `path`, base `version` and `base_revision` |
 | `observe_transitive` | `session`, `name` | Sorted canonical function names in `observed` |
 | `observe` | `session`, `name` of a top-level function to pin | None |
@@ -264,6 +266,53 @@ module name can add an observation and cause an extra conflict. For
 example, a module named `main` can cause `main()` and its helpers to be
 observed even from an unrelated function. It cannot infer
 assumptions outside the program or track external data.
+
+## Inspect a private draft's impact
+
+Send `{"op":"impact","session":"a"}` after staging edits. For example,
+changing a contracted fee function while preserving its contract can return
+the following result when `total` calls `fee`.
+
+```json
+{
+  "ok": true,
+  "base_revision": 0,
+  "writes": ["fee"],
+  "conservative": true,
+  "direct_callers": ["total"],
+  "transitive_callers": ["total"],
+  "proofs": {
+    "fee": {"before":"PROVEN","after":"PROVEN","inputs_changed":true},
+    "total": {"before":"PROVEN","after":"PROVEN","inputs_changed":false}
+  }
+}
+```
+
+The three lists use sorted, unique canonical names. `writes` includes every
+function written by this transaction, even if later edits restored its body.
+An empty or test-only draft has empty lists and an empty `proofs` object.
+The caller lists exclude all writes. Direct callers reference a write in one
+step. Transitive callers include direct callers and all further workspace
+functions reached by following references backwards through the draft.
+
+`conservative` is always true. This uses the same compiler item references
+as `observe_transitive`, including references through non-function items.
+Names in contracts, types or strings can introduce extra edges. The lists
+describe possible dependencies within the linked workspace. They cannot
+predict runtime calls, external consumers, test coverage or cache misses.
+
+`proofs` covers writes and callers. `before` and `after` are Tier 1 statuses
+for the base and draft respectively (`PROVEN`, `UNCHECKED`, `FALLBACK_SIM`
+or `PROOF_FAILED`). A missing result is `null`, including the base of a new
+function. `UNCHECKED` supplies no proof. `inputs_changed` compares verifier
+cache keys, including whether a key is present. A changed key can still
+produce the same status. The query checks both versions using private cache
+copies and may invoke the solver for uncached results.
+
+The query leaves observations, draft, caches and publication state untouched.
+It uses the session's own base even if another writer has committed. Use
+`rebase` to refresh that base, `observe` to pin assumptions, and `preview`
+with commit guards to review the candidate for publication.
 
 ## Find affected functions without downloading source
 

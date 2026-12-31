@@ -1,0 +1,160 @@
+use axiom::ai::semantic::{protocol::Sessions, Workspace};
+use axiom::patch::PatchOp;
+use serde_json::{json, Value};
+
+fn replace(name: &str, body: &str) -> PatchOp {
+    PatchOp::ReplaceBody {
+        fn_name: name.into(),
+        body_src: body.into(),
+    }
+}
+
+fn ok(client: &mut Sessions, request: Value) -> Value {
+    let reply = client.handle(&request);
+    assert_eq!(reply["ok"], true, "{request} returned {reply}");
+    reply
+}
+
+#[test]
+fn protocol_follows_aliased_references_and_distinguishes_proof_reuse() {
+    let mut client = Sessions::default();
+    let files = json!({
+        "main.ax": "module app
+            import prices as p;
+            import backup as b;
+            fn subtotal() -> u64 ensures |r| { r <= 2 } { p::fee() }
+            fn total() -> u64 { subtotal() + subtotal() }
+            fn spare() -> u64 { b::fee() }",
+        "prices.ax": "module rates\npub fn fee() -> u64 ensures |r| { r <= 2 } { 1 }",
+        "backup.ax": "module other\npub fn fee() -> u64 { 10 }",
+    });
+    ok(
+        &mut client,
+        json!({"op":"open","entry":"main.ax","files":files}),
+    );
+    let query = json!({"op":"impact","session":"s"});
+    assert_eq!(client.handle(&query)["error"]["code"], "unknown_session");
+    ok(&mut client, json!({"op":"begin","session":"s"}));
+    assert_eq!(ok(&mut client, query.clone())["writes"], json!([]));
+    let edit = json!({"op":"patch","session":"s","kind":"replace_body",
+                      "fn_name":"rates::fee","code":"{ 2 }"});
+    ok(&mut client, edit.clone());
+    let impact = ok(&mut client, query.clone());
+    assert_eq!(impact["base_revision"], 0);
+    assert_eq!(impact["conservative"], true);
+    assert_eq!(impact["writes"], json!(["rates::fee"]));
+    assert_eq!(impact["direct_callers"], json!(["subtotal"]));
+    assert_eq!(impact["transitive_callers"], json!(["subtotal", "total"]));
+    let proofs = &impact["proofs"];
+    assert_eq!(proofs.as_object().unwrap().len(), 3);
+    assert_eq!(
+        proofs["rates::fee"],
+        json!({"before":"PROVEN","after":"PROVEN","inputs_changed":true})
+    );
+    assert_eq!(
+        proofs["subtotal"],
+        json!({"before":"PROVEN","after":"PROVEN","inputs_changed":false})
+    );
+    assert_eq!(proofs["total"]["after"], "UNCHECKED");
+    let mut bad = edit;
+    bad["code"] = json!("{ 3 }");
+    assert_eq!(client.handle(&bad)["error"]["code"], "rejected");
+    assert_eq!(ok(&mut client, query.clone()), impact);
+    assert_eq!(
+        ok(&mut client, json!({"op":"commit","session":"s"}))["revision"],
+        1
+    );
+    assert_eq!(client.handle(&query)["error"]["code"], "unknown_session");
+}
+
+#[test]
+fn query_keeps_the_private_base_and_does_not_pin_callers_or_change_publication() {
+    let ws = Workspace::new(
+        "module demo
+        type Pct = u64 where self <= 100;
+        fn rate() -> u64 { 1 }
+        fn client() -> u64 { rate() }
+        fn other() -> u64 { 0 }"
+            .into(),
+    )
+    .unwrap();
+    let mut tx = ws.begin();
+    tx.patch(replace("demo::rate", "{ let p: Pct = 80; p }"))
+        .unwrap();
+    let hits = tx.cache_hits();
+    let files = tx.files().clone();
+    let head = ws.checkpoint();
+    let impact = tx.impact().unwrap();
+    assert_eq!(
+        impact["proofs"]["rate"],
+        json!({"before":"UNCHECKED","after":"PROVEN","inputs_changed":true})
+    );
+    assert_eq!(impact["direct_callers"], json!(["client"]));
+    assert_eq!(tx.files(), &files);
+    assert_eq!(tx.cache_hits(), hits);
+    assert_eq!(ws.checkpoint(), head);
+
+    let mut concurrent = ws.begin();
+    concurrent.patch(replace("client", "{ 3 }")).unwrap();
+    ws.commit(concurrent).unwrap();
+    assert_eq!(tx.impact().unwrap(), impact);
+    let preview = ws.preview(&tx).unwrap();
+    ws.rebase(&mut tx).unwrap();
+    let refreshed = tx.impact().unwrap();
+    assert_eq!(refreshed["base_revision"], 1);
+    assert_eq!(refreshed["transitive_callers"], json!([]));
+    let committed = ws.commit_if_head(tx, 1).unwrap();
+    assert_eq!(committed.content_digest(), preview.content_digest());
+    assert_eq!(committed.version("client"), Some(1));
+    assert_eq!(committed.version("rate"), Some(2));
+}
+
+#[test]
+fn batch_cycles_and_repeated_writes_have_one_sorted_result_per_function() {
+    let ws = Workspace::new(
+        "module demo
+        fn leaf() -> u64 { cycle() }
+        fn cycle() -> u64 { leaf() }
+        fn mid() -> u64 { cycle() }
+        fn top() -> u64 { mid() }
+        fn also() -> u64 { leaf() + mid() }"
+            .into(),
+    )
+    .unwrap();
+    let mut tx = ws.begin();
+    tx.patch(PatchOp::Batch(vec![
+        replace("mid", "{ cycle() + 1 }"),
+        replace("leaf", "{ cycle() + 1 }"),
+    ]))
+    .unwrap();
+    tx.patch(replace("leaf", "{ cycle() }")).unwrap();
+    let impact = tx.impact().unwrap();
+    assert_eq!(impact["writes"], json!(["leaf", "mid"]));
+    assert_eq!(impact["direct_callers"], json!(["also", "cycle", "top"]));
+    assert_eq!(impact["transitive_callers"], impact["direct_callers"]);
+    assert_eq!(impact["proofs"]["leaf"]["inputs_changed"], false);
+}
+
+#[test]
+fn new_functions_have_no_base_proof_and_tests_do_not_claim_function_writes() {
+    let ws = Workspace::new("module demo\nfn f() -> u64 { 1 }".into()).unwrap();
+    let mut tx = ws.begin();
+    tx.patch(PatchOp::AddFn {
+        fn_src: "fn g() -> u64 { f() }".into(),
+    })
+    .unwrap();
+    let impact = tx.impact().unwrap();
+    assert_eq!(impact["writes"], json!(["g"]));
+    assert_eq!(
+        impact["proofs"],
+        json!({"g":{"before":null,"after":"UNCHECKED","inputs_changed":true}})
+    );
+    let mut tests = ws.begin();
+    tests
+        .patch(PatchOp::AddTest {
+            test_src: r#"test "check" { assert(f() == 1); }"#.into(),
+        })
+        .unwrap();
+    assert_eq!(tests.impact().unwrap(), ws.begin().impact().unwrap());
+    assert_eq!(ws.commit(tests).unwrap().revision(), 1);
+}

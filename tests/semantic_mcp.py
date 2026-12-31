@@ -95,6 +95,7 @@ class SemanticMcp(unittest.TestCase):
             ("add_test", dict(SESSION, code='test "value" { assert(true); }')),
             ("batch", dict(SESSION, edits=[BODY])),
             ("rebase", SESSION),
+            ("impact", SESSION),
             ("preview", SESSION),
             ("test", SESSION),
             ("commit", GUARDS),

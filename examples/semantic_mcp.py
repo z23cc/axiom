@@ -69,6 +69,7 @@ TOOLS = {
     "add_test": ("Append a named test to the entry module.", fields(session=TEXT, code=TEXT)),
     "batch": ("Stage body replacements together in one draft check.", BATCH),
     "rebase": ("Replay the draft on the latest head without publishing.", SESSION),
+    "impact": ("Inspect draft callers and proof changes relative to the private base.", SESSION),
     "preview": ("Review the candidate, head_revision and digest before publishing.", SESSION),
     "test": ("Run trusted candidate tests on an enabled server. Check success.", SESSION),
     "commit": (

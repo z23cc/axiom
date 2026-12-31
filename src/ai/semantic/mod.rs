@@ -4,6 +4,7 @@
 
 mod checkpoint;
 mod holes;
+mod impact;
 pub mod protocol;
 mod reads;
 #[cfg(unix)]
