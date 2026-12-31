@@ -594,7 +594,7 @@ impl LlvmCodegen<'_> {
         Ok(ir)
     }
 
-    fn pack_val_to_i64_words(
+    pub(super) fn pack_val_to_i64_words(
         &mut self,
         reg: &str,
         ty: &TypeExpr,
@@ -644,7 +644,7 @@ impl LlvmCodegen<'_> {
         out.push(self.box_ty_to_i64(reg, unwrapped, ir));
     }
 
-    fn unpack_variant_words_to_ty(
+    pub(super) fn unpack_variant_words_to_ty(
         &mut self,
         base_reg: &str,
         typestate: &str,

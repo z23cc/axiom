@@ -1,11 +1,49 @@
 //! LLVM library entry points and their matching C declarations.
 use super::codegen_llvm as llvm;
-use crate::ast::{FnDef, Item, Module, ParamMode, TypeExpr};
+use crate::ast::{Item, Module, TypeExpr};
 use crate::util::own_folder::Scratch;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+
+// Specialization erases security labels and refinements. Reject them
+// while they are still visible, including behind a record or Result.
+fn check_source_type(
+    module: &Module,
+    ty: &TypeExpr,
+    seen: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let fail = || format!("unsupported C ABI type '{}'", ty.display());
+    match ty {
+        TypeExpr::Secret(..) | TypeExpr::Tainted(_) => return Err(fail()),
+        TypeExpr::Named(n) if seen.insert(n.clone()) => {
+            if let Some((base, args)) = crate::opt::generic_types::parse_generic_inst_str(n) {
+                if base != "Result" {
+                    return Err(fail());
+                }
+                for arg in args {
+                    check_source_type(module, &arg, seen)?;
+                }
+            } else if n != "Bytes" {
+                for item in &module.items {
+                    match item {
+                        Item::TypeAlias(a) if a.name == *n => return Err(fail()),
+                        Item::Struct(s) if s.name == *n => {
+                            for field in &s.fields {
+                                check_source_type(module, &field.ty, seen)?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
 
 pub(crate) fn build(
     module: &Module,
@@ -14,25 +52,28 @@ pub(crate) fn build(
     is_static: bool,
     inputs: &[OsString],
 ) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for item in &module.items {
+        if let Item::Fn(f) = item {
+            if exports.contains(&f.name) {
+                for ty in f.params.iter().map(|p| &p.ty).chain([&f.ret_ty]) {
+                    check_source_type(module, ty, &mut seen)
+                        .map_err(|reason| format!("cannot export '{}': {reason}", f.name))?;
+                }
+            }
+        }
+    }
     let mut header = String::from(
         "#pragma once\n#include <stdint.h>\n#include <stdbool.h>\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n",
     );
-    let mut wrappers = String::new();
-    for name in exports {
-        let function = module
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Item::Fn(f) if f.name == *name => Some(f),
-                _ => None,
-            })
-            .ok_or_else(|| format!("unknown export '{name}'"))?;
-        emit_export(function, &mut header, &mut wrappers)
-            .map_err(|reason| format!("cannot export '{name}': {reason}"))?;
-    }
+    let ir = llvm::emit_module(
+        module,
+        &Default::default(),
+        None,
+        Some((exports, &mut header)),
+    )?
+    .0;
     header.push_str("#ifdef __cplusplus\n}\n#endif\n");
-
-    let ir = llvm::emit_module(module, &Default::default(), None, Some(&wrappers))?.0;
     let scratch = Scratch::new()?;
     let dir = scratch.path();
     let source = dir.join("library.ll");
@@ -102,85 +143,5 @@ fn archive(dir: &Path, object: &Path, output: &Path) -> Result<(), String> {
         ));
     }
     fs::copy(&archive, output).map_err(|e| format!("writing {}: {e}", output.display()))?;
-    Ok(())
-}
-
-fn scalar(ty: &TypeExpr) -> Result<(&'static str, &'static str), String> {
-    match ty {
-        TypeExpr::U64 => Ok(("uint64_t", "i64")),
-        TypeExpr::I64 => Ok(("int64_t", "i64")),
-        TypeExpr::F64 => Ok(("double", "double")),
-        TypeExpr::Bool => Ok(("bool", "i1")),
-        _ => Err(format!(
-            "unsupported C ABI type '{}', expected u64, i64, f64 or bool",
-            ty.display()
-        )),
-    }
-}
-
-fn emit_export(f: &FnDef, header: &mut String, wrappers: &mut String) -> Result<(), String> {
-    let name = &f.name;
-    const RESERVED: &str =
-        "auto break case char const continue default do double else enum extern \
-        float for goto if inline int long register restrict return short signed sizeof static \
-        struct switch typedef union unsigned void volatile while bool true false alignas alignof \
-        constexpr nullptr static_assert thread_local typeof typeof_unqual int64_t uint64_t";
-    if !name.starts_with(|c: char| c.is_ascii_alphabetic())
-        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        || name.starts_with("axiom_")
-        || RESERVED.split_whitespace().any(|word| word == name)
-    {
-        return Err("invalid or reserved C symbol".into());
-    }
-
-    let mut c_params = Vec::new();
-    let mut params = Vec::new();
-    let mut args = Vec::new();
-    for (i, p) in f.params.iter().enumerate() {
-        if p.mode != ParamMode::Read {
-            return Err(format!("parameter '{}' must be passed by value", p.name));
-        }
-        let (c, ir) = scalar(&p.ty)?;
-        let attr = if p.ty == TypeExpr::Bool {
-            " zeroext"
-        } else {
-            ""
-        };
-        c_params.push(format!("{c} arg{i}"));
-        params.push(format!("{ir}{attr} %arg{i}"));
-        args.push(format!("{ir} %arg{i}"));
-    }
-    if c_params.is_empty() {
-        c_params.push("void".into());
-    }
-
-    // Axiom represents unit as a word. A C caller expects no result.
-    let (c, result, body) = if f.ret_ty == TypeExpr::Unit {
-        (
-            "void",
-            "void".into(),
-            format!("call i64 @axiom_fn_{name}({})\n  ret void", args.join(", ")),
-        )
-    } else {
-        let (c, ir) = scalar(&f.ret_ty)?;
-        let attr = if f.ret_ty == TypeExpr::Bool {
-            "zeroext "
-        } else {
-            ""
-        };
-        (
-            c,
-            format!("{attr}{ir}"),
-            format!(
-                "%result = call {ir} @axiom_fn_{name}({})\n  ret {ir} %result",
-                args.join(", ")
-            ),
-        )
-    };
-    header.push_str(&format!("{c} {name}({});\n", c_params.join(", ")));
-    wrappers.push_str(&format!(
-        "define {result} @{name}({}) {{\nentry:\n  {body}\n}}\n\n",
-        params.join(", ")
-    ));
     Ok(())
 }

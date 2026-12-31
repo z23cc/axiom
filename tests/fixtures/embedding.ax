@@ -1,0 +1,35 @@
+module embedding
+
+pub struct Point { pub x: i64, pub active: bool, pub scale: f64 }
+
+fn ax_read(data: Bytes, text: str) -> u64 {
+    if data.len() == 0 { return Str.len(text); }
+    if !Str.eq(text, "é") { return 0; }
+    data.len() * 1000 + data.get(data.len() - 1)
+}
+
+fn ax_shift(point: Point) -> Point {
+    new Point { x: point.x + 1, active: !point.active, scale: point.scale * 2.0 }
+}
+
+fn ax_adjust(value: Result<i64, u64>) -> Result<i64, u64> {
+    match value {
+        Ok(n) => Ok(n + 1),
+        Err(e) if e == 0 => Ok(42),
+        Err(e) => Err(e - 1),
+    }
+}
+
+fn ax_try_shift(value: Result<Point, u64>) -> Result<Point, u64> {
+    match value {
+        Ok(p) => Ok(ax_shift(p)),
+        Err(e) => Err(e),
+    }
+}
+
+fn helper(a: i64, b: i64) -> i64 { a + b }
+fn ax_add(a: i64, b: i64) -> i64 { helper(a, b) }
+fn ax_flip(b: bool) -> bool { b == false }
+fn ax_scale(x: f64) -> f64 { x * 2.0 }
+fn ax_word(x: u64) -> u64 { x }
+fn ax_noop() -> unit {}

@@ -1,4 +1,5 @@
 mod c_abi;
+mod exports;
 mod operations;
 mod ssa;
 
@@ -61,7 +62,7 @@ pub(super) fn emit_module(
     m_in: &Module,
     proven_fns: &BTreeSet<String>,
     debug_source: Option<&Path>,
-    library_wrappers: Option<&str>,
+    library_wrappers: Option<(&[String], &mut String)>,
 ) -> Result<(String, usize, usize, Vec<String>, OptStats, Vec<String>), String> {
     // 1. Run Zero-Cost Specialization (monomorphize generic fns & statically inline effect handlers!)
     // 2. Run E-Graph Equality Saturation + SoA/Metal GPU Kernel Fusion pass!
@@ -177,8 +178,8 @@ pub(super) fn emit_module(
     }
 
     // 4. Emit C entry point `main(argc, argv)` if Axiom module defines `fn main()`
-    if let Some(wrappers) = library_wrappers {
-        body_ir.push_str(wrappers);
+    if let Some((exports, header)) = library_wrappers {
+        cg.emit_exports(exports, header, &mut body_ir, &lowering)?;
     } else if let Some(main_f) = cg.fns.get("main") {
         let shown = crate::backend::shown_result(main_f)?;
         let ret_ty = cg.llvm_ty(&main_f.ret_ty);

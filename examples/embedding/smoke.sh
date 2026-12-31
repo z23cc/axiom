@@ -13,11 +13,11 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-embedding.XXXXXXXX")
 trap 'rm -rf "$out"' EXIT
 mkdir "$out/shared" "$out/static"
 
-"$axiom" build "$src/add.ax" --emit shared --export ax_add -o "$out/shared/libadd.$suffix"
+"$axiom" build "$src/add.ax" --emit shared --export ax_add --export ax_frame -o "$out/shared/libadd.$suffix"
 test -s "$out/shared/libadd.h"
 python3 "$src/host.py" "$out/shared/libadd.$suffix"
 
-"$axiom" build "$src/add.ax" --emit static --export ax_add -o "$out/static/libadd.a"
+"$axiom" build "$src/add.ax" --emit static --export ax_add --export ax_frame -o "$out/static/libadd.a"
 test -s "$out/static/libadd.h"
 rustc --edition 2021 "$src/host.rs" -L "native=$out/static" -o "$out/rust-host"
 "$out/rust-host"

@@ -46,6 +46,55 @@ fn library_build_rejects_ambiguous_or_unchecked_exports() {
     }
 }
 
+#[test]
+fn all_library_formats_reject_ownership_and_dynamic_layouts_before_writing() {
+    let dir = temp::temp_folder();
+    std::fs::write(
+        dir.join("reject.ax"),
+        r#"module reject
+pub struct Dynamic { pub label: str }
+fn return_bytes() -> Bytes { Bytes.new() }
+fn mutate(mut b: Bytes) { b.push(0); }
+fn consume(take b: Bytes) -> u64 { b.len() }
+fn nested(d: Dynamic) -> u64 { Str.len(d.label) }
+fn fallible() -> Result<u64, str> { Err("bad") }
+"#,
+    )
+    .unwrap();
+    for kind in ["shared", "static", "component"] {
+        for (name, reason) in [
+            ("return_bytes", "unsupported"),
+            ("mutate", "passed by value"),
+            ("consume", "passed by value"),
+            ("nested", "unsupported"),
+            ("fallible", "unsupported"),
+        ] {
+            let result = Command::new(env!("CARGO_BIN_EXE_axiom"))
+                .current_dir(&dir)
+                .args([
+                    "build",
+                    "reject.ax",
+                    "--emit",
+                    kind,
+                    "--export",
+                    name,
+                    "-o",
+                    "artifact",
+                ])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                !result.status.success() && stderr.contains(name) && stderr.contains(reason),
+                "{kind} {name}: {result:?}"
+            );
+            for path in ["artifact", "artifact.h", "artifact.wit"] {
+                assert!(!dir.join(path).exists(), "{kind} {name} wrote {path}");
+            }
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn c_header_to_axiom_to_shared_library() {

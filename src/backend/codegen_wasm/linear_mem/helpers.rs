@@ -299,7 +299,7 @@ pub(super) fn aggregate_words(ty: &SsaType, layout: &NativeTypeLayout) -> Option
 }
 
 /// Copy `len_loc` bytes from `src_loc` to `dst_loc` using `idx_loc` as loop counter.
-pub(super) fn emit_wasm_memcpy_bytes(
+pub(in super::super) fn emit_wasm_memcpy_bytes(
     dst_loc: u32,
     src_loc: u32,
     len_loc: u32,

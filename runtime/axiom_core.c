@@ -517,7 +517,36 @@ void ax_str_len_forget_all(void) {
     memset(ax_str_len(), 0, AX_STR_LEN_SLOTS * sizeof(AxStrLen));
 }
 
+// A C span need not have a terminator. Unlike the scan cache, a live borrow
+// must survive eviction and nested calls. Frames live in the LLVM wrapper.
+typedef struct AxBorrow {
+    AxStrLen text;
+    struct AxBorrow* prev;
+} AxBorrow;
+static __thread AxBorrow* tl_borrows;
+
+const char* axiom_borrow_str(AxBorrow* frame, const char* s, size_t len) {
+    if (!s && len) ax_fault(102, "null string with nonzero length");
+    if (!s) s = "";
+    for (AxBorrow* b = tl_borrows; b; b = b->prev)
+        if (b->text.ptr == s && b->text.len != len)
+            ax_fault(102, "one string address has conflicting lengths");
+    *frame = (AxBorrow){{s, len}, tl_borrows};
+    tl_borrows = frame;
+    ax_str_len_remember(s, len);
+    return s;
+}
+
+void axiom_end_borrow_str(void) {
+    AxStrLen* recent = ax_str_len();
+    for (unsigned i = 0; i < AX_STR_LEN_SLOTS; ++i)
+        if (recent[i].ptr == tl_borrows->text.ptr) recent[i].ptr = NULL;
+    tl_borrows = tl_borrows->prev;
+}
+
 static inline size_t ax_str_measure(const char* s) {
+    for (AxBorrow* b = tl_borrows; b; b = b->prev)
+        if (b->text.ptr == s) return b->text.len;
     return ax_nul_texts() ? ax_nul_text_len(s) : strlen(s);
 }
 
@@ -538,9 +567,9 @@ const char* ax_str_made(char* s, size_t len) {
 static int ax_str_cmp(const char* a, const char* b) {
     if (!a) a = "";
     if (!b) b = "";
-    int order = strcmp(a, b);
+    int order = tl_borrows ? 0 : strcmp(a, b);
     // Both have a NUL in the same place, and it can be a byte of a text instead of the end.
-    if (order != 0 || a == b || !ax_nul_texts()) return order;
+    if (order != 0 || a == b || (!tl_borrows && !ax_nul_texts())) return order;
     size_t la = ax_str_size(a), lb = ax_str_size(b);
     order = memcmp(a, b, la < lb ? la : lb);
     return order ? order : (la > lb) - (la < lb);
@@ -2149,6 +2178,11 @@ typedef struct {
     uint32_t jit_slot;
     uint32_t shares;
 } AxVecU8;
+
+void axiom_borrow_bytes(AxVecU8* view, const uint8_t* data, uint64_t len) {
+    if (!data && len) ax_fault(102, "null bytes with nonzero length");
+    *view = (AxVecU8){ .data = (uint8_t*)data, .len = len, .cap = len };
+}
 
 void* axiom_vec_u8_new(void) {
     AxVecU8* v = (AxVecU8*)ax_arena_alloc_aligned(sizeof(AxVecU8), 8);

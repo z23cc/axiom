@@ -16,6 +16,9 @@ use crate::opt::ssa::{SsaFn, SsaLowering, SsaOp, SsaType, Terminator, ValueId};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod collections;
+mod component;
+use super::embed_component::{Abi, Signature};
+type Exports = BTreeMap<String, Signature>;
 mod desugar;
 mod linear_mem;
 mod print;
@@ -82,7 +85,7 @@ enum Target<'a> {
     Web,
     WebStrings,
     Wasi,
-    Component(&'a [String]),
+    Component(&'a Exports),
 }
 
 pub fn emit_wasm_module(m_in: &Module, rpc: &RpcImports) -> Result<WasmBuildResult, String> {
@@ -105,9 +108,9 @@ pub fn emit_wasi_module(m_in: &Module) -> Result<WasmBuildResult, String> {
     emit_wasm_module_impl(m_in, &BTreeMap::new(), Target::Wasi)
 }
 
-pub(super) fn component_core(m: &Module, exports: &[String]) -> Result<Vec<u8>, String> {
+pub(super) fn component_core(m: &Module, exports: &Exports) -> Result<Vec<u8>, String> {
     let core = emit_wasm_module_impl(m, &BTreeMap::new(), Target::Component(exports))?;
-    for name in exports {
+    for name in exports.keys() {
         if !core.exported_fns.contains(name) {
             return Err(format!(
                 "wasm: cannot export `{name}` from the component core"
@@ -156,7 +159,7 @@ fn emit_wasm_module_impl(
     let m = &m_spec;
     let mut public = public_fns(m_in);
     if let Target::Component(exports) = target {
-        public.retain(|name| exports.iter().any(|export| export == name));
+        public.retain(|name| exports.contains_key(*name));
     }
     let has_wasm_types = if export_str_abi || is_wasi {
         is_wasm_str_abi_fn
@@ -169,7 +172,12 @@ fn emit_wasm_module_impl(
         .filter_map(|it| match it {
             Item::Fn(f) => {
                 let entry = f.name == print::PRINT_MAIN || (is_wasi && f.name == "main");
-                ((entry || public.contains(f.name.as_str())) && has_wasm_types(f)).then_some(f)
+                (if component {
+                    public.contains(f.name.as_str())
+                } else {
+                    (entry || public.contains(f.name.as_str())) && has_wasm_types(f)
+                })
+                .then_some(f)
             }
             _ => None,
         })
@@ -303,7 +311,7 @@ fn emit_wasm_module_impl(
 
             for (idx, f) in fns.iter().enumerate() {
                 let is_export = idx < export_count;
-                let scalar = is_export
+                let scalar = (is_export && (!component || is_wasm_compilable_fn(f)))
                     .then(|| lowering.promoted_optimized(f))
                     .flatten()
                     .filter(|ssa| !(is_wasi && uses_host_value(ssa)))
@@ -371,6 +379,17 @@ fn emit_wasm_module_impl(
                         rt_helpers.require(RtHelper::StrByteLen, &mut mem_pool),
                     ));
                 }
+                let dynamic = match target {
+                    Target::Component(exports)
+                        if exports.values().any(|s| s.params.iter().any(Abi::dynamic)) =>
+                    {
+                        Some(
+                            [RtHelper::HostAlloc, RtHelper::Free, RtHelper::VecNew]
+                                .map(|h| rt_helpers.require(h, &mut mem_pool)),
+                        )
+                    }
+                    _ => None,
+                };
                 // WASI calls the program only once, and its imports do not call it.
                 let boundary = (mem_pool.uses_heap && !is_wasi).then(|| {
                     [
@@ -407,7 +426,7 @@ fn emit_wasm_module_impl(
                 }
                 let mut user_fns: Vec<u32> =
                     (import_count..).take(exported_candidates.len()).collect();
-                if let Some(boundary) = boundary {
+                if let Some(boundary) = boundary.filter(|_| !component) {
                     add_callers(&mut uses_memory, &lowered);
                     for (at, f) in exported_candidates.iter().enumerate() {
                         if !uses_memory.contains(f.name.as_str()) {
@@ -421,15 +440,20 @@ fn emit_wasm_module_impl(
                         code_bodies.push(body);
                     }
                 }
-                if component {
+                if let Target::Component(exports) = target {
+                    if let Some([alloc, free, ..]) = dynamic {
+                        abi_exports.push(("component:realloc", code_bodies.len() as u32));
+                        fn_type_indices
+                            .push(type_index(&mut types, (vec![VAL_I32; 4], vec![VAL_I32])));
+                        code_bodies.push(component::realloc(alloc, free));
+                    }
                     for (f, idx) in exported_candidates.iter().zip(&mut user_fns) {
-                        if f.ret_ty == TypeExpr::Unit {
-                            let params = f.params.iter().map(wasm_param_val_ty).collect();
-                            fn_type_indices.push(type_index(&mut types, (params, vec![])));
-                            let body = drop_result(f.params.len() as u32, *idx);
-                            *idx = code_bodies.len() as u32;
-                            code_bodies.push(body);
-                        }
+                        let sig = &exports[&f.name];
+                        let (ty, body) =
+                            component::adapter(sig, *idx, &mut mem_pool, boundary, dynamic)?;
+                        *idx = code_bodies.len() as u32;
+                        fn_type_indices.push(type_index(&mut types, ty));
+                        code_bodies.push(body);
                     }
                 }
                 break 'compile (
@@ -539,11 +563,18 @@ fn emit_wasm_module_impl(
     let mut sec7 = Vec::new();
     write_u32_leb(
         &mut sec7,
-        (usize::from(!component) + user_exports.len() + backend_exports.len()) as u32,
+        (1 + user_exports.len() + backend_exports.len()) as u32,
     );
-    if !component {
-        write_export(&mut sec7, WASM_MEMORY_EXPORT, 0x02, 0);
-    }
+    write_export(
+        &mut sec7,
+        if component {
+            "component:memory"
+        } else {
+            WASM_MEMORY_EXPORT
+        },
+        0x02,
+        0,
+    );
     for (name, fidx) in user_exports.iter().chain(&backend_exports) {
         write_export(&mut sec7, name, 0x00, *fidx);
     }
@@ -1483,7 +1514,7 @@ pub(super) fn write_u32_leb(out: &mut Vec<u8>, mut val: u32) {
     }
 }
 
-fn write_i64_sleb(out: &mut Vec<u8>, mut val: i64) {
+pub(super) fn write_i64_sleb(out: &mut Vec<u8>, mut val: i64) {
     loop {
         let byte = (val & 0x7F) as u8;
         val >>= 7;

@@ -3,3 +3,12 @@ pure module add
 fn ax_add(a: i64, b: i64) -> i64 {
     a + b
 }
+
+// A one-byte payload length followed by exactly that many bytes.
+fn ax_frame(packet: Bytes) -> Result<u64, u64> {
+    let n = packet.len();
+    if n > 0 && packet.get(0) == n - 1 {
+        return new Result<u64, u64>.Ok { value: n - 1 };
+    }
+    new Result<u64, u64>.Err { error: n }
+}

@@ -39,8 +39,9 @@ python3 -m venv "$out/env"
 The [host](../examples/embedding/component.py) instantiates the component
 with no imports and checks four calls including the maximum unsigned input.
 Use the generated WIT world for host bindings. Axiom `ax_add` becomes
-`ax-add`. Components accept up to 16 scalar parameters and require functions
-without `uses` or `fails`. For a browser core module use `--target wasm`.
+`ax-add`. Components accept up to 16 parameters after canonical flattening
+(a buffer counts as two). Exported functions must omit `uses` and `fails`.
+For a browser core module use `--target wasm`.
 
 ## Choose an interface
 
@@ -58,10 +59,90 @@ traps can terminate the host process.
 | f64 | double | f64 |
 | bool | bool | bool |
 | unit result | void | no result |
+| Bytes input | `const uint8_t *, uint64_t` | `list<u8>` |
+| str input | `const char *, uint64_t` | `string` |
+| fixed-layout struct | generated C struct | record |
+| `Result<T, E>` | generated tagged struct | `result<T, E>` |
 
-Use scalar arguments by value. Strings, pointers, records and collections
-are outside this export ABI. Prefix native names to avoid collisions with
-other libraries. Keep the generated interface and binary together.
+Pass scalars by value. Prefix native names to avoid collisions with other
+libraries. Avoid C and C++ keywords and names reserved by `<stdint.h>`
+for exported functions and fields. Multiple headers can share an identical
+type declaration. If two libraries give the same type name different
+fields, including both headers will produce a compiler error. Keep each
+generated interface and binary together.
+
+### Borrow a packet from a native host
+
+The [frame checker](../examples/embedding/add.ax) takes a one-byte payload
+length followed by the payload. Build it with `--emit shared` or `--emit static`
+and `--export ax_frame`. With the generated `libadd.h`, a caller can write
+
+```c
+#include "libadd.h"
+#include <assert.h>
+
+int main(void) {
+    const uint8_t packet[] = {2, 0, 255};
+    axiom_result_u64_u64 out;
+    ax_frame(packet, sizeof packet, &out);
+    assert(out.is_ok && out.ok == 2);
+    ax_frame(packet, 2, &out);
+    assert(!out.is_ok && out.err == 2);
+}
+```
+
+Lengths count bytes, including embedded zeros. Pass UTF-8 for `str` and
+use `Bytes` for arbitrary binary data. Keep the entire range readable and
+unchanged until the call returns. The host owns that memory. Axiom cannot
+verify the size or lifetime of a foreign allocation. The native adapter
+borrows the payload without copying it. A null pointer is valid only at
+length zero. Within a call, two string views starting at the same address
+must have the same length. Violating either rule can terminate the host.
+
+Use ordinary read parameters. Native exports taking views also check calls
+through helpers. Stick to synchronous reads such as `packet.len()`,
+`packet.get(i)`, `Str.len(text)` and `Str.eq(text, literal)`. The compiler
+rejects operations outside its read-only subset, including passing the
+view to external code.
+
+For a common interface across all three formats, use nonempty records
+with public scalar or fixed-record fields. Native `Result` arms may be
+scalars or those records. Nested results are unsupported in C. See the
+[Point example](../tests/fixtures/embedding.ax) for both directions.
+
+Pass a record or result by const pointer. For an aggregate return, pass
+a final pointer to separate writable storage. Use the generated declaration
+with normal C alignment, including any padding. Read `ok` only when
+`is_ok` is true and `err` otherwise. Language-native enums and packed
+records may have different layouts. Views are inputs only. Returning a
+view or placing one inside an aggregate would need a lifetime contract.
+
+### Call the same checker as a component
+
+With the Wasmtime environment above, run
+
+```sh
+axiom build examples/embedding/add.ax --emit component --export ax_frame -o "$out/frame.wasm"
+"$out/env/bin/python" - "$out/frame.wasm" <<'PY'
+import sys
+from wasmtime import Engine, Store
+from wasmtime.component import Component, Linker
+
+engine = Engine()
+store = Store(engine)
+instance = Linker(engine).instantiate(store, Component.from_file(engine, sys.argv[1]))
+frame = instance.get_func(store, "ax-frame")
+for packet, expected in [(b"\x02\0\xff", ("ok", 2)), (b"\x02\0", ("err", 2)), (b"", ("err", 0))]:
+    result = frame(store, packet)
+    frame.post_return(store)
+    assert (result.tag, result.payload) == expected
+PY
+```
+
+WIT describes values. A host binding may copy a list or encode a string
+into Wasm linear memory during canonical lowering. Native pointers cannot
+cross that boundary. The guest reads the lowered bytes in place. Call
+`post_return` after consuming each result as required by this Wasmtime API.
 
 ## Call existing C code from Axiom
 

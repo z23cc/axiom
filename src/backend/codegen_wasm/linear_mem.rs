@@ -22,7 +22,8 @@ mod simd;
 
 use helpers::*;
 pub(super) use helpers::{
-    collect_reachable_internal_helpers, full_ssa_wasm_val_ty, wasm_param_val_ty,
+    collect_reachable_internal_helpers, emit_wasm_memcpy_bytes, full_ssa_wasm_val_ty,
+    wasm_param_val_ty,
 };
 use simd::{
     detect_wasm_select_vec_loops, emit_wasm_select_vec_loop, emit_wasm_simd_loop,
