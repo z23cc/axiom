@@ -1,4 +1,5 @@
 #include "hiredis/hiredis.h"
+#include "hiredis/hiredis_ssl.h"
 #include "../redis.h"
 
 #include <stdarg.h>
@@ -23,6 +24,22 @@ static redisContext contexts[2];
 static redisReply reply;
 static char text[sizeof value];
 static int connects, frees, live[2], uses[2], pending, stored;
+
+// No plaintext call or invalid TLS configuration should reach these.
+redisContext *redisConnectWithTimeout(const char *address, int port, struct timeval timeout) {
+    (void)address; (void)port; (void)timeout;
+    abort();
+}
+
+int redisSetTimeout(redisContext *ctx, struct timeval timeout) {
+    (void)ctx; (void)timeout;
+    abort();
+}
+
+int redisInitiateSSL(redisContext *ctx, struct ssl_st *ssl) {
+    (void)ctx; (void)ssl;
+    abort();
+}
 
 redisContext *redisConnect(const char *address, int port) {
     CHECK(address && !strcmp(address, host) && port == 6379);
@@ -78,6 +95,11 @@ void freeReplyObject(void *object) {
 }
 
 int main(void) {
+    CHECK(axredis_open_tls(host, 6379, 1, "", host) == -1);
+    CHECK(axredis_open_tls(host, 6379, 1, "ca.pem", NULL) == -1);
+    CHECK(axredis_open_tls(host, 6379, 1, "ca.pem", "") == -1);
+    CHECK(axredis_open_tls(host, 6379, 1, "ca.pem", ".example.org") == -1);
+    CHECK(axredis_open_tls(host, 6379, 1, "ca.pem", "*.example.org") == -1);
     CHECK(axredis_open(host, 0, 1) == -1 && axredis_open(host, 65536, 1) == -1);
     CHECK(axredis_open(host, 6379, 0) == -1 && !connects);
     scenario = BAD_SECOND;
