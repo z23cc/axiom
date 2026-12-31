@@ -2,6 +2,9 @@ module test_request
 import https as h;
 import reactor as r;
 
+extern fn test_cancel_start(scope: Ptr) -> unit uses { Net };
+extern fn test_cancel_join() -> unit uses { Net };
+
 fn main() -> i64 uses { Ffi, Io, Net, Console } {
     let ca = Io.arg(1);
     let root = r::Cancellation.root();
@@ -33,5 +36,16 @@ fn main() -> i64 uses { Ffi, Io, Net, Console } {
     if !scoped.wait_for(5000) || !short.cancelled() { return 6; }
     let interrupted = scoped.response();
     Console.print("scope", sanitize(interrupted.error()), sanitize(interrupted.status()), sanitize(interrupted.size()), sanitize(interrupted.byte(0)));
+
+    let signal = root.child();
+    let blocked = h::HttpsRequest.open(Io.arg(6), ca, signal.borrow_ptr(), 30000);
+    if blocked.wait_for(250) { return 7; }
+    // Keep the scope alive until the worker has fired, even if the wait fails.
+    test_cancel_start(signal.borrow_ptr());
+    let ready = blocked.wait_for(5000);
+    test_cancel_join();
+    if !ready || !signal.cancelled() { return 8; }
+    let woken = blocked.response();
+    Console.print("wake", sanitize(woken.error()), sanitize(woken.status()), sanitize(woken.size()), sanitize(woken.byte(0)));
     0
 }

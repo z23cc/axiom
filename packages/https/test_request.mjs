@@ -9,13 +9,15 @@ import { promisify } from 'node:util';
 const dir = process.argv[2];
 const ca = dir + '/localhost.pem';
 const responses = new Map();
+let wakeStart;
 const server = createServer({
     cert: readFileSync(ca), key: readFileSync(dir + '/localhost.key'), minVersion: 'TLSv1.3',
 }, (req, res) => {
     assert.equal(req.method, 'GET');
     assert.ok(!responses.has(req.url), 'unexpected retry of ' + req.url);
     responses.set(req.url, res);
-    if (req.url === '/scope') {
+    if (req.url === '/wake') wakeStart = performance.now();
+    if (req.url === '/scope' || req.url === '/wake') {
         res.write('unfinished');
         return;
     }
@@ -37,14 +39,17 @@ try {
     const base = 'https://localhost:' + server.address().port;
     const start = performance.now();
     const { stdout } = await promisify(execFile)(dir + '/request', [
-        ca, base + '/deadline', base + '/cancel', base + '/fast', base + '/scope',
+        ca, base + '/deadline', base + '/cancel', base + '/fast', base + '/scope', base + '/wake',
     ], { timeout: 10000 });
-    const elapsed = performance.now() - start;
+    const wakeElapsed = performance.now() - wakeStart;
+    const elapsed = wakeStart - start;
     process.stdout.write(stdout);
     assert.match(stdout, /^fast 0 200 2 0 255$/m);
     assert.match(stdout, /^cancel 42 0 0 -1$/m);
     assert.match(stdout, /^deadline 28 0 0 -1$/m);
     assert.match(stdout, /^scope 42 0 0 -1$/m);
+    assert.match(stdout, /^wake 42 0 0 -1$/m);
+    assert.ok(wakeElapsed < 1000, 'cancellation did not wake the wait within 1 s: ' + wakeElapsed + ' ms');
     // The 1.5 s request and 100 ms scope must both beat the 5 s wait budgets.
     assert.ok(elapsed >= 1500 && elapsed < 5000, 'unexpected elapsed time: ' + elapsed + ' ms');
 } finally {
