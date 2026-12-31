@@ -120,16 +120,24 @@ pub fn explain_module_perf(m_in: &Module) -> PerfExplainReport {
         let is_synth_fast_pow =
             orig_loops == 0 && rem_loops == 1 && block_has_var_named(&f.body, "__fk");
         if rem_loops > 0 && !is_synth_fast_pow {
-            let used = words(&f.body);
-            if let Some(table) = table_names.iter().find(|name| used.contains(*name)) {
-                missed.push(format!(
-                    "{rem_loops} remaining table loop(s) did not auto-offload to Metal GPU — a loop is offloaded when it is `for i in 0..{table}.len() {{ {table}[i].col = {table}[i].col *% 3 +% 7; }}` (any numbers) or `for i in 0..{table}.len() {{ acc = acc +% {table}[i].col; }}`, and wraps on overflow"
-                ));
-            } else {
-                missed.push(format!(
-                    "{} remaining loop(s) did not collapse to O(1) — ensure induction var starts at 0, uses constant step `i += s`, and accumulates an affine/quadratic polynomial of `i`",
-                    rem_loops
-                ));
+            let mut loops = Vec::new();
+            collect_loops(&f.body, &mut loops);
+            let mut by_table: BTreeMap<Option<&String>, usize> = BTreeMap::new();
+            for names in &loops {
+                let table =
+                    |used: &BTreeSet<String>| table_names.iter().find(|t| used.contains(*t));
+                let table = table(&names.limits).or_else(|| table(&names.body));
+                *by_table.entry(table).or_default() += 1;
+            }
+            for (table, count) in by_table {
+                missed.push(match table {
+                    Some(table) => format!(
+                        "{count} remaining table loop(s) did not auto-offload to Metal GPU — a loop is offloaded when it is `for i in 0..{table}.len() {{ {table}[i].col = {table}[i].col *% 3 +% 7; }}` (any numbers) or `for i in 0..{table}.len() {{ acc = acc +% {table}[i].col; }}`, and wraps on overflow"
+                    ),
+                    None => format!(
+                        "{count} remaining loop(s) did not collapse to O(1) — ensure induction var starts at 0, uses constant step `i += s`, and accumulates an affine/quadratic polynomial of `i`"
+                    ),
+                });
             }
         }
         if !f.memo && !f.uses.is_empty() && count_fn_self_calls(&f.body, &f.name) >= 2 {
@@ -1137,22 +1145,47 @@ fn block_has_var_named(blk: &Block, var_name: &str) -> bool {
 }
 
 fn count_loops_in_block(blk: &Block) -> usize {
-    let mut n = 0usize;
+    let mut loops = Vec::new();
+    collect_loops(blk, &mut loops);
+    loops.len()
+}
+
+/// The names that a loop uses itself. The names in a loop inside of it belong to that one.
+struct LoopNames {
+    limits: BTreeSet<String>,
+    body: BTreeSet<String>,
+}
+
+/// Adds the loops of `blk`. Returns the names outside of them.
+fn collect_loops(blk: &Block, loops: &mut Vec<LoopNames>) -> BTreeSet<String> {
+    let mut outside = words(&blk.tail);
     for s in &blk.stmts {
-        match s {
-            Stmt::While { body, .. } | Stmt::ForRange { body, .. } => {
-                n += 1 + count_loops_in_block(body);
-            }
+        let (limits, body) = match s {
+            Stmt::While { cond, body, .. } => (words(cond), body),
+            Stmt::ForRange {
+                start, end, body, ..
+            } => (words(&(start, end)), body),
             Stmt::If {
-                then_blk, else_blk, ..
+                cond,
+                then_blk,
+                else_blk,
+                ..
             } => {
-                n += count_loops_in_block(then_blk)
-                    + else_blk.as_ref().map_or(0, count_loops_in_block);
+                outside.extend(words(cond));
+                for blk in [Some(then_blk), else_blk.as_ref()].into_iter().flatten() {
+                    outside.extend(collect_loops(blk, loops));
+                }
+                continue;
             }
-            _ => {}
-        }
+            _ => {
+                outside.extend(words(s));
+                continue;
+            }
+        };
+        let body = collect_loops(body, loops);
+        loops.push(LoopNames { limits, body });
     }
-    n
+    outside
 }
 
 fn count_lets_in_block(blk: &Block) -> usize {
