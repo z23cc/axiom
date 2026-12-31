@@ -193,7 +193,7 @@ fn pairwise_neon_sums_keep_operand_order_seed_and_tail() {
 #[test]
 fn guarded_pairs_resume_at_the_first_bad_index() {
     let src = "module guarded
-        fn pairs(mut a: Vec, b: Vec, start: u64, end: u64) -> u64 {
+        fn pairs(mut a: Vec<u64>, b: Vec<u64>, start: u64, end: u64) -> u64 {
             let mut total = 11;
             let mut i = start;
             while i < end {
@@ -231,5 +231,55 @@ fn guarded_pairs_resume_at_the_first_bad_index() {
                 "{args:?} {out}{err}"
             );
         }
+    }
+}
+
+#[test]
+fn bitwise_folds_preserve_each_seed_across_group_boundaries() {
+    for (op, seed) in [("&", u64::MAX - 2), ("|", 2), ("^", 7)] {
+        let mut src = format!(
+            "module folds
+        fn fold(mut a: Vec<u64>, b: Vec<u64>, n: u64) -> u64 {{
+            let mut acc: u64 = {seed};
+            let mut i = 0;
+            while i < n {{
+                acc = acc {op} (a.get(i) -% b.get(i));
+                i +%= 1;
+            }}
+            acc
+        }}
+        fn main() -> u64 {{
+            let mut a = Vec.new();
+            let mut b = Vec.new();
+            for i in 0..21 {{ a.push(i); b.push(i *% 8 +% 1); }}
+            let mut hits = 0;
+        "
+        );
+        if op == "|" {
+            src = src.replace("a.get(i) -% b.get(i)", "b.get(i) -% a.get(i)");
+        }
+        let mut expected = seed;
+        for n in 0..=21u64 {
+            src.push_str(&format!(
+                "if fold(mut a, b, {n}) == {expected} {{ hits += 1; }}\n"
+            ));
+            let val = if op == "|" {
+                7 * n + 1
+            } else {
+                (7 * n + 1).wrapping_neg()
+            };
+            expected = match op {
+                "&" => expected & val,
+                "|" => expected | val,
+                "^" => expected ^ val,
+                _ => unreachable!(),
+            };
+        }
+        src.push_str("hits }");
+        let words = compile_to_arm64_jit_words(&parse_module(&src).unwrap())
+            .unwrap()
+            .words;
+        assert!(words.contains(&0x6e04_4080), "{op}");
+        engines::runs(&src, engines::ALL, "22");
     }
 }
