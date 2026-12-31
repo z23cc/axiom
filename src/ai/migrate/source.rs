@@ -231,7 +231,10 @@ fn number(text: &str, lang: Lang) -> Result<(Tok, usize), String> {
     let exact = || format!("`{written}` is not a number that has an exact form");
     let lower = written.to_ascii_lowercase();
     if let Some((_, _)) = lower.split_once('.') {
-        let value = lower.parse().map_err(|_| exact())?;
+        let value = lower.parse::<f64>().map_err(|_| exact())?;
+        if !value.is_finite() {
+            return Err(exact());
+        }
         return Ok((Tok::Float(value), end));
     }
     let (radix, body) = match lower.get(..2) {

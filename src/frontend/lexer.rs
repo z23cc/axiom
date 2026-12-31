@@ -142,6 +142,18 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
         // Line comments
         if ch == '/' && i + 1 < len && bytes[i + 1] == b'/' {
             let comment = src[i..].lines().next().unwrap_or_default();
+            if let Some(offset) = comment.find(['\r', '\u{2028}', '\u{2029}']) {
+                let separator = comment[offset..].chars().next().unwrap();
+                return Err(LexError {
+                    message: "use LF or CRLF to end a line comment".into(),
+                    span: Span {
+                        line,
+                        col: col + comment[..offset].chars().count(),
+                        start: i + offset,
+                        end: i + offset + separator.len_utf8(),
+                    },
+                });
+            }
             i += comment.len();
             col += comment.chars().count();
             continue;
@@ -283,135 +295,93 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
             continue;
         }
 
-        // Integer or Float literal (supports 0x hex, 0b binary, 0o octal, underscores like 1_000_000, and 3.14)
+        // Numeric literals
         if ch.is_ascii_digit() {
-            if ch == '0'
-                && i + 1 < len
-                && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
-            {
-                let prefix = bytes[i + 1] as char;
-                let radix = match prefix {
-                    'x' | 'X' => 16,
-                    'b' | 'B' => 2,
-                    _ => 8,
-                };
+            let radix = match bytes.get(i..i + 2) {
+                Some([b'0', b'x' | b'X']) => 16,
+                Some([b'0', b'b' | b'B']) => 2,
+                Some([b'0', b'o' | b'O']) => 8,
+                _ => 10,
+            };
+            if radix != 10 {
                 i += 2;
-                col += 2;
-                let mut digits = String::new();
-                while i < len {
-                    let b = bytes[i];
-                    if b == b'_' {
-                        i += 1;
-                        col += 1;
-                        continue;
+            }
+            let body = i;
+            let mut float = false;
+            let span = |end| Span {
+                line,
+                col,
+                start,
+                end,
+            };
+            while i < len {
+                let c = bytes[i] as char;
+                if c == '_' {
+                    if i == body
+                        || !bytes
+                            .get(i + 1)
+                            .is_some_and(|&b| (b as char).is_digit(radix))
+                    {
+                        return Err(LexError {
+                            message: "place '_' between two digits of the same number".into(),
+                            span: span(i + 1),
+                        });
                     }
-                    let valid = match radix {
-                        16 => b.is_ascii_hexdigit(),
-                        2 => b == b'0' || b == b'1',
-                        _ => (b'0'..=b'7').contains(&b),
-                    };
-                    if valid {
-                        digits.push(b as char);
-                        i += 1;
-                        col += 1;
-                    } else {
-                        break;
+                } else if c == '.'
+                    && radix == 10
+                    && !float
+                    && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+                    && !tokens.last().is_some_and(|t| t.kind == TokenKind::Dot)
+                {
+                    float = true;
+                } else if !c.is_digit(radix) {
+                    if radix != 10 && c.is_ascii_alphanumeric() {
+                        return Err(LexError {
+                            message: format!("invalid digit '{c}' in base-{radix} integer literal"),
+                            span: span(i + 1),
+                        });
                     }
+                    break;
                 }
-                if digits.is_empty() {
-                    return Err(LexError {
-                        message: format!("expected digits after '0{}' literal prefix", prefix),
-                        span: Span {
-                            line: start_line,
-                            col: start_col,
-                            start,
-                            end: i,
-                        },
-                    });
-                }
-                let val = i128::from_str_radix(&digits, radix).map_err(|_| LexError {
+                i += 1;
+            }
+            let span = span(i);
+            if body == i {
+                return Err(LexError {
                     message: format!(
-                        "invalid base-{} integer literal '0{}{}'",
-                        radix, prefix, digits
+                        "expected digits after '{}' literal prefix",
+                        &src[start..body]
                     ),
-                    span: Span {
-                        line: start_line,
-                        col: start_col,
-                        start,
-                        end: i,
-                    },
-                })?;
-                tokens.push(Token {
-                    kind: TokenKind::Int(val),
-                    span: Span {
-                        line: start_line,
-                        col: start_col,
-                        start,
-                        end: i,
-                    },
+                    span,
                 });
-                continue;
             }
-            while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let prev_is_dot = tokens.last().is_some_and(|t| t.kind == TokenKind::Dot);
-            let float =
-                !prev_is_dot && i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit();
-            if float {
-                i += 1;
-                while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
-                    i += 1;
-                }
-            }
-            col += i - start;
-            let raw = &src[start..i];
+            let raw = &src[body..i];
             let cleaned;
-            let num_str = if raw.contains('_') {
+            let digits = if raw.contains('_') {
                 cleaned = raw.replace('_', "");
                 cleaned.as_str()
             } else {
                 raw
             };
-            if float {
-                let fval: f64 = num_str.parse().map_err(|_| LexError {
-                    message: format!("invalid float literal '{}'", num_str),
-                    span: Span {
-                        line: start_line,
-                        col: start_col,
-                        start,
-                        end: i,
-                    },
+            let kind = if float {
+                let value = digits
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .ok_or_else(|| LexError {
+                        message: "expected a finite float literal".into(),
+                        span,
+                    })?;
+                TokenKind::Float(value.to_bits())
+            } else {
+                let value = i128::from_str_radix(digits, radix).map_err(|_| LexError {
+                    message: format!("invalid integer literal '{}'", &src[start..i]),
+                    span,
                 })?;
-                tokens.push(Token {
-                    kind: TokenKind::Float(fval.to_bits()),
-                    span: Span {
-                        line: start_line,
-                        col: start_col,
-                        start,
-                        end: i,
-                    },
-                });
-                continue;
-            }
-            let val: i128 = num_str.parse().map_err(|_| LexError {
-                message: format!("invalid integer literal '{}'", num_str),
-                span: Span {
-                    line: start_line,
-                    col: start_col,
-                    start,
-                    end: i,
-                },
-            })?;
-            tokens.push(Token {
-                kind: TokenKind::Int(val),
-                span: Span {
-                    line: start_line,
-                    col: start_col,
-                    start,
-                    end: i,
-                },
-            });
+                TokenKind::Int(value)
+            };
+            tokens.push(Token { kind, span });
+            col += i - start;
             continue;
         }
 
