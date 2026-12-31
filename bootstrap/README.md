@@ -55,7 +55,11 @@ This establishes partial correctness. It does not prove termination.
 The inductive sum example must return 5050.
 
 The LLVM backend accepts named `Vec<u64>` arguments as read-only borrows
-in ordinary functions without contracts. It supports `contains` and permits
+in ordinary functions. Contracts can use `v.view().len()` and
+`v.view().get(i)` to reason about reads. The verifier checks the index
+bound on each path. A caller whose preconditions cannot be proved still
+needs runtime checks and fails strict verification.
+The backend supports `contains` and permits
 the caller to mutate the vector again after the call. Temporary arguments,
 escaping borrows and mutation through a borrowed parameter are rejected.
 
