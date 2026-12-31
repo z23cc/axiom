@@ -732,7 +732,7 @@ impl Checker<'_> {
         if let Some(name) = view_receiver(receiver, method, args) {
             if let Some(ret) = env
                 .get(name)
-                .and_then(|v| view_projection_ty(&v.ty, method))
+                .and_then(|v| view_projection_ty(&self.types, &v.ty, method))
             {
                 // The interpreter snapshots handles, not their mutable storage.
                 let mutable_input = f
@@ -752,7 +752,9 @@ impl Checker<'_> {
                 if let Some(arg) = args.first() {
                     // Restrict indices to pure, total terms, including in requires.
                     let index = match &arg.expr {
-                        Expr::Var(x, _) => env.get(x).is_some_and(|v| v.ty == TypeExpr::U64),
+                        Expr::Var(x, _) => env
+                            .get(x)
+                            .is_some_and(|v| self.types.without_aliases(&v.ty) == TypeExpr::U64),
                         Expr::IntLit(n, _) => u64::try_from(*n).is_ok(),
                         _ => false,
                     };

@@ -714,7 +714,7 @@ fn lower_try_expr(
                 if locals
                     .get(name)
                     .and_then(Option::as_ref)
-                    .and_then(|ty| view_projection_ty(ty, method))
+                    .and_then(|ty| view_projection_ty(types, ty, method))
                     .is_some()
                 {
                     *e = Expr::MethodCall {

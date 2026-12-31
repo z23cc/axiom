@@ -1828,8 +1828,12 @@ pub(crate) fn view_receiver<'a>(
     .then_some(name)
 }
 
-pub(crate) fn view_projection_ty(ty: &TypeExpr, method: &str) -> Option<TypeExpr> {
-    let TypeExpr::Named(name) = ty else {
+pub(crate) fn view_projection_ty(
+    types: &DeclaredTypes,
+    ty: &TypeExpr,
+    method: &str,
+) -> Option<TypeExpr> {
+    let TypeExpr::Named(name) = &types.without_aliases(ty) else {
         return None;
     };
     if !matches!(name.as_str(), "Vec" | "Vec<u8>") && tracked_map_val_ty(name).is_none() {

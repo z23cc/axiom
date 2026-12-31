@@ -566,3 +566,26 @@ fn map_len_fits_without_overflow_and_clear_sets_length_to_zero() {
         &[("insert_len", Proven), ("clear_len", Proven)],
     );
 }
+
+#[test]
+fn a_view_resolves_the_container_and_its_type_arguments() {
+    let source = "module m
+        type N = u64;
+        type Row = Vec<u64>;
+        fn size(v: Row) -> u64 ensures |r| { r == v.view().len() } { v.len() }
+        fn length(v: Vec<N>) -> u64 ensures |r| { r == v.view().len() } { v.len() }
+        fn lookup(m: Map<u64, N>, k: N) -> u64 requires { m.view().has(k) }
+            ensures |r| { r == m.view().get(k) } { m.get(k) }
+        fn main() -> u64 {
+            let row: Row = [1];
+            let numbers: Vec<N> = [2, 3];
+            let mut m = Map<u64, N>.new();
+            m.set(1, 39);
+            size(row) + length(numbers) + lookup(m, 1)
+        }";
+    verify(
+        source,
+        &[("size", Proven), ("length", Proven), ("lookup", Proven)],
+    );
+    engines::agree(source, 42);
+}
