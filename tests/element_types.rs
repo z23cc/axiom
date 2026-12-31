@@ -13,6 +13,7 @@ struct P { n: u64, m: u64 }
 struct H { v: Vec, w: Vec<str> }
 enum E { A { s: str }, B }
 type Name = str
+type Word = u64
 type Small = u64 where self < 10;
 ";
 
@@ -259,7 +260,12 @@ fn an_element_has_the_type_that_the_program_declares() {
         ),
         (format!("let v: Vec<i64> = [-1]; {}", below("v[0]")), "1"),
         (
-            "let mut v = Vec<Small>.new(); v.push(3); v[0] += 5; v[0]".to_string(),
+            "let mut v = Vec<Word>.new(); v.push(3); v[0] += 5; v[0]".to_string(),
+            "8",
+        ),
+        // `+=` would need a proof that the sum is below 10.
+        (
+            "let mut v = Vec<Small>.new(); v.push(3); v[0] = 8; v[0]".to_string(),
             "8",
         ),
     ] {

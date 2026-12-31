@@ -38,6 +38,11 @@ type ByKey = Map<u64, Pct>;
 type May = Option<Pct>;
 type Two = (Pct, u64);
 type BPct = B<Pct>;
+type Try = Result<Pct, str>;
+type Again = Pcts;
+type Same = Pct;
+type Few = Vec<Pct> where self.len() < 3;
+type First = Vec<u64> where self[0] <= 100;
 struct H { v: Pcts, o: May }
 fn wantsa(o: May) -> u64 { 0 }
 fn wantsv(v: Pcts) -> u64 { 0 }
@@ -178,6 +183,30 @@ const PLACES: &[(&str, &str)] = &[
     ("alias, arg converted", "wantsa(opt(x));"),
     ("alias, arg vec lit", "wantsv([x]);"),
     ("alias, arg struct converted", "wantsb(box(x));"),
+    ("alias, ok", "let o: Try = Ok(x);"),
+    ("alias, vec in vec lit", "let w: Vec<Pcts> = [[x]];"),
+    ("alias, nested", "let b: B<BPct> = B<BPct> { v: box(x) };"),
+    ("alias of alias", "let mut v: Again = [1]; v[0] = x;"),
+    ("alias of a condition", "let a: Same = x;"),
+    // The vector has a condition of its own.
+    ("condition on length, vec lit", "let v: Few = [x];"),
+    (
+        "condition on length, vec index",
+        "let mut v: Few = [1]; v[0] = x;",
+    ),
+    (
+        "condition on length, longer",
+        "let v: Few = if x > 100 { [1, 1, 1] } else { [1] };",
+    ),
+    ("condition on element, vec lit", "let v: First = [x];"),
+    (
+        "condition on element, vec index",
+        "let mut v: First = [1]; v[0] = x;",
+    ),
+    (
+        "condition on element, +=",
+        "let mut v: First = [1]; v[0] += x;",
+    ),
 ];
 
 fn effects(body: &str) -> &str {
@@ -189,13 +218,19 @@ fn effects(body: &str) -> &str {
 }
 
 /// The places that the interpreter runs and the other engines refuse, with or without a condition:
-/// they have no vector of an enum, no `push` to an element and no `insert` of a struct so far.
-const INTERPRETER_ONLY: &[&str] = &["vec of some", "alias, vec in vec push", "insert row"];
+/// they have no vector of an enum or of a vector and no `insert` of a struct so far.
+const INTERPRETER_ONLY: &[&str] = &[
+    "vec of some",
+    "alias, vec in vec push",
+    "alias, vec in vec lit",
+    "insert row",
+];
 
 /// The same for Wasm, which has no tables.
 const NOT_ON_WASM: &[&str] = &[
     "vec of some",
     "alias, vec in vec push",
+    "alias, vec in vec lit",
     "insert row",
     "insert",
     "column",
