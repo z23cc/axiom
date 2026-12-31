@@ -426,6 +426,38 @@ impl Checker<'_> {
         }
     }
 
+    /// Refuses an argument that changes a variable which an argument before it lends as `mut`, as in
+    /// `add(mut n, inc(mut n))`: the function would get the value from before or after the change.
+    /// `changed` are the variables that the value of each argument changes.
+    pub(super) fn check_lent_unchanged(
+        &mut self,
+        callee: &str,
+        args: &[CallArg],
+        changed: &[Vec<usize>],
+        f: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
+        for (nth, arg) in args.iter().enumerate() {
+            let lent = args[..nth].iter().filter(|arg| arg.mode == ParamMode::Mut);
+            let mut names = lent.filter_map(|arg| expr_root_var(&arg.expr));
+            let same = names.find(|name| {
+                let var = env.get(name).map(|info| info.binding_id);
+                var.is_some_and(|var| changed[nth].contains(&var))
+            });
+            if let Some(name) = same {
+                self.error(
+                    "MVS_ALIASING_VIOLATION",
+                    &f.name,
+                    arg.span,
+                    format!(
+                        "this argument changes '{name}', which an argument before it passes as `mut` in the same call to '{callee}'"
+                    ),
+                    vec!["give this argument a name with `let` before the call".into()],
+                );
+            }
+        }
+    }
+
     fn common_root(&self, a: &Operand, b: &Operand) -> Option<String> {
         let mut roots = b.roots.iter();
         let same = roots.find(|(root, _)| {

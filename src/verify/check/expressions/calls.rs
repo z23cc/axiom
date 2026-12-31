@@ -192,10 +192,13 @@ impl Checker<'_> {
         let mut generic_subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
         let mut closures = Vec::new();
         let mut operands = Vec::new();
-        let mut left: Vec<_> = args.iter().zip(params_slice).collect();
+        // The variables that each argument changes before the function gets it.
+        let mut changed = vec![Vec::new(); args.len()];
+        let mut left: Vec<_> = args.iter().zip(params_slice).enumerate().collect();
         while !left.is_empty() {
-            let types: Vec<_> = left.iter().map(|(_, param)| &param.ty).collect();
-            let (arg, param) = left.remove(next_param(&types, type_params, &mut generic_subst));
+            let types: Vec<_> = left.iter().map(|(_, (_, param))| &param.ty).collect();
+            let next = next_param(&types, type_params, &mut generic_subst);
+            let (nth, (arg, param)) = left.remove(next);
             if param.ty == TypeExpr::Named("HttpHandler".into()) {
                 self.check_http_handler_arg(arg, f, env);
                 continue;
@@ -429,6 +432,7 @@ impl Checker<'_> {
             }
             let expected = subst_type_expr(&param.ty, &generic_subst);
             let is_known = !is_open(&param.ty, type_params, &generic_subst);
+            let changes = self.changes.len();
             let aty = self.check_expr(
                 &arg.expr,
                 f,
@@ -437,6 +441,8 @@ impl Checker<'_> {
                 is_known.then_some(&expected),
                 in_contract,
             );
+            let changes = self.changes[changes..].iter();
+            changed[nth].extend(changes.filter(|(_, moved)| !moved).map(|(var, _)| *var));
             unify_type_params(&param.ty, &aty, type_params, &mut generic_subst);
             let resolved_param_ty = subst_type_expr(&param.ty, &generic_subst);
             if aty.is_secret() && !resolved_param_ty.is_secret() {
@@ -505,6 +511,7 @@ impl Checker<'_> {
         }
         self.check_operands_overlap(call_name, receiver, &operands, f);
         self.check_operands_stay(&operands, f);
+        self.check_lent_unchanged(call_name, args, &changed, f, env);
         // The function runs the closures after all arguments have their values.
         for (closure, span) in closures {
             self.refuse_moved_closure(closure, f, span);

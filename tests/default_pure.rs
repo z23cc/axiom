@@ -106,6 +106,70 @@ fn a_mutable_receiver_cannot_share_storage_with_an_argument() {
     }
 }
 
+const CHANGES: &str = "module demo
+    struct P { a: u64 }
+    impl P {
+        fn put(mut self, x: u64) -> u64 { self.a += x; self.a }
+        fn count(self, mut n: u64, x: u64) -> u64 { n += x; n + self.a }
+    }
+    fn add(mut n: u64, x: u64) -> u64 { n += x; n }
+    fn onto(x: u64, mut n: u64) -> u64 { n += x; n }
+    fn three(mut n: u64, x: u64, y: u64) -> u64 { n += x + y; n }
+    fn inc(mut n: u64) -> u64 { n += 1; n }
+    fn id(n: u64) -> u64 { n }
+    fn keep<T>(mut n: u64, x: T) -> T { n += 1; x }
+    fn push(mut v: Vec, x: u64) -> u64 { v.push(x); v.len() }
+    fn len(v: Vec) -> u64 { v.len() }
+    fn put(mut p: P, x: u64) -> u64 { p.a += x; p.a }";
+
+#[test]
+fn an_argument_cannot_change_what_an_argument_before_it_lends() {
+    for call in [
+        "add(mut n, inc(mut n))",
+        "add(mut n, 1 + inc(mut n))",
+        "add(mut n, if n == 1 { n = 5; 2 } else { 3 })",
+        "three(mut n, 1, inc(mut n))",
+        "keep(mut n, inc(mut n))",
+        "p.count(mut n, inc(mut n))",
+        "push(mut v, push(mut v, 7))",
+        "push(mut v, v.pop())",
+        "put(mut p, put(mut p, 2))",
+        "put(mut p, p.put(2))",
+        "add(mut p.a, inc(mut p.a))",
+    ] {
+        let source = format!(
+            "{CHANGES} fn main() -> u64 {{
+                let mut n = 1; let mut v = [1, 2]; let mut p = P {{ a: 1 }};
+                {call} + n + v.len() + p.a
+            }}"
+        );
+        let out = refused(&source, "MVS_ALIASING_VIOLATION");
+        assert!(out.contains("this argument changes '"), "{call}\n{out}");
+    }
+}
+
+#[test]
+fn arguments_can_read_what_a_call_changes_and_change_it_one_after_the_other() {
+    for (body, value) in [
+        ("add(mut n, id(n)) * 100 + n", "202"),
+        ("add(mut n, n + 1) * 100 + n", "303"),
+        ("onto(inc(mut n), mut n) * 100 + n", "404"),
+        ("inc(mut n) * 10 + inc(mut n)", "23"),
+        ("add(mut n, inc(mut p.a)) * 100 + n + p.a", "305"),
+        ("push(mut v, len(v)) * 100 + v[2]", "302"),
+        ("p.put(p.a) * 100 + p.a", "202"),
+        ("p.put(put(mut p, 2)) * 100 + p.a", "606"),
+        ("let x = inc(mut n); add(mut n, x) * 100 + n", "404"),
+    ] {
+        let source = format!(
+            "{CHANGES} fn main() -> u64 {{
+                let mut n = 1; let mut v = [1, 2]; let mut p = P {{ a: 1 }}; {body}
+            }}"
+        );
+        runs(&source, ENGINES, value);
+    }
+}
+
 #[test]
 fn a_function_can_change_copies_owned_values_and_mutable_arguments() {
     for (items, value) in [
