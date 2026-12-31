@@ -9,6 +9,8 @@ pub(crate) mod proof;
 mod quantifiers;
 mod stmt;
 mod symbols;
+#[cfg(test)]
+mod syntax_coverage;
 mod tables;
 mod variants;
 mod z3;

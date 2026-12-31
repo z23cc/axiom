@@ -32,3 +32,24 @@ matched all 127 executable cases. The JIT matched 123 and declined four
 involving error propagation, union dispatch or multi-field variant payloads.
 These samples were selected to exercise features, so they do not estimate
 success rates on other code. No native or Wasm execution is implied.
+
+## AST inventory
+
+```sh
+AXIOM_SYNTAX_REPORT=1 cargo test --locked --lib syntax_inventory -- --nocapture
+```
+
+The Rust test parses the 192 accepted inputs and checks that formatting
+preserves the parsed program and is idempotent. With the environment flag
+it prints one JSON object per input naming the variants actually observed.
+The initial corpus reaches all 108 variants across Item, TypeExpr, ParamMode,
+AssignOp, LValue, Stmt, UnaryOp, BinOp, Pattern and Expr. Exhaustive matches
+make a new variant in any of those ten enums require a classification. The
+test fails if any classified variant has no example.
+
+This measures presence in the parser output. It visits top-level items,
+function signatures and contracts, function and test bodies, local type
+annotations and nested match patterns. It does not enumerate every location,
+token spelling, desugaring, type combination, module boundary or execution
+path. A single occurrence satisfies this check. Proof and execution results
+must be read separately from the CLI matrix.
