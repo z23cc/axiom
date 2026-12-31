@@ -54,8 +54,9 @@ an independent ticket even when its seat number is identical.
 Passing `take first` instead supplies the wrong state (`TYPE_MISMATCH`).
 Omitting `take` on the first call gives `AFFINE_MISSING_TAKE`.
 The [regression tests](../../tests/transaction_typestate.rs) also check
-that reading a prepared `take` parameter and falling through without
-transitioning it gives `LINEAR_UNCONSUMED_STATE`.
+that each return path consumes its linear `take` parameters. Reading a
+parameter on one branch and consuming it only on the other produces
+`LINEAR_UNCONSUMED_STATE`. Either alias can consume the ticket on its path.
 
 ## Scope
 
