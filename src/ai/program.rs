@@ -10,7 +10,6 @@ use crate::frontend::workspace::{
 use crate::smt::{FnVerification, VerifyStatus};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
 use std::sync::Arc;
 
 /// The program around a file that a tool writes again. The tool changes the text of this file only,
@@ -254,6 +253,17 @@ impl SessionProgram {
         previous: Option<&Self>,
     ) -> Result<Self, String> {
         let ws = Sources::reload_virtual(entry, files, previous.map(|p| &p.ws))?;
+        let names = Loaded::linked_names(&ws.files, &ws.merged);
+        Ok(Self { ws, names })
+    }
+
+    pub(super) fn relink(
+        &self,
+        entry: &str,
+        files: &BTreeMap<String, String>,
+        edits: &[Arc<SourceFile>],
+    ) -> Result<Self, String> {
+        let ws = Sources::reload_parsed(entry, files, Some(&self.ws), edits)?;
         let names = Loaded::linked_names(&ws.files, &ws.merged);
         Ok(Self { ws, names })
     }

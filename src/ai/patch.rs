@@ -371,7 +371,7 @@ pub(super) fn replace_bodies(
     src: &str,
     bodies: BTreeMap<&str, impl AsRef<str>>,
 ) -> Result<String, String> {
-    replace_parsed_bodies(src, parse_source(src)?, bodies, true)
+    replace_parsed_bodies(src, parse_source(src)?, bodies, true).map(|(text, _)| text)
 }
 
 pub(super) fn replace_parsed_bodies(
@@ -379,7 +379,7 @@ pub(super) fn replace_parsed_bodies(
     mut wanted: Module,
     mut bodies: BTreeMap<&str, impl AsRef<str>>,
     batch: bool,
-) -> Result<String, String> {
+) -> Result<(String, Module), String> {
     let mut edits = Edits::of(src)?;
     for f in functions(&mut wanted) {
         let Some(text) = bodies.remove(f.name.as_str()) else {
@@ -401,7 +401,7 @@ pub(super) fn replace_parsed_bodies(
             wanted.name
         ));
     }
-    accept(src, edits.apply()?, &wanted)
+    crate::rewrite::accept_parsed(src, edits.apply()?, &wanted)
 }
 
 pub(super) fn parse_source(src: &str) -> Result<Module, String> {

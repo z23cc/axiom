@@ -329,6 +329,15 @@ On Unix, `--cpu` adds the median child CPU time in ms for an entire session
 including startup, reads and commit, excluding the separate cold checks.
 The reported session cache hits count proof reuse, not skipped type checks.
 
+For a single body replacement or a batch of distinct body replacements,
+the editor starts from the unlinked tree of the exact draft file. It parses
+each replacement block separately and parses the resulting file once to
+check the intended edit. The loader reuses that final tree, so later edits
+see the updated positions. The workspace still links from its entry and
+checks the candidate before publishing it. Repeated writes to one target
+during replay follow the serial path. Text containing `//` or `/*` still
+undergoes the full comment comparison, even for markers inside strings.
+
 Use `--functions 1 --bindings 256` to isolate edits at the end of a long
 function. The session opens with 256 typed immutable bindings, each using
 the preceding value. Every replacement retains that chain and edits only

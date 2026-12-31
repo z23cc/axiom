@@ -165,6 +165,15 @@ impl SourceSet<'_> {
         files: &BTreeMap<String, String>,
         previous: Option<&SharedWorkspace>,
     ) -> Result<SharedWorkspace, String> {
+        Self::reload_parsed(entry, files, previous, &[])
+    }
+
+    pub(crate) fn reload_parsed(
+        entry: &str,
+        files: &BTreeMap<String, String>,
+        previous: Option<&SharedWorkspace>,
+        edits: &[Arc<SourceFile>],
+    ) -> Result<SharedWorkspace, String> {
         validate_virtual_path(entry)?;
         if !files.contains_key(entry) {
             return Err(format!("virtual entry '{entry}' is missing"));
@@ -187,6 +196,14 @@ impl SourceSet<'_> {
             if sources.open.get(path).map(Cow::as_ref) == Some(text.as_str())
                 || path.starts_with("<stdlib>")
             {
+                loader.parsed.insert(path, file);
+            }
+        }
+        // The edited files supply unlinked syntax only. Import resolution,
+        // module names and reachability are still checked from the root.
+        for file in edits {
+            let (path, text, _) = file.as_ref();
+            if sources.open.get(path).map(Cow::as_ref) == Some(text.as_str()) {
                 loader.parsed.insert(path, file);
             }
         }

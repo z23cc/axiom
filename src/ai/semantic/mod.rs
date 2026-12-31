@@ -158,18 +158,21 @@ fn validated(
 ) -> Result<Draft, String> {
     let before = &analysis.program;
     let mut files = sources.clone();
+    let mut parsed = Vec::new();
     if let Some(groups) = independent_bodies(edits) {
         for (path, bodies) in groups {
             let text = files.get_mut(path).ok_or("missing edit target")?;
             let original = before
                 .original(path, text)
                 .ok_or("edit source does not match analysis")?;
-            *text = crate::patch::replace_parsed_bodies(
+            let (updated, module) = crate::patch::replace_parsed_bodies(
                 text,
                 original.clone(),
                 bodies,
                 edits.len() > 1,
             )?;
+            parsed.push(Arc::new((path.into(), updated.clone(), module)));
+            *text = updated;
         }
     } else {
         let mut added_tests = BTreeSet::new();
@@ -192,7 +195,7 @@ fn validated(
         }
     }
     // Always link from the original root, even if a leaf was the only edit.
-    let after = SessionProgram::load(entry, &files, Some(before))?;
+    let after = before.relink(entry, &files, &parsed)?;
     let mut cache = analysis.cache.clone();
     // Each staged replacement already passed strict validation. On replay
     // a fill can renumber anonymous holes even in a mixed operation log.

@@ -35,11 +35,21 @@ pub fn rewrite(old: &str, wanted: &Module) -> Result<String, String> {
 
 /// `new` if it is the program `wanted` and has every comment of `old`.
 pub fn accept(old: &str, new: String, wanted: &Module) -> Result<String, String> {
-    if !fmt::same_program(&parse(&new)?, wanted) {
+    accept_parsed(old, new, wanted).map(|(text, _)| text)
+}
+
+/// Only the tree parsed from the final text has the updated source positions.
+pub(crate) fn accept_parsed(
+    old: &str,
+    new: String,
+    wanted: &Module,
+) -> Result<(String, Module), String> {
+    let parsed = parse(&new)?;
+    if !fmt::same_program(&parsed, wanted) {
         return Err("the change cannot be written as an edit of the source text".into());
     }
     keeps_parsed_comments(old, &new)?;
-    Ok(new)
+    Ok((new, parsed))
 }
 
 fn parse(src: &str) -> Result<Module, String> {
