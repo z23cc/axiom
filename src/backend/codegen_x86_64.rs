@@ -624,7 +624,7 @@ impl X86Emitter {
         let jit_mode = self.jit_mode;
         let lowering_ref = &lowering;
 
-        let compiled_chunks: Vec<Result<Vec<CompiledX86Fn>, String>> = std::thread::scope(|s| {
+        let compiled_chunks: Vec<(Vec<CompiledX86Fn>, Option<String>)> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(n_threads);
             for chunk in misses.chunks(chunk_len) {
                 let work = move || {
@@ -632,10 +632,14 @@ impl X86Emitter {
                         X86Emitter::new_scratch(layout_template.clone(), tables.clone(), jit_mode);
                     let mut out = Vec::with_capacity(chunk.len());
                     for &(f, key, param_slots) in chunk {
-                        scratch.emit_function_uncached(f, lowering_ref, key, param_slots)?;
+                        if let Err(error) =
+                            scratch.emit_function_uncached(f, lowering_ref, key, param_slots)
+                        {
+                            return (out, Some(error));
+                        }
                         out.push(scratch.take_compiled_fn(f.name.clone()));
                     }
-                    Ok(out)
+                    (out, None)
                 };
                 let thread = crate::parser::pass_thread().spawn_scoped(s, work);
                 handles.push(thread.expect("start a codegen thread"));
@@ -647,10 +651,19 @@ impl X86Emitter {
         });
 
         let mut compiled_all: Vec<Option<CompiledX86Fn>> = Vec::with_capacity(misses.len());
-        for chunk_res in compiled_chunks {
-            for item in chunk_res? {
-                compiled_all.push(Some(item));
+        let mut failure = None;
+        for (chunk, error) in compiled_chunks {
+            compiled_all.extend(chunk.into_iter().map(Some));
+            failure = failure.or(error);
+        }
+        if let Some(error) = failure {
+            // Never append a partial worker buffer. Completed functions already
+            // have independent keys and relocations, even in the failed chunk.
+            for mut complete in compiled_all.into_iter().flatten() {
+                self.new_cache_entries
+                    .append(&mut complete.new_cache_entries);
             }
+            return Err(error);
         }
 
         for slot in slots {
@@ -1114,7 +1127,14 @@ pub(crate) fn emit_direct(
         return Err("printing an f64 or bool result requires the linked x86-64 runtime".into());
     }
     emitter.emit_start_stub(main_kind);
-    emitter.emit_functions(input)?;
+    emitter.emit_functions(input).inspect_err(|_| {
+        // A runtime-dependent sibling can force linked emission. Preserve
+        // finished SSA leaves under the direct backend's existing cache rules.
+        emitter
+            .new_cache_entries
+            .retain(|(_, _, entry)| entry.ssa_direct);
+        fn_cache::store(&emitter.new_cache_entries);
+    })?;
     opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
 
     let code_end_bytes = emitter.code.len();

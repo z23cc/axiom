@@ -1135,3 +1135,47 @@ fn unchanged_cli_checks_keep_the_proof_cache_file() {
     assert_eq!(check(), changed);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[test]
+fn linked_build_keeps_completed_direct_helpers_across_edits() {
+    let root = test_dir("linked-helpers");
+    let build = ["build", "main.ax", "--fast", "-o", "./program", "--run"];
+    for count in [3, 40] {
+        let cache = root.join(format!("cache{count}"));
+        fs::create_dir(&cache).unwrap();
+        let mut previous = None;
+        for delta in [0, 0, 7] {
+            let mut src = String::from("module helpers\n");
+            for i in 0..count {
+                let amount = if i == 0 { delta } else { i };
+                writeln!(src, "fn h{i}(x:u64) -> u64 {{ x +% {amount} }}").unwrap();
+            }
+            src.push_str("fn main() -> u64 { let mut x=1;\n");
+            for i in 0..count {
+                writeln!(src, "x=h{i}(x);").unwrap();
+            }
+            src.push_str("let mut v=Vec.new(); v.push(x); v.get(0) }");
+            fs::write(root.join("main.ax"), src).unwrap();
+            let out = cli_with_exit(&root, &cache, &build, 0);
+            assert!(
+                out.contains("built-in linker")
+                    && out
+                        .trim()
+                        .ends_with(&format!(" {}", 1 + count * (count - 1) / 2 + delta)),
+                "{out}"
+            );
+            let image = fs::read(root.join("program")).unwrap();
+            if let Some(old) = previous {
+                assert_eq!(old == image, delta == 0);
+                #[cfg(target_os = "macos")]
+                assert!(out.contains(&format!("fn-cache hits: {count}\n")), "{out}");
+            }
+            previous = Some(image);
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
