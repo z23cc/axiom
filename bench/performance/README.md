@@ -192,3 +192,43 @@ rebuilding stale drafts, automatic suite execution and checking receipts.
 The output reports elapsed milliseconds, total stale retries and the final
 revision and digest. Publication order can change the digest. This measures
 contention among scripted clients without model calls or external services.
+
+
+## Incremental semantic verification
+
+Run one persistent `axiom sessions` process over stdio with Z3 installed.
+Use a release binary for timing. The live test also works with a debug build.
+
+```sh
+cargo build --locked --release
+AXIOM=target/release/axiom python3 -B -m unittest discover -s bench/performance -p test_session_incremental.py
+python3 -B bench/performance/session_incremental.py target/release/axiom --callers 8 --rounds 100 > sessions.jsonl
+```
+
+Each round edits a fee calculation and its basis-point rate. The fee contract
+bounds the result by the amount. Each of N settlement functions must satisfy
+the fee preconditions and prove that the net amount stays within that bound.
+The rate helper has no contract. Every edit uses a new body to avoid undo
+cache hits. One complete warm-up round is checked and excluded.
+
+| Case | Expected result | Function results reused per patch |
+|---|---|---|
+| `contracted_fee` | Change the divisor while preserving the contract | N callers and the rate helper |
+| `inline_rate` | Change the rate and recheck all callers | Only the fee function |
+| `invalid_rate` | A rate above 10,000 violates the call precondition. The draft and head must stay unchanged. | Unavailable on rejection |
+
+For every candidate, the driver runs a separate `axiom check --json --no-cache`
+on independently generated source. It checks the exit code, overall verdict
+and each function's verification status. It compares the session's acceptance
+or rejection with that expectation and checks preview, guarded publication,
+revision and exact head source for accepted edits. Any discrepancy fails the
+run. The sessions protocol exposes the verdict and hit count, so per-function
+proof statuses are checked only on the full run.
+
+Each JSON line contains one case's raw samples, matching full-check count,
+total cache hits, hit rate across all N + 2 functions and latency percentiles
+in milliseconds. Hits include reused `UNCHECKED` results. Rejections report
+`null` cache metrics. Session timings include JSON and pipe I/O. The separate
+`full_check` timing includes CLI startup and JSON decoding and excludes writing
+the file. Compare like operations across builds. P50 is the median, P95 and
+P99 use nearest rank. Use at least 20 rounds for P95 and 100 for P99.
