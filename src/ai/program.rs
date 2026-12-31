@@ -54,7 +54,7 @@ impl Program {
 
     pub(crate) fn load_virtual(
         entry: &str,
-        files: &BTreeMap<String, String>,
+        files: &BTreeMap<String, impl std::borrow::Borrow<String>>,
     ) -> Result<Loaded, String> {
         let ws = Sources::load_virtual(entry, files)?;
         let origins = ws.origins_in(ws.root_dir.clone());
@@ -249,7 +249,7 @@ pub(crate) struct SessionProgram {
 impl SessionProgram {
     pub(super) fn load(
         entry: &str,
-        files: &BTreeMap<String, String>,
+        files: &BTreeMap<String, impl std::borrow::Borrow<String>>,
         previous: Option<&Self>,
     ) -> Result<Self, String> {
         let ws = Sources::reload_virtual(entry, files, previous.map(|p| &p.ws))?;
@@ -260,7 +260,7 @@ impl SessionProgram {
     pub(super) fn relink(
         &self,
         entry: &str,
-        files: &BTreeMap<String, String>,
+        files: &BTreeMap<String, impl std::borrow::Borrow<String>>,
         edits: &[Arc<SourceFile>],
     ) -> Result<Self, String> {
         let ws = Sources::reload_parsed(entry, files, Some(&self.ws), edits)?;
@@ -336,7 +336,7 @@ mod session_files {
 
     #[test]
     fn only_unchanged_source_files_share_storage() {
-        let mut files = BTreeMap::from([
+        let mut files: BTreeMap<String, String> = BTreeMap::from([
             (
                 "app.ax".into(),
                 "module app\nimport std_bytes;\nimport cost;\nfn f() -> u64 { cost::fee() }".into(),
@@ -372,7 +372,7 @@ mod relinking {
 
     #[test]
     fn successive_edits_match_cold_resolution_even_when_an_import_reserves_an_entry_name() {
-        let mut files = BTreeMap::from([
+        let mut files: BTreeMap<String, String> = BTreeMap::from([
             ("app.ax".into(), "module app\nimport cost as c;\nimport other;\nfn extra() -> u64 { 0 }\nfn total() -> u64 { c::fee() + other::tax() }".into()),
             ("cost.ax".into(), "module rates\npub fn fee() -> u64 { 1 }".into()),
             ("other.ax".into(), "module other\npub fn tax() -> u64 { 2 }".into()),

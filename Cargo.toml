@@ -26,6 +26,7 @@ iter_over_hash_type = "warn"
 
 [dependencies]
 ed25519-dalek = "2.2"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
+sha2 = "0.10"
 serde_json = "1"
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }

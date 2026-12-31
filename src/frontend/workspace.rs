@@ -155,14 +155,14 @@ impl SourceSet<'_> {
 
     pub(crate) fn load_virtual(
         entry: &str,
-        files: &BTreeMap<String, String>,
+        files: &BTreeMap<String, impl std::borrow::Borrow<String>>,
     ) -> Result<LoadedWorkspace, String> {
         Ok(Self::reload_virtual(entry, files, None)?.into_owned(Path::new("")))
     }
 
     pub(crate) fn reload_virtual(
         entry: &str,
-        files: &BTreeMap<String, String>,
+        files: &BTreeMap<String, impl std::borrow::Borrow<String>>,
         previous: Option<&SharedWorkspace>,
     ) -> Result<SharedWorkspace, String> {
         Self::reload_parsed(entry, files, previous, &[])
@@ -170,7 +170,7 @@ impl SourceSet<'_> {
 
     pub(crate) fn reload_parsed(
         entry: &str,
-        files: &BTreeMap<String, String>,
+        files: &BTreeMap<String, impl std::borrow::Borrow<String>>,
         previous: Option<&SharedWorkspace>,
         edits: &[Arc<SourceFile>],
     ) -> Result<SharedWorkspace, String> {
@@ -186,7 +186,7 @@ impl SourceSet<'_> {
             validate_virtual_path(path)?;
             sources
                 .open
-                .insert(PathBuf::from(path), Cow::Borrowed(text.as_str()));
+                .insert(PathBuf::from(path), Cow::Borrowed(text.borrow().as_str()));
         }
         let mut loader = Loader::new(&sources, true);
         // Only the unlinked syntax belongs to a single file. Resolve imports

@@ -1,4 +1,6 @@
+use super::Files;
 use crate::{ast::Item, fmt::item_name, parser::parse_module, sha256::sha256_hex};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -27,7 +29,7 @@ pub struct SymbolWrite {
 
 #[derive(Debug)]
 struct State {
-    files: BTreeMap<String, String>,
+    files: Files,
     digest: String,
     revision: u64,
     index: Arc<Index>,
@@ -65,37 +67,39 @@ impl Index {
             .map(|(k, f)| (k.as_str(), f))
     }
 
-    fn digest(&self, files: &BTreeMap<String, String>) -> String {
+    fn digest(&self, files: &Files) -> String {
         if self.inline {
-            return sha256_hex(files[&self.entry].as_bytes());
+            return format!("{:x}", Sha256::digest(files[&self.entry].as_bytes()));
         }
 
         // Separate file maps from UTF-8 inline sources, then frame each byte string.
-        let mut bytes = vec![0xff];
+        let mut hash = Sha256::new();
+        hash.update([0xff]);
         let mut append = |s: &str| {
-            bytes.extend_from_slice(&(s.len() as u64).to_be_bytes());
-            bytes.extend_from_slice(s.as_bytes());
+            hash.update((s.len() as u64).to_be_bytes());
+            hash.update(s.as_bytes());
         };
         append(&self.entry);
-        for (path, source) in files {
+        for (path, source) in files.iter() {
             append(path);
             append(source);
         }
-        sha256_hex(&bytes)
+        format!("{:x}", hash.finalize())
     }
 }
 
 impl Snapshot {
     pub(super) fn initial(source: String) -> Result<Self, String> {
         let entry = String::from(INLINE_ENTRY);
-        Self::build(entry.clone(), BTreeMap::from([(entry, source)]), true)
+        Self::build(
+            entry.clone(),
+            BTreeMap::from([(entry, source)]).into(),
+            true,
+        )
     }
 
     /// The caller validates the user files and their imports with Program.
-    pub(super) fn from_files(
-        entry: String,
-        files: BTreeMap<String, String>,
-    ) -> Result<Self, String> {
+    pub(super) fn from_files(entry: String, files: Files) -> Result<Self, String> {
         Self::build(entry, files, false)
     }
 
@@ -199,7 +203,7 @@ impl Snapshot {
 
     pub(super) fn from_checkpoint(
         entry: String,
-        files: BTreeMap<String, String>,
+        files: Files,
         inline: bool,
         revision: u64,
         test_revision: Option<u64>,
@@ -247,10 +251,10 @@ impl Snapshot {
         Ok(snapshot)
     }
 
-    fn build(entry: String, files: BTreeMap<String, String>, inline: bool) -> Result<Self, String> {
+    fn build(entry: String, files: Files, inline: bool) -> Result<Self, String> {
         let mut functions = BTreeMap::new();
         let mut entry_module = None;
-        for (path, source) in &files {
+        for (path, source) in files.iter() {
             let module = parse_module(source).map_err(|e| {
                 format!(
                     "source parse error at {}:{}: {}",
@@ -340,7 +344,7 @@ impl Snapshot {
     /// Advance from the published head after the caller validates the edits.
     pub(super) fn next(
         &self,
-        files: BTreeMap<String, String>,
+        files: Files,
         writes: &BTreeSet<String>,
         adds_function: bool,
 
@@ -400,7 +404,7 @@ impl Snapshot {
     }
 
     /// The exact user sources, keyed by workspace-relative path.
-    pub fn files(&self) -> &BTreeMap<String, String> {
+    pub fn files(&self) -> &Files {
         &self.0.files
     }
 

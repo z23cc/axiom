@@ -58,7 +58,52 @@ struct Head {
     last_structure: u64,
 }
 
-type Files = BTreeMap<String, String>;
+/// Immutable source map. Cloning a revision shares both the map and its text.
+/// Editing forks the map once and replaces only the touched buffers.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct Files(Arc<BTreeMap<String, Arc<String>>>);
+
+impl From<BTreeMap<String, String>> for Files {
+    fn from(files: BTreeMap<String, String>) -> Self {
+        Self(Arc::new(
+            files
+                .into_iter()
+                .map(|(path, text)| (path, Arc::new(text)))
+                .collect(),
+        ))
+    }
+}
+
+impl std::ops::Deref for Files {
+    type Target = BTreeMap<String, Arc<String>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::Index<&str> for Files {
+    type Output = String;
+
+    fn index(&self, path: &str) -> &String {
+        &self.0[path]
+    }
+}
+
+impl PartialEq<BTreeMap<String, String>> for Files {
+    fn eq(&self, other: &BTreeMap<String, String>) -> bool {
+        self.iter()
+            .map(|(path, text)| (path, text.as_ref()))
+            .eq(other)
+    }
+}
+
+impl Files {
+    fn get_mut(&mut self, path: &str) -> Option<&mut Arc<String>> {
+        Arc::make_mut(&mut self.0).get_mut(path)
+    }
+}
 
 struct Edit {
     path: String,
@@ -172,7 +217,7 @@ fn validated(
                 edits.len() > 1,
             )?;
             parsed.push(Arc::new((path.into(), updated.clone(), module)));
-            *text = updated;
+            *text = Arc::new(updated);
         }
     } else {
         let mut added_tests = BTreeSet::new();
@@ -191,7 +236,7 @@ fn validated(
             {
                 return Err(format!("duplicate test '{name}'"));
             }
-            *text = patched;
+            *text = Arc::new(patched);
         }
     }
     // Always link from the original root, even if a leaf was the only edit.
@@ -216,8 +261,8 @@ impl Workspace {
     }
 
     /// Open one entry and exactly its reachable user modules, all supplied in memory.
-    pub fn from_files(entry: String, files: Files) -> Result<Self, String> {
-        Self::open(Snapshot::from_files(entry, files)?)
+    pub fn from_files(entry: String, files: BTreeMap<String, String>) -> Result<Self, String> {
+        Self::open(Snapshot::from_files(entry, files.into())?)
     }
 
     fn open(snapshot: Snapshot) -> Result<Self, String> {
@@ -567,7 +612,7 @@ impl Transaction {
             return Err(format!("definition '{name}' already in scope"));
         }
         let mut files = base.files().clone();
-        files.insert(base.entry().to_owned(), source);
+        *files.get_mut(base.entry()).ok_or("missing entry")? = Arc::new(source);
         let after = SessionProgram::load(base.entry(), &files, Some(before))?;
         let mut cache = IncrementalDb::new();
         let cache_hits = validate_graph(before, &after, &mut cache, false, false)?;

@@ -142,7 +142,8 @@ impl Transaction {
                         body_src,
                     },
                 )?
-                .0;
+                .0
+                .into();
                 continue;
             }
             if declarations.insert(key.clone(), path.clone()).is_some() {
@@ -170,7 +171,7 @@ impl Transaction {
                 if test {
                     appends.push(Edit { path, op });
                 }
-                *text = updated;
+                *text = Arc::new(updated);
             } else {
                 let (_, range) = found
                     .next()
@@ -178,12 +179,12 @@ impl Transaction {
                 if found.next().is_some() {
                     return Err("ambiguous declaration".into());
                 }
-                text.replace_range(range, "");
+                Arc::make_mut(text).replace_range(range, "");
             }
         }
         for (path, bodies) in callers {
             let text = files.get_mut(path).ok_or("unknown caller file")?;
-            *text = crate::patch::replace_bodies(text, bodies)?;
+            *text = crate::patch::replace_bodies(text, bodies)?.into();
         }
         if let Some(name) = retired {
             if mentions(&files, name) {
