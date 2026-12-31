@@ -561,3 +561,17 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         }
     }
 }
+
+#[test]
+#[should_panic(expected = "after lowering: SSA violation in `answer` bb0: use of undefined")]
+fn full_ssa_verifies_before_the_single_block_early_return() {
+    let module = crate::parser::parse_module("module m fn answer() -> u64 { 42 }").unwrap();
+    let Item::Fn(f) = &module.items[0] else {
+        panic!("expected function")
+    };
+    let lowering = SsaLowering::new(&module);
+    let (mut ssa, _) = lowering.lower_full(f, &mut 0).unwrap();
+    assert_eq!(ssa.blocks.len(), 1);
+    ssa.blocks[ssa.entry].term = Terminator::Return(Some(ssa.next_val));
+    optimize_full_ssa(&mut ssa, &lowering.structs, false);
+}

@@ -258,6 +258,20 @@ fn a_scan_measures_a_large_text_once() {
 }
 
 #[test]
+fn a_raw_nul_in_a_string_literal_is_rejected_before_execution() {
+    let source = "fn main() -> u64 { \"a\0b\".len() }";
+    let wasm = &["build", "--target", "wasm", "-o", "./prog.wasm"][..];
+    for &args in engines::ALL.iter().chain([&wasm]) {
+        let (_, err) = support::cli(source, args, 1);
+        assert!(
+            err.contains("parse error") && err.contains("NUL byte"),
+            "{args:?}: {err}"
+        );
+    }
+    engines::agree("fn main() -> u64 { \"a\tb\".len() }", 3);
+}
+
+#[test]
 fn find_byte_finds_an_embedded_zero_in_a_string_buffer() {
     let source = r#"module embedded
         fn main() -> u64 {

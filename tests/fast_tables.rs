@@ -435,6 +435,18 @@ fn preceding_unrelated_table_invalidates_embedded_table_id() {
 }
 
 #[test]
+fn a_single_struct_column_keeps_the_whole_argument() {
+    let source = "struct P { a: u64 }
+table T { p: P }
+fn main() -> u64 uses { T } {
+    let k = T.insert(new P { a: 7 });
+    let x = T[k].p;
+    x.a
+}";
+    runs(source, &[ALL[0], ALL[ALL.len() - 1]], "7");
+}
+
+#[test]
 fn a_compiled_table_refuses_a_column_that_it_cannot_keep() {
     let types = "struct P { a: u64, b: u64 } type Pair = P; \
         struct Q { s: Secret<owner, u64>, p: Pair } struct O { n: u64, v: Vec<u64> } \
