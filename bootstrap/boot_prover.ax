@@ -771,6 +771,9 @@ fn check_provable(fi: u64, prefix: u64) -> bool
     if has_enum(fi) {
         unproven(fi, ": the self-hosted prover cannot use enums");
     }
+    if has_result_signature(fi) {
+        unproven(fi, ": the self-hosted prover cannot use Result");
+    }
     if unsupported_struct_signature(fi) {
         unproven(fi, ": struct contracts require only u64 fields");
     }

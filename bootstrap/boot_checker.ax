@@ -133,6 +133,7 @@ fn is_builtin_name(tok: u64) -> bool
     }
     let ty = type_code(tok);
     tok_is(tok, "Console") || tok_is(tok, "Range") || tok_is(tok, "Some") || tok_is(tok, "None")
+        || tok_is(tok, "Result") || tok_is(tok, "Ok") || tok_is(tok, "Err")
         || tok_is(tok, "Option") || (ty >= 2 && ty <= 7)
         || tok_is(tok, "Ffi") || tok_is(tok, "AuditLog") || tok_is(tok, "Tainted")
 }
@@ -163,7 +164,13 @@ fn check_new_name(tok: u64)
 fn write_type_name(ty: u64)
     uses { Types, Out }
 {
-    if is_option_type(ty) {
+    if is_result_type(ty) {
+        Out.str("Result<");
+        Out.str(type_name(result_payload(ty, 1)));
+        Out.str(", ");
+        Out.str(type_name(result_payload(ty, 2)));
+        Out.str(">");
+    } else if is_option_type(ty) {
         Out.str("Option<");
         Out.str(type_name(option_payload(ty)));
         Out.str(">");
@@ -278,11 +285,12 @@ fn check_expr_type(nid: u64, want: u64)
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     let k = AstNodes[nid].kind;
-    if is_option_type(want) && (k == 150 || k == 151 || k == 25) {
+    if (is_option_type(want) && (k == 150 || k == 151 || k == 25))
+        || (is_result_type(want) && (k == 190 || k == 191 || k == 25 || k == 193)) {
         AstNodes[nid].ty = want;
     }
     let got = check_expr(nid);
-    if want == 7 && got == 2 && k != 25 && k != 152 {
+    if want == 7 && got == 2 && k != 25 && k != 152 && k != 193 {
         as_signed(nid, false);
     } else {
         check_type(AstNodes[nid].tok, got, want);
@@ -978,6 +986,19 @@ fn unsupported_proof_struct(ty: u64) -> bool
     false
 }
 
+fn has_result_signature(fi: u64) -> bool
+    uses { Fns, Params }
+{
+    let mut p = Fns[fi].param_head;
+    while p != 0 {
+        if is_result_type(Params[p].ty) {
+            return true;
+        }
+        p = Params[p].next;
+    }
+    is_result_type(Fns[fi].ret)
+}
+
 fn unsupported_struct_signature(fi: u64) -> bool
     uses { AstNodes, Params, Fns }
 {
@@ -1081,6 +1102,34 @@ fn check_consumed()
     }
 }
 
+fn check_result_arm(arm: u64, input: u64, index: u64, want: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let explicit = AstNodes[arm].c;
+    if explicit != 0 {
+        check_type(explicit, resolve_result(explicit), input);
+    }
+    let scope = SymTab.len();
+    if AstNodes[arm].b != 0 {
+        let wrapper = AstNodes[arm].d;
+        let ty = if wrapper == 0 { result_payload(input, index) } else { input };
+        AstNodes[arm].e = declare(AstNodes[arm].b, 0, ty);
+        SymTab[scope].result_variant = wrapper;
+    }
+    let value = AstNodes[arm].a;
+    let mut ty = want;
+    if want == 0 {
+        ty = check_expr(value);
+        if ty != 2 && ty != 3 && !is_struct_type(ty) && !is_result_type(ty) {
+            refuse(AstNodes[value].tok, "a Result match must produce u64, bool, a struct or a Result");
+        }
+    } else {
+        check_expr_type(value, want);
+    }
+    close_scope(scope);
+    ty
+}
+
 // Both arms see the same live states after the guard. Only a continuing
 // arm contributes to a join with an early return.
 fn check_branches(nid: u64, in_loop: bool) -> u64
@@ -1088,7 +1137,11 @@ fn check_branches(nid: u64, in_loop: bool) -> u64
 {
     let kind = AstNodes[nid].kind;
     let guard = AstNodes[nid].a;
-    if kind == 152 {
+    if kind == 193 {
+        if !is_result_type(check_expr(guard)) {
+            refuse(AstNodes[guard].tok, "expected Result<Record, Record> for this match");
+        }
+    } else if kind == 152 {
         let input = check_expr(guard);
         if !is_option_type(input) {
             refuse(AstNodes[guard].tok, "expected Option<Record> for this match");
@@ -1113,7 +1166,9 @@ fn check_branches(nid: u64, in_loop: bool) -> u64
     let mut yes_ends = false;
     let mut no_ends = false;
     let mut ty: u64 = 0;
-    if kind == 152 {
+    if kind == 193 {
+        ty = check_result_arm(yes, AstNodes[guard].ty, 1, AstNodes[nid].ty);
+    } else if kind == 152 {
         let scope = SymTab.len();
         if AstNodes[nid].d != 0 {
             AstNodes[nid].e = declare(AstNodes[nid].d, 0, option_payload(AstNodes[guard].ty));
@@ -1124,7 +1179,7 @@ fn check_branches(nid: u64, in_loop: bool) -> u64
             refuse(AstNodes[nid].tok, "an Option match must produce u64 or bool");
         }
     } else if kind == 25 {
-        if is_option_type(AstNodes[nid].ty) {
+        if is_option_type(AstNodes[nid].ty) || is_result_type(AstNodes[nid].ty) {
             ty = AstNodes[nid].ty;
             check_expr_type(yes, ty);
         } else {
@@ -1148,7 +1203,9 @@ fn check_branches(nid: u64, in_loop: bool) -> u64
         }
         i += 1;
     }
-    if ty != 0 {
+    if kind == 193 {
+        let _err = check_result_arm(no, AstNodes[guard].ty, 2, ty);
+    } else if ty != 0 {
         check_expr_type(no, ty);
     } else if no != 0 {
         no_ends = check_block(no, in_loop);
@@ -1226,6 +1283,41 @@ fn expr_type(nid: u64) -> u64
     if k == 3 || k == 33 {
         return check_operator(nid);
     }
+    if k == 190 || k == 191 {
+        let ty = AstNodes[nid].ty;
+        if !is_result_type(ty) {
+            refuse_name(tok, "", " needs a Result<Record, Record> context");
+        }
+        check_expr_type(AstNodes[nid].a, result_payload(ty, k - 189));
+        return ty;
+    }
+    if k == 192 {
+        let input = check_expr(AstNodes[nid].a);
+        let ret = Fns[State[0].fn_id].ret;
+        if !is_result_type(input) {
+            refuse(tok, "`?` requires a Result operand");
+        }
+        if !is_result_type(ret) {
+            refuse(tok, "`?` requires a Result return type");
+        }
+        if State[0].arenas > 0 {
+            refuse(tok, "`?` inside of `arena` is not in the self-hosted subset");
+        }
+        check_type(tok, result_payload(input, 2), result_payload(ret, 2));
+        check_consumed();
+        AstNodes[nid].b = ret;
+        return result_payload(input, 1);
+    }
+    if k == 195 {
+        let ty = check_expr(AstNodes[nid].a);
+        if !is_struct_type(ty) {
+            refuse(tok, "expected a struct before this field");
+        }
+        let def = struct_def(ty);
+        let at = struct_field(def, tok);
+        AstNodes[nid].f = at;
+        return Params[AstNodes[def].a + at].ty;
+    }
     if k == 150 {
         if AstNodes[nid].a != 0 {
             return resolve_option(AstNodes[nid].a);
@@ -1247,7 +1339,7 @@ fn expr_type(nid: u64) -> u64
         }
         return option_type(record);
     }
-    if k == 25 || k == 152 {
+    if k == 25 || k == 152 || k == 193 {
         return check_branches(nid, false);
     }
     if k == 6 {
@@ -1420,11 +1512,24 @@ fn expr_type(nid: u64) -> u64
     if is_state_type(SymTab[sy].ty) {
         refuse_name(tok, "cannot copy typestate variable ", "");
     }
+    let variant = SymTab[sy].result_variant;
+    if variant != 0 && k != 43 {
+        refuse(tok, "a Result variant binding requires a payload field");
+    }
     if k == 43 {
         let mut ty = SymTab[sy].ty;
         AstNodes[nid].c = ty;
         let mut cur = nid;
         let mut base = tok;
+        if variant != 0 {
+            base = AstNodes[cur].a;
+            if (variant == 1 && !tok_is(base, "value")) || (variant == 2 && !tok_is(base, "error")) {
+                refuse_name(base, "this variant has no field ", "");
+            }
+            AstNodes[cur].f = variant;
+            ty = result_payload(ty, variant);
+            cur = AstNodes[cur].b;
+        }
         while cur != 0 {
             if !is_struct_type(ty) {
                 refuse_name(base, "", " is not a struct");
@@ -1514,7 +1619,7 @@ fn declare(tok: u64, is_mut: u64, ty: u64) -> u64
     check_new_name(tok);
     let slot = State[0].slot;
     State[0].slot = slot + 1;
-    let _s = SymTab.insert(tok, is_mut, slot, 1, ty, State[0].arenas, false);
+    let _s = SymTab.insert(tok, is_mut, slot, 1, ty, State[0].arenas, false, 0);
     slot
 }
 
@@ -1539,7 +1644,7 @@ fn check_let(nid: u64)
     } else {
         let fi = State[0].fn_id;
         let def = Fns[fi].generic_def;
-        if is_state_type(annotation) || is_option_type(annotation) {
+        if is_state_type(annotation) || is_option_type(annotation) || is_result_type(annotation) {
             ty = annotation;
         } else if tok_is(annotation, "Tainted") {
             ty = 19;
@@ -1870,6 +1975,9 @@ fn check_fn(fi: u64)
             refuse_name(name, "effect ", " is not in the self-hosted subset");
         }
         cur = ListItems[cur].next;
+    }
+    if Fns[fi].has_contract && has_result_signature(fi) {
+        refuse(name, "contracts for functions using Result are not in the self-hosted subset");
     }
     if Fns[fi].has_contract && unsupported_struct_signature(fi) {
         refuse(name, "struct contracts require only u64 fields");

@@ -7,7 +7,7 @@ import boot_state;
 // ============================================================================
 
 // Token kinds. A row with kind 98 is a word or symbol of Axiom outside of the subset.
-//   180 extern, 181 sanitize
+//   180 extern, 181 sanitize, 185 ?
 //   1 module, 2 fn, 3 let, 4 mut, 5 if, 6 else, 7 while, 8 return, 9 true, 10 false, 11 import,
 //   12 table, 13 uses, 14 requires, 15 ensures, 16 trait, 17 impl, 18 for, 19 comptime, 25 arena,
 //   20 name, 21 integer, 22 string, 26 match, 27 _ (reserved), 28 invariant, 29 struct,
@@ -114,7 +114,7 @@ fn build_symbols()
     symbol(">", 64);
     symbol("&", 75);
     symbol("^", 76);
-    symbol("?", 98);
+    symbol("?", 185);
 }
 
 // Type codes: 1 no value, 2 u64, 3 bool, 4 str, 5 Vec, 6 Map, 7 i64, 8 the bound type in a generic signature.
@@ -125,6 +125,7 @@ fn build_symbols()
 // 2^31 + the struct type code identifies an inline Option<Record>.
 // 2^32 + n identifies a typestate family or concrete state by declaration node.
 // 2^33 + n identifies a Secret<label, u64> parameter by its label token.
+// 2^62 + ok * 2^31 + err encodes the two nominal struct type codes of Result<Ok, Err>.
 // `in_signature`: also for parameters, results and columns. Only parse_param_type admits Vec<u64>, a callback or a Secret parameter.
 fn build_types()
     uses { Types }
@@ -231,6 +232,11 @@ fn build_methods()
 //  173 AuditLog.record: b=arguments c=count
 //  175 sanitize: a=operand
 //  176 unused @server durable table: a=columns b=count c=next declaration from AstNodes[0].c
+//  190 Ok, 191 Err: a=payload
+//  192 ?: a=operand b=enclosing Result type
+//  193 Result match: a=subject b=Ok arm c=Err arm
+//  194 Result arm: a=value b=binder c=explicit type token d=wrapper index e=slot
+//  195 field after ?: a=record f=field index
 fn build_constructs()
     uses { Constructs, Io, Console }
 {
@@ -278,6 +284,12 @@ fn build_constructs()
     construct(150, "Option.None", true, false, false, false, false);
     construct(151, "Option.Some", true, false, false, false, false);
     construct(152, "an Option match", true, false, false, false, false);
+    construct(190, "Result.Ok", true, false, false, false, false);
+    construct(191, "Result.Err", true, false, false, false, false);
+    construct(192, "Result propagation", true, false, false, false, false);
+    construct(193, "a Result match", true, false, false, false, false);
+    construct(194, "a Result match arm", true, false, false, false, false);
+    construct(195, "a propagated struct field", true, false, false, false, false);
     construct(60, "an enum", true, false, false, false, false);
     construct(61, "an enum variant", true, false, false, false, false);
     construct(62, "an enum match", true, false, false, false, false);

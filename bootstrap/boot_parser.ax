@@ -207,6 +207,13 @@ fn parse_name_expr() -> u64
     if tok_is(name, "None") {
         return new_node(150, name, 0, 0, 0);
     }
+    if tok_is(name, "Ok") || tok_is(name, "Err") {
+        let kind = if tok_is(name, "Ok") { 190 } else { 191 };
+        let _lp = expect(30, "`(` after a Result constructor");
+        let payload = parse_expr();
+        let _rp = expect(31, "`)` after one payload");
+        return new_node(kind, name, payload, 0, 0);
+    }
     if tok_is(name, "Some") {
         let _lp = expect(30, "`(` after `Some`");
         let payload = parse_expr();
@@ -364,6 +371,14 @@ fn parse_unary() -> u64
         out = new_node(32, tok, parse_unary(), 0, 0);
     } else {
         out = parse_primary();
+        if peek_k() == 185 {
+            let question = bump();
+            out = new_node(192, question, out, 0, 0);
+            while eat(38) {
+                let field = expect(20, "a field name");
+                out = new_node(195, field, out, 0, 0);
+            }
+        }
     }
     leave();
     out
@@ -503,11 +518,11 @@ fn secret_type(label: u64) -> u64 {
 }
 
 fn is_secret_type(ty: u64) -> bool {
-    ty >= secret_type(0)
+    ty >= secret_type(0) && !is_result_type(ty)
 }
 
 fn is_state_type(ty: u64) -> bool {
-    ty >= state_type(0) && !is_secret_type(ty)
+    ty >= state_type(0) && ty < secret_type(0)
 }
 
 fn is_struct_type(ty: u64) -> bool {
@@ -524,6 +539,41 @@ fn is_option_type(ty: u64) -> bool {
 
 fn option_payload(ty: u64) -> u64 {
     ty - option_type(0)
+}
+
+fn is_result_type(ty: u64) -> bool {
+    ty >= 4611686018427387904
+}
+
+fn result_payload(ty: u64, index: u64) -> u64 {
+    if index == 1 {
+        return (ty - 4611686018427387904) / 2147483648;
+    }
+    ty % 2147483648
+}
+
+// The two names straddle a single comma token. Match patterns resolve them
+// in the checker, where the type of the subject is known.
+fn parse_result_payloads() -> u64
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    let _lt = expect(62, "`<Record, Record>` after `Result`");
+    let ok = expect(20, "a struct name");
+    let _comma = expect(34, "`,`");
+    let _err = expect(20, "a struct name");
+    let _gt = expect(64, "`>`");
+    ok
+}
+
+fn resolve_result(name: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Io, Out, Console }
+{
+    let ok = type_code(name);
+    let err = type_code(name + 2);
+    if !is_struct_type(ok) || !is_struct_type(err) {
+        refuse(name, "Result requires two named structs in the self-hosted subset");
+    }
+    4611686018427387904 + ok * 2147483648 + err
 }
 
 fn resolve_option(name: u64) -> u64
@@ -599,6 +649,9 @@ fn parse_signature_type(free_fn: bool) -> u64
         parse_tainted_type();
         return 19;
     }
+    if free_fn && tok_is(tok, "Result") && peek_k() == 62 {
+        return resolve_result(parse_result_payloads());
+    }
     if free_fn && tok_is(tok, "Option") && peek_k() == 62 {
         return resolve_option(parse_option_payload());
     }
@@ -655,6 +708,8 @@ fn parse_let() -> u64
         ty = expect(20, "a type");
         if tok_is(ty, "Tainted") {
             parse_tainted_type();
+        } else if tok_is(ty, "Result") && peek_k() == 62 {
+            ty = resolve_result(parse_result_payloads());
         } else if tok_is(ty, "Option") && peek_k() == 62 {
             ty = resolve_option(parse_option_payload());
         } else if is_state_type(type_code(ty)) {
@@ -769,7 +824,55 @@ fn parse_option_match(tok: u64, cond: u64) -> u64
     nid
 }
 
-// Option matches are values. Bool and enum matches lower to tail statements.
+fn parse_result_match(tok: u64, cond: u64) -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let nid = new_node(193, tok, cond, 0, 0);
+    while peek_k() != 33 {
+        let mut variant = expect(20, "`Ok` or `Err`");
+        let mut explicit: u64 = 0;
+        if tok_is(variant, "Result") {
+            explicit = parse_result_payloads();
+            let _dot = expect(38, "`.`");
+            variant = expect(20, "`Ok` or `Err`");
+        }
+        let ok = tok_is(variant, "Ok");
+        if !ok && !tok_is(variant, "Err") {
+            refuse(variant, "expected `Ok` or `Err` in a Result match");
+        }
+        if (ok && AstNodes[nid].b != 0) || (!ok && AstNodes[nid].c != 0) {
+            refuse_name(variant, "duplicate Result match arm ", "");
+        }
+        let arm = new_node(194, variant, 0, 0, explicit);
+        if eat(30) {
+            if !eat(27) {
+                AstNodes[arm].b = expect(20, "a payload name or `_`");
+            }
+            let _rp = expect(31, "`)`");
+        } else if explicit != 0 && peek_k() == 20 && tok_is(State[0].pos, "as") {
+            let _as = bump();
+            AstNodes[arm].b = expect(20, "a variant binding");
+            AstNodes[arm].d = if ok { 1 } else { 2 };
+        }
+        let _arrow = expect(48, "`=>`");
+        AstNodes[arm].a = parse_expr();
+        if ok {
+            AstNodes[nid].b = arm;
+        } else {
+            AstNodes[nid].c = arm;
+        }
+        if peek_k() != 33 {
+            let _comma = expect(34, "`,` or `}`");
+        }
+    }
+    let _rb = bump();
+    if AstNodes[nid].b == 0 || AstNodes[nid].c == 0 {
+        refuse(tok, "non-exhaustive Result match: expected both `Ok` and `Err` arms");
+    }
+    nid
+}
+
+// Option and Result matches are values. Bool and enum matches lower to tail statements.
 fn parse_match() -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
@@ -778,6 +881,9 @@ fn parse_match() -> u64
     let _lb = expect(32, "`{`");
     if peek_k() == 20 {
         let first = State[0].pos;
+        if tok_is(first, "Ok") || tok_is(first, "Err") || (tok_is(first, "Result") && Tokens[first + 1].kind == 62) {
+            return parse_result_match(tok, cond);
+        }
         if tok_is(first, "Some") || tok_is(first, "None") || (tok_is(first, "Option") && Tokens[first + 1].kind == 62) {
             return parse_option_match(tok, cond);
         }
@@ -1221,12 +1327,12 @@ fn has_enum_param(head: u64) -> bool
 fn has_struct_signature(head: u64, ret: u64) -> bool
     uses { Params }
 {
-    if is_struct_type(ret) || is_option_type(ret) {
+    if is_struct_type(ret) || is_option_type(ret) || is_result_type(ret) {
         return true;
     }
     let mut p = head;
     while p != 0 {
-        if is_struct_type(Params[p].ty) || is_option_type(Params[p].ty) {
+        if is_struct_type(Params[p].ty) || is_option_type(Params[p].ty) || is_result_type(Params[p].ty) {
             return true;
         }
         p = Params[p].next;
