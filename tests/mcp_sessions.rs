@@ -370,6 +370,52 @@ test "unrelated" { assert(true); }"#;
     assert_eq!(limited["truncated"], true, "{limited}");
 }
 
+fn prices_session(files: Value) -> Mcp {
+    let mut mcp = Mcp::start(&[]);
+    let open = json!({"op":"open","entry":"prices.ax","files":files});
+    decode(&mcp.tool("axiom_session", open), true);
+    let begin = json!({"op":"begin","session":"a"});
+    decode(&mcp.tool("axiom_session", begin), true);
+    mcp
+}
+
+#[test]
+fn session_impact_follows_an_import_alias_in_a_direct_test_call() {
+    let mut mcp = prices_session(json!({
+        "rates.ax": "module rates\npub fn fee() -> u64 { 1 }\n",
+        "prices.ax": r#"module prices
+import rates as p;
+test "check" { assert_eq(p::fee(), 1); }
+"#
+    }));
+    let impact = mcp.report("axiom_impact", json!({"session":"a","symbol":"fee"}));
+    assert_eq!(impact["affected_tests"], json!(["check"]), "{impact}");
+}
+
+#[test]
+fn session_impact_requires_qualification_and_keeps_same_named_functions_separate() {
+    let mut mcp = prices_session(json!({
+        "rates.ax": "module rates\npub fn fee() -> u64 { 1 }\n",
+        "taxes.ax": "module taxes\npub fn fee() -> u64 { 2 }\n",
+        "prices.ax": r#"module prices
+import rates as p;
+import taxes as t;
+test "check" { assert_eq(p::fee(), 1); }
+test "tax" { assert_eq(t::fee(), 2); }
+"#
+    }));
+    let ambiguous = mcp.tool("axiom_impact", json!({"session":"a","symbol":"fee"}));
+    assert_eq!(ambiguous["result"]["isError"], true, "{ambiguous}");
+    for (symbol, test) in [("rates::fee", "check"), ("taxes::fee", "tax")] {
+        let impact = mcp.report("axiom_impact", json!({"session":"a","symbol":symbol}));
+        assert_eq!(
+            impact["affected_tests"],
+            json!([test]),
+            "{symbol}: {impact}"
+        );
+    }
+}
+
 #[test]
 fn session_tools_publish_the_guarded_multi_file_preview() {
     let mut mcp = Mcp::full();
