@@ -56,7 +56,7 @@ pub fn emit_llvm_ir_with_debug(
     // 1. Run Zero-Cost Specialization (monomorphize generic fns & statically inline effect handlers!)
     // 2. Run E-Graph Equality Saturation + SoA/Metal GPU Kernel Fusion pass!
     let mut m = m_in.clone();
-    let _mono_stats = crate::mono::specialize_module(&mut m);
+    let _mono_stats = crate::mono::specialize_native(&mut m);
     let mut opt_stats = optimize_module_for_codegen(&mut m);
 
     // The specialized module stays immutable through emission. Index its
@@ -94,7 +94,7 @@ pub fn emit_llvm_ir_with_debug(
         }
     }
 
-    let layout = crate::backend::layout::NativeTypeLayout::from_module_unbounded(&m)?;
+    let layout = crate::backend::layout::NativeTypeLayout::from_module(&m)?;
     crate::backend::table::check_columns(&m, Some(&layout))?;
     let mut cg = LlvmCodegen {
         structs,

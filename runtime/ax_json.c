@@ -400,65 +400,116 @@ static int ax_json_doc_set(AxJsonDoc* doc, char* key, size_t klen, uint8_t kind,
 
 void axiom_json_doc_drop(void* dp);
 
-void* axiom_json_parse(const char* json) {
-    AxJsonDoc* doc = (AxJsonDoc*)calloc(1, sizeof(AxJsonDoc));
-    if (doc) {
-        ax_handle_open(doc, &doc->jit_slot, axiom_json_doc_drop);
-        doc->hash_seed = ax_json_mix64((uint64_t)(uintptr_t)doc ^ ax_platform_timer_us() ^ 0x9E3779B97F4A7C15ULL);
+// A copied JsonDoc can outlive its vector slot. Give the opaque handle a generation
+// so that allocator reuse never makes a borrow refer to a different document.
+// The language guarantees exclusive ownership at drop, including across tasks.
+typedef struct {
+    AxJsonDoc* doc;
+    uint32_t generation, next;
+} AxDocSlot;
+
+static pthread_mutex_t ax_doc_lock = PTHREAD_MUTEX_INITIALIZER;
+static AxDocSlot* ax_docs;
+static uint32_t ax_doc_capacity, ax_doc_free;
+
+static void* ax_doc_register(AxJsonDoc* doc) {
+    pthread_mutex_lock(&ax_doc_lock);
+    if (!ax_doc_free) {
+        uint32_t n = ax_doc_capacity ? ax_doc_capacity * 2 : 64;
+        AxDocSlot* slots = n ? realloc(ax_docs, (size_t)n * sizeof(*slots)) : NULL;
+        if (!slots) {
+            pthread_mutex_unlock(&ax_doc_lock);
+            return NULL;
+        }
+        ax_docs = slots;
+        for (uint32_t i = ax_doc_capacity; i < n; ++i) {
+            slots[i] = (AxDocSlot){ .next = ax_doc_free };
+            ax_doc_free = i + 1;
+        }
+        ax_doc_capacity = n;
     }
+    uint32_t id = ax_doc_free;
+    AxDocSlot* slot = &ax_docs[id - 1];
+    ax_doc_free = slot->next;
+    slot->doc = doc;
+    uintptr_t handle = ((uint64_t)++slot->generation << 32) | id;
+    pthread_mutex_unlock(&ax_doc_lock);
+    return (void*)handle;
+}
+
+static AxJsonDoc* ax_doc_lookup(void* handle, int take) {
+    if (!handle) return NULL;
+    uint64_t key = (uintptr_t)handle;
+    uint32_t id = (uint32_t)key;
+    pthread_mutex_lock(&ax_doc_lock);
+    AxDocSlot* slot = id && id <= ax_doc_capacity ? &ax_docs[id - 1] : NULL;
+    AxJsonDoc* doc = slot && slot->generation == key >> 32 ? slot->doc : NULL;
+    if (doc && take) {
+        slot->doc = NULL;
+        if (slot->generation != UINT32_MAX) {
+            slot->next = ax_doc_free;
+            ax_doc_free = id;
+        }
+    }
+    pthread_mutex_unlock(&ax_doc_lock);
+    if (!doc) axiom_fault(9);
+    return doc;
+}
+
+static void ax_doc_parse(AxJsonDoc* doc, const char* json) {
     // No JSON has a NUL in it.
-    if (!doc || !json || ax_str_size(json) != strlen(json)) return doc;
+    if (!json || ax_str_size(json) != strlen(json)) return;
     const char* p = ax_json_skip_ws(json);
     if (*p != '{') {
         const char* end = ax_json_skip_value(p, 0);
         if (end && *ax_json_skip_ws(end) == '\0') doc->valid = 1;
-        return doc;
+        return;
     }
     p = ax_json_skip_ws(p + 1);
     if (*p == '}') {
         if (*ax_json_skip_ws(p + 1) == '\0') doc->valid = 1;
-        return doc;
+        return;
     }
     for (;;) {
-        if (*p != '"') return doc;
+        if (*p != '"') return;
         const char* ke = ax_json_skip_string(p);
-        if (!ke) return doc;
+        if (!ke) return;
         size_t klen = 0;
         char* key = ax_json_decode_string(p, ke, &klen);
-        if (!key) return doc;
+        if (!key) return;
         p = ax_json_skip_ws(ke);
         if (*p != ':') {
             free(key);
-            return doc;
+            return;
         }
         p = ax_json_skip_ws(p + 1);
         if (*p == '"') {
             const char* ve = ax_json_skip_string(p);
             if (!ve) {
                 free(key);
-                return doc;
+                return;
             }
             char* sval = ax_json_decode_string(p, ve, NULL);
             if (!sval) {
                 free(key);
-                return doc;
+                return;
             }
-            if (!ax_json_doc_set(doc, key, klen, 2, 0, sval)) return doc;
+            if (!ax_json_doc_set(doc, key, klen, 2, 0, sval)) return;
             p = ve;
         } else if (strncmp(p, "true", 4) == 0) {
-            if (!ax_json_doc_set(doc, key, klen, 3, 1, NULL)) return doc;
+            if (!ax_json_doc_set(doc, key, klen, 3, 1, NULL)) return;
             p += 4;
         } else if (strncmp(p, "false", 5) == 0) {
-            if (!ax_json_doc_set(doc, key, klen, 3, 0, NULL)) return doc;
+            if (!ax_json_doc_set(doc, key, klen, 3, 0, NULL)) return;
             p += 5;
         } else if (strncmp(p, "null", 4) == 0) {
-            if (!ax_json_doc_set(doc, key, klen, 4, 0, NULL)) return doc;
+            if (!ax_json_doc_set(doc, key, klen, 4, 0, NULL)) return;
             p += 4;
         } else if (*p == '-' || ((unsigned char)(*p - '0') <= 9u)) {
             const char* ve = ax_json_skip_number(p);
             if (!ve) {
                 free(key);
-                return doc;
+                return;
             }
             int is_u64 = (*p != '-');
             uint64_t v = 0;
@@ -477,29 +528,43 @@ void* axiom_json_parse(const char* json) {
                     v = v * 10ULL + d;
                 }
             }
-            if (!ax_json_doc_set(doc, key, klen, is_u64 ? 1 : 5, is_u64 ? v : 0, NULL)) return doc;
+            if (!ax_json_doc_set(doc, key, klen, is_u64 ? 1 : 5, is_u64 ? v : 0, NULL)) return;
             p = ve;
         } else {
             const char* ve = ax_json_skip_value(p, 0);
             if (!ve) {
                 free(key);
-                return doc;
+                return;
             }
-            if (!ax_json_doc_set(doc, key, klen, 5, 0, NULL)) return doc;
+            if (!ax_json_doc_set(doc, key, klen, 5, 0, NULL)) return;
             p = ve;
         }
         p = ax_json_skip_ws(p);
         if (*p == '}') {
             if (*ax_json_skip_ws(p + 1) == '\0') doc->valid = 1;
-            return doc;
+            return;
         }
-        if (*p != ',') return doc;
+        if (*p != ',') return;
         p = ax_json_skip_ws(p + 1);
     }
 }
 
+void* axiom_json_parse(const char* json) {
+    AxJsonDoc* doc = calloc(1, sizeof(*doc));
+    if (!doc) return NULL;
+    void* handle = ax_doc_register(doc);
+    if (!handle) {
+        free(doc);
+        return NULL;
+    }
+    ax_handle_open(handle, &doc->jit_slot, axiom_json_doc_drop);
+    doc->hash_seed = ax_json_mix64((uintptr_t)doc ^ ax_platform_timer_us() ^ 0x9E3779B97F4A7C15ULL);
+    ax_doc_parse(doc, json);
+    return handle;
+}
+
 void axiom_json_doc_drop(void* dp) {
-    AxJsonDoc* doc = (AxJsonDoc*)dp;
+    AxJsonDoc* doc = ax_doc_lookup(dp, 1);
     if (!doc) return;
     for (uint64_t i = 0; i < doc->count; i++) {
         free(doc->fields[i].key);
@@ -507,7 +572,7 @@ void axiom_json_doc_drop(void* dp) {
     }
     free(doc->fields);
     free(doc->buckets);
-    ax_handle_close(doc, &doc->jit_slot);
+    ax_handle_close(dp, &doc->jit_slot);
     free(doc);
 }
 
@@ -527,26 +592,26 @@ static const AxJsonField* ax_json_doc_find(const AxJsonDoc* doc, const char* key
 }
 
 uint64_t axiom_json_doc_is_valid(void* dp) {
-    AxJsonDoc* doc = (AxJsonDoc*)dp;
+    AxJsonDoc* doc = ax_doc_lookup(dp, 0);
     return doc ? (uint64_t)(doc->valid != 0) : 0;
 }
 
 uint64_t axiom_json_doc_len(void* dp) {
-    AxJsonDoc* doc = (AxJsonDoc*)dp;
+    AxJsonDoc* doc = ax_doc_lookup(dp, 0);
     return (doc && doc->valid) ? doc->count : 0;
 }
 
 uint64_t axiom_json_doc_has(void* dp, const char* key) {
-    return ax_json_doc_find((const AxJsonDoc*)dp, key) != NULL ? 1 : 0;
+    return ax_json_doc_find(ax_doc_lookup(dp, 0), key) != NULL ? 1 : 0;
 }
 
 uint64_t axiom_json_doc_get_u64(void* dp, const char* key) {
-    const AxJsonField* f = ax_json_doc_find((const AxJsonDoc*)dp, key);
+    const AxJsonField* f = ax_json_doc_find(ax_doc_lookup(dp, 0), key);
     return (f && f->kind == 1) ? f->num_val : 0;
 }
 
 const char* ax_json_doc_borrow_str(void* dp, const char* key) {
-    const AxJsonField* f = ax_json_doc_find((const AxJsonDoc*)dp, key);
+    const AxJsonField* f = ax_json_doc_find(ax_doc_lookup(dp, 0), key);
     return (f && f->kind == 2 && f->str_val) ? f->str_val : "";
 }
 
@@ -557,7 +622,7 @@ const char* axiom_json_doc_get_str(void* dp, const char* key) {
 }
 
 uint64_t axiom_json_doc_get_bool(void* dp, const char* key) {
-    const AxJsonField* f = ax_json_doc_find((const AxJsonDoc*)dp, key);
+    const AxJsonField* f = ax_json_doc_find(ax_doc_lookup(dp, 0), key);
     return (f && f->kind == 3 && f->num_val != 0) ? 1 : 0;
 }
 

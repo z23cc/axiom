@@ -1,5 +1,5 @@
 //! A value of an enum says itself which variant it has, so a union of states of one enum is that
-//! enum. A value of any other union does not say which of the types it has.
+//! enum. Other unions need a separate tag for native pattern matching.
 
 use crate::ast::*;
 use crate::opt::generic_types::{generic_instance, map_module_types, parse_generic_inst_str};
@@ -67,4 +67,53 @@ fn add_parts(ty: &TypeExpr, enums: &BTreeSet<String>, parts: &mut Vec<TypeExpr>)
         TypeExpr::Union(inner) => inner.iter().for_each(|ty| add_parts(ty, enums, parts)),
         _ => parts.push(joined(ty, enums)),
     }
+}
+
+const UNION_PREFIX: &str = "$union$";
+
+pub(super) fn is_tagged(ty: &TypeExpr) -> bool {
+    matches!(ty, TypeExpr::Named(name) if name.starts_with(UNION_PREFIX))
+}
+
+/// Use an ordinary enum for each distinct union so calls, returns, drop glue and field
+/// layout all use the same representation. The member order is independent of spelling.
+pub(super) fn tag_unions(m: &mut Module) {
+    let defs = std::cell::RefCell::new(std::collections::BTreeMap::new());
+    map_module_types(m, &|ty: &TypeExpr| {
+        let TypeExpr::Union(parts) = ty else {
+            return ty.clone();
+        };
+        let mut parts = parts.clone();
+        parts.sort_by_cached_key(TypeExpr::display);
+        let key: Vec<_> = parts.iter().map(TypeExpr::display).collect();
+        let mut defs = defs.borrow_mut();
+        let index = defs.len();
+        let def = defs.entry(key).or_insert_with(|| {
+            let span = Span::default();
+            let variants = parts
+                .into_iter()
+                .enumerate()
+                .map(|(i, ty)| StateVariant {
+                    name: format!("Member{i}"),
+                    fields: vec![FieldDef {
+                        name: "value".into(),
+                        ty,
+                        is_priv: false,
+                        span,
+                    }],
+                    span,
+                })
+                .collect();
+            TypestateDef {
+                name: format!("{UNION_PREFIX}{index}"),
+                type_params: vec![],
+                is_linear: false,
+                variants,
+                span,
+            }
+        });
+        TypeExpr::Named(def.name.clone())
+    });
+    m.items
+        .extend(defs.into_inner().into_values().map(Item::Typestate));
 }

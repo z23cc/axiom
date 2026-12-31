@@ -6,6 +6,30 @@ pub(super) fn keeps_value(method: &str) -> bool {
     matches!(method, "push" | "set")
 }
 
+/// Shapes whose elements can be moved and dropped without recursive field cleanup.
+pub(crate) fn simple_vec_resource(
+    s: &StructDef,
+    drop: &FnDef,
+    resolve_alias: impl Fn(&TypeExpr) -> TypeExpr,
+) -> bool {
+    if !s.type_params.is_empty() {
+        return false;
+    }
+    // Only the standard library can create this handle. String getters copy their results.
+    if s.name == "JsonDoc" && s.origin_module.as_deref() == Some("<stdlib>/std_json") {
+        return drop.origin_module == s.origin_module
+            && matches!(s.fields.as_slice(), [field] if field.is_priv && field.name == "raw"
+                    && field.ty == TypeExpr::Named("Ptr".into()));
+    }
+    s.fields.iter().all(|field| match resolve_alias(&field.ty) {
+        TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool | TypeExpr::F64 | TypeExpr::Str => true,
+        TypeExpr::Named(n) => {
+            matches!(n.as_str(), "u8" | "u16" | "u32" | "i32" | "f32")
+        }
+        _ => false,
+    })
+}
+
 impl Checker<'_> {
     fn simple_resource(&self, elem: &TypeExpr) -> bool {
         let TypeExpr::Named(name) = self.resolve_alias(elem) else {
@@ -14,27 +38,7 @@ impl Checker<'_> {
         let (Some(drop), Some(s)) = (self.custom_drop(elem), self.structs.get(name)) else {
             return false;
         };
-        if !s.type_params.is_empty() {
-            return false;
-        }
-        // Json.parse wraps the private pointer in a shared ForeignPtr. Drop takes it
-        // once, and the interpreter copies strings returned by document getters.
-        if name == "JsonDoc" && s.origin_module.as_deref() == Some("<stdlib>/std_json") {
-            return drop.origin_module == s.origin_module
-                && matches!(s.fields.as_slice(), [field] if field.is_priv && field.name == "raw"
-                    && field.ty == TypeExpr::Named("Ptr".into()));
-        }
-        s.fields
-            .iter()
-            .all(|field| match self.resolve_alias(&field.ty) {
-                TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool | TypeExpr::F64 | TypeExpr::Str => {
-                    true
-                }
-                TypeExpr::Named(n) => {
-                    matches!(n.as_str(), "u8" | "u16" | "u32" | "i32" | "f32")
-                }
-                _ => false,
-            })
+        simple_vec_resource(s, drop, |ty| self.resolve_alias(ty).clone())
     }
 
     // Fields can hide further containers. An outer vector does not release their contents.
@@ -69,19 +73,6 @@ impl Checker<'_> {
     ) {
         if self.simple_resource(elem) {
             self.require_drop_effects(elem, f, e.span());
-            self.interpreter_only.get_or_insert_with(|| Diagnostic {
-                code: "DROP_IN_VEC".into(),
-                severity: "ERROR".into(),
-                symbol: f.name.clone(),
-                line: e.span().line,
-                col: e.span().col,
-                message: format!(
-                    "only the interpreter can drop elements of Vec<{}>",
-                    elem.display()
-                ),
-                suggestions: vec!["run the program without --jit".into()],
-                auto_patches: Vec::new(),
-            });
         } else if self.contains_resource(elem) {
             self.error(
                 "DROP_IN_VEC",

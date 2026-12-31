@@ -10,7 +10,7 @@ use crate::backend::codegen_x86_64::compile_single_fn_x86_64_jit;
 use crate::backend::jit_rt::JitError;
 use crate::backend::table::codegen_keys;
 use crate::frontend::fn_key::Digest;
-use crate::opt::mono::specialize_module;
+use crate::opt::mono::specialize_native;
 use crate::opt::ssa::SsaLowering;
 use crate::verify::incremental::ModuleInput;
 use std::collections::HashMap;
@@ -75,7 +75,7 @@ fn refresh<T: Send>(
     // Not an optimization. It checks the arguments of calls, inserts the drops and gives the
     // meaning of the language to constructs that `SsaLowering` would read differently.
     let mut active = module.clone();
-    specialize_module(&mut active);
+    specialize_native(&mut active);
     let active = &active;
     let entry_tag = super::jit_entry_kind(active, entry)?;
 

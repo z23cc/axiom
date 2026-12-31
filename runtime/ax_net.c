@@ -215,6 +215,92 @@ static void ax_route_render(void* out, const char* tpl, const char* pattern, con
 }
 
 
+// Cancellation follows immutable parent links. Only active waits need a wakeup. The lock
+// covers registration and the nonblocking write so a late wake cannot hit a reused fd.
+typedef struct AxCancel {
+    struct AxCancel* parent;
+    size_t refs;
+    int cancelled;
+} AxCancel;
+
+typedef struct AxCancelWait {
+    AxCancel* scope;
+    int fd;
+    struct AxCancelWait *next, **link;
+} AxCancelWait;
+
+static pthread_mutex_t ax_cancel_lock = PTHREAD_MUTEX_INITIALIZER;
+static AxCancelWait* ax_cancel_waits;
+
+void* axiom_cancel_new(void) {
+    AxCancel* scope = calloc(1, sizeof(*scope));
+    if (scope) scope->refs = 1;
+    return scope;
+}
+
+void* axiom_cancel_child(void* parent) {
+    if (!parent) return NULL;
+    AxCancel* scope = axiom_cancel_new();
+    if (!scope) return NULL;
+    scope->parent = parent;
+    pthread_mutex_lock(&ax_cancel_lock);
+    scope->parent->refs++;
+    pthread_mutex_unlock(&ax_cancel_lock);
+    return scope;
+}
+
+void axiom_cancel_drop(void* raw) {
+    AxCancel* scope = raw;
+    pthread_mutex_lock(&ax_cancel_lock);
+    while (scope && !--scope->refs) {
+        AxCancel* parent = scope->parent;
+        free(scope);
+        scope = parent;
+    }
+    pthread_mutex_unlock(&ax_cancel_lock);
+}
+
+uint64_t axiom_cancelled(void* raw) {
+    AxCancel* scope = raw;
+    pthread_mutex_lock(&ax_cancel_lock);
+    while (scope && !scope->cancelled) scope = scope->parent;
+    pthread_mutex_unlock(&ax_cancel_lock);
+    return scope != NULL;
+}
+
+void axiom_cancel_trigger(void* raw) {
+    AxCancel* scope = raw;
+    if (!scope) return;
+    pthread_mutex_lock(&ax_cancel_lock);
+    if (!scope->cancelled) {
+        scope->cancelled = 1;
+        for (AxCancelWait* w = ax_cancel_waits; w; w = w->next) {
+            AxCancel* p = w->scope;
+            while (p && p != scope) p = p->parent;
+            if (!p) continue;
+            // A full pipe already wakes the reactor. Zero is reserved for stop.
+            while (write(w->fd, "\1", 1) < 0 && errno == EINTR) {}
+        }
+    }
+    pthread_mutex_unlock(&ax_cancel_lock);
+}
+
+static void ax_cancel_register(AxCancelWait* w) {
+    pthread_mutex_lock(&ax_cancel_lock);
+    w->link = &ax_cancel_waits;
+    w->next = ax_cancel_waits;
+    if (w->next) w->next->link = &w->next;
+    ax_cancel_waits = w;
+    pthread_mutex_unlock(&ax_cancel_lock);
+}
+
+static void ax_cancel_unregister(AxCancelWait* w) {
+    pthread_mutex_lock(&ax_cancel_lock);
+    *w->link = w->next;
+    if (w->next) w->next->link = w->link;
+    pthread_mutex_unlock(&ax_cancel_lock);
+}
+
 // === Keep-alive TCP byte streams, driven by the program ===
 // The caller owns the loop and all protocol state. It waits for a connection with unread bytes,
 // consumes what it can and replies. This code knows nothing about frames: bytes that were not
@@ -227,6 +313,8 @@ static void ax_route_render(void* out, const char* tpl, const char* pattern, con
 
 enum {
     AX_TCP_CHUNK = 16 * 1024,
+    AX_TCP_CLIENTS = 1024,
+    AX_TCP_BUFFER_BYTES = 8 * 1024 * 1024,
     // Stop reading from a client that does not take its replies.
     AX_TCP_BACKLOG = 1024 * 1024,
     AX_TCP_EVENTS = 128,
@@ -273,10 +361,12 @@ typedef struct {
     int queue;
     int wake[2];
     uint64_t port;
+    size_t clients, max_clients, max_input, max_output;
+    unsigned status;
     uint8_t stop;
     uint8_t accepting;
     uint8_t handles_signals;
-    uint8_t flushed_stdout;
+    uint8_t started;
     uint8_t http;
     uint64_t sweep_ms;
     struct sigaction old_int, old_term;
@@ -380,6 +470,15 @@ static int ax_tcp_events(AxTcpServer* s, AxTcpEvent* out, int timeout_ms) {
 
 static uint64_t ax_now_ms(void) { return ax_platform_timer_us() / 1000; }
 
+// Keep the original budget across spurious wakeups, EINTR and unrelated socket events.
+static int ax_tcp_remaining(uint64_t start_us, uint64_t timeout_ms) {
+    if (timeout_ms == UINT64_MAX) return -1;
+    uint64_t elapsed = (ax_platform_timer_us() - start_us) / 1000;
+    if (elapsed >= timeout_ms) return 0;
+    uint64_t left = timeout_ms - elapsed;
+    return left > INT_MAX ? INT_MAX : (int)left;
+}
+
 static size_t ax_tcp_unsent(const AxTcpConn* c) { return c->out_len - c->out_start; }
 
 static void ax_tcp_free(AxTcpServer* s, AxTcpConn* c) {
@@ -399,7 +498,14 @@ static void ax_tcp_free(AxTcpServer* s, AxTcpConn* c) {
     free(c->in);
     free(c->out);
     free(c);
-    if (!s->accepting && !s->stop && ax_tcp_watch(s, s->listen_fd, NULL, 0, AX_TCP_READ) == 0) s->accepting = 1;
+    s->clients--;
+    if (!s->accepting && !s->stop) {
+        if (ax_tcp_watch(s, s->listen_fd, NULL, 0, AX_TCP_READ) == 0) s->accepting = 1;
+        else if (!s->http) {
+            s->status = AX_TCP_ERROR;
+            s->stop = 1;
+        }
+    }
 }
 
 // Sends what the client takes now. Returns 0 if the connection is lost.
@@ -407,6 +513,7 @@ static int ax_tcp_flush(AxTcpConn* c) {
     while (ax_tcp_unsent(c)) {
         ssize_t n = ax_send_some(c->fd, c->out + c->out_start, ax_tcp_unsent(c));
         if (n < 0) return errno == EAGAIN || errno == EWOULDBLOCK;
+        if (!n) return 0;
         c->out_start += (size_t)n;
     }
     c->out_start = c->out_len = 0;
@@ -418,7 +525,8 @@ static int ax_tcp_flush(AxTcpConn* c) {
     return 1;
 }
 
-static int ax_tcp_queue(AxTcpConn* c, const char* bytes, size_t n) {
+static int ax_tcp_queue(AxTcpConn* c, const char* bytes, size_t n, size_t limit) {
+    if (n > limit - ax_tcp_unsent(c)) return 0;
     if (c->out_start) {
         memmove(c->out, c->out + c->out_start, ax_tcp_unsent(c));
         c->out_len -= c->out_start;
@@ -426,7 +534,8 @@ static int ax_tcp_queue(AxTcpConn* c, const char* bytes, size_t n) {
     }
     if (c->out_len + n > c->out_cap) {
         size_t cap = c->out_cap ? c->out_cap : AX_TCP_CHUNK;
-        while (cap < c->out_len + n) cap *= 2;
+        while (cap < c->out_len + n && cap <= limit / 2) cap *= 2;
+        if (cap < c->out_len + n || cap > limit) cap = limit;
         char* grown = realloc(c->out, cap);
         if (!grown) return 0;
         c->out = grown;
@@ -447,6 +556,7 @@ static void ax_tcp_receive(AxTcpServer* s, AxTcpConn* c) {
     // Keep room for the terminator.
     if (c->in_len + 1 >= c->in_cap) {
         size_t cap = c->in_cap ? c->in_cap * 2 : AX_TCP_CHUNK;
+        if (cap > s->max_input + 1) cap = s->max_input + 1;
         if (c->in) ax_str_len_forget(c->in, c->in_cap);
         char* grown = realloc(c->in, cap);
         if (!grown) {
@@ -487,14 +597,18 @@ static void ax_tcp_settle(AxTcpServer* s, AxTcpConn* c) {
         c->linger = 2;
         c->deadline_ms = ax_now_ms() + AX_HTTP_LINGER_MS;
     }
-    int full = ax_tcp_unsent(c) >= AX_TCP_BACKLOG;
+    // A byte stream handles another frame only after its preceding reply has drained.
+    int full = ax_tcp_unsent(c) >= (s->http ? AX_TCP_BACKLOG : 1);
     unsigned want = ax_tcp_unsent(c) ? AX_TCP_WRITE : 0;
     if (c->linger == 2 || (!c->closing && !c->eof && !full)) want |= AX_TCP_READ;
     if (c->busy) want = 0;
     if (ax_tcp_watch(s, c->fd, c, c->interest, want) != 0) {
         // Nothing would wake the connection again.
         if (c->busy) c->dead = 1;
-        else ax_tcp_free(s, c);
+        else {
+            if (!s->http) s->status = AX_TCP_ERROR;
+            ax_tcp_free(s, c);
+        }
         return;
     }
     c->interest = want;
@@ -508,14 +622,17 @@ static void ax_tcp_settle(AxTcpServer* s, AxTcpConn* c) {
 }
 
 static void ax_tcp_accept(AxTcpServer* s) {
-    for (;;) {
+    // Bound a turn even if new clients arrive faster than we can accept them.
+    for (int i = 0; i < AX_TCP_EVENTS; i++) {
+        if (s->clients >= s->max_clients) break;
         int fd = accept(s->listen_fd, NULL, NULL);
         if (fd < 0) {
             if (errno == EINTR || errno == ECONNABORTED) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) return;
             // Without a free descriptor the listener stays readable. Wait until a client leaves, or
             // for a moment if none can.
-            if (!s->conns) poll(NULL, 0, 10);
+            if (!s->conns && !s->http) s->status = AX_TCP_ERROR;
+            else if (!s->conns) poll(NULL, 0, 10);
             else if (ax_tcp_watch(s, s->listen_fd, NULL, AX_TCP_READ, 0) == 0) s->accepting = 0;
             return;
         }
@@ -535,16 +652,22 @@ static void ax_tcp_accept(AxTcpServer* s) {
         c->next = s->conns;
         if (s->conns) s->conns->prev = c;
         s->conns = c;
+        s->clients++;
+    }
+    if (s->clients == s->max_clients) {
+        if (ax_tcp_watch(s, s->listen_fd, NULL, AX_TCP_READ, 0) == 0) s->accepting = 0;
+        else s->status = AX_TCP_ERROR;
     }
 }
-
-void axiom_tcp_close(void* sp);
 
 // Listens on the loopback address. Port 0 takes a free one. Returns NULL if that is not possible.
 static AxTcpServer* ax_tcp_open(uint64_t port) {
     if (port > 65535) return NULL;
     AxTcpServer* s = calloc(1, sizeof(*s));
     if (!s) return NULL;
+    // HTTP enforces its own protocol limits.
+    s->max_clients = s->max_output = SIZE_MAX;
+    s->max_input = SIZE_MAX - 1;
     s->queue = s->wake[0] = s->wake[1] = -1;
     s->listen_fd = ax_socket(socket(AF_INET, SOCK_STREAM, 0));
     int yes = 1;
@@ -575,6 +698,8 @@ fail:
 void* axiom_tcp_listen(uint64_t port) {
     AxTcpServer* s = ax_tcp_open(port);
     if (!s) return NULL;
+    s->max_clients = AX_TCP_CLIENTS;
+    s->max_input = s->max_output = AX_TCP_BUFFER_BYTES;
     // The first server of a native process ends on Ctrl-C. A second signal has its usual effect.
     // Another program must not replace the signal handlers of the process that runs it.
     if (!ax_io_can_end() && ax_tcp_wake_fd < 0) {
@@ -593,6 +718,25 @@ uint64_t axiom_tcp_port(void* sp) {
     return sp ? ((AxTcpServer*)sp)->port : 0;
 }
 
+uint64_t axiom_tcp_limits(void* sp, uint64_t clients, uint64_t input, uint64_t output) {
+    AxTcpServer* s = sp;
+    if (!s) return 0;
+    if (s->started || s->stop || !clients || !input || !output ||
+        clients > SIZE_MAX || input >= SIZE_MAX / 2 || output > SIZE_MAX) {
+        s->status = AX_TCP_ERROR;
+        return 0;
+    }
+    s->max_clients = (size_t)clients;
+    s->max_input = (size_t)input;
+    s->max_output = (size_t)output;
+    s->status = AX_TCP_OK;
+    return 1;
+}
+
+uint64_t axiom_tcp_status(void* sp) {
+    return sp ? ((AxTcpServer*)sp)->status : AX_TCP_ERROR;
+}
+
 static AxTcpConn* ax_tcp_next(AxTcpServer* s) {
     AxTcpConn* c = s->ready_first;
     if (!c) return NULL;
@@ -603,10 +747,10 @@ static AxTcpConn* ax_tcp_next(AxTcpServer* s) {
 }
 
 // Waits until something happens and handles it. Returns 0 if the server cannot go on.
-static int ax_tcp_step(AxTcpServer* s) {
+static int ax_tcp_step(AxTcpServer* s, int timeout_ms) {
     // Each event names its connection, so none is freed before the last one is handled.
     AxTcpEvent events[AX_TCP_EVENTS];
-    int n = ax_tcp_events(s, events, s->http && s->conns ? 1000 : -1);
+    int n = ax_tcp_events(s, events, timeout_ms);
     if (n < 0 && errno != EINTR) return 0;
     uint64_t now = s->http ? ax_now_ms() : 0;
     for (int i = 0; i < n; i++) {
@@ -622,7 +766,10 @@ static int ax_tcp_step(AxTcpServer* s) {
         }
         if (c->busy) continue;
         if (!c->linger) c->deadline_ms = now + AX_HTTP_IDLE_MS;
-        if ((events[i].ready & AX_TCP_WRITE) && !ax_tcp_flush(c)) c->dead = 1;
+        if ((events[i].ready & AX_TCP_WRITE) && !ax_tcp_flush(c)) {
+            c->dead = 1;
+            if (s->stop) s->status = AX_TCP_ERROR;
+        }
         if ((events[i].ready & AX_TCP_READ) && (c->interest & AX_TCP_READ) && !c->dead) ax_tcp_receive(s, c);
     }
     for (int i = 0; i < n; i++) {
@@ -644,23 +791,50 @@ static int ax_tcp_step(AxTcpServer* s) {
     return 1;
 }
 
-// Waits for a connection with unread bytes and makes it the current one. Returns how many bytes
-// there are, or 0 when a signal ended the server.
-uint64_t axiom_tcp_wait(void* sp) {
-    AxTcpServer* s = sp;
+static uint64_t ax_tcp_wait(AxTcpServer* s, AxCancel* scope, uint64_t timeout_ms) {
     if (!s) return 0;
-    if (!s->flushed_stdout) {
+    if (s->current) {
+        s->status = AX_TCP_ERROR;
+        return 0;
+    }
+    uint64_t start = ax_platform_timer_us();
+    if (!s->started) {
         // Whoever started the program may read the port from a pipe.
-        s->flushed_stdout = 1;
+        s->started = 1;
         fflush(stdout);
     }
-    AxTcpConn* c;
+    AxCancelWait wait = { .scope = scope, .fd = s->wake[1] };
+    if (scope) ax_cancel_register(&wait);
+    s->status = AX_TCP_OK;
+    int polled = 0;
     ax_ws_enter_blocking();
-    while (!(c = ax_tcp_next(s)) && !s->stop && ax_tcp_step(s)) {}
+    while (s->status == AX_TCP_OK) {
+        if (s->stop) s->status = AX_TCP_STOPPED;
+        else if (scope && axiom_cancelled(scope)) s->status = AX_TCP_CANCELLED;
+        else if ((s->current = ax_tcp_next(s))) break;
+        else {
+            int remaining = ax_tcp_remaining(start, timeout_ms);
+            if (!remaining && polled) s->status = AX_TCP_TIMEOUT;
+            else if (!ax_tcp_step(s, remaining)) s->status = AX_TCP_ERROR;
+            polled = 1;
+        }
+    }
     ax_ws_leave_blocking();
-    if (!c) return 0;
-    s->current = c;
-    return c->in_len;
+    if (scope) ax_cancel_unregister(&wait);
+    return s->current ? s->current->in_len : 0;
+}
+
+uint64_t axiom_tcp_wait_for(void* sp, void* scope, uint64_t timeout_ms) {
+    AxTcpServer* s = sp;
+    if (!scope) {
+        if (s) s->status = AX_TCP_ERROR;
+        return 0;
+    }
+    return ax_tcp_wait(s, scope, timeout_ms);
+}
+
+uint64_t axiom_tcp_wait(void* sp) {
+    return ax_tcp_wait(sp, NULL, UINT64_MAX);
 }
 
 // The unread bytes of the current connection, until the next call with this server.
@@ -674,8 +848,23 @@ const char* axiom_tcp_input(void* sp) {
 void axiom_tcp_reply(void* sp, uint64_t used, const char* reply) {
     AxTcpServer* s = sp;
     AxTcpConn* c = s ? s->current : NULL;
-    if (!c) return;
+    if (!c) {
+        if (s) s->status = AX_TCP_ERROR;
+        return;
+    }
     s->current = NULL;
+    // The reply can borrow all or part of the input, which consumption moves or shrinks.
+    size_t n = reply ? strnlen(reply, s->max_output == SIZE_MAX ? SIZE_MAX : s->max_output + 1) : 0;
+    s->status = AX_TCP_OK;
+    if ((!used && !c->closing && c->in_len == s->max_input) || n > s->max_output) {
+        s->status = AX_TCP_LIMIT;
+    } else if (n && (!ax_tcp_queue(c, reply, n, s->max_output) || !ax_tcp_flush(c))) {
+        s->status = AX_TCP_ERROR;
+    }
+    if (s->status != AX_TCP_OK) {
+        ax_tcp_free(s, c);
+        return;
+    }
     if (used > c->in_len) used = c->in_len;
     if (used) {
         ax_str_len_forget(c->in, c->in_cap);
@@ -690,8 +879,6 @@ void axiom_tcp_reply(void* sp, uint64_t used, const char* reply) {
         }
     }
     c->more = used && c->in_len;
-    size_t n = reply ? strlen(reply) : 0;
-    if (n && (!ax_tcp_queue(c, reply, n) || !ax_tcp_flush(c))) c->dead = 1;
     ax_tcp_settle(s, c);
 }
 
@@ -703,43 +890,60 @@ void axiom_tcp_hangup(void* sp, const char* reply) {
     axiom_tcp_reply(s, 0, reply);
 }
 
-// Gives all clients the same moment to take their replies. One that does not read delays the end,
-// and not what the others get.
-static void ax_tcp_flush_all(AxTcpServer* s) {
-    size_t count = 0;
-    for (AxTcpConn* c = s->conns; c; c = c->next) count++;
-    struct pollfd* fds = malloc((count ? count : 1) * sizeof(*fds));
-    uint64_t deadline = ax_now_ms() + AX_TCP_FLUSH_MS;
-    for (;;) {
-        nfds_t left = 0;
-        for (AxTcpConn *c = s->conns, *next; c; c = next) {
-            next = c->next;
-            if (c->dead || !ax_tcp_flush(c) || !ax_tcp_unsent(c)) ax_tcp_free(s, c);
-            else if (fds) fds[left++] = (struct pollfd){ .fd = c->fd, .events = POLLOUT };
-        }
-        uint64_t now = ax_now_ms();
-        if (!left || now >= deadline) break;
-        if (poll(fds, left, (int)(deadline - now)) < 0 && errno != EINTR) break;
-    }
-    free(fds);
+static void ax_tcp_stop_accepting(AxTcpServer* s) {
+    s->stop = 1;
+    if (s->accepting) ax_tcp_watch(s, s->listen_fd, NULL, AX_TCP_READ, 0);
+    s->accepting = 0;
+    if (s->listen_fd >= 0) close(s->listen_fd);
+    s->listen_fd = -1;
+    s->port = 0;
+    s->ready_first = s->ready_last = s->current = NULL;
 }
 
-// Closes all connections and frees the server.
-void axiom_tcp_close(void* sp) {
+// Drain writes on the same reactor, with one deadline shared by all peers.
+uint64_t axiom_tcp_shutdown(void* sp, uint64_t timeout_ms) {
     AxTcpServer* s = sp;
-    if (!s) return;
-    s->stop = 1;
+    if (!s) return 0;
+    uint64_t start = ax_platform_timer_us();
+    ax_tcp_stop_accepting(s);
     if (s->handles_signals) {
         sigaction(SIGINT, &s->old_int, NULL);
         sigaction(SIGTERM, &s->old_term, NULL);
         ax_tcp_wake_fd = -1;
+        s->handles_signals = 0;
     }
-    ax_tcp_flush_all(s);
+    s->status = AX_TCP_STOPPED;
+    s->http = 0; // No HTTP jobs remain and the drain deadline replaces idle timeouts.
+    for (AxTcpConn *c = s->conns, *next; c; c = next) {
+        next = c->next;
+        c->ready = c->linger = 0;
+        c->closing = 1;
+        ax_tcp_settle(s, c);
+    }
+    ax_ws_enter_blocking();
+    while (s->conns) {
+        int remaining = ax_tcp_remaining(start, timeout_ms);
+        if (!remaining) {
+            s->status = AX_TCP_TIMEOUT;
+            break;
+        }
+        if (!ax_tcp_step(s, remaining)) {
+            s->status = AX_TCP_ERROR;
+            break;
+        }
+    }
+    ax_ws_leave_blocking();
     while (s->conns) ax_tcp_free(s, s->conns);
+    return s->status == AX_TCP_STOPPED;
+}
+
+void axiom_tcp_close(void* sp) {
+    AxTcpServer* s = sp;
+    if (!s) return;
+    axiom_tcp_shutdown(s, AX_TCP_FLUSH_MS);
     if (s->queue >= 0) close(s->queue);
     if (s->wake[0] >= 0) close(s->wake[0]);
     if (s->wake[1] >= 0) close(s->wake[1]);
-    if (s->listen_fd >= 0) close(s->listen_fd);
     free(s);
 }
 
@@ -893,7 +1097,8 @@ static void ax_http_answer(AxTcpServer* s, AxTcpConn* c, const char* status, con
         "HTTP/1.1 %s\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
         status, size
     );
-    if (!ax_tcp_queue(c, head, (size_t)n) || !ax_tcp_queue(c, body, size) || !ax_tcp_flush(c)) c->dead = 1;
+    if (!ax_tcp_queue(c, head, (size_t)n, SIZE_MAX) || !ax_tcp_queue(c, body, size, SIZE_MAX)
+        || !ax_tcp_flush(c)) c->dead = 1;
     c->closing = 1;
     c->deadline_ms = ax_now_ms() + AX_HTTP_IDLE_MS;
     ax_tcp_settle(s, c);
@@ -1029,7 +1234,7 @@ static void ax_http_request(AxHttpServer* h, AxTcpConn* c) {
         static const char go_on[] = "HTTP/1.1 100 Continue\r\n\r\n";
         if (c->head && !c->continued) {
             c->continued = 1;
-            if (!ax_tcp_queue(c, go_on, sizeof(go_on) - 1) || !ax_tcp_flush(c)) c->dead = 1;
+            if (!ax_tcp_queue(c, go_on, sizeof(go_on) - 1, SIZE_MAX) || !ax_tcp_flush(c)) c->dead = 1;
         }
         ax_tcp_settle(h->tcp, c);
     } else if (strcmp(status, "200 OK") == 0) {
@@ -1058,18 +1263,13 @@ static void* ax_http_loop(void* raw) {
             ax_http_request(h, c);
             continue;
         }
-        if (!ax_tcp_step(s)) break;
+        if (!ax_tcp_step(s, s->conns ? 1000 : -1)) break;
         ax_http_collect(h);
     }
 
     // Take no more requests, and drop the connections that no handler works for. One that waits for a
     // reply of this server sees its connection close.
-    s->stop = 1;
-    if (s->accepting) ax_tcp_watch(s, s->listen_fd, NULL, AX_TCP_READ, 0);
-    s->accepting = 0;
-    close(s->listen_fd);
-    s->listen_fd = -1;
-    s->ready_first = s->ready_last = NULL;
+    ax_tcp_stop_accepting(s);
     for (AxTcpConn *c = s->conns, *next; c; c = next) {
         next = c->next;
         c->ready = 0;
@@ -1078,7 +1278,7 @@ static void* ax_http_loop(void* raw) {
         c->linger = 0;
         ax_tcp_settle(s, c);
     }
-    while (h->busy && ax_tcp_step(s)) ax_http_collect(h);
+    while (h->busy && ax_tcp_step(s, 1000)) ax_http_collect(h);
     pthread_mutex_lock(&h->lock);
     h->ending = 1;
     pthread_cond_broadcast(&h->work);

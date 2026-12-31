@@ -491,18 +491,9 @@ fn main() -> u64 { match Some(1) { Some(g) => non_callable::g(), None => 0 } }
     );
 }
 
-/// The interpreter gives 42. A compiled value does not say which member of its union it has, so the
-/// other engines do not build the program.
-fn only_interpreted(source: &str) {
+fn native_union(source: &str) {
     support::cli(source, &["check"], 0);
-    engines::runs(source, &[&["run"]], "42");
-    for args in &engines::ALL[1..] {
-        let (_, err) = support::cli(source, args, 1);
-        assert!(
-            err.contains("ssa lower: line ") && err.contains("use an enum with a variant for each"),
-            "{args:?}: {source}\n{err}"
-        );
-    }
+    engines::runs(source, engines::ALL, "42");
     let module = axiom::parser::parse_module(source).unwrap();
     let err = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default()).unwrap_err();
     assert!(
@@ -514,13 +505,13 @@ fn only_interpreted(source: &str) {
 #[test]
 fn union_members_are_selected_by_payload_type_in_either_order() {
     for ty in ["Option<u64> | Option<str>", "Option<str> | Option<u64>"] {
-        only_interpreted(&format!(
+        native_union(&format!(
             r#"module number
 fn f(x: {ty}) -> u64 {{ match x {{ Option<u64>.Some as n => n.value, _ => 0 }} }}
 fn main() -> u64 {{ f(Some(42)) }}
 "#
         ));
-        only_interpreted(&format!(
+        native_union(&format!(
             r#"module text
 fn f(x: {ty}) -> u64 {{
     match x {{ Option<str>.Some as s => if Str.eq(s.value, "yes") {{ 42 }} else {{ 1 }}, _ => 0 }}
@@ -529,7 +520,7 @@ fn main() -> u64 {{ f(Some("yes")) }}
 "#
         ));
     }
-    only_interpreted(
+    native_union(
         r#"module typed_number
 fn f(x: Option<u64> | Option<i64>) -> u64 {
     match x { Option<u64>.Some as n => n.value, _ => 0 }
@@ -537,12 +528,52 @@ fn f(x: Option<u64> | Option<i64>) -> u64 {
 fn main() -> u64 { let n: u64 = 42; f(Some(n)) }
 "#,
     );
-    only_interpreted(
+    native_union(
         r#"module empty_vec
 fn f(x: Option<Vec<str>> | Option<u64>) -> u64 { 42 }
 fn main() -> u64 { f(Some([])) }
 "#,
     );
+}
+
+#[test]
+fn scalar_callers_tag_signed_and_unsigned_union_arguments() {
+    let source = r#"module ints
+fn f(v: u64 | i64) -> u64 { match v { -1 => 42, 0..4 => 1, _ => 0 } }
+fn main() -> u64 { let x: i64 = -1; let y: u64 = 2; f(x) + f(y) }
+"#;
+    engines::runs(source, engines::ALL, "43");
+}
+
+#[test]
+fn integer_zero_in_a_union_is_not_the_first_enum_tag() {
+    let source = r#"module intwithenum
+enum E { A { x: u64 }, B }
+fn f(v: E | i64) -> u64 { match v { E.A as a => a.x, E.B => 7, _ => 42 } }
+fn main() -> u64 { f(0) }
+"#;
+    engines::runs(source, engines::ALL, "42");
+}
+
+#[test]
+fn union_dispatch_distinguishes_identical_variant_tags_and_payloads_across_calls() {
+    let source = r#"module union_tags
+enum E { A { x: u64 }, B }
+enum F { A { x: u64 }, B }
+fn choose(n: u64) -> E | F {
+    if n == 0 { return new E.A { x: 7 }; }
+    if n == 1 { return new F.A { x: 7 }; }
+    if n == 2 { return E.B; }
+    F.B
+}
+fn score(v: E | F) -> u64 {
+    match v { E.A as e => e.x, F.A as f => f.x + 1, E.B => 3, F.B => 4 }
+}
+fn main() -> u64 {
+    score(choose(0)) * 1000 + score(choose(1)) * 100 + score(choose(2)) * 10 + score(choose(3))
+}
+"#;
+    engines::runs(source, engines::ALL, "7834");
 }
 
 #[test]
@@ -569,7 +600,7 @@ fn unions_reject_ambiguous_values_patterns_and_unrelated_payloads() {
 
 #[test]
 fn bare_variants_match_the_only_option_in_a_union() {
-    only_interpreted(
+    native_union(
         r#"module bare_union
 fn f(x: Option<u64> | u64) -> u64 { match x { Some => 1, None => 42, _ => 0 } }
 fn main() -> u64 { f(None) }
@@ -591,10 +622,10 @@ fn main() -> R { new R { o: new Option<E>.Some { value: new E.A { n: 4 } }, b: n
 }
 
 #[test]
-fn a_compiled_program_names_the_line_of_a_union_that_does_not_say_its_type() {
+fn native_engines_run_mixed_unions_and_wasm_reports_the_source_line() {
     const ENUM: &str = "use an enum with a variant for each";
     // Wasm refuses the value in `main`, before the function that gets it.
-    for (source, native, wasm) in [
+    for (source, wasm) in [
         (
             r#"module options
 fn f(
@@ -607,7 +638,6 @@ fn main() -> u64 {
     f(Some(n))
 }
 "#,
-            ("line 5: a compiled program does not know which type", ENUM),
             ("line 9: a compiled program cannot hold a value", ENUM),
         ),
         (
@@ -624,7 +654,6 @@ fn main() -> u64 {
     f(e)
 }
 "#,
-            ("line 7: a compiled program does not know which type", ENUM),
             ("line 11: a compiled program cannot hold a value", ENUM),
         ),
         (
@@ -636,19 +665,11 @@ fn main() -> u64 {
     f(p)
 }
 "#,
-            ("line 3: a compiled program cannot hold a value", ENUM),
             ("line 6: a compiled program cannot hold a value", ENUM),
         ),
     ] {
         support::cli(source, &["check"], 0);
-        engines::runs(source, &[&["run"]], "42");
-        for args in &engines::ALL[1..] {
-            let (_, err) = support::cli(source, args, 1);
-            assert!(
-                err.contains(native.0) && err.contains(native.1),
-                "{args:?}: {source}\n{err}"
-            );
-        }
+        engines::runs(source, engines::ALL, "42");
         let module = axiom::parser::parse_module(source).unwrap();
         let err = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default()).unwrap_err();
         assert!(

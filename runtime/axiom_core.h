@@ -227,6 +227,35 @@ uint64_t axiom_rand_range(uint64_t lo, uint64_t hi);
 uint64_t ax_rand_pick(uint64_t word, uint64_t lo, uint64_t hi);
 const char* axiom_fs_read_text(const char* path);
 uint64_t axiom_fs_write_text(const char* path, const char* content);
+
+// Children keep their parents alive. Cancellation is permanent and travels down the tree.
+// Callers keep a handle alive across concurrent trigger/wait calls.
+void* axiom_cancel_new(void);
+void* axiom_cancel_child(void* parent);
+void axiom_cancel_trigger(void* scope);
+uint64_t axiom_cancelled(void* scope);
+void axiom_cancel_drop(void* scope);
+
+// The TCP server has one owner. Another thread can wake a wait by cancelling its scope.
+enum {
+    AX_TCP_OK = 0, AX_TCP_TIMEOUT = 1, AX_TCP_CANCELLED = 2,
+    AX_TCP_STOPPED = 3, AX_TCP_LIMIT = 4, AX_TCP_ERROR = 5,
+};
+void* axiom_tcp_listen(uint64_t port);
+uint64_t axiom_tcp_port(void* server);
+// Before first wait only. Both byte limits are per connection.
+uint64_t axiom_tcp_limits(void* server, uint64_t clients, uint64_t input_bytes, uint64_t output_bytes);
+uint64_t axiom_tcp_wait(void* server);
+// Requires a live scope. Zero polls once and UINT64_MAX waits indefinitely.
+uint64_t axiom_tcp_wait_for(void* server, void* scope, uint64_t timeout_ms);
+uint64_t axiom_tcp_status(void* server);
+const char* axiom_tcp_input(void* server);
+void axiom_tcp_reply(void* server, uint64_t used, const char* reply);
+void axiom_tcp_hangup(void* server, const char* reply);
+// Stops accepting and drains pending writes. Always close the handle afterwards.
+uint64_t axiom_tcp_shutdown(void* server, uint64_t timeout_ms);
+void axiom_tcp_close(void* server);
+
 uint64_t ax_real_net_http_serve_bg(void* ctx, uint64_t port, const char* body);
 const char* ax_real_net_http_get(void* ctx, const char* host, uint64_t port, const char* path);
 const char* ax_real_net_http_post(void* ctx, const char* host, uint64_t port, const char* path, const char* body);

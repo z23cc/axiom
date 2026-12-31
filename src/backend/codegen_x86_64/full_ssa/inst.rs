@@ -176,18 +176,15 @@ impl X86Emitter {
                 self.emit_imm64_rax(*variant_idx as u64);
                 self.emit_store_val_word_rax(layout, inst.id, 0);
                 let mut written = 1usize;
-                if let Some(&pfv) = fields.first() {
-                    let pw = self
-                        .layout
-                        .variant_payload_widths
-                        .get(&(typestate.clone(), *variant_idx))
-                        .copied()
-                        .unwrap_or_else(|| layout.val_words.get(&pfv).copied().unwrap_or(1));
+                for (field_idx, &pfv) in fields.iter().enumerate() {
+                    let (offset, pw) =
+                        self.layout
+                            .variant_field(typestate, *variant_idx, field_idx)?;
                     for k in 0..pw {
                         self.emit_load_val_word_rax(layout, pfv, k);
-                        self.emit_store_val_word_rax(layout, inst.id, 1 + k);
+                        self.emit_store_val_word_rax(layout, inst.id, offset + k);
                     }
-                    written = 1 + pw;
+                    written = offset + pw;
                 }
                 if written < total_w {
                     self.emit_imm64_rax(0);
@@ -200,10 +197,18 @@ impl X86Emitter {
                 self.emit_load_val_word_rax(layout, *base, 0);
                 self.emit_store_val_word_rax(layout, inst.id, 0);
             }
-            SsaOp::VariantField { base, field_ty, .. } => {
-                let fw = self.type_expr_word_width(field_ty);
+            SsaOp::VariantField {
+                base,
+                typestate,
+                variant_idx,
+                field_idx,
+                ..
+            } => {
+                let (offset, fw) =
+                    self.layout
+                        .variant_field(typestate, *variant_idx, *field_idx)?;
                 for k in 0..fw {
-                    self.emit_load_val_word_rax(layout, *base, 1 + k);
+                    self.emit_load_val_word_rax(layout, *base, offset + k);
                     self.emit_store_val_word_rax(layout, inst.id, k);
                 }
             }

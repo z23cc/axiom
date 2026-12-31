@@ -1680,9 +1680,7 @@ fn main() -> u64 {
     assert!(l.status.success());
     assert!(String::from_utf8_lossy(&l.stdout).contains("11219899"));
 
-    // Review A P0 #2 (`j_vec`): `Vec<JsonDoc>.push(Json.parse(...))` does not UAF on interpreter
-    let jv_src = r#"
-module r2_jvec
+    let jv_src = r#"module r2_jvec
 fn main() -> u64 {
     let mut v = Vec<JsonDoc>.new();
     v.push(Json.parse("{\"x\":1}"));
@@ -1690,18 +1688,7 @@ fn main() -> u64 {
     d.len()
 }
 "#;
-    let jv_path = dir.join("jvec.ax");
-    fs::write(&jv_path, jv_src).unwrap();
-    let iv = Command::new(env!("CARGO_BIN_EXE_axiom"))
-        .args(["run", jv_path.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(iv.status.success());
-    assert!(
-        String::from_utf8_lossy(&iv.stdout).contains("=> 1"),
-        "jvec wrong output: {}",
-        String::from_utf8_lossy(&iv.stdout)
-    );
+    engines::runs(jv_src, engines::ALL, "1");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -2212,7 +2199,11 @@ fn main() -> u64 uses { Console, Mem } {
         "92",
     );
 
-    // 4. Both backends must reject Vec<Guard> before SoA lowering.
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn borrowed_vector_elements_and_fresh_branch_results_drop_once() {
     let soa_src = r#"
 module r3_soa_drop
 struct Guard { id: u64 }
@@ -2238,35 +2229,151 @@ fn main() -> u64 uses { Console } {
     r2 + a.id + b.id + r3
 }
 "#;
-    let soa_path = dir.join("soa_drop.ax");
-    fs::write(&soa_path, soa_src).unwrap();
-    let assert_rejected = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_axiom"))
-            .env("TMPDIR", &dir)
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("[DROP_IN_VEC]"),
-            "{args:?}: {output:?}"
-        );
-    };
-    let path = soa_path.to_str().unwrap();
-    #[cfg(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64")
-    ))]
-    assert_rejected(&["run", path, "--jit"]);
-    let soa_bin = dir.join("soa_drop_bin");
-    assert_rejected(&[
-        "build",
-        path,
-        "--target",
-        "native",
-        "-o",
-        soa_bin.to_str().unwrap(),
-    ]);
+    assert_all_backends_trace(
+        "soa_drop",
+        soa_src,
+        &[
+            "mk 1", "peek 1", "mid", "peek 1", "peek 1", "mk 10", "drop 10", "mk 30", "drop 30",
+            "drop 1",
+        ],
+        "45",
+    );
+}
 
-    let _ = fs::remove_dir_all(&dir);
+fn check_cleanup(source: &str, events: &[&str], result: u64) {
+    for args in engines::ALL {
+        let (out, _) = support::cli(source, args, 0);
+        let actual: Vec<_> = out
+            .lines()
+            .filter(|line| {
+                line.starts_with("drop ") || line.starts_with("use ") || line.starts_with("after ")
+            })
+            .collect();
+        assert_eq!(actual, events, "{args:?}\n{out}");
+        assert!(
+            out.trim_end().ends_with(&format!(" {result}")),
+            "{args:?}\n{out}"
+        );
+    }
+}
+
+#[test]
+fn result_question_mark_cleans_up_local_and_taken_resources() {
+    let source = r#"module cleanup
+struct Guard { id: u64 }
+impl Drop for Guard { fn drop(self) uses { Console } { Console.print("drop", self.id); } }
+fn read(ok: bool) -> Result<u64, u64> {
+    if ok { return Ok(40); }
+    Err(17)
+}
+fn work(take g: Guard, ok: bool) -> Result<u64, u64> uses { Console } {
+    let doc = Json.parse("{\"x\":2}");
+    let local = new Guard { id: g.id + 1 };
+    let n = read(ok)?;
+    Console.print("use", local.id);
+    Ok(n + doc.len())
+}
+fn score(id: u64, ok: bool) -> u64 uses { Console } {
+    let g = new Guard { id: id };
+    match work(take g, ok) { Ok(n) => n, Err(e) => e + 100 }
+}
+fn main() -> u64 uses { Console, Mem } {
+    let live = Mem.live_allocs();
+    let freed = Mem.freed_allocs();
+    let a = score(1, false);
+    Console.print("after", a, Mem.live_allocs() - live, Mem.freed_allocs() - freed);
+    let b = score(3, true);
+    Console.print("after", b, Mem.live_allocs() - live, Mem.freed_allocs() - freed);
+    a + b
+}
+"#;
+    check_cleanup(
+        source,
+        &[
+            "drop 2",
+            "drop 1",
+            "after 117 0 1",
+            "use 4",
+            "drop 4",
+            "drop 3",
+            "after 41 0 2",
+        ],
+        158,
+    );
+}
+
+#[test]
+fn option_question_mark_in_expression_drops_vector_elements_on_both_paths() {
+    let source = r#"module cleanup
+struct Token { id: u64, rank: u64 }
+impl Drop for Token { fn drop(self) uses { Console } { Console.print("drop", self.id, self.rank); } }
+fn read(ok: bool) -> Option<u64> {
+    if ok { return Some(40); }
+    None
+}
+fn work(id: u64, ok: bool) -> Option<u64> uses { Console } {
+    let mut v = Vec<Token>.new();
+    v.push(new Token { id: id, rank: 2 });
+    v.push(new Token { id: id + 1, rank: 3 });
+    let n = v[0].rank + read(ok)?;
+    Console.print("use", n);
+    Some(n)
+}
+fn score(id: u64, ok: bool) -> u64 uses { Console } {
+    match work(id, ok) { Some(n) => n, None => 17 }
+}
+fn main() -> u64 uses { Console, Mem } {
+    let live = Mem.live_allocs();
+    let a = score(1, false);
+    Console.print("after", a, Mem.live_allocs() - live);
+    let b = score(3, true);
+    Console.print("after", b, Mem.live_allocs() - live);
+    a + b
+}
+"#;
+    check_cleanup(
+        source,
+        &[
+            "drop 1 2",
+            "drop 2 3",
+            "after 17 0",
+            "use 42",
+            "drop 3 2",
+            "drop 4 3",
+            "after 42 0",
+        ],
+        59,
+    );
+}
+
+#[test]
+fn question_mark_transfers_the_error_and_drops_the_success_payload_locally() {
+    let source = r#"module owned_try
+struct Guard { id: u64 }
+impl Drop for Guard { fn drop(self) uses { Console } { Console.print("drop", self.id); } }
+fn get(ok: bool) -> Result<Guard, Guard> {
+    if ok { return Ok(new Guard { id: 7 }); }
+    Err(new Guard { id: 8 })
+}
+fn forward(ok: bool) -> Result<u64, Guard> uses { Console } {
+    let local = new Guard { id: 1 };
+    let value = get(ok)?;
+    Console.print("use", value.id);
+    Ok(value.id + local.id)
+}
+fn use_err(e: Guard) -> u64 uses { Console } { Console.print("use", e.id); e.id + 100 }
+fn score(ok: bool) -> u64 uses { Console } {
+    match forward(ok) { Ok(n) => n, Err(e) => use_err(e) }
+}
+fn main() -> u64 uses { Console } {
+    let a = score(false);
+    let b = score(true);
+    a + b
+}
+"#;
+    check_cleanup(
+        source,
+        &["drop 1", "use 8", "drop 8", "use 7", "drop 7", "drop 1"],
+        116,
+    );
 }

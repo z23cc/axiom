@@ -474,7 +474,7 @@ struct Arm64Emitter {
 impl Arm64Emitter {
     fn new(m: &Module) -> Result<Self, String> {
         let tables = Tables::new(m)?;
-        let layout = NativeTypeLayout::from_module(m, "--fast")?;
+        let layout = NativeTypeLayout::from_module(m)?;
 
         Ok(Self {
             words: Vec::with_capacity(512),

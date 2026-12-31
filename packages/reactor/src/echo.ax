@@ -1,0 +1,23 @@
+module echo
+import reactor;
+
+fn main() -> u64 uses { Ffi, Net, Console } {
+    let server = TcpServer.listen(0);
+    let scope = Cancellation.root();
+    if server.port() == 0 || !server.limits(1024, 65536, 65536) { return 1; }
+    Console.print("listening on 127.0.0.1 port", server.port());
+    while !scope.cancelled() {
+        let count = server.wait_for(scope, 30000);
+        if count == 0 {
+            if server.status() == 1 { scope.cancel(); }
+            break;
+        }
+        let input = sanitize(server.input());
+        if Str.len(input) == count {
+            server.hangup(input);
+        } else {
+            server.hangup("text only\n");
+        }
+    }
+    if server.shutdown(1000) { 0 } else { 1 }
+}

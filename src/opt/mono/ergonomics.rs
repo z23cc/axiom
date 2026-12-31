@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 // early-return `IfExpr` on `None` / `Err`, running AFTER `monomorphize_generic_types` and
 // BEFORE `drop_pass` so every backend (Interpreter, ARM64/x86_64 JIT, LLVM, WASM) shares
 // identical short-circuiting and 0-leak deterministic MVS cleanup.
-// Non-Option/Result `?` (legacy `fails { ... }`) is preserved untouched.
+// A legacy `fails` call already propagates faults. Remove its transparent wrapper before drops.
 //
 // The same walk turns each range over `i64` into a loop that counts in `i64`, because every pass
 // and engine after this one counts a range in `u64`. Pipelines have the same problem, and
@@ -457,13 +457,14 @@ fn lower_try_expr(
     match e {
         Expr::Try { expr: inner, span } => {
             lower_try_expr(inner, ret, types, locals, pass);
-            let Some(ret) = ret.and_then(|ty| types.classify_try_ty(ty)) else {
-                return;
-            };
             let Some(inner_ty) = types.expr_ty(inner, &lookup(locals)) else {
                 return;
             };
             let Some(inner_kind) = types.classify_try_ty(&inner_ty) else {
+                *e = std::mem::replace(inner, Expr::UnitLit(*span));
+                return;
+            };
+            let Some(ret) = ret.and_then(|ty| types.classify_try_ty(ty)) else {
                 return;
             };
             let sp = *span;

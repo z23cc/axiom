@@ -1,0 +1,65 @@
+module reactor
+
+extern fn axiom_cancel_new() -> Ptr uses { Net };
+extern fn axiom_cancel_child(parent: Ptr) -> Ptr uses { Net };
+extern fn axiom_cancel_trigger(scope: Ptr) -> unit uses { Net };
+extern fn axiom_cancelled(scope: Ptr) -> u64 uses { Net };
+extern fn axiom_cancel_drop(scope: Ptr) -> unit uses { Net };
+
+pub struct Cancellation { priv raw: Ptr }
+
+impl Drop for Cancellation {
+    fn drop(self) uses { Ffi, Net } { axiom_cancel_drop(self.raw); }
+}
+
+impl Cancellation {
+    pub fn root() -> Cancellation uses { Ffi, Net } {
+        new Cancellation { raw: sanitize(axiom_cancel_new()) }
+    }
+    pub fn child(self) -> Cancellation uses { Ffi, Net } {
+        new Cancellation { raw: sanitize(axiom_cancel_child(self.raw)) }
+    }
+    pub fn cancel(self) uses { Ffi, Net } { axiom_cancel_trigger(self.raw); }
+    pub fn cancelled(self) -> bool uses { Ffi, Net } {
+        sanitize(axiom_cancelled(self.raw)) != 0
+    }
+}
+
+extern fn axiom_tcp_listen(port: u64) -> Ptr uses { Net };
+extern fn axiom_tcp_port(server: Ptr) -> u64 uses { Net };
+extern fn axiom_tcp_limits(server: Ptr, clients: u64, input_bytes: u64, output_bytes: u64) -> u64 uses { Net };
+extern fn axiom_tcp_wait_for(server: Ptr, scope: Ptr, timeout_ms: u64) -> u64 uses { Net };
+extern fn axiom_tcp_status(server: Ptr) -> u64 uses { Net };
+extern fn axiom_tcp_input(server: Ptr) -> str uses { Net };
+extern fn axiom_tcp_reply(server: Ptr, used: u64, reply: str) -> unit uses { Net };
+extern fn axiom_tcp_hangup(server: Ptr, reply: str) -> unit uses { Net };
+extern fn axiom_tcp_shutdown(server: Ptr, timeout_ms: u64) -> u64 uses { Net };
+extern fn axiom_tcp_close(server: Ptr) -> unit uses { Net };
+
+pub struct TcpServer { priv raw: Ptr }
+
+impl Drop for TcpServer {
+    fn drop(self) uses { Ffi, Net } { axiom_tcp_close(self.raw); }
+}
+
+impl TcpServer {
+    pub fn listen(port: u64) -> TcpServer uses { Ffi, Net } {
+        new TcpServer { raw: sanitize(axiom_tcp_listen(port)) }
+    }
+    pub fn port(self) -> u64 uses { Ffi, Net } { sanitize(axiom_tcp_port(self.raw)) }
+    pub fn limits(self, clients: u64, input_bytes: u64, output_bytes: u64) -> bool uses { Ffi, Net } {
+        sanitize(axiom_tcp_limits(self.raw, clients, input_bytes, output_bytes)) == 1
+    }
+    pub fn wait_for(self, scope: Cancellation, timeout_ms: u64) -> u64 uses { Ffi, Net } {
+        sanitize(axiom_tcp_wait_for(self.raw, scope.raw, timeout_ms))
+    }
+    pub fn status(self) -> u64 uses { Ffi, Net } { sanitize(axiom_tcp_status(self.raw)) }
+    pub fn input(self) -> Tainted<str> uses { Ffi, Net } { axiom_tcp_input(self.raw) }
+    pub fn reply(self, used: u64, text: str) uses { Ffi, Net } {
+        axiom_tcp_reply(self.raw, used, text);
+    }
+    pub fn hangup(self, text: str) uses { Ffi, Net } { axiom_tcp_hangup(self.raw, text); }
+    pub fn shutdown(self, timeout_ms: u64) -> bool uses { Ffi, Net } {
+        sanitize(axiom_tcp_shutdown(self.raw, timeout_ms)) == 1
+    }
+}

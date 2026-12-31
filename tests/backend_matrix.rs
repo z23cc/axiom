@@ -411,7 +411,7 @@ fn main() uses {Console} {
 }
 
 #[test]
-fn wasm_enum_variants_with_multiple_payload_fields() {
+fn enum_variants_with_multiple_payload_fields() {
     use axiom::codegen_wasm::{emit_wasi_module, emit_wasm_module};
 
     let multi = r#"module multi
@@ -423,8 +423,7 @@ fn sett(q: Q, tag: u64, name: str) -> u64 { let mut r = q.a + tag + Str.len(name
 fn val(p: Pay) -> u64 { match p { Pay.Pending as x => pend(x.id, x.amt, x.ok), Pay.Settled as s => sett(s.q, s.tag, s.name), Pay.Open as o => 5 } }
 fn main() -> u64 { val(mk(0)) * 1000000 + val(mk(1)) * 10 + val(mk(2)) }
 "#;
-    let (out, _) = support::cli(multi, &["run"], 0);
-    assert!(out.trim_end().ends_with("=> 73014355"), "{out}");
+    engines::runs(multi, engines::ALL, "73014355");
     let module = axiom::parser::parse_module(multi).unwrap();
     let wasm = emit_wasm_module(&module, &Default::default()).unwrap();
     assert_eq!(wasm_result(&wasm.bytes), 73014355);

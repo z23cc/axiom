@@ -398,6 +398,15 @@ impl Normalize<'_> {
                 self.block(else_blk, env.clone())?
             }
             Expr::Call { args, callee, .. } => {
+                // A scalar argument can require both a tag and a payload at this call.
+                // Full SSA injects the member before lowering the calling convention.
+                if self.module.fns.get(callee.as_str()).is_some_and(|f| {
+                    f.params
+                        .iter()
+                        .any(|p| crate::opt::unions::is_tagged(&p.ty))
+                }) {
+                    return None;
+                }
                 for mut a in std::mem::take(args) {
                     if a.mode != ParamMode::Read {
                         return None;

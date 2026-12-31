@@ -176,7 +176,7 @@ fn emit_wasm_module_impl(
     // Reachable non-scalar helpers (e.g. `str`/`Vec`/struct/enum/`mut` internal helpers) are
     // compiled as internal (non-exported) WASM functions when Full-SSA accepts them.
     let lowering = SsaLowering::for_one_thread(m);
-    let type_layout = NativeTypeLayout::from_module_unbounded(m);
+    let type_layout = NativeTypeLayout::from_module(m);
     let (candidate_helpers, lowered) = collect_reachable_internal_helpers(
         m,
         &exported_candidates,

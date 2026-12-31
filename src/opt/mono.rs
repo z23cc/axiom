@@ -29,6 +29,14 @@ pub struct MonoStats {
 }
 
 pub fn specialize_module(m: &mut Module) -> MonoStats {
+    specialize(m, false)
+}
+
+pub(crate) fn specialize_native(m: &mut Module) -> MonoStats {
+    specialize(m, true)
+}
+
+fn specialize(m: &mut Module, native: bool) -> MonoStats {
     crate::stdlib::link_referenced_stdlib(m);
     crate::opt::contracts::check_at_entry(m);
     crate::opt::c_abi::resolve_c_signatures(m);
@@ -46,6 +54,9 @@ pub fn specialize_module(m: &mut Module) -> MonoStats {
         lower_high_level_constructs(m)
     };
     crate::opt::struct_eq::lower_struct_eq(m);
+    if native && !scalar {
+        crate::opt::unions::tag_unions(m);
+    }
     let (drops, moves) = crate::opt::drop_pass::insert_deterministic_drops(m);
     stats.auto_drops_inserted = drops;
     stats.ownership_moves_tracked = moves;

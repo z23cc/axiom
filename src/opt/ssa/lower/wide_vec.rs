@@ -29,7 +29,7 @@ impl FullLowerCtx<'_, '_> {
         capacity: Option<ValueId>,
         span: Span,
     ) -> Result<ValueId, String> {
-        self.refuse_user_drop(vec, elem, span)?;
+        self.check_element_drop(vec, elem, span)?;
         let new = self.emit_rt("axiom_vec_new", &[], TypeExpr::Named(vec.into()), span);
         if let Some(count) = capacity {
             let words = self.elem_words(elem, span);
@@ -47,7 +47,7 @@ impl FullLowerCtx<'_, '_> {
         span: Span,
     ) -> Result<ValueId, String> {
         // `Vec.new()` does not name the elements.
-        self.refuse_user_drop(vec, elem, span)?;
+        self.check_element_drop(vec, elem, span)?;
         match (method, args) {
             ("push", &[val]) => {
                 let val = self.wide_elem_value(vec, val, elem, span)?;
@@ -139,13 +139,23 @@ impl FullLowerCtx<'_, '_> {
         self.emit_ty(TypeExpr::U64, SsaOp::ConstInt(words as i128), span)
     }
 
-    fn refuse_user_drop(&self, vec: &str, elem: &TypeExpr, span: Span) -> Result<(), String> {
+    fn check_element_drop(&self, vec: &str, elem: &TypeExpr, span: Span) -> Result<(), String> {
         if !self.has_user_drop(elem, &mut BTreeSet::new()) {
             return Ok(());
         }
+        // The drop pass generates replacement and final-release glue only for direct
+        // resource elements. A nested resource cannot use the outer vector's glue.
+        if let TypeExpr::Named(name) = elem {
+            let def = self.module.structs.get(name.as_str());
+            let drop = self.module.fns.get(format!("{name}__drop").as_str());
+            if let (Some(def), Some(drop)) = (def, drop) {
+                if crate::verify::check::simple_vec_resource(def, drop, Clone::clone) {
+                    return Ok(());
+                }
+            }
+        }
         Err(format!(
-            "[DROP_IN_VEC] line {}: only the interpreter runs a `{vec}` so far, because its \
-             elements have a `drop`",
+            "[DROP_IN_VEC] line {}: `{vec}` cannot own this resource type",
             span.line
         ))
     }

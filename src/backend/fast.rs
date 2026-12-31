@@ -16,7 +16,7 @@ pub(crate) struct FastModule {
 
 impl FastModule {
     fn specialize(module: &mut Module) {
-        crate::mono::specialize_module(module);
+        crate::mono::specialize_native(module);
         crate::stdlib::prune_unused_stdlib_fns(module);
     }
 

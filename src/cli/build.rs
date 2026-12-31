@@ -288,7 +288,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 == Some(std::ffi::OsStr::new("1"));
             let ws = timed(timings, "workspace", || build_input(path, false));
             let no_cache = args.iter().any(|a| a == "--no-cache");
-            let mut checks = timed(timings, "verify", || {
+            let checks = timed(timings, "verify", || {
                 if no_cache {
                     acp::Verification::check(&ws.merged)
                 } else {
@@ -297,7 +297,6 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     acp::Verification { tier0, tier1 }
                 }
             });
-            checks.tier0.require_compilable();
             if !checks.allows_codegen() {
                 let mut report = checks.into_report(&ws.merged);
                 report.origins = ws.origins;
@@ -684,9 +683,8 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             let seed = explicit_seed.unwrap_or(0xA10_0000_0001);
             let db_opt = flag_val(args, "--db").map(PathBuf::from);
             let ws = build_input(path, false);
-            let mut report = acp::Verification::check(&ws.merged);
+            let report = acp::Verification::check(&ws.merged);
             let rejected = if jit_flag {
-                report.tier0.require_compilable();
                 !report.allows_codegen()
             } else {
                 report.tier0.has_errors()

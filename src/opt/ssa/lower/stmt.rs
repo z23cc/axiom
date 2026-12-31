@@ -8,13 +8,22 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         blk: &Block,
         env: &mut BTreeMap<String, VarSlot>,
     ) -> Result<(bool, Option<ValueId>), String> {
+        self.lower_block_as(blk, env, None)
+    }
+
+    pub(super) fn lower_block_as(
+        &mut self,
+        blk: &Block,
+        env: &mut BTreeMap<String, VarSlot>,
+        expected: Option<&TypeExpr>,
+    ) -> Result<(bool, Option<ValueId>), String> {
         for stmt in &blk.stmts {
             if self.lower_stmt(stmt, env)? {
                 return Ok((true, None));
             }
         }
         if let Some(ref tail) = blk.tail {
-            let v = self.lower_expr(tail, env)?;
+            let v = self.lower_expr_as(tail, env, expected)?;
             Ok((self.is_terminated(self.cur_bb), Some(v)))
         } else {
             Ok((false, None))
@@ -34,7 +43,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 span,
                 ..
             } => {
-                let mut v = self.lower_expr(value, env)?;
+                let mut v = self.lower_expr_as(value, env, ty.as_ref())?;
                 let final_ty = if let Some(ann) = ty {
                     let u = unwrap_ty(ann);
                     v = self.coerce(v, &u, *span);
@@ -68,7 +77,15 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 value,
                 span,
             } => {
-                let rhs = self.lower_expr(value, env)?;
+                let expected = match target {
+                    LValue::Var(name, _) => env
+                        .get(name)
+                        .map(|slot| &slot.ty)
+                        .filter(|ty| is_tagged(ty))
+                        .cloned(),
+                    _ => None,
+                };
+                let rhs = self.lower_expr_as(value, env, expected.as_ref())?;
                 match target {
                     LValue::Var(vname, _) => {
                         let slot = env
@@ -221,8 +238,8 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 }
                 self.leaves = true;
                 let rv = if let Some(vexpr) = value {
-                    let v = self.lower_expr(vexpr, env)?;
                     let rty = self.current_ret_ty.clone();
+                    let v = self.lower_expr_as(vexpr, env, Some(&rty))?;
                     Some(self.coerce(v, &rty, *span))
                 } else if self.current_ret_ty == TypeExpr::Unit {
                     None

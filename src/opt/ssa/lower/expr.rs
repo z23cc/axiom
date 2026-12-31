@@ -19,7 +19,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 .position(|field| &field.name == name)
                 .filter(|&nth| vals[nth].is_none())
                 .ok_or_else(|| format!("ssa lower: unknown or second field {what}.{name}"))?;
-            let val = self.lower_expr(value, env)?;
+            let val = self.lower_expr_as(value, env, Some(&declared[nth].ty))?;
             vals[nth] = Some(self.coerce(val, &declared[nth].ty, span));
         }
         let all = vals.into_iter().zip(declared).map(|(val, field)| {
@@ -33,6 +33,17 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         expr: &Expr,
         env: &mut BTreeMap<String, VarSlot>,
     ) -> Result<ValueId, String> {
+        self.lower_expr_as(expr, env, None)
+    }
+
+    // A branch producing different union members must tag each value before the join.
+    pub(super) fn lower_expr_as(
+        &mut self,
+        expr: &Expr,
+        env: &mut BTreeMap<String, VarSlot>,
+        expected: Option<&TypeExpr>,
+    ) -> Result<ValueId, String> {
+        let union = expected.filter(|ty| is_tagged(ty));
         match expr {
             Expr::IntLit(v, span) => {
                 let ty = if *v >= 0 {
@@ -346,7 +357,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         let (mptr, _) = self.lower_mut_arg_ptr(&arg.expr, env, *span)?;
                         cargs.push((ParamMode::Mut, mptr));
                     } else {
-                        let v = self.lower_expr(&arg.expr, env)?;
+                        let v = self.lower_expr_as(&arg.expr, env, Some(&param.ty))?;
                         let cv = self.coerce(v, &param.ty, *span);
                         cargs.push((param.mode, cv));
                     }
@@ -385,10 +396,28 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             Expr::Declassify { expr: inner, .. }
             | Expr::Sanitize { expr: inner, .. }
             | Expr::Comptime { expr: inner, .. } => self.lower_expr(inner, env),
-            Expr::Try { span, .. } => Err(format!(
-                "ssa lower: line {}: a compiled program cannot use `?` here",
-                span.line
-            )),
+            Expr::Try { expr: inner, span } => {
+                // Only transparent propagation can remain here. An Option/Result return
+                // must have gone through the ownership pass with its cleanup edges.
+                let val = self.lower_expr(inner, env)?;
+                if let TypeExpr::Named(name) | TypeExpr::Typestate(name, _) = self.val_ty(val) {
+                    if let Some(def) = self.module.typestates.get(name.as_str()) {
+                        if crate::verify::expr_ty::classify_try_variants(
+                            &name,
+                            &def.variants,
+                            &BTreeMap::new(),
+                        )
+                        .is_some()
+                        {
+                            return Err(format!(
+                                "ssa lower: line {}: missing cleanup edge for `?` on {name}",
+                                span.line
+                            ));
+                        }
+                    }
+                }
+                Ok(val)
+            }
             Expr::TierRpc { body, span, .. } => {
                 let (_, tail) = self.lower_block(body, env)?;
                 Ok(tail.unwrap_or_else(|| self.emit_unit(*span)))
@@ -404,7 +433,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     && else_blk.tail.is_none()
                 {
                     let mut t_env = env.clone();
-                    let (_, tv) = self.lower_block(then_blk, &mut t_env)?;
+                    let (_, tv) = self.lower_block_as(then_blk, &mut t_env, union)?;
                     return Ok(tv.unwrap_or_else(|| self.emit_unit(*span)));
                 }
                 let c = self.lower_expr(cond, env)?;
@@ -424,12 +453,12 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
 
                 self.cur_bb = then_bb;
                 let mut t_env = env.clone();
-                let (t_term, tv) = self.lower_block(then_blk, &mut t_env)?;
+                let (t_term, tv) = self.lower_block_as(then_blk, &mut t_env, union)?;
                 let then_end_bb = self.cur_bb;
 
                 self.cur_bb = else_bb;
                 let mut e_env = env.clone();
-                let (e_term, ev) = self.lower_block(else_blk, &mut e_env)?;
+                let (e_term, ev) = self.lower_block_as(else_blk, &mut e_env, union)?;
                 let else_end_bb = self.cur_bb;
 
                 let then_div = t_term || block_always_terminates(then_blk);
@@ -445,7 +474,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         res_ty = Some(join_branch_ty(res_ty, self.val_ty(v)));
                     }
                 }
-                let res_ty = res_ty.unwrap_or(TypeExpr::U64);
+                let res_ty = union.cloned().or(res_ty).unwrap_or(TypeExpr::U64);
 
                 // Emit alloca at end of `alloc_bb` (before its branch terminator)
                 let saved_bb = self.cur_bb;
@@ -503,7 +532,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         self.cur_bb = guarded_bb;
                     }
                     let arm_diverges = expr_always_terminates(&arm.body);
-                    let aval = self.lower_expr(&arm.body, &mut arm_env)?;
+                    let aval = self.lower_expr_as(&arm.body, &mut arm_env, union)?;
                     if !arm_diverges && !self.is_terminated(self.cur_bb) {
                         res_ty = Some(join_branch_ty(res_ty, self.val_ty(aval)));
                         arm_results.push((self.cur_bb, aval));
@@ -512,7 +541,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 }
                 self.set_term(self.cur_bb, Terminator::Jump(end_bb));
 
-                let final_ty = res_ty.unwrap_or(TypeExpr::U64);
+                let final_ty = union.cloned().or(res_ty).unwrap_or(TypeExpr::U64);
                 let saved_term = self.blocks[alloc_bb].term;
                 self.cur_bb = alloc_bb;
                 let res_slot = self.emit_alloca(&final_ty, *span);

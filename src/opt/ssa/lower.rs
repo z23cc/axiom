@@ -21,6 +21,7 @@ use super::*;
 use crate::opt::concurrent::CTX;
 use crate::opt::generic_types::written_types;
 use crate::opt::mono::REFUSED_CALL;
+use crate::opt::unions::is_tagged;
 
 /// The type as a program writes it.
 fn written(ty: &TypeExpr) -> String {
@@ -30,6 +31,8 @@ fn written(ty: &TypeExpr) -> String {
 fn join_branch_ty(acc: Option<TypeExpr>, next: TypeExpr) -> TypeExpr {
     match (acc, next) {
         (None, b) => b,
+        (Some(a), _) if is_tagged(&a) => a,
+        (_, b) if is_tagged(&b) => b,
         (Some(TypeExpr::F64), _) | (_, TypeExpr::F64) => TypeExpr::F64,
         (Some(TypeExpr::I64), _) | (_, TypeExpr::I64) => TypeExpr::I64,
         (Some(TypeExpr::Unit), b) => b,
@@ -132,7 +135,7 @@ fn lower_full(
     };
     let (terminated, tail_val) = match accelerated {
         Some(result) => (false, Some(result)),
-        None => ctx.lower_block(&f.body, &mut env)?,
+        None => ctx.lower_block_as(&f.body, &mut env, Some(&f.ret_ty))?,
     };
     if !terminated && !ctx.is_terminated(ctx.cur_bb) {
         let ret_ty = unwrap_ty(&f.ret_ty);
@@ -423,6 +426,16 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         self.word(BinOp::Add, most, one, span);
     }
 
+    fn tagged_union(&self, ty: &TypeExpr) -> Option<&'m TypestateDef> {
+        let TypeExpr::Named(name) = ty else {
+            return None;
+        };
+        if !is_tagged(ty) {
+            return None;
+        }
+        self.module.typestates.get(name.as_str()).copied()
+    }
+
     fn coerce(&mut self, val: ValueId, target: &TypeExpr, span: Span) -> ValueId {
         let from = self.val_ty(val);
         let to = unwrap_ty(target);
@@ -434,6 +447,26 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             let value = self.emit_load(val, &to, span);
             self.emit_rt("axiom_ctx_free", &[val], TypeExpr::Unit, span);
             return value;
+        }
+        if let Some(def) = self.tagged_union(&to) {
+            let member = |v: &StateVariant| match (&from, &v.fields[0].ty) {
+                (TypeExpr::Typestate(name, _), TypeExpr::Named(target)) => name == target,
+                (got, expected) => got == expected,
+            };
+            // The checker also permits u64 -> i64. Prefer an exact match if both occur.
+            let index = def.variants.iter().position(member).or_else(|| {
+                def.variants
+                    .iter()
+                    .position(|v| from == TypeExpr::U64 && v.fields[0].ty == TypeExpr::I64)
+            });
+            if let Some(variant_idx) = index {
+                let op = SsaOp::VariantInit {
+                    typestate: def.name.clone(),
+                    variant_idx,
+                    fields: vec![val],
+                };
+                return self.emit_ty(to, op, span);
+            }
         }
         self.emit_ty(to.clone(), SsaOp::Coerce { val, to_ty: to }, span)
     }

@@ -22,6 +22,7 @@ mod scalar;
 mod signatures;
 mod statements;
 
+pub(crate) use elements::simple_vec_resource;
 pub(crate) use names::BUILT_IN;
 
 pub use arenas::{capture_report, CallbackCapture, CaptureReport, FunctionCaptures, NamedCallback};
@@ -89,8 +90,6 @@ pub struct TypedHoleInfo {
 #[derive(Debug, Clone)]
 pub struct CheckResult {
     pub diagnostics: Vec<Diagnostic>,
-    /// A valid interpreter program may still need a diagnostic before native lowering.
-    pub(crate) interpreter_only: Option<Diagnostic>,
     pub holes: Vec<TypedHoleInfo>,
     /// The types of the module have no end, so no function was checked and `holes` is empty.
     pub stopped: bool,
@@ -102,12 +101,7 @@ impl CheckResult {
             diagnostics,
             holes: Vec::new(),
             stopped: true,
-            interpreter_only: None,
         }
-    }
-
-    pub(crate) fn require_compilable(&mut self) {
-        self.diagnostics.extend(self.interpreter_only.take());
     }
 
     pub fn has_errors(&self) -> bool {
@@ -395,7 +389,6 @@ fn check_module_linked(m: &Module, previous: Option<&Module>) -> CheckResult {
         let place = |d: &Diagnostic| (d.code.clone(), d.line, d.col);
         let mut reported: BTreeSet<_> = res.diagnostics.iter().map(place).collect();
         let specialized = check_items(&copies, None).0;
-        res.interpreter_only = res.interpreter_only.or(specialized.interpreter_only);
         for mut d in specialized.diagnostics {
             let depends_on_type = [
                 "MVS_",
@@ -522,7 +515,6 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
         closure_code: BTreeMap::new(),
         spawned_closures: BTreeSet::new(),
         diagnostics: Vec::new(),
-        interpreter_only: None,
         holes: Vec::new(),
         hole_counter: 0,
     };
@@ -851,7 +843,6 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
 
     let res = CheckResult {
         diagnostics: checker.diagnostics,
-        interpreter_only: checker.interpreter_only,
         holes: checker.holes,
         stopped: false,
     };
@@ -924,7 +915,6 @@ struct Checker<'m> {
     /// The closures already looked into for one use of a closure in a `spawn` block.
     spawned_closures: BTreeSet<usize>,
     diagnostics: Vec<Diagnostic>,
-    interpreter_only: Option<Diagnostic>,
     holes: Vec<TypedHoleInfo>,
     hole_counter: usize,
 }

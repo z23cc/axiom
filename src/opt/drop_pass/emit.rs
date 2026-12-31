@@ -274,10 +274,17 @@ impl Scope<'_, '_> {
 
     /// Drops these owners after the value was calculated that leaves the block.
     fn leave(&mut self, value: Option<&mut Expr>, owners: &[Owner], prefix: &str, span: Span) {
-        // Text can be read in place while its StrBuf is live.
-        let can_read = |(name, _): &Owner| {
-            let kind = self.vars.kinds.get(name);
-            matches!(kind, Some(OwnedKind::Custom(_) | OwnedKind::StrBuf))
+        // A call can read through an alias of a buffer or a vector element. It must
+        // also run before any observable side effects of a user-defined drop.
+        let must_keep = |(name, _): &Owner| match self.vars.kinds.get(name) {
+            Some(OwnedKind::Custom(_) | OwnedKind::StrBuf) => true,
+            Some(OwnedKind::Vec) => self
+                .vars
+                .types
+                .get(name)
+                .and_then(|ty| self.pass.ip.resource_element(ty))
+                .is_some(),
+            _ => false,
         };
         if let Some(value) = value {
             // A call that needs no owner goes last, so that a recursion can become a loop.
@@ -286,7 +293,7 @@ impl Scope<'_, '_> {
                     && !expr_mentions_any(value, owners)
                     && !self.reads_container(value)
                     && !can_leave(value)
-                    && !owners.iter().any(can_read));
+                    && !owners.iter().any(must_keep));
             if !owners.is_empty() && !can_wait {
                 let name = self.new_name(prefix);
                 let result = Expr::Var(name.clone(), span);

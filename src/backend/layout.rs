@@ -19,20 +19,26 @@ pub(crate) struct NativeTypeLayout {
     pub enum_widths: BTreeMap<String, usize>,
     /// Per typestate/enum: ordered variants `(variant_name, [(field_name, field_ty, word_off, word_w)])`.
     pub enum_variant_layouts: BTreeMap<String, Vec<EnumVariantLayout>>,
-    /// Per `(typestate, variant_idx)`: payload word width (`0` for unit variant).
-    pub variant_payload_widths: BTreeMap<(String, usize), usize>,
 }
 
 impl NativeTypeLayout {
-    pub(crate) fn from_module(m: &Module, backend_name: &str) -> Result<Self, String> {
-        Self::build(m, Some(backend_name))
+    /// Field offsets in the layout are relative to the payload, after the tag.
+    pub(crate) fn variant_field(
+        &self,
+        name: &str,
+        variant: usize,
+        field: usize,
+    ) -> Result<(usize, usize), String> {
+        let (_, _, offset, width) = self
+            .enum_variant_layouts
+            .get(name)
+            .and_then(|variants| variants.get(variant))
+            .and_then(|(_, fields)| fields.get(field))
+            .ok_or_else(|| format!("unknown enum field {name}[{variant}][{field}]"))?;
+        Ok((1 + offset, *width))
     }
 
-    pub(crate) fn from_module_unbounded(m: &Module) -> Result<Self, String> {
-        Self::build(m, None)
-    }
-
-    fn build(m: &Module, max_one_field_backend: Option<&str>) -> Result<Self, String> {
+    pub(crate) fn from_module(m: &Module) -> Result<Self, String> {
         let mut raw_structs: BTreeMap<String, &StructDef> = BTreeMap::new();
         let mut raw_enums: BTreeMap<String, &TypestateDef> = BTreeMap::new();
         for item in &m.items {
@@ -41,18 +47,6 @@ impl NativeTypeLayout {
                     raw_structs.insert(sd.name.clone(), sd);
                 }
                 Item::Typestate(ts) => {
-                    if let Some(backend_name) = max_one_field_backend {
-                        for v in &ts.variants {
-                            if v.fields.len() > 1 {
-                                return Err(format!(
-                                    "`{backend_name}` supports up to 1 payload field per enum variant (`{}::{}` has {}) — use default `axiom build`",
-                                    ts.name,
-                                    v.name,
-                                    v.fields.len()
-                                ));
-                            }
-                        }
-                    }
                     raw_enums.insert(ts.name.clone(), ts);
                 }
                 _ => {}
@@ -64,7 +58,6 @@ impl NativeTypeLayout {
             struct_field_layouts: BTreeMap::new(),
             enum_widths: BTreeMap::new(),
             enum_variant_layouts: BTreeMap::new(),
-            variant_payload_widths: BTreeMap::new(),
         };
 
         let mut visiting = BTreeSet::new();
@@ -164,7 +157,7 @@ impl NativeTypeLayout {
         let ts = raw_enums[name];
         let mut max_payload_w = 0usize;
         let mut variants_meta = Vec::with_capacity(ts.variants.len());
-        for (vidx, v) in ts.variants.iter().enumerate() {
+        for v in &ts.variants {
             let mut pw = 0usize;
             let mut fmeta = Vec::with_capacity(v.fields.len());
             for pf in &v.fields {
@@ -173,8 +166,6 @@ impl NativeTypeLayout {
                 pw += fw;
             }
             variants_meta.push((v.name.clone(), fmeta));
-            self.variant_payload_widths
-                .insert((name.to_string(), vidx), pw);
             if pw > max_payload_w {
                 max_payload_w = pw;
             }
@@ -1293,7 +1284,7 @@ fn main() -> u64 { compute(10, 20) }
             "all immutable single-store allocas should be promoted"
         );
 
-        let layout = NativeTypeLayout::from_module(&m, "test").unwrap();
+        let layout = NativeTypeLayout::from_module(&m).unwrap();
         let mut val_words = std::collections::HashMap::new();
         let mut val_offs = std::collections::HashMap::new();
         let mut frame_bytes = 0usize;

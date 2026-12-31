@@ -1032,15 +1032,7 @@ fn generic_drop_effects_follow_only_owned_type_arguments() {
             "{error}"
         );
         let source = format!("module demo\n{}", program("uses { Console }"));
-        if owns_vector {
-            runs(&source, INTERPRETER, value);
-            for args in &ENGINES[1..] {
-                let (_, err) = support::cli(&source, args, 1);
-                assert!(err.contains("[DROP_IN_VEC]"), "{err}");
-            }
-        } else {
-            runs(&source, ENGINES, value);
-        }
+        runs(&source, engines::ALL, value);
     }
 }
 

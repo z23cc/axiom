@@ -388,6 +388,10 @@ An arithmetic fault, a failed assertion, a declared `fail` or an index out of bo
 
 A native program runs its tasks on at most 1024 threads, and a task that waits keeps its thread. If tasks of the program need a thread and all of them wait, that is the fault `too many tasks wait at the same time`. If only the tasks of a request handler need one, that request waits for ever. The interpreter has no such limit.
 
+### Native TCP waits
+
+The [reactor package](../packages/reactor/README.md) exposes bounded TCP waits, parent and child cancellation scopes, per-peer buffer limits and graceful shutdown. The native example uses one event loop for all clients.
+
 ### Failed HTTP requests
 
 `Net.http_get` and `Net.http_post` return the body of the reply, whatever its status is. A request that fails returns `""` and prints one line on standard error, such as `Net.http_get 127.0.0.1:8080/x: cannot connect: connection refused`. The line has no query, and no user name or password of an address. A request fails if
@@ -513,7 +517,7 @@ fn main() -> u64 {
 
 `let w = v` moves nothing. It gives the same vector a second name.
 
-The interpreter, the JIT and the native builds run vectors of enums, structs and containers. WebAssembly refuses them. Only the interpreter supports vectors of `JsonDoc` and of structs with a custom `drop` and plain scalar or string fields. Read a borrowed `JsonDoc` before its slot is replaced or the vector ends. Later reads raise a runtime error. A literal, `push`, `set` or indexed assignment transfers the element to the vector. Replacement drops the old value immediately. The last owner of the vector drops the remaining elements in index order. Returning a local vector transfers ownership to the caller. Compiled targets and nested resource elements are refused (`DROP_IN_VEC`).
+The interpreter, the JIT and the native builds run vectors of enums, structs and containers. WebAssembly refuses them. The interpreter, JIT and native builds also support vectors of `JsonDoc` and of structs with a custom `drop` and plain scalar or string fields. Read a borrowed `JsonDoc` before its slot is replaced or the vector ends. Later reads raise a runtime error. A literal, `push`, `set` or indexed assignment transfers the element to the vector. Replacement drops the old value immediately. The last owner of the vector drops the remaining elements in index order. Returning a local vector transfers ownership to the caller. Nested resource elements are refused (`DROP_IN_VEC`). An early return through `?` runs the same cleanup as an explicit return. A return expression that reads a borrowed element finishes before vector cleanup.
 
 A map drops a value once: when another value takes its key, when `remove` or `clear` takes it out, or when the map ends, where the values go in the order in which their keys came in. A channel that ends drops what nobody received. A variable that got a value from a map can use it after that, because it has a share of the memory. A `Vec<Vec<u64>>` releases its share of each row on replacement or final release.
 

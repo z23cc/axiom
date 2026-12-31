@@ -305,11 +305,11 @@ fn main() -> u64 uses {{ Log }} {{
     order
 }}"
     );
-    runs(&source, &[&["run"]], order);
+    runs(&source, ALL, order);
 }
 
 #[test]
-fn the_interpreter_keeps_a_pushed_resource_until_vector_exit() {
+fn a_pushed_resource_lives_until_vector_exit() {
     resource_drops(
         "",
         "let mut v = Vec<Res>.new(); v.push(res(1)); Log.insert(9);",
@@ -318,7 +318,7 @@ fn the_interpreter_keeps_a_pushed_resource_until_vector_exit() {
 }
 
 #[test]
-fn the_interpreter_drops_the_old_resource_at_set_and_the_new_one_at_exit() {
+fn set_drops_the_old_resource_before_vector_exit() {
     resource_drops(
         "",
         "let mut v = Vec<Res>.new();
@@ -328,6 +328,84 @@ fn the_interpreter_drops_the_old_resource_at_set_and_the_new_one_at_exit() {
         Log.insert(9);",
         "8192",
     );
+}
+
+#[test]
+fn index_assignment_drops_only_the_replaced_resource() {
+    resource_drops(
+        "",
+        "let mut v = [res(1), res(2)];
+        Log.insert(8);
+        v[1] = res(3);
+        Log.insert(9);",
+        "82913",
+    );
+}
+
+#[test]
+fn json_tail_getter_runs_before_vector_cleanup() {
+    let source = r#"module saved
+fn saved() -> str {
+    let mut v = Vec<JsonDoc>.new();
+    v.push(Json.parse("{\"a\":\"hello\"}"));
+    let d = v.get(0);
+    sanitize(d.get_str("a"))
+}
+fn main() -> u64 { Str.len(saved()) }
+"#;
+    runs(source, ALL, "5");
+}
+
+#[test]
+fn replacing_a_document_invalidates_its_borrow() {
+    let source = r#"module stale_doc
+fn main() -> u64 {
+    let mut docs = Vec<JsonDoc>.new();
+    docs.push(Json.parse("{\"a\":1}"));
+    let borrowed = docs.get(0);
+    docs.set(0, Json.parse("{\"b\":2}"));
+    borrowed.len()
+}
+"#;
+    for args in ALL {
+        let exit = if args[0] == "run" { 1 } else { 102 };
+        let (out, err) = cli(source, args, exit);
+        assert!(
+            out.contains("JsonDoc is no longer live") || err.contains("JsonDoc is no longer live"),
+            "{args:?}\n{out}\n{err}"
+        );
+    }
+}
+
+#[test]
+fn json_getter_outlives_replacement_and_vector_exit() {
+    let source = r#"module json_vec
+fn made() -> Vec<JsonDoc> {
+    let mut docs = Vec<JsonDoc>.with_capacity(1);
+    let first = Json.parse("{\"user\":\"alice\"}");
+    docs.push(first);
+    docs.push(Json.parse("{\"x\":1,\"y\":2}"));
+    docs
+}
+fn read() -> str {
+    let mut docs = made();
+    let d = docs.get(0);
+    let name = sanitize(d.get_str("user"));
+    docs.set(0, Json.parse("{\"a\":1,\"b\":2,\"c\":3}"));
+    if docs[0].len() != 3 || docs[1].len() != 2 { return "bad"; }
+    name
+}
+fn main() -> u64 uses { Mem } {
+    let live = Mem.live_allocs();
+    let freed = Mem.freed_allocs();
+    let name = read();
+    if Mem.live_allocs() != live { return 1; }
+    if !Str.eq(name, "alice") { return 2; }
+    Mem.freed_allocs() - freed
+}
+"#;
+    // The vector and all three documents have been freed.
+    runs(source, ALL, "4");
 }
 
 #[test]

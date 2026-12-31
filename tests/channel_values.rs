@@ -259,17 +259,19 @@ fn a_message_that_owns_memory_needs_take() {
 fn a_channel_refuses_what_it_cannot_carry() {
     let union = "module m\nenum R { A { n: u64 }, B }\nenum U { X, Y }
         fn main() -> u64 uses { Task } { let c = Channel<R | U>.new(); c.send(new R.A { n: 5 }); c.recv(); 1 }";
-    let two = "module m\nenum R { A { a: u64, b: u64 }, B }
-        fn main() -> u64 uses { Task } { let c = Channel<R>.new(); c.send(new R.A { a: 1, b: 2 });
-            match c.recv() { R.A as q => q.a * 10 + q.b, R.B => 0 } }";
     for args in &ENGINES[1..] {
         let (_, err) = cli(union, args, 1);
         assert!(
             err.contains("cannot go through a `Channel<R | U>`"),
             "{err}"
         );
-        let (_, err) = cli(two, args, 1);
-        assert!(err.contains("up to 1 payload field"), "{err}");
     }
-    runs(two, &[ENGINES[0], LLVM], "12");
+}
+
+#[test]
+fn a_channel_carries_all_variant_fields() {
+    let two = "module m\nenum R { A { a: u64, b: u64 }, B }
+        fn main() -> u64 uses { Task } { let c = Channel<R>.new(); c.send(new R.A { a: 1, b: 2 });
+            match c.recv() { R.A as q => q.a * 10 + q.b, R.B => 0 } }";
+    runs(two, engines::ALL, "12");
 }

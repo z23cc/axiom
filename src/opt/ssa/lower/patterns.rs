@@ -16,6 +16,50 @@ impl FullLowerCtx<'_, '_> {
         span: Span,
     ) -> Result<(), String> {
         let ty = self.val_ty(val);
+        if let Some(def) = self.tagged_union(&ty) {
+            if let Pattern::Variant { typestate, .. } = pattern {
+                if typestate != &def.name {
+                    let variant_idx = def.variants.iter().position(|v|
+                        matches!(&v.fields[0].ty, TypeExpr::Named(name) if name == typestate)
+                    ).ok_or_else(|| format!("ssa lower: line {}: {typestate} is not a union member", span.line))?;
+                    let tag = self.emit_ty(
+                        TypeExpr::U64,
+                        SsaOp::VariantTag {
+                            base: val,
+                            typestate: def.name.clone(),
+                        },
+                        span,
+                    );
+                    self.require(BinOp::Eq, tag, variant_idx as i128, fail_bb, span);
+                    let member = self.union_member(def, val, variant_idx, span);
+                    return self.lower_pattern(pattern, member, fail_bb, env, span);
+                }
+            }
+            if matches!(pattern, Pattern::Int(_) | Pattern::Range { .. }) {
+                // Integer unions can contain both signed and unsigned words. Each
+                // comparison must use the type of the active member.
+                let tag = self.emit_ty(
+                    TypeExpr::U64,
+                    SsaOp::VariantTag {
+                        base: val,
+                        typestate: def.name.clone(),
+                    },
+                    span,
+                );
+                let matched = self.new_block("union_matched");
+                for i in 0..def.variants.len() {
+                    let next = self.new_block("union_next");
+                    self.require(BinOp::Eq, tag, i as i128, next, span);
+                    let member = self.union_member(def, val, i, span);
+                    self.lower_pattern(pattern, member, fail_bb, env, span)?;
+                    self.set_term(self.cur_bb, Terminator::Jump(matched));
+                    self.cur_bb = next;
+                }
+                self.set_term(self.cur_bb, Terminator::Jump(fail_bb));
+                self.cur_bb = matched;
+                return Ok(());
+            }
+        }
         if let (TypeExpr::Union(_), false) = (&ty, matches_all(pattern)) {
             return Err(format!(
                 "ssa lower: line {}: a compiled program does not know which type a value of `{}` has, so `match` cannot ask for it; use an enum with a variant for each",
@@ -101,6 +145,27 @@ impl FullLowerCtx<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    fn union_member(
+        &mut self,
+        def: &TypestateDef,
+        base: ValueId,
+        variant_idx: usize,
+        span: Span,
+    ) -> ValueId {
+        let field_ty = def.variants[variant_idx].fields[0].ty.clone();
+        self.emit_ty(
+            field_ty.clone(),
+            SsaOp::VariantField {
+                base,
+                typestate: def.name.clone(),
+                variant_idx,
+                field_idx: 0,
+                field_ty,
+            },
+            span,
+        )
     }
 
     /// Every alternative gives its own values to the same names.

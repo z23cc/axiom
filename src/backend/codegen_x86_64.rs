@@ -150,7 +150,7 @@ struct X86Emitter {
 impl X86Emitter {
     fn new(m: &Module) -> Result<Self, String> {
         let tables = Tables::new(m)?;
-        let layout = NativeTypeLayout::from_module(m, "x86_64-fast")?;
+        let layout = NativeTypeLayout::from_module(m)?;
 
         Ok(Self {
             code: Vec::with_capacity(2048),

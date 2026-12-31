@@ -378,12 +378,32 @@ fn main_does_not_go_on_after_an_http_handler_ends_the_program() {
 }
 
 #[test]
-fn a_module_that_the_jit_does_not_support_is_not_a_fault() {
+fn incremental_jit_compares_multi_field_variants() {
     let module = parse_module(
         "module wide
          enum Reply { Empty, Found { n: u64, score: u64 } }
          fn found(n: u64) -> Reply { new Reply.Found { n: n, score: 1 } }
          fn main() -> u64 { if found(1) == found(2) { 1 } else { 0 } }",
+    )
+    .unwrap();
+    let run = axiom::backend::inc_jit::IncrementalJitEngine::new()
+        .run_incremental(&module)
+        .unwrap();
+    assert_eq!(run.value, JitValue::U64(0));
+}
+
+#[test]
+fn a_module_that_the_jit_does_not_support_is_not_a_fault() {
+    let module = parse_module(
+        "module unsupported
+         enum R { A { n: u64 }, B }
+         enum U { X, Y }
+         fn main() -> u64 uses { Task } {
+             let c = Channel<R | U>.new();
+             c.send(new R.A { n: 5 });
+             c.recv();
+             1
+         }",
     )
     .unwrap();
     let error = axiom::backend::inc_jit::IncrementalJitEngine::new()

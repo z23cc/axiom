@@ -1,0 +1,7 @@
+[package]
+name = "reactor"
+version = "0.1.0"
+entry = "src/reactor.ax"
+
+[capabilities]
+allow = ["Ffi", "Net"]
