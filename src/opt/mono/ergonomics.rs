@@ -877,24 +877,23 @@ fn method_call<const N: usize>(receiver: &str, method: &str, args: [Expr; N], sp
 /// Makes the variable `copy` with the elements of `vector`, which has the type `ty`.
 fn copy_vector(vector: &str, copy: &str, ty: Option<&TypeExpr>, span: Span, out: &mut Vec<Stmt>) {
     let len = method_call(vector, "len", [], span);
-    let packed = match ty {
-        Some(TypeExpr::Named(name)) if name == "Vec<u8>" => Some("new_u8"),
-        Some(TypeExpr::Named(name)) if name == "Vec<f32>" => Some("new_f32"),
-        _ => None,
-    };
-    let value = match packed {
-        Some(ctor) => method_call("Vec", ctor, [], span),
-        None => method_call(vector, "slice", [Expr::IntLit(0, span), len.clone()], span),
+    // Packed vectors lack slice. Row snapshots must acquire a share of each
+    // inner vector through push before the body can replace the original row.
+    let per_element = ty.is_some_and(crate::verify::expr_ty::owns_vector_rows)
+        || matches!(ty, Some(TypeExpr::Named(n)) if matches!(n.as_str(), "Vec<u8>" | "Vec<f32>"));
+    let value = if per_element {
+        veclit_new([ty], span).0
+    } else {
+        method_call(vector, "slice", [Expr::IntLit(0, span), len.clone()], span)
     };
     out.push(Stmt::Let {
-        mutable: packed.is_some(),
+        mutable: per_element,
         name: copy.to_string(),
         ty: ty.cloned(),
         value,
         span,
     });
-    // No packed vector has a `slice`.
-    if packed.is_some() {
+    if per_element {
         let var = format!("{copy}_i");
         let elem = method_call(vector, "get", [Expr::Var(var.clone(), span)], span);
         out.push(Stmt::ForRange {
