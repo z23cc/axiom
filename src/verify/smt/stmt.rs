@@ -368,6 +368,21 @@ impl<'a> SmtBuilder<'a> {
                         return Some(());
                     }
                 }
+                if sv.ty() == TypeExpr::U64 && ev.ty() == TypeExpr::U64 {
+                    if let Some(counted) = counted_sum_loop(var, body) {
+                        // Snapshot both endpoints before introducing the loop variable.
+                        let depth = cur.shadowed.len();
+                        cur.bind(RANGE_END, ev, None);
+                        cur.bind(var, sv, None);
+                        let mut exits = Vec::new();
+                        self.exec_stmts(&[counted], None, cur, initial, &mut exits)?;
+                        for mut exit in exits {
+                            exit.leave_scope(depth);
+                            self.exec_stmts(rest, tail, exit, initial, out_paths)?;
+                        }
+                        return Some(());
+                    }
+                }
                 self.unsupported_reason = Some(
                     "loop/parallel block verification deferred to Tier 0 race-freedom + Tier 2 Simulation"
                         .into(),
@@ -1159,8 +1174,79 @@ fn extract_add_update<'s>(stmt: &'s Stmt, acc: &str) -> Option<&'s Expr> {
     }
 }
 
+// This name cannot occur in source.
+const RANGE_END: &str = "$range_end";
+
+fn counted_sum_loop(iv: &str, body: &Block) -> Option<Stmt> {
+    let [stmt @ Stmt::Assign {
+        target: LValue::Var(acc, _),
+        ..
+    }] = body.stmts.as_slice()
+    else {
+        return None;
+    };
+    if acc == iv || body.tail.is_some() {
+        return None;
+    }
+    // Only lower a straight-line sum: nothing can skip the synthesized step.
+    let delta = extract_add_update(stmt, acc)?;
+    if !matches!(delta, Expr::IntLit(..) | Expr::Var(..)) && residue_modulus(iv, delta).is_none() {
+        return None;
+    }
+    let mut body = body.clone();
+    body.stmts.push(Stmt::Assign {
+        target: LValue::Var(iv.into(), body.span),
+        op: AssignOp::AddAssign,
+        value: syn_int(1),
+        span: body.span,
+    });
+    Some(Stmt::While {
+        cond: syn_bin(BinOp::Lt, syn_var(iv), syn_var(RANGE_END)),
+        invariants: Vec::new(),
+        decreases: None,
+        span: body.span,
+        body,
+    })
+}
+
+fn residue_modulus(iv: &str, delta: &Expr) -> Option<i128> {
+    let Expr::Binary {
+        op: BinOp::Mod,
+        lhs,
+        rhs,
+        ..
+    } = delta
+    else {
+        return None;
+    };
+    let Expr::IntLit(d, _) = rhs.as_ref() else {
+        return None;
+    };
+    if *d <= 0 || !matches!(lhs.as_ref(), Expr::Var(v, _) if v == iv) {
+        return None;
+    }
+    Some(*d)
+}
+
+// For i = q*d + r, the sum of k % d over 0..i is
+// q*d*(d-1)/2 + r*(r-1)/2. Eliminate q and keep the identity in ghost integers.
+fn residue_sum(iv: &str, acc: &str, initial: i128, delta: &Expr) -> Option<Expr> {
+    let d = residue_modulus(iv, delta)?;
+    let sum = syn_bin(BinOp::Sub, syn_var(acc), syn_int(initial));
+    let correction = syn_bin(
+        BinOp::Mul,
+        delta.clone(),
+        syn_bin(BinOp::Sub, syn_int(d), delta.clone()),
+    );
+    Some(syn_bin(
+        BinOp::Eq,
+        syn_bin(BinOp::Add, syn_bin(BinOp::Mul, syn_int(2), sum), correction),
+        syn_bin(BinOp::Mul, syn_var(iv), syn_int(d - 1)),
+    ))
+}
+
 /// Synthesize candidate inductive `(invariants, decreases)` for simple counting-up/down `while`
-/// loops with linear/triangular scalar accumulators and `Vec.push` length tracking.
+/// loops with linear, triangular or periodic scalar sums and `Vec.push` length tracking.
 /// Soundness is guaranteed because the caller verifies every base/step/decreases obligation in Z3.
 fn synthesize_while_invariants(
     cond: &Expr,
@@ -1268,6 +1354,10 @@ fn synthesize_while_invariants(
                                         syn_bin(BinOp::Add, syn_var(iv), syn_int(1)),
                                     ),
                                 ));
+                            }
+                        } else if upd_pos < iv_step_pos {
+                            if let Some(inv) = residue_sum(iv, var, a0, delta_expr) {
+                                invs.push(inv);
                             }
                         }
                     }
