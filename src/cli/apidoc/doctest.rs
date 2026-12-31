@@ -1,8 +1,8 @@
 //! Each fence is checked in its own linked module, never in another example's context.
-use crate::ast::{FnDef, Item, Module, TestDef};
+use crate::ast::{FnDef, Item, Module, TestDef, TypeExpr};
 use crate::doc::{examples::executable_line, Example, ExampleMode, ExampleMode::*, Symbol};
 use crate::frontend::namespaces::{item_name, merge_files};
-use crate::runtime::{Interpreter, RuntimeFault};
+use crate::runtime::{Interpreter, Outcome, RuntimeFault, Value};
 use crate::smt::VerifyStatus;
 use crate::workspace::LoadedWorkspace;
 use crate::{acp, parser};
@@ -89,7 +89,12 @@ fn family(mode: ExampleMode, code: &str) -> bool {
         CompileFail => true,
         TypeFail => matches!(
             code,
-            "TYPE_MISMATCH"
+            "CANNOT_INFER_TYPE"
+                | "ELEMENT_CONDITION_MISMATCH"
+                | "FFI_ARG_TYPE"
+                | "UNSUPPORTED_MAP_KEY"
+                | "TRAIT_BOUND_NOT_SATISFIED"
+                | "TYPE_MISMATCH"
                 | "RETURN_TYPE_MISMATCH"
                 | "KEY_TYPE_MISMATCH"
                 | "TRY_RETURN_MISMATCH"
@@ -98,13 +103,28 @@ fn family(mode: ExampleMode, code: &str) -> bool {
         ),
         EffectFail => matches!(
             code,
-            "UNDECLARED_EFFECT" | "PURE_EFFECT_VIOLATION" | "CALLBACK_EFFECT" | "CONTRACT_EFFECT"
+            "UNDECLARED_EFFECT"
+                | "PURE_EFFECT_VIOLATION"
+                | "CALLBACK_EFFECT"
+                | "CONTRACT_EFFECT"
+                | "COMPTIME_IMPURE"
+                | "GPU_FN_IMPURE"
+                | "MEMO_IMPURE_FN"
         ),
         OwnershipFail => {
-            code == "IMMUTABLE_MUTATION"
-                || ["MVS_", "AFFINE_", "LINEAR_", "DROP_"]
-                    .iter()
-                    .any(|prefix| code.starts_with(prefix))
+            matches!(
+                code,
+                "IMMUTABLE_MUTATION" | "ARENA_ESCAPE_VIOLATION" | "EXPLICIT_DROP"
+            ) || [
+                "MVS_",
+                "AFFINE_",
+                "LINEAR_",
+                "DROP_",
+                "CONCURRENT_",
+                "DATA_RACE_",
+            ]
+            .iter()
+            .any(|prefix| code.starts_with(prefix))
         }
         _ => false,
     }
@@ -135,6 +155,7 @@ fn check(
         )
     };
     // A function carries its own contract and effects. Test blocks permit all effects.
+    let mut declaration_error = None;
     let function = if proof || negative || mode == NoRun {
         match parser::parse_module(&format!("{pad}\n{body}")) {
             Ok(mut m) if m.imports.is_empty() && matches!(m.items.as_slice(), [Item::Fn(_)]) => {
@@ -146,7 +167,10 @@ fn check(
             }
             Ok(_) => return Err("expected statements or one function declaration".into()),
             Err(e) if proof => return Err(parse_error(e)),
-            Err(_) => None,
+            Err(e) => {
+                declaration_error = Some(e);
+                None
+            }
         }
     } else {
         None
@@ -156,12 +180,25 @@ fn check(
     } else {
         let block = match parser::parse_block_str(&format!("{pad}{{\n{body}}}")) {
             Ok(block) => block,
-            Err(e) if mode == CompileFail && matches_expected(ex, &e.message) => return Ok(()),
-            Err(e) => return Err(parse_error(e)),
+            Err(block_error) => {
+                // Use the grammar that consumed the most input. A malformed function
+                // must not match a synthetic error at the opening fn token.
+                let e = declaration_error
+                    .filter(|e| {
+                        (e.span.line, e.span.col) > (block_error.span.line, block_error.span.col)
+                    })
+                    .unwrap_or(block_error);
+                if mode == CompileFail
+                    && (matches_expected(ex, "PARSE_ERROR") || matches_expected(ex, &e.message))
+                {
+                    return Ok(());
+                }
+                return Err(parse_error(e));
+            }
         };
         if mode == EffectFail {
             let span = block.span;
-            Item::Fn(FnDef::of_body("doctest_effect".into(), origin, block, span))
+            Item::Fn(FnDef::of_body("doctest$effect".into(), origin, block, span))
         } else {
             Item::Test(TestDef {
                 name: format!("{}:{}: doctest", file.display(), ex.line),
@@ -190,10 +227,23 @@ fn check(
             .filter(|d| d.severity == "ERROR")
             .collect();
         let range = ex.line..ex.line + ex.code.lines().count();
+        let symbol = match &linked.items[index] {
+            Item::Fn(f) => f.name.clone(),
+            Item::Test(t) => format!("test::{}", t.name),
+            _ => unreachable!(),
+        };
+        let belongs = |d: &crate::check::Diagnostic| {
+            d.symbol == symbol
+                || linked.visibility_violations.iter().any(|v| {
+                    v.caller_module == origin
+                        && v.symbol == d.symbol
+                        && (v.span.line, v.span.col) == (d.line, d.col)
+                })
+        };
         if negative
             && errors
                 .iter()
-                .all(|d| range.contains(&d.line) && family(mode, &d.code))
+                .all(|d| range.contains(&d.line) && belongs(d) && family(mode, &d.code))
             && errors
                 .iter()
                 .any(|d| matches_expected(ex, &d.code) || matches_expected(ex, &d.message))
@@ -240,7 +290,6 @@ fn check(
             ProofFail | Counterexample => {
                 let witness = row.counterexample.as_ref();
                 row.status == VerifyStatus::ProofFailed
-                    && (mode != Counterexample || witness.is_some_and(|c| !c.values.is_empty()))
                     && (matches_expected(ex, row.status.as_str())
                         || witness.is_some_and(|c| {
                             matches_expected(ex, &c.fault)
@@ -256,6 +305,16 @@ fn check(
                 row.status.as_str(),
                 diagnostic()
             ));
+        }
+        if mode == Counterexample
+            && !row
+                .counterexample
+                .as_ref()
+                .is_some_and(|c| replay(&linked, f, c))
+        {
+            return Err(
+                "the proof model did not reproduce the reported fault with concrete inputs".into(),
+            );
         }
         return Ok(());
     }
@@ -310,6 +369,9 @@ fn link(ws: &LoadedWorkspace, origin: &str, item: Item) -> Result<(Module, usize
         if local.2.items.iter().any(|i| item_name(i) == Some(name)) {
             return Err(format!("example redeclares {name}"));
         }
+        // Only the local example sees this declaration. Importers must keep
+        // resolving the same names they resolved before this check.
+        local.2.private_symbols.insert(name.to_owned());
     }
     local.2.items.push(item);
     let mut files: BTreeMap<_, _> = ws.files.iter().map(|(name, f)| (name.clone(), f)).collect();
@@ -325,4 +387,57 @@ fn link(ws: &LoadedWorkspace, origin: &str, item: Item) -> Result<(Module, usize
         - 1;
     let (linked, _) = merge_files(&ws.entry_module, &files, &ws.aliases, None);
     Ok((linked, index))
+}
+
+// Inductive proofs can expose unreachable model states. Accept only inputs
+// decoded without defaults that reproduce the same failure in the interpreter.
+fn replay(module: &Module, f: &FnDef, model: &crate::smt::Counterexample) -> bool {
+    if f.params.is_empty() {
+        return false;
+    }
+    let args: Option<Vec<_>> = f
+        .params
+        .iter()
+        .map(|p| {
+            let raw = model.values.get(&p.name)?;
+            Some(match &p.ty {
+                TypeExpr::U64 => Value::U64(raw.parse().ok()?),
+                TypeExpr::I64 => Value::I64(raw.parse().ok()?),
+                TypeExpr::Bool => Value::Bool(raw.parse().ok()?),
+                TypeExpr::F64 => Value::F64(f64::from_bits(
+                    u64::from_str_radix(raw.strip_prefix("#x")?, 16).ok()?,
+                )),
+                TypeExpr::Str => Value::Str(
+                    raw.strip_prefix('"')?
+                        .strip_suffix('"')?
+                        .replace(r#""""#, r#"""#)
+                        .into(),
+                ),
+                _ => return None,
+            })
+        })
+        .collect();
+    let Some(mut args) = args else { return false };
+    let mut vm = Interpreter::new(module, 0xA10_7E57);
+    let Outcome::Fault(fault) = vm.run_entry(&f.name, &mut args) else {
+        return false;
+    };
+    let clause = model.violated_clause.split_once(": ").map(|(_, text)| text);
+    match fault {
+        RuntimeFault::EnsuresViolated(expr) => {
+            model.fault == "postcondition_violated" && clause == Some(expr.as_str())
+        }
+        RuntimeFault::RequiresViolated(expr) => {
+            model.fault.starts_with("callee_precondition_violated(")
+                && clause == Some(expr.as_str())
+        }
+        RuntimeFault::InvariantViolated(expr) => {
+            model.fault.starts_with("loop_invariant_") && clause == Some(expr.as_str())
+        }
+        RuntimeFault::Overflow(detail)
+        | RuntimeFault::Underflow(detail)
+        | RuntimeFault::DivByZero(detail) => detail == model.fault,
+        RuntimeFault::DecreasesViolated(_) => model.fault.contains("termination_"),
+        _ => false,
+    }
 }

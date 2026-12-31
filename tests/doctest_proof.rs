@@ -40,6 +40,20 @@ fn proof_modes_require_the_matching_verdict() {
 }
 
 #[test]
+fn proof_pass_requires_a_contract() {
+    doctest("proof_pass", "fn demo(x: u64) -> u64 { x }", 1);
+}
+
+#[test]
+fn counterexample_rejects_a_model_that_replays_successfully() {
+    // The invariant is too weak to prove equality, but replay at n = 1 returns 1.
+    let example = "fn demo(n: u64) -> u64 requires { n == 1 } ensures |r| { r == n } \
+                   { let mut i = 0; while i < n invariant { i <= 5 } { i += 1; } i }";
+    doctest("proof_fail,expected=postcondition_violated", example, 0);
+    doctest("counterexample,expected=postcondition_violated", example, 1);
+}
+
+#[test]
 fn proof_failures_match_expected_evidence_case_sensitively() {
     for mode in ["proof_fail", "counterexample"] {
         for (expected, exit) in [

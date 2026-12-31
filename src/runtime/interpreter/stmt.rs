@@ -91,6 +91,7 @@ impl<'a> Interpreter<'a> {
         blk: &Block,
         env: &mut BTreeMap<String, Value>,
     ) -> Result<ControlFlow, RuntimeFault> {
+        let caller_site = self.world.test_site;
         let mut hidden = Hidden::default();
         let flow = match self.exec_stmts(blk, env, &mut hidden) {
             Err(RuntimeFault::ReturnFromExpr(v)) => ControlFlow::Return(*v),
@@ -98,6 +99,7 @@ impl<'a> Interpreter<'a> {
             Err(RuntimeFault::ContinueFromExpr) => ControlFlow::Continue,
             flow => flow?,
         };
+        self.world.test_site = caller_site;
         end_scope(env, hidden);
         Ok(flow)
     }

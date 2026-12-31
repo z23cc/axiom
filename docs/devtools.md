@@ -124,7 +124,10 @@ statements are checked in a function with no declared effects.
 ````
 
 For `always_zero`, any nonzero input witnesses the violation. A failed proof
-alone is insufficient for `counterexample`. A passing `run` example checks
+alone is insufficient for `counterexample`. The interpreter must reproduce
+the reported fault. Use at least one input and scalar parameters (`u64`,
+`i64`, `bool`, `f64` or `str`). Missing or unsupported model values fail the
+example. A passing `run` example checks
 only the calls it makes.
 
 ## Maintain a reference as the API changes

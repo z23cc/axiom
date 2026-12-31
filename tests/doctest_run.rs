@@ -86,6 +86,21 @@ fn should_panic_matches_case_sensitive_substrings_of_runtime_errors() {
 }
 
 #[test]
+fn rechecking_while_condition_reports_the_condition_line_on_division_by_zero() {
+    let docs = r#"/// ```axiom,run
+/// let mut n = 1;
+/// while 2 / n > 0 {
+///     n = 0;
+/// }
+/// ```"#;
+    let (_, _, err) = doctest(docs, 1);
+    assert!(
+        err.contains("main.ax:4:") && err.contains("div_by_zero"),
+        "{err}"
+    );
+}
+
+#[test]
 fn should_panic_rejects_a_passing_example() {
     let docs = "/// ```axiom,should_panic\n/// assert(true);\n/// ```";
     let (_, _, err) = doctest(docs, 1);

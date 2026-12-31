@@ -52,6 +52,40 @@ fn negative_examples_match_syntax_and_tier_zero_diagnostics() {
 }
 
 #[test]
+fn compile_fail_reports_the_parse_error_inside_the_function() {
+    let body = "fn f() -> u64 {
+///  let y = ;
+///   5
+/// }";
+    doc("compile_fail,expected=unexpected token Semi", body, "", 0);
+    doc("compile_fail,expected=PARSE_ERROR", body, "", 0);
+    let err = doc("compile_fail,expected=unexpected token Fn", body, "", 1);
+    assert!(err.contains("main.ax:5:"), "{err}");
+}
+
+#[test]
+fn negative_modes_recognize_inference_comptime_and_send_errors() {
+    doc(
+        "type_fail,expected=CANNOT_INFER_TYPE",
+        "let x = None;",
+        "",
+        0,
+    );
+    doc(
+        "effect_fail,expected=COMPTIME_IMPURE",
+        "fn bad() -> u64 uses { Clock } { comptime(Clock.now_ns()) }",
+        "",
+        0,
+    );
+    doc(
+        "ownership_fail,expected=CONCURRENT_SEND_REQUIRES_TAKE",
+        "let c = Channel<Vec<u64>>.new(); let v = [1, 2]; c.send(v);",
+        "",
+        0,
+    );
+}
+
+#[test]
 fn wrong_category_or_expected_text_points_to_the_example_body() {
     for (mode, body) in [
         ("type_fail", BAD_EFFECT),
