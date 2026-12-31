@@ -16,7 +16,7 @@ pub(crate) mod shorthand;
 pub mod soa_vec;
 pub mod ssa;
 pub(crate) mod struct_eq;
-mod unions;
+pub(crate) mod unions;
 pub(crate) mod unique_names;
 pub(crate) mod walk;
 

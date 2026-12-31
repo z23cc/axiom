@@ -297,6 +297,8 @@ impl<'a> Interpreter<'a> {
         let nth = self.tasks.parents.len() + 1;
         let mut task = Interpreter {
             module: self.module.share(),
+            coverage: self.coverage.clone(),
+            coverage_module: self.coverage_module,
             tables_def: self.tables_def.clone(),
             fns: self.fns.clone(),
             types: self.types.clone(),

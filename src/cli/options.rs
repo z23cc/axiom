@@ -54,6 +54,8 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
                 ("--cert", Switch),
                 ("--sign-key", Text),
                 ("-o", Text),
+                ("--emit", OneOf(&["shared", "static", "component"])),
+                ("--export", RepeatedText),
                 ("--emit-ssa", Switch),
                 ("--emit-llvm", Switch),
                 ("--link-object", RepeatedText),
@@ -64,7 +66,20 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
                 ("--no-cache", Switch),
             ],
         ),
-        "test" => (1..=1, &[("--jit", Switch), ("--incremental", Switch)]),
+        "doc" => (1..=1, &[("-o", Text), ("--test", Switch)]),
+        "test" => (
+            1..=1,
+            &[
+                ("--jit", Switch),
+                ("--incremental", Switch),
+                ("--filter", Text),
+                ("--tag", RepeatedText),
+                ("--jobs", Count),
+                ("--json", Text),
+                ("--junit", Text),
+                ("--lcov", Text),
+            ],
+        ),
         "fmt" => (1..=1, &[]),
         "pkg" => (
             1..=2,
@@ -216,7 +231,17 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
             ],
         ),
         "mcp" => (0..=0, &[("--allow-tests", Switch)]),
-        "bench" => (0..=0, &[]),
+        "bench" => (
+            0..=1,
+            &[
+                ("--micro", Switch),
+                ("--filter", Text),
+                ("--warmup", Number),
+                ("--samples", Count),
+                ("--iterations", Count),
+                ("--json", Switch),
+            ],
+        ),
         "compare" => (
             0..=0,
             &[("--arena", Switch), ("--quick", Switch), ("--json", Switch)],
@@ -292,6 +317,10 @@ pub(super) fn arrange(command: &str, words: &[String]) -> Result<Option<Vec<Stri
     let mut arguments = Vec::new();
     let mut options: Vec<String> = Vec::new();
     let mut seen = Vec::new();
+    let (words, clang_args) = match command {
+        "bindgen" => words.split_at(words.iter().position(|w| w == "--").unwrap_or(words.len())),
+        _ => (words, &[][..]),
+    };
     let mut words = words.iter();
     while let Some(word) = words.next() {
         if !word.starts_with('-') {
@@ -343,6 +372,35 @@ pub(super) fn arrange(command: &str, words: &[String]) -> Result<Option<Vec<Stri
             arguments.len()
         ));
     }
+    if command == "bench"
+        && (!arguments.is_empty() || !options.is_empty())
+        && (arguments.is_empty() || !seen.contains(&"--micro"))
+    {
+        return Err("project benchmarks need a path and --micro".into());
+    }
+    if command == "test" && seen.contains(&"--jit") && seen.contains(&"--lcov") {
+        return Err("--lcov requires the interpreter, omit --jit".into());
+    }
+    if command == "build" {
+        if seen.contains(&"--emit") {
+            for required in ["--export", "-o"] {
+                if !seen.contains(&required) {
+                    return Err(format!("--emit requires {required}"));
+                }
+            }
+            for option in seen {
+                if !matches!(
+                    option,
+                    "--emit" | "--export" | "-o" | "--no-cache" | "--link-object" | "--link-lib"
+                ) {
+                    return Err(format!("--emit cannot be combined with {option}"));
+                }
+            }
+        } else if seen.contains(&"--export") {
+            return Err("--export requires --emit shared, static or component".into());
+        }
+    }
     arguments.append(&mut options);
+    arguments.extend_from_slice(clang_args);
     Ok(Some(arguments))
 }

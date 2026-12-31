@@ -146,6 +146,10 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
             }
         }
         "bindgen" => {
+            let mut parts = args.splitn(2, |arg| arg == "--");
+            let args = parts.next().unwrap_or_default();
+            let clang_flags = parts.next().unwrap_or_default();
+            let json_flag = args.iter().any(|arg| arg == "--json");
             let hdr = fs::read_to_string(path).unwrap_or_else(|e| {
                 eprintln!("error reading '{}': {}", path.display(), e);
                 process::exit(1);
@@ -157,14 +161,15 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                     .replace(|c: char| !c.is_ascii_alphanumeric(), "_")
             });
             let pkg = flag_val(args, "--pkg-config");
-            let rep = crate::ai::bindgen::bindgen_c_header_with_opts(
+            let rep = crate::ai::bindgen::bindgen_with_clang_flags(
                 &hdr,
                 &mod_name,
                 pkg.as_deref(),
                 path.parent(),
+                clang_flags,
             )
             .unwrap_or_else(|e| {
-                eprintln!("bindgen error: {e}");
+                eprintln!("bindgen error: {}: {e}", path.display());
                 process::exit(1);
             });
             if let Some(out_path) = flag_val(args, "-o").filter(|_| rep.tier0_verified) {

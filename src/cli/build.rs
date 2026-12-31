@@ -389,7 +389,13 @@ fn dispatch_one(
                 }
                 inputs.push(format!("-l{lib}").into());
             }
-            let adapters = if target == "native" && !args.iter().any(|a| a == "--emit-ssa") {
+            let adapters = if target == "native"
+                && !matches!(
+                    flag_val(args, "--emit").as_deref(),
+                    Some("component" | "static")
+                )
+                && !args.iter().any(|a| a == "--emit-ssa")
+            {
                 let graph = resolution
                     .expect("build resolved the workspace")
                     .for_member(path);
@@ -400,6 +406,26 @@ fn dispatch_one(
             } else {
                 super::native::Plan::default()
             };
+            if let Some(kind) = flag_val(args, "--emit") {
+                let output = PathBuf::from(flag_val(args, "-o").expect("validated --emit output"));
+                let exports: Vec<_> = args
+                    .windows(2)
+                    .filter(|pair| pair[0] == "--export")
+                    .map(|pair| pair[1].clone())
+                    .collect();
+                let _objects = adapters.compile(&mut inputs).unwrap_or_else(|e| {
+                    eprintln!("axiom build: {e}");
+                    process::exit(2);
+                });
+                build_library(&ws.merged, &kind, &exports, &output, &inputs).unwrap_or_else(
+                    |error| {
+                        eprintln!("axiom build: {error}");
+                        process::exit(2);
+                    },
+                );
+                println!("Built {kind} `{}`", output.display());
+                return true;
+            }
             if (!inputs.is_empty() || !adapters.is_empty())
                 && (target != "native" || cert_flag || args.iter().any(|a| a == "--emit-ssa"))
             {
@@ -643,7 +669,8 @@ fn dispatch_one(
             match result {
                 Ok(res) => {
                     println!(
-                        "✓ Built native ARM64 binary `{}` in {} ms{}",
+                        "✓ Built native {} binary `{}` in {} ms{}",
+                        std::env::consts::ARCH,
                         res.bin_path.display(),
                         res.compile_ms,
                         if embed_debug { " (DWARF -g)" } else { "" }
@@ -940,4 +967,57 @@ fn dispatch_one(
         _ => return false,
     }
     true
+}
+
+fn build_library(
+    module: &Module,
+    kind: &str,
+    exports: &[String],
+    output: &Path,
+    inputs: &[std::ffi::OsString],
+) -> Result<(), String> {
+    use crate::backend::{embed_component, embed_native};
+
+    if kind != "shared" && !inputs.is_empty() {
+        return Err(format!("--emit {kind} does not accept extra linker inputs"));
+    }
+    let sidecar = if kind == "component" { "wit" } else { "h" };
+    if output
+        .extension()
+        .is_some_and(|ext| ext == sidecar || ext == "ax")
+    {
+        return Err(format!(
+            "choose an output distinct from the .ax source and .{sidecar} interface"
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for name in exports {
+        if !seen.insert(name) {
+            return Err(format!("duplicate --export '{name}'"));
+        }
+        let function = module
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Fn(f) if f.name == *name => Some(f),
+                _ => None,
+            })
+            .ok_or_else(|| format!("unknown export '{name}': expected a defined function"))?;
+        if name == "main" || function.is_priv || !function.type_params.is_empty() {
+            return Err(format!("cannot export '{name}': expected a non-private, non-generic function other than main"));
+        }
+        // Foreign callers cannot discharge the assumptions used to verify this body.
+        if !function.requires.is_empty() {
+            return Err(format!(
+                "cannot export '{name}' with requires clauses: validate inputs inside a wrapper"
+            ));
+        }
+    }
+    match kind {
+        "component" => embed_component::build(module, exports, output),
+        "shared" | "static" => {
+            embed_native::build(module, exports, output, kind == "static", inputs)
+        }
+        _ => unreachable!("validated --emit kind"),
+    }
 }

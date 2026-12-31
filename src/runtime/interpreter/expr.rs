@@ -7,6 +7,9 @@ impl<'a> Interpreter<'a> {
         env: &mut BTreeMap<String, Value>,
     ) -> Result<Value, RuntimeFault> {
         self.tick()?;
+        if let (Some(c), Some(module)) = (&self.coverage, self.coverage_module) {
+            c.hit(module, Node::Expr(expr));
+        }
         match expr {
             Expr::IntLit(v, _) => {
                 if *v >= 0 && *v <= u64::MAX as i128 {
@@ -253,7 +256,17 @@ impl<'a> Interpreter<'a> {
         arms: &[MatchArm],
         env: &mut BTreeMap<String, Value>,
     ) -> Result<Value, RuntimeFault> {
-        let sv = self.eval_expr(scrutinee, env)?;
+        let mut sv = self.eval_expr(scrutinee, env)?;
+        // Source patterns see the member itself. Only generated drop and retain
+        // matches inspect the synthetic enum that the drop pass works with.
+        if let Some(Pattern::Variant { typestate, .. }) = arms.first().map(|arm| &arm.pattern) {
+            if crate::opt::unions::is_union_name(typestate) {
+                let Some(tagged) = self.tag_for_cleanup(typestate, arms, sv) else {
+                    return Ok(Value::Unit);
+                };
+                sv = tagged;
+            }
+        }
         fn match_pattern(
             pat: &Pattern,
             val: &Value,

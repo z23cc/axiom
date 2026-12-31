@@ -62,6 +62,29 @@ def redis():
                 server.kill()
 
 
+def probe_disconnects():
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain("server.pem", "server.key")
+    context.num_tickets = 0
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+        command = ["./test", str(listener.getsockname()[1]), "disconnect"]
+        with subprocess.Popen(command) as test:
+            try:
+                for _ in range(3):
+                    listener.accept()[0].close()
+                    client, _ = listener.accept()
+                    client.settimeout(5)
+                    context.wrap_socket(client, server_side=True).close()
+                if test.wait(timeout=5):
+                    raise RuntimeError(f"Disconnect test exited with {test.returncode}")
+            finally:
+                if test.poll() is None:
+                    test.kill()
+
+
 def probe_handshakes():
     names = []
 
@@ -118,5 +141,6 @@ if __name__ == "__main__":
         result = subprocess.check_output(["./consumer", tls], text=True, timeout=8)
         if result.strip() != "[Axiom Native] true":
             raise RuntimeError(f"Axiom TLS consumer failed: {result!r}")
+    probe_disconnects()
     probe_handshakes()
     print("Redis TLS integration checks passed")

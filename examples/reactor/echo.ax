@@ -4,14 +4,19 @@ import reactor;
 fn main() -> u64 uses { Ffi, Net, Console, Io } {
     let server = TcpServer.listen(0);
     let root = Cancellation.root();
-    let budget = if Io.argc() > 1 { Str.to_u64(Io.arg(1)) } else { U64.MAX };
-    let scope = root.after(budget);
+    let lifetime = if Io.argc() > 1 { Str.to_u64(Io.arg(1)) } else { U64.MAX };
+    let scope = root.with_timeout(lifetime);
     if server.port() == 0 || !server.limits(1024, 65536, 65536) { return 1; }
     Console.print("listening on 127.0.0.1 port", server.port());
-    while !scope.cancelled() {
-        let count = server.wait_for(scope, 30000);
+    let mut failed = false;
+    while true {
+        let event = server.next_event(scope, 30000);
+        let count = match event {
+            TcpEvent.Readable as data => data.bytes,
+            _ => 0
+        };
         if count == 0 {
-            if server.status() == 1 { scope.cancel(); }
+            failed = match event { TcpEvent.Error => true, _ => false };
             break;
         }
         let input = sanitize(server.input());
@@ -21,5 +26,5 @@ fn main() -> u64 uses { Ffi, Net, Console, Io } {
             server.hangup("text only\n");
         }
     }
-    if server.shutdown(1000) { 0 } else { 1 }
+    if server.shutdown(1000) && !failed { 0 } else { 1 }
 }

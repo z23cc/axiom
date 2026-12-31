@@ -53,7 +53,7 @@ fn main() -> i64 uses { Ffi, Io, Net, Console } {
     let expired = slow.response();
     Console.print("deadline", sanitize(expired.error()), sanitize(expired.status()), sanitize(expired.size()), sanitize(expired.byte(0)));
 
-    let short = root.after(100);
+    let short = root.with_timeout(100);
     let scoped = h::HttpsRequest.open(Io.arg(5), ca, short.borrow_ptr(), 30000);
     if !scoped.wait_for(5000) || !short.cancelled() { return 6; }
     let interrupted = scoped.response();

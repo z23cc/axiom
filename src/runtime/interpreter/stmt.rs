@@ -118,6 +118,7 @@ impl<'a> Interpreter<'a> {
 
     pub(super) fn scope(&self, vars: &BTreeMap<String, Value>) -> Scope {
         Scope {
+            coverage_module: self.coverage_module,
             vars: vars.clone(),
             on_entry: self.on_entry.clone(),
         }
@@ -132,7 +133,9 @@ impl<'a> Interpreter<'a> {
     ) -> Result<Value, RuntimeFault> {
         scope.vars.extend(params);
         let of_caller = std::mem::replace(&mut self.on_entry, scope.on_entry);
+        let caller_module = std::mem::replace(&mut self.coverage_module, scope.coverage_module);
         let value = self.eval_own_body(body, &mut scope.vars);
+        self.coverage_module = caller_module;
         self.on_entry = of_caller;
         value
     }
@@ -192,6 +195,9 @@ impl<'a> Interpreter<'a> {
                 }
             }
             self.tick()?;
+            if let (Some(c), Some(module)) = (&self.coverage, self.coverage_module) {
+                c.hit(module, Node::Stmt(stmt));
+            }
             match stmt {
                 Stmt::Let {
                     name,

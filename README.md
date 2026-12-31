@@ -10,6 +10,10 @@ inspect the same counterexample when a property fails.
 
 [Try the ledger](examples/ledger/README.md) · [Read the verification policy](docs/verification-and-execution.md) · [Use MCP or an editor](docs/ai-tools.md)
 
+[Embed Axiom in an existing application](docs/embedding.md) with a native
+shared library, static archive or Wasm Component. Try the
+[Python, Rust, Go and Node.js examples](examples/embedding/README.md).
+
 ## Check a function in a minute
 
 Use stable Rust and Cargo, Z3 on your PATH, Clang and the SQLite development
@@ -92,6 +96,7 @@ compiler can link a program that uses `Vec` and `Map` with an empty `PATH`.
 | Goal | Start here |
 | --- | --- |
 | Build & Run | `axiom run examples/pure_core.ax --jit` on Apple Silicon macOS or x86-64 Linux. See [native and Wasm execution](docs/verification-and-execution.md#entry-points-and-backend-tests). |
+| Docs & tests | [Generate API docs, run doctests, collect JUnit, JSON and LCOV reports, and measure microbenchmarks](docs/devtools.md). |
 | Verify & Proof | [Inspect a contract](examples/proof_views.ax), check public return values with `prove --noninterference`, or [export and replay Alethe evidence](docs/certificates.md#per-function-alethe-evidence). |
 | AI Agent Tools | [Edit a shared multi-module workspace in private sessions](docs/semantic-sessions.md), run `axiom holes examples/ai_typed_holes.ax --json` and explore [editor and MCP support](docs/ai-tools.md). [AI Bench](bench/ai/README.md) replays reviewed attempts offline. |
 | Packages | [Resolve Git, registry and workspace dependencies](docs/package-resolution.md), commit `axiom.lock` and replay builds offline. |

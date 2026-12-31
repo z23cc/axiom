@@ -1,0 +1,91 @@
+#[path = "support/temp.rs"]
+mod temp;
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn build(dir: &Path, source: &str, exports: &[&str]) -> Output {
+    fs::write(dir.join("math.ax"), source).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_axiom"));
+    command.current_dir(dir).args([
+        "build",
+        "math.ax",
+        "--emit",
+        "component",
+        "-o",
+        "out/math.wasm",
+    ]);
+    for name in exports {
+        command.args(["--export", name]);
+    }
+    command.output().unwrap()
+}
+
+#[test]
+fn component_lifts_selected_exports_and_matches_its_wit_world() {
+    let source = r#"module math
+fn helper(x: i64) -> i64 { x / 3 }
+fn ax_third(input_value: i64) -> i64 { helper(input_value) }
+fn less(a: u64, b: u64) -> bool { a < b }
+fn twice(world: f64) -> f64 { world + world }
+fn done(flag: bool) {}
+fn other() uses { Console } { Console.print(1); }
+"#;
+    let path = temp::temp_path("out/math.wasm");
+    let dir = path.parent().unwrap().parent().unwrap();
+    let result = build(dir, source, &["less", "done", "ax_third", "twice"]);
+    assert!(result.status.success(), "{result:?}");
+    let bytes = fs::read(&path).unwrap();
+    assert!(bytes.starts_with(b"\0asm\x0d\0\x01\0"));
+    assert_eq!(
+        fs::read_to_string(path.with_extension("wit")).unwrap(),
+        "package axiom:library;\n\nworld library {\n    export less: func(a: u64, b: u64) -> bool;\n    export done: func(flag: bool);\n    export ax-third: func(input-value: s64) -> s64;\n    export twice: func(%world: f64) -> f64;\n}\n"
+    );
+    if Command::new("wasm-tools").arg("--version").output().is_ok() {
+        for args in [
+            &["validate", "out/math.wasm"][..],
+            &["component", "targets", "out/math.wit", "out/math.wasm"],
+        ] {
+            let check = Command::new("wasm-tools")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(check.status.success(), "{args:?}: {check:?}");
+        }
+    }
+}
+
+#[test]
+fn component_rejects_unsupported_interfaces_before_writing() {
+    let params = (0..17)
+        .map(|i| format!("a{i}: u64"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source = format!(
+        "module math
+fn text(x: str) -> str {{ x }}
+fn noisy() uses {{ Console }} {{ Console.print(1); }}
+fn huge({params}) -> u64 {{ a0 }}
+fn count() -> u64 {{ 1 }}
+fn COUNT() -> u64 {{ 2 }}
+"
+    );
+    let dir = temp::temp_folder();
+    for (exports, expected) in [
+        (&["text"][..], "unsupported type 'str'"),
+        (&["noisy"], "without uses or fails"),
+        (&["huge"], "at most 16"),
+        (&["count", "COUNT"], "conflicts with another WIT name"),
+    ] {
+        let result = build(&dir, &source, exports);
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(expected),
+            "{result:?}"
+        );
+        assert!(!dir.join("out/math.wasm").exists());
+        assert!(!dir.join("out/math.wit").exists());
+    }
+}

@@ -22,7 +22,7 @@ impl Cancellation {
     pub fn child(self) -> Cancellation uses { Ffi, Net } {
         new Cancellation { raw: sanitize(axiom_cancel_child(self.raw)) }
     }
-    pub fn after(self, timeout_ms: u64) -> Cancellation uses { Ffi, Net } {
+    pub fn with_timeout(self, timeout_ms: u64) -> Cancellation uses { Ffi, Net } {
         new Cancellation { raw: sanitize(axiom_cancel_after(self.raw, timeout_ms)) }
     }
     pub fn cancel(self) uses { Ffi, Net } { axiom_cancel_trigger(self.raw); }
@@ -42,6 +42,8 @@ extern fn axiom_tcp_hangup(server: Ptr, reply: str) -> unit uses { Net };
 extern fn axiom_tcp_shutdown(server: Ptr, timeout_ms: u64) -> u64 uses { Net };
 extern fn axiom_tcp_close(server: Ptr) -> unit uses { Net };
 
+pub enum TcpEvent { Readable { bytes: u64 }, Timeout, Cancelled, Stopped, Error }
+
 pub struct TcpServer { priv raw: Ptr }
 
 impl Drop for TcpServer {
@@ -58,6 +60,16 @@ impl TcpServer {
     }
     pub fn wait_for(self, scope: Cancellation, timeout_ms: u64) -> u64 uses { Ffi, Net } {
         sanitize(axiom_tcp_wait_for(self.raw, scope.raw, timeout_ms))
+    }
+    pub fn next_event(self, scope: Cancellation, timeout_ms: u64) -> TcpEvent uses { Ffi, Net } {
+        let count = self.wait_for(scope, timeout_ms);
+        if count > 0 { return new TcpEvent.Readable { bytes: count }; }
+        match self.status() {
+            1 => TcpEvent.Timeout,
+            2 => TcpEvent.Cancelled,
+            3 => TcpEvent.Stopped,
+            _ => TcpEvent.Error
+        }
     }
     pub fn status(self) -> u64 uses { Ffi, Net } { sanitize(axiom_tcp_status(self.raw)) }
     pub fn input(self) -> Tainted<str> uses { Ffi, Net } { axiom_tcp_input(self.raw) }

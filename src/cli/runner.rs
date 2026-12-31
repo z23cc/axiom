@@ -1,12 +1,13 @@
 //! CLI test runner (`axiom test`) and fixed-point self-hosting bootstrap (`axiom bootstrap`).
 
+use super::TestOptions;
 use crate::acp;
-use crate::ast::Item;
+use crate::ast::{Item, Module, TestDef};
 use crate::backend::jit_rt::JitError;
 use crate::codegen_llvm::{compile_to_native_with_opt_level, link_llvm_ir_with_runtime_level};
 use crate::inc_jit::IncrementalJitEngine;
 use crate::incremental::IncrementalDb;
-use crate::runtime::Interpreter;
+use crate::runtime::{Coverage, Interpreter};
 use crate::sha256::sha256_hex;
 use crate::smt::VerifyStatus;
 use crate::util::own_folder::Scratch;
@@ -15,9 +16,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::time::Instant;
 
 pub(super) fn run_fixed_point_bootstrap(self_path: &Path) -> Result<(), String> {
-    use std::time::Instant;
     let t_total = Instant::now();
     println!("=== Axiom Fixed-Point Self-Hosting Bootstrap ===");
     println!("Source: {}", self_path.display());
@@ -187,15 +188,155 @@ fn run_with_jit(
     engine.run_incremental_entry(&test_mod, ENTRY).map(|_| ())
 }
 
-pub(super) fn run_axiom_tests(
-    path: &Path,
-    jit_flag: bool,
-    incremental: bool,
-) -> Result<(), String> {
-    use std::time::Instant;
+#[derive(serde::Serialize)]
+#[serde(tag = "status", content = "reason", rename_all = "lowercase")]
+enum Verdict {
+    Passed,
+    Failed(String),
+    Inconclusive(String),
+}
+
+#[derive(serde::Serialize)]
+struct TestResult<'a> {
+    name: &'a str,
+    #[serde(flatten)]
+    verdict: Verdict,
+    console: Vec<String>,
+    jit: bool,
+    duration_ms: f64,
+}
+
+fn run_batch<'a>(
+    module: &Module,
+    tests: &[&'a TestDef],
+    jit: bool,
+    coverage: Option<&Coverage>,
+) -> Vec<TestResult<'a>> {
+    let mut engine = jit.then(IncrementalJitEngine::new);
+    let mut results = Vec::with_capacity(tests.len());
+    for &test in tests {
+        let start = Instant::now();
+        let native = engine
+            .as_mut()
+            .map(|engine| run_with_jit(engine, module, test));
+        let mut console = Vec::new();
+        let native_passed = matches!(native, Some(Ok(())));
+        let verdict = if native_passed {
+            Verdict::Passed
+        } else {
+            let mut interp = Interpreter::new(module, 0xA10_7E57);
+            if let Some(c) = coverage {
+                interp.set_coverage(c);
+            }
+            let seen = interp.run_test(test);
+            console = std::mem::take(&mut interp.world.console_out);
+            // Replay can explain a native fault but cannot turn one into a pass.
+            match (native, seen) {
+                (_, Err(fault)) if !fault.is_inconclusive() => Verdict::Failed(fault.display()),
+                (Some(Err(e @ (JitError::Fault(_) | JitError::Exit(_)))), _) => {
+                    Verdict::Failed(format!("only in JIT code: {e}"))
+                }
+                (_, Err(fault)) => Verdict::Inconclusive(fault.display()),
+                (_, Ok(())) => Verdict::Passed,
+            }
+        };
+        results.push(TestResult {
+            name: &test.name,
+            verdict,
+            console,
+            jit: native_passed,
+            duration_ms: start.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+    results
+}
+
+// Native Console.print writes directly to process stdout, including from called helpers.
+fn prints_to_console(module: &Module) -> bool {
+    use crate::ast::{Block, Expr};
+    use crate::smt::index::{walk_block, Node};
+    let prints = |block: &Block| {
+        let mut found = false;
+        walk_block(block, &mut |node| {
+            found |= matches!(node, Node::Expr(Expr::MethodCall { receiver, method, .. })
+                if receiver == "Console" && method == "print");
+        });
+        found
+    };
+    module.items.iter().any(|item| match item {
+        Item::Test(t) => prints(&t.body),
+        Item::Fn(f) => prints(&f.body),
+        Item::Impl(i) => i.methods.iter().any(|f| prints(&f.body)),
+        _ => false,
+    })
+}
+
+fn run_selected<'a>(
+    module: &'a Module,
+    options: &TestOptions,
+    coverage: Option<&Coverage>,
+) -> Result<Vec<TestResult<'a>>, String> {
+    let tags: Vec<_> = options.tags.iter().map(|tag| format!("[{tag}]")).collect();
+    let tests: Vec<_> = module
+        .items
+        .iter()
+        .filter_map(|item| {
+            let Item::Test(test) = item else { return None };
+            (options
+                .filter
+                .as_ref()
+                .is_none_or(|s| test.name.contains(s))
+                && tags.iter().all(|tag| test.name.contains(tag)))
+            .then_some(test)
+        })
+        .collect();
+    let workers = options
+        .jobs
+        .min(tests.len())
+        .min(std::thread::available_parallelism().map_or(1, usize::from));
+    let capture = workers > 1 || options.json.is_some() || options.junit.is_some();
+    let jit = options.jit && !(capture && prints_to_console(module));
+    if options.jit && !jit {
+        eprintln!("using the interpreter to capture Console.print per test");
+    }
+    if workers <= 1 {
+        return Ok(run_batch(module, &tests, jit, coverage));
+    }
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in tests.chunks(tests.len().div_ceil(workers)) {
+            handles.push(
+                crate::parser::pass_thread()
+                    .spawn_scoped(scope, move || run_batch(module, chunk, jit, coverage))
+                    .map_err(|e| format!("cannot start test worker: {e}"))?,
+            );
+        }
+        let mut results = Vec::with_capacity(tests.len());
+        for handle in handles {
+            results.extend(handle.join().map_err(|_| "test worker panicked")?);
+        }
+        Ok(results)
+    })
+}
+
+pub(super) fn run_axiom_tests(path: &Path, options: &TestOptions) -> Result<(), String> {
     let t0 = Instant::now();
     let ws = load_workspace(path)?;
-    let (rep, inc_note) = if incremental {
+    let mut destinations = BTreeSet::new();
+    for file in [&options.json, &options.junit, &options.lcov]
+        .into_iter()
+        .flatten()
+    {
+        let target = super::devtools::destination(file)?;
+        if ws.files.values().any(|(source, _, _)| *source == target) || !destinations.insert(target)
+        {
+            return Err(format!(
+                "use a separate output file for each report: {}",
+                file.display()
+            ));
+        }
+    }
+    let (rep, inc_note) = if options.incremental {
         let mut db = IncrementalDb::load_from_dir(&ws.root_dir);
         let (rep, hits, z3_calls, cutoffs) = acp::analyze_module_incremental(&mut db, &ws.merged);
         db.persist_changes(&ws.root_dir);
@@ -233,77 +374,124 @@ pub(super) fn run_axiom_tests(
         "=== Axiom Test Runner: `{}` (Tier 0 PASSED | {} Z3 Proven{}{}) ===",
         ws.merged.name,
         proven_cnt,
-        if jit_flag { " | JIT" } else { "" },
+        if options.jit { " | JIT" } else { "" },
         inc_note
     );
-    let mut jit_engine = IncrementalJitEngine::new();
-    let mut passed = 0usize;
-    let mut failed = 0usize;
-    let mut inconclusive = 0usize;
-    for item in &ws.merged.items {
-        if let Item::Test(t) = item {
-            let tt = Instant::now();
-            let native = jit_flag.then(|| run_with_jit(&mut jit_engine, &ws.merged, t));
-            let tag = if matches!(native, Some(Ok(()))) {
-                " [JIT]"
-            } else {
-                ""
-            };
-            // The interpreter runs what the JIT does not support. After a failure of JIT code it
-            // only looks for a better explanation.
-            let mut console = Vec::new();
-            let verdict = match native {
-                Some(Ok(())) => Ok(()),
-                native => {
-                    let mut interp = Interpreter::new(&ws.merged, 0xA10_7E57);
-                    let seen = interp.run_test(t);
-                    console = std::mem::take(&mut interp.world.console_out);
-                    let undecided = matches!(&seen, Err(fault) if fault.is_inconclusive());
-                    match native {
-                        Some(Err(e @ (JitError::Fault(_) | JitError::Exit(_))))
-                            if seen.is_ok() || undecided =>
-                        {
-                            Err((false, format!("only in JIT code: {e}")))
-                        }
-                        _ => seen.map_err(|fault| (undecided, fault.display())),
-                    }
-                }
-            };
-            match verdict {
-                Ok(()) => {
-                    passed += 1;
-                    println!(
-                        "  ✓ test \"{}\"{tag} ... ok ({:.2} ms)",
-                        t.name,
-                        tt.elapsed().as_secs_f64() * 1000.0
-                    );
-                }
-                Err((undecided, reason)) => {
-                    if undecided {
-                        inconclusive += 1;
-                        println!("  ? test \"{}\" ... INCONCLUSIVE: {reason}", t.name);
-                    } else {
-                        failed += 1;
-                        println!("  ✗ test \"{}\" ... FAILED: {reason}", t.name);
-                    }
-                    for line in &console {
-                        println!("      {line}");
-                    }
-                }
+    let coverage = options.lcov.as_ref().map(|_| Coverage::new(&ws));
+    let tests = run_selected(&ws.merged, options, coverage.as_ref())?;
+    let mut passed = 0;
+    let mut failed = 0;
+    let mut inconclusive = 0;
+    for test in &tests {
+        let name = test.name;
+        match &test.verdict {
+            Verdict::Passed => {
+                passed += 1;
+                let tag = if test.jit { " [JIT]" } else { "" };
+                println!(
+                    "  ✓ test \"{name}\"{tag} ... ok ({:.2} ms)",
+                    test.duration_ms
+                );
+                continue;
             }
+            Verdict::Failed(reason) => {
+                failed += 1;
+                println!("  ✗ test \"{name}\" ... FAILED: {reason}");
+            }
+            Verdict::Inconclusive(reason) => {
+                inconclusive += 1;
+                println!("  ? test \"{name}\" ... INCONCLUSIVE: {reason}");
+            }
+        }
+        for line in &test.console {
+            println!("      {line}");
         }
     }
     let undecided = match inconclusive {
         0 => String::new(),
         n => format!("; {n} inconclusive"),
     };
+    let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "test result: {passed} passed; {failed} failed{undecided} (total {:.2} ms)",
-        t0.elapsed().as_secs_f64() * 1000.0
+        "test result: {passed} passed; {failed} failed{undecided} (total {duration_ms:.2} ms)"
     );
+    let module = &ws.merged.name;
+    if let Some(path) = &options.json {
+        let report = serde_json::json!({ "module": module, "passed": passed, "failed": failed,
+            "inconclusive": inconclusive, "duration_ms": duration_ms, "tests": tests });
+        super::devtools::publish(path, &report.to_string())?;
+    }
+    if let Some(path) = &options.junit {
+        let xml = junit(module, &tests, failed, inconclusive, duration_ms);
+        super::devtools::publish(path, &xml)?;
+    }
+    if let (Some(c), Some(path)) = (&coverage, &options.lcov) {
+        super::devtools::publish(path, &c.lcov())?;
+    }
     match (failed, inconclusive) {
         (0, 0) => Ok(()),
         (0, n) => Err(format!("{n} test(s) inconclusive")),
         (n, _) => Err(format!("{n} test(s) failed")),
     }
+}
+
+fn xml_escape(value: &str) -> String {
+    let mut out = String::new();
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' => out.push_str("&#9;"),
+            '\0'..='\x1f' | '\u{fffe}' | '\u{ffff}' => out.push('�'),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn junit(
+    module: &str,
+    tests: &[TestResult<'_>],
+    failed: usize,
+    skipped: usize,
+    duration_ms: f64,
+) -> String {
+    use std::fmt::Write;
+    let module = xml_escape(module);
+    let mut out = format!(
+        "<testsuite name=\"{module}\" tests=\"{}\" failures=\"{failed}\" errors=\"0\" skipped=\"{skipped}\" time=\"{:.9}\">\n",
+        tests.len(), duration_ms / 1000.0);
+    for test in tests {
+        writeln!(
+            out,
+            "  <testcase classname=\"{module}\" name=\"{}\" time=\"{:.9}\">",
+            xml_escape(test.name),
+            test.duration_ms / 1000.0
+        )
+        .unwrap();
+        match &test.verdict {
+            Verdict::Passed => (),
+            Verdict::Failed(reason) => {
+                writeln!(out, "    <failure message=\"{}\"/>", xml_escape(reason)).unwrap()
+            }
+            Verdict::Inconclusive(reason) => {
+                writeln!(out, "    <skipped message=\"{}\"/>", xml_escape(reason)).unwrap()
+            }
+        }
+        if !test.console.is_empty() {
+            writeln!(
+                out,
+                "    <system-out>{}</system-out>",
+                xml_escape(&test.console.join("\n"))
+            )
+            .unwrap();
+        }
+        out.push_str("  </testcase>\n");
+    }
+    out.push_str("</testsuite>\n");
+    out
 }

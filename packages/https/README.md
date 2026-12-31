@@ -58,7 +58,7 @@ import reactor as r;
 
 fn main() -> i64 uses { Ffi, Net } {
     let root = r::Cancellation.root();
-    let scope = root.after(3000);
+    let scope = root.with_timeout(3000);
     let req = h::HttpsRequest.open("https://localhost:8443/", "", scope.borrow_ptr(), 5000);
     while !req.wait_for(100) {
         // Run other work between waits, or call root.cancel() to stop.
@@ -150,8 +150,7 @@ axiom build /path/to/project -o example
 ```
 
 The checks require Python 3.9+, the openssl CLI and Node.js. The cancellation
-example also builds the [reactor adapter](../reactor/README.md), which needs
-OpenSSL 3+, llhttp 9+ and nghttp2 1.52+. All connections use loopback servers
+example uses the raw reactor module without its server adapter. All connections use loopback servers
 and temporary certificates.
 
 ```sh

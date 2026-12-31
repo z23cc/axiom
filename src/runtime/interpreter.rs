@@ -1,7 +1,9 @@
+use super::Coverage;
 use crate::ast::*;
 use crate::fmt;
 use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
 use crate::opt::generic_types::written_types;
+use crate::smt::index::Node;
 use crate::stdlib::ForeignPtr;
 use crate::verify::expr_ty::DeclaredTypes;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -365,6 +367,7 @@ pub struct OnEntry {
 /// The variables of the place where the program has a closure or the arm of a handler.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scope {
+    coverage_module: Option<usize>,
     vars: BTreeMap<String, Value>,
     on_entry: Option<Arc<OnEntry>>,
 }
@@ -382,6 +385,8 @@ struct Handler {
 type MemoCache = BTreeMap<(String, i128, bool), Value>;
 
 pub struct Interpreter<'a> {
+    coverage: Option<Coverage>,
+    coverage_module: Option<usize>,
     module: Program<'a>,
     tables_def: Arc<BTreeMap<String, Arc<TableDef>>>,
     fns: Arc<BTreeMap<String, Arc<FnDef>>>,
@@ -443,8 +448,10 @@ impl<'a> Interpreter<'a> {
         // The calls that keep the name of a generic function run it as it is.
         lowered.items.extend(templates);
         crate::opt::generic_types::erase_labels(&mut lowered);
+        crate::opt::unions::join_states(&mut lowered);
         closures::lower_closures(&mut lowered);
         crate::opt::mono::lower_tries_and_ranges(&mut lowered);
+        crate::opt::unions::tag_unions(&mut lowered);
         crate::opt::drop_pass::insert_deterministic_drops(&mut lowered);
         let mut fns = BTreeMap::new();
         let mut with_old = BTreeSet::new();
@@ -489,6 +496,8 @@ impl<'a> Interpreter<'a> {
         }
         Interpreter {
             module: Program::Borrowed(m),
+            coverage: None,
+            coverage_module: None,
             tables_def: Arc::new(tables_def),
             tests: Arc::new(tests),
             fns: Arc::new(fns),
@@ -512,7 +521,17 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    pub fn set_coverage(&mut self, coverage: &Coverage) {
+        self.coverage = Some(coverage.clone());
+    }
+
+    fn enter_module(&mut self, name: Option<&str>) -> Option<usize> {
+        let module = self.coverage.as_ref().and_then(|c| c.module(name?));
+        std::mem::replace(&mut self.coverage_module, module)
+    }
+
     pub fn run_test(&mut self, t: &TestDef) -> Result<(), RuntimeFault> {
+        self.enter_module(t.origin_module.as_deref());
         let tests = self.tests.clone();
         let body = tests.get(&t.name).unwrap_or(&t.body);
         self.deeper(|this| this.exec_block(body, &mut BTreeMap::new()).map(|_| ()))
@@ -586,12 +605,14 @@ impl<'a> Interpreter<'a> {
                 .record_trace(f.span.line, "call", format!("enter fn {}", name), &env);
         }
 
+        let caller_module = self.enter_module(f.origin_module.as_deref());
         let on_entry = (self.with_old.contains(name)).then(|| self.state_on_entry(&f, &env));
         let of_caller = std::mem::replace(&mut self.on_entry, on_entry);
         let result = match self.check_requires(&f, &env) {
             Ok(()) => self.run_body(&f, name, &mut env),
             Err(fault) => Err(fault),
         };
+        self.coverage_module = caller_module;
         self.on_entry = of_caller;
         let ret_val = result?;
 

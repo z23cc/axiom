@@ -53,6 +53,16 @@ pub fn emit_llvm_ir_with_debug(
     proven_fns: &BTreeSet<String>,
     debug_source: Option<&Path>,
 ) -> Result<(String, usize, usize, Vec<String>, OptStats, Vec<String>), String> {
+    emit_module(m_in, proven_fns, debug_source, None)
+}
+
+#[allow(clippy::type_complexity)]
+pub(super) fn emit_module(
+    m_in: &Module,
+    proven_fns: &BTreeSet<String>,
+    debug_source: Option<&Path>,
+    library_wrappers: Option<&str>,
+) -> Result<(String, usize, usize, Vec<String>, OptStats, Vec<String>), String> {
     // 1. Run Zero-Cost Specialization (monomorphize generic fns & statically inline effect handlers!)
     // 2. Run E-Graph Equality Saturation + SoA/Metal GPU Kernel Fusion pass!
     let mut m = m_in.clone();
@@ -149,10 +159,15 @@ pub fn emit_llvm_ir_with_debug(
     }
 
     // 3. Emit functions in source order.
+    let linkage = if library_wrappers.is_some() {
+        "internal "
+    } else {
+        ""
+    };
     let lowering = crate::ssa::SsaLowering::new(&m);
     for item in &m.items {
         if let Item::Fn(f) = item {
-            cg.emit_fn(f, &lowering, &mut body_ir)?;
+            cg.emit_fn(f, &lowering, linkage, &mut body_ir)?;
             body_ir.push('\n');
         }
     }
@@ -162,7 +177,9 @@ pub fn emit_llvm_ir_with_debug(
     }
 
     // 4. Emit C entry point `main(argc, argv)` if Axiom module defines `fn main()`
-    if let Some(main_f) = cg.fns.get("main") {
+    if let Some(wrappers) = library_wrappers {
+        body_ir.push_str(wrappers);
+    } else if let Some(main_f) = cg.fns.get("main") {
         let shown = crate::backend::shown_result(main_f)?;
         let ret_ty = cg.llvm_ty(&main_f.ret_ty);
         body_ir.push_str("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n");
@@ -795,7 +812,7 @@ pub fn link_llvm_ir_with_runtime_level(
     link_llvm_file(ll_path, out_bin, opt_level, debug_info, None, &[])
 }
 
-fn ensure_output_dir(out_bin: &Path) -> Result<(), String> {
+pub(super) fn ensure_output_dir(out_bin: &Path) -> Result<(), String> {
     if let Some(parent) = out_bin.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {}", e))?;
@@ -823,14 +840,7 @@ fn link_llvm_file(
     emitted_ir: Option<&str>,
     inputs: &[std::ffi::OsString],
 ) -> Result<(), String> {
-    let clang_bin = if Path::new("/opt/homebrew/opt/llvm/bin/clang").exists() {
-        "/opt/homebrew/opt/llvm/bin/clang"
-    } else {
-        "clang"
-    };
-
-    let archive = cached_runtime_archive_path()?;
-    let mut cmd = Command::new(clang_bin);
+    let mut cmd = clang();
     cmd.arg(opt_level);
     if debug_info {
         cmd.arg("-g");
@@ -847,7 +857,18 @@ fn link_llvm_file(
         }
     }
     cmd.arg("-Wno-override-module").arg(ll_path);
-    cmd.args(inputs).arg(&archive);
+    cmd.args(inputs);
+    link_runtime(&mut cmd, ll_path, emitted_ir)?;
+    cmd.arg("-o").arg(out_bin);
+    run_clang(cmd)
+}
+
+pub(super) fn link_runtime(
+    cmd: &mut Command,
+    ll_path: &Path,
+    emitted_ir: Option<&str>,
+) -> Result<(), String> {
+    cmd.arg(cached_runtime_archive_path()?);
     if cfg!(target_os = "macos") {
         // Native builds still own the IR. Only standalone links read it back.
         let link_metal = match emitted_ir {
@@ -862,18 +883,34 @@ fn link_llvm_file(
     } else {
         cmd.args(["-lm", "-lpthread"]);
     }
-    cmd.arg("-o").arg(out_bin);
+    Ok(())
+}
 
+pub(super) fn clang() -> Command {
+    let brew = "/opt/homebrew/opt/llvm/bin/clang";
+    Command::new(if Path::new(brew).exists() {
+        brew
+    } else {
+        "clang"
+    })
+}
+
+pub(super) fn run_clang(mut cmd: Command) -> Result<(), String> {
     // LLVM 22 and later replace a CRC loop with a table lookup per byte, and the loop's other
     // counters then end with the number of bytes. Older versions refuse the option.
     const NO_CRC_PASS: &str = "-disable-loop-idiom-hashrecognize";
-    let mut without_crc_pass = Command::new(clang_bin);
+    let mut without_crc_pass = Command::new(cmd.get_program());
     without_crc_pass
         .args(cmd.get_args())
         .args(["-mllvm", NO_CRC_PASS]);
     let run = |cmd: &mut Command| {
-        cmd.output()
-            .map_err(|e| format!("failed invoking clang ({}): {}", clang_bin, e))
+        cmd.output().map_err(|e| {
+            format!(
+                "failed invoking clang ({}): {}",
+                cmd.get_program().to_string_lossy(),
+                e
+            )
+        })
     };
     let mut output = run(&mut without_crc_pass)?;
     if !output.status.success() && String::from_utf8_lossy(&output.stderr).contains(NO_CRC_PASS) {
@@ -1285,6 +1322,7 @@ impl LlvmCodegen<'_> {
         &mut self,
         f: &FnDef,
         lowering: &crate::ssa::SsaLowering<'_>,
+        linkage: &str,
         ir: &mut String,
     ) -> Result<(), String> {
         self.current_fn_fast_math = f.fast_math;
@@ -1323,7 +1361,7 @@ impl LlvmCodegen<'_> {
             ir.push_str(&format!(
                 "@__memo_{n}_valid = internal global [4096 x i8] zeroinitializer\n\
                  @__memo_{n}_vals = internal global [4096 x i64] zeroinitializer\n\
-                 define i64 @axiom_fn_{n}(i64 %k) {{\n\
+                 define {linkage}i64 @axiom_fn_{n}(i64 %k) {{\n\
                  entry:\n\
                    %in_rng = icmp ult i64 %k, 4096\n\
                    br i1 %in_rng, label %chk, label %uncached\n\
@@ -1410,7 +1448,7 @@ impl LlvmCodegen<'_> {
                 llvm_escape_dbg_str(&f.name)
             ));
             ir.push_str(&format!(
-                "define {} @{}({}) !dbg !{} {{\nentry:\n",
+                "define {linkage}{} @{}({}) !dbg !{} {{\nentry:\n",
                 ret_ty,
                 fn_sym,
                 param_sigs.join(", "),
@@ -1419,7 +1457,7 @@ impl LlvmCodegen<'_> {
             Some(loc_id)
         } else {
             ir.push_str(&format!(
-                "define {} @{}({}) {{\nentry:\n",
+                "define {linkage}{} @{}({}) {{\nentry:\n",
                 ret_ty,
                 fn_sym,
                 param_sigs.join(", ")

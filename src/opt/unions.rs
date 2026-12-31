@@ -5,7 +5,7 @@ use crate::ast::*;
 use crate::opt::generic_types::{generic_instance, map_module_types, parse_generic_inst_str};
 use std::collections::BTreeSet;
 
-pub(super) fn join_states(m: &mut Module) {
+pub(crate) fn join_states(m: &mut Module) {
     let enums: BTreeSet<String> = (m.items.iter())
         .filter_map(|item| match item {
             Item::Typestate(def) if def.type_params.is_empty() => Some(def.name.clone()),
@@ -72,12 +72,16 @@ fn add_parts(ty: &TypeExpr, enums: &BTreeSet<String>, parts: &mut Vec<TypeExpr>)
 const UNION_PREFIX: &str = "$union$";
 
 pub(super) fn is_tagged(ty: &TypeExpr) -> bool {
-    matches!(ty, TypeExpr::Named(name) if name.starts_with(UNION_PREFIX))
+    matches!(ty, TypeExpr::Named(name) if is_union_name(name))
+}
+
+pub(crate) fn is_union_name(name: &str) -> bool {
+    name.starts_with(UNION_PREFIX)
 }
 
 /// Use an ordinary enum for each distinct union so calls, returns, drop glue and field
 /// layout all use the same representation. The member order is independent of spelling.
-pub(super) fn tag_unions(m: &mut Module) {
+pub(crate) fn tag_unions(m: &mut Module) {
     let defs = std::cell::RefCell::new(std::collections::BTreeMap::new());
     map_module_types(m, &|ty: &TypeExpr| {
         let TypeExpr::Union(parts) = ty else {

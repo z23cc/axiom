@@ -390,7 +390,7 @@ A native program runs its tasks on at most 1024 threads, and a task that waits k
 
 ### Native TCP waits
 
-The [reactor package](../packages/reactor/README.md) exposes bounded TCP waits, parent and child cancellation scopes, per-peer buffer limits and graceful shutdown. The native example uses one event loop for all clients.
+The [reactor package](../packages/reactor/README.md) exposes bounded TCP waits, parent and child cancellation scopes, per-peer buffer limits and graceful shutdown. The native example uses one event loop for all clients. A timeout passed to `next_event` applies to one wait. A scope created by `with_timeout` shares its remaining time across waits and descendants. When that deadline expires, even an infinite wait returns `TcpEvent.Cancelled`.
 
 ### Failed HTTP requests
 
@@ -522,6 +522,10 @@ The interpreter, JIT, native builds and WebAssembly run vectors of enums, struct
 A vector can also own structs with a custom `drop` and plain scalar or string fields. A literal, `push`, `set` or indexed assignment transfers the element to the vector. Replacement drops the old value immediately. The last owner of the vector drops the remaining elements in index order. Returning a local vector transfers ownership to the caller. A non-generic struct without its own `Drop` may also hold direct resources alongside scalar or string fields. For example, `Vec<Holder>` can own `struct Holder { left: Res, right: Res }` when `Res` has a custom `drop` and only scalar or string fields. Replacing a slot drops `left` and then `right`. Borrowed resources cannot be moved into a slot. Deeper resource nesting remains unsupported (`DROP_IN_VEC`). An early return through `?` runs the same cleanup as an explicit return. A return expression that reads a borrowed element finishes before vector cleanup.
 
 The interpreter, JIT and native builds also support vectors of `JsonDoc`. Read a borrowed `JsonDoc` before its slot is replaced or the vector ends. Later reads raise a runtime error.
+
+For a struct without a custom destructor whose only owned fields are `Vec<u64>` rows, saving an element from the outer vector keeps its rows alive. Replacing the element releases the outer vector's share. The saved value releases its share at the end of its scope.
+
+A `for` loop that replaces elements still reads the sequence from the start of the loop. Its snapshot retains shared rows until iteration ends. For elements with a custom destructor, the snapshot only borrows the elements. Replacing a slot calls the destructor once, and discarding the snapshot does not call it again.
 
 A map drops a value once: when another value takes its key, when `remove` or `clear` takes it out, or when the map ends, where the values go in the order in which their keys came in. A channel that ends drops what nobody received. A variable that got a value from a map can use it after that, because it has a share of the memory. A `Vec<Vec<u64>>` releases its share of each row on replacement or final release.
 

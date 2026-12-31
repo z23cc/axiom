@@ -90,6 +90,11 @@ for pkg in proc osio temporal crypto https reactor postgres sqlite redis textobs
 done
 ```
 
+To reproduce the Linux x86-64 CI job from the checkout root, run
+`bash packages/linux/verify.sh` with Docker. The image build needs network
+access for dependencies. The test container runs with external networking
+disabled and uses loopback for service tests.
+
 For live checks, build [the PostgreSQL example](postgres/pooled_example/src/main.ax)
 or [the Redis example](redis/example/src/main.ax) with `axiom build`.
 PostgreSQL uses libpq connection defaults. Run the Redis example only against

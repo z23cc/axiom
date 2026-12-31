@@ -1,5 +1,8 @@
+#define _POSIX_C_SOURCE 200809L
 #include "../redis.h"
 #include <hiredis/hiredis.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -121,9 +124,43 @@ static void round_trip(int pool, int observe_port) {
     CHECK(axredis_close(pool) == 0);
 }
 
+static void check_signals(int blocked, int pending) {
+    sigset_t mask, signals;
+    struct sigaction action;
+    CHECK(sigaction(SIGPIPE, NULL, &action) == 0 && action.sa_handler == SIG_DFL);
+    CHECK(pthread_sigmask(SIG_BLOCK, NULL, &mask) == 0);
+    CHECK(sigismember(&mask, SIGUSR1) == 1 && sigismember(&mask, SIGPIPE) == blocked);
+    CHECK(sigpending(&signals) == 0 && sigismember(&signals, SIGPIPE) == pending);
+}
+
+static void disconnects(int port) {
+    sigset_t mask;
+    CHECK(signal(SIGPIPE, SIG_DFL) != SIG_ERR);
+    CHECK(sigemptyset(&mask) == 0 && sigaddset(&mask, SIGUSR1) == 0);
+    CHECK(pthread_sigmask(SIG_SETMASK, &mask, NULL) == 0);
+    for (int i = 0; i < 3; i++) {
+        if (i == 1) {
+            CHECK(sigaddset(&mask, SIGPIPE) == 0);
+            CHECK(pthread_sigmask(SIG_BLOCK, &mask, NULL) == 0);
+        }
+        if (i == 2) CHECK(raise(SIGPIPE) == 0);
+        CHECK(axredis_open_tls(host, port, 1, "ca.pem", "redis.test") == -1);
+        check_signals(i >= 1, i == 2);
+        int pool = axredis_open_tls(host, port, 1, "ca.pem", "redis.test");
+        CHECK(pool > 0);
+        CHECK(axredis_get(pool, key) == -2);
+        CHECK(axredis_close(pool) == 0);
+        check_signals(i >= 1, i == 2);
+    }
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 2 || argc == 3);
     int tls = atoi(argv[1]);
+    if (argc == 3 && !strcmp(argv[2], "disconnect")) {
+        disconnects(tls);
+        return 0;
+    }
     if (argc == 2) {
         // The probe rejects slot two, accepts an IP reopen, then stalls.
         CHECK(axredis_open_tls(host, tls, 2, "ca.pem", "redis.test") == -1);

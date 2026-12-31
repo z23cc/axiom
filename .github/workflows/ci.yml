@@ -13,6 +13,14 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  native-packages-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify native packages and loopback services on Linux x86-64
+        run: bash packages/linux/verify.sh
+
   test-linux:
     runs-on: ubuntu-latest
     steps:
@@ -33,10 +41,20 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run clippy
         run: cargo clippy --all-targets -- -D warnings
+      - name: Check runnable API documentation
+        run: cargo run --locked --bin axiom -- doc examples/devtools.ax --test
       - name: Check offline evaluation and evidence reporting
         run: |
           python3 -B -m unittest discover -s bench/ai
           python3 -B -m unittest discover -s bench/stdlib
+      - name: Exercise native hosts and the Component Model
+        run: |
+          cargo build --locked --bin axiom
+          AXIOM="$PWD/target/debug/axiom" sh examples/embedding/smoke.sh
+          python3 -m venv "$RUNNER_TEMP/component-env"
+          "$RUNNER_TEMP/component-env/bin/pip" install wasmtime==51.0.0
+          target/debug/axiom build examples/pure_core.ax --emit component --export remaining -o "$RUNNER_TEMP/stock.wasm"
+          "$RUNNER_TEMP/component-env/bin/python" examples/embedding/component.py "$RUNNER_TEMP/stock.wasm"
       - name: Run full test suite
         run: cargo test --no-fail-fast -- --nocapture
 
