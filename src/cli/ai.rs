@@ -795,7 +795,7 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 // native dispatch
                 (_, None) => path,
                 (first, Some(_)) => {
-                    eprintln!("axiom pkg: two arguments need 'check' first, not '{first}' (also accepts audit or resolve)");
+                    eprintln!("axiom pkg: two arguments need 'check' first, not '{first}'");
                     process::exit(2);
                 }
             };
