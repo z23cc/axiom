@@ -349,3 +349,56 @@ fn workspace_members_share_one_resolution_and_build_separate_outputs() {
         check_wasm(&root.join(member).join("app.wasm"));
     }
 }
+
+#[test]
+fn resolving_a_member_locks_relative_git_for_offline_workspace_audit_and_check() {
+    let sandbox = temp_folder();
+    let root = sandbox.join("workspace");
+    let repo = root.join("dep");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    git(&repo, &["init", "-q"]);
+    fs::write(repo.join("axiom.toml"), manifest("dep", "1.0.0", "")).unwrap();
+    fs::write(
+        repo.join("src/lib.ax"),
+        "module dep\npub fn answer() -> u64 { 42 }\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "axiom.toml", "src/lib.ax"]);
+    git(&repo, &["commit", "-qm", "publish dep"]);
+
+    fs::write(
+        root.join("axiom.toml"),
+        "[workspace]\nmembers = ['a', 'b']\n",
+    )
+    .unwrap();
+    for member in ["a", "b"] {
+        app(
+            &root.join(member),
+            member,
+            "dep = { git = '../dep' }",
+            "dep",
+        );
+    }
+    let a = root.join("a");
+    axiom(&["pkg", "resolve", a.to_str().unwrap()], true);
+    assert!(root.join("axiom.lock").is_file());
+    assert!(!a.join("axiom.lock").exists());
+
+    fs::rename(repo, sandbox.join("moved")).unwrap();
+    let out = axiom(
+        &[
+            "pkg",
+            root.to_str().unwrap(),
+            "--locked",
+            "--offline",
+            "--json",
+        ],
+        true,
+    );
+    let reports: Vec<Value> = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    assert_eq!(reports.len(), 2, "{out}");
+    for report in reports {
+        assert_eq!(report["passed"], true, "{report}");
+    }
+    axiom(&["check", a.to_str().unwrap()], true);
+}
