@@ -161,7 +161,15 @@ fn parse_name_expr() -> u64
     if eat(38) {
         let meth = expect(20, "the name of a method or field");
         if !eat(30) {
-            return new_node(43, name, meth, 0, 0);
+            let first = new_node(43, name, meth, 0, 0);
+            let mut tail = first;
+            while eat(38) {
+                let field = expect(20, "the name of a field");
+                let next = new_node(43, name, field, 0, 0);
+                AstNodes[tail].b = next;
+                tail = next;
+            }
+            return first;
         }
         let args = parse_list(31, "`,` or `)`");
         if tok_is(meth, "view") && eat(38) {
@@ -465,6 +473,9 @@ fn parse_assignment(target: u64) -> u64
     let ok = Tokens[op].kind;
     let kind = AstNodes[target].kind;
     let name = AstNodes[target].tok;
+    if kind == 43 && AstNodes[target].b != 0 {
+        refuse(op, "unsupported assignment target: nested field");
+    }
     if kind != 2 && kind != 8 && kind != 43 {
         refuse(op, "only a variable, struct field or table column can be assigned in the self-hosted subset");
     }
@@ -694,8 +705,8 @@ fn parse_record(is_struct: bool)
         if is_struct {
             let tok = expect(20, "a field type");
             let ty = type_code(tok);
-            if ty != 2 && ty != 3 {
-                refuse(tok, "only u64 and bool struct fields are in the self-hosted subset");
+            if ty != 2 && ty != 3 && !is_struct_type(ty) {
+                refuse(tok, "only u64 and bool scalars or named structs are supported as struct fields");
             }
             add_param(col, ty, count);
         } else {

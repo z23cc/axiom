@@ -196,10 +196,10 @@ fn build_methods()
 //   16 column assignment a=token kind b=key c=value d=name token e=table f=position
 //   17 arena a=block                         20 block a=statements b=result|0
 //   30 table definition                      31 trait implementation
-//   40 struct definition a=fields in Params b=count
+//   40 struct definition a=fields in Params b=count c=layout check (0 fresh, 1 visiting, 2 done)
 //   41 struct literal b=initializers in source order
 //   42 field initializer a=value f=field index
-//   43 field access a=name token e=slot f=field index
+//   43 field access a=name token b=next field|0 f=field index; head c=root type e=slot
 //   60 enum definition a=variants in Params b=count
 //   61 enum variant a=tag (resolved from a dotted name, kind 43)
 //   62 tail enum match a=scrutinee b=arms

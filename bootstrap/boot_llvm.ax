@@ -8,7 +8,7 @@ import boot_checker;
 // SECTION 8: LLVM IR CODE GENERATOR
 //
 // Scalars use i64: a bool is 0 or 1, and a str, Vec or Map is its address.
-// A struct is an LLVM array of i64, copied by value.
+// Named LLVM structs embed their fields by value, including other structs.
 // ============================================================================
 
 fn emit_tok(tok: u64)
@@ -394,14 +394,37 @@ fn emit_print(nid: u64)
 }
 
 fn emit_value_type(ty: u64)
-    uses { AstNodes, Out }
+    uses { Out }
 {
     if is_struct_type(ty) {
-        Out.str("[");
-        Out.u64(AstNodes[struct_def(ty)].b);
-        Out.str(" x i64]");
+        Out.str("%record.");
+        Out.u64(struct_def(ty));
     } else {
         Out.str("i64");
+    }
+}
+
+fn emit_struct_types()
+    uses { Types, AstNodes, Params, Out }
+{
+    let mut i: u64 = 0;
+    while i < Types.len() {
+        let ty = Types[i].ty;
+        if is_struct_type(ty) {
+            let def = struct_def(ty);
+            emit_value_type(ty);
+            Out.str(" = type { ");
+            let mut at: u64 = 0;
+            while at < AstNodes[def].b {
+                if at > 0 {
+                    Out.str(", ");
+                }
+                emit_value_type(Params[AstNodes[def].a + at].ty);
+                at += 1;
+            }
+            Out.str(" }\n");
+        }
+        i += 1;
     }
 }
 
@@ -721,10 +744,17 @@ fn emit_field_ptr(nid: u64) -> u64
     uses { State, AstNodes, Out }
 {
     let t = new_tmp();
-    Out.str("getelementptr inbounds i64, ptr %slot_");
+    Out.str("getelementptr inbounds ");
+    emit_value_type(AstNodes[nid].c);
+    Out.str(", ptr %slot_");
     Out.u64(AstNodes[nid].e);
-    Out.str(", i64 ");
-    Out.u64(AstNodes[nid].f);
+    Out.str(", i64 0");
+    let mut cur = nid;
+    while cur != 0 {
+        Out.str(", i32 ");
+        Out.u64(AstNodes[cur].f);
+        cur = AstNodes[cur].b;
+    }
     Out.str("\n");
     t
 }
@@ -747,7 +777,9 @@ fn emit_struct_literal(nid: u64) -> u64
             Out.str(" ");
             emit_tmp(aggregate);
         }
-        Out.str(", i64 ");
+        Out.str(", ");
+        emit_value_type(AstNodes[AstNodes[init].a].ty);
+        Out.str(" ");
         emit_tmp(value);
         Out.str(", ");
         Out.u64(AstNodes[init].f);
@@ -776,7 +808,14 @@ fn emit_expr(nid: u64) -> u64
         return emit_struct_literal(nid);
     }
     if k == 43 {
-        return emit_cast("load i64, ptr ", emit_field_ptr(nid), "\n");
+        let ptr = emit_field_ptr(nid);
+        let t = new_tmp();
+        Out.str("load ");
+        emit_value_type(AstNodes[nid].ty);
+        Out.str(", ptr ");
+        emit_tmp(ptr);
+        Out.str("\n");
+        return t;
     }
     if k == 32 {
         return emit_cast("sub i64 0, ", emit_expr(AstNodes[nid].a), "\n");
@@ -979,7 +1018,9 @@ fn emit_block(blk: u64, outer: u64) -> bool
             let value = emit_expr(rhs);
             if k == 11 && AstNodes[AstNodes[nid].a].kind == 43 {
                 let ptr = emit_field_ptr(AstNodes[nid].a);
-                Out.str("  store i64 ");
+                Out.str("  store ");
+                emit_value_type(AstNodes[rhs].ty);
+                Out.str(" ");
                 emit_tmp(value);
                 Out.str(", ptr ");
                 emit_tmp(ptr);
@@ -1264,7 +1305,7 @@ fn emit_llvm_prelude()
 }
 
 fn emit_llvm_module() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
 {
     let main_fi = find_main();
     Out.reset();
@@ -1272,6 +1313,7 @@ fn emit_llvm_module() -> u64
     StrPool.clear();
     let _c0 = CallTmps.insert(0, 0, 0);
     emit_llvm_prelude();
+    emit_struct_types();
     if Tables.len() > 0 {
         emit_bulk_helpers();
     }

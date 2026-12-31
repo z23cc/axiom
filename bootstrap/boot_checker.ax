@@ -593,6 +593,31 @@ fn check_column(nid: u64, col_tok: u64) -> u64
     0
 }
 
+// A by-value layout must be acyclic, even if no function constructs it.
+fn check_struct_layout(def: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Params, Io, Out, Console }
+{
+    if AstNodes[def].c == 2 {
+        return;
+    }
+    let name = AstNodes[def].tok;
+    if AstNodes[def].c == 1 {
+        refuse_name(name, "recursive struct ", " has no finite size");
+    }
+    enter(name);
+    AstNodes[def].c = 1;
+    let mut at: u64 = 0;
+    while at < AstNodes[def].b {
+        let ty = Params[AstNodes[def].a + at].ty;
+        if is_struct_type(ty) {
+            check_struct_layout(struct_def(ty));
+        }
+        at += 1;
+    }
+    AstNodes[def].c = 2;
+    leave();
+}
+
 // Params stores each declaration contiguously, in layout order.
 fn struct_field(def: u64, name: u64) -> u64
     uses { State, LoadedMods, Tokens, AstNodes, Params, Io, Out, Console }
@@ -755,6 +780,9 @@ fn check_expr(nid: u64) -> u64
 {
     enter(AstNodes[nid].tok);
     if AstNodes[nid].kind == 43 && is_enum_type(type_code(AstNodes[nid].tok)) {
+        if AstNodes[nid].b != 0 {
+            refuse(AstNodes[nid].a, "an enum variant has no fields");
+        }
         AstNodes[nid].kind = 61;
     }
     check_pure(nid);
@@ -870,14 +898,22 @@ fn expr_type(nid: u64) -> u64
     let sy = sy1 - 1;
     AstNodes[nid].e = SymTab[sy].slot;
     if k == 43 {
-        let ty = SymTab[sy].ty;
-        if !is_struct_type(ty) {
-            refuse_name(tok, "", " is not a struct");
+        let mut ty = SymTab[sy].ty;
+        AstNodes[nid].c = ty;
+        let mut cur = nid;
+        let mut base = tok;
+        while cur != 0 {
+            if !is_struct_type(ty) {
+                refuse_name(base, "", " is not a struct");
+            }
+            let def = struct_def(ty);
+            base = AstNodes[cur].a;
+            let at = struct_field(def, base);
+            AstNodes[cur].f = at;
+            ty = Params[AstNodes[def].a + at].ty;
+            cur = AstNodes[cur].b;
         }
-        let def = struct_def(ty);
-        let at = struct_field(def, AstNodes[nid].a);
-        AstNodes[nid].f = at;
-        return Params[AstNodes[def].a + at].ty;
+        return ty;
     }
     if k == 22 {
         check_type(tok, SymTab[sy].ty, 5);
@@ -1358,6 +1394,7 @@ fn check_all()
         let mut def: u64 = 0;
         if is_struct_type(ty) {
             def = struct_def(ty);
+            check_struct_layout(def);
         } else if is_enum_type(ty) {
             def = enum_def(ty);
         }
