@@ -364,6 +364,26 @@ The interpreter, the JIT and the native builds run vectors of enums, structs and
 
 A map drops a value once: when another value takes its key, when `remove` or `clear` takes it out, or when the map ends, where the values go in the order in which their keys came in. A channel that ends drops what nobody received. A variable that got a value from a map can use it after that, because it has a share of the memory. A vector does not free its elements yet.
 
+### When a parallel block finishes
+
+`parallel` waits for its branches to finish. A branch that calls `spawn` finishes once it has started the task and run the rest of the branch. The task can keep running after the block.
+
+The interpreter runs a new task until it blocks or finishes. Native code can run the caller and the task at the same time. A channel's `len()` immediately after the block can therefore differ between runs. To count messages after all sends, call `Task.join_all()` first. This waits for the caller's spawned tasks and their descendants, including tasks started in the block.
+
+```axiom
+fn main() -> u64 uses { Task } {
+    let c = Channel<u64>.new();
+    parallel {
+        spawn { c.send(1); }
+        c.send(2);
+    }
+    Task.join_all();
+    c.len()
+}
+```
+
+The result is 2. If a task needs a message from the caller to finish, send it before joining.
+
 ### Native code
 
 LLVM, ARM64 and x86_64 consume verified `SsaFn` graphs for eligible functions. Scalar replacement covers read-only arguments and local structs with one to four scalar fields, variants with zero or one `u64` payload, and unguarded matches. Runtime calls include operations on `Map<u64,u64>` and `Clock`. The AST emitters still handle unsupported functions, including nested aggregates, multi-register aggregate returns and guarded matches.
