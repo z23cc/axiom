@@ -687,6 +687,12 @@ fn collect_named_ref(raw: &str, out: &mut BTreeSet<String>) {
 fn collect_ty_refs(ty: &TypeExpr, out: &mut BTreeSet<String>) {
     match ty {
         TypeExpr::Named(n) => collect_named_ref(n, out),
+        TypeExpr::Fn { params, ret, .. } => {
+            for param in params {
+                collect_ty_refs(param, out);
+            }
+            collect_ty_refs(ret, out);
+        }
         TypeExpr::Typestate(base, arg) => {
             collect_named_ref(base, out);
             collect_named_ref(arg, out);

@@ -18,6 +18,7 @@ mod performed;
 mod pipelines;
 mod purity;
 mod races;
+mod signatures;
 mod statements;
 
 pub(crate) use names::BUILT_IN;
@@ -132,7 +133,9 @@ struct ClosureCode {
 pub fn check_module(m: &Module) -> CheckResult {
     let shadows = patterns::shadowed_bindings(m);
     let (linked, shorthand) = crate::stdlib::linked_with_diagnostics(m);
+    let unknown_types = signatures::check(&linked);
     let mut res = check_module_linked(&linked);
+    res.diagnostics.splice(0..0, unknown_types);
     // A wrong shorthand goes on as a value of some type, so an error at the same place repeats it.
     let place = |d: &Diagnostic| (d.line, d.col, d.symbol.clone());
     let wrong: BTreeSet<_> = shorthand.iter().map(place).collect();
