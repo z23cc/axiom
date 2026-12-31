@@ -68,6 +68,56 @@ fn protocol_follows_aliased_references_and_distinguishes_proof_reuse() {
 }
 
 #[test]
+fn callers_distinguish_module_names_and_same_named_functions() {
+    let ws = Workspace::from_files(
+        "main.ax".into(),
+        [
+            (
+                "main.ax".into(),
+                r#"module main
+                import prices as p;
+                import backup as b;
+                fn fee() -> u64 { p::fee() }
+                fn main() -> u64 { fee() }
+                fn spare() -> u64 { b::fee() }
+                fn label() -> str { "rates::fee()" }
+                fn example() -> u64 { /* p::fee() */ 0 }
+                fn local(fee: u64) -> u64 { fee }"#
+                    .into(),
+            ),
+            (
+                "prices.ax".into(),
+                "module rates\npub fn fee() -> u64 { 1 }".into(),
+            ),
+            (
+                "backup.ax".into(),
+                "module other\npub fn fee() -> u64 { 2 }".into(),
+            ),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let mut tx = ws.begin();
+    let prices = tx.dependents("rates::fee").unwrap();
+    let backup = tx.dependents("other::fee").unwrap();
+    assert_ne!(prices["symbol_id"], backup["symbol_id"]);
+    assert_eq!(prices["direct_callers"], json!(["fee"]));
+    assert_eq!(prices["transitive_callers"], json!(["fee", "main"]));
+    assert_eq!(backup["transitive_callers"], json!(["spare"]));
+    assert_eq!(
+        tx.dependents("fee").unwrap()["direct_callers"],
+        json!(["main"])
+    );
+    assert_eq!(tx.dependents("main").unwrap()["direct_callers"], json!([]));
+
+    tx.patch(replace("rates::fee", "{ 3 }")).unwrap();
+    let impact = tx.impact().unwrap();
+    assert_eq!(impact["direct_callers"], prices["direct_callers"]);
+    assert_eq!(impact["transitive_callers"], prices["transitive_callers"]);
+    assert_eq!(impact["proofs"].as_object().unwrap().len(), 3);
+}
+
+#[test]
 fn query_keeps_the_private_base_and_does_not_pin_callers_or_change_publication() {
     let ws = Workspace::new(
         "module demo

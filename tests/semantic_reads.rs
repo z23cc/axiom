@@ -69,6 +69,41 @@ fn aliased_calls_return_sorted_unique_keys_and_leave_unrelated_symbols_unpinned(
 }
 
 #[test]
+fn text_and_shadowed_calls_do_not_pin_the_global_function() {
+    let ws = Workspace::new(
+        r#"module main
+        fn fee(n: u64) -> u64 { n + 1 }
+        fn main() -> u64 { let fee = fee(1); fee }
+        fn label() -> str { "fee(1)" }
+        fn example() -> u64 {
+            // fee(1)
+            0
+        }
+        fn local() -> u64 { let fee = |n| n + 2; fee(1) }
+        fn apply(fee: fn(u64) -> u64) -> u64 { fee(1) }
+        fn spare() -> u64 { 0 }"#
+            .into(),
+    )
+    .unwrap();
+    let mut unrelated = edit(&ws, "spare", "{ 7 }");
+    for name in ["label", "example", "local", "apply"] {
+        assert_eq!(unrelated.observe_transitive(name).unwrap(), [name]);
+    }
+
+    // The initializer still resolves to the global function before the local binds.
+    let mut caller = edit(&ws, "spare", "{ 8 }");
+    assert_eq!(caller.observe_transitive("main").unwrap(), ["fee", "main"]);
+    ws.commit(edit(&ws, "fee", "{ n + 3 }")).unwrap();
+    assert_eq!(
+        ws.commit(caller).unwrap_err(),
+        CommitError::Conflict {
+            symbol: "fee".into()
+        }
+    );
+    assert_eq!(ws.commit(unrelated).unwrap().revision(), 2);
+}
+
+#[test]
 fn a_helper_aba_conflicts_with_transitive_but_not_exact_observation() {
     let workspace = workspace();
     let mut transitive = workspace.begin();
