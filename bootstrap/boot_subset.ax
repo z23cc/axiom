@@ -114,7 +114,7 @@ fn build_symbols()
 }
 
 // Type codes: 1 no value, 2 u64, 3 bool, 4 str, 5 Vec, 6 Map, 100 + n the key of table n.
-// `in_signature`: also for parameters, results and columns.
+// `in_signature`: also for parameters, results and columns. Only parse_param_type admits Vec<u64>.
 fn build_types()
     uses { Types }
 {
@@ -157,6 +157,8 @@ fn build_methods()
     method("Vec", "get", "u", 2, "", 1, "axiom_vec_get");
     method("Vec", "set", "uu", 1, "", 2, "axiom_vec_set");
     method("Vec", "len", "", 2, "", 1, "axiom_vec_len");
+    // The C runtime returns a uint64_t (0 or 1), not an i8 like the other bool methods.
+    let _contains = Methods.insert("Vec", "contains", "u", 3, "", 1, "axiom_vec_contains", 2);
     method("Vec", "pop", "", 2, "", 2, "axiom_vec_pop");
     method("Vec", "wrapping_sum", "", 2, "", 1, "axiom_vec_sum");
     method("Map", "new", "", 6, "", 0, "axiom_map_new");
@@ -229,7 +231,7 @@ fn symbol(text: str, kind: u64)
 fn method(recv: str, name: str, params: str, ret: u64, needs: str, receiver: u64, sym: str)
     uses { Methods }
 {
-    let _m = Methods.insert(recv, name, params, ret, needs, receiver, sym);
+    let _m = Methods.insert(recv, name, params, ret, needs, receiver, sym, ret);
 }
 
 fn construct(kind: u64, what: str, llvm: bool, wasm: bool, arm64: bool, x86_64: bool, proof: bool)

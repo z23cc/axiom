@@ -302,7 +302,7 @@ fn parse_type(in_signature: bool) -> u64
     while i < Types.len() {
         if tok_is(tok, Types[i].name) {
             if in_signature && !Types[i].in_signature {
-                refuse_name(tok, "", " may not be the type of a parameter, a result or a column in the self-hosted subset");
+                refuse_name(tok, "", " may not be the type of this parameter, result or column in the self-hosted subset");
             }
             return Types[i].ty;
         }
@@ -535,6 +535,36 @@ fn add_param(name: u64, ty: u64, count: u64)
     }
 }
 
+// Only a free function can borrow a vector. Its element type must be explicit.
+fn parse_param_type(self_ty: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Io, Out, Console }
+{
+    if self_ty != 0 || peek_k() != 20 || !tok_is(State[0].pos, "Vec") {
+        return parse_type(true);
+    }
+    let _vec = bump();
+    let _lt = expect(62, "`<u64>` after `Vec`");
+    let elem = expect(20, "`u64` in `Vec<u64>`");
+    if !tok_is(elem, "u64") {
+        refuse(elem, "only Vec<u64> parameters are in the self-hosted subset");
+    }
+    let _gt = expect(64, "`>`");
+    5
+}
+
+fn has_vec_param(head: u64) -> bool
+    uses { Params }
+{
+    let mut p = head;
+    while p != 0 {
+        if Params[p].ty == 5 {
+            return true;
+        }
+        p = Params[p].next;
+    }
+    false
+}
+
 // Returns the number of parameters, which are the last rows of `Params`.
 fn parse_params(self_ty: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Params, Io, Out, Console }
@@ -550,7 +580,7 @@ fn parse_params(self_ty: u64) -> u64
             add_param(name, self_ty, 0);
         } else {
             let _cl = expect(35, "`:`");
-            add_param(name, parse_type(true), count);
+            add_param(name, parse_param_type(self_ty), count);
         }
         count += 1;
         if peek_k() != 31 {
@@ -621,6 +651,9 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
     while peek_k() >= 13 && peek_k() <= 15 {
         let clause = bump();
         let k = Tokens[clause].kind;
+        if k != 13 && has_vec_param(params) {
+            refuse(clause, "contracts on functions with Vec<u64> parameters are not in the self-hosted subset");
+        }
         if (k == 13 && seen_uses) || (k == 14 && seen_req) {
             refuse_name(clause, "a second ", " clause is not in the self-hosted subset");
         }

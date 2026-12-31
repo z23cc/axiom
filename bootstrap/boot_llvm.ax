@@ -297,7 +297,7 @@ fn emit_runtime_call(row: u64, self_ptr: u64, args: u64) -> u64
     uses { State, Methods, CallTmps, Out }
 {
     let params = Methods[row].params;
-    let ret = Methods[row].ret;
+    let ret = Methods[row].abi_ret;
     let mut cur = args;
     let mut i: u64 = 0;
     while cur != 0 {
@@ -836,7 +836,7 @@ fn emit_llvm_prelude()
     let mut row: u64 = 0;
     while row < Methods.len() {
         Out.str("declare ");
-        Out.str(llvm_type(Methods[row].ret));
+        Out.str(llvm_type(Methods[row].abi_ret));
         Out.str("@");
         Out.str(Methods[row].symbol);
         Out.str("(");

@@ -42,6 +42,7 @@ table Methods {
     needs: str,
     receiver: u64,
     symbol: str,
+    abi_ret: u64,
 }
 
 table Constructs {
