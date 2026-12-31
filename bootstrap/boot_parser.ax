@@ -234,6 +234,15 @@ fn parse_name_expr() -> u64
     }
     if eat(38) {
         let meth = expect(20, "the name of a method or field");
+        // Stage-0 resolves these as literals before field and enum lookup.
+        if tok_is(name, "U64") {
+            if tok_is(meth, "MAX") {
+                return new_node(1, name, 18446744073709551615, 0, 0);
+            }
+            if tok_is(meth, "MIN") {
+                return new_node(1, name, 0, 0, 0);
+            }
+        }
         if !eat(30) {
             let first = new_node(43, name, meth, 0, 0);
             let mut tail = first;

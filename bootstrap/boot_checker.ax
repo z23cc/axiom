@@ -1617,6 +1617,10 @@ fn fold(nid: u64) -> u64
 fn declare(tok: u64, is_mut: u64, ty: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, AstNodes, Tables, SymTab, Io, Out, Console }
 {
+    // Stage-0 reserves U64 for bindings, but permits a function or type of that name.
+    if tok_is(tok, "U64") {
+        refuse_name(tok, "", " is a builtin module name");
+    }
     check_new_name(tok);
     let slot = State[0].slot;
     State[0].slot = slot + 1;
