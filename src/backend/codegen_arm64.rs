@@ -18,16 +18,14 @@ use crate::backend::codegen_ssa_arm64::{
 use crate::backend::fast::FastModule;
 use crate::backend::jit_rt::JitError;
 use crate::backend::layout::NativeTypeLayout;
-use crate::backend::table::{codegen_keys, Tables};
-use crate::egraph::{optimize_module_for_direct, OptStats};
+use crate::backend::table::Tables;
+use crate::egraph::OptStats;
 use crate::frontend::fn_key::Digest;
-use crate::mono::specialize_module;
 use crate::opt::ssa::{detect_ssa_simd_loops, SsaFn, SsaLowering, SsaOp};
 use fn_cache::{CachedFnCode, Mode};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct Arm64FastBuildResult {
@@ -752,20 +750,8 @@ impl Arm64Emitter {
 
     /// Compile every function, reusing cached code where the key matches and parallelizing
     /// large cold builds across CPU cores while preserving deterministic module order.
-    fn emit_functions(&mut self, m: &Module) -> Result<(), String> {
-        let lowering = SsaLowering::new(m);
-        let keys = codegen_keys(m, |name| lowering.is_pure(name));
-        let eligible: Vec<(&FnDef, &Digest)> = m
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Fn(f) => Some(f),
-                _ => None,
-            })
-            .zip(&keys)
-            .filter(|(f, _)| f.type_params.is_empty())
-            .map(|(f, k)| (f, &k.key))
-            .collect();
+    fn emit_functions(&mut self, input: &FastModule) -> Result<(), String> {
+        let (lowering, eligible) = input.functions();
 
         let max_threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -1466,7 +1452,7 @@ pub(crate) fn emit_direct(
     }
 
     emitter.emit_start_stub(main_kind);
-    emitter.emit_functions(m)?;
+    emitter.emit_functions(input)?;
     opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
 
     let code_end_words = emitter.words.len();
@@ -1529,7 +1515,7 @@ pub(crate) fn emit_linked(
     let is_unit = main_fn.ret_ty == TypeExpr::Unit;
 
     emitter.emit_obj_entry_stub(main_kind, is_unit);
-    emitter.emit_functions(m)?;
+    emitter.emit_functions(input)?;
     if emitter.memo_fn_count > 0 {
         return Err("`@memo` in `--fast` linked mode requires default LLVM build".into());
     }
@@ -1776,22 +1762,21 @@ fn compile_arm64_jit_entry(
     module: Cow<'_, Module>,
     entry: &str,
 ) -> Result<Arm64JitCompiled, String> {
-    let t0 = Instant::now();
-    let mut m = module.into_owned();
-    let _mono_stats = specialize_module(&mut m);
-    crate::stdlib::prune_unused_stdlib_fns(&mut m);
-    let mut opt_stats = optimize_module_for_direct(&mut m);
+    let input = FastModule::for_native(module);
+    let t0 = input.started;
+    let m = &input.module;
+    let mut opt_stats = input.stats.clone();
     let inlined_calls = opt_stats.ssa_fns_inlined;
 
-    let mut emitter = Arm64Emitter::new(&m)?;
+    let mut emitter = Arm64Emitter::new(m)?;
     emitter.jit_mode = true;
-    let main_kind_tag = super::jit_entry_kind(&m, entry)?;
+    let main_kind_tag = super::jit_entry_kind(m, entry)?;
 
     emitter.emit_jit_entry_stub(entry);
-    emitter.emit_functions(&m)?;
+    emitter.emit_functions(&input)?;
     emitter
         .tables
-        .check_jit_handlers(&m, &emitter.fn_addr_patches)?;
+        .check_jit_handlers(m, &emitter.fn_addr_patches)?;
     emitter.finalize_code()?;
     opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
 
@@ -1850,7 +1835,7 @@ pub(super) fn jit_run_arm64_entry(
         fn sys_icache_invalidate(start: *mut c_void, len: usize);
     }
 
-    let t_total = Instant::now();
+    let t_total = std::time::Instant::now();
     let mut compiled = compile_arm64_jit_entry(module, entry)?;
     let code_bytes = compiled.words.len() * 4;
     let page_sz = 16384usize;
@@ -1923,7 +1908,7 @@ pub(super) fn jit_run_arm64_entry(
         pthread_jit_write_protect_np(1);
         sys_icache_invalidate(code_ptr, code_bytes);
 
-        let t_exec = Instant::now();
+        let t_exec = std::time::Instant::now();
         raw_ret = crate::backend::jit_rt::run_code(code_ptr);
         exec_ns = t_exec.elapsed().as_nanos();
 

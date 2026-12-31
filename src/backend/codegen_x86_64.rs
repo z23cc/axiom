@@ -13,11 +13,10 @@ use crate::ast::*;
 use crate::backend::fast::FastModule;
 use crate::backend::jit_rt::JitError;
 use crate::backend::layout::NativeTypeLayout;
-use crate::backend::table::{codegen_keys, Tables};
+use crate::backend::table::Tables;
 use crate::codegen_arm64::Arm64JitResult;
-use crate::egraph::{optimize_module_for_direct, OptStats};
+use crate::egraph::OptStats;
 use crate::frontend::fn_key::Digest;
-use crate::mono::specialize_module;
 use crate::opt::ssa::{
     detect_ssa_simd_loops, BasicBlock, BlockId, SsaFn, SsaInst, SsaLowering, SsaOp, SsaSimdKind,
     SsaSimdLoop, SsaType, Terminator, ValueId, VecSimdOp,
@@ -25,7 +24,6 @@ use crate::opt::ssa::{
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct X86FastBuildResult {
@@ -547,20 +545,8 @@ impl X86Emitter {
         self.ssa_opt_stats.merge_ssa_stats(&out.ssa_opt_stats);
     }
 
-    fn emit_functions(&mut self, m: &Module) -> Result<(), String> {
-        let lowering = SsaLowering::new(m);
-        let keys = codegen_keys(m, |name| lowering.is_pure(name));
-        let eligible: Vec<(&FnDef, &Digest)> = m
-            .items
-            .iter()
-            .filter_map(|it| match it {
-                Item::Fn(f) => Some(f),
-                _ => None,
-            })
-            .zip(&keys)
-            .filter(|(f, _)| f.type_params.is_empty())
-            .map(|(f, k)| (f, &k.key))
-            .collect();
+    fn emit_functions(&mut self, input: &FastModule) -> Result<(), String> {
+        let (lowering, eligible) = input.functions();
 
         let max_threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -1128,7 +1114,7 @@ pub(crate) fn emit_direct(
         return Err("printing an f64 or bool result requires the linked x86-64 runtime".into());
     }
     emitter.emit_start_stub(main_kind);
-    emitter.emit_functions(m)?;
+    emitter.emit_functions(input)?;
     opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
 
     let code_end_bytes = emitter.code.len();
@@ -1192,7 +1178,7 @@ fn emit_prepared_object(
     let is_unit = main_fn.ret_ty == TypeExpr::Unit;
 
     emitter.emit_obj_entry_stub(main_kind, is_unit);
-    emitter.emit_functions(m)?;
+    emitter.emit_functions(input)?;
     if emitter.memo_fn_count > 0 {
         return Err("`@memo` in `--fast` linked mode requires default LLVM build".into());
     }
@@ -1415,21 +1401,20 @@ fn compile_x86_64_jit_entry(
     module: Cow<'_, Module>,
     entry: &str,
 ) -> Result<X86JitCompiled, String> {
-    let t0 = Instant::now();
-    let mut m = module.into_owned();
-    let _mono = specialize_module(&mut m);
-    crate::stdlib::prune_unused_stdlib_fns(&mut m);
-    let mut opt_stats = optimize_module_for_direct(&mut m);
+    let input = FastModule::for_native(module);
+    let t0 = input.started;
+    let m = &input.module;
+    let mut opt_stats = input.stats.clone();
 
-    let mut emitter = X86Emitter::new(&m)?;
+    let mut emitter = X86Emitter::new(m)?;
     emitter.jit_mode = true;
-    let main_kind_tag = super::jit_entry_kind(&m, entry)?;
+    let main_kind_tag = super::jit_entry_kind(m, entry)?;
 
     emitter.emit_jit_entry_stub(entry);
-    emitter.emit_functions(&m)?;
+    emitter.emit_functions(&input)?;
     emitter
         .tables
-        .check_jit_handlers(&m, &emitter.fn_addr_patches)?;
+        .check_jit_handlers(m, &emitter.fn_addr_patches)?;
     emitter.finalize()?;
     opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
 
@@ -1481,7 +1466,7 @@ fn jit_run_x86_64_entry(module: Cow<'_, Module>, entry: &str) -> Result<Arm64Jit
         fn munmap(addr: *mut c_void, len: usize) -> i32;
     }
 
-    let t_total = Instant::now();
+    let t_total = std::time::Instant::now();
     let compiled = compile_x86_64_jit_entry(module, entry)?;
     let map_sz = compiled.bytes.len().max(16).div_ceil(4096) * 4096;
     let map_failed = (!0usize) as *mut c_void;
@@ -1507,7 +1492,7 @@ fn jit_run_x86_64_entry(module: Cow<'_, Module>, entry: &str) -> Result<Arm64Jit
             ptr as *mut u8,
             compiled.bytes.len(),
         );
-        let t_exec = Instant::now();
+        let t_exec = std::time::Instant::now();
         raw_ret = crate::backend::jit_rt::run_code(ptr);
         exec_ns = t_exec.elapsed().as_nanos();
         munmap(ptr, map_sz);
