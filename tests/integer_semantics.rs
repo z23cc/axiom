@@ -48,10 +48,35 @@ fn checked_operations_preserve_faults() {
 }
 
 #[test]
+fn implicit_i64_literals_must_fit_the_signed_range() {
+    for (literal, rejected) in [
+        ("9223372036854775807", false),
+        ("-9223372036854775808", false),
+        ("9223372036854775808", true),
+        ("18446744073709551615", true),
+    ] {
+        for body in [
+            format!("let x: i64 = {literal}; x"),
+            format!("let mut x: i64 = 0; x = {literal}; x"),
+            format!("id({literal})"),
+            literal.to_owned(),
+        ] {
+            let source = format!(
+                "module arithmetic fn id(x: i64) -> i64 {{ x }} fn main() -> i64 {{ {body} }}"
+            );
+            let module = axiom::parser::parse_module(&source).unwrap();
+            let report = axiom::check::check_module(&module);
+            assert_eq!(report.has_errors(), rejected, "{source}: {report:?}");
+        }
+    }
+}
+
+#[test]
 fn wrapping_and_signed_boundaries() {
     for (expr, expected) in [
         ("x - 1", Err("overflow")),
         ("x * -1", Err("overflow")),
+        ("-x", Ok("-9223372036854775808")),
         ("x / -1", Ok("-9223372036854775808")),
         ("x % -1", Ok("0")),
         ("x >> 65", Ok("-4611686018427387904")),
