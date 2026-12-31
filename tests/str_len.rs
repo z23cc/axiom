@@ -208,10 +208,10 @@ fn a_json_string_in_reused_memory_has_its_own_length() {
              let small = doc(1);
              let big = doc(400);
              let first = axiom_json_get_str(small.as_str(), "k");
-             let n = Str.len(first);
+             let n = sanitize(Str.len(first));
              let mut last = first;
              for _i in 0..66 { last = axiom_json_get_str(big.as_str(), "k"); }
-             n * 10000 + Str.len(last)
+             n * 10000 + sanitize(Str.len(last))
            }"#,
         "104000",
     );

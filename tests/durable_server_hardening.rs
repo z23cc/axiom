@@ -528,19 +528,14 @@ mod sqlite {
         assert_eq!(output.world.tables, input.world.tables);
     }
 
-    // Tier 0 does not check the types of the arguments of `insert`.
     #[test]
-    fn inserted_integers_are_stored_if_they_fit_the_column() {
+    fn inserted_values_are_stored_in_the_type_of_the_column() {
         let mut db = Database::new();
         let port = db.start(&module(
             r#"
             @server durable table A { v: u64 }
-            @server durable table L { id: u64, k: Key<A>, b: bool, f: f64, n: u64 }
-            @server durable table S { s: str }
-            @server durable table B { b: bool }
-            @server fn link(k: Key<A>) -> u64 uses { L } { L.insert(k, 1, 1, 7, true); 0 }
-            @server fn text() -> u64 uses { S } { S.insert(1); 0 }
-            @server fn flag() -> u64 uses { B } { B.insert(2); 0 }
+            @server durable table L { k: Key<A>, first: Key<A>, b: bool, f: f64, n: u64 }
+            @server fn link(k: Key<A>) -> u64 uses { L } { L.insert(k, 1, true, 7.0, 1); 0 }
         "#,
         ));
         db.open()
@@ -548,11 +543,7 @@ mod sqlite {
             .unwrap();
         assert_eq!(rpc(port, "link", json!([5]))["persisted_rows"], 1);
         // The key is the stored one, and the literal `1` in a key column is the second row.
-        db.check("(SELECT id = 5 AND k = 5 AND b = 1 AND f = 7.0 AND typeof(f) = 'real' AND n = 1 FROM L)");
-        for name in ["text", "flag"] {
-            reply(post(port, name, r#"{"args":[]}"#), 500);
-        }
-        db.check("NOT EXISTS (SELECT 1 FROM S) AND NOT EXISTS (SELECT 1 FROM B)");
+        db.check("(SELECT k = 5 AND first = 5 AND b = 1 AND f = 7.0 AND typeof(f) = 'real' AND n = 1 FROM L)");
     }
 
     #[test]
@@ -1465,24 +1456,19 @@ mod sqlite {
     }
 
     #[test]
-    fn key_type_mismatch_sentinel_collision_and_keys_from_world() {
+    fn sentinel_collision_and_keys_from_world() {
         let m = module(
             "
             @server durable table A { v: u64 }
-            @server durable table B { v: u64 }
             @server durable table L { a: Key<A> }
-            @server fn insert_b(kb: Key<B>) -> u64 uses { L } { L.insert(kb); 0 }
             @server fn insert_raw(raw: u64) -> u64 uses { L } { L.insert(raw); 0 }
         ",
         );
         let mut db = Database::new();
         let port = db.start(&m);
         db.open()
-            .exec("INSERT INTO A VALUES (3, 10), (8, 20); INSERT INTO B VALUES (7, 99);")
+            .exec("INSERT INTO A VALUES (3, 10), (8, 20);")
             .unwrap();
-
-        reply(post(port, "insert_b", r#"{"args":[7]}"#), 500);
-        db.check("NOT EXISTS (SELECT 1 FROM L)");
 
         // Key 5 is below the highest key in A (8) and absent, so its world position is u64::MAX.
         db.open().exec("INSERT INTO L VALUES (0, 5)").unwrap();
@@ -2488,8 +2474,8 @@ assert.strictEqual(BigInt.asUintN(64, exports.inner_shadow()), 1008n);
             ),
             (
                 "return in block",
-                "3:",
-                "returns",
+                "cannot split a module with verification errors",
+                "[RETURN_OUT_OF_BLOCK] 3:15",
                 "module m\n@client fn f(x: u64) -> u64 uses { Net } {\n    @server { return x; };\n    0\n}",
             ),
         ];

@@ -1276,26 +1276,29 @@ fn index_assignment_and_call_argument_evaluation_order() {
         assert_statuses(right, &[("f", Proven)]);
     }
 
-    for source in [
-        "fn add(mut v: Vec<u64>, x: u64) { v.push(x); }
-         fn f(mut v: Vec<u64>) -> u64 requires { v.len() == 1 } ensures |r| { r == 2 } {
-             add(mut v, v.pop()); v.len()
-         }",
-        "fn poke(mut v: Vec<u64>, i: u64, x: u64) requires { i < v.len() } { v.set(i, x); }
-         fn reset(mut v: Vec<u64>) -> u64 { v = [1]; 7 }
-         fn f(mut v: Vec<u64>) -> u64 requires { v.len() == 5000 } ensures |r| { r == 3 } {
-             poke(mut v, 4999, reset(mut v)); 3
-         }",
-        "fn add(mut n: u64, x: u64) { n = n +% x; }
-         fn inc(mut n: u64) -> u64 { n = n +% 1; n }
-         fn f() -> u64 ensures |r| { r == 1 } { let mut n: u64 = 0; add(mut n, inc(mut n)); n }",
+    assert_statuses(
         "fn pick(v: Vec<u64>, x: u64) -> u64 { v.len() }
          fn shrink(mut v: Vec<u64>) -> u64 { let x = v.pop(); 0 }
          fn f(mut v: Vec<u64>) -> u64 requires { v.len() == 1 } ensures |r| { r == 1 } {
              pick(v, shrink(mut v))
          }",
+        &[("f", FallbackSim)],
+    );
+    // No program can ask what the function gets here.
+    for source in [
+        "fn add(mut v: Vec<u64>, x: u64) { v.push(x); }
+         fn f(mut v: Vec<u64>) -> u64 { add(mut v, v.pop()); v.len() }",
+        "fn poke(mut v: Vec<u64>, i: u64, x: u64) requires { i < v.len() } { v.set(i, x); }
+         fn reset(mut v: Vec<u64>) -> u64 { v = [1]; 7 }
+         fn f(mut v: Vec<u64>) requires { v.len() == 5000 } { poke(mut v, 4999, reset(mut v)); }",
+        "fn add(mut n: u64, x: u64) { n = n +% x; }
+         fn inc(mut n: u64) -> u64 { n = n +% 1; n }
+         fn f() -> u64 { let mut n: u64 = 0; add(mut n, inc(mut n)); n }",
     ] {
-        assert_statuses(source, &[("f", FallbackSim)]);
+        let m = axiom::parser::parse_module(&format!("module m\n{source}")).unwrap();
+        let found = axiom::check::check_module(&m).diagnostics;
+        let codes: Vec<_> = found.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(codes, ["MVS_ALIASING_VIOLATION"], "{source}\n{found:?}");
     }
 }
 
