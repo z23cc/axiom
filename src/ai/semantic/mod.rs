@@ -61,6 +61,7 @@ pub struct Transaction {
     writes: BTreeSet<String>,
     fills: BTreeMap<String, BTreeSet<String>>,
     declarations: BTreeMap<String, String>,
+    test_appends: Vec<Edit>,
     operations: Vec<Edit>,
     draft: Option<Draft>,
 }
@@ -182,6 +183,7 @@ impl Workspace {
             writes: BTreeSet::new(),
             fills: BTreeMap::new(),
             declarations: BTreeMap::new(),
+            test_appends: Vec::new(),
             operations: Vec::new(),
             draft: None,
         }
@@ -284,12 +286,24 @@ impl Transaction {
             .is_some_and(|edit| matches!(edit.op, PatchOp::AddFn { .. }))
     }
 
+    // Every write must be covered by the append log. Mixed batches and
+    // removals have no complete replay recipe and retain the structural barrier.
+    fn only_test_appends(&self) -> bool {
+        !self.test_appends.is_empty()
+            && self.operations.is_empty()
+            && self.test_appends.len() == self.declarations.len()
+            && self.writes.iter().eq(self.declarations.keys())
+    }
+
     fn replay_if_stale(&self, current: &Head) -> Result<Option<Draft>, CommitError> {
         if current.snapshot.revision() == self.base_revision() {
             return Ok(None);
         }
         // A declaration can change name resolution even for untouched bodies.
-        if !self.declarations.is_empty() || current.last_structure > self.base_revision() {
+        let append_only = self.only_test_appends();
+        if (!self.declarations.is_empty() && !append_only)
+            || current.last_structure > self.base_revision()
+        {
             return Err(CommitError::Conflict {
                 symbol: self
                     .declarations
@@ -307,6 +321,20 @@ impl Transaction {
                 actual: current.snapshot.revision(),
             });
         }
+        if append_only {
+            for key in self.declarations.keys() {
+                if current
+                    .snapshot
+                    .other_writes()
+                    .get(key)
+                    .is_some_and(|(_, revision)| *revision > self.base_revision())
+                {
+                    return Err(CommitError::Conflict {
+                        symbol: key.clone(),
+                    });
+                }
+            }
+        }
         for symbol in self.writes.union(&self.reads) {
             if current.snapshot.version(symbol) != self.base.snapshot.version(symbol)
                 && (self.reads.contains(symbol) || !self.independent_fills(current, symbol))
@@ -322,7 +350,11 @@ impl Transaction {
             current.snapshot.entry(),
             current.snapshot.files(),
             &current.cache,
-            &self.operations,
+            if append_only {
+                &self.test_appends
+            } else {
+                &self.operations
+            },
         )
         .map(Some)
         .map_err(CommitError::Rejected)
@@ -345,7 +377,7 @@ impl Transaction {
             )
             .map_err(CommitError::Rejected)?;
         Ok(Head {
-            last_structure: if self.declarations.is_empty() {
+            last_structure: if self.declarations.is_empty() || self.only_test_appends() {
                 current.last_structure
             } else {
                 snapshot.revision()

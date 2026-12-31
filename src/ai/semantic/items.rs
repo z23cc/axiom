@@ -61,6 +61,7 @@ impl Transaction {
         let mut files = self.files().clone();
         let mut writes = BTreeSet::new();
         let mut declarations = self.declarations.clone();
+        let mut appends = Vec::new();
         for edit in edits {
             use Declaration::*;
             let (name, test_path, add, body) = match edit {
@@ -122,7 +123,7 @@ impl Transaction {
                 .0;
                 continue;
             }
-            if declarations.insert(key.clone(), path).is_some() {
+            if declarations.insert(key.clone(), path.clone()).is_some() {
                 return Err(format!("duplicate declaration edit '{key}'"));
             }
             let (module, ranges) = parse_with_ranges(text).map_err(|e| e.message)?;
@@ -144,6 +145,9 @@ impl Transaction {
                 if actual != local {
                     return Err("declaration name mismatch".into());
                 }
+                if test {
+                    appends.push(Edit { path, op });
+                }
                 *text = updated;
             } else {
                 let (_, range) = found
@@ -164,6 +168,7 @@ impl Transaction {
             cache: Arc::new(cache),
             cache_hits,
         });
+        self.test_appends.extend(appends);
         self.declarations = declarations;
         self.writes.extend(writes);
         self.fills.clear();

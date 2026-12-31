@@ -208,9 +208,15 @@ one declaration edit per target. Batch elements for declarations have the
 same fields as a patch with `op` and `session` omitted. Mix them with
 `{"fn_name":"keep","code":"{ two() }"}` to update callers atomically.
 
-Declaration edits can affect name resolution across the graph. A draft
-that includes one must commit against its starting revision. Older drafts
-also conflict after a declaration commit. Begin again on the new head.
+A draft containing only `kind: "add_test"` declarations can replay after
+independent test additions and function body writes. This includes batches
+and tests in imported files. Replay checks the combined program and rejects
+duplicate test names. Concurrent writes to the same explicit test key
+return `conflict`. Observations and parent guards still apply.
+
+Function declarations, removals and drafts mixing declaration edits with
+other operations require the starting revision. Older drafts also conflict
+after these commits. Begin again on the new head.
 The `changes` feed includes removed function names and uses
 `test:<path byte length>:<path>:<test name>` for test edits. Read `head` to
 check which declarations still exist. Adding a test does not execute it.

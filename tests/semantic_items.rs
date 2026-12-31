@@ -214,3 +214,144 @@ fn removing_a_function_conflicts_with_an_older_body_writer() {
     assert_eq!(head["revision"], 1);
     assert!(!head["source"].as_str().unwrap().contains("fn spare("));
 }
+
+fn append(cli: &mut Sessions, session: &str, name: &str) {
+    ok(
+        cli,
+        json!({"op":"patch","session":session,"kind":"add_test",
+        "test_name":name,"code":format!("test \"{name}\" {{ assert(keep() == 1); }}")}),
+    );
+}
+
+#[test]
+fn independent_test_declarations_replay_without_losing_versions() {
+    let mut cli = start();
+    for s in ["b", "c", "reader"] {
+        ok(&mut cli, json!({"op":"begin","session":s}));
+    }
+    append(&mut cli, "a", "one");
+    append(&mut cli, "a", "two");
+    append(&mut cli, "b", "three");
+    append(&mut cli, "c", "two");
+    ok(
+        &mut cli,
+        json!({"op":"observe","session":"reader","name":"keep"}),
+    );
+    append(&mut cli, "reader", "watched");
+    ok(&mut cli, json!({"op":"commit","session":"b"}));
+    ok(&mut cli, json!({"op":"rebase","session":"a"}));
+    let preview = ok(&mut cli, json!({"op":"preview","session":"a"}));
+    ok(
+        &mut cli,
+        json!({"op":"commit","session":"a","expected_head":1,"expected_digest":preview["digest"]}),
+    );
+    let collision = rejected(&mut cli, json!({"op":"commit","session":"c"}));
+    assert_eq!(collision["error"]["code"], "conflict");
+    assert_eq!(collision["error"]["symbol"], "test:7:main.ax:two");
+    ok(&mut cli, json!({"op":"begin","session":"writer"}));
+    ok(
+        &mut cli,
+        json!({"op":"patch","session":"writer","kind":"replace_body","fn_name":"keep","code":"{ 2 }"}),
+    );
+    ok(&mut cli, json!({"op":"commit","session":"writer"}));
+    let conflict = rejected(&mut cli, json!({"op":"commit","session":"reader"}));
+    assert_eq!(conflict["error"]["symbol"], "keep");
+    let mut cli = restore(&mut cli);
+    let changes = ok(&mut cli, json!({"op":"changes","since":0}));
+    assert_eq!(
+        changes["changes"],
+        json!([
+            {"symbol":"keep","path":"main.ax","revision":3},
+            {"symbol":"test:7:main.ax:one","path":"main.ax","revision":2},
+            {"symbol":"test:7:main.ax:three","path":"main.ax","revision":1},
+            {"symbol":"test:7:main.ax:two","path":"main.ax","revision":2}
+        ])
+    );
+    let history = ok(&mut cli, json!({"op":"history"}));
+    assert_eq!(history["entries"][1]["writes"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn test_removals_and_mixed_drafts_remain_structural_barriers() {
+    let mut cli = start();
+    append(&mut cli, "a", "one");
+    ok(&mut cli, json!({"op":"commit","session":"a"}));
+    for s in ["remove", "append", "mixed"] {
+        ok(&mut cli, json!({"op":"begin","session":s}));
+    }
+    append(&mut cli, "append", "two");
+    append(&mut cli, "mixed", "three");
+    ok(
+        &mut cli,
+        json!({"op":"patch","session":"mixed","kind":"replace_body","fn_name":"keep","code":"{ 1 }"}),
+    );
+    ok(
+        &mut cli,
+        json!({"op":"patch","session":"remove","kind":"remove_test","test_name":"one"}),
+    );
+    ok(&mut cli, json!({"op":"commit","session":"remove"}));
+    for s in ["append", "mixed"] {
+        assert_eq!(
+            rejected(&mut cli, json!({"op":"commit","session":s}))["error"]["code"],
+            "conflict"
+        );
+    }
+}
+
+#[test]
+fn explicit_test_batch_replays_across_files_without_failed_edits() {
+    for first in ["legacy", "batch"] {
+        let mut cli = Sessions::default();
+        ok(
+            &mut cli,
+            json!({"op":"open","entry":"main.ax","files":{
+                "main.ax":"module app\nimport lib;\nfn keep() -> u64 { lib::one() }\n",
+                "lib.ax":"module lib\npub fn one() -> u64 { 1 }\n"
+            }}),
+        );
+        for s in ["legacy", "batch", "guarded"] {
+            ok(&mut cli, json!({"op":"begin","session":s}));
+        }
+        append(&mut cli, "guarded", "guarded");
+        let test = json!({"kind":"add_test","path":"lib.ax","test_name":"leaf","code":r#"test "leaf" { assert(one() == 1); }"#});
+        rejected(
+            &mut cli,
+            json!({"op":"batch","session":"batch","edits":[test,{"kind":"remove_fn","fn_name":"missing"}]}),
+        );
+        ok(
+            &mut cli,
+            json!({"op":"batch","session":"batch","edits":[test,
+            {"kind":"add_test","test_name":"root","code":r#"test "root" { assert(keep() == 1); }"#}]}),
+        );
+        ok(
+            &mut cli,
+            json!({"op":"add_test","session":"legacy","code":r#"test "old" { assert(true); }"#}),
+        );
+        let second = if first == "legacy" { "batch" } else { "legacy" };
+        ok(&mut cli, json!({"op":"commit","session":first}));
+        ok(&mut cli, json!({"op":"commit","session":second}));
+        let stale = rejected(
+            &mut cli,
+            json!({"op":"commit","session":"guarded","expected_head":0}),
+        );
+        assert_eq!(stale["error"]["code"], "stale_head");
+        let mut cli = restore(&mut cli);
+        let head = ok(&mut cli, json!({"op":"head"}));
+        assert_eq!(head["source"].as_str().unwrap().matches("test ").count(), 2);
+        assert_eq!(
+            head["files"]["lib.ax"]
+                .as_str()
+                .unwrap()
+                .matches("test ")
+                .count(),
+            1
+        );
+        assert_eq!(
+            ok(&mut cli, json!({"op":"changes","since":0}))["changes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}
