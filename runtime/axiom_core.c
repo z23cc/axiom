@@ -3882,6 +3882,8 @@ static void ax_chan_wake_one_locked(AxChannel* ch) {
 void axiom_chan_send(void* cp, uint64_t val) {
     AxChannel* ch = (AxChannel*)cp;
     if (!ch) return;
+    // Whoever gets the value can release it, and a new string of this thread can take its memory.
+    ax_str_len_forget_all();
     uint64_t pos = atomic_fetch_add_explicit(&ch->enq_pos, 1, memory_order_seq_cst);
     uint64_t sid = pos >> AX_CHAN_SEG_SHIFT;
     AxChanSeg* seg = ax_chan_get_seg(ch, sid, AX_CHAN_SEND);
