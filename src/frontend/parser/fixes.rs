@@ -53,7 +53,25 @@ pub(crate) fn syntax_fix(src: &str, error: &ParseError) -> Option<QuickFix> {
     if message.starts_with("expected ';', found")
         || message.starts_with("expected ';' or '}' after expression")
     {
-        return Some(QuickFix::insert(span, ";"));
+        // The error points at the next token. Keep comments and newlines
+        // after the statement, including a trailing line comment.
+        let previous = crate::lexer::tokenize(src)
+            .ok()?
+            .into_iter()
+            .rev()
+            .find(|t| t.span.start < span.start)?
+            .span;
+        let mut at = previous;
+        for ch in src.get(previous.start..previous.end)?.chars() {
+            if ch == '\n' {
+                at.line += 1;
+                at.col = 1;
+            } else {
+                at.col += 1;
+            }
+        }
+        at.start = previous.end;
+        return Some(QuickFix::insert(at, ";"));
     }
     if message.starts_with("use parentheses to group") {
         let mut parser = Parser::new(src).ok()?;
