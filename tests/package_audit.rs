@@ -205,6 +205,38 @@ fn a_package_that_keeps_its_limits_passes() {
 }
 
 #[test]
+fn the_audit_goes_behind_symbolic_links_and_ends() {
+    let evil = format!("module evil\npub {LEAK}\n");
+    let toml = manifest("demo", CONSOLE);
+    let root = folder(&[
+        ("app/axiom.toml", &toml),
+        ("app/src/main.ax", CLEAN),
+        ("outside/evil.ax", &evil),
+    ]);
+    let app = root.join("app");
+    std::os::unix::fs::symlink(&app, app.join("loop")).unwrap();
+    assert_eq!(audit(&app)["passed"], true);
+    std::os::unix::fs::symlink(root.join("outside"), app.join("linked")).unwrap();
+    let report = audit(&app);
+    assert!(has(&report, DENIED, "demo", "leak"), "{report}");
+}
+
+#[test]
+fn a_package_without_a_source_file_does_not_pass() {
+    let toml = manifest("demo", "[dependencies]\nlib = \"lib\"");
+    let root = folder(&[
+        ("empty/axiom.toml", "[package]\nname = \"empty\"\n"),
+        ("app/axiom.toml", &toml),
+        ("app/src/main.ax", CLEAN),
+        ("app/lib/README.md", "nothing\n"),
+    ]);
+    let report = audit(&root.join("empty"));
+    assert!(has(&report, "LOAD_ERROR", "empty", ""), "{report}");
+    let report = audit(&root.join("app"));
+    assert!(has(&report, "LOAD_ERROR", "lib", ""), "{report}");
+}
+
+#[test]
 fn init_gives_an_odd_folder_name_a_package_that_works() {
     let folders = [
         "fresh",

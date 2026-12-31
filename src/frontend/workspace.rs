@@ -585,43 +585,56 @@ impl Origins {
     }
 }
 
-fn is_ax(path: &Path) -> bool {
+pub(crate) fn is_ax(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "ax")
+}
+
+/// Gives `visit` each entry below the folder `root`, in the same order on each machine. It says
+/// whether to go into the entry.
+pub(crate) fn walk(
+    root: &Path,
+    mut visit: impl FnMut(&fs::DirEntry) -> bool,
+) -> Result<(), String> {
+    const MAX_ENTRIES: usize = 200_000;
+    const MAX_DEPTH: usize = 64;
+    fs::read_dir(root).map_err(|e| format!("cannot read '{}': {e}", root.display()))?;
+    let mut dirs = vec![(root.to_path_buf(), 0)];
+    let mut seen = 0;
+    while let Some((dir, depth)) = dirs.pop() {
+        let entries = fs::read_dir(&dir).into_iter().flatten().flatten();
+        let mut entries: Vec<_> = entries.take(MAX_ENTRIES + 1).collect();
+        entries.sort_by_key(|e| e.file_name());
+        seen += entries.len();
+        if seen > MAX_ENTRIES || depth > MAX_DEPTH {
+            return Err(format!(
+                "'{}' has more than {MAX_ENTRIES} files or {MAX_DEPTH} levels of folders",
+                root.display()
+            ));
+        }
+        let entered = entries.iter().filter(|e| visit(e));
+        dirs.extend(entered.map(|e| (e.path(), depth + 1)));
+    }
+    Ok(())
 }
 
 /// The `.ax` files at or below `root`, in order of their paths. Follows no symbolic link, so each
 /// file comes once and none is outside.
 pub fn walk_ax_files(root: &Path) -> Result<Vec<PathBuf>, String> {
-    const MAX_ENTRIES: usize = 200_000;
-    const MAX_DEPTH: usize = 64;
     if root.is_file() {
         return Ok(vec![root.to_path_buf()]);
     }
-    fs::read_dir(root).map_err(|e| format!("cannot read '{}': {e}", root.display()))?;
     let mut files = Vec::new();
-    let mut dirs = vec![(root.to_path_buf(), 0)];
-    let mut seen = 0;
-    while let Some((dir, depth)) = dirs.pop() {
-        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            seen += 1;
-            if seen > MAX_ENTRIES || depth > MAX_DEPTH {
-                return Err(format!(
-                    "'{}' has more than {MAX_ENTRIES} files or {MAX_DEPTH} levels of folders",
-                    root.display()
-                ));
-            }
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            let name = entry.file_name();
-            let skipped = name == "target" || name == "node_modules";
-            if kind.is_dir() && !skipped && !name.as_encoded_bytes().starts_with(b".") {
-                dirs.push((entry.path(), depth + 1));
-            } else if kind.is_file() && is_ax(&entry.path()) {
-                files.push(entry.path());
-            }
+    walk(root, |entry| {
+        let Ok(kind) = entry.file_type() else {
+            return false;
+        };
+        if kind.is_file() && is_ax(&entry.path()) {
+            files.push(entry.path());
         }
-    }
+        let name = entry.file_name();
+        let skipped = name == "target" || name == "node_modules";
+        kind.is_dir() && !skipped && !name.as_encoded_bytes().starts_with(b".")
+    })?;
     files.sort();
     Ok(files)
 }

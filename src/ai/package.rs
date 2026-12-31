@@ -12,7 +12,7 @@ use crate::json;
 use crate::parser::parse_module;
 use crate::sha256::sha256_hex;
 use crate::verify::builtins::builtin_effects;
-use crate::workspace::{canonical, dependency_path, load_workspace, LoadedWorkspace};
+use crate::workspace::{canonical, dependency_path, is_ax, load_workspace, walk, LoadedWorkspace};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -132,10 +132,6 @@ pub fn verify_package_manifest(dir: &Path) -> Result<PackageAuditReport, String>
     })
 }
 
-fn is_ax(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e == "ax")
-}
-
 fn is_stdlib(path: &Path) -> bool {
     path.starts_with("<stdlib>")
 }
@@ -196,7 +192,9 @@ impl Audit {
             files.insert(root.clone(), label.to_string_lossy().into_owned());
         } else {
             let own: BTreeSet<&PathBuf> = dependencies.iter().map(|(_, d)| d).collect();
-            collect_files(&root, &own, &mut files, &mut inner);
+            if let Err(e) = collect_files(&root, &own, &mut files, &mut inner) {
+                self.report("LOAD_ERROR", name, name, e);
+            }
         }
         if files.is_empty() && inner.is_empty() {
             let message = format!("no .ax files found in '{}'", root.display());
@@ -468,40 +466,41 @@ fn file_digest<'a>((path, label): (&PathBuf, &'a String)) -> (&'a String, String
     (label, sha256_hex(&digest))
 }
 
-/// The `.ax` files below `dir`. `inner` gets each folder with a manifest of its own, and `own` has
-/// the folders and files that belong to dependencies.
+/// The `.ax` files below `dir`, also in hidden folders, in `target` and behind symbolic links: an
+/// import, an entry or a dependency can name each of them. `inner` gets each folder with a manifest
+/// of its own, and `own` has the folders and files that belong to dependencies.
 fn collect_files(
     dir: &Path,
     own: &BTreeSet<&PathBuf>,
     files: &mut BTreeMap<PathBuf, String>,
     inner: &mut Vec<(String, PathBuf)>,
-) {
+) -> Result<(), String> {
     let mut seen = BTreeSet::from([dir.to_owned()]);
-    let mut open = vec![dir.to_owned()];
-    while let Some(folder) = open.pop() {
-        for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
-            let path = entry.path();
-            let real = canonical(&path);
-            if own.contains(&real) {
-                continue;
-            }
-            let label = path.strip_prefix(dir).unwrap_or(&path);
-            let label = label.display().to_string();
-            if real.is_dir() {
-                if !seen.insert(real.clone()) {
-                    continue;
-                }
-                if path.join("axiom.toml").is_file() {
-                    inner.push((label, real));
-                } else {
-                    open.push(path);
-                }
-            } else if is_ax(&path) && real.is_file() {
+    walk(dir, |entry| {
+        let path = entry.path();
+        let real = canonical(&path);
+        if own.contains(&real) {
+            return false;
+        }
+        let label = path.strip_prefix(dir).unwrap_or(&path);
+        let label = label.display().to_string();
+        if !real.is_dir() {
+            if is_ax(&path) && real.is_file() {
                 files.insert(real, label);
             }
+            return false;
         }
-    }
+        if !seen.insert(real.clone()) {
+            return false;
+        }
+        let is_package = path.join("axiom.toml").is_file();
+        if is_package {
+            inner.push((label, real));
+        }
+        !is_package
+    })?;
     inner.sort();
+    Ok(())
 }
 
 fn tables(ws: &LoadedWorkspace) -> impl Iterator<Item = &str> {
