@@ -89,7 +89,7 @@ struct Encoder {
 impl Encoder {
     fn new() -> Self {
         Self {
-            smt: "(set-option :rlimit 5000000)\n(set-logic QF_BV)\n".into(),
+            smt: "(set-option :rlimit 20000000)\n(set-logic QF_BV)\n".into(),
             next: 0,
             guards: Vec::new(),
         }
