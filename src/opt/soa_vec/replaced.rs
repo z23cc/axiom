@@ -1,7 +1,7 @@
 //! Which expressions can give a variable another value. Two variables of a vector share its
 //! elements, so a write to an element does not count.
 
-use super::walk::{expr_parts, stmt_parts, Part};
+use super::walk::{Part, expr_parts, stmt_parts};
 use super::*;
 
 /// The number of `self` among the parameters of a method.
@@ -82,10 +82,9 @@ impl ReplacedParams {
                 target: LValue::Var(name, _) | LValue::Field { base: name, .. },
                 ..
             } = stmt
+                && names.contains(name)
             {
-                if names.contains(name) {
-                    return true;
-                }
+                return true;
             }
             let mut found = false;
             stmt_parts(stmt, &mut |part| {

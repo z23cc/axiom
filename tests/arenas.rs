@@ -1,9 +1,7 @@
 //! `arena { ... }` frees what was allocated in it. A program that could use such memory later is
 //! refused, and every other program has the same value on every engine.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{refused, runs, ENGINES};
+use crate::engines;
+use engines::{ENGINES, refused, runs};
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
 
@@ -451,16 +449,40 @@ fn an_automatic_arena_does_not_free_what_an_older_value_keeps() {
          fn each(n: u64, mut v: Vec<str>) -> u64 { let f = |x| add(mut v, f\"{x + 40}\"); let mut t = 0; for i in 0..n { let s = f\"{i}\"; t = t + f(Str.to_u64(s)); } t }\n";
     let cases = [
         // `w` is another name for the container.
-        ("let mut v = [\"12\", \"13\"]; for i in 0..3 { let mut w = v; w[0] = f\"{i + 40}\"; } junk(); Str.to_u64(v.get(0))", 42),
-        ("let mut v = [\"12\", \"13\"]; for i in 0..3 { let mut w = v; w.push(f\"{i + 40}\"); } junk(); Str.to_u64(v.get(2))", 40),
-        ("let mut m = Map<u64, str>.new(); for i in 0..3 { let mut w = m; w.set(1, f\"{i + 40}\"); } junk(); Str.to_u64(m.get(1))", 42),
-        ("let mut m = Map<u64, Vec<str>>.new(); m.set(1, [\"1\"]); for i in 0..3 { let mut w = m.get(1); w.push(f\"{i + 40}\"); } junk(); Str.to_u64(m.get(1).get(3))", 42),
+        (
+            "let mut v = [\"12\", \"13\"]; for i in 0..3 { let mut w = v; w[0] = f\"{i + 40}\"; } junk(); Str.to_u64(v.get(0))",
+            42,
+        ),
+        (
+            "let mut v = [\"12\", \"13\"]; for i in 0..3 { let mut w = v; w.push(f\"{i + 40}\"); } junk(); Str.to_u64(v.get(2))",
+            40,
+        ),
+        (
+            "let mut m = Map<u64, str>.new(); for i in 0..3 { let mut w = m; w.set(1, f\"{i + 40}\"); } junk(); Str.to_u64(m.get(1))",
+            42,
+        ),
+        (
+            "let mut m = Map<u64, Vec<str>>.new(); m.set(1, [\"1\"]); for i in 0..3 { let mut w = m.get(1); w.push(f\"{i + 40}\"); } junk(); Str.to_u64(m.get(1).get(3))",
+            42,
+        ),
         // A function keeps it, in the arena of the loop or in its own.
-        ("let mut v = [\"12\", \"13\"]; for i in 0..3 { put(mut v, i); let k = f\"{i}\"; } junk(); Str.to_u64(v.get(2))", 40),
-        ("let mut v = [\"12\", \"13\"]; let mut n = 0; for i in 0..3 { n = n + put_all(mut v, i); } junk(); n * 100 + Str.to_u64(v.get(2))", 1240),
+        (
+            "let mut v = [\"12\", \"13\"]; for i in 0..3 { put(mut v, i); let k = f\"{i}\"; } junk(); Str.to_u64(v.get(2))",
+            40,
+        ),
+        (
+            "let mut v = [\"12\", \"13\"]; let mut n = 0; for i in 0..3 { n = n + put_all(mut v, i); } junk(); n * 100 + Str.to_u64(v.get(2))",
+            1240,
+        ),
         // A closure keeps it.
-        ("let mut v = Vec<str>.new(); let mut t = 0; for i in 0..4 { let s = f\"{i}\"; let f = |x| add(mut v, f\"{x + 40}\"); t = t + f(i); } junk(); t * 100 + Str.to_u64(v.get(0))", 440),
-        ("let mut v = Vec<str>.new(); let n = each(4, mut v); junk(); n * 100 + Str.to_u64(v.get(0))", 440),
+        (
+            "let mut v = Vec<str>.new(); let mut t = 0; for i in 0..4 { let s = f\"{i}\"; let f = |x| add(mut v, f\"{x + 40}\"); t = t + f(i); } junk(); t * 100 + Str.to_u64(v.get(0))",
+            440,
+        ),
+        (
+            "let mut v = Vec<str>.new(); let n = each(4, mut v); junk(); n * 100 + Str.to_u64(v.get(0))",
+            440,
+        ),
     ];
     for (body, value) in cases {
         let source = program(&format!("{JUNK}{fns}"), body);
@@ -502,7 +524,10 @@ fn a_loop_that_only_keeps_numbers_has_an_automatic_arena() {
             "for j in 0..3 { let s = f\"{i}{j}\"; n = n + Str.len(s); }",
             30,
         ),
-        ("n = n + Str.len(twice(\"ab\")); let v = [i, 1]; n = n + total(v);", 35),
+        (
+            "n = n + Str.len(twice(\"ab\")); let v = [i, 1]; n = n + total(v);",
+            35,
+        ),
     ];
     let bodies: Vec<_> = (cases.iter())
         .map(|(round, value)| {

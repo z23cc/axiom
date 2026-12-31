@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-extern "C" {
+unsafe extern "C" {
     fn kill(pid: i32, signal: i32) -> i32;
 }
 

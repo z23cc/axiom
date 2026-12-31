@@ -1,9 +1,8 @@
 //! `0 - 7` is -7 where the program needs an `i64`, and a fault where it does not.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use axiom::smt::{verify_module, VerifyStatus};
-use engines::{agree, runs, ALL};
+use crate::engines;
+use crate::support;
+use axiom::smt::{VerifyStatus, verify_module};
+use engines::{ALL, agree, runs};
 use support::workspace;
 
 const ITEMS: &str = "struct W { a: i64 }
@@ -17,7 +16,9 @@ const ITEMS: &str = "struct W { a: i64 }
     fn early(c: bool) -> i64 { if c { return 0 - 7; } 1 }";
 
 fn program(body: &str) -> String {
-    format!("module signed\n{ITEMS}\nfn f() -> i64 {{ {body} }}\nfn main() -> u64 {{ if f() == -7 {{ 1 }} else {{ 0 }} }}")
+    format!(
+        "module signed\n{ITEMS}\nfn f() -> i64 {{ {body} }}\nfn main() -> u64 {{ if f() == -7 {{ 1 }} else {{ 0 }} }}"
+    )
 }
 
 #[test]

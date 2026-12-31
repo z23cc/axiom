@@ -1,8 +1,8 @@
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
-mod support;
+use crate::support;
 
 use axiom::ast::BinOp;
-use axiom::ssa::{lower_and_optimize_module, SsaOp, SsaType};
+use axiom::ssa::{SsaOp, SsaType, lower_and_optimize_module};
 
 const JIT: &[&str] = &["run", "--jit"];
 const FAST: &[&str] = &["build", "--fast", "-o", "./app", "--run"];

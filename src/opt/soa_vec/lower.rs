@@ -4,13 +4,13 @@
 //! new `let v` hides it. Every struct that is read from a vector is read where the program reads
 //! it, so later writes to the vector cannot change it.
 
-use super::dead_columns::{MadeHere, INDEX_CHECK};
-use super::replaced::{names_in, ReplacedParams};
-use super::walk::{expr_parts, stmt_parts, Part};
+use super::dead_columns::{INDEX_CHECK, MadeHere};
+use super::replaced::{ReplacedParams, names_in};
+use super::walk::{Part, expr_parts, stmt_parts};
 use super::*;
-use crate::opt::drop_pass::{group, run_before, Group, Known};
+use crate::opt::drop_pass::{Group, Known, group, run_before};
 use crate::opt::mono::REFUSED_CALL;
-use crate::verify::expr_ty::{closure_sig, hides_fn, vec_elem_ty, VarTy};
+use crate::verify::expr_ty::{VarTy, closure_sig, hides_fn, vec_elem_ty};
 
 pub(super) struct SigParam {
     pub(super) mode: ParamMode,
@@ -344,10 +344,10 @@ impl<'p> Lowering<'p> {
         out: &mut Vec<Stmt>,
     ) -> VectorId {
         let span = value.span();
-        if let Expr::Var(var, _) = &value {
-            if let Some(id) = self.vector(var) {
-                return id;
-            }
+        if let Expr::Var(var, _) = &value
+            && let Some(id) = self.vector(var)
+        {
+            return id;
         }
         match value {
             Expr::VecLit { elems, .. } => {
@@ -593,10 +593,10 @@ impl<'p> Lowering<'p> {
             while let Expr::FieldAccess { expr, .. } = root {
                 root = expr;
             }
-            if let Expr::Var(name, _) = root {
-                if let Some(value) = values.get(name) {
-                    *root = value.clone();
-                }
+            if let Expr::Var(name, _) = root
+                && let Some(value) = values.get(name)
+            {
+                *root = value.clone();
             }
         }
         found
@@ -934,22 +934,22 @@ impl<'p> Lowering<'p> {
                 });
             }
             Stmt::ExprStmt { mut expr, span } => {
-                if let Expr::MethodCall { receiver, .. } = &expr {
-                    if let Some(id) = self.vector(receiver) {
-                        let Expr::MethodCall { method, args, .. } = expr else {
-                            unreachable!()
-                        };
-                        let layout = self.vectors[id].layout.clone();
-                        match self.vector_method(id, &method, args, span, out) {
-                            Some(Expr::UnitLit(_)) => {}
-                            Some(expr) => out.push(Stmt::ExprStmt { expr, span }),
-                            None => {
-                                let expr = refused_method(&method, &layout, span);
-                                out.push(Stmt::ExprStmt { expr, span });
-                            }
+                if let Expr::MethodCall { receiver, .. } = &expr
+                    && let Some(id) = self.vector(receiver)
+                {
+                    let Expr::MethodCall { method, args, .. } = expr else {
+                        unreachable!()
+                    };
+                    let layout = self.vectors[id].layout.clone();
+                    match self.vector_method(id, &method, args, span, out) {
+                        Some(Expr::UnitLit(_)) => {}
+                        Some(expr) => out.push(Stmt::ExprStmt { expr, span }),
+                        None => {
+                            let expr = refused_method(&method, &layout, span);
+                            out.push(Stmt::ExprStmt { expr, span });
                         }
-                        return;
                     }
+                    return;
                 }
                 if let Some(layout) = self.layout_of(&expr) {
                     self.bind_vector(expr, &layout, "unused", out);
@@ -1303,17 +1303,16 @@ impl<'p> Lowering<'p> {
             args,
             ..
         } = e
+            && let Some(id) = self.vector(receiver)
         {
-            if let Some(id) = self.vector(receiver) {
-                let mut stmts = Vec::new();
-                let method = std::mem::take(method);
-                let args = std::mem::take(args);
-                let value = self.vector_method(id, &method, args, span, &mut stmts);
-                let layout = &self.vectors[id].layout;
-                *e = value.unwrap_or_else(|| refused_method(&method, layout, span));
-                self.run_before(stmts, e);
-                return;
-            }
+            let mut stmts = Vec::new();
+            let method = std::mem::take(method);
+            let args = std::mem::take(args);
+            let value = self.vector_method(id, &method, args, span, &mut stmts);
+            let layout = &self.vectors[id].layout;
+            *e = value.unwrap_or_else(|| refused_method(&method, layout, span));
+            self.run_before(stmts, e);
+            return;
         }
         if let Expr::MethodCallExpr {
             receiver,
@@ -1321,23 +1320,22 @@ impl<'p> Lowering<'p> {
             args,
             ..
         } = e
+            && let Some(layout) = self.layout_of(receiver)
         {
-            if let Some(layout) = self.layout_of(receiver) {
-                let mut stmts = Vec::new();
-                let vector = std::mem::replace(&mut **receiver, Expr::UnitLit(span));
-                let id = self.bind_vector(vector, &layout, "recv", &mut stmts);
-                let args = std::mem::take(args);
-                let value = self.vector_method(id, method, args, span, &mut stmts);
-                *e = value.unwrap_or_else(|| refused_method(method, &layout, span));
-                self.run_before(stmts, e);
-                return;
-            }
+            let mut stmts = Vec::new();
+            let vector = std::mem::replace(&mut **receiver, Expr::UnitLit(span));
+            let id = self.bind_vector(vector, &layout, "recv", &mut stmts);
+            let args = std::mem::take(args);
+            let value = self.vector_method(id, method, args, span, &mut stmts);
+            *e = value.unwrap_or_else(|| refused_method(method, &layout, span));
+            self.run_before(stmts, e);
+            return;
         }
-        if is_constructor(e) || self.signature(e).is_some_and(|sig| sig.returned.is_some()) {
-            if let Some(layout) = self.layout_of(e) {
-                *e = refusal("this use of a vector of", &layout, span);
-                return;
-            }
+        if (is_constructor(e) || self.signature(e).is_some_and(|sig| sig.returned.is_some()))
+            && let Some(layout) = self.layout_of(e)
+        {
+            *e = refusal("this use of a vector of", &layout, span);
+            return;
         }
         self.call(e);
     }

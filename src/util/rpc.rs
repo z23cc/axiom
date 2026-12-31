@@ -1,6 +1,6 @@
 //! JSON-RPC 2.0 as the language server and the MCP server speak it.
 
-use crate::json::{self, esc, Value};
+use crate::json::{self, Value, esc};
 use std::fmt;
 use std::io::{self, BufRead, Read};
 
@@ -219,11 +219,11 @@ fn check_value(schema: &Value, value: &Value) -> Result<(), String> {
             _ => format!("is not of type {wanted}"),
         });
     }
-    if let Some(choices) = schema.get("enum").and_then(Value::as_array) {
-        if !choices.contains(value) {
-            let choices: Vec<String> = choices.iter().map(Value::to_string).collect();
-            return Err(format!("is not one of {}", choices.join(", ")));
-        }
+    if let Some(choices) = schema.get("enum").and_then(Value::as_array)
+        && !choices.contains(value)
+    {
+        let choices: Vec<String> = choices.iter().map(Value::to_string).collect();
+        return Err(format!("is not one of {}", choices.join(", ")));
     }
     let limit = |key| schema.get(key).and_then(Value::as_u64);
     let size = match value {

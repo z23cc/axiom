@@ -1,8 +1,7 @@
 //! A string has its own length and characters, also at an address where another string was before.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{runs, ENGINES};
+use crate::engines;
+use crate::support;
+use engines::{ENGINES, runs};
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
 const FIND_BYTE_NATIVE: &[&[&str]] = &[

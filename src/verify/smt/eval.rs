@@ -4,7 +4,7 @@ use super::drops::mentions_any;
 use super::*;
 use crate::opt::drop_pass::is_element_drop;
 use crate::verify::builtins;
-use crate::verify::expr_ty::{vec_elem_ty, view_receiver, TryKind};
+use crate::verify::expr_ty::{TryKind, vec_elem_ty, view_receiver};
 
 // Fold only closed expressions whose every intermediate is identical in the
 // signed and unsigned word domains. Never evaluate calls in the verifier.
@@ -322,7 +322,9 @@ impl<'a> SmtBuilder<'a> {
         self.unsupported_reason = Some(if self.call_graph.clause_calls_itself(callee) {
             format!("a condition of `{callee}` calls `{callee}`")
         } else {
-            format!("a clause calls `{callee}`, which is not known to end: write `decreases` for it and for each loop that it can reach")
+            format!(
+                "a clause calls `{callee}`, which is not known to end: write `decreases` for it and for each loop that it can reach"
+            )
         });
         None
     }
@@ -1299,19 +1301,21 @@ impl<'a> SmtBuilder<'a> {
 
         // Verify termination measure (`decreases`) on recursive self-calls!
         let mut recursion_ends = false;
-        if self.mode == Mode::Runs && callee == self.cur_fn_name {
-            if let (Some(dec_expr), Some(entry_dec)) = (
+        if self.mode == Mode::Runs
+            && callee == self.cur_fn_name
+            && let (Some(dec_expr), Some(entry_dec)) = (
                 self.cur_fn_decreases.clone(),
                 self.entry_decreases_smt.clone(),
-            ) {
-                let mut rec_state = state.clone();
-                for (p, v) in callee_fn.params.iter().zip(eval_args.iter()) {
-                    rec_state.vars.insert(p.name.clone(), v.clone());
-                }
-                let rec_snap = rec_state.clone();
-                if let Some(dsmt) = self.eval_measure(&dec_expr, &mut rec_state, &rec_snap) {
-                    let measure = fmt::format_expr(&dec_expr);
-                    self.prove(
+            )
+        {
+            let mut rec_state = state.clone();
+            for (p, v) in callee_fn.params.iter().zip(eval_args.iter()) {
+                rec_state.vars.insert(p.name.clone(), v.clone());
+            }
+            let rec_snap = rec_state.clone();
+            if let Some(dsmt) = self.eval_measure(&dec_expr, &mut rec_state, &rec_snap) {
+                let measure = fmt::format_expr(&dec_expr);
+                self.prove(
                         format!("termination `decreases {measure}` at recursive call `{callee}`"),
                         format!("termination_not_decreasing({callee})"),
                         format!("(and (>= {dsmt} 0) (< {dsmt} {entry_dec}))"),
@@ -1320,9 +1324,8 @@ impl<'a> SmtBuilder<'a> {
                         )],
                         state,
                     );
-                }
-                recursion_ends = true;
             }
+            recursion_ends = true;
         }
         let params = callee_fn.params.iter().map(|p| p.name.clone());
         let entry_vars: BTreeMap<_, _> = params.zip(eval_args).collect();
@@ -1472,16 +1475,14 @@ impl<'a> SmtBuilder<'a> {
                         }
                     };
                 }
-                if ok {
-                    if let Some(res) = merged {
-                        for a in extra_assumps {
-                            if !state.assumptions.contains(&a) {
-                                state.assumptions.push(a);
-                            }
+                if ok && let Some(res) = merged {
+                    for a in extra_assumps {
+                        if !state.assumptions.contains(&a) {
+                            state.assumptions.push(a);
                         }
-                        self.end_takes(&callee_fn.params, args, state);
-                        return Some(res);
                     }
+                    self.end_takes(&callee_fn.params, args, state);
+                    return Some(res);
                 }
             }
         }
@@ -1966,19 +1967,14 @@ impl<'a> SmtBuilder<'a> {
                         Some(SymVal::wrapped(num_ty, &format!("(bv2int {bits})")))
                     }
                     BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
-                        if *op == BinOp::BitAnd {
-                            if let Expr::IntLit(mask, _) = rhs.as_ref() {
-                                if *mask > 0
-                                    && *mask <= u64::MAX as i128
-                                    && (num_ty == TypeExpr::U64 || *mask <= i64::MAX as i128)
-                                    && (*mask & (*mask + 1)) == 0
-                                {
-                                    return Some(SymVal::Int(
-                                        format!("(mod {ls} {})", *mask + 1),
-                                        num_ty,
-                                    ));
-                                }
-                            }
+                        if *op == BinOp::BitAnd
+                            && let Expr::IntLit(mask, _) = rhs.as_ref()
+                            && *mask > 0
+                            && *mask <= u64::MAX as i128
+                            && (num_ty == TypeExpr::U64 || *mask <= i64::MAX as i128)
+                            && (*mask & (*mask + 1)) == 0
+                        {
+                            return Some(SymVal::Int(format!("(mod {ls} {})", *mask + 1), num_ty));
                         }
                         let op = match op {
                             BinOp::BitAnd => "bvand",
@@ -2008,14 +2004,14 @@ impl<'a> SmtBuilder<'a> {
                 expr: inner, field, ..
             } => {
                 // Handle TableIndex.field directly via SMT Array theory!
-                if let Expr::TableIndex { table, key, .. } = inner.as_ref() {
-                    if self.tables.contains_key(table) {
-                        let kval = self.eval_expr(key, state, initial)?;
-                        let ksmt = kval.smt_expr()?;
-                        let human_key = self.label(key);
-                        self.require_row(table, &ksmt, &human_key, state)?;
-                        return self.select_cell(table, field, &ksmt, key, state);
-                    }
+                if let Expr::TableIndex { table, key, .. } = inner.as_ref()
+                    && self.tables.contains_key(table)
+                {
+                    let kval = self.eval_expr(key, state, initial)?;
+                    let ksmt = kval.smt_expr()?;
+                    let human_key = self.label(key);
+                    self.require_row(table, &ksmt, &human_key, state)?;
+                    return self.select_cell(table, field, &ksmt, key, state);
                 }
                 let base = self.eval_expr(inner, state, initial)?;
                 match base {
@@ -2070,10 +2066,10 @@ impl<'a> SmtBuilder<'a> {
                     && (method.starts_with("new") || method.starts_with("with_capacity"))
                 {
                     let ty = self.types.expr_ty(expr, &state.var_tys());
-                    if let Some(TypeExpr::Named(ty)) = ty {
-                        if let Some(empty) = self.empty_container(&ty) {
-                            return Some(empty);
-                        }
+                    if let Some(TypeExpr::Named(ty)) = ty
+                        && let Some(empty) = self.empty_container(&ty)
+                    {
+                        return Some(empty);
                     }
                 }
                 if let Some(recv_val @ (SymVal::Vec { .. } | SymVal::Map { .. })) =
@@ -2135,43 +2131,44 @@ impl<'a> SmtBuilder<'a> {
                 args,
                 ..
             } => {
-                if method == "sum" && args.is_empty() {
-                    if let Expr::MethodCall {
+                if method == "sum"
+                    && args.is_empty()
+                    && let Expr::MethodCall {
                         receiver: owner,
                         method: ctor,
                         args: bounds,
                         ..
                     } = receiver.as_ref()
-                    {
-                        if owner == "Range" && ctor == "new" && !state.vars.contains_key(owner) {
-                            let [first, end] =
-                                self.eval_args(bounds, state, initial)?.try_into().ok()?;
-                            return self.range_sum(first, end, state);
-                        }
-                    }
+                    && owner == "Range"
+                    && ctor == "new"
+                    && !state.vars.contains_key(owner)
+                {
+                    let [first, end] = self.eval_args(bounds, state, initial)?.try_into().ok()?;
+                    return self.range_sum(first, end, state);
                 }
-                if method == "count" && args.is_empty() {
-                    if let Some(count) = self.occurrence_count(receiver, state) {
-                        return Some(count);
-                    }
+                if method == "count"
+                    && args.is_empty()
+                    && let Some(count) = self.occurrence_count(receiver, state)
+                {
+                    return Some(count);
                 }
                 if let Some(query) = self.range_query(receiver, method, args, state) {
                     return Some(query);
                 }
                 // A specification view projects the current symbolic array.
-                if let Some(name) = view_receiver(receiver, method, args) {
-                    if let Some(SymVal::Vec { .. } | SymVal::Map { .. }) = state.vars.get(name) {
-                        let values = self.eval_args(args, state, initial)?;
-                        let (value, _) = self.container_method(
-                            state.vars.get(name)?.clone(),
-                            name,
-                            method,
-                            args,
-                            state,
-                            values,
-                        )?;
-                        return Some(value);
-                    }
+                if let Some(name) = view_receiver(receiver, method, args)
+                    && let Some(SymVal::Vec { .. } | SymVal::Map { .. }) = state.vars.get(name)
+                {
+                    let values = self.eval_args(args, state, initial)?;
+                    let (value, _) = self.container_method(
+                        state.vars.get(name)?.clone(),
+                        name,
+                        method,
+                        args,
+                        state,
+                        values,
+                    )?;
+                    return Some(value);
                 }
                 let recv_val = self.eval_expr(receiver, state, initial)?;
                 let values = self.eval_args(args, state, initial)?;
@@ -2327,62 +2324,58 @@ impl<'a> SmtBuilder<'a> {
         cur: &mut SymState,
         initial: &SymState,
     ) -> Option<Vec<(SymState, SymVal)>> {
-        if let Expr::Call { callee, args, .. } = inner {
-            if self.inline_depth < 4 && callee != &self.cur_fn_name {
-                if let Some(callee_fn) = self.called_fn(callee, cur) {
-                    if callee_fn.requires.is_empty()
-                        && callee_fn.ensures.is_empty()
-                        && callee_fn.fails.is_empty()
-                        && self.types.classify_try_ty(&callee_fn.ret_ty).is_some()
-                    {
-                        let eval_args = self.eval_args(args, cur, initial)?;
-                        let eval_args = self.conform_args(&callee_fn.params, eval_args);
-                        self.refine_args(callee, &callee_fn.params, &eval_args, cur)?;
-                        let params = callee_fn.params.iter().map(|p| p.name.clone());
-                        let entry_vars: BTreeMap<_, _> = params.zip(eval_args).collect();
-                        let saved_ret_ty =
-                            std::mem::replace(&mut self.cur_fn_ret_ty, callee_fn.ret_ty.clone());
-                        let previous_source = self.source;
-                        self.source = self.sources.get(drops::display_callee(&callee_fn).as_ref());
-                        self.inline_depth += 1;
-                        let sub_state = cur.enter_fn(&callee_fn.params, entry_vars);
-                        let sub_init = sub_state.clone();
-                        let mut sub_paths = Vec::new();
-                        let complete = self.exec_stmts(
-                            &callee_fn.body.stmts,
-                            callee_fn.body.tail.as_deref(),
-                            sub_state,
-                            &sub_init,
-                            &mut sub_paths,
-                        );
-                        self.inline_depth -= 1;
-                        self.source = previous_source;
-                        self.cur_fn_ret_ty = saved_ret_ty;
-                        complete?;
-                        if (1..=MAX_PATHS).contains(&sub_paths.len())
-                            && sub_paths
-                                .iter()
-                                .all(|p| !p.failed && p.return_val.is_some())
-                        {
-                            let mut out = Vec::with_capacity(sub_paths.len());
-                            for mut p in sub_paths {
-                                p.leave_scope(0);
-                                let mut next = cur.clone();
-                                next.path_conds = std::mem::take(&mut p.path_conds);
-                                let returned = p.return_val.take()?;
-                                self.write_back(&callee_fn.params, args, p, &mut next)?;
-                                let rv = self.conform(returned, &callee_fn.ret_ty);
-                                out.push((next, rv));
-                            }
-                            return Some(out);
-                        }
-                        // The arguments have already been evaluated. Never execute them twice.
-                        self.unsupported_reason =
-                            Some(format!("unsupported return paths in `{callee}?`"));
-                        return None;
-                    }
+        if let Expr::Call { callee, args, .. } = inner
+            && self.inline_depth < 4
+            && callee != &self.cur_fn_name
+            && let Some(callee_fn) = self.called_fn(callee, cur)
+            && callee_fn.requires.is_empty()
+            && callee_fn.ensures.is_empty()
+            && callee_fn.fails.is_empty()
+            && self.types.classify_try_ty(&callee_fn.ret_ty).is_some()
+        {
+            let eval_args = self.eval_args(args, cur, initial)?;
+            let eval_args = self.conform_args(&callee_fn.params, eval_args);
+            self.refine_args(callee, &callee_fn.params, &eval_args, cur)?;
+            let params = callee_fn.params.iter().map(|p| p.name.clone());
+            let entry_vars: BTreeMap<_, _> = params.zip(eval_args).collect();
+            let saved_ret_ty = std::mem::replace(&mut self.cur_fn_ret_ty, callee_fn.ret_ty.clone());
+            let previous_source = self.source;
+            self.source = self.sources.get(drops::display_callee(&callee_fn).as_ref());
+            self.inline_depth += 1;
+            let sub_state = cur.enter_fn(&callee_fn.params, entry_vars);
+            let sub_init = sub_state.clone();
+            let mut sub_paths = Vec::new();
+            let complete = self.exec_stmts(
+                &callee_fn.body.stmts,
+                callee_fn.body.tail.as_deref(),
+                sub_state,
+                &sub_init,
+                &mut sub_paths,
+            );
+            self.inline_depth -= 1;
+            self.source = previous_source;
+            self.cur_fn_ret_ty = saved_ret_ty;
+            complete?;
+            if (1..=MAX_PATHS).contains(&sub_paths.len())
+                && sub_paths
+                    .iter()
+                    .all(|p| !p.failed && p.return_val.is_some())
+            {
+                let mut out = Vec::with_capacity(sub_paths.len());
+                for mut p in sub_paths {
+                    p.leave_scope(0);
+                    let mut next = cur.clone();
+                    next.path_conds = std::mem::take(&mut p.path_conds);
+                    let returned = p.return_val.take()?;
+                    self.write_back(&callee_fn.params, args, p, &mut next)?;
+                    let rv = self.conform(returned, &callee_fn.ret_ty);
+                    out.push((next, rv));
                 }
+                return Some(out);
             }
+            // The arguments have already been evaluated. Never execute them twice.
+            self.unsupported_reason = Some(format!("unsupported return paths in `{callee}?`"));
+            return None;
         }
         let v = self.eval_expr(inner, cur, initial)?;
         Some(vec![(cur.clone(), v)])

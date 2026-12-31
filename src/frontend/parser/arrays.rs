@@ -3,7 +3,7 @@
 use super::*;
 use crate::opt::generic_types::parse_generic_inst_str;
 use crate::opt::walk::{self, Part};
-use crate::verify::expr_ty::{pipeline_elem_ty, vec_elem_ty, DeclaredTypes};
+use crate::verify::expr_ty::{DeclaredTypes, pipeline_elem_ty, vec_elem_ty};
 
 // Expansion creates one field per element and one leaf per dynamic access.
 const MAX_LEN: usize = 4096;

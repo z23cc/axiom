@@ -1,7 +1,5 @@
-#[allow(dead_code)]
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -45,7 +43,9 @@ fn target(name: &str) -> PathBuf {
 
 // Keep each main under the interpreter's step limit. Its result identifies the first failed check.
 fn check(name: &str, body: &str) {
-    let source = format!("pure module demo\nimport core;\nfn main() -> u64 {{\nlet mut kv = Kv.new();\n{body}\n0\n}}");
+    let source = format!(
+        "pure module demo\nimport core;\nfn main() -> u64 {{\nlet mut kv = Kv.new();\n{body}\n0\n}}"
+    );
     for args in engines::ENGINES.iter().copied().chain([NATIVE]) {
         let (out, err) = support::workspace(&source, FILES, args, 0);
         if args.contains(&"--jit") {

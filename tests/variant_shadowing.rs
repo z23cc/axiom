@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 use serde_json::Value;
 
 fn check(body: &str, exit: i32) -> Value {

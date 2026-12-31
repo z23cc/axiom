@@ -1,4 +1,4 @@
-use super::{deprecation, Package};
+use super::{Package, deprecation};
 use std::{collections::BTreeMap, fmt::Write};
 
 fn escape(text: &str) -> String {

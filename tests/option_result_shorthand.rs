@@ -1,6 +1,5 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -436,7 +435,9 @@ fn shorthand_and_full_syntax_prove_the_same_contract() {
             .map(|(status, _)| status.trim().to_owned())
             .unwrap_or_else(|| panic!("{out}"))
     }
-    let full = verdict("let y = new Option<u64>.Some { value: x }; match y { Option<u64>.Some as s => s.value, Option<u64>.None => 0, }");
+    let full = verdict(
+        "let y = new Option<u64>.Some { value: x }; match y { Option<u64>.Some as s => s.value, Option<u64>.None => 0, }",
+    );
     let short = verdict("let y = Some(x); match y { Some(v) => v, None => 0, }");
     assert!(full.contains("Proven"), "{full}");
     assert_eq!(short, full);
@@ -584,14 +585,18 @@ fn unions_reject_ambiguous_values_patterns_and_unrelated_payloads() {
         ("str", "Some(true)", "TYPE_MISMATCH", "found `Some` of bool"),
     ] {
         refused(
-            &format!("fn f(x: Option<u64> | Option<{other}>) -> u64 {{ 42 }}\nfn main() -> u64 {{ f({arg}) }}"),
+            &format!(
+                "fn f(x: Option<u64> | Option<{other}>) -> u64 {{ 42 }}\nfn main() -> u64 {{ f({arg}) }}"
+            ),
             code,
             message,
         );
     }
     for pattern in ["Some(v)", "Some"] {
         refused(
-            &format!("fn f(x: Option<u64> | Option<str>) -> u64 {{ match x {{ {pattern} => 1, _ => 0 }} }}"),
+            &format!(
+                "fn f(x: Option<u64> | Option<str>) -> u64 {{ match x {{ {pattern} => 1, _ => 0 }} }}"
+            ),
             "CANNOT_INFER_TYPE",
             "`Some` is ambiguous",
         );

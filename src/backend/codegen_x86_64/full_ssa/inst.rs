@@ -627,14 +627,12 @@ impl X86Emitter {
                             ));
                         }
                     }
-                    if produced_f64 {
-                        if let Some((fc, rr)) = fp_state {
-                            let xreg = 8u8 + (*rr % 6) as u8;
-                            *rr += 1;
-                            self.emit(&[0xf2, 0x44, 0x0f, 0x10, 0xc0 | ((xreg - 8) << 3)]);
-                            fc.retain(|&(v, r)| v != inst.id && r != xreg);
-                            fc.push((inst.id, xreg));
-                        }
+                    if produced_f64 && let Some((fc, rr)) = fp_state {
+                        let xreg = 8u8 + (*rr % 6) as u8;
+                        *rr += 1;
+                        self.emit(&[0xf2, 0x44, 0x0f, 0x10, 0xc0 | ((xreg - 8) << 3)]);
+                        fc.retain(|&(v, r)| v != inst.id && r != xreg);
+                        fc.push((inst.id, xreg));
                     }
                 } else {
                     self.emit_load_val_word_rax(layout, *lhs, 0);
@@ -792,11 +790,11 @@ impl X86Emitter {
                             self.emit_store_rbp_neg_retreg(base - k * 8, k);
                         }
                     }
-                } else if ret_w > 4 {
-                    if let Some(&base) = layout.val_offs.get(&inst.id) {
-                        for k in 0..ret_w {
-                            self.reg_cache.invalidate_off(base - k * 8);
-                        }
+                } else if ret_w > 4
+                    && let Some(&base) = layout.val_offs.get(&inst.id)
+                {
+                    for k in 0..ret_w {
+                        self.reg_cache.invalidate_off(base - k * 8);
                     }
                 }
             }

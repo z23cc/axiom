@@ -186,15 +186,14 @@ impl<'a> Interpreter<'a> {
                 },
                 ..
             } = stmt
+                && matches!(method.as_str(), "__drop" | "__retain")
             {
-                if matches!(method.as_str(), "__drop" | "__retain") {
-                    match env.get(receiver) {
-                        Some(v) if method == "__drop" => self.world.release(v),
-                        Some(v) => self.world.retain(v),
-                        None => {}
-                    }
-                    continue;
+                match env.get(receiver) {
+                    Some(v) if method == "__drop" => self.world.release(v),
+                    Some(v) => self.world.retain(v),
+                    None => {}
                 }
+                continue;
             }
             if self.depth == 1 && self.world.test_site.is_some() {
                 self.world.test_site = Some(crate::runtime::coverage::statement_span(stmt));

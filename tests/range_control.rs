@@ -2,7 +2,9 @@ use axiom::acp::analyze_source;
 use axiom::smt::VerifyStatus;
 
 fn verify(body: &str, claim: &str) -> VerifyStatus {
-    let src=format!("module guards\nfn visit(x:u64) -> u64 requires {{ x <= 100 }} ensures |r| {{ {claim} }} {{ let mut s:u64 = 0; {body} s }}");
+    let src = format!(
+        "module guards\nfn visit(x:u64) -> u64 requires {{ x <= 100 }} ensures |r| {{ {claim} }} {{ let mut s:u64 = 0; {body} s }}"
+    );
     let r = analyze_source(&src).unwrap();
     assert!(!r.tier0.has_errors(), "{src}: {:?}", r.tier0.diagnostics);
     r.tier1[0].status.clone()

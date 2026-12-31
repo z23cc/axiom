@@ -561,7 +561,9 @@ impl Checker<'_> {
         f: &FnDef,
         span: Span,
     ) -> bool {
-        let advice = format!("read the data you need from '{name}' before the change, or borrow the element again in a variable with a new name afterward");
+        let advice = format!(
+            "read the data you need from '{name}' before the change, or borrow the element again in a variable with a new name afterward"
+        );
         self.refuse_expired(name, id, advice, f, span)
     }
 
@@ -586,7 +588,9 @@ impl Checker<'_> {
         let Some(Expired { what, line }) = self.moves.loans.expired.get(&id) else {
             return false;
         };
-        let message = format!("cannot use '{name}' because `{what}` on line {line} may have dropped its borrowed element");
+        let message = format!(
+            "cannot use '{name}' because `{what}` on line {line} may have dropped its borrowed element"
+        );
         self.error("DROP_EXPIRED_BORROW", &f.name, span, message, vec![advice]);
         true
     }

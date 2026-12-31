@@ -1,5 +1,4 @@
-#[path = "support/temp.rs"]
-mod temp;
+use crate::temp;
 
 use std::fs;
 use std::process::Command;

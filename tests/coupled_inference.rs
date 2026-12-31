@@ -109,10 +109,12 @@ fn reject_overflow_in_the_annotation_even_when_the_final_sum_fits() {
     let check = analyze_source(&explicit).unwrap();
     let proof = &check.tier1[0];
     assert_eq!(proof.status, VerifyStatus::ProofFailed);
-    assert!(proof
-        .counterexample
-        .as_ref()
-        .unwrap()
-        .fault
-        .starts_with("u64_overflow"));
+    assert!(
+        proof
+            .counterexample
+            .as_ref()
+            .unwrap()
+            .fault
+            .starts_with("u64_overflow")
+    );
 }

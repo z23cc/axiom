@@ -5,7 +5,7 @@
 //! pointers so both Apple Silicon ARM64 `MAP_JIT` and Linux x86_64 `mmap(RWX)` JIT can invoke
 //! full native collections & GPU kernels in **< 1 ms compile time with ZERO LLVM / clang / ld**!
 
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{CStr, c_char, c_void};
 
 /// The same constants as in runtime/axiom_core.c.
 const AX_FAULT_TEXT: usize = 128;
@@ -51,7 +51,7 @@ impl From<JitError> for String {
     }
 }
 
-extern "C" {
+unsafe extern "C" {
     fn axiom_checked_entry(
         entry: extern "C" fn(*mut c_void) -> u64,
         ctx: *mut c_void,
@@ -431,8 +431,10 @@ pub(crate) fn format_f64(value: f64) -> String {
 /// The C invocation drains child tasks before returning. The caller
 /// can then unmap its code on both the success and error paths.
 pub(crate) unsafe fn run_code(code: *const c_void) -> Result<u64, JitError> {
-    let entry = std::mem::transmute::<*const c_void, extern "C" fn(*mut c_void) -> u64>(code);
-    checked_entry(entry, std::ptr::null_mut())
+    unsafe {
+        let entry = std::mem::transmute::<*const c_void, extern "C" fn(*mut c_void) -> u64>(code);
+        checked_entry(entry, std::ptr::null_mut())
+    }
 }
 
 fn checked_entry(

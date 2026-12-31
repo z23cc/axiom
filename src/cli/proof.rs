@@ -4,10 +4,10 @@
 use super::flag_val;
 use crate::alethe;
 use crate::sha256::sha256_hex;
-use crate::smt::{proof, VerifyStatus};
+use crate::smt::{VerifyStatus, proof};
 use crate::workspace::LoadedWorkspace;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, io::Write, path::Path, process::Command};
 
 const FORMAT: &str = "axiom-alethe-1";
@@ -400,7 +400,9 @@ mod tests {
                 .unwrap()
                 .strip_suffix(')')
                 .unwrap();
-            let query = format!("(set-logic QF_LIA)\n(declare-const x Int)\n(declare-const y Int)\n(declare-const p Bool)\n(assert (not {conclusion}))\n(check-sat)\n");
+            let query = format!(
+                "(set-logic QF_LIA)\n(declare-const x Int)\n(declare-const y Int)\n(declare-const p Bool)\n(assert (not {conclusion}))\n(check-sat)\n"
+            );
             assert_eq!(
                 crate::z3_pool::query_z3(&query, None).unwrap().status,
                 "unsat",

@@ -2,12 +2,12 @@ use super::Coverage;
 use crate::ast::*;
 use crate::fmt;
 use crate::opt::generic_types::written_types;
-use crate::opt::mono::{lower_with_drops, Target};
+use crate::opt::mono::{Target, lower_with_drops};
 use crate::smt::index::Node;
 use crate::stdlib::ForeignPtr;
 use crate::verify::expr_ty::DeclaredTypes;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ffi::{c_void, CStr};
+use std::ffi::{CStr, c_void};
 use std::sync::Arc;
 
 mod closures;
@@ -583,20 +583,20 @@ impl<'a> Interpreter<'a> {
         } else {
             None
         };
-        if let Some(ref mk) = memo_key {
-            if let Some(cached) = self.memo_cache.get(mk) {
-                return Ok(cached.clone());
-            }
+        if let Some(ref mk) = memo_key
+            && let Some(cached) = self.memo_cache.get(mk)
+        {
+            return Ok(cached.clone());
         }
 
         let mut env: BTreeMap<String, Value> = BTreeMap::new();
         for (p, val) in f.params.iter().zip(args.iter()) {
             env.insert(p.name.clone(), self.conform_in(&f, val.clone(), &p.ty));
         }
-        if let Some(events) = &mut self.world.sandbox {
-            if events.len() < 128 {
-                events.push(format!("{}:call {:.96}", self.world.steps, name));
-            }
+        if let Some(events) = &mut self.world.sandbox
+            && events.len() < 128
+        {
+            events.push(format!("{}:call {:.96}", self.world.steps, name));
         }
         if self.world.trace_enabled {
             self.world
@@ -624,17 +624,17 @@ impl<'a> Interpreter<'a> {
 
         // Write back `mut` parameters (Mutable Value Semantics inout!)
         for (idx, p) in f.params.iter().enumerate() {
-            if p.mode == ParamMode::Mut {
-                if let Some(updated) = env.get(&p.name) {
-                    args[idx] = updated.clone();
-                }
+            if p.mode == ParamMode::Mut
+                && let Some(updated) = env.get(&p.name)
+            {
+                args[idx] = updated.clone();
             }
         }
 
-        if let Some(mk) = memo_key {
-            if !self.value_needs_drop(&ret_val) {
-                self.memo_cache.insert(mk, ret_val.clone());
-            }
+        if let Some(mk) = memo_key
+            && !self.value_needs_drop(&ret_val)
+        {
+            self.memo_cache.insert(mk, ret_val.clone());
         }
         Ok(ret_val)
     }

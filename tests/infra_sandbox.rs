@@ -1,9 +1,9 @@
 //! Exercise the sandbox through the CLI and the sessions test worker.
 #![cfg(unix)]
 
-mod support;
+use crate::support;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};

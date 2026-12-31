@@ -291,10 +291,11 @@ impl Checker<'_> {
                 ));
             }
             let is_whole = matches!(Self::peel_transparent_expr(value), Expr::Var(..));
-            if let TypeExpr::Named(owner) = self.resolve_alias(ty) {
-                if is_whole && builtins::lookup(owner, "slice", false).is_some() {
-                    advice.push(format!("or change a copy: `{name}.slice(0, {name}.len())`"));
-                }
+            if let TypeExpr::Named(owner) = self.resolve_alias(ty)
+                && is_whole
+                && builtins::lookup(owner, "slice", false).is_some()
+            {
+                advice.push(format!("or change a copy: `{name}.slice(0, {name}.len())`"));
             }
             self.error(
                 "MVS_IMMUTABLE_BORROW_AS_MUT",
@@ -352,7 +353,7 @@ impl Checker<'_> {
     ) -> Option<&'e Expr> {
         let is_copied = match self.resolve_alias(ty) {
             TypeExpr::Secret(_, ty) | TypeExpr::Tainted(ty) => {
-                return self.copied_element(part, ty, env)
+                return self.copied_element(part, ty, env);
             }
             TypeExpr::Named(name) => {
                 self.structs.contains_key(name) || self.typestates.contains_key(name)
@@ -415,16 +416,16 @@ impl Checker<'_> {
                     .or_default()
                     .push(parameter(f, name));
             }
-        } else if let Some(element) = self.element(part, env) {
-            if self.copied_element(part, ty, env).is_none() {
-                self.replacements.elements.push((
-                    parameter(callee, &param.name),
-                    part.clone(),
-                    element.clone(),
-                    f.name.clone(),
-                    arg.span,
-                ));
-            }
+        } else if let Some(element) = self.element(part, env)
+            && self.copied_element(part, ty, env).is_none()
+        {
+            self.replacements.elements.push((
+                parameter(callee, &param.name),
+                part.clone(),
+                element.clone(),
+                f.name.clone(),
+                arg.span,
+            ));
         }
     }
 

@@ -18,10 +18,12 @@ fn make(n: u64, a: u64, b: u64, c: u64, d: u64) -> Vec<u64> {
 fn local_boundaries_partition_points_and_equal_ranges() {
     let report = infer_specs_source(EXAMPLE).unwrap();
     assert_eq!((report.proven_before, report.proven_after), (0, 4));
-    assert!(report
-        .inferred
-        .iter()
-        .all(|c| c.kind == "invariant" && c.z3_proven));
+    assert!(
+        report
+            .inferred
+            .iter()
+            .all(|c| c.kind == "invariant" && c.z3_proven)
+    );
     let again = infer_specs_source(&report.annotated_source).unwrap();
     assert!(again.inferred.is_empty());
     assert_eq!(again.annotated_source, report.annotated_source);

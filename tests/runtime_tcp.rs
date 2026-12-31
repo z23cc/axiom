@@ -1,13 +1,12 @@
 //! Exercise the native event loop on ephemeral loopback ports.
-#[path = "support/process.rs"]
-mod process;
+use crate::support::process;
 
 use axiom as _; // Link the runtime built by build.rs.
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{CString, c_char, c_void};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::process::Command;
-use std::sync::{mpsc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 

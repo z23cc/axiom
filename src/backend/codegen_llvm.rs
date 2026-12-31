@@ -6,8 +6,8 @@ mod repr;
 mod ssa;
 
 use crate::ast::*;
-use crate::backend::codegen_metal::{compile_gpu_fn, GpuKernelBody};
-use crate::opt::egraph::{optimize_module_for_codegen, OptStats};
+use crate::backend::codegen_metal::{GpuKernelBody, compile_gpu_fn};
+use crate::opt::egraph::{OptStats, optimize_module_for_codegen};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -865,10 +865,10 @@ pub fn link_llvm_ir_with_runtime_level(
 }
 
 pub(super) fn ensure_output_dir(out_bin: &Path) -> Result<(), String> {
-    if let Some(parent) = out_bin.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {}", e))?;
-        }
+    if let Some(parent) = out_bin.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {}", e))?;
     }
     Ok(())
 }
@@ -1562,19 +1562,17 @@ impl LlvmCodegen<'_> {
     }
 
     fn box_ty_to_i64(&mut self, reg: &str, ty: &TypeExpr, ir: &mut String) -> String {
-        if let TypeExpr::Named(sn) = ty {
-            if let Some(sd) = self.structs.get(sn.as_str()) {
-                if sd.fields.len() == 1
-                    && matches!(&sd.fields[0].ty, TypeExpr::Named(p) if p == "Ptr")
-                {
-                    let p = self.tmp();
-                    let t = self.tmp();
-                    ir.push_str(&format!(
-                        "  {p} = extractvalue %struct.{sn} {reg}, 0\n  {t} = ptrtoint ptr {p} to i64\n"
-                    ));
-                    return t;
-                }
-            }
+        if let TypeExpr::Named(sn) = ty
+            && let Some(sd) = self.structs.get(sn.as_str())
+            && sd.fields.len() == 1
+            && matches!(&sd.fields[0].ty, TypeExpr::Named(p) if p == "Ptr")
+        {
+            let p = self.tmp();
+            let t = self.tmp();
+            ir.push_str(&format!(
+                "  {p} = extractvalue %struct.{sn} {reg}, 0\n  {t} = ptrtoint ptr {p} to i64\n"
+            ));
+            return t;
         }
         match self.llvm_ty(ty).as_str() {
             "i64" => reg.to_string(),
@@ -1598,19 +1596,17 @@ impl LlvmCodegen<'_> {
     }
 
     fn unbox_i64_to_ty(&mut self, reg: &str, ty: &TypeExpr, ir: &mut String) -> String {
-        if let TypeExpr::Named(sn) = ty {
-            if let Some(sd) = self.structs.get(sn.as_str()) {
-                if sd.fields.len() == 1
-                    && matches!(&sd.fields[0].ty, TypeExpr::Named(p) if p == "Ptr")
-                {
-                    let p = self.tmp();
-                    let t = self.tmp();
-                    ir.push_str(&format!(
+        if let TypeExpr::Named(sn) = ty
+            && let Some(sd) = self.structs.get(sn.as_str())
+            && sd.fields.len() == 1
+            && matches!(&sd.fields[0].ty, TypeExpr::Named(p) if p == "Ptr")
+        {
+            let p = self.tmp();
+            let t = self.tmp();
+            ir.push_str(&format!(
                         "  {p} = inttoptr i64 {reg} to ptr\n  {t} = insertvalue %struct.{sn} undef, ptr {p}, 0\n"
                     ));
-                    return t;
-                }
-            }
+            return t;
         }
         if *ty == TypeExpr::Str {
             let empty = self.intern_str("");

@@ -1,7 +1,7 @@
 use super::navigation::path_to_file_uri;
 use super::*;
 use crate::json::esc;
-use serde_json::{json, Value as Json};
+use serde_json::{Value as Json, json};
 
 const SAMPLE: &str = r#"module lsp_demo
 
@@ -493,7 +493,9 @@ fn rename_marked(
 fn definition_and_rename_count_columns_in_utf16() {
     let uri = "file:///columns.ax";
     let program = |s: &str, a: &str| {
-        format!("module m\nfn main() -> u64 {{ let s = \"{s}\"; let {a} = 5; let b = 7; {a} * 10 + b }}\n")
+        format!(
+            "module m\nfn main() -> u64 {{ let s = \"{s}\"; let {a} = 5; let b = 7; {a} * 10 + b }}\n"
+        )
     };
     let mut found = Vec::new();
     let mut expected = Vec::new();
@@ -631,16 +633,28 @@ fn rename_refuses_a_name_that_another_module_uses() {
     for (files, new, message) in [
         (
             &[
-                ("main.ax", "module main\nimport a;\nfn main() -> u64 { let @foo = 1; foo + foo(5) }"),
-                ("a.ax", "module a\npub fn foo(x: u64) -> u64 { x + 100 }\npub fn count(x: u64) -> u64 { x * 999 }"),
+                (
+                    "main.ax",
+                    "module main\nimport a;\nfn main() -> u64 { let @foo = 1; foo + foo(5) }",
+                ),
+                (
+                    "a.ax",
+                    "module a\npub fn foo(x: u64) -> u64 { x + 100 }\npub fn count(x: u64) -> u64 { x * 999 }",
+                ),
             ][..],
             "count",
             "a module here defines 'count'",
         ),
         (
             &[
-                ("main.ax", "module main\nimport a;\nfn main() -> u64 { let @n = 1; n + foo(5) }"),
-                ("a.ax", "module a\npub fn foo(x: u64) -> u64 { x }\npub fn count(x: u64) -> u64 { x * 999 }"),
+                (
+                    "main.ax",
+                    "module main\nimport a;\nfn main() -> u64 { let @n = 1; n + foo(5) }",
+                ),
+                (
+                    "a.ax",
+                    "module a\npub fn foo(x: u64) -> u64 { x }\npub fn count(x: u64) -> u64 { x * 999 }",
+                ),
             ],
             "count",
             "a module here defines 'count'",
@@ -661,7 +675,10 @@ fn main() -> u64 { both(inc, double, 5) }",
             &[
                 ("b.ax", "module b\npub fn @bar(x: u64) -> u64 { x * 2 }"),
                 ("a.ax", "module a\npub fn foo(x: u64) -> u64 { x + 1 }"),
-                ("main.ax", "module main\nimport a;\nimport b;\nfn main() -> u64 { foo(5) }"),
+                (
+                    "main.ax",
+                    "module main\nimport a;\nimport b;\nfn main() -> u64 { foo(5) }",
+                ),
             ],
             "foo",
             "'foo' is already used in 'a.ax'",
@@ -670,7 +687,10 @@ fn main() -> u64 { both(inc, double, 5) }",
             &[
                 ("b.ax", foo),
                 ("d.ax", "module d\npub fn bar(x: u64) -> u64 { x + 1 }"),
-                ("main.ax", "module main\nimport b;\nimport d;\nfn main() -> u64 { bar(other(1)) }"),
+                (
+                    "main.ax",
+                    "module main\nimport b;\nimport d;\nfn main() -> u64 { bar(other(1)) }",
+                ),
             ],
             "bar",
             "'bar' is already used in 'd.ax'",
@@ -678,15 +698,24 @@ fn main() -> u64 { both(inc, double, 5) }",
         (
             &[
                 ("b.ax", foo),
-                ("d.ax", "module d\nextern fn labs(x: i64) -> i64 uses { Ffi };\npub fn mag(x: u64) -> u64 { x }"),
-                ("main.ax", "module main\nimport b;\nimport d;\nfn main() -> u64 { mag(8) }"),
+                (
+                    "d.ax",
+                    "module d\nextern fn labs(x: i64) -> i64 uses { Ffi };\npub fn mag(x: u64) -> u64 { x }",
+                ),
+                (
+                    "main.ax",
+                    "module main\nimport b;\nimport d;\nfn main() -> u64 { mag(8) }",
+                ),
             ],
             "labs",
             "'labs' is already used in 'd.ax'",
         ),
         (
             &[
-                ("util.ax", "module util\npub fn @size(x: u64) -> u64 { x + 100 }"),
+                (
+                    "util.ax",
+                    "module util\npub fn @size(x: u64) -> u64 { x + 100 }",
+                ),
                 (
                     "main.ax",
                     "module main
@@ -730,7 +759,10 @@ fn main() -> u64 { both(inc, double, 5) }",
         ),
         (
             &[
-                ("lib0.ax", "module lib0\npub fn total(@scale: u64) -> u64 { scale(scale) + 1 }"),
+                (
+                    "lib0.ax",
+                    "module lib0\npub fn total(@scale: u64) -> u64 { scale(scale) + 1 }",
+                ),
                 (
                     "main.ax",
                     "module main
@@ -744,7 +776,10 @@ fn main() -> u64 { total(4) }",
         ),
         (
             &[
-                ("net/mod.ax", "module network\npub fn @foo(x: u64) -> u64 { x + 100 }"),
+                (
+                    "net/mod.ax",
+                    "module network\npub fn @foo(x: u64) -> u64 { x + 100 }",
+                ),
                 (
                     "main.ax",
                     "module main
@@ -787,7 +822,10 @@ fn rename_changes_the_symbol_in_every_file_and_no_other_of_its_name() {
         (
             &[""][..],
             &[
-                ("lib.ax", "module lib\nimport conn;\npub fn id<@Open>(d: Door<Open>, tag: @Open) -> Door<Open> { d }"),
+                (
+                    "lib.ax",
+                    "module lib\nimport conn;\npub fn id<@Open>(d: Door<Open>, tag: @Open) -> Door<Open> { d }",
+                ),
                 ("conn.ax", conn),
             ][..],
             "Closed",
@@ -838,7 +876,10 @@ fn main() -> u64 { let p = same(paid(3)); mk() }",
         (
             &[""],
             &[
-                ("main.ax", "module main\nimport a;\nfn wrap<@T>(x: @T) -> u64 { T() }\nfn main() -> u64 { wrap(1) }"),
+                (
+                    "main.ax",
+                    "module main\nimport a;\nfn wrap<@T>(x: @T) -> u64 { T() }\nfn main() -> u64 { wrap(1) }",
+                ),
                 ("a.ax", "module a\npub fn T() -> u64 { 42 }"),
             ],
             "Elem",
@@ -846,7 +887,10 @@ fn main() -> u64 { let p = same(paid(3)); mk() }",
         (
             &[""],
             &[
-                ("app.ax", "module app\nfn @calc(x: u64) -> u64 { x + 1 }\nfn main() -> u64 { @calc(1) }"),
+                (
+                    "app.ax",
+                    "module app\nfn @calc(x: u64) -> u64 { x + 1 }\nfn main() -> u64 { @calc(1) }",
+                ),
                 ("wip.ax", "// TODO calculate later\nfn broken("),
             ],
             "compute",
@@ -854,20 +898,38 @@ fn main() -> u64 { let p = same(paid(3)); mk() }",
         (
             &["app"],
             &[
-                ("app/main.ax", "module main\nimport mylib::math;\nfn main() -> u64 { @foo(1) }"),
+                (
+                    "app/main.ax",
+                    "module main\nimport mylib::math;\nfn main() -> u64 { @foo(1) }",
+                ),
                 ("app/axiom.toml", "[dependencies]\nmylib = \"../lib\""),
-                ("lib/math.ax", "module math\npub fn @foo(x: u64) -> u64 { x + 100 }"),
-                ("lib/other.ax", "module other\nimport math;\nfn main() -> u64 { @foo(5) }"),
+                (
+                    "lib/math.ax",
+                    "module math\npub fn @foo(x: u64) -> u64 { x + 100 }",
+                ),
+                (
+                    "lib/other.ax",
+                    "module other\nimport math;\nfn main() -> u64 { @foo(5) }",
+                ),
             ],
             "bar",
         ),
         (
             &["lib", "app"],
             &[
-                ("lib/math.ax", "module math\npub fn @foo(x: u64) -> u64 { x + 100 }"),
-                ("app/main.ax", "module main\nimport mylib::math;\nfn main() -> u64 { @foo(1) }"),
+                (
+                    "lib/math.ax",
+                    "module math\npub fn @foo(x: u64) -> u64 { x + 100 }",
+                ),
+                (
+                    "app/main.ax",
+                    "module main\nimport mylib::math;\nfn main() -> u64 { @foo(1) }",
+                ),
                 ("app/axiom.toml", "[dependencies]\nmylib = \"../lib\""),
-                ("lib/other.ax", "module other\nimport math;\nfn main() -> u64 { @foo(5) }"),
+                (
+                    "lib/other.ax",
+                    "module other\nimport math;\nfn main() -> u64 { @foo(5) }",
+                ),
             ],
             "bar",
         ),
@@ -908,15 +970,24 @@ fn main() -> u64 { let d = door::Boxed.Item; unbox(lib::mk()) }",
         (
             &[""],
             &[
-                ("foo.ax", "module foo\npub fn @foo() -> u64 { 1 }\npub fn two() -> u64 { foo::@foo() + @foo() }"),
-                ("main.ax", "module main\nimport foo;\nfn main() -> u64 { foo::@foo() + @foo() + foo::two() }"),
+                (
+                    "foo.ax",
+                    "module foo\npub fn @foo() -> u64 { 1 }\npub fn two() -> u64 { foo::@foo() + @foo() }",
+                ),
+                (
+                    "main.ax",
+                    "module main\nimport foo;\nfn main() -> u64 { foo::@foo() + @foo() + foo::two() }",
+                ),
             ],
             "bar",
         ),
         (
             &[""],
             &[
-                ("main.ax", "module main\nimport foo;\nfn main() -> u64 { foo::@foo() }"),
+                (
+                    "main.ax",
+                    "module main\nimport foo;\nfn main() -> u64 { foo::@foo() }",
+                ),
                 ("foo.ax", "module foo\npub fn @foo() -> u64 { 1 }"),
             ],
             "bar",
@@ -924,17 +995,29 @@ fn main() -> u64 { let d = door::Boxed.Item; unbox(lib::mk()) }",
         (
             &[],
             &[
-                ("src/math.ax", "module math\npub fn @foo(x: u64) -> u64 { x + 100 }"),
-                ("main.ax", "module main\nimport src::math;\nfn main() -> u64 { @foo(1) }"),
+                (
+                    "src/math.ax",
+                    "module math\npub fn @foo(x: u64) -> u64 { x + 100 }",
+                ),
+                (
+                    "main.ax",
+                    "module main\nimport src::math;\nfn main() -> u64 { @foo(1) }",
+                ),
             ],
             "bar",
         ),
         (
             &[],
             &[
-                ("sub/math.ax", "module math\npub fn @foo(x: u64) -> u64 { x + 100 }"),
+                (
+                    "sub/math.ax",
+                    "module math\npub fn @foo(x: u64) -> u64 { x + 100 }",
+                ),
                 ("sub/axiom.toml", "[package]\nname = \"sub\""),
-                ("main.ax", "module main\nimport sub::math;\nfn main() -> u64 { @foo(1) }"),
+                (
+                    "main.ax",
+                    "module main\nimport sub::math;\nfn main() -> u64 { @foo(1) }",
+                ),
                 ("axiom.toml", "[package]\nname = \"outer\""),
             ],
             "bar",
@@ -1261,7 +1344,9 @@ fn embedded_library_completions_and_reserved_names() {
         ("By", "Bytes"),
         ("Js", "Json"),
     ] {
-        let src = format!("module m\nfn f() -> u64 {{\nlet b = Bytes.from_str(\"x\");\nlet j = Json.parse(\"{{}}\");\n{prefix}\n0\n}}");
+        let src = format!(
+            "module m\nfn f() -> u64 {{\nlet b = Bytes.from_str(\"x\");\nlet j = Json.parse(\"{{}}\");\n{prefix}\n0\n}}"
+        );
         let at = src.find(&format!("\n{prefix}\n")).unwrap() + 1 + prefix.len();
         let items = build_completions(&LspState::default(), "file:///m.ax", &src, at);
         assert!(
@@ -1270,9 +1355,11 @@ fn embedded_library_completions_and_reserved_names() {
                 .any(|i| i.contains(&format!("\"label\":\"{expected}\""))),
             "{prefix} {items:?}"
         );
-        assert!(!items
-            .iter()
-            .any(|i| i.contains("\"label\":\"__") || i.contains("\"label\":\"drop\"")));
+        assert!(
+            !items
+                .iter()
+                .any(|i| i.contains("\"label\":\"__") || i.contains("\"label\":\"drop\""))
+        );
     }
     assert!(is_reserved_or_builtin("Bytes"));
     assert!(is_reserved_or_builtin("Json"));
@@ -1293,18 +1380,31 @@ fn references_in_interpolations_skip_braces_inside_strings_and_comments() {
 fn f(n: u64) -> str { f"{Str.len(\"}\") + n} {1 /* } n */ + n}" }"#;
     let refs = names::uses(src, "n", None).unwrap();
     assert_eq!(refs.len(), 3);
-    assert!(refs
-        .iter()
-        .all(|r| r.meaning == Some(names::Meaning::Local(refs[0].start))));
+    assert!(
+        refs.iter()
+            .all(|r| r.meaning == Some(names::Meaning::Local(refs[0].start)))
+    );
 }
 
 #[test]
 fn contextual_keywords_do_not_participate_in_local_renames() {
     for (before, new) in [
-        ("module m\nstruct P { x: u64 }\nfn @new() -> u64 { 42 }\nfn main() -> u64 { new P { x: @new() }.x }", "fresh"),
-        ("module m\nstruct P { x: u64 }\nfn f(@new: u64) -> u64 { new P { x: @new }.x }", "count"),
-        ("module m\nstruct P { x: u64 }\nfn f(@new: u64) -> str { f\"{new P { x: @new }.x}\" }", "count"),
-        ("module m\nfn f(@as: u64, x: Option<u64>) -> u64 { match x { Option<u64>.Some as s => s.value, None => @as } }", "fallback"),
+        (
+            "module m\nstruct P { x: u64 }\nfn @new() -> u64 { 42 }\nfn main() -> u64 { new P { x: @new() }.x }",
+            "fresh",
+        ),
+        (
+            "module m\nstruct P { x: u64 }\nfn f(@new: u64) -> u64 { new P { x: @new }.x }",
+            "count",
+        ),
+        (
+            "module m\nstruct P { x: u64 }\nfn f(@new: u64) -> str { f\"{new P { x: @new }.x}\" }",
+            "count",
+        ),
+        (
+            "module m\nfn f(@as: u64, x: Option<u64>) -> u64 { match x { Option<u64>.Some as s => s.value, None => @as } }",
+            "fallback",
+        ),
     ] {
         let (after, expected) = rename_marked("contextual", &[], &[("m.ax", before)], new).unwrap();
         assert_eq!(after, expected);

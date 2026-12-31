@@ -400,11 +400,11 @@ impl X86Emitter {
         word: usize,
     ) {
         // Pinned callee-saved values live exclusively in their dedicated register (zero stack writes!).
-        if word == 0 {
-            if let Some(preg) = self.reg_cache.pin_on_def(vid) {
-                self.emit_mov_rr(preg, 0);
-                return;
-            }
+        if word == 0
+            && let Some(preg) = self.reg_cache.pin_on_def(vid)
+        {
+            self.emit_mov_rr(preg, 0);
+            return;
         }
         if let Some(&base) = layout.val_offs.get(&vid) {
             let neg_off = base - word * 8;

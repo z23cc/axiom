@@ -1,8 +1,8 @@
 //! Read-only documentation over the embedded library or one virtual source file.
-use crate::doc::{query::Query, Index};
+use crate::doc::{Index, query::Query};
 use crate::json;
 use crate::workspace::Sources;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 

@@ -1,10 +1,7 @@
-#[path = "support/process.rs"]
-mod process;
-#[allow(dead_code)]
-#[path = "support/temp.rs"]
-mod temp;
+use crate::support::process;
+use crate::temp;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{fs, path::Path, process::Command};
 
 const IDENTITY: &str = r#"module guide
@@ -327,7 +324,9 @@ fn related_uses_aliases_even_when_a_real_module_shares_the_alias() {
 
 #[test]
 fn related_excludes_generic_bindings_and_state_labels() {
-    let root = project("module a\nstruct T { i:u64 } struct Wrap<T> { v:T } impl<T> Wrap<T> { fn inner(self) -> T { self.v } }\nstruct State { i:u64 } typestate Data { State { f:u64 }, Other { g:u64 } } fn id(x:Data<State>) -> Data<State> {x}");
+    let root = project(
+        "module a\nstruct T { i:u64 } struct Wrap<T> { v:T } impl<T> Wrap<T> { fn inner(self) -> T { self.v } }\nstruct State { i:u64 } typestate Data { State { f:u64 }, Other { g:u64 } } fn id(x:Data<State>) -> Data<State> {x}",
+    );
     for (name, owner) in [("inner", "a::Wrap"), ("id", "a::Data")] {
         let related = query(&root, &["related", name]);
         assert_eq!(related["results"].as_array().unwrap().len(), 1, "{related}");

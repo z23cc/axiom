@@ -103,23 +103,18 @@ fn fuse_table_kernels(blk: &mut Block, table_names: &BTreeSet<String>, stats: &m
     let mut fused_stmts: Vec<Stmt> = Vec::with_capacity(blk.stmts.len());
     for stmt in blk.stmts.drain(..) {
         if let Some((tbl2, col2, m2, a2, span2)) = extract_const_gpu_map(&stmt) {
-            if let Some(prev) = fused_stmts.last_mut() {
-                if let Some((tbl1, col1, m1, a1, span1)) = extract_const_gpu_map(prev) {
-                    if tbl1 == tbl2 && col1 == col2 {
-                        if let (Some(new_m), Some(prod_a)) =
-                            (m1.checked_mul(m2), a1.checked_mul(m2))
-                        {
-                            if let Some(new_a) = prod_a.checked_add(a2) {
-                                if verify_gpu_fusion_z3(m1, a1, m2, a2, new_m, new_a) {
-                                    *prev = make_gpu_map_stmt(&tbl1, &col1, new_m, new_a, span1);
-                                    stats.gpu_kernels_fused += 1;
-                                    stats.translation_validations_proven += 1;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                }
+            if let Some(prev) = fused_stmts.last_mut()
+                && let Some((tbl1, col1, m1, a1, span1)) = extract_const_gpu_map(prev)
+                && tbl1 == tbl2
+                && col1 == col2
+                && let (Some(new_m), Some(prod_a)) = (m1.checked_mul(m2), a1.checked_mul(m2))
+                && let Some(new_a) = prod_a.checked_add(a2)
+                && verify_gpu_fusion_z3(m1, a1, m2, a2, new_m, new_a)
+            {
+                *prev = make_gpu_map_stmt(&tbl1, &col1, new_m, new_a, span1);
+                stats.gpu_kernels_fused += 1;
+                stats.translation_validations_proven += 1;
+                continue;
             }
             let _ = span2;
             fused_stmts.push(stmt);
@@ -192,19 +187,19 @@ fn fuse_table_kernels(blk: &mut Block, table_names: &BTreeSet<String>, stats: &m
     }
 
     // Also fuse trailing `T.map_gpu(col, m, a);` + tail `T.sum(col)`!
-    if let Some(ref tail) = blk.tail {
-        if let Some((tbl_s, col_s, tspan)) = extract_table_sum_expr(tail) {
-            let can_fuse = fused_stmts
-                .last()
-                .and_then(extract_const_gpu_map)
-                .map(|(t, c, _, _, _)| t == tbl_s && c == col_s)
-                .unwrap_or(false);
-            if can_fuse {
-                let prev = fused_stmts.pop().unwrap();
-                let (t, c, m, a, _) = extract_const_gpu_map(&prev).unwrap();
-                blk.tail = Some(Box::new(make_map_reduce_expr(&t, &c, m, a, tspan)));
-                stats.map_reduce_fusions += 1;
-            }
+    if let Some(ref tail) = blk.tail
+        && let Some((tbl_s, col_s, tspan)) = extract_table_sum_expr(tail)
+    {
+        let can_fuse = fused_stmts
+            .last()
+            .and_then(extract_const_gpu_map)
+            .map(|(t, c, _, _, _)| t == tbl_s && c == col_s)
+            .unwrap_or(false);
+        if can_fuse {
+            let prev = fused_stmts.pop().unwrap();
+            let (t, c, m, a, _) = extract_const_gpu_map(&prev).unwrap();
+            blk.tail = Some(Box::new(make_map_reduce_expr(&t, &c, m, a, tspan)));
+            stats.map_reduce_fusions += 1;
         }
     }
 
@@ -354,10 +349,11 @@ fn match_table_field_read<'a>(e: &'a Expr, idx_var: &str) -> Option<(&'a str, &'
 }
 
 fn match_table_affine_expr(e: &Expr, tbl: &str, idx_var: &str, col: &str) -> Option<(i128, i128)> {
-    if let Some((t, c)) = match_table_field_read(e, idx_var) {
-        if t == tbl && c == col {
-            return Some((1, 0));
-        }
+    if let Some((t, c)) = match_table_field_read(e, idx_var)
+        && t == tbl
+        && c == col
+    {
+        return Some((1, 0));
     }
     match e {
         Expr::IntLit(c, _) => Some((0, *c)),
@@ -386,12 +382,12 @@ fn match_table_affine_expr(e: &Expr, tbl: &str, idx_var: &str, col: &str) -> Opt
             ..
         } => {
             let (t, c) = match_table_field_read(lhs, idx_var)?;
-            if t == tbl && c == col {
-                if let Expr::IntLit(sh, _) = rhs.as_ref() {
-                    if (0..=30).contains(sh) {
-                        return Some((1i128 << (*sh as u32), 0));
-                    }
-                }
+            if t == tbl
+                && c == col
+                && let Expr::IntLit(sh, _) = rhs.as_ref()
+                && (0..=30).contains(sh)
+            {
+                return Some((1i128 << (*sh as u32), 0));
             }
             None
         }
@@ -487,10 +483,11 @@ fn extract_table_sum_expr(expr: &Expr) -> Option<(String, String, Span)> {
     else {
         return None;
     };
-    if method == "sum" && args.len() == 1 {
-        if let Expr::Var(col, _) = &args[0].expr {
-            return Some((receiver.clone(), col.clone(), *span));
-        }
+    if method == "sum"
+        && args.len() == 1
+        && let Expr::Var(col, _) = &args[0].expr
+    {
+        return Some((receiver.clone(), col.clone(), *span));
     }
     None
 }

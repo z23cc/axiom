@@ -10,7 +10,7 @@ cargo build --locked --bin axiom
 target/debug/axiom infer-specs examples/vector_scans/scans.ax --json > "$run_dir/scans.json"
 python3 -c 'import json,sys; print(json.load(sys.stdin)["annotated_source"])' < "$run_dir/scans.json" > "$run_dir/scans.ax"
 target/debug/axiom check "$run_dir/scans.ax" --no-cache --json
-cargo test --locked --test scan_execution --test scan_order
+cargo test --locked --test verification -- scan_execution:: scan_order::
 ```
 
 The input `k` is an ordinary argument. Each function computes its result

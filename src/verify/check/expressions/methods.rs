@@ -90,7 +90,9 @@ impl Checker<'_> {
                 };
                 match vector {
                     Expr::Var(name, _) if converts_to_elem(ty, &TypeExpr::U64) => {
-                        format!("write the element type of '{name}': `let mut {name}: Vec<{elem}> = ...;`")
+                        format!(
+                            "write the element type of '{name}': `let mut {name}: Vec<{elem}> = ...;`"
+                        )
                     }
                     Expr::Var(name, _) => {
                         format!("make the vector with `let mut {name} = Vec<{elem}>.new();`")
@@ -250,10 +252,11 @@ impl Checker<'_> {
         if let Some(op) = self.types.instance_op(owner, method) {
             self.check_op(op, count, 0, f, span);
             // `set`, `remove` and `clear` drop values of a map.
-            if op.mutates && op.name != "reserve" {
-                if let Some((_, value)) = parse_map_kv_tys(owner) {
-                    self.require_drop_effects(&value, f, span);
-                }
+            if op.mutates
+                && op.name != "reserve"
+                && let Some((_, value)) = parse_map_kv_tys(owner)
+            {
+                self.require_drop_effects(&value, f, span);
             }
             op.mutates
         } else {
@@ -357,20 +360,19 @@ impl Checker<'_> {
                 pipeline_ty(&self.check_range(start, end, f, active_tier, env, in_contract))
             }
             _ if op.is_some() => {
-                if let TypeExpr::Named(name) = &builtin_ty {
-                    if parse_map_kv_tys(name).is_some() {
-                        // The builtin result normalizes Map<u64,u64> to Map. Only
-                        // a bare constructor can take its types from the context.
-                        let expected = if receiver == "Map" { expected } else { None };
-                        return self.new_map_ty(name, method, expected, f, *span);
-                    }
+                if let TypeExpr::Named(name) = &builtin_ty
+                    && parse_map_kv_tys(name).is_some()
+                {
+                    // The builtin result normalizes Map<u64,u64> to Map. Only
+                    // a bare constructor can take its types from the context.
+                    let expected = if receiver == "Map" { expected } else { None };
+                    return self.new_map_ty(name, method, expected, f, *span);
                 }
-                if let (TypeExpr::Named(base), Some(TypeExpr::Named(n))) = (&builtin_ty, expected) {
-                    if matches!(base.as_str(), "Vec" | "Channel")
-                        && n.split_once('<').is_some_and(|(prefix, _)| prefix == base)
-                    {
-                        return TypeExpr::Named(n.clone());
-                    }
+                if let (TypeExpr::Named(base), Some(TypeExpr::Named(n))) = (&builtin_ty, expected)
+                    && matches!(base.as_str(), "Vec" | "Channel")
+                    && n.split_once('<').is_some_and(|(prefix, _)| prefix == base)
+                {
+                    return TypeExpr::Named(n.clone());
                 }
                 builtin_ty
             }
@@ -379,33 +381,32 @@ impl Checker<'_> {
                     .impl_methods
                     .get(&(other.to_string(), method.clone()))
                     .cloned()
+                    && mf.params.first().is_none_or(|p| p.name != "self")
                 {
-                    if mf.params.first().is_none_or(|p| p.name != "self") {
-                        if env.contains_key(other) {
-                            self.error(
+                    if env.contains_key(other) {
+                        self.error(
                                 "AMBIGUOUS_CALL",
                                 &f.name,
                                 *span,
                                 format!("`{other}.{method}` names an associated function but `{other}` is also a local binding"),
                                 vec![format!("rename the local binding `{other}` and use the new name for instance calls")],
                             );
-                            // Keep downstream field and method checks on the declared type.
-                            return mf.ret_ty;
-                        }
-                        let cname = format!("{}.{}", other, method);
-                        return self.check_callable_invocation(
-                            &cname,
-                            &mf,
-                            None,
-                            &mf.params,
-                            args,
-                            *span,
-                            f,
-                            active_tier,
-                            env,
-                            in_contract,
-                        );
+                        // Keep downstream field and method checks on the declared type.
+                        return mf.ret_ty;
                     }
+                    let cname = format!("{}.{}", other, method);
+                    return self.check_callable_invocation(
+                        &cname,
+                        &mf,
+                        None,
+                        &mf.params,
+                        args,
+                        *span,
+                        f,
+                        active_tier,
+                        env,
+                        in_contract,
+                    );
                 }
                 if let Some(vinfo) = env.get(other).cloned() {
                     if (method == "drop" || method == "__drop")
@@ -451,8 +452,7 @@ impl Checker<'_> {
                         if let Some(elem) =
                             self.types
                                 .pipeline_method_elem(&resolved, None, method, &|_| None)
-                        {
-                            if let Some(ty) = self.check_pipeline_method(
+                            && let Some(ty) = self.check_pipeline_method(
                                 &elem,
                                 method,
                                 args,
@@ -461,9 +461,9 @@ impl Checker<'_> {
                                 active_tier,
                                 env,
                                 in_contract,
-                            ) {
-                                return ty;
-                            }
+                            )
+                        {
+                            return ty;
                         }
                         let writes = self.check_instance_op(n, method, args.len(), f, *span);
                         if writes {
@@ -517,89 +517,87 @@ impl Checker<'_> {
                         }
                     }
                     // Trait-bounded generic type parameter method call (`fn f<T: Area>(x: T) { x.area() }`)
-                    if let TypeExpr::Named(ref tp) = vinfo.ty {
-                        if self.active_type_params.contains(tp) {
-                            let bounds =
-                                self.active_type_bounds.get(tp).cloned().unwrap_or_default();
-                            let mut found_sig = None;
-                            for tr_name in &bounds {
-                                if let Some(tr_def) = self.traits.get(tr_name) {
-                                    if let Some(msig) =
-                                        tr_def.methods.iter().find(|m| m.name == *method)
-                                    {
-                                        found_sig = Some(msig.clone());
-                                        break;
-                                    }
-                                }
+                    if let TypeExpr::Named(ref tp) = vinfo.ty
+                        && self.active_type_params.contains(tp)
+                    {
+                        let bounds = self.active_type_bounds.get(tp).cloned().unwrap_or_default();
+                        let mut found_sig = None;
+                        for tr_name in &bounds {
+                            if let Some(tr_def) = self.traits.get(tr_name)
+                                && let Some(msig) =
+                                    tr_def.methods.iter().find(|m| m.name == *method)
+                            {
+                                found_sig = Some(msig.clone());
+                                break;
                             }
-                            if let Some(msig) = found_sig {
-                                let name = format!("{tp}.{method}");
-                                self.call_signature(&name, &msig.uses, f, *span);
-                                let mut self_subst = BTreeMap::new();
-                                self_subst.insert("Self".to_string(), TypeExpr::Named(tp.clone()));
-                                let expected_params =
-                                    if msig.params.first().is_some_and(|p| p.name == "self") {
-                                        &msig.params[1..]
-                                    } else {
-                                        &msig.params[..]
-                                    };
-                                if args.len() != expected_params.len() {
+                        }
+                        if let Some(msig) = found_sig {
+                            let name = format!("{tp}.{method}");
+                            self.call_signature(&name, &msig.uses, f, *span);
+                            let mut self_subst = BTreeMap::new();
+                            self_subst.insert("Self".to_string(), TypeExpr::Named(tp.clone()));
+                            let expected_params =
+                                if msig.params.first().is_some_and(|p| p.name == "self") {
+                                    &msig.params[1..]
+                                } else {
+                                    &msig.params[..]
+                                };
+                            if args.len() != expected_params.len() {
+                                self.error(
+                                    "ARG_COUNT_MISMATCH",
+                                    &f.name,
+                                    *span,
+                                    format!(
+                                        "trait method '{}.{}' expects {} arguments, got {}",
+                                        tp,
+                                        method,
+                                        expected_params.len(),
+                                        args.len()
+                                    ),
+                                    vec![],
+                                );
+                            }
+                            for (arg, param) in args.iter().zip(expected_params.iter()) {
+                                let pty = subst_type_expr(&param.ty, &self_subst);
+                                let aty = self.check_expr(
+                                    &arg.expr,
+                                    f,
+                                    active_tier,
+                                    env,
+                                    Some(&pty),
+                                    in_contract,
+                                );
+                                if !self.type_assignable(&aty, &pty) {
                                     self.error(
-                                        "ARG_COUNT_MISMATCH",
+                                        "TYPE_MISMATCH",
                                         &f.name,
-                                        *span,
+                                        arg.span,
                                         format!(
-                                            "trait method '{}.{}' expects {} arguments, got {}",
-                                            tp,
-                                            method,
-                                            expected_params.len(),
-                                            args.len()
+                                            "argument '{}' expects {}, found {}",
+                                            param.name,
+                                            pty.display(),
+                                            aty.display()
                                         ),
                                         vec![],
                                     );
                                 }
-                                for (arg, param) in args.iter().zip(expected_params.iter()) {
-                                    let pty = subst_type_expr(&param.ty, &self_subst);
-                                    let aty = self.check_expr(
-                                        &arg.expr,
-                                        f,
-                                        active_tier,
-                                        env,
-                                        Some(&pty),
-                                        in_contract,
-                                    );
-                                    if !self.type_assignable(&aty, &pty) {
-                                        self.error(
-                                            "TYPE_MISMATCH",
-                                            &f.name,
-                                            arg.span,
-                                            format!(
-                                                "argument '{}' expects {}, found {}",
-                                                param.name,
-                                                pty.display(),
-                                                aty.display()
-                                            ),
-                                            vec![],
-                                        );
-                                    }
-                                }
-                                return subst_type_expr(&msig.ret_ty, &self_subst);
-                            } else {
-                                self.error(
-                                            "TRAIT_BOUND_MISSING_METHOD",
-                                            &f.name,
-                                            *span,
-                                            format!(
-                                                "type parameter '{}' has no trait bound providing method '{}'",
-                                                tp, method
-                                            ),
-                                            vec![format!(
-                                                "add a trait bound `fn {}<{}: SomeTrait>(...)` defining `{}`",
-                                                f.name, tp, method
-                                            )],
-                                        );
-                                return TypeExpr::Unit;
                             }
+                            return subst_type_expr(&msig.ret_ty, &self_subst);
+                        } else {
+                            self.error(
+                                "TRAIT_BOUND_MISSING_METHOD",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "type parameter '{}' has no trait bound providing method '{}'",
+                                    tp, method
+                                ),
+                                vec![format!(
+                                    "add a trait bound `fn {}<{}: SomeTrait>(...)` defining `{}`",
+                                    f.name, tp, method
+                                )],
+                            );
+                            return TypeExpr::Unit;
                         }
                     }
                     let resolved_recv_ty = self.resolve_alias(&vinfo.ty).clone();
@@ -607,25 +605,24 @@ impl Checker<'_> {
                         TypeExpr::Named(n) | TypeExpr::Typestate(n, _) => Some(n.clone()),
                         _ => None,
                     };
-                    if let Some(ref tname) = receiver_named {
-                        if let Some(mf) = self
+                    if let Some(ref tname) = receiver_named
+                        && let Some(mf) = self
                             .impl_methods
                             .get(&(tname.clone(), method.clone()))
                             .cloned()
-                        {
-                            let receiver = Expr::Var(other.to_string(), *span);
-                            let receiver = (&receiver, &vinfo.ty);
-                            return self.check_own_method(
-                                (tname, &mf),
-                                receiver,
-                                args,
-                                *span,
-                                f,
-                                active_tier,
-                                env,
-                                in_contract,
-                            );
-                        }
+                    {
+                        let receiver = Expr::Var(other.to_string(), *span);
+                        let receiver = (&receiver, &vinfo.ty);
+                        return self.check_own_method(
+                            (tname, &mf),
+                            receiver,
+                            args,
+                            *span,
+                            f,
+                            active_tier,
+                            env,
+                            in_contract,
+                        );
                     }
                 }
                 if let Some(eff_def) = self.effects.get(other).cloned() {
@@ -725,47 +722,46 @@ impl Checker<'_> {
         _expected: Option<&TypeExpr>,
         in_contract: bool,
     ) -> TypeExpr {
-        if let Some(name) = view_receiver(receiver, method, args) {
-            if let Some(ret) = env
+        if let Some(name) = view_receiver(receiver, method, args)
+            && let Some(ret) = env
                 .get(name)
                 .and_then(|v| view_projection_ty(&self.types, &v.ty, method))
-            {
-                // The interpreter snapshots handles, not their mutable storage.
-                let mutable_input = f
-                    .params
-                    .iter()
-                    .any(|p| p.name == name && p.mode != ParamMode::Read);
-                if !in_contract || mutable_input {
+        {
+            // The interpreter snapshots handles, not their mutable storage.
+            let mutable_input = f
+                .params
+                .iter()
+                .any(|p| p.name == name && p.mode != ParamMode::Read);
+            if !in_contract || mutable_input {
+                self.error(
+                    "INVALID_SPEC_VIEW",
+                    &f.name,
+                    span,
+                    "use view() only in specifications on read-only inputs, results or locals"
+                        .into(),
+                    vec![],
+                );
+            }
+            if let Some(arg) = args.first() {
+                // Restrict indices to pure, total terms, including in requires.
+                let index = match &arg.expr {
+                    Expr::Var(x, _) => env
+                        .get(x)
+                        .is_some_and(|v| self.types.without_aliases(&v.ty) == TypeExpr::U64),
+                    Expr::IntLit(n, _) => u64::try_from(*n).is_ok(),
+                    _ => false,
+                };
+                if arg.mode != ParamMode::Read || !index {
                     self.error(
-                        "INVALID_SPEC_VIEW",
+                        "VIEW_INDEX",
                         &f.name,
-                        span,
-                        "use view() only in specifications on read-only inputs, results or locals"
-                            .into(),
+                        arg.span,
+                        "a view index must be a u64 variable or literal".into(),
                         vec![],
                     );
                 }
-                if let Some(arg) = args.first() {
-                    // Restrict indices to pure, total terms, including in requires.
-                    let index = match &arg.expr {
-                        Expr::Var(x, _) => env
-                            .get(x)
-                            .is_some_and(|v| self.types.without_aliases(&v.ty) == TypeExpr::U64),
-                        Expr::IntLit(n, _) => u64::try_from(*n).is_ok(),
-                        _ => false,
-                    };
-                    if arg.mode != ParamMode::Read || !index {
-                        self.error(
-                            "VIEW_INDEX",
-                            &f.name,
-                            arg.span,
-                            "a view index must be a u64 variable or literal".into(),
-                            vec![],
-                        );
-                    }
-                }
-                return ret;
             }
+            return ret;
         }
         let rty = if is_pipeline_method(method) {
             self.check_expr_or_pipeline(receiver, f, active_tier, env, None, in_contract)
@@ -813,8 +809,7 @@ impl Checker<'_> {
                 .pipeline_method_elem(&resolved_rty, Some(receiver), method, &|name| {
                     env.get(name).map(|v| Some(v.ty.clone()))
                 })
-        {
-            if let Some(ty) = self.check_pipeline_method(
+            && let Some(ty) = self.check_pipeline_method(
                 &elem,
                 method,
                 args,
@@ -823,9 +818,9 @@ impl Checker<'_> {
                 active_tier,
                 env,
                 in_contract,
-            ) {
-                return ty;
-            }
+            )
+        {
+            return ty;
         }
         let root_var = expr_root_var(receiver);
         let root_mut = root_var
@@ -899,23 +894,22 @@ impl Checker<'_> {
             TypeExpr::Named(n) | TypeExpr::Typestate(n, _) => Some(n.clone()),
             _ => None,
         };
-        if let Some(ref tname) = receiver_named {
-            if let Some(mf) = self
+        if let Some(ref tname) = receiver_named
+            && let Some(mf) = self
                 .impl_methods
                 .get(&(tname.clone(), method.clone()))
                 .cloned()
-            {
-                return self.check_own_method(
-                    (tname, &mf),
-                    (receiver, &rty),
-                    args,
-                    *span,
-                    f,
-                    active_tier,
-                    env,
-                    in_contract,
-                );
-            }
+        {
+            return self.check_own_method(
+                (tname, &mf),
+                (receiver, &rty),
+                args,
+                *span,
+                f,
+                active_tier,
+                env,
+                in_contract,
+            );
         }
         for a in args {
             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);

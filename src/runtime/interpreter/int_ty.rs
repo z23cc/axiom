@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::check::{parse_channel_elem_ty, parse_map_kv_tys};
-use crate::verify::expr_ty::{vec_elem_ty, VarTy};
+use crate::verify::expr_ty::{VarTy, vec_elem_ty};
 
 type Env = BTreeMap<String, Value>;
 
@@ -17,10 +17,10 @@ impl VirtualWorld {
     /// The checker lets a `u64` into an `i64` place but not the reverse. So an `i64` arriving
     /// over a `U64` proves that place `i64`: what it held was a literal.
     pub(super) fn reassign(&mut self, old: Option<&Value>, new: Value) -> Value {
-        if let (Some(from), Some(to)) = (old.and_then(Value::container), new.container()) {
-            if let Some(ty) = self.elem_tys.get(&from).cloned() {
-                self.elem_tys.insert(to, ty);
-            }
+        if let (Some(from), Some(to)) = (old.and_then(Value::container), new.container())
+            && let Some(ty) = self.elem_tys.get(&from).cloned()
+        {
+            self.elem_tys.insert(to, ty);
         }
         match (old, &new) {
             (Some(Value::I64(_)), Value::U64(n)) => return Value::I64(*n as i64),
@@ -164,10 +164,10 @@ impl Interpreter<'_> {
                 let Some(container) = v.container() else {
                     return v;
                 };
-                if let Value::MapHandle(id) = v {
-                    if let Some((key, _)) = parse_map_kv_tys(name) {
-                        self.world.maps[id].key_ty = Some(self.types.resolve(&key).clone());
-                    }
+                if let Value::MapHandle(id) = v
+                    && let Some((key, _)) = parse_map_kv_tys(name)
+                {
+                    self.world.maps[id].key_ty = Some(self.types.resolve(&key).clone());
                 }
                 if let Value::VecHandle(id) = v {
                     let vec = &mut self.world.vecs[id];

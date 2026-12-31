@@ -1,9 +1,8 @@
 //! A name means a variable, an item of its own module, an item of a module that it imports, or
 //! something built in. No other module of the program changes that.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{agree_in, runs_in, ALL};
+use crate::engines;
+use crate::support;
+use engines::{ALL, agree_in, runs_in};
 use support::workspace;
 
 /// The code and the line of each error of the program, in the order of the lines.
@@ -679,7 +678,9 @@ fn a_private_item_of_an_import_does_not_hide_a_built_in_type() {
 #[test]
 fn an_effect_of_two_imports_is_named_with_its_module() {
     let module = |name: &str, n: u64| {
-        format!("module {name}\ntable Accounts {{ x: u64 }}\npub fn f() -> u64 uses {{ Accounts }} {{ {n} }}")
+        format!(
+            "module {name}\ntable Accounts {{ x: u64 }}\npub fn f() -> u64 uses {{ Accounts }} {{ {n} }}"
+        )
     };
     let (a, b) = (module("a", 1), module("b", 2));
     let files = [("a.ax", &a[..]), ("b.ax", &b)];

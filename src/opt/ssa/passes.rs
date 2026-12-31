@@ -1,4 +1,4 @@
-use super::alias::{vec_use, VecAliases, VecUse};
+use super::alias::{VecAliases, VecUse, vec_use};
 use super::*;
 
 pub(super) type NaturalLoop = (BlockId, BlockId, BTreeSet<BlockId>);
@@ -62,10 +62,11 @@ impl SsaFn {
     }
 
     pub(super) fn verify_after(&self, stage: &str) {
-        if cfg!(any(debug_assertions, test)) && self.is_full_ssa {
-            if let Err(err) = self.verify_ssa() {
-                panic!("invalid SSA in `{}` after {stage}: {err}", self.name);
-            }
+        if cfg!(any(debug_assertions, test))
+            && self.is_full_ssa
+            && let Err(err) = self.verify_ssa()
+        {
+            panic!("invalid SSA in `{}` after {stage}: {err}", self.name);
         }
     }
 
@@ -416,12 +417,11 @@ impl SsaFn {
                 then_bb,
                 else_bb,
             } = bb.term
+                && let Some(Lat::Bool(b)) = lat.get(cond)
             {
-                if let Some(Lat::Bool(b)) = lat.get(cond) {
-                    bb.term = Terminator::Jump(if *b { then_bb } else { else_bb });
-                    self.stats.branches_pruned += 1;
-                    cfg_changed = true;
-                }
+                bb.term = Terminator::Jump(if *b { then_bb } else { else_bb });
+                self.stats.branches_pruned += 1;
+                cfg_changed = true;
             }
         }
 
@@ -457,10 +457,10 @@ impl SsaFn {
         let mut constants = vec![None; self.next_val];
         for bb in &self.blocks {
             for inst in &bb.insts {
-                if let SsaOp::ConstInt(n) = inst.op {
-                    if inst.ty == SsaType::U64 {
-                        constants[inst.id] = u64::try_from(n).ok().filter(|c| c.is_power_of_two());
-                    }
+                if let SsaOp::ConstInt(n) = inst.op
+                    && inst.ty == SsaType::U64
+                {
+                    constants[inst.id] = u64::try_from(n).ok().filter(|c| c.is_power_of_two());
                 }
             }
         }
@@ -937,10 +937,10 @@ impl SsaFn {
                         args,
                         ..
                     } = &inst.op
+                        && method == "push"
+                        && args.len() == 1
                     {
-                        if method == "push" && args.len() == 1 {
-                            loop_pushes.entry(*rv).or_default().push((lb, idx));
-                        }
+                        loop_pushes.entry(*rv).or_default().push((lb, idx));
                     }
                 }
             }
@@ -1111,11 +1111,11 @@ impl SsaFn {
         }
 
         for (bb_id, idx) in to_rewrite {
-            if let SsaOp::MethodCall { method, .. } = &mut self.blocks[bb_id].insts[idx].op {
-                if method == "push" {
-                    *method = "push_unchecked".into();
-                    self.stats.bounds_elided += 1;
-                }
+            if let SsaOp::MethodCall { method, .. } = &mut self.blocks[bb_id].insts[idx].op
+                && method == "push"
+            {
+                *method = "push_unchecked".into();
+                self.stats.bounds_elided += 1;
             }
         }
 
@@ -1185,12 +1185,11 @@ impl SsaFn {
                     SsaOp::FieldGet {
                         base, field_idx, ..
                     } if self.is_full_ssa => {
-                        if let Some(fields) = struct_inits.get(base) {
-                            if let Some(&fv) = fields.get(*field_idx) {
-                                if val_tys[inst.id] == val_tys[fv] {
-                                    copies.insert(inst.id, fv);
-                                }
-                            }
+                        if let Some(fields) = struct_inits.get(base)
+                            && let Some(&fv) = fields.get(*field_idx)
+                            && val_tys[inst.id] == val_tys[fv]
+                        {
+                            copies.insert(inst.id, fv);
                         }
                     }
                     _ => {}
@@ -1459,19 +1458,17 @@ impl SsaFn {
                                 let split = self.blocks[cond_bb].insts.iter().rev().find_map(|i| {
                                     if i.id == then_val
                                         && matches!(phi.ty, SsaType::U64 | SsaType::I64)
-                                    {
-                                        if let SsaOp::BinOp {
+                                        && let SsaOp::BinOp {
                                             op: BinOp::WrapAdd,
                                             lhs,
                                             rhs,
                                         } = i.op
-                                        {
-                                            if lhs == else_val {
-                                                return Some(rhs);
-                                            }
-                                            if rhs == else_val {
-                                                return Some(lhs);
-                                            }
+                                    {
+                                        if lhs == else_val {
+                                            return Some(rhs);
+                                        }
+                                        if rhs == else_val {
+                                            return Some(lhs);
                                         }
                                     }
                                     None
@@ -1586,19 +1583,17 @@ impl SsaFn {
                                 let split = self.blocks[cond_bb].insts.iter().rev().find_map(|i| {
                                     if i.id == then_val
                                         && matches!(phi.ty, SsaType::U64 | SsaType::I64)
-                                    {
-                                        if let SsaOp::BinOp {
+                                        && let SsaOp::BinOp {
                                             op: BinOp::WrapAdd,
                                             lhs,
                                             rhs,
                                         } = i.op
-                                        {
-                                            if lhs == else_val {
-                                                return Some(rhs);
-                                            }
-                                            if rhs == else_val {
-                                                return Some(lhs);
-                                            }
+                                    {
+                                        if lhs == else_val {
+                                            return Some(rhs);
+                                        }
+                                        if rhs == else_val {
+                                            return Some(lhs);
                                         }
                                     }
                                     None
@@ -1725,7 +1720,7 @@ impl SsaFn {
             }
             for (&id, op) in inst_map
                 .iter()
-                .filter(|(&id, _)| fits_u32[id])
+                .filter(|&(&id, _)| fits_u32[id])
                 .collect::<Vec<_>>()
             {
                 let fits = |v: &ValueId| fits_u32[*v];

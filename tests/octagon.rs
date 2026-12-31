@@ -1,12 +1,16 @@
 use axiom::{
     parser::parse_module,
-    smt::{verify_module, VerifyStatus},
+    smt::{VerifyStatus, verify_module},
     z3_pool,
 };
 
-// One test in this binary so the process-wide counters are deterministic.
 #[test]
 fn local_proofs_skip_solver_and_mixed_queries_keep_their_original_order() {
+    if crate::isolated::in_parent(
+        local_proofs_skip_solver_and_mixed_queries_keep_their_original_order,
+    ) {
+        return;
+    }
     let simple = parse_module(
         "module simple
         type Positive = u64 where self > 0;
@@ -45,11 +49,12 @@ fn local_proofs_skip_solver_and_mixed_queries_keep_their_original_order() {
     let results = verify_module(&mixed);
     for v in &results[..2] {
         assert_eq!(v.status, VerifyStatus::ProofFailed);
-        assert!(v
-            .note
-            .as_deref()
-            .unwrap()
-            .starts_with("UNSATISFIABLE_PRECONDITION"));
+        assert!(
+            v.note
+                .as_deref()
+                .unwrap()
+                .starts_with("UNSATISFIABLE_PRECONDITION")
+        );
     }
     let v = &results[2];
     assert_eq!(v.status, VerifyStatus::ProofFailed);

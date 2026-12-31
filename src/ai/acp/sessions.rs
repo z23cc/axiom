@@ -1,7 +1,7 @@
 //! Map native MCP calls to the same connection used by the sessions protocol.
 use crate::ai::semantic::protocol::Sessions;
 use crate::json;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub(super) fn call(sessions: &mut Sessions, op: &str, args: &json::Value) -> String {
     // The MCP dispatcher has already checked the tool name and argument keys.
@@ -40,8 +40,12 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
             "inputSchema":schema
         }));
     };
-    add("open", "Initialize one in-memory workspace with source or entry and a map of relative .ax paths to text (files).",
-        json!({"source":string,"entry":string,"files":{"type":"object","additionalProperties":string}}), &[]);
+    add(
+        "open",
+        "Initialize one in-memory workspace with source or entry and a map of relative .ax paths to text (files).",
+        json!({"source":string,"entry":string,"files":{"type":"object","additionalProperties":string}}),
+        &[],
+    );
     add(
         "open_workspace",
         "Open a disk workspace with read-only dependencies.",
@@ -151,7 +155,7 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
         "add_fn",
         "Append one entry function as the only edit. Independent add_fn drafts can replay over each other.",
         json!({"session":string,"code":string,"normalize":{"type":"boolean"}}),
-        &["session","code"],
+        &["session", "code"],
     );
     add(
         "add_struct",
@@ -191,7 +195,12 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
         );
     }
     batch["normalize"] = json!({"type":"boolean"});
-    add("batch", "Stage body replacements (fn_name and code, no kind) or declaration additions and removals as in patch, checked together.", batch, &["session","edits"]);
+    add(
+        "batch",
+        "Stage body replacements (fn_name and code, no kind) or declaration additions and removals as in patch, checked together.",
+        batch,
+        &["session", "edits"],
+    );
     add(
         "observe",
         "Pin a function version for conflict detection.",
@@ -223,7 +232,12 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
         &["session"],
     );
     if allow_tests {
-        add("test", "Run trusted candidate tests in a fresh worker without publishing. Check success before commit.", draft.clone(), &["session"]);
+        add(
+            "test",
+            "Run trusted candidate tests in a fresh worker without publishing. Check success before commit.",
+            draft.clone(),
+            &["session"],
+        );
     }
     add(
         "commit",

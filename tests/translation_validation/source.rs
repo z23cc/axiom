@@ -116,11 +116,7 @@ fn expr(
                 }
                 BinOp::Shl | BinOp::Shr => {
                     b = format!("((_ zero_extend 58) ((_ extract 5 0) {b}))");
-                    if *op == BinOp::Shl {
-                        "bvshl"
-                    } else {
-                        "bvlshr"
-                    }
+                    if *op == BinOp::Shl { "bvshl" } else { "bvlshr" }
                 }
                 _ => return Err(format!("unsupported source operator {op:?}")),
             };

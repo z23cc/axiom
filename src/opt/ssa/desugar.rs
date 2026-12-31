@@ -1,5 +1,5 @@
 use super::*;
-use crate::opt::operands::{is_constant, move_out, operands, InOrder, Role};
+use crate::opt::operands::{InOrder, Role, is_constant, move_out, operands};
 
 /// Lexically alpha-rename shadowed or sibling block-scoped `let` bindings so functions
 /// with multiple loops/branches reusing names (e.g. HeapSort) lower cleanly into Pruned SSA!
@@ -300,10 +300,9 @@ fn hoist_if_exprs_in_expr(
             if let Expr::IfExpr {
                 then_blk, else_blk, ..
             } = e
+                && (block_has_early_exit(then_blk) || block_has_early_exit(else_blk))
             {
-                if block_has_early_exit(then_blk) || block_has_early_exit(else_blk) {
-                    return;
-                }
+                return;
             }
             // Leave unknown joins to full SSA instead of guessing a word type.
             let Some(mut inferred) = expr_ty(e, var_tys, types) else {

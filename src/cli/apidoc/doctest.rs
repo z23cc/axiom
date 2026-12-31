@@ -1,6 +1,6 @@
 //! Each fence is checked in its own linked module, never in another example's context.
 use crate::ast::{FnDef, Item, Module, TestDef, TypeExpr};
-use crate::doc::{examples::executable_line, Example, ExampleMode, ExampleMode::*, Symbol};
+use crate::doc::{Example, ExampleMode, ExampleMode::*, Symbol, examples::executable_line};
 use crate::frontend::namespaces::{item_name, merge_files};
 use crate::runtime::{Interpreter, Outcome, RuntimeFault, Value};
 use crate::smt::VerifyStatus;

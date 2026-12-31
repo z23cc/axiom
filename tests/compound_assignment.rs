@@ -1,6 +1,4 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
 use axiom::parser::parse_block_str;
 
 #[test]
@@ -25,7 +23,10 @@ fn compound_assignment_rejects_mutating_the_target_on_the_right() {
         "{ x += 1 + wrap(wipe(mut x)); }",
         "{ x +%= 1 + wrap(wipe(mut x)); }",
     ] {
-        let program = format!("module m fn wipe(mut x:u64)->u64{{x=100;1}} fn wrap(x:u64)->u64{{x}} fn main() -> u64 {{ let mut x=5; {} x }}", &source[1..source.len()-1]);
+        let program = format!(
+            "module m fn wipe(mut x:u64)->u64{{x=100;1}} fn wrap(x:u64)->u64{{x}} fn main() -> u64 {{ let mut x=5; {} x }}",
+            &source[1..source.len() - 1]
+        );
         engines::no_check(&program, "COMPOUND_TARGET_WRITE", "may modify");
     }
 }

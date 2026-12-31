@@ -172,7 +172,12 @@ impl Predicate<'_> {
                 None => item,
             }
         };
-        Some(format!("(forall (($first Int) ($last Int)) (=> (and (<= 0 $first) (< $first $last) (< $last {len})) ({} {} {})))", op.as_str(), at("$first"), at("$last")))
+        Some(format!(
+            "(forall (($first Int) ($last Int)) (=> (and (<= 0 $first) (< $first $last) (< $last {len})) ({} {} {})))",
+            op.as_str(),
+            at("$first"),
+            at("$last")
+        ))
     }
 
     fn boolean(&mut self, e: &Expr) -> Option<String> {
@@ -323,7 +328,9 @@ impl SmtBuilder<'_> {
             let reached =
                 format!("(forall (({h} Int)) (=> (and (<= {start} {h}) (< {h} {INDEX})) {prior}))");
             let checks = bounds.join(" ");
-            let safe = format!("(forall (({INDEX} Int)) (=> (and (<= {start} {INDEX}) (< {INDEX} {len}) {reached}) (and {checks})))");
+            let safe = format!(
+                "(forall (({INDEX} Int)) (=> (and (<= {start} {INDEX}) (< {INDEX} {len}) {reached}) (and {checks})))"
+            );
             // A quantified premise must be safe before its truth is assumed.
             // Capture the earlier facts, including any explicit index bounds.
             self.prove(

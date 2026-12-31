@@ -1,6 +1,6 @@
 //! Resolve references only against declarations in this index.
 use super::Symbol;
-use crate::ast::{split_top_level, TypeExpr};
+use crate::ast::{TypeExpr, split_top_level};
 use crate::frontend::namespaces::Names;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -95,10 +95,10 @@ pub fn link(symbols: &mut [Symbol], names: Option<&Names<'_>>) {
 
         let meta = &source.metadata;
         for bound in &meta.bounds {
-            if let Some((_, name)) = bound.split_once(':') {
-                if let Some(j) = resolve(name.trim(), Some(true)) {
-                    links[i].insert(symbols[j].id.clone());
-                }
+            if let Some((_, name)) = bound.split_once(':')
+                && let Some(j) = resolve(name.trim(), Some(true))
+            {
+                links[i].insert(symbols[j].id.clone());
             }
         }
         for ty in meta
@@ -112,10 +112,10 @@ pub fn link(symbols: &mut [Symbol], names: Option<&Names<'_>>) {
                 &TypeExpr::parse(ty),
                 &|base, state| names.is_some_and(|n| n.has_state(&source.module, base, state)),
                 &mut |name| {
-                    if !meta.type_parameters.iter().any(|p| p == name) {
-                        if let Some(j) = resolve(name, Some(false)) {
-                            links[i].insert(symbols[j].id.clone());
-                        }
+                    if !meta.type_parameters.iter().any(|p| p == name)
+                        && let Some(j) = resolve(name, Some(false))
+                    {
+                        links[i].insert(symbols[j].id.clone());
                     }
                 },
             );

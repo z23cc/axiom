@@ -43,10 +43,12 @@ fn contradictory_entry_cannot_prove_a_body_or_hide_behind_no_obligations() {
     let json: serde_json::Value = serde_json::from_str(&render_check_json(&report)).unwrap();
     assert_eq!(json["status"], "PROOF_FAILED");
     let v = &json["tier1_verifications"][0];
-    assert!(v["note"]
-        .as_str()
-        .unwrap()
-        .contains("UNSATISFIABLE_PRECONDITION"));
+    assert!(
+        v["note"]
+            .as_str()
+            .unwrap()
+            .contains("UNSATISFIABLE_PRECONDITION")
+    );
     assert!(v["counterexample"].is_null());
 }
 

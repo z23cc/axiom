@@ -1,6 +1,5 @@
-mod support;
-#[path = "support/temp.rs"]
-mod temp;
+use crate::support;
+use crate::temp;
 
 use serde_json::Value;
 use std::{fs, process::Command};
@@ -29,23 +28,29 @@ fn product_shares_public_inputs_and_checks_both_implementations() {
     // would incorrectly prove independence of the actual result.
     let bad = src.replace("x +% 0", "x +% 1");
     let fail = prove(&bad, &flags, 2);
-    assert!(fail["error"]
-        .as_str()
-        .unwrap()
-        .contains("postcondition_violated"));
+    assert!(
+        fail["error"]
+            .as_str()
+            .unwrap()
+            .contains("postcondition_violated")
+    );
     let trap = src.replace("x +% 0", "x + 1");
     let fail = prove(&trap, &flags, 2);
     assert!(fail["error"].as_str().unwrap().contains("PROOF_FAILED"));
     let restricted = src.replace("ensures", "requires { false } ensures");
-    assert!(prove(&restricted, &flags, 2)["error"]
-        .as_str()
-        .unwrap()
-        .contains("unrestricted"));
+    assert!(
+        prove(&restricted, &flags, 2)["error"]
+            .as_str()
+            .unwrap()
+            .contains("unrestricted")
+    );
     let io = src.replace("ensures", "uses { Console } ensures");
-    assert!(prove(&io, &flags, 2)["error"]
-        .as_str()
-        .unwrap()
-        .contains("unsupported"));
+    assert!(
+        prove(&io, &flags, 2)["error"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported")
+    );
 }
 
 #[test]
@@ -298,7 +303,9 @@ fn g(x: bool, s: Secret<owner, bool>) -> bool { x }";
         let prefix = "(set-logic QF_LIA)\n(declare-const a!0 Bool)\n(declare-const b!1 Bool)\n(assert a!0)\n(assert b!1)\n";
         let problem = |v: &str| format!("{prefix}(assert (not {v}))\n(check-sat)\n");
         let proof = |v: &str| {
-            format!("((assume p {v})(assume q (not {v}))(step t (cl) :rule resolution :premises (p q)))")
+            format!(
+                "((assume p {v})(assume q (not {v}))(step t (cl) :rule resolution :premises (p q)))"
+            )
         };
         bundle(
             dir,

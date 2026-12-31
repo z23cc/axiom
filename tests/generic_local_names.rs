@@ -1,6 +1,4 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
 use engines::agree;
 
 #[test]

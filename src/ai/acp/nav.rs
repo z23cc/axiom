@@ -2,6 +2,7 @@
 //! `axiom_references`, `axiom_call_hierarchy`) backed directly by Axiom's LSP semantic engine.
 
 use super::inputs::Location;
+use crate::ai::lsp::LspState;
 use crate::ai::lsp::features::build_workspace_symbols;
 use crate::ai::lsp::hierarchy::{
     build_incoming_calls, build_outgoing_calls, build_prepare_call_hierarchy,
@@ -11,9 +12,8 @@ use crate::ai::lsp::navigation::{
     build_definition, build_document_symbols, build_name_references, build_references,
     find_top_level_def_in_module, path_to_file_uri,
 };
-use crate::ai::lsp::LspState;
-use crate::frontend::workspace::{walk_ax_files, Sources};
-use crate::json::{self, esc, Value};
+use crate::frontend::workspace::{Sources, walk_ax_files};
+use crate::json::{self, Value, esc};
 use crate::parser::parse_module;
 use std::path::Path;
 
@@ -153,13 +153,12 @@ pub(super) fn handle_axiom_definition(
                 if doc_uri == &uri {
                     continue;
                 }
-                if let Ok(m) = parse_module(doc_src) {
-                    if let Some(hit) =
+                if let Ok(m) = parse_module(doc_src)
+                    && let Some(hit) =
                         find_top_level_def_in_module(doc_uri, doc_src, &m, ident, qual)
-                    {
-                        found = Some(hit);
-                        break;
-                    }
+                {
+                    found = Some(hit);
+                    break;
                 }
             }
         }
@@ -194,12 +193,11 @@ pub(super) fn handle_axiom_references(
         let decl_loc = (!include_decl)
             .then(|| {
                 for (doc_uri, doc_src) in &lsp.docs {
-                    if let Ok(m) = parse_module(doc_src) {
-                        if let Some(hit) =
+                    if let Ok(m) = parse_module(doc_src)
+                        && let Some(hit) =
                             find_top_level_def_in_module(doc_uri, doc_src, &m, ident, None)
-                        {
-                            return Some(hit);
-                        }
+                    {
+                        return Some(hit);
                     }
                 }
                 None

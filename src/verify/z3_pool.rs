@@ -44,7 +44,7 @@ pub(crate) fn close_inherited_descriptors(command: &mut Command) {
         fd: i32,
         kind: u32,
     }
-    extern "C" {
+    unsafe extern "C" {
         fn getpid() -> i32;
         fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, size: i32) -> i32;
     }
@@ -97,7 +97,7 @@ const MANY: i32 = 1 << 16;
 /// Closes these `descriptors`, but not the standard ones, when the new process starts its program.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn close_on_exec(descriptors: impl Iterator<Item = i32>) {
-    extern "C" {
+    unsafe extern "C" {
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     }
     const F_SETFD: i32 = 2;
@@ -321,11 +321,11 @@ pub fn query_z3(script: &str, get_value_cmd: Option<&str>) -> Result<Z3Reply, St
     let p = pool();
 
     // Fast parallel read-only cache check (zero writer contention!)
-    if let Ok(cache_r) = p.cache.read() {
-        if let Some(hit) = cache_r.get(&key).cloned() {
-            p.cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(hit);
-        }
+    if let Ok(cache_r) = p.cache.read()
+        && let Some(hit) = cache_r.get(&key).cloned()
+    {
+        p.cache_hits.fetch_add(1, Ordering::Relaxed);
+        return Ok(hit);
     }
 
     // Pop an idle warm Z3 daemon OR spawn one lazily; run the query completely unlocked!
@@ -351,15 +351,15 @@ pub fn query_z3(script: &str, get_value_cmd: Option<&str>) -> Result<Z3Reply, St
                 p.queries_executed.fetch_add(1, Ordering::Relaxed);
                 // Resource limits and solver errors are transient. Let later
                 // verification attempts retry them, including entry checks.
-                if matches!(reply.status.as_str(), "sat" | "unsat") {
-                    if let Ok(mut cache_w) = p.cache.write() {
-                        if cache_w.len() < 16384 && !cache_w.contains_key(&key) {
-                            if reply.status == "unsat" {
-                                append_z3_unsat_disk_cache(&key);
-                            }
-                            cache_w.insert(key, reply.clone());
-                        }
+                if matches!(reply.status.as_str(), "sat" | "unsat")
+                    && let Ok(mut cache_w) = p.cache.write()
+                    && cache_w.len() < 16384
+                    && !cache_w.contains_key(&key)
+                {
+                    if reply.status == "unsat" {
+                        append_z3_unsat_disk_cache(&key);
                     }
+                    cache_w.insert(key, reply.clone());
                 }
                 return Ok(reply);
             }
@@ -403,13 +403,12 @@ pub fn query_z3_batch_statuses(
     let key = query_key(&key_buf);
     let p = pool();
 
-    if let Ok(cache_r) = p.cache.read() {
-        if let Some(hit) = cache_r.get(&key) {
-            if hit.status == "unsat" {
-                p.cache_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(vec!["unsat".to_string(); checks.len()]);
-            }
-        }
+    if let Ok(cache_r) = p.cache.read()
+        && let Some(hit) = cache_r.get(&key)
+        && hit.status == "unsat"
+    {
+        p.cache_hits.fetch_add(1, Ordering::Relaxed);
+        return Ok(vec!["unsat".to_string(); checks.len()]);
     }
 
     for attempt in 0..2 {
@@ -431,19 +430,19 @@ pub fn query_z3_batch_statuses(
                     }
                 }
                 p.queries_executed.fetch_add(1, Ordering::Relaxed);
-                if statuses.iter().all(|s| s == "unsat") {
-                    if let Ok(mut cache_w) = p.cache.write() {
-                        if cache_w.len() < 16384 && !cache_w.contains_key(&key) {
-                            append_z3_unsat_disk_cache(&key);
-                            cache_w.insert(
-                                key,
-                                Z3Reply {
-                                    status: "unsat".to_string(),
-                                    model_raw: String::new(),
-                                },
-                            );
-                        }
-                    }
+                if statuses.iter().all(|s| s == "unsat")
+                    && let Ok(mut cache_w) = p.cache.write()
+                    && cache_w.len() < 16384
+                    && !cache_w.contains_key(&key)
+                {
+                    append_z3_unsat_disk_cache(&key);
+                    cache_w.insert(
+                        key,
+                        Z3Reply {
+                            status: "unsat".to_string(),
+                            model_raw: String::new(),
+                        },
+                    );
                 }
                 return Ok(statuses);
             }
@@ -489,7 +488,7 @@ mod tests {
             soft: u64,
             hard: u64,
         }
-        extern "C" {
+        unsafe extern "C" {
             fn pipe(ends: *mut i32) -> i32;
             fn dup2(from: i32, to: i32) -> i32;
             fn fcntl(fd: i32, cmd: i32, ...) -> i32;

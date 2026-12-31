@@ -195,8 +195,8 @@ pub(super) fn dispatch(path: &Path, args: &[String], json_flag: bool) {
             );
             if rep.allowed_capabilities.is_none() {
                 println!(
-                                "  Note: axiom.toml has no `allow` list, so every capability not in `deny` is allowed."
-                            );
+                    "  Note: axiom.toml has no `allow` list, so every capability not in `deny` is allowed."
+                );
             }
             for v in &rep.violations {
                 println!(

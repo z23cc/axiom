@@ -89,13 +89,12 @@ impl Checker<'_> {
             }
             if !discarded && !arm_diverges {
                 // Seed the join once. Later arms must never erase an incompatible earlier arm.
-                if let Some(exp) = expected.filter(|_| arm_ty.is_none()) {
-                    if matches!(self.resolve_alias(exp), TypeExpr::Union(_))
-                        && self.type_assignable(&t, exp)
-                    {
-                        arm_ty = Some(exp.clone());
-                        continue;
-                    }
+                if let Some(exp) = expected.filter(|_| arm_ty.is_none())
+                    && matches!(self.resolve_alias(exp), TypeExpr::Union(_))
+                    && self.type_assignable(&t, exp)
+                {
+                    arm_ty = Some(exp.clone());
+                    continue;
                 }
                 arm_ty = Some(match arm_ty {
                     Some(first) => {
@@ -518,18 +517,17 @@ impl Checker<'_> {
                 };
                 self.check_part_change((root.as_deref(), how), &arg.expr, &aty, f, env, arg.span);
                 self.note_mut_argument(target_fn, param, arg, &aty, f, env);
-                if let Some(root) = root {
-                    if let Some(info) = env.get(&root) {
-                        if !info.mutable {
-                            self.error(
-                                "MVS_IMMUTABLE_BORROW_AS_MUT",
-                                &f.name,
-                                arg.span,
-                                format!("cannot pass immutable variable '{}' as `mut`", root),
-                                vec![format!("declare '{}' as `mut`", root)],
-                            );
-                        }
-                    }
+                if let Some(root) = root
+                    && let Some(info) = env.get(&root)
+                    && !info.mutable
+                {
+                    self.error(
+                        "MVS_IMMUTABLE_BORROW_AS_MUT",
+                        &f.name,
+                        arg.span,
+                        format!("cannot pass immutable variable '{}' as `mut`", root),
+                        vec![format!("declare '{}' as `mut`", root)],
+                    );
                 }
             }
             if param.mode == ParamMode::Take || arg.mode == ParamMode::Take {

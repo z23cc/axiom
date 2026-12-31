@@ -1,16 +1,13 @@
 //! `axiom pkg` audits what the loader can link, `axiom init` writes a package that the other
 //! commands accept, and the package hash changes with the meaning of the package.
-#[path = "support/process.rs"]
-mod process;
-#[allow(dead_code)]
-#[path = "support/temp.rs"]
-mod temp;
+use crate::support::process;
+use crate::temp;
 
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use temp::{temp_folder, TempPath};
+use temp::{TempPath, temp_folder};
 
 /// Exit code, stdout and stderr of `axiom`, which runs in a folder of its own.
 fn axiom(args: &[&str]) -> (Option<i32>, String, String) {

@@ -582,14 +582,12 @@ impl Arm64Emitter {
                             ));
                         }
                     }
-                    if produced_f64 {
-                        if let Some((fc, rr)) = fp_state {
-                            let dreg = 16u32 + (*rr % 6) as u32;
-                            *rr += 1;
-                            self.emit(enc_fmov_d_reg(dreg, 0));
-                            fc.retain(|&(v, r)| v != inst.id && r != dreg);
-                            fc.push((inst.id, dreg));
-                        }
+                    if produced_f64 && let Some((fc, rr)) = fp_state {
+                        let dreg = 16u32 + (*rr % 6) as u32;
+                        *rr += 1;
+                        self.emit(enc_fmov_d_reg(dreg, 0));
+                        fc.retain(|&(v, r)| v != inst.id && r != dreg);
+                        fc.push((inst.id, dreg));
                     }
                 } else {
                     self.emit_load_val_word(layout, *lhs, 0, 0);
@@ -864,7 +862,7 @@ impl Arm64Emitter {
                     let back_dig = self.words.len();
                     let doff = ((dig_top as isize - back_dig as isize) as i32 as u32) & 0x7ffff;
                     self.emit(0xb500_0000 | (doff << 5) | 10); // CBNZ X10, .dig_top
-                                                               // Copy [X12..X13) -> data + len
+                    // Copy [X12..X13) -> data + len
                     self.emit(0xf940_012e); // LDR X14, [X9, #0] (data)
                     self.emit(0x8b0b_01cf); // ADD X15, X14, X11 (dst)
                     let cp_top = self.words.len();

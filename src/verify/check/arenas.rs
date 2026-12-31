@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::verify::expr_ty::{
-    base_name, container_elem_ty, pipeline_elem_ty, vec_elem_ty, DeclaredTypes, TryKind, VarTy,
+    DeclaredTypes, TryKind, VarTy, base_name, container_elem_ty, pipeline_elem_ty, vec_elem_ty,
 };
 use std::collections::HashMap;
 

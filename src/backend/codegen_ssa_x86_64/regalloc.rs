@@ -110,17 +110,15 @@ pub(super) fn allocate_x86_regs<'a>(
             _ => None,
         };
         for cond in asserted.chain(branch) {
-            if use_count.get(&cond).copied().unwrap_or(0) == 1 {
-                if let Some(inst) = bb.insts.iter().find(|i| i.id == cond) {
-                    if let SsaOp::BinOp { op, .. } = inst.op {
-                        if matches!(
-                            op,
-                            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-                        ) {
-                            fused_cmps.insert(cond);
-                        }
-                    }
-                }
+            if use_count.get(&cond).copied().unwrap_or(0) == 1
+                && let Some(inst) = bb.insts.iter().find(|i| i.id == cond)
+                && let SsaOp::BinOp { op, .. } = inst.op
+                && matches!(
+                    op,
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                )
+            {
+                fused_cmps.insert(cond);
             }
         }
     }
@@ -132,10 +130,10 @@ pub(super) fn allocate_x86_regs<'a>(
     let phi_coalesce_target = live.in_place_updates(&loops);
     for (next, phi) in &phi_coalesce_target {
         // `next` can live on after the loop. The register is not free before that.
-        if let Some(&(_, end)) = intervals.get(next) {
-            if let Some(iv) = intervals.get_mut(phi) {
-                iv.1 = iv.1.max(end);
-            }
+        if let Some(&(_, end)) = intervals.get(next)
+            && let Some(iv) = intervals.get_mut(phi)
+        {
+            iv.1 = iv.1.max(end);
         }
     }
 
@@ -180,11 +178,11 @@ pub(super) fn allocate_x86_regs<'a>(
                     true
                 }
             });
-            if let Some(&phi_id) = phi_coalesce_target.get(&vid) {
-                if let Some(&PhysLoc::Gpr(phi_reg)) = loc_of.get(&phi_id) {
-                    loc_of.insert(vid, PhysLoc::Gpr(phi_reg));
-                    continue;
-                }
+            if let Some(&phi_id) = phi_coalesce_target.get(&vid)
+                && let Some(&PhysLoc::Gpr(phi_reg)) = loc_of.get(&phi_id)
+            {
+                loc_of.insert(vid, PhysLoc::Gpr(phi_reg));
+                continue;
             }
             if let Some(reg) = free_regs.pop() {
                 if matches!(reg, RBX | R12 | R13 | R14 | R15) && !used_callee.contains(&reg) {
@@ -196,7 +194,7 @@ pub(super) fn allocate_x86_regs<'a>(
                 let spill_idx = active
                     .iter()
                     .enumerate()
-                    .max_by_key(|(_, &(aend, _, _))| aend)
+                    .max_by_key(|&(_, &(aend, _, _))| aend)
                     .map(|(i, _)| i);
                 if let Some(si) = spill_idx {
                     if active[si].0 > end {
@@ -240,11 +238,11 @@ pub(super) fn allocate_x86_regs<'a>(
                     true
                 }
             });
-            if let Some(&phi_id) = phi_coalesce_target.get(&vid) {
-                if let Some(&PhysLoc::Fpr(phi_reg)) = loc_of.get(&phi_id) {
-                    loc_of.insert(vid, PhysLoc::Fpr(phi_reg));
-                    continue;
-                }
+            if let Some(&phi_id) = phi_coalesce_target.get(&vid)
+                && let Some(&PhysLoc::Fpr(phi_reg)) = loc_of.get(&phi_id)
+            {
+                loc_of.insert(vid, PhysLoc::Fpr(phi_reg));
+                continue;
             }
             if let Some(reg) = free_regs.pop() {
                 loc_of.insert(vid, PhysLoc::Fpr(reg));
@@ -253,7 +251,7 @@ pub(super) fn allocate_x86_regs<'a>(
                 let spill_idx = active
                     .iter()
                     .enumerate()
-                    .max_by_key(|(_, &(aend, _, _))| aend)
+                    .max_by_key(|&(_, &(aend, _, _))| aend)
                     .map(|(i, _)| i);
                 if let Some(si) = spill_idx {
                     if active[si].0 > end {

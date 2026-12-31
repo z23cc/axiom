@@ -1,7 +1,7 @@
 //! Validate pure u64 rewrites under Axiom's left-to-right evaluation order.
 //! A fault has no observable result bits. Conversely, equality of the low 64
 //! bits alone cannot justify discarding a check or swapping two faults.
-use super::{run_z3_unsat, BinOp, Expr};
+use super::{BinOp, Expr, run_z3_unsat};
 use std::collections::HashMap;
 use std::fmt::Write;
 

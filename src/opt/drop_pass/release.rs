@@ -5,7 +5,7 @@
 //! the list, runs its own `drop`, and puts its parts there with the first one on top. So the
 //! drops run in the same order as nested calls would run them.
 
-use super::elements::{set_drops, template, unit_block, variant_arm, Elements};
+use super::elements::{Elements, set_drops, template, unit_block, variant_arm};
 use super::*;
 
 /// No program can name a type like this.

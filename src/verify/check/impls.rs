@@ -1,5 +1,5 @@
 use super::*;
-use crate::opt::generic_types::{parse_generic_inst_str, Aliases};
+use crate::opt::generic_types::{Aliases, parse_generic_inst_str};
 
 /// A trait or a method that an impl gives to a type.
 struct Given<'m> {

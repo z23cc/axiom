@@ -1,6 +1,4 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
 
 #[test]
 fn negative_literals_select_i64_unless_the_vector_is_typed() {
@@ -262,7 +260,9 @@ fn nested_integer_vectors_with_mixed_signs_need_an_explicit_type() {
 #[test]
 fn unknown_generic_values_cannot_enter_default_word_vectors() {
     for arg in ["-7", "[1,2]"] {
-        let source=format!("module m fn fill<T>(x: T) -> u64 {{ let mut v = Vec.new(); for i in 0..3 {{ v.push(x); }} v.pop() }} fn main() -> u64 {{ fill({arg}) }}");
+        let source = format!(
+            "module m fn fill<T>(x: T) -> u64 {{ let mut v = Vec.new(); for i in 0..3 {{ v.push(x); }} v.pop() }} fn main() -> u64 {{ fill({arg}) }}"
+        );
         engines::no_check(&source, "TYPE_MISMATCH", "holds u64, found T");
     }
 }

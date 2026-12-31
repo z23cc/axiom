@@ -1,7 +1,7 @@
 use super::NativeUnit;
 use std::ffi::c_void;
 
-extern "C" {
+unsafe extern "C" {
     fn mmap(
         addr: *mut c_void,
         len: usize,

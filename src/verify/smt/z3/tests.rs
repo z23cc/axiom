@@ -43,16 +43,20 @@ fn changed_batches_reuse_only_proven_checks_in_the_same_context() {
             .unwrap(),
         ["unsat", "unsat"]
     );
-    assert!(cache
-        .check("y", first.clone(), |pending| {
-            assert_eq!(pending, first);
-            Some(checks(&["unsat"]))
-        })
-        .is_none());
-    assert!(cache
-        .check("y", first.clone(), |pending| {
-            assert_eq!(pending, first);
-            None
-        })
-        .is_none());
+    assert!(
+        cache
+            .check("y", first.clone(), |pending| {
+                assert_eq!(pending, first);
+                Some(checks(&["unsat"]))
+            })
+            .is_none()
+    );
+    assert!(
+        cache
+            .check("y", first.clone(), |pending| {
+                assert_eq!(pending, first);
+                None
+            })
+            .is_none()
+    );
 }

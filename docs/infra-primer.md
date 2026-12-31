@@ -13,7 +13,7 @@ byte for byte.
 
 ```sh
 cargo run --quiet --bin axiom -- primer > docs/primer.md
-cargo test --test infra_primer
+cargo test --test tooling -- infra_primer::
 ```
 
 ## Read one implementation

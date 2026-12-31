@@ -1,6 +1,4 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
 
 #[test]
 fn zeroed_vectors_have_writable_elements_and_can_grow() {

@@ -1,9 +1,8 @@
 //! A program has one meaning: every engine returns the same value or stops at the same fault.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
-use engines::{agree, refused, runs, traps, wasm, ALL, ENGINES};
+use engines::{ALL, ENGINES, agree, refused, runs, traps, wasm};
 
 /// The program ends with `fault` on every engine that compiles it.
 fn stops(source: &str, fault: &str, native_exit: i32) {
@@ -1426,8 +1425,9 @@ fn threads_can_share_a_memo_table() {
              }}\n"
         );
     }
-    source +=
-        &format!("fn main() -> u64 uses {{ Task }} {{ let n: u64 = 65536; let mut bad: u64 = 0;\n{loops} bad }}");
+    source += &format!(
+        "fn main() -> u64 uses {{ Task }} {{ let n: u64 = 65536; let mut bad: u64 = 0;\n{loops} bad }}"
+    );
     let compiled: Vec<_> = ALL[1..]
         .iter()
         .filter(|args| !args.contains(&"--fast"))
@@ -1713,10 +1713,22 @@ fn field(l: Link) -> u64 { l.a * 10 + score(l.c) }
 fn some(o: Option<Live>) -> u64 { match o { Some(c) => score(c), None => 1 } }
 fn ok(n: u64) -> Result<Live, str> { if n > 9 { return Err(\"no\"); } let c = mk(n); Ok(c) }";
     for (body, value) in [
-        ("score(any(7)) * 100 + score(any(1)) * 10 + score(any(0))", 739),
-        ("field(new Link { a: 4, c: any(6) }) * 100 + field(new Link { a: 1, c: any(0) })", 4619),
-        ("some(Some(mk(5))) * 100 + some(Some(mk(1))) * 10 + some(None)", 531),
-        ("match ok(5) { Ok(c) => score(c), Err(e) => 1 } * 10 + match ok(10) { Ok(c) => score(c), Err(e) => Str.len(e) }", 52),
+        (
+            "score(any(7)) * 100 + score(any(1)) * 10 + score(any(0))",
+            739,
+        ),
+        (
+            "field(new Link { a: 4, c: any(6) }) * 100 + field(new Link { a: 1, c: any(0) })",
+            4619,
+        ),
+        (
+            "some(Some(mk(5))) * 100 + some(Some(mk(1))) * 10 + some(None)",
+            531,
+        ),
+        (
+            "match ok(5) { Ok(c) => score(c), Err(e) => 1 } * 10 + match ok(10) { Ok(c) => score(c), Err(e) => Str.len(e) }",
+            52,
+        ),
     ] {
         agree(&format!("{main}\nfn main() -> u64 {{ {body} }}"), value);
     }
@@ -1778,13 +1790,19 @@ fn given(g: fn(Pair) -> u64, p: Pair) -> u64 { g(p) }
 fn made(g: fn(u64) -> Pair, n: u64) -> u64 { let p = g(n); p.a * 10 + p.b }
 fn real(g: fn(Real) -> Real, x: Real) -> Real { g(x) }";
     for (body, value) in [
-        ("state(|c| match c { Conn.Open as o => o.n, Conn.Shut as w => w.why.len(), Conn.Gone => 9 }, 5)", 5),
+        (
+            "state(|c| match c { Conn.Open as o => o.n, Conn.Shut as w => w.why.len(), Conn.Gone => 9 }, 5)",
+            5,
+        ),
         ("variant(|e| match e { E.A as a => a.x, E.B => 1 }, 5)", 5),
         ("given(|p| p.a * 10 + p.b, new P { a: 4, b: 2 })", 42),
         ("made(|n| new P { a: n, b: 2 }, 4)", 42),
         ("if real(|x| x * 2.0, 1.5) == 3.0 { 42 } else { 1 }", 42),
         ("if whole(|c| c / 2, -6) == -3 { 42 } else { 1 }", 42),
-        ("let h = new H { n: 1 }; if h.go(|c, v| c / 2 + v.get(0) / 2, -9, [-7, 8]) == -7 { 42 } else { 1 }", 42),
+        (
+            "let h = new H { n: 1 }; if h.go(|c, v| c / 2 + v.get(0) / 2, -9, [-7, 8]) == -7 { 42 } else { 1 }",
+            42,
+        ),
     ] {
         agree(&format!("{decls}\nfn main() -> u64 {{ {body} }}"), value);
     }

@@ -4,8 +4,8 @@ use super::items::{Declaration, Replacement};
 use super::{CommitError, Snapshot, Transaction, Workspace};
 use crate::patch::PatchOp;
 use serde::Deserialize;
-use serde_json::{json, Value};
-use std::collections::{btree_map::Entry, BTreeMap};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::fmt::Display;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -499,18 +499,18 @@ impl Sessions {
             Ok(request) => self.dispatch(request).unwrap_or_else(|err| err),
             Err(err) => error("invalid_request", err),
         };
-        if result["error"]["code"] == "conflict" {
-            if let (Some((base, draft)), Some(workspace), Some(symbol)) = (
+        if result["error"]["code"] == "conflict"
+            && let (Some((base, draft)), Some(workspace), Some(symbol)) = (
                 inputs,
                 self.hub.workspace.get(),
                 result["error"]["symbol"].as_str(),
-            ) {
-                let head = workspace.snapshot();
-                let (change, slot) = super::merge::explain(&base, &draft, &head, symbol);
-                result["error"]["change"] = json!(change);
-                result["error"]["slot"] = json!(slot);
-                result["error"]["rebase_base"] = json!(head.revision());
-            }
+            )
+        {
+            let head = workspace.snapshot();
+            let (change, slot) = super::merge::explain(&base, &draft, &head, symbol);
+            result["error"]["change"] = json!(change);
+            result["error"]["slot"] = json!(slot);
+            result["error"]["rebase_base"] = json!(head.revision());
         }
         result
     }
@@ -572,7 +572,7 @@ impl Sessions {
                 return Ok(json!({"ok":true, "revision":revision, "digest":digest}));
             }
             (Some(_), Open(_) | OpenWorkspace { .. } | Restore { .. }) => {
-                return Err(already_open())
+                return Err(already_open());
             }
             (None, Restore { checkpoint }) => {
                 let workspace =

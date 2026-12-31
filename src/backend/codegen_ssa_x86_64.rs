@@ -40,7 +40,7 @@ mod regalloc;
 pub(super) mod unroll;
 
 use enc::*;
-use regalloc::{allocate_x86_regs, X86RegAlloc};
+use regalloc::{X86RegAlloc, allocate_x86_regs};
 use unroll::*;
 
 fn is_scalar_ssa_ty(ty: &SsaType) -> bool {
@@ -246,18 +246,17 @@ fn emit_ssa_fn_x86_64_inner(
     let mut gpr_param_copies: Vec<(u8, u8)> = Vec::new();
     let mut fpr_or_spill_params: Vec<(PhysLoc, u8)> = Vec::new();
     for &(_, _, pid) in &ssa.params {
-        if let Some(&dst) = loc_of.get(&pid) {
-            if let Some(SsaInst {
+        if let Some(&dst) = loc_of.get(&pid)
+            && let Some(SsaInst {
                 op: SsaOp::Param(idx, _),
                 ..
             }) = inst_by_id.get(&pid)
-            {
-                let src = abi_regs[*idx];
-                match dst {
-                    PhysLoc::Gpr(rd) if rd == src => {}
-                    PhysLoc::Gpr(rd) => gpr_param_copies.push((rd, src)),
-                    other => fpr_or_spill_params.push((other, src)),
-                }
+        {
+            let src = abi_regs[*idx];
+            match dst {
+                PhysLoc::Gpr(rd) if rd == src => {}
+                PhysLoc::Gpr(rd) => gpr_param_copies.push((rd, src)),
+                other => fpr_or_spill_params.push((other, src)),
             }
         }
     }
@@ -479,12 +478,12 @@ fn emit_ssa_fn_x86_64_inner(
         let is_signed =
             val_types.get(lhs) == Some(&SsaType::I64) || val_types.get(rhs) == Some(&SsaType::I64);
         let cc = cc_for_cmp(*op, is_signed)?;
-        if let Some(&c) = const_ints.get(rhs) {
-            if (i32::MIN as i128..=i32::MAX as i128).contains(&c) {
-                let rn = mat_gpr(code, *lhs, RAX)?;
-                emit_cmp_ri32(code, rn, c as i32);
-                return Some(cc);
-            }
+        if let Some(&c) = const_ints.get(rhs)
+            && (i32::MIN as i128..=i32::MAX as i128).contains(&c)
+        {
+            let rn = mat_gpr(code, *lhs, RAX)?;
+            emit_cmp_ri32(code, rn, c as i32);
+            return Some(cc);
         }
         let rn = mat_gpr(code, *lhs, RAX)?;
         let rm = mat_gpr(code, *rhs, RCX)?;
@@ -1183,30 +1182,29 @@ fn emit_ssa_fn_x86_64_inner(
     for &bid in &rpo {
         bb_offsets.insert(bid, code.len());
 
-        if let Some(r) = ssa.affine_reduction_at(bid, &const_ints, &val_types) {
-            if let Some(kernel) = r
+        if let Some(r) = ssa.affine_reduction_at(bid, &const_ints, &val_types)
+            && let Some(kernel) = r
                 .kernel
                 .filter(|_| const_ints.get(&r.limit).is_none_or(|&n| n >= 16))
-            {
-                let SsaOp::VecGet { vec_val, .. } = inst_by_id.get(&r.elem)?.op else {
-                    return None;
-                };
-                // An enclosing loop can force the vector and both phis onto the stack.
-                let vec = mat_gpr(&mut code, vec_val, RDX)?;
-                let iv = mat_gpr(&mut code, r.iv, RCX)?;
-                let limit = mat_gpr(&mut code, r.limit, RSI)?;
-                if let Some(skips) = reduction::emit(&mut code, &kernel, vec, iv, limit) {
-                    let seed = mat_gpr(&mut code, r.acc, RDI)?;
-                    emit_alu_rr(&mut code, 0x01, RAX, seed);
-                    store_gpr(&mut code, *loc_of.get(&r.acc)?, RAX);
-                    store_gpr(&mut code, *loc_of.get(&r.iv)?, RCX);
-                    for site in skips {
-                        let skip = (code.len() - site - 4) as i32;
-                        code[site..site + 4].copy_from_slice(&skip.to_le_bytes());
-                    }
-                    scalar_tails.insert((r.body, bid), code.len());
-                    loops_vectorized += 1;
+        {
+            let SsaOp::VecGet { vec_val, .. } = inst_by_id.get(&r.elem)?.op else {
+                return None;
+            };
+            // An enclosing loop can force the vector and both phis onto the stack.
+            let vec = mat_gpr(&mut code, vec_val, RDX)?;
+            let iv = mat_gpr(&mut code, r.iv, RCX)?;
+            let limit = mat_gpr(&mut code, r.limit, RSI)?;
+            if let Some(skips) = reduction::emit(&mut code, &kernel, vec, iv, limit) {
+                let seed = mat_gpr(&mut code, r.acc, RDI)?;
+                emit_alu_rr(&mut code, 0x01, RAX, seed);
+                store_gpr(&mut code, *loc_of.get(&r.acc)?, RAX);
+                store_gpr(&mut code, *loc_of.get(&r.iv)?, RCX);
+                for site in skips {
+                    let skip = (code.len() - site - 4) as i32;
+                    code[site..site + 4].copy_from_slice(&skip.to_le_bytes());
                 }
+                scalar_tails.insert((r.body, bid), code.len());
+                loops_vectorized += 1;
             }
         }
         if let Some(plan) = super::narrow::plan(ssa, bid) {

@@ -1,10 +1,9 @@
 //! What the commands with `--write` do to the files of the user.
 
-#[path = "support/process.rs"]
-mod process;
+use crate::support::process;
 
-use axiom::acp::{handle_mcp_message, McpState};
-use axiom::ai::patch::{apply_transactional_patch, PatchOp};
+use axiom::acp::{McpState, handle_mcp_message};
+use axiom::ai::patch::{PatchOp, apply_transactional_patch};
 use axiom::parser::parse_module;
 use axiom::rewrite::rewrite;
 use serde_json::json;
@@ -128,7 +127,7 @@ fn long_program() -> String {
 #[cfg(unix)]
 #[test]
 fn a_write_that_fails_leaves_the_file_and_is_an_error() {
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::{PermissionsExt, symlink};
     let mode = |folder: &Folder, name: &str, mode: u32| {
         fs::set_permissions(folder.path(name), fs::Permissions::from_mode(mode)).unwrap();
     };

@@ -263,17 +263,20 @@ pub(super) fn try_synthesize_closed_form_loop(
         {
             return None;
         }
-        let [Stmt::Assign {
-            target: LValue::Var(acc_var, _),
-            op: AssignOp::AddAssign,
-            value: delta_expr,
-            ..
-        }, Stmt::Assign {
-            target: LValue::Var(counter, _),
-            op: AssignOp::Assign,
-            value: counter_end,
-            ..
-        }] = &then_blk.stmts[..]
+        let [
+            Stmt::Assign {
+                target: LValue::Var(acc_var, _),
+                op: AssignOp::AddAssign,
+                value: delta_expr,
+                ..
+            },
+            Stmt::Assign {
+                target: LValue::Var(counter, _),
+                op: AssignOp::Assign,
+                value: counter_end,
+                ..
+            },
+        ] = &then_blk.stmts[..]
         else {
             return None;
         };
@@ -293,18 +296,18 @@ pub(super) fn try_synthesize_closed_form_loop(
 
         // B1: Triangular nested loop `j < i` with `delta = c * i` (i.e. inner `acc += c`) -> poly3!
         if matches!(inner_lim.as_ref(), Expr::Var(v, _) if v == &i_var) {
-            if let Some(term) = match_poly3_in_var(delta_expr, &i_var) {
-                if term.3 == 0 {
-                    // Since delta(0) == 0, `if i > 0 { acc += delta(i) }` holds for i=0 too!
-                    return build_poly3_closed_form(
-                        acc_var,
-                        Some(&i_var),
-                        &limit_expr,
-                        inclusive,
-                        term,
-                        *span,
-                    );
-                }
+            if let Some(term) = match_poly3_in_var(delta_expr, &i_var)
+                && term.3 == 0
+            {
+                // Since delta(0) == 0, `if i > 0 { acc += delta(i) }` holds for i=0 too!
+                return build_poly3_closed_form(
+                    acc_var,
+                    Some(&i_var),
+                    &limit_expr,
+                    inclusive,
+                    term,
+                    *span,
+                );
             }
             // B2: Triangular nested loop `j < i` with `delta = i * (i - 1) / 2` (inner `acc += j`)!
             // Sum_{i=0}^{m-1} i*(i-1)/2 = m*(m-1)*(m-2)/6!
@@ -621,10 +624,10 @@ fn shifted((a3, a2, a1, a0): Poly3, step: i128) -> Option<Poly3> {
 /// Whether `var` is 0 after `stmts`, which are in the same block as the loop.
 fn starts_at_zero(var: &str, stmts: &[Stmt]) -> bool {
     for stmt in stmts.iter().rev() {
-        if let Stmt::Let { name, value, .. } = stmt {
-            if name == var {
-                return matches!(value, Expr::IntLit(0, _));
-            }
+        if let Stmt::Let { name, value, .. } = stmt
+            && name == var
+        {
+            return matches!(value, Expr::IntLit(0, _));
         }
         let mut changed = BTreeSet::new();
         collect_stmt_mutated_vars(stmt, &mut changed);

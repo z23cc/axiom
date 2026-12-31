@@ -101,11 +101,7 @@ impl Ty {
     }
 
     fn msl(self) -> &'static str {
-        if self == Ty::Bool {
-            "bool"
-        } else {
-            "ulong"
-        }
+        if self == Ty::Bool { "bool" } else { "ulong" }
     }
 }
 
@@ -336,7 +332,7 @@ impl Emitter {
                 self.expr(expr, env)?;
             }
             Stmt::ParFor { .. } | Stmt::Parallel { .. } | Stmt::Spawn { .. } => {
-                return Err("parallel")
+                return Err("parallel");
             }
             Stmt::Arena { .. } => return Err("arena"),
             Stmt::ForIn { .. } => return Err("for_in"),
@@ -398,7 +394,7 @@ impl Emitter {
                 ..
             } => return self.if_expr(cond, then_blk, else_blk, env),
             Expr::Call { .. } | Expr::MethodCall { .. } | Expr::MethodCallExpr { .. } => {
-                return Err("call")
+                return Err("call");
             }
             _ => return Err("expression"),
         }))

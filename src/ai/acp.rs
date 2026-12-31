@@ -10,17 +10,17 @@ mod sessions;
 pub(crate) mod tools;
 
 pub use audit_diff::{
-    audit_diff_command, audit_diff_modules, audit_diff_modules_with_opts, audit_diff_paths,
-    audit_diff_with_strength, render_audit_diff_human, render_audit_diff_json,
-    run_audit_diff_worker, AuditDiffReport, AxiomViolation, Gate,
+    AuditDiffReport, AxiomViolation, Gate, audit_diff_command, audit_diff_modules,
+    audit_diff_modules_with_opts, audit_diff_paths, audit_diff_with_strength,
+    render_audit_diff_human, render_audit_diff_json, run_audit_diff_worker,
 };
 
 use crate::ai::recheck::{self, Recheck};
 use crate::ast::*;
 use crate::autofix::{auto_fix_source, render_autofix_json};
 use crate::backend::worker::{self, Worker};
-use crate::check::{check_module, CheckResult, Diagnostic, TypedHoleInfo};
-use crate::cluster_sim::{render_cluster_sim_json, simulate_cluster, ChaosConfig};
+use crate::check::{CheckResult, Diagnostic, TypedHoleInfo, check_module};
+use crate::cluster_sim::{ChaosConfig, render_cluster_sim_json, simulate_cluster};
 use crate::codegen_arm64::compile_to_arm64_fast;
 use crate::codegen_x86_64::jit_run_native;
 use crate::csg::{ContextSlice, SemanticGraph};
@@ -36,9 +36,9 @@ use crate::oracle::{
     trace_module_counterexamples,
 };
 use crate::parser::parse_module;
-use crate::patch::{apply_transactional_patch, render_patch_json, PatchOp};
+use crate::patch::{PatchOp, apply_transactional_patch, render_patch_json};
 use crate::sim::FnSimReport;
-use crate::smt::{verify_linked, FnVerification, VerifyStatus};
+use crate::smt::{FnVerification, VerifyStatus, verify_linked};
 use crate::synth::strength;
 use crate::util::rpc;
 use std::collections::BTreeMap;
@@ -640,7 +640,10 @@ fn verif_to_json(
         v.obligations_proven,
         v.obligations_checked,
         ce_json,
-        v.note.as_deref().map(json::esc).unwrap_or_else(|| "null".into()),
+        v.note
+            .as_deref()
+            .map(json::esc)
+            .unwrap_or_else(|| "null".into()),
         advice.map(advice::Advice::fields).unwrap_or_default()
     )
 }
@@ -934,7 +937,9 @@ fn audit_uses_checked_option_types_and_skips_proofs_on_static_errors() {
         ("Some(2)", true, "PROOF_FAILED"),
         ("Some(true)", false, "UNCHECKED"),
     ] {
-        let src = format!("module app\nfn f() -> Option<u64> {{ {body} }}\nfn g() -> u64 ensures |r| {{ r <= 1 }} {{ match f() {{ Some(v) => v, None => 0 }} }}");
+        let src = format!(
+            "module app\nfn f() -> Option<u64> {{ {body} }}\nfn g() -> u64 ensures |r| {{ r <= 1 }} {{ match f() {{ Some(v) => v, None => 0 }} }}"
+        );
         let manifest: serde_json::Value =
             serde_json::from_str(&render_audit_manifest(&src, true).unwrap()).unwrap();
         assert_eq!(manifest["tier0_clean"], clean, "{body}");

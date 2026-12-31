@@ -22,7 +22,7 @@ use crate::cert::{embed_proof_certificate, verify_proof_binary};
 use crate::codegen_llvm::compile_to_native;
 use crate::csg::SemanticGraph;
 use crate::fmt;
-use crate::fuzzer::{fuzz_module, FuzzStatus};
+use crate::fuzzer::{FuzzStatus, fuzz_module};
 use crate::json;
 use crate::parser::parse_module;
 use crate::rewrite::files_that_can_call;
@@ -117,17 +117,16 @@ pub fn ship(
     }
 
     // Stage 2: Spec-driven synthesis if any typed holes remain
-    if !fix.final_check.tier0.holes.is_empty() {
-        if let Ok(syn) = synth(program, &cur_src) {
-            if syn.fully_proven || !syn.synthesized_fns.is_empty() {
-                auto_fixes_applied += syn.synthesized_fns.len();
-                cur_src = syn.synthesized_source;
-                stages.push(format!(
-                    "spec-synth: {} fn(s) synthesized",
-                    syn.synthesized_fns.len()
-                ));
-            }
-        }
+    if !fix.final_check.tier0.holes.is_empty()
+        && let Ok(syn) = synth(program, &cur_src)
+        && (syn.fully_proven || !syn.synthesized_fns.is_empty())
+    {
+        auto_fixes_applied += syn.synthesized_fns.len();
+        cur_src = syn.synthesized_source;
+        stages.push(format!(
+            "spec-synth: {} fn(s) synthesized",
+            syn.synthesized_fns.len()
+        ));
     }
 
     let loaded = program.load(&cur_src)?;
@@ -819,10 +818,10 @@ pub fn analyze_workspace_impact(root: &Path, symbol: &str) -> Result<ImpactRepor
     }
     let mut parsed = Vec::new();
     for fp in files {
-        if let Ok(src) = fs::read_to_string(&fp) {
-            if let Ok(m) = parse_module(&src) {
-                parsed.push((fp.display().to_string(), src, m));
-            }
+        if let Ok(src) = fs::read_to_string(&fp)
+            && let Ok(m) = parse_module(&src)
+        {
+            parsed.push((fp.display().to_string(), src, m));
         }
     }
     Ok(analyze_modules_impact(

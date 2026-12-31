@@ -49,6 +49,6 @@ assumed at the call sites are themselves proved. The descending
 searches have local contracts and execution tests only.
 
 ```sh
-cargo test --locked --test partition_inference --test partition_execution --test range_certificate
+cargo test --locked --test verification -- partition_inference:: partition_execution:: range_certificate::
 python3 -B bench/verification/partition.py target/debug/axiom --require-all
 ```

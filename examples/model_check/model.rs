@@ -220,13 +220,12 @@ impl Model {
             if trace.violation != Violation::Invariant && self.predicate("goal", &[state])? {
                 return Err("path visits goal".into());
             }
-            if let Some(&action) = trace.actions.get(i) {
-                if action >= count
+            if let Some(&action) = trace.actions.get(i)
+                && (action >= count
                     || !self.enabled(&mut probes, state, action)?
-                    || self.number("transition", &[state, action])? != states[i + 1]
-                {
-                    return Err(format!("invalid edge {i}"));
-                }
+                    || self.number("transition", &[state, action])? != states[i + 1])
+            {
+                return Err(format!("invalid edge {i}"));
             }
         }
         let last = *states.last().unwrap();

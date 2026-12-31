@@ -400,21 +400,19 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 // Only transparent propagation can remain here. An Option/Result return
                 // must have gone through the ownership pass with its cleanup edges.
                 let val = self.lower_expr(inner, env)?;
-                if let TypeExpr::Named(name) | TypeExpr::Typestate(name, _) = self.val_ty(val) {
-                    if let Some(def) = self.module.typestates.get(name.as_str()) {
-                        if crate::verify::expr_ty::classify_try_variants(
-                            &name,
-                            &def.variants,
-                            &BTreeMap::new(),
-                        )
-                        .is_some()
-                        {
-                            return Err(format!(
-                                "ssa lower: line {}: missing cleanup edge for `?` on {name}",
-                                span.line
-                            ));
-                        }
-                    }
+                if let TypeExpr::Named(name) | TypeExpr::Typestate(name, _) = self.val_ty(val)
+                    && let Some(def) = self.module.typestates.get(name.as_str())
+                    && crate::verify::expr_ty::classify_try_variants(
+                        &name,
+                        &def.variants,
+                        &BTreeMap::new(),
+                    )
+                    .is_some()
+                {
+                    return Err(format!(
+                        "ssa lower: line {}: missing cleanup edge for `?` on {name}",
+                        span.line
+                    ));
                 }
                 Ok(val)
             }
@@ -464,15 +462,11 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 let then_div = t_term || block_always_terminates(then_blk);
                 let else_div = e_term || block_always_terminates(else_blk);
                 let mut res_ty: Option<TypeExpr> = None;
-                if !then_div {
-                    if let Some(v) = tv {
-                        res_ty = Some(join_branch_ty(res_ty, self.val_ty(v)));
-                    }
+                if !then_div && let Some(v) = tv {
+                    res_ty = Some(join_branch_ty(res_ty, self.val_ty(v)));
                 }
-                if !else_div {
-                    if let Some(v) = ev {
-                        res_ty = Some(join_branch_ty(res_ty, self.val_ty(v)));
-                    }
+                if !else_div && let Some(v) = ev {
+                    res_ty = Some(join_branch_ty(res_ty, self.val_ty(v)));
                 }
                 let res_ty = union.cloned().or(res_ty).unwrap_or(TypeExpr::U64);
 

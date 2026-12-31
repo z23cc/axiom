@@ -16,7 +16,7 @@ use crate::backend::codegen_llvm::compile_to_native;
 use crate::check::check_module;
 use crate::json;
 use crate::parser::parse_module;
-use crate::smt::{verify_module, VerifyStatus};
+use crate::smt::{VerifyStatus, verify_module};
 use crate::util::own_folder::Scratch;
 use std::collections::BTreeSet;
 use std::fs;
@@ -1180,7 +1180,7 @@ pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String>
         // The JIT times the entry itself. Only the native executable needs a clock and stdout.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            use crate::backend::codegen_arm64::{jit_run_arm64, JitValue};
+            use crate::backend::codegen_arm64::{JitValue, jit_run_arm64};
             let uses = crate::ast::display_uses(effects);
             let jit_src = format!("{}fn main() -> u64{uses} {{ bench() }}", spec.axiom_kernel);
             let jm = parse_module(&jit_src)
@@ -1223,26 +1223,25 @@ pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String>
             let c_comp_ms = tc.elapsed().as_micros() as f64 / 1000.0;
             if comp.status.success() {
                 let run = Command::new(&c_bin).output().map_err(|e| e.to_string())?;
-                if run.status.success() {
-                    if let Some((ck, run_ms)) =
+                if run.status.success()
+                    && let Some((ck, run_ms)) =
                         parse_arena_stdout(&String::from_utf8_lossy(&run.stdout))
-                    {
-                        if ck != expected_checksum {
-                            return Err(format!(
-                                "C checksum mismatch on `{}`: expected {}, got {}",
-                                spec.id, expected_checksum, ck
-                            ));
-                        }
-                        entries.push(EngineResult {
-                            engine: "C (clang -O3)".into(),
-                            compile_ms: c_comp_ms,
-                            run_ms,
-                            checksum: ck,
-                            safety: spec.safety_c.into(),
-                            loc: non_empty_loc(&spec.c_src),
-                            est_tokens: est_tokens(&spec.c_src),
-                        });
+                {
+                    if ck != expected_checksum {
+                        return Err(format!(
+                            "C checksum mismatch on `{}`: expected {}, got {}",
+                            spec.id, expected_checksum, ck
+                        ));
                     }
+                    entries.push(EngineResult {
+                        engine: "C (clang -O3)".into(),
+                        compile_ms: c_comp_ms,
+                        run_ms,
+                        checksum: ck,
+                        safety: spec.safety_c.into(),
+                        loc: non_empty_loc(&spec.c_src),
+                        est_tokens: est_tokens(&spec.c_src),
+                    });
                 }
             }
         }
@@ -1263,26 +1262,25 @@ pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String>
             let rs_comp_ms = tc.elapsed().as_micros() as f64 / 1000.0;
             if comp.status.success() {
                 let run = Command::new(&rs_bin).output().map_err(|e| e.to_string())?;
-                if run.status.success() {
-                    if let Some((ck, run_ms)) =
+                if run.status.success()
+                    && let Some((ck, run_ms)) =
                         parse_arena_stdout(&String::from_utf8_lossy(&run.stdout))
-                    {
-                        if ck != expected_checksum {
-                            return Err(format!(
-                                "Rust checksum mismatch on `{}`: expected {}, got {}",
-                                spec.id, expected_checksum, ck
-                            ));
-                        }
-                        entries.push(EngineResult {
-                            engine: "Rust (rustc -O)".into(),
-                            compile_ms: rs_comp_ms,
-                            run_ms,
-                            checksum: ck,
-                            safety: spec.safety_rust.into(),
-                            loc: non_empty_loc(&spec.rust_src),
-                            est_tokens: est_tokens(&spec.rust_src),
-                        });
+                {
+                    if ck != expected_checksum {
+                        return Err(format!(
+                            "Rust checksum mismatch on `{}`: expected {}, got {}",
+                            spec.id, expected_checksum, ck
+                        ));
                     }
+                    entries.push(EngineResult {
+                        engine: "Rust (rustc -O)".into(),
+                        compile_ms: rs_comp_ms,
+                        run_ms,
+                        checksum: ck,
+                        safety: spec.safety_rust.into(),
+                        loc: non_empty_loc(&spec.rust_src),
+                        est_tokens: est_tokens(&spec.rust_src),
+                    });
                 }
             }
         }
@@ -1302,26 +1300,25 @@ pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String>
             let go_comp_ms = tc.elapsed().as_micros() as f64 / 1000.0;
             if comp.status.success() {
                 let run = Command::new(&go_bin).output().map_err(|e| e.to_string())?;
-                if run.status.success() {
-                    if let Some((ck, run_ms)) =
+                if run.status.success()
+                    && let Some((ck, run_ms)) =
                         parse_arena_stdout(&String::from_utf8_lossy(&run.stdout))
-                    {
-                        if ck != expected_checksum {
-                            return Err(format!(
-                                "Go checksum mismatch on `{}`: expected {}, got {}",
-                                spec.id, expected_checksum, ck
-                            ));
-                        }
-                        entries.push(EngineResult {
-                            engine: "Go (go build)".into(),
-                            compile_ms: go_comp_ms,
-                            run_ms,
-                            checksum: ck,
-                            safety: spec.safety_go.into(),
-                            loc: non_empty_loc(&spec.go_src),
-                            est_tokens: est_tokens(&spec.go_src),
-                        });
+                {
+                    if ck != expected_checksum {
+                        return Err(format!(
+                            "Go checksum mismatch on `{}`: expected {}, got {}",
+                            spec.id, expected_checksum, ck
+                        ));
                     }
+                    entries.push(EngineResult {
+                        engine: "Go (go build)".into(),
+                        compile_ms: go_comp_ms,
+                        run_ms,
+                        checksum: ck,
+                        safety: spec.safety_go.into(),
+                        loc: non_empty_loc(&spec.go_src),
+                        est_tokens: est_tokens(&spec.go_src),
+                    });
                 }
             }
         }
@@ -1334,26 +1331,25 @@ pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String>
                 .arg(&py_path)
                 .output()
                 .map_err(|e| e.to_string())?;
-            if run.status.success() {
-                if let Some((ck, run_ms)) =
+            if run.status.success()
+                && let Some((ck, run_ms)) =
                     parse_arena_stdout(&String::from_utf8_lossy(&run.stdout))
-                {
-                    if ck != expected_checksum {
-                        return Err(format!(
-                            "Python checksum mismatch on `{}`: expected {}, got {}",
-                            spec.id, expected_checksum, ck
-                        ));
-                    }
-                    entries.push(EngineResult {
-                        engine: "Python 3".into(),
-                        compile_ms: 0.0,
-                        run_ms,
-                        checksum: ck,
-                        safety: spec.safety_py.into(),
-                        loc: non_empty_loc(&spec.py_src),
-                        est_tokens: est_tokens(&spec.py_src),
-                    });
+            {
+                if ck != expected_checksum {
+                    return Err(format!(
+                        "Python checksum mismatch on `{}`: expected {}, got {}",
+                        spec.id, expected_checksum, ck
+                    ));
                 }
+                entries.push(EngineResult {
+                    engine: "Python 3".into(),
+                    compile_ms: 0.0,
+                    run_ms,
+                    checksum: ck,
+                    safety: spec.safety_py.into(),
+                    loc: non_empty_loc(&spec.py_src),
+                    est_tokens: est_tokens(&spec.py_src),
+                });
             }
         }
 

@@ -1,6 +1,5 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 use std::fs;
 use std::process::Command;
@@ -63,7 +62,7 @@ fn check_result(output: &str, suffix: &str, drops: &[&str]) {
 }
 
 macro_rules! backend_tests {
-    ($name:ident, $source:ident, $value:literal, $drops:expr) => {
+    ($name:ident, $source:ident, $value:literal, $drops:expr_2021) => {
         mod $name {
             use super::*;
 
@@ -241,7 +240,9 @@ backend_tests!(
     drop_on_the_selected_path,
     DROP_BRANCHES,
     1821,
-    &["drop 600", "drop 600", "drop 311", "drop 310", "drop 311", "drop 310"]
+    &[
+        "drop 600", "drop 600", "drop 311", "drop 310", "drop 311", "drop 310"
+    ]
 );
 
 const NESTED_AND_CONDITIONAL_DROP: &str = r#"module nested_owners

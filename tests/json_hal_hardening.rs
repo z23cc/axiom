@@ -4,9 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
 
 struct Program(PathBuf);
 

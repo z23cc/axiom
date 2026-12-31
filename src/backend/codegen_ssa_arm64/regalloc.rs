@@ -96,77 +96,61 @@ pub(super) fn allocate_arm64_regs<'a>(
     // or a same-block `Select` or `Assert`!), plus single-use `BitAnd(x, 1)` feeding `Eq/Ne(_, 0)` so
     // ARM64 emits a single `TST Xn, #1` + `CSEL`/`B.EQ` instead of `AND + CMP + CSET + CMP`!
     let mut fused_cmps: BTreeSet<ValueId> = BTreeSet::new();
-    let mark_fused_bitand1 = |cmp_inst: &SsaInst,
-                              bb_insts: &[SsaInst],
-                              fused: &mut BTreeSet<ValueId>| {
-        if let SsaOp::BinOp {
-            op: BinOp::Eq | BinOp::Ne,
-            lhs,
-            rhs,
-        } = cmp_inst.op
-        {
-            let other = if const_ints.get(&rhs) == Some(&0) {
-                Some(lhs)
-            } else if const_ints.get(&lhs) == Some(&0) {
-                Some(rhs)
-            } else {
-                None
-            };
-            if let Some(m) = other {
-                if use_count.get(&m).copied().unwrap_or(0) == 1 {
-                    if let Some(mi) = bb_insts.iter().find(|i| i.id == m) {
-                        if let SsaOp::BinOp {
-                            op: BinOp::BitAnd,
-                            lhs: ml,
-                            rhs: mr,
-                        } = mi.op
-                        {
-                            if const_ints.get(&mr) == Some(&1) || const_ints.get(&ml) == Some(&1) {
-                                fused.insert(m);
-                            }
-                        }
-                    }
+    let mark_fused_bitand1 =
+        |cmp_inst: &SsaInst, bb_insts: &[SsaInst], fused: &mut BTreeSet<ValueId>| {
+            if let SsaOp::BinOp {
+                op: BinOp::Eq | BinOp::Ne,
+                lhs,
+                rhs,
+            } = cmp_inst.op
+            {
+                let other = if const_ints.get(&rhs) == Some(&0) {
+                    Some(lhs)
+                } else if const_ints.get(&lhs) == Some(&0) {
+                    Some(rhs)
+                } else {
+                    None
+                };
+                if let Some(m) = other
+                    && use_count.get(&m).copied().unwrap_or(0) == 1
+                    && let Some(mi) = bb_insts.iter().find(|i| i.id == m)
+                    && let SsaOp::BinOp {
+                        op: BinOp::BitAnd,
+                        lhs: ml,
+                        rhs: mr,
+                    } = mi.op
+                    && (const_ints.get(&mr) == Some(&1) || const_ints.get(&ml) == Some(&1))
+                {
+                    fused.insert(m);
                 }
             }
-        }
-    };
+        };
     for &bid in rpo {
         let bb_insts = &ssa.blocks[bid].insts;
-        if let Terminator::Branch { cond, .. } = ssa.blocks[bid].term {
-            if use_count.get(&cond).copied().unwrap_or(0) == 1 {
-                if let Some(inst) = bb_insts.iter().find(|i| i.id == cond) {
-                    if let SsaOp::BinOp { op, .. } = inst.op {
-                        if matches!(
-                            op,
-                            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-                        ) {
-                            fused_cmps.insert(cond);
-                            mark_fused_bitand1(inst, bb_insts, &mut fused_cmps);
-                        }
-                    }
-                }
-            }
+        if let Terminator::Branch { cond, .. } = ssa.blocks[bid].term
+            && use_count.get(&cond).copied().unwrap_or(0) == 1
+            && let Some(inst) = bb_insts.iter().find(|i| i.id == cond)
+            && let SsaOp::BinOp { op, .. } = inst.op
+            && matches!(
+                op,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            )
+        {
+            fused_cmps.insert(cond);
+            mark_fused_bitand1(inst, bb_insts, &mut fused_cmps);
         }
         for inst in bb_insts {
-            if let SsaOp::Select { cond, .. } | SsaOp::Assert { cond, .. } = inst.op {
-                if use_count.get(&cond).copied().unwrap_or(0) == 1 {
-                    if let Some(cinst) = bb_insts.iter().find(|i| i.id == cond) {
-                        if let SsaOp::BinOp { op, .. } = cinst.op {
-                            if matches!(
-                                op,
-                                BinOp::Eq
-                                    | BinOp::Ne
-                                    | BinOp::Lt
-                                    | BinOp::Le
-                                    | BinOp::Gt
-                                    | BinOp::Ge
-                            ) {
-                                fused_cmps.insert(cond);
-                                mark_fused_bitand1(cinst, bb_insts, &mut fused_cmps);
-                            }
-                        }
-                    }
-                }
+            if let SsaOp::Select { cond, .. } | SsaOp::Assert { cond, .. } = inst.op
+                && use_count.get(&cond).copied().unwrap_or(0) == 1
+                && let Some(cinst) = bb_insts.iter().find(|i| i.id == cond)
+                && let SsaOp::BinOp { op, .. } = cinst.op
+                && matches!(
+                    op,
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                )
+            {
+                fused_cmps.insert(cond);
+                mark_fused_bitand1(cinst, bb_insts, &mut fused_cmps);
             }
         }
     }
@@ -187,10 +171,10 @@ pub(super) fn allocate_arm64_regs<'a>(
     let phi_coalesce_target = live.in_place_updates(&loops);
     for (next, phi) in &phi_coalesce_target {
         // `next` can live on after the loop. The register is not free before that.
-        if let Some(&(_, end)) = intervals.get(next) {
-            if let Some(iv) = intervals.get_mut(phi) {
-                iv.1 = iv.1.max(end);
-            }
+        if let Some(&(_, end)) = intervals.get(next)
+            && let Some(iv) = intervals.get_mut(phi)
+        {
+            iv.1 = iv.1.max(end);
         }
     }
 
@@ -229,11 +213,11 @@ pub(super) fn allocate_arm64_regs<'a>(
                 }
                 aend >= start
             });
-            if let Some(phi) = phi_coalesce_target.get(&vid) {
-                if let Some(&loc @ (PhysLoc::Gpr(_) | PhysLoc::Fpr(_))) = loc_of.get(phi) {
-                    loc_of.insert(vid, loc);
-                    continue;
-                }
+            if let Some(phi) = phi_coalesce_target.get(&vid)
+                && let Some(&loc @ (PhysLoc::Gpr(_) | PhysLoc::Fpr(_))) = loc_of.get(phi)
+            {
+                loc_of.insert(vid, loc);
+                continue;
             }
 
             // Arguments die before the call clobbers registers, results start after it.

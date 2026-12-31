@@ -21,7 +21,7 @@ use crate::backend::layout::NativeTypeLayout;
 use crate::backend::table::Tables;
 use crate::egraph::OptStats;
 use crate::frontend::fn_key::Digest;
-use crate::opt::ssa::{detect_ssa_simd_loops, SsaFn, SsaLowering, SsaOp};
+use crate::opt::ssa::{SsaFn, SsaLowering, SsaOp, detect_ssa_simd_loops};
 use fn_cache::{CachedFnCode, Mode};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -1652,29 +1652,28 @@ pub(crate) fn compile_single_fn_arm64_jit(
     if f.memo {
         return Ok(None);
     }
-    if let Some(mut hit) = fn_cache::lookup(key, true) {
-        if hit.adrp_patches.is_empty()
-            && hit.str_patches.is_empty()
-            && !hit.needs_print_u64
-            && !hit.needs_print_i64
-            && !hit.needs_print_f64
+    if let Some(mut hit) = fn_cache::lookup(key, true)
+        && hit.adrp_patches.is_empty()
+        && hit.str_patches.is_empty()
+        && !hit.needs_print_u64
+        && !hit.needs_print_i64
+        && !hit.needs_print_f64
+    {
+        let mut pinned_strings = Vec::new();
+        if relocate_arm64_jit_patches(
+            &mut hit.words,
+            &hit.jit_str_patches,
+            &hit.jit_rt_patches,
+            &mut pinned_strings,
+        )
+        .is_some()
         {
-            let mut pinned_strings = Vec::new();
-            if relocate_arm64_jit_patches(
-                &mut hit.words,
-                &hit.jit_str_patches,
-                &hit.jit_rt_patches,
-                &mut pinned_strings,
-            )
-            .is_some()
-            {
-                return Ok(Some(SingleArm64JitFn {
-                    words: hit.words,
-                    call_patches: hit.call_patches,
-                    loops_unrolled: hit.ssa_loops_unrolled as usize,
-                    pinned_strings,
-                }));
-            }
+            return Ok(Some(SingleArm64JitFn {
+                words: hit.words,
+                call_patches: hit.call_patches,
+                loops_unrolled: hit.ssa_loops_unrolled as usize,
+                pinned_strings,
+            }));
         }
     }
     if let Some(mut ssa_fn) = lowering.for_codegen(f) {
@@ -1844,7 +1843,7 @@ pub(super) fn jit_run_arm64_entry(
     const MAP_ANON: i32 = 0x1000;
     const MAP_JIT: i32 = 0x0800;
 
-    extern "C" {
+    unsafe extern "C" {
         fn mmap(
             addr: *mut c_void,
             len: usize,

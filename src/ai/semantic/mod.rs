@@ -28,7 +28,7 @@ pub use snapshot::{Snapshot, SymbolWrite};
 use crate::ai::program::SessionProgram;
 use crate::ast::Item;
 use crate::incremental::IncrementalDb;
-use crate::patch::{apply_patch_op, validate_graph, PatchOp};
+use crate::patch::{PatchOp, apply_patch_op, validate_graph};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -629,10 +629,10 @@ impl Transaction {
 
     fn require_function(&self, name: &str) -> Result<(&str, &str), String> {
         let snapshot = &self.base.snapshot;
-        if self.adds_function() {
-            if let Some(key) = self.writes.get(snapshot.entry_key(name)) {
-                return Ok((key.as_str(), snapshot.entry()));
-            }
+        if self.adds_function()
+            && let Some(key) = self.writes.get(snapshot.entry_key(name))
+        {
+            return Ok((key.as_str(), snapshot.entry()));
         }
         let key = snapshot.canonical(name);
         // A declaration can change only once per draft, so its presence

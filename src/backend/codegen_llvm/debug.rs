@@ -34,7 +34,10 @@ impl<'a> DebugInfo<'a> {
                 !0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !3, producer: \"Axiom Compiler {}\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)\n\
                 !1 = !{{i32 2, !\"Dwarf Version\", i32 5}}\n\
                 !2 = !{{i32 2, !\"Debug Info Version\", i32 3}}\n\
-                !3 = {}\n", env!("CARGO_PKG_VERSION"), file_node(&path)),
+                !3 = {}\n",
+                env!("CARGO_PKG_VERSION"),
+                file_node(&path)
+            ),
             next: 14, // !6 through !13 are reserved for alias analysis and loop hints.
             sources,
             files: BTreeMap::from([(path, 3)]),

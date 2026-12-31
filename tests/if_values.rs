@@ -1,8 +1,7 @@
 //! An `if` that ends a block is its value, and a function that returns one always gives one.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{refused, runs, ENGINES};
+use crate::engines;
+use crate::support;
+use engines::{ENGINES, refused, runs};
 use support::cli;
 
 /// One program with every item and the sum of all `mains`, which have different digits.

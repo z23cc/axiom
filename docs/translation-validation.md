@@ -5,7 +5,7 @@ It uses the project's Rust library and the Z3 command line. No new crate,
 Wasm runtime or proof bundle is required.
 
 ```sh
-cargo test --locked --test translation_validation -- --nocapture --test-threads=1
+cargo test --locked --test verification -- translation_validation:: --nocapture --test-threads=1
 ```
 
 ## What is compared

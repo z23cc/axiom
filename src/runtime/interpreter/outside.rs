@@ -4,7 +4,7 @@ use super::text::read_file;
 use super::*;
 use crate::backend::jit_rt::*;
 use crate::util::own_folder::Scratch;
-use std::ffi::{c_char, CString};
+use std::ffi::{CString, c_char};
 
 /// A world has an empty disk and a network of its own, as the virtual HAL of the C runtime. Only
 /// `VirtualWorld::use_real_outside` gives it those of the user.

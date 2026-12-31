@@ -27,20 +27,20 @@ mod written;
 pub(crate) use elements::simple_vec_resource;
 pub(crate) use names::BUILT_IN;
 
-pub use arenas::{capture_report, CallbackCapture, CaptureReport, FunctionCaptures, NamedCallback};
+pub use arenas::{CallbackCapture, CaptureReport, FunctionCaptures, NamedCallback, capture_report};
 
 use crate::ast::*;
 use crate::fmt;
 use crate::opt::concurrent::collect_free_vars_expr;
-use crate::opt::generic_fns::{monomorphize_generic_fns, EndlessCall, GenericFns, OnUnknownType};
-use crate::opt::generic_growth::{endless_growth, EndlessGrowth};
+use crate::opt::generic_fns::{EndlessCall, GenericFns, OnUnknownType, monomorphize_generic_fns};
+use crate::opt::generic_growth::{EndlessGrowth, endless_growth};
 use crate::opt::generic_types::{
     alias_cycles, subst_type_expr, unify_type_params, with_labels_in_view, written_types,
 };
 use crate::verify::effects::CallGraph;
 use crate::verify::{
     builtins,
-    expr_ty::{base_name, closure_sig, DeclaredTypes},
+    expr_ty::{DeclaredTypes, base_name, closure_sig},
 };
 pub(crate) use arenas::unsafe_arenas;
 use effects::{ClosureFacts, ClosureFrame, ClosureRun, Handled, RunKey};
@@ -50,7 +50,7 @@ use ownership::{Goes, Operand, Owner};
 use patterns::Matched;
 use races::How;
 use std::borrow::Cow;
-use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::rc::Rc;
 
 /// Machine-executable auto-patch emitted directly by the Tier 0 compiler alongside a diagnostic.
@@ -347,10 +347,10 @@ fn check_module_linked(m: &Module, previous: Option<&Module>) -> CheckResult {
         // Verify all trait-bound obligations recorded before monomorphization against concrete impls!
         let mut concrete_impls: BTreeSet<(String, String)> = BTreeSet::new();
         for it in &mono_mod.items {
-            if let Item::Impl(im) = it {
-                if !im.trait_name.is_empty() {
-                    concrete_impls.insert((im.target_ty.clone(), im.trait_name.clone()));
-                }
+            if let Item::Impl(im) = it
+                && !im.trait_name.is_empty()
+            {
+                concrete_impls.insert((im.target_ty.clone(), im.trait_name.clone()));
             }
         }
         for (ob, ty) in bound_obligations.into_iter().zip(bound_types) {
@@ -541,11 +541,11 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
     for (index, item) in m.items.iter().enumerate() {
         match item {
             Item::Fn(f) => {
-                if let Some(ef) = checker.extern_fns.get(&f.name).cloned() {
-                    if ef.trusted_stdlib
-                        && !Checker::same_module(&f.origin_module, &ef.origin_module)
-                    {
-                        checker.error(
+                if let Some(ef) = checker.extern_fns.get(&f.name).cloned()
+                    && ef.trusted_stdlib
+                    && !Checker::same_module(&f.origin_module, &ef.origin_module)
+                {
+                    checker.error(
                             "RESERVED_SYMBOL",
                             &f.name,
                             f.span,
@@ -555,7 +555,6 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
                             ),
                             vec!["rename the user function".into()],
                         );
-                    }
                 }
                 match previous.map(|old| scalar::reusable(old, index, f, &checker.fns)) {
                     Some(scalar::Reuse::Whole) => checker.record_pure_scalar(f),
@@ -595,10 +594,10 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
                 vec![],
             ),
             Item::Struct(st) => {
-                if st.repr != StructRepr::Native {
-                    if let Some((span, problem)) = checker.repr_problem(st, &mut BTreeSet::new()) {
-                        checker.error("INVALID_REPR", &st.name, span, problem, vec![]);
-                    }
+                if st.repr != StructRepr::Native
+                    && let Some((span, problem)) = checker.repr_problem(st, &mut BTreeSet::new())
+                {
+                    checker.error("INVALID_REPR", &st.name, span, problem, vec![]);
                 }
                 let mut visiting = BTreeSet::new();
                 if checker.struct_has_cycle(&st.name, &mut visiting) {
@@ -1359,10 +1358,12 @@ impl Checker<'_> {
             if is_borrow || nth >= in_body {
                 // `take` in the signature of the function would not change this.
                 d.auto_patches.clear();
-                d.suggestions = vec!["a closure can run many times and only borrows what it \
+                d.suggestions = vec![
+                    "a closure can run many times and only borrows what it \
                                       uses: use the value outside of the closure, or make a new \
                                       one in it"
-                    .into()];
+                        .into(),
+                ];
             }
         }
         (ty, facts)
@@ -1374,10 +1375,11 @@ impl Checker<'_> {
         }
         let r1 = self.resolve_alias(t1);
         let r2 = self.resolve_alias(t2);
-        if let (TypeExpr::Typestate(e1, _), TypeExpr::Typestate(e2, _)) = (r1, r2) {
-            if e1 == e2 && self.typestates.get(e1).is_some_and(|ts| !ts.is_linear) {
-                return true;
-            }
+        if let (TypeExpr::Typestate(e1, _), TypeExpr::Typestate(e2, _)) = (r1, r2)
+            && e1 == e2
+            && self.typestates.get(e1).is_some_and(|ts| !ts.is_linear)
+        {
+            return true;
         }
         false
     }
@@ -1470,14 +1472,14 @@ impl Checker<'_> {
         match inner {
             TypeExpr::Named(n) => by_name(n),
             TypeExpr::Typestate(ts, arg) => {
-                if let Some(tdef) = self.typestates.get(ts) {
-                    if tdef.variants.iter().any(|v| v.name == *arg) {
-                        return crate::verify::expr_ty::classify_try_variants(
-                            ts,
-                            &tdef.variants,
-                            &BTreeMap::new(),
-                        );
-                    }
+                if let Some(tdef) = self.typestates.get(ts)
+                    && tdef.variants.iter().any(|v| v.name == *arg)
+                {
+                    return crate::verify::expr_ty::classify_try_variants(
+                        ts,
+                        &tdef.variants,
+                        &BTreeMap::new(),
+                    );
                 }
                 by_name(&format!("{ts}<{arg}>")).or_else(|| by_name(ts))
             }
@@ -1509,19 +1511,19 @@ impl Checker<'_> {
                 vec!["remove side effects from @memo function or remove @memo annotation".into()],
             );
         }
-        if let Some(p) = f.params.iter().find(|p| p.mode == ParamMode::Mut) {
-            if f.memo {
-                self.error(
-                    "MEMO_IMPURE_FN",
-                    &f.name,
-                    f.span,
-                    format!(
-                        "@memo function '{}' must be pure, but a cached call would not change `mut {}`",
-                        f.name, p.name
-                    ),
-                    vec!["return the new value or remove @memo annotation".into()],
-                );
-            }
+        if let Some(p) = f.params.iter().find(|p| p.mode == ParamMode::Mut)
+            && f.memo
+        {
+            self.error(
+                "MEMO_IMPURE_FN",
+                &f.name,
+                f.span,
+                format!(
+                    "@memo function '{}' must be pure, but a cached call would not change `mut {}`",
+                    f.name, p.name
+                ),
+                vec!["return the new value or remove @memo annotation".into()],
+            );
         }
         self.active_type_params = f.type_params.iter().cloned().collect();
         self.active_type_bounds.clear();
@@ -1640,10 +1642,13 @@ impl Checker<'_> {
         // Check that all linear typestate `take` params were consumed!
         // Note: if function ends with a return on every path, or moves them, they are consumed.
         for p in &f.params {
-            if p.mode == ParamMode::Take && p.ty.is_typestate() {
-                if let Some(info) = env.get(&p.name) {
-                    if !info.moved && !block_always_terminates(&f.body) {
-                        self.error(
+            if p.mode == ParamMode::Take
+                && p.ty.is_typestate()
+                && let Some(info) = env.get(&p.name)
+                && !info.moved
+                && !block_always_terminates(&f.body)
+            {
+                self.error(
                             "LINEAR_UNCONSUMED_STATE",
                             &f.name,
                             p.span,
@@ -1657,8 +1662,6 @@ impl Checker<'_> {
                                 p.name, p.name
                             )],
                         );
-                    }
-                }
             }
         }
     }
@@ -1872,22 +1875,23 @@ impl Checker<'_> {
         span: Span,
     ) {
         self.require_effect(table, f, span);
-        if let Some(tdef) = self.tables.get(table).cloned() {
-            if active_tier == Tier::Client && tdef.tier == Tier::Server {
-                self.error(
-                    "TIER_BOUNDARY_VIOLATION",
-                    &f.name,
-                    span,
-                    format!(
-                        "@client code cannot directly access @server table '{}'",
-                        table
-                    ),
-                    vec![format!(
-                        "access '{}' inside an explicit `@server {{ ... }}` RPC boundary",
-                        table
-                    )],
-                );
-            }
+        if let Some(tdef) = self.tables.get(table).cloned()
+            && active_tier == Tier::Client
+            && tdef.tier == Tier::Server
+        {
+            self.error(
+                "TIER_BOUNDARY_VIOLATION",
+                &f.name,
+                span,
+                format!(
+                    "@client code cannot directly access @server table '{}'",
+                    table
+                ),
+                vec![format!(
+                    "access '{}' inside an explicit `@server {{ ... }}` RPC boundary",
+                    table
+                )],
+            );
         }
     }
 
@@ -1930,10 +1934,11 @@ impl Checker<'_> {
                 self.types.part_of(&base, field)
             }
             TypeExpr::Named(name) => {
-                if let Some(s) = self.structs.get(name).cloned() {
-                    if let Some(fd) = s.fields.iter().find(|x| x.name == field) {
-                        if fd.is_priv && !Self::same_module(caller_origin, &s.origin_module) {
-                            self.error(
+                if let Some(s) = self.structs.get(name).cloned()
+                    && let Some(fd) = s.fields.iter().find(|x| x.name == field)
+                {
+                    if fd.is_priv && !Self::same_module(caller_origin, &s.origin_module) {
+                        self.error(
                                 "PRIVATE_FIELD_ACCESS",
                                 sym,
                                 span,
@@ -1946,14 +1951,13 @@ impl Checker<'_> {
                                     name, field
                                 )],
                             );
-                        }
-                        return fd.ty.clone();
                     }
+                    return fd.ty.clone();
                 }
-                if let Some(t) = self.tables.get(name) {
-                    if let Some(fd) = t.fields.iter().find(|x| x.name == field) {
-                        return fd.ty.clone();
-                    }
+                if let Some(t) = self.tables.get(name)
+                    && let Some(fd) = t.fields.iter().find(|x| x.name == field)
+                {
+                    return fd.ty.clone();
                 }
                 self.error(
                     "UNKNOWN_FIELD",
@@ -1965,12 +1969,11 @@ impl Checker<'_> {
                 TypeExpr::Unit
             }
             TypeExpr::Typestate(ts, variant) => {
-                if let Some(tdef) = self.typestates.get(ts) {
-                    if let Some(v) = tdef.variants.iter().find(|x| &x.name == variant) {
-                        if let Some(fd) = v.fields.iter().find(|x| x.name == field) {
-                            return fd.ty.clone();
-                        }
-                    }
+                if let Some(tdef) = self.typestates.get(ts)
+                    && let Some(v) = tdef.variants.iter().find(|x| &x.name == variant)
+                    && let Some(fd) = v.fields.iter().find(|x| x.name == field)
+                {
+                    return fd.ty.clone();
                 }
                 self.error(
                     "UNKNOWN_FIELD",
@@ -1996,11 +1999,11 @@ impl Checker<'_> {
 
     pub(super) fn resolve_alias<'a>(&'a self, mut ty: &'a TypeExpr) -> &'a TypeExpr {
         for _ in 0..32 {
-            if let TypeExpr::Named(n) = ty {
-                if let Some(td) = self.type_aliases.get(n) {
-                    ty = &td.base_ty;
-                    continue;
-                }
+            if let TypeExpr::Named(n) = ty
+                && let Some(td) = self.type_aliases.get(n)
+            {
+                ty = &td.base_ty;
+                continue;
             }
             break;
         }
@@ -2018,20 +2021,18 @@ impl Checker<'_> {
         }
         // Information-flow lattice widening: clean `T` may flow into `Tainted<T>` (never the reverse,
         // and never dropping `Secret`), allowing pure-Axiom parsers to mark outputs as `Tainted<T>`.
-        if let TypeExpr::Tainted(inner) = expected {
-            if !matches!(got, TypeExpr::Secret(_, _) | TypeExpr::Tainted(_)) {
-                return self.type_assignable(got, inner);
-            }
+        if let TypeExpr::Tainted(inner) = expected
+            && !matches!(got, TypeExpr::Secret(_, _) | TypeExpr::Tainted(_))
+        {
+            return self.type_assignable(got, inner);
         }
         // Non-linear `enum` variants assign cleanly to the enum type `Named(E)`!
-        if let (TypeExpr::Typestate(ename, _), TypeExpr::Named(target)) = (got, expected) {
-            if ename == target {
-                if let Some(ts) = self.typestates.get(ename) {
-                    if !ts.is_linear {
-                        return true;
-                    }
-                }
-            }
+        if let (TypeExpr::Typestate(ename, _), TypeExpr::Named(target)) = (got, expected)
+            && ename == target
+            && let Some(ts) = self.typestates.get(ename)
+            && !ts.is_linear
+        {
+            return true;
         }
         // Allow numeric literal flexibility between u64 and i64 only if not secret/tainted
         matches!((got, expected), (TypeExpr::U64, TypeExpr::I64))
@@ -2162,10 +2163,10 @@ impl Checker<'_> {
         while let TypeExpr::Secret(_, t) | TypeExpr::Tainted(t) = inner {
             inner = self.resolve_alias(t);
         }
-        if let TypeExpr::Named(name) = inner {
-            if self.impl_traits.contains(&(name.clone(), "Drop".into())) {
-                return self.impl_methods.get(&(name.clone(), "drop".into()));
-            }
+        if let TypeExpr::Named(name) = inner
+            && self.impl_traits.contains(&(name.clone(), "Drop".into()))
+        {
+            return self.impl_methods.get(&(name.clone(), "drop".into()));
         }
         None
     }
@@ -2198,7 +2199,7 @@ impl Checker<'_> {
                             field.name,
                             ty.display()
                         ),
-                    ))
+                    ));
                 }
             }
         }
@@ -2443,22 +2444,22 @@ fn derive_auto_patches(
     let mut out = Vec::new();
     match code {
         "CONCURRENT_SEND_REQUIRES_TAKE" => {
-            if let Some(sug) = suggestions.first() {
-                if let Some(pos) = sug.find(".send(take ") {
-                    let ch = &sug[..pos];
-                    let var = sug[pos + ".send(take ".len()..].trim_end_matches(')');
-                    out.push(AutoPatch {
-                        op: "replace_in_line".into(),
-                        fn_name: sym.into(),
-                        line,
-                        find: format!("{}.send({})", ch, var),
-                        replace: sug.clone(),
-                        description: format!(
-                            "transfer ownership of '{}' into channel '{}' with `take`",
-                            var, ch
-                        ),
-                    });
-                }
+            if let Some(sug) = suggestions.first()
+                && let Some(pos) = sug.find(".send(take ")
+            {
+                let ch = &sug[..pos];
+                let var = sug[pos + ".send(take ".len()..].trim_end_matches(')');
+                out.push(AutoPatch {
+                    op: "replace_in_line".into(),
+                    fn_name: sym.into(),
+                    line,
+                    find: format!("{}.send({})", ch, var),
+                    replace: sug.clone(),
+                    description: format!(
+                        "transfer ownership of '{}' into channel '{}' with `take`",
+                        var, ch
+                    ),
+                });
             }
         }
         "IMMUTABLE_MUTATION" | "MVS_IMMUTABLE_WRITE" => {
@@ -2503,17 +2504,15 @@ fn derive_auto_patches(
                     }
                 }
             }
-            if !handled {
-                if let Some(var) = extract_single_quoted(msg) {
-                    out.push(AutoPatch {
-                        op: "replace_in_fn".into(),
-                        fn_name: sym.into(),
-                        line,
-                        find: format!("let {}", var),
-                        replace: format!("let mut {}", var),
-                        description: format!("make binding `{}` mutable", var),
-                    });
-                }
+            if !handled && let Some(var) = extract_single_quoted(msg) {
+                out.push(AutoPatch {
+                    op: "replace_in_fn".into(),
+                    fn_name: sym.into(),
+                    line,
+                    find: format!("let {}", var),
+                    replace: format!("let mut {}", var),
+                    description: format!("make binding `{}` mutable", var),
+                });
             }
         }
         "MVS_BORROW_ESCAPE_RETURN" | "MVS_MOVE_FROM_BORROW" => {

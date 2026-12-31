@@ -86,10 +86,9 @@ pub(super) fn candidates(f: &FnDef, index: usize) -> Vec<String> {
             value,
             ..
         } = stmt
+            && super::expr_uses_only_params_and_pure_ops(value, &params)
         {
-            if super::expr_uses_only_params_and_pure_ops(value, &params) {
-                initial.insert(name.as_str(), crate::fmt::format_expr(value));
-            }
+            initial.insert(name.as_str(), crate::fmt::format_expr(value));
         }
     }
     let Some(start) = initial.get(counter.as_str()) else {

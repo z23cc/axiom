@@ -58,13 +58,13 @@ pub(crate) fn merge_files<F: std::borrow::Borrow<SourceFile>>(
         let mut violations = Vec::new();
         for name in &modules {
             let file = files[*name].borrow();
-            if let Some(old) = reuse {
-                if std::ptr::eq(old.files[*name].as_ref(), file) {
-                    // The module order and item counts were checked before linking.
-                    let start = items.len();
-                    items.extend_from_slice(&old.merged.items[start..start + file.2.items.len()]);
-                    continue;
-                }
+            if let Some(old) = reuse
+                && std::ptr::eq(old.files[*name].as_ref(), file)
+            {
+                // The module order and item counts were checked before linking.
+                let start = items.len();
+                items.extend_from_slice(&old.merged.items[start..start + file.2.items.len()]);
+                continue;
             }
             let mut resolver = Resolver::new(program, name, import_aliases);
             for item in &file.2.items {
@@ -503,12 +503,11 @@ pub(crate) fn resolved_file_edges<F: std::borrow::Borrow<SourceFile>>(
             edges[id].extend(std::mem::take(&mut resolver.edges));
             // Lowering invokes Drop implicitly, including for owned fields. Link
             // only the resolved target type back to its destructor.
-            if let Item::Impl(im) = item {
-                if im.trait_name == "Drop" {
-                    if let Some(target) = resolver.item_of(base_type(&im.target_ty)) {
-                        edges[index.ids[&target]].push(id);
-                    }
-                }
+            if let Item::Impl(im) = item
+                && im.trait_name == "Drop"
+                && let Some(target) = resolver.item_of(base_type(&im.target_ty))
+            {
+                edges[index.ids[&target]].push(id);
             }
             id += 1;
         }
@@ -1150,12 +1149,11 @@ impl<'p, 'a> Resolver<'p, 'a> {
         self.span = expr.span();
         // Receiver types are unavailable here. Keep all implementations of the
         // invoked method, without treating a free function as a method.
-        if let Some(index) = self.index {
-            if let Expr::MethodCall { method, .. } | Expr::MethodCallExpr { method, .. } = expr {
-                if let Some(ids) = index.methods.get(method.as_str()) {
-                    self.edges.extend(ids);
-                }
-            }
+        if let Some(index) = self.index
+            && let Expr::MethodCall { method, .. } | Expr::MethodCallExpr { method, .. } = expr
+            && let Some(ids) = index.methods.get(method.as_str())
+        {
+            self.edges.extend(ids);
         }
         match expr {
             Expr::IntLit(..)
@@ -1191,12 +1189,11 @@ impl<'p, 'a> Resolver<'p, 'a> {
             }
             Expr::Call { callee, args, .. } => {
                 // A non-callable local can share a name with a callable item (see bind).
-                if let Some(index) = self.index {
-                    if self.binding(callee).is_some_and(|local| !local.callable) {
-                        if let Some(key) = self.item_of(callee) {
-                            self.edges.insert(index.ids[&key]);
-                        }
-                    }
+                if let Some(index) = self.index
+                    && self.binding(callee).is_some_and(|local| !local.callable)
+                    && let Some(key) = self.item_of(callee)
+                {
+                    self.edges.insert(index.ids[&key]);
                 }
                 self.called.insert(callee.clone());
                 self.place(callee);

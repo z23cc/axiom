@@ -5,7 +5,7 @@
 //! container, so that one ends early only if the variable itself gets another value.
 
 use super::*;
-use crate::opt::walk::{expr_parts, stmt_parts, Part};
+use crate::opt::walk::{Part, expr_parts, stmt_parts};
 use crate::verify::builtins;
 use crate::verify::check::BUILT_IN;
 

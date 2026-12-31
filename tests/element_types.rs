@@ -1,9 +1,8 @@
 //! A `Vec` takes only elements of its type. The checker refuses the others. Where it does not know
 //! the type of a value, because of a closure or a type parameter, the engines stop with an error.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{agree_all, no_check, refused, runs, ALL, ENGINES};
+use crate::engines;
+use crate::support;
+use engines::{ALL, ENGINES, agree_all, no_check, refused, runs};
 use support::cli;
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
@@ -189,15 +188,36 @@ fn a_literal_has_the_type_of_its_place_on_every_engine() {
         "",
         &[
             ("total([1, 2]) * 10 + total([0.5, 2.5])", 11),
-            ("let v = halves(); let mut w = [0.5]; w = [3]; if v[1] + w[0] == 5.0 { 1 } else { 0 }", 1),
-            ("let v = [1.5, 2]; if v[0] + v[1] == 3.5 { 1 } else { 0 }", 1),
+            (
+                "let v = halves(); let mut w = [0.5]; w = [3]; if v[1] + w[0] == 5.0 { 1 } else { 0 }",
+                1,
+            ),
+            (
+                "let v = [1.5, 2]; if v[0] + v[1] == 3.5 { 1 } else { 0 }",
+                1,
+            ),
             ("let v = names(); v[1].len()", 3),
-            ("let mut v = [\"a\"]; v = [\"bcd\", \"e\"]; v[0].len() * 10 + v.len()", 32),
-            ("let n: Name = \"ab\"; let v = [n, \"c\"]; v[0].len() * 10 + v[1].len()", 21),
-            ("let n: u64 = 7; if signed([n, -2]) == 5 { 1 } else { 0 }", 1),
-            ("let n: u64 = 7; let v: Vec<i64> = [n, -2]; if v[0] + v[1] == 5 { 1 } else { 0 }", 1),
+            (
+                "let mut v = [\"a\"]; v = [\"bcd\", \"e\"]; v[0].len() * 10 + v.len()",
+                32,
+            ),
+            (
+                "let n: Name = \"ab\"; let v = [n, \"c\"]; v[0].len() * 10 + v[1].len()",
+                21,
+            ),
+            (
+                "let n: u64 = 7; if signed([n, -2]) == 5 { 1 } else { 0 }",
+                1,
+            ),
+            (
+                "let n: u64 = 7; let v: Vec<i64> = [n, -2]; if v[0] + v[1] == 5 { 1 } else { 0 }",
+                1,
+            ),
             ("let v = [new P { x: 1 }, new P { x: 7 }]; v[1].x", 7),
-            ("let h = new H { w: [\"ab\"], f: [1, 2] }; if h.f.get(1) == 2.0 { h.w.get(0).len() } else { 0 }", 2),
+            (
+                "let h = new H { w: [\"ab\"], f: [1, 2] }; if h.f.get(1) == 2.0 { h.w.get(0).len() } else { 0 }",
+                2,
+            ),
         ],
     );
     // Only the interpreter runs a vector of vectors.
@@ -217,9 +237,18 @@ fn a_literal_that_a_closure_returns_has_the_type_of_its_result() {
         items,
         "",
         &[
-            ("texts(|x| if x == 0 { return []; [\"b\"] } else { [\"a\"] })", 1),
-            ("floats(|x| if x == 0 { return [5, 6]; [1.5] } else { [2.5] })", 2),
-            ("let v = handle E.get(0) with E { get(x) => if x == 0 { return [5, 6]; [1.5] } else { [2.5] } }; if v[1] == 6.0 { v.len() } else { 9 }", 2),
+            (
+                "texts(|x| if x == 0 { return []; [\"b\"] } else { [\"a\"] })",
+                1,
+            ),
+            (
+                "floats(|x| if x == 0 { return [5, 6]; [1.5] } else { [2.5] })",
+                2,
+            ),
+            (
+                "let v = handle E.get(0) with E { get(x) => if x == 0 { return [5, 6]; [1.5] } else { [2.5] } }; if v[1] == 6.0 { v.len() } else { 9 }",
+                2,
+            ),
         ],
     );
     let source = format!(
@@ -235,13 +264,31 @@ fn a_vector_of_bools_holds_bools_on_every_engine() {
          fn second(v: Vec<bool>) -> bool { v[1] }",
         "",
         &[
-            ("let v = [true, false]; if v[0] && !v[1] { 1 } else { 0 }", 1),
-            ("let mut v = Vec<bool>.new(); v.push(true); if v[0] { 1 } else { 0 }", 1),
-            ("let mut v = Vec<bool>.new(); v.push(true); let x: bool = v[0]; if x { 1 } else { 0 }", 1),
+            (
+                "let v = [true, false]; if v[0] && !v[1] { 1 } else { 0 }",
+                1,
+            ),
+            (
+                "let mut v = Vec<bool>.new(); v.push(true); if v[0] { 1 } else { 0 }",
+                1,
+            ),
+            (
+                "let mut v = Vec<bool>.new(); v.push(true); let x: bool = v[0]; if x { 1 } else { 0 }",
+                1,
+            ),
             ("if second([false, true]) { 1 } else { 0 }", 1),
-            ("let mut v = [true, false]; v[1] = v[0]; v.set(0, 1 > 2); if v[1] == true && v[0] == false { v.len() } else { 0 }", 2),
-            ("let mut n = 0; for b in [true, false, true] { if b { n += 1; } } n", 2),
-            ("let e = new E.F { f: [true] }; match e { E.F as a => if a.f.get(0) { 5 } else { 6 }, _ => 0 }", 5),
+            (
+                "let mut v = [true, false]; v[1] = v[0]; v.set(0, 1 > 2); if v[1] == true && v[0] == false { v.len() } else { 0 }",
+                2,
+            ),
+            (
+                "let mut n = 0; for b in [true, false, true] { if b { n += 1; } } n",
+                2,
+            ),
+            (
+                "let e = new E.F { f: [true] }; match e { E.F as a => if a.f.get(0) { 5 } else { 6 }, _ => 0 }",
+                5,
+            ),
         ],
     );
 }

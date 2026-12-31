@@ -107,12 +107,14 @@ impl<'a> SmtBuilder<'a> {
         state: &mut SymState,
         initial: &SymState,
     ) -> Option<bool> {
-        let [Stmt::Assign {
-            target: target @ LValue::Var(name, _),
-            op,
-            value,
-            ..
-        }] = remaining
+        let [
+            Stmt::Assign {
+                target: target @ LValue::Var(name, _),
+                op,
+                value,
+                ..
+            },
+        ] = remaining
         else {
             return Some(false);
         };
@@ -313,16 +315,16 @@ impl<'a> SmtBuilder<'a> {
             return Some(());
         };
 
-        if rest.is_empty() {
-            if let Some((param, body, value)) = self.immediate_word(first, tail, &cur) {
-                let depth = cur.shadowed.len();
-                cur.bind(param, value, None);
-                let result = self.eval_expr(body, &mut cur, initial)?;
-                cur.leave_scope(depth);
-                cur.return_val = Some(result);
-                out_paths.push(cur);
-                return Some(());
-            }
+        if rest.is_empty()
+            && let Some((param, body, value)) = self.immediate_word(first, tail, &cur)
+        {
+            let depth = cur.shadowed.len();
+            cur.bind(param, value, None);
+            let result = self.eval_expr(body, &mut cur, initial)?;
+            cur.leave_scope(depth);
+            cur.return_val = Some(result);
+            out_paths.push(cur);
+            return Some(());
         }
         match first {
             Stmt::Let {
@@ -618,20 +620,21 @@ impl<'a> SmtBuilder<'a> {
                         return Some(());
                     }
                 }
-                if sv.ty() == TypeExpr::U64 && ev.ty() == TypeExpr::U64 {
-                    if let Some(counted) = counted_sum_loop(var, body) {
-                        // Snapshot both endpoints before introducing the loop variable.
-                        let depth = cur.shadowed.len();
-                        cur.bind(RANGE_END, ev, None);
-                        cur.bind(var, sv, None);
-                        let mut exits = Vec::new();
-                        self.exec_stmts(&[counted], None, cur, initial, &mut exits)?;
-                        for mut exit in exits {
-                            exit.leave_scope(depth);
-                            self.exec_stmts(rest, tail, exit, initial, out_paths)?;
-                        }
-                        return Some(());
+                if sv.ty() == TypeExpr::U64
+                    && ev.ty() == TypeExpr::U64
+                    && let Some(counted) = counted_sum_loop(var, body)
+                {
+                    // Snapshot both endpoints before introducing the loop variable.
+                    let depth = cur.shadowed.len();
+                    cur.bind(RANGE_END, ev, None);
+                    cur.bind(var, sv, None);
+                    let mut exits = Vec::new();
+                    self.exec_stmts(&[counted], None, cur, initial, &mut exits)?;
+                    for mut exit in exits {
+                        exit.leave_scope(depth);
+                        self.exec_stmts(rest, tail, exit, initial, out_paths)?;
                     }
+                    return Some(());
                 }
                 self.unsupported_reason = Some(
                     "loop/parallel block verification deferred to Tier 0 race-freedom + Tier 2 Simulation"
@@ -1104,17 +1107,17 @@ pub(super) fn split_smt_args(inner: &str) -> Vec<&str> {
             }
             ')' => {
                 depth -= 1;
-                if depth == 0 {
-                    if let Some(st) = start.take() {
-                        args.push(&inner[st..=i]);
-                    }
+                if depth == 0
+                    && let Some(st) = start.take()
+                {
+                    args.push(&inner[st..=i]);
                 }
             }
             c if c.is_whitespace() => {
-                if depth == 0 {
-                    if let Some(st) = start.take() {
-                        args.push(&inner[st..i]);
-                    }
+                if depth == 0
+                    && let Some(st) = start.take()
+                {
+                    args.push(&inner[st..i]);
                 }
             }
             _ => {
@@ -1445,10 +1448,12 @@ fn extract_add_update<'s>(stmt: &'s Stmt, acc: &str) -> Option<&'s Expr> {
 const RANGE_END: &str = "$range_end";
 
 fn counted_sum_loop(iv: &str, body: &Block) -> Option<Stmt> {
-    let [stmt @ Stmt::Assign {
-        target: LValue::Var(acc, _),
-        ..
-    }] = body.stmts.as_slice()
+    let [
+        stmt @ Stmt::Assign {
+            target: LValue::Var(acc, _),
+            ..
+        },
+    ] = body.stmts.as_slice()
     else {
         return None;
     };
@@ -1622,10 +1627,10 @@ fn synthesize_while_invariants(
                                     ),
                                 ));
                             }
-                        } else if upd_pos < iv_step_pos {
-                            if let Some(inv) = residue_sum(iv, var, a0, delta_expr) {
-                                invs.push(inv);
-                            }
+                        } else if upd_pos < iv_step_pos
+                            && let Some(inv) = residue_sum(iv, var, a0, delta_expr)
+                        {
+                            invs.push(inv);
                         }
                     }
                     Some(SymVal::Vec { len, ty_name, .. }) => {
@@ -1688,12 +1693,10 @@ fn synthesize_while_invariants(
                                     expr: Expr::MethodCall { receiver, method, args, .. }, ..
                                 } if receiver == var && method == "push" && args.len() == 1
                                     && matches!(&args[0].expr, Expr::Var(x, _) if x == iv))
-                            {
-                                if let Some(inv) =
+                                && let Some(inv) =
                                     fill_read_invariant(next_read, var, iv, cur, effects)
-                                {
-                                    invs.push(inv);
-                                }
+                            {
+                                invs.push(inv);
                             }
                         }
                     }
@@ -1725,12 +1728,12 @@ fn synthesize_while_invariants(
             Some(syn_int(c))
         } else {
             cur.vars.iter().find_map(|(k, v)| {
-                if k != iv && !effects.vars.contains(k) {
-                    if let SymVal::Int(s, TypeExpr::U64) = v {
-                        if s == iv_init_smt {
-                            return Some(syn_var(k));
-                        }
-                    }
+                if k != iv
+                    && !effects.vars.contains(k)
+                    && let SymVal::Int(s, TypeExpr::U64) = v
+                    && s == iv_init_smt
+                {
+                    return Some(syn_var(k));
                 }
                 None
             })
@@ -1742,22 +1745,22 @@ fn synthesize_while_invariants(
                 if var == iv {
                     continue;
                 }
-                if let Some(SymVal::Int(init_smt, TypeExpr::U64)) = cur.vars.get(var) {
-                    if parse_const_i128(init_smt, symbols) == Some(0) {
-                        let updates: Vec<&Expr> = body
-                            .stmts
-                            .iter()
-                            .filter_map(|s| extract_add_update(s, var))
-                            .collect();
-                        if updates.len() == 1 && !expr_mentions_any(updates[0], &effects.vars) {
-                            let done_steps = syn_bin(BinOp::Sub, init_b.clone(), syn_var(iv));
-                            let rhs_inv = if matches!(updates[0], Expr::IntLit(1, _)) {
-                                done_steps
-                            } else {
-                                syn_bin(BinOp::Mul, done_steps, updates[0].clone())
-                            };
-                            invs.push(syn_bin(BinOp::Eq, syn_var(var), rhs_inv));
-                        }
+                if let Some(SymVal::Int(init_smt, TypeExpr::U64)) = cur.vars.get(var)
+                    && parse_const_i128(init_smt, symbols) == Some(0)
+                {
+                    let updates: Vec<&Expr> = body
+                        .stmts
+                        .iter()
+                        .filter_map(|s| extract_add_update(s, var))
+                        .collect();
+                    if updates.len() == 1 && !expr_mentions_any(updates[0], &effects.vars) {
+                        let done_steps = syn_bin(BinOp::Sub, init_b.clone(), syn_var(iv));
+                        let rhs_inv = if matches!(updates[0], Expr::IntLit(1, _)) {
+                            done_steps
+                        } else {
+                            syn_bin(BinOp::Mul, done_steps, updates[0].clone())
+                        };
+                        invs.push(syn_bin(BinOp::Eq, syn_var(var), rhs_inv));
                     }
                 }
             }

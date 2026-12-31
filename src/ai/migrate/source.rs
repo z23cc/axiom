@@ -806,11 +806,9 @@ impl Parser {
             (Lang::Rust, "u64" | "usize") => Ty::U64,
             (_, "bool") => Ty::Bool,
             (Lang::Python, "str") | (Lang::Go, "string") => Ty::Str,
-            _ => {
-                return self.refuse(format!(
+            _ => return self.refuse(format!(
                 "the type `{name}` has no exact form, only 64-bit numbers, bool and strings have"
-            ))
-            }
+            )),
         };
         self.bump();
         Ok(ty)
@@ -927,7 +925,7 @@ impl Parser {
                     "this mixes {} and {}, which has no exact form",
                     from.name(),
                     to.name()
-                ))
+                ));
             }
         };
         value.ty = joined;
@@ -1977,7 +1975,7 @@ fn fits(number: i128, ty: Ty, line: usize) -> Parsed<()> {
         Ty::Open(_) => {
             return Err(format!(
                 "line {line}: a number here is an i32 in Rust, and only 64-bit integers have an exact form"
-            ))
+            ));
         }
         _ => true,
     };

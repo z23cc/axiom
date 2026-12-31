@@ -11,15 +11,15 @@
 //! The pass runs on the full syntax, before the other lowerings. They only see functions, whose
 //! parameters all have a type.
 
-use super::captures::{self, free_vars, needs_function, ClosureParts, LastChanges};
+use super::captures::{self, ClosureParts, LastChanges, free_vars, needs_function};
 use super::ergonomics::Locals;
 use super::*;
 use crate::opt::drop_pass::run_before;
 use crate::opt::egraph::collect_expr_mutated_vars;
 use crate::opt::generic_fns::lookup;
 use crate::opt::operands::is_place;
-use crate::opt::walk::{each_expr, expr_parts, Part};
-use crate::verify::expr_ty::{is_pipeline_method, pipeline_elem_ty, DeclaredTypes};
+use crate::opt::walk::{Part, each_expr, expr_parts};
+use crate::verify::expr_ty::{DeclaredTypes, is_pipeline_method, pipeline_elem_ty};
 use std::cell::RefCell;
 use std::rc::Rc;
 

@@ -1,12 +1,11 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
-use axiom::check::{check_module, CheckResult};
+use axiom::check::{CheckResult, check_module};
 use axiom::fmt::format_module;
 use axiom::incremental::IncrementalDb;
 use axiom::parser::parse_module;
-use engines::{runs, ENGINES};
+use engines::{ENGINES, runs};
 
 fn check(source: &str) -> CheckResult {
     check_module(&parse_module(source).unwrap())

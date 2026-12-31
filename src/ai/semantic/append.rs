@@ -3,7 +3,7 @@
 use super::*;
 use crate::ast::Item;
 use crate::fmt::item_name;
-use crate::lexer::{tokenize, TokenKind};
+use crate::lexer::{TokenKind, tokenize};
 use crate::parser::parse_with_ranges;
 
 #[derive(Clone)]
@@ -309,13 +309,13 @@ pub(super) fn describe(
                     .and_then(|i| members(i, matches!(i, Item::Typestate(_))))
             })
     };
-    if let (Some(old), Some(new), Some(ours)) = (names(base), names(head), names(draft)) {
-        if let Some(field) = new.iter().find(|n| !old.contains(n) && ours.contains(n)) {
-            return (
-                format!("appended {field} to {name}"),
-                format!("{name}.{field}"),
-            );
-        }
+    if let (Some(old), Some(new), Some(ours)) = (names(base), names(head), names(draft))
+        && let Some(field) = new.iter().find(|n| !old.contains(n) && ours.contains(n))
+    {
+        return (
+            format!("appended {field} to {name}"),
+            format!("{name}.{field}"),
+        );
     }
     (
         format!("changed type {name}"),

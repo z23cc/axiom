@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 use axiom::parser::parse_module;
 use axiom::runtime::{Interpreter, Value};
 use serde_json::Value as Json;
@@ -22,11 +22,13 @@ fn inferred_program_is_stable_in_both_directions() {
         let report = infer(&source);
         assert_eq!(report["proven_before"], 0);
         assert_eq!(report["proven_after"], 1, "{report}");
-        assert!(report["inferred"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|r| r["kind"] == "invariant" && r["z3_proven"] == true));
+        assert!(
+            report["inferred"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["kind"] == "invariant" && r["z3_proven"] == true)
+        );
         let written = report["annotated_source"].as_str().unwrap();
         let (json, _) = cli(written, &["check", "--json", "--no-cache"], 0);
         let coverage = &serde_json::from_str::<Json>(&json).unwrap()["proof_coverage"];

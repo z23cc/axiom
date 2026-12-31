@@ -4,8 +4,8 @@
 
 use super::*;
 use crate::opt::mono::loop_vectors::Names;
-use crate::opt::operands::{is_place, operands, Role};
-use crate::opt::walk::{expr_parts, stmt_parts, Part};
+use crate::opt::operands::{Role, is_place, operands};
+use crate::opt::walk::{Part, expr_parts, stmt_parts};
 
 /// The variables of a function whose value does not stay with one name.
 #[derive(Default)]
@@ -57,11 +57,11 @@ impl Handles {
             stmt_parts(stmt, &mut |mut part| {
                 // A statement has no reader for its block's result. Give it ordinary
                 // expression-statement cleanup before collecting moves and escapes.
-                if let Part::Block(block) = &mut part {
-                    if let Some(tail) = block.tail.take() {
-                        let span = tail.span();
-                        block.stmts.push(Stmt::ExprStmt { expr: *tail, span });
-                    }
+                if let Part::Block(block) = &mut part
+                    && let Some(tail) = block.tail.take()
+                {
+                    let span = tail.span();
+                    block.stmts.push(Stmt::ExprStmt { expr: *tail, span });
                 }
                 self.part(part);
             });
@@ -93,13 +93,13 @@ impl Handles {
             _ => {}
         }
         // A field path used as a receiver is a place, just like a named receiver.
-        if let Expr::MethodCallExpr { receiver, args, .. } = e {
-            if projection_root(receiver).is_some() {
-                for arg in args {
-                    self.part(Part::Expr(&mut arg.expr));
-                }
-                return;
+        if let Expr::MethodCallExpr { receiver, args, .. } = e
+            && projection_root(receiver).is_some()
+        {
+            for arg in args {
+                self.part(Part::Expr(&mut arg.expr));
             }
+            return;
         }
         expr_parts(e, &mut |part| self.part(part));
     }

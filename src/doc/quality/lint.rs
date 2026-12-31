@@ -1,5 +1,5 @@
 use super::{Coverage, Finding};
-use crate::doc::{diagnostics, Index, Symbol};
+use crate::doc::{Index, Symbol, diagnostics};
 
 pub(super) fn inspect(index: &Index) -> (Coverage, Vec<Finding>) {
     let mut coverage = Coverage::default();

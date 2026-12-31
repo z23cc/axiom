@@ -7,19 +7,19 @@ use crate::ast::{Expr, FnDef, Item, Module, TypeExpr};
 use crate::backend::fast::FastModule;
 use crate::backend::jit_rt::JitError;
 use crate::cluster_sim::{
-    render_cluster_sim_human, render_cluster_sim_json, simulate_cluster, ChaosConfig,
+    ChaosConfig, render_cluster_sim_human, render_cluster_sim_json, simulate_cluster,
 };
-use crate::codegen_llvm::{compile_with_inputs, DebugSources};
+use crate::codegen_llvm::{DebugSources, compile_with_inputs};
 use crate::codegen_wasm::{emit_wasi_module, emit_wasm_module, emit_wasm_module_with_str_abi};
 use crate::codegen_x86_64::jit_run_native_input;
 use crate::durable_sqlite::SqliteStore;
-use crate::frontend::resolve::{resolve, Resolution};
+use crate::frontend::resolve::{Resolution, resolve};
 use crate::runtime::{Interpreter, Outcome, Value};
 use crate::server;
 use crate::sim::simulate_with_replay;
 use crate::smt::VerifyStatus;
 use crate::tier_split::{split_fullstack, write_split_bundle};
-use crate::workspace::{canonical, Origins, Sources};
+use crate::workspace::{Origins, Sources, canonical};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -369,7 +369,9 @@ fn dispatch_one(
                 let mut report = checks.into_report(&ws.merged);
                 report.origins = ws.origins;
                 print!("{}", acp::render_check_human(&report));
-                eprintln!("Build aborted: resolve verification errors or run unsupported contracts in the interpreter.");
+                eprintln!(
+                    "Build aborted: resolve verification errors or run unsupported contracts in the interpreter."
+                );
                 process::exit(2);
             }
 
@@ -891,7 +893,11 @@ fn dispatch_one(
                             res.simd_loops_vectorized,
                             res.fn_cache_hits,
                             seed_tag,
-                            if unit { "()".into() } else { res.value.display() }
+                            if unit {
+                                "()".into()
+                            } else {
+                                res.value.display()
+                            }
                         );
                     }
                     Err(JitError::Exit(status)) => process::exit(status),
@@ -924,11 +930,11 @@ fn dispatch_one(
 
             interp.world.live_console = true;
             let outcome = interp.run_entry(&fn_name, &mut []);
-            if let (Outcome::Value(_) | Outcome::Exit(_), Some(s)) = (&outcome, &store_opt) {
-                if let Err(e) = s.sync_from_world(&ws.merged, &interp.world) {
-                    eprintln!("sqlite persistence failed: {e}");
-                    process::exit(1);
-                }
+            if let (Outcome::Value(_) | Outcome::Exit(_), Some(s)) = (&outcome, &store_opt)
+                && let Err(e) = s.sync_from_world(&ws.merged, &interp.world)
+            {
+                eprintln!("sqlite persistence failed: {e}");
+                process::exit(1);
             }
             match outcome {
                 Outcome::Value(val) => {
@@ -1071,7 +1077,9 @@ fn build_library(
             })
             .ok_or_else(|| format!("unknown export '{name}': expected a defined function"))?;
         if name == "main" || function.is_priv || !function.type_params.is_empty() {
-            return Err(format!("cannot export '{name}': expected a non-private, non-generic function other than main"));
+            return Err(format!(
+                "cannot export '{name}': expected a non-private, non-generic function other than main"
+            ));
         }
         // Foreign callers cannot discharge the assumptions used to verify this body.
         if !function.requires.is_empty() {

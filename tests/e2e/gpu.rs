@@ -76,9 +76,11 @@ fn custom_gpu_fn_compiles_to_metal_shader_and_runs_with_exact_results() {
     let m = parse_module(src).unwrap();
     let out_bin = temp_path("axiom_test_custom_msl_bin");
     let built = compile_to_native(&m, &proven, &out_bin, false).expect("build custom MSL");
-    assert!(built
-        .metal_kernels
-        .contains(&"axiom_kernel_risk_boost".to_string()));
+    assert!(
+        built
+            .metal_kernels
+            .contains(&"axiom_kernel_risk_boost".to_string())
+    );
     assert!(built.opt_stats.gpu_kernels_fused >= 1);
     assert!(built.opt_stats.map_reduce_fusions >= 1);
 
@@ -1002,8 +1004,10 @@ fn custom_gpu_dispatch_reports_only_completed_work_and_matches_cpu() {
             .unwrap();
         let trace = String::from_utf8_lossy(&run.stderr);
         assert!(run.status.success(), "{trace}");
-        assert!(String::from_utf8_lossy(&run.stdout)
-            .contains(&format!("[Axiom Native] {}", 3 * n * (n + 1) / 2 + 12 * n)));
+        assert!(
+            String::from_utf8_lossy(&run.stdout)
+                .contains(&format!("[Axiom Native] {}", 3 * n * (n + 1) / 2 + 12 * n))
+        );
         let lines: Vec<_> = trace
             .lines()
             .filter(|s| s.starts_with("[axiom-gpu]"))

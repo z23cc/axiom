@@ -3,7 +3,7 @@ mod recognize;
 mod zero_one;
 
 use axiom::runtime::{Interpreter, Value};
-use serde_json::{json, Value as Json};
+use serde_json::{Value as Json, json};
 use std::{env, fs, process::ExitCode};
 
 // Run the actual Axiom statements, independently of the bit-parallel evaluator.

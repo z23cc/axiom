@@ -1,8 +1,8 @@
-mod support;
+use crate::support;
 
-use axiom::acp::{handle_mcp_message, McpState};
-use axiom::lsp::{handle_lsp_message, LspState};
-use serde_json::{json, Value};
+use axiom::acp::{McpState, handle_mcp_message};
+use axiom::lsp::{LspState, handle_lsp_message};
+use serde_json::{Value, json};
 
 const IDENTITY: &str = "module identity
 fn f(x: u64) -> u64 ensures |r| { r == x } { x }";
@@ -130,7 +130,9 @@ fn mcp_check_links_the_standard_library_and_refuses_other_imports() {
         (
             &json!("OK"),
             &json!("FRONTEND_ERROR"),
-            &json!("module 'm' imports 'lib', which is not in the source that was given. Name its folder or file.")
+            &json!(
+                "module 'm' imports 'lib', which is not in the source that was given. Name its folder or file."
+            )
         )
     );
 }

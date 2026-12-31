@@ -203,13 +203,14 @@ impl Generator<'_> {
     }
 
     fn expr(&mut self, scope: &Scope, ty: Ty, depth: u64) -> Value {
-        if (ty.is_scalar() || self.allowed.second_names) && self.rng.percent(50) {
-            if let Some(var) = self.var(scope, ty) {
-                if !ty.is_scalar() {
-                    self.seen.insert("second name");
-                }
-                return var;
+        if (ty.is_scalar() || self.allowed.second_names)
+            && self.rng.percent(50)
+            && let Some(var) = self.var(scope, ty)
+        {
+            if !ty.is_scalar() {
+                self.seen.insert("second name");
             }
+            return var;
         }
         let inner = depth.saturating_sub(1);
         // A few tries, because not every form is possible here.

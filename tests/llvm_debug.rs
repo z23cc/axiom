@@ -1,5 +1,4 @@
-#[path = "support/temp.rs"]
-mod temp;
+use crate::temp;
 
 use std::fs;
 use std::path::Path;
@@ -259,9 +258,10 @@ fn main() -> u64 {
     sum + n
 }"#,
     );
-    assert!(!ir
-        .lines()
-        .any(|line| line.contains("!DILocalVariable") && line.contains("$local")));
+    assert!(
+        !ir.lines()
+            .any(|line| line.contains("!DILocalVariable") && line.contains("$local"))
+    );
     for name in ["i", "n"] {
         let marker = format!("!DILocalVariable(name: \"{name}\"");
         let scopes: Vec<_> = ir

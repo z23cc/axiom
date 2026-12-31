@@ -1,5 +1,5 @@
 //! Public API documentation quality and differences from a previous DocIR export.
-use super::{diagnostics::Entry, Index, Source, Symbol};
+use super::{Index, Source, Symbol, diagnostics::Entry};
 use serde::Serialize;
 
 mod drift;

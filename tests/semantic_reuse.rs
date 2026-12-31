@@ -1,5 +1,5 @@
 use axiom::ai::semantic::{Transaction, Workspace};
-use axiom::patch::{apply_transactional_patch, PatchOp};
+use axiom::patch::{PatchOp, apply_transactional_patch};
 use axiom::smt::VerifyStatus;
 
 fn replace(name: &str, body: &str) -> PatchOp {
@@ -72,11 +72,13 @@ fn total() -> u64 ensures |r| { r <= 2 } { helper() }
     let invalid = replace("helper", "{ 3 }");
     let fresh = apply_transactional_patch(&draft, &invalid).unwrap();
     assert!(!fresh.committed);
-    assert!(fresh
-        .report
-        .tier1
-        .iter()
-        .any(|v| v.fn_name == "total" && v.status == VerifyStatus::ProofFailed));
+    assert!(
+        fresh
+            .report
+            .tier1
+            .iter()
+            .any(|v| v.fn_name == "total" && v.status == VerifyStatus::ProofFailed)
+    );
     assert!(tx.patch(invalid).is_err());
     assert_eq!(tx.source(), draft);
     assert_eq!(tx.cache_hits(), 1);

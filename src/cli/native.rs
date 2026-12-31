@@ -472,13 +472,12 @@ fn cached(
     if let Some((files, size)) = fs::read(&index)
         .ok()
         .and_then(|b| serde_json::from_slice::<(Vec<PathBuf>, u64)>(&b).ok())
-    {
-        if let Some(path) = archive(&files).filter(|p| {
+        && let Some(path) = archive(&files).filter(|p| {
             p.metadata()
                 .is_ok_and(|m| m.is_file() && size > 8 && m.len() == size)
-        }) {
-            return Ok(path);
-        }
+        })
+    {
+        return Ok(path);
     }
     let started = std::time::SystemTime::now();
     let mut deps = Some(Vec::new());

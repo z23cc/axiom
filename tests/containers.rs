@@ -1,7 +1,6 @@
 //! Every engine makes and frees the same containers, and holds the same elements in them.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 use axiom::{check::check_module, parser::parse_module};
 use engines::ENGINES;
 
@@ -164,7 +163,10 @@ fn every_engine_frees_what_an_expression_makes() {
 #[test]
 fn a_loop_reads_the_elements_of_a_result() {
     for (body, value) in [
-        ("let mut a = 0; for x in pair(5).v { a = a * 100 + x; } a", "501"),
+        (
+            "let mut a = 0; for x in pair(5).v { a = a * 100 + x; } a",
+            "501",
+        ),
         (
             "let mut a = 0; for x in nest(5).p.v { for y in pair(x).v { a = a * 10 + y; } } a",
             "5111",
@@ -184,8 +186,14 @@ fn a_loop_reads_the_elements_of_a_result() {
             "let v = halves(); let mut a = 0.0; for x in v { a = a + x / 2.0; } if a == 2.0 { 1 } else { 0 }",
             "1",
         ),
-        ("let mut a = 0; for x in row().s { a = a * 10 + Str.len(x); } a", "23"),
-        ("let mut a = 0; for x in row().b { a = a * 100 + x; } a", "144"),
+        (
+            "let mut a = 0; for x in row().s { a = a * 10 + Str.len(x); } a",
+            "23",
+        ),
+        (
+            "let mut a = 0; for x in row().b { a = a * 100 + x; } a",
+            "144",
+        ),
     ] {
         runs(
             &format!(
@@ -758,7 +766,9 @@ fn a_literal_is_made_each_time_that_it_is_reached() {
         ),
     ] {
         runs(
-            &format!("fn sum(v: Vec<u64>) -> u64 {{ v.wrapping_sum() }}\nfn main() -> u64 uses {{ Task }} {{ {body} }}"),
+            &format!(
+                "fn sum(v: Vec<u64>) -> u64 {{ v.wrapping_sum() }}\nfn main() -> u64 uses {{ Task }} {{ {body} }}"
+            ),
             value,
         );
     }

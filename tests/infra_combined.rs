@@ -1,7 +1,7 @@
 //! Exercise session policies and workspace publication through the CLI.
 #![cfg(unix)]
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::OwnedFd;
@@ -119,10 +119,12 @@ fn deletion_policy_precedes_required_sandbox_tests() {
     // The remaining test would fail at runtime because amount() still returns 1.
     let rejected = cli.request(json!({"op":"commit","session":"delete"}));
     assert_eq!(rejected["error"]["code"], "policy_violation", "{rejected}");
-    assert!(rejected["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("--forbid-test-deletion"));
+    assert!(
+        rejected["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--forbid-test-deletion")
+    );
     assert_eq!(cli.ok(json!({"op":"head"})), head);
 
     for (session, code) in [("fail", "{ 3 }"), ("pass", "{ 2 }")] {

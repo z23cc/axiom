@@ -5,13 +5,13 @@
 //! random name that the worker repeats, so a program that opens the channel cannot answer.
 
 use crate::json::esc;
-use crate::util::own_folder::{own_folder, Scratch};
+use crate::util::own_folder::{Scratch, own_folder};
 use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::{parent_id, CommandExt};
+use std::os::unix::process::{CommandExt, parent_id};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -43,7 +43,7 @@ struct PollFd {
     revents: i16,
 }
 
-extern "C" {
+unsafe extern "C" {
     #[cfg(target_os = "macos")]
     fn poll(fds: *mut PollFd, count: u32, timeout_ms: i32) -> i32;
     #[cfg(not(target_os = "macos"))]
@@ -73,7 +73,7 @@ fn ready<const N: usize>(streams: [&UnixStream; N], timeout: Duration) -> [bool;
 
 #[cfg(target_os = "macos")]
 fn memory_of_group(group: u32) -> u64 {
-    extern "C" {
+    unsafe extern "C" {
         fn proc_listpids(kind: u32, of: u32, buffer: *mut c_void, bytes: i32) -> i32;
         fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut c_void) -> i32;
     }
@@ -270,10 +270,10 @@ impl Worker {
     }
 
     fn started(&mut self) -> io::Result<&mut (Group, UnixStream)> {
-        if let Some((group, _)) = &mut self.running {
-            if group.child.try_wait()?.is_some() {
-                self.running = None;
-            }
+        if let Some((group, _)) = &mut self.running
+            && group.child.try_wait()?.is_some()
+        {
+            self.running = None;
         }
         if self.running.is_none() {
             let (channel, theirs) = UnixStream::pair()?;

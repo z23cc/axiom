@@ -1,8 +1,7 @@
 //! A list or a tree of any depth ends without a frame for each of its levels.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{runs, wasm_gives, ALL};
+use crate::engines;
+use crate::support;
+use engines::{ALL, runs, wasm_gives};
 use support::cli;
 
 const VEC: &str = "struct Node { n: u64, next: Vec<Node> }

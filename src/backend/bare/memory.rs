@@ -56,14 +56,26 @@ pub(super) fn emit(f: &ExternFnDef, target: &str) -> Result<String, String> {
             _ => return Err(unknown()),
         };
         match op {
-            "bare_atomic_load" if matches!(suffix, "relaxed" | "acquire" | "seqcst") =>
-                (&["addr"], TypeExpr::U64, format!("%value = load atomic i64, ptr %ptr {order}, align 8\n  ret i64 %value")),
-            "bare_atomic_store" if matches!(suffix, "relaxed" | "release" | "seqcst") =>
-                (&["addr", "value"], TypeExpr::Unit, format!("store atomic i64 %value, ptr %ptr {order}, align 8\n  ret void")),
-            "bare_atomic_cas" =>
-                (&["addr", "expected", "desired"], TypeExpr::U64, format!("%pair = cmpxchg ptr %ptr, i64 %expected, i64 %desired {order} {failure}, align 8\n  %old = extractvalue {{ i64, i1 }} %pair, 0\n  ret i64 %old")),
-            "bare_fence" if suffix != "relaxed" =>
-                (&[], TypeExpr::Unit, format!("fence {order}\n  ret void")),
+            "bare_atomic_load" if matches!(suffix, "relaxed" | "acquire" | "seqcst") => (
+                &["addr"],
+                TypeExpr::U64,
+                format!("%value = load atomic i64, ptr %ptr {order}, align 8\n  ret i64 %value"),
+            ),
+            "bare_atomic_store" if matches!(suffix, "relaxed" | "release" | "seqcst") => (
+                &["addr", "value"],
+                TypeExpr::Unit,
+                format!("store atomic i64 %value, ptr %ptr {order}, align 8\n  ret void"),
+            ),
+            "bare_atomic_cas" => (
+                &["addr", "expected", "desired"],
+                TypeExpr::U64,
+                format!(
+                    "%pair = cmpxchg ptr %ptr, i64 %expected, i64 %desired {order} {failure}, align 8\n  %old = extractvalue {{ i64, i1 }} %pair, 0\n  ret i64 %old"
+                ),
+            ),
+            "bare_fence" if suffix != "relaxed" => {
+                (&[], TypeExpr::Unit, format!("fence {order}\n  ret void"))
+            }
             _ => return Err(unknown()),
         }
     };

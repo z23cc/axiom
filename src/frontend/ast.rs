@@ -684,13 +684,11 @@ impl Block {
     // Lower an owner-valued conditional to separate return edges. On each edge
     // only the selected value leaves the scope, and the other owners stay live.
     pub(crate) fn split_owner_returns(&mut self, returns_tail: bool) {
-        if returns_tail {
-            if let Some(tail) = self.tail.take() {
-                self.stmts.push(Stmt::Return {
-                    span: tail.span(),
-                    value: Some(*tail),
-                });
-            }
+        if returns_tail && let Some(tail) = self.tail.take() {
+            self.stmts.push(Stmt::Return {
+                span: tail.span(),
+                value: Some(*tail),
+            });
         }
         for stmt in &mut self.stmts {
             match stmt {

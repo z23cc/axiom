@@ -1,7 +1,6 @@
 //! A named element borrows while its owner and the slot are both stable.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 fn read_retains(source: &str) -> bool {
     let (ssa, _) = support::cli(source, &["build", "--emit-ssa"], 0);

@@ -3,8 +3,8 @@
 //! A proof that forgets a change proves things that are false, so the walk below names every
 //! kind of statement and expression: a new one does not compile until it is handled here.
 
-use super::expr_ty::{base_name, DeclaredTypes};
-use super::smt::index::{walk_block, Node};
+use super::expr_ty::{DeclaredTypes, base_name};
+use super::smt::index::{Node, walk_block};
 use crate::ast::*;
 use crate::opt::concurrent::collect_free_vars_block;
 use std::collections::{BTreeMap, BTreeSet};
@@ -613,7 +613,7 @@ impl CallGraph {
     }
 
     /// The nodes that the code and the clauses of `node` call.
-    fn callees<'g>(&'g self, node: &str) -> impl Iterator<Item = &'g String> {
+    fn callees<'g>(&'g self, node: &str) -> impl Iterator<Item = &'g String> + use<'g> {
         let of = [self.edges.get(node), self.clauses.get(node)];
         of.into_iter().flatten().flatten()
     }

@@ -11,8 +11,8 @@
 
 use super::*;
 use crate::opt::ssa::{
-    detect_ssa_simd_loops, BasicBlock, BlockId, SsaFn, SsaInst, SsaOp, SsaSimdKind, SsaSimdLoop,
-    SsaType, Terminator, ValueId, VecSimdOp,
+    BasicBlock, BlockId, SsaFn, SsaInst, SsaOp, SsaSimdKind, SsaSimdLoop, SsaType, Terminator,
+    ValueId, VecSimdOp, detect_ssa_simd_loops,
 };
 use std::collections::BTreeSet;
 
@@ -53,12 +53,12 @@ fn emission_order(ssa: &SsaFn) -> Vec<BlockId> {
         }
         pending.push(root);
         while let Some(id) = pending.pop() {
-            if std::mem::take(&mut defer[id]) {
-                if let Terminator::Branch { then_bb, .. } = ssa.blocks[id].term {
-                    pending.push(id);
-                    pending.push(then_bb);
-                    continue;
-                }
+            if std::mem::take(&mut defer[id])
+                && let Terminator::Branch { then_bb, .. } = ssa.blocks[id].term
+            {
+                pending.push(id);
+                pending.push(then_bb);
+                continue;
             }
             if std::mem::replace(&mut seen[id], true) {
                 continue;
@@ -320,11 +320,11 @@ impl Arm64Emitter {
             };
             let mut insts = bb.insts[..inst_count].iter().peekable();
             while let Some(inst) = insts.next() {
-                if let Some(select) = insts.peek() {
-                    if self.try_cmp_select(inst, select, &layout, &use_counts) {
-                        insts.next();
-                        continue;
-                    }
+                if let Some(select) = insts.peek()
+                    && self.try_cmp_select(inst, select, &layout, &use_counts)
+                {
+                    insts.next();
+                    continue;
                 }
                 if !matches!(
                     inst.op,
@@ -366,10 +366,10 @@ impl Arm64Emitter {
                 )?;
                 // A phi edge can become a bare jump after register coalescing.
                 // Keep its code for fallthrough but bypass it on direct branches.
-                if let Some(&(site, to, BranchPatchKind::Uncond)) = branch_patches.last() {
-                    if site == block_starts[id] {
-                        forwarded[id] = to;
-                    }
+                if let Some(&(site, to, BranchPatchKind::Uncond)) = branch_patches.last()
+                    && site == block_starts[id]
+                {
+                    forwarded[id] = to;
                 }
             }
         }
@@ -465,17 +465,17 @@ impl Arm64Emitter {
         for step in crate::backend::layout::plan_parallel_phi_moves(moves) {
             match step {
                 crate::backend::layout::PhiCopyStep::Move { src, dst, word } => {
-                    if word == 0 {
-                        if let (Some(rs), Some(rd)) = (
+                    if word == 0
+                        && let (Some(rs), Some(rd)) = (
                             self.reg_cache.pinned_reg(src),
                             self.reg_cache.pinned_reg(dst),
-                        ) {
-                            if rd != rs {
-                                self.emit(enc_mov_reg(rd, rs));
-                            }
-                            self.reg_cache.hits += 1;
-                            continue;
+                        )
+                    {
+                        if rd != rs {
+                            self.emit(enc_mov_reg(rd, rs));
                         }
+                        self.reg_cache.hits += 1;
+                        continue;
                     }
                     self.emit_load_val_word(layout, src, word, 0);
                     self.emit_store_val_word(layout, dst, word, 0);
@@ -544,15 +544,15 @@ impl Arm64Emitter {
                     None
                 };
                 if !has_then_phi && !has_else_phi {
-                    if else_bb == next {
-                        if let Some(ic) = inv_cond_opt {
-                            branch_patches.push((
-                                self.emit(0),
-                                then_bb,
-                                BranchPatchKind::BCond(ic ^ 1),
-                            ));
-                            return Ok(());
-                        }
+                    if else_bb == next
+                        && let Some(ic) = inv_cond_opt
+                    {
+                        branch_patches.push((
+                            self.emit(0),
+                            then_bb,
+                            BranchPatchKind::BCond(ic ^ 1),
+                        ));
+                        return Ok(());
                     }
                     let j_else = self.emit(0);
                     let patch_kind = match inv_cond_opt {

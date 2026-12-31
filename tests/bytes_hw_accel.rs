@@ -1,8 +1,8 @@
-mod support;
+use crate::support;
 
 use axiom::{
     parser::parse_module,
-    runtime::{interpreter::Value, Interpreter},
+    runtime::{Interpreter, interpreter::Value},
 };
 use std::io::Write;
 use std::process::{Command, Stdio};

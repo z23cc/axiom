@@ -7,7 +7,7 @@ fn empty() -> Vec<u64> { Vec.new() }
 fn append(take v: Vec<u64>, x: u64) -> Vec<u64> { v.push(x); v }
 ";
 
-fn runner(source: &str) -> impl Fn(&[u64]) -> Vec<u64> {
+fn runner(source: &str) -> impl Fn(&[u64]) -> Vec<u64> + use<> {
     let module = parse_module(&format!("{source}\n{INPUT}")).unwrap();
     move |xs| {
         let mut vm = Interpreter::new(&module, 0);

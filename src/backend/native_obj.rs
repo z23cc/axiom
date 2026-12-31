@@ -157,7 +157,7 @@ pub fn emit_arm64_macho_object(
     for (word_idx, name) in ext_calls {
         let sym_i = ext_idx[name];
         put_u32le(&mut out, (*word_idx as u32) * 4); // r_address
-                                                     // r_symbolnum(24) | r_pcrel=1(bit24) | r_length=2(bits25..26) | r_extern=1(bit27) | r_type=2(ARM64_RELOC_BRANCH26)
+        // r_symbolnum(24) | r_pcrel=1(bit24) | r_length=2(bits25..26) | r_extern=1(bit27) | r_type=2(ARM64_RELOC_BRANCH26)
         put_u32le(&mut out, (sym_i & 0x00ff_ffff) | 0x2d00_0000);
     }
 

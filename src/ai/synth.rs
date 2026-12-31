@@ -456,10 +456,10 @@ pub fn synth(program: &Program, spec_src: &str) -> Result<SynthReport, String> {
 
             let mut trial = module.clone();
             for it in &mut trial.items {
-                if let Item::Fn(tf) = it {
-                    if &tf.name == fname {
-                        replace_first_hole_in_block(&mut tf.body, &cand_expr);
-                    }
+                if let Item::Fn(tf) = it
+                    && &tf.name == fname
+                {
+                    replace_first_hole_in_block(&mut tf.body, &cand_expr);
                 }
             }
 
@@ -492,19 +492,20 @@ pub fn synth(program: &Program, spec_src: &str) -> Result<SynthReport, String> {
 
     // Track functions already synthesized by Stage 1 CEGIS too
     for it in &orig_mod.items {
-        if let Item::Fn(f) = it {
-            if fn_has_hole(f) && !synthesized_fns.contains(&f.name) {
-                let now_filled = module
-                    .items
-                    .iter()
-                    .find_map(|mi| match mi {
-                        Item::Fn(mf) if mf.name == f.name => Some(!fn_has_hole(mf)),
-                        _ => None,
-                    })
-                    .unwrap_or(false);
-                if now_filled {
-                    synthesized_fns.push(f.name.clone());
-                }
+        if let Item::Fn(f) = it
+            && fn_has_hole(f)
+            && !synthesized_fns.contains(&f.name)
+        {
+            let now_filled = module
+                .items
+                .iter()
+                .find_map(|mi| match mi {
+                    Item::Fn(mf) if mf.name == f.name => Some(!fn_has_hole(mf)),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            if now_filled {
+                synthesized_fns.push(f.name.clone());
             }
         }
     }

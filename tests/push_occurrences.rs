@@ -73,7 +73,9 @@ fn overwriting_the_appended_slot_counts_only_its_last_value() {
     assert_eq!(witness.values["v.len"], "0");
     let key = witness.values["key"].parse::<u64>().unwrap();
     assert_ne!(key, 0);
-    let replay = format!("{source}\nfn replay() -> u64 {{ let mut v: Vec<u64> = Vec.new(); append(take v, {key}); 0 }}");
+    let replay = format!(
+        "{source}\nfn replay() -> u64 {{ let mut v: Vec<u64> = Vec.new(); append(take v, {key}); 0 }}"
+    );
     let module = axiom::parser::parse_module(&replay).unwrap();
     assert!(matches!(
         axiom::runtime::Interpreter::new(&module, 0).call_fn("replay", &mut []),

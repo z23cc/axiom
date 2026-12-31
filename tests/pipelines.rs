@@ -1,9 +1,8 @@
 //! The values of `map`, `filter`, `fold`, `sum` and `count` have the type that the range and the
 //! closures give them, on every engine.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{agree, refused, runs, ENGINES};
+use crate::engines;
+use crate::support;
+use engines::{ENGINES, agree, refused, runs};
 use support::cli;
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];

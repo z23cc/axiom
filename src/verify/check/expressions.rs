@@ -6,7 +6,7 @@ mod literals;
 mod methods;
 mod tables;
 use super::maps::KeyUse;
-use crate::verify::expr_ty::{container_elem_ty, container_method_ty, TryKind};
+use crate::verify::expr_ty::{TryKind, container_elem_ty, container_method_ty};
 
 // A closure parameter starts out with a guessed u64 type. Resolving its call to a
 // global here would bake in a different target from the one at the call site.
@@ -79,21 +79,20 @@ impl Checker<'_> {
         sym: &str,
         span: Span,
     ) -> TypeExpr {
-        if method == "values" {
-            if let Some((_, elem)) = parse_map_kv_tys(container) {
-                if self.contains_resource(&elem) {
-                    self.error(
-                        "DROP_IN_VEC",
-                        sym,
-                        span,
-                        format!(
-                            "a snapshot cannot share a {} with a custom drop",
-                            elem.display()
-                        ),
-                        vec!["read the values with `get`".into()],
-                    );
-                }
-            }
+        if method == "values"
+            && let Some((_, elem)) = parse_map_kv_tys(container)
+            && self.contains_resource(&elem)
+        {
+            self.error(
+                "DROP_IN_VEC",
+                sym,
+                span,
+                format!(
+                    "a snapshot cannot share a {} with a custom drop",
+                    elem.display()
+                ),
+                vec!["read the values with `get`".into()],
+            );
         }
         match self
             .types
@@ -179,10 +178,10 @@ impl Checker<'_> {
     }
 
     fn check_signed_tail(&mut self, block: &Block, f: &FnDef) {
-        if !block_always_terminates(block) {
-            if let Some(tail) = &block.tail {
-                self.check_signed_result(tail, f);
-            }
+        if !block_always_terminates(block)
+            && let Some(tail) = &block.tail
+        {
+            self.check_signed_result(tail, f);
         }
     }
 

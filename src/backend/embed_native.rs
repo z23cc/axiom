@@ -54,12 +54,12 @@ pub(crate) fn build(
 ) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     for item in &module.items {
-        if let Item::Fn(f) = item {
-            if exports.contains(&f.name) {
-                for ty in f.params.iter().map(|p| &p.ty).chain([&f.ret_ty]) {
-                    check_source_type(module, ty, &mut seen)
-                        .map_err(|reason| format!("cannot export '{}': {reason}", f.name))?;
-                }
+        if let Item::Fn(f) = item
+            && exports.contains(&f.name)
+        {
+            for ty in f.params.iter().map(|p| &p.ty).chain([&f.ret_ty]) {
+                check_source_type(module, ty, &mut seen)
+                    .map_err(|reason| format!("cannot export '{}': {reason}", f.name))?;
             }
         }
     }

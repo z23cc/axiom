@@ -114,10 +114,10 @@ fn visit(ty: &TypeExpr, enums: &BTreeMap<&str, &TypestateDef>, check: &mut impl 
         TypeExpr::Named(raw) => {
             if let Some((base, args)) = parse_generic_inst_str(raw) {
                 check(&base);
-                if let [TypeExpr::Named(state)] = args.as_slice() {
-                    if enums.get(base.as_str()).is_some_and(|t| t.has_state(state)) {
-                        return;
-                    }
+                if let [TypeExpr::Named(state)] = args.as_slice()
+                    && enums.get(base.as_str()).is_some_and(|t| t.has_state(state))
+                {
+                    return;
                 }
                 for arg in args {
                     visit(&arg, enums, check);

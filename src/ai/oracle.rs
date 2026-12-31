@@ -5,13 +5,13 @@ use crate::acp;
 use crate::ast::*;
 use crate::codegen_arm64::compile_to_arm64_fast;
 use crate::csg::SemanticGraph;
-use crate::egraph::{optimize_module, OptStats};
+use crate::egraph::{OptStats, optimize_module};
 use crate::fmt;
 use crate::frontend::fn_key::visit_strings;
 use crate::json;
 use crate::mono::specialize_module;
 use crate::parser::parse_module;
-use crate::patch::{apply_transactional_patch, PatchOp};
+use crate::patch::{PatchOp, apply_transactional_patch};
 use crate::runtime::{Interpreter, TraceEvent, Value};
 use crate::smt::VerifyStatus;
 use crate::superopt::read_module;
@@ -360,12 +360,12 @@ pub fn run_patch_tournament(
 
                             // Measure exact native ARM64 instruction count via sub-ms `--fast`!
                             let tmp_bin = folder.join(idx.to_string());
-                            if let Ok(pm_raw) = parse_module(&out.patched_source) {
-                                if let Ok(built) = compile_to_arm64_fast(&pm_raw, &tmp_bin) {
-                                    insn_count = Some(built.insn_count);
-                                    score -= (built.insn_count as i64) * 2;
-                                    score += (built.inlined_calls as i64) * 200;
-                                }
+                            if let Ok(pm_raw) = parse_module(&out.patched_source)
+                                && let Ok(built) = compile_to_arm64_fast(&pm_raw, &tmp_bin)
+                            {
+                                insn_count = Some(built.insn_count);
+                                score -= (built.insn_count as i64) * 2;
+                                score += (built.inlined_calls as i64) * 200;
                             }
                         }
 
@@ -1113,47 +1113,49 @@ pub fn trace_module_counterexamples(m: &Module) -> DebugTraceReport {
 
     // 1. Replay every Z3 ProofFailed counterexample step-by-step in the deterministic interpreter!
     for fv in &rep.tier1 {
-        if fv.status == VerifyStatus::ProofFailed {
-            if let Some(ref ce) = fv.counterexample {
-                if let Some(f) = m.items.iter().find_map(|it| match it {
-                    Item::Fn(fd) if fd.name == fv.fn_name => Some(fd),
-                    _ => None,
-                }) {
-                    let mut args = Vec::with_capacity(f.params.len());
-                    let mut ok = true;
-                    for p in &f.params {
-                        if let Some(val) = hydrate_ce_param(m, &p.name, &p.ty, &ce.values) {
-                            args.push(val);
-                        } else {
-                            ok = false;
-                            break;
-                        }
+        if fv.status == VerifyStatus::ProofFailed
+            && let Some(ref ce) = fv.counterexample
+            && let Some(f) = m.items.iter().find_map(|it| match it {
+                Item::Fn(fd) if fd.name == fv.fn_name => Some(fd),
+                _ => None,
+            })
+        {
+            let mut args = Vec::with_capacity(f.params.len());
+            let mut ok = true;
+            for p in &f.params {
+                match hydrate_ce_param(m, &p.name, &p.ty, &ce.values) {
+                    Some(val) => {
+                        args.push(val);
                     }
-                    if ok {
-                        let mut interp = Interpreter::new(m, 42);
-                        seed_ce_tables(m, &ce.values, &mut interp.world.tables);
-                        interp.world.trace_enabled = true;
-                        let fault = match interp.call_fn(&fv.fn_name, &mut args) {
-                            Ok(val) => format!(
-                                "Z3 fault `{}` (concrete replay returned {})",
-                                ce.fault,
-                                val.display()
-                            ),
-                            Err(fl) => fl.display(),
-                        };
-                        traces.push(FailureTrace {
-                            source_kind: "z3_counterexample".into(),
-                            target_name: fv.fn_name.clone(),
-                            inputs: ce
-                                .values
-                                .iter()
-                                .map(|(k, v)| (k.clone(), v.clone()))
-                                .collect(),
-                            fault,
-                            events: interp.world.trace_log,
-                        });
+                    _ => {
+                        ok = false;
+                        break;
                     }
                 }
+            }
+            if ok {
+                let mut interp = Interpreter::new(m, 42);
+                seed_ce_tables(m, &ce.values, &mut interp.world.tables);
+                interp.world.trace_enabled = true;
+                let fault = match interp.call_fn(&fv.fn_name, &mut args) {
+                    Ok(val) => format!(
+                        "Z3 fault `{}` (concrete replay returned {})",
+                        ce.fault,
+                        val.display()
+                    ),
+                    Err(fl) => fl.display(),
+                };
+                traces.push(FailureTrace {
+                    source_kind: "z3_counterexample".into(),
+                    target_name: fv.fn_name.clone(),
+                    inputs: ce
+                        .values
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                    fault,
+                    events: interp.world.trace_log,
+                });
             }
         }
     }

@@ -6,8 +6,8 @@
 
 use super::print::{LIMBS_SLOT, LINE_SLOT};
 use super::{
-    type_index, write_i64_sleb, write_u32_leb, WasmMemPool, WasmSignature, IMPORT_CLOCK_NOW,
-    IMPORT_CONSOLE_STR, VAL_F64, VAL_I32, VAL_I64,
+    IMPORT_CLOCK_NOW, IMPORT_CONSOLE_STR, VAL_F64, VAL_I32, VAL_I64, WasmMemPool, WasmSignature,
+    type_index, write_i64_sleb, write_u32_leb,
 };
 use crate::ast::BinOp;
 use sort::SortKey;

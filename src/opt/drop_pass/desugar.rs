@@ -132,10 +132,10 @@ pub(super) fn alpha_rename_block(
             } => {
                 alpha_rename_expr(start, used, &rename, ip, counter);
                 alpha_rename_expr(end, used, &rename, ip, counter);
-                if let Some((acc, _)) = reduce {
-                    if let Some(rn) = rename.get(acc.as_str()) {
-                        *acc = rn.clone();
-                    }
+                if let Some((acc, _)) = reduce
+                    && let Some(rn) = rename.get(acc.as_str())
+                {
+                    *acc = rn.clone();
                 }
                 let mut inner = rename.clone();
                 bind(var, used, &mut inner, counter);
@@ -174,10 +174,9 @@ pub(super) fn alpha_rename_expr(
             if !ip
                 .static_methods
                 .contains(&(receiver.clone(), method.clone()))
+                && let Some(r) = rename.get(receiver)
             {
-                if let Some(r) = rename.get(receiver) {
-                    *receiver = r.clone();
-                }
+                *receiver = r.clone();
             }
             for a in args {
                 alpha_rename_expr(&mut a.expr, used, rename, ip, counter);
@@ -190,20 +189,20 @@ pub(super) fn alpha_rename_expr(
             }
         }
         Expr::Call { callee, args, .. } => {
-            if !ip.fn_names.contains(callee) {
-                if let Some(r) = rename.get(callee) {
-                    *callee = r.clone();
-                }
+            if !ip.fn_names.contains(callee)
+                && let Some(r) = rename.get(callee)
+            {
+                *callee = r.clone();
             }
             for a in args {
                 alpha_rename_expr(&mut a.expr, used, rename, ip, counter);
             }
         }
         Expr::TableIndex { table, key, .. } => {
-            if !ip.table_names.contains(table) {
-                if let Some(r) = rename.get(table) {
-                    *table = r.clone();
-                }
+            if !ip.table_names.contains(table)
+                && let Some(r) = rename.get(table)
+            {
+                *table = r.clone();
             }
             alpha_rename_expr(key, used, rename, ip, counter);
         }

@@ -1,38 +1,91 @@
 //! A vector of enums, containers, or structs that own a container gives the same values and faults
 //! on every engine. The vector owns its elements, and what reads one only borrows it.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{refused, runs, ALL};
+use crate::engines;
+use crate::support;
+use engines::{ALL, refused, runs};
 use support::cli;
 
 /// What a program can do with elements. `new(n)` makes one of the type `T`, and `k` gives the `n`
 /// back. `reuse()` allocates, so an element that was freed has other words after it.
 const FORMS: &[(&str, u64)] = &[
     ("let v = made(20); reuse(); all(v) + v.len()", 210),
-    ("let mut v = Vec<T>.with_capacity(2); for i in 0..5 { v.push(new(i)); } reuse(); k(v[4]) * 10 + k(v.get(3))", 43),
-    ("let mut v = Vec<T>.new(); v.reserve(3); v.push(new(7)); k(v[0]) * 10 + v.len()", 71),
+    (
+        "let mut v = Vec<T>.with_capacity(2); for i in 0..5 { v.push(new(i)); } reuse(); k(v[4]) * 10 + k(v.get(3))",
+        43,
+    ),
+    (
+        "let mut v = Vec<T>.new(); v.reserve(3); v.push(new(7)); k(v[0]) * 10 + v.len()",
+        71,
+    ),
     // A variable that goes into the vector is not freed with its scope.
-    ("let mut v = Vec<T>.new(); for i in 0..9 { let x = new(i); v.push(x); } reuse(); all(v)", 36),
-    ("let mut v = made(3); for i in 0..9 { let x = new(i); if i > 6 { v.push(x); } } reuse(); all(v) * 10 + v.len()", 185),
-    ("let mut v = made(3); let x = new(8); v[0] = x; let y = new(5); v.set(2, y); v.set(1, new(6)); reuse(); k(v[0]) * 100 + k(v[1]) * 10 + k(v[2])", 865),
-    ("let mut v = made(1); add(mut v, 4); add(mut v, 9); reuse(); k(v[1]) * 10 + k(v[2])", 49),
-    ("let mut h = new Holder { v: made(2), n: 3 }; let x = new(6); h.v.push(x); h.v.push(new(1)); reuse(); all(h.v) * 10 + h.n", 83),
-    ("let mut v = made(1); let x = new(4); let y = new(2); give(mut v, take x); v.push(if v.len() > 1 { y } else { new(9) }); reuse(); k(v[1]) * 10 + k(v[2])", 42),
-    ("let mut v: Vec<T> = Vec.new(); v.push(new(4)); let mut h = new Holder { v: Vec.with_capacity(1), n: 1 }; h.v.push(new(3)); reuse(); all(v) * 10 + all(h.v)", 43),
+    (
+        "let mut v = Vec<T>.new(); for i in 0..9 { let x = new(i); v.push(x); } reuse(); all(v)",
+        36,
+    ),
+    (
+        "let mut v = made(3); for i in 0..9 { let x = new(i); if i > 6 { v.push(x); } } reuse(); all(v) * 10 + v.len()",
+        185,
+    ),
+    (
+        "let mut v = made(3); let x = new(8); v[0] = x; let y = new(5); v.set(2, y); v.set(1, new(6)); reuse(); k(v[0]) * 100 + k(v[1]) * 10 + k(v[2])",
+        865,
+    ),
+    (
+        "let mut v = made(1); add(mut v, 4); add(mut v, 9); reuse(); k(v[1]) * 10 + k(v[2])",
+        49,
+    ),
+    (
+        "let mut h = new Holder { v: made(2), n: 3 }; let x = new(6); h.v.push(x); h.v.push(new(1)); reuse(); all(h.v) * 10 + h.n",
+        83,
+    ),
+    (
+        "let mut v = made(1); let x = new(4); let y = new(2); give(mut v, take x); v.push(if v.len() > 1 { y } else { new(9) }); reuse(); k(v[1]) * 10 + k(v[2])",
+        42,
+    ),
+    (
+        "let mut v: Vec<T> = Vec.new(); v.push(new(4)); let mut h = new Holder { v: Vec.with_capacity(1), n: 1 }; h.v.push(new(3)); reuse(); all(v) * 10 + all(h.v)",
+        43,
+    ),
     // Reading does not take the element.
-    ("let v = made(9); let mut s = 0; for x in v { s += k(x); } reuse(); for i in 0..v.len() { s += k(v[i]); } s + all(v)", 108),
+    (
+        "let v = made(9); let mut s = 0; for x in v { s += k(x); } reuse(); for i in 0..v.len() { s += k(v[i]); } s + all(v)",
+        108,
+    ),
     // A loop gives the elements that were there at its start.
-    ("let mut v = made(4); let mut s = 0; for x in v { if v.len() < 9 { v.push(new(7)); v[3] = new(1); } s = s * 10 + k(x); } reuse(); s * 100 + all(v)", 12332),
-    ("let mut v = made(4); let mut s = 0; for x in v { add(mut v, 2); s = s * 10 + k(x); } reuse(); s * 100 + all(v)", 12314),
-    ("let v = made(4); let f = |i| k(v[i]) + v.len(); let s = f(3) * 10 + f(1); reuse(); s * 10 + all(v)", 756),
-    ("let v = made(4); let w = v; reuse(); all(w) * 10 + k(v[2])", 62),
+    (
+        "let mut v = made(4); let mut s = 0; for x in v { if v.len() < 9 { v.push(new(7)); v[3] = new(1); } s = s * 10 + k(x); } reuse(); s * 100 + all(v)",
+        12332,
+    ),
+    (
+        "let mut v = made(4); let mut s = 0; for x in v { add(mut v, 2); s = s * 10 + k(x); } reuse(); s * 100 + all(v)",
+        12314,
+    ),
+    (
+        "let v = made(4); let f = |i| k(v[i]) + v.len(); let s = f(3) * 10 + f(1); reuse(); s * 10 + all(v)",
+        756,
+    ),
+    (
+        "let v = made(4); let w = v; reuse(); all(w) * 10 + k(v[2])",
+        62,
+    ),
     // Literals, arguments and results.
-    ("let v: Vec<T> = [new(3), new(1), new(2)]; reuse(); k(v[0]) * 100 + k(v[1]) * 10 + k(v[2])", 312),
-    ("let a = new(4); let v: Vec<T> = [a, new(5)]; reuse(); k(v[0]) * 10 + all(v)", 49),
+    (
+        "let v: Vec<T> = [new(3), new(1), new(2)]; reuse(); k(v[0]) * 100 + k(v[1]) * 10 + k(v[2])",
+        312,
+    ),
+    (
+        "let a = new(4); let v: Vec<T> = [a, new(5)]; reuse(); k(v[0]) * 10 + all(v)",
+        49,
+    ),
     ("all([new(3), new(4)]) * 10 + all(made(3))", 73),
-    ("let v: Vec<T> = []; let w = if v.len() == 0 { made(3) } else { v }; reuse(); all(w)", 3),
-    ("let mut g = Vec<Vec<T>>.new(); for i in 0..4 { let v = made(i); g.push(v); } reuse(); let mut s = 0; for v in g { s = s * 10 + all(v); } s * 10 + g[2].len()", 132),
+    (
+        "let v: Vec<T> = []; let w = if v.len() == 0 { made(3) } else { v }; reuse(); all(w)",
+        3,
+    ),
+    (
+        "let mut g = Vec<Vec<T>>.new(); for i in 0..4 { let v = made(i); g.push(v); } reuse(); let mut s = 0; for v in g { s = s * 10 + all(v); } s * 10 + g[2].len()",
+        132,
+    ),
 ];
 
 const ITEMS: &str = "
@@ -303,7 +356,8 @@ fn a_borrowed_value_stays_borrowed_under_another_name() {
         "handle row(1) with Ask { ask(i) => i }",
         "let same = |i| i; call(same, x)",
     ] {
-        let source = format!("{ROWS}fn f(x: Vec<u64>) -> Vec<u64> {{ {body} }}\nfn main() -> u64 {{ 1 }}");
+        let source =
+            format!("{ROWS}fn f(x: Vec<u64>) -> Vec<u64> {{ {body} }}\nfn main() -> u64 {{ 1 }}");
         let (out, err) = cli(&source, &["check"], 2);
         assert!((out + &err).contains("borrow"), "{body}\n{err}");
     }
@@ -312,12 +366,26 @@ fn a_borrowed_value_stays_borrowed_under_another_name() {
 #[test]
 fn a_variable_gets_a_new_value_after_a_container_kept_the_old_one() {
     for (body, value) in [
-        ("let mut y = row(2); g.push(y); y = row(3); g.push(y); y = row(4); reuse(); all(g) * 10 + y.len()", "234"),
-        ("let mut y = row(0); for i in 0..5 { y.push(i); if y.len() == 2 { g.push(y); y = row(1); } } g.push(y); reuse(); all(g)", "22221"),
-        ("let mut y = row(2); y = g0[0]; let n = y.len(); y = row(n); g.push(y); reuse(); all(g) * 10 + all(g0)", "55"),
-        ("let mut y = row(1); if g0.len() > 0 { g.push(y); y = row(2); } else { y = row(3); } reuse(); all(g) * 10 + y.len()", "12"),
+        (
+            "let mut y = row(2); g.push(y); y = row(3); g.push(y); y = row(4); reuse(); all(g) * 10 + y.len()",
+            "234",
+        ),
+        (
+            "let mut y = row(0); for i in 0..5 { y.push(i); if y.len() == 2 { g.push(y); y = row(1); } } g.push(y); reuse(); all(g)",
+            "22221",
+        ),
+        (
+            "let mut y = row(2); y = g0[0]; let n = y.len(); y = row(n); g.push(y); reuse(); all(g) * 10 + all(g0)",
+            "55",
+        ),
+        (
+            "let mut y = row(1); if g0.len() > 0 { g.push(y); y = row(2); } else { y = row(3); } reuse(); all(g) * 10 + y.len()",
+            "12",
+        ),
     ] {
-        let source = format!("{ROWS}fn main() -> u64 {{ let mut g = Vec<Vec<u64>>.new(); let g0: Vec<Vec<u64>> = [row(5)]; {body} }}");
+        let source = format!(
+            "{ROWS}fn main() -> u64 {{ let mut g = Vec<Vec<u64>>.new(); let g0: Vec<Vec<u64>> = [row(5)]; {body} }}"
+        );
         runs(&source, ALL, value);
     }
 }

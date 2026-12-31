@@ -1,8 +1,8 @@
 //! A walk over the expressions of a function that knows the variables in scope and their types.
 
 use crate::ast::*;
-use crate::opt::generic_fns::{lookup, Env};
-use crate::verify::expr_ty::{vec_elem_ty, DeclaredTypes};
+use crate::opt::generic_fns::{Env, lookup};
+use crate::verify::expr_ty::{DeclaredTypes, vec_elem_ty};
 
 /// A pass overrides `expr`, `stmt` or `bind`, and calls the `walk_` function to visit the parts.
 pub(crate) trait ScopedWalk {

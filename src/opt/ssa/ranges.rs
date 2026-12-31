@@ -4,7 +4,7 @@
 //! The intervals hold together: if all values of a run so far lie in theirs, the next one does too.
 //! So they are used only after a round over the function that changes none of them.
 
-use super::alias::{vec_use, VecAliases, VecUse};
+use super::alias::{VecAliases, VecUse, vec_use};
 use super::dom::DominanceOrder;
 use super::*;
 use std::cmp::Reverse;

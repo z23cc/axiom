@@ -1,5 +1,5 @@
 use axiom::ai::semantic::protocol::Sessions;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const SOURCE: &str = "module app
 fn fee(x: u64) -> u64 { x + 1 }

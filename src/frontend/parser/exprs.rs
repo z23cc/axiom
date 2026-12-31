@@ -100,26 +100,38 @@ impl Parser {
                     if first.is_comparison() && op.is_comparison() {
                         return Err(ParseError {
                             span: self.peek().span,
-                            message: format!("chained comparisons '{}' and '{}': join separate comparisons with '&&' or use parentheses to compare a boolean result", first.as_str(), op.as_str()),
+                            message: format!(
+                                "chained comparisons '{}' and '{}': join separate comparisons with '&&' or use parentheses to compare a boolean result",
+                                first.as_str(),
+                                op.as_str()
+                            ),
                         });
                     }
                     if first != op && (first.is_bitwise() || op.is_bitwise()) {
                         return Err(ParseError {
                             span: self.peek().span,
-                            message: format!("use parentheses to group '{}' and '{}' when mixing a bitwise operator with another operator", first.as_str(), op.as_str()),
+                            message: format!(
+                                "use parentheses to group '{}' and '{}' when mixing a bitwise operator with another operator",
+                                first.as_str(),
+                                op.as_str()
+                            ),
                         });
                     }
                 }
                 if op.is_comparison() {
                     chain.arithmetic = None;
                 } else if !op.is_bitwise() {
-                    if let Some(first) = chain.arithmetic {
-                        if first.is_wrapping() != op.is_wrapping() {
-                            return Err(ParseError {
-                                span: self.peek().span,
-                                message: format!("use parentheses to group '{}' and '{}' when mixing wrapping and checked arithmetic", first.as_str(), op.as_str()),
-                            });
-                        }
+                    if let Some(first) = chain.arithmetic
+                        && first.is_wrapping() != op.is_wrapping()
+                    {
+                        return Err(ParseError {
+                            span: self.peek().span,
+                            message: format!(
+                                "use parentheses to group '{}' and '{}' when mixing wrapping and checked arithmetic",
+                                first.as_str(),
+                                op.as_str()
+                            ),
+                        });
                     }
                     chain.arithmetic = Some(op);
                 }
@@ -130,14 +142,13 @@ impl Parser {
             }
             self.bump();
             let rhs = self.parse_binary(op.level() + 1, chain)?;
-            if let Some(group) = &mut self.grouping {
-                if group.range.is_none()
-                    && (group.at == operator || group.at == self.tokens[self.pos].span.start)
-                {
-                    let mut range = self.tokens[start].span;
-                    range.end = self.tokens[self.pos - 1].span.end;
-                    group.range = Some(range);
-                }
+            if let Some(group) = &mut self.grouping
+                && group.range.is_none()
+                && (group.at == operator || group.at == self.tokens[self.pos].span.start)
+            {
+                let mut range = self.tokens[start].span;
+                range.end = self.tokens[self.pos - 1].span.end;
+                group.range = Some(range);
             }
             self.grow()?;
             let span = lhs.span();
@@ -186,16 +197,16 @@ impl Parser {
                 self.grow()?;
             }
             if self.eat(&TokenKind::Dot) {
-                if let TokenKind::Int(idx) = self.peek().kind {
-                    if idx >= 0 {
-                        let ispan = self.bump().span;
-                        expr = Expr::FieldAccess {
-                            expr: Box::new(expr),
-                            field: format!("_{}", idx),
-                            span: ispan,
-                        };
-                        continue;
-                    }
+                if let TokenKind::Int(idx) = self.peek().kind
+                    && idx >= 0
+                {
+                    let ispan = self.bump().span;
+                    expr = Expr::FieldAccess {
+                        expr: Box::new(expr),
+                        field: format!("_{}", idx),
+                        span: ispan,
+                    };
+                    continue;
                 }
                 let (field, fspan) = self.expect_ident("field or method name")?;
                 if let Expr::Var(ref base_name, bspan) = expr {
@@ -207,7 +218,7 @@ impl Parser {
                                     "use {}.{field} for the numeric limit",
                                     base_name.to_ascii_uppercase()
                                 ),
-                            })
+                            });
                         }
                         ("U64", "MAX") => {
                             expr = Expr::IntLit(u64::MAX as i128, bspan);
@@ -624,26 +635,25 @@ impl Parser {
                 self.bump();
                 if (self.original_name)(&name) == "new"
                     && matches!(self.peek().kind, TokenKind::Ident(_))
+                    && let Some((ty, variant, span)) = self.speculate(Self::constructor_head)
                 {
-                    if let Some((ty, variant, span)) = self.speculate(Self::constructor_head) {
-                        if name != "new" {
-                            self.marked_keywords.push(name);
-                        }
-                        let name = ty;
-                        if variant.is_none() && (name == "Map" || name.starts_with("Map<")) {
-                            return self.with_struct_lit(true, |p| p.parse_map_lit(name, span));
-                        }
-                        let fields = self.parse_struct_field_inits()?;
-                        return Ok(match variant {
-                            Some(variant) => Expr::VariantLit {
-                                typestate: name,
-                                variant,
-                                fields,
-                                span,
-                            },
-                            None => Expr::StructLit { name, fields, span },
-                        });
+                    if name != "new" {
+                        self.marked_keywords.push(name);
                     }
+                    let name = ty;
+                    if variant.is_none() && (name == "Map" || name.starts_with("Map<")) {
+                        return self.with_struct_lit(true, |p| p.parse_map_lit(name, span));
+                    }
+                    let fields = self.parse_struct_field_inits()?;
+                    return Ok(match variant {
+                        Some(variant) => Expr::VariantLit {
+                            typestate: name,
+                            variant,
+                            fields,
+                            span,
+                        },
+                        None => Expr::StructLit { name, fields, span },
+                    });
                 }
                 while self.eat(&TokenKind::ColonColon) {
                     let (sub, _) = self.expect_ident("qualified symbol name")?;
@@ -669,17 +679,17 @@ impl Parser {
                         span: tok.span,
                     });
                 }
-                if name == "f" {
-                    if let TokenKind::Str(raw) = self.peek().kind.clone() {
-                        let s_span = self.peek().span;
-                        if s_span.line == tok.span.line && s_span.col == tok.span.col + 1 {
-                            self.bump();
-                            let parts = self.parse_format_string_parts(&raw, s_span)?;
-                            return Ok(Expr::FormatStr {
-                                parts,
-                                span: tok.span,
-                            });
-                        }
+                if name == "f"
+                    && let TokenKind::Str(raw) = self.peek().kind.clone()
+                {
+                    let s_span = self.peek().span;
+                    if s_span.line == tok.span.line && s_span.col == tok.span.col + 1 {
+                        self.bump();
+                        let parts = self.parse_format_string_parts(&raw, s_span)?;
+                        return Ok(Expr::FormatStr {
+                            parts,
+                            span: tok.span,
+                        });
                     }
                 }
                 // Function call
@@ -1099,7 +1109,9 @@ impl Parser {
                     self.expect_gt()?;
                     if !self.check(&TokenKind::Dot) {
                         return Err(ParseError {
-                            message: format!("expected '.Variant' after type arguments in pattern; use '{ts}.Variant' to select a variant"),
+                            message: format!(
+                                "expected '.Variant' after type arguments in pattern; use '{ts}.Variant' to select a variant"
+                            ),
                             span: self.peek().span,
                         });
                     }
@@ -1132,7 +1144,9 @@ impl Parser {
                             None => "omit `(_)` to match only the tag".into(),
                         };
                         return Err(ParseError {
-                            message: format!("{hint}. Parentheses only extract the payload of Option.Some, Result.Ok or Result.Err"),
+                            message: format!(
+                                "{hint}. Parentheses only extract the payload of Option.Some, Result.Ok or Result.Err"
+                            ),
                             span,
                         });
                     }

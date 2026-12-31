@@ -203,10 +203,11 @@ impl Parser {
 /// The type `name<args>`. Every such type of the parser comes from here: a type has to be the same
 /// when its printed text is parsed again.
 pub(super) fn generic_type(name: String, args: &[TypeExpr]) -> TypeExpr {
-    if let [TypeExpr::Named(single)] = args {
-        if !single.contains('<') && !single.contains("::") {
-            return TypeExpr::Typestate(name, single.clone());
-        }
+    if let [TypeExpr::Named(single)] = args
+        && !single.contains('<')
+        && !single.contains("::")
+    {
+        return TypeExpr::Typestate(name, single.clone());
     }
     let args: Vec<_> = args.iter().map(TypeExpr::display).collect();
     TypeExpr::Named(format!("{name}<{}>", args.join(",")))

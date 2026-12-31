@@ -1,5 +1,5 @@
 //! Classify actual parser output. No token or source substring counts.
-use super::index::{walk, walk_block, Node};
+use super::index::{Node, walk, walk_block};
 use crate::ast::*;
 use crate::{fmt, parser::parse_module};
 use std::collections::BTreeSet;

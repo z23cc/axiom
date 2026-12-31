@@ -8,7 +8,7 @@
 //!
 //! A map with `str` keys owns copies of them.
 
-use super::{memory, RtHelper, WasmAsm};
+use super::{RtHelper, WasmAsm, memory};
 use crate::backend::codegen_wasm::{VAL_I32, VAL_I64};
 
 const HEADER_BYTES: i64 = 24;

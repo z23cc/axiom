@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 
 const PAIR: &str = include_str!("../examples/compare_exchange/pair.ax");
 

@@ -1,7 +1,7 @@
 use regex::Regex;
 use serde_json::{json, value::RawValue};
 use std::collections::BTreeMap;
-use std::ffi::{c_char, CStr};
+use std::ffi::{CStr, c_char};
 use std::io;
 use std::sync::Mutex;
 use unicode_segmentation::UnicodeSegmentation;
@@ -10,58 +10,66 @@ type Str = *const c_char;
 
 // All inputs are borrowed, NUL-terminated Axiom strings valid for this call.
 unsafe fn read<'a>(ptr: Str) -> Option<&'a str> {
-    if ptr.is_null() {
-        return None;
+    unsafe {
+        if ptr.is_null() {
+            return None;
+        }
+        CStr::from_ptr(ptr)
+            .to_str()
+            .ok()
+            .filter(|s| s.len() <= i32::MAX as usize)
     }
-    CStr::from_ptr(ptr)
-        .to_str()
-        .ok()
-        .filter(|s| s.len() <= i32::MAX as usize)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn utf8_count(text: Str) -> i32 {
-    read(text).map_or(-1, |s| s.chars().count() as i32)
+    unsafe { read(text).map_or(-1, |s| s.chars().count() as i32) }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn grapheme_count(text: Str) -> i32 {
-    read(text).map_or(-1, |s| s.graphemes(true).count() as i32)
+    unsafe { read(text).map_or(-1, |s| s.graphemes(true).count() as i32) }
 }
 
 unsafe fn at(text: Str, offset: i32, f: impl FnOnce(char) -> i32) -> i32 {
-    let Some(s) = read(text) else { return -1 };
-    match s.get(offset as usize..) {
-        None => -1,
-        Some(tail) => tail.chars().next().map_or(-2, f),
+    unsafe {
+        let Some(s) = read(text) else { return -1 };
+        match s.get(offset as usize..) {
+            None => -1,
+            Some(tail) => tail.chars().next().map_or(-2, f),
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn utf8_scalar(text: Str, offset: i32) -> i32 {
-    at(text, offset, |c| c as i32)
+    unsafe { at(text, offset, |c| c as i32) }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn utf8_next(text: Str, offset: i32) -> i32 {
-    at(text, offset, |c| offset + c.len_utf8() as i32)
+    unsafe { at(text, offset, |c| offset + c.len_utf8() as i32) }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn regex_find(pattern: Str, text: Str) -> i32 {
-    let (Some(p), Some(s)) = (read(pattern), read(text)) else {
-        return -1;
-    };
-    let Ok(re) = Regex::new(p) else { return -1 };
-    re.find(s).map_or(-2, |m| m.start() as i32)
+    unsafe {
+        let (Some(p), Some(s)) = (read(pattern), read(text)) else {
+            return -1;
+        };
+        let Ok(re) = Regex::new(p) else { return -1 };
+        re.find(s).map_or(-2, |m| m.start() as i32)
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn regex_match(pattern: Str, text: Str) -> i32 {
-    match regex_find(pattern, text) {
-        -1 => -1,
-        -2 => 0,
-        _ => 1,
+    unsafe {
+        match regex_find(pattern, text) {
+            -1 => -1,
+            -2 => 0,
+            _ => 1,
+        }
     }
 }
 
@@ -113,26 +121,28 @@ fn emit(mut record: String) -> i32 {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn log_json(level: Str, message: Str, fields: Str) -> i32 {
-    let (Some(level), Some(message), Some(fields)) = (read(level), read(message), read(fields))
-    else {
-        return -1;
-    };
-    let Ok(fields) = serde_json::from_str::<&RawValue>(fields) else {
-        return -1;
-    };
-    if level.trim().is_empty() || !fields.get().starts_with('{') {
-        return -1;
+    unsafe {
+        let (Some(level), Some(message), Some(fields)) = (read(level), read(message), read(fields))
+        else {
+            return -1;
+        };
+        let Ok(fields) = serde_json::from_str::<&RawValue>(fields) else {
+            return -1;
+        };
+        if level.trim().is_empty() || !fields.get().starts_with('{') {
+            return -1;
+        }
+        // Valid JSON has no literal CR/LF inside strings. Keep numeric tokens
+        // intact while folding pretty-printed objects into one log line.
+        let fields = fields.get().replace(['\r', '\n'], "");
+        emit(format!(
+            r#"{{"level":{},"message":{},"fields":{fields}}}"#,
+            json!(level),
+            json!(message)
+        ))
     }
-    // Valid JSON has no literal CR/LF inside strings. Keep numeric tokens
-    // intact while folding pretty-printed objects into one log line.
-    let fields = fields.get().replace(['\r', '\n'], "");
-    emit(format!(
-        r#"{{"level":{},"message":{},"fields":{fields}}}"#,
-        json!(level),
-        json!(message)
-    ))
 }
 
 #[derive(Default)]
@@ -146,33 +156,37 @@ static METRICS: Mutex<Metrics> = Mutex::new(Metrics {
     gauges: BTreeMap::new(),
 });
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn counter_add(name: Str, delta: i32) -> i32 {
-    let Some(name) = read(name) else { return -1 };
-    let Ok(mut m) = METRICS.lock() else { return -2 };
-    if name.trim().is_empty() || delta < 0 || m.gauges.contains_key(name) {
-        return -1;
+    unsafe {
+        let Some(name) = read(name) else { return -1 };
+        let Ok(mut m) = METRICS.lock() else { return -2 };
+        if name.trim().is_empty() || delta < 0 || m.gauges.contains_key(name) {
+            return -1;
+        }
+        let value = m.counters.entry(name.into()).or_default();
+        let Some(next) = value.checked_add(delta.into()) else {
+            return -1;
+        };
+        *value = next;
+        0
     }
-    let value = m.counters.entry(name.into()).or_default();
-    let Some(next) = value.checked_add(delta.into()) else {
-        return -1;
-    };
-    *value = next;
-    0
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn gauge_set(name: Str, value: i32) -> i32 {
-    let Some(name) = read(name) else { return -1 };
-    let Ok(mut m) = METRICS.lock() else { return -2 };
-    if name.trim().is_empty() || m.counters.contains_key(name) {
-        return -1;
+    unsafe {
+        let Some(name) = read(name) else { return -1 };
+        let Ok(mut m) = METRICS.lock() else { return -2 };
+        if name.trim().is_empty() || m.counters.contains_key(name) {
+            return -1;
+        }
+        m.gauges.insert(name.into(), value);
+        0
     }
-    m.gauges.insert(name.into(), value);
-    0
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn metrics_emit() -> i32 {
     let record = {
         let Ok(m) = METRICS.lock() else { return -2 };

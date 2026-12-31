@@ -1,4 +1,4 @@
-use crate::doc::{diagnostics, quality, Index};
+use crate::doc::{Index, diagnostics, quality};
 use serde_json::json;
 use std::path::Path;
 

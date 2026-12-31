@@ -1,9 +1,8 @@
 //! A vector of structs gives the same values and faults on every engine, and leaves no
 //! allocation. The compiled engines keep a vector for each field.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{runs, ENGINES};
+use crate::engines;
+use crate::support;
+use engines::{ENGINES, runs};
 use support::cli;
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
@@ -12,33 +11,96 @@ const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
 /// `a`, and `k` makes 1, 2 and 3 of them.
 const FORMS: &[(&str, u64)] = &[
     // Reads.
-    ("let v = [new P { a: A, n: 4 }, new P { a: B, n: 5 }]; k(v[1].a) * 10 + v.get(0).n", 24),
-    ("let v = [new P { a: A, n: 4 }, new P { a: B, n: 5 }]; let p = v[1]; k(p.a) * 10 + p.n", 25),
+    (
+        "let v = [new P { a: A, n: 4 }, new P { a: B, n: 5 }]; k(v[1].a) * 10 + v.get(0).n",
+        24,
+    ),
+    (
+        "let v = [new P { a: A, n: 4 }, new P { a: B, n: 5 }]; let p = v[1]; k(p.a) * 10 + p.n",
+        25,
+    ),
     ("let v = [new P { a: C, n: 4 }]; let x: T = v[0].a; k(x)", 3),
-    ("let v = [new Q { p: new P { a: B, n: 4 }, m: 6 }]; let q = v[0]; k(v[0].p.a) * 100 + k(q.p.a) * 10 + q.m", 226),
+    (
+        "let v = [new Q { p: new P { a: B, n: 4 }, m: 6 }]; let q = v[0]; k(v[0].p.a) * 100 + k(q.p.a) * 10 + q.m",
+        226,
+    ),
     // A write computes all new values before it stores the first one.
-    ("let mut v = [new P { a: A, n: 4 }, new P { a: B, n: 5 }]; v[0] = new P { n: v[1].n, a: v[1].a }; v[1] = new P { a: C, n: v[0].n + 1 }; at(v, 0) * 100 + at(v, 1)", 2536),
-    ("let mut v = [new D { a: A, b: B }]; v[0] = new D { a: v[0].b, b: v[0].a }; k(v[0].a) * 10 + k(v[0].b)", 21),
-    ("let mut v: Vec<P> = Vec.new(); v.push(new P { a: A, n: 4 }); v.push(v[0]); let p = v[1]; v.set(0, new P { a: B, n: 9 }); v.push(p); at(v, 0) * 100 + at(v, 2)", 2914),
-    ("let mut v = [new P { a: A, n: 4 }]; let mut p = v[0]; p.a = C; p.n += 3; let was = at(v, 0); v[0] = p; was * 100 + at(v, 0)", 1437),
-    ("let mut v = Vec<P>.new(); for i in 0..5 { v.push(new P { a: if i == 3 { B } else { A }, n: v.len() }); } at(v, 3) * 100 + at(v, 4)", 2314),
+    (
+        "let mut v = [new P { a: A, n: 4 }, new P { a: B, n: 5 }]; v[0] = new P { n: v[1].n, a: v[1].a }; v[1] = new P { a: C, n: v[0].n + 1 }; at(v, 0) * 100 + at(v, 1)",
+        2536,
+    ),
+    (
+        "let mut v = [new D { a: A, b: B }]; v[0] = new D { a: v[0].b, b: v[0].a }; k(v[0].a) * 10 + k(v[0].b)",
+        21,
+    ),
+    (
+        "let mut v: Vec<P> = Vec.new(); v.push(new P { a: A, n: 4 }); v.push(v[0]); let p = v[1]; v.set(0, new P { a: B, n: 9 }); v.push(p); at(v, 0) * 100 + at(v, 2)",
+        2914,
+    ),
+    (
+        "let mut v = [new P { a: A, n: 4 }]; let mut p = v[0]; p.a = C; p.n += 3; let was = at(v, 0); v[0] = p; was * 100 + at(v, 0)",
+        1437,
+    ),
+    (
+        "let mut v = Vec<P>.new(); for i in 0..5 { v.push(new P { a: if i == 3 { B } else { A }, n: v.len() }); } at(v, 3) * 100 + at(v, 4)",
+        2314,
+    ),
     // A loop over the elements sees the vector as it was.
-    ("let v = mk(3); let mut s = 0; for p in v { s = s * 10 + k(p.a) + p.n; } s", 234),
-    ("let mut v = mk(3); let mut s = 0; for p in v { v[2] = new P { a: C, n: 9 }; v.push(p); s = s * 10 + k(p.a) + p.n; } s * 100 + at(v, 2)", 23439),
-    ("let mut v = mk(3); let mut i = 0; for p in v { v[i] = new P { a: C, n: p.n }; i += k(p.a); } at(v, 0) + at(v, 2)", 64),
-    ("let read_v = mk(4); let mut s = 0; for i in 0..read_v.len() { if i == 1 { continue; } if i == 3 { break; } s += at(read_v, i); } s", 24),
+    (
+        "let v = mk(3); let mut s = 0; for p in v { s = s * 10 + k(p.a) + p.n; } s",
+        234,
+    ),
+    (
+        "let mut v = mk(3); let mut s = 0; for p in v { v[2] = new P { a: C, n: 9 }; v.push(p); s = s * 10 + k(p.a) + p.n; } s * 100 + at(v, 2)",
+        23439,
+    ),
+    (
+        "let mut v = mk(3); let mut i = 0; for p in v { v[i] = new P { a: C, n: p.n }; i += k(p.a); } at(v, 0) + at(v, 2)",
+        64,
+    ),
+    (
+        "let read_v = mk(4); let mut s = 0; for i in 0..read_v.len() { if i == 1 { continue; } if i == 3 { break; } s += at(read_v, i); } s",
+        24,
+    ),
     // Arguments and results.
-    ("let mut x = 3; tens(x, [new P { a: A, n: next(mut x) }]) * 10 + x", 344),
+    (
+        "let mut x = 3; tens(x, [new P { a: A, n: next(mut x) }]) * 10 + x",
+        344,
+    ),
     ("sum(mk(3)) * 100 + sum([new P { a: C, n: 4 }])", 303),
-    ("let mut v = mk(1); add(mut v, C); add(mut v, B); at(v, 1) * 100 + at(v, 2)", 3727),
-    ("let v = mk(2); let p = first(v); k(p.a) * 100 + v[0].plus(v)", 104),
-    ("let v = either(0, 3); let w = either(1, 3); let u = either(2, 3); v.len() * 100 + w.len() * 10 + u.len()", 313),
-    ("let c = mk(2).len(); let v = if c == 2 { mk(3) } else { [new P { a: C, n: 1 }] }; let w = match c { 0 => mk(1), let n => mk(n + 2) }; v.len() * 10 + w.len()", 34),
-    ("let v = mk(2); let f = |i| k(v[i].a) * 10 + v[i].n; f(0) * 100 + f(1)", 1112),
+    (
+        "let mut v = mk(1); add(mut v, C); add(mut v, B); at(v, 1) * 100 + at(v, 2)",
+        3727,
+    ),
+    (
+        "let v = mk(2); let p = first(v); k(p.a) * 100 + v[0].plus(v)",
+        104,
+    ),
+    (
+        "let v = either(0, 3); let w = either(1, 3); let u = either(2, 3); v.len() * 100 + w.len() * 10 + u.len()",
+        313,
+    ),
+    (
+        "let c = mk(2).len(); let v = if c == 2 { mk(3) } else { [new P { a: C, n: 1 }] }; let w = match c { 0 => mk(1), let n => mk(n + 2) }; v.len() * 10 + w.len()",
+        34,
+    ),
+    (
+        "let v = mk(2); let f = |i| k(v[i].a) * 10 + v[i].n; f(0) * 100 + f(1)",
+        1112,
+    ),
     // Other variables with the same name.
-    ("let v = mk(2); let x = at(v, 1); if x > 0 { let v = [new D { a: B, b: C }]; if k(v[0].b) == 0 { return 0; } } let v = [7, 8]; v[0] * 100 + x", 712),
-    ("let v = mk(2); let p = [new D { a: C, b: B }]; let mut s = 0; for p in v { s += p.n; } s * 10 + k(p[0].a)", 33),
-    ("let v = mk(2); let mut s = 0; for p in v { s = s * 10 + match new E.X { n: 6 } { E.X as item => item.n, E.Y => k(p.a) }; } s", 66),
+    (
+        "let v = mk(2); let x = at(v, 1); if x > 0 { let v = [new D { a: B, b: C }]; if k(v[0].b) == 0 { return 0; } } let v = [7, 8]; v[0] * 100 + x",
+        712,
+    ),
+    (
+        "let v = mk(2); let p = [new D { a: C, b: B }]; let mut s = 0; for p in v { s += p.n; } s * 10 + k(p[0].a)",
+        33,
+    ),
+    (
+        "let v = mk(2); let mut s = 0; for p in v { s = s * 10 + match new E.X { n: 6 } { E.X as item => item.n, E.Y => k(p.a) }; } s",
+        66,
+    ),
 ];
 
 const ITEMS: &str = "

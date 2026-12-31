@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 
 fn rejects_unknown_type(items: &str) {
     let source = format!("module signatures\n{items}\nfn main() -> u64 {{ 0 }}");

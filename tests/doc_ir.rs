@@ -1,10 +1,7 @@
-#[path = "support/process.rs"]
-mod process;
-#[allow(dead_code)]
-#[path = "support/temp.rs"]
-mod temp;
+use crate::support::process;
+use crate::temp;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{fs, path::Path, process::Command};
 
 const GUIDE: &str = r#"module guide
@@ -63,10 +60,12 @@ fn file_index_preserves_markdown_examples_and_function_metadata() {
     assert_eq!(f["id"], "fn-guide-identity");
     assert_eq!(f["source"]["file"], "main.ax");
     assert_eq!(f["source"]["line"], 6);
-    assert!(f["signature"]
-        .as_str()
-        .unwrap()
-        .contains("identity(x: u64)"));
+    assert!(
+        f["signature"]
+            .as_str()
+            .unwrap()
+            .contains("identity(x: u64)")
+    );
     let docs = f["docs"].as_str().unwrap();
     assert!(docs.contains("Returns `x` <unchanged> & intact."), "{docs}");
     assert!(docs.contains("```axiom"), "{docs}");

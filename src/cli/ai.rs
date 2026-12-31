@@ -12,8 +12,8 @@ use crate::oracle::{
     render_debug_trace_json, render_perf_explain_human, render_perf_explain_json,
     render_workspace_context_pack_json, trace_module_counterexamples, workspace_pack,
 };
-use crate::patch::{apply_patch, render_patch_json, PatchOp};
-use crate::rewrite::{write_output, write_sources, SourceChange};
+use crate::patch::{PatchOp, apply_patch, render_patch_json};
+use crate::rewrite::{SourceChange, write_output, write_sources};
 use crate::superopt::read_module;
 use crate::workspace::load_workspace;
 use std::fs;
@@ -171,11 +171,11 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 eprintln!("bindgen error: {}: {e}", path.display());
                 process::exit(1);
             });
-            if let Some(out_path) = flag_val(args, "-o").filter(|_| rep.tier0_verified) {
-                if let Err(e) = write_output(Path::new(&out_path), &rep.axiom_source) {
-                    eprintln!("{e}");
-                    process::exit(1);
-                }
+            if let Some(out_path) = flag_val(args, "-o").filter(|_| rep.tier0_verified)
+                && let Err(e) = write_output(Path::new(&out_path), &rep.axiom_source)
+            {
+                eprintln!("{e}");
+                process::exit(1);
             }
             if json_flag {
                 println!("{}", crate::ai::bindgen::render_bindgen_json(&rep));
@@ -197,7 +197,9 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
         }
         "audit-diff" => {
             if args.len() < 4 {
-                eprintln!("usage: axiom audit-diff <old.ax|dir> <new.ax|dir> [--mem] [--perf] [--strength] [--json]");
+                eprintln!(
+                    "usage: axiom audit-diff <old.ax|dir> <new.ax|dir> [--mem] [--perf] [--strength] [--json]"
+                );
                 process::exit(1);
             }
             match acp::audit_diff_command(&args[2..]) {
@@ -744,10 +746,8 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                     }
                 }
             }
-            if !json_flag {
-                if let Some(runs) = runs {
-                    acp::holes::print_samples(&runs);
-                }
+            if !json_flag && let Some(runs) = runs {
+                acp::holes::print_samples(&runs);
             }
         }
         "audit" => {

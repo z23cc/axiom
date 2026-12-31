@@ -23,7 +23,7 @@ use closed_form::{bin, try_synthesize_closed_form_loop};
 use const_prop::{count_self_calls_in_block, propagate_copies_and_constants};
 use gpu_fusion::optimize_block;
 use matrix_pow::{try_synthesize_fib_matrix_fast_pow, try_synthesize_linear_recurrence_fast_pow};
-use u64_scope::{u64_fns, U64Scope};
+use u64_scope::{U64Scope, u64_fns};
 
 #[derive(Debug, Clone, Default)]
 pub struct OptStats {
@@ -241,10 +241,10 @@ impl<'e> EGraph<'e> {
                 match *node {
                     ENode::Add(a, b) => {
                         // Constant folding
-                        if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b)) {
-                            if let Some(s) = ca.checked_add(cb).filter(|&v| v <= u64::MAX as i128) {
-                                merges.push((*cid, ENode::Const(s)));
-                            }
+                        if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b))
+                            && let Some(s) = ca.checked_add(cb).filter(|&v| v <= u64::MAX as i128)
+                        {
+                            merges.push((*cid, ENode::Const(s)));
                         }
                         // Identity: x + 0 == x
                         if self.const_val(b) == Some(0) {
@@ -256,20 +256,17 @@ impl<'e> EGraph<'e> {
                         // Commutativity
                         merges.push((*cid, ENode::Add(b, a)));
                         // Associative constant folding: (x + c1) + c2 => x + (c1 + c2)
-                        if let Some(c2) = self.const_val(b) {
-                            if let Some(anodes) = self.classes.get(&a).cloned() {
-                                for an in anodes {
-                                    if let ENode::Add(x, y) = an {
-                                        if let Some(c1) = self.const_val(y) {
-                                            if let Some(s) = c1
-                                                .checked_add(c2)
-                                                .filter(|&v| v <= u64::MAX as i128)
-                                            {
-                                                let cs = self.add(ENode::Const(s));
-                                                merges.push((*cid, ENode::Add(x, cs)));
-                                            }
-                                        }
-                                    }
+                        if let Some(c2) = self.const_val(b)
+                            && let Some(anodes) = self.classes.get(&a).cloned()
+                        {
+                            for an in anodes {
+                                if let ENode::Add(x, y) = an
+                                    && let Some(c1) = self.const_val(y)
+                                    && let Some(s) =
+                                        c1.checked_add(c2).filter(|&v| v <= u64::MAX as i128)
+                                {
+                                    let cs = self.add(ENode::Const(s));
+                                    merges.push((*cid, ENode::Add(x, cs)));
                                 }
                             }
                         }
@@ -304,12 +301,11 @@ impl<'e> EGraph<'e> {
                         }
                     }
                     ENode::Sub(a, b) => {
-                        if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b)) {
-                            if let Some(d) = ca.checked_sub(cb) {
-                                if d >= 0 {
-                                    merges.push((*cid, ENode::Const(d)));
-                                }
-                            }
+                        if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b))
+                            && let Some(d) = ca.checked_sub(cb)
+                            && d >= 0
+                        {
+                            merges.push((*cid, ENode::Const(d)));
                         }
                         if self.const_val(b) == Some(0) {
                             direct_unions.push((*cid, a));
@@ -319,10 +315,10 @@ impl<'e> EGraph<'e> {
                         }
                     }
                     ENode::Mul(a, b) => {
-                        if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b)) {
-                            if let Some(p) = ca.checked_mul(cb).filter(|&v| v <= u64::MAX as i128) {
-                                merges.push((*cid, ENode::Const(p)));
-                            }
+                        if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b))
+                            && let Some(p) = ca.checked_mul(cb).filter(|&v| v <= u64::MAX as i128)
+                        {
+                            merges.push((*cid, ENode::Const(p)));
                         }
                         if self.const_val(b) == Some(0) || self.const_val(a) == Some(0) {
                             merges.push((*cid, ENode::Const(0)));
@@ -335,39 +331,37 @@ impl<'e> EGraph<'e> {
                         }
                         merges.push((*cid, ENode::Mul(b, a)));
                         // Strength reduction: x * 2^k => x << k (6 cycles -> 1 cycle!)
-                        if let Some(c) = self.const_val(b) {
-                            if c > 1 && (c & (c - 1)) == 0 {
-                                let shift = c.trailing_zeros() as i128;
-                                if shift <= 63 && self.fits_before_shift(a, shift as u32) {
-                                    let cs = self.add(ENode::Const(shift));
-                                    merges.push((*cid, ENode::Shl(a, cs)));
-                                }
+                        if let Some(c) = self.const_val(b)
+                            && c > 1
+                            && (c & (c - 1)) == 0
+                        {
+                            let shift = c.trailing_zeros() as i128;
+                            if shift <= 63 && self.fits_before_shift(a, shift as u32) {
+                                let cs = self.add(ENode::Const(shift));
+                                merges.push((*cid, ENode::Shl(a, cs)));
                             }
                         }
                         // Associative constant folding: (x * c1) * c2 => x * (c1 * c2)
-                        if let Some(c2) = self.const_val(b) {
-                            if let Some(anodes) = self.classes.get(&a).cloned() {
-                                for an in anodes {
-                                    if let ENode::Mul(x, y) = an {
-                                        if let Some(c1) = self.const_val(y) {
-                                            if let Some(p) = c1
-                                                .checked_mul(c2)
-                                                .filter(|&v| v <= u64::MAX as i128)
-                                            {
-                                                let cp = self.add(ENode::Const(p));
-                                                merges.push((*cid, ENode::Mul(x, cp)));
-                                            }
-                                        }
-                                    }
+                        if let Some(c2) = self.const_val(b)
+                            && let Some(anodes) = self.classes.get(&a).cloned()
+                        {
+                            for an in anodes {
+                                if let ENode::Mul(x, y) = an
+                                    && let Some(c1) = self.const_val(y)
+                                    && let Some(p) =
+                                        c1.checked_mul(c2).filter(|&v| v <= u64::MAX as i128)
+                                {
+                                    let cp = self.add(ENode::Const(p));
+                                    merges.push((*cid, ENode::Mul(x, cp)));
                                 }
                             }
                         }
                     }
                     ENode::Div(a, b) => {
-                        if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b)) {
-                            if cb != 0 {
-                                merges.push((*cid, ENode::Const(ca / cb)));
-                            }
+                        if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b))
+                            && cb != 0
+                        {
+                            merges.push((*cid, ENode::Const(ca / cb)));
                         }
                         if self.const_val(b) == Some(1) {
                             direct_unions.push((*cid, a));
@@ -378,31 +372,34 @@ impl<'e> EGraph<'e> {
                             merges.push((*cid, ENode::Const(0)));
                         }
                         // Strength reduction: x / 2^k => x >> k (24 cycles -> 1 cycle!)
-                        if let Some(c) = self.const_val(b) {
-                            if c > 1 && (c & (c - 1)) == 0 {
-                                let shift = c.trailing_zeros() as i128;
-                                if shift <= 60 {
-                                    let cs = self.add(ENode::Const(shift));
-                                    merges.push((*cid, ENode::Shr(a, cs)));
-                                }
+                        if let Some(c) = self.const_val(b)
+                            && c > 1
+                            && (c & (c - 1)) == 0
+                        {
+                            let shift = c.trailing_zeros() as i128;
+                            if shift <= 60 {
+                                let cs = self.add(ENode::Const(shift));
+                                merges.push((*cid, ENode::Shr(a, cs)));
                             }
                         }
                     }
                     ENode::Mod(a, b) => {
-                        if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b)) {
-                            if cb != 0 {
-                                merges.push((*cid, ENode::Const(ca % cb)));
-                            }
+                        if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b))
+                            && cb != 0
+                        {
+                            merges.push((*cid, ENode::Const(ca % cb)));
                         }
                         if self.const_val(b) == Some(1) {
                             merges.push((*cid, ENode::Const(0)));
                         }
                         // Strength reduction: x % 2^k => x & (2^k - 1) (24 cycles -> 1 cycle!)
-                        if let Some(c) = self.const_val(b) {
-                            if c > 1 && (c & (c - 1)) == 0 && c <= (1i128 << 60) {
-                                let mask = self.add(ENode::Const(c - 1));
-                                merges.push((*cid, ENode::BitAnd(a, mask)));
-                            }
+                        if let Some(c) = self.const_val(b)
+                            && c > 1
+                            && (c & (c - 1)) == 0
+                            && c <= (1i128 << 60)
+                        {
+                            let mask = self.add(ENode::Const(c - 1));
+                            merges.push((*cid, ENode::BitAnd(a, mask)));
                         }
                     }
                     ENode::BitAnd(a, b) => {
@@ -968,28 +965,27 @@ fn collect_pure_scalar_fns(m: &Module) -> BTreeMap<String, PureFn> {
     };
     let mut pure = BTreeMap::new();
     for item in &m.items {
-        if let Item::Fn(f) = item {
-            if f.type_params.is_empty()
-                && f.uses.is_empty()
-                && f.fails.is_empty()
-                && f.tier != Tier::Gpu
-                && matches!(
-                    f.ret_ty,
-                    TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64 | TypeExpr::Bool
-                )
-                && f.params.iter().all(|p| {
-                    // A channel changes without `mut`: every holder may send and receive.
-                    let is_channel =
-                        matches!(&p.ty, TypeExpr::Named(n) if parse_channel_elem_ty(n).is_some());
-                    p.mode == ParamMode::Read && !is_channel
-                })
-            {
-                let pure_fn = PureFn {
-                    ret_ty: f.ret_ty.clone(),
-                    reads_container: f.params.iter().map(reads_container).collect(),
-                };
-                pure.insert(f.name.clone(), pure_fn);
-            }
+        if let Item::Fn(f) = item
+            && f.type_params.is_empty()
+            && f.uses.is_empty()
+            && f.fails.is_empty()
+            && f.tier != Tier::Gpu
+            && matches!(
+                f.ret_ty,
+                TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64 | TypeExpr::Bool
+            )
+            && f.params.iter().all(|p| {
+                // A channel changes without `mut`: every holder may send and receive.
+                let is_channel =
+                    matches!(&p.ty, TypeExpr::Named(n) if parse_channel_elem_ty(n).is_some());
+                p.mode == ParamMode::Read && !is_channel
+            })
+        {
+            let pure_fn = PureFn {
+                ret_ty: f.ret_ty.clone(),
+                reads_container: f.params.iter().map(reads_container).collect(),
+            };
+            pure.insert(f.name.clone(), pure_fn);
         }
     }
     // Propagate exclusions backwards. A cycle stays pure unless it
@@ -1570,34 +1566,40 @@ fn take_fixed_reduction(
     changes: &LoopChanges,
     counter: &mut usize,
 ) -> Option<Vec<Stmt>> {
-    let [Stmt::Let {
-        mutable: true,
-        name,
-        ty,
-        value: seed,
-        span,
-    }, Stmt::ForRange {
-        var,
-        start,
-        end,
-        body: inner,
-        ..
-    }, ..] = body.stmts.as_mut_slice()
+    let [
+        Stmt::Let {
+            mutable: true,
+            name,
+            ty,
+            value: seed,
+            span,
+        },
+        Stmt::ForRange {
+            var,
+            start,
+            end,
+            body: inner,
+            ..
+        },
+        ..,
+    ] = body.stmts.as_mut_slice()
     else {
         return None;
     };
-    let [Stmt::Assign {
-        target: LValue::Var(target, _),
-        op: AssignOp::AddAssign | AssignOp::SubAssign,
-        value:
-            Expr::MethodCall {
-                receiver,
-                method,
-                args,
-                ..
-            },
-        ..
-    }] = inner.stmts.as_mut_slice()
+    let [
+        Stmt::Assign {
+            target: LValue::Var(target, _),
+            op: AssignOp::AddAssign | AssignOp::SubAssign,
+            value:
+                Expr::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                    ..
+                },
+            ..
+        },
+    ] = inner.stmts.as_mut_slice()
     else {
         return None;
     };
@@ -1904,18 +1906,30 @@ fn leaf(x: u64) -> u64 { match x { 0 => 1, _ => 2, } }
     fn a_loop_can_change_one_vector_and_keep_a_call_on_another_one() {
         for (body, hoisted) in [
             ("let w = Vec.new(); let mut v = Vec.new(); LOOP", 1),
-            ("let mut w = Vec.new(); w.push(1); let n = size(w); let mut v = Vec.new(); LOOP w.len()", 1),
-            ("let w = Vec.new(); let mut v = Vec.new(); LOOP w.__drop();", 1),
+            (
+                "let mut w = Vec.new(); w.push(1); let n = size(w); let mut v = Vec.new(); LOOP w.len()",
+                1,
+            ),
+            (
+                "let w = Vec.new(); let mut v = Vec.new(); LOOP w.__drop();",
+                1,
+            ),
             // `w` can be another name of `v`.
             ("let mut w = Vec.new(); let mut v = w; LOOP", 0),
             ("let w = Vec.new(); let mut v = Vec.new(); v = w; LOOP", 0),
             ("let w = Vec.new(); let mut v = same(w); LOOP", 0),
-            ("let w = Vec.new(); let p = new P { v: w }; let mut v = p.v; LOOP", 0),
+            (
+                "let w = Vec.new(); let p = new P { v: w }; let mut v = p.v; LOOP",
+                0,
+            ),
             ("let mut v = Vec.new(); let w = v; LOOP", 0),
             ("let mut v = Vec.new(); let w = same(v); LOOP", 0),
             ("let mut w = Vec.new(); let mut v = w.slice(0, 1); LOOP", 0),
             ("let w = p; let mut v = Vec.new(); LOOP", 0),
-            ("let w = Vec.new(); let mut v = Vec.new(); for i in 0..9 { w.push(size(w)); }", 0),
+            (
+                "let w = Vec.new(); let mut v = Vec.new(); for i in 0..9 { w.push(size(w)); }",
+                0,
+            ),
         ] {
             let body = body.replace("LOOP", "for i in 0..9 { v.push(size(w)); }");
             let source = format!(

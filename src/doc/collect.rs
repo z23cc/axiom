@@ -1,5 +1,5 @@
 //! Source-ordered API declarations shared by reference pages and the document index.
-use super::{examples, metadata, Metadata, Source, Symbol};
+use super::{Metadata, Source, Symbol, examples, metadata};
 use crate::ast::{Item, Span};
 use crate::frontend::namespaces::{base_type, is_private};
 use crate::workspace::LoadedWorkspace;

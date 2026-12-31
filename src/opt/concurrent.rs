@@ -4,8 +4,8 @@
 //! the task into the code. The body becomes `fn __ax_spawn_worker_K(__ctx) -> u64`, and the
 //! statement starts it with `Task.spawn_inline` or `Task.spawn`. No backend lowers a `spawn` itself.
 
-use super::egraph::{collect_stmt_mutated_vars, MutatedVars};
-use super::shorthand::{each_part, each_stmt_part, Part};
+use super::egraph::{MutatedVars, collect_stmt_mutated_vars};
+use super::shorthand::{Part, each_part, each_stmt_part};
 use crate::ast::*;
 use crate::verify::expr_ty::{DeclaredTypes, VarTy};
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,11 +55,11 @@ pub fn outline_spawns(m: &mut Module) -> usize {
         workers: Vec::new(),
     };
     for item in &m.items {
-        if let Item::Struct(sd) = item {
-            if sd.type_params.is_empty() {
-                let fields = sd.fields.iter().map(|f| (f.name.clone(), f.ty.clone()));
-                outliner.structs.insert(sd.name.clone(), fields.collect());
-            }
+        if let Item::Struct(sd) = item
+            && sd.type_params.is_empty()
+        {
+            let fields = sd.fields.iter().map(|f| (f.name.clone(), f.ty.clone()));
+            outliner.structs.insert(sd.name.clone(), fields.collect());
         }
     }
     for item in &mut m.items {
@@ -634,10 +634,9 @@ pub(crate) fn collect_free_vars_stmt(
                 reduce: Some((total, _)),
                 ..
             } = s
+                && !bound.contains(total)
             {
-                if !bound.contains(total) {
-                    free.insert(total.clone());
-                }
+                free.insert(total.clone());
             }
             collect_free_vars_expr(start, bound, free);
             collect_free_vars_expr(end, bound, free);

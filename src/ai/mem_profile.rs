@@ -22,7 +22,7 @@ use crate::opt::mono::specialize_module;
 use crate::opt::soa_vec::{name_in_columns, vector_of_column};
 use crate::opt::unique_names::source_name;
 use crate::parser::parse_module;
-use crate::smt::{verify_module, VerifyStatus};
+use crate::smt::{VerifyStatus, verify_module};
 use crate::util::own_folder::Scratch;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -691,29 +691,25 @@ fn collect_soa_vec_vars(
                 name, ty, value, ..
             } => {
                 let mut sname = None;
-                if let Some(TypeExpr::Named(n)) = ty {
-                    if let Some(inner) = n.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>')) {
-                        if struct_field_counts.contains_key(inner) {
-                            sname = Some(inner.to_string());
-                        }
-                    }
+                if let Some(TypeExpr::Named(n)) = ty
+                    && let Some(inner) = n.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>'))
+                    && struct_field_counts.contains_key(inner)
+                {
+                    sname = Some(inner.to_string());
                 }
-                if sname.is_none() {
-                    if let Expr::MethodCall { receiver, .. } = value {
-                        if let Some(inner) = receiver
-                            .strip_prefix("Vec<")
-                            .and_then(|s| s.strip_suffix('>'))
-                        {
-                            if struct_field_counts.contains_key(inner) {
-                                sname = Some(inner.to_string());
-                            }
-                        }
-                    }
+                if sname.is_none()
+                    && let Expr::MethodCall { receiver, .. } = value
+                    && let Some(inner) = receiver
+                        .strip_prefix("Vec<")
+                        .and_then(|s| s.strip_suffix('>'))
+                    && struct_field_counts.contains_key(inner)
+                {
+                    sname = Some(inner.to_string());
                 }
-                if let Some(sn) = sname {
-                    if let Some(&fc) = struct_field_counts.get(&sn) {
-                        out.push((name.clone(), fc));
-                    }
+                if let Some(sn) = sname
+                    && let Some(&fc) = struct_field_counts.get(&sn)
+                {
+                    out.push((name.clone(), fc));
                 }
             }
             Stmt::If {

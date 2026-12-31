@@ -439,7 +439,8 @@ fn classify(x: u64) -> u64 {
     assert!(
         fixed.fully_clean && !fixed.fully_proven,
         "expected cross-language AI draft to auto-repair to clean code without a proof, fixes={:?}, diags={:?}",
-        fixed.applied_fixes, fixed.final_check.tier0.diagnostics
+        fixed.applied_fixes,
+        fixed.final_check.tier0.diagnostics
     );
     assert!(
         fixed
@@ -1295,15 +1296,18 @@ void cleanup_ctx(void *ctx);
         bg.functions,
         bg.axiom_source
     );
-    assert!(bg
-        .axiom_source
-        .contains("extern fn sqlite3_open(filename: str, ppDb: u64) -> i32"));
-    assert!(bg
-        .axiom_source
-        .contains("extern fn fast_hypot(a: f64, b: f64) -> f64"));
-    assert!(bg
-        .axiom_source
-        .contains("extern fn crc64_update(acc: u64, buf: u64, len: u64) -> u64"));
+    assert!(
+        bg.axiom_source
+            .contains("extern fn sqlite3_open(filename: str, ppDb: u64) -> i32")
+    );
+    assert!(
+        bg.axiom_source
+            .contains("extern fn fast_hypot(a: f64, b: f64) -> f64")
+    );
+    assert!(
+        bg.axiom_source
+            .contains("extern fn crc64_update(acc: u64, buf: u64, len: u64) -> u64")
+    );
     assert!(bg.axiom_source.contains("extern fn cleanup_ctx(ctx: u64)"));
 
     // 2. AI-Native LSP v2: Performance Oracle CodeLens + Refinement Type Hover + 1-click Z3 Synth CodeAction!

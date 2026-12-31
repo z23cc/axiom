@@ -4,12 +4,12 @@
 //! dynamic `Vec` (`new`, `push`, `get`, `set`, `len`, `pop`, `sum`, `sum_f64`), `mut`
 //! references, and internal helper calls directly to standalone `.wasm` bytecode.
 
-use super::collections::memory::{push_scope, FrameLocals};
-use super::collections::{emit_clamp_index, RtHelper, WasmRtHelpers};
-use super::print::{emit_print, prints_f64, F64_TEXT};
+use super::collections::memory::{FrameLocals, push_scope};
+use super::collections::{RtHelper, WasmRtHelpers, emit_clamp_index};
+use super::print::{F64_TEXT, emit_print, prints_f64};
 use super::{
-    emit_wasm_coerce, emit_wasm_phi_copies, emit_wasm_ssa_inst, emit_wasm_zero, wasm_val_ty,
-    write_i64_sleb, write_u32_leb, WasmMemPool, TRAP_UNLESS, VAL_F64, VAL_I32, VAL_I64,
+    TRAP_UNLESS, VAL_F64, VAL_I32, VAL_I64, WasmMemPool, emit_wasm_coerce, emit_wasm_phi_copies,
+    emit_wasm_ssa_inst, emit_wasm_zero, wasm_val_ty, write_i64_sleb, write_u32_leb,
 };
 use crate::ast::*;
 use crate::backend::layout::{FieldLayout, NativeTypeLayout};
@@ -26,8 +26,8 @@ pub(super) use helpers::{
     wasm_param_val_ty,
 };
 use simd::{
-    detect_wasm_select_vec_loops, emit_wasm_select_vec_loop, emit_wasm_simd_loop,
-    wasm_simd_loop_supported, SelectVecLocals, SimdLocals, VAL_V128,
+    SelectVecLocals, SimdLocals, VAL_V128, detect_wasm_select_vec_loops, emit_wasm_select_vec_loop,
+    emit_wasm_simd_loop, wasm_simd_loop_supported,
 };
 
 /// Compile a Full-SSA `SsaFn` using WebAssembly Linear Memory: static UTF-8 strings, a frame for
@@ -436,9 +436,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
             code.push(0x40);
         }
 
-        if let (Some(sl), Some(ref simdl), Some(pc)) =
-            (simd_loops.get(&bid), &simd_locals, pc_local)
-        {
+        if let (Some(sl), Some(simdl), Some(pc)) = (simd_loops.get(&bid), &simd_locals, pc_local) {
             emit_wasm_simd_loop(sl, &sc, simdl, &val_locals, &val_tys, &mut code)?;
             emit_wasm_phi_copies(sl.cond_bb, sl.end_bb, ssa, &val_locals, &words, &mut code);
             code.push(0x41);
@@ -451,7 +449,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
             *simd_loops_vectorized += 1;
             continue;
         }
-        if let (Some(svl), Some(ref simdl), Some(svl_locs)) = (
+        if let (Some(svl), Some(simdl), Some(svl_locs)) = (
             select_simd_loops.get(&bid),
             &simd_locals,
             select_simd_locals.get(&bid),

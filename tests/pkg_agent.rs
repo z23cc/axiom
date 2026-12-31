@@ -1,12 +1,9 @@
 #![cfg(unix)]
 
-#[path = "support/process.rs"]
-mod process;
-#[allow(dead_code)]
-#[path = "support/temp.rs"]
-mod temp;
+use crate::support::process;
+use crate::temp;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;

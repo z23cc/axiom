@@ -9,7 +9,7 @@ mod validate;
 use super::Index;
 use crate::sha256::sha256_hex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::Path;
 
 pub const SCHEMA: &str = "axiom.doc.package.v1";

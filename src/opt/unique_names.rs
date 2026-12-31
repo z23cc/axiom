@@ -2,11 +2,11 @@
 //! compare names without looking at scopes.
 
 use crate::ast::*;
-use crate::opt::drop_pass::{group_untyped, Group};
-use crate::opt::generic_fns::{lookup, Env};
+use crate::opt::drop_pass::{Group, group_untyped};
+use crate::opt::generic_fns::{Env, lookup};
 use crate::verify::expr_ty::{
-    base_name, container_method_ty, hides_fn, is_pipeline_method, pipeline_elem_ty, vec_elem_ty,
-    DeclaredTypes,
+    DeclaredTypes, base_name, container_method_ty, hides_fn, is_pipeline_method, pipeline_elem_ty,
+    vec_elem_ty,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -429,11 +429,12 @@ impl Names<'_> {
                     cond.as_ref(),
                     then_blk.stmts.first(),
                     then_blk.tail.as_deref(),
-                ) {
-                    if name == result && name.starts_with("__map_lit_") && first == span {
-                        group_untyped(&mut then_blk.stmts, 0, Group::Tail, *span);
-                        else_blk.tail = None;
-                    }
+                ) && name == result
+                    && name.starts_with("__map_lit_")
+                    && first == span
+                {
+                    group_untyped(&mut then_blk.stmts, 0, Group::Tail, *span);
+                    else_blk.tail = None;
                 }
                 self.expr(cond);
                 self.block(then_blk);

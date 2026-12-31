@@ -1,5 +1,5 @@
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-mod support;
+use crate::support;
 
 use axiom::ast::Item;
 use axiom::codegen_ssa_arm64::emit_ssa_fn_arm64_obj;

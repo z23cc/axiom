@@ -1,9 +1,8 @@
 //! The parser takes 500 levels, and every pass has a stack for them. Deeper programs are refused.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{runs, ENGINES};
-use serde_json::{json, Value};
+use crate::engines;
+use crate::support;
+use engines::{ENGINES, runs};
+use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Stdio};
 use support::cli;

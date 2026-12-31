@@ -132,16 +132,16 @@ impl Transaction {
             };
             // Migration callers are existing functions, all following the
             // remove/add pair. Resolve them against the same immutable index.
-            if retired.is_some() {
-                if let Some(code) = body {
-                    let (key, path) = self.require_function(&name)?;
-                    if !writes.insert(key.to_owned()) {
-                        return Err(format!("duplicate batch target '{key}'"));
-                    }
-                    let local = key.rsplit("::").next().unwrap();
-                    callers.entry(path).or_default().insert(local, code);
-                    continue;
+            if retired.is_some()
+                && let Some(code) = body
+            {
+                let (key, path) = self.require_function(&name)?;
+                if !writes.insert(key.to_owned()) {
+                    return Err(format!("duplicate batch target '{key}'"));
                 }
+                let local = key.rsplit("::").next().unwrap();
+                callers.entry(path).or_default().insert(local, code);
+                continue;
             }
             let test = test_path.is_some();
             let (path, local) = if let Some(path) = test_path {
@@ -245,12 +245,12 @@ impl Transaction {
             let text = files.editable(path)?;
             *text = crate::patch::replace_bodies(text, bodies)?.into();
         }
-        if let Some(name) = retired {
-            if mentions(&files, name) {
-                return Err(format!(
-                    "retired identifier '{name}' remains in the workspace"
-                ));
-            }
+        if let Some(name) = retired
+            && mentions(&files, name)
+        {
+            return Err(format!(
+                "retired identifier '{name}' remains in the workspace"
+            ));
         }
         let before = &self.analysis().program;
         let after = files.link(entry, Some(before), &[])?;

@@ -1,8 +1,8 @@
 //! LSP call hierarchy (`prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`).
 
+use super::LspState;
 use super::names::name_at;
 use super::position::LineIndex;
-use super::LspState;
 use crate::ast::{Block, FnDef, Item, Span, Stmt};
 use crate::json::esc;
 use crate::parser::parse_module;
@@ -39,10 +39,10 @@ pub(crate) fn find_fn_def_in_workspace(
             continue;
         };
         for it in m.items {
-            if let Item::Fn(f) = it {
-                if f.name == fn_name {
-                    return Some((doc_uri.clone(), f));
-                }
+            if let Item::Fn(f) = it
+                && f.name == fn_name
+            {
+                return Some((doc_uri.clone(), f));
             }
         }
     }

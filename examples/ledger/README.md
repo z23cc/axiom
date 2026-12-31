@@ -70,7 +70,7 @@ to prove success with balances 42 and 18 and last ID 3.
 Run from the repository root with Cargo.
 
 ```sh
-cargo test --test ledger_sequences
+cargo test --test verification -- ledger_sequences::
 ```
 
 The [sequence test](../../tests/ledger_sequences.rs) calls this module's

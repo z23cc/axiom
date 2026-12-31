@@ -1,8 +1,7 @@
 //! A container has one owner. When it is moved, no other name for it can be used.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{agree_all, all_cases, no_check, refused, runs, ALL, ENGINES};
+use crate::engines;
+use crate::support;
+use engines::{ALL, ENGINES, agree_all, all_cases, no_check, refused, runs};
 use std::time::{Duration, Instant};
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
@@ -90,10 +89,22 @@ fn a_loop_does_not_move_a_container_that_the_next_turn_uses() {
 #[test]
 fn a_name_with_a_new_value_does_not_share_the_old_one() {
     gives(&[
-        ("let v = mk(1); let w = v; let n = eat(take v); END n + j[0]", "79"),
-        ("let mut v = mk(1); let w = v; v = mk(8); let n = eat(take v); END w[0] + j[0]", "78"),
-        ("let mut v = mk(1); let w = v; v = mk(8); let n = eat(take w); END v[0] + j[0]", "85"),
-        ("let v = mk(1); let mut w = mk(5); w = v; w = mk(9); let n = eat(take v); END w[0] + j[0]", "86"),
+        (
+            "let v = mk(1); let w = v; let n = eat(take v); END n + j[0]",
+            "79",
+        ),
+        (
+            "let mut v = mk(1); let w = v; v = mk(8); let n = eat(take v); END w[0] + j[0]",
+            "78",
+        ),
+        (
+            "let mut v = mk(1); let w = v; v = mk(8); let n = eat(take w); END v[0] + j[0]",
+            "85",
+        ),
+        (
+            "let v = mk(1); let mut w = mk(5); w = v; w = mk(9); let n = eat(take v); END w[0] + j[0]",
+            "86",
+        ),
         (
             "let mut a = mk(1); let mut b = mk(5); let t = a; a = b; b = t; let n = eat(take a); END b[0] + j[0]",
             "78",
@@ -106,7 +117,10 @@ fn a_name_with_a_new_value_does_not_share_the_old_one() {
             "let mut w = mk(5); for i in 0..3 { let v = mk(i); let o = w; w = v; eat(take o); } END w[0] + j[0]",
             "79",
         ),
-        ("let v = mk(1); if v[0] == 9 { let w = v; return eat(take w); } END v[0] + j[0]", "78"),
+        (
+            "let v = mk(1); if v[0] == 9 { let w = v; return eat(take w); } END v[0] + j[0]",
+            "78",
+        ),
         (
             "let v = mk(1); let t = match v[0] { 9 => if v[0] == 9 { return eat(take v); } else { 1 }, _ => 6 }; END t + v[1] + j[0]",
             "85",
@@ -135,9 +149,18 @@ fn swapped_containers_do_not_share() {
 #[test]
 fn a_new_value_replaces_one_that_was_moved() {
     gives(&[
-        ("let mut a = mk(1); let t = a; eat(take t); a = mk(9); END a[0] * 100 + j[0]", "977"),
-        ("let mut a = mk(1); eat(take a); a = mk(9); END a[0] * 100 + j[0]", "977"),
-        ("let mut a = mk(1); let mut n = 0; for i in 0..4 { if i % 2 == 0 { n += eat(take a); a = mk(i); } } END n * 1000 + a[0] * 100 + j[0]", "4277"),
+        (
+            "let mut a = mk(1); let t = a; eat(take t); a = mk(9); END a[0] * 100 + j[0]",
+            "977",
+        ),
+        (
+            "let mut a = mk(1); eat(take a); a = mk(9); END a[0] * 100 + j[0]",
+            "977",
+        ),
+        (
+            "let mut a = mk(1); let mut n = 0; for i in 0..4 { if i % 2 == 0 { n += eat(take a); a = mk(i); } } END n * 1000 + a[0] * 100 + j[0]",
+            "4277",
+        ),
         (
             "let mut buf = mk(0); let c = Channel<Vec<u64>>.new(4); for i in 0..3 { buf.push(i); let full = buf; c.send(take full); buf = Vec.new(); } END let r = c.recv(); r.len() * 1000 + buf.len() * 100 + j[0]",
             "3077",
@@ -146,7 +169,10 @@ fn a_new_value_replaces_one_that_was_moved() {
             "let mut n = 0; let mut w = mk(9); for i in 0..4 { let v = mk(i); w = v; if i % 2 == 0 { n += eat(take v); END continue; } n = n * 100 + w[0]; } n",
             "20303",
         ),
-        ("let mut w = mk(5); for i in 0..3 { let v = mk(i); w = v; eat(take v); } END j[0]", "77"),
+        (
+            "let mut w = mk(5); for i in 0..3 { let v = mk(i); w = v; eat(take v); } END j[0]",
+            "77",
+        ),
         (
             "let mut w = mk(5); while w.len() > 0 { let t = mk(1); w = t; eat(take t); break; } END j[0]",
             "77",
@@ -203,7 +229,9 @@ fn a_closure_can_have_a_closure_with_the_name_of_an_outer_one() {
         "let v = mk(1); let k = |x| v[0] + x; let g = |x| if x > 0 { let k = |y| y + 1; k(x) } else { 0 }; let n = eat(take v); END g(1) + n",
         "4",
     )]);
-    moved(&["let v = mk(1); let k = |x| v[0] + x; let g = |x| if x > 0 { let n = k(x); let k = |y| y + 1; k(n) } else { 0 }; eat(take v); g(1)"]);
+    moved(&[
+        "let v = mk(1); let k = |x| v[0] + x; let g = |x| if x > 0 { let n = k(x); let k = |y| y + 1; k(n) } else { 0 }; eat(take v); g(1)",
+    ]);
 }
 
 #[test]
@@ -462,25 +490,70 @@ fn a_handler_and_the_code_it_handles_do_not_both_use_a_container_that_goes_away(
 #[test]
 fn a_handler_uses_what_is_around_it_and_can_fill_a_table() {
     let cases = [
-        ("let mut m = Map<u64, u64>.new(); let r = handle Log.note(4) with Log { note(x) => if x > 0 { m.set(x, 1); 1 } else { 0 } }; r + m.len()", 2),
-        ("let mut s = new S { n: 1 }; let r = handle Log.note(4) with Log { note(x) => if x > 0 { s.n = 9; 1 } else { 0 } }; r * 10 + s.n", 11),
-        ("let mut n = 0; let r = handle Log.note(4) with Log { note(x) => if x > 0 { n += x; n } else { 0 } }; r * 10 + n", 40),
-        ("let mut v = [1, 2]; handle grow(mut v) + Log.note(1) with Log { note(x) => v.len() }", 6),
-        ("let mut v = [1, 2]; let w = v; handle grow(mut v) + Log.note(1) with Log { note(x) => w.len() }", 6),
-        ("let mut v = [1, 2]; let g = |x| v.len() + x; handle grow(mut v) + Log.note(1) with Log { note(x) => g(x) }", 7),
-        ("let mut n = 1; handle if n == 1 { n = 5; Log.note(1) } else { 0 } with Log { note(x) => n + x }", 2),
-        ("let v = [1, 2]; let k = 5; handle work(v) with Log { note(x) => v[0] + k + x }", 9),
-        ("let v = [1, 2]; handle work(v) with Log { note(x) => if x > 0 { let mut n = 3; n += x; let mut w = [n]; w.push(v[1]); w[0] + w[1] } else { 0 } }", 8),
-        ("let mut v = [1, 2]; let r = handle work(v) with Log { note(x) => v.len() + x }; v.push(5); r * 10 + v.len()", 53),
-        ("let v = [1, 2]; let r = handle work(v) with Log { note(x) => v.len() }; r * 10 + eat(take v)", 42),
-        ("let mut v = [1, 2]; let n = v.len(); handle grow(mut v) + Log.note(1) with Log { note(x) => n + x }", 6),
-        ("let mut v = [1, 2]; let w = [7]; handle grow(mut v) + Log.note(1) with Log { note(x) => w[0] + x }", 11),
+        (
+            "let mut m = Map<u64, u64>.new(); let r = handle Log.note(4) with Log { note(x) => if x > 0 { m.set(x, 1); 1 } else { 0 } }; r + m.len()",
+            2,
+        ),
+        (
+            "let mut s = new S { n: 1 }; let r = handle Log.note(4) with Log { note(x) => if x > 0 { s.n = 9; 1 } else { 0 } }; r * 10 + s.n",
+            11,
+        ),
+        (
+            "let mut n = 0; let r = handle Log.note(4) with Log { note(x) => if x > 0 { n += x; n } else { 0 } }; r * 10 + n",
+            40,
+        ),
+        (
+            "let mut v = [1, 2]; handle grow(mut v) + Log.note(1) with Log { note(x) => v.len() }",
+            6,
+        ),
+        (
+            "let mut v = [1, 2]; let w = v; handle grow(mut v) + Log.note(1) with Log { note(x) => w.len() }",
+            6,
+        ),
+        (
+            "let mut v = [1, 2]; let g = |x| v.len() + x; handle grow(mut v) + Log.note(1) with Log { note(x) => g(x) }",
+            7,
+        ),
+        (
+            "let mut n = 1; handle if n == 1 { n = 5; Log.note(1) } else { 0 } with Log { note(x) => n + x }",
+            2,
+        ),
+        (
+            "let v = [1, 2]; let k = 5; handle work(v) with Log { note(x) => v[0] + k + x }",
+            9,
+        ),
+        (
+            "let v = [1, 2]; handle work(v) with Log { note(x) => if x > 0 { let mut n = 3; n += x; let mut w = [n]; w.push(v[1]); w[0] + w[1] } else { 0 } }",
+            8,
+        ),
+        (
+            "let mut v = [1, 2]; let r = handle work(v) with Log { note(x) => v.len() + x }; v.push(5); r * 10 + v.len()",
+            53,
+        ),
+        (
+            "let v = [1, 2]; let r = handle work(v) with Log { note(x) => v.len() }; r * 10 + eat(take v)",
+            42,
+        ),
+        (
+            "let mut v = [1, 2]; let n = v.len(); handle grow(mut v) + Log.note(1) with Log { note(x) => n + x }",
+            6,
+        ),
+        (
+            "let mut v = [1, 2]; let w = [7]; handle grow(mut v) + Log.note(1) with Log { note(x) => w[0] + x }",
+            11,
+        ),
     ];
     runs(&all_cases(LOG, "", &cases), ALL, "13");
     // Wasm has no tables.
     let tables = [
-        ("let r = handle Log.note(4) + Log.note(5) with Log { note(x) => if x > 0 { let k = T.insert(x); T[k].n } else { 0 } }; r * 10 + T.len()", 92),
-        ("T.clear(); let r = handle Log.note(4) + Log.note(5) with Log { note(x) => keep(x) }; r * 10 + T.sum(n)", 39),
+        (
+            "let r = handle Log.note(4) + Log.note(5) with Log { note(x) => if x > 0 { let k = T.insert(x); T[k].n } else { 0 } }; r * 10 + T.len()",
+            92,
+        ),
+        (
+            "T.clear(); let r = handle Log.note(4) + Log.note(5) with Log { note(x) => keep(x) }; r * 10 + T.sum(n)",
+            39,
+        ),
     ];
     runs(&all_cases(LOG, "T", &tables), ALL, "2");
     let own = "handle Log.note(1) * 10 + Log.note(2) with Log { note(x) => if x > 1 { let mut n = 3; n += x; n } else { x + 1 } }";
@@ -515,8 +588,14 @@ fn an_element_does_not_leave_its_container() {
         lists,
         "",
         &[
-            ("let l = lists(); let d = [0]; let v = if true { let m = l; m.get_or(1, d) } else { l.get_or(2, d) }; v[1] * 10 + l.len()", 81),
-            ("let l = lists(); let d = [0]; let n = if true { let m = lists(); m.get_or(1, d).len() } else { 0 }; n + l.len()", 3),
+            (
+                "let l = lists(); let d = [0]; let v = if true { let m = l; m.get_or(1, d) } else { l.get_or(2, d) }; v[1] * 10 + l.len()",
+                81,
+            ),
+            (
+                "let l = lists(); let d = [0]; let n = if true { let m = lists(); m.get_or(1, d).len() } else { 0 }; n + l.len()",
+                3,
+            ),
         ],
     );
 }
@@ -545,14 +624,38 @@ fn a_value_with_one_owner_at_a_time_runs() {
         &[
             ("let v = mk(40); let w = mk(7); both(w, take v)", 9),
             ("let v = mk(40); both(v, take mk(v[0])) + v.len()", 44),
-            ("let h = new H { v: mk(40) }; h.join(take new H { v: mk(3) }) + h.end()", 44),
-            ("let h = new H { v: mk(1) }; let mut n = 5; n = h.v.get(1); n + eath(take h)", 4),
-            ("let h = new H { v: mk(1) }; let mut o = mk(5); o = mk(h.v.get(1)); o[0] + eath(take h)", 4),
-            ("let q = mkq(1); let n = match q { Q.A as d => d.v.get(1), Q.B => 9 }; n + eatq(take q)", 4),
-            ("let q = mkq(1); match q { Q.A as d => d.v.len() + eatq(take q), Q.B => 9 }", 4),
-            ("let q = mkq(1); let w = match q { Q.A as d => d.v, Q.B => mk(5) }; eat(take w)", 2),
-            ("let v = mk(1); let w = if v[0] == 1 { v } else { mk(5) }; eat(take w)", 2),
-            ("let v = mk(1); let w = mk(6); handle E.two(w, take v) with E { op(v) => 1, two(w, v) => w[0] + v.len() }", 8),
+            (
+                "let h = new H { v: mk(40) }; h.join(take new H { v: mk(3) }) + h.end()",
+                44,
+            ),
+            (
+                "let h = new H { v: mk(1) }; let mut n = 5; n = h.v.get(1); n + eath(take h)",
+                4,
+            ),
+            (
+                "let h = new H { v: mk(1) }; let mut o = mk(5); o = mk(h.v.get(1)); o[0] + eath(take h)",
+                4,
+            ),
+            (
+                "let q = mkq(1); let n = match q { Q.A as d => d.v.get(1), Q.B => 9 }; n + eatq(take q)",
+                4,
+            ),
+            (
+                "let q = mkq(1); match q { Q.A as d => d.v.len() + eatq(take q), Q.B => 9 }",
+                4,
+            ),
+            (
+                "let q = mkq(1); let w = match q { Q.A as d => d.v, Q.B => mk(5) }; eat(take w)",
+                2,
+            ),
+            (
+                "let v = mk(1); let w = if v[0] == 1 { v } else { mk(5) }; eat(take w)",
+                2,
+            ),
+            (
+                "let v = mk(1); let w = mk(6); handle E.two(w, take v) with E { op(v) => 1, two(w, v) => w[0] + v.len() }",
+                8,
+            ),
             ("ap(|x| x.len()) * 10 + apt(|x| x.len())", 32),
         ],
     );
@@ -564,6 +667,9 @@ fn a_value_with_one_owner_at_a_time_runs() {
         ),
     ];
     runs(&all_cases(&items, "Net", &tiers), ALL, "2");
-    let tasks = [("let q = mkq(1); let c = Channel<Q>.new(2); c.send(take q); let r = c.recv(); match r { Q.A as d => d.v.get(1), Q.B => 9 }", 2)];
+    let tasks = [(
+        "let q = mkq(1); let c = Channel<Q>.new(2); c.send(take q); let r = c.recv(); match r { Q.A as d => d.v.get(1), Q.B => 9 }",
+        2,
+    )];
     runs(&all_cases(&items, "Task", &tasks), ALL, "1");
 }

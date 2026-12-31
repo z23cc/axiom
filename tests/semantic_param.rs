@@ -2,7 +2,7 @@
 use axiom::ai::semantic::protocol::Sessions;
 use axiom::fmt::comments;
 use axiom::lexer::tokenize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn ok(cli: &mut Sessions, request: Value) -> Value {
     let reply = cli.handle(&request);

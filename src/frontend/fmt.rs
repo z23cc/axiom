@@ -164,11 +164,7 @@ fn single_type_source(name: &str) -> String {
         before = ch;
         ch == '|' && depth == 0
     });
-    if union {
-        format!("({name})")
-    } else {
-        name
-    }
+    if union { format!("({name})") } else { name }
 }
 
 fn format_type_params(params: &[String]) -> String {

@@ -1,5 +1,5 @@
 use axiom::smt::VerifyStatus::{FallbackSim, ProofFailed, Proven};
-use axiom::smt::{verify_module, VerifyStatus};
+use axiom::smt::{VerifyStatus, verify_module};
 
 fn assert_claim(source: &str, claim: &str, expected: VerifyStatus) {
     let contract = format!("ensures |r| {{ {claim} }}");

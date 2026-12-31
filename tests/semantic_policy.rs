@@ -1,11 +1,9 @@
 //! Commit-time test policy for `axiom sessions --require-tests`.
 #![cfg(unix)]
 
-#[allow(dead_code)]
-#[path = "support/temp.rs"]
-mod temp;
+use crate::temp;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::OwnedFd;

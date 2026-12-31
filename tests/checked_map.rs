@@ -3,7 +3,7 @@
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 
-mod support;
+use crate::support;
 
 use axiom::codegen_arm64::compile_to_arm64_jit_words;
 use axiom::codegen_x86_64::{compile_to_x86_64_jit_bytes, compile_to_x86_64_obj_bytes};
@@ -46,9 +46,11 @@ fn native_modes_keep_their_own_simd_eligibility() {
     // recognized a VecMap2 candidate with runtime support.
     let (_, calls, _, _, simd) = compile_to_x86_64_obj_bytes(&m).unwrap();
     assert_eq!(simd, 0);
-    assert!(!calls
-        .iter()
-        .any(|(_, name)| name.starts_with("axiom_checked_map")));
+    assert!(
+        !calls
+            .iter()
+            .any(|(_, name)| name.starts_with("axiom_checked_map"))
+    );
 }
 
 #[test]

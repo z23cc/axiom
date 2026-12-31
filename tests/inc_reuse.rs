@@ -8,7 +8,7 @@ use axiom::daemon::AxiomDaemonEngine;
 use axiom::jit_rt::VirtualHalGuard;
 use axiom::parser::parse_module;
 use axiom::smt::VerifyStatus;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 
 #[test]

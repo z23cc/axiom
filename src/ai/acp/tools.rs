@@ -8,7 +8,7 @@ use crate::ai::{
 };
 use crate::json::Value;
 use crate::parser::ParseError;
-use crate::util::own_folder::{own_folder, Scratch};
+use crate::util::own_folder::{Scratch, own_folder};
 use std::path::Path;
 
 struct Args<'a>(&'a Value, Option<Location<'a>>);
@@ -115,7 +115,7 @@ pub(super) fn check(state: &mut McpState, args: &Value) -> Result<String, LoadEr
     let trimmed = base.trim_end().strip_suffix('}').unwrap_or(&base);
     Ok(format!(
         "{trimmed},\n  \"z3_cache_hits\": {hits},\n  \"z3_invocations\": {z3_calls},\n  \"early_cutoffs\": {cutoffs}\n}}"
-            ))
+    ))
 }
 
 pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<String, String> {

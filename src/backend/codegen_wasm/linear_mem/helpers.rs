@@ -127,11 +127,11 @@ pub(in super::super) fn collect_reachable_internal_helpers<'a>(
     let mut by_name: BTreeMap<&str, &'a FnDef> = BTreeMap::new();
     let mut order: BTreeMap<&str, usize> = BTreeMap::new();
     for (idx, it) in m.items.iter().enumerate() {
-        if let Item::Fn(f) = it {
-            if f.type_params.is_empty() {
-                by_name.insert(f.name.as_str(), f);
-                order.insert(f.name.as_str(), idx);
-            }
+        if let Item::Fn(f) = it
+            && f.type_params.is_empty()
+        {
+            by_name.insert(f.name.as_str(), f);
+            order.insert(f.name.as_str(), idx);
         }
     }
 
@@ -161,11 +161,11 @@ pub(in super::super) fn collect_reachable_internal_helpers<'a>(
             _ => None,
         });
         for callee in calls.chain(formatter) {
-            if let Some(&hf) = by_name.get(callee) {
-                if visited.insert(hf.name.as_str()) {
-                    helpers.push(hf);
-                    queue.push_back(hf);
-                }
+            if let Some(&hf) = by_name.get(callee)
+                && visited.insert(hf.name.as_str())
+            {
+                helpers.push(hf);
+                queue.push_back(hf);
             }
         }
         lowered.insert(f.name.clone(), ssa);

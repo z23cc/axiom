@@ -3,16 +3,15 @@
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
-use axiom::codegen_arm64::{compile_to_arm64_jit_words, JitValue};
+use axiom::codegen_arm64::{JitValue, compile_to_arm64_jit_words};
 use axiom::codegen_x86_64::compile_to_x86_64_jit_bytes;
 use axiom::daemon::AxiomDaemonEngine;
 use axiom::inc_jit::IncrementalJitEngine;
 use axiom::parser::parse_module;
-use engines::{runs, ALL};
+use engines::{ALL, runs};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;

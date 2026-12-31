@@ -1,7 +1,5 @@
 //! Verify the capacity expression independently of running a potentially huge loop.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
 
 use axiom::ast::{Expr, Item, Module, Stmt};
 use axiom::runtime::{Interpreter, Value};

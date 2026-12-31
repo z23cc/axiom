@@ -1,10 +1,9 @@
 //! `continue` and `break` drop what was made since the start of the body of their loop, and nothing
 //! else, on every engine.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 use axiom::{parser::parse_module, runtime::Interpreter};
-use engines::{agree_all, all_cases, no_check, runs, ALL, ENGINES};
+use engines::{ALL, ENGINES, agree_all, all_cases, no_check, runs};
 use support::cli;
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
@@ -77,14 +76,38 @@ fn prints_and_gives(items: &str, lines: &[&str], value: &str) {
 #[test]
 fn an_exit_frees_what_the_body_of_the_loop_has_made() {
     all_free(&[
-        ("for i in 0..10 { let v = [i, 1]; if i % 2 == 0 { continue; } s += v[1]; }", 5),
-        ("for i in 0..10 { let v = [\"a\", \"bcd\"]; if i == 7 { break; } if i > 1 { continue; } s += Str.len(v[1]); }", 6),
-        ("for i in 0..10 { let p = new P { v: mk(i), n: i }; if i == 3 { continue; } if i > 5 { break; } s += p.n; }", 12),
-        ("for i in 0..10 { let mut k = Map.new(); k.set(i, 2); if i == 3 { continue; } s += k.get(i); }", 18),
-        ("for i in 0..10 { let mut b = StrBuf.new(); b.push_str(\"ab\"); if i == 3 { continue; } s += Str.len(b.as_str()); }", 18),
-        ("let mut i = 0; while len(mk(i)) == 2 { i += 1; let v = mk(i); if i == 2 { continue; } if i == 5 { break; } s += v[0]; }", 8),
-        ("for i in 0..6 { arena { let w = mk(i); if i == 2 { continue; } s += w[1]; } let v = mk(i); s += v[0]; }", 31),
-        ("for i in 0..6 { let v = mk(i); arena { let w = mk(i); if i == 2 { continue; } if i == 4 { break; } s += w[1]; } s += v[0]; }", 11),
+        (
+            "for i in 0..10 { let v = [i, 1]; if i % 2 == 0 { continue; } s += v[1]; }",
+            5,
+        ),
+        (
+            "for i in 0..10 { let v = [\"a\", \"bcd\"]; if i == 7 { break; } if i > 1 { continue; } s += Str.len(v[1]); }",
+            6,
+        ),
+        (
+            "for i in 0..10 { let p = new P { v: mk(i), n: i }; if i == 3 { continue; } if i > 5 { break; } s += p.n; }",
+            12,
+        ),
+        (
+            "for i in 0..10 { let mut k = Map.new(); k.set(i, 2); if i == 3 { continue; } s += k.get(i); }",
+            18,
+        ),
+        (
+            "for i in 0..10 { let mut b = StrBuf.new(); b.push_str(\"ab\"); if i == 3 { continue; } s += Str.len(b.as_str()); }",
+            18,
+        ),
+        (
+            "let mut i = 0; while len(mk(i)) == 2 { i += 1; let v = mk(i); if i == 2 { continue; } if i == 5 { break; } s += v[0]; }",
+            8,
+        ),
+        (
+            "for i in 0..6 { arena { let w = mk(i); if i == 2 { continue; } s += w[1]; } let v = mk(i); s += v[0]; }",
+            31,
+        ),
+        (
+            "for i in 0..6 { let v = mk(i); arena { let w = mk(i); if i == 2 { continue; } if i == 4 { break; } s += w[1]; } s += v[0]; }",
+            11,
+        ),
     ]);
 }
 
@@ -100,14 +123,35 @@ fn an_exit_in_a_closure_frees_what_the_body_of_the_loop_has_made() {
 #[test]
 fn an_exit_keeps_what_is_outside_of_the_loop() {
     all_free(&[
-        ("for i in 0..5 { let v = mk(i); for j in 0..5 { let w = mk(j); if j == 1 { continue; } if j == 3 { break; } s += w[0]; } s += v[1]; }", 25),
-        ("let o = mk(7); for i in 0..5 { let v = mk(i); if i == 1 { continue; } if i == 3 { break; } s += v[0] + o[0]; } s += o[1];", 24),
-        ("for k in 0..3 { for x in mk(k) { let v = mk(x); if x == 1 { continue; } if x == 3 { break; } s += v[0]; } }", 4),
-        ("for k in 0..4 { let q = mk(k); for x in q { if x == 2 { break; } s += x; } if k == 1 { continue; } s += 100 + q[0]; }", 314),
-        ("let mut k = Map.new(); k.set(1, 2); k.set(3, 4); for r in 0..3 { for (a, b) in k { let v = mk(a); if a == 1 { continue; } s += b + v[0]; } if r == 1 { break; } }", 14),
-        ("for i in 0..6 { let v = mk(i); if i > 1 { let v = mk(50); if i == 3 { continue; } s += v[0]; } s += v[0]; }", 162),
+        (
+            "for i in 0..5 { let v = mk(i); for j in 0..5 { let w = mk(j); if j == 1 { continue; } if j == 3 { break; } s += w[0]; } s += v[1]; }",
+            25,
+        ),
+        (
+            "let o = mk(7); for i in 0..5 { let v = mk(i); if i == 1 { continue; } if i == 3 { break; } s += v[0] + o[0]; } s += o[1];",
+            24,
+        ),
+        (
+            "for k in 0..3 { for x in mk(k) { let v = mk(x); if x == 1 { continue; } if x == 3 { break; } s += v[0]; } }",
+            4,
+        ),
+        (
+            "for k in 0..4 { let q = mk(k); for x in q { if x == 2 { break; } s += x; } if k == 1 { continue; } s += 100 + q[0]; }",
+            314,
+        ),
+        (
+            "let mut k = Map.new(); k.set(1, 2); k.set(3, 4); for r in 0..3 { for (a, b) in k { let v = mk(a); if a == 1 { continue; } s += b + v[0]; } if r == 1 { break; } }",
+            14,
+        ),
+        (
+            "for i in 0..6 { let v = mk(i); if i > 1 { let v = mk(50); if i == 3 { continue; } s += v[0]; } s += v[0]; }",
+            162,
+        ),
         // The vectors made later do not share memory with the ones that are still in use.
-        ("let o = mk(7); for i in 0..6 { let v = mk(i); if i == 2 { break; } } let mut a = mk(40); let mut b = mk(50); a[0] = 1; b[0] = 2; s = a[0] * 100 + b[0] * 10 + o[0];", 127),
+        (
+            "let o = mk(7); for i in 0..6 { let v = mk(i); if i == 2 { break; } } let mut a = mk(40); let mut b = mk(50); a[0] = 1; b[0] = 2; s = a[0] * 100 + b[0] * 10 + o[0];",
+            127,
+        ),
     ]);
 }
 
@@ -115,32 +159,80 @@ fn an_exit_keeps_what_is_outside_of_the_loop() {
 fn an_exit_drops_no_value_that_is_not_there() {
     all_free(&[
         // Made after the exit.
-        ("for i in 0..6 { if i == 1 { continue; } let v = mk(i); if i == 2 { continue; } let w = mk(i); s += w[0] + v[0]; }", 24),
+        (
+            "for i in 0..6 { if i == 1 { continue; } let v = mk(i); if i == 2 { continue; } let w = mk(i); s += w[0] + v[0]; }",
+            24,
+        ),
         // Moved before it, on some turns or on all of them, or after it.
-        ("for i in 0..6 { let v = mk(i); if i % 2 == 0 { s += eat(take v); } if i > 3 { continue; } s += 10; }", 46),
-        ("for i in 0..6 { let v = mk(i); let p = new P { v: v, n: 3 }; if i == 2 { continue; } s += p.n; }", 15),
-        ("for i in 0..6 { let v = mk(i); if i == 2 { continue; } s += eat(take v); }", 10),
+        (
+            "for i in 0..6 { let v = mk(i); if i % 2 == 0 { s += eat(take v); } if i > 3 { continue; } s += 10; }",
+            46,
+        ),
+        (
+            "for i in 0..6 { let v = mk(i); let p = new P { v: v, n: 3 }; if i == 2 { continue; } s += p.n; }",
+            15,
+        ),
+        (
+            "for i in 0..6 { let v = mk(i); if i == 2 { continue; } s += eat(take v); }",
+            10,
+        ),
         // Borrowed on some turns.
-        ("for i in 0..6 { let v = mk(i); let w = if i > 2 { mk(8) } else { v }; if i % 3 == 1 { continue; } s += w[0]; }", 18),
+        (
+            "for i in 0..6 { let v = mk(i); let w = if i > 2 { mk(8) } else { v }; if i % 3 == 1 { continue; } s += w[0]; }",
+            18,
+        ),
     ]);
 }
 
 #[test]
 fn an_exit_can_be_in_a_value() {
     all_free(&[
-        ("for i in 0..4 { let x = if i == 1 { continue; 5 } else { i }; s += x + 1; }", 8),
-        ("let mut i = 0; while i < 4 { i += 1; let v = mk(i); let x = if i == 3 { break; 3 } else { v[1] }; s += x; }", 5),
-        ("for i in 0..6 { let v = mk(i); let x = if i == 2 { let t = mk(9); if t[0] == 9 { continue; } t } else { mk(i) }; s += x[1] + v[0]; }", 31),
-        ("for i in 0..4 { let v = mk(i); s += match i { 1 => if v[0] == 1 { continue; 5 } else { 3 }, _ => v[1] }; }", 8),
-        ("for i in 0..6 { let o = opt(i); s += match o { O.Has as h => if i == 2 { continue; 5 } else { len(h.v) }, O.No => 100 }; }", 108),
+        (
+            "for i in 0..4 { let x = if i == 1 { continue; 5 } else { i }; s += x + 1; }",
+            8,
+        ),
+        (
+            "let mut i = 0; while i < 4 { i += 1; let v = mk(i); let x = if i == 3 { break; 3 } else { v[1] }; s += x; }",
+            5,
+        ),
+        (
+            "for i in 0..6 { let v = mk(i); let x = if i == 2 { let t = mk(9); if t[0] == 9 { continue; } t } else { mk(i) }; s += x[1] + v[0]; }",
+            31,
+        ),
+        (
+            "for i in 0..4 { let v = mk(i); s += match i { 1 => if v[0] == 1 { continue; 5 } else { 3 }, _ => v[1] }; }",
+            8,
+        ),
+        (
+            "for i in 0..6 { let o = opt(i); s += match o { O.Has as h => if i == 2 { continue; 5 } else { len(h.v) }, O.No => 100 }; }",
+            108,
+        ),
         // With temporaries in the same statement.
-        ("for i in 0..6 { s += len(mk(i)) + (if i == 2 { continue; 5 } else { 1 }); }", 15),
-        ("for i in 0..6 { if len(mk(i)) + (if i == 2 { continue; 5 } else { 1 }) == 3 { s += 1; } }", 5),
-        ("for i in 0..6 { let z = len(mk(i)) + len(if i == 2 { continue; mk(1) } else { mk(2) }); s += z; }", 20),
-        ("for i in 0..6 { s += len(mk(i)) + (if i == 2 { continue; 5 } else { 1 }) + len(mk(3)); }", 25),
-        ("for i in 0..6 { s += match opt(i) { O.Has as h => if i == 2 { continue; 5 } else { len(h.v) }, O.No => 1 }; }", 9),
+        (
+            "for i in 0..6 { s += len(mk(i)) + (if i == 2 { continue; 5 } else { 1 }); }",
+            15,
+        ),
+        (
+            "for i in 0..6 { if len(mk(i)) + (if i == 2 { continue; 5 } else { 1 }) == 3 { s += 1; } }",
+            5,
+        ),
+        (
+            "for i in 0..6 { let z = len(mk(i)) + len(if i == 2 { continue; mk(1) } else { mk(2) }); s += z; }",
+            20,
+        ),
+        (
+            "for i in 0..6 { s += len(mk(i)) + (if i == 2 { continue; 5 } else { 1 }) + len(mk(3)); }",
+            25,
+        ),
+        (
+            "for i in 0..6 { s += match opt(i) { O.Has as h => if i == 2 { continue; 5 } else { len(h.v) }, O.No => 1 }; }",
+            9,
+        ),
         // The condition of a loop is not in the body of the loop.
-        ("for i in 0..4 { let v = mk(i); let mut n = 0; while (if i == 1 { continue; true } else { n < 2 }) { let w = mk(n); n += 1; s += w[0]; } s += v[0]; }", 8),
+        (
+            "for i in 0..4 { let v = mk(i); let mut n = 0; while (if i == 1 { continue; true } else { n < 2 }) { let w = mk(n); n += 1; s += w[0]; } s += v[0]; }",
+            8,
+        ),
     ]);
 }
 
@@ -190,11 +282,26 @@ fn a_view_outlives_the_block_of_its_owner() {
 
     // These are no views: numbers, new text, and text that a map copies.
     all_free(&[
-        ("let mut o = mk(9); for i in 0..5 { let p = new P { v: mk(i), n: i }; s += len(p.v); if i == 3 { break; } } s += o[0];", 17),
-        ("let mut o = \"\"; for i in 0..5 { let p = new P { v: mk(i), n: i }; o = f\"n{p.n}\"; if i == 3 { break; } } s = Str.len(o);", 2),
-        ("let mut o = \"\"; for i in 0..5 { let mut b = StrBuf.new(); b.push_str(\"ab\"); o = Str.concat(b.as_str(), \"x\"); if i == 3 { break; } } s = Str.len(o);", 3),
-        ("let mut o = Map.new_str(); for i in 0..5 { let mut b = StrBuf.new(); b.push_str(\"ab\"); o.set(b.as_str(), i); if i == 3 { break; } } s = o.get(\"ab\");", 3),
-        ("for i in 0..5 { let mut t = \"\"; let mut b = StrBuf.new(); b.push_str(\"ab\"); t = b.as_str(); if i == 3 { continue; } s += Str.len(t); }", 8),
+        (
+            "let mut o = mk(9); for i in 0..5 { let p = new P { v: mk(i), n: i }; s += len(p.v); if i == 3 { break; } } s += o[0];",
+            17,
+        ),
+        (
+            "let mut o = \"\"; for i in 0..5 { let p = new P { v: mk(i), n: i }; o = f\"n{p.n}\"; if i == 3 { break; } } s = Str.len(o);",
+            2,
+        ),
+        (
+            "let mut o = \"\"; for i in 0..5 { let mut b = StrBuf.new(); b.push_str(\"ab\"); o = Str.concat(b.as_str(), \"x\"); if i == 3 { break; } } s = Str.len(o);",
+            3,
+        ),
+        (
+            "let mut o = Map.new_str(); for i in 0..5 { let mut b = StrBuf.new(); b.push_str(\"ab\"); o.set(b.as_str(), i); if i == 3 { break; } } s = o.get(\"ab\");",
+            3,
+        ),
+        (
+            "for i in 0..5 { let mut t = \"\"; let mut b = StrBuf.new(); b.push_str(\"ab\"); t = b.as_str(); if i == 3 { continue; } s += Str.len(t); }",
+            8,
+        ),
     ]);
 }
 
@@ -262,11 +369,26 @@ fn a_server_block_drops_each_value_once() {
 #[test]
 fn an_exit_does_not_drop_what_its_branch_moved() {
     let cases = &[
-        ("for i in 0..6 { let v = mk(i); let w = mk(1); if i == 2 { s += eat(take v); continue; } s += v[0] + w[0]; }", 20),
-        ("let o = mk(1); for i in 0..6 { let v = mk(i); if i == 3 { s += eat(take o); break; } s += v[1]; }", 8),
-        ("let o = mk(1); for i in 0..6 { let v = mk(i); if i == 9 { s += eat(take o); break; } s += v[1]; } s += 100;", 121),
-        ("let o = mk(1); for i in 0..6 { s += eat(take o); break; }", 2),
-        ("for i in 0..6 { let v = mk(i); for j in 0..3 { if j == i { s += eat(take v); break; } s += 10; } }", 126),
+        (
+            "for i in 0..6 { let v = mk(i); let w = mk(1); if i == 2 { s += eat(take v); continue; } s += v[0] + w[0]; }",
+            20,
+        ),
+        (
+            "let o = mk(1); for i in 0..6 { let v = mk(i); if i == 3 { s += eat(take o); break; } s += v[1]; }",
+            8,
+        ),
+        (
+            "let o = mk(1); for i in 0..6 { let v = mk(i); if i == 9 { s += eat(take o); break; } s += v[1]; } s += 100;",
+            121,
+        ),
+        (
+            "let o = mk(1); for i in 0..6 { s += eat(take o); break; }",
+            2,
+        ),
+        (
+            "for i in 0..6 { let v = mk(i); for j in 0..3 { if j == i { s += eat(take v); break; } s += 10; } }",
+            126,
+        ),
     ];
     let module = parse_module(&no_leaks(cases)).unwrap();
     let value = Interpreter::new(&module, 1).call_fn("main", &mut []);
@@ -284,24 +406,51 @@ fn an_exit_does_not_drop_what_its_branch_moved() {
 #[test]
 fn a_return_in_a_par_for_keeps_what_is_outside_of_the_loop() {
     all_free(&[
-        ("let v = [1, 2]; par_for i in 0..4 { if i < 2 { return; } } s += v.len();", 2),
-        ("let mut v = Vec<u64>.new(); v.push(1); let mut m = Map<u64, u64>.new(); m.set(1, 2);
+        (
+            "let v = [1, 2]; par_for i in 0..4 { if i < 2 { return; } } s += v.len();",
+            2,
+        ),
+        (
+            "let mut v = Vec<u64>.new(); v.push(1); let mut m = Map<u64, u64>.new(); m.set(1, 2);
           let mut b = StrBuf.new(); b.push_str(\"abc\"); let c = Channel<u64>.new(); c.send(7);
           par_for i in 0..64 { if i % 2 == 0 { return; } }
-          s += v.len() + m.len() * 10 + b.len() * 100 + c.recv() * 1000;", 7311),
-        ("let v = mk(1); par_for i in 0..(if v.len() == 2 { return 5; } else { 8 }) { if i == 1 { return; } } s += 1;", 5),
-        ("let v = mk(1); par_for i in 0..4 { if i == 1 { return; } } if v.len() == 2 { return 6; } s += v.len();", 6),
+          s += v.len() + m.len() * 10 + b.len() * 100 + c.recv() * 1000;",
+            7311,
+        ),
+        (
+            "let v = mk(1); par_for i in 0..(if v.len() == 2 { return 5; } else { 8 }) { if i == 1 { return; } } s += 1;",
+            5,
+        ),
+        (
+            "let v = mk(1); par_for i in 0..4 { if i == 1 { return; } } if v.len() == 2 { return 6; } s += v.len();",
+            6,
+        ),
     ]);
 }
 
 #[test]
 fn a_return_in_a_par_for_keeps_what_is_in_the_blocks_around_it() {
     all_free(&[
-        ("let v = mk(1); for k in 0..5 { let u = mk(k); par_for i in 0..8 { if i % 2 == 0 { return; } } if k == 1 { continue; } if k == 3 { break; } s += u.len(); } s += v.len();", 6),
-        ("let v = mk(1); par_for i in 0..8 { let w = mk(i); par_for j in 0..4 { let q = mk(j); if j < 2 { return; } } if w.len() != 2 || i == 3 { return; } } s += v.len();", 2),
-        ("let v = mk(1); arena { let u = mk(4); par_for i in 0..8 { if i % 2 == 0 { return; } } s += u.len(); } s += v.len();", 4),
-        ("let v = mk(1); s += match v.len() { 2 => if v[0] == 1 { par_for i in 0..8 { if i % 2 == 0 { return; } } v.len() } else { 0 }, _ => 0 };", 2),
-        ("let c = Channel<u64>.new(); spawn { let v = mk(1); par_for i in 0..8 { if i % 2 == 0 { return; } } c.send(v.len()); } s += c.recv(); Task.join_all(); s += c.len();", 2),
+        (
+            "let v = mk(1); for k in 0..5 { let u = mk(k); par_for i in 0..8 { if i % 2 == 0 { return; } } if k == 1 { continue; } if k == 3 { break; } s += u.len(); } s += v.len();",
+            6,
+        ),
+        (
+            "let v = mk(1); par_for i in 0..8 { let w = mk(i); par_for j in 0..4 { let q = mk(j); if j < 2 { return; } } if w.len() != 2 || i == 3 { return; } } s += v.len();",
+            2,
+        ),
+        (
+            "let v = mk(1); arena { let u = mk(4); par_for i in 0..8 { if i % 2 == 0 { return; } } s += u.len(); } s += v.len();",
+            4,
+        ),
+        (
+            "let v = mk(1); s += match v.len() { 2 => if v[0] == 1 { par_for i in 0..8 { if i % 2 == 0 { return; } } v.len() } else { 0 }, _ => 0 };",
+            2,
+        ),
+        (
+            "let c = Channel<u64>.new(); spawn { let v = mk(1); par_for i in 0..8 { if i % 2 == 0 { return; } } c.send(v.len()); } s += c.recv(); Task.join_all(); s += c.len();",
+            2,
+        ),
     ]);
 }
 
@@ -326,10 +475,22 @@ fn a_parallel_block_drops_what_it_has_made_and_keeps_the_rest() {
 #[test]
 fn a_return_in_a_par_for_frees_what_the_turn_has_made() {
     all_free(&[
-        ("let v = [1, 2, 3]; par_for i in 0..64 { let w = [i, i]; for x in v { if x == 2 { return; } } } s += v.len();", 3),
-        ("let v = mk(1); par_for i in 0..8 { let w = mk(i); if i % 2 == 0 { let ignored = eat(take w); return; } let q = mk(i); if i == 3 { let ignored = len(q); return; } } s += v.len();", 2),
-        ("let v = mk(1); par_for i in 0..8 { let w = mk(i); let mut k = 0; while k < 5 { let q = mk(k); k += 1; if k == 2 { continue; } if i == 1 { break; } if k == 4 { return; } } } s += v.len();", 2),
-        ("let v = mk(1); par_for i in 0..8 { let u = mk(i); arena { let w = mk(i); if i % 2 == 0 { return; } } } s += v.len();", 2),
+        (
+            "let v = [1, 2, 3]; par_for i in 0..64 { let w = [i, i]; for x in v { if x == 2 { return; } } } s += v.len();",
+            3,
+        ),
+        (
+            "let v = mk(1); par_for i in 0..8 { let w = mk(i); if i % 2 == 0 { let ignored = eat(take w); return; } let q = mk(i); if i == 3 { let ignored = len(q); return; } } s += v.len();",
+            2,
+        ),
+        (
+            "let v = mk(1); par_for i in 0..8 { let w = mk(i); let mut k = 0; while k < 5 { let q = mk(k); k += 1; if k == 2 { continue; } if i == 1 { break; } if k == 4 { return; } } } s += v.len();",
+            2,
+        ),
+        (
+            "let v = mk(1); par_for i in 0..8 { let u = mk(i); arena { let w = mk(i); if i % 2 == 0 { return; } } } s += v.len();",
+            2,
+        ),
     ]);
 }
 
@@ -371,14 +532,38 @@ fn a_question_mark_ends_only_a_function() {
     no_jump(
         "TRY_RETURN_MISMATCH",
         &[
-            ("fn f(v: Vec<u64>) -> Option<u64> { let s = v.map(|x| half(x)?).sum(); Some(s) }", "a closure"),
-            ("fn f(n: u64) -> Option<u64> { let g = |x| half(x)?; let s = g(n); Some(s) }", "a closure"),
-            ("fn f() -> Option<u64> { let g = |x| if x > 1 { let h = |y| half(y)?; h(x) } else { 1 }; Some(g(4)) }", "a closure"),
-            ("fn f(v: Vec<u64>) -> Result<u64, str> { let s = v.map(|x| low(x)? + 1).sum(); Ok(s) }", "a closure"),
-            ("fn f(n: u64) -> Option<u64> uses { Task } { for i in 0..n { spawn { let k = half(i)?; } } Some(1) }", "a task"),
-            ("fn f(n: u64) -> Option<u64> { let r = handle E.op(n) with E { op(x) => half(x)? }; Some(r) }", "a handler"),
-            ("fn f(n: u64) -> Option<u64> uses { Net } { let r = @server { half(n)? }; Some(r) }", "a block of another tier"),
-            ("fn f(n: u64) -> Option<u64> requires { half(n)? > 0 } { Some(n) }", "a contract"),
+            (
+                "fn f(v: Vec<u64>) -> Option<u64> { let s = v.map(|x| half(x)?).sum(); Some(s) }",
+                "a closure",
+            ),
+            (
+                "fn f(n: u64) -> Option<u64> { let g = |x| half(x)?; let s = g(n); Some(s) }",
+                "a closure",
+            ),
+            (
+                "fn f() -> Option<u64> { let g = |x| if x > 1 { let h = |y| half(y)?; h(x) } else { 1 }; Some(g(4)) }",
+                "a closure",
+            ),
+            (
+                "fn f(v: Vec<u64>) -> Result<u64, str> { let s = v.map(|x| low(x)? + 1).sum(); Ok(s) }",
+                "a closure",
+            ),
+            (
+                "fn f(n: u64) -> Option<u64> uses { Task } { for i in 0..n { spawn { let k = half(i)?; } } Some(1) }",
+                "a task",
+            ),
+            (
+                "fn f(n: u64) -> Option<u64> { let r = handle E.op(n) with E { op(x) => half(x)? }; Some(r) }",
+                "a handler",
+            ),
+            (
+                "fn f(n: u64) -> Option<u64> uses { Net } { let r = @server { half(n)? }; Some(r) }",
+                "a block of another tier",
+            ),
+            (
+                "fn f(n: u64) -> Option<u64> requires { half(n)? > 0 } { Some(n) }",
+                "a contract",
+            ),
         ],
     );
 }
@@ -386,20 +571,45 @@ fn a_question_mark_ends_only_a_function() {
 #[test]
 fn a_return_gives_a_value_of_the_code_it_ends() {
     for (item, place) in [
-        ("fn f() -> str { let g = |x| if x == 2 { return \"abc\"; } else { x }; f\"{g(2)}\" }", "a closure"),
-        ("fn f(v: Vec<u64>) -> str { let s = v.map(|x| if x == 2 { return \"abc\"; } else { x }).sum(); f\"{s}\" }", "a closure"),
-        ("fn f() -> u64 { let g = |x| if x == 2 { return 5; } else { \"a\" }; g(2).len() }", "a closure"),
-        ("fn f() -> str { let r = handle E.op(3) with E { op(x) => if x == 3 { return \"abc\"; } else { 1 } }; f\"{r}\" }", "a handler"),
+        (
+            "fn f() -> str { let g = |x| if x == 2 { return \"abc\"; } else { x }; f\"{g(2)}\" }",
+            "a closure",
+        ),
+        (
+            "fn f(v: Vec<u64>) -> str { let s = v.map(|x| if x == 2 { return \"abc\"; } else { x }).sum(); f\"{s}\" }",
+            "a closure",
+        ),
+        (
+            "fn f() -> u64 { let g = |x| if x == 2 { return 5; } else { \"a\" }; g(2).len() }",
+            "a closure",
+        ),
+        (
+            "fn f() -> str { let r = handle E.op(3) with E { op(x) => if x == 3 { return \"abc\"; } else { 1 } }; f\"{r}\" }",
+            "a handler",
+        ),
     ] {
         let source = format!("module m\n{HALF}\n{item}\nfn main() -> u64 {{ 1 }}");
-        no_check(&source, "RETURN_TYPE_MISMATCH", &format!("this `return` gives {place}"));
+        no_check(
+            &source,
+            "RETURN_TYPE_MISMATCH",
+            &format!("this `return` gives {place}"),
+        );
     }
     no_jump(
         "RETURN_OUT_OF_BLOCK",
         &[
-            ("fn f() -> u64 uses { Net } { let x = @server { if 1 == 1 { return 4; } 5 }; x + 10 }", "a block of another tier"),
-            ("fn f(x: u64) -> u64 requires { if x > 3 { return 1; } else { false } } { x }", "a contract"),
-            ("fn f() -> u64 { let mut i = 0; while i < 3 invariant { if i > 5 { return 7; } else { true } } { i += 1; } i }", "a contract"),
+            (
+                "fn f() -> u64 uses { Net } { let x = @server { if 1 == 1 { return 4; } 5 }; x + 10 }",
+                "a block of another tier",
+            ),
+            (
+                "fn f(x: u64) -> u64 requires { if x > 3 { return 1; } else { false } } { x }",
+                "a contract",
+            ),
+            (
+                "fn f() -> u64 { let mut i = 0; while i < 3 invariant { if i > 5 { return 7; } else { true } } { i += 1; } i }",
+                "a contract",
+            ),
         ],
     );
 }
@@ -409,18 +619,39 @@ fn an_exit_stays_in_the_code_of_its_loop() {
     no_jump(
         "BREAK_OUTSIDE_LOOP",
         &[
-            ("fn f() -> u64 { let mut t = 0; for k in 0..3 { let g = |x| if x > 5 { 0 } else { if x == 1 { break; } x }; t += g(k); } t }", "a closure"),
-            ("fn f() -> u64 { let mut t = 0; for k in 0..3 { t += handle E.op(k) with E { op(x) => if x > 5 { 0 } else { if x == 1 { break; } x } }; } t }", "a handler"),
-            ("fn f() -> u64 uses { Net } { let mut t = 0; for k in 0..3 { t += @server { if k == 1 { break; } k }; } t }", "a block of another tier"),
-            ("fn f() -> u64 uses { Task } { let mut t = 0; for k in 0..3 { par_for i in 0..5 reduce(+: t) { if i == 2 { break; } t += i; } } t }", "a turn of `par_for`"),
+            (
+                "fn f() -> u64 { let mut t = 0; for k in 0..3 { let g = |x| if x > 5 { 0 } else { if x == 1 { break; } x }; t += g(k); } t }",
+                "a closure",
+            ),
+            (
+                "fn f() -> u64 { let mut t = 0; for k in 0..3 { t += handle E.op(k) with E { op(x) => if x > 5 { 0 } else { if x == 1 { break; } x } }; } t }",
+                "a handler",
+            ),
+            (
+                "fn f() -> u64 uses { Net } { let mut t = 0; for k in 0..3 { t += @server { if k == 1 { break; } k }; } t }",
+                "a block of another tier",
+            ),
+            (
+                "fn f() -> u64 uses { Task } { let mut t = 0; for k in 0..3 { par_for i in 0..5 reduce(+: t) { if i == 2 { break; } t += i; } } t }",
+                "a turn of `par_for`",
+            ),
         ],
     );
     no_jump(
         "CONTINUE_OUTSIDE_LOOP",
         &[
-            ("fn f() -> u64 { let mut t = 0; for k in 0..3 { let g = |x| if x > 5 { 0 } else { if x == 1 { continue; } x }; t += g(k); } t }", "a closure"),
-            ("fn f() -> u64 uses { Net } { let mut t = 0; for k in 0..3 { t += @server { if k == 1 { continue; } k }; } t }", "a block of another tier"),
-            ("fn f() -> u64 uses { Task } { let c = Channel<u64>.new(9); for k in 0..3 { spawn { if k == 1 { continue; } c.send(k); } } Task.join_all(); c.len() }", "a task"),
+            (
+                "fn f() -> u64 { let mut t = 0; for k in 0..3 { let g = |x| if x > 5 { 0 } else { if x == 1 { continue; } x }; t += g(k); } t }",
+                "a closure",
+            ),
+            (
+                "fn f() -> u64 uses { Net } { let mut t = 0; for k in 0..3 { t += @server { if k == 1 { continue; } k }; } t }",
+                "a block of another tier",
+            ),
+            (
+                "fn f() -> u64 uses { Task } { let c = Channel<u64>.new(9); for k in 0..3 { spawn { if k == 1 { continue; } c.send(k); } } Task.join_all(); c.len() }",
+                "a task",
+            ),
         ],
     );
 }
@@ -437,16 +668,40 @@ fn a_jump_inside_of_its_code_runs() {
         &items,
         "",
         &[
-            ("let v = [10, 20, 30]; let g = |x| if x == 20 { return 1; } else { x }; v.map(g).sum()", 41),
-            ("let v = [10, 20, 30]; let g = |x| if x == 20 { return true; } else { x > 25 }; v.filter(g).sum()", 50),
-            ("let mut t = 0; for k in 0..5 { let g = |x| if x == 1 { return 50; } else { x }; t += g(k); } t", 59),
+            (
+                "let v = [10, 20, 30]; let g = |x| if x == 20 { return 1; } else { x }; v.map(g).sum()",
+                41,
+            ),
+            (
+                "let v = [10, 20, 30]; let g = |x| if x == 20 { return true; } else { x > 25 }; v.filter(g).sum()",
+                50,
+            ),
+            (
+                "let mut t = 0; for k in 0..5 { let g = |x| if x == 1 { return 50; } else { x }; t += g(k); } t",
+                59,
+            ),
             ("call(|x| if x == 2 { return 50; } else { x })", 51),
-            ("let r = handle E.op(3) + 100 with E { op(x) => if x == 3 { return 7; } else { 1 } }; r + 1000", 1107),
-            ("let r = comptime(if 1 == 1 { return 7; } else { 5 }); r + 1", 8),
-            ("let g = |n| if n > 0 { let mut s = 0; for i in 0..n { if i == 1 { continue; } if i == 4 { break; } s += i; } s } else { 0 }; g(9)", 5),
-            ("sum([2, 4]).unwrap_or(100) + sum([2, 3]).unwrap_or(100)", 103),
+            (
+                "let r = handle E.op(3) + 100 with E { op(x) => if x == 3 { return 7; } else { 1 } }; r + 1000",
+                1107,
+            ),
+            (
+                "let r = comptime(if 1 == 1 { return 7; } else { 5 }); r + 1",
+                8,
+            ),
+            (
+                "let g = |n| if n > 0 { let mut s = 0; for i in 0..n { if i == 1 { continue; } if i == 4 { break; } s += i; } s } else { 0 }; g(9)",
+                5,
+            ),
+            (
+                "sum([2, 4]).unwrap_or(100) + sum([2, 3]).unwrap_or(100)",
+                103,
+            ),
             ("next(4).unwrap_or(50) * 100 + next(3).unwrap_or(50)", 350),
-            ("let v = [2, 3, 4]; v.map(|x| half(x).unwrap_or(50)).sum()", 53),
+            (
+                "let v = [2, 3, 4]; v.map(|x| half(x).unwrap_or(50)).sum()",
+                53,
+            ),
         ],
     );
     // Wasm does not make a text of a number.
@@ -455,8 +710,14 @@ fn a_jump_inside_of_its_code_runs() {
          fn main() -> u64 { f().len() }";
     runs(text, ALL, "2");
     let tasks = [
-        ("let mut t = 0; par_for i in 0..5 reduce(+: t) { for k in 0..9 { if k == 2 { break; } t += i; } } t", 20),
-        ("let c = Channel<u64>.new(9); for k in 0..3 { spawn { if k == 1 { return; } c.send(k); } } Task.join_all(); c.len()", 2),
+        (
+            "let mut t = 0; par_for i in 0..5 reduce(+: t) { for k in 0..9 { if k == 2 { break; } t += i; } } t",
+            20,
+        ),
+        (
+            "let c = Channel<u64>.new(9); for k in 0..3 { spawn { if k == 1 { return; } c.send(k); } } Task.join_all(); c.len()",
+            2,
+        ),
     ];
     runs(&all_cases(&items, "Task", &tasks), ALL, "2");
     let tiers = [(

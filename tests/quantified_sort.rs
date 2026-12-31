@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 
 use serde_json::Value;
 use support::cli;
@@ -21,11 +21,13 @@ fn sort_order_is_checked_on_the_actual_annotated_function() {
         assert_eq!(report["proven_after"], 1, "{report}");
         let annotated = report["annotated_source"].as_str().unwrap();
         assert_eq!(annotated.matches(".all(").count(), 3);
-        assert!(report["inferred"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|c| c["z3_proven"] == true && c["kind"] == "invariant"));
+        assert!(
+            report["inferred"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["z3_proven"] == true && c["kind"] == "invariant")
+        );
         let (json, _) = cli(annotated, &["check", "--json", "--no-cache"], 0);
         let check: Value = serde_json::from_str(&json).unwrap();
         assert_eq!(check["proof_coverage"]["proven"], 1);

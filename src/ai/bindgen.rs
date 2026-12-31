@@ -94,15 +94,15 @@ fn to_pascal_case(raw: &str) -> String {
 
 /// Resolve compiler/linker flags via `pkg-config --libs <pkg>` (gracefully falling back to `-l<pkg>`).
 pub fn resolve_pkg_config(pkg: &str) -> Vec<String> {
-    if let Ok(out) = Command::new("pkg-config").args(["--libs", pkg]).output() {
-        if out.status.success() {
-            let flags: Vec<String> = String::from_utf8_lossy(&out.stdout)
-                .split_whitespace()
-                .map(|s| s.to_string())
-                .collect();
-            if !flags.is_empty() {
-                return flags;
-            }
+    if let Ok(out) = Command::new("pkg-config").args(["--libs", pkg]).output()
+        && out.status.success()
+    {
+        let flags: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect();
+        if !flags.is_empty() {
+            return flags;
         }
     }
     vec![format!("-l{pkg}")]
@@ -134,10 +134,10 @@ pub(crate) fn bindgen_with_clang_flags(
         return Err(format!("a module cannot have the name `{module_name}`"));
     }
     let named = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '+') || c == '/';
-    if let Some(package) = pkg_config {
-        if package.starts_with('-') || !package.chars().all(named) {
-            return Err(format!("`{package}` is not the name of a package"));
-        }
+    if let Some(package) = pkg_config
+        && (package.starts_with('-') || !package.chars().all(named))
+    {
+        return Err(format!("`{package}` is not the name of a package"));
     }
     let header = c_header::read(header_src, folder, pkg_config, clang_flags)?;
     let Header {

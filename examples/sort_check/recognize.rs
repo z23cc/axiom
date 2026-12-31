@@ -51,9 +51,11 @@ pub fn recognize(source: &str) -> Result<(usize, Vec<(usize, usize)>), String> {
     let [Item::Fn(sort)] = module.items.as_slice() else {
         return Err("expected a single sort function".into());
     };
-    let [Expr::Binary {
-        op: BinOp::Eq, rhs, ..
-    }] = sort.requires.as_slice()
+    let [
+        Expr::Binary {
+            op: BinOp::Eq, rhs, ..
+        },
+    ] = sort.requires.as_slice()
     else {
         return Err("expected requires { v.len() == N }".into());
     };

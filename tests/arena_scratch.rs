@@ -1,8 +1,6 @@
 //! Scratch allocations in loops and their callees can use a shorter arena
 //! scope when no reference survives it and no counters observe it.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
 
 use axiom::{fmt::format_module, mono::specialize_module, parser::parse_module};
 

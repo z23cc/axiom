@@ -1,6 +1,5 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 fn check_lookups(constructor: &str, ty: &str, first: &str, target: &str, fallback: &str) {
     let source = format!(

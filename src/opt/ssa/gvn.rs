@@ -106,14 +106,13 @@ impl ValueNumbering {
             for (_, v) in &mut phi.incoming {
                 *v = resolve_remap(*v, &self.aliases);
             }
-            if let Some(&(_, first)) = phi.incoming.first() {
-                if first != phi.id
-                    && self.kinds[first] == self.kinds[phi.id]
-                    && phi.incoming.iter().all(|&(_, v)| v == first)
-                {
-                    self.aliases.insert(phi.id, first);
-                    return false;
-                }
+            if let Some(&(_, first)) = phi.incoming.first()
+                && first != phi.id
+                && self.kinds[first] == self.kinds[phi.id]
+                && phi.incoming.iter().all(|&(_, v)| v == first)
+            {
+                self.aliases.insert(phi.id, first);
+                return false;
             }
             true
         });
@@ -229,12 +228,12 @@ impl ValueNumbering {
             && matches!(op, WrapAdd | WrapMul | BitAnd | BitOr | BitXor)
         {
             for (child, other) in [(a, b), (b, a)] {
-                if let Shape::Binary(inner, x, y) = self.shapes[child] {
-                    if op == inner {
-                        let mut leaves = [x, y, other];
-                        leaves.sort_unstable();
-                        return ExprKey::Associative(op, leaves);
-                    }
+                if let Shape::Binary(inner, x, y) = self.shapes[child]
+                    && op == inner
+                {
+                    let mut leaves = [x, y, other];
+                    leaves.sort_unstable();
+                    return ExprKey::Associative(op, leaves);
                 }
             }
         }

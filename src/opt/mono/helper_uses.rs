@@ -1,6 +1,6 @@
 //! A helper executes a piece of its enclosing function, which can have other effects elsewhere.
 use super::*;
-use crate::opt::generic_fns::{lookup, Env, TypedWalk};
+use crate::opt::generic_fns::{Env, TypedWalk, lookup};
 use crate::verify::{builtins, expr_ty::DeclaredTypes};
 
 /// Collect after substitution so calls to a handler arm or callback have concrete targets.
@@ -87,10 +87,10 @@ struct Scan<'a> {
 
 impl Scan<'_> {
     fn method(&mut self, owner: &str, method: &str, module: bool) {
-        if let Some(op) = builtins::lookup(owner, method, module) {
-            if !op.effect.is_empty() {
-                self.uses.insert(op.effect.into());
-            }
+        if let Some(op) = builtins::lookup(owner, method, module)
+            && !op.effect.is_empty()
+        {
+            self.uses.insert(op.effect.into());
         }
     }
 

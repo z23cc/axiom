@@ -7,13 +7,13 @@ use axiom::autofix::auto_fix;
 use axiom::check::check_module;
 use axiom::fmt::{comments, format_module, format_source, same_program};
 use axiom::infer_specs::{infer_file, infer_specs_source};
-use axiom::lexer::{tokenize, TokenKind};
+use axiom::lexer::{TokenKind, tokenize};
 use axiom::parser::parse_module;
 use axiom::runtime::Interpreter;
-use axiom::workspace::{load_workspace, Sources};
+use axiom::workspace::{Sources, load_workspace};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn files(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -290,8 +290,25 @@ const GRAMMAR: &[(char, &[&str], &[&str])] = &[
     (
         'e',
         &[
-            "1", "0xF_F", "2.50", "true", "\"a {b}\"", "\"\\\"q\\\" \\\\ \\n\\té\"", "()", "x", "T",
-            "T.A", "I64.MIN", "U64.MAX", "?", "?h", "lib::x", "[]", "new T { }", "new Map { }", "x.0",
+            "1",
+            "0xF_F",
+            "2.50",
+            "true",
+            "\"a {b}\"",
+            "\"\\\"q\\\" \\\\ \\n\\té\"",
+            "()",
+            "x",
+            "T",
+            "T.A",
+            "I64.MIN",
+            "U64.MAX",
+            "?",
+            "?h",
+            "lib::x",
+            "[]",
+            "new T { }",
+            "new Map { }",
+            "x.0",
         ],
         &[
             "($e) $o ($e)",
@@ -411,7 +428,17 @@ const GRAMMAR: &[(char, &[&str], &[&str])] = &[
     (
         'p',
         &[
-            "_", "1", "-2", "true", "\"s\"", "None", "let v#", "Some(v#)", "Ok(_)", "T.A", "T.A as v#",
+            "_",
+            "1",
+            "-2",
+            "true",
+            "\"s\"",
+            "None",
+            "let v#",
+            "Some(v#)",
+            "Ok(_)",
+            "T.A",
+            "T.A as v#",
         ],
         &[
             "($p, $p)",
@@ -440,9 +467,7 @@ const GRAMMAR: &[(char, &[&str], &[&str])] = &[
     ('n', &["{ }"], &["{ $s f(); }"]),
     (
         's',
-        &[
-            "x = 1;", "return;", "break;", "continue;", "fail Bad;",
-        ],
+        &["x = 1;", "return;", "break;", "continue;", "fail Bad;"],
         &[
             "let x = $e;",
             "let mut y: $t = $e;",

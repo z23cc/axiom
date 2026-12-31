@@ -62,7 +62,9 @@ fn matrix(backend: &str, run: impl Fn(&str) -> String) {
         let seed = first.wrapping_add(offset);
         let (source, expected) = generator::program(seed);
         // Print before execution so a build failure, timeout or trap is replayable too.
-        eprintln!("{backend} expected {expected} | AXIOM_MATRIX_SEED={seed} AXIOM_MATRIX_CASES=1 cargo test --test generated_backend_matrix {backend}");
+        eprintln!(
+            "{backend} expected {expected} | AXIOM_MATRIX_SEED={seed} AXIOM_MATRIX_CASES=1 cargo test --test generated_backend_matrix {backend}"
+        );
         assert_eq!(
             run(&source),
             expected.to_string(),

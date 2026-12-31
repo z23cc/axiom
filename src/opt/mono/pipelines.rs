@@ -2,12 +2,12 @@
 //! range that adds to an `i64`. So each value runs through all steps before the next one starts,
 //! and no step keeps its values.
 
-use super::captures::{keep_values, needs_function, LastChanges};
+use super::captures::{LastChanges, keep_values, needs_function};
 use super::*;
-use crate::opt::drop_pass::{run_before, Known};
+use crate::opt::drop_pass::{Known, run_before};
 use crate::opt::operands::is_constant;
 use crate::verify::expr_ty::{
-    is_pipeline_method, pipeline_elem_ty, word_elem, DeclaredTypes, VarTy,
+    DeclaredTypes, VarTy, is_pipeline_method, pipeline_elem_ty, word_elem,
 };
 
 type Vars<'v> = &'v dyn Fn(&str) -> VarTy;
@@ -360,7 +360,7 @@ pub(super) fn typed_pipeline(
                     method: "len".into(),
                     args: Vec::new(),
                     span: e.span(),
-                })
+                });
             }
             _ => {}
         }

@@ -35,7 +35,7 @@ For native byte-loop recognition, [the executable examples](../../tests/byte_loo
 show the accepted CRC32, CRC32C and padded Base64 encoder loops. These
 patterns take one read-only `Vec<u8>` and cover the whole function. Changing
 the alphabet, padding, polynomial or observable effects can prevent a match.
-Run `cargo test --test byte_loop_idioms` to check both the generated calls
+Run `cargo test --test optimization -- byte_loop_idioms::` to check both the generated calls
 and the native output for complete groups and tails.
 
 - `many` calls 500 functions in one long basic block. `chain` exercises purity analysis along a 1,000-call chain. These synthetic cases expose repeated work in compiler passes.

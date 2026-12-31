@@ -1,8 +1,7 @@
 //! A struct or an enum arrives whole from a channel and in a spawned task, on every engine.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{refused, runs, ENGINES};
+use crate::engines;
+use crate::support;
+use engines::{ENGINES, refused, runs};
 use support::cli;
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
@@ -77,8 +76,9 @@ fn all_give(cases: &[(&str, u64)]) {
     } else {
         "Task"
     };
-    let source =
-        format!("module m\n{TYPES}{bodies}fn main() -> u64 uses {{ {effects} }} {{ let mut ok = 0; {checks} ok }}");
+    let source = format!(
+        "module m\n{TYPES}{bodies}fn main() -> u64 uses {{ {effects} }} {{ let mut ok = 0; {checks} ok }}"
+    );
     let ok = cases.len().to_string();
     runs(&source, ENGINES, &ok);
     runs(&source, &[LLVM], &ok);
@@ -204,14 +204,32 @@ fn a_received_value_is_dropped_once() {
 #[test]
 fn a_task_sends_and_captures_enums() {
     all_give(&[
-        ("let c = Channel<List>.new(); spawn { for i in 0..5 { c.send(list(i)); } }
-          let mut all = 0; for i in 0..5 { all = all * 10 + of_list(c.recv()); } all", 12345),
-        ("let c = Channel<List>.new(); let e = list(6); spawn { c.send(take e); } let z = [9, 9]; of_list(c.recv())", 7),
-        ("let c = Channel<Num>.new(); let e = new Num.Some { n: 6 }; spawn { c.send(e); } of_num(c.recv())", 6),
-        ("let c = Channel<u64>.new(); let e = Unit.Z; spawn { c.send(of_unit(e)); } c.recv()", 3),
-        ("let c = Channel<u64>.new(); let m = mixed(); spawn { c.send(of_mixed(m)); } c.recv()", 1532),
-        ("let c = Channel<u64>.new(); let e = conn(5); let f = conn(0);
-          spawn { c.send(of_conn(e) * 10 + of_conn(f)); } c.recv()", 53),
+        (
+            "let c = Channel<List>.new(); spawn { for i in 0..5 { c.send(list(i)); } }
+          let mut all = 0; for i in 0..5 { all = all * 10 + of_list(c.recv()); } all",
+            12345,
+        ),
+        (
+            "let c = Channel<List>.new(); let e = list(6); spawn { c.send(take e); } let z = [9, 9]; of_list(c.recv())",
+            7,
+        ),
+        (
+            "let c = Channel<Num>.new(); let e = new Num.Some { n: 6 }; spawn { c.send(e); } of_num(c.recv())",
+            6,
+        ),
+        (
+            "let c = Channel<u64>.new(); let e = Unit.Z; spawn { c.send(of_unit(e)); } c.recv()",
+            3,
+        ),
+        (
+            "let c = Channel<u64>.new(); let m = mixed(); spawn { c.send(of_mixed(m)); } c.recv()",
+            1532,
+        ),
+        (
+            "let c = Channel<u64>.new(); let e = conn(5); let f = conn(0);
+          spawn { c.send(of_conn(e) * 10 + of_conn(f)); } c.recv()",
+            53,
+        ),
     ]);
 }
 

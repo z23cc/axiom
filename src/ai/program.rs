@@ -1,12 +1,12 @@
 use crate::acp::{self, FullCheckReport};
-use crate::ai::evidence::{functions, proven_in, TestRun};
+use crate::ai::evidence::{TestRun, functions, proven_in};
 use crate::ast::*;
 use crate::check::Diagnostic;
 use crate::frontend::fn_key::visit_strings;
 use crate::frontend::namespaces::item_name;
 use crate::frontend::workspace::{
-    parse_import_spec, IndexedFile, ItemRanges, LoadedWorkspace, Origins, SharedWorkspace,
-    SourceFile, Sources, SOURCE,
+    IndexedFile, ItemRanges, LoadedWorkspace, Origins, SOURCE, SharedWorkspace, SourceFile,
+    Sources, parse_import_spec,
 };
 use crate::smt::{FnVerification, VerifyStatus};
 use std::collections::{BTreeMap, BTreeSet};
@@ -415,20 +415,32 @@ mod relinking {
             ("cost.ax", "module rates\npub fn fee() -> u64 { extra() }"),
             ("other.ax", "module other\npub fn tax() -> u64 { 4 }"),
             ("cost.ax", "module rates\npub fn fee() -> u64 { 5 }"),
-            ("cost.ax", "module rates\npub fn helper() -> u64 { 6 }\nfn fee() -> u64 { helper() }"),
-            ("cost.ax", "module rates\npub fn helper() -> u64 { 6 }\npub fn fee() -> u64 { helper() }"),
-            ("app.ax", "module app\nimport cost as r;\nimport other;\nfn total() -> u64 { r::fee() + other::tax() }"),
+            (
+                "cost.ax",
+                "module rates\npub fn helper() -> u64 { 6 }\nfn fee() -> u64 { helper() }",
+            ),
+            (
+                "cost.ax",
+                "module rates\npub fn helper() -> u64 { 6 }\npub fn fee() -> u64 { helper() }",
+            ),
+            (
+                "app.ax",
+                "module app\nimport cost as r;\nimport other;\nfn total() -> u64 { r::fee() + other::tax() }",
+            ),
         ] {
-            files.insert(path.into(),source.into());
-            let next = SessionProgram::load("app.ax",&files,Some(&last)).unwrap();
-            let cold = Program::load_virtual("app.ax",&files).unwrap();
-            assert_eq!(next.whole(),cold.whole(),"{source}");
-            assert_eq!(next.names,cold.names);
+            files.insert(path.into(), source.into());
+            let next = SessionProgram::load("app.ax", &files, Some(&last)).unwrap();
+            let cold = Program::load_virtual("app.ax", &files).unwrap();
+            assert_eq!(next.whole(), cold.whole(), "{source}");
+            assert_eq!(next.names, cold.names);
             if source.contains("extra() }") {
-                assert_ne!(next.qualified_name("extra").as_deref(),Some("app::extra"));
+                assert_ne!(next.qualified_name("extra").as_deref(), Some("app::extra"));
             }
             if source.contains("helper() ->") {
-                assert_eq!(next.whole().visibility_violations.is_empty(),source.contains("pub fn fee"));
+                assert_eq!(
+                    next.whole().visibility_violations.is_empty(),
+                    source.contains("pub fn fee")
+                );
             }
             last = next;
         }

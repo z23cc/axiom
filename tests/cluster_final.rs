@@ -1,5 +1,5 @@
 use axiom::cluster_sim::{
-    render_cluster_sim_json, simulate_cluster, ChaosConfig, ClusterEvent, ClusterSimReport,
+    ChaosConfig, ClusterEvent, ClusterSimReport, render_cluster_sim_json, simulate_cluster,
 };
 use axiom::parser::parse_module;
 

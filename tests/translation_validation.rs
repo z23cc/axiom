@@ -132,10 +132,11 @@ fn reject_out_of_scope_sources_and_targets() {
     assert!(t.bytes.ends_with(&[0x20, 0, 0x0b]));
     let get = t.bytes.len() - 3;
     t.bytes[get] = 0x10; // call clock_now
-    assert!(t
-        .validate()
-        .unwrap_err()
-        .contains("unsupported Wasm opcode"));
+    assert!(
+        t.validate()
+            .unwrap_err()
+            .contains("unsupported Wasm opcode")
+    );
 }
 
 const GUARDED: &str = "if y == 0 { 0 } else { x / y }";
@@ -181,9 +182,10 @@ fn witness(t: &Translation, case: &str) -> String {
 #[test]
 fn reversing_select_operands_changes_the_value() {
     let mut t = conditional("if x < y { x } else { y }");
-    assert!(t
-        .bytes
-        .ends_with(&[0x20, 0, 0x20, 1, 0x20, 0, 0x20, 1, 0x54, 0x1b, 0x0b]));
+    assert!(
+        t.bytes
+            .ends_with(&[0x20, 0, 0x20, 1, 0x20, 0, 0x20, 1, 0x54, 0x1b, 0x0b])
+    );
     let end = t.bytes.len();
     t.bytes.swap(end - 10, end - 8);
     let model = witness(&t, "reversed select");
@@ -246,8 +248,9 @@ fn reject_invalid_dispatch_and_ill_typed_select() {
     let compare = t.bytes.len() - 3;
     assert_eq!(t.bytes[compare], 0x54);
     t.bytes[compare] = 0x7c;
-    assert!(t
-        .validate()
-        .unwrap_err()
-        .contains("expected i32 select condition"));
+    assert!(
+        t.validate()
+            .unwrap_err()
+            .contains("expected i32 select condition")
+    );
 }

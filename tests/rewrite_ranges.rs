@@ -1,10 +1,9 @@
 //! A formula for a loop and a matrix power for a recurrence give the value and the fault of the
 //! source for every type and range, not only where the numbers stay small.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 use axiom::parser::parse_module;
-use engines::{runs, ENGINES};
+use engines::{ENGINES, runs};
 use support::cli;
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];

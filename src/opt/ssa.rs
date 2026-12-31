@@ -45,7 +45,7 @@ pub mod simd;
 pub(crate) use affine::{Affine, AffineKernel, AffineReduction, Guard, LaneTest};
 pub(crate) use liveness::LiveRanges;
 pub(crate) use lower::SsaDebug;
-pub use simd::{detect_ssa_simd_loops, SsaSimdKind, SsaSimdLoop, VecSimdOp};
+pub use simd::{SsaSimdKind, SsaSimdLoop, VecSimdOp, detect_ssa_simd_loops};
 
 use cfg_build::*;
 use desugar::*;
@@ -841,11 +841,13 @@ pub fn optimize_module_ssa(m: &mut Module) -> SsaOptStats {
             total.bounds_elided += ssa_fn.stats.bounds_elided;
             total.dce_removed += ssa_fn.stats.dce_removed;
 
-            if verified && ssa_fn.modified && !ssa_fn.has_early_return {
-                if let Some(new_body) = reconstruct_ast_from_ssa(&ssa_fn, f.body.span) {
-                    f.body = new_body;
-                    total.functions_rewritten += 1;
-                }
+            if verified
+                && ssa_fn.modified
+                && !ssa_fn.has_early_return
+                && let Some(new_body) = reconstruct_ast_from_ssa(&ssa_fn, f.body.span)
+            {
+                f.body = new_body;
+                total.functions_rewritten += 1;
             }
         }
     }

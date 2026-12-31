@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 
 use axiom::{codegen_llvm::emit_llvm_ir, parser::parse_module};
 

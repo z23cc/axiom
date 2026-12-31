@@ -1,6 +1,4 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
 
 #[test]
 fn i64_checks_literal_range_on_either_side_of_an_operator() {

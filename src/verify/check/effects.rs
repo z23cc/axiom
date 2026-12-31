@@ -527,10 +527,10 @@ impl Checker<'_> {
     /// Notes that this code changes the variable `var`, called `name`.
     pub(super) fn note_change(&mut self, var: usize, name: &str) {
         self.changes.push((var, false));
-        if let Some(closure) = &mut self.closure {
-            if closure.is_captured(var) {
-                closure.facts.changes.insert(var, name.to_string());
-            }
+        if let Some(closure) = &mut self.closure
+            && closure.is_captured(var)
+        {
+            closure.facts.changes.insert(var, name.to_string());
         }
     }
 

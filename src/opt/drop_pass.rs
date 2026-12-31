@@ -17,7 +17,7 @@ mod views;
 pub(crate) use desugar::rename_free;
 pub(crate) use elements::is_element_drop;
 pub(super) use groups::{
-    group, group_statement_parts, group_untyped, marker, run_before, Group, Known,
+    Group, Known, group, group_statement_parts, group_untyped, marker, run_before,
 };
 pub(crate) use release::is_release_work;
 
@@ -200,32 +200,31 @@ pub(super) fn infer_expr_type(
             return ty_hint.cloned();
         }
         Expr::FieldAccess { expr, .. } => {
-            if let Expr::Var(base, _) = peel_transparent(expr) {
-                if soa_ret_vars.contains(base) && ty_hint.is_some() {
-                    return ty_hint.cloned();
-                }
+            if let Expr::Var(base, _) = peel_transparent(expr)
+                && soa_ret_vars.contains(base)
+                && ty_hint.is_some()
+            {
+                return ty_hint.cloned();
             }
         }
         Expr::MethodCall {
             receiver, method, ..
         } => {
-            if let Some(TypeExpr::Named(n)) = ty_hint {
-                if (receiver == "Map"
+            if let Some(TypeExpr::Named(n)) = ty_hint
+                && ((receiver == "Map"
                     && matches!(method.as_str(), "new" | "with_capacity")
                     && (n.starts_with("Map<") || n == "StrMap"))
-                    || (receiver == "Channel" && method == "new" && n.starts_with("Channel<"))
-                {
-                    return Some(TypeExpr::Named(n.clone()));
-                }
+                    || (receiver == "Channel" && method == "new" && n.starts_with("Channel<")))
+            {
+                return Some(TypeExpr::Named(n.clone()));
             }
-            if method == "recv" && ty_hint.is_some() {
-                if let Some(rty) = var_types.get(receiver) {
-                    if let TypeExpr::Named(rn) = ip.resolve_ty(rty) {
-                        if parse_channel_elem_ty(rn).is_none() {
-                            return ty_hint.cloned();
-                        }
-                    }
-                }
+            if method == "recv"
+                && ty_hint.is_some()
+                && let Some(rty) = var_types.get(receiver)
+                && let TypeExpr::Named(rn) = ip.resolve_ty(rty)
+                && parse_channel_elem_ty(rn).is_none()
+            {
+                return ty_hint.cloned();
             }
         }
         _ => {}
@@ -418,10 +417,10 @@ fn insert(m: &mut Module, copies_loop_vecs: bool) -> (usize, usize) {
         for (sname, flds) in &struct_drop_field_list {
             let mut additions = Vec::new();
             for (_, _, fk) in flds {
-                if let OwnedKind::Custom(idx) = fk {
-                    if let Some(sub) = glue_uses.get(&custom[*idx]) {
-                        additions.extend(sub.iter().cloned());
-                    }
+                if let OwnedKind::Custom(idx) = fk
+                    && let Some(sub) = glue_uses.get(&custom[*idx])
+                {
+                    additions.extend(sub.iter().cloned());
                 }
             }
             let entry = glue_uses.entry(sname.clone()).or_default();
@@ -435,10 +434,10 @@ fn insert(m: &mut Module, copies_loop_vecs: bool) -> (usize, usize) {
             let mut additions = Vec::new();
             for (_, flds) in vlist {
                 for (_, _, fk) in flds {
-                    if let OwnedKind::Custom(idx) = fk {
-                        if let Some(sub) = glue_uses.get(&custom[*idx]) {
-                            additions.extend(sub.iter().cloned());
-                        }
+                    if let OwnedKind::Custom(idx) = fk
+                        && let Some(sub) = glue_uses.get(&custom[*idx])
+                    {
+                        additions.extend(sub.iter().cloned());
                     }
                 }
             }
@@ -696,33 +695,33 @@ fn insert(m: &mut Module, copies_loop_vecs: bool) -> (usize, usize) {
     let mut static_methods = BTreeSet::new();
 
     for item in &m.items {
-        if let Item::Impl(im) = item {
-            if im.type_params.is_empty() {
-                for mf in &im.methods {
-                    let has_self = mf.params.first().is_some_and(|p| p.name == "self");
-                    if !has_self {
-                        static_methods.insert((im.target_ty.clone(), mf.name.clone()));
-                    }
-                    let arg_params = if has_self {
-                        &mf.params[1..]
-                    } else {
-                        &mf.params[..]
-                    };
-                    let takes: Vec<bool> = arg_params
-                        .iter()
-                        .map(|p| p.mode == ParamMode::Take)
-                        .collect();
-                    let receiver = has_self && mf.params[0].mode == ParamMode::Take;
-                    if receiver || takes.iter().any(|&t| t) {
-                        let key = (im.target_ty.clone(), mf.name.clone());
-                        impl_method_take_params.insert(
-                            key,
-                            MethodTakes {
-                                receiver,
-                                args: takes,
-                            },
-                        );
-                    }
+        if let Item::Impl(im) = item
+            && im.type_params.is_empty()
+        {
+            for mf in &im.methods {
+                let has_self = mf.params.first().is_some_and(|p| p.name == "self");
+                if !has_self {
+                    static_methods.insert((im.target_ty.clone(), mf.name.clone()));
+                }
+                let arg_params = if has_self {
+                    &mf.params[1..]
+                } else {
+                    &mf.params[..]
+                };
+                let takes: Vec<bool> = arg_params
+                    .iter()
+                    .map(|p| p.mode == ParamMode::Take)
+                    .collect();
+                let receiver = has_self && mf.params[0].mode == ParamMode::Take;
+                if receiver || takes.iter().any(|&t| t) {
+                    let key = (im.target_ty.clone(), mf.name.clone());
+                    impl_method_take_params.insert(
+                        key,
+                        MethodTakes {
+                            receiver,
+                            args: takes,
+                        },
+                    );
                 }
             }
         }
@@ -737,11 +736,11 @@ fn insert(m: &mut Module, copies_loop_vecs: bool) -> (usize, usize) {
     // The columns of a returned vector of structs belong to the caller, which takes them out of
     // the struct. It has no drop of its own.
     for item in &m.items {
-        if let Item::Struct(sd) = item {
-            if sd.name.starts_with("__SoaVec_") {
-                let columns = sd.fields.iter().map(|f| f.name.clone()).collect();
-                struct_owned_fields.insert(sd.name.clone(), columns);
-            }
+        if let Item::Struct(sd) = item
+            && sd.name.starts_with("__SoaVec_")
+        {
+            let columns = sd.fields.iter().map(|f| f.name.clone()).collect();
+            struct_owned_fields.insert(sd.name.clone(), columns);
         }
     }
 
@@ -817,32 +816,30 @@ impl ScopedWalk for OwnerTypes<'_> {
             op: AssignOp::Assign,
             ..
         } = stmt
-        {
-            if env
+            && env
                 .get(base)
                 .and_then(Option::as_ref)
                 .and_then(|ty| self.ip.owned_element(ty))
                 .is_some()
-            {
-                let expr = Expr::MethodCall {
-                    receiver: base.clone(),
-                    method: "set".into(),
-                    args: vec![
-                        CallArg::read(index.as_ref().clone()),
-                        CallArg::read(value.clone()),
-                    ],
-                    span: *span,
-                };
-                *stmt = Stmt::ExprStmt { expr, span: *span };
-            }
+        {
+            let expr = Expr::MethodCall {
+                receiver: base.clone(),
+                method: "set".into(),
+                args: vec![
+                    CallArg::read(index.as_ref().clone()),
+                    CallArg::read(value.clone()),
+                ],
+                span: *span,
+            };
+            *stmt = Stmt::ExprStmt { expr, span: *span };
         }
     }
 
     fn bind(&mut self, env: &mut Env, name: &str, ty: Option<TypeExpr>) {
-        if let Some(ty) = &ty {
-            if self.ip.kind_from_type(ty).is_some() {
-                self.found.insert(name.to_string(), ty.clone());
-            }
+        if let Some(ty) = &ty
+            && self.ip.kind_from_type(ty).is_some()
+        {
+            self.found.insert(name.to_string(), ty.clone());
         }
         self.all.insert(name.to_string(), ty.clone());
         env.insert(name.to_string(), ty);

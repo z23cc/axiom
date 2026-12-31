@@ -1,5 +1,5 @@
 use super::Symbol;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const LEVELS: [&str; 4] = ["summary", "usage", "detail", "deep"];
 

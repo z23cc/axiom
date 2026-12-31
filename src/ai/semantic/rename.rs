@@ -1,6 +1,6 @@
-use super::{items::Replacement, symbols, Item, Transaction};
+use super::{Item, Transaction, items::Replacement, symbols};
 use crate::{ai::lsp::virtual_rename, parser::parse_module, rewrite::Edits};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
 impl Transaction {
@@ -103,7 +103,7 @@ impl Transaction {
 // this spelling came from a resolved reference. Match parentheses once,
 // including nested calls, and apply insertions in descending byte order.
 fn append_argument(source: &mut String, name: &str, param: &str, value: u64) -> Result<(), String> {
-    use crate::lexer::{tokenize, TokenKind::*};
+    use crate::lexer::{TokenKind::*, tokenize};
     let tokens = tokenize(source).map_err(|e| e.message)?;
     let mut stack = Vec::new();
     let mut insertions = Vec::new();

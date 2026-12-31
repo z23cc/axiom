@@ -420,7 +420,7 @@ fn unresolved_symbol_preserves_existing_output() {
 
 #[test]
 fn identical_fast_images_reuse_only_regular_executables() {
-    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     let root = test_dir("reuse");
     let app = root.join("app");
     let other = root.join("other");

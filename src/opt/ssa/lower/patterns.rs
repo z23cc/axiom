@@ -17,23 +17,32 @@ impl FullLowerCtx<'_, '_> {
     ) -> Result<(), String> {
         let ty = self.val_ty(val);
         if let Some(def) = self.tagged_union(&ty) {
-            if let Pattern::Variant { typestate, .. } = pattern {
-                if typestate != &def.name {
-                    let variant_idx = def.variants.iter().position(|v|
-                        matches!(&v.fields[0].ty, TypeExpr::Named(name) if name == typestate)
-                    ).ok_or_else(|| format!("ssa lower: line {}: {typestate} is not a union member", span.line))?;
-                    let tag = self.emit_ty(
-                        TypeExpr::U64,
-                        SsaOp::VariantTag {
-                            base: val,
-                            typestate: def.name.clone(),
-                        },
-                        span,
-                    );
-                    self.require(BinOp::Eq, tag, variant_idx as i128, fail_bb, span);
-                    let member = self.union_member(def, val, variant_idx, span);
-                    return self.lower_pattern(pattern, member, fail_bb, env, span);
-                }
+            if let Pattern::Variant { typestate, .. } = pattern
+                && typestate != &def.name
+            {
+                let variant_idx = def
+                    .variants
+                    .iter()
+                    .position(
+                        |v| matches!(&v.fields[0].ty, TypeExpr::Named(name) if name == typestate),
+                    )
+                    .ok_or_else(|| {
+                        format!(
+                            "ssa lower: line {}: {typestate} is not a union member",
+                            span.line
+                        )
+                    })?;
+                let tag = self.emit_ty(
+                    TypeExpr::U64,
+                    SsaOp::VariantTag {
+                        base: val,
+                        typestate: def.name.clone(),
+                    },
+                    span,
+                );
+                self.require(BinOp::Eq, tag, variant_idx as i128, fail_bb, span);
+                let member = self.union_member(def, val, variant_idx, span);
+                return self.lower_pattern(pattern, member, fail_bb, env, span);
             }
             if matches!(pattern, Pattern::Int(_) | Pattern::Range { .. }) {
                 // Integer unions can contain both signed and unsigned words. Each

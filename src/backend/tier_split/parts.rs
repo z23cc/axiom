@@ -6,14 +6,14 @@
 
 use super::RpcEndpoint;
 use crate::ast::*;
-use crate::durable_sqlite::{column_codec, Codec};
+use crate::durable_sqlite::{Codec, column_codec};
 use crate::fmt;
-use crate::opt::generic_fns::{lookup, Env};
+use crate::opt::generic_fns::{Env, lookup};
 use crate::opt::generic_types::subst_type_expr;
 use crate::opt::scoped::ScopedWalk;
 use crate::sha256::sha256_hex;
 use crate::stdlib::with_referenced_stdlib;
-use crate::verify::expr_ty::{base_name, hides_fn, DeclaredTypes};
+use crate::verify::expr_ty::{DeclaredTypes, base_name, hides_fn};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(super) struct Part {
@@ -53,10 +53,10 @@ pub(super) fn part(m: &Module, tier: Tier) -> Result<Part, String> {
         }
         // An `impl` without methods names types too.
         for item in own {
-            if let Item::Impl(im) = item {
-                if pass.has_all_of(im) {
-                    pass.use_type(&TypeExpr::parse(&im.target_ty), im.span);
-                }
+            if let Item::Impl(im) = item
+                && pass.has_all_of(im)
+            {
+                pass.use_type(&TypeExpr::parse(&im.target_ty), im.span);
             }
         }
         if !pass.waiting.is_empty() {
@@ -393,7 +393,9 @@ impl<'m> PartPass<'m> {
             ),
             Some(_) => self.refuse(
                 at,
-                format!("the `extern` function `{name}` is on the server. Call it in an `@server` block"),
+                format!(
+                    "the `extern` function `{name}` is on the server. Call it in an `@server` block"
+                ),
             ),
             None => {}
         }
@@ -404,12 +406,11 @@ impl<'m> PartPass<'m> {
     /// How a value of type `ty` goes from one side to the other.
     fn codec(&self, ty: &TypeExpr) -> Result<Codec, String> {
         let codec = column_codec(ty, &self.types)?;
-        if let Codec::Key(table) = &codec {
-            if let Some(Item::Table(t)) = self.others.get(table.as_str()) {
-                if t.tier == Tier::Client {
-                    return Err(format!("the table `{table}` is only in the client"));
-                }
-            }
+        if let Codec::Key(table) = &codec
+            && let Some(Item::Table(t)) = self.others.get(table.as_str())
+            && t.tier == Tier::Client
+        {
+            return Err(format!("the table `{table}` is only in the client"));
         }
         Ok(codec)
     }

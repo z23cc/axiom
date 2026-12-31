@@ -102,7 +102,7 @@ impl InlineContext {
 }
 
 pub(super) fn inline_small_pure_fns(m: &mut Module) -> usize {
-    use crate::verify::smt::index::{walk_block, Node};
+    use crate::verify::smt::index::{Node, walk_block};
     // Inlining only rewrites direct calls. Discover them before cloning candidate
     // bodies, and preserve module order when visiting their callers.
     let mut called = std::collections::HashSet::new();
@@ -218,11 +218,11 @@ fn build_inline_context(m: &Module, called: &std::collections::HashSet<&str>) ->
 
 fn resolve_type<'a>(mut ty: &'a TypeExpr, aliases: &'a BTreeMap<String, TypeExpr>) -> &'a TypeExpr {
     for _ in 0..8 {
-        if let TypeExpr::Named(name) = ty {
-            if let Some(target) = aliases.get(name) {
-                ty = target;
-                continue;
-            }
+        if let TypeExpr::Named(name) = ty
+            && let Some(target) = aliases.get(name)
+        {
+            ty = target;
+            continue;
         }
         break;
     }
@@ -329,10 +329,11 @@ fn extract_pure_return_block(blk: &Block, plain_structs: &BTreeSet<String>) -> O
         let t = blk.tail.as_deref()?;
         return is_pure_leaf_expr(t, plain_structs).then(|| t.clone());
     }
-    if blk.stmts.len() == 1 && blk.tail.is_none() {
-        if let Stmt::Return { value: Some(v), .. } = &blk.stmts[0] {
-            return is_pure_leaf_expr(v, plain_structs).then(|| v.clone());
-        }
+    if blk.stmts.len() == 1
+        && blk.tail.is_none()
+        && let Stmt::Return { value: Some(v), .. } = &blk.stmts[0]
+    {
+        return is_pure_leaf_expr(v, plain_structs).then(|| v.clone());
     }
     None
 }

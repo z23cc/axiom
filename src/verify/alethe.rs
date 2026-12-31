@@ -98,7 +98,15 @@ fn rare_rules(src: &str) -> Result<HashMap<String, RareRule>, String> {
     let mut rules = HashMap::new();
     for declaration in sexp::parse(src)? {
         let Some(
-            [Sexp::Symbol(command), Sexp::Symbol(name), Sexp::List(sorts), args, Sexp::List(order), conclusion_key, conclusion],
+            [
+                Sexp::Symbol(command),
+                Sexp::Symbol(name),
+                Sexp::List(sorts),
+                args,
+                Sexp::List(order),
+                conclusion_key,
+                conclusion,
+            ],
         ) = declaration.list()
         else {
             return Err("malformed declaration".into());
@@ -201,7 +209,13 @@ impl Checker {
                     .map_err(|e| format!("assume {id}: {e}"))?,
                 (
                     "step",
-                    [Sexp::Symbol(id), Sexp::List(clause), rule, Sexp::Symbol(name), rest @ ..],
+                    [
+                        Sexp::Symbol(id),
+                        Sexp::List(clause),
+                        rule,
+                        Sexp::Symbol(name),
+                        rest @ ..,
+                    ],
                 ) if rule.is_keyword(":rule") => {
                     refuted = self
                         .step(id, clause, name, rest)

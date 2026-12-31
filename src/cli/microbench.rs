@@ -105,7 +105,9 @@ pub(super) fn run(
                         "mean_ns_per_op": mean, "max_ns_per_op": max,
                     }));
                     if !json {
-                        println!("{name}: median {median:.2} ns/op (min {min:.2}, mean {mean:.2}, max {max:.2})");
+                        println!(
+                            "{name}: median {median:.2} ns/op (min {min:.2}, mean {mean:.2}, max {max:.2})"
+                        );
                     }
                 }
                 Err((status, error)) => {

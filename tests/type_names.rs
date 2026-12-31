@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 
 #[test]
 fn type_names_are_rejected_at_the_declaration() {

@@ -189,7 +189,7 @@ fn checked_simd_reduction_preserves_carries_and_faults() {
 
 #[test]
 fn runtime_reduction_matches_scalar_for_unaligned_pairs_and_all_tails() {
-    extern "C" {
+    unsafe extern "C" {
         fn axiom_checked_reduce(data: *const u64, count: u64, initial: u64, sub: u64) -> u64;
     }
     let values: Vec<u64> = (0..=513u64)
@@ -256,7 +256,7 @@ fn checked_map_lane_flags_and_batch_commit_match_scalar() {
 
 #[test]
 fn checked_map_commits_only_the_valid_prefix_in_place_or_out_of_place() {
-    extern "C" {
+    unsafe extern "C" {
         fn axiom_checked_map_prefix(
             a: *const u64,
             b: *const u64,

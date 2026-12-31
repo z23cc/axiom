@@ -511,7 +511,12 @@ fn v30_csg_incremental_jit_200_fn_edit_one_parallel_compile_and_daemon() {
     );
     println!(
         "[v3.0 CSG Inc-JIT 200-fn] cold={} µs ({} threads, {} fns) | edit-1-fn={} µs ({}/201 cache hits, 1 recompiled) | exec={} ns",
-        r1.compile_us, r1.parallel_threads, r1.recompiled_fns, r2.compile_us, r2.cache_hits, r2.exec_ns
+        r1.compile_us,
+        r1.parallel_threads,
+        r1.recompiled_fns,
+        r2.compile_us,
+        r2.cache_hits,
+        r2.exec_ns
     );
 
     // 3. Resident `AxiomDaemonEngine` direct API + live Unix domain socket round-trip!

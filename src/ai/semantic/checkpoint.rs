@@ -1,4 +1,4 @@
-use super::{snapshot::Receipts, Files, Snapshot, Workspace};
+use super::{Files, Snapshot, Workspace, snapshot::Receipts};
 use crate::sha256::sha256_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -99,10 +99,10 @@ impl Workspace {
         if !checkpoint["payload"].is_object() {
             return Err("expected a checkpoint with a payload object".into());
         }
-        if let Some(receipts) = checkpoint["payload"]["receipts"].as_object() {
-            if receipts.values().any(|receipt| !receipt.is_object()) {
-                return Err("expected checkpoint receipt objects".into());
-            }
+        if let Some(receipts) = checkpoint["payload"]["receipts"].as_object()
+            && receipts.values().any(|receipt| !receipt.is_object())
+        {
+            return Err("expected checkpoint receipt objects".into());
         }
         if let Some(records) = checkpoint["payload"]["history"].as_array() {
             for record in records {

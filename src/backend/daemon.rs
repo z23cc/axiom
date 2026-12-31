@@ -4,7 +4,7 @@ use crate::ai::evidence::run_tests;
 use crate::ai::recheck;
 use crate::backend::inc_jit::{IncrementalJitEngine, IncrementalRunResult};
 use crate::backend::worker::{self, Worker};
-use crate::json::{self, esc, Value};
+use crate::json::{self, Value, esc};
 use crate::smt::VerifyStatus;
 use crate::util::own_folder::own_user;
 use crate::util::rpc;
@@ -15,7 +15,7 @@ use std::io::{self, BufRead, BufReader, Write};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -332,7 +332,7 @@ fn user_of(client: &UnixStream) -> io::Result<u32> {
 fn user_of(client: &UnixStream) -> io::Result<u32> {
     use std::ffi::c_int;
     use std::os::fd::AsRawFd;
-    extern "C" {
+    unsafe extern "C" {
         fn getpeereid(socket: c_int, user: *mut u32, group: *mut u32) -> c_int;
     }
     let (mut user, mut group) = (u32::MAX, u32::MAX);

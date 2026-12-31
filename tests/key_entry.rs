@@ -1,6 +1,5 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 use axiom::{parser::parse_module, runtime::Interpreter};
 

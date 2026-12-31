@@ -1,8 +1,8 @@
 //! Source documentation and executable examples for the loaded workspace.
 mod doctest;
 use crate::doc::collect::{self, anchor};
-use crate::doc::{examples::visible_line, Symbol};
-use crate::workspace::{load_workspace, LoadedWorkspace};
+use crate::doc::{Symbol, examples::visible_line};
+use crate::workspace::{LoadedWorkspace, load_workspace};
 use std::ops::Range;
 use std::path::Path;
 

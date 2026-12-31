@@ -1,13 +1,13 @@
 //! LSP completions and signature help.
 
+use super::LspState;
 use super::features::{bind_local_type, builtin_owner, param_types};
 use super::navigation::{collect_local_lets, collect_workspace_docs, enclosing_fn};
 use super::position::LineIndex;
-use super::LspState;
 use crate::ast::{FnDef, Item, Module, Param, Stmt};
 use crate::fmt;
 use crate::json::esc;
-use crate::lexer::{tokenize, TokenKind};
+use crate::lexer::{TokenKind, tokenize};
 use crate::parser::parse_module;
 use crate::verify::builtins;
 
@@ -38,10 +38,10 @@ pub(super) fn infer_var_type_name(
 ) -> Option<String> {
     if var == "self" {
         for item in &m.items {
-            if let Item::Impl(im) = item {
-                if im.methods.iter().any(|mf| mf.span == f.span) {
-                    return Some(im.target_ty.clone());
-                }
+            if let Item::Impl(im) = item
+                && im.methods.iter().any(|mf| mf.span == f.span)
+            {
+                return Some(im.target_ty.clone());
             }
         }
     }
@@ -354,24 +354,24 @@ pub(super) fn build_signature_help(src: &str, offset: usize) -> Option<String> {
         }
         if found.is_none() {
             for item in &m.items {
-                if let Item::Impl(im) = item {
-                    if let Some(mf) = im.methods.iter().find(|mf| mf.name == callee) {
-                        let params: Vec<String> = mf
-                            .params
-                            .iter()
-                            .filter(|p| p.name != "self")
-                            .map(format_param_label)
-                            .collect();
-                        let label = format!(
-                            "fn {}.{}({}) -> {}",
-                            im.target_ty,
-                            mf.name,
-                            params.join(", "),
-                            fmt::type_source(&mf.ret_ty)
-                        );
-                        found = Some((label, params));
-                        break;
-                    }
+                if let Item::Impl(im) = item
+                    && let Some(mf) = im.methods.iter().find(|mf| mf.name == callee)
+                {
+                    let params: Vec<String> = mf
+                        .params
+                        .iter()
+                        .filter(|p| p.name != "self")
+                        .map(format_param_label)
+                        .collect();
+                    let label = format!(
+                        "fn {}.{}({}) -> {}",
+                        im.target_ty,
+                        mf.name,
+                        params.join(", "),
+                        fmt::type_source(&mf.ret_ty)
+                    );
+                    found = Some((label, params));
+                    break;
                 }
             }
         }

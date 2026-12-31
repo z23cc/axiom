@@ -43,8 +43,13 @@ fn formatting_keeps_uses_on_each_signature() {
     );
     let notify = signature(vec![], TypeExpr::Unit, &["Fs"]);
     for module in before_and_after_format(source) {
-        let [Item::Trait(tr), Item::Struct(_), Item::Impl(im), Item::ExternFn(ext), Item::Fn(apply)] =
-            module.items.as_slice()
+        let [
+            Item::Trait(tr),
+            Item::Struct(_),
+            Item::Impl(im),
+            Item::ExternFn(ext),
+            Item::Fn(apply),
+        ] = module.items.as_slice()
         else {
             panic!("unexpected declarations")
         };

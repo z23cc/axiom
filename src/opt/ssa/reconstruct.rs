@@ -645,16 +645,15 @@ fn emit_region(
                 .phis
                 .iter()
                 .find(|p| p.id == *iv_phi_id)
+                && let Some(&(_, next_iv)) = iv_phi.incoming.iter().find(|(p, _)| *p == *latch_bb)
             {
-                if let Some(&(_, next_iv)) = iv_phi.incoming.iter().find(|(p, _)| *p == *latch_bb) {
-                    let used_in_body = ctx.ssa.blocks.iter().any(|bb| {
-                        bb.insts.iter().any(|i| i.op.operands().contains(&next_iv))
-                            || matches!(bb.term, Terminator::Branch { cond, .. } if cond == next_iv)
-                            || matches!(bb.term, Terminator::Return(Some(v)) if v == next_iv)
-                    });
-                    if !used_in_body {
-                        latch_skip.insert(next_iv);
-                    }
+                let used_in_body = ctx.ssa.blocks.iter().any(|bb| {
+                    bb.insts.iter().any(|i| i.op.operands().contains(&next_iv))
+                        || matches!(bb.term, Terminator::Branch { cond, .. } if cond == next_iv)
+                        || matches!(bb.term, Terminator::Return(Some(v)) if v == next_iv)
+                });
+                if !used_in_body {
+                    latch_skip.insert(next_iv);
                 }
             }
 

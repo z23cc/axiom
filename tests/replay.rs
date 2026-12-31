@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 use serde_json::Value;
 
 fn run(source: &str, args: &[&str]) -> Value {
@@ -160,10 +160,12 @@ fn node_metric(node: u64) -> u64 { 0 }
             "--json",
         ],
     );
-    assert!(report["failure"]["fault"]
-        .as_str()
-        .unwrap()
-        .contains("div_by_zero"));
+    assert!(
+        report["failure"]["fault"]
+            .as_str()
+            .unwrap()
+            .contains("div_by_zero")
+    );
     assert_eq!(
         report["failure"]["shrunk_steps"].as_array().unwrap().len(),
         2
@@ -172,7 +174,7 @@ fn node_metric(node: u64) -> u64 { 0 }
 
 #[test]
 fn mcp_simulation_tools_accept_the_reported_uri() {
-    use axiom::acp::{handle_mcp_message, McpState};
+    use axiom::acp::{McpState, handle_mcp_message};
     use serde_json::json;
 
     let mut state = McpState::default();
@@ -874,8 +876,12 @@ fn steps_used_up_outside_of_a_message_are_inconclusive() {
     let work = "let mut i: u64 = 0; while i < 9000000 { i += 1; }";
     for functions in [
         format!("fn on_init(node: u64, n: u64) {{ {work} }}"),
-        format!("fn on_init(node: u64, n: u64) {{}} fn expected_cluster_sum(n: u64) -> u64 {{ {work} n }}"),
-        format!("fn on_init(node: u64, n: u64) {{}} fn expected_final_sum(n: u64) -> u64 {{ {work} n }}"),
+        format!(
+            "fn on_init(node: u64, n: u64) {{}} fn expected_cluster_sum(n: u64) -> u64 {{ {work} n }}"
+        ),
+        format!(
+            "fn on_init(node: u64, n: u64) {{}} fn expected_final_sum(n: u64) -> u64 {{ {work} n }}"
+        ),
     ] {
         let source = format!(
             "module setup
@@ -910,23 +916,27 @@ fn cluster_never_treats_missing_failed_or_overflowing_metrics_as_success() {
     let with_target =
         format!("{src}fn expected_cluster_sum(n: u64) -> u64 {{ 18446744073709551615 }}");
     let exceeded = run(&with_target, &args);
-    assert!(exceeded["failure"]["fault"]
-        .as_str()
-        .unwrap()
-        .contains("36893488147419103230"));
+    assert!(
+        exceeded["failure"]["fault"]
+            .as_str()
+            .unwrap()
+            .contains("36893488147419103230")
+    );
     assert_eq!(exceeded["invariant_checks"], 1);
     let broken = with_target.replacen("18446744073709551615", "1 / node", 1);
     let failed = run(&broken, &args);
-    assert!(failed["failure"]["fault"]
-        .as_str()
-        .unwrap()
-        .contains("node_metric failed"));
+    assert!(
+        failed["failure"]["fault"]
+            .as_str()
+            .unwrap()
+            .contains("node_metric failed")
+    );
     assert_eq!(failed["invariant_checks"], 0);
 }
 
 #[test]
 fn max_replicas_converge_after_every_update_arrives_despite_duplicates() {
-    use axiom::cluster_sim::{simulate_cluster, ChaosConfig};
+    use axiom::cluster_sim::{ChaosConfig, simulate_cluster};
     let module =
         axiom::parser::parse_module(include_str!("../examples/distributed_max.ax")).unwrap();
     let mut duplicates = 0;

@@ -6,8 +6,8 @@
 
 use crate::ast::*;
 use crate::frontend::namespaces::method_symbol;
-use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
-use crate::opt::generic_types::{map_module_types, Aliases};
+use crate::opt::generic_fns::{OnUnknownType, monomorphize_generic_fns};
+use crate::opt::generic_types::{Aliases, map_module_types};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[derive(Debug, Clone, Default)]
@@ -264,7 +264,7 @@ pub(super) mod loop_vectors;
 mod pipelines;
 mod traits;
 
-pub(crate) use closures::{lower_closures, REFUSED_CALL};
+pub(crate) use closures::{REFUSED_CALL, lower_closures};
 use comptime::{eval_comptime_exprs, lower_refinement_types};
 use ergonomics::{lower_ergonomics_and_bounds, lower_tries_and_ranges};
 use traits::monomorphize_traits_and_impls;

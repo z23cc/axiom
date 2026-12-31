@@ -4,8 +4,8 @@
 //! Content-Addressed Semantic Graph (CSG) hover metadata, inline Z3 CodeLens badges,
 //! and 1-click Auto-Fix CodeActions natively into VS Code, Cursor, Neovim, and Zed.
 
-use crate::frontend::workspace::{canonical, LoadError, LoadedWorkspace, Sources};
-use crate::json::{esc, Value};
+use crate::frontend::workspace::{LoadError, LoadedWorkspace, Sources, canonical};
+use crate::json::{Value, esc};
 use crate::util::rpc::{self, INVALID_PARAMS, METHOD_NOT_FOUND};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};

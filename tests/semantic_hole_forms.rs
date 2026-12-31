@@ -105,12 +105,13 @@ fn hole_renumbering_does_not_allow_new_holes() {
     for hole in ["?extra", "?"] {
         let mut tx = ws.begin();
         let body = format!("{{ let a: u64 = {hole}; let b: u64 = 20; let c: u64 = ?; a + b + c }}");
-        assert!(tx
-            .patch(PatchOp::ReplaceBody {
+        assert!(
+            tx.patch(PatchOp::ReplaceBody {
                 fn_name: "sum".into(),
                 body_src: body
             })
-            .is_err());
+            .is_err()
+        );
         assert_eq!(tx.source(), MIXED);
     }
 }
@@ -145,10 +146,11 @@ fn explicit_and_generated_ids_cannot_silently_retarget_a_fill() {
         );
         let ws = Workspace::new(source.clone()).unwrap();
         let mut tx = ws.begin();
-        assert!(tx
-            .patch(fill_op(id, "10"))
-            .unwrap_err()
-            .contains("ambiguous"));
+        assert!(
+            tx.patch(fill_op(id, "10"))
+                .unwrap_err()
+                .contains("ambiguous")
+        );
         assert_eq!(tx.source(), source);
         assert_eq!(ws.snapshot().revision(), 0);
     }
@@ -180,11 +182,12 @@ fn module_ordinals_select_the_reported_vector_hole_and_never_retarget() {
     ws.commit(other).unwrap();
     assert!(matches!(ws.commit(tx), Err(CommitError::Conflict { .. })));
     let ws = Workspace::new(src.replace("?, ?]", "?, ?hole_2]")).unwrap();
-    assert!(ws
-        .begin()
-        .patch(fill_op("hole_2", "42"))
-        .unwrap_err()
-        .contains("ambiguous"));
+    assert!(
+        ws.begin()
+            .patch(fill_op("hole_2", "42"))
+            .unwrap_err()
+            .contains("ambiguous")
+    );
 }
 
 #[test]

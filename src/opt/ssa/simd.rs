@@ -437,21 +437,19 @@ fn match_simd_loop(
         def_idx.insert(inst.id, idx);
     }
 
-    if jit_mode {
-        if let Some(kind) = try_match_vec_writeback(prefix, &def_idx, iv_slot, alloca_ids) {
-            return Some(SsaSimdLoop {
-                cond_bb,
-                body_bb,
-                end_bb,
-                iv_slot,
-                end_val,
-                acc_slot: iv_slot,
-                rop: 0,
-                signed,
-                checked_arithmetic,
-                kind,
-            });
-        }
+    if jit_mode && let Some(kind) = try_match_vec_writeback(prefix, &def_idx, iv_slot, alloca_ids) {
+        return Some(SsaSimdLoop {
+            cond_bb,
+            body_bb,
+            end_bb,
+            iv_slot,
+            end_val,
+            acc_slot: iv_slot,
+            rop: 0,
+            signed,
+            checked_arithmetic,
+            kind,
+        });
     }
 
     let store_idx = prefix.len() - 1;
@@ -532,29 +530,30 @@ fn match_simd_loop(
     let mut rhs_val = raw_rhs;
     // Strict IEEE-754 `F64` reduction: ONLY allow bit-exact left-to-right `VecAxpyReduce`!
     if acc_is_float {
-        if jit_mode && matches!(rop, 3 | 4) {
-            if let Some(kind) = try_match_vec_axpy_reduce(
+        if jit_mode
+            && matches!(rop, 3 | 4)
+            && let Some(kind) = try_match_vec_axpy_reduce(
                 prefix, &def_idx, &excluded, rhs_val, iv_slot, acc_slot, alloca_ids,
-            ) {
-                return Some(SsaSimdLoop {
-                    cond_bb,
-                    body_bb,
-                    end_bb,
-                    iv_slot,
-                    end_val,
-                    acc_slot,
-                    rop,
-                    signed,
-                    checked_arithmetic: false,
-                    kind,
-                });
-            }
+            )
+        {
+            return Some(SsaSimdLoop {
+                cond_bb,
+                body_bb,
+                end_bb,
+                iv_slot,
+                end_val,
+                acc_slot,
+                rop,
+                signed,
+                checked_arithmetic: false,
+                kind,
+            });
         }
         return None;
     }
     // Check Case B: Vec direct contiguous stream (integer reductions)
-    if jit_mode {
-        if let Some(kind) = try_match_vec_stream(
+    if jit_mode
+        && let Some(kind) = try_match_vec_stream(
             prefix,
             &def_idx,
             &excluded,
@@ -573,20 +572,20 @@ fn match_simd_loop(
             super::fusion::match_map_reduce(
                 prefix, &def_idx, &excluded, rhs_val, iv_slot, acc_slot, alloca_ids,
             )
-        }) {
-            return Some(SsaSimdLoop {
-                cond_bb,
-                body_bb,
-                end_bb,
-                iv_slot,
-                end_val,
-                acc_slot,
-                rop,
-                signed,
-                checked_arithmetic,
-                kind,
-            });
-        }
+        })
+    {
+        return Some(SsaSimdLoop {
+            cond_bb,
+            body_bb,
+            end_bb,
+            iv_slot,
+            end_val,
+            acc_slot,
+            rop,
+            signed,
+            checked_arithmetic,
+            kind,
+        });
     }
 
     if checked_arithmetic {

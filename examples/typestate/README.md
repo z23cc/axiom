@@ -7,7 +7,7 @@ axiom check examples/typestate/transaction.ax --json
 axiom run examples/typestate/transaction.ax
 axiom check examples/typestate/ticket.ax --json
 axiom run examples/typestate/ticket.ax
-cargo test --test transaction_typestate
+cargo test --test language -- transaction_typestate::
 ```
 
 Both programs return 42. Each function should have a `PROVEN` entry with

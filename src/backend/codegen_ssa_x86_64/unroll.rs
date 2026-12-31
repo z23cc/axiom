@@ -101,8 +101,8 @@ pub(super) fn detect_unrollable_loops_x86(
             if phi.id != *iv_phi {
                 return false;
             }
-            if let Some(&(_, next_v)) = phi.incoming.iter().find(|(p, _)| *p == latch) {
-                if let Some(SsaInst {
+            if let Some(&(_, next_v)) = phi.incoming.iter().find(|(p, _)| *p == latch)
+                && let Some(SsaInst {
                     op:
                         SsaOp::BinOp {
                             op: BinOp::Add | BinOp::WrapAdd,
@@ -111,10 +111,9 @@ pub(super) fn detect_unrollable_loops_x86(
                         },
                     ..
                 }) = inst_by_id.get(&next_v)
-                {
-                    return (*a == *iv_phi && const_ints.get(b) == Some(&1))
-                        || (*b == *iv_phi && const_ints.get(a) == Some(&1));
-                }
+            {
+                return (*a == *iv_phi && const_ints.get(b) == Some(&1))
+                    || (*b == *iv_phi && const_ints.get(a) == Some(&1));
             }
             false
         });

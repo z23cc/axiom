@@ -49,7 +49,7 @@ impl Abi {
                                 && (s.fields.len() != 1
                                     || s.fields[0].ty.display() != "Vec<u8>") =>
                         {
-                            return Err(unsupported())
+                            return Err(unsupported());
                         }
                         Item::Typestate(t) if t.name == "Bytes" => return Err(unsupported()),
                         Item::TypeAlias(a) if a.name == "Bytes" => return Err(unsupported()),

@@ -237,7 +237,7 @@ impl Parser {
                             span: self.peek().span,
                             message: "repr alignment must be a power of two from 1 through 4096"
                                 .into(),
-                        })
+                        });
                     }
                 };
                 self.bump();

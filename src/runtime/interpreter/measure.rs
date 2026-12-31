@@ -178,7 +178,7 @@ impl Interpreter<'_> {
             (l, r) => {
                 return self
                     .apply_binary(op, l.into_value()?, r.into_value()?, expr)
-                    .map(Measure::from)
+                    .map(Measure::from);
             }
         };
 
@@ -210,11 +210,7 @@ impl Interpreter<'_> {
                         r += b;
                     }
                 }
-                if op == BinOp::Div {
-                    q
-                } else {
-                    r
-                }
+                if op == BinOp::Div { q } else { r }
             }
             BinOp::Eq => return Ok(Value::Bool(a == b).into()),
             BinOp::Ne => return Ok(Value::Bool(a != b).into()),

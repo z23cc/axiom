@@ -1,6 +1,6 @@
 //! MCP discovery and report selection. CLI reports remain complete.
 use crate::json as wire;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const CORE: &[&str] = &[
@@ -176,7 +176,7 @@ pub(super) fn filter(args: &wire::Value, text: String) -> Result<String, String>
                         if row["status"] != "PROOF_FAILED"
                             && (errors || row["status"] != "FALLBACK_SIM") =>
                     {
-                        return false
+                        return false;
                     }
                     "proof_rechecks" if row["result"] != "CONTRADICTS" => return false,
                     _ => (),

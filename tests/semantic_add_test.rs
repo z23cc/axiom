@@ -25,10 +25,11 @@ fn entry_test_replays_over_an_imported_write_without_claiming_any_function() {
     ]);
     let ws = Workspace::from_files("app.ax".into(), files).unwrap();
     let mut tx = ws.begin();
-    assert!(tx
-        .patch(add(r#"test "existing" { assert(true); }"#))
-        .unwrap_err()
-        .contains("duplicate test"));
+    assert!(
+        tx.patch(add(r#"test "existing" { assert(true); }"#))
+            .unwrap_err()
+            .contains("duplicate test")
+    );
     let test = r#"test "amount" { assert_eq(lib::amount(), 2); }"#;
     tx.patch(add(test)).unwrap();
     assert_eq!(tx.files()["lib.ax"], lib);

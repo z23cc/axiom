@@ -5,7 +5,7 @@ use super::*;
 use crate::backend::jit_rt::*;
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::ffi::{c_char, OsStr};
+use std::ffi::{OsStr, c_char};
 use std::fmt::{self, Display, Formatter};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -58,9 +58,11 @@ impl Text {
     /// # Safety
     /// `s` is null or points to a string with a NUL at its end.
     pub(crate) unsafe fn copy_of(s: *const c_char) -> Self {
-        match s.is_null() {
-            true => Text::default(),
-            false => Text::new(std::slice::from_raw_parts(s.cast(), ax_str_size(s))),
+        unsafe {
+            match s.is_null() {
+                true => Text::default(),
+                false => Text::new(std::slice::from_raw_parts(s.cast(), ax_str_size(s))),
+            }
         }
     }
 

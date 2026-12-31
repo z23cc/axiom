@@ -1,15 +1,15 @@
 //! LSP diagnostics, CodeLens, hover, code actions, formatting, inlay hints, and workspace symbols.
 
-use super::names::{name_at, owner, uses, Meaning};
+use super::LspState;
+use super::names::{Meaning, name_at, owner, uses};
 use super::navigation::{collect_workspace_docs, doc_reference, in_doc_comment};
 use super::position::LineIndex;
-use super::LspState;
 use crate::acp;
 use crate::ast::{Block, FnDef, Item, Module, Span, Stmt};
 use crate::autofix::auto_fix_source;
 use crate::doc::Symbol;
 use crate::fmt;
-use crate::frontend::workspace::{import_span, LoadError, LoadedWorkspace};
+use crate::frontend::workspace::{LoadError, LoadedWorkspace, import_span};
 use crate::json::esc;
 use crate::oracle::explain_module_perf;
 use crate::parser::parse_module;
@@ -195,11 +195,20 @@ fn function_at(m: &Module, line: usize) -> Option<&FnDef> {
 
 fn guidance(f: &FnDef, report: &crate::check::CheckResult) -> Vec<(String, &'static str)> {
     if report.holes.iter().any(|h| h.fn_name == f.name) {
-        return vec![("axiom holes FILE --live".into(), "Run bounded tests to inspect the first reached hole per run. External and method calls are unsupported.")];
+        return vec![(
+            "axiom holes FILE --live".into(),
+            "Run bounded tests to inspect the first reached hole per run. External and method calls are unsupported.",
+        )];
     }
     let mut tips = vec![
-        ("axiom captures FILE".into(), "Inspect conservative effects, callbacks and parameter escapes. Empty results do not prove purity."),
-        ("axiom check FILE --strength".into(), "Check scalar postconditions for vacuity and surviving mutations. Bounded warnings do not change proof status."),
+        (
+            "axiom captures FILE".into(),
+            "Inspect conservative effects, callbacks and parameter escapes. Empty results do not prove purity.",
+        ),
+        (
+            "axiom check FILE --strength".into(),
+            "Check scalar postconditions for vacuity and surviving mutations. Bounded warnings do not change proof status.",
+        ),
     ];
     let prove = format!("axiom prove FILE --fn {}", f.name);
     let ni = format!("{prove} --noninterference");
@@ -298,23 +307,22 @@ pub(super) fn build_hover_markdown(
         }
     }
     for item in &m.items {
-        if let Item::TypeAlias(td) = item {
-            if symbol
+        if let Item::TypeAlias(td) = item
+            && symbol
                 .as_ref()
                 .map_or(td.span.line == target_line_1based, |s| {
                     s.kind == "type" && s.name == td.name
                 })
-            {
-                if symbol.is_none() {
-                    markdown = format!("```axiom\n{}\n```", fmt::format_item(item));
-                }
-                return Some(format!(
-                    "{markdown}\n\n**Z3 Refinement Type**: `{}` refines `{}` with compile-time invariant `{}`",
-                    td.name,
-                    td.base_ty.display(),
-                    fmt::format_expr(&td.predicate)
-                ));
+        {
+            if symbol.is_none() {
+                markdown = format!("```axiom\n{}\n```", fmt::format_item(item));
             }
+            return Some(format!(
+                "{markdown}\n\n**Z3 Refinement Type**: `{}` refines `{}` with compile-time invariant `{}`",
+                td.name,
+                td.base_ty.display(),
+                fmt::format_expr(&td.predicate)
+            ));
         }
     }
     let f = if let Some(s) = &symbol {
@@ -348,13 +356,13 @@ pub(super) fn build_hover_markdown(
         })
         .unwrap_or_else(|| "`Unchecked`".into());
     let mut extra = String::new();
-    if let Some(pi) = perf.functions.iter().find(|x| x.fn_name == f.name) {
-        if !pi.optimizations_fired.is_empty() {
-            extra.push_str(&format!(
-                "  \n**Performance Oracle**: ⚡ {}",
-                pi.optimizations_fired.join(" · ")
-            ));
-        }
+    if let Some(pi) = perf.functions.iter().find(|x| x.fn_name == f.name)
+        && !pi.optimizations_fired.is_empty()
+    {
+        extra.push_str(&format!(
+            "  \n**Performance Oracle**: ⚡ {}",
+            pi.optimizations_fired.join(" · ")
+        ));
     }
     for item in &m.items {
         if let Item::TypeAlias(td) = item {
@@ -387,15 +395,15 @@ pub(super) fn build_code_actions(uri: &str, src: &str, line: usize) -> Vec<Strin
     // The tools that rewrite see one file. What it imports would be unknown to them.
     let mut rewrites = Vec::new();
     if m.imports.is_empty() {
-        if src.contains('?') {
-            if let Ok(rep) = synth_from_spec(src) {
-                let title = format!(
-                    "✨ Synthesize ?synth via Z3 ({} fn(s))",
-                    rep.synthesized_fns.len()
-                );
-                let any = !rep.synthesized_fns.is_empty();
-                rewrites.push((any, title, "quickfix", rep.synthesized_source));
-            }
+        if src.contains('?')
+            && let Ok(rep) = synth_from_spec(src)
+        {
+            let title = format!(
+                "✨ Synthesize ?synth via Z3 ({} fn(s))",
+                rep.synthesized_fns.len()
+            );
+            let any = !rep.synthesized_fns.is_empty();
+            rewrites.push((any, title, "quickfix", rep.synthesized_source));
         }
         if let Ok(rep) = crate::infer_specs::infer_specs_source(src) {
             let title = format!(
@@ -572,16 +580,17 @@ pub(super) fn collect_inlay_hints_block(
                 span,
                 ..
             } => {
-                if let Some(inferred) = bind_local_type(m, &mut types, name, ty.as_ref(), value) {
-                    if ty.is_none() && span.line >= start_line1 && span.line <= end_line1 {
-                        if let Some((_, end)) = index.name(*span, name) {
-                            out.push(format!(
+                if let Some(inferred) = bind_local_type(m, &mut types, name, ty.as_ref(), value)
+                    && ty.is_none()
+                    && span.line >= start_line1
+                    && span.line <= end_line1
+                    && let Some((_, end)) = index.name(*span, name)
+                {
+                    out.push(format!(
                                 "{{\"position\":{},\"label\":{},\"kind\":1,\"paddingLeft\":false,\"paddingRight\":true}}",
                                 index.position_json(end),
                                 esc(&format!(": {inferred}"))
                             ));
-                        }
-                    }
                 }
             }
             Stmt::If {

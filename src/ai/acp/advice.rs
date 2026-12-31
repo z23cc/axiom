@@ -130,7 +130,7 @@ fn argument(m: &Module, ce: &Counterexample, name: &str, ty: &TypeExpr) -> Optio
             Input::F64(f64::from_bits(value))
         }
         TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
-            return argument(m, ce, name, inner)
+            return argument(m, ce, name, inner);
         }
         TypeExpr::Str if ce.values.get(&format!("{name}.len"))? == "0" => Input::Str(String::new()),
         TypeExpr::Unit => Input::Unit,

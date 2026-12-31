@@ -100,4 +100,4 @@ Require both `status: "VALID"` and `source_checked: true` when source correspond
 
 This check establishes agreement with the local compiler's translation for the selected function and property. It still trusts the workspace loader, type checker, SMT translation, Z3's entry checks, and the chosen proof checker and its rules. Neither mode verifies the translator itself, coverage of other functions, correspondence to a binary or machine-code correctness.
 
-Run the external integration test with `cargo test --release --test proof_evidence -- --include-ignored`.
+Run the external integration test with `cargo test --release --test verification -- proof_evidence:: --include-ignored`.

@@ -1,6 +1,5 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 use axiom::codegen_arm64::JitValue;
 use axiom::codegen_x86_64::jit_run_native;
@@ -194,7 +193,7 @@ fn post(path: &str, body: &str) -> Vec<u8> {
 
 /// Closing then resets the connection, and does not end it in order.
 fn reset(socket: TcpStream) {
-    extern "C" {
+    unsafe extern "C" {
         fn setsockopt(fd: i32, level: i32, name: i32, value: *const [i32; 2], size: u32) -> i32;
     }
     let (level, name) = if cfg!(target_os = "macos") {
@@ -688,7 +687,7 @@ fn a_fault_in_a_jit_handler_fails_the_program_and_not_the_process() {
 
 /// The largest amount of memory that this process has used, in bytes.
 fn peak_memory() -> i64 {
-    extern "C" {
+    unsafe extern "C" {
         fn getrusage(who: i32, usage: *mut [i64; 18]) -> i32;
     }
     // Two `timeval`s of two words each come before `ru_maxrss`, which Linux counts in KB.
@@ -699,6 +698,9 @@ fn peak_memory() -> i64 {
 
 #[test]
 fn a_faulted_jit_server_leaves_no_port_and_no_message() {
+    if crate::isolated::in_parent(a_faulted_jit_server_leaves_no_port_and_no_message) {
+        return;
+    }
     let start = router(
         "let ch = Channel<Packet>.new();
          for i in 0..400000 { ch.send(new Packet { a: i, b: i, c: i, d: i, e: i, f: i, g: i, h: i }); }

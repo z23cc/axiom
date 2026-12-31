@@ -1,12 +1,10 @@
+use crate::engines;
 use axiom::{
     check::check_module,
     parser::parse_module,
     runtime::interpreter::Interpreter,
-    smt::{verify_module, verify_single_fn, VerifyStatus::*},
+    smt::{VerifyStatus::*, verify_module, verify_single_fn},
 };
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
 
 fn verify(source: &str, cases: &[(&str, axiom::smt::VerifyStatus)]) {
     let m = parse_module(source).unwrap();

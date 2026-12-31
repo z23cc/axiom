@@ -1,9 +1,8 @@
 //! A map holds whole structs, tuples and enums, and frees them with their entries.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
-use engines::{agree, traps, ALL};
+use engines::{ALL, agree, traps};
 
 /// `source` for a map with keys of the type `u64`, and for one with `str`.
 fn for_each_key(source: &str, test: impl Fn(&str)) {
@@ -106,7 +105,7 @@ fn main() -> u64 uses { Task } {
 
 /// The largest memory of a process that this test program has started, in bytes.
 fn peak_of_children() -> i64 {
-    extern "C" {
+    unsafe extern "C" {
         fn getrusage(who: i32, usage: *mut [i64; 18]) -> i32;
     }
     let mut usage = [0; 18];
@@ -118,6 +117,9 @@ fn peak_of_children() -> i64 {
 /// `Mem.live_allocs` does not count the values of a map. Each of the four loops would leave 512 MB.
 #[test]
 fn an_entry_frees_its_value() {
+    if crate::isolated::in_parent(an_entry_frees_its_value) {
+        return;
+    }
     let source = "module m
 struct Q { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64 }
 struct R { a: Q, b: Q, c: Q, d: Q }
@@ -253,6 +255,9 @@ fn main() -> u64 {
 /// The keys would leave more than 512 MB.
 #[test]
 fn a_map_of_structs_frees_the_key_that_a_buffer_made() {
+    if crate::isolated::in_parent(a_map_of_structs_frees_the_key_that_a_buffer_made) {
+        return;
+    }
     let source = r#"module m
 struct P { a: u64, b: str }
 fn main() -> u64 {

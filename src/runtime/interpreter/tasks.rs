@@ -8,8 +8,8 @@
 //! a message.
 
 use super::*;
-use crate::opt::concurrent::{can_leave, Branch};
-use std::sync::mpsc::{channel, Sender};
+use crate::opt::concurrent::{Branch, can_leave};
+use std::sync::mpsc::{Sender, channel};
 use std::thread::{Builder, JoinHandle};
 
 /// A native program can go deeper than this, but it also crashes there.
@@ -431,10 +431,11 @@ impl<'a> Interpreter<'a> {
     /// Lets the tasks go on after the end of the program. The ones that wait for a message then
     /// never get one, and end too.
     fn end_tasks<R>(&mut self, mut result: Result<R, RuntimeFault>) -> Result<R, RuntimeFault> {
-        if result.is_ok() && self.tasks.running_below(0) > 0 {
-            if let Err(fault) = self.pause(Until::Idle, None) {
-                result = Err(fault);
-            }
+        if result.is_ok()
+            && self.tasks.running_below(0) > 0
+            && let Err(fault) = self.pause(Until::Idle, None)
+        {
+            result = Err(fault);
         }
         let Tasks {
             paused, threads, ..

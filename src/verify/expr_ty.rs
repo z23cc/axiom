@@ -6,9 +6,9 @@
 
 use super::check::{parse_channel_elem_ty, parse_dropped_elem_ty, parse_map_kv_tys};
 use crate::ast::*;
-use crate::opt::generic_fns::{lookup, Env};
+use crate::opt::generic_fns::{Env, lookup};
 use crate::opt::generic_types::{
-    generic_instance, parse_generic_inst_str, subst_type_expr, unify_type_params, Aliases,
+    Aliases, generic_instance, parse_generic_inst_str, subst_type_expr, unify_type_params,
 };
 use crate::opt::scoped::ScopedWalk;
 use std::cell::RefCell;
@@ -737,10 +737,10 @@ impl DeclaredTypes {
             TypeExpr::Typestate(ts, arg) => {
                 // Distinguish `Option<Point>` (generic inst parsed as Typestate) from
                 // `Option$u64.Some` (variant-narrowed enum value).
-                if let Some((variants, subst)) = instance(&self.variants, ts) {
-                    if variants.iter().any(|v| v.name == *arg) {
-                        return classify_try_variants(ts, variants, &subst);
-                    }
+                if let Some((variants, subst)) = instance(&self.variants, ts)
+                    && variants.iter().any(|v| v.name == *arg)
+                {
+                    return classify_try_variants(ts, variants, &subst);
                 }
                 by_name(&format!("{ts}<{arg}>")).or_else(|| by_name(ts))
             }
@@ -800,10 +800,10 @@ impl DeclaredTypes {
             return None;
         }
         let elem = pipeline_elem_ty(ty).or_else(|| pipeline_elem_ty(&self.without_aliases(ty)))?;
-        if matches!(method, "filter" | "collect") {
-            if let TypeExpr::Named(name) = self.resolve(ty) {
-                return Some(vec_elem_ty(name).unwrap_or(elem));
-            }
+        if matches!(method, "filter" | "collect")
+            && let TypeExpr::Named(name) = self.resolve(ty)
+        {
+            return Some(vec_elem_ty(name).unwrap_or(elem));
         }
         if method == "sum" {
             let source = match receiver? {
@@ -1011,11 +1011,7 @@ impl DeclaredTypes {
                 *ty = self.widened(ty.clone());
             }
         }
-        if complete {
-            Ok(subst)
-        } else {
-            Err(subst)
-        }
+        if complete { Ok(subst) } else { Err(subst) }
     }
 
     /// The type `ty` in what a closure returns, for a call that gives it the parameters `params`.
@@ -1447,7 +1443,7 @@ impl<'e> Typer<'_, 'e> {
         match (callee, args) {
             // Array lowering asks for types before shorthand constructors are expanded.
             ("Some", [arg]) => {
-                return Some(generic_instance("Option", &self.expr(&arg.expr)?.display()))
+                return Some(generic_instance("Option", &self.expr(&arg.expr)?.display()));
             }
             ("secret", [arg]) => {
                 let inner = Box::new(self.expr(&arg.expr)?);
@@ -1577,17 +1573,16 @@ impl<'e> Typer<'_, 'e> {
         {
             return self.pipeline_method(elem, method, args);
         }
-        if let TypeExpr::Named(owner) = resolved {
-            if let Some(ret) = lowered_method_ty(owner, method)
+        if let TypeExpr::Named(owner) = resolved
+            && let Some(ret) = lowered_method_ty(owner, method)
                 .or_else(|| types.instance_op(owner, method).map(|op| op.result(owner)))
-            {
-                let gets: Vec<_> = args
-                    .first()
-                    .and_then(|a| self.expr(&a.expr))
-                    .into_iter()
-                    .collect();
-                return Some(types.container_result(ret, owner, method, &gets));
-            }
+        {
+            let gets: Vec<_> = args
+                .first()
+                .and_then(|a| self.expr(&a.expr))
+                .into_iter()
+                .collect();
+            return Some(types.container_result(ret, owner, method, &gets));
         }
         let args = &mut |nth, gets| self.arg(args, nth, gets);
         match resolved {

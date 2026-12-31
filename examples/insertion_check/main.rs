@@ -6,7 +6,7 @@ use axiom::{
     acp::analyze_source, ast::BinOp, infer_specs::infer_specs_source, sha256::sha256_hex,
     smt::VerifyStatus,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{env, fs, process::ExitCode};
 
 const INDUCTION: &str = include_str!("induction.ax");
@@ -132,10 +132,12 @@ mod tests {
                 )));
             }
             assert_eq!(report["induction"].as_object().unwrap().len(), 5);
-            assert!(report["induction_source"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("v.get(j - 1) {op} v.get(j)")));
+            assert!(
+                report["induction_source"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("v.get(j - 1) {op} v.get(j)"))
+            );
         }
     }
 }

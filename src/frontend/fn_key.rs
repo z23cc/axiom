@@ -17,8 +17,8 @@
 
 use crate::ast::*;
 use crate::util::sha256::sha256_bytes;
-use crate::verify::effects::{changed_takes, collect_expr_calls, CallGraph};
-use crate::verify::smt::index::{walk_block, Node};
+use crate::verify::effects::{CallGraph, changed_takes, collect_expr_calls};
+use crate::verify::smt::index::{Node, walk_block};
 use crate::verify::smt::with_own_drop;
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};

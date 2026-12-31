@@ -322,18 +322,18 @@ pub fn inspect_debug_binary(bin_path: &Path) -> Result<BinaryDebugMap, String> {
                 bytes[pos - 9],
             ]) as usize;
             let header_start = pos.checked_sub(12 + plen + 12);
-            if let Some(hs) = header_start {
-                if &bytes[hs..hs + 8] == DEBUG_MAGIC {
-                    let hlen = u32::from_le_bytes([
-                        bytes[hs + 8],
-                        bytes[hs + 9],
-                        bytes[hs + 10],
-                        bytes[hs + 11],
-                    ]) as usize;
-                    if hlen == plen {
-                        found_payload = Some(&bytes[hs + 12..hs + 12 + plen]);
-                        break;
-                    }
+            if let Some(hs) = header_start
+                && &bytes[hs..hs + 8] == DEBUG_MAGIC
+            {
+                let hlen = u32::from_le_bytes([
+                    bytes[hs + 8],
+                    bytes[hs + 9],
+                    bytes[hs + 10],
+                    bytes[hs + 11],
+                ]) as usize;
+                if hlen == plen {
+                    found_payload = Some(&bytes[hs + 12..hs + 12 + plen]);
+                    break;
                 }
             }
         }

@@ -118,7 +118,7 @@ pub(super) fn learn(bits: u8, samples: &[Sample]) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{costs, learn, Sample::*};
+    use super::{Sample::*, costs, learn};
 
     #[test]
     fn chains_cycles_and_conflicts() {

@@ -1,6 +1,6 @@
 use crate::ast::*;
 use crate::runtime::inputs::{Case, NoInput};
-use crate::runtime::sweep::{seed_after, seed_of, NativeFailure, NativeRun, Subject, Verdict};
+use crate::runtime::sweep::{NativeFailure, NativeRun, Subject, Verdict, seed_after, seed_of};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
@@ -85,10 +85,10 @@ pub fn simulate_module_with_mode(
 ) -> Vec<FnSimReport> {
     let mut reports = Vec::new();
     for item in &m.items {
-        if let Item::Fn(f) = item {
-            if !f.requires.is_empty() || !f.ensures.is_empty() {
-                reports.push(simulate_fn(m, f, seeds, fixed_seed, use_jit));
-            }
+        if let Item::Fn(f) = item
+            && (!f.requires.is_empty() || !f.ensures.is_empty())
+        {
+            reports.push(simulate_fn(m, f, seeds, fixed_seed, use_jit));
         }
     }
     reports
@@ -111,12 +111,14 @@ fn simulate_fn(
     let mut undecided = Vec::new();
     for idx in 0..count {
         let seed = fixed_seed.unwrap_or_else(|| seed_of(idx as u64));
-        if idx == JIT_PREFIX && use_jit && undecided.is_empty() {
-            if let Some(report) = jit_report(&mut subject, seed, count - idx, idx, valid_runs) {
-                return report;
-            }
-            // The native compiler declined. Continue with the same sequence.
+        if idx == JIT_PREFIX
+            && use_jit
+            && undecided.is_empty()
+            && let Some(report) = jit_report(&mut subject, seed, count - idx, idx, valid_runs)
+        {
+            return report;
         }
+        // The native compiler declined. Continue with the same sequence.
         let case = match subject.case(seed) {
             Ok(case) => case,
             Err(NoInput::Refused) => continue,
@@ -216,7 +218,7 @@ fn jit_report(
         case,
     } = match subject.run_native(base, count as u64) {
         NativeRun::Holds(ran) => {
-            return Some(report(f, prefix + count, valid + ran as usize, None))
+            return Some(report(f, prefix + count, valid + ran as usize, None));
         }
         NativeRun::Failed(failure) => failure,
         NativeRun::Declined => return None,

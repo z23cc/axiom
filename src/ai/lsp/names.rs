@@ -4,15 +4,15 @@
 //! and the place where the mark comes back in the tree tells what the occurrence is. An occurrence
 //! that does not come back, or comes back with two meanings, has none, and nothing is renamed then.
 
+use super::LspState;
 use super::intellisense::is_valid_rename_ident;
 use super::position::LineIndex;
-use super::LspState;
 use crate::ast::*;
-use crate::check::{check_module, CheckResult};
+use crate::check::{CheckResult, check_module};
 use crate::frontend::namespaces::Names;
-use crate::frontend::workspace::{canonical, item_span, walk_ax_files, LoadedWorkspace};
+use crate::frontend::workspace::{LoadedWorkspace, canonical, item_span, walk_ax_files};
 use crate::json::esc;
-use crate::lexer::{tokenize, TokenKind};
+use crate::lexer::{TokenKind, tokenize};
 use crate::parser::parse_module;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -859,7 +859,9 @@ pub(super) fn rename(
         None => return Err(format!("it is not clear what '{old}' means here")),
         Some(Meaning::Keyword) => return Err(format!("'{old}' belongs to the language here")),
         Some(Meaning::Other(what)) => {
-            return Err(format!("'{old}' is {what}, and only variables, functions, types and other symbols of a module can be renamed"));
+            return Err(format!(
+                "'{old}' is {what}, and only variables, functions, types and other symbols of a module can be renamed"
+            ));
         }
         Some(Meaning::Local(binding)) => {
             let (file, _, m) = &ws.files[&ws.entry_module];

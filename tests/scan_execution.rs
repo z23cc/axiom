@@ -1,7 +1,7 @@
+use Value::U64;
 use axiom::infer_specs::infer_specs_source;
 use axiom::parser::parse_module;
 use axiom::runtime::{Interpreter, Value};
-use Value::U64;
 
 const EXAMPLE: &str = include_str!("../examples/vector_scans/scans.ax");
 
@@ -9,10 +9,12 @@ const EXAMPLE: &str = include_str!("../examples/vector_scans/scans.ax");
 fn every_short_scan_matches_rust_including_ties_and_out_of_range_observers() {
     let report = infer_specs_source(EXAMPLE).unwrap();
     assert_eq!((report.proven_before, report.proven_after), (0, 5));
-    assert!(report
-        .inferred
-        .iter()
-        .all(|c| c.kind == "invariant" && c.z3_proven));
+    assert!(
+        report
+            .inferred
+            .iter()
+            .all(|c| c.kind == "invariant" && c.z3_proven)
+    );
     let again = infer_specs_source(&report.annotated_source).unwrap();
     assert_eq!(again.annotated_source, report.annotated_source);
     assert!(again.inferred.is_empty());

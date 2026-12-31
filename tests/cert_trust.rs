@@ -86,18 +86,22 @@ fn cli_requires_explicit_trust_or_integrity_mode() {
     assert_eq!(parsed["valid"], true);
     assert!(parsed["certificate"]["tier1_results"].is_array());
     assert!(!run(&["verify-bin", "app"]).status.success());
-    assert!(run(&["verify-bin", "app", "--integrity-only"])
+    assert!(
+        run(&["verify-bin", "app", "--integrity-only"])
+            .status
+            .success()
+    );
+    assert!(
+        !run(&[
+            "verify-bin",
+            "app",
+            "--trusted-key",
+            "public",
+            "--integrity-only"
+        ])
         .status
-        .success());
-    assert!(!run(&[
-        "verify-bin",
-        "app",
-        "--trusted-key",
-        "public",
-        "--integrity-only"
-    ])
-    .status
-    .success());
+        .success()
+    );
     assert!(
         !run(&["build", "main.ax", "--cert", "--sign-key", "missing"])
             .status
@@ -112,7 +116,9 @@ fn legacy_checksum_is_only_integrity_evidence() {
     let path = std::env::temp_dir().join(format!("axiom-legacy-{}", std::process::id()));
     let mut bytes = b"payload".to_vec();
     let hash = sha256_hex(&bytes);
-    let payload=format!("v=1.9.0|mod=demo|tgt=native|bin={hash}|len=7|merkle={hash}|t0=true|zdr=true|zae=true|caps=|z3=|op=0|oc=0");
+    let payload = format!(
+        "v=1.9.0|mod=demo|tgt=native|bin={hash}|len=7|merkle={hash}|t0=true|zdr=true|zae=true|caps=|z3=|op=0|oc=0"
+    );
     let json = serde_json::json!({
         "version":"1.9.0","module":"demo","target":"native","binary_sha256":hash,
         "binary_bytes":7,"csg_merkle_root":hash,"tier0_clean":true,"zero_data_race":true,
@@ -142,6 +148,11 @@ fn unsigned_writer_preserves_axcert01_checksum_order() {
     assert!(bytes.ends_with(b"AXCERT01"));
     let json: serde_json::Value = serde_json::from_slice(&bytes[7..bytes.len() - 16]).unwrap();
     assert!(json.get("tier1_results").is_none());
-    let legacy=format!("v={}|mod=signed_demo|tgt=native|bin={}|len=7|merkle={}|t0=true|zdr=true|zae=true|caps=|z3=|op=0|oc=0",c.version,sha256_hex(b"payload"),c.csg_merkle_root);
+    let legacy = format!(
+        "v={}|mod=signed_demo|tgt=native|bin={}|len=7|merkle={}|t0=true|zdr=true|zae=true|caps=|z3=|op=0|oc=0",
+        c.version,
+        sha256_hex(b"payload"),
+        c.csg_merkle_root
+    );
     assert_eq!(json["cert_sha256"], sha256_hex(legacy.as_bytes()));
 }

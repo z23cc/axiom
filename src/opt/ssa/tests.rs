@@ -624,8 +624,8 @@ fn check_reductions(source: &str, check: impl Fn(&[AffineReduction], &str)) {
 
 #[test]
 fn affine_kernels_keep_the_right_lanes_and_scale_the_offset() {
-    use affine::LaneFilter;
     use LaneTest::*;
+    use affine::LaneFilter;
     let filter = |bits, test, with, keeps_passing| {
         Some(LaneFilter {
             bits,

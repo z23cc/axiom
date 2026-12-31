@@ -19,10 +19,12 @@ fn inner_and_outer_length_facts_are_published_together() {
         };
         let report = infer_specs_source(&source).unwrap();
         assert_eq!((report.proven_before, report.proven_after), (0, 1));
-        assert!(report
-            .inferred
-            .iter()
-            .all(|fact| fact.kind == "invariant" && fact.z3_proven));
+        assert!(
+            report
+                .inferred
+                .iter()
+                .all(|fact| fact.kind == "invariant" && fact.z3_proven)
+        );
         let annotated = report.annotated_source;
         assert_eq!(
             annotated.matches("decreases").count(),

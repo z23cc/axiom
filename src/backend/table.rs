@@ -149,10 +149,12 @@ impl Tables {
                     .flat_map(|block| block.insts)
                 {
                     match inst.op {
-                        SsaOp::TableOp(_) => return Err(format!(
-                            "JIT cannot run HttpRouter.route_fn handler '{name}' because '{0}' accesses a table on a detached thread. Build with --fast or --target native instead.",
-                            f.name
-                        )),
+                        SsaOp::TableOp(_) => {
+                            return Err(format!(
+                                "JIT cannot run HttpRouter.route_fn handler '{name}' because '{0}' accesses a table on a detached thread. Build with --fast or --target native instead.",
+                                f.name
+                            ));
+                        }
                         SsaOp::Call { callee, .. } | SsaOp::FnAddr(callee) => {
                             if let Some(&target) = functions.get(callee.as_str()) {
                                 pending.push(target);
@@ -191,7 +193,7 @@ impl Tables {
             MapGpu { .. } | MapReduceSumGpu { .. } | GpuApply { .. } | GpuApply2 { .. } => {
                 return Err(
                     "--fast does not support GPU table operations, use the LLVM backend".into(),
-                )
+                );
             }
         };
         let (id, def) = self

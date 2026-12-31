@@ -1,4 +1,4 @@
-use super::{validate, Package};
+use super::{Package, validate};
 use crate::doc::Index;
 use crate::frontend::manifest::Manifest;
 use crate::frontend::resolve::{self, Mode, Resolution};

@@ -35,10 +35,8 @@ pub(super) fn check_preconditions(
     assumptions: &[String],
     allow_bv: bool,
 ) -> Result<(), (VerifyStatus, String)> {
-    if allow_bv {
-        if let Some(reply) = bv::entry(symbols, assumptions) {
-            return classify_preconditions(Ok(reply));
-        }
+    if allow_bv && let Some(reply) = bv::entry(symbols, assumptions) {
+        return classify_preconditions(Ok(reply));
     }
     let mut script = String::from("(set-option :rlimit 5000000)\n");
     declare_terms(&mut script, symbols, assumptions);
@@ -65,7 +63,9 @@ fn classify_preconditions(
     };
     Err((
         VerifyStatus::FallbackSim,
-        format!("PRECONDITION_UNKNOWN: could not establish satisfiability of the entry assumptions ({reason})"),
+        format!(
+            "PRECONDITION_UNKNOWN: could not establish satisfiability of the entry assumptions ({reason})"
+        ),
     ))
 }
 
@@ -251,10 +251,11 @@ fn nonlinear_product(line: &str) -> bool {
             continue;
         };
         let args = stmt::split_smt_args(inner);
-        if let ["*", left, right] = args.as_slice() {
-            if left.parse::<i128>().is_err() && right.parse::<i128>().is_err() {
-                return true;
-            }
+        if let ["*", left, right] = args.as_slice()
+            && left.parse::<i128>().is_err()
+            && right.parse::<i128>().is_err()
+        {
+            return true;
         }
         pending.extend(args);
     }

@@ -97,22 +97,21 @@ impl Checker<'_> {
                 } else {
                     vty
                 };
-                if let Some(arity) = tuple_binding_arity(name) {
-                    if !self
+                if let Some(arity) = tuple_binding_arity(name)
+                    && !self
                         .tuple_types(&final_ty)
                         .is_some_and(|parts| parts.len() == arity)
-                    {
-                        self.error(
-                            "TYPE_MISMATCH",
-                            &f.name,
-                            *span,
-                            format!(
-                                "expected a tuple of {arity} elements, found {}",
-                                final_ty.display()
-                            ),
-                            vec![],
-                        );
-                    }
+                {
+                    self.error(
+                        "TYPE_MISMATCH",
+                        &f.name,
+                        *span,
+                        format!(
+                            "expected a tuple of {arity} elements, found {}",
+                            final_ty.display()
+                        ),
+                        vec![],
+                    );
                 }
                 // What a contract only borrows cannot end there, because nothing in it changes a
                 // container.
@@ -331,21 +330,19 @@ impl Checker<'_> {
                 let compound = *op != AssignOp::Assign
                     || matches!(value,
                     Expr::Binary { span: operator, .. } if operator.start == span.start && span.end > span.start);
-                if compound {
-                    if let LValue::Var(name, _) | LValue::Field { base: name, .. } = target {
-                        if env
-                            .get(name)
-                            .is_some_and(|var| self.changed_since(before_rhs, var.binding_id))
-                        {
-                            self.error(
-                                "COMPOUND_TARGET_WRITE",
-                                &f.name,
-                                *span,
-                                format!("compound assignment value may modify '{name}'"),
-                                vec!["evaluate it in a let binding first".into()],
-                            );
-                        }
-                    }
+                if compound
+                    && let LValue::Var(name, _) | LValue::Field { base: name, .. } = target
+                    && env
+                        .get(name)
+                        .is_some_and(|var| self.changed_since(before_rhs, var.binding_id))
+                {
+                    self.error(
+                        "COMPOUND_TARGET_WRITE",
+                        &f.name,
+                        *span,
+                        format!("compound assignment value may modify '{name}'"),
+                        vec!["evaluate it in a let binding first".into()],
+                    );
                 }
                 // The right side can still read the old element.
                 let is_element = |base: &str| {
@@ -423,21 +420,21 @@ impl Checker<'_> {
                         ),
                     }
                 }
-                if let LValue::Var(name, _) = target {
-                    if let Some(info) = env.get(name).cloned() {
-                        let borrows = self.is_borrowed(value, env);
-                        self.note_value(&info, value, Gets::Value, f, env);
-                        if borrows && self.is_owned_heap_handle_ty(&info.ty) {
-                            self.moves.borrowed.insert(info.binding_id);
-                        }
-                        if !self.moves.moved.contains_key(&info.binding_id) {
-                            let info = VarInfo {
-                                moved: false,
-                                moved_line: None,
-                                ..info
-                            };
-                            env.insert(name.clone(), info);
-                        }
+                if let LValue::Var(name, _) = target
+                    && let Some(info) = env.get(name).cloned()
+                {
+                    let borrows = self.is_borrowed(value, env);
+                    self.note_value(&info, value, Gets::Value, f, env);
+                    if borrows && self.is_owned_heap_handle_ty(&info.ty) {
+                        self.moves.borrowed.insert(info.binding_id);
+                    }
+                    if !self.moves.moved.contains_key(&info.binding_id) {
+                        let info = VarInfo {
+                            moved: false,
+                            moved_line: None,
+                            ..info
+                        };
+                        env.insert(name.clone(), info);
                     }
                 }
             }

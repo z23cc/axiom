@@ -66,4 +66,4 @@ The [engine](../examples/model_check/model.rs) uses breadth-first search with ex
 
 These are search and interpreter limits. They do not cap total process memory or wall time. Run trusted model code. For example, `"$mc" "$models/delivery.ax" --max-probes 7` exits 3, while 8 probes suffice.
 
-Run `cargo test --locked --test finite_model` to check the examples, invalid witnesses, model restrictions, budget boundaries and faults. The independent two-state baseline covers all 16 directed graphs and all four goal sets. With initial state 0, eventuality holds exactly when 0 is a goal or its only successor is 1 and 1 is a goal.
+Run `cargo test --locked --test verification -- finite_model::` to check the examples, invalid witnesses, model restrictions, budget boundaries and faults. The independent two-state baseline covers all 16 directed graphs and all four goal sets. With initial state 0, eventuality holds exactly when 0 is a goal or its only successor is 1 and 1 is a goal.

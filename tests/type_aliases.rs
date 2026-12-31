@@ -1,7 +1,6 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use axiom::check::{check_module, CheckResult};
+use crate::engines;
+use crate::support;
+use axiom::check::{CheckResult, check_module};
 use axiom::incremental::IncrementalDb;
 use axiom::mono::specialize_module;
 use axiom::parser::parse_module;
@@ -424,7 +423,7 @@ fn an_alias_named_like_a_state_does_not_change_an_enum_that_is_not_loaded() {
 
 #[test]
 fn refined_type_aliases_enforce_base_alias_predicates() {
-    use axiom::smt::{verify_module, VerifyStatus};
+    use axiom::smt::{VerifyStatus, verify_module};
 
     let defs = "type Small = u64 where self < 10;\ntype Mid = Small where self > 3;";
     let verify_f = |items: &str, expected: VerifyStatus| {
@@ -462,7 +461,7 @@ fn refined_type_aliases_enforce_base_alias_predicates() {
 
 #[test]
 fn tainted_refinement_and_plain_alias_summaries_match_their_predicates() {
-    use axiom::smt::{verify_module, VerifyStatus};
+    use axiom::smt::{VerifyStatus, verify_module};
 
     let tainted_src = "module m
         type Port = u64 where self >= 1 && self <= 65535;
@@ -515,7 +514,7 @@ fn tainted_refinement_and_plain_alias_summaries_match_their_predicates() {
 
 #[test]
 fn refined_type_predicate_is_checked_in_every_place() {
-    use axiom::smt::{verify_module, VerifyStatus};
+    use axiom::smt::{VerifyStatus, verify_module};
 
     let defs = "type Small = u64 where self < 10;\nfn use_small(k: Small) -> u64 { k + 1 }";
     let verify_f = |items: &str, expected: VerifyStatus| {
@@ -584,7 +583,7 @@ fn refined_type_predicate_is_checked_in_every_place() {
 
 #[test]
 fn an_insert_checks_the_refined_columns() {
-    use axiom::smt::{verify_module, VerifyStatus};
+    use axiom::smt::{VerifyStatus, verify_module};
 
     for contract in ["", "ensures |r| { r == 1 }"] {
         for (value, fault) in [
@@ -617,7 +616,7 @@ fn an_insert_checks_the_refined_columns() {
 
 #[test]
 fn refined_variable_keeps_predicate_only_across_proven_updates() {
-    use axiom::smt::{verify_module, VerifyStatus};
+    use axiom::smt::{VerifyStatus, verify_module};
 
     let defs = "type Small = u64 where self < 10;\nfn use_small(k: Small) -> u64 { k + 1 }";
     let verify_f = |items: &str, expected: VerifyStatus| {
@@ -674,7 +673,7 @@ fn refined_variable_keeps_predicate_only_across_proven_updates() {
 
 #[test]
 fn functions_without_refined_types_stay_unchecked() {
-    use axiom::smt::{verify_module, VerifyStatus};
+    use axiom::smt::{VerifyStatus, verify_module};
 
     let source = program(
         "type Small = u64 where self < 10;
@@ -699,7 +698,7 @@ fn functions_without_refined_types_stay_unchecked() {
 
 #[test]
 fn type_parameter_hides_refined_alias_of_same_name() {
-    use axiom::smt::{verify_module, VerifyStatus};
+    use axiom::smt::{VerifyStatus, verify_module};
 
     let source = program(
         "type T = u64 where self < 3;
@@ -719,7 +718,7 @@ fn type_parameter_hides_refined_alias_of_same_name() {
 
 #[test]
 fn generic_call_with_type_parameter_named_like_alias_stays_unchecked() {
-    use axiom::smt::{verify_module, VerifyStatus};
+    use axiom::smt::{VerifyStatus, verify_module};
 
     let source = "module m
         type T = u64 where self < 3;
@@ -737,7 +736,7 @@ fn generic_call_with_type_parameter_named_like_alias_stays_unchecked() {
 
 #[test]
 fn refined_types_check_writes_externs_effects_and_try_statements() {
-    use axiom::smt::{verify_module, VerifyStatus};
+    use axiom::smt::{VerifyStatus, verify_module};
 
     let check_statuses = |source: &str, expected: &[(&str, VerifyStatus)]| {
         let m = parse_module(source).unwrap();
@@ -869,7 +868,7 @@ fn refined_types_check_writes_externs_effects_and_try_statements() {
 
 #[test]
 fn a_mut_borrow_of_a_refined_field_without_a_contract_fails_its_proof() {
-    use axiom::smt::{verify_module, VerifyStatus};
+    use axiom::smt::{VerifyStatus, verify_module};
 
     let m = parse_module(
         "module m
@@ -985,7 +984,7 @@ fn the_hints_for_a_write_to_a_whole_column_lead_to_a_program() {
 
 #[test]
 fn methods_are_verified_for_refined_struct_fields() {
-    use axiom::smt::{verify_module, VerifyStatus};
+    use axiom::smt::{VerifyStatus, verify_module};
 
     let m = parse_module(
         "module m
@@ -1013,7 +1012,7 @@ fn methods_are_verified_for_refined_struct_fields() {
 
 #[test]
 fn method_calls_on_refined_struct_fields_preserve_or_reject_predicates() {
-    use axiom::smt::{verify_module, VerifyStatus};
+    use axiom::smt::{VerifyStatus, verify_module};
 
     let m = parse_module(
         "module m

@@ -43,12 +43,11 @@ pub(super) fn arm_extracts_owned_variant_field(arm: &MatchArm, ip: &InterprocInf
         ..
     } = body
     {
-        if is_inline_wrapper_if(cond, else_blk) {
-            if let Some(tail) = then_blk.tail.as_deref() {
-                if is_owned_proj(tail) {
-                    return true;
-                }
-            }
+        if is_inline_wrapper_if(cond, else_blk)
+            && let Some(tail) = then_blk.tail.as_deref()
+            && is_owned_proj(tail)
+        {
+            return true;
         }
         let block_moves_into_ret = |blk: &Block| -> bool {
             blk.stmts.iter().any(|s| {
@@ -163,10 +162,8 @@ pub(super) fn collect_cond_moved_in_block(
     if let Some(t) = &blk.tail {
         if nested {
             collect_moved_in_expr(t, ip, var_types, out);
-            if is_value_branch {
-                if let Expr::Var(vn, _) = peel_transparent(t) {
-                    out.insert(vn.clone());
-                }
+            if is_value_branch && let Expr::Var(vn, _) = peel_transparent(t) {
+                out.insert(vn.clone());
             }
         }
         collect_cond_moved_in_expr(t, ip, var_types, out);
@@ -204,13 +201,12 @@ pub(super) fn collect_cond_moved_in_expr(
             scrutinee, arms, ..
         } => {
             collect_cond_moved_in_expr(scrutinee, ip, var_types, out);
-            if let Expr::Var(sv, _) = peel_transparent(scrutinee) {
-                if arms
+            if let Expr::Var(sv, _) = peel_transparent(scrutinee)
+                && arms
                     .iter()
                     .any(|arm| arm_extracts_owned_variant_field(arm, ip))
-                {
-                    out.insert(sv.clone());
-                }
+            {
+                out.insert(sv.clone());
             }
             for arm in arms {
                 if let Some(g) = &arm.guard {
@@ -351,12 +347,11 @@ pub(super) fn collect_escaped_in_block(
         }
     }
     if let Some(t) = &blk.tail {
-        if !top_level {
-            if let Expr::Var(vn, _) = peel_transparent(t) {
-                if !cond_moved.contains(vn) {
-                    escaped.insert(vn.clone());
-                }
-            }
+        if !top_level
+            && let Expr::Var(vn, _) = peel_transparent(t)
+            && !cond_moved.contains(vn)
+        {
+            escaped.insert(vn.clone());
         }
         collect_escaped_in_expr(t, ip, var_types, !top_level, cond_moved, escaped);
     }
@@ -402,12 +397,12 @@ pub(super) fn collect_escaped_in_expr(
                 let is_take = a.mode == ParamMode::Take
                     || takes.is_some_and(|tv| tv.get(idx).copied().unwrap_or(false))
                     || moves_into_container(of, method, (idx, &a.expr), var_types, ip);
-                if is_take && in_conditional_subblock {
-                    if let Expr::Var(v, _) = peel_transparent(&a.expr) {
-                        if !cond_moved.contains(v) {
-                            escaped.insert(v.clone());
-                        }
-                    }
+                if is_take
+                    && in_conditional_subblock
+                    && let Expr::Var(v, _) = peel_transparent(&a.expr)
+                    && !cond_moved.contains(v)
+                {
+                    escaped.insert(v.clone());
                 }
                 collect_escaped_in_expr(
                     &a.expr,
@@ -439,12 +434,12 @@ pub(super) fn collect_escaped_in_expr(
             for (idx, a) in args.iter().enumerate() {
                 let is_take = a.mode == ParamMode::Take
                     || moves_into_container(of.as_ref(), method, (idx, &a.expr), var_types, ip);
-                if is_take && in_conditional_subblock {
-                    if let Expr::Var(v, _) = peel_transparent(&a.expr) {
-                        if !cond_moved.contains(v) {
-                            escaped.insert(v.clone());
-                        }
-                    }
+                if is_take
+                    && in_conditional_subblock
+                    && let Expr::Var(v, _) = peel_transparent(&a.expr)
+                    && !cond_moved.contains(v)
+                {
+                    escaped.insert(v.clone());
                 }
                 collect_escaped_in_expr(
                     &a.expr,
@@ -457,23 +452,22 @@ pub(super) fn collect_escaped_in_expr(
             }
         }
         Expr::Call { callee, args, .. } => {
-            if ip.drop_fn_names.contains(callee) {
-                if let Some(CallArg { expr, .. }) = args.first() {
-                    if let Expr::Var(n, _) = peel_transparent(expr) {
-                        escaped.insert(n.clone());
-                    }
-                }
+            if ip.drop_fn_names.contains(callee)
+                && let Some(CallArg { expr, .. }) = args.first()
+                && let Expr::Var(n, _) = peel_transparent(expr)
+            {
+                escaped.insert(n.clone());
             }
             let takes = ip.fn_take_params.get(callee);
             for (idx, a) in args.iter().enumerate() {
                 let is_take = a.mode == ParamMode::Take
                     || takes.is_some_and(|tv| tv.get(idx).copied().unwrap_or(false));
-                if is_take && in_conditional_subblock {
-                    if let Expr::Var(v, _) = peel_transparent(&a.expr) {
-                        if !cond_moved.contains(v) {
-                            escaped.insert(v.clone());
-                        }
-                    }
+                if is_take
+                    && in_conditional_subblock
+                    && let Expr::Var(v, _) = peel_transparent(&a.expr)
+                    && !cond_moved.contains(v)
+                {
+                    escaped.insert(v.clone());
                 }
                 collect_escaped_in_expr(
                     &a.expr,
@@ -551,10 +545,10 @@ pub(super) fn collect_escaped_in_expr(
                 if let Some(g) = &a.guard {
                     collect_escaped_in_expr(g, ip, var_types, true, cond_moved, escaped);
                 }
-                if let Expr::Var(v, _) = peel_transparent(&a.body) {
-                    if !cond_moved.contains(v) {
-                        escaped.insert(v.clone());
-                    }
+                if let Expr::Var(v, _) = peel_transparent(&a.body)
+                    && !cond_moved.contains(v)
+                {
+                    escaped.insert(v.clone());
                 }
                 collect_escaped_in_expr(&a.body, ip, var_types, true, cond_moved, escaped);
             }
@@ -588,10 +582,10 @@ pub(super) fn collect_escaped_in_expr(
                 .enum_owned_fields
                 .get(&(typestate.clone(), variant.clone()));
             for (fname, v) in fields {
-                if let Expr::Var(vn, _) = peel_transparent(v) {
-                    if owned_fields.is_none_or(|of| !of.contains(fname)) {
-                        escaped.insert(vn.clone());
-                    }
+                if let Expr::Var(vn, _) = peel_transparent(v)
+                    && owned_fields.is_none_or(|of| !of.contains(fname))
+                {
+                    escaped.insert(vn.clone());
                 }
                 collect_escaped_in_expr(
                     v,
@@ -671,10 +665,8 @@ pub(super) fn collect_moved_in_expr(
             for (idx, a) in args.iter().enumerate() {
                 let is_take = a.mode == ParamMode::Take
                     || takes.is_some_and(|tv| tv.get(idx).copied().unwrap_or(false));
-                if is_take {
-                    if let Expr::Var(v, _) = peel_transparent(&a.expr) {
-                        moved.insert(v.clone());
-                    }
+                if is_take && let Expr::Var(v, _) = peel_transparent(&a.expr) {
+                    moved.insert(v.clone());
                 }
                 collect_moved_in_expr(&a.expr, ip, var_types, moved);
             }
@@ -695,10 +687,8 @@ pub(super) fn collect_moved_in_expr(
                 let is_take = a.mode == ParamMode::Take
                     || takes.is_some_and(|tv| tv.get(idx).copied().unwrap_or(false))
                     || moves_into_container(of, method, (idx, &a.expr), var_types, ip);
-                if is_take {
-                    if let Expr::Var(v, _) = peel_transparent(&a.expr) {
-                        moved.insert(v.clone());
-                    }
+                if is_take && let Expr::Var(v, _) = peel_transparent(&a.expr) {
+                    moved.insert(v.clone());
                 }
                 collect_moved_in_expr(&a.expr, ip, var_types, moved);
             }
@@ -714,12 +704,11 @@ pub(super) fn collect_moved_in_expr(
                 .then(|| infer_expr_type(receiver, None, var_types, &BTreeSet::new(), ip));
             let of = of.flatten();
             for (idx, a) in args.iter().enumerate() {
-                if a.mode == ParamMode::Take
-                    || moves_into_container(of.as_ref(), method, (idx, &a.expr), var_types, ip)
+                if (a.mode == ParamMode::Take
+                    || moves_into_container(of.as_ref(), method, (idx, &a.expr), var_types, ip))
+                    && let Expr::Var(v, _) = peel_transparent(&a.expr)
                 {
-                    if let Expr::Var(v, _) = peel_transparent(&a.expr) {
-                        moved.insert(v.clone());
-                    }
+                    moved.insert(v.clone());
                 }
                 collect_moved_in_expr(&a.expr, ip, var_types, moved);
             }
@@ -740,10 +729,10 @@ pub(super) fn collect_moved_in_expr(
         Expr::StructLit { name, fields, .. } => {
             let owned_fields = ip.struct_owned_fields.get(name);
             for (fname, v) in fields {
-                if owned_fields.is_some_and(|of| of.contains(fname)) {
-                    if let Expr::Var(vn, _) = peel_transparent(v) {
-                        moved.insert(vn.clone());
-                    }
+                if owned_fields.is_some_and(|of| of.contains(fname))
+                    && let Expr::Var(vn, _) = peel_transparent(v)
+                {
+                    moved.insert(vn.clone());
                 }
                 collect_moved_in_expr(v, ip, var_types, moved);
             }
@@ -758,23 +747,23 @@ pub(super) fn collect_moved_in_expr(
                 .enum_owned_fields
                 .get(&(typestate.clone(), variant.clone()));
             for (fname, v) in fields {
-                if owned_fields.is_some_and(|of| of.contains(fname)) {
-                    if let Expr::Var(vn, _) = peel_transparent(v) {
-                        moved.insert(vn.clone());
-                    }
+                if owned_fields.is_some_and(|of| of.contains(fname))
+                    && let Expr::Var(vn, _) = peel_transparent(v)
+                {
+                    moved.insert(vn.clone());
                 }
                 collect_moved_in_expr(v, ip, var_types, moved);
             }
         }
         Expr::VecLit { elems, .. } => {
             for el in elems {
-                if let Expr::Var(name, _) = peel_transparent(el) {
-                    if matches!(
+                if let Expr::Var(name, _) = peel_transparent(el)
+                    && matches!(
                         var_types.get(name).and_then(|ty| ip.kind_from_type(ty)),
                         Some(OwnedKind::Custom(_))
-                    ) {
-                        moved.insert(name.clone());
-                    }
+                    )
+                {
+                    moved.insert(name.clone());
                 }
                 collect_moved_in_expr(el, ip, var_types, moved);
             }

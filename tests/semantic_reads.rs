@@ -1,6 +1,6 @@
 use axiom::ai::semantic::{CommitError, Transaction, Workspace};
 use axiom::patch::PatchOp;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -292,10 +292,12 @@ fn reading_a_single_declaration_pins_the_draft_but_listing_does_not() {
         request(json!({"op":"begin","session":session}));
     }
     let list = request(json!({"op":"symbols","session":"lister"}));
-    assert!(list["symbols"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("zeta::subtotal")));
+    assert!(
+        list["symbols"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("zeta::subtotal"))
+    );
     let read = request(json!({"op":"symbol","session":"reader","name":"zeta::subtotal"}));
     assert_eq!(read["code"], "pub fn subtotal() -> u64 { f::amount() }");
     assert_eq!(read["version"], 0);

@@ -1,6 +1,6 @@
 //! The one reader of `axiom.toml`, for the loader, `axiom init` and `axiom pkg`.
 
-use crate::lexer::{tokenize, TokenKind};
+use crate::lexer::{TokenKind, tokenize};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use toml::Table;

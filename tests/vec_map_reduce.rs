@@ -1,6 +1,5 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 use axiom::codegen_arm64::compile_to_arm64_jit_words;
 use axiom::codegen_x86_64::compile_to_x86_64_jit_bytes;

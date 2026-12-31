@@ -3,7 +3,7 @@
 
 use crate::ast::*;
 use crate::opt::generic_types::subst_fn_types;
-use crate::verify::expr_ty::{hides_fn, is_open, vec_elem_ty, DeclaredTypes, Takes, VarTy};
+use crate::verify::expr_ty::{DeclaredTypes, Takes, VarTy, hides_fn, is_open, vec_elem_ty};
 use std::collections::{BTreeMap, BTreeSet};
 
 const SPECIALIZATION_MARKER: &str = "__$";
@@ -477,12 +477,12 @@ impl GenericMonomorphizer {
         for arg in args_mut(call).iter_mut().skip(first) {
             self.rewrite_expr(&mut arg.expr, env);
         }
-        if let Expr::Call { callee, args, .. } = &*call {
-            if self.closures.contains_key(callee) {
-                let ty = |a: &CallArg| self.types.expr_ty(&a.expr, &lookup(env));
-                let types = args.iter().map(ty).collect();
-                self.record_call(callee, types);
-            }
+        if let Expr::Call { callee, args, .. } = &*call
+            && self.closures.contains_key(callee)
+        {
+            let ty = |a: &CallArg| self.types.expr_ty(&a.expr, &lookup(env));
+            let types = args.iter().map(ty).collect();
+            self.record_call(callee, types);
         }
         let callbacks = self.types.callbacks(call, &lookup(env));
         let callbacks = callbacks.into_iter().chain(std::iter::repeat(None));
@@ -572,19 +572,17 @@ impl GenericMonomorphizer {
             } => (Some(*receiver), method, args),
             _ => unreachable!(),
         };
-        if method != "get_opt" {
-            if let [arg] = args.as_mut_slice() {
-                if let Expr::Var(name, sp) = &arg.expr {
-                    if !env.contains_key(name) {
-                        let (params, body) = arg.expr.as_closure::<1>().unwrap();
-                        arg.expr = Expr::Closure {
-                            params: params.into(),
-                            body: Box::new(body),
-                            span: *sp,
-                        };
-                    }
-                }
-            }
+        if method != "get_opt"
+            && let [arg] = args.as_mut_slice()
+            && let Expr::Var(name, sp) = &arg.expr
+            && !env.contains_key(name)
+        {
+            let (params, body) = arg.expr.as_closure::<1>().unwrap();
+            arg.expr = Expr::Closure {
+                params: params.into(),
+                body: Box::new(body),
+                span: *sp,
+            };
         }
         if let Some(receiver) = receiver {
             args.insert(0, CallArg::read(receiver));
@@ -595,10 +593,10 @@ impl GenericMonomorphizer {
     /// Rewrites the arguments of `call` from number `first` on, and the name of its function.
     fn rewrite_call(&mut self, call: &mut Expr, first: usize, env: &Env) {
         self.rewrite_args(call, first, env);
-        if let Expr::Call { callee, args, span } = call {
-            if let Some(copy) = self.copy_for(callee, args, env, *span) {
-                *callee = copy;
-            }
+        if let Expr::Call { callee, args, span } = call
+            && let Some(copy) = self.copy_for(callee, args, env, *span)
+        {
+            *callee = copy;
         }
     }
 

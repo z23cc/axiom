@@ -19,7 +19,7 @@ python3 "$src/host.py" "$out/shared/libadd.$suffix"
 
 "$axiom" build "$src/add.ax" --emit static --export ax_add --export ax_frame -o "$out/static/libadd.a"
 test -s "$out/static/libadd.h"
-rustc --edition 2021 "$src/host.rs" -L "native=$out/static" -o "$out/rust-host"
+rustc --edition 2024 "$src/host.rs" -L "native=$out/static" -o "$out/rust-host"
 "$out/rust-host"
 
 CGO_ENABLED=1 CGO_CFLAGS="\"-I$out/static\"" CGO_LDFLAGS="\"-L$out/static\"" \

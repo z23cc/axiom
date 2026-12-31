@@ -13,7 +13,7 @@ use crate::ast::*;
 use crate::json;
 use crate::parser::parse_module;
 use crate::runtime::inputs::{Case, Input, NoInput};
-use crate::runtime::sweep::{seed_after, seed_of, NativeRun, Subject, Verdict};
+use crate::runtime::sweep::{NativeRun, Subject, Verdict, seed_after, seed_of};
 use crate::smt::{FnVerification, VerifyStatus};
 use std::time::Instant;
 

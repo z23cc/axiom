@@ -4,16 +4,16 @@
 //! package on a path from the root keeps to the limits of all packages before it.
 
 use crate::ast::*;
-use crate::check::{check_module, Diagnostic};
+use crate::check::{Diagnostic, check_module};
 use crate::frontend::fn_key::module_digest;
 use crate::frontend::manifest::{Capabilities, Manifest};
 use crate::frontend::namespaces::merge_namespaced_modules_with_aliases;
-use crate::frontend::resolve::{for_audit, Resolution};
+use crate::frontend::resolve::{Resolution, for_audit};
 use crate::json;
 use crate::parser::parse_module;
 use crate::sha256::sha256_hex;
 use crate::verify::builtins::builtin_effects;
-use crate::workspace::{canonical, dependency_path, is_ax, walk, LoadedWorkspace, Sources};
+use crate::workspace::{LoadedWorkspace, Sources, canonical, dependency_path, is_ax, walk};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -552,7 +552,7 @@ fn tables(ws: &LoadedWorkspace) -> impl Iterator<Item = &str> {
         })
 }
 
-fn errors(module: &Module) -> impl Iterator<Item = Diagnostic> {
+fn errors(module: &Module) -> impl Iterator<Item = Diagnostic> + use<> {
     let found = check_module(module).diagnostics.into_iter();
     found.filter(|d| d.severity == "ERROR")
 }

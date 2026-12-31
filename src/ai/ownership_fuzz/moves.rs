@@ -244,7 +244,7 @@ impl Generator<'_> {
                     "t += match {} {{ 1 => {a}, 2 => {}, _ => 3 }};",
                     self.num(),
                     self.num()
-                )
+                );
             }
             2 => {
                 let p = self.declare("p", Kind::Struct, false);
@@ -476,11 +476,11 @@ impl Generator<'_> {
 
     fn leave(&mut self, exit: Exit) -> String {
         let mut code = String::new();
-        if self.rng.percent(50) {
-            if let Some(eat) = self.eat(&[Kind::Vec, Kind::Struct], Some(exit)) {
-                self.seen.insert("take before an exit");
-                code = format!("{eat} ");
-            }
+        if self.rng.percent(50)
+            && let Some(eat) = self.eat(&[Kind::Vec, Kind::Struct], Some(exit))
+        {
+            self.seen.insert("take before an exit");
+            code = format!("{eat} ");
         }
         let (exit, name) = match exit {
             Exit::Continue => ("continue;", "continue"),

@@ -16,13 +16,13 @@ use crate::fmt::{self, same_meaning};
 use crate::frontend::fn_key::visit_strings;
 use crate::frontend::namespaces::{is_private, item_name, merge_namespaced_modules_with_aliases};
 use crate::frontend::workspace::{
-    load_workspace, parse_import_spec, walk_ax_files, LoadedWorkspace, SourceFile, Sources,
+    LoadedWorkspace, SourceFile, Sources, load_workspace, parse_import_spec, walk_ax_files,
 };
 use crate::json;
-use crate::mem_profile::{profile_memory_module, MemProfileReport};
+use crate::mem_profile::{MemProfileReport, profile_memory_module};
 use crate::parser::{align_temporaries, parse_module};
-use crate::smt::index::{walk_block, Node};
 use crate::smt::VerifyStatus;
+use crate::smt::index::{Node, walk_block};
 use crate::synth::strength;
 use crate::verify::expr_ty::base_name;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1056,7 +1056,7 @@ fn canonical_sig(f: &FnDef) -> String {
 /// Runs `f` while what a program prints goes nowhere, because the output of the tool is data.
 fn without_output<T>(f: impl FnOnce() -> T) -> io::Result<T> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    extern "C" {
+    unsafe extern "C" {
         fn dup(fd: i32) -> i32;
         fn dup2(from: i32, to: i32) -> i32;
         fn fflush(stream: *mut std::ffi::c_void) -> i32;
@@ -1192,13 +1192,13 @@ fn measure_memory(
         (&old_report, &comparison.old.version.source),
         (&new_report, &comparison.new.version.source),
     );
-    if let Some((old, new)) = run_both(old, new, 1)? {
-        if new.leaked_allocs > old.leaked_allocs.max(0) {
-            found.push(format!(
-                "heap allocation leak detected in main(): live_allocs delta {} -> +{}",
-                old.leaked_allocs, new.leaked_allocs
-            ));
-        }
+    if let Some((old, new)) = run_both(old, new, 1)?
+        && new.leaked_allocs > old.leaked_allocs.max(0)
+    {
+        found.push(format!(
+            "heap allocation leak detected in main(): live_allocs delta {} -> +{}",
+            old.leaked_allocs, new.leaked_allocs
+        ));
     }
     Ok(found)
 }

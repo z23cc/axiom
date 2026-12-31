@@ -1,4 +1,4 @@
-use axiom::smt::{verify_module, VerifyStatus};
+use axiom::smt::{VerifyStatus, verify_module};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -40,7 +40,7 @@ fn run_expect(source: &str, expected: Result<i128, &str>, backends: &[Backend], 
                     .status()
                     .is_err() =>
             {
-                continue
+                continue;
             }
             Llvm => &[
                 "build",
@@ -118,10 +118,22 @@ fn generic_variants(source: &str) -> [String; 2] {
 #[test]
 fn generic_arguments_from_branches_and_patterns() {
     for (program, expected) in [
-        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n = if false { 0 } else { -7 }; half(n) }", -3),
-        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n = match 3 { 1 => 0, _ => -7 }; half(n) }", -3),
-        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; match n { 0 => 0, let y => half(y) } }", -3),
-        ("enum E { A { v: i64 }, B { w: i64 } }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let e = new E.A { v: -7 }; match e { E.A as q => half(q.v), E.B as q => q.w } }", -3),
+        (
+            "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n = if false { 0 } else { -7 }; half(n) }",
+            -3,
+        ),
+        (
+            "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n = match 3 { 1 => 0, _ => -7 }; half(n) }",
+            -3,
+        ),
+        (
+            "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; match n { 0 => 0, let y => half(y) } }",
+            -3,
+        ),
+        (
+            "enum E { A { v: i64 }, B { w: i64 } }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let e = new E.A { v: -7 }; match e { E.A as q => half(q.v), E.B as q => q.w } }",
+            -3,
+        ),
     ] {
         for source in generic_variants(program) {
             check_all(&source, expected);
@@ -132,10 +144,22 @@ fn generic_arguments_from_branches_and_patterns() {
 #[test]
 fn generic_arguments_from_fields_and_methods() {
     for (program, expected) in [
-        ("struct S { a: i64 }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let s = new S { a: -7 }; half(s.a) }", -3),
-        ("struct P<A, B> { a: A, b: B }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let p = new P<i64, u64> { a: -7, b: 1 }; half(p.a) }", -3),
-        ("struct P { a: i64 }\ntrait D { fn delta(self) -> i64; }\nimpl D for P { fn delta(self) -> i64 { return self.a; } }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let p = new P { a: -7 }; half(p.delta()) }", -3),
-        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let mut m = Map<u64, i64>.new(); m.set(1, -7); half(m.get(1)) }", -3),
+        (
+            "struct S { a: i64 }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let s = new S { a: -7 }; half(s.a) }",
+            -3,
+        ),
+        (
+            "struct P<A, B> { a: A, b: B }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let p = new P<i64, u64> { a: -7, b: 1 }; half(p.a) }",
+            -3,
+        ),
+        (
+            "struct P { a: i64 }\ntrait D { fn delta(self) -> i64; }\nimpl D for P { fn delta(self) -> i64 { return self.a; } }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let p = new P { a: -7 }; half(p.delta()) }",
+            -3,
+        ),
+        (
+            "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let mut m = Map<u64, i64>.new(); m.set(1, -7); half(m.get(1)) }",
+            -3,
+        ),
     ] {
         for source in generic_variants(program) {
             check_all(&source, expected);
@@ -146,10 +170,22 @@ fn generic_arguments_from_fields_and_methods() {
 #[test]
 fn generic_calls_keep_signed_arithmetic() {
     for (program, expected) in [
-        ("fn half<T>(a: T) -> T { a / 2 }\nfn q<T>(a: T) -> T { half(half(a)) }\nfn main() -> i64 { let n = if false { 0 } else { -7 }; q(n) }", -1),
-        ("fn halve<T>(mut a: T) { a = a / 2; }\nfn main() -> i64 { let mut n = if false { 0 } else { -7 }; halve(mut n); n }", -3),
-        ("fn neg<T>(a: T) -> u64 { if a < 0 { 1 } else { 0 } }\nfn main() -> u64 { let n = if false { 0 } else { -7 }; neg(n) }", 1),
-        ("fn r<T>(a: T) -> T { a % 4 }\nfn main() -> i64 { let n = if false { 0 } else { -7 }; r(n) }", -3),
+        (
+            "fn half<T>(a: T) -> T { a / 2 }\nfn q<T>(a: T) -> T { half(half(a)) }\nfn main() -> i64 { let n = if false { 0 } else { -7 }; q(n) }",
+            -1,
+        ),
+        (
+            "fn halve<T>(mut a: T) { a = a / 2; }\nfn main() -> i64 { let mut n = if false { 0 } else { -7 }; halve(mut n); n }",
+            -3,
+        ),
+        (
+            "fn neg<T>(a: T) -> u64 { if a < 0 { 1 } else { 0 } }\nfn main() -> u64 { let n = if false { 0 } else { -7 }; neg(n) }",
+            1,
+        ),
+        (
+            "fn r<T>(a: T) -> T { a % 4 }\nfn main() -> i64 { let n = if false { 0 } else { -7 }; r(n) }",
+            -3,
+        ),
     ] {
         for source in generic_variants(program) {
             check_all(&source, expected);
@@ -160,11 +196,26 @@ fn generic_calls_keep_signed_arithmetic() {
 #[test]
 fn generic_calls_in_nested_expressions_and_blocks() {
     for (program, expected) in [
-        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { comptime(half(-7)) }", -3),
-        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; match n { let y if half(y) == -3 => -3, _ => 0 } }", -3),
-        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> u64 { let mut v = Vec.new(); v.push(8); let mut r = 0; for x in v { r = half(x); } r }", 4),
-        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; let mut r: i64 = 0; arena { r = half(n); } r }", -3),
-        ("effect Read { fn get(x: u64) -> i64; }\nfn half<T>(a: T) -> T { a / 2 }\nfn f() -> i64 uses { Read } { half(Read.get(4)) }\nfn main() -> i64 { handle f() with Read { get(x) => half(-14), } }", -3),
+        (
+            "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { comptime(half(-7)) }",
+            -3,
+        ),
+        (
+            "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; match n { let y if half(y) == -3 => -3, _ => 0 } }",
+            -3,
+        ),
+        (
+            "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> u64 { let mut v = Vec.new(); v.push(8); let mut r = 0; for x in v { r = half(x); } r }",
+            4,
+        ),
+        (
+            "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; let mut r: i64 = 0; arena { r = half(n); } r }",
+            -3,
+        ),
+        (
+            "effect Read { fn get(x: u64) -> i64; }\nfn half<T>(a: T) -> T { a / 2 }\nfn f() -> i64 uses { Read } { half(Read.get(4)) }\nfn main() -> i64 { handle f() with Read { get(x) => half(-14), } }",
+            -3,
+        ),
     ] {
         for source in generic_variants(program) {
             check_all(&source, expected);
@@ -175,12 +226,30 @@ fn generic_calls_in_nested_expressions_and_blocks() {
 #[test]
 fn refinement_aliases_lower_through_generics_and_containers() {
     for (program, expected) in [
-        ("type Age = i64 where self >= -100;\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let x: Age = -7; half(x + 0) }", -3),
-        ("type Age = i64 where self >= -100;\ntype S = Age where self >= -50;\nfn main() -> i64 { let x: S = -7; x / 2 }", -3),
-        ("type Age = i64 where self >= -100;\ntype S = Age where self >= -50;\nfn main() -> S { -7 }", -7),
-        ("type Age = i64 where self >= -100;\ntype S = Age where self >= -50;\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let x: S = -7; half(x) }", -3),
-        ("type Age = i64 where self >= -100;\nfn main() -> i64 { let mut m = Map<u64, Age>.new(); m.set(1, -7); m.get(1) / 2 }", -3),
-        ("type Age = i64 where self >= -100;\ntype S = Age where self >= -50;\nstruct P<T> { a: T }\nfn main() -> i64 { let p = new P<S> { a: -7 }; p.a / 2 }", -3),
+        (
+            "type Age = i64 where self >= -100;\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let x: Age = -7; half(x + 0) }",
+            -3,
+        ),
+        (
+            "type Age = i64 where self >= -100;\ntype S = Age where self >= -50;\nfn main() -> i64 { let x: S = -7; x / 2 }",
+            -3,
+        ),
+        (
+            "type Age = i64 where self >= -100;\ntype S = Age where self >= -50;\nfn main() -> S { -7 }",
+            -7,
+        ),
+        (
+            "type Age = i64 where self >= -100;\ntype S = Age where self >= -50;\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let x: S = -7; half(x) }",
+            -3,
+        ),
+        (
+            "type Age = i64 where self >= -100;\nfn main() -> i64 { let mut m = Map<u64, Age>.new(); m.set(1, -7); m.get(1) / 2 }",
+            -3,
+        ),
+        (
+            "type Age = i64 where self >= -100;\ntype S = Age where self >= -50;\nstruct P<T> { a: T }\nfn main() -> i64 { let p = new P<S> { a: -7 }; p.a / 2 }",
+            -3,
+        ),
     ] {
         for source in generic_variants(program) {
             check_all(&source, expected);
@@ -204,8 +273,14 @@ fn generic_calls_with_closures_use_the_types_of_the_arguments() {
     }
 
     for (same_name, expected) in [
-        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; let half = |x| x + n; half(1) }", -6),
-        ("fn half<T>(a: T) -> T { a / 2 }\nfn f(half: i64) -> i64 { m::half(half) }\nfn main() -> i64 { f(-7) }", -3),
+        (
+            "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; let half = |x| x + n; half(1) }",
+            -6,
+        ),
+        (
+            "fn half<T>(a: T) -> T { a / 2 }\nfn f(half: i64) -> i64 { m::half(half) }\nfn main() -> i64 { f(-7) }",
+            -3,
+        ),
     ] {
         for source in generic_variants(same_name) {
             check_all(&source, expected);
@@ -321,39 +396,167 @@ fn assert_contract(source: &str, expected: VerifyStatus) {
 #[test]
 fn signed_arithmetic_and_type_propagation() {
     for (name, source, expected) in [
-        ("let_wrap", "fn main() -> i64 { let x: i64 = 0; x -% 1 }", -1),
-        ("let_wrap_cmp", "fn main() -> u64 { let x: i64 = 0; let y: i64 = x -% 1; if y > 3 { 1 } else { 0 } }", 0),
-        ("let_direct", "fn main() -> u64 { let y: i64 = 0 -% 1; if y > 3 { 1 } else { 0 } }", 0),
-        ("infer_let", "fn main() -> u64 { let x: i64 = 0; let y = x -% 1; if y > 3 { 1 } else { 0 } }", 0),
-        ("param", "fn f(x: i64) -> u64 { if x -% 1 > 3 { 1 } else { 0 } }\nfn main() -> u64 { f(0) }", 0),
-        ("ret", "fn g() -> i64 { 0 }\nfn main() -> u64 { if g() -% 1 > 3 { 1 } else { 0 } }", 0),
-        ("ret_stmt", "fn g(c: bool) -> i64 { if c { return 0; } 5 }\nfn main() -> u64 { if g(true) -% 1 > 3 { 1 } else { 0 } }", 0),
-        ("field", "struct P { a: i64 }\nfn main() -> u64 { let p = new P { a: 0 }; if p.a -% 1 > 3 { 1 } else { 0 } }", 0),
-        ("field_assign", "struct P { a: i64 }\nfn main() -> u64 { let mut p = new P { a: 7 }; p.a = 0; if p.a -% 1 > 3 { 1 } else { 0 } }", 0),
-        ("var_assign", "fn main() -> u64 { let mut x: i64 = 7; x = 0; if x -% 1 > 3 { 1 } else { 0 } }", 0),
-        ("variant", "enum E { A { v: i64 }, B }\nfn main() -> u64 { let e = new E.A { v: 0 }; match e { E.A as p => if p.v -% 1 > 3 { 1 } else { 0 }, E.B => 9, } }", 0),
-        ("sub_checked", "fn main() -> i64 { let x: i64 = 0; x - 1 }", -1),
-        ("sub_assign", "fn main() -> i64 { let mut x: i64 = 0; x -= 1; x }", -1),
-        ("mul", "fn main() -> i64 { let x: i64 = 3; let m: i64 = 0 - x; m * 2 }", -6),
-        ("div_neg", "fn main() -> i64 { let a: i64 = 0; let b: i64 = a - 7; b / 2 }", -3),
-        ("mod_neg", "fn main() -> i64 { let a: i64 = 0; let b: i64 = a - 7; b % 4 }", -3),
-        ("shr_neg", "fn main() -> i64 { let a: i64 = 0; let b: i64 = a - 8; b >> 1 }", -4),
-        ("shr_neg_cmp", "fn main() -> u64 { let a: i64 = 0; let b: i64 = a - 8; if (b >> 1) < 0 { 1 } else { 0 } }", 1),
-        ("shl_neg", "fn main() -> i64 { let a: i64 = 0; let b: i64 = a - 8; b << 1 }", -16),
-        ("and_neg", "fn main() -> u64 { let a: i64 = 0; let b: i64 = a - 8; let m: i64 = 0 -% 1; if (b & m) < 0 { 1 } else { 0 } }", 1),
-        ("or_neg", "fn main() -> u64 { let a: i64 = 0; let b: i64 = a - 8; if (b | 1) < 0 { 1 } else { 0 } }", 1),
-        ("xor_neg", "fn main() -> u64 { let a: i64 = 0; let b: i64 = a - 8; if (b ^ 1) < 0 { 1 } else { 0 } }", 1),
-        ("if_join", "fn f(c: bool, x: i64) -> u64 { let z = if c { 0 } else { x }; if z -% 1 > 3 { 1 } else { 0 } }\nfn main() -> u64 { f(true, 5) }", 0),
-        ("if_join_typed", "fn f(c: bool, x: i64) -> u64 { let z: i64 = if c { 0 } else { x }; if z -% 1 > 3 { 1 } else { 0 } }\nfn main() -> u64 { f(true, 5) }", 0),
-        ("neg_lit", "fn main() -> i64 { let x: i64 = -5; x -% 1 }", -6),
+        (
+            "let_wrap",
+            "fn main() -> i64 { let x: i64 = 0; x -% 1 }",
+            -1,
+        ),
+        (
+            "let_wrap_cmp",
+            "fn main() -> u64 { let x: i64 = 0; let y: i64 = x -% 1; if y > 3 { 1 } else { 0 } }",
+            0,
+        ),
+        (
+            "let_direct",
+            "fn main() -> u64 { let y: i64 = 0 -% 1; if y > 3 { 1 } else { 0 } }",
+            0,
+        ),
+        (
+            "infer_let",
+            "fn main() -> u64 { let x: i64 = 0; let y = x -% 1; if y > 3 { 1 } else { 0 } }",
+            0,
+        ),
+        (
+            "param",
+            "fn f(x: i64) -> u64 { if x -% 1 > 3 { 1 } else { 0 } }\nfn main() -> u64 { f(0) }",
+            0,
+        ),
+        (
+            "ret",
+            "fn g() -> i64 { 0 }\nfn main() -> u64 { if g() -% 1 > 3 { 1 } else { 0 } }",
+            0,
+        ),
+        (
+            "ret_stmt",
+            "fn g(c: bool) -> i64 { if c { return 0; } 5 }\nfn main() -> u64 { if g(true) -% 1 > 3 { 1 } else { 0 } }",
+            0,
+        ),
+        (
+            "field",
+            "struct P { a: i64 }\nfn main() -> u64 { let p = new P { a: 0 }; if p.a -% 1 > 3 { 1 } else { 0 } }",
+            0,
+        ),
+        (
+            "field_assign",
+            "struct P { a: i64 }\nfn main() -> u64 { let mut p = new P { a: 7 }; p.a = 0; if p.a -% 1 > 3 { 1 } else { 0 } }",
+            0,
+        ),
+        (
+            "var_assign",
+            "fn main() -> u64 { let mut x: i64 = 7; x = 0; if x -% 1 > 3 { 1 } else { 0 } }",
+            0,
+        ),
+        (
+            "variant",
+            "enum E { A { v: i64 }, B }\nfn main() -> u64 { let e = new E.A { v: 0 }; match e { E.A as p => if p.v -% 1 > 3 { 1 } else { 0 }, E.B => 9, } }",
+            0,
+        ),
+        (
+            "sub_checked",
+            "fn main() -> i64 { let x: i64 = 0; x - 1 }",
+            -1,
+        ),
+        (
+            "sub_assign",
+            "fn main() -> i64 { let mut x: i64 = 0; x -= 1; x }",
+            -1,
+        ),
+        (
+            "mul",
+            "fn main() -> i64 { let x: i64 = 3; let m: i64 = 0 - x; m * 2 }",
+            -6,
+        ),
+        (
+            "div_neg",
+            "fn main() -> i64 { let a: i64 = 0; let b: i64 = a - 7; b / 2 }",
+            -3,
+        ),
+        (
+            "mod_neg",
+            "fn main() -> i64 { let a: i64 = 0; let b: i64 = a - 7; b % 4 }",
+            -3,
+        ),
+        (
+            "shr_neg",
+            "fn main() -> i64 { let a: i64 = 0; let b: i64 = a - 8; b >> 1 }",
+            -4,
+        ),
+        (
+            "shr_neg_cmp",
+            "fn main() -> u64 { let a: i64 = 0; let b: i64 = a - 8; if (b >> 1) < 0 { 1 } else { 0 } }",
+            1,
+        ),
+        (
+            "shl_neg",
+            "fn main() -> i64 { let a: i64 = 0; let b: i64 = a - 8; b << 1 }",
+            -16,
+        ),
+        (
+            "and_neg",
+            "fn main() -> u64 { let a: i64 = 0; let b: i64 = a - 8; let m: i64 = 0 -% 1; if (b & m) < 0 { 1 } else { 0 } }",
+            1,
+        ),
+        (
+            "or_neg",
+            "fn main() -> u64 { let a: i64 = 0; let b: i64 = a - 8; if (b | 1) < 0 { 1 } else { 0 } }",
+            1,
+        ),
+        (
+            "xor_neg",
+            "fn main() -> u64 { let a: i64 = 0; let b: i64 = a - 8; if (b ^ 1) < 0 { 1 } else { 0 } }",
+            1,
+        ),
+        (
+            "if_join",
+            "fn f(c: bool, x: i64) -> u64 { let z = if c { 0 } else { x }; if z -% 1 > 3 { 1 } else { 0 } }\nfn main() -> u64 { f(true, 5) }",
+            0,
+        ),
+        (
+            "if_join_typed",
+            "fn f(c: bool, x: i64) -> u64 { let z: i64 = if c { 0 } else { x }; if z -% 1 > 3 { 1 } else { 0 } }\nfn main() -> u64 { f(true, 5) }",
+            0,
+        ),
+        (
+            "neg_lit",
+            "fn main() -> i64 { let x: i64 = -5; x -% 1 }",
+            -6,
+        ),
         ("unary_neg", "fn main() -> i64 { let x: i64 = 5; -x }", -5),
-        ("wrap_mul", "fn main() -> u64 { let x: i64 = 0; let a: i64 = x - 3; if a *% 5 < 0 { 1 } else { 0 } }", 1),
-        ("min_wrap", "fn main() -> u64 { let x: i64 = 9223372036854775807; if x +% 1 < 0 { 1 } else { 0 } }", 1),
-        ("mut_param", "fn f(mut x: i64) { x = 0; }\nfn main() -> u64 { let mut y: i64 = 9; f(mut y); if y -% 1 > 3 { 1 } else { 0 } }", 0),
-        ("nested_field", "struct Q { b: i64 }\nstruct P { q: Q }\nfn main() -> u64 { let p = new P { q: new Q { b: 0 } }; if p.q.b -% 1 > 3 { 1 } else { 0 } }", 0),
-        ("map_f", "fn main() -> u64 { let a: u64 = 0; if a -% 1 > 3 { 1 } else { 0 } }", 1),
-        ("alias", "type S = i64 where self >= 0;\nfn f(x: S) -> u64 { if x -% 1 > 3 { 1 } else { 0 } }\nfn main() -> u64 { f(0) }", 0),
-        ("fail_shl_big", "fn main() -> u64 { let a: u64 = 1; a << 63 }", 9223372036854775808),
+        (
+            "wrap_mul",
+            "fn main() -> u64 { let x: i64 = 0; let a: i64 = x - 3; if a *% 5 < 0 { 1 } else { 0 } }",
+            1,
+        ),
+        (
+            "min_wrap",
+            "fn main() -> u64 { let x: i64 = 9223372036854775807; if x +% 1 < 0 { 1 } else { 0 } }",
+            1,
+        ),
+        (
+            "mut_param",
+            "fn f(mut x: i64) { x = 0; }\nfn main() -> u64 { let mut y: i64 = 9; f(mut y); if y -% 1 > 3 { 1 } else { 0 } }",
+            0,
+        ),
+        (
+            "nested_field",
+            "struct Q { b: i64 }\nstruct P { q: Q }\nfn main() -> u64 { let p = new P { q: new Q { b: 0 } }; if p.q.b -% 1 > 3 { 1 } else { 0 } }",
+            0,
+        ),
+        (
+            "map_f",
+            "fn main() -> u64 { let a: u64 = 0; if a -% 1 > 3 { 1 } else { 0 } }",
+            1,
+        ),
+        (
+            "alias",
+            "type S = i64 where self >= 0;\nfn f(x: S) -> u64 { if x -% 1 > 3 { 1 } else { 0 } }\nfn main() -> u64 { f(0) }",
+            0,
+        ),
+        (
+            "fail_shl_big",
+            "fn main() -> u64 { let a: u64 = 1; a << 63 }",
+            9223372036854775808,
+        ),
     ] {
         match name {
             "let_wrap" | "infer_let" | "min_wrap" | "shr_neg" => check_all(source, expected),
@@ -458,11 +661,26 @@ fn signed_vec_explicit_annotations_control_element_sign() {
 #[test]
 fn signed_container_reads_survive_reassignment_and_mut_calls() {
     for (source, expected) in [
-        ("fn main() -> i64 { let mut m = Map<u64,i64>.new(); m.set(0, 0); let mut best = m.get(0); let mut i = 0; while i < 3 { let d: i64 = -5; if d < best { best = d; } i = i + 1; } best / 2 }", -2),
-        ("fn main() -> i64 uses { Task } { let c = Channel<i64>.new(); c.send(0); let mut b = c.recv(); let d: i64 = -5; b = d; b / 2 }", -2),
-        ("fn main() -> i64 { let mut m: Map<u64,i64> = Map.new(); m.set(0, 3); m = Map.new(); m.set(0, 0); let mut b = m.get(0); let d: i64 = -5; b = d; b / 2 }", -2),
-        ("fn low(mut b: i64) { b = -5; }\nfn main() -> i64 { let mut m = Map<u64,i64>.new(); m.set(0, 0); let mut b = m.get(0); low(mut b); b / 2 }", -2),
-        ("fn main() -> i64 { let mut m = Map<u64,i64>.new(); m.set(0, 0); m.get(0) - 1 }", -1),
+        (
+            "fn main() -> i64 { let mut m = Map<u64,i64>.new(); m.set(0, 0); let mut best = m.get(0); let mut i = 0; while i < 3 { let d: i64 = -5; if d < best { best = d; } i = i + 1; } best / 2 }",
+            -2,
+        ),
+        (
+            "fn main() -> i64 uses { Task } { let c = Channel<i64>.new(); c.send(0); let mut b = c.recv(); let d: i64 = -5; b = d; b / 2 }",
+            -2,
+        ),
+        (
+            "fn main() -> i64 { let mut m: Map<u64,i64> = Map.new(); m.set(0, 3); m = Map.new(); m.set(0, 0); let mut b = m.get(0); let d: i64 = -5; b = d; b / 2 }",
+            -2,
+        ),
+        (
+            "fn low(mut b: i64) { b = -5; }\nfn main() -> i64 { let mut m = Map<u64,i64>.new(); m.set(0, 0); let mut b = m.get(0); low(mut b); b / 2 }",
+            -2,
+        ),
+        (
+            "fn main() -> i64 { let mut m = Map<u64,i64>.new(); m.set(0, 0); m.get(0) - 1 }",
+            -1,
+        ),
     ] {
         check_all(source, expected);
     }
@@ -491,12 +709,30 @@ fn mixed_integer_operands_use_signed_arithmetic_and_comparison() {
 #[test]
 fn joins_respect_generic_results_shadowing_and_returning_branches() {
     for (source, expected) in [
-        ("fn id<T>(k: T) -> T { k }\nfn main() -> i64 { let mut n = if true { 0 } else { id(-1) }; n = -7; n / 2 }", -3),
-        ("fn g(x: u64) -> i64 { -1 }\nfn main() -> u64 { let g = |x| x; let n = if true { 0 } else { g(1) }; if n -% 1 > 0 { 1 } else { 0 } }", 1),
-        ("fn g(x: u64) -> i64 { -1 }\nfn main() -> u64 { let g: u64 = 5; let n = if true { 0 } else { m::g(1) }; if n -% 1 < 0 { 1 } else { 0 } }", 1),
-        ("fn g(x: u64) -> i64 { -1 }\nfn main() -> u64 { let n = if true { 0 } else { let g: u64 = 3; m::g(1) }; if n -% 1 < 0 { 1 } else { 0 } }", 1),
-        ("fn g(x: u64) -> i64 { -1 }\nfn main() -> u64 { let n = if true { 0 } else { let g = |x| x; g(1) }; if n -% 1 > 0 { 1 } else { 0 } }", 1),
-        ("fn main() -> u64 { let n = if true { 0 } else { return 5; -1 }; if n -% 1 > 0 { 1 } else { 0 } }", 1),
+        (
+            "fn id<T>(k: T) -> T { k }\nfn main() -> i64 { let mut n = if true { 0 } else { id(-1) }; n = -7; n / 2 }",
+            -3,
+        ),
+        (
+            "fn g(x: u64) -> i64 { -1 }\nfn main() -> u64 { let g = |x| x; let n = if true { 0 } else { g(1) }; if n -% 1 > 0 { 1 } else { 0 } }",
+            1,
+        ),
+        (
+            "fn g(x: u64) -> i64 { -1 }\nfn main() -> u64 { let g: u64 = 5; let n = if true { 0 } else { m::g(1) }; if n -% 1 < 0 { 1 } else { 0 } }",
+            1,
+        ),
+        (
+            "fn g(x: u64) -> i64 { -1 }\nfn main() -> u64 { let n = if true { 0 } else { let g: u64 = 3; m::g(1) }; if n -% 1 < 0 { 1 } else { 0 } }",
+            1,
+        ),
+        (
+            "fn g(x: u64) -> i64 { -1 }\nfn main() -> u64 { let n = if true { 0 } else { let g = |x| x; g(1) }; if n -% 1 > 0 { 1 } else { 0 } }",
+            1,
+        ),
+        (
+            "fn main() -> u64 { let n = if true { 0 } else { return 5; -1 }; if n -% 1 > 0 { 1 } else { 0 } }",
+            1,
+        ),
     ] {
         check_all(source, expected);
     }
@@ -513,12 +749,30 @@ fn literal_field_reset_preserves_signed_subtraction() {
 #[test]
 fn return_scope_in_handlers_workers_comptime_and_guards() {
     for (source, expected) in [
-        ("effect Read { fn get(x: u64) -> u64; }\nfn f() -> u64 uses { Read } { Read.get(4) + 10 }\nfn main() -> u64 { let r = handle f() with Read { get(x) => if x > 3 { return 7; } else { 1 }, }; r + 100 }", 117),
-        ("fn main() -> u64 uses { Task } { spawn { let x = if true { return 7; } else { 1 }; } 3 }", 3),
-        ("fn main() -> u64 uses { Task } { par_for i in 0..2 { let x = if true { return; } else { 1 }; } 3 }", 3),
-        ("fn main() -> u64 { comptime(if true { return 7; } else { 1 }) + 100 }", 107),
-        ("fn main() -> u64 uses { Task } { parallel { let x = if true { return 7; } else { 1 }; } 3 }", 7),
-        ("fn f(mut n: u64) -> u64 { match 1 { let x if (if true { n = 5; return 7; } else { true }) => 8, _ => 9, } }\nfn main() -> u64 { let mut a = 1; let b = f(mut a); a * 100 + b }", 507),
+        (
+            "effect Read { fn get(x: u64) -> u64; }\nfn f() -> u64 uses { Read } { Read.get(4) + 10 }\nfn main() -> u64 { let r = handle f() with Read { get(x) => if x > 3 { return 7; } else { 1 }, }; r + 100 }",
+            117,
+        ),
+        (
+            "fn main() -> u64 uses { Task } { spawn { let x = if true { return 7; } else { 1 }; } 3 }",
+            3,
+        ),
+        (
+            "fn main() -> u64 uses { Task } { par_for i in 0..2 { let x = if true { return; } else { 1 }; } 3 }",
+            3,
+        ),
+        (
+            "fn main() -> u64 { comptime(if true { return 7; } else { 1 }) + 100 }",
+            107,
+        ),
+        (
+            "fn main() -> u64 uses { Task } { parallel { let x = if true { return 7; } else { 1 }; } 3 }",
+            7,
+        ),
+        (
+            "fn f(mut n: u64) -> u64 { match 1 { let x if (if true { n = 5; return 7; } else { true }) => 8, _ => 9, } }\nfn main() -> u64 { let mut a = 1; let b = f(mut a); a * 100 + b }",
+            507,
+        ),
     ] {
         check_all(source, expected);
     }
@@ -528,10 +782,22 @@ fn return_scope_in_handlers_workers_comptime_and_guards() {
 #[test]
 fn a_handler_sees_the_variables_and_handlers_around_it() {
     for (items, expected) in [
-        ("fn f(k: u64) -> u64 uses { Rate } { Rate.rate(1) }\nfn main() -> u64 { let k: u64 = 5; handle f(100) with Rate { rate(x) => x + k } }", 6),
-        ("fn f() -> u64 uses { Rate } { Rate.rate(1) }\nfn main() -> u64 { let k: u64 = 5; handle f() with Rate { rate(x) => x + k } }", 6),
-        ("fn f() -> u64 uses { Rate } { let k: u64 = 5; Rate.rate(1) + k - k }\nfn main() -> u64 { let k: u64 = 100; handle f() with Rate { rate(x) => x + k } }", 101),
-        ("fn f() -> u64 uses { Rate } { Rate.rate(1) }\nfn twice() -> u64 uses { Rate } { handle f() with Rate { rate(x) => Rate.rate(x + 1) * 2 } }\nfn main() -> u64 { handle twice() with Rate { rate(x) => x + 200 } }", 404),
+        (
+            "fn f(k: u64) -> u64 uses { Rate } { Rate.rate(1) }\nfn main() -> u64 { let k: u64 = 5; handle f(100) with Rate { rate(x) => x + k } }",
+            6,
+        ),
+        (
+            "fn f() -> u64 uses { Rate } { Rate.rate(1) }\nfn main() -> u64 { let k: u64 = 5; handle f() with Rate { rate(x) => x + k } }",
+            6,
+        ),
+        (
+            "fn f() -> u64 uses { Rate } { let k: u64 = 5; Rate.rate(1) + k - k }\nfn main() -> u64 { let k: u64 = 100; handle f() with Rate { rate(x) => x + k } }",
+            101,
+        ),
+        (
+            "fn f() -> u64 uses { Rate } { Rate.rate(1) }\nfn twice() -> u64 uses { Rate } { handle f() with Rate { rate(x) => Rate.rate(x + 1) * 2 } }\nfn main() -> u64 { handle twice() with Rate { rate(x) => x + 200 } }",
+            404,
+        ),
     ] {
         let source = format!("effect Rate {{ fn rate(x: u64) -> u64; }}\n{items}");
         run(&source, expected, &[Interpreter], &[]);
@@ -612,11 +878,26 @@ fn signed_effect_parameter_and_result() {
 #[test]
 fn return_exits_the_enclosing_function_or_closure() {
     for (source, expected) in [
-        ("fn main() -> u64 { let x = if true { return 9; } else { 2 }; x + 1 }", 9),
-        ("fn main() -> u64 { let k = 1; let x = match k { 1 => if k > 0 { return 9; } else { 0 }, _ => 2, }; x + 1 }", 9),
-        ("fn main() -> u64 { let k = 1; let x = if k > 0 { let y = if k == 1 { return 9; } else { 0 }; y + 3 } else { 2 }; x + 1 }", 9),
-        ("fn main() -> u64 { let mut k = 0; while k < 5 { let x = if k == 2 { return 9; } else { 1 }; k += x; } 3 }", 9),
-        ("fn main() -> u64 { let f = |x| if x > 0 { return 4; } else { 3 }; f(1) + 1 }", 5),
+        (
+            "fn main() -> u64 { let x = if true { return 9; } else { 2 }; x + 1 }",
+            9,
+        ),
+        (
+            "fn main() -> u64 { let k = 1; let x = match k { 1 => if k > 0 { return 9; } else { 0 }, _ => 2, }; x + 1 }",
+            9,
+        ),
+        (
+            "fn main() -> u64 { let k = 1; let x = if k > 0 { let y = if k == 1 { return 9; } else { 0 }; y + 3 } else { 2 }; x + 1 }",
+            9,
+        ),
+        (
+            "fn main() -> u64 { let mut k = 0; while k < 5 { let x = if k == 2 { return 9; } else { 1 }; k += x; } 3 }",
+            9,
+        ),
+        (
+            "fn main() -> u64 { let f = |x| if x > 0 { return 4; } else { 3 }; f(1) + 1 }",
+            5,
+        ),
     ] {
         check(source, expected);
     }
@@ -650,10 +931,22 @@ fn early_return_checks_the_postcondition_on_the_returned_value() {
 #[test]
 fn signed_ssa_constants_and_loop_values() {
     for (source, expected) in [
-        ("fn main() -> u64 { let x: i64 = 0; if x -% 1 > 3 { 1 } else { 0 } }", 0),
-        ("fn f(x: i64) -> u64 { let y = x - x; if y -% 1 > 3 { 1 } else { 0 } } fn main() -> u64 { f(4) }", 0),
-        ("fn f(x: i64) -> u64 { let y = x * 0; if y -% 1 > 3 { 1 } else { 0 } } fn main() -> u64 { f(4) }", 0),
-        ("fn main() -> u64 { let mut x: i64 = 3; for i in 0..4 { x = x -% 1; } if x < 0 { 1 } else { 0 } }", 1),
+        (
+            "fn main() -> u64 { let x: i64 = 0; if x -% 1 > 3 { 1 } else { 0 } }",
+            0,
+        ),
+        (
+            "fn f(x: i64) -> u64 { let y = x - x; if y -% 1 > 3 { 1 } else { 0 } } fn main() -> u64 { f(4) }",
+            0,
+        ),
+        (
+            "fn f(x: i64) -> u64 { let y = x * 0; if y -% 1 > 3 { 1 } else { 0 } } fn main() -> u64 { f(4) }",
+            0,
+        ),
+        (
+            "fn main() -> u64 { let mut x: i64 = 3; for i in 0..4 { x = x -% 1; } if x < 0 { 1 } else { 0 } }",
+            1,
+        ),
         ("fn main() -> i64 { let x: i64 = -7; x >> 1 }", -4),
     ] {
         check(source, expected);

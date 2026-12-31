@@ -254,11 +254,7 @@ pub(super) fn column_name(vector: &str, number: usize, nth: usize) -> String {
 /// The name of a vector in the names of its columns. The drop pass gives `__soa_read_` a meaning.
 pub(crate) fn name_in_columns(vector: &str) -> &str {
     let clashes = format!("__soa_{vector}__").contains("__soa_read_");
-    if clashes {
-        "v"
-    } else {
-        vector
-    }
+    if clashes { "v" } else { vector }
 }
 
 /// The name and the number of the vector that has this column.

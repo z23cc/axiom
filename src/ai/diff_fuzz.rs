@@ -3,7 +3,7 @@
 //! Compare reference and optimized AST execution with the host JIT, including the
 //! result type and exact bits. Both ARM64 and x86_64 must emit machine code.
 
-use crate::codegen_arm64::{compile_to_arm64_jit_words, JitValue};
+use crate::codegen_arm64::{JitValue, compile_to_arm64_jit_words};
 use crate::codegen_x86_64::{compile_to_x86_64_jit_bytes, jit_run_native};
 use crate::egraph::optimize_module;
 use crate::json;

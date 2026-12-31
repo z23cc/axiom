@@ -1,8 +1,8 @@
 //! LSP file URIs, document symbols, go-to-definition, and find-references.
 
-use super::names::{name_at, occurrences, owner, uses, Meaning, Use};
-use super::position::LineIndex;
 use super::LspState;
+use super::names::{Meaning, Use, name_at, occurrences, owner, uses};
+use super::position::LineIndex;
 use crate::ast::{Block, FnDef, Item, Module, Span, Stmt};
 use crate::fmt;
 use crate::frontend::workspace::LoadedWorkspace;

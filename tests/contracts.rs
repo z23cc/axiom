@@ -1,6 +1,4 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
 use axiom::{acp, durable_sqlite::SqliteStore, parser::parse_module, smt};
 use smt::VerifyStatus;
 use std::fs;

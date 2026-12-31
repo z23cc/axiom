@@ -1,7 +1,7 @@
 //! Read-only queries over an already loaded index. Paths and I/O belong to the caller.
-use super::{budget, search, Index};
+use super::{Index, budget, search};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub const SCHEMA: &str = "axiom.doc.query.v1";
 

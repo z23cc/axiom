@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub(super) fn reason(docs: &str) -> Option<String> {
     let mut fence: Option<(char, usize)> = None;
@@ -17,10 +17,10 @@ pub(super) fn reason(docs: &str) -> Option<String> {
             }
             continue;
         }
-        if let Some(rest) = line.strip_prefix("@deprecated") {
-            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                return Some(rest.trim_start().to_owned());
-            }
+        if let Some(rest) = line.strip_prefix("@deprecated")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            return Some(rest.trim_start().to_owned());
         }
     }
     None

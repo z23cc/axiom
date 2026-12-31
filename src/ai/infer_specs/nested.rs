@@ -61,10 +61,11 @@ pub(super) fn infer(m: &Module, idx: usize, f: &FnDef) -> Option<(Block, Vec<Inf
         args,
         ..
     } = limit
+        && method == "len"
+        && args.is_empty()
+        && prefix.iter().any(|s| zero(s, i))
     {
-        if method == "len" && args.is_empty() && prefix.iter().any(|s| zero(s, i)) {
-            return backward_scan(m, idx, f, i, receiver, row);
-        }
+        return backward_scan(m, idx, f, i, receiver, row);
     }
     let Expr::Var(n, _) = limit else {
         return None;
@@ -164,22 +165,26 @@ fn backward_scan(
     v: &str,
     row: &Block,
 ) -> Option<(Block, Vec<InferredClause>)> {
-    let [Stmt::Let {
-        name: j,
-        mutable: true,
-        value: Expr::Var(start, _),
-        ..
-    }, Stmt::While {
-        cond:
-            Expr::Binary {
-                op: BinOp::And,
-                lhs,
-                rhs: comparison,
-                ..
-            },
-        body,
-        ..
-    }, next] = row.stmts.as_slice()
+    let [
+        Stmt::Let {
+            name: j,
+            mutable: true,
+            value: Expr::Var(start, _),
+            ..
+        },
+        Stmt::While {
+            cond:
+                Expr::Binary {
+                    op: BinOp::And,
+                    lhs,
+                    rhs: comparison,
+                    ..
+                },
+            body,
+            ..
+        },
+        next,
+    ] = row.stmts.as_slice()
     else {
         return None;
     };

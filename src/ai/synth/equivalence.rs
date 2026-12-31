@@ -29,11 +29,7 @@ impl Kind {
     }
 
     fn sort(self) -> &'static str {
-        if self == Self::Bool {
-            "Bool"
-        } else {
-            BITS
-        }
+        if self == Self::Bool { "Bool" } else { BITS }
     }
 
     fn show(self, value: &str) -> String {
@@ -377,17 +373,20 @@ impl Encoder {
         let (Expr::Var(i, _), Expr::Var(n, _)) = (lhs.as_ref(), rhs.as_ref()) else {
             return None;
         };
-        let [Stmt::Assign {
-            target: LValue::Var(sum, _),
-            op: AssignOp::AddAssign,
-            value: Expr::Var(j, _),
-            ..
-        }, Stmt::Assign {
-            target: LValue::Var(k, _),
-            op: AssignOp::AddAssign,
-            value: Expr::IntLit(1, _),
-            ..
-        }] = body.stmts.as_slice()
+        let [
+            Stmt::Assign {
+                target: LValue::Var(sum, _),
+                op: AssignOp::AddAssign,
+                value: Expr::Var(j, _),
+                ..
+            },
+            Stmt::Assign {
+                target: LValue::Var(k, _),
+                op: AssignOp::AddAssign,
+                value: Expr::IntLit(1, _),
+                ..
+            },
+        ] = body.stmts.as_slice()
         else {
             return None;
         };

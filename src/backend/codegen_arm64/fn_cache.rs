@@ -3,7 +3,7 @@
 //! The log lives in memory and in a file with the same bytes. A record is
 //! `body length | key | code | checksum`; the checksum rejects a torn write.
 
-use crate::backend::record_index::{RecordIndex, KEY_LEN, SUM_LEN};
+use crate::backend::record_index::{KEY_LEN, RecordIndex, SUM_LEN};
 use crate::frontend::fn_key::Digest;
 use crate::util::own_folder::own_folder;
 use std::fs;
@@ -46,11 +46,7 @@ pub(super) enum Mode {
 
 impl Mode {
     pub(super) fn of(jit: bool) -> Self {
-        if jit {
-            Mode::Jit
-        } else {
-            Mode::Fast
-        }
+        if jit { Mode::Jit } else { Mode::Fast }
     }
 }
 
@@ -218,8 +214,15 @@ fn encode(out: &mut Vec<u8>, c: &CachedFnCode) {
 
 fn decode(code: &[u8]) -> Option<CachedFnCode> {
     let mut r = Reader(code);
-    let [flags, simd_loops, regalloc_reused, spills_avoided, ssa_loops_unrolled, ssa_spills_used, ssa_f64_ops] =
-        r.array()?;
+    let [
+        flags,
+        simd_loops,
+        regalloc_reused,
+        spills_avoided,
+        ssa_loops_unrolled,
+        ssa_spills_used,
+        ssa_f64_ops,
+    ] = r.array()?;
     let [words, calls, adrps, strings, jit_strs, jit_rts]: [u32; 6] = r.array()?;
     let c = CachedFnCode {
         words: r.u32s(words)?,

@@ -340,10 +340,10 @@ pub fn simulate_cluster(m: &Module, cfg: ChaosConfig) -> Result<ClusterSimReport
         Item::Fn(f) if f.name == "expected_final_sum" => Some(f),
         _ => None,
     });
-    if let Some(f) = final_hook {
-        if f.params.len() != 1 || f.params[0].ty != TypeExpr::U64 || f.ret_ty != TypeExpr::U64 {
-            return Err("expected_final_sum must take one u64 and return u64".into());
-        }
+    if let Some(f) = final_hook
+        && (f.params.len() != 1 || f.params[0].ty != TypeExpr::U64 || f.ret_ty != TypeExpr::U64)
+    {
+        return Err("expected_final_sum must take one u64 and return u64".into());
     }
 
     let count = if cfg.fixed_seed.is_some() {

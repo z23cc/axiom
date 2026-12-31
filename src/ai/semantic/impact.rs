@@ -1,5 +1,5 @@
 use super::{Analysis, Transaction};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 struct Proof {

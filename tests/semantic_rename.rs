@@ -1,6 +1,6 @@
 //! A rename plan describes a migration without staging edits or pinning reads.
 use axiom::ai::semantic::protocol::Sessions;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn ok(cli: &mut Sessions, request: Value) -> Value {
     let reply = cli.handle(&request);

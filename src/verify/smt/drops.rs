@@ -3,7 +3,7 @@
 //! containers goes out again, because no contract can see it.
 
 use crate::ast::*;
-use crate::opt::walk::{expr_parts, stmt_parts, Part};
+use crate::opt::walk::{Part, expr_parts, stmt_parts};
 use crate::verify::effects::collect_block_calls;
 use crate::verify::expr_ty::base_name;
 use std::collections::{BTreeMap, BTreeSet};
@@ -134,10 +134,11 @@ pub(crate) fn write_drops(
     // The passes must not write the drops that nobody sees.
     let hide = |m: &mut Module, from: &str, to: &str| {
         for item in &mut m.items {
-            if let Item::Impl(i) = item {
-                if i.trait_name == from && !own_drop.contains(&i.target_ty) {
-                    i.trait_name = to.into();
-                }
+            if let Item::Impl(i) = item
+                && i.trait_name == from
+                && !own_drop.contains(&i.target_ty)
+            {
+                i.trait_name = to.into();
             }
         }
     };
@@ -370,7 +371,7 @@ pub(crate) fn with_source_names(text: &str) -> String {
 /// The drop pass keeps the span of an operand it hoists and of a short circuit it
 /// turns into an if. Several subexpressions can start at the same token.
 pub(crate) fn original_expr<'a>(body: &'a Block, lowered: &Expr) -> Option<&'a Expr> {
-    use super::index::{walk_block, Node};
+    use super::index::{Node, walk_block};
     let mut exact = None;
     let mut matching = None;
     let mut hoisted = None;

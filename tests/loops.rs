@@ -1,7 +1,6 @@
 //! Every engine goes through a loop the same number of times, with the same values.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 use engines::ENGINES;
 use support::cli;
 
@@ -374,15 +373,39 @@ fn enumerates(cases: &[(&str, u64)]) -> String {
 #[test]
 fn enumerate_goes_over_the_elements_that_the_vector_had_at_the_start() {
     let all = [
-        ("for (i, x) in v.enumerate() { v.clear(); s = s * 100 + i * 10 + x; }", 11223),
-        ("for (i, x) in v.enumerate() { let e = v.pop(); s = s * 100 + i * 10 + x + e; }", 41424),
-        ("for (i, x) in v.enumerate() { v.push(x); s = s * 100 + i * 10 + x; } s = s * 10 + v.len();", 112236),
-        ("for (i, x) in v.enumerate() { v = [9]; s = s * 100 + i * 10 + x; } s = s * 10 + v.len();", 112231),
-        ("for (i, x) in v.enumerate() { v[2] = 9; s = s * 100 + i * 10 + x; }", 11223),
-        ("for (i, x) in v.enumerate() { empty(mut v); s = s * 100 + i * 10 + x; }", 11223),
+        (
+            "for (i, x) in v.enumerate() { v.clear(); s = s * 100 + i * 10 + x; }",
+            11223,
+        ),
+        (
+            "for (i, x) in v.enumerate() { let e = v.pop(); s = s * 100 + i * 10 + x + e; }",
+            41424,
+        ),
+        (
+            "for (i, x) in v.enumerate() { v.push(x); s = s * 100 + i * 10 + x; } s = s * 10 + v.len();",
+            112236,
+        ),
+        (
+            "for (i, x) in v.enumerate() { v = [9]; s = s * 100 + i * 10 + x; } s = s * 10 + v.len();",
+            112231,
+        ),
+        (
+            "for (i, x) in v.enumerate() { v[2] = 9; s = s * 100 + i * 10 + x; }",
+            11223,
+        ),
+        (
+            "for (i, x) in v.enumerate() { empty(mut v); s = s * 100 + i * 10 + x; }",
+            11223,
+        ),
         // An exit does not skip the step of the counter.
-        ("for (i, x) in v.enumerate() { v.clear(); if i == 1 { continue; } s = s * 100 + i * 10 + x; }", 123),
-        ("for (i, x) in v.enumerate() { v = [9]; if i == 2 { break; } s = s * 100 + i * 10 + x; }", 112),
+        (
+            "for (i, x) in v.enumerate() { v.clear(); if i == 1 { continue; } s = s * 100 + i * 10 + x; }",
+            123,
+        ),
+        (
+            "for (i, x) in v.enumerate() { v = [9]; if i == 2 { break; } s = s * 100 + i * 10 + x; }",
+            112,
+        ),
         // The inner loop starts with the vector that the outer body has changed.
         (
             "for (i, a) in v.enumerate() {
@@ -395,19 +418,40 @@ fn enumerate_goes_over_the_elements_that_the_vector_had_at_the_start() {
             "for (i, a) in v.enumerate() { for (j, b) in v.enumerate() { v[2] = i; s = s * 10 + j * b; } s = s + a; }",
             27022025,
         ),
-        ("for (i, _) in v.enumerate() { v.clear(); s = s * 10 + i + 1; }", 123),
-        ("for (_, x) in v.enumerate() { v.clear(); s = s * 10 + x; }", 123),
+        (
+            "for (i, _) in v.enumerate() { v.clear(); s = s * 10 + i + 1; }",
+            123,
+        ),
+        (
+            "for (_, x) in v.enumerate() { v.clear(); s = s * 10 + x; }",
+            123,
+        ),
         ("for (_, _) in v.enumerate() { v.clear(); s = s + 1; }", 3),
-        ("let mut h = new H { v: mk(5) }; for (i, x) in h.v.enumerate() { h.v.clear(); s = s * 100 + i * 10 + x; }", 51627),
-        ("for (i, x) in mk(5).enumerate() { v.clear(); s = s * 100 + i * 10 + x; }", 51627),
-        ("for (i, x) in [4, 5].enumerate() { s = s * 100 + i * 10 + x; }", 415),
-        ("for (i, x) in v.map(|x| x * 2).enumerate() { v.clear(); s = s * 100 + i * 10 + x; }", 21426),
+        (
+            "let mut h = new H { v: mk(5) }; for (i, x) in h.v.enumerate() { h.v.clear(); s = s * 100 + i * 10 + x; }",
+            51627,
+        ),
+        (
+            "for (i, x) in mk(5).enumerate() { v.clear(); s = s * 100 + i * 10 + x; }",
+            51627,
+        ),
+        (
+            "for (i, x) in [4, 5].enumerate() { s = s * 100 + i * 10 + x; }",
+            415,
+        ),
+        (
+            "for (i, x) in v.map(|x| x * 2).enumerate() { v.clear(); s = s * 100 + i * 10 + x; }",
+            21426,
+        ),
         (
             "let mut t = [new P { a: 3, b: \"xy\" }, new P { a: 4, b: \"z\" }];
              for (i, p) in t.enumerate() { t.push(p); s = s * 100 + i * 10 + p.a + Str.len(p.b); }",
             515,
         ),
-        ("let mut t = [1.5, 2.5]; for (i, x) in t.enumerate() { t.clear(); if x > 2.0 { s = s + i + 7; } }", 8),
+        (
+            "let mut t = [1.5, 2.5]; for (i, x) in t.enumerate() { t.clear(); if x > 2.0 { s = s + i + 7; } }",
+            8,
+        ),
     ];
     engines::agree(&enumerates(&all), 42);
     // Wasm has no `Vec<str>` and no `Mem.live_allocs`.
@@ -430,7 +474,9 @@ fn enumerate_goes_over_the_elements_that_the_vector_had_at_the_start() {
 #[test]
 fn a_signed_range_does_not_give_a_u64() {
     let range = |start: &str| {
-        format!("module m\nfn main() -> u64 {{ let mut s: u64 = 0; for i in {start}..3 {{ s = i; }} s }}")
+        format!(
+            "module m\nfn main() -> u64 {{ let mut s: u64 = 0; for i in {start}..3 {{ s = i; }} s }}"
+        )
     };
     engines::refused(&range("-1"), "TYPE_MISMATCH");
     cli(&range("1"), &["check"], 0);
@@ -516,12 +562,18 @@ fn a_loop_variable_can_be_read_after_its_next_value_is_made() {
              } s",
             "456",
         ),
-        ("while p < b { let i = p; p = p + 1; if i == 3 { return i; } } 9", "3"),
+        (
+            "while p < b { let i = p; p = p + 1; if i == 3 { return i; } } 9",
+            "3",
+        ),
         (
             "while p < b { s = s + o * 10; o = p; p = p + 1; } s * 100 + o",
             "3003",
         ),
-        ("while p < b { let i = o; o = p; p = i + 2; s = s + 1; } s * 100 + o", "303"),
+        (
+            "while p < b { let i = o; o = p; p = i + 2; s = s + 1; } s * 100 + o",
+            "303",
+        ),
         // The next value lives on after the loop.
         (
             "while p < b { p = p + 1; if p == 3 { let z = b * 5; let w = z * b + 7; return p * w + z; } } 9",

@@ -1,7 +1,5 @@
-#[path = "support/process.rs"]
-mod process;
-#[path = "support/temp.rs"]
-mod temp;
+use crate::support::process;
+use crate::temp;
 
 use std::fs;
 use std::path::Path;

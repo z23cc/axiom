@@ -1,7 +1,7 @@
 use axiom::{
     check::check_module,
     parser::parse_module,
-    smt::{verify_single_fn, FnVerification, VerifyStatus},
+    smt::{FnVerification, VerifyStatus, verify_single_fn},
 };
 
 fn verify_sum(modulus: u64, requires: &str, claim: &str) -> FnVerification {

@@ -1,10 +1,9 @@
 //! The compiler puts a formula in the place of a loop that adds up a polynomial. The variables have the
 //! same values as after the loop, and the formula overflows only if the sum does.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 use axiom::parser::parse_module;
-use engines::{runs, ENGINES};
+use engines::{ENGINES, runs};
 use support::cli;
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];

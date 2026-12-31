@@ -1,17 +1,14 @@
 //! What `audit-diff` compares between two versions, and what the hash of a package sees.
-#[path = "support/process.rs"]
-mod process;
-#[allow(dead_code)]
-#[path = "support/temp.rs"]
-mod temp;
+use crate::support::process;
+use crate::temp;
 
 use axiom::csg::SemanticGraph;
 use axiom::parser::parse_module;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use temp::{temp_folder, TempPath};
+use temp::{TempPath, temp_folder};
 
 type Files<'a> = &'a [(&'a str, &'a str)];
 /// What a comparison reports: the symbol and kind of each violation, and the changed bodies.

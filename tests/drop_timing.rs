@@ -1,8 +1,7 @@
 //! Observe each use and drop against the statement or return that owns it.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{refused, ALL};
+use crate::engines;
+use crate::support;
+use engines::{ALL, refused};
 use support::cli;
 
 const RESOURCE: &str = r#"module timing

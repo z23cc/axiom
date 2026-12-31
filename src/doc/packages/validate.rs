@@ -1,5 +1,5 @@
 use super::Package;
-use crate::doc::{Symbol, SCHEMA};
+use crate::doc::{SCHEMA, Symbol};
 use semver::Version;
 
 pub(super) fn name(name: &str) -> Result<(), String> {

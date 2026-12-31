@@ -2,7 +2,7 @@
 
 use super::text::arg_text;
 use super::*;
-use crate::verify::expr_ty::{vec_elem_ty, wrong_elem_in_closure, DeclaredTypes};
+use crate::verify::expr_ty::{DeclaredTypes, vec_elem_ty, wrong_elem_in_closure};
 
 /// What a vector holds. Every element of a vector has this type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,10 +231,10 @@ impl Vector {
         if self.elem == elem || elem == Elem::U64 {
             return;
         }
-        if let Items::List(items) = &self.items {
-            if let Ok(vec) = Vector::holding(elem, items) {
-                *self = vec;
-            }
+        if let Items::List(items) = &self.items
+            && let Ok(vec) = Vector::holding(elem, items)
+        {
+            *self = vec;
         }
     }
 

@@ -1,7 +1,6 @@
 //! The C types of an `extern fn`.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 use axiom::codegen_llvm::{cached_runtime_archive_path, emit_llvm_ir};
 use axiom::parser::parse_module;

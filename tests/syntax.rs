@@ -1,10 +1,9 @@
 //! What the parser refuses, and where. A program that it takes has one meaning.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 use axiom::ast::{BinOp, Expr, Item, Tier};
 use axiom::parser::{parse_expr_str, parse_module};
-use engines::{agree, runs, ENGINES};
+use engines::{ENGINES, agree, runs};
 use support::cli;
 
 /// `source` has an error at `§`. The message can name the place of `¶`.
@@ -138,7 +137,9 @@ fn an_error_in_a_hole_points_to_the_failing_token() {
         (r#"§\"}"#, "unterminated string literal"),
     ] {
         refused(
-            &format!("module m\nfn main() -> u64 {{\n let a = f\"é {{1}}\";\n Str.len(f\"é\\n {{1}} {{{hole}}}\") }}"),
+            &format!(
+                "module m\nfn main() -> u64 {{\n let a = f\"é {{1}}\";\n Str.len(f\"é\\n {{1}} {{{hole}}}\") }}"
+            ),
             message,
         );
     }
@@ -315,7 +316,9 @@ fn the_alternatives_of_a_pattern_bind_the_same_names() {
     ] {
         refused(
             &format!("module m\nfn f(s: S) -> u64 {{ match s {{ {pattern} => 1, _ => 0 }} }}"),
-            &format!("this alternative binds {second}, and the first one binds {first}: all have to bind the same names"),
+            &format!(
+                "this alternative binds {second}, and the first one binds {first}: all have to bind the same names"
+            ),
         );
     }
     for pattern in [
@@ -422,7 +425,9 @@ fn an_operator_cannot_follow_the_value_of_an_if_or_match() {
         for next in ["- 1", "-n", "(1)", "(n, n)", "[1]", "|x| x", "|| true"] {
             refused(
                 &function(&with(next)),
-                &format!("this could go on with the value of the `{what}` before it, or start a new expression: put the `{what}` in parentheses, or a `;` after it"),
+                &format!(
+                    "this could go on with the value of the `{what}` before it, or start a new expression: put the `{what}` in parentheses, or a `;` after it"
+                ),
             );
         }
     }
@@ -688,14 +693,29 @@ fn a_shift_after_a_comparison_stays_a_shift() {
         ("let N = a; if N < (b >> 1) { 1 } else { 2 }", 1),
         ("let N = a; if N < (b >> 2) { 1 } else { 2 }", 2),
         ("let N = a; if N < (b >> 1) { b >> 1 } else { 2 }", 4),
-        ("let N = a; let x = N < (b >> 1) && N < (c >> 5); if x { 1 } else { 2 }", 2),
+        (
+            "let N = a; let x = N < (b >> 1) && N < (c >> 5); if x { 1 } else { 2 }",
+            2,
+        ),
         ("if a < (b >> 1) { 1 } else { 2 }", 1),
         ("if a < (b >> 2) { 1 } else { 2 }", 2),
-        ("let x = a < (b >> 1); if x && a < (b >> a) { 1 } else { 2 }", 2),
+        (
+            "let x = a < (b >> 1); if x && a < (b >> a) { 1 } else { 2 }",
+            2,
+        ),
         ("if a < (b >> 1) && b < (c >> 2) { 1 } else { 2 }", 1),
-        ("let w = new W<W<u64>> { v: new W<u64> { v: a } }; if w.v.v < (b >> 1) { b >> 2 } else { 9 }", 2),
-        ("let w = new W<Vec<u64>> { v: [a, b] }; if w.v.len() < (b >> 1) { w.v.get(1) >> 1 } else { 9 }", 4),
-        ("if a < (b >> 1) { let w = new W<Vec<u64>> { v: [a] }; same(w.v.get(0)) } else { 9 }", 3),
+        (
+            "let w = new W<W<u64>> { v: new W<u64> { v: a } }; if w.v.v < (b >> 1) { b >> 2 } else { 9 }",
+            2,
+        ),
+        (
+            "let w = new W<Vec<u64>> { v: [a, b] }; if w.v.len() < (b >> 1) { w.v.get(1) >> 1 } else { 9 }",
+            4,
+        ),
+        (
+            "if a < (b >> 1) { let w = new W<Vec<u64>> { v: [a] }; same(w.v.get(0)) } else { 9 }",
+            3,
+        ),
         ("b >> 1 >> 1", 2),
     ];
     let functions: String = (cases.iter().enumerate())

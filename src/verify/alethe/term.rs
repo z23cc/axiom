@@ -4,7 +4,7 @@
 //! There is deliberately no Real sort. Integer tightening and the pinned RARE
 //! rules are unsound over Real, so a Real literal is an error.
 use super::int::Int;
-use super::sexp::{Sexp, MAX_DEPTH};
+use super::sexp::{MAX_DEPTH, Sexp};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

@@ -1,5 +1,5 @@
-mod support;
-use axiom::check::{check_module, CheckResult};
+use crate::support;
+use axiom::check::{CheckResult, check_module};
 use axiom::incremental::IncrementalDb;
 use axiom::mono::specialize_module;
 use axiom::parser::parse_module;

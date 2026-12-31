@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::frontend::fmt::format_expr;
-use crate::opt::contracts::{assert_parts, Refinements};
+use crate::opt::contracts::{Refinements, assert_parts};
 
 /// The name of the value in a condition.
 pub(super) const VALUE: &str = "self";
@@ -228,26 +228,23 @@ impl Desugar<'_> {
                         },
                     ..
                 } = &stmt
+                    && let Some((index, binding)) = empty.remove(receiver)
+                    && method == "push"
+                    && args.len() == 1
                 {
-                    if let Some((index, binding)) = empty.remove(receiver) {
-                        if method == "push" && args.len() == 1 {
-                            // A direct first push can defer a generic argument to specialization.
-                            // A later push (including one in a loop) cannot choose the layout.
-                            let inferred = match self.type_of(&args[0].expr, &[]) {
-                                Some(ty) if self.decls.types.is_i64(&ty) => Some("Vec<i64>"),
-                                Some(TypeExpr::Named(n)) if self.type_params.contains(&n) => {
-                                    Some("Vec")
-                                }
-                                _ => None,
-                            };
-                            if let Some(name) = inferred {
-                                let ty = TypeExpr::Named(name.into());
-                                if let Stmt::Let { ty: declared, .. } = &mut stmts[index] {
-                                    *declared = Some(ty.clone());
-                                }
-                                self.env[binding].1 = Some(ty);
-                            }
+                    // A direct first push can defer a generic argument to specialization.
+                    // A later push (including one in a loop) cannot choose the layout.
+                    let inferred = match self.type_of(&args[0].expr, &[]) {
+                        Some(ty) if self.decls.types.is_i64(&ty) => Some("Vec<i64>"),
+                        Some(TypeExpr::Named(n)) if self.type_params.contains(&n) => Some("Vec"),
+                        _ => None,
+                    };
+                    if let Some(name) = inferred {
+                        let ty = TypeExpr::Named(name.into());
+                        if let Stmt::Let { ty: declared, .. } = &mut stmts[index] {
+                            *declared = Some(ty.clone());
                         }
+                        self.env[binding].1 = Some(ty);
                     }
                 }
                 if !empty.is_empty() {

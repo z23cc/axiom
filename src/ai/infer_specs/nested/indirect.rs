@@ -41,11 +41,15 @@ pub(in super::super) fn infer(
     {
         return None;
     }
-    let [Stmt::Let {
-        name: j,
-        value: Expr::Var(start, _),
-        ..
-    }, scan, step] = row.stmts.as_slice()
+    let [
+        Stmt::Let {
+            name: j,
+            value: Expr::Var(start, _),
+            ..
+        },
+        scan,
+        step,
+    ] = row.stmts.as_slice()
     else {
         return None;
     };

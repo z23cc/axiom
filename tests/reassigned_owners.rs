@@ -1,8 +1,6 @@
 //! Each variable with a container has a share of its own, and an assignment ends the old share.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{agree, refused, runs, ALL};
+use crate::engines;
+use engines::{ALL, agree, refused, runs};
 
 const FNS: &str = "module m
 struct P { v: Vec<u64>, n: u64 }

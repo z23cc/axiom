@@ -192,16 +192,16 @@ pub(super) fn collect_fn_sigs(m: &Module) -> BTreeMap<String, FnSigInfo> {
     let pure_fns = compute_pure_fns(m);
     let mut map = BTreeMap::new();
     for item in &m.items {
-        if let Item::Fn(f) = item {
-            if f.type_params.is_empty() {
-                map.insert(
-                    f.name.clone(),
-                    FnSigInfo {
-                        ret_ty: SsaType::from_type_expr(&f.ret_ty),
-                        is_pure: pure_fns.contains(f.name.as_str()),
-                    },
-                );
-            }
+        if let Item::Fn(f) = item
+            && f.type_params.is_empty()
+        {
+            map.insert(
+                f.name.clone(),
+                FnSigInfo {
+                    ret_ty: SsaType::from_type_expr(&f.ret_ty),
+                    is_pure: pure_fns.contains(f.name.as_str()),
+                },
+            );
         }
     }
     map
@@ -239,10 +239,10 @@ fn block_is_ssa_eligible(b: &Block) -> bool {
     for s in &b.stmts {
         match s {
             Stmt::Let { ty, value, .. } => {
-                if let Some(t) = ty {
-                    if !is_scalar_or_vec_ty(t) {
-                        return false;
-                    }
+                if let Some(t) = ty
+                    && !is_scalar_or_vec_ty(t)
+                {
+                    return false;
                 }
                 if !expr_is_ssa_eligible(value) {
                     return false;
@@ -265,10 +265,10 @@ fn block_is_ssa_eligible(b: &Block) -> bool {
                 if !expr_is_ssa_eligible(cond) || !block_is_ssa_eligible(then_blk) {
                     return false;
                 }
-                if let Some(eb) = else_blk {
-                    if !block_is_ssa_eligible(eb) {
-                        return false;
-                    }
+                if let Some(eb) = else_blk
+                    && !block_is_ssa_eligible(eb)
+                {
+                    return false;
                 }
             }
             Stmt::While {
@@ -296,10 +296,10 @@ fn block_is_ssa_eligible(b: &Block) -> bool {
                 }
             }
             Stmt::Return { value, .. } => {
-                if let Some(v) = value {
-                    if !expr_is_ssa_eligible(v) {
-                        return false;
-                    }
+                if let Some(v) = value
+                    && !expr_is_ssa_eligible(v)
+                {
+                    return false;
                 }
             }
             Stmt::ExprStmt { expr, .. } => {
@@ -769,11 +769,10 @@ impl<'a> CfgBuilder<'a> {
                 } else if rty == SsaType::I64
                     && matches!(lhs.as_ref(), Expr::IntLit(..))
                     && lty == SsaType::U64
+                    && let Expr::IntLit(n, ispan) = lhs.as_ref()
                 {
-                    if let Expr::IntLit(n, ispan) = lhs.as_ref() {
-                        l = self.emit(SsaType::I64, SsaOp::ConstInt(*n), *ispan);
-                        lty = SsaType::I64;
-                    }
+                    l = self.emit(SsaType::I64, SsaOp::ConstInt(*n), *ispan);
+                    lty = SsaType::I64;
                 }
                 // Bail out on mixed integer/float or mixed signed/unsigned variable operations
                 // so Full-SSA emits exact coercions and signed comparisons.

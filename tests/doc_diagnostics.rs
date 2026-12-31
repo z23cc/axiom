@@ -1,8 +1,5 @@
-#[path = "support/process.rs"]
-mod process;
-#[allow(dead_code)]
-#[path = "support/temp.rs"]
-mod temp;
+use crate::support::process;
+use crate::temp;
 
 use axiom::{check::check_module, parser::parse_module};
 use serde_json::Value;

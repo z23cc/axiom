@@ -7,9 +7,9 @@ use super::*;
 use crate::opt::concurrent::collect_free_vars_expr;
 use crate::opt::drop_pass::rename_free;
 use crate::opt::egraph::{
-    collect_expr_mutated_vars, collect_loop_mutated_vars, collect_stmt_mutated_vars, MutatedVars,
+    MutatedVars, collect_expr_mutated_vars, collect_loop_mutated_vars, collect_stmt_mutated_vars,
 };
-use crate::opt::walk::{each_expr, expr_parts, Part};
+use crate::opt::walk::{Part, each_expr, expr_parts};
 use crate::verify::expr_ty::{DeclaredTypes, VarTy};
 
 /// The parameters and the body of a closure, and where it stands.

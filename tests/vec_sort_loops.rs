@@ -1,10 +1,8 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
 
 use axiom::jit_rt::*;
 use axiom::parser::parse_module;
-use axiom::ssa::{lower_and_optimize_module, SsaFn, SsaOp, Terminator};
+use axiom::ssa::{SsaFn, SsaOp, Terminator, lower_and_optimize_module};
 
 fn check_sort(mut values: Vec<u64>) {
     // SAFETY: the local handle owns exactly the initialized elements read below.

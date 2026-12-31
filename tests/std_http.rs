@@ -1,5 +1,5 @@
 //! The pure caller returns 100 on success or the number of its first failed check.
-mod support;
+use crate::support;
 
 use std::io::Write;
 use std::process::{Command, Stdio};

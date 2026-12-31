@@ -1,7 +1,7 @@
 //! The CLI and MCP use the same input validation and sample ordering.
 use super::*;
-use crate::runtime::interpreter::live::{self, Entry, Sample};
 use crate::runtime::Value;
+use crate::runtime::interpreter::live::{self, Entry, Sample};
 
 const MAX_SAMPLES: usize = 16;
 
@@ -105,7 +105,7 @@ pub(crate) fn samples(
         _ => {
             return Err(
                 "provide both fn and inputs (a JSON array of named argument objects)".into(),
-            )
+            );
         }
     }
     Ok(Some(live::run(m, &check.holes, entries)))

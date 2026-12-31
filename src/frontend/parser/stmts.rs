@@ -184,7 +184,9 @@ impl Parser {
             return Ok(());
         }
         Err(ParseError {
-            message: format!("this could go on with the value of the `{what}` before it, or start a new expression: put the `{what}` in parentheses, or a `;` after it"),
+            message: format!(
+                "this could go on with the value of the `{what}` before it, or start a new expression: put the `{what}` in parentheses, or a `;` after it"
+            ),
             span: next.span,
         })
     }
@@ -211,15 +213,15 @@ impl Parser {
                 mut args,
                 span,
             } if method == "$index" => {
-                if let Expr::FieldAccess { expr, field, .. } = *receiver {
-                    if let Expr::Var(table, _) = *expr {
-                        return Ok(LValue::TableField {
-                            table,
-                            field: format!("$index{field}"),
-                            key: Box::new(args.remove(0).expr),
-                            span,
-                        });
-                    }
+                if let Expr::FieldAccess { expr, field, .. } = *receiver
+                    && let Expr::Var(table, _) = *expr
+                {
+                    return Ok(LValue::TableField {
+                        table,
+                        field: format!("$index{field}"),
+                        key: Box::new(args.remove(0).expr),
+                        span,
+                    });
                 }
                 Err(ParseError {
                     message: "invalid array assignment target".into(),
@@ -280,48 +282,45 @@ impl Parser {
             // Direct destructuring of a tuple literal without explicit type annotation
             // evaluates elements into temps first so `let (a, b) = (b, a);` and moving
             // owned containers (`Vec`/`Map`) both work cleanly without DROP_ALIAS.
-            if ty.is_none() {
-                if let Expr::StructLit {
+            if ty.is_none()
+                && let Expr::StructLit {
                     ref name,
                     ref fields,
                     ..
                 } = value
-                {
-                    if name == &format!("Tuple{}", bindings.len())
-                        && fields.len() == bindings.len()
-                        && (0..bindings.len())
-                            .all(|i| fields.iter().any(|(key, _)| tuple_index(key) == Some(i)))
-                    {
-                        let mut out = Vec::with_capacity(bindings.len() * 2);
-                        // Evaluate in source order, then move each temporary by field index.
-                        let mut tmps = vec![String::new(); bindings.len()];
-                        let id = self.made_up();
-                        for (key, fexpr) in fields {
-                            let idx = tuple_index(key).expect("complete tuple fields");
-                            let tname = format!("__tup_{id}_{idx}");
-                            out.push(Stmt::Let {
-                                mutable: false,
-                                name: tname.clone(),
-                                ty: None,
-                                value: fexpr.clone(),
-                                span,
-                            });
-                            tmps[idx] = tname;
-                        }
-                        for (idx, (is_mut, bname, bspan)) in bindings.into_iter().enumerate() {
-                            if let Some(var) = bname {
-                                out.push(Stmt::Let {
-                                    mutable: is_mut,
-                                    name: var,
-                                    ty: None,
-                                    value: Expr::Var(tmps[idx].clone(), bspan),
-                                    span: bspan,
-                                });
-                            }
-                        }
-                        return Ok(out);
+                && name == &format!("Tuple{}", bindings.len())
+                && fields.len() == bindings.len()
+                && (0..bindings.len())
+                    .all(|i| fields.iter().any(|(key, _)| tuple_index(key) == Some(i)))
+            {
+                let mut out = Vec::with_capacity(bindings.len() * 2);
+                // Evaluate in source order, then move each temporary by field index.
+                let mut tmps = vec![String::new(); bindings.len()];
+                let id = self.made_up();
+                for (key, fexpr) in fields {
+                    let idx = tuple_index(key).expect("complete tuple fields");
+                    let tname = format!("__tup_{id}_{idx}");
+                    out.push(Stmt::Let {
+                        mutable: false,
+                        name: tname.clone(),
+                        ty: None,
+                        value: fexpr.clone(),
+                        span,
+                    });
+                    tmps[idx] = tname;
+                }
+                for (idx, (is_mut, bname, bspan)) in bindings.into_iter().enumerate() {
+                    if let Some(var) = bname {
+                        out.push(Stmt::Let {
+                            mutable: is_mut,
+                            name: var,
+                            ty: None,
+                            value: Expr::Var(tmps[idx].clone(), bspan),
+                            span: bspan,
+                        });
                     }
                 }
+                return Ok(out);
             }
 
             // Each named projection is a declared binding when the pattern is typed.

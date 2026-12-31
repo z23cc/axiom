@@ -5,10 +5,10 @@ use crate::ast::*;
 use crate::check::{Diagnostic, TypedHoleInfo};
 use crate::fmt;
 use crate::json;
-use crate::lexer::{tokenize, TokenKind};
+use crate::lexer::{TokenKind, tokenize};
 use crate::parser::{parse_expr_str, parse_module};
-use crate::patch::{apply_patch, PatchOp, PatchOutcome};
-use crate::rewrite::{rewrite, Edits};
+use crate::patch::{PatchOp, PatchOutcome, apply_patch};
+use crate::rewrite::{Edits, rewrite};
 use crate::runtime::{Interpreter, Value};
 use crate::smt::VerifyStatus;
 use std::collections::BTreeSet;
@@ -761,10 +761,10 @@ fn eval_candidate_on_points(
     for item in &m.items {
         if let Item::Test(t) = item {
             let mut interp = Interpreter::new(&m, 42);
-            if let Err(fault) = interp.run_test(t) {
-                if !fault.display().contains("incomplete typed hole") {
-                    return false;
-                }
+            if let Err(fault) = interp.run_test(t)
+                && !fault.display().contains("incomplete typed hole")
+            {
+                return false;
             }
         }
     }
@@ -994,14 +994,12 @@ fn synthesize_cegis_branched_hole(
                         return Some((outcome.patched_source, cand, cegis_rounds));
                     }
                     // Extract fresh Z3 counterexample to prune future candidates!
-                    if let Some(fv) = &outcome.verification {
-                        if let Some(ref ce) = fv.counterexample {
-                            if let Some(pts) = parse_z3_ce_inputs(f, &ce.values) {
-                                if !ce_points.contains(&pts) {
-                                    ce_points.push(pts);
-                                }
-                            }
-                        }
+                    if let Some(fv) = &outcome.verification
+                        && let Some(ref ce) = fv.counterexample
+                        && let Some(pts) = parse_z3_ce_inputs(f, &ce.values)
+                        && !ce_points.contains(&pts)
+                    {
+                        ce_points.push(pts);
                     }
                 }
             }
@@ -1048,14 +1046,12 @@ fn synthesize_cegis_branched_hole(
                                 if fills_hole(program, &outcome) {
                                     return Some((outcome.patched_source, cand, cegis_rounds));
                                 }
-                                if let Some(fv) = &outcome.verification {
-                                    if let Some(ref ce) = fv.counterexample {
-                                        if let Some(pts) = parse_z3_ce_inputs(f, &ce.values) {
-                                            if !ce_points.contains(&pts) {
-                                                ce_points.push(pts);
-                                            }
-                                        }
-                                    }
+                                if let Some(fv) = &outcome.verification
+                                    && let Some(ref ce) = fv.counterexample
+                                    && let Some(pts) = parse_z3_ce_inputs(f, &ce.values)
+                                    && !ce_points.contains(&pts)
+                                {
+                                    ce_points.push(pts);
                                 }
                             }
                         }
@@ -1099,11 +1095,11 @@ fn fix_unsupported_map_ctor_in_block(blk: &mut Block, ret_ty: &TypeExpr) -> bool
         if let Expr::MethodCall {
             receiver, method, ..
         } = rhs
+            && receiver == "Map"
+            && matches!(method.as_str(), "new" | "with_capacity")
         {
-            if receiver == "Map" && matches!(method.as_str(), "new" | "with_capacity") {
-                *receiver = target.clone();
-                return true;
-            }
+            *receiver = target.clone();
+            return true;
         }
         false
     };
@@ -1139,10 +1135,10 @@ fn fix_unsupported_map_ctor_in_block(blk: &mut Block, ret_ty: &TypeExpr) -> bool
             _ => {}
         }
     }
-    if let Some(t) = blk.tail.as_deref_mut() {
-        if rewrite_rhs(t, Some(ret_ty)) {
-            fixed = true;
-        }
+    if let Some(t) = blk.tail.as_deref_mut()
+        && rewrite_rhs(t, Some(ret_ty))
+    {
+        fixed = true;
     }
     fixed
 }
@@ -1398,12 +1394,10 @@ fn synthesize_loop_invariants(
                 invariants,
                 ..
             } = s
+                && invariants.is_empty()
+                && let (Expr::Var(c, _), Expr::Var(b, _)) = (lhs.as_ref(), rhs.as_ref())
             {
-                if invariants.is_empty() {
-                    if let (Expr::Var(c, _), Expr::Var(b, _)) = (lhs.as_ref(), rhs.as_ref()) {
-                        return Some((idx, c.clone(), b.clone()));
-                    }
-                }
+                return Some((idx, c.clone(), b.clone()));
             }
             None
         })?;
@@ -1430,10 +1424,10 @@ fn synthesize_loop_invariants(
     }
 
     let mut trial_mod = m.clone();
-    if let Some(tf) = find_fn_mut(&mut trial_mod, fn_name) {
-        if let Some(Stmt::While { invariants, .. }) = tf.body.stmts.get_mut(loop_idx) {
-            *invariants = candidate_invs.clone();
-        }
+    if let Some(tf) = find_fn_mut(&mut trial_mod, fn_name)
+        && let Some(Stmt::While { invariants, .. }) = tf.body.stmts.get_mut(loop_idx)
+    {
+        *invariants = candidate_invs.clone();
     }
 
     let trial_src = rewrite(src, &trial_mod).ok()?;
@@ -1495,10 +1489,10 @@ fn subst_var_with_expr(e: &mut Expr, from: &str, replacement: &Expr) {
             }
         }
         Expr::MethodCall { receiver, args, .. } => {
-            if receiver == from {
-                if let Expr::Var(rn, _) = replacement {
-                    *receiver = rn.clone();
-                }
+            if receiver == from
+                && let Expr::Var(rn, _) = replacement
+            {
+                *receiver = rn.clone();
             }
             for a in args {
                 subst_var_with_expr(&mut a.expr, from, replacement);
@@ -1613,12 +1607,11 @@ fn fix_int_lit_to_f64_in_block(blk: &mut Block, ret_ty: &TypeExpr) -> bool {
             _ => {}
         }
     }
-    if *ret_ty == TypeExpr::F64 {
-        if let Some(t) = blk.tail.as_deref_mut() {
-            if promote(t) {
-                fixed = true;
-            }
-        }
+    if *ret_ty == TypeExpr::F64
+        && let Some(t) = blk.tail.as_deref_mut()
+        && promote(t)
+    {
+        fixed = true;
     }
     fixed
 }
@@ -1678,10 +1671,10 @@ fn synthesize_missing_loop_decreases(
             };
             let Some(dec_expr) = cand else { continue };
             let mut trial = m.clone();
-            if let Some(tf) = find_fn_mut(&mut trial, &f.name) {
-                if let Some(Stmt::While { decreases, .. }) = tf.body.stmts.get_mut(idx) {
-                    *decreases = Some(dec_expr.clone());
-                }
+            if let Some(tf) = find_fn_mut(&mut trial, &f.name)
+                && let Some(Stmt::While { decreases, .. }) = tf.body.stmts.get_mut(idx)
+            {
+                *decreases = Some(dec_expr.clone());
             }
             let Ok(trial_src) = rewrite(src, &trial) else {
                 continue;

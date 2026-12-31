@@ -35,6 +35,9 @@ fn interpreter_slices_clamp_bounds_and_copy_into_writable_vectors() {
 
 #[test]
 fn tail_growth_and_slab_fallback_preserve_all_element_widths() {
+    if crate::isolated::in_parent(tail_growth_and_slab_fallback_preserve_all_element_widths) {
+        return;
+    }
     // SAFETY: the handles are unique, local to one arena, and never used
     // after exit. Each get addresses an element pushed earlier.
     unsafe {

@@ -1,8 +1,7 @@
 //! A borrowed element ends when the place it was read from can change, and only then.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{refused, ALL};
+use crate::engines;
+use crate::support;
+use engines::{ALL, refused};
 use support::cli;
 
 const ITEMS: &str = r#"module places

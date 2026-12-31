@@ -1,5 +1,5 @@
 use axiom::ai::semantic::protocol::Sessions;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const BODY: &str = "{ let x = 1; let y = 2; let z = 3; x + y + z }";
 

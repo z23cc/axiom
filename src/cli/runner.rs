@@ -268,7 +268,7 @@ fn run_batch<'a>(
 // Native Console.print writes directly to process stdout, including from called helpers.
 fn prints_to_console(module: &Module) -> bool {
     use crate::ast::{Block, Expr};
-    use crate::smt::index::{walk_block, Node};
+    use crate::smt::index::{Node, walk_block};
     let prints = |block: &Block| {
         let mut found = false;
         walk_block(block, &mut |node| {
@@ -491,7 +491,9 @@ fn junit(
     let module = xml_escape(module);
     let mut out = format!(
         "<testsuite name=\"{module}\" tests=\"{}\" failures=\"{failed}\" errors=\"0\" skipped=\"{skipped}\" time=\"{:.9}\">\n",
-        tests.len(), duration_ms / 1000.0);
+        tests.len(),
+        duration_ms / 1000.0
+    );
     for test in tests {
         writeln!(
             out,
@@ -530,7 +532,7 @@ pub(super) fn sandbox_tests(_: &Path, _: &TestOptions) -> Result<(), String> {
 
 #[cfg(unix)]
 pub(super) fn sandbox_tests(path: &Path, options: &TestOptions) -> Result<(), String> {
-    use crate::backend::worker::{Worker, REQUEST};
+    use crate::backend::worker::{REQUEST, Worker};
     if options.jit || options.incremental || options.jobs != 1 {
         return Err(
             "--sandbox requires the serial interpreter without --jit or --incremental".into(),

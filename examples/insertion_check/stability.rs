@@ -4,7 +4,7 @@ use axiom::{
     parser::parse_module,
     runtime::{Interpreter, Value},
 };
-use serde_json::{json, Value as Json};
+use serde_json::{Value as Json, json};
 
 const TRACK: &str = include_str!("stability.ax");
 
@@ -27,7 +27,9 @@ fn projection(program: &str, op: BinOp) -> Result<(), String> {
         remove(declaration)?;
     }
     for tag in ["p", "q"] {
-        let update = format!("{tag} = if {tag} == j {{ j - 1 }} else {{ if {tag} == j - 1 {{ j }} else {{ {tag} }} }};");
+        let update = format!(
+            "{tag} = if {tag} == j {{ j - 1 }} else {{ if {tag} == j - 1 {{ j }} else {{ {tag} }} }};"
+        );
         remove(&update)?;
     }
     let mut proof = parse_module(&erased).map_err(|e| e.message)?;
@@ -59,11 +61,15 @@ fn projection(program: &str, op: BinOp) -> Result<(), String> {
     };
     invariants.clear();
     *decreases = None;
-    let [_, Stmt::While {
-        invariants,
-        decreases,
-        ..
-    }, _] = body.stmts.as_mut_slice()
+    let [
+        _,
+        Stmt::While {
+            invariants,
+            decreases,
+            ..
+        },
+        _,
+    ] = body.stmts.as_mut_slice()
     else {
         return Err(mismatch.into());
     };

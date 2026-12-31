@@ -2,7 +2,7 @@
 //! Only a complete translation can witness entry satisfiability. When proving
 //! a goal we may weaken the premises, but must prove every part of the goal.
 
-use super::{stmt::split_smt_args, Obligation, Symbols};
+use super::{Obligation, Symbols, stmt::split_smt_args};
 
 // Bound cubic work. Large contexts and long generated expressions go to Z3.
 const MAX_SYMBOLS: usize = 16;
@@ -215,10 +215,10 @@ impl Matrix {
             .map(|i| self.d[i][i ^ 1].map(|c| c.div_euclid(2)))
             .collect();
         for i in (0..n).step_by(2) {
-            if let (Some(a), Some(b)) = (unary[i], unary[i ^ 1]) {
-                if a.checked_add(b)? < 0 {
-                    return Some(false);
-                }
+            if let (Some(a), Some(b)) = (unary[i], unary[i ^ 1])
+                && a.checked_add(b)? < 0
+            {
+                return Some(false);
             }
         }
         for (i, &a) in unary.iter().enumerate() {

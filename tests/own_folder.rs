@@ -4,11 +4,10 @@
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 
-#[path = "support/process.rs"]
-mod process;
+use crate::support::process;
 
 use std::fs::{self, Permissions};
-use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

@@ -1,8 +1,7 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
-use engines::{refused, runs, ENGINES};
+use engines::{ENGINES, refused, runs};
 
 const INTERPRETER: &[&[&str]] = &[&["run"]];
 
@@ -282,11 +281,23 @@ fn callbacks_can_read_captures_and_use_declared_effects() {
         fn inc(x: u64) -> u64 { x + 1 }";
     for (body, value) in [
         ("apply(show)", "5"),
-        ("apply(|x| if true { Console.print(x); x + 1 } else { 0 })", "5"),
+        (
+            "apply(|x| if true { Console.print(x); x + 1 } else { 0 })",
+            "5",
+        ),
         ("let f = |x| show(x); f(2)", "3"),
-        ("let mut v = Vec.new(); let f = |x| v.push(x); f(1); f(2); v.len()", "2"),
-        ("let n = 10; let v = [1, 2, 3]; v.filter(|x| x > 1).map(|x| x + n).fold(0, |a, x| a + x)", "25"),
-        ("let o = new Option<u64>.Some { value: 3 }; o.map(inc).unwrap_or(0)", "4"),
+        (
+            "let mut v = Vec.new(); let f = |x| v.push(x); f(1); f(2); v.len()",
+            "2",
+        ),
+        (
+            "let n = 10; let v = [1, 2, 3]; v.filter(|x| x > 1).map(|x| x + n).fold(0, |a, x| a + x)",
+            "25",
+        ),
+        (
+            "let o = new Option<u64>.Some { value: 3 }; o.map(inc).unwrap_or(0)",
+            "4",
+        ),
     ] {
         let source = format!("{helpers} fn main() -> u64 uses {{ Console }} {{ {body} }}");
         runs(&source, ENGINES, value);
@@ -756,14 +767,22 @@ fn a_branch_selected_closure_can_take_a_number_but_not_a_borrowed_container() {
 fn contracts_check_the_closure_they_actually_call() {
     for (setup, condition) in [
         ("let g = |x| Clock.now_ns() > x;", "g(i)"),
-        ("let g = |x| if true { v.push(x); true } else { false };", "g(i)"),
-        ("", "if true { let keep = |w| if true { let mut rows = Vec<Vec<u64>>.new(); rows.push(w); true } else { false }; keep(v) } else { true }"),
+        (
+            "let g = |x| if true { v.push(x); true } else { false };",
+            "g(i)",
+        ),
+        (
+            "",
+            "if true { let keep = |w| if true { let mut rows = Vec<Vec<u64>>.new(); rows.push(w); true } else { false }; keep(v) } else { true }",
+        ),
     ] {
-        let items = format!("fn g(x: u64) -> bool {{ true }}
+        let items = format!(
+            "fn g(x: u64) -> bool {{ true }}
             fn f() -> u64 {{
                 let mut v = [1, 2]; {setup} let mut i = 0;
                 while i < 2 invariant {{ {condition} }} {{ i += 1; }} i
-            }}");
+            }}"
+        );
         rejects(&items, "CONTRACT_EFFECT", "f");
     }
     // A loop invariant calling a local closure needs simulation.
@@ -952,7 +971,9 @@ fn map_values_copy_plain_elements_but_not_nested_containers() {
         "fn f(m: Map) -> u64 { let mut r = Vec<Vec<u64>>.new(); r.push(m.values()); r.len() }",
         "fn f(m: Map) -> u64 requires { if true { let mut vs = m.values(); vs.sort(); vs.len() > 0 } else { false } } { m.len() }",
     ] {
-        let source = format!("module demo\n{function} fn main() -> u64 {{ let mut m = Map.new(); m.set(1, 7); f(m) }}");
+        let source = format!(
+            "module demo\n{function} fn main() -> u64 {{ let mut m = Map.new(); m.set(1, 7); f(m) }}"
+        );
         runs(&source, INTERPRETER, "1");
     }
 }

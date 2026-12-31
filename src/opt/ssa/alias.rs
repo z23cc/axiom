@@ -17,7 +17,7 @@ pub(super) enum VecUse {
 pub(super) fn vec_use(op: &SsaOp) -> Option<(ValueId, VecUse)> {
     let (vec, method, args) = match op {
         SsaOp::VecGet { vec_val, .. } | SsaOp::VecLen { vec_val, .. } => {
-            return Some((*vec_val, VecUse::Read))
+            return Some((*vec_val, VecUse::Read));
         }
         SsaOp::VecSet { vec_val, val, .. } => return Some((*vec_val, VecUse::Write(*val))),
         SsaOp::MethodCall {

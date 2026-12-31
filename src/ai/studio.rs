@@ -34,7 +34,9 @@ pub fn serve_studio(port: u16) -> Result<(), String> {
         studio.token
     );
     println!("   Open exactly this address. The part after # lets the page run your programs.");
-    println!("   Interactive Z3 Verification, 1-Click Auto-Fix, 5% Audit, Native ARM64/Metal GPU & Wasm Split");
+    println!(
+        "   Interactive Z3 Verification, 1-Click Auto-Fix, 5% Audit, Native ARM64/Metal GPU & Wasm Split"
+    );
     for stream in listener.incoming() {
         let mine = studio.clone();
         let started = stream.and_then(|mut stream| {

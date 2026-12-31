@@ -41,10 +41,10 @@ pub(super) mod unroll;
 
 use enc::*;
 use pipeline::{
-    begin_rounds, emit_affine_reduction, emit_lane_sum, emit_offsets, end_rounds, match_kernel,
-    ColdKernel, Kernel, ReductionRegs, ReductionValues, MIN_ELEMS,
+    ColdKernel, Kernel, MIN_ELEMS, ReductionRegs, ReductionValues, begin_rounds,
+    emit_affine_reduction, emit_lane_sum, emit_offsets, end_rounds, match_kernel,
 };
-use regalloc::{allocate_arm64_regs, Arm64RegAlloc};
+use regalloc::{Arm64RegAlloc, allocate_arm64_regs};
 use unroll::*;
 
 fn is_scalar_ssa_ty(ty: &SsaType) -> bool {
@@ -356,26 +356,25 @@ fn emit_ssa_fn_arm64_inner(
 
     // Copy parameters (Axiom JIT ABI passes u64/i64/bool AND raw f64 bits in X0..X7!)
     for &(_, ref pty, pid) in &ssa.params {
-        if let Some(&loc) = loc_of.get(&pid) {
-            if let Some(SsaInst {
+        if let Some(&loc) = loc_of.get(&pid)
+            && let Some(SsaInst {
                 op: SsaOp::Param(idx, _),
                 ..
             }) = inst_by_id.get(&pid)
-            {
-                let arg_x = *idx as u32;
-                match loc {
-                    PhysLoc::Gpr(rd) => {
-                        if rd != arg_x {
-                            words.push(enc_mov_reg(rd, arg_x));
-                        }
+        {
+            let arg_x = *idx as u32;
+            match loc {
+                PhysLoc::Gpr(rd) => {
+                    if rd != arg_x {
+                        words.push(enc_mov_reg(rd, arg_x));
                     }
-                    PhysLoc::Fpr(dd) => {
-                        words.push(enc_fmov_d_from_x(dd, arg_x));
-                        let _ = pty;
-                    }
-                    PhysLoc::Spill(slot) => {
-                        words.push(enc_str_x_sp(arg_x, slot));
-                    }
+                }
+                PhysLoc::Fpr(dd) => {
+                    words.push(enc_fmov_d_from_x(dd, arg_x));
+                    let _ = pty;
+                }
+                PhysLoc::Spill(slot) => {
+                    words.push(enc_str_x_sp(arg_x, slot));
                 }
             }
         }
@@ -571,43 +570,41 @@ fn emit_ssa_fn_arm64_inner(
             } else {
                 None
             };
-            if let Some(m) = maybe_mask {
-                if fused_cmps.contains(&m) {
-                    if let Some(SsaInst {
-                        op:
-                            SsaOp::BinOp {
-                                op: BinOp::BitAnd,
-                                lhs: ml,
-                                rhs: mr,
-                            },
-                        ..
-                    }) = inst_by_id.get(&m)
-                    {
-                        let x_val = if const_ints.get(mr) == Some(&1) {
-                            Some(*ml)
-                        } else if const_ints.get(ml) == Some(&1) {
-                            Some(*mr)
-                        } else {
-                            None
-                        };
-                        if let Some(xv) = x_val {
-                            let rx = mat_gpr(words, xv, 15)?;
-                            words.push(enc_tst_imm1(rx));
-                            return Some(if *op == BinOp::Eq { COND_EQ } else { COND_NE });
-                        }
-                    }
+            if let Some(m) = maybe_mask
+                && fused_cmps.contains(&m)
+                && let Some(SsaInst {
+                    op:
+                        SsaOp::BinOp {
+                            op: BinOp::BitAnd,
+                            lhs: ml,
+                            rhs: mr,
+                        },
+                    ..
+                }) = inst_by_id.get(&m)
+            {
+                let x_val = if const_ints.get(mr) == Some(&1) {
+                    Some(*ml)
+                } else if const_ints.get(ml) == Some(&1) {
+                    Some(*mr)
+                } else {
+                    None
+                };
+                if let Some(xv) = x_val {
+                    let rx = mat_gpr(words, xv, 15)?;
+                    words.push(enc_tst_imm1(rx));
+                    return Some(if *op == BinOp::Eq { COND_EQ } else { COND_NE });
                 }
             }
         }
         let is_signed =
             val_types.get(lhs) == Some(&SsaType::I64) || val_types.get(rhs) == Some(&SsaType::I64);
         let cc = cond_for_cmp(*op, is_signed)?;
-        if let Some(&c) = const_ints.get(rhs) {
-            if (0..4096).contains(&c) {
-                let rn = mat_gpr(words, *lhs, 15)?;
-                words.push(enc_cmp_imm(rn, c as u32));
-                return Some(cc);
-            }
+        if let Some(&c) = const_ints.get(rhs)
+            && (0..4096).contains(&c)
+        {
+            let rn = mat_gpr(words, *lhs, 15)?;
+            words.push(enc_cmp_imm(rn, c as u32));
+            return Some(cc);
         }
         let rn = mat_gpr(words, *lhs, 15)?;
         let rm = mat_gpr(words, *rhs, 16)?;
@@ -852,13 +849,14 @@ fn emit_ssa_fn_arm64_inner(
                         return Some(());
                     }
                 }
-                if let Some(c) = lc {
-                    if matches!(op, BinOp::Add | BinOp::WrapAdd) && (0..4096).contains(&c) {
-                        let rm = mat_gpr(words, *rhs, 15)?;
-                        words.push(enc_add_imm(rd, rm, c as u32));
-                        store_gpr(words, dst, rd);
-                        return Some(());
-                    }
+                if let Some(c) = lc
+                    && matches!(op, BinOp::Add | BinOp::WrapAdd)
+                    && (0..4096).contains(&c)
+                {
+                    let rm = mat_gpr(words, *rhs, 15)?;
+                    words.push(enc_add_imm(rd, rm, c as u32));
+                    store_gpr(words, dst, rd);
+                    return Some(());
                 }
 
                 let rn = mat_gpr(words, *lhs, 15)?;
@@ -1933,10 +1931,10 @@ fn emit_ssa_fn_arm64_inner(
         if !has_calls && spill_frame == 0 {
             words.push(enc_sub_imm(31, 31, 16));
         }
-        if let Some(rval) = opt_rval {
-            if rval != 2 {
-                words.push(enc_mov_reg(2, rval));
-            }
+        if let Some(rval) = opt_rval
+            && rval != 2
+        {
+            words.push(enc_mov_reg(2, rval));
         }
         if ri != 1 {
             words.push(enc_mov_reg(1, ri));
@@ -2045,7 +2043,7 @@ pub(super) fn jit_fault_stub(words: &mut Vec<u32>, fault: Fault) {
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn jit_map_get_checks_the_full_key_and_reloads_after_growth() {
-    use crate::codegen_arm64::{jit_run_arm64, JitValue};
+    use crate::codegen_arm64::{JitValue, jit_run_arm64};
 
     // 0 and 3704 share the tag and initial slot for a 16-entry AxMap.
     let module = crate::parser::parse_module(

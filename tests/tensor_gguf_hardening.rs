@@ -3,7 +3,7 @@
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 
-mod support;
+use crate::support;
 
 use std::fs;
 

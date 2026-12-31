@@ -9,11 +9,11 @@ fn declaration<'a>(source: &'a str, name: &str) -> Result<(FnDef, bool, &'a str)
     let (module, ranges) = parse_with_ranges(source).map_err(|e| e.message)?;
     let public = module.public_symbols.contains(name);
     for (item, range) in module.items.into_iter().zip(ranges) {
-        if let Item::Fn(f) = item {
-            if f.name == name {
-                let body = &source[f.body.span.start..range.end];
-                return Ok((f, public, body));
-            }
+        if let Item::Fn(f) = item
+            && f.name == name
+        {
+            let body = &source[f.body.span.start..range.end];
+            return Ok((f, public, body));
         }
     }
     Err(format!("unknown function '{name}'"))

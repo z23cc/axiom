@@ -84,10 +84,12 @@ fn record_offsets_need_the_counter_and_the_position_together() {
         let result = infer_specs_source(source).unwrap();
         assert_eq!((result.proven_before, result.proven_after), (0, 1));
         assert_eq!(result.inferred.len(), 2, "{result:?}");
-        assert!(result
-            .inferred
-            .iter()
-            .all(|c| c.kind == "invariant" && c.z3_proven));
+        assert!(
+            result
+                .inferred
+                .iter()
+                .all(|c| c.kind == "invariant" && c.z3_proven)
+        );
         assert_eq!(result.inferred[0].clause, bound);
         assert!(result.inferred[1].clause.starts_with("pos == "));
         let annotated = &result.annotated_source;

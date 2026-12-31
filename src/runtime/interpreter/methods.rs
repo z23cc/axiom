@@ -48,7 +48,7 @@ impl<'a> Interpreter<'a> {
                 _ => {
                     return Err(RuntimeFault::RuntimeError(format!(
                         "{receiver}.from_bits requires an integer"
-                    )))
+                    )));
                 }
             };
             return Ok(if receiver == "U64" {
@@ -151,15 +151,15 @@ impl<'a> Interpreter<'a> {
         if place.as_ref().is_some_and(|v| self.is_place(v, method)) {
             place = env.get(receiver).cloned();
         }
-        if receiver == "Str" {
-            if let Some(value) = self.world.call_str(method, &eval_args)? {
-                return Ok(value);
-            }
+        if receiver == "Str"
+            && let Some(value) = self.world.call_str(method, &eval_args)?
+        {
+            return Ok(value);
         }
-        if receiver == "Tensor" {
-            if let Some(value) = self.make_tensor(method, &eval_args)? {
-                return Ok(value);
-            }
+        if receiver == "Tensor"
+            && let Some(value) = self.make_tensor(method, &eval_args)?
+        {
+            return Ok(value);
         }
         if receiver == "Gpu" {
             let n = arg_u64(&eval_args, 0) as usize;
@@ -726,28 +726,28 @@ impl<'a> Interpreter<'a> {
                 if let Some(Value::TensorPtr(tp)) = place {
                     return self.call_tensor(tp as *mut c_void, method, &eval_args);
                 }
-                if let Some(recv_val) = place {
-                    if let Some((fn_key, mode)) = self.method_of(&recv_val, method) {
-                        let mut cargs = Vec::with_capacity(1 + eval_args.len());
-                        cargs.push(recv_val);
-                        cargs.extend(eval_args);
-                        let mut mut_targets: Vec<(usize, String, Vec<String>)> = Vec::new();
-                        for (idx, a) in args.iter().enumerate() {
-                            if a.mode == ParamMode::Mut {
-                                if let Some((root, fields)) = extract_mut_target(&a.expr) {
-                                    mut_targets.push((idx + 1, root, fields));
-                                }
-                            }
+                if let Some(recv_val) = place
+                    && let Some((fn_key, mode)) = self.method_of(&recv_val, method)
+                {
+                    let mut cargs = Vec::with_capacity(1 + eval_args.len());
+                    cargs.push(recv_val);
+                    cargs.extend(eval_args);
+                    let mut mut_targets: Vec<(usize, String, Vec<String>)> = Vec::new();
+                    for (idx, a) in args.iter().enumerate() {
+                        if a.mode == ParamMode::Mut
+                            && let Some((root, fields)) = extract_mut_target(&a.expr)
+                        {
+                            mut_targets.push((idx + 1, root, fields));
                         }
-                        let res = self.call_fn(&fn_key, &mut cargs)?;
-                        if mode == ParamMode::Mut {
-                            env.insert(receiver.to_string(), cargs[0].clone());
-                        }
-                        for (idx, root, fields) in mut_targets {
-                            write_back_mut_target(env, &root, &fields, cargs[idx].clone());
-                        }
-                        return Ok(res);
                     }
+                    let res = self.call_fn(&fn_key, &mut cargs)?;
+                    if mode == ParamMode::Mut {
+                        env.insert(receiver.to_string(), cargs[0].clone());
+                    }
+                    for (idx, root, fields) in mut_targets {
+                        write_back_mut_target(env, &root, &fields, cargs[idx].clone());
+                    }
+                    return Ok(res);
                 }
                 let static_key = format!("{}__{}", receiver, method);
                 if self
@@ -757,10 +757,10 @@ impl<'a> Interpreter<'a> {
                 {
                     let mut mut_targets: Vec<(usize, String, Vec<String>)> = Vec::new();
                     for (idx, a) in args.iter().enumerate() {
-                        if a.mode == ParamMode::Mut {
-                            if let Some((root, fields)) = extract_mut_target(&a.expr) {
-                                mut_targets.push((idx, root, fields));
-                            }
+                        if a.mode == ParamMode::Mut
+                            && let Some((root, fields)) = extract_mut_target(&a.expr)
+                        {
+                            mut_targets.push((idx, root, fields));
                         }
                     }
                     let res = self.call_fn(&static_key, &mut eval_args)?;

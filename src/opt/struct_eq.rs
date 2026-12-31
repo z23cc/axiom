@@ -6,8 +6,8 @@
 //! by identity.
 
 use crate::ast::*;
-use crate::opt::generic_fns::{lookup, Env};
-use crate::opt::generic_types::{map_module_types, Rewrite};
+use crate::opt::generic_fns::{Env, lookup};
+use crate::opt::generic_types::{Rewrite, map_module_types};
 use crate::opt::scoped::ScopedWalk;
 use crate::verify::expr_ty::DeclaredTypes;
 use std::collections::{BTreeMap, BTreeSet};

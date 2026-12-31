@@ -1,10 +1,9 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
-use axiom::check::{check_module, CheckResult};
+use axiom::check::{CheckResult, check_module};
 use axiom::parser::parse_module;
-use engines::{no_check, runs, ALL};
+use engines::{ALL, no_check, runs};
 use std::{fs, process::Command};
 
 const PRELUDE: &str = r#"module demo
@@ -228,8 +227,9 @@ fn an_invariant_holds_or_does_not() {
         ("str", "\"a\""),
         ("Option", "i < 9, Option<u64>.None"),
     ] {
-        let item =
-            format!("fn f() -> u64 {{ let mut i = 0; while i < 3 invariant {{ {clause} }} {{ i += 1; }} i }}");
+        let item = format!(
+            "fn f() -> u64 {{ let mut i = 0; while i < 3 invariant {{ {clause} }} {{ i += 1; }} i }}"
+        );
         let words = format!("invariant clause must evaluate to bool, found {ty}");
         no_check(&with_item(&item), "CONTRACT_NOT_BOOL", &words);
     }
@@ -238,34 +238,80 @@ fn an_invariant_holds_or_does_not() {
 #[test]
 fn old_asks_only_for_what_was_there_at_the_start() {
     for (name, body) in [
-        ("n", "let mut n = 5; let mut i = 0; while i < 3 invariant { old(n) == 5 } { i += 1; n = 6; } i"),
-        ("n", "let n = 5; let mut i = 0; while i < 3 decreases { old(n) - i } { i += 1; } i"),
-        ("i", "let mut i = 0; while i < 3 invariant { old(i) <= i } { i += 1; } i"),
-        ("x", "let x = \"abc\"; let mut i = 0; while i < 3 invariant { Str.len(old(x)) == 3 } { i += 1; } i"),
-        ("k", "let k = x + 1; let mut i = 0; while i < 3 invariant { old(x + k) > 0 } { i += 1; } i"),
-        ("k", "let mut t = 0; for k in 0..2 { let mut i = 0; while i < 3 invariant { old(k) < 2 } { i += 1; } t += i; } t"),
+        (
+            "n",
+            "let mut n = 5; let mut i = 0; while i < 3 invariant { old(n) == 5 } { i += 1; n = 6; } i",
+        ),
+        (
+            "n",
+            "let n = 5; let mut i = 0; while i < 3 decreases { old(n) - i } { i += 1; } i",
+        ),
+        (
+            "i",
+            "let mut i = 0; while i < 3 invariant { old(i) <= i } { i += 1; } i",
+        ),
+        (
+            "x",
+            "let x = \"abc\"; let mut i = 0; while i < 3 invariant { Str.len(old(x)) == 3 } { i += 1; } i",
+        ),
+        (
+            "k",
+            "let k = x + 1; let mut i = 0; while i < 3 invariant { old(x + k) > 0 } { i += 1; } i",
+        ),
+        (
+            "k",
+            "let mut t = 0; for k in 0..2 { let mut i = 0; while i < 3 invariant { old(k) < 2 } { i += 1; } t += i; } t",
+        ),
     ] {
         let source = with_item(&format!("fn f(x: u64) -> u64 {{ {body} }}"));
-        no_check(&source, "OLD_OF_LOCAL", &format!("'{name}' did not exist then"));
+        no_check(
+            &source,
+            "OLD_OF_LOCAL",
+            &format!("'{name}' did not exist then"),
+        );
     }
 }
 
 #[test]
 fn a_contract_that_only_observes_is_accepted() {
     for (item, value) in [
-        ("fn f(x: u64) -> u64 requires { half(x) > 1 } ensures |r| { r == half(x) } { x / 2 } fn main() -> u64 { f(8) }", "4"),
-        ("fn f(x: u64) -> u64 requires { ok(x) } { x } fn main() -> u64 { f(3) }", "3"),
-        ("fn f(mut x: u64) -> u64 requires { x < 100 } ensures |r| { r == old(x) + 1 } { x += 1; x } fn main() -> u64 { let mut v = 1; f(mut v) * 10 + v }", "22"),
-        ("fn main() -> u64 { let mut i = 0; while i < 3 invariant { i <= 3 } { i += 1; } i }", "3"),
-        ("fn main() -> u64 fails { Zero } { div(10, 5) + ap(div) }", "5"),
+        (
+            "fn f(x: u64) -> u64 requires { half(x) > 1 } ensures |r| { r == half(x) } { x / 2 } fn main() -> u64 { f(8) }",
+            "4",
+        ),
+        (
+            "fn f(x: u64) -> u64 requires { ok(x) } { x } fn main() -> u64 { f(3) }",
+            "3",
+        ),
+        (
+            "fn f(mut x: u64) -> u64 requires { x < 100 } ensures |r| { r == old(x) + 1 } { x += 1; x } fn main() -> u64 { let mut v = 1; f(mut v) * 10 + v }",
+            "22",
+        ),
+        (
+            "fn main() -> u64 { let mut i = 0; while i < 3 invariant { i <= 3 } { i += 1; } i }",
+            "3",
+        ),
+        (
+            "fn main() -> u64 fails { Zero } { div(10, 5) + ap(div) }",
+            "5",
+        ),
     ] {
         runs(&format!("module m\n{FAILS}\n{item}"), ALL, value);
     }
     // The proof of these is left to a run, which only the interpreter does.
     for (item, value) in [
-        ("fn f(mut v: Vec<u64>) ensures { Range.new(0, v.len()).all(|i| v[i] == old(v[i])) } { } fn main() -> u64 { let mut v = [1]; f(mut v); 1 }", "1"),
-        ("fn f() uses { T } ensures { T.len() == old(T.len()) + 1 } { let k = T.insert(1); } fn main() -> u64 uses { T } { f(); T.len() }", "1"),
-        ("fn f(x: u64) -> u64 { let mut i = 0; while i < 3 invariant { i <= 3, old(x) == x } { i += 1; } i } fn main() -> u64 { f(4) }", "3"),
+        (
+            "fn f(mut v: Vec<u64>) ensures { Range.new(0, v.len()).all(|i| v[i] == old(v[i])) } { } fn main() -> u64 { let mut v = [1]; f(mut v); 1 }",
+            "1",
+        ),
+        (
+            "fn f() uses { T } ensures { T.len() == old(T.len()) + 1 } { let k = T.insert(1); } fn main() -> u64 uses { T } { f(); T.len() }",
+            "1",
+        ),
+        (
+            "fn f(x: u64) -> u64 { let mut i = 0; while i < 3 invariant { i <= 3, old(x) == x } { i += 1; } i } fn main() -> u64 { f(4) }",
+            "3",
+        ),
     ] {
         runs(&format!("module m\n{FAILS}\n{item}"), &[&["run"]], value);
     }

@@ -186,10 +186,10 @@ fn merge(base: &str, head: &str, draft: &str) -> Option<String> {
         }
         for i in 0..2 {
             changed[i] |= writes[i];
-            if let Some(name) = &old.name {
-                if writes[i] || depends[i] {
-                    affected[i].insert(name.clone());
-                }
+            if let Some(name) = &old.name
+                && (writes[i] || depends[i])
+            {
+                affected[i].insert(name.clone());
             }
         }
         out.push_str(old.prefix);
@@ -345,10 +345,10 @@ pub(super) fn explain(
             return (format!("updated function {key} at {slot}"), slot);
         }
     }
-    if let Some((path, _)) = current.other_writes().get(key) {
-        if key.starts_with("type:") {
-            return super::append::describe(base.files(), current.files(), draft, path, local);
-        }
+    if let Some((path, _)) = current.other_writes().get(key)
+        && key.starts_with("type:")
+    {
+        return super::append::describe(base.files(), current.files(), draft, path, local);
     }
     let names = current
         .changes_since(base.revision())

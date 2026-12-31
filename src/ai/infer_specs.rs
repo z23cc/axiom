@@ -29,8 +29,8 @@ use crate::check::check_module;
 use crate::fmt::{self, same_meaning};
 use crate::json;
 use crate::parser::parse_expr_str;
-use crate::rewrite::{is_inside, rewrite, write_sources, SourceChange};
-use crate::smt::{verify_module, verify_single_fn, with_concrete_types, VerifyStatus};
+use crate::rewrite::{SourceChange, is_inside, rewrite, write_sources};
+use crate::smt::{VerifyStatus, verify_module, verify_single_fn, with_concrete_types};
 use crate::synth::strength;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -290,10 +290,10 @@ fn topo_sort_fn_indices(m: &Module) -> Vec<usize> {
             collect_direct_callees_block(&f.body, &mut callees);
             let mut edges = Vec::new();
             for c in callees {
-                if let Some(&cidx) = name_to_idx.get(&c) {
-                    if cidx != idx {
-                        edges.push(cidx);
-                    }
+                if let Some(&cidx) = name_to_idx.get(&c)
+                    && cidx != idx
+                {
+                    edges.push(cidx);
                 }
             }
             edges.sort_unstable();
@@ -378,10 +378,10 @@ fn collect_safety_requires_in_expr(
         Expr::Binary { op, lhs, rhs, .. } => {
             match op {
                 BinOp::Div | BinOp::Mod => {
-                    if let Expr::Var(rn, _) = rhs.as_ref() {
-                        if is_int(rn) {
-                            out.push(format!("{rn} != 0"));
-                        }
+                    if let Expr::Var(rn, _) = rhs.as_ref()
+                        && is_int(rn)
+                    {
+                        out.push(format!("{rn} != 0"));
                     }
                 }
                 BinOp::Sub => match (lhs.as_ref(), rhs.as_ref()) {
@@ -428,24 +428,21 @@ fn collect_safety_requires_in_expr(
             if is_vec(receiver)
                 && matches!(method.as_str(), "get" | "get_unchecked")
                 && args.len() == 1
+                && let Expr::Var(idx, _) = &args[0].expr
+                && is_u64(idx)
             {
-                if let Expr::Var(idx, _) = &args[0].expr {
-                    if is_u64(idx) {
-                        out.push(format!("{idx} < {receiver}.len()"));
-                    }
-                }
+                out.push(format!("{idx} < {receiver}.len()"));
             }
             for a in args {
                 collect_safety_requires_in_expr(&a.expr, param_tys, fn_contracts, out);
             }
         }
         Expr::TableIndex { table, key, .. } => {
-            if is_vec(table) {
-                if let Expr::Var(idx, _) = key.as_ref() {
-                    if is_u64(idx) {
-                        out.push(format!("{idx} < {table}.len()"));
-                    }
-                }
+            if is_vec(table)
+                && let Expr::Var(idx, _) = key.as_ref()
+                && is_u64(idx)
+            {
+                out.push(format!("{idx} < {table}.len()"));
             }
             collect_safety_requires_in_expr(key, param_tys, fn_contracts, out);
         }
@@ -461,27 +458,27 @@ fn collect_safety_requires_in_expr(
         }
         Expr::Call { callee, args, .. } => {
             // Propagate callee's already-proven preconditions by instantiating formal -> actual!
-            if let Some((cparams, creqs)) = fn_contracts.get(callee) {
-                if cparams.len() == args.len() {
-                    let caller_params: BTreeSet<String> =
-                        param_tys.iter().map(|(n, _)| n.clone()).collect();
-                    let mut subst: BTreeMap<String, Expr> = BTreeMap::new();
-                    let mut ok = true;
-                    for (cp, a) in cparams.iter().zip(args.iter()) {
-                        if expr_uses_only_params_and_pure_ops(&a.expr, &caller_params) {
-                            subst.insert(cp.clone(), a.expr.clone());
-                        } else {
-                            ok = false;
-                            break;
-                        }
+            if let Some((cparams, creqs)) = fn_contracts.get(callee)
+                && cparams.len() == args.len()
+            {
+                let caller_params: BTreeSet<String> =
+                    param_tys.iter().map(|(n, _)| n.clone()).collect();
+                let mut subst: BTreeMap<String, Expr> = BTreeMap::new();
+                let mut ok = true;
+                for (cp, a) in cparams.iter().zip(args.iter()) {
+                    if expr_uses_only_params_and_pure_ops(&a.expr, &caller_params) {
+                        subst.insert(cp.clone(), a.expr.clone());
+                    } else {
+                        ok = false;
+                        break;
                     }
-                    if ok {
-                        for req in creqs {
-                            let inst = subst_expr_vars(req, &subst);
-                            let s = strip_outer_parens(&fmt::format_expr(&inst));
-                            if !s.is_empty() && s.len() <= 100 {
-                                out.push(s);
-                            }
+                }
+                if ok {
+                    for req in creqs {
+                        let inst = subst_expr_vars(req, &subst);
+                        let s = strip_outer_parens(&fmt::format_expr(&inst));
+                        if !s.is_empty() && s.len() <= 100 {
+                            out.push(s);
                         }
                     }
                 }
@@ -554,17 +551,17 @@ fn collect_recursive_decreasing_params(
                     if p.ty != TypeExpr::U64 {
                         continue;
                     }
-                    if let Expr::Binary { op, lhs, rhs, .. } = &a.expr {
-                        if matches!(lhs.as_ref(), Expr::Var(v, _) if v == &p.name) {
-                            match (op, rhs.as_ref()) {
-                                (BinOp::Sub, Expr::IntLit(k, _)) if *k >= 1 => {
-                                    out.push(p.name.clone());
-                                }
-                                (BinOp::Div, Expr::IntLit(k, _)) if *k >= 2 => {
-                                    out.push(p.name.clone());
-                                }
-                                _ => {}
+                    if let Expr::Binary { op, lhs, rhs, .. } = &a.expr
+                        && matches!(lhs.as_ref(), Expr::Var(v, _) if v == &p.name)
+                    {
+                        match (op, rhs.as_ref()) {
+                            (BinOp::Sub, Expr::IntLit(k, _)) if *k >= 1 => {
+                                out.push(p.name.clone());
                             }
+                            (BinOp::Div, Expr::IntLit(k, _)) if *k >= 2 => {
+                                out.push(p.name.clone());
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -638,59 +635,57 @@ fn generate_ensures_candidates(f: &FnDef, callee_ensures: &CalleeEnsuresMap) -> 
         .collect();
 
     // 1. Exact functional summary for single-expression pure bodies
-    if f.body.stmts.is_empty() {
-        if let Some(tail) = &f.body.tail {
-            if expr_uses_only_params_and_pure_ops(tail, &param_names) {
-                let s = fmt::format_expr(tail);
-                if !s.is_empty() && s.len() <= 80 {
-                    cands.push(format!("res == {s}"));
+    if f.body.stmts.is_empty()
+        && let Some(tail) = &f.body.tail
+    {
+        if expr_uses_only_params_and_pure_ops(tail, &param_names) {
+            let s = fmt::format_expr(tail);
+            if !s.is_empty() && s.len() <= 80 {
+                cands.push(format!("res == {s}"));
+            }
+        }
+        // Bottom-up callee postcondition propagation: when tail directly returns `callee(args...)`,
+        // instantiate callee's Z3-proven `ensures` clauses at the call site!
+        if let Expr::Call { callee, args, .. } = tail.as_ref()
+            && let Some((cparams, bind_name, cens)) = callee_ensures.get(callee)
+            && cparams.len() == args.len()
+        {
+            let mut subst: BTreeMap<String, Expr> = BTreeMap::new();
+            if let Some(bn) = bind_name {
+                subst.insert(bn.clone(), Expr::Var("res".into(), Span::default()));
+            }
+            let mut ok = true;
+            for (cp, a) in cparams.iter().zip(args.iter()) {
+                if expr_uses_only_params_and_pure_ops(&a.expr, &param_names) {
+                    subst.insert(cp.clone(), a.expr.clone());
+                } else {
+                    ok = false;
+                    break;
                 }
             }
-            // Bottom-up callee postcondition propagation: when tail directly returns `callee(args...)`,
-            // instantiate callee's Z3-proven `ensures` clauses at the call site!
-            if let Expr::Call { callee, args, .. } = tail.as_ref() {
-                if let Some((cparams, bind_name, cens)) = callee_ensures.get(callee) {
-                    if cparams.len() == args.len() {
-                        let mut subst: BTreeMap<String, Expr> = BTreeMap::new();
-                        if let Some(bn) = bind_name {
-                            subst.insert(bn.clone(), Expr::Var("res".into(), Span::default()));
-                        }
-                        let mut ok = true;
-                        for (cp, a) in cparams.iter().zip(args.iter()) {
-                            if expr_uses_only_params_and_pure_ops(&a.expr, &param_names) {
-                                subst.insert(cp.clone(), a.expr.clone());
-                            } else {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if ok {
-                            for ce in cens {
-                                let inst = subst_expr_vars(ce, &subst);
-                                let s = strip_outer_parens(&fmt::format_expr(&inst));
-                                if !s.is_empty() && s.len() <= 100 && s.contains("res") {
-                                    cands.push(s);
-                                }
-                            }
-                        }
+            if ok {
+                for ce in cens {
+                    let inst = subst_expr_vars(ce, &subst);
+                    let s = strip_outer_parens(&fmt::format_expr(&inst));
+                    if !s.is_empty() && s.len() <= 100 && s.contains("res") {
+                        cands.push(s);
                     }
                 }
             }
-            // Modulo / bitmask upper-bound inference
-            if let Expr::Binary { op, rhs, .. } = tail.as_ref() {
-                if *op == BinOp::Mod {
-                    if let Expr::IntLit(k, _) = rhs.as_ref() {
-                        if *k > 0 {
-                            cands.push(format!("res < {k}"));
-                        }
-                    }
-                } else if *op == BinOp::BitAnd {
-                    if let Expr::IntLit(mask, _) = rhs.as_ref() {
-                        if *mask >= 0 {
-                            cands.push(format!("res <= {mask}"));
-                        }
-                    }
+        }
+        // Modulo / bitmask upper-bound inference
+        if let Expr::Binary { op, rhs, .. } = tail.as_ref() {
+            if *op == BinOp::Mod {
+                if let Expr::IntLit(k, _) = rhs.as_ref()
+                    && *k > 0
+                {
+                    cands.push(format!("res < {k}"));
                 }
+            } else if *op == BinOp::BitAnd
+                && let Expr::IntLit(mask, _) = rhs.as_ref()
+                && *mask >= 0
+            {
+                cands.push(format!("res <= {mask}"));
             }
         }
     }
@@ -834,7 +829,7 @@ fn refuted_relation(
     bounds: &[LoopCandidate],
     extra: &[LoopCandidate],
 ) -> Option<usize> {
-    use crate::smt::{invariant_failure, InvariantFailure};
+    use crate::smt::{InvariantFailure, invariant_failure};
     let slot = match invariant_failure(proof)? {
         InvariantFailure::Entry(i) | InvariantFailure::Step(i) => i,
     };
@@ -870,10 +865,10 @@ pub(crate) fn diagnostic_candidates(
 ) -> Vec<(String, String)> {
     let mut result = vec![];
     let mut add = |target: String, text: String, existing: &[Expr]| {
-        if let Some(e) = clause(m, idx, &text) {
-            if !existing.iter().any(|old| same_meaning(old, &e)) {
-                result.push((target, text));
-            }
+        if let Some(e) = clause(m, idx, &text)
+            && !existing.iter().any(|old| same_meaning(old, &e))
+        {
+            result.push((target, text));
         }
     };
     if kind == "requires" {
@@ -951,17 +946,15 @@ fn infer_while_invariants(
         .filter(|s| matches!(s, Stmt::While { .. }))
         .count()
         == 1;
-    if single_loop {
-        if let Some((verified, found)) = nested::infer(m_base, fn_idx, function) {
-            *blk = verified;
-            return found;
-        }
+    if single_loop && let Some((verified, found)) = nested::infer(m_base, fn_idx, function) {
+        *blk = verified;
+        return found;
     }
-    if !single_loop {
-        if let Some((verified, found)) = nested::indirect::infer(m_base, fn_idx, function) {
-            *blk = verified;
-            return found;
-        }
+    if !single_loop
+        && let Some((verified, found)) = nested::indirect::infer(m_base, fn_idx, function)
+    {
+        *blk = verified;
+        return found;
     }
     let mut candidates = Vec::new();
     let mut relations = Vec::new();
@@ -1084,10 +1077,10 @@ fn infer_while_invariants(
             found
         })
     };
-    if !candidates.is_empty() {
-        if let Ok(found) = run(&candidates, &[]) {
-            return found;
-        }
+    if !candidates.is_empty()
+        && let Ok(found) = run(&candidates, &[])
+    {
+        return found;
     }
     while !active.is_empty() {
         match run(&candidates, &active) {
@@ -1116,14 +1109,13 @@ fn infer_while_invariants(
     }
     // Only spend the remaining group budget on a conditional hypothesis
     // after all cheaper affine attempts failed.
-    if let Some(index) = threshold {
-        if let Some(text) = ice::candidate(function, index) {
-            if let Some(expr) = clause(m_base, fn_idx, &text) {
-                let canonical = fmt::clause_source(&expr);
-                if let Ok(found) = run(&candidates, &[(index, expr, canonical)]) {
-                    return found;
-                }
-            }
+    if let Some(index) = threshold
+        && let Some(text) = ice::candidate(function, index)
+        && let Some(expr) = clause(m_base, fn_idx, &text)
+    {
+        let canonical = fmt::clause_source(&expr);
+        if let Ok(found) = run(&candidates, &[(index, expr, canonical)]) {
+            return found;
         }
     }
     vec![]
@@ -1177,13 +1169,13 @@ pub fn infer_workspace_with_strength(
         .collect();
     let mut clause_files: BTreeMap<String, String> = BTreeMap::new();
     for it in &ws.merged.items {
-        if let Item::Fn(f) = it {
-            if let Some(om) = &f.origin_module {
-                if let Some((path, _, _)) = ws.files.get(om) {
-                    clause_files.insert(f.name.clone(), path.display().to_string());
-                } else {
-                    clause_files.insert(f.name.clone(), om.clone());
-                }
+        if let Item::Fn(f) = it
+            && let Some(om) = &f.origin_module
+        {
+            if let Some((path, _, _)) = ws.files.get(om) {
+                clause_files.insert(f.name.clone(), path.display().to_string());
+            } else {
+                clause_files.insert(f.name.clone(), om.clone());
             }
         }
     }
@@ -1705,30 +1697,30 @@ fn infer_clauses(
             }
             _ => false,
         };
-        if has_clamp_params {
-            if let (Ok(r_ex), Ok(e1), Ok(e2)) = (
+        if has_clamp_params
+            && let (Ok(r_ex), Ok(e1), Ok(e2)) = (
                 parse_expr_str("lo <= hi"),
                 parse_expr_str("res >= lo"),
                 parse_expr_str("res <= hi"),
-            ) {
-                let mut probe = m.clone();
-                if let Item::Fn(pf) = &mut probe.items[idx] {
-                    pf.requires.push(r_ex.clone());
-                    pf.ensures_bind = Some("res".into());
-                    pf.ensures.push(e1);
-                    pf.ensures.push(e2);
+            )
+        {
+            let mut probe = m.clone();
+            if let Item::Fn(pf) = &mut probe.items[idx] {
+                pf.requires.push(r_ex.clone());
+                pf.ensures_bind = Some("res".into());
+                pf.ensures.push(e1);
+                pf.ensures.push(e2);
+            }
+            if fn_status(&probe, &fn_name) == VerifyStatus::Proven {
+                if let Item::Fn(f) = &mut m.items[idx] {
+                    f.requires.push(r_ex);
                 }
-                if fn_status(&probe, &fn_name) == VerifyStatus::Proven {
-                    if let Item::Fn(f) = &mut m.items[idx] {
-                        f.requires.push(r_ex);
-                    }
-                    inferred.push(InferredClause {
-                        fn_name: fn_name.clone(),
-                        kind: "requires".into(),
-                        clause: "lo <= hi".into(),
-                        z3_proven: false,
-                    });
-                }
+                inferred.push(InferredClause {
+                    fn_name: fn_name.clone(),
+                    kind: "requires".into(),
+                    clause: "lo <= hi".into(),
+                    z3_proven: false,
+                });
             }
         }
 
@@ -1805,10 +1797,10 @@ fn infer_clauses(
                 pf.ensures.push(e_expr.clone());
             }
             if fn_status(&probe, &fn_name) == VerifyStatus::Proven {
-                if let Item::Fn(pf) = &probe.items[idx] {
-                    if strength::vacuous(pf, std::slice::from_ref(&e_expr)) == Some(true) {
-                        continue;
-                    }
+                if let Item::Fn(pf) = &probe.items[idx]
+                    && strength::vacuous(pf, std::slice::from_ref(&e_expr)) == Some(true)
+                {
+                    continue;
                 }
                 if let Item::Fn(f) = &mut m.items[idx] {
                     if f.ensures_bind.is_none() {

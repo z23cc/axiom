@@ -273,10 +273,10 @@ impl Snapshot {
             let path: Arc<str> = Arc::from(path.as_str());
             let mut names = BTreeSet::new();
             for item in &module.items {
-                if let Some(name) = item_name(item) {
-                    if !names.insert(name) {
-                        return Err(format!("duplicate definition of '{name}'"));
-                    }
+                if let Some(name) = item_name(item)
+                    && !names.insert(name)
+                {
+                    return Err(format!("duplicate definition of '{name}'"));
                 }
                 if let Item::Fn(f) = item {
                     let key = if is_entry {

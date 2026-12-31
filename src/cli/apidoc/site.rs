@@ -1,4 +1,4 @@
-use super::{anchor, escape, links::Links, markdown, relations, search, source, Reference, Symbol};
+use super::{Reference, Symbol, anchor, escape, links::Links, markdown, relations, search, source};
 use crate::cli::devtools;
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
@@ -133,7 +133,10 @@ fn check_destination(out: &Path, reference: &Reference, public_only: bool) -> Re
             .any(|prefix| name.starts_with(prefix))
             && !pages.contains(name.as_ref())
         {
-            return Err(format!("{}: {name} may contain stale private documentation. Use a fresh output directory for public docs.",out.display()));
+            return Err(format!(
+                "{}: {name} may contain stale private documentation. Use a fresh output directory for public docs.",
+                out.display()
+            ));
         }
     }
     Ok(())

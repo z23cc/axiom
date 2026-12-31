@@ -1,6 +1,5 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 fn check_and_run(source: &str) {
     support::cli(source, &["check"], 0);

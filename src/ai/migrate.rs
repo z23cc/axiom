@@ -3,11 +3,11 @@
 mod source;
 
 pub use super::package::{
-    render_pkg_audit_json, verify_package_manifest, PackageAuditReport, PkgViolation,
+    PackageAuditReport, PkgViolation, render_pkg_audit_json, verify_package_manifest,
 };
 use crate::autofix::auto_fix_source;
 use crate::json;
-use crate::oracle::{explain_module_perf, PerfExplainReport};
+use crate::oracle::{PerfExplainReport, explain_module_perf};
 use crate::parser::parse_module;
 use source::Lang;
 
@@ -69,7 +69,7 @@ pub fn migrate_to_axiom(src: &str, from_lang: &str) -> Result<MigrateReport, Str
         other => {
             return Err(format!(
                 "cannot translate `{other}`, only python, go and rust"
-            ))
+            ));
         }
     };
     let translated = source::translate(src, source_lang)?;

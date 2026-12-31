@@ -1,8 +1,8 @@
 use crate::ast::*;
 use crate::frontend::manifest::Manifest;
-use crate::frontend::namespaces::{merge_files, Names};
-use crate::frontend::resolve::{replay, Resolution};
-use crate::lexer::{tokenize, TokenKind};
+use crate::frontend::namespaces::{Names, merge_files};
+use crate::frontend::resolve::{Resolution, replay};
+use crate::lexer::{TokenKind, tokenize};
 use crate::parser::parse_module;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -297,11 +297,11 @@ impl SourceSet<'_> {
             let root = path.parent().unwrap_or(Path::new("."));
             return loader.finish(root, entry);
         }
-        if let Some(manifest) = self.manifest(path)? {
-            if let Some(file) = self.package_entry(path, &manifest)? {
-                let entry = loader.file(&file)?;
-                return loader.finish(path, entry);
-            }
+        if let Some(manifest) = self.manifest(path)?
+            && let Some(file) = self.package_entry(path, &manifest)?
+        {
+            let entry = loader.file(&file)?;
+            return loader.finish(path, entry);
         }
         let mut ax_files: Vec<PathBuf> = fs::read_dir(path)
             .map_err(|e| format!("failed reading dir '{}': {}", path.display(), e))?
@@ -902,10 +902,10 @@ impl LoadedWorkspace {
         for (file, text, m) in others.map(|(_, f)| f).chain(entry) {
             let last = text.lines().count() + 1;
             for (nth, item) in merged.by_ref().take(m.items.len()).enumerate() {
-                if let (Item::Fn(joined), Item::Fn(source)) = (item, &m.items[nth]) {
-                    if joined.name != source.name {
-                        renamed_functions.insert(joined.name.clone(), source.name.clone());
-                    }
+                if let (Item::Fn(joined), Item::Fn(source)) = (item, &m.items[nth])
+                    && joined.name != source.name
+                {
+                    renamed_functions.insert(joined.name.clone(), source.name.clone());
                 }
                 let next = m.items.get(nth + 1);
                 let end = next.map_or(last, |i| item_span(i).line);

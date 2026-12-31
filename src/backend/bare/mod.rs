@@ -29,7 +29,9 @@ pub(crate) fn build(
 
 pub(super) fn stack(name: &str) -> Result<(u32, u32), String> {
     let bad = || {
-        format!("expected bare_stack_COUNT_ALIGN with a positive u64 count and power-of-two alignment 8..4096, got {name}")
+        format!(
+            "expected bare_stack_COUNT_ALIGN with a positive u64 count and power-of-two alignment 8..4096, got {name}"
+        )
     };
     let (count, align) = name
         .strip_prefix("bare_stack_")
@@ -72,10 +74,12 @@ pub(super) fn emit_naked(f: &FnDef, m: &Module, out: &mut String) -> Result<bool
     {
         return Ok(false);
     }
-    let [CallArg {
-        expr: Expr::StrLit(code, _),
-        ..
-    }] = args.as_slice()
+    let [
+        CallArg {
+            expr: Expr::StrLit(code, _),
+            ..
+        },
+    ] = args.as_slice()
     else {
         return Err("bare_naked requires literal assembly".into());
     };
@@ -185,7 +189,9 @@ pub(super) fn prelude(m: &Module, target: &str) -> Result<String, String> {
                                 ret.display()
                             ));
                         }
-                        format!("define {to} @{name}({from} %x) noredzone {{\n  %y = {op} {from} %x to {to}\n  ret {to} %y\n}}\n")
+                        format!(
+                            "define {to} @{name}({from} %x) noredzone {{\n  %y = {op} {from} %x to {to}\n  ret {to} %y\n}}\n"
+                        )
                     }
                     "bare_alloc" | "bare_free" => continue,
                     "bare_irq_save" | "bare_irq_restore" | "bare_halt" | "bare_barrier" => {

@@ -1,15 +1,13 @@
 //! Bind a sessions commit to the exact candidate reviewed by the client.
 #[cfg(unix)]
-#[allow(dead_code)]
-#[path = "support/temp.rs"]
-mod temp;
+use crate::temp;
 
 use axiom::ai::semantic::Workspace;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::Duration;
 

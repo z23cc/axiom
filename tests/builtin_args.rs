@@ -1,8 +1,6 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
 
-use engines::{refused, runs, ENGINES};
+use engines::{ENGINES, refused, runs};
 
 fn rejects(items: &str, code: &str, symbol: &str, message: &str) -> String {
     let source = format!("module demo\n{items}");
@@ -96,12 +94,28 @@ fn builtins_accept_literals_conversions_and_inferred_text() {
         (r#"let s = taint("abc"); sanitize(Str.len(s))"#, "3"),
         (r#"sanitize(Str.len(Str.slice(taint("abcd"), 1, 3)))"#, "2"),
         (r#"let f = |s| Str.len(s); f("ab")"#, "2"),
-        ("let mut v = Vec.with_capacity(2); v.push(4); v.set(0, 5); let w = v.slice(0, 1); v[0] + w.get(0)", "10"),
-        ("let i: i64 = 1; let v = [5, 6]; v[U64.from_bits(i)] + v.get(U64.from_bits(i))", "12"),
-        (r#"let mut m = Map<str, u64>.new(); m.reserve(3); m.set("a", 4); m.get("a")"#, "4"),
-        ("let mut t = Tensor.zeros(1, 1); t.set(0, 0, 5.0); if t.get(0, 0) == 5.0 { 1 } else { 0 }", "1"),
+        (
+            "let mut v = Vec.with_capacity(2); v.push(4); v.set(0, 5); let w = v.slice(0, 1); v[0] + w.get(0)",
+            "10",
+        ),
+        (
+            "let i: i64 = 1; let v = [5, 6]; v[U64.from_bits(i)] + v.get(U64.from_bits(i))",
+            "12",
+        ),
+        (
+            r#"let mut m = Map<str, u64>.new(); m.reserve(3); m.set("a", 4); m.get("a")"#,
+            "4",
+        ),
+        (
+            "let mut t = Tensor.zeros(1, 1); t.set(0, 0, 5.0); if t.get(0, 0) == 5.0 { 1 } else { 0 }",
+            "1",
+        ),
     ] {
-        runs(&format!("module demo\nfn main() -> u64 {{ {body} }}"), ENGINES, value);
+        runs(
+            &format!("module demo\nfn main() -> u64 {{ {body} }}"),
+            ENGINES,
+            value,
+        );
     }
 }
 

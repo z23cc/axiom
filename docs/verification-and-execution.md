@@ -148,7 +148,7 @@ Run `axiom infer-specs offsets.ax --json`. The bound `i <= count` alone leaves
 with the accumulator and counter. Together these facts prove that each addition
 fits and that the final position is correct. The report goes from zero to one
 proven function. Recheck `annotated_source` with `axiom check`, or run
-`cargo test --test inferred_loop_bounds` to reproduce both scan directions,
+`cargo test --test verification -- inferred_loop_bounds::` to reproduce both scan directions,
 incorrect strides, an insufficient overflow guard and repeat inference.
 
 This extra attempt uses scalar equalities mentioning both the result and the
@@ -442,7 +442,7 @@ The totals `invariant_checks`, `unchecked_seeds` and `step_limit_seeds` cover th
 
 `axiom run main.ax --jit --fn other` calls `other()` directly. The default is `main()`. Both `--fn other` and `--fn=other` select a single zero-argument entry. The JIT accepts a single scalar result or `unit` and checks entry preconditions before execution. Missing functions, duplicate selectors and unsupported return types produce errors.
 
-Run `cargo test --test backend_matrix` with Clang and Node.js installed. Each shared case has an expected value and separate tests for the interpreter, native JIT (macOS ARM64 or Linux x86_64), LLVM executable and WebAssembly in V8. For a compiler regression, add the smallest reproducing program and its expected result to [the matrix](../tests/backend_matrix.rs). Use [entry tests](../tests/jit_entry.rs) or [verification tests](../tests/verification_policy.rs) for CLI diagnostics and rejection cases.
+Run `cargo test --test optimization -- backend_matrix::` with Clang and Node.js installed. Each shared case has an expected value and separate tests for the interpreter, native JIT (macOS ARM64 or Linux x86_64), LLVM executable and WebAssembly in V8. For a compiler regression, add the smallest reproducing program and its expected result to [the matrix](../tests/backend_matrix.rs). Use [entry tests](../tests/jit_entry.rs) or [verification tests](../tests/verification_policy.rs) for CLI diagnostics and rejection cases.
 
 `axiom diff-fuzz --seeds 500 --json` generates programs and compares the result of the interpreter, the optimized AST and the host JIT. Both native targets must emit code. `--suite ownership` replaces the default stress families with two others: containers that loops, early exits and channels move, share and iterate, and closures whose captures change later. A failure has the generated `source` and a `replay` command for the same compiler version. The MCP tool `axiom_diff_fuzz` takes the same `suite`.
 

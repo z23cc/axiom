@@ -5,7 +5,7 @@
 //! Edits reuse individual functions by semantic key and relink call sites.
 
 use crate::ast::*;
-use crate::backend::codegen_arm64::{compile_single_fn_arm64_jit, JitValue};
+use crate::backend::codegen_arm64::{JitValue, compile_single_fn_arm64_jit};
 use crate::backend::codegen_x86_64::compile_single_fn_x86_64_jit;
 use crate::backend::jit_rt::JitError;
 use crate::backend::table::codegen_keys;
@@ -403,11 +403,10 @@ impl IncrementalJitEngine {
         // An inline source always runs its `main`, so its image does not name the entry.
         if let (ModuleInput::Inline { source: owner, .. }, Some((previous, image))) =
             (&*input, &self.linked)
+            && previous.ptr_eq(&Arc::downgrade(owner))
         {
-            if previous.ptr_eq(&Arc::downgrade(owner)) {
-                self.cumulative_cache_hits += image.2;
-                return Ok(Some(image.clone()));
-            }
+            self.cumulative_cache_hits += image.2;
+            return Ok(Some(image.clone()));
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let built = self.compile_arm64_entry(input.module()?, entry)?;
@@ -506,7 +505,7 @@ impl IncrementalJitEngine {
     )
 ))]
 mod mapping_tests {
-    use super::{image::Executable, Arc, JitValue, Weak};
+    use super::{Arc, JitValue, Weak, image::Executable};
     use crate::backend::daemon::AxiomDaemonEngine;
     use crate::backend::jit_rt::VirtualHalGuard;
     use crate::parser::parse_module;

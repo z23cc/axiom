@@ -1,12 +1,10 @@
 //! Crash and storage failure behavior of `axiom sessions --state-dir` over stdio.
 #![cfg(unix)]
 
-#[allow(dead_code)]
-#[path = "support/temp.rs"]
-mod temp;
+use crate::temp;
 
 use axiom::ai::semantic::Workspace;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::OwnedFd;

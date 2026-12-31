@@ -315,13 +315,13 @@ impl Arm64Emitter {
         rs: u32,
     ) {
         // Pinned callee-saved values stay exclusively in their dedicated register (zero stack writes!).
-        if word == 0 {
-            if let Some(preg) = self.reg_cache.pin_on_def(vid) {
-                if preg != rs {
-                    self.emit(enc_mov_reg(preg, rs));
-                }
-                return;
+        if word == 0
+            && let Some(preg) = self.reg_cache.pin_on_def(vid)
+        {
+            if preg != rs {
+                self.emit(enc_mov_reg(preg, rs));
             }
+            return;
         }
         if let Some(&base) = layout.val_offs.get(&vid) {
             let neg_off = base - word * 8;

@@ -15,9 +15,9 @@
 mod scratch;
 
 use crate::ast::*;
-use crate::opt::drop_pass::{kind_from_type_name, OwnedKind};
+use crate::opt::drop_pass::{OwnedKind, kind_from_type_name};
 use crate::verify::check::unsafe_arenas;
-use crate::verify::effects::{collect_block_calls, root_var, CallGraph};
+use crate::verify::effects::{CallGraph, collect_block_calls, root_var};
 use crate::verify::expr_ty::DeclaredTypes;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -109,10 +109,10 @@ pub fn promote_non_escaping_arenas(m: &mut Module) -> usize {
     // Only widen the lifetime of an iteration arena after escape verification.
     if promoted > 0 {
         for item in &mut m.items {
-            if let Item::Fn(f) = item {
-                if changed.contains(&f.name) {
-                    process_loops(f, LoopPass::Reuse);
-                }
+            if let Item::Fn(f) = item
+                && changed.contains(&f.name)
+            {
+                process_loops(f, LoopPass::Reuse);
             }
         }
     }
@@ -323,7 +323,7 @@ impl EscapeScan {
 // Arguments are scanned separately. Only a scalar or an existing element can
 // come back without retaining a fresh allocation for each trip through the loop.
 fn in_place(receiver: Option<&str>, method: &str) -> bool {
-    use crate::verify::builtins::{lookup, Op, OPS};
+    use crate::verify::builtins::{OPS, Op, lookup};
     use crate::verify::expr_ty::{owner_method_ty, vec_elem_ty};
     use std::sync::LazyLock;
 
@@ -1106,10 +1106,12 @@ fn remove_loop_arenas(blk: &mut Block, is_unsafe: &impl Fn(Span) -> bool) -> usi
                 removed += remove_loop_arenas(body, is_unsafe);
                 // One in the source has a place of its own.
                 match &mut body.stmts[..] {
-                    [Stmt::Arena {
-                        body: inner,
-                        span: at,
-                    }] if at == span && is_unsafe(*span) => {
+                    [
+                        Stmt::Arena {
+                            body: inner,
+                            span: at,
+                        },
+                    ] if at == span && is_unsafe(*span) => {
                         body.stmts = std::mem::take(&mut inner.stmts);
                         removed += 1;
                     }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::backend::integer::{needs_check, Fault};
+use crate::backend::integer::{Fault, needs_check};
 
 impl LlvmCodegen<'_> {
     pub(super) fn emit_binary_values(

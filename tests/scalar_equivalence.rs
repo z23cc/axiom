@@ -1,7 +1,6 @@
-#[allow(dead_code)]
-mod support;
+use crate::support;
 
-use axiom::synth::{diff_verify_modules, synth_from_spec, DiffStatus, FnDiffResult};
+use axiom::synth::{DiffStatus, FnDiffResult, diff_verify_modules, synth_from_spec};
 
 fn compare(sig: &str, before: &str, after: &str) -> FnDiffResult {
     let source = |body: &str| format!("module m\nfn f{sig} {{ {body} }}");

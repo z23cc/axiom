@@ -1,4 +1,4 @@
-use axiom::lexer::{tokenize, TokenKind};
+use axiom::lexer::{TokenKind, tokenize};
 use axiom::migrate::migrate_to_axiom;
 
 fn overflowing_float() -> String {
@@ -80,9 +80,11 @@ fn migration_does_not_round_untyped_go_operands_before_comparing() {
         "0.1 + 0.2 == 0.3",
     ] {
         let src = format!("func f() bool {{ return {expr} }}");
-        assert!(migrate_to_axiom(&src, "go")
-            .unwrap_err()
-            .contains("constant expression"));
+        assert!(
+            migrate_to_axiom(&src, "go")
+                .unwrap_err()
+                .contains("constant expression")
+        );
     }
     for src in [
         "func f(x float64) bool { return x == 9007199254740993.0 }",

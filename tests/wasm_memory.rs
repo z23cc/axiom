@@ -1,7 +1,6 @@
 //! A Wasm program gives back the memory that it drops, and doing so changes no result.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 use engines::{agree, runs, wasm};
 

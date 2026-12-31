@@ -48,7 +48,7 @@ impl Checker<'_> {
             Pattern::Wildcard => return,
             Pattern::Bind(name) => return self.bind_part(name, ty.clone(), matched, f, span, env),
             Pattern::Tuple(parts) => {
-                return self.check_tuple_pattern(parts, ty, matched, f, span, env)
+                return self.check_tuple_pattern(parts, ty, matched, f, span, env);
             }
             Pattern::Or(alternatives) => {
                 for alternative in alternatives {
@@ -100,12 +100,11 @@ impl Checker<'_> {
             end,
             inclusive,
         } = pattern
+            && (start > end || (start == end && !inclusive))
         {
-            if start > end || (start == end && !inclusive) {
-                let dots = if *inclusive { "..=" } else { ".." };
-                let message = format!("empty range pattern {start}{dots}{end}");
-                self.error("EMPTY_RANGE_PATTERN", &f.name, span, message, vec![]);
-            }
+            let dots = if *inclusive { "..=" } else { ".." };
+            let message = format!("empty range pattern {start}{dots}{end}");
+            self.error("EMPTY_RANGE_PATTERN", &f.name, span, message, vec![]);
         }
     }
 
@@ -193,7 +192,9 @@ impl Checker<'_> {
                         if !guarded || a.path == b.path {
                             continue;
                         }
-                        format!("`{name}` comes from different tuple positions in guarded alternatives of `|`")
+                        format!(
+                            "`{name}` comes from different tuple positions in guarded alternatives of `|`"
+                        )
                     }
                     _ => format!("`{name}` names a value that not every alternative of `|` has"),
                 };
@@ -268,7 +269,7 @@ impl Checker<'_> {
 /// Binding roles are lexical. Check the source before specialization can
 /// discard an unused template or make several copies of the same arm.
 pub(super) fn shadowed_bindings(m: &Module) -> Vec<Diagnostic> {
-    use crate::opt::walk::{expr_parts, stmt_parts, Part};
+    use crate::opt::walk::{Part, expr_parts, stmt_parts};
 
     #[derive(Default)]
     struct Shadows {

@@ -2,7 +2,7 @@
 
 use super::{BoundCConst, BoundCFunction, BoundCStruct};
 use crate::ai::evidence::is_valid_ident;
-use crate::json::{parse_nested, Value};
+use crate::json::{Value, parse_nested};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
@@ -85,17 +85,17 @@ impl Clang {
             let flags = Command::new("pkg-config")
                 .args(["--cflags", package])
                 .output();
-            if let Ok(flags) = flags {
-                if flags.status.success() {
-                    let flags = String::from_utf8_lossy(&flags.stdout).into_owned();
-                    let mut flags = flags.split_whitespace().map(String::from);
-                    // Any other flag can write a file or run a program.
-                    while let Some(flag) = flags.next() {
-                        if ["-I", "-D", "-U"].iter().any(|f| flag.starts_with(f)) {
-                            args.push(flag);
-                        } else if flag == "-isystem" {
-                            args.extend([flag, flags.next().unwrap_or_default()]);
-                        }
+            if let Ok(flags) = flags
+                && flags.status.success()
+            {
+                let flags = String::from_utf8_lossy(&flags.stdout).into_owned();
+                let mut flags = flags.split_whitespace().map(String::from);
+                // Any other flag can write a file or run a program.
+                while let Some(flag) = flags.next() {
+                    if ["-I", "-D", "-U"].iter().any(|f| flag.starts_with(f)) {
+                        args.push(flag);
+                    } else if flag == "-isystem" {
+                        args.extend([flag, flags.next().unwrap_or_default()]);
                     }
                 }
             }
@@ -408,15 +408,15 @@ impl Reader {
         match kind(node) {
             "TypedefDecl" => {
                 let alias = name(node).to_string();
-                if let Some(id) = declared(node, "EnumDecl") {
-                    if !spelled(node).contains('*') {
-                        self.enum_names.insert(alias.clone(), id.into());
-                    }
+                if let Some(id) = declared(node, "EnumDecl")
+                    && !spelled(node).contains('*')
+                {
+                    self.enum_names.insert(alias.clone(), id.into());
                 }
-                if let Some(id) = declared(node, "RecordDecl") {
-                    if !spelled(node).contains('*') {
-                        self.record_names.entry(id.into()).or_insert(alias.clone());
-                    }
+                if let Some(id) = declared(node, "RecordDecl")
+                    && !spelled(node).contains('*')
+                {
+                    self.record_names.entry(id.into()).or_insert(alias.clone());
                 }
                 self.header.typedefs.insert(alias, spelled(node).into());
             }

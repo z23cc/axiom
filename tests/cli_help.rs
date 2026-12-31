@@ -1,8 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[path = "support/process.rs"]
-mod process;
+use crate::support::process;
 
 /// A new folder with a program in `main.ax`.
 fn folder(name: &str) -> PathBuf {

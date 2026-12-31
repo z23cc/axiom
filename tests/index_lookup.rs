@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 use serde_json::Value;
 use support::{cli, workspace};
 
@@ -15,11 +15,13 @@ fn infer(src: &str) -> Value {
 fn prove_both_partitions_and_their_client() {
     let report = infer(SEARCH);
     assert_eq!(report["proven_after"], 3, "{report}");
-    assert!(report["inferred"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|r| r["kind"] == "invariant" && r["z3_proven"] == true));
+    assert!(
+        report["inferred"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["kind"] == "invariant" && r["z3_proven"] == true)
+    );
     let written = report["annotated_source"].as_str().unwrap();
     let again = infer(written);
     assert_eq!(again["inferred_count"], 0);

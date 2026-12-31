@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -39,7 +39,9 @@ fn check(value: &str) {
     let unordered = 2;
     assert_eq!(
         value.trim().parse::<u64>().unwrap().to_le_bytes(),
-        [less, greater, equal, equal, equal, unordered, unordered, unordered]
+        [
+            less, greater, equal, equal, equal, unordered, unordered, unordered
+        ]
     );
 }
 

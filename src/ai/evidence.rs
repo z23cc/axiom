@@ -9,11 +9,11 @@ use crate::check::check_module;
 use crate::fmt;
 use crate::frontend::namespaces::item_name;
 use crate::fuzzer::FuzzReport;
-use crate::lexer::{tokenize, Token, TokenKind};
+use crate::lexer::{Token, TokenKind, tokenize};
 use crate::opt::concurrent::{collect_free_vars_block, collect_free_vars_expr};
 use crate::parser::parse_expr_str;
 use crate::runtime::Interpreter;
-use crate::smt::{verify_single_fn, with_concrete_types, FnVerification, VerifyStatus};
+use crate::smt::{FnVerification, VerifyStatus, verify_single_fn, with_concrete_types};
 use crate::verify::builtins::builtin_effects;
 use crate::verify::effects::{collect_block_calls, collect_expr_calls};
 use std::collections::BTreeSet;
@@ -158,10 +158,12 @@ pub(crate) fn run_tests_in(module: &Module, sandbox: bool) -> TestRun {
 pub(crate) fn check_function(module: &Module, fn_name: &str) -> VerifyStatus {
     let mut probe = module.clone();
     for item in &mut probe.items {
-        if let Item::Fn(f) = item {
-            if f.name == fn_name && f.requires.is_empty() && f.ensures.is_empty() {
-                f.ensures.push(Expr::BoolLit(true, f.span));
-            }
+        if let Item::Fn(f) = item
+            && f.name == fn_name
+            && f.requires.is_empty()
+            && f.ensures.is_empty()
+        {
+            f.ensures.push(Expr::BoolLit(true, f.span));
         }
     }
     verify_single_fn(&with_concrete_types(&probe), fn_name)
@@ -364,7 +366,10 @@ pub(crate) fn functions(items: &[Item]) -> impl Iterator<Item = (bool, &FnDef)> 
 
 /// What a clause runs or uses as a value: the names of functions, and of methods with `true`.
 /// `variables` hide the functions with their names, but not a call of these.
-fn used_by_expr(e: &Expr, variables: &BTreeSet<String>) -> impl Iterator<Item = (bool, String)> {
+fn used_by_expr(
+    e: &Expr,
+    variables: &BTreeSet<String>,
+) -> impl Iterator<Item = (bool, String)> + use<> {
     let mut used = BTreeSet::new();
     collect_expr_calls(e, &mut used);
     collect_free_vars_expr(e, variables, &mut used);
@@ -375,7 +380,7 @@ fn used_by_expr(e: &Expr, variables: &BTreeSet<String>) -> impl Iterator<Item = 
 fn used_by_block(
     body: &Block,
     variables: &BTreeSet<String>,
-) -> impl Iterator<Item = (bool, String)> {
+) -> impl Iterator<Item = (bool, String)> + use<> {
     let mut used = BTreeSet::new();
     collect_block_calls(body, &mut used);
     collect_free_vars_block(body, variables, &mut used);
@@ -504,10 +509,10 @@ pub(crate) fn strengthened(before: &Module, after: &Module) -> BTreeSet<String> 
     let mut old = clauses(before);
     let mut stronger = BTreeSet::new();
     for (name, now) in clauses(after) {
-        if let Some(at) = old.iter().position(|(n, _)| *n == name) {
-            if old.remove(at).1 < now {
-                stronger.insert(name);
-            }
+        if let Some(at) = old.iter().position(|(n, _)| *n == name)
+            && old.remove(at).1 < now
+        {
+            stronger.insert(name);
         }
     }
     stronger

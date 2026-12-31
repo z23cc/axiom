@@ -446,10 +446,10 @@ impl Normalize<'_> {
                 }
                 // A result returned in multiple registers cannot be treated as
                 // a scalar, even if the consuming expression discards it.
-                if let Some(sig) = self.module.sigs.get(callee) {
-                    if matches!(&sig.ret_ty,SsaType::Ptr(n) if n!="Vec" && n!="Vec<f64>") {
-                        return None;
-                    }
+                if let Some(sig) = self.module.sigs.get(callee)
+                    && matches!(&sig.ret_ty,SsaType::Ptr(n) if n!="Vec" && n!="Vec<f64>")
+                {
+                    return None;
                 }
             }
             Expr::MethodCall {
@@ -566,11 +566,12 @@ fn main() -> u64 {
             })
             .unwrap();
         let ssa = build_verified_ssa_fn_for_codegen(lookup, &module).unwrap();
-        assert!(ssa
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .any(|i| matches!(&i.op,SsaOp::RuntimeCall{callee,..} if callee=="axiom_map_set")));
+        assert!(
+            ssa.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| matches!(&i.op,SsaOp::RuntimeCall{callee,..} if callee=="axiom_map_set"))
+        );
         assert!(crate::backend::codegen_ssa_arm64::emit_ssa_fn_arm64(&ssa).is_none());
         assert!(crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64(&ssa).is_none());
     }

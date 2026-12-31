@@ -2,7 +2,9 @@ use axiom::acp::analyze_source;
 use axiom::smt::{FnVerification, VerifyStatus};
 
 fn verify(body: &str, claim: &str, bound: &str) -> FnVerification {
-    let src=format!("module m\nfn apply(x: u64) -> u64 requires {{ {bound} }} ensures |r| {{ {claim} }} {{ {body} }}");
+    let src = format!(
+        "module m\nfn apply(x: u64) -> u64 requires {{ {bound} }} ensures |r| {{ {claim} }} {{ {body} }}"
+    );
     let r = analyze_source(&src).unwrap();
     assert!(!r.tier0.has_errors(), "{src}: {:?}", r.tier0.diagnostics);
     r.tier1.into_iter().next().unwrap()

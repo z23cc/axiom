@@ -302,8 +302,8 @@ mod store {
 #[cfg(feature = "sqlite")]
 mod store {
     use super::{
-        create_table_sql, durable_tables, schema_sql, Codec, Column, DurableTable, KEY_COLUMN,
-        SCHEMA_TABLE,
+        Codec, Column, DurableTable, KEY_COLUMN, SCHEMA_TABLE, create_table_sql, durable_tables,
+        schema_sql,
     };
     use crate::ast::{Module, TypeExpr};
     use crate::runtime::{Value, VirtualWorld};
@@ -407,7 +407,7 @@ mod store {
             };
             let cell = match (self, v) {
                 (Codec::Key(table), Value::Key(of, _)) if of != table => {
-                    return Err(format!("the program's value is a Key<{of}>"))
+                    return Err(format!("the program's value is a Key<{of}>"));
                 }
                 (Codec::Key(_), Value::Key(..)) => integer.map(|n| Cell::Int(n as i64)),
                 (Codec::Key(table), Value::U64(_) | Value::I64(_)) => {
@@ -428,7 +428,7 @@ mod store {
                     .filter(|n| matches!(n, 0 | 1))
                     .map(|n| Cell::Int(n as i64)),
                 (Codec::F64, Value::F64(x)) if x.is_nan() => {
-                    return Err("SQLite cannot store NaN".into())
+                    return Err("SQLite cannot store NaN".into());
                 }
                 (Codec::F64, Value::F64(x)) => Some(Cell::Real(*x)),
                 (Codec::F64, _) => integer
@@ -456,7 +456,7 @@ mod store {
                     return Err(format!(
                         "the database has {} that does not fit",
                         cell.kind()
-                    ))
+                    ));
                 }
             })
         }

@@ -1,5 +1,5 @@
 use super::Finding;
-use crate::doc::{diagnostics, Index, Symbol, SCHEMA};
+use crate::doc::{Index, SCHEMA, Symbol, diagnostics};
 use std::collections::BTreeMap;
 
 pub(super) fn compare(current: &Index, baseline: &Index) -> Result<Vec<Finding>, String> {

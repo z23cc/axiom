@@ -1,10 +1,9 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 use axiom::parser::parse_module;
 use axiom::runtime::{Interpreter, RuntimeFault, Value};
-use engines::{runs, ALL};
+use engines::{ALL, runs};
 
 const SOURCE: &str = r#"pure module string_checks
 type Name = str;

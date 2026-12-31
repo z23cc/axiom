@@ -1,6 +1,5 @@
-mod support;
-#[path = "support/temp.rs"]
-mod temp;
+use crate::support;
+use crate::temp;
 
 use std::fs;
 

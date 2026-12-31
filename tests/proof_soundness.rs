@@ -1,8 +1,8 @@
-mod support;
+use crate::support;
 
 use axiom::smt::VerifyStatus::{FallbackSim, ProofFailed, Proven};
-use axiom::smt::{verify_module, FnVerification, VerifyStatus};
-use serde_json::{json, Value};
+use axiom::smt::{FnVerification, VerifyStatus, verify_module};
+use serde_json::{Value, json};
 
 include!("support/proof_cases.rs");
 
@@ -428,11 +428,13 @@ fn a_module_with_drops_reports_only_source_names() {
     }
     let (report, _) = support::cli(source, &["check", "--json"], 2);
     let json: Value = serde_json::from_str(&report).unwrap();
-    assert!(json["symbols"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|s| s["name"] == "unused"));
+    assert!(
+        json["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "unused")
+    );
     for text in [format!("{rows:?}"), report] {
         for generated in ["T__drop", "__ax_drop_glue_", "$local_"] {
             assert!(!text.contains(generated), "{text}");
@@ -482,9 +484,11 @@ fn a_contract_can_leave_two_mutable_arguments_aliased() {
             let mut y = a[0]; y.push(1);
             x.len() - n
         }";
-    assert!(verify(source)
-        .iter()
-        .any(|r| r.fn_name == "f" && r.status != Proven));
+    assert!(
+        verify(source)
+            .iter()
+            .any(|r| r.fn_name == "f" && r.status != Proven)
+    );
 }
 
 #[test]

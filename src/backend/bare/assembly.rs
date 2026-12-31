@@ -73,7 +73,7 @@ fn template(code: &str, operands: usize) -> Result<(), String> {
             _ => {
                 return Err(format!(
                     "invalid assembly template operand (expected $$ or $N with N < {operands})"
-                ))
+                ));
             }
         }
     }

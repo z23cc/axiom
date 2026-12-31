@@ -1,6 +1,6 @@
-use super::{deprecation, Package};
+use super::{Package, deprecation};
 use crate::doc::Symbol;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn structure(symbol: &Symbol) -> Value {

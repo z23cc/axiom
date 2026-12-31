@@ -1,6 +1,6 @@
 use super::*;
 use axiom::ast::Item;
-use axiom::codegen_metal::{compile_gpu_fn, CompiledGpuKernel, GpuKernelBody};
+use axiom::codegen_metal::{CompiledGpuKernel, GpuKernelBody, compile_gpu_fn};
 use std::path::PathBuf;
 
 fn kernel(signature: &str, columns: usize) -> CompiledGpuKernel {
@@ -42,7 +42,7 @@ fn classifies_faults_and_short_kernels() {
 fn has_metal() -> bool {
     use std::ffi::c_void;
     #[link(name = "objc")]
-    extern "C" {
+    unsafe extern "C" {
         fn objc_release(object: *mut c_void);
         fn MTLCreateSystemDefaultDevice() -> *mut c_void;
     }
@@ -359,7 +359,7 @@ fn main() -> u64 uses { D, Gpu, Io, Console } {
 #[test]
 fn replay_preserves_original_inputs_and_only_commits_the_prefix() {
     use std::cell::RefCell;
-    use std::ffi::{c_char, CString};
+    use std::ffi::{CString, c_char};
 
     #[repr(C)]
     struct AxGpuKernel {
@@ -369,7 +369,7 @@ fn replay_preserves_original_inputs_and_only_commits_the_prefix() {
         flags: u64,
     }
 
-    extern "C" {
+    unsafe extern "C" {
         fn axiom_gpu_run_custom_msl(
             a: *mut u64,
             len: u64,

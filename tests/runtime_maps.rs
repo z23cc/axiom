@@ -7,7 +7,7 @@ use std::ffi::CString;
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
-mod support;
+use crate::support;
 
 fn keys() -> Vec<CString> {
     (0..512)
@@ -15,7 +15,6 @@ fn keys() -> Vec<CString> {
         .collect()
 }
 
-// The counter is process-wide. Only one test in this binary uses the arena.
 fn bytes_at_threshold(cap: u64, update: bool) -> u64 {
     let names = keys();
     // SAFETY: both handles and all string arguments remain valid until exit.
@@ -49,6 +48,9 @@ const COMPACT_LIMIT: u64 = COMPACT_SLOTS * 7 / 8;
 
 #[test]
 fn load_limit_does_not_grow_on_reserve_update_or_reuse() {
+    if crate::isolated::in_parent(load_limit_does_not_grow_on_reserve_update_or_reuse) {
+        return;
+    }
     let first = bytes_at_threshold(0, false);
     assert_eq!(bytes_at_threshold(14, true), first);
     assert!(bytes_at_threshold(15, false) > first);

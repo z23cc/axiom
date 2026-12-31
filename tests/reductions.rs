@@ -1,8 +1,7 @@
 //! `par_for .. reduce(op: t)`. Only a loop with more than 1024 turns is split.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{agree, traps, ALL};
+use crate::engines;
+use crate::support;
+use engines::{ALL, agree, traps};
 use support::outcome;
 
 const DECLS: &str = "struct P { x: u64, d: i64 }

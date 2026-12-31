@@ -7,7 +7,7 @@
 
 use crate::ast::*;
 use crate::opt::generic_types::{
-    generic_impls, map_fn_types, parse_generic_inst_str, subst_type_expr, Brackets,
+    Brackets, generic_impls, map_fn_types, parse_generic_inst_str, subst_type_expr,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};

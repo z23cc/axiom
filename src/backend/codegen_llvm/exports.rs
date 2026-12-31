@@ -4,8 +4,7 @@ use sha2::{Digest, Sha256};
 use std::fmt::Write;
 
 fn check_name(name: &str) -> Result<(), String> {
-    const RESERVED: &str =
-        "auto break case char const continue default do double else enum extern \
+    const RESERVED: &str = "auto break case char const continue default do double else enum extern \
         float for goto if inline int long register restrict return short signed sizeof static \
         struct switch typedef union unsigned void volatile while bool true false alignas alignof \
         constexpr nullptr static_assert thread_local typeof typeof_unqual \
@@ -179,7 +178,7 @@ impl LlvmCodegen<'_> {
                 SsaOp::RuntimeCall { callee, .. } => {
                     return Err(format!(
                         "borrowed input requires read-only calls, found '{callee}'"
-                    ))
+                    ));
                 }
                 SsaOp::ExternCall { .. }
                 | SsaOp::MethodCall { .. }
@@ -190,7 +189,7 @@ impl LlvmCodegen<'_> {
                 | SsaOp::TableOp(_)
                 | SsaOp::VecSet { .. }
                 | SsaOp::GlobalAuditRecord => {
-                    return Err("borrowed input requires synchronous read-only operations".into())
+                    return Err("borrowed input requires synchronous read-only operations".into());
                 }
                 _ => {}
             }

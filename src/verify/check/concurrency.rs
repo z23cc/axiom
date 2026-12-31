@@ -257,9 +257,10 @@ impl Checker<'_> {
             Expr::Var(v, span) => {
                 if outer_vars.contains(v) && !inner_vars.contains(v) {
                     self.check_spawn_closure_races(v, env, fn_name);
-                    if let Some(vi) = env.get(v) {
-                        if self.is_non_channel_owned_handle_ty(&vi.ty) {
-                            self.error(
+                    if let Some(vi) = env.get(v)
+                        && self.is_non_channel_owned_handle_ty(&vi.ty)
+                    {
+                        self.error(
                                 "CONCURRENT_SHARED_OWNED_HANDLE",
                                 fn_name,
                                 *span,
@@ -275,15 +276,16 @@ impl Checker<'_> {
                                     vi.ty.display()
                                 )],
                             );
-                        }
                     }
                 }
             }
             Expr::TableIndex { table, key, span } => {
-                if outer_vars.contains(table) && !inner_vars.contains(table) {
-                    if let Some(vi) = env.get(table) {
-                        if self.is_non_channel_owned_handle_ty(&vi.ty) {
-                            self.error(
+                if outer_vars.contains(table)
+                    && !inner_vars.contains(table)
+                    && let Some(vi) = env.get(table)
+                    && self.is_non_channel_owned_handle_ty(&vi.ty)
+                {
+                    self.error(
                                 "CONCURRENT_SHARED_OWNED_HANDLE",
                                 fn_name,
                                 *span,
@@ -298,8 +300,6 @@ impl Checker<'_> {
                                     vi.ty.display()
                                 )],
                             );
-                        }
-                    }
                 }
                 self.check_spawn_expr_races(key, outer_vars, inner_vars, taken_outer, env, fn_name);
             }
@@ -308,14 +308,14 @@ impl Checker<'_> {
                     self.check_spawn_closure_races(callee, env, fn_name);
                 }
                 for a in args {
-                    if a.mode == ParamMode::Take {
-                        if let Some(root) = expr_root_var(&a.expr) {
-                            if outer_vars.contains(&root) && !inner_vars.contains(&root) {
-                                if let Some(vi) = env.get(&root) {
-                                    if !self.is_owned(vi)
-                                        && self.is_non_channel_owned_handle_ty(&vi.ty)
-                                    {
-                                        self.error(
+                    if a.mode == ParamMode::Take
+                        && let Some(root) = expr_root_var(&a.expr)
+                        && outer_vars.contains(&root)
+                        && !inner_vars.contains(&root)
+                    {
+                        if let Some(vi) = env.get(&root) {
+                            if !self.is_owned(vi) && self.is_non_channel_owned_handle_ty(&vi.ty) {
+                                self.error(
                                             "MVS_MOVE_FROM_BORROW",
                                             fn_name,
                                             a.span,
@@ -325,13 +325,11 @@ impl Checker<'_> {
                                             ),
                                             vec![],
                                         );
-                                    } else if self.is_non_channel_owned_handle_ty(&vi.ty) {
-                                        taken_outer.insert(root);
-                                    }
-                                }
-                                continue;
+                            } else if self.is_non_channel_owned_handle_ty(&vi.ty) {
+                                taken_outer.insert(root);
                             }
                         }
+                        continue;
                     }
                     self.check_spawn_expr_races(
                         &a.expr,
@@ -388,14 +386,14 @@ impl Checker<'_> {
                     }
                 }
                 for a in args {
-                    if a.mode == ParamMode::Take {
-                        if let Some(root) = expr_root_var(&a.expr) {
-                            if outer_vars.contains(&root) && !inner_vars.contains(&root) {
-                                if let Some(vi) = env.get(&root) {
-                                    if !self.is_owned(vi)
-                                        && self.is_non_channel_owned_handle_ty(&vi.ty)
-                                    {
-                                        self.error(
+                    if a.mode == ParamMode::Take
+                        && let Some(root) = expr_root_var(&a.expr)
+                        && outer_vars.contains(&root)
+                        && !inner_vars.contains(&root)
+                    {
+                        if let Some(vi) = env.get(&root) {
+                            if !self.is_owned(vi) && self.is_non_channel_owned_handle_ty(&vi.ty) {
+                                self.error(
                                             "MVS_MOVE_FROM_BORROW",
                                             fn_name,
                                             a.span,
@@ -405,13 +403,11 @@ impl Checker<'_> {
                                             ),
                                             vec![],
                                         );
-                                    } else if self.is_non_channel_owned_handle_ty(&vi.ty) {
-                                        taken_outer.insert(root);
-                                    }
-                                }
-                                continue;
+                            } else if self.is_non_channel_owned_handle_ty(&vi.ty) {
+                                taken_outer.insert(root);
                             }
                         }
+                        continue;
                     }
                     self.check_spawn_expr_races(
                         &a.expr,

@@ -3,16 +3,16 @@
 
 pub(super) mod cache_key;
 
-use super::z3_pool::{query_z3, Z3Reply};
+use super::z3_pool::{Z3Reply, query_z3};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
 pub(crate) fn query(script: &str, model: Option<&str>) -> Result<Z3Reply, String> {
     let reply = query_z3(script, model)?;
-    if reply.status == "unknown" {
-        if let Some(answer) = retry(script, model) {
-            return Ok(answer);
-        }
+    if reply.status == "unknown"
+        && let Some(answer) = retry(script, model)
+    {
+        return Ok(answer);
     }
     Ok(reply)
 }

@@ -1,9 +1,9 @@
 use super::Transaction;
 use crate::ast::Item;
-use crate::lexer::{tokenize, TokenKind};
+use crate::lexer::{TokenKind, tokenize};
 use crate::patch::parse_source;
 use crate::rewrite::Edits;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub(super) fn declaration<'a>(source: &'a str, name: &str) -> Result<&'a str, String> {
     let module = parse_source(source)?;

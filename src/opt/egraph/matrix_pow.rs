@@ -715,23 +715,25 @@ fn extract_linear_rec_terms(
         ..
     } = e
     {
-        if let Expr::IntLit(k, _) = lhs.as_ref() {
-            if *k >= 1 && *k <= 1000 {
-                for (d, slot) in coeffs.iter_mut().enumerate().skip(1) {
-                    if is_rec_sub_call(rhs, fn_name, n_param, d as i128, m_param) {
-                        *slot += *k;
-                        return true;
-                    }
+        if let Expr::IntLit(k, _) = lhs.as_ref()
+            && *k >= 1
+            && *k <= 1000
+        {
+            for (d, slot) in coeffs.iter_mut().enumerate().skip(1) {
+                if is_rec_sub_call(rhs, fn_name, n_param, d as i128, m_param) {
+                    *slot += *k;
+                    return true;
                 }
             }
         }
-        if let Expr::IntLit(k, _) = rhs.as_ref() {
-            if *k >= 1 && *k <= 1000 {
-                for (d, slot) in coeffs.iter_mut().enumerate().skip(1) {
-                    if is_rec_sub_call(lhs, fn_name, n_param, d as i128, m_param) {
-                        *slot += *k;
-                        return true;
-                    }
+        if let Expr::IntLit(k, _) = rhs.as_ref()
+            && *k >= 1
+            && *k <= 1000
+        {
+            for (d, slot) in coeffs.iter_mut().enumerate().skip(1) {
+                if is_rec_sub_call(lhs, fn_name, n_param, d as i128, m_param) {
+                    *slot += *k;
+                    return true;
                 }
             }
         }

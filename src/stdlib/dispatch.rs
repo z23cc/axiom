@@ -3,8 +3,8 @@ use crate::{
     ast::Module,
     backend::jit_rt,
     runtime::{
-        interpreter::{checked, ThreadWork},
         Interpreter, RuntimeFault, Text, Value, VirtualWorld,
+        interpreter::{ThreadWork, checked},
     },
 };
 use std::{
@@ -50,31 +50,33 @@ impl RouteHandler {
         param: *const c_char,
         body: *const c_char,
     ) -> *mut c_char {
-        let handler = &*handler.cast::<RouteHandler>();
-        let (param, body) = (Text::copy_of(param), Text::copy_of(body));
-        let work = ThreadWork::of_this_thread().without_arena();
-        // The threads of the server have a small stack.
-        let reply = std::thread::scope(|scope| {
-            let thread = crate::parser::pass_thread()
-                .spawn_scoped(scope, || {
-                    work.give_to_this_thread();
-                    handler.answer(param, body)
-                })
-                .map_err(|e| format!("no thread: {e}"))?;
-            thread
-                .join()
-                .unwrap_or_else(|_| Err("internal error".into()))
-        });
-        match reply {
-            Ok(reply) => strdup(reply.as_ptr()),
-            Err(fault) => {
-                // Nobody may read stderr any more, and a panic cannot leave this function.
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "HttpRouter handler '{}': {fault}",
-                    handler.name
-                );
-                std::ptr::null_mut()
+        unsafe {
+            let handler = &*handler.cast::<RouteHandler>();
+            let (param, body) = (Text::copy_of(param), Text::copy_of(body));
+            let work = ThreadWork::of_this_thread().without_arena();
+            // The threads of the server have a small stack.
+            let reply = std::thread::scope(|scope| {
+                let thread = crate::parser::pass_thread()
+                    .spawn_scoped(scope, || {
+                        work.give_to_this_thread();
+                        handler.answer(param, body)
+                    })
+                    .map_err(|e| format!("no thread: {e}"))?;
+                thread
+                    .join()
+                    .unwrap_or_else(|_| Err("internal error".into()))
+            });
+            match reply {
+                Ok(reply) => strdup(reply.as_ptr()),
+                Err(fault) => {
+                    // Nobody may read stderr any more, and a panic cannot leave this function.
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "HttpRouter handler '{}': {fault}",
+                        handler.name
+                    );
+                    std::ptr::null_mut()
+                }
             }
         }
     }
@@ -82,7 +84,9 @@ impl RouteHandler {
     /// # Safety
     /// `handler` comes from `Box::into_raw`, and nothing uses it any more.
     unsafe extern "C" fn drop(handler: *mut c_void) {
-        std::mem::drop(Box::from_raw(handler.cast::<RouteHandler>()));
+        unsafe {
+            std::mem::drop(Box::from_raw(handler.cast::<RouteHandler>()));
+        }
     }
 }
 

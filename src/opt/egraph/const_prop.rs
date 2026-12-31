@@ -192,13 +192,13 @@ fn is_propagatable_rhs(
     decl_counts: &HashMap<String, usize>,
     scalar_vars: &BTreeSet<String>,
 ) -> bool {
-    if let Some(t) = ty {
-        if !matches!(
+    if let Some(t) = ty
+        && !matches!(
             t,
             TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64 | TypeExpr::Bool
-        ) {
-            return false;
-        }
+        )
+    {
+        return false;
     }
     // Replacing the variable drops its declaration, so the value alone must have its type.
     // A literal >= 0 reads as `u64`, and the type of a copied variable is not known here.

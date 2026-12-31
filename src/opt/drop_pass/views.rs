@@ -57,7 +57,7 @@ impl Views<'_> {
 
     /// Adds the owners that the value of `e` can point into.
     fn of(&self, e: &Expr, out: &mut BTreeSet<String>) {
-        use TypeExpr::{Bool, Unit, F64, I64, U64};
+        use TypeExpr::{Bool, F64, I64, U64, Unit};
         let ty = self.ty(e);
         if matches!(ty, Some(U64 | I64 | F64 | Bool | Unit)) {
             return;

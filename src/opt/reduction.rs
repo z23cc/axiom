@@ -4,7 +4,7 @@
 
 use super::concurrent::collect_free_vars_expr;
 use super::drop_pass::Group;
-use super::shorthand::{each_part, each_stmt_part, Part};
+use super::shorthand::{Part, each_part, each_stmt_part};
 use crate::ast::*;
 use std::collections::BTreeSet;
 

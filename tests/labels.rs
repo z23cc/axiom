@@ -1,7 +1,6 @@
 //! `Secret` and `Tainted` guard values in the checker, and change nothing when a program runs.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 use engines::ENGINES;
 
 const DECLS: &str = "module m
@@ -25,7 +24,9 @@ fn a_secret_cannot_be_printed_through_another_type() {
         "let c = |x| s; Console.print(\"x\", c(1));",
     ] {
         refused(
-            &format!("fn main() -> u64 uses {{ Console }} {{ let s: Secret<owner, u64> = secret(17); {body} 1 }}"),
+            &format!(
+                "fn main() -> u64 uses {{ Console }} {{ let s: Secret<owner, u64> = secret(17); {body} 1 }}"
+            ),
             "INFO_FLOW_SECRET_LEAK",
         );
     }

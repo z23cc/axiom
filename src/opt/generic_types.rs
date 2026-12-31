@@ -316,10 +316,10 @@ fn resolve_tuple_literals(m: &mut Module) {
                 } => {
                     self.resolve_expr(iter, env, None);
                     let mut inner = env.clone();
-                    if let Some(TypeExpr::Named(ref n)) = self.infer_ty(iter, env) {
-                        if let Some(elem) = crate::verify::expr_ty::vec_elem_ty(n) {
-                            inner.insert(var.clone(), elem);
-                        }
+                    if let Some(TypeExpr::Named(ref n)) = self.infer_ty(iter, env)
+                        && let Some(elem) = crate::verify::expr_ty::vec_elem_ty(n)
+                    {
+                        inner.insert(var.clone(), elem);
                     }
                     self.resolve_block(body, &inner, None);
                 }
@@ -748,10 +748,10 @@ impl GenericMonoCtx {
                 // The state of an enum, which was text in the brackets of another type.
                 let state = parse_generic_inst_str(n)
                     .filter(|(base, _)| !self.aliases.brackets.hold_types(base));
-                if let Some((base, args)) = state {
-                    if let [TypeExpr::Named(variant)] = args.as_slice() {
-                        *ty = TypeExpr::Typestate(base, variant.clone());
-                    }
+                if let Some((base, args)) = state
+                    && let [TypeExpr::Named(variant)] = args.as_slice()
+                {
+                    *ty = TypeExpr::Typestate(base, variant.clone());
                 }
             }
             TypeExpr::Typestate(base, arg) => {
@@ -1809,10 +1809,11 @@ pub fn unify_type_params(
         }
         TypeExpr::Typestate(pb, pa) if type_params.contains(pa) => match arg_ty {
             TypeExpr::Named(an) => {
-                if let Some((ab, aargs)) = type_arguments(an) {
-                    if ab == *pb && aargs.len() == 1 {
-                        subst.entry(pa.clone()).or_insert_with(|| aargs[0].clone());
-                    }
+                if let Some((ab, aargs)) = type_arguments(an)
+                    && ab == *pb
+                    && aargs.len() == 1
+                {
+                    subst.entry(pa.clone()).or_insert_with(|| aargs[0].clone());
                 }
             }
             TypeExpr::Typestate(ab, aa) if ab == pb => {
@@ -1826,11 +1827,12 @@ pub fn unify_type_params(
             if let Some((pb, pargs)) = parse_generic_inst_str(pn) {
                 match arg_ty {
                     TypeExpr::Named(an) => {
-                        if let Some((ab, aargs)) = type_arguments(an) {
-                            if ab == pb && aargs.len() == pargs.len() {
-                                for (p, a) in pargs.iter().zip(aargs.iter()) {
-                                    unify_type_params(p, a, type_params, subst);
-                                }
+                        if let Some((ab, aargs)) = type_arguments(an)
+                            && ab == pb
+                            && aargs.len() == pargs.len()
+                        {
+                            for (p, a) in pargs.iter().zip(aargs.iter()) {
+                                unify_type_params(p, a, type_params, subst);
                             }
                         }
                     }

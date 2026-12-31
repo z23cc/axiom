@@ -1,8 +1,7 @@
-#[path = "support/process.rs"]
-mod process;
+use crate::support::process;
 
-use axiom::acp::{handle_mcp_message, McpState};
-use serde_json::{json, Value};
+use axiom::acp::{McpState, handle_mcp_message};
+use serde_json::{Value, json};
 use std::{fs, process::Command};
 
 const SOURCE: &str = "module pricing

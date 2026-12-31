@@ -19,13 +19,13 @@ use crate::opt::contracts::Refinements;
 use crate::opt::generic_types::{parse_generic_inst_str, subst_type_expr, unlabelled};
 use crate::opt::walk::each_enum;
 use crate::verify::builtins::lookup;
-use crate::verify::check::{parse_channel_elem_ty, parse_map_kv_tys, Diagnostic};
+use crate::verify::check::{Diagnostic, parse_channel_elem_ty, parse_map_kv_tys};
 use crate::verify::expr_ty::{
-    closure_sig, hides_fn, pipeline_elem_ty, vec_elem_arg, vec_elem_ty, DeclaredTypes, TryKind,
-    VarTy,
+    DeclaredTypes, TryKind, VarTy, closure_sig, hides_fn, pipeline_elem_ty, vec_elem_arg,
+    vec_elem_ty,
 };
-pub(crate) use places::{check_places, is_compound_part};
 use places::{Callee, Known};
+pub(crate) use places::{check_places, is_compound_part};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Not the start of a name that a program can write.
@@ -481,11 +481,12 @@ impl<'a> Desugar<'a> {
                 ("Fn".into(), params)
             }),
         };
-        if let (Some((base_a, args_a)), Some((base_b, args_b))) = (parts(&a), parts(&b)) {
-            if base_a == base_b && args_a.len() == args_b.len() {
-                for (a, b) in args_a.iter().zip(&args_b) {
-                    self.unify(a, b);
-                }
+        if let (Some((base_a, args_a)), Some((base_b, args_b))) = (parts(&a), parts(&b))
+            && base_a == base_b
+            && args_a.len() == args_b.len()
+        {
+            for (a, b) in args_a.iter().zip(&args_b) {
+                self.unify(a, b);
             }
         }
     }
@@ -523,10 +524,11 @@ impl<'a> Desugar<'a> {
             let (ty, _) = pass.follow(ty);
             if let TypeExpr::Union(types) = pass.decls.types.resolve(&ty) {
                 types.iter().for_each(|ty| add(pass, wanted, ty, found));
-            } else if let Some(kind) = pass.classify(&ty) {
-                if wanted == Some(kind_enum(&kind)) && !found.contains(&kind) {
-                    found.push(kind);
-                }
+            } else if let Some(kind) = pass.classify(&ty)
+                && wanted == Some(kind_enum(&kind))
+                && !found.contains(&kind)
+            {
+                found.push(kind);
             }
         }
         let mut found = Vec::new();
@@ -546,7 +548,7 @@ impl<'a> Desugar<'a> {
             (TypeExpr::Secret(_, a), TypeExpr::Secret(_, b))
             | (TypeExpr::Tainted(a), TypeExpr::Tainted(b)) => return self.fits(a, b),
             (TypeExpr::Secret(..) | TypeExpr::Tainted(_), _) | (_, TypeExpr::Secret(..)) => {
-                return None
+                return None;
             }
             (_, TypeExpr::Tainted(want)) => return self.fits(&found, want).map(|_| false),
             _ => {}
@@ -622,7 +624,9 @@ impl<'a> Desugar<'a> {
             } else {
                 (
                     format!("cannot infer the type of `{name}`: {shown}"),
-                    format!("annotate the type, as in `let x: {shown} = ...`, or write `{shown}.{name}`"),
+                    format!(
+                        "annotate the type, as in `let x: {shown} = ...`, or write `{shown}.{name}`"
+                    ),
                 )
             };
             self.error("CANNOT_INFER_TYPE", open.span, message, suggestion);
@@ -1228,18 +1232,18 @@ impl<'a> Desugar<'a> {
         let alternatives = expected.as_ref().map(|ty| self.candidates(&name, ty));
         // One place decides the type of the value in it. Of several, the value decides which.
         let mut found = None;
-        if alternatives.is_some_and(|kinds| kinds.len() > 1) {
-            if let Some(value) = args.as_mut().and_then(|args| args.first_mut()) {
-                let ty = self.fresh();
-                if matches!(&value.expr, Expr::VecLit { elems, .. } if elems.is_empty()) {
-                    // `[]` is a vector of anything.
-                    let vec = format!("Vec<{}>", self.fresh().display());
-                    self.unify(&ty, &TypeExpr::Named(vec));
-                } else {
-                    self.expr(&mut value.expr, Some(&ty));
-                }
-                found = Some(ty);
+        if alternatives.is_some_and(|kinds| kinds.len() > 1)
+            && let Some(value) = args.as_mut().and_then(|args| args.first_mut())
+        {
+            let ty = self.fresh();
+            if matches!(&value.expr, Expr::VecLit { elems, .. } if elems.is_empty()) {
+                // `[]` is a vector of anything.
+                let vec = format!("Vec<{}>", self.fresh().display());
+                self.unify(&ty, &TypeExpr::Named(vec));
+            } else {
+                self.expr(&mut value.expr, Some(&ty));
             }
+            found = Some(ty);
         }
         let place = expected.as_ref();
         let Some((ty, kind)) = self.shorthand_ty(&name, place, found.as_ref(), false, span) else {
@@ -1783,17 +1787,17 @@ impl<'a> Desugar<'a> {
             } => {
                 if std::mem::take(project) {
                     let owner = TypeExpr::parse(typestate);
-                    if let Some(kind) = self.classify(&owner) {
-                        if let Some((field, ty)) = payload(&kind, variant) {
-                            self.bind(name, Some(ty.clone()));
-                            payloads.push(Payload {
-                                name: name.clone(),
-                                field: field.into(),
-                                ty: ty.clone(),
-                                hides_fn: false,
-                            });
-                            return;
-                        }
+                    if let Some(kind) = self.classify(&owner)
+                        && let Some((field, ty)) = payload(&kind, variant)
+                    {
+                        self.bind(name, Some(ty.clone()));
+                        payloads.push(Payload {
+                            name: name.clone(),
+                            field: field.into(),
+                            ty: ty.clone(),
+                            hides_fn: false,
+                        });
+                        return;
                     }
                     self.error(
                         "PATTERN_BINDING",

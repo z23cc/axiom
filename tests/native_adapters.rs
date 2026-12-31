@@ -1,16 +1,13 @@
 #![cfg(unix)]
 
-#[path = "support/process.rs"]
-mod process;
-#[allow(dead_code)]
-#[path = "support/temp.rs"]
-mod temp;
+use crate::support::process;
+use crate::temp;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
-use temp::{temp_folder, TempPath};
+use temp::{TempPath, temp_folder};
 
 fn write(root: &Path, path: &str, text: &str) {
     let file = root.join(path);
@@ -404,9 +401,11 @@ fn wasm_skips_native_recipes() {
         ),
     );
     assert_no_tools(&root);
-    assert!(fs::read(root.join("app.wasm"))
-        .unwrap()
-        .starts_with(b"\0asm"));
+    assert!(
+        fs::read(root.join("app.wasm"))
+            .unwrap()
+            .starts_with(b"\0asm")
+    );
 }
 
 #[test]

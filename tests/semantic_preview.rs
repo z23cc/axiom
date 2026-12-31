@@ -4,7 +4,7 @@ use std::{sync::Barrier, thread};
 
 use axiom::ai::semantic::{CommitError, Snapshot, Transaction, Workspace};
 use axiom::patch::PatchOp;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const SOURCE: &str = "module demo
 fn left() -> u64 { 10 }

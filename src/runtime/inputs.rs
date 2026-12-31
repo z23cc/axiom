@@ -7,7 +7,7 @@
 use crate::ast::*;
 use crate::check::parse_map_kv_tys;
 use crate::fmt;
-use crate::lexer::{tokenize, TokenKind};
+use crate::lexer::{TokenKind, tokenize};
 use crate::opt::generic_types::{parse_generic_inst_str, subst_type_expr};
 use crate::runtime::{Interpreter, VirtualWorld};
 use crate::verify::expr_ty::vec_elem_ty;

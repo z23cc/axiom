@@ -360,12 +360,11 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             _ => {}
         }
 
-        if let ("push_str", [arg], Some(slot)) = (method, args, env.get(receiver).cloned()) {
-            if let (Expr::FormatStr { parts, .. }, TypeExpr::Named(ty)) = (&arg.expr, &slot.ty) {
-                if ty == "StrBuf" {
-                    return self.lower_push_format_str(&slot, parts, env, span);
-                }
-            }
+        if let ("push_str", [arg], Some(slot)) = (method, args, env.get(receiver).cloned())
+            && let (Expr::FormatStr { parts, .. }, TypeExpr::Named(ty)) = (&arg.expr, &slot.ty)
+            && ty == "StrBuf"
+        {
+            return self.lower_push_format_str(&slot, parts, env, span);
         }
 
         // 3. Evaluate arguments for remaining static and instance calls
@@ -793,7 +792,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             return Ok(self.emit_rt(&callee, &[h], TypeExpr::Unit, span));
         }
 
-        if let TypeExpr::Named(ref n) = recv_ty {
+        if let TypeExpr::Named(n) = recv_ty {
             if let Some(elem) = self.wide_elem(n) {
                 return self.lower_wide_vec_method((h, n, &elem), method, eval_args, span);
             }
@@ -1410,36 +1409,35 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 };
             }
             let mangled = format!("{n}__{method}");
-            if let Some(callee_def) = self.module.fns.get(mangled.as_str()).cloned() {
-                if callee_def
+            if let Some(callee_def) = self.module.fns.get(mangled.as_str()).cloned()
+                && callee_def
                     .params
                     .first()
                     .is_some_and(|p| p.mode != ParamMode::Mut)
-                {
-                    let mut call_args = Vec::with_capacity(1 + eval_args.len());
-                    call_args.push((callee_def.params[0].mode, h));
-                    for (i, &av) in eval_args.iter().enumerate() {
-                        let p = callee_def.params.get(i + 1);
-                        let mode = p.map_or(ParamMode::Read, |p| p.mode);
-                        let cv = if let Some(p) = p {
-                            self.coerce(av, &p.ty, span)
-                        } else {
-                            av
-                        };
-                        call_args.push((mode, cv));
-                    }
-                    let pure = self.module.is_pure(mangled.as_str());
-                    let ret_ty = unwrap_ty(&callee_def.ret_ty);
-                    return Ok(self.emit_ty(
-                        ret_ty,
-                        SsaOp::Call {
-                            callee: mangled,
-                            args: call_args,
-                            pure,
-                        },
-                        span,
-                    ));
+            {
+                let mut call_args = Vec::with_capacity(1 + eval_args.len());
+                call_args.push((callee_def.params[0].mode, h));
+                for (i, &av) in eval_args.iter().enumerate() {
+                    let p = callee_def.params.get(i + 1);
+                    let mode = p.map_or(ParamMode::Read, |p| p.mode);
+                    let cv = if let Some(p) = p {
+                        self.coerce(av, &p.ty, span)
+                    } else {
+                        av
+                    };
+                    call_args.push((mode, cv));
                 }
+                let pure = self.module.is_pure(mangled.as_str());
+                let ret_ty = unwrap_ty(&callee_def.ret_ty);
+                return Ok(self.emit_ty(
+                    ret_ty,
+                    SsaOp::Call {
+                        callee: mangled,
+                        args: call_args,
+                        pure,
+                    },
+                    span,
+                ));
             }
         }
         Err(format!("ssa lower: unsupported method {receiver}.{method}"))

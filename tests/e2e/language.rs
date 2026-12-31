@@ -2305,9 +2305,10 @@ fn wave8_c2_disk_csg_z3_proof_cache_and_production_c_bindgen() {
     // Run 2: Warm reload from disk — 0 Z3 invocations, 25/25 cache hits!
     let (t0_2, v2, st2) = axiom::incremental::verify_module_with_disk_cache(&m1, &cache_dir);
     assert!(!t0_2.has_errors());
-    assert!(v2
-        .iter()
-        .all(|v| v.status == axiom::smt::VerifyStatus::Proven));
+    assert!(
+        v2.iter()
+            .all(|v| v.status == axiom::smt::VerifyStatus::Proven)
+    );
     assert_eq!(
         st2.z3_invocations, 0,
         "warm disk cache should run 0 Z3 queries"
@@ -2319,9 +2320,10 @@ fn wave8_c2_disk_csg_z3_proof_cache_and_production_c_bindgen() {
     let m2 = build_mod("let s: u64 = b + a; s");
     let (t0_3, v3, st3) = axiom::incremental::verify_module_with_disk_cache(&m2, &cache_dir);
     assert!(!t0_3.has_errors());
-    assert!(v3
-        .iter()
-        .all(|v| v.status == axiom::smt::VerifyStatus::Proven));
+    assert!(
+        v3.iter()
+            .all(|v| v.status == axiom::smt::VerifyStatus::Proven)
+    );
     assert_eq!(
         st3.z3_invocations, 1,
         "early cutoff should re-verify ONLY edited callee, got {}",
@@ -3165,9 +3167,11 @@ fn main() -> u64 uses { Mem, Task } {
     assert_eq!(&x64_obj[0..4], b"\x7fELF");
     assert_eq!(u16::from_le_bytes([x64_obj[16], x64_obj[17]]), 1); // ET_REL
     assert!(x64_exts.iter().any(|(_, s)| s == "axiom_ws_parallel_for"));
-    assert!(x64_exts
-        .iter()
-        .any(|(_, s)| s == "axiom_strbuf_with_capacity"));
+    assert!(
+        x64_exts
+            .iter()
+            .any(|(_, s)| s == "axiom_strbuf_with_capacity")
+    );
 
     // 5. Pillar 5: AutoFix 2.0 (`UNSUPPORTED_MAP_KEY` + `par_for reduce` immutable accumulator)
     let broken_src = r#"
@@ -4132,9 +4136,10 @@ fn main() -> u64 {
     let wasm_path = tmp.join("wave15_lang.wasm");
     std::fs::write(&wasi_path, &wasi_res.bytes).unwrap();
     std::fs::write(&wasm_path, &wasm_res.bytes).unwrap();
-    if let Ok(node_ok) = std::process::Command::new("node").arg("--version").output() {
-        if node_ok.status.success() {
-            let wasm_run = std::process::Command::new("node")
+    if let Ok(node_ok) = std::process::Command::new("node").arg("--version").output()
+        && node_ok.status.success()
+    {
+        let wasm_run = std::process::Command::new("node")
                 .args([
                     "-e",
                     &format!(
@@ -4144,14 +4149,13 @@ fn main() -> u64 {
                 ])
                 .output()
                 .unwrap();
-            assert!(
-                wasm_run.status.success()
-                    && String::from_utf8_lossy(&wasm_run.stdout).trim() == "834",
-                "WASM lang run failed: stdout={} stderr={}",
-                String::from_utf8_lossy(&wasm_run.stdout),
-                String::from_utf8_lossy(&wasm_run.stderr)
-            );
-            let wasi_run = std::process::Command::new("node")
+        assert!(
+            wasm_run.status.success() && String::from_utf8_lossy(&wasm_run.stdout).trim() == "834",
+            "WASM lang run failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&wasm_run.stdout),
+            String::from_utf8_lossy(&wasm_run.stderr)
+        );
+        let wasi_run = std::process::Command::new("node")
                 .args([
                     "-e",
                     &format!(
@@ -4161,14 +4165,12 @@ fn main() -> u64 {
                 ])
                 .output()
                 .unwrap();
-            assert!(
-                wasi_run.status.success()
-                    && String::from_utf8_lossy(&wasi_run.stdout).trim() == "834",
-                "WASI lang run failed: stdout={} stderr={}",
-                String::from_utf8_lossy(&wasi_run.stdout),
-                String::from_utf8_lossy(&wasi_run.stderr)
-            );
-        }
+        assert!(
+            wasi_run.status.success() && String::from_utf8_lossy(&wasi_run.stdout).trim() == "834",
+            "WASI lang run failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&wasi_run.stdout),
+            String::from_utf8_lossy(&wasi_run.stderr)
+        );
     }
 
     // Immutable `Vec.sort()` must be rejected by Tier 0 checker
@@ -4314,9 +4316,10 @@ fn strict_sum(n: u64) -> f64 {
 
     let sf_path = tmp.join("wave15_f64x2.wasm");
     std::fs::write(&sf_path, &sf_wasm.bytes).unwrap();
-    if let Ok(node_ok) = std::process::Command::new("node").arg("--version").output() {
-        if node_ok.status.success() {
-            let run = std::process::Command::new("node")
+    if let Ok(node_ok) = std::process::Command::new("node").arg("--version").output()
+        && node_ok.status.success()
+    {
+        let run = std::process::Command::new("node")
                 .args([
                     "-e",
                     &format!(
@@ -4326,13 +4329,12 @@ fn strict_sum(n: u64) -> f64 {
                 ])
                 .output()
                 .unwrap();
-            assert!(
-                run.status.success() && String::from_utf8_lossy(&run.stdout).trim() == "50.5,50.5",
-                "WASM f64x2.add execution failed: stdout={} stderr={}",
-                String::from_utf8_lossy(&run.stdout),
-                String::from_utf8_lossy(&run.stderr)
-            );
-        }
+        assert!(
+            run.status.success() && String::from_utf8_lossy(&run.stdout).trim() == "50.5,50.5",
+            "WASM f64x2.add execution failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
     }
 }
 
@@ -4530,9 +4532,10 @@ fn main() -> u64 {
         axiom::codegen_wasm::emit_wasm_module(&lang_mod, &BTreeMap::new()).expect("wasm wave16");
     let wasm_path = tmp.join("wave16_lang.wasm");
     std::fs::write(&wasm_path, &wasm_res.bytes).unwrap();
-    if let Ok(node_ok) = std::process::Command::new("node").arg("--version").output() {
-        if node_ok.status.success() {
-            let run = std::process::Command::new("node")
+    if let Ok(node_ok) = std::process::Command::new("node").arg("--version").output()
+        && node_ok.status.success()
+    {
+        let run = std::process::Command::new("node")
                 .args([
                     "-e",
                     &format!(
@@ -4542,13 +4545,12 @@ fn main() -> u64 {
                 ])
                 .output()
                 .unwrap();
-            assert!(
-                run.status.success() && String::from_utf8_lossy(&run.stdout).trim() == "278",
-                "WASM wave16_lang failed: stdout={} stderr={}",
-                String::from_utf8_lossy(&run.stdout),
-                String::from_utf8_lossy(&run.stderr)
-            );
-        }
+        assert!(
+            run.status.success() && String::from_utf8_lossy(&run.stdout).trim() == "278",
+            "WASM wave16_lang failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
     }
 
     // Immutable `Vec.reverse()` & `Vec.clear()` rejected by Tier 0
@@ -4636,9 +4638,10 @@ fn main() -> u64 uses { Io, Clock, Rand } {
     );
     let wasi2_path = tmp.join("wave16_wasi2.wasm");
     std::fs::write(&wasi2_path, &wasi2_res.bytes).unwrap();
-    if let Ok(node_ok) = std::process::Command::new("node").arg("--version").output() {
-        if node_ok.status.success() {
-            let run = std::process::Command::new("node")
+    if let Ok(node_ok) = std::process::Command::new("node").arg("--version").output()
+        && node_ok.status.success()
+    {
+        let run = std::process::Command::new("node")
                 .args([
                     "-e",
                     &format!(
@@ -4648,13 +4651,12 @@ fn main() -> u64 uses { Io, Clock, Rand } {
                 ])
                 .output()
                 .unwrap();
-            assert!(
-                run.status.success() && String::from_utf8_lossy(&run.stdout).trim() == "111188",
-                "WASI 2.0 + SIMD128 execution failed: stdout={} stderr={}",
-                String::from_utf8_lossy(&run.stdout),
-                String::from_utf8_lossy(&run.stderr)
-            );
-        }
+        assert!(
+            run.status.success() && String::from_utf8_lossy(&run.stdout).trim() == "111188",
+            "WASI 2.0 + SIMD128 execution failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
     }
 
     // 4A. Pillar 4: Workspace-level bottom-up `infer-specs` + MCP `axiom_infer_specs(root)`
@@ -4986,9 +4988,10 @@ fn main() -> u64 uses { Mem } {
     );
     let wasm_path = tmp.join("wave17_lang.wasm");
     std::fs::write(&wasm_path, &wasm_res.bytes).unwrap();
-    if let Ok(node_ok) = std::process::Command::new("node").arg("--version").output() {
-        if node_ok.status.success() {
-            let run = std::process::Command::new("node")
+    if let Ok(node_ok) = std::process::Command::new("node").arg("--version").output()
+        && node_ok.status.success()
+    {
+        let run = std::process::Command::new("node")
                 .args([
                     "-e",
                     &format!(
@@ -4998,15 +5001,14 @@ fn main() -> u64 uses { Mem } {
                 ])
                 .output()
                 .unwrap();
-            assert!(
-                run.status.success()
-                    && String::from_utf8_lossy(&run.stdout).trim() == expected.to_string(),
-                "WASM wave17_lang mismatch: stdout={} stderr={} expected={}",
-                String::from_utf8_lossy(&run.stdout),
-                String::from_utf8_lossy(&run.stderr),
-                expected
-            );
-        }
+        assert!(
+            run.status.success()
+                && String::from_utf8_lossy(&run.stdout).trim() == expected.to_string(),
+            "WASM wave17_lang mismatch: stdout={} stderr={} expected={}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr),
+            expected
+        );
     }
 
     // Immutable `Map.clear()` must be rejected by Tier 0
@@ -5064,9 +5066,10 @@ fn main() -> u64 uses { Io, Fs } {
     let exit_wasm = tmp.join("wave17_exit.wasm");
     std::fs::write(&exit_wasm, &exit_res.bytes).unwrap();
 
-    if let Ok(node_ok) = std::process::Command::new("node").arg("--version").output() {
-        if node_ok.status.success() {
-            let run = std::process::Command::new("node")
+    if let Ok(node_ok) = std::process::Command::new("node").arg("--version").output()
+        && node_ok.status.success()
+    {
+        let run = std::process::Command::new("node")
                 .args([
                     "-e",
                     &format!(
@@ -5076,18 +5079,18 @@ fn main() -> u64 uses { Io, Fs } {
                 ])
                 .output()
                 .unwrap();
-            let stdout = String::from_utf8_lossy(&run.stdout);
-            assert!(
-                run.status.success() && stdout.contains("15527") && stdout.contains("EC=0"),
-                "WASI 2.0 I/O + SIMD128 Select failed: stdout={stdout} stderr={}",
-                String::from_utf8_lossy(&run.stderr)
-            );
-            assert_eq!(
-                std::fs::read_to_string(wasi_dir.join("w17.txt")).unwrap(),
-                "wasi2-live-io"
-            );
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success() && stdout.contains("15527") && stdout.contains("EC=0"),
+            "WASI 2.0 I/O + SIMD128 Select failed: stdout={stdout} stderr={}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(wasi_dir.join("w17.txt")).unwrap(),
+            "wasi2-live-io"
+        );
 
-            let erun = std::process::Command::new("node")
+        let erun = std::process::Command::new("node")
                 .args([
                     "-e",
                     &format!(
@@ -5097,13 +5100,12 @@ fn main() -> u64 uses { Io, Fs } {
                 ])
                 .output()
                 .unwrap();
-            assert!(
-                erun.status.success() && String::from_utf8_lossy(&erun.stdout).trim() == "42",
-                "WASI Io.exit(42) failed: stdout={} stderr={}",
-                String::from_utf8_lossy(&erun.stdout),
-                String::from_utf8_lossy(&erun.stderr)
-            );
-        }
+        assert!(
+            erun.status.success() && String::from_utf8_lossy(&erun.stdout).trim() == "42",
+            "WASI Io.exit(42) failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&erun.stdout),
+            String::from_utf8_lossy(&erun.stderr)
+        );
     }
 
     // 4A. Pillar 4: LSP `textDocument/inlayHint` with Z3 Proven + Auto-SoA dead cols + Auto-Arena badges

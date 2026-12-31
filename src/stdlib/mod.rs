@@ -2,7 +2,7 @@
 //! Opaque resources (`JsonDoc`, `HttpRouter`, `Gguf`, `KvCache`, `Tokenizer`) live here as
 //! ordinary structs with `impl Drop` + `extern fn` bindings instead of compiler kernel intrinsics.
 mod dispatch;
-pub(crate) use dispatch::{call_extern_runtime, Resources};
+pub(crate) use dispatch::{Resources, call_extern_runtime};
 
 use crate::ast::*;
 use crate::frontend::namespaces::item_name;
@@ -13,8 +13,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
     sync::{
-        atomic::{AtomicPtr, Ordering},
         Arc,
+        atomic::{AtomicPtr, Ordering},
     },
 };
 
@@ -258,14 +258,14 @@ fn referenced_items(m: &Module) -> Referenced {
     if ["u8", "u16", "u32", "i32", "f32"]
         .iter()
         .any(|k| refs.contains(*k) && !defined_aliases.contains(*k))
+        && let Some(module) = parsed_stdlib("std_compact")
     {
-        if let Some(module) = parsed_stdlib("std_compact") {
-            for item in &module.items {
-                if let Item::TypeAlias(ta) = item {
-                    if refs.contains(&ta.name) && defined_aliases.insert(ta.name.clone()) {
-                        extra.push(item.clone());
-                    }
-                }
+        for item in &module.items {
+            if let Item::TypeAlias(ta) = item
+                && refs.contains(&ta.name)
+                && defined_aliases.insert(ta.name.clone())
+            {
+                extra.push(item.clone());
             }
         }
     }
@@ -274,31 +274,31 @@ fn referenced_items(m: &Module) -> Referenced {
     // user-defined enum of the same name).
     let want_option = refs.contains("Option") && !defined_typestates.contains("Option");
     let want_result = refs.contains("Result") && !defined_typestates.contains("Result");
-    if want_option || want_result {
-        if let Some(module) = parsed_stdlib("std_result") {
-            for item in &module.items {
-                let keep = match item {
-                    Item::Fn(f) => f
-                        .name
-                        .strip_prefix("__axiom_")
-                        .and_then(|name| name.split_once('_'))
-                        .is_some_and(|(owner, method)| {
-                            let wanted = if owner == "result" {
-                                want_result
-                            } else {
-                                want_option
-                            };
-                            wanted && refs.contains(&format!(".{method}"))
-                        }),
-                    Item::Typestate(ts) if ts.name == "Option" => want_option,
-                    Item::Typestate(ts) if ts.name == "Result" => want_result,
-                    Item::Impl(im) if im.target_ty.starts_with("Option<") => want_option,
-                    Item::Impl(im) if im.target_ty.starts_with("Result<") => want_result,
-                    _ => false,
-                };
-                if keep {
-                    extra.push(item.clone());
-                }
+    if (want_option || want_result)
+        && let Some(module) = parsed_stdlib("std_result")
+    {
+        for item in &module.items {
+            let keep = match item {
+                Item::Fn(f) => f
+                    .name
+                    .strip_prefix("__axiom_")
+                    .and_then(|name| name.split_once('_'))
+                    .is_some_and(|(owner, method)| {
+                        let wanted = if owner == "result" {
+                            want_result
+                        } else {
+                            want_option
+                        };
+                        wanted && refs.contains(&format!(".{method}"))
+                    }),
+                Item::Typestate(ts) if ts.name == "Option" => want_option,
+                Item::Typestate(ts) if ts.name == "Result" => want_result,
+                Item::Impl(im) if im.target_ty.starts_with("Option<") => want_option,
+                Item::Impl(im) if im.target_ty.starts_with("Result<") => want_result,
+                _ => false,
+            };
+            if keep {
+                extra.push(item.clone());
             }
         }
     }
@@ -307,16 +307,16 @@ fn referenced_items(m: &Module) -> Referenced {
     let want_t2 = refs.contains("Tuple2") && !defined_structs.contains("Tuple2");
     let want_t3 = refs.contains("Tuple3") && !defined_structs.contains("Tuple3");
     let want_t4 = refs.contains("Tuple4") && !defined_structs.contains("Tuple4");
-    if want_t2 || want_t3 || want_t4 {
-        if let Some(module) = parsed_stdlib("std_tuple") {
-            for item in &module.items {
-                if let Item::Struct(s) = item {
-                    let keep = (s.name == "Tuple2" && want_t2)
-                        || (s.name == "Tuple3" && want_t3)
-                        || (s.name == "Tuple4" && want_t4);
-                    if keep && defined_structs.insert(s.name.clone()) {
-                        extra.push(item.clone());
-                    }
+    if (want_t2 || want_t3 || want_t4)
+        && let Some(module) = parsed_stdlib("std_tuple")
+    {
+        for item in &module.items {
+            if let Item::Struct(s) = item {
+                let keep = (s.name == "Tuple2" && want_t2)
+                    || (s.name == "Tuple3" && want_t3)
+                    || (s.name == "Tuple4" && want_t4);
+                if keep && defined_structs.insert(s.name.clone()) {
+                    extra.push(item.clone());
                 }
             }
         }
@@ -801,11 +801,10 @@ fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
     if let Expr::Var(name, _)
     | Expr::Call { callee: name, .. }
     | Expr::MethodCall { receiver: name, .. } = e
+        && let Some(owner) = shorthand::enum_of(name)
     {
-        if let Some(owner) = shorthand::enum_of(name) {
-            out.insert(owner.into());
-            out.insert(NEEDS_DESUGAR.into());
-        }
+        out.insert(owner.into());
+        out.insert(NEEDS_DESUGAR.into());
     }
     if shorthand::is_below_zero(e) {
         out.insert(NEEDS_DESUGAR.into());

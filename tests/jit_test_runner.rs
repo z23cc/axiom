@@ -4,7 +4,7 @@
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 
-mod support;
+use crate::support;
 
 /// The names of the passed and of the failed tests, and the report.
 fn verdicts(source: &str, args: &[&str], exit: i32) -> ([Vec<String>; 2], String) {

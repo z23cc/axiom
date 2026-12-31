@@ -79,10 +79,10 @@ fn check_name(name: &str) -> Result<(), String> {
 }
 
 fn decimal(value: &str) -> Result<u64, String> {
-    if value.bytes().all(|b| b.is_ascii_digit()) {
-        if let Ok(number) = value.parse() {
-            return Ok(number);
-        }
+    if value.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(number) = value.parse()
+    {
+        return Ok(number);
     }
     Err(format!(
         "expected decimal u64 in bare storage, got '{value}'"

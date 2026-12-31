@@ -1,6 +1,6 @@
 //! Drops the columns that a function fills but never reads.
 
-use super::walk::{expr_parts, stmt_parts, Part};
+use super::walk::{Part, expr_parts, stmt_parts};
 use super::*;
 
 /// The start of the name of a variable that holds an element only because reading it checks the
@@ -157,12 +157,10 @@ impl Removal<'_> {
         if let Expr::MethodCall {
             receiver, method, ..
         } = expr
+            && !only_fills(method)
+            && let Some((kept, _)) = self.dead.get(receiver)
         {
-            if !only_fills(method) {
-                if let Some((kept, _)) = self.dead.get(receiver) {
-                    *receiver = kept.clone();
-                }
-            }
+            *receiver = kept.clone();
         }
         expr_parts(expr, &mut |part| self.part(part));
     }

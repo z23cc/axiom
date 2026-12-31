@@ -186,12 +186,14 @@ fn reckless_caller(amount: u64) -> u64
         .find(|v| v.fn_name == "reckless_caller")
         .unwrap();
     assert_eq!(bad_v.status, VerifyStatus::ProofFailed);
-    assert!(bad_v
-        .counterexample
-        .as_ref()
-        .unwrap()
-        .fault
-        .contains("callee_precondition_violated(calc_fee)"));
+    assert!(
+        bad_v
+            .counterexample
+            .as_ref()
+            .unwrap()
+            .fault
+            .contains("callee_precondition_violated(calc_fee)")
+    );
 }
 
 #[test]

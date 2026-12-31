@@ -1,6 +1,5 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 // Return 42 on success. Smaller codes identify the failed assertion on every backend.
 const SOURCE: &str = r#"pure module json_value_checks

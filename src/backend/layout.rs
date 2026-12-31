@@ -306,14 +306,13 @@ impl FullSsaRegCache {
         let mut fused_cmps: BTreeSet<ValueId> = BTreeSet::new();
         for &bid in &rpo {
             let bb = &ssa.blocks[bid];
-            if let Terminator::Branch { cond, .. } = bb.term {
-                if raw_uses.get(&cond).copied() == Some(1) {
-                    if let Some(last) = bb.insts.last() {
-                        if last.id == cond && matches!(last.op, SsaOp::BinOp { .. }) {
-                            fused_cmps.insert(cond);
-                        }
-                    }
-                }
+            if let Terminator::Branch { cond, .. } = bb.term
+                && raw_uses.get(&cond).copied() == Some(1)
+                && let Some(last) = bb.insts.last()
+                && last.id == cond
+                && matches!(last.op, SsaOp::BinOp { .. })
+            {
+                fused_cmps.insert(cond);
             }
         }
 
@@ -348,11 +347,12 @@ impl FullSsaRegCache {
 
         let mut param_cands: Vec<usize> = Vec::new();
         for (_, _, pid) in &ssa.params {
-            if val_words.get(pid).copied() == Some(1) && raw_uses.contains_key(pid) {
-                if let Some(ci) = push_cand(*pid) {
-                    is_param_or_phi.insert(*pid);
-                    param_cands.push(ci);
-                }
+            if val_words.get(pid).copied() == Some(1)
+                && raw_uses.contains_key(pid)
+                && let Some(ci) = push_cand(*pid)
+            {
+                is_param_or_phi.insert(*pid);
+                param_cands.push(ci);
             }
         }
         for &bid in &rpo {
@@ -458,11 +458,11 @@ impl FullSsaRegCache {
                     set_b(&mut defs, bid * bw, ci);
                 }
                 for &(pred, val) in &phi.incoming {
-                    if reachable.contains(&pred) {
-                        if let Some(ci) = lookup_cand(val) {
-                            set_b(&mut phi_edge_uses, pred * bw, ci);
-                            scores[ci] += weight;
-                        }
+                    if reachable.contains(&pred)
+                        && let Some(ci) = lookup_cand(val)
+                    {
+                        set_b(&mut phi_edge_uses, pred * bw, ci);
+                        scores[ci] += weight;
                     }
                 }
             }
@@ -712,29 +712,30 @@ impl FullSsaRegCache {
 
     pub(crate) fn invalidate_off(&mut self, neg_off: usize) {
         for s in &mut self.slots {
-            if let Some((_, _, off, _)) = *s {
-                if off == neg_off {
-                    *s = None;
-                }
+            if let Some((_, _, off, _)) = *s
+                && off == neg_off
+            {
+                *s = None;
             }
         }
     }
 
     pub(crate) fn lookup(&mut self, vid: crate::opt::ssa::ValueId, word: usize) -> Option<u32> {
-        if word == 0 {
-            if let Some(&preg) = self.pinned.get(&vid) {
-                self.hits += 1;
-                return Some(preg);
-            }
+        if word == 0
+            && let Some(&preg) = self.pinned.get(&vid)
+        {
+            self.hits += 1;
+            return Some(preg);
         }
         for (i, s) in self.slots.iter_mut().enumerate() {
-            if let Some((v, w, _, lru)) = s {
-                if *v == vid && *w == word {
-                    self.tick += 1;
-                    *lru = self.tick;
-                    self.hits += 1;
-                    return Some(self.regs[i]);
-                }
+            if let Some((v, w, _, lru)) = s
+                && *v == vid
+                && *w == word
+            {
+                self.tick += 1;
+                *lru = self.tick;
+                self.hits += 1;
+                return Some(self.regs[i]);
             }
         }
         None
@@ -747,10 +748,10 @@ impl FullSsaRegCache {
         neg_off: usize,
     ) -> Option<u32> {
         self.invalidate_off(neg_off);
-        if word == 0 {
-            if let Some(&preg) = self.pinned.get(&vid) {
-                return Some(preg);
-            }
+        if word == 0
+            && let Some(&preg) = self.pinned.get(&vid)
+        {
+            return Some(preg);
         }
         if self.regs.is_empty() {
             return None;
@@ -758,12 +759,12 @@ impl FullSsaRegCache {
         self.tick += 1;
         let mut reuse_idx = None;
         for (i, s) in self.slots.iter_mut().enumerate() {
-            if let Some((v, w, off, _)) = *s {
-                if (v == vid && w == word) || off == neg_off {
-                    *s = None;
-                    if reuse_idx.is_none() {
-                        reuse_idx = Some(i);
-                    }
+            if let Some((v, w, off, _)) = *s
+                && ((v == vid && w == word) || off == neg_off)
+            {
+                *s = None;
+                if reuse_idx.is_none() {
+                    reuse_idx = Some(i);
                 }
             }
         }
@@ -951,10 +952,10 @@ pub(crate) fn assign_full_ssa_1word_slots(
     for bb in &ssa.blocks {
         for phi in &bb.phis {
             for &(pred, val) in &phi.incoming {
-                if pred < nblocks {
-                    if let Some(ci) = lookup_cand(val) {
-                        set_bit(&mut phi_edge_uses, pred * bw, ci);
-                    }
+                if pred < nblocks
+                    && let Some(ci) = lookup_cand(val)
+                {
+                    set_bit(&mut phi_edge_uses, pred * bw, ci);
                 }
             }
         }

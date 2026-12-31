@@ -1,8 +1,8 @@
-mod support;
+use crate::support;
 
 use axiom::ai::semantic::protocol::Sessions;
 use axiom::autofix::auto_fix_source;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn diagnostic(source: &str, exit: i32, code: &str) -> Value {
     let (out, _) = support::cli(source, &["check", "--json"], exit);

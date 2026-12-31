@@ -6,9 +6,9 @@ use crate::ai::evidence;
 use crate::ast::*;
 use crate::check::check_module;
 use crate::fmt;
-use crate::lexer::{tokenize, Token, TokenKind};
+use crate::lexer::{Token, TokenKind, tokenize};
 use crate::parser::parse_module;
-use crate::workspace::{load_workspace, Sources};
+use crate::workspace::{Sources, load_workspace};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::Hash;
 use std::io::Write;
@@ -815,10 +815,10 @@ pub fn write_sources(
         let refuse = |why: String| format!("'{}' is not changed: {why}", path.display());
         parse(new).map_err(refuse)?;
         keeps_comments(old, new).map_err(refuse)?;
-        if let Some(root) = root {
-            if !is_inside(root, path) {
-                return Err(refuse(format!("it is not in '{}'", root.display())));
-            }
+        if let Some(root) = root
+            && !is_inside(root, path)
+        {
+            return Err(refuse(format!("it is not in '{}'", root.display())));
         }
         let stage = Staged::source(path, old, new).map_err(refuse)?;
         if staged.iter().any(|(_, _, s)| s.target == stage.target) {

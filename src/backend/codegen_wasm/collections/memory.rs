@@ -17,7 +17,7 @@
 //! Chunks stay, so the stack holds at most about twice what its deepest call needed.
 
 use super::WasmAsm;
-use crate::backend::codegen_wasm::{write_u32_leb, VAL_I32, VAL_I64, WASM_DATA_BASE};
+use crate::backend::codegen_wasm::{VAL_I32, VAL_I64, WASM_DATA_BASE, write_u32_leb};
 
 const SMALL: i32 = 65536;
 const HEADER: i32 = 16;

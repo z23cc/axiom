@@ -12,20 +12,27 @@ fn template(module: &Module) -> Option<(BinOp, String)> {
         return None;
     };
     let v = &param.name;
-    let [Stmt::Let { name: i, .. }, Stmt::While {
-        body: outer,
-        decreases: outer_dec,
-        ..
-    }] = sort.body.stmts.as_slice()
+    let [
+        Stmt::Let { name: i, .. },
+        Stmt::While {
+            body: outer,
+            decreases: outer_dec,
+            ..
+        },
+    ] = sort.body.stmts.as_slice()
     else {
         return None;
     };
-    let [Stmt::Let { name: j, .. }, Stmt::While {
-        cond,
-        body: inner,
-        decreases: inner_dec,
-        ..
-    }, _] = outer.stmts.as_slice()
+    let [
+        Stmt::Let { name: j, .. },
+        Stmt::While {
+            cond,
+            body: inner,
+            decreases: inner_dec,
+            ..
+        },
+        _,
+    ] = outer.stmts.as_slice()
     else {
         return None;
     };

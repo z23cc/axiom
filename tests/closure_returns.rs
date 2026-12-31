@@ -1,7 +1,5 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{agree, runs, ALL};
+use crate::engines;
+use engines::{ALL, agree, runs};
 
 #[test]
 fn a_negative_return_makes_the_closure_result_signed() {

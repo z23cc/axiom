@@ -3,7 +3,7 @@
 //! takes the ones on its left along, each into a variable of its own.
 
 use super::*;
-use crate::opt::operands::{is_constant, operands, Role};
+use crate::opt::operands::{Role, is_constant, operands};
 
 /// What an expression does with the new value of an operand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -599,15 +599,14 @@ impl Scope<'_, '_> {
             args,
             span,
         } = e
+            && let Expr::Var(name, _) = receiver.as_ref()
         {
-            if let Expr::Var(name, _) = receiver.as_ref() {
-                *e = Expr::MethodCall {
-                    receiver: name.clone(),
-                    method: std::mem::take(method),
-                    args: std::mem::take(args),
-                    span: *span,
-                };
-            }
+            *e = Expr::MethodCall {
+                receiver: name.clone(),
+                method: std::mem::take(method),
+                args: std::mem::take(args),
+                span: *span,
+            };
         }
     }
 
@@ -763,15 +762,13 @@ impl Scope<'_, '_> {
         if let Expr::Match {
             scrutinee, arms, ..
         } = e
+            && let Expr::Var(name, _) = peel_transparent(scrutinee)
+            && let Some(flag) = self.vars.flags.get(name)
         {
-            if let Expr::Var(name, _) = peel_transparent(scrutinee) {
-                if let Some(flag) = self.vars.flags.get(name) {
-                    for arm in arms {
-                        if arm_extracts_owned_variant_field(arm, self.pass.ip) {
-                            clear_flag_in_arm(arm, flag);
-                            self.pass.counts.moves_tracked += 1;
-                        }
-                    }
+            for arm in arms {
+                if arm_extracts_owned_variant_field(arm, self.pass.ip) {
+                    clear_flag_in_arm(arm, flag);
+                    self.pass.counts.moves_tracked += 1;
                 }
             }
         }
@@ -800,14 +797,13 @@ fn clear_flag_in_arm(arm: &mut MatchArm, flag: &str) {
         else_blk,
         ..
     } = &mut arm.body
+        && matches!(cond.as_ref(), Expr::BoolLit(true, _))
     {
-        if matches!(cond.as_ref(), Expr::BoolLit(true, _)) {
-            then_blk.stmts.insert(0, clear.clone());
-            if !else_blk.stmts.is_empty() || else_blk.tail.is_some() {
-                else_blk.stmts.insert(0, clear);
-            }
-            return;
+        then_blk.stmts.insert(0, clear.clone());
+        if !else_blk.stmts.is_empty() || else_blk.tail.is_some() {
+            else_blk.stmts.insert(0, clear);
         }
+        return;
     }
     let span = arm.body.span();
     let body = std::mem::replace(&mut arm.body, Expr::UnitLit(span));

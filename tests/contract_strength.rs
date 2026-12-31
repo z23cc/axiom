@@ -1,6 +1,6 @@
-mod support;
-use axiom::acp::{handle_mcp_message, McpState};
-use serde_json::{json, Value};
+use crate::support;
+use axiom::acp::{McpState, handle_mcp_message};
+use serde_json::{Value, json};
 
 const WEAK: &str = "module contracts
 fn f(x: u64) -> u64 requires { x > 0, x <= 10 } ensures |r| { r <= 11 } { x + 1 }";

@@ -1,7 +1,5 @@
 //! A reused buffer must still behave like a fresh vector on every iteration.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
 
 use axiom::{fmt::format_module, mono::specialize_module, parser::parse_module};
 

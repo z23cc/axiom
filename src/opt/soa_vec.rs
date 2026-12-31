@@ -41,10 +41,11 @@ pub fn lower_soa_struct_vecs(m: &mut Module) -> usize {
         .collect();
     let mut structs = BTreeMap::new();
     for item in &m.items {
-        if let Item::Struct(s) = item {
-            if s.type_params.is_empty() && !resources.contains(&s.name) {
-                structs.insert(s.name.clone(), s.clone());
-            }
+        if let Item::Struct(s) = item
+            && s.type_params.is_empty()
+            && !resources.contains(&s.name)
+        {
+            structs.insert(s.name.clone(), s.clone());
         }
     }
     let layout = |name: &String| Some((name.clone(), Rc::new(Layout::of(name, &structs, &types)?)));
@@ -156,22 +157,20 @@ fn normalize_constructors(m: &mut Module) {
         if let Expr::MethodCall {
             receiver, method, ..
         } = e
+            && (matches!(method.as_str(), "new" | "with_capacity")
+                || (method == "zeroed" && matches!(receiver.as_str(), "Vec<u64>" | "Vec<u8>")))
         {
-            if matches!(method.as_str(), "new" | "with_capacity")
-                || (method == "zeroed" && matches!(receiver.as_str(), "Vec<u64>" | "Vec<u8>"))
-            {
-                let suffix = match receiver.as_str() {
-                    "Vec<u64>" => Some(""),
-                    "Vec<f64>" => Some("_f64"),
-                    "Vec<str>" => Some("_str"),
-                    "Vec<u8>" => Some("_u8"),
-                    "Vec<f32>" => Some("_f32"),
-                    _ => None,
-                };
-                if let Some(suffix) = suffix {
-                    *receiver = "Vec".into();
-                    method.push_str(suffix);
-                }
+            let suffix = match receiver.as_str() {
+                "Vec<u64>" => Some(""),
+                "Vec<f64>" => Some("_f64"),
+                "Vec<str>" => Some("_str"),
+                "Vec<u8>" => Some("_u8"),
+                "Vec<f32>" => Some("_f32"),
+                _ => None,
+            };
+            if let Some(suffix) = suffix {
+                *receiver = "Vec".into();
+                method.push_str(suffix);
             }
         }
         walk::expr_parts(e, &mut part);

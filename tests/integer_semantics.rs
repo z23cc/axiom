@@ -2,7 +2,7 @@
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
-mod support;
+use crate::support;
 
 fn check(body: &str, expected: Result<&str, &str>) {
     let source = format!("module arithmetic\n{body}");
@@ -41,10 +41,15 @@ fn checked_operations_preserve_faults() {
         ("x / (x - x)", "div"),
         ("x % (x - x)", "zero"),
     ] {
-        let body = format!("fn main() -> u64 {{ let mut v = Vec.new(); v.push(18446744073709551615); let x = v.get(0); {expr} }}");
+        let body = format!(
+            "fn main() -> u64 {{ let mut v = Vec.new(); v.push(18446744073709551615); let x = v.get(0); {expr} }}"
+        );
         check(&body, Err(fault));
     }
-    check("fn main() -> u64 { let mut v = Vec.new(); v.push(18446744073709551615); let unused = v.get(0) + 1; 42 }",Err("overflow"));
+    check(
+        "fn main() -> u64 { let mut v = Vec.new(); v.push(18446744073709551615); let unused = v.get(0) + 1; 42 }",
+        Err("overflow"),
+    );
 }
 
 #[test]

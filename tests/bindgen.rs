@@ -1,8 +1,6 @@
 //! End-to-end coverage of the CLI boundary between Axiom and Clang.
-#[path = "support/process.rs"]
-mod process;
-#[path = "support/temp.rs"]
-mod temp;
+use crate::support::process;
+use crate::temp;
 
 use std::{fs, path::Path, process::Command};
 

@@ -1,7 +1,5 @@
 //! A map has keys that every engine can compare, and only keys of its own type.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
 use axiom::superopt::apply_diagnostic_patches;
 use engines::{ALL, ENGINES};
 
@@ -319,23 +317,56 @@ fn a_table_works_with_values_of_its_columns() {
     );
     // Wasm has no tables.
     let columns = [
-        ("U.clear(); let k = U.insert(5, \"ab\"); U[k].n * 10 + U[k].s.len()", 52),
-        ("let k = V.insert(-3, 1.5, true); if V[k].i == -3 && V[k].f == 1.5 && V[k].b { 1 } else { 0 }", 1),
-        ("let n: u64 = 7; let k = V.insert(n, 1.5, false); if V[k].i == 7 { 1 } else { 0 }", 1),
-        ("V.clear(); let a = V.insert(5, 1.5, true); let b = V.insert(-6, 1.5, true); if V.sum(i) == -1 { 1 } else { 0 }", 1),
-        ("U.clear(); let a = U.insert(5, \"a\"); let b = U.insert(6, \"b\"); U.add_all(n, 2); U.sum(n)", 15),
-        ("U.clear(); V.clear(); U.fill_seq(3, 5); V.fill_seq(4, 5); U.len() * 10 + V.len()", 34),
-        ("U.clear(); let k = U.insert(5, \"a\"); own(k) * 1000 + row(k) * 100 + any(k) * 10 + any(0)", 5555),
-        ("U.clear(); let a = U.insert(5, \"a\"); let b = U.insert(6, \"a\"); let mut t = 0; for i in 0..U.len() { t = t * 10 + U[i].n; } t", 56),
+        (
+            "U.clear(); let k = U.insert(5, \"ab\"); U[k].n * 10 + U[k].s.len()",
+            52,
+        ),
+        (
+            "let k = V.insert(-3, 1.5, true); if V[k].i == -3 && V[k].f == 1.5 && V[k].b { 1 } else { 0 }",
+            1,
+        ),
+        (
+            "let n: u64 = 7; let k = V.insert(n, 1.5, false); if V[k].i == 7 { 1 } else { 0 }",
+            1,
+        ),
+        (
+            "V.clear(); let a = V.insert(5, 1.5, true); let b = V.insert(-6, 1.5, true); if V.sum(i) == -1 { 1 } else { 0 }",
+            1,
+        ),
+        (
+            "U.clear(); let a = U.insert(5, \"a\"); let b = U.insert(6, \"b\"); U.add_all(n, 2); U.sum(n)",
+            15,
+        ),
+        (
+            "U.clear(); V.clear(); U.fill_seq(3, 5); V.fill_seq(4, 5); U.len() * 10 + V.len()",
+            34,
+        ),
+        (
+            "U.clear(); let k = U.insert(5, \"a\"); own(k) * 1000 + row(k) * 100 + any(k) * 10 + any(0)",
+            5555,
+        ),
+        (
+            "U.clear(); let a = U.insert(5, \"a\"); let b = U.insert(6, \"a\"); let mut t = 0; for i in 0..U.len() { t = t * 10 + U[i].n; } t",
+            56,
+        ),
     ];
     let source = engines::all_cases(&items, "U, V", &columns);
     engines::runs(&source, engines::ALL, "8");
 
     // Only the interpreter and the LLVM backend have the operations of the GPU.
     let gpu = [
-        ("U.clear(); let a = U.insert(5, \"a\"); U.gpu_apply(n, one); U.gpu_apply(n, two, 3); U.sum(n)", 63),
-        ("U.clear(); let a = U.insert(5, \"a\"); U.gpu_apply2(n, n, two); U.sum(n)", 55),
-        ("U.clear(); let a = U.insert(5, \"a\"); U.map_gpu(n, 2, 1); U.map_reduce_sum_gpu(n, 2, 0)", 22),
+        (
+            "U.clear(); let a = U.insert(5, \"a\"); U.gpu_apply(n, one); U.gpu_apply(n, two, 3); U.sum(n)",
+            63,
+        ),
+        (
+            "U.clear(); let a = U.insert(5, \"a\"); U.gpu_apply2(n, n, two); U.sum(n)",
+            55,
+        ),
+        (
+            "U.clear(); let a = U.insert(5, \"a\"); U.map_gpu(n, 2, 1); U.map_reduce_sum_gpu(n, 2, 0)",
+            22,
+        ),
     ];
     let source = engines::all_cases(&items, "U, V, Gpu", &gpu);
     let llvm: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];

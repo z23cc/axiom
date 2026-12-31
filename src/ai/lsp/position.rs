@@ -2,7 +2,7 @@
 //! this folder uses byte offsets.
 
 use crate::ast::Span;
-use crate::lexer::{tokenize, Token, TokenKind};
+use crate::lexer::{Token, TokenKind, tokenize};
 
 pub(crate) struct LineIndex<'a> {
     src: &'a str,

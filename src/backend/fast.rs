@@ -1,6 +1,6 @@
 //! Shared immutable input to direct and runtime-linked native emission.
 use crate::ast::{FnDef, Item, Module};
-use crate::egraph::{optimize_module_for_direct, optimize_module_for_object, OptStats};
+use crate::egraph::{OptStats, optimize_module_for_direct, optimize_module_for_object};
 use crate::frontend::fn_key::Digest;
 use crate::opt::ssa::SsaLowering;
 use std::borrow::Cow;
@@ -148,10 +148,12 @@ mod tests {
         let linked = direct.into_object(fallback);
         assert!(linked.keys.get().is_none());
         assert_eq!(linked.stats.auto_memoized_fns, 0);
-        assert!(linked
-            .module
-            .items
-            .iter()
-            .any(|item| matches!(item,crate::ast::Item::Fn(f) if f.name=="tree" && !f.memo)));
+        assert!(
+            linked
+                .module
+                .items
+                .iter()
+                .any(|item| matches!(item,crate::ast::Item::Fn(f) if f.name=="tree" && !f.memo))
+        );
     }
 }

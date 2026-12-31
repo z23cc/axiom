@@ -1,5 +1,5 @@
-use axiom::lsp::{handle_lsp_message, LspState};
-use serde_json::{json, Value};
+use axiom::lsp::{LspState, handle_lsp_message};
+use serde_json::{Value, json};
 
 #[test]
 fn marker_like_identifier_preserves_shadowed_local_bindings() {

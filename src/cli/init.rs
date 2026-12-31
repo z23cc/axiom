@@ -1,7 +1,7 @@
 //! `axiom init`: the files of a new package.
 
 use crate::check::check_module;
-use crate::frontend::manifest::{is_module_name, module_name_for, Manifest};
+use crate::frontend::manifest::{Manifest, is_module_name, module_name_for};
 use crate::workspace::Sources;
 use std::fs;
 use std::path::Path;
@@ -19,12 +19,16 @@ fn scaffold(dir: &Path, name: &str) -> Result<[(&'static str, String); 3], Strin
     let files = [
         (
             "axiom.toml",
-            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nentry = \"src/main.ax\"\n\n[capabilities]\nallow = [\"Console\"]\n\n[dependencies]\n"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nentry = \"src/main.ax\"\n\n[capabilities]\nallow = [\"Console\"]\n\n[dependencies]\n"
+            ),
         ),
         ("src/util.ax", UTIL.to_owned()),
         (
             "src/main.ax",
-            format!("module {name}\n\nimport util as u;\n\nfn main() -> u64\n    ensures |r| {{ r == 42 }}\n{{\n    u::add_safe(19, 23)\n}}\n\ntest smoke_add {{\n    assert_eq(main(), 42);\n}}\n"),
+            format!(
+                "module {name}\n\nimport util as u;\n\nfn main() -> u64\n    ensures |r| {{ r == 42 }}\n{{\n    u::add_safe(19, 23)\n}}\n\ntest smoke_add {{\n    assert_eq(main(), 42);\n}}\n"
+            ),
         ),
     ];
     let refused = |e: String| format!("a package cannot have the name '{name}': {e}");

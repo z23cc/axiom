@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 
 use serde_json::Value;
 
@@ -319,7 +319,10 @@ fn comparisons_are_not_updates_and_double_signs_are_not_operators() {
             "{report}"
         );
     }
-    check("module m fn f() -> bool { let mut x = 3; x -= 1; x += 1; x = 4; assert(x == 4); -(-x) == 4 }", 0);
+    check(
+        "module m fn f() -> bool { let mut x = 3; x -= 1; x += 1; x = 4; assert(x == 4); -(-x) == 4 }",
+        0,
+    );
     check(r#"module m fn f() -> str { /* -- */ "--" }"#, 0);
 }
 
@@ -404,8 +407,10 @@ fn main()->u64 {
     assert_eq!(errors.len(), 1, "{report}");
     assert_eq!(errors[0]["code"], "AMBIGUOUS_CALL");
     assert_eq!(errors[0]["line"], 4);
-    assert!(errors[0]["message"]
-        .as_str()
-        .unwrap()
-        .contains("Json.parse"));
+    assert!(
+        errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Json.parse")
+    );
 }

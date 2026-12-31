@@ -2,8 +2,8 @@
 //! token and every comment stays as the user wrote it.
 
 use crate::ast::{Module, Span};
-use crate::lexer::{tokenize, Token, TokenKind};
-use crate::parser::{parse_module, parse_with_tokens, ParseError};
+use crate::lexer::{Token, TokenKind, tokenize};
+use crate::parser::{ParseError, parse_module, parse_with_tokens};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 

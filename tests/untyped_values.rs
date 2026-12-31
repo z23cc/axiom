@@ -1,9 +1,8 @@
 //! A value keeps its type in a vector literal and in a closure, also when the program does not
 //! write the type, on every engine.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{agree, agree_all, no_check, refused, runs, wasm_gives, ALL, ENGINES};
+use crate::engines;
+use crate::support;
+use engines::{ALL, ENGINES, agree, agree_all, no_check, refused, runs, wasm_gives};
 use support::cli;
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
@@ -434,7 +433,11 @@ fn a_vector_literal_holds_what_a_closure_makes_of_its_arguments() {
 #[test]
 fn a_closure_can_make_and_index_a_vector() {
     all_give(&[
-        ("str", r#"let t = p().s; text(|x| Str.join([t, f"{x}"], "-"))"#, r#""six-1""#),
+        (
+            "str",
+            r#"let t = p().s; text(|x| Str.join([t, f"{x}"], "-"))"#,
+            r#""six-1""#,
+        ),
         (
             "str",
             r#"let t = p().s; let k = 3; text(|x| if x > 0 { let u = f"{t}{x}"; let w = [u, t]; f"{w[0]}{w[1]}{k}" } else { t })"#,
@@ -445,11 +448,31 @@ fn a_closure_can_make_and_index_a_vector() {
             r#"let p = p(); let v = [1, 2, 3]; v.map(|x| x + Str.len(Str.join([p.s, f"{x}"], "-"))).sum()"#,
             "21",
         ),
-        ("u64", "let v = [10, 20, 30]; let at = [0, 2]; at.map(|i| v[i]).sum()", "40"),
-        ("u64", r#"let p = p(); let v = [1, 2]; v.fold(0, |a, x| a + x + Str.len(p.s))"#, "9"),
-        ("u64", r#"let v = [1, 2]; v.fold(0, |a, x| a + Str.to_u64(f"{x}{a}"))"#, "220"),
-        ("u64", "let v = [1, 2, 3]; v.map(|x| if x > 1 { let y = x * 2; y } else { x }).sum()", "11"),
-        ("u64", "let v = [1, 2, 3]; v.map(|x| match x { 1 => 5, let k => k + x }).sum()", "15"),
+        (
+            "u64",
+            "let v = [10, 20, 30]; let at = [0, 2]; at.map(|i| v[i]).sum()",
+            "40",
+        ),
+        (
+            "u64",
+            r#"let p = p(); let v = [1, 2]; v.fold(0, |a, x| a + x + Str.len(p.s))"#,
+            "9",
+        ),
+        (
+            "u64",
+            r#"let v = [1, 2]; v.fold(0, |a, x| a + Str.to_u64(f"{x}{a}"))"#,
+            "220",
+        ),
+        (
+            "u64",
+            "let v = [1, 2, 3]; v.map(|x| if x > 1 { let y = x * 2; y } else { x }).sum()",
+            "11",
+        ),
+        (
+            "u64",
+            "let v = [1, 2, 3]; v.map(|x| match x { 1 => 5, let k => k + x }).sum()",
+            "15",
+        ),
         // `i` is not the variable of the loop.
         (
             "u64",
@@ -605,7 +628,9 @@ fn a_closure_keeps_the_vector_from_where_it_is_made() {
 #[test]
 fn a_loop_sees_what_a_closure_changes_in_a_captured_vector() {
     let each = |change: &str| {
-        format!("let mut v = [1]; {change} let mut r = 0; for i in 0..3 {{ g(i); r = r * 10 + size(v); }} r")
+        format!(
+            "let mut v = [1]; {change} let mut r = 0; for i in 0..3 {{ g(i); r = r * 10 + size(v); }} r"
+        )
     };
     let bodies = [
         each("let g = |x| v.push(x);"),
@@ -858,14 +883,38 @@ fn a_new_value_of_an_enum_moves_no_other_value() {
         &items,
         "",
         &[
-            ("let a = new Option<u64>.Some { value: 4 }; let b = Option<u64>.None; a.unwrap_or(0) + b.unwrap_or(0)", 4),
-            ("let a = new Option<u64>.Some { value: 4 }; let b = new Option<u64>.Some { value: 0 }; a.unwrap_or(0) + b.unwrap_or(0)", 4),
-            ("let a = new Result<u64, str>.Ok { value: 4 }; let b = new Result<u64, str>.Err { error: \"x\" }; a.unwrap_or(0) * 10 + b.unwrap_or(3)", 43),
-            ("let a = new E.P { x: 7 }; let b = E.B; let c = new E.A { v: [1, 2, 3] }; f(a) * 100 + f(b) * 10 + f(c)", 703),
-            ("let a = new E.P { x: 7 }; match a { E.P as p => f(E.B) + p.x, _ => 9 }", 7),
-            ("let a = new E.P { x: 7 }; let b = new E.P { x: f(a) + 1 }; f(b) * 10 + f(a)", 87),
-            ("let s = settle(take new Pay.Pending { amount: 50 }); s.receipt", 51),
-            ("let s = close(take new Pay.Pending { amount: 50 }); s.receipt", 7),
+            (
+                "let a = new Option<u64>.Some { value: 4 }; let b = Option<u64>.None; a.unwrap_or(0) + b.unwrap_or(0)",
+                4,
+            ),
+            (
+                "let a = new Option<u64>.Some { value: 4 }; let b = new Option<u64>.Some { value: 0 }; a.unwrap_or(0) + b.unwrap_or(0)",
+                4,
+            ),
+            (
+                "let a = new Result<u64, str>.Ok { value: 4 }; let b = new Result<u64, str>.Err { error: \"x\" }; a.unwrap_or(0) * 10 + b.unwrap_or(3)",
+                43,
+            ),
+            (
+                "let a = new E.P { x: 7 }; let b = E.B; let c = new E.A { v: [1, 2, 3] }; f(a) * 100 + f(b) * 10 + f(c)",
+                703,
+            ),
+            (
+                "let a = new E.P { x: 7 }; match a { E.P as p => f(E.B) + p.x, _ => 9 }",
+                7,
+            ),
+            (
+                "let a = new E.P { x: 7 }; let b = new E.P { x: f(a) + 1 }; f(b) * 10 + f(a)",
+                87,
+            ),
+            (
+                "let s = settle(take new Pay.Pending { amount: 50 }); s.receipt",
+                51,
+            ),
+            (
+                "let s = close(take new Pay.Pending { amount: 50 }); s.receipt",
+                7,
+            ),
             ("let c = new Conn.Open { fd: 1 }; finish(take c)", 3),
         ],
     );
@@ -880,18 +929,42 @@ fn only_numbers_are_added_to_a_variable() {
     for (op, body) in [
         ("+=", "let mut s = \"abc\"; s += \"de\"; s.len()"),
         ("-=", "let mut s = \"abc\"; s -= \"c\"; s.len()"),
-        ("+=", "let mut s = \"\"; for i in 0..3 { s += \"a\"; } s.len()"),
-        ("+=", "let g = |x| if x > 0 { let mut s = \"a\"; s += \"b\"; s.len() } else { 0 }; g(1)"),
+        (
+            "+=",
+            "let mut s = \"\"; for i in 0..3 { s += \"a\"; } s.len()",
+        ),
+        (
+            "+=",
+            "let g = |x| if x > 0 { let mut s = \"a\"; s += \"b\"; s.len() } else { 0 }; g(1)",
+        ),
         ("+=", "let mut v = [1]; v += [2]; v.len()"),
         ("-=", "let mut v = [1, 2]; v -= [2]; v.len()"),
         ("+=", "let mut b = true; b += true; if b { 1 } else { 0 }"),
-        ("+=", "let mut p = new P { n: 1, s: \"a\" }; p += new P { n: 2, s: \"b\" }; p.n"),
-        ("+=", "let mut p = new P { n: 1, s: \"a\" }; p.s += \"b\"; p.s.len()"),
-        ("+=", "let mut o = new Option<u64>.Some { value: 1 }; o += new Option<u64>.Some { value: 2 }; o.unwrap_or(0)"),
+        (
+            "+=",
+            "let mut p = new P { n: 1, s: \"a\" }; p += new P { n: 2, s: \"b\" }; p.n",
+        ),
+        (
+            "+=",
+            "let mut p = new P { n: 1, s: \"a\" }; p.s += \"b\"; p.s.len()",
+        ),
+        (
+            "+=",
+            "let mut o = new Option<u64>.Some { value: 1 }; o += new Option<u64>.Some { value: 2 }; o.unwrap_or(0)",
+        ),
         ("+=", "let mut v = [\"a\"]; v[0] += \"z\"; v[0].len()"),
-        ("+=", "let mut m = Map<u64, str>.new(); m.set(1, \"a\"); m[1] += \"b\"; m.len()"),
-        ("+=", "let mut m = Map<u64, Vec<u64>>.new(); m.set(1, [1]); m[1] += [2]; m.len()"),
-        ("+=", "let k = T.insert(\"a\"); T[k].s += \"b\"; T[k].s.len()"),
+        (
+            "+=",
+            "let mut m = Map<u64, str>.new(); m.set(1, \"a\"); m[1] += \"b\"; m.len()",
+        ),
+        (
+            "+=",
+            "let mut m = Map<u64, Vec<u64>>.new(); m.set(1, [1]); m[1] += [2]; m.len()",
+        ),
+        (
+            "+=",
+            "let k = T.insert(\"a\"); T[k].s += \"b\"; T[k].s.len()",
+        ),
     ] {
         let source = format!(
             "module m\n{SUMS}\ntable T {{ s: str }}\nfn main() -> u64 uses {{ T }} {{ {body} }}"

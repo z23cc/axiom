@@ -1,4 +1,4 @@
-use crate::doc::{query::Query, Index};
+use crate::doc::{Index, query::Query};
 use std::path::Path;
 
 pub(super) fn load(path: Option<&Path>, public_only: bool, verify: bool) -> Result<Index, String> {

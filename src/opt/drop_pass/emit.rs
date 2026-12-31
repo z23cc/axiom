@@ -314,16 +314,15 @@ impl Scope<'_, '_> {
         }
         // Parameter names are unique after alpha renaming. A borrowed parameter
         // still belongs to the caller unless its binding has been replaced.
-        if let Expr::Var(name, _) = peel_transparent(value) {
-            if !ip.handles.replaced.contains(name)
-                && self
-                    .pass
-                    .params
-                    .iter()
-                    .any(|p| p.name == *name && p.mode != ParamMode::Take)
-            {
-                return true;
-            }
+        if let Expr::Var(name, _) = peel_transparent(value)
+            && !ip.handles.replaced.contains(name)
+            && self
+                .pass
+                .params
+                .iter()
+                .any(|p| p.name == *name && p.mode != ParamMode::Take)
+        {
+            return true;
         }
         let types = &ip.declared_types;
         self.ty(value).is_some_and(|ty| {
@@ -381,13 +380,12 @@ impl Scope<'_, '_> {
     }
 
     fn leave(&mut self, value: Option<&mut Expr>, owners: &[Owner], prefix: &str, span: Span) {
-        if let Some(value) = value {
-            if !owners.is_empty()
-                && !is_constant(value)
-                && !self.prepare_tail_call(value, owners, prefix)
-            {
-                self.save_before_drop(value, prefix, span);
-            }
+        if let Some(value) = value
+            && !owners.is_empty()
+            && !is_constant(value)
+            && !self.prepare_tail_call(value, owners, prefix)
+        {
+            self.save_before_drop(value, prefix, span);
         }
         for owner in owners {
             self.drop_owner(owner);
@@ -402,10 +400,10 @@ impl Scope<'_, '_> {
             _ => None,
         };
         self.stmt(stmt);
-        if let Some(name) = name {
-            if let Some(at) = self.owned.iter().rposition(|(n, _)| n == &name) {
-                self.temps.push(self.owned.remove(at));
-            }
+        if let Some(name) = name
+            && let Some(at) = self.owned.iter().rposition(|(n, _)| n == &name)
+        {
+            self.temps.push(self.owned.remove(at));
         }
     }
 
@@ -538,11 +536,11 @@ impl Scope<'_, '_> {
             } => {
                 self.eval(iter, true, *span);
                 let mut vars = self.vars.clone();
-                if let Some(TypeExpr::Named(of)) = self.ty(iter) {
-                    if let Some(elem) = of.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>')) {
-                        let elem = TypeExpr::Named(elem.trim().to_string());
-                        vars.types.insert(var.clone(), elem);
-                    }
+                if let Some(TypeExpr::Named(of)) = self.ty(iter)
+                    && let Some(elem) = of.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>'))
+                {
+                    let elem = TypeExpr::Named(elem.trim().to_string());
+                    vars.types.insert(var.clone(), elem);
                 }
                 vars.borrowed.insert(var.clone());
                 self.inner(body, vars, Some((loop_mark.into(), *span)));
@@ -667,11 +665,11 @@ impl Scope<'_, '_> {
                 }
             }
         }
-        if let (true, Some(ty)) = (shares_parts, &var_ty) {
-            if !is_returned_soa_vec(Some(ty)) {
-                let owners = self.own_parts(Expr::Var(name.into(), span), ty, &mut then);
-                self.owned.extend(owners);
-            }
+        if let (true, Some(ty)) = (shares_parts, &var_ty)
+            && !is_returned_soa_vec(Some(ty))
+        {
+            let owners = self.own_parts(Expr::Var(name.into(), span), ty, &mut then);
+            self.owned.extend(owners);
         }
         if is_soa_read {
             self.vars.borrowed.insert(name.into());
@@ -744,10 +742,8 @@ impl Scope<'_, '_> {
             self.eval(tail, true, span);
             // The value of a variable goes to the reader of the block, which now owns it.
             if let (Expr::Var(name, _), false) = (peel_transparent(tail), ends_with_return) {
-                if is_value_branch {
-                    if let Some(flag) = self.vars.flags.get(name) {
-                        self.out.push(make_clear_flag_stmt(flag, span));
-                    }
+                if is_value_branch && let Some(flag) = self.vars.flags.get(name) {
+                    self.out.push(make_clear_flag_stmt(flag, span));
                 }
                 self.owned.retain(|(owner, _)| owner != name);
             }

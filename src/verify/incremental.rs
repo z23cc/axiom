@@ -1,9 +1,9 @@
 use crate::ast::*;
-use crate::check::{check_and_link, CheckResult};
-use crate::frontend::fn_key::{proof_keys, Digest};
+use crate::check::{CheckResult, check_and_link};
+use crate::frontend::fn_key::{Digest, proof_keys};
 use crate::smt::{
-    concrete_from_linked, functions_to_prove, is_generated, verify_pending, FnVerification,
-    VerifyStatus,
+    FnVerification, VerifyStatus, concrete_from_linked, functions_to_prove, is_generated,
+    verify_pending,
 };
 use crate::util::sha256::to_hex;
 use crate::verify::solver::cache_key;
@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 const PROOF_CACHE_FILE: &str = "proof_cache.tsv";
@@ -567,7 +567,9 @@ mod current_proofs {
     #[test]
     fn proof_inputs_match_independent_linking_even_after_a_type_error() {
         for (body, invalid) in [("Some(1)", false), ("None", false), ("Some(true)", true)] {
-            let source = format!("module app\nfn f() -> Option<u64> {{ {body} }}\nfn g() -> u64 {{ match f() {{ Some(n) => n, None => 0 }} }}");
+            let source = format!(
+                "module app\nfn f() -> Option<u64> {{ {body} }}\nfn g() -> u64 {{ match f() {{ Some(n) => n, None => 0 }} }}"
+            );
             let m = crate::parser::parse_module(&source).unwrap();
             let (result, linked) = check_and_link(&m);
             assert_eq!(result.has_errors(), invalid, "{source}");

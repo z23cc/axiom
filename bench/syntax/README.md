@@ -90,7 +90,7 @@ This measures 1,024 scalar call pairs in 32 modules, not arbitrary syntax trees.
 
 ## Immediate scalar closures
 
-`cargo test --locked --test closure_contracts` checks 32 pairs from
+`cargo test --locked --test verification -- closure_contracts::` checks 32 pairs from
 closures.json. Each pair uses x in 0..=100. The test requires a proof,
 a refutation of the alternate claim and another refutation with x fixed
 to the provided witness. The SMT path handles a final immutable local
@@ -111,7 +111,7 @@ shadowed index or an earlier side effect cannot be bypassed.
 
 ## Distinguishing inputs
 
-Run `cargo test --locked --test contract_replay`. Each negative row supplies a
+Run `cargo test --locked --test verification -- contract_replay::`. Each negative row supplies a
 small Axiom call in `replay`. The same call must type-check on both programs,
 return normally on the positive program and trigger EnsuresViolated on the
 negative one. These hand-chosen inputs independently exercise the interpreter.
@@ -133,7 +133,7 @@ Set `AXIOM_MATRIX_SEED=7 AXIOM_MATRIX_CASES=1` to replay seed 7.
 
 ### Two-input contracts
 
-Run `cargo test --locked --test conditional_contracts`. The 32 capture pairs
+Run `cargo test --locked --test verification -- conditional_contracts::`. The 32 capture pairs
 and 32 range-guard pairs use two u64 arguments, each in 0..=15. The interpreter
 runs all 256 inputs for each proven claim. For each false claim both the
 fixture input and the solver model must be in range and independently
@@ -148,7 +148,7 @@ rejoin the two branches with a conditional value. The arithmetic checks
 still run under the condition that reaches the update. Other bodies keep
 the existing path budget.
 
-Run `cargo test --locked --test conditional_contracts long_continues`.
+Run `cargo test --locked --test verification -- conditional_contracts::long_continues`.
 The 96 pairs cover six comparisons, eight lengths (9 through 16) and two
 accumulation rules. Each valid contract is also interpreted on all 256
 input pairs. Each invalid contract must fail with both a supplied witness

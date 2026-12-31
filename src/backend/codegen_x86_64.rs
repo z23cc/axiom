@@ -18,8 +18,8 @@ use crate::codegen_arm64::Arm64JitResult;
 use crate::egraph::OptStats;
 use crate::frontend::fn_key::Digest;
 use crate::opt::ssa::{
-    detect_ssa_simd_loops, BasicBlock, BlockId, SsaFn, SsaInst, SsaLowering, SsaOp, SsaSimdKind,
-    SsaSimdLoop, SsaType, Terminator, ValueId, VecSimdOp,
+    BasicBlock, BlockId, SsaFn, SsaInst, SsaLowering, SsaOp, SsaSimdKind, SsaSimdLoop, SsaType,
+    Terminator, ValueId, VecSimdOp, detect_ssa_simd_loops,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -741,11 +741,11 @@ impl X86Emitter {
         let off = self.code.len();
         self.fn_offsets.insert(f.name.clone(), off);
 
-        if !f.memo {
-            if let Some(hit) = fn_cache::lookup(key, self.jit_mode) {
-                self.append_cached(off, hit);
-                return Ok(());
-            }
+        if !f.memo
+            && let Some(hit) = fn_cache::lookup(key, self.jit_mode)
+        {
+            self.append_cached(off, hit);
+            return Ok(());
         }
 
         self.emit_function_uncached(f, lowering, key, param_slots)
@@ -1323,24 +1323,26 @@ pub(crate) fn compile_single_fn_x86_64_jit(
     if f.memo {
         return Ok(None);
     }
-    if let Some(mut hit) = fn_cache::lookup(key, true) {
-        if hit.str_patches.is_empty() && !hit.needs_print_u64 && !hit.needs_print_i64 {
-            let mut pinned_strings = Vec::new();
-            if relocate_x86_jit_patches(
-                &mut hit.bytes,
-                &hit.jit_str_patches,
-                &hit.jit_rt_patches,
-                &mut pinned_strings,
-            )
-            .is_some()
-            {
-                return Ok(Some(SingleX86JitFn {
-                    bytes: hit.bytes,
-                    call_patches: hit.call_patches,
-                    loops_unrolled: hit.ssa_loops_unrolled as usize,
-                    pinned_strings,
-                }));
-            }
+    if let Some(mut hit) = fn_cache::lookup(key, true)
+        && hit.str_patches.is_empty()
+        && !hit.needs_print_u64
+        && !hit.needs_print_i64
+    {
+        let mut pinned_strings = Vec::new();
+        if relocate_x86_jit_patches(
+            &mut hit.bytes,
+            &hit.jit_str_patches,
+            &hit.jit_rt_patches,
+            &mut pinned_strings,
+        )
+        .is_some()
+        {
+            return Ok(Some(SingleX86JitFn {
+                bytes: hit.bytes,
+                call_patches: hit.call_patches,
+                loops_unrolled: hit.ssa_loops_unrolled as usize,
+                pinned_strings,
+            }));
         }
     }
     if let Some(mut ssa_fn) = lowering.for_codegen(f) {

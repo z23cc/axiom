@@ -1,10 +1,8 @@
 #[cfg(unix)]
-#[allow(dead_code)]
-#[path = "support/temp.rs"]
-mod temp;
+use crate::temp;
 
 use axiom::ai::semantic::protocol::{SessionHub, Sessions};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{sync::Barrier, thread};
 
 const SOURCE: &str = "module demo\nfn value() -> u64 { 0 }\n";

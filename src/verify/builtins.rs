@@ -84,16 +84,16 @@ fn family(owner: &str, module: bool) -> &str {
     if !module && owner == "StrMap" {
         return "Map";
     }
-    if owner.ends_with('>') {
-        if let Some((base, _)) = owner.split_once('<') {
-            match base {
-                "Vec" if module || word_vec_elem(owner).is_some() => return "Vec",
-                "Vec" if !matches!(owner, "Vec<u8>" | "Vec<f32>" | "Vec<f64>" | "Vec<str>") => {
-                    return "Vec<T>"
-                }
-                "Map" | "Channel" => return base,
-                _ => {}
+    if owner.ends_with('>')
+        && let Some((base, _)) = owner.split_once('<')
+    {
+        match base {
+            "Vec" if module || word_vec_elem(owner).is_some() => return "Vec",
+            "Vec" if !matches!(owner, "Vec<u8>" | "Vec<f32>" | "Vec<f64>" | "Vec<str>") => {
+                return "Vec<T>";
             }
+            "Map" | "Channel" => return base,
+            _ => {}
         }
     }
     owner
@@ -171,7 +171,7 @@ pub(crate) fn all_effects(m: &Module) -> BTreeSet<String> {
 }
 
 macro_rules! op {
-    ($kind:ident $owner:expr, $name:literal, $params:expr, $ret:literal, $effect:expr, $mutates:literal, $doc:literal) => {
+    ($kind:ident $owner:expr_2021, $name:literal, $params:expr_2021, $ret:literal, $effect:expr_2021, $mutates:literal, $doc:literal) => {
         Op {
             module: op!($kind),
             owner: $owner,

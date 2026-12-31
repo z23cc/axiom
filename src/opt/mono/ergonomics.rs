@@ -1,13 +1,13 @@
-use super::loop_vectors::{gives_new_value, LoopBody, Names};
-use super::pipelines::{typed_pipeline, Pipeline};
+use super::loop_vectors::{LoopBody, Names, gives_new_value};
+use super::pipelines::{Pipeline, typed_pipeline};
 use super::*;
 use crate::opt::concurrent::collect_free_vars_expr;
-use crate::opt::drop_pass::{group, run_before, Group, Known};
-use crate::opt::generic_fns::{lookup, Env};
+use crate::opt::drop_pass::{Group, Known, group, run_before};
+use crate::opt::generic_fns::{Env, lookup};
 use crate::opt::operands::{
-    cannot_fail, is_constant, move_out, only_reads, operands, InOrder, Role,
+    InOrder, Role, cannot_fail, is_constant, move_out, only_reads, operands,
 };
-use crate::verify::expr_ty::{pipeline_elem_ty, vec_elem_ty, DeclaredTypes, TryKind, VarTy};
+use crate::verify::expr_ty::{DeclaredTypes, TryKind, VarTy, pipeline_elem_ty, vec_elem_ty};
 use std::collections::VecDeque;
 
 // PART 0A-0: REAL `?` (`Expr::Try`) PROPAGATION LOWERING FOR `Option<T>` / `Result<T, E>`
@@ -707,21 +707,20 @@ fn lower_try_expr(
             // Both interpreter contracts and guards inserted for unchecked
             // callers execute ordinary reads. No view handle is materialized.
             use crate::verify::expr_ty::{view_projection_ty, view_receiver};
-            if let Some(name) = view_receiver(receiver, method, args) {
-                if locals
+            if let Some(name) = view_receiver(receiver, method, args)
+                && locals
                     .get(name)
                     .and_then(Option::as_ref)
                     .and_then(|ty| view_projection_ty(types, ty, method))
                     .is_some()
-                {
-                    *e = Expr::MethodCall {
-                        receiver: name.to_owned(),
-                        method: std::mem::take(method),
-                        args: std::mem::take(args),
-                        span: *span,
-                    };
-                    return;
-                }
+            {
+                *e = Expr::MethodCall {
+                    receiver: name.to_owned(),
+                    method: std::mem::take(method),
+                    args: std::mem::take(args),
+                    span: *span,
+                };
+                return;
             }
             lower_try_expr(receiver, ret, types, locals, pass);
             if method == "len"
@@ -1888,13 +1887,11 @@ fn lower_ergo_block(
                         ..
                     },
                 )) = instructions(&mut out).next_back()
+                    && let ("with_capacity", [capacity]) = (method.as_str(), args.as_mut_slice())
+                    && capacity.expr == len
                 {
-                    if let ("with_capacity", [capacity]) = (method.as_str(), args.as_mut_slice()) {
-                        if capacity.expr == len {
-                            capacity.expr = Expr::Var(len_name.clone(), s);
-                            before_loop = at;
-                        }
-                    }
+                    capacity.expr = Expr::Var(len_name.clone(), s);
+                    before_loop = at;
                 }
                 let len = Stmt::Let {
                     mutable: false,

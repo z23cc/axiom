@@ -215,25 +215,29 @@ pub(super) fn reuse_vector(
     if !is_scratch_iteration(inner, outer, index) {
         return;
     }
-    let [Stmt::Let {
-        name,
-        value:
-            Expr::MethodCall {
-                receiver,
-                method,
-                args,
-                ..
-            },
-        ..
-    }, .., Stmt::ExprStmt {
-        expr:
-            Expr::MethodCall {
-                receiver: dropped,
-                method: drop_method,
-                ..
-            },
-        ..
-    }] = &inner.stmts[..]
+    let [
+        Stmt::Let {
+            name,
+            value:
+                Expr::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                    ..
+                },
+            ..
+        },
+        ..,
+        Stmt::ExprStmt {
+            expr:
+                Expr::MethodCall {
+                    receiver: dropped,
+                    method: drop_method,
+                    ..
+                },
+            ..
+        },
+    ] = &inner.stmts[..]
     else {
         return;
     };

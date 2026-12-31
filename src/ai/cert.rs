@@ -9,11 +9,11 @@
 //! Certificate Metadata in a single closed-loop call.
 
 use crate::acp::FullCheckReport;
-use crate::ai::evidence::{error_count, fuzz_executed, run_tests, TestRun};
+use crate::ai::evidence::{TestRun, error_count, fuzz_executed, run_tests};
 use crate::ai::program::Program;
 use crate::ast::{Item, Module};
 use crate::autofix::auto_fix;
-use crate::fuzzer::{fuzz_module, FuzzStatus};
+use crate::fuzzer::{FuzzStatus, fuzz_module};
 use crate::json;
 use crate::oracle::explain_module_perf;
 use crate::sha256::sha256_hex;
@@ -534,22 +534,21 @@ pub fn verify_loop(
     }
 
     // Phase 2: Spec-Driven Whole-Module Synthesis if any typed holes remain
-    if cur_src.contains('?') {
-        if let Ok(probe) = program.load(&cur_src) {
-            let chk_probe = crate::check::check_module(probe.whole());
-            if !chk_probe.holes.is_empty() {
-                if let Ok(srep) = synth(program, &cur_src) {
-                    if !srep.synthesized_fns.is_empty() {
-                        synth_applied = srep.synthesized_fns;
-                        cur_src = srep.synthesized_source;
-                        phases.push(format!(
-                            "spec_synth: synthesized {} fn(s) {:?}",
-                            synth_applied.len(),
-                            synth_applied
-                        ));
-                    }
-                }
-            }
+    if cur_src.contains('?')
+        && let Ok(probe) = program.load(&cur_src)
+    {
+        let chk_probe = crate::check::check_module(probe.whole());
+        if !chk_probe.holes.is_empty()
+            && let Ok(srep) = synth(program, &cur_src)
+            && !srep.synthesized_fns.is_empty()
+        {
+            synth_applied = srep.synthesized_fns;
+            cur_src = srep.synthesized_source;
+            phases.push(format!(
+                "spec_synth: synthesized {} fn(s) {:?}",
+                synth_applied.len(),
+                synth_applied
+            ));
         }
     }
 

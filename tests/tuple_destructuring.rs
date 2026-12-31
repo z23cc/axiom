@@ -1,6 +1,5 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 fn program(body: &str) -> String {
     format!("module m\nfn main() -> u64 {{ {body} }}\n")

@@ -18,10 +18,12 @@ fn bounded(n: u64, cap: u64) -> u64
 fn newly_verified(source: &str) {
     let report = infer_specs_source(source).unwrap();
     assert_eq!((report.proven_before, report.proven_after), (0, 1));
-    assert!(report
-        .inferred
-        .iter()
-        .all(|c| c.kind == "invariant" && c.z3_proven));
+    assert!(
+        report
+            .inferred
+            .iter()
+            .all(|c| c.kind == "invariant" && c.z3_proven)
+    );
     let generated = report.annotated_source;
     assert!(generated.starts_with(source.split_once("i <= n }").unwrap().0));
     assert!(generated.contains("invariant { i <= n }"));

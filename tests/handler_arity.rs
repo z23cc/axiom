@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 
 fn check(source: &str, exit: i32) -> serde_json::Value {
     let (out, _) = support::cli(source, &["check", "--json"], exit);

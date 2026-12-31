@@ -10,11 +10,11 @@ use crate::ast::*;
 use crate::json;
 use crate::opt::generic_fns::source_callee;
 use crate::runtime::inputs::NoInput;
-use crate::runtime::sweep::{seed_of, Subject};
+use crate::runtime::sweep::{Subject, seed_of};
 use crate::runtime::{Interpreter, Outcome, RuntimeFault};
 use crate::smt::{Counterexample, FnVerification, VerifyStatus};
 use std::collections::{BTreeMap, BTreeSet};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 /// The inputs for one function, and the steps of the interpreter for one run and for all of them.
@@ -209,7 +209,7 @@ fn breaks_a_proof(fault: &RuntimeFault) -> bool {
 /// Shrinking compares the interpreter's exact faults. Recover the expression only
 /// after it finishes, using the body of the function as it ran and as written.
 fn source_fault(m: &Module, vm: &Interpreter, entry: &str, text: String) -> String {
-    use crate::smt::index::{walk_block, Node};
+    use crate::smt::index::{Node, walk_block};
     if !text.contains("__ax_") && !text.contains("__drop") {
         return crate::smt::with_source_names(&text);
     }

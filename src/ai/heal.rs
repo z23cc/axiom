@@ -15,16 +15,16 @@ use crate::acp;
 use crate::ai::evidence;
 use crate::ai::program::Program;
 use crate::ast::{Item, Module};
-use crate::autofix::{auto_fix, auto_fix_source, AutoFixReport};
+use crate::autofix::{AutoFixReport, auto_fix, auto_fix_source};
 use crate::check::check_module;
 use crate::frontend::namespaces::merge_namespaced_modules_with_aliases;
 use crate::infer_specs::{
-    infer_file, infer_module, own_modules, project_inferred_specs_to_files, InferredClause,
+    InferredClause, infer_file, infer_module, own_modules, project_inferred_specs_to_files,
 };
 use crate::json::{self, esc};
-use crate::mem_profile::{profile_memory_module, MemProfileReport};
+use crate::mem_profile::{MemProfileReport, profile_memory_module};
 use crate::parser::parse_module;
-use crate::rewrite::{write_sources, SourceChange};
+use crate::rewrite::{SourceChange, write_sources};
 use crate::smt::{FnVerification, VerifyStatus};
 use crate::workspace::load_workspace;
 use std::collections::{BTreeMap, BTreeSet};

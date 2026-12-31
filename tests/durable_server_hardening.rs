@@ -4,7 +4,7 @@ use axiom::codegen_wasm::{emit_wasm_module, emit_wasm_module_with_str_abi};
 use axiom::durable_sqlite::generate_schema_sql;
 use axiom::fmt::format_module;
 use axiom::parser::parse_module;
-use axiom::server::{start_server_background, RunningServer};
+use axiom::server::{RunningServer, start_server_background};
 use axiom::smt::VerifyStatus;
 use axiom::tier_split::split_fullstack;
 use std::collections::BTreeMap;
@@ -97,9 +97,11 @@ fn schema_sql_resolves_aliases_and_rejects_unsupported_columns() {
         assert!(ddl.contains(column), "{ddl}");
     }
     let bad = module("@server durable table T { data: Option<u64> }");
-    assert!(!generate_schema_sql(&bad)
-        .to_uppercase()
-        .contains("CREATE TABLE"));
+    assert!(
+        !generate_schema_sql(&bad)
+            .to_uppercase()
+            .contains("CREATE TABLE")
+    );
 }
 
 #[cfg(not(feature = "sqlite"))]
@@ -339,14 +341,18 @@ fn hard(s: str, n: u64) -> u64 requires { n < 5 } ensures |r| { r == Str.len(Str
     let m = parse_module(src).unwrap();
     let report = analyze_module(&m);
     assert!(!report.tier0.has_errors(), "{:?}", report.tier0.diagnostics);
-    assert!(report
-        .tier1
-        .iter()
-        .all(|v| v.status != VerifyStatus::ProofFailed));
-    assert!(report
-        .tier1
-        .iter()
-        .any(|v| v.status == VerifyStatus::FallbackSim));
+    assert!(
+        report
+            .tier1
+            .iter()
+            .all(|v| v.status != VerifyStatus::ProofFailed)
+    );
+    assert!(
+        report
+            .tier1
+            .iter()
+            .any(|v| v.status == VerifyStatus::FallbackSim)
+    );
     assert!(!report.allows_codegen());
 
     let split_err = split_fullstack(&m).unwrap_err();
@@ -456,7 +462,7 @@ mod sqlite {
     use axiom::durable_sqlite::SqliteStore;
     use axiom::runtime::{Interpreter, Value};
     use axiom::tier_split::write_split_bundle;
-    use serde_json::{json, Value as Json};
+    use serde_json::{Value as Json, json};
     use std::collections::HashSet;
     use std::io::{ErrorKind, Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
@@ -1835,7 +1841,9 @@ mod sqlite {
         db.open().exec(old).unwrap();
         let error = db.refusal(files);
         for (owner, reason) in owners {
-            let text = format!("If the rows of `T` belong to `{owner}`, change the columns first, because `T` has another schema: {reason}.");
+            let text = format!(
+                "If the rows of `T` belong to `{owner}`, change the columns first, because `T` has another schema: {reason}."
+            );
             assert!(error.contains(&text), "{error}");
             let rename = format!("RENAME TO \"{owner}\"");
             assert!(!error.contains(&rename), "{error}");
@@ -2385,7 +2393,10 @@ fn shared_helper(x: u64) -> u64 { x +% 1 }
             ),
         ] {
             let err = split_fullstack(&parse_module(src).unwrap()).unwrap_err();
-            assert!(err.contains("requires") && err.contains("amt"), "{kind}: {err}");
+            assert!(
+                err.contains("requires") && err.contains("amt"),
+                "{kind}: {err}"
+            );
         }
     }
 

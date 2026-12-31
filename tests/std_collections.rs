@@ -1,6 +1,5 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 // Each failure returns a distinct code so the same program can diagnose every backend.
 const SOURCE: &str = r#"pure module collection_checks

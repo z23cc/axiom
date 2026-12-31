@@ -121,12 +121,11 @@ impl<'a> Interpreter<'a> {
                 if let Some(prev) = saved {
                     env.insert(tmp_name, prev);
                 }
-                if res.is_ok() {
-                    if let (Some((root, fields)), Some(new_val)) =
+                if res.is_ok()
+                    && let (Some((root, fields)), Some(new_val)) =
                         (extract_mut_target(receiver), updated)
-                    {
-                        write_back_mut_target(env, &root, &fields, new_val);
-                    }
+                {
+                    write_back_mut_target(env, &root, &fields, new_val);
                 }
                 res
             }
@@ -198,27 +197,27 @@ impl<'a> Interpreter<'a> {
         env: &mut BTreeMap<String, Value>,
     ) -> Result<Value, RuntimeFault> {
         let v = self.eval_expr(inner, env)?;
-        if let Value::Variant(ref ts, ref variant, ref fields) = v {
-            if let Some(kind) = self.types.classify_try_ty(&TypeExpr::Named(ts.clone())) {
-                match (kind, variant.as_str()) {
-                    (crate::verify::expr_ty::TryKind::Option { some_field, .. }, "Some") => {
-                        if let Some(val) = fields.get(&some_field) {
-                            return Ok(val.clone());
-                        }
+        if let Value::Variant(ref ts, ref variant, ref fields) = v
+            && let Some(kind) = self.types.classify_try_ty(&TypeExpr::Named(ts.clone()))
+        {
+            match (kind, variant.as_str()) {
+                (crate::verify::expr_ty::TryKind::Option { some_field, .. }, "Some") => {
+                    if let Some(val) = fields.get(&some_field) {
+                        return Ok(val.clone());
                     }
-                    (crate::verify::expr_ty::TryKind::Option { .. }, "None") => {
-                        return Err(RuntimeFault::ReturnFromExpr(Box::new(v)));
-                    }
-                    (crate::verify::expr_ty::TryKind::Result { ok_field, .. }, "Ok") => {
-                        if let Some(val) = fields.get(&ok_field) {
-                            return Ok(val.clone());
-                        }
-                    }
-                    (crate::verify::expr_ty::TryKind::Result { .. }, "Err") => {
-                        return Err(RuntimeFault::ReturnFromExpr(Box::new(v)));
-                    }
-                    _ => {}
                 }
+                (crate::verify::expr_ty::TryKind::Option { .. }, "None") => {
+                    return Err(RuntimeFault::ReturnFromExpr(Box::new(v)));
+                }
+                (crate::verify::expr_ty::TryKind::Result { ok_field, .. }, "Ok") => {
+                    if let Some(val) = fields.get(&ok_field) {
+                        return Ok(val.clone());
+                    }
+                }
+                (crate::verify::expr_ty::TryKind::Result { .. }, "Err") => {
+                    return Err(RuntimeFault::ReturnFromExpr(Box::new(v)));
+                }
+                _ => {}
             }
         }
         Ok(v)
@@ -268,13 +267,13 @@ impl<'a> Interpreter<'a> {
         let mut sv = self.eval_expr(scrutinee, env)?;
         // Source patterns see the member itself. Only generated drop and retain
         // matches inspect the synthetic enum that the drop pass works with.
-        if let Some(Pattern::Variant { typestate, .. }) = arms.first().map(|arm| &arm.pattern) {
-            if crate::opt::unions::is_union_name(typestate) {
-                let Some(tagged) = self.tag_for_cleanup(typestate, arms, sv) else {
-                    return Ok(Value::Unit);
-                };
-                sv = tagged;
-            }
+        if let Some(Pattern::Variant { typestate, .. }) = arms.first().map(|arm| &arm.pattern)
+            && crate::opt::unions::is_union_name(typestate)
+        {
+            let Some(tagged) = self.tag_for_cleanup(typestate, arms, sv) else {
+                return Ok(Value::Unit);
+            };
+            sv = tagged;
         }
         fn match_pattern(
             pat: &Pattern,
@@ -369,10 +368,10 @@ impl<'a> Interpreter<'a> {
                                   arm_env: &BTreeMap<String, Value>,
                                   bound: &[String]| {
                     for (k, v) in env.iter_mut() {
-                        if !bound.iter().any(|b| b == k) {
-                            if let Some(updated) = arm_env.get(k) {
-                                *v = updated.clone();
-                            }
+                        if !bound.iter().any(|b| b == k)
+                            && let Some(updated) = arm_env.get(k)
+                        {
+                            *v = updated.clone();
                         }
                     }
                 };
@@ -619,10 +618,10 @@ impl<'a> Interpreter<'a> {
         let mut mut_targets: Vec<(usize, String, Vec<String>)> = Vec::new();
         for (idx, a) in args.iter().enumerate() {
             evaluated.push(self.eval_expr(&a.expr, env)?);
-            if a.mode == ParamMode::Mut {
-                if let Some((root, fields)) = extract_mut_target(&a.expr) {
-                    mut_targets.push((idx, root, fields));
-                }
+            if a.mode == ParamMode::Mut
+                && let Some((root, fields)) = extract_mut_target(&a.expr)
+            {
+                mut_targets.push((idx, root, fields));
             }
         }
         let external = self
@@ -648,12 +647,12 @@ impl<'a> Interpreter<'a> {
             let signature = signature.expect("`Interpreter::new` resolves the C types");
             let params = external.params.iter().zip(&signature.params);
             for (arg, (p, c)) in evaluated.iter_mut().zip(params) {
-                if let (Some(n), Some((least, most))) = (arg.as_i128(), c.range()) {
-                    if n < least.into() || n > most.into() {
-                        return Err(RuntimeFault::Overflow(format!(
-                            "{n} does not fit the C type of a parameter of `{symbol}`"
-                        )));
-                    }
+                if let (Some(n), Some((least, most))) = (arg.as_i128(), c.range())
+                    && (n < least.into() || n > most.into())
+                {
+                    return Err(RuntimeFault::Overflow(format!(
+                        "{n} does not fit the C type of a parameter of `{symbol}`"
+                    )));
                 }
                 *arg = self.conform(arg.clone(), &p.ty);
             }

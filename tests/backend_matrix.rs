@@ -1,9 +1,8 @@
 //! Each row runs one Axiom program with an independent integer oracle.
 //! Keep one test per backend so a failure doesn't hide the other results.
 
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -111,7 +110,7 @@ fn interpreter_console(source: &str) -> (Vec<String>, String) {
 }
 
 macro_rules! case {
-    ($name:ident, $expected:expr, $source:literal) => {
+    ($name:ident, $expected:expr_2021, $source:literal) => {
         mod $name {
             const SOURCE: &str = $source;
 

@@ -17,7 +17,7 @@ work=$(mktemp -d)
 cp examples/stable_indices/argsort.ax "$work/sort.ax"
 target/debug/axiom infer-specs "$work/sort.ax" --write --json
 target/debug/axiom check "$work/sort.ax" --json --no-cache
-cargo test --locked --test stable_indices
+cargo test --locked --test optimization -- stable_indices::
 ```
 
 ## What the contracts mean

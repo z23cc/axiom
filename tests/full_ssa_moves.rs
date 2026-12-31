@@ -1,7 +1,7 @@
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
-mod support;
+use crate::support;
 
-use axiom::ssa::{lower_and_optimize_module, SsaOp};
+use axiom::ssa::{SsaOp, lower_and_optimize_module};
 
 const SORT: &str = r#"module moves
 fn sort(mut v: Vec<u64>, lo: u64, hi: u64) {

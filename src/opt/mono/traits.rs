@@ -149,10 +149,10 @@ fn infer_named_ty(
                 return Some(receiver.clone());
             }
             if let Some(rty) = var_tys.get(receiver) {
-                if method == "recv" {
-                    if let Some(et) = crate::verify::check::parse_channel_elem_ty(rty) {
-                        return unwrap_named_ty(&et);
-                    }
+                if method == "recv"
+                    && let Some(et) = crate::verify::check::parse_channel_elem_ty(rty)
+                {
+                    return unwrap_named_ty(&et);
                 }
                 if method == "get" {
                     if let Some((_, vt)) = crate::verify::check::parse_map_kv_tys(rty) {
@@ -163,16 +163,16 @@ fn infer_named_ty(
                         return Some(inner.trim().to_string());
                     }
                 }
-                if let Some((mangled, _)) = impl_methods.get(&(rty.clone(), method.clone())) {
-                    if let Some(rt) = fn_ret_types.get(mangled).and_then(unwrap_named_ty) {
-                        return Some(rt);
-                    }
-                }
-            }
-            if let Some((mangled, None)) = impl_methods.get(&(receiver.clone(), method.clone())) {
-                if let Some(rt) = fn_ret_types.get(mangled).and_then(unwrap_named_ty) {
+                if let Some((mangled, _)) = impl_methods.get(&(rty.clone(), method.clone()))
+                    && let Some(rt) = fn_ret_types.get(mangled).and_then(unwrap_named_ty)
+                {
                     return Some(rt);
                 }
+            }
+            if let Some((mangled, None)) = impl_methods.get(&(receiver.clone(), method.clone()))
+                && let Some(rt) = fn_ret_types.get(mangled).and_then(unwrap_named_ty)
+            {
+                return Some(rt);
             }
             None
         }
@@ -180,10 +180,10 @@ fn infer_named_ty(
             receiver, method, ..
         } => {
             let rty = infer_named_ty(receiver, var_tys, impl_methods, fn_ret_types, struct_fields)?;
-            if method == "recv" {
-                if let Some(et) = crate::verify::check::parse_channel_elem_ty(&rty) {
-                    return unwrap_named_ty(&et);
-                }
+            if method == "recv"
+                && let Some(et) = crate::verify::check::parse_channel_elem_ty(&rty)
+            {
+                return unwrap_named_ty(&et);
             }
             if method == "get" {
                 if let Some((_, vt)) = crate::verify::check::parse_map_kv_tys(&rty) {
@@ -193,10 +193,10 @@ fn infer_named_ty(
                     return Some(inner.trim().to_string());
                 }
             }
-            if let Some((mangled, _)) = impl_methods.get(&(rty, method.clone())) {
-                if let Some(rt) = fn_ret_types.get(mangled).and_then(unwrap_named_ty) {
-                    return Some(rt);
-                }
+            if let Some((mangled, _)) = impl_methods.get(&(rty, method.clone()))
+                && let Some(rt) = fn_ret_types.get(mangled).and_then(unwrap_named_ty)
+            {
+                return Some(rt);
             }
             None
         }
@@ -231,12 +231,11 @@ fn infer_named_ty(
                         }
                     }
                 }
-                if let Some(tail) = blk.tail.as_deref() {
-                    if let Some(n) =
+                if let Some(tail) = blk.tail.as_deref()
+                    && let Some(n) =
                         infer_named_ty(tail, &local_tys, impl_methods, fn_ret_types, struct_fields)
-                    {
-                        return Some(n);
-                    }
+                {
+                    return Some(n);
                 }
             }
             None
@@ -425,28 +424,27 @@ fn rewrite_trait_calls_expr(
                     struct_fields,
                 );
             }
-            if let Some(tname) = var_tys.get(receiver) {
-                if let Some((mangled, self_mode)) =
+            if let Some(tname) = var_tys.get(receiver)
+                && let Some((mangled, self_mode)) =
                     impl_methods.get(&(tname.clone(), method.clone()))
-                {
-                    let s = *span;
-                    let mut new_args =
-                        Vec::with_capacity(args.len() + usize::from(self_mode.is_some()));
-                    if let Some(mode) = *self_mode {
-                        new_args.push(CallArg {
-                            mode,
-                            expr: Expr::Var(receiver.clone(), s),
-                            span: s,
-                        });
-                    }
-                    new_args.extend(args.clone());
-                    *expr = Expr::Call {
-                        callee: mangled.clone(),
-                        args: new_args,
+            {
+                let s = *span;
+                let mut new_args =
+                    Vec::with_capacity(args.len() + usize::from(self_mode.is_some()));
+                if let Some(mode) = *self_mode {
+                    new_args.push(CallArg {
+                        mode,
+                        expr: Expr::Var(receiver.clone(), s),
                         span: s,
-                    };
-                    return;
+                    });
                 }
+                new_args.extend(args.clone());
+                *expr = Expr::Call {
+                    callee: mangled.clone(),
+                    args: new_args,
+                    span: s,
+                };
+                return;
             }
             if let Some((mangled, None)) = impl_methods.get(&(receiver.clone(), method.clone())) {
                 let s = *span;
@@ -475,25 +473,24 @@ fn rewrite_trait_calls_expr(
             }
             if let Some(tname) =
                 infer_named_ty(receiver, var_tys, impl_methods, fn_ret_types, struct_fields)
+                && let Some((mangled, self_mode)) = impl_methods.get(&(tname, method.clone()))
             {
-                if let Some((mangled, self_mode)) = impl_methods.get(&(tname, method.clone())) {
-                    let s = *span;
-                    let mut new_args =
-                        Vec::with_capacity(args.len() + usize::from(self_mode.is_some()));
-                    if let Some(mode) = *self_mode {
-                        new_args.push(CallArg {
-                            mode,
-                            expr: (**receiver).clone(),
-                            span: s,
-                        });
-                    }
-                    new_args.extend(args.clone());
-                    *expr = Expr::Call {
-                        callee: mangled.clone(),
-                        args: new_args,
+                let s = *span;
+                let mut new_args =
+                    Vec::with_capacity(args.len() + usize::from(self_mode.is_some()));
+                if let Some(mode) = *self_mode {
+                    new_args.push(CallArg {
+                        mode,
+                        expr: (**receiver).clone(),
                         span: s,
-                    };
+                    });
                 }
+                new_args.extend(args.clone());
+                *expr = Expr::Call {
+                    callee: mangled.clone(),
+                    args: new_args,
+                    span: s,
+                };
             }
         }
         Expr::Binary { lhs, rhs, .. } => {

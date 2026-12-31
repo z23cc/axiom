@@ -1,8 +1,7 @@
 //! A closure is called wherever an expression can be, with the same value on every engine.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{agree, refused, runs, wasm_main, ALL, ENGINES};
+use crate::engines;
+use crate::support;
+use engines::{ALL, ENGINES, agree, refused, runs, wasm_main};
 use std::time::{Duration, Instant};
 use support::cli;
 
@@ -114,8 +113,16 @@ fn a_closure_is_called_in_a_struct_and_a_variant() {
 #[test]
 fn a_closure_is_called_in_a_match() {
     all_give(&[
-        ("u64", "let g = |x| x + 1; match 1 { 1 => g(1), _ => 0 }", "2"),
-        ("u64", "let g = |x| x + 1; match g(1) { 2 => 5, _ => 0 }", "5"),
+        (
+            "u64",
+            "let g = |x| x + 1; match 1 { 1 => g(1), _ => 0 }",
+            "2",
+        ),
+        (
+            "u64",
+            "let g = |x| x + 1; match g(1) { 2 => 5, _ => 0 }",
+            "5",
+        ),
         // The type of the argument is of the field that the pattern binds.
         (
             "str",
@@ -220,7 +227,9 @@ fn a_loop_sees_what_a_closure_changes_in_every_place() {
     const G: &str = "let mut v = [1]; let g = |x| if x < 9 { v.push(x); x } else { 0 }; let mut r = 0; for i in 0..3 {";
     let of_v = |inner: &str| format!("{G} {inner} r = r * 10 + size(v); }} r");
     let of_pipeline = |call: &str| {
-        format!("let w = [1]; let mut v = [1]; let g = |x| if x < 9 {{ v.push(x); x }} else {{ 0 }}; let mut r = 0; for i in 0..3 {{ {call} r = r * 10 + size(v); }} r")
+        format!(
+            "let w = [1]; let mut v = [1]; let g = |x| if x < 9 {{ v.push(x); x }} else {{ 0 }}; let mut r = 0; for i in 0..3 {{ {call} r = r * 10 + size(v); }} r"
+        )
     };
     let bodies = [
         of_v(r#"let s = f"{g(i)}";"#),
@@ -738,14 +747,24 @@ fn a_closure_can_call_a_generic_function() {
     for (own, ty, body, value) in [
         ("", "u64", "[1, 2, 3].map(|x| id(x)).sum()", "6"),
         ("", "u64", "let f = |x| id(x); f(6)", "6"),
-        ("fn call(f: fn(u64) -> u64) -> u64 { f(6) }", "u64", "call(|x| id(x))", "6"),
+        (
+            "fn call(f: fn(u64) -> u64) -> u64 { f(6) }",
+            "u64",
+            "call(|x| id(x))",
+            "6",
+        ),
         (
             "fn some(x: u64) -> Option<u64> { new Option<u64>.Some { value: x } }",
             "u64",
             "[6].map(|z| some(z).map(|w| w + 1).unwrap_or(0)).sum()",
             "7",
         ),
-        (bx, "u64", "let p = new Bx<u64> { v: 1 }; [1, 2, 3].map(|x| id(x) + p.v).sum()", "9"),
+        (
+            bx,
+            "u64",
+            "let p = new Bx<u64> { v: 1 }; [1, 2, 3].map(|x| id(x) + p.v).sum()",
+            "9",
+        ),
         // 4 + 3 letters
         (
             bx,
@@ -761,10 +780,20 @@ fn a_closure_can_call_a_generic_function() {
             "1",
         ),
         // -10 + 2 + 4 + 6
-        (bx, "i64", "[1, 2, 3].fold(-10, |a, x| a + half(id(x) * 4))", "2"),
+        (
+            bx,
+            "i64",
+            "[1, 2, 3].fold(-10, |a, x| a + half(id(x) * 4))",
+            "2",
+        ),
         (bx, "u64", "let g = |x| half(x); 7", "7"),
         (bx, "i64", "let g = |x| half(x); g(-8) + ap(-4, g)", "-6"),
-        (bx, "i64", "let g = |x| half(x); if g(-8) < -3 { g(-6) } else { g(-2) }", "-3"),
+        (
+            bx,
+            "i64",
+            "let g = |x| half(x); if g(-8) < -3 { g(-6) } else { g(-2) }",
+            "-3",
+        ),
         // -100, -50, -25, -12, -6, -3
         (
             bx,
@@ -787,7 +816,12 @@ fn a_closure_can_call_a_generic_function() {
         // What the closure returns has a sign, because its argument has one.
         (bx, "i64", "let g = |x, y| x + y; half(g(1, -7))", "-3"),
         (bx, "i64", "let g = |x| -1 + x; half(g(-6))", "-3"),
-        (bx, "i64", "let g = |x| if x > 3 { x } else { -1 }; let a = id(g(2)); a / 2 - 3", "-3"),
+        (
+            bx,
+            "i64",
+            "let g = |x| if x > 3 { x } else { -1 }; let a = id(g(2)); a / 2 - 3",
+            "-3",
+        ),
         // h(-2) = g(g(-2)) - 100 = g(2) - 100 = -94
         (
             bx,

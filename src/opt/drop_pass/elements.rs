@@ -10,7 +10,7 @@
 //! does. So an element with a `drop` of the program is borrowed, and its copies have no share.
 
 use super::*;
-use crate::opt::generic_fns::{lookup, Env};
+use crate::opt::generic_fns::{Env, lookup};
 use crate::opt::scoped::ScopedWalk;
 use crate::verify::check::parse_map_kv_tys;
 

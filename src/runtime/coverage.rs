@@ -1,13 +1,13 @@
 //! Inventory source sites before lowering to include untaken branches and unused functions.
 use crate::ast::{Expr, Item, Span, Stmt};
-use crate::smt::index::{walk_block, Node};
+use crate::smt::index::{Node, walk_block};
 use crate::workspace::LoadedWorkspace;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
-use std::mem::{discriminant, Discriminant};
+use std::mem::{Discriminant, discriminant};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone)]
 pub struct Coverage(Arc<Inventory>);

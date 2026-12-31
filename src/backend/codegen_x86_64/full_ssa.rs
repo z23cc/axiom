@@ -66,12 +66,13 @@ impl X86Emitter {
                 let base = layout.val_offs[pid];
                 for k in 0..w {
                     if arg_idx < 6 {
-                        if w == 1 && k == 0 {
-                            if let Some(preg) = self.reg_cache.pin_on_def(*pid) {
-                                self.emit_mov_rr(preg, X86_ARG_REGS[arg_idx]);
-                                arg_idx += 1;
-                                continue;
-                            }
+                        if w == 1
+                            && k == 0
+                            && let Some(preg) = self.reg_cache.pin_on_def(*pid)
+                        {
+                            self.emit_mov_rr(preg, X86_ARG_REGS[arg_idx]);
+                            arg_idx += 1;
+                            continue;
                         }
                         self.emit_store_rbp_neg_argreg(base - k * 8, arg_idx);
                     } else {
@@ -312,15 +313,15 @@ impl X86Emitter {
         for step in crate::backend::layout::plan_parallel_phi_moves(moves) {
             match step {
                 crate::backend::layout::PhiCopyStep::Move { src, dst, word } => {
-                    if word == 0 {
-                        if let (Some(rs), Some(rd)) = (
+                    if word == 0
+                        && let (Some(rs), Some(rd)) = (
                             self.reg_cache.pinned_reg(src),
                             self.reg_cache.pinned_reg(dst),
-                        ) {
-                            self.emit_mov_rr(rd, rs);
-                            self.reg_cache.hits += 1;
-                            continue;
-                        }
+                        )
+                    {
+                        self.emit_mov_rr(rd, rs);
+                        self.reg_cache.hits += 1;
+                        continue;
                     }
                     self.emit_load_val_word_rax(layout, src, word);
                     self.emit_store_val_word_rax(layout, dst, word);

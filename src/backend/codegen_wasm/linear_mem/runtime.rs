@@ -380,7 +380,7 @@ pub(super) fn emit_wasm_runtime_call(
             code.push(0x42);
             write_i64_sleb(code, empty_addr as i64);
             code.push(0x05); // else
-                             // clamped_end = if end > len { len } else { end }
+            // clamped_end = if end > len { len } else { end }
             code.push(0x20);
             write_u32_leb(code, sc.i64a); // len
             get(&args[2].1, code)?; // end

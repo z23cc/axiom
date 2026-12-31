@@ -1,5 +1,5 @@
 use super::{CommitError, Files, SessionProgram, Snapshot, Workspace};
-use crate::frontend::workspace::{parse_import_spec, ImportMap, IndexedFile, Sources};
+use crate::frontend::workspace::{ImportMap, IndexedFile, Sources, parse_import_spec};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
@@ -142,13 +142,13 @@ impl Workspace {
         let mut disk = disk.lock().expect("disk lock poisoned");
         let head = self.head.lock().expect("workspace lock poisoned");
         let snapshot = &head.snapshot;
-        if let Some(expected) = expected_head {
-            if expected != snapshot.revision() {
-                return Err(CommitError::StaleHead {
-                    expected,
-                    actual: snapshot.revision(),
-                });
-            }
+        if let Some(expected) = expected_head
+            && expected != snapshot.revision()
+        {
+            return Err(CommitError::StaleHead {
+                expected,
+                actual: snapshot.revision(),
+            });
         }
         let written = disk.write(snapshot).map_err(CommitError::Storage)?;
         Ok((snapshot.clone(), written))

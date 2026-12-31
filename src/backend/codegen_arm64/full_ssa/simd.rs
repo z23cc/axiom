@@ -19,12 +19,12 @@ impl Arm64Emitter {
         let ret_f64 = if let Some((_, rf)) =
             crate::backend::jit_rt::lookup_jit_runtime_symbol(callee)
         {
-            if let Some(exp) = expected_ret_f64 {
-                if exp != rf {
-                    return Err(format!(
-                        "`--jit` ARM64 extern fn `{callee}` return ABI mismatch with built-in runtime symbol"
-                    ));
-                }
+            if let Some(exp) = expected_ret_f64
+                && exp != rf
+            {
+                return Err(format!(
+                    "`--jit` ARM64 extern fn `{callee}` return ABI mismatch with built-in runtime symbol"
+                ));
             }
             rf
         } else if self.obj_mode {

@@ -199,25 +199,24 @@ fn sroa_local_structs(ssa: &mut SsaFn, structs: &HashMap<&str, &StructDef>) -> b
     let mut cands: BTreeMap<ValueId, (String, Vec<(TypeExpr, SsaType)>)> = BTreeMap::new();
     for bb in &ssa.blocks {
         for inst in &bb.insts {
-            if let SsaOp::Alloca(aty) = &inst.op {
-                if let TypeExpr::Named(sname) = unwrap_ty(aty) {
-                    if let Some(sdef) = structs.get(sname.as_str()) {
-                        if !sdef.fields.is_empty() && sdef.fields.len() <= 8 {
-                            let mut f_tys = Vec::with_capacity(sdef.fields.len());
-                            let mut ok = true;
-                            for f in &sdef.fields {
-                                if let Some(pair) = scalar_ssa_ty(&f.ty) {
-                                    f_tys.push(pair);
-                                } else {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            if ok {
-                                cands.insert(inst.id, (sname, f_tys));
-                            }
-                        }
+            if let SsaOp::Alloca(aty) = &inst.op
+                && let TypeExpr::Named(sname) = unwrap_ty(aty)
+                && let Some(sdef) = structs.get(sname.as_str())
+                && !sdef.fields.is_empty()
+                && sdef.fields.len() <= 8
+            {
+                let mut f_tys = Vec::with_capacity(sdef.fields.len());
+                let mut ok = true;
+                for f in &sdef.fields {
+                    if let Some(pair) = scalar_ssa_ty(&f.ty) {
+                        f_tys.push(pair);
+                    } else {
+                        ok = false;
+                        break;
                     }
+                }
+                if ok {
+                    cands.insert(inst.id, (sname, f_tys));
                 }
             }
         }
@@ -398,46 +397,21 @@ fn sroa_local_structs(ssa: &mut SsaFn, structs: &HashMap<&str, &StructDef>) -> b
                 }
                 continue;
             }
-            if let Some(&(aid, fidx)) = field_addrs.get(&inst.id) {
-                if eligible.contains_key(&aid) {
-                    remap.insert(inst.id, field_allocas[&aid][fidx]);
-                    continue;
-                }
+            if let Some(&(aid, fidx)) = field_addrs.get(&inst.id)
+                && eligible.contains_key(&aid)
+            {
+                remap.insert(inst.id, field_allocas[&aid][fidx]);
+                continue;
             }
-            if let SsaOp::Store { ptr, val } = &inst.op {
-                if let Some((sname, ftys)) = eligible.get(ptr) {
-                    let slots = &field_allocas[ptr];
-                    if let Some((init_name, init_fields)) = struct_init_fields.get(val) {
-                        if init_name == sname && init_fields.len() == ftys.len() {
-                            for (i, &fv) in init_fields.iter().enumerate() {
-                                let sid = ssa.next_val;
-                                ssa.next_val += 1;
-                                new_insts.push(SsaInst {
-                                    id: sid,
-                                    ty: SsaType::Unit,
-                                    op: SsaOp::Store {
-                                        ptr: slots[i],
-                                        val: fv,
-                                    },
-                                    span: inst.span,
-                                });
-                            }
-                            continue;
-                        }
-                    }
-                    for (i, (_, sty)) in ftys.iter().enumerate() {
-                        let fg_id = ssa.next_val;
-                        ssa.next_val += 1;
-                        new_insts.push(SsaInst {
-                            id: fg_id,
-                            ty: sty.clone(),
-                            op: SsaOp::FieldGet {
-                                base: *val,
-                                struct_name: sname.clone(),
-                                field_idx: i,
-                            },
-                            span: inst.span,
-                        });
+            if let SsaOp::Store { ptr, val } = &inst.op
+                && let Some((sname, ftys)) = eligible.get(ptr)
+            {
+                let slots = &field_allocas[ptr];
+                if let Some((init_name, init_fields)) = struct_init_fields.get(val)
+                    && init_name == sname
+                    && init_fields.len() == ftys.len()
+                {
+                    for (i, &fv) in init_fields.iter().enumerate() {
                         let sid = ssa.next_val;
                         ssa.next_val += 1;
                         new_insts.push(SsaInst {
@@ -445,45 +419,70 @@ fn sroa_local_structs(ssa: &mut SsaFn, structs: &HashMap<&str, &StructDef>) -> b
                             ty: SsaType::Unit,
                             op: SsaOp::Store {
                                 ptr: slots[i],
-                                val: fg_id,
+                                val: fv,
                             },
                             span: inst.span,
                         });
                     }
                     continue;
                 }
-            }
-            if let Some(&aid) = loads_of.get(&inst.id) {
-                if let Some((_, ftys)) = eligible.get(&aid) {
-                    let slots = &field_allocas[&aid];
-                    if let Some(used_fields) = load_fields_used.get(&inst.id) {
-                        for &fidx in used_fields {
-                            let snap_id = ssa.next_val;
-                            ssa.next_val += 1;
-                            let (fty, sty) = &ftys[fidx];
-                            new_insts.push(SsaInst {
-                                id: snap_id,
-                                ty: sty.clone(),
-                                op: SsaOp::Load {
-                                    ptr: slots[fidx],
-                                    ty: fty.clone(),
-                                },
-                                span: inst.span,
-                            });
-                            load_snaps.insert((inst.id, fidx), snap_id);
-                        }
-                    }
-                    continue;
+                for (i, (_, sty)) in ftys.iter().enumerate() {
+                    let fg_id = ssa.next_val;
+                    ssa.next_val += 1;
+                    new_insts.push(SsaInst {
+                        id: fg_id,
+                        ty: sty.clone(),
+                        op: SsaOp::FieldGet {
+                            base: *val,
+                            struct_name: sname.clone(),
+                            field_idx: i,
+                        },
+                        span: inst.span,
+                    });
+                    let sid = ssa.next_val;
+                    ssa.next_val += 1;
+                    new_insts.push(SsaInst {
+                        id: sid,
+                        ty: SsaType::Unit,
+                        op: SsaOp::Store {
+                            ptr: slots[i],
+                            val: fg_id,
+                        },
+                        span: inst.span,
+                    });
                 }
+                continue;
+            }
+            if let Some(&aid) = loads_of.get(&inst.id)
+                && let Some((_, ftys)) = eligible.get(&aid)
+            {
+                let slots = &field_allocas[&aid];
+                if let Some(used_fields) = load_fields_used.get(&inst.id) {
+                    for &fidx in used_fields {
+                        let snap_id = ssa.next_val;
+                        ssa.next_val += 1;
+                        let (fty, sty) = &ftys[fidx];
+                        new_insts.push(SsaInst {
+                            id: snap_id,
+                            ty: sty.clone(),
+                            op: SsaOp::Load {
+                                ptr: slots[fidx],
+                                ty: fty.clone(),
+                            },
+                            span: inst.span,
+                        });
+                        load_snaps.insert((inst.id, fidx), snap_id);
+                    }
+                }
+                continue;
             }
             if let SsaOp::FieldGet {
                 base, field_idx, ..
             } = &inst.op
+                && let Some(&snap) = load_snaps.get(&(*base, *field_idx))
             {
-                if let Some(&snap) = load_snaps.get(&(*base, *field_idx)) {
-                    remap.insert(inst.id, snap);
-                    continue;
-                }
+                remap.insert(inst.id, snap);
+                continue;
             }
             new_insts.push(inst);
         }
@@ -497,11 +496,10 @@ fn sroa_local_structs(ssa: &mut SsaFn, structs: &HashMap<&str, &StructDef>) -> b
             if let SsaOp::FieldGet {
                 base, field_idx, ..
             } = &inst.op
+                && let Some(&snap) = load_snaps.get(&(*base, *field_idx))
             {
-                if let Some(&snap) = load_snaps.get(&(*base, *field_idx)) {
-                    remap.insert(inst.id, snap);
-                    return false;
-                }
+                remap.insert(inst.id, snap);
+                return false;
             }
             true
         });
@@ -546,18 +544,18 @@ fn promote_multi_store_scalar_allocas(ssa: &mut SsaFn, protected: &BTreeSet<Valu
     let mut alloca_tys: BTreeMap<ValueId, SsaType> = BTreeMap::new();
     for bb in &ssa.blocks {
         for inst in &bb.insts {
-            if let SsaOp::Alloca(aty) = &inst.op {
-                if !protected.contains(&inst.id) {
-                    let scalar = match unwrap_ty(aty) {
-                        TypeExpr::U64 => Some(SsaType::U64),
-                        TypeExpr::I64 => Some(SsaType::I64),
-                        TypeExpr::F64 => Some(SsaType::F64),
-                        TypeExpr::Bool => Some(SsaType::Bool),
-                        _ => None,
-                    };
-                    if let Some(st) = scalar {
-                        alloca_tys.insert(inst.id, st);
-                    }
+            if let SsaOp::Alloca(aty) = &inst.op
+                && !protected.contains(&inst.id)
+            {
+                let scalar = match unwrap_ty(aty) {
+                    TypeExpr::U64 => Some(SsaType::U64),
+                    TypeExpr::I64 => Some(SsaType::I64),
+                    TypeExpr::F64 => Some(SsaType::F64),
+                    TypeExpr::Bool => Some(SsaType::Bool),
+                    _ => None,
+                };
+                if let Some(st) = scalar {
+                    alloca_tys.insert(inst.id, st);
                 }
             }
         }

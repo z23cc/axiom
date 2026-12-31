@@ -1,8 +1,8 @@
 use super::{Analysis, Head};
 use crate::ast::{Block, Expr, Item, Module};
 use crate::smt::{
-    index::{walk_block, Node},
     VerifyStatus,
+    index::{Node, walk_block},
 };
 use crate::synth::preserves_clauses;
 use std::collections::BTreeMap;
@@ -35,10 +35,10 @@ fn proofs(analysis: &Analysis) -> BTreeMap<String, VerifyStatus> {
 fn assertions(body: &Block) -> Vec<&Expr> {
     let mut checks = Vec::new();
     walk_block(body, &mut |node| {
-        if let Node::Expr(e @ Expr::Call { callee, .. }) = node {
-            if matches!(callee.as_str(), "assert" | "assert_eq") {
-                checks.push(e);
-            }
+        if let Node::Expr(e @ Expr::Call { callee, .. }) = node
+            && matches!(callee.as_str(), "assert" | "assert_eq")
+        {
+            checks.push(e);
         }
     });
     checks
@@ -102,17 +102,16 @@ impl CommitPolicy {
             match item {
                 Item::Fn(f) => {
                     let prior = functions.remove(&f.name);
-                    if self.capability_escalation {
-                        if let Some(cap) = f
+                    if self.capability_escalation
+                        && let Some(cap) = f
                             .uses
                             .iter()
                             .find(|c| !prior.is_some_and(|p| p.uses.contains(c)))
-                        {
-                            return Err(format!(
-                                "--forbid-capability-escalation: {path}::{} added {cap}",
-                                f.name
-                            ));
-                        }
+                    {
+                        return Err(format!(
+                            "--forbid-capability-escalation: {path}::{} added {cap}",
+                            f.name
+                        ));
                     }
                     if self.spec_weakening
                         && prior.is_some_and(|p| {
@@ -147,21 +146,20 @@ impl CommitPolicy {
                 _ => {}
             }
         }
-        if self.test_deletion {
-            if let Some(name) = tests.keys().next() {
-                return Err(format!("--forbid-test-deletion: removed {path}::{name}"));
-            }
+        if self.test_deletion
+            && let Some(name) = tests.keys().next()
+        {
+            return Err(format!("--forbid-test-deletion: removed {path}::{name}"));
         }
-        if self.spec_weakening {
-            if let Some(f) = functions
+        if self.spec_weakening
+            && let Some(f) = functions
                 .values()
                 .find(|f| !f.requires.is_empty() || !f.ensures.is_empty())
-            {
-                return Err(format!(
-                    "--forbid-spec-weakening: removed {path}::{}",
-                    f.name
-                ));
-            }
+        {
+            return Err(format!(
+                "--forbid-spec-weakening: removed {path}::{}",
+                f.name
+            ));
         }
         Ok(())
     }

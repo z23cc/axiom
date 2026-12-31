@@ -1,5 +1,5 @@
-mod support;
-use serde_json::{json, Value};
+use crate::support;
+use serde_json::{Value, json};
 
 #[test]
 fn coverage_separates_unchecked_and_failed_from_proven() {

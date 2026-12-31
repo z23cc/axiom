@@ -1,8 +1,7 @@
 //! A name has one definition. No engine picks one of two.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{agree, ENGINES};
+use crate::engines;
+use crate::support;
+use engines::{ENGINES, agree};
 use support::{cli, workspace};
 
 /// The parser makes up names for tuples, map literals and loops, one inside of the other here.

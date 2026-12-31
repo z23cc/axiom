@@ -1,11 +1,10 @@
 //! Moving an affine map out of a sum must preserve the seed, the kept elements and any faults.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 use axiom::codegen_wasm::emit_wasm_module;
 use axiom::parser::parse_module;
-use engines::{runs, ENGINES};
+use engines::{ENGINES, runs};
 use std::io::Write;
 use std::process::{Command, Stdio};
 

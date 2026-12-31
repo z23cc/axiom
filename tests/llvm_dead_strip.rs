@@ -1,7 +1,6 @@
 #![cfg(target_os = "macos")]
 
-#[path = "support/temp.rs"]
-mod temp;
+use crate::temp;
 
 use axiom::codegen_llvm::{compile_to_native, link_llvm_ir_with_runtime};
 use axiom::parser::parse_module;

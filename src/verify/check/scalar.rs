@@ -337,10 +337,11 @@ fn f(g: u64) -> u64 {{ g }}"
         assert!(!check_module(&old).has_errors());
         assert!(!compatible(&old, &new));
         let warm = check_edit(&new, Some(&old)).0;
-        assert!(warm
-            .diagnostics
-            .iter()
-            .any(|d| d.code.ends_with("RESERVED_SYMBOL")));
+        assert!(
+            warm.diagnostics
+                .iter()
+                .any(|d| d.code.ends_with("RESERVED_SYMBOL"))
+        );
         assert_eq!(format!("{warm:?}"), format!("{:?}", check_module(&new)));
     }
 
@@ -353,7 +354,7 @@ fn quote(x: u64) -> u64 {{ {body} }}
 fn pending() -> u64 {{ ? }}"
             ))
         };
-        let body="let a: u64 = fee(x); let b = if a > 1 { let c = a + 1; c } else { let c = x; c }; if b > x { fee(b) } else { x }";
+        let body = "let a: u64 = fee(x); let b = if a > 1 { let c = a + 1; c } else { let c = x; c }; if b > x { fee(b) } else { x }";
         let old = graph("x", body);
         assert!(!check_module(&old).has_errors());
         let shifted = graph("x + 1234", body);

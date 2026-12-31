@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdout, Command, Stdio};
 
@@ -205,13 +205,17 @@ fn default_profile_lists_and_dispatches_a_single_session_tool() {
             .unwrap_or_else(|| panic!("missing {name}"))["inputSchema"]
     };
     let session = schema("axiom_session");
-    assert!(session["required"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("op")));
-    assert!(tools
-        .iter()
-        .all(|t| !t["name"].as_str().unwrap().starts_with("axiom_session_")));
+    assert!(
+        session["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("op"))
+    );
+    assert!(
+        tools
+            .iter()
+            .all(|t| !t["name"].as_str().unwrap().starts_with("axiom_session_"))
+    );
     for name in ["axiom_check", "axiom_test", "axiom_impact"] {
         let props = &schema(name)["properties"];
         assert_eq!(props["compact"]["type"], "boolean", "{name}");

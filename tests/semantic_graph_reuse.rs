@@ -44,9 +44,11 @@ fn draft_edges_are_private_and_survive_a_rejected_patch() {
     assert_eq!(impact["direct_callers"], json!(["receipt"]));
 
     // This would disconnect receipt from total, but its result has the wrong type.
-    assert!(draft
-        .patch(replace("receipt", "{ p::discount() == 5 }"))
-        .is_err());
+    assert!(
+        draft
+            .patch(replace("receipt", "{ p::discount() == 5 }"))
+            .is_err()
+    );
     assert_eq!(draft.impact().unwrap(), impact);
     assert_eq!(draft.dependents("rates::fee").unwrap(), callers);
     assert_eq!(

@@ -1,6 +1,6 @@
 use crate::ast::*;
 use crate::frontend::fmt::made_up_number;
-use crate::lexer::{tokenize, Token, TokenKind};
+use crate::lexer::{Token, TokenKind, tokenize};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -104,8 +104,8 @@ pub(crate) fn pass_thread() -> std::thread::Builder {
 }
 
 mod fixes;
-pub(crate) use fixes::syntax_fix;
 pub use fixes::QuickFix;
+pub(crate) use fixes::syntax_fix;
 
 struct Parser {
     arrays: BTreeMap<usize, Span>,
@@ -177,35 +177,36 @@ impl Parser {
         for token in &mut tokens {
             let local = token.span;
             token.span = locate(local);
-            if let TokenKind::Str(text) = &token.kind {
-                if prefix == Some(local.start) && text.contains(['{', '}']) {
-                    let mut positions = Vec::new();
-                    let mut line = local.line;
-                    let mut col = local.col + 1;
-                    let mut chars = src[local.start + 1..local.end].char_indices();
-                    while let Some((offset, ch)) = chars.next() {
-                        let start = local.start + 1 + offset;
-                        let mut end = start + ch.len_utf8();
-                        if ch == '\\' {
-                            // The lexer already validated the two-character escape.
-                            chars.next();
-                            end += 1;
-                        }
-                        positions.push(locate(Span {
-                            line,
-                            col,
-                            start,
-                            end,
-                        }));
-                        if ch == '\n' {
-                            line += 1;
-                            col = 1;
-                        } else {
-                            col += 1 + usize::from(ch == '\\');
-                        }
+            if let TokenKind::Str(text) = &token.kind
+                && prefix == Some(local.start)
+                && text.contains(['{', '}'])
+            {
+                let mut positions = Vec::new();
+                let mut line = local.line;
+                let mut col = local.col + 1;
+                let mut chars = src[local.start + 1..local.end].char_indices();
+                while let Some((offset, ch)) = chars.next() {
+                    let start = local.start + 1 + offset;
+                    let mut end = start + ch.len_utf8();
+                    if ch == '\\' {
+                        // The lexer already validated the two-character escape.
+                        chars.next();
+                        end += 1;
                     }
-                    format_positions.insert(token.span.start, positions);
+                    positions.push(locate(Span {
+                        line,
+                        col,
+                        start,
+                        end,
+                    }));
+                    if ch == '\n' {
+                        line += 1;
+                        col = 1;
+                    } else {
+                        col += 1 + usize::from(ch == '\\');
+                    }
                 }
+                format_positions.insert(token.span.start, positions);
             }
             prefix =
                 matches!(&token.kind, TokenKind::Ident(name) if name == "f").then_some(local.end);
@@ -430,10 +431,10 @@ impl Parser {
         if !matches!(&self.peek().kind, TokenKind::Ident(s) if (self.original_name)(s) == word) {
             return false;
         }
-        if let TokenKind::Ident(s) = self.bump().kind {
-            if s != word {
-                self.marked_keywords.push(s);
-            }
+        if let TokenKind::Ident(s) = self.bump().kind
+            && s != word
+        {
+            self.marked_keywords.push(s);
         }
         true
     }
@@ -445,7 +446,9 @@ impl Parser {
         let original = (self.original_name)(&name);
         if let Some(owner) = crate::opt::shorthand::enum_of(original) {
             return Err(ParseError {
-                message: format!("`{original}` is reserved for the {owner} constructor. Choose a different {label}"),
+                message: format!(
+                    "`{original}` is reserved for the {owner} constructor. Choose a different {label}"
+                ),
                 span,
             });
         }

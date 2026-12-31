@@ -1,7 +1,7 @@
 use axiom::ast::Module;
 use axiom::fmt::{format_module, same_program};
 use axiom::parser::parse_module;
-use axiom::smt::{verify_module, VerifyStatus};
+use axiom::smt::{VerifyStatus, verify_module};
 
 fn outcome(module: &Module) -> (VerifyStatus, Option<String>) {
     let proof = verify_module(module)
@@ -44,7 +44,9 @@ fn tuple_aliases_keep_element_constraints_through_projection() {
         (255, VerifyStatus::ProofFailed),
         (254, VerifyStatus::Proven),
     ] {
-        let source = format!("module m\ntype Pair = (u8, u64); type Row = Pair;\nfn main()->u64{{let (mut x,_):Row=({initial},0);x+=1;x}}");
+        let source = format!(
+            "module m\ntype Pair = (u8, u64); type Row = Pair;\nfn main()->u64{{let (mut x,_):Row=({initial},0);x+=1;x}}"
+        );
         let module = parse_module(&source).unwrap();
         let result = outcome(&module);
         assert_eq!(result.0, expected, "{source}");

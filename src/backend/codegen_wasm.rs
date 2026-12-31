@@ -23,7 +23,7 @@ mod desugar;
 mod linear_mem;
 mod print;
 mod validate;
-use collections::{memory, RtHelper, WasmRtHelpers};
+use collections::{RtHelper, WasmRtHelpers, memory};
 use linear_mem::{
     collect_reachable_internal_helpers, emit_wasm_body_from_full_ssa, wasm_param_val_ty,
 };
@@ -750,51 +750,52 @@ fn emit_wasm_body_from_ssa(
 
     // Fast path for single-reachable-block SSA functions: emit directly onto the WASM value stack
     // when the block has no phis and cleanly evaluates the return expression!
-    if rpo.len() == 1 && ssa.blocks[rpo[0]].phis.is_empty() {
-        if let Terminator::Return(ret_opt) = ssa.blocks[rpo[0]].term {
-            let bb = &ssa.blocks[rpo[0]];
-            let mut use_counts: BTreeMap<ValueId, usize> = BTreeMap::new();
-            for inst in &bb.insts {
-                for opnd in inst.op.operands() {
-                    *use_counts.entry(opnd).or_insert(0) += 1;
-                }
+    if rpo.len() == 1
+        && ssa.blocks[rpo[0]].phis.is_empty()
+        && let Terminator::Return(ret_opt) = ssa.blocks[rpo[0]].term
+    {
+        let bb = &ssa.blocks[rpo[0]];
+        let mut use_counts: BTreeMap<ValueId, usize> = BTreeMap::new();
+        for inst in &bb.insts {
+            for opnd in inst.op.operands() {
+                *use_counts.entry(opnd).or_insert(0) += 1;
             }
-            if let Some(rv) = ret_opt {
-                *use_counts.entry(rv).or_insert(0) += 1;
-            }
-            let pure_inlineable = bb.insts.iter().all(|inst| {
-                let has_effect = matches!(
-                    inst.op,
-                    SsaOp::Call { .. } | SsaOp::Assert { .. } | SsaOp::GlobalClockNow
-                );
-                !has_effect
+        }
+        if let Some(rv) = ret_opt {
+            *use_counts.entry(rv).or_insert(0) += 1;
+        }
+        let pure_inlineable = bb.insts.iter().all(|inst| {
+            let has_effect = matches!(
+                inst.op,
+                SsaOp::Call { .. } | SsaOp::Assert { .. } | SsaOp::GlobalClockNow
+            );
+            !has_effect
                     // Unused expressions may still fault. Keep the original evaluation
                     // order when there are instructions outside the return tree.
                     && (matches!(inst.op, SsaOp::Param(..))
                         || use_counts.get(&inst.id).copied() == Some(1))
-            });
-            if pure_inlineable {
-                let def_map: BTreeMap<ValueId, &crate::opt::ssa::SsaInst> =
-                    bb.insts.iter().map(|i| (i.id, i)).collect();
-                let mut expr_bytes = Vec::new();
-                if let Some(rv) = ret_opt {
-                    emit_wasm_ssa_tree_val(
-                        rv,
-                        &def_map,
-                        &param_map,
-                        &val_tys,
-                        &mut arithmetic,
-                        &mut expr_bytes,
-                    )?;
-                } else {
-                    emit_wasm_zero(ret_wty, &mut expr_bytes);
-                }
-                expr_bytes.push(0x0B); // end
-                let mut body = Vec::new();
-                write_u32_leb(&mut body, 0); // 0 extra locals
-                body.extend_from_slice(&expr_bytes);
-                return Some(body);
+        });
+        if pure_inlineable {
+            let def_map: BTreeMap<ValueId, &crate::opt::ssa::SsaInst> =
+                bb.insts.iter().map(|i| (i.id, i)).collect();
+            let mut expr_bytes = Vec::new();
+            if let Some(rv) = ret_opt {
+                emit_wasm_ssa_tree_val(
+                    rv,
+                    &def_map,
+                    &param_map,
+                    &val_tys,
+                    &mut arithmetic,
+                    &mut expr_bytes,
+                )?;
+            } else {
+                emit_wasm_zero(ret_wty, &mut expr_bytes);
             }
+            expr_bytes.push(0x0B); // end
+            let mut body = Vec::new();
+            write_u32_leb(&mut body, 0); // 0 extra locals
+            body.extend_from_slice(&expr_bytes);
+            return Some(body);
         }
     }
 
@@ -1011,13 +1012,11 @@ fn emit_wasm_phi_copies(
 ) {
     let mut pairs: Vec<(u32, u32, Option<usize>)> = Vec::new();
     for phi in &ssa.blocks[to_bb].phis {
-        if let Some(&(_, src_v)) = phi.incoming.iter().find(|&&(p, _)| p == from_bb) {
-            if let (Some(&dst_l), Some(&src_l)) = (val_locals.get(&phi.id), val_locals.get(&src_v))
-            {
-                if dst_l != src_l {
-                    pairs.push((dst_l, src_l, words(phi.id)));
-                }
-            }
+        if let Some(&(_, src_v)) = phi.incoming.iter().find(|&&(p, _)| p == from_bb)
+            && let (Some(&dst_l), Some(&src_l)) = (val_locals.get(&phi.id), val_locals.get(&src_v))
+            && dst_l != src_l
+        {
+            pairs.push((dst_l, src_l, words(phi.id)));
         }
     }
     let address = |local: u32, out: &mut Vec<u8>| {
@@ -1084,12 +1083,10 @@ fn emit_wasm_binop(
         out.push(opc);
         return Some(());
     }
-    if !native_safe {
-        if let Some(index) = helpers.integer(op, signed) {
-            out.push(0x10); // call
-            write_u32_leb(out, index);
-            return Some(());
-        }
+    if !native_safe && let Some(index) = helpers.integer(op, signed) {
+        out.push(0x10); // call
+        write_u32_leb(out, index);
+        return Some(());
     }
     // Unsigned division and both remainders already have the right zero
     // trap. WebAssembly rem_s(MIN, -1) returns zero.

@@ -1,8 +1,8 @@
-mod support;
+use crate::support;
 
-use axiom::check::{check_module, Diagnostic};
+use axiom::check::{Diagnostic, check_module};
 use axiom::parser::parse_module;
-use axiom::verify::builtins::{Op, OPS, TABLE};
+use axiom::verify::builtins::{OPS, Op, TABLE};
 
 fn errors(items: &str) -> Vec<Diagnostic> {
     let m =
@@ -271,7 +271,10 @@ fn program(op: &Op) -> String {
         op.effect
     };
     let suffix = if op.owner == "Range" { ".count()" } else { "" };
-    format!("module m\n{decl}\nfn main() -> u64 uses {{ {effect} }} {{ {prelude} {receiver}.{}({args}){suffix}; 0 }}", op.name)
+    format!(
+        "module m\n{decl}\nfn main() -> u64 uses {{ {effect} }} {{ {prelude} {receiver}.{}({args}){suffix}; 0 }}",
+        op.name
+    )
 }
 
 #[test]

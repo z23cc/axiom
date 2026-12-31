@@ -2,7 +2,7 @@
 //! its parent as the words of a context.
 
 use super::*;
-use crate::opt::concurrent::{collect_free_vars_expr, collect_free_vars_stmt, Branch};
+use crate::opt::concurrent::{Branch, collect_free_vars_expr, collect_free_vars_stmt};
 use crate::verify::check::parse_channel_elem_ty;
 
 type Env = BTreeMap<String, VarSlot>;

@@ -1,4 +1,4 @@
-use axiom::check::{check_module, CheckResult};
+use axiom::check::{CheckResult, check_module};
 use axiom::parser::parse_module;
 
 fn check(source: &str) -> CheckResult {

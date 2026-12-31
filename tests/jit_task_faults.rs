@@ -3,14 +3,12 @@
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 
-#[path = "support/engines.rs"]
-#[allow(dead_code)] // Only `ALL` is used here.
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 use axiom::codegen_arm64::JitValue;
 use axiom::codegen_x86_64::jit_run_native;
-use axiom::jit_rt::{axiom_arena_enter, axiom_arena_exit, axiom_arena_freed_bytes, JitError};
+use axiom::jit_rt::{JitError, axiom_arena_enter, axiom_arena_exit, axiom_arena_freed_bytes};
 use axiom::parser::parse_module;
 use std::ffi::c_void;
 
@@ -60,8 +58,9 @@ fn a_failed_sender_releases_a_blocked_receiver_in_either_direction() {
         "spawn { c.send(1 / 0); } c.recv()",
         "spawn { let unused = c.recv(); } 1 / 0",
     ] {
-        let source =
-            format!("module channels\nfn main() -> u64 uses {{ Task }} {{ let c = Channel<u64>.new(); {body} }}");
+        let source = format!(
+            "module channels\nfn main() -> u64 uses {{ Task }} {{ let c = Channel<u64>.new(); {body} }}"
+        );
         let (_, err) = support::cli(&source, &["run", "--jit"], 1);
         assert!(err.contains("JIT error: division by zero"), "{err}");
     }
@@ -81,7 +80,7 @@ fn a_pending_fault_does_not_leave_a_worker_waiting_for_itself() {
 
 #[test]
 fn arena_unwind_keeps_the_enclosing_frame_and_reclaims_inner_slabs() {
-    extern "C" {
+    unsafe extern "C" {
         fn axiom_thread_work_get(work: *mut *mut c_void);
     }
     fn current_arena() -> *mut c_void {
@@ -111,7 +110,7 @@ fn arena_unwind_keeps_the_enclosing_frame_and_reclaims_inner_slabs() {
 fn a_fault_reclaims_a_backlogged_channel_with_a_pending_sender() {
     use axiom::backend::inc_jit::IncrementalJitEngine;
     use axiom::jit_rt::axiom_mem_live_allocs;
-    use std::sync::mpsc::{channel, RecvTimeoutError};
+    use std::sync::mpsc::{RecvTimeoutError, channel};
 
     let (done, completion) = channel();
     let worker = std::thread::spawn(move || {
@@ -291,7 +290,7 @@ fn arithmetic_faults_reclaim_live_collections_after_workers_join() {
 #[test]
 fn a_run_that_ends_early_leaves_nothing_for_the_next_one() {
     use axiom::backend::inc_jit::IncrementalJitEngine;
-    use std::sync::mpsc::{channel, RecvTimeoutError};
+    use std::sync::mpsc::{RecvTimeoutError, channel};
 
     let (done, completion) = channel();
     let worker = std::thread::spawn(move || {

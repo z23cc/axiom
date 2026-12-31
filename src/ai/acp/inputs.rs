@@ -2,10 +2,10 @@
 use super::*;
 use crate::ai::{
     program::Program,
-    semantic::{protocol::Sessions, Transaction},
+    semantic::{Transaction, protocol::Sessions},
 };
 use crate::frontend::workspace::LoadedWorkspace;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 
 pub(super) fn advertise(tools: &mut [Value]) {

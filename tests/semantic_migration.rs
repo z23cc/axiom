@@ -1,6 +1,6 @@
 //! A declaration migration and all its caller edits form one private change.
 use axiom::ai::semantic::protocol::Sessions;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn ok(cli: &mut Sessions, request: Value) -> Value {
     let reply = cli.handle(&request);
@@ -283,7 +283,7 @@ fn guards_visibility_and_canonical_caller_set() {
 #[test]
 fn multiple_callers_preserve_local_comments_and_crlf_in_source_order() {
     let mut cli = Sessions::default();
-    let source="module app\r\nfn fee() -> u64 { 4 }\r\nfn z() -> u64 { // coût\r\n fee() }\r\nfn a() -> u64 { fee() }\r\n";
+    let source = "module app\r\nfn fee() -> u64 { 4 }\r\nfn z() -> u64 { // coût\r\n fee() }\r\nfn a() -> u64 { fee() }\r\n";
     ok(&mut cli, json!({"op":"open","source":source}));
     ok(&mut cli, json!({"op":"begin","session":"a"}));
     let old = symbol(&mut cli, "fee");
@@ -299,8 +299,10 @@ fn multiple_callers_preserve_local_comments_and_crlf_in_source_order() {
         {"fn_name":"z","code":"{ // coût\n charge() }"}]);
     ok(&mut cli, request);
     let preview = ok(&mut cli, json!({"op":"preview","session":"a"}));
-    assert!(preview["source"]
-        .as_str()
-        .unwrap()
-        .contains("fn z() -> u64 { // coût\r\n charge() }\r\nfn a() -> u64 { charge() }"));
+    assert!(
+        preview["source"]
+            .as_str()
+            .unwrap()
+            .contains("fn z() -> u64 { // coût\r\n charge() }\r\nfn a() -> u64 { charge() }")
+    );
 }

@@ -20,12 +20,15 @@ pub(super) fn candidates(stmt: &Stmt) -> Vec<String> {
     let (Expr::Var(lo, _), Expr::Var(hi, _)) = (&**lhs, &**rhs) else {
         return vec![];
     };
-    let [Stmt::Let { name: mid, .. }, Stmt::If {
-        cond: Expr::Binary { op, lhs, rhs, .. },
-        then_blk,
-        else_blk: Some(other),
-        ..
-    }] = body.stmts.as_slice()
+    let [
+        Stmt::Let { name: mid, .. },
+        Stmt::If {
+            cond: Expr::Binary { op, lhs, rhs, .. },
+            then_blk,
+            else_blk: Some(other),
+            ..
+        },
+    ] = body.stmts.as_slice()
     else {
         return vec![];
     };
@@ -84,8 +87,12 @@ pub(super) fn candidates(stmt: &Stmt) -> Vec<String> {
         }
         return vec![
             format!("{hi} <= {ids}.len()"),
-            format!("Range.new(0, {ids}.len()).all(|{k}| {k} >= {lo} || {receiver}.get({ids}.get({k})) {left} {key})"),
-            format!("Range.new(0, {ids}.len()).all(|{k}| {k} < {hi} || {receiver}.get({ids}.get({k})) {right} {key})"),
+            format!(
+                "Range.new(0, {ids}.len()).all(|{k}| {k} >= {lo} || {receiver}.get({ids}.get({k})) {left} {key})"
+            ),
+            format!(
+                "Range.new(0, {ids}.len()).all(|{k}| {k} < {hi} || {receiver}.get({ids}.get({k})) {right} {key})"
+            ),
         ];
     }
     if !matches!(&args[0].expr, Expr::Var(v, _) if v == mid) {

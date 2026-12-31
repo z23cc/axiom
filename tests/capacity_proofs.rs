@@ -1,6 +1,5 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 #[test]
 fn existing_lengths_bound_capacity_and_reserve() {

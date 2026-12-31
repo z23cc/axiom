@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 
 use axiom::acp::analyze_source;
 use axiom::smt::{FnVerification, VerifyStatus};

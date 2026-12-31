@@ -1,9 +1,7 @@
-#[allow(dead_code)]
-#[path = "support/temp.rs"]
-mod temp;
+use crate::temp;
 
 use axiom::ai::semantic::protocol::Sessions;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 use std::process::Command;

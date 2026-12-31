@@ -1,8 +1,7 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
-use engines::{agree_all, refused, runs, ALL};
+use engines::{ALL, agree_all, refused, runs};
 
 #[test]
 fn map_snapshots_keep_the_element_type_and_insertion_order() {

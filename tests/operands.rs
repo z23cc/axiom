@@ -1,8 +1,7 @@
 //! The operands of an expression run from left to right, and each new value in them is dropped once.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{runs, ALL};
+use crate::engines;
+use crate::support;
+use engines::{ALL, runs};
 
 /// `mk` prints 1000 and the number, `look` 3000, `eat` 4000, `p` 5000, and a drop only the number.
 const FNS: &str = "module m
@@ -377,17 +376,35 @@ fn a_condition_frees_what_its_right_side_makes() {
             "while s < 9 && Str.split(\"a,b\", \",\").len() == 2 { s += 1; }",
             9,
         ),
+        ("for i in 0..Str.split(\"a,b\", \",\").len() { s += 1; }", 2),
         (
-            "for i in 0..Str.split(\"a,b\", \",\").len() { s += 1; }",
-            2,
+            "for i in 0..6 { if i % 2 == 0 && vec(i).slice(0, 2).len() > 1 { s += 1; } }",
+            3,
         ),
-        ("for i in 0..6 { if i % 2 == 0 && vec(i).slice(0, 2).len() > 1 { s += 1; } }", 3),
-        ("for i in 0..6 { if i % 2 == 0 || vec(i).slice(0, 1).len() > 1 { s += 1; } }", 3),
-        ("for i in 0..5 { if i > 1 && vec(i).len() == 2 { s += 1; } if i > 1 || o.part(2).len() == 2 { s += 10; } }", 53),
-        ("for i in 0..5 { let b = i < 3 && o.has(o.part(4)) && len(o.part(i)) == i; if b { s += 1; } }", 3),
-        ("while s < 4 && o.part(s).len() < 3 { s += 1; } while len(o.part(s)) > 1 { s -= 1; }", 1),
-        ("for i in o.part(1).len()..o.part(3).len() { s += i; } for x in o.part(3) { s += x * 10; }", 63),
-        ("s = match 1 { let q if q == 1 && o.part(2).len() == 2 => 5, _ => 0 };", 5),
+        (
+            "for i in 0..6 { if i % 2 == 0 || vec(i).slice(0, 1).len() > 1 { s += 1; } }",
+            3,
+        ),
+        (
+            "for i in 0..5 { if i > 1 && vec(i).len() == 2 { s += 1; } if i > 1 || o.part(2).len() == 2 { s += 10; } }",
+            53,
+        ),
+        (
+            "for i in 0..5 { let b = i < 3 && o.has(o.part(4)) && len(o.part(i)) == i; if b { s += 1; } }",
+            3,
+        ),
+        (
+            "while s < 4 && o.part(s).len() < 3 { s += 1; } while len(o.part(s)) > 1 { s -= 1; }",
+            1,
+        ),
+        (
+            "for i in o.part(1).len()..o.part(3).len() { s += i; } for x in o.part(3) { s += x * 10; }",
+            63,
+        ),
+        (
+            "s = match 1 { let q if q == 1 && o.part(2).len() == 2 => 5, _ => 0 };",
+            5,
+        ),
     ] {
         gives(
             &format!(
@@ -469,7 +486,9 @@ fn a_value_that_a_condition_took_is_dropped_once_when_its_right_side_leaves() {
          } 0",
     ] {
         gives(
-            &format!("fn f(c: bool) -> u64 {{ let v = vec(7); {f} }}\nfn main() -> u64 {{ f(true) * 10 + f(false) }}"),
+            &format!(
+                "fn f(c: bool) -> u64 {{ let v = vec(7); {f} }}\nfn main() -> u64 {{ f(true) * 10 + f(false) }}"
+            ),
             91,
         );
     }

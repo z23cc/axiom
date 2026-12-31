@@ -1,8 +1,5 @@
-#[path = "support/process.rs"]
-mod process;
-#[allow(dead_code)]
-#[path = "support/temp.rs"]
-mod temp;
+use crate::support::process;
+use crate::temp;
 
 use serde_json::Value;
 use std::{fs, path::Path, process::Command};

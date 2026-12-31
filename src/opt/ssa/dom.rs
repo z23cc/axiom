@@ -114,10 +114,10 @@ impl SsaFn {
 
         let mut dom_children = vec![Vec::new(); n];
         for (b, d) in idom.iter().enumerate() {
-            if b != self.entry {
-                if let Some(p) = *d {
-                    dom_children[p].push(b);
-                }
+            if b != self.entry
+                && let Some(p) = *d
+            {
+                dom_children[p].push(b);
             }
         }
         self.idom = idom;
@@ -356,10 +356,10 @@ impl SsaFn {
         let succs = self.blocks[bb].succs.clone();
         for s in succs {
             for phi in &mut self.blocks[s].phis {
-                if let Some(&cur) = stacks.get(&phi.var_name).and_then(|st| st.last()) {
-                    if !phi.incoming.iter().any(|(pb, _)| *pb == bb) {
-                        phi.incoming.push((bb, cur));
-                    }
+                if let Some(&cur) = stacks.get(&phi.var_name).and_then(|st| st.last())
+                    && !phi.incoming.iter().any(|(pb, _)| *pb == bb)
+                {
+                    phi.incoming.push((bb, cur));
                 }
             }
         }

@@ -91,18 +91,21 @@ pub(super) fn candidate(f: &FnDef, index: usize) -> Option<String> {
     let Expr::Var(counter, _) = lhs.as_ref() else {
         return None;
     };
-    let [Stmt::If {
-        cond:
-            Expr::Binary {
-                op: BinOp::Lt,
-                lhs: guard,
-                rhs,
-                ..
-            },
-        then_blk,
-        else_blk,
-        ..
-    }, advance] = body.stmts.as_slice()
+    let [
+        Stmt::If {
+            cond:
+                Expr::Binary {
+                    op: BinOp::Lt,
+                    lhs: guard,
+                    rhs,
+                    ..
+                },
+            then_blk,
+            else_blk,
+            ..
+        },
+        advance,
+    ] = body.stmts.as_slice()
     else {
         return None;
     };

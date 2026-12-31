@@ -2,9 +2,9 @@
 //! the interpreter.
 
 use super::collections::{RtHelper, WasmRtHelpers};
-use super::{write_i64_sleb, write_u32_leb, WasmMemPool};
+use super::{WasmMemPool, write_i64_sleb, write_u32_leb};
 use crate::ast::*;
-use crate::opt::shorthand::{each_expr, each_part, Part};
+use crate::opt::shorthand::{Part, each_expr, each_part};
 use crate::opt::ssa::{SsaFn, SsaOp, SsaType};
 use std::collections::BTreeMap;
 
@@ -51,10 +51,10 @@ fn rename_calls(part: Part<'_>) {
     match part {
         Part::Block(b) => each_expr(b, &mut |e| rename_calls(Part::Expr(e))),
         Part::Expr(e) => {
-            if let Expr::Call { callee, .. } = e {
-                if callee != "main" {
-                    callee.push('#');
-                }
+            if let Expr::Call { callee, .. } = e
+                && callee != "main"
+            {
+                callee.push('#');
             }
             each_part(e, &mut rename_calls);
         }
@@ -158,7 +158,7 @@ pub(super) fn emit_print(
                 return Err(
                     "`Console.print` of a struct, enum or collection is not available on Wasm"
                         .into(),
-                )
+                );
             }
         }
     }

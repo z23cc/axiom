@@ -1,7 +1,7 @@
-mod support;
+use crate::support;
 
-use axiom::acp::{handle_mcp_message, McpState};
-use serde_json::{json, Value};
+use axiom::acp::{McpState, handle_mcp_message};
+use serde_json::{Value, json};
 
 const PROBE: &str = r#"module probe
 fn fee(x: u64) -> u64 {
@@ -110,10 +110,12 @@ fn named_struct_inputs_support_contracts_and_failure_isolation() {
     assert_eq!(runs[0]["hit"]["values"]["bps"], "800");
     assert_eq!(runs[0]["hit"]["stack"].as_array().unwrap().len(), 1);
     assert_eq!(runs[1]["status"], "fault");
-    assert!(runs[1]["fault"]
-        .as_str()
-        .unwrap()
-        .contains("requires violated"));
+    assert!(
+        runs[1]["fault"]
+            .as_str()
+            .unwrap()
+            .contains("requires violated")
+    );
     assert_eq!(runs[2]["hit"]["values"]["net"], "500");
 }
 
@@ -154,10 +156,12 @@ fn probe(n: u64) -> u64 {
         &tool(json!({"source":src, "fn":"probe", "inputs":[{"n":100000},{"n":90}]}))["samples"];
     assert_eq!(runs[0]["status"], "fault", "{runs}");
     assert_eq!(runs[0]["steps"], 10_000);
-    assert!(runs[0]["fault"]
-        .as_str()
-        .unwrap()
-        .contains("fuel exhausted"));
+    assert!(
+        runs[0]["fault"]
+            .as_str()
+            .unwrap()
+            .contains("fuel exhausted")
+    );
     let hit = &runs[1]["hit"];
     assert_eq!(hit["id"], "first");
     assert_eq!(hit["values"]["i"], "90");
@@ -182,10 +186,12 @@ fn unsupported_host_effects_stop_before_the_operation() {
     let report = tool(json!({"source":source,"fn":"f","inputs":[{}]}));
     assert!(!file.exists());
     assert_eq!(report["samples"][0]["status"], "fault", "{report}");
-    assert!(report["samples"][0]["fault"]
-        .as_str()
-        .unwrap()
-        .contains("method calls"));
+    assert!(
+        report["samples"][0]["fault"]
+            .as_str()
+            .unwrap()
+            .contains("method calls")
+    );
 }
 
 #[test]
@@ -225,10 +231,12 @@ fn bad_requests_never_fall_back_to_running_tests_or_coercing_integers() {
     );
     assert!(err.contains("u64"), "{err}");
     let r = tool(json!({"source":PROBE,"fn":"fee","inputs":[{"x":u64::MAX}]}));
-    assert!(r["samples"][0]["fault"]
-        .as_str()
-        .unwrap()
-        .contains("overflow"));
+    assert!(
+        r["samples"][0]["fault"]
+            .as_str()
+            .unwrap()
+            .contains("overflow")
+    );
     refused(json!({"source":PROBE,"fn":"fee","inputs":[{"x":1}],"live":false}));
 }
 
@@ -301,7 +309,9 @@ fn anonymous_holes_keep_checker_ids_and_normal_execution_still_stops() {
     let m = axiom::parser::parse_module(source).unwrap();
     let mut vm = Interpreter::new(&m, 0);
     let fault = vm.call_fn("f", &mut [RuntimeValue::I64(-1)]).unwrap_err();
-    assert!(fault
-        .display()
-        .contains("cannot execute incomplete typed hole"));
+    assert!(
+        fault
+            .display()
+            .contains("cannot execute incomplete typed hole")
+    );
 }

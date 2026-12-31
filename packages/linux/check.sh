@@ -15,7 +15,7 @@ tar -C /checkout --exclude=target --exclude=.axiom --exclude=__pycache__ -cf - \
     Cargo.toml Cargo.lock build.rs src runtime packages tests examples bench bootstrap docs README.md \
     | tar -xf -
 cargo build --locked --bin axiom
-cargo test --locked --test native_link --test compact_native_link
+cargo test --locked --test optimization -- native_link:: compact_native_link::
 
 export AXIOM="$PWD/target/debug/axiom"
 for pkg in proc osio temporal crypto https postgres sqlite redis textobs example; do

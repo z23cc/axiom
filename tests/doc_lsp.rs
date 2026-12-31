@@ -1,5 +1,5 @@
-use axiom::lsp::{handle_lsp_message, LspState};
-use serde_json::{json, Value};
+use axiom::lsp::{LspState, handle_lsp_message};
+use serde_json::{Value, json};
 
 const MAIN: &str = "file:///doc_lsp/main.ax";
 
@@ -98,10 +98,12 @@ fn main() -> u64 { 0 }
     assert_eq!(request(&mut state, definition, 3, 9), Value::Null);
     assert_eq!(request(&mut state, definition, 4, 15), target);
     let hover = request(&mut state, "textDocument/hover", 4, 9);
-    assert!(hover["contents"]["value"]
-        .as_str()
-        .unwrap()
-        .contains("beta::score"));
+    assert!(
+        hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("beta::score")
+    );
     assert_eq!(request(&mut state, "textDocument/hover", 3, 9), Value::Null);
 }
 

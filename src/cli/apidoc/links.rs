@@ -1,5 +1,5 @@
 use super::{module_url, symbol_url};
-use crate::doc::{collect::anchor, Symbol};
+use crate::doc::{Symbol, collect::anchor};
 use std::collections::{BTreeMap, BTreeSet};
 
 struct Entry {

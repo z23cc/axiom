@@ -102,9 +102,10 @@ fn assert_rebuild_rejected(root: &std::path::Path, flags: &[&str]) -> String {
 #[test]
 fn public_only_refuses_to_overwrite_a_private_reference() {
     let (root, _) = doc(GUIDE, &[]);
-    assert!(root
-        .join("site/symbol-fn-guide-hidden_helper.html")
-        .is_file());
+    assert!(
+        root.join("site/symbol-fn-guide-hidden_helper.html")
+            .is_file()
+    );
     let err = assert_rebuild_rejected(&root, &["--public-only"]);
     assert!(err.contains("fresh"), "{err}");
 }

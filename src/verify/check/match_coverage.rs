@@ -228,10 +228,10 @@ impl Checker<'_> {
                 });
                 base = &alias.base_ty;
             }
-            if let Expr::Var(name, _) = expr {
-                if let Some((lo, hi)) = env.get(name).and_then(|v| v.match_bounds) {
-                    bounds = (bounds.0.max(lo), bounds.1.min(hi));
-                }
+            if let Expr::Var(name, _) = expr
+                && let Some((lo, hi)) = env.get(name).and_then(|v| v.match_bounds)
+            {
+                bounds = (bounds.0.max(lo), bounds.1.min(hi));
             }
             bounds
         } else {

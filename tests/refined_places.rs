@@ -1,7 +1,6 @@
 //! A value that gets into a place of a type with a condition is checked at that moment.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 use axiom::ast::Module;
 use axiom::parser::parse_module;
@@ -277,11 +276,7 @@ const PLACES: &[(&str, &str)] = &[
 ];
 
 fn effects(body: &str) -> &str {
-    if body.contains("T.insert") {
-        "T, "
-    } else {
-        ""
-    }
+    if body.contains("T.insert") { "T, " } else { "" }
 }
 
 /// Whether `engine` refuses the one of `PLACES` or `PROGRAMS` with this name, also without a
@@ -437,7 +432,7 @@ fn the_native_engines_check_each_place() {
 
 #[test]
 fn a_proof_has_an_obligation_for_each_place() {
-    use axiom::smt::{verify_module, VerifyStatus};
+    use axiom::smt::{VerifyStatus, verify_module};
 
     let mut source = String::from(TYPES);
     for (nth, (_, body)) in PLACES.iter().enumerate() {
@@ -608,7 +603,7 @@ const FUNCTIONS: &[(&str, &str)] = &[
 
 #[test]
 fn a_function_checks_its_result_and_what_it_writes() {
-    use axiom::smt::{verify_module, VerifyStatus};
+    use axiom::smt::{VerifyStatus, verify_module};
 
     for (nth, (function, call)) in FUNCTIONS.iter().enumerate() {
         let source = format!("{TYPES}{function} fn main() -> u64 {{ {call} 7 }}");
@@ -825,7 +820,7 @@ const PROGRAMS: &[(&str, &str, &str, &str)] = &[
 
 #[test]
 fn a_program_checks_the_places_that_its_shape_can_hide() {
-    use axiom::smt::{verify_module, VerifyStatus};
+    use axiom::smt::{VerifyStatus, verify_module};
 
     let mut differences = Vec::new();
     for (nth, (name, source, main, right)) in PROGRAMS.iter().enumerate() {
@@ -918,7 +913,7 @@ fn id(n: i32) -> i32 { n }
 
 #[test]
 fn a_proof_knows_the_condition_of_a_field_that_every_caller_meets() {
-    use axiom::smt::{verify_module, VerifyStatus};
+    use axiom::smt::{VerifyStatus, verify_module};
 
     for (nth, (function, name, call, right, wrong)) in [
         (
@@ -992,7 +987,7 @@ fn a_proof_knows_the_condition_of_a_field_that_every_caller_meets() {
 /// to another variant.
 #[test]
 fn a_proof_does_not_assume_a_condition_that_is_not_on_a_field() {
-    use axiom::smt::{verify_module, VerifyStatus};
+    use axiom::smt::{VerifyStatus, verify_module};
 
     for function in [
         "fn f() -> u64 uses { T } requires { T.len() > 0 } ensures |r| { r <= 100 } { T[0].c }",

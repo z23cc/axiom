@@ -28,13 +28,13 @@ use z3::*;
 use crate::ast::*;
 use crate::fmt;
 use crate::frontend::fn_key::visit_strings;
-use crate::opt::generic_fns::{monomorphize_generic_fns, source_callee, OnUnknownType};
+use crate::opt::generic_fns::{OnUnknownType, monomorphize_generic_fns, source_callee};
 use crate::opt::generic_types::subst_fn_types;
 use crate::verify::builtins;
 use crate::verify::effects::{
-    for_each_place, method_table, root_var, CallGraph, EffectScan, Effects, MethodTable, ROWS,
+    CallGraph, EffectScan, Effects, MethodTable, ROWS, for_each_place, method_table, root_var,
 };
-use crate::verify::expr_ty::{base_name, container_method_ty, DeclaredTypes, VarTy};
+use crate::verify::expr_ty::{DeclaredTypes, VarTy, base_name, container_method_ty};
 use crate::z3_pool;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -631,12 +631,12 @@ fn verify_fn(
     let integer_fast_path = export.is_none() && !builder.symbols.floats;
     check_entry |= !left_out.is_empty();
     let entry = [&init_state.assumptions[..], &left_out].concat();
-    if check_entry && !(integer_fast_path && octagon::entry_sat(&builder.symbols, &entry)) {
-        if let Err((status, reason)) =
+    if check_entry
+        && !(integer_fast_path && octagon::entry_sat(&builder.symbols, &entry))
+        && let Err((status, reason)) =
             check_preconditions(&builder.symbols, &entry, integer_fast_path)
-        {
-            return stopped(status, reason);
-        }
+    {
+        return stopped(status, reason);
     }
 
     // Encode `decreases` entry measure & non-negativity proof obligation!
@@ -691,7 +691,7 @@ fn verify_fn(
             .return_val
             .clone()
             .map(|v| builder.conform(v, &f.ret_ty));
-        if let (Some(ref bind), Some(ref rv)) = (&f.ensures_bind, &return_val) {
+        if let (Some(bind), Some(rv)) = (&f.ensures_bind, &return_val) {
             post_state.vars.insert(bind.clone(), rv.clone());
         }
         for (idx, ens) in f.ensures.iter().enumerate() {

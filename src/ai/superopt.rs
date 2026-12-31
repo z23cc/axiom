@@ -14,17 +14,17 @@
 use crate::ast::*;
 use crate::autofix::function_at;
 use crate::backend::worker::Running;
-use crate::check::{check_module, AutoPatch, Diagnostic};
+use crate::check::{AutoPatch, Diagnostic, check_module};
 use crate::codegen_x86_64::jit_run_native;
 use crate::csg::SemanticGraph;
 use crate::egraph::optimize_module;
 use crate::fmt;
 use crate::json;
-use crate::lexer::{tokenize, Token, TokenKind};
+use crate::lexer::{Token, TokenKind, tokenize};
 use crate::parser::parse_module;
-use crate::rewrite::{keeps_comments, rewrite, Edits};
+use crate::rewrite::{Edits, keeps_comments, rewrite};
 use crate::runtime::Interpreter;
-use crate::synth::{diff_verify_parsed, DiffStatus};
+use crate::synth::{DiffStatus, diff_verify_parsed};
 use crate::workspace::walk_ax_files;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -560,8 +560,8 @@ pub fn superoptimize_source(source: &str) -> Result<SuperoptReport, String> {
         .collect();
     if !loop_or_multi.is_empty() {
         target_fns = loop_or_multi;
-    } else if target_fns.is_empty() {
-        if let Some(main_f) = orig_mod.items.iter().find_map(|it| match it {
+    } else if target_fns.is_empty()
+        && let Some(main_f) = orig_mod.items.iter().find_map(|it| match it {
             Item::Fn(f)
                 if f.name == "main"
                     && f.uses.is_empty()
@@ -571,9 +571,9 @@ pub fn superoptimize_source(source: &str) -> Result<SuperoptReport, String> {
                 Some(f)
             }
             _ => None,
-        }) {
-            target_fns.push(main_f);
-        }
+        })
+    {
+        target_fns.push(main_f);
     }
 
     let mut fn_results = Vec::new();
@@ -639,35 +639,35 @@ fn synthesize_bench_args(f: &FnDef) -> Vec<i64> {
     let mut upper_bounds: BTreeMap<String, i64> = BTreeMap::new();
     let mut lower_bounds: BTreeMap<String, i64> = BTreeMap::new();
     for req in &f.requires {
-        if let Expr::Binary { op, lhs, rhs, .. } = req {
-            if let (Expr::Var(vn, _), Expr::IntLit(k, _)) = (lhs.as_ref(), rhs.as_ref()) {
-                match op {
-                    BinOp::Le => {
-                        upper_bounds
-                            .entry(vn.clone())
-                            .and_modify(|v| *v = (*v).min(*k as i64))
-                            .or_insert(*k as i64);
-                    }
-                    BinOp::Lt => {
-                        upper_bounds
-                            .entry(vn.clone())
-                            .and_modify(|v| *v = (*v).min(*k as i64 - 1))
-                            .or_insert(*k as i64 - 1);
-                    }
-                    BinOp::Ge => {
-                        lower_bounds
-                            .entry(vn.clone())
-                            .and_modify(|v| *v = (*v).max(*k as i64))
-                            .or_insert(*k as i64);
-                    }
-                    BinOp::Gt => {
-                        lower_bounds
-                            .entry(vn.clone())
-                            .and_modify(|v| *v = (*v).max(*k as i64 + 1))
-                            .or_insert(*k as i64 + 1);
-                    }
-                    _ => {}
+        if let Expr::Binary { op, lhs, rhs, .. } = req
+            && let (Expr::Var(vn, _), Expr::IntLit(k, _)) = (lhs.as_ref(), rhs.as_ref())
+        {
+            match op {
+                BinOp::Le => {
+                    upper_bounds
+                        .entry(vn.clone())
+                        .and_modify(|v| *v = (*v).min(*k as i64))
+                        .or_insert(*k as i64);
                 }
+                BinOp::Lt => {
+                    upper_bounds
+                        .entry(vn.clone())
+                        .and_modify(|v| *v = (*v).min(*k as i64 - 1))
+                        .or_insert(*k as i64 - 1);
+                }
+                BinOp::Ge => {
+                    lower_bounds
+                        .entry(vn.clone())
+                        .and_modify(|v| *v = (*v).max(*k as i64))
+                        .or_insert(*k as i64);
+                }
+                BinOp::Gt => {
+                    lower_bounds
+                        .entry(vn.clone())
+                        .and_modify(|v| *v = (*v).max(*k as i64 + 1))
+                        .or_insert(*k as i64 + 1);
+                }
+                _ => {}
             }
         }
     }
@@ -822,20 +822,29 @@ fn race_function_candidates(
         } else {
             "native_fast_jit"
         };
-        Some((SuperoptCandidate {
-            name: name.into(),
-            // diff_verify_parsed relates source expressions only. No proof
-            // relates either source to this benchmark's native instructions.
-            z3_proven_equivalent: false,
-            verified_value: reference.clone(),
-            compile_us: run.compile_us,
-            exec_ns: run.exec_ns.max(1),
-            insn_count: run.insn_count,
-            ssa_direct_fns: run.ssa_direct_fns,
-            ssa_loops_unrolled: run.ssa_loops_unrolled,
-            detail: format!("{} insns | ssa_direct={} | 4x_unrolled={} | closed_form_o1={} | ssa_inlined={}",
-                run.insn_count, run.ssa_direct_fns, run.ssa_loops_unrolled, closed, opt_stats.ssa_fns_inlined),
-        }, closed))
+        Some((
+            SuperoptCandidate {
+                name: name.into(),
+                // diff_verify_parsed relates source expressions only. No proof
+                // relates either source to this benchmark's native instructions.
+                z3_proven_equivalent: false,
+                verified_value: reference.clone(),
+                compile_us: run.compile_us,
+                exec_ns: run.exec_ns.max(1),
+                insn_count: run.insn_count,
+                ssa_direct_fns: run.ssa_direct_fns,
+                ssa_loops_unrolled: run.ssa_loops_unrolled,
+                detail: format!(
+                    "{} insns | ssa_direct={} | 4x_unrolled={} | closed_form_o1={} | ssa_inlined={}",
+                    run.insn_count,
+                    run.ssa_direct_fns,
+                    run.ssa_loops_unrolled,
+                    closed,
+                    opt_stats.ssa_fns_inlined
+                ),
+            },
+            closed,
+        ))
     };
     let mut jit_ssa_direct = 0;
     let mut jit_unrolled = 0;

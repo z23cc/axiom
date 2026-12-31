@@ -1,6 +1,6 @@
 //! Optional fixed-point report, including functions without an explicit arena.
 use axiom::{
-    check::{capture_report, CaptureReport, FunctionCaptures},
+    check::{CaptureReport, FunctionCaptures, capture_report},
     parser::parse_module,
 };
 
@@ -34,10 +34,12 @@ fn forwarded_callbacks_are_resolved_after_the_callee_and_keep_contexts() {
     assert!(r.limitations.is_empty(), "{r:?}");
     let forward = function(&r, "forward");
     assert_eq!(forward.callbacks.len(), 2);
-    assert!(forward
-        .callbacks
-        .iter()
-        .all(|c| c.parameter == "cb" && !c.in_task));
+    assert!(
+        forward
+            .callbacks
+            .iter()
+            .all(|c| c.parameter == "cb" && !c.in_task)
+    );
     assert!(forward.callbacks.iter().any(|c| c.in_arena));
     assert!(forward.callbacks.iter().any(|c| !c.in_arena));
     let start = function(&r, "start");
@@ -148,8 +150,10 @@ fn recursive_types_stop_analysis_and_arena_errors_remain_visible() {
     let m = parse_module(source).unwrap();
     let r = capture_report(&m);
     assert!(r.limitations.iter().any(|msg| msg.contains("Arena escape")));
-    assert!(axiom::check::check_module(&m)
-        .diagnostics
-        .iter()
-        .any(|d| d.code == "ARENA_ESCAPE_VIOLATION"));
+    assert!(
+        axiom::check::check_module(&m)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "ARENA_ESCAPE_VIOLATION")
+    );
 }

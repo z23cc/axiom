@@ -95,10 +95,12 @@ fn representable_final_sum_does_not_excuse_overflow_in_the_annotation() {
     let explicit = source.replace("i <= n", "i <= n, 2 * sum + i == i * i");
     let proof = analyze_source(&explicit).unwrap();
     assert_eq!(proof.tier1[0].status, VerifyStatus::ProofFailed);
-    assert!(proof.tier1[0]
-        .counterexample
-        .as_ref()
-        .unwrap()
-        .fault
-        .starts_with("u64_overflow"));
+    assert!(
+        proof.tier1[0]
+            .counterexample
+            .as_ref()
+            .unwrap()
+            .fault
+            .starts_with("u64_overflow")
+    );
 }

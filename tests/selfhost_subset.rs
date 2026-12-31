@@ -1,10 +1,7 @@
 //! The self-hosted compilers give a program the meaning that Stage-0 gives it, or refuse it.
 //! "Stage 1" is `bootstrap/axiomc_self.ax`, "five files" is `bootstrap/axiomc.ax` with its imports.
-#[path = "support/process.rs"]
-mod process;
-#[allow(dead_code)]
-#[path = "support/temp.rs"]
-mod temp;
+use crate::support::process;
+use crate::temp;
 
 use axiom::codegen_llvm::{compile_to_native, link_llvm_ir_with_runtime};
 use axiom::workspace::load_workspace;
@@ -14,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
-use temp::{temp_folder, TempPath};
+use temp::{TempPath, temp_folder};
 
 const ARM64: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 const X86_64: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
@@ -643,7 +640,9 @@ fn a_contract_is_proven_only_if_it_holds() {
         format!("module t\nfn f(x: u64) -> u64 {contract} {{ {body} }}\nfn main() -> u64 {{ 0 }}\n")
     };
     let calls = |g: &str, f: &str| {
-        format!("module t\nfn g(x: u64) -> u64 {g}\nfn f(x: u64) -> u64 {f}\nfn main() -> u64 {{ 0 }}\n")
+        format!(
+            "module t\nfn g(x: u64) -> u64 {g}\nfn f(x: u64) -> u64 {f}\nfn main() -> u64 {{ 0 }}\n"
+        )
     };
     let failed = "Proof FAILED (counterexample found) for `f`";
     let weak = "UNPROVEN `f`: the contracts";

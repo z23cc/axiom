@@ -1,5 +1,5 @@
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
-mod support;
+use crate::support;
 
 const PIVOT: u64 = 1 << 63;
 const HIGH: u64 = u64::MAX - 2;
@@ -99,11 +99,7 @@ fn nonzero_literals_and_invariant_parameters_use_both_arms() {
         |x, _, _| if x < PIVOT { 7 } else { 3 },
     );
     check("pivot", "high", "low", false, |x, _, _| {
-        if x < PIVOT {
-            HIGH
-        } else {
-            LOW
-        }
+        if x < PIVOT { HIGH } else { LOW }
     });
 }
 

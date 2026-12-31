@@ -1,7 +1,7 @@
 use super::{Draft, Edit, Head, PatchOp, Transaction};
 use crate::ast::{Expr, Item};
 use crate::parser::parse_module;
-use crate::smt::index::{walk_block, Node};
+use crate::smt::index::{Node, walk_block};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -42,12 +42,14 @@ impl Transaction {
     ) {
         // Only body replacements can be batched. A strict edit stays strict
         // even if the transaction subsequently fills a named hole.
-        let [Edit {
-            path,
-            op: PatchOp::FillHole {
-                fn_name, hole_id, ..
+        let [
+            Edit {
+                path,
+                op: PatchOp::FillHole {
+                    fn_name, hole_id, ..
+                },
             },
-        }] = edits
+        ] = edits
         else {
             for key in writes {
                 self.fills.remove(key);

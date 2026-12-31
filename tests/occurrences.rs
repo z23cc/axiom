@@ -118,7 +118,9 @@ fn empty_prefix_is_only_a_refutation_search() {
         VerifyStatus::FallbackSim
     );
 
-    let src = format!("pure module occurrences\n{strict}\nfn replay() -> u64 {{ let mut v = Vec.new(); v.push(1); v.clear(); f(v,0) }}");
+    let src = format!(
+        "pure module occurrences\n{strict}\nfn replay() -> u64 {{ let mut v = Vec.new(); v.push(1); v.clear(); f(v,0) }}"
+    );
     let report = analyze_source(&src).unwrap();
     assert!(!report.tier0.has_errors(), "{:?}", report.tier0.diagnostics);
     let module = axiom::parser::parse_module(&src).unwrap();

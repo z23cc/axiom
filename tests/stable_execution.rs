@@ -7,7 +7,7 @@ fn empty() -> Vec<u64> { Vec.new() }
 fn append(take v: Vec<u64>, x: u64) -> Vec<u64> { v.push(x); v }
 ";
 
-fn runner(op: &str) -> impl Fn(&[u64]) -> Vec<usize> {
+fn runner(op: &str) -> impl Fn(&[u64]) -> Vec<usize> + use<> {
     let (left, right) = ARGSORT.split_once(" > v.get(ids.get(j))").unwrap();
     let source = format!("{left} {op} v.get(ids.get(j)){right}\n{INPUT}");
     let module = parse_module(&source).unwrap();

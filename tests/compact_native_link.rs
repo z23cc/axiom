@@ -2,9 +2,8 @@
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
-mod support;
-#[path = "support/temp.rs"]
-mod temp;
+use crate::support;
+use crate::temp;
 
 fn fast_size(body: &str, expected: u64) -> u64 {
     let source = format!("module compact\nfn main() -> u64 {{ {body} }}");

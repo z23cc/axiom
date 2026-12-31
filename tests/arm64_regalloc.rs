@@ -1,5 +1,5 @@
 use axiom::ast::Item;
-use axiom::codegen_ssa_arm64::{emit_ssa_fn_arm64, SsaArm64Code};
+use axiom::codegen_ssa_arm64::{SsaArm64Code, emit_ssa_fn_arm64};
 use axiom::parser::parse_module;
 use axiom::ssa::build_verified_ssa_fn_for_codegen;
 use std::fmt::Write;
@@ -78,10 +78,12 @@ fn nonleaf_only_saves_registers_for_values_live_across_the_call() {
         assert_eq!(code.spills_used, 0, "{name}");
         assert_eq!(saves_and_restores(&code), expected, "{name}");
         // Arguments go directly to X0..X7 without a temporary push/pop.
-        assert!(!code
-            .words
-            .iter()
-            .any(|w| matches!(w & !31, 0xf81f_0fe0 | 0xf841_07e0)));
+        assert!(
+            !code
+                .words
+                .iter()
+                .any(|w| matches!(w & !31, 0xf81f_0fe0 | 0xf841_07e0))
+        );
     }
 }
 
@@ -134,7 +136,7 @@ fn leaf_spills_use_sp_without_saving_fp_lr() {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn live_values_survive_a_spilling_callee_on_arm64() {
-    use axiom::codegen_arm64::{jit_run_arm64, JitValue};
+    use axiom::codegen_arm64::{JitValue, jit_run_arm64};
 
     let sum = (1..=LIVE).sum::<u64>();
     let expected = 10 * sum + 7 * LIVE + 7 * sum;

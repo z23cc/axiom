@@ -1,4 +1,4 @@
-use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use ring::{
     aead, hmac,
     rand::{SecureRandom, SystemRandom},
@@ -117,7 +117,7 @@ fn subject(k: &str, token: &str, iss: &str, aud: &str) -> Option<String> {
     Some(claims.sub)
 }
 
-extern "C" {
+unsafe extern "C" {
     fn axiom_str_len(s: *const c_char) -> u64;
     fn ax_alloc_str_buf(n: usize) -> *mut c_char;
     fn ax_str_made(s: *mut c_char, n: usize) -> *const c_char;
@@ -126,14 +126,16 @@ extern "C" {
 // All input pointers borrow Axiom strings for the duration of the call.
 // Use runtime lengths so embedded NUL bytes are authenticated too.
 unsafe fn input<'a>(s: *const c_char) -> Option<&'a str> {
-    if s.is_null() {
-        return None;
+    unsafe {
+        if s.is_null() {
+            return None;
+        }
+        std::str::from_utf8(std::slice::from_raw_parts(
+            s.cast(),
+            axiom_str_len(s) as usize,
+        ))
+        .ok()
     }
-    std::str::from_utf8(std::slice::from_raw_parts(
-        s.cast(),
-        axiom_str_len(s) as usize,
-    ))
-    .ok()
 }
 
 fn output(result: Option<String>) -> *const c_char {
@@ -149,14 +151,14 @@ fn output(result: Option<String>) -> *const c_char {
 }
 
 macro_rules! export {
-    ($name:ident ($($arg:ident),*) $(, $num:ident)? => $body:expr) => {
-        #[no_mangle]
-        unsafe extern "C" fn $name($($arg:*const c_char,)* $($num:u64)?) -> *const c_char {
+    ($name:ident ($($arg:ident),*) $(, $num:ident)? => $body:expr_2021) => {
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn $name($($arg:*const c_char,)* $($num:u64)?) -> *const c_char { unsafe {
             output((|| { $(let $arg=input($arg)?;)* $body })())
-        }
+        }}
     };
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn random_hex(count: u64) -> *const c_char {
     output(random(count))
 }
@@ -168,35 +170,39 @@ export!(ed25519_sign(seed,msg) => Some(hex::encode(pair(seed)?.sign(msg.as_bytes
 export!(jwt_hs256_issue(k,sub,iss,aud), exp => issue(k,sub,iss,aud,exp));
 export!(jwt_hs256_subject(k,token,iss,aud) => subject(k,token,iss,aud));
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn hmac_sha256_verify(
     k: *const c_char,
     msg: *const c_char,
     tag: *const c_char,
 ) -> i32 {
-    (|| {
-        hmac::verify(
-            &mac_key(input(k)?)?,
-            input(msg)?.as_bytes(),
-            &hex::decode(input(tag)?).ok()?,
-        )
-        .ok()
-    })()
-    .is_some() as i32
+    unsafe {
+        (|| {
+            hmac::verify(
+                &mac_key(input(k)?)?,
+                input(msg)?.as_bytes(),
+                &hex::decode(input(tag)?).ok()?,
+            )
+            .ok()
+        })()
+        .is_some() as i32
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn ed25519_verify(
     pk: *const c_char,
     msg: *const c_char,
     sig: *const c_char,
 ) -> i32 {
-    (|| {
-        signature::UnparsedPublicKey::new(&signature::ED25519, key(input(pk)?)?)
-            .verify(input(msg)?.as_bytes(), &hex::decode(input(sig)?).ok()?)
-            .ok()
-    })()
-    .is_some() as i32
+    unsafe {
+        (|| {
+            signature::UnparsedPublicKey::new(&signature::ED25519, key(input(pk)?)?)
+                .verify(input(msg)?.as_bytes(), &hex::decode(input(sig)?).ok()?)
+                .ok()
+        })()
+        .is_some() as i32
+    }
 }
 
 #[cfg(test)]

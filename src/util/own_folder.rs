@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) fn own_user() -> u32 {
-    extern "C" {
+    unsafe extern "C" {
         fn geteuid() -> u32;
     }
     // SAFETY: only returns the user of this process.

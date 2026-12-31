@@ -1,8 +1,7 @@
 //! A map and a channel drop what is in them once, on every engine.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{refused, runs, wasm_gives, ALL};
+use crate::engines;
+use crate::support;
+use engines::{ALL, refused, runs, wasm_gives};
 use support::cli;
 
 /// Values of many types that need a drop, and what is in them.
@@ -233,9 +232,15 @@ fn a_payload_stays_through_the_guards_and_the_arm() {
     let vec = "let mut v: Vec<T> = Vec.new(); v.push(new(4));";
     let map = "let mut m = Map<u64, T>.new(); m.set(1, new(4));";
     let turns = [
-        format!("{vec} match v[0] {{ Some(p) if swapped(mut v) => p.len(), Some(p) => 9, None => 0 }}"),
-        format!("{vec} match v.get(0) {{ Some(p) if !swapped(mut v) => 9, Some(p) => p.len(), None => 0 }}"),
-        format!("{map} match m.get(1) {{ Some(p) if cleared(mut m) => p.len(), Some(p) => 9, None => 0 }}"),
+        format!(
+            "{vec} match v[0] {{ Some(p) if swapped(mut v) => p.len(), Some(p) => 9, None => 0 }}"
+        ),
+        format!(
+            "{vec} match v.get(0) {{ Some(p) if !swapped(mut v) => 9, Some(p) => p.len(), None => 0 }}"
+        ),
+        format!(
+            "{map} match m.get(1) {{ Some(p) if cleared(mut m) => p.len(), Some(p) => 9, None => 0 }}"
+        ),
         format!("{vec} match v[0] {{ Some(p) => swap(mut v) + p.len() - 1, None => 0 }}"),
     ];
     let turns: Vec<_> = turns.iter().map(String::as_str).collect();
@@ -280,11 +285,26 @@ fn a_tensor_stays_when_its_place_gets_another_one() {
         impl Net { fn step(mut self) -> u64 { self.w.set(0, t(5)); 1 } }
         fn swap(mut v: Vec<Tensor>) -> u64 { v.set(0, t(5)); 1 }";
     let cases = [
-        ("let mut v: Vec<Tensor> = Vec.new(); v.push(t(3)); both(v[0], swap(mut v))", 31),
-        ("let mut n = new Net { w: [t(3)] }; both(n.w.get(0), n.step())", 31),
-        ("let mut v = [t(3), t(4)]; let mut s = 0; for x in v { v.set(0, t(5)); s += x.rows(); } s", 7),
-        ("let mut v = [t(3), t(4)]; let mut s = 0; for x in v { v.set(1, t(5)); s += x.rows(); } s", 7),
-        ("let mut v = [[t(3)], [t(4)]]; let mut s = 0; for x in v { v.set(1, [t(5)]); s += x[0].rows(); } s", 7),
+        (
+            "let mut v: Vec<Tensor> = Vec.new(); v.push(t(3)); both(v[0], swap(mut v))",
+            31,
+        ),
+        (
+            "let mut n = new Net { w: [t(3)] }; both(n.w.get(0), n.step())",
+            31,
+        ),
+        (
+            "let mut v = [t(3), t(4)]; let mut s = 0; for x in v { v.set(0, t(5)); s += x.rows(); } s",
+            7,
+        ),
+        (
+            "let mut v = [t(3), t(4)]; let mut s = 0; for x in v { v.set(1, t(5)); s += x.rows(); } s",
+            7,
+        ),
+        (
+            "let mut v = [[t(3)], [t(4)]]; let mut s = 0; for x in v { v.set(1, [t(5)]); s += x[0].rows(); } s",
+            7,
+        ),
     ];
     runs(&engines::all_cases(items, "", &cases), ALL, "5");
 }

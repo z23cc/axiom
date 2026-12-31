@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 
 use axiom::ast::Item;
 use axiom::parser::parse_module;

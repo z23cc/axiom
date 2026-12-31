@@ -1,7 +1,7 @@
 use super::{Snapshot, Transaction};
 use crate::{ast::Item, parser::parse_module, patch::PatchOp};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const CAPACITY: usize = 128;

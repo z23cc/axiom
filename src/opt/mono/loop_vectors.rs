@@ -4,11 +4,11 @@
 
 use super::captures::free_vars;
 use super::*;
-use crate::opt::egraph::{collect_loop_mutated_vars, MutatedVars};
-use crate::opt::generic_fns::{lookup, Env};
-use crate::opt::walk::{expr_parts, stmt_parts, Part};
+use crate::opt::egraph::{MutatedVars, collect_loop_mutated_vars};
+use crate::opt::generic_fns::{Env, lookup};
+use crate::opt::walk::{Part, expr_parts, stmt_parts};
 use crate::verify::builtins::keeps_elements;
-use crate::verify::expr_ty::{lowered_method_ty, vec_elem_ty, DeclaredTypes};
+use crate::verify::expr_ty::{DeclaredTypes, lowered_method_ty, vec_elem_ty};
 
 /// What a function does with its variables.
 #[derive(Default)]
@@ -221,10 +221,10 @@ impl LoopBody<'_> {
 
     /// Whether the value of `e` can be the vector, or can have it in itself.
     fn can_be(&self, e: &Expr) -> bool {
-        if let Expr::Var(name, _) = self.vector {
-            if self.names.is_only_name(name) {
-                return free_vars(&[], e).contains(name);
-            }
+        if let Expr::Var(name, _) = self.vector
+            && self.names.is_only_name(name)
+        {
+            return free_vars(&[], e).contains(name);
         }
         let ty = self.types.expr_ty(e, &lookup(self.vars));
         let (Some(ty), Some(vector)) = (ty, self.ty) else {

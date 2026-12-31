@@ -2,13 +2,13 @@ use crate::acp::{self, FullCheckReport};
 use crate::ai::evidence::{self, EditScope};
 use crate::ai::program::{LinkedProgram, Program, SessionProgram};
 use crate::ast::*;
-use crate::check::{check_module, CheckResult};
+use crate::check::{CheckResult, check_module};
 use crate::fmt;
 use crate::incremental::IncrementalDb;
 use crate::json;
 use crate::parser::{parse_block_str, parse_expr_str, parse_module};
-use crate::rewrite::{accept, rewrite, Edits};
-use crate::smt::index::{walk_block, Node};
+use crate::rewrite::{Edits, accept, rewrite};
+use crate::smt::index::{Node, walk_block};
 use crate::smt::{FnVerification, VerifyStatus};
 use std::collections::BTreeMap;
 
@@ -496,10 +496,8 @@ fn replace_hole(
             Some(at) => at == (span.line, span.col),
             None => id == "*" || name.as_deref() == Some(id),
         };
-        if matches {
-            if let Some(value) = replacement.take() {
-                replaced = Some(std::mem::replace(expr, value));
-            }
+        if matches && let Some(value) = replacement.take() {
+            replaced = Some(std::mem::replace(expr, value));
         }
         false
     });

@@ -77,8 +77,8 @@ def main():
     boundary = {}
     for suite, required in SUITES.items():
         text = check("cargo", "test", "--locked", "-j", "2", "--color", "never",
-                     "--test", suite, "--", "--format", "pretty", "--color", "never")
-        passed = sorted(re.findall(r"^test (\w+) \.\.\. ok$", text, re.MULTILINE))
+                     "--test", "execution", "--", f"{suite}::", "--format", "pretty", "--color", "never")
+        passed = sorted(re.findall(rf"^test {suite}::(\w+) \.\.\. ok$", text, re.MULTILINE))
         missing = set(required) - set(passed)
         if missing:
             sys.exit(f"{suite} missing boundary checks {sorted(missing)}")

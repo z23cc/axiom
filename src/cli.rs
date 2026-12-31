@@ -226,7 +226,7 @@ pub fn run() {
                         .iter()
                         .any(|s| matches!(s.as_str(), "-h" | "--help")) =>
             {
-                return pkg::help(pkg_json)
+                return pkg::help(pkg_json);
             }
             Ok(Some(words)) => args.extend(words),
             Ok(None) => {

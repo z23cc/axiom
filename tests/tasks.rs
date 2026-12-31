@@ -1,8 +1,7 @@
 //! The interpreter runs tasks, deep calls and the memory counters like a native program.
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
-use engines::{runs, ALL, ENGINES};
+use crate::engines;
+use crate::support;
+use engines::{ALL, ENGINES, runs};
 use support::cli;
 
 const REC: &str = "module m
@@ -413,7 +412,7 @@ static RAW_CHANNELS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // Raw receives have no deadline. Keep the channel alive if a worker gets stuck.
 fn check_channel_progress(check: fn()) {
-    use std::sync::mpsc::{channel, RecvTimeoutError};
+    use std::sync::mpsc::{RecvTimeoutError, channel};
     let _alone = RAW_CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
     let (done, completion) = channel();
     let worker = std::thread::spawn(move || {
@@ -1231,7 +1230,10 @@ fn branches_that_change_the_same_container_run_one_after_another() {
 fn a_branch_waits_for_a_message_of_another_branch() {
     const LLVM: &[&str] = ALL[ALL.len() - 1];
     for (body, value) in [
-        ("parallel { d.send(c.recv() + 1); c.send(6); } d.recv()", "7"),
+        (
+            "parallel { d.send(c.recv() + 1); c.send(6); } d.recv()",
+            "7",
+        ),
         ("parallel { pass(c, d); six(c); } d.recv()", "7"),
         // Each one waits for the next one.
         (

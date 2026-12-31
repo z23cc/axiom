@@ -143,7 +143,14 @@ also points to the versioned showcases.
 - [Packed bytes](docs/std-byte-utils.md) and [codecs](docs/std-codec.md) cover UTF-8, checksums, CSV, URLs and integer encodings.
 - [HTTP](docs/std-http.md) and [JSON](docs/std-json-value.md) work on values without opening sockets.
 
-Run `cargo test --locked` for the normal test suite. Generate the
+Run `cargo test --locked` for the normal test suite. The Rust sources use Edition 2024.
+Integration tests share six binaries. Register a new test file with a `mod`
+declaration in `tests/language.rs`, `tests/verification.rs`, `tests/optimization.rs`,
+`tests/execution.rs` or `tests/tooling.rs`. The generated backend matrix runs separately.
+For example, `cargo test --test execution -- map_values::` runs one module.
+Set `CARGO_PROFILE_TEST_DEBUG=2` when debugging a test.
+
+Generate the
 [standard library evidence report](bench/stdlib/README.md) to distinguish
 cross-engine test results, proofs of stated properties, contract mutation
 checks and independent proof replay. The [AI benchmark](bench/ai/README.md)

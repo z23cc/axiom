@@ -322,10 +322,10 @@ impl Symbols {
         let mut todo: Vec<&String> = terms.into_iter().collect();
         while let Some(term) = todo.pop() {
             for token in term.split([' ', '(', ')']) {
-                if let Some(&i) = self.by_name.get(token) {
-                    if reached.insert(i) {
-                        todo.extend(&self.list[i].term);
-                    }
+                if let Some(&i) = self.by_name.get(token)
+                    && reached.insert(i)
+                {
+                    todo.extend(&self.list[i].term);
                 }
             }
         }

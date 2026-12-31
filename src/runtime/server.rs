@@ -1,16 +1,17 @@
 use crate::ast::*;
-use crate::durable_sqlite::{validate_module_schema, Access, Codec, Snapshot, SqliteStore};
+use crate::durable_sqlite::{Access, Codec, Snapshot, SqliteStore, validate_module_schema};
 use crate::fmt;
 use crate::json;
 use crate::runtime::{Interpreter, RuntimeFault, Value};
-use crate::tier_split::{split_fullstack, RpcEndpoint, SplitBundle};
+use crate::tier_split::{RpcEndpoint, SplitBundle, split_fullstack};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{
+    Arc, Mutex, PoisonError,
     atomic::{AtomicBool, Ordering},
-    mpsc, Arc, Mutex, PoisonError,
+    mpsc,
 };
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -213,7 +214,7 @@ fn check_refinements(
 ) -> Result<(), String> {
     let name = match ty {
         TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
-            return check_refinements(interp, m, inner, arg)
+            return check_refinements(interp, m, inner, arg);
         }
         TypeExpr::Named(name) => name,
         _ => return Ok(()),

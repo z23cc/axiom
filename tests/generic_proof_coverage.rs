@@ -23,11 +23,9 @@ fn bad<T>(x: T) -> u64 ensures |r| { r == 1 } { 2 }
 fn main() -> Option<u64> { Some(0) }
 "#;
 
-#[path = "support/process.rs"]
-mod process;
+use crate::support::process;
 
-#[path = "support/temp.rs"]
-mod temp;
+use crate::temp;
 use temp::temp_path;
 
 fn verify(file: &Path, source: &str, status: &str, expected: &[(&str, &str)]) {

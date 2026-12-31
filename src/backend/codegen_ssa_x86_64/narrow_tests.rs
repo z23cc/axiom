@@ -1,6 +1,6 @@
 use super::emit_ssa_fn_x86_64_obj;
 use crate::ast::{BinOp, Item};
-use crate::ssa::{build_verified_ssa_fn_for_codegen, SsaOp};
+use crate::ssa::{SsaOp, build_verified_ssa_fn_for_codegen};
 
 fn check_mod_sum(rounds: u64, limit: u64, scale: u64, divisor: u64, seed: u64, vectorized: bool) {
     let source = format!(

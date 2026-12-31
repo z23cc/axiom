@@ -1,10 +1,9 @@
-#[path = "support/engines.rs"]
-mod engines;
-mod support;
+use crate::engines;
+use crate::support;
 
 use axiom::runtime::{
-    interpreter::{Elem, Value},
     Interpreter,
+    interpreter::{Elem, Value},
 };
 use std::io::Write;
 use std::process::{Command, Stdio};

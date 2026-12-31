@@ -1,5 +1,5 @@
 //! Commit policies for the sessions JSON-lines CLI.
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -55,7 +55,17 @@ fn commit(flags: &[&str], mut patch: Value, commit: Value, violation: Option<&st
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    let [open, before, begin, patch, impact, preview, result, head, read] = replies.as_slice()
+    let [
+        open,
+        before,
+        begin,
+        patch,
+        impact,
+        preview,
+        result,
+        head,
+        read,
+    ] = replies.as_slice()
     else {
         panic!("{flags:?}: unexpected replies {replies:?}");
     };

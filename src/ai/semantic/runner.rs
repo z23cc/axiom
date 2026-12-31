@@ -2,8 +2,8 @@ use super::{Snapshot, Transaction, Workspace};
 use crate::ai::evidence;
 use crate::ast::{Item, Module};
 use crate::backend::worker::{self, Worker};
-use crate::frontend::fn_key::{item_keys, Digest};
-use serde_json::{json, Value};
+use crate::frontend::fn_key::{Digest, item_keys};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub(super) fn test(snapshot: &Snapshot, sandbox: bool) -> Result<Value, String> {
@@ -109,18 +109,20 @@ fn run(request: &str, sandbox: bool) -> Result<Value, String> {
         }
         let mut report = json!({"total":tests.total,"passed":tests.passed.len()});
         if tests.total != tests.passed.len() {
-            report["failures"] = json!(tests
-                .failures
-                .into_iter()
-                .chain(
-                    tests
-                        .empty
-                        .into_iter()
-                        .map(|name| format!("no checks: {name}"))
-                )
-                .take(5)
-                .map(|s| s.chars().take(256).collect::<String>())
-                .collect::<Vec<_>>());
+            report["failures"] = json!(
+                tests
+                    .failures
+                    .into_iter()
+                    .chain(
+                        tests
+                            .empty
+                            .into_iter()
+                            .map(|name| format!("no checks: {name}"))
+                    )
+                    .take(5)
+                    .map(|s| s.chars().take(256).collect::<String>())
+                    .collect::<Vec<_>>()
+            );
         }
         return Ok(report);
     }

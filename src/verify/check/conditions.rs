@@ -20,11 +20,11 @@ pub(super) fn condition_fns(m: &Module) -> BTreeMap<String, String> {
             span: td.span,
         };
         each_expr(&mut condition, &mut |e| {
-            if let Expr::Call { callee: name, .. } | Expr::Var(name, _) = e {
-                if is_fn(name) {
-                    let ty = || td.name.clone();
-                    found.entry(name.clone()).or_insert_with(ty);
-                }
+            if let Expr::Call { callee: name, .. } | Expr::Var(name, _) = e
+                && is_fn(name)
+            {
+                let ty = || td.name.clone();
+                found.entry(name.clone()).or_insert_with(ty);
             }
             true
         });

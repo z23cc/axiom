@@ -3,8 +3,8 @@
 //! definitions. Unsupported terms leave the entire original query to Z3.
 
 use super::{
-    i64_domain, stmt::split_smt_args, u64_domain, z3, z3_pool, Obligation, Symbols, Z3Outcome,
-    TWO_64,
+    Obligation, Symbols, TWO_64, Z3Outcome, i64_domain, stmt::split_smt_args, u64_domain, z3,
+    z3_pool,
 };
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -109,8 +109,11 @@ impl Encoder<'_> {
             }
             ["bv2int", expr] => {
                 let args = parts(expr)?;
-                let [op @ ("bvand" | "bvor" | "bvxor" | "bvshl" | "bvlshr" | "bvashr"), a, b] =
-                    args.as_slice()
+                let [
+                    op @ ("bvand" | "bvor" | "bvxor" | "bvshl" | "bvlshr" | "bvashr"),
+                    a,
+                    b,
+                ] = args.as_slice()
                 else {
                     return None;
                 };
