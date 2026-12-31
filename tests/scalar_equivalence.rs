@@ -1,3 +1,6 @@
+#[allow(dead_code)]
+mod support;
+
 use axiom::synth::{diff_verify_modules, synth_from_spec, DiffStatus, FnDiffResult};
 
 fn compare(sig: &str, before: &str, after: &str) -> FnDiffResult {
@@ -131,6 +134,40 @@ fn gone(x: u64) -> u64 { x +% 1 }";
         let named = rows.any(|f| f.status != DiffStatus::Equivalent);
         if r.all_equivalent || !named {
             faults.push(format!("{from} -> {to}: {r:?}"));
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n\n"));
+}
+
+#[test]
+fn diff_verify_reports_a_modifier_that_only_one_version_has() {
+    let plain = "module m\nfn f(x: u64) -> u64 { x }\nfn g(x: u64) -> u64 { x }\n";
+    let mut faults = Vec::new();
+    for word in [
+        "priv",
+        "@server",
+        "@client",
+        "@edge",
+        "@gpu",
+        "@memo",
+        "reactive",
+        "@fast_math",
+    ] {
+        let marked = plain.replace("fn f", &format!("{word} fn f"));
+        for (old, new, exit) in [
+            (plain, &*marked, 2),
+            (&marked, plain, 2),
+            (&marked, &marked, 0),
+        ] {
+            let args = ["diff-verify", "new.ax", "--json"];
+            let (status, out, err) = support::outcome(old, &[("new.ax", new)], &args);
+            let report: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
+            let name = format!("{word} fn f");
+            let rows = report["functions"].as_array();
+            let named = rows.is_some_and(|rows| rows.iter().any(|row| row["fn"] == *name));
+            if status.code() != Some(exit) || named != (exit == 2) {
+                faults.push(format!("{old}->\n{new}{status}\n{out}{err}"));
+            }
         }
     }
     assert!(faults.is_empty(), "{}", faults.join("\n\n"));
