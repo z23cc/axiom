@@ -10,7 +10,8 @@ pub(super) struct Plan {
     pivot: ValueId,
     compare: u32,
     reverse: bool,
-    take_element: bool,
+    element: ValueId,
+    arms: [ValueId; 2],
 }
 
 pub(super) fn plan(ssa: &SsaFn, head: &BasicBlock, layout: &FullSsaLayout) -> Option<Plan> {
@@ -123,20 +124,24 @@ pub(super) fn plan(ssa: &SsaFn, head: &BasicBlock, layout: &FullSsaLayout) -> Op
     {
         return None;
     }
-    let mut take_element = if (then_val, else_val) == (x, pivot) {
-        true
-    } else if (then_val, else_val) == (pivot, x) {
-        false
-    } else {
+    // This body defines only the element, predicate, selected value and
+    // two updates. The only other changing inputs are the header phis.
+    let mut arms = [then_val, else_val];
+    if arms
+        .iter()
+        .any(|v| *v == iv || *v == sum || layout.val_types.get(v) != Some(&SsaType::U64))
+    {
         return None;
-    };
+    }
     let compare = match op {
         BinOp::Lt | BinOp::Gt => 0x6ee0_3400, // CMHI
         BinOp::Le | BinOp::Ge => 0x6ee0_3c00, // CMHS
         BinOp::Eq | BinOp::Ne => 0x6ee0_8c00, // CMEQ
         _ => return None,
     };
-    take_element ^= op == BinOp::Ne;
+    if op == BinOp::Ne {
+        arms.swap(0, 1);
+    }
     let reverse = (rhs == x) ^ matches!(op, BinOp::Lt | BinOp::Le);
     Some(Plan {
         data,
@@ -146,7 +151,8 @@ pub(super) fn plan(ssa: &SsaFn, head: &BasicBlock, layout: &FullSsaLayout) -> Op
         pivot,
         compare,
         reverse,
-        take_element,
+        element: x,
+        arms,
     })
 }
 
@@ -166,6 +172,26 @@ impl Arm64Emitter {
         self.emit_load_val_word(layout, p.pivot, 0, 13);
         self.emit(0x8b0a_0c0c | (p.data << 5)); // ADD X12, data, X10, LSL #3
         self.emit(0x4e08_0db4); // DUP V20.2D, X13
+
+        // A true NEON lane is all ones, so subtracting the mask counts matches.
+        let count = layout.const_ints.get(&p.arms[0]) == Some(&1)
+            && layout.const_ints.get(&p.arms[1]) == Some(&0);
+        let mut inputs = [None; 2];
+        if !count {
+            for (slot, value) in p.arms.into_iter().enumerate() {
+                if value == p.element {
+                    continue;
+                }
+                inputs[slot] = Some(if value == p.pivot {
+                    20
+                } else {
+                    let reg = 21 + slot as u32;
+                    self.emit_load_val_word(layout, value, 0, 13);
+                    self.emit(0x4e08_0da0 | reg); // DUP Vd.2D, X13
+                    reg
+                });
+            }
+        }
         for r in 4..8 {
             self.emit(0x6f00_e400 | r);
         }
@@ -177,9 +203,14 @@ impl Arm64Emitter {
             self.emit(p.compare | (b << 16) | (a << 5) | (16 + i));
         }
         for i in 0..4 {
-            let (yes, no) = if p.take_element { (i, 20) } else { (20, i) };
-            self.emit(0x6e60_1c00 | (no << 16) | (yes << 5) | (16 + i)); // BSL
-            self.emit(0x4ee0_8400 | ((16 + i) << 16) | ((4 + i) << 5) | (4 + i));
+            let op = if count {
+                0x6ee0_8400 // SUB
+            } else {
+                let [yes, no] = inputs.map(|reg| reg.unwrap_or(i));
+                self.emit(0x6e60_1c00 | (no << 16) | (yes << 5) | (16 + i)); // BSL
+                0x4ee0_8400 // ADD
+            };
+            self.emit(op | ((16 + i) << 16) | ((4 + i) << 5) | (4 + i));
         }
         self.emit(0x9101_018c); // ADD X12, X12, #64
         self.emit(0x9100_214a); // ADD X10, X10, #8
