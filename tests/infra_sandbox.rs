@@ -102,6 +102,29 @@ fn an_endless_loop_fails_without_stopping_the_suite() {
     assert!(out.contains("✓ test \"next\""), "{out}");
 }
 
+fn sandbox_sessions<const N: usize>(requests: [Value; N]) -> [Value; N] {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .args(["sessions", "--allow-tests", "--sandbox"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    for request in &requests {
+        writeln!(child.stdin.as_mut().unwrap(), "{request}").unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let replies: Vec<Value> = stdout
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    for reply in &replies {
+        assert_eq!(reply["ok"], true, "{reply}");
+    }
+    replies.try_into().unwrap_or_else(|_| panic!("{stdout}"))
+}
+
 #[test]
 fn session_workers_isolate_drafts_and_enforce_the_sandbox() {
     let dir = tempfile::tempdir().unwrap();
@@ -125,29 +148,8 @@ fn session_workers_isolate_drafts_and_enforce_the_sandbox() {
         json!({"op":"test","session":"a"}),
         json!({"op":"head"}),
     ];
-    let mut child = Command::new(env!("CARGO_BIN_EXE_axiom"))
-        .args(["sessions", "--allow-tests", "--sandbox"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    for request in &requests {
-        writeln!(child.stdin.as_mut().unwrap(), "{request}").unwrap();
-    }
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let replies: Vec<Value> = stdout
-        .lines()
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect();
-    let [_, _, _, _, _, first, failed, retry, head] = replies.as_slice() else {
-        panic!("{stdout}");
-    };
-    for reply in &replies {
-        assert_eq!(reply["ok"], true, "{reply}");
-    }
-    for report in [first, retry] {
+    let [_, _, _, _, _, first, failed, retry, head] = sandbox_sessions(requests);
+    for report in [&first, &retry] {
         assert_eq!(report["success"], true, "{report}");
         assert_eq!(report["passed"], json!(["write", "fresh", "network"]));
     }
@@ -159,4 +161,60 @@ fn session_workers_isolate_drafts_and_enforce_the_sandbox() {
     );
     assert_eq!(head["source"], source);
     assert_eq!(fs::read_to_string(path).unwrap(), "host");
+}
+
+#[test]
+fn a_user_method_named_map_gpu_is_allowed() {
+    let source = r#"module demo
+        struct Cpu { n: u64 }
+        impl Cpu { fn map_gpu(self) -> u64 { self.n } }
+        test "cpu" {
+            let cpu = new Cpu { n: 42 };
+            assert_eq(cpu.map_gpu(), 42);
+        }"#;
+    let (out, _) = support::cli(source, SANDBOX, 0);
+    assert!(out.contains("✓ test \"cpu\""), "{out}");
+}
+
+#[test]
+fn the_builtin_table_map_gpu_is_still_denied() {
+    let source = r#"module demo
+        table T { v: u64 }
+        test "gpu" {
+            let _id = T.insert(5);
+            T.map_gpu(v, 2, 1);
+            assert_eq(T.sum(v), 11);
+        }"#;
+    let (out, _) = support::cli(source, SANDBOX, 1);
+    assert!(
+        out.contains("✗ test \"gpu\"") && out.contains("sandbox denied GPU"),
+        "{out}"
+    );
+}
+
+const STRINGS: &str = r#"module demo
+        fn message() -> str { "hello" }
+        test "strings" {
+            let q = Channel<str>.new();
+            q.send(message());
+            assert_eq(q.recv(), "hello");
+        }"#;
+
+#[test]
+fn string_channels_work_in_the_cli_sandbox() {
+    let (out, _) = support::cli(STRINGS, SANDBOX, 0);
+    assert!(out.contains("✓ test \"strings\""), "{out}");
+}
+
+#[test]
+fn string_channels_work_in_the_session_sandbox() {
+    let [_, _, _, report] = sandbox_sessions([
+        json!({"op":"open","source":STRINGS.replacen("hello", "before", 1)}),
+        json!({"op":"begin","session":"a"}),
+        json!({"op":"patch","session":"a","kind":"replace_body","fn_name":"message",
+               "code":r#"{ "hello" }"#}),
+        json!({"op":"test","session":"a"}),
+    ]);
+    assert_eq!(report["success"], true, "{report}");
+    assert_eq!(report["passed"], json!(["strings"]));
 }
