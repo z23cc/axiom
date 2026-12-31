@@ -40,6 +40,23 @@ extract the payload of `Some`, `Ok` or `Err` on Option and Result.
 A custom variant with the same name still requires `as`, for example
 `Maybe.Some as s => s.val`.
 
+## Types and variant paths
+
+Use `::` to select an item in a module and `.` to select a variant.
+Angle brackets belong to the type. A type annotation can restrict a
+parameter to one state, but a match arm must spell out the tag with a dot.
+
+```axiom
+enum Door { Open, Shut }
+fn score(d: Door<Open>) -> u64 {
+    match d { Door.Open => 42, _ => 0 }
+}
+```
+
+For a generic enum, put the tag after the complete type, for example
+`shapes::Box<Vec<u64>>.Full as box`. Use `Payment.Settled` in a match
+even when the signature contains `Payment<Settled>`.
+
 ## Constructors in control flow
 
 Use `new` for every braced value constructor, including empty values, maps,

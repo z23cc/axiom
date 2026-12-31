@@ -865,3 +865,18 @@ fn main() -> u64 {
 }";
     engines::agree_in(main, &[("shapes.ax", lib)], 42);
 }
+
+#[test]
+fn state_annotations_and_variant_paths_are_distinct() {
+    let src = "module m
+enum Door { Open, Shut }
+fn score(d: Door<Open>) -> u64 {
+    match d { Door.Open => 42, _ => 0 }
+}
+fn main() -> u64 { score(Door.Open) }";
+    let tree = parse_module(src).unwrap();
+    let printed = axiom::fmt::format_module(&tree);
+    assert!(printed.contains("d: Door<Open>"), "{printed}");
+    assert!(printed.contains("Door.Open =>"), "{printed}");
+    agree(&printed, 42);
+}
