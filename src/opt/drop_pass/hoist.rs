@@ -513,12 +513,6 @@ impl Scope<'_, '_> {
             return;
         }
         let span = operand.span();
-        if ty == Some(TypeExpr::Unit) {
-            let mut value = std::mem::replace(operand, Expr::UnitLit(span));
-            self.eval(&mut value, true, span);
-            self.out.push(Stmt::ExprStmt { expr: value, span });
-            return;
-        }
         let ctor = self.ctor(operand, ty.as_ref());
         let name = self.new_name("__ax_ord_");
         let mut value = std::mem::replace(operand, Expr::Var(name.clone(), span));

@@ -809,6 +809,7 @@ mod tests {
             "module m
              struct P {{ x: u64, y: u64 }}
              fn eat(take v: Vec<u64>, c: Channel<u64>) {{ c.send(v.len()); }}
+             fn three(a: u64, b: unit, v: Vec<u64>) -> u64 {{ a + v.len() }}
              fn main() {{
                  let c = Channel<u64>.new(); let d = Channel<u64>.new();
                  let v = [1, 2]; let mut rows = [P {{ x: 1, y: 2 }}];
@@ -840,6 +841,7 @@ mod tests {
             ("rows.push(P { x: c.recv(), y: c.recv() })", 1),
             ("rows[0] = P { x: c.recv(), y: c.recv() }; d.send(9);", 2),
             ("let r = [P { x: c.recv(), y: c.recv() }]; d.send(9);", 2),
+            ("three(c.recv(), c.send(5), [c.recv()]);", 1),
         ] {
             assert_eq!(branches(code), count, "{code}");
         }
