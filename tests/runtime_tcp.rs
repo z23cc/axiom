@@ -165,15 +165,19 @@ fn cancellation_wakes_an_infinite_wait_through_a_dropped_intermediate_scope() {
 fn native_echo_exits_at_its_scope_deadline_without_connections() {
     let dir = std::env::temp_dir().join(format!("axiom-echo-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
+    // Exercise the raw TCP module without activating the optional TLS adapter.
+    std::fs::write(
+        dir.join("echo.ax"),
+        include_str!("../examples/reactor/echo.ax"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("reactor.ax"),
+        include_str!("../packages/reactor/src/reactor.ax"),
+    )
+    .unwrap();
     let mut build = Command::new(env!("CARGO_BIN_EXE_axiom"));
-    build.args([
-        "build",
-        concat!(env!("CARGO_MANIFEST_DIR"), "/packages/reactor/src/echo.ax"),
-        "--target",
-        "native",
-        "-o",
-        "./echo",
-    ]);
+    build.args(["build", "echo.ax", "--target", "native", "-o", "./echo"]);
     let (status, out, err) = process::run(build, &dir);
     if !status.success() {
         std::fs::remove_dir_all(&dir).unwrap();

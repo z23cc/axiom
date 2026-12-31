@@ -5,6 +5,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export AXIOM=${AXIOM:-axiom}
 
+"$AXIOM" pkg .
 "$AXIOM" check .
 
 # Keep the reactor separate from the consumer's Io and Console capabilities.
@@ -22,7 +23,7 @@ reactor = { path = "$PWD" }
 [capabilities]
 allow = ["Ffi", "Net", "Io", "Console"]
 TOML
-python3 ../native.py build "$tmp" -o "$tmp/server"
+"$AXIOM" build "$tmp" -o "$tmp/server"
 openssl req -new -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
     -addext 'subjectAltName=DNS:localhost' -keyout "$tmp/key.pem" -out "$tmp/cert.pem"
 node tests/protocols.mjs "$tmp"

@@ -1,0 +1,1 @@
+{"sources":["tls.c","protocol.c"],"pkg_config":["openssl >= 3.0","libnghttp2 >= 1.52","libllhttp >= 9.0"],"libraries":[],"cflags":[]}

@@ -1,9 +1,9 @@
-# Native TCP reactor
+# Native TCP and TLS servers
 
 Build the text echo example from the repository root with the Axiom CLI on PATH.
 
 ```sh
-axiom build packages/reactor/src/echo.ax --target native -o /tmp/axiom-echo
+axiom build examples/reactor --target native --no-native -o /tmp/axiom-echo
 /tmp/axiom-echo
 ```
 
@@ -12,11 +12,12 @@ echoes the first available chunk and closes that connection. It exits on a
 30-second idle timeout or a stop signal. Pass a total lifetime in milliseconds
 (e.g. `/tmp/axiom-echo 5000`) to bound the entire loop even under load. TCP can split a line over many reads.
 
-Put `src/reactor.ax` beside the importing module and use `import reactor;`.
+For TCP alone, use `--no-native` to skip the optional TLS adapter, or put
+`src/reactor.ax` beside the importing module and use `import reactor;`.
 Callers need `uses { Ffi, Net }`. The package uses the native runtime linked
 by the LLVM build. The C declarations are in `runtime/axiom_core.h`.
 
-## Serving
+## Raw TCP
 
 One owner drives each server. A single wait multiplexes nonblocking clients
 using kqueue on macOS or epoll on Linux. Waiting yields scheduler capacity to
@@ -64,3 +65,62 @@ alone. Subsequent waits can use another live scope on the same server.
 At the C boundary, another thread may trigger cancellation while the owner
 waits. Keep each handle alive through all calls that use it. Only the owner
 may shut down or close a server.
+
+## HTTPS on loopback
+
+Use the [example manifest](../../examples/reactor/axiom.toml) as a template
+and build the consumer with `axiom build <project> -o <binary>`. This enables
+the [native recipe](native.json). It requires pkg-config, OpenSSL 3.0+,
+libnghttp2 1.52+ and llhttp 9+ (pkg-config name `libllhttp`). On macOS,
+`brew install pkgconf openssl@3 libnghttp2 llhttp` provides these libraries.
+See [the tested consumer](tests/server.ax.in) for a complete request loop.
+
+```axiom
+let server = TlsServer.listen(0, "cert.pem", "key.pem");
+let root = Cancellation.root();
+let scope = root.after(30000);
+if server.port() == 0 { return 1; }
+let version = server.wait_for(scope, 5000);
+if version == 0 { return server.status(); }
+if !server.reply(200, "hello") { return 1; }
+if server.shutdown(1000) { 0 } else { 1 }
+```
+
+Supply a PEM certificate chain and its unencrypted private key. As with TCP,
+a zero result from `port()` indicates setup failure. One owner drives a
+nonblocking poll loop covering the listener, TLS handshakes, reads, writes
+and the cancellation descriptor. TLS 1.2 or later is required. ALPN prefers
+`h2`, then `http/1.1`. Clients without ALPN use HTTP/1.1. No plaintext
+connections, upgrades or CONNECT tunnels are supported.
+
+* `wait_for(scope, timeout_ms)` returns 1 for a complete HTTP/1.1 request,
+  2 for an HTTP/2 stream or 0 for a wait status from the table above.
+  Scope cancellation or expiry wakes a wait and leaves the server reusable.
+  `scope.borrow_ptr()` is valid only during the call borrowing it. Native
+  adapters retaining the scope must first create a child or a watch.
+* `method()`, `path()` (including any query) and `body()` return borrowed
+  tainted text. Validate before use. Embedded NULs are rejected. Call
+  `reply(status, text)` once per request. It copies a plain-text response
+  with status 200–599 and ends the borrow. A false result closes that peer.
+  Subsequent waits or `shutdown(timeout_ms)` drive queued output. Shutdown
+  stops acceptance and drains responses under one monotonic deadline.
+* llhttp handles HTTP/1.1 framing, chunked bodies and connection reuse.
+  nghttp2 manages HTTP/2 streams, header compression and flow control.
+  Multiple streams may arrive concurrently. Application handlers run
+  sequentially, so slow handlers delay all clients.
+* Limits are 128 clients, 10 seconds per handshake, 30 seconds idle,
+  16 HTTP/2 streams per connection, 8 KiB paths, 31-byte methods and
+  a 32 KiB header budget per request. Request bodies and responses are
+  text only, each up to 1 MiB. HTTP/2 shares that byte budget across
+  buffered stream bodies and queued replies on the connection.
+  Protocol errors and excess input close the affected peer or reset a stream.
+
+From the repository root, with Node.js and the OpenSSL CLI installed, run
+
+```sh
+AXIOM="$PWD/target/debug/axiom" bash packages/reactor/verify.sh
+```
+
+The check uses an ephemeral certificate, a stalled handshake, a reused
+HTTP/1.1 connection and interleaved HTTP/2 streams. A large echo exercises
+flow control in both directions.
