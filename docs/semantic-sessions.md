@@ -307,6 +307,52 @@ edits to the private draft. Omitting both guards permits automatic replay.
 A digest requires a revision and exactly 64 lowercase hexadecimal digits.
 Malformed guards return `invalid_request` and leave the session available.
 
+### Test a preview from a local client
+
+Use the Python `connect` and `call` helpers from the socket example above
+with a fresh server. This example runs a trusted two-file project in a
+separate process. The temporary directory separates source files. It does
+not restrict the program's access to the filesystem or network. Use a
+sandbox for untrusted code.
+
+```python
+from pathlib import Path
+import subprocess
+import tempfile
+
+def test_and_commit(client, amount):
+    call(client, "begin", session="edit")
+    call(client, "patch", session="edit", kind="replace_body",
+         fn_name="fee::amount", code="{ %d }" % amount)
+    preview = call(client, "preview", session="edit")
+    with tempfile.TemporaryDirectory() as directory:
+        files = preview["files"]
+        if set(files) != {"main.ax", "fee.ax"} or preview["entry"] != "main.ax":
+            raise ValueError("unexpected project layout")
+        for name, text in files.items():
+            (Path(directory) / name).write_bytes(text.encode())
+        result = subprocess.run(["axiom", "test", "main.ax"], cwd=directory, timeout=30)
+    if result.returncode:
+        call(client, "abort", session="edit")
+        return False
+    call(client, "commit", session="edit", expected_head=preview["head_revision"],
+         expected_digest=preview["digest"])
+    return True
+
+with connect() as client:
+    call(client, "open", entry="main.ax", files={
+        "main.ax": 'module app\nimport fee;\nfn total() -> u64 { fee::amount() }\n'
+                   'test "approved fee" { assert(total() == 12); }\n',
+        "fee.ax": "module fee\npub fn amount() -> u64 { 10 }\n",
+    })
+    for amount in (11, 12):
+        print(amount, test_and_commit(client, amount))
+```
+
+The first test intentionally fails. The second succeeds and publishes
+revision 1. The client enforces the test policy. Other clients can still
+use ordinary commits.
+
 ## Errors and retries
 
 ```json
