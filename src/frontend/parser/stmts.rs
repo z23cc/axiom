@@ -259,15 +259,15 @@ impl Parser {
                 {
                     if name == &format!("Tuple{}", bindings.len())
                         && fields.len() == bindings.len()
-                        && fields
-                            .iter()
-                            .enumerate()
-                            .all(|(i, (key, _))| tuple_index(key) == Some(i))
+                        && (0..bindings.len())
+                            .all(|i| fields.iter().any(|(key, _)| tuple_index(key) == Some(i)))
                     {
                         let mut out = Vec::with_capacity(bindings.len() * 2);
-                        let mut tmps = Vec::with_capacity(bindings.len());
+                        // Evaluate in source order, then move each temporary by field index.
+                        let mut tmps = vec![String::new(); bindings.len()];
                         let id = self.made_up();
-                        for (idx, (_, fexpr)) in fields.iter().enumerate() {
+                        for (key, fexpr) in fields {
+                            let idx = tuple_index(key).expect("complete tuple fields");
                             let tname = format!("__tup_{id}_{idx}");
                             out.push(Stmt::Let {
                                 mutable: false,
@@ -276,7 +276,7 @@ impl Parser {
                                 value: fexpr.clone(),
                                 span,
                             });
-                            tmps.push(tname);
+                            tmps[idx] = tname;
                         }
                         for (idx, (is_mut, bname, bspan)) in bindings.into_iter().enumerate() {
                             if let Some(var) = bname {
@@ -780,54 +780,23 @@ fn stable_operand(expr: &Expr) -> bool {
 }
 
 fn check_compound_target(lhs: &Expr, op: &TokenKind, rhs: &Expr) -> Result<(), ParseError> {
-    use crate::opt::egraph::{collect_expr_mutated_vars, MutatedVars};
-
-    struct Target<'a> {
-        name: &'a str,
-        written: bool,
-    }
-    impl MutatedVars for Target<'_> {
-        fn rebound(&mut self, name: &str) {
-            self.written |= name == self.name;
-        }
-        fn changed_in_place(&mut self, name: &str) {
-            self.rebound(name);
-        }
-    }
-
     let base = match lhs {
         Expr::FieldAccess { expr, .. } => expr.as_ref(),
         other => other,
     };
-    match base {
-        Expr::TableIndex { key, .. } => {
-            // Native indexed += and -= evaluate the key once, then RHS, then read.
-            if matches!(op, TokenKind::PlusEq | TokenKind::MinusEq) {
-                return Ok(());
-            }
-            for operand in [key.as_ref(), rhs] {
-                if !stable_operand(operand) {
-                    return Err(ParseError {
+    if let Expr::TableIndex { key, .. } = base {
+        // Native indexed += and -= evaluate the key once, then RHS, then read.
+        if matches!(op, TokenKind::PlusEq | TokenKind::MinusEq) {
+            return Ok(());
+        }
+        for operand in [key.as_ref(), rhs] {
+            if !stable_operand(operand) {
+                return Err(ParseError {
                         message: "indexed compound assignment requires a simple key and value; evaluate complex expressions in let bindings first".into(),
                         span: operand.span(),
                     });
-                }
             }
         }
-        Expr::Var(name, _) => {
-            let mut target = Target {
-                name,
-                written: false,
-            };
-            collect_expr_mutated_vars(rhs, &mut target);
-            if target.written {
-                return Err(ParseError {
-                    message: format!("compound assignment value may modify '{name}'; evaluate it in a let binding first"),
-                    span: rhs.span(),
-                });
-            }
-        }
-        _ => {} // expr_to_lvalue diagnoses unsupported targets.
     }
     Ok(())
 }

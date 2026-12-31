@@ -8,7 +8,13 @@ fn program(body: &str) -> String {
 
 #[test]
 fn destructuring_reads_fields_by_index_regardless_of_initializer_order() {
+    engines::runs(
+        &program("let (x,y)=new Tuple2{_1:[2],_0:[1]}; x[0]+y[0]"),
+        engines::ENGINES,
+        "3",
+    );
     for body in [
+        "let (x,y)=new Tuple2{_1:[2],_0:[1]}; x[0]",
         "let (x, _) = new Tuple2 { _1: 2, _0: 1 }; x",
         "let pair = new Tuple2 { _1: 2, _0: 1 }; let (x, _) = pair; x",
         "let (x, _) = new Tuple2 { _1: true, _0: 1 }; x",

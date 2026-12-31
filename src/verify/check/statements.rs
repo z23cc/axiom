@@ -265,7 +265,29 @@ impl Checker<'_> {
                         }
                     }
                 };
+                let before_rhs = self.changes.len();
                 let vty = self.check_expr(value, f, active_tier, env, Some(&target_ty), false);
+                // Lowered *=, /= and +%= use the assignment token for the binary operator.
+                // Resolve mutations by binding after checking the RHS, including method modes.
+                let compound = *op != AssignOp::Assign
+                    || matches!(value,
+                    Expr::Binary { span: operator, .. } if operator.start == span.start && span.end > span.start);
+                if compound {
+                    if let LValue::Var(name, _) | LValue::Field { base: name, .. } = target {
+                        if env
+                            .get(name)
+                            .is_some_and(|var| self.changed_since(before_rhs, var.binding_id))
+                        {
+                            self.error(
+                                "COMPOUND_TARGET_WRITE",
+                                &f.name,
+                                *span,
+                                format!("compound assignment value may modify '{name}'"),
+                                vec!["evaluate it in a let binding first".into()],
+                            );
+                        }
+                    }
+                }
                 // This drops the old value, but not that of an element of a vector.
                 let is_element = |base: &str| {
                     let ty = env.get(base).map(|info| &info.ty);

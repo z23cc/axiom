@@ -1,3 +1,6 @@
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
 use axiom::parser::parse_block_str;
 
 #[test]
@@ -22,8 +25,30 @@ fn compound_assignment_rejects_mutating_the_target_on_the_right() {
         "{ x += 1 + wrap(wipe(mut x)); }",
         "{ x +%= 1 + wrap(wipe(mut x)); }",
     ] {
-        assert!(parse_block_str(source).is_err(), "accepted {source}");
+        let program = format!("module m fn wipe(mut x:u64)->u64{{x=100;1}} fn wrap(x:u64)->u64{{x}} fn main() -> u64 {{ let mut x=5; {} x }}", &source[1..source.len()-1]);
+        engines::no_check(&program, "COMPOUND_TARGET_WRITE", "may modify");
     }
+}
+
+#[test]
+fn compound_updates_respect_scopes_and_receiver_modes() {
+    engines::runs(
+        "module m fn main()->u64{let mut x=1;x+=[2].map(|x|x).get(0);x}",
+        engines::ENGINES,
+        "3",
+    );
+    engines::runs(
+        "module m struct P{x:u64} impl P{fn read(self)->u64{self.x}}
+         fn main()->u64{let mut p=new P{x:1};p.x+=p.read();p.x}",
+        engines::ENGINES,
+        "2",
+    );
+    engines::no_check(
+        "module m struct P{x:u64} impl P{fn get(mut self)->u64{self.x=100;1}}
+         fn main()->u64{let mut p=new P{x:1};p.x+=p.get();p.x}",
+        "COMPOUND_TARGET_WRITE",
+        "may modify",
+    );
 }
 
 #[test]
