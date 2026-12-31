@@ -3,6 +3,8 @@
 from contextlib import redirect_stdout
 import io
 import json
+import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -127,8 +129,22 @@ print(json.dumps(dict(id=request["id"], attempts=[attempt])))
     def test_invalid_reply_stops_before_second_request(self):
         for reply in (b"{", json.dumps(trial(1, ATTEMPT)).encode(),
                       json.dumps(trial(0, ATTEMPT | {"compiled": 1})).encode()):
-            result = subprocess.CompletedProcess(["stub"], 0, stdout=reply)
-            with self.subTest(reply=reply), patch("adapter.subprocess.run", return_value=result) as call:
+            with self.subTest(reply=reply), patch("adapter._invoke", return_value=reply) as call:
                 with self.assertRaises(ValueError):
                     adapter.collect(["stub"], TASKS, DIGEST, **META)
                 call.assert_called_once()
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
+    def test_timeout_kills_adapter_process_group(self):
+        command = ["stub", "private-argument"]
+        with patch("adapter.subprocess.Popen") as popen, patch("adapter.os.killpg") as killpg:
+            process = popen.return_value.__enter__.return_value
+            process.pid = 12345
+            process.communicate.side_effect = subprocess.TimeoutExpired(command, adapter.TIMEOUT_SECONDS)
+            with self.assertRaises(ValueError) as error:
+                adapter.collect(command, TASKS, DIGEST, **META)
+            self.assertIs(popen.call_args.kwargs["start_new_session"], True)
+            self.assertEqual(process.communicate.call_args.kwargs["timeout"], adapter.TIMEOUT_SECONDS)
+            killpg.assert_called_once_with(process.pid, signal.SIGKILL)
+            self.assertEqual(str(error.exception), f"adapter timed out for {TASKS[0]['id']}")
+            self.assertTrue(error.exception.__suppress_context__)
