@@ -16,7 +16,7 @@ ID from the same index to a more specific query.
 ## Python
 
 Run this from the repository root with Python 3. The context manager starts
-one `axiom mcp` subprocess over stdio and closes it on exit. Each method
+one `axiom mcp --profile full` subprocess over stdio and closes it on exit. Each method
 returns the full `axiom.doc.query.v1` dictionary.
 
 ```python
@@ -40,7 +40,7 @@ Send one JSON-RPC message per line. An interactive client should wait for
 the initialize response before sending the initialized notification.
 
 ```sh
-axiom mcp <<'JSONL'
+axiom mcp --profile full <<'JSONL'
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"docs-demo","version":"1"}}}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"axiom_doc_context","arguments":{"text":"std_math::clamp","level":"usage","budget":2000}}}

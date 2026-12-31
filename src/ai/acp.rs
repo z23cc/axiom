@@ -3,6 +3,7 @@ mod docs;
 pub(crate) mod holes;
 mod inputs;
 mod nav;
+mod profile;
 mod proof;
 mod sessions;
 pub(crate) mod tools;
@@ -660,7 +661,7 @@ fn linked(source: &str) -> Result<Module, LoadError> {
 /// Native MCP JSON-RPC 2.0 stdio server for AI Coding Agents!
 ///
 /// A tool can run a program of the user, so every tool runs in the worker.
-pub fn run_mcp_stdio_server(allow_tests: bool) -> io::Result<()> {
+pub fn run_mcp_stdio_server(allow_tests: bool, full: bool) -> io::Result<()> {
     if allow_tests && !cfg!(unix) {
         return Err(io::Error::other("--allow-tests requires Unix"));
     }
@@ -668,7 +669,7 @@ pub fn run_mcp_stdio_server(allow_tests: bool) -> io::Result<()> {
     if allow_tests {
         args.push("--allow-tests".into());
     }
-    let tools = catalog(allow_tests);
+    let tools = catalog(allow_tests, full);
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout();
     let mut worker = Worker::new(args);
@@ -685,10 +686,21 @@ pub fn run_mcp_stdio_server(allow_tests: bool) -> io::Result<()> {
     Ok(())
 }
 
+fn session_op(params: &json::Value) -> Option<&str> {
+    let name = params.get("name")?.as_str()?;
+    if name == "axiom_session" {
+        params.get("arguments")?.get("op")?.as_str()
+    } else {
+        name.strip_prefix("axiom_session_")
+    }
+}
+
 fn call_in_worker(worker: &mut Worker, params: &json::Value) -> String {
     let writes = params.get("arguments").and_then(|args| args.get("write"));
     // Never stop a tool in the middle of the files that it writes.
-    let limit = if params.get("name").and_then(json::Value::as_str) == Some("axiom_session_test") {
+    let limit = if session_op(params) == Some("flush") {
+        None
+    } else if matches!(session_op(params), Some("test" | "edit_and_verify")) {
         // Allow the nested test worker to time out and return its report before killing the draft.
         Some(worker::REQUEST * 2)
     } else {
@@ -730,7 +742,7 @@ fn call_tool(state: &mut McpState, docs: &mut docs::Cache, params: &json::Value)
     }
     if name == Some("axiom_check") {
         return match tools::check(state, args) {
-            Ok(report) => tool_text(&report, false),
+            Ok(report) => tool_result(profile::filter(args, report)),
             Err(e) => {
                 let file = if args.get("workspace_root").is_some() {
                     e.file
@@ -746,9 +758,17 @@ fn call_tool(state: &mut McpState, docs: &mut docs::Cache, params: &json::Value)
             }
         };
     }
-    match name.unwrap_or_default().strip_prefix("axiom_session_") {
+    match session_op(params) {
         Some(op) => sessions::call(&mut state.sessions, op, args),
-        None => tool_result(tools::run(state, name.unwrap_or_default(), args)),
+        None => {
+            let name = name.unwrap_or_default();
+            let report = tools::run(state, name, args);
+            if matches!(name, "axiom_test" | "axiom_impact") {
+                tool_result(report.and_then(|report| profile::filter(args, report)))
+            } else {
+                tool_result(report)
+            }
+        }
     }
 }
 
@@ -778,7 +798,7 @@ pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
 
 fn answer_mcp(
     call: &rpc::Call,
-    catalog: &(String, json::Value),
+    catalog: &Catalog,
     run: impl FnOnce(&json::Value) -> String,
 ) -> rpc::Answer {
     match call.method {
@@ -789,11 +809,11 @@ fn answer_mcp(
         })
         .to_string()),
         "ping" => Ok("{}".into()),
-        "tools/list" => Ok(catalog.0.clone()),
+        "tools/list" => Ok(catalog.list.clone()),
         // Nobody would read the result.
         "tools/call" if call.id.is_some() => {
             let name = call.params.get("name").and_then(json::Value::as_str);
-            let tools = catalog.1.get("tools").and_then(json::Value::as_array);
+            let tools = catalog.parsed.get("tools").and_then(json::Value::as_array);
             let mut tools = tools.into_iter().flatten();
             let tool = tools.find(|t| t.get("name").and_then(json::Value::as_str) == name);
             let schema = tool.and_then(|tool| tool.get("inputSchema"));
@@ -803,7 +823,13 @@ fn answer_mcp(
             let none = json::Value::Object(BTreeMap::new());
             let args = call.params.get("arguments").unwrap_or(&none);
             // Documentation defaults to the embedded library without a source location.
-            if name.starts_with(docs::PREFIX) {
+            if name == "axiom_session" {
+                rpc::check_fields(schema, args).and_then(|()| {
+                    let op = session_op(call.params).ok_or("missing op")?;
+                    let schema = catalog.sessions.get(op).ok_or("unknown session op")?;
+                    rpc::check_arguments(schema, args)
+                })
+            } else if name.starts_with(docs::PREFIX) {
                 rpc::check_fields(schema, args)
             } else {
                 rpc::check_arguments(schema, args)
@@ -816,19 +842,37 @@ fn answer_mcp(
 }
 
 /// The tools with the schemas of their arguments, as the client gets them and parsed.
-static TOOLS: LazyLock<(String, json::Value)> = LazyLock::new(|| catalog(false));
+static TOOLS: LazyLock<Catalog> = LazyLock::new(|| catalog(false, true));
 
-fn catalog(allow_tests: bool) -> (String, json::Value) {
+struct Catalog {
+    list: String,
+    parsed: json::Value,
+    sessions: BTreeMap<String, json::Value>,
+}
+
+fn catalog(allow_tests: bool, full: bool) -> Catalog {
     let mut list: serde_json::Value = serde_json::from_str(&tool_list()).expect("valid MCP tools");
-    inputs::advertise(list["tools"].as_array_mut().unwrap());
-    list["tools"].as_array_mut().unwrap().extend(
-        sessions::tools(allow_tests)
-            .into_iter()
-            .chain(docs::tools()),
-    );
+    let tools = list["tools"].as_array_mut().unwrap();
+    inputs::advertise(tools);
+    let session_tools = sessions::tools(allow_tests);
+    let (session, sessions) = profile::session(&session_tools);
+    tools.extend(docs::tools());
+    if full {
+        tools.extend(session_tools);
+    } else {
+        tools.retain(|tool| profile::CORE.contains(&tool["name"].as_str().unwrap()));
+    }
+    tools.push(session);
+    for tool in tools {
+        profile::options(tool);
+    }
     let list = list.to_string();
     let parsed = json::parse(&list).expect("the list of tools is JSON");
-    (list, parsed)
+    Catalog {
+        list,
+        parsed,
+        sessions,
+    }
 }
 
 #[rustfmt::skip]
@@ -924,7 +968,7 @@ mod mcp_tests {
         // Incremental Z3 proof cache across repeated `axiom_check` calls
         let chk_src = "module mc\nfn inc(x: u64) -> u64 requires { x < 100 } ensures |r| { r == x + 1 } { x + 1 }\n";
         let chk_req = format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{\"name\":\"axiom_check\",\"arguments\":{{\"source\":{}}}}}}}",
+            "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{\"name\":\"axiom_check\",\"arguments\":{{\"source\":{},\"compact\":false}}}}}}",
             json::esc(chk_src)
         );
         let c1 = handle_mcp_message(&mut st, &chk_req).unwrap();

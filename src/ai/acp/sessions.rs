@@ -43,6 +43,18 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
     add("open", "Initialize one in-memory workspace with source or entry and a map of relative .ax paths to text (files).",
         json!({"source":string,"entry":string,"files":{"type":"object","additionalProperties":string}}), &[]);
     add(
+        "open_workspace",
+        "Open a disk workspace with read-only dependencies.",
+        json!({"root":string}),
+        &["root"],
+    );
+    add(
+        "flush",
+        "Write the committed workspace back to disk.",
+        json!({}),
+        &[],
+    );
+    add(
         "checkpoint",
         "Export the committed workspace and versions for restore.",
         json!({}),
@@ -148,18 +160,23 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
         "patch",
         "Edit a function (fn_name) or test (test_name, optional path). Use code for bodies, hole fills and complete new declarations. Omit code for removal. Supply hole_id for fill_hole.",
         json!({"session":string,"fn_name":string,"test_name":string,"path":string,
-            "kind":{"type":"string","enum":kinds},"code":string,"hole_id":string}),
+            "kind":{"type":"string","enum":kinds},"code":string,"hole_id":string,"normalize":{"type":"boolean"}}),
         &["session", "kind"],
     );
-    add(
-        "batch",
-        "Stage body replacements (fn_name and code, no kind) or declaration additions and removals as in patch, checked together.",
-        json!({"session":string,"edits":{"type":"array","items":{"type":"object",
+    let mut batch = json!({"session":string,"edits":{"type":"array","items":{"type":"object",
             "properties":{"fn_name":string,"test_name":string,"path":string,
                 "kind":{"type":"string","enum":declarations},"code":string},
-            "additionalProperties":false}}}),
-        &["session", "edits"],
-    );
+            "additionalProperties":false}}});
+    if allow_tests {
+        add(
+            "edit_and_verify",
+            "Stage batch edits, normalize, check and run affected tests. Roll back on failure.",
+            batch.clone(),
+            &["session", "edits"],
+        );
+    }
+    batch["normalize"] = json!({"type":"boolean"});
+    add("batch", "Stage body replacements (fn_name and code, no kind) or declaration additions and removals as in patch, checked together.", batch, &["session","edits"]);
     add(
         "observe",
         "Pin a function version for conflict detection.",

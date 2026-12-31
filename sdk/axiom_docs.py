@@ -31,7 +31,7 @@ class Docs:
         if self._process is not None:
             raise RuntimeError("Docs is already open")
         self._process = subprocess.Popen(
-            [self._axiom, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            [self._axiom, "mcp", "--profile", "full"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             encoding="utf-8",
         )
         try:

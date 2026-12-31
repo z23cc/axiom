@@ -266,7 +266,13 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
                 ("--forbid-test-deletion", Switch),
             ],
         ),
-        "mcp" => (0..=0, &[("--allow-tests", Switch)]),
+        "mcp" => (
+            0..=0,
+            &[
+                ("--allow-tests", Switch),
+                ("--profile", OneOf(&["core", "full"])),
+            ],
+        ),
         "bench" => (
             0..=1,
             &[

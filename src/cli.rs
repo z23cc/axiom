@@ -130,7 +130,7 @@ AI Agent Tools
                      [--iters 50000] [--fast] [--write] [--json]
   axiom migrate      <file> [--from auto|python|go|rust] [--json]
   axiom lsp
-  axiom mcp          [--allow-tests]
+  axiom mcp          [--profile core|full] [--allow-tests]
   axiom sessions     [--socket <path>] [--state-dir <dir>] [--allow-tests] [--require-tests]
                      [--forbid-proof-regression] [--forbid-spec-weakening]
                      [--forbid-capability-escalation] [--forbid-test-deletion]
@@ -257,7 +257,12 @@ pub fn run() {
             ("sessions", _) => serve_sessions(&args[2..]),
             #[cfg(unix)]
             ("worker", Some("semantic-test")) => crate::ai::semantic::runner::serve(),
-            ("mcp", _) => acp::run_mcp_stdio_server(args[2..].iter().any(|a| a == "--allow-tests")),
+            ("mcp", _) => acp::run_mcp_stdio_server(
+                args[2..].iter().any(|a| a == "--allow-tests"),
+                args[2..]
+                    .windows(2)
+                    .any(|pair| pair == ["--profile", "full"]),
+            ),
             ("lsp", _) => lsp::run_lsp_stdio_server(),
             (_, Some("mcp")) => {
                 acp::run_mcp_worker(args.get(5).is_some_and(|a| a == "--allow-tests"))
