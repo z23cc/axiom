@@ -275,3 +275,27 @@ fn context_fits_whole_records_to_the_utf8_json_budget() {
     );
     assert!(failure["error"].as_str().unwrap().contains("budget"));
 }
+
+#[test]
+fn proof_verdicts_follow_linked_names_across_modules() {
+    let root = project("module guide\nimport alpha;\nimport omega;\nfn plain() -> u64 { 1 }\n");
+    for (module, op) in [("alpha", "=="), ("omega", ">")] {
+        std::fs::write(
+            root.join(format!("{module}.ax")),
+            format!(
+            "module {module}\npub fn identity(x: u64) -> u64 ensures |r| {{ r {op} x }} {{ x }}\n"
+        ),
+        )
+        .unwrap();
+    }
+    let (index, _) = doc(&root, &["main.ax", "--json", "--verify"], true);
+    let rows = index["symbols"].as_array().unwrap();
+    for (path, status) in [
+        ("alpha::identity", "proven"),
+        ("omega::identity", "proof_failed"),
+        ("guide::plain", "unchecked"),
+    ] {
+        let row = rows.iter().find(|row| row["path"] == path).unwrap();
+        assert_eq!(row["verification"], status, "{path}");
+    }
+}
