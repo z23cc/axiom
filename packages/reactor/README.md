@@ -9,7 +9,10 @@ axiom build packages/reactor/src/echo.ax --target native -o /tmp/axiom-echo
 
 Send a short line with `nc 127.0.0.1 PORT` using the printed port. The example
 echoes the first available chunk and closes that connection. It exits on a
-30-second idle timeout or a stop signal. TCP can split a line over many reads.
+30-second idle timeout or a stop signal. An optional first argument sets a
+total lifetime in milliseconds. For example, `/tmp/axiom-echo 5000` stops
+after five seconds even when clients continuously send data. TCP can split a
+line over many reads.
 
 Put `src/reactor.ax` beside the importing module and use `import reactor;`.
 Callers need `uses { Ffi, Net }`. The package uses the native runtime linked
@@ -28,10 +31,11 @@ other clients. The API does not change how outbound HTTP requests run.
    The defaults are 1024 clients and 8 MiB in each direction per client.
    All limits must be positive. Admission pauses at capacity and resumes
    when a client leaves. A slow writer cannot build an unlimited queue.
-3. Call `wait_for(scope, timeout_ms)` with a live `Cancellation.root()` or
-   child. Zero polls once. `U64.MAX` waits indefinitely. The timeout is for
-   this wait, measured with a monotonic clock. A positive result counts
-   unread bytes. On zero, check `status()` before another operation.
+3. Call `next_event(scope, timeout_ms)` with a live cancellation scope.
+   Match `TcpEvent.Readable` for its `bytes` count, or handle `Timeout`,
+   `Cancelled`, `Stopped` and `Error`. The lower-level `wait_for` returns the
+   byte count or zero. On zero, read `status()` before another operation.
+   Zero milliseconds polls once. `U64.MAX` removes the per-wait timeout.
 4. For each positive result, finish with one `reply(used, text)` or
    `hangup(text)`. The tainted text returned by `input()` borrows the current
    buffer only until that call. Check lengths for embedded NULs. Consuming
@@ -46,8 +50,8 @@ other clients. The API does not change how outbound HTTP requests run.
 | Status | Meaning |
 | --- | --- |
 | 0 | Success |
-| 1 | Deadline elapsed |
-| 2 | Scope cancelled |
+| 1 | Wait or shutdown timed out |
+| 2 | Scope cancelled explicitly or by its deadline |
 | 3 | Server stopped |
 | 4 | Peer exceeded a buffer limit |
 | 5 | Invalid operation or I/O error |
@@ -58,3 +62,23 @@ alone. Subsequent waits can use another live scope on the same server.
 At the C boundary, another thread may trigger cancellation while the owner
 waits. Keep each handle alive through all calls that use it. Only the owner
 may shut down or close a server.
+
+## Sharing a time budget
+
+```ax
+let root = Cancellation.root();
+let batch = root.with_timeout(5000);
+let request = batch.with_timeout(250);
+let event = server.next_event(request, 50);
+```
+
+A timed child starts its clock at creation. Its effective deadline is the
+earlier of its own deadline and its parent's. A plain `child()` inherits the
+parent deadline. `with_timeout(0)` cancels immediately and
+`with_timeout(U64.MAX)` adds no deadline. The runtime uses a monotonic clock.
+
+In this example a 50 ms wait timeout lets the caller retry with the same
+request. Those retries share the original 250 ms budget. Once that budget
+expires, waits return `Cancelled` until the caller switches scopes. Other
+requests can still use the rest of the batch's five seconds. An infinite
+wait observes scope cancellation too.

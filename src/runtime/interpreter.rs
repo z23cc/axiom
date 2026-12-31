@@ -448,8 +448,10 @@ impl<'a> Interpreter<'a> {
         // The calls that keep the name of a generic function run it as it is.
         lowered.items.extend(templates);
         crate::opt::generic_types::erase_labels(&mut lowered);
+        crate::opt::unions::join_states(&mut lowered);
         closures::lower_closures(&mut lowered);
         crate::opt::mono::lower_tries_and_ranges(&mut lowered);
+        crate::opt::unions::tag_unions(&mut lowered);
         crate::opt::drop_pass::insert_deterministic_drops(&mut lowered);
         let mut fns = BTreeMap::new();
         let mut with_old = BTreeSet::new();

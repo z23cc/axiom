@@ -390,7 +390,7 @@ A native program runs its tasks on at most 1024 threads, and a task that waits k
 
 ### Native TCP waits
 
-The [reactor package](../packages/reactor/README.md) exposes bounded TCP waits, parent and child cancellation scopes, per-peer buffer limits and graceful shutdown. The native example uses one event loop for all clients.
+The [reactor package](../packages/reactor/README.md) exposes bounded TCP waits, parent and child cancellation scopes, per-peer buffer limits and graceful shutdown. The native example uses one event loop for all clients. A timeout passed to `next_event` applies to one wait. A scope created by `with_timeout` shares its remaining time across waits and descendants. When that deadline expires, even an infinite wait returns `TcpEvent.Cancelled`.
 
 ### Failed HTTP requests
 
@@ -517,7 +517,13 @@ fn main() -> u64 {
 
 `let w = v` moves nothing. It gives the same vector a second name.
 
-The interpreter, the JIT and the native builds run vectors of enums, structs and containers. WebAssembly refuses them. The interpreter, JIT and native builds also support vectors of `JsonDoc` and of structs with a custom `drop` and plain scalar or string fields. Read a borrowed `JsonDoc` before its slot is replaced or the vector ends. Later reads raise a runtime error. A literal, `push`, `set` or indexed assignment transfers the element to the vector. Replacement drops the old value immediately. The last owner of the vector drops the remaining elements in index order. Returning a local vector transfers ownership to the caller. Nested resource elements are refused (`DROP_IN_VEC`). An early return through `?` runs the same cleanup as an explicit return. A return expression that reads a borrowed element finishes before vector cleanup.
+The interpreter, the JIT and the native builds run vectors of enums, structs and containers. WebAssembly refuses them. A vector can also own a `JsonDoc` or a non-generic resource with a custom `drop` and only scalar or string fields. A non-generic struct without its own destructor can hold one or more of these scalar or string resources directly alongside plain fields. The generated destructor releases those fields in declaration order. Deeper nesting, embedded `JsonDoc` handles and mixing such fields with owned containers are refused (`DROP_IN_VEC`).
+
+Read a borrowed `JsonDoc` before its slot is replaced or the vector ends. Later reads raise a runtime error. A literal, `push`, `set` or indexed assignment transfers the element to the vector. Replacement drops the old value immediately. The last owner of the vector drops the remaining elements in index order. Returning a local vector transfers ownership to the caller. An early return through `?` runs the same cleanup as an explicit return. A return expression that reads a borrowed element finishes before vector cleanup.
+
+For a struct without a custom destructor whose only owned fields are `Vec<u64>` rows, saving an element from the outer vector keeps its rows alive. Replacing the element releases the outer vector's share. The saved value releases its share at the end of its scope.
+
+A `for` loop that replaces elements still reads the sequence from the start of the loop. Its snapshot retains shared rows until iteration ends. For elements with a custom destructor, the snapshot only borrows the elements. Replacing a slot calls the destructor once, and discarding the snapshot does not call it again.
 
 A map drops a value once: when another value takes its key, when `remove` or `clear` takes it out, or when the map ends, where the values go in the order in which their keys came in. A channel that ends drops what nobody received. A variable that got a value from a map can use it after that, because it has a share of the memory. A `Vec<Vec<u64>>` releases its share of each row on replacement or final release.
 

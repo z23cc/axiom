@@ -758,8 +758,7 @@ pub(super) fn collect_moved_in_expr(
         Expr::VecLit { elems, .. } => {
             for el in elems {
                 if let Expr::Var(name, _) = peel_transparent(el) {
-                    if matches!(var_types.get(name).map(|ty| ip.resolve_ty(ty)), Some(TypeExpr::Named(n)) if ip.user_drops.contains(n))
-                    {
+                    if var_types.get(name).is_some_and(|ty| ip.is_vec_resource(ty)) {
                         moved.insert(name.clone());
                     }
                 }

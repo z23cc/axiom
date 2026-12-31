@@ -2258,6 +2258,163 @@ fn check_cleanup(source: &str, events: &[&str], result: u64) {
 }
 
 #[test]
+fn a_returned_union_drops_only_the_active_resource_after_use() {
+    let source = r#"module resource
+enum E { A { x: Vec<u64> }, B }
+enum F { A { x: u64 }, B }
+fn make(owned: bool) -> E | F {
+    if !owned { return new F.A { x: 7 }; }
+    let v = [42];
+    new E.A { x: v }
+}
+fn forward(take value: E | F) -> E | F { value }
+fn work(owned: bool) -> u64 {
+    let raw = make(owned);
+    let v = forward(take raw);
+    match v { E.A as a => a.x.get(0), F.A as b => b.x, _ => 0 }
+}
+fn main() -> u64 uses { Console, Mem } {
+    let live = Mem.live_allocs();
+    let freed = Mem.freed_allocs();
+    let a = work(true);
+    Console.print("after", a, Mem.live_allocs() - live, Mem.freed_allocs() - freed);
+    let b = work(false);
+    Console.print("after", b, Mem.live_allocs() - live, Mem.freed_allocs() - freed);
+    a + b
+}
+"#;
+    check_cleanup(source, &["after 42 0 1", "after 7 0 1"], 49);
+}
+
+#[test]
+fn a_returned_map_union_drops_vectors_only_for_the_nested_map() {
+    let source = r#"module resource
+fn make(n: u64) -> Map<u64, u64> | Map<u64, Vec<u64>> {
+    if n == 0 {
+        let mut a = Map<u64, u64>.new();
+        a.set(1, 10);
+        return a;
+    }
+    let mut b = Map<u64, Vec<u64>>.new();
+    let row = [22];
+    b.set(1, row);
+    b
+}
+fn work(n: u64) -> u64 { let v = make(n); 1 }
+fn main() -> u64 uses { Console, Mem } {
+    let live = Mem.live_allocs();
+    let a = work(0);
+    Console.print("after", a, Mem.live_allocs() - live);
+    let b = work(1);
+    Console.print("after", b, Mem.live_allocs() - live);
+    a + b
+}
+"#;
+    check_cleanup(source, &["after 1 0", "after 1 0"], 2);
+}
+
+#[test]
+fn a_returned_vector_union_runs_the_active_element_destructor() {
+    let source = r#"module resource
+struct ResA { id: u64 }
+struct ResB { id: u64 }
+impl Drop for ResA { fn drop(self) uses { Console } { Console.print("drop A", self.id); } }
+impl Drop for ResB { fn drop(self) uses { Console } { Console.print("drop B", self.id); } }
+fn make(n: u64) -> Vec<ResA> | Vec<ResB> uses { Console } {
+    if n == 0 { return [new ResA { id: 10 }]; }
+    [new ResB { id: 22 }]
+}
+fn work(n: u64) uses { Console } {
+    let v = make(n);
+    Console.print("use", n);
+}
+fn main() -> u64 uses { Console, Mem } {
+    let live = Mem.live_allocs();
+    work(0);
+    Console.print("after", Mem.live_allocs() - live);
+    work(1);
+    Mem.live_allocs() - live
+}
+"#;
+    check_cleanup(
+        source,
+        &["use 0", "drop A 10", "after 0", "use 1", "drop B 22"],
+        0,
+    );
+}
+
+#[test]
+fn a_returned_vector_union_drops_the_row_inside_each_struct() {
+    let source = r#"module resource
+struct A { x: Vec<u64> }
+struct B { y: Vec<u64> }
+fn make(n: u64) -> Vec<A> | Vec<B> {
+    if n == 0 {
+        let row = [10];
+        let a = new A { x: row };
+        return [a];
+    }
+    let row = [22];
+    let b = new B { y: row };
+    [b]
+}
+fn work(n: u64) -> u64 { let v = make(n); 1 }
+fn main() -> u64 uses { Mem } {
+    let live = Mem.live_allocs();
+    let n = work(0) + work(1);
+    n + (Mem.live_allocs() - live) * 100
+}
+"#;
+    check_cleanup(source, &[], 2);
+}
+
+#[test]
+fn a_vector_literal_releases_the_row_of_a_named_struct() {
+    let source = r#"module row_holder
+struct A { x: Vec<u64> }
+fn work() -> u64 {
+    let row = [10];
+    let a = new A { x: row };
+    let v = [a];
+    v[0].x.get(0)
+}
+fn main() -> u64 uses { Mem } {
+    let live = Mem.live_allocs();
+    let n = work();
+    n + (Mem.live_allocs() - live) * 100
+}
+"#;
+    check_cleanup(source, &[], 10);
+}
+
+#[test]
+fn replacing_a_struct_keeps_its_saved_row_readable_and_releases_both_rows() {
+    for (read, replace) in [
+        ("v[0]", "v.set(0, new A { x: [22] });"),
+        ("v.get(0)", "v[0] = new A { x: [22] };"),
+    ] {
+        let source = format!(
+            "module row_holder
+struct A {{ x: Vec<u64> }}
+fn work() uses {{ Console }} {{
+    let row = [10];
+    let a = new A {{ x: row }};
+    let mut v = [a];
+    let saved = {read};
+    {replace}
+    Console.print(\"use\", saved.x.get(0), v[0].x.get(0));
+}}
+fn main() -> u64 uses {{ Console, Mem }} {{
+    let live = Mem.live_allocs();
+    work();
+    Mem.live_allocs() - live
+}}"
+        );
+        check_cleanup(&source, &["use 10 22"], 0);
+    }
+}
+
+#[test]
 fn result_question_mark_cleans_up_local_and_taken_resources() {
     let source = r#"module cleanup
 struct Guard { id: u64 }

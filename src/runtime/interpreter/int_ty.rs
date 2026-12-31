@@ -237,6 +237,69 @@ impl Interpreter<'_> {
         taken
     }
 
+    /// The generated arms that bind a payload are the members with work to do.
+    /// An enum's name distinguishes members even when their variant names coincide.
+    pub(super) fn tag_for_cleanup(
+        &self,
+        union: &str,
+        arms: &[MatchArm],
+        v: Value,
+    ) -> Option<Value> {
+        let member = arms.iter().find_map(|arm| {
+            let Pattern::Variant {
+                variant,
+                bind: Some(_),
+                ..
+            } = &arm.pattern
+            else {
+                return None;
+            };
+            let ty = self.types.variant_field(union, variant, "value")?;
+            self.is_member(&v, ty).then_some(variant)
+        })?;
+        let fields = BTreeMap::from([("value".into(), v)]);
+        Some(Value::Variant(union.into(), member.clone(), fields))
+    }
+
+    fn is_member(&self, v: &Value, ty: &TypeExpr) -> bool {
+        let ty = self.types.resolve(ty);
+        let holds = |container, elem: &TypeExpr| {
+            let actual = self
+                .world
+                .elem_tys
+                .get(&container)
+                .map(AsRef::as_ref)
+                .unwrap_or(&TypeExpr::U64);
+            self.types.without_aliases(actual) == self.types.without_aliases(elem)
+        };
+        match (v, ty) {
+            (Value::Variant(n, ..), TypeExpr::Named(name)) => n == name,
+            (Value::MapHandle(id), TypeExpr::Named(name)) => {
+                parse_map_kv_tys(name).is_some_and(|(_, elem)| holds(Container::Map(*id), &elem))
+            }
+            (Value::ChanHandle(id), TypeExpr::Named(name)) => {
+                parse_channel_elem_ty(name).is_some_and(|elem| holds(Container::Chan(*id), &elem))
+            }
+            (Value::VecHandle(id), TypeExpr::Named(name)) => {
+                let Some(elem) = vec_elem_ty(name) else {
+                    return false;
+                };
+                let vec = &self.world.vecs[*id];
+                let container = Container::Vec(*id);
+                if self.world.elem_tys.contains_key(&container) {
+                    return holds(container, &elem);
+                }
+                // An inferred literal has no declared element type. Aggregate elements
+                // share Elem::Other, but a non-empty vector shows its member in a row.
+                if vec.elem() == Elem::Other {
+                    return vec.at(0).is_none_or(|row| self.is_member(&row, &elem));
+                }
+                vec.is_empty() || Elem::of(&self.types, name) == Some(vec.elem())
+            }
+            _ => self.value_ty(v).as_ref() == Some(ty),
+        }
+    }
+
     /// The type of a variable that holds `v`, as far as the value shows it.
     fn value_ty(&self, v: &Value) -> Option<TypeExpr> {
         let int = |c| {

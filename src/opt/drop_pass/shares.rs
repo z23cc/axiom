@@ -109,17 +109,20 @@ impl InterprocInfo {
     /// Whether a map or row vector can drop the value of `e` while
     /// somebody still uses `e`.
     pub(super) fn reads_owned_element(&self, e: &Expr, types: &BTreeMap<String, TypeExpr>) -> bool {
+        let owns_rows = |ty: &TypeExpr| {
+            crate::verify::expr_ty::owns_vector_rows(ty)
+                || self.resource_element(ty).is_some_and(|elem| {
+                    matches!(self.resolve_ty(&elem), TypeExpr::Named(n) if self.row_holders.contains(n))
+                })
+        };
         let drops_elements = |ty: Option<&TypeExpr>| {
             let kind = ty.and_then(|ty| self.kind_from_type(ty));
-            matches!(kind, Some(OwnedKind::Map | OwnedKind::StrMap))
-                || ty.is_some_and(crate::verify::expr_ty::owns_vector_rows)
+            matches!(kind, Some(OwnedKind::Map | OwnedKind::StrMap)) || ty.is_some_and(owns_rows)
         };
         let tail =
             |blk: &Block| (blk.tail.as_deref()).is_some_and(|e| self.reads_owned_element(e, types));
         match peel_transparent(e) {
-            Expr::TableIndex { table, .. } => types
-                .get(table)
-                .is_some_and(crate::verify::expr_ty::owns_vector_rows),
+            Expr::TableIndex { table, .. } => types.get(table).is_some_and(owns_rows),
             Expr::MethodCall {
                 receiver, method, ..
             } => reads_element(method) && drops_elements(types.get(receiver)),

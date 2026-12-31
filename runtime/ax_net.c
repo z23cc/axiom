@@ -215,10 +215,27 @@ static void ax_route_render(void* out, const char* tpl, const char* pattern, con
 }
 
 
+static uint64_t ax_deadline_us(uint64_t timeout_ms) {
+    if (timeout_ms == UINT64_MAX) return UINT64_MAX;
+    uint64_t now = ax_platform_timer_us();
+    if (timeout_ms > (UINT64_MAX - 1 - now) / 1000) return UINT64_MAX - 1;
+    return now + timeout_ms * 1000;
+}
+
+// Round up for the reactor and recheck the same deadline on every wake, including EINTR.
+static int ax_remaining_ms(uint64_t deadline_us) {
+    if (deadline_us == UINT64_MAX) return -1;
+    uint64_t now = ax_platform_timer_us();
+    if (now >= deadline_us) return 0;
+    uint64_t left = (deadline_us - now - 1) / 1000 + 1;
+    return left > INT_MAX ? INT_MAX : (int)left;
+}
+
 // Cancellation follows immutable parent links. Only active waits need a wakeup. The lock
 // covers registration and the nonblocking write so a late wake cannot hit a reused fd.
 typedef struct AxCancel {
     struct AxCancel* parent;
+    uint64_t deadline_us; // Earliest deadline in the chain, fixed at creation.
     size_t refs;
     int cancelled;
 } AxCancel;
@@ -234,15 +251,23 @@ static AxCancelWait* ax_cancel_waits;
 
 void* axiom_cancel_new(void) {
     AxCancel* scope = calloc(1, sizeof(*scope));
-    if (scope) scope->refs = 1;
+    if (!scope) return NULL;
+    scope->refs = 1;
+    scope->deadline_us = UINT64_MAX;
     return scope;
 }
 
 void* axiom_cancel_child(void* parent) {
+    return axiom_cancel_after(parent, UINT64_MAX);
+}
+
+void* axiom_cancel_after(void* parent, uint64_t timeout_ms) {
     if (!parent) return NULL;
     AxCancel* scope = axiom_cancel_new();
     if (!scope) return NULL;
     scope->parent = parent;
+    uint64_t deadline = ax_deadline_us(timeout_ms);
+    scope->deadline_us = deadline < scope->parent->deadline_us ? deadline : scope->parent->deadline_us;
     pthread_mutex_lock(&ax_cancel_lock);
     scope->parent->refs++;
     pthread_mutex_unlock(&ax_cancel_lock);
@@ -260,12 +285,16 @@ void axiom_cancel_drop(void* raw) {
     pthread_mutex_unlock(&ax_cancel_lock);
 }
 
-uint64_t axiom_cancelled(void* raw) {
-    AxCancel* scope = raw;
+static int ax_cancel_triggered(AxCancel* scope) {
     pthread_mutex_lock(&ax_cancel_lock);
     while (scope && !scope->cancelled) scope = scope->parent;
     pthread_mutex_unlock(&ax_cancel_lock);
     return scope != NULL;
+}
+
+uint64_t axiom_cancelled(void* raw) {
+    AxCancel* scope = raw;
+    return scope && (!ax_remaining_ms(scope->deadline_us) || ax_cancel_triggered(scope));
 }
 
 void axiom_cancel_trigger(void* raw) {
@@ -469,15 +498,6 @@ static int ax_tcp_events(AxTcpServer* s, AxTcpEvent* out, int timeout_ms) {
 #endif
 
 static uint64_t ax_now_ms(void) { return ax_platform_timer_us() / 1000; }
-
-// Keep the original budget across spurious wakeups, EINTR and unrelated socket events.
-static int ax_tcp_remaining(uint64_t start_us, uint64_t timeout_ms) {
-    if (timeout_ms == UINT64_MAX) return -1;
-    uint64_t elapsed = (ax_platform_timer_us() - start_us) / 1000;
-    if (elapsed >= timeout_ms) return 0;
-    uint64_t left = timeout_ms - elapsed;
-    return left > INT_MAX ? INT_MAX : (int)left;
-}
 
 static size_t ax_tcp_unsent(const AxTcpConn* c) { return c->out_len - c->out_start; }
 
@@ -797,7 +817,10 @@ static uint64_t ax_tcp_wait(AxTcpServer* s, AxCancel* scope, uint64_t timeout_ms
         s->status = AX_TCP_ERROR;
         return 0;
     }
-    uint64_t start = ax_platform_timer_us();
+    uint64_t deadline = ax_deadline_us(timeout_ms);
+    // Decide before sleeping so a late wake cannot turn an earlier timeout into cancellation.
+    int cancel_first = scope && scope->deadline_us <= deadline;
+    if (cancel_first) deadline = scope->deadline_us;
     if (!s->started) {
         // Whoever started the program may read the port from a pipe.
         s->started = 1;
@@ -809,13 +832,13 @@ static uint64_t ax_tcp_wait(AxTcpServer* s, AxCancel* scope, uint64_t timeout_ms
     int polled = 0;
     ax_ws_enter_blocking();
     while (s->status == AX_TCP_OK) {
+        int remaining = ax_remaining_ms(deadline);
         if (s->stop) s->status = AX_TCP_STOPPED;
-        else if (scope && axiom_cancelled(scope)) s->status = AX_TCP_CANCELLED;
+        else if ((cancel_first && !remaining) || (scope && ax_cancel_triggered(scope))) s->status = AX_TCP_CANCELLED;
         else if ((s->current = ax_tcp_next(s))) break;
+        else if (!remaining && polled) s->status = AX_TCP_TIMEOUT;
         else {
-            int remaining = ax_tcp_remaining(start, timeout_ms);
-            if (!remaining && polled) s->status = AX_TCP_TIMEOUT;
-            else if (!ax_tcp_step(s, remaining)) s->status = AX_TCP_ERROR;
+            if (!ax_tcp_step(s, remaining)) s->status = AX_TCP_ERROR;
             polled = 1;
         }
     }
@@ -904,7 +927,7 @@ static void ax_tcp_stop_accepting(AxTcpServer* s) {
 uint64_t axiom_tcp_shutdown(void* sp, uint64_t timeout_ms) {
     AxTcpServer* s = sp;
     if (!s) return 0;
-    uint64_t start = ax_platform_timer_us();
+    uint64_t deadline = ax_deadline_us(timeout_ms);
     ax_tcp_stop_accepting(s);
     if (s->handles_signals) {
         sigaction(SIGINT, &s->old_int, NULL);
@@ -922,7 +945,7 @@ uint64_t axiom_tcp_shutdown(void* sp, uint64_t timeout_ms) {
     }
     ax_ws_enter_blocking();
     while (s->conns) {
-        int remaining = ax_tcp_remaining(start, timeout_ms);
+        int remaining = ax_remaining_ms(deadline);
         if (!remaining) {
             s->status = AX_TCP_TIMEOUT;
             break;

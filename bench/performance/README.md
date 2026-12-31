@@ -487,3 +487,20 @@ order. It executes every image and checks the result against Python arithmetic
 outside the timed build. Compare medians by case, helper count and mode.
 A blank hit count means that the target omitted it. On ARM64 a change to an
 inlined helper normally invalidates both the helper and its caller.
+
+## Native TCP burst
+
+Build the loopback echo server and run the client from the repository root.
+
+```sh
+axiom build packages/reactor/src/echo.ax --target native -o /tmp/axiom-echo
+python3 bench/performance/reactor.py /tmp/axiom-echo --clients 1024 --runs 5
+```
+
+Each JSON line reports one burst. The client establishes all connections
+before timing, sends an eight-byte identifier on each, checks every reply
+through EOF and requests graceful shutdown after the last run. The server
+limit is 1024 connections. Choose fewer clients if the process descriptor
+limit is low. The total includes Python scheduling and loopback traffic.
+Percentiles measure individual sends through EOF and exclude connection
+setup. Compare runs on the same host and Python version.

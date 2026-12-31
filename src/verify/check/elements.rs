@@ -6,28 +6,56 @@ pub(super) fn keeps_value(method: &str) -> bool {
     matches!(method, "push" | "set")
 }
 
-/// Shapes whose elements can be moved and dropped without recursive field cleanup.
-pub(crate) fn simple_vec_resource(
+fn plain_field(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool | TypeExpr::F64 | TypeExpr::Str => true,
+        TypeExpr::Named(n) => matches!(n.as_str(), "u8" | "u16" | "u32" | "i32" | "f32"),
+        _ => false,
+    }
+}
+
+/// A direct resource, or a plain struct owning direct resources. Keep this test shared
+/// by verification, move and drop insertion, and native vector lowering.
+pub(crate) fn simple_vec_resource<'a>(
     s: &StructDef,
-    drop: &FnDef,
+    drop_of: impl Fn(&str) -> Option<&'a FnDef>,
+    struct_of: impl Fn(&str) -> Option<&'a StructDef>,
     resolve_alias: impl Fn(&TypeExpr) -> TypeExpr,
 ) -> bool {
     if !s.type_params.is_empty() {
         return false;
     }
-    // Only the standard library can create this handle. String getters copy their results.
-    if s.name == "JsonDoc" && s.origin_module.as_deref() == Some("<stdlib>/std_json") {
-        return drop.origin_module == s.origin_module
-            && matches!(s.fields.as_slice(), [field] if field.is_priv && field.name == "raw"
-                    && field.ty == TypeExpr::Named("Ptr".into()));
-    }
-    s.fields.iter().all(|field| match resolve_alias(&field.ty) {
-        TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool | TypeExpr::F64 | TypeExpr::Str => true,
-        TypeExpr::Named(n) => {
-            matches!(n.as_str(), "u8" | "u16" | "u32" | "i32" | "f32")
+    let plain = |s: &StructDef| {
+        s.fields
+            .iter()
+            .all(|field| plain_field(&resolve_alias(&field.ty)))
+    };
+    if let Some(drop) = drop_of(&s.name) {
+        // Only the standard library can create this handle. String getters copy their results.
+        if s.name == "JsonDoc" && s.origin_module.as_deref() == Some("<stdlib>/std_json") {
+            return drop.origin_module == s.origin_module
+                && matches!(s.fields.as_slice(), [field] if field.is_priv && field.name == "raw"
+                        && field.ty == TypeExpr::Named("Ptr".into()));
         }
-        _ => false,
-    })
+        return plain(s);
+    }
+    let mut owns_resource = false;
+    for field in &s.fields {
+        let ty = resolve_alias(&field.ty);
+        if plain_field(&ty) {
+            continue;
+        }
+        let TypeExpr::Named(name) = ty else {
+            return false;
+        };
+        if drop_of(&name).is_none()
+            || !struct_of(&name).is_some_and(|inner| inner.type_params.is_empty() && plain(inner))
+        {
+            return false;
+        }
+        owns_resource = true;
+    }
+    owns_resource
 }
 
 impl Checker<'_> {
@@ -35,10 +63,14 @@ impl Checker<'_> {
         let TypeExpr::Named(name) = self.resolve_alias(elem) else {
             return false;
         };
-        let (Some(drop), Some(s)) = (self.custom_drop(elem), self.structs.get(name)) else {
-            return false;
-        };
-        simple_vec_resource(s, drop, |ty| self.resolve_alias(ty).clone())
+        self.structs.get(name).is_some_and(|s| {
+            simple_vec_resource(
+                s,
+                |name| self.custom_drop(&TypeExpr::Named(name.into())),
+                |name| self.structs.get(name),
+                |ty| self.resolve_alias(ty).clone(),
+            )
+        })
     }
 
     // Fields can hide further containers. An outer vector does not release their contents.
