@@ -5,9 +5,10 @@
 ))]
 
 use serde_json::{json, Value};
+use std::fs::Permissions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
@@ -46,7 +47,16 @@ impl Server {
     /// The folder in the folder for temporary files that only this user can open.
     fn private_folder(&self) -> PathBuf {
         let user = std::fs::metadata(&self.folder).unwrap().uid();
-        self.folder.join(format!("axiom-{user}"))
+        let folder = self.folder.canonicalize().unwrap();
+        folder.join(format!("axiom-{user}"))
+    }
+
+    /// Makes the private folder readable for others. Returns what a request says from then on.
+    fn open_private_folder(&self) -> String {
+        let folder = self.private_folder();
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::set_permissions(&folder, Permissions::from_mode(0o755)).unwrap();
+        format!("{} is not a private folder of this user", folder.display())
     }
 }
 
@@ -325,6 +335,24 @@ fn a_program_that_is_measured_has_the_time_limit_of_programs() {
 }
 
 #[test]
+fn mcp_looks_at_the_private_folder_again_for_each_program_that_it_ships() {
+    let mut mcp = Mcp::start();
+    let program = "module m
+fn f(x: u64) -> u64 requires { x < 10 } ensures |r| { r == x + 1 } { x + 1 }
+fn main() -> u64 { f(1) }";
+    // With a place of its own for the program, only the runtime archive needs the private folder.
+    let ship = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
+        "name":"axiom_ship", "arguments":{"source":program, "iters":64, "out_path":"./shipped"}}});
+    mcp.send(&ship);
+    let first = answer(&mcp.line());
+    assert_eq!(first["shipped"], true, "{first}");
+    let refusal = mcp.server.open_private_folder();
+    mcp.send(&ship);
+    let second = answer(&mcp.line());
+    assert_eq!(second["error"], refusal, "{second}");
+}
+
+#[test]
 fn the_daemon_keeps_its_proofs_when_a_program_is_stopped() {
     let proven = "module m
 fn f(x: u64) -> u64 requires { x < 10 } ensures |r| { r == x + 1 } { x + 1 }";
@@ -384,6 +412,18 @@ fn studio_refuses_a_request_without_the_token_before_its_body() {
     let head = post("/api/check", &studio.host(), &headers);
     let reply = studio.send(&[&head], Duration::from_secs(5));
     assert_eq!(reply.status, "HTTP/1.1 403 Forbidden");
+}
+
+#[test]
+fn studio_says_why_it_has_no_folder_for_a_request() {
+    let studio = Studio::start();
+    let refusal = studio.server.open_private_folder();
+    let reply = studio.ask("/api/check", ORDINARY);
+    assert_eq!(
+        (&reply["ok"], &reply["error"]),
+        (&json!(false), &json!(refusal)),
+        "{reply}"
+    );
 }
 
 #[test]

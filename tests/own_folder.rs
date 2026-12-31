@@ -29,7 +29,15 @@ fn folder(name: &str) -> (PathBuf, PathBuf) {
 
 /// The exit code of `axiom` and all that it says.
 fn axiom(root: &Path, line: &str) -> (Option<i32>, String) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_axiom"));
+    axiom_with(root, root, line)
+}
+
+/// `axiom` in the folder `root` with its temporary files in `shared`.
+fn axiom_with(shared: &Path, root: &Path, line: &str) -> (Option<i32>, String) {
+    // `process::run` sets TMPDIR to `root`.
+    let mut command = Command::new("env");
+    command.arg(format!("TMPDIR={}", shared.display()));
+    command.arg(env!("CARGO_BIN_EXE_axiom"));
     command.args(line.split(' '));
     command.env("XDG_STATE_HOME", root.join("state"));
     let (status, out, err) = process::run(command, root);
@@ -90,6 +98,47 @@ fn a_planted_file_is_not_used_and_a_planted_link_is_not_followed() {
     names.retain(|name| fs::read(victims.join(name)).unwrap() != b"mine");
     fs::remove_dir_all(root).unwrap();
     assert_eq!((codes, names), ([Some(0); 3], vec![]));
+}
+
+#[test]
+fn a_temporary_folder_where_others_can_replace_files_is_refused() {
+    let mut wrong = Vec::new();
+    for (kind, mode, refused) in [
+        ("open", 0o777, true),
+        ("sticky", 0o1777, false),
+        ("link", 0o700, false),
+    ] {
+        let (root, own) = folder("shared");
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, Permissions::from_mode(mode)).unwrap();
+        let shared = match kind {
+            "link" => {
+                symlink(&target, root.join("link")).unwrap();
+                root.join("link")
+            }
+            _ => target.clone(),
+        };
+        let refusal = format!("no temporary files in '{}': ", shared.display());
+        for line in [COMMANDS[0], COMMANDS[1], "daemon"] {
+            if line == "daemon" && !refused {
+                continue; // It would go on until someone stops it.
+            }
+            let fails = refused && line != COMMANDS[1];
+            let (code, said) = axiom_with(&shared, &root, line);
+            let named = said.contains(&refusal) && said.contains("set TMPDIR");
+            if (code, named) != (Some(i32::from(fails)), fails) {
+                wrong.push(format!("{kind}, {line}: exit {code:?}\n{said}"));
+            }
+        }
+        let private = own.file_name().unwrap().to_str().unwrap();
+        let expected = if refused { vec![] } else { vec![private] };
+        if names(&target) != expected {
+            wrong.push(format!("{kind}: {:?}", names(&target)));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]
