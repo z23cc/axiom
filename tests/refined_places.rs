@@ -845,6 +845,147 @@ fn a_number_for_a_column_of_a_union_or_a_vector_is_refused() {
     }
 }
 
+/// Functions that put `value` into a place of type `place`, where `v` is a parameter of type `from`.
+fn conversions(from: &str, value: &str, place: &str) -> Vec<String> {
+    let v = if value == "v" { "take v" } else { "v" };
+    let uses = if place.starts_with("Channel<") {
+        "uses { Task } "
+    } else {
+        ""
+    };
+    let mut functions = vec![
+        format!(
+            "fn get(w: {place}) -> u64 {{ 0 }} fn f({v}: {from}) -> u64 {uses}{{ get({value}) }}"
+        ),
+        format!(
+            "struct H {{ w: {place} }}
+             fn f({v}: {from}) -> u64 {uses}{{ let h = H {{ w: {value} }}; 0 }}"
+        ),
+        format!("fn f({v}: {from}) -> {place} {uses}{{ {value} }}"),
+    ];
+    // With or without a condition, a variable takes an enum or a struct with a container in it only
+    // from a call, and no second one.
+    let same = format!("fn same(take v: {from}) -> {from} {{ v }}");
+    let from_call = if value == "v" { "same(take v)" } else { value };
+    if !value.starts_with("Some(") {
+        functions.push(format!(
+            "{same} fn f({v}: {from}) -> u64 {uses}{{ let w: {place} = {from_call}; 0 }}"
+        ));
+    }
+    if !["Option<", "Tree<"].iter().any(|ty| place.starts_with(ty)) {
+        functions.push(format!(
+            "{same} fn f({v}: {from}, mut w: {place}) -> u64 {uses}{{ w = {from_call}; 0 }}"
+        ));
+    }
+    if value == "v" {
+        functions.push(format!(
+            "fn get(mut w: {place}) -> u64 {{ 0 }} fn f(mut v: {from}) -> u64 {{ get(mut v) }}"
+        ));
+    }
+    functions
+}
+
+#[test]
+fn a_container_keeps_the_condition_of_its_elements() {
+    let errors = |source: &str| -> Vec<(String, String)> {
+        let check = axiom::check::check_module(&parse_module(source).unwrap());
+        let errors = check.diagnostics.into_iter();
+        let errors = errors.filter(|d| d.severity == "ERROR");
+        errors.map(|d| (d.code, d.suggestions.join(" "))).collect()
+    };
+    let types = "type Pct = u64 where self <= 100;
+        type Row = Vec<Pct>;
+        type Num = u64;
+        struct Node<T> { v: T, next: Option<Node<T>> }
+        struct Tree<T> { v: T, kids: Vec<Tree<T>> }";
+
+    let mut differences = Vec::new();
+    for (plain, checked) in [
+        ("Vec<u64>", "Vec<Pct>"),
+        ("Vec<u64>", "Row"),
+        ("Map<u64, u64>", "Map<u64, Pct>"),
+        ("Option<Vec<u64>>", "Option<Vec<Pct>>"),
+        ("Node<u64>", "Node<Pct>"),
+        ("Tree<u64>", "Tree<Pct>"),
+    ] {
+        for (from, place) in [(plain, checked), (checked, plain)] {
+            for function in conversions(from, "v", place) {
+                let found = errors(&format!("module m {types} {function}"));
+                let is_right = |(code, _): &(String, String)| code == "ELEMENT_CONDITION_MISMATCH";
+                if found.is_empty() || !found.iter().all(is_right) {
+                    differences.push(format!("{function}: {found:?}"));
+                }
+            }
+        }
+        for ty in [plain, checked] {
+            for function in conversions(ty, "v", ty) {
+                let found = errors(&format!("module m {types} {function}"));
+                if !found.is_empty() {
+                    differences.push(format!("{function}: {found:?}"));
+                }
+            }
+        }
+    }
+    // Without a generic type, `Vec<Num>` is not a `Vec<u64>`, with or without a condition.
+    let without = "type Num = u64; struct B<T> { v: T }";
+    for (types, from, value, place) in [
+        (types, "u64", "[]", "Vec<Pct>"),
+        (types, "u64", "[1, 2]", "Vec<Pct>"),
+        (types, "u64", "Vec<Pct>.new()", "Vec<Pct>"),
+        (types, "u64", "Vec.new()", "Vec<Pct>"),
+        (types, "u64", "Vec<Pct>.with_capacity(4)", "Vec<Pct>"),
+        (types, "u64", "[1, 2]", "Row"),
+        // The elements of a compact type are read as another type.
+        (types, "u64", "[7]", "Vec<u8>"),
+        (types, "u64", "[v]", "Vec<u8>"),
+        (types, "u64", "[[7]]", "Vec<Vec<u8>>"),
+        (types, "u64", "[1.5]", "Vec<f32>"),
+        (types, "Vec<Pct>", "v.slice(0, 1)", "Vec<Pct>"),
+        (types, "Vec<Pct>", "v.filter(|x| x > 1)", "Vec<Pct>"),
+        (types, "Map<Pct, u64>", "v.keys()", "Vec<Pct>"),
+        (types, "Map<u64, Pct>", "v.values()", "Vec<Pct>"),
+        (types, "u64", "Some([1, 2])", "Option<Vec<Pct>>"),
+        (types, "u64", "Map.new()", "Map<u64, Pct>"),
+        (types, "u64", "Some(Map.new())", "Option<Map<u64, Pct>>"),
+        (types, "u64", "Channel.new()", "Channel<Pct>"),
+        (types, "u64", "Channel<Pct>.new(2)", "Channel<Pct>"),
+        (types, "Row", "v", "Vec<Pct>"),
+        (types, "Vec<Pct>", "v", "Row"),
+        // The other name has no condition, or the module has none.
+        (types, "Vec<u64>", "v", "Vec<Num>"),
+        (without, "Vec<u64>", "v", "Vec<Num>"),
+        (without, "Vec<Num>", "v", "Vec<u64>"),
+        (without, "u64", "[1, 2]", "Vec<Num>"),
+    ] {
+        for function in conversions(from, value, place) {
+            let found = errors(&format!("module m {types} {function}"));
+            if !found.is_empty() {
+                differences.push(format!("{function}: {found:?}"));
+            }
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+
+    // The suggestion leads to a program that `check` takes and every engine runs.
+    let program = |convert: &str| {
+        format!(
+            "module m {types}
+             fn percents(v: Vec<u64>) -> Vec<Pct> {{ {convert} }}
+             fn main() -> u64 {{ let w = percents([50, 1000, 60]); w.len() * 1000 + w[0] + w[1] }}"
+        )
+    };
+    let refused = errors(&program("v"));
+    let hint = "put each element into it in a loop";
+    assert!(refused.iter().any(|e| e.1.contains(hint)), "{refused:?}");
+    let source = program(
+        "let mut w: Vec<Pct> = []; let mut i = 0;
+         while i < v.len() { let x = v[i]; if x <= 100 { w.push(x); } i += 1; }
+         w",
+    );
+    support::cli(&source, &["check"], 0);
+    engines::agree(&source, 2110);
+}
+
 /// The optimizer moves the loop over a column without a condition to the GPU, which has no checks.
 #[test]
 fn a_loop_over_a_column_checks_each_row() {
