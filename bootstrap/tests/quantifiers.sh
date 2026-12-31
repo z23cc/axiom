@@ -106,6 +106,25 @@ AX
 
 sed 's/v\[i\] == key/v[i] != key/' "$out/contracts.ax" > "$out/wrong.ax"
 
+# Negation must not hide the invalid index at i = 0.
+cat > "$out/unsafe_entry.ax" <<'AX'
+pure module unsafe_entry
+fn f(v: Vec<u64>) -> u64
+    requires { !Range.new(0, v.len()).any(|i| v[i - 1] == 0) }
+    ensures |r| { r == 42 }
+{ 42 }
+fn main() -> u64 { 0 }
+AX
+
+# Equality is tautological only if both operands can be evaluated.
+cat > "$out/overflow.ax" <<'AX'
+pure module overflow
+fn f(v: Vec<u64>) -> bool
+    ensures |r| { r }
+{ Range.new(0, v.len()).all(|i| v[i] + 1 == v[i] + 1) }
+fn main() -> u64 { 0 }
+AX
+
 cat > "$out/bad_all.ax" <<'AX'
 pure module bad_all
 fn f(v: Vec<u64>) -> bool { Range.new(0, v.len()).all(|i| v[i]) }
@@ -128,6 +147,10 @@ if [ -n "${AXIOM:-}" ]; then
     expect 1 'requires violated' "$AXIOM" run "$out/inversion.ax"
     expect 2 'unsatisfiable_requires' "$AXIOM" check "$out/impossible.ax"
     expect 2 'postcondition_violated' "$AXIOM" check "$out/wrong.ax"
+    # Rust leaves both safety obligations for simulation.
+    for name in unsafe_entry overflow; do
+        expect 2 'Needs Tier 2 Sim .*f#' "$AXIOM" check "$out/$name.ax"
+    done
     for name in bad_all bad_any; do
         expect 2 '\[TYPE_MISMATCH\].*returns bool' "$AXIOM" check "$out/$name.ax"
     done
@@ -137,6 +160,8 @@ expect 0 'PROVEN functions: 4$' "$compiler" --verify-only "$out/contracts.ax"
 expect 0 'PROVEN functions: 2$' "$compiler" --verify-only "$out/domains.ax"
 expect 5 'Proof FAILED .*no input satisfies' "$compiler" --verify-only "$out/impossible.ax"
 expect 5 "Proof FAILED .*counterexample found.*\`member\`" "$compiler" --verify-only "$out/wrong.ax"
+expect 5 "unsafe \`requires\`" "$compiler" --verify-only "$out/unsafe_entry.ax"
+expect 5 'Proof FAILED .*counterexample found' "$compiler" --verify-only "$out/overflow.ax"
 for name in bad_all bad_any; do
     expect 3 'expected bool' "$compiler" --llvm "$out/$name.ax" "$out/$name.ll"
     test ! -e "$out/$name.ll"
