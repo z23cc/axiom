@@ -32,3 +32,25 @@ arithmetic, other vectors and function calls in a predicate are outside
 this rule. Unsupported quantified premises and inconclusive solver answers
 must not earn a proof from this rule. The ordinary interpreter and compiler
 still execute the pipelines with their usual time and resource costs.
+
+## Infer order across nested loops
+
+[Insertion sort](ordered_sort.ax) specifies the result length and the order
+of every adjacent pair. Try inference on a temporary copy, then check the
+written program independently.
+
+```sh
+work=$(mktemp -d)
+cp examples/quantifiers/ordered_sort.ax "$work/sort.ax"
+target/debug/axiom infer-specs "$work/sort.ax" --json --write
+target/debug/axiom check "$work/sort.ax" --no-cache --json
+```
+
+The outer loop maintains a sorted prefix. Inside the backward scan, the
+only possible out-of-order pair ends at the moving index. The elements on
+either side of that index are already ordered relative to each other.
+The verifier checks these facts together with bounds and loop progress.
+
+These postconditions allow an implementation that changes the element
+counts. For a separate argument about multiplicities on the supported
+insertion template, see [insertion_check](../insertion_check/).

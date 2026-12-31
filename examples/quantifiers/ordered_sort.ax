@@ -1,0 +1,22 @@
+pure module ordered_sort
+
+fn sort(take v: Vec) -> Vec
+    ensures |r| { r.len() == old(v.len()), Range.new(1, r.len()).all(|k| r[k - 1] <= r[k]) }
+{
+    let mut i: u64 = 0;
+    while i < v.len()
+        decreases { v.len() - i }
+    {
+        let mut j = i;
+        while j > 0 && v.get(j - 1) > v.get(j)
+            decreases { j }
+        {
+            let t = v.get(j - 1);
+            v.set(j - 1, v.get(j));
+            v.set(j, t);
+            j -= 1;
+        }
+        i += 1;
+    }
+    v
+}

@@ -169,11 +169,13 @@ fn backward_scan(
         value: Expr::Var(start, _),
         ..
     }, Stmt::While {
-        cond: Expr::Binary {
-            op: BinOp::And,
-            lhs,
-            ..
-        },
+        cond:
+            Expr::Binary {
+                op: BinOp::And,
+                lhs,
+                rhs: comparison,
+                ..
+            },
         body,
         ..
     }, next] = row.stmts.as_slice()
@@ -203,28 +205,60 @@ fn backward_scan(
         return None;
     }
     let length = clause(m, idx, &format!("{v}.len() == old({v}.len())"))?;
-    certify(
+    let mut outer = vec![
+        clause(m, idx, &format!("{i} <= {v}.len()"))?,
+        length.clone(),
+    ];
+    let mut inner = vec![
+        clause(m, idx, &format!("{j} <= {i}"))?,
+        clause(m, idx, &format!("{i} < {v}.len()"))?,
+        length,
+    ];
+    let measures = [format!("{v}.len() - {i}"), j.clone()];
+    if let Some(proved) = certify(m, idx, f, outer.clone(), inner.clone(), measures.clone()) {
+        return Some(proved);
+    }
+    if !f
+        .ensures
+        .iter()
+        .any(|e| matches!(e,Expr::MethodCallExpr{method,..} if method=="all"))
+    {
+        return None;
+    }
+    let Expr::Binary { op, .. } = comparison.as_ref() else {
+        return None;
+    };
+    let order = match op {
+        BinOp::Gt | BinOp::Ge => "<=",
+        BinOp::Lt | BinOp::Le => ">=",
+        _ => return None,
+    };
+    // The prefix has at most one disordered edge, ending at j. Its
+    // neighbours must already be ordered across the gap when j moves.
+    let k = ["edge", "pos", "at", "index"]
+        .into_iter()
+        .find(|k| ![v, i, j.as_str()].contains(k))?;
+    let prefix = |guard: &str| {
+        parse_expr_str(&format!(
+            "Range.new(1, {v}.len()).all(|{k}| {guard} || {v}[{k} - 1] {order} {v}[{k}])"
+        ))
+        .ok()
+    };
+    outer.push(prefix(&format!("{k} >= {i}"))?);
+    inner.push(prefix(&format!("{k} > {i} || {k} == {j}"))?);
+    inner.push(clause(
         m,
         idx,
-        f,
-        [
-            clause(m, idx, &format!("{i} <= {v}.len()"))?,
-            length.clone(),
-        ],
-        [
-            clause(m, idx, &format!("{j} <= {i}"))?,
-            clause(m, idx, &format!("{i} < {v}.len()"))?,
-            length,
-        ],
-        [format!("{v}.len() - {i}"), j.clone()],
-    )
+        &format!("{j} == 0 || {j} == {i} || {v}.get({j} - 1) {order} {v}.get({j} + 1)"),
+    )?);
+    certify(m, idx, f, outer, inner, measures)
 }
 
 fn certify(
     m: &Module,
     idx: usize,
     f: &FnDef,
-    outer_facts: [Expr; 2],
+    outer_facts: impl IntoIterator<Item = Expr>,
     inner_facts: impl IntoIterator<Item = Expr>,
     measures: [String; 2],
 ) -> Option<(Block, Vec<InferredClause>)> {
