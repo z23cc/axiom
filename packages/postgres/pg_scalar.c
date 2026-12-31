@@ -3,7 +3,7 @@
 #include "pool.h"
 #include "result.h"
 
-static void *connect_one(const char *endpoint, int port) {
+static void *connect_one(const void *endpoint, int port) {
     (void)port;
     PGconn *conn = PQconnectdb(endpoint);
     if (conn && PQstatus(conn) != CONNECTION_OK) {
