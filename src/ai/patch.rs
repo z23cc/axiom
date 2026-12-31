@@ -116,7 +116,7 @@ pub(super) fn validate_graph(
     declarations: bool,
 ) -> Result<usize, String> {
     let report = cache
-        .check_candidate(after.whole())
+        .check_candidate(after.whole(), (!declarations).then_some(before.whole()))
         .map_err(|errors| safety_error(&errors))?;
     validate(
         before,

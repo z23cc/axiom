@@ -213,7 +213,7 @@ impl Workspace {
         let mut cache = IncrementalDb::new();
         let loaded = SessionProgram::load(snapshot.entry(), snapshot.files(), None)?;
         if !cache
-            .check_candidate(loaded.whole())
+            .check_candidate(loaded.whole(), None)
             .is_ok_and(|report| crate::acp::allows_codegen(&report.tier0, &report.verifications))
         {
             return Err("initial module failed verification".into());

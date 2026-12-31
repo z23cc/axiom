@@ -18,6 +18,7 @@ mod performed;
 mod pipelines;
 mod purity;
 mod races;
+mod scalar;
 mod signatures;
 mod statements;
 
@@ -144,10 +145,20 @@ pub fn check_module(m: &Module) -> CheckResult {
 /// Keep the pre-specialization module for the prover, which uses its own
 /// unknown-type policy when instantiating generic calls.
 pub(crate) fn check_and_link(m: &Module) -> (CheckResult, Cow<'_, Module>) {
+    check_edit(m, None)
+}
+
+/// Only a successfully checked session graph may be supplied as the predecessor.
+pub(crate) fn check_edit<'a>(
+    m: &'a Module,
+    previous: Option<&Module>,
+) -> (CheckResult, Cow<'a, Module>) {
     let shadows = patterns::shadowed_bindings(m);
     let (linked, shorthand) = crate::stdlib::linked_with_diagnostics(m);
     let unknown_types = signatures::check(&linked);
-    let mut res = check_module_linked(&linked);
+    let previous =
+        previous.filter(|old| matches!(linked, Cow::Borrowed(_)) && scalar::compatible(old, m));
+    let mut res = check_module_linked(&linked, previous);
     res.diagnostics.splice(0..0, unknown_types);
     // A wrong shorthand goes on as a value of some type, so an error at the same place repeats it.
     let place = |d: &Diagnostic| (d.line, d.col, d.symbol.clone());
@@ -285,7 +296,7 @@ fn recursive_type_alias(cycle: &[&RefinementTypeDef]) -> Diagnostic {
     }
 }
 
-fn check_module_linked(m: &Module) -> CheckResult {
+fn check_module_linked(m: &Module, previous: Option<&Module>) -> CheckResult {
     // Every other check, and the prover after them, needs types that have an end. This runs again
     // on the copies, because an alias can have the name of one.
     let cycles = alias_cycles(m);
@@ -311,7 +322,7 @@ fn check_module_linked(m: &Module) -> CheckResult {
             .map(|ob| ob.concrete_ty.clone())
             .collect();
         crate::opt::generic_types::monomorphize_with(&mut mono_mod, &mut bound_types);
-        let mut res = check_module_linked(&mono_mod);
+        let mut res = check_module_linked(&mono_mod, None);
         for diag in &mut res.diagnostics {
             let patches = diag.auto_patches.iter_mut();
             let texts = patches
@@ -371,7 +382,7 @@ fn check_module_linked(m: &Module) -> CheckResult {
         }
         return res;
     }
-    let (mut res, can_escape) = check_items(m);
+    let (mut res, can_escape) = check_items(m, previous);
     // Whether a value is owned, or can be the key of a map, depends on its type. So a generic
     // function can break a rule that only its copies show.
     let is_generic = |it: &Item| matches!(it, Item::Fn(f) if !f.type_params.is_empty());
@@ -381,7 +392,7 @@ fn check_module_linked(m: &Module) -> CheckResult {
     {
         let place = |d: &Diagnostic| (d.code.clone(), d.line, d.col);
         let mut reported: BTreeSet<_> = res.diagnostics.iter().map(place).collect();
-        let specialized = check_items(&copies).0;
+        let specialized = check_items(&copies, None).0;
         res.interpreter_only = res.interpreter_only.or(specialized.interpreter_only);
         for mut d in specialized.diagnostics {
             let depends_on_type = [
@@ -413,7 +424,7 @@ fn check_module_linked(m: &Module) -> CheckResult {
 
 /// Checks each item as it is written, and says whether one has an `arena` or a `spawn` block. A
 /// generic function is checked for a type `T` that is not known.
-fn check_items(m: &Module) -> (CheckResult, bool) {
+fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
     let mut structs: BTreeMap<String, StructDef> = BTreeMap::new();
     let mut tables: BTreeMap<String, TableDef> = BTreeMap::new();
     let mut typestates: BTreeMap<String, TypestateDef> = BTreeMap::new();
@@ -518,7 +529,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
         .diagnostics
         .extend(m.visibility_violations.iter().map(names::unusable_name));
 
-    for item in &m.items {
+    for (index, item) in m.items.iter().enumerate() {
         match item {
             Item::Fn(f) => {
                 if let Some(ef) = checker.extern_fns.get(&f.name).cloned() {
@@ -537,7 +548,11 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
                         );
                     }
                 }
-                checker.check_fn(f);
+                if previous.is_some_and(|old| scalar::reusable(old, index, f)) {
+                    checker.record_scalar_leaf(f);
+                } else {
+                    checker.check_fn(f);
+                }
             }
             Item::ExternFn(ef) if matches!(ef.link_name.as_str(), "malloc" | "free") => {
                 let ptr = TypeExpr::Named("Ptr".into());

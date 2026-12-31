@@ -356,8 +356,12 @@ impl IncrementalDb {
     }
 
     /// Rejected session candidates never export hashes or replace the last valid inputs.
-    pub(crate) fn check_candidate(&mut self, m: &Module) -> Result<CheckOutcome, Box<CheckResult>> {
-        let (tier0, linked) = check_and_link(m);
+    pub(crate) fn check_candidate(
+        &mut self,
+        m: &Module,
+        previous: Option<&Module>,
+    ) -> Result<CheckOutcome, Box<CheckResult>> {
+        let (tier0, linked) = crate::check::check_edit(m, previous);
         if tier0.has_errors() {
             return Err(Box::new(tier0));
         }
@@ -517,9 +521,12 @@ mod current_proofs {
         let bad = parse("true");
         let first = db.check_incremental(&good);
         let hashes = db.last_full_hashes.clone();
-        assert!(db.check_candidate(&bad).is_err());
+        assert!(db.check_candidate(&bad, Some(&good)).is_err());
         assert!(Arc::ptr_eq(&hashes, &db.last_full_hashes));
-        assert_eq!(db.check_candidate(&good).unwrap().cache_hits, 1);
+        assert_eq!(
+            db.check_candidate(&good, Some(&good)).unwrap().cache_hits,
+            1
+        );
         let report = db.check_incremental(&bad);
         assert!(report.tier0.has_errors());
         assert_ne!(report.full_hashes["f"], first.full_hashes["f"]);

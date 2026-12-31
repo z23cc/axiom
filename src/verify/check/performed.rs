@@ -109,6 +109,10 @@ impl Checker<'_> {
         f.uses.iter().map(by).collect()
     }
 
+    pub(super) fn record_scalar_leaf(&mut self, f: &FnDef) {
+        self.performed.insert(place_of(f), Performs::new());
+    }
+
     pub(super) fn check_fn(&mut self, f: &FnDef) {
         let ((), performs) = self.performed_by(None, |checker| checker.check_fn_code(f));
         self.performed.insert(place_of(f), performs);
