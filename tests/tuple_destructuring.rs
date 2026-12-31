@@ -44,3 +44,29 @@ fn an_all_wildcard_tuple_pattern_still_requires_a_tuple() {
     support::cli(&program("let (_, _) = 123; 0"), &["check"], 2);
     support::cli(&program("let n = 123; let (_, _) = n; 0"), &["check"], 2);
 }
+
+#[test]
+fn printing_tuple_patterns_preserves_wildcards_mutability_and_user_bindings() {
+    use axiom::fmt::{format_module, same_program};
+    use axiom::parser::parse_module;
+
+    for (body, expected) in [
+        ("let (x, _) = p; x", "1"),
+        ("let (_, mut y): (u64, u64) = p; y += 3; y", "5"),
+        ("let (_, _) = p; 7", "7"),
+        ("let own_tuple = 40; let (x, _) = p; own_tuple + x", "41"),
+        ("let tuple2_0 = p; let x = tuple2_0._1; x", "2"),
+    ] {
+        let body = body.replace("own_tuple", "__tup_0");
+        let source = format!(
+            "module m\nfn f(p: (u64, u64)) -> u64 {{ {body} }}\nfn main() -> u64 {{ f((1, 2)) }}\n"
+        );
+        let original = parse_module(&source).unwrap();
+        let printed = format_module(&original);
+        let reparsed = parse_module(&printed).unwrap_or_else(|err| panic!("{printed}\n{err:?}"));
+        assert!(same_program(&original, &reparsed), "{source}\n{printed}");
+        for program in [&source, &printed] {
+            engines::runs(program, engines::ENGINES, expected);
+        }
+    }
+}

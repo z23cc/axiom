@@ -483,9 +483,16 @@ fn indent(level: usize) -> String {
 
 pub fn format_block(b: &Block, level: usize) -> String {
     let mut out = String::from("{\n");
-    for stmt in &b.stmts {
+    let mut rest = b.stmts.as_slice();
+    while let Some((stmt, tail)) = rest.split_first() {
         out.push_str(&indent(level + 1));
-        out.push_str(&format_stmt(stmt, level + 1));
+        if let Some((binding, consumed)) = tuple_binding(stmt, tail, level + 1) {
+            out.push_str(&binding);
+            rest = &tail[consumed..];
+        } else {
+            out.push_str(&format_stmt(stmt, level + 1));
+            rest = tail;
+        }
         out.push('\n');
     }
     if let Some(ref tail) = b.tail {
@@ -503,6 +510,57 @@ pub fn format_block(b: &Block, level: usize) -> String {
     out.push_str(&indent(level));
     out.push('}');
     out
+}
+
+// The parser emits a temporary followed by one projection per named position.
+// Only consume projections of this temporary. Missing positions are wildcards.
+fn tuple_binding(stmt: &Stmt, tail: &[Stmt], level: usize) -> Option<(String, usize)> {
+    let Stmt::Let {
+        name: tmp,
+        ty,
+        value,
+        ..
+    } = stmt
+    else {
+        return None;
+    };
+    let arity = tuple_binding_arity(tmp)?;
+    let mut parts = vec!["_".to_owned(); arity];
+    let mut consumed = 0;
+    for stmt in tail {
+        let Stmt::Let {
+            mutable,
+            name,
+            ty: None,
+            value: Expr::FieldAccess { expr, field, .. },
+            ..
+        } = stmt
+        else {
+            break;
+        };
+        if !matches!(&**expr, Expr::Var(base, _) if base == tmp) {
+            break;
+        }
+        let part = parts.get_mut(tuple_index(field)?)?;
+        *part = if *mutable {
+            format!("mut {name}")
+        } else {
+            name.clone()
+        };
+        consumed += 1;
+    }
+    let annotation = ty
+        .as_ref()
+        .map(|ty| format!(": {}", type_source(ty)))
+        .unwrap_or_default();
+    Some((
+        format!(
+            "let ({}){annotation} = {};",
+            parts.join(", "),
+            expr_at(value, level)
+        ),
+        consumed,
+    ))
 }
 
 fn format_lvalue(lv: &LValue, level: usize) -> String {

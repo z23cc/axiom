@@ -762,6 +762,12 @@ pub enum LValue {
 pub(crate) const TUPLE_BINDINGS: [(usize, &str); 3] =
     [(2, "$tuple2_"), (3, "$tuple3_"), (4, "$tuple4_")];
 
+pub(crate) fn tuple_binding_arity(name: &str) -> Option<usize> {
+    TUPLE_BINDINGS
+        .into_iter()
+        .find_map(|(arity, prefix)| name.starts_with(prefix).then_some(arity))
+}
+
 pub(crate) fn tuple_index(field: &str) -> Option<usize> {
     ["_0", "_1", "_2", "_3"].iter().position(|&s| s == field)
 }

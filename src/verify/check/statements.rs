@@ -47,13 +47,10 @@ impl Checker<'_> {
                 } else {
                     vty
                 };
-                if let Some((arity, _)) = TUPLE_BINDINGS
-                    .iter()
-                    .find(|(_, prefix)| name.starts_with(prefix))
-                {
+                if let Some(arity) = tuple_binding_arity(name) {
                     if !self
                         .tuple_types(&final_ty)
-                        .is_some_and(|parts| parts.len() == *arity)
+                        .is_some_and(|parts| parts.len() == arity)
                     {
                         self.error(
                             "TYPE_MISMATCH",
