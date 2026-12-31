@@ -1,8 +1,9 @@
-# Axiom AI Bench
+# AxiomBench
 
-Replay **trusted, reviewed** offline attempts for 18 tasks.
-The included bodies are handwritten fixtures. There are no model results,
-API calls, generation, automatic repairs or language rankings here.
+Replay **trusted, reviewed** offline attempts for 18 tasks or
+[compare measured model trials](#compare-model-trials) without executing code.
+The included bodies are handwritten fixtures. No model measurements ship
+with this suite. Both tools run offline and make no model calls.
 
 ## Run from the repository root
 
@@ -100,18 +101,96 @@ and replay binary. Timing and temporary paths are excluded.
   attempts after the first through that solution or exhaustion. Tokens sum
   through the solution, or stay null if unsolved or any included cost is missing.
 
-## Compare recorded observations
+## Import a single set of observations
 
 Run `python3 -B bench/ai/driver.py observations.json` without a binary.
 Use the same manifest structure and task IDs with the appropriate language.
 Replace each body object with a measured attempt containing optional boolean
 `compile`, `proof`, `functional`, `engine_agreement`, numeric `proof_coverage`
-in [0,1], integer `purity_violations` and `tokens`. Omit unavailable fields
-or use null. Import performs no compilation, execution or evidence validation
-beyond the metric types and attempt budget. Only Axiom has a live adapter.
+in [0,1], integer `purity_violations` and `tokens`. Imported attempts can also
+carry boolean `hidden_tests` and nonnegative integer `elapsed_ms` for comparison.
+Omit unavailable fields or use null. Import checks types, task IDs, attempt
+budget and the task digest if supplied. Only Axiom has a live adapter.
 
 Match task revision, model, context policy, budget, oracle and measurement
 definitions. Compare only shared observations. Single-engine runs cannot
 claim agreement. Missing proof or purity support precludes comparing strict
 solution costs. Compiler stages, proof obligations and tokenizers may differ
 across tools. This tiny suite cannot estimate general model performance.
+
+## Compare model trials
+
+Record one UTF-8 JSON manifest per language, condition and trial. Use the
+original observations as input to both tools. The derived driver report has
+a different format. From the repository root, generate a blank template
+with all task IDs and the digest of the task bytes used for collection.
+
+```sh
+python3 -B - <<'PY' > trial.json
+import hashlib, json, pathlib
+spec = pathlib.Path("bench/ai/tasks.json").read_bytes()
+print(json.dumps(dict(
+    model="REPLACE with exact revision", context="REPLACE with immutable protocol ID",
+    language="axiom", condition="contracts", trial="seed-1",
+    tasks_sha256=hashlib.sha256(spec).hexdigest(),
+    hidden_suite_sha256="REPLACE with SHA-256 of private oracle manifest",
+    max_attempts=2, max_tokens=4096,
+    tasks={name: [{}] for name in json.loads(spec)}), indent=2))
+PY
+```
+
+Set the limits **per task**, including the initial request. Use the same
+model revision, protocol, limits and hidden suite across conditions. Archive
+the prompt templates, decoding settings, trial seeds, tool versions, hardware,
+timing boundaries, stopping policy and allowed feedback for each condition
+under the protocol ID. For example, pair `axiom/contracts` with
+`axiom/contracts-with-counterexamples` and `rust/compiler` on the same seeds.
+Use a separate comparison for each model or protocol.
+
+Replace each placeholder list with ordered measurements from your external
+evaluator. This **synthetic** example illustrates a public pass and a proof
+that miss a hidden failure. The last attempt passes hidden tests without
+proof evidence.
+
+```json
+[
+  {"compile": true, "functional": true, "proof": true, "hidden_tests": false, "tokens": 800, "elapsed_ms": 4200},
+  {"compile": true, "functional": true, "proof": null, "hidden_tests": true, "tokens": 450, "elapsed_ms": 1900}
+]
+```
+
+* Freeze an independent, private oracle and cases before collection. Score
+  each submitted attempt against them after generation. Keep cases and
+  verdicts out of prompts, repairs and stopping decisions. Set `hidden_tests`
+  true only if all held-out cases pass, false for a measured failure, and
+  null if unobserved. Never infer it from public cases or proofs. Keep
+  unsupported proof and engine metrics null.
+* Count input plus output tokens for each round. Record elapsed wall time
+  in milliseconds for that round including generation and feedback evaluation,
+  excluding post-hoc hidden scoring. Record increments, not cumulative values.
+  Preserve the original logs and private suite separately. Import verifies
+  neither their authenticity nor the independence of the tests.
+
+```sh
+python3 -B bench/ai/compare.py contracts-*.json rust-*.json > comparison.json
+```
+
+The comparator only accepts the template fields and the observation fields
+listed above. It rejects candidate bodies, duplicate keys, repeated trials
+within a group, mismatched controls, unequal sets of trial IDs, and known
+token spend above budget. Missing token measurements prevent full budget
+verification. Each group pools all task/trial pairs equally and records
+input file SHA-256 digests. Argument order and filenames do not affect output.
+
+* `first` and `final` score the first and **last submitted** answers separately.
+  Each rate includes passed, known and unknown counts. A zero denominator
+  gives null. Compare rates only with comparable observation coverage.
+  `proof_given_hidden_failure` measures the fraction of hidden failures with
+  known proof outcomes that passed proof. A disagreement can indicate a weak
+  specification, an oracle issue or a verifier issue.
+* Repair rounds count all submissions after the first, averaged over all
+  task/trial pairs including failures. Costs include every attempt, even
+  after a pass. `per_correct` divides group spend by confirmed final hidden
+  passes. Zero confirmed passes give null. Missing measurements make that
+  cost's total and ratio null. The single-run driver's strict `solved` flag
+  and its early-stop costs are separate from these comparisons.

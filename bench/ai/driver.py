@@ -142,10 +142,12 @@ def replay(binary, task, body):
 
 
 def validate(row):
-    for key in FLAGS:
+    if not isinstance(row, dict):
+        raise ValueError("expected an attempt object")
+    for key in (*FLAGS, "hidden_tests"):
         if row.get(key) is not None and type(row[key]) is not bool:
             raise ValueError(f"invalid {key}")
-    for key in ("tokens", "purity_violations"):
+    for key in ("tokens", "elapsed_ms", "purity_violations"):
         if row.get(key) is not None and (type(row[key]) is not int or row[key] < 0):
             raise ValueError(f"invalid {key}")
     fraction = row.get("proof_coverage")
@@ -156,14 +158,17 @@ def validate(row):
 def evaluate(data, binary):
     spec = TASKS.read_bytes()
     tasks = json.loads(spec)
-    if set(data["tasks"]) != set(tasks):
+    digest = hashlib.sha256(spec).hexdigest()
+    if "tasks_sha256" in data and data["tasks_sha256"] != digest:
+        raise ValueError("tasks_sha256 does not match tasks.json")
+    if not isinstance(data["tasks"], dict) or set(data["tasks"]) != set(tasks):
         raise ValueError("provide attempts for every task in tasks.json")
     budget = data["max_attempts"]
     if type(budget) is not int or budget < 1:
         raise ValueError("max_attempts must be a positive integer")
     report = {key: data[key] for key in ("language", "model", "context", "max_attempts")}
     report.update(mode="replay" if binary else "import",
-                  tasks_sha256=hashlib.sha256(spec).hexdigest(), tasks={})
+                  tasks_sha256=digest, tasks={})
     if binary:
         if data["language"] != "axiom":
             raise ValueError("only Axiom replay is supported")
@@ -196,16 +201,16 @@ def evaluate(data, binary):
     return report
 
 
+def pass_rate(values):
+    known = len(values) - values.count(None)
+    passed = values.count(True)
+    return dict(passed=passed, known=known, unknown=len(values) - known,
+                rate=passed / known if known else None)
+
+
 def pass_at_1(group):
-    rates = {}
-    for key in FLAGS[:3]:
-        values = [task["metrics"][key + "_pass_at_1"] for task in group]
-        known = len(values) - values.count(None)
-        passed = values.count(True)
-        rates[key] = dict(passed=passed, known=known,
-                          unknown=len(values) - known,
-                          rate=passed / known if known else None)
-    return rates
+    return {key: pass_rate([task["metrics"][key + "_pass_at_1"] for task in group])
+            for key in FLAGS[:3]}
 
 
 if __name__ == "__main__":

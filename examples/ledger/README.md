@@ -65,6 +65,36 @@ that every state field stays unchanged and no event is emitted.
 The contract on `replay` uses these results across three calls to `apply`
 to prove success with balances 42 and 18 and last ID 3.
 
+## Check bounded command sequences
+
+Run from the repository root with Cargo.
+
+```sh
+cargo test --test ledger_sequences
+```
+
+The [sequence test](../../tests/ledger_sequences.rs) calls this module's
+`initial` and `apply` in the Axiom interpreter. Each branch carries the
+actual returned state forward and retains its input on rejection. A separate
+Rust model reconstructs both balances from the opening balances and the net
+flow of accepted commands in signed 128-bit arithmetic. This checks conservation
+even when the two balances sum to more than `u64::MAX`.
+
+After every command the test compares both balances and all three replay
+fields. It expects one matching event on a new transfer, no event on an
+exact retry, and only the first applicable error code on rejection. The
+sequences include transfers in both directions, failed IDs reused later,
+stale requests, conflicts and all six rejection codes.
+
+For each opening pair `(2, 0)`, `(1, 2)` and `(u64::MAX, 1)`, the test
+enumerates all sequences of length 1 through 4 over the ten fixed
+`(id, from, amount)` triples in `COMMANDS`. Shared prefixes run once,
+giving 33,330 calls to `apply`. A separate eight-command trace moves the
+maximum amount both ways and exercises retries at the maximum ID.
+Failures report the opening balances and command prefix. These checks
+cover the specified inputs and interpreter only. They do not prove the
+property for arbitrary histories or check host persistence or delivery.
+
 ## A JSON transfer through two hosts
 
 `gateway.ax` takes the current state, the account authorized by the host
