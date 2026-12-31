@@ -46,11 +46,20 @@ impl From<String> for LoadError {
 /// The file name of a text that came without one.
 pub(crate) const SOURCE: &str = "<source>";
 
-/// Where the text of a file comes from: the documents that are open in an editor, then the disk.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum SourceMode {
+    #[default]
+    Open,
+    Disk,
+    /// Only supplied files, with lexical names independent of the host filesystem.
+    Virtual,
+}
+
+/// Open documents, optionally backed by disk, or a closed virtual file set.
 #[derive(Debug, Default, Clone)]
 pub struct Sources {
     open: BTreeMap<PathBuf, String>,
-    disk: bool,
+    mode: SourceMode,
 }
 
 /// One name for a file, also for one that is not saved yet.
@@ -70,23 +79,34 @@ impl Sources {
     pub fn disk() -> Self {
         Sources {
             open: BTreeMap::new(),
-            disk: true,
+            mode: SourceMode::Disk,
+        }
+    }
+
+    fn key(&self, path: &Path) -> PathBuf {
+        if self.mode == SourceMode::Virtual {
+            // Keep the supplied slash spelling even when Path::join uses a host separator.
+            self.open
+                .get_key_value(path)
+                .map_or_else(|| path.to_path_buf(), |(key, _)| key.clone())
+        } else {
+            canonical(path)
         }
     }
 
     pub fn insert(&mut self, path: &Path, text: String) {
-        self.open.insert(canonical(path), text);
+        self.open.insert(self.key(path), text);
     }
 
     pub fn is_file(&self, path: &Path) -> bool {
-        self.open.contains_key(&canonical(path)) || self.disk && path.is_file()
+        self.open.contains_key(&self.key(path)) || self.mode == SourceMode::Disk && path.is_file()
     }
 
     pub fn read(&self, path: &Path) -> Result<String, String> {
-        if let Some(text) = self.open.get(&canonical(path)) {
+        if let Some(text) = self.open.get(&self.key(path)) {
             return Ok(text.clone());
         }
-        if !self.disk {
+        if self.mode != SourceMode::Disk {
             return Err(format!("no source for '{}'", path.display()));
         }
         fs::read_to_string(path).map_err(|e| format!("error reading '{}': {}", path.display(), e))
@@ -100,18 +120,42 @@ impl Sources {
         sources.load(entry)
     }
 
+    pub(crate) fn load_virtual(
+        entry: &str,
+        files: &BTreeMap<String, String>,
+    ) -> Result<LoadedWorkspace, String> {
+        validate_virtual_path(entry)?;
+        if !files.contains_key(entry) {
+            return Err(format!("virtual entry '{entry}' is missing"));
+        }
+        let mut sources = Sources {
+            open: BTreeMap::new(),
+            mode: SourceMode::Virtual,
+        };
+        for (path, text) in files {
+            validate_virtual_path(path)?;
+            sources.open.insert(PathBuf::from(path), text.clone());
+        }
+        let mut loader = Loader::new(&sources, true);
+        let name = loader.file(Path::new(entry))?;
+        for path in sources.open.keys() {
+            if !loader.visited.contains_key(path) {
+                return Err(format!(
+                    "'{}' is unreachable from '{entry}'",
+                    path.display()
+                ));
+            }
+        }
+        Ok(loader.finish(Path::new(""), name))
+    }
+
     /// Load either a single `.ax` file (recursively resolving `import foo::bar [as alias];`
     /// from sibling paths, `src/`, `axiom.toml` `[dependencies]`, or embedded stdlib)
     /// or a package/directory containing `axiom.toml` or `.ax` modules.
     pub fn load(&self, path: &Path) -> Result<LoadedWorkspace, LoadError> {
-        let one_file = !(self.disk && path.is_dir() || self.is_file(&path.join("axiom.toml")));
-        let mut loader = Loader {
-            sources: self,
-            one_file,
-            visited: BTreeMap::new(),
-            files: BTreeMap::new(),
-            aliases: BTreeMap::new(),
-        };
+        let one_file = !(self.mode == SourceMode::Disk && path.is_dir()
+            || self.is_file(&path.join("axiom.toml")));
+        let mut loader = Loader::new(self, one_file);
         if one_file {
             let entry = loader.file(path)?;
             let root = path.parent().unwrap_or(Path::new("."));
@@ -182,6 +226,36 @@ impl Sources {
     }
 }
 
+fn validate_virtual_path(path: &str) -> Result<(), String> {
+    let file = Path::new(path);
+    if !is_ax(file)
+        || path.contains(['\\', ':'])
+        || path.chars().any(char::is_control)
+        || path
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".." | "<stdlib>"))
+    {
+        return Err(format!(
+            "invalid virtual path '{path}': expected a canonical relative .ax path"
+        ));
+    }
+    let stem = if file.file_name().is_some_and(|name| name == "mod.ax") {
+        file.parent().and_then(Path::file_name)
+    } else {
+        file.file_stem()
+    };
+    if stem
+        .and_then(|s| s.to_str())
+        .and_then(crate::stdlib::module_source)
+        .is_some()
+    {
+        return Err(format!(
+            "virtual path '{path}' is reserved for the standard library"
+        ));
+    }
+    Ok(())
+}
+
 /// The path of the dependency `name`: `name = "path"` or `name = { path = "path" }`.
 pub(crate) fn dependency_path(
     dir: &Path,
@@ -224,7 +298,17 @@ struct Loader<'a> {
     aliases: BTreeMap<(String, String), String>,
 }
 
-impl Loader<'_> {
+impl<'a> Loader<'a> {
+    fn new(sources: &'a Sources, one_file: bool) -> Self {
+        Self {
+            sources,
+            one_file,
+            visited: BTreeMap::new(),
+            files: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+        }
+    }
+
     fn finish(self, root: &Path, entry: String) -> LoadedWorkspace {
         let merged = merge_namespaced_modules_with_aliases(&entry, &self.files, &self.aliases);
         LoadedWorkspace {
@@ -252,7 +336,7 @@ impl Loader<'_> {
     }
 
     fn file(&mut self, fpath: &Path) -> Result<String, LoadError> {
-        let canon = canonical(fpath);
+        let canon = self.sources.key(fpath);
         if let Some(name) = self.visited.get(&canon) {
             return Ok(name.clone());
         }
@@ -285,7 +369,9 @@ impl Loader<'_> {
         }
         let name = m.name.clone();
         let alone = self.one_file && self.visited.is_empty();
-        if !alone && embedded.is_some_and(|text| text != src) {
+        if embedded
+            .is_some_and(|text| self.sources.mode == SourceMode::Virtual || (!alone && text != src))
+        {
             return Err(at(
                 format!(
                     "'{}' declares module '{name}', which is a module of the standard library",
@@ -296,7 +382,7 @@ impl Loader<'_> {
         }
         self.visited.insert(canon.clone(), name.clone());
 
-        let package = if m.imports.is_empty() {
+        let package = if m.imports.is_empty() || self.sources.mode == SourceMode::Virtual {
             None
         } else {
             self.package_of(canon.parent().unwrap_or(Path::new(".")))?
@@ -372,7 +458,12 @@ impl Loader<'_> {
             let file = PathBuf::from(format!("<stdlib>/{path}.ax"));
             self.own(path, (file, text.into(), m))?;
             path.to_owned()
-        } else if !sources.disk {
+        } else if sources.mode == SourceMode::Virtual {
+            return Err(format!(
+                "module '{module}' imports '{path}', which is missing from the virtual workspace"
+            )
+            .into());
+        } else if sources.mode == SourceMode::Open {
             return Err(format!(
                 "module '{module}' imports '{path}', which is not in the source that was given. Name its folder or file."
             )
@@ -490,6 +581,11 @@ impl LoadedWorkspace {
     }
 
     pub fn origins(&self) -> Origins {
+        self.origins_in(canonical(&self.root_dir.join(".")))
+    }
+
+    /// Virtual callers pass their lexical root directly, without resolving it on the host.
+    pub(crate) fn origins_in(&self, root: PathBuf) -> Origins {
         let mut symbols: BTreeMap<String, Vec<Origin>> = BTreeMap::new();
         for v in &self.merged.visibility_violations {
             if let Some((file, ..)) = self.files.get(&v.caller_module) {
@@ -526,7 +622,7 @@ impl LoadedWorkspace {
             }
         }
         Origins {
-            root: canonical(&self.root_dir.join(".")),
+            root,
             entry: self.entry().0.clone(),
             symbols,
             widths,

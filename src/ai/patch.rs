@@ -1,6 +1,6 @@
 use crate::acp::{self, FullCheckReport};
 use crate::ai::evidence;
-use crate::ai::program::Program;
+use crate::ai::program::{Loaded, Program};
 use crate::ast::*;
 use crate::check::{check_module, TypedHoleInfo};
 use crate::fmt;
@@ -59,79 +59,29 @@ pub fn apply_transactional_patch(src: &str, op: &PatchOp) -> Result<PatchOutcome
 
 /// `apply_transactional_patch` for the text `src` of the file of `program`.
 pub fn apply_patch(program: &Program, src: &str, op: &PatchOp) -> Result<PatchOutcome, String> {
-    apply_patch_with_cache(program, src, op, None).map(|(outcome, _)| outcome)
-}
-
-pub(super) fn apply_patch_with_cache(
-    program: &Program,
-    src: &str,
-    op: &PatchOp,
-    cache: Option<&mut IncrementalDb>,
-) -> Result<(PatchOutcome, usize), String> {
     let orig = program.load(src)?;
     let (patched_source, fn_name, op_kind) = apply_patch_op(src, op)?;
     let patched = program.load(&patched_source)?;
-
-    let mut old_holes = check_module(orig.whole()).holes;
-    let changed_promise = evidence::changed_promise(&orig, &patched);
-    let changed_promise =
-        changed_promise.map(|name| orig.own_name(&name).unwrap_or(&name).to_owned());
-    let axioms_preserved = changed_promise.is_none();
-
-    let (report, cache_hits) = match cache {
-        Some(db) => {
-            let (mut report, hits, _, _) = acp::analyze_module_incremental(db, patched.whole());
-            report.origins = patched.ws.origins();
-            (report, hits)
-        }
-        None => (patched.analyze(), 0),
-    };
-    let check_json = acp::render_check_json(&report);
-
-    let tier0_ok = !report.tier0.has_errors();
-    let new_hole = report.tier0.holes.iter().any(|hole| {
-        let same = |old: &TypedHoleInfo| old.fn_name == hole.fn_name && old.id == hole.id;
-        let old = old_holes.iter().position(same);
-        old.map(|at| old_holes.swap_remove(at)).is_none()
-    });
-    let unfilled = matches!(op, PatchOp::FillHole { .. }) && old_holes.is_empty();
-    let new_hole = new_hole || unfilled;
-    let refuted = |v: &FnVerification| v.status == VerifyStatus::ProofFailed;
-    let tier1_ok = !report.tier1.iter().any(refuted)
-        && newly_blocked(orig.whole(), patched.whole(), &report).is_none();
-    let committed = axioms_preserved && tier0_ok && tier1_ok && !new_hole;
-
+    let report = patched.analyze();
+    let fill = matches!(op, PatchOp::FillHole { .. });
+    let Validation {
+        axioms_preserved,
+        rejection,
+    } = validate(&orig, &patched, &report, fill);
+    let committed = rejection.is_none();
     let verification = patched.verification(&report, &fn_name).cloned();
-    let target_status = verification
-        .as_ref()
-        .map_or("Tier 0 Checked", |v| v.status.badge());
-
-    let summary = if committed {
-        format!(
-            "COMMITTED ({}) on `{}` | Axioms Locked: true | Verification: {}",
-            op_kind, fn_name, target_status
-        )
-    } else if !tier0_ok {
-        format!(
-            "ROLLED BACK ({}) on `{}` | {} Tier 0 safety error(s)",
-            op_kind,
-            fn_name,
-            evidence::error_count(&report)
-        )
-    } else if let Some(name) = changed_promise {
-        format!(
-            "ROLLED BACK ({op_kind}) on `{fn_name}` | the signature or contract of `{name}` has changed, or a contract that calls `{name}` now means something else"
-        )
-    } else if new_hole {
-        format!("ROLLED BACK ({op_kind}) on `{fn_name}` | the patch adds a hole")
+    let summary = if let Some(reason) = rejection {
+        format!("ROLLED BACK ({op_kind}) on `{fn_name}` | {reason}")
     } else {
+        let target_status = verification
+            .as_ref()
+            .map_or("Tier 0 Checked", |v| v.status.badge());
         format!(
-            "ROLLED BACK ({}) on `{}` | Tier 1 Z3 proof failed or is missing",
-            op_kind, fn_name
+            "COMMITTED ({op_kind}) on `{fn_name}` | Axioms Locked: true | Verification: {target_status}"
         )
     };
 
-    let outcome = PatchOutcome {
+    Ok(PatchOutcome {
         committed,
         axioms_preserved,
         fn_name,
@@ -141,12 +91,70 @@ pub(super) fn apply_patch_with_cache(
         } else {
             src.to_string()
         },
+        check_json: acp::render_check_json(&report),
         report,
         verification,
-        check_json,
         summary,
+    })
+}
+
+/// Check body edits in a fixed graph. The caller owns the draft cache even on rejection.
+pub(super) fn validate_graph(
+    before: &Loaded,
+    after: &Loaded,
+    cache: &mut IncrementalDb,
+    fill: bool,
+) -> Result<usize, String> {
+    let (report, hits, _, _) = acp::analyze_module_incremental(cache, after.whole());
+    validate(before, after, &report, fill)
+        .rejection
+        .map_or(Ok(hits), Err)
+}
+
+struct Validation {
+    axioms_preserved: bool,
+    rejection: Option<String>,
+}
+
+fn validate(before: &Loaded, after: &Loaded, report: &FullCheckReport, fill: bool) -> Validation {
+    let changed = evidence::changed_promise(before, after);
+    let axioms_preserved = changed.is_none();
+    let rejection = if report.tier0.has_errors() {
+        Some(format!(
+            "{} Tier 0 safety error(s)",
+            evidence::error_count(report)
+        ))
+    } else if let Some(name) = changed {
+        let name = before.own_name(&name).unwrap_or(&name);
+        Some(format!(
+            "the signature or contract of `{name}` has changed, or a contract that calls `{name}` now means something else"
+        ))
+    } else if invalid_holes(before.whole(), report, fill) {
+        Some("the patch adds a hole".into())
+    } else if report
+        .tier1
+        .iter()
+        .any(|v| v.status == VerifyStatus::ProofFailed)
+        || newly_blocked(before.whole(), after.whole(), report).is_some()
+    {
+        Some("Tier 1 Z3 proof failed or is missing".into())
+    } else {
+        None
     };
-    Ok((outcome, cache_hits))
+    Validation {
+        axioms_preserved,
+        rejection,
+    }
+}
+
+fn invalid_holes(before: &Module, report: &FullCheckReport, fill: bool) -> bool {
+    let mut old_holes = check_module(before).holes;
+    let new_hole = report.tier0.holes.iter().any(|hole| {
+        let same = |old: &TypedHoleInfo| old.fn_name == hole.fn_name && old.id == hole.id;
+        let old = old_holes.iter().position(same);
+        old.map(|at| old_holes.swap_remove(at)).is_none()
+    });
+    new_hole || (fill && old_holes.is_empty())
 }
 
 /// A function without the proof that it needs, if the patch has changed it or it had the proof.
@@ -176,7 +184,7 @@ fn newly_blocked(old: &Module, new: &Module, report: &FullCheckReport) -> Option
 }
 
 /// `src` with `op` in it, and the name and the kind of what has changed.
-fn apply_patch_op(src: &str, op: &PatchOp) -> Result<(String, String, String), String> {
+pub(super) fn apply_patch_op(src: &str, op: &PatchOp) -> Result<(String, String, String), String> {
     if let PatchOp::Batch(ops) = op {
         let mut text = src.to_string();
         let mut last_name = parse_source(src)?.name;

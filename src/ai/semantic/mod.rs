@@ -8,8 +8,8 @@ pub use snapshot::Snapshot;
 
 use crate::ai::program::Program;
 use crate::incremental::IncrementalDb;
-use crate::patch::{apply_patch_with_cache, parse_source, PatchOp};
-use std::collections::BTreeSet;
+use crate::patch::{apply_patch_op, validate_graph, PatchOp};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -24,8 +24,15 @@ struct Head {
     cache: Arc<IncrementalDb>,
 }
 
+type Files = BTreeMap<String, String>;
+
+struct Edit {
+    path: String,
+    op: PatchOp,
+}
+
 struct Draft {
-    source: String,
+    files: Files,
     cache: IncrementalDb,
     cache_hits: usize,
 }
@@ -35,7 +42,7 @@ pub struct Transaction {
     base: Head,
     reads: BTreeSet<String>,
     writes: BTreeSet<String>,
-    operations: Vec<PatchOp>,
+    operations: Vec<Edit>,
     draft: Option<Draft>,
 }
 
@@ -60,16 +67,31 @@ impl fmt::Display for CommitError {
 
 impl std::error::Error for CommitError {}
 
-fn validated(source: &str, cache: &IncrementalDb, op: &PatchOp) -> Result<Draft, String> {
-    // A rejected check can still cache results for some functions.
-    let mut cache = cache.clone();
-    let (outcome, cache_hits) =
-        apply_patch_with_cache(&Program::alone(), source, op, Some(&mut cache))?;
-    if !outcome.committed {
-        return Err(outcome.summary);
+fn validated(
+    entry: &str,
+    sources: &Files,
+    cache: &IncrementalDb,
+    edits: &[Edit],
+) -> Result<Draft, String> {
+    let before = Program::load_virtual(entry, sources)?;
+    let mut files = sources.clone();
+    for edit in edits {
+        let text = files.get_mut(&edit.path).ok_or("missing edit target")?;
+        *text = apply_patch_op(text, &edit.op)?.0;
     }
+    // Always link from the original root, even if a leaf was the only edit.
+    let after = Program::load_virtual(entry, &files)?;
+    let mut cache = cache.clone();
+    let fill = matches!(
+        edits,
+        [Edit {
+            op: PatchOp::FillHole { .. },
+            ..
+        }]
+    );
+    let cache_hits = validate_graph(&before, &after, &mut cache, fill)?;
     Ok(Draft {
-        source: outcome.patched_source,
+        files,
         cache,
         cache_hits,
     })
@@ -77,10 +99,18 @@ fn validated(source: &str, cache: &IncrementalDb, op: &PatchOp) -> Result<Draft,
 
 impl Workspace {
     pub fn new(source: String) -> Result<Self, String> {
-        let snapshot = Snapshot::initial(source)?;
+        Self::open(Snapshot::initial(source)?)
+    }
+
+    /// Open one entry and exactly its reachable user modules, all supplied in memory.
+    pub fn from_files(entry: String, files: Files) -> Result<Self, String> {
+        Self::open(Snapshot::from_files(entry, files)?)
+    }
+
+    fn open(snapshot: Snapshot) -> Result<Self, String> {
         let mut cache = IncrementalDb::new();
-        let module = parse_source(snapshot.source())?;
-        let (report, ..) = crate::acp::analyze_module_incremental(&mut cache, &module);
+        let loaded = Program::load_virtual(snapshot.entry(), snapshot.files())?;
+        let (report, ..) = crate::acp::analyze_module_incremental(&mut cache, loaded.whole());
         if !report.allows_codegen() {
             return Err("initial module failed verification".into());
         }
@@ -119,12 +149,11 @@ impl Workspace {
             return Err(CommitError::Foreign);
         }
         let mut draft = tx.draft.ok_or(CommitError::Empty)?;
-        let batch = PatchOp::Batch(tx.operations);
         let mut current = tx.base.clone();
         loop {
             let next = current
                 .snapshot
-                .next(draft.source, &tx.writes)
+                .next(draft.files, &tx.writes)
                 .map_err(CommitError::Rejected)?;
             let candidate = Head {
                 snapshot: next.clone(),
@@ -147,8 +176,13 @@ impl Workspace {
             }
             // Re-resolve ranges against the new text and check the combination,
             // including callers outside the explicitly observed set.
-            draft = validated(current.snapshot.source(), &current.cache, &batch)
-                .map_err(CommitError::Rejected)?;
+            draft = validated(
+                current.snapshot.entry(),
+                current.snapshot.files(),
+                &current.cache,
+                &tx.operations,
+            )
+            .map_err(CommitError::Rejected)?;
         }
     }
 }
@@ -159,9 +193,13 @@ impl Transaction {
     }
 
     pub fn source(&self) -> &str {
+        &self.files()[self.base.snapshot.entry()]
+    }
+
+    pub fn files(&self) -> &Files {
         self.draft
             .as_ref()
-            .map_or_else(|| self.base.snapshot.source(), |draft| &draft.source)
+            .map_or_else(|| self.base.snapshot.files(), |draft| &draft.files)
     }
 
     /// Reused function results (including Unchecked) in the last accepted
@@ -170,35 +208,47 @@ impl Transaction {
         self.draft.as_ref().map_or(0, |draft| draft.cache_hits)
     }
 
-    fn require_function(&self, name: &str) -> Result<(), String> {
+    fn require_function(&self, name: &str) -> Result<(&str, &str), String> {
         self.base
             .snapshot
-            .version(name)
-            .map(|_| ())
+            .resolve(name)
             .ok_or_else(|| format!("unknown function '{name}'"))
     }
 
     /// Pin the named implementation, including edits that restore its original text.
     pub fn observe(&mut self, name: &str) -> Result<(), String> {
-        self.require_function(name)?;
-        self.reads.insert(name.to_owned());
+        let (key, _) = self.require_function(name)?;
+        self.reads.insert(key.to_owned());
         Ok(())
     }
 
     /// Failed operations leave both the draft and the write set unchanged.
-    pub fn patch(&mut self, op: PatchOp) -> Result<(), String> {
-        let name = match &op {
+    pub fn patch(&mut self, mut op: PatchOp) -> Result<(), String> {
+        let name = match &mut op {
             PatchOp::ReplaceBody { fn_name, .. } | PatchOp::FillHole { fn_name, .. } => fn_name,
             _ => return Err("expected ReplaceBody or FillHole".into()),
         };
-        self.require_function(name)?;
+        let (key, path) = self.require_function(name)?;
+        let key = key.to_owned();
+        if let Some((_, local)) = name.rsplit_once("::") {
+            *name = local.to_owned();
+        }
+        let edit = Edit {
+            path: path.to_owned(),
+            op,
+        };
         let cache = self
             .draft
             .as_ref()
             .map_or(self.base.cache.as_ref(), |draft| &draft.cache);
-        let draft = validated(self.source(), cache, &op)?;
-        self.writes.insert(name.clone());
-        self.operations.push(op);
+        let draft = validated(
+            self.base.snapshot.entry(),
+            self.files(),
+            cache,
+            std::slice::from_ref(&edit),
+        )?;
+        self.writes.insert(key);
+        self.operations.push(edit);
         self.draft = Some(draft);
         Ok(())
     }

@@ -2,82 +2,183 @@ use crate::{ast::Item, fmt::item_name, parser::parse_module, sha256::sha256_hex}
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-/// An immutable view of one committed revision of an inline module.
+/// An immutable view of one committed workspace revision.
 #[derive(Clone, Debug)]
 pub struct Snapshot(Arc<State>);
 
 #[derive(Debug)]
 struct State {
-    source: String,
+    files: BTreeMap<String, String>,
     digest: String,
     revision: u64,
-    // Body edits preserve declarations. Each function keeps its slot across revisions.
-    functions: Arc<BTreeMap<String, usize>>,
+    index: Arc<Index>,
     versions: Vec<u64>,
+}
+
+// Body edits preserve module names, function locations and version slots.
+#[derive(Debug)]
+struct Index {
+    entry: String,
+    entry_module: String,
+    inline: bool,
+    functions: BTreeMap<String, Function>,
+}
+
+#[derive(Debug)]
+struct Function {
+    path: Arc<str>,
+    slot: usize,
+}
+
+impl Index {
+    fn lookup(&self, name: &str) -> Option<(&str, &Function)> {
+        let key = match name.rsplit_once("::") {
+            Some((owner, function)) if owner == self.entry_module => function,
+            _ => name,
+        };
+        self.functions
+            .get_key_value(key)
+            .map(|(k, f)| (k.as_str(), f))
+    }
+
+    fn digest(&self, files: &BTreeMap<String, String>) -> String {
+        if self.inline {
+            return sha256_hex(files[&self.entry].as_bytes());
+        }
+
+        // Separate file maps from UTF-8 inline sources, then frame each byte string.
+        let mut bytes = vec![0xff];
+        let mut append = |s: &str| {
+            bytes.extend_from_slice(&(s.len() as u64).to_be_bytes());
+            bytes.extend_from_slice(s.as_bytes());
+        };
+        append(&self.entry);
+        for (path, source) in files {
+            append(path);
+            append(source);
+        }
+        sha256_hex(&bytes)
+    }
 }
 
 impl Snapshot {
     pub(super) fn initial(source: String) -> Result<Self, String> {
-        let module = parse_module(&source).map_err(|e| {
-            format!(
-                "source parse error at {}:{}: {}",
-                e.span.line, e.span.col, e.message
-            )
-        })?;
-        if !module.imports.is_empty() {
-            return Err("semantic workspaces do not support imports".into());
-        }
+        let entry = String::from("main.ax");
+        Self::build(entry.clone(), BTreeMap::from([(entry, source)]), true)
+    }
 
-        let mut names = BTreeSet::new();
+    /// The caller validates the user files and their imports with Program.
+    pub(super) fn from_files(
+        entry: String,
+        files: BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        Self::build(entry, files, false)
+    }
+
+    fn build(entry: String, files: BTreeMap<String, String>, inline: bool) -> Result<Self, String> {
         let mut functions = BTreeMap::new();
-        for item in &module.items {
-            if let Some(name) = item_name(item) {
-                if !names.insert(name) {
-                    return Err(format!("duplicate definition of '{name}'"));
+        let mut entry_module = None;
+        for (path, source) in &files {
+            let module = parse_module(source).map_err(|e| {
+                format!(
+                    "source parse error at {}:{}: {}",
+                    e.span.line, e.span.col, e.message
+                )
+            })?;
+            if inline && !module.imports.is_empty() {
+                return Err("inline semantic workspaces do not support imports".into());
+            }
+
+            let is_entry = path == &entry;
+            let path: Arc<str> = Arc::from(path.as_str());
+            let mut names = BTreeSet::new();
+            for item in &module.items {
+                if let Some(name) = item_name(item) {
+                    if !names.insert(name) {
+                        return Err(format!("duplicate definition of '{name}'"));
+                    }
+                }
+                if let Item::Fn(f) = item {
+                    let key = if is_entry {
+                        f.name.clone()
+                    } else {
+                        format!("{}::{}", module.name, f.name)
+                    };
+                    let slot = functions.len();
+                    functions.insert(
+                        key,
+                        Function {
+                            path: Arc::clone(&path),
+                            slot,
+                        },
+                    );
                 }
             }
-            if let Item::Fn(f) = item {
-                functions.insert(f.name.clone(), functions.len());
+            if is_entry {
+                entry_module = Some(module.name);
             }
         }
 
+        let index = Index {
+            entry_module: entry_module.ok_or_else(|| format!("missing entry file '{entry}'"))?,
+            entry,
+            inline,
+            functions,
+        };
         Ok(Self(Arc::new(State {
-            digest: sha256_hex(source.as_bytes()),
-            source,
+            digest: index.digest(&files),
+            files,
             revision: 0,
-            versions: vec![0; functions.len()],
-            functions: Arc::new(functions),
+            versions: vec![0; index.functions.len()],
+            index: Arc::new(index),
         })))
     }
 
     /// Advance from the published head after the caller validates the body edits.
-    pub(super) fn next(&self, source: String, writes: &BTreeSet<String>) -> Result<Self, String> {
+    pub(super) fn next(
+        &self,
+        files: BTreeMap<String, String>,
+        writes: &BTreeSet<String>,
+    ) -> Result<Self, String> {
+        if !self.files().keys().eq(files.keys()) {
+            return Err("body edits cannot change the workspace file set".into());
+        }
         let revision = self.revision().checked_add(1).ok_or("revision overflow")?;
         let mut versions = self.0.versions.clone();
         // A write counts even if it restores earlier source bytes.
         for name in writes {
-            let &slot = self
+            let (_, function) = self
                 .0
-                .functions
-                .get(name)
+                .index
+                .lookup(name)
                 .ok_or_else(|| format!("unknown function '{name}'"))?;
-            versions[slot] = revision;
+            versions[function.slot] = revision;
         }
         Ok(Self(Arc::new(State {
-            digest: sha256_hex(source.as_bytes()),
-            source,
+            digest: self.0.index.digest(&files),
+            files,
             revision,
-            functions: Arc::clone(&self.0.functions),
+            index: Arc::clone(&self.0.index),
             versions,
         })))
     }
 
-    /// The exact source text, including comments and whitespace.
-    pub fn source(&self) -> &str {
-        &self.0.source
+    /// The exact user sources, keyed by workspace-relative path.
+    pub fn files(&self) -> &BTreeMap<String, String> {
+        &self.0.files
     }
 
-    /// Lowercase hexadecimal SHA-256 of the exact source bytes.
+    /// The path of the entry module, or `main.ax` for inline source.
+    pub fn entry(&self) -> &str {
+        &self.0.index.entry
+    }
+
+    /// The exact entry source text, including comments and whitespace.
+    pub fn source(&self) -> &str {
+        &self.files()[self.entry()]
+    }
+
+    /// Lowercase hexadecimal SHA-256 of the inline source or framed workspace.
     pub fn content_digest(&self) -> &str {
         &self.0.digest
     }
@@ -89,7 +190,13 @@ impl Snapshot {
 
     /// Last revision to write this top-level function, or zero if untouched.
     pub fn version(&self, name: &str) -> Option<u64> {
-        let &slot = self.0.functions.get(name)?;
-        Some(self.0.versions[slot])
+        let (_, function) = self.0.index.lookup(name)?;
+        Some(self.0.versions[function.slot])
+    }
+
+    /// Canonical function key and owning file path.
+    pub(super) fn resolve(&self, name: &str) -> Option<(&str, &str)> {
+        let (key, function) = self.0.index.lookup(name)?;
+        Some((key, &function.path))
     }
 }

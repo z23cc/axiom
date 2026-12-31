@@ -47,24 +47,17 @@ impl Program {
         let mut sources = self.sources.clone();
         sources.insert(&self.path, text.to_owned());
         let ws = sources.load(&self.path)?;
-        let entry = &ws.entry_module;
-        let others = ws.files.iter().filter(|(name, _)| *name != entry);
-        let files = others.chain(ws.files.get_key_value(entry));
-        let items = files.flat_map(|(module, (_, _, m))| m.items.iter().map(move |i| (module, i)));
-        let mut names = BTreeMap::new();
-        // The merge keeps the items of a file together and puts the entry last.
-        for ((module, item), joined) in items.zip(&ws.merged.items) {
-            let (Some(name), Some(joined)) = (item_name(item), item_name(joined)) else {
-                continue;
-            };
-            names.insert(joined.to_owned(), (module.clone(), name.to_owned()));
-        }
-        Ok(Loaded {
-            own: ws.entry().2.clone(),
-            origins: ws.origins(),
-            names,
-            ws,
-        })
+        let origins = ws.origins();
+        Ok(Loaded::new(ws, origins))
+    }
+
+    pub(crate) fn load_virtual(
+        entry: &str,
+        files: &BTreeMap<String, String>,
+    ) -> Result<Loaded, String> {
+        let ws = Sources::load_virtual(entry, files)?;
+        let origins = ws.origins_in(ws.root_dir.clone());
+        Ok(Loaded::new(ws, origins))
     }
 
     pub(crate) fn analyze(&self, text: &str) -> Result<FullCheckReport, String> {
@@ -82,6 +75,27 @@ impl Program {
 }
 
 impl Loaded {
+    fn new(ws: LoadedWorkspace, origins: Origins) -> Self {
+        let entry = &ws.entry_module;
+        let others = ws.files.iter().filter(|(name, _)| *name != entry);
+        let files = others.chain(ws.files.get_key_value(entry));
+        let items = files.flat_map(|(module, (_, _, m))| m.items.iter().map(move |i| (module, i)));
+        let mut names = BTreeMap::new();
+        // The merge keeps the items of a file together and puts the entry last.
+        for ((module, item), joined) in items.zip(&ws.merged.items) {
+            let (Some(name), Some(joined)) = (item_name(item), item_name(joined)) else {
+                continue;
+            };
+            names.insert(joined.to_owned(), (module.clone(), name.to_owned()));
+        }
+        Loaded {
+            own: ws.entry().2.clone(),
+            origins,
+            names,
+            ws,
+        }
+    }
+
     /// The program, which is what a check, a proof, a test and a run need.
     pub fn whole(&self) -> &Module {
         &self.ws.merged

@@ -16,7 +16,7 @@ pub struct Sessions {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request<'a> {
-    Open { source: String },
+    Open(Input),
     Begin { session: &'a str },
     Patch(#[serde(borrow)] Edit<'a>),
     Observe { session: &'a str, name: &'a str },
@@ -24,6 +24,18 @@ enum Request<'a> {
     Commit { session: &'a str },
     Abort { session: &'a str },
     Head { name: Option<&'a str> },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Input {
+    Inline {
+        source: String,
+    },
+    Project {
+        entry: String,
+        files: BTreeMap<String, String>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -75,9 +87,13 @@ impl Sessions {
     fn dispatch(&mut self, request: Request<'_>) -> Result<Value, Value> {
         use Request::*;
         match (self.workspace.as_ref(), request) {
-            (Some(_), Open { .. }) => return Err(error("already_open", "workspace already open")),
-            (None, Open { source }) => {
-                let workspace = Workspace::new(source).map_err(|e| error("invalid_source", e))?;
+            (Some(_), Open(_)) => return Err(error("already_open", "workspace already open")),
+            (None, Open(input)) => {
+                let workspace = match input {
+                    Input::Inline { source } => Workspace::new(source),
+                    Input::Project { entry, files } => Workspace::from_files(entry, files),
+                }
+                .map_err(|e| error("invalid_source", e))?;
                 let revision = workspace.snapshot().revision();
                 self.workspace = Some(workspace);
                 return Ok(json!({"ok": true, "revision": revision}));
@@ -134,7 +150,7 @@ impl Sessions {
             (_, Read { session }) => {
                 let tx = self.active.get(session).ok_or_else(unknown_session)?;
                 return Ok(json!({
-                    "ok": true, "base_revision": tx.base_revision(), "source": tx.source()
+                    "ok": true, "base_revision": tx.base_revision(), "source": tx.source(), "files": tx.files()
                 }));
             }
             (Some(workspace), Commit { session }) => {
@@ -148,7 +164,7 @@ impl Sessions {
             (Some(workspace), Head { name }) => {
                 let snapshot = workspace.snapshot();
                 let mut response = json!({
-                    "ok": true, "revision": snapshot.revision(), "source": snapshot.source()
+                    "ok": true, "revision": snapshot.revision(), "source": snapshot.source(), "files": snapshot.files(), "entry": snapshot.entry(), "digest":snapshot.content_digest()
                 });
                 if let Some(name) = name {
                     response["version"] = json!(snapshot.version(name));

@@ -2,9 +2,10 @@
 
 Run `axiom sessions` and keep the process open. Send one JSON object per line
 on stdin and read one reply per line from stdout, in order. Escape newlines
-inside strings as `\n`. The process holds one module in memory. It takes
-inline source without imports, does not write source files, and forgets all state
-on exit. Save the `source` returned by `head` if you need the committed text.
+inside strings as `\n`. The process holds one workspace in memory. It accepts
+a single inline module or a fixed collection of source files. It does not
+write source files and forgets all state on exit. Save the `files` returned
+by `head` to keep the committed text.
 
 ## Try two edits
 
@@ -27,6 +28,33 @@ session `b`. Session `a` publishes revision 1. The second commit fails with
 `error.code` equal to `conflict` and `error.symbol` equal to `f`. The final
 `head` shows `{ 2 }` and reports `revision` and `version` both equal to 1.
 
+## Edit an imported module
+
+Send these lines to a fresh process. The two edits publish together.
+The entry imports a file by path and gives it an alias. Patch targets use
+the declared module name, so `rates::fee` identifies the function regardless
+of its import alias.
+
+```jsonl
+{"op":"open","entry":"app.ax","files":{"app.ax":"module app\nimport pricing as p;\nfn total() -> u64 { p::fee() }","pricing.ax":"module rates\npub fn fee() -> u64 { 1 }"}}
+{"op":"begin","session":"one"}
+{"op":"patch","session":"one","kind":"replace_body","fn_name":"rates::fee","code":"{ 2 }"}
+{"op":"patch","session":"one","kind":"replace_body","fn_name":"total","code":"{ p::fee() + 1 }"}
+{"op":"commit","session":"one"}
+{"op":"head","name":"app::total"}
+```
+
+Supply canonical relative `.ax` paths with slash separators. Every supplied
+file must be reachable from the entry. Resolution uses these files and
+embedded standard library modules, with no disk fallback or package
+manifests. The standard library is read-only. Only entry functions allow a
+bare name. The same rule applies to `observe` and `head.name`.
+
+Each edit must pass in its private draft. A commit publishes all edits in
+one revision, including changes across files. The verifier always starts
+at the same entry so it sees callers of changed dependencies. Callers in
+other projects are outside this guarantee.
+
 ## Requests
 
 Every success includes `"ok":true`. The table lists the other fields in
@@ -36,14 +64,14 @@ session ends.
 
 | `op` | Other request fields | Additional success fields |
 | --- | --- | --- |
-| `open` | `source` containing a valid module | `revision` (initially 0) |
+| `open` | `source` containing a module without imports, or both `entry` and `files` | `revision` (initially 0) |
 | `begin` | `session` | `base_revision` of this session's snapshot |
 | `patch` | `session`, `kind`, `fn_name`, `code`, and `hole_id` for `fill_hole` | `cache_hits` for this draft check |
 | `observe` | `session`, `name` of a top-level function to pin | None |
-| `read` | `session` | `base_revision` and private `source` including staged edits |
+| `read` | `session` | `base_revision` and private entry `source` and `files` including staged edits |
 | `commit` | `session` | Published `revision` |
 | `abort` | `session` | None |
-| `head` | Optional `name` | Current committed `revision` and `source`. With `name`, also `version` (last revision that wrote the top-level function, even with identical text, or `null` if unknown) |
+| `head` | Optional `name` | Committed `revision`, `entry`, entry `source`, `files` and content `digest`. With `name`, also `version` (last revision that wrote the top-level function, even with identical text, or `null` if unknown) |
 
 A `replace_body` patch supplies a complete block including braces. A
 `fill_hole` patch supplies an expression and the hole identifier without
@@ -89,7 +117,7 @@ session without publishing.
 
 ## What a successful edit guarantees
 
-Each patch checks the whole candidate module with the existing patch policy.
+Each patch checks the whole candidate workspace with the existing patch policy.
 The verifier may reuse results for unchanged proof inputs. A cache hit can
 also return `UNCHECKED`. The count measures reused function results, never
 the number of proved obligations. It describes the draft, which can differ
