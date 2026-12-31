@@ -80,8 +80,13 @@ expect forward 0 'PROVEN functions: 2' "$compiler" --verify-only "$out/forward.a
 
 for case_name in nonempty empty; do
     path=$out/$case_name
-    expect "$case_name" 5 "UNPROVEN \`requires\` of \`first\`" "$compiler" --verify-only "$path.ax"
-    expect "$case_name" 0 'checked when the program runs: 1' "$compiler" --llvm "$path.ax" "$path.ll"
+    if [ "$case_name" = nonempty ]; then
+        expect "$case_name" 0 'PROVEN functions: 1' "$compiler" --verify-only "$path.ax"
+        expect "$case_name" 0 'PROVEN functions: 1' "$compiler" --llvm "$path.ax" "$path.ll"
+    else
+        expect "$case_name" 5 "UNPROVEN \`requires\` of \`first\`" "$compiler" --verify-only "$path.ax"
+        expect "$case_name" 0 'checked when the program runs: 1' "$compiler" --llvm "$path.ax" "$path.ll"
+    fi
     set -- "$path.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$path"
     case $(uname -s) in
         Darwin) set -- "$@" -Wl,-dead_strip ;;

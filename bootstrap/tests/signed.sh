@@ -140,10 +140,10 @@ bad_value wrong_type true
 
 cat > "$work/contract.ax" <<'AX'
 module contract
-fn identity(x: i64) -> i64 ensures |r| { r == x } { x }
+fn identity(x: i64) -> i64 ensures |r| { r == x } { x * 1 }
 fn main() -> u64 { 0 }
 AX
-reject contract 3 'i64|signed' --llvm
+reject contract 5 'i64|signed' --llvm
 
 # Isolate backend refusal from unrelated features such as Console or contracts.
 echo 'module negative

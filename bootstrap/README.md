@@ -63,8 +63,8 @@ to another function is unsupported.
 The verifier recognizes a fresh local vector filled by pushing consecutive
 indices starting at zero. It checks the loop and the final read against
 the postcondition. In `examples/proof_views.ax`, three functions are proved.
-Two call preconditions in `main` are checked at runtime, so strict verification
-still rejects the program. The executable must return 16.
+Strict verification can use consecutive immutable literal bindings before a call.
+The executable retains its precondition checks and returns 16.
 
 For annotated loops the verifier checks the invariant on entry, after a
 loop iteration and at exit against the remaining proof obligations.
@@ -84,7 +84,8 @@ through a borrowed parameter.
 The LLVM backend also supports signed 64-bit integers and named structs
 with `u64`, `bool` and other named struct fields. Recursive layouts are rejected. Ordinary functions pass and return structs by
 value. Bind a returned struct to a local variable before reading its fields. The prover supports flat records containing only `u64` fields.
-Signed arithmetic, nested records and `Option<Record>` remain outside its scope.
+Signed proofs cover checked `i64` addition, subtraction and comparisons of like types.
+Nested records and `Option<Record>` remain outside its scope.
 LLVM stores optional records inline and supports exhaustive `Some` and
 `None` matches. Loop exits via `break` and `continue` release local vectors
 and close arenas up to the innermost loop boundary.
@@ -113,8 +114,8 @@ are outside this subset.
 
 Range queries support `all` and `any` over half-open intervals with a single
 binding and a pure predicate. In `examples/quantifiers/queries.ax` the
-verifier proves four functions. The call to `ordered_pair` in `main` still
-requires a runtime check, so strict verification rejects the full example.
+verifier proves four functions. The literal vector in `main` satisfies the
+precondition of `ordered_pair` under strict verification.
 The LLVM executable checks the precondition and returns 42.
 
 The LLVM typestate subset supports immutable named tokens with one or more

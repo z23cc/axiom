@@ -170,8 +170,13 @@ done
 for src in "$queries" "$out/inversion.ax"; do
     name=${src##*/}
     name=${name%.ax}
-    expect 5 "UNPROVEN \`requires\` of \`ordered_pair\`" "$compiler" --verify-only "$src"
-    expect 0 'checked when the program runs: 1$' "$compiler" --llvm "$src" "$out/$name.ll"
+    if [ "$src" = "$queries" ]; then
+        expect 0 'PROVEN functions: 4' "$compiler" --verify-only "$src"
+        expect 0 'PROVEN functions: 4' "$compiler" --llvm "$src" "$out/$name.ll"
+    else
+        expect 5 "UNPROVEN \`requires\` of \`ordered_pair\`" "$compiler" --verify-only "$src"
+        expect 0 'checked when the program runs: 1$' "$compiler" --llvm "$src" "$out/$name.ll"
+    fi
     grep -q 'PROVEN functions: 4$' "$out/log"
     link_llvm "$name"
 done
