@@ -173,16 +173,157 @@ fn main() -> u64 {{
         for_each_key(&source, |source| {
             // The interpreter faults where the program uses the value.
             support::cli(source, ALL[0], 1);
-            for args in &ALL[1..] {
-                let jit = args.contains(&"--jit");
-                let (out, err) = support::cli(source, args, if jit { 1 } else { 102 });
-                assert!(
-                    format!("{out}{err}").contains("the key is not in the map"),
-                    "{args:?}: {source}\n{out}{err}"
-                );
-            }
+            faults_without_the_key(source);
             traps(source);
         });
+    }
+}
+
+fn faults_without_the_key(source: &str) {
+    for args in &ALL[1..] {
+        let jit = args.contains(&"--jit");
+        let (out, err) = support::cli(source, args, if jit { 1 } else { 102 });
+        assert!(
+            format!("{out}{err}").contains("the key is not in the map"),
+            "{args:?}: {source}\n{out}{err}"
+        );
+    }
+}
+
+#[test]
+fn a_zero_in_a_map_is_not_a_missing_key() {
+    let first_row = "module m
+table U { n: u64 }
+fn main() -> u64 uses { U } {
+    let mut m = Map<KEY, Key<U>>.new();
+    m.set(key(1), U.insert(4)); m.set(key(2), U.insert(5));
+    let found = match m.get_opt(key(1)) { Some(k) => U[k].n, None => 0 };
+    U[m.get(key(1))].n * 1000 + U[m[key(1)]].n * 100 + U[m.get(key(2))].n * 10 + found
+}";
+    for_each_key(first_row, |source| engines::runs(source, ALL, "4454"));
+
+    // A compiled program has no way to look into a `u64 | bool`.
+    let union = "module m
+fn word(n: u64) -> u64 | bool { if n < 9 { return n; } n == 10 }
+fn seen(x: u64 | bool) -> u64 { 14 }
+fn main() -> u64 {
+    let mut m = Map<KEY, u64 | bool>.new();
+    m.set(key(1), word(0)); m.set(key(2), word(9)); m.set(key(3), word(5));
+    seen(m.get(key(READ))) + seen(m[key(2)]) + seen(m.get(key(3)))
+}";
+    for_each_key(&union.replace("READ", "1"), |source| {
+        engines::runs(source, ALL, "42");
+    });
+    for_each_key(&union.replace("READ", "4"), faults_without_the_key);
+}
+
+#[test]
+fn a_map_with_bool_keys_holds_whole_structs() {
+    agree(
+        "module m
+struct P { a: u64, b: u64 }
+fn main() -> u64 {
+    let mut m = Map<bool, P>.new();
+    m.set(true, P { a: 1, b: 2 }); m.set(false, P { a: 3, b: 4 }); m.set(true, P { a: 5, b: 6 });
+    let t = m.get(true); let f = m.get(false);
+    (t.a * 1000 + t.b * 100 + f.a * 10 + f.b) * 10 + m.len()
+}",
+        56342,
+    );
+}
+
+#[test]
+fn a_map_of_an_enum_without_an_end_is_refused() {
+    let source = "module m
+enum L { N, C { t: L } }
+fn main() -> u64 {
+    let l = L.C { t: L.N };
+    let mut m = Map<u64, L>.new(); m.set(1, l);
+    match m.get(1) { L.N => 0, L.C(c) => 1 }
+}";
+    // A compiler that runs out of its stack would end this test program too.
+    let wasm: &[&str] = &["build", "--target", "wasm", "-o", "./m.wasm"];
+    for args in ALL[1..].iter().chain([&wasm]) {
+        let (_, err) = support::cli(source, args, 1);
+        assert!(
+            err.contains("recursive enum `L` has infinite size"),
+            "{args:?}: {err}"
+        );
+    }
+}
+
+/// The keys would leave more than 512 MB.
+#[test]
+fn a_map_of_structs_frees_the_key_that_a_buffer_made() {
+    let source = r#"module m
+struct P { a: u64, b: str }
+fn main() -> u64 {
+    let mut m = Map<str, P>.new();
+    let mut n = 0;
+    for i in 0..4000000 {
+        let mut b = StrBuf.new();
+        b.push_str("a key that is long enough to matter for the memory of this program, number ");
+        b.push_str("and that takes more than one hundred and twenty-eight bytes of the heap: ");
+        b.push_u64(i % 10);
+        m.set(b.as_str(), P { a: i, b: "x" });
+        n += m.len();
+    }
+    n
+}"#;
+    engines::runs(source, &ALL[1..], "39999955");
+    let peak = peak_of_children();
+    assert!(peak < 400_000_000, "{peak} bytes");
+}
+
+#[test]
+fn an_entry_keeps_the_memory_of_a_variable_that_ends() {
+    for (body, value) in [
+        (
+            "let mut m = Map<u64, Vec<u64>>.new();
+             if true { let mut i = Vec<u64>.new(); i.push(53); m.set(2, i); }
+             let none = junk(); m.get(2).get(0) * 10 + m.get(2).len() + none",
+            531,
+        ),
+        (
+            "let mut m = Map<u64, V>.new();
+             for i in 0..5 { let mut w = Vec<u64>.new(); w.push(i + 10); let s = V { n: i, v: w }; m.set(i, s); }
+             let mut n = junk(); for i in 0..5 { n = n * 100 + m.get(i).v.get(0); } n",
+            1011121314,
+        ),
+        (
+            "let mut m = Map<u64, (u64, Vec<u64>)>.new();
+             for i in 0..5 { let s = (i, [i + 10]); m.set(i, s); }
+             let mut n = junk(); for i in 0..5 { n = n * 100 + m.get(i).1.get(0); } n",
+            1011121314,
+        ),
+        (
+            "let mut m = Map<u64, Vec<u64>>.new(); let mut s = Map<u64, V>.new();
+             for i in 0..3 { fill(mut m, i + 10); fill_struct(mut s, i + 20); }
+             let mut n = junk();
+             for i in 0..3 { n = (n * 100 + m.get(i + 10).get(0)) * 100 + s.get(i + 20).v.get(0); } n",
+            102011211222,
+        ),
+        (
+            "let mut h = H { m: Map.new(), s: Map.new() };
+             for k in 0..3 {
+                 let mut i = Vec<u64>.new(); i.push(k + 50); h.m.set(k, i);
+                 let s = V { n: k, v: [k + 60] }; h.s.set(k, s);
+             }
+             let mut n = junk();
+             for k in 0..3 { n = (n * 100 + h.m.get(k).get(0)) * 100 + h.s.get(k).v.get(0); } n",
+            506051615262,
+        ),
+    ] {
+        let source = format!(
+            "module m
+struct V {{ n: u64, v: Vec<u64> }}
+struct H {{ m: Map<u64, Vec<u64>>, s: Map<u64, V> }}
+fn fill(mut m: Map<u64, Vec<u64>>, k: u64) {{ let mut i = Vec<u64>.new(); i.push(k); m.set(k, i); }}
+fn fill_struct(mut m: Map<u64, V>, k: u64) {{ let s = V {{ n: k, v: [k] }}; m.set(k, s); }}
+fn junk() -> u64 {{ let mut n = 0; for i in 0..50 {{ let z: Vec<u64> = [9, 9]; n += z.len(); }} n - 100 }}
+fn main() -> u64 {{ {body} }}"
+        );
+        agree(&source, value);
     }
 }
 

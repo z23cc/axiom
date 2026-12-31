@@ -408,6 +408,23 @@ fn main() -> u64 uses {{ T }} {{ add(); T[0].{get} }}"
     }
 }
 
+/// A compiled program has no way to look into a `u64 | bool`.
+#[test]
+fn a_table_column_can_be_a_union_of_words() {
+    let source = "module m
+table T { a: u64, x: u64 | bool, n: u64 }
+fn word(n: u64) -> u64 | bool { if n < 9 { return n; } n == 10 }
+fn seen(x: u64 | bool) -> u64 { 20 }
+fn main() -> u64 uses { T } {
+    T.insert(1, word(4), 2); T.insert(3, word(10), 4); T.insert(5, true, 6);
+    T[0].x = word(9);
+    let x = T[1].x;
+    let row = T[0].a * 100000 + T[0].n * 10000 + T[1].a * 1000 + T[1].n * 100;
+    row + seen(T[0].x) + seen(x) + T[2].a + T[2].n + T.len()
+}";
+    runs(source, ALL, "123454");
+}
+
 #[test]
 fn fast_rejects_gpu_table_operations() {
     let dir = TestDir::new("gpu");

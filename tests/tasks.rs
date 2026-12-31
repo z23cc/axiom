@@ -1117,6 +1117,45 @@ fn a_return_in_a_par_for_ends_the_turn() {
     }
 }
 
+#[test]
+fn a_return_without_a_value_in_a_par_for_ends_only_the_turn() {
+    for (body, printed) in [
+        (
+            "par_for i in 0..n reduce(+: t) { if i == 2 { return; } t += i; }
+             Console.print(t);",
+            "8",
+        ),
+        (
+            "par_for i in 0..100 reduce(+: t) {
+                 for j in 0..5 { if j == i % 7 { return; } t += 1; }
+                 arena { let v = [i, i]; if v[0] % 2 == 0 { return; } t += 10; }
+                 t += 100;
+             }
+             Console.print(t);",
+            "1821",
+        ),
+        (
+            "let mut k = 0;
+             while k < 3 { par_for i in 0..n reduce(+: t) { if i == 2 { return; } t += i; } k += 1; }
+             Console.print(t + 1000);",
+            "1024",
+        ),
+    ] {
+        let source = format!(
+            "module m
+             fn w(n: u64) uses {{ Task, Console }} {{ let mut t = 0; {body} }}
+             fn main() -> u64 uses {{ Task, Console }} {{ w(5); 42 }}"
+        );
+        for args in ALL {
+            let (out, _) = cli(&source, args, 0);
+            assert!(
+                out.lines().any(|line| line == printed) && out.trim_end().ends_with(" 42"),
+                "{args:?}: {source}\n{out}"
+            );
+        }
+    }
+}
+
 /// On Linux, a thread that waits for the tasks runs some of them itself.
 #[test]
 fn a_task_does_not_use_the_arena_of_the_thread_that_waits() {

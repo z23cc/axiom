@@ -1767,6 +1767,96 @@ fn main() -> u64 {{ let m = Mem.live_allocs(); let mut t = 0; for i in 0..6 {{ t
 }
 
 #[test]
+fn alternatives_of_a_pattern_bind_values_of_one_type() {
+    let message = "every alternative of a pattern with `|` has to bind the same names to values of the same type; write one arm for each";
+    let wasm: &[&str] = &["build", "--target", "wasm", "-o", "./m.wasm"];
+    let refused = |source: &str, value: &str, engines: &[&[&str]]| {
+        runs(source, &ALL[..1], value);
+        for args in engines.iter().chain([&wasm]) {
+            let (_, err) = support::cli(source, args, 1);
+            assert!(err.contains(message), "{args:?}: {source}\n{err}");
+        }
+    };
+    let program = |a: &str, b: &str, arm: &str, main: &str| {
+        [
+            ("e", "E.A(v) | E.B(v)"),
+            ("(e, n)", "(E.A(v), 1) | (E.B(v), _)"),
+        ]
+        .map(|(value, alternatives)| {
+            format!(
+                "module m
+enum E {{ A {{ {a} }}, B {{ {b} }}, C }}
+fn which(e: E) -> u64 {{ match e {{ E.A(a) => 1, E.B(b) => 2, E.C => 7 }} }}
+fn f(e: E, n: u64) -> u64 {{ match {value} {{ {alternatives} => {arm}, _ => 0 }} }}
+fn main() -> u64 {{ {main} }}"
+            )
+        })
+    };
+    for source in program(
+        "x: u64",
+        "x: f64",
+        "if v.x > 2 { 1 } else { 2 }",
+        "f(E.A { x: 1 }, 1) * 100 + f(E.B { x: 0.5 }, 2)",
+    ) {
+        refused(&source, "202", &ALL[1..]);
+    }
+    for source in program(
+        "n: u64",
+        "m: u64",
+        "which(v)",
+        "f(E.A { n: 4 }, 1) * 100 + f(E.B { m: 5 }, 2)",
+    ) {
+        refused(&source, "102", &ALL[1..]);
+    }
+    // The direct engines refuse a variant with two fields before they look at the pattern.
+    for source in program(
+        "x: u64, y: u64",
+        "y: u64, x: u64",
+        "v.x",
+        "f(E.A { x: 1, y: 2 }, 1) * 100 + f(E.B { x: 3, y: 4 }, 2)",
+    ) {
+        refused(&source, "103", &ALL[ALL.len() - 1..]);
+    }
+    for (ty, tuple) in [("i64, f64", "5, 2.5"), ("str, u64", "\"abc\", 7")] {
+        let source = format!(
+            "module m
+fn f(t: (u64, {ty})) -> bool {{ match t {{ (1, x, _) | (_, _, x) => x == x }} }}
+fn main() -> u64 {{ if f((2, {tuple})) {{ 42 }} else {{ 1 }} }}"
+        );
+        refused(&source, "42", &ALL[1..]);
+    }
+
+    for source in program(
+        "x: u64",
+        "x: u64",
+        "which(v) + v.x * 10",
+        "f(E.A { x: 1 }, 1) * 100 + f(E.B { x: 3 }, 2)",
+    ) {
+        agree(&source, 1132);
+    }
+}
+
+#[test]
+fn a_number_in_a_pattern_can_be_outside_of_the_type() {
+    agree(
+        "module m
+fn low(x: u64) -> u64 { match x { -1 => 1, -3..5 => 2, _ => 3 } }
+fn both(x: u64) -> u64 { match x { -3..=4 => 2, 7..18446744073709551615 => 4, _ => 3 } }
+fn high(x: i64) -> u64 { match x { 18446744073709551615 => 1, 0..18446744073709551615 => 3, _ => 2 } }
+fn signed(x: i64) -> u64 { match x { -5..-2 => 1, -2..=3 => 2, 18446744073709551615 => 4, _ => 3 } }
+fn main() -> u64 {
+    let most = 18446744073709551615;
+    if low(most) * 1000 + low(0) * 100 + low(4) * 10 + low(5) != 3223 { return 1; }
+    if both(most) * 1000 + both(0) * 100 + both(9) * 10 + both(5) != 3243 { return 2; }
+    if high(-1) * 100 + high(5) * 10 + high(0) != 233 { return 3; }
+    if signed(-5) * 10000 + signed(-2) * 1000 + signed(3) * 100 + signed(-1) * 10 + signed(-6) != 12223 { return 4; }
+    42
+}",
+        42,
+    );
+}
+
+#[test]
 fn par_for_and_parallel_work_in_methods() {
     agree(
         r#"module m
