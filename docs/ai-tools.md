@@ -334,9 +334,19 @@ use `flush` for a disk workspace.
 
 ## Semantic sessions over MCP
 
-Keep one `axiom mcp` process open. Each [session operation](semantic-sessions.md#requests)
-has an `axiom_session_<op>` tool. Use the same request fields in `arguments`,
-omitting `op`. For example, send these JSON-RPC lines in order.
+Keep one `axiom mcp` process open. In the default profile, call
+`axiom_session` with the [session request](semantic-sessions.md#requests)
+in `arguments`. For example, send these JSON-RPC lines in order.
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"axiom_session","arguments":{"op":"open_workspace","root":"/work/shop"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"axiom_session","arguments":{"op":"begin","session":"pricing"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"axiom_check","arguments":{"session":"pricing","compact":true}}}
+```
+
+Use `axiom mcp --profile full` for specialized tools and the individual
+`axiom_session_<op>` tools. Omit `op` when calling an individual tool.
+The following example uses a fresh process with that profile.
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"axiom_session_open","arguments":{"source":"module demo\nfn f() -> u64 { 1 }"}}}
@@ -355,7 +365,7 @@ Stopping or losing the worker loses its drafts and head. Save committed
 work with `axiom_session_checkpoint` and use `axiom_session_restore` on a
 fresh worker. Commits do not write source files.
 
-Only `axiom mcp --allow-tests` on Unix exposes `axiom_session_test`.
+Use `axiom mcp --profile full --allow-tests` on Unix for `axiom_session_test`.
 Enable it only for trusted clients and code. Tests run in a fresh worker
 with access to host resources. A completed but unsuccessful test run sets
 `isError` and returns `ok: true` with `success: false`. See

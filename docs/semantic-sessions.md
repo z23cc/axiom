@@ -3,8 +3,11 @@
 Run `axiom sessions` and keep the process open. Send one JSON object per line
 on stdin and read one reply per line from stdout, in order. Escape newlines
 inside strings as `\n`. The process holds one workspace in memory. It accepts
-a single inline module or a fixed collection of source files. It does not
-write source files. By default it forgets all state on exit. Use `checkpoint` to keep the committed
+a single inline module, a fixed collection of source files or a disk workspace.
+For a [disk workspace](infra-disk.md), use `open_workspace` with `root`.
+Edits stay private until `commit`. Only an explicit `flush` writes the
+published revision to the working tree. By default the server forgets all
+state on exit. Use `checkpoint` to keep the committed
 text together with its revision and function versions.
 
 ## Keep committed work across restarts
@@ -327,11 +330,11 @@ in the **current draft**. Import aliases resolve to declared module names.
 The returned list describes this observation. Earlier observations remain
 active. Repeat after edits that introduce new dependencies.
 
-The traversal is conservative. A matching name in a string, contract or
-module name can add an observation and cause an extra conflict. For
-example, a module named `main` can cause `main()` and its helpers to be
-observed even from an unrelated function. It cannot infer
-assumptions outside the program or track external data.
+The [dependency graph](infra-reads.md) resolves references in the declaring
+module. A string literal containing `main` or a module called `main` does
+not by itself observe `main()`. Method dispatch can still include several
+possible implementations. Use explicit observations for assumptions the
+compiler cannot infer.
 
 ## Find callers before changing an interface
 
@@ -343,7 +346,7 @@ and identity. `direct_callers` lists immediate references and
 lists exclude the requested function and contain editable functions only.
 
 This conservative query follows compiler references through intermediate
-items. A matching string or contract can add a caller. It covers the current
+items. Calls in contracts count as references. It covers the current
 entry and its reachable modules. Consumers in other workspaces are outside
 that graph. Query again after editing. The query does not pin reads, change
 the draft or require a pending edit.
@@ -485,7 +488,7 @@ functions reached by following references backwards through the draft.
 
 `conservative` is always true. This uses the same compiler item references
 as `observe_transitive`, including references through non-function items.
-Names in contracts, types or strings can introduce extra edges. The lists
+References in contracts and types can introduce edges. The lists
 describe possible dependencies within the linked workspace. They cannot
 predict runtime calls, external consumers, test coverage or cache misses.
 
