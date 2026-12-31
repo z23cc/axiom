@@ -276,6 +276,14 @@ impl Checker<'_> {
                     }
                 };
                 let vty = self.check_expr(value, f, active_tier, env, Some(&target_ty), false);
+                // This drops the old value, but not that of an element of a vector.
+                let is_element = |base: &str| {
+                    let ty = env.get(base).map(|info| &info.ty);
+                    matches!(ty, Some(TypeExpr::Named(n)) if vec_elem_ty(n).is_some())
+                };
+                if !matches!(target, LValue::Index { base, .. } if is_element(base)) {
+                    self.require_drop_effects(&target_ty, f, *span);
+                }
                 if matches!(target, LValue::Index { .. } | LValue::TableField { .. }) {
                     self.keep_value(value, &target_ty, f, env, false);
                 }

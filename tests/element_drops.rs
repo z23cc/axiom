@@ -2,7 +2,8 @@
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
-use engines::{runs, wasm_gives, ALL};
+use engines::{refused, runs, wasm_gives, ALL};
+use support::cli;
 
 /// Values of many types that need a drop, and what is in them.
 const ITEMS: &str = "module m
@@ -95,6 +96,10 @@ fn a_map_and_a_channel_give_back_the_memory_of_their_values() {
         "let mut m = Map<u64, T>.new(); while m.len() < 4 { m.set(m.len(), new(4)); } m.len()",
         "let mut m = Map<u64, T>.new(); for i in 0..4 { m.set(i, new(3)); }
          let mut k = 0; while m.has(k) { m.remove(k); k += 1; } k + m.len()",
+        // Each turn sees what the last one has changed.
+        "let mut m = Map<u64, T>.new(); while m.len() < 4 { m.set(m.len(), new(4)); } m.len()",
+        "let mut m = Map<u64, T>.new(); for i in 0..4 { m.set(i, new(3)); }
+         let mut k = 0; while m.has(k) { m.remove(k); k += 1; } k + m.len()",
     ];
     let channels = [
         "let c = Channel<T>.new(); let x = new(4); c.send(take x); c.send(new(3));
@@ -180,5 +185,36 @@ fn a_drop_of_the_program_runs_once_for_each_value() {
         (format!("{channel} spawn {{ c.send(res(1)); }} Task.join_all(); Log.insert(9);"), 91),
     ] {
         drops(&body, order);
+    }
+}
+
+#[test]
+fn a_function_declares_the_effects_of_the_drops_in_a_container() {
+    for (param, body) in [
+        ("", "let m = Map<u64, Res>.new();"),
+        ("", "let c = Channel<Res>.new();"),
+        ("take m: Map<u64, Res>", ""),
+        ("take m: Map<u64, Slot>", ""),
+        ("take m: Map<u64, Map<u64, Res>>", ""),
+        ("take s: Shelf", ""),
+        ("mut m: Map<u64, Res>", "m.remove(1);"),
+        ("mut m: Map<u64, Res>", "m.clear();"),
+        ("mut m: Map<u64, Res>, take r: Res", "m.set(1, r);"),
+        ("mut s: Shelf", "s.m.clear();"),
+    ] {
+        let source = |uses: &str| {
+            format!(
+                "module m
+table Log {{ n: u64 }}
+struct Res {{ id: u64 }}
+impl Drop for Res {{ fn drop(self) uses {{ Log }} {{ Log.insert(self.id); }} }}
+enum Slot {{ Free, Full {{ r: Res }} }}
+struct Shelf {{ m: Map<u64, Res>, k: u64 }}
+fn f({param}) {uses} {{ {body} }}
+fn main() -> u64 {{ 1 }}"
+            )
+        };
+        refused(&source(""), "UNDECLARED_EFFECT");
+        cli(&source("uses { Log, Task }"), &["check"], 0);
     }
 }

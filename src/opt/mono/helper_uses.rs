@@ -103,6 +103,10 @@ impl Scan<'_> {
     fn instance(&mut self, ty: &TypeExpr, method: &str) {
         if let TypeExpr::Named(owner) = self.types.resolve(ty) {
             self.method(owner, method, false);
+            // `set`, `remove` and `clear` drop values of the map.
+            if builtins::lookup(owner, method, false).is_some_and(|op| op.mutates) {
+                self.drops(Some(ty));
+            }
         }
     }
 }

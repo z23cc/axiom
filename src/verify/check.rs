@@ -1963,6 +1963,15 @@ pub(crate) fn parse_map_kv_tys(name: &str) -> Option<(TypeExpr, TypeExpr)> {
     }
 }
 
+/// The type of the values that a container of type `name` drops when it ends. A vector only frees
+/// its memory.
+pub(crate) fn parse_dropped_elem_ty(name: &str) -> Option<TypeExpr> {
+    match parse_map_kv_tys(name) {
+        Some((_, value)) => Some(value),
+        None => parse_channel_elem_ty(name),
+    }
+}
+
 impl Checker<'_> {
     pub(super) fn check_http_handler_arg(
         &mut self,
@@ -2180,6 +2189,9 @@ impl Checker<'_> {
                     for effect in &drop.uses {
                         out.insert(effect.clone());
                     }
+                }
+                if let Some(elem) = parse_dropped_elem_ty(name) {
+                    self.collect_drop_effects(&elem, out, visiting);
                 }
                 if let Some(st) = self.structs.get(name) {
                     for field in &st.fields {

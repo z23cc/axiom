@@ -4,11 +4,12 @@
 //! known. A pass must not read that as `u64`: an `i64` typed as `u64` still compiles, and then
 //! divides, compares and shifts as unsigned.
 
-use super::check::parse_map_kv_tys;
+use super::check::{parse_dropped_elem_ty, parse_map_kv_tys};
 use crate::ast::*;
 use crate::opt::generic_types::{
     generic_instance, parse_generic_inst_str, subst_type_expr, unify_type_params, Aliases,
 };
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What the code around an expression says about a name: `None` if it is not a variable, and
@@ -384,10 +385,22 @@ impl DeclaredTypes {
     /// What drops of values of type `ty` do.
     pub(crate) fn drop_effects(&self, ty: &TypeExpr) -> BTreeSet<String> {
         let mut effects = BTreeSet::new();
-        for (name, uses) in &self.drops {
-            let is = |part: &TypeExpr| matches!(part, TypeExpr::Named(n) | TypeExpr::Typestate(n, _) if base_name(n) == name);
-            if !uses.is_empty() && self.has_part(ty, &is) {
-                effects.extend(uses.iter().cloned());
+        let (mut types, mut seen) = (vec![ty.clone()], BTreeSet::new());
+        while let Some(ty) = types.pop() {
+            if !seen.insert(ty.display()) {
+                continue;
+            }
+            let parts = RefCell::new(Vec::new());
+            self.has_part(&ty, &|part| {
+                if let TypeExpr::Named(name) | TypeExpr::Typestate(name, _) = part {
+                    parts.borrow_mut().push(name.clone());
+                }
+                false
+            });
+            for name in parts.into_inner() {
+                let uses = self.drops.get(base_name(&name));
+                effects.extend(uses.into_iter().flatten().cloned());
+                types.extend(parse_dropped_elem_ty(&name));
             }
         }
         effects

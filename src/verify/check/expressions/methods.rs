@@ -208,6 +208,12 @@ impl Checker<'_> {
     ) -> bool {
         if let Some(op) = builtins::lookup(owner, method, false) {
             self.check_op(op, count, 0, f, span);
+            // `set`, `remove` and `clear` drop values of a map.
+            if op.mutates && op.name != "reserve" {
+                if let Some((_, value)) = parse_map_kv_tys(owner) {
+                    self.require_drop_effects(&value, f, span);
+                }
+            }
             op.mutates
         } else {
             false
