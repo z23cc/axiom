@@ -19,7 +19,9 @@ A condition in a `type` holds for every value of that type at every moment. Each
 
 Every engine also checks the condition while the program runs, right where the value gets into the place, in a test and in a proven function too. A wrong value is a [runtime fault](#runtime-faults) before anything can read it. A variable without a type, as in `let x = p.a`, has no condition. An operation that writes a whole column, such as `T.fill_seq(..)` or `T.map_gpu(..)`, has no such check, so the compiler refuses it for a column whose type has a condition. The elements of a container of `u8`, `u16`, `u32`, `i32` or `f32` have no check. A `Vec<u8>` keeps the low 8 bits of a number.
 
-Three things have neither a check nor an obligation yet, so do not count on the condition there: the elements of a whole container that changes its element type, as when a `Vec<u64>` gets into a place for a `Vec<Positive>`; the parts of a type that contains itself, such as `struct Node<T> { v: T, next: Option<Node<T>> }`, when a `Node<u64>` becomes a `Node<Positive>`; and a value that a generic function computes and returns inside of another type, such as an `Option<T>` with `x + x`.
+A container keeps the condition of its elements, so a `Vec<u64>` is not a `Vec<Positive>`, and a `Vec<Positive>` is not a `Vec<u64>`. The same holds for a map, a channel, and a type that contains itself, such as `struct Node<T> { v: T, next: Option<Node<T>> }`. The compiler refuses the conversion (`ELEMENT_CONDITION_MISMATCH`): make a new container, and put each element into it in a loop.
+
+One thing has neither a check nor an obligation yet, so do not count on the condition there: a value that a generic function computes and returns inside of another type, such as an `Option<T>` with `x + x`.
 
 A proof assumes the condition on the type of a parameter, but not one on the type of its fields. A function that needs one of those must say so in a `requires`.
 

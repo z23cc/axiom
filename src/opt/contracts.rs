@@ -9,6 +9,7 @@ use crate::ast::*;
 use crate::opt::drop_pass::rename_free;
 use crate::opt::generic_types::unlabelled;
 use crate::opt::shorthand::check_places;
+use crate::verify::check::Diagnostic;
 use std::collections::BTreeMap;
 
 /// Turns the preconditions of each function into assertions at the start of its body.
@@ -125,13 +126,22 @@ pub(crate) fn require_refinements(m: &mut Module) {
 /// `m` with a variable of the refined type at each place that `require_refinements` checks and that
 /// a proof has no obligation for: an element of a `Vec<Pct>` or the value in an `Option<Pct>`.
 pub(crate) fn with_places_for_proof(m: &Module) -> Option<Module> {
+    Some(places_for_proof(m)?.0)
+}
+
+/// The places of `m` where a container gets elements with other conditions.
+pub(crate) fn changed_elements(m: &Module) -> Vec<Diagnostic> {
+    places_for_proof(m).map_or(Vec::new(), |(_, diagnostics)| diagnostics)
+}
+
+fn places_for_proof(m: &Module) -> Option<(Module, Vec<Diagnostic>)> {
     let refinements = Refinements {
         in_proof: true,
         ..Refinements::of(m)?
     };
     let mut m = m.clone();
-    check_places(&mut m, &refinements);
-    Some(m)
+    let diagnostics = check_places(&mut m, &refinements);
+    Some((m, diagnostics))
 }
 
 /// Visits functions and methods, with the type parameters of the `impl` around a method.

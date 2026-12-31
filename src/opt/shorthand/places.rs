@@ -9,7 +9,7 @@ use crate::frontend::fmt::format_expr;
 use crate::opt::contracts::{assert_parts, Refinements};
 
 /// The name of the value in a condition.
-const VALUE: &str = "self";
+pub(super) const VALUE: &str = "self";
 /// The result of a call that also wrote to a place. A program cannot write this name.
 const RESULT: &str = "$result";
 /// The key and the value of an assignment like `T[key].c += value`.
@@ -27,8 +27,9 @@ pub(super) enum Known {
 }
 
 /// Adds the checks to every function, method and test of `m`. For a proof, a check is a variable
-/// of the type, and only the places that are `ToRunOnly` get one.
-pub(crate) fn check_places(m: &mut Module, refinements: &Refinements) {
+/// of the type, and only the places that are `ToRunOnly` get one. The result is what no check at
+/// run time can make right.
+pub(crate) fn check_places(m: &mut Module, refinements: &Refinements) -> Vec<Diagnostic> {
     let decls = Decls::of(m);
     let pass = |symbol: &str, ret| {
         let mut pass = Desugar::new(&decls, symbol.into(), ret);
@@ -49,25 +50,30 @@ pub(crate) fn check_places(m: &mut Module, refinements: &Refinements) {
             pass.declare(&p.name, Some(subst_type_expr(&p.ty, &subst)));
         }
         pass.body(&mut f.body, &ret);
+        pass.diagnostics
     };
+    let mut diagnostics = Vec::new();
     for item in &mut m.items {
         match item {
-            Item::Fn(f) => check_fn(f, None),
+            Item::Fn(f) => diagnostics.extend(check_fn(f, None)),
             Item::Impl(im) => {
                 let this = ImplTarget {
                     ty: im.target_ty.clone(),
                     type_params: im.type_params.clone(),
                 };
                 for f in &mut im.methods {
-                    check_fn(f, Some(&this));
+                    diagnostics.extend(check_fn(f, Some(&this)));
                 }
             }
             Item::Test(t) => {
-                pass(&t.name, None).block(&mut t.body, None);
+                let mut pass = pass(&t.name, None);
+                pass.block(&mut t.body, None);
+                diagnostics.extend(pass.diagnostics);
             }
             _ => {}
         }
     }
+    diagnostics
 }
 
 struct ImplTarget {
@@ -206,7 +212,7 @@ impl Desugar<'_> {
         }
     }
 
-    fn conditions(&self, ty: &TypeExpr, name: &str) -> Vec<Expr> {
+    pub(super) fn conditions(&self, ty: &TypeExpr, name: &str) -> Vec<Expr> {
         self.refinements.map_or(Vec::new(), |refinements| {
             refinements.conditions(ty, name, |n| self.type_params.contains(n))
         })
@@ -220,6 +226,7 @@ impl Desugar<'_> {
         found: Option<&TypeExpr>,
         known: Known,
     ) {
+        self.check_elements(ty, found, e.span());
         let name = self.value_name(e);
         let checks = self.checks(e, ty, found, &name, known);
         self.with_checks(e, self.checked_ty(ty, found), name, checks);
@@ -246,6 +253,7 @@ impl Desugar<'_> {
         if self.is_union(ty) {
             self.check_value(value, ty, found, Known::ToProof);
         } else {
+            self.check_elements(ty, found, value.span());
             let mut checks = self.checks(value, ty, found, name, Known::ToProof);
             self.after.append(&mut checks);
         }
@@ -440,6 +448,22 @@ impl Desugar<'_> {
         self.assert_type_args(&whole_ty, name, span, checks);
     }
 
+    /// Whether the type `base` with these fields contains itself, like a list. Then it has no fixed
+    /// depth, and `check_elements` refuses to convert it.
+    pub(super) fn holds_itself(
+        &self,
+        base: &str,
+        type_params: &[String],
+        fields: &[FieldDef],
+    ) -> bool {
+        let is_same = |ty: &TypeExpr| base_name(&ty.display()) == base;
+        // A type parameter is not the type with its name.
+        let open = type_params.iter().map(|p| (p.clone(), TypeExpr::Unit));
+        let open = open.collect();
+        let mut types = fields.iter().map(|f| subst_type_expr(&f.ty, &open));
+        types.any(|ty| self.decls.types.has_part(&ty, &is_same))
+    }
+
     fn assert_type_args(&self, ty: &TypeExpr, name: &str, span: Span, checks: &mut Vec<Stmt>) {
         let ty = unlabelled(self.decls.types.resolve(ty));
         let Some((base, args)) = parse_generic_inst_str(&ty.display()) else {
@@ -448,22 +472,13 @@ impl Desugar<'_> {
         let subst = |type_params: &[String]| -> Subst {
             type_params.iter().cloned().zip(args.clone()).collect()
         };
-        // A list that ends in itself has no fixed depth. A type parameter is not the type with its
-        // name.
-        let holds_itself = |type_params: &[String], fields: &[FieldDef]| {
-            let is_same = |ty: &TypeExpr| base_name(&ty.display()) == base;
-            let open = type_params.iter().map(|p| (p.clone(), TypeExpr::Unit));
-            let open = open.collect();
-            let mut types = fields.iter().map(|f| subst_type_expr(&f.ty, &open));
-            types.any(|ty| self.decls.types.has_part(&ty, &is_same))
-        };
         if let Some((type_params, fields)) = self.decls.structs.get(&base) {
-            if !holds_itself(type_params, fields) {
+            if !self.holds_itself(&base, type_params, fields) {
                 self.assert_fields(fields, &subst(type_params), name, span, checks);
             }
         } else if let Some(def) = self.decls.enums.get(&base) {
             let mut variants = def.variants.iter();
-            if variants.any(|v| holds_itself(&def.type_params, &v.fields)) {
+            if variants.any(|v| self.holds_itself(&base, &def.type_params, &v.fields)) {
                 return;
             }
             let subst = subst(&def.type_params);
@@ -563,6 +578,7 @@ impl Desugar<'_> {
                 }
                 Callee::Function(_) | Callee::GetOr => {
                     let param = &self.known(param);
+                    self.check_elements(param, found, arg.expr.span());
                     let name = self.value_name(&arg.expr);
                     let mut checks = Vec::new();
                     self.assert_parts_of(param, found, &name, arg.expr.span(), &mut checks);
@@ -588,6 +604,7 @@ impl Desugar<'_> {
         let written = self.known(written);
         let ty = self.type_of(e, &[]);
         if let Some(ty) = ty.filter(|ty| *ty != written) {
+            self.check_elements(&ty, Some(&written), e.span());
             let known = self.known_place(e, &ty);
             self.check_path(e, |pass, name, checks| {
                 pass.assert_conditions(&ty, name, known, checks);
@@ -786,19 +803,18 @@ impl Desugar<'_> {
         let Some(columns) = self.decls.tables.get(table) else {
             return;
         };
-        let given = |column: &FieldDef| {
+        let given = columns.iter().map(|column| {
             let field = Expr::FieldAccess {
                 expr: Box::new(operand(0)),
                 field: column.name.clone(),
                 span: Span::default(),
             };
             self.type_of(&field, types.get(..1)?)
-        };
-        let (Some(Some(row_ty)), [row], true) = (
-            types.first(),
-            &mut *args,
-            columns.iter().any(|c| given(c).is_some()),
-        ) else {
+        });
+        let given: Vec<_> = given.collect();
+        let (Some(Some(row_ty)), [row], true) =
+            (types.first(), &mut *args, given.iter().any(Option::is_some))
+        else {
             for ((arg, column), found) in args.iter_mut().zip(columns).zip(types) {
                 self.check_value(&mut arg.expr, &column.ty, found.as_ref(), Known::ToProof);
             }
@@ -806,11 +822,12 @@ impl Desugar<'_> {
         };
         let span = row.expr.span();
         let mut checks = Vec::new();
-        for column in columns {
-            let Some(found) = given(column) else { continue };
+        for (column, found) in columns.iter().zip(given) {
+            let Some(found) = found else { continue };
             let part = self.part_name(VALUE, &column.name);
             let mut of_part = Vec::new();
             self.assert_conditions(&column.ty, &part, Known::ToProof, &mut of_part);
+            self.check_elements(&column.ty, Some(&found), span);
             self.assert_parts_of(&column.ty, Some(&found), &part, span, &mut of_part);
             if !of_part.is_empty() {
                 let value = read_field(VALUE, &column.name, span);

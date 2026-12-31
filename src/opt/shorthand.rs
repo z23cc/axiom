@@ -9,6 +9,7 @@
 //! of a value, the value in it and the other branches of an `if` or `match` all decide it. What a
 //! statement leaves open is an error: a later use of a variable never decides its type.
 
+mod elements;
 mod places;
 
 use crate::ast::*;
@@ -983,9 +984,9 @@ impl<'a> Desugar<'a> {
             }
             Expr::VecLit { elems, .. } => {
                 let place = expected.map(|ty| self.known(ty));
-                let place = place.and_then(|ty| self.elem_ty(&ty));
-                let is_declared = place.is_some();
-                let mut elem = place.unwrap_or_else(|| self.fresh());
+                let declared = place.as_ref().and_then(|ty| self.elem_ty(ty));
+                let is_declared = declared.is_some();
+                let mut elem = declared.unwrap_or_else(|| self.fresh());
                 let of: Vec<_> = (elems.iter_mut())
                     .map(|e| {
                         if is_declared {
@@ -999,6 +1000,9 @@ impl<'a> Desugar<'a> {
                     .collect();
                 if !is_declared {
                     elem = self.bare(elem);
+                } else if self.refinements.is_some() {
+                    // The elements of a `Vec<u8>` are read as `u64`, but it is not a `Vec<u64>`.
+                    return place.map(|ty| self.follow(&ty).0);
                 }
                 let (elem, _) = self.follow(&elem);
                 if self.holds_enum(&elem) {
@@ -1036,7 +1040,10 @@ impl<'a> Desugar<'a> {
                     self.check_receiver(&Expr::Var(receiver.clone(), span), method);
                     ty
                 }
-                None => self.static_call(receiver, method, args, span),
+                None => {
+                    let ty = self.static_call(receiver, method, args, span);
+                    self.empty_container(receiver, method, expected).or(ty)
+                }
             },
             Expr::MethodCallExpr {
                 receiver,
@@ -1538,8 +1545,9 @@ impl<'a> Desugar<'a> {
             args: operand_args(0, of.len()),
             span,
         };
+        let taken = (owner.as_ref()).and_then(|owner| self.taken_elements(owner, method));
         of.push(owner);
-        self.type_of(&shape, &of)
+        taken.or_else(|| self.type_of(&shape, &of))
     }
 
     /// The parameters of a method that the language gives to a value of type `owner`, as far as

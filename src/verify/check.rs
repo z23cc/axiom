@@ -133,6 +133,8 @@ pub fn check_module(m: &Module) -> CheckResult {
     if !m.pure_modules.is_empty() {
         purity::check_declarations(m, &mut res.diagnostics);
     }
+    res.diagnostics
+        .extend(crate::opt::contracts::changed_elements(&linked));
     res.diagnostics.extend(impls::duplicate_impls(&linked));
     res.diagnostics.extend(conditions::circular_conditions(m));
     res
