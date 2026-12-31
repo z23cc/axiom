@@ -841,3 +841,152 @@ fn main() -> u64 {
     assert!(hints.contains("Pre-allocate `c`"), "{hints}");
     assert!(!hints.contains("Pre-allocate `a`") && !hints.contains("Pre-allocate `b`"));
 }
+
+#[test]
+fn a_program_cannot_call_a_method_of_the_compiler() {
+    // A type, a value of it, one of its elements, and its methods that check.
+    let types = [
+        ("Vec<u64>", "[1]", "1", "get set push"),
+        ("Vec<i64>", "[-1]", "-1", "get set push"),
+        ("Vec<f64>", "[1.5]", "1.5", "get set push"),
+        ("Vec<f32>", "[1.5]", "1.5", "get set push"),
+        ("Vec<u8>", "[1]", "1", "get set push"),
+        ("Vec<bool>", "[true]", "true", "get set push"),
+        ("Vec<str>", "[\"a\"]", "\"a\"", "get set push"),
+        ("Vec<S>", "[S { n: 1 }]", "S { n: 1 }", "get set push"),
+        ("Vec<E>", "[E.A]", "E.A", "get set push"),
+        ("Map<u64, u64>", "Map.new()", "1", "get set"),
+        ("Channel<u64>", "Channel.new()", "1", ""),
+        ("StrBuf", "StrBuf.new()", "1", ""),
+        ("Tensor", "Tensor.fill(1, 1, 1.0)", "1.0", "get set"),
+        ("str", "\"a\"", "1", ""),
+        ("S", "S { n: 1 }", "1", ""),
+        ("E", "E.A", "1", ""),
+        ("Option<u64>", "Some(1)", "1", ""),
+        ("Key<T>", "T.insert(1, \"a\")", "1", ""),
+    ];
+    let table = "fn f() -> u64 uses { T } { @ 1 }".to_string();
+    let generic = "fn f<G>(mut x: Vec<G>, e: G) -> u64 { @ 1 }".to_string();
+    let mut receivers = vec![
+        ("T", table.clone(), "1", ""),
+        ("T[0].s", table, "1", ""),
+        ("x", generic, "e", "get set push"),
+    ];
+    for (ty, value, element, checked) in types {
+        for (receiver, items) in [
+            (
+                "x",
+                format!("fn f() -> u64 uses {{ T }} {{ let mut x: {ty} = {value}; @ 1 }}"),
+            ),
+            ("x", format!("fn f(mut x: {ty}) -> u64 {{ @ 1 }}")),
+            (
+                "h.x",
+                format!("struct H {{ x: {ty} }} fn f(mut h: H) -> u64 {{ @ 1 }}"),
+            ),
+        ] {
+            receivers.push((receiver, items, element, checked));
+        }
+    }
+
+    let errors = |items: &str| {
+        let source = format!(
+            "module m\nstruct S {{ n: u64 }} enum E {{ A, B }} table T {{ n: u64, s: str }}\n{items}"
+        );
+        let mut found = axiom::check::check_module(&axiom::parser::parse_module(&source).unwrap());
+        found.diagnostics.retain(|d| d.severity == "ERROR");
+        found.diagnostics
+    };
+    let mut wrong = Vec::new();
+    for (receiver, items, element, checked) in receivers {
+        let good = errors(&items.replace('@', ""));
+        assert!(good.is_empty(), "{items}\n{good:?}");
+        for (method, args) in [
+            ("get_unchecked", "0".to_string()),
+            ("set_unchecked", format!("0, {element}")),
+            ("push_unchecked", element.to_string()),
+            ("__set_len", "0".to_string()),
+            ("__drop", String::new()),
+            ("__retain", String::new()),
+        ] {
+            let call = items.replace('@', &format!("{receiver}.{method}({args});"));
+            let found = errors(&call);
+            let advice = method
+                .strip_suffix("_unchecked")
+                .filter(|name| checked.split(' ').any(|c| c == *name))
+                .map(|name| format!("use `{name}`; "));
+            match &found[..] {
+                [] => wrong.push(format!("ACCEPTED: {call}")),
+                [d] if ["UNKNOWN_METHOD", "UNKNOWN_RECEIVER"].contains(&d.code.as_str())
+                    && d.message.contains(&format!("{method}'"))
+                    && d.suggestions.len() == usize::from(advice.is_some())
+                    && d.suggestions
+                        .iter()
+                        .zip(&advice)
+                        .all(|(s, a)| s.starts_with(a)) => {}
+                _ => wrong.push(format!("OTHER ERROR: {call} {found:?}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[test]
+fn a_read_of_an_empty_vector_is_refused_or_stops_on_every_engine() {
+    let read = |method: &str| {
+        format!("module m\nfn main() -> u64 {{ let v: Vec<u64> = Vec.new(); v.{method}(0) }}")
+    };
+    let source = read("get_unchecked");
+    engines::refused(&source, "UNKNOWN_METHOD");
+    let wasm: &[&str] = &["build", "--target", "wasm", "-o", "./prog.wasm"];
+    for args in engines::ALL.iter().chain([&wasm]) {
+        let (out, err) = support::cli(&source, args, 2);
+        let text = "[UNKNOWN_METHOD] 2:49: main — Vec has no method 'get_unchecked'";
+        assert!(out.contains(text), "{args:?}\n{out}{err}");
+    }
+
+    let source = read("get");
+    engines::traps(&source);
+    for args in engines::ALL {
+        let exit = if args[0] == "run" { 1 } else { 102 };
+        let (out, err) = support::cli(&source, args, exit);
+        assert!(err.contains("out of bounds"), "{args:?}\n{out}{err}");
+    }
+}
+
+#[test]
+fn the_compiler_still_calls_its_own_methods() {
+    let sum = "module m
+         fn sum(n: u64) -> u64 {
+             let mut v: Vec<u64> = Vec.new(); let mut s = 0;
+             for i in 0..n { v.push(i * 2); }
+             for i in 0..v.len() { s = s +% v.get(i); }
+             s
+         }";
+    engines::agree(
+        &format!("{sum} fn main() -> u64 {{ sum(10) + sum(100) }}"),
+        9990,
+    );
+    // Wasm has no `Mem`.
+    let live = "fn main() -> u64 { let n = Mem.live_allocs(); sum(10); Mem.live_allocs() - n }";
+    engines::runs(&format!("{sum} {live}"), engines::ALL, "0");
+}
+
+#[test]
+fn a_struct_can_have_a_method_with_the_name_of_an_internal_one() {
+    engines::agree(
+        "module m
+         struct S { n: u64 }
+         impl S {
+             fn get_unchecked(self, i: u64) -> u64 { self.n + i }
+             fn set_unchecked(mut self, n: u64) { self.n = n; }
+             fn __drop(self) -> u64 { 5 }
+             fn __retain(self) -> u64 { 6 }
+         }
+         fn push_unchecked(n: u64) -> u64 { n * 2 }
+         fn main() -> u64 {
+             let mut s = S { n: 1 }; s.set_unchecked(40);
+             s.get_unchecked(3) + s.__drop() * 100 + s.__retain() * 1000 + push_unchecked(5) * 10000
+         }",
+        106543,
+    );
+}
