@@ -16,6 +16,7 @@ use crate::opt::ssa::{
 };
 use std::collections::BTreeSet;
 
+mod data;
 mod inst;
 mod layout;
 mod simd;
@@ -41,7 +42,7 @@ impl Arm64Emitter {
         simd_loops: &BTreeMap<BlockId, SsaSimdLoop>,
     ) -> Result<(), String> {
         let skip_blocks: BTreeSet<BlockId> = simd_loops.values().map(|s| s.body_bb).collect();
-        let layout = self.build_full_ssa_layout(ssa, memo_idx.is_some());
+        let mut layout = self.build_full_ssa_layout(ssa, memo_idx.is_some());
 
         // Prologue: STP X29, X30, [SP, #-16]!; MOV X29, SP; SUB SP, SP, #frame_bytes; save X19..X28
         self.emit(0xa9bf_7bfd);
@@ -53,9 +54,12 @@ impl Arm64Emitter {
         self.emit(enc_stp_fp_neg(25, 26, 64));
         self.emit(enc_stp_fp_neg(27, 28, 80));
         // SIMD emitters only use caller-saved scratch registers (X0..X16, V0..V5), so callee-saved
-        // global interference-graph pinning (X19..X26) stays active across the entire function!
+        // global interference-graph pinning (X21..X28) stays active across the entire function!
         self.reg_cache
             .configure_function_pins(ssa, &layout.val_words, 8);
+        if simd_loops.is_empty() {
+            layout.plan_vec_data(ssa, &mut self.reg_cache);
+        }
         let hits_before = self.reg_cache.hits;
 
         // Save AAPCS64 indirect result pointer (X8) BEFORE `param_store_start` so TCO preserves it.

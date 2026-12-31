@@ -942,61 +942,60 @@ impl Arm64Emitter {
                     _ => None,
                 };
                 if *unchecked {
-                    let handle = self.full_operand(layout, *vec_val, 9);
+                    let base = layout.cached_vec_data(inst.id).unwrap_or_else(|| {
+                        let handle = self.full_operand(layout, *vec_val, 9);
+                        self.emit(0xf940_0009 | (handle << 5)); // LDR X9, [handle]
+                        9
+                    });
                     let index = self.full_operand(layout, *idx, 10);
-                    self.emit(0xf940_0009 | (handle << 5)); // LDR X9, [handle]
                     if let Some(val) = value {
                         let src = self.full_operand(layout, val, 0);
-                        self.emit(0xf820_7920 | (index << 16) | src);
+                        self.emit(0xf820_7800 | (base << 5) | (index << 16) | src);
                     } else {
                         let dst = self.reg_cache.pinned_reg(inst.id).unwrap_or(0);
-                        self.emit(0xf860_7920 | (index << 16) | dst);
+                        self.emit(0xf860_7800 | (base << 5) | (index << 16) | dst);
                         self.emit_store_val_word(layout, inst.id, 0, dst);
                     }
                     return Ok(());
                 }
                 self.emit_load_val_word(layout, *vec_val, 0, 9);
                 self.emit_load_val_word(layout, *idx, 0, 10);
-                let (null, bounds) = {
-                    let null = self.emit(0);
-                    self.emit(0xf940_052b); // LDR X11, [X9, #8] (len)
-                    self.emit(0xeb0b_015f); // CMP X10, X11
-                    (null, self.emit(0))
-                };
                 if let Some(val) = value {
                     self.emit_load_val_word(layout, val, 0, 0);
                 }
-                self.emit(0xf940_0129); // LDR X9, [X9] (data)
-                self.emit(if value.is_some() {
-                    0xf82a_7920
+                let null = self.emit(0);
+                self.emit(0xf940_052b); // LDR X11, [X9, #8] (len)
+                self.emit(0xeb0b_015f); // CMP X10, X11
+                let bounds = self.emit(0);
+                let base = layout.init_vec_data(inst.id).unwrap_or(9);
+                self.emit(0xf940_0120 | base); // LDR Xbase, [X9] (data)
+                let access = if value.is_some() {
+                    0xf82a_7800
                 } else {
-                    0xf86a_7920
-                }); // STR/LDR X0, [X9, X10, LSL #3]
-                {
-                    let done = self.emit(0);
-                    let slow = self.words.len();
-                    self.words[null] = enc_cbz(9, null, slow);
-                    self.words[bounds] = enc_b_cond(bounds, slow, COND_HS);
-                    // Keep the runtime's index and length diagnostics on failure.
-                    if let Some(val) = value {
-                        self.emit_arm64_c_runtime_call(
-                            "axiom_vec_set",
-                            &[*vec_val, *idx, val],
-                            layout,
-                            false,
-                            None,
-                        )?;
-                    } else {
-                        self.emit_arm64_c_runtime_call(
-                            "axiom_vec_get",
-                            &[*vec_val, *idx],
-                            layout,
-                            false,
-                            None,
-                        )?;
-                    }
-                    self.words[done] = enc_b(done, self.words.len());
+                    0xf86a_7800
+                };
+                self.emit(access | (base << 5)); // STR/LDR X0, [base, X10, LSL #3]
+                let done = self.emit(0);
+                let slow = self.words.len();
+                self.words[null] = enc_cbz(9, null, slow);
+                self.words[bounds] = enc_b_cond(bounds, slow, COND_HS);
+                // Use the operands live at both guards. Reloading them here would
+                // record register-cache entries the successful path never filled.
+                let callee = if value.is_some() {
+                    self.emit(enc_mov_reg(2, 0));
+                    "axiom_vec_set"
+                } else {
+                    "axiom_vec_get"
+                };
+                if !self.jit_mode && !self.obj_mode {
+                    return Err(format!(
+                        "`--fast` standalone ARM64 cannot call runtime `{callee}` — use `--jit` or `axiom build`"
+                    ));
                 }
+                self.emit(enc_mov_reg(0, 9));
+                self.emit(enc_mov_reg(1, 10));
+                self.emit_ext_rt_call(callee)?;
+                self.words[done] = enc_b(done, self.words.len());
                 if value.is_none() {
                     self.emit_store_val_word(layout, inst.id, 0, 0);
                 }
@@ -1004,6 +1003,9 @@ impl Arm64Emitter {
             SsaOp::VecLen { vec_val, .. } => {
                 self.emit_load_val_word(layout, *vec_val, 0, 9);
                 self.emit(0xf940_0520); // LDR X0, [X9, #8] (AxVec.len)
+                if let Some(rd) = layout.init_vec_data(inst.id) {
+                    self.emit(0xf940_0120 | rd);
+                }
                 self.emit_store_val_word(layout, inst.id, 0, 0);
             }
             SsaOp::MethodCall {

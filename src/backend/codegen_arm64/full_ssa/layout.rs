@@ -63,6 +63,7 @@ pub(super) fn enc_fmov_d_reg(rd: u32, rn: u32) -> u32 {
 }
 
 pub(super) struct FullSsaLayout {
+    pub(super) vec_data: data::VecData,
     pub(super) val_types: HashMap<ValueId, SsaType>,
     pub(super) val_words: HashMap<ValueId, usize>,
     /// Byte distance BELOW X29 where word 0 of `ValueId` lives: `[X29 - off + k*8]`.
@@ -214,6 +215,7 @@ impl Arm64Emitter {
 
         frame_bytes = frame_bytes.div_ceil(16) * 16;
         FullSsaLayout {
+            vec_data: Default::default(),
             val_types,
             val_words,
             val_offs,

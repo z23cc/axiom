@@ -671,6 +671,17 @@ impl FullSsaRegCache {
         self.pinned.len()
     }
 
+    /// Reserve a non-pinned register before emitting the first block. The next
+    /// configure_function_pins call restores the entire pool.
+    pub(crate) fn reserve_cache_reg(&mut self, reg: u32) -> bool {
+        let Some(index) = self.regs.iter().position(|&r| r == reg) else {
+            return false;
+        };
+        self.regs.remove(index);
+        self.slots.remove(index);
+        true
+    }
+
     /// Return the dedicated callee-saved register assigned to `vid`, if any.
     pub(crate) fn pinned_reg(&self, vid: crate::opt::ssa::ValueId) -> Option<u32> {
         self.pinned.get(&vid).copied()

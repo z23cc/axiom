@@ -3,6 +3,7 @@ mod engines;
 mod support;
 
 use axiom::ast::Item;
+use axiom::codegen_arm64::compile_to_arm64_jit_words;
 use axiom::codegen_ssa_arm64::emit_ssa_fn_arm64_obj;
 use axiom::codegen_ssa_x86_64::emit_ssa_fn_x86_64_obj;
 use axiom::mono::specialize_module;
@@ -47,6 +48,63 @@ const GROW: &str = "
         }
         acc + blocker.len()
     }";
+
+#[test]
+fn arm64_full_ssa_hoists_partition_data_only_when_stable() {
+    // Keep the recursive calls so sort takes the Full SSA path.
+    for (push, len, hoist) in [("v.push(x);", "9", false), ("", "5", true)] {
+        let source = format!(
+            "module partition
+            fn sort(mut v: Vec<u64>, lo: u64, hi: u64) {{
+                if lo + 1 < hi {{
+                    let pivot = v.get(hi - 1);
+                    let mut i = lo;
+                    let mut j = lo;
+                    while j < hi - 1 {{
+                        let x = v.get(j);
+                        if x < pivot {{
+                            let y = v.get(i);
+                            {push}
+                            v.set(i, x);
+                            v.set(j, y);
+                            i = i + 1;
+                        }}
+                        j = j + 1;
+                    }}
+                    let last = v.get(i);
+                    v.set(i, pivot);
+                    v.set(hi - 1, last);
+                    sort(mut v, lo, i);
+                    sort(mut v, i + 1, hi);
+                }}
+            }}
+            fn main() -> u64 {{
+                let mut v: Vec<u64> = Vec.with_capacity(5);
+                v.push(4); v.push(1); v.push(5); v.push(2); v.push(3);
+                let blocker = Vec.with_capacity(64);
+                sort(mut v, 0, 5);
+                assert(v.get(0) == 1 && v.get(1) == 2 && v.get(2) == 3);
+                assert(v.get(3) == 4 && v.get(4) == 5);
+                v.len() + blocker.len()
+            }}"
+        );
+        engines::runs(&source, engines::ALL, len);
+        let words = compile_to_arm64_jit_words(&parse_module(&source).unwrap())
+            .unwrap()
+            .words;
+        // LDR X19, [X9], then LDR/STR Xt, [X19, Xm, LSL #3] ignoring Rt and Rm.
+        let indexed = |op| words.iter().any(|w| w & 0xffe0_ffe0 == op);
+        assert_eq!(
+            (
+                words.iter().filter(|&&w| w == 0xf940_0133).count(),
+                indexed(0xf860_7a60),
+                indexed(0xf820_7a60)
+            ),
+            (usize::from(hoist), hoist, hoist),
+            "partition with {push:?}"
+        );
+    }
+}
 
 #[test]
 fn both_native_backends_hoist_the_data_pointer_in_unrolled_loops() {
