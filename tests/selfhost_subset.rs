@@ -438,7 +438,7 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (3, p("", "-1"), "t:4:3: expected u64, found i64"),
         (2, p("", "f()?"), "t:4:6: `?` is not in"),
         (2, p("", "match 1 { _ => 2 }"), "t:4:3: `match` is not in"),
-        (2, p("", "while true { break; } 1"), "t:4:16: `break` is not in"),
+        (3, p("", "break; 1"), "t:4:3: `break` outside of `while`"),
         (3, p("", "let x = if true { 1 } else { false }; x"), "t:4:32: expected u64, found bool"),
         (2, p("", "let (a, b) = (1, 2); 1"), "t:4:7: expected a name"),
         (2, p("", "let f = |x| { x }; 1"), "t:4:11: expected an expression"),

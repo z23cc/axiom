@@ -134,10 +134,15 @@ reject_llvm write_param 'fn bad(p: Pair) -> u64 { p = new Pair { n: 1 }; p.n }' 
 # These signatures are valid in Rust but outside the bootstrap subset.
 reject_llvm main_arg 'fn main(p: Pair) -> u64 { p.n }' 2 'main function cannot have a struct' accepted ''
 reject_llvm main_ret 'fn main() -> Pair { new Pair { n: 1 } }' 2 'main function cannot have a struct' accepted ''
-reject_llvm pre 'fn bad(p: Pair, x: u64) -> u64 requires { x > 0 } { p.n }' \
-    2 'contracts on functions with struct' accepted
-reject_llvm post 'fn bad() -> Pair ensures |r| { true } { new Pair { n: 1 } }' \
-    2 'contracts on functions with struct' accepted
+cat > "$out/contracts.ax" <<'AX'
+module contracts
+struct Pair { n: u64 }
+fn read(p: Pair, x: u64) -> u64 requires { x > 0 } ensures |r| { r == p.n } { p.n }
+fn make() -> Pair ensures |r| { r.n == 1 } { new Pair { n: 1 } }
+fn main() -> u64 ensures |r| { r == 1 } { let p = make(); read(p, 1) }
+AX
+"$compiler" --verify-only "$out/contracts.ax"
+if [ -n "${AXIOM:-}" ]; then "$AXIOM" check "$out/contracts.ax" > "$out/log"; fi
 reject_llvm column 'table Rows { p: Pair }' 2 'may not be the type' accepted
 reject_llvm trait_arg 'trait Sink { fn read(self, p: Pair) -> u64; }' 2 'may not be the type' accepted
 reject_llvm trait_ret 'trait Source { fn get(self) -> Pair; }' 2 'may not be the type' accepted

@@ -140,7 +140,7 @@ reject_llvm duplicate 'fn bad(x: Option<Event>) -> u64 { match x { None => 0, So
 # Rust accepts these declarations, but bootstrap stores records inline and restricts contracts.
 reject_llvm recursive 'struct Node { next: Option<Node> }' 3 'recursive struct' accepted
 reject_llvm contract 'fn bad(x: Option<Event>) -> u64 ensures |r| { r == 1 } { 1 }' \
-    2 'contracts on functions with struct' accepted
+    3 'struct contracts require only u64 fields' accepted
 
 cat > "$out/signature.ax" <<'AX'
 module signature

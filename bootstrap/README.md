@@ -83,8 +83,16 @@ through a borrowed parameter.
 
 The LLVM backend also supports signed 64-bit integers and named structs
 with `u64`, `bool` and other named struct fields. Recursive layouts are rejected. Ordinary functions pass and return structs by
-value. Bind a returned struct to a local variable before reading its fields. Signed arithmetic and structs are
-outside the self-hosted prover's supported subset.
+value. Bind a returned struct to a local variable before reading its fields. The prover supports flat records containing only `u64` fields.
+Signed arithmetic, nested records and `Option<Record>` remain outside its scope.
+LLVM stores optional records inline and supports exhaustive `Some` and
+`None` matches. Loop exits via `break` and `continue` release local vectors
+and close arenas up to the innermost loop boundary.
+
+The LLVM FFI subset accepts explicit declarations of `labs` and `llabs`
+with one `i64` argument. Results remain tainted until explicitly sanitized.
+`Clock.now()` reads the host clock. `AuditLog.record` evaluates its arguments
+in order and returns a sequence number without persisting the payload.
 
 The LLVM subset accepts up to 80 payload-free enum types per compilation.
 Ordinary functions can pass and return enum values. A function-tail
@@ -109,8 +117,8 @@ verifier proves four functions. The call to `ordered_pair` in `main` still
 requires a runtime check, so strict verification rejects the full example.
 The LLVM executable checks the precondition and returns 42.
 
-The LLVM typestate subset supports immutable named tokens with one field
-per state. The field can hold a `u64` or a record of `u64` fields. A call
+The LLVM typestate subset supports immutable named tokens with one or more
+`u64` fields per state or a single record of `u64` fields. A call
 consumes its argument with `take`. Both branches of an `if` must agree on
 which tokens remain available at the join. Copying a token and reading it
 after transfer are rejected. The ticket example proves two functions.
