@@ -229,7 +229,9 @@ A batch accepts up to 16 samples. Each uses an independent deterministic world w
 
 ### Integer behavior and proof scope
 
-For `u64` and `i64`, binary `+`, `-` and `*` check overflow. Use `+%`, `-%` and `*%` to keep the low 64 bits. Division and remainder by zero fault. Signed division truncates toward zero, with `i64::MIN / -1` returning `i64::MIN` and remainder zero. Shifts use the low six bits of the shift count. Signed right shift extends the sign bit.
+For `u64` and `i64`, binary `+`, `-` and `*` check overflow. Use `+%`, `-%` and `*%` to keep the low 64 bits. Division and remainder by zero fault. Unary negation wraps, so negating `i64.MIN` gives `i64.MIN`. Signed division truncates toward zero, with `i64.MIN / -1` returning `i64.MIN` and remainder zero. Shifts use the low six bits of the shift count. Signed right shift extends the sign bit.
+
+An integer literal in an `i64` context must be in the range `-9223372036854775808` through `9223372036854775807`. Assigning an existing `u64` variable to an `i64` preserves all 64 bits. To interpret a larger positive literal as a signed bit pattern, write `I64.from_bits(18446744073709551615)`, which gives `-1`.
 
 Integer vector and pipeline `sum()` keep the low 64 bits. For a checked total, use a loop with ordinary `+`.
 

@@ -98,20 +98,25 @@ impl Checker<'_> {
         in_contract: bool,
     ) -> TypeExpr {
         match expr {
-            Expr::IntLit(v, _) => {
-                if let Some(TypeExpr::U64) = expected {
-                    if *v >= 0 {
-                        return TypeExpr::U64;
+            Expr::IntLit(v, span) => {
+                if matches!(
+                    expected.map(|ty| self.resolve_alias(ty)),
+                    Some(TypeExpr::I64)
+                ) {
+                    if *v > i64::MAX as i128 {
+                        self.error(
+                            "TYPE_MISMATCH",
+                            &f.name,
+                            *span,
+                            format!("integer literal {v} is out of range for i64"),
+                            vec![format!("use I64.from_bits({v}) to reinterpret the bits")],
+                        );
                     }
-                }
-                if let Some(TypeExpr::I64) = expected {
-                    return TypeExpr::I64;
-                }
-                // Default to u64 if >= 0 and fits u64 when expected is not i64
-                if *v >= 0 {
-                    TypeExpr::U64
-                } else {
                     TypeExpr::I64
+                } else if *v < 0 {
+                    TypeExpr::I64
+                } else {
+                    TypeExpr::U64
                 }
             }
             Expr::FloatLit(_, _) => TypeExpr::F64,
@@ -200,6 +205,19 @@ impl Checker<'_> {
                 expr: inner,
                 span,
             } => {
+                // The parser represents -2^63 as unary minus applied to a u64 magnitude.
+                if let (UnaryOp::Neg, Expr::IntLit(magnitude, _)) = (op, inner.as_ref()) {
+                    if *magnitude > -(i64::MIN as i128) {
+                        self.error(
+                            "TYPE_MISMATCH",
+                            &f.name,
+                            *span,
+                            format!("integer literal -{magnitude} is out of range for i64"),
+                            vec![],
+                        );
+                    }
+                    return TypeExpr::I64;
+                }
                 let ity = self.check_expr(inner, f, active_tier, env, expected, in_contract);
                 match op {
                     UnaryOp::Not => {
