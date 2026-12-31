@@ -588,10 +588,8 @@ impl Scope<'_, '_> {
         if let Some((ty, kind, _)) = ctor {
             self.vars.types.entry(name.clone()).or_insert(ty);
             self.vars.kinds.insert(name.clone(), kind);
-            if self.has_owner(kind) {
-                self.owned.push((name.clone(), span));
-                self.in_transit.insert(name);
-            }
+            self.owned.push((name.clone(), span));
+            self.in_transit.insert(name);
         } else {
             self.vars.borrowed.insert(name);
         }

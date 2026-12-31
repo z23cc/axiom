@@ -41,7 +41,6 @@ pub(super) struct Vars {
 pub(super) struct Scope<'p, 'a> {
     pub(super) pass: &'p mut Pass<'a>,
     pub(super) vars: Vars,
-    pub(super) in_arena: bool,
     /// The new statements.
     pub(super) out: Vec<Stmt>,
     /// The owners that live until the end of the statement.
@@ -67,13 +66,12 @@ fn owners_since<'o>(outer: &'o [Owner], marks: &[&str]) -> Option<&'o [Owner]> {
 
 /// Drops what a function with these parameters owns.
 pub(super) fn process_body(pass: &mut Pass, body: &mut Block, vars: Vars, params: Vec<Owner>) {
-    process_block(pass, body, false, false, vars, params, Vec::new());
+    process_block(pass, body, false, vars, params, Vec::new());
 }
 
 pub(super) fn process_block(
     pass: &mut Pass,
     blk: &mut Block,
-    in_arena: bool,
     is_value_branch: bool,
     vars: Vars,
     initial_owned: Vec<Owner>,
@@ -95,7 +93,6 @@ pub(super) fn process_block(
     let mut scope = Scope {
         pass,
         vars,
-        in_arena,
         out: Vec::with_capacity(blk.stmts.len() + 4),
         temps: Vec::new(),
         owned: Vec::new(),
@@ -106,7 +103,7 @@ pub(super) fn process_block(
         seen: BTreeSet::new(),
     };
     for (name, span) in initial_owned {
-        if !in_arena && !scope.escapes(&name) && scope.seen.insert(name.clone()) {
+        if !scope.escapes(&name) && scope.seen.insert(name.clone()) {
             if scope.cond_moved.contains(&name) {
                 let flag = scope.new_flag(&name);
                 scope.out.push(flag_stmt(flag, true, span));
@@ -185,12 +182,6 @@ impl Scope<'_, '_> {
         infer_expr_type(e, None, &self.vars.types, &self.vars.soa_ret, self.pass.ip)
     }
 
-    /// Whether a value of this kind has an owner here. The memory of an arena goes with the arena,
-    /// but the destructor of a program always runs.
-    pub(super) fn has_owner(&self, kind: OwnedKind) -> bool {
-        !self.in_arena || matches!(kind, OwnedKind::Custom(_))
-    }
-
     /// All owners that a jump out of a branch at this place leaves.
     fn live(&self) -> Vec<Owner> {
         let here = self.owned.iter().chain(&self.temps);
@@ -217,7 +208,7 @@ impl Scope<'_, '_> {
                 } = &mut vars;
                 bind_pattern(pattern, scrutinee, types, borrowed, pass.ip);
             }
-            process_block(pass, blk, self.in_arena, is_value, vars, Vec::new(), live);
+            process_block(pass, blk, is_value, vars, Vec::new(), live);
         });
         for name in &moved {
             self.disarm(name, span);
@@ -244,7 +235,7 @@ impl Scope<'_, '_> {
     fn inner(&mut self, blk: &mut Block, vars: Vars, mark: Option<Owner>) {
         let mut live = self.live();
         live.extend(mark);
-        process_block(self.pass, blk, self.in_arena, false, vars, Vec::new(), live);
+        process_block(self.pass, blk, false, vars, Vec::new(), live);
     }
 
     pub(super) fn drop_owner(&mut self, (name, span): &Owner) {
@@ -309,7 +300,6 @@ impl Scope<'_, '_> {
             Stmt::ParFor { .. } => PARALLEL_TURN,
             _ => LOOP_BODY,
         };
-        let arena_frees_body = self.in_arena || matches!(stmt, Stmt::Arena { .. });
         match &mut stmt {
             Stmt::Let {
                 name,
@@ -481,9 +471,7 @@ impl Scope<'_, '_> {
             }
             Stmt::Spawn { body, span } => self.spawn(body, *span),
             Stmt::Parallel { body, .. } | Stmt::Arena { body, .. } => {
-                let (vars, live) = (self.vars.clone(), self.live());
-                let pass = &mut *self.pass;
-                process_block(pass, body, arena_frees_body, false, vars, Vec::new(), live);
+                self.inner(body, self.vars.clone(), None);
             }
             Stmt::Break(_) | Stmt::Continue(_) => {
                 let marks = [LOOP_BODY, PARALLEL_TURN];
@@ -522,8 +510,8 @@ impl Scope<'_, '_> {
         if let Some((_, kind, _)) = ctor {
             self.vars.kinds.insert(name.into(), kind);
         }
-        let is_mixed = matches!(ctor, Some((_, kind, Provenance::Mixed))
-            if takes_share || (self.has_owner(kind) && !self.escapes(name)));
+        let is_mixed =
+            matches!(ctor, Some((_, _, Provenance::Mixed))) && (takes_share || !self.escapes(name));
         if is_mixed {
             self.flag_from_branches(name, value, span);
         }
@@ -556,17 +544,14 @@ impl Scope<'_, '_> {
         }
         if is_soa_read {
             self.vars.borrowed.insert(name.into());
-        } else if let Some((ty, kind, mut prov)) = ctor {
+        } else if let Some((ty, _, mut prov)) = ctor {
             if takes_share {
                 then.extend(self.own_share(name, prov, span));
                 prov = Provenance::Owned;
             }
             self.vars.types.entry(name.into()).or_insert(ty);
             self.vars.borrowed.remove(name);
-            if (takes_share || self.has_owner(kind))
-                && !self.escapes(name)
-                && self.seen.insert(name.into())
-            {
+            if !self.escapes(name) && self.seen.insert(name.into()) {
                 if prov == Provenance::Owned && self.cond_moved.contains(name) {
                     let flag = self.new_flag(name);
                     then.push(flag_stmt(flag, true, span));
@@ -624,7 +609,7 @@ impl Scope<'_, '_> {
         for (name, _) in &task_owned {
             vars.borrowed.remove(name);
         }
-        process_block(self.pass, body, false, false, vars, task_owned, Vec::new());
+        process_block(self.pass, body, false, vars, task_owned, Vec::new());
     }
 
     /// Rewrites the value of the block and drops what the block owns.

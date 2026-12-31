@@ -117,7 +117,7 @@ fn check_block<'a>(body: &'a Block, vars: &mut Vars<'a>) -> bool {
             vars.get(receiver.as_str()) == Some(&Kind::Vector)
                 && matches!(
                     method.as_str(),
-                    "push" | "set" | "set_unchecked" | "clear" | "reserve"
+                    "push" | "set" | "set_unchecked" | "clear" | "reserve" | "__drop"
                 )
                 && scalar_args(args, vars)
         }
