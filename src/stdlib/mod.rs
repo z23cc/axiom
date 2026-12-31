@@ -108,6 +108,30 @@ pub(crate) fn is_linked_by_name(name: &str) -> bool {
     parsed_stdlib(name).is_some()
 }
 
+/// `m` without the library modules that every user of `m` links again. With only some of their
+/// items in `m`, others would be there twice, and a text of `m` would give them to the program,
+/// which does not have the rights of the library.
+pub(crate) fn without_linked(mut m: Module) -> Module {
+    let mut program = m.clone();
+    (program.items).retain(|item| !library_module(item).is_some_and(is_linked_by_name));
+    let again = referenced_items(&program).items;
+    let again: BTreeSet<_> = again.iter().filter_map(library_module).collect();
+    (m.items).retain(|item| !library_module(item).is_some_and(|name| again.contains(name)));
+    m
+}
+
+/// The library module that `item` comes from. An enum and an alias do not know theirs.
+fn library_module(item: &Item) -> Option<&str> {
+    let origin = match item {
+        Item::Struct(s) => &s.origin_module,
+        Item::Fn(f) => &f.origin_module,
+        Item::ExternFn(f) => &f.origin_module,
+        Item::Impl(im) => &im.methods.first()?.origin_module,
+        _ => return None,
+    };
+    origin.as_deref()?.strip_prefix("<stdlib>/")
+}
+
 /// Whether `name` is a public item of a module that `is_linked_by_name`. All items are public in a
 /// module without any `pub`.
 pub(crate) fn is_linked_item(name: &str) -> bool {

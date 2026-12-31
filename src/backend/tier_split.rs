@@ -8,6 +8,7 @@ use crate::durable_sqlite::{generate_schema_sql, Codec};
 use crate::fmt;
 use crate::json;
 use crate::parser::parse_module;
+use crate::stdlib::without_linked;
 use parts::{part, Part};
 use std::collections::BTreeMap;
 use std::fs;
@@ -70,14 +71,16 @@ pub fn split_fullstack(m: &Module) -> Result<SplitBundle, String> {
     let mut with_handlers = m.clone();
     (with_handlers.items).extend(handlers.into_iter().map(Item::Fn));
     let server_items = part(&with_handlers, Tier::Server)?.items;
-    let module = |part: &str, items: Vec<Item>| Module {
-        name: format!("{}_{part}", m.name),
-        imports: Vec::new(),
-        items,
-        public_symbols: Default::default(),
-        private_symbols: Default::default(),
-        pure_modules: m.pure_modules.clone(),
-        visibility_violations: Vec::new(),
+    let module = |part: &str, items: Vec<Item>| {
+        without_linked(Module {
+            name: format!("{}_{part}", m.name),
+            imports: Vec::new(),
+            items,
+            public_symbols: Default::default(),
+            private_symbols: Default::default(),
+            pure_modules: m.pure_modules.clone(),
+            visibility_violations: Vec::new(),
+        })
     };
     let server_module = module("server", server_items);
     let client_module = module("client", client_items);

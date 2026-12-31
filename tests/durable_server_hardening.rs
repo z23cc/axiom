@@ -928,6 +928,30 @@ mod sqlite {
     }
 
     #[test]
+    fn both_parts_can_use_the_library() {
+        for (body, value) in [
+            (
+                "match Bytes.from_str(s).into_utf8() { Ok(text) => Str.len(text), Err(e) => 0 }",
+                7,
+            ),
+            ("if Json.is_valid(s) { 1 } else { 0 }", 1),
+            ("Json.parse(s).len()", 1),
+        ] {
+            let mut m = module(&format!(
+                "@server fn read(s: str) -> u64 {{ {body} }}
+                 @client fn valid(s: str) -> u64 {{ if Json.is_valid(s) {{ 1 }} else {{ 0 }} }}"
+            ));
+            axiom::stdlib::link_referenced_stdlib(&mut m);
+            let mut db = Database::new();
+            let bundle = split_fullstack(&m).unwrap_or_else(|e| panic!("{body}: {e}"));
+            write_split_bundle(&bundle, &db.dir.join("dist"))
+                .unwrap_or_else(|e| panic!("{body}: {e}"));
+            let port = db.start(&m);
+            assert_eq!(rpc(port, "read", json!([r#"{"a":1}"#]))["result"], value);
+        }
+    }
+
+    #[test]
     fn invalid_arguments_never_reach_a_mutating_handler() {
         let mut db = Database::new();
         let port = db.start(&module(
