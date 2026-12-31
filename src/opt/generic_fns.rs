@@ -485,9 +485,9 @@ impl GenericMonomorphizer {
             .iter()
             .map(|a| self.types.expr_ty(&a.expr, &lookup(env)))
             .collect();
-        let known = self
-            .types
-            .type_args(&template.type_params, &params, &arg_tys);
+        let known =
+            self.types
+                .type_args(&template.type_params, (&params, &template.ret_ty), &arg_tys);
         let mut subst = match known {
             Ok(subst) => subst,
             Err(partial) if self.on_unknown == OnUnknownType::AssumeU64 => partial,

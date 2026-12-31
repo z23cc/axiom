@@ -211,6 +211,8 @@ pub(crate) struct DeclaredTypes {
     /// type parameters.
     fields: BTreeMap<String, (Vec<String>, Vec<FieldDef>)>,
     variants: BTreeMap<String, (Vec<String>, Vec<StateVariant>)>,
+    /// The names in `variants` whose values have one owner, who must know the state.
+    linear: BTreeSet<String>,
     /// The names in `fields` that are tables.
     tables: BTreeSet<String>,
     effects: BTreeMap<String, Vec<EffectOpDef>>,
@@ -255,6 +257,9 @@ impl DeclaredTypes {
             Item::Typestate(t) => {
                 let def = (t.type_params.clone(), t.variants.clone());
                 self.variants.insert(t.name.clone(), def);
+                if t.is_linear {
+                    self.linear.insert(t.name.clone());
+                }
             }
             Item::Effect(e) => {
                 self.effects.insert(e.name.clone(), e.ops.clone());
@@ -552,7 +557,7 @@ impl DeclaredTypes {
             return Some(sig.ret.clone());
         }
         let mut subst = self
-            .type_args(&sig.type_params, &sig.params, &args())
+            .type_args(&sig.type_params, (&sig.params, &sig.ret), &args())
             .ok()?;
         for tp in &sig.type_params {
             subst.entry(tp.clone()).or_insert(TypeExpr::U64);
@@ -567,7 +572,7 @@ impl DeclaredTypes {
     pub(crate) fn type_args(
         &self,
         type_params: &[String],
-        params: &[TypeExpr],
+        (params, ret): (&[TypeExpr], &TypeExpr),
         args: &[Option<TypeExpr>],
     ) -> Result<Subst, Subst> {
         let mentions = |ty: &TypeExpr, tp: &String| {
@@ -608,6 +613,18 @@ impl DeclaredTypes {
                 unify_type_params(&ret, &returned, type_params, &mut subst);
             }
         }
+        // Only a function that gives a value back as it is keeps its variant. In another type, or
+        // next to a second value of this type, any variant can stand.
+        for (tp, ty) in &mut subst {
+            let mut uses = params.iter().filter(|param| mentions(param, tp));
+            let this = TypeExpr::Named(tp.clone());
+            let is_same_value = uses.next() == Some(&this)
+                && uses.next().is_none()
+                && (*ret == this || !mentions(ret, tp));
+            if !is_same_value {
+                *ty = self.widened(ty.clone());
+            }
+        }
         if complete {
             Ok(subst)
         } else {
@@ -638,16 +655,21 @@ impl DeclaredTypes {
         typer.locals
     }
 
-    /// The enum, if `ty` is the type of one variant.
+    /// The enum, if `ty` is the type of one variant. A linear value keeps its state.
     pub(crate) fn widened(&self, ty: TypeExpr) -> TypeExpr {
-        match ty {
-            TypeExpr::Typestate(name, variant)
-                if instance(&self.variants, &name)
-                    .is_some_and(|(variants, _)| variants.iter().any(|v| v.name == variant)) =>
-            {
-                TypeExpr::Named(name)
-            }
-            ty => ty,
+        let TypeExpr::Typestate(name, variant) = &ty else {
+            return ty;
+        };
+        let inst = TypeExpr::Named(name.clone());
+        let TypeExpr::Named(owner) = self.resolve(&inst) else {
+            return ty;
+        };
+        let is_state = !self.linear.contains(base_name(owner))
+            && instance(&self.variants, owner)
+                .is_some_and(|(variants, _)| variants.iter().any(|v| v.name == *variant));
+        match is_state {
+            true => inst,
+            false => ty,
         }
     }
 
@@ -841,7 +863,10 @@ impl<'e> Typer<'_, 'e> {
                 if matches!(name.as_str(), "Tuple2" | "Tuple3" | "Tuple4") && !fields.is_empty() {
                     let elems: Vec<String> = fields
                         .iter()
-                        .map(|(_, fe)| self.expr(fe).unwrap_or(TypeExpr::U64).display())
+                        .map(|(_, fe)| match self.expr(fe) {
+                            Some(ty) => types.widened(ty).display(),
+                            None => TypeExpr::U64.display(),
+                        })
                         .collect();
                     TypeExpr::Named(format!("{}<{}>", name, elems.join(",")))
                 } else {
