@@ -24,6 +24,37 @@ mod simd;
 pub(super) use layout::encode_imm64_fixed4;
 use layout::*;
 
+// Follow the true edge (normally the loop body) before emitting pending
+// exits. Block IDs remain unchanged for branch patching and parallel copies.
+fn emission_order(ssa: &SsaFn) -> Vec<BlockId> {
+    let mut order = Vec::with_capacity(ssa.blocks.len());
+    let mut seen = vec![false; ssa.blocks.len()];
+    let mut pending = Vec::new();
+    for root in 0..ssa.blocks.len() {
+        if seen[root] {
+            continue;
+        }
+        pending.push(root);
+        while let Some(id) = pending.pop() {
+            if std::mem::replace(&mut seen[id], true) {
+                continue;
+            }
+            order.push(id);
+            match ssa.blocks[id].term {
+                Terminator::Jump(target) => pending.push(target),
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    pending.push(else_bb);
+                    pending.push(then_bb);
+                }
+                _ => {}
+            }
+        }
+    }
+    order
+}
+
 impl Arm64Emitter {
     /// Emit any `SsaFn` (regular function or outlined worker) directly to AArch64 machine code.
     pub(super) fn emit_full_ssa_fn(
@@ -135,7 +166,10 @@ impl Arm64Emitter {
 
         let mut fp_cache: Vec<(ValueId, u32)> = Vec::with_capacity(6);
 
-        for bb in &ssa.blocks {
+        let order = emission_order(ssa);
+        for (pos, &id) in order.iter().enumerate() {
+            let bb = &ssa.blocks[id];
+            let next = order.get(pos + 1).copied().unwrap_or(ssa.blocks.len());
             block_starts[bb.id] = self.words.len();
             self.reg_cache.clear();
             fp_cache.clear();
@@ -272,7 +306,7 @@ impl Arm64Emitter {
                 self.emit(enc_b(j_tco, param_store_start));
             } else {
                 self.emit_full_ssa_term(
-                    bb,
+                    (bb, next),
                     ssa,
                     &layout,
                     memo_idx,
@@ -355,15 +389,13 @@ impl Arm64Emitter {
 
     fn emit_full_ssa_term(
         &mut self,
-        bb: &BasicBlock,
+        (bb, next): (&BasicBlock, BlockId),
         ssa: &SsaFn,
         layout: &FullSsaLayout,
         memo_idx: Option<usize>,
         fused_cmp: Option<(BinOp, ValueId, ValueId, bool)>,
         branch_patches: &mut Vec<(usize, BlockId, BranchPatchKind)>,
     ) -> Result<(), String> {
-        // Blocks are emitted in SSA index order, including zero-sized skipped blocks.
-        let next = bb.id + 1;
         match bb.term {
             Terminator::Jump(tgt) => {
                 self.emit_phi_moves(bb.id, tgt, ssa, layout);
