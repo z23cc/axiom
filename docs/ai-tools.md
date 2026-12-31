@@ -111,6 +111,14 @@ Bind exactly one handler parameter per operation parameter, including `()`
 for a nullary operation. Give an `if` with a value in just one branch a
 terminating semicolon before starting a negative expression.
 
+Avoid naming methods after built-in operations or variants on the same type.
+A non-callable local cannot double as a function name at a call site.
+Use a qualified call such as `lib::total(total)` or rename the variable.
+
+In a `par_for` body, use `return;` to finish just the current iteration.
+Use `match` to handle errors there. Use a sequential loop if a value
+or error must return directly from the surrounding function.
+
 Avoid naming a local callback after a built-in such as `comptime`. A closure
 parameter cannot silently redirect a call to a global function with the same name.
 Keep the declared names, paths and aliases of imports distinct across modules.
