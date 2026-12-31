@@ -55,3 +55,23 @@ fn shadowing_is_local_and_unsafe_operations_still_fail() {
         );
     }
 }
+
+#[test]
+fn captured_values_remain_distinct_from_shadowing_parameters() {
+    let good = verify(
+        "let y = x + 1; let f = |x| x + y; f(y)",
+        "r == 2 * (x + 1)",
+        "x <= 10",
+    );
+    assert_eq!(good.status, VerifyStatus::Proven, "{good:?}");
+    let unsafe_division = verify(
+        "let y = x + 1; let f = |v| v / x; f(y)",
+        "r == r",
+        "x <= 10",
+    );
+    assert_eq!(
+        unsafe_division.status,
+        VerifyStatus::ProofFailed,
+        "{unsafe_division:?}"
+    );
+}

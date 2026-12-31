@@ -56,3 +56,33 @@ fn nested_guards_stop_at_the_current_loop_and_keep_safety_checks() {
         assert_ne!(verify(body, "r == 0"), VerifyStatus::Proven, "{body}");
     }
 }
+
+#[test]
+fn symbolic_exits_keep_the_suffix_and_the_path_budget() {
+    for (body, claim) in [
+        (
+            "for i in 0..3 { for j in 0..2 { if j == x { break; } s += 1; } } s += 7;",
+            "r == 7 + (if x < 2 { x * 3 } else { 6 })",
+        ),
+        (
+            "for i in 0..3 { if i == x { continue; } if i > x { break; } s += 1; } s += 7;",
+            "r == 7 + (if x < 3 { x } else { 3 })",
+        ),
+    ] {
+        assert_eq!(verify(body, claim), VerifyStatus::Proven);
+    }
+    assert_eq!(
+        verify(
+            "for i in 0..3 { if i == x { continue; } s += 1 / i; }",
+            "r == r"
+        ),
+        VerifyStatus::ProofFailed
+    );
+    assert_eq!(
+        verify(
+            "for i in 0..6 { if i == x { continue; } s += 1; }",
+            "r == r"
+        ),
+        VerifyStatus::FallbackSim
+    );
+}

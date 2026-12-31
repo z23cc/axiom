@@ -131,3 +131,13 @@ same programs. A separate interpreter test checks both ASTs around e-graph
 optimization and requires each module to change. This samples compositions,
 without claiming equivalence for arbitrary programs or every rewrite.
 Set `AXIOM_MATRIX_SEED=7 AXIOM_MATRIX_CASES=1` to replay seed 7.
+
+### Two-input contracts
+
+Run `cargo test --locked --test conditional_contracts`. The 32 capture pairs
+and 32 range-guard pairs use two u64 arguments, each in 0..=15. The interpreter
+runs all 256 inputs for each proven claim. For each false claim both the
+fixture input and the solver model must be in range and independently
+trigger a postcondition violation. They may be different inputs.
+`closure_contracts` and `range_control` also check shadowing, reachable
+division faults, nested breaks, sequential guards and path exhaustion.

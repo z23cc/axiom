@@ -17,8 +17,6 @@ fn check_pairs(data: &str) {
     let rows: Vec<Pair> = serde_json::from_str(data).unwrap();
     assert_eq!(rows.len(), 32);
     for row in rows {
-        let [a, b] = row.witness;
-        assert!(a <= 15 && b <= 15);
         for (claim, valid) in [(&row.claim, true), (&row.wrong, false)] {
             let src = format!(
                 "module m\nfn apply(x: u64, y: u64) -> u64 requires {{ x <= 15, y <= 15 }} ensures |r| {{ {claim} }} {{ {} }}",
@@ -34,9 +32,9 @@ fn check_pairs(data: &str) {
                 panic!("{src}")
             };
             let module = parse_module(&src).unwrap();
-            let mut vm = Interpreter::new(&module, 0);
-            let mut run = |x, y| vm.call_fn("apply", &mut [Value::U64(x), Value::U64(y)]);
             if valid {
+                let mut vm = Interpreter::new(&module, 0);
+                let mut run = |x, y| vm.call_fn("apply", &mut [Value::U64(x), Value::U64(y)]);
                 assert_eq!(proof.status, VerifyStatus::Proven, "{src}: {proof:?}");
                 assert!(proof.obligations_checked > 0);
                 assert_eq!(proof.obligations_proven, proof.obligations_checked);
@@ -51,10 +49,20 @@ fn check_pairs(data: &str) {
                     proof.counterexample.as_ref().unwrap().fault,
                     "postcondition_violated"
                 );
-                assert!(
-                    matches!(run(a, b), Err(RuntimeFault::EnsuresViolated(_))),
-                    "{src}: {a},{b}"
-                );
+                let model = &proof.counterexample.as_ref().unwrap().values;
+                let solver = [
+                    model["x"].parse::<u64>().unwrap(),
+                    model["y"].parse::<u64>().unwrap(),
+                ];
+                for [x, y] in [row.witness, solver] {
+                    assert!(x <= 15 && y <= 15, "{src}: {x},{y}");
+                    let result = Interpreter::new(&module, 0)
+                        .call_fn("apply", &mut [Value::U64(x), Value::U64(y)]);
+                    assert!(
+                        matches!(result, Err(RuntimeFault::EnsuresViolated(_))),
+                        "{src}: {x},{y}: {result:?}"
+                    );
+                }
             }
         }
     }
