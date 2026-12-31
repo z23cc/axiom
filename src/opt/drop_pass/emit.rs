@@ -297,8 +297,8 @@ impl Scope<'_, '_> {
         self.temps.iter().rev().chain(owners).cloned().collect()
     }
 
-    /// Whether the argument, once evaluated, can outlive the `owners`. Text can when none of
-    /// them holds text, whatever expression it comes from.
+    /// Whether the argument, once evaluated, can outlive the `owners`. Text can when no drop of
+    /// them frees text, whatever expression it comes from.
     fn independent_arg(&self, value: &Expr, owners: &[Owner]) -> bool {
         let ip = self.pass.ip;
         if is_constant(value) {
@@ -317,13 +317,30 @@ impl Scope<'_, '_> {
                 return true;
             }
         }
+        let independent = |e: &Expr| self.independent_arg(e, owners);
+        let gives_independent = |blk: &Block| blk.tail.as_deref().is_some_and(independent);
+        let chosen_or_new = match peel_transparent(value) {
+            Expr::IfExpr {
+                then_blk, else_blk, ..
+            } => gives_independent(then_blk) && gives_independent(else_blk),
+            Expr::Match { arms, .. } => arms.iter().all(|arm| independent(&arm.body)),
+            // With one part it can be the text of that part. With more it is new text.
+            Expr::FormatStr { parts, .. } => match parts.as_slice() {
+                [FormatPart::Expr(part)] => independent(part),
+                _ => true,
+            },
+            _ => false,
+        };
+        if chosen_or_new {
+            return true;
+        }
         let types = &ip.declared_types;
-        let lends_text = |(name, _): &Owner| {
-            (self.vars.types.get(name)).is_none_or(|ty| types.may_hold_text(ty))
+        let ends_text = |(name, _): &Owner| {
+            (self.vars.types.get(name)).is_none_or(|ty| types.drop_frees_text(ty))
         };
         self.ty(value).is_some_and(|ty| {
             !types.has_part(&ty, &|part| match part {
-                TypeExpr::Str => owners.iter().any(lends_text),
+                TypeExpr::Str => owners.iter().any(ends_text),
                 TypeExpr::Fn { .. } => true,
                 _ => types.is_container(part) || ip.kind_from_type(part).is_some(),
             })

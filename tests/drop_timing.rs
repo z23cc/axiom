@@ -86,17 +86,21 @@ fn native_recursion_with_a_string_parameter() {
 }
 
 #[test]
-fn owners_without_text_can_choose_text_before_a_native_tail_call() {
+fn any_text_outlives_owners_whose_drop_frees_no_text() {
     for owner in [
         "",
         "let w = [[n]];",
         "let mut m = Map<u64, Vec<u64>>.new(); m.set(1, [n]);",
-        "let h = new H { v: [n] };",
+        "let h = new H { v: [n], t: \"x\" };",
+        "let w = [\"x\"];",
     ] {
         native_recursion(
-            "struct H { v: Vec<u64> }
+            "struct H { v: Vec<u64>, t: str }
              fn go(t: str, n: u64, acc: u64)",
-            &format!(r#"{owner} go(if s == 1 {{ "a" }} else {{ "bcd" }}, n - 1, acc + t.len())"#),
+            &format!(
+                r#"{owner} let next = if s == 1 {{ "a" }} else {{ "bcd" }};
+                   go(next, n - 1, acc + t.len())"#
+            ),
             r#"go("ab", 1000000, 0)"#,
             "2000001",
         );
@@ -104,31 +108,64 @@ fn owners_without_text_can_choose_text_before_a_native_tail_call() {
 }
 
 #[test]
-fn a_final_call_with_borrowed_text_still_sees_its_owner() {
-    // A string literal survives even an early drop. Observe the owner itself.
-    for (body, expected) in [
-        (
-            r#"let v = ["abc"]; let t = v.get(0); observe(t, before)"#,
-            "13",
-        ),
-        (
-            r#"let v = [["abc"]]; observe(v.get(0).get(0), before)"#,
-            "23",
-        ),
-        (
-            r#"let mut m = Map<u64, str>.new(); m.set(1, "abc"); observe(m.get(1), before)"#,
-            "13",
-        ),
-        (
-            r#"let mut m = Map<str, u64>.new(); m.set("abc", 1); let keys = m.keys();
-               observe(keys.get(0), before)"#,
-            "23",
-        ),
-        (
-            r#"let mut b = StrBuf.new(); b.push_str("abc"); observe(b.as_str(), before)"#,
-            "13",
-        ),
+fn chosen_and_new_text_outlives_owners_whose_drop_frees_text() {
+    for next in [
+        r#"if s == 1 { "a" } else { "bcd" }"#,
+        r#"match s { 1 => "a", _ => if n == 0 { t } else { "bcd" } }"#,
+        r#"if s == 1 { f"{s}" } else { f"{s}{s}{s}" }"#,
     ] {
+        native_recursion(
+            "fn go(t: str, n: u64, acc: u64)",
+            &format!(
+                r#"let mut b = StrBuf.new(); b.push_str("x");
+                   let mut m = Map<str, u64>.new(); m.set("x", n);
+                   go({next}, n - 1, acc + t.len())"#
+            ),
+            r#"go("ab", 1000000, 0)"#,
+            "2000001",
+        );
+    }
+}
+
+#[test]
+fn text_from_an_ended_vector_or_map_is_still_there() {
+    let source = r#"
+        struct T { t: str, n: u64 }
+        fn text(end: str) -> str { Str.concat("ab", end) }
+        fn read(t: str) -> u64 {
+            let v = [9, 9, 9, 9];
+            let other = Str.concat("xy", if v.len() == 4 { "z" } else { "" });
+            if Str.eq(t, "ab7") { other.len() } else { 100 }
+        }
+        fn elem() -> u64 { let v = [text("7")]; read(v.get(0)) }
+        fn field() -> u64 {
+            let mut m = Map<u64, T>.new();
+            m.set(1, new T { t: text("7"), n: 1 });
+            let t = m.get(1).t;
+            read(if m.len() == 1 { t } else { "" })
+        }
+        fn main() -> u64 { elem() + field() + elem() }"#;
+    engines::runs(source, ALL, "9");
+    engines::wasm_gives(source, 9);
+}
+
+#[test]
+fn a_final_call_still_sees_an_owner_whose_drop_can_free_its_text() {
+    // A string literal survives even an early drop. Observe the owner itself.
+    const KEYS: &str = r#"let mut m = Map<str, u64>.new(); m.set("abc", 1); let keys = m.keys();"#;
+    const TEXT: &str = r#"let mut b = StrBuf.new(); b.push_str("abc"); let n = b.len();"#;
+    for (owner, arg, expected) in [
+        (KEYS, "keys.get(0)", "23"),
+        (TEXT, "b.as_str()", "13"),
+        (TEXT, r#"if n == 3 { b.as_str() } else { "x" }"#, "13"),
+        (
+            TEXT,
+            r#"match Some(b.as_str()) { Some(t) => t, None => "x" }"#,
+            "13",
+        ),
+        (TEXT, r#"f"{b.as_str()}""#, "13"),
+    ] {
+        let body = format!("{owner} observe({arg}, before)");
         let source = format!(
             "fn observe(t: str, before: u64) -> u64 uses {{ Mem }} {{
                 t.len() + 10 * (Mem.live_allocs() - before)

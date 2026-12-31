@@ -471,25 +471,29 @@ impl DeclaredTypes {
         }
     }
 
-    /// Whether text can come out of a value of type `ty`, also out of the elements of nested
-    /// containers. A container that is not known here counts as one that holds text.
-    pub(crate) fn may_hold_text(&self, ty: &TypeExpr) -> bool {
+    /// Whether the drop of a value of type `ty` can free text, also in the elements of nested
+    /// containers. A vector or a struct only points to its text, but a map has copies of its
+    /// keys. A container that is not known here counts as one that frees text.
+    pub(crate) fn drop_frees_text(&self, ty: &TypeExpr) -> bool {
         let (types, mut seen) = (RefCell::new(vec![ty.clone()]), BTreeSet::new());
         loop {
             let Some(ty) = types.borrow_mut().pop() else {
                 return false;
             };
-            let holds = |part: &TypeExpr| match part {
-                TypeExpr::Str | TypeExpr::Fn { .. } => true,
+            let frees = |part: &TypeExpr| match part {
+                TypeExpr::Fn { .. } => true,
                 TypeExpr::Named(name) if self.is_container(part) => {
-                    let map = parse_map_kv_tys(name).map(|(key, value)| vec![key, value]);
-                    let elems = map.or_else(|| Some(vec![vec_elem_ty(name)?]));
-                    types.borrow_mut().extend(elems.iter().flatten().cloned());
-                    elems.is_none()
+                    let (text_keys, elem) = match parse_map_kv_tys(name) {
+                        Some((key, value)) => (*self.resolve(&key) == TypeExpr::Str, Some(value)),
+                        None => (false, vec_elem_ty(name)),
+                    };
+                    let unknown = elem.is_none();
+                    types.borrow_mut().extend(elem);
+                    text_keys || unknown
                 }
                 _ => false,
             };
-            if seen.insert(ty.display()) && self.has_part(&ty, &holds) {
+            if seen.insert(ty.display()) && self.has_part(&ty, &frees) {
                 return true;
             }
         }
