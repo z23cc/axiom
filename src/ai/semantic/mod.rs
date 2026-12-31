@@ -155,6 +155,17 @@ impl Workspace {
         Ok(tx.prepare(&current, None)?.snapshot)
     }
 
+    /// Refresh the draft against one captured head without publishing it.
+    /// A failed replay leaves the transaction unchanged.
+    pub fn rebase(&self, tx: &mut Transaction) -> Result<(), CommitError> {
+        let current = self.capture(tx, None)?;
+        if let Some(draft) = tx.replay_if_stale(&current)? {
+            tx.base = current;
+            tx.draft = Some(draft);
+        }
+        Ok(())
+    }
+
     /// Replay against newer heads until publication succeeds or an edit conflicts.
     pub fn commit(&self, tx: Transaction) -> Result<Snapshot, CommitError> {
         self.publish(tx, None)
@@ -202,30 +213,36 @@ impl Workspace {
 }
 
 impl Transaction {
-    fn prepare(&self, current: &Head, draft: Option<Draft>) -> Result<Head, CommitError> {
-        let draft = if current.snapshot.revision() == self.base_revision() {
-            // Publication moves the draft. Only a preview needs its own copy of the files.
-            draft
-                .or_else(|| self.draft.clone())
-                .ok_or(CommitError::Empty)?
-        } else {
-            for symbol in self.writes.union(&self.reads) {
-                if current.snapshot.version(symbol) != self.base.snapshot.version(symbol) {
-                    return Err(CommitError::Conflict {
-                        symbol: symbol.clone(),
-                    });
-                }
+    fn replay_if_stale(&self, current: &Head) -> Result<Option<Draft>, CommitError> {
+        if current.snapshot.revision() == self.base_revision() {
+            return Ok(None);
+        }
+        for symbol in self.writes.union(&self.reads) {
+            if current.snapshot.version(symbol) != self.base.snapshot.version(symbol) {
+                return Err(CommitError::Conflict {
+                    symbol: symbol.clone(),
+                });
             }
-            // Re-resolve ranges against the new text and check the combination,
-            // including callers outside the explicitly observed set.
-            validated(
-                current.snapshot.entry(),
-                current.snapshot.files(),
-                &current.cache,
-                &self.operations,
-            )
-            .map_err(CommitError::Rejected)?
-        };
+        }
+        // Re-resolve ranges against the new text and check the combination,
+        // including callers outside the explicitly observed set.
+        validated(
+            current.snapshot.entry(),
+            current.snapshot.files(),
+            &current.cache,
+            &self.operations,
+        )
+        .map(Some)
+        .map_err(CommitError::Rejected)
+    }
+
+    fn prepare(&self, current: &Head, draft: Option<Draft>) -> Result<Head, CommitError> {
+        // Publication moves the draft. Only a preview needs its own copy of the files.
+        let draft = self
+            .replay_if_stale(current)?
+            .or(draft)
+            .or_else(|| self.draft.clone())
+            .ok_or(CommitError::Empty)?;
         let snapshot = current
             .snapshot
             .next(draft.files, &self.writes)

@@ -93,7 +93,7 @@ compiler can link a program that uses `Vec` and `Map` with an empty `PATH`.
 | --- | --- |
 | Build & Run | `axiom run examples/pure_core.ax --jit` on Apple Silicon macOS or x86-64 Linux. See [native and Wasm execution](docs/verification-and-execution.md#entry-points-and-backend-tests). |
 | Verify & Proof | [Inspect a contract](examples/proof_views.ax), check public return values with `prove --noninterference`, or [export and replay Alethe evidence](docs/certificates.md#per-function-alethe-evidence). |
-| AI Agent Tools | [Edit one module in isolated sessions](docs/semantic-sessions.md), run `axiom holes examples/ai_typed_holes.ax --json` and explore [editor and MCP support](docs/ai-tools.md). [AI Bench](bench/ai/README.md) replays reviewed attempts offline. |
+| AI Agent Tools | [Edit a shared multi-module workspace in private sessions](docs/semantic-sessions.md), run `axiom holes examples/ai_typed_holes.ax --json` and explore [editor and MCP support](docs/ai-tools.md). [AI Bench](bench/ai/README.md) replays reviewed attempts offline. |
 | Bench & Sim | [Compare two builds](bench/performance/README.md) or run `axiom cluster-sim examples/distributed_buggy.ax` and [replay a failure](docs/verification-and-execution.md#replaying-a-failure). |
 
 Run `axiom --help` for the full command list. The [examples index](examples/README.md)

@@ -59,6 +59,9 @@ enum Request<'a> {
     Read {
         session: &'a str,
     },
+    Rebase {
+        session: &'a str,
+    },
     Preview {
         session: &'a str,
     },
@@ -273,6 +276,14 @@ impl Sessions {
                 let tx = self.active.get(session).ok_or_else(unknown_session)?;
                 return Ok(json!({
                     "ok": true, "base_revision": tx.base_revision(), "source": tx.source(), "files": tx.files()
+                }));
+            }
+            (Some(workspace), Rebase { session }) => {
+                let tx = self.active.get_mut(session).ok_or_else(unknown_session)?;
+                workspace.rebase(tx).map_err(commit_error)?;
+                return Ok(json!({
+                    "ok": true, "base_revision": tx.base_revision(), "source": tx.source(),
+                    "files": tx.files(), "cache_hits": tx.cache_hits()
                 }));
             }
             (Some(workspace), Preview { session }) => {

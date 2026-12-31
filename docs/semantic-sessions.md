@@ -144,6 +144,7 @@ session ends.
 | `batch` | `session` and `edits` with `fn_name` and `code` for each body | `cache_hits` for the combined draft |
 | `observe` | `session`, `name` of a top-level function to pin | None |
 | `read` | `session` | `base_revision` and private entry `source` and `files` including staged edits |
+| `rebase` | `session` | Updated private `base_revision`, `source`, `files` and `cache_hits` |
 | `preview` | `session` | Candidate `revision`, `entry`, `source`, `files`, `digest` and the captured `head_revision` |
 | `commit` | `session`, optional unsigned integer `expected_head` | Published `revision` and `digest` |
 | `abort` | `session` | None |
@@ -234,7 +235,16 @@ and begin new transactions after restoring.
 
 ## Review before publishing
 
-`read` shows the private draft on its starting revision. `preview` checks
+To keep editing while other agents publish, send
+`{"op":"rebase","session":"review"}` after a successful patch. This
+replays the draft against one captured head and checks the combination.
+On success, subsequent reads and edits include compatible changes from
+that head. Observations and writes stay pinned. On failure, the old
+draft, its base revision and its cache stay intact. Neither outcome
+publishes anything. A concurrent commit can advance the head again, so
+preview the final draft before a guarded commit.
+
+`read` shows the private draft on its current base. `preview` checks
 the edits against the latest head it captures, including compatible changes
 from other sessions. It leaves both the draft and the head untouched, even
 on failure. The returned `revision` is prospective.
@@ -269,9 +279,9 @@ Branch on `error.code`. The message is for people.
   replace existing state, so the process rejects it.
 - `duplicate_session` and `unknown_session` indicate a name already in use
   or no longer active.
-- `rejected` reports a failed patch, observation, preview or commit check. A failed
-  patch, preview or observation leaves the session open.
-- `empty` indicates a preview or commit without edits. `conflict` identifies the
+- `rejected` reports a failed patch, observation, rebase, preview or commit check. A failed
+  patch, rebase, preview or observation leaves the session open.
+- `empty` indicates a rebase, preview or commit without edits. `conflict` identifies the
   conflicting symbol in `error.symbol`. `foreign` indicates a transaction
   belonging to another workspace and should never occur on this stream.
 
