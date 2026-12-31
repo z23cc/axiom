@@ -199,7 +199,7 @@ fn parse_name_expr() -> u64
     new_node(2, name, 0, 0, 0)
 }
 
-fn parse_contract_arm() -> u64
+fn parse_value_arm() -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
     let _lb = expect(32, "`{`");
@@ -215,16 +215,16 @@ fn parse_primary() -> u64
     if k == 20 {
         return parse_name_expr();
     }
-    if k == 5 && State[0].pure_ctx == 1 {
+    if k == 5 {
         let tok = bump();
         let cond = parse_expr();
-        let yes = parse_contract_arm();
+        let yes = parse_value_arm();
         let _else = expect(6, "`else`");
         let mut no: u64 = 0;
         if peek_k() == 5 {
             no = parse_unary();
         } else {
-            no = parse_contract_arm();
+            no = parse_value_arm();
         }
         return new_node(25, tok, cond, yes, no);
     }
@@ -432,14 +432,14 @@ fn parse_if() -> u64
     enter(State[0].pos);
     let tok = expect(5, "`if`");
     let cond = parse_expr();
-    let then_blk = parse_block(false);
+    let then_blk = parse_block(0);
     let mut else_blk: u64 = 0;
     if eat(6) {
         if peek_k() == 5 {
             let nested = State[0].pos;
             else_blk = new_node(20, nested, append_item(0, parse_if()), 0, 0);
         } else {
-            else_blk = parse_block(false);
+            else_blk = parse_block(0);
         }
     }
     leave();
@@ -572,7 +572,37 @@ fn parse_conditions() -> u64
     head
 }
 
-fn parse_block(fn_body: bool) -> u64
+// A leading if is parsed as a statement until both arms and the end of
+// the function are known. Only single-expression arms can supply a value.
+fn arm_value(blk: u64) -> u64
+    uses { AstNodes, ListItems }
+{
+    let head = AstNodes[blk].a;
+    if head == 0 {
+        return AstNodes[blk].b;
+    }
+    if AstNodes[blk].b == 0 && ListItems[head].next == 0 {
+        return tail_if_value(ListItems[head].node_id);
+    }
+    0
+}
+
+fn tail_if_value(nid: u64) -> u64
+    uses { AstNodes, ListItems }
+{
+    if AstNodes[nid].kind != 13 || AstNodes[nid].c == 0 {
+        return 0;
+    }
+    let yes = arm_value(AstNodes[nid].b);
+    let no = arm_value(AstNodes[nid].c);
+    if yes == 0 || no == 0 {
+        return 0;
+    }
+    new_node(25, AstNodes[nid].tok, AstNodes[nid].a, yes, no)
+}
+
+// fn_ret is zero for nested blocks, otherwise the function result type.
+fn parse_block(fn_ret: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
 {
     enter(State[0].pos);
@@ -596,7 +626,13 @@ fn parse_block(fn_body: bool) -> u64
             stmt = new_node(12, tok, value, 0, 0);
         } else if k == 5 {
             stmt = parse_if();
-        } else if k == 26 && fn_body {
+            if fn_ret != 0 && fn_ret != 1 && peek_k() == 33 {
+                result = tail_if_value(stmt);
+                if result != 0 {
+                    stmt = 0;
+                }
+            }
+        } else if k == 26 && fn_ret != 0 {
             stmt = parse_tail_match();
         } else if k == 7 {
             let _wk = bump();
@@ -609,11 +645,11 @@ fn parse_block(fn_body: bool) -> u64
                 }
             }
             let first = AstNodes.len();
-            stmt = new_node(14, tok, cond, parse_block(false), inv);
+            stmt = new_node(14, tok, cond, parse_block(0), inv);
             AstNodes[stmt].e = first;
         } else if k == 25 {
             let _ak = bump();
-            stmt = new_node(17, tok, parse_block(false), 0, 0);
+            stmt = new_node(17, tok, parse_block(0), 0, 0);
         } else {
             let e = parse_expr();
             let nk = peek_k();
@@ -924,7 +960,7 @@ fn parse_generic(mi: u64, name: u64)
     AstNodes[def].ty = ret;
     AstNodes[def].f = AstNodes[0].a;
     AstNodes[0].a = def;
-    let body = parse_block(true);
+    let body = parse_block(ret);
     AstNodes[def].e = body;
 }
 
@@ -1004,7 +1040,7 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
             }
         }
     }
-    let body = parse_block(true);
+    let body = parse_block(ret);
     let _f = Fns.insert(name, mi, params, count, body, ret, req_head, ens_head, ens_tok, uses_head, self_ty, impl_id, 0, 0, first_node, AstNodes.len(), 0, is_gpu, 0, 0);
 }
 

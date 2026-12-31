@@ -200,7 +200,7 @@ fn check_expr_type(nid: u64, want: u64)
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     let got = check_expr(nid);
-    if want == 7 && got == 2 {
+    if want == 7 && got == 2 && AstNodes[nid].kind != 25 {
         as_signed(nid, false);
     } else {
         check_type(AstNodes[nid].tok, got, want);
@@ -823,9 +823,12 @@ fn expr_type(nid: u64) -> u64
     }
     if k == 25 {
         check_expr_type(AstNodes[nid].a, 3);
-        check_expr_type(AstNodes[nid].b, 3);
-        check_expr_type(AstNodes[nid].c, 3);
-        return 3;
+        let ty = check_expr(AstNodes[nid].b);
+        if ty != 2 && ty != 3 {
+            refuse(tok, "only u64 and bool `if` expressions are in the self-hosted subset");
+        }
+        check_expr_type(AstNodes[nid].c, ty);
+        return ty;
     }
     if k == 6 {
         check_expr_type(AstNodes[nid].a, 3);
@@ -1186,7 +1189,7 @@ fn check_block(blk: u64) -> bool
     let ends = check_stmts(blk);
     let result = AstNodes[blk].b;
     if result != 0 && check_expr(result) != 1 {
-        refuse(AstNodes[result].tok, "a block with a value, such as `if` as an expression, is not in the self-hosted subset");
+        refuse(AstNodes[result].tok, "a block with a value here is not in the self-hosted subset: an `if` value needs an `else` and a single expression in each arm");
     }
     close_scope(scope);
     ends
@@ -1200,7 +1203,7 @@ fn check_body(fi: u64)
     if AstNodes[body].b != 0 {
         check_expr_type(AstNodes[body].b, Fns[fi].ret);
     } else if !ends && Fns[fi].ret != 1 {
-        refuse_name(Fns[fi].name_tok, "", " can end without a result, and an `if` with a value is not in the self-hosted subset");
+        refuse_name(Fns[fi].name_tok, "", " can end without a result");
     }
 }
 

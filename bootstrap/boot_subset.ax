@@ -188,7 +188,7 @@ fn build_methods()
 //  100 Vec parameter len, 101 get: same fields as a method of a variable
 //    8 column a=name token b=key e=table f=position of the column
 //   21 vector b=items c=count                22 index b=index e=slot
-//   25 contract if a=condition b=then value c=else value
+//   25 if expression a=condition b=then value c=else value
 //   10 let a=mut b=type token c=value e=slot 11 assignment a=variable or field c=value e=slot
 //   12 return a=value|0                      13 if a=condition b=then c=else|0
 //   14 while a=condition b=body c=invariants d=outer variables written e=first body node
@@ -219,7 +219,7 @@ fn build_constructs()
     construct(5, "a string", true, false, false, false, false);
     construct(6, "`!`", true, true, true, true, true);
     construct(24, "`comptime`", true, true, true, true, true);
-    construct(25, "a contract `if` expression", true, true, true, true, true);
+    construct(25, "an `if` expression", true, true, true, true, true);
     construct(7, "a method call", true, false, false, false, false);
     construct(70, "a `gpu_apply` kernel", true, false, false, false, false);
     construct(100, "a Vec parameter length", true, false, false, false, true);
