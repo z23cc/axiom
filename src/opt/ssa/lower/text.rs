@@ -8,11 +8,18 @@ enum Piece<'a> {
 }
 
 impl<'m, 'c> FullLowerCtx<'m, 'c> {
-    /// Refuses a value that has no text. One word of an aggregate or a handle says nothing.
-    pub(super) fn check_has_text(&self, val: ValueId, span: Span) -> Result<(), String> {
+    /// Normalize a key before the backend sees a word without its table name.
+    pub(super) fn printable(&mut self, val: ValueId, span: Span) -> Result<ValueId, String> {
         match self.val_ty(val) {
             TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64 | TypeExpr::Bool | TypeExpr::Str => {
-                Ok(())
+                Ok(val)
+            }
+            ty @ TypeExpr::Key(_) => {
+                let prefix = SsaOp::ConstStr(format!("{}#", ty.display()));
+                let prefix = self.emit_ty(TypeExpr::Str, prefix, span);
+                let id = self.coerce(val, &TypeExpr::U64, span);
+                let digits = self.emit_rt("axiom_u64_to_str", &[id], TypeExpr::Str, span);
+                Ok(self.emit_rt("axiom_str_concat", &[prefix, digits], TypeExpr::Str, span))
             }
             ty => Err(format!(
                 "[TYPE_MISMATCH] line {}: a value of type `{}` has no text; print its parts, which are numbers, `bool` or `str`",
@@ -23,7 +30,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
     }
 
     fn text_of(&mut self, val: ValueId, span: Span) -> Result<ValueId, String> {
-        self.check_has_text(val, span)?;
+        let val = self.printable(val, span)?;
         let (callee, arg) = match self.val_ty(val) {
             TypeExpr::Str => return Ok(val),
             TypeExpr::F64 => ("axiom_f64_to_str", val),
@@ -47,7 +54,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 FormatPart::Lit(s) => pieces.push(Piece::Lit(s)),
                 FormatPart::Expr(e) => {
                     let val = self.lower_expr(e, env)?;
-                    self.check_has_text(val, span)?;
+                    let val = self.printable(val, span)?;
                     pieces.push(Piece::Value(val));
                 }
             }

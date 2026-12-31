@@ -303,8 +303,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 let mut pvals = Vec::with_capacity(args.len());
                 for a in args {
                     let val = self.lower_expr(&a.expr, env)?;
-                    self.check_has_text(val, span)?;
-                    pvals.push(val);
+                    pvals.push(self.printable(val, span)?);
                 }
                 self.emit_ty(TypeExpr::Unit, SsaOp::Print { args: pvals }, span);
                 return Ok(self.emit_unit(span));
