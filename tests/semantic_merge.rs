@@ -286,3 +286,128 @@ fn overlapping_match_arm_reports_change_slot_and_current_rebase_base() {
         assert_eq!(ok(&mut cli, json!({"op":"head"})), head);
     }
 }
+
+#[test]
+fn added_types_survive_restore_without_entering_function_symbols() {
+    let mut cli = open("module app\nfn keep() -> u64 { 1 }\n");
+    ok(&mut cli, json!({"op":"begin","session":"a"}));
+    ok(
+        &mut cli,
+        json!({"op":"batch","session":"a","edits":[
+            {"kind":"add_struct","name":"Point","code":"struct Point { x: u64 }"},
+            {"kind":"add_enum","name":"Color","code":"enum Color { Red, Blue }"}
+        ]}),
+    );
+    let symbols = json!({"op":"symbols","session":"a"});
+    assert_eq!(ok(&mut cli, symbols.clone())["symbols"], json!(["keep"]));
+    ok(&mut cli, json!({"op":"commit","session":"a"}));
+    let head = ok(&mut cli, json!({"op":"head"}));
+    let source = head["source"].as_str().unwrap();
+    assert!(source.contains("struct Point { x: u64 }"));
+    assert!(source.contains("enum Color { Red, Blue }"));
+
+    let checkpoint = ok(&mut cli, json!({"op":"checkpoint"}));
+    let mut restored = Sessions::default();
+    ok(
+        &mut restored,
+        json!({"op":"restore","checkpoint":checkpoint["checkpoint"]}),
+    );
+    assert_eq!(ok(&mut restored, json!({"op":"head"})), head);
+    ok(&mut restored, json!({"op":"begin","session":"a"}));
+    assert_eq!(ok(&mut restored, symbols)["symbols"], json!(["keep"]));
+}
+
+const POINT_SOURCE: &str = "module app\nstruct Point { x: u64 }\nfn keep() -> u64 { 1 }\n";
+
+fn append_point_field(cli: &mut Sessions, session: &str, field: &str) {
+    ok(cli, json!({"op":"begin","session":session}));
+    let code = format!("struct Point {{ x: u64, {field} }}");
+    ok(
+        cli,
+        json!({"op":"batch","session":session,"edits":[
+            {"kind":"replace_struct","name":"Point","code":code}
+        ]}),
+    );
+}
+
+#[test]
+fn competing_field_additions_report_the_qualified_slot() {
+    let mut cli = open(POINT_SOURCE);
+    append_point_field(&mut cli, "a", "y: u64");
+    append_point_field(&mut cli, "b", "y: bool");
+    ok(&mut cli, json!({"op":"commit","session":"a"}));
+    let head = ok(&mut cli, json!({"op":"head"}));
+    for op in ["preview", "rebase", "commit"] {
+        let reply = cli.handle(&json!({"op":op,"session":"b"}));
+        assert_eq!(reply["error"]["code"], "conflict", "{op} returned {reply}");
+        assert_eq!(reply["error"]["slot"], "Point.y", "{op} returned {reply}");
+        assert_eq!(ok(&mut cli, json!({"op":"head"})), head);
+    }
+}
+
+#[test]
+fn rebased_field_addition_replays_after_a_third_writer_commits() {
+    let mut cli = open(POINT_SOURCE);
+    append_point_field(&mut cli, "a", "y: u64");
+    append_point_field(&mut cli, "b", "z: bool");
+    append_point_field(&mut cli, "c", "w: u64");
+    ok(&mut cli, json!({"op":"commit","session":"a"}));
+    let rebased = ok(&mut cli, json!({"op":"rebase","session":"b"}));
+    assert_eq!(rebased["base_revision"], 1);
+    let draft = rebased["source"].as_str().unwrap();
+    assert!(draft.contains("y: u64") && draft.contains("z: bool") && !draft.contains("w: u64"));
+    ok(&mut cli, json!({"op":"commit","session":"c"}));
+    ok(&mut cli, json!({"op":"commit","session":"b"}));
+    let head = ok(&mut cli, json!({"op":"head"}));
+    assert_eq!(head["revision"], 3);
+    let source = head["source"].as_str().unwrap();
+    for field in ["x: u64", "y: u64", "z: bool", "w: u64"] {
+        assert_eq!(source.matches(field).count(), 1, "{source}");
+    }
+}
+
+#[test]
+fn editing_a_just_added_function_prevents_replay_across_another_addition() {
+    let mut cli = open("module app\nfn keep() -> u64 { 1 }\n");
+    for name in ["extra", "other"] {
+        ok(&mut cli, json!({"op":"begin","session":name}));
+        ok(
+            &mut cli,
+            json!({"op":"patch","session":name,"kind":"add_fn","fn_name":name,
+                "code":format!("fn {name}() -> u64 {{ 2 }}")}),
+        );
+    }
+    ok(
+        &mut cli,
+        json!({"op":"patch","session":"extra","kind":"replace_body","fn_name":"extra","code":"{ 3 }"}),
+    );
+    ok(&mut cli, json!({"op":"commit","session":"other"}));
+    let head = ok(&mut cli, json!({"op":"head"}));
+    for op in ["preview", "rebase", "commit"] {
+        let reply = cli.handle(&json!({"op":op,"session":"extra"}));
+        assert_eq!(reply["error"]["code"], "conflict", "{op} returned {reply}");
+        assert_eq!(ok(&mut cli, json!({"op":"head"})), head);
+    }
+}
+
+#[test]
+fn direct_struct_and_function_additions_merge_in_both_orders() {
+    let point = "struct Point { x: u64 }";
+    let extra = "fn extra() -> u64 { 2 }";
+    for order in [["add_struct", "add_fn"], ["add_fn", "add_struct"]] {
+        let mut cli = open("module app\nfn keep() -> u64 { 1 }\n");
+        for (op, code) in [("add_struct", point), ("add_fn", extra)] {
+            ok(&mut cli, json!({"op":"begin","session":op}));
+            ok(&mut cli, json!({"op":op,"session":op,"code":code}));
+        }
+        for session in order {
+            ok(&mut cli, json!({"op":"commit","session":session}));
+        }
+        let head = ok(&mut cli, json!({"op":"head"}));
+        assert_eq!(head["revision"], 2);
+        let source = head["source"].as_str().unwrap();
+        for item in [point, extra, "fn keep() -> u64 { 1 }"] {
+            assert_eq!(source.matches(item).count(), 1, "{order:?}: {source}");
+        }
+    }
+}
