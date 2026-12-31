@@ -238,7 +238,11 @@ impl<'a> Edits<'a> {
             .iter()
             .map(|clause| format!("\n{indent}    {clause}"))
             .collect();
-        self.replace(gap..brace, format!("{lines}\n{indent}"));
+        if self.src[gap..brace].contains('\n') {
+            self.insert(gap, lines);
+        } else {
+            self.replace(gap..brace, format!("{lines}\n{indent}"));
+        }
     }
 
     fn mode(&mut self, start: usize, old: ParamMode, new: ParamMode) -> Result<(), String> {
@@ -298,6 +302,12 @@ impl<'a> Edits<'a> {
                 .join(&format!("\n{indent}"))
         };
         if let Some(next) = next {
+            // An expression in brackets starts after them.
+            let mut first = self.token_at(next)?;
+            while first > 0 && self.tokens[first - 1].kind == TokenKind::LParen {
+                first -= 1;
+            }
+            let next = self.tokens[first].span.start;
             let indent = self.indent_at(next).to_string();
             self.insert(next, format!("{}\n{indent}", text(&indent)));
             return Ok(());
