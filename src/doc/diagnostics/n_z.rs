@@ -1,0 +1,244 @@
+use super::Entry;
+
+pub(super) const ENTRIES: &[Entry] = &[
+    Entry::new(
+        "OLD_OF_LOCAL",
+        "An expression in `old(...)` uses a local that did not exist at function entry.",
+        "Refer to an entry parameter or table, or save the local's earlier value separately.",
+    ),
+    Entry::new(
+        "OLD_OUTSIDE_CONTRACT",
+        "`old(...)` appears outside a contract clause.",
+        "Move the comparison into a contract or save the entry value in a local.",
+    ),
+    Entry::new(
+        "OLD_SHADOW",
+        "A contract binding hides a parameter referenced by `old(...)`.",
+        "Rename the contract binding so the parameter remains visible.",
+    ),
+    Entry::new(
+        "PATTERN_BINDING",
+        "A pattern requests an unavailable payload or binds a name inconsistently across alternatives.",
+        "Bind the whole variant with `as` or split the alternatives into separate arms.",
+    ),
+    Entry::new(
+        "PATTERN_SHADOW",
+        "A pattern binding hides an existing name.",
+        "Choose a fresh name and use an `if` guard to compare it with the existing value.",
+    ),
+    Entry::new(
+        "PRIVATE_FIELD_ACCESS",
+        "Code outside the defining module reads or initializes a private field.",
+        "Use a public accessor or constructor from the defining module.",
+    ),
+    Entry::new(
+        "PRIVATE_SYMBOL_ACCESS",
+        "Code refers to a private symbol from another module.",
+        "Use a public wrapper or mark the intended export `pub` in its defining module.",
+    ),
+    Entry::new(
+        "PURE_EFFECT_VIOLATION",
+        "A pure module declares an external function or a function with effects.",
+        "Move the declaration and effectful work to another module and pass in the result.",
+    ),
+    Entry::new(
+        "RECURSIVE_STRUCT",
+        "A struct contains itself by value, directly or through other fields.",
+        "Replace a field in the cycle with an opaque handle or table key.",
+    ),
+    Entry::new(
+        "RECURSIVE_TYPE_ALIAS",
+        "A type alias expands back to itself.",
+        "Break the alias cycle by naming a concrete underlying type.",
+    ),
+    Entry::new(
+        "RESERVED_SYMBOL",
+        "A declaration conflicts with a reserved name or built-in meaning.",
+        "Rename the conflicting declaration and update its references.",
+    ),
+    Entry::new(
+        "RESERVED_TYPE",
+        "A struct uses the reserved foreign pointer name `Ptr`.",
+        "Rename the struct and its uses, keeping `Ptr` for opaque foreign pointers.",
+    ),
+    Entry::new(
+        "RETURN_OUT_OF_BLOCK",
+        "A `return` would leave a block that requires an expression value.",
+        "Write the value as the block's final expression.",
+    ),
+    Entry::new(
+        "RETURN_TYPE_MISMATCH",
+        "A return or final expression gives a type the enclosing body cannot return.",
+        "Match the expected type on every path and use bare `return;` for a `par_for` turn.",
+    ),
+    Entry::new(
+        "ROUTE_FN_INVALID_HANDLER",
+        "The third argument to `HttpRouter.route_fn` is an expression or resolves to a local variable.",
+        "Pass a top-level handler by name and rename any local that hides it.",
+    ),
+    Entry::new(
+        "ROUTE_FN_SIGNATURE_MISMATCH",
+        "The route handler has the wrong parameters or return type.",
+        "Use two read parameters and a string result as in `fn handle(param: str, body: str) -> str`.",
+    ),
+    Entry::new(
+        "ROUTE_FN_UNKNOWN_HANDLER",
+        "The handler named in `HttpRouter.route_fn` is undefined.",
+        "Correct the handler name or define a top-level function with that name.",
+    ),
+    Entry::new(
+        "STATIC_METHOD_ON_INSTANCE",
+        "An instance calls a method that takes no `self` parameter.",
+        "Call it on the defining type with `Type.method(...)`.",
+    ),
+    Entry::new(
+        "TIER_BOUNDARY_VIOLATION",
+        "Client code directly calls a server function or accesses a server table.",
+        "Put the call or table access inside an explicit `@server { ... }` block.",
+    ),
+    Entry::new(
+        "TIER_SECRET_CROSSING",
+        "A server block would return a secret to the client.",
+        "Return only non-secret fields or explicitly authorize disclosure with `audit declassify(...)`.",
+    ),
+    Entry::new(
+        "TRAIT_BOUND_MISSING_METHOD",
+        "No trait bound on the type parameter provides the requested method.",
+        "Add a bound such as `T: Trait` where the trait declares that method.",
+    ),
+    Entry::new(
+        "TRAIT_BOUND_NOT_SATISFIED",
+        "A concrete type lacks a trait required by a generic call.",
+        "Implement the required trait for that type or pass a type that implements it.",
+    ),
+    Entry::new(
+        "TRAIT_MISSING_METHOD",
+        "A trait implementation omits a required method.",
+        "Add the missing method to the trait implementation with the declared signature.",
+    ),
+    Entry::new(
+        "TRAIT_SIGNATURE_MISMATCH",
+        "An implementation differs from the trait in parameters, return type or allowed effects.",
+        "Match the trait's parameter count, modes, types and result, and use only its declared effects.",
+    ),
+    Entry::new(
+        "TRAIT_UNKNOWN_METHOD",
+        "A trait implementation includes a method absent from the trait.",
+        "Move the extra method to an inherent `impl Type { ... }` block.",
+    ),
+    Entry::new(
+        "TRY_RETURN_MISMATCH",
+        "`?` cannot propagate from this context or into the declared return type.",
+        "Handle the case locally with `match` or return a compatible `Option` or `Result` with the same error type.",
+    ),
+    Entry::new(
+        "TYPE_MISMATCH",
+        "A value has the wrong type or a literal falls outside the expected range.",
+        "Use the expected type at the reported expression, converting explicitly or choosing an in-range literal.",
+    ),
+    Entry::new(
+        "UNCHECKED_COLUMN_WRITE",
+        "A bulk column write skips a check required by the column type.",
+        "Write each row in a loop so each assigned value is checked.",
+    ),
+    Entry::new(
+        "UNDECLARED_EFFECT",
+        "The function requires an effect absent from its declaration.",
+        "Add the reported effect to the function's `uses { ... }` clause.",
+    ),
+    Entry::new(
+        "UNDECLARED_FAILURE",
+        "A function raises or propagates a failure absent from its declaration.",
+        "Add the reported failure to the function's `fails { ... }` clause.",
+    ),
+    Entry::new(
+        "UNDEFINED_VAR",
+        "An indexed assignment or parallel reduction refers to an undefined variable.",
+        "Declare the collection or initialize the reduction accumulator before use.",
+    ),
+    Entry::new(
+        "UNKNOWN_EFFECT",
+        "A `uses` clause or handler names an unknown effect.",
+        "Correct the effect name or declare the custom effect before using it.",
+    ),
+    Entry::new(
+        "UNKNOWN_EFFECT_OP",
+        "A call or handler arm names an operation missing from the effect.",
+        "Use an operation declared by the effect or add the missing operation to its declaration.",
+    ),
+    Entry::new(
+        "UNKNOWN_FIELD",
+        "A field or column is unavailable on the specified type or table.",
+        "Check the receiver or literal type and use a field or column declared on it.",
+    ),
+    Entry::new(
+        "UNKNOWN_FUNCTION",
+        "A function name does not resolve to a known function.",
+        "Correct the name or bring the function definition into scope.",
+    ),
+    Entry::new(
+        "UNKNOWN_METHOD",
+        "The receiver has no method with the given name.",
+        "Check the receiver type and call a method defined for that type.",
+    ),
+    Entry::new(
+        "UNKNOWN_MODULE",
+        "A qualified name refers to a module that has not been imported.",
+        "Add `import module_name;` for the referenced module or correct the qualifier.",
+    ),
+    Entry::new(
+        "UNKNOWN_RECEIVER",
+        "The receiver name does not resolve to a known effect or table.",
+        "Correct the name before the dot or declare the intended effect or table.",
+    ),
+    Entry::new(
+        "UNKNOWN_STRUCT",
+        "A struct literal names an undefined struct.",
+        "Use the name of a declared struct or define the struct with the required fields.",
+    ),
+    Entry::new(
+        "UNKNOWN_SYMBOL",
+        "A qualified name refers to an item missing from the named module.",
+        "Correct the module or item name, or define the item in that module.",
+    ),
+    Entry::new(
+        "UNKNOWN_TABLE",
+        "A table access names an undefined table.",
+        "Correct the table name or declare the table with the required columns.",
+    ),
+    Entry::new(
+        "UNKNOWN_TRAIT",
+        "An implementation names an undefined trait.",
+        "Use the declared trait name or bring the trait declaration into scope.",
+    ),
+    Entry::new(
+        "UNKNOWN_TYPE",
+        "A signature refers to an unrecognized type.",
+        "Correct the type name or declare the missing type or type parameter.",
+    ),
+    Entry::new(
+        "UNKNOWN_TYPESTATE",
+        "A variant literal names an undefined typestate.",
+        "Correct the typestate name or declare the typestate and its variants.",
+    ),
+    Entry::new(
+        "UNKNOWN_VAR",
+        "A variable or function value is missing from the current scope.",
+        "Correct the name or introduce the binding before its use in this scope.",
+    ),
+    Entry::new(
+        "UNKNOWN_VARIANT",
+        "A literal or pattern names a variant missing from the typestate.",
+        "Use a variant declared by the named typestate or correct the typestate qualifier.",
+    ),
+    Entry::new(
+        "UNSUPPORTED_MAP_KEY",
+        "The key type is unsupported or the constructor selects a different key type.",
+        "Use a constructor matching the key type and choose `u64`, `i64`, `bool`, `str` or `Key<T>` keys.",
+    ),
+    Entry::new(
+        "VIEW_INDEX",
+        "A view index must be a read argument that is a `u64` variable or literal.",
+        "Store a computed index in a `u64` variable and pass it without `mut` or `take`.",
+    ),
+];

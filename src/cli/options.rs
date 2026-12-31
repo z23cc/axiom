@@ -156,7 +156,15 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
                 ("--json", Switch),
             ],
         ),
-        "audit" | "trace" | "repo-map" | "explain" | "superopt" => (1..=1, JSON),
+        "audit" | "trace" | "repo-map" | "superopt" => (1..=1, JSON),
+        "explain" => (
+            0..=1,
+            &[
+                ("--json", Switch),
+                ("--diagnostic", Switch),
+                ("--list", Switch),
+            ],
+        ),
         "audit-diff" => (
             2..=2,
             &[
@@ -340,17 +348,31 @@ pub(super) fn arrange(command: &str, words: &[String]) -> Result<Option<Vec<Stri
                 "search" | "show" | "contracts" | "examples" | "related" | "context"
             )
         });
+    const QUALITY: Options = &[
+        ("--json", Switch),
+        ("--stdlib", Switch),
+        ("--baseline", Text),
+    ];
+    let quality = command == "doc"
+        && matches!(
+            words.first().map(String::as_str),
+            Some("coverage" | "check" | "drift")
+        );
     // Existing paths named like verbs still accept all original export forms.
-    let query = query
-        && !(std::path::Path::new(&words[0]).exists()
-            && (words[1..]
-                .iter()
-                .all(|w| matches!(w.as_str(), "--json" | "--public-only" | "--verify"))
-                || words[1..].iter().any(|w| {
-                    matches!(w.as_str(), "-o" | "--test" | "--deny-missing-docs")
-                        || w.starts_with("-o=")
-                })));
-    let spec = if query {
+    let export = (query || quality)
+        && std::path::Path::new(&words[0]).exists()
+        && (words[1..]
+            .iter()
+            .all(|w| matches!(w.as_str(), "--json" | "--public-only" | "--verify"))
+            || words[1..].iter().any(|w| {
+                matches!(w.as_str(), "-o" | "--test" | "--deny-missing-docs")
+                    || w.starts_with("-o=")
+            }));
+    let query = query && !export;
+    let quality = quality && !export;
+    let spec = if quality {
+        Some((2..=2, QUALITY))
+    } else if query {
         Some((1..=2, QUERY))
     } else {
         syntax(command)
@@ -431,6 +453,17 @@ pub(super) fn arrange(command: &str, words: &[String]) -> Result<Option<Vec<Stri
             "needs {wanted} argument(s), but got {}",
             arguments.len()
         ));
+    }
+    if command == "explain"
+        && (seen.contains(&"--list") != arguments.is_empty()
+            || (seen.contains(&"--list") && seen.contains(&"--diagnostic")))
+    {
+        return Err("expected a file, diagnostic ID or --list".into());
+    }
+    if quality && (arguments[0] == "drift") != seen.contains(&"--baseline") {
+        return Err(
+            "doc drift requires --baseline INDEX.json. Omit it for coverage and check".into(),
+        );
     }
     if command == "doc"
         && !query

@@ -15,6 +15,14 @@ pub(super) struct TestOptions {
 
 // Consume values together with their flags. An inline value can itself look like a switch.
 pub(super) fn dispatch(cmd: &str, path: &Path, args: &[String]) -> Result<(), String> {
+    if cmd == "doc"
+        && matches!(path.to_str(), Some("coverage" | "check" | "drift"))
+        && args
+            .first()
+            .is_some_and(|s| !s.starts_with('-') || s == "--stdlib")
+    {
+        return super::doc_quality::run(path.to_str().unwrap(), &args[0], &args[1..]);
+    }
     if cmd == "doc" && args.first().is_some_and(|v| !v.starts_with('-')) {
         return super::doc_query::run(path.to_str().unwrap(), &args[0], &args[1..]);
     }

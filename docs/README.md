@@ -32,6 +32,8 @@ examples with the installed compiler.
 
 ## Decide what to check
 
+- [Look up a diagnostic and check public API documentation](doc-quality.md)
+  with `axiom explain`, `doc coverage`, `doc check` and `doc drift`.
 - **What did the compiler prove?** Read [verification and execution](verification-and-execution.md)
   to interpret proof results and replay failures. For evidence you can
   check separately, see [binary certificates and proof replay](certificates.md).

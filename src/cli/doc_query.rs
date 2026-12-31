@@ -1,7 +1,7 @@
 use crate::doc::{query::Query, Index};
 use std::path::Path;
 
-fn load(path: Option<&Path>, public_only: bool, verify: bool) -> Result<Index, String> {
+pub(super) fn load(path: Option<&Path>, public_only: bool, verify: bool) -> Result<Index, String> {
     match path {
         None => Index::standard_library(),
         Some(p) => {

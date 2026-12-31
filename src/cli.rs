@@ -4,6 +4,7 @@ mod ai;
 mod apidoc;
 mod build;
 mod devtools;
+mod doc_quality;
 mod doc_query;
 mod init;
 mod microbench;
@@ -55,6 +56,9 @@ Build & Run
       doc show|contracts|examples|related|context SYMBOL [--path FILE|DIR] [--json]
         context accepts --level summary|usage|detail|deep and --budget N.
       Queries default to the embedded standard library. Use --path with --verify for project proofs.
+      doc coverage|check <file.ax|dir|--stdlib> [--json]
+      doc drift <file.ax|dir|--stdlib> --baseline INDEX.json [--json]
+      Report public API coverage. Check fails on lint findings, drift on changes.
   axiom test         <file.ax|dir> [--jit] [--incremental] [--jobs N]
                      [--filter TEXT] [--tag TAG]... [--json FILE] [--junit FILE] [--lcov FILE]
       Match a name substring and all [tag] markers. LCOV requires the interpreter.
@@ -127,6 +131,7 @@ Bench & Sim
   axiom compare      [--arena [--quick] [--json]]
   axiom profile      <file.ax|dir> [--mem] [--no-live] [--json]
   axiom explain      <file.ax|dir> [--json]
+  axiom explain      [--diagnostic] ID [--json] | --list [--json]
   axiom superopt     <file.ax> [--json]
   axiom sim          <file.ax|dir> [--seeds 300]
                      [--seed 0x1234|sim://...] [--jit] [--json]
@@ -221,6 +226,16 @@ pub fn run() {
         }
     }
     let json_flag = args.iter().any(|a| a == "--json");
+    if cmd == "explain" {
+        match doc_quality::explain(&args[2..], json_flag) {
+            Ok(true) => return,
+            Ok(false) => (),
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        }
+    }
 
     if matches!(cmd, "mcp" | "lsp" | "sessions" | "worker") {
         let served = match (cmd, args.get(4).map(String::as_str)) {

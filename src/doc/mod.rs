@@ -3,8 +3,10 @@ use serde::{Deserialize, Serialize};
 
 pub mod budget;
 pub mod collect;
+pub mod diagnostics;
 pub mod examples;
 pub mod metadata;
+pub mod quality;
 pub mod query;
 pub(crate) mod relations;
 pub mod search;
