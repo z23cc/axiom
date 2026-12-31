@@ -5,6 +5,7 @@ use crate::backend::inc_jit::{IncrementalJitEngine, IncrementalRunResult};
 use crate::backend::worker::{self, Worker};
 use crate::json::{self, esc, Value};
 use crate::smt::VerifyStatus;
+use crate::util::own_folder::own_user;
 use crate::util::rpc;
 use crate::verify::incremental::{IncrementalCheckReport, IncrementalDb, ModuleInput};
 use std::io::{self, BufRead, BufReader, Write};
@@ -243,15 +244,6 @@ pub fn run_worker(cache_dir: Option<&Path>) -> std::io::Result<()> {
     })
 }
 
-#[cfg(unix)]
-fn own_user() -> u32 {
-    extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: only returns the user of this process.
-    unsafe { geteuid() }
-}
-
 /// The user who runs the program at the other end.
 #[cfg(target_os = "linux")]
 fn user_of(client: &UnixStream) -> io::Result<u32> {
@@ -420,6 +412,9 @@ pub fn try_query_daemon(socket_path: &Path, request_json: &str) -> Option<String
         return None;
     }
     let mut stream = UnixStream::connect(socket_path).ok()?;
+    if user_of(&stream).ok()? != own_user() {
+        return None;
+    }
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     stream.write_all(request_json.as_bytes()).ok()?;

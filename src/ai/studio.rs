@@ -7,11 +7,10 @@ use crate::parser::parse_module;
 use crate::smt::VerifyStatus;
 use crate::tier_split::split_fullstack;
 use crate::util::http::{self, Request};
+use crate::util::own_folder::Scratch;
 use std::collections::BTreeSet;
-use std::fs::DirBuilder;
 use std::io;
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -99,14 +98,14 @@ impl Studio {
             let page = STUDIO_HTML.as_bytes();
             return http::respond(stream, "200 OK", "text/html; charset=utf-8", page);
         }
-        let folder = std::env::temp_dir().join(format!("axiom_studio_{}", secret()?));
-        DirBuilder::new().mode(0o700).create(&folder)?;
-        let work = format!("{} {}\n{}", request.path, folder.display(), request.body);
+        let folder = Scratch::new().map_err(io::Error::other)?;
+        let place = folder.path().display();
+        let work = format!("{} {place}\n{}", request.path, request.body);
         let one = self.work.lock().unwrap_or_else(|e| e.into_inner());
         // A native program can leave processes behind. They end with the worker.
         let outcome = Worker::new(vec!["studio".into()]).ask(&work, Some(worker::REQUEST));
         drop(one);
-        let _ = std::fs::remove_dir_all(&folder);
+        drop(folder);
         let reply = outcome.into_json();
         http::respond(stream, "200 OK", "application/json", reply.as_bytes())
     }

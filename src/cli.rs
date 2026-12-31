@@ -42,7 +42,7 @@ Build & Run
   axiom split        <file.ax|dir> [-o dist_dir]
   axiom serve        <file.ax|dir> [--port 8787] [--db ./axiom_durable.db]
   axiom studio       [--port 8080]
-  axiom daemon       [--socket /tmp/axiomd.sock] [--cache-dir <dir>]
+  axiom daemon       [--socket <path>] [--cache-dir <dir>]
   axiom bootstrap    [bootstrap/axiomc_self.ax]
   axiom inspect-debug <binary> [--pc 0x...] [--json]
 
@@ -237,9 +237,14 @@ pub fn run() {
     if cmd == "daemon" {
         #[cfg(unix)]
         {
-            let sock = flag_val(&args, "--socket").unwrap_or_else(|| "/tmp/axiomd.sock".into());
+            let sock = match flag_val(&args, "--socket") {
+                Some(sock) => Ok(PathBuf::from(sock)),
+                None => crate::util::own_folder::own_folder()
+                    .map(|dir| dir.join("axiomd.sock"))
+                    .map_err(|e| format!("{e}; choose another place with --socket")),
+            };
             let cache_dir = flag_val(&args, "--cache-dir").map(PathBuf::from);
-            if let Err(e) = crate::daemon::run_daemon(Path::new(&sock), cache_dir) {
+            if let Err(e) = sock.and_then(|sock| crate::daemon::run_daemon(&sock, cache_dir)) {
                 eprintln!("daemon error: {}", e);
                 process::exit(1);
             }
