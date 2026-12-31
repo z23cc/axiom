@@ -344,6 +344,18 @@ contracts and effects keep the full check. The optimization covers read-only
 parameters, integer and boolean literals, unary and binary operators, and
 direct calls to functions in the same linked program.
 
+### Replay nested scalar calls
+
+```sh
+python3 -B bench/performance/session_call_graphs.py /tmp/axiom-before /tmp/axiom-after --seeds 32
+```
+
+Each seed generates 20 functions with acyclic nested calls and 12 transactions.
+Every transaction tries four invalid argument lists or expressions, each
+followed by a valid retry. The driver maintains its own expected source,
+write set and revision, checks rejection codes, then compares every parsed
+reply between builds. This is a correctness check without timing thresholds.
+
 ### Compare pattern checks during edits
 
 ```sh

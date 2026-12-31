@@ -1,0 +1,99 @@
+"""Replay deterministic nested-call edits against two session binaries."""
+
+import argparse
+import json
+import random
+import subprocess
+
+
+def workload(seed):
+    rng = random.Random(seed)
+    functions = ["fn f0(n: u64) -> u64 { n + 1 }\n"]
+    for i in range(1, 20):
+        functions.append(
+            f"fn f{i}(n: u64) -> u64 {{ f{rng.randrange(i)}(f{rng.randrange(i)}(n)) + {i} }}\n"
+        )
+
+    def source():
+        return "module app\n" + "".join(functions)
+
+    yield {"op": "open", "source": source()}, {"revision": 0}
+    for revision in range(12):
+        session = str(revision)
+        yield {"op": "begin", "session": session}, {"base_revision": revision}
+        writes = set()
+        for _ in range(4):
+            index = rng.randrange(1, len(functions))
+            callee = f"f{rng.randrange(index)}"
+            wrong = rng.choice(["true", "n,n", "", "missing(n)", "!n", "n + false"])
+            for valid, arg in [(False, wrong), (True, f"n + {rng.randrange(100000)}")]:
+                body = f"{{ {callee}({callee}({arg})) + 1 }}"
+                if valid:
+                    writes.add(f"f{index}")
+                    functions[index] = f"fn f{index}(n: u64) -> u64 {body}\n"
+                yield (
+                    {
+                        "op": "patch",
+                        "session": session,
+                        "kind": "replace_body",
+                        "fn_name": f"f{index}",
+                        "code": body,
+                    },
+                    {"ok": valid},
+                )
+                yield (
+                    {"op": "impact", "session": session},
+                    {"ok": True, "writes": sorted(writes)},
+                )
+                yield {"op": "read", "session": session}, {"source": source()}
+        yield {"op": "preview", "session": session}, {"ok": True}
+        yield {"op": "commit", "session": session}, {"revision": revision + 1}
+    yield {"op": "head"}, {"revision": 12, "source": source()}
+
+
+def replay(binary, steps, seed):
+    run = subprocess.run(
+        [binary, "sessions"],
+        input="".join(json.dumps(req) + "\n" for req, _ in steps),
+        text=True,
+        stdout=subprocess.PIPE,
+        timeout=120,
+        check=True,
+    )
+    replies = [json.loads(line) for line in run.stdout.splitlines()]
+    if len(replies) != len(steps):
+        raise RuntimeError(
+            f"{binary}, seed {seed}: expected {len(steps)} replies, got {len(replies)}"
+        )
+    for index, ((req, expected), reply) in enumerate(zip(steps, replies)):
+        if any(reply.get(k) != v for k, v in expected.items()) or (
+            req["op"] == "patch"
+            and not expected["ok"]
+            and reply["error"]["code"] != "rejected"
+        ):
+            raise RuntimeError(
+                f"{binary}, seed {seed}, step {index}: {req} expected {expected}, got {reply}"
+            )
+    return replies
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("before")
+    parser.add_argument("after")
+    parser.add_argument("--seeds", type=int, default=10)
+    args = parser.parse_args()
+    if args.seeds < 1:
+        parser.error("seeds must be positive")
+    count = 0
+    for seed in range(args.seeds):
+        steps = list(workload(seed))
+        before = replay(args.before, steps, seed)
+        after = replay(args.after, steps, seed)
+        for i, (left, right) in enumerate(zip(before, after)):
+            if left != right:
+                raise RuntimeError(
+                    f"seed {seed}, step {i}: {steps[i][0]}: {left} != {right}"
+                )
+        count += len(steps)
+    print(json.dumps({"seeds": args.seeds, "matching_replies": count}))
