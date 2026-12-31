@@ -33,6 +33,7 @@ pub struct SessionHub {
     pub(crate) require_tests: bool,
     workspace: Arc<OnceLock<Workspace>>,
     pending: Arc<Pending>,
+    unguarded_tests: Arc<Mutex<()>>,
     #[cfg(unix)]
     durable: Option<Arc<Durable>>,
 }
@@ -59,6 +60,7 @@ impl SessionHub {
             require_tests: false,
             workspace: Arc::new(workspace),
             pending: Default::default(),
+            unguarded_tests: Default::default(),
             durable: Some(Arc::new(Durable {
                 store,
                 initialize: Default::default(),
@@ -80,45 +82,56 @@ impl SessionHub {
     fn commit(
         &self,
         workspace: &Workspace,
-        tx: Transaction,
+        mut tx: Transaction,
         expected_head: Option<u64>,
         expected_digest: Option<&str>,
         commit_id: Option<&str>,
     ) -> Result<Snapshot, Value> {
-        let tested_digest;
-        let (head, digest) = if self.require_tests {
-            // Check the head guard before draft validation and the digest before user code.
-            let current = workspace
-                .capture(&tx, expected_head)
-                .map_err(commit_error)?;
-            let candidate = tx.prepare(&current, None).map_err(commit_error)?.snapshot;
-            check_digest(&candidate, expected_digest).map_err(commit_error)?;
-            let report = run_tests(&candidate)?;
-            if report["success"] != true {
-                return Err(error(
-                    "tests_failed",
-                    "expected a nonempty suite of passing tests",
-                ));
+        let persist = |snapshot: &mut Snapshot| {
+            if let Some(id) = commit_id {
+                *snapshot = snapshot.with_receipt(id);
             }
-            // Pin both the parent and the tested bytes. A concurrent commit must
-            // never cause an automatic replay onto an untested head.
-            tested_digest = candidate.content_digest().to_owned();
-            (
-                Some(current.snapshot.revision()),
-                Some(tested_digest.as_str()),
-            )
-        } else {
-            (expected_head, expected_digest)
+            self.persist(snapshot)
         };
-        workspace
-            .publish(tx, head, |snapshot| {
-                check_digest(snapshot, digest)?;
-                if let Some(id) = commit_id {
-                    *snapshot = snapshot.with_receipt(id);
-                }
-                self.persist(snapshot)
-            })
-            .map_err(commit_error)
+        if !self.require_tests {
+            return workspace
+                .publish(tx, expected_head, |snapshot| {
+                    check_digest(snapshot, expected_digest)?;
+                    persist(snapshot)
+                })
+                .map_err(commit_error);
+        }
+
+        // Queue before capture so each unguarded writer tests its merged candidate once.
+        let _turn = expected_head.is_none().then(|| {
+            self.unguarded_tests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
+        let current = workspace
+            .capture(&tx, expected_head)
+            .map_err(commit_error)?;
+        let draft = tx.draft.take();
+        let mut candidate = tx.prepare(&current, draft).map_err(commit_error)?;
+        check_digest(&candidate.snapshot, expected_digest).map_err(commit_error)?;
+        let report = run_tests(&candidate.snapshot)?;
+        if report["success"] != true {
+            return Err(error(
+                "tests_failed",
+                "expected a nonempty suite of passing tests",
+            ));
+        }
+
+        // A guarded writer can win during testing. Never replay a tested candidate.
+        let mut head = workspace.head.lock().expect("workspace lock poisoned");
+        let expected = current.snapshot.revision();
+        let actual = head.snapshot.revision();
+        if actual != expected {
+            return Err(commit_error(CommitError::StaleHead { expected, actual }));
+        }
+        persist(&mut candidate.snapshot).map_err(commit_error)?;
+        *head = candidate;
+        Ok(head.snapshot.clone())
     }
 
     /// Start a connection with its own session names and uncommitted drafts.

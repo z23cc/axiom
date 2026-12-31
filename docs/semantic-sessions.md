@@ -480,7 +480,10 @@ a test. A failed check, a test without checks, or a suite with no tests
 returns `tests_failed`. Worker errors return `test_error`. Both leave the
 published revision unchanged and consume the committing session.
 
-If another commit wins while the tests run, even an unguarded commit
+Unguarded commits queue before choosing a parent and take turns testing
+and publishing. Readers and commits with an explicit parent can proceed
+during a test. The server publishes only the candidate it tested.
+If a guarded commit wins while the tests run, even an unguarded commit
 returns `stale_head`. Start a new transaction to test the new combination.
 This policy applies to every connection on that server. Specify the flag
 again on restart. Opening or restoring a baseline does not execute its

@@ -190,12 +190,19 @@ or measure agent token cost.
 On Unix, run `python3 bench/performance/mcp_collaboration.py target/debug/axiom --clients 10`.
 Use 2 to 32 clients. Each starts a separate stdio bridge to a temporary
 persistent server with mandatory tests. Entry functions are added serially.
-Every client then observes its own function and previews a unique test on
-the same revision. The timed interval covers concurrent guarded commits,
-rebuilding stale drafts, automatic suite execution and checking receipts.
-The output reports elapsed milliseconds, total stale retries and the final
-revision and digest. Publication order can change the digest. This measures
-contention among scripted clients without model calls or external services.
+Each client observes its own function and prepares a unique test.
+The timed interval includes publishing, stale retries and mandatory tests.
+
+- `--mode guarded` (default) previews against a common parent before timing
+  and races conditional commits with receipts.
+- `--mode coordinated` takes turns previewing and committing with receipts
+  inside the timed interval.
+- `--mode automatic` sends concurrent unguarded commits without previews
+  or receipts. The server chooses and tests each combined candidate.
+
+Compare the same mode across builds. Each run checks the final suite and
+reports retries, milliseconds, revision and digest. Order can change the digest.
+These scripted clients make no model calls.
 
 
 ## Incremental semantic verification

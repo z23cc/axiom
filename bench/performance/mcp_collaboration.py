@@ -69,7 +69,7 @@ def connect(stack, path):
     return call
 
 
-def measure(axiom, count):
+def measure(axiom, count, mode="guarded"):
     with tempfile.TemporaryDirectory(dir="/tmp") as root, ExitStack() as stack:
         path = str(Path(root) / "s")
         server = launch(
@@ -122,14 +122,27 @@ def measure(axiom, count):
         # Capture every initial guard before any writer starts publishing.
         for i in range(count):
             check(stage(i) == count, "unexpected initial base")
-        previews = [call("preview", session="a") for call in clients]
+        previews = (
+            [call("preview", session="a") for call in clients]
+            if mode == "guarded"
+            else []
+        )
 
         def publish(i):
             call = clients[i]
             for attempt in range(count):
                 if attempt:
                     stage(i)
-                preview = call("preview", session="a") if attempt else previews[i]
+                if mode == "automatic":
+                    result = call("commit", session="a")
+                    if result["ok"]:
+                        return result["revision"], attempt
+                    continue
+                preview = (
+                    call("preview", session="a")
+                    if attempt or not previews
+                    else previews[i]
+                )
                 result = call(
                     "commit",
                     session="a",
@@ -148,7 +161,8 @@ def measure(axiom, count):
             raise RuntimeError("more stale revisions than competing writers")
 
         start = time.perf_counter()
-        with ThreadPoolExecutor(count) as pool:
+        # A single coordinator can delay preview until each prepared draft's turn.
+        with ThreadPoolExecutor(1 if mode == "coordinated" else count) as pool:
             results = list(pool.map(publish, range(count)))
         elapsed = time.perf_counter() - start
         check(
@@ -158,10 +172,15 @@ def measure(axiom, count):
         head = clients[0]("head")
         check(
             head["revision"] == 2 * count
-            and head["source"].count('test "') == count + 1,
+            and head["source"].count('test "') == count + 1
+            and all(
+                f'test "check{i}" {{ assert(double{i}(5) == 10); }}' in head["source"]
+                for i in range(count)
+            ),
             "incorrect final revision or suite size",
         )
         return {
+            "mode": mode,
             "clients": count,
             "revision": head["revision"],
             "digest": head["digest"],
@@ -174,5 +193,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("axiom")
     parser.add_argument("--clients", type=int, default=10, choices=range(2, 33))
+    parser.add_argument(
+        "--mode", choices=("guarded", "coordinated", "automatic"), default="guarded"
+    )
     args = parser.parse_args()
-    print(json.dumps(measure(args.axiom, args.clients)))
+    print(json.dumps(measure(args.axiom, args.clients, args.mode)))
