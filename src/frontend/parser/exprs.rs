@@ -1149,7 +1149,14 @@ impl Parser {
                 self.next_made_up = inner.next_made_up;
                 self.height = self.height.max(inner.height);
                 parts.push(FormatPart::Expr(e));
-            } else if chars[i] == '}' && i + 1 < chars.len() && chars[i + 1] == '}' {
+            } else if chars[i] == '}' {
+                if chars.get(i + 1) != Some(&'}') {
+                    return Err(ParseError {
+                        message: "unmatched '}' in format string: use '}}' for a literal '}'"
+                            .into(),
+                        span: self.format_positions[&span.start][i],
+                    });
+                }
                 cur.push('}');
                 i += 2;
             } else {

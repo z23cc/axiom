@@ -77,7 +77,9 @@ impl Parser {
                         tail = end_with_if(&mut stmts, stmt);
                         break;
                     }
-                    if !self.eat(&TokenKind::Semi) && has_value(&stmt) {
+                    if !self.eat(&TokenKind::Semi)
+                        && (has_value(&stmt) || self.check(&TokenKind::Question))
+                    {
                         self.expect_no_operator_after("if")?;
                     }
                     stmts.push(stmt);
@@ -168,6 +170,7 @@ impl Parser {
         if !matches!(
             next.kind,
             TokenKind::Minus
+                | TokenKind::Question
                 | TokenKind::LParen
                 | TokenKind::LBracket
                 | TokenKind::Pipe

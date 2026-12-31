@@ -146,7 +146,7 @@ impl Parser {
             let local = token.span;
             token.span = locate(local);
             if let TokenKind::Str(text) = &token.kind {
-                if prefix == Some(local.start) && text.contains('{') {
+                if prefix == Some(local.start) && text.contains(['{', '}']) {
                     let mut positions = Vec::new();
                     let mut line = local.line;
                     let mut col = local.col + 1;
