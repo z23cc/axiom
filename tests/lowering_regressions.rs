@@ -961,7 +961,7 @@ fn test_json_and_channels() -> u64 uses { Task } {
     let rp: Packet = cp.recv();
     let m1 = memo_doc(1);
     let m2 = memo_doc(1);
-    let Json = 3;
+    if true { let Json = 3; assert(Json == 3); }
     let ds = Json.parse("{}");
     let mut cval = new C { x: 1 };
     let _cs = C.set(mut cval);

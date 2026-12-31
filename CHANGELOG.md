@@ -4,6 +4,7 @@
 
 ### Moving existing programs
 
+- A call such as `Foo.val()` is ambiguous when `Foo` names both a local binding and a type with an associated function `val`. Rename the local and update its instance calls.
 - Rename types and generic parameters that reuse built-in type names. Nested generic implementations must match the complete receiver type.
 - Closure result inference includes explicit returns. Typed tuple bindings retain element refinements on updates.
 - Generic specialization, contract comparisons and editor renames distinguish source bindings from compiler-generated names.

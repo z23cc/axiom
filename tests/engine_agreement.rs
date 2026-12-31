@@ -1503,20 +1503,20 @@ fn a_name_ends_with_its_block() {
         ("arena { let double = |x| x * 5; } double(2)", 4),
         // A loop variable that has the name of a type.
         (
-            "for One in [new Ten { x: 10 }] { let k = One.val(); } One.val()",
+            "for One in [new Ten { x: 10 }] { let k = One.read(); } One.val()",
             1,
         ),
         ("for One in [new Ten { x: 10 }] { break; } One.val()", 1),
         ("for One in [new Ten { x: 10 }] { continue; } One.val()", 1),
-        // Two variables that have the name of a type.
+        // The type has no associated read function, so the local is unambiguous.
         (
-            "let One = new Ten { x: 10 }; let a = One.val();
-             let One = new Ten { x: 42 }; a * 100 + One.val()",
+            "let One = new Ten { x: 10 }; let a = One.read();
+             let One = new Ten { x: 42 }; a * 100 + One.read()",
             1042,
         ),
         (
-            "let a = if true { let One = new Ten { x: 10 }; One.val() } else { 0 };
-             let b = if true { let One = new Ten { x: 42 }; One.val() } else { 0 };
+            "let a = if true { let One = new Ten { x: 10 }; One.read() } else { 0 };
+             let b = if true { let One = new Ten { x: 42 }; One.read() } else { 0 };
              a * 100 + b",
             1042,
         ),
@@ -1527,14 +1527,14 @@ fn a_name_ends_with_its_block() {
                  struct One {{ x: u64 }}
                  impl One {{ fn val() -> u64 {{ 1 }} }}
                  struct Ten {{ x: u64 }}
-                 impl Ten {{ fn val(self) -> u64 {{ self.x }} }}
+                 impl Ten {{ fn read(self) -> u64 {{ self.x }} }}
                  fn double(x: u64) -> u64 {{ x * 2 }}
                  fn main() -> u64 {{ {body} }}"
             ),
             value,
         );
     }
-    // The outer `S` has a method of `Op`, and the inner one, a number, the method of the type.
+    // The outer value calls an instance method, the inner block calls the type.
     agree(
         "module names
          enum Op { Inc, Dec }
@@ -1542,8 +1542,8 @@ fn a_name_ends_with_its_block() {
          struct S { q: u64 }
          impl S { fn go(n: u64) -> u64 { n * 100 } }
          fn main() -> u64 {
-             let S = Op.Inc;
-             S.go(5) + if true { let S = 3; S.go(S) } else { 0 }
+             let op = Op.Inc;
+             op.go(5) + if true { let n = 3; S.go(n) } else { 0 }
          }",
         306,
     );
@@ -2978,9 +2978,8 @@ fn a_qualified_call_survives_a_loop_or_closure_binding() {
     }
 }
 
-/// `Foo.f()` is the method of the variable `Foo` if it has one, and else the one of the struct.
 #[test]
-fn a_variable_with_the_name_of_a_struct_hides_only_the_methods_it_has() {
+fn instance_and_associated_calls_keep_distinct_receivers() {
     let program = |body: &str| {
         format!(
             "module m
@@ -3002,20 +3001,19 @@ fn a_variable_with_the_name_of_a_struct_hides_only_the_methods_it_has() {
             "if false { let Foo = 123; } let p = Foo.make(7); let x = p.v; m::x(x)",
             21,
         ),
-        ("let Foo = [1, 2]; Foo.len()", 2),
-        ("let Foo = 123; let p = Foo.make(7); p.v + Foo", 130),
+        ("let items = [1, 2]; items.len()", 2),
+        ("let n = 123; let p = Foo.make(7); p.v + n", 130),
         (
-            "let Foo = new Bar { v: 40 }; let p = Foo.make(5); p.v + Foo.val()",
+            "let bar = new Bar { v: 40 }; let p = Foo.make(5); p.v + bar.val()",
             45,
         ),
     ] {
         engines::agree_in(&program(body), &[], value);
     }
 
-    // The interpreter calls the method of the struct for the second variable.
     let twice = "let mut r = 0; if true { let Foo = 9; r = Foo; }
-        let Foo = new Bar { v: 40 }; let p = Foo.make(5); r + p.v + Foo.val()";
-    runs(&program(twice), &ALL[1..], "54");
+        let bar = new Bar { v: 40 }; let p = Foo.make(5); r + p.v + bar.val()";
+    agree(&program(twice), 54);
 }
 
 /// A literal on the right of a struct with a `Drop` impl does not take its drop away.

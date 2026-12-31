@@ -601,7 +601,7 @@ fn checker_rejects_builtin_collisions_and_impure_memoization() {
 }
 
 #[test]
-fn parameter_named_after_a_struct_uses_its_own_receiver_type() {
+fn instance_and_associated_trait_methods_have_distinct_receiver_types() {
     assert_claim(
         "struct S { a: u64 }
          struct R { a: u64 }
@@ -609,7 +609,7 @@ fn parameter_named_after_a_struct_uses_its_own_receiver_type() {
          trait B { fn get(self) -> u64; }
          impl A for S { fn get() -> i64 { -1 } }
          impl B for R { fn get(self) -> u64 { 1 } }
-         fn f(S: R) -> u64 CLAIM { let d = S.get(); if d >= 0 { 1 } else { 2 } }",
+         fn f(row: R) -> u64 CLAIM { let d = row.get(); if d >= 0 { 1 } else { 2 } }",
         "r == 1",
         Proven,
     );

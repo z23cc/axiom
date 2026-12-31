@@ -365,3 +365,47 @@ fn a_scalar_cannot_redirect_a_call_to_an_outer_callback_or_function() {
         assert!(out.trim_end().ends_with("=> 9"), "{out}");
     }
 }
+
+#[test]
+fn an_associated_call_cannot_switch_targets_with_the_local_type() {
+    let declarations = "module m
+        struct Foo { v: u64 }
+        impl Foo { fn val() -> u64 { 1 } }
+        struct Bar { v: u64 }
+        impl Bar { fn val(self) -> u64 { self.v } }";
+    for body in [
+        "fn main()->u64 { let Foo = 123; Foo.val() }",
+        "fn main()->u64 { let Foo = new Bar { v: 40 }; Foo.val() }",
+        "fn f(Foo: Bar)->u64 { Foo.val() }",
+        "fn f()->u64 { let Foo = [1]; Foo.val() }",
+    ] {
+        let report = check(&format!("{declarations}\n{body}"), 2);
+        let error = &report["tier0_diagnostics"][0];
+        assert_eq!(error["code"], "AMBIGUOUS_CALL", "{report}");
+        assert!(error["message"].as_str().unwrap().contains("Foo.val"));
+    }
+    let source = format!(
+        "{declarations}\nfn main()->u64 {{let bar = new Bar {{v:40}}; Foo.val()+bar.val()}}"
+    );
+    let (out, _) = support::cli(&source, &["run"], 0);
+    assert!(out.trim_end().ends_with("=> 41"), "{out}");
+}
+
+#[test]
+fn a_shadowed_stdlib_call_reports_the_conflict_at_the_receiver() {
+    let source = r#"module m
+fn main()->u64 {
+    let Json = 3;
+    let d = Json.parse("{}");
+    d.len()
+}"#;
+    let report = check(source, 2);
+    let errors = report["tier0_diagnostics"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{report}");
+    assert_eq!(errors[0]["code"], "AMBIGUOUS_CALL");
+    assert_eq!(errors[0]["line"], 4);
+    assert!(errors[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Json.parse"));
+}

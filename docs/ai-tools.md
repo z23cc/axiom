@@ -125,6 +125,11 @@ Avoid naming methods after built-in operations or variants on the same type.
 A non-callable local cannot double as a function name at a call site.
 Use a qualified call such as `lib::total(total)` or rename the variable.
 
+If `Foo` declares an associated function `val()`, keep `Foo` free of local
+bindings at every `Foo.val()` call. Rename the local to `item`, then use
+`Foo.val()` for the associated function and `item.val()` for the instance
+method. This rule also applies to parameters and loop bindings.
+
 In a `par_for` body, use `return;` to finish just the current iteration.
 Use `match` to handle errors there. Use a sequential loop if a value
 or error must return directly from the surrounding function.

@@ -372,6 +372,38 @@ impl Checker<'_> {
                 builtin_ty
             }
             other => {
+                if let Some(mf) = self
+                    .impl_methods
+                    .get(&(other.to_string(), method.clone()))
+                    .cloned()
+                {
+                    if mf.params.first().is_none_or(|p| p.name != "self") {
+                        if env.contains_key(other) {
+                            self.error(
+                                "AMBIGUOUS_CALL",
+                                &f.name,
+                                *span,
+                                format!("`{other}.{method}` names an associated function but `{other}` is also a local binding"),
+                                vec![format!("rename the local binding `{other}` and use the new name for instance calls")],
+                            );
+                            // Keep downstream field and method checks on the declared type.
+                            return mf.ret_ty;
+                        }
+                        let cname = format!("{}.{}", other, method);
+                        return self.check_callable_invocation(
+                            &cname,
+                            &mf,
+                            None,
+                            &mf.params,
+                            args,
+                            *span,
+                            f,
+                            active_tier,
+                            env,
+                            in_contract,
+                        );
+                    }
+                }
                 if let Some(vinfo) = env.get(other).cloned() {
                     if (method == "drop" || method == "__drop")
                         && self.custom_drop(&vinfo.ty).is_some()
@@ -587,27 +619,6 @@ impl Checker<'_> {
                                 in_contract,
                             );
                         }
-                    }
-                }
-                if let Some(mf) = self
-                    .impl_methods
-                    .get(&(other.to_string(), method.clone()))
-                    .cloned()
-                {
-                    if mf.params.first().is_none_or(|p| p.name != "self") {
-                        let cname = format!("{}.{}", other, method);
-                        return self.check_callable_invocation(
-                            &cname,
-                            &mf,
-                            None,
-                            &mf.params,
-                            args,
-                            *span,
-                            f,
-                            active_tier,
-                            env,
-                            in_contract,
-                        );
                     }
                 }
                 if let Some(eff_def) = self.effects.get(other).cloned() {
