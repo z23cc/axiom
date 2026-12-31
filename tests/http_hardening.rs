@@ -380,6 +380,20 @@ fn router(serve: &str) -> String {
     )
 }
 
+/// Nobody listens on `port` any more. A process that another test starts has a copy of each socket of
+/// this one until its program is loaded, so the first try can still find a listener that is closed.
+fn assert_closed(port: u16) {
+    let start = Instant::now();
+    let refused = || {
+        let socket = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), TIMEOUT);
+        socket.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+    };
+    while !refused() {
+        assert!(start.elapsed() < TIMEOUT, "a server is left");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Runs a program in this process, calls `during` while it serves, and checks that nothing is left.
 fn jit_server<T>(start: &str, during: impl FnOnce(u16) -> T) -> Result<u64, String> {
     let gate = Gate::new();
@@ -393,7 +407,7 @@ fn jit_server<T>(start: &str, during: impl FnOnce(u16) -> T) -> Result<u64, Stri
     let result = run.join().unwrap();
     assert!(start.elapsed() < Duration::from_secs(5), "{result:?}");
     drop(clients);
-    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    assert_closed(port);
     if let Ok(value) = result {
         assert_eq!(value, u64::from(port));
     }
@@ -486,7 +500,7 @@ fn a_server_that_a_jit_handler_starts_while_main_ends_is_stopped_too() {
         assert_eq!(status, 200);
         let second: u16 = second.parse().unwrap();
         assert_ne!(second, 0);
-        assert!(TcpStream::connect(("127.0.0.1", second)).is_err());
+        assert_closed(second);
     }
 }
 
