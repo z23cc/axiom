@@ -37,6 +37,8 @@ jobs:
         run: |
           cargo build --locked --bin axiom
           AXIOM="$PWD/target/debug/axiom" bash packages/example/verify.sh
+      - name: Check generated agent primer
+        run: target/debug/axiom primer | diff -u docs/primer.md -
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy

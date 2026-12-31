@@ -466,16 +466,32 @@ pub struct ContextPack {
     pub skeleton: String,
 }
 
-/// An item without bodies, under a comment with its hash and `tag`.
-fn outline(m: &Module, item: &Item, csg: &SemanticGraph, tag: &str) -> String {
+/// An outline with at most one selected implementation.
+fn outline(
+    m: &Module,
+    item: &Item,
+    csg: &SemanticGraph,
+    tagged: bool,
+    focus: Option<&(&Item, String)>,
+) -> String {
     let node = match item {
         Item::Impl(im) => csg.nodes.get(&format!("impl::{}", im.target_ty)),
         _ => fmt::item_name(item).and_then(|name| csg.nodes.get(name)),
     };
+    let selected = focus.filter(|(it, _)| std::ptr::eq(*it, item));
+    let tag = if tagged || selected.is_some() {
+        " [FOCUS]"
+    } else {
+        ""
+    };
     let head = node.map_or(String::new(), |node| {
         format!("// {}{tag}\n", node.short_hash())
     });
+    if let Some((_, name)) = selected {
+        return format!("{head}{}\n", expand(m, item, name));
+    }
     let body = match item {
+        Item::Fn(_) if focus.is_some() => ";",
         Item::Fn(_) => " { /* ... */ }",
         _ => "",
     };
@@ -483,6 +499,120 @@ fn outline(m: &Module, item: &Item, csg: &SemanticGraph, tag: &str) -> String {
 }
 
 pub fn build_context_pack(m: &Module) -> ContextPack {
+    module_pack(m, None)
+}
+
+fn focus_name(focus: &str) -> String {
+    match focus.rsplit_once('.') {
+        Some((ty, method)) => format!("{}__{method}", ty.split('<').next().unwrap_or(ty)),
+        None => focus.to_string(),
+    }
+}
+
+fn expand(m: &Module, item: &Item, name: &str) -> String {
+    match item {
+        Item::Impl(im) => fmt::format_impl(im, |f| {
+            format!(
+                "{}__{}",
+                last_name(im.target_ty.split('<').next().unwrap_or_default()),
+                f.name
+            ) == name
+        }),
+        _ => format!("{}{}", fmt::visibility(m, item), fmt::format_item(item)),
+    }
+}
+
+fn resolve_focus<'a>(m: &'a Module, focus: &str) -> Result<(&'a Item, String), String> {
+    let name = focus_name(focus);
+    let mut matches = m
+        .items
+        .iter()
+        .filter(|it| matches!(it, Item::Fn(_) | Item::Impl(_)))
+        .flat_map(|it| {
+            declared(it)
+                .into_iter()
+                .filter(|d| d.name == name || d.method.as_deref() == Some(&name))
+                .map(move |d| (it, d.name))
+        });
+    let found = matches
+        .next()
+        .ok_or_else(|| format!("function not found: {focus}"))?;
+    if matches.next().is_some() {
+        return Err(format!("ambiguous function: {focus}"));
+    }
+    Ok(found)
+}
+
+pub fn focused_context_pack(m: &Module, focus: &str) -> Result<ContextPack, String> {
+    Ok(module_pack(m, Some(resolve_focus(m, focus)?)))
+}
+
+/// Keep the CSG hashes and budget accounting, projecting compound symbols before slicing.
+pub fn focused_slice(
+    m: &Module,
+    focus: &str,
+    budget: usize,
+) -> Result<crate::csg::ContextSlice, String> {
+    let (target, name) = resolve_focus(m, focus)?;
+    let mut graph = SemanticGraph::build(m);
+    let key = match target {
+        Item::Impl(im) => format!("impl::{}", im.target_ty),
+        _ => name.clone(),
+    };
+    let mut implementations: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for item in &m.items {
+        match item {
+            Item::Impl(im) => {
+                let text = if std::ptr::eq(item, target) {
+                    expand(m, item, &name)
+                } else {
+                    fmt::outline(m, item)
+                };
+                implementations
+                    .entry(format!("impl::{}", im.target_ty))
+                    .or_default()
+                    .push(text);
+            }
+            Item::Test(t) => {
+                if let Some(node) = graph.nodes.get_mut(&format!("test::{}", t.name)) {
+                    node.full_canonical = fmt::outline(m, item);
+                }
+            }
+            _ => (),
+        }
+    }
+    for (id, parts) in implementations {
+        if let Some(node) = graph.nodes.get_mut(&id) {
+            node.full_canonical = parts.join("\n");
+        }
+    }
+    let callers: Vec<_> = graph
+        .nodes
+        .values()
+        .filter(|n| matches!(n.kind.as_str(), "fn" | "impl") && n.deps.contains(&key))
+        .map(|n| n.name.clone())
+        .collect();
+    let root = graph
+        .nodes
+        .get_mut(&key)
+        .ok_or_else(|| format!("symbol not found: {focus}"))?;
+    if matches!(target, Item::Fn(_)) {
+        root.full_canonical = expand(m, target, &name);
+    }
+    root.name = focus.into();
+    root.deps.splice(0..0, callers.iter().cloned());
+    let mut slice = graph.slice(&key, budget).unwrap();
+    for (id, _, role) in &mut slice.included_symbols {
+        if callers.contains(id) {
+            *role = "caller_contract".into();
+        } else if id.starts_with("impl::") {
+            *role = "callee_contract".into();
+        }
+    }
+    Ok(slice)
+}
+
+fn module_pack(m: &Module, focus: Option<(&Item, String)>) -> ContextPack {
     let full_src = fmt::format_module(m);
     let csg = SemanticGraph::build(m);
 
@@ -493,7 +623,7 @@ pub fn build_context_pack(m: &Module) -> ContextPack {
     skel.push('\n');
 
     for item in &m.items {
-        skel.push_str(&outline(m, item, &csg, ""));
+        skel.push_str(&outline(m, item, &csg, false, focus.as_ref()));
     }
 
     let raw_tokens = (full_src.len() / 4).max(1);
@@ -613,6 +743,18 @@ pub fn build_workspace_context_pack(
     focus_fn: Option<&str>,
     hops: usize,
 ) -> Result<WorkspaceContextPack, String> {
+    workspace_pack(root, focus_fn, hops, false)
+}
+
+pub fn workspace_pack(
+    root: &Path,
+    focus_fn: Option<&str>,
+    hops: usize,
+    focus_only: bool,
+) -> Result<WorkspaceContextPack, String> {
+    if focus_only && focus_fn.is_none() {
+        return Err("focus_only requires focus".into());
+    }
     let files = walk_ax_files(root)?;
     if files.is_empty() {
         return Err(format!("no `.ax` files found under `{}`", root.display()));
@@ -713,16 +855,22 @@ pub fn build_workspace_context_pack(
     // Determine included symbol set (full workspace if focus_fn is None, else bounded BFS!)
     let mut starts: BTreeSet<&(usize, String)> = BTreeSet::new();
     if let Some(focus) = focus_fn {
-        let name = match focus.rsplit_once('.') {
-            Some((ty, method)) => format!("{}__{method}", ty.split('<').next().unwrap_or(ty)),
-            None => focus.to_string(),
-        };
+        let name = focus_name(focus);
         starts.extend(name_to_nodes.get(&name).into_iter().flatten());
         starts.extend(methods.get(&name).into_iter().flatten());
         if starts.is_empty() {
             return Err(format!("no file declares `{focus}`"));
         }
     }
+    let expanded = if focus_only {
+        if starts.len() != 1 {
+            return Err("focus_only requires one unambiguous function".into());
+        }
+        let key = starts.first().unwrap();
+        Some(resolve_focus(&parsed[key.0].1, focus_fn.unwrap())?)
+    } else {
+        None
+    };
     let included: BTreeSet<(usize, String)> = if !starts.is_empty() {
         let mut keep = BTreeSet::new();
         let mut q: VecDeque<((usize, String), usize)> = VecDeque::new();
@@ -782,8 +930,7 @@ pub fn build_workspace_context_pack(
                 continue;
             }
             let focused = names.iter().any(|name| starts.contains(name));
-            let tag = if focused { " [FOCUS]" } else { "" };
-            file_buf.push_str(&outline(m, item, &csg, tag));
+            file_buf.push_str(&outline(m, item, &csg, focused, expanded.as_ref()));
             file_syms += names.len();
         }
 

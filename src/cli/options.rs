@@ -29,6 +29,7 @@ const WRITE: Options = &[("--write", Switch), ("--json", Switch)];
 /// How many arguments a command takes, and its options.
 fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
     Some(match command {
+        "primer" => (0..=0, &[]),
         "init" => (0..=1, &[("--name", Text)]),
         "run" => (
             1..=1,
@@ -193,9 +194,21 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
         ),
         "context-pack" => (
             1..=1,
-            &[("--focus", Text), ("--hops", Number), ("--json", Switch)],
+            &[
+                ("--bodies", OneOf(&["focus_only"])),
+                ("--focus", Text),
+                ("--hops", Number),
+                ("--json", Switch),
+            ],
         ),
-        "slice" => (2..=2, &[("--budget", Number), ("--json", Switch)]),
+        "slice" => (
+            2..=2,
+            &[
+                ("--bodies", OneOf(&["focus_only"])),
+                ("--budget", Number),
+                ("--json", Switch),
+            ],
+        ),
         "holes" => (
             1..=1,
             &[

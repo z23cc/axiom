@@ -8,10 +8,9 @@ use crate::csg::SemanticGraph;
 use crate::fmt;
 use crate::migrate::{migrate_to_axiom, render_migrate_json};
 use crate::oracle::{
-    build_context_pack, build_workspace_context_pack, explain_module_perf,
-    render_context_pack_json, render_debug_trace_human, render_debug_trace_json,
-    render_perf_explain_human, render_perf_explain_json, render_workspace_context_pack_json,
-    trace_module_counterexamples,
+    build_context_pack, explain_module_perf, render_context_pack_json, render_debug_trace_human,
+    render_debug_trace_json, render_perf_explain_human, render_perf_explain_json,
+    render_workspace_context_pack_json, trace_module_counterexamples, workspace_pack,
 };
 use crate::patch::{apply_patch, render_patch_json, PatchOp};
 use crate::rewrite::{write_output, write_sources, SourceChange};
@@ -650,8 +649,19 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 eprintln!("error: {}", e);
                 process::exit(1);
             });
-            let csg = SemanticGraph::build(&ws.merged);
-            match csg.slice(target, budget) {
+            let slice = if flag_val(args, "--bodies").is_some() {
+                Some(
+                    crate::oracle::focused_slice(&ws.merged, target, budget).unwrap_or_else(
+                        |err| {
+                            eprintln!("slice error: {err}");
+                            process::exit(1)
+                        },
+                    ),
+                )
+            } else {
+                SemanticGraph::build(&ws.merged).slice(target, budget)
+            };
+            match slice {
                 Some(slice) => {
                     if json_flag {
                         println!("{}", acp::render_slice_json(&slice));
@@ -843,8 +853,9 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
             let hops = flag_val(args, "--hops")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(1);
-            if path.is_dir() || focus.is_some() {
-                match build_workspace_context_pack(path, focus.as_deref(), hops) {
+            let focus_only = flag_val(args, "--bodies").is_some();
+            if path.is_dir() || focus.is_some() || focus_only {
+                match workspace_pack(path, focus.as_deref(), hops, focus_only) {
                     Ok(pack) => {
                         if json_flag {
                             println!("{}", render_workspace_context_pack_json(&pack));

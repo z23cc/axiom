@@ -42,7 +42,7 @@ pub(crate) fn item_name(item: &Item) -> Option<&str> {
     }
 }
 
-fn visibility(m: &Module, item: &Item) -> &'static str {
+pub(crate) fn visibility(m: &Module, item: &Item) -> &'static str {
     match item_name(item) {
         Some(name) if m.public_symbols.contains(name) => "pub ",
         Some(name) if m.private_symbols.contains(name) => "priv ",
@@ -54,7 +54,7 @@ fn visibility(m: &Module, item: &Item) -> &'static str {
 pub(crate) fn outline(m: &Module, item: &Item) -> String {
     let text = match item {
         Item::Fn(f) => format_fn_signature(f),
-        Item::Impl(im) => format_impl(im, false),
+        Item::Impl(im) => format_impl(im, |_| false),
         Item::Test(test) => format!("test {}", quote(&test.name)),
         _ => format_item(item),
     };
@@ -97,7 +97,7 @@ pub fn format_item(item: &Item) -> String {
             format_expr(predicate)
         ),
         Item::Trait(tr) => format_trait(tr),
-        Item::Impl(im) => format_impl(im, true),
+        Item::Impl(im) => format_impl(im, |_| true),
     }
 }
 
@@ -273,7 +273,7 @@ fn format_trait(tr: &TraitDef) -> String {
     out
 }
 
-fn format_impl(im: &ImplDef, include_bodies: bool) -> String {
+pub(crate) fn format_impl(im: &ImplDef, expand: impl Fn(&FnDef) -> bool) -> String {
     let ImplDef {
         type_params,
         trait_name,
@@ -293,6 +293,7 @@ fn format_impl(im: &ImplDef, include_bodies: bool) -> String {
     );
     for f in methods {
         let vis = if f.is_priv { "priv " } else { "" };
+        let include_bodies = expand(f);
         let end = if include_bodies { "" } else { ";" };
         out.push_str(&format!(
             "    {vis}{}{end}\n",
@@ -403,7 +404,7 @@ fn format_effect(ef: &EffectDef) -> String {
     out
 }
 
-fn format_fn(f: &FnDef, this: Option<&str>, level: usize, include_body: bool) -> String {
+pub(crate) fn format_fn(f: &FnDef, this: Option<&str>, level: usize, include_body: bool) -> String {
     let FnDef {
         tier,
         reactive,

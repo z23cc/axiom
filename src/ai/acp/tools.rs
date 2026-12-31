@@ -23,6 +23,14 @@ impl Args<'_> {
             .ok_or_else(|| format!("the argument '{key}' is missing"))
     }
 
+    fn focus_only(&self) -> Result<bool, String> {
+        match self.0.get("bodies") {
+            None => Ok(false),
+            Some(v) if v.as_str() == Some("focus_only") => Ok(true),
+            _ => Err("bodies must be focus_only".into()),
+        }
+    }
+
     fn source(&self) -> Result<&str, String> {
         match &self.1 {
             Some(location) => Ok(location.source()),
@@ -200,6 +208,21 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
                 &candidates,
             )?)
         }
+        "axiom_context_pack" if a.focus_only()? => {
+            let focus = a.need("focus")?;
+            match a.root(&["hops"])? {
+                Some(root) => render_workspace_context_pack_json(&crate::oracle::workspace_pack(
+                    root,
+                    Some(focus),
+                    a.size("hops", 1),
+                    true,
+                )?),
+                None => render_context_pack_json(&crate::oracle::focused_context_pack(
+                    &parsed(a.source()?)?,
+                    focus,
+                )?),
+            }
+        }
         "axiom_context_pack" => match a.root(&["focus", "hops"])? {
             Some(root) => render_workspace_context_pack_json(&build_workspace_context_pack(
                 root,
@@ -238,6 +261,11 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
                 json::str_array(&tests.empty)
             )
         }
+        "axiom_slice" if a.focus_only()? => render_slice_json(&crate::oracle::focused_slice(
+            &parsed(a.source()?)?,
+            a.need("symbol")?,
+            a.size("budget", 600),
+        )?),
         "axiom_slice" => {
             let symbol = a.need("symbol")?;
             let csg = SemanticGraph::build(&a.module()?);

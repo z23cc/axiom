@@ -12,6 +12,7 @@ mod microbench;
 mod native;
 mod options;
 mod pkg;
+mod primer;
 mod proof;
 mod runner;
 
@@ -112,8 +113,9 @@ Verify & Proof
 
 AI Agent Tools
   axiom repo-map     <dir|file.ax> [--json]
-  axiom context-pack <file.ax|dir> [--focus <fn>] [--hops 1] [--json]
-  axiom slice        <file.ax|dir> <symbol> [--budget 500] [--json]
+  axiom primer
+  axiom context-pack <file.ax|dir> [--focus <fn>] [--hops 1] [--bodies focus_only] [--json]
+  axiom slice        <file.ax|dir> <symbol> [--budget 600] [--bodies focus_only] [--json]
   axiom impact       <file.ax|dir> <symbol> [--json]
   axiom holes        <file.ax|dir> [--live | --fn NAME --inputs '[{"x":8}]']
                      [--json]
@@ -241,6 +243,16 @@ pub fn run() {
         }
     }
     let json_flag = args.iter().any(|a| a == "--json");
+    if cmd == "primer" {
+        match primer::generate() {
+            Ok(card) => print!("{card}"),
+            Err(err) => {
+                eprintln!("primer: {err}");
+                process::exit(1)
+            }
+        }
+        return;
+    }
     if cmd == "explain" {
         match doc_quality::explain(&args[2..], json_flag) {
             Ok(true) => return,
