@@ -1608,7 +1608,7 @@ fn main() -> u64 { let x: u64 | f64 = pick(true); 0 }
 fn f(x: Option<u64> | u64) -> u64 { match x { Some => 1, None => 42, _ => 0 } }
 fn main() -> u64 { f(7) }
 "#,
-            "cannot hold a value of type `Option__u64 | u64`",
+            "cannot hold a value of type `Option$u64 | u64`",
         ),
     ] {
         let module = parse_module(mixed).unwrap();
