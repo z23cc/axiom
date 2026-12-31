@@ -781,6 +781,20 @@ fn check_column(nid: u64, col_tok: u64) -> u64
     0
 }
 
+// The SMT datatype declarations need children before their parents.
+// The list at node zero also includes multi-field typestate payloads.
+fn append_record_layout(def: u64)
+    uses { AstNodes }
+{
+    let tail = AstNodes[0].e;
+    if tail == 0 {
+        AstNodes[0].d = def;
+    } else {
+        AstNodes[tail].f = def;
+    }
+    AstNodes[0].e = def;
+}
+
 // A by-value layout must be acyclic, even if no function constructs it.
 fn check_struct_layout(def: u64)
     uses { State, LoadedMods, Tokens, AstNodes, Params, Io, Out, Console }
@@ -802,8 +816,12 @@ fn check_struct_layout(def: u64)
         } else if is_struct_type(ty) {
             check_struct_layout(struct_def(ty));
         }
+        if ty == 3 || unsupported_proof_struct(ty) {
+            AstNodes[def].e = 1;
+        }
         at += 1;
     }
+    append_record_layout(def);
     AstNodes[def].c = 2;
     leave();
 }
@@ -967,36 +985,17 @@ fn check_operator(nid: u64) -> u64
     ty
 }
 
-// Struct declarations can follow their uses. Inspect the resolved layout after parsing.
+// Layout checking caches whether a record contains a non-u64 leaf.
 fn unsupported_proof_struct(ty: u64) -> bool
     uses { AstNodes, Params }
 {
-    if is_option_type(ty) { return true; }
-    if !is_struct_type(ty) {
-        return false;
+    if is_result_type(ty) {
+        return unsupported_proof_struct(result_payload(ty, 1)) || unsupported_proof_struct(result_payload(ty, 2));
     }
-    let def = struct_def(ty);
-    let mut at: u64 = 0;
-    while at < AstNodes[def].b {
-        if Params[AstNodes[def].a + at].ty != 2 {
-            return true;
-        }
-        at += 1;
+    if is_option_type(ty) {
+        return unsupported_proof_struct(option_payload(ty));
     }
-    false
-}
-
-fn has_result_signature(fi: u64) -> bool
-    uses { Fns, Params }
-{
-    let mut p = Fns[fi].param_head;
-    while p != 0 {
-        if is_result_type(Params[p].ty) {
-            return true;
-        }
-        p = Params[p].next;
-    }
-    is_result_type(Fns[fi].ret)
+    is_struct_type(ty) && AstNodes[struct_def(ty)].e != 0
 }
 
 fn unsupported_struct_signature(fi: u64) -> bool
@@ -1021,7 +1020,7 @@ fn check_pure(nid: u64)
     if (ctx == 1 || ctx == 3) && k == 32 && AstNodes[AstNodes[nid].a].kind == 1 {
         return;
     }
-    if ctx == 1 && (k == 110 || k == 111 || k == 123 || k == 43) {
+    if ctx == 1 && (k == 110 || k == 111 || k == 123 || k == 43 || k == 152 || k == 193) {
         return;
     }
     if (ctx == 1 || ctx == 3) && !(k == 1 || k == 2 || k == 3 || k == 6 || k == 7 || k == 9 || k == 22 || k == 24 || k == 25) {
@@ -1307,6 +1306,7 @@ fn expr_type(nid: u64) -> u64
         check_type(tok, result_payload(input, 2), result_payload(ret, 2));
         check_consumed();
         AstNodes[nid].b = ret;
+        AstNodes[nid].c = State[0].fn_id;
         return result_payload(input, 1);
     }
     if k == 195 {
@@ -1538,6 +1538,7 @@ fn expr_type(nid: u64) -> u64
             let def = struct_def(ty);
             base = AstNodes[cur].a;
             let at = struct_field(def, base);
+            AstNodes[cur].c = ty;
             AstNodes[cur].f = at;
             ty = Params[AstNodes[def].a + at].ty;
             cur = AstNodes[cur].b;
@@ -1981,9 +1982,6 @@ fn check_fn(fi: u64)
         }
         cur = ListItems[cur].next;
     }
-    if Fns[fi].has_contract && has_result_signature(fi) {
-        refuse(name, "contracts for functions using Result are not in the self-hosted subset");
-    }
     if Fns[fi].has_contract && unsupported_struct_signature(fi) {
         refuse(name, "struct contracts require only u64 fields");
     }
@@ -2085,6 +2083,9 @@ fn check_all()
                 def = node;
             } else if is_struct_type(AstNodes[node].d) {
                 let record = struct_def(AstNodes[node].d);
+                if record == node {
+                    append_record_layout(record);
+                }
                 let mut at: u64 = 0;
                 while at < AstNodes[record].b {
                     let field = AstNodes[record].a + at;

@@ -12,7 +12,7 @@ import boot_checker;
 //
 // For a function with `ensures`, one formula says: on each path from `requires`, each operation is
 // defined and in range, each call has the `requires` of its callee, and the result has `ensures`.
-// A called function is known only by its contract. A variable is `s` and its slot, and a new value
+// Calls use contracts or a checked direct constructor. A variable is `s` and its slot, and a new value
 // shadows it with `let`, so the text after a statement nests in it.
 // ============================================================================
 
@@ -140,6 +140,210 @@ fn opaque_effect(nid: u64) -> bool
         && tok_is(AstNodes[nid].tok, "Clock") && tok_is(AstNodes[nid].a, "now"))
 }
 
+fn smt_sort(ty: u64)
+    uses { Out }
+{
+    if is_struct_type(ty) {
+        Out.str("R");
+        Out.u64(struct_def(ty));
+    } else if is_option_type(ty) {
+        Out.str("(Opt ");
+        smt_sort(option_payload(ty));
+        Out.str(")");
+    } else if is_result_type(ty) {
+        Out.str("(Res ");
+        smt_sort(result_payload(ty, 1));
+        Out.str(" ");
+        smt_sort(result_payload(ty, 2));
+        Out.str(")");
+    } else if ty == 3 {
+        Out.str("Bool");
+    } else {
+        Out.str("Int");
+    }
+}
+
+fn smt_selector(def: u64, at: u64)
+    uses { Out }
+{
+    Out.str("f");
+    Out.u64(def);
+    Out.str("_");
+    Out.u64(at);
+}
+
+// The same proof can instantiate a constructor at several payload types.
+// Qualify the tester with its full signature to avoid ambiguous overloads.
+fn smt_tag_test(ty: u64)
+    uses { Out }
+{
+    if is_option_type(ty) {
+        Out.str("((_ is (some (");
+        smt_sort(option_payload(ty));
+    } else {
+        Out.str("((_ is (ok (");
+        smt_sort(result_payload(ty, 1));
+    }
+    Out.str(") ");
+    smt_sort(ty);
+    Out.str(")) ");
+}
+
+// x is locally bound to the current field or input. Only an inhabited
+// variant constrains its payload, never a selector on the opposite tag.
+fn smt_valid(ty: u64)
+    uses { Out }
+{
+    if is_option_type(ty) {
+        Out.str("(=> ");
+        smt_tag_test(ty);
+        Out.str("x) (valid");
+        Out.u64(struct_def(option_payload(ty)));
+        Out.str(" (oval x)))");
+    } else if is_result_type(ty) {
+        Out.str("(ite ");
+        smt_tag_test(ty);
+        Out.str("x) (valid");
+        Out.u64(struct_def(result_payload(ty, 1)));
+        Out.str(" (value x)) (valid");
+        Out.u64(struct_def(result_payload(ty, 2)));
+        Out.str(" (error x)))");
+    } else if is_struct_type(ty) {
+        Out.str("(valid");
+        Out.u64(struct_def(ty));
+        Out.str(" x)");
+    } else if ty == 2 {
+        Out.str("(<= 0 x 18446744073709551615)");
+    } else {
+        Out.str("true");
+    }
+}
+
+fn smt_record_sorts()
+    uses { AstNodes, Params, Out }
+{
+    let mut def = AstNodes[0].d;
+    if def == 0 {
+        return;
+    }
+    Out.str("(declare-datatypes ((Opt 1)) ((par (T) ((none) (some (oval T))))))\n");
+    Out.str("(declare-datatypes ((Res 2)) ((par (T E) ((ok (value T)) (err (error E))))))\n");
+    while def != 0 {
+        Out.str("(declare-datatype R");
+        Out.u64(def);
+        Out.str(" ((mk");
+        Out.u64(def);
+        let mut at: u64 = 0;
+        while at < AstNodes[def].b {
+            Out.str(" (");
+            smt_selector(def, at);
+            Out.str(" ");
+            smt_sort(Params[AstNodes[def].a + at].ty);
+            Out.str(")");
+            at += 1;
+        }
+        Out.str(")))\n(define-fun valid");
+        Out.u64(def);
+        Out.str(" ((x R");
+        Out.u64(def);
+        Out.str(")) Bool (and true");
+        at = 0;
+        while at < AstNodes[def].b {
+            Out.str(" (let ((x (");
+            smt_selector(def, at);
+            Out.str(" x))) ");
+            smt_valid(Params[AstNodes[def].a + at].ty);
+            Out.str(")");
+            at += 1;
+        }
+        Out.str("))\n");
+        def = AstNodes[def].f;
+    }
+}
+
+fn smt_field_path(nid: u64) -> u64
+    uses { AstNodes, Out }
+{
+    if nid == 0 {
+        return 0;
+    }
+    let depth = smt_field_path(AstNodes[nid].b);
+    Out.str("(");
+    if is_result_type(AstNodes[nid].c) {
+        if AstNodes[nid].f == 1 {
+            Out.str("value");
+        } else {
+            Out.str("error");
+        }
+    } else {
+        smt_selector(struct_def(AstNodes[nid].c), AstNodes[nid].f);
+    }
+    Out.str(" ");
+    depth + 1
+}
+
+fn smt_test(nid: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
+{
+    let ty = AstNodes[nid].ty;
+    if is_result_type(ty) || is_option_type(ty) {
+        smt_tag_test(ty);
+    } else {
+        smt_term(nid);
+        return;
+    }
+    smt_term(nid);
+    Out.str(")");
+}
+
+fn match_value(nid: u64) -> u64
+    uses { AstNodes }
+{
+    if AstNodes[nid].kind == 194 {
+        return AstNodes[nid].a;
+    }
+    nid
+}
+
+// Slots are distinct even when both arms use the same source name.
+// Bind the same projection in the term and in its guarded safety checks.
+fn smt_match_bind(nid: u64, arm: u64) -> u64
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
+{
+    let mut binding = arm;
+    let mut selector = "";
+    if AstNodes[nid].kind == 152 {
+        if arm != AstNodes[nid].b || AstNodes[nid].d == 0 {
+            return 0;
+        }
+        binding = nid;
+        selector = "oval";
+    } else if AstNodes[nid].kind == 193 && AstNodes[arm].b != 0 {
+        if AstNodes[arm].d == 0 {
+            selector = "error";
+            if arm == AstNodes[nid].b {
+                selector = "value";
+            }
+        }
+    } else {
+        return 0;
+    }
+    Out.str("(let ((s");
+    Out.u64(AstNodes[binding].e);
+    Out.str(" ");
+    if Str.len(selector) != 0 {
+        Out.str("(");
+        Out.str(selector);
+        Out.str(" ");
+    }
+    smt_term(AstNodes[nid].a);
+    if Str.len(selector) != 0 {
+        Out.str(")");
+    }
+    Out.str(")) ");
+    1
+}
+
 fn smt_term(nid: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
 {
@@ -162,29 +366,55 @@ fn smt_term(nid: u64)
     } else if k == 122 {
         smt_term(AstNodes[nid].c);
     } else if k == 41 || k == 125 {
-        // A checked struct initializes every index exactly once. Use the
-        // declaration index even when the literal is in a different order.
+        let mut ty = AstNodes[nid].ty;
+        if is_state_type(ty) {
+            ty = AstNodes[state_def(ty)].d;
+        }
+        Out.str("(mk");
+        Out.u64(struct_def(ty));
+        let mut fields = Map.new();
         let mut cur = AstNodes[nid].b;
         while cur != 0 {
-            Out.str("(store ");
-            cur = ListItems[cur].next;
-        }
-        Out.str("((as const (Array Int Int)) 0)");
-        cur = AstNodes[nid].b;
-        while cur != 0 {
             let init = ListItems[cur].node_id;
-            Out.str(" ");
-            Out.u64(AstNodes[init].f);
-            Out.str(" ");
-            smt_term(AstNodes[init].a);
-            Out.str(")");
+            fields.set(AstNodes[init].f, AstNodes[init].a);
             cur = ListItems[cur].next;
         }
+        let mut at: u64 = 0;
+        while at < fields.len() {
+            Out.str(" ");
+            smt_term(fields.get(at));
+            at += 1;
+        }
+        Out.str(")");
     } else if k == 43 || (k == 123 && is_struct_type(AstNodes[nid].c)) {
-        Out.str("(select s");
+        let depth = smt_field_path(nid);
+        Out.str("s");
         Out.u64(AstNodes[nid].e);
-        Out.str(" ");
-        Out.u64(AstNodes[nid].f);
+        close_parens(depth);
+    } else if k == 150 {
+        Out.str("(as none ");
+        smt_sort(AstNodes[nid].ty);
+        Out.str(")");
+    } else if k == 151 || k == 190 || k == 191 || k == 192 || k == 195 {
+        let inner = AstNodes[nid].a;
+        if k == 151 {
+            Out.str("(some ");
+        } else if k == 192 {
+            Out.str("(value ");
+        } else if k == 195 {
+            Out.str("(");
+            smt_selector(struct_def(AstNodes[inner].ty), AstNodes[nid].f);
+            Out.str(" ");
+        } else {
+            if k == 190 {
+                Out.str("((as ok ");
+            } else {
+                Out.str("((as err ");
+            }
+            smt_sort(AstNodes[nid].ty);
+            Out.str(") ");
+        }
+        smt_term(inner);
         Out.str(")");
     } else if k == 2 || k == 123 || k == 124 {
         Out.str("s");
@@ -233,14 +463,17 @@ fn smt_term(nid: u64)
         Out.str(" ");
         smt_term(AstNodes[nid].c);
         Out.str(")");
-    } else if k == 25 {
+    } else if k == 25 || k == 152 || k == 193 {
         Out.str("(ite ");
-        smt_term(AstNodes[nid].a);
+        smt_test(AstNodes[nid].a);
         Out.str(" ");
-        smt_term(AstNodes[nid].b);
+        let yes = smt_match_bind(nid, AstNodes[nid].b);
+        smt_term(match_value(AstNodes[nid].b));
+        close_parens(yes);
         Out.str(" ");
-        smt_term(AstNodes[nid].c);
-        Out.str(")");
+        let no = smt_match_bind(nid, AstNodes[nid].c);
+        smt_term(match_value(AstNodes[nid].c));
+        close_parens(no + 1);
     } else {
         refuse_node(nid);
     }
@@ -254,10 +487,10 @@ fn smt_guard(guard: u64)
     while g != 0 {
         if Guards[g].holds {
             Out.str(" ");
-            smt_term(Guards[g].node_id);
+            smt_test(Guards[g].node_id);
         } else {
             Out.str(" (not ");
-            smt_term(Guards[g].node_id);
+            smt_test(Guards[g].node_id);
             Out.str(")");
         }
         g = Guards[g].next;
@@ -265,13 +498,51 @@ fn smt_guard(guard: u64)
     Out.str(") ");
 }
 
-// The conditions `head` of function `fi`, with its parameters bound to the arguments of the call.
-fn smt_contract(call: u64, fi: u64, head: u64)
+// A direct constructor with no calls or control flow is its own exact
+// postcondition. The callee is still checked for safety like every other call.
+fn constructor_term(nid: u64) -> bool
+    uses { AstNodes, ListItems }
+{
+    let k = AstNodes[nid].kind;
+    if k == 151 || k == 190 || k == 191 {
+        return constructor_term(AstNodes[nid].a);
+    }
+    if k == 41 {
+        let mut cur = AstNodes[nid].b;
+        while cur != 0 {
+            if !constructor_term(AstNodes[ListItems[cur].node_id].a) {
+                return false;
+            }
+            cur = ListItems[cur].next;
+        }
+        return true;
+    }
+    k == 1 || k == 2 || k == 43 || k == 150
+}
+
+fn constructor_result(fi: u64) -> u64
+    uses { AstNodes, ListItems, Fns }
+{
+    let body = Fns[fi].body;
+    if Fns[fi].uses_head != 0 || AstNodes[body].a != 0 {
+        return 0;
+    }
+    let tail = AstNodes[body].b;
+    let k = AstNodes[tail].kind;
+    if (k == 41 || k == 150 || k == 151 || k == 190 || k == 191) && constructor_term(tail) {
+        return tail;
+    }
+    0
+}
+
+// Bind the callee's slots simultaneously, before any can shadow a caller slot.
+fn smt_contract(call: u64, fi: u64, post: bool)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
 {
     let mut arg = AstNodes[call].b;
     let has_result = Fns[fi].ret == 2 || Fns[fi].ret == 3 || Fns[fi].ret == 7
-        || is_state_type(Fns[fi].ret) || is_struct_type(Fns[fi].ret);
+        || is_state_type(Fns[fi].ret) || is_struct_type(Fns[fi].ret)
+        || is_option_type(Fns[fi].ret) || is_result_type(Fns[fi].ret);
     if arg != 0 || has_result {
         Out.str("(let (");
         let mut slot: u64 = 0;
@@ -293,7 +564,22 @@ fn smt_contract(call: u64, fi: u64, head: u64)
         }
         Out.str(") ");
     }
-    smt_conditions(head);
+    if !post {
+        smt_conditions(Fns[fi].req_head);
+    } else if Fns[fi].ens_head != 0 {
+        smt_conditions(Fns[fi].ens_head);
+    } else {
+        let value = constructor_result(fi);
+        if value == 0 {
+            Out.str("true");
+        } else {
+            Out.str("(= c");
+            Out.u64(call);
+            Out.str(" ");
+            smt_term(value);
+            Out.str(")");
+        }
+    }
     if AstNodes[call].b != 0 || has_result {
         Out.str(")");
     }
@@ -334,7 +620,27 @@ fn vc_open(nid: u64, guard: u64) -> u64
         }
         return opened;
     }
-    if k == 6 {
+    if k == 192 {
+        let input = AstNodes[nid].a;
+        let fi = AstNodes[nid].c;
+        let opened = vc_open(input, guard);
+        // Continue if skipped or successful. On a reached Err only the
+        // enclosing postcondition applies, with the original error payload.
+        Out.str("(ite (not ");
+        smt_guard(guard);
+        smt_test(input);
+        Out.str(")) (let ((s");
+        Out.u64(result_slot(fi));
+        Out.str(" ((as err ");
+        smt_sort(Fns[fi].ret);
+        Out.str(") (error ");
+        smt_term(input);
+        Out.str(")))) ");
+        smt_conditions(Fns[fi].ens_head);
+        Out.str(") ");
+        return opened + 1;
+    }
+    if k == 6 || k == 151 || k == 190 || k == 191 || k == 195 {
         return vc_open(AstNodes[nid].a, guard);
     }
     if k == 110 || k == 111 {
@@ -367,15 +673,17 @@ fn vc_open(nid: u64, guard: u64) -> u64
         Out.str(")) ");
         return opened + 1;
     }
-    if k == 25 {
+    if k == 25 || k == 152 || k == 193 {
         let cond = AstNodes[nid].a;
         let mut opened = vc_open(cond, guard);
         let yes = Guards.len();
         let _y = Guards.insert(cond, true, guard);
-        opened += vc_open(AstNodes[nid].b, yes);
+        opened += smt_match_bind(nid, AstNodes[nid].b);
+        opened += vc_open(match_value(AstNodes[nid].b), yes);
         let no = Guards.len();
         let _n = Guards.insert(cond, false, guard);
-        return opened + vc_open(AstNodes[nid].c, no);
+        opened += smt_match_bind(nid, AstNodes[nid].c);
+        return opened + vc_open(match_value(AstNodes[nid].c), no);
     }
     if k == 3 {
         let op = AstNodes[nid].a;
@@ -428,10 +736,10 @@ fn vc_open(nid: u64, guard: u64) -> u64
     let fi = AstNodes[nid].e;
     Out.str("(and ");
     smt_guard(guard);
-    smt_contract(nid, fi, Fns[fi].req_head);
+    smt_contract(nid, fi, false);
     Out.str(") (=> ");
     smt_guard(guard);
-    smt_contract(nid, fi, Fns[fi].ens_head);
+    smt_contract(nid, fi, true);
     Out.str(") ");
     opened + 2
 }
@@ -606,19 +914,15 @@ fn declare_const(name: str, id: u64, ty: u64)
     if is_state_type(ty) {
         payload = AstNodes[state_def(ty)].d;
     }
-    if is_struct_type(payload) {
-        let def = struct_def(payload);
-        Out.str(" (Array Int Int))\n");
-        let mut at: u64 = 0;
-        while at < AstNodes[def].b {
-            Out.str("(assert (<= 0 (select ");
-            Out.str(name);
-            Out.u64(id);
-            Out.str(" ");
-            Out.u64(at);
-            Out.str(") 18446744073709551615))\n");
-            at += 1;
-        }
+    if is_struct_type(payload) || is_result_type(payload) || is_option_type(payload) {
+        Out.str(" ");
+        smt_sort(payload);
+        Out.str(")\n(assert (let ((x ");
+        Out.str(name);
+        Out.u64(id);
+        Out.str(")) ");
+        smt_valid(payload);
+        Out.str("))\n");
         return;
     }
     if ty == 3 {
@@ -771,9 +1075,6 @@ fn check_provable(fi: u64, prefix: u64) -> bool
     if has_enum(fi) {
         unproven(fi, ": the self-hosted prover cannot use enums");
     }
-    if has_result_signature(fi) {
-        unproven(fi, ": the self-hosted prover cannot use Result");
-    }
     if unsupported_struct_signature(fi) {
         unproven(fi, ": struct contracts require only u64 fields");
     }
@@ -807,7 +1108,8 @@ fn check_provable(fi: u64, prefix: u64) -> bool
             unproven(fi, ": the self-hosted prover cannot use struct field assignments");
         }
         let vec_param = AstNodes[nid].ty == 5 && AstNodes[nid].e < Fns[fi].param_count;
-        if k == 2 && AstNodes[nid].ty != 2 && AstNodes[nid].ty != 3 && AstNodes[nid].ty != 7 && !vec_param && !is_struct_type(AstNodes[nid].ty) {
+        if k == 2 && AstNodes[nid].ty != 2 && AstNodes[nid].ty != 3 && AstNodes[nid].ty != 7 && !vec_param
+            && !is_struct_type(AstNodes[nid].ty) && !is_option_type(AstNodes[nid].ty) && !is_result_type(AstNodes[nid].ty) {
             unproven(fi, ": the self-hosted prover knows only u64, i64, bool, u64 structs and borrowed Vec<u64> variables");
         }
         if k == 14 && AstNodes[nid].c == 0 && nid != prefix {
@@ -842,6 +1144,7 @@ fn smt_declarations(fi: u64)
     let _g0 = Guards.insert(0, true, 0);
     Out.reset();
     Out.str("(set-option :timeout 10000)\n(set-logic ALL)\n");
+    smt_record_sorts();
     // Passing the vector itself in smt_contract binds both observations to the same input.
     if has_param_type(Fns[fi].param_head, 5) {
         smt_vec_sort();
@@ -931,7 +1234,7 @@ fn is_term(nid: u64, params: u64, binder: u64) -> bool
     if k == 43 {
         return AstNodes[nid].e < params && !unsupported_proof_struct(AstNodes[nid].c);
     }
-    if k == 2 && is_struct_type(AstNodes[nid].ty) {
+    if k == 2 && (is_struct_type(AstNodes[nid].ty) || is_option_type(AstNodes[nid].ty) || is_result_type(AstNodes[nid].ty)) {
         return AstNodes[nid].e < params && !unsupported_proof_struct(AstNodes[nid].ty);
     }
     if k == 41 {
@@ -979,8 +1282,9 @@ fn is_term(nid: u64, params: u64, binder: u64) -> bool
     if k == 6 {
         return is_term(AstNodes[nid].a, params, binder);
     }
-    if k == 25 {
-        return is_term(AstNodes[nid].a, params, binder) && is_term(AstNodes[nid].b, params, binder) && is_term(AstNodes[nid].c, params, binder);
+    if k == 25 || k == 152 || k == 193 {
+        return is_term(AstNodes[nid].a, params, binder) && is_term(match_value(AstNodes[nid].b), params, binder)
+            && is_term(match_value(AstNodes[nid].c), params, binder);
     }
     k == 1 || k == 9 || (k == 2 && AstNodes[nid].e < params && (AstNodes[nid].ty == 2 || AstNodes[nid].ty == 3 || AstNodes[nid].ty == 5 || AstNodes[nid].ty == 7))
 }
@@ -1066,7 +1370,8 @@ fn check_inputs()
             let mut readable = true;
             let mut cur = Fns[fi].req_head;
             while cur != 0 {
-                if !is_term(ListItems[cur].node_id, Fns[fi].param_count, 0) {
+                // Only parameters and contract-local binders are in scope here.
+                if !is_term(ListItems[cur].node_id, Fns[fi].slots, 0) {
                     readable = false;
                 }
                 cur = ListItems[cur].next;

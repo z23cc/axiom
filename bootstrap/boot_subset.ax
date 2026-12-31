@@ -233,10 +233,12 @@ fn build_methods()
 //  175 sanitize: a=operand
 //  176 unused @server durable table: a=columns b=count c=next declaration from AstNodes[0].c
 //  190 Ok, 191 Err: a=payload
-//  192 ?: a=operand b=enclosing Result type
+//  192 ?: a=operand b=enclosing Result type c=enclosing function
 //  193 Result match: a=subject b=Ok arm c=Err arm
 //  194 Result arm: a=value b=binder c=explicit type token d=wrapper index e=slot
 //  195 field after ?: a=record f=field index
+//  Node zero d/e: record layout list head/tail. Record e: unsupported
+//  proof field, f: next layout in dependency order.
 fn build_constructs()
     uses { Constructs, Io, Console }
 {
@@ -281,15 +283,15 @@ fn build_constructs()
     construct(41, "a struct literal", true, false, false, false, true);
     construct(42, "a struct field initializer", true, false, false, false, true);
     construct(43, "a struct field", true, false, false, false, true);
-    construct(150, "Option.None", true, false, false, false, false);
-    construct(151, "Option.Some", true, false, false, false, false);
-    construct(152, "an Option match", true, false, false, false, false);
-    construct(190, "Result.Ok", true, false, false, false, false);
-    construct(191, "Result.Err", true, false, false, false, false);
-    construct(192, "Result propagation", true, false, false, false, false);
-    construct(193, "a Result match", true, false, false, false, false);
-    construct(194, "a Result match arm", true, false, false, false, false);
-    construct(195, "a propagated struct field", true, false, false, false, false);
+    construct(150, "Option.None", true, false, false, false, true);
+    construct(151, "Option.Some", true, false, false, false, true);
+    construct(152, "an Option match", true, false, false, false, true);
+    construct(190, "Result.Ok", true, false, false, false, true);
+    construct(191, "Result.Err", true, false, false, false, true);
+    construct(192, "Result propagation", true, false, false, false, true);
+    construct(193, "a Result match", true, false, false, false, true);
+    construct(194, "a Result match arm", true, false, false, false, true);
+    construct(195, "a propagated struct field", true, false, false, false, true);
     construct(60, "an enum", true, false, false, false, false);
     construct(61, "an enum variant", true, false, false, false, false);
     construct(62, "an enum match", true, false, false, false, false);
