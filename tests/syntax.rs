@@ -641,22 +641,22 @@ fn a_binary_operator_has_the_value_of_its_level() {
     let cases = [
         ("yes(true || false && false)", 1),     // 0
         ("yes(false && no() == 1 || true)", 1), // 0
-        ("1 | 1 ^ 1", 1),                       // 0
-        ("1 ^ 1 & 0", 1),                       // 0
+        ("1 | (1 ^ 1)", 1),                     // 0
+        ("1 ^ (1 & 0)", 1),                     // 0
         ("yes(1 < (1 << 1))", 1),
-        ("yes(3 > 2 == true)", 1),
-        ("1 << (1 + 1)", 4),  // 3
-        ("2 + 3 * 4", 14),    // 20
-        ("10 - 3 - 2", 5),    // 9
-        ("10 - 3 + 2", 9),    // 5
-        ("10 - 4 +% 1", 7),   // 5
-        ("100 / 10 / 5", 2),  // 50
-        ("20 % 7 % 5", 1),    // 0
-        ("12 / 2 * 3", 18),   // 2
-        ("7 / 2 *% 2", 6),    // 1
-        ("64 >> 2 >> 1", 8),  // 32
-        ("1 << 2 << 1", 8),   // 16
-        ("16 >> 1 << 2", 32), // 4
+        ("yes((3 > 2) == true)", 1),
+        ("1 << (1 + 1)", 4),    // 3
+        ("2 + 3 * 4", 14),      // 20
+        ("10 - 3 - 2", 5),      // 9
+        ("10 - 3 + 2", 9),      // 5
+        ("10 - 4 +% 1", 7),     // 5
+        ("100 / 10 / 5", 2),    // 50
+        ("20 % 7 % 5", 1),      // 0
+        ("12 / 2 * 3", 18),     // 2
+        ("7 / 2 *% 2", 6),      // 1
+        ("64 >> 2 >> 1", 8),    // 32
+        ("1 << 2 << 1", 8),     // 16
+        ("(16 >> 1) << 2", 32), // 4
     ];
     let checks: String = (cases.iter().enumerate())
         .map(|(i, (code, value))| format!("if ({code}) != {value} {{ return {i}; }}\n"))
@@ -916,4 +916,21 @@ fn ambiguous_spellings_are_rejected_at_the_source() {
     ] {
         parse_expr_str(expr).unwrap();
     }
+}
+
+#[test]
+fn explicit_comparisons_and_bit_groups_survive_printing() {
+    let source = "module m
+fn main() -> u64 {
+    let all_equal = false == false && false == true;
+    let grouped = (false == false) == true;
+    if grouped && !all_equal { ((16 >> 1) << 2) | (3 & 1) } else { 0 }
+}";
+    let parsed = parse_module(source).unwrap();
+    let text = axiom::fmt::format_module(&parsed);
+    assert!(
+        axiom::fmt::same_program(&parsed, &parse_module(&text).unwrap()),
+        "{text}"
+    );
+    agree(&text, 33);
 }

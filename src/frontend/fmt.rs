@@ -751,7 +751,11 @@ fn expr_at(e: &Expr, level: usize) -> String {
                 _ => expr_at(e, level),
             };
             let left = match &**lhs {
-                Expr::Binary { op: first, .. } if first.level() == op.level() => {
+                Expr::Binary { op: first, .. }
+                    if first.level() == op.level()
+                        && !op.is_comparison()
+                        && (!op.is_bitwise() || first == op) =>
+                {
                     without_brackets(expr_at(lhs, level))
                 }
                 _ => side(lhs),

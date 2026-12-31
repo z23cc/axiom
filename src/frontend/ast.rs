@@ -867,7 +867,21 @@ pub enum BinOp {
 }
 
 impl BinOp {
-    /// How tightly the operator binds. All of them group to the left.
+    pub(crate) fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge
+        )
+    }
+
+    pub(crate) fn is_bitwise(self) -> bool {
+        matches!(
+            self,
+            Self::BitAnd | Self::BitOr | Self::BitXor | Self::Shl | Self::Shr
+        )
+    }
+
+    /// How tightly the operator binds within a legal chain.
     pub(crate) fn level(self) -> u8 {
         match self {
             BinOp::Or => 0,
