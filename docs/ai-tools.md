@@ -66,6 +66,12 @@ preserve the sign or `let v: Vec<u64> = [0, n];` to store the bits.
 
 ## Names and bindings
 
+Choose enum and typestate tags distinct from built-in types. For example,
+use `S<Ready>` for a state and reserve `Vec<u64>` for an actual vector.
+Bind exactly one handler parameter per operation parameter, including `()`
+for a nullary operation. Give an `if` with a value in just one branch a
+terminating semicolon before starting a negative expression.
+
 Keep a module's own name free for local references. In `module app`, use
 `import lib as ext;` to distinguish `ext::run()` from `app::run()`.
 

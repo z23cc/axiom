@@ -4,6 +4,9 @@
 
 ### Moving existing programs
 
+- Use distinct variant names that cannot be read as built-in types in state annotations.
+- Separate an `if … else` statement from a following operator with `;` when any branch has a tail value.
+- Handler arms must bind exactly the declared number of operation parameters. Union branches retain their wider type in either order.
 - Write numeric separators only between valid digits. Use finite floats and LF or CRLF for line comments.
 - Large positive literals must fit an `i64` operand on either side of a binary operation. Use `I64.from_bits` for bit patterns.
 - Split guarded `|` patterns into separate arms when the same binding comes from different tuple positions.

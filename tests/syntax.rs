@@ -1050,3 +1050,21 @@ fn nested_closures_need_separate_pipes() {
         parse_expr_str(expr).unwrap_or_else(|e| panic!("{expr}: {e:?}"));
     }
 }
+
+#[test]
+fn a_state_tag_cannot_be_read_as_a_builtin_type() {
+    for kind in ["typestate", "enum"] {
+        for (tag, ty) in [
+            ("Vec", "Vec<u64>"),
+            ("Map", "Map<u64,u64>"),
+            ("Channel", "Channel<u64>"),
+            ("u64", "u64"),
+        ] {
+            refused(
+                &format!("module m\n{kind} S {{ §{tag} }} fn f()->S<{ty}> {{ new S.{tag} {{}} }}"),
+                "built-in type",
+            );
+            parse_module(&format!("module m\n{kind} S {{ Ready }} struct Box<T> {{ x:T }} fn f(x:Box<{ty}>)->S<Ready> {{ new S.Ready {{}} }}")).unwrap();
+        }
+    }
+}

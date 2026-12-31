@@ -478,6 +478,29 @@ impl Parser {
         let mut names = DistinctNames::new("variant");
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             let (vname, vspan) = self.expect_ident("state variant name")?;
+            // State annotations occupy a type argument. Built-in constructors
+            // such as Vec<u64> can reduce to the bare name internally.
+            let tag = (self.original_name)(&vname);
+            if matches!(
+                tag,
+                "Vec"
+                    | "Map"
+                    | "Channel"
+                    | "Key"
+                    | "Tainted"
+                    | "Secret"
+                    | "i64"
+                    | "u64"
+                    | "f64"
+                    | "bool"
+                    | "str"
+                    | "unit"
+            ) {
+                return Err(ParseError {
+                    message: format!("choose a variant name other than the built-in type `{tag}`"),
+                    span: vspan,
+                });
+            }
             names.add(&vname, vspan)?;
             let fields = if self.check(&TokenKind::LBrace) {
                 self.parse_fields()?
