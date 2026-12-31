@@ -78,7 +78,8 @@ any target first, the entire commit conflicts.
 ## Requests
 
 Every success includes `"ok":true`. The table lists the other fields in
-each reply. Use string values for all request fields. Choose a nonblank
+each reply. Supply `files` as a path-to-source object and `edits` as an array
+of objects. Choose a nonblank
 `session` name unique among active sessions. You can reuse it after the
 session ends.
 
