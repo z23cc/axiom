@@ -1396,9 +1396,9 @@ class Case:
             return
         call = f"p({', '.join(args)})"
         if rng.random() < 0.3:
-            caller.body += [f"    if {make.value_B(scope, 1)} {{ return 1; }}", f"    {call}"]
+            caller.body += [f"    if {make.value_B(scope, 1)} {{ return 8888; }}", f"    {call}"]
         elif rng.random() < 0.3:
-            caller.body.append(f"    if {make.value_B(scope, 1)} {{ {call} }} else {{ 2 }}")
+            caller.body.append(f"    if {make.value_B(scope, 1)} {{ {call} }} else {{ 8888 }}")
         else:
             caller.body.append(f"    {call}")
         callee.body = ["    0"]
@@ -1410,7 +1410,6 @@ class Case:
         # The callee returns this number for what it must never see.
         callee.body = [f"    if {' && '.join(f'({c})' for c in callee.requires)} {{ 0 }} else {{ 7777 }}"]
         callee.requires = []
-        caller.body = [line.replace("return 1;", "return 0;").replace("{ 2 }", "{ 0 }") for line in caller.body]
         calls = [self.input(caller) for _ in range(12)]
         results = self.run(self.main_program([callee, caller], calls, True), len(calls))
         if results is None:
