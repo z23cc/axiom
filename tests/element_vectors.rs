@@ -831,7 +831,7 @@ fn made() -> Vec<E> { [E.Y, new E.X { n: 1 }] }";
         "sort()",
         "reverse()",
         "sum()",
-        "bytes()",
+        "byte_size()",
         "slice(0, 1)",
         "contains(E.Y)",
         "map(|x| x)",
