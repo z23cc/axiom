@@ -1,6 +1,7 @@
 FROM rust:1-trixie
 
 RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+ && echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries \
  && apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       clang z3 nodejs python3 pkg-config openssl postgresql redis-server libhiredis-dev \
