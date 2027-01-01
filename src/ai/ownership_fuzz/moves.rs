@@ -569,23 +569,20 @@ impl Generator<'_> {
                 format!("let mut {} = mk({n});", self.declare("v", Kind::Vec, true))
             }
             3 => {
-                let v = self.any(Kind::Vec).filter(|_| self.allowed.second_names)?;
-                self.seen.insert("second name");
+                let v = self.any(Kind::Vec)?;
+                self.seen.insert("copy");
                 let w = self.declare("w", Kind::Vec, false);
-                self.share(self.names, v.id);
-                format!("let {w} = {};", v.name)
+                format!("let {w} = {}.clone();", v.name)
             }
             4 => self.eat(&[Kind::Vec], None)?,
             5 => {
                 let vars = self.assignable();
                 let v = self.rng.pick(&vars)?.clone();
-                if self.allowed.second_names && self.rng.percent(40) {
+                if self.rng.percent(40) {
                     let from = self.any(Kind::Vec)?;
-                    if from.id == v.id || from.arenas > v.arenas || !self.share(v.id, from.id) {
-                        return None;
-                    }
-                    self.seen.insert("second name by assignment");
-                    format!("{} = {};", v.name, from.name)
+                    self.seen.insert("copy by assignment");
+                    self.new_value(&v);
+                    format!("{} = {}.clone();", v.name, from.name)
                 } else {
                     let n = self.num();
                     self.new_value(&v);
@@ -751,8 +748,7 @@ impl Generator<'_> {
                 }
                 self.seen.insert("for over a container");
                 // The loop is one more owner, so nothing in it moves the elements that later turns
-                // read. The checker allows that for a second name, `for e in v { let w = v;
-                // eat(take w); v = mk(1); }`, and native code reads freed memory (an open bug).
+                // read.
                 self.declare("iterated", Kind::Iterated, false);
                 self.share(self.names, v.id);
                 let (e, body) = self.turns(depth, turns, stmts, Some("e"));

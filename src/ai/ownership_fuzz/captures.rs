@@ -217,12 +217,15 @@ impl Generator<'_> {
     }
 
     fn expr(&mut self, scope: &Scope, ty: Ty, depth: u64) -> Value {
-        if (ty.is_scalar() || self.allowed.second_names)
+        if (ty != Ty::Struct || self.allowed.second_names)
             && self.rng.percent(50)
-            && let Some(var) = self.var(scope, ty)
+            && let Some(mut var) = self.var(scope, ty)
         {
-            if !ty.is_scalar() {
+            if ty == Ty::Struct {
                 self.seen.insert("second name");
+            } else if !ty.is_scalar() {
+                self.seen.insert("copy");
+                var.code += ".clone()";
             }
             return var;
         }
@@ -464,7 +467,11 @@ impl Generator<'_> {
         } else {
             value.max
         };
-        let code = limited(ty, value, max);
+        let mut code = limited(ty, value, max);
+        // `let v = v;` hides the old name, so it needs no copy.
+        if code.strip_suffix(".clone()") == Some(name) {
+            code = name.into();
+        }
         self.bind(name, ty, max);
         let declared = if ty == Ty::I64 { ": i64" } else { "" };
         format!("let mut {name}{declared} = {code};")
@@ -619,9 +626,9 @@ impl Generator<'_> {
             0 => (format!("{name}.push({x}); {name}.len()"), MAX_LEN),
             1 => return Some(value(format!("grow(mut {name}, {x} % 99)"), 98)),
             2 => (format!("{name}[0] = {x}; size({name})"), MAX_LEN),
-            3 if self.allowed.second_names && x != "w" => {
-                self.seen.insert("second name");
-                (format!("let mut w = {name}; w.push({x}); {x}"), 98)
+            3 if x != "w" => {
+                self.seen.insert("copy");
+                (format!("let mut w = {name}.clone(); w.push({x}); {x}"), 98)
             }
             _ => (format!("{name} = [{x}, 4]; {name}.push(1); {x}"), 98),
         };
@@ -678,12 +685,16 @@ impl Generator<'_> {
         };
         let (name, ty, max) = *self.rng.pick(&vars)?;
         let form = self.rng.range(0, 5);
-        if form == 4 && self.allowed.second_names && !ty.is_scalar() {
+        if form == 4 && !ty.is_scalar() && (ty != Ty::Struct || self.allowed.second_names) {
             let same = Self::vars(&scope, |other, _| other == ty);
             let from = self.rng.pick(&same).map(|var| var.0);
             let from = from.filter(|from| *from != name)?;
-            self.seen.insert("second name by assignment");
             self.outdate(name);
+            if ty != Ty::Struct {
+                self.seen.insert("copy by assignment");
+                return Some(format!("{name} = {from}.clone();"));
+            }
+            self.seen.insert("second name by assignment");
             return Some(format!("{name} = {from};"));
         }
         self.outdate(name);

@@ -17,7 +17,11 @@ fn assert_new(what: &str, code: &str) {
     } else {
         format!("module part\n{code}")
     };
-    let new = respell(&text).unwrap_or_else(|e| panic!("{what}: {e:?}\n{text}"));
+    let mut new = respell(&text).unwrap_or_else(|e| panic!("{what}: {e:?}\n{text}"));
+    // `w[1]` in a closure, where the type of `w` is not known, could be a read of a map.
+    if !text.contains("Map") {
+        new.left.retain(|left| left.code != "SYNTAX_MAP_GET");
+    }
     assert!(
         new.applied.is_empty() && new.left.is_empty(),
         "{what}: {:?} {:?}\n{text}",
