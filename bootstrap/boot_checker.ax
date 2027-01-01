@@ -298,6 +298,9 @@ fn check_expr_type(nid: u64, want: u64)
     } else {
         check_type(AstNodes[nid].tok, got, want);
     }
+    if want == 5 {
+        check_vector_result(nid);
+    }
 }
 
 fn is_method_effect(tok: u64) -> bool
@@ -366,6 +369,143 @@ fn check_move(arg: u64, want: u64)
     SymTab[sy].moved = true;
 }
 
+// A literal, Vec.new() and a call give a new vector. A named vector keeps its owner.
+fn owns_vector(nid: u64) -> bool
+    uses { AstNodes }
+{
+    let k = AstNodes[nid].kind;
+    k == 21 || (AstNodes[nid].ty == 5 && (k == 4 || (k == 7 && AstNodes[nid].d == 1)))
+}
+
+// Only the caller owns a vector that it passes without `take`.
+fn borrowed_vector(sy: u64) -> bool
+    uses { State, Tokens, Fns, SymTab }
+{
+    SymTab[sy].slot < Fns[State[0].fn_id].param_count && Tokens[SymTab[sy].name_tok - 1].kind != 93
+}
+
+fn check_vector_result(nid: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Fns, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[nid].tok;
+    if AstNodes[nid].kind == 2 {
+        if borrowed_vector(sym_lookup(tok) - 1) {
+            refuse_name(tok, "cannot return the borrowed vector ", "");
+        }
+    } else if !owns_vector(nid) {
+        refuse(tok, "only a named or a new Vec<u64> may be the result in the self-hosted subset");
+    }
+}
+
+fn check_vector_live(tok: u64, sy: u64)
+    uses { State, LoadedMods, Tokens, SymTab, Io, Out, Console }
+{
+    if SymTab[sy].moved {
+        refuse_name(tok, "use of moved variable ", "");
+    }
+}
+
+// `mode` as in vector_mode.
+fn check_vector_arg(arg: u64, mode: u64)
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[arg].tok;
+    let k = AstNodes[arg].kind;
+    if mode == 0 {
+        if k != 2 && k != 4 && k != 21 {
+            refuse(tok, "a borrowed argument must be a named Vec<u64>, a call or a vector literal in the self-hosted subset");
+        }
+        check_type(tok, check_expr(arg), 5);
+        return;
+    }
+    if mode == 93 && k == 250 {
+        let value = AstNodes[arg].a;
+        check_type(AstNodes[value].tok, check_expr(value), 5);
+        if !owns_vector(value) {
+            refuse(tok, "`take` requires a variable or a new Vec<u64> in the self-hosted subset");
+        }
+        AstNodes[arg].ty = 5;
+        return;
+    }
+    if mode == 93 && k != 124 {
+        refuse(tok, "the parameter takes ownership of this Vec<u64>: mark the argument with `take`");
+    }
+    if mode == 4 && k != 251 {
+        refuse(tok, "the parameter changes this Vec<u64>: mark the argument with `mut`");
+    }
+    let sy1 = sym_lookup(tok);
+    if sy1 == 0 {
+        refuse_name(tok, "undefined variable ", "");
+    }
+    let sy = sy1 - 1;
+    check_type(tok, SymTab[sy].ty, 5);
+    check_vector_live(tok, sy);
+    if SymTab[sy].arenas < State[0].arenas {
+        refuse_name(tok, "", " is from outside of the `arena` that changes it, which is not in the self-hosted subset");
+    }
+    if mode == 4 {
+        check_mutable(tok, sy);
+    } else {
+        if borrowed_vector(sy) {
+            refuse_name(tok, "cannot move the borrowed vector ", "");
+        }
+        SymTab[sy].moved = true;
+    }
+    AstNodes[arg].e = SymTab[sy].slot;
+    AstNodes[arg].ty = 5;
+}
+
+// The callee reads a borrowed vector after all arguments have been evaluated, so no later argument
+// may change or move it. The nodes after an argument and before the call belong to the later ones.
+fn check_aliases(call: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let mut cur = AstNodes[call].b;
+    while cur != 0 {
+        let arg = ListItems[cur].node_id;
+        let k = AstNodes[arg].kind;
+        if AstNodes[arg].ty == 5 && (k == 2 || k == 251) {
+            let mut n = arg + 1;
+            while n < call {
+                let other = AstNodes[n].kind;
+                if AstNodes[n].ty == 5 && AstNodes[n].e == AstNodes[arg].e
+                    && (other == 124 || other == 251 || (k == 251 && other == 2)) {
+                    refuse_name(AstNodes[n].tok, "", " is also an earlier argument of this call, which changes or moves it");
+                }
+                n += 1;
+            }
+        }
+        cur = ListItems[cur].next;
+    }
+}
+
+// The next iteration would move the vector again. `break` also hides a move from the code after the loop.
+fn check_loop_moves(nid: u64, outer_slots: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
+{
+    let mut i = AstNodes[nid].e;
+    while i < nid {
+        if AstNodes[i].kind == 124 && AstNodes[i].ty == 5 && AstNodes[i].e < outer_slots {
+            refuse_name(AstNodes[i].tok, "cannot move the outer vector ", " inside of `while`");
+        }
+        i += 1;
+    }
+}
+
+fn moved_vectors() -> u64
+    uses { State, SymTab }
+{
+    let mut count: u64 = 0;
+    let mut sy = State[0].sym_start;
+    while sy < SymTab.len() {
+        if SymTab[sy].moved && SymTab[sy].ty == 5 {
+            count += 1;
+        }
+        sy += 1;
+    }
+    count
+}
+
 // Only this argument position may turn a bare name into a function value.
 fn check_callback(arg: u64)
     uses { State, LoadedMods, Tokens, AstNodes, Params, Fns, SymTab, Io, Out, Console }
@@ -413,11 +553,10 @@ fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64) ->
         if is_secret_type(Params[p].ty) {
             refuse(AstNodes[arg].tok, "passing Secret arguments is not in the self-hosted subset");
         }
-        if Params[p].ty == 5 && AstNodes[arg].kind != 2 && AstNodes[arg].kind != 21 {
-            refuse(AstNodes[arg].tok, "a borrowed argument must be a named Vec<u64> or a vector literal in the self-hosted subset");
-        }
         if Params[p].ty == 9 {
             check_callback(arg);
+        } else if Params[p].ty == 5 {
+            check_vector_arg(arg, vector_mode(p));
         } else if is_state_type(Params[p].ty) {
             check_move(arg, Params[p].ty);
         } else if Params[p].ty == 8 {
@@ -487,6 +626,7 @@ fn check_call(nid: u64, tok: u64, fi: u64, args: u64, count: u64, params: u64, p
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     let _arg = check_args(tok, args, count, params, param_count);
+    check_aliases(nid);
     let mut cur = Fns[fi].uses_head;
     while cur != 0 {
         check_effect_name(tok, ListItems[cur].node_id);
@@ -601,7 +741,14 @@ fn check_variable_method(nid: u64, sy: u64) -> u64
             }
         }
         AstNodes[nid].d = 2;
-        return check_builtin(nid, row);
+        check_vector_live(tok, sy);
+        let ret = check_builtin(nid, row);
+        // The receiver is read after the arguments.
+        check_vector_live(tok, sy);
+        if ty == 5 && tok_is(AstNodes[nid].a, "set") {
+            AstNodes[nid].kind = 253;
+        }
+        return ret;
     }
     check_impl_call(nid, ty, sy + 1)
 }
@@ -1279,7 +1426,7 @@ fn check_branches(nid: u64, in_loop: bool) -> u64
     let mut live = Vec.new();
     let mut sy = State[0].sym_start;
     while sy < SymTab.len() {
-        if SymTab[sy].active == 1 && is_state_type(SymTab[sy].ty) && !SymTab[sy].moved {
+        if SymTab[sy].active == 1 && (is_state_type(SymTab[sy].ty) || SymTab[sy].ty == 5) && !SymTab[sy].moved {
             live.push(sy);
         }
         sy += 1;
@@ -1337,7 +1484,10 @@ fn check_branches(nid: u64, in_loop: bool) -> u64
     while i < live.len() {
         let binding = live.get(i);
         let moved = taken.get(i) == 1;
-        if yes_ends == no_ends && moved != SymTab[binding].moved {
+        if yes_ends == no_ends && moved && SymTab[binding].ty == 5 {
+            // A vector that only one arm moves is unusable after both.
+            SymTab[binding].moved = true;
+        } else if yes_ends == no_ends && moved != SymTab[binding].moved && SymTab[binding].ty != 5 {
             refuse_name(SymTab[binding].name_tok, "inconsistent typestate move of ", " across branches");
         }
         if no_ends {
@@ -1686,6 +1836,7 @@ fn expr_type(nid: u64) -> u64
             refuse(tok, "only Vec<u64> parameters can be indexed in a contract or range query");
         }
         check_expr_type(AstNodes[nid].b, 2);
+        check_vector_live(tok, sy);
         return 2;
     }
     SymTab[sy].ty
@@ -1901,7 +2052,11 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
         return check_branches(nid, in_loop) == 1;
     }
     if k == 14 {
+        let moved = moved_vectors();
         check_expr_type(AstNodes[nid].a, 3);
+        if moved_vectors() != moved {
+            refuse(tok, "a `while` condition cannot move a vector");
+        }
         let inv = AstNodes[nid].c;
         let outer_slots = State[0].slot;
         if inv != 0 {
@@ -1911,6 +2066,7 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
             Fns[State[0].fn_id].proof = 1;
         }
         let _b = check_block(AstNodes[nid].b, true);
+        check_loop_moves(nid, outer_slots);
         if inv != 0 {
             AstNodes[nid].d = loop_writes(nid, outer_slots);
         }
@@ -2120,7 +2276,7 @@ fn check_fn(fi: u64)
     let mut p = Fns[fi].param_head;
     while p != 0 {
         let mut mutable: u64 = 0;
-        if p == Fns[fi].param_head && Fns[fi].receiver == 2 {
+        if (p == Fns[fi].param_head && Fns[fi].receiver == 2) || vector_mode(p) != 0 {
             mutable = 1;
         }
         let _s = declare(Params[p].name_tok, mutable, Params[p].ty);
@@ -2357,6 +2513,9 @@ fn check_backend(backend: u64)
         }
         if backend != 0 && has_param_type(Fns[fi].param_head, 5) {
             refuse_name(Fns[fi].name_tok, "", " has a Vec<u64> parameter: use --llvm");
+        }
+        if backend != 0 && Fns[fi].ret == 5 {
+            refuse_name(Fns[fi].name_tok, "", " has a Vec<u64> result: use --llvm");
         }
         if backend != 0 && has_i64(fi) {
             refuse(Fns[fi].name_tok, "i64 is not in the subset of this backend: use --llvm");

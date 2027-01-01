@@ -263,7 +263,7 @@ fn emit_args(args: u64) -> u64
             fn_ref = AstNodes[arg].e + 1;
         } else {
             t = emit_expr(arg);
-            if owns_vector(arg) {
+            if owns_vector(arg) || moves_vector(arg) {
                 push_temp_vector(t, 5);
             }
         }
@@ -1048,7 +1048,13 @@ fn emit_expr(nid: u64) -> u64
         emit_secret_type(AstNodes[nid].b);
         return emit_load_slot(AstNodes[nid].e, AstNodes[nid].ty);
     }
-    if k == 2 || k == 124 || (k == 123 && !is_struct_type(AstNodes[nid].c)) {
+    if k == 250 {
+        return emit_expr(AstNodes[nid].a);
+    }
+    if k == 124 && AstNodes[nid].ty == 5 {
+        return emit_vector_move(nid);
+    }
+    if k == 2 || k == 124 || k == 251 || (k == 123 && !is_struct_type(AstNodes[nid].c)) {
         return emit_load_slot(AstNodes[nid].e, AstNodes[nid].ty);
     }
     if k == 41 || k == 125 {
@@ -1169,7 +1175,7 @@ fn emit_expr(nid: u64) -> u64
     if k == 6 {
         return emit_cast("xor i64 ", emit_expr(AstNodes[nid].a), ", 1\n");
     }
-    if k == 7 || k == 100 || k == 101 || k == 112 {
+    if k == 7 || k == 100 || k == 101 || k == 112 || k == 253 {
         return emit_method_call(nid);
     }
     if k == 180 {
@@ -1242,12 +1248,32 @@ fn emit_if(nid: u64, live: u64) -> bool
     false
 }
 
-// Both a literal and Vec.new() allocate. Reading a named vector only borrows it.
-fn owns_vector(nid: u64) -> bool
+// An argument that the callee drops.
+fn moves_vector(nid: u64) -> bool
     uses { AstNodes }
 {
-    let k = AstNodes[nid].kind;
-    k == 21 || (k == 7 && AstNodes[nid].d == 1 && AstNodes[nid].ty == 5)
+    AstNodes[nid].ty == 5 && (AstNodes[nid].kind == 124 || AstNodes[nid].kind == 250)
+}
+
+// The slot of a moved vector holds a null handle, which its later drop ignores.
+// This covers a move on only some of the paths to the drop.
+fn emit_vector_move(nid: u64) -> u64
+    uses { State, AstNodes, Out }
+{
+    let value = emit_load_slot(AstNodes[nid].e, 5);
+    Out.str("  store i64 0, ptr %slot_");
+    Out.u64(AstNodes[nid].e);
+    Out.str("\n");
+    value
+}
+
+// Adds the vector in a variable to the cleanup stack.
+fn push_vector_owner(slot: u64, live: u64) -> u64
+    uses { CallTmps }
+{
+    let head = CallTmps.len();
+    let _owner = CallTmps.insert(0, slot + 1, 5, live);
+    head
 }
 
 fn emit_vector_drop(value: u64, ty: u64)
@@ -1263,11 +1289,11 @@ fn emit_vector_drop(value: u64, ty: u64)
     Out.str(")\n");
 }
 
-// The cleanup stack interleaves owned vectors (5 or 10), arena boundaries (17)
+// The cleanup stack interleaves owned vectors (5 or 10, as a value or as the slot fn_ref - 1), arena boundaries (17)
 // and loops (14, with condition and end labels). A jump stops at the first
 // loop. A return crosses all loops. Fallthrough consumes only this block.
 fn emit_cleanup(live: u64, outer: u64, jump: u64)
-    uses { State, CallTmps, Out }
+    uses { State, AstNodes, CallTmps, Out }
 {
     let mut cur = live;
     while cur != outer {
@@ -1283,6 +1309,8 @@ fn emit_cleanup(live: u64, outer: u64, jump: u64)
             }
         } else if kind == 17 {
             Out.str("  call void @axiom_arena_exit()\n");
+        } else if CallTmps[cur].fn_ref != 0 {
+            emit_vector_drop(emit_load_slot(CallTmps[cur].fn_ref - 1, kind), kind);
         } else {
             emit_vector_drop(CallTmps[cur].tmp_id, kind);
         }
@@ -1294,7 +1322,9 @@ fn emit_ret(value: u64, live: u64)
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     let mut t: u64 = 0;
-    if value != 0 {
+    if value != 0 && AstNodes[value].ty == 5 && AstNodes[value].kind == 2 {
+        t = emit_vector_move(value);
+    } else if value != 0 {
         t = emit_expr(value);
     }
     emit_cleanup(live, 0, 0);
@@ -1370,9 +1400,7 @@ fn emit_block(blk: u64, outer: u64) -> bool
             // The buffers in a literal stay on the stack until this block ends.
             live = CallTmps[0].next;
             if owns_vector(rhs) {
-                let head = CallTmps.len();
-                let _owner = CallTmps.insert(value, 0, 5, live);
-                live = head;
+                live = push_vector_owner(AstNodes[nid].e, live);
             }
         } else if k == 12 {
             emit_ret(AstNodes[nid].a, live);
@@ -1451,7 +1479,7 @@ fn emit_block(blk: u64, outer: u64) -> bool
 }
 
 fn emit_llvm_fn(fi: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
 {
     let params = Fns[fi].param_count;
     let mut first_local: u64 = 0;
@@ -1515,7 +1543,18 @@ fn emit_llvm_fn(fi: u64)
         cur = ListItems[cur].next;
     }
     let body = Fns[fi].body;
-    if !emit_block(body, 0) {
+    let mut live: u64 = 0;
+    i = 0;
+    cur = Fns[fi].param_head;
+    while cur != 0 {
+        if vector_mode(cur) == 93 {
+            live = push_vector_owner(i, live);
+        }
+        i += 1;
+        cur = Params[cur].next;
+    }
+    if !emit_block(body, live) {
+        emit_cleanup(live, 0, 0);
         Out.str("  ret i64 0\n");
     }
     Out.str("}\n\n");

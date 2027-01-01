@@ -1081,6 +1081,9 @@ fn check_provable(fi: u64, prefix: u64) -> bool
     if !Fns[fi].has_contract {
         check_signed_proof(fi);
     }
+    if has_changed_vector(Fns[fi].param_head) || Fns[fi].ret == 5 {
+        unproven(fi, ": the self-hosted prover cannot use `take`, `mut` or result vectors");
+    }
     let mut calls = false;
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
@@ -1120,6 +1123,9 @@ fn check_provable(fi: u64, prefix: u64) -> bool
             let callee = AstNodes[nid].e;
             if Fns[callee].uses_head != 0 || Fns[callee].ret == 4 {
                 unproven(fi, ": it calls a function with effects or with a str result");
+            }
+            if has_changed_vector(Fns[callee].param_head) || Fns[callee].ret == 5 {
+                unproven(fi, ": it calls a function with `take`, `mut` or result vectors");
             }
             if Fns[callee].proof == 0 {
                 Fns[callee].proof = 1;
@@ -1584,7 +1590,8 @@ fn taken_constructor(fi: u64, slot: u64) -> u64
 fn prove_call_inputs(fi: u64, call: u64) -> bool
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
-    if has_enum(fi) {
+    // The entry value of a vector says nothing about it after a write.
+    if has_enum(fi) || has_changed_vector(Fns[fi].param_head) {
         return false;
     }
     smt_header(fi);

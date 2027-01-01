@@ -244,6 +244,9 @@ fn build_methods()
 //  171 extern call: b=arguments c=count e=declaration
 //  173 AuditLog.record: b=arguments c=count
 //  175 sanitize: a=operand
+//  124 is also a named Vec<u64> argument that moves to the callee: e=slot ty=5
+//  250 take of a new Vec<u64>: a=operand      251 `mut` argument: e=slot
+//  253 v.set(i, x) on a Vec<u64>: same fields as a method of a variable
 //  176 unused @server durable table: a=columns b=count c=next declaration from AstNodes[0].c
 //  190 Ok, 191 Err: a=payload b=explicit success type token or zero
 //  192 ?: a=operand b=enclosing Result type c=enclosing function
@@ -318,6 +321,9 @@ fn build_constructs()
     construct(124, "`take`", true, false, false, false, true);
     construct(125, "a typestate payload", true, false, false, false, true);
     construct(126, "a typestate payload field", true, false, false, false, true);
+    construct(250, "`take` of a new vector", true, false, false, false, false);
+    construct(251, "a `mut` argument", true, false, false, false, false);
+    construct(253, "a Vec<u64> write", true, false, false, false, false);
     construct(127, "`audit declassify`", true, false, false, false, false);
     construct(170, "an external function", true, false, false, false, false);
     construct(171, "an external call", true, false, false, false, false);
