@@ -41,7 +41,7 @@ fn rejected(prefix: u64, tail: str, valid: bool) -> bool {
     let suffix = Bytes.from_hex(tail);
     let mut b = Bytes.with_capacity(prefix + suffix.len());
     for i in 0..prefix { b.push(65); }
-    for j in 0..suffix.len() { b.push(suffix[j]); }
+    for j in 0..suffix.len() { b.push(suffix.get(j)); }
     if b.is_valid_utf8() != valid { return false; }
     let decoded = b.into_utf8();
     match decoded {

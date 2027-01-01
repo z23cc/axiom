@@ -3309,7 +3309,7 @@ fn a_loop_over_a_vector_does_not_see_a_change_from_another_place() {
         // These methods have the names of methods that only read a vector.
         format!("{holder} for x in h.v {{ s += x + h.sum(); }} s"),
         format!("{holder} for x in h.v {{ s += x + h.len(); }} s"),
-        format!("{holder} for x in h.v {{ s += x + h[1]; }} s"),
+        format!("{holder} for x in h.v {{ s += x + h.get(1); }} s"),
     ] {
         let source = format!(
             "module m

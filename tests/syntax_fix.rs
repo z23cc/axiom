@@ -366,23 +366,22 @@ fn a_method_of_the_program_is_no_old_spelling() {
 fn a_type_from_another_file_counts() {
     let root = temp_folder();
     let lib = "module lib\npub fn names() -> Vec<str> { [\"a\"] }\n";
-    let app =
-        "module app\nimport lib;\nfn main() -> u64 { let v = lib::names(); v.get(0).len() }\n";
+    let app = "module app\nimport lib;\nfn main() -> u64 { let v = lib::names(); v.get_opt(0).unwrap_or(\"\").len() }\n";
     support::write_files(&root, &[("lib.ax", lib), ("app.ax", app)]);
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_axiom"));
     command.args(["fix", "app.ax", "--syntax", "--write"]);
     let (status, out, err) = support::process::run(command, &root);
     assert!(status.success(), "{out}{err}");
     let text = fs::read_to_string(root.join("app.ax")).unwrap();
-    assert_eq!(text, app.replace("v.get(0)", "v[0]"));
+    assert_eq!(text, app.replace("get_opt", "get"));
     fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn code_blocks_in_markdown_change() {
-    let old = "Use `v.get(i)`.\n\n```axiom\nfn f(v: Vec<u64>) -> u64 { v.get(0) }\n```\n\n```sh\nfn f() -> () {}\n```\n\n```axiom\nv.get(0)\n```\n";
+    let old = "Use `v.get_opt(i)`.\n\n```axiom\nfn f(v: Vec<u64>) -> bool { v.get_opt(0).is_some() }\n```\n\n```sh\nfn f() -> () {}\n```\n\n```axiom\nv.get_opt(0)\n```\n";
     let fixed = respell_markdown(old);
-    assert_eq!(fixed.text, old.replacen("{ v.get(0) }", "{ v[0] }", 1));
+    assert_eq!(fixed.text, old.replacen("{ v.get_opt(0)", "{ v.get(0)", 1));
     let unread: Vec<_> = fixed.unread.iter().map(|e| e.span.line).collect();
     assert_eq!(unread, [12]);
 }
@@ -606,9 +605,9 @@ fn an_old_spelling_that_the_tool_leaves_is_a_warning() {
     assert_eq!(warnings[0]["code"], "SYNTAX_INDEX_SET");
     assert!(warnings[0].get("quick_fix").is_none(), "{report}");
 
-    let both = main.replace("v[0] }", "v.get(0) }");
+    let both = main.replace("v[0] }", "v.get_opt(0).unwrap_or(0) }");
     let report = check(&format!("module app\n{both}\n"), 1);
-    assert_eq!(report["tier0_diagnostics"][0]["code"], "SYNTAX_INDEX_GET");
+    assert_eq!(report["tier0_diagnostics"][0]["code"], "SYNTAX_GET_OPT");
 }
 
 #[test]
