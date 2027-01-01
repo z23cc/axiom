@@ -377,6 +377,9 @@ reject explicit "fn bad() $fx { $open r.drop(); }" 3 'runs only at the end of a 
 reject temporary "fn see(r: Res) -> u64 { r.id } fn bad() -> u64 $fx { see(Res.new(1, \"r\")) }" 3 "$one" -
 reject option "fn bad() -> Option<Res> $fx { Some(Res.new(1, \"r\")) }" 3 "$one" -
 reject option_copy "fn bad() -> Option<Res> $fx { $open Some(r) }" 3 "$one" -
+reject variant "enum Slot { Free, Used { r: Res } } fn bad() -> Slot $fx { new Slot.Used { r: Res.new(1, \"r\") } }" 3 'destructor' -
+reject take_param "fn bad(take r: Res) $fx { }" 2 'only typestate and Vec<u64> parameters use `take`' -
+reject take_arg "fn see(r: Res) { } fn bad() $fx { $open see(take r); }" 3 'take' -
 reject nested 'struct Holder { r: Res }' 3 'its own destructor' -
 reject no_effect 'fn bad() uses { Ffi } { let r = Res.new(1, "r"); }' 3 'needs an effect' UNDECLARED_EFFECT
 reject no_effect_unused 'fn bad() uses { Ffi } { Res.new(1, "r"); }' 3 'needs an effect' UNDECLARED_EFFECT

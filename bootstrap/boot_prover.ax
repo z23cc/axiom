@@ -194,7 +194,10 @@ fn smt_tag_test(ty: u64)
 fn smt_valid(ty: u64)
     uses { Out }
 {
-    if is_option_type(ty) {
+    if is_option_type(ty) && !is_struct_type(option_payload(ty)) {
+        // No proof uses such a value, so its range is no fact.
+        Out.str("true");
+    } else if is_option_type(ty) {
         Out.str("(=> ");
         smt_tag_test(ty);
         Out.str("x) (valid");
@@ -269,7 +272,9 @@ fn smt_field_path(nid: u64) -> u64
     }
     let depth = smt_field_path(AstNodes[nid].b);
     Out.str("(");
-    if is_result_type(AstNodes[nid].c) {
+    if is_option_type(AstNodes[nid].c) {
+        Out.str("oval");
+    } else if is_result_type(AstNodes[nid].c) {
         if AstNodes[nid].f == 1 {
             Out.str("value");
         } else {
@@ -317,7 +322,9 @@ fn smt_match_bind(nid: u64, arm: u64) -> u64
             return 0;
         }
         binding = nid;
-        selector = "oval";
+        if !binds_option(nid) {
+            selector = "oval";
+        }
     } else if AstNodes[nid].kind == 193 && AstNodes[arm].b != 0 {
         if AstNodes[arm].d == 0 {
             selector = "error";
@@ -1084,6 +1091,9 @@ fn check_provable(fi: u64, prefix: u64) -> bool
     if !Fns[fi].has_contract {
         check_signed_proof(fi);
     }
+    if has_changed_vector(Fns[fi].param_head) || Fns[fi].ret == 5 {
+        unproven(fi, ": the self-hosted prover cannot use `take`, `mut` or result vectors");
+    }
     let mut calls = false;
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
@@ -1126,6 +1136,9 @@ fn check_provable(fi: u64, prefix: u64) -> bool
             let callee = AstNodes[nid].e;
             if Fns[callee].uses_head != 0 || Fns[callee].ret == 4 {
                 unproven(fi, ": it calls a function with effects or with a str result");
+            }
+            if has_changed_vector(Fns[callee].param_head) || Fns[callee].ret == 5 {
+                unproven(fi, ": it calls a function with `take`, `mut` or result vectors");
             }
             if Fns[callee].proof == 0 {
                 Fns[callee].proof = 1;
@@ -1590,7 +1603,8 @@ fn taken_constructor(fi: u64, slot: u64) -> u64
 fn prove_call_inputs(fi: u64, call: u64) -> bool
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
-    if has_enum(fi) {
+    // The entry value of a vector says nothing about it after a write.
+    if has_enum(fi) || has_changed_vector(Fns[fi].param_head) {
         return false;
     }
     smt_header(fi);

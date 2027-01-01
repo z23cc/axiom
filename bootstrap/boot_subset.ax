@@ -126,7 +126,7 @@ fn build_symbols()
 // removes this marker.
 // 20..99 are nominal enums (19 + the declaration node).
 // 100 + 2*n is the key of table n, 101 + 2*n the struct declared by node n.
-// 2^31 + the struct type code identifies an inline Option<Record>.
+// 2^31 + the type code of a struct, u64, i64, bool or str identifies an inline Option.
 // 2^32 + n identifies a typestate family or concrete state by declaration node.
 // 2^33 + n identifies a Secret<label, u64> parameter by its label token.
 // 2^62 + ok * 2^31 + err encodes the two payload type codes of Result<Ok, Err>.
@@ -235,11 +235,15 @@ fn build_methods()
 //   41 struct literal b=initializers in source order d=1 directly bound by `let`
 //   42 field initializer a=value f=field index
 //   43 field access a=name token b=next field|0 d=1 receiver of 181 f=field index; head c=root type e=slot
-//   60 enum definition a=variants in Params b=count
+//   60 enum definition a=variants in Params b=count c=1 if a variant has fields. The `ty` of such
+//      a variant is a struct without a name, a node 40 with the token of the enum.
 //   61 enum variant a=tag (resolved from a dotted name, kind 43)
 //  210 match a=subject b=arms d=1 value unused. It compares an integer, a bool or the tag of an enum.
-//  211 arm a=value b=patterns f=LLVM label
+//  211 arm a=value b=patterns c=name after `as` e=its slot f=LLVM label
 //  212 pattern a=value or tag b=variant token c=0 `_`, 1 integer, 2 negative integer, 3 bool, 4 variant
+//  213 method of an Option variable b=arguments d=1 is_some,2 is_none,3 unwrap_or e=slot f=its type
+//  214 U64.from_bits a=operand
+//  215 variant with fields a=its struct literal c=tag
 //   64 generic function a=module b=type parameter token c=params d=count e=body f=next ty=result
 //      AstNodes[0].a heads the list of templates. The original body is checked but never emitted.
 //  120 typestate family a=first state b=count c=token after declaration
@@ -254,7 +258,13 @@ fn build_methods()
 //  171 extern call: b=arguments c=count e=declaration
 //  173 AuditLog.record: b=arguments c=count
 //  175 sanitize: a=operand
+//  124 is also a named Vec<u64> argument that moves to the callee: e=slot ty=5
+//  250 take of a new Vec<u64>: a=operand      251 `mut` argument: e=slot
+//  253 v.set(i, x) on a Vec<u64>: same fields as a method of a variable
 //  176 unused @server durable table: a=columns b=count c=next declaration from AstNodes[0].c
+//  150 None a=explicit payload type token or zero, 151 Some a=value b=as for 150
+//  152 Option match a=subject b=Some value c=None value d=payload name, or whole value after `as`
+//      e=its slot f=explicit payload type token
 //  190 Ok, 191 Err: a=payload b=explicit success type token or zero
 //  192 ?: a=operand b=enclosing Result type c=enclosing function
 //  193 Result match: a=subject b=Ok arm c=Err arm
@@ -322,6 +332,9 @@ fn build_constructs()
     construct(210, "a `match`", true, false, false, false, false);
     construct(211, "a match arm", true, false, false, false, false);
     construct(212, "a match pattern", true, false, false, false, false);
+    construct(213, "a method of an Option", true, false, false, false, false);
+    construct(214, "`U64.from_bits`", true, false, false, false, false);
+    construct(215, "an enum variant with fields", true, false, false, false, false);
     construct(120, "a typestate", true, false, false, false, true);
     construct(121, "a typestate state", true, false, false, false, true);
     construct(122, "a typestate constructor", true, false, false, false, true);
@@ -329,6 +342,9 @@ fn build_constructs()
     construct(124, "`take`", true, false, false, false, true);
     construct(125, "a typestate payload", true, false, false, false, true);
     construct(126, "a typestate payload field", true, false, false, false, true);
+    construct(250, "`take` of a new vector", true, false, false, false, false);
+    construct(251, "a `mut` argument", true, false, false, false, false);
+    construct(253, "a Vec<u64> write", true, false, false, false, false);
     construct(127, "`audit declassify`", true, false, false, false, false);
     construct(170, "an external function", true, false, false, false, false);
     construct(171, "an external call", true, false, false, false, false);
