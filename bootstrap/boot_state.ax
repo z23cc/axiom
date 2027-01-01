@@ -187,7 +187,15 @@ table Conts {
     loop_id: u64, // the end of the body of this `while`, or 0
 }
 
+// An argument of a call, or an entry of the cleanup stack. Only `entry` tells which, because a
+// type code says what a value is and not how to release it:
+//   0 argument: tmp_id or fn_ref=1 + function, ty
+//   1 owned container in tmp_id, ty              2 owned container in the variable slot tmp_id, ty
+//   3 struct with an `impl Drop` in slot tmp_id, ty
+//   4 arena                                      5 loop: tmp_id=label for `continue` fn_ref=its end
+//   6 a struct as in 3 that this path returns, so nothing releases it
 table CallTmps {
+    entry: u64,
     tmp_id: u64,
     fn_ref: u64,
     ty: u64,
