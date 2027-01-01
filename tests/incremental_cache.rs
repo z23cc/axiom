@@ -1335,3 +1335,210 @@ fn alpha_renaming_reuses_z3_proofs_jit_code_and_csg_hashes() {
         "expected 2 x86_64 JIT hits and 0 recompiles"
     );
 }
+
+#[test]
+fn pure_test_and_doctest_cache_respects_alpha_equivalence_effects_and_seal() {
+    let root = test_dir("unison-test-cache");
+    let file = root.join("main.ax");
+    let report = root.join("report.json");
+    let site = root.join("site");
+
+    let src_v1 = r#"module cached_tests
+/// ```axiom
+/// assert_eq(add(2, 3), 5);
+/// ```
+pub fn add(x: u64, y: u64) -> u64 requires { x < 1000, y < 1000 } {
+    let s = x + y;
+    s
+}
+pub fn double(n: u64) -> u64 requires { n < 1000 } { n + n }
+fn noisy() -> u64 uses { Console } {
+    Console.print("side-effect");
+    7
+}
+test "pure add" { assert_eq(add(10, 20), 30); }
+test "pure double" { assert_eq(double(6), 12); }
+test "effectful console" { assert_eq(noisy(), 7); }
+"#;
+    fs::write(&file, src_v1).unwrap();
+
+    // 1. Cold incremental test run: 0 cached, writes sealed `.axiom/test_cache.tsv`.
+    let out1 = cli_isolated(
+        &root,
+        &[
+            "test",
+            file.to_str().unwrap(),
+            "--incremental",
+            "--json",
+            report.to_str().unwrap(),
+        ],
+        0,
+    );
+    assert!(out1.contains("3 passed; 0 failed"), "{out1}");
+    let j1: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(j1["passed"], 3);
+    assert_eq!(j1["cached"], 0);
+
+    // 2. Warm incremental test run: both pure tests hit cache, Console test NEVER cached!
+    let out2 = cli_isolated(
+        &root,
+        &[
+            "test",
+            file.to_str().unwrap(),
+            "--incremental",
+            "--json",
+            report.to_str().unwrap(),
+        ],
+        0,
+    );
+    assert!(out2.contains("[CACHED]"), "{out2}");
+    assert!(out2.contains("2 cached"), "{out2}");
+    let j2: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(j2["cached"], 2, "{j2}");
+    assert_eq!(j2["tests"][0]["cached"], true);
+    assert_eq!(j2["tests"][1]["cached"], true);
+    assert_eq!(j2["tests"][2]["cached"], false);
+
+    // 3. α-renaming `add`'s parameters & local preserves cache hit for ALL pure tests!
+    let src_alpha = src_v1
+        .replace(
+            "pub fn add(x: u64, y: u64) -> u64 requires { x < 1000, y < 1000 } {\n    let s = x + y;\n    s\n}",
+            "pub fn add(lhs: u64, rhs: u64) -> u64 requires { lhs < 1000, rhs < 1000 } {\n    let total = lhs + rhs;\n    total\n}",
+        );
+    fs::write(&file, &src_alpha).unwrap();
+    let out3 = cli_isolated(
+        &root,
+        &[
+            "test",
+            file.to_str().unwrap(),
+            "--incremental",
+            "--json",
+            report.to_str().unwrap(),
+        ],
+        0,
+    );
+    assert!(out3.contains("2 cached"), "{out3}");
+    let j3: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(j3["cached"], 2, "{j3}");
+
+    // 4. Changing `add`'s body invalidates ONLY `pure add`; `pure double` stays cached!
+    let src_edit = src_alpha.replace("lhs + rhs", "lhs + rhs + 0");
+    fs::write(&file, &src_edit).unwrap();
+    let out4 = cli_isolated(
+        &root,
+        &[
+            "test",
+            file.to_str().unwrap(),
+            "--incremental",
+            "--json",
+            report.to_str().unwrap(),
+        ],
+        0,
+    );
+    assert!(out4.contains("1 cached"), "{out4}");
+    let j4: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(j4["cached"], 1, "{j4}");
+    assert_eq!(j4["tests"][0]["cached"], false);
+    assert_eq!(j4["tests"][1]["cached"], true);
+    assert_eq!(j4["tests"][2]["cached"], false);
+
+    // 5. Tampering with `.axiom/test_cache.tsv` invalidates the HMAC seal (0 cached hits).
+    let cache_path = root.join(".axiom/test_cache.tsv");
+    let raw = fs::read_to_string(&cache_path).unwrap();
+    fs::write(&cache_path, format!("{raw}# tampered\n")).unwrap();
+    let out5 = cli_isolated(
+        &root,
+        &[
+            "test",
+            file.to_str().unwrap(),
+            "--incremental",
+            "--json",
+            report.to_str().unwrap(),
+        ],
+        0,
+    );
+    let j5: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(
+        j5["cached"], 0,
+        "tampered test cache must be ignored: {out5}"
+    );
+
+    // 6. `axiom doc --test` caches pure doctests across repeat runs & α-renames!
+    let doc1 = cli_isolated(
+        &root,
+        &[
+            "doc",
+            file.to_str().unwrap(),
+            "-o",
+            site.to_str().unwrap(),
+            "--test",
+        ],
+        0,
+    );
+    assert!(doc1.contains("doc tests: 1 passed, 0 ignored"), "{doc1}");
+    assert!(!doc1.contains("[cached]"), "{doc1}");
+
+    let doc2 = cli_isolated(
+        &root,
+        &[
+            "doc",
+            file.to_str().unwrap(),
+            "-o",
+            site.to_str().unwrap(),
+            "--test",
+        ],
+        0,
+    );
+    assert!(doc2.contains("ok [cached]"), "{doc2}");
+    assert!(
+        doc2.contains("doc tests: 1 passed, 0 ignored (1 cached)"),
+        "{doc2}"
+    );
+
+    // α-renaming `double`'s parameter still keeps the doctest cached!
+    fs::write(
+        &file,
+        src_edit
+            .replace("n: u64", "v: u64")
+            .replace("n < 1000", "v < 1000")
+            .replace("n + n", "v + v"),
+    )
+    .unwrap();
+    let doc3 = cli_isolated(
+        &root,
+        &[
+            "doc",
+            file.to_str().unwrap(),
+            "-o",
+            site.to_str().unwrap(),
+            "--test",
+        ],
+        0,
+    );
+    assert!(doc3.contains("ok [cached]"), "{doc3}");
+
+    // Breaking the doctest body invalidates the cache and fails!
+    fs::write(
+        &file,
+        src_edit.replace("assert_eq(add(2, 3), 5);", "assert_eq(add(2, 3), 99);"),
+    )
+    .unwrap();
+    let _ = cli_isolated(
+        &root,
+        &[
+            "doc",
+            file.to_str().unwrap(),
+            "-o",
+            site.to_str().unwrap(),
+            "--test",
+        ],
+        1,
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -28,4 +28,4 @@ pub use frontend::{ast, fmt, lexer, parser, workspace};
 pub use opt::{egraph, mono, ssa};
 pub use runtime::{cluster_sim, durable_sqlite, server, sim};
 pub use util::{json, sha256};
-pub use verify::{alethe, check, csg, incremental, smt, z3_pool};
+pub use verify::{alethe, check, csg, incremental, smt, test_cache, z3_pool};

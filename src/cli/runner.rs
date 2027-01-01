@@ -5,11 +5,13 @@ use crate::acp;
 use crate::ast::{Item, Module, TestDef};
 use crate::backend::jit_rt::JitError;
 use crate::codegen_llvm::{compile_to_native_with_opt_level, link_llvm_ir_with_runtime_level};
+use crate::frontend::fn_key::{Digest, test_keys};
 use crate::inc_jit::IncrementalJitEngine;
 use crate::incremental::IncrementalDb;
 use crate::runtime::{Coverage, Interpreter};
 use crate::sha256::sha256_hex;
 use crate::smt::VerifyStatus;
+use crate::test_cache::{TestCache, is_deterministic_pure_test};
 use crate::util::own_folder::Scratch;
 use crate::workspace::load_workspace;
 use std::collections::BTreeSet;
@@ -204,19 +206,25 @@ struct TestResult<'a> {
     verdict: Verdict,
     console: Vec<String>,
     jit: bool,
+    cached: bool,
     duration_ms: f64,
+}
+
+struct SelectedTest<'a> {
+    def: &'a TestDef,
+    key: Digest,
 }
 
 fn run_batch<'a>(
     module: &Module,
-    tests: &[&'a TestDef],
+    tests: &[(usize, &'a TestDef)],
     jit: bool,
     sandbox: bool,
     coverage: Option<&Coverage>,
-) -> Vec<TestResult<'a>> {
+) -> Vec<(usize, TestResult<'a>)> {
     let mut engine = jit.then(IncrementalJitEngine::new);
     let mut results = Vec::with_capacity(tests.len());
-    for &test in tests {
+    for &(slot, test) in tests {
         let start = Instant::now();
         let native = engine
             .as_mut()
@@ -250,17 +258,21 @@ fn run_batch<'a>(
                 (_, Ok(())) => Verdict::Passed,
             }
         };
-        results.push(TestResult {
-            name: &test.name,
-            verdict,
-            console,
-            jit: native_passed,
-            duration_ms: if sandbox {
-                0.0
-            } else {
-                start.elapsed().as_secs_f64() * 1000.0
+        results.push((
+            slot,
+            TestResult {
+                name: &test.name,
+                verdict,
+                console,
+                jit: native_passed,
+                cached: false,
+                duration_ms: if sandbox {
+                    0.0
+                } else {
+                    start.elapsed().as_secs_f64() * 1000.0
+                },
             },
-        });
+        ));
     }
     results
 }
@@ -289,50 +301,89 @@ fn run_selected<'a>(
     module: &'a Module,
     options: &TestOptions,
     coverage: Option<&Coverage>,
-) -> Result<Vec<TestResult<'a>>, String> {
+    test_cache: Option<&TestCache>,
+) -> Result<(Vec<TestResult<'a>>, Vec<SelectedTest<'a>>, String), String> {
     let tags: Vec<_> = options.tags.iter().map(|tag| format!("[{tag}]")).collect();
-    let tests: Vec<_> = module
+    let all_keys = if test_cache.is_some() {
+        test_keys(module)
+    } else {
+        Vec::new()
+    };
+    let mut key_iter = all_keys.into_iter();
+    let selected: Vec<SelectedTest<'a>> = module
         .items
         .iter()
         .filter_map(|item| {
             let Item::Test(test) = item else { return None };
+            let key = key_iter.next().map_or([0u8; 32], |k| k.key);
             (options
                 .filter
                 .as_ref()
                 .is_none_or(|s| test.name.contains(s))
                 && tags.iter().all(|tag| test.name.contains(tag)))
-            .then_some(test)
+            .then_some(SelectedTest { def: test, key })
         })
         .collect();
-    let workers = options
-        .jobs
-        .min(tests.len())
-        .min(std::thread::available_parallelism().map_or(1, usize::from));
-    let capture = workers > 1 || options.json.is_some() || options.junit.is_some();
+    let capture = options.jobs > 1 || options.json.is_some() || options.junit.is_some();
     let jit = options.jit && !(capture && prints_to_console(module));
     if options.jit && !jit {
         eprintln!("using the interpreter to capture Console.print per test");
     }
-    if workers <= 1 {
-        return Ok(run_batch(module, &tests, jit, options.sandbox, coverage));
+    let engine_tag = if jit {
+        format!("jit:{}", axiom_direct::build_id())
+    } else {
+        "interp".to_owned()
+    };
+
+    let mut slots: Vec<Option<TestResult<'a>>> = (0..selected.len()).map(|_| None).collect();
+    let mut to_run: Vec<(usize, &'a TestDef)> = Vec::new();
+    for (idx, item) in selected.iter().enumerate() {
+        if test_cache.is_some_and(|c| c.is_passed(&engine_tag, &item.key)) {
+            slots[idx] = Some(TestResult {
+                name: &item.def.name,
+                verdict: Verdict::Passed,
+                console: Vec::new(),
+                jit,
+                cached: true,
+                duration_ms: 0.0,
+            });
+        } else {
+            to_run.push((idx, item.def));
+        }
     }
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for chunk in tests.chunks(tests.len().div_ceil(workers)) {
-            handles.push(
-                crate::parser::pass_thread()
-                    .spawn_scoped(scope, move || {
-                        run_batch(module, chunk, jit, options.sandbox, coverage)
-                    })
-                    .map_err(|e| format!("cannot start test worker: {e}"))?,
-            );
+
+    let workers = options
+        .jobs
+        .min(to_run.len())
+        .min(std::thread::available_parallelism().map_or(1, usize::from));
+    if !to_run.is_empty() {
+        if workers <= 1 {
+            for (slot, res) in run_batch(module, &to_run, jit, options.sandbox, coverage) {
+                slots[slot] = Some(res);
+            }
+        } else {
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in to_run.chunks(to_run.len().div_ceil(workers)) {
+                    handles.push(
+                        crate::parser::pass_thread()
+                            .spawn_scoped(scope, move || {
+                                run_batch(module, chunk, jit, options.sandbox, coverage)
+                            })
+                            .map_err(|e| format!("cannot start test worker: {e}"))?,
+                    );
+                }
+                for handle in handles {
+                    for (slot, res) in handle.join().map_err(|_| "test worker panicked")? {
+                        slots[slot] = Some(res);
+                    }
+                }
+                Ok::<(), String>(())
+            })?;
         }
-        let mut results = Vec::with_capacity(tests.len());
-        for handle in handles {
-            results.extend(handle.join().map_err(|_| "test worker panicked")?);
-        }
-        Ok(results)
-    })
+    }
+    let results = slots.into_iter().map(|s| s.unwrap()).collect();
+    Ok((results, selected, engine_tag))
 }
 
 pub(super) fn run_axiom_tests(path: &Path, options: &TestOptions) -> Result<(), String> {
@@ -394,6 +445,8 @@ pub(super) fn run_axiom_tests(path: &Path, options: &TestOptions) -> Result<(), 
         inc_note
     );
     let coverage = options.lcov.as_ref().map(|_| Coverage::new(&ws));
+    let use_test_cache = options.incremental && !options.sandbox && options.lcov.is_none();
+    let mut test_cache = use_test_cache.then(|| TestCache::load_from_dir(&ws.root_dir));
     #[cfg(unix)]
     let _running = if options.sandbox {
         crate::backend::worker::sandbox_limits()?;
@@ -401,8 +454,21 @@ pub(super) fn run_axiom_tests(path: &Path, options: &TestOptions) -> Result<(), 
     } else {
         None
     };
-    let tests = run_selected(&ws.merged, options, coverage.as_ref())?;
+    let (tests, selected, engine_tag) =
+        run_selected(&ws.merged, options, coverage.as_ref(), test_cache.as_ref())?;
+    if let Some(cache) = test_cache.as_mut() {
+        for (res, sel) in tests.iter().zip(&selected) {
+            if !res.cached
+                && matches!(res.verdict, Verdict::Passed)
+                && is_deterministic_pure_test(&ws.merged, sel.def)
+            {
+                cache.record_passed(&engine_tag, &sel.key, sel.def.name.as_str());
+            }
+        }
+        cache.persist_changes(&ws.root_dir);
+    }
     let mut passed = 0;
+    let mut cached_hits = 0;
     let mut failed = 0;
     let mut inconclusive = 0;
     for test in &tests {
@@ -410,7 +476,16 @@ pub(super) fn run_axiom_tests(path: &Path, options: &TestOptions) -> Result<(), 
         match &test.verdict {
             Verdict::Passed => {
                 passed += 1;
-                let tag = if test.jit { " [JIT]" } else { "" };
+                if test.cached {
+                    cached_hits += 1;
+                }
+                let tag = if test.cached {
+                    " [CACHED]"
+                } else if test.jit {
+                    " [JIT]"
+                } else {
+                    ""
+                };
                 println!(
                     "  ✓ test \"{name}\"{tag} ... ok ({:.2} ms)",
                     test.duration_ms
@@ -439,13 +514,18 @@ pub(super) fn run_axiom_tests(path: &Path, options: &TestOptions) -> Result<(), 
     } else {
         t0.elapsed().as_secs_f64() * 1000.0
     };
+    let cached_note = if cached_hits > 0 {
+        format!(", {cached_hits} cached")
+    } else {
+        String::new()
+    };
     println!(
-        "test result: {passed} passed; {failed} failed{undecided} (total {duration_ms:.2} ms)"
+        "test result: {passed} passed; {failed} failed{undecided} (total {duration_ms:.2} ms{cached_note})"
     );
     let module = &ws.merged.name;
     if let Some(path) = &options.json {
-        let report = serde_json::json!({ "module": module, "passed": passed, "failed": failed,
-            "inconclusive": inconclusive, "duration_ms": duration_ms, "tests": tests });
+        let report = serde_json::json!({ "module": module, "passed": passed, "cached": cached_hits,
+            "failed": failed, "inconclusive": inconclusive, "duration_ms": duration_ms, "tests": tests });
         super::devtools::publish(path, &report.to_string())?;
     }
     if let Some(path) = &options.junit {

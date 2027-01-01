@@ -4,6 +4,9 @@ use crate::doc::{Example, ExampleMode, ExampleMode::*, Symbol, examples::executa
 use crate::frontend::namespaces::{item_name, merge_files};
 use crate::runtime::{Interpreter, Outcome, RuntimeFault, Value};
 use crate::smt::VerifyStatus;
+use crate::test_cache::{
+    TestCache, doctest_key, is_deterministic_pure_block, is_deterministic_pure_test,
+};
 use crate::workspace::LoadedWorkspace;
 use crate::{acp, parser};
 use std::collections::BTreeMap;
@@ -13,15 +16,23 @@ use std::path::Path;
 #[derive(Default)]
 pub(super) struct Suite {
     passed: usize,
+    cached: usize,
     ignored: usize,
 }
 
 impl Suite {
     pub(super) fn summary(&self) {
-        println!(
-            "doc tests: {} passed, {} ignored",
-            self.passed, self.ignored
-        );
+        if self.cached > 0 {
+            println!(
+                "doc tests: {} passed, {} ignored ({} cached)",
+                self.passed, self.ignored, self.cached
+            );
+        } else {
+            println!(
+                "doc tests: {} passed, {} ignored",
+                self.passed, self.ignored
+            );
+        }
     }
 
     pub(super) fn run(
@@ -31,6 +42,9 @@ impl Suite {
         modules: &[(&str, Vec<Symbol>)],
     ) -> Result<(), String> {
         let mut baseline_checked = false;
+        let mut cache = library
+            .is_none()
+            .then(|| TestCache::load_from_dir(&ws.root_dir));
         for &(name, ref symbols) in modules {
             let (file, source, _) = &ws.files[name];
             let lines: Vec<_> = source.lines().collect();
@@ -51,6 +65,38 @@ impl Suite {
                     println!("{label} ... ignored");
                     continue;
                 }
+                let mut body = String::new();
+                for (raw, line) in lines[example.line - 1..].iter().zip(example.code.lines()) {
+                    let code = executable_line(line);
+                    let width = raw.chars().count() - code.chars().count();
+                    writeln!(body, "{:width$}{code}", "").unwrap();
+                }
+                let line_pin = if matches!(
+                    example.mode,
+                    CompileFail | TypeFail | EffectFail | OwnershipFail
+                ) {
+                    example.line
+                } else {
+                    0
+                };
+                let cache_key = cache.as_ref().map(|_| {
+                    doctest_key(
+                        &ws.merged,
+                        origin,
+                        example.mode.as_str(),
+                        example.expected.as_deref(),
+                        line_pin,
+                        &body,
+                    )
+                });
+                if let (Some(c), Some(key)) = (&cache, &cache_key)
+                    && c.is_passed("doctest", key)
+                {
+                    println!("{label} ... ok [cached]");
+                    self.passed += 1;
+                    self.cached += 1;
+                    continue;
+                }
                 // A pre-existing error must never satisfy a negative example, even a parse failure.
                 if !baseline_checked && !matches!(example.mode, Run | NoRun | ShouldPanic) {
                     let base = acp::analyze_module(&ws.merged);
@@ -65,16 +111,17 @@ impl Suite {
                     }
                     baseline_checked = true;
                 }
-                let mut body = String::new();
-                for (raw, line) in lines[example.line - 1..].iter().zip(example.code.lines()) {
-                    let code = executable_line(line);
-                    let width = raw.chars().count() - code.chars().count();
-                    writeln!(body, "{:width$}{code}", "").unwrap();
+                let cacheable =
+                    check(ws, origin, file, example, &body).map_err(|e| format!("{label}: {e}"))?;
+                if cacheable && let (Some(c), Some(key)) = (cache.as_mut(), &cache_key) {
+                    c.record_passed("doctest", key, &label);
                 }
-                check(ws, origin, file, example, &body).map_err(|e| format!("{label}: {e}"))?;
                 println!("{label} ... ok");
                 self.passed += 1;
             }
+        }
+        if let Some(mut c) = cache {
+            c.persist_changes(&ws.root_dir);
         }
         Ok(())
     }
@@ -141,7 +188,7 @@ fn check(
     file: &Path,
     ex: &Example,
     body: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mode = ex.mode;
     let expectation = match &ex.expected {
         Some(text) => format!("{} matching {text:?}", mode.as_str()),
@@ -196,7 +243,7 @@ fn check(
                 if mode == CompileFail
                     && (matches_expected(ex, "PARSE_ERROR") || matches_expected(ex, &e.message))
                 {
-                    return Ok(());
+                    return Ok(true);
                 }
                 return Err(parse_error(e));
             }
@@ -253,7 +300,7 @@ fn check(
                 .iter()
                 .any(|d| matches_expected(ex, &d.code) || matches_expected(ex, &d.message))
         {
-            return Ok(());
+            return Ok(true);
         }
         let first = errors[0];
         return Err(format!(
@@ -321,13 +368,15 @@ fn check(
                 "the proof model did not reproduce the reported fault with concrete inputs".into(),
             );
         }
-        return Ok(());
+        let pure = mode != Counterexample
+            || is_deterministic_pure_block(&linked, f.origin_module.as_deref(), &f.body, f.span);
+        return Ok(pure);
     }
     if report.tier1.iter().any(|v| v.status.blocks_codegen()) {
         return Err(diagnostic());
     }
     if mode == NoRun {
-        return Ok(());
+        return Ok(true);
     }
     let Item::Test(test) = &linked.items[index] else {
         unreachable!()
@@ -338,7 +387,7 @@ fn check(
         Ok(()) if mode == ShouldPanic => {
             Err("expected a runtime panic but the example passed".into())
         }
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(is_deterministic_pure_test(&linked, test)),
         Err(fault) => {
             let actual = fault.display();
             if mode == ShouldPanic
@@ -355,7 +404,7 @@ fn check(
                 )
                 && matches_expected(ex, &actual)
             {
-                return Ok(());
+                return Ok(is_deterministic_pure_test(&linked, test));
             }
             let site = vm.world.test_site.unwrap_or(test.span);
             Err(format!(

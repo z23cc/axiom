@@ -30,4 +30,4 @@ pub(crate) use crate::rewrite_core as rewrite;
 pub use frontend::{ast, fmt, lexer, parser, workspace};
 pub use opt::{egraph, mono};
 pub use runtime::{cluster_sim, durable_sqlite};
-pub use verify::{alethe, check, csg, incremental, smt, z3_pool};
+pub use verify::{alethe, check, csg, incremental, smt, test_cache, z3_pool};

@@ -205,6 +205,30 @@ fn item_summaries(m: &Module) -> Vec<Summary> {
     m.items.iter().zip(&symbols.ranks).map(summarize).collect()
 }
 
+/// Content-addressed key for one `test "..."` block in module order.
+pub struct TestKey<'a> {
+    pub name: &'a str,
+    /// α-equivalent digest covering this test and every item it transitively reaches.
+    pub key: Digest,
+}
+
+/// One key per `test "..."` block in module order.
+/// Unrelated functions and α-equivalent local renames leave a test's key unchanged.
+pub fn test_keys(m: &Module) -> Vec<TestKey<'_>> {
+    let keys = item_keys(m);
+    m.items
+        .iter()
+        .zip(keys)
+        .filter_map(|(item, item_key)| match item {
+            Item::Test(t) => Some(TestKey {
+                name: &t.name,
+                key: item_key.digest,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 /// One key per item in module order.
 pub fn item_keys(m: &Module) -> Vec<ItemKey> {
     let summaries = item_summaries(m);

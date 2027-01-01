@@ -5,7 +5,7 @@ pub(crate) use axiom_core::mono;
 pub(crate) use axiom_core::{ast, fmt, frontend, lexer, parser, stdlib, verify};
 const DIRECT_BUILD_ID: &str = include_str!(concat!(env!("OUT_DIR"), "/direct_build_id.txt"));
 
-pub(crate) fn build_id() -> &'static str {
+pub fn build_id() -> &'static str {
     DIRECT_BUILD_ID.trim()
 }
 pub(crate) use axiom_rt::{sha256, util};

@@ -9,4 +9,5 @@ mod habits;
 pub mod incremental;
 pub mod smt;
 pub mod solver;
+pub mod test_cache;
 pub mod z3_pool;
