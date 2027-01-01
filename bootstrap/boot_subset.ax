@@ -185,8 +185,9 @@ pub fn build_methods()
     // 2^61 + 4 is Tainted<str>.
     let _post = Methods.insert("Net", "http_post", "suss", 2305843009213693956, "Net", 0, "axiom_net_http_post", 4);
     method("Io", "argc", "", 2, "Io", 0, "axiom_io_argc");
-    method("Io", "arg", "u", 4, "Io", 0, "axiom_io_arg");
-    method("Io", "read_file", "s", 4, "Io", 0, "axiom_io_read_file");
+    // 2^31 + 4 is Option<str>.
+    method("Io", "arg", "u", 2147483652, "Io", 0, "ax.io_arg");
+    method("Io", "read_file", "s", 2147483652, "Io", 0, "ax.io_read_file");
     method("Io", "read_sibling", "ssuu", 4, "Io", 0, "axiom_io_read_sibling");
     method("Io", "check_z3_buf", "", 2, "Io", 0, "axiom_io_check_z3_buf");
     method("Io", "exit", "u", 1, "Io", 0, "axiom_io_exit");

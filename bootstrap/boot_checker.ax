@@ -3766,6 +3766,7 @@ fn reserved_symbol(tok: u64) -> bool
         || tok_is(tok, "main") || tok_is(tok, "printf") || tok_is(tok, "axiom_fault")
         || tok_is(tok, "axiom_program_end")
         || tok_is(tok, "axiom_realloc_aligned") || tok_is(tok, "axiom_io_set_args")
+        || tok_is(tok, "axiom_io_try_arg") || tok_is(tok, "axiom_io_try_read_file")
         || tok_is(tok, "axiom_arena_enter") || tok_is(tok, "axiom_arena_exit")
         || tok_is(tok, "axiom_vec_drop") || tok_is(tok, "axiom_vec_u8_drop")
         || tok_is(tok, "axiom_map_drop") || tok_is(tok, "axiom_smap_drop") || tok_is(tok, "axiom_strbuf_drop")
