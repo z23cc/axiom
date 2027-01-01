@@ -126,8 +126,62 @@ fn is_builtin_name(tok: u64) -> bool
     let ty = declared_type(tok);
     tok_is(tok, "Console") || tok_is(tok, "Range") || tok_is(tok, "Some") || tok_is(tok, "None")
         || tok_is(tok, "Result") || tok_is(tok, "Ok") || tok_is(tok, "Err")
-        || tok_is(tok, "Option") || (ty >= 2 && ty <= 7) || ty == 17 || ty == handler_type() || tok_is(tok, "Drop")
-        || tok_is(tok, "Ffi") || tok_is(tok, "AuditLog") || tok_is(tok, "Tainted") || tok_is(tok, "Net")
+        || tok_is(tok, "Option") || (ty >= 2 && ty <= 7) || ty == 17 || ty == handler_type()
+        || tok_is(tok, "Ffi") || tok_is(tok, "AuditLog") || tok_is(tok, "Tainted")
+        || is_stage0_name(tok)
+}
+
+// Names with a meaning in Stage-0 that the subset has no use for.
+fn is_stage0_name(tok: u64) -> bool
+    uses { State, Tokens }
+{
+    tok_is(tok, "Net") || tok_is(tok, "Gpu") || tok_is(tok, "Fs") || tok_is(tok, "Rand")
+        || tok_is(tok, "Task") || tok_is(tok, "Mem") || tok_is(tok, "Ptr") || tok_is(tok, "Arena")
+        || tok_is(tok, "Channel") || tok_is(tok, "Tensor") || tok_is(tok, "Drop") || tok_is(tok, "I64")
+        || tok_is(tok, "StrBuf") || tok_is(tok, "Secret")
+}
+
+// Stage-0 would read these as another type. The library can define its own.
+fn check_type_name(tok: u64)
+    uses { State, LoadedMods, Tokens, Types, Methods, AstNodes, Io, Out, Console }
+{
+    let other = tok_is(tok, "u8") || tok_is(tok, "u16") || tok_is(tok, "u32") || tok_is(tok, "i32")
+        || tok_is(tok, "f32") || tok_is(tok, "f64") || tok_is(tok, "unit");
+    let linked = tok_is(tok, "JsonObj") || tok_is(tok, "BytesError") || tok_is(tok, "KvStore");
+    if is_builtin_name(tok) || other || (linked && !library_module(Tokens[tok].module_id)) {
+        refuse_name(tok, "", " is also a builtin or trait name");
+    }
+}
+
+// An expression such as `Side.Left` names a variant only with two capitals.
+fn check_enum_names(def: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Params, Io, Out, Console }
+{
+    let tok = AstNodes[def].tok;
+    let linked = tok_is(tok, "JsonDoc") || tok_is(tok, "HttpRouter") || tok_is(tok, "Gguf") || tok_is(tok, "KvCache")
+        || tok_is(tok, "Bytes") || tok_is(tok, "Tokenizer");
+    if linked && !library_module(Tokens[tok].module_id) {
+        refuse_name(tok, "", " is also the name of a library type");
+    }
+    check_capital(tok);
+    let mut i: u64 = 0;
+    while i < AstNodes[def].b {
+        if AstNodes[def].kind == 60 {
+            check_capital(Params[AstNodes[def].a + i].name_tok);
+        } else {
+            check_capital(AstNodes[AstNodes[def].a + i].tok);
+        }
+        i += 1;
+    }
+}
+
+fn check_capital(tok: u64)
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    let first = Str.byte_at(State[0].text, Tokens[tok].start);
+    if first < 65 || first > 90 {
+        refuse_name(tok, "", " must start with a capital letter");
+    }
 }
 
 // A name with two meanings could mean another thing here than in Stage-0.
@@ -270,7 +324,7 @@ fn signed_context(nid: u64)
     uses { AstNodes, ListItems }
 {
     let k = AstNodes[nid].kind;
-    if AstNodes[nid].ty == 2 && (k == 152 || k == 193 || k == 210) {
+    if AstNodes[nid].ty == 2 && (k == 25 || k == 152 || k == 193 || k == 210) {
         signed_arms(nid);
     }
     if AstNodes[nid].ty != 2 || (k != 3 && k != 33) {
@@ -319,6 +373,7 @@ fn check_expr_type(nid: u64, want: u64)
     let k = AstNodes[nid].kind;
     if (is_option_type(want) && (k == 150 || k == 151 || k == 25))
         || (is_result_type(want) && (k == 190 || k == 191 || k == 25))
+        || (k == 25 && (want == 2 || want == 3 || want == 7))
         || k == 152 || k == 193 || k == 210 {
         AstNodes[nid].ty = want;
     }
@@ -348,6 +403,47 @@ fn check_expr_type(nid: u64, want: u64)
     }
 }
 
+// A test has every effect, as in Stage-0. The `uses` of a function still holds.
+fn in_test() -> bool
+    uses { State, AstNodes, Fns }
+{
+    let def = Fns[State[0].fn_id].generic_def;
+    def != 0 && AstNodes[def].kind == 271
+}
+
+// The assertions of a test, which has no code, so only the types matter.
+fn check_assertion(nid: u64) -> bool
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[nid].tok;
+    if !in_test() {
+        return false;
+    }
+    let first = ListItems[AstNodes[nid].b].node_id;
+    if tok_is(tok, "assert") && AstNodes[nid].c == 1 {
+        check_expr_type(first, 3);
+        return true;
+    }
+    if !tok_is(tok, "assert_eq") || AstNodes[nid].c != 2 {
+        return false;
+    }
+    let second = ListItems[ListItems[AstNodes[nid].b].next].node_id;
+    let l = check_expr(first);
+    if l == 3 || l == 4 || is_enum_type(l) {
+        check_expr_type(second, l);
+        return true;
+    }
+    let r = check_expr(second);
+    if (l != 2 && l != 7) || (r != 2 && r != 7) {
+        refuse(tok, "`assert_eq` compares u64, i64, bool, str and enum values in the self-hosted subset");
+    }
+    if l == 7 || r == 7 {
+        as_signed(first, false);
+        as_signed(second, false);
+    }
+    true
+}
+
 fn is_method_effect(tok: u64) -> bool
     uses { State, Tokens, Methods }
 {
@@ -363,8 +459,11 @@ fn is_method_effect(tok: u64) -> bool
 
 // The current function must declare the builtin effect `needs`.
 fn check_effect(tok: u64, needs: str)
-    uses { State, LoadedMods, Tokens, ListItems, Fns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Fns, Io, Out, Console }
 {
+    if in_test() {
+        return;
+    }
     let mut cur = Fns[State[0].fn_id].uses_head;
     while cur != 0 {
         if tok_is(ListItems[cur].node_id, needs) {
@@ -381,6 +480,9 @@ fn check_effect_name(tok: u64, name: u64)
 {
     if State[0].arenas > 0 && table_lookup(name) != 0 {
         refuse_name(tok, "", " uses a table inside of `arena`, which is not in the self-hosted subset");
+    }
+    if in_test() {
+        return;
     }
     let mut cur = Fns[State[0].fn_id].uses_head;
     while cur != 0 {
@@ -558,13 +660,13 @@ fn check_aliases(call: u64)
 }
 
 // The next iteration would move the vector again. `break` also hides a move from the code after the loop.
-fn check_loop_moves(nid: u64, outer_slots: u64)
+fn check_loop_moves(nid: u64, first: u64, outer_slots: u64)
     uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
 {
-    let mut i = AstNodes[nid].e;
+    let mut i = first;
     while i < nid {
         if AstNodes[i].kind == 124 && AstNodes[i].ty == 5 && AstNodes[i].e < outer_slots {
-            refuse_name(AstNodes[i].tok, "cannot move the outer vector ", " inside of `while`");
+            refuse_name(AstNodes[i].tok, "cannot move the outer vector ", " inside of a loop");
         }
         i += 1;
     }
@@ -945,6 +1047,8 @@ fn mark_vector_method(nid: u64)
         AstNodes[nid].kind = 112;
     } else if tok_is(meth, "set") {
         AstNodes[nid].kind = 253;
+    } else if tok_is(meth, "push") {
+        AstNodes[nid].kind = 254;
     }
 }
 
@@ -1683,6 +1787,28 @@ fn check_pure(nid: u64)
     }
 }
 
+// In `|x| old(x) == x` the binder hides a parameter of that name.
+fn check_old_names(nid: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Params, Fns, SymTab, Io, Out, Console }
+{
+    let fi = State[0].fn_id;
+    let mut i = AstNodes[nid].b;
+    while i < nid {
+        let tok = AstNodes[i].tok;
+        let sy1 = binding_lookup(tok);
+        if sy1 != 0 && SymTab[sy1 - 1].slot >= Fns[fi].param_count {
+            let mut p = Fns[fi].param_head;
+            while p != 0 {
+                if same_tok(tok, Params[p].name_tok) {
+                    refuse_name(tok, "a contract binding hides the parameter ", " in `old`");
+                }
+                p = Params[p].next;
+            }
+        }
+        i += 1;
+    }
+}
+
 fn check_expr(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
@@ -2080,13 +2206,13 @@ fn check_branches(nid: u64, in_loop: bool) -> u64
         }
         close_scope(scope);
     } else if kind == 25 {
-        if is_option_type(AstNodes[nid].ty) || is_result_type(AstNodes[nid].ty) {
-            ty = AstNodes[nid].ty;
+        ty = AstNodes[nid].ty;
+        if ty != 0 {
             check_expr_type(yes, ty);
         } else {
             ty = check_expr(yes);
-            if ty != 2 && ty != 3 {
-                refuse(AstNodes[nid].tok, "only u64 and bool `if` expressions are in the self-hosted subset");
+            if ty != 2 && ty != 3 && ty != 7 {
+                refuse(AstNodes[nid].tok, "only u64, i64 and bool `if` expressions are in the self-hosted subset");
             }
         }
     } else {
@@ -2106,7 +2232,7 @@ fn check_branches(nid: u64, in_loop: bool) -> u64
     }
     // Without a wanted type, an i64 in one arm makes a u64 in the other one signed.
     let mut want = ty;
-    if (kind == 152 || kind == 193) && AstNodes[nid].ty == 0 && (ty == 2 || ty == 7) {
+    if (kind == 25 || kind == 152 || kind == 193) && AstNodes[nid].ty == 0 && (ty == 2 || ty == 7) {
         want = 0;
     }
     if want != ty {
@@ -2193,6 +2319,7 @@ fn expr_type(nid: u64) -> u64
     if k == 200 {
         AstNodes[nid].e = State[0].fn_id;
         AstNodes[nid].c = changed_slots(State[0].fn_id);
+        check_old_names(nid);
         let ty = check_expr(AstNodes[nid].a);
         check_old(nid);
         return ty;
@@ -2377,6 +2504,9 @@ fn expr_type(nid: u64) -> u64
         return check_column(nid, AstNodes[nid].a);
     }
     if k == 4 {
+        if check_assertion(nid) {
+            return 1;
+        }
         let sy1 = sym_lookup(tok);
         if sy1 == 0 && tok_is(tok, "secret") {
             if AstNodes[nid].c != 1 {
@@ -2740,6 +2870,7 @@ fn check_assignment(nid: u64)
     check_write(tok, sy, target_ty);
     check_expr_type(AstNodes[nid].c, target_ty);
     AstNodes[nid].e = SymTab[sy].slot;
+    check_compound(nid);
 }
 
 // The parser allocates the whole body (including both arms of branches) before the
@@ -2751,18 +2882,108 @@ fn loop_writes(nid: u64, outer_slots: u64) -> u64
     let mut head: u64 = 0;
     let mut i = AstNodes[nid].e;
     while i < nid {
-        if AstNodes[i].kind == 11 {
-            let slot = AstNodes[i].e;
+        let k = AstNodes[i].kind;
+        if k == 11 || k == 253 || k == 254 {
+            let mut slot = AstNodes[i].e;
+            if k != 11 {
+                slot = AstNodes[i].f;
+            }
             if slot < outer_slots && !seen.has(slot) {
                 seen.set(slot, 1);
+                let mut target = AstNodes[i].a;
+                if k != 11 {
+                    target = new_node(2, AstNodes[i].tok, 0, 0, 0);
+                    AstNodes[target].e = slot;
+                    AstNodes[target].ty = 5;
+                }
                 let item = ListItems.len();
-                let _w = ListItems.insert(AstNodes[i].a, head);
+                let _w = ListItems.insert(target, head);
                 head = item;
             }
         }
         i += 1;
     }
     head
+}
+
+// The variable takes the type of the bounds. Stage-0 compares an i64 range with
+// its sign, so a u64 value that could be a negative i64 is refused.
+fn check_for(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let from = AstNodes[nid].a;
+    let to = AstNodes[nid].c;
+    let l = check_expr(from);
+    let r = check_expr(to);
+    if (l != 2 && l != 7) || (r != 2 && r != 7) {
+        refuse(AstNodes[nid].tok, "the bounds of a range must be u64 or i64");
+    }
+    let mut ty: u64 = 2;
+    if l == 7 || r == 7 {
+        ty = 7;
+        as_signed(from, false);
+        as_signed(to, false);
+        if AstNodes[from].mixed_signed || AstNodes[to].mixed_signed {
+            refuse(AstNodes[nid].tok, "a range of both u64 and i64 is not in the self-hosted subset");
+        }
+    }
+    AstNodes[nid].ty = ty;
+    let outer_slots = State[0].slot;
+    let scope = SymTab.len();
+    let consumed = consumed_before(scope);
+    AstNodes[nid].e = declare(AstNodes[nid].tok, 0, ty);
+    let _b = check_block(AstNodes[nid].b, true);
+    check_loop_moves(nid, to + 1, outer_slots);
+    if consumed_before(scope) != consumed {
+        refuse(AstNodes[nid].tok, "consuming an outer variable in a loop is not in the self-hosted subset");
+    }
+    close_scope(scope);
+}
+
+// Stage-0 takes `x == 1;` for a mistyped assignment.
+fn check_discarded(nid: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let k = AstNodes[nid].kind;
+    if k == 3 && AstNodes[nid].a >= 60 && AstNodes[nid].a <= 65 {
+        refuse_name(AstNodes[nid].tok, "the result of ", " is discarded");
+    }
+    if k == 25 || k == 152 {
+        check_discarded(AstNodes[nid].b);
+        check_discarded(AstNodes[nid].c);
+    }
+    if k == 193 {
+        check_discarded(AstNodes[AstNodes[nid].b].a);
+        check_discarded(AstNodes[AstNodes[nid].c].a);
+    }
+    let mut cur: u64 = 0;
+    if k == 210 {
+        cur = AstNodes[nid].b;
+    }
+    while cur != 0 {
+        check_discarded(AstNodes[ListItems[cur].node_id].a);
+        cur = ListItems[cur].next;
+    }
+}
+
+// The parser writes `p.x += e` as `p.x = p.x + e`, with the token of `+=`. The
+// nodes of `e` lie between those of the target and of the operator.
+fn check_compound(nid: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Fns, Io, Out, Console }
+{
+    let value = AstNodes[nid].c;
+    let op = Tokens[AstNodes[value].tok].kind;
+    if op < 51 || op > 55 {
+        return;
+    }
+    let mut i = AstNodes[nid].a;
+    while i < value {
+        if AstNodes[i].kind == 7 && AstNodes[i].d == 4 && AstNodes[i].f == AstNodes[nid].e
+            && Fns[AstNodes[i].e].receiver == 2 {
+            refuse_name(AstNodes[i].tok, "compound assignment value may modify ", "");
+        }
+        i += 1;
+    }
 }
 
 // Returns true if no path leaves the statement at its end.
@@ -2781,7 +3002,7 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
     }
     if k == 160 || k == 161 {
         if !in_loop {
-            refuse_kind(tok, k, " outside of `while`");
+            refuse_kind(tok, k, " outside of a loop");
         }
         return true;
     }
@@ -2815,6 +3036,9 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
         }
         let inv = AstNodes[nid].c;
         let outer_slots = State[0].slot;
+        if inv != 0 && in_test() {
+            refuse(tok, "an `invariant` in a test is not in the self-hosted subset");
+        }
         if inv != 0 {
             State[0].pure_ctx = 1;
             check_conditions(inv);
@@ -2831,11 +3055,15 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
             Fns[State[0].fn_id].proof = 1;
         }
         let _b = check_block(AstNodes[nid].b, true);
-        check_loop_moves(nid, outer_slots);
+        check_loop_moves(nid, AstNodes[nid].e, outer_slots);
         if consumed_before(scope) != consumed {
             refuse(tok, "consuming an outer variable in a loop is not in the self-hosted subset");
         }
         AstNodes[nid].d = loop_writes(nid, outer_slots);
+        return false;
+    }
+    if k == 270 {
+        check_for(nid);
         return false;
     }
     if k == 15 {
@@ -2845,6 +3073,7 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
             refuse(tok, "a new container needs a `let` in the self-hosted subset, and this statement drops it");
         }
         check_release(tok, ty);
+        check_discarded(AstNodes[nid].a);
         return false;
     }
     if k == 16 {
@@ -2996,7 +3225,7 @@ fn check_state_flow(fi: u64)
         let k = AstNodes[i].kind;
         let op = AstNodes[i].a;
         linear = linear || is_state_type(AstNodes[i].ty);
-        if k == 14 || k == 210 || (k == 3 && (op == 70 || op == 71)) {
+        if k == 14 || k == 270 || k == 210 || (k == 3 && (op == 70 || op == 71)) {
             branch = AstNodes[i].tok;
         }
         i += 1;
@@ -3006,17 +3235,31 @@ fn check_state_flow(fi: u64)
     }
 }
 
+// The bars of `|i|` also surround the name of the result.
+fn is_range_index(slot: u64) -> bool
+    uses { State, Tokens, Fns, SymTab }
+{
+    let mut sy = State[0].sym_start;
+    while sy < SymTab.len() {
+        let name = SymTab[sy].name_tok;
+        if SymTab[sy].slot == slot {
+            return Tokens[name - 1].kind == 47 && Tokens[name + 1].kind == 47 && name != Fns[State[0].fn_id].ens_tok;
+        }
+        sy += 1;
+    }
+    false
+}
+
 // `old` reads the tables and parameters as they were at the start. Nothing else existed then.
 fn check_old(nid: u64)
-    uses { State, LoadedMods, Tokens, AstNodes, Fns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, AstNodes, Fns, SymTab, Io, Out, Console }
 {
     let mut i = AstNodes[nid].b;
     while i < nid {
         let k = AstNodes[i].kind;
         let params = Fns[State[0].fn_id].param_count;
         // A range inside or around `old` binds a number, which has no earlier value.
-        let index = k == 2 && AstNodes[i].ty == 2 && State[0].pure_ctx == 3
-            && (Fns[State[0].fn_id].ens_tok == 0 || AstNodes[i].e != params);
+        let index = k == 2 && is_range_index(AstNodes[i].e);
         if ((k == 2 || k == 43 || k == 113 || k == 123) && AstNodes[i].e >= params && !index)
             || ((k == 100 || k == 101 || k == 112) && AstNodes[i].f >= params) {
             refuse_name(AstNodes[i].tok, "`old` of ", ", which did not exist at the start of the function");
@@ -3312,8 +3555,12 @@ fn check_all()
         }
         if def != 0 {
             let tok = AstNodes[def].tok;
-            if is_builtin_name(tok) || trait_lookup(tok) != 0 {
+            check_type_name(tok);
+            if trait_lookup(tok) != 0 {
                 refuse_name(tok, "", " is also a builtin or trait name");
+            }
+            if !is_struct_type(ty) {
+                check_enum_names(def);
             }
         }
         i += 1;
@@ -3322,11 +3569,13 @@ fn check_all()
     while i < Tables.len() {
         let name = Tables[i].name_tok;
         check_new_name(name);
+        check_type_name(name);
         i += 1;
     }
     i = 0;
     while i < Traits.len() {
         let name = Traits[i].name_tok;
+        check_type_name(name);
         if trait_lookup(name) != i + 1 || declared_table(name) != 0 || method_lookup(0, name) != 0 || generic_lookup(name) != 0 {
             refuse_name(name, "", " is defined twice");
         }
@@ -3368,6 +3617,16 @@ fn check_all()
         check_fn(i);
         i += 1;
         def = AstNodes[def].f;
+    }
+    // A test is such a row too: no call finds it and no backend emits it.
+    def = AstNodes[0].f;
+    while def != 0 {
+        let _f = Fns.insert(AstNodes[def].tok, AstNodes[def].d, 0, 0, AstNodes[def].e, 1,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            def + 1, AstNodes[def].e + 1, 0, false, def, 8, false, false, 0);
+        check_fn(i);
+        i += 1;
+        def = AstNodes[def].c;
     }
 }
 
@@ -3452,7 +3711,7 @@ fn check_backend(backend: u64)
         if !ok {
             refuse_kind(AstNodes[nid].tok, kind, " is not in the subset of this backend: use --llvm");
         }
-        if kind == 64 {
+        if kind == 64 || kind == 271 {
             nid = AstNodes[nid].e;
         }
         nid += 1;

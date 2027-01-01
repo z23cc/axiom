@@ -15,7 +15,8 @@ import boot_state;
 //   50..55 assignment, 60..65 comparison, 70 &&, 71 ||, 72..74 wrapping arithmetic,
 //   75 &, 76 ^, 77 <<, 78 >>, 80 enum, 90 @gpu, 91 @server, 92 typestate, 93 take,
 //   94 audit, 95 declassify, 96 break, 97 continue, 99 the end, 182 durable, 200 old, 201 decreases,
-//   240 @client, 241 reactive, 242..245 f-string: its start, { and } of a hole, its end
+//   240 @client, 241 reactive, 242..245 f-string: its start, { and } of a hole, its end,
+//   270 in, 271 .., 272 test
 fn build_words()
     uses { Words }
 {
@@ -51,7 +52,7 @@ fn build_words()
     word("effect", 98);
     word("handle", 98);
     word("with", 98);
-    word("test", 98);
+    word("test", 272);
     word("extern", 180);
     word("@client", 240);
     word("reactive", 241);
@@ -59,7 +60,7 @@ fn build_words()
     word("fails", 98);
     word("decreases", 201);
     word("old", 200);
-    word("in", 98);
+    word("in", 270);
     word("break", 96);
     word("continue", 97);
     word("fail", 98);
@@ -84,7 +85,7 @@ fn build_symbols()
     symbol("&&", 70);
     symbol("||", 71);
     symbol("::", 98);
-    symbol("..", 98);
+    symbol("..", 271);
     symbol("=>", 48);
     symbol("+%", 72);
     symbol("-%", 73);
@@ -303,7 +304,7 @@ fn build_methods()
 //  244 @server { ... }: a=value b=first node inside
 //  124 is also a named Vec<u64> argument that moves to the callee: e=slot ty=5
 //  250 take of a new Vec<u64>: a=operand     251 `mut` argument: e=slot
-//  253 v.set(i, x) on a Vec<u64>: same fields as a method of a variable
+//  253 v.set(i, x), 254 v.push(x) on a Vec<u64>: same fields as a method of a variable
 //  150 None a=explicit payload type token or zero, 151 Some a=value b=as for 150
 //  152 Option match a=subject b=Some value c=None value d=payload name, or whole value after `as`
 //      e=its slot f=explicit payload type token
@@ -314,6 +315,9 @@ fn build_methods()
 //  195 field after ?: a=record f=field index
 //  220 is_ok (d=1) or is_err (d=0) of a Result variable: c=its type e=slot
 //  221 unwrap_or of a Result variable: b=the other value c=its type e=slot
+//  270 for loop: tok=variable a=start b=body c=end e=slot ty=u64|i64. The bounds are evaluated once.
+//  271 test: tok=`test` a=name token b=`test` c=next (head in AstNodes[0].f) d=module e=body
+//      Like a template, it is checked but never emitted.
 //  Node zero d/e: record layout list head/tail. Record e: unsupported
 //  proof field, f: next layout in dependency order.
 fn build_constructs()
@@ -391,6 +395,7 @@ fn build_constructs()
     construct(250, "`take` of a new vector", true, false, false, false, true);
     construct(251, "a `mut` argument", true, false, false, false, false);
     construct(253, "a Vec<u64> write", true, false, false, false, true);
+    construct(254, "a Vec<u64> push", true, false, false, false, true);
     construct(127, "`audit declassify`", true, false, false, false, false);
     construct(170, "an external function", true, false, false, false, false);
     construct(171, "an external call", true, false, false, false, false);
@@ -404,6 +409,8 @@ fn build_constructs()
     construct(243, "a match of states", false, false, false, false, false);
     construct(244, "a `@server` block", true, false, false, false, false);
     construct(64, "a generic function", true, true, true, true, true);
+    construct(270, "`for`", true, false, false, false, false);
+    construct(271, "a test", true, true, true, true, true);
 }
 
 fn word(text: str, kind: u64)

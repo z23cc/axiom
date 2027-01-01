@@ -78,8 +78,12 @@ and checks them again in the proof of the function. It also has to prove that
 such a loop ends. This covers binary searches, linear scans and simple sums,
 including `examples/partition`, `examples/index_lookup/search.ax` and
 `examples/verification/auto_invariant_loop.ax`. An adjacent order in a
-precondition extends to all pairs by an induction that Z3 checks. Loops with
-`break` or `continue` and ones that change vectors have no proof.
+precondition extends to all pairs by an induction that Z3 checks. For nested loops
+without invariants the verifier also tries what the outer loop knows, and an
+order with a gap at the element that the inner loop moves. This proves that the
+insertion sort in `examples/quantifiers/ordered_sort.ax` returns a sorted
+vector of the same length. Loops with
+`break` or `continue` have no proof.
 The inductive sum example must return 5050.
 
 The LLVM backend accepts named `Vec<u64>` values and vector literals as read-only borrows
@@ -199,8 +203,12 @@ name means its final value and `old(..)` its value on entry. Each `v.set(i, x)`
 outside of a loop is modeled as an array store with a proved index bound. After
 a call takes a vector, the caller knows only what the callee's contract states
 about the result. The compare-exchange and four-element sorting examples are
-proved. Proofs reject `set` inside of `while`, `push`, `pop`, `mut` arguments
-and vector literals in the function being proved.
+proved. Loops can change vectors with `set` and `push`.
+At the head of such a loop the verifier forgets the length and elements of
+every vector that the loop changes and keeps only the proved invariants, which
+can use `old(..)`. In `examples/vector_scans/scans.ax` it infers the invariants
+of all five scans, including the copy into a new vector. Proofs reject `pop`,
+`mut` arguments and vector literals in the function being proved.
 
 Single-column `u64` tables support `fill_seq`, `map_gpu`, `add_all`,
 `sum` and `gpu_apply`. The bootstrap compiler runs these operations on the
@@ -251,6 +259,12 @@ verification. Functions that write to a table and contain a loop, insert or
 clear rows, use columns of other types in the proof or call functions with
 effects are reported as UNPROVEN.
 
+`for i in a..b` evaluates its bounds once and binds an immutable `u64` or `i64`.
+Inclusive ranges and iteration over containers are unsupported, and the prover
+refuses a function with a `for`. A `test` block is checked with every effect
+available and leaves no code. `assert` and `assert_eq` are only available there.
+As in `axiom check`, the preconditions of calls in a test are not proved.
+
 ## Seed provenance
 
 Treat `seed/axiomc.ll` as executable input. Review its source revision before
@@ -280,3 +294,13 @@ With a Rust reference binary available, run
 `python3 bench/selfhost/baseline.py target/debug/axiom target/bootstrap/axiomc`.
 The report checks individual example paths for regressions. It counts
 nonempty IR separately from the executable checks in `check.sh`.
+
+Run the following to compare both compilers on the examples and on the programs
+in the Rust tests. It lists programs that only the bootstrap compiler accepts
+and those with another result. It currently reports two programs with an `impl`
+for `u64`, which only the bootstrap compiler supports, and one deep recursion
+that only Stage-0 optimizes.
+
+```sh
+python3 bench/selfhost/differential.py target/debug/axiom target/bootstrap/axiomc
+```
