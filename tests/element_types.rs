@@ -366,10 +366,10 @@ fn a_vector_converts_numbers() {
 #[test]
 fn an_element_has_the_type_that_the_program_declares() {
     let below = |x: &str| format!("if {x} < 0 {{ 1 }} else {{ 0 }}");
-    let bytes = "let mut v = Vec<Vec<u8>>.new(); v.push([300]);";
+    let bytes = "let mut v = Vec<Vec<u8>>.new(); v.push([299 + 1]);";
     let signed = "let mut v = Vec<Vec<i64>>.new(); v.push([4]);";
     let maps = "let mut v = Vec<Map<u64, i64>>.new(); v.push(Map.new()); let mut w = v[0];";
-    let byte_map = "let mut m = Map<u64, Vec<u8>>.new(); m[1] = [300];";
+    let byte_map = "let mut m = Map<u64, Vec<u8>>.new(); m[1] = [299 + 1];";
     let signed_map = "let mut m = Map<u64, Vec<i64>>.new(); m[1] = [4];";
     for (body, value) in [
         (format!("{bytes} let w = v[0]; w[0]"), "44"),
@@ -379,15 +379,16 @@ fn an_element_has_the_type_that_the_program_declares() {
             "44",
         ),
         (
-            format!("{bytes} v.set(0, [299]); let mut w = v[0]; w[0] += 2; w[0]"),
+            format!("{bytes} v.set(0, [298 + 1]); let mut w = v[0]; w[0] += 2; w[0]"),
             "45",
         ),
         (
-            "let v: Vec<Vec<u8>> = [[300]]; let w = v[0]; w[0]".to_string(),
+            "let v: Vec<Vec<u8>> = [[299 + 1]]; let w = v[0]; w[0]".to_string(),
             "44",
         ),
         (
-            "let v: Vec<Vec<Vec<u8>>> = [[[300]]]; let w = v[0]; let x = w[0]; x[0]".to_string(),
+            "let v: Vec<Vec<Vec<u8>>> = [[[299 + 1]]]; let w = v[0]; let x = w[0]; x[0]"
+                .to_string(),
             "44",
         ),
         (format!("{signed} let w = v[0]; {}", below("w[0] - 5")), "1"),
@@ -400,13 +401,13 @@ fn an_element_has_the_type_that_the_program_declares() {
         (format!("{byte_map} let w = m[1]; w[0]"), "44"),
         (format!("{byte_map} let w = m.get(1); w[0]"), "44"),
         (format!("{byte_map} let w = m.get_or(1, [7]); w[0]"), "44"),
-        (format!("{byte_map} let w = m.get_or(2, [299]); w[0]"), "43"),
+        (format!("{byte_map} let w = m.get_or(2, [298 + 1]); w[0]"), "43"),
         (
             format!("{signed_map} let w = m[1]; {}", below("w[0] - 5")),
             "1",
         ),
         (
-            "let c = Channel<Vec<Vec<u8>>>.new(); c.send([[300]]);
+            "let c = Channel<Vec<Vec<u8>>>.new(); c.send([[299 + 1]]);
              let v = c.recv(); let w = v[0]; w[0]"
                 .to_string(),
             "44",
@@ -417,7 +418,7 @@ fn an_element_has_the_type_that_the_program_declares() {
     }
     for (body, value) in [
         (
-            "let mut m = Map<u64, Vec<u8>>.new(); m.set(1, [300]); let w = m.get(1); w[0]"
+            "let mut m = Map<u64, Vec<u8>>.new(); m.set(1, [299 + 1]); let w = m.get(1); w[0]"
                 .to_string(),
             "44",
         ),
@@ -443,7 +444,7 @@ fn an_element_has_the_type_that_the_program_declares() {
             "15",
         ),
         (
-            "let c = Channel<Vec<u8>>.new(); c.send([300]); let w = c.recv(); w[0]".to_string(),
+            "let c = Channel<Vec<u8>>.new(); c.send([299 + 1]); let w = c.recv(); w[0]".to_string(),
             "44",
         ),
         (
