@@ -398,6 +398,67 @@ fn parse_value_arm() -> u64
     value
 }
 
+// Only `ensures` admits old. The list of another clause is searched after it is parsed.
+fn parse_old() -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let tok = bump();
+    if State[0].pure_ctx != 1 {
+        refuse(tok, "`old` outside of `ensures` is not in the self-hosted subset");
+    }
+    let _lp = expect(30, "`(`");
+    let first = AstNodes.len();
+    let inner = parse_expr();
+    let _rp = expect(31, "`)`");
+    refuse_old(first);
+    new_node(200, tok, inner, first, 0)
+}
+
+fn refuse_old(from: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
+{
+    let mut i = from;
+    while i < AstNodes.len() {
+        if AstNodes[i].kind == 200 {
+            refuse(AstNodes[i].tok, "`old` outside of `ensures` or inside of `old` is not in the self-hosted subset");
+        }
+        i += 1;
+    }
+}
+
+// Server code runs in the same process. The checker keeps what Stage-0 asks of the boundary.
+fn parse_server_block() -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let tok = bump();
+    let _lb = expect(32, "`{` after `@server`");
+    let first = AstNodes.len();
+    let value = parse_expr();
+    let _rb = expect(33, "`}` after the single expression of a `@server` block");
+    new_node(244, tok, value, first, 0)
+}
+
+fn parse_format() -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let tok = bump();
+    let mut head: u64 = 0;
+    let mut tail: u64 = 0;
+    while !eat(245) {
+        if peek_k() == 22 {
+            tail = append_item(tail, new_node(5, bump(), 0, 0, 0));
+        } else {
+            let _open = expect(243, "the end of an f-string");
+            tail = append_item(tail, parse_expr());
+            let _close = expect(244, "`}` after the value in an f-string");
+        }
+        if head == 0 {
+            head = tail;
+        }
+    }
+    new_node(242, tok, 0, head, 0)
+}
+
 fn parse_primary() -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
@@ -412,15 +473,14 @@ fn parse_primary() -> u64
         let _rp = expect(31, "`)`");
         return new_node(175, tok, inner, 0, 0);
     }
+    if k == 91 {
+        return parse_server_block();
+    }
     if k == 200 {
-        let tok = bump();
-        if State[0].pure_ctx != 1 {
-            refuse(tok, "`old` is only in the self-hosted subset inside of `ensures`");
-        }
-        let _lp = expect(30, "`(`");
-        let inner = parse_expr();
-        let _rp = expect(31, "`)`");
-        return new_node(200, tok, inner, 0, 0);
+        return parse_old();
+    }
+    if k == 242 {
+        return parse_format();
     }
     if k == 94 {
         let tok = bump();
@@ -939,6 +999,50 @@ fn is_state_type(ty: u64) -> bool {
     ty >= state_type(0) && ty < secret_type(0)
 }
 
+fn is_key_type(ty: u64) -> bool {
+    ty >= 100 && ty < option_type(0) && ty % 2 == 0
+}
+
+// Two states of one family. The tag is that of a Result: 1 for the first state, 0 for the second.
+fn is_union_type(ty: u64) -> bool
+    uses { AstNodes }
+{
+    is_state_type(ty) && AstNodes[state_def(ty)].kind == 241
+}
+
+// A Result or a union: a tag and a payload for each of its two variants.
+fn is_variant_type(ty: u64) -> bool
+    uses { AstNodes }
+{
+    is_result_type(ty) || is_union_type(ty)
+}
+
+fn variant_payload(ty: u64, index: u64) -> u64
+    uses { AstNodes }
+{
+    if is_result_type(ty) {
+        return result_payload(ty, index);
+    }
+    if index == 1 {
+        return AstNodes[state_def(ty)].a;
+    }
+    AstNodes[state_def(ty)].b
+}
+
+// Equal unions have one node, so that they have one type code.
+fn union_type(tok: u64, first: u64, second: u64) -> u64
+    uses { AstNodes }
+{
+    let mut i: u64 = 1;
+    while i < AstNodes.len() {
+        if AstNodes[i].kind == 241 && AstNodes[i].a == first && AstNodes[i].b == second {
+            return state_type(i);
+        }
+        i += 1;
+    }
+    state_type(new_node(241, tok, first, second, AstNodes[state_def(first)].c))
+}
+
 fn is_struct_type(ty: u64) -> bool {
     ty < option_type(0) && ty >= 101 && ty % 2 == 1
 }
@@ -1050,6 +1154,45 @@ fn parse_state_type(name: u64) -> u64
     resolve_state(name, state)
 }
 
+// A typestate can name a table before its declaration. The rows of Tables are in the order of the
+// `table` tokens, so the position of the token is the position of the row.
+fn parse_key_type() -> u64
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    let _lt = expect(62, "`<Table>` after `Key`");
+    let name = expect(20, "the name of a table");
+    let _gt = expect(64, "`>`");
+    let mut row: u64 = 0;
+    let mut i: u64 = 0;
+    while i + 1 < Tokens.len() {
+        if Tokens[i].kind == 12 {
+            if same_tok(i + 1, name) {
+                check_export(name, i + 1);
+                return 100 + 2 * row;
+            }
+            row += 1;
+        }
+        i += 1;
+    }
+    refuse_name(name, "undefined table ", "");
+    0
+}
+
+// secret(...) has the label `owner` in Stage-0, so no value fits a column with another label.
+fn parse_secret_column() -> u64
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    let _lt = expect(62, "`<owner, str>` after `Secret`");
+    let label = expect(20, "the label `owner`");
+    let _comma = expect(34, "`,`");
+    let inner = expect(20, "`str`");
+    let _gt = expect(64, "`>`");
+    if !tok_is(label, "owner") || !tok_is(inner, "str") {
+        refuse(label, "only Secret<owner, str> columns are in the self-hosted subset");
+    }
+    18
+}
+
 fn parse_tainted_type() -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
 {
@@ -1069,6 +1212,9 @@ fn parse_signature_type(free_fn: bool) -> u64
     let tok = expect(20, "a type");
     if free_fn && tok_is(tok, "Tainted") {
         return parse_tainted_type();
+    }
+    if free_fn && tok_is(tok, "Key") && peek_k() == 62 {
+        return parse_key_type();
     }
     if free_fn && tok_is(tok, "Result") && peek_k() == 62 {
         return resolve_result(parse_result_payloads());
@@ -1386,6 +1532,52 @@ fn parse_result_match(tok: u64, cond: u64) -> u64
     nid
 }
 
+fn is_state_family(name: u64) -> bool
+    uses { State, Tokens }
+{
+    let mut i: u64 = 0;
+    while i + 1 < Tokens.len() {
+        if Tokens[i].kind == 92 && same_tok(i + 1, name) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// Arms of `Family.State` or `Family.State as name`. The checker knows the order of the union.
+fn parse_state_match(tok: u64, cond: u64) -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let nid = new_node(243, tok, cond, 0, 0);
+    while peek_k() != 33 {
+        let family = expect(20, "a typestate name");
+        let _dot = expect(38, "`.`");
+        let arm = new_node(194, expect(20, "a state name"), 0, 0, family);
+        if peek_k() == 20 && tok_is(State[0].pos, "as") {
+            let _as = bump();
+            AstNodes[arm].b = expect(20, "a name for the state");
+        }
+        let _arrow = expect(48, "`=>`");
+        AstNodes[arm].a = parse_expr();
+        if AstNodes[nid].b == 0 {
+            AstNodes[nid].b = arm;
+        } else if AstNodes[nid].c == 0 {
+            AstNodes[nid].c = arm;
+        } else {
+            refuse(AstNodes[arm].tok, "a match of states has one arm for each of the two states");
+        }
+        if peek_k() != 33 {
+            let _comma = expect(34, "`,` or `}`");
+        }
+    }
+    let _rb = bump();
+    if AstNodes[nid].c == 0 {
+        refuse(tok, "non-exhaustive match of states: expected an arm for each of the two states");
+    }
+    nid
+}
+
 fn parse_match() -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
@@ -1399,6 +1591,9 @@ fn parse_match() -> u64
         }
         if tok_is(first, "Some") || tok_is(first, "None") || (tok_is(first, "Option") && Tokens[first + 1].kind == 62) {
             return parse_option_match(tok, cond);
+        }
+        if is_state_family(first) {
+            return parse_state_match(tok, cond);
         }
     }
     parse_arms(tok, cond)
@@ -1464,18 +1659,6 @@ fn parse_conditions() -> u64
     let head = parse_list(33, "`,` or `}`");
     State[0].pure_ctx = 0;
     head
-}
-
-fn refuse_old(from: u64)
-    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
-{
-    let mut i = from;
-    while i < AstNodes.len() {
-        if AstNodes[i].kind == 200 {
-            refuse(AstNodes[i].tok, "`old` is only in the self-hosted subset inside of `ensures`");
-        }
-        i += 1;
-    }
 }
 
 // A leading if is parsed as a statement until both arms and the end of
@@ -1573,9 +1756,9 @@ fn parse_block(fn_ret: u64) -> u64
             let cond = parse_expr();
             let mut inv: u64 = 0;
             if eat(28) {
-                let contract = AstNodes.len();
+                let first = AstNodes.len();
                 inv = parse_conditions();
-                refuse_old(contract);
+                refuse_old(first);
                 if inv == 0 {
                     refuse(tok, "expected a nonempty `invariant`");
                 }
@@ -1644,6 +1827,11 @@ fn register_nominal_types(keyword: u64)
     }
 }
 
+// What a state holds without a struct. A str has no meaning for the prover beyond its copies.
+fn is_state_scalar(ty: u64) -> bool {
+    ty == 2 || ty == 4 || is_key_type(ty)
+}
+
 // Parse these declarations ahead of signatures so later families are visible too.
 // A family's states occupy consecutive nodes. Only concrete states are value types.
 fn register_typestates()
@@ -1682,7 +1870,7 @@ fn register_typestates()
                 // A single field is unwrapped. Otherwise the state declaration
                 // itself supplies the record layout, without a public struct name.
                 if count == 1 {
-                    if Params[head].ty != 2 && !is_struct_type(Params[head].ty) {
+                    if !is_state_scalar(Params[head].ty) && !is_struct_type(Params[head].ty) {
                         refuse(Params[head].name_tok, "a state requires one u64 or struct field");
                     }
                     AstNodes[def].d = Params[head].ty;
@@ -1810,6 +1998,8 @@ fn parse_fields(is_struct: bool, visibility: bool) -> u64
             let mut ty = type_code(tok);
             if tok_is(tok, "Option") && peek_k() == 62 {
                 ty = resolve_option(parse_option_payload());
+            } else if !visibility && tok_is(tok, "Key") && peek_k() == 62 {
+                ty = parse_key_type();
             } else if visibility && tok_is(tok, "Vec") && peek_k() == 62 {
                 parse_byte_element();
                 ty = 10;
@@ -1818,6 +2008,12 @@ fn parse_fields(is_struct: bool, visibility: bool) -> u64
             }
             add_param(col, ty, count);
             Params[Params.len() - 1].is_private = private_field;
+        } else if peek_k() == 20 && tok_is(State[0].pos, "Key") {
+            let _key = bump();
+            add_param(col, parse_key_type(), count);
+        } else if peek_k() == 20 && tok_is(State[0].pos, "Secret") {
+            let _secret = bump();
+            add_param(col, parse_secret_column(), count);
         } else {
             add_param(col, parse_signature_type(false), count);
         }
@@ -1850,13 +2046,13 @@ fn parse_record(is_durable: bool)
     if count == 0 {
         refuse(name, "a table without columns is not in the self-hosted subset");
     }
-    // Every entry in Tables gets in-memory storage in LLVM.
+    // Every entry in Tables gets in-memory storage in LLVM. Nothing outlives the process, as in
+    // Stage-0 without `--db`.
+    let _t = Tables.insert(name, head, count);
     if is_durable {
-        let def = new_node(176, name, head, count, AstNodes[0].c);
-        AstNodes[0].c = def;
+        let _d = new_node(176, name, 0, 0, 0);
         return;
     }
-    let _t = Tables.insert(name, head, count);
     let _n = new_node(30, name, 0, 0, 0);
 }
 
@@ -2089,7 +2285,18 @@ fn parse_result(self_ty: u64, binder: u64) -> u64
         if ty == handler_type() {
             refuse(result, "a handler can only be a parameter in the self-hosted subset");
         }
-        return ty;
+        if self_ty != 0 || !is_state_type(ty) || !eat(47) {
+            return ty;
+        }
+        let tok = State[0].pos;
+        let other = parse_value_type(0);
+        if !is_state_type(other) || other == ty || AstNodes[state_def(other)].c != AstNodes[state_def(ty)].c {
+            refuse(tok, "only a union of two different states of one typestate is in the self-hosted subset");
+        }
+        if peek_k() == 47 {
+            refuse(State[0].pos, "only a union of two states is in the self-hosted subset");
+        }
+        return union_type(tok, ty, other);
     }
     1
 }
@@ -2251,10 +2458,10 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
                     refuse(clause, "every `ensures` of a function must give the result the same name");
                 }
             }
-            let contract = AstNodes.len();
+            let first = AstNodes.len();
             let conditions = parse_conditions();
             if k == 14 {
-                refuse_old(contract);
+                refuse_old(first);
                 seen_req = true;
                 req_head = conditions;
             } else if conditions != 0 {
@@ -2461,10 +2668,19 @@ fn parse_all()
             mi = parse_module_head();
         } else if k == 2 || k == 90 {
             parse_fn(mi, 0, 0);
+        } else if k == 240 || k == 241 {
+            // All tiers run in this process. check_tier reads these tokens.
+            let _tier = bump();
+            if k == 240 {
+                let _reactive = eat(241);
+            }
+            if peek_k() != 2 {
+                refuse_expected("`fn`");
+            }
+            parse_fn(mi, 0, 0);
         } else if k == 91 || k == 182 {
             let modifier = bump();
             if k == 91 && peek_k() == 2 {
-                // There is no client tier in the subset. Server calls are local.
                 parse_fn(mi, 0, 0);
             } else {
                 if !((k == 91 && eat(182)) || (k == 182 && eat(91))) || peek_k() != 12 {

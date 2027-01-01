@@ -388,8 +388,8 @@ fn f(take v: Vec<u64>) -> u64 requires { v.len() > 0 } { let _n = v.pop(); let w
 strict 0 'VERIFY OK' 'fn main() -> u64 { let v = [1, 2]; let w = put(take v, 1); let u = put(take [3], 2); w.len() + u.len() }' 0
 
 reject old_result 'fn f(take v: Vec<u64>) -> Vec<u64> ensures |r| { r.len() == old(r.len()) } { v }' \
-    3 'on a Vec<u64> parameter' OLD_OF_LOCAL
-reject old_body 'fn f(x: u64) -> u64 { old(x) }' 2 'only in the self-hosted subset inside of `ensures`' OLD_OUTSIDE_CONTRACT
-reject old_requires 'fn f(x: u64) -> u64 requires { old(x) > 1 } { x }' 2 'inside of `ensures`' accepted
+    3 'did not exist at the start' OLD_OF_LOCAL
+reject old_body 'fn f(x: u64) -> u64 { old(x) }' 2 '`old` outside of `ensures`' OLD_OUTSIDE_CONTRACT
+reject old_requires 'fn f(x: u64) -> u64 requires { old(x) > 1 } { x }' 2 '`old` outside of `ensures`' accepted
 
 echo 'PASS moved, lent and returned Vec<u64> values and proofs of their contracts'

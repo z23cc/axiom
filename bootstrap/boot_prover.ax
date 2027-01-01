@@ -176,7 +176,7 @@ fn smt_slot(name: str, slot: u64)
 fn smt_old_open(nid: u64) -> u64
     uses { AstNodes, ListItems, Out }
 {
-    let mut cur = AstNodes[nid].b;
+    let mut cur = AstNodes[nid].c;
     let mut opened: u64 = 0;
     while cur != 0 {
         smt_slot("(let ((s", ListItems[cur].node_id);
@@ -1743,6 +1743,15 @@ fn prove_call_inputs(fi: u64, call: u64) -> bool
     // The entry value of a vector says nothing about it after a write.
     if has_enum(fi) || has_changed_vector(Fns[fi].param_head) {
         return false;
+    }
+    // A caller has no facts about the rows of a table, so such a `requires` stays a runtime check.
+    let callee = AstNodes[call].e;
+    let mut pre = Fns[callee].req_head;
+    while pre != 0 {
+        if !is_term(ListItems[pre].node_id, Fns[callee].slots, 0) {
+            return false;
+        }
+        pre = ListItems[pre].next;
     }
     smt_header(fi);
     let mut arg = AstNodes[call].b;
