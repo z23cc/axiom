@@ -249,7 +249,7 @@ fn a_loop_has_each_element_from_its_start() {
         "for x in v { v[0] = new(5); noise(); s += size(x); } s",
         "for x in v { v[1] = new(5); noise(); s += size(x); } s",
         "for x in v { v[1] = new(5); noise(); s += size(x); } s",
-        "for x in v { swap(mut v); s += size(x); } s",
+        "for x in v { v[0] = new(2); noise(); s += size(x); } s",
         "for x in v { v[1] = new(5); s += size(x); if s == 4 { return s; } } 9",
         "for x in v { v[1] = new(5); s += size(x); if s == 1 { continue; } break; } s",
         "for i in 0..2 { for x in v { if i == 0 { v[1] = new(3); } s += size(x); } } s / 2",

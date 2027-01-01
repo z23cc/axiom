@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// The module of `items`, with a client function for each `@server` function. Its `@server` block
 /// calls the function, because the server answers only the endpoints of such blocks.
 fn module(items: &str) -> Module {
-    let mut source = format!("module storage\n{items}\n@client fn ui() -> u64 {{ 1 }}");
+    let mut source = format!("module storage\n{items}\npub @client fn ui() -> u64 {{ 1 }}");
     for item in parse_module(&source).unwrap().items {
         let Item::Fn(f) = item else { continue };
         if f.tier != Tier::Server {
@@ -32,7 +32,7 @@ fn module(items: &str) -> Module {
             uses.push("Net".into());
         }
         source.push_str(&format!(
-            "\n@client fn ui_{name}({}) -> {} uses {{ {} }} {{ @server {{ {name}({}) }} }}",
+            "\npub @client fn ui_{name}({}) -> {} uses {{ {} }} {{ @server {{ {name}({}) }} }}",
             params.join(", "),
             f.ret_ty.display(),
             uses.join(", "),
@@ -119,7 +119,7 @@ fn split_keeps_server_blocks_out_of_client_bundle() {
             "let",
             "MARKER_LET_01",
             r#"module m
-@client fn f(x: u64) -> u64 uses { Net } {
+pub @client fn f(x: u64) -> u64 uses { Net } {
     let v: u64 = @server { let s = "MARKER_LET_01"; s.len() + x };
     v
 }"#,
@@ -129,7 +129,7 @@ fn split_keeps_server_blocks_out_of_client_bundle() {
             "MARKER_ARG_02",
             r#"module m
 fn id(v: u64) -> u64 { v }
-@client fn f(x: u64) -> u64 uses { Net } {
+pub @client fn f(x: u64) -> u64 uses { Net } {
     id(@server { let s = "MARKER_ARG_02"; s.len() + x })
 }"#,
         ),
@@ -137,7 +137,7 @@ fn id(v: u64) -> u64 { v }
             "if",
             "MARKER_IF_03",
             r#"module m
-@client fn f(x: u64) -> u64 uses { Net } {
+pub @client fn f(x: u64) -> u64 uses { Net } {
     if x > 0 { @server { let s = "MARKER_IF_03"; s.len() + x } } else { 0 }
 }"#,
         ),
@@ -145,7 +145,7 @@ fn id(v: u64) -> u64 { v }
             "while",
             "MARKER_WHILE_04",
             r#"module m
-@client fn f(x: u64) -> u64 uses { Net } {
+pub @client fn f(x: u64) -> u64 uses { Net } {
     let mut i: u64 = 0;
     while @server { let s = "MARKER_WHILE_04"; i < x && s.len() > 0 } {
         i += 1;
@@ -157,7 +157,7 @@ fn id(v: u64) -> u64 { v }
             "match",
             "MARKER_MATCH_05",
             r#"module m
-@client fn f(x: u64) -> u64 uses { Net } {
+pub @client fn f(x: u64) -> u64 uses { Net } {
     match x {
         0 => @server { let s = "MARKER_MATCH_05"; s.len() },
         _ => x,
@@ -169,7 +169,7 @@ fn id(v: u64) -> u64 { v }
             "MARKER_STRUCT_06",
             r#"module m
 struct Boxed { v: u64 }
-@client fn f(x: u64) -> u64 uses { Net } {
+pub @client fn f(x: u64) -> u64 uses { Net } {
     let b = new Boxed { v: @server { let s = "MARKER_STRUCT_06"; s.len() + x } };
     b.v
 }"#,
@@ -178,7 +178,7 @@ struct Boxed { v: u64 }
             "closure",
             "MARKER_CLOSURE_07",
             r#"module m
-@client fn f(x: u64) -> u64 uses { Net } {
+pub @client fn f(x: u64) -> u64 uses { Net } {
     let g = |a| @server { let s = "MARKER_CLOSURE_07"; s.len() };
     g(x)
 }"#,
@@ -194,7 +194,7 @@ impl S {
         @server { let s = "MARKER_METHOD_08"; s.len() + v }
     }
 }
-@client fn f(x: u64) -> u64 uses { Net } {
+pub @client fn f(x: u64) -> u64 uses { Net } {
     let o = new S { v: x };
     o.grab()
 }"#,
@@ -206,7 +206,7 @@ impl S {
 fn helper(x: u64) -> u64 uses { Net } {
     @server { let s = "MARKER_CALLEE_09"; s.len() + x }
 }
-@client fn f(x: u64) -> u64 uses { Net } { helper(x) }"#,
+pub @client fn f(x: u64) -> u64 uses { Net } { helper(x) }"#,
         ),
     ];
 
@@ -242,47 +242,47 @@ fn split_and_wasm_keep_secrets_out_of_client() {
         (
             "direct call",
             "2:",
-            "module m\n@client fn f() -> u64 { let _p = secret(42); 0 }",
+            "module m\npub @client fn f() -> u64 { let _p = secret(42); 0 }",
         ),
         (
             "alias",
             "3:",
-            "module m\ntype Pin = Secret<owner, u64>;\n@client fn f(p: Pin) -> u64 { 0 }",
+            "module m\ntype Pin = Secret<owner, u64>;\npub @client fn f(p: Pin) -> u64 { 0 }",
         ),
         (
             "struct field",
             "3:",
-            "module m\nstruct Boxed { p: Secret<owner, u64> }\n@client fn f(b: Boxed) -> u64 { 0 }",
+            "module m\nstruct Boxed { p: Secret<owner, u64> }\npub @client fn f(b: Boxed) -> u64 { 0 }",
         ),
         (
             "struct field with an alias",
             "4:",
-            "module m\ntype Pin = Secret<owner, u64>;\nstruct Boxed { p: Pin }\n@client fn f(b: Boxed) -> u64 { 0 }",
+            "module m\ntype Pin = Secret<owner, u64>;\nstruct Boxed { p: Pin }\npub @client fn f(b: Boxed) -> u64 { 0 }",
         ),
         (
             "parameter",
             "2:",
-            "module m\n@client fn f(p: Secret<owner, u64>) -> u64 { 0 }",
+            "module m\npub @client fn f(p: Secret<owner, u64>) -> u64 { 0 }",
         ),
         (
             "shared function",
             "2:",
-            "module m\nfn helper() -> u64 { let _p = secret(42); 0 }\n@client fn f() -> u64 { helper() }",
+            "module m\nfn helper() -> u64 { let _p = secret(42); 0 }\npub @client fn f() -> u64 { helper() }",
         ),
         (
             "method",
             "4:",
-            "module m\nstruct S { v: u64 }\nimpl S {\n    fn peek(self) -> u64 { let _p = secret(self.v); self.v }\n}\n@client fn f(x: u64) -> u64 { let o = new S { v: x }; o.peek() }",
+            "module m\nstruct S { v: u64 }\nimpl S {\n    fn peek(self) -> u64 { let _p = secret(self.v); self.v }\n}\npub @client fn f(x: u64) -> u64 { let o = new S { v: x }; o.peek() }",
         ),
         (
             "drop",
             "4:",
-            "module m\nstruct S { v: u64 }\nimpl S {\n    fn drop(self) { let _p = secret(self.v); }\n}\n@client fn f(x: u64) -> u64 { let o = new S { v: x }; o.v }",
+            "module m\nstruct S { v: u64 }\nimpl S {\n    fn drop(self) { let _p = secret(self.v); }\n}\npub @client fn f(x: u64) -> u64 { let o = new S { v: x }; o.v }",
         ),
         (
             "type condition",
             "2:",
-            "module m\nfn check_pin(x: u64) -> bool { let _p = secret(x); true }\ntype Checked = u64 where check_pin(self);\n@client fn f(x: Checked) -> u64 { x }",
+            "module m\nfn check_pin(x: u64) -> bool { let _p = secret(x); true }\ntype Checked = u64 where check_pin(self);\npub @client fn f(x: Checked) -> u64 { x }",
         ),
     ];
     for (kind, line, src) in client_reaches_secret {
@@ -295,11 +295,11 @@ fn split_and_wasm_keep_secrets_out_of_client() {
 
     let wasm_mod = parse_module(
         r#"module wasm_secret
-fn secret_ret() -> Secret<owner, u64> { secret(42) }
-fn secret_param(p: Secret<owner, u64>) -> u64 { 0 }
-fn secret_str_ret() -> Secret<owner, str> { secret("pw") }
-fn secret_str_param(p: Secret<owner, str>) -> u64 { 0 }
-fn public_fn(x: u64) -> u64 { x +% 1 }
+pub fn secret_ret() -> Secret<owner, u64> { secret(42) }
+pub fn secret_param(p: Secret<owner, u64>) -> u64 { 0 }
+pub fn secret_str_ret() -> Secret<owner, str> { secret("pw") }
+pub fn secret_str_param(p: Secret<owner, str>) -> u64 { 0 }
+pub fn public_fn(x: u64) -> u64 { x +% 1 }
 "#,
     )
     .unwrap();
@@ -322,7 +322,7 @@ fn public_fn(x: u64) -> u64 { x +% 1 }
         r#"module server_secret
 fn master_pin() -> Secret<owner, u64> { secret(987654321) }
 @server fn valid(p: u64) -> bool { audit declassify(master_pin()) == p }
-@client fn login(p: u64) -> u64 uses { Net } { @server { if valid(p) { 1 } else { 0 } } }
+pub @client fn login(p: u64) -> u64 uses { Net } { @server { if valid(p) { 1 } else { 0 } } }
 "#,
     )
     .unwrap();
@@ -336,7 +336,7 @@ fn master_pin() -> Secret<owner, u64> { secret(987654321) }
 fn split_and_server_refuse_fallback_sim_modules() {
     let src = r#"module unproven
 fn hard(s: str, n: u64) -> u64 requires { n < 5 } ensures |r| { r == s.replace("a", "bb").len() } { n }
-@client fn look(q: u64) -> u64 uses { Net } { @server { q + 1 } }
+pub @client fn look(q: u64) -> u64 uses { Net } { @server { q + 1 } }
 "#;
     let m = parse_module(src).unwrap();
     let report = analyze_module(&m);
@@ -386,7 +386,7 @@ fn hard(s: str, n: u64) -> u64 requires { n < 5 } ensures |r| { r == s.replace("
 #[test]
 fn wasm_without_split_refuses_tier_block() {
     let m = parse_module(
-        "module raw_tier\n@client fn f(x: u64) -> u64 uses { Net } { @server { x +% 1 } }\n",
+        "module raw_tier\npub @client fn f(x: u64) -> u64 uses { Net } { @server { x +% 1 } }\n",
     )
     .unwrap();
     let err = emit_wasm_module(&m, &BTreeMap::new()).unwrap_err();
@@ -404,7 +404,7 @@ fn variable_shadowing_type_name_still_checks_constructed_types() {
 struct Guard { x: u64 }
 impl Drop for Guard { fn drop(self) { let _v = srv(); } }
 fn ignore<T>(x: T) -> u64 { 1 }
-@client fn f(Guard: u64) -> u64 { ignore(new Guard { x: Guard }) }
+pub @client fn f(Guard: u64) -> u64 { ignore(new Guard { x: Guard }) }
 "#,
         ),
         (
@@ -412,7 +412,7 @@ fn ignore<T>(x: T) -> u64 { 1 }
             "Secret",
             r#"module auth
 typestate Auth { Locked { owner: u64, tok: Secret<owner, str> }, Open { id: u64 } }
-@client fn f(Auth: u64) -> u64 { new Auth.Open { id: Auth }; 1 }
+pub @client fn f(Auth: u64) -> u64 { new Auth.Open { id: Auth }; 1 }
 "#,
         ),
     ];
@@ -424,7 +424,7 @@ typestate Auth { Locked { owner: u64, tok: Secret<owner, str> }, Open { id: u64 
     let ok = parse_module(
         r#"module token_shadow
 struct token { raw: Secret<owner, str> }
-@client fn check_len(token: str) -> u64 { token.len() }
+pub @client fn check_len(token: str) -> u64 { token.len() }
 "#,
     )
     .unwrap();
@@ -438,7 +438,7 @@ fn server_block_cannot_perform_effect_handled_by_client() {
         r#"module eff_direct
 effect Ask { fn q(k: u64) -> u64; }
 fn inner(k: u64) -> u64 uses { Ask, Net } { @server { Ask.q(k) } }
-@client fn f(a: u64) -> u64 uses { Net } { handle inner(a) with Ask { q(j) => j +% 10, } }
+pub @client fn f(a: u64) -> u64 uses { Net } { handle inner(a) with Ask { q(j) => j +% 10, } }
 "#,
     )
     .unwrap();
@@ -449,7 +449,7 @@ fn inner(k: u64) -> u64 uses { Ask, Net } { @server { Ask.q(k) } }
         r#"module eff_before
 effect Ask { fn q(k: u64) -> u64; }
 fn inner(k: u64) -> u64 uses { Ask, Net } { let z = Ask.q(k); @server { z } }
-@client fn f(a: u64) -> u64 uses { Net } { handle inner(a) with Ask { q(j) => j +% 10, } }
+pub @client fn f(a: u64) -> u64 uses { Net } { handle inner(a) with Ask { q(j) => j +% 10, } }
 "#,
     )
     .unwrap();
@@ -945,7 +945,7 @@ mod sqlite {
         ] {
             let mut m = module(&format!(
                 "@server fn read(s: str) -> u64 {{ {body} }}
-                 @client fn valid(s: str) -> u64 {{ if Json.is_valid(s) {{ 1 }} else {{ 0 }} }}"
+                 pub @client fn valid(s: str) -> u64 {{ if Json.is_valid(s) {{ 1 }} else {{ 0 }} }}"
             ));
             axiom::stdlib::link_referenced_stdlib(&mut m);
             let mut db = Database::new();
@@ -2101,7 +2101,10 @@ mod sqlite {
     fn the_server_that_split_writes_asks_for_the_old_table() {
         let db = Database::new();
         fs::write(db.dir.join("lib.ax"), LIB.1).unwrap();
-        let app = format!("{}\n@client fn add(a: u64) -> u64 {{ a + 1 }}", USE_LIB.1);
+        let app = format!(
+            "{}\npub @client fn add(a: u64) -> u64 {{ a + 1 }}",
+            USE_LIB.1
+        );
         fs::write(db.dir.join("app.ax"), app).unwrap();
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_axiom"))
             .args(["split", "app.ax", "-o", "out"])
@@ -2243,22 +2246,22 @@ fn main() -> u64 uses { Items } {
     Items.insert("one", 20);
     0
 }
-@client fn echo_u64(x: u64) -> u64 uses { Net } { @server { x } }
-@client fn echo_i64(x: i64) -> i64 uses { Net } { @server { x } }
-@client fn echo_f64(x: f64) -> f64 uses { Net } { @server { x } }
-@client fn echo_bool(x: bool) -> bool uses { Net } { @server { x } }
-@client fn echo_str(x: str) -> str uses { Net } { @server { x } }
-@client fn echo_key(k: Key<Items>) -> Key<Items> uses { Items, Net } { @server { k } }
-@client fn push_item(tag: str, n: u64) uses { Items, Net } {
+pub @client fn echo_u64(x: u64) -> u64 uses { Net } { @server { x } }
+pub @client fn echo_i64(x: i64) -> i64 uses { Net } { @server { x } }
+pub @client fn echo_f64(x: f64) -> f64 uses { Net } { @server { x } }
+pub @client fn echo_bool(x: bool) -> bool uses { Net } { @server { x } }
+pub @client fn echo_str(x: str) -> str uses { Net } { @server { x } }
+pub @client fn echo_key(k: Key<Items>) -> Key<Items> uses { Items, Net } { @server { k } }
+pub @client fn push_item(tag: str, n: u64) uses { Items, Net } {
     @server { Items.insert(tag, n); }
 }
-@client fn item_count() -> u64 uses { Items, Net } { @server { Items.len() } }
-@client fn arity0() -> u64 uses { Net } { @server { 42 } }
-@client fn arity1(a: u64) -> u64 uses { Net } { @server { a +% 7 } }
-@client fn arity4(a: u64, b: i64, c: bool, d: str) -> str uses { Net } {
+pub @client fn item_count() -> u64 uses { Items, Net } { @server { Items.len() } }
+pub @client fn arity0() -> u64 uses { Net } { @server { 42 } }
+pub @client fn arity1(a: u64) -> u64 uses { Net } { @server { a +% 7 } }
+pub @client fn arity4(a: u64, b: i64, c: bool, d: str) -> str uses { Net } {
     @server { f"{a}|{b}|{c}|{d}" }
 }
-@client fn arity8(
+pub @client fn arity8(
     a: u64, b: i64, c: f64, d: bool, e: str, f: Key<Items>, g: u64, h: i64
 ) -> str uses { Items, Net } {
     @server { f"{a}|{b}|{c}|{d}|{e}|{Items[f].label}|{g}|{h}" }
@@ -2316,7 +2319,7 @@ fn main() -> u64 uses { Vault } { Vault.insert(4242); 0 }
 @server fn read_pin(k: Key<Vault>) -> Secret<owner, u64> uses { Vault } { secret(Vault[k].pin) }
 @server fn add_row(n: u64) -> u64 uses { Vault } { Vault.insert(n); Vault.len() }
 fn shared_helper(x: u64) -> u64 { x +% 1 }
-@client fn count() -> u64 uses { Vault, Net } { @server { Vault.len() } }
+pub @client fn count() -> u64 uses { Vault, Net } { @server { Vault.len() } }
 "#,
         )
         .unwrap();
@@ -2343,8 +2346,8 @@ fn shared_helper(x: u64) -> u64 { x +% 1 }
     fn rpc_enforces_requires_and_refuses_changed_vars() {
         let m = parse_module(
             r#"module req_check
-@client fn withdraw(amt: u64) -> u64 uses { Net } requires { amt <= 100 } { @server { 100 -% amt } }
-@client fn guarded(limit: u64, tag: u64) -> u64 uses { Net } requires { limit <= 100 } { @server { tag +% 1 } }
+pub @client fn withdraw(amt: u64) -> u64 uses { Net } requires { amt <= 100 } { @server { 100 -% amt } }
+pub @client fn guarded(limit: u64, tag: u64) -> u64 uses { Net } requires { limit <= 100 } { @server { tag +% 1 } }
 "#,
         )
         .unwrap();
@@ -2385,11 +2388,11 @@ fn shared_helper(x: u64) -> u64 { x +% 1 }
         for (kind, src) in [
             (
                 "reassigned",
-                "module m\n@client fn f(mut amt: u64) -> u64 uses { Net } requires { amt <= 100 } {\n    amt +%= 1;\n    @server { amt }\n}",
+                "module m\npub @client fn f(mut amt: u64) -> u64 uses { Net } requires { amt <= 100 } {\n    amt +%= 1;\n    @server { amt }\n}",
             ),
             (
                 "shadowed",
-                "module m\n@client fn f(amt: u64) -> u64 uses { Net } requires { amt <= 100 } {\n    let amt: u64 = 5000;\n    @server { amt }\n}",
+                "module m\npub @client fn f(amt: u64) -> u64 uses { Net } requires { amt <= 100 } {\n    let amt: u64 = 5000;\n    @server { amt }\n}",
             ),
         ] {
             let err = split_fullstack(&parse_module(src).unwrap()).unwrap_err();
@@ -2404,11 +2407,11 @@ fn shared_helper(x: u64) -> u64 { x +% 1 }
     fn split_captures_locals_and_refuses_invalid_blocks() {
         let m = parse_module(
             r#"module cap_check
-@client fn read_local(p: u64) -> u64 uses { Net } {
+pub @client fn read_local(p: u64) -> u64 uses { Net } {
     let loc: u64 = p +% 10;
     @server { loc +% 1 }
 }
-@client fn read_loop(n: u64) -> u64 uses { Net } {
+pub @client fn read_loop(n: u64) -> u64 uses { Net } {
     let mut sum: u64 = 0;
     for i in 0..n {
         let step: u64 = @server { i +% 100 };
@@ -2416,17 +2419,17 @@ fn shared_helper(x: u64) -> u64 { x +% 1 }
     }
     sum
 }
-@client fn shadow_param(p: u64) -> u64 uses { Net } {
+pub @client fn shadow_param(p: u64) -> u64 uses { Net } {
     let p: u64 = p +% 50;
     @server { p +% 2 }
 }
-@client fn match_copy(n: u64) -> u64 uses { Net } {
+pub @client fn match_copy(n: u64) -> u64 uses { Net } {
     match Some(n) {
         Some(v) => if true { let x = v; @server { x +% 3 } } else { 0 },
         None => 0,
     }
 }
-@client fn inner_shadow() -> u64 uses { Net } {
+pub @client fn inner_shadow() -> u64 uses { Net } {
     let own: u64 = 999;
     let s: u64 = @server {
         let own: u64 = 5;
@@ -2463,31 +2466,31 @@ assert.strictEqual(BigInt.asUintN(64, exports.inner_shadow()), 1008n);
                 "vec capture",
                 "5:",
                 "Vec",
-                "module m\n@client fn f() -> u64 uses { Net } {\n    let mut v: Vec<u64> = [];\n    v.push(1);\n    @server { v.len() }\n}",
+                "module m\npub @client fn f() -> u64 uses { Net } {\n    let mut v: Vec<u64> = [];\n    v.push(1);\n    @server { v.len() }\n}",
             ),
             (
                 "struct capture",
                 "5:",
                 "Point",
-                "module m\nstruct Point { x: u64 }\n@client fn f(x: u64) -> u64 uses { Net } {\n    let p = new Point { x };\n    @server { p.x }\n}",
+                "module m\nstruct Point { x: u64 }\npub @client fn f(x: u64) -> u64 uses { Net } {\n    let p = new Point { x };\n    @server { p.x }\n}",
             ),
             (
                 "closure param",
                 "3:",
                 "its type is not known here",
-                "module m\n@client fn f(x: u64) -> u64 uses { Net } {\n    let g = |a| @server { a +% 1 };\n    g(x)\n}",
+                "module m\npub @client fn f(x: u64) -> u64 uses { Net } {\n    let g = |a| @server { a +% 1 };\n    g(x)\n}",
             ),
             (
                 "assign client var",
                 "4:",
                 "changes",
-                "module m\n@client fn f(x: u64) -> u64 uses { Net } {\n    let mut y: u64 = x;\n    @server { y +%= 1; 0 };\n    y\n}",
+                "module m\npub @client fn f(x: u64) -> u64 uses { Net } {\n    let mut y: u64 = x;\n    @server { y +%= 1; 0 };\n    y\n}",
             ),
             (
                 "return in block",
                 "cannot split a module with verification errors",
                 "[RETURN_OUT_OF_BLOCK] 3:15",
-                "module m\n@client fn f(x: u64) -> u64 uses { Net } {\n    @server { return x; };\n    0\n}",
+                "module m\npub @client fn f(x: u64) -> u64 uses { Net } {\n    @server { return x; };\n    0\n}",
             ),
         ];
         for (kind, line, needle, src) in refusals {
@@ -2506,21 +2509,21 @@ assert.strictEqual(BigInt.asUintN(64, exports.inner_shadow()), 1008n);
 type Small = u64 where self < 10;
 @server durable table Log { n: u64 }
 fn small_fn() -> Small { 3 }
-@client fn save_small() -> u64 uses { Log, Net } {
+pub @client fn save_small() -> u64 uses { Log, Net } {
     let y = small_fn();
     @server { Log.insert(y); y }
 }
-@client fn branch_let(c: bool) -> u64 uses { Net } {
+pub @client fn branch_let(c: bool) -> u64 uses { Net } {
     let y = if c { small_fn() } else { 1000 };
     @server { y }
 }
-@client fn branch_match(c: bool) -> u64 uses { Net } {
+pub @client fn branch_match(c: bool) -> u64 uses { Net } {
     match if c { small_fn() } else { 1000 } {
         0 => 0,
         let n => @server { n },
     }
 }
-@client fn reassigned_mut(s: Small) -> u64 uses { Net } {
+pub @client fn reassigned_mut(s: Small) -> u64 uses { Net } {
     let mut y = s;
     y = 500;
     @server { y }
@@ -2571,7 +2574,7 @@ fn small_fn() -> Small { 3 }
             r#"module captured_element
 type Port = u64 where self >= 1024;
 @server durable table Config { port: u64 }
-@client fn save_ports(p: Port) -> u64 uses { Config, Net } {
+pub @client fn save_ports(p: Port) -> u64 uses { Config, Net } {
     let mut ports: Vec<Port> = [];
     ports.push(p);
     let first = ports[0];
@@ -2600,12 +2603,12 @@ type Small = u64 where self < 100;
 @server durable table T { port: u32 }
 fn mk(x: u64) -> Small { if x < 100 { x } else { 0 } }
 fn main() -> u64 uses { T } { T.insert(80); T.insert(443); 0 }
-@client fn column(at: u64) -> u64 uses { T, Net } { @server { T[at].port } }
-@client fn looped(x: u64) -> u64 uses { Net } {
+pub @client fn column(at: u64) -> u64 uses { T, Net } { @server { T[at].port } }
+pub @client fn looped(x: u64) -> u64 uses { Net } {
     @server { let mut t: u64 = 0; for i in 0..x { t +%= i; } mk(t) }
 }
 @server fn need(s: Small) -> u64 { s }
-@client fn two(x: u64) -> u64 uses { Net } { let y = @server { mk(x) }; @server { need(y) } }
+pub @client fn two(x: u64) -> u64 uses { Net } { let y = @server { mk(x) }; @server { need(y) } }
 "#,
         )
         .unwrap();
@@ -2639,9 +2642,9 @@ fn main() -> u64 uses { T } { T.insert(80); T.insert(443); 0 }
                 "direct client call",
                 "client_helper",
                 r#"module s_direct
-@client fn render(n: u64) -> u64 { n +% 1 }
+pub @client fn render(n: u64) -> u64 { n +% 1 }
 fn client_helper(n: u64) -> u64 { render(n) }
-@client fn ui(n: u64) -> u64 { client_helper(n) }
+pub @client fn ui(n: u64) -> u64 { client_helper(n) }
 "#,
             ),
             (
@@ -2650,31 +2653,31 @@ fn client_helper(n: u64) -> u64 { render(n) }
                 r#"module s_trait
 struct View { n: u64 }
 trait Show { fn show(self) -> u64; }
-@client fn render_num(n: u64) -> u64 { n +% 1 }
+pub @client fn render_num(n: u64) -> u64 { n +% 1 }
 impl Show for View { fn show(self) -> u64 { render_num(self.n) } }
 fn show_pair(a: View, b: View) -> u64 { a.show() +% b.show() }
-@client fn ui() -> u64 { show_pair(new View { n: 1 }, new View { n: 2 }) }
+pub @client fn ui() -> u64 { show_pair(new View { n: 1 }, new View { n: 2 }) }
 "#,
             ),
             (
                 "function value",
                 "render_all",
                 r#"module s_fnval
-@client fn render(n: u64) -> u64 { n +% 1 }
+pub @client fn render(n: u64) -> u64 { n +% 1 }
 fn render_all() -> u64 {
     let v = [1, 2];
     v.map(render).sum()
 }
-@client fn ui() -> u64 { render_all() }
+pub @client fn ui() -> u64 { render_all() }
 "#,
             ),
             (
                 "ensures contract",
                 "do_double",
                 r#"module s_ensures
-@client fn spec_double(n: u64) -> u64 { n +% n }
+pub @client fn spec_double(n: u64) -> u64 { n +% n }
 fn do_double(n: u64) -> u64 ensures |r| { r == spec_double(n) } { n +% n }
-@client fn ui(n: u64) -> u64 { do_double(n) }
+pub @client fn ui(n: u64) -> u64 { do_double(n) }
 "#,
             ),
         ];
@@ -2697,7 +2700,7 @@ struct G { n: u64 }
 trait Safe { }
 impl Safe for G { }
 fn tag<T: Safe>(g: T) -> u64 { 7 }
-@client fn f(x: u64) -> u64 uses { Net } { @server { tag(new G { n: x }) } }
+pub @client fn f(x: u64) -> u64 uses { Net } { @server { tag(new G { n: x }) } }
 "#,
             ),
             (
@@ -2709,7 +2712,7 @@ trait Allowed { fn tag(self) -> u64; }
 impl Allowed for Token { fn tag(self) -> u64 { self.id } }
 @server fn accept<T: Allowed>(x: T) -> u64 { 1 }
 @server fn entry() -> u64 { accept(new Token { id: 7 }) }
-@client fn ui() -> u64 uses { Net } { @server { entry() } }
+pub @client fn ui() -> u64 uses { Net } { @server { entry() } }
 "#,
             ),
             (
@@ -2717,12 +2720,12 @@ impl Allowed for Token { fn tag(self) -> u64 { self.id } }
                 "fn size",
                 r#"module s_inherent
 struct V { n: u64 }
-@client fn paint(n: u64) -> u64 { n }
+pub @client fn paint(n: u64) -> u64 { n }
 impl V {
     fn show(self) -> u64 { paint(self.n) }
     fn size(self) -> u64 { self.n +% 1 }
 }
-@client fn g(x: u64) -> u64 uses { Net } { let v = new V { n: x }; v.show() +% @server { new V { n: x }.size() } }
+pub @client fn g(x: u64) -> u64 uses { Net } { let v = new V { n: x }; v.show() +% @server { new V { n: x }.size() } }
 "#,
             ),
             (
@@ -2730,7 +2733,7 @@ impl V {
                 "",
                 r#"module s_alias_match
 type Pos = u64 where match self { 0 => false, let x => x > 0 };
-@client fn pay(x: Pos) -> u64 uses { Net } requires { x > 10 } { @server { x } }
+pub @client fn pay(x: Pos) -> u64 uses { Net } requires { x > 10 } { @server { x } }
 "#,
             ),
         ];
@@ -2756,7 +2759,7 @@ struct View {{ n: u64 }}
 trait Show {{ fn show(self) -> u64; }}
 impl Show for View {{ fn show(self) -> u64 {{ self.n }} }}
 impl Show for Option<{secret}> {{ fn show(self) -> u64 {{ 0 }} }}
-@client fn ui() -> u64 {{ let v = new View {{ n: 42 }}; v.show() }}
+pub @client fn ui() -> u64 {{ let v = new View {{ n: 42 }}; v.show() }}
 "#
             ))
             .unwrap();
@@ -2768,9 +2771,9 @@ impl Show for Option<{secret}> {{ fn show(self) -> u64 {{ 0 }} }}
             r#"module drop_bad
 @server durable table Log { n: u64 }
 struct G { n: u64 }
-@client fn note(n: u64) -> u64 { n }
+pub @client fn note(n: u64) -> u64 { n }
 impl Drop for G { fn drop(self) uses { Log } { Log.insert(note(self.n)); } }
-@client fn f(x: u64) -> u64 uses { Log, Net } { @server { let g = new G { n: x }; g.n } }
+pub @client fn f(x: u64) -> u64 uses { Log, Net } { @server { let g = new G { n: x }; g.n } }
 "#,
         )
         .unwrap();
@@ -2782,7 +2785,7 @@ impl Drop for G { fn drop(self) uses { Log } { Log.insert(note(self.n)); } }
 @server durable table Log { n: u64 }
 struct G { n: u64 }
 impl Drop for G { fn drop(self) uses { Log } { Log.insert(self.n); } }
-@client fn f(x: u64) -> u64 uses { Log, Net } { @server { let g = new G { n: x }; g.n } }
+pub @client fn f(x: u64) -> u64 uses { Log, Net } { @server { let g = new G { n: x }; g.n } }
 "#,
         )
         .unwrap();
@@ -2796,10 +2799,10 @@ impl Drop for G { fn drop(self) uses { Log } { Log.insert(self.n); } }
 
         let client_cond = parse_module(
             r#"module cond_client
-@client fn low(n: u64) -> bool { n < 100 }
+pub @client fn low(n: u64) -> bool { n < 100 }
 fn ok(n: u64) -> bool { low(n) }
 type Pos = u64 where ok(self);
-@client fn f(x: Pos) -> u64 uses { Net } { @server { x } }
+pub @client fn f(x: Pos) -> u64 uses { Net } { @server { x } }
 "#,
         )
         .unwrap();
@@ -2809,7 +2812,7 @@ type Pos = u64 where ok(self);
         let client_key = parse_module(
             r#"module client_key
 @client table Local { x: u64 }
-@client fn sync(k: Key<Local>) -> Key<Local> uses { Net } { @server { k } }
+pub @client fn sync(k: Key<Local>) -> Key<Local> uses { Net } { @server { k } }
 "#,
         )
         .unwrap();
@@ -2823,7 +2826,7 @@ type Pos = u64 where ok(self);
             r#"module client_schema
 @client durable table Local { x: u64 }
 @server durable table Remote { y: u64 }
-@client fn ui() -> u64 uses { Remote, Net } { @server { Remote.len() } }
+pub @client fn ui() -> u64 uses { Remote, Net } { @server { Remote.len() } }
 "#,
         )
         .unwrap();
@@ -2848,14 +2851,14 @@ impl Drop for Guard<Id> { fn drop(self) uses { L } { log(self.v); } }",
             (
                 "type parameter with the name of a client struct",
                 "struct K { q: u64 }
-@client fn k(x: u64) -> u64 { let a = new K { q: x }; a.q }
+pub @client fn k(x: u64) -> u64 { let a = new K { q: x }; a.q }
 impl<K> Drop for Guard<K> { fn drop(self) uses { L } { log(1); } }",
             ),
             (
                 "type parameter with the name of an alias",
                 "struct Point { q: u64 }
 type K = Point;
-@client fn k(p: K) -> u64 { p.q }
+pub @client fn k(p: K) -> u64 { p.q }
 impl<K> Drop for Guard<K> { fn drop(self) uses { L } { log(1); } }",
             ),
         ];
@@ -2868,8 +2871,8 @@ fn guard<T>(v: T) -> Guard<T> {{ new Guard<T> {{ v: v }} }}
 fn log(n: u64) uses {{ L }} {{ L.insert(n); }}
 trait Drop {{ fn drop(self); }}
 {items}
-@client fn f(x: u64) -> u64 uses {{ L, Net }} {{ @server {{ let g = guard(x); g.v }} }}
-@client fn n() -> u64 uses {{ L, Net }} {{ @server {{ L.len() }} }}
+pub @client fn f(x: u64) -> u64 uses {{ L, Net }} {{ @server {{ let g = guard(x); g.v }} }}
+pub @client fn n() -> u64 uses {{ L, Net }} {{ @server {{ L.len() }} }}
 "#
             ))
             .unwrap();
@@ -2891,7 +2894,7 @@ struct Guard<T> { v: T }
 fn guard<T>(v: T) -> Guard<T> { new Guard<T> { v } }
 trait Drop { fn drop(self); }
 impl Drop for Guard<Id> { fn drop(self) { let v = [1, 2]; let _x = v[self.v]; } }
-@client fn f(x: u64) -> u64 { let g = guard(x); 5 }
+pub @client fn f(x: u64) -> u64 { let g = guard(x); 5 }
 "#,
         )
         .unwrap();
@@ -2919,16 +2922,16 @@ fn check_div(x: u64) -> bool {
     server_magic / x > 0
 }
 type GoodDiv = u64 where check_div(self);
-@client fn bad_assert(g: u64) -> u64 uses { U, Net } {
+pub @client fn bad_assert(g: u64) -> u64 uses { U, Net } {
     @server { assert_eq(audit declassify(U[0].pin), g); 1 }
 }
-@client fn bad_fail(g: u64) -> u64 uses { U, Net } fails { Bad } {
+pub @client fn bad_fail(g: u64) -> u64 uses { U, Net } fails { Bad } {
     @server { if g == 5 { fail Bad(audit declassify(U[0].name)); } 1 }
 }
-@client fn bad_key(g: u64) -> u64 uses { U, Net } {
+pub @client fn bad_key(g: u64) -> u64 uses { U, Net } {
     @server { U[audit declassify(U[0].pin) +% g].open }
 }
-@client fn bad_where(x: GoodDiv) -> u64 uses { Net } {
+pub @client fn bad_where(x: GoodDiv) -> u64 uses { Net } {
     @server { x }
 }
 "#,
@@ -2972,7 +2975,7 @@ type GoodDiv = u64 where check_div(self);
         let m = parse_module(
             r#"module client_req
 fn need(x: u64) -> u64 requires { x > 10 } { x }
-@client fn f(a: u64) -> u64 { need(a) }
+pub @client fn f(a: u64) -> u64 { need(a) }
 "#,
         )
         .unwrap();

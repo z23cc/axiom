@@ -119,7 +119,7 @@ fn unchecked_caller_still_enforces_the_callees_preconditions() {
 #[test]
 fn wasm_traps_on_an_unchecked_call_even_with_no_postcondition() {
     let source = "module policy
-        fn identity(x: u64) -> u64 requires { x < 5 } { x }
+        pub fn identity(x: u64) -> u64 requires { x < 5 } { x }
         fn main() -> u64 { identity(7) }";
     let target = std::env::temp_dir().join(format!("ax-guard-{}.wasm", std::process::id()));
     cli(

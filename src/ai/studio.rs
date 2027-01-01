@@ -322,7 +322,7 @@ billing: `module billing_fullstack
     ssn_last4: Secret<owner, str>,
 }
 
-@client reactive
+pub @client reactive
 fn render_balance(acct: Key<Accounts>) -> u64
     uses { Accounts }
 {

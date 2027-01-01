@@ -220,7 +220,7 @@ fn main() -> u64 { sum(100) }
     assert_eq!(wasm_result(&wasm.bytes), 4950);
 
     let rpc_if = r#"module repro
-@client fn enough(want: u64) -> u64 uses { Net } {
+pub @client fn enough(want: u64) -> u64 uses { Net } {
     let stock = @server { 5 };
     let ok = if want > 0 { stock >= want } else { false };
     if ok { 1 } else { 0 }
@@ -239,7 +239,7 @@ fn main() -> u64 { 0 }
 
     let rpc_tail = r#"module tail
 fn log(x: u64) -> u64 { x + 1 }
-@client fn show(z: u64) -> u64 uses { Net } {
+pub @client fn show(z: u64) -> u64 uses { Net } {
     let n = @server { 5 };
     if n > z { log(n) }
     n
@@ -759,15 +759,15 @@ fn wasm_never_exports_functions_with_secret_types() {
 type Vault = Secret<owner, u64>;
 type Wrapped = Tainted<Vault>;
 type SecretStr = Secret<owner, str>;
-fn direct_param(x: Secret<owner, u64>) -> u64 { audit declassify(x) }
-fn direct_ret(x: u64) -> Secret<owner, u64> { secret(x) }
-fn alias_param(x: Vault) -> u64 { audit declassify(x) }
-fn alias_ret(x: u64) -> Vault { secret(x) }
-fn tainted_param(x: Tainted<Secret<owner, u64>>) -> u64 { audit declassify(sanitize(x)) }
-fn tainted_ret(x: u64) -> Tainted<Secret<owner, u64>> { taint(secret(x)) }
-fn wrapped_ret(x: u64) -> Wrapped { taint(secret(x)) }
-fn str_secret(x: SecretStr) -> u64 { 0 }
-fn public_fn(x: u64) -> u64 { x +% 1 }
+pub fn direct_param(x: Secret<owner, u64>) -> u64 { audit declassify(x) }
+pub fn direct_ret(x: u64) -> Secret<owner, u64> { secret(x) }
+pub fn alias_param(x: Vault) -> u64 { audit declassify(x) }
+pub fn alias_ret(x: u64) -> Vault { secret(x) }
+pub fn tainted_param(x: Tainted<Secret<owner, u64>>) -> u64 { audit declassify(sanitize(x)) }
+pub fn tainted_ret(x: u64) -> Tainted<Secret<owner, u64>> { taint(secret(x)) }
+pub fn wrapped_ret(x: u64) -> Wrapped { taint(secret(x)) }
+pub fn str_secret(x: SecretStr) -> u64 { 0 }
+pub fn public_fn(x: u64) -> u64 { x +% 1 }
 "#;
     let m = axiom::parser::parse_module(src).unwrap();
     let hidden = [

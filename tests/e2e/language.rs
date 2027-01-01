@@ -3466,7 +3466,7 @@ fn main() -> u64 {
     // 3. Pillar 4: WASM parity (`Vec.with_capacity`, `Map.with_capacity`, `Str.find_byte`, `count_byte`, `parse_u64_at`, `break`/`continue`)
     let wasm_src = r#"
 module wave12_wasm
-fn run_wasm() -> u64 {
+pub fn run_wasm() -> u64 {
     let mut v = Vec.with_capacity(8);
     for i in 0..8 {
         if i == 5 { break; }
@@ -4281,13 +4281,13 @@ fn main() -> u64 {
     // 4. WASM SIMD128 `f64x2.add` (`@fast_math` only; strict IEEE-754 default stays scalar!)
     let simd_f64_src = r#"
 module wave15_f64x2
-@fast_math
+pub @fast_math
 fn fast_sum(n: u64) -> f64 {
     let mut v = Vec<f64>.with_capacity(n);
     for i in 0..n { v.push(0.5); }
     v.sum()
 }
-fn strict_sum(n: u64) -> f64 {
+pub fn strict_sum(n: u64) -> f64 {
     let mut v = Vec<f64>.with_capacity(n);
     for i in 0..n { v.push(0.5); }
     v.sum()
@@ -4301,7 +4301,7 @@ fn strict_sum(n: u64) -> f64 {
         "expected WASM SIMD128 `f64x2.add` (0xFD 0xF0 0x01) in @fast_math Vec<f64>.sum"
     );
     let strict_only = parse_module(
-        "module m\nfn s(n: u64) -> f64 { let mut v = Vec<f64>.with_capacity(n); for i in 0..n { v.push(0.5); } v.sum() }\n",
+        "module m\npub fn s(n: u64) -> f64 { let mut v = Vec<f64>.with_capacity(n); for i in 0..n { v.push(0.5); } v.sum() }\n",
     )
     .unwrap();
     let strict_wasm =
@@ -4850,7 +4850,7 @@ fn fused_select_kernel(n: u64) -> u64 {
     v.filter(|x| (x & 1) == 0).map(|x| x *% 3 +% 1).fold(0, |acc, x| acc +% x)
 }
 
-fn run_lang_suite() -> u64 {
+pub fn run_lang_suite() -> u64 {
     let mut score: u64 = 0;
     score = score + classify(-5) + classify(0) + classify(7) + classify(15) + classify(30);
     // 1 + 1 + 2 + 3 + 4 = 11

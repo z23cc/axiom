@@ -60,7 +60,7 @@ fn durable_sqlite_persists_across_independent_interpreter_restarts() {
 #[test]
 fn standalone_wasm_compiler_executes_in_real_nodejs_v8() {
     let src = r#"module wasm_math
-fn sum_n(n: u64) -> u64 {
+pub fn sum_n(n: u64) -> u64 {
     let mut i: u64 = 0;
     let mut acc: u64 = 0;
     while i < n {

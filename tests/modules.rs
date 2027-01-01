@@ -712,6 +712,41 @@ fn hidden() -> u64 { 1 }
 }
 
 #[test]
+fn an_error_of_a_private_type_or_of_two_methods_says_where_and_what_it_is() {
+    let lib = "module lib
+struct Hidden { n: u64 }
+trait Internal { fn twice(self) -> u64; }
+pub struct Account { n: u64 }
+impl Internal for Account { fn twice(self) -> u64 { self.n * 2 } }
+pub fn open() -> Account { new Account { n: 1 } }
+pub fn four(a: Account) -> u64 { a.twice() * 2 }";
+    let files = [("lib.ax", lib)];
+    // The result types, and not the functions.
+    let main = "module main
+import lib;
+fn f(a: u64, g: fn(u64) -> u64) -> Hidden { f(a, g) }
+fn g(a: u64)
+    -> Option<lib::Hidden> { None }
+struct S { n: u64 }
+impl S { fn m(self) -> Hidden { self.m() } }
+fn main() -> u64 { 1 }";
+    let (out, _) = workspace(main, &files, &["check"], 2);
+    for place in ["3:36", "5:20", "7:24"] {
+        let error = format!("[PRIVATE_SYMBOL_ACCESS] {place}: Hidden");
+        assert!(out.contains(&error), "{place}\n{out}");
+    }
+
+    let main = "module main
+import lib;
+trait Mine { fn twice(self) -> u64; }
+impl Mine for Account { fn twice(self) -> u64 { 3 } }
+fn main() -> u64 { open().twice() }";
+    let (out, _) = workspace(main, &files, &["check"], 2);
+    assert!(out.contains("[DUPLICATE_METHOD]"), "{out}");
+    assert!(!out.contains("PRIVATE_SYMBOL_ACCESS"), "{out}");
+}
+
+#[test]
 fn the_methods_of_a_trait_are_as_visible_as_the_trait() {
     let lib = "module lib
         pub struct Account { balance: u64 }

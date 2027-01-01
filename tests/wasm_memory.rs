@@ -2,7 +2,7 @@
 use crate::engines;
 use crate::support;
 
-use engines::{agree, runs, wasm};
+use engines::{agree, runs};
 
 /// A function, its argument, and the value that the interpreter gives for the call.
 type Call = (&'static str, u64, u64);
@@ -12,6 +12,11 @@ const assert = require('node:assert/strict');
 const instance = (more) => new WebAssembly.Instance(wasm, { env: { ...env, ...more } }).exports;
 const size = (of) => of.memory.buffer.byteLength;
 ";
+
+/// Runs `script` with the Wasm of `program`, which exports all its functions.
+fn wasm(program: &str, script: &str) -> String {
+    engines::wasm(&program.replace(" fn ", " pub fn "), script)
+}
 
 fn with_main(program: &str, body: &str) -> String {
     format!("{program}\nfn main() -> u64 uses {{ Console }} {{ {body} }}")
@@ -760,9 +765,9 @@ fn a_map_keeps_the_order_of_insertion_and_as_str_keeps_its_text() {
 fn the_host_can_free_its_texts_and_nothing_else() {
     let client = axiom::parser::parse_module(
         r#"module client
-        @client fn echo(x: str) -> str uses { Net } { @server { x } }
-        @client fn shout(x: str) -> str uses { Net } { let y = f"{x}!"; @server { y } }
-        @client fn part_of_the_module() -> str { "literal" }"#,
+        pub @client fn echo(x: str) -> str uses { Net } { @server { x } }
+        pub @client fn shout(x: str) -> str uses { Net } { let y = f"{x}!"; @server { y } }
+        pub @client fn part_of_the_module() -> str { "literal" }"#,
     )
     .unwrap();
     let bundle = axiom::tier_split::split_fullstack(&client).unwrap();

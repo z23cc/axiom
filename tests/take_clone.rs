@@ -37,6 +37,62 @@ fn take_gives_the_container_a_new_owner() {
     );
 }
 
+/// `let v = v;` hides the old `v` only up to the end of its block.
+#[test]
+fn a_name_in_an_inner_block_is_no_second_name_for_the_outer_container() {
+    for body in [
+        "let v = [1]; if true { let mut v = v; v.push(2); } v.len()",
+        "let v = [1]; if true { let v = v; } v.len()",
+        "let v = [1]; for i in 0..2 { let mut v = v; v.push(2); } v.len()",
+        "let v = [1]; let n = if true { let mut v = v; v.push(2); 1 } else { 0 }; v.len() + n",
+        "let mut m = Map<u64, u64>.new(); if true { let mut m = m; m[1] = 2; } m.len()",
+        "let mut b = StrBuf.new(); if true { let mut b = b; b.push_byte(65); } b.len()",
+    ] {
+        let source = format!("module m\nfn main() -> u64 {{ {body} }}");
+        let out = engines::refused(&source, "CONTAINER_ALIAS");
+        assert!(out.contains(".clone()") && out.contains("`take "), "{out}");
+    }
+    for function in [
+        "fn f(take v: Vec<u64>) -> u64 { if true { let mut v = v; v.push(2); } v.len() }",
+        // The caller has the old name.
+        "fn f(mut v: Vec<u64>) -> u64 { let mut v = v; v.push(2); v.len() }",
+    ] {
+        engines::refused(&format!("module m\n{function}"), "CONTAINER_ALIAS");
+    }
+    engines::agree_all(
+        "fn f(take v: Vec<u64>) -> u64 { let mut v = v; v.push(2); v.len() }",
+        "",
+        &[
+            ("let v = [1]; let mut v = v; v.push(2); v.len()", 2),
+            (
+                "let mut n = 0; if true { let v = [1]; let mut v = v; v.push(2); n = v.len(); } n",
+                2,
+            ),
+            (
+                "let v = [1]; if true { let mut v = v.clone(); v.push(2); } v.len()",
+                1,
+            ),
+            (
+                "let v = [1]; let mut n = 0; if true { let mut v = take v; v.push(2); n = v.len(); } n",
+                2,
+            ),
+            ("f(take [1])", 2),
+        ],
+    );
+    let copied = "module m
+fn kept(v: Vec<u64>) -> u64 ensures |r| { r == v.len() } {
+    let w = v.clone();
+    if true { let mut w = w.clone(); w.push(1); }
+    w.len()
+}
+fn main() -> u64 { kept([1, 2]) }";
+    let (out, _) = support::cli(copied, &["check"], 0);
+    assert!(out.contains("Proven (SMT_T1)  kept"), "{out}");
+    let wrong = copied.replace("r == v.len()", "r == v.len() + 1");
+    let (out, _) = support::cli(&wrong, &["check"], 2);
+    assert!(out.contains("Proof Failed"), "{out}");
+}
+
 #[test]
 fn a_moved_or_borrowed_container_is_refused() {
     for (items, body, code, words) in [

@@ -48,6 +48,9 @@ Everything is private to its module unless it says `pub`:
   methods of a trait are as visible as what they belong to.
 - `main` needs no `pub`.
 
+A WebAssembly module, also the `client.wasm` of `axiom split`, exports `main`
+and the functions with `pub`.
+
 Here only `grant` is exported.
 
 ## Import a sibling module
