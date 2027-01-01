@@ -22,8 +22,10 @@ fn status(function: &str) -> VerifyStatus {
         "{function}: {:?}",
         report.tier0.diagnostics
     );
-    assert_eq!(report.tier1.len(), 1, "{function}");
-    report.tier1.into_iter().next().unwrap().status
+    // `pop` brings functions of the library.
+    let is_it = |name: &str| function.starts_with(&format!("fn {name}("));
+    let proof = (report.tier1.into_iter()).find(|proof| is_it(&proof.fn_name));
+    proof.expect("a result for the function").status
 }
 
 #[test]

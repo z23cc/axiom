@@ -48,7 +48,7 @@ rules! { false
     TEXT_EQ "SYNTAX_TEXT_EQ" "write `a == b` for `Str.eq(a, b)`";
     TEXT_FIND_BYTE "SYNTAX_TEXT_FIND_BYTE" "write `s.find_byte(b, from)`, which gives an `Option`";
     TEXT_METHOD "SYNTAX_TEXT_METHOD" "call the method of the text";
-    TEXT_RANGE "SYNTAX_TEXT_RANGE" "write `s.slice_eq(a, b, t)` or `s.slices_eq(a, b, c, d)` with the ends of the parts, not their lengths";
+    TEXT_RANGE "SYNTAX_TEXT_RANGE" "write `s.slice_eq(a, b, t)` or `s.slices_eq(a, b, c, d)` with the ends of the parts, such as `n +% len`, not their lengths";
     UNIT_VALUE "SYNTAX_UNIT_VALUE" "no `()` at the end of a function without a result";
     VIEW "SYNTAX_VIEW" "no `view()` to read an element";
 }

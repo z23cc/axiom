@@ -221,6 +221,10 @@ fn a_read_that_has_no_option_is_refused() {
         let source = format!("module m\nfn main() -> u64 {{ {body} }}");
         engines::refused(&source, "OPTION_OF_OWNED");
     }
+    for change in ["v.pop();", "v.push(1);"] {
+        let source = format!("module m\nfn f(v: Vec<u64>) {{ {change} }}");
+        engines::refused(&source, "IMMUTABLE_MUTATION");
+    }
     let own = "module m
 enum Option<T> { Some { value: T }, None }
 fn main() -> u64 { let v = [1]; v.get(0); 1 }";

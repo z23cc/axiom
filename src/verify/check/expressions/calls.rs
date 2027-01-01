@@ -549,32 +549,25 @@ impl Checker<'_> {
                 };
                 self.check_part_change((root.as_deref(), how), &arg.expr, &aty, f, env, arg.span);
                 self.note_mut_argument(target_fn, param, arg, &aty, f, env);
-                if let Some(root) = &root
-                    && let Some(info) = env.get(root)
-                    && !info.mutable
-                    && is_pop(&target_fn.name)
-                {
-                    self.error(
-                        "IMMUTABLE_MUTATION",
-                        &f.name,
-                        arg.span,
-                        format!(
-                            "cannot call mutating method '{root}.pop' on immutable {}",
-                            aty.display()
-                        ),
-                        vec![format!("declare `let mut {root} = ...;`")],
-                    );
-                } else if let Some(root) = expr_root_var(&arg.expr)
+                if let Some(root) = root
                     && let Some(info) = env.get(&root)
                     && !info.mutable
                 {
-                    self.error(
-                        "MVS_IMMUTABLE_BORROW_AS_MUT",
-                        &f.name,
-                        arg.span,
-                        format!("cannot pass immutable variable '{}' as `mut`", root),
-                        vec![format!("declare '{}' as `mut`", root)],
-                    );
+                    let (code, message, advice) = if is_list_pop(&target_fn.name) {
+                        let ty = aty.display();
+                        (
+                            "IMMUTABLE_MUTATION",
+                            format!("cannot call mutating method '{root}.pop' on immutable {ty}"),
+                            format!("declare `let mut {root} = ...;`"),
+                        )
+                    } else {
+                        (
+                            "MVS_IMMUTABLE_BORROW_AS_MUT",
+                            format!("cannot pass immutable variable '{root}' as `mut`"),
+                            format!("declare '{root}' as `mut`"),
+                        )
+                    };
+                    self.error(code, &f.name, arg.span, message, vec![advice]);
                 }
             }
             if param.mode == ParamMode::Take || arg.mode == ParamMode::Take {

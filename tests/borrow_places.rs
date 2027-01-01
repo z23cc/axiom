@@ -17,7 +17,7 @@ fn read(r: R) -> u64 uses { Console } { Console.print("use", r.id); r.id }
 fn both(r: R, n: u64) -> u64 uses { Console } { read(r) + n }
 fn late(r: R) -> u64 uses { Ask, Console } { let n = Ask.get(1); n + read(r) }
 fn wipe(mut m: Map<u64, R>) -> u64 uses { Console } { m.clear(); 0 }
-fn put_row(mut m: Map<u64, Vec<R>>) uses { Console } { m[1].set(0, make(9)); }
+fn put_row(mut m: Map<u64, Vec<R>>) uses { Console } { m[1][0] = make(9); }
 fn maps() -> S uses { Console } {
     let mut a = Map<u64, R>.new();
     a[1] = make(1);
@@ -171,7 +171,7 @@ fn a_row_ends_the_borrow_when_the_row_itself_changes() {
             &format!("{named} row[0] = make(5);") as &str,
             "row[...] = ...",
         ),
-        (&format!("{named} m[1].set(0, make(5));"), "set"),
+        (&format!("{named} m[1][0] = make(5);"), "set"),
         (&format!("{named} put_row(mut m);"), "put_row"),
         (&format!("{named} m.remove(1); row = [];"), "row = ..."),
         (
@@ -190,7 +190,7 @@ fn an_element_inside_a_struct_of_the_map_ends_with_it() {
         m[1] = new H { rows, n: 1 };";
     ends(
         setup,
-        "let h = m[1]; let r = h.rows[0]; m[1].rows.set(0, make(5)); read(r)",
+        "let h = m[1]; let r = h.rows[0]; m[1].rows[0] = make(5); read(r)",
         "r",
         "set",
     );

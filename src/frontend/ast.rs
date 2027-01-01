@@ -1519,3 +1519,8 @@ pub(crate) fn option_read(name: &str) -> Option<&'static str> {
 pub(crate) fn source_method(name: &str) -> &str {
     option_read(name).unwrap_or(name)
 }
+
+/// Whether the function `name` is `v.pop()` with its `Option`. It puts nothing into the list.
+pub(crate) fn is_list_pop(name: &str) -> bool {
+    name.starts_with("__axiom_vec_pop")
+}

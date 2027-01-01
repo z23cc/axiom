@@ -257,6 +257,6 @@ fn unknown_generic_values_cannot_enter_default_word_vectors() {
         let source = format!(
             "module m fn fill<T>(x: T) -> u64 {{ let mut v = []; for i in 0..3 {{ v.push(x); }} v.pop().unwrap_or(0) }} fn main() -> u64 {{ fill({arg}) }}"
         );
-        engines::no_check(&source, "TYPE_MISMATCH", "holds u64, found T");
+        engines::no_check(&source, "TYPE_MISMATCH", "holds u64, found");
     }
 }

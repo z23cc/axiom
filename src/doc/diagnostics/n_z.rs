@@ -228,7 +228,7 @@ pub(super) const ENTRIES: &[Entry] = &[
     ),
     Entry::new(
         "SYNTAX_TEXT_RANGE",
-        "An old spelling: write `s.slice_eq(a, b, t)` or `s.slices_eq(a, b, c, d)` with the ends of the parts, not their lengths.",
+        "An old spelling: write `s.slice_eq(a, b, t)` or `s.slices_eq(a, b, c, d)` with the ends of the parts, such as `n +% len`, not their lengths.",
         "Apply the quick fix or run `axiom fix --syntax --write`.",
     ),
     Entry::new(
