@@ -188,17 +188,19 @@ fn the_interpreter_checks_a_wide_measure_and_still_detects_u64_underflow() {
 
     let source = "module m
         @memo fn rem(x: u64) -> u64 { 0 - x + 2 }
-        fn f() -> u64 ensures |r| { r == 2 } {
+        fn f() -> u64 {
             let mut i = 0;
-            while i < 2 invariant { i <= 2 } decreases { rem(i) } { i += 1; }
+            while i < 2 decreases { rem(i) } { i += 1; }
             i
         }
         fn main() -> u64 { f(); rem(1) }";
-    let (out, err) = cli(source, &["run"], 1);
-    assert!(
-        format!("{out}{err}").contains("u64_underflow"),
-        "{out}{err}"
-    );
+    // A proof refuses this measure, so only the interpreter gets to run it.
+    let module = axiom::parser::parse_module(source).unwrap();
+    let mut vm = axiom::runtime::Interpreter::new(&module, 0);
+    vm.call_fn("f", &mut []).unwrap_err();
+    let fault = vm.call_fn("rem", &mut [axiom::runtime::Value::U64(1)]);
+    let fault = format!("{:?}", fault.unwrap_err());
+    assert!(fault.contains("u64_underflow"), "{fault}");
 }
 
 #[test]

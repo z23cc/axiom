@@ -87,8 +87,25 @@ pub(super) enum Mode {
     Runs,
     /// It has run without a fault, as the condition of a call that has returned.
     HasRun,
-    /// It never runs, as a measure. It counts in unbounded integers.
+    /// It never runs, as an invariant that only a proof has. It counts in unbounded integers.
     Ghost,
+    /// The calculation of a measure. It counts in unbounded integers, but it must have a value.
+    Measure,
+    /// An operand of `Measure`, such as an element or a call, which the program could run.
+    MeasureOperand,
+}
+
+/// Whether a measure calculates `expr` in unbounded integers. This matches the interpreter.
+fn is_counted(expr: &Expr) -> bool {
+    match expr {
+        Expr::Binary { op, .. } => !matches!(op, BinOp::And | BinOp::Or),
+        Expr::Unary { op, .. } => *op == UnaryOp::Neg,
+        Expr::Old(..) => true,
+        Expr::IfExpr {
+            then_blk, else_blk, ..
+        } => then_blk.stmts.is_empty() && else_blk.stmts.is_empty(),
+        _ => false,
+    }
 }
 
 impl<'a> SmtBuilder<'a> {
@@ -359,9 +376,31 @@ impl<'a> SmtBuilder<'a> {
         state: &mut SymState,
     ) {
         match self.mode {
-            Mode::Runs => self.prove(clause_label, fault_kind, assertion, suggestions, state),
+            Mode::Runs | Mode::Measure | Mode::MeasureOperand => {
+                self.prove(clause_label, fault_kind, assertion, suggestions, state)
+            }
             Mode::HasRun => state.assume(assertion),
             Mode::Ghost => {}
+        }
+    }
+
+    /// `require` for the range of an integer, which a measure does not have.
+    fn require_range(
+        &mut self,
+        label: &str,
+        fault: &str,
+        assertion: String,
+        suggestion: String,
+        state: &mut SymState,
+    ) {
+        if self.mode != Mode::Measure {
+            self.require(
+                format!("arithmetic safety: {label}"),
+                format!("{fault} on {label}"),
+                assertion,
+                vec![suggestion],
+                state,
+            );
         }
     }
 
@@ -403,13 +442,7 @@ impl<'a> SmtBuilder<'a> {
                 "bound multiplicands to prevent u64 overflow".into(),
             ),
         };
-        self.require(
-            format!("arithmetic safety: {label}"),
-            format!("{fault} on {label}"),
-            assertion,
-            vec![suggestion],
-            state,
-        );
+        self.require_range(label, fault, assertion, suggestion, state);
         let ty = if signed { TypeExpr::I64 } else { TypeExpr::U64 };
         Some(SymVal::Int(term, ty))
     }
@@ -421,7 +454,7 @@ impl<'a> SmtBuilder<'a> {
         state: &mut SymState,
         initial: &SymState,
     ) -> Option<String> {
-        self.in_mode(Mode::Ghost, |this| {
+        self.in_mode(Mode::Measure, |this| {
             this.eval_scalar(measure, state, initial)
         })
     }
@@ -1264,6 +1297,24 @@ impl<'a> SmtBuilder<'a> {
         self.call_fn(&callee_fn, args, values, state)
     }
 
+    /// Requires each condition of `callee_fn` in `state`, where its parameters have their values.
+    fn require_conditions(&mut self, callee_fn: &FnDef, state: &mut SymState) -> Option<()> {
+        let callee = callee_fn.name.as_str();
+        let entry = state.clone();
+        for (ridx, req) in callee_fn.requires.iter().enumerate() {
+            let rsmt = self.eval_condition(callee, req, state, &entry)?;
+            let clause = fmt::format_expr(req);
+            self.require(
+                format!("call precondition `{callee}::requires[{ridx}]`: {clause}"),
+                format!("callee_precondition_violated({callee})"),
+                rsmt,
+                vec![format!("ensure `{clause}` holds before calling `{callee}`")],
+                state,
+            );
+        }
+        Some(())
+    }
+
     /// `values` are the values of `args`.
     fn call_fn(
         &mut self,
@@ -1276,9 +1327,15 @@ impl<'a> SmtBuilder<'a> {
         let eval_args = self.conform_args(&callee_fn.params, values);
 
         // A contract says what is true after a run, and a measure never runs.
-        if self.mode == Mode::Ghost
+        if matches!(self.mode, Mode::Ghost | Mode::MeasureOperand)
             && !(callee_fn.requires.is_empty() && callee_fn.ensures.is_empty())
         {
+            if self.mode == Mode::MeasureOperand {
+                self.refine_args(callee, &callee_fn.params, &eval_args, state)?;
+                let params = callee_fn.params.iter().map(|p| p.name.clone());
+                let vars = params.zip(eval_args).collect();
+                self.require_conditions(callee_fn, &mut state.enter_fn(&callee_fn.params, vars))?;
+            }
             let assumptions = &mut state.assumptions;
             return Some(self.untracked(|this| {
                 this.fresh_val_for_type(callee, &callee_fn.ret_ty, assumptions)
@@ -1326,18 +1383,7 @@ impl<'a> SmtBuilder<'a> {
             let mut pre_state = state.enter_fn(&callee_fn.params, entry_vars);
 
             // 1a. Verify every `requires` precondition of callee at this call site!
-            let pre_snap = pre_state.clone();
-            for (ridx, req) in callee_fn.requires.iter().enumerate() {
-                let rsmt = self.eval_condition(callee, req, &mut pre_state, &pre_snap)?;
-                let clause = fmt::format_expr(req);
-                self.require(
-                    format!("call precondition `{callee}::requires[{ridx}]`: {clause}"),
-                    format!("callee_precondition_violated({callee})"),
-                    rsmt,
-                    vec![format!("ensure `{clause}` holds before calling `{callee}`")],
-                    &mut pre_state,
-                );
-            }
+            self.require_conditions(callee_fn, &mut pre_state)?;
 
             // 1b. Construct post-call symbolic state constrained by callee's `ensures`
             let mut post_state = pre_state.clone();
@@ -1480,7 +1526,7 @@ impl<'a> SmtBuilder<'a> {
         // by `verify_module`, while its parameter refinements were checked above).
         if self.is_refined(&callee_fn.ret_ty)
             && callee_fn.fails.is_empty()
-            && self.mode != Mode::Ghost
+            && !matches!(self.mode, Mode::Ghost | Mode::MeasureOperand)
         {
             let effects = self.effects.of_signature(callee_fn);
             self.must_end(callee)?;
@@ -1723,7 +1769,13 @@ impl<'a> SmtBuilder<'a> {
         state: &mut SymState,
         initial: &SymState,
     ) -> Option<SymVal> {
-        let value = self.try_eval_expr(expr, state, initial);
+        let value = if self.mode == Mode::Measure && !is_counted(expr) {
+            self.in_mode(Mode::MeasureOperand, |this| {
+                this.try_eval_expr(expr, state, initial)
+            })
+        } else {
+            self.try_eval_expr(expr, state, initial)
+        };
         let Some(value) = value else {
             if self.unsupported_reason.is_none() {
                 self.unsupported_reason =
@@ -1847,16 +1899,10 @@ impl<'a> SmtBuilder<'a> {
                         let s = v.into_i64().smt_expr()?;
                         if op.can_fault(inner) {
                             let label = self.label(expr);
-                            self.require(
-                                format!("arithmetic safety: {label}"),
-                                format!("i64_overflow on {label}"),
-                                format!("(not (= {s} {I64_MIN_STR}))"),
-                                vec![format!(
-                                    "add precondition: {} != I64.MIN",
-                                    self.label(inner)
-                                )],
-                                state,
-                            );
+                            let advice =
+                                format!("add precondition: {} != I64.MIN", self.label(inner));
+                            let fits = format!("(not (= {s} {I64_MIN_STR}))");
+                            self.require_range(&label, "i64_overflow", fits, advice, state);
                         }
                         Some(SymVal::Int(format!("(- {s})"), TypeExpr::I64))
                     }
@@ -1943,11 +1989,11 @@ impl<'a> SmtBuilder<'a> {
                                 .strip_prefix("(- ")
                                 .is_some_and(|n| n != "1)" && !n.contains(' '));
                         if num_ty == TypeExpr::I64 && !other_literal {
-                            self.require(
-                                format!("arithmetic safety: {label}"),
-                                format!("i64_overflow on {label}"),
+                            self.require_range(
+                                &label,
+                                "i64_overflow",
                                 format!("(not (and (= {ls} {I64_MIN_STR}) (= {rs} (- 1))))"),
-                                vec!["bound the operands so the result fits in i64".into()],
+                                "bound the operands so the result fits in i64".into(),
                                 state,
                             );
                         }
@@ -2321,7 +2367,12 @@ impl<'a> SmtBuilder<'a> {
                 if !then_blk.stmts.is_empty() || !else_blk.stmts.is_empty() {
                     return None;
                 }
-                let c = self.eval_expr(cond, state, initial)?.smt_expr()?;
+                let mode = match self.mode {
+                    Mode::Measure => Mode::MeasureOperand,
+                    mode => mode,
+                };
+                let c = self.in_mode(mode, |this| this.eval_expr(cond, state, initial))?;
+                let c = c.smt_expr()?;
                 let (then_tail, else_tail) = (then_blk.tail.as_ref()?, else_blk.tail.as_ref()?);
                 let (then, other) = self.fork(
                     &c,

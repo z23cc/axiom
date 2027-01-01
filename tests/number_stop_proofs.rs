@@ -109,3 +109,53 @@ fn a_list_of_bytes_keeps_the_number_itself() {
         "fn f(v: Vec<u8>, i: u64) -> u64 requires { i < v.len() } { let w: Vec<u8> = [v[i]]; w[0] }",
     );
 }
+
+/// The interpreter calculates a measure, which then needs a value. Only the size of an integer has
+/// no limit there.
+#[test]
+fn a_measure_needs_a_value() {
+    let of_loop = |condition: &str, measure: &str| {
+        format!(
+            "fn g(k: u64) -> u64 requires {{ k > 0 }} ensures |r| {{ r <= 10 }} {{ 10 / k }}
+             fn h(k: u64) -> u64 {{ 10 / k }}
+             fn f(n: u64, v: Vec<u64>, x: i64) -> u64 requires {{ {condition} }} {{
+                 let mut i = 0;
+                 while i < 5 invariant {{ i <= 5 }} decreases {{ {measure} }} {{ i += 1; }}
+                 i
+             }}"
+        )
+    };
+    for (right, wrong, part) in [
+        ("n < 64", "n <= 64", "((1 << n) & 0)"),
+        ("n < 64", "n <= 64", "((1 >> n) & 0)"),
+        ("n > 0", "n >= 0", "(3 / n) * 0"),
+        ("n > 0", "n >= 0", "(3 % n) * 0"),
+        ("v.len() > n", "v.len() >= n", "v[n] * 0"),
+        // An operand that is not a part of the calculation is a machine word.
+        ("n > 0 && v.len() > n", "v.len() > n", "v[n - 1] * 0"),
+        ("n > 0", "n >= 0", "g(n) * 0"),
+        ("n > 0", "n >= 0", "h(n) * 0"),
+        ("n > 0", "n >= 0", "(if 6 / n > 2 { 1 } else { 1 }) * 0"),
+    ] {
+        let measure = format!("(5 - i) + {part}");
+        proven(&of_loop(right, &measure));
+        not_proven(&of_loop(wrong, &measure));
+    }
+    for measure in [
+        "0 - i + 5",
+        "(5 - i) * U64.MAX * 2",
+        "I64.from_bits(5 - i) + (-x + x)",
+        "5 - i + (n - n - 1) + 1",
+    ] {
+        proven(&of_loop("true", measure));
+    }
+    let of_calls = |condition: &str| {
+        format!(
+            "fn f(n: u64, k: u64) -> u64 requires {{ {condition} }} decreases {{ n + 1 / k * 0 }} {{
+                 if n == 0 {{ 0 }} else {{ f(n - 1, k) }}
+             }}"
+        )
+    };
+    proven(&of_calls("k > 0"));
+    not_proven(&of_calls("k >= 0"));
+}

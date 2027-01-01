@@ -893,7 +893,7 @@ impl<'a> SmtBuilder<'a> {
         initial: &SymState,
         out_paths: &mut Vec<SymState>,
     ) -> Option<SymState> {
-        if self.mode == Mode::Ghost {
+        if matches!(self.mode, Mode::Ghost | Mode::MeasureOperand) {
             self.unsupported_reason = Some("a proof does not follow a loop in a measure".into());
             return None;
         }
