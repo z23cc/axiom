@@ -1,6 +1,6 @@
 use crate::ast::*;
 use crate::frontend::manifest::Manifest;
-use crate::frontend::namespaces::{Names, merge_files};
+use crate::frontend::namespaces::{Names, VisibilityRule, merge_files};
 use crate::frontend::resolve::{Resolution, replay};
 use crate::lexer::{TokenKind, tokenize};
 use crate::opt::shorthand::Sites;
@@ -99,6 +99,8 @@ pub struct SourceSet<'src> {
     open: BTreeMap<PathBuf, Cow<'src, str>>,
     mode: SourceMode,
     imports: Option<Arc<ImportMap>>,
+    /// The rule of these files. The embedded library follows the one of the language.
+    rule: VisibilityRule,
 }
 
 /// One name for a file, also for one that is not saved yet.
@@ -127,6 +129,7 @@ impl SourceSet<'_> {
             open: BTreeMap::new(),
             mode: SourceMode::Virtual,
             imports: imports.cloned().map(Arc::new),
+            rule: VisibilityRule::CURRENT,
         }
     }
 
@@ -135,7 +138,14 @@ impl SourceSet<'_> {
             open: BTreeMap::new(),
             mode: SourceMode::Disk,
             imports: None,
+            rule: VisibilityRule::CURRENT,
         }
+    }
+
+    /// The same files, read by another rule.
+    pub fn by(mut self, rule: VisibilityRule) -> Self {
+        self.rule = rule;
+        self
     }
 
     fn key(&self, path: &Path) -> PathBuf {
@@ -595,14 +605,13 @@ impl<'a> Loader<'a> {
                 .sources
                 .read(fpath)
                 .map_err(|e| at(e, Span::default()))?;
-            let syntax = if self.sources.mode == SourceMode::Virtual {
-                crate::parser::parse_with_ranges(&src).map(|(module, ranges)| {
-                    self.item_ranges.insert(canon.clone(), ranges.into());
+            let syntax =
+                crate::parser::parse_by(&src, self.sources.rule).map(|(module, ranges)| {
+                    if self.sources.mode == SourceMode::Virtual {
+                        self.item_ranges.insert(canon.clone(), ranges.into());
+                    }
                     module
-                })
-            } else {
-                parse_module(&src)
-            };
+                });
             let mut m = syntax.map_err(|e| {
                 let place = if fpath == Path::new(SOURCE) {
                     String::new()

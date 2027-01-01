@@ -19,7 +19,10 @@ impl Folder {
     fn new(files: &[(&str, &str)]) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("axiom-write-{}-{id}", std::process::id()));
+        // The commands look for callers in every folder above, so a file that someone left in the
+        // temporary folder of the system would change the result.
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("axiom-write-{}-{id}", std::process::id()));
         for (name, text) in files {
             let path = root.join(name);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
