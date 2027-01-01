@@ -7,6 +7,7 @@ mod support;
 pub mod temp;
 
 mod alethe_checker;
+mod assertion_proofs;
 mod bitvector_proofs;
 mod capacity_proofs;
 mod cert_trust;
@@ -41,6 +42,7 @@ mod proof_evidence;
 mod proof_soundness;
 mod quantified_sort;
 mod range_certificate;
+mod range_conditions;
 mod range_quantifiers;
 mod refined_places;
 mod replay;

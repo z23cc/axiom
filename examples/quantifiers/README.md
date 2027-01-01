@@ -13,22 +13,22 @@ The demo returns 42, including on a supported JIT. The SMT evaluator handles
 the following fragment directly in requirements, postconditions, loop
 invariants and expressions.
 
-* Use `Range.new(0, v.len())` or `Range.new(1, v.len())` with a plain
-  u64 vector. The exclusive upper bound is the current length.
+* Write a range as `(a..b)` or `Range.new(a, b)`. Both ends can be any u64
+  expression, such as `(0..i)` in a loop invariant. The upper end is
+  excluded.
 * Apply `.all(|i| predicate)` or `.any(|i| predicate)`. On an empty range
-  all is true and any is false. This includes starting at 1 on an empty
-  vector.
-* Compare unsigned literals, the index, captured u64 variables and elements
-  of v using equality, inequality or order. Combine comparisons with
-  `!`, `&&` and `||`. A range starting
-  at 1 also admits the predecessor `i - 1` as an index.
+  all is true and any is false.
+* Compare the index, unsigned literals, captured u64 variables and elements
+  of u64 vectors. A predicate can read several vectors at any index
+  expression, as in `a[i] == b[n - 1 - i]`, and can use `+ - * / %`.
+  Combine comparisons with `!`, `&&` and `||`.
 * `v.contains(x)` for a u64 variable or literal means that some position
   in the whole vector contains x. Duplicates do not affect this answer.
 
-The predicate translator constructs one scoped formula and only accepts
-reads that are safe over the entire range. It does not evaluate closures
-symbolically with an unconstrained global index. Dynamic bounds, arbitrary
-arithmetic, other vectors and function calls in a predicate are outside
+The verifier must show that the predicate cannot fault at any index that it
+reaches. An `any` stops at the first index that answers true, so later
+indices need no such proof. Write `i < v.len() &&` before an access that the
+range alone does not make safe. Function calls in a predicate are outside
 this rule. Unsupported quantified premises and inconclusive solver answers
 must not earn a proof from this rule. The ordinary interpreter and compiler
 still execute the pipelines with their usual time and resource costs.

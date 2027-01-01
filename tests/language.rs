@@ -40,6 +40,7 @@ mod integer_vector_inference;
 mod key_entry;
 mod labels;
 mod loop_exits;
+mod match_arm_blocks;
 mod match_coverage;
 mod module_qualifiers;
 mod modules;

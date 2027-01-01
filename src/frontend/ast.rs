@@ -638,6 +638,9 @@ enum PathEnd {
 }
 
 fn expr_always_ends(e: &Expr, at: PathEnd) -> bool {
+    if let Some(block) = e.as_block() {
+        return block_always_ends(block, at);
+    }
     match e.transparent() {
         Expr::IfExpr {
             then_blk, else_blk, ..
@@ -691,6 +694,14 @@ pub(crate) fn expr_always_leaves(e: &Expr) -> bool {
 }
 
 impl Block {
+    /// This block where the program needs a value. Without a statement it is just its value.
+    pub(crate) fn into_value(self) -> Expr {
+        if !self.stmts.is_empty() {
+            return Expr::of_block(self);
+        }
+        self.tail.map_or(Expr::UnitLit(self.span), |tail| *tail)
+    }
+
     // Lower an owner-valued conditional to separate return edges. On each edge
     // only the selected value leaves the scope, and the other owners stay live.
     pub(crate) fn split_owner_returns(&mut self, returns_tail: bool) {
@@ -1383,13 +1394,11 @@ impl Expr {
     /// `self` in a block of its own, after `stmts`.
     pub(crate) fn in_block(self, stmts: Vec<Stmt>) -> Expr {
         let span = self.span();
-        let block = |stmts, tail| Block { stmts, tail, span };
-        Expr::IfExpr {
-            cond: Box::new(Expr::BoolLit(true, span)),
-            then_blk: block(stmts, Some(Box::new(self))),
-            else_blk: block(Vec::new(), None),
+        Expr::of_block(Block {
+            stmts,
+            tail: Some(Box::new(self)),
             span,
-        }
+        })
     }
 
     /// `take self` as a value: the variable gives its value away. Both branches give it, so every
@@ -1428,9 +1437,25 @@ impl Expr {
         }
     }
 
-    /// Array lowering uses an expression block before type checking. The shared
-    /// block span distinguishes it from a user-written `if true { x } else {}`.
-    pub(crate) fn array_block(&self) -> Option<&Block> {
+    /// `block` as an expression, such as the block of a `match` arm. Every pass can read it as an
+    /// `if` that always takes this branch.
+    pub(crate) fn of_block(block: Block) -> Expr {
+        let span = block.span;
+        Expr::IfExpr {
+            cond: Box::new(Expr::BoolLit(true, span)),
+            then_blk: block,
+            else_blk: Block {
+                stmts: Vec::new(),
+                tail: None,
+                span,
+            },
+            span,
+        }
+    }
+
+    /// The block that `of_block` or `in_block` made an expression. Both branches have one place,
+    /// unlike those of an `if true { x } else {}` in a program.
+    pub(crate) fn as_block(&self) -> Option<&Block> {
         match self {
             Expr::IfExpr {
                 cond,
@@ -1439,8 +1464,6 @@ impl Expr {
                 ..
             } if matches!(**cond, Expr::BoolLit(true, _))
                 && then_blk.span.start == else_blk.span.start
-                && matches!(then_blk.stmts.first(), Some(Stmt::Let { name, .. }) if name.starts_with("__array_"))
-                && then_blk.tail.is_some()
                 && else_blk.stmts.is_empty()
                 && else_blk.tail.is_none() =>
             {
@@ -1450,7 +1473,7 @@ impl Expr {
         }
     }
 
-    /// The block that `in_block` made. No program can write one: its other branch is empty.
+    /// The block with a value that `in_block` or the block of a `match` arm made.
     pub(crate) fn own_block(&mut self) -> Option<&mut Block> {
         match self {
             Expr::IfExpr {

@@ -1289,6 +1289,19 @@ impl<'a> SmtBuilder<'a> {
         if (callee == "secret" || callee == "taint") && args.len() == 1 {
             return self.eval_expr(&args[0].expr, state, initial);
         }
+        match (callee, args) {
+            ("assert", [holds]) => return self.eval_assert(&holds.expr, state, initial),
+            ("assert_eq", [lhs, rhs]) => {
+                let same = Expr::Binary {
+                    op: BinOp::Eq,
+                    lhs: Box::new(lhs.expr.clone()),
+                    rhs: Box::new(rhs.expr.clone()),
+                    span: lhs.expr.span(),
+                };
+                return self.eval_assert(&same, state, initial);
+            }
+            _ => {}
+        }
         let types = self.types;
         if let (Some(f), false) = (types.extern_fn(callee), state.vars.contains_key(callee)) {
             return self.eval_extern_call(f, args, state, initial);
@@ -1296,6 +1309,30 @@ impl<'a> SmtBuilder<'a> {
         let callee_fn = self.called_fn(callee, state)?;
         let values = self.eval_args(args, state, initial)?;
         self.call_fn(&callee_fn, args, values, state)
+    }
+
+    /// An assertion stops a run where it is false, so it is an obligation, and a fact after it.
+    fn eval_assert(
+        &mut self,
+        claim: &Expr,
+        state: &mut SymState,
+        initial: &SymState,
+    ) -> Option<SymVal> {
+        let holds = self.eval_scalar(claim, state, initial)?;
+        let text = self.label(claim);
+        self.require(
+            format!("assertion: {text}"),
+            "assertion_violated".into(),
+            holds.clone(),
+            vec![format!(
+                "ensure `{text}` holds here, or correct the assertion"
+            )],
+            state,
+        );
+        if self.mode != Mode::Ghost {
+            state.assume(holds);
+        }
+        Some(SymVal::Unit)
     }
 
     /// Requires each condition of `callee_fn` in `state`, where its parameters have their values.
@@ -2232,7 +2269,7 @@ impl<'a> SmtBuilder<'a> {
                 {
                     return Some(count);
                 }
-                if let Some(query) = self.range_query(receiver, method, args, state) {
+                if let Some(query) = self.range_query(receiver, method, args, state, initial) {
                     return Some(query);
                 }
                 // A specification view projects the current symbolic array.

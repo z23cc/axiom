@@ -370,8 +370,15 @@ impl Checker<'_> {
         expected: Option<&TypeExpr>,
         in_contract: bool,
     ) -> TypeExpr {
-        if let Some(block) = expr.array_block() {
-            return self.check_value_block(block, f, active_tier, &mut env.clone(), expected);
+        if let Some(block) = expr.as_block() {
+            let mut inner = env.clone();
+            let ty = self.check_value_block(block, f, active_tier, &mut inner, expected);
+            if let Some(tail) = &block.tail {
+                let result = StateAlias::BranchResult(expr.span().place());
+                self.moves.state_alias(result, tail, &inner);
+            }
+            self.sync_env_moved(env);
+            return ty;
         }
         if let Some(value) = expr.taken() {
             let ty = self.check_expr(value, f, active_tier, env, expected, in_contract);
@@ -1387,6 +1394,9 @@ impl Checker<'_> {
 /// Is each value that `expr` can choose a calculation with nothing but literals?
 fn gives_only_literals(expr: &Expr) -> bool {
     let tail = |block: &Block| block.tail.as_deref().is_some_and(gives_only_literals);
+    if let Some(block) = expr.as_block() {
+        return tail(block);
+    }
     match expr {
         Expr::IfExpr {
             then_blk, else_blk, ..

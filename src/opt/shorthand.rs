@@ -1189,6 +1189,12 @@ impl<'a> Desugar<'a> {
                 }
             }
             Expr::TierRpc { body, .. } => self.block(body, expected),
+            Expr::IfExpr { .. } if e.as_block().is_some() => {
+                let Expr::IfExpr { then_blk, .. } = e else {
+                    unreachable!()
+                };
+                self.block(then_blk, expected)
+            }
             Expr::IfExpr {
                 cond,
                 then_blk,

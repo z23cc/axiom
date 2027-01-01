@@ -48,7 +48,7 @@ Conditions are Boolean expressions. All clauses apply together. When a condition
 
 ## Assertions and tests
 
-`assert(left == 7);` checks a fact where execution reaches it. A false assertion faults. The assertion in `main` produces no local proof in this example. The test uses `assert_eq` to check one boundary case independently. Neither check establishes the result for every valid pair of inputs.
+`assert(left == 7);` checks a fact where execution reaches it. A false assertion faults. In a function with a contract, the prover must also show that every `assert` and `assert_eq` holds, and it may use the fact after that line. An assertion is therefore a step that you can add when a proof needs help. The test uses `assert_eq` to check one boundary case independently. Neither check establishes the result for every valid pair of inputs.
 
 The strength of the guarantee depends on the formula. If the only postcondition were `left <= limit`, an implementation that always returned zero would satisfy it. The balance equation rules that out whenever `used < limit`.
 

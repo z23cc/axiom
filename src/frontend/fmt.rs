@@ -1065,18 +1065,16 @@ fn expr_at(e: &Expr, level: usize) -> String {
         } => {
             let a: Vec<String> = arms
                 .iter()
-                .map(|arm| match &arm.guard {
-                    Some(g) => format!(
-                        "{} if {} => {}",
-                        format_pattern(&arm.pattern),
-                        expr_at(g, level),
-                        expr_at(&arm.body, level)
-                    ),
-                    None => format!(
-                        "{} => {}",
-                        format_pattern(&arm.pattern),
-                        expr_at(&arm.body, level)
-                    ),
+                .map(|arm| {
+                    let pattern = format_pattern(&arm.pattern);
+                    let body = match arm.body.as_block() {
+                        Some(block) => format_block(block, level),
+                        None => expr_at(&arm.body, level),
+                    };
+                    match &arm.guard {
+                        Some(g) => format!("{pattern} if {} => {body}", expr_at(g, level)),
+                        None => format!("{pattern} => {body}"),
+                    }
                 })
                 .collect();
             format!(

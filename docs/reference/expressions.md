@@ -113,6 +113,13 @@ input. In `points`, the wildcard `_` handles everything left after 0 and 1.
   with `Some(x)` for an `Option<u64>`. See [Data](../book/data.md) for constructors.
 - Join alternatives with `|`, as in `0 | 1 => 0`. Each alternative must
   bind the same names.
+- Write several statements in an arm as a block, as in
+  `Some(x) => { let y = x + 1; y * 2 }`. The block gives its last value, and
+  its names end with it. The comma after a block is optional. A `match` that
+  stands alone as a statement needs no `;`, like an `if`.
+
+Write `_` for a value or a loop variable that you do not read, as in
+`let _ = add(mut v);` and `for _ in 0..3 { ... }`.
 
 ## Loops
 

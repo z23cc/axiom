@@ -121,7 +121,13 @@ fn wrong_implementations_and_stronger_claims_are_not_proven() {
 }
 
 #[test]
-fn unsupported_ranges_and_unsafe_accesses_cannot_prove_tautologies() {
+fn unsafe_accesses_cannot_prove_tautologies() {
+    for start in ["2", "start"] {
+        proven(&format!(
+            "fn f(v: Vec<u64>, start: u64) -> bool
+             ensures |r| {{ r }} {{ ({start}..v.len()).all(|i| v[i] == v[i]) }}"
+        ));
+    }
     // Equality to itself must not hide a potentially faulting operand.
     for expression in [
         "Range.new(0, v.len()).all(|i| v[i - 1] == v[i - 1])",
@@ -129,8 +135,6 @@ fn unsupported_ranges_and_unsafe_accesses_cannot_prove_tautologies() {
         "Range.new(0, v.len()).all(|i| v[start] == v[start])",
         "Range.new(0, v.len()).all(|i| other[i] == other[i])",
         "Range.new(0, v.len()).all(|i| v[i] + 1 == v[i] + 1)",
-        "Range.new(2, v.len()).all(|i| v[i] == v[i])",
-        "Range.new(start, v.len()).all(|i| v[i] == v[i])",
         "Range.new(0, start).all(|i| v[i] == v[i])",
     ] {
         let function = format!(
@@ -147,17 +151,23 @@ fn unsupported_ranges_and_unsafe_accesses_cannot_prove_tautologies() {
 
 #[test]
 fn an_unsupported_quantifier_cannot_disappear_from_the_entry_check() {
-    for (start, expected) in [
-        (0, VerifyStatus::ProofFailed),
-        (2, VerifyStatus::FallbackSim),
+    for (any, expected) in [
+        ("(0..v.len()).any(|i| v[i] == 0)", VerifyStatus::ProofFailed),
+        ("(2..v.len()).any(|i| v[i] == 0)", VerifyStatus::ProofFailed),
+        // A proof does not follow `&` at an unknown index.
+        (
+            "(0..v.len()).any(|i| (v[i] & 1) == 0)",
+            VerifyStatus::FallbackSim,
+        ),
     ] {
         assert_eq!(
             status(&format!(
                 "fn f(v: Vec<u64>) -> u64
-            requires {{ v.len() == 0, ({start}..v.len()).any(|i| v[i] == 0) }}
+            requires {{ v.len() == 0, {any} }}
             ensures |r| {{ r == 1 }} {{ 1 }}"
             )),
-            expected
+            expected,
+            "{any}"
         );
     }
     assert_eq!(
@@ -166,7 +176,7 @@ fn an_unsupported_quantifier_cannot_disappear_from_the_entry_check() {
         requires { !(0..v.len()).any(|i| v[i - 1] == 0) }
         ensures |r| { r == 1 } { 1 }"
         ),
-        VerifyStatus::FallbackSim
+        VerifyStatus::ProofFailed
     );
 }
 

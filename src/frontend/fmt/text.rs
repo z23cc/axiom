@@ -267,7 +267,11 @@ pub fn format_source(src: &str) -> Result<String, ParseError> {
             let previous = pieces[..at].iter().rev().find(|p| p.token.is_some());
             line = match code {
                 Some(code) if piece.closes() || !code.closes() => {
-                    let closers = pieces[at..].iter().take_while(|p| p.closes()).count();
+                    let rest = pieces[at + 1..].iter();
+                    let closers = usize::from(piece.closes())
+                        + rest
+                            .take_while(|p| piece.closes() && p.closes() && !p.gap.contains('\n'))
+                            .count();
                     let depth = open.len().saturating_sub(closers);
                     match open.get(depth) {
                         Some((indent, _)) => *indent,

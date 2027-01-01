@@ -98,12 +98,12 @@ fn reflexive_equality_cannot_hide_unsafe_reads() {
 #[test]
 fn any_may_short_circuit_before_the_out_of_bounds_read() {
     // A zero at the first index returns true. A one reaches the invalid second index.
-    for first in [0, 1] {
+    for (first, expected) in [(0, VerifyStatus::Proven), (1, VerifyStatus::ProofFailed)] {
         let shape =
             format!("ids.len() == 2, v.len() == 1, ids[0] == 0, ids[1] == 1, v[0] == {first}");
         assert_eq!(
             status(&shape, "Range.new(0, ids.len()).any(|i| v[ids[i]] == 0)"),
-            VerifyStatus::FallbackSim
+            expected
         );
     }
 }

@@ -23,18 +23,22 @@ pub(super) fn has_range_query(expr: &Expr) -> bool {
 }
 
 struct Predicate<'a> {
-    vector: &'a str,
-    array: &'a str,
+    /// The vector whose length ends the range, if that is the end.
+    vector: Option<&'a str>,
     binder: &'a str,
-    start: i128,
+    /// The first index, if the source has it as a literal.
+    start: Option<i128>,
     state: &'a SymState,
+    is_table: &'a dyn Fn(&str) -> bool,
+    /// What must hold at an index for the predicate to run there without a fault.
     bounds: Vec<String>,
     sources: BTreeSet<String>,
+    arithmetic: bool,
 }
 
 impl Predicate<'_> {
     fn vector_value(&self, name: &str) -> Option<(String, String)> {
-        if name == self.binder {
+        if name == self.binder || (self.is_table)(name) {
             return None;
         }
         let SymVal::Vec {
@@ -69,6 +73,15 @@ impl Predicate<'_> {
         }
     }
 
+    fn is_binder(&self, e: &Expr) -> bool {
+        matches!(e, Expr::Var(x, _) if x == self.binder)
+    }
+
+    fn is_before_binder(&self, e: &Expr) -> bool {
+        matches!(e, Expr::Binary { op: BinOp::Sub, lhs, rhs, .. }
+            if self.is_binder(lhs) && matches!(&**rhs, Expr::IntLit(1, _)))
+    }
+
     fn number(&mut self, e: &Expr) -> Option<String> {
         match e {
             Expr::IntLit(n, _) => return Some(u64::try_from(*n).ok()?.to_string()),
@@ -100,41 +113,42 @@ impl Predicate<'_> {
                 args,
                 ..
             } if method == "len" && args.is_empty() => return Some(self.vector_value(receiver)?.1),
+            Expr::Binary { op, lhs, rhs, .. } => return self.calculation(*op, lhs, rhs),
             _ => {}
         }
         let (name, key) = Self::access(e)?;
-        if name == self.vector {
-            return self.direct(key);
-        }
-        let (ids, position) = Self::access(key)?;
-        if ids != self.vector {
-            return None;
-        }
-        let index = self.direct(position)?;
         let (arr, len) = self.vector_value(name)?;
         self.sources.insert(arr.clone());
+        if self.vector == Some(name) {
+            if self.is_binder(key) {
+                return Some(format!("(select {arr} {INDEX})"));
+            }
+            if self.start == Some(1) && self.is_before_binder(key) {
+                return Some(format!("(select {arr} (- {INDEX} 1))"));
+            }
+        }
+        let index = self.number(key)?;
         self.bounds
             .push(format!("(and (<= 0 {index}) (< {index} {len}))"));
         Some(format!("(select {arr} {index})"))
     }
 
-    fn direct(&self, key: &Expr) -> Option<String> {
-        let index = match key {
-            Expr::Var(x, _) if x == self.binder => INDEX.to_owned(),
-            Expr::Binary {
-                op: BinOp::Sub,
-                lhs,
-                rhs,
-                ..
-            } if self.start == 1
-                && matches!(&**lhs,Expr::Var(x,_) if x==self.binder)
-                && matches!(&**rhs, Expr::IntLit(1, _)) =>
-            {
-                format!("(- {INDEX} 1)")
+    fn calculation(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> Option<String> {
+        let (l, r) = (self.number(lhs)?, self.number(rhs)?);
+        let (term, fits) = match op {
+            BinOp::Add | BinOp::Mul => {
+                let term = format!("({} {l} {r})", op.as_str());
+                let fits = format!("(<= {term} {})", u64::MAX);
+                (term, fits)
             }
+            BinOp::Sub => (format!("(- {l} {r})"), format!("(>= {l} {r})")),
+            BinOp::Div => (format!("(div {l} {r})"), format!("(distinct {r} 0)")),
+            BinOp::Mod => (format!("(mod {l} {r})"), format!("(distinct {r} 0)")),
             _ => return None,
         };
-        Some(format!("(select {} {index})", self.array))
+        self.arithmetic = true;
+        self.bounds.push(fits);
+        Some(term)
     }
 
     // On a finite interval the adjacent comparison extends by induction on
@@ -151,22 +165,17 @@ impl Predicate<'_> {
         if left != right {
             return None;
         }
-        let (a, b, outer) = if left == self.vector {
-            (a, b, None)
-        } else {
-            let (x, a) = Self::access(a)?;
-            let (y, b) = Self::access(b)?;
-            if x != self.vector || y != self.vector {
-                return None;
-            }
-            (a, b, Some(self.vector_value(left)?.0))
+        let array = self.vector_value(left)?.0;
+        let (a, b, array, outer) = match (Self::access(a), Self::access(b)) {
+            (Some((x, a)), Some((y, b))) if x == y => (a, b, self.vector_value(x)?.0, Some(array)),
+            (None, None) => (a, b, array, None),
+            _ => return None,
         };
-        // boolean() already validated that the only two legal indices are k-1 and k.
-        if !matches!(a, Expr::Binary { op: BinOp::Sub, .. }) || !matches!(b, Expr::Var(..)) {
+        if !self.is_before_binder(a) || !self.is_binder(b) {
             return None;
         }
         let at = |x: &str| {
-            let item = format!("(select {} {x})", self.array);
+            let item = format!("(select {array} {x})");
             match &outer {
                 Some(arr) => format!("(select {arr} {item})"),
                 None => item,
@@ -223,17 +232,34 @@ impl Predicate<'_> {
 }
 
 impl SmtBuilder<'_> {
+    /// An end of a range that is a `u64`.
+    fn range_end(
+        &mut self,
+        end: &Expr,
+        state: &mut SymState,
+        initial: &SymState,
+    ) -> Option<String> {
+        if let Expr::IntLit(n, _) = end {
+            return Some(u64::try_from(*n).ok()?.to_string());
+        }
+        match self.eval_expr(end, state, initial)? {
+            SymVal::Int(term, TypeExpr::U64) => Some(term),
+            _ => None,
+        }
+    }
+
     pub(super) fn range_query(
         &mut self,
         receiver: &Expr,
         method: &str,
         args: &[CallArg],
         state: &mut SymState,
+        initial: &SymState,
     ) -> Option<SymVal> {
         let Expr::MethodCall {
             receiver: owner,
             method: ctor,
-            args: bounds,
+            args: ends,
             ..
         } = receiver
         else {
@@ -246,7 +272,7 @@ impl SmtBuilder<'_> {
         {
             return None;
         }
-        let [lo, hi] = bounds.as_slice() else {
+        let [lo, hi] = ends.as_slice() else {
             return None;
         };
         let [predicate] = args else { return None };
@@ -256,92 +282,88 @@ impl SmtBuilder<'_> {
         {
             return None;
         }
-        let Expr::IntLit(start @ (0 | 1), _) = lo.expr else {
-            return None;
-        };
-        let Expr::MethodCall {
-            receiver: vector,
-            method: size,
-            args: empty,
-            ..
-        } = &hi.expr
-        else {
-            return None;
-        };
         let Expr::Closure { params, body, .. } = &predicate.expr else {
             return None;
         };
         let [binder] = params.as_slice() else {
             return None;
         };
-        if size != "len"
-            || !empty.is_empty()
-            || binder == vector
-            || self.tables.contains_key(vector)
-        {
-            return None;
-        }
-        let SymVal::Vec {
-            arr,
-            len,
-            ty_name,
-            elem_ty: TypeExpr::U64,
-            ..
-        } = state.vars.get(vector)?
-        else {
-            return None;
+        let first = self.range_end(&lo.expr, state, initial)?;
+        let end = self.range_end(&hi.expr, state, initial)?;
+        let vector = match &hi.expr {
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } if method == "len" && args.is_empty() => Some(receiver.as_str()),
+            _ => None,
         };
-        if arr.is_empty() || !matches!(ty_name.as_str(), "Vec" | "Vec<u64>") {
-            return None;
-        }
+        let start = match lo.expr {
+            Expr::IntLit(n, _) => Some(n),
+            _ => None,
+        };
+        let tables = self.tables;
         let mut predicate = Predicate {
             vector,
-            array: arr,
             binder,
             start,
             state,
-            sources: BTreeSet::new(),
+            is_table: &|name| tables.contains_key(name),
             bounds: vec![],
+            sources: BTreeSet::new(),
+            arithmetic: false,
         };
         let test = predicate.boolean(body)?;
-        let order = if start == 1 && method == "all" && self.mode == Mode::HasRun {
-            predicate.pair_order(body, len)
+        let order = if start == Some(1) && method == "all" && self.mode == Mode::HasRun {
+            predicate.pair_order(body, &end)
         } else {
             None
         };
         let Predicate {
-            bounds, sources, ..
+            bounds,
+            sources,
+            arithmetic,
+            ..
         } = predicate;
-        let (arr, len) = (arr.clone(), len.clone());
+        for source in &sources {
+            self.array_domain(source, state);
+        }
+        let all = method == "all";
         if !bounds.is_empty() {
-            if method != "all" {
-                return None;
-            }
-            for source in sources {
-                self.array_domain(&source, state);
-            }
-            self.array_domain(&arr, state);
-            // all stops at the first false result. Its predicate is evaluated
-            // at i only if every strictly earlier index passed.
+            // `all` stops at the first false result and `any` at the first true one. The predicate
+            // runs at an index only if no earlier index stopped it.
             let h = "$earlier";
             let prior = test.replace(INDEX, h);
+            let prior = if all { prior } else { format!("(not {prior})") };
             let reached =
-                format!("(forall (({h} Int)) (=> (and (<= {start} {h}) (< {h} {INDEX})) {prior}))");
+                format!("(forall (({h} Int)) (=> (and (<= {first} {h}) (< {h} {INDEX})) {prior}))");
             let checks = bounds.join(" ");
             let safe = format!(
-                "(forall (({INDEX} Int)) (=> (and (<= {start} {INDEX}) (< {INDEX} {len}) {reached}) (and {checks})))"
+                "(forall (({INDEX} Int)) (=> (and (<= {first} {INDEX}) (< {INDEX} {end}) {reached}) (and {checks})))"
             );
             // A quantified premise must be safe before its truth is assumed.
             // Capture the earlier facts, including any explicit index bounds.
+            let (fault, suggestion) = if arithmetic {
+                (
+                    "range_condition_fault",
+                    "bound the indices and the calculations in the condition",
+                )
+            } else {
+                (
+                    "vec_index_out_of_bounds",
+                    "bound the selected indices by the source vector length",
+                )
+            };
             self.prove(
-                format!("vec bounds safety: indirect reads via {vector}"),
-                "vec_index_out_of_bounds".into(),
+                format!("range safety: `{}` at each index", fmt::format_expr(body)),
+                fault.into(),
                 safe,
-                vec!["bound the selected indices by the source vector length".into()],
+                vec![suggestion.into()],
                 state,
             );
         }
-        let result = self.quantify(&arr, &len, start, method == "all", test, state);
+        let result = self.quantify(&first, &end, all, test);
         // Keep the consequence under the original predicate, including under negation.
         if let (Some(order), SymVal::Bool(adjacent)) = (order, &result) {
             state.assume(format!("(=> {adjacent} {order})"));
@@ -360,17 +382,8 @@ impl SmtBuilder<'_> {
         }
     }
 
-    fn quantify(
-        &mut self,
-        arr: &str,
-        len: &str,
-        start: i128,
-        all: bool,
-        test: String,
-        state: &mut SymState,
-    ) -> SymVal {
-        self.array_domain(arr, state);
-        let guard = format!("(and (<= {start} {INDEX}) (< {INDEX} {len}))");
+    fn quantify(&self, first: &str, end: &str, all: bool, test: String) -> SymVal {
+        let guard = format!("(and (<= {first} {INDEX}) (< {INDEX} {end}))");
         let (q, join) = if all {
             ("forall", "=>")
         } else {
@@ -386,13 +399,7 @@ impl SmtBuilder<'_> {
         key: &str,
         state: &mut SymState,
     ) -> SymVal {
-        self.quantify(
-            arr,
-            len,
-            0,
-            false,
-            format!("(= (select {arr} {INDEX}) {key})"),
-            state,
-        )
+        self.array_domain(arr, state);
+        self.quantify("0", len, false, format!("(= (select {arr} {INDEX}) {key})"))
     }
 }

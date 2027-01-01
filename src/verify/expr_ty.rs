@@ -1274,7 +1274,7 @@ impl<'e> Typer<'_, 'e> {
     }
 
     fn expr(&mut self, e: &'e Expr) -> Option<TypeExpr> {
-        if let Some(block) = e.array_block() {
+        if let Some(block) = e.as_block() {
             return self.block(block);
         }
         let types = self.types;

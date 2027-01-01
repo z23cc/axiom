@@ -159,6 +159,12 @@ impl Parser {
                     } else if self.check(&TokenKind::RBrace) {
                         tail = Some(Box::new(expr));
                         break;
+                    } else if matches!(expr, Expr::Match { .. })
+                        && self.tokens[self.pos - 1].kind == TokenKind::RBrace
+                    {
+                        // Like an `if`, a `match` ends its statement with its last brace.
+                        let span = expr.span();
+                        stmts.push(Stmt::ExprStmt { expr, span });
                     } else {
                         return Err(ParseError {
                             message: format!(
@@ -391,6 +397,12 @@ impl Parser {
             return Ok(out);
         }
 
+        if self.eat(&TokenKind::Underscore) {
+            self.expect(&TokenKind::Eq, "'='")?;
+            let expr = self.parse_expr()?;
+            self.expect(&TokenKind::Semi, "';' after let binding")?;
+            return Ok(vec![Stmt::ExprStmt { expr, span }]);
+        }
         let mutable = self.eat(&TokenKind::Mut);
         let (name, name_span) = self.expect_binding("variable name")?;
         let ty = if self.eat(&TokenKind::Colon) {
@@ -723,7 +735,12 @@ impl Parser {
                 span,
             });
         }
-        let (var, _) = self.expect_binding("loop variable")?;
+        // No expression can read `_`.
+        let var = if self.eat(&TokenKind::Underscore) {
+            "_".into()
+        } else {
+            self.expect_binding("loop variable")?.0
+        };
         self.expect(&TokenKind::In, "'in'")?;
         let first = self.pos;
         let start = self.parse_expr_no_struct_lit()?;

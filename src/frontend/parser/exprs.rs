@@ -980,7 +980,12 @@ impl Parser {
                 None
             };
             self.expect(&TokenKind::FatArrow, "'=>'")?;
-            let body = self.parse_expr()?;
+            let is_block = self.check(&TokenKind::LBrace);
+            let body = if is_block {
+                self.parse_block()?.into_value()
+            } else {
+                self.parse_expr()?
+            };
             self.arm_spellings(open);
             arms.push(MatchArm {
                 pattern,
@@ -988,7 +993,9 @@ impl Parser {
                 body,
                 span: aspan,
             });
-            self.comma_between("match arms")?;
+            if !is_block || self.check(&TokenKind::Comma) {
+                self.comma_between("match arms")?;
+            }
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
         Ok(Expr::Match {
