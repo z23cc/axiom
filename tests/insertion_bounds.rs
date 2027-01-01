@@ -1,3 +1,4 @@
+use crate::support::changed;
 use axiom::acp::analyze_source;
 use axiom::infer_specs::infer_specs_source;
 use axiom::smt::VerifyStatus::Proven;
@@ -8,12 +9,12 @@ const SOURCE: &str = include_str!("../examples/insertion_check/sort.ax");
 fn inner_and_outer_length_facts_are_published_together() {
     for with_measures in [false, true] {
         let source = if with_measures {
-            SOURCE
-                .replace(
-                    "v.len() {",
-                    "v.len() invariant { i <= v.len() } decreases { v.len() - i } {",
-                )
-                .replace("> v.get(j) {", "> v.get(j) decreases { j } {")
+            let outer = changed(
+                SOURCE,
+                "v.len() {",
+                "v.len() invariant { i <= v.len() } decreases { v.len() - i } {",
+            );
+            changed(&outer, "> v[j] {", "> v[j] decreases { j } {")
         } else {
             SOURCE.into()
         };
@@ -43,11 +44,11 @@ fn inner_and_outer_length_facts_are_published_together() {
 #[test]
 fn unsafe_reads_and_nonprogress_do_not_get_partial_summaries() {
     for source in [
-        SOURCE.replace("j -= 1", "j -= 0"),
-        SOURCE.replace("i += 1", "i += 0"),
-        SOURCE.replace("v.set(j, t);", "v.set(j, t); v.push(t);"),
-        SOURCE.replace("v.set(j, t);", "v.set(j + 1, t);"),
-        SOURCE.replace("> v.get(j) {", "> v.get(j) decreases { i } {"),
+        changed(SOURCE, "j -= 1", "j -= 0"),
+        changed(SOURCE, "i += 1", "i += 0"),
+        changed(SOURCE, "v[j] = t;", "v[j] = t; v.push(t);"),
+        changed(SOURCE, "v[j] = t;", "v[j + 1] = t;"),
+        changed(SOURCE, "> v[j] {", "> v[j] decreases { i } {"),
     ] {
         let report = infer_specs_source(&source).unwrap();
         assert!(report.inferred.is_empty(), "{source}");

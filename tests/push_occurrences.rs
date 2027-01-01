@@ -1,3 +1,4 @@
+use crate::support::changed;
 use axiom::acp::analyze_source;
 use axiom::smt::VerifyStatus;
 
@@ -62,7 +63,7 @@ fn overwriting_the_appended_slot_counts_only_its_last_value() {
         v
     }";
     check(append, VerifyStatus::Proven);
-    let broken = append.replace("v.set(n, key);", "");
+    let broken = changed(append, "v[n] = key;", "");
     let source = format!("pure module push_counts\n{broken}");
     let report = analyze_source(&source).unwrap();
     assert!(!report.tier0.has_errors());
@@ -82,7 +83,7 @@ fn overwriting_the_appended_slot_counts_only_its_last_value() {
         Err(axiom::runtime::RuntimeFault::EnsuresViolated(_))
     ));
     check(
-        &append.replace("v.set(n,", "v.set(n + 1,"),
+        &changed(append, "v[n] =", "v[n + 1] ="),
         VerifyStatus::ProofFailed,
     );
 }

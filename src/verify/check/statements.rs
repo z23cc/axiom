@@ -326,7 +326,7 @@ impl Checker<'_> {
                                 );
                             }
                             self.note_change(vinfo.binding_id, base);
-                            self.note_whole((base, &vinfo), How::Assigns, *span);
+                            self.note_index_change((base, &vinfo), index, env, *span);
                             container_elem_ty(&vinfo.ty).unwrap_or(TypeExpr::U64)
                         } else {
                             self.error(

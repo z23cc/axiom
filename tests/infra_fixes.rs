@@ -64,7 +64,9 @@ fn string_keys_fix_the_constructor_and_preserve_the_map_type() {
         "{fixed}"
     );
 
-    let unsupported = source.replace("Map<str, u64>", "Map<f64, u64>");
+    let unsupported = source
+        .replace("Map.new()", "Map<str, u64>.new()")
+        .replace("Map<str, u64>", "Map<f64, u64>");
     let diag = diagnostic(&unsupported, 2, "UNSUPPORTED_MAP_KEY");
     assert!(diag["quick_fix"].is_null(), "{diag}");
 }

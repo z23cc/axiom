@@ -52,7 +52,8 @@ fn infer_pair(source: &str) {
         assert_eq!(alone.tier1[0].status, VerifyStatus::ProofFailed);
     }
     let text = &result.annotated_source;
-    assert!(text.starts_with(source.split_once(" {\n        ").unwrap().0));
+    // The new facts go behind those of the program.
+    assert!(text.starts_with(source.split_once(" } {\n        ").unwrap().0));
     let checked = analyze_source(text).unwrap();
     assert!(!checked.tier0.has_errors());
     assert_eq!(checked.tier1[0].status, VerifyStatus::Proven);

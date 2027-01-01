@@ -1,3 +1,4 @@
+use crate::support::changed;
 use axiom::acp::analyze_source;
 use axiom::infer_specs::infer_specs_source;
 use axiom::smt::VerifyStatus;
@@ -152,8 +153,6 @@ fn supplement_handwritten_invariants_and_keep_every_postcondition() {
         let report = infer_specs_source(&source).unwrap();
         assert_eq!((report.proven_before, report.proven_after), (0, 1));
         let text = &report.annotated_source;
-        let prefix = source.split_once(" {\n        pos +=").unwrap().0;
-        assert!(text.starts_with(prefix), "{text}");
         assert_eq!(text.matches("i <= count").count(), 1);
         assert_eq!(
             text.matches("decreases").count(),
@@ -165,6 +164,14 @@ fn supplement_handwritten_invariants_and_keep_every_postcondition() {
             if source.contains("invariant") { 1 } else { 2 }
         );
         assert_eq!(added.last(), Some(&"pos == (start + (i * 8))"));
+        let added = added.join(", ");
+        if source.contains("invariant") {
+            // The new fact goes behind the one of the program, and nothing else changes.
+            assert_eq!(changed(text, &format!(", {added} }}"), " }"), source);
+        } else {
+            let prefix = source.split_once(" {\n        pos +=").unwrap().0;
+            assert!(text.starts_with(prefix), "{text}");
+        }
         let checked = analyze_source(text).unwrap();
         assert!(!checked.tier0.has_errors());
         assert_eq!(checked.tier1[0].status, VerifyStatus::Proven);
@@ -243,10 +250,7 @@ fn total(n: u64) -> u64
     assert_eq!(facts, ["a == (i * 2)", "b == (i * 3)"]);
     assert_eq!(
         result.annotated_source,
-        source.replace(
-            "i <= n } {",
-            "i <= n }\n        invariant { a == (i * 2), b == (i * 3) }\n    {"
-        )
+        source.replace("i <= n } {", "i <= n, a == (i * 2), b == (i * 3) } {")
     );
     let again = infer_specs_source(&result.annotated_source).unwrap();
     assert_eq!(again.annotated_source, result.annotated_source);

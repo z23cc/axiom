@@ -1,7 +1,7 @@
 use crate::support;
 
 use serde_json::Value;
-use support::cli;
+use support::{changed, cli};
 
 const MAXIMUM: &str = "pure module scans
 fn maximum(v: Vec<u64>, k: u64) -> u64
@@ -64,12 +64,22 @@ fn verify(source: &str, name: &str) {
     // Only the gap before the loop body can change, including on partial input.
     let text = report["annotated_source"].as_str().unwrap();
     let (header, body) = source.split_once(" {\n").unwrap();
-    let inserted = text
-        .strip_prefix(header)
-        .unwrap()
-        .strip_suffix(body)
-        .unwrap();
-    assert!(inserted.contains("invariant"));
+    let facts: Vec<_> = added
+        .iter()
+        .map(|c| c["clause"].as_str().unwrap())
+        .collect();
+    let facts = facts.join(", ");
+    let inserted = if header.contains("invariant") {
+        assert_eq!(changed(text, &format!(", {facts} }}"), " }"), source);
+        &facts
+    } else {
+        let inserted = text.strip_prefix(header).unwrap();
+        inserted.strip_suffix(body).unwrap()
+    };
+    assert_eq!(
+        inserted.contains("invariant"),
+        !header.contains("invariant")
+    );
     assert!(!inserted.contains("decreases"));
     for clause in added {
         assert_eq!(clause["fn"], name);
@@ -108,21 +118,23 @@ fn completes_the_copy_proof_without_replacing_handwritten_facts() {
 #[test]
 fn invalid_or_stalled_scans_never_publish_partial_facts() {
     for bad in [
-        MAXIMUM.replace("> best", "< best"),
-        LOCATE.replace("if v.get(i) == x", "if v.get(i) != x"),
-        COPY.replace("out.push(v.get(i))", "out.push(0)"),
-        COPY.replace("out.push(v.get(i))", "out.push(v.get(i + 1))"),
-        MAXIMUM.replace("k < v.len()", "k <= v.len()"),
-        MAXIMUM.replace(
+        changed(MAXIMUM, "> best", "< best"),
+        changed(LOCATE, "if v[i] == x", "if v[i] != x"),
+        changed(COPY, "out.push(v[i])", "out.push(0)"),
+        changed(COPY, "out.push(v[i])", "out.push(v[i + 1])"),
+        changed(MAXIMUM, "k < v.len()", "k <= v.len()"),
+        changed(
+            MAXIMUM,
             "while i < v.len() {",
             "while i < v.len() invariant { i < v.len() } {",
         ),
-        COPY.replace(
+        changed(
+            COPY,
             "while i < v.len() {",
             "while i < v.len() decreases { v.len() } {",
         ),
         // On a miss, a stationary index preserves the prefix but never advances.
-        LOCATE.replace("i += 1", "i += 0"),
+        changed(LOCATE, "i += 1", "i += 0"),
     ] {
         let report = infer(&bad);
         assert_eq!(report["proven_after"], 0, "{report}");

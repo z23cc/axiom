@@ -402,6 +402,7 @@ pub(super) fn emit_wasm_simd_loop(
             checked_dst,
             checked_a,
             checked_b,
+            b_first,
         } => {
             // Load AxVec* handles into sc.aux (a), simdl.ptr_b (b), simdl.ptr_c (dst)
             emit_load_vec_ptr_i32(*a_vec, *a_slot, val_locals, code)?;
@@ -414,11 +415,14 @@ pub(super) fn emit_wasm_simd_loop(
             code.push(0x21);
             write_u32_leb(code, simdl.ptr_c);
 
-            if *checked_a {
-                emit_vec_range_check(sc.aux, sc.i64a, simdl.end64, code);
+            let mut reads = [(checked_a, sc.aux), (checked_b, simdl.ptr_b)];
+            if *b_first {
+                reads.reverse();
             }
-            if *checked_b {
-                emit_vec_range_check(simdl.ptr_b, sc.i64a, simdl.end64, code);
+            for (checked, ptr) in reads {
+                if *checked {
+                    emit_vec_range_check(ptr, sc.i64a, simdl.end64, code);
+                }
             }
             if *checked_dst {
                 emit_vec_range_check(simdl.ptr_c, sc.i64a, simdl.end64, code);

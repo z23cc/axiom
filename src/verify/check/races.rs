@@ -233,9 +233,10 @@ impl Checker<'_> {
         let Some(op) = builtins::lookup(owner, method, false) else {
             return self.note_whole((name, info), How::Reads, span);
         };
-        let has_index = vec_elem_ty(owner).is_some() || owner == "Tensor";
         let part = match (method, args) {
-            ("get" | "set", [index, ..]) if has_index => Self::part_at(&index.expr, env),
+            ("get" | "set", [index, ..]) if Self::has_index(owner) => {
+                Self::part_at(&index.expr, env)
+            }
             ("len" | "rows" | "cols", _) => Part::Length,
             _ => Part::Any,
         };
@@ -245,6 +246,27 @@ impl Checker<'_> {
             _ => How::Reads,
         };
         self.note(self.use_of_variable((name, info), part, how), span);
+    }
+
+    /// Whether the elements of the container `owner` are apart. An insert changes all of a map.
+    fn has_index(owner: &str) -> bool {
+        vec_elem_ty(owner).is_some() || owner == "Tensor"
+    }
+
+    /// Notes `name[index] = ..`.
+    pub(super) fn note_index_change(
+        &mut self,
+        (name, info): (&str, &VarInfo),
+        index: &Expr,
+        env: &BTreeMap<String, VarInfo>,
+        span: Span,
+    ) {
+        let part = match self.resolve_alias(&info.ty) {
+            TypeExpr::Named(owner) if Self::has_index(owner) => Self::part_at(index, env),
+            _ => Part::Any,
+        };
+        let used = self.use_of_variable((name, info), part, How::Assigns);
+        self.note(used, span);
     }
 
     fn part_at(index: &Expr, env: &BTreeMap<String, VarInfo>) -> Part {

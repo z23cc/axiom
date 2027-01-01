@@ -28,8 +28,7 @@ fn check_series(source: &str) -> String {
     assert!(clause.z3_proven && clause.kind == "invariant");
     let text = &report.annotated_source;
     assert!(text.starts_with(source.split_once("i <= n } {").unwrap().0));
-    assert!(text.contains("invariant { i <= n }"));
-    assert!(text.contains(&clause.clause));
+    assert!(text.contains(&format!("invariant {{ i <= n, {} }}", clause.clause)));
     let check = analyze_source(text).unwrap();
     assert!(!check.tier0.has_errors());
     assert_eq!(check.tier1[0].status, VerifyStatus::Proven);
@@ -42,7 +41,7 @@ fn check_series(source: &str) -> String {
 #[test]
 fn odd_terms_do_not_require_twice_the_squared_input_to_fit() {
     assert_eq!(check_series(SQUARE), "sum == (i * i)");
-    check_series(&SQUARE.replace("sum += 2 * i + 1", "sum = sum + (1 + i * 2)"));
+    check_series(&SQUARE.replace("sum += 2 * i + 1", "sum += 1 + i * 2"));
 }
 
 #[test]

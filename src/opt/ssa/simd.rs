@@ -35,9 +35,10 @@ impl VecSimdOp {
     }
 
     /// ABI of axiom_checked_map_range. Keep the mask in sync with axiom_core.c.
-    pub(crate) fn checked_map_flags(self, a: bool, b: bool, dst: bool) -> u8 {
+    pub(crate) fn checked_map_flags(self, a: bool, b: bool, dst: bool, b_first: bool) -> u8 {
         debug_assert!(matches!(self, Self::Add | Self::Sub));
-        u8::from(self == Self::Sub) | (u8::from(a) << 1) | (u8::from(b) << 2) | (u8::from(dst) << 3)
+        let flags = [self == Self::Sub, a, b, dst, b_first];
+        (flags.iter().rev()).fold(0, |bits, flag| bits << 1 | u8::from(*flag))
     }
 }
 
@@ -78,6 +79,8 @@ pub enum SsaSimdKind {
         checked_dst: bool,
         checked_a: bool,
         checked_b: bool,
+        /// The loop reads `b[i]` before `a[i]`, as in `a[i] += b[i]`.
+        b_first: bool,
     },
     /// SoA / AXPY fused element-wise stream: `for i in start..end { dst[i] = y[i] +/- x[i] * s; }`
     /// Directly vectorizes `Vec<Struct>` SoA column updates like `pts[i].x = pts[i].x + pts[i].vx * dt`!
@@ -1122,30 +1125,26 @@ fn try_match_vec_writeback(
     };
     if let Some(op) = map_op {
         let mut u1 = used.clone();
-        if let (
-            Some((a_vec, a_slot, checked_a, read_a)),
-            Some((b_vec, b_slot, checked_b, read_b)),
-        ) = (
+        if let (Some((a_vec, a_slot, checked_a, read_a)), Some((b_vec, b_slot, checked_b, read_b))) = (
             match_vec_get(top_lhs, is_f64, &mut u1),
             match_vec_get(top_rhs, is_f64, &mut u1),
-        ) {
-            // The checked kernel evaluates the left input first on failure.
-            // Keep reversed reads scalar so the first bounds fault is unchanged.
-            if read_a <= read_b && u1.len() == prefix.len() {
-                return Some(SsaSimdKind::VecMap2 {
-                    dst_vec,
-                    dst_slot,
-                    a_vec,
-                    a_slot,
-                    b_vec,
-                    b_slot,
-                    op,
-                    is_f64,
-                    checked_dst: !dst_unchecked,
-                    checked_a,
-                    checked_b,
-                });
-            }
+        ) && u1.len() == prefix.len()
+        {
+            return Some(SsaSimdKind::VecMap2 {
+                dst_vec,
+                dst_slot,
+                a_vec,
+                a_slot,
+                b_vec,
+                b_slot,
+                op,
+                is_f64,
+                checked_dst: !dst_unchecked,
+                checked_a,
+                checked_b,
+                // The first bounds fault is that of the first read.
+                b_first: read_b < read_a,
+            });
         }
     }
 

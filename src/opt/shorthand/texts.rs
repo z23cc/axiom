@@ -38,6 +38,18 @@ fn target(method: &str) -> Option<Target> {
     })
 }
 
+/// The method that a program calls for the function `Str.<name>` with the same arguments.
+pub(crate) fn method_of(name: &str) -> Option<&str> {
+    Some(match name {
+        "trim" => "trim_ascii",
+        "to_lower" => "to_ascii_lowercase",
+        "to_upper" => "to_ascii_uppercase",
+        "len" => name,
+        _ if matches!(target(name), Some(Target::Op("Str", _))) => name,
+        _ => return None,
+    })
+}
+
 /// Whether `e` can be a call of a method that this file replaces. Only the type of the receiver
 /// tells.
 pub(crate) fn is_text_call(e: &Expr) -> bool {

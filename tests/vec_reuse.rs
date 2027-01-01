@@ -1,5 +1,6 @@
 //! A reused buffer must still behave like a fresh vector on every iteration.
 use crate::engines;
+use crate::support::changed;
 
 use axiom::{fmt::format_module, mono::specialize_module, parser::parse_module};
 
@@ -111,7 +112,7 @@ fn a_vector_saved_for_the_next_iteration_keeps_its_contents() {
 
 #[test]
 fn skip_aliases_dynamic_capacity_and_early_exits() {
-    assert_clears(&FILL.replace("Vec.new()", "Vec.with_capacity(k + 1)"), 0);
+    assert_clears(&changed(FILL, "= []", "= Vec.with_capacity(k + 1)"), 0);
     for statement in [
         "let alias = v; total += alias.len();",
         "if k == 2 { break; } total += v.len();",

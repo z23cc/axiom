@@ -101,7 +101,7 @@ fn partition_keeps_unproven_bounds_and_checked_addition() {
             102,
         ),
         (
-            SORT.replace("v.set(last, tmp)", "v.set(hi, tmp)"),
+            support::changed(SORT, "v[last] = tmp", "v[hi] = tmp"),
             "1, 4",
             "Vec set index 4 out of bounds (len=4)",
             102,

@@ -1,5 +1,6 @@
 //! Verify the capacity expression independently of running a potentially huge loop.
 use crate::engines;
+use crate::support::changed;
 
 use axiom::ast::{Expr, Item, Module, Stmt};
 use axiom::runtime::{Interpreter, Value};
@@ -20,9 +21,14 @@ fn specialize(source: &str, expected: usize) -> Module {
 // Return exactly the argument that the optimizer passes to a constructor,
 // including its guards. This avoids large allocations and overflowing loops.
 fn capacity(mut module: Module, vector: &str) -> Module {
-    let Item::Fn(f) = &mut module.items[0] else {
-        panic!()
-    };
+    let f = module
+        .items
+        .iter_mut()
+        .find_map(|item| match item {
+            Item::Fn(f) if f.name == "fill" => Some(f),
+            _ => None,
+        })
+        .unwrap();
     let cap = f
         .body
         .stmts
@@ -226,7 +232,7 @@ fn guarded_preallocation_keeps_per_iteration_arena_reclamation() {
         "if n > 0 { sum += 1; n } else { 0 }",
         "if n > 0 { n } else { helper() }",
     ] {
-        let src = src.replace("Vec.new()", &format!("Vec.with_capacity({guard})"));
+        let src = changed(src, "= []", &format!("= Vec.with_capacity({guard})"));
         let mut module = parse_module(&format!("{src}\nfn helper() -> u64 {{ 0 }}")).unwrap();
         assert_eq!(specialize_module(&mut module).auto_arenas_promoted, 0);
     }
@@ -349,7 +355,7 @@ fn stride_capacity_proof_requires_space_for_every_push() {
         .replace("v.push(i);", "v.push(i); v.push(i);");
     let exact = fill_ir(&twice, 1);
     assert!(!exact.contains("vpush_grow"), "{exact}");
-    let short = fill_ir(&twice.replace("Vec.new()", "Vec.with_capacity(33)"), 0);
+    let short = fill_ir(&changed(&twice, "= []", "= Vec.with_capacity(33)"), 0);
     assert!(short.contains("vpush_grow"), "{short}");
     engines::runs(
         &format!("{twice}\nfn main() -> u64 {{ fill(0) }}"),
@@ -367,7 +373,7 @@ fn stride_capacity_proof_requires_space_for_every_push() {
         .unwrap();
     assert!(!guard.contains("br i1"), "{guard}");
     assert!(guarded.contains("vpush_grow"), "{guarded}");
-    let explicit = window.replace("Vec.new()", "Vec.with_capacity(n - first)");
+    let explicit = changed(&window, "= []", "= Vec.with_capacity(n - first)");
     let covered = fill_ir(&explicit, 0);
     assert!(!covered.contains("vpush_grow"), "{covered}");
     for unsafe_fill in [

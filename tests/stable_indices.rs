@@ -80,10 +80,10 @@ fn incomplete_permutations_and_unstable_ties_publish_nothing() {
     for (from, to) in [
         ("ids.push(next)", "ids.push(0)"),
         ("ids[j] < ids[j - 1]", "ids[j] > ids[j - 1]"),
-        ("ids.set(j, t)", "ids.set(j, ids.get(j - 1))"),
+        ("ids[j] = t", "ids[j] = ids[j - 1]"),
         ("decreases { j }", "decreases { i }"),
         ("next += 1", "next += 2"),
-        ("ids.get(j));", "ids.get(j + 1));"),
+        ("= ids[j];", "= ids[j + 1];"),
     ] {
         let source = SOURCE.replace(from, to);
         assert_ne!(source, SOURCE);
