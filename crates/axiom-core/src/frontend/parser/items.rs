@@ -768,7 +768,8 @@ impl Parser {
         self.next_made_up = self.first_made_up;
         let span = self.expect(&TokenKind::Fn, "'fn'")?.span;
         let (name, _) = self.expect_binding("function name")?;
-        let mut names = DistinctNames::new("generic parameter");
+        let mut names = DistinctNames::new("type parameter");
+        let mut ep_names = DistinctNames::new("effect parameter");
         let mut type_params = Vec::new();
         let mut type_bounds = Vec::new();
         let mut effect_params = Vec::new();
@@ -780,6 +781,7 @@ impl Parser {
             {
                 if self.eat(&TokenKind::Effect) {
                     let (ep, name_span) = self.expect_type_binding("effect parameter")?;
+                    ep_names.add(&ep, name_span)?;
                     names.add(&ep, name_span)?;
                     effect_params.push(ep);
                 } else {
