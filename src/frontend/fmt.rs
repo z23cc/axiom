@@ -116,12 +116,17 @@ pub(crate) fn type_source(ty: &TypeExpr) -> String {
         TypeExpr::Fn { params, ret, uses } => {
             let params: Vec<_> = params.iter().map(type_source).collect();
             let params = params.join(", ");
-            format!("fn({params}) -> {}{}", grouped(ret), display_uses(uses))
+            let ret = match &**ret {
+                TypeExpr::Unit => String::new(),
+                ret => format!(" -> {}", grouped(ret)),
+            };
+            format!("fn({params}){ret}{}", display_uses(uses))
         }
         TypeExpr::Secret(owner, inner) => format!("Secret<{}, {}>", owner, type_source(inner)),
         TypeExpr::Tainted(inner) => format!("Tainted<{}>", type_source(inner)),
         TypeExpr::Named(name) if name == "Vec" => "Vec<u64>".into(),
-        TypeExpr::Named(name) => generic_source(name),
+        TypeExpr::Named(name) if name == "Map" => "Map<u64, u64>".into(),
+        TypeExpr::Named(name) => tuple_source(name).unwrap_or_else(|| generic_source(name)),
         TypeExpr::Typestate(..) => generic_source(&ty.display()),
         TypeExpr::I64
         | TypeExpr::U64
@@ -133,20 +138,38 @@ pub(crate) fn type_source(ty: &TypeExpr) -> String {
     }
 }
 
-// Generic arguments are stored as internal type text, where Vec means Vec<u64>.
-// Only expand arguments here: Vec itself can be a method namespace.
+// Generic arguments are stored as internal type text, where Vec means Vec<u64>, Map means
+// Map<u64, u64> and a tuple has a name. Only expand arguments here: Vec and Map themselves can be
+// a method namespace.
 pub(crate) fn generic_source(name: &str) -> String {
     let Some((base, args)) = name.strip_suffix('>').and_then(|s| s.split_once('<')) else {
         return name.into();
     };
-    if !args.contains("Vec") {
+    if !["Vec", "Map", "Tuple"].iter().any(|t| args.contains(t)) {
         return name.into();
     }
-    let args = split_top_level(args, ',')
-        .into_iter()
-        .map(|arg| type_source(&TypeExpr::parse(arg)))
-        .collect::<Vec<_>>();
-    format!("{base}<{}>", args.join(","))
+    format!("{base}<{}>", argument_sources(args).join(","))
+}
+
+fn argument_sources(args: &str) -> Vec<String> {
+    let args = split_top_level(args, ',').into_iter();
+    args.map(|arg| type_source(&TypeExpr::parse(arg))).collect()
+}
+
+/// `(A, B)` for the name `Tuple2<A,B>`.
+fn tuple_source(name: &str) -> Option<String> {
+    let (base, args) = name.strip_suffix('>')?.split_once('<')?;
+    let args = argument_sources(args);
+    let is_tuple = (2..=4).contains(&args.len()) && base == format!("Tuple{}", args.len());
+    is_tuple.then(|| format!("({})", args.join(", ")))
+}
+
+/// The result type after `)`, which a function without a result leaves out.
+fn return_source(ty: &TypeExpr) -> String {
+    match ty {
+        TypeExpr::Unit => String::new(),
+        ty => format!(" -> {}", type_source(ty)),
+    }
 }
 
 /// The name of a type where the parser does not go on after a `|`.
@@ -233,10 +256,10 @@ fn format_extern_fn(ef: &ExternFnDef) -> String {
         format!(" = {link_name}")
     };
     format!(
-        "extern fn {}({}) -> {}{}{};",
+        "extern fn {}({}){}{}{};",
         name,
         format_params(params, None),
-        type_source(ret_ty),
+        return_source(ret_ty),
         uses,
         symbol
     )
@@ -258,10 +281,10 @@ fn format_trait(tr: &TraitDef) -> String {
     } in methods
     {
         out.push_str(&format!(
-            "    fn {}({}) -> {}{};\n",
+            "    fn {}({}){}{};\n",
             name,
             format_params(params, Some("Self")),
-            type_source(ret_ty),
+            return_source(ret_ty),
             display_uses(uses)
         ));
     }
@@ -390,10 +413,10 @@ fn format_effect(ef: &EffectDef) -> String {
     } in ops
     {
         out.push_str(&format!(
-            "    fn {}({}) -> {};\n",
+            "    fn {}({}){};\n",
             name,
             format_params(params, None),
-            type_source(ret_ty)
+            return_source(ret_ty)
         ));
     }
     out.push('}');
@@ -458,9 +481,7 @@ pub(crate) fn format_fn(f: &FnDef, this: Option<&str>, level: usize, include_bod
         format_type_params(&bounded),
         format_params(params, this)
     ));
-    if *ret_ty != TypeExpr::Unit {
-        out.push_str(&format!(" -> {}", type_source(ret_ty)));
-    }
+    out.push_str(&return_source(ret_ty));
     let clause = format!("\n{}", indent(level + 1));
     let list = |clauses: &[Expr]| -> String {
         let texts: Vec<String> = clauses.iter().map(format_expr).collect();
@@ -502,19 +523,17 @@ fn indent(level: usize) -> String {
 pub fn format_block(b: &Block, level: usize) -> String {
     let mut out = String::from("{\n");
     let mut rest = b.stmts.as_slice();
+    let mut before = None;
     while let Some((stmt, tail)) = rest.split_first() {
-        out.push_str(&indent(level + 1));
-        if let Some((binding, consumed)) = tuple_binding(stmt, tail, level + 1) {
-            out.push_str(&binding);
-            rest = &tail[consumed..];
-        } else {
-            out.push_str(&format_stmt(stmt, level + 1));
-            rest = tail;
+        let (text, consumed) = tuple_binding(stmt, tail, level + 1)
+            .unwrap_or_else(|| (format_stmt(stmt, level + 1), 0));
+        if let Some(before) = before.replace(stmt) {
+            end_if(&mut out, before, &text);
         }
-        out.push('\n');
+        rest = &tail[consumed..];
+        out.push_str(&format!("{}{text}\n", indent(level + 1)));
     }
     if let Some(ref tail) = b.tail {
-        out.push_str(&indent(level + 1));
         let text = expr_at(tail, level + 1);
         let bare = match &**tail {
             Expr::IfExpr {
@@ -522,12 +541,42 @@ pub fn format_block(b: &Block, level: usize) -> String {
             } => block_value_if(then_blk, else_blk),
             _ => true,
         };
-        out.push_str(&if bare { text } else { format!("({text})") });
-        out.push('\n');
+        let text = if bare { text } else { format!("({text})") };
+        if let Some(before) = before {
+            end_if(&mut out, before, &text);
+        }
+        out.push_str(&format!("{}{text}\n", indent(level + 1)));
+    } else if let Some(Stmt::If {
+        then_blk,
+        else_blk: Some(else_blk),
+        ..
+    }) = before
+        && block_value_if(then_blk, else_blk)
+    {
+        out.insert(out.len() - 1, ';');
     }
     out.push_str(&indent(level));
     out.push('}');
     out
+}
+
+/// Puts a `;` after the statement `before` at the end of `out` if it is an `if` whose value the
+/// text `next` could go on with.
+fn end_if(out: &mut String, before: &Stmt, next: &str) {
+    let Stmt::If {
+        then_blk, else_blk, ..
+    } = before
+    else {
+        return;
+    };
+    let has_value = else_blk
+        .as_ref()
+        .is_some_and(|b| b.tail.is_some() || then_blk.tail.is_some());
+    let goes_on =
+        next.starts_with('?') || has_value && next.starts_with(['-', '(', '[', '|']);
+    if goes_on {
+        out.insert(out.len() - 1, ';');
+    }
 }
 
 // The parser emits a temporary followed by one projection per named position.
@@ -583,7 +632,7 @@ fn tuple_binding(stmt: &Stmt, tail: &[Stmt], level: usize) -> Option<(String, us
 fn format_lvalue(lv: &LValue, level: usize) -> String {
     match lv {
         LValue::Var(v, _) => v.clone(),
-        LValue::Field { base, field, .. } => format!("{}.{}", base, field),
+        LValue::Field { base, field, .. } => format!("{}.{}", base, field_source(field)),
         LValue::TableField {
             table, key, field, ..
         } => format!("{}[{}].{}", table, expr_at(key, level), field),
@@ -640,8 +689,6 @@ pub fn format_stmt(s: &Stmt, level: usize) -> String {
                 out.push_str(" else ");
                 out.push_str(&format_block(eb, level));
             }
-            // Even a unit-valued statement may precede a hole printed as `?`.
-            out.push(';');
             out
         }
         Stmt::While {
@@ -758,6 +805,26 @@ fn condition(e: &Expr, level: usize) -> String {
     }
 }
 
+/// The name after `.`, which for a tuple is the number of the field.
+fn field_source(field: &str) -> &str {
+    match tuple_index(field) {
+        Some(_) => &field[1..],
+        None => field,
+    }
+}
+
+/// The fields of a literal. One that takes the variable of its name is written once.
+fn field_values(fields: &[(String, Expr)], level: usize) -> String {
+    let texts: Vec<String> = fields
+        .iter()
+        .map(|(k, v)| match v {
+            Expr::Var(name, _) if name == k => k.clone(),
+            _ => format!("{k}: {}", expr_at(v, level)),
+        })
+        .collect();
+    texts.join(", ")
+}
+
 /// The value in front of `.name` or `?`.
 fn receiver_at(e: &Expr, level: usize) -> String {
     let text = expr_at(e, level);
@@ -845,18 +912,24 @@ fn expr_at(e: &Expr, level: usize) -> String {
             };
             format!("({} {} {})", left, op.as_str(), side(rhs))
         }
-        Expr::FieldAccess { expr, field, .. } => format!("{}.{}", receiver_at(expr, level), field),
+        Expr::FieldAccess { expr, field, .. } => {
+            format!("{}.{}", receiver_at(expr, level), field_source(field))
+        }
         Expr::TableIndex { table, key, .. } => format!("{}[{}]", table, expr_at(key, level)),
+        Expr::StructLit { name, fields, .. }
+            if (2..=4).contains(&fields.len())
+                && *name == format!("Tuple{}", fields.len())
+                && fields.iter().enumerate().all(|(nth, (k, _))| tuple_index(k) == Some(nth)) =>
+        {
+            let parts: Vec<String> = fields.iter().map(|(_, v)| expr_at(v, level)).collect();
+            format!("({})", parts.join(", "))
+        }
         Expr::StructLit { name, fields, .. } => {
             let name = generic_source(name);
-            let fs: Vec<String> = fields
-                .iter()
-                .map(|(k, v)| format!("{}: {}", k, expr_at(v, level)))
-                .collect();
             if fields.is_empty() {
                 format!("new {name} {{}}")
             } else {
-                format!("new {name} {{ {} }}", fs.join(", "))
+                format!("new {name} {{ {} }}", field_values(fields, level))
             }
         }
         Expr::VariantLit {
@@ -866,11 +939,7 @@ fn expr_at(e: &Expr, level: usize) -> String {
             ..
         } => {
             let typestate = generic_source(typestate);
-            let fs: Vec<String> = fields
-                .iter()
-                .map(|(k, v)| format!("{}: {}", k, expr_at(v, level)))
-                .collect();
-            if !fs.is_empty()
+            if !fields.is_empty()
                 || !is_type_name(&typestate)
                 || !variant.starts_with(char::is_uppercase)
                 || matches!(
@@ -878,7 +947,10 @@ fn expr_at(e: &Expr, level: usize) -> String {
                     ("U64" | "I64", "MIN" | "MAX")
                 )
             {
-                format!("new {typestate}.{variant} {{ {} }}", fs.join(", "))
+                format!(
+                    "new {typestate}.{variant} {{ {} }}",
+                    field_values(fields, level)
+                )
             } else {
                 format!("{typestate}.{variant}")
             }
@@ -895,6 +967,18 @@ fn expr_at(e: &Expr, level: usize) -> String {
             method,
             args,
             ..
+        } if receiver == "Range"
+            && method == "new"
+            && matches!(args.as_slice(), [a, b] if (a.mode, b.mode) == (ParamMode::Read, ParamMode::Read)) =>
+        {
+            let bound = |nth: usize| expr_at(&args[nth].expr, level);
+            format!("({}..{})", bound(0), bound(1))
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
         } => {
             let a: Vec<String> = args
                 .iter()
@@ -905,6 +989,15 @@ fn expr_at(e: &Expr, level: usize) -> String {
                 return format!("{text}.{method}({})", a[1..].join(", "));
             }
             format!("{}.{}({})", generic_source(receiver), method, a.join(", "))
+        }
+        Expr::MethodCallExpr {
+            receiver,
+            method,
+            args,
+            ..
+        } if method == "$index" => {
+            let key = expr_at(&args[0].expr, level);
+            format!("{}[{key}]", receiver_at(receiver, level))
         }
         Expr::MethodCallExpr {
             receiver,

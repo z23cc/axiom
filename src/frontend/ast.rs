@@ -1377,9 +1377,14 @@ impl Expr {
     /// The operand of `take`, which `into_taken` made. The blocks of a program have their own places.
     pub(crate) fn taken(&self) -> Option<&Expr> {
         match self {
+            // An index into an array has one place for both branches too, but a condition.
             Expr::IfExpr {
-                then_blk, else_blk, ..
-            } if then_blk.span == else_blk.span
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } if matches!(**cond, Expr::BoolLit(true, _))
+                && then_blk.span == else_blk.span
                 && then_blk.stmts.is_empty()
                 && else_blk.stmts.is_empty() =>
             {

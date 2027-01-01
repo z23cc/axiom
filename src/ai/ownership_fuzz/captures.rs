@@ -6,20 +6,20 @@ use std::collections::{BTreeMap, BTreeSet};
 const HEAD: &str = r#"module changed_captures
 struct P { s: str, n: u64, f: f64, i: i64 }
 fn id(s: str) -> str { s }
-fn cut(s: str) -> str { if Str.len(s) > 24 { "cut" } else { s } }
+fn cut(s: str) -> str { if s.len() > 24 { "cut" } else { s } }
 fn half(x: f64) -> f64 { x / 2.0 }
 fn sc(n: u64) -> f64 { if n % 2 == 1 { 1.5 } else { 2.5 } }
-fn mk(n: u64) -> P { new P { s: f"p{n}", n: n, f: 1.5, i: -3 } }
+fn mk(n: u64) -> P { new P { s: f"p{n}", n, f: 1.5, i: -3 } }
 fn more(mut p: P) { p.n += 1; }
 fn add(mut v: Vec<u64>) { v.push(3); }
 fn grow(mut v: Vec<u64>, x: u64) -> u64 { v.push(x); x }
 fn size(v: Vec<u64>) -> u64 { v.len() }
 fn sum(v: Vec<u64>) -> u64 { let mut t = 0; for i in 0..v.len() { t += v[i]; } t }
-fn hu(f: fn(u64) -> u64) -> u64 { let t = 5; let s = "z"; f(t) + Str.len(s) }
+fn hu(f: fn(u64) -> u64) -> u64 { let t = 5; let s = "z"; f(t) + s.len() }
 fn hs(f: fn(u64) -> str) -> str { let t = "q"; let x = f(1); let y = f(2); f"{x}{t}{y}" }
-fn join(v: Vec<str>) -> str { Str.join(v, ",") }
-fn hash(s: str) -> u64 { let mut a = 7; for i in 0..Str.len(s) { a = (a * 31 + Str.byte_at(s, i)) % 1000003; } a }
-fn bits(x: f64) -> u64 { let mut n = 0; let mut y = x; let mut p = 4096.0; for i in 0..20 { n = n * 2; if y >= p { y -= p; n += 1; } p = p / 2.0; } n }
+fn join(v: Vec<str>) -> str { v.join(",") }
+fn hash(s: str) -> u64 { let mut a = 7; for i in 0..s.len() { a = (a * 31 + s.byte_at(i)) % 1000003; } a }
+fn bits(x: f64) -> u64 { let mut n = 0; let mut y = x; let mut p = 4096.0; for i in 0..20 { n *= 2; if y >= p { y -= p; n += 1; } p /= 2.0; } n }
 "#;
 
 /// Few names, so that a new variable often hides one that a closure captured.
@@ -156,6 +156,18 @@ fn limited(ty: Ty, value: Value, max: u64) -> String {
     }
 }
 
+/// `f"{a}{b}"`. The text of a literal needs no hole.
+fn joined(a: &str, b: &str) -> String {
+    let part = |code: &str| {
+        let literal = code.strip_prefix('"').and_then(|text| text.strip_suffix('"'));
+        match literal {
+            Some(text) if !text.contains(['"', '\\', '{', '}']) => text.to_string(),
+            _ => format!("{{{}}}", code.replace('\\', r"\\").replace('"', r#"\""#)),
+        }
+    };
+    format!("f\"{}{}\"", part(a), part(b))
+}
+
 impl Generator<'_> {
     fn vars(scope: &Scope, is_wanted: impl Fn(Ty, bool) -> bool) -> Vec<(&String, Ty, u64)> {
         let vars = scope.iter().filter_map(|(name, what)| match what {
@@ -251,7 +263,7 @@ impl Generator<'_> {
                 }
                 6 | 7 => {
                     let (a, b) = (self.expr(scope, ty, inner), self.expr(scope, ty, 0));
-                    value(format!("Str.concat({}, {})", a.code, b.code), a.max + b.max)
+                    value(joined(&a.code, &b.code), a.max + b.max)
                 }
                 8 => {
                     let (list, len) = self.list(scope, ty, inner);
@@ -270,7 +282,17 @@ impl Generator<'_> {
                 }
                 _ => {
                     let s = self.expr(scope, Ty::Str, inner);
-                    value(format!("Str.len({})", s.code), s.max)
+                    // The checker refuses `x.len()` for the parameter of `let g = |x| ..`, whose
+                    // type it does not know.
+                    let is_param = matches!(
+                        scope.get(&s.code),
+                        Some(Name::Var { is_param: true, .. })
+                    );
+                    let code = match is_param {
+                        true => format!("f\"{{{}}}\".len()", s.code),
+                        false => format!("{}.len()", s.code),
+                    };
+                    value(code, s.max)
                 }
             },
             Ty::F64 => match form {
@@ -329,7 +351,6 @@ impl Generator<'_> {
             0 if ty == Ty::U64 => value(format!("{v}.len()"), MAX_LEN),
             1 if ty == Ty::U64 => value(self.size(&v), MAX_LEN),
             2 if ty == Ty::U64 => value(format!("sum({v})"), MAX_LEN * SMALL_INT),
-            3 if ty == Ty::Str => value(format!("{v}.get(0)"), SMALL_STR),
             _ => value(format!("{v}[0]"), ty.small()),
         })
     }
@@ -408,7 +429,7 @@ impl Generator<'_> {
                     format!("{} + {name}[0] + sum({name})", self.size(name)),
                 ),
                 Ty::Floats => (250, format!("{name}.len() + bits({name}[0])")),
-                _ => (10, format!("Str.len({name}.s) + {name}.n")),
+                _ => (10, format!("{name}.s.len() + {name}.n")),
             };
             if self.has_time_for(steps) {
                 code.push(format!("out = (out * 31 + {seen}) % 1000003;"));
@@ -476,7 +497,7 @@ impl Generator<'_> {
         let max = closure.max + more.max;
         value(
             match closure.ret {
-                Ty::Str => format!("Str.concat({name}({arg}), {})", more.code),
+                Ty::Str => joined(&format!("{name}({arg})"), &more.code),
                 _ => format!("({name}({arg}) + {})", more.code),
             },
             max,

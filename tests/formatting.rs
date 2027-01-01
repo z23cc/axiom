@@ -2,6 +2,7 @@
 //! the repository.
 
 use axiom::ai::program::Program;
+use axiom::ai::syntax_fix::respell;
 use axiom::ast::{Item, Module};
 use axiom::autofix::auto_fix;
 use axiom::check::check_module;
@@ -119,6 +120,15 @@ fn check(name: &str, src: &str) -> Vec<String> {
         Err(e) => faults.push(format!(
             "{name}: printed text does not parse: {e:?}\n{printed}"
         )),
+    }
+    match respell(&printed) {
+        Ok(new) if new.applied.is_empty() && new.left.is_empty() => {}
+        Ok(new) => faults.push(format!(
+            "{name}: printed old spellings {:?}\n{printed}",
+            (new.applied, new.left)
+        )),
+        // Told above.
+        Err(_) => {}
     }
     let text = format_source(src).unwrap();
     if kinds(&text) != kinds(src) || !same_program(&module, &parse_module(&text).unwrap()) {

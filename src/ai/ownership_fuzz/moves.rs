@@ -10,7 +10,7 @@ enum Q { A { v: Vec<u64> }, N { n: u64 }, B }
 fn mk(n: u64) -> Vec<u64> { [n, n + 1, n + 2] }
 fn mks(n: u64) -> Vec<str> { [f"a{n}", "bc"] }
 fn mkh(n: u64) -> H { new H { v: mk(n), k: n } }
-fn mkq(n: u64) -> Q { if n % 3 == 0 { Q.B } else if n % 3 == 1 { new Q.N { n: n } } else { new Q.A { v: mk(n) } } }
+fn mkq(n: u64) -> Q { if n % 3 == 0 { Q.B } else if n % 3 == 1 { new Q.N { n } } else { new Q.A { v: mk(n) } } }
 fn ofq(q: Q) -> u64 { match q { Q.A as p => p.v.len() + p.v.get(0), Q.N as p => p.n, Q.B => 5 } }
 fn eat(take v: Vec<u64>) -> u64 { v.len() + v[0] }
 fn eath(take h: H) -> u64 { h.v.len() + h.k }
@@ -159,7 +159,7 @@ let mut os = "z";
 {}
 let j = [77, 88, 99];
 let j2 = f"{{j[0]}}{{t}}";
-t * 100 + Str.len(os) * 10 + j[1] % 10 + Str.len(j2)
+t * 100 + os.len() * 10 + j[1] % 10 + j2.len()
 }}
 fn main() -> u64 uses {{ Task }} {{
 let mut a = 0;
@@ -238,7 +238,7 @@ impl Generator<'_> {
         self.cost += self.turns;
         let a = self.num();
         match self.rng.range(0, 8) {
-            0 => return format!(r#"t += Str.len(f"{{{a}}}x");"#),
+            0 => return format!(r#"t += f"{{{a}}}x".len();"#),
             1 => {
                 return format!(
                     "t += match {} {{ 1 => {a}, 2 => {}, _ => 3 }};",
@@ -258,12 +258,12 @@ impl Generator<'_> {
             }
             4 => {
                 if let Some(s) = self.any(Kind::Str) {
-                    return format!("t += Str.len({});", s.name);
+                    return format!("t += {}.len();", s.name);
                 }
             }
             5 => {
                 if let Some(l) = self.any(Kind::Strs) {
-                    return format!("t += Str.len({}[0]);", l.name);
+                    return format!("t += {}[0].len();", l.name);
                 }
             }
             6 => {
@@ -678,7 +678,7 @@ impl Generator<'_> {
                 let keep = if self.arenas == 0 {
                     format!("os = {b}.as_str();")
                 } else {
-                    format!("t += Str.len({b}.as_str());")
+                    format!("t += {b}.as_str().len();")
                 };
                 format!(
                     r#"let mut {b} = StrBuf.new(); {b}.push_str("ab"); {b}.push_str(f"{{{n}}}"); {keep}"#
