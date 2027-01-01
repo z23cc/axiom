@@ -32,7 +32,6 @@ fn main() -> i64 uses { Console } {
     divrem(-7, 2);
     divrem(7, -2);
     divrem(-7, -2);
-    divrem(lo, -1);
     let bits: u64 = 18446744073709551609;
     let d: i64 = 2;
     Console.print(bits / 2, bits % 4, bits > 2);
@@ -49,7 +48,6 @@ fn main() -> i64 uses { Console } {
 }
 AX
 
-# MIN / -1 wraps to MIN and MIN % -1 is zero. Raw LLVM sdiv/srem are undefined here.
 cat > "$work/expected" <<'TRACE'
 8 6 4 6
 -9223372036854775808 9223372036854775807 -9223372036854775808
@@ -58,7 +56,6 @@ true true false false
 -3 -1
 -3 1
 3 -1
--9223372036854775808 0
 9223372036854775804 1 true
 -3 -1 true true
 -5 9 -14
@@ -114,6 +111,8 @@ fault() {
 fault add_overflow 9223372036854775807 '+ 1' i64_overflow 'arithmetic overflow'
 fault sub_overflow -9223372036854775808 '- 1' i64_overflow 'arithmetic overflow'
 fault mul_overflow -9223372036854775808 '* -1' i64_overflow 'arithmetic overflow'
+fault div_overflow -9223372036854775808 '/ -1' i64_overflow 'arithmetic overflow'
+fault mod_overflow -9223372036854775808 '% -1' i64_overflow 'arithmetic overflow'
 fault div_zero -7 '/ 0' div_by_zero 'division by zero'
 fault mod_zero -7 '% 0' mod_by_zero 'division by zero'
 # A signed left operand does not change the unsigned context of the shift count.

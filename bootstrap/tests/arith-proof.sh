@@ -23,8 +23,8 @@ check() {
     fi
 }
 # Rust may leave a count with another comparison than `==` to its simulation, but it must not
-# disprove a contract. It wraps I64.MIN / -1 and -I64.MIN, which are no
-# faults, so what this compiler refuses there can be fine in Rust.
+# disprove a contract. It wraps -I64.MIN, which is no
+# fault, so what this compiler refuses there can be fine in Rust.
 proved() {
     check "$1" 0 'PROVEN functions: 1' "$2"
     if [ -n "${AXIOM:-}" ] && ! "$AXIOM" check "$out/$1.ax" > "$out/log" 2>&1 \
@@ -46,7 +46,7 @@ table() {
         echo 'fn main() -> u64 uses { Console } {'
         for x; do
             for y; do
-                [ "$y" = 0 ] || echo "    Console.print(\"$x $y\", div($x, $y), rem($x, $y));"
+                [ "$y" = 0 ] || [ "$x $y" = 'I64.MIN -1' ] || echo "    Console.print(\"$x $y\", div($x, $y), rem($x, $y));"
             done
         done
         echo '    0 }'
@@ -59,9 +59,8 @@ table() {
     # shellcheck disable=SC2086
     clang -O1 -Wno-override-module "$out/$type.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c $flags -o "$out/$type"
     "$out/$type" > "$out/$type.out"
-    # I64.MIN / -1 has no proof, but its remainder does.
     awk 'NF == 4 && $1 != "[Axiom" {
-        if ($1 != "I64.MIN" || $2 != "-1") print "    " $1 " / " $2 " == " $3 ","
+        print "    " $1 " / " $2 " == " $3 ","
         print "    " $1 " % " $2 " == " $4 ","
     }' "$out/$type.out" > "$out/facts"
     test "$(wc -l < "$out/facts")" -gt 80
@@ -71,7 +70,7 @@ $(cat "$out/facts")
 }
 max=9223372036854775807
 table i64 I64.MIN -$max -7 -3 -2 -1 0 1 2 3 7 9223372036854775806 I64.MAX
-grep -Fqx 'I64.MIN -1 -9223372036854775808 0' "$out/i64.out"
+grep -Fqx 'I64.MIN 1 -9223372036854775808 0' "$out/i64.out"
 grep -Fqx -- '-7 2 -3 -1' "$out/i64.out"
 grep -Fqx -- '-7 -2 3 -1' "$out/i64.out"
 table u64 0 1 2 3 7 $max 9223372036854775808 18446744073709551614 18446744073709551615
@@ -84,10 +83,13 @@ proved identity "$f ensures |r| { r == x } { x / 7 * 7 + x % 7 }"
 proved remainder_sign "$f ensures |r| { r > -5, r < 5, r == 0 || (r < 0) == (x < 0) } { x % -5 }"
 failed remainder_positive "$f ensures |r| { r >= 0 } { x % 5 }"
 proved variable_divisor "$g requires { y > 0 } ensures |r| { r < y } { x % y }"
-proved remainder_minus_one "$f ensures |r| { r == 0 } { x % -1 }"
+proved remainder_minus_one "$f requires { x > I64.MIN } ensures |r| { r == 0 } { x % -1 }"
 proved guarded "$g ensures |r| { y != 0 || r == 0 } { if y == 0 || y == -1 { 0 } else { x / y } }"
 failed by_zero "$g ensures |r| { r == r } { x / y }"
 failed remainder_by_zero "$g ensures |r| { r == r } { x % y }"
+failed remainder_range "$f requires { x == I64.MIN } ensures |r| { r == 0 } { x % -1 }"
+failed remainder_variable "$g requires { y != 0 } ensures |r| { r == r } { x % y }"
+proved remainder_guarded "$g requires { y != 0, y != -1 || x != I64.MIN } ensures |r| { r == r } { x % y }"
 failed quotient_range "$f ensures |r| { r == r } { x / -1 }"
 failed quotient_wraps "$f requires { x == I64.MIN } ensures |r| { r > 0 } { x / -1 }"
 failed contract_by_zero "$g ensures |r| { r / y == r / y } { x }"
@@ -106,7 +108,7 @@ mixed='mixed signedness'
 h='fn f(x: i64, n: u64) -> i64 requires { n > 0, n < 9 }'
 check mixed_div 5 "$mixed" "$h ensures |r| { r <= 0 || x > 0 } { x / n }"
 check mixed_rem 5 "$mixed" "$h ensures |r| { r < 9 } { x % n }"
-check mixed_negation 5 "$mixed" "$h ensures |r| { r <= 0 } { -n }"
+check mixed_negation 3 'SIGN_MISMATCH' "$h ensures |r| { r <= 0 } { -n }"
 check mixed_compare 5 "$mixed" "$h ensures |r| { r < n } { -1 }"
 check mixed_count 5 "$mixed" 'fn f(v: Vec<u64>, k: i64) -> Vec<u64> ensures |r| { r.filter(|e| e < k).count() == 0 } { [] }'
 

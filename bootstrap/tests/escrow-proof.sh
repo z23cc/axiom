@@ -27,7 +27,7 @@ assume_equal() {
 }
 assume_equal clock 'ts == 0'
 assume_equal receipt '_id == 1'
-assume_equal clocks 'ts == Clock.now()'
+assume_equal clocks 'ts == Clock.unix_seconds()'
 assume_equal receipts '_id == AuditLog.record(payout, fee, ts)'
 
 expect() {

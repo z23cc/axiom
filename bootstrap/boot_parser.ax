@@ -424,6 +424,9 @@ fn parse_name_expr() -> u64
         if tok_is(meth, "view") && State[0].pure_ctx == 1 {
             refuse_old_form(meth, "VIEW", "no `view()` to read an element");
         }
+        if tok_is(name, "Clock") && (tok_is(meth, "now") || tok_is(meth, "now_ms") || tok_is(meth, "now_ns") || tok_is(meth, "elapsed_us")) {
+            refuse_old_form(meth, "CLOCK_NAME", "write `unix_seconds` for `now`, and `monotonic_ms`, `monotonic_ns` and `monotonic_us` for `now_ms`, `now_ns` and `elapsed_us`");
+        }
         let args = parse_list(31, "`,` or `)`");
         if tok_is(name, "Str") {
             refuse_text_function(name, meth, args);
@@ -758,6 +761,13 @@ fn precedence(op: u64) -> u64 {
     0
 }
 
+// A comparison without parentheses around it.
+fn is_comparison(nid: u64) -> bool
+    uses { AstNodes }
+{
+    AstNodes[nid].kind == 3 && AstNodes[nid].d != 1 && precedence(AstNodes[nid].a) == 3
+}
+
 fn parse_binary(level: u64) -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
@@ -767,6 +777,9 @@ fn parse_binary(level: u64) -> u64
     let mut lhs = parse_binary(level + 1);
     while precedence(peek_k()) == level {
         let op = bump();
+        if level == 3 && is_comparison(lhs) {
+            refuse(op, "chained comparisons: join separate comparisons with `&&` or use parentheses to compare a boolean result");
+        }
         let rhs = parse_binary(level + 1);
         check_grouping(op, lhs);
         check_grouping(op, rhs);
