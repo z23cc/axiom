@@ -112,6 +112,20 @@ edited insertion_check/stability 's/j <= i, i < v.len(), v.len() == old(v.len())
 edited insertion_check/stability 's/decreases { j }/decreases { i }/'
 unproven popped "$f ensures |r| { r.len() > 1 } {
     $loop invariant { i <= v.len(), v.len() > 1, v.len() == old(v.len()) } { v.pop(); i += 1; } v }"
+# Both loops have no invariants in the source. The inner one moves a gap through the sorted part.
+verified examples/quantifiers/ordered_sort.ax
+order() { edited quantifiers/ordered_sort "$1"; }
+order 's/v.get(j - 1) > v.get(j)/v.get(j - 1) < v.get(j)/'
+order 's/while j > 0 \&\& v.get(j - 1) > v.get(j)/while j > 1 \&\& v.get(j - 1) > v.get(j)/'
+order 's/while i < v.len()/while i + 1 < v.len()/'
+order 's/r\[k - 1\] <= r\[k\]/r[k - 1] < r[k]/'
+order 's/r\[k - 1\] <= r\[k\]/r[k - 1] >= r[k]/'
+order 's/r.len() == old(v.len())/r.len() == old(v.len()) + 1/'
+order 's/v.set(j, t);/v.set(j, t + 0); v.set(0, t);/'
+order 's/        i += 1;/        v.set(0, 7); i += 1;/'
+order 's/        i += 1;/        v.push(0); i += 2;/'
+order 's/j -= 1;/j -= 1; if j == 3 { break; }/'
+order 's/let mut j = i;/let mut j = i \/ 2;/'
 check old_local 3 'did not exist at the start' "$f ensures |r| { r.len() > 1 } {
     $loop invariant { i <= v.len(), v.len() > 1, v[0] == old(v[i]) } { i += 1; } v }"
 check old_local_range 3 'did not exist at the start' "$f ensures |r| { r.len() > 1 } {

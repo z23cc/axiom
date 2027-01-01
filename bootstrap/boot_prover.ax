@@ -1891,6 +1891,10 @@ fn same_term(x: u64, y: u64) -> bool
     if k == 6 || k == 200 {
         return same_term(AstNodes[x].a, AstNodes[y].a);
     }
+    if k == 110 || k == 111 {
+        return AstNodes[x].e == AstNodes[y].e && same_term(AstNodes[x].a, AstNodes[y].a)
+            && same_term(AstNodes[x].b, AstNodes[y].b) && same_term(AstNodes[x].c, AstNodes[y].c);
+    }
     k == 3 && AstNodes[x].a == AstNodes[y].a && same_term(AstNodes[x].b, AstNodes[y].b)
         && same_term(AstNodes[x].c, AstNodes[y].c)
 }
@@ -2402,6 +2406,99 @@ fn smt_proven_orders(fi: u64)
     }
 }
 
+// The loop whose body has this one, or 0.
+fn parent_loop(fi: u64, loop_id: u64) -> u64
+    uses { AstNodes, Fns }
+{
+    let mut nid = loop_id + 1;
+    while nid < Fns[fi].last_node {
+        if AstNodes[nid].kind == 14 && AstNodes[nid].e <= loop_id {
+            return nid;
+        }
+        nid += 1;
+    }
+    0
+}
+
+// An inner loop can keep what is true at the head of the outer one, and also its condition.
+fn guess_from_parent(fi: u64, loop_id: u64, parent: u64)
+    uses { AstNodes, ListItems, Fns }
+{
+    guess_parts(fi, loop_id, AstNodes[parent].a);
+    let mut cur = AstNodes[parent].c;
+    while cur != 0 {
+        let nid = ListItems[cur].node_id;
+        guess(loop_id, nid);
+        if AstNodes[nid].kind == 110 {
+            guess_gaps(fi, loop_id, nid);
+        }
+        cur = ListItems[cur].next;
+    }
+}
+
+fn guess_parts(fi: u64, loop_id: u64, cond: u64)
+    uses { AstNodes, ListItems, Fns }
+{
+    if AstNodes[cond].kind == 3 && AstNodes[cond].a == 70 {
+        guess_parts(fi, loop_id, AstNodes[cond].b);
+        guess_parts(fi, loop_id, AstNodes[cond].c);
+        return;
+    }
+    guess(loop_id, term_at_head(cond, loop_id, Fns[fi].slots, 0, 0, 0));
+}
+
+// The element at exactly the position `slot`, or 0.
+fn element_at(nid: u64, slot: u64) -> u64
+    uses { AstNodes, ListItems }
+{
+    let k = AstNodes[nid].kind;
+    if k == 101 || k == 113 {
+        let index = vec_index(nid);
+        if reads_slot(index, slot) {
+            return nid;
+        }
+        return element_at(index, slot);
+    }
+    if k == 6 {
+        return element_at(AstNodes[nid].a, slot);
+    }
+    if k != 3 {
+        return 0;
+    }
+    let left = element_at(AstNodes[nid].b, slot);
+    if left != 0 {
+        return left;
+    }
+    element_at(AstNodes[nid].c, slot)
+}
+
+// An insertion moves one element through a range of neighbors in order. At the position `x` of
+// that element the order has a gap, and its two neighbors are in order across the gap.
+fn guess_gaps(fi: u64, loop_id: u64, all: u64)
+    uses { AstNodes, ListItems, Fns }
+{
+    let low = AstNodes[all].a;
+    let high = AstNodes[all].b;
+    let each = AstNodes[all].c;
+    let binder = AstNodes[all].e;
+    let here = element_at(each, binder);
+    let mut w = AstNodes[loop_id].d;
+    while w != 0 {
+        let x = ListItems[w].node_id;
+        if AstNodes[x].ty == 2 && here != 0 {
+            let next = binary(40, x, literal(x, 1));
+            let wide = new_node(110, AstNodes[x].tok, low, binary(40, high, literal(x, 1)),
+                binary(71, binary(60, variable(x, binder), x), each));
+            AstNodes[wide].ty = 3;
+            AstNodes[wide].e = binder;
+            guess(loop_id, wide);
+            let across = term_at_head(each, loop_id, binder, x, here, term_at_head(here, loop_id, binder, next, 0, 0));
+            guess(loop_id, binary(71, binary(71, binary(62, x, low), binary(65, x, high)), across));
+        }
+        w = ListItems[w].next;
+    }
+}
+
 fn infer_invariants(fi: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
 {
@@ -2418,6 +2515,16 @@ fn infer_invariants(fi: u64)
             }
         }
         nid += 1;
+    }
+    // The node of an inner loop comes before the one of its outer loop.
+    while nid > Fns[fi].first_node {
+        nid -= 1;
+        if AstNodes[nid].kind == 14 && (AstNodes[nid].c == 0 || AstNodes[nid].c >= first_item) {
+            let parent = parent_loop(fi, nid);
+            if parent != 0 {
+                guess_from_parent(fi, nid, parent);
+            }
+        }
     }
     filter_invariants(fi, first_item);
 }
