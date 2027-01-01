@@ -497,7 +497,10 @@ fn sources(folder: &Path, found: &mut Vec<PathBuf>) {
         let path = entry.unwrap().path();
         if path.is_dir() {
             sources(&path, found);
-        } else if path.extension().is_some_and(|e| e == "ax") {
+        } else if [".ax", ".ax.in"]
+            .iter()
+            .any(|end| path.to_str().unwrap().ends_with(end))
+        {
             found.push(path);
         }
     }
@@ -511,10 +514,14 @@ fn every_program_of_the_repository_has_new_spellings() {
         sources(&root.join(folder), &mut files);
     }
     assert!(files.len() > 100);
+    let mut templates = 0;
     for path in files {
         let source = fs::read_to_string(&path).unwrap();
-        // Some examples show a mistake.
-        if parse_module(&source).is_ok() {
+        let is_template = path.extension().is_some_and(|e| e == "in");
+        templates += usize::from(is_template);
+        // Some examples show a mistake. `std_result` has the functions that the new spellings call.
+        let shows_old = path.ends_with("src/stdlib/std_result.ax");
+        if !shows_old && (is_template || parse_module(&source).is_ok()) {
             let fixed = respell(&source).unwrap();
             assert!(
                 fixed.applied.is_empty(),
@@ -524,6 +531,7 @@ fn every_program_of_the_repository_has_new_spellings() {
             );
         }
     }
+    assert!(templates > 0);
 }
 
 const OLD: &str = "module app;\nfn f(m: Map) -> () {} // keep\nfn main() -> u64 { 7 }\n";
@@ -564,7 +572,7 @@ fn an_old_spelling_is_an_error_whose_fix_applies() {
     let report = check(NEW, 0);
     assert!(report.get("syntax_warnings").is_none(), "{report}");
 
-    for command in [&["run"][..], &["build"], &["test", "main.ax"]] {
+    for command in [&["run"][..], &["build"], &["test"]] {
         let (out, err) = support::cli(OLD, command, 1);
         let text = format!("{out}{err}");
         assert!(
@@ -609,10 +617,25 @@ fn an_old_spelling_without_a_fix_is_a_warning() {
     assert!(out.contains("[SYNTAX_MAP_GET] main.ax:3:"), "{out}");
 }
 
+/// `v[0] = true` is an error, so the tool leaves this `set`, and the loader has to take it.
+#[test]
+fn an_old_spelling_that_the_tool_leaves_is_a_warning() {
+    let main = "fn main() -> u64 { let mut v = [5]; v.set(0, true); v[0] }";
+    let report = check(&format!("module app\n{main}\n"), 0);
+    let warnings = report["syntax_warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{report}");
+    assert_eq!(warnings[0]["code"], "SYNTAX_INDEX_SET");
+    assert!(warnings[0].get("quick_fix").is_none(), "{report}");
+
+    let both = main.replace("v[0] }", "v.get(0) }");
+    let report = check(&format!("module app\n{both}\n"), 1);
+    assert_eq!(report["tier0_diagnostics"][0]["code"], "SYNTAX_INDEX_GET");
+}
+
 #[test]
 fn a_folder_changes_only_with_write_and_lists_what_it_cannot_read() {
     let root = temp_folder();
-    support::write_files(&root, &[("a.ax", OLD), ("sub/b.ax", OLD), ("c.ax", NEW)]);
+    support::write_files(&root, &[("a.ax", OLD), ("sub/b.ax.in", OLD), ("c.ax", NEW)]);
     let fix = |flags: &[&str]| {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_axiom"));
         command.args(["fix", ".", "--syntax"]).args(flags);
@@ -629,7 +652,7 @@ fn a_folder_changes_only_with_write_and_lists_what_it_cannot_read() {
     let (code, out) = fix(&["--write"]);
     assert_eq!(code, Some(2), "{out}");
     assert!(out.contains("bad.ax:2:"), "{out}");
-    assert_eq!([read("a.ax"), read("sub/b.ax"), read("c.ax")], [NEW; 3]);
+    assert_eq!([read("a.ax"), read("sub/b.ax.in"), read("c.ax")], [NEW; 3]);
     fs::remove_dir_all(root).unwrap();
 }
 
