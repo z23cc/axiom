@@ -2,7 +2,7 @@ module v20_foundation_singularity
 
 // Axiom v2.0 "Foundation Singularity" Showcase:
 //   1. Zero-Leak Deterministic MVS Auto-Drop + Real Heap Telemetry (`Mem.live_allocs()`)
-//   2. True Generic Data Types (`Pair<A, B>`, `Option<T>`, `Result<T, E>`) + SoA `Vec<Point>`
+//   2. True Generic Data Types (`Pair<A, B>`, `Maybe<T>`, `Result<T, E>`) + SoA `Vec<Point>`
 //   3. Dynamic Function-Callback `HttpRouter.route_fn` executing live Axiom logic per request
 //   4. Pure-Axiom Native Q4_0 GGUF v3 (with KV metadata) + BPE `Tokenizer` 2-Layer LLM Decode
 
@@ -11,7 +11,7 @@ struct Pair<A, B> {
     second: B,
 }
 
-enum Option<T> {
+enum Maybe<T> {
     Some { val: T },
     None,
 }
@@ -26,10 +26,10 @@ struct Point {
     y: f64,
 }
 
-fn unwrap_opt(o: Option<u64>) -> u64 {
+fn unwrap_opt(o: Maybe<u64>) -> u64 {
     match o {
-        Option<u64>.Some as s => s.val,
-        Option<u64>.None => 0,
+        Maybe<u64>.Some as s => s.val,
+        Maybe<u64>.None => 0,
     }
 }
 
@@ -73,7 +73,7 @@ fn main() -> u64
 
     // 2. Generic Struct/Enum ADTs + Data-Oriented SoA `Vec<Point>`
     let pr: Pair<u64, f64> = new Pair<u64, f64> { first: 25, second: 1.5 };
-    let opt: Option<u64> = new Option<u64>.Some { val: pr.first + 17 };
+    let opt: Maybe<u64> = new Maybe<u64>.Some { val: pr.first + 17 };
     let res: Result<u64, u64> = new Result<u64, u64>.Ok { val: unwrap_opt(opt) };
     let adt_val: u64 = unwrap_res(res); // 42
 
