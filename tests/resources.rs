@@ -140,8 +140,8 @@ fn run_bytes_and_tok() -> u64 {
     let sub = b.slice(0, 3);
     let eq_ok: u64 = if sub.eq(prefix) { 1 } else { 0 };
     let sw_ok: u64 = if b.starts_with(prefix) { 1 } else { 0 };
-    let idx_o: i64 = b.find_byte(111, 0);
-    let idx_miss: i64 = b.find_byte(122, 0);
+    let idx_o = b.find_byte(111, 0);
+    let idx_miss = b.find_byte(122, 0);
     let byte_check: u64 = "Axiom".byte_at_or(0, 0) + b.get(5) + b.len();
 
     let mut tok = Tokenizer.new();
@@ -154,7 +154,7 @@ fn run_bytes_and_tok() -> u64 {
     let mut c = new Counter { val: 5 };
     c.inc();
 
-    let find_ok: u64 = if idx_o == 4 && idx_miss == -1 { 1 } else { 0 };
+    let find_ok: u64 = if idx_o.unwrap_or(0) == 4 && idx_miss.is_none() { 1 } else { 0 };
     // 1 + 1 + 1 + (65 + 33 + 6) + (0 + 1 + 2) + 1 + 15 = 126
     eq_ok + sw_ok + find_ok + byte_check + t0 + t1 + tok.vocab_size() + dec_ok + c.val
 }
@@ -985,12 +985,12 @@ fn run_json_bytes() -> u64 {
     b.push_u64_le(0x0102030405060708);
     b.push_u64_be(0x0807060504030201);
     let int_ok: u64 = if b.len() == 28
-        && b.read_u16_le(0) == 0x1234
-        && b.read_u16_be(2) == 0xABCD
-        && b.read_u32_le(4) == 0x11223344
-        && b.read_u32_be(8) == 0x55667788
-        && b.read_u64_le(12) == 0x0102030405060708
-        && b.read_u64_be(20) == 0x0807060504030201
+        && b.read_u16_le(0).unwrap_or(0) == 0x1234
+        && b.read_u16_be(2).unwrap_or(0) == 0xABCD
+        && b.read_u32_le(4).unwrap_or(0) == 0x11223344
+        && b.read_u32_be(8).unwrap_or(0) == 0x55667788
+        && b.read_u64_le(12).unwrap_or(0) == 0x0102030405060708
+        && b.read_u64_be(20).unwrap_or(0) == 0x0807060504030201
     {
         20
     } else {

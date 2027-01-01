@@ -2,7 +2,7 @@
 //! the type of a value, because of a closure or a type parameter, the engines stop with an error.
 use crate::engines;
 use crate::support;
-use engines::{ALL, ENGINES, agree_all, no_check, refused, runs};
+use engines::{ALL, ENGINES, agree_all, agree_in, no_check, refused, runs};
 use support::cli;
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
@@ -699,4 +699,73 @@ fn a_closure_cannot_put_a_wrong_value_into_a_vector() {
         let report = refused(&main_of(body), "TYPE_MISMATCH");
         assert!(report.contains(&format!("a `{vec}` holds ")), "{report}");
     }
+}
+
+#[test]
+fn a_name_for_a_narrow_type_stores_elements_in_as_few_bytes() {
+    const NAMES: &str = "type Byte = u8;
+type Octet = Byte;
+type Half = f32;
+type Single = Half;
+type Few = u8 where self < 100;
+struct Held { b: Vec<Octet>, n: u64 }
+struct Of<T> { v: Vec<T> }
+fn size(v: Vec<Byte>) -> u64 { v.byte_size() }
+fn same(v: Vec<u8>) -> Vec<Octet> { let mut w: Vec<Byte> = []; for x in v { w.push(x); } w }
+fn own<Byte>(x: Byte) -> u64 { let v: Vec<Byte> = [x]; v.byte_size() }";
+    let bytes = [
+        (
+            "let mut v: Vec<Byte> = []; v.push(7); v.push(200); v.byte_size() * 1000 + v[1]",
+            2200,
+        ),
+        ("let v: Vec<Octet> = [1, 2, 3]; size(v)", 3),
+        (
+            "let mut v: Vec<Byte> = Vec.with_capacity(4); v.push(7); v.byte_size()",
+            1,
+        ),
+        (
+            "let h = new Held { b: [1, 2], n: 5 }; h.b.byte_size() + h.n",
+            7,
+        ),
+        // As for `Of<u8>`: the elements of a `Vec<T>` take 8 bytes.
+        (
+            "let o: Of<Byte> = new Of<Byte> { v: [1, 2] }; o.v.byte_size()",
+            16,
+        ),
+        (
+            "let v: Vec<u8> = [4, 5]; let w = same(v); w.byte_size() * 10 + w[1]",
+            25,
+        ),
+        // The parameter `Byte` of the function is not the name of the program.
+        ("own(3)", 8),
+        // A name with a condition of its own is another type.
+        ("let v: Vec<Few> = [1, 2]; v.byte_size()", 16),
+    ];
+    agree_all(NAMES, "", &bytes);
+    let singles = [
+        ("let v: Vec<Half> = [0.1, 2.5]; v.byte_size()", 8),
+        (
+            "let mut v: Vec<Single> = []; v.push(0.1); if v[0] == 0.1 { 1 } else { v.byte_size() }",
+            4,
+        ),
+        (
+            "let v: Vec<Single> = [0.1]; let w: Vec<f32> = [0.1]; if v[0] == w[0] { 1 } else { 0 }",
+            1,
+        ),
+    ];
+    let source = engines::all_cases(NAMES, "", &singles);
+    runs(&source, ALL, "3");
+    runs(&source, &[&["run", "--jit"]], "3");
+    agree_in(
+        "module main
+import lib;
+fn main() -> u64 { let v: Vec<lib::Byte> = [1, 2]; v.byte_size() * 10 + lib::size(v) }",
+        &[(
+            "lib.ax",
+            "module lib
+pub type Byte = u8;
+pub fn size(v: Vec<Byte>) -> u64 { v.byte_size() }",
+        )],
+        22,
+    );
 }

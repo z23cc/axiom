@@ -1505,6 +1505,69 @@ impl Aliases {
     }
 }
 
+/// The names that a program gives to `u8` and `f32` without a condition of its own. A `Vec` stores
+/// these two in fewer bytes, so the name has to mean the same type there.
+struct PackedNames(BTreeMap<String, TypeExpr>);
+
+impl PackedNames {
+    fn of(m: &Module) -> Self {
+        let aliases = m.items.iter().filter_map(|item| match item {
+            Item::TypeAlias(td) if matches!(td.predicate, Expr::BoolLit(true, _)) => {
+                Some((td.name.as_str(), &td.base_ty))
+            }
+            _ => None,
+        });
+        let aliases: BTreeMap<_, _> = aliases.collect();
+        let is_packed = |name: &str| matches!(name, "u8" | "f32");
+        let packed = |name: &str| {
+            let mut ty = *aliases.get(name)?;
+            // An alias that names itself has no type.
+            for _ in 0..aliases.len() {
+                match ty {
+                    TypeExpr::Named(next) if is_packed(next) => return Some(ty.clone()),
+                    TypeExpr::Named(next) => ty = aliases.get(next.as_str())?,
+                    _ => break,
+                }
+            }
+            None
+        };
+        let names = aliases.keys().filter(|name| !is_packed(name));
+        PackedNames(
+            names
+                .filter_map(|name| Some(((*name).to_owned(), packed(name)?)))
+                .collect(),
+        )
+    }
+}
+
+impl Rewrite for PackedNames {
+    fn ty(&self, ty: &TypeExpr) -> TypeExpr {
+        subst_type_expr(ty, &self.0)
+    }
+
+    fn inside(&self, type_params: &[String]) -> Option<Box<dyn Rewrite>> {
+        let hides = |name: &String| type_params.contains(name);
+        self.0.keys().any(hides).then(|| {
+            let visible = self.0.iter().filter(|(name, _)| !hides(name));
+            let visible = visible.map(|(name, ty)| (name.clone(), ty.clone()));
+            Box::new(PackedNames(visible.collect())) as Box<dyn Rewrite>
+        })
+    }
+}
+
+/// Whether the program gives a name to `u8` or `f32`.
+pub(crate) fn names_packed_type(m: &Module) -> bool {
+    !PackedNames::of(m).0.is_empty()
+}
+
+/// Writes `u8` or `f32` for each name that the program gives to it.
+pub(crate) fn expand_packed_names(m: &mut Module) {
+    let names = PackedNames::of(m);
+    if !names.0.is_empty() {
+        map_module_types(m, &names);
+    }
+}
+
 pub fn subst_fn_types(f: &mut FnDef, subst: &BTreeMap<String, TypeExpr>) {
     map_fn_types(f, &|ty: &TypeExpr| subst_type_expr(ty, subst));
 }

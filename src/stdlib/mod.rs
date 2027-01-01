@@ -218,7 +218,8 @@ pub(crate) fn with_referenced_stdlib(m: &Module) -> Cow<'_, Module> {
 /// `with_referenced_stdlib`, and what is wrong with the uses of `Some(x)` and the like.
 pub(crate) fn linked_with_diagnostics(m: &Module) -> (Cow<'_, Module>, Vec<Diagnostic>) {
     let refs = referenced_items(m);
-    if refs.items.is_empty() && !refs.shorthand {
+    if refs.items.is_empty() && !refs.shorthand && !crate::opt::generic_types::names_packed_type(m)
+    {
         return (Cow::Borrowed(m), Vec::new());
     }
     let mut linked = m.clone();
@@ -229,6 +230,7 @@ pub(crate) fn linked_with_diagnostics(m: &Module) -> (Cow<'_, Module>, Vec<Diagn
 fn link(m: &mut Module, refs: Referenced) -> Vec<Diagnostic> {
     m.items.extend(refs.items);
     m.pure_modules.extend(refs.pure);
+    crate::opt::generic_types::expand_packed_names(m);
     if !refs.hidden.is_empty() {
         return refs.hidden;
     }
@@ -244,6 +246,7 @@ pub(crate) fn site_types(m: &Module) -> shorthand::Sites {
     let refs = referenced_items(m);
     let mut linked = m.clone();
     linked.items.extend(refs.items);
+    crate::opt::generic_types::expand_packed_names(&mut linked);
     shorthand::site_types(&mut linked)
 }
 

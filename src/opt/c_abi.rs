@@ -134,7 +134,7 @@ impl Declared {
     }
 }
 
-fn compact_type(name: &str) -> Option<(TypeExpr, CType)> {
+pub(crate) fn compact_type(name: &str) -> Option<(TypeExpr, CType)> {
     Some(match name {
         "u8" => (TypeExpr::U64, CType::U8),
         "u16" => (TypeExpr::U64, CType::U16),

@@ -1062,6 +1062,13 @@ impl Checker<'_> {
                 vec![],
             );
         }
+        if callee.origin_module.as_deref() == Some("<stdlib>/std_bytes")
+            && callee.name == "find_byte"
+            && let Some(Expr::IntLit(n, at)) = args.first().map(|arg| &arg.expr)
+            && let Some((message, suggestion)) = crate::opt::shorthand::no_byte(*n)
+        {
+            self.error("BYTE_RANGE", &f.name, *at, message, vec![suggestion]);
+        }
         let mode = this.map_or(ParamMode::Read, |param| param.mode);
         let operand = this.map(|_| self.operand_roots(receiver, receiver_ty, mode, env));
         let result = self.check_callable_invocation(
