@@ -245,6 +245,77 @@ if [ -n "${AXIOM:-}" ]; then
     diff -u "$out/expected" "$out/reference"
 fi
 
+# Handlers run on the threads of a server, after the scope of its router has ended.
+cat > "$out/web.ax" <<'AX'
+module web
+
+fn echo(param: str, body: str) -> str { Str.concat(param, Str.concat(":", body)) }
+fn size(_param: str, body: str) -> str {
+    let mut out = "";
+    let mut i: u64 = 0;
+    while i < 20 { out = Str.concat(out, body); i += 1; }
+    out
+}
+fn add(router: HttpRouter, path: str, handler: HttpHandler) -> unit uses { Net } { router.route_fn("POST", path, handler); }
+fn build() -> HttpRouter uses { Net } {
+    let router = HttpRouter.new();
+    add(router, "/size", size);
+    router.route_fn("POST", "/echo/:id", echo);
+    router.route("/fixed", "static");
+    router.route_method("POST", "/only", "posted");
+    router
+}
+fn main() -> u64 uses { Net, Console } {
+    let port = serve_it();
+    let mut i: u64 = 0;
+    while i < 3 {
+        arena {
+            Console.print(sanitize(Net.http_post("127.0.0.1", port, "/echo/42", "hi")));
+            Console.print(Str.len(sanitize(Net.http_post("127.0.0.1", port, "/size", "abcde"))));
+            Console.print(sanitize(Net.http_post("127.0.0.1", port, "/fixed", "")));
+            Console.print(sanitize(Net.http_post("127.0.0.1", port, "/only", "")));
+            Console.print(sanitize(Net.http_post("127.0.0.1", port, "/none", "x")));
+        }
+        i += 1;
+    }
+    let r = build();
+    let async_port = r.serve_async(0);
+    Console.print(sanitize(Net.http_post("127.0.0.1", async_port, "/echo/a", "b")), async_port > 0);
+    Console.print("closed", Str.len(sanitize(Net.http_post("127.0.0.1", 1, "/", ""))));
+    7
+}
+fn serve_it() -> u64 uses { Net } { let r = build(); r.serve(0) }
+AX
+"$compiler" --llvm "$out/web.ax" "$out/web.ll" > "$out/log" || { cat "$out/log" >&2; exit 1; }
+build web runtime/ax_net.c runtime/ax_hal.c
+"$out/web" > "$out/actual" 2> "$out/web.err"
+{
+    for turn in 1 2 3; do printf '%s\n' 42:hi 100 static posted 'Not Found'; done
+    printf '%s\n' 'a:b true' 'closed 0' '[Axiom Stage-1 Native] 7'
+} > "$out/expected"
+diff -u "$out/expected" "$out/actual"
+if [ -n "${AXIOM:-}" ]; then
+    "$AXIOM" build "$out/web.ax" --target native --no-cache -o "$out/rust" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
+    "$out/rust" 2> /dev/null | sed '$s/^\[Axiom Native\]/[Axiom Stage-1 Native]/' > "$out/reference"
+    diff -u "$out/expected" "$out/reference"
+fi
+
+"$compiler" --llvm examples/ledger/native.ax "$out/native.ll" > "$out/log" || { cat "$out/log" >&2; exit 1; }
+build native runtime/ax_net.c runtime/ax_hal.c
+"$out/native" > "$out/actual"
+echo '[Axiom Stage-1 Native] 42' > "$out/expected"
+diff -u "$out/expected" "$out/actual"
+
+# A program with its own HttpRouter does not get the one of the library.
+cat > "$out/own.ax" <<'AX'
+module own
+
+struct HttpRouter { port: u64 }
+fn main() -> u64 { let r = new HttpRouter { port: 9 }; r.port }
+AX
+"$compiler" --llvm "$out/own.ax" "$out/own.ll" > "$out/log" || { cat "$out/log" >&2; exit 1; }
+if grep -Fq axiom_http_router "$out/own.ll"; then echo 'std_http is in a program that does not use it' >&2; exit 1; fi
+
 # reject NAME DECLARATIONS STAGE1_EXIT STAGE1_TEXT RUST_CODE
 # The code is '-' if Rust accepts the program, and 'proof' if only its proof fails.
 reject() {
@@ -318,10 +389,31 @@ reject drop_mut 'impl Drop for Count { fn drop(mut self) { } }' 2 'requires exac
 reject drop_more 'impl Drop for Count { fn drop(self) { } fn more(self) { } }' 2 'requires exactly `fn drop(self)`' INVALID_DROP_IMPL
 reject drop_none 'impl Drop for Count { }' 2 'requires exactly `fn drop(self)`' INVALID_DROP_IMPL
 
+# A handler is the name of a pure fn(str, str) -> str.
+router='let r = HttpRouter.new(); r.route_fn("GET", "/", '
+good='fn good(p: str, b: str) -> str { b }'
+reject handler_params "fn h(p: str) -> str { p } fn bad() uses { Net } { $router h); }" 3 'expected a fn(str, str) -> str handler' ROUTE_FN_SIGNATURE_MISMATCH
+reject handler_type "fn h(p: str, b: u64) -> str { p } fn bad() uses { Net } { $router h); }" 3 'expected a fn(str, str) -> str handler' ROUTE_FN_SIGNATURE_MISMATCH
+reject handler_result "fn h(p: str, b: str) -> u64 { 1 } fn bad() uses { Net } { $router h); }" 3 'expected a fn(str, str) -> str handler' ROUTE_FN_SIGNATURE_MISMATCH
+reject handler_unknown "fn bad() uses { Net } { $router nope); }" 3 'unknown handler' ROUTE_FN_UNKNOWN_HANDLER
+reject handler_value "fn bad() uses { Net } { $router \"x\"); }" 3 'expected a named handler' ROUTE_FN_INVALID_HANDLER
+reject handler_local "$good fn bad() uses { Net } { let good = \"x\"; $router good); }" 3 'is not a handler parameter' ROUTE_FN_INVALID_HANDLER
+reject handler_hidden_effect "fn h(p: str, b: str) -> str uses { Console } { Console.print(b); b } fn bad() uses { Net } { $router h); }" 3 'must be pure' UNDECLARED_EFFECT
+reject handler_table "table Hits { n: u64 } fn h(p: str, b: str) -> str uses { Hits } { let k = Hits.insert(1); b } fn bad() uses { Net, Hits } { $router h); }" 3 'must be pure' -
+reject handler_contract "fn h(p: str, b: str) -> str requires { 1 == 1 } { b } fn bad() uses { Net } { $router h); }" 3 'must be pure' -
+reject handler_copy 'fn bad(h: HttpHandler) { let g = h; }' 3 'can only be called or forwarded' -
+reject handler_return 'fn bad(h: HttpHandler) -> HttpHandler { h }' 2 'can only be a parameter' -
+reject router_effect "$good fn bad() { $router good); }" 3 'needs an effect' UNDECLARED_EFFECT
+reject router_copy 'fn bad() uses { Net } { let r = HttpRouter.new(); let s = r; }' 3 "$one" DROP_ALIAS
+reject router_raw 'fn bad(r: HttpRouter) -> Ptr { r.raw }' 3 'cannot access private field' PRIVATE_FIELD_ACCESS
+reject router_extern 'fn bad(p: Ptr) uses { Net, Ffi } { axiom_http_router_drop(p); HttpRouter.new(); }' 3 'cannot access private symbol' PRIVATE_SYMBOL_ACCESS
+reject post_effect 'fn bad() { let s = Net.http_post("127.0.0.1", 1, "/", ""); }' 3 'needs an effect' UNDECLARED_EFFECT
+reject post_tainted 'fn bad() -> str uses { Net } { Net.http_post("127.0.0.1", 1, "/", "") }' 3 'found Tainted<str>' RETURN_TYPE_MISMATCH
+
 # Neither foreign code nor a destructor has a meaning in a proof.
 reject proof_extern "fn bad(x: u64) -> u64 uses { Ffi } ensures |r| { r == x } { let n = res_live(); x }" 5 'UNPROVEN `bad`' -
 reject proof_ptr 'fn bad(p: Ptr, x: u64) -> u64 ensures |r| { r == x } { x }' 5 'UNPROVEN `bad`' -
 reject proof_drop 'struct Plain { n: u64 } impl Drop for Plain { fn drop(self) { let x = 1 / self.n; } } fn bad() -> u64 ensures |r| { r == 0 } { let p = new Plain { n: 0 }; p.n }' \
     5 'UNPROVEN `bad`' proof
 
-echo 'PASS external signatures, opaque pointers, tainted results and single release of resources'
+echo 'PASS external signatures, opaque pointers, tainted results, single release of resources and HTTP handlers'

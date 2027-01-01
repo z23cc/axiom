@@ -1079,7 +1079,7 @@ fn check_provable(fi: u64, prefix: u64) -> bool
         unproven(fi, ": struct contracts require only u64 fields");
     }
     if has_foreign(fi) {
-        unproven(fi, ": the self-hosted prover cannot use Ptr or Tainted values");
+        unproven(fi, ": the self-hosted prover cannot use Ptr, Tainted or handler values");
     }
     if !Fns[fi].has_contract {
         check_signed_proof(fi);

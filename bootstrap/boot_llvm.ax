@@ -432,7 +432,7 @@ fn emit_print(nid: u64)
 fn emit_value_type(ty: u64)
     uses { AstNodes, Out }
 {
-    if ty == 9 {
+    if ty == 9 || ty == handler_type() {
         Out.str("ptr");
     } else if is_state_type(ty) {
         emit_value_type(AstNodes[state_def(ty)].d);
@@ -1019,14 +1019,14 @@ fn emit_c_type(ty: u64)
 
 // C leaves the other bits of a small argument or result undefined.
 fn emit_extern_call(def: u64, args: u64) -> u64
-    uses { State, Tokens, AstNodes, CallTmps, Out }
+    uses { State, Tokens, Types, AstNodes, Fns, CallTmps, Out }
 {
     let mut cur = args;
     while cur != 0 {
         let ty = CallTmps[cur].ty;
         if ty == 3 {
             CallTmps[cur].tmp_id = emit_cast("trunc i64 ", CallTmps[cur].tmp_id, " to i1\n");
-        } else if ty != 2 && ty != 7 {
+        } else if ty == 4 || ty == 17 {
             CallTmps[cur].tmp_id = emit_ptr(CallTmps[cur].tmp_id);
         }
         cur = CallTmps[cur].next;
@@ -1053,7 +1053,11 @@ fn emit_extern_call(def: u64, args: u64) -> u64
             Out.str(" zeroext");
         }
         Out.str(" ");
-        emit_tmp(CallTmps[cur].tmp_id);
+        if CallTmps[cur].fn_ref != 0 {
+            emit_fn_name(CallTmps[cur].fn_ref - 1);
+        } else {
+            emit_tmp(CallTmps[cur].tmp_id);
+        }
         cur = CallTmps[cur].next;
     }
     Out.str(") nobuiltin\n");
@@ -1800,6 +1804,7 @@ fn emit_llvm_prelude()
     Out.str("declare void @axiom_vec_drop(ptr)\n");
     Out.str("declare void @axiom_vec_u8_drop(ptr)\n");
     Out.str("declare void @axiom_fault(i32) noreturn\n");
+    Out.str("declare void @axiom_program_end()\n");
     Out.str("@.s1_fmt = private unnamed_addr constant [29 x i8] c\"[Axiom Stage-1 Native] %llu\\0A\\00\"\n");
     Out.str("@.s1_signed_fmt = private unnamed_addr constant [29 x i8] c\"[Axiom Stage-1 Native] %lld\\0A\\00\"\n");
     Out.str("@.s1_i64 = private unnamed_addr constant [5 x i8] c\"%lld\\00\"\n");
@@ -1884,7 +1889,7 @@ fn emit_llvm_module() -> u64
     }
     Out.str("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n  call void @axiom_io_set_args(i32 %argc, ptr %argv)\n  %res = call i64 ");
     emit_fn_name(main_fi);
-    Out.str("()\n  call i32 (ptr, ...) @printf(ptr ");
+    Out.str("()\n  call void @axiom_program_end()\n  call i32 (ptr, ...) @printf(ptr ");
     if Fns[main_fi].ret == 7 {
         Out.str("@.s1_signed_fmt");
     } else {

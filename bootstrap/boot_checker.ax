@@ -147,7 +147,7 @@ fn is_builtin_name(tok: u64) -> bool
     let ty = declared_type(tok);
     tok_is(tok, "Console") || tok_is(tok, "Range") || tok_is(tok, "Some") || tok_is(tok, "None")
         || tok_is(tok, "Result") || tok_is(tok, "Ok") || tok_is(tok, "Err")
-        || tok_is(tok, "Option") || (ty >= 2 && ty <= 7) || ty == 17 || tok_is(tok, "Drop")
+        || tok_is(tok, "Option") || (ty >= 2 && ty <= 7) || ty == 17 || ty == handler_type() || tok_is(tok, "Drop")
         || tok_is(tok, "Ffi") || tok_is(tok, "AuditLog") || tok_is(tok, "Tainted")
 }
 
@@ -429,6 +429,42 @@ fn check_callback(arg: u64)
     AstNodes[arg].ty = 9;
 }
 
+// A server calls the handler from its own threads, at any time after this. So
+// it may have no effects: tables have no locks. It needs no wrapper, because C
+// passes an address in the same register as an i64.
+fn check_handler(arg: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Params, Fns, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[arg].tok;
+    if AstNodes[arg].kind != 2 {
+        refuse(tok, "expected a named handler or a handler parameter");
+    }
+    let sy1 = sym_lookup(tok);
+    if sy1 != 0 {
+        if SymTab[sy1 - 1].ty != handler_type() {
+            refuse_name(tok, "", " is not a handler parameter");
+        }
+        AstNodes[arg].e = SymTab[sy1 - 1].slot;
+    } else {
+        let fi1 = fn_lookup(tok);
+        if fi1 == 0 {
+            refuse_name(tok, "unknown handler ", "");
+        }
+        let fi = fi1 - 1;
+        let first = Fns[fi].param_head;
+        if Fns[fi].is_gpu || Fns[fi].generic_def != 0 || Fns[fi].param_count != 2 || Params[first].ty != 4
+            || Params[Params[first].next].ty != 4 || Fns[fi].ret != 4 {
+            refuse_name(tok, "expected a fn(str, str) -> str handler, found ", "");
+        }
+        if Fns[fi].uses_head != 0 || Fns[fi].has_contract {
+            refuse_name(tok, "handler ", " must be pure and have no contracts");
+        }
+        AstNodes[arg].kind = 71;
+        AstNodes[arg].e = fi;
+    }
+    AstNodes[arg].ty = handler_type();
+}
+
 fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
@@ -448,6 +484,8 @@ fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64) ->
         }
         if Params[p].ty == 9 {
             check_callback(arg);
+        } else if Params[p].ty == handler_type() {
+            check_handler(arg);
         } else if is_state_type(Params[p].ty) {
             check_move(arg, Params[p].ty);
         } else if Params[p].ty == 8 {
@@ -1880,7 +1918,7 @@ fn expr_type(nid: u64) -> u64
         }
         return 2;
     }
-    if SymTab[sy].ty == 9 {
+    if SymTab[sy].ty == 9 || SymTab[sy].ty == handler_type() {
         refuse_name(tok, "callback ", " can only be called or forwarded");
     }
     if is_state_type(SymTab[sy].ty) {
@@ -2274,7 +2312,7 @@ fn has_foreign(fi: u64) -> bool
     }
     let mut p = Fns[fi].param_head;
     while p != 0 {
-        if Params[p].ty == 17 || (Params[p].ty != 19 && is_tainted_type(Params[p].ty)) {
+        if Params[p].ty == 17 || Params[p].ty == handler_type() || (Params[p].ty != 19 && is_tainted_type(Params[p].ty)) {
             return true;
         }
         p = Params[p].next;
@@ -2370,7 +2408,7 @@ fn check_fn(fi: u64)
         let name = ListItems[cur].node_id;
         check_durable_use(name);
         if table_lookup(name) == 0 && !tok_is(name, "Console") && !is_method_effect(name)
-            && !tok_is(name, "Ffi") && !tok_is(name, "AuditLog") && !tok_is(name, "Net") {
+            && !tok_is(name, "Ffi") && !tok_is(name, "AuditLog") {
             refuse_name(name, "effect ", " is not in the self-hosted subset");
         }
         cur = ListItems[cur].next;
@@ -2435,6 +2473,7 @@ fn reserved_symbol(tok: u64) -> bool
     let text = State[0].text;
     Str.eq_slice(text, Tokens[tok].start, 3, "s1_") || Str.eq_slice(text, Tokens[tok].start, 2, "__")
         || tok_is(tok, "main") || tok_is(tok, "printf") || tok_is(tok, "axiom_fault")
+        || tok_is(tok, "axiom_program_end")
         || tok_is(tok, "axiom_realloc_aligned") || tok_is(tok, "axiom_io_set_args")
         || tok_is(tok, "axiom_arena_enter") || tok_is(tok, "axiom_arena_exit")
         || tok_is(tok, "axiom_vec_drop") || tok_is(tok, "axiom_vec_u8_drop")
@@ -2461,7 +2500,7 @@ fn check_extern(ext: u64)
     while cur != 0 {
         let need = ListItems[cur].node_id;
         if !tok_is(need, "Console") && !is_method_effect(need) && !tok_is(need, "Ffi")
-            && !tok_is(need, "AuditLog") && !tok_is(need, "Net") {
+            && !tok_is(need, "AuditLog") {
             refuse_name(need, "effect ", " is not in the self-hosted subset");
         }
         cur = ListItems[cur].next;
@@ -2664,7 +2703,7 @@ fn check_backend(backend: u64)
             refuse_name(Fns[fi].name_tok, "", " has a Vec<u64> parameter: use --llvm");
         }
         if backend != 0 && has_foreign(fi) {
-            refuse_name(Fns[fi].name_tok, "", " has a Ptr or Tainted value: use --llvm");
+            refuse_name(Fns[fi].name_tok, "", " has a Ptr, Tainted or handler value: use --llvm");
         }
         if backend != 0 && has_i64(fi) {
             refuse(Fns[fi].name_tok, "i64 is not in the subset of this backend: use --llvm");

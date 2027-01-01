@@ -680,16 +680,16 @@ fn owner_live(owner: u64) -> bool
     true
 }
 
-// As in Stage-0, an unused item of std_json is not part of the program. Most of
-// the module is outside of the subset. Everything that is reachable is checked.
-// No other module is pruned, and neither is std_json as the program itself.
-fn link_library()
+// As in Stage-0, an unused item of std_json or std_http is not part of the
+// program. Most of these modules is outside of the subset. Everything that is
+// reachable is checked. No other module is pruned, nor the program itself.
+fn link_library(name: str)
     uses { State, LoadedMods, Tokens, LibraryItems }
 {
     LibraryItems.clear();
     let mut mi: u64 = 1;
     while mi < LoadedMods.len()
-        && !Str.eq_slice(State[0].text, LoadedMods[mi].name_start, LoadedMods[mi].name_len, "std_json") {
+        && !Str.eq_slice(State[0].text, LoadedMods[mi].name_start, LoadedMods[mi].name_len, name) {
         mi += 1;
     }
     if mi >= LoadedMods.len() {
@@ -840,7 +840,11 @@ fn secret_type(label: u64) -> u64 {
 }
 
 fn is_secret_type(ty: u64) -> bool {
-    ty >= secret_type(0) && ty < 1152921504606846976
+    ty >= secret_type(0) && ty < handler_type()
+}
+
+fn handler_type() -> u64 {
+    1152921504606846976
 }
 
 fn tainted_type(ty: u64) -> u64 {
@@ -1024,7 +1028,7 @@ fn parse_signature_type(free_fn: bool) -> u64
             if free_fn && is_state_type(ty) {
                 return parse_state_type(tok);
             }
-            if !Types[i].in_signature && !(free_fn && (is_enum_type(ty) || is_struct_type(ty) || ty == 17)) {
+            if !Types[i].in_signature && !(free_fn && (is_enum_type(ty) || is_struct_type(ty) || ty == 17 || ty == handler_type())) {
                 refuse_name(tok, "", " may not be the type of this parameter, result or column in the self-hosted subset");
             }
             return ty;
@@ -1696,7 +1700,7 @@ fn parse_value_type(self_ty: u64) -> u64
     if is_struct_type(self_ty) && peek_k() == 20 {
         let tok = State[0].pos;
         let ty = type_code(tok);
-        free_fn = is_struct_type(ty) || is_enum_type(ty) || ty == 17 || tok_is(tok, "Tainted")
+        free_fn = is_struct_type(ty) || is_enum_type(ty) || ty == 17 || ty == handler_type() || tok_is(tok, "Tainted")
             || tok_is(tok, "Option") || tok_is(tok, "Result");
     }
     parse_signature_type(free_fn)
@@ -1856,7 +1860,12 @@ fn parse_result(self_ty: u64, binder: u64) -> u64
             let _type = bump();
             return 8;
         }
-        return parse_value_type(self_ty);
+        let result = State[0].pos;
+        let ty = parse_value_type(self_ty);
+        if ty == handler_type() {
+            refuse(result, "a handler can only be a parameter in the self-hosted subset");
+        }
+        return ty;
     }
     1
 }
@@ -2163,8 +2172,8 @@ fn parse_extern(mi: u64)
     let ret = parse_result(0, 0);
     let mut p = params;
     while p != 0 {
-        if !is_foreign_type(Params[p].ty) {
-            refuse(Params[p].name_tok, "an external function takes only u64, i64, bool, str and Ptr in the self-hosted subset");
+        if !is_foreign_type(Params[p].ty) && Params[p].ty != handler_type() {
+            refuse(Params[p].name_tok, "an external function takes only u64, i64, bool, str, Ptr and HttpHandler in the self-hosted subset");
         }
         p = Params[p].next;
     }
@@ -2205,7 +2214,8 @@ fn parse_all()
     let _l0 = ListItems.insert(0, 0);
     let _p0 = Params.insert(0, false, 0, 0);
     index_exports();
-    link_library();
+    link_library("std_http");
+    link_library("std_json");
     register_nominal_types(80);
     register_nominal_types(29);
     register_typestates();
