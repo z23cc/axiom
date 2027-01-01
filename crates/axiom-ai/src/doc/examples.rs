@@ -8,7 +8,7 @@ pub(crate) fn is_axiom(info: &str) -> bool {
     })
 }
 
-pub(crate) fn visible_line(line: &str) -> Option<&str> {
+pub fn visible_line(line: &str) -> Option<&str> {
     let text = line.trim_start();
     if text == "#" || text.starts_with("# ") {
         None
@@ -19,7 +19,7 @@ pub(crate) fn visible_line(line: &str) -> Option<&str> {
     }
 }
 
-pub(crate) fn executable_line(line: &str) -> &str {
+pub fn executable_line(line: &str) -> &str {
     visible_line(line).unwrap_or_else(|| {
         let setup = &line.trim_start()[1..];
         setup.strip_prefix(' ').unwrap_or(setup)

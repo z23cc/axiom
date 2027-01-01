@@ -12,13 +12,13 @@ mod items;
 mod merge;
 mod normalize;
 pub(crate) use normalize::normalize;
-pub(crate) mod policy;
+pub mod policy;
 pub mod protocol;
 mod reads;
 mod recovery;
 mod rename;
 #[cfg(unix)]
-pub(crate) mod runner;
+pub mod runner;
 mod snapshot;
 #[cfg(unix)]
 mod storage;

@@ -73,7 +73,7 @@ fn request_tests(
     Ok(report)
 }
 
-pub(crate) fn serve(sandbox: bool) -> std::io::Result<()> {
+pub fn serve(sandbox: bool) -> std::io::Result<()> {
     worker::serve(|request| {
         serde_json::to_string(&run(request, sandbox)).expect("JSON test result")
     })

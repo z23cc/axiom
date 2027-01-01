@@ -99,7 +99,7 @@ pub fn verify_package_manifest(dir: &Path) -> Result<PackageAuditReport, String>
     verify_resolved(dir, resolution.as_ref())
 }
 
-pub(crate) fn verify_resolved(
+pub fn verify_resolved(
     dir: &Path,
     resolution: Option<&Resolution>,
 ) -> Result<PackageAuditReport, String> {

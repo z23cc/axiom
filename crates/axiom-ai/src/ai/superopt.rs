@@ -252,7 +252,7 @@ fn extract_module_spec_text(m: &Module, csg: &SemanticGraph) -> (String, usize, 
 }
 
 /// The text and the program of the file `path`.
-pub(crate) fn read_module(path: &Path) -> Result<(String, Module), String> {
+pub fn read_module(path: &Path) -> Result<(String, Module), String> {
     let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
     match parse_module(&src) {
         Ok(m) => Ok((src, m)),

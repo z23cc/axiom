@@ -1,10 +1,10 @@
 //! Axiom — An AI-Native, Proof-Carrying, Multi-Target Programming Language.
 
-pub mod ai;
+pub use axiom_ai::ai;
 pub mod backend;
 pub mod bench;
 pub mod cli;
-pub mod doc;
+pub use axiom_ai::doc;
 pub use axiom_core::frontend;
 pub mod opt;
 pub mod runtime;

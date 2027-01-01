@@ -1,7 +1,7 @@
 mod advice;
 mod audit_diff;
 mod docs;
-pub(crate) mod holes;
+pub mod holes;
 mod inputs;
 mod nav;
 mod profile;
@@ -76,7 +76,7 @@ impl FullCheckReport {
     }
 
     /// Runs the functions that are proven. `m` is the module of this report.
-    pub(crate) fn recheck(&mut self, m: &Module) {
+    pub fn recheck(&mut self, m: &Module) {
         self.rechecks = recheck::recheck(m, &mut self.tier1);
         for check in &self.rechecks {
             if let recheck::RecheckResult::Contradicts(test) = &check.result {
@@ -100,7 +100,7 @@ pub fn analyze_source(src: &str) -> Result<FullCheckReport, String> {
 /// A successful run or unsigned build does not need the formatted text,
 /// dependencies or content hashes of each symbol. Keep identical checks and
 /// materialize the graph only for reports and certificates.
-pub(crate) struct Verification {
+pub struct Verification {
     pub tier0: CheckResult,
     pub tier1: Vec<FnVerification>,
 }
@@ -123,7 +123,7 @@ impl Verification {
         )
     }
 
-    pub(crate) fn check(m: &Module) -> Self {
+    pub fn check(m: &Module) -> Self {
         let (tier0, linked) = crate::check::check_and_link(m);
         let tier1 = if !tier0.has_errors() {
             verify_linked(linked)
@@ -133,11 +133,11 @@ impl Verification {
         Self { tier0, tier1 }
     }
 
-    pub(crate) fn allows_codegen(&self) -> bool {
+    pub fn allows_codegen(&self) -> bool {
         allows_codegen(&self.tier0, &self.tier1)
     }
 
-    pub(crate) fn into_report(self, m: &Module) -> FullCheckReport {
+    pub fn into_report(self, m: &Module) -> FullCheckReport {
         FullCheckReport {
             module_name: m.name.clone(),
             csg: SemanticGraph::build(m),
@@ -680,7 +680,7 @@ pub struct McpState {
 }
 
 /// Accepts a program without errors in Tier 0. The interpreter relies on it.
-pub(crate) fn accept(module: &Module) -> Result<(), String> {
+pub fn accept(module: &Module) -> Result<(), String> {
     let report = check_module(module);
     let errors = report.diagnostics.iter().filter(|d| d.severity == "ERROR");
     let errors: Vec<String> = errors

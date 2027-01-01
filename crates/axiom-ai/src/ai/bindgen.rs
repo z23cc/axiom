@@ -128,7 +128,7 @@ pub fn bindgen_c_header_with_opts(
     bindgen_with_clang_flags(header_src, module_name, pkg_config, folder, &[])
 }
 
-pub(crate) fn bindgen_with_clang_flags(
+pub fn bindgen_with_clang_flags(
     header_src: &str,
     module_name: &str,
     pkg_config: Option<&str>,

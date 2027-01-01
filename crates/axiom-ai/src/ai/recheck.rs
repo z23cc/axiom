@@ -48,7 +48,7 @@ pub enum RecheckResult {
 
 /// Runs the functions that are proven in `rows`, which are about `m`. The row of a function with a
 /// run that breaks its contract gets the status `ProofFailed`.
-pub(crate) fn recheck(m: &Module, rows: &mut [FnVerification]) -> Vec<Recheck> {
+pub fn recheck(m: &Module, rows: &mut [FnVerification]) -> Vec<Recheck> {
     let is_proven = |v: &FnVerification| v.status == VerifyStatus::Proven;
     if !rows.iter().any(is_proven) {
         return Vec::new();
@@ -334,7 +334,7 @@ fn recheck_row<'m>(
 }
 
 impl Recheck {
-    pub(crate) fn human(&self) -> String {
+    pub fn human(&self) -> String {
         match &self.result {
             RecheckResult::Agrees => format!("{} runs agree with the proof", self.runs),
             RecheckResult::Contradicts(test) => {
@@ -352,7 +352,7 @@ impl Recheck {
 }
 
 /// The rechecks as a JSON array.
-pub(crate) fn render_json(rechecks: &[Recheck]) -> String {
+pub fn render_json(rechecks: &[Recheck]) -> String {
     let rows = rechecks.iter().map(|r| {
         let (result, reason, test) = match &r.result {
             RecheckResult::Agrees => ("AGREES", None, None),
@@ -380,7 +380,7 @@ mod tests {
     use RecheckResult::{Agrees, Contradicts, NotRun};
     use VerifyStatus::{ProofFailed, Proven};
 
-    include!("../../tests/support/proof_cases.rs");
+    include!("../../../../tests/support/proof_cases.rs");
 
     fn check(source: &str, inject: bool) -> (FnVerification, Recheck) {
         let m = parse_module(source).unwrap();

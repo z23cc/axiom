@@ -29,10 +29,10 @@ impl Pending {
 /// Connections share the first successfully opened or restored workspace.
 #[derive(Clone, Default)]
 pub struct SessionHub {
-    pub(crate) allow_tests: bool,
-    pub(crate) require_tests: bool,
-    pub(crate) policy: super::policy::CommitPolicy,
-    pub(crate) sandbox: bool,
+    pub allow_tests: bool,
+    pub require_tests: bool,
+    pub policy: super::policy::CommitPolicy,
+    pub sandbox: bool,
     workspace: Arc<OnceLock<Workspace>>,
     pending: Arc<Pending>,
     unguarded_tests: Arc<Mutex<()>>,
@@ -480,7 +480,7 @@ impl Sessions {
             .ok_or_else(|| format!("unknown session '{name}'"))
     }
 
-    pub(crate) fn handle_line(&mut self, line: &[u8]) -> Value {
+    pub fn handle_line(&mut self, line: &[u8]) -> Value {
         match serde_json::from_slice(line) {
             Ok(request) => self.handle(&request),
             Err(err) => error("invalid_request", err),

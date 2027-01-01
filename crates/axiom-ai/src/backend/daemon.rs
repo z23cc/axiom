@@ -237,7 +237,7 @@ pub fn run_sessions(socket_path: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-pub(crate) fn run_sessions_with_hub(
+pub fn run_sessions_with_hub(
     socket_path: &Path,
     hub: crate::ai::semantic::protocol::SessionHub,
 ) -> Result<(), String> {

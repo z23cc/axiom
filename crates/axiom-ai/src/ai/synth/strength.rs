@@ -442,7 +442,7 @@ pub fn assess(m: &Module, proofs: &[FnVerification]) -> Vec<Assessment> {
 
 /// Preserve the existing JSON schema and the cost of ordinary checks unless
 /// the caller explicitly requested the additional queries.
-pub(crate) fn append_json(mut json: String, rows: Option<&[Assessment]>) -> String {
+pub fn append_json(mut json: String, rows: Option<&[Assessment]>) -> String {
     if let Some(rows) = rows {
         json.truncate(json.rfind('}').expect("report is a JSON object"));
         write!(
@@ -455,7 +455,7 @@ pub(crate) fn append_json(mut json: String, rows: Option<&[Assessment]>) -> Stri
     json
 }
 
-pub(crate) fn human(rows: &[Assessment]) -> String {
+pub fn human(rows: &[Assessment]) -> String {
     let mut out = String::new();
     for row in rows {
         let name = &row.function;

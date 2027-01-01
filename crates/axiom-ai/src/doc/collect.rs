@@ -21,7 +21,7 @@ fn kind(item: &Item) -> &'static str {
     }
 }
 
-pub(crate) fn anchor(name: &str) -> String {
+pub fn anchor(name: &str) -> String {
     let mut id = String::new();
     for byte in name.bytes() {
         if byte.is_ascii_alphanumeric() || byte == b'_' {
@@ -59,7 +59,7 @@ pub fn workspace(
 }
 
 // Keep empty sections and source order for HTML, including consecutive impl blocks.
-pub(crate) fn modules<'a>(
+pub fn modules<'a>(
     ws: &'a LoadedWorkspace,
     library: Option<&str>,
     public_only: bool,

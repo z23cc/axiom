@@ -9,7 +9,7 @@ pub mod metadata;
 pub mod packages;
 pub mod quality;
 pub mod query;
-pub(crate) mod relations;
+pub mod relations;
 pub mod search;
 pub mod verification;
 

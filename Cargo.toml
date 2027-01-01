@@ -9,6 +9,7 @@ members = [
     "crates/axiom-wasm",
     "crates/axiom-llvm",
     "crates/axiom-direct",
+    "crates/axiom-ai",
 ]
 
 [workspace.lints.clippy]
@@ -42,6 +43,7 @@ sqlite = ["axiom-rt/sqlite", "axiom-core/sqlite"]
 workspace = true
 
 [dependencies]
+axiom-ai = { path = "crates/axiom-ai" }
 axiom-build-id = { path = "crates/axiom-build-id" }
 axiom-core = { path = "crates/axiom-core" }
 axiom-direct = { path = "crates/axiom-direct" }

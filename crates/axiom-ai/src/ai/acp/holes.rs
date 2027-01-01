@@ -39,7 +39,7 @@ fn argument(m: &Module, ty: &TypeExpr, raw: &json::Value) -> Option<Value> {
     }
 }
 
-pub(crate) fn samples(
+pub fn samples(
     m: &Module,
     check: &CheckResult,
     live: bool,
@@ -111,7 +111,7 @@ pub(crate) fn samples(
     Ok(Some(live::run(m, &check.holes, entries)))
 }
 
-pub(crate) fn render(holes: &[TypedHoleInfo], samples: Option<&[Sample]>) -> String {
+pub fn render(holes: &[TypedHoleInfo], samples: Option<&[Sample]>) -> String {
     let items: Vec<String> = holes.iter().map(hole_to_json).collect();
     let extra = match samples {
         Some(runs) => format!(",\n  \"samples\": {}", serde_json::to_string(runs).unwrap()),
@@ -123,7 +123,7 @@ pub(crate) fn render(holes: &[TypedHoleInfo], samples: Option<&[Sample]>) -> Str
     )
 }
 
-pub(crate) fn print_samples(samples: &[Sample]) {
+pub fn print_samples(samples: &[Sample]) {
     for (i, run) in samples.iter().enumerate() {
         println!("sample {} `{}` — {}", i + 1, run.entry, run.status);
         if let Some(hit) = &run.hit {

@@ -8,7 +8,7 @@ use crate::synth::preserves_clauses;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(crate) struct CommitPolicy {
+pub struct CommitPolicy {
     pub proof_regression: bool,
     pub spec_weakening: bool,
     pub capability_escalation: bool,
