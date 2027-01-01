@@ -1787,6 +1787,28 @@ fn check_pure(nid: u64)
     }
 }
 
+// In `|x| old(x) == x` the binder hides a parameter of that name.
+fn check_old_names(nid: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Params, Fns, SymTab, Io, Out, Console }
+{
+    let fi = State[0].fn_id;
+    let mut i = AstNodes[nid].b;
+    while i < nid {
+        let tok = AstNodes[i].tok;
+        let sy1 = binding_lookup(tok);
+        if sy1 != 0 && SymTab[sy1 - 1].slot >= Fns[fi].param_count {
+            let mut p = Fns[fi].param_head;
+            while p != 0 {
+                if same_tok(tok, Params[p].name_tok) {
+                    refuse_name(tok, "a contract binding hides the parameter ", " in `old`");
+                }
+                p = Params[p].next;
+            }
+        }
+        i += 1;
+    }
+}
+
 fn check_expr(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
@@ -2297,6 +2319,7 @@ fn expr_type(nid: u64) -> u64
     if k == 200 {
         AstNodes[nid].e = State[0].fn_id;
         AstNodes[nid].c = changed_slots(State[0].fn_id);
+        check_old_names(nid);
         let ty = check_expr(AstNodes[nid].a);
         check_old(nid);
         return ty;
