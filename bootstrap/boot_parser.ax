@@ -2,6 +2,7 @@ module boot_parser
 
 import boot_state;
 import boot_diagnostics;
+import boot_loader;
 import boot_lexer;
 
 // ============================================================================
@@ -746,6 +747,9 @@ fn check_export(tok: u64, decl: u64)
     uses { State, LoadedMods, Tokens, Io, Out, Console }
 {
     let owner = Tokens[decl].module_id;
+    if !can_use_module(Tokens[tok].module_id, owner) {
+        refuse_name(tok, "", " is from a module that this module does not import");
+    }
     if owner != Tokens[tok].module_id && LoadedMods[owner].has_exports && !Tokens[decl].exported {
         refuse_name(tok, "cannot access private symbol ", " outside its defining module");
     }
@@ -766,10 +770,18 @@ fn check_type_export(tok: u64, ty: u64)
 fn type_code(tok: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
 {
+    let ty = declared_type(tok);
+    check_type_export(tok, ty);
+    ty
+}
+
+// The type with this name in any module, for conflicts between definitions.
+fn declared_type(tok: u64) -> u64
+    uses { State, Tokens, Types }
+{
     let mut i: u64 = 0;
     while i < Types.len() {
         if tok_is(tok, Types[i].name) {
-            check_type_export(tok, Types[i].ty);
             return Types[i].ty;
         }
         i += 1;
@@ -1376,7 +1388,7 @@ fn register_nominal_types(keyword: u64)
     while i + 1 < Tokens.len() {
         if Tokens[i].kind == keyword && Tokens[i + 1].kind == 20 {
             let name = i + 1;
-            if type_code(name) != 0 {
+            if declared_type(name) != 0 {
                 refuse_name(name, "", " is defined twice");
             }
             let mut ty: u64 = 0;
@@ -1407,7 +1419,7 @@ fn register_typestates()
             let _skip = bump();
         } else {
             let name = expect(20, "a typestate name");
-            if type_code(name) != 0 {
+            if declared_type(name) != 0 {
                 refuse_name(name, "", " is defined twice");
             }
             let family = new_node(120, name, 0, 0, 0);

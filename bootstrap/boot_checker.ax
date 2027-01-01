@@ -79,10 +79,20 @@ fn method_lookup(ty: u64, tok: u64) -> u64
 fn table_lookup(tok: u64) -> u64
     uses { State, LoadedMods, Tokens, Tables, Io, Out, Console }
 {
+    let table1 = declared_table(tok);
+    if table1 != 0 {
+        check_export(tok, Tables[table1 - 1].name_tok);
+    }
+    table1
+}
+
+// The table with this name in any module, for conflicts between definitions.
+fn declared_table(tok: u64) -> u64
+    uses { State, Tokens, Tables }
+{
     let mut i: u64 = 0;
     while i < Tables.len() {
         if same_tok(tok, Tables[i].name_tok) {
-            check_export(tok, Tables[i].name_tok);
             return i + 1;
         }
         i += 1;
@@ -134,7 +144,7 @@ fn is_builtin_name(tok: u64) -> bool
         }
         i += 1;
     }
-    let ty = type_code(tok);
+    let ty = declared_type(tok);
     tok_is(tok, "Console") || tok_is(tok, "Range") || tok_is(tok, "Some") || tok_is(tok, "None")
         || tok_is(tok, "Result") || tok_is(tok, "Ok") || tok_is(tok, "Err")
         || tok_is(tok, "Option") || (ty >= 2 && ty <= 7)
@@ -148,16 +158,16 @@ fn check_new_name(tok: u64)
     if is_builtin_name(tok) {
         refuse_name(tok, "", " is a builtin name");
     }
-    if is_state_type(type_code(tok)) {
+    if is_state_type(declared_type(tok)) {
         refuse_name(tok, "", " is also the name of a typestate");
     }
-    if is_enum_type(type_code(tok)) {
+    if is_enum_type(declared_type(tok)) {
         refuse_name(tok, "", " is also the name of an enum");
     }
-    if is_struct_type(type_code(tok)) {
+    if is_struct_type(declared_type(tok)) {
         refuse_name(tok, "", " is also the name of a struct");
     }
-    let table1 = table_lookup(tok);
+    let table1 = declared_table(tok);
     let stored = durable_lookup(tok);
     if (table1 != 0 && Tables[table1 - 1].name_tok != tok) || (stored != 0 && AstNodes[stored].tok != tok) {
         refuse_name(tok, "", " is also the name of a table");
@@ -2260,7 +2270,7 @@ fn check_all()
     i = 0;
     while i < Traits.len() {
         let name = Traits[i].name_tok;
-        if trait_lookup(name) != i + 1 || durable_lookup(name) != 0 || fn_lookup(name) != 0 || generic_lookup(name) != 0 {
+        if trait_lookup(name) != i + 1 || durable_lookup(name) != 0 || method_lookup(0, name) != 0 || generic_lookup(name) != 0 {
             refuse_name(name, "", " is defined twice");
         }
         i += 1;
@@ -2274,7 +2284,7 @@ fn check_all()
     while ext != 0 {
         let name = AstNodes[ext].tok;
         check_new_name(name);
-        if extern_lookup(name) != ext || fn_lookup(name) != 0 || generic_lookup(name) != 0 {
+        if extern_lookup(name) != ext || method_lookup(0, name) != 0 || generic_lookup(name) != 0 {
             refuse_name(name, "", " is defined twice");
         }
         ext = AstNodes[ext].b;
@@ -2284,7 +2294,7 @@ fn check_all()
         let name = AstNodes[def].tok;
         check_new_name(name);
         check_new_name(AstNodes[def].b);
-        if generic_lookup(name) != def || fn_lookup(name) != 0 {
+        if generic_lookup(name) != def || method_lookup(0, name) != 0 {
             refuse_name(name, "", " is defined twice");
         }
         def = AstNodes[def].f;
@@ -2324,7 +2334,7 @@ fn find_main() -> u64
 {
     let mut i: u64 = 0;
     while i < Fns.len() {
-        if Fns[i].self_ty == 0 && tok_is(Fns[i].name_tok, "main") {
+        if Fns[i].module_id == 0 && Fns[i].self_ty == 0 && tok_is(Fns[i].name_tok, "main") {
             if Fns[i].param_count != 0 || (Fns[i].ret != 2 && Fns[i].ret != 7) {
                 refuse(Fns[i].name_tok, "the self-hosted subset has only `fn main() -> u64` or `fn main() -> i64`");
             }
