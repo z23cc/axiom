@@ -179,12 +179,33 @@ pub fn link_referenced_stdlib(m: &mut Module) {
     link(m, refs);
 }
 
-/// The module `src` as the back ends get it: with what it uses of the library, and its short forms
-/// written out.
+/// The module `src` for a test of one back end stage: with what it uses of the library, its short
+/// forms written out, and `v[i]` as the call that `mono` makes of it.
 #[cfg(test)]
 pub(crate) fn parse_linked(src: &str) -> Result<Module, crate::parser::ParseError> {
     let mut module = crate::parser::parse_module(src)?;
     link_referenced_stdlib(&mut module);
+    let tables = module.items.iter().filter_map(|item| match item {
+        Item::Table(t) => Some(t.name.clone()),
+        _ => None,
+    });
+    let tables: BTreeSet<_> = tables.collect();
+    for item in &mut module.items {
+        let Item::Fn(f) = item else { continue };
+        crate::opt::walk::each_expr(&mut f.body, &mut |e| {
+            if let Expr::TableIndex { table, key, span } = e
+                && !tables.contains(table)
+            {
+                *e = Expr::MethodCall {
+                    receiver: table.clone(),
+                    method: "get".into(),
+                    args: vec![CallArg::read((**key).clone())],
+                    span: *span,
+                };
+            }
+            true
+        });
+    }
     Ok(module)
 }
 

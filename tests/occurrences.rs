@@ -72,7 +72,7 @@ fn counts_are_bounded_and_zero_on_empty_vectors() {
 
 #[test]
 fn copying_one_value_over_another_breaks_the_old_count() {
-    let copy = SWAP.replace("v.set(i, v.get(j));", "v.set(i, t);");
+    let copy = SWAP.replace("v[i] = v[j];", "v[i] = t;");
     assert_ne!(status(&copy), VerifyStatus::Proven);
 }
 

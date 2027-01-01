@@ -49,7 +49,7 @@ fn vector_types_require_an_element_and_print_it_even_inside_generic_arguments() 
     };
     assert_eq!(f.params[0].ty, TypeExpr::Named("Vec".into()));
     let printed = crate::fmt::format_module(&module);
-    assert!(printed.contains("Vec<i64> = Vec.new()"), "{printed}");
+    assert!(printed.contains("Vec<i64> = []"), "{printed}");
     let reparsed = parse_module(&printed).unwrap();
     assert!(crate::fmt::same_program(&module, &reparsed));
 }

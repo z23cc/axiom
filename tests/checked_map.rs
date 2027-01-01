@@ -56,7 +56,7 @@ fn native_modes_keep_their_own_simd_eligibility() {
 #[test]
 fn checked_and_wrapping_maps_match_across_engines() {
     let overflow = SOURCE.replace("{ 11 }", "{ 18446744073709551615 }");
-    let sub = SOURCE.replace(" + b.get", " - b.get");
+    let sub = SOURCE.replace(" + b[", " - b[");
     let underflow = sub.replace("== 10 { 11 }", "== 19 { 0 }");
     for (program, expected) in [
         (SOURCE.to_owned(), Ok(198)),
@@ -69,9 +69,9 @@ fn checked_and_wrapping_maps_match_across_engines() {
             overflow.replace("dst.push(5);", "if i < 10 { dst.push(5); }"),
             Err("overflow"),
         ),
-        (overflow.replace(" + b.get", " +% b.get"), Ok(186)),
+        (overflow.replace(" + b[", " +% b["), Ok(186)),
         (underflow.clone(), Err("underflow")),
-        (underflow.replace(" - b.get", " -% b.get"), Ok(111)),
+        (underflow.replace(" - b[", " -% b["), Ok(111)),
     ] {
         for (args, fault_code) in [
             (&["run"][..], 1),

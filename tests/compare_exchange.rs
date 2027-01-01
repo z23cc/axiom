@@ -15,9 +15,9 @@ fn comparison_must_order_preserve_and_leave_other_positions_untouched() {
     };
     check(PAIR, "PROVEN");
     for bad in [
-        PAIR.replace("> v.get(j)", "< v.get(j)"),
-        PAIR.replace("v.set(j, t)", "v.set(j, v.get(i))"),
-        PAIR.replace("v.set(j, t);", "v.set(j, t); if i > 0 { v.set(0, t); }"),
+        PAIR.replace("> v[j]", "< v[j]"),
+        PAIR.replace("v[j] = t", "v[j] = v[i]"),
+        PAIR.replace("v[j] = t;", "v[j] = t; if i > 0 { v[0] = t; }"),
         PAIR.replace("    v\n}", "    v.push(0);\n    v\n}"),
     ] {
         check(&bad, "PROOF_FAILED");
@@ -38,14 +38,11 @@ fn four_wire_sort_preserves_the_count_of_every_key() {
     };
     check(source, 0);
     // Omitting the last comparator preserves counts but can leave an inversion.
-    let (before, _) = source.rsplit_once("    if v.get(1) > v.get(2)").unwrap();
+    let (before, _) = source.rsplit_once("    if v[1] > v[2]").unwrap();
     check(&format!("{before}    v\n}}\n"), 2);
     // Cloning the smaller neighbor keeps the output ordered but loses a value.
     check(
-        &source.replace(
-            "v.set(2, t);\n    }\n    v",
-            "v.set(2, v.get(1));\n    }\n    v",
-        ),
+        &source.replace("v[2] = t;\n    }\n    v", "v[2] = v[1];\n    }\n    v"),
         2,
     );
 }

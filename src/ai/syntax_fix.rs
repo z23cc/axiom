@@ -280,7 +280,15 @@ impl Draft<'_> {
             None if self.parsed.needs_types() => crate::stdlib::site_types(&self.parsed.module),
             None => Default::default(),
         };
-        self.parsed.spellings(&self.reading.text, &types)
+        let mut found = self.parsed.spellings(&self.reading.text, &types);
+        // The methods of a text call the functions of this module, which would then call themselves.
+        if self.parsed.module.name == "std_result" {
+            for s in found.iter_mut().filter(|s| s.code == "SYNTAX_TEXT_METHOD") {
+                s.fix = None;
+                s.edits.clear();
+            }
+        }
+        found
     }
 
     /// What has to stay the same about the program `text`.

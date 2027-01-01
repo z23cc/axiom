@@ -527,13 +527,14 @@ mod mapping_tests {
         let warm = daemon.run_source(SOURCE).unwrap();
         assert!(old.ptr_eq(&mapping(&daemon)));
         assert_eq!(warm.value, JitValue::U64(42));
-        assert_eq!((warm.cache_hits, warm.recompiled_fns), (2, 0));
+        // `number`, `main` and the library functions of `parse_u64` and `unwrap_or`.
+        assert_eq!((warm.cache_hits, warm.recompiled_fns), (6, 0));
 
         let edited = SOURCE.replace("41", "73");
         let changed = daemon.run_source(&edited).unwrap();
         assert!(old.upgrade().is_none());
         assert_eq!(changed.value, JitValue::U64(74));
-        assert_eq!((changed.cache_hits, changed.recompiled_fns), (1, 1));
+        assert_eq!((changed.cache_hits, changed.recompiled_fns), (5, 1));
         let current = mapping(&daemon);
         assert_eq!(daemon.run_source(&edited).unwrap().value, changed.value);
         assert!(current.ptr_eq(&mapping(&daemon)));

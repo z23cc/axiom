@@ -2,6 +2,8 @@ use super::{Item, SsaLowering, SsaType, X86Emitter};
 use crate::codegen_ssa_x86_64::emit_ssa_fn_x86_64_obj;
 use crate::parser::parse_module;
 
+/// Checks the code of one function. It calls the built-in operations themselves, which the methods of
+/// a program become.
 fn check_object(function: &str, symbols: &[&str], instructions: &[&[u8]]) {
     let module = parse_module(&format!("module probe\n{function}")).unwrap();
     let Item::Fn(f) = &module.items[0] else {
@@ -55,7 +57,7 @@ const PMOVMSKB: &[u8] = &[0x66, 0x0f, 0xd7, 0xc8];
 #[test]
 fn map_get_checks_the_full_key_and_keeps_the_runtime_fallback() {
     check_object(
-        "fn lookup(m: Map<u64, u64>, k: u64) -> u64 { m.get_or(k, 0) }",
+        "fn lookup(m: Map<u64, u64>, k: u64) -> u64 { m.get(k) }",
         &["axiom_map_get"],
         &[PCMPEQB, PMOVMSKB, &[0x48, 0x39, 0x32], CALL_REL32], // cmp [rdx], rsi
     );
@@ -73,7 +75,7 @@ fn find_byte_gets_the_length_before_scanning_with_sse2() {
 #[test]
 fn parse_u64_at_accumulates_digits_inline() {
     check_object(
-        "fn digits(s: str, pos: u64) -> u64 { s.parse_u64_at(pos).unwrap_or(0) }",
+        "fn digits(s: str, pos: u64) -> u64 { Str.parse_u64_at(s, pos) }",
         &["axiom_str_len"],
         &[
             CALL_REL32,

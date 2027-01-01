@@ -1364,7 +1364,7 @@ pub fn count(n: u64) -> u64 {
 }";
     let annotated = source
         .replace("// outer", "// outer\n        invariant { i <= n }")
-        .replace("// inner", "// inner\n            invariant { j <= i }");
+        .replace("{ i <= n } // inner", "{ i <= n, j <= i } // inner");
     let load = |rows: &str| {
         let files = BTreeMap::from([
             ("app.ax".into(), entry.to_owned()),
