@@ -2895,6 +2895,7 @@ fn check_for(nid: u64)
     AstNodes[nid].ty = ty;
     let outer_slots = State[0].slot;
     let scope = SymTab.len();
+    let consumed = consumed_before(scope);
     AstNodes[nid].e = declare(AstNodes[nid].tok, 0, ty);
     let consumed = consumed_before(scope);
     let _b = check_block(AstNodes[nid].b, true);
