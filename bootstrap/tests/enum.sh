@@ -54,8 +54,8 @@ if [ -n "${AXIOM:-}" ]; then
 fi
 
 "$compiler" --llvm "$out/traffic.ax" "$out/traffic.ll"
-# All three returning arms must release the vector after reading it.
-[ "$(grep -c 'call void @axiom_vec_drop(' "$out/traffic.ll")" -eq 3 ]
+# The arms read the vector, and the block releases it once after they join.
+[ "$(grep -c 'call void @axiom_vec_drop(' "$out/traffic.ll")" -eq 1 ]
 set -- "$out/traffic.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/traffic"
 case $(uname -s) in
     Darwin) set -- "$@" -Wl,-dead_strip ;;
@@ -119,9 +119,6 @@ reject_llvm enum_as_int 'fn bad() -> u64 { Signal.Red }' 3 'expected u64, found 
 reject_llvm arithmetic 'fn bad(x: Signal) -> u64 { x + 1 }' 3 'expected u64' TYPE_MISMATCH
 
 # These pass Rust checking but are outside the bootstrap subset.
-reject_llvm wildcard 'fn bad(x: Signal) -> u64 { match x { Signal.Red => 3, _ => 0 } }' 2 'expected' accepted
-reject_llvm alternative 'fn bad(x: Signal) -> u64 { match x { Signal.Red | Signal.Yellow => 3, Signal.Green => 1 } }' \
-    2 'expected' accepted
 reject_llvm column 'table Lights { light: Signal }' 2 'may not be the type' accepted
 reject_llvm trait_arg 'trait Lights { fn set(self, light: Signal) -> u64; }' 2 'may not be the type' accepted
 reject_llvm receiver 'trait Lights { fn get(self) -> u64; }

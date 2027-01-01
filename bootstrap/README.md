@@ -81,6 +81,13 @@ are evaluated left to right and released in reverse order after the call.
 The backend supports `contains` and rejects escaping borrows and mutation
 through a borrowed parameter.
 
+A module can use its own items and those of the modules it imports directly.
+Imports are not transitive, but values keep their fields and methods where
+their type cannot be named. Library modules such as `std_json`, which the Rust
+compiler links by name, need no import. The header of a file names its module,
+and the name in the `import` can differ. Two modules cannot define the same
+name yet, and `import a::b` and `as` are unsupported.
+
 Modules with explicit `pub` exports restrict which declarations importers can
 use. Fields and methods marked `priv` can only be accessed within the declaring module.
 Inherent `impl` blocks on named structs support static functions, `self` and
@@ -120,9 +127,14 @@ with one `i64` argument. Results remain tainted until explicitly sanitized.
 in order and returns a sequence number without persisting the payload.
 
 The LLVM subset accepts up to 80 payload-free enum types per compilation.
-Ordinary functions can pass and return enum values. A function-tail
-`match` must list every variant exactly once. The selected arm computes
-its result before local vectors are released.
+Ordinary functions can pass and return enum values. A `match` on a `u64`, an
+`i64`, a `bool` or a payload-free enum can appear wherever an expression can,
+including as a statement. Patterns can be integers, `true`, `false`, variants,
+alternatives joined with `|` and `_`. Each value must have exactly one arm,
+and a match on an integer needs a `_` arm. Rust only warns about some programs
+that this rule rejects. Arms can be calls without a value. The prover supports
+a function-tail match with the two arms `true` and `false` and reports any
+other form as UNPROVEN.
 
 Single-column `u64` tables support `fill_seq`, `map_gpu`, `add_all`,
 `sum` and `gpu_apply`. The bootstrap compiler runs these operations on the
