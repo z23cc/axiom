@@ -86,13 +86,10 @@ fi
 for name in filled lookup; do
     expect 0 'Z3 Formal Verification: PROVEN functions: 1' "$compiler" --verify-only "$out/$name.ax"
 done
-failed='Proof FAILED (counterexample found) for'
-expect 5 "$failed \`lookup\`" "$compiler" --verify-only "$out/equality.ax"
-for name in $invalid; do
-    expect 5 "$failed \`filled\`" "$compiler" --verify-only "$out/$name.ax"
-done
-for name in $unsupported; do
-    expect 5 "UNPROVEN \`filled\`" "$compiler" --verify-only "$out/$name.ax"
+# The loop has no invariant in the source, so a counterexample can be a state that no run reaches.
+expect 5 'UNPROVEN `lookup`' "$compiler" --verify-only "$out/equality.ax"
+for name in $invalid $unsupported; do
+    expect 5 'UNPROVEN `filled`' "$compiler" --verify-only "$out/$name.ax"
 done
 
 echo 'PASS inferred sequence and bounds for local Vec push loops'

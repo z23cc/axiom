@@ -66,6 +66,8 @@ function registrations(    i) {
         if (Fn[i] == "type_name" && T[i] == "ty" && T[i + 1] == "==" && number(i + 2)) register("type", i, T[i + 2])
         # The lexer makes the tokens that have no fixed text. Several forms can make the same one.
         if (T[i] == "add_token" && T[i + 1] == "(" && number(i + 2)) Lexer[T[i + 2]] = i
+        # What the prover makes of a node is its kind, or one of a few numbers above all kinds.
+        if (Fn[i] == "meaning" && T[i] == "return" && number(i + 1) && T[i + 1] > 1000) register("node", i, T[i + 1])
         # Each word that is not in the table is a name.
         if (Fn[i] == "classify_word" && number(i) && T[i + 1] == "}") Lexer[T[i]] = i
     }
@@ -84,7 +86,7 @@ function meaning(i,    open) {
         open = Pair[i - 2]
         return T[open - 1] == "AstNodes" ? "node" : T[open - 1] == "Tokens" ? "token" : ""
     }
-    if (T[i] == ")") return T[Pair[i] - 1] == "peek_k" ? "token" : ""
+    if (T[i] == ")") return T[Pair[i] - 1] == "peek_k" ? "token" : T[Pair[i] - 1] == "meaning" ? "node" : ""
     return name(i) && T[i - 1] != "." && T[i] in Means ? Means[T[i]] : ""
 }
 

@@ -55,7 +55,6 @@ table Constructs {
     wasm: bool,
     arm64: bool,
     x86_64: bool,
-    proof: bool,
 }
 
 table LoadedMods {

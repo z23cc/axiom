@@ -178,6 +178,58 @@ check old_local 3 'did not exist at the start' "$f ensures |r| { r.len() > 1 } {
 check old_local_range 3 'did not exist at the start' "$f ensures |r| { r.len() > 1 } {
     $loop invariant { i <= v.len(), v.len() > 1, Range.new(0, 1).all(|k| v[k] == old(v[i])) } { i += 1; } v }"
 
+# A loop forgets each place that it writes, and nothing else. The first ones have no invariant.
+f='@server fn f(x: Key<A>, y: Key<A>, n: u64) uses { A } requires { x < A.len(), y < A.len() }'
+rows='let mut i: u64 = 0; while i < n'
+proved other_column "$f ensures { A[y].n == old(A[y].n), A.len() == old(A.len()) } { $rows { A[x].a = i; i += 1; } }"
+unproven same_column "$f ensures { A[y].a == old(A[y].a) } { $rows { A[x].a = i; i += 1; } }"
+proved other_table '@server fn f(x: Key<A>, y: Key<B>, n: u64) uses { A, B } requires { x < A.len(), y < B.len() }
+    ensures { A[x].a == old(A[x].a) } { let mut i: u64 = 0; while i < n { B[y].a = i; i += 1; } }'
+proved row_loop '@server fn f(n: u64) uses { A } ensures { A.len() == old(A.len()) } { let mut i: u64 = 0; while i < A.len() { A[i].a = n; i += 1; } }'
+unproven row_past_end '@server fn f(n: u64) uses { A } ensures { A.len() == old(A.len()) } { let mut i: u64 = 0; while i <= A.len() { A[i].a = n; i += 1; } }'
+proved counted "$f ensures { A[x].a == n } { A[x].a = 0; $rows invariant { i <= n, A[x].a == i } { A[x].a += 1; i += 1; } }"
+failed counted_forgotten "$f ensures { A[x].a == n } { A[x].a = 0; $rows invariant { i <= n } { A[x].a +%= 1; i += 1; } }"
+failed counted_overflow "$f ensures { A[x].a == old(A[x].a) + n } { $rows invariant { i <= n, A[x].a == old(A[x].a) +% i } { A[x].a += 1; i += 1; } }"
+failed counted_not_kept "$f ensures { A[x].a == 0 } { A[x].a = 0; $rows invariant { A[x].a == 0 } { A[x].a = i; i += 1; } }"
+proved row_kept "$f ensures { x == y || A[y].a == old(A[y].a) } { $rows invariant { x == y || A[y].a == old(A[y].a) } { A[x].a = i; i += 1; } }"
+failed row_alias "$f ensures { A[y].a == old(A[y].a) } { $rows invariant { A[y].a == old(A[y].a) } { A[x].a = i; i += 1; } }"
+proved old_after_write "$f ensures { A[x].a == old(A[x].a) } { let t = A[x].a; A[x].a = 0; $rows invariant { t == old(A[x].a) } { A[x].a = i; i += 1; } A[x].a = t; }"
+failed old_is_start "$f ensures { A[x].a == old(A[x].a) } { A[x].a = 0; let t = A[x].a; $rows invariant { t == 0 } { A[x].a = i; i += 1; } A[x].a = t; }"
+failed branch_write "$f ensures { A[x].a == 1 } { A[x].a = 1; $rows invariant { i <= n, i < 7 || n > 7 || A[x].a == 1 } { if i == 7 { A[x].a = 2; } i += 1; } }"
+proved return_in_loop "$f ensures { A[x].n == old(A[x].n) } { $rows { A[x].a = i; if i == 7 { return; } i += 1; } }"
+unproven return_after_write "$f ensures { A[x].n == old(A[x].n) } { $rows { A[x].a = i; if i == 7 { A[y].n = 1; return; } i += 1; } }"
+inner='while j < 2 invariant { j <= 2'
+proved inner_keeps_column "$f ensures { A[x].n == 1 || x == y } { A[x].n = 1; $rows invariant { A[x].n == 1 || x == y } {
+    let mut j: u64 = 0; $inner, A[x].n == 1 || x == y } { A[y].n = j; j += 1; } i += 1; } }"
+failed inner_breaks_column "$f ensures { A[x].n == 1 || x == y } { A[x].n = 1; $rows invariant { A[x].n == 1 || x == y } {
+    let mut j: u64 = 0; $inner } { A[y].n = j; j += 1; } i += 1; } }"
+
+# A vector and a column change in one loop, each with its own facts.
+f='@server fn f(take v: Vec<u64>, x: Key<A>, n: u64) -> Vec<u64> uses { A } requires { x < A.len(), v.len() > 0 }'
+both='{ v.set(0, i); A[x].a = i; i += 1; } v }'
+proved mixed_kept "$f ensures |r| { r.len() == old(v.len()), A[x].n == old(A[x].n) } { $rows invariant { v.len() == old(v.len()) } $both"
+proved mixed_equal "$f ensures |r| { n == 0 || r.get(0) == A[x].a } { $rows invariant { v.len() > 0, i == 0 || v.get(0) == A[x].a } $both"
+failed mixed_vector "$f ensures |r| { r.get(0) == old(v.get(0)) } { $rows invariant { v.len() == old(v.len()) } $both"
+failed mixed_column "$f ensures |r| { A[x].a == old(A[x].a) } { $rows invariant { v.len() == old(v.len()) } $both"
+
+# `old` in the contract of a callee is its own argument, whatever the caller has done with it or
+# with a parameter of the same position.
+g='fn g(take w: Vec<u64>) -> Vec<u64> requires { w.len() > 0 } ensures |r| { r.len() == old(w.len()), r.get(0) == old(w.get(0)) + 0 } { w }'
+f='fn f(take a: Vec<u64>, take b: Vec<u64>) -> Vec<u64> requires { a.len() > 0, b.len() > 0 }'
+check callee_old 0 'PROVEN functions: 2' "$g $f ensures |r| { r.get(0) == old(b.get(0)) } { a.set(0, 5); let u = g(take b); u }"
+unproven callee_old_other "$g $f ensures |r| { r.get(0) == old(a.get(0)) } { a.set(0, 5); let u = g(take b); u }"
+check callee_old_changed 0 'PROVEN functions: 2' "$g $f ensures |r| { r.get(0) == 5 } { b.set(0, 5); let u = g(take b); u }"
+unproven callee_old_start "$g $f ensures |r| { r.get(0) == old(b.get(0)) } { b.set(0, 5); let u = g(take b); u }"
+
+# What a constructor evaluates can stop the program too.
+proved capacity 'fn f(x: u64) -> Vec<u64> requires { x > 0 } ensures |r| { r.len() == 0 } { Vec.with_capacity(1 / x) }'
+failed capacity_division 'fn f(x: u64) -> Vec<u64> ensures |r| { r.len() == 0 } { Vec.with_capacity(1 / x) }'
+failed capacity_limit 'fn f(x: u64) -> Vec<u64> ensures |r| { r.len() == 0 } { Vec.with_capacity(x) }'
+proved literal 'fn f(x: u64) -> u64 requires { x < 9 } ensures |r| { r == x + 5 } { let v = [4, x + 1]; v.get(0) + v.get(1) }'
+failed literal_wrong 'fn f(x: u64) -> u64 requires { x < 9 } ensures |r| { r == x + 4 } { let v = [4, x + 1]; v.get(0) + v.get(1) }'
+failed literal_overflow 'fn f(x: u64) -> u64 ensures |r| { r == 4 } { let v = [4, x + 1]; v.get(0) }'
+failed literal_bound 'fn f(x: u64) -> u64 ensures |r| { true } { let v = [4, x]; v.get(2) }'
+
 # Two keys can be one row, and two tables never are.
 f='@server fn f(x: Key<A>, y: Key<A>) uses { A } requires { x < A.len(), y < A.len()'
 proved keys_differ "$f, x != y } ensures { A[x].a == 1 } { A[x].a = 1; A[y].a = 2; }"
@@ -202,5 +254,18 @@ check state_loop_wrong 5 "Proof FAILED" "$T fn f(n: u64) -> u64 ensures |r| { r 
 check state_and 0 'PROVEN functions: 2' "$T fn f(c: bool) -> u64 ensures |r| { r == 1 || r == 2 } { let x = new S.Open { n: 7 }; if c && shut(take x) == 8 { return 1; } 2 }"
 unproven state_and_wrong "$T fn f(c: bool) -> u64 ensures |r| { r == 2 } { let x = new S.Open { n: 7 }; if c && shut(take x) == 8 { return 1; } 2 }"
 unproven state_and_guard "$T fn f(c: bool) -> u64 ensures |r| { r == 1 } { let x = new S.Open { n: 7 }; if c && shut(take x) == 8 { return 1; } 2 }"
+check state_or 0 'PROVEN functions: 2' "$T fn f(c: bool) -> u64 ensures |r| { r == 1 || !c } { let x = new S.Open { n: 7 }; if c || shut(take x) == 9 { return 1; } 2 }"
+unproven state_or_wrong "$T fn f(c: bool) -> u64 ensures |r| { r == 2 || !c } { let x = new S.Open { n: 7 }; if c || shut(take x) == 9 { return 1; } 2 }"
+one='{ let x = new S.Open { n: 7 }; if c { let y = shut(take x); return y; } x.n }'
+check state_one_path 0 'PROVEN functions: 2' "$T fn f(c: bool) -> u64 ensures |r| { r == 8 || !c, r == 7 || c } $one"
+unproven state_one_path_wrong "$T fn f(c: bool) -> u64 ensures |r| { r == 8 } $one"
+each='{ let mut i: u64 = 0; let mut k: u64 = 0; while i < n
+    invariant { i <= n, n <= 10, k == i } { let x = new S.Open { n: i }; k = shut(take x); i += 1; } k }'
+check state_each 0 'PROVEN functions: 2' "$T fn f(n: u64) -> u64 requires { n <= 10 } ensures |r| { r == n } $each"
+unproven state_each_wrong "$T fn f(n: u64) -> u64 requires { n <= 10 } ensures |r| { r == n + 1 } $each"
+unproven state_each_bound "$T fn f(n: u64) -> u64 requires { n <= 11 } ensures |r| { r == n } $(echo "$each" | sed 's/n <= 10/n <= 11/')"
+# A match with patterns has no model, also not for what it moves.
+state_match='{ let x = new S.Open { n: 7 }; match n { 0 => shut(take x), _ => 8 } }'
+unproven state_match "$T fn f(n: u64) -> u64 ensures |r| { r == 8 } $state_match"
 
 echo 'PASS contracts over tables, vectors, loops and calls together'
