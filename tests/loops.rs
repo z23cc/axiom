@@ -197,7 +197,8 @@ fn the_interpreter_checks_a_wide_measure_and_still_detects_u64_underflow() {
     // A proof refuses this measure, so only the interpreter gets to run it.
     let module = axiom::parser::parse_module(source).unwrap();
     let mut vm = axiom::runtime::Interpreter::new(&module, 0);
-    vm.call_fn("f", &mut []).unwrap_err();
+    let done = vm.call_fn("f", &mut []).unwrap();
+    assert_eq!(done, axiom::runtime::Value::U64(2));
     let fault = vm.call_fn("rem", &mut [axiom::runtime::Value::U64(1)]);
     let fault = format!("{:?}", fault.unwrap_err());
     assert!(fault.contains("u64_underflow"), "{fault}");

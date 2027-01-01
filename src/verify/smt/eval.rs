@@ -95,7 +95,8 @@ pub(super) enum Mode {
     MeasureOperand,
 }
 
-/// Whether a measure calculates `expr` in unbounded integers. This matches the interpreter.
+/// Whether `expr` is a step of the calculation of a measure, which has no limit. Any other value in
+/// it must fit in a machine word, so the steps to that value have the obligations of the body.
 fn is_counted(expr: &Expr) -> bool {
     match expr {
         Expr::Binary { op, .. } => !matches!(op, BinOp::And | BinOp::Or),
