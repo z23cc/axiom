@@ -58,6 +58,7 @@ PROOFS = {
     "signed-remainder": (PROVER, "smt_signed_division", "(- (mod (- x) y))", "(mod x y)"),
     "zero-divisor": (PROVER, "vc_open", "if op >= 43 {", "if op == 43 {"),
     "quotient-of-minimum": (PROVER, "vc_open", "(op == 43 && ", "(op == 99 && "),
+    "remainder-of-minimum": (PROVER, "vc_open", "if op == 44 && ", "if op == 99 && "),
     "short-circuit": (PROVER, "vc_open", "op == 70, guard", "op == 71, guard"),
     "question-mark": (PROVER, "vc_open", "smt_ensures(fi);", 'Out.str("true");'),
     "index-at-length": (PROVER, "vc_open", '        Out.str("(< ");\n        smt_term(index);', '        Out.str("(<= ");\n        smt_term(index);'),

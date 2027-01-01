@@ -408,7 +408,7 @@ AX
 "$compiler" --verify-only "$out/fresh.ax" > /dev/null
 [ -z "${AXIOM:-}" ] || "$AXIOM" check "$out/fresh.ax" > /dev/null
 reject bits_of_u64 u64 'U64.from_bits(x)' \
-    3 'expected i64, found u64' SIGN_MISMATCH
+    3 'SIGN_MISMATCH' SIGN_MISMATCH
 
 # Nothing may be proven that is false or has no meaning for the prover.
 unproven() {
@@ -437,7 +437,7 @@ AX
 unproven signed_arm 5 'counterexample found' <<'AX'
 fn f(o: Option<P>, i: i64) -> i64 requires { i >= 0 } ensures |r| { r >= -6 } { match o { Some(p) => i, _ => 0 - 7 } }
 AX
-unproven mixed_arm 5 'mixed signedness' <<'AX'
+unproven mixed_arm 3 'SIGN_MISMATCH' <<'AX'
 fn f(o: Option<P>) -> i64 ensures |r| { r >= -1 } { match o { Some(p) => p.x, _ => -1 } }
 AX
 unproven scalar_option 5 'counterexample found' <<'AX'

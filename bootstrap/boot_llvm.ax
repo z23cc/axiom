@@ -731,6 +731,49 @@ fn copies_buffer(nid: u64) -> bool
         && same_text(Methods[AstNodes[nid].e].symbol, "axiom_strbuf_as_str")
 }
 
+// Whether the value is from 0 to 255, so that a write to a Vec<u8> needs no check.
+fn fits_byte(nid: u64) -> bool
+    uses { Methods, AstNodes }
+{
+    let k = AstNodes[nid].kind;
+    if k == 1 {
+        return AstNodes[nid].a <= 255;
+    }
+    if k == 33 && AstNodes[nid].a == 75 {
+        return fits_byte(AstNodes[nid].b) || fits_byte(AstNodes[nid].c);
+    }
+    if k == 3 && AstNodes[nid].a == 44 {
+        let divisor = AstNodes[nid].c;
+        return AstNodes[nid].ty == 2 && AstNodes[divisor].kind == 1 && AstNodes[divisor].a <= 256;
+    }
+    ((k == 7 && AstNodes[nid].d == 2) || k == 181) && same_text(Methods[AstNodes[nid].e].symbol, "axiom_vec_u8_get")
+}
+
+fn emit_byte(nid: u64, value: u64) -> u64
+    uses { State, Methods, AstNodes, Out }
+{
+    if fits_byte(nid) {
+        return value;
+    }
+    emit_cast("call i64 @ax.byte(i64 ", value, ")\n")
+}
+
+// The last argument of `push` and `set` of a Vec<u8> is a byte. All arguments have their values.
+fn emit_byte_checks(row: u64, args: u64, values: u64)
+    uses { State, Methods, AstNodes, ListItems, CallTmps, Out }
+{
+    if !same_text(Methods[row].recv, "Vec<u8>") || Methods[row].ret != 1 {
+        return;
+    }
+    let mut arg = args;
+    let mut value = values;
+    while ListItems[arg].next != 0 {
+        arg = ListItems[arg].next;
+        value = CallTmps[value].next;
+    }
+    CallTmps[value].tmp_id = emit_byte(ListItems[arg].node_id, CallTmps[value].tmp_id);
+}
+
 fn emit_method_call(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
@@ -777,6 +820,9 @@ fn emit_method_call(nid: u64) -> u64
         borrow_texts(AstNodes[nid].b, target);
     }
     let args = emit_args(AstNodes[nid].b);
+    if class == 2 {
+        emit_byte_checks(target, AstNodes[nid].b, args);
+    }
     if class == 1 {
         let value = emit_runtime_call(target, 0, args);
         if tbl == 1 {
@@ -845,13 +891,14 @@ fn plain_op(op: u64, signed: bool) -> str {
     "lshr i64 "
 }
 
-fn emit_arith(op: u64, l: u64, r: u64, signed: bool) -> u64
-    uses { State, Out }
+fn emit_arith(op: u64, l: u64, r: u64, signed: bool, rhs_node: u64) -> u64
+    uses { State, AstNodes, Out }
 {
     if op > 44 {
         let mut rhs = r;
-        if op == 77 || op == 78 {
-            rhs = emit_cast("and i64 ", r, ", 63\n");
+        // The checker refuses a literal count above 63.
+        if (op == 77 || op == 78) && AstNodes[rhs_node].kind != 1 {
+            rhs = emit_cast("call i64 @ax.shift_count(i64 ", r, ")\n");
         }
         let t = new_tmp();
         Out.str(plain_op(op, signed));
@@ -963,7 +1010,7 @@ fn emit_operator(nid: u64) -> u64
     }
     let r = emit_expr(AstNodes[nid].c);
     if op <= 44 || AstNodes[nid].kind == 33 {
-        return emit_arith(op, l, r, AstNodes[nid].ty == 7);
+        return emit_arith(op, l, r, AstNodes[nid].ty == 7, AstNodes[nid].c);
     }
     let b = new_tmp();
     Out.str(llvm_compare(op, AstNodes[AstNodes[nid].b].ty == 7 || AstNodes[AstNodes[nid].c].ty == 7));
@@ -1492,7 +1539,7 @@ fn emit_expr(nid: u64) -> u64
         return t;
     }
     if k == 32 {
-        return emit_cast("sub i64 0, ", emit_expr(AstNodes[nid].a), "\n");
+        return emit_cast("call i64 @ax.ssub(i64 0, i64 ", emit_expr(AstNodes[nid].a), ")\n");
     }
     if k == 3 || k == 33 {
         return emit_operator(nid);
@@ -1623,6 +1670,7 @@ fn emit_expr(nid: u64) -> u64
         borrow_texts(AstNodes[nid].b, AstNodes[nid].e);
         let args = emit_args(AstNodes[nid].b);
         CallTmps[0].next = saved;
+        emit_byte_checks(AstNodes[nid].e, AstNodes[nid].b, args);
         if !new {
             receiver = emit_expr(owner);
         }
@@ -1649,8 +1697,9 @@ fn emit_expr(nid: u64) -> u64
         push_temp_vector(vec_value, AstNodes[nid].ty);
         let mut cur = AstNodes[nid].b;
         while cur != 0 {
-            let item = emit_expr(ListItems[cur].node_id);
+            let mut item = emit_expr(ListItems[cur].node_id);
             if bytes {
+                item = emit_byte(ListItems[cur].node_id, item);
                 Out.str("  call void @axiom_vec_u8_push(ptr ");
             } else {
                 Out.str("  call void @axiom_vec_push(ptr ");
@@ -1961,7 +2010,7 @@ fn emit_block(blk: u64, outer: u64) -> bool
             let cell = emit_cell(AstNodes[nid].e, AstNodes[nid].f, key);
             if AstNodes[nid].a != 50 {
                 let before = emit_cast("load i64, ptr ", cell, "\n");
-                value = emit_arith(AstNodes[nid].a - 300, before, value, AstNodes[nid].ty == 7);
+                value = emit_arith(AstNodes[nid].a - 300, before, value, AstNodes[nid].ty == 7, AstNodes[nid].c);
             }
             Out.str("  store i64 ");
             emit_tmp(value);
@@ -2095,19 +2144,25 @@ fn emit_division(name: str, instruction: str, signed: bool)
     Out.str("define internal i64 @ax.");
     Out.str(name);
     Out.str("(i64 %a, i64 %b) alwaysinline {\n  %z = icmp eq i64 %b, 0\n  br i1 %z, label %bad, label %ok\nbad:\n  call void @axiom_fault(i32 3)\n  unreachable\nok:\n");
-    // Both sdiv and srem are undefined for MIN and -1. Dividing by +1
-    // instead gives exactly the wrapped quotient and zero remainder.
+    // Only I64.MIN / -1 is not an i64, and LLVM does not define its remainder either.
     if signed {
-        Out.str("  %min = icmp eq i64 %a, -9223372036854775808\n  %neg = icmp eq i64 %b, -1\n  %wrap = and i1 %min, %neg\n  %safe = select i1 %wrap, i64 1, i64 %b\n");
+        Out.str("  %min = icmp eq i64 %a, -9223372036854775808\n  %neg = icmp eq i64 %b, -1\n  %over = and i1 %min, %neg\n");
+        Out.str("  br i1 %over, label %wide, label %fits\nwide:\n  call void @axiom_fault(i32 1)\n  unreachable\nfits:\n");
     }
     Out.str("  %v = ");
     Out.str(instruction);
-    if signed {
-        Out.str(" i64 %a, %safe\n");
-    } else {
-        Out.str(" i64 %a, %b\n");
-    }
-    Out.str("  ret i64 %v\n}\n");
+    Out.str(" i64 %a, %b\n  ret i64 %v\n}\n");
+}
+
+// Gives the value back if it is not above `limit`.
+fn emit_limit(name: str, limit: u64)
+    uses { Out }
+{
+    Out.str("define internal i64 @ax.");
+    Out.str(name);
+    Out.str("(i64 %x) alwaysinline {\n  %in = icmp ule i64 %x, ");
+    Out.u64(limit);
+    Out.str("\n  br i1 %in, label %ok, label %bad\nbad:\n  call void @axiom_fault(i32 1)\n  unreachable\nok:\n  ret i64 %x\n}\n");
 }
 
 // The bootstrap links only the core runtime. Use CPU loops with wrapping i64
@@ -2211,10 +2266,13 @@ fn emit_text_methods()
     Out.str("define internal { i64, i64 } @ax.str_parse_u64(ptr %s) {\n  %v = alloca i64\n  store i64 0, ptr %v\n");
     Out.str("  %k = call i64 @axiom_str_parse_u64(ptr %s, ptr %v)\n  %n = load i64, ptr %v\n");
     Out.str("  %o = insertvalue { i64, i64 } undef, i64 %k, 0\n  %r = insertvalue { i64, i64 } %o, i64 %n, 1\n  ret { i64, i64 } %r\n}\n");
+    // The runtime compares only the low 8 bits of `%b`.
+    Out.str("declare i64 @axiom_str_find_byte(ptr, i64, i64)\ndefine internal i64 @ax.str_find_index(ptr %s, i64 %b, i64 %from) {\n");
+    Out.str("  %byte = icmp ult i64 %b, 256\n  br i1 %byte, label %look, label %bad\nbad:\n  call void @axiom_fault(i32 6)\n  unreachable\nlook:\n");
+    Out.str("  %at = call i64 @axiom_str_find_byte(ptr %s, i64 %b, i64 %from)\n  ret i64 %at\n}\n");
     Out.str("define internal { i64, i64 } @ax.str_find_byte(ptr %s, i64 %b, i64 %from) {\n");
-    Out.str("  %at = call i64 @axiom_str_find_byte(ptr %s, i64 %b, i64 %from)\n  %found = icmp sge i64 %at, 0\n");
-    Out.str("  %byte = icmp ult i64 %b, 256\n  %both = and i1 %found, %byte\n  %k = zext i1 %both to i64\n");
-    Out.str("  %n = select i1 %both, i64 %at, i64 0\n  %o = insertvalue { i64, i64 } undef, i64 %k, 0\n");
+    Out.str("  %at = call i64 @ax.str_find_index(ptr %s, i64 %b, i64 %from)\n  %found = icmp sge i64 %at, 0\n  %k = zext i1 %found to i64\n");
+    Out.str("  %n = select i1 %found, i64 %at, i64 0\n  %o = insertvalue { i64, i64 } undef, i64 %k, 0\n");
     Out.str("  %r = insertvalue { i64, i64 } %o, i64 %n, 1\n  ret { i64, i64 } %r\n}\n");
 }
 
@@ -2342,6 +2400,8 @@ fn emit_llvm_prelude()
     emit_division("rem", "urem", false);
     emit_division("sdiv", "sdiv", true);
     emit_division("srem", "srem", true);
+    emit_limit("shift_count", 63);
+    emit_limit("byte", 255);
     Out.str("define internal ptr @ax.cell(ptr %col, ptr %len, i64 %i) alwaysinline {\n  %n = load i64, ptr %len\n  %in = icmp ult i64 %i, %n\n  br i1 %in, label %ok, label %bad\nbad:\n  call void @axiom_fault(i32 4)\n  unreachable\nok:\n  %b = load ptr, ptr %col\n  %g = getelementptr inbounds i64, ptr %b, i64 %i\n  ret ptr %g\n}\n\n");
 }
 

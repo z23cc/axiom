@@ -15,7 +15,7 @@ trap 'exit 1' HUP INT TERM
 cat > "$out/demo.ax" <<'AX'
 module demo
 fn release(payout: u64, fee: u64) -> u64 uses { Clock, AuditLog, Console } {
-    let ts = Clock.now();
+    let ts = Clock.unix_seconds();
     let id = AuditLog.record(payout, fee, ts);
     Console.print(ts);
     id
@@ -90,7 +90,7 @@ before=$(date +%s)
 "$out/demo" > "$out/actual"
 after=$(date +%s)
 if ! awk -v lo="$before" -v hi="$after" 'NR == 1 { ok = /^[0-9]+$/ && $1 >= lo && $1 <= hi } END { exit !ok }' "$out/actual"; then
-    echo "expected Clock.now() in [$before, $after]" >&2
+    echo "expected Clock.unix_seconds() in [$before, $after]" >&2
     cat "$out/actual" >&2
     exit 1
 fi
@@ -98,16 +98,16 @@ sed '1d' "$out/actual" > "$out/trace"
 diff -u "$out/expected" "$out/trace"
 
 reject no_clock 3 'needs an effect' UNDECLARED_EFFECT \
-    'fn main() -> u64 uses { AuditLog } { Clock.now() }'
+    'fn main() -> u64 uses { AuditLog } { Clock.unix_seconds() }'
 reject no_audit 3 'needs an effect' UNDECLARED_EFFECT \
-    'fn main() -> u64 uses { Clock } { AuditLog.record(9750, 250, Clock.now()) }'
+    'fn main() -> u64 uses { Clock } { AuditLog.record(9750, 250, Clock.unix_seconds()) }'
 for effect in Clock AuditLog; do
     reject "caller_$effect" 3 'needs an effect' UNDECLARED_EFFECT \
-        "fn note() -> u64 uses { Clock, AuditLog } { AuditLog.record(9750, 250, Clock.now()) }
+        "fn note() -> u64 uses { Clock, AuditLog } { AuditLog.record(9750, 250, Clock.unix_seconds()) }
 fn main() -> u64 uses { $effect } { note() }"
 done
 reject arity 3 'argument|parameter' ARG_COUNT_MISMATCH \
-    'fn main() -> u64 uses { Clock } { Clock.now(1) }'
+    'fn main() -> u64 uses { Clock } { Clock.unix_seconds(1) }'
 reject bad_clock 3 'method|Clock' UNKNOWN_METHOD \
     'fn main() -> u64 uses { Clock } { Clock.missing() }'
 reject bad_audit 3 'method|AuditLog' UNKNOWN_METHOD \
@@ -118,10 +118,10 @@ fn main() -> u64 { 0 }'
 
 # Replacing either operation by any constant would falsely prove equality.
 reject clock_proof 5 "UNPROVEN \`same\`" 'Needs Tier 2 Sim' \
-    'fn same() -> bool uses { Clock } ensures |r| { r } { Clock.now() == Clock.now() }
+    'fn same() -> bool uses { Clock } ensures |r| { r } { Clock.unix_seconds() == Clock.unix_seconds() }
 fn main() -> u64 { 0 }'
 reject audit_proof 5 "UNPROVEN \`same\`" 'Needs Tier 2 Sim' \
     'fn same() -> bool uses { AuditLog } ensures |r| { r } { AuditLog.record(1, 2, 3) == AuditLog.record(1, 2, 3) }
 fn main() -> u64 { 0 }'
 
-echo 'PASS Clock.now and AuditLog.record effects, native execution and proof rejection'
+echo 'PASS Clock.unix_seconds and AuditLog.record effects, native execution and proof rejection'

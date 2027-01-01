@@ -106,8 +106,8 @@ prove() {
         cat "$out/log" >&2
         exit 1
     fi
-    # Even proven programs retain a runtime assertion for every requires clause.
-    if [ "$(grep -Fc 'call void @axiom_fault(i32 6)' "$out/$1.ll")" -ne "$3" ]; then
+    # Even proven programs retain a runtime assertion for every requires clause. `find_byte` has one.
+    if [ "$(grep -Fc 'call void @axiom_fault(i32 6)' "$out/$1.ll")" -ne "$(($3 + 1))" ]; then
         echo "$src: expected $3 runtime precondition checks" >&2
         exit 1
     fi
