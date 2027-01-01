@@ -3300,6 +3300,16 @@ fn solve_formula(fi: u64, probe: u64) -> u64
     Io.check_z3_buf()
 }
 
+fn has_range_loop(fi: u64) -> bool
+    uses { AstNodes, Fns }
+{
+    let mut nid = Fns[fi].first_node;
+    while nid < Fns[fi].last_node && AstNodes[nid].kind != 270 {
+        nid += 1;
+    }
+    nid < Fns[fi].last_node
+}
+
 fn prove(fi: u64)
     uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
 {
@@ -3307,7 +3317,10 @@ fn prove(fi: u64)
     find_loops(fi);
     let inferred = lacks_invariant(fi);
     let answer = solve(fi);
-    if answer != 0 && inferred {
+    if answer != 0 && inferred && has_range_loop(fi) {
+        // Only a `while` can have an invariant in the source.
+        unproven(fi, ": the inferred loop invariants do not imply it, write the `for` as a `while` with an `invariant`");
+    } else if answer != 0 && inferred {
         // The state at the head of a loop can be one that no run reaches.
         unproven(fi, ": the inferred loop invariants do not imply it, write an `invariant`");
     } else if answer == 1 && !calls {

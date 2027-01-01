@@ -358,9 +358,7 @@ fn space<'a>(before: &Piece, piece: &Piece<'a>) -> &'a str {
             Some(
                 Eq | PlusEq
                     | MinusEq
-                    | StarEq
-                    | SlashEq
-                    | PlusPctEq
+                    | OpEq(_)
                     | EqEq
                     | BangEq
                     | Le

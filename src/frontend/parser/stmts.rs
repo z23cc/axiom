@@ -101,15 +101,9 @@ impl Parser {
                 _ => {
                     self.statement = self.pos;
                     let expr = self.parse_expr()?;
-                    // Check assignment operator (`=`, `+=`, `-=`, `*=`, `/=`, `+%=`)
                     if matches!(
                         self.peek().kind,
-                        TokenKind::Eq
-                            | TokenKind::PlusEq
-                            | TokenKind::MinusEq
-                            | TokenKind::StarEq
-                            | TokenKind::SlashEq
-                            | TokenKind::PlusPctEq
+                        TokenKind::Eq | TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::OpEq(_)
                     ) {
                         let op_tok = self.bump();
                         if op_tok.kind == TokenKind::Eq
@@ -134,14 +128,10 @@ impl Parser {
                             TokenKind::Eq => (AssignOp::Assign, value),
                             TokenKind::PlusEq => (AssignOp::AddAssign, value),
                             TokenKind::MinusEq => (AssignOp::SubAssign, value),
-                            TokenKind::StarEq | TokenKind::SlashEq | TokenKind::PlusPctEq => (
+                            TokenKind::OpEq(op) => (
                                 AssignOp::Assign,
                                 Expr::Binary {
-                                    op: match op_tok.kind {
-                                        TokenKind::StarEq => BinOp::Mul,
-                                        TokenKind::SlashEq => BinOp::Div,
-                                        _ => BinOp::WrapAdd,
-                                    },
+                                    op,
                                     lhs: Box::new(expr.clone()),
                                     rhs: Box::new(value),
                                     span: op_tok.span,
@@ -149,6 +139,10 @@ impl Parser {
                             ),
                             _ => unreachable!(),
                         };
+                        if is_nested_element(&expr) {
+                            stmts.push(set_element(expr, op, final_val, op_tok.span)?);
+                            continue;
+                        }
                         let target = self.expr_to_lvalue(expr)?;
                         stmts.push(Stmt::Assign {
                             target,
@@ -846,9 +840,76 @@ fn end_with_if(stmts: &mut Vec<Stmt>, end: Stmt) -> Option<Box<Expr>> {
     }
 }
 
+/// `place[key]` where `place` is more than a variable or a field of one. An `LValue` has no form for
+/// it.
+fn is_nested_element(e: &Expr) -> bool {
+    let Expr::MethodCallExpr {
+        receiver, method, ..
+    } = e
+    else {
+        return false;
+    };
+    let of_variable =
+        matches!(&**receiver, Expr::FieldAccess { expr, .. } if matches!(**expr, Expr::Var(..)));
+    method == "$index" && !of_variable
+}
+
+/// Whether `e` names something that is stored.
+fn is_place(e: &Expr) -> bool {
+    match e {
+        Expr::Var(..) | Expr::TableIndex { .. } => true,
+        Expr::FieldAccess { expr, .. } => is_place(expr),
+        Expr::MethodCallExpr {
+            receiver, method, ..
+        } => method == "$index" && is_place(receiver),
+        _ => false,
+    }
+}
+
+/// `target op value` for a nested element. `check_compound_target` made sure that the parts of a
+/// compound target can run twice.
+fn set_element(target: Expr, op: AssignOp, value: Expr, span: Span) -> Result<Stmt, ParseError> {
+    let old = (op != AssignOp::Assign).then(|| Box::new(target.clone()));
+    let Expr::MethodCallExpr {
+        receiver, mut args, ..
+    } = target
+    else {
+        unreachable!("a nested element")
+    };
+    if !is_place(&receiver) {
+        return Err(ParseError {
+            message: "invalid assignment target".into(),
+            span: receiver.span(),
+        });
+    }
+    let value = match old {
+        Some(lhs) => Expr::Binary {
+            op: if op == AssignOp::AddAssign {
+                BinOp::Add
+            } else {
+                BinOp::Sub
+            },
+            lhs,
+            rhs: Box::new(value),
+            span,
+        },
+        None => value,
+    };
+    args.push(CallArg::read(value));
+    Ok(Stmt::ExprStmt {
+        expr: Expr::MethodCallExpr {
+            receiver,
+            method: "$set".into(),
+            args,
+            span,
+        },
+        span,
+    })
+}
+
 // Desugaring reads the target before the RHS and evaluates its key again on store.
 // A call can change a table even without receiving it as an explicit argument.
-fn stable_operand(expr: &Expr) -> bool {
+pub(crate) fn stable_operand(expr: &Expr) -> bool {
     match expr {
         Expr::Var(..)
         | Expr::IntLit(..)
@@ -859,6 +920,12 @@ fn stable_operand(expr: &Expr) -> bool {
         | Expr::Unary { expr, .. }
         | Expr::TableIndex { key: expr, .. } => stable_operand(expr),
         Expr::Binary { lhs, rhs, .. } => stable_operand(lhs) && stable_operand(rhs),
+        Expr::MethodCallExpr {
+            receiver,
+            method,
+            args,
+            ..
+        } if method == "$index" => stable_operand(receiver) && stable_operand(&args[0].expr),
         _ => false,
     }
 }
@@ -870,12 +937,12 @@ fn check_compound_target(lhs: &Expr, op: &TokenKind, rhs: &Expr) -> Result<(), P
     };
     let key = match base {
         Expr::TableIndex { key, .. } => key.as_ref(),
-        Expr::MethodCallExpr { method, args, .. } if method == "$index" => &args[0].expr,
+        Expr::MethodCallExpr { method, .. } if method == "$index" => base,
         _ => return Ok(()),
     };
     {
         // Native indexed += and -= evaluate the key once, then RHS, then read.
-        if matches!(op, TokenKind::PlusEq | TokenKind::MinusEq) {
+        if matches!(op, TokenKind::PlusEq | TokenKind::MinusEq) && !is_nested_element(base) {
             return Ok(());
         }
         for operand in [key, rhs] {

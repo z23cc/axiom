@@ -325,7 +325,7 @@ impl Checker<'_> {
                 };
                 let before_rhs = self.changes.len();
                 let vty = self.check_expr(value, f, active_tier, env, Some(&target_ty), false);
-                // Lowered *=, /= and +%= use the assignment token for the binary operator.
+                // Except for += and -=, the parser gives the binary operator the assignment token.
                 // Resolve mutations by binding after checking the RHS, including method modes.
                 let compound = *op != AssignOp::Assign
                     || matches!(value,

@@ -28,6 +28,7 @@ mod insertion_stability;
 mod ledger_sequences;
 mod loop_sums;
 mod loops;
+mod map_lookup_proofs;
 mod octagon;
 mod order_induction;
 mod partition_execution;
