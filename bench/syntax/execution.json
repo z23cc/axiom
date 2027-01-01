@@ -19,7 +19,7 @@
   },
   {
     "name": "unit_marker_fold",
-    "source": "module unit_marker_fold\nstruct Step { weight: u64, marker: (), offset: u64 }\n\nfn score(s: Step) -> u64 {\n    s.weight * s.weight + s.offset\n}\n\nfn main() -> u64 {\n    let mut total = 0;\n    for i in 1..5 {\n        let step = new Step { weight: i, marker: (), offset: 3 };\n        total = total + score(step);\n    }\n    total\n}\n",
+    "source": "module unit_marker_fold\nstruct Step { weight: u64, marker: (), offset: u64 }\n\nfn score(s: Step) -> u64 {\n    s.weight * s.weight + s.offset\n}\n\nfn main() -> u64 {\n    let mut total = 0;\n    for i in 1..5 {\n        let step = new Step { weight: i, marker: (), offset: 3 };\n        total += score(step);\n    }\n    total\n}\n",
     "expected": 42,
     "note": "A unit literal separates two numeric fields passed to a helper. Four squares plus four offsets give 42."
   },
@@ -55,7 +55,7 @@
   },
   {
     "name": "division_modulo_branch",
-    "source": "fn score(n: u64) -> u64 {\n    let digit = n / 7 % 5;\n    if digit > 2 {\n        return 10 + n % 23 / 3 * 2;\n    }\n    return 4 + digit * 3;\n}\n\nfn main() -> u64 {\n    return score(97) * 10 + score(84);\n}\n",
+    "source": "fn score(n: u64) -> u64 {\n    let digit = n / 7 % 5;\n    if digit > 2 {\n        return 10 + n % 23 / 3 * 2;\n    }\n    4 + digit * 3\n}\n\nfn main() -> u64 {\n    score(97) * 10 + score(84)\n}\n",
     "expected": 130,
     "note": "Both branches exercise left-associative division and modulo with multiplication binding before addition."
   },
@@ -67,13 +67,13 @@
   },
   {
     "name": "shift_fold",
-    "source": "fn main() -> u64 {\n    let word: u64 = 173;\n    let packed: u64 = (word << 4) ^ 53;\n    return (packed >> 3) & 255;\n}\n",
+    "source": "fn main() -> u64 {\n    let word: u64 = 173;\n    let packed: u64 = (word << 4) ^ 53;\n    (packed >> 3) & 255\n}\n",
     "expected": 92,
     "note": "Left shift produces 0xAD0, XOR gives 0xAE5, then right shift and masking retain the low byte."
   },
   {
     "name": "comparison_digits",
-    "source": "pure module comparison_digits\n\nfn digit(a: u64, b: u64) -> u64 {\n    let equal = match a == b {\n        true => 4,\n        false => 1,\n    };\n    let different = match a != b {\n        true => 2,\n        false => 0,\n    };\n    equal + different\n}\n\nfn main() -> u64 {\n    digit(7 * 6, 42) * 10 + digit(42, 43)\n}\n",
+    "source": "pure module comparison_digits\n\nfn digit(a: u64, b: u64) -> u64 {\n    let equal = if a == b { 4 } else { 1 };\n    let different = match a != b {\n        true if a < b => 2,\n        true => 3,\n        false => 0,\n    };\n    equal + different\n}\n\nfn main() -> u64 {\n    digit(7 * 6, 42) * 10 + digit(42, 43)\n}\n",
     "expected": 43,
     "note": "Boolean matches encode both outcomes of == and !=. Equal operands yield 4 and adjacent operands yield 3."
   },
@@ -115,7 +115,7 @@
   },
   {
     "name": "arena_square_rows",
-    "source": "fn main() -> u64 {\n    let mut total = 0;\n    for row in 1..5 {\n        arena {\n            let mut cells = Vec<u64>.new();\n            for col in 0..row {\n                cells.push(row * row + col);\n            }\n            total = total + cells.wrapping_sum();\n        }\n    }\n    total\n}\n",
+    "source": "fn main() -> u64 {\n    let mut total = 0;\n    for row in 1..5 {\n        arena {\n            let mut cells: Vec<u64> = [];\n            for col in 0..row {\n                cells.push(row * row + col);\n            }\n            total += cells.wrapping_sum();\n        }\n    }\n    total\n}\n",
     "expected": 110,
     "note": "Nested ranges build a fresh arena-local Vec per row. Only scalar sums 1, 9, 30 and 70 survive."
   },
@@ -127,7 +127,7 @@
   },
   {
     "name": "format_box_quotient_remainder",
-    "source": "fn main() -> u64 {\n    let n: u64 = 137;\n    let label = f\"{n / 12} boxes + {n % 12} spare = {n}\";\n    if label == \"11 boxes + 5 spare = 137\" { Str.len(label) } else { 0 }\n}\n",
+    "source": "fn main() -> u64 {\n    let n: u64 = 137;\n    let label = f\"{n / 12} boxes + {n % 12} spare = {n}\";\n    if label == \"11 boxes + 5 spare = 137\" { label.len() } else { 0 }\n}\n",
     "expected": 24,
     "note": "Check quotient, remainder and total interpolation by exact string equality before returning the label length."
   },
@@ -169,7 +169,7 @@
   },
   {
     "name": "loop_comptime_parity",
-    "source": "module loop_comptime_parity\n\nfn main() -> u64 {\n    let mut i: u64 = 1;\n    let mut total: u64 = 0;\n    while i <= 6 {\n        let weight = if i % 2 == 0 { comptime(3 * 4 - 1) } else { comptime(2 + 3) };\n        total = total + weight * i;\n        i = i + 1;\n    }\n    total\n}\n",
+    "source": "module loop_comptime_parity\n\nfn main() -> u64 {\n    let mut i: u64 = 1;\n    let mut total: u64 = 0;\n    while i <= 6 {\n        let weight = if i % 2 == 0 { comptime(3 * 4 - 1) } else { comptime(2 + 3) };\n        total += weight * i;\n        i += 1;\n    }\n    total\n}\n",
     "expected": 177,
     "note": "Runtime parity selects two comptime weights inside a while loop. Odd indices sum to 9 and even indices to 12."
   },
@@ -181,7 +181,7 @@
   },
   {
     "name": "tail_any",
-    "source": "pure module tail_any\n\nfn in_tail(v: Vec<u64>, key: u64) -> bool {\n    Range.new(1, v.len()).any(|i| v[i] == key)\n}\n\nfn main() -> u64 {\n    let v = [11, 4, 4, 9];\n    if in_tail(v, 11) { return 1; }\n    if !in_tail(v, 9) { return 2; }\n    v[1] * v[3] + v.len()\n}\n",
+    "source": "pure module tail_any\n\nfn in_tail(v: Vec<u64>, key: u64) -> bool {\n    (1..v.len()).any(|i| v[i] == key)\n}\n\nfn main() -> u64 {\n    let v = [11, 4, 4, 9];\n    if in_tail(v, 11) { return 1; }\n    if !in_tail(v, 9) { return 2; }\n    v[1] * v[3] + v.len()\n}\n",
     "expected": 40,
     "note": "Range.any skips the first element and finds the last through duplicates. Indexed arithmetic yields 4 * 9 + 4 = 40."
   },

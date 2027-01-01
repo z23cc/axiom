@@ -972,7 +972,7 @@ class Small(Generator):
             item = rng.choice([*numbers, "0", "5", f"{m}.get_or({key()},{rng.choice(['0', '3'])}) +% 1", f"{m}.len()"])
             kind = rng.randrange(14)
             if kind < 6:
-                return [f"{pad}{m}.set({key()}, {item});"]
+                return [pad + store(m, key(), item)]
             if kind < 9:
                 t = self.fresh("t")
                 return [f"{pad}let {t} = {m}.remove({key()});"]
@@ -982,7 +982,7 @@ class Small(Generator):
                 return [f"{pad}{m} = {new};"]
             if kind == 11 and not i:
                 old = self.fresh("o")
-                back = [f"{pad}{m}.set({key()}, 2);", pad + move(m, old)] if rng.random() < 0.6 else []
+                back = [pad + store(m, key(), "2"), pad + move(m, old)] if rng.random() < 0.6 else []
                 return [pad + move(f"let mut {old}", m), f"{pad}{m} = {new};", *back]
             if kind == 12:
                 # Without a model, so this only compares the code.
@@ -1019,7 +1019,7 @@ class Small(Generator):
             args = [f"take {vector}" if ty == "V" else rng.choice(numbers) for _, ty, _ in helper.params]
             fn.body.append(f"    {helper.name}({', '.join(args)})")
             return fn
-        fn.body.append(f"    {vector}.{rng.choice(['len()', 'get(0)', 'get(1)'])}")
+        fn.body.append(f"    {vector}{rng.choice(['.len()', '[0]', '[1]'])}")
         return fn
 
 

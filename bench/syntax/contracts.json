@@ -139,14 +139,14 @@
   },
   {
     "name": "boolean_match_valid",
-    "source": "pure module boolean_match\n\nfn invert(b: bool) -> bool\n    ensures |r| { r != b }\n{\n    match b { true => false, false => true }\n}\n",
+    "source": "pure module boolean_match\n\nfn invert(b: bool) -> bool\n    ensures |r| { r != b }\n{\n    if b { false } else { true }\n}\n",
     "valid": true,
-    "note": "Both match arms return the opposite of the input.",
+    "note": "Both branches return the opposite of the input.",
     "status": "PROVEN"
   },
   {
     "name": "boolean_match_false",
-    "source": "pure module boolean_match\n\nfn invert(b: bool) -> bool\n    ensures |r| { r == b }\n{\n    match b { true => false, false => true }\n}\n",
+    "source": "pure module boolean_match\n\nfn invert(b: bool) -> bool\n    ensures |r| { r == b }\n{\n    if b { false } else { true }\n}\n",
     "valid": false,
     "note": "With b = true the result is false, violating equality.",
     "status": "PROOF_FAILED",
@@ -169,14 +169,14 @@
   },
   {
     "name": "option_match_valid",
-    "source": "module option_match\n\nfn present(x: Option<u64>) -> u64\n    ensures |r| { r <= 1 }\n{\n    match x {\n        Option<u64>.Some => 1,\n        Option<u64>.None => 0,\n    }\n}\n",
+    "source": "module option_match\n\nfn present(x: Option<u64>) -> u64\n    ensures |r| { r <= 1 }\n{\n    match x {\n        Some(_) => 1,\n        None => 0,\n    }\n}\n",
     "valid": true,
     "note": "Some returns 1 and None returns 0.",
     "status": "PROVEN"
   },
   {
     "name": "option_match_false",
-    "source": "module option_match\n\nfn present(x: Option<u64>) -> u64\n    ensures |r| { r == 1 }\n{\n    match x {\n        Option<u64>.Some => 1,\n        Option<u64>.None => 0,\n    }\n}\n",
+    "source": "module option_match\n\nfn present(x: Option<u64>) -> u64\n    ensures |r| { r == 1 }\n{\n    match x {\n        Some(_) => 1,\n        None => 0,\n    }\n}\n",
     "valid": false,
     "note": "For x = None the result is 0, violating equality to 1.",
     "status": "PROOF_FAILED",
@@ -334,14 +334,14 @@
   },
   {
     "name": "vector_push_length_valid",
-    "source": "pure module vector_push\n\nfn pushed_length(x: u64) -> u64\n    ensures |r| { r == 1 }\n{\n    let mut v = Vec.new();\n    v.push(x);\n    v.len()\n}\n",
+    "source": "pure module vector_push\n\nfn pushed_length(x: u64) -> u64\n    ensures |r| { r == 1 }\n{\n    let mut v: Vec<u64> = [];\n    v.push(x);\n    v.len()\n}\n",
     "valid": true,
     "note": "Pushing any x into an empty vector gives length one.",
     "status": "PROVEN"
   },
   {
     "name": "vector_push_length_false",
-    "source": "pure module vector_push\n\nfn pushed_length(x: u64) -> u64\n    ensures |r| { r == 0 }\n{\n    let mut v = Vec.new();\n    v.push(x);\n    v.len()\n}\n",
+    "source": "pure module vector_push\n\nfn pushed_length(x: u64) -> u64\n    ensures |r| { r == 0 }\n{\n    let mut v: Vec<u64> = [];\n    v.push(x);\n    v.len()\n}\n",
     "valid": false,
     "note": "For x = 0, pushing the element gives length one, violating the claimed zero length.",
     "status": "PROOF_FAILED",
@@ -360,52 +360,52 @@
     "valid": false,
     "note": "For v = [7] and i = 0, lookup returns 7, violating 7 != 7.",
     "status": "PROOF_FAILED",
-    "replay": "let mut v = Vec.new(); v.push(7); lookup(v, 0)"
+    "replay": "let v = [7]; lookup(v, 0)"
   },
   {
     "name": "old_vector_increment_valid",
-    "source": "fn increment_first(mut v: Vec<u64>)\n    requires { v.len() > 0 && v[0] < 100 }\n    ensures { v[0] == old(v[0]) + 1 }\n{\n    v[0] = v[0] + 1;\n}\n",
+    "source": "fn increment_first(mut v: Vec<u64>)\n    requires { v.len() > 0 && v[0] < 100 }\n    ensures { v[0] == old(v[0]) + 1 }\n{\n    v[0] += 1;\n}\n",
     "valid": true,
     "note": "Incrementing the first element adds one to its entry value without overflow.",
     "status": "PROVEN"
   },
   {
     "name": "old_vector_increment_false",
-    "source": "fn increment_first(mut v: Vec<u64>)\n    requires { v.len() > 0 && v[0] < 100 }\n    ensures { v[0] != old(v[0]) + 1 }\n{\n    v[0] = v[0] + 1;\n}\n",
+    "source": "fn increment_first(mut v: Vec<u64>)\n    requires { v.len() > 0 && v[0] < 100 }\n    ensures { v[0] != old(v[0]) + 1 }\n{\n    v[0] += 1;\n}\n",
     "valid": false,
     "note": "For v = [0], the first element becomes 1, equal to its entry value plus one.",
     "status": "PROOF_FAILED",
-    "replay": "let mut v = Vec.new(); v.push(0); increment_first(mut v)"
+    "replay": "let mut v = [0]; increment_first(mut v)"
   },
   {
     "name": "range_any_valid",
-    "source": "pure module range_probe\nfn has_value(v: Vec<u64>, x: u64) -> bool\nensures |r| { r == v.contains(x) }\n{ Range.new(0, v.len()).any(|i| v[i] == x) }\n",
+    "source": "pure module range_probe\nfn has_value(v: Vec<u64>, x: u64) -> bool\nensures |r| { r == v.contains(x) }\n{ (0..v.len()).any(|i| v[i] == x) }\n",
     "valid": true,
     "note": "An index with value x exists exactly when the vector contains x.",
     "status": "PROVEN"
   },
   {
     "name": "range_any_false",
-    "source": "pure module range_probe\nfn has_value(v: Vec<u64>, x: u64) -> bool\nensures |r| { r != v.contains(x) }\n{ Range.new(0, v.len()).any(|i| v[i] == x) }\n",
+    "source": "pure module range_probe\nfn has_value(v: Vec<u64>, x: u64) -> bool\nensures |r| { r != v.contains(x) }\n{ (0..v.len()).any(|i| v[i] == x) }\n",
     "valid": false,
     "note": "For v = [7] and x = 7, both the result and v.contains(x) are true, violating inequality.",
     "status": "PROOF_FAILED",
-    "replay": "let mut v = Vec.new(); v.push(7); has_value(v, 7)"
+    "replay": "let v = [7]; has_value(v, 7)"
   },
   {
     "name": "range_all_valid",
-    "source": "pure module range_all\n\nfn all_nonzero(v: Vec<u64>) -> bool\nensures |r| { r == !v.contains(0) }\n{ Range.new(0, v.len()).all(|i| v[i] != 0) }\n",
+    "source": "pure module range_all\n\nfn all_nonzero(v: Vec<u64>) -> bool\nensures |r| { r == !v.contains(0) }\n{ (0..v.len()).all(|i| v[i] != 0) }\n",
     "valid": true,
     "note": "Every index holds a nonzero value exactly when the vector lacks zero.",
     "status": "PROVEN"
   },
   {
     "name": "range_all_false",
-    "source": "pure module range_all\n\nfn all_nonzero(v: Vec<u64>) -> bool\nensures |r| { r == !v.contains(1) }\n{ Range.new(0, v.len()).all(|i| v[i] != 0) }\n",
+    "source": "pure module range_all\n\nfn all_nonzero(v: Vec<u64>) -> bool\nensures |r| { r == !v.contains(1) }\n{ (0..v.len()).all(|i| v[i] != 0) }\n",
     "valid": false,
     "note": "For v = [0] the function returns false, yet the vector lacks one.",
     "status": "PROOF_FAILED",
-    "replay": "let mut v = Vec.new(); v.push(0); all_nonzero(v)"
+    "replay": "let v = [0]; all_nonzero(v)"
   },
   {
     "name": "filter_count_length_bound",
@@ -420,7 +420,7 @@
     "valid": false,
     "note": "For v = [7] and key = 7, the count and length are both 1, violating the strict bound.",
     "status": "PROOF_FAILED",
-    "replay": "let mut v = Vec.new(); v.push(7); keep(take v, 7)"
+    "replay": "let v = [7]; keep(take v, 7)"
   },
   {
     "name": "closure_application_valid",

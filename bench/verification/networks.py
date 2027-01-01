@@ -53,10 +53,10 @@ fn sort(take v: Vec<u64>) -> Vec<u64> requires {{ v.len() == {width} }} {{
 """
     for index, (i, j) in enumerate(pairs):
         saved = j if bad_swap and index == 0 else i
-        source += f"""    if v.get({i}) > v.get({j}) {{
-        let t = v.get({saved});
-        v.set({i}, v.get({j}));
-        v.set({j}, t);
+        source += f"""    if v[{i}] > v[{j}] {{
+        let t = v[{saved}];
+        v[{i}] = v[{j}];
+        v[{j}] = t;
     }}
 """
     return source + "    v\n}\n"
@@ -151,12 +151,11 @@ def check_sample(axiom, path, source, row):
     elif row["expected"] == "counterexample" and "report" in row:
         # Replay the checker's validated witness, even if our oracle found another.
         sample = row["report"]
-    lines = ["fn main() -> u64 {", "    let mut a = Vec.new();"]
-    lines.extend(f"    a.push({v});" for v in sample["input"])
+    lines = ["fn main() -> u64 {", f"    let a: Vec<u64> = {list(sample['input'])};"]
     lines.append("    let b = sort(take a);")
     lines.append(f"    if b.len() != {row['width']} {{ return 99; }}")
     for i, value in enumerate(sample["output"]):
-        lines.append(f"    if b.get({i}) != {value} {{ return {i + 1}; }}")
+        lines.append(f"    if b[{i}] != {value} {{ return {i + 1}; }}")
     lines.extend(["    0", "}", ""])
     path.write_bytes(source + "\n".join(lines).encode())
     result = subprocess.run(

@@ -13,13 +13,13 @@ from threshold import invoke
 
 COUNT = "r.filter(|x| x == key).count()"
 PRESERVED = COUNT + " == old(v.filter(|x| x == key).count())"
-SWAP_TEMPLATE = """    let t = v.get({i});
-    v.set({i}, v.get({j}));
-    v.set({j}, t);
+SWAP_TEMPLATE = """    let t = v[{i}];
+    v[{i}] = v[{j}];
+    v[{j}] = t;
 """
 SWAP = SWAP_TEMPLATE.format(i=0, j=1)
-OVERWRITE = "    v.set(0, v.get(1));\n"
-PAIR = "r.get(0) == old(v.get(1)), r.get(1) == old(v.get(0))"
+OVERWRITE = "    v[0] = v[1];\n"
+PAIR = "r[0] == old(v[1]), r[1] == old(v[0])"
 
 
 def program(body, post=PRESERVED, pre="v.len() >= 2", extra=""):
@@ -52,7 +52,7 @@ def cases():
     yield (
         "compare_exchange",
         "valid",
-        program("    if v.get(0) > v.get(1) {\n" + indent(SWAP, "    ") + "    }\n"),
+        program("    if v[0] > v[1] {\n" + indent(SWAP, "    ") + "    }\n"),
     )
     yield "count_bound", "valid", program("", COUNT + " <= r.len()", pre="")
     yield "empty_count", "valid", program("", COUNT + " == 0", pre="v.len() == 0")
@@ -64,8 +64,8 @@ def cases():
         "invalid",
         program(OVERWRITE, PRESERVED.replace("== key", "== 7")),
     )
-    yield "lost_temporary", "invalid", program(OVERWRITE + "    v.set(1, v.get(0));\n")
-    yield "duplicate_key", "invalid", program("    v.set(0, key);\n")
+    yield "lost_temporary", "invalid", program(OVERWRITE + "    v[1] = v[0];\n")
+    yield "duplicate_key", "invalid", program("    v[0] = key;\n")
     yield (
         "strict_bound",
         "invalid",

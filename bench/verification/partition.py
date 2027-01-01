@@ -24,22 +24,22 @@ def program(name):
     left, right = BOUNDS[name]
     header = f"""pure module scans
 fn partition(v: Vec<u64>, key: u64) -> u64
-    ensures |r| {{ r <= v.len(), r == 0 || v.get(r - 1) {left} key, r == v.len() || v.get(r) {right} key }}
+    ensures |r| {{ r <= v.len(), r == 0 || v[r - 1] {left} key, r == v.len() || v[r] {right} key }}
 {{
     let mut lo: u64 = 0;
     let mut hi: u64 = v.len();
     while lo < hi decreases {{ hi - lo }}"""
     body = f""" {{
         let mid = lo + (hi - lo) / 2;
-        if v.get(mid) {left} key {{ lo = mid + 1; }} else {{ hi = mid; }}
+        if v[mid] {left} key {{ lo = mid + 1; }} else {{ hi = mid; }}
     }}
     lo
 }}
 """
     facts = (
         " invariant { lo <= hi, hi <= v.len(), "
-        f"lo == 0 || v.get(lo - 1) {left} key, "
-        f"hi == v.len() || v.get(hi) {right} key }}"
+        f"lo == 0 || v[lo - 1] {left} key, "
+        f"hi == v.len() || v[hi] {right} key }}"
     )
     return header + body, header + facts + body
 
@@ -65,14 +65,14 @@ def programs():
         yield name + "_protected", "protected", manual, None
 
     for name, base, old, new in (
-        ("include_equal", "ascending_lower", "v.get(mid) < key", "v.get(mid) <= key"),
-        ("exclude_equal", "descending_upper", "v.get(mid) >= key", "v.get(mid) > key"),
-        ("wrong_successor", "ascending_lower", "v.get(r) >= key", "v.get(r) > key"),
+        ("include_equal", "ascending_lower", "v[mid] < key", "v[mid] <= key"),
+        ("exclude_equal", "descending_upper", "v[mid] >= key", "v[mid] > key"),
+        ("wrong_successor", "ascending_lower", "v[r] >= key", "v[r] > key"),
         (
             "wrong_predecessor",
             "descending_lower",
-            "v.get(r - 1) > key",
-            "v.get(r - 1) < key",
+            "v[r - 1] > key",
+            "v[r - 1] < key",
         ),
         ("stalled_lo", "ascending_lower", "lo = mid + 1", "lo = mid"),
         ("stalled_hi", "ascending_lower", "hi = mid;", "hi = mid + 1;"),

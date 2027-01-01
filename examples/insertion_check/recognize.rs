@@ -71,10 +71,10 @@ fn template(module: &Module) -> Option<(BinOp, String)> {
              let mut {i}: u64 = 0;
              while {i} < {v}.len(){outer_measure} {{
                  let mut {j} = {i};
-                 while {j} > 0 && {v}.get({j} - 1) {comparison} {v}.get({j}){inner_measure} {{
-                     let {t} = {v}.get({j} - 1);
-                     {v}.set({j} - 1, {v}.get({j}));
-                     {v}.set({j}, {t});
+                 while {j} > 0 && {v}[{j} - 1] {comparison} {v}[{j}]{inner_measure} {{
+                     let {t} = {v}[{j} - 1];
+                     {v}[{j} - 1] = {v}[{j}];
+                     {v}[{j}] = {t};
                      {j} -= 1;
                  }}
                  {i} += 1;
@@ -126,10 +126,7 @@ mod tests {
                 for inner in ["", " decreases { j }"] {
                     let source = SORT
                         .replace("v.len() {", &format!("v.len(){outer} {{"))
-                        .replace(
-                            " > v.get(j) {",
-                            &format!(" {} v.get(j){inner} {{", op.as_str()),
-                        );
+                        .replace(" > v[j] {", &format!(" {} v[j]{inner} {{", op.as_str()));
                     assert_eq!(recognize(&source).unwrap(), op, "{source}");
                 }
             }
@@ -162,7 +159,7 @@ fn sort(take j: Vec<u64>) -> Vec<u64> {
         for name in ["i", "j", "v", "sort", "Vec"] {
             let source = SORT
                 .replace("let t =", &format!("let {name} ="))
-                .replace("set(j, t)", &format!("set(j, {name})"));
+                .replace("v[j] = t", &format!("v[j] = {name}"));
             assert!(recognize(&source).is_err(), "{source}");
         }
     }
@@ -182,17 +179,17 @@ fn sort(take j: Vec<u64>) -> Vec<u64> {
             ("j = i", "j = 0"),
             ("j > 0 &&", "j >= 0 &&"),
             ("j > 0 &&", "j > 0 ||"),
-            ("> v.get(j)", "== v.get(j)"),
-            ("> v.get(j)", "> v.get(i)"),
-            ("v.get(j) {", "v.get(j) decreases j {"),
-            ("v.get(j) {", "v.get(j) decreases { i } {"),
-            ("let t = v.get(j - 1)", "let t = v.get(j)"),
-            ("set(j - 1,", "set(i,"),
-            ("set(j, t)", "set(j, 0)"),
+            ("> v[j]", "== v[j]"),
+            ("> v[j]", "> v[i]"),
+            ("v[j] {", "v[j] decreases j {"),
+            ("v[j] {", "v[j] decreases { i } {"),
+            ("let t = v[j - 1]", "let t = v[j]"),
+            ("v[j - 1] =", "v[i] ="),
+            ("v[j] = t", "v[j] = 0"),
             ("j -= 1;", "j -= 1; v.push(t);"),
             ("j -= 1;", "j -= 0;"),
             ("i += 1;", "i += 2;"),
-            ("\n    v\n", "\n    Vec.new()\n"),
+            ("\n    v\n", "\n    []\n"),
         ] {
             let source = SORT.replace(old, new);
             assert_ne!(source, SORT);

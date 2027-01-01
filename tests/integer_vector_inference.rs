@@ -77,26 +77,24 @@ fn first_negative_push_selects_i64_unless_the_empty_vector_is_typed() {
 
 #[test]
 fn signed_stores_need_a_type_when_the_empty_vector_defaults_to_u64() {
-    for empty in ["[]"] {
-        for body in [
-            "for i in 0..3 { v.push(neg(7 + i)); }",
-            "if true { v.push(neg(7)); }",
-            "match neg(7) { let n => v.push(n) };",
-            "let g = |x| v.push(x); g(neg(7));",
-            "for i in 0..1 { v.push(i); } v[0] = neg(7);",
-        ] {
-            let source = format!(
-                "module m
-                 fn neg(n: u64) -> i64 {{ let z: i64 = 0; z - I64.from_bits(n) }}
-                 fn main() -> i64 {{ let mut v = {empty}; {body} v[0] / 2 }}"
-            );
-            let report = engines::refused(&source, "TYPE_MISMATCH");
-            assert!(
-                report.contains("a `Vec` holds u64, found i64"),
-                "{source}\n{report}"
-            );
-            assert!(report.contains("let mut v: Vec<i64>"), "{source}\n{report}");
-        }
+    for body in [
+        "for i in 0..3 { v.push(neg(7 + i)); }",
+        "if true { v.push(neg(7)); }",
+        "match neg(7) { let n => v.push(n) };",
+        "let g = |x| v.push(x); g(neg(7));",
+        "for i in 0..1 { v.push(i); } v[0] = neg(7);",
+    ] {
+        let source = format!(
+            "module m
+             fn neg(n: u64) -> i64 {{ let z: i64 = 0; z - I64.from_bits(n) }}
+             fn main() -> i64 {{ let mut v = []; {body} v[0] / 2 }}"
+        );
+        let report = engines::refused(&source, "TYPE_MISMATCH");
+        assert!(
+            report.contains("a `Vec` holds u64, found i64"),
+            "{source}\n{report}"
+        );
+        assert!(report.contains("let mut v: Vec<i64>"), "{source}\n{report}");
     }
 }
 

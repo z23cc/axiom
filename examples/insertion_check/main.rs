@@ -19,8 +19,8 @@ fn specialize(op: BinOp) -> String {
         "<="
     };
     INDUCTION
-        .replace(") <= ", &format!(") {order} "))
-        .replace(") > v.get(", &format!(") {} v.get(", op.as_str()))
+        .replace("] <= ", &format!("] {order} "))
+        .replace("] > v[", &format!("] {} v[", op.as_str()))
 }
 
 fn verify(program: &str, names: &[&str]) -> Result<Value, String> {
@@ -112,7 +112,7 @@ mod tests {
     fn both_orders_and_both_tie_rules_have_complete_proofs() {
         let source = include_str!("sort.ax");
         for op in [">", ">=", "<", "<="] {
-            let input = source.replace(") > v.get(", &format!(") {op} v.get("));
+            let input = source.replace("] > v[", &format!("] {op} v["));
             let report = prove(&input).unwrap();
             assert_eq!(report["comparison"], op);
             let stable = &report["stability"];
@@ -127,16 +127,14 @@ mod tests {
             let relation = if op.starts_with('<') { ">=" } else { "<=" };
             let proof = report["induction_source"].as_str().unwrap();
             for receiver in ["v", "r"] {
-                assert!(proof.contains(&format!(
-                    "{receiver}.get(k - 1) {relation} {receiver}.get(k)"
-                )));
+                assert!(proof.contains(&format!("{receiver}[k - 1] {relation} {receiver}[k]")));
             }
             assert_eq!(report["induction"].as_object().unwrap().len(), 5);
             assert!(
                 report["induction_source"]
                     .as_str()
                     .unwrap()
-                    .contains(&format!("v.get(j - 1) {op} v.get(j)"))
+                    .contains(&format!("v[j - 1] {op} v[j]"))
             );
         }
     }

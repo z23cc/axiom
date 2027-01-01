@@ -85,7 +85,7 @@
     ],
     "safe_vec_get_or": [
       {
-        "body": "if i < v.len() { v.get(i) } else { fallback }"
+        "body": "if i < v.len() { v[i] } else { fallback }"
       }
     ],
     "bounded_slice_len": [
