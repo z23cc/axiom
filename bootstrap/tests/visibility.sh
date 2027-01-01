@@ -149,6 +149,13 @@ typestate W { A { n: u64 }, B { n: u64 } }|W|fn g(take w: W<A>) -> W<B> { new W.
 trait Z { fn b(self) -> u64; }|Z|impl Z for u64 { fn b(self) -> u64 { 1 } } fn main() -> u64 { 0 }
 extern fn ext(x: u64) -> u64;|ext|fn main() -> u64 uses { Ffi } { sanitize(ext(1)) }
 EOF
+# A column or a field of a variant can have a `pub`, which changes nothing.
+name=T
+for column in 'a: u64' 'pub a: u64'; do
+    exports pub "table T { $column }" 'fn main() -> u64 uses { T } { T.sum(a) }' 0 OK
+    exports '' "table T { $column }" 'fn main() -> u64 uses { T } { T.sum(a) }' 1 'private symbol `T`'
+    exports pub "typestate T { A { $column }, B { a: u64 } }" 'fn g(take t: T<A>) -> T<B> { new T.B { a: t.a } } fn main() -> u64 { 0 }' 0 OK
+done
 # The methods of a trait are as visible as the trait, whatever stands before them.
 name=Z
 private='cannot call private method `b`'

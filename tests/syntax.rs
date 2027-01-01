@@ -540,7 +540,7 @@ fn an_item_takes_only_the_modifiers_that_it_supports() {
         "module m\npub @server §@memo durable table T { a: u64 }",
         "a table cannot be `@memo`",
     );
-    for modifier in ["pub", "priv", "pub priv"] {
+    for modifier in ["pub", "pub priv"] {
         refused(
             &format!("module m\ntrait T {{ fn f(self) -> u64;\n §{modifier} fn g(self) -> u64; }}"),
             "expected 'fn', found Ident(\"p",

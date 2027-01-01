@@ -2236,8 +2236,8 @@ fn parse_fields(is_struct: bool, visibility: bool) -> u64
     let _lb = expect(32, "`{`");
     let mut count: u64 = 0;
     while peek_k() != 33 {
-        refuse_priv();
-        let private_field = visibility && !eat_pub();
+        // Columns and the fields of variants are as visible as what they belong to.
+        let private_field = !eat_pub() && visibility;
         let col = expect(20, "the name of a column or field");
         let _cl = expect(35, "`:`");
         if is_struct {
@@ -2261,9 +2261,6 @@ fn parse_fields(is_struct: bool, visibility: bool) -> u64
             let _secret = bump();
             add_param(col, parse_secret_column(), count);
         } else {
-            if tok_is(col, "pub") {
-                refuse_name(col, "a column cannot have the name ", "");
-            }
             add_param(col, parse_signature_type(false), count);
         }
         count += 1;
@@ -2761,6 +2758,7 @@ fn parse_trait()
     let _t = Traits.insert(trait_name);
     let _lb = expect(32, "`{`");
     while peek_k() != 33 {
+        refuse_priv();
         let _fk = expect(2, "`fn` or `}`");
         let name = expect(20, "the name of a method");
         check_plain(name);

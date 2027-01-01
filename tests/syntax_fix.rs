@@ -63,8 +63,8 @@ const RULES: [(&str, &str, &str); 27] = [
     ),
     (
         "SYNTAX_PRIV",
-        "table Rows { priv x: u64 } enum E { A { priv n: u64 } }",
-        "table Rows { x: u64 } enum E { A { n: u64 } }",
+        "table Rows { priv x: u64 } enum E { A { priv n: u64 } } trait T { priv fn f(self) -> u64; }",
+        "table Rows { x: u64 } enum E { A { n: u64 } } trait T { fn f(self) -> u64; }",
     ),
     (
         "SYNTAX_RANGE_NEW",

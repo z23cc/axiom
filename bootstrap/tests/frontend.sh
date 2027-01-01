@@ -478,6 +478,6 @@ fn main() -> u64 { let e = side.A; 1 }' 3 'must start with a capital letter' '[U
 refused variant_lower 'enum Side { left, Right }
 fn main() -> u64 { let e = Side.left; 1 }' 3 'must start with a capital letter' '[UNKNOWN_VAR]'
 refused column 'table T { pub: u64 }
-fn main() -> u64 { 1 }' 2 'a column cannot have the name `pub`' 'parse error'
+fn main() -> u64 { 1 }' 2 'expected the name of a column or field' 'parse error'
 
 echo 'PASS discarded comparisons, compound writes and reserved names'
