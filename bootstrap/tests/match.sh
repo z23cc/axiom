@@ -187,6 +187,10 @@ AX
         # Rust reports duplicate arms as unreachable but accepts the program.
         status=0
         "$AXIOM" check "$out/$1.ax" > "$out/rust" 2>&1 || status=$?
+        if [ "$6" = syntax ]; then
+            [ "$status" -ne 0 ] && grep -Fq 'parse error' "$out/rust" || { cat "$out/rust" >&2; exit 1; }
+            return
+        fi
         case $6 in
             accepted|MATCH_UNREACHABLE) expected=0 ;;
             *) expected=2 ;;
@@ -239,7 +243,7 @@ reject struct_subject Box 'match x { _ => 2 }' \
 reject vector_arm u64 'let v = match x { 0 => [1], _ => [2] }; v.len()' \
     3 'a match arm cannot have a value of this type' accepted
 reject statement_without_semicolon u64 'match x { 0 => choose(1), _ => 2 } 0' \
-    2 'expected' PARSE
+    2 'expected' syntax
 
 # A match in a function with a contract has no meaning for the prover yet, so nothing is proven.
 cat > "$out/unproven.ax" <<'AX'
