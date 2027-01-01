@@ -39,6 +39,8 @@ struct Values<'a> {
 impl<'a> Values<'a> {
     fn item(&mut self, item: &'a Item) {
         match item {
+            // A table gives the values of its columns to a kernel.
+            Item::Fn(f) if f.tier == Tier::Gpu => self.body(f),
             Item::Fn(f) => self.function(f),
             Item::Impl(i) => i.methods.iter().for_each(|f| self.function(f)),
             Item::Trait(t) => {
@@ -68,6 +70,11 @@ impl<'a> Values<'a> {
 
     fn function(&mut self, f: &FnDef) {
         self.signature(&f.name, &f.params, &f.ret_ty, f.span);
+        self.body(f);
+    }
+
+    fn body(&mut self, f: &FnDef) {
+        self.symbol.clone_from(&f.name);
         self.block(&mut f.body.clone());
         for clause in f.requires.iter().chain(&f.ensures).chain(&f.decreases) {
             self.expr(&mut clause.clone());
@@ -101,6 +108,8 @@ impl<'a> Values<'a> {
                 span,
                 ..
             } = stmt
+                // The elements of an array `[f32; n]`.
+                && !name.starts_with("__array_")
             {
                 self.check(ty, &format!("the variable `{name}`"), *span);
             }
@@ -152,13 +161,13 @@ impl<'a> Values<'a> {
         match ty {
             TypeExpr::Named(name) => {
                 match (parse_generic_inst_str(name), self.aliases.get(&**name)) {
-                    (Some((base, args)), _) => is_option(&base) && args.iter().any(holds),
+                    (Some((base, args)), _) => keeps_value(&base) && args.iter().any(holds),
                     (None, Some(ty)) => holds(ty),
                     (None, None) => name == SINGLE,
                 }
             }
             TypeExpr::Typestate(base, arg) => {
-                is_option(base) && holds(&TypeExpr::Named(arg.clone()))
+                keeps_value(base) && holds(&TypeExpr::Named(arg.clone()))
             }
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => holds(inner),
             TypeExpr::Union(items) => items.iter().any(holds),
@@ -174,6 +183,7 @@ impl<'a> Values<'a> {
     }
 }
 
-fn is_option(base: &str) -> bool {
-    matches!(base, "Option" | "Result")
+/// Whether the generic type `base` holds its arguments as values.
+fn keeps_value(base: &str) -> bool {
+    matches!(base, "Option" | "Result" | "Tuple2" | "Tuple3" | "Tuple4")
 }

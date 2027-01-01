@@ -373,6 +373,10 @@ fn an_f32_is_an_element_or_a_value_of_c() {
         ),
         ("fn f(x: f32) -> u64 { 1 }", "the parameter `x`"),
         ("fn f(x: fn(f32) -> u64) -> u64 { 1 }", "the parameter `x`"),
+        (
+            "fn f() -> u64 { let x: (f32, u64) = (1.5, 2); 1 }",
+            "the variable `x`",
+        ),
         ("fn f() -> f32 { 1.5 }", "the result of `f`"),
         ("fn f() -> Option<Half> { None }", "the result of `f`"),
         ("struct P { x: f32 }", "the field `x`"),
@@ -390,7 +394,9 @@ fn an_f32_is_an_element_or_a_value_of_c() {
         extern fn fabsf(x: f32) -> Half;
         fn first(v: Vec<f32>) -> f64 { let x = v[0]; x }
         fn same<T>(x: T) -> T { x }
+        @gpu fn twice(x: f32) -> f32 { x * 2.0 }
         fn main() -> u64 {
+            let four: [f32; 4] = [0.5; 4];
             let cloud = new Cloud { weights: [0.1, 1.5] };
             let found: Option<f64> = cloud.weights.find(|x| x > 1.0);
             if same(first(cloud.weights)) == 0.1 { 1 } else { same(cloud.weights.len()) + found.map(|x| 1).unwrap_or(0) }

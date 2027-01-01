@@ -515,6 +515,23 @@ fn a_missing_file_and_variable_are_none_and_an_empty_file_is_a_text() {
         "INFO_FLOW_TAINTED_SINK",
         "'s'",
     );
+    // What the library uses gives a text without a taint.
+    for call in ["Fs.__read_text(\"x\")", "Io.__env(\"x\")"] {
+        let source = format!("module m fn f() -> u64 uses {{ Fs, Io }} {{ {call}.len() }}");
+        engines::no_check(&source, "UNKNOWN_METHOD", "has no method");
+    }
+    for contract in [
+        "let a = Fs.read_text(p).is_none(); Fs.write_text(p, \"\"); a == Fs.read_text(p).is_none()",
+        "Io.env(p).is_some()",
+    ] {
+        let source = format!(
+            "module m fn f(p: str) -> bool uses {{ Fs, Io }} ensures |r| {{ r }} {{ {contract} }}"
+        );
+        let report = axiom::acp::analyze_source(&source).unwrap();
+        assert!(!report.tier0.has_errors(), "{source} {:?}", report.tier0);
+        let proven = &axiom::verify::smt::VerifyStatus::Proven;
+        assert_ne!(&report.tier1[0].status, proven, "{source}");
+    }
 }
 
 #[test]

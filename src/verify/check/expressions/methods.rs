@@ -340,7 +340,13 @@ impl Checker<'_> {
         let method = &method.to_string();
         let span = &span;
 
-        let op = builtins::lookup(receiver, method, true);
+        // The text that `Fs.__read_text` gives has no taint, so only the library can call it.
+        let of_library = f
+            .origin_module
+            .as_deref()
+            .is_some_and(|origin| origin.starts_with("<stdlib>/"));
+        let op = builtins::lookup(receiver, method, true)
+            .filter(|op| of_library || !op.name.starts_with("__"));
         if let Some(op) = op {
             self.check_op(op, args.len(), 0, f, *span);
         } else if builtins::is_module(receiver) && !self.tables.contains_key(receiver) {
