@@ -40,7 +40,7 @@ AX
     fi
 }
 
-check missing '' 5 "UNPROVEN \`count\`"
+check inferred '' 0 'Z3 Formal Verification: PROVEN functions: 1'
 check valid 'invariant { i <= n }' 0 'Z3 Formal Verification: PROVEN functions: 1'
 
 # Only the invariant changes. Each variant invalidates one proof obligation.

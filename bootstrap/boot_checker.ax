@@ -1721,10 +1721,10 @@ fn check_pure(nid: u64)
     if ctx == 1 && (k == 8 || k == 200 || (k == 33 && (AstNodes[nid].a == 72 || AstNodes[nid].a == 73))) {
         return;
     }
-    if ctx == 1 && (k == 110 || k == 111 || k == 123 || k == 43 || k == 152 || k == 193) {
+    if ctx == 1 && (k == 110 || k == 111 || k == 123 || k == 152 || k == 193) {
         return;
     }
-    if (ctx == 1 || ctx == 3) && !(k == 1 || k == 2 || k == 3 || k == 6 || k == 7 || k == 9 || k == 22 || k == 24 || k == 25) {
+    if (ctx == 1 || ctx == 3) && !(k == 1 || k == 2 || k == 3 || k == 6 || k == 7 || k == 9 || k == 22 || k == 24 || k == 25 || k == 43) {
         refuse_kind(AstNodes[nid].tok, k, " in a contract or range query is not in the self-hosted subset");
     }
     if ctx == 2 && !(k == 1 || k == 3 || k == 6 || k == 9 || k == 24) {
@@ -2945,12 +2945,21 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
         }
         let inv = AstNodes[nid].c;
         let outer_slots = State[0].slot;
-        if inv != 0 && in_test() {
-            refuse(tok, "an `invariant` in a test is not in the self-hosted subset");
+        if (inv != 0 || AstNodes[nid].f != 0) && in_test() {
+            refuse(tok, "an `invariant` or `decreases` in a test is not in the self-hosted subset");
         }
         if inv != 0 {
             State[0].pure_ctx = 1;
             check_conditions(inv);
+            State[0].pure_ctx = 0;
+            Fns[State[0].fn_id].proof = 1;
+        }
+        let measure = AstNodes[nid].f;
+        if measure != 0 {
+            State[0].pure_ctx = 1;
+            if check_expr(measure) != 7 {
+                check_type(AstNodes[measure].tok, AstNodes[measure].ty, 2);
+            }
             State[0].pure_ctx = 0;
             Fns[State[0].fn_id].proof = 1;
         }
@@ -2959,9 +2968,7 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
         if consumed_before(scope) != consumed {
             refuse(tok, "consuming an outer variable in a loop is not in the self-hosted subset");
         }
-        if inv != 0 {
-            AstNodes[nid].d = loop_writes(nid, outer_slots);
-        }
+        AstNodes[nid].d = loop_writes(nid, outer_slots);
         return false;
     }
     if k == 270 {

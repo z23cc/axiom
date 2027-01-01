@@ -451,7 +451,7 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (2, p("const X: u64 = 3;", "1"), "t:2:1: expected `fn`, `table`, `struct`, `enum`, `typestate`, `trait` or `impl`"),
         (2, p("@memo", "1"), "t:2:1: only `@gpu`, `@server` and `@client` annotations are in the self-hosted subset"),
         (2, p("fn f<T,U>(x:T)->T {x}", "1"), "t:2:7: generic functions support one type parameter"),
-        (2, p("fn f(x: u64) -> u64 decreases { x } { x }", "1"), "t:2:21: `decreases` is not in"),
+        (2, p("fn f(x: u64) -> u64 decreases { x } { x }", "1"), "t:2:21: expected `{`, found `decreases`"),
         (2, p("fn f(x: u64) -> u64 { old(x) }", "1"), "`old`"),
         (2, p("fn f(x: u64, x: u64) -> u64 { x }", "1"), "t:2:14: `x` is defined twice"),
         // Names, types, effects and mutability.
@@ -678,14 +678,15 @@ fn a_contract_is_proven_only_if_it_holds() {
         (f("requires { x > 5 && x < 3 } ensures |r| { r == 99 }", "x"), "no input satisfies `requires`"),
         (f("requires { x > 5, x < 3 }", "x"), "no input satisfies `requires`"),
         ("module t\nfn main() -> u64 requires { false } { 0 }\n".to_owned(), "no input satisfies `requires`"),
-        (f("ensures |r| { r == 0 }", "let mut i = x; while i > 0 { i -= 1; } i"), "cannot use `while`"),
+        (f("ensures |r| { r == 0 }", "let mut i = x; while i > 1 { i -= 1; } i"), "UNPROVEN `f`: the inferred loop invariants"),
+        (f("ensures |r| { r == 0 }", "while x > 0 { } x"), "UNPROVEN `f`: the inferred loop invariants"),
         // Only the contract of a callee counts.
         (calls(&format!("{positive} {{ x }}"), &format!("{one} {{ g(x) }}")), weak),
         (calls("{ if x > 0 { return x; } 1 }", &format!("{one} {{ g(x) }}")), weak),
         // A callee without `ensures` has to end with a result too, however far away it is.
         (calls("requires { x < 10 } { 1 / 0 }", &zero("g(0)")), "Proof FAILED (counterexample found) for `g`"),
         (calls("{ 18446744073709551615 + 1 }", &zero("g(0)")), "Proof FAILED (counterexample found) for `g`"),
-        (calls("{ let mut i = x; while i < 1 { i = 1 / 0; } i }", &zero("g(0)")), "UNPROVEN `g`: the self-hosted prover cannot use `while`"),
+        (calls("{ let mut i = x; while i < 1 { i = 1 / 0; } i }", &zero("g(0)")), "UNPROVEN `g`: the inferred loop invariants"),
         (calls("{ h(x) }\nfn h(x: u64) -> u64 { 1 / x }", &zero("g(0)")), "Proof FAILED (counterexample found) for `h`"),
         // Nothing runs here that could check a `requires` which has no proof.
         (calls(&format!("{positive} {{ x }}"), "{ g(0) }"), "t:3:23: UNPROVEN `requires` of `g`"),
@@ -693,6 +694,7 @@ fn a_contract_is_proven_only_if_it_holds() {
     #[rustfmt::skip]
     let kept: &[(String, &[&str])] = &[
         (f("ensures |r| { r <= 10 }", "let mut y = x; if x > 10 { y = 10; } y"), &["f"]),
+        (f("ensures |r| { r == 0 }", "let mut i = x; while i > 0 { i -= 1; } i"), &["f"]),
         (f("requires { x < 10 } ensures |r| { r <= 10 }", "let mut y = x; y += 1; y"), &["f"]),
         (f("requires { x < 100 } ensures |r| { r > x }", "x + 1"), &["f"]),
         (f("ensures |r| { r == x }", "let y = x; if x > 3 { let y = 1; } y"), &["f"]),

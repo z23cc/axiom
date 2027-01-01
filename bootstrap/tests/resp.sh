@@ -151,6 +151,14 @@ if [ -n "${AXIOM:-}" ]; then
     diff -u "$out/expected" "$out/reference"
 fi
 
+# Nothing proves the loops of a test, so a wrong measure there must not pass.
+cat > "$out/measure.ax" <<'AX'
+module measure
+test "counts" { let mut i: u64 = 0; while i < 3 decreases { i } { i = i + 1; } assert_eq(i, 3); }
+fn main() -> u64 { 0 }
+AX
+expect 3 '`decreases` in a test' "$compiler" --verify-only "$out/measure.ax"
+
 # Both kinds of loops run their body again, so neither can consume an outer buffer.
 for loop in 'for i in 0..2' 'while true'; do
     printf 'module again\nimport std_bytes;\nfn main() -> u64 { let mut b = Bytes.new(); %s { let t = b.into_utf8(); } 0 }\n' \

@@ -1766,6 +1766,51 @@ fn return_arm_value(blk: u64)
     AstNodes[blk].b = 0;
 }
 
+// The clauses come in any order. The body starts after all of them, so its
+// first node separates its variables from those of the clauses.
+fn parse_while(tok: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
+{
+    let cond = parse_expr();
+    let mut inv: u64 = 0;
+    let mut last: u64 = 0;
+    let mut measure: u64 = 0;
+    let clauses = AstNodes.len();
+    while peek_k() == 28 || peek_k() == 201 {
+        let clause = bump();
+        if Tokens[clause].kind == 201 {
+            if measure != 0 {
+                refuse(clause, "a second `decreases`: a loop has only one measure");
+            }
+            let _lb = expect(32, "`{`");
+            State[0].pure_ctx = 1;
+            measure = parse_expr();
+            State[0].pure_ctx = 0;
+            let _rb = expect(33, "`}` after a single measure");
+        } else {
+            let head = parse_conditions();
+            if head == 0 {
+                refuse(tok, "expected a nonempty `invariant`");
+            }
+            if inv == 0 {
+                inv = head;
+            } else {
+                ListItems[last].next = head;
+            }
+            last = head;
+            while ListItems[last].next != 0 {
+                last = ListItems[last].next;
+            }
+        }
+    }
+    refuse_old(clauses);
+    let first = AstNodes.len();
+    let nid = new_node(14, tok, cond, parse_block(0), inv);
+    AstNodes[nid].e = first;
+    AstNodes[nid].f = measure;
+    nid
+}
+
 // fn_ret is zero for nested blocks, otherwise the function result type.
 fn parse_block(fn_ret: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
@@ -1809,19 +1854,7 @@ fn parse_block(fn_ret: u64) -> u64
             }
         } else if k == 7 {
             let _wk = bump();
-            let cond = parse_expr();
-            let mut inv: u64 = 0;
-            if eat(28) {
-                let first = AstNodes.len();
-                inv = parse_conditions();
-                refuse_old(first);
-                if inv == 0 {
-                    refuse(tok, "expected a nonempty `invariant`");
-                }
-            }
-            let first = AstNodes.len();
-            stmt = new_node(14, tok, cond, parse_block(0), inv);
-            AstNodes[stmt].e = first;
+            stmt = parse_while(tok);
         } else if k == 18 {
             stmt = parse_for();
         } else if k == 25 {
