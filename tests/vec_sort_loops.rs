@@ -74,8 +74,12 @@ fn optimized(source: &str) -> SsaFn {
     let mut module = parse_module(&format!("module vectors\n{source}")).unwrap();
     link_referenced_stdlib(&mut module);
     specialize_module(&mut module);
-    let mut ssa = lower_and_optimize_module(&module);
-    let f = ssa.functions.pop().expect("loop lowered to SSA");
+    let ssa = lower_and_optimize_module(&module);
+    // The functions of the library are in the module, too.
+    let mut functions = ssa.functions.into_iter();
+    let f = functions
+        .find(|f| source.trim_start().starts_with(&format!("fn {}(", f.name)))
+        .expect("loop lowered to SSA");
     f.verify_ssa().unwrap();
     f
 }

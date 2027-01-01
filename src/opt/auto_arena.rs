@@ -431,11 +431,6 @@ fn scan_block_escape(blk: &Block, known: &BTreeMap<&str, u64>, trips: u64, scan:
     }
 }
 
-/// Whether `callee` is `v.pop()` with its `Option`. It puts nothing into the vector.
-fn is_pop(callee: &str) -> bool {
-    callee.starts_with("__axiom_vec_pop")
-}
-
 fn scan_expr_escape(e: &Expr, known: &BTreeMap<&str, u64>, trips: u64, scan: &mut EscapeScan) {
     if scan.disqualified {
         return;
