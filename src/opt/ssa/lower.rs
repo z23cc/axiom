@@ -4,10 +4,12 @@
 //! so LLVM, ARM64 JIT, and x86_64 JIT consume ONE unified SSA IR with ZERO AST fallback.
 
 mod byte_loops;
+mod enums;
 mod expr;
 mod extern_call;
 mod maps;
 mod methods;
+mod opened;
 mod parallel;
 mod patterns;
 mod promote;
@@ -16,6 +18,8 @@ mod stmt;
 mod text;
 mod wide_vec;
 
+use self::opened::Opened;
+pub(crate) use self::opened::opened_size;
 use self::promote::optimize_full_ssa;
 use self::reduce::Reduction;
 use super::*;
@@ -87,6 +91,19 @@ struct FullLowerCtx<'m, 'c> {
     /// The next turn of the `par_for` around this code, and the arenas that are open there. A
     /// `return` in the body ends the turn.
     turn: Option<(BlockId, usize)>,
+    /// The calls around this code whose bodies are lowered in place.
+    opened: Vec<Opened>,
+    /// The size of all bodies lowered in place so far, if this may happen at all.
+    added: Option<usize>,
+}
+
+/// Who reads the lowered function.
+#[derive(Clone, Copy, PartialEq)]
+enum Reader {
+    Wasm,
+    Llvm,
+    /// The backends that write machine code and have no optimizer of their own.
+    Direct,
 }
 
 pub(super) fn lower_fn_to_full_ssa(
@@ -94,7 +111,7 @@ pub(super) fn lower_fn_to_full_ssa(
     module: &SsaLowering,
     par_counter: &mut usize,
 ) -> Result<(SsaFn, Vec<SsaFn>), String> {
-    lower_full(f, module, par_counter, false, None)
+    lower_full(f, module, par_counter, Reader::Wasm, None)
 }
 
 impl SsaLowering<'_> {
@@ -103,7 +120,15 @@ impl SsaLowering<'_> {
         f: &FnDef,
         par_counter: &mut usize,
     ) -> Result<(SsaFn, Vec<SsaFn>), String> {
-        lower_full(f, self, par_counter, true, None)
+        lower_full(f, self, par_counter, Reader::Llvm, None)
+    }
+
+    pub(super) fn lower_full_direct(
+        &self,
+        f: &FnDef,
+        par_counter: &mut usize,
+    ) -> Result<(SsaFn, Vec<SsaFn>), String> {
+        lower_full(f, self, par_counter, Reader::Direct, None)
     }
 
     pub(crate) fn lower_full_debug(
@@ -112,7 +137,7 @@ impl SsaLowering<'_> {
         par_counter: &mut usize,
         debug: &mut SsaDebug,
     ) -> Result<(SsaFn, Vec<SsaFn>), String> {
-        lower_full(f, self, par_counter, true, Some(debug))
+        lower_full(f, self, par_counter, Reader::Llvm, Some(debug))
     }
 }
 
@@ -120,11 +145,12 @@ fn lower_full(
     f: &FnDef,
     module: &SsaLowering,
     par_counter: &mut usize,
-    native: bool,
+    reader: Reader,
     debug: Option<&mut SsaDebug>,
 ) -> Result<(SsaFn, Vec<SsaFn>), String> {
     let mut ctx = FullLowerCtx::new(module, par_counter, f.ret_ty.clone());
     ctx.debug = debug;
+    ctx.added = (reader == Reader::Direct).then_some(0);
     let entry = ctx.new_block("entry");
     ctx.cur_bb = entry;
 
@@ -157,7 +183,7 @@ fn lower_full(
     }
 
     ctx.enter_debug_scope(f.body.span);
-    let accelerated = match (native, f.origin_module.as_deref()) {
+    let accelerated = match (reader != Reader::Wasm, f.origin_module.as_deref()) {
         (true, Some("<stdlib>/std_bytes")) => ctx.lower_bytes_body(f, &ssa_params),
         _ => None,
     };
@@ -204,8 +230,8 @@ fn lower_full(
     ssa.rebuild_cfg_edges();
     ssa.compute_dominators();
     if ctx.debug.is_none() {
-        optimize_full_ssa(&mut ssa, &module.structs, !f.memo);
-        if native && extra.is_empty() {
+        optimize_full_ssa(&mut ssa, module, !f.memo, reader == Reader::Direct);
+        if reader != Reader::Wasm && extra.is_empty() {
             byte_loops::accelerate(&mut ssa, f.body.span);
         }
     }
@@ -213,7 +239,7 @@ fn lower_full(
         w.rebuild_cfg_edges();
         w.compute_dominators();
         if ctx.debug.is_none() {
-            optimize_full_ssa(w, &module.structs, false);
+            optimize_full_ssa(w, module, false, reader == Reader::Direct);
         }
     }
     Ok((ssa, extra))
@@ -274,6 +300,8 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             reduction: None,
             totals: Vec::new(),
             turn: None,
+            opened: Vec::new(),
+            added: None,
         }
     }
 
@@ -640,5 +668,5 @@ fn full_ssa_verifies_before_the_single_block_early_return() {
     let (mut ssa, _) = lowering.lower_full(f, &mut 0).unwrap();
     assert_eq!(ssa.blocks.len(), 1);
     ssa.blocks[ssa.entry].term = Terminator::Return(Some(ssa.next_val));
-    optimize_full_ssa(&mut ssa, &lowering.structs, false);
+    optimize_full_ssa(&mut ssa, &lowering, false, false);
 }

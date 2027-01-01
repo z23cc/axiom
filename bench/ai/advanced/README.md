@@ -96,7 +96,7 @@ Z3 5.3.3, release binary SHA-256
 | even_midpoint | Always round ties upward | 8/8 | 5/8 |
 | page_span | Count the exclusive endpoint | 8/8 | 6/8 |
 | ring_distance | Choose backward on ties | 8/8 | 5/8 |
-| replay_window | Accept a distance of exactly 64 | 10/10 | 8/10 |
+| replay_window | Drop a distance of exactly 63 | 10/10 | 8/10 |
 | lease | Treat expiry as inclusive | 8/8 | 7/8 |
 | refill | Roll back refill on failed debit | 8/8 | 6/8 |
 | settlement | Round the fee down | 10/10 | 7/10 |

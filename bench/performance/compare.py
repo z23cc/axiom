@@ -82,12 +82,12 @@ fn main() -> u64 {{
 """)
 
     # Repeated imports should not cause repeated parsing of shared.ax.
-    (folder / "shared.ax").write_text("module shared\n" + "\n".join(functions[:100]))
+    (folder / "shared.ax").write_text("module shared\n" + "\n".join("pub " + f for f in functions[:100]))
     imports = []
     for i in range(150):
         imports.append(f"import part{i};")
         (folder / f"part{i}.ax").write_text(
-            f"module part{i}\nimport shared as s;\nfn value() -> u64 {{ s::step0({i}) }}"
+            f"module part{i}\nimport shared as s;\npub fn value() -> u64 {{ s::step0({i}) }}"
         )
     (folder / "project.ax").write_text(
         "module project\n"

@@ -32,6 +32,8 @@ enum ExprKey {
     Binary(BinOp, ValueId, ValueId),
     Associative(BinOp, [ValueId; 3]),
     Field(ValueId, usize),
+    NotNull(ValueId),
+    TextLen(ValueId),
     Select(ValueId, ValueId, ValueId),
 }
 
@@ -51,6 +53,7 @@ struct ValueNumbering {
     undo: Vec<(Kind, ExprKey)>,
     aliases: HashMap<ValueId, ValueId>,
     hits: usize,
+    fixed_texts: bool,
 }
 
 impl SsaFn {
@@ -76,6 +79,7 @@ impl SsaFn {
             undo: Vec::new(),
             aliases: HashMap::new(),
             hits: 0,
+            fixed_texts: self.texts_are_fixed(),
         };
         gvn.visit(&mut self.blocks, &self.dom_children, self.entry, false);
         if !gvn.aliases.is_empty() {
@@ -183,6 +187,13 @@ impl ValueNumbering {
             SsaOp::FieldGet {
                 base, field_idx, ..
             } => ExprKey::Field(base, field_idx),
+            SsaOp::IntToBool(val) => ExprKey::NotNull(val),
+            ref op
+                if self.fixed_texts
+                    && let Some(text) = op.text_len() =>
+            {
+                ExprKey::TextLen(text)
+            }
             SsaOp::Select {
                 cond,
                 then_val,

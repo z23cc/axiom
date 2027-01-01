@@ -1534,6 +1534,12 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     };
                     call_args.push((mode, cv));
                 }
+                if call_args.iter().all(|(mode, _)| *mode != ParamMode::Mut)
+                    && call_args.len() == callee_def.params.len()
+                    && let Some(f) = self.opens(&mangled)
+                {
+                    return self.open_call(f, &call_args, span);
+                }
                 let pure = self.module.is_pure(mangled.as_str());
                 let ret_ty = unwrap_ty(&callee_def.ret_ty);
                 return Ok(self.emit_ty(
