@@ -872,6 +872,27 @@ impl LoadedWorkspace {
         self.files.values().map(|(_, _, m)| m).collect()
     }
 
+    /// The old spellings in the files of the user, with the file as a reader in the folder of the
+    /// workspace writes it.
+    pub(crate) fn old_spellings(&self) -> Vec<(String, crate::parser::Spelling)> {
+        let root = canonical(&self.root_dir.join("."));
+        let mut found = Vec::new();
+        for (name, (file, text, _)) in &self.files {
+            if crate::stdlib::module_source(name) == Some(text.as_str()) {
+                continue;
+            }
+            let file = file.strip_prefix(&root).unwrap_or(file);
+            let spellings = crate::parser::parse_with_spellings(text);
+            let spellings = spellings.map_or_else(|_| Vec::new(), |(_, found)| found);
+            found.extend(
+                spellings
+                    .into_iter()
+                    .map(|s| (file.display().to_string(), s)),
+            );
+        }
+        found
+    }
+
     pub fn origins(&self) -> Origins {
         self.origins_in(canonical(&self.root_dir.join(".")))
     }

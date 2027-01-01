@@ -23,4 +23,5 @@ pub mod semantic;
 pub mod ship;
 pub mod studio;
 pub mod superopt;
+pub mod syntax_fix;
 pub mod synth;

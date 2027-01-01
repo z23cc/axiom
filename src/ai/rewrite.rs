@@ -800,7 +800,6 @@ pub fn write_sources(
     changes: &[SourceChange<'_>],
     checked: &[&Path],
 ) -> Result<Vec<PathBuf>, String> {
-    let mut staged: Vec<(&Path, &str, Staged)> = Vec::new();
     let known = changes.iter().map(|c| c.path);
     let known = known.chain(checked.iter().copied());
     let known: Vec<PathBuf> = known.filter_map(|p| p.canonicalize().ok()).collect();
@@ -808,13 +807,34 @@ pub fn write_sources(
     for change in changes {
         sources.insert(change.path, change.new.to_owned());
     }
-    for SourceChange { path, old, new } in changes {
+    write_checked(root, changes, |SourceChange { old, new, .. }, target| {
+        parse(new)?;
+        keeps_comments(old, new)?;
+        unmet_in_callers(root, target, old, new, &sources, &known)
+    })
+}
+
+/// `write_sources` for a tool that only respells a program, so that the old text need not parse.
+pub(crate) fn write_respelled(changes: &[SourceChange<'_>]) -> Result<Vec<PathBuf>, String> {
+    write_checked(None, changes, |SourceChange { old, new, .. }, _| {
+        parse(new)?;
+        keeps_comments(old, new)
+    })
+}
+
+/// Replaces every text that `check` accepts, or none. `check` also gets the file behind the links.
+fn write_checked(
+    root: Option<&Path>,
+    changes: &[SourceChange<'_>],
+    check: impl Fn(&SourceChange<'_>, &Path) -> Result<(), String>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut staged: Vec<(&Path, &str, Staged)> = Vec::new();
+    for change in changes {
+        let SourceChange { path, old, new } = change;
         if old == new {
             continue;
         }
         let refuse = |why: String| format!("'{}' is not changed: {why}", path.display());
-        parse(new).map_err(refuse)?;
-        keeps_comments(old, new).map_err(refuse)?;
         if let Some(root) = root
             && !is_inside(root, path)
         {
@@ -824,7 +844,7 @@ pub fn write_sources(
         if staged.iter().any(|(_, _, s)| s.target == stage.target) {
             return Err(refuse("there are two changes for this file".into()));
         }
-        unmet_in_callers(root, &stage.target, old, new, &sources, &known).map_err(refuse)?;
+        check(change, &stage.target).map_err(refuse)?;
         staged.push((path, old, stage));
     }
     let mut written: Vec<(&Path, &str)> = Vec::new();

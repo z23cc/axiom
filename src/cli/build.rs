@@ -201,6 +201,7 @@ fn dispatch_one(
 ) -> bool {
     match cmd {
         "check" => {
+            use crate::ai::syntax_fix;
             use crate::synth::strength;
             let check_strength = args.iter().any(|a| a == "--strength");
             // The daemon only speaks the ordinary proof protocol.
@@ -219,7 +220,10 @@ fn dispatch_one(
                     return true;
                 }
             }
-            let ws = build_input(path, json_flag);
+            let loaded = Sources::disk().load(path);
+            let spellings = loaded.as_ref().map(|ws| ws.old_spellings());
+            let spellings = spellings.unwrap_or_default();
+            let ws = input(loaded, path, json_flag);
             let incremental = args.iter().any(|a| a == "--incremental");
             if incremental {
                 let (mut rep, stats) = crate::incremental::check_at(&ws.merged, &ws.root_dir);
@@ -311,10 +315,8 @@ fn dispatch_one(
             report.recheck(&ws.merged);
             let rows = check_strength.then(|| strength::assess(&ws.merged, &report.tier1));
             if json_flag {
-                println!(
-                    "{}",
-                    strength::append_json(acp::render_check_json(&report), rows.as_deref())
-                );
+                let json = strength::append_json(acp::render_check_json(&report), rows.as_deref());
+                println!("{}", syntax_fix::append_warnings(json, &spellings));
             } else {
                 if ws.file_count > 1 {
                     println!("Loaded multi-file workspace ({} modules)", ws.file_count);
@@ -323,6 +325,7 @@ fn dispatch_one(
                 if let Some(rows) = rows {
                     print!("{}", strength::human(&rows));
                 }
+                print!("{}", syntax_fix::warnings(&spellings));
             }
             let failed = !report.allows_codegen();
             if failed {

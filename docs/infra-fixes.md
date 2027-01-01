@@ -28,6 +28,18 @@ when the expected type determines it, explicit `mut` and `take` arguments
 and ownership transfer in channel sends. It does not invent an element
 type for an unspecified vector or a key type for an unsupported map.
 
+## Old spellings
+
+`axiom check --json` lists spellings that a newer one replaces in
+`syntax_warnings`, which is absent when there are none. Each has a stable
+`SYNTAX_...` code, its file and place, and a `quick_fix` unless the change
+has to be made by hand. `axiom explain <code>` describes a rule.
+
+`axiom fix <file.ax|dir> --syntax` applies these fixes until none is left.
+Every edit keeps the syntax tree, the comments and the layout. It proves
+nothing and changes no contract. Without `--write` it only reports. The
+exit code is 2 if a file does not parse or a place is left.
+
 ## Editing a draft
 
 Pass a top-level boolean `normalize` on `patch`, `batch`, `add_fn` or

@@ -373,6 +373,21 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 }
             }
         }
+        "fix" if args.iter().any(|a| a == "--syntax") => {
+            let write_disk = args.iter().any(|a| a == "--write");
+            match crate::ai::syntax_fix::run(path, write_disk, json_flag) {
+                Ok((report, done)) => {
+                    print!("{report}");
+                    if !done {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("fix error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
         "fix" => {
             let src = fs::read_to_string(path).unwrap_or_else(|e| {
                 eprintln!("error reading '{}': {}", path.display(), e);
