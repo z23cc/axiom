@@ -49,7 +49,7 @@ vector format	3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3
 vector returned	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 8ba0 8ba0 58b7 e6c6 8ba0 - - - - -
 vector literal	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 8ba0 8ba0 58b7 e6c6 8ba0 - - - - -
 vector elements	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 8ba0 8ba0 58b7 e6c6 8ba0 - - - - -
-vector arena	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 . . . . . . . . . . - - - - -
+vector arena	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 30d8 30d8 30d8 3f65 30d8 1d34 1d34 c706 2a6e 1d34 - - - - -
 vector nested_block	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 96b8 96b8 96b8 d79a 96b8 81b6 81b6 3b47 4180 81b6 - - - - -
 vector give	3f65 3f65 3f65 30d8 1d34 -
 vector give_return	3f65 3f65 3f65 30d8 1d34 -
@@ -107,7 +107,7 @@ vector_take format	3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3
 vector_take returned	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 8ba0 8ba0 58b7 e6c6 8ba0 - - - - -
 vector_take literal	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 8ba0 8ba0 58b7 e6c6 8ba0 - - - - -
 vector_take elements	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 8ba0 8ba0 58b7 e6c6 8ba0 - - - - -
-vector_take arena	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 . . . . . . . . . . - - - - -
+vector_take arena	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 30d8 30d8 30d8 3f65 30d8 1d34 1d34 c706 2a6e 1d34 - - - - -
 vector_take nested_block	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 96b8 96b8 96b8 d79a 96b8 81b6 81b6 3b47 4180 81b6 - - - - -
 vector_take give	3f65 3f65 3f65 30d8 1d34 -
 vector_take give_return	3f65 3f65 3f65 30d8 1d34 -
@@ -165,7 +165,7 @@ vector_mut format	3f65 3f65 3f65 3f65 - 3f65 3f65 3f65 3f65 - 3f65 3f65 3f65 3f6
 vector_mut returned	25a0 25a0 25a0 850a - 25a0 25a0 25a0 850a - 67bc 67bc 67bc 25a0 - 8ba0 8ba0 58b7 e6c6 - - - - - -
 vector_mut literal	25a0 25a0 25a0 850a - 25a0 25a0 25a0 850a - 67bc 67bc 67bc 25a0 - 8ba0 8ba0 58b7 e6c6 - - - - - -
 vector_mut elements	25a0 25a0 25a0 850a - 25a0 25a0 25a0 850a - 67bc 67bc 67bc 25a0 - 8ba0 8ba0 58b7 e6c6 - - - - - -
-vector_mut arena	3f65 3f65 3f65 1d34 - 3f65 3f65 3f65 1d34 - . . . . - . . . . - - - - - -
+vector_mut arena	3f65 3f65 3f65 1d34 - 3f65 3f65 3f65 1d34 - 30d8 30d8 30d8 3f65 - 1d34 1d34 c706 2a6e - - - - - -
 vector_mut nested_block	3f65 3f65 3f65 1d34 - 3f65 3f65 3f65 1d34 - 96b8 96b8 96b8 d79a - 81b6 81b6 3b47 4180 - - - - - -
 vector_mut give	- - - - - -
 vector_mut give_return	- - - - - -

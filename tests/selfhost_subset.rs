@@ -442,7 +442,7 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (3, p("", "let x = if true { 1 } else { false }; x"), "t:4:32: expected u64, found bool"),
         (2, p("", "let (a, b) = (1, 2); 1"), "t:4:7: expected a name"),
         (2, p("", "let f = |x| { x }; 1"), "t:4:11: expected an expression"),
-        (2, p("", "1 = 2; 1"), "t:4:5: only a variable, struct field or table column"),
+        (2, p("", "1 = 2; 1"), "t:4:5: only a variable, struct field, table column or element"),
         (3, p("", "if true { 1 } else { false }"), "t:4:24: expected u64, found bool"),
         // Items.
         (2, p("struct P { x: i64 }", "1"), "t:2:15: only u64, bool, str, Ptr, named structs and Option<Record> are supported as struct fields"),
