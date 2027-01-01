@@ -537,6 +537,7 @@ mod exprs;
 pub(crate) use exprs::pattern_binds;
 mod items;
 mod stmts;
+pub(crate) use stmts::stable_operand;
 mod types;
 
 #[cfg(test)]

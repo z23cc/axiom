@@ -13,8 +13,8 @@ pub(super) const VALUE: &str = "self";
 /// The result of a call that also wrote to a place. A program cannot write this name.
 const RESULT: &str = "$result";
 /// The key and the value of an assignment like `T[key].c += value`.
-const KEY: &str = "$key";
-const BY: &str = "$by";
+pub(super) const KEY: &str = "$key";
+pub(super) const BY: &str = "$by";
 
 /// Whether `write_out` made this variable.
 pub(crate) fn is_compound_part(name: &str) -> bool {
@@ -103,7 +103,7 @@ fn block_expr(stmts: Vec<Stmt>, tail: Option<Expr>, span: Span) -> Expr {
     }
 }
 
-fn let_stmt(name: &str, ty: Option<TypeExpr>, value: Expr, span: Span) -> Stmt {
+pub(super) fn let_stmt(name: &str, ty: Option<TypeExpr>, value: Expr, span: Span) -> Stmt {
     Stmt::Let {
         mutable: false,
         name: name.into(),
@@ -113,7 +113,7 @@ fn let_stmt(name: &str, ty: Option<TypeExpr>, value: Expr, span: Span) -> Stmt {
     }
 }
 
-fn read_field(of: &str, field: &str, span: Span) -> Expr {
+pub(super) fn read_field(of: &str, field: &str, span: Span) -> Expr {
     Expr::FieldAccess {
         expr: Box::new(Expr::Var(of.into(), span)),
         field: field.into(),
@@ -216,7 +216,11 @@ impl Desugar<'_> {
         // Only a first use as a direct push determines an empty vector's element type.
         // An earlier read, escape or assignment already fixed its type.
         let mut empty = BTreeMap::<String, (usize, usize)>::new();
-        for mut stmt in std::mem::take(stmts) {
+        let mut written = Vec::with_capacity(stmts.len());
+        for stmt in stmts.drain(..) {
+            set_field_element(stmt, &mut written);
+        }
+        for mut stmt in written {
             if !empty.is_empty() {
                 if let Stmt::ExprStmt {
                     expr:

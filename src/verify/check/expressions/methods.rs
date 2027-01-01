@@ -829,6 +829,20 @@ impl Checker<'_> {
     ) -> TypeExpr {
         let method = &method.to_string();
         let span = &span;
+        // `opt::shorthand` has replaced it for a vector and a map.
+        if crate::opt::shorthand::element_method(method).is_some() {
+            for a in args {
+                self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+            }
+            self.error(
+                "NOT_INDEXABLE",
+                &f.name,
+                *span,
+                format!("`[]` needs a vector or a map here, found {}", rty.display()),
+                vec!["put the value in a variable with a type first".into()],
+            );
+            return TypeExpr::Unit;
+        }
         if self.is_string(&rty) {
             return self.check_str_method(&rty, method, args, f, *span);
         }
