@@ -153,6 +153,9 @@ reject escape_local 'fn leak() { arena { let mut b = JsonBuilder.new(); arena { 
 reject escape_str 'fn leak() -> str { let b = JsonBuilder.new(); let mut s = ""; arena { s = b.finish(); } s }' \
     3 'would keep a str' 2 '[ARENA_ESCAPE_VIOLATION]'
 
+# The prover has no model of a call that changes its receiver.
+reject caller_proof 'fn f() -> u64 ensures |r| { r == 0 } { let mut b = JsonBuilder.new(); b.pair("Ada"); b.count }' \
+    5 'UNPROVEN `f`' 2 'Needs Tier 2 Sim'
 reject contract 'impl JsonBuilder { fn size(self) -> u64 ensures |r| { r == self.count } { self.count } }' \
     2 'contracts on inherent methods' 1 "expected '{', found Ensures"
 
