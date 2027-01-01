@@ -79,7 +79,7 @@ pub(super) const ENTRIES: &[Entry] = &[
     Entry::new(
         "INVALID_DROP_IMPL",
         "The type has duplicate or malformed `Drop` implementations, or is not a struct.",
-        "Keep one `Drop` implementation on a struct with only `fn drop(self) -> unit`.",
+        "Keep one `Drop` implementation on a struct with only `fn drop(self)` and no result.",
     ),
     Entry::new(
         "INVALID_SPEC_VIEW",

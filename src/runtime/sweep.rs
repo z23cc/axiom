@@ -557,11 +557,11 @@ fn loop_source(
         };
         draws.push_str(&format!(
             "        let lane_{nth}: u64 = {kinds} + (case +% {numbers} *% (case / {LANES})) % {LANES};
-        let rows_{nth}: u64 = lens.get(lane_{nth});
-        let row_{nth}: u64 = starts.get(lane_{nth}) + word_{nth} % rows_{nth};
-        let span_{nth}: u64 = spans.get(row_{nth});
+        let rows_{nth}: u64 = lens[lane_{nth}];
+        let row_{nth}: u64 = starts[lane_{nth}] + word_{nth} % rows_{nth};
+        let span_{nth}: u64 = spans[row_{nth}];
         let mut bits_{nth}: u64 = word_{nth};
-        if span_{nth} != 0 {{ bits_{nth} = los.get(row_{nth}) +% ((word_{nth} / rows_{nth}) % span_{nth}); }}
+        if span_{nth} != 0 {{ bits_{nth} = los[row_{nth}] +% ((word_{nth} / rows_{nth}) % span_{nth}); }}
         let arg_{nth}: {} = {arg};\n",
             param.ty.display()
         ));

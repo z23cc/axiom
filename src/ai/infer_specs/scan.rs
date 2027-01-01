@@ -24,22 +24,15 @@ fn observer<'a>(expr: &'a Expr, f: &FnDef, input: &str, result: &str) -> Option<
             observer(lhs, f, input, result).or_else(|| observer(rhs, f, input, result))
         }
         Expr::Unary { expr, .. } => observer(expr, f, input, result),
-        Expr::MethodCall {
-            receiver,
-            method,
-            args,
-            ..
-        } if method == "get" && (receiver == input || receiver == result) => {
-            let [arg] = args.as_slice() else { return None };
-            let Expr::Var(name, _) = &arg.expr else {
+        _ => {
+            let (vector, Expr::Var(name, _)) = element(expr)? else {
                 return None;
             };
-            f.params
-                .iter()
-                .any(|p| p.name == *name && p.mode == ParamMode::Read && p.ty == TypeExpr::U64)
-                .then_some(name)
+            (vector == input || vector == result)
+                .then(|| f.params.iter().find(|p| p.name == *name))?
+                .filter(|p| p.mode == ParamMode::Read && p.ty == TypeExpr::U64)
+                .map(|_| name.as_str())
         }
-        _ => None,
     }
 }
 

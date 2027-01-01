@@ -944,7 +944,7 @@ pub fn profile_memory_module(m: &Module, measure_live: bool) -> Result<MemProfil
         }
         if loop_str_concat && loop_arenas_promoted == 0 && !fn_arena_promoted {
             fn_hints.push(
-                "Loop calls `Str.concat` without Auto-Arena; use `StrBuf.with_capacity(...)` for O(n) zero-copy string building".into()
+                "Loop joins strings without Auto-Arena; use `StrBuf.with_capacity(...)` for O(n) zero-copy string building".into()
             );
         }
         for h in &fn_hints {

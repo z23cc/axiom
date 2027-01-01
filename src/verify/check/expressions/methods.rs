@@ -96,9 +96,9 @@ impl Checker<'_> {
                         )
                     }
                     Expr::Var(name, _) => {
-                        format!("make the vector with `let mut {name} = Vec<{elem}>.new();`")
+                        format!("make the vector with `let mut {name}: Vec<{elem}> = [];`")
                     }
-                    _ => format!("make the vector with `Vec<{elem}>.new()`"),
+                    _ => format!("give the vector the type `Vec<{elem}>`"),
                 }
             }
             _ => "convert the value, or make a vector of its type".into(),

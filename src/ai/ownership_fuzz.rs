@@ -14,7 +14,7 @@ pub const FAMILIES: &[&str] = &["loops_and_moves", "changed_captures"];
 /// What a planned rule against mutable aliases can forbid.
 #[derive(Clone, Copy)]
 struct Allowed {
-    /// `let w = v` and `w = v` for a container or a struct, and changes through either name.
+    /// `let q = p` and `q = p` for a struct, and changes through either name.
     second_names: bool,
     /// A closure that pushes to, writes to or replaces what it captured.
     closures_change_captures: bool,
@@ -122,6 +122,8 @@ mod tests {
             ("closure that calls a closure", 45),
             ("container in a struct", 25),
             ("continue", 60),
+            ("copy", 80),
+            ("copy by assignment", 20),
             ("exit in a value", 55),
             ("for over a container", 20),
             ("send", 70),
@@ -132,8 +134,7 @@ mod tests {
             expect(name, at_least);
         }
         if ALLOWED.second_names {
-            expect("second name", 80);
-            expect("second name by assignment", 5);
+            expect("second name", 10);
             expect("take of a shared value", 20);
         }
         if ALLOWED.closures_change_captures {

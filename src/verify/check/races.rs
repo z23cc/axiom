@@ -475,7 +475,7 @@ impl Checker<'_> {
     fn refuse_turn(&mut self, turn: &str, used: &Use, f: &FnDef, span: Span) {
         let name = &used.name;
         let own = match &used.shared {
-            Shared::Variable(_) => format!("`{name}.set({turn}, ..)`"),
+            Shared::Variable(_) => format!("`{name}[{turn}] = ..`"),
             Shared::Table(table, column) => {
                 let column = column.as_deref().unwrap_or("column");
                 format!("`{table}[{turn}].{column}`")
