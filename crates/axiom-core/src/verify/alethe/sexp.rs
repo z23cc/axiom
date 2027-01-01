@@ -28,7 +28,7 @@ impl Sexp {
         }
     }
 
-    pub fn is_keyword(&self, expected: &str) -> bool {
+    pub(crate) fn is_keyword(&self, expected: &str) -> bool {
         matches!(self, Sexp::Keyword(k) if k == expected)
     }
 }

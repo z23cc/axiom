@@ -19,7 +19,7 @@ use std::{
     },
 };
 
-pub const MODULES: &[(&str, &str)] = &[
+pub static MODULES: &[(&str, &str)] = &[
     (
         "std_bytes",
         include_str!("../../../../src/stdlib/std_bytes.ax"),

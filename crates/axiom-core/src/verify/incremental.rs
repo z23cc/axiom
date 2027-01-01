@@ -29,7 +29,7 @@ pub struct ProofCacheStats {
 
 /// Resolve the persistent CSG Z3 proof cache directory for `root_dir`, respecting
 /// `AXIOM_PROOF_CACHE_DIR` if explicitly configured by the user or CI environment.
-pub fn resolve_proof_cache_dir(root_dir: &Path) -> PathBuf {
+pub(crate) fn resolve_proof_cache_dir(root_dir: &Path) -> PathBuf {
     if let Ok(override_dir) = std::env::var("AXIOM_PROOF_CACHE_DIR") {
         let trimmed = override_dir.trim();
         if !trimmed.is_empty() {

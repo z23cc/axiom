@@ -98,7 +98,7 @@ fn to_pascal_case(raw: &str) -> String {
 }
 
 /// Resolve compiler/linker flags via `pkg-config --libs <pkg>` (gracefully falling back to `-l<pkg>`).
-pub fn resolve_pkg_config(pkg: &str) -> Vec<String> {
+pub(crate) fn resolve_pkg_config(pkg: &str) -> Vec<String> {
     if let Ok(out) = Command::new("pkg-config").args(["--libs", pkg]).output()
         && out.status.success()
     {

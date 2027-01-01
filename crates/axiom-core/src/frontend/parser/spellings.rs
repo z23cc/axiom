@@ -158,12 +158,12 @@ impl Reading {
         })
     }
 
-    pub fn needs_types(&self) -> bool {
+    pub(crate) fn needs_types(&self) -> bool {
         self.notes.iter().any(|note| note.site.is_some())
     }
 
     /// Whether the text has calls that no method or module takes any more.
-    pub fn has_gone(&self) -> bool {
+    pub(crate) fn has_gone(&self) -> bool {
         self.notes.iter().any(|note| GONE.contains(&note.rule))
     }
 

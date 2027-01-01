@@ -306,7 +306,7 @@ pub fn query_z3_unsat(script: &str) -> bool {
 
 /// Execute multiple `(push 1) ... (check-sat) (pop 1)` checks against one shared declaration
 /// header in a single Z3 pipe roundtrip, caching all-UNSAT batches in memory and on disk.
-pub fn query_z3_batch_statuses(
+pub(crate) fn query_z3_batch_statuses(
     shared_header: &str,
     checks: &[String],
 ) -> Result<Vec<String>, String> {

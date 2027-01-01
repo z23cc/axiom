@@ -24,7 +24,7 @@ use crate::opt::walk::each_enum;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub fn has_generic_adts(m: &Module) -> bool {
+pub(crate) fn has_generic_adts(m: &Module) -> bool {
     m.items.iter().any(|it| match it {
         Item::Struct(s) => !s.type_params.is_empty(),
         Item::Typestate(ts) => !ts.type_params.is_empty(),
@@ -37,7 +37,7 @@ pub fn has_generic_adts(m: &Module) -> bool {
     })
 }
 
-pub fn monomorphize_generic_types(m: &mut Module) -> usize {
+pub(crate) fn monomorphize_generic_types(m: &mut Module) -> usize {
     monomorphize_with(m, &mut [])
 }
 
@@ -1568,7 +1568,7 @@ pub(crate) fn expand_packed_names(m: &mut Module) {
     }
 }
 
-pub fn subst_fn_types(f: &mut FnDef, subst: &BTreeMap<String, TypeExpr>) {
+pub(crate) fn subst_fn_types(f: &mut FnDef, subst: &BTreeMap<String, TypeExpr>) {
     map_fn_types(f, &|ty: &TypeExpr| subst_type_expr(ty, subst));
 }
 
@@ -1864,7 +1864,7 @@ fn type_arguments(name: &str) -> Option<(String, Vec<TypeExpr>)> {
     }
 }
 
-pub fn unify_type_params(
+pub(crate) fn unify_type_params(
     param_ty: &TypeExpr,
     arg_ty: &TypeExpr,
     type_params: &[String],

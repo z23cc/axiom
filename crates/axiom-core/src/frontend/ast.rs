@@ -434,7 +434,7 @@ impl TypeExpr {
         }
     }
 
-    pub fn is_tainted(&self) -> bool {
+    pub(crate) fn is_tainted(&self) -> bool {
         match self {
             TypeExpr::Union(alts) => alts.iter().any(TypeExpr::is_tainted),
             ty => matches!(ty, TypeExpr::Tainted(_)),

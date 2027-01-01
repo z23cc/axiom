@@ -56,7 +56,7 @@ pub struct GenericFns {
     pub endless: Vec<EndlessCall>,
 }
 
-pub fn monomorphize_generic_fns(m: &mut Module, on_unknown: OnUnknownType) -> GenericFns {
+pub(crate) fn monomorphize_generic_fns(m: &mut Module, on_unknown: OnUnknownType) -> GenericFns {
     let mut templates = BTreeMap::new();
     let mut names = BTreeSet::new();
     let mut result_helpers = BTreeSet::new();

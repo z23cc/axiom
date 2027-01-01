@@ -78,7 +78,7 @@ pub fn is_ssa_direct_arm64_eligible(ssa: &SsaFn) -> bool {
     is_ssa_direct_arm64_eligible_with_rt(ssa, false)
 }
 
-pub fn is_ssa_direct_arm64_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> bool {
+pub(crate) fn is_ssa_direct_arm64_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> bool {
     if ssa.params.len() > 8 {
         return false;
     }
@@ -184,7 +184,7 @@ pub fn emit_ssa_fn_arm64(ssa: &SsaFn) -> Option<SsaArm64Code> {
 
 /// Compile a verified `SsaFn` directly into 3-operand register-allocated AArch64 machine code,
 /// optionally inlining `AxVec` memory ops (`LDR/STR [data, idx, LSL #3]`) & JIT runtime helpers.
-pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaArm64Code> {
+pub(crate) fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaArm64Code> {
     emit_ssa_fn_arm64_inner(ssa, allow_jit_rt, false)
 }
 

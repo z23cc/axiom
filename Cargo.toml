@@ -52,18 +52,12 @@ axiom-rt = { path = "crates/axiom-rt" }
 axiom-ssa = { path = "crates/axiom-ssa" }
 axiom-wasm = { path = "crates/axiom-wasm" }
 ed25519-dalek = "2.2"
-num-bigint = "0.5"
-num-integer = "0.1"
 serde = { version = "1", features = ["derive", "rc"] }
-semver = "1"
 sha2 = "0.10"
 serde_json = "1"
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 shlex = "2"
 tempfile = { version = "3", default-features = false }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
 
 [profile.dev]
 # Match `[profile.test]` so `cargo build` and `cargo test` share one `libaxiom` build

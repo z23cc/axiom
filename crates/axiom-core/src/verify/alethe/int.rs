@@ -42,7 +42,7 @@ impl Int {
         Int::new(digits.len() < token.len(), value.limbs)
     }
 
-    pub fn to_i128(&self) -> Result<i128, String> {
+    pub(crate) fn to_i128(&self) -> Result<i128, String> {
         let mut value: i128 = 0;
         for limb in self.limbs.iter().rev() {
             let digit = i128::from(*limb);

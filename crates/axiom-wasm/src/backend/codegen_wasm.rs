@@ -79,7 +79,7 @@ pub struct WasmBuildResult {
 }
 
 /// The endpoints of the server that a module calls, by name.
-pub type RpcImports = BTreeMap<String, ExternFnDef>;
+pub(crate) type RpcImports = BTreeMap<String, ExternFnDef>;
 
 enum Target<'a> {
     Web,

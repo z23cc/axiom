@@ -4,18 +4,46 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-pub const LIBAXIOM_RT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libaxiom_rt.a"));
-pub const LIBAXIOM_RT_DWARF: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/dwarf/libaxiom_rt.a"));
+static LIBAXIOM_RT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libaxiom_rt.a"));
+static LIBAXIOM_RT_DWARF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dwarf/libaxiom_rt.a"));
 
-pub const FAST_MACOS_BASIC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-macos-basic"));
-pub const FAST_MACOS_SMALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-macos-small"));
-pub const FAST_MACOS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-macos"));
-pub const FAST_METAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-metal"));
+static FAST_MACOS_BASIC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-macos-basic"));
+static FAST_MACOS_SMALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-macos-small"));
+static FAST_MACOS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-macos"));
+static FAST_METAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-metal"));
 
-pub const FAST_LINUX_BASIC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-linux-basic"));
-pub const FAST_LINUX_SMALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-linux-small"));
-pub const FAST_LINUX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-linux"));
+static FAST_LINUX_BASIC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-linux-basic"));
+static FAST_LINUX_SMALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-linux-small"));
+static FAST_LINUX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-linux"));
+
+#[inline(never)]
+pub fn fast_macos_basic() -> &'static [u8] {
+    FAST_MACOS_BASIC
+}
+#[inline(never)]
+pub fn fast_macos_small() -> &'static [u8] {
+    FAST_MACOS_SMALL
+}
+#[inline(never)]
+pub fn fast_macos() -> &'static [u8] {
+    FAST_MACOS
+}
+#[inline(never)]
+pub fn fast_metal() -> &'static [u8] {
+    FAST_METAL
+}
+#[inline(never)]
+pub fn fast_linux_basic() -> &'static [u8] {
+    FAST_LINUX_BASIC
+}
+#[inline(never)]
+pub fn fast_linux_small() -> &'static [u8] {
+    FAST_LINUX_SMALL
+}
+#[inline(never)]
+pub fn fast_linux() -> &'static [u8] {
+    FAST_LINUX
+}
 
 /// Return a persistent content-addressed on-disk path to the embedded `libaxiom_rt.a` archive,
 /// avoiding redundant archive writes on every native/fast build.

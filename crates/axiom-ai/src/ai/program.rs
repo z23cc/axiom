@@ -137,24 +137,24 @@ impl Loaded {
     }
 
     /// The program, which is what a check, a proof, a test and a run need.
-    pub fn whole(&self) -> &Module {
+    pub(crate) fn whole(&self) -> &Module {
         &self.ws.merged
     }
 
-    pub fn analyze(&self) -> FullCheckReport {
+    pub(crate) fn analyze(&self) -> FullCheckReport {
         let mut report = acp::analyze_module(self.whole());
         report.origins = self.origins.clone();
         report
     }
 
     /// The name in the file of its item that the joined module and the reports call `joined`.
-    pub fn own_name(&self, joined: &str) -> Option<&str> {
+    pub(crate) fn own_name(&self, joined: &str) -> Option<&str> {
         let (module, name) = self.names.get(joined)?;
         (*module == self.ws.entry_module).then_some(name)
     }
 
     /// The name in the joined module and in the reports of the item `own` of the file.
-    pub fn joined_name<'a>(&'a self, own: &'a str) -> &'a str {
+    pub(crate) fn joined_name<'a>(&'a self, own: &'a str) -> &'a str {
         let mut names = self.names.iter();
         let is_it =
             |(module, name): &(String, String)| *module == self.ws.entry_module && name == own;
@@ -173,33 +173,33 @@ impl Loaded {
     }
 
     /// Whether `diag` can be about a place in the file.
-    pub fn is_own(&self, diag: &Diagnostic) -> bool {
+    pub(crate) fn is_own(&self, diag: &Diagnostic) -> bool {
         let files = self.origins.files(&diag.symbol, diag.line, diag.col);
         files.is_empty() || files.iter().any(|file| *file == self.ws.entry().0)
     }
 
     /// Whether the file itself has the function or method `symbol` of a report.
-    pub fn is_own_symbol(&self, symbol: &str) -> bool {
+    pub(crate) fn is_own_symbol(&self, symbol: &str) -> bool {
         let place = self.origins.place(symbol);
         place.is_some_and(|(file, _)| file == self.ws.entry().0)
     }
 
     /// The items of the file in the joined module, which has them last.
-    pub fn own_items(&self) -> &[Item] {
+    pub(crate) fn own_items(&self) -> &[Item] {
         let items = &self.whole().items;
         &items[items.len() - self.own().items.len()..]
     }
 
     /// Whether the file itself has a function with a complete proof. A proof in an import says
     /// nothing about the file.
-    pub fn has_own_proof(&self, report: &FullCheckReport) -> bool {
+    pub(crate) fn has_own_proof(&self, report: &FullCheckReport) -> bool {
         let own = BTreeSet::from([self.ws.entry_module.clone()]);
         proven_in(self.whole(), report, &own)
     }
 
     /// The names in the joined module that `f`, a function or method of the file, does not have in
     /// the file, each with the one in the file. A name can have a module there.
-    pub fn renamed_in(&self, f: &FnDef) -> BTreeMap<String, String> {
+    pub(crate) fn renamed_in(&self, f: &FnDef) -> BTreeMap<String, String> {
         let mut pairs = functions(self.own_items()).zip(functions(&self.own().items));
         let Some(((_, joined), (_, own))) = pairs.find(|(_, (_, own))| own.span == f.span) else {
             return BTreeMap::new();
@@ -223,7 +223,7 @@ impl Loaded {
     }
 
     /// The function that a call of `callee` in the file runs.
-    pub fn callee(&self, callee: &str) -> Option<&FnDef> {
+    pub(crate) fn callee(&self, callee: &str) -> Option<&FnDef> {
         let owner = self.ws.names().owner(&self.ws.entry_module, callee)?;
         let name = callee.rsplit("::").next()?;
         let is_it = |(module, own): &(String, String)| module == owner && own == name;

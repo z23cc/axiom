@@ -440,7 +440,7 @@ impl SsaOp {
         }
     }
 
-    pub fn is_hoistable_pure(&self) -> bool {
+    pub(crate) fn is_hoistable_pure(&self) -> bool {
         match self {
             SsaOp::ConstInt(_)
             | SsaOp::ConstFloat(_)
@@ -577,7 +577,7 @@ impl SsaOp {
         }
     }
 
-    pub fn remap_operands(&mut self, map: &HashMap<ValueId, ValueId>) {
+    pub(crate) fn remap_operands(&mut self, map: &HashMap<ValueId, ValueId>) {
         let r = |v: &mut ValueId| {
             let mut cur = *v;
             let mut guard = 0;

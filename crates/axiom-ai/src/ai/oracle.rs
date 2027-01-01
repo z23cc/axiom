@@ -419,7 +419,7 @@ pub fn run_patch_tournament(
     })
 }
 
-pub fn render_tournament_json(rep: &TournamentReport) -> String {
+pub(crate) fn render_tournament_json(rep: &TournamentReport) -> String {
     let items: Vec<String> = rep
         .candidates
         .iter()
@@ -543,7 +543,7 @@ fn resolve_focus<'a>(m: &'a Module, focus: &str) -> Result<(&'a Item, String), S
     Ok(found)
 }
 
-pub fn focused_context_pack(m: &Module, focus: &str) -> Result<ContextPack, String> {
+pub(crate) fn focused_context_pack(m: &Module, focus: &str) -> Result<ContextPack, String> {
     Ok(module_pack(m, Some(resolve_focus(m, focus)?)))
 }
 

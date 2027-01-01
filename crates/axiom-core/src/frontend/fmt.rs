@@ -661,7 +661,7 @@ fn format_lvalue(lv: &LValue, level: usize) -> String {
     }
 }
 
-pub fn format_stmt(s: &Stmt, level: usize) -> String {
+pub(crate) fn format_stmt(s: &Stmt, level: usize) -> String {
     match s {
         Stmt::Let {
             mutable,

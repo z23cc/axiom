@@ -89,7 +89,7 @@ impl FuzzReport {
         unchecked.map(|f| f.fn_name.clone()).collect()
     }
 
-    pub fn with_status(&self, status: FuzzStatus) -> impl Iterator<Item = &FnFuzzReport> {
+    pub(crate) fn with_status(&self, status: FuzzStatus) -> impl Iterator<Item = &FnFuzzReport> {
         self.functions.iter().filter(move |f| f.status == status)
     }
 }
@@ -132,7 +132,7 @@ pub fn fuzz_source(
 }
 
 /// Fuzzes `target_fn`, or every function with an `ensures`.
-pub fn fuzz_module(m: &Module, target_fn: Option<&str>, iterations: u64) -> FuzzReport {
+pub(crate) fn fuzz_module(m: &Module, target_fn: Option<&str>, iterations: u64) -> FuzzReport {
     let started = Instant::now();
     let iterations = iterations.max(64);
     let mut functions = Vec::new();

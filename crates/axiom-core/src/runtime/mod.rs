@@ -1,7 +1,7 @@
 //! Core execution engines: deterministic virtual world interpreter,
 //! distributed cluster chaos simulator, and ACID SQLite store.
 pub mod cluster_sim;
-pub mod coverage;
+pub(crate) mod coverage;
 pub mod durable_sqlite;
 pub mod inputs;
 pub mod interpreter;

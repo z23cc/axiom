@@ -31,7 +31,7 @@ fn signature_message(json: &[u8]) -> Vec<u8> {
     [b"Axiom AXCERT02\0".as_slice(), json].concat()
 }
 
-pub const AXIOM_CERT_MAGIC: &[u8; 8] = b"AXCERT01";
+pub(crate) const AXIOM_CERT_MAGIC: &[u8; 8] = b"AXCERT01";
 
 // ============================================================================
 // 1. Proof-Carrying Native Binary Certificate
@@ -69,7 +69,7 @@ pub struct CertVerifyReport {
     pub error: Option<String>,
 }
 
-pub fn compute_csg_merkle_root(report: &FullCheckReport) -> String {
+pub(crate) fn compute_csg_merkle_root(report: &FullCheckReport) -> String {
     let mut material = String::new();
     for (name, node) in &report.csg.nodes {
         material.push_str(name);
@@ -82,7 +82,7 @@ pub fn compute_csg_merkle_root(report: &FullCheckReport) -> String {
     sha256_hex(material.as_bytes())
 }
 
-pub fn collect_module_capabilities(module: &Module) -> Vec<String> {
+pub(crate) fn collect_module_capabilities(module: &Module) -> Vec<String> {
     let mut caps = BTreeSet::new();
     for item in &module.items {
         if let Item::Fn(f) = item {
@@ -165,7 +165,7 @@ pub fn build_proof_certificate(
     cert
 }
 
-pub fn cert_to_json(c: &ProofCertificate) -> String {
+pub(crate) fn cert_to_json(c: &ProofCertificate) -> String {
     serde_json::to_string(c).expect("certificate contains only JSON-compatible fields")
 }
 

@@ -39,7 +39,7 @@ fn content(src: &str) -> Result<Vec<crate::lexer::Token>, String> {
 }
 
 impl Append {
-    pub fn stage_type(
+    pub(crate) fn stage_type(
         path: String,
         name: String,
         code: String,

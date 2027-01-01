@@ -1,8 +1,6 @@
 use super::*;
 
-use axiom_rt::archive::{
-    FAST_LINUX as LINUX, FAST_LINUX_BASIC as BASIC, FAST_LINUX_SMALL as SMALL,
-};
+use axiom_rt::archive::{fast_linux, fast_linux_basic, fast_linux_small};
 const SECTION: usize = 64;
 const SYMBOL: usize = 24;
 const PROGRAM: usize = 56;
@@ -168,14 +166,14 @@ pub(super) fn main_address(image: &[u8]) -> Result<u64> {
 
 pub(super) fn link(obj: &[u8]) -> Result<(Vec<u8>, u64)> {
     let object = Elf::read(obj)?;
-    if LINUX.is_empty() {
+    if fast_linux().is_empty() {
         return Err("missing Linux x86-64 runtime: build Axiom on Linux x86-64 or package with AXIOM_BUNDLE_LINUX_X86_64=1".into());
     }
     let (table, names) = object.symbols()?;
-    let mut candidates = [BASIC, SMALL].into_iter();
+    let mut candidates = [fast_linux_basic(), fast_linux_small()].into_iter();
     let (runtime, exports) = 'pick: loop {
         let candidate = candidates.next();
-        let runtime = Elf::read(candidate.unwrap_or(LINUX))?;
+        let runtime = Elf::read(candidate.unwrap_or_else(fast_linux))?;
         let exports = runtime.exports()?;
         // The full image reports unresolved symbols during relocation.
         if candidate.is_some() {

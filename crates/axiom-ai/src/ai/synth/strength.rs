@@ -6,7 +6,7 @@ use std::fmt::Write;
 
 const PER_FUNCTION: usize = 8;
 const PER_MODULE: usize = 64;
-pub const WARNING: &str = "WEAK_OR_VACUOUS_ENSURES";
+pub(crate) const WARNING: &str = "WEAK_OR_VACUOUS_ENSURES";
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

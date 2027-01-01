@@ -277,7 +277,7 @@ pub fn build_debug_map(
 }
 
 /// Serialize `BinaryDebugMap` into a compact self-framed binary trailer (`AXDBG01` + len + JSON + `AXDBG01`).
-pub fn encode_debug_trailer(map: &BinaryDebugMap) -> Vec<u8> {
+pub(crate) fn encode_debug_trailer(map: &BinaryDebugMap) -> Vec<u8> {
     let payload = render_debug_map_json(map);
     let pbytes = payload.as_bytes();
     let mut out = Vec::with_capacity(pbytes.len() + 24);

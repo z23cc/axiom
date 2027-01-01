@@ -139,7 +139,12 @@ impl Arith {
 
     /// Checks that the negated literals of `clause`, scaled by the multipliers
     /// in `args` and added up, give a constant contradiction such as `-1 >= 0`.
-    pub fn farkas(&mut self, terms: &Terms, clause: &[Term], args: &[Sexp]) -> Result<(), String> {
+    pub(crate) fn farkas(
+        &mut self,
+        terms: &Terms,
+        clause: &[Term],
+        args: &[Sexp],
+    ) -> Result<(), String> {
         if clause.len() != args.len() {
             return Err("expected one multiplier per literal".into());
         }
@@ -263,7 +268,7 @@ impl Arith {
     }
 
     /// `a` is a constant expression and `b` is the literal for its value.
-    pub fn evaluates_to(&mut self, terms: &Terms, a: Term, b: Term) -> Result<(), String> {
+    pub(crate) fn evaluates_to(&mut self, terms: &Terms, a: Term, b: Term) -> Result<(), String> {
         let literal = match terms.node(b) {
             Node::Bool(b) => Value::Bool(*b),
             Node::Int(n) => Value::Int(n.clone()),

@@ -84,7 +84,7 @@ pub(crate) fn preserves_clauses(old: &[Expr], new: &[Expr]) -> bool {
 }
 
 /// Compare two already-parsed Axiom modules directly with Z3 (`∀x: old(x) == new(x)` + Axiom Lock).
-pub fn diff_verify_parsed(old_raw: &Module, new_raw: &Module) -> DiffVerifyReport {
+pub(crate) fn diff_verify_parsed(old_raw: &Module, new_raw: &Module) -> DiffVerifyReport {
     // Never normalize both inputs with the optimizer whose rewrites we are checking.
     let mut results = Vec::new();
     let old_raw_fns = functions_by_name(old_raw, &mut results);

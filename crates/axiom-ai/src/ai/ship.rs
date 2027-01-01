@@ -831,7 +831,7 @@ pub fn analyze_workspace_impact(root: &Path, symbol: &str) -> Result<ImpactRepor
     ))
 }
 
-pub fn analyze_source_impact(src: &str, symbol: &str) -> Result<ImpactReport, String> {
+pub(crate) fn analyze_source_impact(src: &str, symbol: &str) -> Result<ImpactReport, String> {
     let m = parse_module(src).map_err(|e| {
         format!(
             "parse error at {}:{}: {}",

@@ -117,7 +117,7 @@ struct Ranges<'a> {
 impl SsaFn {
     /// Checked `u64` arithmetic that cannot overflow becomes its wrapping operation, so that later
     /// passes can move it, `if_convert_diamonds` can flatten a filter and LLVM can vectorize a sum.
-    pub fn run_value_range_propagation(&mut self) {
+    pub(crate) fn run_value_range_propagation(&mut self) {
         let has_op = |ssa: &Self, ops: &[BinOp]| {
             ssa.blocks.iter().flat_map(|bb| &bb.insts).any(|i| {
                 matches!(&i.op, SsaOp::BinOp { op, .. } if ops.contains(op)) && i.ty == SsaType::U64

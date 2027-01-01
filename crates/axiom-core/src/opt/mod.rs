@@ -1,21 +1,21 @@
 //! AST-level optimization passes: e-graph equality saturation, specialization,
 //! generic ADT & SoA lowering, concurrent lowering, MVS drop pass, and escape-analysis arenas.
 pub mod auto_arena;
-pub mod c_abi;
+pub(crate) mod c_abi;
 pub mod concurrent;
-pub mod contracts;
+pub(crate) mod contracts;
 pub mod drop_pass;
 pub mod egraph;
 pub mod generic_fns;
-pub mod generic_growth;
+pub(crate) mod generic_growth;
 pub mod generic_types;
 pub mod mono;
 pub mod operands;
-pub mod reduction;
+pub(crate) mod reduction;
 pub mod scoped;
 pub mod shorthand;
 pub mod soa_vec;
-pub mod struct_eq;
+pub(crate) mod struct_eq;
 pub mod unions;
 pub mod unique_names;
 pub mod walk;

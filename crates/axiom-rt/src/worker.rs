@@ -152,7 +152,7 @@ pub fn close_inherited_descriptors(command: &mut Command) {
 }
 
 #[cfg(target_os = "linux")]
-pub fn close_inherited_descriptors(command: &mut Command) {
+pub(crate) fn close_inherited_descriptors(command: &mut Command) {
     unsafe extern "C" {
         fn syscall(number: i64, ...) -> i64;
     }

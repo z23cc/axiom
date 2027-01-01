@@ -1,16 +1,16 @@
 //! Public documentation data shared by CLI, editor and agent integrations.
 use serde::{Deserialize, Serialize};
 
-pub mod budget;
+pub(crate) mod budget;
 pub mod collect;
 pub mod diagnostics;
 pub mod examples;
-pub mod metadata;
+pub(crate) mod metadata;
 pub mod packages;
 pub mod quality;
 pub mod query;
 pub mod relations;
-pub mod search;
+pub(crate) mod search;
 pub mod verification;
 
 pub const SCHEMA: &str = "axiom.doc.v1";

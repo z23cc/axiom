@@ -73,7 +73,7 @@ pub fn is_ssa_direct_x86_eligible(ssa: &SsaFn) -> bool {
     is_ssa_direct_x86_eligible_with_rt(ssa, false)
 }
 
-pub fn is_ssa_direct_x86_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> bool {
+pub(crate) fn is_ssa_direct_x86_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> bool {
     if ssa.params.len() > 6 {
         return false;
     }
@@ -176,7 +176,7 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
     emit_ssa_fn_x86_64_with_rt(ssa, false)
 }
 
-pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaX86Code> {
+pub(crate) fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaX86Code> {
     emit_ssa_fn_x86_64_inner(ssa, allow_jit_rt, false)
 }
 

@@ -61,14 +61,14 @@ impl SsaFn {
     // UNIFIED SSA OPTIMIZATION PIPELINE
     // ========================================================================
 
-    pub fn run_pipeline(&mut self) {
+    pub(crate) fn run_pipeline(&mut self) {
         self.optimize_ssa(false);
     }
 
     /// Safe middle-end SSA optimization pipeline for `Full-SSA` functions (structs, Vec, Map,
     /// strings, extern calls, concurrency). Preserves all side-effecting ops, traps, and
     /// signed/unsigned/aggregate types while running SCCP, GVN, LICM, and CopyProp+DCE.
-    pub fn run_full_ssa_pipeline(&mut self) {
+    pub(crate) fn run_full_ssa_pipeline(&mut self) {
         if self.dom_frontiers.len() != self.blocks.len() {
             self.rebuild_cfg_edges();
             self.compute_dominators();
@@ -928,7 +928,7 @@ impl SsaFn {
     /// `v`'s pre-allocated capacity (`Vec.with_capacity(limit)`), rewriting `push` -> `push_unchecked`.
     /// This eliminates the per-push grow branch & C runtime call so LLVM hoists `data`/`len`
     /// out of the loop and auto-vectorizes initialization loops identically to raw C `v[i] = ...`.
-    pub fn run_proven_capacity_push_elision(&mut self) {
+    pub(crate) fn run_proven_capacity_push_elision(&mut self) {
         if self.blocks.len() <= 1 {
             return;
         }
@@ -1813,7 +1813,7 @@ impl SsaFn {
 
     /// Recognize canonical 8-iteration IEEE 802.3 (`0xEDB88320`) bitwise CRC32 loops
     /// on provably 32-bit values and replace them with a single `SsaOp::Crc32Byte`!
-    pub fn recognize_crc32_idioms(&mut self) {
+    pub(crate) fn recognize_crc32_idioms(&mut self) {
         const IEEE_POLY: i128 = 0xEDB8_8320;
         // Avoid constructing an instruction index for unrelated functions.
         if !self
@@ -2125,7 +2125,7 @@ impl SsaFn {
     /// into a preheader (`Param`/`Alloca`) jumping to a loop header with parameter `PhiNode`s.
     /// Converts arbitrary tail recursion into O(1)-stack SSA loops across LLVM, ARM64, x86_64,
     /// and WebAssembly 1.0!
-    pub fn eliminate_self_tail_calls(&mut self) -> bool {
+    pub(crate) fn eliminate_self_tail_calls(&mut self) -> bool {
         if self.worker_kind.is_some()
             || self.params.is_empty()
             || self.param_modes.contains(&ParamMode::Mut)

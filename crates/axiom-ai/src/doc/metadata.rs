@@ -65,7 +65,7 @@ pub fn method(f: &FnDef) -> Metadata {
     }
 }
 
-pub fn trait_method(f: &TraitMethodSig) -> Metadata {
+pub(crate) fn trait_method(f: &TraitMethodSig) -> Metadata {
     signature(&f.params, &f.ret_ty, &f.uses)
 }
 

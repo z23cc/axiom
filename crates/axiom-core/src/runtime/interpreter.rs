@@ -326,7 +326,7 @@ impl VirtualWorld {
         self.outside = Outside::Real;
     }
 
-    pub fn record_trace(
+    pub(crate) fn record_trace(
         &mut self,
         line: usize,
         kind: &str,

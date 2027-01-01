@@ -73,7 +73,7 @@ pub fn simulate_with_replay(
 /// Run deterministic simulation testing across `m`. With `use_jit`, native code runs the cases of
 /// the functions that it supports, and the interpreter runs the other ones and makes failing cases
 /// simpler. Both try the same cases.
-pub fn simulate_module_with_mode(
+pub(crate) fn simulate_module_with_mode(
     m: &Module,
     seeds: usize,
     fixed_seed: Option<u64>,

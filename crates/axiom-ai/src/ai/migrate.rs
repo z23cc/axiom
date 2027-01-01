@@ -25,7 +25,7 @@ pub struct MigrateReport {
     pub perf_report: Option<PerfExplainReport>,
 }
 
-pub fn detect_source_lang(src: &str) -> &'static str {
+pub(crate) fn detect_source_lang(src: &str) -> &'static str {
     let trimmed = src.trim();
     if trimmed.contains("def ") && (trimmed.contains("):\n") || trimmed.contains(") ->")) {
         return "python";

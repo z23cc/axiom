@@ -560,9 +560,9 @@ fn main() -> u64 { let total = 1; let b = if total == 1 { let a = 2; a } else { 
 #[test]
 fn rename_changes_the_files_that_use_the_symbol() {
     let lib = "module lib
-pub struct Item { n: u64 }
-pub fn make(n: u64) -> Item { new Item { n } }
-pub fn some(n: u64) -> Option<Item> { Some(make(n)) }
+pub(crate) struct Item { n: u64 }
+pub(crate) fn make(n: u64) -> Item { new Item { n } }
+pub(crate) fn some(n: u64) -> Option<Item> { Some(make(n)) }
 ";
     let main = "module main
 import lib;
@@ -743,7 +743,7 @@ fn draft() -> u64 { todo_later() }",
                 (
                     "lib.ax",
                     "module lib
-pub fn both(f: fn(u64) -> u64, @g: fn(u64) -> u64, x: u64) -> u64 { f(x) * 100 + g(x) }",
+pub(crate) fn both(f: fn(u64) -> u64, @g: fn(u64) -> u64, x: u64) -> u64 { f(x) * 100 + g(x) }",
                 ),
                 (
                     "main.ax",
@@ -853,15 +853,15 @@ fn main() -> u64 { 1 }",
                     "api.ax",
                     "module api
 import pay;
-pub struct @Settled { x: u64 }
-pub fn same(p: Payment<Settled>) -> Payment<Settled> { p }
-pub fn mk() -> u64 { let s = new @Settled { x: 1 }; s.x }",
+pub(crate) struct @Settled { x: u64 }
+pub(crate) fn same(p: Payment<Settled>) -> Payment<Settled> { p }
+pub(crate) fn mk() -> u64 { let s = new @Settled { x: 1 }; s.x }",
                 ),
                 (
                     "pay.ax",
                     "module pay
-pub enum Payment { Pending { id: u64 }, Settled { id: u64 } }
-pub fn paid(n: u64) -> Payment<Settled> { new Payment.Settled { id: n } }",
+pub(crate) enum Payment { Pending { id: u64 }, Settled { id: u64 } }
+pub(crate) fn paid(n: u64) -> Payment<Settled> { new Payment.Settled { id: n } }",
                 ),
                 (
                     "main.ax",
@@ -951,9 +951,9 @@ fn main() -> u64 { let w = mk(); 1 }",
                 (
                     "lib.ax",
                     "module lib
-pub struct @Item { x: u64 }
-pub struct Boxed<T> { v: T }
-pub fn mk() -> Boxed<@Item> { new Boxed<@Item> { v: new @Item { x: 4 } } }",
+pub(crate) struct @Item { x: u64 }
+pub(crate) struct Boxed<T> { v: T }
+pub(crate) fn mk() -> Boxed<@Item> { new Boxed<@Item> { v: new @Item { x: 4 } } }",
                 ),
                 ("door.ax", "module door\npub enum Boxed { Item }"),
                 (
@@ -1037,8 +1037,8 @@ fn a_rename_leaves_every_program_right_that_has_another_symbol_of_the_name() {
         format!(
             "module lib
 pub table {t} {{ v: u64 }}
-pub fn {f}(x: u64) -> u64 uses {{ {t} }} {{ let k = {t}.insert(x); {t}[k].v }}
-pub fn sum() -> u64 uses {{ {t} }} {{ let f = 1; let g = |x| x + f; {t}.sum(v) + g(0) }}"
+pub(crate) fn {f}(x: u64) -> u64 uses {{ {t} }} {{ let k = {t}.insert(x); {t}[k].v }}
+pub(crate) fn sum() -> u64 uses {{ {t} }} {{ let f = 1; let g = |x| x + f; {t}.sum(v) + g(0) }}"
         )
     };
     let direct = |own: &str, f: &str, t: &str| {
@@ -1056,7 +1056,7 @@ fn main() -> u64 uses {{ lib::{t}, T }} {{ let k = T.insert(1); lib::{f}(2) + {o
         format!(
             "module between
 import lib as l;
-pub fn g() -> u64 uses {{ {t} }} {{ {f}(1) + l::{f}(2) + l::{t}.sum(v) }}"
+pub(crate) fn g() -> u64 uses {{ {t} }} {{ {f}(1) + l::{f}(2) + l::{t}.sum(v) }}"
         )
     };
     let two = "module two\npub fn f(x: u64) -> u64 { x + 9 }";
@@ -1219,7 +1219,7 @@ impl Point {
 #[test]
 fn diagnostics_are_those_of_the_program_with_its_imports() {
     let lib = "module lib
-pub fn helper(x: u64) -> u64 requires { x < 10 } ensures |r| { r == x + 1 } { x + 1 }";
+pub(crate) fn helper(x: u64) -> u64 requires { x < 10 } ensures |r| { r == x + 1 } { x + 1 }";
     let folder = Folder::new("imports", &[("lib.ax", lib)]);
     let uri = folder.uri("main.ax");
     let mut wrong = Vec::new();

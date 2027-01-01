@@ -215,7 +215,7 @@ impl Terms {
         }
     }
 
-    pub fn parse_closed(&mut self, s: &Sexp) -> Result<Term, String> {
+    pub(crate) fn parse_closed(&mut self, s: &Sexp) -> Result<Term, String> {
         self.parse(s, &mut Env::new())
     }
 

@@ -2,9 +2,7 @@ use super::*;
 use crate::backend::native_obj::sign;
 use crate::sha256::sha256_bytes;
 
-use axiom_rt::archive::{
-    FAST_MACOS as MAC, FAST_MACOS_BASIC as BASIC, FAST_MACOS_SMALL as SMALL, FAST_METAL as METAL,
-};
+use axiom_rt::archive::{fast_macos, fast_macos_basic, fast_macos_small, fast_metal};
 const PAGE: usize = 16384;
 const SEGMENT: u32 = 0x19;
 const SYMTAB: u32 = 2;
@@ -173,7 +171,7 @@ fn move_tables(header: &mut [u8], commands: &[(u32, usize)], shift: u32) -> Resu
 
 fn select_runtime(object: &Mach<'_>, metal: bool) -> Result<(Mach<'static>, Symbols<'static>)> {
     let (table, names) = object.symbols()?;
-    'pick: for data in [BASIC, SMALL] {
+    'pick: for data in [fast_macos_basic(), fast_macos_small()] {
         let image = Mach::read(data, 2)?;
         let exports = image.exports()?;
         for sym in table.as_chunks::<16>().0 {
@@ -187,7 +185,7 @@ fn select_runtime(object: &Mach<'_>, metal: bool) -> Result<(Mach<'static>, Symb
         return Ok((image, exports));
     }
     // The full runtime's relocation step reports any unresolved symbol.
-    let image = Mach::read(if metal { METAL } else { MAC }, 2)?;
+    let image = Mach::read(if metal { fast_metal() } else { fast_macos() }, 2)?;
     let exports = image.exports()?;
     Ok((image, exports))
 }
@@ -202,7 +200,7 @@ pub(super) fn main_address(image: &[u8]) -> Result<u64> {
 
 pub(super) fn link(obj: &[u8], metal: bool) -> Result<(Vec<u8>, u64)> {
     let object = Mach::read(obj, 1)?;
-    if MAC.is_empty() {
+    if fast_macos().is_empty() {
         return Err("ARM64 runtime linking requires a macOS arm64 compiler build".into());
     }
     let (image, exports) = select_runtime(&object, metal)?;

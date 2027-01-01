@@ -85,7 +85,7 @@ impl Decoded {
         readings.find(|r| r.template == self.template)
     }
 
-    pub fn is_embedded(&self) -> bool {
+    pub(crate) fn is_embedded(&self) -> bool {
         self.places.is_some()
     }
 
@@ -102,7 +102,7 @@ impl Decoded {
     }
 
     /// Whether `range` has a hole or stands next to one. Its value could be anything, also nothing.
-    pub fn meets_hole(&self, range: &Range<usize>) -> bool {
+    pub(crate) fn meets_hole(&self, range: &Range<usize>) -> bool {
         let meets = |h: &Range<usize>| h.start <= range.end && range.start <= h.end;
         self.holes.iter().any(meets)
     }

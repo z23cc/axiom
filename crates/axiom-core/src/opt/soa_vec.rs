@@ -27,7 +27,7 @@ use lower::*;
 use replaced::ReplacedParams;
 
 /// Returns how many vectors of structs the module handles.
-pub fn lower_soa_struct_vecs(m: &mut Module) -> usize {
+pub(crate) fn lower_soa_struct_vecs(m: &mut Module) -> usize {
     normalize_constructors(m);
     let types = DeclaredTypes::of(m);
     // A resource needs its complete value at replacement and at final release.

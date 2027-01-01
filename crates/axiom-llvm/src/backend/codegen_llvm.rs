@@ -804,7 +804,7 @@ pub fn link_llvm_ir_with_runtime(ll_path: &Path, out_bin: &Path) -> Result<(), S
     link_llvm_ir_with_runtime_opts(ll_path, out_bin, false)
 }
 
-pub fn link_llvm_ir_with_runtime_opts(
+pub(crate) fn link_llvm_ir_with_runtime_opts(
     ll_path: &Path,
     out_bin: &Path,
     debug_info: bool,
@@ -980,7 +980,7 @@ pub fn compile_to_native_with_opt_level(
     compile_native(m, proven_fns, out_bin, keep_ll, opt_level, None, &[])
 }
 
-pub fn compile_to_native_with_debug(
+pub(crate) fn compile_to_native_with_debug(
     m: &Module,
     proven_fns: &BTreeSet<String>,
     out_bin: &Path,

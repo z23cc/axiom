@@ -1144,7 +1144,7 @@ pub fn infer_specs_source(src: &str) -> Result<InferSpecsReport, String> {
     infer_source_with_strength(src, false)
 }
 
-pub fn infer_source_with_strength(
+pub(crate) fn infer_source_with_strength(
     src: &str,
     check_strength: bool,
 ) -> Result<InferSpecsReport, String> {

@@ -1191,7 +1191,7 @@ pub fn emit_direct(input: &FastModule, out_bin: &Path) -> Result<X86FastBuildRes
     })
 }
 
-pub type X86ObjOutput = (Vec<u8>, Vec<(usize, String)>, OptStats, usize, usize);
+pub(crate) type X86ObjOutput = (Vec<u8>, Vec<(usize, String)>, OptStats, usize, usize);
 
 /// Compile ANY full-runtime Axiom module into a relocatable Linux x86_64 ELF64 `.o` object
 /// (ZERO LLVM passes!) ready for linking against `libaxiom_rt.a`.
@@ -1495,7 +1495,7 @@ fn compile_x86_64_jit_entry(
 
 /// Zero-Disk In-Process Linux x86_64 `mmap(RWX)` JIT compilation & execution!
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub fn jit_run_x86_64(module: &Module) -> Result<Arm64JitResult, JitError> {
+pub(crate) fn jit_run_x86_64(module: &Module) -> Result<Arm64JitResult, JitError> {
     jit_run_x86_64_entry(Cow::Borrowed(module), "main")
 }
 

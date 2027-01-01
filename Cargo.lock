@@ -21,10 +21,6 @@ dependencies = [
  "axiom-ssa",
  "axiom-wasm",
  "ed25519-dalek",
- "libc",
- "num-bigint",
- "num-integer",
- "semver",
  "serde",
  "serde_json",
  "sha2",
@@ -37,7 +33,6 @@ dependencies = [
 name = "axiom-ai"
 version = "0.1.0"
 dependencies = [
- "axiom-build-id",
  "axiom-core",
  "axiom-direct",
  "axiom-llvm",
@@ -113,7 +108,6 @@ name = "axiom-wasm"
 version = "0.1.0"
 dependencies = [
  "axiom-core",
- "axiom-rt",
  "axiom-ssa",
 ]
 

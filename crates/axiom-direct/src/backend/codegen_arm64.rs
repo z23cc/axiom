@@ -1997,7 +1997,7 @@ pub(super) fn jit_run_arm64_entry(
 
 /// Non-Apple-Silicon fallback: validates JIT AArch64 compilation cleanly and explains platform requirement.
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-pub fn jit_run_arm64(module: &Module) -> Result<Arm64JitResult, JitError> {
+pub(crate) fn jit_run_arm64(module: &Module) -> Result<Arm64JitResult, JitError> {
     let _compiled = compile_to_arm64_jit_words(module)?;
     Err(
         "in-process ARM64 MAP_JIT execution requires Apple Silicon macOS (aarch64-apple-darwin)"

@@ -1,10 +1,7 @@
 //! True SSA IR and SSA-wired optimization entrypoints.
 
-#[allow(unused_imports)]
 pub(crate) use axiom_core::opt::{
-    auto_arena, c_abi, concurrent, contracts, drop_pass, fill_trips, generic_fns, generic_growth,
-    generic_types, mono, operands, reduction, scoped, shorthand, soa_vec, struct_eq, unions,
-    unique_names, walk,
+    concurrent, drop_pass, fill_trips, generic_types, mono, operands, shorthand, unions,
 };
 
 pub mod ssa;
@@ -67,7 +64,7 @@ pub mod egraph {
         )
     }
 
-    pub fn optimize_module_for_direct(m: &mut crate::ast::Module) -> OptStats {
+    pub(crate) fn optimize_module_for_direct(m: &mut crate::ast::Module) -> OptStats {
         optimize_module_with_ssa(
             m,
             Target {
@@ -79,7 +76,7 @@ pub mod egraph {
         )
     }
 
-    pub fn optimize_module_for_object(m: &mut crate::ast::Module) -> OptStats {
+    pub(crate) fn optimize_module_for_object(m: &mut crate::ast::Module) -> OptStats {
         optimize_module_with_ssa(
             m,
             Target {

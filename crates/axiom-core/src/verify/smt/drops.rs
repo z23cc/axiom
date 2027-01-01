@@ -14,7 +14,7 @@ const ORIGIN: &str = "<drops>";
 const GLUE: &str = "__ax_drop_glue_";
 
 /// Whether the source has no such function, so that a report must not name it.
-pub fn is_generated(f: &FnDef) -> bool {
+pub(crate) fn is_generated(f: &FnDef) -> bool {
     f.origin_module.as_deref() == Some(ORIGIN)
 }
 

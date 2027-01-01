@@ -7,7 +7,6 @@ publish = false
 
 [dependencies]
 axiom-core = { path = "../axiom-core" }
-axiom-rt = { path = "../axiom-rt" }
 axiom-ssa = { path = "../axiom-ssa" }
 
 [lints]

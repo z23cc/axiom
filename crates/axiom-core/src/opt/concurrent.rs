@@ -48,7 +48,7 @@ fn expr_stmt(expr: Expr) -> Stmt {
 
 /// Outlines every `spawn` of the module and returns their number. A `spawn` stays if it uses a
 /// variable of unknown type, and then the lowering to SSA refuses the function.
-pub fn outline_spawns(m: &mut Module) -> usize {
+pub(crate) fn outline_spawns(m: &mut Module) -> usize {
     let mut outliner = Outliner {
         types: &DeclaredTypes::of(m),
         structs: BTreeMap::new(),

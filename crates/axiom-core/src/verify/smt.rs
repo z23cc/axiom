@@ -17,7 +17,8 @@ mod tables;
 mod variants;
 mod z3;
 
-pub use drops::{is_generated, original_expr, with_own_drop, with_source_names, write_drops};
+pub(crate) use drops::{is_generated, with_own_drop, write_drops};
+pub use drops::{original_expr, with_source_names};
 use eval::*;
 use index::ObligationIndex;
 use symbols::*;
