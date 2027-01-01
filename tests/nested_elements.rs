@@ -118,6 +118,26 @@ fn a_fixed_array_in_a_field_stays() {
 }
 
 #[test]
+fn a_field_of_self_and_of_an_imported_type_has_elements() {
+    engines::agree(
+        "module m struct B<T> { p: Vec<T> }
+         impl<T> B<T> { fn put(mut self, i: u64, x: T) -> T { self.p[i] = x; self.p[i] } }
+         impl B<u64> { fn add(mut self, i: u64) -> u64 { self.p[i] += 3; self.p[i] } }
+         fn main() -> u64 { let mut b = new B<u64> { p: [1] }; b.put(0, 6) * 10 + b.add(0) }",
+        69,
+    );
+    engines::agree_in(
+        "module m import lib;
+         fn main() -> u64 { let mut l = make(); l.p[1] = 8; l.p[1] += 1; l.p[1] * 10 + make().p[0] }",
+        &[(
+            "lib.ax",
+            "module lib pub struct L { p: Vec<u64> } pub fn make() -> L { new L { p: [1, 2] } }",
+        )],
+        91,
+    );
+}
+
+#[test]
 fn a_target_that_is_not_right_is_refused() {
     for body in [
         "f()[0] = 1;",
@@ -189,6 +209,32 @@ fn a_proof_follows_an_element_of_a_field() {
         ),
     ] {
         assert_ne!(status(contract, body), "PROVEN", "{contract} {body}");
+    }
+}
+
+#[test]
+fn a_wrong_contract_about_a_deeper_element_is_not_proven() {
+    for (params, body) in [
+        ("mut v: Vec<Vec<u64>>", "v[0][1] = 5; v[0][1]"),
+        (
+            "mut v: Vec<Vec<u64>>",
+            "v[0][1] = 5; v[0][1] += 1; v[0][1] + 1",
+        ),
+        ("mut s: S", "s.m[1] = 5; s.m[1]"),
+        ("mut s: S", "s.m[1] = 5; s.m[2] = 6; s.m[1]"),
+        ("mut s: S", "s.m[1] = 5; s.m[1] += 2; s.m[1]"),
+    ] {
+        let source = format!(
+            "module m struct S {{ m: Map<u64, u64> }}
+             fn f({params}) -> u64 ensures |r| {{ r == 6 }} {{ {body} }}"
+        );
+        let report = axiom::acp::analyze_source(&source).unwrap();
+        assert!(
+            !report.tier0.has_errors(),
+            "{source}\n{:?}",
+            report.tier0.diagnostics
+        );
+        assert_ne!(report.tier1[0].status.as_str(), "PROVEN", "{source}");
     }
 }
 
