@@ -586,7 +586,7 @@ fn main() -> u64 {
         raw >= 4 * packed,
         "expected >=4x token compression on the self-host compiler ({raw} -> {packed})"
     );
-    assert!(packs.iter().any(|p| p.skeleton.contains("fn fn_lookup")));
+    assert!(packs.iter().any(|p| p.skeleton.contains("fn find_item")));
     assert!(packs.iter().any(|p| p.skeleton.contains("table SymTab")));
 }
 
