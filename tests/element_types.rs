@@ -384,6 +384,8 @@ fn an_f32_is_an_element_or_a_value_of_c() {
         ("enum E { A { x: f32 }, B }", "the field `x`"),
         ("table T { x: f32 }", "the field `x`"),
         ("trait R { fn g(self) -> f32; }", "the result of `g`"),
+        ("extern fn q(x: Option<f32>);", "the parameter `x`"),
+        ("extern fn q() -> (f32, u64);", "the result of `q`"),
         // Each of these had an `f64` in the place of the `f32`.
         (
             "fn f() -> f64 { let b = new Bx<f32> { x: 0.1 }; b.x }",

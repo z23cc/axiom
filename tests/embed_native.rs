@@ -23,6 +23,7 @@ fn c_calls_selected_functions_in_both_library_formats() {
 int main(int argc, char **argv) {
     assert(ax_add(-9007199254740995LL, 2) == -9007199254740993LL);
     assert(ax_add(21, 21) == 42);
+    assert(ax_byte(200, 55) == 255);
     assert(ax_flip(false) && !ax_flip(true));
     assert(ax_word(UINT64_MAX) == UINT64_MAX);
     assert(ax_scale(0.25) == 0.5);
@@ -87,6 +88,7 @@ int main(int argc, char **argv) {
             .arg(&lib);
         for name in [
             "ax_add",
+            "ax_byte",
             "ax_flip",
             "ax_scale",
             "ax_word",
@@ -187,6 +189,16 @@ fn invalid_c_signatures_fail_before_emitting_files() {
             "pub fn echo(s: str) -> str { s }",
             "echo",
             "unsupported C ABI type 'str'",
+        ),
+        (
+            "type Name = str;\npub fn echo(s: str) -> Name { s }",
+            "echo",
+            "unsupported C ABI type 'str'",
+        ),
+        (
+            "type Few = u8 where self < 9;\npub fn few(n: Few) -> u64 { n }",
+            "few",
+            "unsupported C ABI type 'Few'",
         ),
         (
             "pub fn change(mut x: u64) { x = 1; }",

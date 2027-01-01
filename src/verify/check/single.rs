@@ -73,7 +73,19 @@ impl<'a> Values<'a> {
                 self.symbol.clone_from(&t.name);
                 self.block(&mut t.body.clone());
             }
-            Item::ExternFn(_) | Item::TypeAlias(_) => {}
+            // C takes and returns the `f32` itself in 32 bits.
+            Item::ExternFn(f) => {
+                self.symbol.clone_from(&f.name);
+                for p in &f.params {
+                    if !self.names_single(&p.ty) {
+                        self.check(&p.ty, &format!("the parameter `{}`", p.name), p.span);
+                    }
+                }
+                if !self.names_single(&f.ret_ty) {
+                    self.check(&f.ret_ty, &format!("the result of `{}`", f.name), f.span);
+                }
+            }
+            Item::TypeAlias(_) => {}
         }
     }
 
@@ -212,6 +224,22 @@ impl<'a> Values<'a> {
             | TypeExpr::Unit
             | TypeExpr::Key(_) => false,
         }
+    }
+
+    /// Whether `ty` is `f32` or a name for it.
+    fn names_single(&self, ty: &TypeExpr) -> bool {
+        let mut ty = ty;
+        for _ in 0..=self.aliases.len() {
+            match ty {
+                TypeExpr::Named(name) => match self.aliases.get(&**name) {
+                    Some(alias) => ty = &alias.base_ty,
+                    None => return name == SINGLE,
+                },
+                TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => ty = inner,
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// Whether `ty` is `f32` or a name for it without a condition, which a `Vec` stores as an `f64`.

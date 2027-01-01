@@ -337,6 +337,8 @@ fn main() -> u64 {{ 0 }}"
             ("In", "a value of type `u32`"),
             ("[u32; 3]", "a value of type `u32`"),
             ("Row", "a value of type `i32`"),
+            ("(u32, u32)", "a value of type `u32`"),
+            ("(u64, (bool, i32))", "a value of type `i32`"),
             ("Box<u16>", "a value of type `u16`"),
             ("T", "a type with the parameter `T`"),
             ("Box<T>", "a type with the parameter `T`"),
