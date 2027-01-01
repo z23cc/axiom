@@ -14,6 +14,60 @@ fn i64_checks_literal_range_on_either_side_of_an_operator() {
 }
 
 #[test]
+fn a_literal_beyond_u64_is_an_error_in_every_position() {
+    let decimal = "18446744073709551616";
+    for (text, literal) in [
+        ("fn main() -> u64 { N }", decimal),
+        ("fn main() -> u64 { N }", "18_446_744_073_709_551_621"),
+        ("fn main() -> u64 { N }", "0x1_0000_0000_0000_0005"),
+        (
+            "fn main() -> u64 { N }",
+            "0b10000000000000000000000000000000000000000000000000000000000000000",
+        ),
+        (
+            "fn main() -> u64 { N }",
+            "999999999999999999999999999999999999999999999",
+        ),
+        ("fn main() -> u64 { N - 1 }", decimal),
+        ("fn main() -> u64 { comptime(N) }", decimal),
+        ("fn main() -> i64 { -N }", decimal),
+        ("fn main() -> i64 { let x: i64 = N; x }", decimal),
+        (
+            "fn main() -> u64 { let x = 5; match x { N => 1, _ => 2 } }",
+            decimal,
+        ),
+        (
+            "fn main() -> u64 { let x: i64 = 5; match x { -N => 1, _ => 2 } }",
+            decimal,
+        ),
+        ("fn main() -> u64 { let v = [N]; v.len() }", decimal),
+        ("fn main() -> u64 { let mut x = 1; x += N; x }", decimal),
+        (
+            "fn f(x: u64) -> u64 requires { x < N } { x } fn main() -> u64 { f(1) }",
+            decimal,
+        ),
+        ("fn unused() -> u64 { N } fn main() -> u64 { 1 }", decimal),
+    ] {
+        let source = format!("module m\n{}", text.replace('N', literal));
+        let error = axiom::parser::parse_module(&source).unwrap_err().message;
+        assert!(
+            error.contains(&format!("'{literal}' does not fit in u64")),
+            "{source}\n{error}"
+        );
+    }
+    for literal in [
+        "18446744073709551615",
+        "0xffff_ffff_ffff_ffff",
+        "00018446744073709551615",
+    ] {
+        let source = format!(
+            "module m\nfn main() -> u64 {{ if {literal} == U64.MAX {{ 1 }} else {{ 0 }} }}"
+        );
+        engines::agree(&source, 1);
+    }
+}
+
+#[test]
 fn i64_return_does_not_make_a_wide_if_shift_signed() {
     engines::agree(
         "module m
