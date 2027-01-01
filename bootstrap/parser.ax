@@ -15,7 +15,7 @@ import lexer;
 //             | expr `;`
 //   expr      = integer | `true` | `false` | name | name `(` [expr {`,` expr}] [`,`] `)`
 //             | `(` expr `)` | expr operator expr
-table ParserState {
+pub table ParserState {
     pos: u64,
 }
 
@@ -23,7 +23,7 @@ table ParserState {
 //   4 call b=arguments c=count, 10 let a=mut b=type|0 c=value slot, 11 assignment a=token kind
 //   c=value slot, 12 return a=value, 13 if a=condition b=then c=else|0, 14 while a=condition b=body,
 //   15 expression a=value, 20 block a=statements b=result|0. `verify` sets `slot`.
-table AstNodes {
+pub table AstNodes {
     kind: u64,
     tok: u64,
     a: u64,
@@ -32,18 +32,18 @@ table AstNodes {
     slot: u64,
 }
 
-table ListItems {
+pub table ListItems {
     node_id: u64,
     next: u64,
 }
 
-table Params {
+pub table Params {
     name_tok: u64,
     ty: u64,
     next: u64,
 }
 
-table Fns {
+pub table Fns {
     name_tok: u64,
     param_head: u64,
     param_count: u64,
@@ -399,7 +399,7 @@ fn parse_fn_def()
     let _fk2 = Fns.insert(name, head, count, ret, body, 0);
 }
 
-fn parse_all()
+pub fn parse_all()
     uses { Source, Tokens, ParserState, AstNodes, ListItems, Params, Fns, Io, Console, Out }
 {
     init_parser();

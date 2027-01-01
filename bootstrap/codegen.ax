@@ -8,12 +8,12 @@ import verify;
 // Emits standalone, optimizable LLVM IR (.ll) directly from Axiom's SoA AST arena!
 // A bool is an i64 that is 0 or 1. The program needs only the C library: a fault prints one line
 // and exits with 101, as in the native runtime.
-table CgState {
+pub table CgState {
     tmp: u64,
     lbl: u64,
 }
 
-table CallTmps {
+pub table CallTmps {
     tmp_id: u64,
     next: u64,
 }
@@ -434,7 +434,7 @@ fn emit_fn(fi: u64)
     Out.str("}\n\n");
 }
 
-fn emit_llvm_module() -> u64
+pub fn emit_llvm_module() -> u64
     uses { Source, Tokens, AstNodes, ListItems, Fns, CgState, CallTmps, Out }
 {
     Out.reset();

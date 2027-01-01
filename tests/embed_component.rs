@@ -25,10 +25,10 @@ fn build(dir: &Path, source: &str, exports: &[&str]) -> Output {
 fn component_lifts_selected_exports_and_matches_its_wit_world() {
     let source = r#"module math
 fn helper(x: i64) -> i64 { x / 3 }
-fn ax_third(input_value: i64) -> i64 { helper(input_value) }
-fn less(a: u64, b: u64) -> bool { a < b }
-fn twice(world: f64) -> f64 { world + world }
-fn done(flag: bool) {}
+pub fn ax_third(input_value: i64) -> i64 { helper(input_value) }
+pub fn less(a: u64, b: u64) -> bool { a < b }
+pub fn twice(world: f64) -> f64 { world + world }
+pub fn done(flag: bool) {}
 fn other() uses { Console } { Console.print(1); }
 "#;
     let path = temp::temp_path("out/math.wasm");
@@ -116,11 +116,11 @@ fn component_rejects_unsupported_interfaces_before_writing() {
         .join(", ");
     let source = format!(
         "module math
-fn text(x: str) -> str {{ x }}
-fn noisy() uses {{ Console }} {{ Console.print(1); }}
-fn huge({params}) -> u64 {{ a0 }}
-fn count() -> u64 {{ 1 }}
-fn COUNT() -> u64 {{ 2 }}
+pub fn text(x: str) -> str {{ x }}
+pub fn noisy() uses {{ Console }} {{ Console.print(1); }}
+pub fn huge({params}) -> u64 {{ a0 }}
+pub fn count() -> u64 {{ 1 }}
+pub fn COUNT() -> u64 {{ 2 }}
 "
     );
     let dir = temp::temp_folder();

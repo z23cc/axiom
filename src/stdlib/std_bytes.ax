@@ -16,7 +16,7 @@ pub struct Bytes {
 // Byte offset of the invalid symbol, or the input length for a truncated group.
 /// A decoding error with a zero-based byte offset. Some decoders use the input length to signal missing data.
 pub struct BytesError {
-    offset: u64,
+    pub offset: u64,
 }
 
 impl Bytes {

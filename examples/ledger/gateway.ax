@@ -2,7 +2,7 @@ pure module gateway
 import ledger;
 import std_json_value;
 
-struct Reply { state: State, body: str }
+pub struct Reply { pub state: State, pub body: str }
 
 fn encode_reply(state: State, code: u64, emitted: bool) -> Reply {
     let mut b = JsonBuilder.new();
@@ -22,7 +22,7 @@ fn decode_command(body: str) -> Result<Command, JsonReadError> {
 }
 
 // The host supplies the caller's account independently of the request body.
-fn dispatch_request(state: State, principal: u64, body: str) -> Reply {
+pub fn dispatch_request(state: State, principal: u64, body: str) -> Reply {
     match decode_command(body) {
         Err(_) => encode_reply(state, 7, false),
         Ok(cmd) => authorize(state, principal, cmd),

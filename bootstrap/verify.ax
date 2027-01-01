@@ -10,7 +10,7 @@ import parser;
 //   3. The types and number of arguments, and the type of every value (2 u64, 3 bool)
 //   4. That each path of a function ends with a result, and that no code follows a result
 // It gives each variable its stack slot, so `codegen` looks up no names of variables.
-table SymTab {
+pub table SymTab {
     name_tok: u64,
     is_mut: u64,
     ty: u64,
@@ -18,7 +18,7 @@ table SymTab {
     active: u64,
 }
 
-table VerifyState {
+pub table VerifyState {
     fn_id: u64,
 }
 
@@ -271,7 +271,7 @@ fn verify_fn(fi: u64)
     }
 }
 
-fn verify_all()
+pub fn verify_all()
     uses { Source, Tokens, AstNodes, ListItems, Params, Fns, SymTab, VerifyState, Io, Console, Out }
 {
     VerifyState.clear();

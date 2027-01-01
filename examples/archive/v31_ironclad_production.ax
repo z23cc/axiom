@@ -63,7 +63,7 @@ pub fn closure_pipeline(scale: u64, bias: u64, x: u64) -> u64 {
     combine(x, 10)
 }
 
-priv fn handle_async_triple(param: str, _body: str) -> str {
+fn handle_async_triple(param: str, _body: str) -> str {
     let n: u64 = param.parse_u64().unwrap_or(0);
     f"async_triple={n * 3}"
 }

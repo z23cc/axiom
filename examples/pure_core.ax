@@ -1,6 +1,6 @@
 pure module pure_core
 
-fn remaining(available: u64, requested: u64) -> u64
+pub fn remaining(available: u64, requested: u64) -> u64
     ensures |r| { r <= available, if requested <= available { r == available - requested } else { r == available } }
 {
     if requested <= available { available - requested } else { available }

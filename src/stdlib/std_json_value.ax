@@ -30,7 +30,7 @@ impl JsonBuilder {
     /// builder.add_raw("scores", "[8,13]");
     /// assert(builder.finish() == "{\"scores\":[8,13]}");
     /// ```
-    fn add_raw(mut self, key: str, encoded: str) {
+    pub fn add_raw(mut self, key: str, encoded: str) {
         let mut prefix: str = self.fields;
         if prefix.len() != 0 {
             prefix = f"{prefix},";

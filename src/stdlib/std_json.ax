@@ -718,7 +718,7 @@ impl JsonObj {
     /// obj.put("ids", 5, "[1,2]");
     /// assert(obj.to_json() == "{\"ids\":[1,2]}");
     /// ```
-    fn put(mut self, key: str, kind: u64, val: str) {
+    pub fn put(mut self, key: str, kind: u64, val: str) {
         if !self.kinds.has(key) {
             let ks: u64 = self.keys_blob.len();
             let kl: u64 = key.len();

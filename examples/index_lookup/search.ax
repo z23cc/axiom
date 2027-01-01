@@ -1,6 +1,6 @@
 pure module index_lookup
 
-struct Span { lo: u64, hi: u64 }
+pub struct Span { pub lo: u64, pub hi: u64 }
 
 fn lower(v: Vec<u64>, ids: Vec<u64>, key: u64) -> u64
     requires {
@@ -50,7 +50,7 @@ fn upper(v: Vec<u64>, ids: Vec<u64>, key: u64) -> u64
     lo
 }
 
-fn equal_range(v: Vec<u64>, ids: Vec<u64>, key: u64) -> Span
+pub fn equal_range(v: Vec<u64>, ids: Vec<u64>, key: u64) -> Span
     requires {
         (0..ids.len()).all(|k| ids[k] < v.len()),
         (1..ids.len()).all(|k| v[ids[k - 1]] <= v[ids[k]])

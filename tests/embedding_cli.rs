@@ -6,7 +6,7 @@ fn library_build_rejects_ambiguous_or_unchecked_exports() {
     let dir = temp::temp_folder();
     std::fs::write(
         dir.join("math.ax"),
-        "module math\nfn identity(x: u64) -> u64 { x }\nfn positive(x: u64) -> u64 requires { x > 0 } { x }\n",
+        "module math\npub fn identity(x: u64) -> u64 { x }\npub fn positive(x: u64) -> u64 requires { x > 0 } { x }\n",
     )
     .unwrap();
     for (flags, message) in [
@@ -52,11 +52,11 @@ fn all_library_formats_reject_ownership_and_dynamic_layouts_before_writing() {
         dir.join("reject.ax"),
         r#"module reject
 pub struct Dynamic { pub label: str }
-fn return_bytes() -> Bytes { Bytes.new() }
-fn mutate(mut b: Bytes) { b.push(0); }
-fn consume(take b: Bytes) -> u64 { b.len() }
-fn nested(d: Dynamic) -> u64 { d.label.len() }
-fn fallible() -> Result<u64, str> { Err("bad") }
+pub fn return_bytes() -> Bytes { Bytes.new() }
+pub fn mutate(mut b: Bytes) { b.push(0); }
+pub fn consume(take b: Bytes) -> u64 { b.len() }
+pub fn nested(d: Dynamic) -> u64 { d.label.len() }
+pub fn fallible() -> Result<u64, str> { Err("bad") }
 "#,
     )
     .unwrap();
@@ -121,7 +121,7 @@ fn c_header_to_axiom_to_shared_library() {
     .unwrap();
     run("clang", &["-fPIC", "-c", "vendor.c", "-o", "vendor.o"]);
     run(axiom, &["bindgen", "vendor.h", "-o", "vendor.ax"]);
-    fs::write(&source, "module bridge\nimport vendor;\nfn ax_half(x: i64) -> i64 uses { Ffi } { sanitize(vendor::vendor_value(x)) }\n").unwrap();
+    fs::write(&source, "module bridge\nimport vendor;\npub fn ax_half(x: i64) -> i64 uses { Ffi } { sanitize(vendor::vendor_value(x)) }\n").unwrap();
     let library = if cfg!(target_os = "macos") {
         "libbridge.dylib"
     } else {

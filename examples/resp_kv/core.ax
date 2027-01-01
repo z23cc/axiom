@@ -86,10 +86,10 @@ fn takes(command: Command, argc: u64) -> bool {
 
 pub struct Fed {
     // The bytes of complete frames. Feed the others again, together with what follows them.
-    used: u64,
-    commands: u64,
+    pub used: u64,
+    pub commands: u64,
     // The client broke the protocol. Send the reply and hang up.
-    close: bool,
+    pub close: bool,
 }
 
 pub struct Kv {
@@ -130,7 +130,7 @@ impl Kv {
         }
     }
 
-    pub fn len(self) -> u64 {
+    fn len(self) -> u64 {
         self.index.len()
     }
 

@@ -5,7 +5,7 @@ module std_result
 /// let missing: Option<u64> = None;
 /// assert_eq(missing.unwrap_or(42), 42);
 /// ```
-enum Option<T> {
+pub enum Option<T> {
     Some { value: T },
     None,
 }
@@ -54,7 +54,7 @@ impl<T> Option<T> {
 }
 
 /// The outcome of a fallible operation. `Ok` carries a value of type T and `Err` carries an error of type E.
-enum Result<T, E> {
+pub enum Result<T, E> {
     Ok { value: T },
     Err { error: E },
 }
@@ -109,7 +109,7 @@ impl<T, E> Result<T, E> {
 /// let seconds = minutes.map(|n| n * 60);
 /// assert_eq(seconds.unwrap_or(0), 300);
 /// ```
-fn __axiom_option_map<T, U>(input: Option<T>, step: fn(T) -> U) -> Option<U> {
+pub fn __axiom_option_map<T, U>(input: Option<T>, step: fn(T) -> U) -> Option<U> {
     match input {
         Some(s) => Some(step(s)),
         None => None,
@@ -124,7 +124,7 @@ fn __axiom_option_map<T, U>(input: Option<T>, step: fn(T) -> U) -> Option<U> {
 /// let score = index.and_then(|i| scores.get_opt(i));
 /// assert(score.is_none());
 /// ```
-fn __axiom_option_and_then<T, U>(input: Option<T>, step: fn(T) -> Option<U>) -> Option<U> {
+pub fn __axiom_option_and_then<T, U>(input: Option<T>, step: fn(T) -> Option<U>) -> Option<U> {
     match input {
         Some(s) => step(s),
         None => None,
@@ -138,7 +138,7 @@ fn __axiom_option_and_then<T, U>(input: Option<T>, step: fn(T) -> Option<U>) -> 
 /// let passed = grade.map(|score| score >= 60);
 /// assert(passed.unwrap_or(false));
 /// ```
-fn __axiom_result_map<T, E, U>(input: Result<T, E>, step: fn(T) -> U) -> Result<U, E> {
+pub fn __axiom_result_map<T, E, U>(input: Result<T, E>, step: fn(T) -> U) -> Result<U, E> {
     match input {
         Ok(s) => Ok(step(s)),
         Err(e) => Err(e),
@@ -156,7 +156,7 @@ fn __axiom_result_map<T, E, U>(input: Result<T, E>, step: fn(T) -> U) -> Result<
 /// });
 /// assert(share.is_err());
 /// ```
-fn __axiom_result_and_then<T, E, U>(input: Result<T, E>, step: fn(T) -> Result<U, E>) -> Result<U, E> {
+pub fn __axiom_result_and_then<T, E, U>(input: Result<T, E>, step: fn(T) -> Result<U, E>) -> Result<U, E> {
     match input {
         Ok(s) => step(s),
         Err(e) => Err(e),
@@ -170,7 +170,7 @@ fn __axiom_result_and_then<T, E, U>(input: Result<T, E>, step: fn(T) -> Result<U
 /// let missing = lookup.map_err(|code| code == 404);
 /// assert(match missing { Ok(_) => false, Err(not_found) => not_found });
 /// ```
-fn __axiom_result_map_err<T, E, F>(input: Result<T, E>, step: fn(E) -> F) -> Result<T, F> {
+pub fn __axiom_result_map_err<T, E, F>(input: Result<T, E>, step: fn(E) -> F) -> Result<T, F> {
     match input {
         Ok(s) => Ok(s),
         Err(e) => Err(step(e)),
@@ -184,7 +184,7 @@ fn __axiom_result_map_err<T, E, F>(input: Result<T, E>, step: fn(E) -> F) -> Res
 /// assert_eq(scores.get_opt(1).unwrap_or(0), 15);
 /// assert(scores.get_opt(scores.len()).is_none());
 /// ```
-fn __axiom_vec_get_opt<C, T>(items: C, index: u64) -> Option<T> {
+pub fn __axiom_vec_get_opt<C, T>(items: C, index: u64) -> Option<T> {
     if index < items.len() {
         Some(items[index])
     } else {
@@ -199,7 +199,7 @@ fn __axiom_vec_get_opt<C, T>(items: C, index: u64) -> Option<T> {
 /// let first_pass = scores.find_opt(|score| score >= 60);
 /// assert_eq(first_pass.unwrap_or(0), 76);
 /// ```
-fn __axiom_vec_find_opt<C, T>(items: C, predicate: fn(T) -> bool) -> Option<T> {
+pub fn __axiom_vec_find_opt<C, T>(items: C, predicate: fn(T) -> bool) -> Option<T> {
     for i in 0..items.len() {
         let item: T = items[i];
         if predicate(item) {
@@ -217,7 +217,7 @@ fn __axiom_vec_find_opt<C, T>(items: C, predicate: fn(T) -> bool) -> Option<T> {
 /// assert_eq(stock.get_opt(7).unwrap_or(99), 0);
 /// assert(stock.get_opt(8).is_none());
 /// ```
-fn __axiom_map_get_opt<K, V>(items: Map<K, V>, key: K) -> Option<V> {
+pub fn __axiom_map_get_opt<K, V>(items: Map<K, V>, key: K) -> Option<V> {
     if items.has(key) {
         Some(items[key])
     } else {
@@ -235,7 +235,7 @@ fn __axiom_map_get_opt<K, V>(items: Map<K, V>, key: K) -> Option<V> {
 /// assert_eq(scores.len(), 2);
 /// assert_eq(more.len(), 3);
 /// ```
-fn __axiom_vec_clone<C, T>(items: C) -> C
+pub fn __axiom_vec_clone<C, T>(items: C) -> C
     ensures |r| { r.len() == items.len() }
 {
     let mut copy: C = [];
@@ -259,7 +259,7 @@ fn __axiom_vec_clone<C, T>(items: C) -> C
 /// later[7] = 0;
 /// assert_eq(stock.get_or(7, 0), 3);
 /// ```
-fn __axiom_map_clone<K, V>(items: Map<K, V>) -> Map<K, V> {
+pub fn __axiom_map_clone<K, V>(items: Map<K, V>) -> Map<K, V> {
     let mut copy = Map<K, V>.new();
     copy.reserve(items.len());
     for key in items.keys() {
@@ -277,7 +277,7 @@ fn __axiom_map_clone<K, V>(items: Map<K, V>) -> Map<K, V> {
 /// next.push_str("c");
 /// assert_eq(line.len(), 2);
 /// ```
-fn __axiom_strbuf_clone<C>(items: C) -> StrBuf {
+pub fn __axiom_strbuf_clone<C>(items: C) -> StrBuf {
     let mut copy = StrBuf.with_capacity(items.len());
     copy.push_str(items.as_str());
     copy
@@ -290,7 +290,7 @@ fn __axiom_strbuf_clone<C>(items: C) -> StrBuf {
 /// assert_eq("a,b,c".find_byte(comma, 2).unwrap_or(0), 3);
 /// assert("a,b,c".find_byte(comma, 4).is_none());
 /// ```
-fn __axiom_str_find_byte_opt(text: str, target: u64, start: u64) -> Option<u64> {
+pub fn __axiom_str_find_byte_opt(text: str, target: u64, start: u64) -> Option<u64> {
     // `Str.find_byte` only looks at the low 8 bits of the target.
     if target > 255 {
         return None;
@@ -309,7 +309,7 @@ fn __axiom_str_find_byte_opt(text: str, target: u64, start: u64) -> Option<u64> 
 /// assert_eq("0".parse_u64().unwrap_or(7), 0);
 /// assert("4x".parse_u64().is_none());
 /// ```
-fn __axiom_str_parse_u64(text: str) -> Option<u64> {
+pub fn __axiom_str_parse_u64(text: str) -> Option<u64> {
     // The method `parse_u64` calls this function, so the builtin stays here.
     let value = Str.to_u64(text);
     if value > 0 {
@@ -339,7 +339,7 @@ fn __axiom_str_parse_u64(text: str) -> Option<u64> {
 /// assert_eq("a=17;".parse_u64_at(2).unwrap_or(0), 17);
 /// assert("a=17;".parse_u64_at(0).is_none());
 /// ```
-fn __axiom_str_parse_u64_at(text: str, start: u64) -> Option<u64> {
+pub fn __axiom_str_parse_u64_at(text: str, start: u64) -> Option<u64> {
     // The method `parse_u64_at` calls this function, so the builtin stays here.
     let value = Str.parse_u64_at(text, start);
     if value > 0 {

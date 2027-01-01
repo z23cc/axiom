@@ -1,6 +1,6 @@
 pure module stable_indices
 
-fn argsort(v: Vec<u64>, key: u64) -> Vec<u64>
+pub fn argsort(v: Vec<u64>, key: u64) -> Vec<u64>
     ensures |r| {
         r.len() == v.len(),
         (0..r.len()).all(|k| r[k] < v.len()),

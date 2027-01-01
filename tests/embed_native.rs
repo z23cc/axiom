@@ -132,9 +132,9 @@ fn independent_headers_share_results_but_reject_conflicting_record_layouts() {
     ] {
         let export = format!("ax_{name}");
         let declaration = if fields.is_empty() {
-            format!("fn {export}(r: Result<u64, u64>) -> Result<u64, u64> {{ r }}")
+            format!("pub fn {export}(r: Result<u64, u64>) -> Result<u64, u64> {{ r }}")
         } else {
-            format!("pub struct Point {{ {fields} }}\nfn {export}(p: Point) -> u64 {{ p.x }}")
+            format!("pub struct Point {{ {fields} }}\npub fn {export}(p: Point) -> u64 {{ p.x }}")
         };
         let source = format!("{name}.ax");
         fs::write(dir.join(&source), format!("module {name}\n{declaration}\n")).unwrap();
@@ -184,23 +184,27 @@ fn invalid_c_signatures_fail_before_emitting_files() {
     let lib = source.with_extension("a");
     for (declaration, name, reason) in [
         (
-            "fn echo(s: str) -> str { s }",
+            "pub fn echo(s: str) -> str { s }",
             "echo",
             "unsupported C ABI type 'str'",
         ),
         (
-            "fn change(mut x: u64) { x = 1; }",
+            "pub fn change(mut x: u64) { x = 1; }",
             "change",
             "passed by value",
         ),
-        ("fn double() -> u64 { 1 }", "double", "reserved C symbol"),
         (
-            "pub struct Data { pub class: u64 }\nfn read_field(d: Data) -> u64 { d.class }",
+            "pub fn double() -> u64 { 1 }",
+            "double",
+            "reserved C symbol",
+        ),
+        (
+            "pub struct Data { pub class: u64 }\npub fn read_field(d: Data) -> u64 { d.class }",
             "read_field",
             "reserved C symbol",
         ),
         (
-            "pub struct Data { pub UINT64_MAX: u64 }\nfn read_field(d: Data) -> u64 { d.UINT64_MAX }",
+            "pub struct Data { pub UINT64_MAX: u64 }\npub fn read_field(d: Data) -> u64 { d.UINT64_MAX }",
             "read_field",
             "reserved C symbol",
         ),

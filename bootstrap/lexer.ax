@@ -8,12 +8,12 @@ module lexer
 // other text ends the compiler with one line and an exit code:
 //   1 usage or input, 2 not in the subset, 3 names, types and mutability, 4 output
 // `axiomc_self.ax` is the compiler that compiles itself.
-table Source {
+pub table Source {
     text: str,
     depth: u64,
 }
 
-table Tokens {
+pub table Tokens {
     kind: u64,
     start: u64,
     len: u64,
@@ -102,13 +102,13 @@ fn refuse_at(code: u64, pos: u64, reason: str)
     Io.exit(code);
 }
 
-fn refuse(code: u64, tok: u64, reason: str)
+pub fn refuse(code: u64, tok: u64, reason: str)
     uses { Source, Tokens, Io, Console, Out }
 {
     refuse_at(code, Tokens[tok].start, reason);
 }
 
-fn refuse_name(code: u64, tok: u64, before: str, after: str)
+pub fn refuse_name(code: u64, tok: u64, before: str, after: str)
     uses { Source, Tokens, Io, Console, Out }
 {
     Out.reset();
@@ -121,7 +121,7 @@ fn refuse_name(code: u64, tok: u64, before: str, after: str)
 }
 
 // The parser and the checker count levels, so no later walk of the tree runs out of stack.
-fn enter(tok: u64)
+pub fn enter(tok: u64)
     uses { Source, Tokens, Io, Console, Out }
 {
     Source[0].depth += 1;
@@ -130,19 +130,19 @@ fn enter(tok: u64)
     }
 }
 
-fn leave()
+pub fn leave()
     uses { Source }
 {
     Source[0].depth -= 1;
 }
 
-fn same_tok(t1: u64, t2: u64) -> bool
+pub fn same_tok(t1: u64, t2: u64) -> bool
     uses { Source, Tokens }
 {
     Source[0].text.slices_eq(Tokens[t1].start, Tokens[t1].start +% Tokens[t1].len, Tokens[t2].start, Tokens[t2].start +% Tokens[t2].len)
 }
 
-fn tok_is(tok: u64, word: str) -> bool
+pub fn tok_is(tok: u64, word: str) -> bool
     uses { Source, Tokens }
 {
     Source[0].text.slice_eq(Tokens[tok].start, Tokens[tok].start +% Tokens[tok].len, word)
@@ -302,7 +302,7 @@ fn lex_integer(src: str, st: u64) -> u64
     i
 }
 
-fn lex_source(src: str) -> u64
+pub fn lex_source(src: str) -> u64
     uses { Source, Tokens, Io, Console, Out }
 {
     Source.clear();

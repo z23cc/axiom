@@ -2343,8 +2343,8 @@ int listed(const char *fmt, va_list ap);
     has_lines(
         &module,
         &[
-            "x: i32,",
-            "y: i32,",
+            "pub x: i32,",
+            "pub y: i32,",
             "// Not bound: bits: `flags` is a bit field",
             "// Not bound: by_value: result: `struct div_x` is passed by value",
             "// Not bound: takes_pt: parameter 2: `struct pt` is passed by value",

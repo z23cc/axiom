@@ -295,7 +295,7 @@ pub(crate) fn bindgen_with_clang_flags(
         for s in structs {
             ax.push_str(&format!("pub struct {} {{\n", s.name));
             for (fname, fty) in &s.fields {
-                ax.push_str(&format!("    {}: {},\n", fname, fty));
+                ax.push_str(&format!("    pub {}: {},\n", fname, fty));
             }
             ax.push_str("}\n\n");
         }

@@ -3,7 +3,7 @@ module fees
 // Modular fee calculation with a locked Axiom contract.
 // Editing this body without changing `requires`/`ensures` triggers Incremental Early Cutoff
 // so callers do NOT need Z3 re-verification!
-fn calc_fee(amount: u64, bps: u64) -> u64
+pub fn calc_fee(amount: u64, bps: u64) -> u64
     requires {
         amount <= 1_000_000_000_000,
         bps <= 10_000,
