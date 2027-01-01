@@ -84,7 +84,7 @@ AX
         reject "$dir/app/echo.ax" 'import' 'expected imported module name'
     done
     printf 'module echo\nimport reactor;\nfn main() -> u64 { 42 }\n' > "$dir/app/echo.ax"
-    reject "$dir/app/echo.ax" 'cannot read this module' "imports 'reactor'"
+    reject "$dir/app/echo.ax" 'cannot find this module' "imports 'reactor'"
 
     # Use a different directory and dependency name from examples/reactor.
     cat > "$dir/package" <<'TOML'

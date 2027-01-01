@@ -336,11 +336,25 @@ fn module_text(file: str) -> str {
     file
 }
 
-// Returns 1 + the module, or 0 if no such file can be read. Check the resolved file, not the
+extern fn axiom_io_is_file(path: str) -> u64;
+
+// The text of a file, or None if there is no such file. As in Stage-0, one that is there and
+// cannot be read is an error, so that no other file takes its place.
+fn read_if_file(path: str, pos: u64) -> Option<str>
+    uses { State, LoadedMods, Io, Ffi, Out, Console }
+{
+    let found = Io.read_file(path);
+    if found.is_none() && sanitize(axiom_io_is_file(path)) != 0 {
+        refuse_at(pos, path_join("cannot read the file `", path, "`"));
+    }
+    found
+}
+
+// Returns 1 + the module, or 0 if there is no such file. Check the resolved file, not the
 // requested name. The queue includes in-progress modules, so repeated edges and cycles
 // never append a file twice.
 fn try_module(path: str, child: u64) -> u64
-    uses { State, Words, LoadedMods, Io, Out, Console }
+    uses { State, Words, LoadedMods, Io, Ffi, Out, Console }
 {
     let mut i: u64 = 0;
     while i < LoadedMods.len() {
@@ -349,7 +363,7 @@ fn try_module(path: str, child: u64) -> u64
         }
         i += 1;
     }
-    let found = Io.read_file(path);
+    let found = read_if_file(path, child);
     if found.is_none() { return 0; }
     let file = module_text(found.unwrap_or(""));
     check_file(file, child);
@@ -365,7 +379,7 @@ fn try_module(path: str, child: u64) -> u64
 }
 
 fn module_in(dir: str, name: str, child: u64) -> u64
-    uses { State, Words, LoadedMods, Io, Out, Console }
+    uses { State, Words, LoadedMods, Io, Ffi, Out, Console }
 {
     let file = try_module(path_join(dir, name, ".ax"), child);
     if file != 0 { return file; }
@@ -374,8 +388,8 @@ fn module_in(dir: str, name: str, child: u64) -> u64
 
 // `first` and `rest` are the parts of the import path before and after its first `::`,
 // with `/` for each further `::`. Returns 1 + the module.
-fn resolve_import(dir: str, first: str, rest: str, child: u64) -> u64
-    uses { State, Words, LoadedMods, Io, Out, Console }
+fn resolve_import(dir: str, manifest: Option<str>, first: str, rest: str, child: u64) -> u64
+    uses { State, Words, LoadedMods, Io, Ffi, Out, Console }
 {
     let mut name = first;
     if rest.len() > 0 {
@@ -383,7 +397,6 @@ fn resolve_import(dir: str, first: str, rest: str, child: u64) -> u64
     }
     let near = module_in(dir, name, child);
     if near != 0 { return near; }
-    let manifest = Io.read_file(path_join(dir, "axiom.toml", ""));
     if manifest.is_some() {
         let source = module_in(path_join(dir, "src/", ""), name, child);
         if source != 0 { return source; }
@@ -398,14 +411,14 @@ fn resolve_import(dir: str, first: str, rest: str, child: u64) -> u64
             if nested != 0 { return nested; }
             let direct = module_in(root, inner, child);
             if direct != 0 { return direct; }
-            refuse_at(child, "cannot read this dependency module");
+            refuse_at(child, "cannot find this dependency module");
         }
     }
     if builtin_module(name) {
         let library = try_module(path_join("src/stdlib/", name, ".ax"), child);
         if library != 0 { return library; }
     }
-    refuse_at(child, "cannot read this module");
+    refuse_at(child, "cannot find this module");
     0
 }
 
@@ -501,7 +514,7 @@ fn import_word(text: str, at: u64) -> u64
 
 // Appends the files that the module imports and that are not loaded yet.
 fn load_imports(mi: u64)
-    uses { State, Words, LoadedMods, Imports, Io, Out, Console }
+    uses { State, Words, LoadedMods, Imports, Io, Ffi, Out, Console }
 {
     let name = LoadedMods[mi].name_start;
     let mut end = name + LoadedMods[mi].name_len;
@@ -520,6 +533,9 @@ fn load_imports(mi: u64)
     let dir = module_dir(LoadedMods[mi].path);
     let mut pos = skip_space(text, skip_semicolon(text, end));
     end = skip_name(text, pos);
+    if !text.slice_eq(pos, end, "import") { return; }
+    // Stage-0 reads the manifest for each module with imports, even if none needs it.
+    let manifest = read_if_file(path_join(dir, "axiom.toml", ""), pos);
     while text.slice_eq(pos, end, "import") {
         let child = skip_space(text, end);
         end = import_word(text, child);
@@ -550,7 +566,7 @@ fn load_imports(mi: u64)
         if after != 0 && after != 59 && after != 64 && !is_ident_start_byte(after) {
             refuse_at(next, "expected the end of the `import`");
         }
-        let target = resolve_import(dir, first, rest, child) - 1;
+        let target = resolve_import(dir, manifest, first, rest, child) - 1;
         mark_import(mi, target);
         add_import(mi, full, target, child);
         add_import(mi, short, target, child);
@@ -598,7 +614,7 @@ fn names_http(text: str) -> bool {
 }
 
 fn link_http()
-    uses { State, Words, LoadedMods, Io, Out, Console }
+    uses { State, Words, LoadedMods, Io, Ffi, Out, Console }
 {
     let path = "src/stdlib/std_http.ax";
     let mut i: u64 = 0;
@@ -617,7 +633,7 @@ fn link_http()
 }
 
 pub fn load_workspace(entry_path: str)
-    uses { State, Words, LoadedMods, Imports, Io, Out, Console }
+    uses { State, Words, LoadedMods, Imports, Io, Ffi, Out, Console }
 {
     LoadedMods.clear();
     Imports.clear();

@@ -490,7 +490,7 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (3, p(wrong_signature, "1"), "another signature than in the trait"),
         (3, p("impl Z for u64 { fn b(self) -> u64 { 1 } }", "1"), "t:2:6: undefined trait `Z`"),
         // Input. Without a header there is no module name for the place.
-        (1, p("import nosuch;", "1"), "t:2:8: cannot read this module"),
+        (1, p("import nosuch;", "1"), "t:2:8: cannot find this module"),
         (1, text("fn main() -> u64 { 1 }\n"), "expected `module <name>`"),
         (1, text("module t\nfn main() -> u64 { 1 }\0\n"), "zero byte"),
         // Not a program that a backend can start.

@@ -3311,6 +3311,12 @@ const char* axiom_io_try_read_file(const char* path) {
     return ax_str_made(buf, n);
 }
 
+// Whether there is a file, maybe one that cannot be read. A folder is none.
+uint64_t axiom_io_is_file(const char* path) {
+    struct stat info;
+    return path && stat(path, &info) == 0 && S_ISREG(info.st_mode);
+}
+
 void* axiom_io_find_file(const char* path) {
     return ax_found_text(axiom_io_try_read_file(path));
 }

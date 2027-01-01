@@ -122,12 +122,56 @@ loads 1 'cannot read input' folder.ax
 loads 1 'cannot read input' missing.ax
 loads 0 'modules: 2 ' app_blank.ax
 loads 0 'modules: 2 ' app_comment.ax
-loads 1 'app:2:8: cannot read this module' app_folder.ax
-loads 1 'app:2:8: cannot read this module' app_missing.ax
+loads 1 'app:2:8: cannot find this module' app_folder.ax
+loads 1 'app:2:8: cannot find this module' app_missing.ax
 loads 1 'this module has two files' twice.ax
 # Only a package has the folder `src`, and its manifest can be empty.
-loads 1 'app:2:8: cannot read this module' package/app.ax
+loads 1 'app:2:8: cannot find this module' package/app.ax
 : > "$out/package/axiom.toml"
 loads 0 'modules: 2 ' package/app.ax
+
+# The first place with a file has the module, and a folder is none. If that file cannot be read,
+# no other one takes its place. The manifest counts even if the module is beside its importer.
+# place NAME FILE... : a program in the folder NAME that imports `part`, with these files
+place() {
+    folder=$1
+    shift
+    mkdir -p "$out/$folder"
+    cp "$out/package/app.ax" "$out/$folder/app.ax"
+    for file in "$@"; do
+        mkdir -p "$(dirname "$out/$folder/$file")"
+        case $file in
+            */axiom.toml|axiom.toml) printf '[dependencies]\npart = { path = "lib" }\n' > "$out/$folder/$file" ;;
+            *) printf 'module part\n' > "$out/$folder/$file" ;;
+        esac
+    done
+}
+place skip part/mod.ax
+mkdir "$out/skip/part.ax"
+loads 0 'modules: 2 ' skip/app.ax
+place linked real.ax part/mod.ax
+ln -s real.ax "$out/linked/part.ax"
+loads 0 'modules: 2 ' linked/app.ax
+if [ "$(id -u)" -ne 0 ]; then
+    # closed NAME FILE...: the last file cannot be read
+    closed() {
+        place "$@"
+        folder=$1
+        for file in "$@"; do :; done
+        chmod 000 "$out/$folder/$file"
+        loads 1 "cannot read the file \`$out/$folder/$file\`" "$folder/app.ax"
+    }
+    closed near part/mod.ax part.ax
+    closed folder_near axiom.toml src/part.ax part/mod.ax
+    closed source axiom.toml src/part/mod.ax lib/part.ax src/part.ax
+    closed source_folder axiom.toml lib/part.ax src/part/mod.ax
+    closed inner axiom.toml lib/part.ax lib/src/part.ax
+    closed inner_folder axiom.toml lib/part.ax lib/src/part/mod.ax
+    closed direct axiom.toml lib/part/mod.ax lib/part.ax
+    closed manifest src/part.ax axiom.toml
+    closed manifest_near part.ax axiom.toml
+    chmod 000 "$out/linked/real.ax"
+    loads 1 "cannot read the file \`$out/linked/part.ax\`" linked/app.ax
+fi
 
 echo 'PASS files and arguments that are missing or empty, in programs and in the compiler'

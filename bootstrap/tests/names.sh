@@ -328,7 +328,7 @@ import c as x;' 1 1 'two imports of this module have the same name' 'imports bot
 paths alias_other 'import b as c;
 import c;' 1 1 'two imports of this module have the same name' 'imports both'
 paths alias_own 'import b as demo;' 1 1 'has the name of its own module' 'own name'
-paths no_file 'import e::none;' 1 1 'cannot read this module' 'imports'
+paths no_file 'import e::none;' 1 1 'cannot find this module' 'imports'
 paths two_files 'import b;
 import d::b;' 1 1 'this module has two files' 'two files'
 paths no_alias 'import b as 3;' 1 1 'expected a module name after' 'parse error'
