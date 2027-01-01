@@ -193,11 +193,11 @@ fn a_written_u64_takes_a_signed_value_only_as_bits() {
     let half = -7i64 as u64 / 2;
     let turns = [
         "let mut v: Vec<u64> = [1, 2]; v.push(neg(7)); v[2] / 2",
-        "let mut v: Vec<u64> = Vec.zeroed(3); v.set(2, neg(7)); v[2] / 2",
+        "let mut v: Vec<u64> = Vec.zeroed(3); v[2] = neg(7); v[2] / 2",
         "let mut v: Vec<u64> = []; v.push(neg(7)); v[0] / 2",
-        "let mut v = Vec<u64>.zeroed(2); v.set(0, neg(7)); v[0] / 2",
+        "let mut v = Vec<u64>.zeroed(2); v[0] = neg(7); v[0] / 2",
         "let mut v = Vec<u64>.with_capacity(2); v.push(neg(7)); v[0] / 2",
-        "let mut v = made().map(|x| x + 1).collect(); v.set(0, neg(7)); v[0] / 2",
+        "let mut v = made().map(|x| x + 1).collect(); v[0] = neg(7); v[0] / 2",
         "let mut m = Map<u64,u64>.new(); m[1] = 2; let mut v = m.keys(); v.push(neg(7)); v[1] / 2",
         "let mut v = made(); v.push(neg(7)); v[2] / 2",
     ];
