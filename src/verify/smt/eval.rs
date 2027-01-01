@@ -2242,6 +2242,15 @@ impl<'a> SmtBuilder<'a> {
                 }
                 self.vec_of(&ty, values)
             }
+            // The parts run, but a proof does not follow their text.
+            Expr::FormatStr { parts, .. } => {
+                for part in parts {
+                    if let FormatPart::Expr(e) = part {
+                        self.eval_expr(e, state, initial)?;
+                    }
+                }
+                self.fresh_val_of("text", expr, state)
+            }
             Expr::TableIndex { table, key, .. } if !self.tables.contains_key(table) => {
                 let kv = self.eval_expr(key, state, initial)?;
                 let container = state.vars.get(table)?.clone();

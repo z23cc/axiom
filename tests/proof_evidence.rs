@@ -506,7 +506,8 @@ fn bool_match_scalar_prove_accepts_both_orders_and_rejects_false_claims() {
     );
     let report: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(report["status"], "PROVEN");
-    assert_eq!(report["obligations"], 5);
+    // The subtraction in the body and in `ensures`, and the two claims.
+    assert_eq!(report["obligations"], 4);
 
     let src = "module m fn f(b: bool) -> bool ensures |r| { r == b } {
         if !b { false } else { true }
@@ -530,7 +531,7 @@ fn bool_match_prove_rejects_ill_typed_and_unsupported_targets() {
     for (body, expected) in [
         ("match b { true => 1, false => b }", "TYPE_MISMATCH"),
         ("match b { true => 1 }", "MATCH_NON_EXHAUSTIVE"),
-        ("if b { 1 } else { 0 }", "unsupported proof target"),
+        ("match b { true => 1, _ => 0 }", "SYNTAX_BOOL_MATCH"),
         (
             "match b { true if x > 0 => 1, false => 0 }",
             "unsupported proof target",
@@ -575,7 +576,7 @@ fn bool_match_remaining_alethe_round_trip() {
     );
     let report: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(report["alethe"], "VALID");
-    assert_eq!(report["obligations"], 5);
+    assert_eq!(report["obligations"], 4);
     let replay = Command::new(env!("CARGO_BIN_EXE_axiom"))
         .arg("replay-proof")
         .arg(&dir)
@@ -591,5 +592,5 @@ fn bool_match_remaining_alethe_round_trip() {
     let verified: Value = serde_json::from_slice(&replay.stdout).unwrap();
     assert_eq!(verified["status"], "VALID");
     assert_eq!(verified["function"], "remaining");
-    assert_eq!(verified["obligations"], 5);
+    assert_eq!(verified["obligations"], 4);
 }

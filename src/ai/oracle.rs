@@ -132,7 +132,7 @@ pub fn explain_module_perf(m_in: &Module) -> PerfExplainReport {
             for (table, count) in by_table {
                 missed.push(match table {
                     Some(table) => format!(
-                        "{count} remaining table loop(s) did not auto-offload to Metal GPU — a loop is offloaded when it is `for i in 0..{table}.len() {{ {table}[i].col = {table}[i].col *% 3 +% 7; }}` (any numbers) or `for i in 0..{table}.len() {{ acc = acc +% {table}[i].col; }}`, and wraps on overflow"
+                        "{count} remaining table loop(s) did not auto-offload to Metal GPU — a loop is offloaded when it is `for i in 0..{table}.len() {{ {table}[i].col = {table}[i].col *% 3 +% 7; }}` (any numbers) or `for i in 0..{table}.len() {{ acc +%= {table}[i].col; }}`, and wraps on overflow"
                     ),
                     None => format!(
                         "{count} remaining loop(s) did not collapse to O(1) — ensure induction var starts at 0, uses constant step `i += s`, and accumulates an affine/quadratic polynomial of `i`"

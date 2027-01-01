@@ -905,7 +905,7 @@ impl LoadedWorkspace {
     }
 
     /// The error for the first old spelling with a fix. One without a fix is no error: the type of
-    /// a value is not known, or only a person can tell what the code should do.
+    /// a value is not known, or the new spelling would do something else.
     fn old_syntax(&self) -> Option<LoadError> {
         let spellings = self.old_spellings().into_iter();
         let mut fixable = spellings.filter(|(_, s)| s.fix.is_some());
@@ -932,7 +932,7 @@ impl LoadedWorkspace {
         })
     }
 
-    /// The old spellings in the files of the user.
+    /// The old spellings in the files of the user. Those with a fix are what `fix --syntax` changes.
     pub(crate) fn old_spellings(&self) -> Vec<(PathBuf, crate::parser::Spelling)> {
         let mut readings = BTreeMap::new();
         for (nth, (name, (_, text, _))) in self.files.iter().enumerate() {
@@ -946,8 +946,9 @@ impl LoadedWorkspace {
         let mut found = Vec::new();
         for (name, reading) in readings {
             let (file, text, _) = &self.files[name];
-            let spellings = reading.spellings(text, &types).into_iter();
-            found.extend(spellings.map(|s| (file.clone(), s)));
+            let mut spellings = reading.spellings(text, &types);
+            crate::ai::syntax_fix::keep_safe_fixes(&mut spellings, text, self, name);
+            found.extend(spellings.into_iter().map(|s| (file.clone(), s)));
         }
         found
     }

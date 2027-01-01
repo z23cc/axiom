@@ -1,3 +1,4 @@
+use crate::support::changed;
 use axiom::parser::parse_module;
 use axiom::runtime::{Interpreter, Value};
 
@@ -34,12 +35,12 @@ fn runner(source: &str) -> impl Fn(&[u64]) -> Vec<u64> + use<> {
 
 #[test]
 fn both_orders_and_tie_rules_match_rust() {
-    let (prefix, suffix) = SORT.split_once(" > v.get(j)").unwrap();
+    let (prefix, suffix) = SORT.split_once(" > v[j]").unwrap();
     let increasing: Vec<u64> = (0..32).collect();
     let decreasing: Vec<u64> = increasing.iter().rev().copied().collect();
     let mixed = [u64::MAX, 1 << 63, 0, 1, (1 << 63) - 1, 1, 0].repeat(5);
     for (op, descending) in [(">", false), (">=", false), ("<", true), ("<=", true)] {
-        let source = format!("{prefix} {op} v.get(j){suffix}");
+        let source = format!("{prefix} {op} v[j]{suffix}");
         let sort = runner(&source);
         let check = |xs: &[u64]| {
             let mut expected = xs.to_vec();
@@ -70,7 +71,7 @@ fn both_orders_and_tie_rules_match_rust() {
 
 #[test]
 fn copying_instead_of_swapping_keeps_order_but_loses_a_duplicate() {
-    let wrong = SORT.replace("v.set(j - 1, v.get(j));", "v.set(j - 1, t);");
+    let wrong = changed(SORT, "v[j - 1] = v[j];", "v[j - 1] = t;");
     let input = [0, 1, 0, 1];
     let output = runner(&wrong)(&input);
     assert_eq!(output, [0, 1, 1, 1]);

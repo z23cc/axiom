@@ -145,14 +145,14 @@ fn a_named_row_keeps_its_elements_when_the_map_drops_it() {
     }
     keeps(
         MAP,
-        "let other = take m; let r = other.get(1); m = Map.new(); read(r)",
+        "let other = take m; let r = other.get(1); m = Map<u64, R>.new(); read(r)",
         &["use 1", "drop 1"],
         1,
     );
     let report = refused(
         &program(
             MAP,
-            "let other = m; let r = other.get(1); m = Map.new(); read(r)",
+            "let other = m; let r = other.get(1); m = Map<u64, R>.new(); read(r)",
         ),
         "CONTAINER_ALIAS",
     );
@@ -232,9 +232,9 @@ fn a_closure_still_changes_the_container_that_its_variable_had() {
     // An element can have a name of its own next to its place in the map.
     ends(
         ROWS,
-        "let mut row = m.get(1); let g = || row.set(0, make(5));
-        row = Vec.new();
-        let r = m.get(1).get(0);
+        "let mut row = m.get(1); let g = || row[0] = make(5);
+        row = [];
+        let r = m.get(1)[0];
         g();
         read(r)",
         "r",
@@ -245,7 +245,7 @@ fn a_closure_still_changes_the_container_that_its_variable_had() {
         "let c = m.len() == 1;
         let g = if c { let mut own = m.get(1); || own.set(0, make(5)) }
             else { let mut own = m.get(1); || own.set(0, make(6)) };
-        let r = m.get(1).get(0);
+        let r = m.get(1)[0];
         g();
         read(r)",
         "r",
@@ -457,8 +457,8 @@ fn handled_code_cannot_read_an_element_after_an_arm_dropped_it() {
     // The closure has the row that the map still has, so the arm changes no name that the handled
     // code uses.
     let setup = &format!(
-        "{ROWS} let mut row = m.get(1); let g = || row.set(0, make(5)); row = Vec.new();
-        let r = m.get(1).get(0);"
+        "{ROWS} let mut row = m.get(1); let g = || row[0] = make(5); row = [];
+        let r = m.get(1)[0];"
     );
     let with = "with Ask { get(k) => if true { g(); 1 } else { 0 }, put(k) => 0 }";
     let handle = |body: &str| format!("handle {body} {with}");

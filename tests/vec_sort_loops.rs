@@ -1,8 +1,10 @@
 use crate::engines;
 
 use axiom::jit_rt::*;
+use axiom::mono::specialize_module;
 use axiom::parser::parse_module;
 use axiom::ssa::{SsaFn, SsaOp, Terminator, lower_and_optimize_module};
+use axiom::stdlib::link_referenced_stdlib;
 
 fn check_sort(mut values: Vec<u64>) {
     // SAFETY: the local handle owns exactly the initialized elements read below.
@@ -69,7 +71,9 @@ fn repeated_and_narrow_unsigned_keys() {
 }
 
 fn optimized(source: &str) -> SsaFn {
-    let module = parse_module(&format!("module vectors\n{source}")).unwrap();
+    let mut module = parse_module(&format!("module vectors\n{source}")).unwrap();
+    link_referenced_stdlib(&mut module);
+    specialize_module(&mut module);
     let mut ssa = lower_and_optimize_module(&module);
     let f = ssa.functions.pop().expect("loop lowered to SSA");
     f.verify_ssa().unwrap();

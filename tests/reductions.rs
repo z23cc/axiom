@@ -168,7 +168,7 @@ fn main() -> u64 uses {{ Task }} {{ let total = sum(); if total == 0 {{ 1 }} els
 #[test]
 fn a_u64_term_of_an_i64_sum_needs_a_conversion() {
     let program = |term: &str| {
-        let body = format!("let big: u64 = 18446744073709551615; t = t + {term};");
+        let body = format!("let big: u64 = 18446744073709551615; t += {term};");
         sum("i64", "5", 3000, "+", &body)
     };
     no_check(&program("big"), "SIGN_MISMATCH", "`big` has the type u64");
@@ -223,21 +223,21 @@ fn a_nested_loop_adds_to_the_same_sum() {
             "u64",
             "1",
             "+%",
-            "par_for j in 0..3 reduce(+%: t) { t = t +% 9223372036854775809; }",
+            "par_for j in 0..3 reduce(+%: t) { t +%= 9223372036854775809; }",
             "3301",
         ),
         (
             "u64",
             "1",
             "^",
-            "par_for j in 0..3 reduce(^: t) { t = t ^ (i * i * j); }",
+            "par_for j in 0..3 reduce(^: t) { t ^= i * i * j; }",
             &xor.to_string(),
         ),
         (
             "f64",
             "0.5",
             "+",
-            "par_for j in 0..2 reduce(+: t) { t = t + 0.25; }",
+            "par_for j in 0..2 reduce(+: t) { t += 0.25; }",
             "550.5",
         ),
     ] {
@@ -249,7 +249,6 @@ fn a_nested_loop_adds_to_the_same_sum() {
 fn a_term_can_have_every_form() {
     for (ty, body, total) in [
         ("u64", "t += i;", "604451"),
-        ("u64", "t = t + i;", "604451"),
         ("u64", "t = i + t;", "604451"),
         ("u64", "t = t + i + 1;", "605551"),
         ("u64", "t = i + t + 1;", "605551"),
@@ -260,14 +259,14 @@ fn a_term_can_have_every_form() {
         ("u64", "t += p.x;", "3301"),
         (
             "u64",
-            "t += 1; if i == 5 { t = t + 100; } for j in 0..3 { t += j; }",
+            "t += 1; if i == 5 { t += 100; } for j in 0..3 { t += j; }",
             "4501",
         ),
         // Another variable with the name.
         ("u64", "t += 2; let t = i; let q = t * 2;", "2201"),
         (
             "u64",
-            "if i % 2 == 0 { let mut t = 5; t += i; t = t - 1; } t += 2;",
+            "if i % 2 == 0 { let mut t = 5; t += i; t -= 1; } t += 2;",
             "2201",
         ),
         ("i64", "t += p.d;", "-3299"),
@@ -284,19 +283,18 @@ fn a_native_build_refuses_every_other_use_of_the_sum() {
     for (op, body) in [
         ("+", "if t < 10 { t += 1; }"),
         ("+", "t = i;"),
-        ("+", "t = t - 1;"),
+        ("+", "t -= 1;"),
         ("+", "t -= t + 1;"),
-        ("+", "t = t + t;"),
         ("+", "t += t;"),
-        ("+", "t = t * 2;"),
-        ("+", "t = t +% 1;"),
+        ("+", "t *= 2;"),
+        ("+", "t +%= 1;"),
         ("+%", "t += 1;"),
         ("+%", "t += t +% 5;"),
         ("^", "t += 1;"),
         ("+", "let a = t; t += a;"),
         ("+", "let g = |x| x + t; t += g(1);"),
         ("+", "if i == 1 { return t; } t += 1;"),
-        ("+", "par_for j in 0..3 reduce(+%: t) { t = t +% 1; }"),
+        ("+", "par_for j in 0..3 reduce(+%: t) { t +%= 1; }"),
     ] {
         let source = format!(
             "{}\nfn main() -> u64 uses {{ Task }} {{ sum() }}",

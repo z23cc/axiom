@@ -221,6 +221,14 @@ fn uses_outside_of_the_programs_are_kept_or_named() {
             "shut.ax",
             "module shut\npub fn open() -> u64 { 1 }\nfn hidden() -> u64 { 2 }\n",
         ),
+        (
+            "copied.ax",
+            "module copied\nfn a() -> u64 { 1 }\nfn b() -> u64 { 2 }\n",
+        ),
+        (
+            "tests/app.ax.in",
+            "module app\nimport copied;\nfn main() -> u64 { a() }\n",
+        ),
     ]);
     let plan = plan(&root, Mixed).unwrap();
     let of = |name: &str| plan.files.iter().find(|f| f.path.ends_with(name)).unwrap();
@@ -232,6 +240,8 @@ fn uses_outside_of_the_programs_are_kept_or_named() {
     assert!(plan.no_user.len() == 1 && plan.no_user[0].ends_with("alone.ax"));
     // Nobody knows all that a program with an error would use.
     assert_eq!(names(&of("used.ax").added), ["U", "U.n", "a", "b"]);
+    // A script copies a template to the modules that it imports.
+    assert_eq!(names(&of("copied.ax").added), ["a", "b"]);
     // But a use that is an error today publishes nothing.
     assert_eq!(of("shut.ax").old, of("shut.ax").new);
     assert_eq!(plan.problems.len(), 1);

@@ -12,6 +12,7 @@
 //!
 //! The entry function `main` needs no `pub`: nothing calls it by its name from another module.
 
+use super::syntax_fix::is_template;
 use crate::ast::*;
 use crate::check::{CheckResult, Diagnostic, check_module};
 use crate::frontend::namespaces::{
@@ -64,7 +65,7 @@ struct File {
 enum Keeps {
     /// Programs somewhere else can use it.
     Library,
-    /// A program that uses it has an error, so that not all of its uses are known.
+    /// A program that uses it has an error or is a template, so that not all of its uses are known.
     Unchecked,
 }
 
@@ -372,6 +373,23 @@ fn imports(text: &str) -> BTreeSet<String> {
     words.map(String::from).collect()
 }
 
+/// The `.ax.in` files below `root`.
+fn templates(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    walk(root, |entry| {
+        let (path, name) = (entry.path(), entry.file_name());
+        let Ok(kind) = entry.file_type() else {
+            return false;
+        };
+        if kind.is_file() && is_template(&path) {
+            found.push(path);
+        }
+        let skipped = name == "target" || name == "node_modules" || name == ".git";
+        kind.is_dir() && !skipped
+    })?;
+    Ok(found)
+}
+
 /// A program with each module of the standard library, since a library file alone is not one.
 fn whole_library() -> Result<LoadedWorkspace, String> {
     let imports = crate::stdlib::MODULES.iter();
@@ -412,9 +430,11 @@ pub fn plan(root: &Path, rule: VisibilityRule) -> Result<Plan, String> {
             Err(e) => problems.push((file.path.clone(), e.message)),
         }
     }
-    // A text with an error can use all of each module that it imports.
-    let broken = problems.iter();
-    let broken = broken.filter_map(|(path, _)| std::fs::read_to_string(path).ok());
+    // A text with an error can use all of each module that it imports, and so can a template, whose
+    // imports are in another folder.
+    let templates = templates(root)?;
+    let broken = problems.iter().map(|(path, _)| path).chain(&templates);
+    let broken = broken.filter_map(|path| std::fs::read_to_string(path).ok());
     let in_broken: BTreeSet<String> = broken.flat_map(|text| imports(&text)).collect();
     // A program has all the modules that it imports in it, so these need no check of their own.
     let imported = |(path, ws): &(PathBuf, LoadedWorkspace)| {

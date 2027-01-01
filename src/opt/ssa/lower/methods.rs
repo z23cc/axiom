@@ -51,6 +51,14 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         Some(match method {
             "byte_at" | "byte_at_or" => {
                 let at = word(self, 1);
+                // The runtime already gives 0 outside the text.
+                let mut insts = self.blocks[self.cur_bb].insts.iter();
+                if method == "byte_at_or"
+                    && insts.any(|i| i.id == args[2] && matches!(i.op, SsaOp::ConstInt(0)))
+                {
+                    let callee = "axiom_str_byte_at";
+                    return Some(self.emit_rt(callee, &[text, at], TypeExpr::U64, span));
+                }
                 let len = self.emit_rt("axiom_str_len", &[text], TypeExpr::U64, span);
                 let cond = self.binary(&TypeExpr::Bool, BinOp::Lt, at, len, span);
                 if method == "byte_at" {

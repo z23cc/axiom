@@ -26,7 +26,7 @@ fn newly_verified(source: &str) {
     );
     let generated = report.annotated_source;
     assert!(generated.starts_with(source.split_once("i <= n }").unwrap().0));
-    assert!(generated.contains("invariant { i <= n }"));
+    assert!(generated.contains("invariant { i <= n, "));
     let checked = analyze_source(&generated).unwrap();
     assert!(!checked.tier0.has_errors());
     assert_eq!(checked.tier1[0].status, VerifyStatus::Proven);

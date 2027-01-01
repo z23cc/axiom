@@ -30,7 +30,8 @@ fn check(source: &str) -> String {
     let clause = &result.inferred[0];
     assert!(clause.z3_proven && clause.kind == "invariant" && !clause.clause.contains('/'));
     let text = &result.annotated_source;
-    assert!(text.starts_with(source.split_once(" {\n        sum +=").unwrap().0));
+    // The new fact goes behind those of the program.
+    assert!(text.starts_with(source.split_once(" } {\n        sum +=").unwrap().0));
     assert!(text.contains(&clause.clause));
     let rechecked = analyze_source(text).unwrap();
     assert!(!rechecked.tier0.has_errors());

@@ -49,7 +49,7 @@ fn a_borrow_stays_read_only_through_other_names_and_elements() {
     for (items, container) in [
         ("fn f(v: Vec<u64>) { let mut w = §; w.push(1); }", "v"),
         (
-            "fn f(v: Vec<u64>) { let mut w = Vec.new(); w = §; w.push(1); }",
+            "fn f(v: Vec<u64>) { let mut w: Vec<u64> = []; w = §; w.push(1); }",
             "v",
         ),
         (
@@ -242,9 +242,8 @@ fn a_function_can_change_copies_owned_values_and_mutable_arguments() {
 // The JIT cannot lower Vec<Vec<u64>>.new, cs.get, or closures produced by if and match.
 #[test]
 fn nested_locals_copies_and_selected_closures_run_in_the_interpreter() {
-    let rows =
-        "fn main() -> u64 { let mut vs = Vec<Vec<u64>>.new(); let v = [1, 2]; vs.push(take v);
-          vs[0].push(3); let mut x = vs.get(0); x.push(4); § vs[0].len() }";
+    let rows = "fn main() -> u64 { let mut vs: Vec<Vec<u64>> = []; let v = [1, 2]; vs.push(take v);
+          vs[0].push(3); let mut x = vs[0]; x.push(4); § vs[0].len() }";
     let each = |row: &str| {
         rows.replace(
             '§',
@@ -252,7 +251,7 @@ fn nested_locals_copies_and_selected_closures_run_in_the_interpreter() {
         )
     };
     rejects(&each("row"), "CONTAINER_ALIAS", "main");
-    let by_index = "for i in 0..vs.len() { let mut y = vs.get(i); y.push(5); }";
+    let by_index = "for i in 0..vs.len() { let mut y = vs[i]; y.push(5); }";
     for (items, value) in [
         (rows.replace('§', by_index).as_str(), "5"),
         (&each("row.clone()"), "4"),

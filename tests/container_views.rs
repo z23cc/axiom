@@ -4,15 +4,17 @@ use axiom::{
     parser::parse_module,
     runtime::interpreter::Interpreter,
     smt::{VerifyStatus::*, verify_module, verify_single_fn},
+    stdlib::link_referenced_stdlib,
 };
 
 fn verify(source: &str, cases: &[(&str, axiom::smt::VerifyStatus)]) {
     let mut m = parse_module(source).unwrap();
-    axiom::stdlib::link_referenced_stdlib(&mut m);
+    link_referenced_stdlib(&mut m);
     let check = check_module(&m);
     assert!(!check.has_errors(), "{:?}", check.diagnostics);
+    let proofs = verify_module(&m);
     for (name, expected) in cases {
-        let proof = verify_single_fn(&m, name).unwrap();
+        let proof = proofs.iter().find(|p| p.fn_name == *name).unwrap();
         assert_eq!(proof.status, *expected, "{name}: {proof:?}");
     }
 }
@@ -215,7 +217,7 @@ fn get_checks_bounds_after_popping_its_index() {
             ensures |r| { r == 0 } { v[v.pop().unwrap_or(0)] }"#,
     )
     .unwrap();
-    axiom::stdlib::link_referenced_stdlib(&mut module);
+    link_referenced_stdlib(&mut module);
     let check = check_module(&module);
     assert!(!check.has_errors(), "{:?}", check.diagnostics);
     let proof = verify_single_fn(&module, "read").unwrap();
@@ -280,7 +282,6 @@ fn induction_proves_only_the_requested_identity_fill() {
             v[j]
         }"#;
     verify(source, &[("element", Proven)]);
-    verify(&source.replace("v.get(j)", "v[j]"), &[("element", Proven)]);
     for bad in [
         source.replace("r == j", "r != j"),
         source.replace("j < n", "j <= n"),
@@ -554,11 +555,12 @@ fn a_proof_follows_the_elements_of_an_aliased_type() {
 }
 
 #[test]
-fn a_generic_push_falls_back() {
+fn a_generic_push_changes_only_the_length() {
     verify(
         "module m
-         fn bad<T>(x: T) -> u64 ensures |r| { r == 0 } { let mut v: Vec<T> = []; v.push(x); 0 }",
-        &[("bad", FallbackSim)],
+         fn good<T>(x: T) -> u64 ensures |r| { r == 1 } { let mut v: Vec<T> = []; v.push(x); v.len() }
+         fn bad<T>(x: T) -> u64 ensures |r| { r == 0 } { let mut v: Vec<T> = []; v.push(x); v.len() }",
+        &[("good", Proven), ("bad", ProofFailed)],
     );
 }
 

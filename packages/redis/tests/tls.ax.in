@@ -2,9 +2,9 @@ module tls
 import redis as db;
 
 fn main() -> bool uses { Ffi, Io } {
-    let port = Str.to_u64(Io.arg(1));
+    let port = Io.arg(1).parse_u64().unwrap_or(0);
     if port > 65535 { return false; }
-    let pool = sanitize(db::axredis_open_tls("127.0.0.1", port, 2, "ca.pem", "redis.test"));
+    let pool = sanitize(db::axredis_open_tls("127.0.0.1", I64.from_bits(port), 2, "ca.pem", "redis.test"));
     let stored = sanitize(db::axredis_set(pool, "axiom:tls", "encrypted"));
     let found = sanitize(db::axredis_matches(pool, "axiom:tls", "encrypted"));
     let cmd = sanitize(db::axredis_prepare("MGET", 2));

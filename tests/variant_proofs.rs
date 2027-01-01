@@ -162,9 +162,9 @@ fn ledger_contract_rejects_reapplying_a_retry() {
 #[test]
 fn binary_search_contract_rejects_a_past_the_end_hit() {
     let source = include_str!("../src/stdlib/std_collections.ax");
-    let hit = "new Option<u64>.Some { value: lo }";
+    let hit = "Some(lo)";
     assert_eq!(source.matches(hit).count(), 1);
-    let broken = source.replace(hit, "new Option<u64>.Some { value: values.len() }");
+    let broken = source.replace(hit, "Some(values.len())");
     check(&broken, "binary_search", ProofFailed);
 }
 

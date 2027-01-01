@@ -406,6 +406,7 @@ impl<'a> Interpreter<'a> {
             };
             out.extend(part.bytes());
         }
+        self.spend(out.len() / super::outside::BYTES_OF_A_STEP)?;
         Ok(Value::Str(Text::new(&out)))
     }
 

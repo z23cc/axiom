@@ -2,9 +2,9 @@ module test_request
 import https as h;
 import reactor as r;
 
-extern fn test_cancel_start(scope: Ptr) -> unit uses { Net };
-extern fn test_cancel_join() -> unit uses { Net };
-extern fn test_sleep_100ms() -> unit;
+extern fn test_cancel_start(scope: Ptr) uses { Net };
+extern fn test_cancel_join() uses { Net };
+extern fn test_sleep_100ms();
 
 fn check_order(url: str, ca: str) uses { Ffi, Net, Console } {
     let early = r::Cancellation.root();

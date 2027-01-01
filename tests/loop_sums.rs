@@ -135,7 +135,7 @@ fn a_limit_that_the_loop_changes_is_read_in_each_round() {
                 10,
             ),
             (
-                "let v = [1, 2, 3, 3, 3]; let mut i = 0; let mut s = 0; while i < v.get(s) { s += 1; i += 1; } s + n",
+                "let v = [1, 2, 3, 3, 3]; let mut i = 0; let mut s = 0; while i < v[s] { s += 1; i += 1; } s + n",
                 0,
                 3,
             ),
@@ -154,7 +154,7 @@ fn a_loop_does_everything_that_is_in_it() {
         "",
         &[
             (
-                "let k = 3; let mut i = 0; let mut s = 0; let mut o = 0; while i < n { let mut j = 0; if k > 0 { s += 5; o = o + 1; } i += 1; } s * 100 + o",
+                "let k = 3; let mut i = 0; let mut s = 0; let mut o = 0; while i < n { let mut j = 0; if k > 0 { s += 5; o += 1; } i += 1; } s * 100 + o",
                 10,
                 5010,
             ),
