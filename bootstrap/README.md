@@ -233,9 +233,20 @@ Ordinary functions can own, change and return `Vec<u64>` values. A
 `take v: Vec<u64>` parameter owns its argument, and the call site marks it with
 `take`. A `mut v: Vec<u64>` parameter changes the caller's vector in place. A
 returned vector belongs to the `let` that binds it. Every vector is dropped
-exactly once on each path, including early returns, loop exits and `?`. The
-checker rejects use after a move, a move out of a borrowed parameter and
-passing one vector to two parameters when one of them changes or moves it.
+exactly once on each path, including early returns, loop exits and `?`.
+
+The checker has one ownership model for vectors, containers, resources, structs
+and typestates. Each variable has the strongest use that it still allows, in
+the order read, loan, change, `mut` loan and move. A call, an assignment or a
+loop lowers it while it needs the variable, a move leaves none, and after
+alternative paths the smallest one counts. `use_variable` in `boot_checker.ax` is
+the only place that finds a conflict. Types differ in three properties: who may
+give a value away (`check_transfer`), where a value may go (`check_place`) and
+what each path must consume (`must_consume`). `tests/ownership.py` tries every
+kind of owned variable in every place with each pair of uses. The table next to
+it has the verdict and output of the Rust compiler. After a change of the
+model, update it with
+`python3 bootstrap/tests/ownership.py COMPILER --rust AXIOM --write`.
 
 The verifier proves contracts on these functions. In `ensures`, a parameter
 name means its final value and `old(..)` its value on entry. Each `v.set(i, x)`
@@ -269,9 +280,8 @@ The LLVM executable checks the precondition and returns 42.
 
 The LLVM typestate subset supports immutable named tokens with one or more
 `u64` fields per state or a single record of `u64` fields. A call
-consumes its argument with `take`. Both branches of an `if` must agree on
-which tokens remain available at the join. Copying a token and reading it
-after transfer are rejected. The ticket example proves two functions.
+consumes its argument with `take`. Every path must consume a token that is a
+parameter. Copying a token and reading it after transfer are rejected. The ticket example proves two functions.
 The transaction example proves six and checks both commit and rollback.
 
 The escrow example proves the fee bound and payout conservation across

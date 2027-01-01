@@ -356,7 +356,7 @@ reject no_value u64 'let y = match x { 1 => choose(1), _ => "no" }; 0' \
 reject struct_subject Box 'match x { _ => 2 }' \
     3 'expected an integer, a bool or an enum' accepted
 reject vector_arm u64 'let v = match x { 0 => [1], _ => [2] }; v.len()' \
-    3 'a match arm cannot have a value of this type' accepted
+    3 'a new value with one owner' accepted
 reject statement_without_semicolon u64 'match x { 0 => choose(1), _ => 2 } 0' \
     2 'expected' syntax
 

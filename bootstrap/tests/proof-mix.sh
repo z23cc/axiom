@@ -192,4 +192,15 @@ impl C { fn b(mut self) -> unit { self.n = self.n + 1; } }
 fn f(n: u64) -> u64 ensures |r| { r == 0 } { let mut c = new C { n: 0 }; let mut i: u64 = 0; while i < n { c.b(); i += 1; } c.n }'
 unproven endless 'fn f(n: u64) -> u64 ensures |r| { r == 99 } { let mut i: u64 = 0; while i < n { } i }'
 
+# A typestate can be read in a loop and moved on one of two paths.
+T='typestate S { Open { n: u64 }, Shut { n: u64 } }
+fn shut(take s: S<Open>) -> u64 ensures |r| { r == s.n + 1 || s.n > 9 } requires { s.n < 10 } { let t = new S.Shut { n: s.n + 1 }; t.n }'
+body='{ let x = new S.Open { n: 7 }; let mut i: u64 = 0; let mut k: u64 = 0;
+    while i < n invariant { i <= n, k <= 7 } { k = x.n; i += 1; }'
+check state_loop 0 'PROVEN functions: 2' "$T fn f(n: u64) -> u64 ensures |r| { r == 7 } $body x.n }"
+check state_loop_wrong 5 "Proof FAILED" "$T fn f(n: u64) -> u64 ensures |r| { r == 0 } $body k }"
+check state_and 0 'PROVEN functions: 2' "$T fn f(c: bool) -> u64 ensures |r| { r == 1 || r == 2 } { let x = new S.Open { n: 7 }; if c && shut(take x) == 8 { return 1; } 2 }"
+unproven state_and_wrong "$T fn f(c: bool) -> u64 ensures |r| { r == 2 } { let x = new S.Open { n: 7 }; if c && shut(take x) == 8 { return 1; } 2 }"
+unproven state_and_guard "$T fn f(c: bool) -> u64 ensures |r| { r == 1 } { let x = new S.Open { n: 7 }; if c && shut(take x) == 8 { return 1; } 2 }"
+
 echo 'PASS contracts over tables, vectors, loops and calls together'

@@ -670,7 +670,7 @@ fn mk() -> B { new B { v: Vec<u64>.new(), s: StrBuf.new() } }'
 main='fn main() -> u64 { 0 }'
 open='let mut b = mk();'
 text='let mut s = StrBuf.new();'
-copies='copies or moves a container'
+copies='copies or moves a value with one owner'
 reject copy "$owner fn main() -> u64 { $open let c = b; 0 }" 3 "$copies"
 reject field "$owner fn main() -> u64 { $open let c = b.v; 0 }" 3 "$copies"
 reject shared "$owner fn main() -> u64 { $open let c = new B { v: b.v, s: StrBuf.new() }; 0 }" 3 "$copies"
@@ -678,17 +678,17 @@ reject replaced "$owner fn main() -> u64 { $open b = mk(); 0 }" 3 "$copies"
 reject new_field "$owner fn main() -> u64 { $open b.s = StrBuf.new(); 0 }" 3 "$copies"
 reject dropped "$owner fn main() -> u64 { mk(); 0 }" 3 'a new container needs a `let`'
 reject returned "$owner fn f() -> B { $open b } $main" 3 "$copies"
-reject argument "$owner fn f(b: B) -> u64 { 0 } fn main() -> u64 { f(mk()) }" 3 "$copies"
-reject optional "$owner fn main() -> u64 { let o = Some(mk()); 0 }" 3 "$copies"
+reject argument "$owner fn f(b: B) -> u64 { 0 } fn main() -> u64 { f(mk()) }" 3 'a new value with one owner'
+reject optional "$owner fn main() -> u64 { let o = Some(mk()); 0 }" 3 'a new value with one owner'
 reject failed "$owner struct E { n: u64 } fn f() -> Result<B, E> { Err(new E { n: 1 }) } fn main() -> u64 { let r = f(); 0 }" 3 "$copies"
-reject match_arm "$owner fn f(n: u64) -> B { match n { 0 => mk(), _ => mk() } } $main" 3 "$copies"
-reject nested "$owner struct C { b: B } fn main() -> u64 { let c = new C { b: mk() }; 0 }" 3 "$copies"
+reject match_arm "$owner fn f(n: u64) -> B { match n { 0 => mk(), _ => mk() } } $main" 3 'a new value with one owner'
+reject nested "$owner struct C { b: B } fn main() -> u64 { let c = new C { b: mk() }; 0 }" 3 'a new value with one owner'
 reject returned_self "$owner impl B { fn f(self) -> B { self } } $main" 3 "$copies"
 reject local_copy "fn main() -> u64 { $text let t = s; 0 }" 3 "$copies"
 reject local_replaced "fn main() -> u64 { $text s = StrBuf.new(); 0 }" 3 "$copies"
 reject local_field "$owner fn main() -> u64 { $text let b = new B { v: Vec<u64>.new(), s: s }; 0 }" 3 "$copies"
 reject loose "fn main() -> u64 { StrBuf.new(); 0 }" 3 'a new container needs a `let`'
-reject old_vector "$owner fn main() -> u64 { let v = Vec.new(); let b = new B { v: v, s: StrBuf.new() }; 0 }" 3 'expected Vec<u64>'
+reject old_vector "$owner fn main() -> u64 { let v = Vec.new(); let b = new B { v: v, s: StrBuf.new() }; 0 }" 3 "$copies"
 reject element 'struct B { v: Vec<str> } fn main() -> u64 { 0 }' 2 'are supported as containers'
 reject key 'struct B { v: Map<u64, str> } fn main() -> u64 { 0 }' 2 'are supported as containers'
 reject text_arg "$owner fn main() -> u64 { $open b.s.push_str(1); 0 }" 3 'expected str, found u64' both
@@ -709,19 +709,19 @@ reject consumed "$bytes let t = b.into_utf8(); b.len() } $main" 3 "$used" both
 reject consumed_twice "$bytes let t = b.into_utf8(); let u = b.into_utf8(); 0 } $main" 3 "$used" both
 reject consumed_push "$bytes let t = b.into_utf8(); b.push(1); 0 } $main" 3 "$used" both
 reject consumed_branch "$bytes if Str.len(\"a\") == 1 { let t = b.into_utf8(); } b.len() } $main" 3 "$used" both
-reject consumed_loop "$bytes let mut i = 0; while i < 2 { let t = b.into_utf8(); i += 1; } i } $main" 3 'in a loop' both
+reject consumed_loop "$bytes let mut i = 0; while i < 2 { let t = b.into_utf8(); i += 1; } i } $main" 3 'still uses' both
 ends='struct O { v: Vec<u64> }
 impl O { fn end(take self) -> u64 { self.v.len() } fn at(self, n: u64) -> u64 { n } fn put(mut self, n: u64) -> u64 { n } }
 fn main() -> u64 { let mut o = new O { v: Vec<u64>.new() };'
 reject consumed_receiver "$bytes b.get(n(b.into_utf8()) - 1) }
-fn n(r: Result<str, BytesError>) -> u64 { match r { Ok(s) => Str.len(s), Err(e) => 9 } } $main" 3 'consumes its receiver' both
-reject consumed_field "$ends o.v.get(o.end()) }" 3 'consumes its receiver' both
-reject consumed_value "$ends o.at(o.end()) }" 3 'consumes its receiver' both
-reject consumed_mut "$ends o.put(o.end()) }" 3 'consumes its receiver' both
+fn n(r: Result<str, BytesError>) -> u64 { match r { Ok(s) => Str.len(s), Err(e) => 9 } } $main" 3 'still uses' both
+reject consumed_field "$ends o.v.get(o.end()) }" 3 'still uses' both
+reject consumed_value "$ends o.at(o.end()) }" 3 'still uses' both
+reject consumed_mut "$ends o.put(o.end()) }" 3 'still uses' both
 # A struct with a destructor has other rules, so it holds no container.
 reject destructor 'struct O { v: Vec<u64> } impl Drop for O { fn drop(self) -> unit { } } fn main() -> u64 { 0 }' 3 'its own destructor'
 reject payload 'enum E { A { v: Vec<u64> }, B } fn main() -> u64 { 0 }' 2 'are supported as struct fields'
-reject consumed_self "$owner impl B { fn end(take self) -> u64 { self.v.len() } fn f(self) -> u64 { self.end() } } $main" 3 'is a parameter'
+reject consumed_self "$owner impl B { fn end(take self) -> u64 { self.v.len() } fn f(self) -> u64 { self.end() } } $main" 3 'cannot move the borrowed parameter'
 reject private_data "$bytes b.data.len() } $main" 3 'cannot access private field' both
 reject freeze "$owner struct D { d: Vec<u8> } fn main() -> u64 { let d = new D { d: Vec<u8>.new() }; Str.len(d.d.__freeze_utf8()) }" 3 'is private to the standard library'
 reject default_type "$bytes let t = b.into_utf8(); let u = t.unwrap_or(1); 0 } $main" 3 'expected str, found u64' both

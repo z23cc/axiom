@@ -474,7 +474,7 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (3, p("", "let x = 1; x = 2; x"), "cannot mutate immutable binding `x`"),
         (3, p("fn f(x: u64) -> u64 { x = 2; x }", "1"), "cannot mutate immutable binding `x`"),
         (3, p("", "let v = Vec.new(); v.push(1); 1"), "cannot mutate immutable binding `v`"),
-        (3, p("", "let mut v = Vec.new(); let w = v; 1"), "`w` is a copy of a container"),
+        (3, p("", "let mut v = Vec.new(); let w = v; 1"), "`v` copies or moves a value with one owner"),
         (3, p("", "let v = Vec.new(); v.zork(); 1"), "t:4:24: method `zork` is not in"),
         (3, p("", "Zork.zork(1)"), "t:4:3: undefined name `Zork`"),
         (3, p("", "Console.print(\"x\"); 1"), "t:4:3: `Console` needs an effect"),
