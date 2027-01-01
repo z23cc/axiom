@@ -206,8 +206,8 @@ fn a_written_u64_keeps_the_bits_of_a_signed_value() {
 fn a_moved_vector_and_a_typed_branch_accept_unsigned_pushes() {
     let source = "module m
         fn f(c: bool) -> u64 {
-            let v = Vec.new(); let mut w = take v; w.push(7);
-            let mut x = if c { Vec<u64>.new() } else { Vec<u64>.new() };
+            let v: Vec<u64> = []; let mut w = take v; w.push(7);
+            let mut x = if c { [] } else { [] };
             x.push(3); w[0] * 10 + x[0]
         }
         fn main() -> u64 { f(true) + f(false) }";

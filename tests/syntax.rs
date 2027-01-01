@@ -471,7 +471,7 @@ fn an_operator_cannot_follow_the_value_of_an_if_or_match() {
         .collect::<Vec<_>>();
     let functions: String = (cases.iter().enumerate())
         .map(|(i, (ty, (code, _, _)))| {
-            format!("fn f{i}(c: bool, k: i64) -> {ty} {{ let mut n = k; let mut v = Vec<u64>.new(); {code} }}\n")
+            format!("fn f{i}(c: bool, k: i64) -> {ty} {{ let mut n = k; let mut v: Vec<u64> = []; {code} }}\n")
         })
         .collect();
     let checks: String = (cases.iter().enumerate())

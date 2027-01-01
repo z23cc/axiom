@@ -293,11 +293,7 @@ fn a_value_with_an_owner_is_moved_from_no_place() {
                     "" => String::new(),
                     code => format!("fn out() -> T {{ {setup} {code} }}"),
                 };
-                let first = if ty == "Vec<u64>" {
-                    "[0]"
-                } else {
-                    ".v[0]"
-                };
+                let first = if ty == "Vec<u64>" { "[0]" } else { ".v[0]" };
                 format!(
                     "module m
                      struct V {{ v: Vec<u64> }}

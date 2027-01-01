@@ -1,6 +1,5 @@
 //! A map has keys that every engine can compare, and only keys of its own type.
 use crate::engines;
-use axiom::superopt::apply_diagnostic_patches;
 use engines::{ALL, ENGINES};
 
 const DECLS: &str = "module m

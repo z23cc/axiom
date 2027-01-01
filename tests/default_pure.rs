@@ -230,7 +230,7 @@ fn a_function_can_change_copies_owned_values_and_mutable_arguments() {
           fn main() -> u64 { let mut v = [1]; grow(mut v); v.len() }", "2"),
         ("fn grow(mut v: Vec<u64>) { let mut w = v.clone(); w.push(1); }
           fn main() -> u64 { let mut v = [1]; grow(mut v); v.len() }", "1"),
-        ("struct B { v: Vec<u64> } fn own(take v: Vec<u64>) -> u64 { let mut b = new B { v: v }; b.v.push(3); b.v.len() }
+        ("struct B { v: Vec<u64> } fn own(take v: Vec<u64>) -> u64 { let mut b = new B { v }; b.v.push(3); b.v.len() }
           fn main() -> u64 { let v = [1, 2]; own(take v) }", "3"),
     ] {
         runs(&format!("module demo\n{items}"), ENGINES, value);
@@ -259,7 +259,7 @@ fn nested_locals_copies_and_selected_closures_run_in_the_interpreter() {
         (
             "struct C { n: u64 } impl C { fn bump(mut self) { self.n += 1; } }
           fn f(cs: Vec<C>) { let mut c = cs[0]; c.bump(); }
-          fn main() -> u64 { let mut cs = Vec<C>.new(); cs.push(new C { n: 1 }); f(cs); cs[0].n }",
+          fn main() -> u64 { let mut cs: Vec<C> = []; cs.push(new C { n: 1 }); f(cs); cs[0].n }",
             "1",
         ),
         (

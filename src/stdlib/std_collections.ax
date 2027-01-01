@@ -169,7 +169,7 @@ impl Deque {
     /// assert_eq(queue.pop_front().unwrap_or(0), 1);
     /// assert_eq(queue.pop_back().unwrap_or(0), 4);
     /// ```
-    priv fn make_room(mut self) -> unit {
+    priv fn make_room(mut self) {
         if self.count == self.slots.len() {
             // Move the wrapped prefix to the new half, keeping head fixed.
             let mut i: u64 = 0;

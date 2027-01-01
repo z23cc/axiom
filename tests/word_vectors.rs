@@ -21,7 +21,8 @@ fn word_methods_preserve_elements() {
         let popped = is("v.pop()", hi);
         let (v12, v13, v0) = (is("v[12]", lo), is("v[13]", hi), is("v[0]", hi));
         let (w0, w1) = (is("w[0]", lo), is("w[1]", hi));
-        let body = format!("{{
+        let body = format!(
+            "{{
             let mut v: Vec<{ty}> = [];
             v.reserve(25);
             if v.count() != 0 || v.any(|x| {x_lo}) || !v.all(|x| {x_hi}) {{ return 10; }}
@@ -42,7 +43,8 @@ fn word_methods_preserve_elements() {
             v.clear();
             if v.len() != 0 || copy.len() != 24 {{ return 17; }}
             1
-        }}");
+        }}"
+        );
         if ty.starts_with("Key") {
             let test = format!(
                 "module m table Row {{ x: u64 }} fn keys(a: Key<Row>, b: Key<Row>) -> u64 {body}"

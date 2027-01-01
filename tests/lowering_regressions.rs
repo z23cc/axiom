@@ -2390,25 +2390,22 @@ fn main() -> u64 uses { Mem } {
 
 #[test]
 fn replacing_a_struct_keeps_its_saved_row_readable_and_releases_both_rows() {
-    {
-        let source = "module row_holder
-struct A {{ x: Vec<u64> }}
-fn work() uses {{ Console }} {{
+    let source = r#"module row_holder
+struct A { x: Vec<u64> }
+fn work() uses { Console } {
     let row = [10];
-    let a = new A {{ x: row }};
+    let a = new A { x: row };
     let mut v = [a];
-    let saved = {read};
-    {replace}
-    Console.print(\"use\", saved.x[0], v[0].x[0]);
-}}
-fn main() -> u64 uses {{ Console, Mem }} {{
+    let saved = v[0];
+    v[0] = new A { x: [22] };
+    Console.print("use", saved.x[0], v[0].x[0]);
+}
+fn main() -> u64 uses { Console, Mem } {
     let live = Mem.live_allocs();
     work();
     Mem.live_allocs() - live
-}}"
-        );
-        check_cleanup(&source, &["use 10 22"], 0);
-    }
+}"#;
+    check_cleanup(source, &["use 10 22"], 0);
 }
 
 #[test]
