@@ -5,7 +5,8 @@ use super::*;
 /// The index or the key of a read. A program cannot write this name.
 const AT: &str = "$at";
 
-/// The element and the result in the loop of a `find`. A program cannot write these names.
+/// The list, the element and the result in the loop of a `find`. A program cannot write these names.
+const LIST: &str = "$list";
 const ITEM: &str = "$item";
 const FOUND: &str = "$found";
 
@@ -41,6 +42,24 @@ fn is_place(e: &Expr) -> bool {
             is_place(receiver) && args.iter().all(|arg| stable_operand(&arg.expr))
         }
         _ => false,
+    }
+}
+
+fn call_on(receiver: &Expr, method: &str, args: Vec<Expr>, span: Span) -> Expr {
+    let (method, args) = (method.into(), args.into_iter().map(CallArg::read).collect());
+    match receiver {
+        Expr::Var(name, _) => Expr::MethodCall {
+            receiver: name.clone(),
+            method,
+            args,
+            span,
+        },
+        receiver => Expr::MethodCallExpr {
+            receiver: Box::new(receiver.clone()),
+            method,
+            args,
+            span,
+        },
     }
 }
 
@@ -121,15 +140,50 @@ impl Desugar<'_> {
             return None;
         }
         let elem = self.elem_ty(&owner)?;
+        let mut before = Vec::new();
+        let (items, step, item) = if is_stage(&items) {
+            (items, step.clone(), Expr::Var(ITEM.into(), span))
+        } else {
+            // A pipeline over the indices, because one over a list gives only words.
+            let ([param], body) = step[0].expr.as_closure::<1>()?;
+            let items = if is_place(&items) {
+                items
+            } else {
+                before.push(let_stmt(LIST, None, items, span));
+                Expr::Var(LIST.into(), span)
+            };
+            let read = |at: &str| call_on(&items, "get", vec![Expr::Var(at.into(), span)], span);
+            let in_block = |stmts, tail| Block {
+                stmts,
+                tail: Some(Box::new(tail)),
+                span,
+            };
+            let element = let_stmt(&param, Some(elem.clone()), read(AT), span);
+            let test = Expr::IfExpr {
+                cond: Box::new(Expr::BoolLit(true, span)),
+                then_blk: in_block(vec![element], body),
+                else_blk: in_block(Vec::new(), Expr::BoolLit(false, span)),
+                span,
+            };
+            let step = Expr::Closure {
+                params: vec![AT.into()],
+                body: Box::new(test),
+                span: step[0].expr.span(),
+            };
+            let len = call_on(&items, "len", Vec::new(), span);
+            let bounds = vec![Expr::IntLit(0, span), len];
+            let indices = call_on(&Expr::Var("Range".into(), span), "new", bounds, span);
+            (indices, vec![CallArg::read(step)], read(ITEM))
+        };
         let hits = Expr::MethodCallExpr {
             receiver: Box::new(items),
             method: "filter".into(),
-            args: step.clone(),
+            args: step,
             span,
         };
         let some = Expr::Call {
             callee: "Some".into(),
-            args: vec![CallArg::read(Expr::Var(ITEM.into(), span))],
+            args: vec![CallArg::read(item)],
             span,
         };
         let block = |stmts, tail: Option<Expr>| Block {
@@ -160,7 +214,8 @@ impl Desugar<'_> {
             value: Expr::Var("None".into(), span),
             span,
         };
-        let all = block(vec![found, search], Some(Expr::Var(FOUND.into(), span)));
+        before.extend([found, search]);
+        let all = block(before, Some(Expr::Var(FOUND.into(), span)));
         *e = Expr::IfExpr {
             cond: Box::new(Expr::BoolLit(true, span)),
             then_blk: all,
@@ -219,23 +274,7 @@ impl Desugar<'_> {
             Expr::MethodCallExpr { receiver, args, .. } => (*receiver, args),
             _ => unreachable!(),
         };
-        let call = |method: &str, args: Vec<Expr>| {
-            let (method, args) = (method.into(), args.into_iter().map(CallArg::read).collect());
-            match &receiver {
-                Expr::Var(name, _) => Expr::MethodCall {
-                    receiver: name.clone(),
-                    method,
-                    args,
-                    span,
-                },
-                receiver => Expr::MethodCallExpr {
-                    receiver: Box::new(receiver.clone()),
-                    method,
-                    args,
-                    span,
-                },
-            }
-        };
+        let call = |method: &str, args| call_on(&receiver, method, args, span);
         let compare = |op, lhs, rhs| Expr::Binary {
             op,
             lhs: Box::new(lhs),

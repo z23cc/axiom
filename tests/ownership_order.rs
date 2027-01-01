@@ -858,7 +858,7 @@ fn what_the_body_of_a_for_saves_outlives_the_container() {
             "3",
         ),
         (
-            "let mut b = [9]; for r in structs() { b = r.v; } let z = [7, 7]; b[0] + b[1]",
+            "let mut b = [9]; for r in structs() { b = r.v.clone(); } let z = [7, 7]; b[0] + b[1]",
             "7",
         ),
         (

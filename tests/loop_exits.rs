@@ -250,7 +250,7 @@ fn a_view_outlives_the_block_of_its_owner() {
         "let mut o = new Name { s: \"\" }; FOR { o = new Name { s: b.as_str() }; EXIT } } NEW s = o.s.byte_at_or(0, 0);",
         "let mut o = new Name { s: \"\" }; FOR { o.s = b.as_str(); EXIT } } NEW s = o.s.byte_at_or(0, 0);",
         "let mut o = mk(0); for i in 0..3 { let v = mk(96 + i); if i == 1 { o = take v; EXIT } } let z = mk(40); s = o[0] + z[0] - 40;",
-        "let mut o = mk(0); for i in 0..3 { let p = new P { v: mk(96 + i), n: i }; if i == 1 { o = p.v; EXIT } } let z = mk(40); s = o[0] + z[0] - 40;",
+        "let mut o = mk(0); for i in 0..3 { let p = new P { v: mk(96 + i), n: i }; if i == 1 { o = p.v.clone(); EXIT } } let z = mk(40); s = o[0] + z[0] - 40;",
     ];
     let cases: Vec<String> = (text.iter())
         .flat_map(|body| ["break;", "continue;", ""].map(|exit| body.replace("EXIT", exit)))

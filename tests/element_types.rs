@@ -415,7 +415,7 @@ fn an_element_has_the_type_that_the_program_declares() {
     let below = |x: &str| format!("if {x} < 0 {{ 1 }} else {{ 0 }}");
     let bytes = "let mut v: Vec<Vec<u8>> = []; v.push([43 + 1]);";
     let signed = "let mut v: Vec<Vec<i64>> = []; v.push([4]);";
-    let maps = "let mut v: Vec<Map<u64, i64>> = []; v.push(Map<u64, i64>.new()); let mut w = v[0];";
+    let maps = "let mut v: Vec<Map<u64, i64>> = []; v.push(Map<u64, i64>.new()); let mut w = v[0].clone();";
     let byte_map = "let mut m = Map<u64, Vec<u8>>.new(); m[1] = [43 + 1];";
     let signed_map = "let mut m = Map<u64, Vec<i64>>.new(); m[1] = [4];";
     for (body, value) in [
@@ -426,7 +426,7 @@ fn an_element_has_the_type_that_the_program_declares() {
             "44",
         ),
         (
-            format!("{bytes} v[0] = [42 + 1]; let mut w = v[0]; w[0] += 2; w[0]"),
+            format!("{bytes} v[0] = [42 + 1]; let mut w = v[0].clone(); w[0] += 2; w[0]"),
             "45",
         ),
         (
@@ -439,7 +439,10 @@ fn an_element_has_the_type_that_the_program_declares() {
         ),
         (format!("{signed} let w = v[0]; {}", below("w[0] - 5")), "1"),
         (
-            format!("{signed} let mut w = v[0]; w[0] -= 5; {}", below("w[0]")),
+            format!(
+                "{signed} let mut w = v[0].clone(); w[0] -= 5; {}",
+                below("w[0]")
+            ),
             "1",
         ),
         (

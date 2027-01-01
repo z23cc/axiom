@@ -540,7 +540,7 @@ fn main() -> u64 {
 }
 ```
 
-`let w = v` moves nothing. It gives the same vector a second name.
+`let w = v` is refused (`CONTAINER_ALIAS`), because it would give the same vector a second name. So is a mutable name for a container in another value, as in `let mut row = grid[0]`: copy it with `grid[0].clone()`, or change it in place with `grid[0].push(1)`. `let row = grid[0]` only reads the element. It sees later changes of that row, and keeps the old row when `grid[0] = ...` replaces it.
 
 The interpreter, JIT, native builds and WebAssembly run vectors of enums, structs and containers. On WebAssembly, a vector can store a struct or enum inline, including nested fields. Each container field or element occupies one word holding its handle. `len`, indexing and `reserve` count whole elements. An out-of-bounds index or an element allocation too large for linear memory traps.
 

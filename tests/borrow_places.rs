@@ -133,7 +133,6 @@ fn a_named_row_keeps_its_elements_when_the_map_drops_it() {
     for row in [
         "let row = m[1];",
         "let row: Vec<R> = m[1];",
-        "let mut row: Vec<R> = []; row = m[1];",
         "let c = m.len() == 1; let row = if c { m[1] } else { m[1] };",
     ] {
         keeps(
@@ -164,16 +163,11 @@ fn a_named_row_keeps_its_elements_when_the_map_drops_it() {
 
 #[test]
 fn a_row_ends_the_borrow_when_the_row_itself_changes() {
-    let named = "let mut row = m[1]; let r = row[0];";
+    let named = "let row = m[1]; let r = row[0];";
     for (body, cause) in [
         ("let r = m[1][0]; m.remove(1);", "m.remove"),
-        (
-            &format!("{named} row[0] = make(5);") as &str,
-            "row[...] = ...",
-        ),
-        (&format!("{named} m[1][0] = make(5);"), "set"),
+        (&format!("{named} m[1][0] = make(5);") as &str, "set"),
         (&format!("{named} put_row(mut m);"), "put_row"),
-        (&format!("{named} m.remove(1); row = [];"), "row = ..."),
         (
             "let r = if true { let row = m[1]; row[0] } else { m[1][0] };
             m.remove(1);",
@@ -232,27 +226,15 @@ fn a_closure_changes_a_container_when_it_runs() {
 
 #[test]
 fn a_closure_still_changes_the_container_that_its_variable_had() {
-    // An element can have a name of its own next to its place in the map.
-    ends(
-        ROWS,
-        "let mut row = m[1]; let g = || row.set(0, make(5));
-        row = [];
-        let r = m[1][0];
-        g();
-        read(r)",
-        "r",
-        "row.set",
-    );
     ends(
         ROWS,
         "let c = m.len() == 1;
-        let g = if c { let mut own = m[1]; || own.set(0, make(5)) }
-            else { let mut own = m[1]; || own.set(0, make(6)) };
+        let g = if c { || m[1].set(0, make(5)) } else { || m[1].set(0, make(6)) };
         let r = m[1][0];
         g();
         read(r)",
         "r",
-        "own.set",
+        "m[1].set",
     );
     let second_name = "let c = m.len() == 1;
         let g = if c { let mut own = m; || own.remove(1) } else { || false };
@@ -457,29 +439,25 @@ fn a_handler_arm_cannot_read_what_an_arm_ended() {
 
 #[test]
 fn handled_code_cannot_read_an_element_after_an_arm_dropped_it() {
-    // The closure has the row that the map still has, so the arm changes no name that the handled
-    // code uses.
-    let setup = &format!(
-        "{ROWS} let mut row = m[1]; let g = || row.set(0, make(5)); row = [];
-        let r = m[1][0];"
-    );
+    let setup = &format!("{ROWS} let g = || m[1].set(0, make(5)); let r = m[1][0];");
     let with = "with Ask { get(k) => if true { g(); 1 } else { 0 }, put(k) => 0 }";
     let handle = |body: &str| format!("handle {body} {with}");
-    ends(setup, &handle("Ask.get(1) + read(r)"), "r", "row.set");
-    ends(setup, &handle("late(r)"), "r", "row.set");
-    let element = &handle("late(m[1][0])");
-    ends(setup, element, "m[1][0]", "row.set");
     let closure = format!("let f = || Ask.get(1) + read(r); {}", handle("f()"));
-    ends(setup, &closure, "f", "row.set");
     let turns = "if true { let mut i = 0; let mut t = 0;
         while i < 2 { t += read(r); t += Ask.get(1); i += 1; } t } else { 0 }";
-    ends(setup, &handle(turns), "r", "row.set");
-    keeps(
-        setup,
-        &handle("read(r) + Ask.get(1)"),
-        &["use 1", "drop 1", "drop 5"],
-        2,
-    );
+    for (body, var) in [
+        (handle("Ask.get(1) + read(r)"), "r"),
+        (handle("late(r)"), "r"),
+        (closure, "f"),
+        (handle(turns), "r"),
+    ] {
+        let source = program(setup, &body);
+        let out = refused(&source, "DROP_EXPIRED_BORROW");
+        let why = format!("cannot use '{var}' because `m[1].set`");
+        assert!(out.contains(&why), "{source}\n{out}");
+        // The arm also changes the map that the handled code uses.
+        assert!(out.contains("[MVS_ALIASING_VIOLATION]"), "{source}\n{out}");
+    }
 }
 
 #[test]

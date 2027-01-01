@@ -371,7 +371,7 @@ fn a_variable_gets_a_new_value_after_a_container_kept_the_old_one() {
             "22221",
         ),
         (
-            "let mut y = row(2); y = g0[0]; let n = y.len(); y = row(n); g.push(y); reuse(); all(g) * 10 + all(g0)",
+            "let mut y = row(2); y = g0[0].clone(); let n = y.len(); y = row(n); g.push(y); reuse(); all(g) * 10 + all(g0)",
             "55",
         ),
         (

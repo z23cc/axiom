@@ -170,21 +170,32 @@ pub(crate) fn check_edit<'a>(
     let previous =
         previous.filter(|old| matches!(linked, Cow::Borrowed(_)) && scalar::compatible(old, m));
     let mut res = check_module_linked(&linked, previous);
-    if res
-        .diagnostics
-        .iter()
-        .any(|d| d.code == HIDDEN_LIBRARY_ENUM)
-    {
-        // The other errors can follow from it.
+    let is_hidden = |d: &Diagnostic| d.code == HIDDEN_LIBRARY_ENUM;
+    if res.diagnostics.iter().any(is_hidden) {
         let own = m.items.iter().find_map(|item| match item {
             Item::Typestate(ts) if ts.name == "Option" => Some(ts),
             _ => None,
         });
-        res.diagnostics.retain(|d| d.code == HIDDEN_LIBRARY_ENUM);
         if let Some(own) = own {
+            // The other errors can follow from it.
             res.diagnostics = vec![crate::stdlib::hides_library_enum(own)];
+            return (res, linked);
         }
-        return (res, linked);
+        // Nothing hides it: an error before the call left the type of the elements unknown.
+        let others = (res.diagnostics.iter()).any(|d| d.severity == "ERROR" && !is_hidden(d));
+        if others {
+            // A method of what the call gives is at the same place.
+            let hidden = res.diagnostics.iter().filter(|d| is_hidden(d));
+            let places: BTreeSet<_> = hidden.map(|d| (d.line, d.col)).collect();
+            let follows =
+                |d: &Diagnostic| d.code == "UNKNOWN_METHOD" && places.contains(&(d.line, d.col));
+            res.diagnostics.retain(|d| !is_hidden(d) && !follows(d));
+        }
+        for d in res.diagnostics.iter_mut().filter(|d| is_hidden(d)) {
+            d.code = "CANNOT_INFER_TYPE".into();
+            d.message = "the type of the elements is not known at this point".into();
+            d.suggestions = vec!["give the list a type: `let items: Vec<u64> = ...`".into()];
+        }
     }
     res.diagnostics.splice(0..0, unknown_types);
     // A wrong shorthand goes on as a value of some type, so an error at the same place repeats it.

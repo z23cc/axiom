@@ -2,6 +2,7 @@
 //! value has the same owner everywhere.
 use super::lending::Root;
 use super::*;
+use crate::verify::expr_ty::container_elem_ty;
 
 /// Who has the value of an expression whose parts are checked.
 #[derive(Clone, Copy)]
@@ -183,6 +184,9 @@ impl Checker<'_> {
         env: &BTreeMap<String, VarInfo>,
     ) {
         let Owner::Variable(source, span) = self.owner(value, env) else {
+            if mutable && self.is_borrowed(value, env) {
+                self.check_second_owner(value, ty, name, f, env);
+            }
             return;
         };
         let Some(info) = env.get(source) else {
@@ -203,6 +207,63 @@ impl Checker<'_> {
         };
         let place = (source, span, movable);
         self.check_second_name(place, copied, &plain, (name, mutable), f, env);
+    }
+
+    /// Refuses the mutable `name` for `value`, which another value has, if a container is in it. One
+    /// that cannot change only reads what is there.
+    fn check_second_owner(
+        &mut self,
+        value: &Expr,
+        ty: &TypeExpr,
+        name: &str,
+        f: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
+        let plain = match self.resolve_alias(ty) {
+            TypeExpr::Secret(_, plain) | TypeExpr::Tainted(plain) => plain.as_ref(),
+            plain => plain,
+        };
+        // `values` gives a new vector, but not new elements.
+        let is_list = matches!(Self::peel_transparent_expr(value),
+            Expr::MethodCall { method, .. } | Expr::MethodCallExpr { method, .. } if method == "values");
+        let shared = match is_list {
+            true => container_elem_ty(plain).unwrap_or_else(|| plain.clone()),
+            false => plain.clone(),
+        };
+        let is_container = |part: &TypeExpr| {
+            matches!(self.resolve_alias(part), TypeExpr::Named(n)
+                if parse_channel_elem_ty(n).is_none() && crate::opt::drop_pass::is_container(n))
+        };
+        // A block of another tier never gives what it only borrows.
+        let is_sent = matches!(Self::peel_transparent_expr(value), Expr::TierRpc { .. });
+        if is_sent || !self.types.has_part(&shared, &is_container) {
+            return;
+        }
+        let source = match Self::peel_transparent_expr(value) {
+            Expr::IfExpr { .. } | Expr::Match { .. } => None,
+            place => Some(self.element_source(place, env)),
+        };
+        let place = match &source {
+            Some(source) => format!("`{source}`"),
+            None => "the place that this value is from".into(),
+        };
+        let message = format!(
+            "the mutable '{name}' and {place} would share a container, so a change of one would also change the other"
+        );
+        let advice = match (self.types.can_clone(ty), &source) {
+            (true, Some(source)) => format!("copy it with `{source}.clone()`"),
+            (true, None) => "copy it with `.clone()` in each branch that reads it".into(),
+            (false, _) => format!(
+                "change it where it is, for example by a `mut` argument, or use `let {name}` to only read it"
+            ),
+        };
+        self.error(
+            "CONTAINER_ALIAS",
+            &f.name,
+            value.span(),
+            message,
+            vec![advice],
+        );
     }
 
     /// `copied` is the expression that has a `clone`.

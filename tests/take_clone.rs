@@ -37,6 +37,100 @@ fn take_gives_the_container_a_new_owner() {
     );
 }
 
+#[test]
+fn a_mutable_name_shares_no_container_with_an_element() {
+    let items = "struct B { v: Vec<u64> }
+        struct L<T> { items: Vec<T> }
+        impl L<Vec<u64>> { fn f(self) -> u64 { let mut v = self.items[0]; v.push(1); 1 } }";
+    let refused = |items: &str, body: &str, words: &str| {
+        let source = format!("module m\n{items}\nfn main() -> u64 {{ {body} }}");
+        let out = engines::refused(&source, "CONTAINER_ALIAS");
+        assert!(out.contains(words), "{source}\n{out}");
+    };
+    refused(items, "1", "`self.items[0].clone()`");
+    let map = "let mut m = Map<u64, Vec<u64>>.new(); m[1] = [5];";
+    let list = "let mut g = [[5]];";
+    let structs = "let mut g = [new B { v: [5] }];";
+    let clone = "copy it with `";
+    let in_place = "change it where it is";
+    for (before, code, words) in [
+        (map, "let mut v = m[1]; v.push(1);", "`m[1].clone()`"),
+        (map, "if true { let mut v = m[1]; v.push(1); }", clone),
+        (map, "for i in 0..2 { let mut v = m[1]; v.push(i); }", clone),
+        (
+            map,
+            "while true { let mut v = m[1]; v.push(1); break; }",
+            clone,
+        ),
+        (map, "let mut a = m.values(); a[0].push(1);", in_place),
+        (list, "let mut v = g[0]; v.push(1);", "`g[0].clone()`"),
+        (list, "let mut v = (g[0]); v.push(1);", clone),
+        (list, "let mut v = if true { g[0] } else { [1] };", clone),
+        (
+            list,
+            "let mut v = match g.len() { 1 => g[0], _ => [1] };",
+            clone,
+        ),
+        (
+            list,
+            "let mut v: Vec<u64> = []; v = g[0]; v.push(1);",
+            clone,
+        ),
+        (
+            "let mut g = [[[5]]];",
+            "let mut v = g[0][0]; v.push(1);",
+            "`g[0][0].clone()`",
+        ),
+        ("let mut g = [[[5]]];", "let mut v = g[0];", in_place),
+        ("let g = [StrBuf.new()];", "let mut b = g[0];", clone),
+        (structs, "let mut b = g[0]; b.v.push(1);", in_place),
+        (
+            "let b = new L<Vec<u64>> { items: [[5]] };",
+            "let mut v = b.items[0];",
+            "`b.items[0].clone()`",
+        ),
+    ] {
+        let items = "struct B { v: Vec<u64> } struct L<T> { items: Vec<T> }";
+        refused(items, &format!("{before} {code} 1"), words);
+    }
+    // A name that cannot change reads what the element is then, and keeps one that is replaced.
+    engines::agree_all(
+        "struct C { n: u64 } fn add(mut v: Vec<u64>) { v.push(7); }",
+        "",
+        &[
+            (&format!("{map} let v = m[1]; m[1].push(3); v.len()"), 2),
+            (&format!("{map} let v = m[1]; m[1] = [1, 2, 3]; v.len()"), 1),
+            (&format!("{map} let v = m[1]; m.remove(1); v.len()"), 1),
+            (&format!("{list} let v = g[0]; add(mut g[0]); v.len()"), 2),
+            (&format!("{list} let v = g[0]; g[0] = [1, 2]; v.len()"), 1),
+            (
+                &format!("{map} let mut v = m[1].clone(); v.push(1); m[1].len()"),
+                1,
+            ),
+            (
+                "let mut g = [new C { n: 5 }]; let mut c = g[0]; c.n = 1; g[0].n",
+                5,
+            ),
+            (
+                "let mut m = Map<u64, u64>.new(); m[1] = 5; let mut a = m.values(); a.push(1); m.len()",
+                1,
+            ),
+        ],
+    );
+    let copied = "module m
+fn kept(g: Vec<Vec<u64>>) -> u64 requires { g.len() > 0 } ensures |r| { r == g.len() } {
+    let mut v = g[0].clone();
+    v.push(1);
+    g.len()
+}
+fn main() -> u64 { kept([[1, 2]]) }";
+    let (out, _) = support::cli(copied, &["check"], 0);
+    assert!(out.contains("Proven (SMT_T1)  kept"), "{out}");
+    let wrong = copied.replace("r == g.len()", "r == g.len() + 1");
+    let (out, _) = support::cli(&wrong, &["check"], 2);
+    assert!(out.contains("Proof Failed"), "{out}");
+}
+
 /// `let v = v;` hides the old `v` only up to the end of its block.
 #[test]
 fn a_name_in_an_inner_block_is_no_second_name_for_the_outer_container() {

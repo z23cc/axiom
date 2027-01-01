@@ -1,7 +1,78 @@
 //! `get` and `pop` of a list and `get` of a map give an `Option`, and `m[k]` needs its key.
 use crate::{engines, support};
 
-const ITEMS: &str = "struct P { a: u64, b: f64 }
+#[test]
+fn a_method_of_a_generic_type_can_search_its_list() {
+    let items = "struct C { n: u64 }
+enum K { A, B { x: u64 } }
+fn is_a(s: str) -> bool { s == \"a\" }
+struct Bag<T> { items: Vec<T> }
+impl<T> Bag<T> {
+    fn has(self, f: fn(T) -> bool) -> bool { self.items.find(|x| f(x)).is_some() }
+    fn given(self, f: fn(T) -> bool) -> bool { self.items.find(f).is_some() }
+    fn first_not(self, f: fn(T) -> bool, other: T) -> T { self.items.find(|x| !f(x)).unwrap_or(other) }
+}";
+    let strs = "let b = new Bag<str> { items: [\"b\", \"a\", \"cc\"] };";
+    let floats = "let b = new Bag<f64> { items: [1.5, 2.5] };";
+    let enums = "let b = new Bag<K> { items: [K.A, new K.B { x: 3 }] };";
+    let flag = |test: &str| format!("if {test} {{ 1 }} else {{ 0 }}");
+    let of_enum = "|x| match x { K.A => false, K.B as k => k.x == ";
+    let cases = [
+        (
+            format!("{strs} {}", flag("b.has(|x| x == \"a\") && b.given(is_a)")),
+            1,
+        ),
+        (format!("{strs} {}", flag("b.has(|x| x == \"z\")")), 0),
+        (
+            format!("{strs} b.first_not(|x| x.len() == 1, \"\").len()"),
+            2,
+        ),
+        (
+            format!(
+                "{floats} {}",
+                flag("b.has(|x| x == 2.5) && b.given(|x| x < 2.0)")
+            ),
+            1,
+        ),
+        (format!("{floats} {}", flag("b.has(|x| x > 9.0)")), 0),
+        (
+            format!("{enums} {}", flag(&format!("b.has({of_enum}3 }})"))),
+            1,
+        ),
+        (
+            format!("{enums} {}", flag(&format!("b.has({of_enum}4 }})"))),
+            0,
+        ),
+        (
+            "let b = new Bag<u64> { items: [5, 7] }; b.first_not(|x| x < 6, 1)".into(),
+            7,
+        ),
+    ];
+    let cases: Vec<_> = (cases.iter())
+        .map(|(code, value)| (code.as_str(), *value))
+        .collect();
+    engines::agree_all(items, "", &cases);
+    // Only the interpreter runs a list of structs in a field of a generic type.
+    engines::runs(
+        &format!(
+            "module m\n{items}\nfn main() -> u64 {{
+                let b = new Bag<C> {{ items: [new C {{ n: 5 }}, new C {{ n: 6 }}] }};
+                b.first_not(|x| x.n == 5, new C {{ n: 1 }}).n }}"
+        ),
+        &[&["run"]],
+        "6",
+    );
+    // The step is still a closure, which changes nothing around it.
+    let source = "module m
+struct Bag<T> { items: Vec<T> }
+impl<T> Bag<T> {
+    fn f(self) -> u64 { let mut n = 0; self.items.find(|x| if true { n = 1; true } else { false }); n }
+}
+fn main() -> u64 { new Bag<str> { items: [\"a\"] }.f() }";
+    engines::refused(source, "CALLBACK_EFFECT");
+}
+
+const ITEMS: &str ="struct P { a: u64, b: f64 }
 struct H { v: Vec<u64>, m: Map<u64, u64> }
 enum E { X { n: u64 }, Y }
 fn value(e: Option<E>) -> u64 { match e { Some(x) => match x { E.X as q => q.n, E.Y => 1 }, None => 3 } }
@@ -274,6 +345,17 @@ fn main() -> u64 {
         );
         let out = engines::refused(&source, "HIDDEN_LIBRARY_ENUM");
         assert!(out.contains("2:1: Option"), "{out}");
+        assert_eq!(out.matches('✗').count(), 1, "{out}");
+    }
+    // Without such an enum, the error that left the type of the elements unknown is the only one.
+    for body in [
+        "let z = [nosuch(1)]; let b = z.pop().is_some(); 1",
+        "let z = [nosuch(1)]; z.find(|x| true); 1",
+        "let z = [nosuch(1)]; let n = z.get(0).unwrap_or(1); 1",
+    ] {
+        let source = format!("module m\nfn main() -> u64 {{ {body} }}");
+        let out = engines::refused(&source, "UNKNOWN_FUNCTION");
+        assert!(out.contains("undefined function 'nosuch'"), "{out}");
         assert_eq!(out.matches('✗').count(), 1, "{out}");
     }
     // A module that this program imports needs the one of the library.

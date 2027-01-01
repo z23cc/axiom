@@ -29,18 +29,18 @@ fn calls_and_moves_change_what_a_contract_can_read() {
             "ensures { v.len() == 0 }",
             "ensures { old(v.len()) == 0 }",
         ),
-        (NESTED_VECTOR, FallbackSim, "w.len() == n", "z.len() == 0"),
+        (NESTED_VECTOR, FallbackSim, "vv[0].clear(); ", ""),
         (
             "module m
              fn f() -> bool ensures |r| { r } {
-                 let vv = [[1]]; let b = vv[0]; let n = b.len(); let mut a = [2];
+                 let vv = [[1]]; let b = vv[0]; let n = b.len();
                  let mut i = 1;
-                 while i > 0 invariant { i <= 1 } decreases { i } { a = vv[0]; i -= 1; }
-                 a.clear(); b.len() == n
+                 while i > 0 invariant { i <= 1 } decreases { i } { vv[0].clear(); i -= 1; }
+                 b.len() == n
              }",
             FallbackSim,
-            "b.len() == n",
-            "a.len() == 0",
+            "vv[0].clear(); ",
+            "",
         ),
         (USER_NEW, ProofFailed, "r == 0", "r == 1"),
         (
@@ -478,22 +478,11 @@ fn check_reports_runs_only_for_proven_functions() {
 }
 
 #[test]
-fn a_contract_can_leave_two_mutable_arguments_aliased() {
+fn a_call_cannot_leave_two_mutable_arguments_aliased() {
     let source = "module m
         fn g(mut a: Vec<Vec<u64>>, mut x: Vec<u64>)
-            requires { a.len() == 1 } ensures { a.len() == 1 } { x = a[0]; }
-        fn f(mut a: Vec<Vec<u64>>) -> u64 requires { a.len() == 1 } ensures |r| { r == 0 } {
-            let mut x: Vec<u64> = [];
-            g(mut a, mut x);
-            let n = x.len();
-            let mut y = a[0]; y.push(1);
-            x.len() - n
-        }";
-    assert!(
-        verify(source)
-            .iter()
-            .any(|r| r.fn_name == "f" && r.status != Proven)
-    );
+            requires { a.len() == 1 } ensures { a.len() == 1 } { x = a[0]; }";
+    crate::engines::refused(source, "CONTAINER_ALIAS");
 }
 
 #[test]

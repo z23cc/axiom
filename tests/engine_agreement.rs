@@ -3245,7 +3245,7 @@ fn a_loop_over_a_vector_does_not_see_what_its_body_changes() {
         ),
         format!("{numbers} for x in v {{ let mut w = v.clone(); w[3] = 100; s += x; }} s"),
         "let mut s = 0; let mut m = Map<u64, Vec<u64>>.new(); m[0] = [1, 2, 3, 4];
-             let v = m[0]; for x in v { let mut w = m[0]; w[3] = 100; s += x; }
+             let v = m[0]; for x in v { m[0][3] = 100; s += x; }
              s"
         .to_string(),
         "let mut v = bytes(); let mut s = 0; for x in v { v[3] = 100; s += x; } s".to_string(),

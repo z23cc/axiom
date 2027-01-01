@@ -54,7 +54,7 @@ fn negative_examples_match_syntax_and_tier_zero_diagnostics() {
     doc("effect_fail,expected=UNDECLARED_EFFECT", BAD_EFFECT, "", 0);
     doc(
         "ownership_fail,expected=MVS_IMMUTABLE_BORROW_AS_MUT",
-        "fn f(v: Vec<Vec<u64>>) { let mut w = v[0]; w.push(1); }",
+        "fn f(v: Vec<Vec<u64>>) { v[0].push(1); }",
         "",
         0,
     );

@@ -39,15 +39,25 @@ fn a_borrow_stays_read_only_through_other_names_and_elements() {
     for items in [
         "fn f(v: Vec<Vec<u64>>) { v[0].push(1); }",
         "fn grow(mut x: Vec<u64>) { x.push(1); } fn f(v: Vec<Vec<u64>>) { grow(mut v[0]); }",
-        "fn f(m: Map<u64, Vec<u64>>) { let mut w = m[1]; w.push(1); }",
-        "fn f(m: Map<u64, Vec<u64>>, d: Vec<u64>) { let mut w = m.get_or(1, d); w.push(1); }",
-        "fn f(d: Vec<u64>) { let m = Map<u64, Vec<u64>>.new(); let mut w = m.get_or(1, d); w.push(1); }",
+        "fn f(m: Map<u64, Vec<u64>>) { m[1].push(1); }",
         "fn f(t: Tensor) { let mut w = t; w.set(0, 0, 5.0); }",
     ] {
         rejects(items, "MVS_IMMUTABLE_BORROW_AS_MUT", "f");
     }
     for (items, container) in [
         ("fn f(v: Vec<u64>) { let mut w = §; w.push(1); }", "v"),
+        (
+            "fn f(m: Map<u64, Vec<u64>>) { let mut w = §; w.push(1); }",
+            "m[1]",
+        ),
+        (
+            "fn f(m: Map<u64, Vec<u64>>, d: Vec<u64>) { let mut w = §; w.push(1); }",
+            "m.get_or(1, d)",
+        ),
+        (
+            "fn f(d: Vec<u64>) { let m = Map<u64, Vec<u64>>.new(); let mut w = §; w.push(1); }",
+            "m.get_or(1, d)",
+        ),
         (
             "fn f(v: Vec<u64>) { let mut w: Vec<u64> = []; w = §; w.push(1); }",
             "v",
@@ -243,7 +253,7 @@ fn a_function_can_change_copies_owned_values_and_mutable_arguments() {
 #[test]
 fn nested_locals_copies_and_selected_closures_run_in_the_interpreter() {
     let rows = "fn main() -> u64 { let mut vs: Vec<Vec<u64>> = []; let v = [1, 2]; vs.push(take v);
-          vs[0].push(3); let mut x = vs[0]; x.push(4); § vs[0].len() }";
+          vs[0].push(3); vs[0].push(4); § vs[0].len() }";
     let each = |row: &str| {
         rows.replace(
             '§',
@@ -251,7 +261,7 @@ fn nested_locals_copies_and_selected_closures_run_in_the_interpreter() {
         )
     };
     rejects(&each("row"), "CONTAINER_ALIAS", "main");
-    let by_index = "for i in 0..vs.len() { let mut y = vs[i]; y.push(5); }";
+    let by_index = "for i in 0..vs.len() { vs[i].push(5); }";
     for (items, value) in [
         (rows.replace('§', by_index).as_str(), "5"),
         (&each("row.clone()"), "4"),
@@ -1028,7 +1038,7 @@ fn map_values_copy_plain_elements_but_not_nested_containers() {
         runs(&source, ENGINES, value);
     }
     let items = "fn f(m: Map<u64, Vec<u64>>) { let mut rows = m.values(); }";
-    rejects(items, "MVS_IMMUTABLE_BORROW_AS_MUT", "f");
+    refused(&format!("module demo\n{items}"), "CONTAINER_ALIAS");
     let strings = r#"module demo
         fn f(m: Map<u64, str>) -> u64 { let mut vs = m.values(); vs.push("x"); vs.len() }
         fn main() -> u64 { let mut m = Map<u64, str>.new(); m[1] = "a"; f(m) + m.len() }"#;

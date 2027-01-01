@@ -462,7 +462,7 @@ fn an_automatic_arena_does_not_free_what_an_older_value_keeps() {
             42,
         ),
         (
-            "let mut m = Map<u64, Vec<str>>.new(); m[1] = [\"1\"]; for i in 0..3 { let mut w = m[1]; w.push(f\"{i + 40}\"); } junk(); m[1][3].parse_u64().unwrap_or(0)",
+            "let mut m = Map<u64, Vec<str>>.new(); m[1] = [\"1\"]; for i in 0..3 { m[1].push(f\"{i + 40}\"); } junk(); m[1][3].parse_u64().unwrap_or(0)",
             42,
         ),
         // A function keeps it, in the arena of the loop or in its own.
