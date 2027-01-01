@@ -884,7 +884,7 @@ fn a_new_value_of_an_enum_moves_no_other_value() {
         "",
         &[
             (
-                "let a = Some(4); let b = Option<u64>.None; a.unwrap_or(0) + b.unwrap_or(0)",
+                "let a = Some(4); let b: Option<u64> = None; a.unwrap_or(0) + b.unwrap_or(0)",
                 4,
             ),
             (
@@ -948,10 +948,7 @@ fn only_numbers_are_added_to_a_variable() {
             "+=",
             "let mut p = new P { n: 1, s: \"a\" }; p.s += \"b\"; p.s.len()",
         ),
-        (
-            "+=",
-            "let mut o = Some(1); o += Some(2); o.unwrap_or(0)",
-        ),
+        ("+=", "let mut o = Some(1); o += Some(2); o.unwrap_or(0)"),
         ("+=", "let mut v = [\"a\"]; v[0] += \"z\"; v[0].len()"),
         (
             "+=",

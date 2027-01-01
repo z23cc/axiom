@@ -235,7 +235,7 @@ fn containers_of_labelled_values_run_like_plain_ones() {
             &format!(
                 "fn main() -> u64 {{
                    let mut v = Map<{ty}, u64>.new();
-                   v.set({label}(f\"{\\\"a\\\"}b\"), 7);
+                   v.set({label}(f\"{{\\\"a\\\"}}b\"), 7);
                    v[{label}(\"cd\")] = 9;
                    let absent = if {open}(v.has({label}(\"zz\"))) {{ 1 }} else {{ 0 }};
                    {open}(v.get({label}(\"ab\"))) * 100 + v.len() * 10 + absent

@@ -133,7 +133,7 @@ const ELEMENTS: &[[&str; 3]] = &[
     ],
     [
         "Option<u64>",
-        "if n == 0 { Option<u64>.None } else { Some(n) }",
+        "if n == 0 { None } else { Some(n) }",
         "match x { Some(s) => s, None => 0 }",
     ],
 ];

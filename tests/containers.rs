@@ -347,7 +347,10 @@ fn a_field_keeps_what_a_round_of_a_loop_gives_it() {
         ("p.m[i] = f\"{i}\";", "let x: str = p.m.get_or(i, \"\");"),
         ("p.c.send(f\"{i}\");", "let x: str = p.c.recv();"),
         // The vector grows, and its new memory has to stay.
-        ("p.v.push(f\"{i}\".parse_u64().unwrap_or(0));", "let x = f\"{p.v[i]}\";"),
+        (
+            "p.v.push(f\"{i}\".parse_u64().unwrap_or(0));",
+            "let x = f\"{p.v[i]}\";",
+        ),
     ] {
         runs(
             &format!(
@@ -382,7 +385,7 @@ fn a_string_does_not_run_into_the_next_one() {
                      for i in 1..27 {{
                          let part = text.slice(0, i); let padded = f\" {{part}} \";
                          arena {{
-                             let a = {made}; let b = f\"{\\\"1234567\\\"}8\";
+                             let a = {made}; let b = f\"{{\\\"1234567\\\"}}8\";
                              if a == part && b == \"12345678\" {{ good += 1; }}
                          }}
                      }}

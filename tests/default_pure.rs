@@ -294,10 +294,7 @@ fn callbacks_can_read_captures_and_use_declared_effects() {
             "let n = 10; let v = [1, 2, 3]; v.filter(|x| x > 1).map(|x| x + n).fold(0, |a, x| a + x)",
             "25",
         ),
-        (
-            "let o = Some(3); o.map(inc).unwrap_or(0)",
-            "4",
-        ),
+        ("let o = Some(3); o.map(inc).unwrap_or(0)", "4"),
     ] {
         let source = format!("{helpers} fn main() -> u64 uses {{ Console }} {{ {body} }}");
         runs(&source, ENGINES, value);

@@ -13,10 +13,7 @@ fn promotions(source: &str) -> usize {
 fn a_function_called_in_a_loop_gets_its_own_arena_for_temporary_strings() {
     use axiom::ast::{Item, Stmt};
 
-    for text in [
-        r#"f"x{if i < 10 { \"a\" } else { \"ab\" }}""#,
-        r#"f"x{i}""#,
-    ] {
+    for text in [r#"f"x{if i < 10 { \"a\" } else { \"ab\" }}""#, r#"f"x{i}""#] {
         let program = |result: &str| {
             format!(
                 "module scratch

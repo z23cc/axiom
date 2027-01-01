@@ -500,12 +500,9 @@ fn a_loop_that_only_keeps_numbers_has_an_automatic_arena() {
          fn total(v: Vec<u64>) -> u64 { let mut t = 0; for x in v { t += x; } t }\n";
     let cases = [
         ("let s = f\"{i}\"; n += s.len();", 5),
+        ("let a = f\"{i}\"; let b = a; n += f\"{b}{a}\".len();", 10),
         (
-            "let a = f\"{i}\"; let b = a; n += f\"{b}{a}\".len();",
-            10,
-        ),
-        (
-            "let s = f\"{words.get(i % 2)}x\"; n += s.slice(0, 1).parse_u64().unwrap_or(0);",
+            "let s = f\"{words[i % 2]}x\"; n += s.slice(0, 1).parse_u64().unwrap_or(0);",
             7,
         ),
         (
