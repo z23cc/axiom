@@ -2,7 +2,7 @@ module std_result
 
 /// An optional value. Use `Some` to carry a value and `None` to represent absence.
 /// ```axiom
-/// let missing: Option<u64> = Option<u64>.None;
+/// let missing: Option<u64> = None;
 /// assert_eq(missing.unwrap_or(42), 42);
 /// ```
 enum Option<T> {
@@ -19,8 +19,8 @@ impl<T> Option<T> {
     /// ```
     pub fn is_some(self) -> bool {
         match self {
-            Option<T>.Some => true,
-            Option<T>.None => false,
+            Some(_) => true,
+            None => false,
         }
     }
 
@@ -32,8 +32,8 @@ impl<T> Option<T> {
     /// ```
     pub fn is_none(self) -> bool {
         match self {
-            Option<T>.Some => false,
-            Option<T>.None => true,
+            Some(_) => false,
+            None => true,
         }
     }
 
@@ -47,8 +47,8 @@ impl<T> Option<T> {
     /// ```
     pub fn unwrap_or(self, default_val: T) -> T {
         match self {
-            Option<T>.Some as s => s.value,
-            Option<T>.None => default_val,
+            Some(s) => s,
+            None => default_val,
         }
     }
 }
@@ -68,8 +68,8 @@ impl<T, E> Result<T, E> {
     /// ```
     pub fn is_ok(self) -> bool {
         match self {
-            Result<T, E>.Ok => true,
-            Result<T, E>.Err => false,
+            Ok(_) => true,
+            Err(_) => false,
         }
     }
 
@@ -81,8 +81,8 @@ impl<T, E> Result<T, E> {
     /// ```
     pub fn is_err(self) -> bool {
         match self {
-            Result<T, E>.Ok => false,
-            Result<T, E>.Err => true,
+            Ok(_) => false,
+            Err(_) => true,
         }
     }
 
@@ -94,8 +94,8 @@ impl<T, E> Result<T, E> {
     /// ```
     pub fn unwrap_or(self, default_val: T) -> T {
         match self {
-            Result<T, E>.Ok as v => v.value,
-            Result<T, E>.Err => default_val,
+            Ok(v) => v,
+            Err(_) => default_val,
         }
     }
 }
@@ -111,8 +111,8 @@ impl<T, E> Result<T, E> {
 /// ```
 fn __axiom_option_map<T, U>(input: Option<T>, step: fn(T) -> U) -> Option<U> {
     match input {
-        Option<T>.Some as s => new Option<U>.Some { value: step(s.value) },
-        Option<T>.None => Option<U>.None,
+        Some(s) => Some(step(s)),
+        None => None,
     }
 }
 
@@ -126,8 +126,8 @@ fn __axiom_option_map<T, U>(input: Option<T>, step: fn(T) -> U) -> Option<U> {
 /// ```
 fn __axiom_option_and_then<T, U>(input: Option<T>, step: fn(T) -> Option<U>) -> Option<U> {
     match input {
-        Option<T>.Some as s => step(s.value),
-        Option<T>.None => Option<U>.None,
+        Some(s) => step(s),
+        None => None,
     }
 }
 
@@ -140,8 +140,8 @@ fn __axiom_option_and_then<T, U>(input: Option<T>, step: fn(T) -> Option<U>) -> 
 /// ```
 fn __axiom_result_map<T, E, U>(input: Result<T, E>, step: fn(T) -> U) -> Result<U, E> {
     match input {
-        Result<T, E>.Ok as s => new Result<U, E>.Ok { value: step(s.value) },
-        Result<T, E>.Err as e => new Result<U, E>.Err { error: e.error },
+        Ok(s) => Ok(step(s)),
+        Err(e) => Err(e),
     }
 }
 
@@ -150,16 +150,16 @@ fn __axiom_result_map<T, E, U>(input: Result<T, E>, step: fn(T) -> U) -> Result<
 /// ```axiom
 /// let count: Result<u64, str> = Ok(0);
 /// let share = count.and_then(|n| if n == 0 {
-///     new Result<u64, str>.Err { error: "empty group" }
+///     Err("empty group")
 /// } else {
-///     new Result<u64, str>.Ok { value: 100 / n }
+///     Ok(100 / n)
 /// });
 /// assert(share.is_err());
 /// ```
 fn __axiom_result_and_then<T, E, U>(input: Result<T, E>, step: fn(T) -> Result<U, E>) -> Result<U, E> {
     match input {
-        Result<T, E>.Ok as s => step(s.value),
-        Result<T, E>.Err as e => new Result<U, E>.Err { error: e.error },
+        Ok(s) => step(s),
+        Err(e) => Err(e),
     }
 }
 
@@ -172,8 +172,8 @@ fn __axiom_result_and_then<T, E, U>(input: Result<T, E>, step: fn(T) -> Result<U
 /// ```
 fn __axiom_result_map_err<T, E, F>(input: Result<T, E>, step: fn(E) -> F) -> Result<T, F> {
     match input {
-        Result<T, E>.Ok as s => new Result<T, F>.Ok { value: s.value },
-        Result<T, E>.Err as e => new Result<T, F>.Err { error: step(e.error) },
+        Ok(s) => Ok(s),
+        Err(e) => Err(step(e)),
     }
 }
 
@@ -186,9 +186,9 @@ fn __axiom_result_map_err<T, E, F>(input: Result<T, E>, step: fn(E) -> F) -> Res
 /// ```
 fn __axiom_vec_get_opt<C, T>(items: C, index: u64) -> Option<T> {
     if index < items.len() {
-        new Option<T>.Some { value: items.get(index) }
+        Some(items[index])
     } else {
-        Option<T>.None
+        None
     }
 }
 
@@ -201,27 +201,27 @@ fn __axiom_vec_get_opt<C, T>(items: C, index: u64) -> Option<T> {
 /// ```
 fn __axiom_vec_find_opt<C, T>(items: C, predicate: fn(T) -> bool) -> Option<T> {
     for i in 0..items.len() {
-        let item: T = items.get(i);
+        let item: T = items[i];
         if predicate(item) {
-            return new Option<T>.Some { value: item };
+            return Some(item);
         }
     }
-    Option<T>.None
+    None
 }
 
 /// Implements `Map.get_opt`. Returns the value for a present key or `None` for a missing key.
 ///
 /// ```axiom
-/// let mut stock = Map.new();
-/// stock.set(7, 0);
+/// let mut stock = Map<u64, u64>.new();
+/// stock[7] = 0;
 /// assert_eq(stock.get_opt(7).unwrap_or(99), 0);
 /// assert(stock.get_opt(8).is_none());
 /// ```
 fn __axiom_map_get_opt<K, V>(items: Map<K, V>, key: K) -> Option<V> {
     if items.has(key) {
-        new Option<V>.Some { value: items.get(key) }
+        Some(items[key])
     } else {
-        Option<V>.None
+        None
     }
 }
 
@@ -244,8 +244,8 @@ fn __axiom_vec_clone<C, T>(items: C) -> C
     while i < items.len()
         invariant { i <= items.len(), copy.len() == i }
     {
-        copy.push(items.get(i));
-        i = i + 1;
+        copy.push(items[i]);
+        i += 1;
     }
     copy
 }
@@ -254,16 +254,16 @@ fn __axiom_vec_clone<C, T>(items: C) -> C
 ///
 /// ```axiom
 /// let mut stock = Map<u64, u64>.new();
-/// stock.set(7, 3);
+/// stock[7] = 3;
 /// let mut later = stock.clone();
-/// later.set(7, 0);
-/// assert_eq(stock.get(7), 3);
+/// later[7] = 0;
+/// assert_eq(stock.get_or(7, 0), 3);
 /// ```
 fn __axiom_map_clone<K, V>(items: Map<K, V>) -> Map<K, V> {
     let mut copy = Map<K, V>.new();
     copy.reserve(items.len());
     for key in items.keys() {
-        copy.set(key, items.get(key));
+        copy[key] = items[key];
     }
     copy
 }
@@ -287,19 +287,19 @@ fn __axiom_strbuf_clone<C>(items: C) -> StrBuf {
 ///
 /// ```axiom
 /// let comma = 44;
-/// assert_eq(Str.find_byte_opt("a,b,c", comma, 2).unwrap_or(0), 3);
-/// assert(Str.find_byte_opt("a,b,c", comma, 4).is_none());
+/// assert_eq("a,b,c".find_byte(comma, 2).unwrap_or(0), 3);
+/// assert("a,b,c".find_byte(comma, 4).is_none());
 /// ```
 fn __axiom_str_find_byte_opt(text: str, target: u64, start: u64) -> Option<u64> {
     // `Str.find_byte` only looks at the low 8 bits of the target.
     if target > 255 {
-        return Option<u64>.None;
+        return None;
     }
     let at = Str.find_byte(text, target, start);
     if at < 0 {
-        return Option<u64>.None;
+        return None;
     }
-    new Option<u64>.Some { value: U64.from_bits(at) }
+    Some(U64.from_bits(at))
 }
 
 /// Implements `parse_u64` of a text. Reads the text as a decimal number, with ASCII whitespace around it and a `+` before it if any. Returns `None` for any other text and for a number that `u64` cannot hold.
@@ -310,26 +310,26 @@ fn __axiom_str_find_byte_opt(text: str, target: u64, start: u64) -> Option<u64> 
 /// assert("4x".parse_u64().is_none());
 /// ```
 fn __axiom_str_parse_u64(text: str) -> Option<u64> {
-    let value = Str.to_u64(text);
+    let value = text.parse_u64().unwrap_or(0);
     if value > 0 {
-        return new Option<u64>.Some { value: value };
+        return Some(value);
     }
     // 0 is also the result for a text that is not a number.
-    let digits = Str.trim(text);
+    let digits = text.trim_ascii();
     let mut i = 0;
-    if Str.byte_at(digits, 0) == 43 {
+    if digits.byte_at_or(0, 0) == 43 {
         i = 1;
     }
-    if i >= Str.len(digits) {
-        return Option<u64>.None;
+    if i >= digits.len() {
+        return None;
     }
-    while i < Str.len(digits) {
-        if Str.byte_at(digits, i) != 48 {
-            return Option<u64>.None;
+    while i < digits.len() {
+        if digits.byte_at_or(i, 0) != 48 {
+            return None;
         }
-        i = i + 1;
+        i += 1;
     }
-    new Option<u64>.Some { value: 0 }
+    Some(0)
 }
 
 /// Implements `parse_u64_at` of a text. Reads the decimal digits from byte offset `start` up to the first other byte. Returns `None` if no digit is there or `u64` cannot hold the number.
@@ -339,18 +339,18 @@ fn __axiom_str_parse_u64(text: str) -> Option<u64> {
 /// assert("a=17;".parse_u64_at(0).is_none());
 /// ```
 fn __axiom_str_parse_u64_at(text: str, start: u64) -> Option<u64> {
-    let value = Str.parse_u64_at(text, start);
+    let value = text.parse_u64_at(start).unwrap_or(0);
     if value > 0 {
-        return new Option<u64>.Some { value: value };
+        return Some(value);
     }
     // 0 is also the result for no digits and for too many. A byte behind the end reads as 0.
     let mut i = start;
-    while Str.byte_at(text, i) == 48 {
-        i = i + 1;
+    while text.byte_at_or(i, 0) == 48 {
+        i += 1;
     }
-    let next = Str.byte_at(text, i);
+    let next = text.byte_at_or(i, 0);
     if i == start || (next >= 48 && next <= 57) {
-        return Option<u64>.None;
+        return None;
     }
-    new Option<u64>.Some { value: 0 }
+    Some(0)
 }

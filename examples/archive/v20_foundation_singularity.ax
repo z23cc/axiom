@@ -35,8 +35,8 @@ fn unwrap_opt(o: Maybe<u64>) -> u64 {
 
 fn unwrap_res(r: Result<u64, u64>) -> u64 {
     match r {
-        Result<u64, u64>.Ok as ok => ok.val,
-        Result<u64, u64>.Err as e => e.err,
+        Ok(ok) => ok,
+        Err(e) => e,
     }
 }
 

@@ -1239,8 +1239,8 @@ pub(crate) fn fn_uses_outlined_workers(f: &crate::ast::FnDef) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::parse_module;
     use crate::ssa::SsaLowering;
+    use crate::stdlib::parse_linked as parse_module;
 
     #[test]
     fn full_ssa_slot_coloring_and_alloca_promotion_shrink_frames() {
@@ -1528,8 +1528,8 @@ fn main() -> u64 {
     #[test]
     fn full_ssa_mem2reg_pipeline_parallel_phi_swap_and_loop_pinning() {
         use crate::ast::Item;
-        use crate::parser::parse_module;
         use crate::ssa::SsaLowering;
+        use crate::stdlib::parse_linked as parse_module;
 
         // 1. Unit-test parallel phi scheduler on both acyclic chain & 2-cycle/3-cycle swaps.
         let chain = plan_parallel_phi_moves(vec![(2, 1, 0), (3, 2, 0)]);
@@ -1773,8 +1773,8 @@ fn main() -> u64 {
     #[test]
     fn sroa_middle_end_tco_and_global_interference_regalloc_work_end_to_end() {
         use crate::ast::Item;
-        use crate::parser::parse_module;
         use crate::ssa::{SsaLowering, SsaOp};
+        use crate::stdlib::parse_linked as parse_module;
 
         let src = r#"module sroa_tco_regalloc
 

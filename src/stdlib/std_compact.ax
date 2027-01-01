@@ -1,4 +1,4 @@
-module std_compact;
+module std_compact
 
 /// An unsigned byte represented by a u64 constrained to 0 through 255.
 /// ```axiom

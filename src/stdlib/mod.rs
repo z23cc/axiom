@@ -179,6 +179,15 @@ pub fn link_referenced_stdlib(m: &mut Module) {
     link(m, refs);
 }
 
+/// The module `src` as the back ends get it: with what it uses of the library, and its short forms
+/// written out.
+#[cfg(test)]
+pub(crate) fn parse_linked(src: &str) -> Result<Module, crate::parser::ParseError> {
+    let mut module = crate::parser::parse_module(src)?;
+    link_referenced_stdlib(&mut module);
+    Ok(module)
+}
+
 /// Checking an already linked module should not copy every function body.
 pub(crate) fn with_referenced_stdlib(m: &Module) -> Cow<'_, Module> {
     linked_with_diagnostics(m).0

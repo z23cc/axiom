@@ -2,10 +2,10 @@ module std_gguf
 
 priv extern fn axiom_gguf_new() -> Ptr uses {};
 priv extern fn axiom_gguf_open(path: str) -> Ptr uses { Fs };
-priv extern fn axiom_gguf_drop(g: Ptr) -> unit uses {};
-priv extern fn axiom_gguf_add_tensor(g: Ptr, name: str, t: Tensor) -> unit uses {};
-priv extern fn axiom_gguf_add_q4_tensor(g: Ptr, name: str, t: Tensor) -> unit uses {};
-priv extern fn axiom_gguf_set_meta_u64(g: Ptr, key: str, val: u64) -> unit uses {};
+priv extern fn axiom_gguf_drop(g: Ptr) uses {};
+priv extern fn axiom_gguf_add_tensor(g: Ptr, name: str, t: Tensor) uses {};
+priv extern fn axiom_gguf_add_q4_tensor(g: Ptr, name: str, t: Tensor) uses {};
+priv extern fn axiom_gguf_set_meta_u64(g: Ptr, key: str, val: u64) uses {};
 priv extern fn axiom_gguf_get_meta_u64(g: Ptr, key: str) -> u64 uses {};
 priv extern fn axiom_gguf_save(g: Ptr, path: str) -> u64 uses { Fs };
 priv extern fn axiom_gguf_count(g: Ptr) -> u64 uses {};
@@ -68,7 +68,7 @@ impl Gguf {
     /// assert_eq(model.count(), 2);
     /// assert(model.get_tensor("bias").get(0, 0) == 0.0);
     /// ```
-    pub fn add_tensor(mut self, name: str, t: Tensor) -> unit {
+    pub fn add_tensor(mut self, name: str, t: Tensor) {
         axiom_gguf_add_tensor(self.raw, name, t);
     }
     /// Stores a Q4 copy under name, quantizing the input if necessary.
@@ -81,7 +81,7 @@ impl Gguf {
     /// assert_eq(stored.rows(), 2);
     /// assert_eq(stored.cols(), 32);
     /// ```
-    pub fn add_q4_tensor(mut self, name: str, t: Tensor) -> unit {
+    pub fn add_q4_tensor(mut self, name: str, t: Tensor) {
         axiom_gguf_add_q4_tensor(self.raw, name, t);
     }
     /// Inserts or replaces an unsigned metadata value.
@@ -92,7 +92,7 @@ impl Gguf {
     /// model.set_meta_u64("layers", 16);
     /// assert_eq(model.get_meta_u64("layers"), 16);
     /// ```
-    pub fn set_meta_u64(mut self, key: str, val: u64) -> unit {
+    pub fn set_meta_u64(mut self, key: str, val: u64) {
         axiom_gguf_set_meta_u64(self.raw, key, val);
     }
     /// Returns the metadata value or zero if the key is absent.

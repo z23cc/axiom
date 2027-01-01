@@ -17,7 +17,7 @@ impl JsonBuilder {
     ///
     /// ```axiom
     /// let builder = JsonBuilder.new();
-    /// assert(Str.eq(builder.finish(), "{}"));
+    /// assert(builder.finish() == "{}");
     /// ```
     pub fn new() -> JsonBuilder {
         new JsonBuilder { fields: "" }
@@ -28,15 +28,15 @@ impl JsonBuilder {
     /// ```axiom
     /// let mut builder = JsonBuilder.new();
     /// builder.add_raw("scores", "[8,13]");
-    /// assert(Str.eq(builder.finish(), "{\"scores\":[8,13]}"));
+    /// assert(builder.finish() == "{\"scores\":[8,13]}");
     /// ```
-    fn add_raw(mut self, key: str, encoded: str) -> unit {
+    fn add_raw(mut self, key: str, encoded: str) {
         let mut prefix: str = self.fields;
-        if Str.len(prefix) != 0 {
-            prefix = Str.concat(prefix, ",");
+        if prefix.len() != 0 {
+            prefix = f"{prefix},";
         }
-        let field: str = Str.concat(__jv_quote(key), Str.concat(":", encoded));
-        self.fields = Str.concat(prefix, field);
+        let field: str = f"{__jv_quote(key)}:{encoded}";
+        self.fields = f"{prefix}{field}";
     }
 
     /// Appends a string field, escaping both key and value.
@@ -45,9 +45,9 @@ impl JsonBuilder {
     /// let mut builder = JsonBuilder.new();
     /// builder.add_str("title", "A \"quote\"");
     /// let doc = json_value(builder.finish());
-    /// assert(Str.eq(json_as_str(json_field(doc, "title")), "A \"quote\""));
+    /// assert(json_as_str(json_field(doc, "title")) == "A \"quote\"");
     /// ```
-    pub fn add_str(mut self, key: str, value: str) -> unit {
+    pub fn add_str(mut self, key: str, value: str) {
         self.add_raw(key, __jv_quote(value));
     }
 
@@ -56,9 +56,9 @@ impl JsonBuilder {
     /// ```axiom
     /// let mut builder = JsonBuilder.new();
     /// builder.add_bool("archived", false);
-    /// assert(Str.eq(builder.finish(), "{\"archived\":false}"));
+    /// assert(builder.finish() == "{\"archived\":false}");
     /// ```
-    pub fn add_bool(mut self, key: str, value: bool) -> unit {
+    pub fn add_bool(mut self, key: str, value: bool) {
         if value {
             self.add_raw(key, "true");
         } else {
@@ -71,9 +71,9 @@ impl JsonBuilder {
     /// ```axiom
     /// let mut builder = JsonBuilder.new();
     /// builder.add_u64("count", 12);
-    /// assert(Str.eq(builder.finish(), "{\"count\":12}"));
+    /// assert(builder.finish() == "{\"count\":12}");
     /// ```
-    pub fn add_u64(mut self, key: str, value: u64) -> unit {
+    pub fn add_u64(mut self, key: str, value: u64) {
         self.add_raw(key, __json_u64_to_str(value));
     }
 
@@ -83,10 +83,10 @@ impl JsonBuilder {
     /// let mut builder = JsonBuilder.new();
     /// builder.add_u64("id", 7);
     /// builder.add_bool("active", true);
-    /// assert(Str.eq(builder.finish(), "{\"id\":7,\"active\":true}"));
+    /// assert(builder.finish() == "{\"id\":7,\"active\":true}");
     /// ```
     pub fn finish(self) -> str {
-        Str.concat("{", Str.concat(self.fields, "}"))
+        f"{{{self.fields}}}"
     }
 }
 
@@ -94,7 +94,7 @@ impl JsonBuilder {
 ///
 /// ```axiom
 /// let empty = json_builder();
-/// assert(Str.eq(json_finish(empty), "{}"));
+/// assert(json_finish(empty) == "{}");
 /// ```
 pub fn json_builder() -> JsonBuilder {
     JsonBuilder.new()
@@ -102,24 +102,24 @@ pub fn json_builder() -> JsonBuilder {
 
 /// Escapes text and encloses it in JSON string quotes.
 fn __jv_quote(s: str) -> str {
-    Str.concat("\"", Str.concat(Json.escape(s), "\""))
+    f"\"{Json.escape(s)}\""
 }
 
 /// Returns a builder with one more quoted key and pre-encoded value.
 fn __jv_add(b: JsonBuilder, key: str, encoded: str) -> JsonBuilder {
     let mut prefix: str = b.fields;
-    if Str.len(prefix) != 0 {
-        prefix = Str.concat(prefix, ",");
+    if prefix.len() != 0 {
+        prefix = f"{prefix},";
     }
-    let field: str = Str.concat(__jv_quote(key), Str.concat(":", encoded));
-    new JsonBuilder { fields: Str.concat(prefix, field) }
+    let field: str = f"{__jv_quote(key)}:{encoded}";
+    new JsonBuilder { fields: f"{prefix}{field}" }
 }
 
 /// Returns a builder with an escaped string field appended.
 ///
 /// ```axiom
 /// let row = json_add_str(json_builder(), "note", "a\nb");
-/// assert(Str.eq(json_finish(row), "{\"note\":\"a\\nb\"}"));
+/// assert(json_finish(row) == "{\"note\":\"a\\nb\"}");
 /// ```
 pub fn json_add_str(b: JsonBuilder, key: str, value: str) -> JsonBuilder {
     __jv_add(b, key, __jv_quote(value))
@@ -129,7 +129,7 @@ pub fn json_add_str(b: JsonBuilder, key: str, value: str) -> JsonBuilder {
 ///
 /// ```axiom
 /// let row = json_add_bool(json_builder(), "ready", true);
-/// assert(Str.eq(json_finish(row), "{\"ready\":true}"));
+/// assert(json_finish(row) == "{\"ready\":true}");
 /// ```
 pub fn json_add_bool(b: JsonBuilder, key: str, value: bool) -> JsonBuilder {
     if value {
@@ -142,7 +142,7 @@ pub fn json_add_bool(b: JsonBuilder, key: str, value: bool) -> JsonBuilder {
 ///
 /// ```axiom
 /// let row = json_add_u64(json_builder(), "page", 2);
-/// assert(Str.eq(json_finish(row), "{\"page\":2}"));
+/// assert(json_finish(row) == "{\"page\":2}");
 /// ```
 pub fn json_add_u64(b: JsonBuilder, key: str, value: u64) -> JsonBuilder {
     __jv_add(b, key, __json_u64_to_str(value))
@@ -153,10 +153,10 @@ pub fn json_add_u64(b: JsonBuilder, key: str, value: u64) -> JsonBuilder {
 /// ```axiom
 /// let row = json_add_str(json_builder(), "name", "Ada");
 /// let text = json_finish(json_add_u64(row, "id", 4));
-/// assert(Str.eq(text, "{\"name\":\"Ada\",\"id\":4}"));
+/// assert(text == "{\"name\":\"Ada\",\"id\":4}");
 /// ```
 pub fn json_finish(b: JsonBuilder) -> str {
-    Str.concat("{", Str.concat(b.fields, "}"))
+    f"{{{b.fields}}}"
 }
 
 // Empty text is never a JSON token, including for null and the empty string.
@@ -175,13 +175,13 @@ pub struct JsonValue {
 /// assert(!json_valid(json_value("3 5")));
 /// ```
 pub fn json_value(s: str) -> JsonValue {
-    let n: u64 = Str.len(s);
+    let n: u64 = s.len();
     let start: u64 = __json_skip_ws(s, 0, n);
     let end: u64 = __json_skip_value(s, start, n, 0);
     if end > n || __json_skip_ws(s, end, n) != n {
         return new JsonValue { raw: "" };
     }
-    new JsonValue { raw: Str.slice(s, start, end) }
+    new JsonValue { raw: s.slice(start, end) }
 }
 
 /// Distinguishes a present JSON token, including null, from a failed parse or lookup.
@@ -192,7 +192,7 @@ pub fn json_value(s: str) -> JsonValue {
 /// assert(!json_valid(json_field(doc, "missing")));
 /// ```
 pub fn json_valid(v: JsonValue) -> bool {
-    Str.len(v.raw) != 0
+    v.raw.len() != 0
 }
 
 /// Checks for either boolean literal.
@@ -202,7 +202,7 @@ pub fn json_valid(v: JsonValue) -> bool {
 /// assert(!json_is_bool(json_value("\"false\"")));
 /// ```
 pub fn json_is_bool(v: JsonValue) -> bool {
-    Str.eq(v.raw, "true") || Str.eq(v.raw, "false")
+    v.raw == "true" || v.raw == "false"
 }
 
 /// Returns true only for the literal true. Use json_is_bool to distinguish false from
@@ -214,7 +214,7 @@ pub fn json_is_bool(v: JsonValue) -> bool {
 /// assert(!json_as_bool(json_value("1")));
 /// ```
 pub fn json_as_bool(v: JsonValue) -> bool {
-    Str.eq(v.raw, "true")
+    v.raw == "true"
 }
 
 /// Checks for an unsigned decimal integer in range, excluding signs, fractions and
@@ -238,7 +238,7 @@ pub fn json_is_u64(v: JsonValue) -> bool {
 /// ```
 pub fn json_as_u64(v: JsonValue) -> u64 {
     if json_is_u64(v) {
-        return Str.to_u64(v.raw);
+        return v.raw.parse_u64().unwrap_or(0);
     }
     0
 }
@@ -251,11 +251,11 @@ pub fn json_as_u64(v: JsonValue) -> u64 {
 /// assert(!json_is_str(json_value("null")));
 /// ```
 pub fn json_is_str(v: JsonValue) -> bool {
-    let n: u64 = Str.len(v.raw);
-    if n < 2 || Str.byte_at(v.raw, 0) != 34 {
+    let n: u64 = v.raw.len();
+    if n < 2 || v.raw.byte_at_or(0, 0) != 34 {
         return false;
     }
-    Str.len(__json_decode_str(v.raw, 0, n)) != 0
+    __json_decode_str(v.raw, 0, n).len() != 0
 }
 
 /// Decodes escapes and removes quotes. An undecodable or non-string token yields empty
@@ -263,28 +263,28 @@ pub fn json_is_str(v: JsonValue) -> bool {
 ///
 /// ```axiom
 /// let text = json_value("\"first\\nsecond\"");
-/// assert(Str.eq(json_as_str(text), "first\nsecond"));
+/// assert(json_as_str(text) == "first\nsecond");
 /// ```
 pub fn json_as_str(v: JsonValue) -> str {
-    let n: u64 = Str.len(v.raw);
-    if n < 2 || Str.byte_at(v.raw, 0) != 34 {
+    let n: u64 = v.raw.len();
+    if n < 2 || v.raw.byte_at_or(0, 0) != 34 {
         return "";
     }
     let decoded: str = __json_decode_str(v.raw, 0, n);
-    if Str.len(decoded) == 0 {
+    if decoded.len() == 0 {
         return "";
     }
-    Str.slice(decoded, 1, Str.len(decoded) - 1)
+    decoded.slice(1, decoded.len() - 1)
 }
 
 // The root scan already checked each delimiter and the entire suffix.
 /// Scans a validated container for a decoded object key or zero-based array position.
 fn __jv_child(s: str, object: bool, key: str, index: u64) -> JsonValue {
-    let n: u64 = Str.len(s);
+    let n: u64 = s.len();
     if n < 2 {
         return new JsonValue { raw: "" };
     }
-    let first: u64 = Str.byte_at(s, 0);
+    let first: u64 = s.byte_at_or(0, 0);
     if (object && first != 123) || (!object && first != 91) {
         return new JsonValue { raw: "" };
     }
@@ -296,19 +296,19 @@ fn __jv_child(s: str, object: bool, key: str, index: u64) -> JsonValue {
             let after: u64 = __json_skip_string(s, p, n);
             let decoded: str = __json_decode_str(s, p, after);
             hit = false;
-            if Str.len(decoded) >= 2 {
-                hit = Str.eq(Str.slice(decoded, 1, Str.len(decoded) - 1), key);
+            if decoded.len() >= 2 {
+                hit = decoded.slice(1, decoded.len() - 1) == key;
             }
             let colon: u64 = __json_skip_ws(s, after, n);
             p = __json_skip_ws(s, colon + 1, n);
         }
         let end: u64 = __json_skip_value(s, p, n, 0);
         if hit {
-            return new JsonValue { raw: Str.slice(s, p, end) };
+            return new JsonValue { raw: s.slice(p, end) };
         }
         let sep: u64 = __json_skip_ws(s, end, n);
         p = __json_skip_ws(s, sep + 1, n);
-        i = i + 1;
+        i += 1;
     }
     new JsonValue { raw: "" }
 }
@@ -350,9 +350,9 @@ pub enum JsonReadError { InvalidDocument, Missing, ExpectedU64, ExpectedBool, Ex
 pub fn json_parse_value(text: str) -> Result<JsonValue, JsonReadError> {
     let value = json_value(text);
     if !json_valid(value) {
-        return new Result<JsonValue, JsonReadError>.Err { error: JsonReadError.InvalidDocument };
+        return Err(JsonReadError.InvalidDocument);
     }
-    new Result<JsonValue, JsonReadError>.Ok { value: value }
+    Ok(value)
 }
 
 /// Reads an unsigned integer or reports Missing for an invalid value and ExpectedU64 for
@@ -365,12 +365,12 @@ pub fn json_parse_value(text: str) -> Result<JsonValue, JsonReadError> {
 /// ```
 pub fn json_read_u64(v: JsonValue) -> Result<u64, JsonReadError> {
     if !json_valid(v) {
-        return new Result<u64, JsonReadError>.Err { error: JsonReadError.Missing };
+        return Err(JsonReadError.Missing);
     }
     if !json_is_u64(v) {
-        return new Result<u64, JsonReadError>.Err { error: JsonReadError.ExpectedU64 };
+        return Err(JsonReadError.ExpectedU64);
     }
-    new Result<u64, JsonReadError>.Ok { value: json_as_u64(v) }
+    Ok(json_as_u64(v))
 }
 
 /// Reads a boolean or reports Missing for an invalid value and ExpectedBool for other
@@ -382,12 +382,12 @@ pub fn json_read_u64(v: JsonValue) -> Result<u64, JsonReadError> {
 /// ```
 pub fn json_read_bool(v: JsonValue) -> Result<bool, JsonReadError> {
     if !json_valid(v) {
-        return new Result<bool, JsonReadError>.Err { error: JsonReadError.Missing };
+        return Err(JsonReadError.Missing);
     }
     if !json_is_bool(v) {
-        return new Result<bool, JsonReadError>.Err { error: JsonReadError.ExpectedBool };
+        return Err(JsonReadError.ExpectedBool);
     }
-    new Result<bool, JsonReadError>.Ok { value: json_as_bool(v) }
+    Ok(json_as_bool(v))
 }
 
 /// Reads decoded text or reports Missing for an invalid value and ExpectedStr for other
@@ -395,15 +395,15 @@ pub fn json_read_bool(v: JsonValue) -> Result<bool, JsonReadError> {
 ///
 /// ```axiom
 /// let empty = json_read_str(json_value("\"\""));
-/// assert(Str.eq(empty.unwrap_or("missing"), ""));
+/// assert(empty.unwrap_or("missing") == "");
 /// assert(json_read_str(json_value("null")).is_err());
 /// ```
 pub fn json_read_str(v: JsonValue) -> Result<str, JsonReadError> {
     if !json_valid(v) {
-        return new Result<str, JsonReadError>.Err { error: JsonReadError.Missing };
+        return Err(JsonReadError.Missing);
     }
     if !json_is_str(v) {
-        return new Result<str, JsonReadError>.Err { error: JsonReadError.ExpectedStr };
+        return Err(JsonReadError.ExpectedStr);
     }
-    new Result<str, JsonReadError>.Ok { value: json_as_str(v) }
+    Ok(json_as_str(v))
 }

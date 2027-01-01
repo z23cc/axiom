@@ -1,8 +1,8 @@
 module std_kv
 
 priv extern fn axiom_kv_new(max_seq: u64, head_dim: u64) -> Ptr uses {};
-priv extern fn axiom_kv_drop(kv: Ptr) -> unit uses {};
-priv extern fn axiom_kv_append(kv: Ptr, k: Tensor, v: Tensor) -> unit uses {};
+priv extern fn axiom_kv_drop(kv: Ptr) uses {};
+priv extern fn axiom_kv_append(kv: Ptr, k: Tensor, v: Tensor) uses {};
 priv extern fn axiom_kv_len(kv: Ptr) -> u64 uses {};
 priv extern fn axiom_kv_attend(kv: Ptr, q: Tensor) -> Tensor uses {};
 
@@ -15,8 +15,9 @@ fn __kv_u64_to_str(n: u64) -> str {
     let mut out: str = "";
     while x > 0 {
         let d: u64 = x % 10;
-        out = Str.concat(Str.slice("0123456789", d, d + 1), out);
-        x = x / 10;
+        let digit = "0123456789".slice(d, d + 1);
+        out = f"{digit}{out}";
+        x /= 10;
     }
     out
 }
@@ -70,7 +71,7 @@ impl KvCache {
     /// cache.append(keys, values);
     /// assert_eq(cache.len(), 2);
     /// ```
-    pub fn append(mut self, k: Tensor, v: Tensor) -> unit {
+    pub fn append(mut self, k: Tensor, v: Tensor) {
         axiom_kv_append(self.raw, k, v);
     }
     /// Counts stored key-value pairs.
@@ -174,32 +175,32 @@ impl KvStore {
     /// let mut settings = KvStore.new();
     /// settings.set("theme", "light");
     /// settings.set("theme", "dark");
-    /// assert_eq(Str.eq(settings.get("theme"), "dark"), true);
+    /// assert_eq(settings.get("theme") == "dark", true);
     /// ```
-    pub fn set(mut self, key: str, value: str) -> unit {
-        self.store.set(key, value);
+    pub fn set(mut self, key: str, value: str) {
+        self.store[key] = value;
     }
     /// Reads the stored string. Use get_or to specify a fallback for absent keys.
     ///
     /// ```axiom
     /// let mut profile = KvStore.new();
     /// profile.set("name", "Ada");
-    /// assert_eq(Str.eq(profile.get("name"), "Ada"), true);
+    /// assert_eq(profile.get("name") == "Ada", true);
     /// ```
     pub fn get(self, key: str) -> str {
-        self.store.get(key)
+        self.store.get_or(key, "")
     }
     /// Returns default_val only when key is absent. An empty stored string is preserved.
     ///
     /// ```axiom
     /// let mut profile = KvStore.new();
-    /// assert_eq(Str.eq(profile.get_or("bio", "unknown"), "unknown"), true);
+    /// assert_eq(profile.get_or("bio", "unknown") == "unknown", true);
     /// profile.set("bio", "");
-    /// assert_eq(Str.eq(profile.get_or("bio", "unknown"), ""), true);
+    /// assert_eq(profile.get_or("bio", "unknown") == "", true);
     /// ```
     pub fn get_or(self, key: str, default_val: str) -> str {
         if self.store.has(key) {
-            self.store.get(key)
+            self.store.get_or(key, "")
         } else {
             default_val
         }
@@ -209,10 +210,10 @@ impl KvStore {
     /// ```axiom
     /// let mut settings = KvStore.new();
     /// settings.set_u64("port", 8080);
-    /// assert_eq(Str.eq(settings.get("port"), "8080"), true);
+    /// assert_eq(settings.get("port") == "8080", true);
     /// ```
-    pub fn set_u64(mut self, key: str, value: u64) -> unit {
-        self.store.set(key, __kv_u64_to_str(value));
+    pub fn set_u64(mut self, key: str, value: u64) {
+        self.store[key] = __kv_u64_to_str(value);
     }
     /// Parses the stored text with Str.to_u64 or returns zero for a missing key.
     ///
@@ -224,7 +225,7 @@ impl KvStore {
     /// ```
     pub fn get_u64(self, key: str) -> u64 {
         if self.store.has(key) {
-            Str.to_u64(self.store.get(key))
+            self.store.get_or(key, "").parse_u64().unwrap_or(0)
         } else {
             0
         }
@@ -240,12 +241,12 @@ impl KvStore {
     /// ```
     pub fn incr(mut self, key: str, delta: u64) -> u64 {
         let cur: u64 = if self.store.has(key) {
-            Str.to_u64(self.store.get(key))
+            self.store.get_or(key, "").parse_u64().unwrap_or(0)
         } else {
             0
         };
         let next: u64 = cur + delta;
-        self.store.set(key, __kv_u64_to_str(next));
+        self.store[key] = __kv_u64_to_str(next);
         next
     }
     /// Reports whether key exists, including keys with empty values.

@@ -1,5 +1,5 @@
 use super::*;
-use crate::parser::parse_module;
+use crate::stdlib::parse_linked as parse_module;
 
 fn lower(source: &str) -> SsaFn {
     let module = parse_module(source).unwrap();

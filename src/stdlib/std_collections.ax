@@ -46,7 +46,7 @@ impl U64Set {
         /// ```
     pub fn insert(mut self, key: u64) -> bool {
         if self.keys.has(key) { return false; }
-        self.keys.set(key, 1);
+        self.keys[key] = 1;
         true
     }
 
@@ -108,7 +108,7 @@ impl StrSet {
         /// ```
     pub fn insert(mut self, key: str) -> bool {
         if self.keys.has(key) { return false; }
-        self.keys.set(key, 1);
+        self.keys[key] = 1;
         true
     }
 
@@ -170,14 +170,14 @@ impl Deque {
     /// assert_eq(queue.pop_front().unwrap_or(0), 1);
     /// assert_eq(queue.pop_back().unwrap_or(0), 4);
     /// ```
-    fn make_room(mut self) -> unit {
+    fn make_room(mut self) {
         if self.count == self.slots.len() {
             // Move the wrapped prefix to the new half, keeping head fixed.
             let mut i: u64 = 0;
             while i < self.count {
-                let x = if i < self.head { self.slots.get(i) } else { 0 };
+                let x = if i < self.head { self.slots[i] } else { 0 };
                 self.slots.push(x);
-                i = i + 1;
+                i += 1;
             }
         }
     }
@@ -190,11 +190,11 @@ impl Deque {
         /// assert_eq(queue.pop_front().unwrap_or(0), 2);
         /// assert_eq(queue.pop_front().unwrap_or(0), 5);
         /// ```
-    pub fn push_back(mut self, x: u64) -> unit {
+    pub fn push_back(mut self, x: u64) {
         self.make_room();
         let i = (self.head + self.count) % self.slots.len();
-        self.slots.set(i, x);
-        self.count = self.count + 1;
+        self.slots[i] = x;
+        self.count += 1;
     }
 
     /// Prepends `x` before the current first element.
@@ -204,12 +204,12 @@ impl Deque {
         /// queue.push_front(2);
         /// assert_eq(queue.pop_front().unwrap_or(0), 2);
         /// ```
-    pub fn push_front(mut self, x: u64) -> unit {
+    pub fn push_front(mut self, x: u64) {
         self.make_room();
         let n = self.slots.len();
         self.head = (self.head + n - 1) % n;
-        self.slots.set(self.head, x);
-        self.count = self.count + 1;
+        self.slots[self.head] = x;
+        self.count += 1;
     }
 
     /// Removes and returns the first element, or returns `None` if empty.
@@ -220,11 +220,11 @@ impl Deque {
         /// assert(queue.pop_front().is_none());
         /// ```
     pub fn pop_front(mut self) -> Option<u64> {
-        if self.count == 0 { return Option<u64>.None; }
-        let x = self.slots.get(self.head);
+        if self.count == 0 { return None; }
+        let x = self.slots[self.head];
         self.head = (self.head + 1) % self.slots.len();
-        self.count = self.count - 1;
-        new Option<u64>.Some { value: x }
+        self.count -= 1;
+        Some(x)
     }
 
     /// Removes and returns the last element, or returns `None` if empty.
@@ -237,10 +237,10 @@ impl Deque {
         /// assert(queue.pop_back().is_none());
         /// ```
     pub fn pop_back(mut self) -> Option<u64> {
-        if self.count == 0 { return Option<u64>.None; }
-        self.count = self.count - 1;
+        if self.count == 0 { return None; }
+        self.count -= 1;
         let i = (self.head + self.count) % self.slots.len();
-        new Option<u64>.Some { value: self.slots.get(i) }
+        Some(self.slots[i])
     }
 }
 
@@ -256,7 +256,7 @@ impl MinHeap {
         /// assert(heap.peek().is_none());
         /// ```
     pub fn new() -> MinHeap {
-        new MinHeap { data: Vec<u64>.new() }
+        new MinHeap { data: [] }
     }
 
     /// Counts all entries, including duplicates.
@@ -279,8 +279,8 @@ impl MinHeap {
         /// assert_eq(heap.len(), 2);
         /// ```
     pub fn peek(self) -> Option<u64> {
-        if self.data.len() == 0 { return Option<u64>.None; }
-        new Option<u64>.Some { value: self.data.get(0) }
+        if self.data.len() == 0 { return None; }
+        Some(self.data[0])
     }
 
     /// Inserts one occurrence of `x` and restores heap order.
@@ -291,17 +291,17 @@ impl MinHeap {
         /// heap.push(4);
         /// assert_eq(heap.pop().unwrap_or(0), 2);
         /// ```
-    pub fn push(mut self, x: u64) -> unit {
+    pub fn push(mut self, x: u64) {
         let mut i = self.data.len();
         self.data.push(x);
         while i > 0 {
             let parent = (i - 1) / 2;
-            let p = self.data.get(parent);
+            let p = self.data[parent];
             if p <= x { break; }
-            self.data.set(i, p);
+            self.data[i] = p;
             i = parent;
         }
-        self.data.set(i, x);
+        self.data[i] = x;
     }
 
     /// Removes one occurrence of the minimum and returns it, or returns `None` if empty.
@@ -314,25 +314,25 @@ impl MinHeap {
         /// assert(heap.pop().is_none());
         /// ```
     pub fn pop(mut self) -> Option<u64> {
-        if self.data.len() == 0 { return Option<u64>.None; }
-        let root = self.data.get(0);
+        if self.data.len() == 0 { return None; }
+        let root = self.data[0];
         let last = self.data.pop();
         let n = self.data.len();
         let mut i: u64 = 0;
         while i < n / 2 {
             let mut child = 2 * i + 1;
             if child + 1 < n {
-                if self.data.get(child + 1) < self.data.get(child) {
-                    child = child + 1;
+                if self.data[child + 1] < self.data[child] {
+                    child += 1;
                 }
             }
-            let x = self.data.get(child);
+            let x = self.data[child];
             if last <= x { break; }
-            self.data.set(i, x);
+            self.data[i] = x;
             i = child;
         }
-        if n > 0 { self.data.set(i, last); }
-        new Option<u64>.Some { value: root }
+        if n > 0 { self.data[i] = last; }
+        Some(root)
     }
 }
 
@@ -346,10 +346,10 @@ impl MinHeap {
 pub fn binary_search(values: Vec<u64>, key: u64) -> Option<u64>
     ensures |r| {
         match r {
-            Option<u64>.Some as hit => hit.value < values.len()
-                && values.get(hit.value) == key
-                && (hit.value == 0 || values.get(hit.value - 1) < key),
-            Option<u64>.None => true,
+            Some(hit) => hit < values.len()
+                && values[hit] == key
+                && (hit == 0 || values[hit - 1] < key),
+            None => true,
         }
     }
 {
@@ -357,18 +357,18 @@ pub fn binary_search(values: Vec<u64>, key: u64) -> Option<u64>
     let mut hi = values.len();
     while lo < hi
         invariant { lo <= hi && hi <= values.len() }
-        invariant { lo == 0 || values.get(lo - 1) < key }
+        invariant { lo == 0 || values[lo - 1] < key }
         decreases { hi - lo }
     {
         let mid = lo + (hi - lo) / 2;
-        if values.get(mid) < key {
+        if values[mid] < key {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
     if lo < values.len() {
-        if values.get(lo) == key { return new Option<u64>.Some { value: lo }; }
+        if values[lo] == key { return Some(lo); }
     }
-    Option<u64>.None
+    None
 }

@@ -2,8 +2,8 @@
 //! range that it has at that place, and no operation that loses its check may overflow.
 
 use super::*;
-use crate::parser::parse_module;
 use crate::runtime::{Interpreter, Value};
+use crate::stdlib::parse_linked as parse_module;
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug)]

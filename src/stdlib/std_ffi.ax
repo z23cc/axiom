@@ -1,7 +1,7 @@
 module std_ffi
 
 priv extern fn malloc(size: u64) -> Ptr;
-priv extern fn free(ptr: Ptr) -> unit;
+priv extern fn free(ptr: Ptr);
 
 /// Owns a C allocation and records its requested size in bytes. Keep the owner alive
 /// while foreign code borrows the pointer.
@@ -33,5 +33,5 @@ impl Drop for OwnedBuffer {
 /// assert_eq(buffer.size, 16);
 /// ```
 pub fn alloc_buffer(size: u64) -> OwnedBuffer uses { Ffi } {
-    new OwnedBuffer { raw: sanitize(malloc(size)), size: size }
+    new OwnedBuffer { raw: sanitize(malloc(size)), size }
 }

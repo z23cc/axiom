@@ -18,7 +18,7 @@ impl Codec {
         let mut x: u64 = value;
         while x >= 128 {
             out.push((x & 127) | 128);
-            x = x >> 7;
+            x >>= 7;
         }
         out.push(x);
         out
@@ -39,18 +39,18 @@ impl Codec {
             let b = input.get(i);
             // The tenth group has just one payload bit left and cannot continue.
             if (i == 9 && b > 1) || (i > 0 && b == 0) {
-                return new Result<u64, BytesError>.Err { error: new BytesError { offset: i } };
+                return Err(new BytesError { offset: i });
             }
-            value = value | ((b & 127) << (7 * i));
-            i = i + 1;
+            value |= ((b & 127) << (7 * i));
+            i += 1;
             if b < 128 {
                 if i != n {
-                    return new Result<u64, BytesError>.Err { error: new BytesError { offset: i } };
+                    return Err(new BytesError { offset: i });
                 }
-                return new Result<u64, BytesError>.Ok { value: value };
+                return Ok(value);
             }
         }
-        new Result<u64, BytesError>.Err { error: new BytesError { offset: n } }
+        Err(new BytesError { offset: n })
     }
 
     /// Maps 0, −1, 1, −2 and so on to consecutive unsigned integers starting at zero.
@@ -85,10 +85,10 @@ impl Codec {
                 out.push(b);
             } else {
                 out.push(37);
-                out.push(Str.byte_at("0123456789ABCDEF", b >> 4));
-                out.push(Str.byte_at("0123456789ABCDEF", b & 15));
+                out.push("0123456789ABCDEF".byte_at_or(b >> 4, 0));
+                out.push("0123456789ABCDEF".byte_at_or(b & 15, 0));
             }
-            i = i + 1;
+            i += 1;
         }
         out
     }
@@ -98,8 +98,8 @@ impl Codec {
     /// ```axiom
     /// let decoded = Codec.url_decode(Bytes.from_str("a+b%20c"));
     /// assert(match decoded {
-    ///     Result<Bytes, BytesError>.Ok as data => data.value.eq(Bytes.from_str("a+b c")),
-    ///     Result<Bytes, BytesError>.Err(_) => false,
+    ///     Ok(data) => data.eq(Bytes.from_str("a+b c")),
+    ///     Err(_) => false,
     /// });
     /// assert(Codec.url_decode(Bytes.from_str("%G0")).is_err());
     /// ```
@@ -111,22 +111,22 @@ impl Codec {
             let b = input.get(i);
             if b == 37 {
                 if n - i < 3 {
-                    return new Result<Bytes, BytesError>.Err { error: new BytesError { offset: n } };
+                    return Err(new BytesError { offset: n });
                 }
                 let hi = __codec_hex(input.get(i + 1));
                 let lo = __codec_hex(input.get(i + 2));
                 if hi == 16 || lo == 16 {
                     let pos = if hi == 16 { i + 1 } else { i + 2 };
-                    return new Result<Bytes, BytesError>.Err { error: new BytesError { offset: pos } };
+                    return Err(new BytesError { offset: pos });
                 }
                 out.push((hi << 4) | lo);
-                i = i + 2;
+                i += 2;
             } else {
                 out.push(b);
             }
-            i = i + 1;
+            i += 1;
         }
-        new Result<Bytes, BytesError>.Ok { value: out }
+        Ok(out)
     }
 
     /// Encodes one field without a delimiter. Fields containing commas, quotes, CR or LF
@@ -144,7 +144,7 @@ impl Codec {
                 quote = true;
                 break;
             }
-            i = i + 1;
+            i += 1;
         }
         let mut out = Bytes.with_capacity(input.len());
         if quote { out.push(34); }
@@ -153,7 +153,7 @@ impl Codec {
             let b = input.get(i);
             if b == 34 { out.push(34); }
             out.push(b);
-            i = i + 1;
+            i += 1;
         }
         if quote { out.push(34); }
         out
@@ -169,8 +169,8 @@ impl Codec {
     pub fn csv_decode(input: Bytes) -> Result<Csv, BytesError> {
         let n = input.len();
         let mut data = Bytes.with_capacity(n);
-        let mut fields = Vec.new();
-        let mut rows = Vec.new();
+        let mut fields: Vec<u64> = [];
+        let mut rows: Vec<u64> = [];
         fields.push(0);
         rows.push(0);
         let mut i: u64 = 0;
@@ -178,13 +178,13 @@ impl Codec {
             let mut quoted = false;
             if input.get(i) == 34 {
                 quoted = true;
-                i = i + 1;
+                i += 1;
             }
             while i < n {
                 let b = input.get(i);
                 if quoted {
                     if b == 34 {
-                        i = i + 1;
+                        i += 1;
                         if i == n || input.get(i) != 34 {
                             quoted = false;
                             break;
@@ -193,14 +193,14 @@ impl Codec {
                 } else {
                     if b == 44 || b == 10 || b == 13 { break; }
                     if b == 34 {
-                        return new Result<Csv, BytesError>.Err { error: new BytesError { offset: i } };
+                        return Err(new BytesError { offset: i });
                     }
                 }
                 data.push(b);
-                i = i + 1;
+                i += 1;
             }
             if quoted {
-                return new Result<Csv, BytesError>.Err { error: new BytesError { offset: n } };
+                return Err(new BytesError { offset: n });
             }
             fields.push(data.len());
             if i == n {
@@ -209,7 +209,7 @@ impl Codec {
             }
             let sep = input.get(i);
             if sep == 44 {
-                i = i + 1;
+                i += 1;
                 if i == n {
                     fields.push(data.len());
                     rows.push(fields.len() - 1);
@@ -217,19 +217,19 @@ impl Codec {
             } else {
                 if sep == 13 {
                     if i + 1 == n || input.get(i + 1) != 10 {
-                        return new Result<Csv, BytesError>.Err { error: new BytesError { offset: i } };
+                        return Err(new BytesError { offset: i });
                     }
-                    i = i + 1;
+                    i += 1;
                 } else {
                     if sep != 10 {
-                        return new Result<Csv, BytesError>.Err { error: new BytesError { offset: i } };
+                        return Err(new BytesError { offset: i });
                     }
                 }
                 rows.push(fields.len() - 1);
-                i = i + 1;
+                i += 1;
             }
         }
-        new Result<Csv, BytesError>.Ok { value: new Csv { data: data, fields: fields, row_offsets: rows } }
+        Ok(new Csv { data, fields, row_offsets: rows })
     }
 }
 
@@ -246,8 +246,8 @@ impl Csv {
     /// ```axiom
     /// let records = Codec.csv_decode(Bytes.from_str("red\nblue\n"));
     /// assert(match records {
-    ///     Result<Csv, BytesError>.Ok as csv => csv.value.rows() == 2,
-    ///     Result<Csv, BytesError>.Err(_) => false,
+    ///     Ok(csv) => csv.rows() == 2,
+    ///     Err(_) => false,
     /// });
     /// ```
     pub fn rows(self) -> u64 {
@@ -258,28 +258,28 @@ impl Csv {
     /// ```axiom
     /// let records = Codec.csv_decode(Bytes.from_str("red,blue\ngreen"));
     /// assert(match records {
-    ///     Result<Csv, BytesError>.Ok as csv => csv.value.cols(0) == 2 && csv.value.cols(1) == 1,
-    ///     Result<Csv, BytesError>.Err(_) => false,
+    ///     Ok(csv) => csv.cols(0) == 2 && csv.cols(1) == 1,
+    ///     Err(_) => false,
     /// });
     /// ```
     pub fn cols(self, row: u64) -> u64 {
         if row >= self.rows() { return 0; }
-        self.row_offsets.get(row + 1) - self.row_offsets.get(row)
+        self.row_offsets[row + 1] - self.row_offsets[row]
     }
 
     /// Copies the decoded field bytes. Missing coordinates give `None`, while an empty field gives `Some` with zero bytes.
     /// ```axiom
     /// let records = Codec.csv_decode(Bytes.from_str("red,"));
     /// assert(match records {
-    ///     Result<Csv, BytesError>.Ok as csv =>
-    ///         csv.value.field(0, 1).is_some() && csv.value.field(0, 2).is_none(),
-    ///     Result<Csv, BytesError>.Err(_) => false,
+    ///     Ok(csv) =>
+    ///         csv.field(0, 1).is_some() && csv.field(0, 2).is_none(),
+    ///     Err(_) => false,
     /// });
     /// ```
     pub fn field(self, row: u64, col: u64) -> Option<Bytes> {
-        if col >= self.cols(row) { return Option<Bytes>.None; }
-        let i = self.row_offsets.get(row) + col;
-        new Option<Bytes>.Some { value: self.data.slice(self.fields.get(i), self.fields.get(i + 1)) }
+        if col >= self.cols(row) { return None; }
+        let i = self.row_offsets[row] + col;
+        Some(self.data.slice(self.fields[i], self.fields[i + 1]))
     }
 }
 
