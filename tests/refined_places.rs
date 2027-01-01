@@ -974,7 +974,14 @@ fn a_proof_knows_the_condition_of_a_field_that_every_caller_meets() {
         let test = format!(
             "{FIELDS}{function} fn main() -> u64 {{ 0 }}
              test \"wrong\" {{ let mut x = 1; while x < {wrong} {{ x = x * 2; }} {}; }}",
-            call.replace('X', "x")
+            call.replace(
+                'X',
+                if name == "S.f" {
+                    "I64.from_bits(x)"
+                } else {
+                    "x"
+                }
+            )
         );
         let (out, err) = support::cli(&test, &["test"], 1);
         let out = out + &err;

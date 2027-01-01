@@ -36,8 +36,8 @@ const SUMS: &str = r#"
          .fold(18446744073709551612, |a, y| a +% y)
     }
     fn signed(n: u64) -> i64 {
-        let mut v = Vec.with_capacity(n);
-        for i in 0..n { v.push(i -% 7); }
+        let mut v = Vec<i64>.with_capacity(n);
+        for i in 0..n { v.push(I64.from_bits(i) -% 7); }
         v.filter(|x| x < -1).map(|x| x *% -3 +% 1).fold(-7, |a, y| a +% y)
     }
     fn consecutive(n: u64) -> u64 {

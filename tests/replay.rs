@@ -768,7 +768,7 @@ fn a_large_seed_or_number_does_not_overflow_the_inputs() {
     };
     let number = format!(
         "module large\nfn f(x: u64) -> u64 ensures |r| {{ r == x }} {{ let big = {}; x }}",
-        i128::MAX
+        u64::MAX
     );
     // The seed of the last case.
     let last = "0x61c8905680b583ec";

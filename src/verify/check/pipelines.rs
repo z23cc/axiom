@@ -53,7 +53,9 @@ impl Checker<'_> {
         expected: Option<&TypeExpr>,
         in_contract: bool,
     ) -> TypeExpr {
+        let around = self.enter_blocks(e);
         let ty = self.check_expr_or_pipeline(e, f, active_tier, env, expected, in_contract);
+        self.in_transit = around;
         self.check_dropped(e, &ty, f, env);
         let wanted = expected.map(|ty| match self.resolve_alias(ty) {
             TypeExpr::Tainted(inner) => self.resolve_alias(inner),

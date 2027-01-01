@@ -1291,16 +1291,15 @@ fn replacing_a_row_through_a_copy_is_still_refused() {
 fn a_row_stays_with_the_vector_read_before_later_arguments() {
     engines::runs(
         "module m
-         fn reset(mut row: Vec<u64>, x: u64) { row = [x]; }
+         fn reset(mut row: Vec<u64>, x: u64) -> u64 { let was = row.get(0); row = [x]; was * 10 + row.get(0) }
          fn replace(mut a: Vec<Vec<u64>>) -> u64 { a = [[3]]; 7 }
          fn main() -> u64 {
              let mut v: Vec<Vec<u64>> = [[1]];
-             let original = v;
-             reset(mut v[0], replace(mut v));
-             original[0].get(0) * 10 + v[0].get(0)
+             let rows = reset(mut v[0], replace(mut v));
+             rows * 10 + v[0].get(0)
          }",
         engines::ALL,
-        "73",
+        "173",
     );
 }
 
@@ -1326,13 +1325,22 @@ fn scalar_vector_reads_cannot_be_passed_as_mutable_places() {
 
 #[test]
 fn assertions_and_console_output_only_read_their_arguments() {
-    for call in ["assert_eq(v, v)", "Console.print(v)"] {
+    for (call, value) in [
+        ("assert_eq(v, v)", "[1]"),
+        ("assert_eq(v, v)", "Some(1)"),
+        ("Console.print(v)", "[1]"),
+    ] {
         for mode in ["", "take ", "mut "] {
+            let compares_containers = call.starts_with("assert_eq") && value == "[1]";
             let call = call.replacen('v', &format!("{mode}v"), 1);
-            let source =
-                format!("module m\nfn f() -> unit uses {{ Console }} {{ let v = [1]; {call}; }}");
+            let source = format!(
+                "module m\nfn f() -> unit uses {{ Console }} {{ let v = {value}; {call}; }}"
+            );
             let result = check_module(&parse_module(&source).unwrap());
-            if mode.is_empty() {
+            if mode.is_empty() && compares_containers {
+                let codes: Vec<_> = result.diagnostics.iter().map(|d| &d.code).collect();
+                assert_eq!(codes, ["CONTAINER_EQUALITY"], "{call}");
+            } else if mode.is_empty() {
                 assert!(!result.has_errors(), "{call}: {:?}", result.diagnostics);
             } else {
                 assert!(

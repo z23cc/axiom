@@ -852,7 +852,7 @@ fn main() -> u64 {
     v.push(5);
     let mut acc: i64 = 0;
     let s: i64 = -1;
-    for i in s..1 { acc = acc - v.get(U64.from_bits(i)); }
+    for i in s..1 { acc -= I64.from_bits(v[U64.from_bits(i)]); }
     0
 }
 "#;

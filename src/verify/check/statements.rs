@@ -189,6 +189,7 @@ impl Checker<'_> {
                                     vec![],
                                 );
                             }
+                            self.check_not_in_transit(name, info.binding_id, f, *tspan);
                             if !info.mutable {
                                 self.error(
                                     "MVS_IMMUTABLE_WRITE",

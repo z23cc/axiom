@@ -101,7 +101,7 @@ fn a_vector_saved_for_the_next_iteration_keeps_its_contents() {
                 let mut v = Vec.new();
                 v.push(k);
                 total = total * 10 + previous.get(0);
-                previous = v;
+                previous = take v;
             }
             total * 10 + previous.get(0)
         }";

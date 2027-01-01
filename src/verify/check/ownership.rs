@@ -185,16 +185,18 @@ impl Checker<'_> {
         let Owner::Variable(source, span) = self.owner(value, env) else {
             return;
         };
+        // `taint(v)` and the like cannot hold a `take`.
+        let movable = matches!(value, Expr::Var(..));
         let (TypeExpr::Secret(_, plain) | TypeExpr::Tainted(plain)) = self.resolve_alias(ty) else {
-            return self.check_second_name((source, span), ty, (name, mutable), f, env);
+            return self.check_second_name((source, span, movable), ty, (name, mutable), f, env);
         };
         let plain = plain.clone();
-        self.check_second_name((source, span), &plain, (name, mutable), f, env);
+        self.check_second_name((source, span, movable), &plain, (name, mutable), f, env);
     }
 
     fn check_second_name(
         &mut self,
-        (source, span): (&str, Span),
+        (source, span, movable): (&str, Span, bool),
         ty: &TypeExpr,
         (name, mutable): (&str, bool),
         f: &FnDef,
@@ -216,20 +218,21 @@ impl Checker<'_> {
             start: span.end,
             ..span
         };
-        let (advice, fix) = if self.is_owned(info) && !is_used_after(&f.body, source, span) {
-            let fix = crate::parser::QuickFix::insert(span, "take ");
-            (format!("move it with `{name} = take {source}`"), Some(fix))
-        } else if self.types.can_clone(ty) {
-            // Two containers mean the same as one only if nobody changes either.
-            let fix = (!mutable && !info.mutable)
-                .then(|| crate::parser::QuickFix::insert(at_end, ".clone()"));
-            (format!("copy it with `{name} = {source}.clone()`"), fix)
-        } else {
-            (
-                format!("use '{source}' itself, because its elements cannot be copied"),
-                None,
-            )
-        };
+        let (advice, fix) =
+            if movable && self.is_owned(info) && !is_used_after(&f.body, source, span) {
+                let fix = crate::parser::QuickFix::insert(span, "take ");
+                (format!("move it with `{name} = take {source}`"), Some(fix))
+            } else if self.types.can_clone(ty) {
+                // Two containers mean the same as one only if nobody changes either.
+                let fix = (!mutable && !info.mutable)
+                    .then(|| crate::parser::QuickFix::insert(at_end, ".clone()"));
+                (format!("copy it with `{source}.clone()`"), fix)
+            } else {
+                (
+                    format!("use '{source}' itself, because its elements cannot be copied"),
+                    None,
+                )
+            };
         self.error_with_fix("CONTAINER_ALIAS", &f.name, span, message, vec![advice], fix);
     }
 
@@ -504,6 +507,39 @@ impl Checker<'_> {
     /// Whether the value of the variable `var` was moved, or can have ended with its container.
     fn is_gone(&self, var: usize) -> bool {
         self.moves.moved.contains_key(&var) || self.moves.loans.is_expired(var)
+    }
+
+    /// Notes what the code around `e` has moved so far, for the blocks in `e`. Returns the former
+    /// notes, which hold again after `e`.
+    pub(super) fn enter_blocks(&mut self, e: &Expr) -> BTreeSet<usize> {
+        let around = self.in_transit.clone();
+        if let Expr::IfExpr { .. }
+        | Expr::Match { .. }
+        | Expr::Handle { .. }
+        | Expr::TierRpc { .. } = e
+        {
+            let moved = self.changes.iter().skip(self.changes_before);
+            let gone = &self.moves.moved;
+            let moved = moved.filter(|(var, moved)| *moved && gone.contains_key(var));
+            self.in_transit.extend(moved.map(|(var, _)| *var));
+        }
+        around
+    }
+
+    /// Refuses a new value for the variable `var`, called `name`, while its old one is on the way to
+    /// where the program moves it, as in `f(take v, if c { v = []; 1 } else { 2 })`.
+    pub(super) fn check_not_in_transit(&mut self, name: &str, var: usize, f: &FnDef, span: Span) {
+        if self.in_transit.contains(&var) {
+            self.error(
+                "MVS_ALIASING_VIOLATION",
+                &f.name,
+                span,
+                format!("'{name}' gets a new value here, but an earlier part of the same expression moves the old one"),
+                vec![format!(
+                    "assign to '{name}' in a statement after the one that moves it"
+                )],
+            );
+        }
     }
 
     /// Refuses a call whose `operands` lose what they hold while the call gets its other operands.

@@ -57,7 +57,7 @@ fn exact_input_length_follows_push_and_pop_without_reusing_stale_facts() {
         fn append(mut v: Vec<u64>, x: u64) -> u64 requires { v.len() == 0 }
             ensures |r| { r == x } { v.push(x); v.wrapping_sum() }
         fn truncate(mut v: Vec<u8>) -> u64 requires { 0 == v.len() }
-            ensures |r| { r == 1 } { v.push(257); v.wrapping_sum() }
+            ensures |r| { r == 1 } { let x: u64 = 257; v.push(x); v.wrapping_sum() }
         fn remove(mut v: Vec<u64>) -> u64 requires { v.len() == 1 }
             ensures |r| { r == 0 } { let x = v.pop(); v.wrapping_sum() }
         fn empty(mut v: Vec<u64>) -> u64 requires { v.len() == 0 }
@@ -128,7 +128,7 @@ fn guarded_sums_follow_push_and_saturating_pop() {
     verify(
         r#"module updates
         fn append(mut v: Vec<u8>) -> u64 requires { v.len() <= 15 }
-            ensures |r| { r >= 1, r <= 3826 } { v.push(257); v.wrapping_sum() }
+            ensures |r| { r >= 1, r <= 3826 } { let x: u64 = 257; v.push(x); v.wrapping_sum() }
         fn remove(mut v: Vec<u64>) -> u64 requires { v.len() <= 1 }
             ensures |r| { r == 0 } { let x = v.pop(); v.wrapping_sum() }
         fn back_in_range(mut v: Vec<u8>) -> u64 requires { v.len() <= 17 }
@@ -226,10 +226,15 @@ fn get_checks_bounds_after_popping_its_index() {
 
 #[test]
 fn bounded_sums_require_a_current_unaliased_receiver() {
+    engines::no_check(
+        "module m fn f(mut v: Vec<u64>) -> u64 { let mut w = v; w.push(3); v.wrapping_sum() }",
+        "CONTAINER_ALIAS",
+        "'w' and 'v'",
+    );
     verify(
         r#"module current
-        fn alias(mut v: Vec<u64>) -> u64 requires { v.len() <= 1 } ensures |r| { r == 0 } {
-            let mut w = v; w.push(3); let p = v.pop(); v.wrapping_sum()
+        fn copied(mut v: Vec<u64>) -> u64 requires { v.len() <= 1 } ensures |r| { r == 0 } {
+            let mut w = v.clone(); w.push(3); let p = v.pop(); v.wrapping_sum()
         }
         fn cleared(mut v: Vec<u64>) -> u64 requires { v.len() <= 1 } ensures |r| { r == 0 } {
             v.clear(); v.wrapping_sum()
@@ -241,7 +246,7 @@ fn bounded_sums_require_a_current_unaliased_receiver() {
             ensures |r| { r == 5 } { v.set(v.pop(), v.pop()); v.wrapping_sum() }
         "#,
         &[
-            ("alias", FallbackSim),
+            ("copied", Proven),
             ("cleared", Proven),
             ("write", ProofFailed),
             ("order", Proven),

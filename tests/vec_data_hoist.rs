@@ -36,13 +36,13 @@ const REDUCE: &str = "
 
 // Keep another allocation live so the arena cannot extend v in place.
 const GROW: &str = "
+    fn add(mut other: Vec<u64>, x: u64) { other.push(x); }
     fn grow(n: u64) -> u64 {
         let mut v = Vec.with_capacity(1);
         let blocker = Vec.with_capacity(64);
-        let mut other = v;
         let mut acc: u64 = 0;
         for i in 0..n {
-            other.push(i + 1);
+            add(mut v, i + 1);
             acc +%= v.get(i);
         }
         acc + blocker.len()
@@ -175,7 +175,7 @@ fn empty_short_and_partial_groups_preserve_every_lane_and_the_seed() {
 }
 
 #[test]
-fn reads_see_new_storage_after_a_push_through_an_alias() {
+fn reads_see_new_storage_after_a_push_through_another_name() {
     let source = format!(
         "module m\n{GROW}
         fn main() -> u64 {{

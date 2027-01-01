@@ -2,7 +2,7 @@
 //! allocation. The compiled engines keep a vector for each field.
 use crate::engines;
 use crate::support;
-use engines::{ENGINES, runs};
+use engines::{ENGINES, no_check, runs};
 use support::cli;
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
@@ -207,15 +207,25 @@ fn columns_belong_to_one_vector_and_one_field() {
           fn tens(p: P, v: Vec<P>) -> u64 { p.a * 10 + v[0].b }
           fn main() -> u64 { let mut p = new P { a: 1, b: 2 }; tens(p, made(mut p)) * 10 + p.a }", "127"),
         ("struct P { a: u64, b: u64 }
-          fn mk() -> Vec<P> { [new P { a: 1, b: 2 }] }
-          fn main() -> u64 { let v = mk(); let w = v; let n = if v == w { 1 } else { 0 }; if v == mk() || mk() == mk() { n + 2 } else { n } }", "1"),
-        ("struct P { a: u64, b: u64 }
           fn main() -> u64 { let c = 1; let v = if c == 1 { [new P { a: 1, b: 2 }] } else { [new P { a: 3, b: 4 }] }; v[0].a * 10 + v[0].b }", "12"),
     ];
     for (source, value) in programs {
         let source = format!("module m\n{source}");
         runs(&source, ENGINES, value);
         runs(&source, &[LLVM], value);
+    }
+    for condition in ["v == w", "v != w", "v == mk()", "mk() == mk()"] {
+        let source = format!(
+            "module m
+             struct P {{ a: u64, b: u64 }}
+             fn mk() -> Vec<P> {{ [new P {{ a: 1, b: 2 }}] }}
+             fn main() -> u64 {{ let v = mk(); let w = mk(); if {condition} {{ 1 }} else {{ 0 }} }}"
+        );
+        no_check(
+            &source,
+            "CONTAINER_EQUALITY",
+            "cannot compare the contents of two Vec<P> values",
+        );
     }
 }
 
@@ -281,11 +291,16 @@ fn an_unused_field_or_element_still_faults() {
 #[test]
 fn a_use_that_columns_cannot_do_names_its_line() {
     let programs = [
-        ("v = [new P { a: 3, b: 4 }];\n v[0].a * 10 + w[0].a", "31"),
-        ("replace(mut v);\n v[0].a * 10 + w[0].a", "31"),
-        ("tens(|y| y + x, made(mut x))", "12"),
+        // A copy has columns of its own, so a new value for `v` does not change it.
+        (
+            "v = [new P { a: 3, b: 4 }];\n v[0].a * 10 + w[0].a",
+            "31",
+            true,
+        ),
+        ("replace(mut v);\n v[0].a * 10 + w[0].a", "31", true),
+        ("tens(|y| y + x, made(mut x))", "12", false),
     ];
-    for (body, value) in programs {
+    for (body, value, has_columns) in programs {
         let source = format!(
             "module m
 struct P {{ a: u64, b: u64 }}
@@ -294,11 +309,15 @@ fn made(mut x: u64) -> Vec<P> {{ x = 7; [new P {{ a: 1, b: 2 }}] }}
 fn tens(f: fn(u64) -> u64, w: Vec<P>) -> u64 {{ f(0) * 10 + w[0].b }}
 fn main() -> u64 {{
     let mut v = [new P {{ a: 1, b: 2 }}];
-    let w = v; let mut x = 1;
+    let w = v.clone(); let mut x = 1;
     {body}
 }}"
         );
         runs(&source, &ENGINES[..1], value);
+        if has_columns {
+            runs(&source, &[LLVM], value);
+            continue;
+        }
         let (_, err) = cli(&source, LLVM, 1);
         assert!(err.contains("line 9: only the interpreter runs"), "{err}");
     }

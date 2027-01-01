@@ -145,7 +145,7 @@ fn a_loop_in_one_call_reuses_what_each_turn_drops() {
         fn shares(n: u64) -> u64 {
             let mut s: u64 = 0;
             for i in 0..n {
-                let mut v = Vec.new(); v.push(i); let w = v;
+                let mut v = Vec.new(); v.push(i); let w = take v;
                 v = Vec.new(); v.push(1); s += w.get(0) + v.get(0);
             }
             s
@@ -351,7 +351,7 @@ const HOSTED: &str = r#"module hosted
     }
     fn bad(n: u64) -> u64 {
         let mut v = Vec.new(); let p = make(n); for i in 0..200 { v.push(i); }
-        let row = [n]; let same = row;
+        let row = [n]; let same = row.clone();
         arena { let mut w = Vec.new(); w.push(p.a); v.push(w.get(n)); }
         v.len() + same.len() - row.len()
     }
