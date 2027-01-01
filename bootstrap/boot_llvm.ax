@@ -154,11 +154,23 @@ fn emit_str_const(id: u64, tok: u64)
 }
 
 // `.` cannot be in a name of Axiom, so two globals never have the same name.
+// Tells an item from one of the same name and kind in an earlier module. No name of
+// the language has a period.
+fn emit_twin(decl: u64)
+    uses { Tokens, Out }
+{
+    if Tokens[decl].twin != 0 {
+        Out.str(".m");
+        Out.u64(Tokens[decl].twin);
+    }
+}
+
 fn emit_table_name(tbl: u64, part: str)
     uses { State, Tokens, Tables, Out }
 {
     Out.str("@tbl.");
     emit_tok(Tables[tbl].name_tok);
+    emit_twin(Tables[tbl].name_tok);
     Out.str(part);
 }
 
@@ -335,6 +347,7 @@ fn emit_fn_name(fi: u64)
         Out.str("@s1_fn_");
     }
     emit_tok(Fns[fi].name_tok);
+    emit_twin(Fns[fi].name_tok);
 }
 
 fn llvm_type(ty: u64) -> str {
@@ -2227,25 +2240,34 @@ fn emit_externs()
 {
     let mut def = AstNodes[0].b;
     while def != 0 {
-        Out.str("declare ");
-        emit_c_type(AstNodes[def].ty);
-        Out.str(" @");
-        emit_tok(AstNodes[def].tok);
-        Out.str("(");
-        let mut p = AstNodes[def].a;
-        while p != 0 {
-            emit_c_type(Params[p].ty);
-            if Params[p].ty == 3 {
-                Out.str(" zeroext");
-            }
-            p = Params[p].next;
-            if p != 0 {
-                Out.str(", ");
-            }
+        // Another module can declare the same C function.
+        if Tokens[AstNodes[def].tok].twin == 0 {
+            emit_extern(def);
         }
-        Out.str(")\n");
         def = AstNodes[def].b;
     }
+}
+
+fn emit_extern(def: u64)
+    uses { State, Tokens, AstNodes, Params, Out }
+{
+    Out.str("declare ");
+    emit_c_type(AstNodes[def].ty);
+    Out.str(" @");
+    emit_tok(AstNodes[def].tok);
+    Out.str("(");
+    let mut p = AstNodes[def].a;
+    while p != 0 {
+        emit_c_type(Params[p].ty);
+        if Params[p].ty == 3 {
+            Out.str(" zeroext");
+        }
+        p = Params[p].next;
+        if p != 0 {
+            Out.str(", ");
+        }
+    }
+    Out.str(")\n");
 }
 
 fn emit_audit_helper()

@@ -64,9 +64,15 @@ table LoadedMods {
     is_pure: bool,
     path: str,
     has_exports: bool,
-    import_start: u64, // the name of its file, which the module can differ from
-    import_len: u64,
     imports: str, // byte n is '1' if this module imports module n
+    items: u64, // the name token of an item. The others follow in next_item.
+}
+
+// What can stand before `::` in the module `importer`.
+table Imports {
+    importer: u64,
+    name: str,
+    target: u64,
 }
 
 table Tokens {
@@ -76,6 +82,10 @@ table Tokens {
     int_val: u64,
     module_id: u64,
     exported: bool,
+    // For the name in a declaration:
+    item: u64, // its type code, or the row (from 1) or node of the item
+    next_item: u64, // in the same module
+    twin: u64, // its module if an earlier one has an item of this name and kind
 }
 
 // The items and inherent methods of a standard library module, as token ranges.
