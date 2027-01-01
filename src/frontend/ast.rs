@@ -1374,12 +1374,17 @@ impl Expr {
         }
     }
 
-    /// The operand of `take`, which `into_taken` made. The blocks of a program have their own places.
+    /// The operand of `take`, which `into_taken` made. Only there the condition is a literal with the
+    /// place of the blocks: an index of a fixed array also has two blocks with one place.
     pub(crate) fn taken(&self) -> Option<&Expr> {
         match self {
             Expr::IfExpr {
-                then_blk, else_blk, ..
-            } if then_blk.span == else_blk.span
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } if matches!(**cond, Expr::BoolLit(true, at) if at == then_blk.span)
+                && then_blk.span == else_blk.span
                 && then_blk.stmts.is_empty()
                 && else_blk.stmts.is_empty() =>
             {
