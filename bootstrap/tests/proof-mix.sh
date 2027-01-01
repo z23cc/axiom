@@ -279,6 +279,43 @@ two mut_for "$f ensures { a.len() == old(a.len()) } { let size = a.len(); for i 
 # The order of reads and changes inside of one expression has no model.
 unproven mut_in_expression "$g fn f(x: u64) -> u64 requires { x < 9 } ensures |r| { true } { let mut a = [x]; a[0] + g(mut a, 1) }"
 
+# A Map: which keys it has, the value of each and their number.
+f='fn f(k: u64, j: u64) -> u64'
+m='{ let mut m = Map.new(); m.set(k, 5);'
+proved map_set "$f ensures |r| { r == 5 } $m m.get_or(k, 0) }"
+failed map_set_wrong "$f ensures |r| { r == 0 } $m m.get_or(k, 0) }"
+proved map_default "$f requires { j != k } ensures |r| { r == 7 } $m m.get_or(j, 7) }"
+failed map_default_alias "$f ensures |r| { r == 7 } $m m.get_or(j, 7) }"
+proved map_overwrite "$f ensures |r| { r == 6 || j != k } $m m.set(j, 6); m.get_or(k, 0) }"
+failed map_overwrite_wrong "$f ensures |r| { r == 5 } $m m.set(j, 6); m.get_or(k, 0) }"
+proved map_self "$f ensures |r| { r == 8 } $m m.set(k, m.get_or(k, 0) + 3); m.get_or(k, 0) }"
+failed map_unsafe "$f ensures |r| { true } $m m.set(j, 18446744073709551615); m.get_or(k, 0) + 1 }"
+proved map_len "$f ensures |r| { r == 1 || (r == 2 && j != k) } $m m.set(j, 6); m.len() }"
+failed map_len_alias "$f ensures |r| { r == 2 } $m m.set(j, 6); m.len() }"
+f='fn f(k: u64, j: u64) -> bool'
+proved map_has "$f ensures |r| { r == (j == k) } $m m.has(j) }"
+failed map_has_wrong "$f ensures |r| { r } $m m.has(j) }"
+proved map_remove "$f ensures |r| { !r } $m m.remove(k); m.has(k) }"
+failed map_remove_other "$f ensures |r| { !r } $m m.remove(j); m.has(k) }"
+proved map_removed "$f ensures |r| { r == (j == k) } $m let was = m.remove(j); was }"
+failed map_removed_wrong "$f ensures |r| { !r } $m let was = m.remove(j); was }"
+proved map_remove_twice "$f ensures |r| { !r } $m let a = m.remove(k); let b = m.remove(k); b }"
+proved map_clear "$f ensures |r| { !r } $m m.clear(); m.has(k) || m.len() > 0 }"
+failed map_clear_wrong "$f ensures |r| { r } $m m.clear(); m.has(k) }"
+proved map_branch "$f ensures |r| { r || j == 0 } { let mut m = Map.new(); if j > 0 { m.set(k, 1); } m.has(k) }"
+failed map_branch_wrong "$f ensures |r| { r } { let mut m = Map.new(); if j > 0 { m.set(k, 1); } m.has(k) }"
+f='fn f(k: u64, n: u64) -> bool'
+loop="$m let mut i: u64 = 0; while i < n"
+proved map_loop "$f ensures |r| { r } $loop invariant { m.has(k) } { m.set(i, i); i += 1; } m.has(k) }"
+failed map_loop_forgotten "$f ensures |r| { r } $loop invariant { i <= n } { m.set(i, i); i += 1; } m.has(k) }"
+failed map_loop_removed "$f ensures |r| { r } $loop invariant { m.has(k) } { m.remove(i); i += 1; } m.has(k) }"
+failed map_loop_value "$f ensures |r| { r } $loop invariant { m.get_or(k, 5) == 5 } { m.set(i, i); i += 1; } true }"
+proved map_loop_kept "$f ensures |r| { r } $loop { i += 1; } m.has(k) }"
+proved map_two "$f ensures |r| { !r } $m let mut w = Map.new(); w.set(n, 1); w.clear(); m.len() != 1 || w.has(k) }"
+# The keys and values of `get` and `m[k]` have no model, and neither has a change inside of an expression.
+unproven map_get "fn f(k: u64) -> u64 ensures |r| { r == 5 } $m m.get(k) }"
+unproven map_in_condition "$f ensures |r| { true } $m if m.remove(k) { return true; } false }"
+
 # The prover knows nothing of a str, so two texts are neither equal nor different.
 t='typestate N { A { w: str, n: u64 }, B { w: str, n: u64 } }'
 proved text_kept "$t fn f(take s: N<A>) -> N<B> ensures |r| { r.n == s.n } { new N.B { w: \"x\", n: s.n } }"

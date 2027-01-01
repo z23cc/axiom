@@ -275,6 +275,11 @@ the caller knows of that vector only what the contract of the callee says. Such
 a call must be a whole statement or the value of a `let`, an assignment or a
 `return`. Proofs reject `pop`.
 
+A local `Map<u64, u64>` has a model too: which keys it has, their values and how
+many they are. It covers `set`, `has`, `get_or`, `len`, `remove` and `clear`, and
+an `invariant` can use `has`, `get_or` and `len`. `get` and `m[k]` are reported
+as UNPROVEN.
+
 Variables, whole vectors, table columns and the number of rows are one kind of
 place for the verifier. At the head of a loop it forgets every place that the
 loop writes and keeps only the proved invariants, which can use `old(..)`. All

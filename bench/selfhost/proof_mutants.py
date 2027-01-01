@@ -70,7 +70,7 @@ PROOFS = {
     "old-column": stale("o", "kind == 8"),
     # Loops
     "invariant-at-entry": (PROVER, "vc_loop", "    smt_invariants(nid);", '    if probed() == 0 { Out.str("true"); } else { smt_invariants(nid); }'),
-    "invariant-at-end": (PROVER, "vc_loop_end", "        smt_invariants(nid);", '        if probed() == 0 { Out.str("true"); } else { smt_invariants(nid); }'),
+    "invariant-at-end": (PROVER, "vc_loop_end", "{\n        smt_invariants(nid);", '{\n        if probed() == 0 { Out.str("true"); } else { smt_invariants(nid); }'),
     "loop-keeps-variable": (PROVER, "written_place", "if k == 11 {", "if k == 9999 {"),
     "loop-keeps-set": (PROVER, "written_place", "if k == 253 || k == 254 {", "if k == 254 {"),
     "loop-keeps-push": (PROVER, "written_place", "if k == 253 || k == 254 {", "if k == 253 {"),
