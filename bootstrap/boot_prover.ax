@@ -70,7 +70,7 @@ fn smt_vec_len(slot: u64)
 }
 
 fn smt_range_open(nid: u64, universal: bool)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
 {
     let slot = AstNodes[nid].e;
     if universal {
@@ -98,7 +98,7 @@ fn smt_range_open(nid: u64, universal: bool)
 // all reaches this index only after a true prefix, any after a false one.
 // Rebind the predicate's slot locally, leaving the current index in scope outside.
 fn smt_reached(nid: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
 {
     let slot = AstNodes[nid].e;
     Out.str("(forall ((prior Int)) (=> (and (<= ");
@@ -134,15 +134,6 @@ fn vec_slot(nid: u64) -> u64
         return AstNodes[nid].e;
     }
     AstNodes[nid].f
-}
-
-// Neither operation changes a modeled slot. Each occurrence has its own
-// arbitrary u64 result, even when two audit records have identical arguments.
-fn opaque_effect(nid: u64) -> bool
-    uses { State, Tokens, AstNodes }
-{
-    AstNodes[nid].kind == 173 || (AstNodes[nid].kind == 7 && AstNodes[nid].d == 1
-        && tok_is(AstNodes[nid].tok, "Clock") && tok_is(AstNodes[nid].a, "now"))
 }
 
 // The name of the place that the node reads or writes.
@@ -376,6 +367,116 @@ fn smt_sort(ty: u64)
     }
 }
 
+// The one judgement of what the prover can express. Each place that translates a node asks here
+// first and then has a branch for every meaning that is possible there. Anything else ends as
+// UNPROVEN, so a node that only some of these places know cannot pass for a harmless one.
+// The meaning is the kind of the node, or 0 for none, or for the methods of a name:
+// 1001 a vector without elements, 1002 the number of rows, 1003 an arbitrary u64. Two calls for the
+// clock or for a receipt have different ones, even with the same arguments.
+fn meaning(nid: u64) -> u64
+    uses { State, Tokens, AstNodes, Params, Fns }
+{
+    let k = AstNodes[nid].kind;
+    let op = AstNodes[nid].a;
+    let ty = AstNodes[nid].ty;
+    let number = ty == 2 || is_key_type(ty);
+    if Str.len(sort_problem(ty)) != 0 || unsupported_signed(nid) {
+        return 0;
+    }
+    if k == 7 {
+        if AstNodes[nid].d == 1 && ty == 5 {
+            return 1001;
+        }
+        if AstNodes[nid].d == 3 && AstNodes[nid].e == 1 {
+            return 1002;
+        }
+        if AstNodes[nid].d == 1 && tok_is(AstNodes[nid].tok, "Clock") && tok_is(op, "now") {
+            return 1003;
+        }
+        return 0;
+    }
+    if k == 173 {
+        return 1003;
+    }
+    if (k == 2 && !(number || ty == 3 || ty == 5 || ty == 7 || is_struct_type(ty) || is_option_type(ty) || is_variant_type(ty)))
+        // A str has a meaning only as the value of a new state.
+        || (k == 5 && AstNodes[nid].d != 1)
+        || (k == 8 && !number)
+        || (k == 11 && AstNodes[op].kind == 43)
+        || (k == 16 && !(number && (op == 50 || op == 51 || op == 52 || op == 55)))
+        || (k == 33 && !(ty == 2 && (op == 72 || op == 73)))
+        || (k == 43 && unsupported_proof_struct(AstNodes[nid].c)) {
+        return 0;
+    }
+    if k == 4 && (Fns[AstNodes[nid].e].uses_head != 0 || Fns[AstNodes[nid].e].ret == 4) {
+        return 0;
+    }
+    if k == 1 || k == 2 || k == 3 || k == 4 || k == 5 || k == 6 || k == 8 || k == 9 || k == 10 || k == 11
+        || k == 12 || k == 13 || k == 14 || k == 15 || k == 16 || k == 20 || k == 21 || k == 25 || k == 33 || k == 41
+        || k == 42 || k == 43 || k == 100 || k == 101 || k == 110 || k == 111 || k == 112 || k == 113
+        || (k >= 122 && k <= 126) || k == 150 || k == 151 || k == 152 || (k >= 190 && k <= 195)
+        || k == 200 || k == 241 || k == 250 || (k >= 252 && k <= 254) {
+        return k;
+    }
+    0
+}
+
+// Why no term can have this type, or "".
+fn sort_problem(ty: u64) -> str
+    uses { AstNodes, Params }
+{
+    if ty == 9 {
+        return ": the self-hosted prover cannot use callback parameters";
+    }
+    if contains_enum(ty) {
+        return ": the self-hosted prover cannot use enums";
+    }
+    if ty == 17 || ty == handler_type() || is_tainted_type(ty) {
+        return ": the self-hosted prover cannot use Ptr, Tainted or handler values";
+    }
+    if owns_resource(ty) {
+        return ": the self-hosted prover cannot use a value with an `impl Drop`";
+    }
+    if unsupported_proof_struct(ty) {
+        return ": struct contracts require only u64 fields";
+    }
+    if ty == 6 || is_container(ty) {
+        return ": the self-hosted prover cannot use containers";
+    }
+    ""
+}
+
+// Why a node has no meaning.
+fn meaning_problem(nid: u64) -> str
+    uses { State, Tokens, Constructs, AstNodes, Params, Fns, Out }
+{
+    let k = AstNodes[nid].kind;
+    let sort = sort_problem(AstNodes[nid].ty);
+    if Str.len(sort) != 0 {
+        return sort;
+    }
+    if k == 2 {
+        return ": the self-hosted prover knows only u64, i64, bool, u64 structs and Vec<u64> variables";
+    }
+    if k == 4 {
+        return ": it calls a function with effects or with a str result";
+    }
+    if k == 11 {
+        return ": the self-hosted prover cannot use struct field assignments";
+    }
+    Out.reset();
+    Out.str(": the self-hosted prover cannot use ");
+    Out.str(Constructs[construct_of(k)].what);
+    Out.snapshot()
+}
+
+// Ends the proof at a node that has no meaning where it is.
+fn no_meaning(nid: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, Io, Out, Console }
+{
+    refuse_kind(AstNodes[nid].tok, AstNodes[nid].kind, " has no meaning for the self-hosted prover here: UNPROVEN");
+}
+
 fn smt_slot(name: str, slot: u64)
     uses { Out }
 {
@@ -386,7 +487,7 @@ fn smt_slot(name: str, slot: u64)
 // A callee can change a vector that it takes. So `ensures` can say nothing about such a
 // parameter without `old`: its name there is the arbitrary vector `q`.
 fn smt_ensures(fi: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
     let opened = smt_rebind("q", AstNodes[Fns[fi].body].d);
     smt_conditions(Fns[fi].ens_head);
@@ -451,7 +552,7 @@ fn smt_operands(nid: u64, p: u64, sorts: bool)
 
 // 1 if the predicate holds for the element, else 0.
 fn smt_counts(nid: u64, element: u64, of_slot: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
 {
     smt_slot(" (ite (let ((s", AstNodes[nid].e);
     Out.str(" ");
@@ -471,7 +572,7 @@ fn smt_counts(nid: u64, element: u64, of_slot: u64)
 // What a write to the vector in `slot` does to each count that the function can mention. These
 // facts are true for every vector, as the count has no other axioms. `index` is 0 for a push.
 fn vc_counts(fi: u64, slot: u64, index: u64, value: u64) -> u64
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
 {
     let mut opened: u64 = 0;
     let mut nid = Fns[fi].first_node;
@@ -558,7 +659,7 @@ fn smt_count_functions(fi: u64)
 
 // An expression without a value can only be a statement or the end of a block.
 fn vc_effect(fi: u64, nid: u64) -> u64
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
     if AstNodes[nid].kind == 253 || AstNodes[nid].kind == 254 {
         return vc_write(fi, nid);
@@ -568,7 +669,7 @@ fn vc_effect(fi: u64, nid: u64) -> u64
 
 // Opens what must hold for a write, and then the scope where the place has its new value.
 fn vc_write(fi: u64, nid: u64) -> u64
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
     let k = AstNodes[nid].kind;
     let op = AstNodes[nid].a;
@@ -645,7 +746,7 @@ fn written_value(nid: u64) -> u64
 // The whole place after the write. Two keys can be equal, and a later read of the column then
 // sees the write.
 fn smt_new_value(nid: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
 {
     let k = AstNodes[nid].kind;
     let op = AstNodes[nid].a;
@@ -685,12 +786,6 @@ fn smt_new_value(nid: u64)
     } else {
         smt_term(value);
     }
-}
-
-fn is_new_vector(nid: u64) -> bool
-    uses { AstNodes }
-{
-    AstNodes[nid].kind == 7 && AstNodes[nid].d == 1 && AstNodes[nid].ty == 5
 }
 
 fn smt_selector(def: u64, at: u64)
@@ -825,7 +920,7 @@ fn smt_field_path(nid: u64) -> u64
 }
 
 fn smt_test(nid: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
 {
     let ty = AstNodes[nid].ty;
     if is_variant_type(ty) || is_option_type(ty) {
@@ -850,7 +945,7 @@ fn match_value(nid: u64) -> u64
 // Slots are distinct even when both arms use the same source name.
 // Bind the same projection in the term and in its guarded safety checks.
 fn smt_match_bind(nid: u64, arm: u64) -> u64
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
 {
     let mut binding = arm;
     let mut selector = "";
@@ -891,7 +986,7 @@ fn smt_match_bind(nid: u64, arm: u64) -> u64
 // Node 8 or 16: the cell before the node writes to it. Every stored value is a u64, and so is
 // every cell of the arbitrary first array, without a quantified axiom.
 fn smt_cell(nid: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
 {
     Out.str("(mod (select ");
     smt_place(nid);
@@ -909,9 +1004,9 @@ fn entry_places(nid: u64) -> u64
 }
 
 fn smt_term(nid: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
 {
-    let k = AstNodes[nid].kind;
+    let k = meaning(nid);
     if k == 1 {
         let bits = AstNodes[nid].a;
         if AstNodes[nid].ty == 7 && bits >= 9223372036854775808 {
@@ -954,9 +1049,9 @@ fn smt_term(nid: u64)
         smt_vec_len(AstNodes[nid].f);
         smt_operands(nid, AstNodes[nid].c, false);
         Out.str(")");
-    } else if is_new_vector(nid) {
+    } else if k == 1001 {
         Out.str("(mkvec 0 blank)");
-    } else if k == 7 && AstNodes[nid].d == 3 {
+    } else if k == 1002 {
         smt_place(nid);
     } else if k == 33 {
         if AstNodes[nid].a == 72 {
@@ -1029,8 +1124,25 @@ fn smt_term(nid: u64)
         Out.str("s");
         Out.u64(AstNodes[nid].e);
     } else if k == 21 {
-        Out.str("lit");
-        Out.u64(nid);
+        Out.str("(mkvec ");
+        Out.u64(AstNodes[nid].c);
+        let mut i: u64 = 0;
+        while i < AstNodes[nid].c {
+            Out.str(" (store");
+            i += 1;
+        }
+        Out.str(" blank");
+        let mut item = AstNodes[nid].b;
+        i = 0;
+        while item != 0 {
+            smt_slot(" ", i);
+            Out.str(" ");
+            smt_term(ListItems[item].node_id);
+            Out.str(")");
+            i += 1;
+            item = ListItems[item].next;
+        }
+        Out.str(")");
     } else if k == 100 {
         smt_vec_len(AstNodes[nid].f);
     } else if k == 110 || k == 111 {
@@ -1058,7 +1170,7 @@ fn smt_term(nid: u64)
             smt_term(ListItems[AstNodes[nid].b].node_id);
             Out.str(")))");
         }
-    } else if k == 4 || opaque_effect(nid) {
+    } else if k == 4 || k == 1003 {
         Out.str("c");
         Out.u64(nid);
     } else if k == 6 {
@@ -1083,12 +1195,12 @@ fn smt_term(nid: u64)
         smt_term(match_value(AstNodes[nid].c));
         close_parens(no + 1);
     } else {
-        refuse_node(nid);
+        no_meaning(nid);
     }
 }
 
 fn smt_guard(guard: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
     Out.str("(=> (and true");
     let mut g = guard;
@@ -1156,7 +1268,7 @@ fn changed_param(fi: u64, slot: u64) -> u64
 
 // Bind the callee's slots simultaneously, before any can shadow a caller slot.
 fn smt_contract(call: u64, fi: u64, post: bool)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
     let mut arg = AstNodes[call].b;
     let has_result = Fns[fi].ret == 2 || Fns[fi].ret == 3 || Fns[fi].ret == 7
@@ -1233,7 +1345,7 @@ fn smt_claim()
 
 // Each condition is defined and holds. A contract has no calls, so `vc_open` promises nothing here.
 fn smt_conditions(head: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
     let probe = probed();
     Guards[0].node_id = 0;
@@ -1254,7 +1366,7 @@ fn smt_conditions(head: u64)
 // The conditions as facts. That a range query is defined for each index has a quantifier inside
 // of another one, which is hard for Z3 and rarely of use, so these facts leave it out.
 fn smt_facts(head: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
     let outer = Guards[0].holds;
     Guards[0].holds = false;
@@ -1265,9 +1377,14 @@ fn smt_facts(head: u64)
 // Opens what must hold to evaluate the expression, and what its calls promise. Returns the number
 // of parentheses that the caller closes after the text that depends on it.
 fn vc_open(nid: u64, guard: u64) -> u64
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
-    let k = AstNodes[nid].kind;
+    let k = meaning(nid);
+    // These have a value in every state.
+    if k == 1 || k == 2 || k == 5 || k == 9 || k == 43 || k == 100 || k == 123 || k == 124
+        || k == 150 || k == 252 || k == 1002 {
+        return 0;
+    }
     if k == 122 {
         return vc_open(AstNodes[nid].c, guard);
     }
@@ -1317,9 +1434,6 @@ fn vc_open(nid: u64, guard: u64) -> u64
         close_parens(inside + rebound + 1);
         Out.str(" ");
         return 1;
-    }
-    if k == 253 || k == 254 {
-        refuse_node(nid);
     }
     if k == 110 || k == 111 {
         let mut opened = vc_open(AstNodes[nid].a, guard);
@@ -1410,14 +1524,18 @@ fn vc_open(nid: u64, guard: u64) -> u64
         Out.str(") ");
         return opened + 1;
     }
-    if k != 4 && !opaque_effect(nid) {
-        return 0;
+    if k != 4 && k != 21 && k != 1001 && k != 1003 {
+        no_meaning(nid);
     }
-    let mut opened: u64 = 0;
-    let mut arg = AstNodes[nid].b;
-    while arg != 0 {
-        opened += vc_open(ListItems[arg].node_id, guard);
-        arg = ListItems[arg].next;
+    let opened = vc_items(nid, guard);
+    if k == 1001 && AstNodes[nid].b != 0 {
+        // The limit of the runtime for with_capacity.
+        smt_claim();
+        smt_guard(guard);
+        Out.str("(<= ");
+        smt_term(ListItems[AstNodes[nid].b].node_id);
+        Out.str(" 1152921504606846975)) ");
+        return opened + 1;
     }
     if k != 4 {
         return opened;
@@ -1434,7 +1552,7 @@ fn vc_open(nid: u64, guard: u64) -> u64
 }
 
 fn smt_sum(nid: u64, op: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
 {
     if op == 55 {
         Out.str("(mod ");
@@ -1453,9 +1571,22 @@ fn smt_sum(nid: u64, op: u64)
     }
 }
 
+// The arguments of a call or the elements of a literal, from left to right.
+fn vc_items(nid: u64, guard: u64) -> u64
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+{
+    let mut opened: u64 = 0;
+    let mut item = AstNodes[nid].b;
+    while item != 0 {
+        opened += vc_open(ListItems[item].node_id, guard);
+        item = ListItems[item].next;
+    }
+    opened
+}
+
 // Opens the condition that the key of node 8 or 16 is a row of its table.
 fn smt_row_exists(nid: u64, guard: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
     smt_claim();
     smt_guard(guard);
@@ -1477,7 +1608,7 @@ fn close_parens(n: u64)
 }
 
 fn vc_result(fi: u64, value: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
     if probed() != 0 {
         Out.str("true");
@@ -1502,7 +1633,7 @@ fn vc_result(fi: u64, value: u64)
 
 // The formula for the statements from `cur`, the result `tail` of their block, and then `cont`.
 fn vc_stmts(fi: u64, cur: u64, tail: u64, cont: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Conts, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
 {
     State[0].depth += 1;
     if State[0].depth > 1000 || Out.len() > 4000000 {
@@ -1517,7 +1648,7 @@ fn vc_stmts(fi: u64, cur: u64, tail: u64, cont: u64)
 // The head symbols are free in the negated VC, so any bad iteration is a witness.
 // The body also sees its measure at the loop head as d, to compare at its end.
 fn vc_loop(fi: u64, cur: u64, tail: u64, cont: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Conts, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
 {
     let nid = ListItems[cur].node_id;
     let inv = AstNodes[nid].c;
@@ -1570,7 +1701,7 @@ fn has_item(head: u64, item: u64) -> bool
 
 // The invariants of the loop hold here. A probe asks for one of them at most.
 fn smt_invariants(nid: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
     let probe = probed();
     if probe == 0 {
@@ -1587,7 +1718,7 @@ fn smt_invariants(nid: u64)
 
 // An iteration keeps the invariant and ends with a smaller, nonnegative measure.
 fn vc_loop_end(nid: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
     let measure = AstNodes[nid].f;
     if measure == 0 || probed() != 0 {
@@ -1608,7 +1739,7 @@ fn vc_loop_end(nid: u64)
 }
 
 fn vc_next(fi: u64, cur: u64, tail: u64, cont: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Conts, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
 {
     if cur == 0 {
         if cont == 0 {
@@ -1629,7 +1760,7 @@ fn vc_next(fi: u64, cur: u64, tail: u64, cont: u64)
     }
     let nid = ListItems[cur].node_id;
     let next = ListItems[cur].next;
-    let k = AstNodes[nid].kind;
+    let k = meaning(nid);
     if k == 12 {
         vc_result(fi, AstNodes[nid].a);
     } else if k == 10 || k == 11 || k == 16 {
@@ -1659,7 +1790,7 @@ fn vc_next(fi: u64, cur: u64, tail: u64, cont: u64)
     } else if k == 14 {
         vc_loop(fi, cur, tail, cont);
     } else {
-        refuse_node(nid);
+        no_meaning(nid);
     }
 }
 
@@ -1776,7 +1907,7 @@ fn prefix_loop(fi: u64) -> u64
 // Track just the cell observed by the final read. Both its index and the
 // limit depend only on inputs. A push changes this cell iff index == old len.
 fn vc_prefix(fi: u64, loop_id: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
     let limit = AstNodes[AstNodes[loop_id].a].c;
     let index = vec_index(AstNodes[Fns[fi].body].b);
@@ -1829,19 +1960,6 @@ fn check_signed_proof(fi: u64)
     }
 }
 
-// What the prover can express of a construct that it refuses in general: columns of numbers and
-// keys, the number of rows, wrapping sums of u64, and a str that a new state holds.
-fn is_modeled(nid: u64) -> bool
-    uses { AstNodes }
-{
-    let k = AstNodes[nid].kind;
-    let op = AstNodes[nid].a;
-    let number = AstNodes[nid].ty == 2 || is_key_type(AstNodes[nid].ty);
-    is_new_vector(nid) || (k == 5 && AstNodes[nid].d == 1) || (k == 7 && AstNodes[nid].d == 3 && AstNodes[nid].e == 1)
-        || (k == 8 && number) || (k == 16 && number && (op == 50 || op == 51 || op == 52 || op == 55))
-        || (k == 33 && AstNodes[nid].ty == 2 && (op == 72 || op == 73))
-}
-
 // An invariant says nothing about the columns, so no fact about them may survive a loop.
 fn check_loop_writes(fi: u64)
     uses { State, LoadedMods, Tokens, AstNodes, Fns, Io, Out, Console }
@@ -1859,72 +1977,43 @@ fn check_loop_writes(fi: u64)
     }
 }
 
-// Ends with UNPROVEN if the function has a node without a meaning for the prover. Returns true if
-// it uses abstract call results. A proof is good only if each callee has a result, so each needs a
-// proof too, also without `ensures`.
-fn check_provable(fi: u64, prefix: u64) -> bool
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Params, Io, Out, Console }
+// Ends with UNPROVEN if the function has a type or node without a meaning for the prover. Returns
+// true if it uses abstract call results. A proof is good only if each callee has a result, so each
+// needs a proof too, also without `ensures`.
+fn check_provable(fi: u64) -> bool
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, Params, Fns, Io, Out, Console }
 {
-    if has_param_type(Fns[fi].param_head, 9) {
-        unproven(fi, ": the self-hosted prover cannot use callback parameters");
+    let mut p = Fns[fi].param_head;
+    while p != 0 {
+        check_sort(fi, Params[p].ty);
+        p = Params[p].next;
     }
-    if has_enum(fi) {
-        unproven(fi, ": the self-hosted prover cannot use enums");
-    }
-    if unsupported_struct_signature(fi) {
-        unproven(fi, ": struct contracts require only u64 fields");
-    }
-    if has_foreign(fi) {
-        unproven(fi, ": the self-hosted prover cannot use Ptr, Tainted or handler values");
-    }
-    if !Fns[fi].has_contract {
-        check_signed_proof(fi);
-    }
+    check_sort(fi, Fns[fi].ret);
+    check_signed_proof(fi);
     check_loop_writes(fi);
     let mut calls = false;
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
-        let k = AstNodes[nid].kind;
-        let row = construct_of(k);
-        let mut modeled = opaque_effect(nid);
-        if modeled {
-            calls = true;
-        } else {
-            modeled = is_modeled(nid);
+        let k = meaning(nid);
+        if k == 0 {
+            unproven(fi, meaning_problem(nid));
         }
-        if row == Constructs.len() || (!Constructs[row].proof && !modeled) {
-            Out.reset();
-            Out.str(": the self-hosted prover cannot use ");
-            Out.str(Constructs[row].what);
-            unproven(fi, Out.snapshot());
-        }
-        if owns_resource(AstNodes[nid].ty) {
-            unproven(fi, ": the self-hosted prover cannot use a value with an `impl Drop`");
-        }
-        if unsupported_proof_struct(AstNodes[nid].ty) || (k == 43 && unsupported_proof_struct(AstNodes[nid].c)) {
-            unproven(fi, ": struct contracts require only u64 fields");
-        }
-        if k == 11 && AstNodes[AstNodes[nid].a].kind == 43 {
-            unproven(fi, ": the self-hosted prover cannot use struct field assignments");
-        }
-        let named = is_key_type(AstNodes[nid].ty) || is_union_type(AstNodes[nid].ty);
-        if k == 2 && !named && AstNodes[nid].ty != 2 && AstNodes[nid].ty != 3 && AstNodes[nid].ty != 5 && AstNodes[nid].ty != 7
-            && !is_struct_type(AstNodes[nid].ty) && !is_option_type(AstNodes[nid].ty) && !is_result_type(AstNodes[nid].ty) {
-            unproven(fi, ": the self-hosted prover knows only u64, i64, bool, u64 structs and borrowed Vec<u64> variables");
-        }
-        if k == 4 {
-            calls = true;
-            let callee = AstNodes[nid].e;
-            if Fns[callee].uses_head != 0 || Fns[callee].ret == 4 {
-                unproven(fi, ": it calls a function with effects or with a str result");
-            }
-            if Fns[callee].proof == 0 {
-                Fns[callee].proof = 1;
-            }
+        calls = calls || k == 4 || k == 1003;
+        if k == 4 && Fns[AstNodes[nid].e].proof == 0 {
+            Fns[AstNodes[nid].e].proof = 1;
         }
         nid += 1;
     }
     calls
+}
+
+fn check_sort(fi: u64, ty: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Params, Fns, Io, Out, Console }
+{
+    let problem = sort_problem(ty);
+    if Str.len(problem) != 0 {
+        unproven(fi, problem);
+    }
 }
 
 // The elements of an arbitrary array are not in u64. Without quantifiers, each read takes the
@@ -1987,7 +2076,7 @@ fn smt_declarations(fi: u64)
     smt_count_functions(fi);
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
-        if (AstNodes[nid].kind == 4 || opaque_effect(nid)) && AstNodes[nid].ty != 1 {
+        if (AstNodes[nid].kind == 4 || meaning(nid) == 1003) && AstNodes[nid].ty != 1 {
             declare_const("c", nid, AstNodes[nid].ty);
         }
         if AstNodes[nid].ty == 5 && (AstNodes[nid].kind == 124 || AstNodes[nid].kind == 250) {
@@ -2049,34 +2138,32 @@ fn has_input(fi: u64) -> bool
     answer == 1
 }
 
-// True if the prover can read the expression with just the function parameters in scope.
+// True if the expression has a meaning with just the function parameters in scope, without what
+// depends on a path: calls and the rows of tables.
 fn is_term(nid: u64, params: u64, binder: u64) -> bool
-    uses { AstNodes, ListItems, Params }
+    uses { State, Tokens, AstNodes, ListItems, Params, Fns }
 {
-    if unsupported_signed(nid) {
-        return false;
+    let k = meaning(nid);
+    if k == 1 || k == 5 || k == 9 || k == 150 {
+        return true;
     }
-    let k = AstNodes[nid].kind;
-    if k == 43 {
-        return AstNodes[nid].e < params && !unsupported_proof_struct(AstNodes[nid].c);
+    if k == 2 {
+        return AstNodes[nid].e < params || AstNodes[nid].e + 1 == binder;
     }
-    if k == 2 && (is_struct_type(AstNodes[nid].ty) || is_option_type(AstNodes[nid].ty) || is_result_type(AstNodes[nid].ty)) {
-        return AstNodes[nid].e < params && !unsupported_proof_struct(AstNodes[nid].ty);
+    if k == 43 || k == 123 || k == 124 {
+        return AstNodes[nid].e < params;
     }
-    if k == 41 {
-        let mut cur = AstNodes[nid].b;
-        while cur != 0 {
-            if !is_term(AstNodes[ListItems[cur].node_id].a, params, binder) {
+    if k == 21 {
+        let mut item = AstNodes[nid].b;
+        while item != 0 {
+            if !is_term(ListItems[item].node_id, params, binder) {
                 return false;
             }
-            cur = ListItems[cur].next;
+            item = ListItems[item].next;
         }
-        return !unsupported_proof_struct(AstNodes[nid].ty);
+        return true;
     }
-    if k == 122 {
-        return is_term(AstNodes[nid].c, params, binder);
-    }
-    if k == 125 {
+    if k == 41 || k == 125 {
         let mut cur = AstNodes[nid].b;
         while cur != 0 {
             if !is_term(AstNodes[ListItems[cur].node_id].a, params, binder) {
@@ -2086,33 +2173,25 @@ fn is_term(nid: u64, params: u64, binder: u64) -> bool
         }
         return true;
     }
-    if k == 123 || k == 124 {
-        return AstNodes[nid].e < params;
+    if k == 122 {
+        return is_term(AstNodes[nid].c, params, binder);
     }
     if k == 110 || k == 111 {
         return is_term(AstNodes[nid].a, params, binder) && is_term(AstNodes[nid].b, params, binder)
             && is_term(AstNodes[nid].c, params, AstNodes[nid].e + 1);
     }
-    if k == 2 && AstNodes[nid].e + 1 == binder {
-        return true;
+    if k == 100 || k == 101 || k == 112 || k == 113 {
+        return vec_slot(nid) < params && (k == 100 || is_term(vec_index(nid), params, binder));
     }
-    if k == 113 {
-        return AstNodes[nid].e < params && is_term(AstNodes[nid].b, params, binder);
-    }
-    if k == 100 || k == 101 || k == 112 {
-        return AstNodes[nid].f < params && (k == 100 || is_term(ListItems[AstNodes[nid].b].node_id, params, binder));
-    }
-    if k == 3 {
+    if k == 3 || k == 33 {
         return is_term(AstNodes[nid].b, params, binder) && is_term(AstNodes[nid].c, params, binder);
     }
-    if k == 6 {
+    if k == 6 || k == 151 || k == 190 || k == 191 {
         return is_term(AstNodes[nid].a, params, binder);
     }
-    if k == 25 || k == 152 || k == 193 {
-        return is_term(AstNodes[nid].a, params, binder) && is_term(match_value(AstNodes[nid].b), params, binder)
-            && is_term(match_value(AstNodes[nid].c), params, binder);
-    }
-    k == 1 || k == 9 || (k == 2 && AstNodes[nid].e < params && (AstNodes[nid].ty == 2 || AstNodes[nid].ty == 3 || AstNodes[nid].ty == 5 || AstNodes[nid].ty == 7))
+    (k == 25 || k == 152 || k == 193) && is_term(AstNodes[nid].a, params, binder)
+        && is_term(match_value(AstNodes[nid].b), params, binder)
+        && is_term(match_value(AstNodes[nid].c), params, binder)
 }
 
 // ----------------------------------------------------------------------------
@@ -2610,7 +2689,7 @@ fn orders_neighbors(nid: u64) -> bool
 
 // The comparison of the elements at two positions, each a term of the formula.
 fn smt_order(nid: u64, first: str, last: str)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
 {
     let order = AstNodes[nid].c;
     Out.str(smt_operator(AstNodes[order].a));
@@ -2630,7 +2709,7 @@ fn smt_order(nid: u64, first: str, last: str)
 }
 
 fn smt_pair(nid: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
 {
     Out.str("(and (<= ");
     smt_term(AstNodes[nid].a);
@@ -2948,7 +3027,7 @@ fn prove(fi: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
 {
     let prefix = prefix_loop(fi);
-    let calls = check_provable(fi, prefix);
+    let calls = check_provable(fi);
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
         if AstNodes[nid].kind == 14 {
@@ -3086,33 +3165,6 @@ fn is_literal_value(nid: u64) -> bool
     true
 }
 
-// Use ground facts for each cell. The callee's ordinary range and bounds
-// obligations still apply to the same vector, including unselected cells.
-fn smt_literal_vector(nid: u64)
-    uses { AstNodes, ListItems, Out }
-{
-    Out.str("(declare-const lit");
-    Out.u64(nid);
-    Out.str(" Vec)\n(assert (= (vlen lit");
-    Out.u64(nid);
-    Out.str(") ");
-    Out.u64(AstNodes[nid].c);
-    Out.str("))\n");
-    let mut item = AstNodes[nid].b;
-    let mut i: u64 = 0;
-    while item != 0 {
-        Out.str("(assert (= (vget lit");
-        Out.u64(nid);
-        Out.str(" ");
-        Out.u64(i);
-        Out.str(") ");
-        Out.u64(AstNodes[ListItems[item].node_id].a);
-        Out.str("))\n");
-        i += 1;
-        item = ListItems[item].next;
-    }
-}
-
 // vc_open will check nested preconditions before using these postconditions.
 fn literal_args(call: u64, head: u64, end: u64) -> bool
     uses { AstNodes, ListItems, Fns, Out }
@@ -3140,8 +3192,6 @@ fn literal_args(call: u64, head: u64, end: u64) -> bool
             }
         } else if !is_literal_value(nid) {
             return false;
-        } else if k == 21 {
-            smt_literal_vector(nid);
         }
         arg = ListItems[arg].next;
     }
@@ -3195,9 +3245,6 @@ fn local_call_inputs(fi: u64, call: u64) -> bool
     while item != cur {
         let stmt = ListItems[item].node_id;
         let value = AstNodes[stmt].c;
-        if AstNodes[value].kind == 21 {
-            smt_literal_vector(value);
-        }
         declare_const("s", AstNodes[stmt].e, AstNodes[stmt].ty);
         Out.str("(assert (= s");
         Out.u64(AstNodes[stmt].e);
@@ -3212,7 +3259,7 @@ fn local_call_inputs(fi: u64, call: u64) -> bool
 // Typestate slots are immutable and unique. A constructor using only inputs
 // can be replayed at a take without assuming anything about the caller's path.
 fn taken_constructor(fi: u64, slot: u64) -> u64
-    uses { AstNodes, ListItems, Params, Fns }
+    uses { State, Tokens, AstNodes, ListItems, Params, Fns }
 {
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
@@ -3273,8 +3320,9 @@ fn prove_call_inputs(fi: u64, call: u64) -> bool
         }
         arg = ListItems[arg].next;
     }
-    opened += vc_open(call, 0);
-    Out.str("true");
+    // Only the precondition counts here, so the callee can have effects.
+    opened += vc_items(call, 0);
+    smt_contract(call, callee, false);
     close_parens(opened);
     Out.str("))\n(check-sat)\n");
     Io.check_z3_buf() == 0
