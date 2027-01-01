@@ -279,6 +279,13 @@ two mut_for "$f ensures { a.len() == old(a.len()) } { let size = a.len(); for i 
 # The order of reads and changes inside of one expression has no model.
 unproven mut_in_expression "$g fn f(x: u64) -> u64 requires { x < 9 } ensures |r| { true } { let mut a = [x]; a[0] + g(mut a, 1) }"
 
+# The prover knows nothing of a str, so two texts are neither equal nor different.
+t='typestate N { A { w: str, n: u64 }, B { w: str, n: u64 } }'
+proved text_kept "$t fn f(take s: N<A>) -> N<B> ensures |r| { r.n == s.n } { new N.B { w: \"x\", n: s.n } }"
+unproven text_equal "$t fn f(take s: N<A>) -> N<B> ensures |r| { r.w == s.w } { new N.B { w: \"x\", n: s.n } }"
+unproven text_different "$t fn f(take s: N<A>) -> N<B> ensures |r| { r.w != s.w } { new N.B { w: \"x\", n: s.n } }"
+unproven text_literals 'fn f() -> bool ensures |r| { r } { "a" == "b" }'
+
 # Two keys can be one row, and two tables never are.
 f='@server fn f(x: Key<A>, y: Key<A>) uses { A } requires { x < A.len(), y < A.len()'
 proved keys_differ "$f, x != y } ensures { A[x].a == 1 } { A[x].a = 1; A[y].a = 2; }"

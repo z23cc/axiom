@@ -1135,9 +1135,6 @@ fn smt_term(nid: u64)
         Out.str(")");
     } else if k == 122 {
         smt_term(AstNodes[nid].c);
-    } else if k == 5 {
-        // Contracts cannot compare or measure a str, so nothing can follow from this value.
-        Out.str("0");
     } else if k == 8 {
         smt_cell(nid);
     } else if k == 252 {
@@ -1268,7 +1265,8 @@ fn smt_term(nid: u64)
             smt_term(ListItems[AstNodes[nid].b].node_id);
             Out.str(")))");
         }
-    } else if k == 4 || k == 1003 {
+    } else if k == 4 || k == 5 || k == 1003 {
+        // An arbitrary value of its own. Of a str this is all that the prover knows.
         Out.str("c");
         Out.u64(nid);
     } else if k == 6 {
@@ -2148,7 +2146,7 @@ fn smt_declarations(fi: u64)
     smt_count_functions();
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
-        if (AstNodes[nid].kind == 4 || meaning(nid) == 1003) && AstNodes[nid].ty != 1 {
+        if (AstNodes[nid].kind == 4 || AstNodes[nid].kind == 5 || meaning(nid) == 1003) && AstNodes[nid].ty != 1 {
             declare_const("c", nid, AstNodes[nid].ty);
         }
         if AstNodes[nid].ty == 5 && (AstNodes[nid].kind == 124 || AstNodes[nid].kind == 250 || AstNodes[nid].kind == 251) {
