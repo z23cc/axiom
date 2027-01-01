@@ -47,12 +47,17 @@ pub struct Spelling {
     pub span: Span,
     /// The new spelling of the whole `span`. None if it has to be written by hand.
     pub fix: Option<QuickFix>,
+    /// The same change in small parts, so that the text between them stays as it is.
+    pub(crate) edits: Edits,
 }
 
-/// A rule and the changes of the text for it, in order.
+/// Parts of a text with their new text, in order.
+pub(crate) type Edits = Vec<(Range<usize>, String)>;
+
+/// A rule and the changes of the text for it.
 pub(super) struct Note {
     rule: &'static Rule,
-    edits: Vec<(Range<usize>, String)>,
+    edits: Edits,
     by_hand: bool,
 }
 
@@ -83,23 +88,32 @@ impl Note {
             start,
             end,
         };
-        let fix = || {
-            let mut replacement = String::new();
-            let mut at = start;
-            for (range, text) in &self.edits {
-                replacement += src.get(at..range.start)?;
-                replacement += text;
-                keep_comments(src.get(range.clone())?, &mut replacement)?;
-                at = range.end;
-            }
-            Some(QuickFix { span, replacement })
-        };
+        let (fix, edits) = self.fix(src, span).unzip();
         Some(Spelling {
             code: self.rule.code,
             message: self.rule.message,
             span,
-            fix: if self.by_hand { None } else { fix() },
+            fix,
+            edits: edits.unwrap_or_default(),
         })
+    }
+
+    fn fix(&self, src: &str, span: Span) -> Option<(QuickFix, Edits)> {
+        if self.by_hand {
+            return None;
+        }
+        let mut edits = Vec::new();
+        let mut replacement = String::new();
+        let mut at = span.start;
+        for (range, text) in &self.edits {
+            replacement += src.get(at..range.start)?;
+            let mut text = text.clone();
+            keep_comments(src.get(range.clone())?, &mut text)?;
+            replacement += &text;
+            edits.push((range.clone(), text));
+            at = range.end;
+        }
+        Some((QuickFix { span, replacement }, edits))
     }
 }
 
@@ -133,7 +147,7 @@ impl Parser {
         self.old_parts(rule, edits.map(|(range, text)| (range, text.into())).into());
     }
 
-    pub(super) fn old_parts(&mut self, rule: &'static Rule, edits: Vec<(Range<usize>, String)>) {
+    pub(super) fn old_parts(&mut self, rule: &'static Rule, edits: Edits) {
         self.spellings.push(Note {
             rule,
             edits,

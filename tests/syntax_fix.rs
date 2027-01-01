@@ -1,7 +1,7 @@
 use crate::support;
 use crate::temp::temp_folder;
 
-use axiom::ai::syntax_fix::respell;
+use axiom::ai::syntax_fix::{respell, respell_rust, respell_shell};
 use axiom::doc::diagnostics;
 use axiom::fmt::same_program;
 use axiom::parser::parse_module;
@@ -203,6 +203,68 @@ fn a_text_that_does_not_parse_is_repaired_or_refused() {
 
     let error = respell("module app\nfn f() -> u64 { let }\n").unwrap_err();
     assert_eq!(error.span.line, 2);
+}
+
+#[test]
+fn programs_in_rust_strings_change_and_the_rest_of_the_file_stays() {
+    let old = r####"// "fn f() -> () {}" and 'x
+const A: char = '"'; // it's
+fn rust<'a>(x: &'a str) -> () {
+    let plain = "fn f() -> () { g(\"a\\n\u{e9}\"); }\ntest early { \
+        f(); }";
+    let raw = r#"
+        fn f(m: Map) -> str { f"{Range.new(0, 3).len()}" }
+    "#;
+    let quote = r"test early { f(); }";
+    let template = format!("struct P {{ x: u64 }} fn f(x: {ty}) -> () {{ let p = new P {{ x: x }}; {body} }}");
+    let positional = format!("fn f() -> u64 {{ {} + 0X1F }}", 1);
+    let near = format!("fn f(a: ({ty})) {{ }}");
+    let text = "the function f() -> () {}";
+    let wrong = "fn f( -> () {}";
+    let python = "import os";
+}
+"####;
+    let new = r####"// "fn f() -> () {}" and 'x
+const A: char = '"'; // it's
+fn rust<'a>(x: &'a str) -> () {
+    let plain = "fn f() { g(\"a\\n\u{e9}\"); }\ntest \"early\" { \
+        f(); }";
+    let raw = r#"
+        fn f(m: Map<u64, u64>) -> str { f"{(0..3).len()}" }
+    "#;
+    let quote = r"test early { f(); }";
+    let template = format!("struct P {{ x: u64 }} fn f(x: {ty}) {{ let p = new P {{ x }}; {body} }}");
+    let positional = format!("fn f() -> u64 {{ {} + 0x1F }}", 1);
+    let near = format!("fn f(a: ({ty})) {{ }}");
+    let text = "the function f() -> () {}";
+    let wrong = "fn f( -> () {}";
+    let python = "import os";
+}
+"####;
+    let fixed = respell_rust(old);
+    assert_eq!(fixed.text, new);
+    let left: Vec<_> = fixed.left.iter().map(|s| (s.code, s.span.line)).collect();
+    // `r"` has no place for a quote, and `{ty}` can be a tuple without its parentheses.
+    assert_eq!(left, [("SYNTAX_TEST_NAME", 9), ("SYNTAX_TYPE_PARENS", 12)]);
+    let unread: Vec<_> = fixed.unread.iter().map(|e| e.span.line).collect();
+    assert_eq!(unread, [14]);
+    assert!(respell_rust(new).applied.is_empty());
+}
+
+#[test]
+fn programs_in_here_documents_change() {
+    let old = "# cat <<'AX'\ncat > a.ax <<'AX'\nmodule a;\nfn f() -> () {}\nAX\n\
+        cat > b.ax <<AX\nmodule $1;\n$2\nAX\n\
+        cat > c.ax <<AX\nmodule c\nfn f(m: Map) -> $1 { ${2:-g(1)} }\ntest early { let s = \"\\$1\"; }\nAX\n\
+        python3 - <<'PY'\nimport os\nPY\necho 'fn f() -> () {}'\n";
+    let fixed = respell_shell(old);
+    let new = old
+        .replacen("module a;\nfn f() -> ()", "module a\nfn f()", 1)
+        .replacen("Map)", "Map<u64, u64>)", 1)
+        .replacen("test early", "test \"early\"", 1);
+    assert_eq!(fixed.text, new);
+    let unread: Vec<_> = fixed.unread.iter().map(|e| e.span.line).collect();
+    assert_eq!(unread, [8]);
 }
 
 fn sources(folder: &Path, found: &mut Vec<PathBuf>) {

@@ -40,6 +40,14 @@ Every edit keeps the syntax tree, the comments and the layout. It proves
 nothing and changes no contract. Without `--write` it only reports. The
 exit code is 2 if a file does not parse or a place is left.
 
+A folder also gives its `.rs` and `.sh` files: the programs in Rust string
+literals, which can be templates for `format!`, and in here-documents. The
+value of a placeholder is unknown, so nothing next to one changes. Programs
+that do not parse are listed and stay. Run `cargo fmt` afterwards.
+
+`bench/selfhost/respelled.py` compares the LLVM IR and the runs of every
+changed program before and after.
+
 ## Editing a draft
 
 Pass a top-level boolean `normalize` on `patch`, `batch`, `add_fn` or

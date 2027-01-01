@@ -108,7 +108,7 @@ pub use fixes::QuickFix;
 pub(crate) use fixes::syntax_fix;
 mod spellings;
 pub use spellings::Spelling;
-pub(crate) use spellings::parse_with_spellings;
+pub(crate) use spellings::{Edits, parse_with_spellings};
 
 struct Parser {
     arrays: BTreeMap<usize, Span>,
