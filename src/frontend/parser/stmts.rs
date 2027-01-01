@@ -672,14 +672,9 @@ impl Parser {
                     mutable: false,
                     name: kname,
                     ty: None,
-                    value: Expr::MethodCall {
-                        receiver: mk,
-                        method: "get".into(),
-                        args: vec![CallArg {
-                            mode: ParamMode::Read,
-                            expr: Expr::Var(mi.clone(), ksp),
-                            span: ksp,
-                        }],
+                    value: Expr::TableIndex {
+                        table: mk,
+                        key: Box::new(Expr::Var(mi.clone(), ksp)),
                         span: ksp,
                     },
                     span: ksp,
@@ -690,14 +685,9 @@ impl Parser {
                     mutable: false,
                     name: vname,
                     ty: None,
-                    value: Expr::MethodCall {
-                        receiver: mv,
-                        method: "get".into(),
-                        args: vec![CallArg {
-                            mode: ParamMode::Read,
-                            expr: Expr::Var(mi.clone(), vsp),
-                            span: vsp,
-                        }],
+                    value: Expr::TableIndex {
+                        table: mv,
+                        key: Box::new(Expr::Var(mi.clone(), vsp)),
                         span: vsp,
                     },
                     span: vsp,
