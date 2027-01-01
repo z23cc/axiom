@@ -189,8 +189,8 @@ const CHECKED: [(&str, &str, &str); 26] = [
     ),
     (
         "SYNTAX_MAP_NEW",
-        "fn f() { let a = Map.new(); let b = Map.with_capacity_str(3); let c = StrMap.new(); let d: Map<u64, str> = Map.new(); }",
-        "fn f() { let a = Map<u64, u64>.new(); let b = Map<str, u64>.with_capacity(3); let c = Map<str, u64>.new(); let d: Map<u64, str> = Map<u64, str>.new(); }",
+        "fn f() { let a = Map.new(); let b = Map.with_capacity_str(3); let c = StrMap.new(); let d: Map<u64, str> = Map.new(); let e: Map<u64, Vec<u64>> = Map.new(); }",
+        "fn f() { let a = Map<u64, u64>.new(); let b = Map<str, u64>.with_capacity(3); let c = Map<str, u64>.new(); let d: Map<u64, str> = Map<u64, str>.new(); let e: Map<u64, Vec<u64>> = Map<u64, Vec<u64>>.new(); }",
     ),
     (
         "SYNTAX_OPTION_PATTERN",
