@@ -516,7 +516,12 @@ fn every_program_of_the_repository_has_new_spellings() {
         // Some examples show a mistake.
         if parse_module(&source).is_ok() {
             let fixed = respell(&source).unwrap();
-            assert!(fixed.applied.is_empty(), "{}: {:?}", path.display(), fixed.applied);
+            assert!(
+                fixed.applied.is_empty(),
+                "{}: {:?}",
+                path.display(),
+                fixed.applied
+            );
         }
     }
 }
@@ -543,8 +548,14 @@ fn an_old_spelling_is_an_error_whose_fix_applies() {
             panic!("{report}");
         };
         assert_eq!(error["severity"], "ERROR");
-        assert_eq!((&error["code"], &error["file"]), (&code.into(), &"main.ax".into()));
-        assert_eq!((&error["line"], &error["col"]), (&place.0.into(), &place.1.into()));
+        assert_eq!(
+            (&error["code"], &error["file"]),
+            (&code.into(), &"main.ax".into())
+        );
+        assert_eq!(
+            (&error["line"], &error["col"]),
+            (&place.0.into(), &place.1.into())
+        );
         let fix = &error["quick_fix"];
         let at = |key: &str| fix["span"][key].as_u64().unwrap() as usize;
         text.replace_range(at("start")..at("end"), fix["replacement"].as_str().unwrap());
@@ -556,7 +567,10 @@ fn an_old_spelling_is_an_error_whose_fix_applies() {
     for command in [&["run"][..], &["build"], &["test", "main.ax"]] {
         let (out, err) = support::cli(OLD, command, 1);
         let text = format!("{out}{err}");
-        assert!(text.contains("SYNTAX_MODULE_SEMICOLON"), "{command:?}: {text}");
+        assert!(
+            text.contains("SYNTAX_MODULE_SEMICOLON"),
+            "{command:?}: {text}"
+        );
         assert!(text.contains(", and 2 more"), "{command:?}: {text}");
     }
 }
@@ -565,12 +579,18 @@ fn an_old_spelling_is_an_error_whose_fix_applies() {
 #[test]
 fn an_error_can_need_the_type_of_a_value() {
     for (code, source) in [
-        ("SYNTAX_INDEX_GET", "fn main() -> u64 { let v = [7]; v.get(0) }"),
+        (
+            "SYNTAX_INDEX_GET",
+            "fn main() -> u64 { let v = [7]; v.get(0) }",
+        ),
         (
             "SYNTAX_MAP_GET",
             "fn main() -> u64 { let m = Map<u64, u64>.new(); m[1] }",
         ),
-        ("SYNTAX_TEXT_EQ", "fn main() -> bool { Str.eq(\"a\", \"b\") }"),
+        (
+            "SYNTAX_TEXT_EQ",
+            "fn main() -> bool { Str.eq(\"a\", \"b\") }",
+        ),
     ] {
         let report = check(&format!("module app\n{source}\n"), 1);
         assert_eq!(report["tier0_diagnostics"][0]["code"], code, "{report}");

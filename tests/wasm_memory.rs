@@ -82,11 +82,11 @@ fn calls_from_the_host_give_their_memory_back() {
         fn make(i: u64) -> P { new P { a: i, b: 2 } }
         fn bump(mut x: u64) { x += 1; }
         fn vectors(n: u64) -> u64 {
-            let mut v = Vec.new(); for i in 0..200 { v.push(i * 2); } v.len() + v.get(n)
+            let mut v: Vec<u64> = []; for i in 0..200 { v.push(i * 2); } v.len() + v[n]
         }
         fn texts(n: u64) -> u64 {
-            let t = Str.concat("abcdefgh", "ijkl"); let u = Str.concat(t, t);
-            Str.len(u) + Str.byte_at(u, n)
+            let t = f"abcdefgh{\"ijkl\"}"; let u = f"{t}{t}";
+            u.len() + u.byte_at_or(n, 0)
         }
         fn structs(n: u64) -> u64 {
             let p = make(n); let mut k = p.a; bump(mut k); let q = make(k);
@@ -94,19 +94,19 @@ fn calls_from_the_host_give_their_memory_back() {
         }
         fn arenas(n: u64) -> u64 {
             let mut s: u64 = 0;
-            arena { let mut w = Vec.new(); for i in 0..100 { w.push(i + n); } s = w.wrapping_sum(); }
+            arena { let mut w: Vec<u64> = []; for i in 0..100 { w.push(i + n); } s = w.wrapping_sum(); }
             s
         }
         fn maps(n: u64) -> u64 {
-            let mut m = Map.new(); for i in 0..50 { m.set(i, i + n); }
-            let mut s: Map<str, u64> = StrMap.new();
-            s.set("alpha", n); s.set(Str.concat("be", "ta"), 2);
+            let mut m = Map<u64, u64>.new(); for i in 0..50 { m[i] = i + n; }
+            let mut s: Map<str, u64> = Map<str, u64>.new();
+            s["alpha"] = n; s[f"be{\"ta\"}"] = 2;
             let ks = m.keys();
-            m.len() + m.get(7) + ks.len() + s.get("beta") + s.get("alpha")
+            m.len() + m.get_or(7, 0) + ks.len() + s.get_or("beta", 0) + s.get_or("alpha", 0)
         }
         fn buffers(n: u64) -> u64 {
             let mut b = StrBuf.new(); for i in 0..40 { b.push_u64(i + n); }
-            let t = b.as_str(); Str.len(t) + Str.byte_at(t, n)
+            let t = b.as_str(); t.len() + t.byte_at_or(n, 0)
         }"#;
     let calls = [
         ("vectors", 3, 206),
@@ -128,7 +128,7 @@ fn a_loop_in_one_call_reuses_what_each_turn_drops() {
         fn bump(mut x: u64) { x += 1; }
         fn vecs(n: u64) -> u64 {
             let mut s: u64 = 0;
-            for i in 0..n { let mut v = Vec.new(); v.push(i); s += v.get(0); }
+            for i in 0..n { let mut v: Vec<u64> = []; v.push(i); s += v[0]; }
             s
         }
         fn structs(n: u64) -> u64 {
@@ -139,14 +139,14 @@ fn a_loop_in_one_call_reuses_what_each_turn_drops() {
         }
         fn arenas(n: u64) -> u64 {
             let mut s: u64 = 0;
-            for i in 0..n { arena { let mut v = Vec.new(); v.push(i); s += v.get(0); } }
+            for i in 0..n { arena { let mut v: Vec<u64> = []; v.push(i); s += v[0]; } }
             s
         }
         fn shares(n: u64) -> u64 {
             let mut s: u64 = 0;
             for i in 0..n {
-                let mut v = Vec.new(); v.push(i); let w = take v;
-                v = Vec.new(); v.push(1); s += w.get(0) + v.get(0);
+                let mut v: Vec<u64> = []; v.push(i); let w = take v;
+                v = []; v.push(1); s += w[0] + v[0];
             }
             s
         }
@@ -154,9 +154,9 @@ fn a_loop_in_one_call_reuses_what_each_turn_drops() {
             let mut s: u64 = 0;
             for i in 0..n {
                 arena {
-                    let mut v = Vec<u64>.new(); v.push(i);
-                    let mut m = Map<u64, Vec<u64>>.new(); m.set(0, v);
-                    let w = m.get(0); s += w.get(0);
+                    let mut v: Vec<u64> = []; v.push(i);
+                    let mut m = Map<u64, Vec<u64>>.new(); m[0] = v;
+                    let w = m.get(0); s += w[0];
                 }
             }
             s
@@ -181,7 +181,7 @@ fn a_text_of_a_buffer_that_is_only_read_takes_no_memory() {
             let mut b = StrBuf.new(); let mut h: u64 = 0;
             for i in 0..n {
                 b.push_str("01234567890123456789012345678901234567890123456789;");
-                if Str.ends_with(b.as_str(), ";") { h += 1; }
+                if b.as_str().ends_with(";") { h += 1; }
             }
             h
         }"#;
@@ -196,31 +196,31 @@ fn a_text_of_a_buffer_that_is_only_read_takes_no_memory() {
 #[test]
 fn a_text_made_from_the_text_of_a_buffer_stays_as_it_is() {
     let program = r#"module made
-        fn same(s: str, t: str) -> u64 { if Str.eq(s, t) { 1 } else { 0 } }
+        fn same(s: str, t: str) -> u64 { if s == t { 1 } else { 0 } }
         fn filled() -> StrBuf { let mut b = StrBuf.new(); b.push_str(" aBc "); b }
         fn spoil(mut b: StrBuf) { b.clear(); b.push_str("zzzzz"); }
         fn replaced(n: u64) -> u64 {
             let mut b = filled();
-            let none = Str.replace(b.as_str(), "", "x");
-            let long = Str.replace(b.as_str(), "longer than it", "x");
-            let missing = Str.replace(b.as_str(), "q", "x");
-            let found = Str.replace(b.as_str(), "a", "x");
+            let none = b.as_str().replace("", "x");
+            let long = b.as_str().replace("longer than it", "x");
+            let missing = b.as_str().replace("q", "x");
+            let found = b.as_str().replace("a", "x");
             spoil(mut b);
             same(none, " aBc ") + same(long, " aBc ") * 10 + same(missing, " aBc ") * 100
                 + same(found, " xBc ") * n
         }
         fn others(n: u64) -> u64 {
             let mut b = filled();
-            let whole = Str.slice(b.as_str(), 0, 5);
-            let joined = Str.concat(b.as_str(), "");
-            let trimmed = Str.trim(b.as_str());
-            let low = Str.to_lower(b.as_str());
-            let up = Str.to_upper(b.as_str());
-            let parts = Str.split(b.as_str(), ",");
+            let whole = b.as_str().slice(0, 5);
+            let joined = f"{b.as_str()}";
+            let trimmed = b.as_str().trim_ascii();
+            let low = b.as_str().to_ascii_lowercase();
+            let up = b.as_str().to_ascii_uppercase();
+            let parts = b.as_str().split(",");
             spoil(mut b);
             same(whole, " aBc ") + same(joined, " aBc ") * 10 + same(trimmed, "aBc") * 100
                 + same(low, " abc ") * n + same(up, " ABC ") * n * 10
-                + same(parts.get(0), " aBc ") * n * 100
+                + same(parts[0], " aBc ") * n * 100
         }"#;
     let calls = [("replaced", 1000, 1111), ("others", 1000, 111111)];
     on_every_engine(program, &calls);
@@ -232,12 +232,12 @@ fn small_texts_take_the_memory_of_a_dropped_vector() {
     let program = r#"module reuse
         fn big(n: u64) -> u64 {
             let mut t: u64 = 0;
-            if n > 0 { let mut v = Vec.new(); for i in 0..n { v.push(i); } t = v.len(); }
+            if n > 0 { let mut v: Vec<u64> = []; for i in 0..n { v.push(i); } t = v.len(); }
             t
         }
         fn smalls(n: u64) -> u64 {
-            let mut v: Vec<str> = Vec.new();
-            for i in 0..n { v.push(Str.concat("abc", "defghijkl")); }
+            let mut v: Vec<str> = [];
+            for i in 0..n { v.push(f"abc{\"defghijkl\"}"); }
             v.len()
         }
         fn big_then_smalls(n: u64) -> u64 { big(n * 10) + smalls(n) }"#;
@@ -264,38 +264,38 @@ fn a_container_that_grows_in_an_arena_outlives_it() {
         fn junk(n: u64) -> u64 {
             let mut s: u64 = 0;
             for i in 0..20 {
-                let mut v = Vec.new(); for j in 0..n { v.push(j + 7); }
-                s += v.len() + Str.len(Str.concat("zz", "zzz"))
-                    + Str.len(Str.concat("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "yyyyy"));
+                let mut v: Vec<u64> = []; for j in 0..n { v.push(j + 7); }
+                s += v.len() + f"zz{\"zzz\"}".len()
+                    + f"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz{\"yyyyy\"}".len();
             }
             s
         }
         fn vecs(n: u64) -> u64 {
-            let mut v = Vec.new(); let mut s: u64 = 0;
-            arena { for i in 0..n { v.push(i * 3); let mut t = Vec.new(); t.push(i); s += t.get(0); } }
+            let mut v: Vec<u64> = []; let mut s: u64 = 0;
+            arena { for i in 0..n { v.push(i * 3); let mut t: Vec<u64> = []; t.push(i); s += t[0]; } }
             s += junk(n);
-            for i in 0..v.len() { s += v.get(i); }
+            for i in 0..v.len() { s += v[i]; }
             s
         }
         fn maps(n: u64) -> u64 {
-            let mut m = Map.new(); let mut s: u64 = 0;
-            arena { for i in 0..n { m.set(i, i * 2); } }
+            let mut m = Map<u64, u64>.new(); let mut s: u64 = 0;
+            arena { for i in 0..n { m[i] = i * 2; } }
             s += junk(n);
-            for i in 0..n { s += m.get(i); }
+            for i in 0..n { s += m.get_or(i, 0); }
             s
         }
         fn keys(n: u64) -> u64 {
-            let mut m: Map<str, u64> = StrMap.new(); let mut s: u64 = 0;
+            let mut m: Map<str, u64> = Map<str, u64>.new(); let mut s: u64 = 0;
             arena {
                 for i in 0..n {
                     let mut b = StrBuf.new(); b.push_str("key"); b.push_u64(i);
-                    m.set(b.as_str(), i + 1);
+                    m[b.as_str()] = i + 1;
                 }
             }
             s += junk(n);
             for i in 0..n {
                 let mut b = StrBuf.new(); b.push_str("key"); b.push_u64(i);
-                s += m.get(b.as_str());
+                s += m.get_or(b.as_str(), 0);
             }
             s
         }
@@ -303,12 +303,12 @@ fn a_container_that_grows_in_an_arena_outlives_it() {
             let mut b = StrBuf.new();
             arena { for i in 0..n { b.push_u64(i); } }
             let s = junk(n); let x = b.as_str();
-            s + x.len() + Str.byte_at(x, 150)
+            s + x.len() + x.byte_at_or(150, 0)
         }
         struct P { a: u64, b: u64 }
         fn structs(n: u64) -> u64 {
             let mut m = Map<u64, P>.new(); let mut s: u64 = 0;
-            arena { for i in 0..n { m.set(i, new P { a: i, b: i * 3 }); } }
+            arena { for i in 0..n { m[i] = new P { a: i, b: i * 3 }; } }
             s += junk(n);
             for i in 0..n { let p = m.get(i); s += p.a + p.b; }
             s
@@ -318,7 +318,7 @@ fn a_container_that_grows_in_an_arena_outlives_it() {
             arena {
                 for i in 0..n {
                     let mut b = StrBuf.new(); b.push_u64(i);
-                    m.set(b.as_str(), new P { a: i, b: i * 3 });
+                    m[b.as_str()] = new P { a: i, b: i * 3 };
                 }
             }
             s += junk(n);
@@ -345,31 +345,31 @@ const HOSTED: &str = r#"module hosted
     struct P { a: u64, b: u64 }
     fn make(i: u64) -> P { new P { a: i, b: 2 } }
     fn work(n: u64) -> u64 {
-        let mut v = Vec.new(); let p = make(n); for i in 0..200 { v.push(i + 7000); }
-        let t = Str.concat("abcdefgh", "ijkl");
-        v.get(199) + t.len() + p.a + p.b
+        let mut v: Vec<u64> = []; let p = make(n); for i in 0..200 { v.push(i + 7000); }
+        let t = f"abcdefgh{\"ijkl\"}";
+        v[199] + t.len() + p.a + p.b
     }
     fn bad(n: u64) -> u64 {
-        let mut v = Vec.new(); let p = make(n); for i in 0..200 { v.push(i); }
+        let mut v: Vec<u64> = []; let p = make(n); for i in 0..200 { v.push(i); }
         let row = [n]; let same = row.clone();
-        arena { let mut w = Vec.new(); w.push(p.a); v.push(w.get(n)); }
+        arena { let mut w: Vec<u64> = []; w.push(p.a); v.push(w[n]); }
         v.len() + same.len() - row.len()
     }
     fn endless(n: u64) -> u64 {
-        let p = make(n); let mut v = Vec.new(); v.push(n);
+        let p = make(n); let mut v: Vec<u64> = []; v.push(n);
         let r = endless(n + 1);
-        r + p.a + v.get(0)
+        r + p.a + v[0]
     }
     fn say(n: u64) -> u64 uses { Console } {
-        let p = make(n); let t = Str.concat("abcdefgh", "ijkl");
-        let mut v = Vec.new(); for i in 0..200 { v.push(n * 1000 + i); }
+        let p = make(n); let t = f"abcdefgh{\"ijkl\"}";
+        let mut v: Vec<u64> = []; for i in 0..200 { v.push(n * 1000 + i); }
         let mut s: u64 = 0;
         arena {
-            let mut w = Vec.new(); for i in 0..20 { w.push(n + i); }
+            let mut w: Vec<u64> = []; for i in 0..20 { w.push(n + i); }
             Console.print("in");
             s = w.wrapping_sum();
         }
-        s + v.wrapping_sum() + Str.byte_at(t, 11) + p.a * 3 + p.b
+        s + v.wrapping_sum() + t.byte_at_or(11, 0) + p.a * 3 + p.b
     }"#;
 
 #[test]
@@ -446,40 +446,40 @@ fn an_import_that_calls_an_export_leaves_the_outer_call_whole() {
 fn leaving_an_arena_early_frees_it() {
     let program = "module flow
         fn brk(n: u64) -> u64 {
-            let mut kept = Vec.new(); let mut s: u64 = 0;
+            let mut kept: Vec<u64> = []; let mut s: u64 = 0;
             for i in 0..n {
                 arena {
-                    let mut v = Vec.new(); v.push(i); kept.push(v.get(0) * 3);
+                    let mut v: Vec<u64> = []; v.push(i); kept.push(v[0] * 3);
                     if i == 7 { s += 100; break; }
                     if i % 2 == 0 { continue; }
-                    s += v.get(0);
+                    s += v[0];
                 }
             }
-            let mut other = Vec.new(); for i in 0..20 { other.push(999); }
+            let mut other: Vec<u64> = []; for i in 0..20 { other.push(999); }
             s + kept.wrapping_sum()
         }
         fn early(k: u64) -> u64 {
             arena {
-                let mut v = Vec.new();
+                let mut v: Vec<u64> = [];
                 for i in 0..10 {
                     v.push(i);
                     arena {
-                        let mut w = Vec.new(); w.push(i);
-                        if i == k { return v.len() * 10 + w.get(0); }
+                        let mut w: Vec<u64> = []; w.push(i);
+                        if i == k { return v.len() * 10 + w[0]; }
                     }
                 }
             }
             1
         }
         fn ret(k: u64) -> u64 {
-            let mut kept = Vec.new(); kept.push(k);
+            let mut kept: Vec<u64> = []; kept.push(k);
             let a = early(k);
-            let mut other = Vec.new(); for i in 0..20 { other.push(999); }
-            a * 100 + kept.get(0)
+            let mut other: Vec<u64> = []; for i in 0..20 { other.push(999); }
+            a * 100 + kept[0]
         }
         fn deep(n: u64) -> u64 {
             let mut t: u64 = 0;
-            arena { let mut v = Vec.new(); v.push(n); if n > 0 { t = deep(n - 1); } t += v.get(0); }
+            arena { let mut v: Vec<u64> = []; v.push(n); if n > 0 { t = deep(n - 1); } t += v[0]; }
             t
         }
         fn repeated(n: u64) -> u64 {
@@ -566,7 +566,7 @@ fn nested_struct_vectors_keep_fields_across_growth_and_replacement() {
         fn record(i: u64) -> Record {
             let leaf = new Leaf { active: i % 2 == 0, key: 4294967296 + i + 2,
                                   label: "abc", weight: 1.25 };
-            new Record { tail: i + 3, leaf: leaf, head: i + 1 }
+            new Record { tail: i + 3, leaf, head: i + 1 }
         }
         fn digits(r: Record) -> u64 {
             let k = r.leaf.key - 4294967296;
@@ -580,9 +580,9 @@ fn nested_struct_vectors_keep_fields_across_growth_and_replacement() {
             for i in 0..n { v.push(record(i)); }
             let saved = v[0];
             v[0] = new Record { tail: v[0].head, leaf: v[1].leaf, head: v[0].tail };
-            v.set(1, record(6));
+            v[1] = record(6);
             digits(saved) * 1000000000 + digits(v[0]) * 1000000
-                + digits(v.get(1)) * 1000 + digits(v[n - 1])
+                + digits(v[1]) * 1000 + digits(v[n - 1])
         }"#;
     let calls = [("replace", 6, 123_331_789_678)];
     on_every_engine(program, &calls);
@@ -603,7 +603,7 @@ fn struct_vectors_drop_replaced_and_remaining_heap_fields() {
     let program = "module bags
         struct Bag { tag: u64, row: Vec<u64>, tail: u64 }
         fn bag(x: u64) -> Bag { new Bag { row: [x, x + 1], tail: x + 2, tag: x } }
-        fn digits(b: Bag) -> u64 { b.tag * 100 + b.row.get(1) * 10 + b.tail }
+        fn digits(b: Bag) -> u64 { b.tag * 100 + b.row[1] * 10 + b.tail }
         fn turns(n: u64) -> u64 {
             let mut s = 0;
             for i in 0..n {
@@ -611,9 +611,9 @@ fn struct_vectors_drop_replaced_and_remaining_heap_fields() {
                 v.push(bag(i));
                 v.push(bag(2));
                 v.push(bag(i + 1));
-                v.set(0, bag(4));
+                v[0] = bag(4);
                 v[2] = bag(6);
-                s += digits(v[0]) * 1000000 + digits(v.get(1)) * 1000 + digits(v[2]);
+                s += digits(v[0]) * 1000000 + digits(v[1]) * 1000 + digits(v[2]);
             }
             s
         }";
@@ -629,10 +629,10 @@ fn nested_vectors_drop_replaced_and_remaining_rows() {
                 let mut rows: Vec<Vec<u64>> = [[i], [2, 3]];
                 rows.push([i + 1]);
                 rows[1].push(4);
-                rows.set(0, [5, 6]);
+                rows[0] = [5, 6];
                 rows[2] = [7];
-                s += rows[0].get(1) * 1000 + rows.get(1).get(0) * 100
-                    + rows[1].get(2) * 10 + rows[2].get(0);
+                s += rows[0][1] * 1000 + rows[1][0] * 100
+                    + rows[1][2] * 10 + rows[2][0];
             }
             s
         }";
@@ -647,18 +647,18 @@ fn byte_vectors_that_start_with_the_room_for_words_grow_and_drop() {
             for r in 0..n {
                 let mut b: Vec<u8> = Vec.with_capacity(30);
                 for i in 0..100 { b.push(i + r % 100); }
-                let mut w = Vec.new(); for i in 0..20 { w.push(999000 + i); }
-                s += b.len() + b.get(0) + b.get(29) + b.get(30) + b.get(99) + w.get(19);
+                let mut w: Vec<u64> = []; for i in 0..20 { w.push(999000 + i); }
+                s += b.len() + b[0] + b[29] + b[30] + b[99] + w[19];
             }
             s
         }
         fn filled(n: u64) -> u64 {
             let mut s: u64 = 0;
             for r in 0..n {
-                let mut b: Vec<u8> = Vec.new(); for i in 0..20 { b.push(65 + i); }
-                let mut c: Vec<u8> = Vec.new(); for i in 0..20 { c.push(48); }
+                let mut b: Vec<u8> = []; for i in 0..20 { b.push(65 + i); }
+                let mut c: Vec<u8> = []; for i in 0..20 { c.push(48); }
                 for i in 0..40 { b.push(i + r % 100); }
-                s += b.len() + b.get(0) + b.get(19) + b.get(59) + c.get(19);
+                s += b.len() + b[0] + b[19] + b[59] + c[19];
             }
             s
         }";
@@ -680,47 +680,47 @@ fn a_map_keeps_the_order_of_insertion_and_as_str_keeps_its_text() {
         fn mix(h: u64, x: u64) -> u64 { (h * 31 + x) % 1000000007 }
         fn text(start: u64, s: str) -> u64 {
             let mut h = start;
-            for i in 0..Str.len(s) { h = mix(h, Str.byte_at(s, i)); }
+            for i in 0..s.len() { h = mix(h, s.byte_at_or(i, 0)); }
             mix(h, 1)
         }
         fn pairs(ks: Vec<u64>, vs: Vec<u64>) -> u64 {
             let mut h: u64 = 7;
-            for i in 0..ks.len() { h = mix(mix(h, ks.get(i)), vs.get(i)); }
+            for i in 0..ks.len() { h = mix(mix(h, ks[i]), vs[i]); }
             h
         }
         fn digits(ks: Vec<u64>, vs: Vec<u64>) -> u64 {
             let mut s: u64 = 0;
-            for i in 0..ks.len() { s = s * 100 + ks.get(i) * 10 + vs.get(i); }
+            for i in 0..ks.len() { s = s * 100 + ks[i] * 10 + vs[i]; }
             s
         }
         fn overwritten(n: u64) -> u64 {
-            let mut m: Map<u64, u64> = Map.new();
-            m.set(3, 1); m.set(1, 2); m.set(2, 3); m.set(3, n);
+            let mut m: Map<u64, u64> = Map<u64, u64>.new();
+            m[3] = 1; m[1] = 2; m[2] = 3; m[3] = n;
             digits(m.keys(), m.values())
         }
         fn reinserted(n: u64) -> u64 {
-            let mut m: Map<u64, u64> = Map.new();
-            m.set(3, 1); m.set(1, 2); m.set(2, 3); m.remove(3); m.set(3, n);
+            let mut m: Map<u64, u64> = Map<u64, u64>.new();
+            m[3] = 1; m[1] = 2; m[2] = 3; m.remove(3); m[3] = n;
             digits(m.keys(), m.values())
         }
         fn churn(n: u64) -> u64 {
-            let mut m: Map<u64, u64> = Map.new();
-            for i in 0..500 { m.set((i * 7919) % 1009, i); }
+            let mut m: Map<u64, u64> = Map<u64, u64>.new();
+            for i in 0..500 { m[(i * 7919) % 1009] = i; }
             for i in 0..500 { if i % 3 == 0 { m.remove((i * 7919) % 1009); } }
-            for i in 0..100 { if i % 2 == 0 { m.set((i * 7919) % 1009, i + n); } }
+            for i in 0..100 { if i % 2 == 0 { m[(i * 7919) % 1009] = i + n; } }
             let mut h = mix(pairs(m.keys(), m.values()), m.len());
             m.clear();
             h = mix(mix(h, m.len()), m.keys().len());
-            for i in 0..40 { m.set(100 - i, i); }
+            for i in 0..40 { m[100 - i] = i; }
             h = mix(h, pairs(m.keys(), m.values()));
-            for r in 0..2000 { m.set(r + 200, r); m.remove(r + 200); }
+            for r in 0..2000 { m[r + 200] = r; m.remove(r + 200); }
             mix(mix(h, pairs(m.keys(), m.values())), m.len())
         }
         fn words(n: u64) -> u64 {
-            let mut m: Map<str, u64> = StrMap.new();
+            let mut m: Map<str, u64> = Map<str, u64>.new();
             let mut b = StrBuf.new();
             for i in 0..60 {
-                b.clear(); b.push_str("k"); b.push_u64((i * 37) % 61); m.set(b.as_str(), i);
+                b.clear(); b.push_str("k"); b.push_u64((i * 37) % 61); m[b.as_str()] = i;
             }
             for i in 0..60 {
                 if i % 4 == 0 {
@@ -728,13 +728,13 @@ fn a_map_keeps_the_order_of_insertion_and_as_str_keeps_its_text() {
                 }
             }
             b.clear(); b.push_str("overwritten");
-            m.set("k0", n); m.set("k37", 111); m.set("k5", 222);
+            m["k0"] = n; m["k37"] = 111; m["k5"] = 222;
             let ks = m.keys(); let vs = m.values(); let mut h: u64 = 7;
-            for i in 0..ks.len() { h = mix(text(h, ks.get(i)), vs.get(i)); }
+            for i in 0..ks.len() { h = mix(text(h, ks[i]), vs[i]); }
             h = mix(h, m.len());
             if m.has("zz") { h = mix(h, 5); }
-            m.clear(); m.set("a", 1);
-            mix(mix(mix(h, m.keys().len()), m.get("a")), m.len())
+            m.clear(); m["a"] = 1;
+            mix(mix(mix(h, m.keys().len()), m.get_or("a", 0)), m.len())
         }
         fn snapshots(n: u64) -> u64 {
             let mut t = StrBuf.new(); t.push_str("one"); let x = t.as_str();
@@ -761,7 +761,7 @@ fn the_host_can_free_its_texts_and_nothing_else() {
     let client = axiom::parser::parse_module(
         r#"module client
         @client fn echo(x: str) -> str uses { Net } { @server { x } }
-        @client fn shout(x: str) -> str uses { Net } { let y = Str.concat(x, "!"); @server { y } }
+        @client fn shout(x: str) -> str uses { Net } { let y = f"{x}!"; @server { y } }
         @client fn part_of_the_module() -> str { "literal" }"#,
     )
     .unwrap();
