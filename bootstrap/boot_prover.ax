@@ -1085,6 +1085,9 @@ fn check_provable(fi: u64, prefix: u64) -> bool
     if unsupported_struct_signature(fi) {
         unproven(fi, ": struct contracts require only u64 fields");
     }
+    if has_foreign(fi) {
+        unproven(fi, ": the self-hosted prover cannot use Ptr, Tainted or handler values");
+    }
     if !Fns[fi].has_contract {
         check_signed_proof(fi);
     }
@@ -1110,6 +1113,9 @@ fn check_provable(fi: u64, prefix: u64) -> bool
             Out.str(": the self-hosted prover cannot use ");
             Out.str(Constructs[row].what);
             unproven(fi, Out.snapshot());
+        }
+        if owns_resource(AstNodes[nid].ty) {
+            unproven(fi, ": the self-hosted prover cannot use a value with an `impl Drop`");
         }
         if unsupported_proof_struct(AstNodes[nid].ty) || (k == 43 && unsupported_proof_struct(AstNodes[nid].c)) {
             unproven(fi, ": struct contracts require only u64 fields");

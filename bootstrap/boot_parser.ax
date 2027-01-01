@@ -576,7 +576,7 @@ fn parse_expr() -> u64
 }
 
 fn exportable_item(kind: u64) -> bool {
-    kind == 2 || kind == 29 || kind == 80
+    kind == 2 || kind == 29 || kind == 80 || kind == 180
 }
 
 // Signatures can refer to modules parsed later. Index exports before resolving
@@ -600,7 +600,11 @@ fn index_exports()
             && Tokens[i].kind == 20 && tok_is(i, "pub") && exportable_item(Tokens[i + 1].kind)
             && Tokens[i - 1].kind != 1 && Tokens[i - 1].kind != 11 {
             LoadedMods[mi].has_exports = true;
-            Tokens[i + 2].exported = true;
+            if Tokens[i + 1].kind == 180 && i + 3 < Tokens.len() {
+                Tokens[i + 3].exported = true;
+            } else {
+                Tokens[i + 2].exported = true;
+            }
         }
         i += 1;
     }
@@ -718,16 +722,16 @@ fn owner_live(owner: u64) -> bool
     true
 }
 
-// As in Stage-0, an unused item of std_json is not part of the program. Most of
-// the module is outside of the subset. Everything that is reachable is checked.
-// No other module is pruned, and neither is std_json as the program itself.
-fn link_library()
+// As in Stage-0, an unused item of std_json or std_http is not part of the
+// program. Most of these modules is outside of the subset. Everything that is
+// reachable is checked. No other module is pruned, nor the program itself.
+fn link_library(name: str)
     uses { State, LoadedMods, Tokens, LibraryItems }
 {
     LibraryItems.clear();
     let mut mi: u64 = 1;
     while mi < LoadedMods.len()
-        && !Str.eq_slice(State[0].text, LoadedMods[mi].name_start, LoadedMods[mi].name_len, "std_json") {
+        && !Str.eq_slice(State[0].text, LoadedMods[mi].name_start, LoadedMods[mi].name_len, name) {
         mi += 1;
     }
     if mi >= LoadedMods.len() {
@@ -853,6 +857,9 @@ fn type_name(ty: u64) -> str
     if ty == 19 {
         return "Tainted<i64>";
     }
+    if is_tainted_type(ty) {
+        return tainted_name(untainted(ty));
+    }
     if is_secret_type(ty) {
         return "a Secret parameter";
     }
@@ -875,7 +882,47 @@ fn secret_type(label: u64) -> u64 {
 }
 
 fn is_secret_type(ty: u64) -> bool {
-    ty >= secret_type(0) && !is_result_type(ty)
+    ty >= secret_type(0) && ty < handler_type()
+}
+
+fn handler_type() -> u64 {
+    1152921504606846976
+}
+
+fn tainted_type(ty: u64) -> u64 {
+    if ty == 7 {
+        return 19;
+    }
+    2305843009213693952 + ty
+}
+
+fn is_tainted_type(ty: u64) -> bool {
+    ty == 19 || (ty >= 2305843009213693952 && !is_result_type(ty))
+}
+
+fn untainted(ty: u64) -> u64 {
+    if ty == 19 {
+        return 7;
+    }
+    ty - 2305843009213693952
+}
+
+fn tainted_name(ty: u64) -> str {
+    if ty == 2 {
+        return "Tainted<u64>";
+    }
+    if ty == 3 {
+        return "Tainted<bool>";
+    }
+    if ty == 4 {
+        return "Tainted<str>";
+    }
+    "Tainted<Ptr>"
+}
+
+// The types that pass between C and this compiler in one register.
+fn is_foreign_type(ty: u64) -> bool {
+    ty == 2 || ty == 3 || ty == 4 || ty == 7 || ty == 17
 }
 
 fn is_state_type(ty: u64) -> bool {
@@ -993,15 +1040,17 @@ fn parse_state_type(name: u64) -> u64
     resolve_state(name, state)
 }
 
-fn parse_tainted_type()
-    uses { State, LoadedMods, Tokens, Io, Out, Console }
+fn parse_tainted_type() -> u64
+    uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
 {
-    let _lt = expect(62, "`<i64>` after `Tainted`");
-    let inner = expect(20, "`i64`");
-    if !tok_is(inner, "i64") {
-        refuse(inner, "only Tainted<i64> is in the self-hosted subset");
+    let _lt = expect(62, "`<T>` after `Tainted`");
+    let inner = expect(20, "a type");
+    let ty = type_code(inner);
+    if !is_foreign_type(ty) {
+        refuse(inner, "only Tainted<u64>, i64, bool, str and Ptr are in the self-hosted subset");
     }
     let _gt = expect(64, "`>`");
+    tainted_type(ty)
 }
 
 fn parse_signature_type(free_fn: bool) -> u64
@@ -1009,8 +1058,7 @@ fn parse_signature_type(free_fn: bool) -> u64
 {
     let tok = expect(20, "a type");
     if free_fn && tok_is(tok, "Tainted") {
-        parse_tainted_type();
-        return 19;
+        return parse_tainted_type();
     }
     if free_fn && tok_is(tok, "Result") && peek_k() == 62 {
         return resolve_result(parse_result_payloads());
@@ -1026,7 +1074,7 @@ fn parse_signature_type(free_fn: bool) -> u64
             if free_fn && is_state_type(ty) {
                 return parse_state_type(tok);
             }
-            if !Types[i].in_signature && !(free_fn && (is_enum_type(ty) || is_struct_type(ty))) {
+            if !Types[i].in_signature && !(free_fn && (is_enum_type(ty) || is_struct_type(ty) || ty == 17 || ty == handler_type())) {
                 refuse_name(tok, "", " may not be the type of this parameter, result or column in the self-hosted subset");
             }
             return ty;
@@ -1071,7 +1119,11 @@ fn parse_let() -> u64
         // Resolve local annotations after all struct declarations have been read.
         ty = expect(20, "a type");
         if tok_is(ty, "Tainted") {
-            parse_tainted_type();
+            // A small code would look like a token, which check_let reads again.
+            let tainted = parse_tainted_type();
+            if tainted != 19 {
+                ty = tainted;
+            }
         } else if tok_is(ty, "Result") && peek_k() == 62 {
             ty = resolve_result(parse_result_payloads());
         } else if tok_is(ty, "Option") && peek_k() == 62 {
@@ -1737,8 +1789,8 @@ fn parse_fields(is_struct: bool, visibility: bool) -> u64
             } else if visibility && tok_is(tok, "Vec") && peek_k() == 62 {
                 parse_byte_element();
                 ty = 10;
-            } else if ty != 2 && ty != 3 && ty != 4 && !is_struct_type(ty) {
-                refuse(tok, "only u64, bool, str, named structs and Option<Record> are supported as struct fields");
+            } else if ty != 2 && ty != 3 && ty != 4 && ty != 17 && !is_struct_type(ty) {
+                refuse(tok, "only u64, bool, str, Ptr, named structs and Option<Record> are supported as struct fields");
             }
             add_param(col, ty, count);
             Params[Params.len() - 1].is_private = private_field;
@@ -1810,7 +1862,8 @@ fn parse_value_type(self_ty: u64) -> u64
     if is_struct_type(self_ty) && peek_k() == 20 {
         let tok = State[0].pos;
         let ty = type_code(tok);
-        free_fn = is_struct_type(ty) || is_enum_type(ty) || tok_is(tok, "Option") || tok_is(tok, "Result");
+        free_fn = is_struct_type(ty) || is_enum_type(ty) || ty == 17 || ty == handler_type() || tok_is(tok, "Tainted")
+            || tok_is(tok, "Option") || tok_is(tok, "Result");
     }
     parse_signature_type(free_fn)
 }
@@ -2007,7 +2060,12 @@ fn parse_result(self_ty: u64, binder: u64) -> u64
         if self_ty == 0 && peek_k() == 20 && tok_is(State[0].pos, "Vec") {
             return parse_vector_type();
         }
-        return parse_value_type(self_ty);
+        let result = State[0].pos;
+        let ty = parse_value_type(self_ty);
+        if ty == handler_type() {
+            refuse(result, "a handler can only be a parameter in the self-hosted subset");
+        }
+        return ty;
     }
     1
 }
@@ -2195,6 +2253,9 @@ fn parse_trait()
 {
     let _tk = bump();
     let trait_id = Traits.len();
+    if tok_is(State[0].pos, "Drop") {
+        refuse_name(State[0].pos, "", " is a builtin trait");
+    }
     let _t = Traits.insert(expect(20, "the name of a trait"));
     let _lb = expect(32, "`{`");
     while peek_k() != 33 {
@@ -2219,6 +2280,34 @@ fn parse_trait()
     let _rb = bump();
 }
 
+// The destructor is a method that only the compiler calls. Its struct node
+// names it, so later code can tell a resource from a plain struct.
+fn parse_drop(mi: u64, name: u64)
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Fns, Io, Out, Console }
+{
+    let _for = bump();
+    let target = expect(20, "the name of a struct");
+    let ty = type_code(target);
+    if !is_struct_type(ty) {
+        refuse(target, "`Drop` requires a named struct");
+    }
+    let _n = new_node(31, name, 0, 0, 0);
+    let fi = Fns.len();
+    let _lb = expect(32, "`{`");
+    while peek_k() != 33 {
+        parse_fn(mi, ty, 0);
+    }
+    let _rb = bump();
+    if AstNodes[struct_def(ty)].ty != 0 {
+        refuse_name(target, "", " has two `impl Drop`");
+    }
+    if Fns.len() != fi + 1 || !tok_is(Fns[fi].name_tok, "drop") || Fns[fi].receiver != 1
+        || Fns[fi].param_count != 1 || Fns[fi].ret != 1 || Fns[fi].is_private {
+        refuse(name, "`impl Drop` requires exactly `fn drop(self)` without a result");
+    }
+    AstNodes[struct_def(ty)].ty = fi + 1;
+}
+
 fn parse_impl(mi: u64)
     uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Fns, Impls, Io, Out, Console }
 {
@@ -2226,6 +2315,10 @@ fn parse_impl(mi: u64)
     let name = expect(20, "the name of a trait or struct");
     let mut ty = type_code(name);
     let mut impl_id: u64 = 0;
+    if peek_k() == 18 && tok_is(name, "Drop") {
+        parse_drop(mi, name);
+        return;
+    }
     if eat(18) {
         ty = parse_signature_type(false);
         let _i = Impls.insert(name, ty);
@@ -2264,28 +2357,44 @@ fn parse_module_head() -> u64
     mi
 }
 
-// The two supported libc functions have the same ABI on our 64-bit hosts.
 // Keep declarations outside Fns: they have neither a body nor a proof.
 fn parse_extern(mi: u64)
-    uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
 {
-    let _ext = bump();
+    let ext = bump();
     let _fn = expect(2, "`fn` after `extern`");
     let name = expect(20, "an external function name");
     if LoadedMods[mi].is_pure {
         refuse(name, "a pure module cannot have external functions");
     }
-    if !tok_is(name, "labs") && !tok_is(name, "llabs") {
-        refuse_name(name, "external function ", " is not in the self-hosted subset");
-    }
     let count = parse_params(0, 0);
     let params = first_param(count);
     let ret = parse_result(0, 0);
-    if count != 1 || Params[params].ty != 7 || ret != 7 {
-        refuse(name, "expected an external function of type fn(i64) -> i64");
+    let mut p = params;
+    while p != 0 {
+        if !is_foreign_type(Params[p].ty) && Params[p].ty != handler_type() {
+            refuse(Params[p].name_tok, "an external function takes only u64, i64, bool, str, Ptr and HttpHandler in the self-hosted subset");
+        }
+        p = Params[p].next;
+    }
+    if ret != 1 && !is_foreign_type(ret) {
+        refuse(name, "an external function returns only u64, i64, bool, str, Ptr or unit in the self-hosted subset");
+    }
+    let mut effects: u64 = 0;
+    let declares = eat(13);
+    if declares {
+        effects = parse_uses();
     }
     let _sc = expect(36, "`;`");
-    let def = new_node(170, name, params, AstNodes[0].b, 0);
+    let def = new_node(170, name, params, AstNodes[0].b, count);
+    if ext > 0 && Tokens[ext - 1].kind == 20 && tok_is(ext - 1, "priv") {
+        AstNodes[def].d = 1;
+    }
+    AstNodes[def].e = effects;
+    if declares {
+        AstNodes[def].f = 1;
+    }
+    AstNodes[def].ty = ret;
     AstNodes[0].b = def;
 }
 
@@ -2305,7 +2414,8 @@ fn parse_all()
     let _l0 = ListItems.insert(0, 0);
     let _p0 = Params.insert(0, false, 0, 0);
     index_exports();
-    link_library();
+    link_library("std_http");
+    link_library("std_json");
     register_nominal_types(80);
     register_nominal_types(29);
     register_typestates();
@@ -2316,6 +2426,9 @@ fn parse_all()
             if !exportable_item(peek_k()) {
                 refuse_expected("`struct`, `enum` or `fn` after `pub`");
             }
+        }
+        if peek_k() == 20 && tok_is(State[0].pos, "priv") && Tokens[State[0].pos + 1].kind == 180 {
+            let _priv = bump();
         }
         let k = peek_k();
         if k == 1 || (k == 20 && tok_is(State[0].pos, "pure")) {

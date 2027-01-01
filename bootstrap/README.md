@@ -121,8 +121,15 @@ LLVM stores optional records inline and supports exhaustive `Some` and
 `None` matches. Loop exits via `break` and `continue` release local vectors
 and close arenas up to the innermost loop boundary.
 
-The LLVM FFI subset accepts explicit declarations of `labs` and `llabs`
-with one `i64` argument. Results remain tainted until explicitly sanitized.
+External functions take and return `u64`, `i64`, `bool`, `str` and the opaque
+`Ptr`, or return `unit`. Calls require `Ffi`, and each result is a `Tainted<T>`
+until `sanitize`. A `Ptr` can be stored in a struct and passed on, but not
+compared or used in arithmetic. Link the C files that define the external
+symbols. A struct with an `impl Drop` has one owner and is released exactly
+once at the end of its scope, including on `return`, `?`, `break` and
+`continue`. A function can return it or lend it to a call. Resources inside
+other structs, `Option` or `Result` are refused, and functions that use foreign
+values or destructors cannot be proved.
 `Clock.now()` reads the host clock. `AuditLog.record` evaluates its arguments
 in order and returns a sequence number without persisting the payload.
 

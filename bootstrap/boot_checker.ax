@@ -147,7 +147,7 @@ fn is_builtin_name(tok: u64) -> bool
     let ty = declared_type(tok);
     tok_is(tok, "Console") || tok_is(tok, "Range") || tok_is(tok, "Some") || tok_is(tok, "None")
         || tok_is(tok, "Result") || tok_is(tok, "Ok") || tok_is(tok, "Err")
-        || tok_is(tok, "Option") || (ty >= 2 && ty <= 7)
+        || tok_is(tok, "Option") || (ty >= 2 && ty <= 7) || ty == 17 || ty == handler_type() || tok_is(tok, "Drop")
         || tok_is(tok, "Ffi") || tok_is(tok, "AuditLog") || tok_is(tok, "Tainted")
 }
 
@@ -585,6 +585,42 @@ fn check_callback(arg: u64)
     AstNodes[arg].ty = 9;
 }
 
+// A server calls the handler from its own threads, at any time after this. So
+// it may have no effects: tables have no locks. It needs no wrapper, because C
+// passes an address in the same register as an i64.
+fn check_handler(arg: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Params, Fns, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[arg].tok;
+    if AstNodes[arg].kind != 2 {
+        refuse(tok, "expected a named handler or a handler parameter");
+    }
+    let sy1 = sym_lookup(tok);
+    if sy1 != 0 {
+        if SymTab[sy1 - 1].ty != handler_type() {
+            refuse_name(tok, "", " is not a handler parameter");
+        }
+        AstNodes[arg].e = SymTab[sy1 - 1].slot;
+    } else {
+        let fi1 = fn_lookup(tok);
+        if fi1 == 0 {
+            refuse_name(tok, "unknown handler ", "");
+        }
+        let fi = fi1 - 1;
+        let first = Fns[fi].param_head;
+        if Fns[fi].is_gpu || Fns[fi].generic_def != 0 || Fns[fi].param_count != 2 || Params[first].ty != 4
+            || Params[Params[first].next].ty != 4 || Fns[fi].ret != 4 {
+            refuse_name(tok, "expected a fn(str, str) -> str handler, found ", "");
+        }
+        if Fns[fi].uses_head != 0 || Fns[fi].has_contract {
+            refuse_name(tok, "handler ", " must be pure and have no contracts");
+        }
+        AstNodes[arg].kind = 71;
+        AstNodes[arg].e = fi;
+    }
+    AstNodes[arg].ty = handler_type();
+}
+
 fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
@@ -603,6 +639,8 @@ fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64) ->
             check_callback(arg);
         } else if Params[p].ty == 5 {
             check_vector_arg(arg, vector_mode(p));
+        } else if Params[p].ty == handler_type() {
+            check_handler(arg);
         } else if is_state_type(Params[p].ty) {
             check_move(arg, Params[p].ty);
         } else if Params[p].ty == 8 {
@@ -616,6 +654,10 @@ fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64) ->
                 check_type(AstNodes[arg].tok, ty, inferred);
             }
         } else {
+            // The callee borrows a named resource, which stays with its owner.
+            if AstNodes[arg].kind == 2 {
+                allow_resource(arg);
+            }
             check_expr_type(arg, Params[p].ty);
         }
         cur = ListItems[cur].next;
@@ -752,6 +794,9 @@ fn check_impl_call(nid: u64, ty: u64, sy1: u64) -> u64
         refuse_name(name, "no `impl` in this program has a method ", " for this receiver type");
     }
     let fi = fi1 - 1;
+    if AstNodes[struct_def(ty)].ty == fi1 && is_struct_type(ty) {
+        refuse_name(name, "", " of an `impl Drop` runs only at the end of a scope");
+    }
     if Fns[fi].is_private && Tokens[name].module_id != Fns[fi].module_id {
         refuse_name(name, "cannot call private method ", " outside its defining module");
     }
@@ -926,8 +971,8 @@ fn check_output(nid: u64, record: bool) -> u64
     while cur != 0 {
         let arg = ListItems[cur].node_id;
         let ty = check_expr(arg);
-        if record && ty == 19 {
-            refuse(AstNodes[arg].tok, "a Tainted<i64> value cannot go into AuditLog.record without sanitize");
+        if record && is_tainted_type(ty) {
+            refuse(AstNodes[arg].tok, "a Tainted value cannot go into AuditLog.record without sanitize");
         }
         if ty < 2 || (ty > 4 && ty != 7) {
             if record {
@@ -1060,7 +1105,11 @@ fn contains_str(ty: u64) -> bool
             tag += 1;
         }
     }
-    ty == 4 || ty == 10 || (is_struct_type(ty) && AstNodes[struct_def(ty)].d != 0)
+    // Foreign code can return an address inside of a str argument.
+    if is_tainted_type(ty) {
+        return contains_str(untainted(ty));
+    }
+    ty == 4 || ty == 10 || ty == 17 || (is_struct_type(ty) && AstNodes[struct_def(ty)].d != 0)
 }
 
 // A by-value layout must be acyclic, even if no function constructs it.
@@ -1079,6 +1128,9 @@ fn check_struct_layout(def: u64)
     let mut at: u64 = 0;
     while at < AstNodes[def].b {
         let ty = Params[AstNodes[def].a + at].ty;
+        if owns_resource(ty) || (ty == 10 && AstNodes[def].ty != 0) {
+            refuse_name(name, "struct ", " has a field with its own destructor, which is not in the self-hosted subset");
+        }
         if is_option_type(ty) {
             if is_struct_type(option_payload(ty)) {
                 check_struct_layout(struct_def(option_payload(ty)));
@@ -1484,8 +1536,12 @@ fn check_expr(nid: u64) -> u64
         }
     }
     check_pure(nid);
+    let has_owner = AstNodes[nid].ty == resource_owner();
     let ty = expr_type(nid);
     AstNodes[nid].ty = ty;
+    if owns_resource(ty) && !has_owner {
+        refuse(AstNodes[nid].tok, "a value with an `impl Drop` needs one owner: bind a new one with `let`, return it, or pass a variable");
+    }
     if owns_buffer(ty) {
         check_owner(nid);
     }
@@ -1510,6 +1566,62 @@ fn owns_buffer(ty: u64) -> bool
     uses { AstNodes }
 {
     ty == 10 || (is_struct_type(ty) && AstNodes[struct_def(ty)].d == 2)
+}
+
+// A struct with an `impl Drop` has exactly one owner, which releases it. Each
+// place that gives it an owner or borrows it marks the expression before its
+// check. A value in any other place would be lost or released twice.
+fn owns_resource(ty: u64) -> bool
+    uses { AstNodes }
+{
+    is_struct_type(ty) && AstNodes[struct_def(ty)].ty != 0
+}
+
+// Not the code of a type that an expression can have before its check.
+fn resource_owner() -> u64 {
+    230
+}
+
+fn allow_resource(nid: u64)
+    uses { AstNodes }
+{
+    AstNodes[nid].ty = resource_owner();
+}
+
+fn allow_new_resource(nid: u64)
+    uses { AstNodes }
+{
+    let k = AstNodes[nid].kind;
+    if k == 4 || k == 7 || k == 41 {
+        allow_resource(nid);
+    }
+}
+
+// A result leaves the function, so a variable of this function gives it away.
+// A parameter is only borrowed.
+fn allow_result(nid: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Fns, SymTab, Io, Out, Console }
+{
+    allow_new_resource(nid);
+    if AstNodes[nid].kind == 2 {
+        let sy1 = sym_lookup(AstNodes[nid].tok);
+        if sy1 != 0 && SymTab[sy1 - 1].slot >= Fns[State[0].fn_id].param_count {
+            allow_resource(nid);
+        }
+    }
+}
+
+fn check_release(tok: u64, ty: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Fns, Tables, Io, Out, Console }
+{
+    if !owns_resource(ty) {
+        return;
+    }
+    let mut cur = Fns[AstNodes[struct_def(ty)].ty - 1].uses_head;
+    while cur != 0 {
+        check_effect_name(tok, ListItems[cur].node_id);
+        cur = ListItems[cur].next;
+    }
 }
 
 fn check_buffer_method(nid: u64) -> u64
@@ -1805,6 +1917,36 @@ fn check_branches(nid: u64, in_loop: bool) -> u64
     ty
 }
 
+// Foreign code can do anything, so a call in a program needs `Ffi`, whatever
+// the declaration says. The library's own declarations name all their effects.
+fn check_extern_call(nid: u64, ext: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[nid].tok;
+    let owner = Tokens[AstNodes[ext].tok].module_id;
+    let trusted = library_module(owner);
+    check_export(tok, AstNodes[ext].tok);
+    if (trusted || AstNodes[ext].d == 1) && Tokens[tok].module_id != owner {
+        refuse_name(tok, "cannot call private external function ", " outside its defining module");
+    }
+    let mut cur = AstNodes[ext].e;
+    if !trusted || AstNodes[ext].f == 0 {
+        check_effect(tok, "Ffi");
+    } else {
+        while cur != 0 {
+            check_effect_name(tok, ListItems[cur].node_id);
+            cur = ListItems[cur].next;
+        }
+    }
+    let _arg = check_args(tok, AstNodes[nid].b, AstNodes[nid].c, AstNodes[ext].a, AstNodes[ext].c);
+    AstNodes[nid].kind = 171;
+    AstNodes[nid].e = ext;
+    if AstNodes[ext].ty == 1 {
+        return 1;
+    }
+    tainted_type(AstNodes[ext].ty)
+}
+
 fn expr_type(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
@@ -1812,8 +1954,11 @@ fn expr_type(nid: u64) -> u64
     let tok = AstNodes[nid].tok;
     if k == 175 {
         let inner = check_expr(AstNodes[nid].a);
-        if inner != 19 && inner != 7 {
-            refuse(tok, "`sanitize` supports Tainted<i64> and i64 in the self-hosted subset");
+        if is_tainted_type(inner) {
+            return untainted(inner);
+        }
+        if inner != 7 {
+            refuse(tok, "`sanitize` supports Tainted<T> and i64 in the self-hosted subset");
         }
         return 7;
     }
@@ -1972,12 +2117,7 @@ fn expr_type(nid: u64) -> u64
         }
         let ext = extern_lookup(tok);
         if ext != 0 {
-            check_export(tok, AstNodes[ext].tok);
-            check_effect(tok, "Ffi");
-            let _arg = check_args(tok, AstNodes[nid].b, AstNodes[nid].c, AstNodes[ext].a, 1);
-            AstNodes[nid].kind = 171;
-            AstNodes[nid].e = ext;
-            return 19;
+            return check_extern_call(nid, ext);
         }
         let def = generic_lookup(tok);
         if def != 0 {
@@ -2107,7 +2247,7 @@ fn expr_type(nid: u64) -> u64
         }
         return 2;
     }
-    if SymTab[sy].ty == 9 {
+    if SymTab[sy].ty == 9 || SymTab[sy].ty == handler_type() {
         refuse_name(tok, "callback ", " can only be called or forwarded");
     }
     if is_state_type(SymTab[sy].ty) {
@@ -2253,13 +2393,15 @@ fn check_let(nid: u64)
     if AstNodes[value].kind == 41 {
         AstNodes[value].d = 1;
     }
+    allow_new_resource(value);
     let mut ty: u64 = 0;
     if annotation == 0 {
         ty = check_expr(value);
     } else {
         let fi = State[0].fn_id;
         let def = Fns[fi].generic_def;
-        if is_state_type(annotation) || is_option_type(annotation) || is_result_type(annotation) {
+        if is_state_type(annotation) || is_option_type(annotation) || is_result_type(annotation)
+            || (annotation != 19 && is_tainted_type(annotation)) {
             ty = annotation;
         } else if tok_is(annotation, "Tainted") {
             ty = 19;
@@ -2274,6 +2416,10 @@ fn check_let(nid: u64)
         check_expr_type(value, ty);
     }
     let tok = AstNodes[nid].tok;
+    if owns_resource(ty) && binding_lookup(tok) != 0 {
+        refuse_name(tok, "", " owns a value with an `impl Drop`, so it needs a name of its own");
+    }
+    check_release(tok, ty);
     if is_state_type(ty) && AstNodes[nid].a != 0 {
         refuse(tok, "typestate bindings must be immutable in the self-hosted subset");
     }
@@ -2359,6 +2505,7 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
             if ret == 1 {
                 refuse(tok, "the function has no result");
             }
+            allow_result(AstNodes[nid].a);
             check_expr_type(AstNodes[nid].a, ret);
         } else {
             check_type(tok, 1, ret);
@@ -2391,7 +2538,8 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
         return false;
     }
     if k == 15 {
-        let _t = check_expr(AstNodes[nid].a);
+        allow_new_resource(AstNodes[nid].a);
+        check_release(tok, check_expr(AstNodes[nid].a));
         return false;
     }
     if k == 16 {
@@ -2452,6 +2600,7 @@ fn check_body(fi: u64)
     let body = Fns[fi].body;
     let ends = check_stmts(body, false);
     if AstNodes[body].b != 0 {
+        allow_result(AstNodes[body].b);
         check_expr_type(AstNodes[body].b, Fns[fi].ret);
     } else if !ends && Fns[fi].ret != 1 {
         refuse_name(Fns[fi].name_tok, "", " can end without a result");
@@ -2491,6 +2640,22 @@ fn has_i64(fi: u64) -> bool
             return true;
         }
         n += 1;
+    }
+    false
+}
+
+fn has_foreign(fi: u64) -> bool
+    uses { Fns, Params }
+{
+    if Fns[fi].ret == 17 || (Fns[fi].ret != 19 && is_tainted_type(Fns[fi].ret)) {
+        return true;
+    }
+    let mut p = Fns[fi].param_head;
+    while p != 0 {
+        if Params[p].ty == 17 || Params[p].ty == handler_type() || (Params[p].ty != 19 && is_tainted_type(Params[p].ty)) {
+            return true;
+        }
+        p = Params[p].next;
     }
     false
 }
@@ -2633,6 +2798,55 @@ fn result_slot(fi: u64) -> u64
     Fns[fi].param_count
 }
 
+// The generated module already has these names, or LLVM and C give them a
+// meaning that the declaration cannot change.
+fn reserved_symbol(tok: u64) -> bool
+    uses { State, Tokens, Methods }
+{
+    let mut row: u64 = 0;
+    while row < Methods.len() {
+        if tok_is(tok, Methods[row].symbol) {
+            return true;
+        }
+        row += 1;
+    }
+    let text = State[0].text;
+    Str.eq_slice(text, Tokens[tok].start, 3, "s1_") || Str.eq_slice(text, Tokens[tok].start, 2, "__")
+        || tok_is(tok, "main") || tok_is(tok, "printf") || tok_is(tok, "axiom_fault")
+        || tok_is(tok, "axiom_program_end")
+        || tok_is(tok, "axiom_realloc_aligned") || tok_is(tok, "axiom_io_set_args")
+        || tok_is(tok, "axiom_arena_enter") || tok_is(tok, "axiom_arena_exit")
+        || tok_is(tok, "axiom_vec_drop") || tok_is(tok, "axiom_vec_u8_drop")
+        || tok_is(tok, "axiom_table_realloc_col") || tok_is(tok, "axiom_parallel_sum_u64")
+}
+
+fn check_extern(ext: u64)
+    uses { State, LoadedMods, Tokens, Types, Methods, AstNodes, ListItems, Params, Fns, Tables, Io, Out, Console }
+{
+    let name = AstNodes[ext].tok;
+    check_new_name(name);
+    if extern_lookup(name) != ext || method_lookup(0, name) != 0 || generic_lookup(name) != 0 {
+        refuse_name(name, "", " is defined twice");
+    }
+    if reserved_symbol(name) {
+        refuse_name(name, "external function ", " has the name of a symbol that the compiler defines");
+    }
+    let param = AstNodes[ext].a;
+    if (tok_is(name, "malloc") && (AstNodes[ext].c != 1 || Params[param].ty != 2 || AstNodes[ext].ty != 17))
+        || (tok_is(name, "free") && (AstNodes[ext].c != 1 || Params[param].ty != 17 || AstNodes[ext].ty != 1)) {
+        refuse_name(name, "", " has another signature than `malloc(u64) -> Ptr` or `free(Ptr)`");
+    }
+    let mut cur = AstNodes[ext].e;
+    while cur != 0 {
+        let need = ListItems[cur].node_id;
+        if !tok_is(need, "Console") && !is_method_effect(need) && !tok_is(need, "Ffi")
+            && !tok_is(need, "AuditLog") {
+            refuse_name(need, "effect ", " is not in the self-hosted subset");
+        }
+        cur = ListItems[cur].next;
+    }
+}
+
 fn check_impl(id: u64)
     uses { State, LoadedMods, Tokens, Params, Fns, Traits, TraitFns, Impls, Io, Out, Console }
 {
@@ -2746,11 +2960,7 @@ fn check_all()
     }
     let mut ext = AstNodes[0].b;
     while ext != 0 {
-        let name = AstNodes[ext].tok;
-        check_new_name(name);
-        if extern_lookup(name) != ext || method_lookup(0, name) != 0 || generic_lookup(name) != 0 {
-            refuse_name(name, "", " is defined twice");
-        }
+        check_extern(ext);
         ext = AstNodes[ext].b;
     }
     let mut def = AstNodes[0].a;
@@ -2834,6 +3044,9 @@ fn check_backend(backend: u64)
         }
         if backend != 0 && Fns[fi].ret == 5 {
             refuse_name(Fns[fi].name_tok, "", " has a Vec<u64> result: use --llvm");
+        }
+        if backend != 0 && has_foreign(fi) {
+            refuse_name(Fns[fi].name_tok, "", " has a Ptr, Tainted or handler value: use --llvm");
         }
         if backend != 0 && has_i64(fi) {
             refuse(Fns[fi].name_tok, "i64 is not in the subset of this backend: use --llvm");
