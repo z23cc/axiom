@@ -292,7 +292,7 @@ fn a_labelled_vector_runs_like_a_plain_one() {
         ),
         (
             "let t = taint([1, 2]); let u = t; sanitize(t).len();",
-            "use 't' itself, because it cannot be copied",
+            "use 't' itself, because a value with a label cannot be copied",
         ),
     ] {
         let out = engines::refused(&format!("fn main() {{ {code} }}"), "CONTAINER_ALIAS");

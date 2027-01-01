@@ -241,10 +241,12 @@ impl Checker<'_> {
                     .then(|| crate::parser::QuickFix::insert(at_end, ".clone()"));
                 (format!("copy it with `{copied}.clone()`"), fix)
             } else {
-                (
-                    format!("use '{source}' itself, because it cannot be copied"),
-                    None,
-                )
+                let reason = match self.types.can_clone(ty) {
+                    true => "a value with a label",
+                    false => "its elements",
+                };
+                let advice = format!("use '{source}' itself, because {reason} cannot be copied");
+                (advice, None)
             };
         self.error_with_fix("CONTAINER_ALIAS", &f.name, span, message, vec![advice], fix);
     }
