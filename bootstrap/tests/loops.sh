@@ -29,9 +29,7 @@ proves() {
 }
 
 # The examples stay as they are. Their vector results need another proof.
-cp examples/partition/search.ax "$out/"
-# An import must have the name of its module here.
-sed 's/^pure module ranges/pure module range/' examples/partition/range.ax > "$out/range.ax"
+cp examples/partition/search.ax examples/partition/range.ax "$out/"
 cp examples/index_lookup/search.ax "$out/index_lookup.ax"
 cp examples/verification/auto_invariant_loop.ax "$out/auto_invariant_demo.ax"
 sed '/^fn copy(/,/^}/d' examples/vector_scans/scans.ax > "$out/vector_scans.ax"
