@@ -4,7 +4,8 @@ use super::inputs::Location;
 use super::*;
 use crate::ai::evidence::run_tests;
 use crate::ai::{
-    bindgen, cert, diff_fuzz, fuzzer, heal, infer_specs, mem_profile, ship, superopt, synth,
+    bindgen, cert, diff_fuzz, fuzzer, heal, infer_specs, mem_profile, migration_patch, ship,
+    superopt, synth,
 };
 use crate::json::Value;
 use crate::parser::ParseError;
@@ -157,6 +158,46 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
             a.need("old_source")?,
             a.need("new_source")?,
         )?),
+        "axiom_export_migration" => {
+            let patch = migration_patch::export_migration_patch(
+                a.need("old_source")?,
+                a.need("new_source")?,
+            )?;
+            migration_patch::render_migration_patch_json(&patch)?
+        }
+        "axiom_apply_migration" => {
+            let patch_json = a.need("patch")?;
+            let patch: migration_patch::MigrationPatch = serde_json::from_str(patch_json)
+                .map_err(|e| format!("invalid migration patch JSON: {e}"))?;
+            let verify_equiv = a.flag("verify_equiv", false);
+            let report = match a.root(&["write"])? {
+                Some(root) => {
+                    let rep =
+                        migration_patch::apply_migration_patch_path(root, &patch, verify_equiv)?;
+                    if rep.committed && a.flag("write", false) {
+                        for (path_str, content) in &rep.changed_files {
+                            let old = std::fs::read_to_string(path_str).unwrap_or_default();
+                            crate::rewrite::write_sources(
+                                None,
+                                &[crate::rewrite::SourceChange {
+                                    path: Path::new(path_str),
+                                    old: &old,
+                                    new: content,
+                                }],
+                                &[],
+                            )?;
+                        }
+                    }
+                    rep
+                }
+                None => migration_patch::apply_migration_patch_source(
+                    a.source()?,
+                    &patch,
+                    verify_equiv,
+                )?,
+            };
+            migration_patch::render_migration_report_json(&report)?
+        }
         "axiom_migrate" => render_migrate_json(&migrate_to_axiom(
             a.source()?,
             a.text("from").unwrap_or("auto"),

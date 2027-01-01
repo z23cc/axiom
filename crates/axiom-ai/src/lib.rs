@@ -25,7 +25,8 @@ pub mod runtime;
 
 pub use ai::{
     acp, autofix, bindgen, cert, debug_map, diff_fuzz, fuzzer, heal, infer_specs, lsp, mem_profile,
-    migrate, oracle, ownership_fuzz, patch, rewrite, ship, studio, superopt, synth,
+    migrate, migration_patch, oracle, ownership_fuzz, patch, rewrite, ship, studio, superopt,
+    synth,
 };
 pub use backend::{daemon, tier_split};
 pub use runtime::server;

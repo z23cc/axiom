@@ -120,9 +120,11 @@ AI Agent Tools
   axiom holes        <file.ax|dir> [--live | --fn NAME --inputs '[{"x":8}]']
                      [--json]
       Use --live to observe holes while running test blocks.
-  axiom patch        <file.ax> --fn <name>
+  axiom patch        <file.ax|dir> --fn <name>
                      (--hole <id> --expr <e> | --body <blk>
                       | --guard <cond> --ret <e>) [--write] [--json]
+                     [--export-patch <file> --new <file>]
+                     [--apply-patch <file> [--verify-equiv]]
   axiom synth        <spec.ax> [--write] [--json]
   axiom fix          <file.ax> [--write] [--json]
   axiom fix          <file.ax|dir> --syntax [--write] [--json]

@@ -17,7 +17,8 @@ pub use axiom_build_id::build_id;
 // Ergonomic flat re-exports so internal modules and tests stay concise.
 pub use ai::{
     acp, autofix, bindgen, cert, debug_map, diff_fuzz, fuzzer, heal, infer_specs, lsp, mem_profile,
-    migrate, oracle, ownership_fuzz, patch, rewrite, ship, studio, superopt, synth,
+    migrate, migration_patch, oracle, ownership_fuzz, patch, rewrite, ship, studio, superopt,
+    synth,
 };
 pub use backend::{
     codegen_arm64, codegen_llvm, codegen_metal, codegen_ssa_arm64, codegen_ssa_x86_64,

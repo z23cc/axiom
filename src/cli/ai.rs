@@ -572,6 +572,94 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
             }
         }
         "patch" => {
+            if let Some(export_out) = flag_val(args, "--export-patch") {
+                let new_path = match flag_val(args, "--new") {
+                    Some(p) => PathBuf::from(p),
+                    None => {
+                        eprintln!("--export-patch requires --new <new.ax>");
+                        process::exit(1);
+                    }
+                };
+                let old_src = fs::read_to_string(path).unwrap_or_else(|e| {
+                    eprintln!("error reading '{}': {}", path.display(), e);
+                    process::exit(1);
+                });
+                let new_src = fs::read_to_string(&new_path).unwrap_or_else(|e| {
+                    eprintln!("error reading '{}': {}", new_path.display(), e);
+                    process::exit(1);
+                });
+                match crate::migration_patch::export_migration_patch(&old_src, &new_src) {
+                    Ok(patch) => {
+                        let rendered = crate::migration_patch::render_migration_patch_json(&patch)
+                            .unwrap_or_else(|e| {
+                                eprintln!("patch serialization error: {e}");
+                                process::exit(1);
+                            });
+                        if let Err(e) = write_output(Path::new(&export_out), &rendered) {
+                            eprintln!("error writing '{}': {e}", export_out);
+                            process::exit(1);
+                        }
+                        if json_flag {
+                            println!("{rendered}");
+                        } else {
+                            println!(
+                                "Exported {} ({} rule(s)) -> {}",
+                                patch.schema,
+                                patch.entries.len(),
+                                export_out
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("patch export error: {e}");
+                        process::exit(1);
+                    }
+                }
+                return true;
+            }
+            if let Some(patch_path) = flag_val(args, "--apply-patch") {
+                let patch_raw = fs::read_to_string(&patch_path).unwrap_or_else(|e| {
+                    eprintln!("error reading patch '{}': {e}", patch_path);
+                    process::exit(1);
+                });
+                let patch: crate::migration_patch::MigrationPatch =
+                    serde_json::from_str(&patch_raw).unwrap_or_else(|e| {
+                        eprintln!("invalid migration patch JSON '{}': {e}", patch_path);
+                        process::exit(1);
+                    });
+                let verify_equiv = args.iter().any(|a| a == "--verify-equiv");
+                let write_disk = args.iter().any(|a| a == "--write");
+                match crate::migration_patch::apply_migration_patch_path(path, &patch, verify_equiv)
+                {
+                    Ok(rep) => {
+                        if rep.committed && write_disk {
+                            for (file_path, new_src) in &rep.changed_files {
+                                let old_src = fs::read_to_string(file_path).unwrap_or_default();
+                                write_source(Path::new(file_path), &old_src, new_src);
+                            }
+                        }
+                        if json_flag {
+                            println!(
+                                "{}",
+                                crate::migration_patch::render_migration_report_json(&rep).unwrap()
+                            );
+                        } else {
+                            println!("{}", rep.summary);
+                            if rep.committed && !write_disk {
+                                println!("(dry-run passed; pass `--write` to persist to disk)");
+                            }
+                        }
+                        if !rep.committed {
+                            process::exit(2);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("patch apply error: {e}");
+                        process::exit(1);
+                    }
+                }
+                return true;
+            }
             let src = match fs::read_to_string(path) {
                 Ok(s) => s,
                 Err(e) => {

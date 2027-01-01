@@ -12,6 +12,7 @@ pub mod infer_specs;
 pub mod lsp;
 pub mod mem_profile;
 pub mod migrate;
+pub mod migration_patch;
 pub mod oracle;
 pub mod ownership_fuzz;
 pub mod package;

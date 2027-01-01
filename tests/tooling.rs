@@ -38,6 +38,7 @@ mod live_holes;
 mod lsp_marker;
 mod mcp_inputs;
 mod mcp_sessions;
+mod migration_patch;
 mod new_spellings;
 mod own_folder;
 mod package_audit;
