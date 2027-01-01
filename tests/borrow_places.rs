@@ -526,7 +526,7 @@ fn a_while_condition_keeps_a_borrow_that_no_later_turn_reads() {
 #[test]
 fn a_par_for_does_not_move_an_element_read_before_it() {
     let setup = "let mut v = [make(1), make(2)]; let d = v[0];";
-    let turns = "par_for i in 0..2 { v.set(i, make(i + 5)); }";
+    let turns = "par_for i in 0..2 { v[i] = make(i + 5); }";
     let source = program(setup, &format!("let n = read(d); {turns} n"));
     for args in ALL {
         let (out, _) = cli(&source, args, 0);
@@ -540,7 +540,7 @@ fn a_par_for_does_not_move_an_element_read_before_it() {
             );
         }
     }
-    ends(setup, &format!("{turns} read(d)"), "d", "v.set");
+    ends(setup, &format!("{turns} read(d)"), "d", "v[...] = ...");
 }
 
 #[test]
