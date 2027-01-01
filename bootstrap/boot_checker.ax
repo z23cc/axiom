@@ -1758,7 +1758,7 @@ fn check_pure(nid: u64)
 {
     let k = AstNodes[nid].kind;
     let ctx = State[0].pure_ctx;
-    if (ctx == 1 || ctx == 3) && k == 32 && AstNodes[AstNodes[nid].a].kind == 1 {
+    if (ctx == 1 || ctx == 3) && k == 32 {
         return;
     }
     // `+%` and `-%` have a meaning for the prover, and a contract can sum two balances with them.
