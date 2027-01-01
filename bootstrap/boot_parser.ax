@@ -1469,7 +1469,9 @@ fn parse_while(tok: u64) -> u64
                 refuse(clause, "a second `decreases`: a loop has only one measure");
             }
             let _lb = expect(32, "`{`");
+            State[0].pure_ctx = 1;
             measure = parse_expr();
+            State[0].pure_ctx = 0;
             let _rb = expect(33, "`}` after a single measure");
         } else {
             let head = parse_conditions();

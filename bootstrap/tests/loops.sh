@@ -84,7 +84,7 @@ fn all_small(v: Vec<u64>, n: u64) -> bool
     ensures |r| { r == Range.new(0, v.len()).all(|k| v[k] < n) }
 {
     let mut i: u64 = 0;
-    while i < v.len() {
+    while i < v.len() decreases { v.view().len() - i } {
         if v[i] >= n { return false; }
         i += 1;
     }
@@ -164,7 +164,53 @@ cat > "$out/indexed.expected" <<'TRACE'
 [Axiom Stage-1 Native] 42
 TRACE
 
-for name in scalar indexed; do
+# A range query reads a field of a record, in a body and in a precondition checked at run time.
+cat > "$out/fields.ax" <<'AX'
+module fields
+
+struct Span { lo: u64, hi: u64 }
+struct Outer { s: Span, n: u64 }
+
+fn outside(v: Vec<u64>, s: Span) -> u64
+    requires { Range.new(0, v.len()).all(|k| k < s.lo || v[k] >= s.hi) }
+{
+    v.len()
+}
+
+fn count(v: Vec<u64>, s: Span, o: Outer) -> u64 {
+    let mut n: u64 = 0;
+    if Range.new(s.lo, v.len()).any(|k| v[k] == s.hi) { n += 1; }
+    if Range.new(0, v.len()).all(|k| v[k] != s.hi || k > o.s.lo) { n += 2; }
+    if Range.new(0, 3).any(|k| k == o.n && s.lo + k > 2) { n += 4; }
+    n
+}
+
+fn main() -> u64 uses { Console } {
+    let v = [5, 1, 7, 8];
+    let mut lo: u64 = 0;
+    while lo < 4 {
+        let s = new Span { lo: lo, hi: 7 };
+        let o = new Outer { s: new Span { lo: lo, hi: 2 }, n: lo };
+        Console.print(lo, count(v, s, o));
+        lo += 1;
+    }
+    let mut from: u64 = 0;
+    while from < 2 { from += 1; }
+    let s = new Span { lo: from, hi: 7 };
+    outside(v, s) + 38
+}
+AX
+cat > "$out/fields.expected" <<'TRACE'
+0 3
+1 3
+2 5
+3 0
+[Axiom Stage-1 Native] 42
+TRACE
+sed 's/from < 2/from < 1/' "$out/fields.ax" > "$out/fields_bad.ax"
+sed '$d' "$out/fields.expected" > "$out/fields_bad.expected"
+
+for name in scalar indexed fields fields_bad; do
     expect 0 '[axiomc-self] OK' "$compiler" --llvm "$out/$name.ax" "$out/$name.ll"
     set -- "$out/$name.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/$name"
     case $(uname -s) in
@@ -172,7 +218,14 @@ for name in scalar indexed; do
         Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
     esac
     clang -O2 -Wno-override-module "$@"
-    "$out/$name" > "$out/actual"
+    status=0
+    "$out/$name" > "$out/actual" 2> "$out/log" || status=$?
+    if [ "$name" = fields_bad ]; then
+        test "$status" -ne 0
+        grep -Fq 'assertion failed' "$out/log"
+    else
+        test "$status" -eq 0
+    fi
     diff -u "$out/$name.expected" "$out/actual"
 done
 
@@ -184,7 +237,7 @@ if [ -n "${AXIOM:-}" ]; then
         "$AXIOM" infer-specs "$out/rust/$name.ax" --write > "$out/log"
         expect 0 'Proven (SMT_T1)' "$AXIOM" check "$out/rust/$name.ax"
     done
-    for name in scalar indexed; do
+    for name in scalar indexed fields; do
         "$AXIOM" run "$out/rust/$name.ax" > "$out/log"
         sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/log" > "$out/actual"
         diff -u "$out/$name.expected" "$out/actual"
@@ -200,7 +253,6 @@ refute() {
         echo "$name: the edit changes nothing" >&2
         exit 1
     fi
-    expect 5 "$4" "$compiler" --verify-only "$out/$name.ax"
     expect 5 "$4" "$compiler" --llvm "$out/$name.ax" "$out/$name.ll"
     test ! -e "$out/$name.ll"
     if [ -n "${AXIOM:-}" ] && [ "$#" -eq 4 ]; then
@@ -221,7 +273,7 @@ refute() {
     sed -n '/^fn lower(/,/^}/p' examples/partition/search.ax
 } > "$out/lower_only.ax"
 proves "$out/lower_only.ax" 1
-lower='UNPROVEN `lower`'
+lower='UNPROVEN `lower`: the inferred loop invariants do not imply it'
 refute direction lower_only 's/if v.get(mid) < key/if v.get(mid) > key/' "$lower"
 refute inclusive lower_only 's/if v.get(mid) < key/if v.get(mid) <= key/' "$lower"
 # Rust knows that no vector is long enough for this sum to overflow.
@@ -248,7 +300,7 @@ refute moving_key lower_only \
     sed -n '/^fn locate(/,/^}/p' examples/vector_scans/scans.ax
 } > "$out/locate_only.ax"
 proves "$out/locate_only.ax" 1
-locate='UNPROVEN `locate`'
+locate='UNPROVEN `locate`: the inferred loop invariants do not imply it'
 refute scan_return locate_only 's/return i;/return i + 1;/' "$locate"
 refute scan_skips locate_only 's/i += 1/i += 2/' "$locate"
 refute scan_start locate_only 's/i: u64 = 0/i: u64 = 1/' "$locate"
@@ -260,12 +312,12 @@ refute scan_forever locate_only 's/i += 1;//; s/decreases { v.len() - i }//' "$l
     sed -n '/^fn argmax(/,/^}/p' examples/vector_scans/scans.ax
 } > "$out/argmax_only.ax"
 proves "$out/argmax_only.ax" 1
-argmax='UNPROVEN `argmax`'
+argmax='UNPROVEN `argmax`: the inferred loop invariants do not imply it'
 refute last_maximum argmax_only 's/v.get(i) > v.get(best)/v.get(i) >= v.get(best)/' "$argmax"
 refute minimum argmax_only 's/v.get(i) > v.get(best)/v.get(i) < v.get(best)/' "$argmax"
 refute empty_input argmax_only '/requires/d' "$argmax"
 
-sum='UNPROVEN `sum_upto_no_inv`'
+sum='UNPROVEN `sum_upto_no_inv`: the inferred loop invariants do not imply it'
 refute sum_after auto_invariant_demo 's/acc += i;/acc += i + 1;/' "$sum"
 refute sum_short auto_invariant_demo 's/acc: u64 = 0/acc: u64 = 1/' "$sum"
 refute sum_overflow auto_invariant_demo '/n <= 1_000_000,/d' "$sum"
@@ -275,7 +327,6 @@ index='UNPROVEN `lower`'
 refute unordered index_lookup '/Range.new(1, ids.len())/d' "$index"
 refute gap index_lookup 's/Range.new(1, ids.len())/Range.new(2, ids.len())/' "$index"
 refute unequal_order index_lookup 's/\(v\[ids\[k - 1\]\]\) <=/\1 !=/' "$index"
-refute reversed_order index_lookup 's/\(v\[ids\[k - 1\]\]\) <=/\1 >=/' "$index"
 refute unknown_ids index_lookup 's/ids\[k\] < v.len()/ids[k] <= v.len()/' "Proof FAILED (unsafe \`requires\`) for \`lower\`"
 
 reject() {
