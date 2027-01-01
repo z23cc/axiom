@@ -60,9 +60,9 @@ A `Secret<label, u64>` parameter may only be read through an explicit
 `audit declassify`. LLVM comments mark those reads. Passing secret arguments
 to another function is unsupported.
 
-The verifier recognizes a fresh local vector filled by pushing consecutive
-indices starting at zero. It checks the loop and the final read against
-the postcondition. In `examples/proof_views.ax`, three functions are proved.
+For a new vector that a loop fills, the verifier also guesses that its length is
+the counter and that the element which the function returns has the promised
+value. In `examples/proof_views.ax`, three functions are proved.
 Strict verification can use consecutive immutable literal bindings before a call.
 The executable retains its precondition checks and returns 16.
 
@@ -90,6 +90,9 @@ proves `examples/quantifiers/permutation_sort.ax` and
 `examples/stable_indices/argsort.ax` without invariants in the source. Loops with
 `break` or `continue` have no proof.
 The inductive sum example must return 5050.
+
+Z3 stops at a limit of work and not of time, so a proof does not depend on how
+busy the machine is. Only a query that hangs ends after ten minutes.
 
 The LLVM backend accepts named `Vec<u64>` values and vector literals as read-only borrows
 in ordinary functions. Contracts can use `v.view().len()` and
@@ -214,15 +217,17 @@ passing one vector to two parameters when one of them changes or moves it.
 
 The verifier proves contracts on these functions. In `ensures`, a parameter
 name means its final value and `old(..)` its value on entry. Each `v.set(i, x)`
-outside of a loop is modeled as an array store with a proved index bound. After
-a call takes a vector, the caller knows only what the callee's contract states
-about the result. The compare-exchange and four-element sorting examples are
-proved. Loops can change vectors with `set` and `push`.
-At the head of such a loop the verifier forgets the length and elements of
-every vector that the loop changes and keeps only the proved invariants, which
-can use `old(..)`. In `examples/vector_scans/scans.ax` it infers the invariants
-of all five scans, including the copy into a new vector. Proofs reject `pop`,
-`mut` arguments and vector literals in the function being proved.
+is modeled as an array store with a proved index bound. After a call takes a
+vector, the caller knows only what the callee's contract states about the
+result. The compare-exchange and four-element sorting examples are proved. In
+`examples/vector_scans/scans.ax` the verifier infers the invariants of all five
+scans, including the copy into a new vector. Proofs reject `pop` and `mut`
+arguments in the function being proved.
+
+Variables, whole vectors, table columns and the number of rows are one kind of
+place for the verifier. At the head of a loop it forgets every place that the
+loop writes and keeps only the proved invariants, which can use `old(..)`. All
+other places keep their facts.
 
 Single-column `u64` tables support `fill_seq`, `map_gpu`, `add_all`,
 `sum` and `gpu_apply`. The bootstrap compiler runs these operations on the
@@ -269,9 +274,8 @@ the resulting state in `ensures`. In `examples/billing/billing_proven.ax` and
 `billing_fullstack.ax` it proves `settle`. It rejects
 `billing_buggy_overflow.ax`, which lacks the overflow guard. Calls whose
 preconditions depend on table contents keep their runtime check and fail strict
-verification. Functions that write to a table and contain a loop, insert or
-clear rows, use columns of other types in the proof or call functions with
-effects are reported as UNPROVEN.
+verification. Functions that insert or clear rows, use columns of other types
+in the proof or call functions with effects are reported as UNPROVEN.
 
 `for i in a..b` evaluates its bounds once and binds an immutable `u64` or `i64`.
 Inclusive ranges and iteration over containers are unsupported, and the prover

@@ -711,10 +711,11 @@ fn vc_write(fi: u64, nid: u64) -> u64
         opened += 1;
     }
     if k == 16 && (op == 51 || op == 52) {
+        smt_claim();
         if op == 51 {
-            Out.str("(and (<= ");
+            Out.str("(<= ");
         } else {
-            Out.str("(and (<= 0 ");
+            Out.str("(<= 0 ");
         }
         smt_sum(nid, op);
         if op == 51 {
@@ -1858,86 +1859,6 @@ fn reads_slot(nid: u64, slot: u64) -> bool
     AstNodes[nid].kind == 2 && AstNodes[nid].e == slot
 }
 
-// Match the entire local lifetime, so no other write or alias can invalidate the
-// inferred prefix. The checker has resolved receivers and lowered += to addition.
-fn prefix_loop(fi: u64) -> u64
-    uses { State, Tokens, AstNodes, ListItems, Params, Fns }
-{
-    let body = Fns[fi].body;
-    let first = AstNodes[body].a;
-    let second = ListItems[first].next;
-    let third = ListItems[second].next;
-    let vec = ListItems[first].node_id;
-    let counter = ListItems[second].node_id;
-    let loop_id = ListItems[third].node_id;
-    if ListItems[third].next != 0 || AstNodes[vec].kind != 10 || AstNodes[counter].kind != 10
-        || AstNodes[loop_id].kind != 14 || AstNodes[loop_id].c != 0 || AstNodes[loop_id].f != 0 {
-        return 0;
-    }
-    let init = AstNodes[vec].c;
-    let zero = AstNodes[counter].c;
-    if AstNodes[counter].ty != 2 || AstNodes[init].kind != 7 || AstNodes[init].d != 1 || AstNodes[init].ty != 5
-        || !tok_is(AstNodes[init].a, "new") || AstNodes[zero].kind != 1 || AstNodes[zero].a != 0 {
-        return 0;
-    }
-    let i = AstNodes[counter].e;
-    let cond = AstNodes[loop_id].a;
-    if AstNodes[cond].kind != 3 || AstNodes[cond].a != 62 || !reads_slot(AstNodes[cond].b, i)
-        || !is_term(AstNodes[cond].c, Fns[fi].param_count, 0) {
-        return 0;
-    }
-    let block = AstNodes[loop_id].b;
-    let head = AstNodes[block].a;
-    let stmt = ListItems[head].node_id;
-    let step = ListItems[ListItems[head].next].node_id;
-    if AstNodes[block].b != 0 || list_len(head) != 2 || AstNodes[stmt].kind != 15
-        || AstNodes[step].kind != 11 || AstNodes[step].e != i {
-        return 0;
-    }
-    let push = AstNodes[stmt].a;
-    let add = AstNodes[step].c;
-    let slot = AstNodes[vec].e;
-    if AstNodes[push].kind != 254 || AstNodes[push].f != slot || !reads_slot(vec_index(push), i)
-        || AstNodes[add].kind != 3 || AstNodes[add].a != 40 || !reads_slot(AstNodes[add].b, i)
-        || AstNodes[AstNodes[add].c].kind != 1 || AstNodes[AstNodes[add].c].a != 1 {
-        return 0;
-    }
-    let read = AstNodes[body].b;
-    if AstNodes[read].kind != 101 || AstNodes[read].f != slot
-        || !tok_is(AstNodes[read].a, "get") || !is_term(vec_index(read), Fns[fi].param_count, 0) {
-        return 0;
-    }
-    loop_id
-}
-
-// Track just the cell observed by the final read. Both its index and the
-// limit depend only on inputs. A push changes this cell iff index == old len.
-fn vc_prefix(fi: u64, loop_id: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
-{
-    let limit = AstNodes[AstNodes[loop_id].a].c;
-    let index = vec_index(AstNodes[Fns[fi].body].b);
-    declare_const("i", 0, 2);
-    declare_const("len", 0, 2);
-    declare_const("cell", 0, 2);
-    Out.str("(define-fun limit () Int ");
-    smt_term(limit);
-    Out.str(")\n(define-fun idx () Int ");
-    smt_term(index);
-    Out.str(")\n(define-fun prefix ((i Int) (len Int) (cell Int)) Bool ");
-    Out.str("(and (<= 0 i limit) (= len i) (=> (and (<= 0 idx) (< idx len)) (= cell idx))))\n");
-    Out.str("(assert (not ");
-    let opened = vc_open(limit, 0) + vc_open(index, 0);
-    Out.str("(and (prefix 0 0 cell0) (=> (prefix i0 len0 cell0) (ite (< i0 limit) ");
-    Out.str("(and (< i0 18446744073709551615) ");
-    Out.str("(prefix (+ i0 1) (+ len0 1) (ite (= idx len0) i0 cell0))) ");
-    Out.str("(and (<= 0 idx) (< idx len0) (let ((s");
-    Out.u64(result_slot(fi));
-    Out.str(" cell0)) ");
-    smt_conditions(Fns[fi].ens_head);
-    close_parens(opened + 5);
-}
-
 fn unsupported_signed(nid: u64) -> bool
     uses { AstNodes }
 {
@@ -1966,23 +1887,6 @@ fn check_signed_proof(fi: u64)
     }
 }
 
-// An invariant says nothing about the columns, so no fact about them may survive a loop.
-fn check_loop_writes(fi: u64)
-    uses { State, LoadedMods, Tokens, AstNodes, Fns, Io, Out, Console }
-{
-    let mut loops = false;
-    let mut writes = false;
-    let mut nid = Fns[fi].first_node;
-    while nid < Fns[fi].last_node {
-        loops = loops || AstNodes[nid].kind == 14;
-        writes = writes || AstNodes[nid].kind == 16;
-        nid += 1;
-    }
-    if loops && writes {
-        unproven(fi, ": the self-hosted prover cannot use a loop in a function that writes to a table");
-    }
-}
-
 // Ends with UNPROVEN if the function has a type or node without a meaning for the prover. Returns
 // true if it uses abstract call results. A proof is good only if each callee has a result, so each
 // needs a proof too, also without `ensures`.
@@ -1996,7 +1900,6 @@ fn check_provable(fi: u64) -> bool
     }
     check_sort(fi, Fns[fi].ret);
     check_signed_proof(fi);
-    check_loop_writes(fi);
     let mut calls = false;
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
@@ -2239,6 +2142,9 @@ fn same_term(x: u64, y: u64) -> bool
     if k == 2 {
         return AstNodes[x].e == AstNodes[y].e;
     }
+    if k == 7 {
+        return AstNodes[x].d == 3 && AstNodes[y].d == 3 && AstNodes[x].f == AstNodes[y].f;
+    }
     if k == 100 {
         return AstNodes[x].f == AstNodes[y].f;
     }
@@ -2327,7 +2233,7 @@ fn term_at_head(nid: u64, loop_id: u64, slot: u64, value: u64, part: u64, part_v
         return part_value;
     }
     // The value of `old` is the same everywhere.
-    if k == 1 || k == 9 || k == 200 || ((k == 100 || k == 252) && vec_slot(nid) != slot) {
+    if k == 1 || k == 9 || k == 200 || (k == 7 && AstNodes[nid].d == 3) || ((k == 100 || k == 252) && vec_slot(nid) != slot) {
         return nid;
     }
     if (k == 100 || k == 101 || k == 113 || k == 252) && vec_slot(nid) == slot && AstNodes[value].kind != 2 {
@@ -2523,6 +2429,7 @@ fn guess_from_result(fi: u64, loop_id: u64, counter: u64, limit: u64)
     while post != 0 {
         let promise = ListItems[post].node_id;
         if has_part(promise, result, 0) {
+            guess_from_read(loop_id, promise, result, tail);
             if AstNodes[tail].kind == 1 || AstNodes[tail].kind == 9 {
                 guess(loop_id, term_at_head(promise, loop_id, result, tail, limit, counter));
             }
@@ -2537,6 +2444,25 @@ fn guess_from_result(fi: u64, loop_id: u64, counter: u64, limit: u64)
         }
         post = ListItems[post].next;
     }
+}
+
+// The result is an element of a vector that the loop fills. The promise holds for that element
+// as soon as the vector has it.
+fn guess_from_read(loop_id: u64, promise: u64, result: u64, tail: u64)
+    uses { AstNodes, ListItems }
+{
+    if AstNodes[tail].kind != 101 && AstNodes[tail].kind != 113 {
+        return;
+    }
+    let index = term_at_head(vec_index(tail), loop_id, result, 0, 0, 0);
+    let held = term_at_head(promise, loop_id, result, tail, 0, 0);
+    guess(loop_id, binary(71, binary(65, index, length(tail, vec_slot(tail))), held));
+}
+
+fn length(like: u64, slot: u64) -> u64
+    uses { AstNodes }
+{
+    new_place(100, AstNodes[like].tok, slot, slot, 2)
 }
 
 fn guess_promise(fi: u64, loop_id: u64, promise: u64, value: u64, counter: u64, limit: u64)
@@ -2587,7 +2513,9 @@ fn guess_from_variables(fi: u64, loop_id: u64)
             }
             let mut v = AstNodes[loop_id].d;
             while v != 0 {
-                if v != w && AstNodes[ListItems[v].node_id].kind == 2 {
+                if AstNodes[ListItems[v].node_id].ty == 5 {
+                    guess(loop_id, binary(60, length(x, AstNodes[ListItems[v].node_id].e), x));
+                } else if v != w && AstNodes[ListItems[v].node_id].kind == 2 {
                     guess(loop_id, binary(62, x, ListItems[v].node_id));
                     guess(loop_id, binary(63, x, ListItems[v].node_id));
                 }
@@ -2961,29 +2889,23 @@ fn keep_proven(fi: u64, loop_id: u64) -> bool
 }
 
 // 0 proven, 1 a counterexample, 2 no answer.
-fn solve(fi: u64, prefix: u64) -> u64
+fn solve(fi: u64) -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
 {
     if Fns[fi].req_head != 0 && !has_input(fi) {
         return 2;
     }
-    if prefix == 0 {
-        if !lacks_invariant(fi) {
-            return solve_body(fi, 0, true);
-        }
-        prove_orders(fi);
-        let first_item = ListItems.len();
-        infer_invariants(fi);
-        let answer = solve_body(fi, 0, false);
-        if answer == 0 || !infer_ranges(fi, first_item) {
-            return answer;
-        }
-        return solve_body(fi, 0, false);
+    if !lacks_invariant(fi) {
+        return solve_body(fi, 0, true);
     }
-    smt_header(fi);
-    vc_prefix(fi, prefix);
-    Out.str("))\n(check-sat)\n");
-    Io.check_z3_buf()
+    prove_orders(fi);
+    let first_item = ListItems.len();
+    infer_invariants(fi);
+    let answer = solve_body(fi, 0, false);
+    if answer == 0 || !infer_ranges(fi, first_item) {
+        return answer;
+    }
+    solve_body(fi, 0, false)
 }
 
 // Proves the function, or with `probe` only that one invariant of a loop: it holds on entry, and
@@ -3035,7 +2957,6 @@ fn solve_formula(fi: u64, probe: u64) -> u64
 fn prove(fi: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
 {
-    let prefix = prefix_loop(fi);
     let calls = check_provable(fi);
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
@@ -3044,8 +2965,8 @@ fn prove(fi: u64)
         }
         nid += 1;
     }
-    let inferred = prefix == 0 && lacks_invariant(fi);
-    let answer = solve(fi, prefix);
+    let inferred = lacks_invariant(fi);
+    let answer = solve(fi);
     if answer != 0 && inferred {
         // The state at the head of a loop can be one that no run reaches.
         unproven(fi, ": the inferred loop invariants do not imply it, write an `invariant`");

@@ -382,4 +382,17 @@ call='fn f(n: u64) -> u64 ensures |r| { r <= n } { n } fn bad(n: u64) { let mut 
 echo "pure module measured_call $call" > "$out/measured_call.ax"
 expect 3 'in a contract or range query' "$compiler" --verify-only "$out/measured_call.ax"
 
+# The limit of a proof is work and not time, so a busy machine gives the same answers.
+busy=
+trap 'kill $busy 2>/dev/null; rm -rf "$out"' 0
+for _ in $(seq $(($(getconf _NPROCESSORS_ONLN) * 3))); do
+    while :; do :; done &
+    busy="$busy $!"
+done
+proves "$out/auto_invariant_demo.ax" 1
+proves examples/stable_indices/argsort.ax 1
+expect 5 'UNPROVEN `sum_upto_buggy`' "$compiler" --verify-only examples/verification/sim_counterexample.ax
+kill $busy
+busy=
+
 echo 'PASS loop measures and inferred invariants for searches, scans and sums'

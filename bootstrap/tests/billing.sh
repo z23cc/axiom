@@ -398,9 +398,13 @@ holds scan_ok "fn f(x: u64) -> u64 uses { T } ensures |r| { r <= T.len() } {
 counter scan_far "fn f(x: u64) -> u64 uses { T } ensures |r| { true } {
     let mut i: u64 = 0; while i <= T.len() invariant { i <= T.len() +% 1 } { if T[i].n == x { return i; } i += 1; } i }"
 
-# No fact about a column survives a loop that writes, and what changes the number of rows has no model.
-unmodeled loop "fn f($K) $AX ensures { T[a].n == 1 } { T[a].n = 1; let mut i: u64 = 0;
-    while i < 1 invariant { i <= 1 } { T[b].n = 2; i += 1; } }" 'cannot use a loop in a function that writes to a table'
+# Only what the invariant says of a column survives a loop that writes to it.
+counter loop "fn f($K) $AX ensures { T[a].n == 1 } { T[a].n = 1; let mut i: u64 = 0;
+    while i < 1 invariant { i <= 1 } { T[b].n = 2; i += 1; } }"
+holds loop_ok "fn f($K) $AX ensures { T[a].n == 1 || a == b } { T[a].n = 1; let mut i: u64 = 0;
+    while i < 1 invariant { i <= 1, T[a].n == 1 || a == b } { T[b].n = 2; i += 1; } }"
+
+# What changes the number of rows has no model.
 unmodeled insert "fn f($K) $AX ensures { T.len() == old(T.len()) } { let _k = T.insert(1, a, true); }" 'cannot use a method call'
 unmodeled clear "fn f($K) $AX ensures { T.len() == old(T.len()) } { T.clear(); }" 'cannot use a method call'
 unmodeled bool_column "fn f($K) -> bool $AX ensures |r| { r == T[a].open } { T[a].open }" 'cannot use a table column'
