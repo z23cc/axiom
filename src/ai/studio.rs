@@ -284,7 +284,7 @@ fn settle_draft(take p: Payment<Pending>, actor_id: u64) -> Payment<Settled> | P
     }
     Accounts[p.from].balance -= p.amount;
     Accounts[p.to].balance += p.amount;
-    let ts = Clock.now();
+    let ts = Clock.unix_seconds();
     let id = AuditLog.record(p.from, p.to, p.amount, ts);
     new Payment.Settled { receipt: id }
 }
@@ -322,7 +322,7 @@ billing: `module billing_fullstack
     ssn_last4: Secret<owner, str>,
 }
 
-@client reactive
+pub @client reactive
 fn render_balance(acct: Key<Accounts>) -> u64
     uses { Accounts }
 {

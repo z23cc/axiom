@@ -122,6 +122,21 @@ pub(super) const ENTRIES: &[Entry] = &[
         "Apply the quick fix or run `axiom fix --syntax --write`.",
     ),
     Entry::new(
+        "SYNTAX_BYTES",
+        "An old spelling: write `byte_size` for `bytes`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_CHANNEL_SIZE",
+        "An old spelling: no argument: a `Channel` has no size.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_CLOCK_NAME",
+        "An old spelling: write `unix_seconds` for `now`, and `monotonic_ms`, `monotonic_ns` and `monotonic_us` for `now_ms`, `now_ns` and `elapsed_us`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
         "SYNTAX_COMPOUND_ASSIGN",
         "An old spelling: write `x += y` for `x = x + y`.",
         "Apply the quick fix or run `axiom fix --syntax --write`.",
@@ -129,6 +144,11 @@ pub(super) const ENTRIES: &[Entry] = &[
     Entry::new(
         "SYNTAX_FIELD_INIT",
         "An old spelling: write a field that takes the variable of its name once: `x` for `x: x`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_FIND_OPT",
+        "An old spelling: write `find` for `find_opt`.",
         "Apply the quick fix or run `axiom fix --syntax --write`.",
     ),
     Entry::new(

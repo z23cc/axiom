@@ -63,7 +63,7 @@ const JUMPS: &[Row] = &[
     ),
     (
         "fn work() -> u64 { let mut v = mk(1); let mut t: u64 = 0;
-        for x in v { if x == 1 { v = mk(5); continue; } t = t + x + v[0]; break; } t }",
+        for x in v.clone() { if x == 1 { v = mk(5); continue; } t = t + x + v[0]; break; } t }",
         7,
     ),
 ];
@@ -202,8 +202,8 @@ const KINDS: &[Row] = &[
         1,
     ),
     (
-        "fn work() -> u64 uses { Task } { let mut c: Channel<u64> = Channel.new(4);
-        for i in 0..3 { let d = c; c = Channel.new(4); d.send(i); c.send(d.recv() + 1); }
+        "fn work() -> u64 uses { Task } { let mut c: Channel<u64> = Channel.new();
+        for i in 0..3 { let d = c; c = Channel.new(); d.send(i); c.send(d.recv() + 1); }
         c.recv() }",
         3,
     ),

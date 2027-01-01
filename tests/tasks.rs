@@ -315,16 +315,16 @@ fn a_loop_with_a_spawn_reads_the_elements_from_before_the_loop() {
              let c = Channel<u64>.new(); let mut n: u64 = 0;
              let mut v: Vec<i64> = []; v.push(-8); v.push(-3);
              for x in v {
-                 v.push(x); spawn { if x / 2 < 0 { c.send(1); } else { c.send(100); } } n += c.recv();
+                 v[1] = 8; spawn { if x / 2 < 0 { c.send(1); } else { c.send(100); } } n += c.recv();
              }
              let mut ps: Vec<P> = []; ps.push(new P { a: 1, b: 2 });
              for p in ps {
-                 ps.push(new P { a: 9, b: 9 }); let b = p.b; spawn { c.send(b); } n += c.recv() * 10;
+                 ps[0] = new P { a: 9, b: 9 }; let b = p.b; spawn { c.send(b); } n += c.recv() * 10;
              }
              n * 100 + v.len() * 10 + ps.len()
          }",
         ALL,
-        "2242",
+        "2221",
     );
 }
 

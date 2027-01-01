@@ -210,7 +210,7 @@ fn frozen(n: u64) -> str {
         Err(_) => "failed",
     }
 }
-fn keyed(n: u64, pad: u64) -> u64 {
+pub fn keyed(n: u64, pad: u64) -> u64 {
     let mut m: Map<str, u64> = Map<str, u64>.new();
     m["a"] = 1;
     let p: Vec<u64> = Vec.with_capacity(pad);

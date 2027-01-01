@@ -12,6 +12,11 @@ pub(super) const ENTRIES: &[Entry] = &[
         "Declare the container with the destination type from the start, or populate a new one element by element.",
     ),
     Entry::new(
+        "EMPTY_PATTERN",
+        "`split` or `replace` looks for an empty text, which is at every place.",
+        "Give a text that is not empty.",
+    ),
+    Entry::new(
         "EMPTY_RANGE_PATTERN",
         "The range pattern matches no values.",
         "Put the smaller endpoint first, or use `..=` to match equal endpoints.",
@@ -37,6 +42,11 @@ pub(super) const ENTRIES: &[Entry] = &[
         "Remove the call and let the owner leave scope where cleanup should run.",
     ),
     Entry::new(
+        "F32_VALUE",
+        "A variable, parameter, field or result has the type `f32`, but it holds 64 bits.",
+        "Write `f64`. `f32` is the type of an element of a `Vec` and of a value of an `extern fn`.",
+    ),
+    Entry::new(
         "FFI_ABI_MISMATCH",
         "An extern declaration conflicts with another declaration or the required allocator signature.",
         "Match the parameter and return types to the C function in every declaration and use read parameters for `malloc` and `free`.",
@@ -55,6 +65,11 @@ pub(super) const ENTRIES: &[Entry] = &[
         "GPU_FN_REQUIRED",
         "The function passed to `gpu_apply` lacks the GPU tier.",
         "Annotate the kernel with `@gpu` or pass an existing `@gpu` function.",
+    ),
+    Entry::new(
+        "HIDDEN_LIBRARY_ENUM",
+        "An `Option` or `Result` of the program has more or other variants or methods than the standard one, which the program also uses.",
+        "Give the enum another name, or only the variants and methods of the standard one.",
     ),
     Entry::new(
         "IMMUTABLE_MUTATION",

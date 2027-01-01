@@ -376,7 +376,7 @@ fn json_leaves_the_names_of_structs_to_the_program() {
 
 const HAL: &str = r#"module hal_hardening
 fn main() -> u64 uses { Clock, Rand, Console } {
-    let clock = Clock.now();
+    let clock = Clock.unix_seconds();
     let random = Rand.next_u64();
     Console.print("clock", clock);
     Console.print("random", random);
@@ -449,7 +449,7 @@ fn parse_once(raw: str) -> u64 {
     42
 }
 fn main() -> u64 uses { Fs, Mem } {
-    let raw = sanitize(Fs.read_text("./large.json"));
+    let raw = sanitize(Fs.read_text("./large.json").unwrap_or(""));
     let before = Mem.live_allocs();
     let res = parse_once(raw);
     if Mem.live_allocs() != before { return 6; }

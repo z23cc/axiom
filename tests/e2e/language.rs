@@ -111,7 +111,7 @@ fn v17_comptime_folding_zero_cost_trait_impl_and_try_propagation() {
     // 1. Impure `comptime(...)` MUST be rejected at Tier 0 with `COMPTIME_IMPURE`!
     let impure_ct = r#"module impure_ct
 fn bad() -> u64 uses { Clock } {
-    comptime(Clock.now())
+    comptime(Clock.unix_seconds())
 }
 "#;
     let imp_rep = acp::analyze_source(impure_ct).expect("analyze impure_ct");
@@ -1949,7 +1949,7 @@ fn scale_f32_proven(mut buf: Vec<f32>, n: u64) -> u64
         invariant { n <= buf.len() }
         decreases { n - i }
     {
-        let x: f32 = buf[i];
+        let x: f64 = buf[i];
         buf[i] = x * 2.0;
         i += 1;
     }
@@ -1984,7 +1984,7 @@ fn work() -> u64 {
     let f32_real: u64 = if abs_diff > 0.0000000001 && abs_diff < 0.0000001 { 1 } else { 0 };
 
     // Memory footprint checks: 100 bytes vs 400 bytes vs 800 bytes (8x / 2x reduction!)
-    let bytes_ok: u64 = if v8.bytes() == 100 && vf.bytes() == 400 && v64.bytes() == 800 {
+    let bytes_ok: u64 = if v8.byte_size() == 100 && vf.byte_size() == 400 && v64.byte_size() == 800 {
         1
     } else {
         0
@@ -2407,7 +2407,7 @@ ZEXTERN int gzclose(gzFile file);
     );
     assert!(rep.axiom_source.contains("pub struct MetricRow"));
     assert!(rep.axiom_source.contains("id: u32,"));
-    assert!(rep.axiom_source.contains("score: f32,"));
+    assert!(rep.axiom_source.contains("score: f64,"));
     assert!(rep.axiom_source.contains("flags: u8,"));
     assert!(rep.axiom_source.contains("impl Drop for Sqlite3"));
     assert!(rep.axiom_source.contains("impl Drop for GzFile"));
@@ -2487,7 +2487,7 @@ struct Particle {
     x: f64,
     vx: f64,
     flags: u8,
-    weight: f32,
+    weight: f64,
 }
 
 fn sum_prealloc_proven(n: u64) -> u64
@@ -2537,7 +2537,7 @@ fn test_all_containers() -> u64 {
         vu8.push((b & 255));
         b += 1;
     }
-    let u8_ok: u64 = if vu8.bytes() == 100 && vu8.wrapping_sum() == 4950 { 1 } else { 0 };
+    let u8_ok: u64 = if vu8.byte_size() == 100 && vu8.wrapping_sum() == 4950 { 1 } else { 0 };
 
     let mut vf32: Vec<f32> = Vec<f32>.with_capacity(64);
     vf32.reserve(128);
@@ -2546,7 +2546,7 @@ fn test_all_containers() -> u64 {
         vf32.push(2.0);
         m += 1;
     }
-    let f32_ok: u64 = if vf32.bytes() == 320 && vf32.sum() > 159.9 && vf32.sum() < 160.1 { 1 } else { 0 };
+    let f32_ok: u64 = if vf32.byte_size() == 320 && vf32.sum() > 159.9 && vf32.sum() < 160.1 { 1 } else { 0 };
 
     // 4. Auto-SoA Vec<Particle>.with_capacity(n) + pts.reserve(n * 2) across all 5 heterogeneous columns!
     let mut pts: Vec<Particle> = Vec<Particle>.with_capacity(100);
@@ -3465,7 +3465,7 @@ fn main() -> u64 {
     // 3. Pillar 4: WASM parity (`Vec.with_capacity`, `Map.with_capacity`, `Str.find_byte`, `count_byte`, `parse_u64_at`, `break`/`continue`)
     let wasm_src = r#"
 module wave12_wasm
-fn run_wasm() -> u64 {
+pub fn run_wasm() -> u64 {
     let mut v = Vec.with_capacity(8);
     for i in 0..8 {
         if i == 5 { break; }
@@ -4280,13 +4280,13 @@ fn main() -> u64 {
     // 4. WASM SIMD128 `f64x2.add` (`@fast_math` only; strict IEEE-754 default stays scalar!)
     let simd_f64_src = r#"
 module wave15_f64x2
-@fast_math
+pub @fast_math
 fn fast_sum(n: u64) -> f64 {
     let mut v = Vec<f64>.with_capacity(n);
     for i in 0..n { v.push(0.5); }
     v.sum()
 }
-fn strict_sum(n: u64) -> f64 {
+pub fn strict_sum(n: u64) -> f64 {
     let mut v = Vec<f64>.with_capacity(n);
     for i in 0..n { v.push(0.5); }
     v.sum()
@@ -4300,7 +4300,7 @@ fn strict_sum(n: u64) -> f64 {
         "expected WASM SIMD128 `f64x2.add` (0xFD 0xF0 0x01) in @fast_math Vec<f64>.sum"
     );
     let strict_only = parse_module(
-        "module m\nfn s(n: u64) -> f64 { let mut v = Vec<f64>.with_capacity(n); for i in 0..n { v.push(0.5); } v.sum() }\n",
+        "module m\npub fn s(n: u64) -> f64 { let mut v = Vec<f64>.with_capacity(n); for i in 0..n { v.push(0.5); } v.sum() }\n",
     )
     .unwrap();
     let strict_wasm =
@@ -4611,11 +4611,11 @@ fn main() -> u64 uses { Io, Clock, Rand } {
     let a1 = Io.arg(1);
     let a2 = Io.arg(2);
     let arg_ok: u64 = if argc == 3 && a1 == "hello" && a2 == "42" { 1000 } else { 0 };
-    let t0 = Clock.now_ns();
+    let t0 = Clock.monotonic_ns();
     let simd_res = simd_loops_kernel(11);
-    let t1 = Clock.now_ns();
-    let ms = Clock.now_ms();
-    let clk = Clock.now();
+    let t1 = Clock.monotonic_ns();
+    let ms = Clock.monotonic_ms();
+    let clk = Clock.unix_seconds();
     let time_ok: u64 = if t0 > 0 && t1 >= t0 && ms > 0 && clk >= t0 { 10000 } else { 0 };
     let r1 = Rand.next_u64();
     let r2 = Rand.next_u64();
@@ -4849,7 +4849,7 @@ fn fused_select_kernel(n: u64) -> u64 {
     v.filter(|x| (x & 1) == 0).map(|x| x *% 3 +% 1).fold(0, |acc, x| acc +% x)
 }
 
-fn run_lang_suite() -> u64 {
+pub fn run_lang_suite() -> u64 {
     let mut score: u64 = 0;
     score = score + classify(-5) + classify(0) + classify(7) + classify(15) + classify(30);
     // 1 + 1 + 2 + 3 + 4 = 11
@@ -4876,9 +4876,8 @@ fn run_lang_suite() -> u64 {
     let sub = v.slice(1, 4); // [20, 30, 40] -> sum 90
     let has_big: u64 = if sub.any(|x| x >= 40) { 10 } else { 0 };
     let all_pos: u64 = if sub.all(|x| x >= 20) { 10 } else { 0 };
-    let idx30 = sub.find(|x| x == 30); // 1
-    let idx99 = sub.find(|x| x == 99); // -1
-    let find_ok: u64 = if idx30 == 1 && idx99 == -1 { 10 } else { 0 };
+    let found_30 = sub.find(|x| x == 30).unwrap_or(0);
+    let find_ok: u64 = if found_30 == 30 && sub.find(|x| x == 99).is_none() { 10 } else { 0 };
 
     let mut mp = Map<u64, u64>.new();
     mp[1] = 77;
@@ -5038,13 +5037,15 @@ fn simd_filter_map_fold(n: u64) -> u64 {
 }
 
 fn main() -> u64 uses { Io, Fs } {
-    let env_v = Io.env("AXIOM_W17_ENV");
-    let miss_v = Io.env("AXIOM_W17_MISSING");
-    let ok_env: u64 = if env_v == "ok-wasi" && miss_v.len() == 0 { 100 } else { 0 };
+    let env_v = Io.env("AXIOM_W17_ENV").unwrap_or("");
+    let no_value = match Io.env("AXIOM_W17_EMPTY") { Some(v) => v.len() == 0, None => false };
+    let ok_env: u64 = if env_v == "ok-wasi" && no_value && Io.env("AXIOM_W17_MISSING").is_none() { 100 } else { 0 };
     let wrote = Fs.write_text("w17.txt", "wasi2-live-io");
-    let r1 = Fs.read_text("w17.txt");
+    let r1 = Fs.read_text("w17.txt").unwrap_or("");
     let r2 = Io.read_file("w17.txt");
-    let ok_fs: u64 = if wrote && r1 == "wasi2-live-io" && r2 == r1 { 27 } else { 0 };
+    let missing = Fs.read_text("w17_missing.txt").is_none() && Io.read_file("w17_missing.txt") == "";
+    let empty = Fs.write_text("w17_empty.txt", "") && Fs.read_text("w17_empty.txt").is_some();
+    let ok_fs: u64 = if wrote && r1 == "wasi2-live-io" && r2 == r1 && missing && empty { 27 } else { 0 };
     simd_filter_map_fold(100) + simd_filter_map_fold(101) + ok_env + ok_fs
 }
 "#;
@@ -5073,7 +5074,7 @@ fn main() -> u64 uses { Io, Fs } {
                 .args([
                     "-e",
                     &format!(
-                        "const fs=require('fs'),{{WASI}}=require('node:wasi'); const w=new WASI({{version:'preview1',args:['prog'],env:{{AXIOM_W17_ENV:'ok-wasi'}},preopens:{{'.':{:?}}},returnOnExit:true}}); const inst=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync({:?})), w.getImportObject()); const ec=w.start(inst); console.log('EC='+ec);",
+                        "const fs=require('fs'),{{WASI}}=require('node:wasi'); const w=new WASI({{version:'preview1',args:['prog'],env:{{AXIOM_W17_ENV:'ok-wasi',AXIOM_W17_EMPTY:''}},preopens:{{'.':{:?}}},returnOnExit:true}}); const inst=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync({:?})), w.getImportObject()); const ec=w.start(inst); console.log('EC='+ec);",
                         wasi_dir, wasi_wasm
                     ),
                 ])

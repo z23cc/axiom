@@ -94,8 +94,8 @@ struct Mine { a: u64 }
 impl Mine { fn clone(self) -> Mine { new Mine { a: self.a + 1 } } }
 fn bytes() -> u64 {
     let n = 300;
-    let mut v: Vec<u8> = [0, 255, n, 299 + 1];
-    v.push(n); v[0] += 300; v[1] = n + 1;
+    let mut v: Vec<u8> = [0, 255, n & 255, 299 + 1 - 256];
+    v.push(n % 256); v[0] += 44; v[1] = (n + 1) & 255;
     v[0] * 1000 + v[1] * 100 + v[2] + v[3] + v[4]
 }
 fn main() -> u64 uses { Console } {

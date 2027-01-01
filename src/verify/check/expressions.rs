@@ -141,6 +141,14 @@ impl Checker<'_> {
         }
     }
 
+    /// The error for `name`, which needs the `Option` of the library where the program has another
+    /// one. `check_edit` moves it to the definition.
+    pub(super) fn hidden_option(&mut self, name: &str, sym: &str, span: Span) {
+        let message =
+            format!("`{name}` gives an `Option` of the standard library, which is hidden");
+        self.error(HIDDEN_LIBRARY_ENUM, sym, span, message, Vec::new());
+    }
+
     pub(super) fn unknown_method(
         &mut self,
         owner: &str,
@@ -163,11 +171,7 @@ impl Checker<'_> {
         if let Some(name) = read.or(is_removal.then_some("pop")) {
             // `opt::generic_fns` replaces a call that is right.
             if self.types.can_clone(&TypeExpr::Named(owner.into())) {
-                let message = format!(
-                    "`{name}` of {owner} gives an `Option` of the standard library, which is not known here"
-                );
-                let advice = "give the type that hides it another name, or read with `[]`".into();
-                self.error("UNKNOWN_METHOD", sym, span, message, vec![advice]);
+                self.hidden_option(name, sym, span);
                 return TypeExpr::Unit;
             }
             let message = format!(
@@ -175,6 +179,7 @@ impl Checker<'_> {
             );
             let advice = match name {
                 "get" => "check that the element is there, and read it with `[]`",
+                "find" => "look for its index in a loop, and read it with `[]`",
                 _ => "read the last element with `[]`",
             };
             self.error("OPTION_OF_OWNED", sym, span, message, vec![advice.into()]);
@@ -959,13 +964,34 @@ impl Checker<'_> {
                     );
                     TypeExpr::Unit
                 } else {
-                    self.error(
-                        "UNKNOWN_FUNCTION",
-                        &f.name,
-                        *span,
-                        format!("undefined function '{}'", callee),
-                        vec![],
-                    );
+                    let labelled = args.first().filter(|_| callee.starts_with("__axiom_"));
+                    let label = labelled.map(|arg| {
+                        self.check_expr(&arg.expr, f, active_tier, env, None, in_contract)
+                    });
+                    let (code, message, advice) = match label {
+                        // The desugaring looks through the label, but the library function does not.
+                        Some(ty @ (TypeExpr::Secret(..) | TypeExpr::Tainted(_))) => {
+                            let clean = match ty {
+                                TypeExpr::Secret(..) => methods::DECLASSIFY,
+                                _ => methods::SANITIZE,
+                            };
+                            let method = callee.rsplit_once("_vec_").map_or("", |(_, name)| name);
+                            (
+                                "INFO_FLOW_SECRET_LEAK",
+                                format!(
+                                    "`{method}` cannot read a labelled value ({})",
+                                    ty.display()
+                                ),
+                                vec![clean.into()],
+                            )
+                        }
+                        _ => (
+                            "UNKNOWN_FUNCTION",
+                            format!("undefined function '{}'", callee),
+                            vec![],
+                        ),
+                    };
+                    self.error(code, &f.name, *span, message, advice);
                     TypeExpr::Unit
                 }
             }
@@ -995,7 +1021,7 @@ impl Checker<'_> {
                 );
                 self.check_operands_stay(held.as_slice(), f);
                 if let Some((var, ty)) = var {
-                    self.end_method_borrows(&var, &ty, method, *span, env);
+                    self.change_by_method(&var, &ty, method, *span, env);
                 }
                 ty
             }

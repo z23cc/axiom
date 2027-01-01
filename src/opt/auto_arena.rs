@@ -715,7 +715,7 @@ fn infer_quick_var_ty(ty_ann: Option<&TypeExpr>, val: &Expr) -> Option<TypeExpr>
             ("Str", "find_byte") => Some(TypeExpr::I64),
             ("Str", "eq" | "contains" | "starts_with" | "ends_with") => Some(TypeExpr::Bool),
             ("Str", "concat" | "slice" | "trim" | "replace") => Some(TypeExpr::Str),
-            ("Clock", "now_ns" | "now_ms" | "elapsed_us") => Some(TypeExpr::U64),
+            ("Clock", "monotonic_ns" | "monotonic_ms" | "monotonic_us") => Some(TypeExpr::U64),
             _ => None,
         },
         _ => None,
@@ -750,8 +750,8 @@ fn is_strbuf_borrowing_method(receiver: &str, method: &str, arg_idx: usize) -> b
         | (TEXT, _)
         | ("Out", "str" | "slice" | "write_file" | "write_exec_file")
         | ("Console", "print")
-        | ("Io", "read_file" | "read_sibling" | "env")
-        | ("Fs", "read_text" | "write_text")
+        | ("Io", "read_file" | "read_sibling" | "__env")
+        | ("Fs", "__read_text" | "write_text")
         | ("Json", "get_u64" | "get_str" | "parse") => true,
         (_, "get" | "get_or" | "has" | "remove" | "set") if arg_idx == 0 => true,
         _ => false,

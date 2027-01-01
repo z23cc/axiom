@@ -415,17 +415,13 @@ pub(super) fn typed_pipeline(
             run.push(let_var(&name, &ty, zero));
             pipeline.into_loop(add)
         }
-        ("any" | "all" | "find", [step]) => {
+        ("any" | "all", [step]) => {
             let ([x], body) = builder.step(&step.expr, &LastChanges::default(), &mut run)?;
             let found = format!("{name}_found");
-            let start = match method {
-                "find" => Expr::i64_const(-1, span),
-                _ => Expr::BoolLit(method == "all", span),
-            };
+            let start = Expr::BoolLit(method == "all", span);
             let search = |value: Expr, elem: &TypeExpr| {
-                let hit = body.in_block(vec![let_var(&x, elem, value.clone())]);
+                let hit = body.in_block(vec![let_var(&x, elem, value)]);
                 let (hit, value) = match method {
-                    "find" => (hit, value),
                     "any" => (hit, Expr::BoolLit(true, span)),
                     _ => {
                         let miss = Expr::Unary {

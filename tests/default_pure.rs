@@ -278,18 +278,18 @@ fn nested_locals_copies_and_selected_closures_run_in_the_interpreter() {
 fn callbacks_cannot_use_the_callers_effects_or_change_captures() {
     let helpers = "struct P { n: u64 }
         fn apply(step: fn(u64) -> u64) -> u64 { step(3) }
-        fn stamp(x: u64) -> u64 uses { Clock } { Clock.now_ns() }";
+        fn stamp(x: u64) -> u64 uses { Clock } { Clock.monotonic_ns() }";
     for body in [
-        "v.map(|x| Clock.now_ns());",
-        "v.filter(|x| Clock.now_ns() > x);",
-        "v.fold(0, |a, x| Clock.now_ns());",
-        "v.any(|x| Clock.now_ns() > x);",
+        "v.map(|x| Clock.monotonic_ns());",
+        "v.filter(|x| Clock.monotonic_ns() > x);",
+        "v.fold(0, |a, x| Clock.monotonic_ns());",
+        "v.any(|x| Clock.monotonic_ns() > x);",
         "let o = Some(1); o.map(stamp);",
-        "let r: Result<u64, u64> = Ok(1); r.map(|x| Clock.now_ns());",
-        "let r: Result<u64, u64> = Err(1); r.map_err(|x| Clock.now_ns());",
+        "let r: Result<u64, u64> = Ok(1); r.map(|x| Clock.monotonic_ns());",
+        "let r: Result<u64, u64> = Err(1); r.map_err(|x| Clock.monotonic_ns());",
         "apply(stamp);",
-        "apply(|x| Clock.now_ns());",
-        "let g = |x| Clock.now_ns(); apply(g);",
+        "apply(|x| Clock.monotonic_ns());",
+        "let g = |x| Clock.monotonic_ns(); apply(g);",
         "let mut w = [0]; v.map(|x| if true { w.push(x); x } else { 0 });",
         "let mut p = new P { n: 0 }; v.map(|x| if true { p.n = x; x } else { 0 });",
         "let mut n = 0; apply(|x| if true { n = x; n } else { 0 });",
@@ -303,7 +303,7 @@ fn callbacks_cannot_use_the_callers_effects_or_change_captures() {
         fn f(a: u64) -> u64 { apply(need, a) }";
     rejects(items, "CALLBACK_EFFECT", "f");
     for body in [
-        "apply(|x| Clock.now_ns());",
+        "apply(|x| Clock.monotonic_ns());",
         "let mut v = [1]; let g = |x| if true { v.push(x); x } else { 0 }; apply(g);",
     ] {
         let items = format!(
@@ -327,14 +327,14 @@ fn callbacks_cannot_use_the_callers_effects_or_change_captures() {
 fn calling_a_function_value_requires_its_effects() {
     for items in [
         "fn f(step: fn(u64) -> u64 uses { Clock }) -> u64 { step(1) }",
-        "fn f() -> u64 { let g = |x| Clock.now_ns(); g(1) }",
-        "fn f() -> u64 { let g = |x| Clock.now_ns(); let h = g; h(1) }",
+        "fn f() -> u64 { let g = |x| Clock.monotonic_ns(); g(1) }",
+        "fn f() -> u64 { let g = |x| Clock.monotonic_ns(); let h = g; h(1) }",
     ] {
         let error = rejects(items, "UNDECLARED_EFFECT", "f");
         assert!(error.contains("Clock"), "{error}");
     }
     let items = "fn f() -> u64 uses { Clock } {
-        let check = |x| Clock.now_ns() > x;
+        let check = |x| Clock.monotonic_ns() > x;
         let mut i = 0;
         while i < 3 invariant { check(i) } { i += 1; }
         i
@@ -370,7 +370,7 @@ fn callbacks_can_read_captures_and_use_declared_effects() {
         runs(&source, ENGINES, value);
     }
     runs(
-        "module demo\nfn main() -> u64 { let g = |x| Clock.now_ns(); 1 }",
+        "module demo\nfn main() -> u64 { let g = |x| Clock.monotonic_ns(); 1 }",
         ENGINES,
         "1",
     );
@@ -833,7 +833,7 @@ fn a_branch_selected_closure_can_take_a_number_but_not_a_borrowed_container() {
 #[test]
 fn contracts_check_the_closure_they_actually_call() {
     for (setup, condition) in [
-        ("let g = |x| Clock.now_ns() > x;", "g(i)"),
+        ("let g = |x| Clock.monotonic_ns() > x;", "g(i)"),
         (
             "let g = |x| if true { v.push(x); true } else { false };",
             "g(i)",
@@ -871,7 +871,7 @@ fn local_callables_hide_the_effects_and_types_of_global_names() {
             "Console",
         ),
         (
-            "fn f() -> u64 { let g = |x| Clock.now_ns(); g(1) }",
+            "fn f() -> u64 { let g = |x| Clock.monotonic_ns(); g(1) }",
             "Clock",
         ),
         (
@@ -1136,7 +1136,7 @@ fn a_test_block_can_have_every_effect() {
         fn twice(k: u64) -> u64 uses { Task } {
             let c = Channel<u64>.new(); spawn { c.send(k * 2); } c.recv()
         }
-        test \"tasks\" { assert(twice(3) == 6); Console.print(Clock.now_ms() > 0); }";
+        test \"tasks\" { assert(twice(3) == 6); Console.print(Clock.monotonic_ms() > 0); }";
     support::cli(source, &["test"], 0);
 }
 

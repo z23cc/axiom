@@ -21,6 +21,7 @@ mod purity;
 mod races;
 mod scalar;
 mod signatures;
+mod single;
 mod statements;
 mod written;
 
@@ -37,6 +38,7 @@ use crate::opt::generic_growth::{EndlessGrowth, endless_growth};
 use crate::opt::generic_types::{
     alias_cycles, subst_type_expr, unify_type_params, with_labels_in_view, written_types,
 };
+use crate::stdlib::HIDDEN_LIBRARY_ENUM;
 use crate::verify::effects::CallGraph;
 use crate::verify::{
     builtins,
@@ -45,7 +47,7 @@ use crate::verify::{
 pub(crate) use arenas::unsafe_arenas;
 use effects::{ClosureFacts, ClosureFrame, ClosureRun, Handled, RunKey};
 use jumps::Body;
-use loans::{Gets, Held, Loans};
+use loans::{Does, Gets, Held, Loans};
 use ownership::{Goes, Operand, Owner};
 use patterns::Matched;
 use races::How;
@@ -153,12 +155,37 @@ pub(crate) fn check_edit<'a>(
     m: &'a Module,
     previous: Option<&Module>,
 ) -> (CheckResult, Cow<'a, Module>) {
-    let shadows = patterns::shadowed_bindings(m);
+    let mut shadows = patterns::shadowed_bindings(m);
+    shadows.extend(single::values(m));
     let (linked, shorthand) = crate::stdlib::linked_with_diagnostics(m);
+    if let [hidden, ..] = &shorthand[..]
+        && hidden.code == HIDDEN_LIBRARY_ENUM
+    {
+        // The errors in the library would follow from it.
+        let mut res = check_module_linked(m, None);
+        res.diagnostics = shorthand;
+        return (res, linked);
+    }
     let unknown_types = signatures::check(&linked);
     let previous =
         previous.filter(|old| matches!(linked, Cow::Borrowed(_)) && scalar::compatible(old, m));
     let mut res = check_module_linked(&linked, previous);
+    if res
+        .diagnostics
+        .iter()
+        .any(|d| d.code == HIDDEN_LIBRARY_ENUM)
+    {
+        // The other errors can follow from it.
+        let own = m.items.iter().find_map(|item| match item {
+            Item::Typestate(ts) if ts.name == "Option" => Some(ts),
+            _ => None,
+        });
+        res.diagnostics.retain(|d| d.code == HIDDEN_LIBRARY_ENUM);
+        if let Some(own) = own {
+            res.diagnostics = vec![crate::stdlib::hides_library_enum(own)];
+        }
+        return (res, linked);
+    }
     res.diagnostics.splice(0..0, unknown_types);
     // A wrong shorthand goes on as a value of some type, so an error at the same place repeats it.
     let place = |d: &Diagnostic| (d.line, d.col, d.symbol.clone());
@@ -444,6 +471,7 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
     let mut type_aliases: BTreeMap<String, RefinementTypeDef> = BTreeMap::new();
     let mut traits: BTreeMap<String, TraitDef> = BTreeMap::new();
     let mut impl_methods: BTreeMap<(String, String), FnDef> = BTreeMap::new();
+    let mut redefined = BTreeSet::new();
     let mut impl_traits: BTreeSet<(String, String)> = BTreeSet::new();
 
     for item in &m.items {
@@ -477,7 +505,10 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
                     impl_traits.insert((im.target_ty.clone(), im.trait_name.clone()));
                 }
                 for mf in &im.methods {
-                    impl_methods.insert((im.target_ty.clone(), mf.name.clone()), mf.clone());
+                    let name = (im.target_ty.clone(), mf.name.clone());
+                    if impl_methods.insert(name, mf.clone()).is_some() {
+                        redefined.insert(format!("{}.{}", im.target_ty, mf.name));
+                    }
                 }
             }
             Item::Test(_) => {}
@@ -498,6 +529,7 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
         condition_fns: conditions::condition_fns(m),
         traits,
         impl_methods,
+        redefined,
         impl_traits,
         handled_effects: Vec::new(),
         closure: None,
@@ -516,6 +548,9 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
         body: Body::Function,
         loop_depth: 0,
         next_binding_id: 1,
+        block_from: 0,
+        block_depth: 0,
+        iterated: Vec::new(),
         moves: Moves::default(),
         unconsumed: BTreeSet::new(),
         tails: BTreeMap::new(),
@@ -842,6 +877,7 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
                     span: td.span,
                 };
                 let mut synth = FnDef::of_body(td.name.clone(), &m.name, body, td.span);
+                synth.origin_module.clone_from(&td.origin_module);
                 synth.params.push(Param {
                     name: "self".into(),
                     ty: td.base_ty.clone(),
@@ -886,6 +922,8 @@ struct Checker<'m> {
     condition_fns: BTreeMap<String, String>,
     traits: BTreeMap<String, TraitDef>,
     impl_methods: BTreeMap<(String, String), FnDef>,
+    /// The methods with two definitions, as `Type.method`.
+    redefined: BTreeSet<String>,
     impl_traits: BTreeSet<(String, String)>,
     handled_effects: Vec<Handled>,
     closure: Option<ClosureFrame>,
@@ -915,6 +953,11 @@ struct Checker<'m> {
     /// The loops around the code, inside of its `body`.
     loop_depth: usize,
     next_binding_id: usize,
+    /// The first binding id of the block around the code, and how many blocks of the function are.
+    block_from: usize,
+    block_depth: usize,
+    /// The `for` loops around the code that go through a container.
+    iterated: Vec<loans::Iterated>,
     moves: Moves,
     /// Linear parameters still live at an earlier return from the function.
     unconsumed: BTreeSet<usize>,
@@ -1509,7 +1552,7 @@ impl Checker<'_> {
         });
     }
 
-    /// Refuses `Clock.now` as the name of a user's operation. Every engine reads that call as one
+    /// Refuses `Clock.unix_seconds` as the name of a user's operation. Every engine reads that call as one
     /// of the built-in module.
     fn reserve_builtin_module(&mut self, module: &str, method: &str, span: Span) {
         if builtins::is_module(module) {
@@ -1685,6 +1728,7 @@ impl Checker<'_> {
         if let Some(tail) = &f.body.tail {
             self.keep(tail);
         }
+        self.block_depth = 0;
         let body_ty = self.check_block_from(&f.body, f, f.tier, &mut env, Some(&f.ret_ty), prefix);
         if let Some(tail) = &f.body.tail {
             let place = format!("from '{}'", f.name);
@@ -1924,6 +1968,8 @@ impl Checker<'_> {
         prefix: usize,
     ) -> TypeExpr {
         let first = self.next_binding_id;
+        let outer_block = std::mem::replace(&mut self.block_from, first);
+        self.block_depth += 1;
         // Replay binding identities and borrow facts at their current spans.
         // Only identical, explicitly typed immutable scalar lets reach here.
         for stmt in &blk.stmts[..prefix] {
@@ -1955,6 +2001,8 @@ impl Checker<'_> {
             TypeExpr::Unit
         };
         self.changes_before = changes_before;
+        self.block_from = outer_block;
+        self.block_depth -= 1;
         self.moves.loans.end(&|var| var >= first);
         ty
     }

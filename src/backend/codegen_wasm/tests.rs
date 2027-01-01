@@ -19,7 +19,7 @@ fn signed_leb_preserves_values_at_the_sign_bit_boundary() {
 fn division_opcode_follows_parameter_signedness() {
     for (ty, opcode) in [("i64", 0x7f), ("u64", 0x80)] {
         let module = parse_module(&format!(
-            "module arithmetic fn third(x: {ty}) -> {ty} {{ x / 3 }}"
+            "module arithmetic pub fn third(x: {ty}) -> {ty} {{ x / 3 }}"
         ))
         .unwrap();
         let wasm = emit_wasm_module(&module, &BTreeMap::new()).unwrap();
@@ -32,13 +32,13 @@ fn division_opcode_follows_parameter_signedness() {
     // Power-of-two unsigned division is strength-reduced by SSA VRP to `i64.shr_u` (0x88),
     // while signed division keeps `i64.div_s` (0x7f) to preserve truncation toward zero.
     let u_half = emit_wasm_module(
-        &parse_module("module a fn half(x: u64) -> u64 { x / 2 }").unwrap(),
+        &parse_module("module a pub fn half(x: u64) -> u64 { x / 2 }").unwrap(),
         &BTreeMap::new(),
     )
     .unwrap();
     assert!(u_half.bytes.ends_with(&[0x20, 0, 0x42, 1, 0x88, 0x0b]));
     let i_half = emit_wasm_module(
-        &parse_module("module a fn half(x: i64) -> i64 { x / 2 }").unwrap(),
+        &parse_module("module a pub fn half(x: i64) -> i64 { x / 2 }").unwrap(),
         &BTreeMap::new(),
     )
     .unwrap();
@@ -46,21 +46,25 @@ fn division_opcode_follows_parameter_signedness() {
 }
 
 #[test]
-fn unsupported_string_signatures_are_excluded_from_exports() {
+fn string_signatures_and_private_functions_are_excluded_from_exports() {
     let module = parse_module(
         "module exports
-        fn echo(x: str) -> str { x }
-        fn id(x: u64) -> u64 { x }",
+        pub fn echo(x: str) -> str { x }
+        fn hidden(x: u64) -> u64 { x + 1 }
+        pub fn id(x: u64) -> u64 { hidden(x) - 1 }",
     )
     .unwrap();
     let wasm = emit_wasm_module(&module, &BTreeMap::new()).unwrap();
     assert_eq!(wasm.exported_fns, ["id"]);
+    let private = parse_module("module m fn hidden(x: u64) -> u64 { x }").unwrap();
+    let error = emit_wasm_module(&private, &BTreeMap::new()).unwrap_err();
+    assert!(error.contains("with `pub`"), "{error}");
 }
 
 #[test]
 fn wasm_ssa_backend_compiles_loops_phis_f64_and_runs_in_v8() {
     let src = r#"module wasm_ssa
-fn fib(n: u64) -> u64 {
+pub fn fib(n: u64) -> u64 {
     let mut a: u64 = 0;
     let mut b: u64 = 1;
     let mut i: u64 = 0;
@@ -72,10 +76,10 @@ fn fib(n: u64) -> u64 {
     }
     a
 }
-fn hypot_sq(x: f64, y: f64) -> f64 {
+pub fn hypot_sq(x: f64, y: f64) -> f64 {
     x * x + y * y
 }
-fn abs_i64(x: i64) -> i64 {
+pub fn abs_i64(x: i64) -> i64 {
     if x < 0 {
         return -x;
     }
@@ -133,12 +137,12 @@ fn wasm_ssa_if_expr_and_linear_memory_structs_and_strings_run_in_v8() {
     let src = r#"module wasm_linear_mem
 struct Box5 { a: u64, b: u64, c: u64, d: u64, e: u64 }
 
-fn abs_if_expr(x: i64) -> i64 {
+pub fn abs_if_expr(x: i64) -> i64 {
     let v = if x < 0 { -x } else { x };
     v + (if x > 10 { 1 } else { 0 })
 }
 
-fn str_checksum() -> u64 {
+pub fn str_checksum() -> u64 {
     let s: str = "axiom";
     let n: u64 = s.len();
     let mut sum: u64 = 0;
@@ -150,7 +154,7 @@ fn str_checksum() -> u64 {
     sum * 10 + n
 }
 
-fn struct_linear_mem(x: u64) -> u64 {
+pub fn struct_linear_mem(x: u64) -> u64 {
     let mut b = new Box5 { a: x, b: x + 1, c: x + 2, d: x + 3, e: x + 4 };
     let mut copy_b = b;
     copy_b.a = 999;
@@ -257,7 +261,7 @@ fn eval_val(v: ExprVal) -> u64 {
     }
 }
 
-fn test_str_and_json() -> u64 {
+pub fn test_str_and_json() -> u64 {
     let doc: str = "{\"host\":\"edge\",\"port\":8080,\"ok\":true}";
     let port: u64 = sanitize(Json.get_u64(doc, "port"));
     let host: str = sanitize(Json.get_str(doc, "host"));
@@ -272,7 +276,7 @@ fn test_str_and_json() -> u64 {
     port + eq_ok + sl_ok
 }
 
-fn test_vec_growth_and_ops(n: u64) -> u64 {
+pub fn test_vec_growth_and_ops(n: u64) -> u64 {
     let mut v: Vec<u64> = [];
     let mut i: u64 = 1;
     while i <= n {
@@ -284,7 +288,7 @@ fn test_vec_growth_and_ops(n: u64) -> u64 {
     v.wrapping_sum() + v.len() + v[1] + popped
 }
 
-fn test_enum_match_and_mut_method(x: u64) -> u64 {
+pub fn test_enum_match_and_mut_method(x: u64) -> u64 {
     let mut p = new Pair { x, y: 7 };
     p.bump(3);
     let e0 = ExprVal.Zero;
@@ -368,7 +372,7 @@ WebAssembly.instantiate(bytes, imports).then(({{ instance }}) => {{
 fn wasm_linear_memory_map_smap_and_rich_str_ops_run_in_v8() {
     let src = r#"module wasm_collections
 
-fn test_u64_map(n: u64) -> u64 {
+pub fn test_u64_map(n: u64) -> u64 {
     let mut m: Map<u64, u64> = Map<u64, u64>.new();
     let mut i: u64 = 0;
     while i < n {
@@ -385,7 +389,7 @@ fn test_u64_map(n: u64) -> u64 {
     m.get_or(0, 0) + m.get_or(5, 0) + m.get_or(n - 1, 0) + m.len() + had_5 + rm_5 + gone_5 + miss
 }
 
-fn test_str_map_and_rich_str() -> u64 {
+pub fn test_str_map_and_rich_str() -> u64 {
     let mut headers: Map<str, str> = Map<str, str>.new();
     let mut i: u64 = 0;
     while i < 12 {
@@ -486,7 +490,7 @@ fn wasm_str_abi_bridge_and_tco_100k_recursion_run_in_v8() {
 struct Accum { sum: u64, bonus: u64 }
 
 // Direct JS <-> WASM UTF-8 string entrypoint powered by pure-Axiom Http stdlib!
-fn route_echo(raw_req: str) -> str {
+pub fn route_echo(raw_req: str) -> str {
     let path: str = Http.parse_path(raw_req);
     let uid: str = Http.route_param("/users/:id/profile", path, "id");
     let role: str = Http.parse_header(raw_req, "x-role");
@@ -495,7 +499,7 @@ fn route_echo(raw_req: str) -> str {
 }
 
 // 100,000-deep tail recursion: requires Middle-End TCO to run in O(1) WASM stack!
-fn deep_tail_sum(n: u64, acc: u64) -> u64 {
+pub fn deep_tail_sum(n: u64, acc: u64) -> u64 {
     if n == 0 {
         return acc;
     }
@@ -503,7 +507,7 @@ fn deep_tail_sum(n: u64, acc: u64) -> u64 {
 }
 
 // SROA + branchless if-conversion reduces this to a single reachable block (no $pc loop!).
-fn sroa_branchless(x: u64) -> u64 {
+pub fn sroa_branchless(x: u64) -> u64 {
     let mut a = new Accum { sum: x, bonus: 10 };
     let add: u64 = if (x & 1) == 0 { a.bonus +% 5 } else { a.bonus +% 2 };
     a.sum +%= add;
@@ -575,7 +579,7 @@ fn wasm_user_functions_named_like_backend_exports_remain_valid() {
 
     let mem_mod = parse_module(
         "module m
-         fn memory(x: u64) -> u64 { x + 1 }
+         pub fn memory(x: u64) -> u64 { x + 1 }
          fn main() -> u64 { memory(1) }",
     )
     .unwrap();
@@ -604,9 +608,9 @@ fn wasm_user_functions_named_like_backend_exports_remain_valid() {
 
     let strabi_mod = parse_module(
         "module m
-         fn axiom_alloc(x: u64) -> u64 { x + 1 }
-         fn axiom_str_ptr(x: u64) -> u64 { x + 1 }
-         fn greet(s: str) -> str { s }
+         pub fn axiom_alloc(x: u64) -> u64 { x + 1 }
+         pub fn axiom_str_ptr(x: u64) -> u64 { x + 1 }
+         pub fn greet(s: str) -> str { s }
          fn main() -> u64 { axiom_alloc(1) + axiom_str_ptr(1) }",
     )
     .unwrap();
@@ -638,7 +642,7 @@ fn wasm_user_functions_named_like_backend_exports_remain_valid() {
 
     let wasi_mod = parse_module(
         "module m
-         fn _start(x: u64) -> u64 { x + 1 }
+         pub fn _start(x: u64) -> u64 { x + 1 }
          fn main() -> u64 { _start(1) }",
     )
     .unwrap();

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #if !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(__OpenBSD__) && !defined(__NetBSD__)
 #include <errno.h>
@@ -107,17 +108,22 @@ static uint64_t ax_real_rand_u64(void* ctx) {
 
 static const char* ax_real_fs_read_text(void* ctx, const char* path) {
     (void)ctx;
-    if (!path) return "";
+    if (!path) return NULL;
     FILE* f = fopen(path, "rb");
-    if (!f) return "";
+    if (!f) return NULL;
+    struct stat info;
+    // A folder opens, and has a size too.
+    if (fstat(fileno(f), &info) != 0 || S_ISDIR(info.st_mode)) { fclose(f); return NULL; }
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
-    if (sz < 0) { fclose(f); return ""; }
+    if (sz < 0) { fclose(f); return NULL; }
     rewind(f);
     char* buf = (char*)malloc((size_t)sz + 1);
-    if (!buf) { fclose(f); return ""; }
+    if (!buf) { fclose(f); return NULL; }
     size_t n = fread(buf, 1, (size_t)sz, f);
+    int failed = ferror(f);
     fclose(f);
+    if (failed) { free(buf); return NULL; }
     return ax_str_made(buf, n);
 }
 
@@ -291,7 +297,7 @@ static const char* ax_virt_net_http_post(void* ctx, const char* host, uint64_t p
 
 static const char* ax_virt_fs_read_text(void* ctx, const char* path) {
     AxVirtualHalState* st = (AxVirtualHalState*)ctx;
-    if (!path) return "";
+    if (!path) return NULL;
     pthread_mutex_lock(&g_ax_hal_mu);
     const AxVirtFile* found = NULL;
     for (size_t i = 0; i < st->file_count; i++) {
@@ -302,13 +308,13 @@ static const char* ax_virt_fs_read_text(void* ctx, const char* path) {
     }
     if (!found) {
         pthread_mutex_unlock(&g_ax_hal_mu);
-        return "";
+        return NULL;
     }
     size_t n = found->len;
     char* copy = ax_alloc_str_buf(n);
     if (copy) memcpy(copy, found->content, n);
     pthread_mutex_unlock(&g_ax_hal_mu);
-    return copy ? ax_str_made(copy, n) : "";
+    return copy ? ax_str_made(copy, n) : NULL;
 }
 
 static uint64_t ax_virt_fs_write_text(void* ctx, const char* path, const char* content) {
@@ -505,7 +511,14 @@ uint64_t axiom_rand_next_u64(void) {
 
 const char* axiom_fs_read_text(const char* path) {
     const AxHal* hal = __atomic_load_n(&g_ax_hal, __ATOMIC_ACQUIRE);
-    return hal->fs_read_text(hal->ctx, path);
+    const char* text = hal->fs_read_text(hal->ctx, path);
+    return text ? text : "";
+}
+
+// The text of a file, if it can be read.
+void* axiom_fs_find_text(const char* path) {
+    const AxHal* hal = __atomic_load_n(&g_ax_hal, __ATOMIC_ACQUIRE);
+    return ax_found_text(hal->fs_read_text(hal->ctx, path));
 }
 
 uint64_t axiom_fs_write_text(const char* path, const char* content) {

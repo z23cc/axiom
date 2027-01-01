@@ -41,7 +41,7 @@ fn leak_secret_bug(k: Key<Vault>) -> u64
 
 // 3. Undeclared Clock capability caught by Effect checker
 fn hidden_clock_bug() -> u64 {
-    Clock.now()
+    Clock.unix_seconds()
 }
 
 // 4. Mutable aliasing violation caught by MVS checker

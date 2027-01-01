@@ -91,8 +91,11 @@ fn every_method_gives_what_the_rules_say() {
                 r#""abc".find_byte(97, 18446744073709551615).unwrap_or(99)"#,
                 99,
             ),
-            // Not a byte, so it is not in any text.
-            (r#""abc".find_byte(97 + 256, 0).unwrap_or(99)"#, 99),
+            (r#""a~".find_byte(255, 0).unwrap_or(99)"#, 99),
+            (
+                r#""".split(",").len() * 10 + "".replace("a", "b").len()"#,
+                10,
+            ),
         ],
     );
 }
@@ -245,6 +248,52 @@ fn a_byte_behind_the_end_is_a_fault() {
 }
 
 #[test]
+fn an_empty_text_to_look_for_and_a_number_that_is_no_byte_stop_the_program() {
+    for (ok, wrong, call) in [
+        (1, 0, "s.split(s.slice(0, n)).len()"),
+        (1, 0, "s.replace(s.slice(0, n), \"x\").len()"),
+        (255, 256, "s.find_byte(n, 0).unwrap_or(4)"),
+        (255, 353, "if Str.find_byte(s, n, 0) < 0 { 4 } else { 0 }"),
+        (0, 4294967296, "s.find_byte(n, 9).unwrap_or(4)"),
+    ] {
+        let program = |n: u64| {
+            format!(
+                "module m fn f(n: u64) -> u64 {{ let s = \"abc\"; {call} }}
+                 fn main() -> u64 {{ if f({n}) > 1 {{ 1 }} else {{ 0 }} }}"
+            )
+        };
+        engines::agree(&program(ok), 1);
+        let source = program(wrong);
+        for args in engines::ALL {
+            let (out, err) = support::cli(&source, args, if args[0] == "run" { 1 } else { 102 });
+            assert!(
+                format!("{out}{err}").contains("assertion failed"),
+                "{args:?} {call}\n{out}\n{err}"
+            );
+        }
+        engines::traps(&source);
+    }
+}
+
+#[test]
+fn a_slice_counts_bytes_and_can_cut_a_character() {
+    engines::agree_all(
+        "",
+        "",
+        &[
+            (
+                r#""é".slice(0, 1).byte_at(0) * 1000 + "é".slice(1, 9).byte_at(0)"#,
+                195169,
+            ),
+            (
+                r#""abc".slice(2, 9).len() * 10 + "abc".slice(2, 1).len()"#,
+                10,
+            ),
+        ],
+    );
+}
+
+#[test]
 fn a_receiver_runs_once_and_before_the_arguments() {
     engines::agree(
         r#"module m
@@ -292,15 +341,33 @@ fn a_call_that_is_not_right_is_refused() {
         (r#""abc".byte_at("0")"#, "TYPE_MISMATCH", "byte_at"),
         (r#""abc".byte_att(0)"#, "UNKNOWN_METHOD", "byte_att"),
         (r#"[1, 2].join(",").len()"#, "UNKNOWN_METHOD", "join"),
+        (r#""abc".split("").len()"#, "EMPTY_PATTERN", "`split`"),
+        (
+            r#""abc".replace("", "x").len()"#,
+            "EMPTY_PATTERN",
+            "`replace`",
+        ),
+        (
+            r#""abc".find_byte(256, 0).unwrap_or(0)"#,
+            "BYTE_RANGE",
+            "found 256",
+        ),
+        (
+            r#"if Str.find_byte("abc", 256, 0) < 0 { 1 } else { 0 }"#,
+            "BYTE_RANGE",
+            "found 256",
+        ),
     ] {
         let source = format!("module m fn main() -> u64 {{ {body} }}");
         engines::no_check(&source, code, words);
     }
+    // A method with another type than the one of the library.
     engines::no_check(
         r#"module m enum Option<T> { Some { v: T }, None }
+           impl<T> Option<T> { fn is_some(self) -> u64 { 1 } }
            fn main() -> u64 { let n = "12".parse_u64(); 0 }"#,
-        "CANNOT_INFER_TYPE",
-        "which this program replaces",
+        "HIDDEN_LIBRARY_ENUM",
+        "this `Option` hides",
     );
 }
 
@@ -356,6 +423,27 @@ fn a_proof_needs_the_index_before_the_end() {
             out.contains("str bounds safety"),
             "{contract} {body}\n{out}"
         );
+    }
+}
+
+#[test]
+fn a_proof_needs_a_text_to_look_for_and_a_byte() {
+    let program = |contract: &str, body: &str| {
+        format!("module m\nfn f(s: str, t: str, i: u64) -> u64 {contract} {{ {body} }}\n")
+    };
+    for (requires, body) in [
+        ("t.len() > 0", "s.split(t).len()"),
+        ("t.len() > 0", "s.replace(t, s).len()"),
+        ("i <= 255", "if Str.find_byte(s, i, 0) < 0 { 1 } else { 0 }"),
+    ] {
+        let blocks = |contract: &str| {
+            let report = axiom::acp::analyze_source(&program(contract, body)).unwrap();
+            assert!(!report.tier0.has_errors(), "{body} {:?}", report.tier0);
+            report.tier1[0].status.blocks_codegen()
+        };
+        assert!(blocks("ensures |r| { true }"), "{body}");
+        let contract = format!("requires {{ {requires} }} ensures |r| {{ true }}");
+        assert!(!blocks(&contract), "{body}");
     }
 }
 

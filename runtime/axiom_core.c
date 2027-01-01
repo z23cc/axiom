@@ -3257,6 +3257,18 @@ const char* axiom_io_env(const char* name) {
     return v ? v : "";
 }
 
+// A `Vec<str>` with `text`, or an empty one for NULL.
+void* ax_found_text(const char* text) {
+    void* out = axiom_vec_new();
+    if (text) axiom_vec_push(out, (uint64_t)(uintptr_t)text);
+    return out;
+}
+
+// The value of a variable, if there is one.
+void* axiom_io_find_env(const char* name) {
+    return ax_found_text(name ? getenv(name) : NULL);
+}
+
 void axiom_io_exit(uint64_t code) {
     if (tl_jit_guard) ax_jit_end(AX_RUN_EXIT, NULL, code);
     exit((int)code);

@@ -283,6 +283,24 @@ impl Checker<'_> {
         }
     }
 
+    /// Refuses the call of `method` on a value whose type comes from a parameter of a closure in a
+    /// variable. Returns the type that such a value has here.
+    fn unknown_closure_type(&mut self, method: &str, f: &FnDef, span: Span) -> TypeExpr {
+        let code = "CANNOT_INFER_TYPE";
+        let is_known = |d: &Diagnostic| d.code == code && (d.line, d.col) == (span.line, span.col);
+        if !self.diagnostics.iter().any(is_known) {
+            let method = source_method(method);
+            let message = format!(
+                "write the parameter type: `.{method}` needs it, and nothing gives the type of this closure parameter"
+            );
+            let advice = "write a function instead, such as `fn f(x: str) -> u64 { x.len() }`, or \
+                          give the closure directly to a function with a parameter such as \
+                          `f: fn(str) -> u64`";
+            self.error(code, &f.name, span, message, vec![advice.into()]);
+        }
+        TypeExpr::U64
+    }
+
     fn check_str_method(
         &mut self,
         text: &TypeExpr,
@@ -299,25 +317,18 @@ impl Checker<'_> {
         {
             // `opt::shorthand` has replaced every other call of a method of a text.
             let helper = crate::opt::shorthand::helper_of(method);
-            let (message, hint) = match helper {
-                Some(name) if !self.fns.contains_key(&format!("__axiom_str_{name}")) => (
-                    format!(
-                        "`.{method}` gives the `Option` of the standard library, which this program replaces"
-                    ),
-                    "rename the `Option` of the program",
-                ),
-                _ => (
+            let is_missing = |name| !self.fns.contains_key(&format!("__axiom_str_{name}"));
+            if helper.is_some_and(is_missing) {
+                self.hidden_option(method, &f.name, span);
+            } else {
+                self.error(
+                    "CANNOT_INFER_TYPE",
+                    &f.name,
+                    span,
                     format!("the type of the value before `.{method}` is not known at this point"),
-                    "give the variable a type: `let text: str = ...`",
-                ),
-            };
-            self.error(
-                "CANNOT_INFER_TYPE",
-                &f.name,
-                span,
-                message,
-                vec![hint.into()],
-            );
+                    vec!["give the variable a type: `let text: str = ...`".into()],
+                );
+            }
         }
         let ret = self.container_method_ty(("str", &[]), method, &f.name, span);
         if self.in_contract {
@@ -344,7 +355,13 @@ impl Checker<'_> {
         let method = &method.to_string();
         let span = &span;
 
-        let op = builtins::lookup(receiver, method, true);
+        // The text that `Fs.__read_text` gives has no taint, so only the library can call it.
+        let of_library = f
+            .origin_module
+            .as_deref()
+            .is_some_and(|origin| origin.starts_with("<stdlib>/"));
+        let op = builtins::lookup(receiver, method, true)
+            .filter(|op| of_library || !op.name.starts_with("__"));
         if let Some(op) = op {
             self.check_op(op, args.len(), 0, f, *span);
         } else if builtins::is_module(receiver) && !self.tables.contains_key(receiver) {
@@ -743,6 +760,8 @@ impl Checker<'_> {
                         env,
                         in_contract,
                     )
+                } else if env.get(other).is_some_and(|var| var.guessed) {
+                    self.unknown_closure_type(method, f, *span)
                 } else {
                     self.error(
                         "UNKNOWN_RECEIVER",
@@ -829,7 +848,7 @@ impl Checker<'_> {
             in_contract,
         );
         self.check_operands_stay(held.as_slice(), f);
-        self.end_method_borrows(receiver, &rty, method, span, env);
+        self.change_by_method(receiver, &rty, method, span, env);
         ty
     }
 
@@ -976,6 +995,9 @@ impl Checker<'_> {
         for a in args {
             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
         }
+        if matches!(resolved_rty, TypeExpr::U64 | TypeExpr::I64) && Self::is_guess(receiver, env) {
+            return self.unknown_closure_type(method, f, *span);
+        }
         self.error(
             "UNKNOWN_METHOD",
             &f.name,
@@ -983,7 +1005,7 @@ impl Checker<'_> {
             format!(
                 "type '{}' has no method '{}'",
                 resolved_rty.display(),
-                method
+                source_method(method)
             ),
             vec![],
         );
@@ -1068,7 +1090,7 @@ impl Checker<'_> {
         );
         if mode == ParamMode::Mut {
             let what = format!("{}.{method}", fmt::format_expr(receiver));
-            self.change_container(receiver, true, &what, span, env);
+            self.change_container(receiver, Does::All, &what, span, env);
         }
         result
     }

@@ -53,11 +53,11 @@ const FORMS: &[(&str, u64)] = &[
     ),
     // A loop gives the elements that were there at its start.
     (
-        "let mut v = made(4); let mut s = 0; for x in v { if v.len() < 9 { v.push(new(7)); v[3] = new(1); } s = s * 10 + k(x); } reuse(); s * 100 + all(v)",
-        12332,
+        "let mut v = made(4); let mut s = 0; for x in v { v[3] = new(1); s = s * 10 + k(x); } reuse(); s * 100 + all(v)",
+        12304,
     ),
     (
-        "let mut v = made(4); let mut s = 0; for x in v { add(mut v, 2); s = s * 10 + k(x); } reuse(); s * 100 + all(v)",
+        "let mut v = made(4); let mut s = 0; for i in 0..v.len() { add(mut v, 2); s = s * 10 + k(v[i]); } reuse(); s * 100 + all(v)",
         12314,
     ),
     (
@@ -816,7 +816,7 @@ fn main() -> u64 {
         cli(program, &["build", "--target", target], 0);
     }
     cli(
-        &program.replace("fn main", "@client fn show"),
+        &program.replace("fn main", "pub @client fn show"),
         &["split"],
         0,
     );
@@ -831,7 +831,7 @@ fn made() -> Vec<E> { [E.Y, new E.X { n: 1 }] }";
         "sort()",
         "reverse()",
         "sum()",
-        "bytes()",
+        "byte_size()",
         "slice(0, 1)",
         "contains(E.Y)",
         "map(|x| x)",

@@ -112,26 +112,24 @@ impl Checker<'_> {
                     (pipeline_ty(&TypeExpr::U64), Some(wrong))
                 }
             }
-            ("filter" | "any" | "all" | "find", [step]) => {
+            ("filter" | "any" | "all", [step]) => {
                 let params = [elem.clone()];
                 let ret =
                     self.returned_by((step, method), params, f, active_tier, env, in_contract);
                 let ty = match method {
                     "filter" => self.types.kept_pipeline(elem),
-                    "find" => TypeExpr::I64,
                     _ => TypeExpr::Bool,
+                };
+                // `opt::shorthand` writes a `filter` for a `find`.
+                let name = match method {
+                    "filter" => "filter` or `find",
+                    _ => method,
                 };
                 let wrong = match ret {
                     Some(ret) if ret != TypeExpr::Bool => {
                         let ret = ret.display();
                         Some(format!(
-                            "`{method}` needs a closure that returns bool, but this one returns {ret}"
-                        ))
-                    }
-                    _ if method == "find" && !matches!(elem, TypeExpr::U64 | TypeExpr::I64) => {
-                        let elem = elem.display();
-                        Some(format!(
-                            "`find` gives an i64, but this pipeline gives {elem}. Use `any` or `filter` instead"
+                            "`{name}` needs a closure that returns bool, but this one returns {ret}"
                         ))
                     }
                     _ => None,
@@ -197,7 +195,6 @@ impl Checker<'_> {
                 return Some(match method {
                     "map" | "filter" | "collect" => pipeline_ty(&TypeExpr::U64),
                     "any" | "all" => TypeExpr::Bool,
-                    "find" => TypeExpr::I64,
                     _ => TypeExpr::U64,
                 });
             }

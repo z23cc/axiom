@@ -42,6 +42,11 @@ pub(super) const ENTRIES: &[Entry] = &[
         "Rename the local binding and use the new name for calls to it.",
     ),
     Entry::new(
+        "BYTE_RANGE",
+        "A search for a byte has a value above 255, which is no byte.",
+        "Give the value of one byte, such as 44 for a comma.",
+    ),
+    Entry::new(
         "CALLBACK_EFFECT",
         "The callback's effects or argument and capture modes are unknown or exceed what the caller allows.",
         "Use one closure with permitted effects, read its inputs and captures, and return any updates.",
@@ -50,6 +55,11 @@ pub(super) const ENTRIES: &[Entry] = &[
         "CANNOT_INFER_TYPE",
         "The context does not determine a unique type for a shorthand variant or pattern.",
         "Annotate the value's type or qualify the variant with its concrete type.",
+    ),
+    Entry::new(
+        "CHANGED_IN_FOR",
+        "The body of a `for` changes the length of the list that it goes through, or replaces it.",
+        "Change the list after the loop, go through a `clone()` of it, or loop over the indices.",
     ),
     Entry::new(
         "CHANGE_OF_COPY",

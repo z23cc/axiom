@@ -518,12 +518,12 @@ fn main() -> u64 uses { Console } {
         a.m[i] = i * 2;
         a.t[f"k{a.s.as_str()}"] = i;
         a.s.push_byte(65 + i % 26);
-        a.b.push(i);
+        a.b.push(i & 255);
         i += 1;
     }
     Console.print(a.m.len(), a.t.len(), a.s.len(), a.b.len(), a.m.get_or(77, 1), a.b[300]);
     Console.print(a.m.has(4000), a.t.has("kabababA"), a.m.remove(1), a.t.remove("q"), a.t.remove("kabababA"), a.t.len());
-    a.b[0] = 510 + 1;
+    a.b[0] = 254 + 1;
     a.v[0] = 99;
     Console.print(a.b[0], a.b.pop().unwrap_or(0), a.v.contains(99));
     a.m.clear();

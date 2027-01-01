@@ -254,7 +254,7 @@ fn live_interpreter(m: &Module) -> Result<Interpreter<'_>, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "the system clock is before 1970".to_string())?;
-    // `Clock.now()` moves the clock on before it returns it.
+    // `Clock.unix_seconds()` moves the clock on before it returns it.
     interp.world.clock = now.as_secs().saturating_sub(1);
     Ok(interp)
 }

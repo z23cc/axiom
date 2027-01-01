@@ -64,13 +64,50 @@ impl Place {
     }
 }
 
-/// A change of the container at `place` that can drop its elements.
+/// What a change does to a container.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Does {
+    /// Its elements stay, but it gets more, or another container takes its place.
+    Keeps,
+    /// It has as many elements as before, but they can be others.
+    Swaps,
+    Drops,
+    /// It can do anything, also to what is in it.
+    All,
+}
+
+/// A change of the container at `place`.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Change {
     place: Place,
-    /// The code that makes the change, and its line.
+    does: Does,
+    /// What the source calls the container.
+    name: Rc<str>,
+    /// The code that makes the change.
     what: Rc<str>,
-    line: usize,
+    span: Span,
+}
+
+/// A container that a `for` goes through.
+pub(super) struct Iterated {
+    places: Places,
+    name: String,
+    /// The variables with a smaller binding id are from before the loop.
+    first_id: usize,
+    /// The code in the loop that changes its length or replaces it.
+    changes: BTreeSet<(Span, Rc<str>)>,
+}
+
+impl Iterated {
+    fn is_changed_by(&self, change: &Change, at: &Place) -> bool {
+        let reaches = |place: &Place| {
+            at.way_to(place)
+                .is_some_and(|way| way.is_empty() || at.open)
+        };
+        // `g[0]` and `g[1]` are the same place, so only the name tells.
+        let is_known = !at.path.contains(&Step::Element) || self.name.starts_with(&*change.name);
+        change.does != Does::Swaps && is_known && self.places.iter().any(reaches)
+    }
 }
 
 /// What an expression gives.
@@ -446,7 +483,7 @@ impl Checker<'_> {
         env: &BTreeMap<String, VarInfo>,
     ) {
         let is_closure = closure_sig(&var.ty).is_some();
-        if !is_closure && !self.reaches_resource(&var.ty) {
+        if !is_closure && !self.shares_storage(&var.ty) && !self.reaches_resource(&var.ty) {
             return;
         }
         let held = self.held(value, env);
@@ -498,45 +535,105 @@ impl Checker<'_> {
         self.moves.loans.set(id, &held.places, Tie::Borrows);
     }
 
-    /// Notes that `what` changes the container `value`, and `inside` that also all in it.
+    /// Notes what `what` does to the container `value`.
     pub(super) fn change_container(
         &mut self,
         value: &Expr,
-        inside: bool,
+        does: Does,
         what: &str,
         span: Span,
         env: &BTreeMap<String, VarInfo>,
     ) {
-        if self.closure.is_none() && self.moves.loans.is_empty() {
+        if self.closure.is_none() && self.iterated.is_empty() && self.moves.loans.is_empty() {
             return;
         }
+        let name: Rc<str> = fmt::format_expr(value).into();
         let changed = self.held(value, env).places.into_iter();
         let changes = changed.map(|place| Change {
-            place: place.part(&[], inside),
+            place: place.part(&[], does == Does::All),
+            does,
+            name: name.clone(),
             what: what.into(),
-            line: span.line,
+            span,
         });
         self.change_places(changes.collect());
     }
 
     /// Makes the `changes`: those of code here, or what a closure does that runs here.
     pub(super) fn change_places(&mut self, changes: BTreeSet<Change>) {
-        for Change { place, what, line } in changes {
-            let reached = self.moves.loans.same_containers([place]);
-            let why = Expired { what, line };
-            self.moves.loans.change(&reached, &why);
+        for change in changes {
+            let reached = self.moves.loans.same_containers([change.place.clone()]);
+            self.change_iterated(&change, &reached);
+            if change.does != Does::Keeps {
+                let why = Expired {
+                    what: change.what.clone(),
+                    line: change.span.line,
+                };
+                self.moves.loans.change(&reached, &why);
+            }
             if let Some(closure) = &mut self.closure {
                 // Each run of the closure does this again, whoever has the container then.
                 for place in reached {
                     if closure.is_outside(place.var) {
-                        closure.facts.drops.insert(Change {
+                        let change = Change {
                             place,
-                            what: why.what.clone(),
-                            line: why.line,
-                        });
+                            ..change.clone()
+                        };
+                        closure.facts.drops.insert(change);
                     }
                 }
             }
+        }
+    }
+
+    /// Notes the `change` of the containers at `places` for the loops that go through one of them.
+    fn change_iterated(&mut self, change: &Change, places: &Places) {
+        let closure = self.closure.as_ref();
+        let found = self.iterated.iter_mut().rev().find(|iterated| {
+            // A closure that the loop makes changes something only when it runs.
+            let runs = closure.is_none_or(|closure| !closure.is_outside(iterated.first_id));
+            runs && places.iter().any(|at| iterated.is_changed_by(change, at))
+        });
+        if let Some(iterated) = found {
+            iterated.changes.insert((change.span, change.what.clone()));
+        }
+    }
+
+    /// Starts the body of a `for` through `value`.
+    pub(super) fn start_iteration(&mut self, value: &Expr, env: &BTreeMap<String, VarInfo>) {
+        let value = Self::peel_transparent_expr(value);
+        let is_place = matches!(
+            value,
+            Expr::Var(..) | Expr::FieldAccess { .. } | Expr::TableIndex { .. }
+        );
+        // Every other value is a new one.
+        let places = match is_place {
+            true => self.held(value, env).places,
+            false => Places::new(),
+        };
+        self.iterated.push(Iterated {
+            places,
+            name: fmt::format_expr(value),
+            first_id: self.next_binding_id,
+            changes: BTreeSet::new(),
+        });
+    }
+
+    /// Refuses what the body of the `for` changed in the container that it goes through.
+    pub(super) fn end_iteration(&mut self, f: &FnDef) {
+        let Some(Iterated { name, changes, .. }) = self.iterated.pop() else {
+            return;
+        };
+        for (span, what) in changes {
+            self.error(
+                "CHANGED_IN_FOR",
+                &f.name,
+                span,
+                format!("`{what}` changes '{name}' while a `for` goes through its elements"),
+                vec![format!(
+                    "change '{name}' after the loop, go through `{name}.clone()`, or loop over the indices with `for i in 0..{name}.len()`"
+                )],
+            );
         }
     }
 
@@ -548,12 +645,20 @@ impl Checker<'_> {
         env: &BTreeMap<String, VarInfo>,
     ) {
         if let Some(info) = env.get(name) {
-            let whole = Place::of(info.binding_id).part(&[], true);
-            let why = Expired {
+            let change = Change {
+                place: Place::of(info.binding_id).part(&[], true),
+                does: Does::All,
+                name: name.into(),
                 what: format!("{name} = ...").into(),
+                span,
+            };
+            let places = BTreeSet::from([change.place.clone()]);
+            self.change_iterated(&change, &places);
+            let why = Expired {
+                what: change.what,
                 line: span.line,
             };
-            self.moves.loans.change(&BTreeSet::from([whole]), &why);
+            self.moves.loans.change(&places, &why);
         }
     }
 
@@ -599,8 +704,8 @@ impl Checker<'_> {
         true
     }
 
-    /// Ends the borrows from `receiver`, which has the type `ty`, if `method` can drop an element.
-    pub(super) fn end_method_borrows(
+    /// Notes what the built-in `method` does to `receiver`, which has the type `ty`.
+    pub(super) fn change_by_method(
         &mut self,
         receiver: &Expr,
         ty: &TypeExpr,
@@ -611,11 +716,16 @@ impl Checker<'_> {
         let TypeExpr::Named(owner) = self.resolve_alias(ty) else {
             return;
         };
-        let only_adds = matches!(method, "push" | "reserve");
-        let drops = builtins::lookup(owner, method, false).is_some_and(|op| op.mutates);
-        if drops && !only_adds && self.is_container_ty(ty) {
+        let does = match method {
+            "reserve" => return,
+            "push" => Does::Keeps,
+            "set" | "sort" | "reverse" => Does::Swaps,
+            _ => Does::Drops,
+        };
+        let mutates = builtins::lookup(owner, method, false).is_some_and(|op| op.mutates);
+        if mutates && self.is_container_ty(ty) {
             let what = format!("{}.{method}", fmt::format_expr(receiver));
-            self.change_container(receiver, false, &what, span, env);
+            self.change_container(receiver, does, &what, span, env);
         }
     }
 }

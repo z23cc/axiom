@@ -476,7 +476,7 @@ fn meaning(nid: u64) -> u64
     if sort_problem(ty).len() != 0 || unsupported_signed(nid) {
         return 0;
     }
-    if k == 173 || (k == 7 && AstNodes[nid].d == 1 && tok_is(AstNodes[nid].tok, "Clock") && tok_is(op, "now")) {
+    if k == 173 || (k == 7 && AstNodes[nid].d == 1 && tok_is(AstNodes[nid].tok, "Clock") && tok_is(op, "unix_seconds")) {
         return 1003;
     }
     if ty == 16 && (k == 180 || (k == 7 && AstNodes[nid].d == 1)) {
@@ -1870,6 +1870,17 @@ fn vc_open(nid: u64, guard: u64) -> u64
         }
         if op < 43 || (op == 43 && AstNodes[nid].ty == 7) {
             smt_in_range(nid, guard);
+            opened += 1;
+        }
+        if op == 44 && AstNodes[nid].ty == 7 {
+            // The remainder 0 of I64.MIN % -1 is an i64, but the program ends there too.
+            smt_claim();
+            smt_guard(guard);
+            Out.str("(or (distinct ");
+            smt_term(rhs);
+            Out.str(" (- 1)) (distinct ");
+            smt_term(lhs);
+            Out.str(" (- 9223372036854775808)))) ");
             opened += 1;
         }
         return opened;

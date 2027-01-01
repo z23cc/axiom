@@ -34,7 +34,9 @@ pub(crate) use places::{check_places, is_compound_part};
 pub(crate) use sites::{Holds, Sites, site_types};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-pub(crate) use texts::{helper_of, is_text_call, method_of};
+pub(crate) use texts::{
+    Demand, demand, helper_of, is_demanding, is_text_call, method_of, outside_read, outside_source,
+};
 
 /// Not the start of a name that a program can write.
 const PATTERN: &str = "$Shorthand";
@@ -935,6 +937,11 @@ impl<'a> Desugar<'a> {
                 span,
             };
         }
+        self.check_text_operation(e);
+        self.read_outside(e);
+        if let Some(ty) = self.find_in_pipeline(e) {
+            return Some(ty);
+        }
         match e {
             Expr::Var(name, _) if enum_of(name).is_some() => {
                 let name = std::mem::take(name);
@@ -1729,8 +1736,8 @@ impl<'a> Desugar<'a> {
         match method {
             "$get" => (vec![TypeExpr::U64], option(&elem)),
             "$pop" => (Vec::new(), option(&elem)),
-            "find_opt" => (function(&elem, &TypeExpr::Bool), option(&elem)),
-            "filter" | "any" | "all" | "find" => (function(&elem, &TypeExpr::Bool), None),
+            "$find" => (function(&elem, &TypeExpr::Bool), option(&elem)),
+            "filter" | "any" | "all" => (function(&elem, &TypeExpr::Bool), None),
             "map" => (function(&elem, &self.fresh()), None),
             _ => (Vec::new(), None),
         }
@@ -2534,7 +2541,8 @@ fn has_shorthand(e: &mut Expr) -> bool {
         }
     }
     let mut found = match e {
-        _ if is_empty_vec(e) || is_below_zero(e) || is_text_call(e) => true,
+        _ if is_empty_vec(e) || is_below_zero(e) || is_text_call(e) || is_demanding(e) => true,
+        _ if outside_read(e).is_some() => true,
         Expr::Var(name, _)
         | Expr::Call { callee: name, .. }
         | Expr::MethodCall { receiver: name, .. }

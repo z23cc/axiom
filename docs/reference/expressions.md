@@ -121,6 +121,11 @@ so `0..4` visits 0 through 3. To work with elements directly, use
 `for x in v`, or use `for (i, x) in v.enumerate()` when you also need the
 index. For map entries, write `for (key, value) in map`.
 
+The body of `for x in v` can write `v[i] = y`, but the loop still gives the
+elements from before it. The body cannot change the length of `v` or replace
+it. That is the error `CHANGED_IN_FOR`. Make the change after the loop, go
+through `v.clone()`, or loop over the indices.
+
 A `while` loop tests its condition before each iteration and can run zero
 times. In either loop, `continue;` skips the rest of the current iteration
 and `break;` exits the loop.

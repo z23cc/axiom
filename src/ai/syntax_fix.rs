@@ -275,12 +275,7 @@ fn respell_code(
 
 impl Draft<'_> {
     fn spellings(&self) -> Vec<Spelling> {
-        let types = match self.workspace {
-            Some((ws, name)) => ws.site_types([(name, &self.parsed)].into()),
-            None if self.parsed.needs_types() => crate::stdlib::site_types(&self.parsed.module),
-            None => Default::default(),
-        };
-        let mut found = self.parsed.spellings(&self.reading.text, &types);
+        let mut found = self.spellings_of(&self.parsed, &self.reading.text);
         // The methods of a text call the functions of this module, which would then call themselves.
         if self.parsed.module.name == "std_result" {
             for s in found.iter_mut().filter(|s| s.code == "SYNTAX_TEXT_METHOD") {
@@ -291,10 +286,33 @@ impl Draft<'_> {
         found
     }
 
+    fn spellings_of(&self, parsed: &Reading, text: &str) -> Vec<Spelling> {
+        let types = match self.workspace {
+            Some((ws, name)) => ws.site_types([(name, parsed)].into()),
+            None if parsed.needs_types() => crate::stdlib::site_types(&parsed.module),
+            None => Default::default(),
+        };
+        parsed.spellings(text, &types)
+    }
+
     /// What has to stay the same about the program `text`.
     fn facts(&self, text: &str) -> Option<Facts> {
-        // `get_opt` is no method any more, so a program with it has errors that its new name ends.
-        let module = parse_module(&text.replace(".get_opt(", ".get(")).ok()?;
+        // A program with a name that is gone has errors that the new name ends.
+        let mut text = text.to_string();
+        let mut parsed = Reading::new(&text, 0).ok()?;
+        while parsed.has_gone() {
+            let gone = self.spellings_of(&parsed, &text).into_iter();
+            let edits: Vec<_> = gone
+                .filter(Spelling::is_gone)
+                .flat_map(|s| s.edits)
+                .collect();
+            if edits.is_empty() {
+                break;
+            }
+            text = Edits::apply_ranges(&text, edits).ok()?;
+            parsed = Reading::new(&text, 0).ok()?;
+        }
+        let module = parse_module(&text).ok()?;
         Some(match self.workspace {
             Some((ws, name)) => Facts::of(&ws.merged_with(&[(name, &module)].into())),
             None => Facts::of(&module),

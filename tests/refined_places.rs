@@ -306,7 +306,7 @@ fn functions(places: &[(&str, &str)], after: &str) -> String {
     for (nth, (_, body)) in places.iter().enumerate() {
         let effects = effects(body);
         source += &format!(
-            "fn place{nth}(x: u64) -> unit uses {{ {effects}Console }} {{ {body} after(x); }}\n"
+            "pub fn place{nth}(x: u64) -> unit uses {{ {effects}Console }} {{ {body} after(x); }}\n"
         );
     }
     source
@@ -398,8 +398,8 @@ fn the_native_engines_check_each_place() {
     let program = |places: &[(&str, &str)]| {
         let mut source = functions(places, LATE);
         source += "fn main() -> u64 uses { T, Console, Io } {
-            let place = Str.parse_u64_at(Io.env(\"PLACE\"), 0);
-            let x = Str.parse_u64_at(Io.env(\"X\"), 0);\n";
+            let place = Io.env(\"PLACE\").unwrap_or(\"\").parse_u64().unwrap_or(0);
+            let x = Io.env(\"X\").unwrap_or(\"\").parse_u64().unwrap_or(0);\n";
         for nth in 0..places.len() {
             source += &format!("if place == {nth} {{ place{nth}(x); }}\n");
         }
@@ -1115,7 +1115,7 @@ fn a_container_keeps_the_condition_of_its_elements() {
         (types, "u64", "Map.new()", "Map<u64, Pct>"),
         (types, "u64", "Some(Map.new())", "Option<Map<u64, Pct>>"),
         (types, "u64", "Channel.new()", "Channel<Pct>"),
-        (types, "u64", "Channel<Pct>.new(2)", "Channel<Pct>"),
+        (types, "u64", "Channel<Pct>.new()", "Channel<Pct>"),
         (types, "Row", "v", "Vec<Pct>"),
         (types, "Vec<Pct>", "v", "Row"),
         // The other name has no condition, or the module has none.

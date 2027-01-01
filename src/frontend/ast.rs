@@ -1,4 +1,4 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Span {
     pub line: usize,
     pub col: usize,
@@ -104,6 +104,7 @@ pub struct RefinementTypeDef {
     pub name: String,
     pub base_ty: TypeExpr,
     pub predicate: Expr,
+    pub origin_module: Option<String>,
     pub span: Span,
 }
 
@@ -1527,7 +1528,7 @@ pub(crate) struct OptionRead {
     pub args: usize,
 }
 
-pub(crate) const OPTION_READS: [OptionRead; 2] = [
+pub(crate) const OPTION_READS: [OptionRead; 3] = [
     OptionRead {
         plain: "get",
         marked: "$get",
@@ -1537,6 +1538,12 @@ pub(crate) const OPTION_READS: [OptionRead; 2] = [
         plain: "pop",
         marked: "$pop",
         args: 0,
+    },
+    // Only the name of one that gives an `Option`.
+    OptionRead {
+        plain: "find",
+        marked: "$find",
+        args: 1,
     },
 ];
 

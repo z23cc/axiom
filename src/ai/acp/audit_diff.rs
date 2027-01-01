@@ -107,6 +107,7 @@ fn plain(item: &Item) -> Item {
     };
     match &mut item {
         Item::Struct(s) => s.origin_module = None,
+        Item::TypeAlias(t) => t.origin_module = None,
         Item::Fn(f) => plain_fn(f),
         Item::ExternFn(f) => {
             f.origin_module = None;
@@ -115,11 +116,7 @@ fn plain(item: &Item) -> Item {
         Item::Impl(i) => i.methods.iter_mut().for_each(plain_fn),
         // Joining files can put the module in front of it.
         Item::Test(t) => t.name.clear(),
-        Item::Table(_)
-        | Item::Typestate(_)
-        | Item::Effect(_)
-        | Item::TypeAlias(_)
-        | Item::Trait(_) => {}
+        Item::Table(_) | Item::Typestate(_) | Item::Effect(_) | Item::Trait(_) => {}
     }
     item
 }

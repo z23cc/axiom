@@ -121,6 +121,8 @@ struct Generator<'r> {
     seen: BTreeSet<&'static str>,
     names: usize,
     scope: Scope,
+    /// The variables of the current block.
+    block_names: BTreeSet<String>,
     /// The variables and closures that the expressions since the last reset use.
     used: BTreeSet<String>,
     /// Whether they change one of them.
@@ -137,6 +139,7 @@ pub(super) fn program(rng: &mut Rng, allowed: Allowed) -> (String, BTreeSet<&'st
         seen: BTreeSet::new(),
         names: 0,
         scope: Scope::new(),
+        block_names: BTreeSet::new(),
         used: BTreeSet::new(),
         changes: false,
         turns: 1,
@@ -372,6 +375,7 @@ impl Generator<'_> {
 
     fn block(&mut self, depth: u64) -> String {
         let mut code = Vec::new();
+        let outer_names = std::mem::take(&mut self.block_names);
         for _ in 0..self.rng.range(4, 11) {
             if !self.has_time_for(40) {
                 break;
@@ -388,6 +392,7 @@ impl Generator<'_> {
             });
             code.extend(stmt);
         }
+        self.block_names = outer_names;
         self.observe(&mut code);
         code.join("\n")
     }
@@ -468,10 +473,11 @@ impl Generator<'_> {
             value.max
         };
         let mut code = limited(ty, value, max);
-        // `let v = v;` hides the old name, so it needs no copy.
-        if code.strip_suffix(".clone()") == Some(name) {
+        // `let v = v;` hides a name of the same block for good, so it needs no copy.
+        if code.strip_suffix(".clone()") == Some(name) && self.block_names.contains(name) {
             code = name.into();
         }
+        self.block_names.insert(name.into());
         self.bind(name, ty, max);
         let declared = if ty == Ty::I64 { ": i64" } else { "" };
         format!("let mut {name}{declared} = {code};")

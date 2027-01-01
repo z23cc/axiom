@@ -30,7 +30,7 @@ fn release_deal(take d: Deal<Funded>) -> Deal<Released>
 {
     let fee = calc_fee(d.amount, 250);
     let payout = d.amount - fee;
-    let ts = Clock.now();
+    let ts = Clock.unix_seconds();
     let _id = AuditLog.record(payout, fee, ts);
     new Deal.Released { seller_payout: payout, platform_fee: fee }
 }

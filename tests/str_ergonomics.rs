@@ -318,7 +318,7 @@ fn a_buffer_snapshot_is_independent_of_its_buffer() {
         ),
         (
             "fn text() -> str {
-                 let mut b = StrBuf.new(); b.push_str(\"kept\"); b.as_str().replace(\"\", \"q\")
+                 let mut b = StrBuf.new(); b.push_str(\"kept\"); b.as_str().replace(\"x\", \"q\")
              }",
             "let s = text(); reuse(); if s == \"kept\" { 42 } else { 0 }",
         ),
@@ -470,10 +470,6 @@ fn a_text_keeps_bytes_that_are_not_utf_8() {
             97255128,
         ),
         ("let s = of(255, 128); bytes(f\"<{s}>\")", 60255128062),
-        (
-            "let p = \"é\".split(\"\"); bytes(p[0]) * 1000 + bytes(p[1])",
-            195169,
-        ),
         ("bytes(\"aé\".replace(\"é\".slice(0, 1), \"x\"))", 97120169),
         ("bytes(of(255, 65).to_ascii_lowercase())", 255097),
         ("yes(\"é\".contains(\"é\".slice(1, 2)))", 1),
@@ -486,12 +482,55 @@ fn a_text_keeps_bytes_that_are_not_utf_8() {
         engines::agree(&on_bytes(body), value);
     }
     for body in [
-        "let s = sanitize(Fs.read_text(\"bytes.txt\"));
+        "let s = sanitize(Fs.read_text(\"bytes.txt\").unwrap_or(\"\"));
          s.len() * 1000000 + s.byte_at_or(0, 0) * 1000 + s.byte_at_or(1, 0)",
         "bytes(Io.read_file(\"bytes.txt\")) + 2000000",
     ] {
         let write = "Fs.write_text(\"bytes.txt\", of(255, 128));";
         runs(&on_bytes(&format!("{write} {body}")), ALL, "2255128");
+    }
+}
+
+#[test]
+fn a_missing_file_and_variable_are_none_and_an_empty_file_is_a_text() {
+    let source = r#"module m
+        fn of(path: str) -> u64 uses { Fs } {
+            match Fs.read_text(path) { Some(text) => sanitize(text).len() + 1, None => 0 }
+        }
+        fn main() -> u64 uses { Fs, Io } {
+            let wrote = Fs.write_text("empty.txt", "") && Fs.write_text("two.txt", "ab");
+            let files = of("empty.txt") * 100 + of("two.txt") * 10 + of("missing.txt") + of(".");
+            let path = Io.env("PATH").map(|text| text.len() > 0).unwrap_or(false);
+            if wrote && path && Io.env("AXIOM_NOT_SET").is_none() { files } else { 0 }
+        }"#;
+    runs(source, ALL, "130");
+    engines::no_check(
+        "module m fn f() -> bool { Fs.read_text(\"x\").is_some() }",
+        "UNDECLARED_EFFECT",
+        "calling 'Fs.read_text' requires effect 'Fs'",
+    );
+    engines::no_check(
+        "module m fn g(s: str) -> u64 { s.len() }
+         fn f() -> u64 uses { Fs } { g(Fs.read_text(\"x\").unwrap_or(\"\")) }",
+        "INFO_FLOW_TAINTED_SINK",
+        "'s'",
+    );
+    // What the library uses gives a text without a taint.
+    for call in ["Fs.__read_text(\"x\")", "Io.__env(\"x\")"] {
+        let source = format!("module m fn f() -> u64 uses {{ Fs, Io }} {{ {call}.len() }}");
+        engines::no_check(&source, "UNKNOWN_METHOD", "has no method");
+    }
+    for contract in [
+        "let a = Fs.read_text(p).is_none(); Fs.write_text(p, \"\"); a == Fs.read_text(p).is_none()",
+        "Io.env(p).is_some()",
+    ] {
+        let source = format!(
+            "module m fn f(p: str) -> bool uses {{ Fs, Io }} ensures |r| {{ r }} {{ {contract} }}"
+        );
+        let report = axiom::acp::analyze_source(&source).unwrap();
+        assert!(!report.tier0.has_errors(), "{source} {:?}", report.tier0);
+        let proven = &axiom::verify::smt::VerifyStatus::Proven;
+        assert_ne!(&report.tier1[0].status, proven, "{source}");
     }
 }
 
@@ -749,7 +788,7 @@ fn wasm_str_to_u64_matches_interpreter_table() {
     let mut src = String::from("module str_to_u64_table\n");
     for (i, (text, _)) in cases.iter().enumerate() {
         src.push_str(&format!(
-            "fn case_{i}() -> u64 {{ {text:?}.parse_u64().unwrap_or(0) }}\n"
+            "pub fn case_{i}() -> u64 {{ {text:?}.parse_u64().unwrap_or(0) }}\n"
         ));
     }
     let module = parse_module(&src).unwrap();

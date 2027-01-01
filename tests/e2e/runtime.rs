@@ -60,7 +60,7 @@ fn durable_sqlite_persists_across_independent_interpreter_restarts() {
 #[test]
 fn standalone_wasm_compiler_executes_in_real_nodejs_v8() {
     let src = r#"module wasm_math
-fn sum_n(n: u64) -> u64 {
+pub fn sum_n(n: u64) -> u64 {
     let mut i: u64 = 0;
     let mut acc: u64 = 0;
     while i < n {
@@ -513,7 +513,7 @@ fn handle_sq(param: str, _body: str) -> str {
 }
 
 fn main() -> u64 uses { Net, Clock } {
-    let t0: u64 = Clock.now_ms();
+    let t0: u64 = Clock.monotonic_ms();
     let trimmed: str = "  hello-axiom-v31  ".trim_ascii();
     let sliced: str = trimmed.slice(6, 11);
     let replaced: str = trimmed.replace("-", "_");
@@ -543,7 +543,7 @@ fn main() -> u64 uses { Net, Clock } {
     }
     let post_resp: str = sanitize(Net.http_post("127.0.0.1", port, "/ping", "reactor_ok"));
     let p_ok: u64 = if post_resp == "pong=reactor_ok" { 200 } else { 0 };
-    let t1: u64 = Clock.now_ms();
+    let t1: u64 = Clock.monotonic_ms();
     let t_ok: u64 = if t1 >= t0 { 10 } else { 0 };
     s_ok + hits + p_ok + t_ok
 }

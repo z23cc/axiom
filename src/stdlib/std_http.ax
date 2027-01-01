@@ -10,7 +10,9 @@ fn __http_ascii_lower(b: u64) -> u64 {
 }
 
 /// Finds the first target byte at or after from, returning the string length on a miss.
-fn __http_find_byte(s: str, target: u64, from: u64) -> u64 {
+fn __http_find_byte(s: str, target: u64, from: u64) -> u64
+    requires { target <= 255 }
+{
     s.find_byte(target, from).unwrap_or(s.len())
 }
 

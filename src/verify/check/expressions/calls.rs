@@ -168,8 +168,16 @@ impl Checker<'_> {
         env: &mut BTreeMap<String, VarInfo>,
         in_contract: bool,
     ) -> TypeExpr {
+        // The library calls the methods of a program's own `Option`, which only the program sees.
+        let of_library = |f: &FnDef| {
+            let origin = f.origin_module.as_deref();
+            origin.is_some_and(|name| name.starts_with("<stdlib>"))
+        };
         if target_fn.is_priv
+            && !(of_library(f) && !of_library(target_fn))
             && !Self::same_module(&f.origin_module, &target_fn.origin_module)
+            // `DUPLICATE_METHOD` says what is wrong, and the call could mean the other one.
+            && !self.redefined.contains(call_name)
             && !self.diagnostics.iter().any(|d| {
                 d.code == "PRIVATE_SYMBOL_ACCESS" && d.line == span.line && d.col == span.col
             })
@@ -579,8 +587,15 @@ impl Checker<'_> {
         self.check_operands_stay_during(&target_fn.uses, &operands, f);
         self.check_lent_unchanged(call_name, args, &changed, f, env);
         for arg in args.iter().filter(|arg| arg.mode == ParamMode::Mut) {
-            let what = format!("{call_name}(mut {})", fmt::format_expr(&arg.expr));
-            self.change_container(&arg.expr, true, &what, arg.span, env);
+            let value = fmt::format_expr(&arg.expr);
+            let what = match is_list_pop(call_name) {
+                true => format!("{value}.pop"),
+                false => {
+                    let name = crate::opt::generic_fns::source_callee(call_name);
+                    format!("{name}(mut {value})")
+                }
+            };
+            self.change_container(&arg.expr, Does::All, &what, arg.span, env);
         }
         // The function runs the closures after all arguments have their values.
         for (name, closure, span) in closures {

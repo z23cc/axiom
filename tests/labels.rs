@@ -247,7 +247,7 @@ fn containers_of_labelled_values_run_like_plain_ones() {
     }
     runs(
         "fn main() -> u64 uses { Task } {
-           let c = Channel<Tainted<Pair>>.new(4);
+           let c = Channel<Tainted<Pair>>.new();
            c.send(taint(new Pair { v: 5, w: 6 })); c.send(taint(new Pair { v: 7, w: 8 }));
            let p = c.recv(); let q = c.recv(); let a = sanitize(p); let b = sanitize(q);
            a.v * 1000 + a.w * 100 + b.v * 10 + b.w
@@ -297,6 +297,21 @@ fn a_labelled_vector_runs_like_a_plain_one() {
     ] {
         let out = engines::refused(&format!("fn main() {{ {code} }}"), "CONTAINER_ALIAS");
         assert!(out.contains(hint), "{code}\n{out}");
+    }
+}
+
+#[test]
+fn a_read_of_a_labelled_vector_names_the_method_of_the_source() {
+    for (ty, call, method, hint) in [
+        ("Secret<owner, Vec<u64>>", "v.get(0)", "get", "declassify"),
+        ("Secret<owner, Vec<u64>>", "v.pop()", "pop", "declassify"),
+        ("Tainted<Vec<u64>>", "v.get(0)", "get", "sanitize"),
+    ] {
+        let source = format!("module m\nfn f(mut v: {ty}) -> u64 {{ {call}.unwrap_or(1) }}");
+        let out = engines::refused(&source, "INFO_FLOW_SECRET_LEAK");
+        let message = format!("`{method}` cannot read a labelled value");
+        assert!(out.contains(&message) && out.contains(hint), "{out}");
+        assert!(!out.contains("__axiom_"), "{out}");
     }
 }
 

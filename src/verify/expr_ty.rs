@@ -218,7 +218,7 @@ pub(crate) fn pipeline_elem_ty(ty: &TypeExpr) -> Option<TypeExpr> {
 pub(crate) fn is_pipeline_method(method: &str) -> bool {
     matches!(
         method,
-        "map" | "filter" | "collect" | "sum" | "count" | "fold" | "any" | "all" | "find"
+        "map" | "filter" | "collect" | "sum" | "count" | "fold" | "any" | "all"
     )
 }
 
@@ -1634,7 +1634,6 @@ impl<'e> Typer<'_, 'e> {
             ("sum", _) => Some(elem),
             ("count", _) => Some(TypeExpr::U64),
             ("any" | "all", _) => Some(TypeExpr::Bool),
-            ("find", _) => Some(TypeExpr::I64),
             ("fold", [init, f]) => {
                 let init = self.expr(&init.expr)?;
                 let init = self.types.resolve(&init).clone();

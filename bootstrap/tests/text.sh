@@ -34,7 +34,7 @@ fn texts(s: str, p: P) -> u64 uses { T, Console } {
     Console.print(s.slice_eq(1, 3, "bc"), s.slice_eq(1, 3, "bd"), s.slice_eq(3, 1, ""), s.slice_eq(0, 99, "abcb"), s.slice_eq(4, 4, ""), s.slice_eq(5, 5, ""), s.slice_eq(U64.MAX, 0, "a"), s.slice_eq(0, U64.MAX, "a"));
     Console.print(s.slices_eq(1, 2, 3, 4), s.slices_eq(0, 1, 1, 2), s.slices_eq(0, 2, 0, 1), s.slices_eq(2, 1, 3, 2), s.slices_eq(0, 9, 0, 9));
     Console.print("42".parse_u64().unwrap_or(9), "x".parse_u64().unwrap_or(9), "0".parse_u64().unwrap_or(9), "".parse_u64().is_some(), " +007 ".parse_u64().unwrap_or(9), "18446744073709551616".parse_u64().is_none(), "18446744073709551615".parse_u64().unwrap_or(9) == U64.MAX, "-0".parse_u64().is_some(), "000000000000000000000000".parse_u64().unwrap_or(9));
-    Console.print(s.find_byte(98, 0).unwrap_or(9), s.find_byte(98, 2).unwrap_or(9), s.find_byte(98, 4).unwrap_or(9), s.find_byte(354, 0).is_some(), s.find_byte(120, 0).is_some(), s.find_byte(98, U64.MAX).is_some());
+    Console.print(s.find_byte(98, 0).unwrap_or(9), s.find_byte(98, 2).unwrap_or(9), s.find_byte(98, 4).unwrap_or(9), s.find_byte(120, 0).is_some(), s.find_byte(98, U64.MAX).is_some());
     Console.print(s == "abcb", s != "abcb", s == p.s, p.s != "pq", T[k].name == "cell", id(s) == s, "" == "", "a" != "b", s.slice(1, 2) == s.slice(3, 4));
     let found = s.find_byte(99, 0);
     let a = match found { Some(i) => i * 10, None => 1 };
@@ -54,7 +54,7 @@ bc c 0 cb
 true false false false true false false false
 true false false false false
 42 9 0 false 7 true true false 0
-1 3 9 false false false
+1 3 9 false false
 true false false false true true true true true
 eval one
 eval three

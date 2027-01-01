@@ -430,7 +430,7 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (2, text("module t\nfn main() -> u64 { let s = \"abc; 1 }\n"), "t:2:28: a string must end"),
         // Types.
         (3, p("", "let x: i64 = 9223372036854775808; 1"), "t:4:16: integer literal is out of range for i64"),
-        (5, p("fn f(x: i64, n: u64) -> i64 requires { n == 1 } ensures |r| { r == x } { x / n }", "1"), "t:2:4: UNPROVEN `f`: i64 proofs"),
+        (3, p("fn f(x: i64, n: u64) -> i64 { x / n }", "1"), "t:2:35: [SIGN_MISMATCH]"),
         (2, p("fn f(x: u8) -> u64 { 1 }", "1"), "t:2:9: type `u8` is not in"),
         (2, p("table T { a: f64 }", "1"), "t:2:14: type `f64` is not in"),
         // Expressions and statements.

@@ -106,6 +106,8 @@ jobs:
           "$RUNNER_TEMP/component-env/bin/python" examples/embedding/component.py "$RUNNER_TEMP/stock.wasm"
       - name: Run full test suite
         run: cargo test --no-fail-fast -- --nocapture
+      - name: Run the tests that need SQLite
+        run: cargo test --locked --features sqlite --no-fail-fast -- durable sqlite run_db
 
   test-macos:
     runs-on: macos-latest

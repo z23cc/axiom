@@ -27,7 +27,7 @@ fn forwarded_callbacks_are_resolved_after_the_callee_and_keep_contexts() {
             arena { out += step(4); }
             out
         }
-        fn tick(x: u64) -> u64 uses { Clock } { x + Clock.now() }
+        fn tick(x: u64) -> u64 uses { Clock } { x + Clock.unix_seconds() }
         fn unused(f: fn(u64) -> u64) -> u64 { 0 }
         fn noop() -> u64 { unused(tick) }";
     let r = report(src);
@@ -88,11 +88,11 @@ fn task_and_pipeline_callbacks_are_distinct_from_declarations() {
     let r = report(
         "module capture
         fn run(f: fn(u64) -> u64) -> u64 {
-            let c = Channel<u64>.new(1);
+            let c = Channel<u64>.new();
             parallel { spawn { arena { c.send(f(4)); } } } c.recv()
         }
         fn higher(f: fn(u64) -> u64) -> u64 { run(f) }
-        fn tick(x: u64) -> u64 uses { Clock } { x + Clock.now() }
+        fn tick(x: u64) -> u64 uses { Clock } { x + Clock.unix_seconds() }
         fn client() -> u64 { higher(tick) }
         fn pipeline(v: Vec<u64>) -> u64 { v.map(tick).sum() }",
     );

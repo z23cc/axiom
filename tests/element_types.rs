@@ -144,7 +144,7 @@ fn each_element_of_a_literal_fits_into_the_vector_of_its_place() {
         ),
         (
             "Vec<str>",
-            "let c = Channel<Vec<str>>.new(2); c.send([5]); c.len()",
+            "let c = Channel<Vec<str>>.new(); c.send([5]); c.len()",
         ),
         ("Vec", "let v = [5, \"abc\"]; v[0]"),
         ("Vec", "let v = [2, 1.5]; v.len()"),
@@ -360,6 +360,53 @@ fn a_vector_converts_numbers() {
     };
     gives(&floats("f64"), "7");
     gives(&floats("f32"), "7");
+}
+
+/// A value has 64 bits, so only an element and a value of C can be an `f32`.
+#[test]
+fn an_f32_is_an_element_or_a_value_of_c() {
+    for (source, what) in [
+        ("fn f() -> u64 { let x: f32 = 1.5; 1 }", "the variable `x`"),
+        (
+            "fn f(b: bool) -> u64 { if b { let x: Half = 1.5; } 1 }",
+            "the variable `x`",
+        ),
+        ("fn f(x: f32) -> u64 { 1 }", "the parameter `x`"),
+        ("fn f(x: fn(f32) -> u64) -> u64 { 1 }", "the parameter `x`"),
+        (
+            "fn f() -> u64 { let x: (f32, u64) = (1.5, 2); 1 }",
+            "the variable `x`",
+        ),
+        ("fn f() -> f32 { 1.5 }", "the result of `f`"),
+        ("fn f() -> Option<Half> { None }", "the result of `f`"),
+        ("struct P { x: f32 }", "the field `x`"),
+        ("#[repr(C)]\nstruct P { x: f32 }", "the field `x`"),
+        ("enum E { A { x: f32 }, B }", "the field `x`"),
+        ("table T { x: f32 }", "the field `x`"),
+        ("trait R { fn g(self) -> f32; }", "the result of `g`"),
+    ] {
+        let source = format!("module m type Half = f32;\n{source}");
+        engines::no_check(&source, "F32_VALUE", what);
+    }
+    let allowed = "module m
+        type Half = f32;
+        struct Cloud { weights: Vec<f32> }
+        extern fn fabsf(x: f32) -> Half;
+        fn first(v: Vec<f32>) -> f64 { let x = v[0]; x }
+        fn same<T>(x: T) -> T { x }
+        @gpu fn twice(x: f32) -> f32 { x * 2.0 }
+        fn main() -> u64 {
+            let four: [f32; 4] = [0.5; 4];
+            let cloud = new Cloud { weights: [0.1, 1.5] };
+            let found: Option<f64> = cloud.weights.find(|x| x > 1.0);
+            if same(first(cloud.weights)) == 0.1 { 1 } else { same(cloud.weights.len()) + found.map(|x| 1).unwrap_or(0) }
+        }";
+    runs(allowed, ALL, "3");
+    // The program can use the name for a type of its own.
+    engines::agree(
+        "module m type f32 = u64; fn f(x: f32) -> u64 { x } fn main() -> u64 { f(3) }",
+        3,
+    );
 }
 
 /// A vector in another one keeps its own element type. 4 - 5 is below zero only as an `i64`.

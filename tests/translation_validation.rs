@@ -51,16 +51,16 @@ impl Translation {
 #[test]
 fn all_inputs_agree_for_each_compiled_export() {
     for function in [
-        "fn half(x: u64) -> u64 { x / 2 }",
-        "fn mask(x: u64) -> u64 { x % 256 }",
-        "fn third(x: u64) -> u64 { x / 3 }",
-        "fn high(x: u64) -> u64 { x ^ 9223372036854775808 }",
-        "fn wrap(x: u64) -> u64 { (x +% 18446744073709551615) -% 7 }",
-        "fn shift(x: u64, y: u64) -> u64 { (x << y) | (x >> (64 -% y)) }",
-        "fn quotient(x: u64, y: u64) -> u64 { x / y }",
-        "fn remainder(x: u64, y: u64) -> u64 { x % y }",
-        "fn reuse(x: u64, y: u64) -> u64 { let z: u64 = x +% y; z *% z }",
-        "fn merge(x: u64, y: u64, z: u64) -> u64 { ((x & 255) *% y) +% z }",
+        "pub fn half(x: u64) -> u64 { x / 2 }",
+        "pub fn mask(x: u64) -> u64 { x % 256 }",
+        "pub fn third(x: u64) -> u64 { x / 3 }",
+        "pub fn high(x: u64) -> u64 { x ^ 9223372036854775808 }",
+        "pub fn wrap(x: u64) -> u64 { (x +% 18446744073709551615) -% 7 }",
+        "pub fn shift(x: u64, y: u64) -> u64 { (x << y) | (x >> (64 -% y)) }",
+        "pub fn quotient(x: u64, y: u64) -> u64 { x / y }",
+        "pub fn remainder(x: u64, y: u64) -> u64 { x % y }",
+        "pub fn reuse(x: u64, y: u64) -> u64 { let z: u64 = x +% y; z *% z }",
+        "pub fn merge(x: u64, y: u64, z: u64) -> u64 { ((x & 255) *% y) +% z }",
     ] {
         let t = Translation::compile(&format!("module tv\n{function}"))
             .unwrap_or_else(|e| panic!("{function}: {e}"));
@@ -77,7 +77,7 @@ fn all_inputs_agree_for_each_compiled_export() {
 
 #[test]
 fn changing_the_emitted_shift_signedness_has_a_counterexample() {
-    let mut t = Translation::compile("module tv\nfn half(x: u64) -> u64 { x / 2 }").unwrap();
+    let mut t = Translation::compile("module tv\npub fn half(x: u64) -> u64 { x / 2 }").unwrap();
     // Match the complete instruction stream before changing shr_u to shr_s.
     assert!(t.bytes.ends_with(&[0, 0x20, 0, 0x42, 1, 0x88, 0x0b]));
     let shift = t.bytes.len() - 2;
@@ -93,10 +93,10 @@ fn changing_the_emitted_shift_signedness_has_a_counterexample() {
 
 #[test]
 fn equal_values_cannot_hide_a_missing_zero_divisor_trap() {
-    let mut t = Translation::compile("module tv\nfn rem(x: u64) -> u64 { 0 % x }").unwrap();
+    let mut t = Translation::compile("module tv\npub fn rem(x: u64) -> u64 { 0 % x }").unwrap();
     assert_eq!(t.validate().unwrap(), Verdict::Equivalent);
     // Both functions return 0 for every nonzero input.
-    t.bytes = Translation::compile("module tv\nfn rem(x: u64) -> u64 { 0 }")
+    t.bytes = Translation::compile("module tv\npub fn rem(x: u64) -> u64 { 0 }")
         .unwrap()
         .bytes;
     let Verdict::Counterexample(model) = t.validate().unwrap() else {
@@ -110,20 +110,20 @@ fn equal_values_cannot_hide_a_missing_zero_divisor_trap() {
 #[test]
 fn reject_out_of_scope_sources_and_targets() {
     for function in [
-        "fn f(x: u64) -> u64 { x + 1 }",
-        "fn f(x: i64) -> i64 { x }",
-        "fn f(x: u64) -> u64 requires { x > 0 } { x }",
-        "fn f(x: u64) -> u64 { if x == 0 { 1 } else { if x < 3 { 2 } else { x } } }",
-        "fn f(x: u64) -> u64 { if x == 0 { let y: u64 = 1; y } else { x } }",
-        "fn f(x: u64) -> u64 { if x == 0 { 0 } else { x + 1 } }",
-        "fn f(x: u64) -> u64 { let mut y: u64 = x; y }",
+        "pub fn f(x: u64) -> u64 { x + 1 }",
+        "pub fn f(x: i64) -> i64 { x }",
+        "pub fn f(x: u64) -> u64 requires { x > 0 } { x }",
+        "pub fn f(x: u64) -> u64 { if x == 0 { 1 } else { if x < 3 { 2 } else { x } } }",
+        "pub fn f(x: u64) -> u64 { if x == 0 { let y: u64 = 1; y } else { x } }",
+        "pub fn f(x: u64) -> u64 { if x == 0 { 0 } else { x + 1 } }",
+        "pub fn f(x: u64) -> u64 { let mut y: u64 = x; y }",
     ] {
         assert!(
             Translation::compile(&format!("module tv\n{function}")).is_err(),
             "{function}"
         );
     }
-    let mut t = Translation::compile("module tv\nfn f(x: u64) -> u64 { x }").unwrap();
+    let mut t = Translation::compile("module tv\npub fn f(x: u64) -> u64 { x }").unwrap();
     assert!(wasm::encode(&t.bytes, "other", 1).is_err());
     assert!(wasm::encode(&t.bytes, "f", 2).is_err());
     for end in 0..t.bytes.len() {
@@ -145,7 +145,7 @@ const PARTIAL: &str = "if x == 0 { 0 } else { 0 % y }";
 
 fn conditional(body: &str) -> Translation {
     Translation::compile(&format!(
-        "module tv\nfn f(x: u64, y: u64) -> u64 {{ {body} }}"
+        "module tv\npub fn f(x: u64, y: u64) -> u64 {{ {body} }}"
     ))
     .unwrap()
 }

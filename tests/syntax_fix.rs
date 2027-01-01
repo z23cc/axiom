@@ -63,8 +63,8 @@ const RULES: [(&str, &str, &str); 27] = [
     ),
     (
         "SYNTAX_PRIV",
-        "table Rows { priv x: u64 } enum E { A { priv n: u64 } } trait T { priv fn f(self) -> u64; }",
-        "table Rows { x: u64 } enum E { A { n: u64 } } trait T { fn f(self) -> u64; }",
+        "table Rows { priv x: u64 } enum E { A { priv n: u64 } } trait T { priv fn f(self) -> u64; } effect L { priv fn n(); fn m(); }",
+        "table Rows { x: u64 } enum E { A { n: u64 } } trait T { fn f(self) -> u64; } effect L { fn n(); fn m(); }",
     ),
     (
         "SYNTAX_RANGE_NEW",
@@ -145,7 +145,7 @@ const RULES: [(&str, &str, &str); 27] = [
 ];
 
 /// The same for rules whose new spelling has another tree. These programs have to pass the checker.
-const CHECKED: [(&str, &str, &str); 24] = [
+const CHECKED: [(&str, &str, &str); 28] = [
     (
         "SYNTAX_BOOL_COMPARE",
         "fn f(a: bool, n: u64) -> bool { a == true && n > 1 && (n < 9) == false && a != false }",
@@ -165,6 +165,26 @@ const CHECKED: [(&str, &str, &str); 24] = [
         "SYNTAX_COMPOUND_ASSIGN",
         "fn f(mut v: Vec<u64>, k: u64) -> u64 { let mut n = k; n = n + g(k); n = n << 2; n = n - (k - 1); v[k] = v[k] *% n; n }\nfn g(k: u64) -> u64 { k }",
         "fn f(mut v: Vec<u64>, k: u64) -> u64 { let mut n = k; n += g(k); n <<= 2; n -= (k - 1); v[k] *%= n; n }\nfn g(k: u64) -> u64 { k }",
+    ),
+    (
+        "SYNTAX_BYTES",
+        "struct B { x: u64 } impl B { fn bytes(self) -> u64 { self.x } } fn f(v: Vec<u8>, w: Vec<str>, b: B) -> u64 { v.bytes() + w.bytes() + b.bytes() }",
+        "struct B { x: u64 } impl B { fn bytes(self) -> u64 { self.x } } fn f(v: Vec<u8>, w: Vec<str>, b: B) -> u64 { v.byte_size() + w.byte_size() + b.bytes() }",
+    ),
+    (
+        "SYNTAX_CHANNEL_SIZE",
+        "fn f(n: u64) -> u64 uses { Task } { let c = Channel<str>.new(n * 2); let d: Channel<u64> = Channel.new(4,); c.len() + d.len() }",
+        "fn f(n: u64) -> u64 uses { Task } { let c = Channel<str>.new(); let d: Channel<u64> = Channel.new(); c.len() + d.len() }",
+    ),
+    (
+        "SYNTAX_CLOCK_NAME",
+        "fn f() -> u64 uses { Clock } { Clock.now() + Clock.now_ms() + Clock.now_ns() + Clock.elapsed_us() }",
+        "fn f() -> u64 uses { Clock } { Clock.unix_seconds() + Clock.monotonic_ms() + Clock.monotonic_ns() + Clock.monotonic_us() }",
+    ),
+    (
+        "SYNTAX_FIND_OPT",
+        "fn f(v: Vec<str>) -> u64 { v.find_opt(|s| s == \"a\").unwrap_or(\"\").len() + (0..5).map(|x| x * 2).find_opt(|x| x > 3).unwrap_or(0) }",
+        "fn f(v: Vec<str>) -> u64 { v.find(|s| s == \"a\").unwrap_or(\"\").len() + (0..5).map(|x| x * 2).find(|x| x > 3).unwrap_or(0) }",
     ),
     (
         "SYNTAX_GET_OPT",
@@ -356,6 +376,11 @@ fn a_change_that_is_not_safe_is_listed_and_stays() {
         (
             "SYNTAX_GET_OPT",
             "fn f() -> u64 { let v = unknown(); v.get_opt(1) }",
+        ),
+        // The argument does something, which the tool cannot leave out.
+        (
+            "SYNTAX_CHANNEL_SIZE",
+            "fn f() -> u64 uses { Task } { Channel<u64>.new(size()).len() }\nfn size() -> u64 { 3 }",
         ),
     ] {
         let source = format!("module app\n{source}\n");
