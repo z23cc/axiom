@@ -244,4 +244,28 @@ impl C { fn b(mut self) -> unit { self.n = self.n + 1; } }
 fn f(n: u64) -> u64 ensures |r| { r == 0 } { let mut c = new C { n: 0 }; let mut i: u64 = 0; while i < n { c.b(); i += 1; } c.n }'
 unproven endless 'fn f(n: u64) -> u64 ensures |r| { r == 99 } { let mut i: u64 = 0; while i < n { } i }'
 
+# A typestate can be read in a loop and moved on one of two paths.
+T='typestate S { Open { n: u64 }, Shut { n: u64 } }
+fn shut(take s: S<Open>) -> u64 ensures |r| { r == s.n + 1 || s.n > 9 } requires { s.n < 10 } { let t = new S.Shut { n: s.n + 1 }; t.n }'
+body='{ let x = new S.Open { n: 7 }; let mut i: u64 = 0; let mut k: u64 = 0;
+    while i < n invariant { i <= n, k <= 7 } { k = x.n; i += 1; }'
+check state_loop 0 'PROVEN functions: 2' "$T fn f(n: u64) -> u64 ensures |r| { r == 7 } $body x.n }"
+check state_loop_wrong 5 "Proof FAILED" "$T fn f(n: u64) -> u64 ensures |r| { r == 0 } $body k }"
+check state_and 0 'PROVEN functions: 2' "$T fn f(c: bool) -> u64 ensures |r| { r == 1 || r == 2 } { let x = new S.Open { n: 7 }; if c && shut(take x) == 8 { return 1; } 2 }"
+unproven state_and_wrong "$T fn f(c: bool) -> u64 ensures |r| { r == 2 } { let x = new S.Open { n: 7 }; if c && shut(take x) == 8 { return 1; } 2 }"
+unproven state_and_guard "$T fn f(c: bool) -> u64 ensures |r| { r == 1 } { let x = new S.Open { n: 7 }; if c && shut(take x) == 8 { return 1; } 2 }"
+check state_or 0 'PROVEN functions: 2' "$T fn f(c: bool) -> u64 ensures |r| { r == 1 || !c } { let x = new S.Open { n: 7 }; if c || shut(take x) == 9 { return 1; } 2 }"
+unproven state_or_wrong "$T fn f(c: bool) -> u64 ensures |r| { r == 2 || !c } { let x = new S.Open { n: 7 }; if c || shut(take x) == 9 { return 1; } 2 }"
+one='{ let x = new S.Open { n: 7 }; if c { let y = shut(take x); return y; } x.n }'
+check state_one_path 0 'PROVEN functions: 2' "$T fn f(c: bool) -> u64 ensures |r| { r == 8 || !c, r == 7 || c } $one"
+unproven state_one_path_wrong "$T fn f(c: bool) -> u64 ensures |r| { r == 8 } $one"
+each='{ let mut i: u64 = 0; let mut k: u64 = 0; while i < n
+    invariant { i <= n, n <= 10, k == i } { let x = new S.Open { n: i }; k = shut(take x); i += 1; } k }'
+check state_each 0 'PROVEN functions: 2' "$T fn f(n: u64) -> u64 requires { n <= 10 } ensures |r| { r == n } $each"
+unproven state_each_wrong "$T fn f(n: u64) -> u64 requires { n <= 10 } ensures |r| { r == n + 1 } $each"
+unproven state_each_bound "$T fn f(n: u64) -> u64 requires { n <= 11 } ensures |r| { r == n } $(echo "$each" | sed 's/n <= 10/n <= 11/')"
+# A match with patterns has no model, also not for what it moves.
+state_match='{ let x = new S.Open { n: 7 }; match n { 0 => shut(take x), _ => 8 } }'
+unproven state_match "$T fn f(n: u64) -> u64 ensures |r| { r == 8 } $state_match"
+
 echo 'PASS contracts over tables, vectors, loops and calls together'

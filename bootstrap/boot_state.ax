@@ -16,6 +16,8 @@ table State {
     cur_lbl: u64,
     body_start: u64,
     element_axioms: bool, // how the prover states that the elements of a vector are u64
+    place: u64, // who owns the value of the next expression, see check_place
+    use_count: u64, // the uses of variables so far
 }
 
 table Words {
@@ -179,7 +181,8 @@ table SymTab {
     active: u64,
     ty: u64,
     arenas: u64,
-    moved: bool,
+    open: u64, // the strongest use that is allowed now, see use_variable
+    last_use: u64, // State.use_count at that use
     result_variant: u64, // 1 Ok or 2 Err bound with `as`, 3 a state of a union
 }
 

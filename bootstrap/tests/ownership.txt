@@ -1,0 +1,706 @@
+vector method	c706 bdf2 f199 c706 bdf2 f199 c706 c706 b7e0 bdf2 bdf2 f199 bdf2 bdf2 fb10 - - f199
+vector index	30d8 c706 de44 30d8 c706 de44 30d8 c706 9d27 30d8 c706 de44 c706 30d8 b7e4 - - de44
+vector push	c706 c706 c371 c706 c706 c371 c706 c706 c21f c706 c706 02c3 c706 c706 7ea0 - - c371
+vector set	c706 c706 97a7 c706 c706 97a7 c706 c706 02c3 c706 c706 97a7 c706 c706 c371 - - 97a7
+vector lend_first	e610 7644 12ea e610 7644 12ea e18d 55e6 5c71 0d6c ee4a 12ea . . b6f5 - - 12ea
+vector lend_last	e610 7644 12ea e610 7644 12ea e18d 55e6 5c71 0d6c ee4a 12ea dde3 29af b6f5 - - 12ea
+vector lend_twice	d10e f007 cb2e d10e f007 cb2e 4d67 d1f8 1a0c 013e e37f cb2e . . 7fbb - - cb2e
+vector change_lend	- - - - - - - - - - - - - - - - - -
+vector lend_change	- - - - - - - - - - - - - - - - - -
+vector change_twice	- - - - - - - - - - - - - - - - - -
+vector take_lend	- - - - - - - - - - - - - - - - - -
+vector lend_take	- - - - - - - - - - - - - - - - - -
+vector take_twice	- - - - - - - - - - - - - - - - - -
+vector change_first	2e35 dde3 201d . . 201d daad 8edb 06f3 - - 020f - - 2187 - - 201d
+vector change_last	2e35 dde3 201d 2e35 dde3 201d daad 8edb 06f3 e610 7644 020f 7351 ca58 2187 - - 201d
+vector take_first	- - - - - - - - - - - - - - - - - -
+vector take_last	2e35 dde3 - 2e35 dde3 - daad 8edb - e610 7644 - 7351 ca58 - - - -
+vector sequence	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 8ba0 8ba0 58b7 e6c6 8ba0 - - - - -
+vector operator	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 8ba0 8ba0 58b7 e6c6 8ba0 - - - - -
+vector branch	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 9c55 9c55 9c55 a04d 9c55 e8c0 e8c0 7d3e a992 e8c0 - - - - -
+vector other_branch	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 76e8 76e8 76e8 e8c0 76e8 a04d a04d 2c03 e155 a04d - - - - -
+vector both_branches	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 30d8 30d8 30d8 3f65 30d8 1d34 1d34 c706 2a6e 1d34 - - - - -
+vector branch_returns	3f65 3f65 3f65 a04d 3f65 3f65 3f65 3f65 a04d 3f65 3f65 3f65 3f65 a04d 3f65 e8c0 e8c0 e8c0 1d34 e8c0 3f65 3f65 3f65 a04d 3f65
+vector other_returns	6e06 6e06 6e06 e155 6e06 6e06 6e06 6e06 e155 6e06 5fff 5fff 5fff 6e06 5fff e155 e155 9647 2a6e e155 - - - - -
+vector if_value	6293 6293 6293 584c 6293 6293 6293 6293 584c 6293 b093 b093 b093 f0bf b093 88f2 88f2 c489 4502 88f2 - - - - -
+vector if_values	3f65 3f65 3f65 a04d 3f65 3f65 3f65 3f65 a04d 3f65 3f65 3f65 3f65 a04d 3f65 e8c0 e8c0 e8c0 1d34 e8c0 3f65 3f65 3f65 a04d 3f65
+vector condition	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 30d8 30d8 30d8 3f65 30d8 1d34 1d34 c706 2a6e 1d34 - - - - -
+vector and	8bf2 8bf2 8bf2 69ea 8bf2 8bf2 8bf2 8bf2 69ea 8bf2 8bf2 8bf2 8bf2 69ea 8bf2 8bf2 8bf2 8bf2 69ea 8bf2 - - - - -
+vector or	0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f - - - - -
+vector while	a015 a015 a015 23f5 a015 a015 a015 a015 23f5 a015 f50c f50c f50c 0865 f50c 05c4 05c4 110f f458 05c4 - - - - -
+vector while_guard	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 c706 c706 c706 30d8 c706 2a6e 2a6e c706 0e8f 2a6e - - - - -
+vector while_break	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 8ba0 8ba0 58b7 e6c6 8ba0 - - - - -
+vector while_returns	3f65 3f65 3f65 0d16 3f65 3f65 3f65 3f65 0d16 3f65 3f65 3f65 3f65 0d16 3f65 960f 960f 960f 1d34 960f . . . . .
+vector for	9815 9815 9815 fb73 9815 9815 9815 9815 fb73 9815 4c1d 4c1d 4c1d 4076 4c1d 7ea0 7ea0 c21f ae8e 7ea0 - - - - -
+vector for_break	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 8ba0 8ba0 58b7 e6c6 8ba0 - - - - -
+vector for_continue	a015 a015 a015 23f5 a015 a015 a015 a015 23f5 a015 f50c f50c f50c 0865 f50c 05c4 05c4 110f f458 05c4 - - - - -
+vector for_bound	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 23f5 23f5 4c1d 8101 23f5 - - - - -
+vector match_arm	650b 650b 650b 53f9 650b 650b 650b 650b 53f9 650b 7c2f 7c2f 7c2f 5808 7c2f f762 f762 21f5 494c f762 - - - - -
+vector match_arms	9521 9521 9521 3256 9521 9521 9521 9521 3256 9521 9521 9521 9521 3256 9521 d5bf d5bf d5bf a4d5 d5bf 9521 9521 9521 3256 9521
+vector match_some	4d30 4d30 4d30 6454 4d30 4d30 4d30 4d30 6454 4d30 43d5 43d5 43d5 44b0 43d5 88d5 88d5 0602 4f7d 88d5 - - - - -
+vector match_ok	4d30 4d30 4d30 6454 4d30 4d30 4d30 4d30 6454 4d30 43d5 43d5 43d5 44b0 43d5 88d5 88d5 0602 4f7d 88d5 - - - - -
+vector match_err	2d08 2d08 2d08 acc5 2d08 2d08 2d08 2d08 acc5 2d08 55bc 55bc 55bc eecb 55bc 7f5e 7f5e 4317 3a44 7f5e - - - - -
+vector match_subject	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 30d8 30d8 30d8 3f65 30d8 b2a8 b2a8 b2a8 b2a8 b2a8 - - - - -
+vector match_tail	3f65 3f65 3f65 a04d 3f65 3f65 3f65 3f65 a04d 3f65 3f65 3f65 3f65 a04d 3f65 e8c0 e8c0 e8c0 1d34 e8c0 3f65 3f65 3f65 a04d 3f65
+vector question_after	87cc 87cc 87cc 8399 87cc 87cc 87cc 87cc 8399 87cc e7e3 e7e3 e7e3 87cc e7e3 2ea9 2ea9 6f95 bab6 2ea9 - - - - -
+vector question_between	93a5 93a5 93a5 95db 93a5 93a5 93a5 93a5 95db 93a5 6ca6 6ca6 6ca6 93a5 6ca6 4729 4729 0449 c9b8 4729 - - - - -
+vector question_operand	5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 - - - - -
+vector format	3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 - - - - -
+vector returned	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 8ba0 8ba0 58b7 e6c6 8ba0 - - - - -
+vector literal	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 8ba0 8ba0 58b7 e6c6 8ba0 - - - - -
+vector elements	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 8ba0 8ba0 58b7 e6c6 8ba0 - - - - -
+vector arena	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 . . . . . . . . . . - - - - -
+vector nested_block	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 96b8 96b8 96b8 d79a 96b8 81b6 81b6 3b47 4180 81b6 - - - - -
+vector give	3f65 3f65 3f65 30d8 1d34 -
+vector give_return	3f65 3f65 3f65 30d8 1d34 -
+vector give_branch	2c03 2c03 2c03 16b5 2e46 -
+vector give_loop	cd14 cd14 cd14 0352 3dfc -
+vector give_other	7d3e 7d3e 7d3e 2864 3630 -
+vector_take method	c706 bdf2 f199 c706 bdf2 f199 c706 c706 b7e0 bdf2 bdf2 f199 bdf2 bdf2 fb10 - - f199
+vector_take index	30d8 c706 de44 30d8 c706 de44 30d8 c706 9d27 30d8 c706 de44 c706 30d8 b7e4 - - de44
+vector_take push	c706 c706 c371 c706 c706 c371 c706 c706 c21f c706 c706 02c3 c706 c706 7ea0 - - c371
+vector_take set	c706 c706 97a7 c706 c706 97a7 c706 c706 02c3 c706 c706 97a7 c706 c706 c371 - - 97a7
+vector_take lend_first	e610 7644 12ea e610 7644 12ea e18d 55e6 5c71 0d6c ee4a 12ea . . b6f5 - - 12ea
+vector_take lend_last	e610 7644 12ea e610 7644 12ea e18d 55e6 5c71 0d6c ee4a 12ea dde3 29af b6f5 - - 12ea
+vector_take lend_twice	d10e f007 cb2e d10e f007 cb2e 4d67 d1f8 1a0c 013e e37f cb2e . . 7fbb - - cb2e
+vector_take change_lend	- - - - - - - - - - - - - - - - - -
+vector_take lend_change	- - - - - - - - - - - - - - - - - -
+vector_take change_twice	- - - - - - - - - - - - - - - - - -
+vector_take take_lend	- - - - - - - - - - - - - - - - - -
+vector_take lend_take	- - - - - - - - - - - - - - - - - -
+vector_take take_twice	- - - - - - - - - - - - - - - - - -
+vector_take change_first	2e35 dde3 201d . . 201d daad 8edb 06f3 - - 020f - - 2187 - - 201d
+vector_take change_last	2e35 dde3 201d 2e35 dde3 201d daad 8edb 06f3 e610 7644 020f 7351 ca58 2187 - - 201d
+vector_take take_first	- - - - - - - - - - - - - - - - - -
+vector_take take_last	2e35 dde3 - 2e35 dde3 - daad 8edb - e610 7644 - 7351 ca58 - - - -
+vector_take sequence	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 8ba0 8ba0 58b7 e6c6 8ba0 - - - - -
+vector_take operator	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 8ba0 8ba0 58b7 e6c6 8ba0 - - - - -
+vector_take branch	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 9c55 9c55 9c55 a04d 9c55 e8c0 e8c0 7d3e a992 e8c0 - - - - -
+vector_take other_branch	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 76e8 76e8 76e8 e8c0 76e8 a04d a04d 2c03 e155 a04d - - - - -
+vector_take both_branches	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 30d8 30d8 30d8 3f65 30d8 1d34 1d34 c706 2a6e 1d34 - - - - -
+vector_take branch_returns	3f65 3f65 3f65 a04d 3f65 3f65 3f65 3f65 a04d 3f65 3f65 3f65 3f65 a04d 3f65 e8c0 e8c0 e8c0 1d34 e8c0 3f65 3f65 3f65 a04d 3f65
+vector_take other_returns	6e06 6e06 6e06 e155 6e06 6e06 6e06 6e06 e155 6e06 5fff 5fff 5fff 6e06 5fff e155 e155 9647 2a6e e155 - - - - -
+vector_take if_value	6293 6293 6293 584c 6293 6293 6293 6293 584c 6293 b093 b093 b093 f0bf b093 88f2 88f2 c489 4502 88f2 - - - - -
+vector_take if_values	3f65 3f65 3f65 a04d 3f65 3f65 3f65 3f65 a04d 3f65 3f65 3f65 3f65 a04d 3f65 e8c0 e8c0 e8c0 1d34 e8c0 3f65 3f65 3f65 a04d 3f65
+vector_take condition	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 30d8 30d8 30d8 3f65 30d8 1d34 1d34 c706 2a6e 1d34 - - - - -
+vector_take and	8bf2 8bf2 8bf2 69ea 8bf2 8bf2 8bf2 8bf2 69ea 8bf2 8bf2 8bf2 8bf2 69ea 8bf2 8bf2 8bf2 8bf2 69ea 8bf2 - - - - -
+vector_take or	0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f - - - - -
+vector_take while	a015 a015 a015 23f5 a015 a015 a015 a015 23f5 a015 f50c f50c f50c 0865 f50c 05c4 05c4 110f f458 05c4 - - - - -
+vector_take while_guard	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 c706 c706 c706 30d8 c706 2a6e 2a6e c706 0e8f 2a6e - - - - -
+vector_take while_break	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 8ba0 8ba0 58b7 e6c6 8ba0 - - - - -
+vector_take while_returns	3f65 3f65 3f65 0d16 3f65 3f65 3f65 3f65 0d16 3f65 3f65 3f65 3f65 0d16 3f65 960f 960f 960f 1d34 960f . . . . .
+vector_take for	9815 9815 9815 fb73 9815 9815 9815 9815 fb73 9815 4c1d 4c1d 4c1d 4076 4c1d 7ea0 7ea0 c21f ae8e 7ea0 - - - - -
+vector_take for_break	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 8ba0 8ba0 58b7 e6c6 8ba0 - - - - -
+vector_take for_continue	a015 a015 a015 23f5 a015 a015 a015 a015 23f5 a015 f50c f50c f50c 0865 f50c 05c4 05c4 110f f458 05c4 - - - - -
+vector_take for_bound	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 23f5 23f5 4c1d 8101 23f5 - - - - -
+vector_take match_arm	650b 650b 650b 53f9 650b 650b 650b 650b 53f9 650b 7c2f 7c2f 7c2f 5808 7c2f f762 f762 21f5 494c f762 - - - - -
+vector_take match_arms	9521 9521 9521 3256 9521 9521 9521 9521 3256 9521 9521 9521 9521 3256 9521 d5bf d5bf d5bf a4d5 d5bf 9521 9521 9521 3256 9521
+vector_take match_some	4d30 4d30 4d30 6454 4d30 4d30 4d30 4d30 6454 4d30 43d5 43d5 43d5 44b0 43d5 88d5 88d5 0602 4f7d 88d5 - - - - -
+vector_take match_ok	4d30 4d30 4d30 6454 4d30 4d30 4d30 4d30 6454 4d30 43d5 43d5 43d5 44b0 43d5 88d5 88d5 0602 4f7d 88d5 - - - - -
+vector_take match_err	2d08 2d08 2d08 acc5 2d08 2d08 2d08 2d08 acc5 2d08 55bc 55bc 55bc eecb 55bc 7f5e 7f5e 4317 3a44 7f5e - - - - -
+vector_take match_subject	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 30d8 30d8 30d8 3f65 30d8 b2a8 b2a8 b2a8 b2a8 b2a8 - - - - -
+vector_take match_tail	3f65 3f65 3f65 a04d 3f65 3f65 3f65 3f65 a04d 3f65 3f65 3f65 3f65 a04d 3f65 e8c0 e8c0 e8c0 1d34 e8c0 3f65 3f65 3f65 a04d 3f65
+vector_take question_after	87cc 87cc 87cc 8399 87cc 87cc 87cc 87cc 8399 87cc e7e3 e7e3 e7e3 87cc e7e3 2ea9 2ea9 6f95 bab6 2ea9 - - - - -
+vector_take question_between	93a5 93a5 93a5 95db 93a5 93a5 93a5 93a5 95db 93a5 6ca6 6ca6 6ca6 93a5 6ca6 4729 4729 0449 c9b8 4729 - - - - -
+vector_take question_operand	5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 - - - - -
+vector_take format	3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 - - - - -
+vector_take returned	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 8ba0 8ba0 58b7 e6c6 8ba0 - - - - -
+vector_take literal	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 8ba0 8ba0 58b7 e6c6 8ba0 - - - - -
+vector_take elements	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc 25a0 67bc 8ba0 8ba0 58b7 e6c6 8ba0 - - - - -
+vector_take arena	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 . . . . . . . . . . - - - - -
+vector_take nested_block	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 96b8 96b8 96b8 d79a 96b8 81b6 81b6 3b47 4180 81b6 - - - - -
+vector_take give	3f65 3f65 3f65 30d8 1d34 -
+vector_take give_return	3f65 3f65 3f65 30d8 1d34 -
+vector_take give_branch	2c03 2c03 2c03 16b5 2e46 -
+vector_take give_loop	cd14 cd14 cd14 0352 3dfc -
+vector_take give_other	7d3e 7d3e 7d3e 2864 3630 -
+vector_mut method	c706 bdf2 f199 c706 bdf2 f199 c706 c706 b7e0 bdf2 bdf2 f199 bdf2 bdf2 fb10 - - -
+vector_mut index	30d8 c706 de44 30d8 c706 de44 30d8 c706 9d27 30d8 c706 de44 c706 30d8 b7e4 - - -
+vector_mut push	c706 c706 c371 c706 c706 c371 c706 c706 c21f c706 c706 02c3 c706 c706 7ea0 - - -
+vector_mut set	c706 c706 97a7 c706 c706 97a7 c706 c706 02c3 c706 c706 97a7 c706 c706 c371 - - -
+vector_mut lend_first	e610 7644 12ea e610 7644 12ea e18d 55e6 5c71 0d6c ee4a 12ea . . b6f5 - - -
+vector_mut lend_last	e610 7644 12ea e610 7644 12ea e18d 55e6 5c71 0d6c ee4a 12ea dde3 29af b6f5 - - -
+vector_mut lend_twice	d10e f007 cb2e d10e f007 cb2e 4d67 d1f8 1a0c 013e e37f cb2e . . 7fbb - - -
+vector_mut change_lend	- - - - - - - - - - - - - - - - - -
+vector_mut lend_change	- - - - - - - - - - - - - - - - - -
+vector_mut change_twice	- - - - - - - - - - - - - - - - - -
+vector_mut take_lend	- - - - - - - - - - - - - - - - - -
+vector_mut lend_take	- - - - - - - - - - - - - - - - - -
+vector_mut take_twice	- - - - - - - - - - - - - - - - - -
+vector_mut change_first	2e35 dde3 201d . . 201d daad 8edb 06f3 - - 020f - - 2187 - - -
+vector_mut change_last	2e35 dde3 201d 2e35 dde3 201d daad 8edb 06f3 e610 7644 020f 7351 ca58 2187 - - -
+vector_mut take_first	- - - - - - - - - - - - - - - - - -
+vector_mut take_last	- - - - - - - - - - - - - - - - - -
+vector_mut sequence	25a0 25a0 25a0 850a - 25a0 25a0 25a0 850a - 67bc 67bc 67bc 25a0 - 8ba0 8ba0 58b7 e6c6 - - - - - -
+vector_mut operator	25a0 25a0 25a0 850a - 25a0 25a0 25a0 850a - 67bc 67bc 67bc 25a0 - 8ba0 8ba0 58b7 e6c6 - - - - - -
+vector_mut branch	3f65 3f65 3f65 1d34 - 3f65 3f65 3f65 1d34 - 9c55 9c55 9c55 a04d - e8c0 e8c0 7d3e a992 - - - - - -
+vector_mut other_branch	3f65 3f65 3f65 1d34 - 3f65 3f65 3f65 1d34 - 76e8 76e8 76e8 e8c0 - a04d a04d 2c03 e155 - - - - - -
+vector_mut both_branches	3f65 3f65 3f65 1d34 - 3f65 3f65 3f65 1d34 - 30d8 30d8 30d8 3f65 - 1d34 1d34 c706 2a6e - - - - - -
+vector_mut branch_returns	3f65 3f65 3f65 a04d - 3f65 3f65 3f65 a04d - 3f65 3f65 3f65 a04d - e8c0 e8c0 e8c0 1d34 - - - - - -
+vector_mut other_returns	6e06 6e06 6e06 e155 - 6e06 6e06 6e06 e155 - 5fff 5fff 5fff 6e06 - e155 e155 9647 2a6e - - - - - -
+vector_mut if_value	6293 6293 6293 584c - 6293 6293 6293 584c - b093 b093 b093 f0bf - 88f2 88f2 c489 4502 - - - - - -
+vector_mut if_values	3f65 3f65 3f65 a04d - 3f65 3f65 3f65 a04d - 3f65 3f65 3f65 a04d - e8c0 e8c0 e8c0 1d34 - - - - - -
+vector_mut condition	3f65 3f65 3f65 1d34 - 3f65 3f65 3f65 1d34 - 30d8 30d8 30d8 3f65 - 1d34 1d34 c706 2a6e - - - - - -
+vector_mut and	8bf2 8bf2 8bf2 69ea - 8bf2 8bf2 8bf2 69ea - 8bf2 8bf2 8bf2 69ea - 8bf2 8bf2 8bf2 69ea - - - - - -
+vector_mut or	0e8f 0e8f 0e8f 0e8f - 0e8f 0e8f 0e8f 0e8f - 0e8f 0e8f 0e8f 0e8f - 0e8f 0e8f 0e8f 0e8f - - - - - -
+vector_mut while	a015 a015 a015 23f5 - a015 a015 a015 23f5 - f50c f50c f50c 0865 - 05c4 05c4 110f f458 - - - - - -
+vector_mut while_guard	3f65 3f65 3f65 1d34 - 3f65 3f65 3f65 1d34 - c706 c706 c706 30d8 - 2a6e 2a6e c706 0e8f - - - - - -
+vector_mut while_break	25a0 25a0 25a0 850a - 25a0 25a0 25a0 850a - 67bc 67bc 67bc 25a0 - 8ba0 8ba0 58b7 e6c6 - - - - - -
+vector_mut while_returns	3f65 3f65 3f65 0d16 - 3f65 3f65 3f65 0d16 - 3f65 3f65 3f65 0d16 - 960f 960f 960f 1d34 - - - - - -
+vector_mut for	9815 9815 9815 fb73 - 9815 9815 9815 fb73 - 4c1d 4c1d 4c1d 4076 - 7ea0 7ea0 c21f ae8e - - - - - -
+vector_mut for_break	25a0 25a0 25a0 850a - 25a0 25a0 25a0 850a - 67bc 67bc 67bc 25a0 - 8ba0 8ba0 58b7 e6c6 - - - - - -
+vector_mut for_continue	a015 a015 a015 23f5 - a015 a015 a015 23f5 - f50c f50c f50c 0865 - 05c4 05c4 110f f458 - - - - - -
+vector_mut for_bound	25a0 25a0 25a0 850a - 25a0 25a0 25a0 850a - 67bc 67bc 67bc 25a0 - 23f5 23f5 4c1d 8101 - - - - - -
+vector_mut match_arm	650b 650b 650b 53f9 - 650b 650b 650b 53f9 - 7c2f 7c2f 7c2f 5808 - f762 f762 21f5 494c - - - - - -
+vector_mut match_arms	9521 9521 9521 3256 - 9521 9521 9521 3256 - 9521 9521 9521 3256 - d5bf d5bf d5bf a4d5 - - - - - -
+vector_mut match_some	4d30 4d30 4d30 6454 - 4d30 4d30 4d30 6454 - 43d5 43d5 43d5 44b0 - 88d5 88d5 0602 4f7d - - - - - -
+vector_mut match_ok	4d30 4d30 4d30 6454 - 4d30 4d30 4d30 6454 - 43d5 43d5 43d5 44b0 - 88d5 88d5 0602 4f7d - - - - - -
+vector_mut match_err	2d08 2d08 2d08 acc5 - 2d08 2d08 2d08 acc5 - 55bc 55bc 55bc eecb - 7f5e 7f5e 4317 3a44 - - - - - -
+vector_mut match_subject	3f65 3f65 3f65 1d34 - 3f65 3f65 3f65 1d34 - 30d8 30d8 30d8 3f65 - b2a8 b2a8 b2a8 b2a8 - - - - - -
+vector_mut match_tail	3f65 3f65 3f65 a04d - 3f65 3f65 3f65 a04d - 3f65 3f65 3f65 a04d - e8c0 e8c0 e8c0 1d34 - - - - - -
+vector_mut question_after	87cc 87cc 87cc 8399 - 87cc 87cc 87cc 8399 - e7e3 e7e3 e7e3 87cc - 2ea9 2ea9 6f95 bab6 - - - - - -
+vector_mut question_between	93a5 93a5 93a5 95db - 93a5 93a5 93a5 95db - 6ca6 6ca6 6ca6 93a5 - 4729 4729 0449 c9b8 - - - - - -
+vector_mut question_operand	5f11 5f11 5f11 5f11 - 5f11 5f11 5f11 5f11 - 5f11 5f11 5f11 5f11 - 5f11 5f11 5f11 5f11 - - - - - -
+vector_mut format	3f65 3f65 3f65 3f65 - 3f65 3f65 3f65 3f65 - 3f65 3f65 3f65 3f65 - 3f65 3f65 3f65 3f65 - - - - - -
+vector_mut returned	25a0 25a0 25a0 850a - 25a0 25a0 25a0 850a - 67bc 67bc 67bc 25a0 - 8ba0 8ba0 58b7 e6c6 - - - - - -
+vector_mut literal	25a0 25a0 25a0 850a - 25a0 25a0 25a0 850a - 67bc 67bc 67bc 25a0 - 8ba0 8ba0 58b7 e6c6 - - - - - -
+vector_mut elements	25a0 25a0 25a0 850a - 25a0 25a0 25a0 850a - 67bc 67bc 67bc 25a0 - 8ba0 8ba0 58b7 e6c6 - - - - - -
+vector_mut arena	3f65 3f65 3f65 1d34 - 3f65 3f65 3f65 1d34 - . . . . - . . . . - - - - - -
+vector_mut nested_block	3f65 3f65 3f65 1d34 - 3f65 3f65 3f65 1d34 - 96b8 96b8 96b8 d79a - 81b6 81b6 3b47 4180 - - - - - -
+vector_mut give	- - - - - -
+vector_mut give_return	- - - - - -
+vector_mut give_branch	- - - - - -
+vector_mut give_loop	- - - - - -
+vector_mut give_other	- - - - - -
+vector_ref method	c706 bdf2 f199 c706 bdf2 f199 c706 c706 b7e0 - - - - - - - - -
+vector_ref index	30d8 c706 de44 30d8 c706 de44 30d8 c706 9d27 - - - - - - - - -
+vector_ref push	- - - - - - - - - - - - - - - - - -
+vector_ref set	- - - - - - - - - - - - - - - - - -
+vector_ref lend_first	e610 7644 12ea e610 7644 12ea e18d 55e6 5c71 - - - - - - - - -
+vector_ref lend_last	e610 7644 12ea e610 7644 12ea e18d 55e6 5c71 - - - - - - - - -
+vector_ref lend_twice	d10e f007 cb2e d10e f007 cb2e 4d67 d1f8 1a0c - - - - - - - - -
+vector_ref change_lend	- - - - - - - - - - - - - - - - - -
+vector_ref lend_change	- - - - - - - - - - - - - - - - - -
+vector_ref change_twice	- - - - - - - - - - - - - - - - - -
+vector_ref take_lend	- - - - - - - - - - - - - - - - - -
+vector_ref lend_take	- - - - - - - - - - - - - - - - - -
+vector_ref take_twice	- - - - - - - - - - - - - - - - - -
+vector_ref change_first	- - - - - - - - - - - - - - - - - -
+vector_ref change_last	- - - - - - - - - - - - - - - - - -
+vector_ref take_first	- - - - - - - - - - - - - - - - - -
+vector_ref take_last	- - - - - - - - - - - - - - - - - -
+vector_ref sequence	25a0 25a0 - - - 25a0 25a0 - - - - - - - - - - - - - - - - - -
+vector_ref operator	25a0 25a0 - - - 25a0 25a0 - - - - - - - - - - - - - - - - - -
+vector_ref branch	3f65 3f65 - - - 3f65 3f65 - - - - - - - - - - - - - - - - - -
+vector_ref other_branch	3f65 3f65 - - - 3f65 3f65 - - - - - - - - - - - - - - - - - -
+vector_ref both_branches	3f65 3f65 - - - 3f65 3f65 - - - - - - - - - - - - - - - - - -
+vector_ref branch_returns	3f65 3f65 - - - 3f65 3f65 - - - - - - - - - - - - - - - - - -
+vector_ref other_returns	6e06 6e06 - - - 6e06 6e06 - - - - - - - - - - - - - - - - - -
+vector_ref if_value	6293 6293 - - - 6293 6293 - - - - - - - - - - - - - - - - - -
+vector_ref if_values	3f65 3f65 - - - 3f65 3f65 - - - - - - - - - - - - - - - - - -
+vector_ref condition	3f65 3f65 - - - 3f65 3f65 - - - - - - - - - - - - - - - - - -
+vector_ref and	8bf2 8bf2 - - - 8bf2 8bf2 - - - - - - - - - - - - - - - - - -
+vector_ref or	0e8f 0e8f - - - 0e8f 0e8f - - - - - - - - - - - - - - - - - -
+vector_ref while	a015 a015 - - - a015 a015 - - - - - - - - - - - - - - - - - -
+vector_ref while_guard	3f65 3f65 - - - 3f65 3f65 - - - - - - - - - - - - - - - - - -
+vector_ref while_break	25a0 25a0 - - - 25a0 25a0 - - - - - - - - - - - - - - - - - -
+vector_ref while_returns	3f65 3f65 - - - 3f65 3f65 - - - - - - - - - - - - - - - - - -
+vector_ref for	9815 9815 - - - 9815 9815 - - - - - - - - - - - - - - - - - -
+vector_ref for_break	25a0 25a0 - - - 25a0 25a0 - - - - - - - - - - - - - - - - - -
+vector_ref for_continue	a015 a015 - - - a015 a015 - - - - - - - - - - - - - - - - - -
+vector_ref for_bound	25a0 25a0 - - - 25a0 25a0 - - - - - - - - - - - - - - - - - -
+vector_ref match_arm	650b 650b - - - 650b 650b - - - - - - - - - - - - - - - - - -
+vector_ref match_arms	9521 9521 - - - 9521 9521 - - - - - - - - - - - - - - - - - -
+vector_ref match_some	4d30 4d30 - - - 4d30 4d30 - - - - - - - - - - - - - - - - - -
+vector_ref match_ok	4d30 4d30 - - - 4d30 4d30 - - - - - - - - - - - - - - - - - -
+vector_ref match_err	2d08 2d08 - - - 2d08 2d08 - - - - - - - - - - - - - - - - - -
+vector_ref match_subject	3f65 3f65 - - - 3f65 3f65 - - - - - - - - - - - - - - - - - -
+vector_ref match_tail	3f65 3f65 - - - 3f65 3f65 - - - - - - - - - - - - - - - - - -
+vector_ref question_after	87cc 87cc - - - 87cc 87cc - - - - - - - - - - - - - - - - - -
+vector_ref question_between	93a5 93a5 - - - 93a5 93a5 - - - - - - - - - - - - - - - - - -
+vector_ref question_operand	5f11 5f11 - - - 5f11 5f11 - - - - - - - - - - - - - - - - - -
+vector_ref format	3f65 3f65 - - - 3f65 3f65 - - - - - - - - - - - - - - - - - -
+vector_ref returned	25a0 25a0 - - - 25a0 25a0 - - - - - - - - - - - - - - - - - -
+vector_ref literal	25a0 25a0 - - - 25a0 25a0 - - - - - - - - - - - - - - - - - -
+vector_ref elements	25a0 25a0 - - - 25a0 25a0 - - - - - - - - - - - - - - - - - -
+vector_ref arena	3f65 3f65 - - - 3f65 3f65 - - - - - - - - - - - - - - - - - -
+vector_ref nested_block	3f65 3f65 - - - 3f65 3f65 - - - - - - - - - - - - - - - - - -
+vector_ref give	- - - - - -
+vector_ref give_return	- - - - - -
+vector_ref give_branch	- - - - - -
+vector_ref give_loop	- - - - - -
+vector_ref give_other	- - - - - -
+container method	e610 7644 12ea e610 7644 12ea 322d e18d 36dd e342 d292 b6f5 322d e18d 36dd - - 12ea
+container change	0e8f d939 c28d 0e8f d939 fdcb 3f65 1d34 5068 39ff b2a8 c28d 3f65 1d34 c118 - - 6d91
+container part	c706 c706 c371 c706 c706 97a7 c706 c706 c21f c706 c706 c371 c706 c706 02c3 - - e09a
+container text	c706 c706 97a7 c706 c706 97a7 c706 c706 9cde c706 c706 c371 c706 c706 9cde - - 97a7
+container take	- - - - - - - - - - - - - - - - - -
+container scalar	e610 7644 12ea e610 7644 12ea 322d e18d 36dd 7644 0e9a b6f5 322d e18d 36dd e610 7644 12ea
+container assign	c706 c706 02c3 c706 c706 02c3 c706 c706 9cde c706 c706 f165 c706 c706 9cde - - 02c3
+container compound	c706 c706 3be5 c706 c706 3be5 c706 c706 9cde - - d1d3 - - 9cde - - 3be5
+container sequence	25a0 850a 25a0 e6c6 e6c6 785c - - -
+container operator	25a0 850a 25a0 e6c6 e6c6 785c - - -
+container branch	3f65 1d34 3f65 361c a992 6201 - - -
+container other_branch	3f65 1d34 3f65 6e06 e155 75f7 - - -
+container both_branches	3f65 1d34 3f65 2a6e 2a6e 005e - - -
+container branch_returns	3f65 a04d 3f65 e8c0 1d34 e8c0 3f65 a04d 3f65
+container other_returns	6e06 e155 6e06 2a6e 2a6e 3bf1 - - -
+container if_value	6293 584c 6293 0226 4502 6e1c - - -
+container if_values	3f65 a04d 3f65 e8c0 1d34 e8c0 3f65 a04d 3f65
+container condition	3f65 1d34 3f65 2a6e 2a6e 005e - - -
+container and	8bf2 69ea 8bf2 8bf2 69ea 8bf2 - - -
+container or	0e8f 0e8f 0e8f 0e8f 0e8f 0e8f - - -
+container while	a015 23f5 a015 e116 f458 fdfb - - -
+container while_guard	3f65 1d34 3f65 d939 0e8f d72b - - -
+container while_break	25a0 850a 25a0 e6c6 e6c6 785c - - -
+container while_returns	3f65 0d16 3f65 960f 1d34 960f . . .
+container for	9815 fb73 9815 1698 ae8e 2d01 - - -
+container for_break	25a0 850a 25a0 e6c6 e6c6 785c - - -
+container for_continue	a015 23f5 a015 e116 f458 fdfb - - -
+container for_bound	25a0 850a 25a0 8101 8101 58bf - - -
+container match_arm	650b 53f9 650b 2cae 494c 7068 - - -
+container match_arms	9521 3256 9521 d5bf a4d5 d5bf 9521 3256 9521
+container match_some	4d30 6454 4d30 d9a3 4f7d 5205 - - -
+container match_ok	4d30 6454 4d30 d9a3 4f7d 5205 - - -
+container match_err	2d08 acc5 2d08 85ec 3a44 a3a3 - - -
+container match_subject	3f65 1d34 3f65 b2a8 b2a8 b2a8 - - -
+container match_tail	3f65 a04d 3f65 e8c0 1d34 e8c0 3f65 a04d 3f65
+container question_after	87cc 8399 87cc bab6 bab6 3b96 - - -
+container question_between	93a5 95db 93a5 c9b8 c9b8 1f98 - - -
+container question_operand	5f11 5f11 5f11 5f11 5f11 5f11 - - -
+container format	3f65 3f65 3f65 3f65 3f65 1d34 - - -
+container returned	25a0 850a 25a0 e6c6 e6c6 785c - - -
+container literal	25a0 850a 25a0 e6c6 e6c6 785c - - -
+container elements	25a0 850a 25a0 e6c6 e6c6 785c - - -
+container arena	3f65 1d34 3f65 2a6e 2a6e 005e - - -
+container nested_block	3f65 1d34 3f65 2d30 4180 095a - - -
+container give	. . . -
+container give_return	. . . -
+container give_branch	. . . -
+container give_loop	. . . -
+container give_other	. . . -
+container_self method	e610 7644 12ea e610 7644 12ea 322d e18d 36dd - - - - - - - - -
+container_self change	- - - - - - - - - - - - - - - - - -
+container_self part	- - - - - - - - - - - - - - - - - -
+container_self text	- - - - - - - - - - - - - - - - - -
+container_self take	- - - - - - - - - - - - - - - - - -
+container_self scalar	e610 7644 12ea e610 7644 12ea 322d e18d 36dd - - - - - - - - -
+container_self assign	- - - - - - - - - - - - - - - - - -
+container_self compound	- - - - - - - - - - - - - - - - - -
+container_self sequence	25a0 - - - - - - - -
+container_self operator	25a0 - - - - - - - -
+container_self branch	3f65 - - - - - - - -
+container_self other_branch	3f65 - - - - - - - -
+container_self both_branches	3f65 - - - - - - - -
+container_self branch_returns	3f65 - - - - - - - -
+container_self other_returns	6e06 - - - - - - - -
+container_self if_value	6293 - - - - - - - -
+container_self if_values	3f65 - - - - - - - -
+container_self condition	3f65 - - - - - - - -
+container_self and	8bf2 - - - - - - - -
+container_self or	0e8f - - - - - - - -
+container_self while	a015 - - - - - - - -
+container_self while_guard	3f65 - - - - - - - -
+container_self while_break	25a0 - - - - - - - -
+container_self while_returns	3f65 - - - - - - - -
+container_self for	9815 - - - - - - - -
+container_self for_break	25a0 - - - - - - - -
+container_self for_continue	a015 - - - - - - - -
+container_self for_bound	25a0 - - - - - - - -
+container_self match_arm	650b - - - - - - - -
+container_self match_arms	9521 - - - - - - - -
+container_self match_some	4d30 - - - - - - - -
+container_self match_ok	4d30 - - - - - - - -
+container_self match_err	2d08 - - - - - - - -
+container_self match_subject	3f65 - - - - - - - -
+container_self match_tail	3f65 - - - - - - - -
+container_self question_after	87cc - - - - - - - -
+container_self question_between	93a5 - - - - - - - -
+container_self question_operand	5f11 - - - - - - - -
+container_self format	3f65 - - - - - - - -
+container_self returned	25a0 - - - - - - - -
+container_self literal	25a0 - - - - - - - -
+container_self elements	25a0 - - - - - - - -
+container_self arena	3f65 - - - - - - - -
+container_self nested_block	3f65 - - - - - - - -
+container_self give	- - - -
+container_self give_return	- - - -
+container_self give_branch	- - - -
+container_self give_loop	- - - -
+container_self give_other	- - - -
+container_mut method	e610 7644 12ea e610 7644 12ea 322d e18d 36dd e342 d292 b6f5 322d e18d 36dd - - -
+container_mut change	0e8f d939 c28d 0e8f d939 fdcb 3f65 1d34 5068 39ff b2a8 c28d 3f65 1d34 c118 - - -
+container_mut part	c706 c706 c371 c706 c706 97a7 c706 c706 c21f c706 c706 c371 c706 c706 02c3 - - -
+container_mut text	c706 c706 97a7 c706 c706 97a7 c706 c706 9cde c706 c706 c371 c706 c706 9cde - - -
+container_mut take	- - - - - - - - - - - - - - - - - -
+container_mut scalar	e610 7644 12ea e610 7644 12ea 322d e18d 36dd 7644 0e9a b6f5 322d e18d 36dd - - -
+container_mut assign	c706 c706 02c3 c706 c706 02c3 c706 c706 9cde c706 c706 f165 c706 c706 9cde - - -
+container_mut compound	c706 c706 3be5 c706 c706 3be5 c706 c706 9cde - - d1d3 - - 9cde - - -
+container_mut sequence	25a0 850a - e6c6 e6c6 - - - -
+container_mut operator	25a0 850a - e6c6 e6c6 - - - -
+container_mut branch	3f65 1d34 - 361c a992 - - - -
+container_mut other_branch	3f65 1d34 - 6e06 e155 - - - -
+container_mut both_branches	3f65 1d34 - 2a6e 2a6e - - - -
+container_mut branch_returns	3f65 a04d - e8c0 1d34 - - - -
+container_mut other_returns	6e06 e155 - 2a6e 2a6e - - - -
+container_mut if_value	6293 584c - 0226 4502 - - - -
+container_mut if_values	3f65 a04d - e8c0 1d34 - - - -
+container_mut condition	3f65 1d34 - 2a6e 2a6e - - - -
+container_mut and	8bf2 69ea - 8bf2 69ea - - - -
+container_mut or	0e8f 0e8f - 0e8f 0e8f - - - -
+container_mut while	a015 23f5 - e116 f458 - - - -
+container_mut while_guard	3f65 1d34 - d939 0e8f - - - -
+container_mut while_break	25a0 850a - e6c6 e6c6 - - - -
+container_mut while_returns	3f65 0d16 - 960f 1d34 - - - -
+container_mut for	9815 fb73 - 1698 ae8e - - - -
+container_mut for_break	25a0 850a - e6c6 e6c6 - - - -
+container_mut for_continue	a015 23f5 - e116 f458 - - - -
+container_mut for_bound	25a0 850a - 8101 8101 - - - -
+container_mut match_arm	650b 53f9 - 2cae 494c - - - -
+container_mut match_arms	9521 3256 - d5bf a4d5 - - - -
+container_mut match_some	4d30 6454 - d9a3 4f7d - - - -
+container_mut match_ok	4d30 6454 - d9a3 4f7d - - - -
+container_mut match_err	2d08 acc5 - 85ec 3a44 - - - -
+container_mut match_subject	3f65 1d34 - b2a8 b2a8 - - - -
+container_mut match_tail	3f65 a04d - e8c0 1d34 - - - -
+container_mut question_after	87cc 8399 - bab6 bab6 - - - -
+container_mut question_between	93a5 95db - c9b8 c9b8 - - - -
+container_mut question_operand	5f11 5f11 - 5f11 5f11 - - - -
+container_mut format	3f65 3f65 - 3f65 3f65 - - - -
+container_mut returned	25a0 850a - e6c6 e6c6 - - - -
+container_mut literal	25a0 850a - e6c6 e6c6 - - - -
+container_mut elements	25a0 850a - e6c6 e6c6 - - - -
+container_mut arena	3f65 1d34 - 2a6e 2a6e - - - -
+container_mut nested_block	3f65 1d34 - 2d30 4180 - - - -
+container_take method	e610 7644 12ea e610 7644 12ea 322d e18d 36dd . . . . . . - - 12ea
+container_take change	. . . . . . . . . . . . . . . - - .
+container_take part	. . . . . . . . . . . . . . . - - .
+container_take text	. . . . . . . . . . . . . . . - - .
+container_take take	- - - - - - - - - - - - - - - - - -
+container_take scalar	e610 7644 12ea e610 7644 12ea 322d e18d 36dd . . . . . . e610 7644 12ea
+container_take assign	. . . . . . . . . . . . . . . - - .
+container_take compound	. . . . . . . . . - - . - - . - - .
+container_take sequence	25a0 . 25a0 . . . - - -
+container_take operator	25a0 . 25a0 . . . - - -
+container_take branch	3f65 . 3f65 . . . - - -
+container_take other_branch	3f65 . 3f65 . . . - - -
+container_take both_branches	3f65 . 3f65 . . . - - -
+container_take branch_returns	3f65 . 3f65 . . . 3f65 . 3f65
+container_take other_returns	6e06 . 6e06 . . . - - -
+container_take if_value	6293 . 6293 . . . - - -
+container_take if_values	3f65 . 3f65 . . . 3f65 . 3f65
+container_take condition	3f65 . 3f65 . . . - - -
+container_take and	8bf2 . 8bf2 . . . - - -
+container_take or	0e8f . 0e8f . . . - - -
+container_take while	a015 . a015 . . . - - -
+container_take while_guard	3f65 . 3f65 . . . - - -
+container_take while_break	25a0 . 25a0 . . . - - -
+container_take while_returns	3f65 . 3f65 . . . . . .
+container_take for	9815 . 9815 . . . - - -
+container_take for_break	25a0 . 25a0 . . . - - -
+container_take for_continue	a015 . a015 . . . - - -
+container_take for_bound	25a0 . 25a0 . . . - - -
+container_take match_arm	650b . 650b . . . - - -
+container_take match_arms	9521 . 9521 . . . 9521 . 9521
+container_take match_some	4d30 . 4d30 . . . - - -
+container_take match_ok	4d30 . 4d30 . . . - - -
+container_take match_err	2d08 . 2d08 . . . - - -
+container_take match_subject	3f65 . 3f65 . . . - - -
+container_take match_tail	3f65 . 3f65 . . . 3f65 . 3f65
+container_take question_after	87cc . 87cc . . . - - -
+container_take question_between	93a5 . 93a5 . . . - - -
+container_take question_operand	5f11 . 5f11 . . . - - -
+container_take format	3f65 . 3f65 . . . - - -
+container_take returned	25a0 . 25a0 . . . - - -
+container_take literal	25a0 . 25a0 . . . - - -
+container_take elements	25a0 . 25a0 . . . - - -
+container_take arena	3f65 . 3f65 . . . - - -
+container_take nested_block	3f65 . 3f65 . . . - - -
+container_take give	. . . -
+container_take give_return	. . . -
+container_take give_branch	. . . -
+container_take give_loop	. . . -
+container_take give_other	. . . -
+resource method	d213 be8b 47fe d213 be8b 47fe 81a4 c6ed 36e9 d8e7 aa69 864d
+resource change	b606 325a 60d1 b606 325a 60d1 fb97 1fd9 5e9f f789 fb97 201b
+resource lend_first	d213 be8b 47fe d213 be8b 47fe 81a4 c6ed 36e9 d8e7 aa69 864d
+resource lend_last	d213 be8b 47fe d213 be8b 47fe 81a4 c6ed 36e9 4087 0db6 864d
+resource lend_twice	81a4 c6ed 97fd 81a4 c6ed 97fd af2c 4c0b 0546 9dc7 a5b5 545f
+resource scalar	d213 be8b 47fe d213 be8b 47fe 81a4 c6ed 36e9 d8e7 aa69 864d
+resource assign	4e6e b00f 7e61 4e6e b00f 7e61 8780 6983 4ec6 d253 84f0 8bc7
+resource compound	73ef 2a33 ba44 73ef 2a33 ba44 7646 e22e 362b - - 602c
+resource sequence	99a2 b79b 1911 3760 f226 6c65 f670 e8d5 90e7
+resource operator	99a2 b79b 1911 3760 f226 6c65 f670 e8d5 90e7
+resource branch	93d3 5553 8f07 93d3 5553 8f07 c1c5 66bc 6109
+resource other_branch	93d3 5553 8f07 93d3 5553 8f07 a890 93fd 7b91
+resource both_branches	93d3 5553 8f07 93d3 5553 8f07 8f07 3937 e44f
+resource branch_returns	93d3 87e7 a890 b307 5553 f09c c1c5 56c9 8f07
+resource other_returns	a605 657f 2862 a605 657f 2862 2862 6451 1cde
+resource if_value	7d6f 38db ec82 9e9a f4c6 74f3 4fe7 909f a712
+resource if_values	93d3 87e7 a890 b307 5553 f09c c1c5 56c9 8f07
+resource condition	93d3 5553 8f07 93d3 5553 8f07 8f07 3937 e44f
+resource and	b307 5553 f09c b307 5553 f09c 1534 1b5f f37e
+resource or	5553 5553 5553 5553 5553 5553 153b 153b 153b
+resource while	3760 f226 6c65 eb4b e10b a07f d0a9 7e81 5c1d
+resource while_guard	93d3 5553 8f07 93d3 5553 8f07 e44f e17c b606
+resource while_break	99a2 b79b 1911 3760 f226 6c65 f670 e8d5 90e7
+resource while_returns	93d3 a4e8 1007 7889 5553 6948 da9f e365 8f07
+resource for	bc42 6a2c 0f6f 72f3 a63d e3e0 46b4 a523 816d
+resource for_break	99a2 b79b 1911 3760 f226 6c65 f670 e8d5 90e7
+resource for_continue	3760 f226 6c65 eb4b e10b a07f d0a9 7e81 5c1d
+resource for_bound	99a2 b79b 1911 62b4 546e ecfb 6c65 2b52 d6f1
+resource match_arm	c6a0 d810 d47f a401 4b06 4ba2 c237 fc5f bb61
+resource match_arms	fbdb 292c 318c 3826 715c 7747 8bb4 bbb3 9229
+resource match_some	1d86 397a 38a4 4018 210b ee3f c037 3aaa 8c0b
+resource match_ok	1d86 397a 38a4 4018 210b ee3f c037 3aaa 8c0b
+resource match_err	c500 7b36 2d1d c7b2 83f5 6213 6a6b 1850 b9d4
+resource match_subject	93d3 5553 8f07 0d42 0d42 0d42 75da 75da 75da
+resource match_tail	93d3 87e7 a890 b307 5553 f09c c1c5 56c9 8f07
+resource question_after	5ae1 dfc6 6cb4 7e94 7dc6 b60c 88fb bcd1 1c6a
+resource question_between	59c5 91c1 3dd0 f549 04fa ddde a9a2 b53e 6ff4
+resource question_operand	cc03 cc03 cc03 cc03 cc03 cc03 8bba 8bba 8bba
+resource format	93d3 93d3 2861 93d3 93d3 2861 2861 2861 bc03
+resource returned	99a2 b79b 1911 3760 f226 6c65 f670 e8d5 90e7
+resource literal	99a2 b79b 1911 3760 f226 6c65 f670 e8d5 90e7
+resource elements	99a2 b79b 1911 3760 f226 6c65 f670 e8d5 90e7
+resource arena	93d3 5553 8f07 93d3 5553 8f07 8f07 3937 e44f
+resource nested_block	93d3 5553 8f07 93d3 5553 8f07 a872 0f9e a065
+resource give	93d3 93d3 93d3 8f07
+resource give_return	93d3 93d3 93d3 8f07
+resource give_branch	97cb 97cb 97cb 47e9
+resource give_loop	d62f d62f d62f 9331
+resource give_other	c19f c19f c19f 3da6
+resource_ref method	d213 be8b 47fe d213 be8b 47fe 81a4 c6ed 36e9 - - -
+resource_ref change	- - - - - - - - - - - -
+resource_ref lend_first	d213 be8b 47fe d213 be8b 47fe 81a4 c6ed 36e9 - - -
+resource_ref lend_last	d213 be8b 47fe d213 be8b 47fe 81a4 c6ed 36e9 - - -
+resource_ref lend_twice	81a4 c6ed 97fd 81a4 c6ed 97fd af2c 4c0b 0546 - - -
+resource_ref scalar	d213 be8b 47fe d213 be8b 47fe 81a4 c6ed 36e9 - - -
+resource_ref assign	- - - - - - - - - - - -
+resource_ref compound	- - - - - - - - - - - -
+resource_ref sequence	99a2 b79b - 3760 f226 - - - -
+resource_ref operator	99a2 b79b - 3760 f226 - - - -
+resource_ref branch	93d3 5553 - 93d3 5553 - - - -
+resource_ref other_branch	93d3 5553 - 93d3 5553 - - - -
+resource_ref both_branches	93d3 5553 - 93d3 5553 - - - -
+resource_ref branch_returns	93d3 87e7 - b307 5553 - - - -
+resource_ref other_returns	a605 657f - a605 657f - - - -
+resource_ref if_value	7d6f 38db - 9e9a f4c6 - - - -
+resource_ref if_values	93d3 87e7 - b307 5553 - - - -
+resource_ref condition	93d3 5553 - 93d3 5553 - - - -
+resource_ref and	b307 5553 - b307 5553 - - - -
+resource_ref or	5553 5553 - 5553 5553 - - - -
+resource_ref while	3760 f226 - eb4b e10b - - - -
+resource_ref while_guard	93d3 5553 - 93d3 5553 - - - -
+resource_ref while_break	99a2 b79b - 3760 f226 - - - -
+resource_ref while_returns	93d3 a4e8 - 7889 5553 - - - -
+resource_ref for	bc42 6a2c - 72f3 a63d - - - -
+resource_ref for_break	99a2 b79b - 3760 f226 - - - -
+resource_ref for_continue	3760 f226 - eb4b e10b - - - -
+resource_ref for_bound	99a2 b79b - 62b4 546e - - - -
+resource_ref match_arm	c6a0 d810 - a401 4b06 - - - -
+resource_ref match_arms	fbdb 292c - 3826 715c - - - -
+resource_ref match_some	1d86 397a - 4018 210b - - - -
+resource_ref match_ok	1d86 397a - 4018 210b - - - -
+resource_ref match_err	c500 7b36 - c7b2 83f5 - - - -
+resource_ref match_subject	93d3 5553 - 0d42 0d42 - - - -
+resource_ref match_tail	93d3 87e7 - b307 5553 - - - -
+resource_ref question_after	5ae1 dfc6 - 7e94 7dc6 - - - -
+resource_ref question_between	59c5 91c1 - f549 04fa - - - -
+resource_ref question_operand	cc03 cc03 - cc03 cc03 - - - -
+resource_ref format	93d3 93d3 - 93d3 93d3 - - - -
+resource_ref returned	99a2 b79b - 3760 f226 - - - -
+resource_ref literal	99a2 b79b - 3760 f226 - - - -
+resource_ref elements	99a2 b79b - 3760 f226 - - - -
+resource_ref arena	93d3 5553 - 93d3 5553 - - - -
+resource_ref nested_block	93d3 5553 - 93d3 5553 - - - -
+resource_ref give	- - - -
+resource_ref give_return	- - - -
+resource_ref give_branch	- - - -
+resource_ref give_loop	- - - -
+resource_ref give_other	- - - -
+plain method	e610 7644 12ea e610 7644 12ea ee9a b17c 9051 7644 0e9a b6f5 - - cc70
+plain change	0e8f d939 fdcb 0e8f d939 fdcb b2a8 2414 2bd8 39ff b2a8 c28d - - e9af
+plain take	- - - - - - - - - - - - - - -
+plain part	2e35 dde3 fcaf 2e35 dde3 fcaf 615e 2c12 4548 dde3 29af 201d - - 0e13
+plain pack	e610 7644 12ea e610 7644 12ea ee9a b17c 9051 7644 0e9a b6f5 7840 8193 cc70
+plain lend_first	e610 7644 12ea e610 7644 12ea ee9a b17c 9051 7644 0e9a b6f5 - - cc70
+plain lend_last	e610 7644 12ea e610 7644 12ea ee9a b17c 9051 dde3 29af b6f5 - - cc70
+plain lend_twice	ee9a b17c 1f62 ee9a b17c 1f62 7840 8193 8b2e d4a8 7840 c65f - - 5500
+plain scalar	e610 7644 12ea e610 7644 12ea ee9a b17c 9051 7644 0e9a b6f5 7840 8193 cc70
+plain assign	c706 c706 97a7 c706 c706 97a7 c706 c706 ae8e c706 c706 c371 - - 41ef
+plain compound	c706 c706 3be5 c706 c706 3be5 c706 c706 c0a3 - - d1d3 - - 7d5e
+plain sequence	25a0 0aa6 850a fee1 a015 d4b0 23f5 6b7b 8ba0 ddd2 e6c6 50fb - - - -
+plain operator	25a0 0aa6 850a fee1 a015 d4b0 23f5 6b7b 8ba0 ddd2 e6c6 50fb - - - -
+plain branch	3f65 0e8f 1d34 b2a8 3f65 0e8f 1d34 b2a8 e8c0 a0e1 a992 7cf0 - - - -
+plain other_branch	3f65 0e8f 1d34 b2a8 3f65 0e8f 1d34 b2a8 a04d ca03 e155 348b - - - -
+plain both_branches	3f65 0e8f 1d34 b2a8 3f65 0e8f 1d34 b2a8 1d34 39ff 2a6e a63a - - - -
+plain branch_returns	3f65 b1af a04d 6732 8bf2 0e8f 69ea b9e3 e8c0 9752 1d34 192b 7b42 8466 a13b b2a8
+plain other_returns	6e06 63f9 e155 ac22 6e06 63f9 e155 ac22 e155 3765 2a6e a89c - - - -
+plain if_value	6293 7bd4 584c b010 bd5e 11a5 42cc 6c8b 88f2 c570 4502 1d99 - - - -
+plain if_values	3f65 b1af a04d 6732 8bf2 0e8f 69ea b9e3 e8c0 9752 1d34 192b 7b42 8466 a13b b2a8
+plain condition	3f65 0e8f 1d34 b2a8 3f65 0e8f 1d34 b2a8 1d34 39ff 2a6e a63a - - - -
+plain and	8bf2 0e8f 69ea b9e3 8bf2 0e8f 69ea b9e3 8bf2 0e8f 69ea b9e3 - - - -
+plain or	0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f 0e8f - - - -
+plain while	a015 d4b0 23f5 6b7b d888 3776 866b ef61 05c4 9625 f458 37d9 - - - -
+plain while_guard	3f65 0e8f 1d34 b2a8 3f65 0e8f 1d34 b2a8 2a6e 2414 0e8f b5be - - - -
+plain while_break	25a0 0aa6 850a fee1 a015 d4b0 23f5 6b7b 8ba0 ddd2 e6c6 50fb - - - -
+plain while_returns	3f65 05a4 0d16 574b 59d6 0e8f ea40 ee6c 960f 52a2 1d34 29c6 . . . .
+plain for	9815 dd64 fb73 7113 42cb abbc 6ee1 83d9 7ea0 4295 ae8e b948 - - - -
+plain for_break	25a0 0aa6 850a fee1 a015 d4b0 23f5 6b7b 8ba0 ddd2 e6c6 50fb - - - -
+plain for_continue	a015 d4b0 23f5 6b7b d888 3776 866b ef61 05c4 9625 f458 37d9 - - - -
+plain for_bound	25a0 0aa6 850a fee1 34b6 3f2e 5ec1 d9e5 23f5 83fa 8101 2d7a - - - -
+plain match_arm	650b 568a 53f9 e68f 78ec d45e b800 18f8 f762 a691 494c 41f4 - - - -
+plain match_arms	9521 3e70 3256 ac6b c7c2 d325 1653 4979 d5bf 9df3 a4d5 e2d7 5b0a 79b6 e18a b2a8
+plain match_some	4d30 981b 6454 4538 45e8 0900 0f5b a3a3 88d5 bf11 4f7d 2558 - - - -
+plain match_ok	4d30 981b 6454 4538 45e8 0900 0f5b a3a3 88d5 bf11 4f7d 2558 - - - -
+plain match_err	2d08 6ceb acc5 c53f 0569 b696 0217 3219 7f5e 466d 3a44 97c9 - - - -
+plain match_subject	3f65 0e8f 1d34 b2a8 b2a8 b2a8 b2a8 b2a8 b2a8 b2a8 b2a8 b2a8 - - - -
+plain match_tail	3f65 b1af a04d 6732 8bf2 0e8f 69ea b9e3 e8c0 9752 1d34 192b 7b42 8466 a13b b2a8
+plain question_after	87cc e98f 8399 7071 e394 d280 58b8 0aed 2ea9 d1f3 bab6 298c - - - -
+plain question_between	93a5 d649 95db 5505 2c35 91b5 07ab 6ea8 4729 e53e c9b8 f80c - - - -
+plain question_operand	5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 - - - -
+plain format	3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 3f65 1d34 - - - -
+plain returned	25a0 0aa6 850a fee1 a015 d4b0 23f5 6b7b 8ba0 ddd2 e6c6 50fb - - - -
+plain literal	25a0 0aa6 850a fee1 a015 d4b0 23f5 6b7b 8ba0 ddd2 e6c6 50fb - - - -
+plain elements	25a0 0aa6 850a fee1 a015 d4b0 23f5 6b7b 8ba0 ddd2 e6c6 50fb - - - -
+plain arena	3f65 0e8f 1d34 b2a8 3f65 0e8f 1d34 b2a8 1d34 39ff 2a6e a63a - - - -
+plain nested_block	3f65 0e8f 1d34 b2a8 3f65 0e8f 1d34 b2a8 81b6 6f3b 4180 f0fc - - - -
+plain give	3f65 3f65 3f65 1d34 -
+plain give_return	3f65 3f65 3f65 1d34 -
+plain give_branch	3f65 3f65 3f65 e8c0 -
+plain give_loop	3f65 3f65 3f65 2567 -
+plain give_other	3f65 3f65 3f65 a04d -
+state take_first	- - - - - -
+state take_last	e610 7644 - - - -
+state take_twice	- - - - - -
+state scalar	e610 7644 12ea 7644 0e9a b6f5
+state build	0e8f d939 - d939 39ff -
+state sequence	25a0 850a - -
+state operator	25a0 850a - -
+state branch	3f65 1d34 - -
+state other_branch	3f65 1d34 - -
+state both_branches	3f65 1d34 - -
+state branch_returns	3f65 a04d e8c0 1d34
+state other_returns	6e06 e155 - -
+state if_value	6293 584c - -
+state if_values	3f65 a04d e8c0 1d34
+state condition	3f65 1d34 - -
+state and	8bf2 69ea - -
+state or	0e8f 0e8f - -
+state while	a015 23f5 - -
+state while_guard	3f65 1d34 - -
+state while_break	25a0 850a - -
+state while_returns	3f65 0d16 . .
+state for	9815 fb73 - -
+state for_break	25a0 850a - -
+state for_continue	a015 23f5 - -
+state for_bound	25a0 850a - -
+state match_arm	650b 53f9 - -
+state match_arms	9521 3256 d5bf a4d5
+state match_some	4d30 6454 - -
+state match_ok	4d30 6454 - -
+state match_err	2d08 acc5 - -
+state match_subject	3f65 1d34 - -
+state match_tail	3f65 a04d e8c0 1d34
+state question_after	87cc 8399 - -
+state question_between	93a5 95db - -
+state question_operand	5f11 5f11 - -
+state format	3f65 3f65 - -
+state returned	25a0 850a - -
+state literal	25a0 850a - -
+state elements	25a0 850a - -
+state arena	3f65 1d34 - -
+state nested_block	3f65 1d34 - -
+state give	. . -
+state give_return	. . -
+state give_branch	. . -
+state give_loop	. . -
+state give_other	. . -
+state_take take_first	- - - - - -
+state_take take_last	e610 7644 - - - -
+state_take take_twice	- - - - - -
+state_take scalar	- - - 7644 0e9a b6f5
+state_take build	0e8f d939 - d939 39ff -
+state_take sequence	- 850a - -
+state_take operator	- 850a - -
+state_take branch	- 1d34 - -
+state_take other_branch	- 1d34 - -
+state_take both_branches	- 1d34 - -
+state_take branch_returns	- - - 1d34
+state_take other_returns	- - - -
+state_take if_value	- 584c - -
+state_take if_values	- - - 1d34
+state_take condition	- - - -
+state_take and	- - - -
+state_take or	- - - -
+state_take while	- 23f5 - -
+state_take while_guard	- 1d34 - -
+state_take while_break	- 850a - -
+state_take while_returns	- - - .
+state_take for	- fb73 - -
+state_take for_break	- 850a - -
+state_take for_continue	- 23f5 - -
+state_take for_bound	- 850a - -
+state_take match_arm	- 53f9 - -
+state_take match_arms	- - - -
+state_take match_some	- 6454 - -
+state_take match_ok	- 6454 - -
+state_take match_err	- acc5 - -
+state_take match_subject	- - - -
+state_take match_tail	- - - 1d34
+state_take question_after	- - - -
+state_take question_between	- - - -
+state_take question_operand	- - - -
+state_take format	- 3f65 - -
+state_take returned	- 850a - -
+state_take literal	- 850a - -
+state_take elements	- 850a - -
+state_take arena	- 1d34 - -
+state_take nested_block	- 1d34 - -
+state_take give	- - -
+state_take give_return	- - -
+state_take give_branch	- - -
+state_take give_loop	- - -
+state_take give_other	- - -
+state_union operator	121b . - -
+state_union if_values	72ee . . .
+state_union match_tail	72ee . . .
+map method	bdf2 bdf2 bdf2 bdf2 bdf2 bdf2
+map change	c706 c706 c21f c706 c706 02c3
+map sequence	bdf2
+map operator	bdf2
+map branch	bdf2
+map other_branch	bdf2
+map both_branches	bdf2
+map branch_returns	bdf2
+map other_returns	359f
+map if_value	e2b6
+map if_values	bdf2
+map condition	1d34
+map and	bdf2
+map or	bbd6
+map while	bdf2
+map while_guard	bdf2
+map while_break	bdf2
+map while_returns	bdf2
+map for	ec29
+map for_break	bdf2
+map for_continue	bdf2
+map for_bound	bdf2
+map match_arm	a0e6
+map match_arms	c519
+map match_some	f896
+map match_ok	f896
+map match_err	1651
+map match_subject	c706
+map match_tail	bdf2
+map question_after	6a48
+map question_between	446a
+map question_operand	bdf2
+map format	3f65
+map returned	bdf2
+map literal	bdf2
+map elements	bdf2
+map arena	bdf2
+map nested_block	bdf2

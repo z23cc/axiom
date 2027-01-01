@@ -261,7 +261,7 @@ AX
 }
 
 moved='use of moved variable `v`'
-alias='an earlier argument of this call'
+alias='still uses'
 reject after_move 'fn f() -> u64 { let v = [1]; eat(take v) + v.len() }' 3 "$moved" AFFINE_USE_AFTER_MOVE
 reject after_index 'fn f() -> u64 { let v = [1]; eat(take v) + v[0] }' 3 "$moved" AFFINE_USE_AFTER_MOVE
 reject after_branch 'fn f(c: bool) -> u64 { let v = [1]; if c { let _n = eat(take v); } v.len() }' \
@@ -270,14 +270,14 @@ reject after_else 'fn f(c: bool) -> u64 { let v = [1]; if c { return 1; } else {
     3 "$moved" AFFINE_USE_AFTER_MOVE
 reject after_and 'fn f(c: bool) -> u64 { let v = [1]; if c && eat(take v) == 1 { return 1; } v.len() }' \
     3 "$moved" AFFINE_USE_AFTER_MOVE
-reject receiver 'fn f() { let mut v = [1]; v.set(0, eat(take v)); }' 3 "$moved" MVS_ALIASING_VIOLATION
-reject index 'fn f() -> u64 { let v = [1]; v[eat(take v) - 1] }' 3 "$moved" MVS_ALIASING_VIOLATION
+reject receiver 'fn f() { let mut v = [1]; v.set(0, eat(take v)); }' 3 "$alias" MVS_ALIASING_VIOLATION
+reject index 'fn f() -> u64 { let v = [1]; v[eat(take v) - 1] }' 3 "$alias" MVS_ALIASING_VIOLATION
 reject loop 'fn f() { let v = [1]; let mut i: u64 = 0; while i < 2 { i += eat(take v); } }' \
-    3 'cannot move the outer vector' AFFINE_USE_AFTER_MOVE
+    3 'still uses' AFFINE_USE_AFTER_MOVE
 reject loop_break 'fn f() -> u64 { let v = [1]; while true { let _n = eat(take v); break; } v.len() }' \
-    3 'cannot move the outer vector' AFFINE_USE_AFTER_MOVE
+    3 'still uses' AFFINE_USE_AFTER_MOVE
 reject loop_guard 'fn f() { let v = [1]; while eat(take v) == 2 { } }' \
-    3 'condition cannot move a vector' AFFINE_USE_AFTER_MOVE
+    3 'still uses' AFFINE_USE_AFTER_MOVE
 
 reject twice 'fn f() -> u64 { let v = [1]; two(take v, 1, take v) }' 3 "$moved" AFFINE_USE_AFTER_MOVE
 both='fn both(mut a: Vec<u64>, b: Vec<u64>) -> u64 { a.push(1); b.len() }'
@@ -290,15 +290,15 @@ fn f() { let mut v = [1]; b(mut v, mut v); }' 3 "$alias" MVS_ALIASING_VIOLATION
 reject shared_take 'fn b(a: Vec<u64>, n: u64) -> u64 { a.len() + n }
 fn f() -> u64 { let v = [1]; b(v, eat(take v)) }' 3 "$alias" MVS_ALIASING_VIOLATION
 
-reject no_take 'fn f() -> u64 { let v = [1]; eat(v) }' 3 'with `take`' AFFINE_MISSING_TAKE
-reject no_take_new 'fn f() -> u64 { eat([1]) }' 3 'with `take`' AFFINE_MISSING_TAKE
+reject no_take 'fn f() -> u64 { let v = [1]; eat(v) }' 3 'requires `take`' AFFINE_MISSING_TAKE
+reject no_take_new 'fn f() -> u64 { eat([1]) }' 3 'requires `take`' AFFINE_MISSING_TAKE
 reject no_mut 'fn f() -> u64 { let mut v = [1]; grow(v, 1) }' 3 'with `mut`' MVS_MISSING_MUT
 reject immutable 'fn f() -> u64 { let v = [1]; grow(mut v, 1) }' 3 'immutable binding' MVS_IMMUTABLE_BORROW_AS_MUT
 reject result_immutable 'fn f() { let v = same(take [1]); v.push(1); }' 3 'immutable binding' IMMUTABLE_MUTATION
-reject take_borrowed 'fn f(v: Vec<u64>) -> u64 { eat(take v) }' 3 'cannot move the borrowed vector' MVS_MOVE_FROM_BORROW
-reject take_lent 'fn f(mut v: Vec<u64>) -> u64 { eat(take v) }' 3 'cannot move the borrowed vector' MVS_MOVE_FROM_BORROW
-reject return_borrowed 'fn f(v: Vec<u64>) -> Vec<u64> { v }' 3 'cannot return the borrowed vector' MVS_BORROW_ESCAPE_RETURN
-reject return_lent 'fn f(mut v: Vec<u64>) -> Vec<u64> { return v; }' 3 'cannot return the borrowed vector' MVS_BORROW_ESCAPE_RETURN
+reject take_borrowed 'fn f(v: Vec<u64>) -> u64 { eat(take v) }' 3 'cannot move the borrowed parameter' MVS_MOVE_FROM_BORROW
+reject take_lent 'fn f(mut v: Vec<u64>) -> u64 { eat(take v) }' 3 'cannot move the borrowed parameter' MVS_MOVE_FROM_BORROW
+reject return_borrowed 'fn f(v: Vec<u64>) -> Vec<u64> { v }' 3 'cannot move the borrowed parameter' MVS_BORROW_ESCAPE_RETURN
+reject return_lent 'fn f(mut v: Vec<u64>) -> Vec<u64> { return v; }' 3 'cannot move the borrowed parameter' MVS_BORROW_ESCAPE_RETURN
 reject scalar_mut 'fn f(mut n: u64) { n += 1; }' 2 'only Vec<u64> parameters may be `mut`' accepted
 reject outer_arena 'fn f() { let mut v = [1]; arena { let _n = grow(mut v, 1); } }' 3 'outside of the `arena`' accepted
 
