@@ -51,7 +51,7 @@ const FORMS: &[(&str, u64)] = &[
         234,
     ),
     (
-        "let mut v = mk(3); let mut s = 0; for p in v { v[2] = new P { a: C, n: 9 }; v.push(p); s = s * 10 + k(p.a) + p.n; } s * 100 + at(v, 2)",
+        "let mut v = mk(3); let mut s = 0; for p in v { v[2] = new P { a: C, n: 9 }; s = s * 10 + k(p.a) + p.n; } s * 100 + at(v, 2)",
         23439,
     ),
     (

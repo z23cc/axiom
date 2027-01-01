@@ -168,7 +168,13 @@ impl Checker<'_> {
         env: &mut BTreeMap<String, VarInfo>,
         in_contract: bool,
     ) -> TypeExpr {
+        // The library calls the methods of a program's own `Option`, which only the program sees.
+        let of_library = |f: &FnDef| {
+            let origin = f.origin_module.as_deref();
+            origin.is_some_and(|name| name.starts_with("<stdlib>"))
+        };
         if target_fn.is_priv
+            && !(of_library(f) && !of_library(target_fn))
             && !Self::same_module(&f.origin_module, &target_fn.origin_module)
             // `DUPLICATE_METHOD` says what is wrong, and the call could mean the other one.
             && !self.redefined.contains(call_name)

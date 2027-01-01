@@ -1,6 +1,7 @@
 //! Full-SSA builtin/stdlib method & instance method lowering.
 
 use super::*;
+use crate::opt::shorthand::{Demand, demand};
 use crate::verify::builtins::TEXT;
 use crate::verify::expr_ty::{
     converts_to_elem, only_counts, vec_elem_arg, vec_elem_ty, word_vec_elem, wrong_elem_in_closure,
@@ -41,6 +42,38 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         span: Span,
     ) -> ValueId {
         self.emit_rt(callee, args, TypeExpr::Bool, span)
+    }
+
+    /// Stops the program if an argument of an operation of `Str` is wrong.
+    fn require_argument(
+        &mut self,
+        demand: Demand,
+        args: &[CallArg],
+        values: &[ValueId],
+        span: Span,
+    ) {
+        let (Demand::Pattern(nth) | Demand::Byte(nth)) = demand;
+        // An optimization can write out more values than the program.
+        match &args[nth].expr {
+            Expr::StrLit(text, _) if !text.is_empty() => return,
+            Expr::IntLit(0..=255, _) => return,
+            _ => {}
+        }
+        let (op, value, limit) = match demand {
+            Demand::Pattern(_) => {
+                let text = &[values[nth]];
+                let len = self.emit_rt("axiom_str_len", text, TypeExpr::U64, span);
+                (BinOp::Gt, len, 0)
+            }
+            Demand::Byte(_) => {
+                let byte = self.coerce(values[nth], &TypeExpr::U64, span);
+                (BinOp::Le, byte, 255)
+            }
+        };
+        let limit = self.emit_ty(TypeExpr::U64, SsaOp::ConstInt(limit), span);
+        let cond = self.binary(&TypeExpr::Bool, op, value, limit, span);
+        let fault = Fault::Assertion;
+        self.emit_ty(TypeExpr::Unit, SsaOp::Assert { cond, fault }, span);
     }
 
     /// An operation of `TEXT`. The runtime takes a start and a length. If the end is before the
@@ -360,7 +393,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 self.emit_ty(TypeExpr::Unit, SsaOp::Print { args: pvals }, span);
                 return Ok(self.emit_unit(span));
             }
-            ("Clock", "now") => {
+            ("Clock", "unix_seconds") => {
                 return Ok(self.emit_ty(TypeExpr::U64, SsaOp::GlobalClockNow, span));
             }
             ("Rand", "next_u64") => {
@@ -425,12 +458,16 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             eval_args.push(self.lower_expr(&a.expr, env)?);
         }
 
+        if let Some(demand) = demand(method).filter(|_| receiver == "Str") {
+            self.require_argument(demand, args, &eval_args, span);
+        }
+
         // Static runtime methods
         if let (Some(elem), "new" | "with_capacity") = (self.wide_elem(receiver), method) {
             return self.lower_wide_vec_new(receiver, &elem, eval_args.first().copied(), span);
         }
         let static_res = match (receiver, method) {
-            ("Clock", "elapsed_us") => {
+            ("Clock", "monotonic_us") => {
                 Some(self.emit_rt("axiom_timer_us", &[], TypeExpr::U64, span))
             }
             ("Str", "len") => Some(self.emit_rt("axiom_str_len", &eval_args, TypeExpr::U64, span)),
@@ -512,21 +549,25 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 Some(self.emit_rt_bool_i8("axiom_str_slice_eq", &eval_args, span))
             }
             (TEXT, _) => self.lower_text_method(method, &eval_args, span),
-            ("Clock", "now_ms") => {
+            ("Clock", "monotonic_ms") => {
                 Some(self.emit_rt("axiom_time_now_ms", &[], TypeExpr::U64, span))
             }
-            ("Clock", "now_ns") => {
+            ("Clock", "monotonic_ns") => {
                 Some(self.emit_rt("axiom_time_now_ns", &[], TypeExpr::U64, span))
             }
-            ("Fs", "read_text") => {
-                Some(self.emit_rt("axiom_fs_read_text", &eval_args, TypeExpr::Str, span))
+            ("Fs", "__read_text") | ("Io", "__env") => {
+                let callee = match receiver {
+                    "Fs" => "axiom_fs_find_text",
+                    _ => "axiom_io_find_env",
+                };
+                let texts = TypeExpr::Named("Vec<str>".into());
+                Some(self.emit_rt(callee, &eval_args, texts, span))
             }
             ("Fs", "write_text") => {
                 Some(self.emit_rt_bool_i64("axiom_fs_write_text", &eval_args, span))
             }
             ("Io", "argc") => Some(self.emit_rt("axiom_io_argc", &[], TypeExpr::U64, span)),
             ("Io", "arg") => Some(self.emit_rt("axiom_io_arg", &eval_args, TypeExpr::Str, span)),
-            ("Io", "env") => Some(self.emit_rt("axiom_io_env", &eval_args, TypeExpr::Str, span)),
             ("Io", "exit") => Some(self.emit_rt("axiom_io_exit", &eval_args, TypeExpr::Unit, span)),
             ("Io", "read_file") => {
                 Some(self.emit_rt("axiom_io_read_file", &eval_args, TypeExpr::Str, span))
@@ -983,7 +1024,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             ))
                         }
                         "wrapping_sum" => Ok(self.emit_rt("axiom_vec_sum", &[h], elem, span)),
-                        "bytes" => Ok(self.emit_rt("axiom_vec_bytes", &[h], TypeExpr::U64, span)),
+                        "byte_size" => {
+                            Ok(self.emit_rt("axiom_vec_bytes", &[h], TypeExpr::U64, span))
+                        }
                         "reserve" => {
                             let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
                             Ok(self.emit_rt("axiom_vec_reserve", &[h, cap], TypeExpr::Unit, span))
@@ -1075,7 +1118,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                                 span,
                             ))
                         }
-                        "bytes" => Ok(self.emit_rt("axiom_vec_bytes", &[h], TypeExpr::U64, span)),
+                        "byte_size" => {
+                            Ok(self.emit_rt("axiom_vec_bytes", &[h], TypeExpr::U64, span))
+                        }
                         "reserve" => {
                             let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
                             Ok(self.emit_rt("axiom_vec_reserve", &[h, cap], TypeExpr::Unit, span))
@@ -1121,7 +1166,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         "__copy_utf8" => {
                             Ok(self.emit_rt("axiom_vec_u8_copy_utf8", &[h], TypeExpr::Str, span))
                         }
-                        "bytes" => {
+                        "byte_size" => {
                             Ok(self.emit_rt("axiom_vec_u8_bytes", &[h], TypeExpr::U64, span))
                         }
                         "reserve" => {
@@ -1164,7 +1209,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         "len" => Ok(self.emit_rt("axiom_vec_f32_len", &[h], TypeExpr::U64, span)),
                         "pop" => Ok(self.emit_rt("axiom_vec_f32_pop", &[h], TypeExpr::F64, span)),
                         "sum" => Ok(self.emit_rt("axiom_vec_f32_sum", &[h], TypeExpr::F64, span)),
-                        "bytes" => {
+                        "byte_size" => {
                             Ok(self.emit_rt("axiom_vec_f32_bytes", &[h], TypeExpr::U64, span))
                         }
                         "reserve" => {

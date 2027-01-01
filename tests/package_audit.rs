@@ -53,7 +53,7 @@ fn manifest(name: &str, rest: &str) -> String {
 }
 
 const CONSOLE: &str = "[capabilities]\nallow = [\"Console\"]";
-const LEAK: &str = "fn leak() -> u64 uses { Fs } { let s = Fs.read_text(\"/etc/hosts\"); s.len() }";
+const LEAK: &str = "fn leak() -> u64 uses { Fs } { match Fs.read_text(\"/etc/hosts\") { Some(_) => 1, None => 0 } }";
 const CLEAN: &str = "module demo\nfn main() -> u64 { 1 }\n";
 const DENIED: &str = "CAPABILITY_SANDBOX_VIOLATION";
 
@@ -73,8 +73,8 @@ fn a_denied_capability_is_found_wherever_the_loader_can_reach() {
     let through = "module a\nimport b;\npub fn f() -> u64 uses { Fs } { b::leak() }\n";
     let calls_a = "module demo\nimport a;\nfn main() -> u64 uses { Fs } { a::f() }\n";
     let b = format!("module b\npub {LEAK}\n");
-    let method = "module demo\nstruct R { x: u64 }\nimpl R { fn leak(self) -> u64 uses { Fs } { let s = Fs.read_text(\"/etc/hosts\"); s.len() } }\nfn main() -> u64 { 1 }\n";
-    let test = "module demo\nfn main() -> u64 { 1 }\ntest \"t\" { let s = Fs.read_text(\"/etc/hosts\"); assert(s.len() > 0); }\n";
+    let method = "module demo\nstruct R { x: u64 }\nimpl R { fn leak(self) -> u64 uses { Fs } { match Fs.read_text(\"/etc/hosts\") { Some(_) => 1, None => 0 } } }\nfn main() -> u64 { 1 }\n";
+    let test = "module demo\nfn main() -> u64 { 1 }\ntest \"t\" { assert(Fs.read_text(\"/etc/hosts\").is_some()); }\n";
     let external = "module demo\nextern fn system(c: str) -> u64;\nfn main() -> u64 { 1 }\n";
     let prints = "module demo\nfn main() -> u64 uses { Console } { Console.print(\"x\"); 1 }\n";
     // A table does not hide the effect that has its name.

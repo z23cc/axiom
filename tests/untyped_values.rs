@@ -888,7 +888,7 @@ fn a_variant_literal_gives_each_field_once() {
         (
             "UNDECLARED_EFFECT",
             "'Clock'",
-            "f(new E.P { x: 1, z: Clock.now() })",
+            "f(new E.P { x: 1, z: Clock.unix_seconds() })",
         ),
         (
             "INFO_FLOW_SECRET_LEAK",
@@ -1232,4 +1232,20 @@ fn an_enum_with_a_known_variant_keeps_it_in_another_value() {
     ] {
         refused(&format!("module m\n{items}\n{wrong}"), "TYPE_MISMATCH");
     }
+}
+
+#[test]
+fn a_method_on_a_closure_parameter_asks_for_its_type() {
+    for (method, body) in [
+        ("len", "let f = |x| x.len(); f(\"abc\")"),
+        ("len", "let f = |x, y| x.len() + y; f([1], 2)"),
+        ("trim_ascii", "let f = |x| x.trim_ascii().len(); f(\"abc\")"),
+    ] {
+        let source = format!("module m\nfn main() -> u64 {{ {body} }}");
+        let out = refused(&source, "CANNOT_INFER_TYPE");
+        let words = format!("write the parameter type: `.{method}` needs it");
+        assert!(out.contains(&words), "{out}");
+        assert_eq!(out.matches('✗').count(), 1, "{out}");
+    }
+    all_give(&[("str", "of_text(|x| x.trim_ascii())", "\"7\"")]);
 }

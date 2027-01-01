@@ -535,14 +535,14 @@ fn checker_rejects_builtin_collisions_and_impure_memoization() {
     for (source, error) in [
         (
             "effect Clock { fn now() -> u64; }
-             fn f() -> u64 uses { Clock } { Clock.now() }",
+             fn f() -> u64 uses { Clock } { Clock.unix_seconds() }",
             Some("RESERVED_SYMBOL"),
         ),
         (
             "struct Clock { a: u64 }
              trait D { fn now() -> u64; }
              impl D for Clock { fn now() -> u64 { 1 } }
-             fn f() -> u64 uses { Clock } { Clock.now() }",
+             fn f() -> u64 uses { Clock } { Clock.unix_seconds() }",
             Some("RESERVED_SYMBOL"),
         ),
         (
@@ -557,7 +557,7 @@ fn checker_rejects_builtin_collisions_and_impure_memoization() {
              trait D { fn now(self) -> u64; }
              impl D for S { fn now(self) -> u64 { 1 } }
              fn f(Clock: S) -> u64 uses { Clock } ensures |r| { r == 1 } {
-                 let d = Clock.now(); if d >= 0 { 1 } else { 2 }
+                 let d = Clock.unix_seconds(); if d >= 0 { 1 } else { 2 }
              }",
             Some("RESERVED_SYMBOL"),
         ),

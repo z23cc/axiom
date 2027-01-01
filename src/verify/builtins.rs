@@ -134,16 +134,20 @@ fn is_offered(op: &Op, owner: &str, family: &str) -> bool {
     if op.module && op.owner == "Vec" && op.name == "zeroed" {
         return matches!(owner, "Vec" | "Vec<u64>" | "Vec<u8>");
     }
-    if !op.module && family == "Vec" && matches!(op.name, "wrapping_sum" | "find") {
+    if !op.module && family == "Vec" && op.name == "wrapping_sum" {
         return word_vec_elem(owner).is_some_and(|ty| ty.is_numeric());
     }
-    !op.name.starts_with("__") && (!op.module || owner == family || op.ret == family)
+    let of_the_library = op.name.starts_with("__") && !op.module;
+    !of_the_library && (!op.module || owner == family || op.ret == family)
 }
 
 pub fn methods(owner: &str, module: bool) -> impl Iterator<Item = &'static Op> + '_ {
     let family = family(owner, module);
     OPS.iter().filter(move |op| {
-        op.module == module && op.owner == family && is_offered(op, owner, family)
+        op.module == module
+            && op.owner == family
+            && !op.name.starts_with("__")
+            && is_offered(op, owner, family)
     })
 }
 
@@ -219,11 +223,12 @@ macro_rules! op {
 pub const OPS: &[Op] = &[
     op!(module "Arena", "freed_bytes", [], "u64", "Mem", false, "Return the number of bytes released by arenas."),
     op!(module "AuditLog", "record", ["..."], "u64", "AuditLog", false, "Record an audit entry and return its sequence number."),
-    op!(module "Channel", "new", ["u64?"], "Channel", "Task", false, "Create a channel. The optional size is ignored."),
-    op!(module "Clock", "now", [], "u64", "Clock", false, "Read the current clock value."),
-    op!(module "Clock", "elapsed_us", [], "u64", "Clock", false, "Read the timer in microseconds."),
+    op!(module "Channel", "new", [], "Channel", "Task", false, "Create a channel. It grows as it needs."),
+    op!(module "Clock", "unix_seconds", [], "u64", "Clock", false, "Read the seconds since 1970-01-01 in UTC."),
+    op!(module "Clock", "monotonic_us", [], "u64", "Clock", false, "Read microseconds since an unspecified start. They never go back."),
     op!(module "Console", "print", ["..."], "unit", "Console", false, "Print a line of space-separated values."),
-    op!(module "Fs", "read_text", ["str"], "Tainted<str>", "Fs", false, "Read a text file as untrusted input."),
+    op!(module "Fs", "read_text", ["str"], "Option<Tainted<str>>", "Fs", false, "Read a text file as untrusted input, or return `None` if it cannot be read."),
+    op!(module "Fs", "__read_text", ["str"], "Vec<str>", "Fs", false, "The text of a file, if it can be read, for `__axiom_fs_read_text`."),
     op!(module "Fs", "write_text", ["str", "str"], "bool", "Fs", false, "Write text to a file and report success."),
     op!(module "Gpu", "matmul_f32", ["u64"], "f64", "Gpu", false, "Return the checksum of a square FP32 matrix product."),
     op!(module "Gpu", "matmul_f16", ["u64"], "f64", "Gpu", false, "Return the checksum of a square FP16 matrix product."),
@@ -238,7 +243,8 @@ pub const OPS: &[Op] = &[
     op!(module "I64", "from_bits", ["u64"], "i64", "", false, "Reinterpret unsigned bits as a signed integer."),
     op!(module "Io", "argc", [], "u64", "Io", false, "Count command-line arguments."),
     op!(module "Io", "arg", ["u64"], "str", "Io", false, "Read a command-line argument by index."),
-    op!(module "Io", "env", ["str"], "str", "Io", false, "Read an environment variable by name."),
+    op!(module "Io", "env", ["str"], "Option<str>", "Io", false, "Read an environment variable by name, or return `None` if it is not set."),
+    op!(module "Io", "__env", ["str"], "Vec<str>", "Io", false, "The value of a variable, if it is set, for `__axiom_io_env`."),
     op!(module "Io", "exit", ["u64"], "unit", "Io", false, "Request process exit with a status code."),
     op!(module "Io", "read_file", ["str"], "str", "Io", false, "Read a file into a string."),
     op!(module "Io", "read_sibling", ["str", "str", "u64", "u64"], "str", "Io", false, "Read a sibling .ax file named by a source offset and length."),
@@ -273,17 +279,17 @@ pub const OPS: &[Op] = &[
     op!(module "Str", "contains", ["str", "str"], "bool", "", false, "Test whether a string contains a substring."),
     op!(module "Str", "concat", ["str", "str"], "str", "", false, "Concatenate two strings."),
     op!(module "Str", "to_u64", ["str"], "u64", "", false, "Parse an unsigned integer from a string."),
-    op!(module "Str", "slice", ["str", "u64", "u64"], "str", "", false, "Extract text between a start byte offset and an exclusive end offset."),
+    op!(module "Str", "slice", ["str", "u64", "u64"], "str", "", false, "Extract text between a start byte offset and an exclusive end offset, which can cut a character in two."),
     op!(module "Str", "trim", ["str"], "str", "", false, "Remove leading and trailing whitespace."),
     op!(module "Str", "starts_with", ["str", "str"], "bool", "", false, "Test whether a string starts with a prefix."),
     op!(module "Str", "ends_with", ["str", "str"], "bool", "", false, "Test whether a string ends with a suffix."),
-    op!(module "Str", "replace", ["str", "str", "str"], "str", "", false, "Replace occurrences of a substring."),
-    op!(module "Str", "split", ["str", "str"], "Vec<str>", "", false, "Split a string at each occurrence of a delimiter."),
+    op!(module "Str", "replace", ["str", "str", "str"], "str", "", false, "Replace occurrences of a substring, which is not empty."),
+    op!(module "Str", "split", ["str", "str"], "Vec<str>", "", false, "Split a string at each occurrence of a delimiter, which is not empty."),
     op!(module "Str", "join", ["Vec<str>", "str"], "str", "", false, "Join strings with a separator."),
     op!(module "Str", "to_lower", ["str"], "str", "", false, "Convert ASCII letters to lowercase."),
     op!(module "Str", "to_upper", ["str"], "str", "", false, "Convert ASCII letters to uppercase."),
     op!(module "Str", "byte_at", ["str", "u64"], "u64", "", false, "Read a byte at an offset."),
-    op!(module "Str", "find_byte", ["str", "u64", "u64"], "i64", "", false, "Find a byte from a starting offset or return -1."),
+    op!(module "Str", "find_byte", ["str", "u64", "u64"], "i64", "", false, "Find a byte of 0 to 255 from a starting offset or return -1."),
     op!(module "Str", "count_byte", ["str", "u64"], "u64", "", false, "Count occurrences of a byte."),
     op!(module "Str", "parse_u64_at", ["str", "u64"], "u64", "", false, "Parse decimal digits at a byte offset."),
     op!(module "Str", "eq_slice", ["str", "u64", "u64", "str"], "bool", "", false, "Compare a slice specified by offset and length with a string."),
@@ -301,8 +307,8 @@ pub const OPS: &[Op] = &[
     op!(module "Tensor", "fill", ["u64", "u64", "f64"], "Tensor", "", false, "Fill a tensor of the given shape with a constant."),
     op!(module "Tensor", "arange", ["u64", "u64"], "Tensor", "", false, "Fill a tensor of the given shape with consecutive values from zero."),
     op!(module "Tensor", "load_gguf", ["str"], "Tensor", "Fs", false, "Load a tensor from a GGUF file."),
-    op!(module "Clock", "now_ms", [], "u64", "Clock", false, "Read the clock in milliseconds."),
-    op!(module "Clock", "now_ns", [], "u64", "Clock", false, "Read the clock in nanoseconds."),
+    op!(module "Clock", "monotonic_ms", [], "u64", "Clock", false, "Read milliseconds since an unspecified start. They never go back."),
+    op!(module "Clock", "monotonic_ns", [], "u64", "Clock", false, "Read nanoseconds since an unspecified start. They never go back."),
     op!(module "U64", "from_bits", ["i64"], "u64", "", false, "Reinterpret signed bits as an unsigned integer."),
     op!(module "Vec", "new", [], "Vec", "", false, "Create an empty vector of unsigned integers."),
     op!(module "Vec", "zeroed", ["u64"], "Vec", "", false, "Create a Vec with the given length and all elements set to zero."),
@@ -328,7 +334,7 @@ pub const OPS: &[Op] = &[
     op!(instance "Vec", "contains", ["T"], "bool", "", false, "Check whether the vector contains the given value."),
     op!(instance "Vec", "slice", ["u64", "u64"], "Vec<T>", "", false, "Copy elements from the start index up to the exclusive end."),
     op!(instance "Vec", "wrapping_sum", [], "T", "", false, "Sum the elements modulo 2^64."),
-    op!(instance "Vec", "bytes", [], "u64", "", false, "Return the byte size of the stored elements."),
+    op!(instance "Vec", "byte_size", [], "u64", "", false, "Return the byte size of the stored elements."),
     op!(instance "Vec", "map", ["Fn"], "Vec<U>", "", false, "Apply a function to each element and collect the results."),
     op!(instance "Vec", "filter", ["Fn"], "Vec<T>", "", false, "Keep the elements that satisfy a predicate."),
     op!(instance "Vec", "fold", ["A", "Fn"], "A", "", false, "Combine the elements with an initial accumulator."),
@@ -336,23 +342,25 @@ pub const OPS: &[Op] = &[
     op!(instance "Vec", "collect", [], "Vec<T>", "", false, "Collect the sequence into a new vector."),
     op!(instance "Vec", "any", ["Fn"], "bool", "", false, "Check whether any element satisfies a predicate."),
     op!(instance "Vec", "all", ["Fn"], "bool", "", false, "Check whether every element satisfies a predicate."),
-    op!(instance "Vec", "find", ["Fn"], "i64", "", false, "Return the first matching value or -1 if none matches."),
+    op!(instance "Vec", "find", ["Fn"], "T", "", false, "Return the first element that satisfies a predicate, or `None` if none does."),
     op!(instance "Vec<f32>", "push", ["f64"], "unit", "", true, "Append one element."),
     op!(instance "Vec<f32>", "get", ["u64"], "f64", "", false, "Return the element at an index, or `None` after the end."),
     op!(instance "Vec<f32>", "set", ["u64", "f64"], "unit", "", true, "Replace the element at an index."),
     op!(instance "Vec<f32>", "len", [], "u64", "", false, "Return the number of elements."),
     op!(instance "Vec<f32>", "reserve", ["u64"], "unit", "", true, "Reserve storage for elements."),
     op!(instance "Vec<f32>", "pop", [], "f64", "", true, "Remove the last element and return it, or `None` if there is none."),
+    op!(instance "Vec<f32>", "find", ["Fn"], "f64", "", false, "Return the first element that satisfies a predicate, or `None` if none does."),
     op!(instance "Vec<f32>", "sum", [], "f64", "", false, "Return the sum of all elements."),
-    op!(instance "Vec<f32>", "bytes", [], "u64", "", false, "Return the byte size of the stored elements."),
+    op!(instance "Vec<f32>", "byte_size", [], "u64", "", false, "Return the byte size of the stored elements."),
     op!(instance "Vec<u8>", "push", ["u64"], "unit", "", true, "Append one element."),
     op!(instance "Vec<u8>", "get", ["u64"], "u64", "", false, "Return the element at an index, or `None` after the end."),
     op!(instance "Vec<u8>", "set", ["u64", "u64"], "unit", "", true, "Replace the element at an index."),
     op!(instance "Vec<u8>", "len", [], "u64", "", false, "Return the number of elements."),
     op!(instance "Vec<u8>", "reserve", ["u64"], "unit", "", true, "Reserve storage for elements."),
     op!(instance "Vec<u8>", "pop", [], "u64", "", true, "Remove the last element and return it, or `None` if there is none."),
+    op!(instance "Vec<u8>", "find", ["Fn"], "u64", "", false, "Return the first element that satisfies a predicate, or `None` if none does."),
     op!(instance "Vec<u8>", "wrapping_sum", [], "u64", "", false, "Sum the elements modulo 2^64."),
-    op!(instance "Vec<u8>", "bytes", [], "u64", "", false, "Return the byte size of the stored elements."),
+    op!(instance "Vec<u8>", "byte_size", [], "u64", "", false, "Return the byte size of the stored elements."),
     op!(instance "Vec<u8>", "__freeze_utf8", [], "str", "", true, "Consume validated UTF-8 bytes as a string for std_bytes."),
     op!(instance "Vec<u8>", "__copy_utf8", [], "str", "", false, "Copy validated UTF-8 bytes into a string for std_bytes."),
     op!(instance "Vec<str>", "push", ["str"], "unit", "", true, "Append one element."),
@@ -361,6 +369,7 @@ pub const OPS: &[Op] = &[
     op!(instance "Vec<str>", "len", [], "u64", "", false, "Return the number of elements."),
     op!(instance "Vec<str>", "reserve", ["u64"], "unit", "", true, "Reserve storage for elements."),
     op!(instance "Vec<str>", "pop", [], "str", "", true, "Remove the last element and return it, or `None` if there is none."),
+    op!(instance "Vec<str>", "find", ["Fn"], "str", "", false, "Return the first element that satisfies a predicate, or `None` if none does."),
     op!(instance "Vec<str>", "sort", [], "unit", "", true, "Sort the elements in ascending order."),
     op!(instance "Vec<str>", "reverse", [], "unit", "", true, "Reverse the elements in place."),
     op!(instance "Vec<str>", "clear", [], "unit", "", true, "Remove all elements."),
@@ -373,19 +382,21 @@ pub const OPS: &[Op] = &[
     op!(instance "Vec<f64>", "len", [], "u64", "", false, "Return the number of elements."),
     op!(instance "Vec<f64>", "reserve", ["u64"], "unit", "", true, "Reserve storage for elements."),
     op!(instance "Vec<f64>", "pop", [], "f64", "", true, "Remove the last element and return it, or `None` if there is none."),
+    op!(instance "Vec<f64>", "find", ["Fn"], "f64", "", false, "Return the first element that satisfies a predicate, or `None` if none does."),
     op!(instance "Vec<f64>", "sort", [], "unit", "", true, "Sort the elements in ascending order."),
     op!(instance "Vec<f64>", "reverse", [], "unit", "", true, "Reverse the elements in place."),
     op!(instance "Vec<f64>", "clear", [], "unit", "", true, "Remove all elements."),
     op!(instance "Vec<f64>", "contains", ["f64"], "bool", "", false, "Check whether the vector contains the given value."),
     op!(instance "Vec<f64>", "slice", ["u64", "u64"], "Vec<f64>", "", false, "Copy elements from the start index up to the exclusive end."),
     op!(instance "Vec<f64>", "sum", [], "f64", "", false, "Return the sum of all elements."),
-    op!(instance "Vec<f64>", "bytes", [], "u64", "", false, "Return the byte size of the stored elements."),
+    op!(instance "Vec<f64>", "byte_size", [], "u64", "", false, "Return the byte size of the stored elements."),
     op!(instance "Vec<T>", "push", ["T"], "unit", "", true, "Append one element."),
     op!(instance "Vec<T>", "get", ["u64"], "T", "", false, "Return the element at an index, or `None` after the end."),
     op!(instance "Vec<T>", "set", ["u64", "T"], "unit", "", true, "Replace the element at an index."),
     op!(instance "Vec<T>", "len", [], "u64", "", false, "Return the number of elements."),
     op!(instance "Vec<T>", "reserve", ["u64"], "unit", "", true, "Reserve storage for elements."),
     op!(instance "Vec<T>", "pop", [], "T", "", true, "Remove the last element and return it, or `None` if there is none."),
+    op!(instance "Vec<T>", "find", ["Fn"], "T", "", false, "Return the first element that satisfies a predicate, or `None` if none does."),
     op!(instance "Map", "set", ["K", "V"], "unit", "", true, "Insert a key and value or replace the existing value."),
     op!(instance "Map", "get", ["K"], "V", "", false, "Return the value for a key, or `None` if it is missing."),
     op!(instance "Map", "get_or", ["K", "V"], "V", "", false, "Return the value for a key or the supplied default."),
@@ -430,16 +441,16 @@ pub const OPS: &[Op] = &[
     op!(instance "str", "len", [], "u64", "", false, "Return the UTF-8 length in bytes."),
     op!(instance "str", "byte_at", ["u64"], "u64", "", false, "Read the byte at an offset, which must be before the end."),
     op!(instance "str", "byte_at_or", ["u64", "u64"], "u64", "", false, "Read the byte at an offset, or return the supplied default behind the end."),
-    op!(instance "str", "slice", ["u64", "u64"], "str", "", false, "Copy the bytes from the start offset up to the exclusive end, as far as the text has them."),
+    op!(instance "str", "slice", ["u64", "u64"], "str", "", false, "Copy the bytes from the start offset up to the exclusive end, as far as the text has them. It can cut a character in two."),
     op!(instance "str", "slice_eq", ["u64", "u64", "str"], "bool", "", false, "Compare the bytes from the start offset up to the exclusive end with a text, without a copy."),
     op!(instance "str", "slices_eq", ["u64", "u64", "u64", "u64"], "bool", "", false, "Compare two byte ranges, each a start offset and an exclusive end."),
     op!(instance "str", "contains", ["str"], "bool", "", false, "Test whether the text contains a substring."),
     op!(instance "str", "starts_with", ["str"], "bool", "", false, "Test whether the text starts with a prefix."),
     op!(instance "str", "ends_with", ["str"], "bool", "", false, "Test whether the text ends with a suffix."),
-    op!(instance "str", "replace", ["str", "str"], "str", "", false, "Replace each occurrence of a substring."),
-    op!(instance "str", "split", ["str"], "Vec<str>", "", false, "Split the text at each occurrence of a delimiter."),
+    op!(instance "str", "replace", ["str", "str"], "str", "", false, "Replace each occurrence of a substring, which is not empty."),
+    op!(instance "str", "split", ["str"], "Vec<str>", "", false, "Split the text at each occurrence of a delimiter, which is not empty."),
     op!(instance "str", "count_byte", ["u64"], "u64", "", false, "Count the occurrences of a byte."),
-    op!(instance "str", "find_byte", ["u64", "u64"], "Option<u64>", "", false, "Find the first offset of a byte, from a start offset on."),
+    op!(instance "str", "find_byte", ["u64", "u64"], "Option<u64>", "", false, "Find the first offset of a byte of 0 to 255, from a start offset on."),
     op!(instance "str", "parse_u64", [], "Option<u64>", "", false, "Read the text as an unsigned decimal number."),
     op!(instance "str", "parse_u64_at", ["u64"], "Option<u64>", "", false, "Read the decimal digits at an offset."),
     op!(instance "str", "trim_ascii", [], "str", "", false, "Remove ASCII whitespace from both ends."),

@@ -171,8 +171,8 @@ fn arena_memory_cannot_be_shared_or_returned() {
         ),
         (
             "",
-            "let c = Channel<str>.new(2); arena { c.send(f\"{6}\"); } c.recv().parse_u64().unwrap_or(0)",
-            "3:71: main — cannot send arena-scoped value (str)",
+            "let c = Channel<str>.new(); arena { c.send(f\"{6}\"); } c.recv().parse_u64().unwrap_or(0)",
+            "3:70: main — cannot send arena-scoped value (str)",
         ),
         (
             "struct P { s: str, n: u64 }",
@@ -181,7 +181,7 @@ fn arena_memory_cannot_be_shared_or_returned() {
         ),
         (
             "",
-            "let c = Channel<u64>.new(2); arena { let s = f\"{6}\"; spawn { c.send(s.parse_u64().unwrap_or(0)); } } c.recv()",
+            "let c = Channel<u64>.new(); arena { let s = f\"{6}\"; spawn { c.send(s.parse_u64().unwrap_or(0)); } } c.recv()",
             "a task cannot use arena-scoped value 's' (str)",
         ),
         (
@@ -252,12 +252,12 @@ fn a_call_cannot_keep_arena_memory() {
         ),
         (
             "fn keep(c: Channel<str>, s: str) uses { Task } { c.send(s); }",
-            "let c = Channel<str>.new(2); arena { keep(c, f\"{6}\"); } c.recv().parse_u64().unwrap_or(0)",
+            "let c = Channel<str>.new(); arena { keep(c, f\"{6}\"); } c.recv().parse_u64().unwrap_or(0)",
             shared,
         ),
         (
             "fn keep(s: str, c: Channel<u64>) uses { Task } { spawn { c.send(s.parse_u64().unwrap_or(0)); } }",
-            "let c = Channel<u64>.new(2); arena { keep(f\"{6}\", c); } c.recv()",
+            "let c = Channel<u64>.new(); arena { keep(f\"{6}\", c); } c.recv()",
             shared,
         ),
         // `drop` runs at the end of the arena, for a string that `p` had from the start or got later.
@@ -340,7 +340,7 @@ fn a_closure_cannot_keep_arena_memory() {
         ),
         // The task can still run when the arena is gone.
         (
-            "fn run(f: fn(u64) -> u64) -> u64 uses { Task } { let c = Channel<u64>.new(1); parallel { spawn { c.send(f(4)); } } c.recv() }",
+            "fn run(f: fn(u64) -> u64) -> u64 uses { Task } { let c = Channel<u64>.new(); parallel { spawn { c.send(f(4)); } } c.recv() }",
             "let mut n = 0; arena { let k = f\"{33}\"; n = run(|x| x + k.parse_u64().unwrap_or(0)); } n",
             "a task cannot use arena-scoped value 'k'",
         ),
@@ -399,8 +399,8 @@ fn what_does_not_point_into_the_arena_can_leave_it() {
             ("let w = [f\"{4}\", f\"{5}\"]; let mut s = \"\"; arena { let e = new Opt.Som { v: w[1] }; s = match e { Opt.Som as b => b.v, Opt.Non => \"\" }; } junk(); s.parse_u64().unwrap_or(0)", 5),
             ("let mut m = Map<u64, str>.new(); m[1] = f\"{42}\"; let mut s = \"\"; arena { s = m.get_or(1, \"7\"); } let mut t = \"\"; arena { t = m.get_or(2, \"7\"); } junk(); s.parse_u64().unwrap_or(0) * 10 + t.parse_u64().unwrap_or(0)", 427),
             // What a task allocates is not in the arena, and neither is a channel.
-            ("let c = Channel<str>.new(2); arena { spawn { c.send(f\"{6}\"); } } junk(); c.recv().parse_u64().unwrap_or(0)", 6),
-            ("let mut c = Channel<u64>.new(1); arena { let d = Channel<u64>.new(4); c = d; } junk(); c.send(7); c.recv()", 7),
+            ("let c = Channel<str>.new(); arena { spawn { c.send(f\"{6}\"); } } junk(); c.recv().parse_u64().unwrap_or(0)", 6),
+            ("let mut c = Channel<u64>.new(); arena { let d = Channel<u64>.new(); c = d; } junk(); c.send(7); c.recv()", 7),
             // Another variable with the same name.
             ("let mut s = \"7\"; let mut n = 0; arena { if n == 0 { let s = f\"{5}\"; n = s.parse_u64().unwrap_or(0); } s = \"8\"; } junk(); n * 10 + s.parse_u64().unwrap_or(0)", 58),
             ("let mut s = \"7\"; let mut n = 0; arena { let mut s = f\"{5}\"; s = f\"{6}\"; n = s.parse_u64().unwrap_or(0); } junk(); n * 10 + s.parse_u64().unwrap_or(0)", 67),
@@ -416,13 +416,13 @@ fn a_closure_can_run_in_an_arena() {
          fn pick(b: bool, f: fn(u64) -> str) -> str { if b { f(1) } else { \"0\" } }
          fn inner(f: fn(u64) -> u64) -> u64 { f(1) }
          fn go(f: fn(u64) -> u64, c: Channel) -> u64 uses { Task } { spawn { c.send(f(1)); } c.recv() }
-         fn run(f: fn(u64) -> u64) -> u64 uses { Task } { let c = Channel<u64>.new(1); parallel { spawn { c.send(f(4)); } } c.recv() }\n",
+         fn run(f: fn(u64) -> u64) -> u64 uses { Task } { let c = Channel<u64>.new(); parallel { spawn { c.send(f(4)); } } c.recv() }\n",
         &[
             ("let mut n = 0; arena { n = fill(4, |x| f\"{x}\"); } n", 10111213),
             ("let k = 3; give(3, |s| s.parse_u64().unwrap_or(0) + k)", 131415),
             ("let mut n = 0; arena { n = pick(true, |x| f\"{x}5\").parse_u64().unwrap_or(0); } n", 15),
             ("let mut n = 0; let g = |x| x + 5; arena { n = inner(g); } n", 6),
-            ("let mut n = 0; let c = Channel.new(2); arena { let k = 4; n = go(|x| x + k, c); } n", 5),
+            ("let mut n = 0; let c = Channel.new(); arena { let k = 4; n = go(|x| x + k, c); } n", 5),
             ("let mut n = 0; arena { let k = 3; n = run(|x| x + k); } n", 7),
         ],
     );

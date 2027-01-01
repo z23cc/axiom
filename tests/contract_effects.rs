@@ -75,10 +75,10 @@ fn reject_predicates(cases: &[&str]) {
 fn contracts_reject_external_operations_even_with_declared_capabilities() {
     reject_predicates(&[
         r#"#Fs.write_text("p", "x")"#,
-        r#"Str.len(sanitize(#Fs.read_text("p"))) >= 0"#,
-        "#Clock.now() >= 0",
+        r#"#Fs.read_text("p").is_some()"#,
+        "#Clock.unix_seconds() >= 0",
         "#Rand.range(0, 5) >= 0",
-        "#Clock.now_ns() >= 0",
+        "#Clock.monotonic_ns() >= 0",
         "#Gpu.softmax(4) >= 0.0",
         "#Mem.live_allocs() >= 0",
         "#c.send(1) == ()",
@@ -112,7 +112,7 @@ fn formatting_an_effectful_expression_is_rejected() {
     // Interpolation currently uses spans relative to the embedded expression.
     let result = check(
         r#"fn t() -> u64 uses { Clock }
-        requires { f"{Clock.now()}".len() > 0 } { 0 }"#,
+        requires { f"{Clock.unix_seconds()}".len() > 0 } { 0 }"#,
     );
     assert!(
         result
@@ -320,8 +320,8 @@ fn a_contract_that_only_observes_is_accepted() {
 #[test]
 fn the_predicate_of_a_type_is_checked_like_a_contract() {
     for predicate in [
-        r#"Str.len(#Fs.read_text("/etc/hosts")) < self"#,
-        "#Clock.now() < self",
+        r#"#Fs.read_text("/etc/hosts").is_some()"#,
+        "#Clock.unix_seconds() < self",
         "#save(self) == self",
         "apply(self, #save) == self",
         "#E.op(self)",
@@ -351,7 +351,7 @@ fn the_predicate_of_a_type_is_checked_like_a_contract() {
 #[test]
 fn an_effect_cannot_have_the_name_of_a_built_in_one() {
     let hidden = r#"effect Fs { }
-        fn main() -> u64 { handle sanitize(Fs.read_text("/etc/hosts")).len() with Fs { } }"#;
+        fn main() -> u64 { handle sanitize(Fs.read_text("/etc/hosts").unwrap_or("")).len() with Fs { } }"#;
     let mut cases = vec![("Fs", hidden.to_owned())];
     for name in [
         "AuditLog", "Clock", "Console", "Ffi", "Fs", "Gpu", "Io", "Mem", "Net", "Out", "Rand",
@@ -443,7 +443,7 @@ fn f() -> u64 uses { Fs }
 fn main() -> u64 uses { Fs } {
     let ok = Fs.write_text("contract_effect_probe.txt", "before");
     let x = f();
-    let after = sanitize(Fs.read_text("contract_effect_probe.txt"));
+    let after = sanitize(Fs.read_text("contract_effect_probe.txt").unwrap_or(""));
     if ok && after == "contract" { x } else { 0 }
 }
 "#;

@@ -120,9 +120,9 @@ fn main() -> u64 {
     v.push(first);
     v.push(-1);
     v.push(-3);
-    let found: Option<i64> = v.find_opt(|x| x < 0);
+    let found: Option<i64> = v.find(|x| x < 0);
     if found.unwrap_or(first) != -1 { return 1; }
-    if v.find_opt(|x| x < -3).is_some() { return 2; }
+    if v.find(|x| x < -3).is_some() { return 2; }
     42
 }
 "#,

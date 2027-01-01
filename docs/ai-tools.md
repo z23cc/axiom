@@ -57,9 +57,8 @@ or a loop with `+`. Floating-point vectors use `v.sum()`.
 
 A vector of `u64`, `i64`, `bool` or `Key<T>` can start a pipeline, including a map
 snapshot. For example, `m.values().filter(|x| x < 0).sum()` on a
-`Map<u64, i64>` adds the negative values as `i64`. Use `any` or `filter` to
-search booleans and keys. Integer `find` returns `-1` on a miss, which is
-ambiguous when `-1` itself can match.
+`Map<u64, i64>` adds the negative values as `i64`. `find` gives the first
+match as an `Option`, and stops the pipeline there.
 
 ## Literals and guarded patterns
 

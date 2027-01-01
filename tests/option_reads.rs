@@ -225,10 +225,69 @@ fn a_read_that_has_no_option_is_refused() {
         let source = format!("module m\nfn f(v: Vec<u64>) {{ {change} }}");
         engines::refused(&source, "IMMUTABLE_MUTATION");
     }
-    let own = "module m
-enum Option<T> { Some { value: T }, None }
-fn main() -> u64 { let v = [1]; v.get(0); 1 }";
-    support::cli(own, &["check"], 2);
+}
+
+#[test]
+fn the_library_works_in_a_program_with_its_own_option_and_result() {
+    // Enums that only have the names.
+    engines::agree_in(
+        "module m
+enum Option { No, Some { x: u64 } }
+enum Result { Won, Lost }
+fn own(o: Option, r: Result) -> u64 {
+    let n = match o { Option.No => 1, Option.Some as s => s.x };
+    match r { Result.Won => n * 10, Result.Lost => n }
+}
+fn main() -> u64 {
+    let v = [5];
+    let bytes = match Bytes.try_from_hex(\"6162\") { Ok(b) => b.len(), Err(_) => 0 };
+    let path = Http.parse_path(\"GET /abc?q=1 HTTP/1.1\").len();
+    let first = match v.get(0) { Some(x) => x, None => 0 };
+    own(new Option.Some { x: 7 }, Result.Won) + bytes * 100 + path * 1000 + first
+}",
+        &[],
+        4275,
+    );
+    // The program's own version of the same enum is the one that the library uses.
+    engines::agree(
+        "module m
+enum Option<X> { None, Some { inner: X } }
+impl<X> Option<X> {
+    fn unwrap_or(self, other: X) -> X { match self { Some(x) => x, None => other } }
+    fn count(self) -> u64 { if self.is_some() { 1 } else { 0 } }
+}
+fn first(v: Vec<u64>) -> Option<u64> { v.get(0) }
+fn main() -> u64 {
+    let mut v = [5, 6];
+    let n = first(v).count() + v.find(|x| x > 7).count() + \"a,b\".find_byte(44, 0).unwrap_or(9);
+    n * 10 + v.pop().unwrap_or(0) + Http.parse_path(\"GET /abc HTTP/1.1\").len()
+}",
+        30,
+    );
+    // An enum with short forms of its own cannot be both. The error is at the enum.
+    for body in [
+        "let v = [1]; v.get(0); 1",
+        "Http.parse_path(\"GET /a HTTP/1.1\").len()",
+    ] {
+        let source = format!(
+            "module m\nenum Option<T> {{ Some {{ value: T }}, None, Later }}\nfn main() -> u64 {{ let o: Option<u64> = Some(1); {body} }}"
+        );
+        let out = engines::refused(&source, "HIDDEN_LIBRARY_ENUM");
+        assert!(out.contains("2:1: Option"), "{out}");
+        assert_eq!(out.matches('✗').count(), 1, "{out}");
+    }
+    // A module that this program imports needs the one of the library.
+    engines::agree_in(
+        "module m
+import lib;
+struct Option { x: u64 }
+fn main() -> u64 { let o = new Option { x: 30 }; lib::first([4]) + o.x }",
+        &[(
+            "lib.ax",
+            "module lib\npub fn first(v: Vec<u64>) -> u64 { v.get(0).unwrap_or(0) }",
+        )],
+        34,
+    );
 }
 
 #[test]

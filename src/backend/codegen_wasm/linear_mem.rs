@@ -193,8 +193,8 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                         if args.len() == 2 => {}
                     "axiom_io_argc" | "axiom_time_now_ns" | "axiom_time_now_ms"
                         if is_wasi && args.is_empty() => {}
-                    "axiom_io_arg" | "axiom_io_env" | "axiom_io_read_file"
-                    | "axiom_fs_read_text"
+                    "axiom_io_arg" | "axiom_io_find_env" | "axiom_io_read_file"
+                    | "axiom_fs_find_text"
                         if is_wasi && args.len() == 1 => {}
                     "axiom_io_exit" if is_wasi && args.len() == 1 => {}
                     "axiom_fs_write_text" if is_wasi && args.len() == 2 => {}

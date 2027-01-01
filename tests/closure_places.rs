@@ -349,7 +349,7 @@ fn parallel_code_cannot_call_a_closure_that_changes_a_container() {
             "5345",
         ),
         (
-            "let v = [1]; let g = |x| v[0] + x; let c = Channel<u64>.new(4); parallel { c.send(g(1)); c.send(g(2)); } c.recv() + c.recv()",
+            "let v = [1]; let g = |x| v[0] + x; let c = Channel<u64>.new(); parallel { c.send(g(1)); c.send(g(2)); } c.recv() + c.recv()",
             "5",
         ),
     ]);

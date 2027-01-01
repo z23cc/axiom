@@ -89,7 +89,7 @@ paths, Git sources and registries.
 ## Track effects through calls
 
 Neither function above needs a `uses` clause. If a helper reads the clock
-with `Clock.now_ms()`, put `uses { Clock }` after its return type and
+with `Clock.monotonic_ms()`, put `uses { Clock }` after its return type and
 declare `Clock` on each caller up to `main`. An import or alias leaves
 that requirement unchanged.
 

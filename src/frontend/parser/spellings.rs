@@ -16,7 +16,7 @@ pub(super) use forms::WholeVariant;
 
 /// What is wrong with an old spelling. The code never changes, also when the warning becomes an
 /// error.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(super) struct Rule {
     code: &'static str,
     message: &'static str,
@@ -34,7 +34,11 @@ macro_rules! rules {
 rules! { false
     BOOL_COMPARE "SYNTAX_BOOL_COMPARE" "write `b` for `b == true`, and `!b` for `b == false`";
     BOOL_MATCH "SYNTAX_BOOL_MATCH" "write an `if` for a `match` of a `bool`";
+    BYTES "SYNTAX_BYTES" "write `byte_size` for `bytes`";
+    CHANNEL_SIZE "SYNTAX_CHANNEL_SIZE" "no argument: a `Channel` has no size";
+    CLOCK_NAME "SYNTAX_CLOCK_NAME" "write `unix_seconds` for `now`, and `monotonic_ms`, `monotonic_ns` and `monotonic_us` for `now_ms`, `now_ns` and `elapsed_us`";
     COMPOUND_ASSIGN "SYNTAX_COMPOUND_ASSIGN" "write `x += y` for `x = x + y`";
+    FIND_OPT "SYNTAX_FIND_OPT" "write `find` for `find_opt`";
     GET_OPT "SYNTAX_GET_OPT" "write `get` for `get_opt`";
     INDEX_SET "SYNTAX_INDEX_SET" "write `v[i] = x` for `v.set(i, x)`";
     LIST_NEW "SYNTAX_LIST_NEW" "write `[]` for a new `Vec`, with a type on the variable";
@@ -73,6 +77,10 @@ rules! { true
     UNIT_VARIANT "SYNTAX_UNIT_VARIANT" "write `E.A` for `new E.A {}`";
 }
 
+/// The rules for what no method or module has any more. The program has an error until it gets the new
+/// name.
+const GONE: [&Rule; 5] = [BYTES, CHANNEL_SIZE, CLOCK_NAME, FIND_OPT, GET_OPT];
+
 /// An old spelling in a source text.
 #[derive(Debug, Clone)]
 pub struct Spelling {
@@ -96,6 +104,9 @@ const ELEMENT: &str = "\u{1}";
 /// The value for which an old spelling is one.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Want {
+    List,
+    /// A list, or what a `map`, a `filter` or a range gives.
+    Pipeline,
     ListOrMap,
     NotMap,
     /// Nothing. Only the type of the elements is open.
@@ -151,6 +162,11 @@ impl Reading {
         self.notes.iter().any(|note| note.site.is_some())
     }
 
+    /// Whether the text has calls that no method or module takes any more.
+    pub fn has_gone(&self) -> bool {
+        self.notes.iter().any(|note| GONE.contains(&note.rule))
+    }
+
     /// The old spellings in `src`, which is the text of this. `sites` has the types of a module that
     /// `self.module` is a part of.
     pub fn spellings(&self, src: &str, sites: &Sites) -> Vec<Spelling> {
@@ -179,6 +195,13 @@ fn place(src: &str, lines: &[usize], range: Range<usize>) -> Span {
         col: src[lines[line - 1]..range.start].chars().count() + 1,
         start: range.start,
         end: range.end,
+    }
+}
+
+impl Spelling {
+    /// Whether the program has an error until it gets the new spelling.
+    pub(crate) fn is_gone(&self) -> bool {
+        GONE.iter().any(|rule| rule.code == self.code)
     }
 }
 
@@ -220,9 +243,15 @@ impl Note {
             // No code of the program, or an array.
             (_, None) => return None,
             (_, Some(None)) => (self.edits.clone(), false),
-            (Want::ListOrMap | Want::NotMap, Some(Some(Holds::List(_))))
+            (
+                Want::List | Want::Pipeline | Want::ListOrMap | Want::NotMap,
+                Some(Some(Holds::List(_))),
+            )
+            | (Want::Pipeline, Some(Some(Holds::Pipeline)))
             | (Want::ListOrMap, Some(Some(Holds::Map)))
-            | (Want::NotMap, Some(Some(Holds::Other))) => (self.edits.clone(), true),
+            | (Want::NotMap, Some(Some(Holds::Pipeline | Holds::Other))) => {
+                (self.edits.clone(), true)
+            }
             _ => return None,
         })
     }

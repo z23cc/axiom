@@ -4,7 +4,7 @@ use crate::temp;
 use std::{fs, process::Command};
 
 const BAD_RETURN: &str = "fn bad() -> u64 { true }";
-const BAD_EFFECT: &str = "fn f() -> u64 { let g = |x| Clock.now_ns(); g(1) }";
+const BAD_EFFECT: &str = "fn f() -> u64 { let g = |x| Clock.monotonic_ns(); g(1) }";
 
 fn doc(mode: &str, body: &str, extra: &str, exit: i32) -> String {
     let root = temp::temp_folder();
@@ -88,7 +88,7 @@ fn negative_modes_recognize_inference_comptime_and_send_errors() {
     );
     doc(
         "effect_fail,expected=COMPTIME_IMPURE",
-        "fn bad() -> u64 uses { Clock } { comptime(Clock.now_ns()) }",
+        "fn bad() -> u64 uses { Clock } { comptime(Clock.monotonic_ns()) }",
         "",
         0,
     );

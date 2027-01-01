@@ -651,7 +651,7 @@ fn an_exit_stays_in_the_code_of_its_loop() {
                 "a block of another tier",
             ),
             (
-                "fn f() -> u64 uses { Task } { let c = Channel<u64>.new(9); for k in 0..3 { spawn { if k == 1 { continue; } c.send(k); } } Task.join_all(); c.len() }",
+                "fn f() -> u64 uses { Task } { let c = Channel<u64>.new(); for k in 0..3 { spawn { if k == 1 { continue; } c.send(k); } } Task.join_all(); c.len() }",
                 "a task",
             ),
         ],
@@ -717,7 +717,7 @@ fn a_jump_inside_of_its_code_runs() {
             20,
         ),
         (
-            "let c = Channel<u64>.new(9); for k in 0..3 { spawn { if k == 1 { return; } c.send(k); } } Task.join_all(); c.len()",
+            "let c = Channel<u64>.new(); for k in 0..3 { spawn { if k == 1 { return; } c.send(k); } } Task.join_all(); c.len()",
             2,
         ),
     ];

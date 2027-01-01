@@ -343,9 +343,9 @@ fn each_of_the_two_measured_runs_has_a_time_limit_of_its_own() {
     // `profile_mem` runs it once in the worker and once as a process. Both take 3.4 s together.
     let slow = "module m
 fn main() -> u64 uses { Clock } {
-    let start = Clock.elapsed_us();
+    let start = Clock.monotonic_us();
     let mut i: u64 = 0;
-    while Clock.elapsed_us() - start < 1700000 { i +%= 1; }
+    while Clock.monotonic_us() - start < 1700000 { i +%= 1; }
     7
 }";
     let mut mcp = Mcp::start();

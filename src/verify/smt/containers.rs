@@ -591,7 +591,7 @@ impl SmtBuilder<'_> {
                 };
                 match (method, args) {
                     ("clear", []) => Some((SymVal::Unit, with(arr, "0".into()))),
-                    ("bytes", []) => {
+                    ("byte_size", []) => {
                         let size = match ty_name.as_str() {
                             "Vec<u8>" => len,
                             "Vec<f32>" => format!("(* {len} 4)"),
