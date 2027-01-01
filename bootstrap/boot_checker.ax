@@ -3,6 +3,7 @@ module boot_checker
 import boot_state;
 import boot_subset;
 import boot_diagnostics;
+import boot_loader;
 import boot_lexer;
 import boot_parser;
 
