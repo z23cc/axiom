@@ -47,7 +47,7 @@ fn module_of_prefix(tok: u64, prefix: str) -> u64
     }
     let mut i: u64 = 0;
     while i < Imports.len() {
-        if Imports[i].importer == mi && Str.eq(Imports[i].name, prefix) {
+        if Imports[i].importer == mi && same_text(Imports[i].name, prefix) {
             return Imports[i].target;
         }
         i += 1;

@@ -286,6 +286,10 @@ fn dependency_dir(dir: str, text: str, name: str, child: u64) -> str
     root
 }
 
+fn same_text(a: str, b: str) -> bool {
+    Str.eq_slice(a, 0, Str.len(a), b)
+}
+
 fn mark_import(mi: u64, target: u64)
     uses { LoadedMods, Out }
 {
@@ -335,7 +339,7 @@ fn try_module(path: str, child: u64) -> u64
 {
     let mut i: u64 = 0;
     while i < LoadedMods.len() {
-        if Str.eq(path, LoadedMods[i].path) {
+        if same_text(path, LoadedMods[i].path) {
             return i + 1;
         }
         i += 1;
@@ -438,7 +442,7 @@ fn read_head(mi: u64, file: str)
     let declared = Out.snapshot();
     if mi != 0 && builtin_module(declared) {
         let builtin = path_join("src/stdlib/", declared, ".ax");
-        if !Str.eq(LoadedMods[mi].path, builtin) && !Str.eq(file, Io.read_file(builtin)) {
+        if !same_text(LoadedMods[mi].path, builtin) && !same_text(file, Io.read_file(builtin)) {
             refuse_at(name, "this name belongs to the standard library");
         }
     }
@@ -456,7 +460,7 @@ fn add_import(mi: u64, name: str, target: u64, child: u64)
     }
     let mut i: u64 = 0;
     while i < Imports.len() {
-        if Imports[i].importer == mi && Str.eq(Imports[i].name, name) {
+        if Imports[i].importer == mi && same_text(Imports[i].name, name) {
             if Imports[i].target != target {
                 refuse_at(child, "two imports of this module have the same name, give one another name with `as`");
             }
@@ -465,6 +469,14 @@ fn add_import(mi: u64, name: str, target: u64, child: u64)
         i += 1;
     }
     let _i = Imports.insert(mi, name, target);
+}
+
+fn copy_text(text: str, start: u64, end: u64) -> str
+    uses { Out }
+{
+    Out.reset();
+    Out.slice(text, start, end - start);
+    Out.snapshot()
 }
 
 // The end of the word at `at`, which must be a name of the language.
@@ -502,7 +514,7 @@ fn load_imports(mi: u64)
     while Str.eq_slice(text, pos, end - pos, "import") {
         let child = skip_space(text, end);
         end = import_word(text, child);
-        let first = Str.slice(text, child, end);
+        let first = copy_text(text, child, end);
         let mut full = first;
         let mut rest = "";
         let mut short = first;
@@ -510,7 +522,7 @@ fn load_imports(mi: u64)
         while Str.eq_slice(text, next, 2, "::") {
             let part = skip_space(text, next + 2);
             end = import_word(text, part);
-            short = Str.slice(text, part, end);
+            short = copy_text(text, part, end);
             if Str.len(rest) > 0 {
                 rest = path_join(rest, "/", short);
             } else {
@@ -522,7 +534,7 @@ fn load_imports(mi: u64)
         if Str.eq_slice(text, next, skip_name(text, next) - next, "as") {
             let alias = skip_space(text, next + 2);
             end = import_word(text, alias);
-            short = Str.slice(text, alias, end);
+            short = copy_text(text, alias, end);
             next = skip_space(text, end);
         }
         let after = Str.byte_at(text, next);
@@ -533,9 +545,8 @@ fn load_imports(mi: u64)
         mark_import(mi, target);
         add_import(mi, full, target, child);
         add_import(mi, short, target, child);
-        Out.reset();
-        Out.slice(State[0].text, LoadedMods[target].name_start, LoadedMods[target].name_len);
-        add_import(mi, Out.snapshot(), target, child);
+        let at = LoadedMods[target].name_start;
+        add_import(mi, copy_text(State[0].text, at, at + LoadedMods[target].name_len), target, child);
         pos = skip_space(text, skip_semicolon(text, end));
         end = skip_name(text, pos);
     }

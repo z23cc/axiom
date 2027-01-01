@@ -1,6 +1,7 @@
 module boot_llvm
 
 import boot_state;
+import boot_loader;
 import boot_parser;
 import boot_checker;
 
@@ -718,10 +719,6 @@ fn copies_buffer(nid: u64) -> bool
 {
     (AstNodes[nid].kind == 181 || (AstNodes[nid].kind == 7 && AstNodes[nid].d == 2))
         && same_text(Methods[AstNodes[nid].e].symbol, "axiom_strbuf_as_str")
-}
-
-fn same_text(a: str, b: str) -> bool {
-    Str.eq_slice(a, 0, Str.len(a), b)
 }
 
 fn emit_method_call(nid: u64) -> u64
