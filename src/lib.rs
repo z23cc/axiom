@@ -3,17 +3,16 @@
 pub mod ai;
 pub mod backend;
 pub mod bench;
-mod build_id;
 pub mod cli;
 pub mod doc;
 pub mod frontend;
 pub mod opt;
 pub mod runtime;
 pub mod stdlib;
-pub mod util;
+pub use axiom_rt::util;
 pub mod verify;
 
-pub use build_id::build_id;
+pub use axiom_build_id::build_id;
 
 // Ergonomic flat re-exports so internal modules and tests stay concise.
 pub use ai::{

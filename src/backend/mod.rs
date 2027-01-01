@@ -13,7 +13,7 @@ pub(crate) mod embed_native;
 pub(crate) mod fast;
 pub mod inc_jit;
 pub(crate) mod integer;
-pub mod jit_rt;
+pub use axiom_rt::jit_rt;
 pub(crate) mod layout;
 mod narrow;
 pub mod native_obj;
@@ -22,7 +22,7 @@ pub(crate) mod strbuf_borrow;
 mod table;
 pub mod tier_split;
 mod vec_stream;
-pub mod worker;
+pub use axiom_rt::worker;
 
 /// The runtime function that adds a value of type `ty` to the line of `Console.print`.
 pub(crate) fn console_part(ty: &crate::opt::ssa::SsaType) -> &'static str {

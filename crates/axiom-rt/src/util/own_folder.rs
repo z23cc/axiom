@@ -7,7 +7,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(crate) fn own_user() -> u32 {
+pub fn own_user() -> u32 {
     unsafe extern "C" {
         fn geteuid() -> u32;
     }
@@ -16,7 +16,7 @@ pub(crate) fn own_user() -> u32 {
 }
 
 /// A folder that no other user can read or change. It stays there for the next run.
-pub(crate) fn own_folder() -> Result<PathBuf, String> {
+pub fn own_folder() -> Result<PathBuf, String> {
     let shared = std::env::temp_dir();
     let place = shared.display();
     let unusable = |e| format!("no temporary files in '{place}': {e}");
@@ -50,11 +50,11 @@ fn create(dir: &Path) -> std::io::Result<()> {
 }
 
 /// A new folder for one piece of work. It is removed at the end with all that is in it.
-pub(crate) struct Scratch(PathBuf);
+pub struct Scratch(PathBuf);
 
 impl Scratch {
-    pub(crate) fn new() -> Result<Self, String> {
-        let own = match crate::backend::worker::files() {
+    pub fn new() -> Result<Self, String> {
+        let own = match crate::worker::files() {
             Some(files) => files.to_path_buf(),
             None => own_folder()?,
         };
@@ -62,11 +62,11 @@ impl Scratch {
     }
 
     // Worker startup verifies a direct child of own_folder, even for nested test workers.
-    pub(crate) fn for_worker() -> Result<Self, String> {
+    pub fn for_worker() -> Result<Self, String> {
         Self::under(own_folder()?)
     }
 
-    pub(crate) fn under(own: PathBuf) -> Result<Self, String> {
+    pub fn under(own: PathBuf) -> Result<Self, String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
             let next = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -80,7 +80,7 @@ impl Scratch {
         }
     }
 
-    pub(crate) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.0
     }
 }

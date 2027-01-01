@@ -58,7 +58,7 @@ unsafe extern "C" {
         out: *mut u64,
         text: *mut c_char,
     ) -> i32;
-    pub(super) fn axiom_fault(fault: i32) -> !;
+    pub fn axiom_fault(fault: i32) -> !;
     pub fn malloc(size: usize) -> *mut c_void;
     pub fn free(ptr: *mut c_void);
 
@@ -215,9 +215,9 @@ unsafe extern "C" {
     pub fn axiom_ws_pool_workers() -> u64;
     pub fn axiom_ws_pool_executed() -> u64;
     pub fn axiom_ws_pool_steals() -> u64;
-    pub(crate) fn axiom_thread_work_get(work: *mut *mut c_void);
-    pub(crate) fn axiom_thread_work_set(work: *const *mut c_void);
-    pub(crate) fn ax_scope_stop_servers(scope: *mut c_void);
+    pub fn axiom_thread_work_get(work: *mut *mut c_void);
+    pub fn axiom_thread_work_set(work: *const *mut c_void);
+    pub fn ax_scope_stop_servers(scope: *mut c_void);
     pub fn axiom_net_http_serve_bg(port: u64, body: *const i8) -> u64;
     pub fn axiom_net_http_get(host: *const i8, port: u64, path: *const i8) -> *const i8;
     pub fn axiom_net_http_post(
@@ -258,8 +258,8 @@ unsafe extern "C" {
     // Zero-Leak Deterministic MVS Memory Telemetry & Destructors (v2.0)
     pub fn axiom_mem_live_allocs() -> u64;
     pub fn axiom_mem_freed_allocs() -> u64;
-    pub(crate) fn ax_mem_track_alloc();
-    pub(crate) fn ax_mem_track_free();
+    pub fn ax_mem_track_alloc();
+    pub fn ax_mem_track_free();
     pub fn axiom_vec_drop(v: *mut c_void);
     pub fn axiom_vec_last(v: *mut c_void) -> u64;
     pub fn axiom_vec_retain(v: *mut c_void);
@@ -418,7 +418,7 @@ unsafe extern "C" {
     pub fn axiom_json_doc_get_bool(doc: *mut c_void, key: *const i8) -> u64;
 }
 
-pub(crate) fn format_f64(value: f64) -> String {
+pub fn format_f64(value: f64) -> String {
     let mut buf = [0u8; 400];
     let len = unsafe { axiom_format_f64(value, buf.as_mut_ptr() as *mut c_char, buf.len()) };
     String::from_utf8_lossy(&buf[..len.min(buf.len())]).into_owned()
@@ -428,7 +428,7 @@ pub(crate) fn format_f64(value: f64) -> String {
 /// The JIT owns the buffer of the code until this returns.
 /// The C invocation drains child tasks before returning. The caller
 /// can then unmap its code on both the success and error paths.
-pub(crate) unsafe fn run_code(code: *const c_void) -> Result<u64, JitError> {
+pub unsafe fn run_code(code: *const c_void) -> Result<u64, JitError> {
     unsafe {
         let entry = std::mem::transmute::<*const c_void, extern "C" fn(*mut c_void) -> u64>(code);
         checked_entry(entry, std::ptr::null_mut())

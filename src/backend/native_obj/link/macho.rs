@@ -2,10 +2,9 @@ use super::*;
 use crate::backend::native_obj::sign;
 use crate::sha256::sha256_bytes;
 
-const BASIC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-macos-basic"));
-const SMALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-macos-small"));
-const MAC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-macos"));
-const METAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-metal"));
+use axiom_rt::archive::{
+    FAST_MACOS as MAC, FAST_MACOS_BASIC as BASIC, FAST_MACOS_SMALL as SMALL, FAST_METAL as METAL,
+};
 const PAGE: usize = 16384;
 const SEGMENT: u32 = 0x19;
 const SYMTAB: u32 = 2;

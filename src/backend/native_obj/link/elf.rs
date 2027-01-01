@@ -1,8 +1,8 @@
 use super::*;
 
-const BASIC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-linux-basic"));
-const SMALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-linux-small"));
-const LINUX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-linux"));
+use axiom_rt::archive::{
+    FAST_LINUX as LINUX, FAST_LINUX_BASIC as BASIC, FAST_LINUX_SMALL as SMALL,
+};
 const SECTION: usize = 64;
 const SYMBOL: usize = 24;
 const PROGRAM: usize = 56;

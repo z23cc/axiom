@@ -69,7 +69,7 @@ impl Value {
         }
     }
 
-    pub(crate) fn rpc_id(&self) -> Option<String> {
+    pub fn rpc_id(&self) -> Option<String> {
         match self.get("id")? {
             Self::Null => Some("null".into()),
             Self::String(s) => Some(esc(s)),
@@ -89,7 +89,7 @@ pub fn parse(input: &str) -> Option<Value> {
 }
 
 /// Like `parse`, with nesting up to `depth`. The caller needs a stack for it.
-pub(crate) fn parse_nested(input: &str, depth: usize) -> Option<Value> {
+pub fn parse_nested(input: &str, depth: usize) -> Option<Value> {
     let mut parser = Parser(input);
     let value = parser.value(depth)?;
     parser.space();

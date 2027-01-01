@@ -153,7 +153,7 @@ impl fmt::Display for Value {
 }
 
 /// Whether `args` are what the JSON schema `schema` of a tool wants.
-pub(crate) fn check_fields(schema: &Value, args: &Value) -> Result<(), String> {
+pub fn check_fields(schema: &Value, args: &Value) -> Result<(), String> {
     let Value::Object(given) = args else {
         return Err("the arguments are not an object".into());
     };

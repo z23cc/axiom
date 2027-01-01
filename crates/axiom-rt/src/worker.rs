@@ -117,6 +117,80 @@ enum Turn {
     Quiet,
 }
 
+/// A solver or worker can start while another thread has a descriptor that a new process inherits:
+/// macOS has no `pipe2`, and the C runtime does not mark every file and socket.
+#[cfg(target_os = "macos")]
+pub fn close_inherited_descriptors(command: &mut Command) {
+    /// `struct proc_fdinfo`
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Open {
+        fd: i32,
+        kind: u32,
+    }
+    unsafe extern "C" {
+        fn getpid() -> i32;
+        fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, size: i32) -> i32;
+    }
+    const PROC_PIDLISTFDS: i32 = 1;
+    // The new process must not allocate.
+    let mut list = vec![Open { fd: 0, kind: 0 }; 1024];
+    // SAFETY: these calls are async-signal-safe and only change the new process.
+    unsafe {
+        command.pre_exec(move || {
+            let size = std::mem::size_of_val(&list[..]) as i32;
+            let used = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, list.as_mut_ptr().cast(), size);
+            if used > 0 && used < size {
+                let count = used as usize / std::mem::size_of::<Open>();
+                close_on_exec(list[..count].iter().map(|open| open.fd));
+            } else {
+                close_on_exec(0..MANY);
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn close_inherited_descriptors(command: &mut Command) {
+    unsafe extern "C" {
+        fn syscall(number: i64, ...) -> i64;
+    }
+    const CLOSE_RANGE: i64 = 436;
+    const CLOSE_RANGE_CLOEXEC: i64 = 4;
+    // SAFETY: these calls are async-signal-safe and only change the new process.
+    unsafe {
+        command.pre_exec(|| {
+            // Kernels before 5.11 refuse it.
+            if syscall(CLOSE_RANGE, 3i64, i64::from(u32::MAX), CLOSE_RANGE_CLOEXEC) != 0 {
+                close_on_exec(0..MANY);
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn close_inherited_descriptors(_: &mut Command) {}
+
+/// More descriptors than a process has open.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const MANY: i32 = 1 << 16;
+
+/// Closes these `descriptors`, but not the standard ones, when the new process starts its program.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn close_on_exec(descriptors: impl Iterator<Item = i32>) {
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    const F_SETFD: i32 = 2;
+    const FD_CLOEXEC: i32 = 1;
+    for fd in descriptors.filter(|&fd| fd > 2) {
+        // SAFETY: this changes no memory, and nothing if `fd` is not open.
+        unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) };
+    }
+}
+
 /// A process with everything that it starts and its files. All of it ends with this value.
 struct Group {
     child: Child,
@@ -140,7 +214,7 @@ impl Group {
     fn start(mut command: Command, stdin: Stdio, files: Scratch) -> io::Result<Group> {
         let (output, theirs) = UnixStream::pair()?;
         // Other threads of the server have connections open.
-        crate::verify::z3_pool::close_inherited_descriptors(&mut command);
+        close_inherited_descriptors(&mut command);
         let child = command
             .process_group(0)
             .stdin(stdin)
@@ -423,7 +497,7 @@ static FILES: OnceLock<PathBuf> = OnceLock::new();
 
 /// The folder for the files of this process, when it is a worker. It is removed when the worker is
 /// stopped, too.
-pub(crate) fn files() -> Option<&'static Path> {
+pub fn files() -> Option<&'static Path> {
     FILES.get().map(PathBuf::as_path)
 }
 
@@ -487,7 +561,7 @@ pub fn serve(mut answer: impl FnMut(&str) -> String) -> io::Result<()> {
 }
 
 /// Only called in disposable workers, after loading and checking the program.
-pub(crate) fn sandbox_limits() -> Result<(), String> {
+pub fn sandbox_limits() -> Result<(), String> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     return Err("sandbox resource accounting unavailable".into());
     #[cfg(any(target_os = "linux", target_os = "macos"))]

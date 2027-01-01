@@ -1,3 +1,14 @@
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "crates/axiom-build-id",
+    "crates/axiom-rt",
+]
+
+[workspace.lints.clippy]
+iter_over_hash_type = "warn"
+
 [package]
 autotests = false
 name = "axiom"
@@ -20,12 +31,14 @@ path = "src/lib.rs"
 
 [features]
 default = []
-sqlite = []
+sqlite = ["axiom-rt/sqlite"]
 
-[lints.clippy]
-iter_over_hash_type = "warn"
+[lints]
+workspace = true
 
 [dependencies]
+axiom-build-id = { path = "crates/axiom-build-id" }
+axiom-rt = { path = "crates/axiom-rt" }
 ed25519-dalek = "2.2"
 num-bigint = "0.5"
 num-integer = "0.1"

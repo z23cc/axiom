@@ -82,7 +82,7 @@ pub(crate) fn link_with_inputs(
     fs::write(&object, obj).map_err(|e| format!("writing fast object: {e}"))?;
     let mut cmd = std::process::Command::new("cc");
     cmd.arg(object).args(inputs);
-    crate::backend::codegen_llvm::link_archive(&mut cmd, metal, false)?;
+    axiom_rt::archive::link_archive(&mut cmd, metal, false)?;
     let result = cmd
         .arg("-o")
         .arg(&executable)
