@@ -25,6 +25,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PROVER, CHECKER, LLVM = "boot_prover.ax", "boot_checker.ax", "boot_llvm.ax"
 
+
+
+def stale(version, test):
+    """The places with this property have their present value and not the one of this version."""
+    return (
+        PROVER, "smt_rebind", "smt_slot(version, cur);",
+        f"if Str.byte_at(version, 0) == {ord(version)} && AstNodes[ListItems[cur].node_id].{test} "
+        "{ smt_place(ListItems[cur].node_id); } else { smt_slot(version, cur); }",
+    )
+
+
 # name: (file, function, snippet of it, replacement)
 OWNERSHIP = {
     "use-after-move": (CHECKER, "use_variable", "if SymTab[sy].open == 0 {", "if SymTab[sy].open == 9 {"),
@@ -50,15 +61,17 @@ PROOFS = {
     "requires-of-call": (PROVER, "smt_contract", "smt_conditions(Fns[fi].req_head);", 'Out.str("true");'),
     "taken-argument": (PROVER, "smt_contract", 'smt_slot(" m", value);', 'Out.str(" "); smt_term(value);'),
     # Entry values
-    "old-vector": (PROVER, "smt_old_open", '" o"', '" s"'),
+    "old-vector": stale("o", "kind == 2"),
+    "old-column": stale("o", "kind == 8"),
     # Loops
     "invariant-at-entry": (PROVER, "vc_loop", "    smt_invariants(nid);", '    if probed() == 0 { Out.str("true"); } else { smt_invariants(nid); }'),
     "invariant-at-end": (PROVER, "vc_loop_end", "        smt_invariants(nid);", '        if probed() == 0 { Out.str("true"); } else { smt_invariants(nid); }'),
-    "loop-keeps-variable": (CHECKER, "loop_writes", "if slot < outer_slots", "if slot + 1 < outer_slots"),
-    "loop-keeps-set": (CHECKER, "loop_writes", "if k == 11 || k == 253 || k == 254", "if k == 11 || k == 254"),
-    "loop-keeps-push": (CHECKER, "loop_writes", "if k == 11 || k == 253 || k == 254", "if k == 11 || k == 253"),
+    "loop-keeps-variable": (PROVER, "written_place", "if k == 11 {", "if k == 9999 {"),
+    "loop-keeps-set": (PROVER, "written_place", "if k == 253 || k == 254 {", "if k == 254 {"),
+    "loop-keeps-push": (PROVER, "written_place", "if k == 253 || k == 254 {", "if k == 253 {"),
+    "loop-keeps-column": stale("h", "kind == 8"),
     # Vectors, their elements and counts
-    "push-length": (PROVER, "vc_push", '" 1) (store', '" 0) (store'),
+    "push-length": (PROVER, "smt_new_value", '" 1)"', '" 0)"'),
     "new-vector-length": (PROVER, "smt_term", '"(mkvec 0 blank)"', '"(mkvec 1 blank)"'),
     "contradictory-elements": (PROVER, "smt_vec_sort", "(vdata v) i) 18446744073709551615)", "(vdata v) i) 9)"),
     "count-range": (PROVER, "smt_count_functions", "(<= 0 x len) x 0)", "(< 0 x len) x 0)"),
