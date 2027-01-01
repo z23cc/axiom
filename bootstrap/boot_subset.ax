@@ -291,7 +291,7 @@ fn build_methods()
 //  212 pattern a=value or tag b=variant token c=0 `_`, 1 integer, 2 negative integer, 3 bool, 4 variant
 //  213 method of an Option b=arguments c=0 or the value d=1 is_some,2 is_none,3 unwrap_or
 //      e=slot of the variable if c=0 f=type of the Option
-//  214 U64.from_bits a=operand
+//  214 U64.from_bits or I64.from_bits a=operand
 //  215 variant with fields a=its struct literal c=tag
 //   64 generic function a=module b=type parameter token c=params d=count e=body f=next ty=result
 //      AstNodes[0].a heads the list of templates. The original body is checked but never emitted.
@@ -401,7 +401,7 @@ fn build_constructs()
     construct(211, "a match arm", true, false, false, false);
     construct(212, "a match pattern", true, false, false, false);
     construct(213, "a method of an Option", true, false, false, false);
-    construct(214, "`U64.from_bits`", true, false, false, false);
+    construct(214, "`from_bits`", true, false, false, false);
     construct(215, "an enum variant with fields", true, false, false, false);
     construct(120, "a typestate", true, false, false, false);
     construct(121, "a typestate state", true, false, false, false);

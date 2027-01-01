@@ -338,7 +338,7 @@ test named {
     let signed: i64 = 3;
     let flag: bool = same(true);
     for i in 0..3 { assert(i < 3); }
-    assert_eq(signed, same(3));
+    assert_eq(signed, 3);
     assert_eq("a", "b");
     assert_eq(Side.Left, Side.Right);
     if flag { return; }
@@ -385,7 +385,7 @@ fn first(c: bool, i: i64) -> i64 { let x = if c { 0 - 7 } else { i }; x }
 fn second(c: bool, i: i64) -> i64 { let x = if c { i } else { 0 - 7 }; x }
 fn typed(c: bool) -> i64 { let x: i64 = if c { 2 } else { 0 - 7 }; x }
 fn tail(c: bool) -> i64 { if c { 2 } else { 0 - 7 } }
-fn bits(c: bool, i: i64, u: u64) -> i64 { let x = if c { u } else { i }; x }
+fn bits(c: bool, i: i64, u: u64) -> i64 { let x = if c { I64.from_bits(u) } else { i }; x }
 fn nested(c: bool, i: i64) -> i64 {
     i + if c { if i < 0 { 0 - 1 } else { 4 } } else { match c { true => 1, false => 0 - 7 } }
 }

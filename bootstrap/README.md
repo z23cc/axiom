@@ -241,7 +241,7 @@ reports such functions as UNPROVEN.
 An Option can hold a named struct, a `u64`, an `i64`, a `bool` or a `str`.
 Option variables have the methods `is_some`, `is_none` and `unwrap_or`. A match
 on an Option or a Result can end with a `_` arm, and its arms can be calls
-without a value. `U64.from_bits` reinterprets an `i64`. The prover supports
+without a value. `U64.from_bits` reinterprets an `i64`, and `I64.from_bits` a `u64`. The prover supports
 matches on Options of records and Results of records. It reports Options of
 other types and enums as unsupported.
 

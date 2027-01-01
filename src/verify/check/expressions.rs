@@ -207,7 +207,12 @@ impl Checker<'_> {
     /// Refuses `expr`, which has the type `from`, in a place for a `to`.
     pub(super) fn refuse_sign(&mut self, expr: &Expr, (from, to): (&str, &str), f: &FnDef) {
         let (text, module) = (fmt::format_expr(expr), to.to_uppercase());
-        let message = format!("`{text}` has the type {from}, and this place needs {to}");
+        // A block takes more than one line.
+        let (what, text) = match text.contains('\n') {
+            true => ("this value".to_string(), "value".to_string()),
+            false => (format!("`{text}`"), text),
+        };
+        let message = format!("{what} has the type {from}, and this place needs {to}");
         let advice = match to {
             "i64" => "a number above I64.MAX becomes negative",
             _ => "a negative number becomes a large one",

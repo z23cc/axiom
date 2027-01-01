@@ -411,6 +411,7 @@ fn check_module_linked(m: &Module, previous: Option<&Module>) -> CheckResult {
                 "CONCURRENT_",
                 "DATA_RACE_",
                 "IMMUTABLE_",
+                "CONTAINER_",
                 "UNSUPPORTED_MAP_KEY",
                 "UNDECLARED_EFFECT",
             ]

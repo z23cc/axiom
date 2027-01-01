@@ -1343,7 +1343,7 @@ fn check_method(nid: u64) -> u64
     if sy1 != 0 {
         return check_variable_method(nid, sy1 - 1);
     }
-    if tok_is(tok, "U64") {
+    if tok_is(tok, "U64") || (tok_is(tok, "I64") && type_code(tok) == 0) {
         return check_from_bits(nid);
     }
     let ty = type_code(tok);
@@ -2113,9 +2113,15 @@ fn check_from_bits(nid: u64) -> u64
 {
     let tok = AstNodes[nid].tok;
     if !tok_is(AstNodes[nid].a, "from_bits") || AstNodes[nid].c != 1 || type_code(tok) != 0 || item_of(tok, 12) != 0 {
-        refuse(tok, "only `U64.from_bits` with one i64 argument is in the self-hosted subset");
+        refuse(tok, "only `from_bits` with one argument is in the self-hosted subset");
     }
     let value = ListItems[AstNodes[nid].b].node_id;
+    AstNodes[nid].kind = 214;
+    AstNodes[nid].a = value;
+    if tok_is(tok, "I64") {
+        check_expr_type(value, 2);
+        return 7;
+    }
     if check_expr(value) == 2 {
         as_signed(value, false);
         if AstNodes[value].kind != 1 {
@@ -2124,8 +2130,6 @@ fn check_from_bits(nid: u64) -> u64
     } else {
         check_type(AstNodes[value].tok, AstNodes[value].ty, 7);
     }
-    AstNodes[nid].kind = 214;
-    AstNodes[nid].a = value;
     2
 }
 
