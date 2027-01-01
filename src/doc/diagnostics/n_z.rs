@@ -187,6 +187,11 @@ pub(super) const ENTRIES: &[Entry] = &[
         "Apply the quick fix or run `axiom fix --syntax --write`.",
     ),
     Entry::new(
+        "SYNTAX_PRIV",
+        "An old spelling: leave out `priv`. Everything without `pub` is private.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
         "SYNTAX_RANGE_NEW",
         "An old spelling: write `(a..b)` for `Range.new(a, b)`.",
         "Apply the quick fix or run `axiom fix --syntax --write`.",

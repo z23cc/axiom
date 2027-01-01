@@ -64,12 +64,9 @@ of every changed program before and after.
 
 ## Visibility
 
-`axiom fix <dir> --visibility` prepares sources for a language in which
-everything is private without `pub`. Name the folder with every program that
-uses the modules. Items, methods and struct fields that another module uses
-get `pub`, a module at a time, and an unused `pub` on a method or field goes.
-Every program keeps its meaning under the rules of today, so a `priv` that
-still hides something stays and is listed. Columns, the fields of variants and
+Everything without `pub` is private. `axiom fix <dir> --visibility` takes the
+`pub` off a method or field that no other module uses. Name the folder with every
+program that uses the modules. Columns, the fields of variants and
 the methods of traits follow what they belong to, and `main` needs no `pub`.
 
 The standard library and a package without `main` keep what they offer now.

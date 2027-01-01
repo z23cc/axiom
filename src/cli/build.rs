@@ -1088,7 +1088,7 @@ fn build_library(
             .ok_or_else(|| format!("unknown export '{name}': expected a defined function"))?;
         if name == "main" || function.is_priv || !function.type_params.is_empty() {
             return Err(format!(
-                "cannot export '{name}': expected a non-private, non-generic function other than main"
+                "cannot export '{name}': expected a `pub`, non-generic function other than main"
             ));
         }
         // Foreign callers cannot discharge the assumptions used to verify this body.

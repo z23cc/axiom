@@ -25,7 +25,7 @@ pub extern fn proc_release(child: Ptr);
 
 // --- Auto-Synthesized Zero-Leak RAII Handle Wrappers (`impl Drop`) ---
 pub struct ProcChild {
-    priv raw: Ptr,
+    raw: Ptr,
 }
 
 impl Drop for ProcChild {

@@ -13,7 +13,7 @@ module std_tokenizer
 /// assert_eq(ids[1], 0);
 /// ```
 pub struct Tokenizer {
-    priv vocab: Vec<str>,
+    vocab: Vec<str>,
 }
 
 impl Tokenizer {

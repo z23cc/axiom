@@ -99,7 +99,7 @@ pub(crate) fn modules<'a>(
         let comments = |line: usize, offset: usize| {
             // A comment belongs only to the first declaration on the next line.
             let start = line.checked_sub(1).map_or(0, |prev| starts[prev]);
-            if !matches!(source[start..offset].trim(), "" | "pub" | "priv") {
+            if !matches!(source[start..offset].trim(), "" | "pub") {
                 return Vec::new();
             }
             let mut docs: Vec<_> = lines[..line]
@@ -229,7 +229,7 @@ pub(crate) fn modules<'a>(
                 let line = span.line;
                 let mut index = line - 1;
                 let mut offset = span.start;
-                if index > 0 && matches!(lines[index - 1].trim(), "pub" | "priv") {
+                if index > 0 && lines[index - 1].trim() == "pub" {
                     index -= 1;
                     offset = index.checked_sub(1).map_or(0, |prev| starts[prev]);
                 }

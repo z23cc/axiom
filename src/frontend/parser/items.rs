@@ -1,6 +1,6 @@
 //! Top-level module and item parsing (`struct`, `table`, `enum`/`typestate`, `trait`, `impl`, `fn`, `extern fn`, `effect`, `test`).
 
-use super::{DistinctNames, ParseError, Parser, spellings};
+use super::{DistinctNames, ParseError, Parser, VisibilityRule, spellings};
 use crate::ast::*;
 use crate::lexer::TokenKind;
 
@@ -140,7 +140,7 @@ impl Parser {
             if let Some(ranges) = &mut ranges {
                 ranges.push(start..self.tokens[self.pos - 1].span.end);
             }
-            let is_priv = self.is_priv(vis);
+            let is_priv = self.is_priv(vis, false);
             if let Some(sym) = item_top_symbol_name(&item) {
                 if vis == 1 {
                     public_symbols.insert(sym);
@@ -193,14 +193,27 @@ impl Parser {
     fn parse_member_visibility(&mut self, follows: bool) -> bool {
         let vis = self.visibility();
         if vis != 0 {
-            self.bump();
+            self.bump_visibility(vis);
         }
-        self.is_priv(vis) && !(follows && vis == 0)
+        self.is_priv(vis, follows)
     }
 
-    /// Whether a declaration with this `visibility` is private in itself.
-    fn is_priv(&self, vis: u8) -> bool {
-        vis == 2 || vis == 0 && self.rule == super::VisibilityRule::PrivateByDefault
+    fn bump_visibility(&mut self, vis: u8) -> Span {
+        let span = self.bump().span;
+        if vis == 2 && self.rule == VisibilityRule::PrivateByDefault {
+            let word = span.start..self.peek().span.start;
+            self.old(spellings::PRIV, [(word, "")]);
+        }
+        span
+    }
+
+    /// Whether a declaration with this `visibility` is private in itself. One that `follows` is as
+    /// visible as what it belongs to.
+    fn is_priv(&self, vis: u8, follows: bool) -> bool {
+        match self.rule {
+            VisibilityRule::Mixed => vis == 2,
+            VisibilityRule::PrivateByDefault => vis != 1 && !follows,
+        }
     }
 
     /// Returns `(vis, item)` with the `visibility` of the item.
@@ -214,7 +227,7 @@ impl Parser {
         let vis = self.visibility();
         if vis != 0 {
             let name = if vis == 1 { "`pub`" } else { "`priv`" };
-            modifiers.add("visibility", name.into(), self.bump().span)?;
+            modifiers.add("visibility", name.into(), self.bump_visibility(vis))?;
         }
         if repr.is_some() && !self.check(&TokenKind::Struct) {
             return Err(ParseError {

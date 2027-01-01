@@ -10,7 +10,7 @@ pure module std_bytes
 /// assert_eq(bytes.get(1), 2);
 /// ```
 pub struct Bytes {
-    priv data: Vec<u8>,
+    data: Vec<u8>,
 }
 
 // Byte offset of the invalid symbol, or the input length for a truncated group.

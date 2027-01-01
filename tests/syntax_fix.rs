@@ -52,6 +52,21 @@ const RULES: [(&str, &str, &str); 24] = [
         "fn f(o: Result<u64, str>) -> u64 { match o { Ok(_) | Err(_) => 1 } }",
     ),
     (
+        "SYNTAX_PRIV",
+        "struct S { priv x: u64, pub y: u64 } impl S { priv fn f(self) -> u64 { self.x } }",
+        "struct S { x: u64, pub y: u64 } impl S { fn f(self) -> u64 { self.x } }",
+    ),
+    (
+        "SYNTAX_PRIV",
+        "priv type T = u64; priv /* c */ fn f() -> T { 1 }\npriv\nextern fn g() -> u64;",
+        "type T = u64;  /* c */ fn f() -> T { 1 }\nextern fn g() -> u64;",
+    ),
+    (
+        "SYNTAX_PRIV",
+        "table Rows { priv x: u64 } enum E { A { priv n: u64 } }",
+        "table Rows { x: u64 } enum E { A { n: u64 } }",
+    ),
+    (
         "SYNTAX_RANGE_NEW",
         "fn f(a: u64) -> bool { Range.new(Range.new(0, a).len(), 9,).all(|i| i < 9) }",
         "fn f(a: u64) -> bool { ((0..a).len()..9).all(|i| i < 9) }",

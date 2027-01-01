@@ -1,5 +1,4 @@
 use crate::ast::*;
-use crate::frontend::namespaces::VisibilityRule;
 
 mod text;
 
@@ -46,12 +45,13 @@ pub(crate) fn item_name(item: &Item) -> Option<&str> {
 pub(crate) fn visibility(m: &Module, item: &Item) -> &'static str {
     match item_name(item) {
         Some(name) if m.public_symbols.contains(name) => "pub ",
-        Some(name) if m.private_symbols.contains(name) => match VisibilityRule::CURRENT {
-            VisibilityRule::Mixed => "priv ",
-            VisibilityRule::PrivateByDefault => "",
-        },
         _ => "",
     }
+}
+
+/// What stands before a method or a field of a struct.
+fn member_visibility(is_priv: bool) -> &'static str {
+    if is_priv { "" } else { "pub " }
 }
 
 /// An item of `m` as a program writes it, without the bodies of functions and tests.
@@ -231,11 +231,11 @@ fn format_field(f: &FieldDef) -> String {
     let FieldDef {
         name,
         ty,
-        is_priv,
+        // As visible as the table or the enum.
+        is_priv: _,
         span: _,
     } = f;
-    let vis = if *is_priv { "priv " } else { "" };
-    format!("{vis}{name}: {}", type_source(ty))
+    format!("{name}: {}", type_source(ty))
 }
 
 fn format_extern_fn(ef: &ExternFnDef) -> String {
@@ -317,8 +317,8 @@ pub(crate) fn format_impl(im: &ImplDef, expand: impl Fn(&FnDef) -> bool) -> Stri
     );
     for f in methods {
         let vis = match trait_name.is_empty() {
-            true => VisibilityRule::of_member(f.is_priv),
-            false if f.is_priv => "priv ",
+            true => member_visibility(f.is_priv),
+            // As visible as the trait.
             false => "",
         };
         let include_bodies = expand(f);
@@ -359,7 +359,7 @@ fn format_struct(s: &StructDef) -> String {
         span: _,
     } in fields
     {
-        let vis = VisibilityRule::of_member(*is_priv);
+        let vis = member_visibility(*is_priv);
         out.push_str(&format!("    {vis}{name}: {},\n", type_source(ty)));
     }
     out.push('}');

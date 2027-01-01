@@ -28,7 +28,7 @@ test "exactly at the limit" {
 
 ## Rust/Go translation rules
 
-- Header `module demo` on one line. Imports before declarations, e.g. `import util as u;` then `u::total(x)`. Use `pub fn` for exported functions, `priv` for private symbols. Use `fn main() -> u64` for a numeric entry point.
+- Header `module demo` on one line. Imports before declarations, e.g. `import util as u;` then `u::total(x)`. Everything is private to its module without `pub`: write `pub fn`, `pub struct`, and `pub` on each field and method that other modules use. Use `fn main() -> u64` for a numeric entry point.
 - Bind with `let x: u64 = 3;`, reassign with `let mut n = x; n += 1;`. Drop Go's `:=`, `var`, `++`. End statements with `;`. A block returns its last expression without `;`. An omitted result type means unit. Use `return x;` for early exit.
 - Types include `bool str unit u8 u16 u32 u64 i32 i64 f32 f64`. Lengths and indices use u64. Write `type Percent = u64 where self <= 100;`. Use fresh generic names, e.g. `fn id<T>(x: T) -> T { x }`. Keep built-in names and Some/None/Ok/Err free.
 - Construct with `struct Point { x: u64, y: u64 }` and `new Point { x: 1, y: 2 }`. Static calls use a dot, e.g. `Map<str, u64>.new()`. Methods live in `impl Point { fn sum(self) -> u64 { self.x + self.y } }`. Receivers are `self`, `mut self`, `take self`. No explicit receiver type or Rust lifetime.

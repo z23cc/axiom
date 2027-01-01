@@ -23,10 +23,7 @@ pub(super) fn declaration<'a>(source: &'a str, name: &str) -> Result<&'a str, St
         match token.kind {
             TokenKind::Eof => continue,
             TokenKind::AtIdent(_) | TokenKind::Reactive => start = token.span.start,
-            TokenKind::Ident(ref word)
-                if word == "priv" && function.is_priv
-                    || word == "pub" && module.public_symbols.contains(name) =>
-            {
+            TokenKind::Ident(ref word) if word == "pub" && module.public_symbols.contains(name) => {
                 start = token.span.start;
                 break;
             }

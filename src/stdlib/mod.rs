@@ -5,7 +5,6 @@ mod dispatch;
 pub(crate) use dispatch::{Resources, call_extern_runtime};
 
 use crate::ast::*;
-use crate::frontend::namespaces::item_name;
 use crate::opt::shorthand;
 use crate::verify::check::Diagnostic;
 use std::{
@@ -157,17 +156,10 @@ fn library_module(item: &Item) -> Option<&str> {
     origin.as_deref()?.strip_prefix("<stdlib>/")
 }
 
-/// Whether `name` is a public item of a module that `is_linked_by_name`. All items are public in a
-/// module without any `pub`.
+/// Whether `name` is a public item of a module that `is_linked_by_name`.
 pub(crate) fn is_linked_item(name: &str) -> bool {
     let mut modules = auto_modules().values();
-    modules.any(|m| {
-        let mut items = m.items.iter().filter_map(item_name);
-        m.public_symbols.contains(name)
-            || m.public_symbols.is_empty()
-                && !m.private_symbols.contains(name)
-                && items.any(|item| item == name)
-    })
+    modules.any(|m| m.public_symbols.contains(name))
 }
 
 /// Scan `m` for references to standard-library resource types (`Json`/`JsonDoc`, `HttpRouter`,

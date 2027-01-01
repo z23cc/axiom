@@ -69,7 +69,7 @@ fn __http_ci_eq_slice(s: str, start: u64, len: u64, target: str) -> bool {
 /// assert_eq(Http.parse_query(req, "page") == "2", true);
 /// ```
 pub struct Http {
-    priv _unused: u64,
+    _unused: u64,
 }
 
 impl Http {
@@ -391,17 +391,17 @@ impl Http {
     }
 }
 
-priv extern fn axiom_http_router_new() -> Ptr uses { Net };
-priv extern fn axiom_http_router_drop(r: Ptr) uses { Net };
-priv extern fn axiom_http_router_route(r: Ptr, path: str, body: str) uses { Net };
-priv extern fn axiom_http_router_route_method(r: Ptr, method: str, path: str, body: str) uses { Net };
-priv extern fn axiom_http_router_route_fn(r: Ptr, method: str, path: str, handler: HttpHandler) uses { Net };
-priv extern fn axiom_http_router_serve(r: Ptr, port: u64) -> u64 uses { Net };
-priv extern fn axiom_http_router_serve_async(r: Ptr, port: u64) -> u64 uses { Net };
+extern fn axiom_http_router_new() -> Ptr uses { Net };
+extern fn axiom_http_router_drop(r: Ptr) uses { Net };
+extern fn axiom_http_router_route(r: Ptr, path: str, body: str) uses { Net };
+extern fn axiom_http_router_route_method(r: Ptr, method: str, path: str, body: str) uses { Net };
+extern fn axiom_http_router_route_fn(r: Ptr, method: str, path: str, handler: HttpHandler) uses { Net };
+extern fn axiom_http_router_serve(r: Ptr, port: u64) -> u64 uses { Net };
+extern fn axiom_http_router_serve_async(r: Ptr, port: u64) -> u64 uses { Net };
 
 /// Owns a runtime HTTP routing table for static bodies and request handlers.
 pub struct HttpRouter {
-    priv raw: Ptr,
+    raw: Ptr,
 }
 
 impl Drop for HttpRouter {

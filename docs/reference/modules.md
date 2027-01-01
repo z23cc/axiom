@@ -40,13 +40,15 @@ less than both inputs. Together they specify the smaller input exactly.
 
 ## Choose what to export
 
-- `pub fn` exports a function. `priv fn` keeps it local.
-- **The first `pub` changes the default for the whole module.** Without
-  any `pub` declarations, unmarked functions are public. Once the module
-  has a `pub` declaration, unmarked functions are private.
+Everything is private to its module unless it says `pub`:
 
-Here only `grant` is exported. Mark helpers `priv` if they should stay
-private even when the last `pub` declaration moves to another file.
+- Functions, types and other top-level declarations, methods and struct
+  fields each have their own `pub`.
+- The columns of a table, the variants of an enum with their fields, and the
+  methods of a trait are as visible as what they belong to.
+- `main` needs no `pub`.
+
+Here only `grant` is exported.
 
 ## Import a sibling module
 

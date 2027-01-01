@@ -604,7 +604,7 @@ impl FnDef {
             (*reactive, "reactive"),
             (*memo, "@memo"),
             (*fast_math, "@fast_math"),
-            (*is_priv, "priv"),
+            (!*is_priv, "pub"),
         ];
         let written = words.into_iter().filter(|(written, _)| *written);
         written.map(|(_, word)| word).collect()

@@ -726,9 +726,9 @@ impl<'v> Comparison<'v> {
         for (symbol, was_private) in &old.private {
             if new.private.get(symbol).is_some_and(|is| is != was_private) {
                 let change = if *was_private {
-                    "priv -> pub"
+                    "private -> public"
                 } else {
-                    "pub -> priv"
+                    "public -> private"
                 };
                 let detail = format!("visibility changed ({change})");
                 self.report(&label(symbol), "VISIBILITY_CHANGED", detail);

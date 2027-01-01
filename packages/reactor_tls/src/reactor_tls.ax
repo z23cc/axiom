@@ -12,7 +12,7 @@ extern fn axiom_tls_reply(server: Ptr, status: u64, text: str) -> u64 uses { Net
 extern fn axiom_tls_shutdown(server: Ptr, timeout_ms: u64) -> u64 uses { Net };
 extern fn axiom_tls_close(server: Ptr) uses { Net };
 
-pub struct TlsServer { priv raw: Ptr }
+pub struct TlsServer { raw: Ptr }
 
 impl Drop for TlsServer {
     fn drop(self) uses { Ffi, Net } { axiom_tls_close(self.raw); }

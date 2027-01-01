@@ -32,18 +32,8 @@ pub enum VisibilityRule {
 }
 
 impl VisibilityRule {
-    /// The rule of the language. `axiom fix --visibility` prepares sources for the other one, and
-    /// this stays as it is until all of them, with the standard library, have their `pub`.
-    pub const CURRENT: Self = Self::Mixed;
-
-    /// What a method or a field of a struct needs in front of it.
-    pub(crate) fn of_member(is_priv: bool) -> &'static str {
-        match (Self::CURRENT, is_priv) {
-            (Self::Mixed, true) => "priv ",
-            (Self::PrivateByDefault, false) => "pub ",
-            _ => "",
-        }
-    }
+    /// The rule of the language. `Mixed` was the one before it.
+    pub const CURRENT: Self = Self::PrivateByDefault;
 }
 
 impl Default for VisibilityRule {

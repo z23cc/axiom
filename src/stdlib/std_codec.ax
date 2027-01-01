@@ -2,7 +2,7 @@ pure module std_codec
 
 /// Byte-oriented encoders and decoders for integers, URL components and CSV records.
 pub struct Codec {
-    priv _unused: u64,
+    _unused: u64,
 }
 
 impl Codec {
@@ -236,9 +236,9 @@ impl Codec {
 // Each index includes a final sentinel so empty fields need no special storage.
 /// Decoded CSV records indexed by zero-based row and column. Rows may have different widths.
 pub struct Csv {
-    priv data: Bytes,
-    priv fields: Vec<u64>,
-    priv row_offsets: Vec<u64>,
+    data: Bytes,
+    fields: Vec<u64>,
+    row_offsets: Vec<u64>,
 }
 
 impl Csv {

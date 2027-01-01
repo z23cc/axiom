@@ -7,7 +7,7 @@ extern fn axiom_cancel_trigger(scope: Ptr) uses { Net };
 extern fn axiom_cancelled(scope: Ptr) -> u64 uses { Net };
 extern fn axiom_cancel_drop(scope: Ptr) uses { Net };
 
-pub struct Cancellation { priv raw: Ptr }
+pub struct Cancellation { raw: Ptr }
 
 impl Drop for Cancellation {
     fn drop(self) uses { Ffi, Net } { axiom_cancel_drop(self.raw); }
@@ -44,7 +44,7 @@ extern fn axiom_tcp_close(server: Ptr) uses { Net };
 
 pub enum TcpEvent { Readable { bytes: u64 }, Timeout, Cancelled, Stopped, Error }
 
-pub struct TcpServer { priv raw: Ptr }
+pub struct TcpServer { raw: Ptr }
 
 impl Drop for TcpServer {
     fn drop(self) uses { Ffi, Net } { axiom_tcp_close(self.raw); }

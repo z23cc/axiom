@@ -66,11 +66,13 @@ fn baseline_symbols(baseline: &Index) -> Result<BTreeMap<&str, &Symbol>, String>
         // A full export can contain private fields even without a private symbol.
         // Public field metadata omits them, but the display signature retains them.
         if symbol.visibility == "private"
-            || (matches!(symbol.kind.as_str(), "struct" | "table" | "enum")
+            || (symbol.kind == "struct"
                 && symbol
                     .signature
-                    .split_whitespace()
-                    .any(|word| word == "priv"))
+                    .lines()
+                    .skip_while(|line| !line.ends_with('{'))
+                    .skip(1)
+                    .any(|line| line.trim() != "}" && !line.trim_start().starts_with("pub ")))
         {
             return Err(format!(
                 "baseline contains private API at {id}. Export it with --public-only --json"

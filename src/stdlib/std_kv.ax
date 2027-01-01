@@ -1,10 +1,10 @@
 module std_kv
 
-priv extern fn axiom_kv_new(max_seq: u64, head_dim: u64) -> Ptr uses {};
-priv extern fn axiom_kv_drop(kv: Ptr) uses {};
-priv extern fn axiom_kv_append(kv: Ptr, k: Tensor, v: Tensor) uses {};
-priv extern fn axiom_kv_len(kv: Ptr) -> u64 uses {};
-priv extern fn axiom_kv_attend(kv: Ptr, q: Tensor) -> Tensor uses {};
+extern fn axiom_kv_new(max_seq: u64, head_dim: u64) -> Ptr uses {};
+extern fn axiom_kv_drop(kv: Ptr) uses {};
+extern fn axiom_kv_append(kv: Ptr, k: Tensor, v: Tensor) uses {};
+extern fn axiom_kv_len(kv: Ptr) -> u64 uses {};
+extern fn axiom_kv_attend(kv: Ptr, q: Tensor) -> Tensor uses {};
 
 /// Formats an unsigned integer in decimal with no leading zeros.
 fn __kv_u64_to_str(n: u64) -> str {
@@ -24,9 +24,9 @@ fn __kv_u64_to_str(n: u64) -> str {
 
 /// Fixed-capacity cache of key and value rows for attention.
 pub struct KvCache {
-    priv raw: Ptr,
-    priv max_seq: u64,
-    priv head_dim: u64,
+    raw: Ptr,
+    max_seq: u64,
+    head_dim: u64,
 }
 
 impl Drop for KvCache {
@@ -156,7 +156,7 @@ impl KvCache {
 /// assert_eq(counts.len(), 1);
 /// ```
 pub struct KvStore {
-    priv store: Map<str, str>,
+    store: Map<str, str>,
 }
 
 impl KvStore {

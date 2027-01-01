@@ -1,13 +1,13 @@
 module std_json
 
-priv extern fn axiom_json_parse(json: str) -> Ptr uses {};
-priv extern fn axiom_json_doc_drop(doc: Ptr) uses {};
-priv extern fn axiom_json_doc_is_valid(doc: Ptr) -> u64 uses {};
-priv extern fn axiom_json_doc_len(doc: Ptr) -> u64 uses {};
-priv extern fn axiom_json_doc_has(doc: Ptr, key: str) -> u64 uses {};
-priv extern fn axiom_json_doc_get_u64(doc: Ptr, key: str) -> u64 uses {};
-priv extern fn axiom_json_doc_get_str(doc: Ptr, key: str) -> str uses {};
-priv extern fn axiom_json_doc_get_bool(doc: Ptr, key: str) -> u64 uses {};
+extern fn axiom_json_parse(json: str) -> Ptr uses {};
+extern fn axiom_json_doc_drop(doc: Ptr) uses {};
+extern fn axiom_json_doc_is_valid(doc: Ptr) -> u64 uses {};
+extern fn axiom_json_doc_len(doc: Ptr) -> u64 uses {};
+extern fn axiom_json_doc_has(doc: Ptr, key: str) -> u64 uses {};
+extern fn axiom_json_doc_get_u64(doc: Ptr, key: str) -> u64 uses {};
+extern fn axiom_json_doc_get_str(doc: Ptr, key: str) -> str uses {};
+extern fn axiom_json_doc_get_bool(doc: Ptr, key: str) -> u64 uses {};
 
 /// Recognizes space, tab, carriage return and line feed as JSON whitespace.
 fn __json_is_ws(b: u64) -> bool {
@@ -372,13 +372,13 @@ pub fn __json_is_u64_text(s: str) -> bool {
 
 /// Collects UTF-8 bytes while decoding JSON string escapes.
 struct __JsonUtf8 {
-    priv data: Vec<u8>,
+    data: Vec<u8>,
 }
 
 impl __JsonUtf8 {
     // `c` is a Unicode scalar value, so the bytes stay valid UTF-8.
     /// Appends the UTF-8 encoding of a Unicode scalar value.
-    priv fn push_scalar(mut self, c: u64) {
+    fn push_scalar(mut self, c: u64) {
         if c < 0x80 {
             self.data.push(c);
             return;
@@ -398,7 +398,7 @@ impl __JsonUtf8 {
     }
 
     /// Copies the accumulated bytes into a string.
-    priv fn text(self) -> str {
+    fn text(self) -> str {
         self.data.__copy_utf8()
     }
 }
@@ -485,10 +485,10 @@ pub fn __json_decode_str(s: str, start: u64, end: u64) -> str {
 /// assert_eq(obj.get_u64("count"), 2);
 /// ```
 pub struct JsonObj {
-    priv kinds: Map<str, u64>,
-    priv vals: Map<str, str>,
-    priv keys_blob: str,
-    priv key_spans: Vec<u64>,
+    kinds: Map<str, u64>,
+    vals: Map<str, str>,
+    keys_blob: str,
+    key_spans: Vec<u64>,
 }
 
 impl JsonObj {
@@ -894,7 +894,7 @@ fn __json_find_val_idx(json: str, key: str) -> u64 {
 
 /// Runtime-owned document for typed field lookups. Check is_valid before reading.
 pub struct JsonDoc {
-    priv raw: Ptr,
+    raw: Ptr,
 }
 
 impl Drop for JsonDoc {
@@ -977,7 +977,7 @@ impl JsonDoc {
 /// JSON parsing, validation and direct key scans. Direct scans can match nested keys
 /// without validating the document.
 pub struct Json {
-    priv _unused: u64,
+    _unused: u64,
 }
 
 impl Json {

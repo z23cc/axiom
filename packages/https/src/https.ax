@@ -21,7 +21,7 @@ pub extern fn https_ws_close(session: Ptr) -> i64;
 pub extern fn https_ws_release(session: Ptr);
 
 pub struct WebSocket {
-    priv raw: Ptr,
+    raw: Ptr,
 }
 
 impl Drop for WebSocket {
@@ -50,7 +50,7 @@ impl WebSocket {
 
 // Owning response handle
 pub struct HttpsResponse {
-    priv raw: Ptr,
+    raw: Ptr,
 }
 
 impl Drop for HttpsResponse {
@@ -95,7 +95,7 @@ extern fn https_wait_for(request: Ptr, wait_ms: i64) -> i64;
 extern fn https_take_response(request: Ptr) -> Ptr;
 extern fn https_request_release(request: Ptr);
 
-pub struct HttpsRequest { priv raw: Ptr }
+pub struct HttpsRequest { raw: Ptr }
 
 impl Drop for HttpsRequest {
     fn drop(self) uses { Ffi } { https_request_release(self.raw); }

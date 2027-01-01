@@ -1,15 +1,15 @@
 module std_gguf
 
-priv extern fn axiom_gguf_new() -> Ptr uses {};
-priv extern fn axiom_gguf_open(path: str) -> Ptr uses { Fs };
-priv extern fn axiom_gguf_drop(g: Ptr) uses {};
-priv extern fn axiom_gguf_add_tensor(g: Ptr, name: str, t: Tensor) uses {};
-priv extern fn axiom_gguf_add_q4_tensor(g: Ptr, name: str, t: Tensor) uses {};
-priv extern fn axiom_gguf_set_meta_u64(g: Ptr, key: str, val: u64) uses {};
-priv extern fn axiom_gguf_get_meta_u64(g: Ptr, key: str) -> u64 uses {};
-priv extern fn axiom_gguf_save(g: Ptr, path: str) -> u64 uses { Fs };
-priv extern fn axiom_gguf_count(g: Ptr) -> u64 uses {};
-priv extern fn axiom_gguf_get_tensor(g: Ptr, name: str) -> Tensor uses {};
+extern fn axiom_gguf_new() -> Ptr uses {};
+extern fn axiom_gguf_open(path: str) -> Ptr uses { Fs };
+extern fn axiom_gguf_drop(g: Ptr) uses {};
+extern fn axiom_gguf_add_tensor(g: Ptr, name: str, t: Tensor) uses {};
+extern fn axiom_gguf_add_q4_tensor(g: Ptr, name: str, t: Tensor) uses {};
+extern fn axiom_gguf_set_meta_u64(g: Ptr, key: str, val: u64) uses {};
+extern fn axiom_gguf_get_meta_u64(g: Ptr, key: str) -> u64 uses {};
+extern fn axiom_gguf_save(g: Ptr, path: str) -> u64 uses { Fs };
+extern fn axiom_gguf_count(g: Ptr) -> u64 uses {};
+extern fn axiom_gguf_get_tensor(g: Ptr, name: str) -> Tensor uses {};
 
 /// Owns a GGUF collection of named tensors and unsigned metadata.
 ///
@@ -20,7 +20,7 @@ priv extern fn axiom_gguf_get_tensor(g: Ptr, name: str) -> Tensor uses {};
 /// assert_eq(model.count(), 0);
 /// ```
 pub struct Gguf {
-    priv raw: Ptr,
+    raw: Ptr,
 }
 
 impl Drop for Gguf {

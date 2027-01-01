@@ -38,8 +38,7 @@ axiom doc examples/devtools.ax --public-only --test --deny-missing-docs -o targe
 
 The generator follows the entry point's imports. The default project view
 includes private declarations. Use `--public-only` to omit private symbols,
-fields and methods. In a module with at least one explicit `pub`, unmarked
-top-level declarations are private. Otherwise only `priv` hides a declaration.
+fields and methods, which are all those without `pub`.
 The default source view includes entire files. Public builds and the
 standard library show only public signatures at their original line numbers.
 Use a fresh output directory for a public build to avoid carrying over private

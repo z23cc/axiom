@@ -2,7 +2,7 @@ pure module std_collections
 
 /// A set of distinct unsigned 64-bit keys.
 pub struct U64Set {
-    priv keys: Map<u64, u64>,
+    keys: Map<u64, u64>,
 }
 
 impl U64Set {
@@ -64,7 +64,7 @@ impl U64Set {
 
 /// A set of distinct string keys.
 pub struct StrSet {
-    priv keys: Map<str, u64>,
+    keys: Map<str, u64>,
 }
 
 impl StrSet {
@@ -133,9 +133,9 @@ impl StrSet {
 /// assert_eq(queue.len(), 1);
 /// ```
 pub struct Deque {
-    priv slots: Vec<u64>,
-    priv head: u64,
-    priv count: u64,
+    slots: Vec<u64>,
+    head: u64,
+    count: u64,
 }
 
 impl Deque {
@@ -169,7 +169,7 @@ impl Deque {
     /// assert_eq(queue.pop_front().unwrap_or(0), 1);
     /// assert_eq(queue.pop_back().unwrap_or(0), 4);
     /// ```
-    priv fn make_room(mut self) {
+    fn make_room(mut self) {
         if self.count == self.slots.len() {
             // Move the wrapped prefix to the new half, keeping head fixed.
             let mut i: u64 = 0;
@@ -245,7 +245,7 @@ impl Deque {
 
 /// A priority queue that returns the smallest unsigned integer first. Duplicate values are allowed.
 pub struct MinHeap {
-    priv data: Vec<u64>,
+    data: Vec<u64>,
 }
 
 impl MinHeap {

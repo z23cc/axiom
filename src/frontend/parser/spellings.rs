@@ -63,6 +63,7 @@ rules! { true
     MODULE_SEMICOLON "SYNTAX_MODULE_SEMICOLON" "no `;` after the module name";
     NUMBER "SYNTAX_NUMBER" "write a number without leading zeros and its prefix in lower case";
     PAYLOAD_PATTERN "SYNTAX_PAYLOAD_PATTERN" "show that the pattern ignores a value: `Some(_)` for `Some`";
+    PRIV "SYNTAX_PRIV" "no `priv`: everything without `pub` is private";
     RANGE_NEW "SYNTAX_RANGE_NEW" "write `(a..b)` for `Range.new(a, b)`";
     REPEATED_CLAUSE "SYNTAX_REPEATED_CLAUSE" "write one clause of a kind, with commas in it";
     TEST_NAME "SYNTAX_TEST_NAME" "write the name of a test as a string";

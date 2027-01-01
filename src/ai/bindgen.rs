@@ -333,7 +333,7 @@ pub(crate) fn bindgen_with_clang_flags(
             let ctor = fn_by_name[w.ctor_fn.as_str()];
             let dtor = fn_by_name[w.dtor_fn.as_str()];
             ax.push_str(&format!(
-                "pub struct {} {{\n    priv raw: Ptr,\n}}\n\n",
+                "pub struct {} {{\n    raw: Ptr,\n}}\n\n",
                 w.struct_name
             ));
             ax.push_str(&format!("impl Drop for {} {{\n", w.struct_name));

@@ -94,23 +94,23 @@ pub struct Fed {
 
 pub struct Kv {
     // Each key has a slot, counted from 1. The columns below are indexed by the slot minus 1.
-    priv index: Map<str, u64>,
-    priv starts: Vec<u64>,
-    priv sizes: Vec<u64>,
+    index: Map<str, u64>,
+    starts: Vec<u64>,
+    sizes: Vec<u64>,
     // The length of the value. In a free slot, the next free slot of the same size or 0.
-    priv lens: Vec<u64>,
+    lens: Vec<u64>,
     // The first free slot by block size.
-    priv free: Map<u64, u64>,
-    priv heap: Vec<u8>,
+    free: Map<u64, u64>,
+    heap: Vec<u8>,
     // The start and end of each argument of the current frame.
-    priv args: Vec<u64>,
+    args: Vec<u64>,
     // The bytes of the key in use. Taking a slice of the input measures all of the input.
-    priv key: StrBuf,
+    key: StrBuf,
     // The number that `header` read.
-    priv number: u64,
+    number: u64,
     // The input broke the protocol, and `out` ends with the reason.
-    priv broken: bool,
-    priv out: StrBuf,
+    broken: bool,
+    out: StrBuf,
 }
 
 impl Kv {

@@ -9,7 +9,7 @@ pure module std_json_value
 /// assert_eq(json_as_u64(json_field(obj, "count")), 3);
 /// ```
 pub struct JsonBuilder {
-    priv fields: str,
+    fields: str,
 }
 
 impl JsonBuilder {
@@ -163,7 +163,7 @@ pub fn json_finish(b: JsonBuilder) -> str {
 /// Holds one JSON token or an invalid marker. JSON null and the empty JSON string are
 /// both valid tokens.
 pub struct JsonValue {
-    priv raw: str,
+    raw: str,
 }
 
 /// Scans exactly one value and strips surrounding whitespace. Malformed input or extra
