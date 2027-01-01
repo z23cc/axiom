@@ -1605,7 +1605,7 @@ fn emit_expr(nid: u64) -> u64
     if k == 6 {
         return emit_cast("xor i64 ", emit_expr(AstNodes[nid].a), ", 1\n");
     }
-    if k == 7 || k == 100 || k == 101 || k == 112 || k == 253 || k == 254 {
+    if k == 7 || k == 100 || k == 112 || k == 253 || k == 254 {
         return emit_method_call(nid);
     }
     if k == 180 {
@@ -2240,6 +2240,55 @@ fn emit_get_or(map: str, flag: str, key: str)
     Out.str(" %k)\n  %r = select i1 %f, i64 %v, i64 %d\n  ret i64 %r\n}\n");
 }
 
+// Reads an element if `exists`, which ends with the test `%in`, says so. Otherwise the result is `None`, or the
+// program ends if the result is no Option.
+fn emit_element_read(name: str, key: str, exists: str, read: str, option: bool)
+    uses { Out }
+{
+    let mut ty = "i64";
+    if option {
+        ty = "{ i64, i64 }";
+    }
+    Out.str("define internal ");
+    Out.str(ty);
+    Out.str(" @ax.");
+    Out.str(name);
+    Out.str("(ptr %c");
+    Out.str(key);
+    Out.str(") {\n  %n = call ");
+    Out.str(exists);
+    Out.str("\n  br i1 %in, label %read, label %none\nread:\n  %x = call i64 @axiom_");
+    Out.str(read);
+    Out.str("(ptr %c");
+    Out.str(key);
+    Out.str(")\n");
+    if option {
+        Out.str("  %r = insertvalue { i64, i64 } { i64 1, i64 undef }, i64 %x, 1\n  ret { i64, i64 } %r\n");
+        Out.str("none:\n  ret { i64, i64 } zeroinitializer\n}\n");
+    } else {
+        Out.str("  ret i64 %x\nnone:\n  call void @axiom_fault(i32 8)\n  unreachable\n}\n");
+    }
+}
+
+fn emit_element_reads()
+    uses { Out }
+{
+    Out.str("declare i64 @axiom_vec_pop(ptr)\ndeclare i64 @axiom_vec_u8_pop(ptr)\n");
+    Out.str("declare i64 @axiom_map_get(ptr, i64)\ndeclare i64 @axiom_smap_get(ptr, ptr)\n");
+    let vec = "i64 @axiom_vec_len(ptr %c)\n  %in = icmp ult i64 %k, %n";
+    emit_element_read("vec_get", ", i64 %k", vec, "vec_get", true);
+    let bytes = "i64 @axiom_vec_u8_len(ptr %c)\n  %in = icmp ult i64 %k, %n";
+    emit_element_read("vec_u8_get", ", i64 %k", bytes, "vec_u8_get", true);
+    emit_element_read("vec_pop", "", "i64 @axiom_vec_len(ptr %c)\n  %in = icmp ne i64 %n, 0", "vec_pop", true);
+    emit_element_read("vec_u8_pop", "", "i64 @axiom_vec_u8_len(ptr %c)\n  %in = icmp ne i64 %n, 0", "vec_u8_pop", true);
+    let map = "i8 @axiom_map_has(ptr %c, i64 %k)\n  %in = icmp ne i8 %n, 0";
+    emit_element_read("map_get", ", i64 %k", map, "map_get", true);
+    emit_element_read("map_read", ", i64 %k", map, "map_get", false);
+    let smap = "i64 @axiom_smap_has(ptr %c, ptr %k)\n  %in = icmp ne i64 %n, 0";
+    emit_element_read("smap_get", ", ptr %k", smap, "smap_get", true);
+    emit_element_read("smap_read", ", ptr %k", smap, "smap_get", false);
+}
+
 fn emit_llvm_prelude()
     uses { Methods, Out }
 {
@@ -2274,6 +2323,7 @@ fn emit_llvm_prelude()
     emit_text_methods();
     emit_get_or("map", "i8", "i64");
     emit_get_or("smap", "i64", "ptr");
+    emit_element_reads();
     Out.str("@.s1_fmt = private unnamed_addr constant [29 x i8] c\"[Axiom Stage-1 Native] %llu\\0A\\00\"\n");
     Out.str("@.s1_signed_fmt = private unnamed_addr constant [29 x i8] c\"[Axiom Stage-1 Native] %lld\\0A\\00\"\n");
     Out.str("@.s1_i64 = private unnamed_addr constant [5 x i8] c\"%lld\\00\"\n");

@@ -415,7 +415,8 @@ proof unproven 'fn one(mut v: Vec<u64>) requires { v.len() > 0 } ensures { v[0] 
 fn f(mut v: Vec<u64>) -> u64 requires { v.len() > 0 } ensures |r| { r == old(v[0]) } { one(mut v); v[0] }'
 proof proved "$owned |r| { r == 1 + old(v.len()) } { v.push(1); v.len() }"
 proof false "$owned |r| { r == old(v.len()) } { v.push(1); v.len() }"
-proof unsupported "$owned |r| { r == old(v.len()) - 1 } { let n = v.pop(); v.len() }"
+proof proved "$owned |r| { r == old(v.len()) - 1 } { let n = v.pop(); v.len() }"
+proof false "$owned |r| { r == old(v.len()) } { let n = v.pop(); v.len() }"
 
 # The entry value of a vector proves no precondition after the vector changed.
 strict() {

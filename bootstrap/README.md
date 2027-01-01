@@ -157,7 +157,8 @@ replacing or passing such a struct, and returning a named one.
 `let` also moves a struct that owns containers. The old variable has no value
 until it gets a new one with `v = ..`. A named container in a field of a new
 struct moves there without `take`. `v.clone()` is an independent copy of a
-container. `m.get_or(k, d)` reads a map, and `m[k] = x` writes it.
+container. `v[i]` and `m[k]` end the program if there is no such element, and so do
+`v[i] += x` and `m[k] += x`. `v.get(i)`, `m.get(k)` and `v.pop()` give an Option instead.
 `v[i] += x` evaluates `i` and `x` once. `[]` is an empty `Vec<u64>` or
 `Vec<u8>`, whichever its place has. An integer literal that goes into a
 `Vec<u8>` must be at most 255. Three forms of Stage-0 are refused: moving a
@@ -258,7 +259,7 @@ An Option can hold a named struct, a `u64`, an `i64`, a `bool` or a `str`.
 Option variables have the methods `is_some`, `is_none` and `unwrap_or`. A match
 on an Option or a Result can end with a `_` arm, and its arms can be calls
 without a value. `U64.from_bits` reinterprets an `i64`, and `I64.from_bits` a `u64`. The prover supports
-matches on Options of records and Results of records. It reports Options of
+Options of records and of `u64` and Results of records. It reports Options of
 other types and enums as unsupported.
 
 Ordinary functions can own, change and return `Vec<u64>` values. A
@@ -289,11 +290,13 @@ result. The compare-exchange and four-element sorting examples are proved. In
 scans, including the copy into a new vector. After a call with a `mut` argument
 the caller knows of that vector only what the contract of the callee says. Such
 a call must be a whole statement or the value of a `let`, an assignment or a
-`return`. Proofs reject `pop`.
+`return`. `pop` can be a statement or the
+value of a `let`. Inside of another expression it is UNPROVEN.
 
 A local `Map<u64, u64>` has a model too: which keys it has, their values and how
-many they are. It covers `set`, `has`, `get_or`, `len`, `remove` and `clear`, and
-an `invariant` can use `has`, `get_or` and `len`.
+many they are. It covers `m[k]`, `m[k] = x`, `get`, `has`, `get_or`, `len`,
+`remove` and `clear`, and an `invariant` can use those that change nothing. Each read of
+`m[k]` needs a proof that the map has the key.
 
 Variables, whole vectors, table columns and the number of rows are one kind of
 place for the verifier. At the head of a loop it forgets every place that the

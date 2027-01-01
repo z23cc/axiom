@@ -440,8 +440,11 @@ AX
 unproven mixed_arm 5 'mixed signedness' <<'AX'
 fn f(o: Option<P>) -> i64 ensures |r| { r >= -1 } { match o { Some(p) => p.x, _ => -1 } }
 AX
-unproven scalar_option 3 'contracts require only u64 fields' <<'AX'
+unproven scalar_option 5 'counterexample found' <<'AX'
 fn f(o: Option<u64>) -> u64 ensures |r| { r <= 5 } { match o { Some(v) => v, _ => 0 } }
+AX
+unproven bool_option 3 'contracts require only u64 fields' <<'AX'
+fn f(o: Option<bool>) -> u64 ensures |r| { r <= 5 } { match o { Some(v) => 1, _ => 0 } }
 AX
 unproven payload_enum 3 'contracts for functions using enums' <<'AX'
 enum E { A { n: u64 }, B }

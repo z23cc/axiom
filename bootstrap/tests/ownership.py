@@ -68,7 +68,7 @@ fn ea2(n: u64, take v: Vec<u64>) -> u64 { v.push(n); v.len() * 10 + n }
         "read": "X.len()",
         "lend": "rd(X)",
         "index": "X[0]",
-        "write": "X.pop()",
+        "write": "X.pop().unwrap_or(0)",
         "change": "grow(mut X)",
         "move": "eat(take X)",
     },
@@ -112,7 +112,7 @@ impl C {
         "field": "X.n",
         "part": "X.v.len()",
         "write": "X.bump()",
-        "pop": "X.v.pop()",
+        "pop": "X.v.pop().unwrap_or(0)",
         "move": "X.end()",
     },
     {
@@ -224,7 +224,7 @@ TEXTS = (
 )
 BYTES = (
     "",
-    {"read": "X.len()", "write": "X.pop()"},
+    {"read": "X.len()", "write": "X.pop().unwrap_or(0)"},
     {"change": "X.push(@ % 200); let r = 1;"},
 )
 BUFFER = ("", {"read": "X.len()"}, {"change": "X.push_u64(@); let r = 1;"})
