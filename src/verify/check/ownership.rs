@@ -172,6 +172,67 @@ impl Checker<'_> {
         }
     }
 
+    /// Refuses `name`, which is `mutable` or not, as a second name for the container in a variable: a
+    /// change through one of them would reach the other. A channel is shared on purpose.
+    pub(super) fn check_alias(
+        &mut self,
+        value: &Expr,
+        ty: &TypeExpr,
+        (name, mutable): (&str, bool),
+        f: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
+        let Owner::Variable(source, span) = self.owner(value, env) else {
+            return;
+        };
+        let (TypeExpr::Secret(_, plain) | TypeExpr::Tainted(plain)) = self.resolve_alias(ty) else {
+            return self.check_second_name((source, span), ty, (name, mutable), f, env);
+        };
+        let plain = plain.clone();
+        self.check_second_name((source, span), &plain, (name, mutable), f, env);
+    }
+
+    fn check_second_name(
+        &mut self,
+        (source, span): (&str, Span),
+        ty: &TypeExpr,
+        (name, mutable): (&str, bool),
+        f: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
+        let (TypeExpr::Named(container), Some(info)) = (self.resolve_alias(ty), env.get(source))
+        else {
+            return;
+        };
+        let kind = container.split('<').next().unwrap_or(container);
+        // `let v = v;` hides the old name.
+        if !matches!(kind, "Vec" | "Map" | "StrBuf") || source == name {
+            return;
+        }
+        let message = format!(
+            "'{name}' and '{source}' would be two names of one {kind}, so a change of one would also change the other"
+        );
+        let at_end = Span {
+            start: span.end,
+            ..span
+        };
+        let (advice, fix) = if self.is_owned(info) && !is_used_after(&f.body, source, span) {
+            let fix = crate::parser::QuickFix::insert(span, "take ");
+            (format!("move it with `{name} = take {source}`"), Some(fix))
+        } else if self.types.can_clone(ty) {
+            // Two containers mean the same as one only if nobody changes either.
+            let fix = (!mutable && !info.mutable)
+                .then(|| crate::parser::QuickFix::insert(at_end, ".clone()"));
+            (format!("copy it with `{name} = {source}.clone()`"), fix)
+        } else {
+            (
+                format!("use '{source}' itself, because its elements cannot be copied"),
+                None,
+            )
+        };
+        self.error_with_fix("CONTAINER_ALIAS", &f.name, span, message, vec![advice], fix);
+    }
+
     /// Checks that `value`, which has the type `ty`, can get another owner.
     pub(super) fn check_gives(
         &mut self,
@@ -558,4 +619,53 @@ impl Checker<'_> {
         let receiver = callee.and_then(|callee| callee.params.first());
         receiver.is_some_and(|param| param.name == "self" && param.mode == ParamMode::Take)
     }
+}
+
+/// Whether `body` can read the variable `name` again after the place `at`: further down, or in the
+/// next round of a loop that does not make the variable.
+fn is_used_after(body: &Block, name: &str, at: Span) -> bool {
+    use crate::opt::walk::{Part, each_expr, expr_parts, stmt_parts};
+    /// Whether the variable at the place `at` outlives a round of a loop around it, if it is here.
+    fn outlives_round(part: Part<'_>, name: &str, at: Span, looped: bool) -> Option<bool> {
+        let mut found = None;
+        match part {
+            Part::Expr(Expr::Var(_, span)) if *span == at => found = Some(looped),
+            Part::Expr(e) => expr_parts(e, &mut |inner| {
+                found = found.or_else(|| outlives_round(inner, name, at, looped));
+            }),
+            Part::Block(block) => {
+                let makes =
+                    |stmt: &Stmt| matches!(stmt, Stmt::Let { name: made, .. } if made == name);
+                let looped = looped && !block.stmts.iter().any(makes);
+                for stmt in &mut block.stmts {
+                    let is_loop = matches!(
+                        stmt,
+                        Stmt::While { .. }
+                            | Stmt::ForRange { .. }
+                            | Stmt::ForIn { .. }
+                            | Stmt::ParFor { .. }
+                    );
+                    stmt_parts(stmt, &mut |inner| {
+                        let again = looped || is_loop && matches!(inner, Part::Block(_));
+                        found = found.or_else(|| outlives_round(inner, name, at, again));
+                    });
+                }
+                if let Some(tail) = &mut block.tail {
+                    found = found.or_else(|| outlives_round(Part::Expr(tail), name, at, looped));
+                }
+            }
+        }
+        found
+    }
+    let mut body = body.clone();
+    let mut used = outlives_round(Part::Block(&mut body), name, at, false) == Some(true);
+    each_expr(&mut body, &mut |e| {
+        used |= match e {
+            Expr::Var(read, span) => read == name && span.start > at.start,
+            Expr::MethodCall { receiver, span, .. } => receiver == name && span.start > at.start,
+            _ => false,
+        };
+        true
+    });
+    used
 }

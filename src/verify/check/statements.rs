@@ -76,6 +76,19 @@ impl Checker<'_> {
                 if let Expr::Closure { span, .. } = Self::peel_transparent_expr(value) {
                     self.named_closure = Some(*span);
                 }
+                // The parser takes `let (a, b) = (v, 1);` apart. A container moves, as into a tuple.
+                let moved = match value {
+                    Expr::Var(source, span)
+                        if (name.starts_with("__tup_") || source.starts_with("__tup_"))
+                            && env
+                                .get(source)
+                                .is_some_and(|var| self.is_owned_heap_handle_ty(&var.ty)) =>
+                    {
+                        Some(value.clone().into_taken(*span))
+                    }
+                    _ => None,
+                };
+                let value = moved.as_ref().unwrap_or(value);
                 self.keep(value);
                 let vty = self.check_expr(value, f, active_tier, env, ty.as_ref(), false);
                 let final_ty = if let Some(ann) = ty {
@@ -119,6 +132,7 @@ impl Checker<'_> {
                     self.require_drop_effects(&final_ty, f, *span);
                 }
                 self.check_named(value, &final_ty, name, f, env);
+                self.check_alias(value, &final_ty, (name, *mutable), f, env);
                 let linear = self.is_linear_type(&final_ty);
                 let guessed = ty.is_none() && Self::is_guess(value, env);
                 let owned = !((guessed || self.is_owned_heap_handle_ty(&final_ty))
@@ -360,6 +374,9 @@ impl Checker<'_> {
                     self.keep_vec_element(value, &target_ty, f, env, false);
                 } else {
                     self.require_drop_effects(&target_ty, f, *span);
+                    if let LValue::Var(name, _) = target {
+                        self.check_alias(value, &target_ty, (name, true), f, env);
+                    }
                     if matches!(target, LValue::Index { .. } | LValue::TableField { .. }) {
                         self.keep_value(value, &target_ty, f, env, false);
                     }
