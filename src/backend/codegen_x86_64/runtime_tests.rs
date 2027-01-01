@@ -61,7 +61,7 @@ const PMOVMSKB: &[u8] = &[0x66, 0x0f, 0xd7, 0xc8];
 fn map_get_checks_the_full_key_and_keeps_the_runtime_fallback() {
     check_object(
         "fn lookup(m: Map<u64, u64>, k: u64) -> u64 { m.get(k) }",
-        &["axiom_map_get", "axiom_map_has"],
+        &["axiom_map_at"],
         &[PCMPEQB, PMOVMSKB, &[0x48, 0x39, 0x32], CALL_REL32], // cmp [rdx], rsi
     );
 }

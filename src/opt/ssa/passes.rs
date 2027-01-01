@@ -129,11 +129,12 @@ impl SsaFn {
         let mut ends: Vec<Option<Places>> = vec![None; self.blocks.len()];
         for id in self.compute_rpo() {
             let bb = &mut self.blocks[id];
-            let mut places = match bb.preds.as_slice() {
-                // A block that jumps to itself has no end yet.
-                [pred] => ends[*pred].clone().unwrap_or_default(),
-                _ => Places::new(),
-            };
+            // What all ways into the block have found. The end of a loop is not known yet.
+            let mut ways = bb.preds.iter().map(|&pred| ends[pred].as_ref());
+            let mut places = ways.next().flatten().cloned().unwrap_or_default();
+            for way in ways {
+                places.retain(|key, place| way.and_then(|way| way.get(key)) == Some(place));
+            }
             for inst in &mut bb.insts {
                 match &inst.op {
                     SsaOp::RuntimeCall { args, .. } if is_lookup(&inst.op) => {
