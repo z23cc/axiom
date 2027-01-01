@@ -238,14 +238,21 @@ impl Desugar<'_> {
                 {
                     // A direct first push can defer a generic argument to specialization.
                     // A later push (including one in a loop) cannot choose the layout.
-                    let inferred = match self.type_of(&args[0].expr, &[]) {
-                        Some(ty) if self.decls.types.is_i64(&ty) => Some("Vec<i64>"),
-                        Some(TypeExpr::Named(n)) if self.type_params.contains(&n) => Some("Vec"),
+                    let elem = self.type_of(&args[0].expr, &[]);
+                    let inferred = match &elem {
+                        Some(ty) if self.decls.types.is_i64(ty) => Some("Vec<i64>"),
+                        Some(TypeExpr::Named(n)) if self.type_params.contains(n) => Some("Vec"),
                         _ => None,
                     };
                     if let Some(name) = inferred {
                         let ty = TypeExpr::Named(name.into());
-                        if let Stmt::Let { ty: declared, .. } = &mut stmts[index] {
+                        if let Stmt::Let {
+                            ty: declared,
+                            value,
+                            ..
+                        } = &mut stmts[index]
+                        {
+                            self.note_elements(value.span(), elem.as_ref().expect("inferred"));
                             *declared = Some(ty.clone());
                         }
                         self.env[binding].1 = Some(ty);

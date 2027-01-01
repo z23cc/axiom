@@ -814,12 +814,10 @@ pub fn write_sources(
     })
 }
 
-/// `write_sources` for a tool that only respells a program, so that the old text need not parse.
+/// `write_sources` for `syntax_fix`, which has checked each program itself. The old text need not
+/// parse, and the file can be one that only has programs in it.
 pub(crate) fn write_respelled(changes: &[SourceChange<'_>]) -> Result<Vec<PathBuf>, String> {
-    write_checked(None, changes, |SourceChange { old, new, .. }, _| {
-        parse(new)?;
-        keeps_comments(old, new)
-    })
+    write_checked(None, changes, |_, _| Ok(()))
 }
 
 /// Replaces every text that `check` accepts, or none. `check` also gets the file behind the links.

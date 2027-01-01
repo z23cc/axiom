@@ -61,7 +61,7 @@ fixture div 'x: i64' 'ensures |r| { r == x }' 'x / 1'
 fixture rem 'x: i64' 'ensures |r| { r == 0 }' 'x % 1'
 fixture negate 'x: i64' 'requires { x > I64.MIN } ensures |r| { r == 0 - x }' '-x'
 
-# Valid in Rust, outside the self-hosted signed proof subset.
+# Rust asks for a conversion here. The self-hosted prover has no meaning for it.
 fixture mixed_add 'x: i64, y: u64' 'requires { y == 0 } ensures |r| { r == x }' 'x + y'
 fixture mixed_cmp 'x: i64, y: u64' 'requires { y == 0, x < y } ensures |r| { r < 0 }' 'x'
 
@@ -81,8 +81,11 @@ if [ -n "${AXIOM:-}" ]; then
     done
     expect 2 'postcondition_violated' "$AXIOM" check "$out/negative.ax"
     expect 2 'unsatisfiable_requires' "$AXIOM" check "$out/impossible.ax"
-    for name in $supported $unsupported; do
+    for name in $supported; do
         expect 0 'Proven .*step#' "$AXIOM" check "$out/$name.ax"
+    done
+    for name in $unsupported; do
+        expect 2 'SIGN_MISMATCH' "$AXIOM" check "$out/$name.ax"
     done
 fi
 

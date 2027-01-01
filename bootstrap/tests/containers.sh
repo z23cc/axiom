@@ -685,10 +685,10 @@ reject match_arm "$owner fn f(n: u64) -> B { match n { 0 => mk(), _ => mk() } } 
 reject nested "$owner struct C { b: B } fn main() -> u64 { let c = new C { b: mk() }; 0 }" 3 'a new value with one owner'
 reject returned_self "$owner impl B { fn f(self) -> B { self } } $main" 3 "$copies"
 reject local_copy "fn main() -> u64 { $text let t = s; 0 }" 3 "$copies"
-reject local_replaced "fn main() -> u64 { $text s = StrBuf.new(); 0 }" 3 "$copies"
-reject local_field "$owner fn main() -> u64 { $text let b = new B { v: Vec<u64>.new(), s: s }; 0 }" 3 "$copies"
+reject local_replaced "fn main() -> u64 { $text s = [1]; 0 }" 3 'expected StrBuf, found Vec'
+reject local_field "$owner fn main() -> u64 { $text let b = new B { v: Vec<u64>.new(), s: s }; s.len() }" 3 'use of moved variable `s`'
 reject loose "fn main() -> u64 { StrBuf.new(); 0 }" 3 'a new container needs a `let`'
-reject old_vector "$owner fn main() -> u64 { let v = Vec.new(); let b = new B { v: v, s: StrBuf.new() }; 0 }" 3 "$copies"
+reject old_vector "$owner fn main() -> u64 { let v = Vec.new(); let b = new B { v: v, s: StrBuf.new() }; v.len() }" 3 'use of moved variable `v`'
 reject element 'struct B { v: Vec<str> } fn main() -> u64 { 0 }' 2 'are supported as containers'
 reject key 'struct B { v: Map<u64, str> } fn main() -> u64 { 0 }' 2 'are supported as containers'
 reject text_arg "$owner fn main() -> u64 { $open b.s.push_str(1); 0 }" 3 'expected str, found u64' both

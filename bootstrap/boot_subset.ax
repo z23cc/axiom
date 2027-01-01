@@ -74,6 +74,9 @@ fn build_symbols()
     uses { Symbols }
 {
     symbol("+%=", 55);
+    symbol(">>=", 58);
+    symbol("&=", 56);
+    symbol("^=", 57);
     symbol("..=", 98);
     symbol("->", 37);
     symbol("==", 60);
@@ -122,9 +125,8 @@ fn build_symbols()
 
 // Type codes: 1 no value, 2 u64, 3 bool, 4 str, 5 Vec, 7 i64, 8 the bound type in a generic signature.
 // 9 is a read-only fn(u64) -> u64 parameter.
-// 10 and 13..16 are containers with one owner: Vec<u8>, Vec<u64>, Map<str, u64>, StrBuf and Map<u64, u64>.
-// 5 is the Vec<u64> of variables, parameters and results, which a call can move. 13 is the
-// one of a field or of `Vec<u64>.new()`, which stays with its `let`.
+// 5, 10 and 14..16 are containers with one owner: Vec<u64>, Vec<u8>, Map<str, u64>, StrBuf and
+// Map<u64, u64>. A call can move a Vec<u64>. The others stay with their `let`.
 // 18 is Secret<owner, str>, the type of a column. Only secret(...) makes one, directly for a write.
 // 17 is Ptr, an opaque address from foreign code. It can be stored and passed on, nothing else.
 // 2^60 is HttpHandler, a parameter for a named fn(str, str) -> str.
@@ -207,6 +209,7 @@ fn build_methods()
     method("Vec", "wrapping_sum", "", 2, "", 1, "axiom_vec_sum");
     method("Vec", "with_capacity", "u", 5, "", 0, "axiom_vec_with_capacity");
     method("Vec", "clear", "", 1, "", 2, "axiom_vec_clear");
+    method("Vec", "clone", "", 5, "", 1, "axiom_vec_clone");
     method("Vec<u8>", "new", "", 10, "", 0, "axiom_vec_u8_new");
     method("Vec<u8>", "with_capacity", "u", 10, "", 0, "axiom_vec_u8_with_capacity");
     method("Vec<u8>", "push", "u", 1, "", 2, "axiom_vec_u8_push");
@@ -214,6 +217,7 @@ fn build_methods()
     method("Vec<u8>", "set", "uu", 1, "", 2, "axiom_vec_u8_set");
     method("Vec<u8>", "len", "", 2, "", 1, "axiom_vec_u8_len");
     method("Vec<u8>", "pop", "", 2, "", 2, "axiom_vec_u8_pop");
+    method("Vec<u8>", "clone", "", 10, "", 1, "axiom_vec_u8_clone");
     method("Vec<u8>", "__copy_utf8", "", 4, "", 1, "axiom_vec_u8_copy_utf8");
     method("Vec<u8>", "__freeze_utf8", "", 4, "", 1, "axiom_vec_u8_freeze_utf8");
     method("Map", "new", "", 16, "", 0, "axiom_map_new");
@@ -224,6 +228,7 @@ fn build_methods()
     method("Map", "remove", "u", 3, "", 2, "axiom_map_remove");
     method("Map", "get_or", "uu", 2, "", 1, "ax.map_get_or");
     method("Map", "clear", "", 1, "", 2, "axiom_map_clear");
+    method("Map", "clone", "", 16, "", 1, "axiom_map_clone");
     method("Map<str, u64>", "new", "", 14, "", 0, "axiom_smap_new");
     method("Map<str, u64>", "set", "su", 1, "", 2, "axiom_smap_set");
     method("Map<str, u64>", "get", "s", 2, "", 1, "axiom_smap_get");
@@ -232,6 +237,7 @@ fn build_methods()
     method("Map<str, u64>", "len", "", 2, "", 1, "axiom_smap_len");
     let _remove = Methods.insert("Map<str, u64>", "remove", "s", 3, "", 2, "axiom_smap_remove", 2);
     method("Map<str, u64>", "clear", "", 1, "", 2, "axiom_smap_clear");
+    method("Map<str, u64>", "clone", "", 14, "", 1, "axiom_smap_clone");
     method("StrBuf", "new", "", 15, "", 0, "axiom_strbuf_new");
     method("StrBuf", "with_capacity", "u", 15, "", 0, "axiom_strbuf_with_capacity");
     method("StrBuf", "push_str", "s", 1, "", 2, "axiom_strbuf_push_str");
@@ -240,6 +246,7 @@ fn build_methods()
     method("StrBuf", "push_u64", "u", 1, "", 2, "axiom_strbuf_push_u64");
     method("StrBuf", "len", "", 2, "", 1, "axiom_strbuf_len");
     method("StrBuf", "clear", "", 1, "", 2, "axiom_strbuf_clear");
+    method("StrBuf", "clone", "", 15, "", 1, "axiom_strbuf_clone");
     method("StrBuf", "as_str", "", 4, "", 1, "axiom_strbuf_as_str");
     // Not a name that a program can write. borrow_texts puts it in the place of `as_str`.
     method("StrBuf", "as_str without a copy", "", 4, "", 1, "axiom_strbuf_borrow_str");
@@ -263,9 +270,10 @@ fn build_methods()
 //      f=1 if the prover has shown that the order of neighbors is one of all pairs
 //  113 Vec parameter index: same fields as 22
 //    8 column a=name token b=key e=table f=position of the column
-//   21 vector b=items c=count                22 index b=index e=slot
+//   21 vector b=items c=count                22 index b=index e=slot d=0|field access f=the bracket
 //   25 if expression a=condition b=then value c=else value
-//   10 let a=mut b=type token c=value e=slot 11 assignment a=variable or field c=value e=slot
+//   10 let a=mut b=type token c=value d=type of a container e=slot
+//   11 assignment a=variable or field c=value e=slot
 //   12 return a=value|0                      13 if a=condition b=then c=else|0
 //   14 while a=condition b=body c=invariants d=places that it changes, for the prover e=first body node
 //      f=measure of `decreases`|0
@@ -276,7 +284,7 @@ fn build_methods()
 //      c,d,e of the body of a function: lists of places, see find_places in boot_prover
 //   30 table definition                      31 trait implementation
 //  180 constructor of a container: a=name token b=arguments c=count e=row of Methods f=type
-//  181 method of a container field: the same fields with d=field access
+//  181 method of a container without a name: the same fields with d=field access or a new value
 //   40 struct definition a=fields in Params b=count c=layout check (0 fresh, 1 visiting, 2 done)
 //      d=1 contains str, 2 owns a container, 3 both e=unsupported by prover f=next layout in SMT dependency order
 //      ty=1 + the function of its `impl Drop`, or 0
@@ -291,7 +299,7 @@ fn build_methods()
 //  212 pattern a=value or tag b=variant token c=0 `_`, 1 integer, 2 negative integer, 3 bool, 4 variant
 //  213 method of an Option b=arguments c=0 or the value d=1 is_some,2 is_none,3 unwrap_or
 //      e=slot of the variable if c=0 f=type of the Option
-//  214 U64.from_bits a=operand
+//  214 U64.from_bits or I64.from_bits a=operand
 //  215 variant with fields a=its struct literal c=tag
 //   64 generic function a=module b=type parameter token c=params d=count e=body f=next ty=result
 //      AstNodes[0].a heads the list of templates. The original body is checked but never emitted.
@@ -315,7 +323,8 @@ fn build_methods()
 //  242 f-string: b=pieces
 //  243 match of states, fields as for 193. The checker turns it into 193 with the arms in order.
 //  244 @server { ... }: a=value b=first node inside
-//  124 is also a named Vec<u64> argument that moves to the callee: e=slot ty=5
+//  124 is also a named container that moves to a callee or into a new struct: e=slot ty=its type
+//      b=1 for `let w = take v` and `w = take v`, where it can be a struct with a container
 //  250 take of a new Vec<u64>: a=operand     251 `mut` argument: e=slot
 //  252 v.filter(|x| p).count() in a contract: a=method name b=first node of p c=p d=binder token e=its slot
 //      f=slot of v
@@ -331,6 +340,8 @@ fn build_methods()
 //  220 is_ok (d=1) or is_err (d=0) of a Result variable: c=its type e=slot
 //  221 unwrap_or of a Result variable: b=the other value c=its type e=slot
 //  222 method of any other expression d: fields as for 181. The checker turns it into 7 or 213.
+//  223 v[i] = x: b=index c=value d=0|field access e,f=the two `let` of `v[i] += x`, before this.
+//      The checker turns it into 7, 181 or 253.
 //  270 for loop: tok=variable a=start b=body c=end e=slot ty=u64|i64. The bounds are evaluated once.
 //  271 test: tok=`test` a=name token b=`test` c=next (head in AstNodes[0].f) d=module e=body
 //      Like a template, it is checked but never emitted.
@@ -395,13 +406,14 @@ fn build_constructs()
     construct(220, "a test of a Result", true, false, false, false);
     construct(221, "`unwrap_or`", true, false, false, false);
     construct(222, "a method of a value", true, false, false, false);
+    construct(223, "an assignment to an element", true, false, false, false);
     construct(60, "an enum", true, false, false, false);
     construct(61, "an enum variant", true, false, false, false);
     construct(210, "a `match`", true, false, false, false);
     construct(211, "a match arm", true, false, false, false);
     construct(212, "a match pattern", true, false, false, false);
     construct(213, "a method of an Option", true, false, false, false);
-    construct(214, "`U64.from_bits`", true, false, false, false);
+    construct(214, "`from_bits`", true, false, false, false);
     construct(215, "an enum variant with fields", true, false, false, false);
     construct(120, "a typestate", true, false, false, false);
     construct(121, "a typestate state", true, false, false, false);

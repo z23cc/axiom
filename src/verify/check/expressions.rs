@@ -167,28 +167,84 @@ impl Checker<'_> {
         }
     }
 
-    // A signed peer can supply context after we have checked the other operand.
-    // Only literals flowing directly to the join inherit it, not operands of a
-    // completed calculation or values already stored as u64.
-    fn check_signed_result(&mut self, expr: &Expr, f: &FnDef) {
+    /// Checks `expr`, which has the type `u64`, in a place for an `i64`. A literal and a calculation
+    /// with nothing but literals have no sign of their own. Any other value needs a conversion that
+    /// the program writes, because its bits can mean another number.
+    pub(super) fn require_signed(
+        &mut self,
+        expr: &Expr,
+        f: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
         match expr {
             Expr::IntLit(v, span) => self.check_signed_literal_range(*v, *span, f),
             Expr::IfExpr {
                 then_blk, else_blk, ..
             } => {
-                for block in [then_blk, else_blk] {
-                    self.check_signed_tail(block, f);
+                self.require_signed_tail(then_blk, f, env);
+                self.require_signed_tail(else_blk, f, env);
+            }
+            Expr::Match { arms, .. } => {
+                for arm in arms {
+                    if !Self::expr_always_terminates(&arm.body) {
+                        self.require_signed(&arm.body, f, env);
+                    }
                 }
             }
-            _ => {}
+            _ if is_literal_calculation(expr) || Self::is_guess(expr, env) => {}
+            _ => self.refuse_sign(expr, ("u64", "i64"), f),
         }
     }
 
-    fn check_signed_tail(&mut self, block: &Block, f: &FnDef) {
+    fn require_signed_tail(&mut self, block: &Block, f: &FnDef, env: &BTreeMap<String, VarInfo>) {
         if !block_always_terminates(block)
             && let Some(tail) = &block.tail
         {
-            self.check_signed_result(tail, f);
+            self.require_signed(tail, f, env);
+        }
+    }
+
+    /// Refuses `expr`, which has the type `from`, in a place for a `to`.
+    pub(super) fn refuse_sign(&mut self, expr: &Expr, (from, to): (&str, &str), f: &FnDef) {
+        let (text, module) = (fmt::format_expr(expr), to.to_uppercase());
+        // A block takes more than one line.
+        let (what, text) = match text.contains('\n') {
+            true => ("this value".to_string(), "value".to_string()),
+            false => (format!("`{text}`"), text),
+        };
+        let message = format!("{what} has the type {from}, and this place needs {to}");
+        let advice = match to {
+            "i64" => "a number above I64.MAX becomes negative",
+            _ => "a negative number becomes a large one",
+        };
+        let converted = format!("{module}.from_bits({text})");
+        let advice = format!("write `{converted}` to keep the 64 bits: {advice}");
+        // The span of any other expression is only a part of it.
+        let fix = matches!(expr, Expr::Var(..)).then(|| crate::parser::QuickFix {
+            span: expr.span(),
+            replacement: converted,
+        });
+        self.error_with_fix(
+            "SIGN_MISMATCH",
+            &f.name,
+            expr.span(),
+            message,
+            vec![advice],
+            fix,
+        );
+    }
+
+    /// Checks the operands of an operator that reads both as the same kind of integer.
+    pub(super) fn check_same_sign(
+        &mut self,
+        (lhs, lty): (&Expr, &TypeExpr),
+        rty: &TypeExpr,
+        f: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
+        // The right operand had the type of the left one as its expected type.
+        if self.resolve_alias(lty) == &TypeExpr::U64 && self.resolve_alias(rty) == &TypeExpr::I64 {
+            self.require_signed(lhs, f, env);
         }
     }
 
@@ -377,16 +433,16 @@ impl Checker<'_> {
                 } else {
                     None
                 };
-                let raw_rty = self.check_expr(rhs, f, active_tier, env, Some(&lty), in_contract);
+                // The count of a shift is a number of bits, whatever the sign of the other operand.
+                let counts = matches!(op, BinOp::Shl | BinOp::Shr) && !is_literal_calculation(rhs);
+                let peer = (!counts).then_some(&lty);
+                let raw_rty = self.check_expr(rhs, f, active_tier, env, peer, in_contract);
                 if let Some(skipped) = skipped {
                     self.moves.join_pending(&skipped);
                 }
                 self.check_operands_stay(held.as_slice(), f);
                 let rty = self.resolve_alias(&raw_rty).clone();
-                // Only the right operand received the other operand's type as context.
-                if lty == TypeExpr::U64 && rty == TypeExpr::I64 {
-                    self.check_signed_result(lhs, f);
-                }
+                self.check_same_sign((lhs, &lty), &rty, f, env);
                 let lhs_tp =
                     matches!(&lty, TypeExpr::Named(n) if self.active_type_params.contains(n));
                 match op {
@@ -596,6 +652,7 @@ impl Checker<'_> {
                     let lty = self.check_expr(lhs, f, active_tier, env, None, in_contract);
                     let changes = self.changes.len();
                     let rty = self.check_expr(rhs, f, active_tier, env, Some(&lty), in_contract);
+                    self.check_same_sign((lhs, &lty), &rty, f, env);
                     self.check_equality((lhs, &lty), (rhs, &rty), changes, f, env, *span);
                     for (side, ty) in [(lhs, &lty), (rhs, &rty)] {
                         let shown = "into `assert_eq`, which shows both values if they differ";
@@ -978,8 +1035,12 @@ impl Checker<'_> {
                     (true, false) => t2,
                     (false, false) => {
                         match (self.resolve_alias(&t1), self.resolve_alias(&t2)) {
-                            (TypeExpr::U64, TypeExpr::I64) => self.check_signed_tail(then_blk, f),
-                            (TypeExpr::I64, TypeExpr::U64) => self.check_signed_tail(else_blk, f),
+                            (TypeExpr::U64, TypeExpr::I64) => {
+                                self.require_signed_tail(then_blk, f, env)
+                            }
+                            (TypeExpr::I64, TypeExpr::U64) => {
+                                self.require_signed_tail(else_blk, f, env)
+                            }
                             _ => {}
                         }
                         self.join_branch_types(t1, t2)
@@ -1173,5 +1234,20 @@ impl Checker<'_> {
                 self.check_vec_lit(expr, elems, expected, f, active_tier, env, in_contract)
             }
         }
+    }
+}
+
+/// A calculation with nothing but integer literals.
+pub(super) fn is_literal_calculation(expr: &Expr) -> bool {
+    match expr {
+        Expr::IntLit(..) => true,
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+            ..
+        }
+        | Expr::Comptime { expr, .. } => is_literal_calculation(expr),
+        Expr::Binary { lhs, rhs, .. } => is_literal_calculation(lhs) && is_literal_calculation(rhs),
+        _ => false,
     }
 }

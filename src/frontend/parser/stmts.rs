@@ -99,7 +99,8 @@ impl Parser {
                     stmts.push(stmt);
                 }
                 _ => {
-                    self.statement = self.pos;
+                    let first = self.pos;
+                    self.statement = first;
                     let expr = self.parse_expr()?;
                     if matches!(
                         self.peek().kind,
@@ -121,6 +122,7 @@ impl Parser {
                             self.parse_expr()?
                         };
                         self.expect(&TokenKind::Semi, "';'")?;
+                        self.assignment(&expr, &value, first, &op_tok);
                         if op_tok.kind != TokenKind::Eq {
                             check_compound_target(&expr, &op_tok.kind, &value)?;
                         }
@@ -151,6 +153,7 @@ impl Parser {
                             span: op_tok.span,
                         });
                     } else if self.eat(&TokenKind::Semi) {
+                        self.set_statement(&expr, first);
                         let es = expr.span();
                         stmts.push(Stmt::ExprStmt { expr, span: es });
                     } else if self.check(&TokenKind::RBrace) {
@@ -389,7 +392,7 @@ impl Parser {
         }
 
         let mutable = self.eat(&TokenKind::Mut);
-        let (name, _) = self.expect_binding("variable name")?;
+        let (name, name_span) = self.expect_binding("variable name")?;
         let ty = if self.eat(&TokenKind::Colon) {
             Some(self.parse_type()?)
         } else {
@@ -398,6 +401,9 @@ impl Parser {
         self.expect(&TokenKind::Eq, "'='")?;
         let start = self.pos;
         let value = self.parse_stored()?;
+        if ty.is_none() {
+            self.let_spelling(name_span.end, start);
+        }
         // parse_primary canonicalizes Vec<u64> to Vec. Keep an explicit constructor's
         // element type on the binding so a later push cannot infer a different one.
         let ty = ty.or_else(|| {
@@ -729,7 +735,9 @@ impl Parser {
         }
         let (var, _) = self.expect_binding("loop variable")?;
         self.expect(&TokenKind::In, "'in'")?;
+        let first = self.pos;
         let start = self.parse_expr_no_struct_lit()?;
+        self.range_parens(&start, first);
         if self.eat(&TokenKind::DotDot) {
             let end = self.parse_expr_no_struct_lit()?;
             let body = self.parse_block()?;
