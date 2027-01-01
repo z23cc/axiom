@@ -113,7 +113,7 @@ fn partition_keeps_unproven_bounds_and_checked_addition() {
             fn main() -> u64 {{
                 let mut v: Vec<u64> = [9, 3, 2, 1];
                 sort(mut v, {range});
-                v.get(1)
+                v[1]
             }}"
         );
         for (args, exit) in [(JIT, 1), (FAST, status)] {

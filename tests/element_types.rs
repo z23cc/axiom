@@ -353,7 +353,7 @@ fn a_vector_converts_numbers() {
     );
     let floats = |ty: &str| {
         format!(
-            "let i: i64 = -3; let n = 2; let mut v = Vec<{ty}>.new();
+            "let i: i64 = -3; let n = 2; let mut v: Vec<{ty}> = [];
              v.push(i); v.push(n); v.push(1.5); v[1] = 4;
              if v[0] == -3.0 && v[1] == 4.0 && v[2] == 1.5 {{ 7 }} else {{ 8 }}"
         )
@@ -497,7 +497,7 @@ fn every_vector_checks_its_index() {
             (format!("v[1] = {value};"), "set index"),
         ] {
             let source = main_of(&format!(
-                "let mut v = Vec<{ty}>.new(); v.push({value}); {access} v.len()"
+                "let mut v: Vec<{ty}> = []; v.push({value}); {access} v.len()"
             ));
             for args in ENGINES {
                 let (out, err) = cli(&source, args, 1);

@@ -313,9 +313,9 @@ fn a_message_outlives_the_function_that_sends_it() {
                 "{items}
                  fn main() -> u64 uses {{ Task }} {{
                      let c: Channel<{elem}> = Channel.new(); let gate: Channel = Channel.new();
-                     let mut n = 0; for i in 0..4 {{ n = n + put(c, gate, Str.to_u64(f\"{{i * 10}}\")); }}
+                     let mut n = 0; for i in 0..4 {{ n += put(c, gate, Str.to_u64(f\"{{i * 10}}\")); }}
                      for i in 0..4 {{ gate.send(i); }}
-                     let mut s = 0; for i in 0..4 {{ let x: {elem} = c.recv(); s = s + {read}; }}
+                     let mut s = 0; for i in 0..4 {{ let x: {elem} = c.recv(); s += {read}; }}
                      s
                  }}"
             ),
@@ -344,7 +344,7 @@ fn a_message_outlives_the_function_that_sends_it() {
 fn a_field_keeps_what_a_round_of_a_loop_gives_it() {
     for (give, read) in [
         ("p.names.push(f\"{i}\");", "let x: str = p.names[i];"),
-        ("p.m.set(i, f\"{i}\");", "let x: str = p.m.get_or(i, \"\");"),
+        ("p.m[i] = f\"{i}\";", "let x: str = p.m.get_or(i, \"\");"),
         ("p.c.send(f\"{i}\");", "let x: str = p.c.recv();"),
         // The vector grows, and its new memory has to stay.
         ("p.v.push(Str.to_u64(f\"{i}\"));", "let x = f\"{p.v[i]}\";"),
@@ -419,7 +419,7 @@ fn a_method_of_a_field_takes_every_kind_of_argument() {
 #[test]
 fn an_assignment_and_a_call_read_from_left_to_right() {
     let vec = "let mut v = [5, 0, 0];";
-    let map = "let mut m = Map<u64, u64>.new(); m[0] = 5;";
+    let map = "let mut m = Map<u64, u64>.new(); m.get_or(0, 0) = 5;";
     for (body, value) in [
         (
             format!("{vec} let mut c = 0; v[log(mut c, 1)] = log(mut c, 2); c"),
@@ -466,7 +466,7 @@ fn an_assignment_and_a_call_read_from_left_to_right() {
 fn a_vector_keeps_the_type_of_its_elements_after_a_generic_call() {
     for (body, value) in [
         (
-            "let mut v: Vec<u8> = []; v.push(1); size(v); v.push(299 + 1); v[1] + v.bytes() * 100",
+            "let mut v: Vec<u8> = []; v.push(1); size(v); v.push(299 + 1); v.get_or(1, 0) + v.bytes() * 100",
             "244",
         ),
         (
@@ -495,14 +495,14 @@ fn every_engine_reads_an_element_after_the_key_and_the_value() {
     for (body, value) in [
         ("let mut v = [5]; v[0] += wipe(mut v); v[0]", 101),
         (
-            "let mut m = Map<u64, u64>.new(); m[0] = 5; m[0] += wipe_map(mut m); m[0]",
+            "let mut m = Map<u64, u64>.new(); m.get_or(0, 0) = 5; m.get_or(0, 0) += wipe_map(mut m); m.get_or(0, 0)",
             101,
         ),
     ] {
         let source = format!(
             "module m
              fn wipe(mut v: Vec<u64>) -> u64 {{ v[0] = 100; 1 }}
-             fn wipe_map(mut m: Map<u64, u64>) -> u64 {{ m[0] = 100; 1 }}
+             fn wipe_map(mut m: Map<u64, u64>) -> u64 {{ m.get_or(0, 0) = 100; 1 }}
              fn main() -> u64 {{ {body} }}"
         );
         engines::agree(&source, value);
@@ -1090,14 +1090,19 @@ fn a_change_of_a_copy_of_an_element_is_refused() {
         ("vs()", "v.get(0)", "puts(mut IT, 7)", "v[0].a"),
         ("vs()", "v.get(0)", "bump(mut IT.a, 7)", "v[0].a"),
         ("vs()", "v.get(0)", "IT.p.inc(7)", "v[0].p.a"),
-        ("ms()", "v[1]", "IT.put(7)", "v[1].a"),
-        ("ms()", "v[1]", "puts(mut IT, 7)", "v[1].a"),
-        ("ms()", "v[1]", "bump(mut IT.a, 7)", "v[1].a"),
-        ("ms()", "v[1]", "IT.p.inc(7)", "v[1].p.a"),
+        ("ms()", "v.get_or(1, 0)", "IT.put(7)", "v[1].a"),
+        ("ms()", "v.get_or(1, 0)", "puts(mut IT, 7)", "v[1].a"),
+        ("ms()", "v.get_or(1, 0)", "bump(mut IT.a, 7)", "v[1].a"),
+        ("ms()", "v.get_or(1, 0)", "IT.p.inc(7)", "v[1].p.a"),
         ("ms()", "v.get(1)", "IT.put(7)", "v[1].a"),
         ("[1]", "v[0]", "bump(mut IT, 7)", "v[0]"),
-        ("mn()", "v[1]", "bump(mut IT, 7)", "v[1]"),
-        ("mn()", "v.get(1)", "bump(mut IT, 7)", "v[1]"),
+        (
+            "mn()",
+            "v.get_or(1, 0)",
+            "bump(mut IT, 7)",
+            "v.get_or(1, 0)",
+        ),
+        ("mn()", "v.get(1)", "bump(mut IT, 7)", "v.get_or(1, 0)"),
         ("[\"a\"]", "v[0]", "name(mut IT)", "v[0].len()"),
         ("[(1, 1)]", "v[0]", "pair(mut IT)", "v[0].1"),
         ("vo()", "v[0]", "some(mut IT)", "v[0].unwrap_or(1)"),
@@ -1269,7 +1274,7 @@ fn replacing_a_vector_row_releases_only_its_own_share() {
 
 #[test]
 fn replacing_a_row_through_a_copy_is_still_refused() {
-    for arg in ["v.get(0)", "m[0]"] {
+    for arg in ["v.get(0)", "m.get_or(0, 0)"] {
         engines::refused(
             &format!(
                 "module m

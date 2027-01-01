@@ -147,7 +147,7 @@ fn a_value_from_a_map_stays_when_the_map_drops_it() {
 /// A later part of the statement can replace an element that an earlier part reads.
 #[test]
 fn a_reader_has_its_element_until_the_statement_ends() {
-    let vec = "let mut v: Vec<T> = Vec.new(); v.push(new(3)); v.push(new(3)); ";
+    let vec = "let mut v: Vec<T> = []; v.push(new(3)); v.push(new(3)); ";
     let turns = [
         "both(v[0], swap(mut v))",
         "both(v[0], same(same(swap(mut v))))",
@@ -157,7 +157,7 @@ fn a_reader_has_its_element_until_the_statement_ends() {
         "let f = || swap(mut v); both(v[0], f())",
         "size(v[0]) + size(v[1]) + both(v[0], swap(mut v)) - 6",
         "let mut net = new Net { items: v }; both(net.items[0], net.step())",
-        "let mut grid: Vec<Vec<T>> = Vec.new(); grid.push(v); both(grid[0][0], swap(mut grid[0]))",
+        "let mut grid: Vec<Vec<T>> = []; grid.push(v); both(grid[0][0], swap(mut grid[0]))",
     ]
     .map(|turn| format!("{vec}{turn}"));
     let turns: Vec<_> = turns.iter().map(String::as_str).collect();
@@ -182,18 +182,13 @@ fn a_row_stays_when_a_closure_replaces_it() {
     let rows = "let mut v: Vec<Vec<u64>> = []; v.push(row(3));";
     let grid = "let mut v: Vec<Vec<Vec<u64>>> = []; v.push([row(3)]); v.push([row(5)]);";
     let map = "let mut m = Map<u64, Vec<Vec<u64>>>.new(); m[1] = [row(3)];";
-    let set =
-        |place: &str| format!("if true {{ {place}.set(0, row(2)); noise(); 1 }} else {{ 0 }}");
+    let set = |place: &str| format!("if true {{ {place}[0] = row(2); noise(); 1 }} else {{ 0 }}");
     let cases = [
         (rows, "cut(mut v[0])".to_string(), "v[0]"),
-        (grid, "swap(mut v[0])".to_string(), "v[0].get(0)"),
-        (grid, set("v[0]"), "v[0].get(0)"),
+        (grid, "swap(mut v[0])".to_string(), "v[0][0]"),
+        (grid, set("v[0]"), "v[0][0]"),
         (grid, set("v.get(0)"), "v.get(0).get(0)"),
-        (
-            grid,
-            set("(if n == 0 { v[0] } else { v[1] })"),
-            "v[0].get(0)",
-        ),
+        (grid, set("(if n == 0 { v[0] } else { v[1] })"), "v[0][0]"),
         (map, set("m.get(1)"), "m.get(1)[0]"),
     ];
     let turns = cases.iter().flat_map(|(vars, change, read)| {
@@ -225,7 +220,7 @@ fn a_row_stays_when_a_closure_replaces_it() {
 /// The guards run before the arm that reads the payload.
 #[test]
 fn a_payload_stays_through_the_guards_and_the_arm() {
-    let vec = "let mut v: Vec<T> = Vec.new(); v.push(new(4));";
+    let vec = "let mut v: Vec<T> = []; v.push(new(4));";
     let map = "let mut m = Map<u64, T>.new(); m[1] = new(4);";
     let turns = [
         format!(
@@ -246,7 +241,7 @@ fn a_payload_stays_through_the_guards_and_the_arm() {
 /// A turn can replace its own element and one that comes later.
 #[test]
 fn a_loop_has_each_element_from_its_start() {
-    let vec = "let mut v: Vec<T> = Vec.new(); v.push(new(1)); v.push(new(3)); let mut s = 0; ";
+    let vec = "let mut v: Vec<T> = []; v.push(new(1)); v.push(new(3)); let mut s = 0; ";
     let turns = [
         "for x in v { v[0] = new(5); noise(); s += size(x); } s",
         "for x in v { v[1] = new(5); noise(); s += size(x); } s",

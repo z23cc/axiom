@@ -188,7 +188,7 @@ fn reserve_each_destination_once_for_the_exact_number_of_pushes() {
     for (kind, suffix) in [("u8", "_u8"), ("f32", "_f32"), ("f64", "_f64")] {
         let elem = if kind == "u8" { "i" } else { "1.0" };
         let (presized, text) = specialized(&format!(
-            "let mut v = Vec<{kind}>.new(); let mut i = 7;
+            "let mut v: Vec<{kind}> = []; let mut i = 7;
              while i < 32 {{ v.push({elem}); i += 1; }}"
         ));
         assert_eq!(presized, 1, "{text}");

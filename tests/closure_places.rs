@@ -884,7 +884,7 @@ fn an_arm_and_a_closure_reach_a_closure_value_around_them() {
         "let q = || handle Ask.get(1) with Ask { get(k) => g() }; q()",
         "handle Ask.get(1) with Ask { get(k) => handle Ask.get(1) with Ask { get(j) => g() } }",
         "handle Ask.get(1) with Ask {
-             get(k) => if k == 1 { let v = [1]; let w = v.map(|x| g()); w.get(0) } else { 3 }
+             get(k) => if k == 1 { let v = [1]; let w = v.map(|x| g()); w[0] } else { 3 }
          }",
         "let mut t = 0;
          for i in 0..2 { t += handle Ask.get(1) with Ask { get(k) => g() }; }

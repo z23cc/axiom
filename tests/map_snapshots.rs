@@ -60,7 +60,7 @@ fn map_snapshots_keep_the_element_type_and_insertion_order() {
             ),
             (
                 "let mut m = Map<u64, u8>.new(); m[2] = 200; m[1] = 7;
-                 let v = m.values(); v.get(1)",
+                 let v = m.values(); v[1]",
                 7,
             ),
             (

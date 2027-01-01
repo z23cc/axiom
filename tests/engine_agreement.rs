@@ -264,7 +264,7 @@ fn a_proven_function_keeps_its_runtime_checks() {
                          v[self.n]
                      }}
                  }}
-                 fn one(n: u64) -> Vec<u64> {{ let mut v = Vec.new(); v.push(n); v }}
+                 fn one(n: u64) -> Vec<u64> {{ let mut v: Vec<u64> = []; v.push(n); v }}
                  {}",
                 program.replace("CALL", call).replace("BAD", bad)
             );
@@ -1481,7 +1481,7 @@ fn a_sum_reports_the_first_fault() {
             "module sums
              fn total(v: Vec<u64>, from: u64, to: u64, start: u64) -> u64 {{
                  let mut t = start;
-                 for i in from..to {{ t = t {op} v.get(i); }}
+                 for i in from..to {{ t = t {op} v[i]; }}
                  t
              }}
              fn main() -> u64 {{ total([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], {call}) }}"
@@ -3744,7 +3744,7 @@ fn a_loop_without_overflow_checks_still_overflows() {
 
 #[test]
 fn checked_access_through_mut_vec_retains_index_faults() {
-    for body in ["v.get(i)", "v[i] = 99; 0"] {
+    for body in ["v[i]", "v[i] = 99; 0"] {
         let source = format!(
             "module m
             fn access(mut v: Vec<u64>, i: u64) -> u64 {{ {body} }}

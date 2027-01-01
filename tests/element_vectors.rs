@@ -14,12 +14,12 @@ const FORMS: &[(&str, u64)] = &[
         43,
     ),
     (
-        "let mut v = Vec<T>.new(); v.reserve(3); v.push(new(7)); k(v[0]) * 10 + v.len()",
+        "let mut v: Vec<T> = []; v.reserve(3); v.push(new(7)); k(v[0]) * 10 + v.len()",
         71,
     ),
     // A variable that goes into the vector is not freed with its scope.
     (
-        "let mut v = Vec<T>.new(); for i in 0..9 { let x = new(i); v.push(x); } reuse(); all(v)",
+        "let mut v: Vec<T> = []; for i in 0..9 { let x = new(i); v.push(x); } reuse(); all(v)",
         36,
     ),
     (
@@ -43,7 +43,7 @@ const FORMS: &[(&str, u64)] = &[
         42,
     ),
     (
-        "let mut v: Vec<T> = Vec.new(); v.push(new(4)); let mut h = new Holder { v: Vec.with_capacity(1), n: 1 }; h.v.push(new(3)); reuse(); all(v) * 10 + all(h.v)",
+        "let mut v: Vec<T> = []; v.push(new(4)); let mut h = new Holder { v: Vec.with_capacity(1), n: 1 }; h.v.push(new(3)); reuse(); all(v) * 10 + all(h.v)",
         43,
     ),
     // Reading does not take the element.
@@ -83,7 +83,7 @@ const FORMS: &[(&str, u64)] = &[
         3,
     ),
     (
-        "let mut g = Vec<Vec<T>>.new(); for i in 0..4 { let v = made(i); g.push(v); } reuse(); let mut s = 0; for v in g { s = s * 10 + all(v); } s * 10 + g[2].len()",
+        "let mut g: Vec<Vec<T>> = []; for i in 0..4 { let v = made(i); g.push(v); } reuse(); let mut s = 0; for v in g { s = s * 10 + all(v); } s * 10 + g[2].len()",
         132,
     ),
 ];
@@ -573,7 +573,7 @@ fn a_vector_cannot_own_a_borrowed_resource_even_inside_a_holder() {
         let borrowed = format!(
             "{RESOURCE}
 struct Holder {{ r: Res }}
-fn add({param}) uses {{ Log }} {{ let mut v = Vec<{element}>.new(); v.push({value}); }}
+fn add({param}) uses {{ Log }} {{ let mut v: Vec<{element}> = []; v.push({value}); }}
 fn main() -> u64 {{ 1 }}"
         );
         refused(&borrowed, "MVS_MOVE_FROM_BORROW");

@@ -21,7 +21,7 @@ fn rejects(items: &str, code: &str, symbol: &str, message: &str) -> String {
 fn vector_indices_bounds_and_capacity_require_unsigned_integers() {
     for ty in ["i64", "f64", "str"] {
         for (expr, method) in [
-            ("v.get(i)", "get"),
+            ("v[i]", "get"),
             ("v[i]", "get"),
             ("v[i] = 1", "get"),
             ("v.set(i, 1)", "set"),

@@ -634,12 +634,12 @@ fn signed_vec_literal_infers_i64() {
 
 #[test]
 fn signed_vec_push_infers_i64() {
-    check_vec_element_sign("let x: i64 = -8; let mut v = Vec.new(); v.push(x);", 3);
+    check_vec_element_sign("let x: i64 = -8; let mut v: Vec<i64> = []; v.push(x);", 3);
 }
 
 #[test]
 fn signed_vec_push_infers_i64_declared_after_construction() {
-    check_vec_element_sign("let mut v = Vec.new(); let x: i64 = -8; v.push(x);", 3);
+    check_vec_element_sign("let mut v: Vec<i64> = []; let x: i64 = -8; v.push(x);", 3);
 }
 
 #[test]
@@ -652,7 +652,7 @@ fn signed_vec_explicit_annotations_control_element_sign() {
     for (ty, expected) in [("i64", 3), ("u64", 0)] {
         check_vec_element_sign(&format!("let v: Vec<{ty}> = [-8];"), expected);
         check_vec_element_sign(
-            &format!("let x: i64 = -8; let mut v: Vec<{ty}> = Vec.new(); v.push(x);"),
+            &format!("let x: i64 = -8; let mut v: Vec<{ty}> = []; v.push(x);"),
             expected,
         );
     }
@@ -1046,7 +1046,7 @@ fn smt_falls_back_for_return_inside_if_expression() {
 #[test]
 fn smt_proves_signed_loop_exit_from_invariant() {
     let body = "let mut x: i64 = 3;
-        while x > -1 invariant { x >= -1 } decreases { x + 1 } { x = x - 1; }";
+        while x > -1 invariant { x >= -1 } decreases { x + 1 } { x -= 1; }";
     for exit in ["x", "return x;"] {
         let source = format!("{body} {exit}");
         assert_claim("", "i64", &source, "r >= 0", VerifyStatus::ProofFailed);
@@ -1149,7 +1149,7 @@ fn smt_wraps_signed_elements_stored_in_unsigned_vectors() {
 fn smt_unrolls_mixed_sign_while_conditions_with_signed_comparison() {
     let body = "let a: u64 = 18446744073709551615;
         let mut i: i64 = 0; let mut n: u64 = 0;
-        while a < i { n += 1; i = i - 1; }
+        while a < i { n += 1; i -= 1; }
         n";
     assert_claim("", "u64", body, "r == 0", VerifyStatus::ProofFailed);
     assert_claim("", "u64", body, "r == 1", VerifyStatus::Proven);

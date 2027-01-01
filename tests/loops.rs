@@ -117,11 +117,11 @@ fn an_index_from_a_range_can_be_out_of_bounds() {
     let dir = std::env::temp_dir().join(format!("axiom-loops-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     for body in [
-        "for i in -1..v.len() { s = s + v[i]; }",
+        "for i in -1..v.len() { s += v[i]; }",
         // The body makes the vector shorter than the range.
-        "for i in 0..v.len() { v = [9]; s = s + v[i]; }",
-        "for i in 0..v.len() { s = s + v[i]; if i == 1 { v = [9]; } }",
-        "for i in 0..v.len() { v.clear(); s = s + v[i]; }",
+        "for i in 0..v.len() { v = [9]; s += v[i]; }",
+        "for i in 0..v.len() { s += v[i]; if i == 1 { v = [9]; } }",
+        "for i in 0..v.len() { v.clear(); s += v[i]; }",
         "for i in 0..v.len() { let e = v.pop(); s = s + v[i] + e; }",
         "for i in 0..v.len() { let e = match i { 0 => v.pop(), _ => 0 }; s = s + v[i] + e; }",
         "for i in 0..v.len() { s = s + empty(mut v) + v[i]; }",
@@ -621,7 +621,7 @@ fn a_loop_can_change_more_variables_than_there_are_registers() {
             let make = each(&|i| format!("let mut a{i} = n + {i}; "));
             let step = each(&|i| match i {
                 0 => String::new(),
-                _ => format!("a{i} = a{i} + a{} * 3; ", i - 1),
+                _ => format!("a{i} += a{} * 3; ", i - 1),
             });
             let call = if calls { "a0 = deep(2, a0); " } else { "" };
             let sum = each(&|i| format!(" + a{i}"));

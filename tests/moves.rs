@@ -398,7 +398,7 @@ fn a_field_has_no_second_owner() {
         "MVS_MOVE_FROM_BORROW",
         "a container owns its elements",
         &[
-            "let h = new H { v: mk(1) }; let mut a = Vec<Vec<u64>>.new(); a.push(h.v); a.len()",
+            "let h = new H { v: mk(1) }; let mut a: Vec<Vec<u64>> = []; a.push(h.v); a.len()",
             "let h = new H { v: mk(1) }; let mut m = Map<u64, Vec<u64>>.new(); m.set(1, h.v); m.len()",
             "let h = new H { v: mk(1) }; let a = [h.v]; a.len()",
         ],

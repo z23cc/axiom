@@ -287,7 +287,7 @@ fn callbacks_can_read_captures_and_use_declared_effects() {
         ),
         ("let f = |x| show(x); f(2)", "3"),
         (
-            "let mut v = Vec.new(); let f = |x| v.push(x); f(1); f(2); v.len()",
+            "let mut v: Vec<u64> = []; let f = |x| v.push(x); f(1); f(2); v.len()",
             "2",
         ),
         (

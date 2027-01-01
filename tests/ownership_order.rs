@@ -292,7 +292,7 @@ fn proven_vector_reads_the_log_before_drop() {
         &format!(
             "{LOG}
         fn f(n: u64) -> u64 uses {{ Log }} ensures |r| {{ r == old(Log.len()) }}
-        {{ let v = [look(new R {{ id: n }}), Log.len()]; v.get(1) }}
+        {{ let v = [look(new R {{ id: n }}), Log.len()]; v[1] }}
         fn main() -> u64 uses {{ Log }} {{ f(3) }}"
         ),
         "0",

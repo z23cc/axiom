@@ -610,7 +610,7 @@ fn cold_jits_compile_four_thousand_functions_within_thirty_seconds() {
     }
     source.push_str("fn main() -> u64 {\n    let mut t: u64 = 1;\n");
     for i in (0..4000).step_by(80) {
-        writeln!(source, "    t = t ^ f{i}({i}, 7);").unwrap();
+        writeln!(source, "    t ^= f{i}({i}, 7);").unwrap();
     }
     source.push_str("    t\n}\n");
 
@@ -1158,7 +1158,7 @@ fn linked_build_keeps_completed_direct_helpers_across_edits() {
             for i in 0..count {
                 writeln!(src, "x=h{i}(x);").unwrap();
             }
-            src.push_str("let mut v: Vec<u64>=[]; v.push(x); v.get(0) }");
+            src.push_str("let mut v: Vec<u64>=[]; v.push(x); v[0] }");
             fs::write(root.join("main.ax"), src).unwrap();
             let out = cli_with_exit(&root, &cache, &build, 0);
             assert!(

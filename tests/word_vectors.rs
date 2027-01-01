@@ -12,7 +12,7 @@ fn word_methods_preserve_elements() {
         ("Key<Row>", "a", "b"),
     ] {
         let body = format!("{{
-            let mut v = Vec<{ty}>.new();
+            let mut v: Vec<{ty}> = [];
             v.reserve(25);
             if v.count() != 0 || v.any(|x| x == {lo}) || !v.all(|x| x == {hi}) {{ return 10; }}
             v.push({hi});

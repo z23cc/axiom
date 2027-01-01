@@ -337,7 +337,7 @@ fn a_spawn_in_a_server_block_can_take_a_vector_of_the_function() {
             "150",
         ),
         (
-            "let w = mk(k); spawn { eat(take v, c); } w.get(0)",
+            "let w = mk(k); spawn { eat(take v, c); } w[0]",
             "for i in 0..200 { s += go(2, c) + c.recv(); }",
             "800",
         ),
@@ -345,7 +345,7 @@ fn a_spawn_in_a_server_block_can_take_a_vector_of_the_function() {
         runs(
             &format!(
                 "module m
-                 fn mk(n: u64) -> Vec<u64> {{ let mut v = Vec.new(); v.push(n); v }}
+                 fn mk(n: u64) -> Vec<u64> {{ let mut v: Vec<u64> = []; v.push(n); v }}
                  fn eat(take v: Vec<u64>, c: Channel<u64>) uses {{ Task }} {{ c.send(v[0]); }}
                  @client fn go(k: u64, c: Channel<u64>) -> u64 uses {{ Net, Task }} {{ let v = mk(k); @server {{ {block} }} }}
                  fn main() -> u64 uses {{ Net, Task }} {{ let c = Channel<u64>.new(); let mut s: u64 = 0; {body} s }}"

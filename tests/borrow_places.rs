@@ -156,7 +156,7 @@ fn a_row_ends_the_borrow_when_the_row_itself_changes() {
     let named = "let mut row = m.get(1); let r = row[0];";
     for (body, cause) in [
         ("let r = m.get(1)[0]; m.remove(1);", "m.remove"),
-        (&format!("{named} row.set(0, make(5));") as &str, "row.set"),
+        (&format!("{named} row[0] = make(5);") as &str, "row.set"),
         (&format!("{named} m.get(1).set(0, make(5));"), "set"),
         (&format!("{named} put_row(mut m);"), "put_row"),
         (&format!("{named} m.remove(1); row = [];"), "row = ..."),
@@ -442,9 +442,9 @@ fn a_par_for_does_not_move_an_element_read_before_it() {
 
 #[test]
 fn a_program_that_follows_the_advice_runs() {
-    let read_first = "let r = m.get(1); let n = read(r); m.set(1, make(2)); n";
+    let read_first = "let r = m.get(1); let n = read(r); m[1] = make(2); n";
     keeps(MAP, read_first, &["use 1", "drop 1", "drop 2"], 1);
-    let new_name = "let r = m.get(1); m.set(1, make(2)); let next = m.get(1); read(next)";
+    let new_name = "let r = m.get(1); m[1] = make(2); let next = m.get(1); read(next)";
     keeps(MAP, new_name, &["drop 1", "use 2", "drop 2"], 2);
 
     let setup = "let mut v = [make(1)]; let mut t = 0;";
@@ -491,8 +491,8 @@ fn a_contract_can_name_a_borrowed_element() {
 fn a_contract_cannot_own_a_resource() {
     for value in [
         "make(r)",
-        "if r > 1 { v.get(0) } else { make(r) }",
-        "if r > 1 { make(r) } else { v.get(0) }",
+        "if r > 1 { v[0] } else { make(r) }",
+        "if r > 1 { make(r) } else { v[0] }",
     ] {
         refused(
             &format!(

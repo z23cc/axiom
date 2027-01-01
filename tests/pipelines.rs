@@ -59,8 +59,8 @@ fn a_pipeline_over_numbers_below_zero_is_signed() {
         ("i64", "(-2..7).map(|x| x * 2).sum()", "36"),
         ("i64", "(-9..0).filter(|x| x % 2 == 0).sum()", "-20"),
         ("i64", "(-3..0).sum()", "-6"),
-        ("i64", "let v = (-2..3).collect(); v.get(0)", "-2"),
-        ("i64", "let v = (-2..3).map(|x| x * 2); v.get(0)", "-4"),
+        ("i64", "let v = (-2..3).collect(); v[0]", "-2"),
+        ("i64", "let v = (-2..3).map(|x| x * 2); v[0]", "-4"),
         ("i64", "(3..-2).map(|x| x).sum()", "0"),
         ("u64", "(-2..3).count()", "5"),
         ("u64", "(-2..3).filter(|x| x < 0).count()", "2"),
@@ -696,7 +696,7 @@ fn a_pipeline_does_not_see_what_the_loop_changes() {
             ),
             (
                 "let mut h = new H { v: [10, 20, 30] }; let mut s = 0;
-                 for x in h.v.map(|x| x + 1) { h.v.set(1, 999); h.v.set(2, 999); s += x; }
+                 for x in h.v.map(|x| x + 1) { h.v[1] = 999; h.v[2] = 999; s += x; }
                  s",
                 63,
             ),

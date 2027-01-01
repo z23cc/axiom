@@ -501,11 +501,11 @@ fn a_loop_that_only_keeps_numbers_has_an_automatic_arena() {
     let cases = [
         ("let s = f\"{i}\"; n += s.len();", 5),
         (
-            "let a = f\"{i}\"; let b = a; n = n + Str.len(Str.concat(b, a));",
+            "let a = f\"{i}\"; let b = a; n += Str.len(Str.concat(b, a));",
             10,
         ),
         (
-            "let s = Str.concat(words.get(i % 2), \"x\"); n = n + Str.to_u64(Str.slice(s, 0, 1));",
+            "let s = Str.concat(words.get(i % 2), \"x\"); n += Str.to_u64(Str.slice(s, 0, 1));",
             7,
         ),
         (
@@ -608,7 +608,7 @@ fn a_container_grows_where_it_was_made() {
             "Map<str, u64>",
             "v.set(f\"k{i}\", i * 2);",
             "w.set(f\"j{i}\", 7777);",
-            "for i in 0..100 { s = s + v.get_or(f\"k{i}\", 5); }",
+            "for i in 0..100 { s += v.get_or(f\"k{i}\", 5); }",
             9900,
         ),
         (

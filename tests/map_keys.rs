@@ -71,7 +71,7 @@ fn a_key_of_another_type_is_refused() {
         map("u64", "v.get_or(\"a\", 0)"),
         map("u64", "if v.has(true) { 1 } else { 2 }"),
         map("str", "if v.remove(3) { 1 } else { 2 }"),
-        map("str", "v[3]"),
+        map("str", "v.get_or(3, 0)"),
         map("bool", "v[1] = 5; v.len()"),
         map("str", "let t = taint(\"a\"); v[t] = 1; v.len()"),
         "let mut v = Map<u64, u64>.new(); v[1.5] = 5; v.len()".into(),
@@ -103,7 +103,7 @@ fn every_engine_finds_the_same_keys() {
             "911",
         ),
         (
-            "let mut v = Map<u64, u64>.new(); v[3] = 7; v[4] = 9; v.len() * 100 + v.get_or(3, 0)",
+            "let mut v = Map<u64, u64>.new(); v.get_or(3, 0) = 7; v[4] = 9; v.len() * 100 + v.get_or(3, 0)",
             "207",
         ),
         (

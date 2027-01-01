@@ -720,7 +720,7 @@ package calc
 func tri(n uint64) uint64 {
     acc := uint64(0)
     for i := uint64(0); i < n; i++ {
-        acc = acc + i
+        acc += i
     }
     return acc
 }
