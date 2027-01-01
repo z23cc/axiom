@@ -33,7 +33,7 @@ fn an_empty_list_has_the_type_of_its_place() {
                 27,
             ),
             (
-                "let mut l = line(); l.b.push(\"xyz\"); l.d.push(-1); l.e.push(300); if l.d[0] < 0 { l.b[0].len() * 100 + l.e[0] } else { 0 }",
+                "let mut l = line(); l.b.push(\"xyz\"); l.d.push(-1); l.e.push(l.b.len() + 299); if l.d[0] < 0 { l.b[0].len() * 100 + l.e[0] } else { 0 }",
                 344,
             ),
             ("line().add([]) + L.none().len() + line().f.len()", 2),
@@ -59,6 +59,10 @@ fn an_empty_list_has_the_type_of_its_place() {
             ("let b = new Box<str> { v: [] }; b.v.len()", 0),
         ],
     );
+    let literal =
+        format!("module m\n{ITEMS}\nfn main() -> u64 {{ let mut l = line(); l.e.push(300); 0 }}");
+    let words = "integer literal 300 is out of range for u8";
+    engines::no_check(&literal, "TYPE_MISMATCH", words);
 }
 
 #[test]

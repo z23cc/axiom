@@ -298,8 +298,8 @@ fn find_byte_alternates_between_two_growing_buffers() {
           let y = b.as_str();
           let mut found = 0;
           for i in 0..600000 {
-            if Str.find_byte(x, 44, i * 10) == i * 10 + 9 { found += 1; }
-            if Str.find_byte(y, 44, i * 8) == i * 8 + 7 { found += 1; }
+            if Str.find_byte(x, 44, i * 10) == I64.from_bits(i * 10 + 9) { found += 1; }
+            if Str.find_byte(y, 44, i * 8) == I64.from_bits(i * 8 + 7) { found += 1; }
           }
           b.push_byte(44);
           if Str.find_byte(b.as_str(), 44, 4800000) == 4800000 { found += 1; }

@@ -66,6 +66,12 @@ fn all_give(cases: &[(&str, &str, &str)]) {
     runs(&source, &[LLVM], &ok);
 }
 
+/// Checks that a function with the type and the body has the error `code`.
+fn refuses(ty: &str, body: &str, code: &str, words: &str) {
+    let source = format!("module m\n{FNS}fn main() -> {ty} {{ {body} }}");
+    no_check(&source, code, words);
+}
+
 #[test]
 fn a_vector_literal_holds_strings_without_a_written_type() {
     all_give(&[
@@ -331,13 +337,23 @@ fn a_closure_in_a_variable_has_the_types_of_what_it_uses() {
         ),
         ("f64", "let t = p().f; let g = |x| x * t; g(2.0)", "3.0"),
         ("f64", "let p = p(); let g = |x| p.f * 2.0; g(1)", "3.0"),
-        ("i64", "let t = p().i; let g = |x| x + t; g(1)", "-2"),
+        (
+            "i64",
+            "let t = p().i; let g = |x| I64.from_bits(x) + t; g(1)",
+            "-2",
+        ),
         (
             "str",
-            r#"let t = p().i; let g = |x| x + t; let r = g(1); f"{r}""#,
+            r#"let t = p().i; let g = |x| I64.from_bits(x) + t; let r = g(1); f"{r}""#,
             r#""-2""#,
         ),
     ]);
+    refuses(
+        "i64",
+        "let t = p().i; let g = |x| x + t; g(1)",
+        "SIGN_MISMATCH",
+        "`x` has the type u64",
+    );
 }
 
 /// What the body gives, or what it captures, does not say what the parameters are.
@@ -359,7 +375,11 @@ fn the_parameters_of_a_closure_have_the_types_of_the_arguments() {
             r#"let g = |x| x / 2; let r = g(-5); f"{r}""#,
             r#""-2""#,
         ),
-        ("bool", "let t = p().i; let g = |x| x > t; g(3)", "true"),
+        (
+            "bool",
+            "let t = p().i; let g = |x| I64.from_bits(x) > t; g(3)",
+            "true",
+        ),
         ("f64", "let t = p().f; let g = |x| (x / 2) * t; g(3)", "1.5"),
         ("f64", "let g = |n| odd((n / 2) * 2 - 1); g(3)", "1.5"),
         (
@@ -380,6 +400,12 @@ fn the_parameters_of_a_closure_have_the_types_of_the_arguments() {
             "9",
         ),
     ]);
+    refuses(
+        "bool",
+        "let t = p().i; let g = |x| x > t; g(3)",
+        "SIGN_MISMATCH",
+        "`x` has the type u64",
+    );
 }
 
 #[test]
@@ -637,7 +663,7 @@ fn a_loop_sees_what_a_closure_changes_in_a_captured_vector() {
         each("let g = |x| v.push(x);").replace("size(v)", "v.len()"),
         each("let g = |x| grow(mut v);"),
         each("let h = |x| v.push(x); let g = |x| h(x);"),
-        each("let g = |x| if x < 9 { let mut u = v; u.push(x); x } else { 0 };"),
+        each("let g = |x| if x < 9 { grow(mut v); x } else { 0 };"),
         each("let h = |x| if x < 9 { v.push(x); x } else { 0 }; let g = h;"),
         each("let g = |x| if x < 9 { v.push(x); x } else { 0 };").replace("g(i)", "number_of(g(i), |x| x)"),
         each("let mut w = new Names { all: words(), n: 1 }; let g = |x| if x < 9 { w.all.push(\"a\"); x } else { 0 };")
@@ -645,8 +671,15 @@ fn a_loop_sees_what_a_closure_changes_in_a_captured_vector() {
     ];
     let cases = bodies.each_ref().map(|body| ("u64", body.as_str(), "234"));
     all_give(&cases);
+    let second_name = "let g = |x| if x < 9 { let mut u = v; u.push(x); x } else { 0 };";
+    refuses("u64", &each(second_name), "CONTAINER_ALIAS", "'u' and 'v'");
     // The closure has a copy of the variable, and of the fields of the struct.
     all_give(&[
+        (
+            "u64",
+            &each(&second_name.replace("= v;", "= v.clone();")),
+            "111",
+        ),
         (
             "u64",
             &each("let g = |x| if x < 9 { v = [x, x]; x } else { 0 };"),
@@ -693,10 +726,21 @@ fn a_closure_returns_only_new_containers() {
     .map(|code| format!("{code} {after}"));
     let cases = bodies.each_ref().map(|body| ("u64", body.as_str(), "2574"));
     all_give(&cases);
-    // Two containers are equal if they are the same one.
+    for equality in [
+        "let v = [1]; v == v",
+        "let v = [1]; let w = [1]; v != w",
+        "let g = |x| [x]; g(1) != g(1)",
+        "let g = |x| [x]; let p = g(1); let q = g(1); p == q",
+    ] {
+        refuses("bool", equality, "CONTAINER_EQUALITY", "two Vec values");
+    }
     all_give(&[
-        ("bool", "let v = [1]; let w = [1]; v == v && v != w", "true"),
-        ("bool", "let g = |x| [x]; g(1) != g(1)", "true"),
+        (
+            "bool",
+            "let v = [1]; let w = [1]; v.len() == w.len() && v[0] == w[0]",
+            "true",
+        ),
+        ("bool", "let g = |x| [x]; g(1)[0] != g(2)[0]", "true"),
     ]);
 }
 

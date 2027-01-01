@@ -2,7 +2,7 @@
 use crate::engines;
 use crate::support;
 use axiom::smt::{VerifyStatus, verify_module};
-use engines::{ALL, agree, runs};
+use engines::{ALL, agree, no_check, runs};
 use support::workspace;
 
 const ITEMS: &str = "struct W { a: i64 }
@@ -99,7 +99,7 @@ fn an_unsigned_calculation_below_zero_still_faults() {
     for body in [
         "let y = 0 - 7; 1",
         "let y: u64 = 0 - 7; 1",
-        "let k: u64 = 7; let y: i64 = 0 - k; y",
+        "let k: u64 = 7; let y: i64 = I64.from_bits(0 - k); y",
         "let mut v: Vec<u64> = [1]; v.push(0 - 7); 1",
         "let mut m = Map<u64, i64>.new(); m.set(0 - 7, 1); 1",
     ] {
@@ -109,6 +109,12 @@ fn an_unsigned_calculation_below_zero_still_faults() {
             "{body}\n{out}{err}"
         );
     }
+    let source = program("let k: u64 = 7; let y: i64 = 0 - k; y");
+    no_check(
+        &source,
+        "SIGN_MISMATCH",
+        "`(0 - k)` has the type u64, and this place needs i64",
+    );
 }
 
 #[test]

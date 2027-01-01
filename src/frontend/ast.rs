@@ -1300,6 +1300,9 @@ impl Stmt {
     }
 }
 
+/// How the names start that a pipeline gives to the arguments of a function with a name.
+pub(crate) const PIPELINE_ARG: &str = "__pipeline_arg_";
+
 impl Expr {
     /// The `e` in `taint(e)`, `secret(e)`, `sanitize(e)` and `declassify(e)`. Each of them is the
     /// value `e` itself, with another label in the checker.
@@ -1332,8 +1335,7 @@ impl Expr {
                 Some((params.clone().try_into().ok()?, (**body).clone()))
             }
             Expr::Var(callee, span) => {
-                let params: [String; N] =
-                    std::array::from_fn(|nth| format!("__pipeline_arg_{nth}"));
+                let params: [String; N] = std::array::from_fn(|nth| format!("{PIPELINE_ARG}{nth}"));
                 let args = params.iter().map(|p| Expr::Var(p.clone(), *span));
                 let call = Expr::Call {
                     callee: callee.clone(),

@@ -766,10 +766,14 @@ fn a_large_seed_or_number_does_not_overflow_the_inputs() {
         let params = params.join(", ");
         format!("module large\nfn f({params}) -> u64 ensures |r| {{ r == p0 }} {{ p0 }}")
     };
-    let number = format!(
-        "module large\nfn f(x: u64) -> u64 ensures |r| {{ r == x }} {{ let big = {}; x }}",
-        u64::MAX
-    );
+    let with_number = |big: i128| {
+        format!(
+            "module large\nfn f(x: u64) -> u64 ensures |r| {{ r == x }} {{ let big = {big}; x }}"
+        )
+    };
+    let number = with_number(u64::MAX.into());
+    let (_, err) = support::cli(&with_number(i128::MAX), &["sim", "--json"], 1);
+    assert!(err.contains("does not fit in u64"), "{err}");
     // The seed of the last case.
     let last = "0x61c8905680b583ec";
     for (source, seed) in [(&sum(8), last), (&sum(19), "0x0"), (&number, "0x0")] {
