@@ -109,8 +109,7 @@ pub(super) enum RtHelper {
     MapFind,
     MapGrow,
     MapSet,
-    MapGet,
-    MapHas,
+    MapAt,
     MapRemove,
     MapClear,
     MapKeys,
@@ -118,8 +117,7 @@ pub(super) enum RtHelper {
     MapDrop,
     SMapFind,
     SMapSet,
-    SMapGet,
-    SMapHas,
+    SMapAt,
     SMapRemove,
     SMapClear,
     SMapKeys,
@@ -219,10 +217,10 @@ impl RtHelper {
                 (vec![VAL_I64], vec![VAL_I64])
             }
             RtHelper::MapSet | RtHelper::SMapSet => (vec![VAL_I64, VAL_I64, VAL_I64], vec![]),
-            RtHelper::MapGet | RtHelper::SMapGet | RtHelper::SMapHas | RtHelper::SMapRemove => {
+            RtHelper::MapAt | RtHelper::SMapAt | RtHelper::SMapRemove => {
                 (vec![VAL_I64, VAL_I64], vec![VAL_I64])
             }
-            RtHelper::MapHas | RtHelper::MapRemove => (vec![VAL_I64, VAL_I64], vec![VAL_I32]),
+            RtHelper::MapRemove => (vec![VAL_I64, VAL_I64], vec![VAL_I32]),
         }
     }
 
@@ -265,11 +263,11 @@ impl RtHelper {
             MapNew => &[Alloc, AllocZero],
             MapGrow => &[Alloc, AllocZero, Free],
             MapSet => &[MapFind, MapGrow],
-            MapGet | MapHas | MapRemove => &[MapFind],
+            MapAt | MapRemove => &[MapFind],
             MapKeys | MapValues => &[VecWithCap],
             SMapFind => &[StrHashI32, StrEqI32],
             SMapSet => &[SMapFind, MapGrow, StrCopy],
-            SMapGet | SMapHas => &[SMapFind],
+            SMapAt => &[SMapFind],
             SMapRemove => &[SMapFind, Free],
             SMapKeys => &[VecWithCap, StrCopy],
             _ => &[],
@@ -523,11 +521,11 @@ impl WasmRtHelpers {
                 Some(self.idx(RtHelper::StrCopy)),
                 self.text_keys(),
             ),
-            RtHelper::MapGet | RtHelper::MapHas | RtHelper::MapRemove => {
+            RtHelper::MapAt | RtHelper::MapRemove => {
                 let find = self.idx(RtHelper::MapFind);
                 map::emit_lookup(helper, find, None, map::Keys::Words)
             }
-            RtHelper::SMapGet | RtHelper::SMapHas => {
+            RtHelper::SMapAt => {
                 let find = self.idx(RtHelper::SMapFind);
                 map::emit_lookup(helper, find, None, self.text_keys())
             }

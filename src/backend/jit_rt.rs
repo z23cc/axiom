@@ -161,8 +161,7 @@ unsafe extern "C" {
     pub fn axiom_map_reserve(m: *mut c_void, cap: u64);
     pub fn axiom_map_set(m: *mut c_void, key: u64, val: u64);
     pub fn axiom_map_packet(m: *mut c_void, key: u64, words: u64) -> *mut c_void;
-    pub fn axiom_map_get(m: *mut c_void, key: u64) -> u64;
-    pub fn axiom_map_has(m: *mut c_void, key: u64) -> i8;
+    pub fn axiom_map_at(m: *mut c_void, key: u64) -> *mut c_void;
     pub fn axiom_map_len(m: *mut c_void) -> u64;
     pub fn axiom_map_remove(m: *mut c_void, key: u64) -> i8;
     pub fn axiom_map_clear(m: *mut c_void);
@@ -189,8 +188,7 @@ unsafe extern "C" {
     pub fn axiom_smap_reserve(m: *mut c_void, cap: u64);
     pub fn axiom_smap_set(m: *mut c_void, key: *const i8, val: u64);
     pub fn axiom_smap_packet(m: *mut c_void, key: *const i8, words: u64) -> *mut c_void;
-    pub fn axiom_smap_get(m: *mut c_void, key: *const i8) -> u64;
-    pub fn axiom_smap_has(m: *mut c_void, key: *const i8) -> u64;
+    pub fn axiom_smap_at(m: *mut c_void, key: *const i8) -> *mut c_void;
     pub fn axiom_smap_len(m: *mut c_void) -> u64;
     pub fn axiom_smap_remove(m: *mut c_void, key: *const i8) -> u64;
     pub fn axiom_smap_keys(m: *mut c_void) -> *mut c_void;
@@ -578,8 +576,7 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_map_reserve" => (axiom_map_reserve as *const () as usize as u64, false),
         "axiom_map_set" => (axiom_map_set as *const () as usize as u64, false),
         "axiom_map_packet" => (axiom_map_packet as *const () as usize as u64, false),
-        "axiom_map_get" => (axiom_map_get as *const () as usize as u64, false),
-        "axiom_map_has" => (axiom_map_has as *const () as usize as u64, false),
+        "axiom_map_at" => (axiom_map_at as *const () as usize as u64, false),
         "axiom_map_len" => (axiom_map_len as *const () as usize as u64, false),
         "axiom_map_remove" => (axiom_map_remove as *const () as usize as u64, false),
         "axiom_map_clear" => (axiom_map_clear as *const () as usize as u64, false),
@@ -614,8 +611,7 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_smap_reserve" => (axiom_smap_reserve as *const () as usize as u64, false),
         "axiom_smap_set" => (axiom_smap_set as *const () as usize as u64, false),
         "axiom_smap_packet" => (axiom_smap_packet as *const () as usize as u64, false),
-        "axiom_smap_get" => (axiom_smap_get as *const () as usize as u64, false),
-        "axiom_smap_has" => (axiom_smap_has as *const () as usize as u64, false),
+        "axiom_smap_at" => (axiom_smap_at as *const () as usize as u64, false),
         "axiom_smap_len" => (axiom_smap_len as *const () as usize as u64, false),
         "axiom_smap_remove" => (axiom_smap_remove as *const () as usize as u64, false),
         "axiom_smap_keys" => (axiom_smap_keys as *const () as usize as u64, false),

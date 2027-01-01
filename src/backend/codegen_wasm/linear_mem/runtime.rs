@@ -1209,14 +1209,12 @@ pub(super) fn emit_wasm_runtime_call(
                     | "axiom_smap_new"
                     | "axiom_map_set"
                     | "axiom_smap_set"
-                    | "axiom_map_get"
-                    | "axiom_map_has"
+                    | "axiom_map_at"
                     | "axiom_map_remove"
                     | "axiom_map_clear"
                     | "axiom_map_keys"
                     | "axiom_map_values"
-                    | "axiom_smap_get"
-                    | "axiom_smap_has"
+                    | "axiom_smap_at"
                     | "axiom_smap_remove"
                     | "axiom_smap_keys"
                     | "axiom_smap_values"
@@ -1255,15 +1253,13 @@ pub(super) fn emit_wasm_runtime_call(
                 "axiom_map_new" | "axiom_smap_new" => (RtHelper::MapNew, false),
                 "axiom_map_set" => (RtHelper::MapSet, true),
                 "axiom_smap_set" => (RtHelper::SMapSet, true),
-                "axiom_map_get" => (RtHelper::MapGet, false),
-                "axiom_map_has" => (RtHelper::MapHas, false),
+                "axiom_map_at" => (RtHelper::MapAt, false),
                 "axiom_map_remove" => (RtHelper::MapRemove, false),
                 "axiom_map_clear" => (RtHelper::MapClear, true),
                 "axiom_map_keys" => (RtHelper::MapKeys, false),
                 "axiom_smap_keys" => (RtHelper::SMapKeys, false),
                 "axiom_map_values" | "axiom_smap_values" => (RtHelper::MapValues, false),
-                "axiom_smap_get" => (RtHelper::SMapGet, false),
-                "axiom_smap_has" => (RtHelper::SMapHas, false),
+                "axiom_smap_at" => (RtHelper::SMapAt, false),
                 "axiom_smap_remove" => (RtHelper::SMapRemove, false),
                 "axiom_vec_get_wide" | "axiom_vec_set_wide" => (RtHelper::VecWideAt, false),
                 "axiom_vec_push_wide" => (RtHelper::VecWidePush, false),

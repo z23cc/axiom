@@ -15,6 +15,12 @@ fn keys() -> Vec<CString> {
         .collect()
 }
 
+/// The word of an entry at the address `place`, which a lookup gave.
+fn word(place: *mut std::ffi::c_void) -> Option<u64> {
+    // SAFETY: the address is null or that of an entry of a map that did not change since.
+    unsafe { place.cast::<u64>().as_ref().copied() }
+}
+
 fn bytes_at_threshold(cap: u64, update: bool) -> u64 {
     let names = keys();
     // SAFETY: both handles and all string arguments remain valid until exit.
@@ -32,11 +38,14 @@ fn bytes_at_threshold(cap: u64, update: bool) -> u64 {
             axiom_smap_reserve(strings, 14);
             axiom_map_set(numbers, 7, 8);
             axiom_smap_set(strings, names[7].as_ptr().cast(), 8);
-            assert_eq!(axiom_map_get(numbers, 7), 8);
-            assert_eq!(axiom_smap_get(strings, names[7].as_ptr().cast()), 8);
+            assert_eq!(word(axiom_map_at(numbers, 7)), Some(8));
+            assert_eq!(
+                word(axiom_smap_at(strings, names[7].as_ptr().cast())),
+                Some(8)
+            );
             assert_eq!(axiom_map_remove(numbers, 6), 1);
             axiom_map_set(numbers, 6, 9);
-            assert_eq!(axiom_map_get(numbers, 6), 9);
+            assert_eq!(word(axiom_map_at(numbers, 6)), Some(9));
         }
         axiom_arena_exit();
         axiom_arena_freed_bytes() - before
@@ -78,9 +87,9 @@ fn integer_map_preserves_full_words_when_indices_widen() {
             axiom_map_set(map, key(i), !i);
         }
         assert_eq!(axiom_map_remove(map, key(1)), 1);
-        assert_eq!(axiom_map_has(map, key(1)), 0);
+        assert_eq!(word(axiom_map_at(map, key(1))), None);
         axiom_map_set(map, key(1), 1 << 63);
-        assert_eq!(axiom_map_get(map, key(1)), 1 << 63);
+        assert_eq!(word(axiom_map_at(map, key(1))), Some(1 << 63));
 
         for i in COMPACT_LIMIT - 1..=COMPACT_SLOTS {
             axiom_map_set(map, key(i), !i);
@@ -88,7 +97,7 @@ fn integer_map_preserves_full_words_when_indices_widen() {
         assert_eq!(axiom_map_len(map), COMPACT_SLOTS + 1);
         for i in 0..=COMPACT_SLOTS {
             let expected = if i == 1 { 1 << 63 } else { !i };
-            assert_eq!(axiom_map_get(map, key(i)), expected, "entry {i}");
+            assert_eq!(word(axiom_map_at(map, key(i))), Some(expected), "entry {i}");
         }
         axiom_map_drop(map);
     }
@@ -164,10 +173,8 @@ fn compare_with_reference(arena: bool) {
                 assert_eq!(axiom_smap_len(strings), len);
                 for (i, value) in expected.iter().enumerate() {
                     let key = names[i].as_ptr().cast();
-                    assert_eq!(axiom_map_has(numbers, i as u64) != 0, value.is_some());
-                    assert_eq!(axiom_smap_has(strings, key) != 0, value.is_some());
-                    assert_eq!(axiom_map_get(numbers, i as u64), value.unwrap_or(0));
-                    assert_eq!(axiom_smap_get(strings, key), value.unwrap_or(0));
+                    assert_eq!(word(axiom_map_at(numbers, i as u64)), *value);
+                    assert_eq!(word(axiom_smap_at(strings, key)), *value);
                 }
             }
         }
@@ -235,8 +242,11 @@ fn dense_reserve_then_sparse_rebuild_preserves_values_and_owned_keys() {
                 } else {
                     !(i as u64)
                 };
-                assert_eq!(axiom_map_get(numbers, i as u64), value);
-                assert_eq!(axiom_smap_get(strings, name.as_ptr().cast()), value);
+                assert_eq!(word(axiom_map_at(numbers, i as u64)), Some(value));
+                assert_eq!(
+                    word(axiom_smap_at(strings, name.as_ptr().cast())),
+                    Some(value)
+                );
             }
             if capacity == COMPACT_LIMIT {
                 assert_eq!(axiom_map_remove(numbers, 13), 1);

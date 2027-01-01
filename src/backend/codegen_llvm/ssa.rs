@@ -1051,8 +1051,9 @@ impl LlvmCodegen<'_> {
             }
             SsaOp::IntToBool(v) => {
                 let x = get(v)?;
+                let word = self.box_ty_to_i64(&x.reg, &x.ty, ir);
                 let out = self.tmp();
-                ir.push_str(&format!("  {out} = icmp ne i64 {}, 0\n", x.reg));
+                ir.push_str(&format!("  {out} = icmp ne i64 {word}, 0\n"));
                 Ok(out)
             }
             SsaOp::ByteToBool(v) => {

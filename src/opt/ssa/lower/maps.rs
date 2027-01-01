@@ -20,13 +20,12 @@ impl FullLowerCtx<'_, '_> {
         };
         let symbol = |name: &str| format!("{prefix}{name}");
         let packet_words = self.packet_words(&val_ty);
-        let has = |ctx: &mut Self, name: &str| {
-            let args = [h, args[0]];
-            if with_str_key {
-                ctx.emit_rt_bool_i64(&symbol(name), &args, span)
-            } else {
-                ctx.emit_rt_bool_i8(&symbol(name), &args, span)
-            }
+        // The address of the word of the entry, or null, and whether it is there.
+        let find = |ctx: &mut Self| {
+            let ty = TypeExpr::Named(CTX.into());
+            let at = ctx.emit_rt(&symbol("at"), &[h, args[0]], ty, span);
+            let found = ctx.emit_ty(TypeExpr::Bool, SsaOp::IntToBool(at), span);
+            (at, found)
         };
         Ok(match method {
             "set" => {
@@ -52,38 +51,14 @@ impl FullLowerCtx<'_, '_> {
                 self.emit_unit(span)
             }
             "get" => {
-                let word = self.emit_rt(&symbol("get"), &[h, args[0]], TypeExpr::U64, span);
-                let cond = match unwrap_ty(&val_ty) {
-                    // The word is an address, and zero if the key is not there.
-                    TypeExpr::Named(_) | TypeExpr::Typestate(..) => {
-                        self.emit_ty(TypeExpr::Bool, SsaOp::IntToBool(word), span)
-                    }
-                    _ => has(self, "has"),
-                };
+                let (at, cond) = find(self);
                 let fault = Fault::Index;
                 self.emit_ty(TypeExpr::Unit, SsaOp::Assert { cond, fault }, span);
-                self.map_value(word, &val_ty, span)
+                self.map_value(at, &val_ty, span)
             }
             "get_or" => {
-                // The runtime already gives 0 for a key that is not there.
-                let mut insts = self.blocks[self.cur_bb].insts.iter();
-                if packet_words.is_none()
-                    && insts.any(|i| i.id == args[1] && matches!(i.op, SsaOp::ConstInt(0)))
-                {
-                    let word = self.emit_rt(&symbol("get"), &[h, args[0]], TypeExpr::U64, span);
-                    return Ok(self.map_value(word, &val_ty, span));
-                }
-                let found = has(self, "has");
+                let (at, found) = find(self);
                 let default = self.coerce(args[1], &val_ty, span);
-                if packet_words.is_none() {
-                    let word = self.emit_rt(&symbol("get"), &[h, args[0]], TypeExpr::U64, span);
-                    let select = SsaOp::Select {
-                        cond: found,
-                        then_val: self.map_value(word, &val_ty, span),
-                        else_val: default,
-                    };
-                    return Ok(self.emit_ty(val_ty, select, span));
-                }
                 let result = self.emit_alloca(&val_ty, span);
                 self.emit_store(result, default, span);
                 let then_bb = self.new_block("map_found");
@@ -95,14 +70,21 @@ impl FullLowerCtx<'_, '_> {
                 };
                 self.set_term(self.cur_bb, branch);
                 self.cur_bb = then_bb;
-                let word = self.emit_rt(&symbol("get"), &[h, args[0]], TypeExpr::U64, span);
-                let val = self.map_value(word, &val_ty, span);
+                let val = self.map_value(at, &val_ty, span);
                 self.emit_store(result, val, span);
                 self.set_term(then_bb, Terminator::Jump(end_bb));
                 self.cur_bb = end_bb;
                 self.emit_load(result, &val_ty, span)
             }
-            "has" | "remove" => has(self, method),
+            "has" => find(self).1,
+            "remove" => {
+                let args = [h, args[0]];
+                if with_str_key {
+                    self.emit_rt_bool_i64(&symbol(method), &args, span)
+                } else {
+                    self.emit_rt_bool_i8(&symbol(method), &args, span)
+                }
+            }
             "clear" => self.emit_rt(&symbol("clear"), &[h], TypeExpr::Unit, span),
             "len" => self.emit_rt(&symbol("len"), &[h], TypeExpr::U64, span),
             "reserve" => {
@@ -122,8 +104,9 @@ impl FullLowerCtx<'_, '_> {
         })
     }
 
-    /// The value of the word that an entry holds.
-    fn map_value(&mut self, word: ValueId, val_ty: &TypeExpr, span: Span) -> ValueId {
+    /// The value of the word of an entry at the address `at`.
+    fn map_value(&mut self, at: ValueId, val_ty: &TypeExpr, span: Span) -> ValueId {
+        let word = self.emit_load(at, &TypeExpr::U64, span);
         let is_packet = self.packet_words(val_ty).is_some();
         let to_ty = if is_packet {
             TypeExpr::Named(CTX.into())
