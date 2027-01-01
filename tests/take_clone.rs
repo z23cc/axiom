@@ -1,0 +1,205 @@
+//! `let w = take v;` moves a container, and `v.clone()` copies it.
+use crate::{engines, support};
+
+#[test]
+fn take_gives_the_container_a_new_owner() {
+    engines::agree_all(
+        "struct P { v: Vec<u64> }
+         fn last(take v: Vec<u64>) -> u64 { let w = take v; w[w.len() - 1] }",
+        "",
+        &[
+            ("let v = [1]; let mut w = take v; w.push(2); w.len()", 2),
+            (
+                "let v = [1]; let mut w: Vec<u64> = []; w = take v; w.push(2); w.len()",
+                2,
+            ),
+            ("let mut v = [1]; v = take v; v.len()", 1),
+            // A variable can get a new value after its move.
+            (
+                "let mut v = [1]; let w = take v; v = [5, 6]; v.len() * 10 + w.len()",
+                21,
+            ),
+            (
+                "let mut i = 0; let mut s = 0; while i < 3 { let v = [i]; let w = take v; s += w[0]; i += 1; } s",
+                3,
+            ),
+            (
+                "let m = Map<u64, u64>.new(); let mut w = take m; w.set(1, 2); w.get(1)",
+                2,
+            ),
+            (
+                "let mut s = StrBuf.new(); s.push_str(\"ab\"); let mut w = take s; w.push_byte(99); w.len()",
+                3,
+            ),
+            ("let p = new P { v: [1, 2] }; let q = take p; q.v.len()", 2),
+            ("last(take [3, 4])", 4),
+        ],
+    );
+}
+
+#[test]
+fn a_moved_or_borrowed_container_is_refused() {
+    for (items, body, code, words) in [
+        (
+            "",
+            "let v = [1]; let w = take v; v.len()",
+            "AFFINE_USE_AFTER_MOVE",
+            "'v'",
+        ),
+        (
+            "",
+            "let v = [1]; if v.len() == 1 { let w = take v; } v.len()",
+            "AFFINE_USE_AFTER_MOVE",
+            "'v'",
+        ),
+        (
+            "",
+            "let v = [1]; let mut i = 0; while i < 2 { let w = take v; i += 1; } 0",
+            "AFFINE_USE_AFTER_MOVE",
+            "inside loop",
+        ),
+        (
+            "",
+            "let v = [[1]]; let e = v[0]; let w = take v; e.len()",
+            "AFFINE_USE_AFTER_MOVE",
+            "'e'",
+        ),
+        (
+            "",
+            "let v = [[1]]; let w = take v[0]; 0",
+            "MVS_MOVE_FROM_BORROW",
+            "container element",
+        ),
+        (
+            "struct P { v: Vec<u64> }",
+            "let p = new P { v: [1] }; let w = take p.v; 0",
+            "DROP_ALIAS",
+            "owned field",
+        ),
+        (
+            "fn f(v: Vec<u64>) -> u64 { let w = take v; 0 }",
+            "f([1])",
+            "MVS_MOVE_FROM_BORROW",
+            "borrowed value 'v'",
+        ),
+    ] {
+        let source = format!("module m\n{items}\nfn main() -> u64 {{ {body} }}");
+        engines::no_check(&source, code, words);
+    }
+    for value in ["[1]", "1 + 2", "f()"] {
+        let source = format!("module m\nfn main() -> u64 {{ let w = take {value}; 0 }}");
+        let error = axiom::parser::parse_module(&source).unwrap_err().message;
+        assert!(
+            error.contains("`take` moves the value of a variable"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_clone_shares_nothing_with_its_source() {
+    engines::agree_all(
+        "struct P { a: u64, s: str }
+         struct H { v: Vec<u64> }
+         enum E { A { n: u64 }, B }
+         struct Mine { a: u64 }
+         impl Mine { fn clone(self) -> Mine { new Mine { a: self.a + 1 } } }
+         type Small = u64 where self < 10;
+         fn twice<T>(v: Vec<T>) -> u64 { let mut w = v.clone(); w.push(v.get(0)); w.len() * 10 + v.len() }
+         fn made() -> Vec<u64> { [7, 8] }",
+        "",
+        &[
+            ("let v = [1]; let mut w = v.clone(); w.push(2); v.len() * 10 + w.len()", 12),
+            ("let mut v = [1]; let w = v.clone(); v[0] = 5; v[0] * 10 + w[0]", 51),
+            ("let v: Vec<u8> = [1, 2]; let mut w = v.clone(); w.push(9); v.len() * 10 + w.len()", 23),
+            ("let v = [1.5]; let mut w = v.clone(); w.push(9.0); v.len() * 10 + w.len()", 12),
+            ("let v = [true, false]; let w = v.clone(); if w[0] && !w[1] { 1 } else { 0 }", 1),
+            ("let v: Vec<i64> = [-1]; let w = v.clone(); if w[0] == -1 { 1 } else { 0 }", 1),
+            ("let v = [\"a\"]; let mut w = v.clone(); w.push(\"b\"); v.len() * 10 + w.len()", 12),
+            ("let v = [new P { a: 4, s: \"x\" }]; let w = v.clone(); w[0].a", 4),
+            ("let v = [new E.A { n: 3 }, E.B]; v.clone().len()", 2),
+            ("let h = new H { v: [1] }; let mut w = h.v.clone(); w.push(2); h.v.len() * 10 + w.len()", 12),
+            ("let v: Vec<Small> = [1, 9]; let w = v.clone(); w[1]", 9),
+            ("twice([1, 2]) + twice([\"a\"])", 53),
+            ("made().clone().get(1)", 8),
+            ("let mut m = Map.new(); m.set(1, 5); let mut w = m.clone(); w.set(1, 2); m.get(1) * 10 + w.get(1)", 52),
+            ("let mut m = Map<str, u64>.new(); m.set(\"a\", 5); let mut w = m.clone(); w.set(\"a\", 2); m.get(\"a\") * 10 + w.get(\"a\")", 52),
+            ("let mut m = Map<u64, u64>.new(); m.set(9, 1); m.set(2, 1); m.remove(9); m.set(9, 1); let k = m.clone().keys(); k[0] * 10 + k[1]", 29),
+            ("let mut s = StrBuf.new(); s.push_byte(0); s.push_str(\"é\"); let mut w = s.clone(); w.push_str(\"c\"); s.len() * 10 + w.len()", 34),
+            // A method of the program with this name stays what it is.
+            ("new Mine { a: 1 }.clone().a", 2),
+        ],
+    );
+}
+
+#[test]
+fn a_vector_of_f32_has_a_clone() {
+    // Wasm has no such vector.
+    let source = "module m fn main() -> u64 { let v: Vec<f32> = [1.5]; let mut w = v.clone(); w.push(9.0); v.len() * 10 + w.len() }";
+    engines::runs(source, engines::ENGINES, "12");
+}
+
+#[test]
+fn a_container_of_owners_has_no_clone() {
+    for (items, body) in [
+        ("", "let v = [[1]]; let w = v.clone(); 0"),
+        ("", "let m = Map<u64, Vec<u64>>.new(); let w = m.clone(); 0"),
+        (
+            "struct H { v: Vec<u64> }",
+            "let v = [new H { v: [1] }]; let w = v.clone(); 0",
+        ),
+        (
+            "struct R { n: u64 } impl Drop for R { fn drop(self) -> unit { } }",
+            "let v = [new R { n: 1 }]; let w = v.clone(); 0",
+        ),
+    ] {
+        let source = format!("module m\n{items}\nfn main() -> u64 {{ {body} }}");
+        support::cli(&source, &["check"], 2)
+            .0
+            .contains("[CLONE_OWNED_ELEMENT]")
+            .then_some(())
+            .expect(&source);
+    }
+}
+
+#[test]
+fn proofs_follow_a_move_and_the_length_of_a_clone() {
+    let take = "fn f(take v: Vec<u64>) -> Vec<u64> ensures |r| { POST } { let mut w = take v; w.push(1); w }";
+    let clone = "fn f(v: Vec<u64>) -> Vec<u64> ensures |r| { POST } { v.clone() }";
+    for (function, post, holds) in [
+        (take, "r.len() == old(v.len()) + 1", true),
+        (take, "r.len() == old(v.len())", false),
+        (take, "r.len() == old(v.len()) + 1, 1 == 0", false),
+        (clone, "r.len() == v.len()", true),
+        (clone, "r.len() == v.len() + 1", false),
+        (clone, "1 == 0", false),
+    ] {
+        let source = format!(
+            "module m\n{}\nfn main() -> u64 {{ 0 }}",
+            function.replace("POST", post)
+        );
+        let (report, _) = support::cli(&source, &["check"], if holds { 0 } else { 2 });
+        let verdict = if holds {
+            "Proven (SMT_T1)  f#"
+        } else {
+            "Proof Failed (SMT_T1)  f#"
+        };
+        assert!(report.contains(verdict), "{source}\n{report}");
+    }
+    // The copy keeps the condition of its elements.
+    let source = "module m
+        type Small = u64 where self < 10;
+        fn main() -> u64 { let v: Vec<Small> = [1]; let mut w = v.clone(); w.push(30); w.len() }";
+    support::cli(source, &["check"], 2);
+}
+
+#[test]
+fn the_formatter_keeps_take() {
+    let source = "module m\nfn main() -> u64 {\n    let v = [1];\n    let mut w: Vec<u64> = [];\n    w = take v;\n    let x = take w;\n    x.len()\n}\n";
+    let module = axiom::parser::parse_module(source).unwrap();
+    let text = axiom::fmt::format_module(&module);
+    assert!(
+        text.contains("w = take v;") && text.contains("let x = take w;"),
+        "{text}"
+    );
+}

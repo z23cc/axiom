@@ -71,7 +71,7 @@ without `mut` or `take` only borrows it, so it cannot
 
 `MVS_IMMUTABLE_BORROW_AS_MUT` and `MVS_MOVE_FROM_BORROW` report these. Declare
 the parameter as `mut` to change the caller's value, or as `take` to own it. Use
-`v.slice(0, v.len())` for a copy. Numbers and structs without containers are
+`v.clone()` for a copy. Numbers and structs without containers are
 copied, so a change to such a copy stays local.
 
 A method with `mut self` needs a `mut` receiver. Its other arguments cannot be
