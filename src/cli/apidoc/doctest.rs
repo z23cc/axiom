@@ -90,6 +90,8 @@ fn family(mode: ExampleMode, code: &str) -> bool {
         TypeFail => matches!(
             code,
             "CANNOT_INFER_TYPE"
+                | "CONTAINER_EQUALITY"
+                | "SIGN_MISMATCH"
                 | "ELEMENT_CONDITION_MISMATCH"
                 | "FFI_ARG_TYPE"
                 | "UNSUPPORTED_MAP_KEY"
@@ -114,7 +116,10 @@ fn family(mode: ExampleMode, code: &str) -> bool {
         OwnershipFail => {
             matches!(
                 code,
-                "IMMUTABLE_MUTATION" | "ARENA_ESCAPE_VIOLATION" | "EXPLICIT_DROP"
+                "IMMUTABLE_MUTATION"
+                    | "ARENA_ESCAPE_VIOLATION"
+                    | "CONTAINER_ALIAS"
+                    | "EXPLICIT_DROP"
             ) || [
                 "MVS_",
                 "AFFINE_",

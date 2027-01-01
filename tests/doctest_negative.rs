@@ -39,6 +39,18 @@ fn negative_examples_match_syntax_and_tier_zero_diagnostics() {
         0,
     );
     doc("type_fail,expected=RETURN_TYPE_MISMATCH", BAD_RETURN, "", 0);
+    doc(
+        "type_fail,expected=SIGN_MISMATCH",
+        "fn f(a: u64, b: i64) -> bool { a == b }",
+        "",
+        0,
+    );
+    doc(
+        "type_fail,expected=CONTAINER_EQUALITY",
+        "fn f(a: Vec<u64>, b: Vec<u64>) -> bool { a == b }",
+        "",
+        0,
+    );
     doc("effect_fail,expected=UNDECLARED_EFFECT", BAD_EFFECT, "", 0);
     doc(
         "ownership_fail,expected=MVS_IMMUTABLE_BORROW_AS_MUT",
