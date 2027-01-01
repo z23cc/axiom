@@ -66,6 +66,7 @@ fn eval(program: &mut Module, e: &Expr, span: Span) -> Option<Expr> {
         name: THUNK.into(),
         type_params: Vec::new(),
         type_bounds: Vec::new(),
+        effect_params: Vec::new(),
         params: Vec::new(),
         // The expression's type is not known here. `unit` converts nothing, so the value
         // comes back with its own type.

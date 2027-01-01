@@ -338,6 +338,7 @@ impl Outliner<'_> {
             name: worker.clone(),
             type_params: Vec::new(),
             type_bounds: Vec::new(),
+            effect_params: Vec::new(),
             tier: Tier::Shared,
             reactive: false,
             memo: false,

@@ -492,6 +492,7 @@ impl<'m> PartPass<'m> {
             ),
             type_params: Vec::new(),
             type_bounds: Vec::new(),
+            effect_params: Vec::new(),
             params,
             ret_ty: self.types.without_condition(ret_ty.clone()),
             uses: f.uses.iter().filter(on_server).cloned().collect(),

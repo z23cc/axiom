@@ -180,6 +180,7 @@ fn with_refinement_checks(m: &Module) -> Module {
             name: refinement_fn(&alias.name),
             type_params: Vec::new(),
             type_bounds: Vec::new(),
+            effect_params: Vec::new(),
             params: vec![Param {
                 mode: ParamMode::Read,
                 name: "self".into(),

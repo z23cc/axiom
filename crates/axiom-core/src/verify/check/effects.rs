@@ -4,6 +4,12 @@
 use super::*;
 use crate::opt::generic_fns::source_callee;
 
+/// Polymorphic effect parameter bindings collected across callback arguments of one call.
+pub(super) struct PolyEffects<'a> {
+    pub(super) params: &'a [String],
+    pub(super) bound: &'a mut BTreeMap<String, BTreeSet<String>>,
+}
+
 /// What a closure does when it runs.
 #[derive(Clone, Default)]
 pub(super) struct ClosureFacts {
@@ -361,11 +367,14 @@ impl Checker<'_> {
     }
 
     /// Refuses a callback that does more than its caller tells. `place` runs it, and its type there
-    /// has only the effects `declared`.
+    /// has only the effects `declared`. When `poly` is supplied and `declared` contains effect
+    /// parameters, any extra effects performed by the callback bind into those effect parameters
+    /// so the enclosing call propagates them to the caller's `uses` / `handle` scope.
     pub(super) fn check_callback(
         &mut self,
         (callback, facts): (&str, &ClosureFacts),
         (place, declared): (&str, &[String]),
+        poly: Option<&mut PolyEffects<'_>>,
         f: &FnDef,
         span: Span,
     ) {
@@ -374,29 +383,55 @@ impl Checker<'_> {
         for effect in leaving {
             self.contract_effect(&format!("runs {callback}, which uses `{effect}`"), f, span);
         }
-        let undeclared: Vec<_> = uses.into_iter().filter(|e| !declared.contains(e)).collect();
+        let mut poly_vars: Vec<&str> = Vec::new();
+        let mut concrete_declared: Vec<&str> = Vec::new();
+        for d in declared {
+            if poly
+                .as_ref()
+                .is_some_and(|p| p.params.iter().any(|ep| ep == d))
+            {
+                poly_vars.push(d.as_str());
+            } else {
+                concrete_declared.push(d.as_str());
+            }
+        }
+        let undeclared: Vec<_> = uses
+            .into_iter()
+            .filter(|e| !concrete_declared.contains(&e.as_str()))
+            .collect();
         if !undeclared.is_empty() {
-            let uses = quoted(undeclared.iter().cloned());
-            let allowed = match declared {
-                [] => "a callback without effects".to_string(),
-                _ => format!(
-                    "a callback that uses only {}",
-                    quoted(declared.iter().cloned())
-                ),
-            };
-            self.error(
-                "CALLBACK_EFFECT",
-                &f.name,
-                span,
-                format!("{callback} uses {uses}, but {place} takes {allowed}"),
-                vec![
-                    "do this in a `for` loop or a `match` of this function".into(),
-                    format!(
-                        "or let a function of your own declare it: `f: fn(...) -> ... uses {{ {} }}`",
-                        undeclared.join(", ")
+            if let Some(poly) = poly
+                && !poly_vars.is_empty()
+            {
+                for ep in poly_vars {
+                    poly.bound
+                        .entry(ep.to_owned())
+                        .or_default()
+                        .extend(undeclared.iter().cloned());
+                }
+            } else {
+                let uses = quoted(undeclared.iter().cloned());
+                let allowed = match declared {
+                    [] => "a callback without effects".to_string(),
+                    _ => format!(
+                        "a callback that uses only {}",
+                        quoted(declared.iter().cloned())
                     ),
-                ],
-            );
+                };
+                self.error(
+                    "CALLBACK_EFFECT",
+                    &f.name,
+                    span,
+                    format!("{callback} uses {uses}, but {place} takes {allowed}"),
+                    vec![
+                        "do this in a `for` loop or a `match` of this function".into(),
+                        format!(
+                            "or let a function of your own declare it: `f: fn(...) -> ... uses {{ {} }}`",
+                            undeclared.join(", ")
+                        ),
+                    ],
+                );
+            }
         }
         if !facts.changes.is_empty() {
             let changes = quoted(facts.changes.values().cloned());
@@ -425,11 +460,13 @@ impl Checker<'_> {
 
     /// Checks the closure in the variable `name` as a callback that gets arguments of the types
     /// `gets`, and tells what it returns and does.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn check_closure_callback(
         &mut self,
         (name, closure): (&str, usize),
         gets: &[ArgTy],
         place: (&str, &[String]),
+        poly: Option<&mut PolyEffects<'_>>,
         f: &FnDef,
         active_tier: Tier,
         span: Span,
@@ -440,7 +477,7 @@ impl Checker<'_> {
         };
         let run = self.check_run((name, closure), &code, gets, f, active_tier, span)?;
         let callback = format!("the closure '{name}'");
-        self.check_callback((&callback, &run.facts), place, f, span);
+        self.check_callback((&callback, &run.facts), place, poly, f, span);
         Some(run)
     }
 
@@ -449,6 +486,7 @@ impl Checker<'_> {
         &mut self,
         callee: &FnDef,
         place: (&str, &[String]),
+        poly: Option<&mut PolyEffects<'_>>,
         f: &FnDef,
         span: Span,
     ) {
@@ -456,7 +494,7 @@ impl Checker<'_> {
         self.require_failures(&callee.name, callee, f, span);
         let facts = self.facts_of_fn(&callee.name, callee);
         let callback = format!("function '{}'", callee.name);
-        self.check_callback((&callback, &facts), place, f, span);
+        self.check_callback((&callback, &facts), place, poly, f, span);
         let changed = callee.params.iter().find(|p| p.mode != ParamMode::Read);
         if let Some(param) = changed {
             let mode = match param.mode {

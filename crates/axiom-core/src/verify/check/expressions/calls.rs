@@ -209,10 +209,14 @@ impl Checker<'_> {
                 )],
             );
         }
-        // Check Effects propagation
+        // Check Effects propagation (concrete effects now; polymorphic effect parameters
+        // are instantiated from callback arguments and checked after argument processing).
         self.check_contract_call(call_name, target_fn, f, span);
+        let effect_params = &target_fn.effect_params;
         for effect in &target_fn.uses {
-            self.require_call_effect(call_name, effect, f, span);
+            if !effect_params.contains(effect) {
+                self.require_call_effect(call_name, effect, f, span);
+            }
         }
         let facts = self.facts_of_fn(call_name, target_fn);
         self.note_facts(&facts, span);
@@ -234,6 +238,7 @@ impl Checker<'_> {
         }
         let type_params = &target_fn.type_params;
         let mut generic_subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
+        let mut effect_subst: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut closures = Vec::new();
         let mut operands = Vec::new();
         // The variables that each argument changes before the function gets it.
@@ -296,7 +301,17 @@ impl Checker<'_> {
                         let closure = self.new_var(param.ty.clone(), false, false, false);
                         self.note_value(&closure, &arg.expr, Gets::Value, f, env);
                         closures.push(("closure".to_string(), closure.binding_id, *cspan));
-                        self.check_callback(("this closure", &facts), place, f, *cspan);
+                        let mut poly = (!effect_params.is_empty()).then_some(PolyEffects {
+                            params: effect_params.as_slice(),
+                            bound: &mut effect_subst,
+                        });
+                        self.check_callback(
+                            ("this closure", &facts),
+                            place,
+                            poly.as_mut(),
+                            f,
+                            *cspan,
+                        );
                         operands.push(Self::callback_operand(&facts, *cspan));
                         if !self.takes(fret, &bty, type_params, &mut generic_subst) {
                             self.error(
@@ -324,7 +339,17 @@ impl Checker<'_> {
                             {
                                 let facts = self.facts_of_signature(uses);
                                 let callback = format!("function '{vn}'");
-                                self.check_callback((&callback, &facts), place, f, *vspan);
+                                let mut poly = (!effect_params.is_empty()).then_some(PolyEffects {
+                                    params: effect_params.as_slice(),
+                                    bound: &mut effect_subst,
+                                });
+                                self.check_callback(
+                                    (&callback, &facts),
+                                    place,
+                                    poly.as_mut(),
+                                    f,
+                                    *vspan,
+                                );
                                 if !self.all_assignable(&gets, vp)
                                     || !self.takes(fret, vr, type_params, &mut generic_subst)
                                 {
@@ -347,10 +372,16 @@ impl Checker<'_> {
                                 let wrong = if takes.len() != gets.len() {
                                     Some(format!("takes {} argument(s)", takes.len()))
                                 } else {
+                                    let mut poly =
+                                        (!effect_params.is_empty()).then_some(PolyEffects {
+                                            params: effect_params.as_slice(),
+                                            bound: &mut effect_subst,
+                                        });
                                     let run = self.check_closure_callback(
                                         closure,
                                         &gets,
                                         place,
+                                        poly.as_mut(),
                                         f,
                                         active_tier,
                                         *vspan,
@@ -390,7 +421,11 @@ impl Checker<'_> {
                                 );
                             }
                         } else if let Some(fn_arg) = self.fns.get(vn).copied() {
-                            self.check_fn_callback(fn_arg, place, f, *vspan);
+                            let mut poly = (!effect_params.is_empty()).then_some(PolyEffects {
+                                params: effect_params.as_slice(),
+                                bound: &mut effect_subst,
+                            });
+                            self.check_fn_callback(fn_arg, place, poly.as_mut(), f, *vspan);
                             let ret = &fn_arg.ret_ty;
                             let takes: Vec<_> =
                                 fn_arg.params.iter().map(|p| p.ty.clone()).collect();
@@ -585,8 +620,33 @@ impl Checker<'_> {
             }
             operands.push(self.operand(&arg.expr, &aty, arg.mode, env));
         }
+        let mut effective_uses: Vec<String> = Vec::new();
+        let mut instantiated_effects: Vec<String> = Vec::new();
+        for effect in &target_fn.uses {
+            if effect_params.contains(effect) {
+                if let Some(inst) = effect_subst.get(effect) {
+                    for e in inst {
+                        if !effective_uses.contains(e) {
+                            effective_uses.push(e.clone());
+                        }
+                        if !instantiated_effects.contains(e) {
+                            instantiated_effects.push(e.clone());
+                        }
+                    }
+                }
+            } else if !effective_uses.contains(effect) {
+                effective_uses.push(effect.clone());
+            }
+        }
+        for effect in &instantiated_effects {
+            self.require_call_effect(call_name, effect, f, span);
+        }
+        if !instantiated_effects.is_empty() {
+            let poly_facts = self.facts_of_signature(&instantiated_effects);
+            self.note_facts(&poly_facts, span);
+        }
         self.check_operands_overlap(call_name, receiver, &operands, f);
-        self.check_operands_stay_during(&target_fn.uses, &operands, f);
+        self.check_operands_stay_during(&effective_uses, &operands, f);
         self.check_lent_unchanged(call_name, args, &changed, f, env);
         for arg in args.iter().filter(|arg| arg.mode == ParamMode::Mut) {
             let value = fmt::format_expr(&arg.expr);
@@ -638,7 +698,13 @@ impl Checker<'_> {
         if self.in_contract {
             return subst_type_expr(&target_fn.ret_ty, &generic_subst);
         }
-        self.check_generic_secrets((call_name, target_fn), &generic_subst, f, span);
+        self.check_generic_secrets(
+            (call_name, target_fn),
+            &effective_uses,
+            &generic_subst,
+            f,
+            span,
+        );
         self.types.generic_result(&target_fn.ret_ty, &generic_subst)
     }
 
@@ -647,6 +713,7 @@ impl Checker<'_> {
     fn check_generic_secrets(
         &mut self,
         (call_name, target_fn): (&str, &FnDef),
+        effective_uses: &[String],
         known: &BTreeMap<String, TypeExpr>,
         f: &FnDef,
         span: Span,
@@ -655,7 +722,7 @@ impl Checker<'_> {
             let ty = subst_type_expr(&param.ty, known);
             param.mode == ParamMode::Mut && !self.types.has_secret(&ty)
         };
-        if target_fn.uses.is_empty() && !target_fn.params.iter().any(changes) {
+        if effective_uses.is_empty() && !target_fn.params.iter().any(changes) {
             return;
         }
         let mut params = target_fn.type_params.iter();

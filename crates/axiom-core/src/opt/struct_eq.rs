@@ -103,6 +103,7 @@ fn compare_fn(ty: &str, same: Expr) -> FnDef {
         name: format!("{PREFIX}{ty}"),
         type_params: Vec::new(),
         type_bounds: Vec::new(),
+        effect_params: Vec::new(),
         params: vec![param("a"), param("b")],
         ret_ty: TypeExpr::Bool,
         uses: Vec::new(),

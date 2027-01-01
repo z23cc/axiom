@@ -884,6 +884,7 @@ impl<'v> Comparison<'v> {
             name: _,
             type_params,
             type_bounds,
+            effect_params: _,
             params,
             ret_ty,
             uses,

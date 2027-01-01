@@ -331,6 +331,7 @@ fn loop_module(m: &Module, f: &FnDef, inputs: &Inputs, first: u64, count: u64) -
         name: name.into(),
         type_params: Vec::new(),
         type_bounds: Vec::new(),
+        effect_params: Vec::new(),
         params,
         ret_ty,
         uses: f.uses.clone(),

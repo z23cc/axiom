@@ -19,6 +19,7 @@ mod comptime_word;
 mod conditions;
 mod declaration_syntax;
 mod default_pure;
+mod effect_polymorphism;
 mod empty_vectors;
 mod expression_boundaries;
 mod extern_types;

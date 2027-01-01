@@ -723,6 +723,7 @@ fn build_harness_module(base_mod: &Module, target_fn: &FnDef, args: &[i64]) -> M
             name: "main".into(),
             type_params: vec![],
             type_bounds: vec![],
+            effect_params: vec![],
             params: vec![],
             ret_ty: target_fn.ret_ty.clone(),
             uses: vec![],

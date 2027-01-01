@@ -77,6 +77,38 @@ fn hash_literal(text: &str, h: &mut impl Hasher) {
     h.write_u8(0xff);
 }
 
+fn hash_uses_alpha(uses: &[String], effect_params: &[String], h: &mut impl Hasher) {
+    uses.len().hash(h);
+    for u in uses {
+        if let Some(pos) = effect_params.iter().position(|ep| ep == u) {
+            TAG_BOUND.hash(h);
+            pos.hash(h);
+        } else {
+            TAG_FREE.hash(h);
+            u.hash(h);
+        }
+    }
+}
+
+fn hash_type_alpha(ty: &TypeExpr, effect_params: &[String], h: &mut impl Hasher) {
+    if effect_params.is_empty() {
+        ty.hash(h);
+        return;
+    }
+    match ty {
+        TypeExpr::Fn { params, ret, uses } => {
+            0xF1u8.hash(h);
+            params.len().hash(h);
+            for p in params {
+                hash_type_alpha(p, effect_params, h);
+            }
+            hash_type_alpha(ret, effect_params, h);
+            hash_uses_alpha(uses, effect_params, h);
+        }
+        other => other.hash(h),
+    }
+}
+
 /// Hash a function's header, signature, and contracts with α-normalized parameter/binder names,
 /// returning the lexical scope initialized with the function's parameters for optional body hashing.
 pub(super) fn hash_fn_header_alpha<'a>(
@@ -95,6 +127,7 @@ pub(super) fn hash_fn_header_alpha<'a>(
         name,
         type_params,
         type_bounds,
+        effect_params,
         params,
         ret_ty,
         uses,
@@ -110,7 +143,8 @@ pub(super) fn hash_fn_header_alpha<'a>(
     if include_name {
         name.hash(h);
     }
-    (type_params, type_bounds, ret_ty, uses, fails).hash(h);
+    (type_params, type_bounds, effect_params.len(), ret_ty, fails).hash(h);
+    hash_uses_alpha(uses, effect_params, h);
 
     let mut scope = AlphaScope::default();
     params.len().hash(h);
@@ -123,7 +157,7 @@ pub(super) fn hash_fn_header_alpha<'a>(
     {
         mode.hash(h);
         (name == "self").hash(h);
-        ty.hash(h);
+        hash_type_alpha(ty, effect_params, h);
         scope.push_binding(name).hash(h);
     }
 

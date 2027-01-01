@@ -546,6 +546,7 @@ pub struct FnDef {
     pub name: String,
     pub type_params: Vec<String>,
     pub type_bounds: Vec<(String, String)>, // (type_param, trait_name)
+    pub effect_params: Vec<String>,
     pub params: Vec<Param>,
     pub ret_ty: TypeExpr,
     pub uses: Vec<String>,
@@ -572,6 +573,7 @@ impl FnDef {
             name,
             type_params: Vec::new(),
             type_bounds: Vec::new(),
+            effect_params: Vec::new(),
             params: Vec::new(),
             ret_ty: TypeExpr::Unit,
             uses: Vec::new(),
@@ -598,6 +600,7 @@ impl FnDef {
             name: _,
             type_params: _,
             type_bounds: _,
+            effect_params: _,
             params: _,
             ret_ty: _,
             uses: _,

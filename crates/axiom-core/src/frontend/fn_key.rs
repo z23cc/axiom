@@ -267,6 +267,7 @@ pub(crate) fn hash_without_body(f: &FnDef, h: &mut impl std::hash::Hasher) {
         name,
         type_params,
         type_bounds,
+        effect_params,
         params,
         ret_ty,
         uses,
@@ -288,7 +289,16 @@ pub(crate) fn hash_without_body(f: &FnDef, h: &mut impl std::hash::Hasher) {
         name,
     )
         .hash(h);
-    (type_params, type_bounds, params, ret_ty, uses, fails).hash(h);
+    (
+        type_params,
+        type_bounds,
+        effect_params,
+        params,
+        ret_ty,
+        uses,
+        fails,
+    )
+        .hash(h);
     (requires, ensures_bind, ensures, decreases).hash(h);
 }
 

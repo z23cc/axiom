@@ -47,7 +47,7 @@ use crate::verify::{
     habits,
 };
 pub(crate) use arenas::unsafe_arenas;
-use effects::{ClosureFacts, ClosureFrame, ClosureRun, Handled, RunKey};
+use effects::{ClosureFacts, ClosureFrame, ClosureRun, Handled, PolyEffects, RunKey};
 use jumps::Body;
 use loans::{Does, Gets, Held, Loans};
 use ownership::{Goes, Operand, Owner};
@@ -253,31 +253,40 @@ fn check_effect_names(m: &Module, diagnostics: &mut Vec<Diagnostic>) {
             }
         }
     }
-    let mut check = |name: &str, span: Span, uses: &[String], params: &[Param]| {
-        signature(name, span, uses, &[], &valid, diagnostics);
-        for p in params {
-            if let TypeExpr::Fn { params, uses, .. } = &p.ty {
-                signature(name, p.span, uses, params, &valid, diagnostics);
+    let mut check =
+        |name: &str, span: Span, uses: &[String], effect_params: &[String], params: &[Param]| {
+            let local_valid: std::borrow::Cow<'_, BTreeSet<String>> = if effect_params.is_empty() {
+                std::borrow::Cow::Borrowed(&valid)
+            } else {
+                let mut extended = valid.clone();
+                extended.extend(effect_params.iter().cloned());
+                std::borrow::Cow::Owned(extended)
+            };
+            signature(name, span, uses, &[], &local_valid, diagnostics);
+            for p in params {
+                if let TypeExpr::Fn { params, uses, .. } = &p.ty {
+                    signature(name, p.span, uses, params, &local_valid, diagnostics);
+                }
             }
-        }
-    };
+        };
     for item in &m.items {
         match item {
-            Item::Fn(f) => check(&f.name, f.span, &f.uses, &f.params),
+            Item::Fn(f) => check(&f.name, f.span, &f.uses, &f.effect_params, &f.params),
             Item::ExternFn(f) => check(
                 &f.name,
                 f.span,
                 f.uses.as_deref().unwrap_or_default(),
+                &[],
                 &f.params,
             ),
             Item::Impl(i) => {
                 for f in &i.methods {
-                    check(&f.name, f.span, &f.uses, &f.params);
+                    check(&f.name, f.span, &f.uses, &f.effect_params, &f.params);
                 }
             }
             Item::Trait(t) => {
                 for f in &t.methods {
-                    check(&f.name, f.span, &f.uses, &f.params);
+                    check(&f.name, f.span, &f.uses, &[], &f.params);
                 }
             }
             _ => {}

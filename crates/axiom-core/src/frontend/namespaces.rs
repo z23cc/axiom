@@ -1044,7 +1044,8 @@ impl<'p, 'a> Resolver<'p, 'a> {
 
     fn function(&mut self, f: &mut FnDef) {
         self.span = f.span;
-        let params = f.type_params.clone();
+        let mut params = f.type_params.clone();
+        params.extend(f.effect_params.iter().cloned());
         self.type_scope(&params, |r| {
             r.scope(|r| {
                 for (_, bound) in &mut f.type_bounds {

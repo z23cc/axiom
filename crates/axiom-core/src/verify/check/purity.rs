@@ -21,21 +21,33 @@ fn violation(name: &str, span: Span, what: &str) -> Diagnostic {
 pub(super) fn check_declarations(m: &Module, diagnostics: &mut Vec<Diagnostic>) {
     let is_pure =
         |origin: &Option<String>| (m.pure_modules).contains(origin.as_ref().unwrap_or(&m.name));
-    let mut check = |name: &str, uses: &[String], span: Span| {
-        if !uses.is_empty() {
+    let mut check = |name: &str, uses: &[String], effect_params: &[String], span: Span| {
+        let concrete: Vec<_> = uses
+            .iter()
+            .filter(|e| !effect_params.contains(e))
+            .cloned()
+            .collect();
+        if !concrete.is_empty() {
             let what = format!(
                 "effects, but '{name}' declares `uses {{ {} }}`",
-                uses.join(", ")
+                concrete.join(", ")
             );
             diagnostics.push(violation(name, span, &what));
         }
     };
     for item in &m.items {
         match item {
-            Item::Fn(f) if is_pure(&f.origin_module) => check(&f.name, &f.uses, f.span),
+            Item::Fn(f) if is_pure(&f.origin_module) => {
+                check(&f.name, &f.uses, &f.effect_params, f.span)
+            }
             Item::Impl(im) => {
                 for f in im.methods.iter().filter(|f| is_pure(&f.origin_module)) {
-                    check(&format!("{}.{}", im.target_ty, f.name), &f.uses, f.span);
+                    check(
+                        &format!("{}.{}", im.target_ty, f.name),
+                        &f.uses,
+                        &f.effect_params,
+                        f.span,
+                    );
                 }
             }
             _ => {}

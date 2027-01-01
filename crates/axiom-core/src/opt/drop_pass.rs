@@ -533,6 +533,7 @@ fn insert(m: &mut Module, copies_loop_vecs: bool) -> (usize, usize) {
             name: glue_name.clone(),
             type_params: Vec::new(),
             type_bounds: Vec::new(),
+            effect_params: Vec::new(),
             params: vec![Param {
                 mode: ParamMode::Read,
                 name: "self".into(),
@@ -661,6 +662,7 @@ fn insert(m: &mut Module, copies_loop_vecs: bool) -> (usize, usize) {
             name: glue_name.clone(),
             type_params: Vec::new(),
             type_bounds: Vec::new(),
+            effect_params: Vec::new(),
             params: vec![Param {
                 mode: ParamMode::Read,
                 name: "self".into(),

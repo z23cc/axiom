@@ -569,6 +569,7 @@ fn effectful(name: String, uses: Vec<String>, test: &TestDef) -> FnDef {
         name,
         type_params: Vec::new(),
         type_bounds: Vec::new(),
+        effect_params: Vec::new(),
         params: Vec::new(),
         ret_ty: TypeExpr::Unit,
         uses,

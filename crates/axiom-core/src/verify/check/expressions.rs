@@ -1255,6 +1255,7 @@ impl Checker<'_> {
                     name: f.name.clone(),
                     type_params: f.type_params.clone(),
                     type_bounds: f.type_bounds.clone(),
+                    effect_params: f.effect_params.clone(),
                     params: Vec::new(),
                     ret_ty: f.ret_ty.clone(),
                     uses: Vec::new(),

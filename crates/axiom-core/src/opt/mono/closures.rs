@@ -259,7 +259,7 @@ impl<'t> Closures<'t> {
         let used = f.uses.iter().filter_map(|name| self.effects.get(name));
         let ops: Vec<_> = used.flatten().cloned().collect();
         let gets_callback = (f.params.iter()).any(|p| matches!(p.ty, TypeExpr::Fn { .. }));
-        if ops.is_empty() && !gets_callback {
+        if ops.is_empty() && !gets_callback && f.effect_params.is_empty() {
             return false;
         }
         let owner = (target.map(str::to_string), f.name.clone());
@@ -471,6 +471,7 @@ impl<'t> Closures<'t> {
             name: name.clone(),
             type_params: Vec::new(),
             type_bounds: Vec::new(),
+            effect_params: Vec::new(),
             params,
             ret_ty: sig.1.clone(),
             uses: Vec::new(),
@@ -630,7 +631,30 @@ impl<'t> Closures<'t> {
                 continue;
             };
             let callback = match &mut arg.expr {
-                Expr::Var(name, _) => self.named(name, scope).map(|named| named.callback),
+                Expr::Var(name, at) => {
+                    if let Some(tpl) = self.templates.get(&(None, name.clone()))
+                        && !tpl.ops.is_empty()
+                    {
+                        // Wrap an effectful named function as a closure at the call site so
+                        // it captures active `handle` arms from `scope` across HOF boundaries.
+                        let cparams: Vec<String> =
+                            (0..sig.0.len()).map(|i| format!("$ef_{i}")).collect();
+                        let cargs = cparams
+                            .iter()
+                            .map(|p| CallArg::read(Expr::Var(p.clone(), *at)))
+                            .collect();
+                        let cbody = Expr::Call {
+                            callee: name.clone(),
+                            args: cargs,
+                            span: *at,
+                        };
+                        let source = (scope.source.clone(), at.start, at.end);
+                        let closure = self.closure(&cparams, &cbody, source, scope);
+                        Some(Callback::closure(closure))
+                    } else {
+                        self.named(name, scope).map(|named| named.callback)
+                    }
+                }
                 Expr::Closure {
                     params,
                     body,
@@ -717,7 +741,9 @@ impl<'t> Closures<'t> {
         }
         let mut f = self.templates[owner].f.clone();
         f.name = format!("{}{COPY}{}", f.name, self.next());
-        f.uses.retain(|used| !self.effects.contains_key(used));
+        let eps = std::mem::take(&mut f.effect_params);
+        f.uses
+            .retain(|used| !self.effects.contains_key(used) && !eps.contains(used));
         if has_self && owner.0.is_some() {
             new_params.insert(0, f.params.swap_remove(0));
         }

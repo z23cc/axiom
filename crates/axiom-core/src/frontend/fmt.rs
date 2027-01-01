@@ -452,6 +452,7 @@ pub fn format_fn(f: &FnDef, this: Option<&str>, level: usize, include_body: bool
         name,
         type_params,
         type_bounds,
+        effect_params,
         params,
         ret_ty,
         uses,
@@ -477,7 +478,7 @@ pub fn format_fn(f: &FnDef, this: Option<&str>, level: usize, include_body: bool
     if *reactive {
         out.push_str("reactive ");
     }
-    let bounded: Vec<String> = type_params
+    let mut bounded: Vec<String> = type_params
         .iter()
         .map(|tp| {
             let bounds: Vec<&str> = type_bounds
@@ -492,6 +493,9 @@ pub fn format_fn(f: &FnDef, this: Option<&str>, level: usize, include_body: bool
             }
         })
         .collect();
+    for ep in effect_params {
+        bounded.push(format!("effect {ep}"));
+    }
     out.push_str(&format!(
         "fn {}{}({})",
         name,

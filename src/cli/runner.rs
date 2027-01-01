@@ -170,6 +170,7 @@ fn run_with_jit(
         name: ENTRY.into(),
         type_params: Vec::new(),
         type_bounds: Vec::new(),
+        effect_params: Vec::new(),
         params: Vec::new(),
         ret_ty: crate::ast::TypeExpr::Unit,
         // Handler specialization removes functions that still declare a user effect.

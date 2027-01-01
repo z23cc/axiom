@@ -490,6 +490,25 @@ impl Parser {
             let is_priv = self.parse_member_visibility(!trait_name.is_empty());
             let mspan = self.expect(&TokenKind::Fn, "'fn'")?.span;
             let (mname, _) = self.expect_ident("impl method name")?;
+            let mut effect_params = Vec::new();
+            if trait_name.is_empty() && self.check(&TokenKind::Lt) {
+                self.check_type_params()?;
+                self.expect(&TokenKind::Lt, "'<'")?;
+                let mut ep_names = DistinctNames::new("effect parameter");
+                while !self.check(&TokenKind::Gt)
+                    && !self.check(&TokenKind::Shr)
+                    && !self.check(&TokenKind::Eof)
+                {
+                    self.expect(&TokenKind::Effect, "'effect'")?;
+                    let (ep, ep_span) = self.expect_type_binding("effect parameter")?;
+                    ep_names.add(&ep, ep_span)?;
+                    effect_params.push(ep);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect_gt()?;
+            }
             let params = self.parse_params(true, Some(&self_ty))?;
             let ret_ty = self.parse_return_type()?;
             let uses = if self.eat(&TokenKind::Uses) {
@@ -510,6 +529,7 @@ impl Parser {
                 name: mname,
                 type_params: Vec::new(),
                 type_bounds: Vec::new(),
+                effect_params,
                 params,
                 ret_ty,
                 uses,
@@ -748,26 +768,33 @@ impl Parser {
         self.next_made_up = self.first_made_up;
         let span = self.expect(&TokenKind::Fn, "'fn'")?.span;
         let (name, _) = self.expect_binding("function name")?;
-        let mut names = DistinctNames::new("type parameter");
+        let mut names = DistinctNames::new("generic parameter");
         let mut type_params = Vec::new();
         let mut type_bounds = Vec::new();
+        let mut effect_params = Vec::new();
         self.check_type_params()?;
         if self.eat(&TokenKind::Lt) {
             while !self.check(&TokenKind::Gt)
                 && !self.check(&TokenKind::Shr)
                 && !self.check(&TokenKind::Eof)
             {
-                let (tp, name_span) = self.expect_type_binding("type parameter")?;
-                names.add(&tp, name_span)?;
-                if self.eat(&TokenKind::Colon) {
-                    loop {
-                        type_bounds.push((tp.clone(), self.parse_path("trait bound name")?));
-                        if !self.eat(&TokenKind::Plus) {
-                            break;
+                if self.eat(&TokenKind::Effect) {
+                    let (ep, name_span) = self.expect_type_binding("effect parameter")?;
+                    names.add(&ep, name_span)?;
+                    effect_params.push(ep);
+                } else {
+                    let (tp, name_span) = self.expect_type_binding("type parameter")?;
+                    names.add(&tp, name_span)?;
+                    if self.eat(&TokenKind::Colon) {
+                        loop {
+                            type_bounds.push((tp.clone(), self.parse_path("trait bound name")?));
+                            if !self.eat(&TokenKind::Plus) {
+                                break;
+                            }
                         }
                     }
+                    type_params.push(tp);
                 }
-                type_params.push(tp);
                 if !self.eat(&TokenKind::Comma) {
                     break;
                 }
@@ -840,6 +867,7 @@ impl Parser {
             name,
             type_params,
             type_bounds,
+            effect_params,
             params,
             ret_ty,
             uses,

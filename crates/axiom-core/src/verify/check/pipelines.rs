@@ -232,7 +232,7 @@ impl Checker<'_> {
                 }
                 let (ret, facts) =
                     self.check_closure_body(&body, f, active_tier, env, None, in_contract);
-                self.check_callback(("this closure", &facts), place, f, span);
+                self.check_callback(("this closure", &facts), place, None, f, span);
                 ret
             }
             None => {
@@ -272,7 +272,7 @@ impl Checker<'_> {
                         TypeExpr::Fn { uses, .. } => {
                             let facts = self.facts_of_signature(uses);
                             let callback = format!("function '{name}'");
-                            self.check_callback((&callback, &facts), place, f, span);
+                            self.check_callback((&callback, &facts), place, None, f, span);
                         }
                         _ => {
                             let closure = (name.as_str(), var.binding_id);
@@ -281,6 +281,7 @@ impl Checker<'_> {
                                 closure,
                                 &gets,
                                 place,
+                                None,
                                 f,
                                 active_tier,
                                 span,
