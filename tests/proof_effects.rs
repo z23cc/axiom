@@ -68,7 +68,7 @@ fn match_result_type_includes_unselected_arms() {
             "enum E { A { v: u64 }, B { w: i64 } }
              fn f() -> u64 CLAIM {
                  let e = new E.A { v: 0 };
-                 let z = match e { E.A as p => p.v, E.B as p => p.w };
+                 let z = match e { E.A as p => I64.from_bits(p.v), E.B as p => p.w };
                  if z -% 1 > 3 { 1 } else { 0 }
              }",
             "r == 1",
@@ -882,6 +882,11 @@ fn a_proof_knows_only_the_range_of_an_extern_result() {
 #[test]
 fn a_proof_checks_an_extern_argument_as_the_number_that_arrives() {
     // The literal must first fit Axiom's signed word. The proof then checks the C width.
+    crate::engines::no_check(
+        "module m extern fn abs(x: i32) -> i32; fn f(y: u64) uses { Ffi } { let r = abs(y); }",
+        "SIGN_MISMATCH",
+        "`y` has the type u64",
+    );
     let source = "module m
         extern fn abs(x: i32) -> i32;
         fn f(y: u64) -> u64 uses { Ffi } ensures |r| { true } {
@@ -899,9 +904,25 @@ fn a_proof_checks_an_extern_argument_as_the_number_that_arrives() {
 
     for (ty, guard, call, status) in [
         ("u64", "true", "abs(2147483648)", ProofFailed),
-        ("u64", "y > 18446744073709551000", "abs(y)", ProofFailed),
-        ("u64", "y <= 2147483648", "abs(y)", ProofFailed),
-        ("u64", "y <= 2147483647", "abs(y)", Proven),
+        (
+            "u64",
+            "y > 9223372036854775807 && y < 9223372036854775900",
+            "abs(I64.from_bits(y))",
+            ProofFailed,
+        ),
+        (
+            "u64",
+            "y > 18446744073709551000",
+            "abs(I64.from_bits(y))",
+            Proven,
+        ),
+        (
+            "u64",
+            "y <= 2147483648",
+            "abs(I64.from_bits(y))",
+            ProofFailed,
+        ),
+        ("u64", "y <= 2147483647", "abs(I64.from_bits(y))", Proven),
         (
             "i64",
             "y >= -2147483648 && y <= 2147483647",
@@ -911,7 +932,12 @@ fn a_proof_checks_an_extern_argument_as_the_number_that_arrives() {
         ("u64", "y < 257", "byte(y)", ProofFailed),
         ("u64", "y < 256", "byte(y)", Proven),
         // C reads a whole word as signed: these numbers arrive as small negative ones.
-        ("u64", "y > 18446744073709551000", "labs(y)", Proven),
+        (
+            "u64",
+            "y > 18446744073709551000",
+            "labs(I64.from_bits(y))",
+            Proven,
+        ),
     ] {
         let source = format!(
             "type S = i64 where self < 10;

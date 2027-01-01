@@ -137,10 +137,15 @@ fn a_drop_checks_the_arguments_of_a_foreign_call() {
     let source = "module m
         extern fn abs(x: i32) -> i32;
         struct Bad { n: u64 }
-        impl Drop for Bad { fn drop(self) uses { Ffi } { abs(self.n); } }
+        impl Drop for Bad { fn drop(self) uses { Ffi } { abs(I64.from_bits(self.n)); } }
         fn f(n: u64) uses { Ffi } ensures { true } { let b = new Bad { n: n }; }";
     assert_f(source, ProofFailed);
-    assert_f(&source.replace("u64", "i32"), Proven);
+    assert_f(
+        &source
+            .replace("I64.from_bits(self.n)", "self.n")
+            .replace("u64", "i32"),
+        Proven,
+    );
     assert_f(
         "module m
          extern fn c_close(h: u64) uses { Ffi };
