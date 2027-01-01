@@ -950,7 +950,7 @@ fn vc_open(nid: u64, guard: u64) -> u64
 fn smt_row_exists(nid: u64, guard: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Guards, Io, Out, Console }
 {
-    Out.str("(and ");
+    smt_claim();
     smt_guard(guard);
     Out.str("(< ");
     smt_term(AstNodes[nid].b);

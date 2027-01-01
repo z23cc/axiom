@@ -392,7 +392,13 @@ for name in calls_state calls_field calls_key; do
     expect 5 "UNPROVEN \`f\`: $counterexample" "$compiler" --verify-only "$out/$name.ax"
 done
 
-# No fact about a column survives a loop, and what changes the number of rows has no model.
+# A loop may read columns.
+holds scan_ok "fn f(x: u64) -> u64 uses { T } ensures |r| { r <= T.len() } {
+    let mut i: u64 = 0; while i < T.len() invariant { i <= T.len() } { if T[i].n == x { return i; } i += 1; } i }"
+counter scan_far "fn f(x: u64) -> u64 uses { T } ensures |r| { true } {
+    let mut i: u64 = 0; while i <= T.len() invariant { i <= T.len() +% 1 } { if T[i].n == x { return i; } i += 1; } i }"
+
+# No fact about a column survives a loop that writes, and what changes the number of rows has no model.
 unmodeled loop "fn f($K) $AX ensures { T[a].n == 1 } { T[a].n = 1; let mut i: u64 = 0;
     while i < 1 invariant { i <= 1 } { T[b].n = 2; i += 1; } }" 'cannot use a loop in a function that writes to a table'
 unmodeled insert "fn f($K) $AX ensures { T.len() == old(T.len()) } { let _k = T.insert(1, a, true); }" 'cannot use a method call'
