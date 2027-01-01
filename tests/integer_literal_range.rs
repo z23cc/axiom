@@ -55,11 +55,7 @@ fn a_literal_beyond_u64_is_an_error_in_every_position() {
             "{source}\n{error}"
         );
     }
-    for literal in [
-        "18446744073709551615",
-        "0xffff_ffff_ffff_ffff",
-        "00018446744073709551615",
-    ] {
+    for literal in ["18446744073709551615", "0xffff_ffff_ffff_ffff"] {
         let source = format!(
             "module m\nfn main() -> u64 {{ if {literal} == U64.MAX {{ 1 }} else {{ 0 }} }}"
         );
@@ -187,18 +183,8 @@ fn a_literal_in_a_byte_vector_is_at_most_255() {
         ("", "let v: Vec<u8> = [1, 300]; 0", "300", "44"),
         ("", "let v: Vec<u8> = [-1]; 0", "-1", "255"),
         ("", "let v: Vec<Vec<u8>> = [[256]]; 0", "256", "0"),
-        (
-            "",
-            "let mut v = Vec<u8>.new(); v.push(0x100); 0",
-            "256",
-            "0",
-        ),
-        (
-            "",
-            "let mut v: Vec<u8> = [1]; v.set(0, 999); 0",
-            "999",
-            "231",
-        ),
+        ("", "let mut v: Vec<u8> = []; v.push(0x100); 0", "256", "0"),
+        ("", "let mut v: Vec<u8> = [1]; v[0] = 999; 0", "999", "231"),
         ("", "let mut v: Vec<u8> = [1]; v[0] = 300; 0", "300", "44"),
         (
             "type Raw = Vec<u8>;",

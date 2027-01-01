@@ -84,12 +84,11 @@ fn signed_stores_need_a_type_when_the_empty_vector_defaults_to_u64() {
             "match neg(7) { let n => v.push(n) };",
             "let g = |x| v.push(x); g(neg(7));",
             "for i in 0..1 { v.push(i); } v[0] = neg(7);",
-            "for i in 0..1 { v.push(i); } v[0] = neg(7);",
         ] {
             let source = format!(
                 "module m
                  fn neg(n: u64) -> i64 {{ let z: i64 = 0; z - I64.from_bits(n) }}
-                 fn main() -> i64 {{ let mut v = {empty}; {body} v.get(0) / 2 }}"
+                 fn main() -> i64 {{ let mut v = {empty}; {body} v[0] / 2 }}"
             );
             let report = engines::refused(&source, "TYPE_MISMATCH");
             assert!(
@@ -104,9 +103,9 @@ fn signed_stores_need_a_type_when_the_empty_vector_defaults_to_u64() {
 #[test]
 fn a_move_or_branch_keeps_the_default_vector_element_type() {
     for binding in [
-        "let v = Vec.new(); let mut w = take v;",
-        "let mut w = if c { Vec.new() } else { [] };",
-        "let mut w = match c { true => Vec.new(), false => [] };",
+        "let v = []; let mut w = take v;",
+        "let mut w = if c { [] } else { [] };",
+        "let mut w = match c { let d => [] };",
     ] {
         let source = format!(
             "module m fn f(c: bool) -> u64 {{ {binding} w.push(-7); w.len() }}
@@ -190,11 +189,11 @@ fn a_written_u64_keeps_the_bits_of_a_signed_value() {
     let half = -7i64 as u64 / 2;
     let turns = [
         "let mut v: Vec<u64> = [1, 2]; v.push(neg(7)); v[2] / 2",
-        "let mut v: Vec<u64> = Vec.zeroed(3); v[2] = neg(7); v[2] / 2",
+        "let mut v: Vec<u64> = Vec.zeroed(3); v.set(2, neg(7)); v[2] / 2",
         "let mut v: Vec<u64> = []; v.push(neg(7)); v[0] / 2",
-        "let mut v = Vec<u64>.zeroed(2); v[0] = neg(7); v[0] / 2",
+        "let mut v = Vec<u64>.zeroed(2); v.set(0, neg(7)); v[0] / 2",
         "let mut v = Vec<u64>.with_capacity(2); v.push(neg(7)); v[0] / 2",
-        "let mut v = made().map(|x| x + 1).collect(); v[0] = neg(7); v[0] / 2",
+        "let mut v = made().map(|x| x + 1).collect(); v.set(0, neg(7)); v[0] / 2",
         "let mut m = Map<u64,u64>.new(); m[1] = 2; let mut v = m.keys(); v.push(neg(7)); v[1] / 2",
         "let mut v = made(); v.push(neg(7)); v[2] / 2",
         "let mut v = [1, 2]; put(mut v); v[2] / 2",
@@ -258,7 +257,7 @@ fn nested_integer_vectors_with_mixed_signs_need_an_explicit_type() {
 fn unknown_generic_values_cannot_enter_default_word_vectors() {
     for arg in ["-7", "[1,2]"] {
         let source = format!(
-            "module m fn fill<T>(x: T) -> u64 {{ let mut v: Vec<u64> = []; for i in 0..3 {{ v.push(x); }} v.pop().unwrap_or(0) }} fn main() -> u64 {{ fill({arg}) }}"
+            "module m fn fill<T>(x: T) -> u64 {{ let mut v = []; for i in 0..3 {{ v.push(x); }} v.pop().unwrap_or(0) }} fn main() -> u64 {{ fill({arg}) }}"
         );
         engines::no_check(&source, "TYPE_MISMATCH", "holds u64, found T");
     }

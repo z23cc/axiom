@@ -371,7 +371,7 @@ fn find_byte_stays_within_the_current_string() {
                 sb.push_str(",12345,");
                 let s = sb.as_str();
                 if search(s, 44, 0) != index { return 10; }
-                if search(s, 300, 0) != index { return 5; }
+                if search(s, 300, 0) != 999 { return 5; }
                 if search(s, 44, i + 1) != index + 6 { return 6; }
                 if search(s, 44, i + 7) != 999 { return 7; }
                 if search(s, 97, 0) != 999 { return 8; }

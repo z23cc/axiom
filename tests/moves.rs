@@ -252,7 +252,7 @@ fn many_closures_do_not_slow_down_the_interpreter() {
 fn a_value_with_an_owner_is_moved_from_no_place() {
     let places = [
         ("", "eat(take SRC)"),
-        ("return SRC;", "out().first()"),
+        ("if n > 0 { return SRC; } mk(7)", "out().first()"),
         ("SRC", "out().first()"),
         ("", "let h = new H { f: SRC }; h.f.first()"),
         (

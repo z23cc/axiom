@@ -1019,13 +1019,14 @@ fn main() -> u64 {
     heapsort_sum(48)
 }
 "#;
-    let m = parse_module(src).expect("parse heapsort");
+    let mut m = parse_module(src).expect("parse heapsort");
     let chk = axiom::check::check_module(&m);
     assert!(
         !chk.has_errors(),
         "heapsort check failed: {:?}",
         chk.diagnostics
     );
+    axiom::mono::specialize_module(&mut m);
 
     // Verify Pruned SSA + Alpha-Renaming + If-Conversion (`Select`) lowered `heapsort_sum`!
     let hs_fn = m
@@ -4974,8 +4975,8 @@ fn main() -> u64 uses { Mem } {
 
     // Engine 4: WASM + SIMD128 `v128.bitselect` (native `Mem.live_allocs` telemetry stripped for WASM)
     let wasm_lang_src = lang_src.replace(
-        "let base = Mem.live_allocs();\n    let ans = run_lang_suite();\n    let after = Mem.live_allocs();\n    let leaked = if after > base { after - base } else { 0 };\n    return ans + leaked * 1000000000;",
-        "return run_lang_suite();",
+        "let base = Mem.live_allocs();\n    let ans = run_lang_suite();\n    let after = Mem.live_allocs();\n    let leaked = if after > base { after - base } else { 0 };\n    ans + leaked * 1000000000",
+        "run_lang_suite()",
     );
     let wasm_lang_mod = parse_module(&wasm_lang_src).expect("parse wasm wave17");
     let wasm_res = axiom::codegen_wasm::emit_wasm_module(&wasm_lang_mod, &BTreeMap::new())

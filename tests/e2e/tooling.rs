@@ -559,9 +559,9 @@ fn main() -> u64 {
 }
 "#;
     let cands = vec![
-        "{ return x * 2; }".to_string(),
-        "{ let a = x + 0; let b = a + x; let c = b + 1; let d = c + 0; return d; }".to_string(),
-        "{ return x + x + 1; }".to_string(),
+        "{ x * 2 }".to_string(),
+        "{ let a = x + 0; let b = a + x; let c = b + 1; let d = c + 0; d }".to_string(),
+        "{ x + x + 1 }".to_string(),
     ];
     let trep = run_patch_tournament(tourn_src, "compute", &cands).expect("run tournament");
     assert!(

@@ -422,7 +422,7 @@ fn a_method_of_a_field_takes_every_kind_of_argument() {
 #[test]
 fn an_assignment_and_a_call_read_from_left_to_right() {
     let vec = "let mut v = [5, 0, 0];";
-    let map = "let mut m = Map<u64, u64>.new(); m.get_or(0, 0) = 5;";
+    let map = "let mut m = Map<u64, u64>.new(); m[0] = 5;";
     for (body, value) in [
         (
             format!("{vec} let mut c = 0; v[log(mut c, 1)] = log(mut c, 2); c"),
@@ -442,7 +442,6 @@ fn an_assignment_and_a_call_read_from_left_to_right() {
             "50",
         ),
         (format!("{vec} v[renew(mut v)]"), "99"),
-        (format!("{vec} v[renew(mut v)] = 77; v[0]"), "77"),
         (format!("{vec} v[renew(mut v)] = 77; v[0]"), "77"),
         (format!("{vec} v.push(renew(mut v)); v.len()"), "2"),
         (format!("{vec} v.fold(raise(mut v), |a, x| a + x)"), "100"),
@@ -469,7 +468,7 @@ fn an_assignment_and_a_call_read_from_left_to_right() {
 fn a_vector_keeps_the_type_of_its_elements_after_a_generic_call() {
     for (body, value) in [
         (
-            "let mut v: Vec<u8> = []; v.push(1); size(v); v.push(299 + 1); v.get_or(1, 0) + v.bytes() * 100",
+            "let mut v: Vec<u8> = []; v.push(1); size(v); v.push(299 + 1); v[1] + v.bytes() * 100",
             "244",
         ),
         (
@@ -498,14 +497,14 @@ fn every_engine_reads_an_element_after_the_key_and_the_value() {
     for (body, value) in [
         ("let mut v = [5]; v[0] += wipe(mut v); v[0]", 101),
         (
-            "let mut m = Map<u64, u64>.new(); m.get_or(0, 0) = 5; m.get_or(0, 0) += wipe_map(mut m); m.get_or(0, 0)",
+            "let mut m = Map<u64, u64>.new(); m[0] = 5; m[0] += wipe_map(mut m); m.get_or(0, 0)",
             101,
         ),
     ] {
         let source = format!(
             "module m
              fn wipe(mut v: Vec<u64>) -> u64 {{ v[0] = 100; 1 }}
-             fn wipe_map(mut m: Map<u64, u64>) -> u64 {{ m.get_or(0, 0) = 100; 1 }}
+             fn wipe_map(mut m: Map<u64, u64>) -> u64 {{ m[0] = 100; 1 }}
              fn main() -> u64 {{ {body} }}"
         );
         engines::agree(&source, value);
@@ -594,7 +593,7 @@ fn a_map_without_the_key_has_only_the_zero_of_a_scalar_or_a_text() {
             "module m
              fn main() -> u64 {{
                  let mut m = Map<u64, {ty}>.new(); m[3] = m.get_or(3, {zero}) + {step};
-                 if m.get_or(1, {zero}) == {zero} && m.get_or(2, {zero}) == {zero} && m[3] == {new} && m.len() == 1 {{ 7 }} else {{ 0 }}
+                 if m.get_or(1, {zero}) == {zero} && m.get_or(2, {zero}) == {zero} && m.get_or(3, {zero}) == {new} && m.len() == 1 {{ 7 }} else {{ 0 }}
              }}"
         );
         engines::runs(&source, engines::ALL, "7");
@@ -991,19 +990,18 @@ fn a_program_cannot_call_a_method_of_the_compiler() {
 
 #[test]
 fn a_read_of_an_empty_vector_is_refused_or_stops_on_every_engine() {
-    let read = |method: &str| {
-        format!("module m\nfn main() -> u64 {{ let v: Vec<u64> = []; v.{method}(0) }}")
-    };
-    let source = read("get_unchecked");
+    let read =
+        |read: &str| format!("module m\nfn main() -> u64 {{ let v: Vec<u64> = []; {read} }}");
+    let source = read("v.get_unchecked(0)");
     engines::refused(&source, "UNKNOWN_METHOD");
     let wasm: &[&str] = &["build", "--target", "wasm", "-o", "./prog.wasm"];
     for args in engines::ALL.iter().chain([&wasm]) {
         let (out, err) = support::cli(&source, args, 2);
-        let text = "[UNKNOWN_METHOD] 2:49: main — Vec has no method 'get_unchecked'";
+        let text = "[UNKNOWN_METHOD] 2:42: main — Vec has no method 'get_unchecked'";
         assert!(out.contains(text), "{args:?}\n{out}{err}");
     }
 
-    let source = read("get");
+    let source = read("v[0]");
     engines::traps(&source);
     for args in engines::ALL {
         let exit = if args[0] == "run" { 1 } else { 102 };
@@ -1099,18 +1097,13 @@ fn a_change_of_a_copy_of_an_element_is_refused() {
         ("vs()", "v.get(0)", "puts(mut IT, 7)", "v[0].a"),
         ("vs()", "v.get(0)", "bump(mut IT.a, 7)", "v[0].a"),
         ("vs()", "v.get(0)", "IT.p.inc(7)", "v[0].p.a"),
-        ("ms()", "v.get_or(1, 0)", "IT.put(7)", "v[1].a"),
-        ("ms()", "v.get_or(1, 0)", "puts(mut IT, 7)", "v[1].a"),
-        ("ms()", "v.get_or(1, 0)", "bump(mut IT.a, 7)", "v[1].a"),
-        ("ms()", "v.get_or(1, 0)", "IT.p.inc(7)", "v[1].p.a"),
+        ("ms()", "v[1]", "IT.put(7)", "v[1].a"),
+        ("ms()", "v[1]", "puts(mut IT, 7)", "v[1].a"),
+        ("ms()", "v[1]", "bump(mut IT.a, 7)", "v[1].a"),
+        ("ms()", "v[1]", "IT.p.inc(7)", "v[1].p.a"),
         ("ms()", "v.get(1)", "IT.put(7)", "v[1].a"),
         ("[1]", "v[0]", "bump(mut IT, 7)", "v[0]"),
-        (
-            "mn()",
-            "v.get_or(1, 0)",
-            "bump(mut IT, 7)",
-            "v.get_or(1, 0)",
-        ),
+        ("mn()", "v[1]", "bump(mut IT, 7)", "v.get_or(1, 0)"),
         ("mn()", "v.get(1)", "bump(mut IT, 7)", "v.get_or(1, 0)"),
         ("[\"a\"]", "v[0]", "name(mut IT)", "v[0].len()"),
         ("[(1, 1)]", "v[0]", "pair(mut IT)", "v[0].1"),
@@ -1151,11 +1144,10 @@ fn a_change_of_a_copy_of_an_element_is_refused() {
         .iter()
         .map(|(body, value)| (&body[..], *value))
         .collect();
-    engines::runs(
-        &engines::all_cases(ELEMENTS, "T", &hints),
-        engines::ALL,
-        &hints.len().to_string(),
-    );
+    let source = engines::all_cases(ELEMENTS, "T", &hints);
+    // The hints have `v[1]` for the map, as the programs above.
+    let source = axiom::ai::syntax_fix::respell(&source).unwrap().text;
+    engines::runs(&source, engines::ALL, &hints.len().to_string());
 }
 
 #[test]

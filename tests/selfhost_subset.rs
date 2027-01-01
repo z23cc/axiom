@@ -168,7 +168,7 @@ const LOOPS: (&str, &str) = (
 fn collatz(n: u64) -> u64 {
     let mut x = n;
     let mut s: u64 = 0;
-    while x != 1 { if x % 2 == 0 { x /= 2; } else { x = 3 * x + 1; } s += 1; }
+    while x != 1 { if x % 2 == 0 { let half = x / 2; x = half; } else { x = 3 * x + 1; } s += 1; }
     s
 }
 fn main() -> u64 {

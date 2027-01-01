@@ -475,7 +475,7 @@ fn fast_timings_are_opt_in_and_report_fallback_costs() {
     let root = test_dir("build-timings");
     fs::write(
         root.join("main.ax"),
-        "module m\nfn main() -> u64 { let mut v: Vec<u64>=[]; v.push(3); v[0] }",
+        "module m\nfn main() -> u64 { let mut v: Vec<u64> = []; v.push(3); v[0] }",
     )
     .unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_axiom"));

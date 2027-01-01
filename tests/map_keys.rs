@@ -55,10 +55,11 @@ fn an_untyped_map_is_not_a_map_of_strings() {
         "let mut v: Map<str, u64> = Map.new();
          v[\"a\"] = 7; v[\"b\"] = 9; v.len() * 100 + v.get_or(\"a\", 0)",
     );
-    let (_, err) = crate::support::cli(&source, &["check"], 1);
-    assert!(err.contains("[SYNTAX_MAP_NEW]"), "{err}");
-    let fixed = axiom::ai::syntax_fix::respell(&source).unwrap().text;
-    engines::runs(&fixed, ENGINES, "207");
+    let out = engines::refused(&source, "UNSUPPORTED_MAP_KEY");
+    assert!(out.contains("write `Map<str,u64>.new()`"), "{out}");
+    let fixed = axiom::superopt::apply_diagnostic_patches(&source).unwrap();
+    assert_eq!(fixed.remaining_errors, 0, "{}", fixed.patched_source);
+    engines::runs(&fixed.patched_source, ENGINES, "207");
 }
 
 #[test]
@@ -101,7 +102,7 @@ fn every_engine_finds_the_same_keys() {
             "911",
         ),
         (
-            "let mut v = Map<u64, u64>.new(); v.get_or(3, 0) = 7; v[4] = 9; v.len() * 100 + v.get_or(3, 0)",
+            "let mut v = Map<u64, u64>.new(); v[3] = 7; v[4] = 9; v.len() * 100 + v.get_or(3, 0)",
             "207",
         ),
         (

@@ -903,6 +903,10 @@ fn check_tool(infer: bool, file: Option<&Path>, src: &str) -> Result<bool, Strin
         }
         None => (Program::alone(), Sources::link_text(src)),
     };
+    // `fix` has written the new spellings before its repairs, which `syntax_fix` tests.
+    if !infer && ws.as_ref().is_err_and(|e| e.code.starts_with("SYNTAX_")) {
+        return Ok(false);
+    }
     if !ws
         .as_ref()
         .is_ok_and(|ws| !infer || !check_module(&ws.merged).has_errors())

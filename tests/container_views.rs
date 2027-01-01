@@ -220,7 +220,7 @@ fn get_checks_bounds_after_popping_its_index() {
     link_referenced_stdlib(&mut module);
     let check = check_module(&module);
     assert!(!check.has_errors(), "{:?}", check.diagnostics);
-    let proof = verify_single_fn(&module, "read").unwrap();
+    let proof = verify_module(&module).remove(0);
     assert_eq!(proof.status, ProofFailed, "{proof:?}");
     assert_eq!(
         proof.counterexample.unwrap().fault,

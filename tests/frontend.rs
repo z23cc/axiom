@@ -269,7 +269,7 @@ fn main() -> u64 { score(new Maybe.Some { value: 21 }, Some(21)) }";
     let tree = axiom::parser::parse_module(src).unwrap();
     let printed = axiom::fmt::format_module(&tree);
     assert!(printed.contains("Maybe.Some as a"), "{printed}");
-    assert!(printed.contains("Option<u64>.Some(b)"), "{printed}");
+    assert!(printed.contains("Some(b)"), "{printed}");
     let (out, _) = support::cli(&printed, &["run"], 0);
     assert!(out.trim_end().ends_with("=> 42"), "{out}");
 }

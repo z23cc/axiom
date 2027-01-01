@@ -252,7 +252,7 @@ fn main() -> u64 {
 
 #[test]
 fn bare_constructors_do_not_bind_numbers() {
-    for pattern in ["Some", "None", "Ok", "Err", "(None, None)"] {
+    for pattern in ["Some(_)", "None", "Ok(_)", "Err(_)", "(None, None)"] {
         let value = if pattern.starts_with('(') {
             "(1, 2)"
         } else {
@@ -590,7 +590,7 @@ fn unions_reject_ambiguous_values_patterns_and_unrelated_payloads() {
             message,
         );
     }
-    for pattern in ["Some(v)", "Some"] {
+    for pattern in ["Some(v)", "Some(_)"] {
         refused(
             &format!(
                 "fn f(x: Option<u64> | Option<str>) -> u64 {{ match x {{ {pattern} => 1, _ => 0 }} }}"

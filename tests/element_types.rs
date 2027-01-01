@@ -344,7 +344,7 @@ fn a_vector_converts_numbers() {
     gives("let mut v: Vec<u64> = []; v.push(true); v[0]", "1");
     gives("let mut v = [5]; v.set(0, true); v[0]", "1");
     gives("let v = [1]; if v.contains(true) { 7 } else { 8 }", "7");
-    let negative = "let x: i64 = -3; let mut v: Vec<u64> = []; v.push(x); let r: i64 = v[0];
+    let negative = "let x: i64 = -3; let mut v = []; v.push(x); let r: i64 = v[0];
                     if r == -3 { 7 } else { 8 }";
     gives(negative, "7");
     gives(
@@ -354,7 +354,7 @@ fn a_vector_converts_numbers() {
     let floats = |ty: &str| {
         format!(
             "let i: i64 = -3; let n = 2; let mut v: Vec<{ty}> = [];
-             v.push(i); v.push(n); v.push(1.5); v[1] = 4;
+             v.push(i); v.push(n); v.push(1.5); v.set(1, 4);
              if v[0] == -3.0 && v[1] == 4.0 && v[2] == 1.5 {{ 7 }} else {{ 8 }}"
         )
     };
@@ -561,7 +561,7 @@ fn a_closure_can_fill_a_vector_of_its_type() {
             "32",
         ),
         (
-            r#"let g = |x| if 1 == 1 { let mut v = [x]; v.push("de"); v[0].len() * 10 + v[1].len() }
+            r#"let g = |x| if 1 == 1 { let mut v = [x]; v.push("de"); Str.len(v[0]) * 10 + Str.len(v[1]) }
                            else { 0 };
                g("abc")"#,
             "32",

@@ -469,7 +469,7 @@ fn gvn_respects_branch_scopes_vector_mutations_and_traps() {
     let f = optimized(
         "module mutable
         fn f() -> u64 {
-            let mut v: Vec<u64> = [];
+            let mut v = Vec.new();
             let before = v.len();
             v.push(5);
             before ^ v.len()
