@@ -194,7 +194,10 @@ fn smt_tag_test(ty: u64)
 fn smt_valid(ty: u64)
     uses { Out }
 {
-    if is_option_type(ty) {
+    if is_option_type(ty) && !is_struct_type(option_payload(ty)) {
+        // No proof uses such a value, so its range is no fact.
+        Out.str("true");
+    } else if is_option_type(ty) {
         Out.str("(=> ");
         smt_tag_test(ty);
         Out.str("x) (valid");
@@ -269,7 +272,9 @@ fn smt_field_path(nid: u64) -> u64
     }
     let depth = smt_field_path(AstNodes[nid].b);
     Out.str("(");
-    if is_result_type(AstNodes[nid].c) {
+    if is_option_type(AstNodes[nid].c) {
+        Out.str("oval");
+    } else if is_result_type(AstNodes[nid].c) {
         if AstNodes[nid].f == 1 {
             Out.str("value");
         } else {
@@ -317,7 +322,9 @@ fn smt_match_bind(nid: u64, arm: u64) -> u64
             return 0;
         }
         binding = nid;
-        selector = "oval";
+        if !binds_option(nid) {
+            selector = "oval";
+        }
     } else if AstNodes[nid].kind == 193 && AstNodes[arm].b != 0 {
         if AstNodes[arm].d == 0 {
             selector = "error";
