@@ -243,9 +243,9 @@ reject union_dropped "fn f($R $A { if v.n > 1 { return new Visit.Denied { why: \
     fn g(take d: Visit<Denied>) -> u64 { 1 }" 3 'unconsumed typestate parameter' 2 '[LINEAR_UNCONSUMED_STATE]'
 
 # The union survives a match, so a match may not give its state away, not even once.
-E='fn eat(take d: Visit<Denied>) -> str { let g = new Visit.Denied { why: d.why }; g.why }'
+E='fn eat(take d: Visit<Denied>, k: Key<Accounts>) -> str { let g = new Visit.Granted { text: d.why, who: k }; g.text }'
 M='let v = new Visit.Asked { who: k, why: "", n: 1 }; let r = decide(take v, 1);'
-T='match r { Visit.Denied as d => eat(take d), Visit.Granted => "" }'
+T='match r { Visit.Denied as d => eat(take d, k), Visit.Granted => "" }'
 reject union_take_twice "$E fn f(k: Key<Accounts>) -> str $A { $M let a = $T; let b = $T; a }" \
     3 'is a state of a union' 2 '[AFFINE_USE_AFTER_MOVE]'
 reject union_take "$E fn f(k: Key<Accounts>) -> str $A { $M $T }" 3 'is a state of a union'
