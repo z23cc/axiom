@@ -86,10 +86,10 @@ if [ -n "${AXIOM:-}" ]; then
     done
 fi
 
-# An unused durable declaration must not allocate an ordinary in-memory table.
+# A durable table lives in memory, like any other table of the process.
 expect 0 'VERIFY OK .*fns: 2$' "$compiler" --verify-only "$out/escrow.ax"
-for name in escrow reversed; do
-    expect 0 'tables: 0 ' "$compiler" --llvm "$out/$name.ax" "$out/$name.ll"
+for name in escrow reversed capability; do
+    expect 0 'tables: 1 ' "$compiler" --llvm "$out/$name.ax" "$out/$name.ll"
 done
 set -- "$out/escrow.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/escrow"
 case $(uname -s) in
@@ -118,9 +118,8 @@ reject column 2 'is defined twice'
 for name in duplicate collision; do
     reject "$name" 3 'also the name of a table'
 done
-reject caller 3 'needs an effect'
-for name in capability length insert read write; do
-    reject "$name" 3 'durable table'
+for name in caller length insert read write; do
+    reject "$name" 3 'needs an effect'
 done
 
-echo 'PASS @server calls and unused durable table declarations'
+echo 'PASS @server calls and durable table declarations'

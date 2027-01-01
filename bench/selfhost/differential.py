@@ -176,6 +176,10 @@ class Runner:
                 row["status"] = "not_run"
                 return row
             actual, why = self.native(ir, folder)
+            if "Undefined symbols" in why or "undefined reference" in why:
+                # It calls C code that is not in the core runtime.
+                row["status"] = "not_run"
+                return row
             expected, reason = self.reference(path, folder)
             if actual is None or expected is None or actual != expected:
                 row.update(

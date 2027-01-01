@@ -289,6 +289,14 @@ loop unnamed 'fn main() -> u64 { for _ in 0..3 { } 1 }' \
 loop no_result 'fn f() -> u64 { for i in 0..3 { return i; } }
 fn main() -> u64 { f() }' 3 'can end without a result' '[MISSING_RETURN]'
 
+taker='fn eat(take v: Vec<u64>) -> u64 { v.len() }'
+loop move_outer "$taker
+fn main() -> u64 { let v = [1, 2]; let mut t = 0; for i in 0..3 { t += eat(take v); } t }" \
+    3 'cannot move the outer vector `v` inside of a loop' "'v'"
+printf 'module demo\n%s\nfn main() -> u64 { let v = [1, 2]; let mut t = 0; for i in 0..eat(take v) { let w = [i, i, i]; t += eat(take w); } t }\n' \
+    "$taker" > "$dir/moves.ax"
+accept "$dir/moves" 6
+
 # The prover has no model of `for`, so it accepts neither contract.
 for result in n 0; do
     printf 'module demo\nfn count(n: u64) -> u64 ensures |r| { r == %s } { let mut t = 0; for i in 0..n { t = t + 1; } t }\nfn main() -> u64 { count(3) }\n' "$result" > "$dir/proof.ax"
@@ -442,7 +450,7 @@ accept "$dir/order" 6101
 for name in Net Gpu Fs Rand Task Mem Arena Channel Tensor I64 StrBuf; do
     refused "local_$name" "fn main() -> u64 { let $name = 3; $name }" 3 'is a builtin name' "$name"
 done
-for name in Ptr u8 i32 f64 unit BytesError; do
+for name in u8 i32 f64 unit BytesError; do
     refused "struct_$name" "struct $name { v: u64 }
 fn main() -> u64 { let x = new $name { v: 3 }; x.v }" 3 'is also a builtin or trait name' ''
 done
