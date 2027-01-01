@@ -21,7 +21,8 @@ impl Checker<'_> {
         env: &mut BTreeMap<String, VarInfo>,
         in_contract: bool,
     ) -> TypeExpr {
-        let [start, end] = [start, end].map(|bound| {
+        let bounds = [start, end];
+        let [start, end] = bounds.map(|bound| {
             let expected = Some(&TypeExpr::U64);
             let ty = self.check_expr(bound, f, active_tier, env, expected, in_contract);
             let ty = self.resolve_alias(&ty).clone();
@@ -32,6 +33,11 @@ impl Checker<'_> {
             }
             ty
         });
+        match (&start, &end) {
+            (TypeExpr::U64, TypeExpr::I64) => self.require_signed(bounds[0], f, env),
+            (TypeExpr::I64, TypeExpr::U64) => self.require_signed(bounds[1], f, env),
+            _ => {}
+        }
         range_var_ty(&start, &end)
     }
 
@@ -49,6 +55,14 @@ impl Checker<'_> {
     ) -> TypeExpr {
         let ty = self.check_expr_or_pipeline(e, f, active_tier, env, expected, in_contract);
         self.check_dropped(e, &ty, f, env);
+        let wanted = expected.map(|ty| match self.resolve_alias(ty) {
+            TypeExpr::Tainted(inner) => self.resolve_alias(inner),
+            ty => ty,
+        });
+        if wanted == Some(&TypeExpr::I64) && self.resolve_alias(&ty) == &TypeExpr::U64 {
+            self.require_signed(e, f, env);
+            return TypeExpr::I64;
+        }
         match pipeline_elem_ty(&ty) {
             None => ty,
             Some(elem) if crate::verify::expr_ty::word_elem(&elem) => ty,
