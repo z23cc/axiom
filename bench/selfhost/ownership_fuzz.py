@@ -27,6 +27,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from fuzz_syntax import NEW_MAPS, NEW_VECTOR, START
+
 ROOT = Path(__file__).resolve().parents[2]
 COMMON = """\
 enum Er { Large }
@@ -78,7 +80,7 @@ fn shut(take s: S<Open>, k: u64) -> u64 { let t = new S.Shut { n: s.n +% k }; t.
 # Each kind has its constructors, and then its uses by what they need of X.
 KINDS = {
     "V": {
-        "new": ["[1, 2, 3]", "[@]", "[@, @]", "Vec.new()"],
+        "new": ["[1, 2, 3]", "[@]", "[@, @]", NEW_VECTOR],
         "read": ["X.len()", "rd(X)", "rd1(X, @)", "rd2(@, X)", "bit(X.contains(@))", "X[@ % X.len()]", "X[0]"],
         "change": ["grow(mut X)", "gr1(mut X, @)", "two(mut X, @, Y)", "X.pop()", "!X.push(@);", "!X.set(0, @);", "!X.clear();"],
         "move": ["eat(take X)", "ea1(take X, @)", "ea2(@, take X)", "both(take X, @, take Y)", "eat(same(take X))"],
@@ -90,19 +92,19 @@ KINDS = {
         "move": [],
     },
     "T": {
-        "new": ["Map<u64, u64>.new()"],
+        "new": [NEW_MAPS["u64"]],
         "read": ["X.len()", "X.get_or(@, @)", "bit(X.has(@))"],
         "change": ["bit(X.remove(@))", "!X.set(@, @);", "!X.set(@, @);", "!X.clear();"],
         "move": [],
     },
     "M": {
-        "new": ["Map.new()"],
+        "new": [NEW_MAPS["plain"]],
         "read": ["X.len()", "X.get(@)", "bit(X.has(@))"],
         "change": ["!X.set(@, @);"],
         "move": [],
     },
     "W": {
-        "new": ["Map<str, u64>.new()"],
+        "new": [NEW_MAPS["str"]],
         "read": ["X.len()", 'X.get_or("a", @)', 'bit(X.has("b"))'],
         "change": ['bit(X.remove("a"))', '!X.set("a", @);', '!X.set("b", @);', "!X.clear();"],
         "move": [],
@@ -186,7 +188,7 @@ class Generator:
             ends.append(end)
         gone |= ends[0] | ends[1]
         if self.chance(0.3):
-            z = self.fresh("z")
+            z = rng.choice([self.fresh("z"), "z"]) if self.chance(0.1) else self.fresh("z")
             return f"(match some(n) {{ Some({z}) => {arms[0]} +% {z}, None => {arms[1]} }})"
         return f"(if {condition} {{ {arms[0]} }} else {{ {arms[1]} }})"
 
@@ -400,7 +402,7 @@ class Generator:
                 lines.append(f'Console.print("result", {call});')
             lines += [f'Console.print("left", a{i}.len());' for i, call in enumerate(calls) if call.startswith(("mut", "a")) and "[4, 5]" in before[i]]
             lines.append("}")
-        lines.append("fn main() -> u64 uses { Console, Io } { let from = Str.to_u64(Io.arg(1));")
+        lines.append(f"fn main() -> u64 uses {{ Console, Io }} {{ let from = {START};")
         lines += [f'if from <= {at} {{ Console.print("run", {at}); run{at}(); }}' for at in range(len(ARGUMENTS))]
         return "\n".join(lines + ["0 }"]) + "\n"
 
@@ -512,7 +514,7 @@ class Case:
         start = 0
         while start < len(ARGUMENTS):
             code, native = self.call(binary, start, timeout=30)
-            source.write_text(program.replace("Str.to_u64(Io.arg(1))", str(start)))
+            source.write_text(program.replace(START, str(start)))
             _, rust = self.call(self.options.axiom, "run", source)
             if code is None:
                 self.stats["time limit"] += 1
