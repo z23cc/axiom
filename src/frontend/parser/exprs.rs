@@ -1,6 +1,6 @@
 //! Precedence-climbing expression, pattern, `match`, `handle`, and format-string parsing.
 
-use super::{DistinctNames, ParseError, Parser};
+use super::{DistinctNames, ParseError, Parser, spellings};
 use crate::ast::*;
 use crate::lexer::TokenKind;
 use crate::opt::shorthand;
@@ -209,6 +209,12 @@ impl Parser {
                     continue;
                 }
                 let (field, fspan) = self.expect_ident("field or method name")?;
+                if matches!(field.as_str(), "_0" | "_1" | "_2" | "_3")
+                    && !self.check(&TokenKind::LParen)
+                {
+                    let start = fspan.start;
+                    self.old(spellings::TUPLE_FIELD, [(start..start + 1, "")]);
+                }
                 if let Expr::Var(ref base_name, bspan) = expr {
                     match (base_name.as_str(), field.as_str()) {
                         ("u64" | "i64", "MAX" | "MIN") => {
@@ -253,7 +259,14 @@ impl Parser {
                         continue;
                     }
                     if self.check(&TokenKind::LParen) {
+                        let open = self.here();
                         let args = self.parse_call_args()?;
+                        if (base_name.as_str(), field.as_str()) == ("Range", "new")
+                            && let [lo, hi] = args.as_slice()
+                            && (lo.mode, hi.mode) == (ParamMode::Read, ParamMode::Read)
+                        {
+                            self.old_range(bspan.start, open, hi.span.start);
+                        }
                         expr = Expr::MethodCall {
                             receiver: base_name.clone(),
                             method: field,
@@ -338,23 +351,51 @@ impl Parser {
         })
     }
 
-    pub(super) fn parse_struct_field_inits(&mut self) -> Result<Vec<(String, Expr)>, ParseError> {
+    /// The fields of a literal for the type `name`. It starts at `start`.
+    fn parse_struct_field_inits(
+        &mut self,
+        start: usize,
+        name: &str,
+    ) -> Result<Vec<(String, Expr)>, ParseError> {
         self.with_struct_lit(true, |p| {
             p.expect(&TokenKind::LBrace, "'{'")?;
             let mut fields = Vec::new();
+            let mut tuple = Vec::new();
             while !p.check(&TokenKind::RBrace) && !p.check(&TokenKind::Eof) {
                 let (fname, fspan) = p.expect_ident("field name")?;
                 let val = if p.eat(&TokenKind::Colon) {
-                    p.parse_expr()?
+                    let first = p.pos;
+                    if fname == format!("_{}", tuple.len()) {
+                        let before = if tuple.is_empty() { start } else { fspan.start };
+                        let open = if tuple.is_empty() { "(" } else { "" };
+                        tuple.push((before..p.here(), open.to_string()));
+                    }
+                    let val = p.parse_expr()?;
+                    if p.pos == first + 1 && matches!(&val, Expr::Var(v, _) if *v == fname) {
+                        let end = p.consumed_end();
+                        p.old(spellings::FIELD_INIT, [(fspan.end..end, "")]);
+                    }
+                    val
                 } else {
                     Expr::Var(fname.clone(), fspan)
                 };
                 fields.push((fname, val));
-                if !p.eat(&TokenKind::Comma) {
+                let end = p.consumed_end();
+                let more = p.eat(&TokenKind::Comma);
+                if p.check(&TokenKind::RBrace) {
+                    tuple.push((end..p.peek().span.end, ")".into()));
+                }
+                if !more {
                     break;
                 }
             }
             p.expect(&TokenKind::RBrace, "'}'")?;
+            if (2..=4).contains(&fields.len())
+                && tuple.len() == fields.len() + 1
+                && name == format!("Tuple{}", fields.len())
+            {
+                p.old_parts(spellings::TUPLE_VALUE, tuple);
+            }
             Ok(fields)
         })
     }
@@ -644,7 +685,17 @@ impl Parser {
                     if variant.is_none() && (name == "Map" || name.starts_with("Map<")) {
                         return self.with_struct_lit(true, |p| p.parse_map_lit(name, span));
                     }
-                    let fields = self.parse_struct_field_inits()?;
+                    let head = self.consumed_end();
+                    let fields = self.parse_struct_field_inits(tok.span.start, &name)?;
+                    if fields.is_empty()
+                        && let Some(variant) = &variant
+                        && variant.starts_with(char::is_uppercase)
+                        && is_type_name(&name)
+                    {
+                        let end = self.consumed_end();
+                        let edits = [(tok.span.start..span.start, ""), (head..end, "")];
+                        self.old(spellings::UNIT_VARIANT, edits);
+                    }
                     return Ok(match variant {
                         Some(variant) => Expr::VariantLit {
                             typestate: name,
@@ -1089,6 +1140,10 @@ impl Parser {
                     || self.check(&TokenKind::Pipe)
                 {
                     if let Some(kind) = constructor {
+                        if original != "None" {
+                            let end = tok.span.end;
+                            self.old(spellings::PAYLOAD_PATTERN, [(end..end, "(_)")]);
+                        }
                         return Ok(shorthand::pattern(kind, ts, None));
                     }
                     return Err(ParseError {
@@ -1231,6 +1286,7 @@ impl Parser {
                 let e = inner.parse_expr()?;
                 inner.expect_end()?;
                 self.marked_keywords.extend(inner.marked_keywords);
+                self.spellings.extend(inner.spellings);
                 self.next_made_up = inner.next_made_up;
                 self.height = self.height.max(inner.height);
                 parts.push(FormatPart::Expr(e));
