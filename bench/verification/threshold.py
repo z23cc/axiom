@@ -148,6 +148,22 @@ def check(binary, path, source):
     }
 
 
+def extends_clause(source, annotated, marker, facts):
+    """Whether only `facts` came to the end of the handwritten invariant before `marker`."""
+    header = source[: source.index(marker)]
+    at = header.rfind("invariant {")
+    if at < header.rfind("while ") or len(set(facts)) != len(facts):
+        return False
+    depth, end = 0, source.index("{", at)
+    while True:
+        depth += {"{": 1, "}": -1}.get(source[end], 0)
+        if depth == 0:
+            break
+        end += 1
+    kept = source[:end].rstrip()
+    return annotated == f"{kept}, {', '.join(facts)} {source[end:]}"
+
+
 def additions(source, report):
     annotated = report["annotated_source"]
     clauses = report["inferred"]
@@ -164,13 +180,15 @@ def additions(source, report):
         raise ValueError("only verified loop invariants may be added")
     # Preserve the entire handwritten header, including preconditions and rank.
     # Use the reported text itself so nested if expressions can contain braces.
+    texts = [c["clause"] for c in clauses]
+    if extends_clause(source, annotated, BODY, texts):
+        return texts
     prefix, suffix = source.split(BODY)
     prefix = prefix.rstrip()
     suffix = BODY + suffix
     if not annotated.startswith(prefix) or not annotated.endswith(suffix):
         raise ValueError("original declaration, annotations or body changed")
     inserted = annotated[len(prefix) : -len(suffix)]
-    texts = [c["clause"] for c in clauses]
     separator = r"\s*(?:,|\}\s*invariant\s*\{)\s*"
     pattern = (
         r"\s+invariant\s*\{\s*" + separator.join(map(re.escape, texts)) + r"\s*\}\s*"

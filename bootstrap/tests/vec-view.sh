@@ -11,7 +11,7 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-vec-view.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
 
-sed -n '/^fn first(/,/^}/p' examples/proof_views.ax | sed -E -f bootstrap/tests/elements.sed > "$out/first"
+sed -n '/^fn first(/,/^}/p' examples/proof_views.ax > "$out/first"
 test -s "$out/first"
 program() {
     {
@@ -32,8 +32,8 @@ sed 's/v\[0\]/v[1]/g' "$out/first.ax" > "$out/second.ax"
 # The callee's view must refer to the caller's actual argument.
 program forward <<'AX'
 fn forward(xs: Vec<u64>) -> u64
-    requires { xs.view().len() > 0 }
-    ensures |r| { r == xs.view().get(0) }
+    requires { xs.len() > 0 }
+    ensures |r| { r == xs[0] }
 {
     first(xs)
 }
@@ -43,7 +43,7 @@ program nonempty <<'AX'
 fn main() -> u64 { let v = [5, 6, 7]; first(v) }
 AX
 program empty <<'AX'
-fn main() -> u64 { let v = Vec.new(); first(v) }
+fn main() -> u64 { let v: Vec<u64> = []; first(v) }
 AX
 
 expect() {

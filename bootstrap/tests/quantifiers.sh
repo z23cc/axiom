@@ -56,14 +56,14 @@ fn empty(v: Vec<u64>) -> bool
     requires { v.len() == 0 }
     ensures |r| { r }
 {
-    Range.new(1, v.len()).all(|i| v[i - 1] <= v[i]) &&
-        !Range.new(0, v.len()).any(|i| v[i] == 0)
+    (1..v.len()).all(|i| v[i - 1] <= v[i]) &&
+        !(0..v.len()).any(|i| v[i] == 0)
 }
 fn single(v: Vec<u64>) -> bool
     requires { v.len() == 1 }
     ensures |r| { r == (v[0] == 18446744073709551615) }
 {
-    Range.new(0, v.len()).any(|i| v[i] == 18446744073709551615)
+    (0..v.len()).any(|i| v[i] == 18446744073709551615)
 }
 fn main() -> u64 { 0 }
 AX
@@ -71,18 +71,18 @@ AX
 cat > "$out/boundaries.ax" <<'AX'
 pure module boundaries
 fn adjacent(v: Vec<u64>) -> bool {
-    Range.new(0, v.len()).all(|i| i == 0 || v[i - 1] <= v[i]) &&
-        !Range.new(0, v.len()).any(|i| i > 0 && v[i - 1] > v[i])
+    (0..v.len()).all(|i| i == 0 || v[i - 1] <= v[i]) &&
+        !(0..v.len()).any(|i| i > 0 && v[i - 1] > v[i])
 }
 fn middle(v: Vec<u64>) -> bool {
-    Range.new(1, 3).all(|i| v[i] != 0) &&
-        Range.new(1, 3).any(|i| v[i] == 18446744073709551615)
+    (1..3).all(|i| v[i] != 0) &&
+        (1..3).any(|i| v[i] == 18446744073709551615)
 }
 fn short(v: Vec<u64>) -> bool {
-    Range.new(0, 2).any(|i| v[i] == 7) && !Range.new(0, 2).all(|i| v[i] != 7)
+    (0..2).any(|i| v[i] == 7) && !(0..2).all(|i| v[i] != 7)
 }
 fn main() -> u64 {
-    let empty = Vec.new();
+    let empty: Vec<u64> = [];
     let one = [7];
     let sorted = [0, 7, 18446744073709551615];
     let values = [0, 7, 18446744073709551615, 0];
@@ -98,7 +98,7 @@ sed 's/let one = \[7\];/let one = [8];/' "$out/boundaries.ax" > "$out/bounds.ax"
 cat > "$out/impossible.ax" <<'AX'
 pure module impossible
 fn f(v: Vec<u64>) -> u64
-    requires { v.len() == 0, Range.new(0, v.len()).any(|i| v[i] == 7) }
+    requires { v.len() == 0, (0..v.len()).any(|i| v[i] == 7) }
     ensures |r| { r == 42 }
 { 42 }
 fn main() -> u64 { 0 }
@@ -110,7 +110,7 @@ sed 's/v\[i\] == key/v[i] != key/' "$out/contracts.ax" > "$out/wrong.ax"
 cat > "$out/unsafe_entry.ax" <<'AX'
 pure module unsafe_entry
 fn f(v: Vec<u64>) -> u64
-    requires { !Range.new(0, v.len()).any(|i| v[i - 1] == 0) }
+    requires { !(0..v.len()).any(|i| v[i - 1] == 0) }
     ensures |r| { r == 42 }
 { 42 }
 fn main() -> u64 { 0 }
@@ -121,19 +121,19 @@ cat > "$out/overflow.ax" <<'AX'
 pure module overflow
 fn f(v: Vec<u64>) -> bool
     ensures |r| { r }
-{ Range.new(0, v.len()).all(|i| v[i] + 1 == v[i] + 1) }
+{ (0..v.len()).all(|i| v[i] + 1 == v[i] + 1) }
 fn main() -> u64 { 0 }
 AX
 
 cat > "$out/bad_all.ax" <<'AX'
 pure module bad_all
-fn f(v: Vec<u64>) -> bool { Range.new(0, v.len()).all(|i| v[i]) }
+fn f(v: Vec<u64>) -> bool { (0..v.len()).all(|i| v[i]) }
 fn main() -> u64 { 0 }
 AX
 cat > "$out/bad_any.ax" <<'AX'
 pure module bad_any
 fn f(v: Vec<u64>) -> bool
-    ensures |r| { r == Range.new(0, v.len()).any(|i| i) }
+    ensures |r| { r == (0..v.len()).any(|i| i) }
 { true }
 fn main() -> u64 { 0 }
 AX

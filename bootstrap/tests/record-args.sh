@@ -14,7 +14,7 @@ trap 'exit 1' HUP INT TERM
 cat > "$out/records.ax" <<'AX'
 module records
 
-fn identity(p: Pair) -> Pair { return p; }
+fn identity(p: Pair) -> Pair { p }
 
 struct Pair { low: u64, ok: bool, high: u64 }
 
@@ -32,7 +32,7 @@ fn combine(a: Pair, delta: u64, b: Pair) -> Pair {
     let mut copy = a;
     copy.low = a.low + delta + b.low;
     copy.ok = !a.ok;
-    return copy;
+    copy
 }
 
 fn main() -> u64 uses { Console } {
@@ -121,7 +121,7 @@ reject_llvm wrong_arg 'struct Other { n: u64 }
 fn read(p: Pair) -> u64 { p.n }
 fn bad(q: Other) -> u64 { read(q) }' 3 'expected Pair, found Other' TYPE_MISMATCH
 reject_llvm wrong_ret 'struct Other { n: u64 }
-fn bad(q: Other) -> Pair { return q; }' 3 'expected Pair, found Other' RETURN_TYPE_MISMATCH
+fn bad(q: Other) -> Pair { q }' 3 'expected Pair, found Other' RETURN_TYPE_MISMATCH
 reject_llvm scalar_arg 'fn read(p: Pair) -> u64 { p.n }
 fn bad() -> u64 { read(1) }' 3 'expected Pair, found u64' TYPE_MISMATCH
 reject_llvm scalar_ret 'fn bad() -> Pair { 1 }' 3 'expected Pair, found u64' RETURN_TYPE_MISMATCH

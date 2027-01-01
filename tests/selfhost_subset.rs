@@ -375,7 +375,7 @@ fn every_backend_faults_where_the_interpreter_does() {
         (p("", "let mut x = 0; x -= 1; x"), 101, false),
         (p("fn h(x: u64) -> u64 requires { x > 4 } { x }", "h(3)"), 102, false),
         (table.to_owned(), 101, true),
-        (p("", "let mut v = Vec.new(); v.push(5); v[1]"), 102, true),
+        (p("", "let mut v: Vec<u64> = []; v.push(5); v[1]"), 102, true),
         (p("fn at(i: u64) -> u64 { let v = [4, 5, 6]; v[i] }", "at(3)"), 102, true),
     ];
     let mut wrong = Vec::new();
@@ -473,9 +473,9 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (3, p("fn f() -> u64 { 1 }\nfn f() -> u64 { 2 }", "1"), "t:3:4: `f` is defined twice"),
         (3, p("", "let x = 1; x = 2; x"), "cannot mutate immutable binding `x`"),
         (3, p("fn f(x: u64) -> u64 { x = 2; x }", "1"), "cannot mutate immutable binding `x`"),
-        (3, p("", "let v = Vec.new(); v.push(1); 1"), "cannot mutate immutable binding `v`"),
-        (3, p("", "let mut v = Vec.new(); let w = v; 1"), "`v` copies or moves a value with one owner"),
-        (3, p("", "let v = Vec.new(); v.zork(); 1"), "t:4:24: method `zork` is not in"),
+        (3, p("", "let v = [5]; v.push(1); 1"), "cannot mutate immutable binding `v`"),
+        (3, p("", "let mut v = [5]; let w = v; 1"), "`v` copies or moves a value with one owner"),
+        (3, p("", "let v = [5]; v.zork(); 1"), "t:4:18: method `zork` is not in"),
         (3, p("", "Zork.zork(1)"), "t:4:3: undefined name `Zork`"),
         (3, p("", "Console.print(\"x\"); 1"), "t:4:3: `Console` needs an effect"),
         (3, p("fn f() -> u64 uses { Zork } { 1 }", "1"), "t:2:22: effect `Zork` is not in"),

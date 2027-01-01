@@ -51,7 +51,7 @@ def validate(text, report, order):
             raise ValueError("unsupported input received a stability claim")
         return "unsupported"
 
-    (op,) = re.findall(r"v\.get\(\w+ - 1\) (>=?|<=?) v\.get\(\w+\)", text)
+    (op,) = re.findall(r"v\[\w+ - 1\] (>=?|<=?) v\[\w+\]", text)
     if report.get("comparison", op) != op:
         raise ValueError("comparison does not match source")
     stability = report["stability"]

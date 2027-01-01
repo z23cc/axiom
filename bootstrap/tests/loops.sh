@@ -79,7 +79,7 @@ fn nested(n: u64) -> u64
 }
 
 fn all_small(v: Vec<u64>, n: u64) -> bool
-    ensures |r| { r == Range.new(0, v.len()).all(|k| v[k] < n) }
+    ensures |r| { r == (0..v.len()).all(|k| v[k] < n) }
 {
     let mut i: u64 = 0;
     while i < v.len() {
@@ -91,7 +91,7 @@ fn all_small(v: Vec<u64>, n: u64) -> bool
 
 fn walk(v: Vec<u64>) -> u64 {
     let mut i: u64 = 0;
-    while i < v.len() decreases { v.view().len() - i } { i += 1; }
+    while i < v.len() decreases { v.len() - i } { i += 1; }
     i
 }
 AX
@@ -106,7 +106,7 @@ import vector_scans;
 import auto_invariant_demo;
 import measures;
 
-fn search_all(key: u64) -> unit uses { Console } {
+fn search_all(key: u64) uses { Console } {
     let up = [1, 3, 3, 7, 18446744073709551615];
     let down = [9, 5, 5, 2, 0];
     let mixed = [9, 1, 7];
@@ -176,16 +176,16 @@ struct Span { lo: u64, hi: u64 }
 struct Outer { s: Span, n: u64 }
 
 fn outside(v: Vec<u64>, s: Span) -> u64
-    requires { Range.new(0, v.len()).all(|k| k < s.lo || v[k] >= s.hi) }
+    requires { (0..v.len()).all(|k| k < s.lo || v[k] >= s.hi) }
 {
     v.len()
 }
 
 fn count(v: Vec<u64>, s: Span, o: Outer) -> u64 {
     let mut n: u64 = 0;
-    if Range.new(s.lo, v.len()).any(|k| v[k] == s.hi) { n += 1; }
-    if Range.new(0, v.len()).all(|k| v[k] != s.hi || k > o.s.lo) { n += 2; }
-    if Range.new(0, 3).any(|k| k == o.n && s.lo + k > 2) { n += 4; }
+    if (s.lo..v.len()).any(|k| v[k] == s.hi) { n += 1; }
+    if (0..v.len()).all(|k| v[k] != s.hi || k > o.s.lo) { n += 2; }
+    if (0..3).any(|k| k == o.n && s.lo + k > 2) { n += 4; }
     n
 }
 
@@ -193,8 +193,8 @@ fn main() -> u64 uses { Console } {
     let v = [5, 1, 7, 8];
     let mut lo: u64 = 0;
     while lo < 4 {
-        let s = new Span { lo: lo, hi: 7 };
-        let o = new Outer { s: new Span { lo: lo, hi: 2 }, n: lo };
+        let s = new Span { lo, hi: 7 };
+        let o = new Outer { s: new Span { lo, hi: 2 }, n: lo };
         Console.print(lo, count(v, s, o));
         lo += 1;
     }
@@ -273,7 +273,7 @@ refute() {
 
 {
     echo 'pure module lower_only'
-    sed -n '/^fn lower(/,/^}/p' examples/partition/search.ax | sed -E -f bootstrap/tests/elements.sed
+    sed -n '/^fn lower(/,/^}/p' examples/partition/search.ax
 } > "$out/lower_only.ax"
 proves "$out/lower_only.ax" 1
 lower='UNPROVEN `lower`: the inferred loop invariants do not imply it'
@@ -302,7 +302,7 @@ refute moving_key lower_only \
 
 {
     echo 'pure module locate_only'
-    sed -n '/^fn locate(/,/^}/p' examples/vector_scans/scans.ax | sed -E -f bootstrap/tests/elements.sed
+    sed -n '/^fn locate(/,/^}/p' examples/vector_scans/scans.ax
 } > "$out/locate_only.ax"
 proves "$out/locate_only.ax" 1
 locate='UNPROVEN `locate`: the inferred loop invariants do not imply it'
@@ -314,7 +314,7 @@ refute scan_forever locate_only 's/i += 1;//; s/decreases { v.len() - i }//' "$l
 
 {
     echo 'pure module argmax_only'
-    sed -n '/^fn argmax(/,/^}/p' examples/vector_scans/scans.ax | sed -E -f bootstrap/tests/elements.sed
+    sed -n '/^fn argmax(/,/^}/p' examples/vector_scans/scans.ax
 } > "$out/argmax_only.ax"
 proves "$out/argmax_only.ax" 1
 argmax='UNPROVEN `argmax`: the inferred loop invariants do not imply it'
@@ -329,8 +329,8 @@ refute sum_overflow auto_invariant_demo '/n <= 1_000_000,/d' "$sum"
 
 # Order is a fact only for a precondition that compares each element with the one before it.
 index='UNPROVEN `lower`'
-refute unordered index_lookup '/Range.new(1, ids.len())/d' "$index"
-refute gap index_lookup 's/Range.new(1, ids.len())/Range.new(2, ids.len())/' "$index"
+refute unordered index_lookup '/(1..ids.len())/d' "$index"
+refute gap index_lookup 's/(1..ids.len())/(2..ids.len())/' "$index"
 refute unequal_order index_lookup 's/\(v\[ids\[k - 1\]\]\) <=/\1 !=/' "$index"
 refute unknown_ids index_lookup 's/ids\[k\] < v.len()/ids[k] <= v.len()/' "Proof FAILED (unsafe \`requires\`) for \`lower\`"
 
@@ -367,7 +367,7 @@ reject given_invariant 'fn bad(n: u64) -> u64 { let mut i: u64 = 0; while i < n 
     5 'Proof FAILED (counterexample found) for `bad`' 2
 reject inner_measure 'fn bad(n: u64) -> u64 { let mut i: u64 = 0; while i < n { let mut j: u64 = 0; while j < n decreases { n - i } { j += 1; } i += 1; } i }' \
     5 'UNPROVEN `bad`' 2
-reject filled 'fn bad(n: u64) -> u64 requires { n == 3 } ensures |r| { r == 1 } { let mut v = Vec.new(); let mut i: u64 = 0; while i < n decreases { i } { v.push(i); i += 1; } v.get(1) }' \
+reject filled 'fn bad(n: u64) -> u64 requires { n == 3 } ensures |r| { r == 1 } { let mut v: Vec<u64> = []; let mut i: u64 = 0; while i < n decreases { i } { v.push(i); i += 1; } v[1] }' \
     5 'UNPROVEN `bad`' 2
 reject false_callee 'fn f(n: u64) -> u64 { let mut i: u64 = 0; while i < n { i = 0; } i } fn bad(n: u64) -> u64 ensures |r| { r == r } { f(n) }' \
     5 'UNPROVEN `f`' 2

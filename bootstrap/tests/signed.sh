@@ -42,7 +42,7 @@ fn main() -> i64 uses { Console } {
     let neg = invert(7);
     Console.print(neg / 2, neg % 4, neg >> 1);
     let mut value: i64 = 1;
-    value = value - 4;
+    value -= 4;
     value += 1;
     Console.print(value, value * 3, value + hi);
     neg

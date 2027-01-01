@@ -1,3 +1,4 @@
+use axiom::mono::specialize_module;
 use axiom::parser::parse_module;
 use axiom::runtime::{Interpreter, RuntimeFault};
 
@@ -25,7 +26,9 @@ fn every_false_contract_has_a_concrete_distinguishing_input() {
                 "{source}: {:?}",
                 report.tier0.diagnostics
             );
-            let module = parse_module(&source).unwrap();
+            let mut module = parse_module(&source).unwrap();
+            // `v[i]` becomes a call here.
+            specialize_module(&mut module);
             let result = Interpreter::new(&module, 0).call_fn("replay", &mut []);
             match result {
                 Ok(axiom::runtime::Value::U64(1)) if case.valid => (),

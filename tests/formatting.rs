@@ -862,7 +862,24 @@ fn lost_lines(old: &str, new: &str) -> usize {
     old.split('\n').count() - common[new.len()]
 }
 
-/// Whether `new` is `old` with nothing but clauses on lines of their own in front of a block.
+/// Whether the line `new` is `old` with more conditions at the end of the list in a clause.
+fn extends_a_clause(old: &str, new: &str) -> bool {
+    let same = old.chars().zip(new.chars()).take_while(|(a, b)| a == b);
+    let (start, rest) = old.split_at(same.map(|(c, _)| c.len_utf8()).sum());
+    let added = new[start.len()..].strip_suffix(rest);
+    added.is_some_and(|added| added.starts_with(", ") || start.trim_end().ends_with([',', '{']))
+}
+
+/// What follows `part` in `line`, whose last clause can have more conditions in `part`.
+fn after<'a>(line: &'a str, part: &str) -> Option<&'a str> {
+    line.strip_prefix(part).or_else(|| {
+        let (header, block) = line.split_at(line.rfind('{')?);
+        extends_a_clause(header.trim_end(), part).then_some(block)
+    })
+}
+
+/// Whether `new` is `old` with nothing but clauses on lines of their own in front of a block, and
+/// conditions in the clauses that it had.
 fn adds_only_clauses(old: &str, new: &str) -> Result<(), String> {
     let clause = |line: &&str| {
         let words = ["requires { ", "ensures |", "decreases { ", "invariant { "];
@@ -872,15 +889,15 @@ fn adds_only_clauses(old: &str, new: &str) -> Result<(), String> {
     for line in old.split('\n') {
         let mut rest = line;
         let mut next = lines.next();
-        if next.is_some_and(|next| clause(&next) && !line.starts_with(next)) {
+        if next.is_some_and(|next| clause(&next) && after(line, next).is_none()) {
             // The block after new clauses gets the indentation of its header.
             rest = line.trim_start();
             next = lines.find(|line| !clause(line)).map(str::trim_start);
         }
         // Clauses in front of a block divide its line.
-        while next.is_some_and(|part| part != rest) {
+        while next.is_some_and(|part| part != rest && !extends_a_clause(rest, part)) {
             let part = next.unwrap();
-            let after = rest.strip_prefix(part).filter(|_| !part.trim().is_empty());
+            let after = after(rest, part).filter(|_| !part.trim().is_empty());
             rest = after
                 .ok_or(format!("{rest:?} became {part:?}"))?
                 .trim_start();
@@ -1066,4 +1083,25 @@ fn renumbering_a_generated_tuple_temporary_preserves_the_function() {
     let b = first("__tup_9");
     assert_ne!(a.items, b.items);
     assert!(same_program(&a, &b));
+}
+
+#[test]
+fn a_repair_extends_the_clause_that_is_there() {
+    let part = "fn part(a: u64, b: u64) -> u64 requires { b != 0 } { a / b }\n";
+    for (before, body) in [("", "a / b"), (part, "part(a, b)")] {
+        let source = |more: &str| {
+            format!(
+                "module app\n{before}pub fn share(a: u64, b: u64) -> u64\n    requires {{ a > 1{more} }} // enough\n{{ {body} }}\nfn main() -> u64 {{ share(6, 2) }}\n"
+            )
+        };
+        let root = crate::temp::temp_folder();
+        crate::support::write_files(&root, &[("app.ax", &source(""))]);
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_axiom"));
+        command.args(["fix", "app.ax", "--write"]);
+        let (_, out, err) = crate::support::process::run(command, &root);
+        // A second `requires` would be old syntax.
+        let text = std::fs::read_to_string(root.join("app.ax")).unwrap();
+        assert_eq!(text, source(", b != 0"), "{out}{err}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

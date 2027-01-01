@@ -1269,16 +1269,12 @@ fn replacing_a_vector_row_releases_only_its_own_share() {
 
 #[test]
 fn replacing_a_row_through_a_copy_is_still_refused() {
-    for arg in ["m[0]"] {
-        engines::refused(
-            &format!(
-                "module m
-             fn reset(mut row: Vec<u64>) {{ row = [7]; }}
-             fn f(mut v: Vec<Vec<u64>>, mut m: Map<u64, Vec<u64>>) {{ reset(mut {arg}); }}"
-            ),
-            "CHANGE_OF_COPY",
-        );
-    }
+    engines::refused(
+        "module m
+         fn reset(mut row: Vec<u64>) { row = [7]; }
+         fn f(mut v: Vec<Vec<u64>>, mut m: Map<u64, Vec<u64>>) { reset(mut m[0]); }",
+        "CHANGE_OF_COPY",
+    );
 }
 
 #[test]

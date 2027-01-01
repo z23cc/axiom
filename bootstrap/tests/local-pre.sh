@@ -41,11 +41,11 @@ first() {
         echo "$2"
     } > "$out/$1.ax"
 }
-first empty 'fn main() -> u64 { let v = Vec.new(); first(v) }'
+first empty 'fn main() -> u64 { let v: Vec<u64> = []; first(v) }'
 first pop 'fn main() -> u64 { let mut v = [5]; v.pop(); first(v) }'
 # Neither the unrelated literal nor the callee formal named v constrains xs.
 first unknown 'fn probe(xs: Vec<u64>) -> u64 { let v = [5]; first(xs) }
-fn main() -> u64 { let empty = Vec.new(); probe(empty) }'
+fn main() -> u64 { let empty: Vec<u64> = []; probe(empty) }'
 first alias 'fn main() -> u64 { let v = [5]; let xs = v; first(xs) }'
 
 # Call directly so an earlier ordered(a) cannot short-circuit the runtime check.
@@ -66,11 +66,11 @@ pair zero 'let data = [1, 2, 3];' 0
 pair length 'let data = [1, 2, 3];' 3
 # The selected pair is ordered. Only the final adjacent pair is inverted.
 pair inversion 'let data = [1, 2, 0];' 1
-pair set 'let mut data = [1, 2, 3]; data.set(2, 0);' 1
+pair set 'let mut data = [1, 2, 3]; data[2] = 0;' 1
 pair push 'let mut data = [1, 2, 3]; data.push(0);' 1
 pair branch 'let data = [1, 2, 3]; let mut k: u64 = 1; if flag { k = 3; }' k
 # A write invalidates the literal even when the resulting sequence is ordered.
-pair same 'let mut data = [1, 2, 3]; data.set(2, 3);' 1
+pair same 'let mut data = [1, 2, 3]; data[2] = 3;' 1
 
 invalid='left right past_end empty pop unknown zero length inversion set push branch'
 if [ -n "${AXIOM:-}" ]; then

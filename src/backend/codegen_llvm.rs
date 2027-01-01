@@ -753,14 +753,15 @@ prefix:\n\
   %limit = add nuw i64 %from, 16\n\
   br label %loop\n\
 loop:\n\
-  %i = phi i64 [ %from, %prefix ], [ %inext, %step ]\n\
+  %k = phi i64 [ 0, %prefix ], [ %knext, %step ]\n\
+  %i = add nuw i64 %from, %k\n\
   %p = getelementptr inbounds i8, ptr %s, i64 %i\n\
   %c = load i8, ptr %p, align 1, !tbaa !10\n\
   %eq = icmp eq i8 %c, %ch\n\
   br i1 %eq, label %found, label %step\n\
 step:\n\
-  %inext = add nuw i64 %i, 1\n\
-  %cont = icmp ult i64 %inext, %limit\n\
+  %knext = add nuw nsw i64 %k, 1\n\
+  %cont = icmp ne i64 %knext, 16\n\
   br i1 %cont, label %loop, label %fallback\n\
 found:\n\
   ret i64 %i\n\

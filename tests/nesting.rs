@@ -53,7 +53,7 @@ fn a_program_that_is_nested_too_deep_is_refused() {
         (["match 1 { ", "(_, ", "_", ")", " => 1 }"], 2004),
         (["let f = ", "|x| ", "1", "", "; 7"], 2005),
         // Interpolation errors point at the offending parenthesis in the original source.
-        (["f\"{", "(", "7", ")", "}\".len()"], 509),
+        (["f\"{", "(", "7", ")", "}\".len()"], 502),
     ] {
         let source = nested(20_000, shape);
         for command in ["check", "run"] {

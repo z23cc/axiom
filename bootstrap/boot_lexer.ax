@@ -75,10 +75,14 @@ fn lex_number(text: str, start: u64) -> u64
     let mut radix: u64 = 10;
     if text.byte_at_or(start, 0) == 48 {
         let prefix = text.byte_at_or(start + 1, 0);
-        if prefix == 120 || prefix == 88 { radix = 16; }
-        if prefix == 111 || prefix == 79 { radix = 8; }
-        if prefix == 98 || prefix == 66 { radix = 2; }
-        if radix != 10 { i += 2; }
+        if prefix == 120 { radix = 16; }
+        if prefix == 111 { radix = 8; }
+        if prefix == 98 { radix = 2; }
+        if radix != 10 {
+            i += 2;
+        } else if is_digit_byte(prefix) || prefix == 95 || prefix == 88 || prefix == 79 || prefix == 66 {
+            refuse_old_at(start, "NUMBER", "write a number without leading zeros and its prefix in lower case");
+        }
     }
     let mut value: u64 = 0;
     let mut b = text.byte_at_or(i, 0);
@@ -109,7 +113,8 @@ fn lex_number(text: str, start: u64) -> u64
 }
 
 // The pieces of an f-string, up to its end or the start of a hole. The tokens of a hole are lexed
-// like any others, so a hole may not have what hides its end: a string, a brace or a comment.
+// like any others, so a hole may not have what hides its end: a brace or a comment. A string in it
+// has escaped quotes.
 fn lex_format(text: str, start: u64) -> u64
     uses { State, LoadedMods, Tokens, Io, Out, Console }
 {
@@ -131,12 +136,18 @@ fn lex_format(text: str, start: u64) -> u64
             }
             add_token(243, i, i + 1, 0);
             let mut end = i + 1;
-            while text.byte_at_or(end, 0) != 125 {
+            let mut quoted = false;
+            while quoted || text.byte_at_or(end, 0) != 125 {
                 let inner = text.byte_at_or(end, 0);
                 let after = text.byte_at_or(end + 1, 0);
-                if end >= text.len() || inner == 10 || inner == 34 || inner == 92 || inner == 123
-                    || (inner == 47 && (after == 47 || after == 42)) {
-                    refuse_at(end, "a string, brace, comment or line end inside `{...}` of an f-string is not in the self-hosted subset");
+                let quote = inner == 92 && after == 34;
+                if end >= text.len() || inner == 10 || inner == 34 || inner == 123 || inner == 125 || (inner == 92 && !quote)
+                    || (!quoted && inner == 47 && (after == 47 || after == 42)) {
+                    refuse_at(end, "a brace, comment, line end or unescaped quote inside `{...}` of an f-string is not in the self-hosted subset");
+                }
+                if quote {
+                    quoted = !quoted;
+                    end += 1;
                 }
                 end += 1;
             }
@@ -175,6 +186,15 @@ pub fn lex_source() -> u64
             add_token(242, i, i + 2, 0);
             i = lex_format(text, i + 2);
             hole = Tokens[Tokens.len() - 1].kind == 243;
+        } else if b == 92 && hole {
+            // lex_format has looked for the end of this string.
+            let start = i + 2;
+            i = start;
+            while text.byte_at_or(i, 0) != 92 {
+                i += 1;
+            }
+            add_token(22, start, i, 0);
+            i += 2;
         } else if b == 125 && hole {
             add_token(244, i, i + 1, 0);
             i = lex_format(text, i + 1);
