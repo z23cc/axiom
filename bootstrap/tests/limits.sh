@@ -168,10 +168,13 @@ for value in 'let x: i64 = a; 0' 'let x: i64 = a + 1; 0' 'let x = i + a; 0' 'let
     'let x = -a; 0' 'if -a < 3 { 1 } else { 0 }' 'let x: i64 = -a; 0' 'let x = -(a + 1); 0' 'let n = 5; let x = -n; 0'; do
     reject 3 '[SIGN_MISMATCH] this value has the type u64, and this place needs i64' SIGN_MISMATCH "$value"
 done
-for value in 'let mut w: Vec<u64> = []; w.push(i); 0' 'let mut w = [a]; w[0] = i; 0' 'let w: Vec<u8> = [i]; 0' \
-    'let mut m = Map<u64, u64>.new(); m[1] = i; 0' 'let mut m = Map<u64, u64>.new(); m[i] = 1; 0' \
-    'let mut m = Map<str, u64>.new(); m["a"] = i; 0'; do
+for value in 'let mut w: Vec<u64> = []; w.push(i); 0' 'let mut w: Vec<u64> = [a]; w[0] = i; 0' 'let w: Vec<u8> = [i]; 0'; do
     reject 3 'expected u64, found i64' SIGN_MISMATCH "$value"
+done
+# Rust has another code for the key and the value of a map.
+for value in 'let mut m = Map<u64, u64>.new(); m[1] = i; 0' 'let mut m = Map<u64, u64>.new(); m[i] = 1; 0' \
+    'let mut m = Map<str, u64>.new(); m["a"] = i; 0'; do
+    reject 3 'expected u64, found i64' _MISMATCH "$value"
 done
 reject 3 '[BYTE_RANGE] a byte is 0 to 255, found 256' BYTE_RANGE 'if "a".find_byte(256, 0).is_some() { 1 } else { 0 }'
 reject 3 '[BYTE_RANGE] a byte is 0 to 255, found 353' BYTE_RANGE 'if Str.find_byte("a", 353, 0) < 0 { 1 } else { 0 }'
