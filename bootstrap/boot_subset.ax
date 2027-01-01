@@ -120,7 +120,9 @@ fn build_symbols()
 // Type codes: 1 no value, 2 u64, 3 bool, 4 str, 5 Vec, 6 Map, 7 i64, 8 the bound type in a generic signature.
 // 9 is a read-only fn(u64) -> u64 parameter.
 // 10 is a Vec<u8> struct field. The `let` of the struct literal owns its buffer.
-// 19 is Tainted<i64>. Only sanitize removes this marker.
+// 17 is Ptr, an opaque address from foreign code. It can be stored and passed on, nothing else.
+// 19 is Tainted<i64>, and 2^61 + T is Tainted<T> for u64, bool, str and Ptr. Only sanitize
+// removes this marker.
 // 20..99 are nominal enums (19 + the declaration node).
 // 100 + 2*n is the key of table n, 101 + 2*n the struct declared by node n.
 // 2^31 + the struct type code identifies an inline Option<Record>.
@@ -137,6 +139,7 @@ fn build_types()
     let _s = Types.insert("str", 4, true);
     let _v = Types.insert("Vec", 5, false);
     let _m = Types.insert("Map", 6, false);
+    let _p = Types.insert("Ptr", 17, false);
 }
 
 // `params`: u = u64, s = str. `receiver`: 0 = the name itself, 1 = a variable, 2 = a `let mut`
@@ -224,6 +227,7 @@ fn build_methods()
 //      e=row of Methods d=field access (181) or 1 inside of an owning struct literal (180)
 //   40 struct definition a=fields in Params b=count c=layout check (0 fresh, 1 visiting, 2 done)
 //      d=1 contains str, 2 owns a Vec<u8> e=unsupported by prover f=next layout in SMT dependency order
+//      ty=1 + the function of its `impl Drop`, or 0
 //   41 struct literal b=initializers in source order d=1 directly bound by `let`
 //   42 field initializer a=value f=field index
 //   43 field access a=name token b=next field|0 d=1 receiver of 181 f=field index; head c=root type e=slot
@@ -241,6 +245,7 @@ fn build_methods()
 //  125,126 checked state payload literal and initializer (layout as for 41,42), including multi-field states
 //  127 audit declassify: a=parameter name token b=secret type e=slot
 //  170 extern declaration: a=parameter head b=next declaration (head in AstNodes[0].b)
+//      c=parameter count d=1 priv e=uses ty=result
 //  171 extern call: b=arguments c=count e=declaration
 //  173 AuditLog.record: b=arguments c=count
 //  175 sanitize: a=operand
