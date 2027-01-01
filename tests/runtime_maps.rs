@@ -237,16 +237,10 @@ fn dense_reserve_then_sparse_rebuild_preserves_values_and_owned_keys() {
             axiom_map_reserve(numbers, capacity);
             axiom_smap_reserve(strings, capacity);
             for (i, name) in names.iter().enumerate() {
-                let value = if i == 13 && capacity > COMPACT_LIMIT {
-                    0
-                } else {
-                    !(i as u64)
-                };
-                assert_eq!(word(axiom_map_at(numbers, i as u64)), Some(value));
-                assert_eq!(
-                    word(axiom_smap_at(strings, name.as_ptr().cast())),
-                    Some(value)
-                );
+                let there = i != 13 || capacity == COMPACT_LIMIT;
+                let value = there.then_some(!(i as u64));
+                assert_eq!(word(axiom_map_at(numbers, i as u64)), value);
+                assert_eq!(word(axiom_smap_at(strings, name.as_ptr().cast())), value);
             }
             if capacity == COMPACT_LIMIT {
                 assert_eq!(axiom_map_remove(numbers, 13), 1);
