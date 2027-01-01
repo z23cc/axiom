@@ -116,7 +116,7 @@ fault mod_overflow -9223372036854775808 '% -1' i64_overflow 'arithmetic overflow
 fault div_zero -7 '/ 0' div_by_zero 'division by zero'
 fault mod_zero -7 '% 0' mod_by_zero 'division by zero'
 # A signed left operand does not change the unsigned context of the shift count.
-fault shift_underflow -2 '>> (0 - 1)' u64_underflow 'arithmetic underflow'
+fault shift_underflow -2 '>> ("".len() - 1)' u64_underflow 'arithmetic underflow'
 
 reject() {
     expect_error "$2" "error: .*($3)" "$compiler" "$4" "$work/$1.ax" "$work/$1.out"
@@ -137,13 +137,6 @@ bad_value() {
 bad_value too_big 9223372036854775808
 bad_value too_small -9223372036854775809
 bad_value wrong_type true
-
-cat > "$work/contract.ax" <<'AX'
-module contract
-fn identity(x: i64, n: u64) -> i64 requires { n == 1 } ensures |r| { r == x } { x / n }
-fn main() -> u64 { 0 }
-AX
-reject contract 5 'i64|signed' --llvm
 
 # Isolate backend refusal from unrelated features such as Console or contracts.
 echo 'module negative

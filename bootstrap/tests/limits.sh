@@ -54,6 +54,7 @@ fn bytes(n: u64) -> u64 uses { Console } {
     Console.print(v[0], v[1], v[2], v[3], v[4], v[5], v[6], h.b[0], h.b[1]);
     0
 }
+fn a_count(n: u64) -> u64 { n }
 fn divide(x: i64, y: i64) -> i64 uses { Console } { Console.print(x / y, x % y); x / -1 + x % -1 }
 fn main() -> u64 uses { Console, T } {
     shifts(5, -5, 0);
@@ -61,6 +62,8 @@ fn main() -> u64 uses { Console, T } {
     bytes(255);
     let a = divide(I64.MIN + 1, -1);
     let b = divide(I64.MAX, -1);
+    // Literals have no sign of their own, and the count of a shift can be a u64.
+    Console.print(b + 5, b + (2 + 3), b +% (0 - 3), b >> a_count(4), b < 7, (b < 0 && a > 0) || b == 9);
     Console.print(a, b, "abb".find_byte(98, 2).unwrap_or(9), "ab".find_byte(255, 0).is_some());
     0
 }
@@ -73,6 +76,7 @@ cat > "$out/expected" <<'EOF'
 255 240 255 255 0 1 255 254 255
 9223372036854775807 0
 -9223372036854775807 0
+-9223372036854775802 -9223372036854775802 9223372036854775806 -576460752303423488 true true
 9223372036854775807 -9223372036854775807 2 false
 EOF
 build values
@@ -130,7 +134,7 @@ fault 102 'assertion failed' 'if Str.find_byte("abc", b + 97, 0) < 0 { 1 } else 
 
 # reject EXIT MESSAGE RUST BODY
 reject() {
-    printf 'module sample\nenum E { A, B }\nstruct P { n: u64 }\nfn f(a: u64, i: i64, c: bool, e: E, p: P, v: Vec<u64>, o: Option<u64>) -> u64 { %s }\nfn main() -> u64 { 0 }\n' "$4" > "$out/bad.ax"
+    printf 'module sample\nenum E { A, B }\nstruct P { n: u64 }\nfn back(i: i64) -> i64 { i }\nfn f(a: u64, i: i64, c: bool, e: E, p: P, v: Vec<u64>, o: Option<u64>) -> u64 { %s }\nfn main() -> u64 { 0 }\n' "$4" > "$out/bad.ax"
     status=0
     "$compiler" --verify-only "$out/bad.ax" > "$out/log" 2>&1 || status=$?
     if [ "$status" -ne "$1" ] || ! grep -Fq "$2" "$out/log"; then
@@ -146,14 +150,19 @@ reject() {
         fi
     fi
 }
-for count in 64 '(60 + 4)' 18446744073709551615; do
+for count in 64 '(60 + 4)' '(1 << 6)' '(1 | 64)' '(0 - 1)' 18446744073709551615; do
     reject 3 '[SHIFT_RANGE] a shift by ' SHIFT_RANGE "a << $count"
 done
 reject 3 '[SHIFT_RANGE] a shift by 64 is out of range: the count must be 0 to 63' SHIFT_RANGE 'let mut x = a; x >>= 64; x'
 reject 3 '[SHIFT_RANGE] a shift by 64 is' SHIFT_RANGE 'let mut w = [a]; w[0] <<= 64; w[0]'
 reject 3 '[SHIFT_RANGE] a shift by 64 is' SHIFT_RANGE 'let mut m = Map<u64, u64>.new(); m[1] >>= 64; 0'
 reject 3 '[SHIFT_RANGE] a shift by -1 is' SHIFT_RANGE 'a >> -1'
-for value in 'let x = -a; 0' 'if -a < 3 { 1 } else { 0 }' 'let x: i64 = -a; 0' 'let x = -(a + 1); 0' 'let n = 5; let x = -n; 0'; do
+for value in 'let x: i64 = a; 0' 'let x: i64 = a + 1; 0' 'let x = i + a; 0' 'let x = a * i; 0' 'let x = i & a; 0' \
+    'let x = a << i; 0' 'if i < a { 1 } else { 0 }' 'if a == i { 1 } else { 0 }' 'let mut x = i; x = a; 0' \
+    'let mut x = i; x += a; 0' 'let x = i + v[0]; 0' 'let x = i + v.len(); 0' 'let n = 5; let x = i + n; 0' \
+    'let x = if c { i } else { a }; 0' 'let x = i + (if c { 1 } else { a }); 0' 'let x = match a { 1 => i, _ => a }; 0' \
+    'let x: Option<i64> = Some(a); 0' 'for k in i..a { } 0' 'let x = back(a); 0' \
+    'let x = -a; 0' 'if -a < 3 { 1 } else { 0 }' 'let x: i64 = -a; 0' 'let x = -(a + 1); 0' 'let n = 5; let x = -n; 0'; do
     reject 3 '[SIGN_MISMATCH] this value has the type u64, and this place needs i64' SIGN_MISMATCH "$value"
 done
 for value in 'let mut w: Vec<u64> = []; w.push(i); 0' 'let mut w = [a]; w[0] = i; 0' 'let w: Vec<u8> = [i]; 0' \
@@ -165,6 +174,9 @@ reject 3 '[BYTE_RANGE] a byte is 0 to 255, found 256' BYTE_RANGE 'if "a".find_by
 reject 3 '[BYTE_RANGE] a byte is 0 to 255, found 353' BYTE_RANGE 'if Str.find_byte("a", 353, 0) < 0 { 1 } else { 0 }'
 for value in 'a < 3 != c' '1 < a < 3' 'a < 3 == false' 'a == 1 == c'; do
     reject 2 'chained comparisons: join separate comparisons with `&&` or use parentheses' 'chained comparisons' "if $value { 1 } else { 0 }"
+done
+for value in 'c && a < 3 || c' 'c || a < 3 && c'; do
+    reject 2 'use parentheses to group `&&` and `||`' "use parentheses to group '&&' and '||'" "if $value { 1 } else { 0 }"
 done
 reject 3 '[NO_TEXT] a value of type `E` has no text: use `match`' NO_TEXT 'f"{e}".len()'
 reject 3 '[NO_TEXT] a value of type `Option<u64>` has no text: give a default' NO_TEXT 'f"{o}".len()'

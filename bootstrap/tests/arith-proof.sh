@@ -104,13 +104,12 @@ failed digits_up "fn f(n: i64) -> i64 requires { n > 0 } ensures |r| { r == 0 } 
     let mut i = n; while i > 0 invariant { i >= 0 } decreases { i } { i = (i + 1) / 2; } i }"
 
 # One operand of each sign, in every position.
-mixed='mixed signedness'
 h='fn f(x: i64, n: u64) -> i64 requires { n > 0, n < 9 }'
-check mixed_div 5 "$mixed" "$h ensures |r| { r <= 0 || x > 0 } { x / n }"
-check mixed_rem 5 "$mixed" "$h ensures |r| { r < 9 } { x % n }"
+check mixed_div 3 'SIGN_MISMATCH' "$h ensures |r| { r <= 0 || x > 0 } { x / n }"
+check mixed_rem 3 'SIGN_MISMATCH' "$h ensures |r| { r < 9 } { x % n }"
 check mixed_negation 3 'SIGN_MISMATCH' "$h ensures |r| { r <= 0 } { -n }"
-check mixed_compare 5 "$mixed" "$h ensures |r| { r < n } { -1 }"
-check mixed_count 5 "$mixed" 'fn f(v: Vec<u64>, k: i64) -> Vec<u64> ensures |r| { r.filter(|e| e < k).count() == 0 } { [] }'
+check mixed_compare 3 'SIGN_MISMATCH' "$h ensures |r| { r < n } { -1 }"
+check mixed_count 3 'SIGN_MISMATCH' 'fn f(v: Vec<u64>, k: i64) -> Vec<u64> ensures |r| { r.filter(|e| e < k).count() == 0 } { [] }'
 
 # The count of any vector is at most its length, with no other fact in sight.
 v='fn f(take v: Vec<u64>, x: u64) -> Vec<u64>'

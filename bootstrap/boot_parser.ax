@@ -724,7 +724,13 @@ fn check_grouping(tok: u64, child: u64)
 {
     let k = AstNodes[child].kind;
     let op = Tokens[tok].kind;
-    if AstNodes[child].d == 1 || op == 70 || op == 71 {
+    if AstNodes[child].d == 1 {
+        return;
+    }
+    if op == 70 || op == 71 {
+        if k == 3 && AstNodes[child].a != op && (AstNodes[child].a == 70 || AstNodes[child].a == 71) {
+            refuse(tok, "use parentheses to group `&&` and `||`: choose which condition to evaluate as a unit");
+        }
         return;
     }
     if k == 32 && bitwise(op) && Tokens[AstNodes[child].tok + 1].kind != 21 {

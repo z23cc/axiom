@@ -197,8 +197,8 @@ Division rounds toward zero, and a remainder has the sign of the dividend, as in
 the compiled program. The verifier proves that a divisor is not zero and that
 each result fits. So it refuses `I64.MIN / -1` and `I64.MIN % -1`, which end the
 program like an overflow of `+`, and `-I64.MIN`, which wraps when the program
-runs. Operations that mix `i64` and `u64` values have no proof, and `-x` of a
-`u64` variable is an error.
+runs. A `u64` in the place of an `i64` needs `I64.from_bits(x)`. Only literals
+have no sign of their own.
 A shift needs a count below 64. A constant count above it is an error, and
 another one ends the program. The prover reports shifts as UNPROVEN.
 LLVM stores optional records inline and supports exhaustive `Some` and

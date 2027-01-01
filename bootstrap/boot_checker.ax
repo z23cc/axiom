@@ -201,7 +201,7 @@ fn literal_magnitude(nid: u64) -> u64
     if AstNodes[nid].kind == 1 && AstNodes[nid].a < limit {
         return AstNodes[nid].a;
     }
-    if AstNodes[nid].kind != 3 {
+    if AstNodes[nid].kind != 3 && AstNodes[nid].kind != 33 {
         return limit;
     }
     let op = AstNodes[nid].a;
@@ -225,10 +225,25 @@ fn literal_magnitude(nid: u64) -> u64
     if op == 44 && r != 0 {
         return l % r;
     }
+    if op == 75 {
+        return l & r;
+    }
+    if op == 47 {
+        return l | r;
+    }
+    if op == 76 {
+        return l ^ r;
+    }
+    if op == 77 && r < 63 && l <= ((limit - 1) >> r) {
+        return l << r;
+    }
+    if op == 78 && r < 64 {
+        return l >> r;
+    }
     limit
 }
 
-// LLVM reinterprets a u64 in an i64 position. The integer prover can
+// Only a calculation of literals can be a u64 in an i64 position. The integer prover can
 // share the same value only for a literal known to fit both domains.
 fn mixed_signed_operand(nid: u64) -> bool
     uses { AstNodes }
@@ -324,6 +339,15 @@ fn check_shift_count(nid: u64)
             count = 18446744073709551615 - count + 1;
             negative = !negated;
         }
+    } else if count == 9223372036854775808 && AstNodes[value].kind == 3 && AstNodes[value].a == 41 {
+        // `0 - 1` has a magnitude in the other order.
+        let l = literal_magnitude(AstNodes[value].b);
+        let r = literal_magnitude(AstNodes[value].c);
+        if l >= r || r == count {
+            return;
+        }
+        count = r - l;
+        negative = !negated;
     } else if count == 9223372036854775808 {
         return;
     }
@@ -340,20 +364,42 @@ fn check_shift_count(nid: u64)
     refuse(AstNodes[nid].tok, Out.snapshot());
 }
 
-// A u64 variable keeps its bits and its own arithmetic. Only a bare
-// positive literal needs a range check when used as i64.
-fn as_signed(nid: u64, shift_count: bool)
+// Checks a u64 in a place for an i64. Only literals have no sign of their own, and the bits of
+// another value can mean another number, so the program has to write the conversion.
+fn require_signed(nid: u64)
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
-    if AstNodes[nid].ty == 2 && AstNodes[nid].kind == 1 && AstNodes[nid].a > 9223372036854775807 {
+    if AstNodes[nid].ty != 2 {
+        return;
+    }
+    let k = AstNodes[nid].kind;
+    if k == 1 && AstNodes[nid].a > 9223372036854775807 {
         refuse(AstNodes[nid].tok, "integer literal is out of range for i64");
     }
-    // A shift count is range-checked, but its calculation keeps its sign.
-    if !shift_count {
-        signed_context(nid);
-        if mixed_signed_operand(nid) {
-            AstNodes[nid].mixed_signed = true;
+    if k == 210 {
+        let mut cur = AstNodes[nid].b;
+        while cur != 0 {
+            require_signed(AstNodes[ListItems[cur].node_id].a);
+            cur = ListItems[cur].next;
         }
+    } else if k == 193 {
+        require_signed(AstNodes[AstNodes[nid].b].a);
+        require_signed(AstNodes[AstNodes[nid].c].a);
+    } else if k == 25 || k == 152 {
+        require_signed(AstNodes[nid].b);
+        require_signed(AstNodes[nid].c);
+    } else if !is_literal_calculation(nid) {
+        refuse(AstNodes[nid].tok, "[SIGN_MISMATCH] this value has the type u64, and this place needs i64: write `I64.from_bits(x)` to keep the 64 bits: a number above I64.MAX becomes negative");
+    }
+}
+
+fn as_signed(nid: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    require_signed(nid);
+    signed_context(nid);
+    if mixed_signed_operand(nid) {
+        AstNodes[nid].mixed_signed = true;
     }
 }
 
@@ -384,7 +430,7 @@ fn check_expr_type(nid: u64, want: u64)
         return;
     }
     if want == 7 && got == 2 && k != 25 && k != 152 && k != 193 {
-        as_signed(nid, false);
+        as_signed(nid);
     } else {
         check_type(AstNodes[nid].tok, got, want);
     }
@@ -425,8 +471,8 @@ fn check_assertion(nid: u64) -> bool
         refuse(tok, "`assert_eq` compares u64, i64, bool, str and enum values in the self-hosted subset");
     }
     if l == 7 || r == 7 {
-        as_signed(first, false);
-        as_signed(second, false);
+        as_signed(first);
+        as_signed(second);
     }
     true
 }
@@ -1691,7 +1737,7 @@ fn sign_arm(value: u64)
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
     if AstNodes[value].ty == 2 {
-        as_signed(value, false);
+        as_signed(value);
     }
 }
 
@@ -1915,8 +1961,11 @@ fn check_operator(nid: u64) -> u64
     }
     let mut ty: u64 = 2;
     if l == 7 || r == 7 {
-        as_signed(lhs, false);
-        as_signed(rhs, op == 77 || op == 78);
+        as_signed(lhs);
+        // The count of a shift is a number of bits, whatever the sign of the other operand.
+        if op != 77 && op != 78 {
+            as_signed(rhs);
+        }
         ty = 7;
     }
     if op >= 60 && op <= 65 {
@@ -2302,7 +2351,7 @@ fn check_from_bits(nid: u64) -> u64
         return 7;
     }
     if check_expr(value) == 2 {
-        as_signed(value, false);
+        as_signed(value);
         if AstNodes[value].kind != 1 {
             check_type(AstNodes[value].tok, AstNodes[value].ty, 7);
         }
@@ -2576,9 +2625,7 @@ fn expr_type(nid: u64) -> u64
             }
             return 7;
         }
-        if ty == 2 && !is_literal_calculation(inner) {
-            refuse(AstNodes[inner].tok, "[SIGN_MISMATCH] this value has the type u64, and this place needs i64: write `I64.from_bits(x)` to keep the 64 bits: a number above I64.MAX becomes negative");
-        }
+        require_signed(inner);
         signed_context(inner);
         return 7;
     }
@@ -3138,8 +3185,8 @@ fn check_for(nid: u64)
     let mut ty: u64 = 2;
     if l == 7 || r == 7 {
         ty = 7;
-        as_signed(from, false);
-        as_signed(to, false);
+        as_signed(from);
+        as_signed(to);
         if AstNodes[from].mixed_signed || AstNodes[to].mixed_signed {
             refuse(AstNodes[nid].tok, "a range of both u64 and i64 is not in the self-hosted subset");
         }
@@ -3260,9 +3307,16 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
         if AstNodes[nid].a != 50 && ty != 7 {
             check_type(tok, ty, 2);
         }
-        check_expr_type(AstNodes[nid].c, ty);
-        if AstNodes[nid].a == 377 || AstNodes[nid].a == 378 {
-            check_shift_count(AstNodes[nid].c);
+        let value = AstNodes[nid].c;
+        if AstNodes[nid].a != 377 && AstNodes[nid].a != 378 {
+            check_expr_type(value, ty);
+            return false;
+        }
+        // An i64 column takes a count of both types.
+        let count = check_expr(value);
+        check_shift_count(value);
+        if count != 7 || ty != 7 {
+            check_type(AstNodes[value].tok, count, 2);
         }
         return false;
     }
