@@ -128,9 +128,6 @@ fn check_file(file: str, pos: u64)
     uses { State, LoadedMods, Io, Out, Console }
 {
     let len = file.len();
-    if len == 0 {
-        refuse_at(pos, "cannot read this module, or its file is empty");
-    }
     let mut i: u64 = 0;
     while i < len {
         if file.byte_at_or(i, 0) == 0 {
@@ -331,7 +328,15 @@ pub fn imports_module(mi: u64, owner: u64) -> bool
     LoadedMods[mi].imports.byte_at_or(owner, 0) == 49
 }
 
-// Returns 1 + the module, or 0 without such a file. Check the resolved file, not the
+// A file without code is the module `main`, as in Stage-0.
+fn module_text(file: str) -> str {
+    if skip_space(file, 0) == file.len() {
+        return "module main";
+    }
+    file
+}
+
+// Returns 1 + the module, or 0 if no such file can be read. Check the resolved file, not the
 // requested name. The queue includes in-progress modules, so repeated edges and cycles
 // never append a file twice.
 fn try_module(path: str, child: u64) -> u64
@@ -344,8 +349,9 @@ fn try_module(path: str, child: u64) -> u64
         }
         i += 1;
     }
-    let file = Io.read_file(path);
-    if file.len() == 0 { return 0; }
+    let found = Io.read_file(path);
+    if found.is_none() { return 0; }
+    let file = module_text(found.unwrap_or(""));
     check_file(file, child);
     Out.reset();
     Out.str(State[0].text);
@@ -378,10 +384,10 @@ fn resolve_import(dir: str, first: str, rest: str, child: u64) -> u64
     let near = module_in(dir, name, child);
     if near != 0 { return near; }
     let manifest = Io.read_file(path_join(dir, "axiom.toml", ""));
-    if manifest.len() > 0 {
+    if manifest.is_some() {
         let source = module_in(path_join(dir, "src/", ""), name, child);
         if source != 0 { return source; }
-        let root = dependency_dir(dir, manifest, first, child);
+        let root = dependency_dir(dir, manifest.unwrap_or(""), first, child);
         if root.len() > 0 {
             // The first part names the dependency. Alone, it is also the module.
             let mut inner = first;
@@ -399,7 +405,7 @@ fn resolve_import(dir: str, first: str, rest: str, child: u64) -> u64
         let library = try_module(path_join("src/stdlib/", name, ".ax"), child);
         if library != 0 { return library; }
     }
-    refuse_at(child, "cannot read this module, or its file is empty");
+    refuse_at(child, "cannot read this module");
     0
 }
 
@@ -442,8 +448,11 @@ fn read_head(mi: u64, file: str)
     let declared = Out.snapshot();
     if mi != 0 && builtin_module(declared) {
         let builtin = path_join("src/stdlib/", declared, ".ax");
-        if !same_text(LoadedMods[mi].path, builtin) && !same_text(file, Io.read_file(builtin)) {
-            refuse_at(name, "this name belongs to the standard library");
+        if !same_text(LoadedMods[mi].path, builtin) {
+            let same = match Io.read_file(builtin) { Some(text) => same_text(file, text), None => false };
+            if !same {
+                refuse_at(name, "this name belongs to the standard library");
+            }
         }
     }
     LoadedMods[mi].name_start = name;
@@ -613,11 +622,12 @@ pub fn load_workspace(entry_path: str)
     LoadedMods.clear();
     Imports.clear();
     let _m = LoadedMods.insert(0, 0, 0, 0, false, entry_path, "", 0);
-    let file = Io.read_file(entry_path);
-    if file.len() == 0 {
+    let found = Io.read_file(entry_path);
+    if found.is_none() {
         Console.print("[axiomc-self] error: cannot read input", entry_path);
         Io.exit(1);
     }
+    let file = module_text(found.unwrap_or(""));
     check_file(file, 0);
     State[0].text = file;
     read_head(0, file);
