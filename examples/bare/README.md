@@ -193,6 +193,10 @@ returned value with a constrained addition on each target.
 Put the attribute before the visibility modifier. The LLVM backend
 keeps fields in declaration order and uses the target's natural alignment
 for C layout. This affects storage, not the function calling convention.
+A `u8`, `u16`, `u32`, `i32` or `f32` takes 8 bytes in an Axiom struct, so
+the checker refuses one in a struct with `repr`, also inside a nested struct
+or an array. It refuses a field of a type parameter for the same reason.
+Write a `u64`, `i64` or `f64`, and its 64-bit type in C.
 
 ```axiom
 #[repr(C)]

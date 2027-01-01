@@ -1,5 +1,5 @@
-//! Where a program writes `f32`. A value of a program is an `f64`: only the elements of a container
-//! and the values that C and the GPU take have 32 bits. So an `f32` anywhere else would not do what
+//! Where a program writes `f32`. A value of a program is an `f64`: only the elements of a `Vec` and
+//! the values that C and the GPU take have 32 bits. So an `f32` anywhere else would not do what
 //! it says.
 use super::*;
 use crate::frontend::fn_key::visit_strings;
@@ -16,11 +16,12 @@ pub(super) fn values(m: &Module) -> Vec<Diagnostic> {
         return Vec::new();
     }
     let aliases = m.items.iter().filter_map(|item| match item {
-        Item::TypeAlias(a) => Some((a.name.as_str(), &a.base_ty)),
+        Item::TypeAlias(a) => Some((a.name.as_str(), a)),
         _ => None,
     });
     let mut pass = Values {
         aliases: aliases.collect(),
+        type_params: Vec::new(),
         symbol: String::new(),
         errors: Vec::new(),
     };
@@ -31,13 +32,21 @@ pub(super) fn values(m: &Module) -> Vec<Diagnostic> {
 }
 
 struct Values<'a> {
-    aliases: BTreeMap<&'a str, &'a TypeExpr>,
+    aliases: BTreeMap<&'a str, &'a RefinementTypeDef>,
+    /// Of the item that is checked. One hides the alias of the same name.
+    type_params: Vec<String>,
     symbol: String,
     errors: Vec<Diagnostic>,
 }
 
 impl<'a> Values<'a> {
     fn item(&mut self, item: &'a Item) {
+        self.type_params = match item {
+            Item::Struct(s) => s.type_params.clone(),
+            Item::Typestate(t) => t.type_params.clone(),
+            Item::Impl(i) => i.type_params.clone(),
+            _ => Vec::new(),
+        };
         match item {
             // A table gives the values of its columns to a kernel.
             Item::Fn(f) if f.tier == Tier::Gpu => self.body(f),
@@ -69,8 +78,11 @@ impl<'a> Values<'a> {
     }
 
     fn function(&mut self, f: &FnDef) {
+        let outer = self.type_params.len();
+        self.type_params.extend_from_slice(&f.type_params);
         self.signature(&f.name, &f.params, &f.ret_ty, f.span);
         self.body(f);
+        self.type_params.truncate(outer);
     }
 
     fn body(&mut self, f: &FnDef) {
@@ -108,7 +120,7 @@ impl<'a> Values<'a> {
                 span,
                 ..
             } = stmt
-                // The elements of an array `[f32; n]`.
+                // The parts of an array, which has its type from a declaration.
                 && !name.starts_with("__array_")
             {
                 self.check(ty, &format!("the variable `{name}`"), *span);
@@ -121,6 +133,25 @@ impl<'a> Values<'a> {
     }
 
     fn expr(&mut self, e: &mut Expr) {
+        let (name, span) = match &*e {
+            Expr::StructLit { name, span, .. }
+            | Expr::VariantLit {
+                typestate: name,
+                span,
+                ..
+            }
+            | Expr::MethodCall {
+                receiver: name,
+                span,
+                ..
+            } => (name.as_str(), *span),
+            _ => ("", e.span()),
+        };
+        // An array has its type from a declaration.
+        if name.contains('<') && !name.starts_with("AxiomFixedArray") {
+            let what = format!("the type `{name}`");
+            self.check(&TypeExpr::Named(name.into()), &what, span);
+        }
         expr_parts(e, &mut |part| self.part(part));
     }
 
@@ -139,7 +170,7 @@ impl<'a> Values<'a> {
                 symbol: self.symbol.clone(),
                 line: span.line,
                 col: span.col,
-                message: format!("{what} cannot be an `f32`: it holds 64 bits"),
+                message: format!("{what} cannot be or hold an `f32`, which would take 64 bits there"),
                 suggestions: vec![
                     "write `f64`. `Vec<f32>` stores its elements in 32 bits, and an `extern fn` takes an `f32`"
                         .into(),
@@ -150,25 +181,26 @@ impl<'a> Values<'a> {
         }
     }
 
-    /// Whether a value of the type `ty` is an `f32`, or holds one that is not the element of a
-    /// container. A generic type of the program can use its argument for either.
+    /// Whether a value of the type `ty` is an `f32`, or is made for one. Only a `Vec` stores it in 32
+    /// bits. Every other type that gets it as an argument has an `f64` in its place.
     fn holds_single(&self, ty: &TypeExpr, depth: usize) -> bool {
         // An alias can name itself. That is an error of its own.
         if depth > 32 {
             return false;
         }
         let holds = |ty: &TypeExpr| self.holds_single(ty, depth + 1);
+        let held_by =
+            |base: &str, arg: &TypeExpr| !(base == "Vec" && self.is_single(arg)) && holds(arg);
         match ty {
+            TypeExpr::Named(name) if self.type_params.contains(name) => false,
             TypeExpr::Named(name) => {
                 match (parse_generic_inst_str(name), self.aliases.get(&**name)) {
-                    (Some((base, args)), _) => keeps_value(&base) && args.iter().any(holds),
-                    (None, Some(ty)) => holds(ty),
+                    (Some((base, args)), _) => args.iter().any(|arg| held_by(&base, arg)),
+                    (None, Some(alias)) => holds(&alias.base_ty),
                     (None, None) => name == SINGLE,
                 }
             }
-            TypeExpr::Typestate(base, arg) => {
-                keeps_value(base) && holds(&TypeExpr::Named(arg.clone()))
-            }
+            TypeExpr::Typestate(base, arg) => held_by(base, &TypeExpr::Named(arg.clone())),
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => holds(inner),
             TypeExpr::Union(items) => items.iter().any(holds),
             TypeExpr::Fn { params, ret, .. } => params.iter().any(holds) || holds(ret),
@@ -181,9 +213,25 @@ impl<'a> Values<'a> {
             | TypeExpr::Key(_) => false,
         }
     }
-}
 
-/// Whether the generic type `base` holds its arguments as values.
-fn keeps_value(base: &str) -> bool {
-    matches!(base, "Option" | "Result" | "Tuple2" | "Tuple3" | "Tuple4")
+    /// Whether `ty` is `f32` or a name for it without a condition, which a `Vec` stores as an `f64`.
+    fn is_single(&self, ty: &TypeExpr) -> bool {
+        let mut ty = ty;
+        for _ in 0..=self.aliases.len() {
+            let TypeExpr::Named(name) = ty else {
+                return false;
+            };
+            if self.type_params.contains(name) {
+                return false;
+            }
+            match self.aliases.get(&**name) {
+                Some(alias) if matches!(alias.predicate, Expr::BoolLit(true, _)) => {
+                    ty = &alias.base_ty
+                }
+                Some(_) => return false,
+                None => return name == SINGLE,
+            }
+        }
+        false
+    }
 }

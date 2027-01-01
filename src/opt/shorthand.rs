@@ -16,6 +16,7 @@ mod options;
 mod places;
 mod sites;
 mod texts;
+pub(crate) use texts::no_byte;
 
 use crate::ast::*;
 use crate::opt::contracts::Refinements;

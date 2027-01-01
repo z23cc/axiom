@@ -44,7 +44,7 @@ fn byte_acceleration_and_map_operations_use_the_compact_runtime() {
             "let b = Bytes.zeroed(97);
           let digest = b.sha256();
           if digest.len() != 32 { return 0; }
-          digest.read_u64_be(0)",
+          digest.read_u64_be(0).unwrap_or(0)",
             0x136d_d1a7_d0a6_2859,
         ),
         (

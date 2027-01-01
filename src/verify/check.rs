@@ -8,6 +8,7 @@ mod elements;
 mod expressions;
 mod impls;
 mod jumps;
+mod layout;
 mod lending;
 mod loans;
 mod maps;
@@ -157,6 +158,7 @@ pub(crate) fn check_edit<'a>(
 ) -> (CheckResult, Cow<'a, Module>) {
     let mut shadows = patterns::shadowed_bindings(m);
     shadows.extend(single::values(m));
+    shadows.extend(layout::narrow_fields(m));
     let (linked, shorthand) = crate::stdlib::linked_with_diagnostics(m);
     if let [hidden, ..] = &shorthand[..]
         && hidden.code == HIDDEN_LIBRARY_ENUM
