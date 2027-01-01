@@ -280,4 +280,116 @@ for backend in --wasm --arm64 --x86_64; do
     fi
 done
 
-echo 'PASS moved, lent and returned Vec<u64> values'
+# $1 is the exit code of --verify-only and $2 its output. Rust must agree if AXIOM is set:
+# $4 is 0 if it proves the program, else 2.
+verify() {
+    status=0
+    "$compiler" --verify-only "$3" > "$out/log" 2>&1 || status=$?
+    if [ "$status" -ne "$1" ] || ! grep -Fq "$2" "$out/log"; then
+        printf '%s: expected exit %s and "%s", got exit %s\n' "$3" "$1" "$2" "$status" >&2
+        cat "$out/log" "$3" >&2
+        exit 1
+    fi
+    if [ -n "${AXIOM:-}" ]; then
+        status=0
+        "$AXIOM" check "$3" > "$out/rust" 2>&1 || status=$?
+        if [ "$status" -ne "$4" ]; then
+            printf '%s: expected Rust exit %s, got %s\n' "$3" "$4" "$status" >&2
+            cat "$out/rust" "$3" >&2
+            exit 1
+        fi
+    fi
+}
+
+verify 0 'PROVEN functions: 1' examples/compare_exchange/pair.ax 0
+verify 0 'PROVEN functions: 1' examples/compare_exchange/four.ax 0
+cat examples/compare_exchange/pair.ax - > "$out/exchange.ax" <<'AX'
+fn main() -> u64 {
+    let a = exchange(take [5, 2, 9], 0, 1, 2);
+    let b = exchange(take a, 1, 2, 0);
+    b.get(0) * 100 + b.get(1) * 10 + b.get(2)
+}
+AX
+echo '[Axiom Stage-1 Native] 259' > "$out/exchange.expected"
+run exchange
+
+# Each edit breaks the code or the contract of a proved example.
+broken() {
+    sed "$2" "examples/compare_exchange/$1.ax" > "$out/broken.ax"
+    if cmp -s "examples/compare_exchange/$1.ax" "$out/broken.ax"; then
+        echo "no change: $2" >&2
+        exit 1
+    fi
+    verify 5 'counterexample found' "$out/broken.ax" 2
+}
+broken pair '/v.set(j, t);/d'
+broken pair 's/v.set(j, t);/v.set(j, v.get(i));/'
+broken pair 's/, j < v.len()//'
+broken pair 's/v.set(i, v.get(j));/v.set(j + 1, v.get(j));/'
+broken pair 's/k == i || //'
+broken pair 's/r.get(k) == old(v.get(k))/r.get(k) == r.get(i)/'
+broken four '/if v.get(1) > v.get(2) {/,/^    }/d'
+broken four 's/v.len() == 4/v.len() == 3/'
+broken four 's/v.set(3, t);/v.set(3, v.get(3));/'
+broken four 's/if old(v.get(3)) == key/if v.get(3) == key/'
+broken four 's/if r.get(3) == key { 1 }/if r.get(3) == key { 2 }/'
+
+put='fn put(take v: Vec<u64>, x: u64) -> Vec<u64> requires { v.len() > 0 }
+    ensures |r| { r.len() == old(v.len()), r.get(0) == x } { v.set(0, x); v }
+fn spoil(take v: Vec<u64>) -> u64 requires { v.len() > 0 } ensures |r| { v.get(0) == 5 } { v.set(0, 5); 1 }'
+proof() {
+    printf 'module proof\n%s\n%s\nfn main() -> u64 { 0 }\n' "$put" "$2" > "$out/proof.ax"
+    case $1 in
+        proved) verify 0 'PROVEN functions: 3' "$out/proof.ax" 0 ;;
+        false) verify 5 'counterexample found' "$out/proof.ax" 2 ;;
+        unproven) verify 5 'UNPROVEN `f`' "$out/proof.ax" 2 ;;
+        unsupported) verify 5 'UNPROVEN `f`' "$out/proof.ax" 0 ;;
+    esac
+}
+owned='fn f(take v: Vec<u64>, x: u64) -> u64 requires { v.len() > 1, v.get(0) == 3 } ensures'
+lent='fn f(mut v: Vec<u64>, x: u64) requires { v.len() > 0 } ensures'
+proof proved "$owned |r| { r == x } { let w = put(take v, 4); let u = put(take w, x); u.get(0) }"
+proof proved "$owned |r| { r == old(v[1]) } { let t = v.get(1); v.set(1, x); v.set(0, v.get(1)); t }"
+proof proved "$owned |r| { r == old(v.len()) } { let w = put(take put(take v, 1), 2); w.len() }"
+proof proved "$lent { v.get(0) == x, v.len() == old(v.len()) } { if x > 3 { v.set(0, x) } else { v.set(0, x); } }"
+proof proved "$lent { v.get(0) == 4 } {
+    let mut i: u64 = 0; while i < x invariant { i <= x } { i += 1; } v.set(0, 4); }"
+proof proved 'fn f(take a: Vec<u64>, take b: Vec<u64>, c: bool) -> Vec<u64> requires { a.len() == 1, b.len() == 2 }
+    ensures |r| { r.len() == old(if c { a.len() } else { b.len() }) } { if c { a } else { b } }'
+
+# The postcondition sees the final value, and old the entry value.
+proof false "$lent { v.get(0) == old(v.get(0)) } { v.set(0, x) }"
+proof false "$lent { v.get(0) == x } { if x > 3 { v.set(0, x) } }"
+proof false "$owned |r| { r == old(v.get(0)) } { v.set(0, x); v.get(0) }"
+proof false 'fn f(mut v: Vec<u64>, i: u64) requires { v.len() > 0 } ensures { v.len() > 0 } { v.set(i, 1); }'
+proof false 'fn f(take v: Vec<u64>) -> Vec<u64> ensures |r| { r.get(0) == old(v.get(0)) } { v }'
+proof false 'fn f(take v: Vec<u64>, i: u64) -> Vec<u64> ensures |r| { old(v.get(i)) == r.get(i) || i < 3 } { v }'
+proof false 'fn f(take v: Vec<u64>) requires { v.len() > 0 } ensures { true } { v.set(0, v.get(0) + 1); }'
+
+# A caller knows the contract of its callee, not what the callee leaves in a vector that it took.
+proof unproven "$owned |r| { r == old(v.get(1)) } { let w = put(take v, 7); w.get(1) }"
+proof unproven "$owned |r| { r == 9 } { let n = spoil(take v); n }"
+proof unproven "$owned |r| { v.get(0) == 5 } { spoil(take v) }"
+proof unproven "$owned |r| { v.len() == old(v.len()) } { spoil(take v) }"
+proof unproven 'fn f(take v: Vec<u64>) -> u64 ensures |r| { r == 1 } { let w = put(take v, 1); w.get(0) }'
+proof unproven "$lent { v.get(0) == old(v.get(0)) } {
+    let mut i: u64 = 0; while i < x invariant { i <= x } { v.set(0, i); i += 1; } }"
+proof unproven 'fn one(mut v: Vec<u64>) requires { v.len() > 0 } ensures { v.get(0) == 1 } { v.set(0, 1); }
+fn f(mut v: Vec<u64>) -> u64 requires { v.len() > 0 } ensures |r| { r == old(v.get(0)) } { one(mut v); v.get(0) }'
+proof unsupported "$owned |r| { r == 1 + old(v.len()) } { v.push(1); v.len() }"
+
+# The entry value of a vector proves no precondition after the vector changed.
+strict() {
+    printf 'module strict\n%s\n%s\n' "$put" "$3" > "$out/strict.ax"
+    verify "$1" "$2" "$out/strict.ax" "$4"
+}
+strict 5 'UNPROVEN `requires` of `put`' 'fn main() -> u64 { f(take [1]) }
+fn f(take v: Vec<u64>) -> u64 requires { v.len() > 0 } { let _n = v.pop(); let w = put(take v, 1); w.len() }' 2
+strict 0 'VERIFY OK' 'fn main() -> u64 { let v = [1, 2]; let w = put(take v, 1); let u = put(take [3], 2); w.len() + u.len() }' 0
+
+reject old_result 'fn f(take v: Vec<u64>) -> Vec<u64> ensures |r| { r.len() == old(r.len()) } { v }' \
+    3 'on a Vec<u64> parameter' OLD_OF_LOCAL
+reject old_body 'fn f(x: u64) -> u64 { old(x) }' 2 'only in the self-hosted subset inside of `ensures`' OLD_OUTSIDE_CONTRACT
+reject old_requires 'fn f(x: u64) -> u64 requires { old(x) > 1 } { x }' 2 'inside of `ensures`' accepted
+
+echo 'PASS moved, lent and returned Vec<u64> values and proofs of their contracts'
