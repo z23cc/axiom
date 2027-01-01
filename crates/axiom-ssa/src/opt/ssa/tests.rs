@@ -116,18 +116,6 @@ fn main() -> u64 {
     let mut i2 = crate::runtime::Interpreter::new(&opt, 0);
     let expected = i1.call_fn("main", &mut []).unwrap();
     assert_eq!(i2.call_fn("main", &mut []).unwrap(), expected);
-
-    #[cfg(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64")
-    ))]
-    {
-        let res = crate::codegen_x86_64::jit_run_native(&opt).unwrap();
-        let crate::runtime::interpreter::Value::U64(v) = expected else {
-            panic!("expected u64");
-        };
-        assert_eq!(res.value, crate::codegen_arm64::JitValue::U64(v));
-    }
 }
 
 fn optimized(source: &str) -> SsaFn {
@@ -229,7 +217,7 @@ fn fuse_vec_sum_accumulates_the_stored_value_from_zero_on_each_fill() {
             total
         }";
     for source in [
-        include_str!("../../../bench/performance/mod_fill.ax"),
+        include_str!("../../../../../bench/performance/mod_fill.ax"),
         reused,
     ] {
         let mut ssa = lower_first(source);

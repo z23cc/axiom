@@ -7,10 +7,10 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::time::Instant;
 
-pub(crate) struct FastModule {
-    pub(super) module: Module,
-    pub(super) stats: OptStats,
-    pub(super) started: Instant,
+pub struct FastModule {
+    pub module: Module,
+    pub stats: OptStats,
+    pub started: Instant,
     keys: OnceCell<Vec<Digest>>,
 }
 
@@ -41,17 +41,17 @@ impl FastModule {
         }
     }
 
-    pub(crate) fn direct(source: &Module) -> Self {
+    pub fn direct(source: &Module) -> Self {
         Self::for_native(Cow::Borrowed(source))
     }
 
-    pub(super) fn for_native(source: Cow<'_, Module>) -> Self {
+    pub fn for_native(source: Cow<'_, Module>) -> Self {
         Self::prepare(source, optimize_module_for_direct)
     }
 
     // Keep only the digests, in module order. Rebuilding for a different
     // memoization policy creates a fresh module and therefore fresh keys.
-    pub(super) fn functions(&self) -> (SsaLowering<'_>, Vec<(&FnDef, &Digest)>) {
+    pub fn functions(&self) -> (SsaLowering<'_>, Vec<(&FnDef, &Digest)>) {
         let lowering = SsaLowering::new(&self.module);
         let keys = self.keys.get_or_init(|| {
             super::table::codegen_keys(&self.module, |name| lowering.is_pure(name))
@@ -73,15 +73,15 @@ impl FastModule {
         (lowering, eligible)
     }
 
-    pub(super) fn object(source: &Module) -> Self {
+    pub fn object(source: &Module) -> Self {
         Self::prepare(Cow::Borrowed(source), optimize_module_for_object)
     }
 
-    pub(crate) fn owned_object(source: Module) -> Self {
+    pub fn owned_object(source: Module) -> Self {
         Self::prepare(Cow::Owned(source), optimize_module_for_object)
     }
 
-    pub(crate) fn build(mut module: Module) -> (Self, Option<Module>) {
+    pub fn build(mut module: Module) -> (Self, Option<Module>) {
         let started = Instant::now();
         Self::specialize(&mut module);
         // Only automatic memoization can force a second optimization policy.
@@ -97,7 +97,7 @@ impl FastModule {
         )
     }
 
-    pub(crate) fn into_object(self, fallback: Option<Module>) -> Self {
+    pub fn into_object(self, fallback: Option<Module>) -> Self {
         if self.stats.auto_memoized_fns == 0 {
             return self;
         }

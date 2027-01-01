@@ -2,11 +2,11 @@
 //! Each bucket is a newest-first chain. Only offsets into immutable records
 //! survive a reallocation of the byte buffer.
 const EMPTY: u32 = u32::MAX;
-pub(super) const KEY_LEN: usize = 33;
-pub(super) const SUM_LEN: usize = 8;
+pub const KEY_LEN: usize = 33;
+pub const SUM_LEN: usize = 8;
 
 #[derive(Default)]
-pub(super) struct RecordIndex {
+pub struct RecordIndex {
     heads: Vec<u32>,
     entries: Vec<(u32, u32)>,
 }
@@ -22,7 +22,7 @@ fn length(bytes: &[u8], at: usize) -> usize {
 }
 
 impl RecordIndex {
-    pub(super) fn extend(&mut self, bytes: &[u8], mut at: usize) {
+    pub fn extend(&mut self, bytes: &[u8], mut at: usize) {
         // Roughly one bucket per small function. Larger records just leave
         // more buckets empty. Rebuild links only on geometric growth.
         if bytes.len() < at + 4 || bytes.len() > u32::MAX as usize {
@@ -49,7 +49,7 @@ impl RecordIndex {
         }
     }
 
-    pub(super) fn find<'a>(&self, bytes: &'a [u8], key: &[u8; KEY_LEN]) -> Option<&'a [u8]> {
+    pub fn find<'a>(&self, bytes: &'a [u8], key: &[u8; KEY_LEN]) -> Option<&'a [u8]> {
         if self.heads.is_empty() {
             return None;
         }

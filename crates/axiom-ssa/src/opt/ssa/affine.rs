@@ -8,22 +8,22 @@ use super::*;
 
 /// `a * x + b` modulo 2^64.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Affine {
-    pub(crate) a: u64,
-    pub(crate) b: u64,
+pub struct Affine {
+    pub a: u64,
+    pub b: u64,
 }
 
 /// The condition that keeps an element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Guard {
-    pub(crate) cond: ValueId,
+pub struct Guard {
+    pub cond: ValueId,
     /// The value of `cond` for the elements to keep.
-    pub(crate) keeps: bool,
+    pub keeps: bool,
 }
 
 /// A comparison without a sign that gives all ones or all zeros in each lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LaneTest {
+pub enum LaneTest {
     /// `x & c != 0`
     Bits,
     Eq,
@@ -32,44 +32,44 @@ pub(crate) enum LaneTest {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LaneFilter {
+pub struct LaneFilter {
     /// The bits of the element to compare, if not all of them.
-    pub(crate) bits: Option<u64>,
-    pub(crate) test: LaneTest,
-    pub(crate) with: u64,
+    pub bits: Option<u64>,
+    pub test: LaneTest,
+    pub with: u64,
     /// Whether the filter keeps the elements that pass the test, or the others.
-    pub(crate) keeps_passing: bool,
+    pub keeps_passing: bool,
 }
 
 /// What a kernel needs to replace any number of whole rounds of the loop: with the sum `s` and the
 /// number `n` of the elements that `filter` keeps, they add `map.a * s + map.b * n` to `acc`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AffineKernel {
-    pub(crate) filter: Option<LaneFilter>,
-    pub(crate) map: Affine,
+pub struct AffineKernel {
+    pub filter: Option<LaneFilter>,
+    pub map: Affine,
 }
 
 /// `for iv in start..limit { if guard(x) { acc += map(x) } }`, where `x` is `vec[iv]`.
 ///
 /// The map and the sum either wrap or cannot overflow for an element that the guard keeps.
 #[derive(Debug, Clone)]
-pub(crate) struct AffineReduction {
-    pub(crate) preheader: BlockId,
-    pub(crate) header: BlockId,
+pub struct AffineReduction {
+    pub preheader: BlockId,
+    pub header: BlockId,
     /// The only other block of the loop.
-    pub(crate) body: BlockId,
-    pub(crate) exit: BlockId,
+    pub body: BlockId,
+    pub exit: BlockId,
     /// The index advances by one while `iv < limit`.
-    pub(crate) iv: ValueId,
-    pub(crate) limit: ValueId,
+    pub iv: ValueId,
+    pub limit: ValueId,
     /// The phi of the sum. Nothing in the loop but the sum uses it.
-    pub(crate) acc: ValueId,
-    pub(crate) elem: ValueId,
-    pub(crate) guard: Option<Guard>,
-    pub(crate) map: Affine,
+    pub acc: ValueId,
+    pub elem: ValueId,
+    pub guard: Option<Guard>,
+    pub map: Affine,
     /// Set if the load needs no check, `iv` and its limit are `u64`, lanes can compute the guard, and
     /// the body does nothing else.
-    pub(crate) kernel: Option<AffineKernel>,
+    pub kernel: Option<AffineKernel>,
 }
 
 /// The facts about the whole function that the matcher needs.
@@ -246,7 +246,7 @@ impl Matcher<'_> {
 impl AffineReduction {
     /// Whether the loop is cheaper without the map. With a guard it can have to count the elements,
     /// which costs as much as to negate one or to add a constant to it.
-    pub(crate) fn hoist_pays(&self) -> bool {
+    pub fn hoist_pays(&self) -> bool {
         match self.guard {
             Some(_) => !matches!(self.map.a, 0 | 1 | u64::MAX),
             None => self.map != Affine { a: 1, b: 0 },
@@ -257,7 +257,7 @@ impl AffineReduction {
 impl SsaFn {
     /// The affine reductions, by header. Run the optimization pipeline first: the matcher needs its
     /// overflow proofs, the selects from if-conversion, and a loop body without dead values.
-    pub(crate) fn affine_reductions(&self) -> BTreeMap<BlockId, AffineReduction> {
+    pub fn affine_reductions(&self) -> BTreeMap<BlockId, AffineReduction> {
         let mut facts = None;
         let mut out = BTreeMap::new();
         for bb in &self.blocks {
@@ -270,7 +270,7 @@ impl SsaFn {
     }
 
     /// SSA-Direct already indexed these values during register allocation.
-    pub(crate) fn affine_reduction_at(
+    pub fn affine_reduction_at(
         &self,
         header: BlockId,
         constants: &HashMap<ValueId, i128>,
@@ -298,7 +298,7 @@ impl SsaFn {
 
     /// Moves the maps of affine reductions out of their loops, for a backend that has no kernel for
     /// them: the loop only adds, and counts, the elements that it keeps.
-    pub(crate) fn hoist_affine_maps(&mut self) {
+    pub fn hoist_affine_maps(&mut self) {
         let mut hoisted = false;
         for (_, r) in self.affine_reductions() {
             let exit = &self.blocks[r.exit];

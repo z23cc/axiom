@@ -53,6 +53,7 @@ mod push_occurrences;
 mod reductions;
 mod remainder_sums;
 mod series_inference;
+mod ssa_backend_integration;
 mod stable_execution;
 mod stable_indices;
 mod stride4;

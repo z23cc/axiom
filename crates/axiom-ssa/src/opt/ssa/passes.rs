@@ -14,7 +14,7 @@ pub(super) fn wrap_int(ty: &SsaType, n: i128) -> i128 {
 
 impl SsaInst {
     /// An integer exception is observable even when the result is unused.
-    pub(crate) fn may_overflow(&self) -> bool {
+    pub fn may_overflow(&self) -> bool {
         matches!(self.ty, SsaType::U64 | SsaType::I64)
             && matches!(
                 self.op,
@@ -1302,7 +1302,7 @@ impl SsaFn {
     // PASS 5: COPY PROPAGATION & REVERSE MARK-SWEEP SSA DCE
     // ========================================================================
 
-    pub(crate) fn run_copy_prop_and_dce(&mut self) {
+    pub fn run_copy_prop_and_dce(&mut self) {
         // 1. Copy propagation + StructInit/FieldGet scalar forwarding
         let val_tys = self.value_types_map();
         let mut struct_inits = HashMap::new();

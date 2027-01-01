@@ -19,7 +19,7 @@ pub enum VecSimdOp {
 
 impl VecSimdOp {
     /// ABI of axiom_vec_map_reduce in axiom_core.c.
-    pub(crate) fn map_reduce_flags(self, a: bool, b: bool, sl: &SsaSimdLoop) -> u8 {
+    pub fn map_reduce_flags(self, a: bool, b: bool, sl: &SsaSimdLoop) -> u8 {
         let map = match self {
             Self::BitXor => 0,
             Self::BitAnd => 1,
@@ -35,7 +35,7 @@ impl VecSimdOp {
     }
 
     /// ABI of axiom_checked_map_range. Keep the mask in sync with axiom_core.c.
-    pub(crate) fn checked_map_flags(self, a: bool, b: bool, dst: bool, b_first: bool) -> u8 {
+    pub fn checked_map_flags(self, a: bool, b: bool, dst: bool, b_first: bool) -> u8 {
         debug_assert!(matches!(self, Self::Add | Self::Sub));
         let flags = [self == Self::Sub, a, b, dst, b_first];
         (flags.iter().rev()).fold(0, |bits, flag| bits << 1 | u8::from(*flag))
@@ -134,7 +134,7 @@ pub struct SsaSimdLoop {
 /// Conservative O(AST) pre-filter: returns `true` iff `f` contains a straight-line
 /// single-block `for`/`while` loop that could match `detect_ssa_simd_loops`.
 /// Allows ARM64/x86_64 backends to skip `lower_full` completely on non-SIMD SSA-Direct functions.
-pub(crate) fn fn_may_have_simd_loop(f: &FnDef) -> bool {
+pub fn fn_may_have_simd_loop(f: &FnDef) -> bool {
     block_may_have_simd_loop(&f.body)
 }
 
@@ -198,7 +198,7 @@ fn is_straight_line_accum_body(body: &Block) -> bool {
 }
 
 /// Fast O(AST) check for direct self-recursion (`callee == f.name`).
-pub(crate) fn fn_has_direct_self_call(f: &FnDef) -> bool {
+pub fn fn_has_direct_self_call(f: &FnDef) -> bool {
     block_calls_fn(&f.body, &f.name)
 }
 

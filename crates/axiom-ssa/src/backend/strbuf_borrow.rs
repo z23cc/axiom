@@ -10,7 +10,7 @@ use crate::ast::BinOp;
 use crate::opt::ssa::{SsaFn, SsaOp, Terminator, ValueId};
 use std::collections::{HashMap, HashSet};
 
-pub(crate) fn rewrite_borrowed_strbuf_as_str(ssa: &mut SsaFn) {
+pub fn rewrite_borrowed_strbuf_as_str(ssa: &mut SsaFn) {
     let mut external_uses: HashSet<ValueId> = HashSet::new();
     let mut inst_uses: HashMap<ValueId, Vec<(usize, usize)>> = HashMap::new();
 
@@ -262,79 +262,5 @@ fn op_safe_while_borrowed(op: &SsaOp) -> bool {
                 | "axiom_json_doc_get_bool"
         ),
         _ => false,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::backend::codegen_llvm::emit_llvm_ir;
-    use crate::parser::parse_module;
-    use std::collections::BTreeSet;
-
-    fn llvm_ir(src: &str) -> String {
-        let m = parse_module(src).expect("parse");
-        emit_llvm_ir(&m, &BTreeSet::new()).expect("llvm ir").0
-    }
-
-    #[test]
-    fn rewrites_non_escaping_strbuf_as_str_to_borrow() {
-        let ir = llvm_ir(
-            r#"module m
-            fn main() -> u64 {
-                let mut sb = StrBuf.new();
-                sb.push_str("alpha");
-                let mut m = Map<str, u64>.new();
-                m["alpha"] = 7;
-                sb.as_str().len() + m.get_or(sb.as_str(), 0)
-            }"#,
-        );
-        assert!(
-            ir.contains("call ptr @axiom_strbuf_borrow_str("),
-            "expected borrow call in IR"
-        );
-        assert!(
-            !ir.contains("call ptr @axiom_strbuf_as_str("),
-            "unexpected owned copy in pure-borrow function"
-        );
-    }
-
-    #[test]
-    fn keeps_owned_copy_for_escaping_or_self_aliasing_strbuf_as_str() {
-        let ir = llvm_ir(
-            r#"module m
-            fn snap(sb: StrBuf) -> str { sb.as_str() }
-            fn main() -> u64 {
-                let mut sb = StrBuf.new();
-                sb.push_str("ab");
-                sb.push_str(sb.as_str());
-                let kept = snap(sb);
-                sb.clear();
-                kept.len()
-            }"#,
-        );
-        assert_eq!(
-            ir.matches("call ptr @axiom_strbuf_as_str(").count(),
-            2,
-            "both return-escape and self-append must keep owned axiom_strbuf_as_str"
-        );
-    }
-
-    #[test]
-    fn llvm_console_print_f64_uses_stack_buffered_helper() {
-        let ir = llvm_ir(
-            r#"module m
-            fn main() -> u64 uses { Console } {
-                Console.print("v", 1.5);
-                0
-            }"#,
-        );
-        assert!(
-            ir.contains("call void @axiom_console_f64(double"),
-            "expected stack-buffered axiom_console_f64 in IR"
-        );
-        assert!(
-            !ir.contains("call ptr @axiom_f64_to_str("),
-            "Console.print(f64) must not heap-allocate via axiom_f64_to_str"
-        );
     }
 }

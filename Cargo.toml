@@ -5,6 +5,7 @@ members = [
     "crates/axiom-build-id",
     "crates/axiom-rt",
     "crates/axiom-core",
+    "crates/axiom-ssa",
 ]
 
 [workspace.lints.clippy]
@@ -41,6 +42,7 @@ workspace = true
 axiom-build-id = { path = "crates/axiom-build-id" }
 axiom-core = { path = "crates/axiom-core" }
 axiom-rt = { path = "crates/axiom-rt" }
+axiom-ssa = { path = "crates/axiom-ssa" }
 ed25519-dalek = "2.2"
 num-bigint = "0.5"
 num-integer = "0.1"

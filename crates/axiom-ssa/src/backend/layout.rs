@@ -7,11 +7,11 @@ use crate::ast::*;
 use crate::opt::ssa::SsaType;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) type FieldLayout = (String, TypeExpr, usize, usize);
+pub type FieldLayout = (String, TypeExpr, usize, usize);
 pub(crate) type EnumVariantLayout = (String, Vec<FieldLayout>);
 
 #[derive(Debug, Clone)]
-pub(crate) struct NativeTypeLayout {
+pub struct NativeTypeLayout {
     pub struct_widths: BTreeMap<String, usize>,
     /// Per struct: `(field_name, field_ty, word_offset, word_width)` in declaration order.
     pub struct_field_layouts: BTreeMap<String, Vec<FieldLayout>>,
@@ -23,7 +23,7 @@ pub(crate) struct NativeTypeLayout {
 
 impl NativeTypeLayout {
     /// Field offsets in the layout are relative to the payload, after the tag.
-    pub(crate) fn variant_field(
+    pub fn variant_field(
         &self,
         name: &str,
         variant: usize,
@@ -38,7 +38,7 @@ impl NativeTypeLayout {
         Ok((1 + offset, *width))
     }
 
-    pub(crate) fn from_module(m: &Module) -> Result<Self, String> {
+    pub fn from_module(m: &Module) -> Result<Self, String> {
         let mut raw_structs: BTreeMap<String, &StructDef> = BTreeMap::new();
         let mut raw_enums: BTreeMap<String, &TypestateDef> = BTreeMap::new();
         for item in &m.items {
@@ -178,7 +178,7 @@ impl NativeTypeLayout {
         Ok(total)
     }
 
-    pub(crate) fn type_expr_word_width(&self, ty: &TypeExpr) -> usize {
+    pub fn type_expr_word_width(&self, ty: &TypeExpr) -> usize {
         match ty {
             TypeExpr::Unit => 0,
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
@@ -203,7 +203,7 @@ impl NativeTypeLayout {
         }
     }
 
-    pub(crate) fn typestate_payload_words(&self, name: &str) -> usize {
+    pub fn typestate_payload_words(&self, name: &str) -> usize {
         self.enum_widths
             .get(name)
             .copied()
@@ -211,7 +211,7 @@ impl NativeTypeLayout {
             .saturating_sub(1)
     }
 
-    pub(crate) fn ssa_type_word_width(&self, ty: &SsaType) -> usize {
+    pub fn ssa_type_word_width(&self, ty: &SsaType) -> usize {
         match ty {
             SsaType::Unit => 0,
             SsaType::Agg(te) => self.type_expr_word_width(te),
@@ -220,7 +220,7 @@ impl NativeTypeLayout {
     }
 }
 
-pub(crate) struct FullSsaSlotStats {
+pub struct FullSsaSlotStats {
     pub slots_reused: usize,
     pub dead_slots_elided: usize,
 }
@@ -233,7 +233,7 @@ pub(crate) struct FullSsaSlotStats {
 ///   2. **Intra-Block LRU Cache**: remaining callee-saved registers cache recently loaded/stored
 ///      stack words with colored-slot `neg_off` invalidation.
 #[derive(Debug, Clone)]
-pub(crate) struct FullSsaRegCache {
+pub struct FullSsaRegCache {
     all_regs: Vec<u32>,
     regs: Vec<u32>,
     slots: Vec<Option<(crate::opt::ssa::ValueId, usize, usize, u64)>>,
@@ -243,7 +243,7 @@ pub(crate) struct FullSsaRegCache {
 }
 
 impl FullSsaRegCache {
-    pub(crate) fn new(regs: &[u32]) -> Self {
+    pub fn new(regs: &[u32]) -> Self {
         Self {
             all_regs: regs.to_vec(),
             regs: regs.to_vec(),
@@ -257,7 +257,7 @@ impl FullSsaRegCache {
     /// Global interference-graph register allocation over 1-word SSA values using exact backward
     /// CFG liveness and dominator natural-loop weights. Non-interfering hot values safely share the
     /// same callee-saved physical register; remaining registers serve the intra-block LRU cache.
-    pub(crate) fn configure_function_pins(
+    pub fn configure_function_pins(
         &mut self,
         ssa: &crate::opt::ssa::SsaFn,
         val_words: &std::collections::HashMap<crate::opt::ssa::ValueId, usize>,
@@ -687,7 +687,7 @@ impl FullSsaRegCache {
 
     /// Reserve a non-pinned register before emitting the first block. The next
     /// configure_function_pins call restores the entire pool.
-    pub(crate) fn reserve_cache_reg(&mut self, reg: u32) -> bool {
+    pub fn reserve_cache_reg(&mut self, reg: u32) -> bool {
         let Some(index) = self.regs.iter().position(|&r| r == reg) else {
             return false;
         };
@@ -697,20 +697,20 @@ impl FullSsaRegCache {
     }
 
     /// Return the dedicated callee-saved register assigned to `vid`, if any.
-    pub(crate) fn pinned_reg(&self, vid: crate::opt::ssa::ValueId) -> Option<u32> {
+    pub fn pinned_reg(&self, vid: crate::opt::ssa::ValueId) -> Option<u32> {
         self.pinned.get(&vid).copied()
     }
 
     /// Mark a pinned value as initialized at its def site (used by direct prologue/store sites).
-    pub(crate) fn pin_on_def(&mut self, vid: crate::opt::ssa::ValueId) -> Option<u32> {
+    pub fn pin_on_def(&mut self, vid: crate::opt::ssa::ValueId) -> Option<u32> {
         self.pinned.get(&vid).copied()
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.slots.fill(None);
     }
 
-    pub(crate) fn invalidate_off(&mut self, neg_off: usize) {
+    pub fn invalidate_off(&mut self, neg_off: usize) {
         for s in &mut self.slots {
             if let Some((_, _, off, _)) = *s
                 && off == neg_off
@@ -720,7 +720,7 @@ impl FullSsaRegCache {
         }
     }
 
-    pub(crate) fn lookup(&mut self, vid: crate::opt::ssa::ValueId, word: usize) -> Option<u32> {
+    pub fn lookup(&mut self, vid: crate::opt::ssa::ValueId, word: usize) -> Option<u32> {
         if word == 0
             && let Some(&preg) = self.pinned.get(&vid)
         {
@@ -741,7 +741,7 @@ impl FullSsaRegCache {
         None
     }
 
-    pub(crate) fn insert(
+    pub fn insert(
         &mut self,
         vid: crate::opt::ssa::ValueId,
         word: usize,
@@ -785,7 +785,7 @@ impl FullSsaRegCache {
 
 /// One step in a parallel Phi-edge copy sequence (handles swap cycles using 1 scratch register).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PhiCopyStep {
+pub enum PhiCopyStep {
     Move {
         src: crate::opt::ssa::ValueId,
         dst: crate::opt::ssa::ValueId,
@@ -804,7 +804,7 @@ pub(crate) enum PhiCopyStep {
 /// Schedule simultaneous `(src, dst, word)` Phi-edge moves into a sound sequential order.
 /// Uses topological ordering for acyclic chains and decomposes remaining pure cycles with
 /// one temporary scratch register (`X14` on ARM64, `R10` on x86_64).
-pub(crate) fn plan_parallel_phi_moves(
+pub fn plan_parallel_phi_moves(
     moves: Vec<(crate::opt::ssa::ValueId, crate::opt::ssa::ValueId, usize)>,
 ) -> Vec<PhiCopyStep> {
     use crate::opt::ssa::ValueId;
@@ -881,7 +881,7 @@ pub(crate) fn plan_parallel_phi_moves(
 /// Dedicated values (params, phis, allocas, multi-word aggregates) keep their own offsets in
 /// `val_offs`, guaranteeing TCO param stores, address-taken allocas, and sequential phi moves
 /// are never aliased.
-pub(crate) fn assign_full_ssa_1word_slots(
+pub fn assign_full_ssa_1word_slots(
     ssa: &crate::opt::ssa::SsaFn,
     val_words: &std::collections::HashMap<crate::opt::ssa::ValueId, usize>,
     val_offs: &mut std::collections::HashMap<crate::opt::ssa::ValueId, usize>,
@@ -1165,7 +1165,7 @@ pub(crate) fn assign_full_ssa_1word_slots(
 /// Returns true if `f` contains `par_for`, `parallel`, or `spawn`, which outline extra worker
 /// functions using a shared module-level `par_counter`. Such functions stay on the serial
 /// codegen path so worker names remain 100% deterministic across threads.
-pub(crate) fn fn_uses_outlined_workers(f: &crate::ast::FnDef) -> bool {
+pub fn fn_uses_outlined_workers(f: &crate::ast::FnDef) -> bool {
     fn block_has(b: &crate::ast::Block) -> bool {
         b.stmts.iter().any(stmt_has) || b.tail.as_deref().is_some_and(expr_has)
     }
@@ -1328,54 +1328,6 @@ fn main() -> u64 { compute(10, 20) }
         assert_eq!(rc.lookup(1, 0), None);
         assert!(rc.lookup(3, 0).is_some());
         assert_eq!(rc.hits, 2);
-
-        // Verify live ARM64 & x86_64 Full-SSA register cache & cross-block loop pinning.
-        let a64 = crate::codegen_arm64::compile_to_arm64_jit_words(&m).unwrap();
-        let x64 = crate::codegen_x86_64::compile_to_x86_64_jit_bytes(&m).unwrap();
-        assert!(
-            a64.regalloc_reused_regs >= 5 && x64.regalloc_reused_regs >= 5,
-            "expected intra-block Full-SSA register cache hits: arm64={} x86_64={}",
-            a64.regalloc_reused_regs,
-            x64.regalloc_reused_regs
-        );
-
-        let loop_src = r#"module pin_test
-struct Acc { v: u64, bias: u64 }
-fn run_loop(a: Acc, n: u64, stride: u64) -> u64 {
-    let mut s: u64 = 0;
-    let mut i: u64 = 0;
-    while i < n {
-        s = s + a.v + a.bias + stride + (n - i);
-        if i % 2 == 0 {
-            s = s + stride + n;
-        }
-        i += 1;
-    }
-    s
-}
-fn main() -> u64 {
-    let a = new Acc { v: 3, bias: 7 };
-    run_loop(a, 10, 5)
-}
-"#;
-        let lm = parse_module(loop_src).unwrap();
-        let l_a64 = crate::codegen_arm64::compile_to_arm64_jit_words(&lm).unwrap();
-        let l_x64 = crate::codegen_x86_64::compile_to_x86_64_jit_bytes(&lm).unwrap();
-        assert!(
-            l_a64.regalloc_reused_regs >= 5 && l_x64.regalloc_reused_regs >= 5,
-            "expected cross-block pinned register hits in Full-SSA loop: arm64={} x86_64={}",
-            l_a64.regalloc_reused_regs,
-            l_x64.regalloc_reused_regs
-        );
-        #[cfg(any(
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "linux", target_arch = "x86_64")
-        ))]
-        {
-            let res = crate::codegen_x86_64::jit_run_native(&lm).unwrap();
-            // 10*(3+7+5) + (10+9+...+1) + 5*(5+10) = 150 + 55 + 75 = 280
-            assert_eq!(res.value, crate::codegen_arm64::JitValue::U64(280));
-        }
     }
 
     #[test]
@@ -1522,400 +1474,6 @@ fn main() -> u64 {
             } else {
                 assert_eq!(reg(split), reg(merged.id), "{}", ssa.dump());
             }
-        }
-    }
-
-    #[test]
-    fn full_ssa_mem2reg_pipeline_parallel_phi_swap_and_loop_pinning() {
-        use crate::ast::Item;
-        use crate::ssa::SsaLowering;
-        use crate::stdlib::parse_linked as parse_module;
-
-        // 1. Unit-test parallel phi scheduler on both acyclic chain & 2-cycle/3-cycle swaps.
-        let chain = plan_parallel_phi_moves(vec![(2, 1, 0), (3, 2, 0)]);
-        // Must copy `2 -> 1` BEFORE overwriting `2` with `3`!
-        assert_eq!(
-            chain,
-            vec![
-                PhiCopyStep::Move {
-                    src: 2,
-                    dst: 1,
-                    word: 0
-                },
-                PhiCopyStep::Move {
-                    src: 3,
-                    dst: 2,
-                    word: 0
-                },
-            ]
-        );
-        let swap = plan_parallel_phi_moves(vec![(1, 2, 0), (2, 1, 0)]);
-        assert_eq!(swap.len(), 3);
-        assert!(matches!(swap[0], PhiCopyStep::SaveScratch { .. }));
-        assert!(matches!(swap[1], PhiCopyStep::Move { .. }));
-        assert!(matches!(swap[2], PhiCopyStep::StoreScratch { .. }));
-
-        // 2. Full-SSA struct function with multi-store loop vars, swap cycle, & invariant expr:
-        //    verifies mem2reg -> Phi, LICM/GVN, LLVM Full-SSA Phi IR, and live JIT execution!
-        let src = r#"module full_ssa_opt_test
-struct Cfg { base: u64, scale: u64 }
-fn fib_swap(cfg: Cfg, n: u64) -> u64 {
-    let mut a: u64 = 0;
-    let mut b: u64 = 1;
-    let mut i: u64 = 0;
-    let mut acc: u64 = 0;
-    while i < n {
-        let inv = (cfg.base + 3) * (cfg.scale + 1);
-        let dup = (cfg.base + 3) * (cfg.scale + 1);
-        let tmp = a;
-        a = b;
-        b = tmp + b;
-        acc = acc + a + inv - dup;
-        i += 1;
-    }
-    acc + b
-}
-fn main() -> u64 {
-    let c = new Cfg { base: 4, scale: 2 };
-    fib_swap(c, 10)
-}
-"#;
-        let m = parse_module(src).unwrap();
-        let lowering = SsaLowering::new(&m);
-        let f = m
-            .items
-            .iter()
-            .find_map(|i| match i {
-                Item::Fn(f) if f.name == "fib_swap" => Some(f),
-                _ => None,
-            })
-            .unwrap();
-        let (ssa, _) = lowering.lower_full(f, &mut 0).unwrap();
-        let phi_count: usize = ssa.blocks.iter().map(|b| b.phis.len()).sum();
-        assert!(
-            phi_count >= 3,
-            "expected multi-store scalar loop allocas promoted to Phis, got {phi_count}"
-        );
-        let remaining_scalar_allocas = ssa
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .filter(|i| {
-                matches!(
-                    i.op,
-                    crate::ssa::SsaOp::Alloca(
-                        crate::ast::TypeExpr::U64
-                            | crate::ast::TypeExpr::I64
-                            | crate::ast::TypeExpr::F64
-                            | crate::ast::TypeExpr::Bool
-                    )
-                )
-            })
-            .count();
-        assert_eq!(
-            remaining_scalar_allocas, 0,
-            "all non-escaping scalar loop allocas should be promoted"
-        );
-        assert!(
-            ssa.stats.gvn_eliminated > 0 || ssa.stats.licm_hoisted > 0,
-            "expected Full-SSA GVN/LICM optimizations on loop invariants, stats={:?}",
-            ssa.stats
-        );
-
-        // Verify LLVM Full-SSA IR emits valid `%phi` instructions.
-        let (ir, _, _, _) = crate::codegen_llvm::emit_llvm_ir(&m, &BTreeSet::new()).unwrap();
-        assert!(
-            ir.contains(" = phi i64 "),
-            "expected LLVM Full-SSA IR to contain promoted phi nodes:\n{ir}"
-        );
-
-        // Verify Interpreter, ARM64 JIT, and x86_64 compilation all agree!
-        // fib(1..=10) = 1+1+2+3+5+8+13+21+34+55 = 143; b after 10 steps = fib(11) = 89; 143+89 = 232.
-        let mut interp = crate::runtime::Interpreter::new(&m, 0);
-        let iv = interp.call_fn("main", &mut []).unwrap();
-        assert_eq!(iv, crate::runtime::interpreter::Value::U64(232));
-
-        let _x64 = crate::codegen_x86_64::compile_to_x86_64_jit_bytes(&m).unwrap();
-        #[cfg(any(
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "linux", target_arch = "x86_64")
-        ))]
-        {
-            let res = crate::codegen_x86_64::jit_run_native(&m).unwrap();
-            assert_eq!(res.value, crate::codegen_arm64::JitValue::U64(232));
-        }
-
-        // 3. Fused Cmp+Branch, immediate encoding (u64 imm12 & signed negative i64),
-        //    and zero-write-through pinned registers on ARM64 + x86_64.
-        let fused_src = r#"module fused_imm_test
-struct Bounds { lo: i64, hi: i64 }
-fn signed_loop(b: Bounds, limit: i64) -> i64 {
-    let mut i: i64 = -20;
-    let mut acc: i64 = 0;
-    while i < limit {
-        if i < -5 {
-            acc += (i + 10);
-        } else if i >= 5 {
-            acc += (i - 3);
-        } else {
-            acc = acc + b.lo + b.hi;
-        }
-        i += 1;
-    }
-    acc
-}
-fn main() -> i64 {
-    let b = new Bounds { lo: -2, hi: 7 };
-    signed_loop(b, 15)
-}
-"#;
-        let fm = parse_module(fused_src).unwrap();
-        let mut finterp = crate::runtime::Interpreter::new(&fm, 0);
-        let expected = finterp.call_fn("main", &mut []).unwrap();
-        let a64_fused = crate::codegen_arm64::compile_to_arm64_jit_words(&fm).unwrap();
-        let x64_fused = crate::codegen_x86_64::compile_to_x86_64_jit_bytes(&fm).unwrap();
-        assert!(
-            a64_fused.words.len() < 160 && x64_fused.bytes.len() < 700,
-            "expected compact fused cmp+branch + immediate + zero-write-through codegen: arm64={} words, x86_64={} bytes",
-            a64_fused.words.len(),
-            x64_fused.bytes.len()
-        );
-        #[cfg(any(
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "linux", target_arch = "x86_64")
-        ))]
-        {
-            let res = crate::codegen_x86_64::jit_run_native(&fm).unwrap();
-            let crate::runtime::interpreter::Value::I64(exp_i) = expected else {
-                panic!("expected i64, got {expected:?}");
-            };
-            assert_eq!(res.value, crate::codegen_arm64::JitValue::I64(exp_i));
-        }
-
-        // 4. Full-SSA bounds elision, branchless If-Conversion (`Select`), power-of-2 strength
-        //    reduction (preserving signed i64 division), and intra-block `f64` FP register cache.
-        let sr_src = r#"module full_ssa_sr_fp
-struct Scale { mul: u64, bias: f64, tag: str }
-fn vec_bounds_and_select(s: Scale, x: u64, neg: i64) -> u64 {
-    let mut v: Vec<u64> = [];
-    v.push(x * 8);
-    v.push((x + 15) / 4);
-    v.push((x + 7) % 16);
-    v.push((x << 2) ^ (x >> 1));
-    let mut i: u64 = 0;
-    let mut sum: u64 = 0;
-    while i < v.len() {
-        let cur = v[i];
-        let pick = if (cur & 1) == 0 { cur +% 3 } else { cur ^ 5 };
-        sum += pick;
-        i += 1;
-    }
-    let sd: i64 = (neg / 2) + (neg % 2);
-    let f1: f64 = s.bias * 2.5 + 1.25;
-    let f2: f64 = (f1 * f1) - (f1 / 2.0);
-    let fp_bonus: u64 = if f2 > 10.0 { 100 } else { 0 };
-    if sd == -3 { sum + fp_bonus + s.mul + Str.len(s.tag) } else { 0 }
-}
-fn main() -> u64 {
-    let s = new Scale { mul: 7, bias: 3.0, tag: "ok" };
-    vec_bounds_and_select(s, 13, -5)
-}
-"#;
-        let sm = parse_module(sr_src).unwrap();
-        let slow = SsaLowering::new(&sm);
-        let sf = sm
-            .items
-            .iter()
-            .find_map(|i| match i {
-                Item::Fn(f) if f.name == "vec_bounds_and_select" => Some(f),
-                _ => None,
-            })
-            .unwrap();
-        let (sssa, _) = slow.lower_full(sf, &mut 0).unwrap();
-        assert!(
-            sssa.stats.bounds_elided >= 1,
-            "expected Full-SSA bounds elision on `v.get(i)`, stats={:?}\n{}",
-            sssa.stats,
-            sssa.dump()
-        );
-        let has_select = sssa
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .any(|i| matches!(i.op, crate::ssa::SsaOp::Select { .. }));
-        assert!(
-            has_select,
-            "expected Full-SSA branchless `Select` from diamond if-conversion"
-        );
-        let (sir, _, _, _) = crate::codegen_llvm::emit_llvm_ir(&sm, &BTreeSet::new()).unwrap();
-        assert!(
-            sir.contains(" = select i1 "),
-            "expected LLVM Full-SSA `select i1` instruction:\n{sir}"
-        );
-
-        let mut sinterp = crate::runtime::Interpreter::new(&sm, 0);
-        let sexp = sinterp.call_fn("main", &mut []).unwrap();
-        let _sa64 = crate::codegen_arm64::compile_to_arm64_jit_words(&sm).unwrap();
-        let _sx64 = crate::codegen_x86_64::compile_to_x86_64_jit_bytes(&sm).unwrap();
-        #[cfg(any(
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "linux", target_arch = "x86_64")
-        ))]
-        {
-            let res = crate::codegen_x86_64::jit_run_native(&sm).unwrap();
-            let crate::runtime::interpreter::Value::U64(ev) = sexp else {
-                panic!("expected u64");
-            };
-            assert_eq!(res.value, crate::codegen_arm64::JitValue::U64(ev));
-        }
-    }
-
-    #[test]
-    fn sroa_middle_end_tco_and_global_interference_regalloc_work_end_to_end() {
-        use crate::ast::Item;
-        use crate::ssa::{SsaLowering, SsaOp};
-        use crate::stdlib::parse_linked as parse_module;
-
-        let src = r#"module sroa_tco_regalloc
-
-struct Accum { sum: u64, cnt: u64, bias: u64 }
-
-// 1. Mutable non-escaping local struct across TWO disjoint loops:
-//    SROA splits `Accum` -> 0 struct allocas, mem2reg lifts fields to Phis,
-//    and global interference-graph RegAlloc shares callee-saved regs across disjoint loops!
-fn sroa_two_loops(n: u64) -> u64 {
-    let mut a = new Accum { sum: 0, cnt: 0, bias: 3 };
-    let mut i: u64 = 0;
-    while i < n {
-        a.sum = a.sum + i + a.bias;
-        a.cnt += 1;
-        i += 1;
-    }
-    let mut b = new Accum { sum: a.sum, cnt: 0, bias: 5 };
-    let mut j: u64 = 0;
-    while j < n {
-        b.sum = b.sum + (j * 2) + b.bias;
-        b.cnt += 1;
-        j += 1;
-    }
-    b.sum + a.cnt + b.cnt
-}
-
-// 2. Full-SSA self-tail-recursive function (takes `Vec` so it stays in Full-SSA):
-//    Middle-end TCO eliminates `SsaOp::Call` into an O(1)-stack SSA loop!
-fn sum_vec_tail(v: Vec<u64>, idx: u64, acc: u64) -> u64 {
-    if idx >= v.len() {
-        return acc;
-    }
-    sum_vec_tail(v, idx + 1, acc + v[idx])
-}
-
-fn main() -> u64 {
-    let mut v: Vec<u64> = [];
-    let mut k: u64 = 1;
-    while k <= 50 {
-        v.push(k);
-        k += 1;
-    }
-    sroa_two_loops(10) + sum_vec_tail(v, 0, 0)
-}
-"#;
-        let m = parse_module(src).unwrap();
-        let lowering = SsaLowering::new(&m);
-
-        // Verify SROA completely eliminated `Accum` allocas & `StructInit` in `sroa_two_loops`!
-        let f_sroa = m
-            .items
-            .iter()
-            .find_map(|i| match i {
-                Item::Fn(f) if f.name == "sroa_two_loops" => Some(f),
-                _ => None,
-            })
-            .unwrap();
-        let (ssa_sroa, _) = lowering.lower_full(f_sroa, &mut 0).unwrap();
-        let remaining_allocas = ssa_sroa
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .filter(|i| matches!(i.op, SsaOp::Alloca(_) | SsaOp::StructInit { .. }))
-            .count();
-        assert_eq!(
-            remaining_allocas,
-            0,
-            "SROA + mem2reg should eliminate all local struct allocas & StructInits:\n{}",
-            ssa_sroa.dump()
-        );
-
-        // Verify global interference-graph allocator shares registers across the two disjoint loops
-        // (total pinned SSA values > number of physical registers used!).
-        let mut vw = std::collections::HashMap::new();
-        for (_, _, pid) in &ssa_sroa.params {
-            vw.insert(*pid, 1usize);
-        }
-        for bb in &ssa_sroa.blocks {
-            for phi in &bb.phis {
-                vw.insert(phi.id, 1);
-            }
-            for inst in &bb.insts {
-                vw.insert(inst.id, 1);
-            }
-        }
-        let mut rc = FullSsaRegCache::new(&[19, 20, 21, 22, 23, 24, 25, 26, 27, 28]);
-        let pinned_vals = rc.configure_function_pins(&ssa_sroa, &vw, 8);
-        assert!(
-            pinned_vals >= 8,
-            "expected interference-graph RegAlloc to allocate >= 8 live values across disjoint loops, got {pinned_vals}"
-        );
-
-        // Verify Middle-End TCO eliminated self-call in `sum_vec_tail`!
-        let f_tco = m
-            .items
-            .iter()
-            .find_map(|i| match i {
-                Item::Fn(f) if f.name == "sum_vec_tail" => Some(f),
-                _ => None,
-            })
-            .unwrap();
-        let (ssa_tco, _) = lowering.lower_full(f_tco, &mut 0).unwrap();
-        let remaining_self_calls = ssa_tco
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .filter(|i| matches!(&i.op, SsaOp::Call { callee, .. } if callee == "sum_vec_tail"))
-            .count();
-        assert_eq!(
-            remaining_self_calls,
-            0,
-            "middle-end TCO should eliminate self-recursive tail call:\n{}",
-            ssa_tco.dump()
-        );
-        assert_eq!(ssa_tco.entry, 0, "TCO must preserve entry block == 0");
-
-        // Verify exact execution across Interpreter, ARM64/x86_64 JIT, LLVM IR, AND WASM!
-        // sroa_two_loops(10):
-        //   loop1: sum(0..9)=45 + 10*3 = 75, a.cnt = 10
-        //   loop2: 75 + 2*45 + 10*5 = 75 + 90 + 50 = 215, b.cnt = 10
-        //   ret = 215 + 10 + 10 = 235
-        // sum_vec_tail(1..=50) = 1275 => total = 1510
-        let mut interp = crate::runtime::Interpreter::new(&m, 0);
-        assert_eq!(
-            interp.call_fn("main", &mut []).unwrap(),
-            crate::runtime::interpreter::Value::U64(1510)
-        );
-        let _x64 = crate::codegen_x86_64::compile_to_x86_64_jit_bytes(&m).unwrap();
-        let _a64 = crate::codegen_arm64::compile_to_arm64_jit_words(&m).unwrap();
-        let (ir, _, _, _) = crate::codegen_llvm::emit_llvm_ir(&m, &BTreeSet::new()).unwrap();
-        assert!(
-            !ir.contains("call i64 @ax_sum_vec_tail("),
-            "TCO in LLVM IR:\n{ir}"
-        );
-        #[cfg(any(
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "linux", target_arch = "x86_64")
-        ))]
-        {
-            let res = crate::codegen_x86_64::jit_run_native(&m).unwrap();
-            assert_eq!(res.value, crate::codegen_arm64::JitValue::U64(1510));
         }
     }
 }

@@ -2,7 +2,7 @@
 use crate::ast::BinOp;
 use crate::opt::ssa::{BlockId, SsaFn, SsaOp, SsaType, Terminator, ValueId};
 
-pub(super) struct Plan {
+pub struct Plan {
     pub iv: ValueId,
     pub acc: ValueId,
     pub offset: ValueId,
@@ -14,7 +14,7 @@ pub(super) struct Plan {
     pub shift: u32,
 }
 
-pub(super) fn plan(ssa: &SsaFn, header: BlockId) -> Option<Plan> {
+pub fn plan(ssa: &SsaFn, header: BlockId) -> Option<Plan> {
     let h = &ssa.blocks[header];
     let [cmp] = h.insts.as_slice() else {
         return None;

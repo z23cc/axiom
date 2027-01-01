@@ -2,7 +2,7 @@
 //! verified a straight-line body, an invariant bound and a unit IV step.
 use crate::opt::ssa::{BlockId, SsaFn, SsaOp, ValueId};
 
-pub(super) fn stable_data(
+pub fn stable_data(
     ssa: &SsaFn,
     header: BlockId,
     chain: &[BlockId],
@@ -49,14 +49,14 @@ pub(super) fn stable_data(
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Fill {
+pub enum Fill {
     Index,
     Constant(u64),
 }
 
 /// The unroll detector has proved that the IV backedge adds exactly one.
 /// Replacing the whole body is safe only when this is its only recurrence.
-pub(super) fn pure_fill(
+pub fn pure_fill(
     ssa: &SsaFn,
     header: BlockId,
     chain: &[BlockId],
@@ -94,7 +94,7 @@ pub(super) fn pure_fill(
 /// Full SSA can select a reduction elsewhere in the same function. Run the
 /// vector prefix at a canonical fill header, then let the ordinary CFG handle
 /// the remaining iterations, including the final value of the induction phi.
-pub(super) fn full_fill(
+pub fn full_fill(
     ssa: &SsaFn,
     header: BlockId,
     ints: &std::collections::HashMap<ValueId, i128>,
@@ -163,7 +163,7 @@ use crate::ast::BinOp;
 use crate::opt::ssa::{BasicBlock, SsaInst, SsaType, Terminator};
 use std::collections::HashMap;
 
-pub(super) struct PairReduction<B> {
+pub struct PairReduction<B> {
     pub iv: ValueId,
     pub end: ValueId,
     pub sum: ValueId,
@@ -174,7 +174,7 @@ pub(super) struct PairReduction<B> {
 
 /// Exactly two reads, one pure lane operation, one associative fold and a unit
 /// step. Emitters must guard both ranges unless a cached base proves safety.
-pub(super) fn pair_reduction<B>(
+pub fn pair_reduction<B>(
     ssa: &SsaFn,
     head: &BasicBlock,
     constants: &HashMap<ValueId, i128>,

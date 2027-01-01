@@ -6,7 +6,7 @@ use super::*;
 impl SsaLowering<'_> {
     // LLVM also uses lower_full_native. Only the direct machine-code backends
     // need a scalar reduction here.
-    pub(crate) fn lower_full_fast(
+    pub fn lower_full_fast(
         &self,
         f: &FnDef,
         counter: &mut usize,

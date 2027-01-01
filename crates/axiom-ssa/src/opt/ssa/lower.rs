@@ -54,7 +54,7 @@ struct VarSlot {
 /// Source bindings point at unpromoted stack slots. Scope transitions are
 /// keyed by the first value emitted after entering or leaving a block.
 #[derive(Default)]
-pub(crate) struct SsaDebug {
+pub struct SsaDebug {
     pub slots: BTreeMap<ValueId, (String, Option<usize>)>,
     pub scopes: Vec<(usize, Span)>,
     pub scope_at: BTreeMap<ValueId, usize>,
@@ -114,7 +114,7 @@ pub(super) fn lower_fn_to_full_ssa(
 }
 
 impl SsaLowering<'_> {
-    pub(crate) fn lower_full_native(
+    pub fn lower_full_native(
         &self,
         f: &FnDef,
         par_counter: &mut usize,
@@ -130,7 +130,7 @@ impl SsaLowering<'_> {
         lower_full(f, self, par_counter, Reader::Direct, None)
     }
 
-    pub(crate) fn lower_full_debug(
+    pub fn lower_full_debug(
         &self,
         f: &FnDef,
         par_counter: &mut usize,

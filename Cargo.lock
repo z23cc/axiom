@@ -15,6 +15,7 @@ dependencies = [
  "axiom-build-id",
  "axiom-core",
  "axiom-rt",
+ "axiom-ssa",
  "ed25519-dalek",
  "libc",
  "num-bigint",
@@ -52,6 +53,14 @@ name = "axiom-rt"
 version = "0.1.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "axiom-ssa"
+version = "0.1.0"
+dependencies = [
+ "axiom-core",
+ "axiom-rt",
 ]
 
 [[package]]

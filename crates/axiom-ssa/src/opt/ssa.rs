@@ -44,9 +44,9 @@ mod relations;
 pub mod simd;
 
 pub(crate) use crate::frontend::fn_key::opened_size;
-pub(crate) use affine::{Affine, AffineKernel, AffineReduction, Guard, LaneTest};
-pub(crate) use liveness::LiveRanges;
-pub(crate) use lower::SsaDebug;
+pub use affine::{Affine, AffineKernel, AffineReduction, Guard, LaneTest};
+pub use liveness::LiveRanges;
+pub use lower::SsaDebug;
 pub use simd::{SsaSimdKind, SsaSimdLoop, VecSimdOp, detect_ssa_simd_loops};
 
 use cfg_build::*;
@@ -467,7 +467,7 @@ impl SsaOp {
     }
 
     /// Walk uses in evaluation order without allocating an operand list.
-    pub(crate) fn visit_operands(&self, mut use_val: impl FnMut(ValueId)) {
+    pub fn visit_operands(&self, mut use_val: impl FnMut(ValueId)) {
         match self {
             SsaOp::Copy(v)
             | SsaOp::UnaryOp { val: v, .. }
@@ -859,7 +859,7 @@ pub fn optimize_module_ssa(m: &mut Module) -> SsaOptStats {
 
 /// Lookup tables over one module. Building them costs O(module), so build one value per
 /// compile and share it between all functions (and threads).
-pub(crate) struct SsaLowering<'a> {
+pub struct SsaLowering<'a> {
     types: DeclaredTypes,
     structs: HashMap<&'a str, &'a StructDef>,
     typestates: HashMap<&'a str, &'a TypestateDef>,
@@ -873,14 +873,14 @@ pub(crate) struct SsaLowering<'a> {
     one_thread: bool,
 }
 impl<'a> SsaLowering<'a> {
-    pub(crate) fn for_one_thread(module: &'a Module) -> Self {
+    pub fn for_one_thread(module: &'a Module) -> Self {
         Self {
             one_thread: true,
             ..Self::new(module)
         }
     }
 
-    pub(crate) fn new(module: &'a Module) -> Self {
+    pub fn new(module: &'a Module) -> Self {
         let mut index = Self {
             structs: HashMap::new(),
             typestates: HashMap::new(),
@@ -929,7 +929,7 @@ impl<'a> SsaLowering<'a> {
         index
     }
 
-    pub(crate) fn is_pure(&self, callee: &str) -> bool {
+    pub fn is_pure(&self, callee: &str) -> bool {
         self.sigs.get(callee).is_some_and(|s| s.is_pure)
     }
 
@@ -957,7 +957,7 @@ impl<'a> SsaLowering<'a> {
 
     /// `promoted` plus the unified SSA middle-end optimization pipeline (SCCP, GVN, LICM,
     /// SSA bounds elision, DCE) without target-specific if-conversion or CRC32 lowering.
-    pub(crate) fn promoted_optimized(&self, f: &FnDef) -> Option<SsaFn> {
+    pub fn promoted_optimized(&self, f: &FnDef) -> Option<SsaFn> {
         let mut ssa_fn = self.promoted(f)?;
         if !f.memo {
             ssa_fn.eliminate_self_tail_calls();
@@ -967,7 +967,7 @@ impl<'a> SsaLowering<'a> {
     }
 
     /// `promoted` plus the optimization pipeline both native emitters expect.
-    pub(crate) fn for_codegen(&self, f: &FnDef) -> Option<SsaFn> {
+    pub fn for_codegen(&self, f: &FnDef) -> Option<SsaFn> {
         let mut ssa_fn = self.promoted(f)?;
         if !f.memo {
             ssa_fn.eliminate_self_tail_calls();
@@ -987,7 +987,7 @@ impl<'a> SsaLowering<'a> {
 
     /// Complete AST -> SSA IR lowering covering 100% of Axiom constructs (structs, enums,
     /// unions, tables, mut params, strings, extern fn, concurrency, arena, match, etc.).
-    pub(crate) fn lower_full(
+    pub fn lower_full(
         &self,
         f: &FnDef,
         par_counter: &mut usize,

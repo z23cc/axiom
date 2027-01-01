@@ -38,7 +38,7 @@ fn is_made_of_words(ty: &TypeExpr, m: &Module, layout: &NativeTypeLayout) -> boo
 
 /// A row owns nothing: a container would be gone with the function that made it, and nothing drops
 /// a value in a row. The direct backends, which have no `layout` here, keep one word for a column.
-pub(super) fn check_columns(m: &Module, layout: Option<&NativeTypeLayout>) -> Result<(), String> {
+pub fn check_columns(m: &Module, layout: Option<&NativeTypeLayout>) -> Result<(), String> {
     for t in definitions(m) {
         for field in &t.fields {
             let (fits, holds) = match layout {
@@ -64,7 +64,7 @@ pub(super) fn check_columns(m: &Module, layout: Option<&NativeTypeLayout>) -> Re
 
 // The normal key includes referenced definitions but an unrelated table can
 // shift a dense ID too. Keep disk and incremental caches on the same key.
-pub(super) fn codegen_keys(m: &Module, pure: impl Fn(&str) -> bool) -> Vec<FnKey<'_>> {
+pub fn codegen_keys(m: &Module, pure: impl Fn(&str) -> bool) -> Vec<FnKey<'_>> {
     let mut keys = fn_key::codegen_keys(m, pure);
     let mut names = Vec::new();
     for t in definitions(m) {
@@ -83,15 +83,15 @@ pub(super) fn codegen_keys(m: &Module, pure: impl Fn(&str) -> bool) -> Vec<FnKey
 }
 
 #[derive(Clone)]
-pub(super) struct Tables(Arc<HashMap<String, (u64, TableDef)>>);
+pub struct Tables(Arc<HashMap<String, (u64, TableDef)>>);
 
 #[derive(Clone, Copy)]
-pub(crate) enum Word {
+pub enum Word {
     Imm(u64),
     Val(ValueId),
 }
 
-pub(crate) struct TableCall {
+pub struct TableCall {
     pub symbol: &'static str,
     pub args: Vec<Word>,
     // If present, a pointer to this stack buffer is the final argument.
@@ -102,7 +102,7 @@ impl Tables {
     // Detached HTTP workers cannot borrow the JIT entry's table set. Functions
     // taking a code address always go through the full JIT linker, including
     // daemon cache misses. Inspect the resolved handlers before relocation.
-    pub(super) fn check_jit_handlers(
+    pub fn check_jit_handlers(
         &self,
         module: &Module,
         addresses: &[(usize, String)],
@@ -168,7 +168,7 @@ impl Tables {
         Ok(())
     }
 
-    pub(super) fn new(m: &Module) -> Result<Self, String> {
+    pub fn new(m: &Module) -> Result<Self, String> {
         check_columns(m, None)?;
         let mut tables = HashMap::new();
         for (id, t) in definitions(m).enumerate() {
@@ -177,7 +177,7 @@ impl Tables {
         Ok(Self(Arc::new(tables)))
     }
 
-    pub(super) fn plan(&self, op: &SsaTableOp) -> Result<TableCall, String> {
+    pub fn plan(&self, op: &SsaTableOp) -> Result<TableCall, String> {
         use SsaTableOp::*;
         use Word::*;
         let name = match op {

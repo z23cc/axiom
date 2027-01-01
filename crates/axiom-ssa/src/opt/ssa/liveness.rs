@@ -21,7 +21,7 @@ fn members(set: &Set) -> impl Iterator<Item = ValueId> + '_ {
     })
 }
 
-pub(crate) struct LiveRanges<'a> {
+pub struct LiveRanges<'a> {
     ssa: &'a SsaFn,
     rpo: &'a [BlockId],
     /// Comparisons that the emitter computes where they are used.
@@ -33,7 +33,7 @@ pub(crate) struct LiveRanges<'a> {
 }
 
 impl<'a> LiveRanges<'a> {
-    pub(crate) fn new(
+    pub fn new(
         ssa: &'a SsaFn,
         rpo: &'a [BlockId],
         fused: &'a BTreeSet<ValueId>,
@@ -153,12 +153,12 @@ impl<'a> LiveRanges<'a> {
     /// The first and the last position of each value that needs a location, with the blocks one after
     /// the other in `rpo`. A definition comes before all its uses in this order. The phis of a block
     /// are defined at its start, and all parameters at 0.
-    pub(crate) fn intervals(&self) -> BTreeMap<ValueId, (usize, usize)> {
+    pub fn intervals(&self) -> BTreeMap<ValueId, (usize, usize)> {
         self.intervals_with_positions(|_, _| {})
     }
 
     /// Report instruction positions in the same coordinate system as the intervals.
-    pub(crate) fn intervals_with_positions(
+    pub fn intervals_with_positions(
         &self,
         mut visit: impl FnMut(&SsaInst, usize),
     ) -> BTreeMap<ValueId, (usize, usize)> {
@@ -195,7 +195,7 @@ impl<'a> LiveRanges<'a> {
 
     /// The values that can have the location of a loop variable, each with the phi of that
     /// variable: they are what the variable becomes in the next round.
-    pub(crate) fn in_place_updates(
+    pub fn in_place_updates(
         &self,
         loops: &[(BlockId, BlockId, BTreeSet<BlockId>)],
     ) -> BTreeMap<ValueId, ValueId> {
@@ -246,7 +246,7 @@ impl<'a> LiveRanges<'a> {
     }
 
     /// Panics if two values that are live at the same time have the same location.
-    pub(crate) fn check<L: Copy + Debug + Eq + Hash>(&self, location: impl Fn(ValueId) -> L) {
+    pub fn check<L: Copy + Debug + Eq + Hash>(&self, location: impl Fn(ValueId) -> L) {
         for &b in self.rpo {
             let bb = &self.ssa.blocks[b];
             let mut live = self.live_out[b].clone();
