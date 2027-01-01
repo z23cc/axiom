@@ -100,7 +100,7 @@ pub(in super::super) fn infer(
     let facts = |n: &str| {
         vec![
             format!("{ids}.len() == {n}"),
-            format!("Range.new(0, {ids}.len()).all(|{k}| {ids}[{k}] < {n})"),
+            format!("(0..{ids}.len()).all(|{k}| {ids}[{k}] < {n})"),
             format!(
                 "{ids}.filter(|{k}| {k} == {key}).count() == (if {key} < {n} {{ 1 }} else {{ 0 }})"
             ),
@@ -113,7 +113,7 @@ pub(in super::super) fn infer(
     };
     let prefix = |guard: &str| {
         format!(
-            "Range.new(1, {ids}.len()).all(|{k}| {guard} || {})",
+            "(1..{ids}.len()).all(|{k}| {guard} || {})",
             order(&format!("{k} - 1"), k)
         )
     };

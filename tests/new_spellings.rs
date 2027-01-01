@@ -20,8 +20,16 @@ fn assert_new(what: &str, code: &str) {
     );
     // No rule of the parser knows these yet, because they need types.
     for old in [
-        "Str.len(", "Str.eq(", "Str.concat(", "Str.join(", "Str.byte_at(", "Str.slice(",
-        ".view()", "Vec.new", "> .new()", "Option<u64>.",
+        "Str.len(",
+        "Str.eq(",
+        "Str.concat(",
+        "Str.join(",
+        "Str.byte_at(",
+        "Str.slice(",
+        ".view()",
+        "Vec.new",
+        "> .new()",
+        "Option<u64>.",
     ] {
         assert!(!text.contains(old), "{what} has `{old}`:\n{text}");
     }

@@ -572,8 +572,7 @@ fn end_if(out: &mut String, before: &Stmt, next: &str) {
     let has_value = else_blk
         .as_ref()
         .is_some_and(|b| b.tail.is_some() || then_blk.tail.is_some());
-    let goes_on =
-        next.starts_with('?') || has_value && next.starts_with(['-', '(', '[', '|']);
+    let goes_on = next.starts_with('?') || has_value && next.starts_with(['-', '(', '[', '|']);
     if goes_on {
         out.insert(out.len() - 1, ';');
     }
@@ -919,7 +918,10 @@ fn expr_at(e: &Expr, level: usize) -> String {
         Expr::StructLit { name, fields, .. }
             if (2..=4).contains(&fields.len())
                 && *name == format!("Tuple{}", fields.len())
-                && fields.iter().enumerate().all(|(nth, (k, _))| tuple_index(k) == Some(nth)) =>
+                && fields
+                    .iter()
+                    .enumerate()
+                    .all(|(nth, (k, _))| tuple_index(k) == Some(nth)) =>
         {
             let parts: Vec<String> = fields.iter().map(|(_, v)| expr_at(v, level)).collect();
             format!("({})", parts.join(", "))

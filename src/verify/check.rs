@@ -622,7 +622,7 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
                             "INVALID_DROP_IMPL",
                             &im.target_ty,
                             im.span,
-                            "Drop requires a unique impl for a struct with fn drop(self) -> unit"
+                            "Drop requires a unique impl for a struct with fn drop(self) and no result"
                                 .into(),
                             vec![],
                         );

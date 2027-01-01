@@ -159,7 +159,9 @@ fn limited(ty: Ty, value: Value, max: u64) -> String {
 /// `f"{a}{b}"`. The text of a literal needs no hole.
 fn joined(a: &str, b: &str) -> String {
     let part = |code: &str| {
-        let literal = code.strip_prefix('"').and_then(|text| text.strip_suffix('"'));
+        let literal = code
+            .strip_prefix('"')
+            .and_then(|text| text.strip_suffix('"'));
         match literal {
             Some(text) if !text.contains(['"', '\\', '{', '}']) => text.to_string(),
             _ => format!("{{{}}}", code.replace('\\', r"\\").replace('"', r#"\""#)),
@@ -284,10 +286,8 @@ impl Generator<'_> {
                     let s = self.expr(scope, Ty::Str, inner);
                     // The checker refuses `x.len()` for the parameter of `let g = |x| ..`, whose
                     // type it does not know.
-                    let is_param = matches!(
-                        scope.get(&s.code),
-                        Some(Name::Var { is_param: true, .. })
-                    );
+                    let is_param =
+                        matches!(scope.get(&s.code), Some(Name::Var { is_param: true, .. }));
                     let code = match is_param {
                         true => format!("f\"{{{}}}\".len()", s.code),
                         false => format!("{}.len()", s.code),
