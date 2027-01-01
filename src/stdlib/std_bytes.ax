@@ -189,7 +189,7 @@ impl Bytes {
         let mut i: u64 = from;
         while i < n {
             if self.data.get(i) == want {
-                return i;
+                return I64.from_bits(i);
             }
             i = i + 1;
         }

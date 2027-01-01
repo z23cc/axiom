@@ -36,8 +36,9 @@ fn main() -> i64 uses { Console } {
     let bits: u64 = 18446744073709551609;
     let d: i64 = 2;
     Console.print(bits / 2, bits % 4, bits > 2);
-    Console.print(bits / d, bits % d, bits < d, d > bits);
-    Console.print(bits + d, d - bits, bits * d);
+    let same = I64.from_bits(bits);
+    Console.print(same / d, same % d, same < d, d > same);
+    Console.print(same + d, d - same, same * d);
     let neg = invert(7);
     Console.print(neg / 2, neg % 4, neg >> 1);
     let mut value: i64 = 1;

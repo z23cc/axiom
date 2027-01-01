@@ -95,7 +95,7 @@ cat > "$out/integers.ax" <<'AX'
 module integers
 fn f(i: i64) -> u64 { match i { -1 => 1, -9223372036854775808 => 2, 9223372036854775807 => 3, 0 | 7 => 4, _ => 5 } }
 fn j(n: u64, i: i64) -> i64 { let x = match n { 1 => 5, _ => i }; x }
-fn g(n: u64, i: i64, u: u64) -> i64 { let x = match n { 1 => i, _ => u }; x }
+fn g(n: u64, i: i64, u: u64) -> i64 { let x = match n { 1 => i, _ => I64.from_bits(u) }; x }
 fn h(n: u64, i: i64) -> i64 { match n { 1 => i, _ => 0 - 7 } }
 fn k(n: u64, i: i64) -> i64 { let x = match n { 1 => i, _ => 0 - 7 }; x }
 fn add(n: u64, i: i64) -> i64 { i + match n { 1 => 2, _ => 0 - 7 } }
@@ -168,7 +168,7 @@ fn main() -> u64 uses { Console } {
 AX
 cat > "$out/options.ax" <<'AX'
 module options
-fn f(n: u64) -> Option<i64> { if n == 0 { return Option<i64>.None; } if n == 1 { return Some(-3); } new Option<i64>.Some { value: n } }
+fn f(n: u64) -> Option<i64> { if n == 0 { return Option<i64>.None; } if n == 1 { return Some(-3); } new Option<i64>.Some { value: I64.from_bits(n) } }
 fn b(n: u64) -> Option<bool> { if n == 0 { None } else { Some(n == 2) } }
 fn s(n: u64) -> Option<str> { match n { 0 => None, 1 => Some("x"), _ => Option<str>.None } }
 fn main() -> u64 uses { Console } {
@@ -181,7 +181,8 @@ fn main() -> u64 uses { Console } {
  let r = match f(1) { Some(v) => v, _ => 5 }; Console.print(r);
  let w = match f(1) { None => "n", Some(_) => "s" }; Console.print(w);
  let big: u64 = 18446744073709551615; let c = Some(big); Console.print(c.unwrap_or(1));
- Console.print(U64.from_bits(-1), U64.from_bits(r), I64.MAX, I64.MIN); 0 }
+ Console.print(U64.from_bits(-1), U64.from_bits(r), I64.MAX, I64.MIN);
+ Console.print(I64.from_bits(U64.MAX), I64.from_bits(big - 1), U64.from_bits(I64.from_bits(7))); 0 }
 AX
 cat > "$out/records.ax" <<'AX'
 module records
@@ -209,7 +210,7 @@ cat > "$out/results.ax" <<'AX'
 module results
 struct A { x: u64 } struct B { y: u64 }
 fn r(n: u64) -> Result<A, B> { if n == 0 { Ok(new A { x: 1 }) } else { Err(new B { y: 2 }) } }
-fn h(n: u64) -> i64 { match r(n) { Ok(a) => a.x, Err(b) => -5 } }
+fn h(n: u64) -> i64 { match r(n) { Ok(a) => I64.from_bits(a.x), Err(b) => -5 } }
 fn main() -> u64 uses { Console } { let v = match r(1) { Ok(a) => 3, _ => -4 }; Console.print(h(0), h(1), v);
  match r(0) { Ok(a) => Console.print("ok", a.x), Err(b) => Console.print("err", b.y) }; 0 }
 AX
@@ -235,6 +236,7 @@ no
 s
 18446744073709551615
 18446744073709551615 18446744073709551613 9223372036854775807 -9223372036854775808
+-1 -2 7
 [Axiom Stage-1 Native] 0
 TRACE
 cat > "$out/records.expected" <<'TRACE'
@@ -414,7 +416,7 @@ AX
 "$compiler" --verify-only "$out/fresh.ax" > /dev/null
 [ -z "${AXIOM:-}" ] || "$AXIOM" check "$out/fresh.ax" > /dev/null
 reject bits_of_u64 u64 'U64.from_bits(x)' \
-    3 'expected i64, found u64' TYPE_MISMATCH
+    3 'expected i64, found u64' SIGN_MISMATCH
 
 # Nothing may be proven that is false or has no meaning for the prover.
 unproven() {

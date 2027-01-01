@@ -29,6 +29,7 @@ pub(crate) use names::BUILT_IN;
 
 pub use arenas::{CallbackCapture, CaptureReport, FunctionCaptures, NamedCallback, capture_report};
 
+use self::expressions::is_literal_calculation;
 use crate::ast::*;
 use crate::fmt;
 use crate::opt::concurrent::collect_free_vars_expr;
@@ -410,6 +411,7 @@ fn check_module_linked(m: &Module, previous: Option<&Module>) -> CheckResult {
                 "CONCURRENT_",
                 "DATA_RACE_",
                 "IMMUTABLE_",
+                "CONTAINER_",
                 "UNSUPPORTED_MAP_KEY",
                 "UNDECLARED_EFFECT",
             ]
