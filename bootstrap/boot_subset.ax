@@ -16,7 +16,7 @@ import boot_state;
 //   75 &, 76 ^, 77 <<, 78 >>, 80 enum, 90 @gpu, 91 @server, 92 typestate, 93 take,
 //   94 audit, 95 declassify, 96 break, 97 continue, 99 the end, 182 durable, 200 old, 201 decreases,
 //   240 @client, 241 reactive, 242..245 f-string: its start, { and } of a hole, its end,
-//   270 in, 271 .., 272 test
+//   270 in, 271 .., 272 test, 273 :: (join_names makes one name of `a::b`)
 fn build_words()
     uses { Words }
 {
@@ -84,7 +84,7 @@ fn build_symbols()
     symbol("-=", 52);
     symbol("&&", 70);
     symbol("||", 71);
-    symbol("::", 98);
+    symbol("::", 273);
     symbol("..", 271);
     symbol("=>", 48);
     symbol("+%", 72);
