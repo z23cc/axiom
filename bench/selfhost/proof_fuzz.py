@@ -298,7 +298,7 @@ class Generator:
         if kind < 3:
             return self.call("I", scope, depth) or name
         # The type of the left operand is the one of the operation.
-        op = self.rng.choice("+-" if self.chance(0.95) else "*/%")
+        op = self.rng.choice("+-" if self.chance(0.5) else "*/%")
         left = name if self.chance(0.6) else f"({name} - {self.value_I(scope, depth - 1)})"
         return f"({left} {op} {self.value_I(scope, depth - 1)})"
 
@@ -843,13 +843,18 @@ class Small(Generator):
         return fn
 
     def signed(self, name):
-        """Sums and products near the ends of i64."""
+        """All operations near the ends of i64, and with divisors of both signs."""
         rng = self.rng
         fn, _ = self.start(name, "I", "II")
         names = [n for n, _, _ in fn.params]
         for _ in range(rng.randrange(1, 3)):
-            right = rng.choice([*names, literal("I", rng.randrange(-3, 4))])
-            fn.body.append(f"    let x{len(names)}: i64 = {rng.choice(names)} {rng.choice('++--*')} {right};")
+            right = rng.choice([*names, *names, literal("I", rng.randrange(-3, 4)), "(-1)"])
+            value = f"{rng.choice(names)} {rng.choice('+-*//%%')} {right}"
+            if rng.random() < 0.2:
+                value = f"-{rng.choice(names)}"
+            elif rng.random() < 0.2:
+                value = f"{names[0]} {rng.choice('//%')} {rng.choice([names[1], '(-1)'])}"
+            fn.body.append(f"    let x{len(names)}: i64 = {value};")
             names.append(f"x{len(names)}")
         fn.body.append(f"    {names[-1]}")
         return fn
@@ -952,7 +957,7 @@ def random_value(rng, ty):
     if ty == "U":
         return number()
     if ty == "I":
-        return rng.choice([-(2**63) + 1, 2**63 - 1]) if rng.random() < 0.07 else rng.randrange(-5, 6)
+        return rng.choice([-(2**63), 2**63 - 1]) if rng.random() < 0.07 else rng.randrange(-5, 6)
     if ty == "B":
         return rng.random() < 0.5
     if ty == "K":
@@ -984,7 +989,7 @@ def restrict(rng, name, ty, value, exact):
     if ty == "I":
         if exact:
             return [f"{name} == {literal('I', value)}"]
-        low, high = max(value - 3, -(2**63) + 1), min(value + 3, 2**63 - 1)
+        low, high = max(value - 3, -(2**63)), min(value + 3, 2**63 - 1)
         return [f"{name} >= {literal('I', low)}", f"{name} <= {literal('I', high)}"]
     if ty == "B":
         return [name if value else f"!{name}"]
@@ -1253,7 +1258,8 @@ class Case:
         if fn.small:
             args = [(a + [1, 2, 3])[:max(2, len(a))] if isinstance(a, list) else a for a in args]
             if fn.ret == "I" and self.rng.random() < 0.5:
-                args[0] = self.rng.choice([-(2**63) + 1, 2**63 - 2, 2**63 - 1])
+                args[0] = self.rng.choice([-(2**63), -(2**63), -(2**63) + 1, 2**63 - 2, 2**63 - 1])
+                args[1] = self.rng.choice([args[1], -1, 0])
         for (name, ty, _), i in zip(fn.params, range(len(args))):
             limit = fn.bounds.get(name) if ty == "U" else None
             if limit is not None and args[i] > limit:
@@ -1515,6 +1521,16 @@ class Case:
             other = " ".join(parts)
         now = counted(test, result[1 : 1 + result[0]], names)
         left = f"r.filter(|e| {test}).count()"
+        if rng.random() < 0.3:
+            # The prover knows that a count is in 0..=len, and not that it is less.
+            size = result[0]
+            right = f"{left} <= r.len()"
+            wrong = [f"{left} != {now}", f"{left} > r.len()"]
+            if now == size:
+                wrong.append(f"{left} < r.len()")
+            if now > 0:
+                wrong += [f"{left} + 1 <= {now}", f"{left} == 0"]
+            return rng.choice(wrong), right, f"{test} holds for {now} of {size}"
         right, first = "0", 0
         for (name, ty, taken), value in zip(fn.params, args):
             if ty == "V" and taken:

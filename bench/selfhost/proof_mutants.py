@@ -28,8 +28,12 @@ PROVER, CHECKER, LLVM = "boot_prover.ax", "boot_checker.ax", "boot_llvm.ax"
 # name: (file, function, snippet of it, replacement)
 MUTANTS = {
     # Arithmetic, definedness and control flow
-    "sum-too-large": (PROVER, "vc_open", '" 18446744073709551615)"', '" 18446744073709551616)"'),
-    "signed-too-large": (PROVER, "vc_open", '" 9223372036854775807)"', '" 9223372036854775809)"'),
+    "sum-too-large": (PROVER, "smt_in_range", '" 18446744073709551615)"', '" 18446744073709551616)"'),
+    "signed-too-large": (PROVER, "smt_in_range", '" 9223372036854775807)"', '" 9223372036854775809)"'),
+    "signed-quotient": (PROVER, "smt_signed_division", "(- (div (- x) y))", "(div x y)"),
+    "signed-remainder": (PROVER, "smt_signed_division", "(- (mod (- x) y))", "(mod x y)"),
+    "zero-divisor": (PROVER, "vc_open", "if op >= 43 {", "if op == 43 {"),
+    "quotient-of-minimum": (PROVER, "vc_open", "(op == 43 && ", "(op == 99 && "),
     "short-circuit": (PROVER, "vc_open", "op == 70, guard", "op == 71, guard"),
     "question-mark": (PROVER, "vc_open", "smt_ensures(fi);", 'Out.str("true");'),
     "index-at-length": (PROVER, "vc_open", '        Out.str("(< ");\n        smt_term(index);', '        Out.str("(<= ");\n        smt_term(index);'),
@@ -49,7 +53,7 @@ MUTANTS = {
     "push-length": (PROVER, "vc_push", '" 1) (store', '" 0) (store'),
     "new-vector-length": (PROVER, "smt_term", '"(mkvec 0 blank)"', '"(mkvec 1 blank)"'),
     "contradictory-elements": (PROVER, "smt_vec_sort", "(vdata v) i) 18446744073709551615)", "(vdata v) i) 9)"),
-    "count-of-nothing": (PROVER, "smt_count_functions", '") 0))', '") 1))'),
+    "count-range": (PROVER, "smt_count_functions", "(<= 0 x len) x 0)", "(< 0 x len) x 0)"),
     "count-after-set": (PROVER, "vc_counts", 'Out.str(" (-");', 'Out.str(" (* 0");'),
     "count-comparison": (PROVER, "same_predicate", "if AstNodes[p].a != AstNodes[q].a", "if k == 1 && AstNodes[p].a != AstNodes[q].a"),
     "count-operand": (PROVER, "smt_operands", 'smt_slot(" s", AstNodes[p].e);', 'Out.str(" 0");'),
