@@ -8,7 +8,8 @@ For each random function the script
 * takes an input with the result y, restricts `requires` to it or to a range around it, and asks
   for a proof that the result is not y. Such a proof is false,
 * asks for a proof of `true` for an input that stops the program. Such a proof is false too,
-* asks for proofs of random contracts, and runs each proved one on all inputs.
+* asks for proofs of random contracts, and runs each proved one on other inputs,
+* asks for proofs that calls meet a random `requires`, and runs each proved one too.
 
 A case depends only on --seed and its number, so `--only N` repeats it. Programs with a finding
 stay in the folder --keep. Exit code 1 means that there is at least one finding.
@@ -32,7 +33,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 U64 = 2**64
 SMALL = [0, 1, 1, 2, 2, 3, 3, 4, 5, 7, 9]
-EDGES = [2**32, 2**63 - 1, 2**63, U64 - 2, U64 - 1]
+EDGES = [2**32, 2**63 - 1, 2**63, U64 - 2, U64 - 1, U64 - 1]
 ROWS = 2
 CLAUSES = re.compile(r" (invariant|decreases) \{.*\} \{$")
 PRELUDE = """\
@@ -41,6 +42,8 @@ PRELUDE = """\
 struct S { a: u64, b: u64 }
 struct N { s: S, c: u64 }
 struct E { c: u64 }
+struct F { a: u64 }
+typestate D { On { a: u64, b: u64 }, Off { a: u64 }, End { a: u64, b: u64 } }
 fn stop(z: u64) -> u64 { 1 / z }
 """
 TYPES = {
@@ -52,6 +55,10 @@ TYPES = {
     "O": "Option<S>",
     "R": "Result<S, E>",
     "V": "Vec<u64>",
+    "K": "Key<T>",
+    "D": "D<On>",
+    "G": "D<End>",
+    "X": "D<End> | D<Off>",
 }
 
 
@@ -66,9 +73,12 @@ class Function:
         self.ensures = []
         self.bounds = {}
 
+    def has(self, ty):
+        return any(t == ty for _, t, _ in self.params)
+
     def text(self, requires=None, ensures=None, checked=False):
         params = ", ".join(
-            f"{'take ' if taken else ''}{name}: {TYPES[ty]}"
+            f"{'take ' if taken or ty == 'D' else ''}{name}: {TYPES[ty]}"
             for name, ty, taken in self.params
         )
         lines = [f"fn {self.name}({params}) -> {TYPES[self.ret]}"]
@@ -118,7 +128,7 @@ class Generator:
         return self.rng.random() < p
 
     def number(self):
-        return self.rng.choice(EDGES if self.chance(0.06) else SMALL)
+        return self.rng.choice(EDGES if self.chance(0.1) else SMALL)
 
     def pick(self, scope, ty, assigned=False):
         names = [n for n, t, m in scope if t == ty and (m or not assigned)]
@@ -128,7 +138,7 @@ class Generator:
         return getattr(self, f"value_{ty}")(scope, depth)
 
     def call(self, ty, scope, depth):
-        found = [h for h in self.helpers if h.ret == ty]
+        found = [h for h in self.helpers if h.ret == ty and not h.has("D")]
         if not found or self.in_loop_condition:
             return None
         helper = self.rng.choice(found)
@@ -156,9 +166,19 @@ class Generator:
             nested = self.pick(scope, "N")
             if nested:
                 options += [f"{nested}.{rng.choice(['s.a', 's.b', 'c'])}"] * 3
+            state = self.pick(scope, self.rng.choice("DG"))
+            if state:
+                options += [f"{state}.{rng.choice('ab')}"] * 3
+            closed = self.pick(scope, "F")
+            if closed:
+                options += [f"{closed}.a"] * 4
             vector = self.pick(scope, "V")
             if vector:
                 options += [f"{vector}.len()"]
+            if self.visits and self.chance(0.4):
+                index, vector = rng.choice(self.visits)
+                if any(n == vector for n, _, _ in scope) and any(n == index for n, _, _ in scope):
+                    return f"{vector}[{index}]"
             return rng.choice(options)
         kind = rng.randrange(20)
         if kind < 8:
@@ -192,6 +212,9 @@ class Generator:
         return self.value_U(scope, depth - 1)
 
     def key(self, scope, depth, table="T"):
+        key = self.pick(scope, "K")
+        if key and table == "T" and self.chance(0.7):
+            return key
         if self.chance(0.4):
             return str(self.rng.randrange(ROWS))
         return f"{self.value_U(scope, depth - 1)} % {table}.len()"
@@ -201,8 +224,24 @@ class Generator:
         return f"{table}[{self.key(scope, depth, table)}].{column}"
 
     def match(self, ty, scope, depth):
-        """Both arms can use the same name, which hides one of the function."""
-        if self.chance(0.5):
+        union = self.pick(scope, "X")
+        if union and self.chance(0.6):
+            name = self.fresh("p")
+            arms = [
+                f"D.{state} as {name} => {self.value(ty, scope + [(name, kind, False)], depth - 1)}"
+                for state, kind in (("End", "G"), ("Off", "F"))
+            ]
+        elif self.exotic and self.chance(0.5):
+            subject = self.value_U(scope, 0)
+            values = self.rng.sample([0, 1, 2, 3, 4, 5], 3)
+            arms = [
+                f"{values[0]} | {values[1]} => {self.value(ty, scope, depth - 1)}",
+                f"{values[2]} => {self.value(ty, scope, depth - 1)}",
+                f"_ => {self.value(ty, scope, depth - 1)}",
+            ]
+            return f"(match {subject} {{ {', '.join(arms)} }})"
+        elif self.chance(0.5):
+            union = None
             subject = self.pick(scope, "O") or self.call("O", scope, depth)
             if subject is None:
                 return None
@@ -210,6 +249,7 @@ class Generator:
             some = self.value(ty, scope + [(name, "S", False)], depth - 1)
             arms = [f"Some({name}) => {some}", f"None => {self.value(ty, scope, depth - 1)}"]
         else:
+            union = None
             subject = self.pick(scope, "R") or self.call("R", scope, depth)
             if subject is None:
                 return None
@@ -219,7 +259,7 @@ class Generator:
             arms = [f"Ok({name}) => {good}", f"Err({name}) => {bad}"]
         if self.chance(0.3):
             arms.reverse()
-        return f"(match {subject} {{ {', '.join(arms)} }})"
+        return f"(match {union or subject} {{ {', '.join(arms)} }})"
 
     def value_I(self, scope, depth):
         name = self.pick(scope, "I")
@@ -244,7 +284,18 @@ class Generator:
             return name
         if depth <= 0:
             return f"{self.value_U(scope, 0)} {self.compare()} {self.value_U(scope, 0)}"
-        kind = self.rng.randrange(12)
+        kind = self.rng.randrange(14)
+        vector = self.pick(scope, "V")
+        if kind > 11 and vector:
+            # The left operand can make the right one defined, or do the opposite.
+            index, length = self.value_U(scope, 0), f"{vector}.len()"
+            if self.chance(0.7):
+                guard, op = self.rng.choice(
+                    [(f"{index} < {length}", "&&"), (f"{index} >= {length}", "||")]
+                )
+            else:
+                guard, op = f"{index} {self.compare()} {length}", self.rng.choice(["&&", "||"])
+            return f"({guard} {op} {vector}[{index}] {self.compare()} {self.value_U(scope, 0)})"
         if kind < 3:
             op = self.rng.choice(["&&", "||"])
             return f"({self.value_B(scope, depth - 1)} {op} {self.value_B(scope, depth - 1)})"
@@ -327,6 +378,47 @@ class Generator:
     def value_V(self, scope, depth):
         return self.taken
 
+    def value_K(self, scope, depth):
+        return self.pick(scope, "K")
+
+    def value_D(self, scope, depth):
+        return f"new D.On {{ a: {self.value_U(scope, depth - 1)}, b: {self.value_U(scope, depth - 1)} }}"
+
+    def value_G(self, scope, depth):
+        """The state that the function has moves into the new one."""
+        first = self.value_U(scope, depth - 1)
+        if self.state:
+            first = f"({self.state}.{self.rng.choice('ab')} {self.rng.choice(['+', '-', '+%'])} {first})"
+        return f"new D.End {{ a: {first}, b: {self.value_U(scope, depth - 1)} }}"
+
+    def value_X(self, scope, depth):
+        value = self.value_G(scope, depth)
+        if self.chance(0.5):
+            return value
+        return re.sub(r"D\.End (\{.*), b: .* \}$", r"D.Off \1 }", value)
+
+    def transition(self, scope, pad):
+        """A helper takes a state, which ends its name here."""
+        found = [h for h in self.helpers if h.has("D")]
+        if not found:
+            return []
+        helper, lines = self.rng.choice(found), []
+        args = [None if ty == "D" else self.value(ty, scope, 1) for _, ty, _ in helper.params]
+        if None in [a for a, (_, ty, _) in zip(args, helper.params) if ty != "D"]:
+            return []
+        state = self.state
+        if state is None:
+            state = self.fresh("d")
+            lines.append(f"{pad}let {state} = {self.value_D(scope, 1)};")
+        elif any(re.search(rf"\b{state}\b", a) for a in args if a):
+            return []
+        args = [a or f"take {state}" for a in args]
+        name = self.fresh("d")
+        lines.append(f"{pad}let {name} = {helper.name}({', '.join(args)});")
+        scope[:] = [v for v in scope if v[0] != state] + [(name, helper.ret, False)]
+        self.state = None
+        return lines
+
     def block(self, scope, depth, indent, loops):
         scope = list(scope)
         lines = []
@@ -338,6 +430,14 @@ class Generator:
         rng = self.rng
         pad = "    " * indent
         kind = rng.randrange(30)
+        if indent == 1 and self.chance(0.15):
+            lines = self.transition(scope, pad)
+            if lines:
+                return lines
+        if self.ret == "R" and loops == 0 and self.chance(0.2):
+            kind = 28
+        if self.taken and self.chance(0.2):
+            return self.change(scope, pad, loops)
         if kind < 7:
             ty = rng.choice("UUUUIBSNO")
             name = self.fresh()
@@ -367,17 +467,14 @@ class Generator:
                 lines.append(f"{pad}}} else {{")
                 lines += self.block(scope, depth - 1, indent + 1, loops)
             return lines + [f"{pad}}}"]
-        elif kind < 20 and depth > 0:
+        elif kind < 20 and depth > 0 and not self.linear:
             condition = self.value_B(scope, 1)
             result = self.value(self.ret, scope, 1)
             return [f"{pad}if {condition} {{ return {result}; }}"]
-        elif kind < 22 and depth > 0 and loops < 2:
+        elif kind < 22 and depth > 0 and loops < 2 and not self.linear:
             return self.loop(scope, depth, indent, loops)
-        elif kind < 25 and self.taken and (loops == 0 or self.chance(0.1)):
-            index = self.value_U(scope, 1)
-            if self.chance(0.7):
-                index = f"{index} % {self.taken}.len()"
-            return [f"{pad}{self.taken}.set({index}, {self.value_U(scope, 2)});"]
+        elif kind < 25 and self.taken:
+            return self.change(scope, pad, loops)
         elif kind < 28 and self.table and (loops == 0 or self.chance(0.1)):
             op = rng.choice(["=", "=", "+=", "-=", "+%="])
             if op == "=":
@@ -417,8 +514,34 @@ class Generator:
                 return [f"{pad}let {name} = {call}?;"]
         return []
 
+    def change(self, scope, pad, loops):
+        if (loops == 0 or self.can_push) and self.chance(0.4):
+            return [f"{pad}{self.taken}.push({self.value_U(scope, 2)});"]
+        index = self.value_U(scope, 1)
+        visits = [i for i, v in self.visits if v == self.taken and i in [n for n, _, _ in scope]]
+        if visits and self.chance(0.6):
+            index = self.rng.choice(visits)
+        elif self.chance(0.7):
+            index = f"{index} % {self.taken}.len()"
+        return [f"{pad}{self.taken}.set({index}, {self.value_U(scope, 2)});"]
+
+    def range_loop(self, scope, depth, indent, loops):
+        """Without a proof, but with the same result as in Rust."""
+        i = self.fresh("i")
+        pad = "    " * indent
+        ends = [f"{self.value_U(scope, 0)} % 5" for _ in range(2)]
+        old, self.can_push = self.can_push, self.can_push or loops == 0
+        body = self.block(scope + [(i, "U", False)], depth - 1, indent + 1, loops + 1)
+        self.can_push = old
+        if self.chance(0.4):
+            leave = self.rng.choice(["break", "continue"])
+            body.insert(self.rng.randrange(2) * len(body), f"{pad}    if {self.value_B(scope + [(i, 'U', False)], 1)} {{ {leave}; }}")
+        return [f"{pad}for {i} in {ends[0]}..{ends[1]} {{", *body, f"{pad}}}"]
+
     def loop(self, scope, depth, indent, loops):
         rng = self.rng
+        if self.exotic and self.chance(0.5):
+            return self.range_loop(scope, depth, indent, loops)
         pad = "    " * indent
         i = self.fresh("i")
         down = self.chance(0.2)
@@ -431,6 +554,11 @@ class Generator:
             n == bound and m for n, _, m in scope
         ):
             limit = bound
+        # A loop up to the length would never end if it pushed.
+        outer = self.can_push, self.visits
+        self.can_push = limit.isdigit() and (loops == 0 or self.can_push)
+        if vector and limit == f"{vector}.len()" and not down:
+            self.visits = self.visits + [(i, vector)]
         clauses = []
         if down:
             first, condition, step = limit, f"{i} > 0", f"{i} -= 1;"
@@ -440,36 +568,85 @@ class Generator:
             measure, fact = f"{limit} - {i}", f"{i} <= {limit}"
         if self.chance(0.3):
             clauses.append(f"decreases {{ {measure} }}")
-        if self.chance(0.35):
+        total, start = None, rng.choice([0, 0, 1, 3])
+        if self.chance(0.4):
+            # A wrong invariant is often one that only the first iteration meets.
+            total = self.fresh("x")
+            scope.append((total, "U", True))
+        if self.chance(0.45):
             facts = [fact]
+            if total and self.chance(0.7):
+                facts.append(f"{total} {rng.choice(['==', '<=', '>=', '<'])} {rng.choice([start, start, i, limit])}")
             name = self.pick(scope, "U", assigned=True)
             if name and self.chance(0.6):
                 facts.append(f"{name} {self.compare()} {rng.choice([i, limit, '0', '3'])}")
+            if self.taken and self.chance(0.7):
+                facts += self.vector_facts(i)
             clauses.append(f"invariant {{ {', '.join(facts)} }}")
         rng.shuffle(clauses)
         inner = list(scope) + [(i, "U", False)]
         body = self.block(inner, depth - 1, indent + 1, loops + 1)
+        if total:
+            body.append(f"{pad}    {total} {rng.choice(['+=', '+=', '='])} {self.value_U(inner, 1)};")
+        if self.taken and self.chance(0.4):
+            body += self.change(inner, f"{pad}    ", loops + 1)
+        if self.exotic and self.chance(0.4):
+            body.insert(0, f"{pad}    if {self.value_B(inner, 1)} {{ break; }}")
+        self.can_push, self.visits = outer
         step = f"{pad}    {step}"
         if down and self.chance(0.5):
             body.insert(0, step)
         else:
             body.append(step)
         lines = [
+            *([f"{pad}let mut {total}: u64 = {start};"] if total else []),
             f"{pad}let mut {i}: u64 = {first};",
             " ".join([f"{pad}while {condition}"] + clauses) + " {",
         ]
         scope.append((i, "U", False))
         return lines + body + [f"{pad}}}"]
 
+    def vector_facts(self, i):
+        v, rng = self.taken, self.rng
+        item = f"{v}[k] {self.compare()} {rng.choice(['k', '0', '3', i])}"
+        facts = [f"{v}.len() {rng.choice(['>', '>=', '=='])} {rng.choice([i, '0', '1', '2'])}"]
+        if self.chance(0.5):
+            facts.append(f"Range.new(0, {rng.choice([i, f'{v}.len()'])}).all(|k| k >= {v}.len() || {item})")
+        if v.startswith("v") and self.chance(0.6):
+            facts.append(
+                rng.choice(
+                    [
+                        f"{v}.len() == old({v}.len())",
+                        f"Range.new({i}, old({v}.len())).all(|k| k >= {v}.len() || {v}[k] == old({v}[k]))",
+                    ]
+                )
+            )
+        return facts
+
     def function(self, name, helper):
         rng = self.rng
         fn = Function(name)
+        self.exotic = self.chance(0.1)
+        self.can_push = False
+        self.visits = []
+        self.state = None
         self.in_loop_condition = False
         self.taken = None
         self.borrowed = set()
         self.table = fn.table = not helper and self.chance(0.3)
-        fn.ret = rng.choice("UUUIBSORVV" if helper else "UUUUIBSNORVV")
+        rets = "UUUIBSORRVVGX" if helper else "UUUUIBSNORRVVVGX"
+        fn.ret = rng.choice(rets + "".join(h.ret * 3 for h in self.helpers if h.ret in "RVGX"))
         scope = []
+        self.linear = fn.ret in "GX"
+        if self.linear:
+            self.state = self.fresh("d")
+            fn.params.append((self.state, "D", False))
+            scope.append((self.state, "D", False))
+        if self.table:
+            for _ in range(rng.randrange(0, 3)):
+                param = self.fresh("q")
+                fn.params.append((param, "K", False))
+                scope.append((param, "K", False))
         for _ in range(rng.randrange(1, 4)):
             ty = rng.choice("UUUUIBSNO")
             param = self.fresh("a")
@@ -477,13 +654,18 @@ class Generator:
             scope.append((param, ty, False))
         if fn.ret == "V" or self.chance(0.3):
             param = self.fresh("v")
-            taken = fn.ret == "V" or (not helper and self.chance(0.4))
+            new = fn.ret == "V" and self.chance(0.3)
+            taken = not new and (fn.ret == "V" or (not helper and self.chance(0.4)))
             fn.params.append((param, "V", taken))
             scope.append((param, "V", False))
             if taken:
                 self.taken = param
             else:
                 self.borrowed.add(param)
+            if new:
+                self.taken = self.fresh("w")
+                scope.append((self.taken, "V", False))
+                fn.body.append(f"    let mut {self.taken} = Vec.new();")
         self.ret = fn.ret
         for _ in range(rng.randrange(0, 3) if helper else rng.randrange(1, 6)):
             fn.body += self.statement(scope, 1 if helper else 2, 1, 0)
@@ -509,6 +691,12 @@ def observations(ty):
             "(match {r} { Ok(p) => p.a, Err(p) => p.c })",
             "(match {r} { Ok(p) => p.b, Err(p) => 0 })",
         ],
+        "G": ["{r}.a", "{r}.b"],
+        "X": [
+            "(match {r} { D.End as p => 1, D.Off as p => 0 })",
+            "(match {r} { D.End as p => p.a, D.Off as p => p.a })",
+            "(match {r} { D.End as p => p.b, D.Off as p => 0 })",
+        ],
         "V": [
             "{r}.len()",
             "(if {r}.len() > 0 { {r}.get(0) } else { 0 })",
@@ -530,6 +718,10 @@ def literal(ty, value):
         return str(value) if value >= 0 else f"(-{-value})"
     if ty == "B":
         return "true" if value else "false"
+    if ty == "K":
+        return f"q{value}"
+    if ty == "D":
+        return f"new D.On {{ a: {value[0]}, b: {value[1]} }}"
     if ty == "S":
         return f"new S {{ a: {value[0]}, b: {value[1]} }}"
     if ty == "N":
@@ -549,7 +741,9 @@ def random_value(rng, ty):
         return rng.choice([-(2**63) + 1, 2**63 - 1]) if rng.random() < 0.07 else rng.randrange(-5, 6)
     if ty == "B":
         return rng.random() < 0.5
-    if ty == "S":
+    if ty == "K":
+        return rng.randrange(ROWS)
+    if ty in "SD":
         return (number(), number())
     if ty == "N":
         return ((number(), number()), number())
@@ -580,7 +774,9 @@ def restrict(rng, name, ty, value, exact):
         return [f"{name} >= {literal('I', low)}", f"{name} <= {literal('I', high)}"]
     if ty == "B":
         return [name if value else f"!{name}"]
-    if ty == "S":
+    if ty == "K":
+        return [f"{name} < T.len()"]
+    if ty in "SD":
         return near(rng, f"{name}.a", value[0], exact) + near(rng, f"{name}.b", value[1], exact)
     if ty == "N":
         return restrict(rng, f"{name}.s", "S", value[0], exact) + near(
@@ -654,12 +850,16 @@ class Case:
     @staticmethod
     def checkers(fn):
         """The contract as two functions, which read the vectors as they were before the call."""
-        params = ", ".join(f"{name}: {TYPES[ty]}" for name, ty, _ in fn.params)
-        promise = re.sub(r"\bold\(", "(", " && ".join(f"({e})" for e in fn.ensures))
+        # A state can move only once, so its fields come as a struct.
+        types = {**TYPES, "D": "S", "G": "S", "X": "Result<S, F>"}
+        params = ", ".join(f"{name}: {types[ty]}" for name, ty, _ in fn.params)
+        promise = re.sub(r"\bold\(", "(", " && ".join(f"({e})" for e in fn.ensures) or "true")
         before = " && ".join(f"({c})" for c in fn.requires) or "true"
         return [
             f"fn meets({params}) -> bool {{ {before} }}",
-            f"fn holds(r: {TYPES[fn.ret]}, {params}) -> bool {{ {promise} }}",
+            f"fn holds(r: {types[fn.ret]}, {params}) -> bool {{ "
+            + promise.replace("D.End as p", "Ok(p)").replace("D.Off as p", "Err(p)")
+            + " }",
         ]
 
     def main_program(self, functions, calls, proved=False):
@@ -667,11 +867,10 @@ class Case:
         lines += [f.text(checked=f is not functions[-1] or proved) for f in functions]
         if proved:
             lines += self.checkers(functions[-1])
-        lines += ["@server fn rows() uses { T, W } {"]
-        for _ in range(ROWS):
-            lines += ["    let _t = T.insert(0, 0);", "    let _w = W.insert(0);"]
-        lines += ["}", "fn main() -> u64 uses { Console, Io, T, W } {"]
-        lines += ["    let from = Str.to_u64(Io.arg(1));", "    rows();"]
+        lines += ["fn main() -> u64 uses { Console, Io, T, W } {"]
+        lines += ["    let from = Str.to_u64(Io.arg(1));"]
+        for i in range(ROWS):
+            lines += [f"    let q{i} = T.insert(0, 0);", f"    let _w{i} = W.insert(0);"]
         for at, (fn, args, cells) in enumerate(calls):
             lines.append(f"    if from <= {at} {{")
             lines += [f"        {c} = {v};" for c, v in zip(CELLS, cells)]
@@ -684,6 +883,10 @@ class Case:
                     lines += [f"        b.push({item});" for item in value]
                     names.append("b")
                     continue
+                if ty == "D":
+                    lines.append(f"        let s = {text};")
+                    names.append("take s")
+                    continue
                 if proved and ty == "V":
                     lines.append("        let mut c = Vec.new();")
                     lines += [f"        c.push({item});" for item in value]
@@ -695,13 +898,25 @@ class Case:
                 names.append(text)
             pad = "        "
             if proved:
-                given = ", ".join("c" if n.startswith("take ") else n for n in names)
+                given = ", ".join(
+                    literal("S", value) if ty == "D" else "c" if name.startswith("take ") else name
+                    for name, value, (_, ty, _) in zip(names, args, fn.params)
+                )
                 lines.append(f"{pad}if meets({given}) {{")
             lines.append(f"{pad}let r = {fn.name}({', '.join(names)});")
             seen = [o.replace("{r}", "r") for o in observations(fn.ret)] + CELLS
             lines.append(f"        Console.print({at}, {', '.join(seen)});")
             if proved:
-                lines.append(f"{pad}if !holds(r, {given}) {{ Console.print(\"BROKEN\", {at}); }}")
+                result = {
+                    "G": "new S { a: r.a, b: r.b }",
+                    "X": "x",
+                }.get(fn.ret, "r")
+                if fn.ret == "X":
+                    lines.append(
+                        f"{pad}let x: Result<S, F> = match r {{ D.End as p => Ok(new S {{ a: p.a, b: p.b }}), "
+                        "D.Off as p => Err(new F { a: p.a }) };"
+                    )
+                lines.append(f"{pad}if !holds({result}, {given}) {{ Console.print(\"BROKEN\", {at}); }}")
                 lines.append(f"{pad}}} else {{ Console.print({at}, 0); }}")
             lines.append("    }")
         return "\n".join(lines + ["    0", "}"]) + "\n"
@@ -789,6 +1004,8 @@ class Case:
         if results is None:
             return self
         self.stats["programs"] += 1
+        for _ in range(4):
+            self.attack_call(make)
         before = "".join(f.text(f.requires, f.ensures) for f in functions[:-1])
         for call, result in zip(calls, results):
             if call[0] is fn:
@@ -844,8 +1061,10 @@ class Case:
         compare = ["==", "!=", "<", "<=", ">", ">="]
         if vectors and rng.random() < 0.5:
             name, taken = rng.choice(vectors)
-            item = f"old({name}[k])" if taken else f"{name}[k]"
-            count = f"old({name}.len())" if taken else f"{name}.len()"
+            # Without `old`, a taken vector has the value that it has at the end.
+            before = taken and rng.random() < 0.7
+            item = f"old({name}[k])" if before else f"{name}[k]"
+            count = f"old({name}.len())" if before else f"{name}.len()"
             inputs += [count, count]
             left = item
             if fn.ret == "V":
@@ -874,6 +1093,11 @@ class Case:
         return text
 
     def check_contract(self, fn, before, program):
+        taken = [name for name, _, taken in fn.params if taken]
+        bare = re.sub(r"\bold\([^()]*(\[[^\]]*\]|\([^()]*\))?\)", "", " ".join(fn.ensures))
+        if any(re.search(rf"\b{name}\b", bare) for name in taken):
+            # No caller sees what is left of a taken vector, but the proof of `f` can use it.
+            return
         calls = [self.input(fn) for _ in range(12)]
         results = self.run(self.main_program([*before, fn], calls, True), len(calls))
         if results is None:
@@ -885,6 +1109,62 @@ class Case:
                 "false-proof", program, f"inputs {[c[1] for c in calls]}\nresults {results}\n{out}"
             )
 
+    def attack_call(self, make):
+        """A caller without `ensures` still has to meet the `requires` of its callee."""
+        rng = self.rng
+        caller, callee = Function("c"), Function("p")
+        make.helpers, make.table, make.exotic, make.state = [], False, False, None
+        make.taken, make.borrowed, make.visits = None, set(), []
+        for fn in (caller, callee):
+            for _ in range(rng.randrange(1, 4)):
+                ty = rng.choice("UUUUVS")
+                name = make.fresh("v" if ty == "V" else "a")
+                fn.params.append((name, ty, False))
+        scope = [(name, ty, False) for name, ty, _ in callee.params]
+        callee.requires = [make.value_B(scope, 1) for _ in range(rng.choice([1, 1, 2]))]
+        scope = [(name, ty, False) for name, ty, _ in caller.params]
+        caller.bounds = {n: rng.choice([1, 3, 9]) for n, ty, _ in caller.params if ty == "U"}
+        caller.requires = [f"{name} <= {limit}" for name, limit in caller.bounds.items()]
+        if rng.random() < 0.5:
+            caller.requires.append(make.value_B(scope, 1))
+        for _ in range(rng.randrange(3)):
+            name = make.fresh()
+            value = str(rng.choice(SMALL)) if rng.random() < 0.6 else make.value_U(scope, 1)
+            caller.body.append(f"    let {name} = {value};")
+            scope.append((name, "U", False))
+        if rng.random() < 0.3:
+            name = make.fresh("v")
+            caller.body.append(f"    let {name} = {literal('V', [rng.choice(SMALL) for _ in range(3)])};")
+            scope += [(name, "V", False)] * 2
+        args = [make.value(ty, scope, 1) if ty != "V" else make.pick(scope, "V") for _, ty, _ in callee.params]
+        if None in args:
+            return
+        call = f"p({', '.join(args)})"
+        if rng.random() < 0.3:
+            caller.body += [f"    if {make.value_B(scope, 1)} {{ return 1; }}", f"    {call}"]
+        elif rng.random() < 0.3:
+            caller.body.append(f"    if {make.value_B(scope, 1)} {{ {call} }} else {{ 2 }}")
+        else:
+            caller.body.append(f"    {call}")
+        callee.body = ["    0"]
+        texts = [callee.text(callee.requires), caller.text(caller.requires)]
+        program = "\n".join(["module case", PRELUDE, *texts, "fn main() -> u64 { 0 }"]) + "\n"
+        self.stats["calls with a requires"] += 1
+        if not self.proves(program):
+            return
+        # The callee returns this number for what it must never see.
+        callee.body = [f"    if {' && '.join(f'({c})' for c in callee.requires)} {{ 0 }} else {{ 7777 }}"]
+        callee.requires = []
+        caller.body = [line.replace("return 1;", "return 0;").replace("{ 2 }", "{ 0 }") for line in caller.body]
+        calls = [self.input(caller) for _ in range(12)]
+        results = self.run(self.main_program([callee, caller], calls, True), len(calls))
+        if results is None:
+            return
+        self.stats["calls checked by runs"] += 1
+        # Another operation of the caller can stop it, but the callee must not see a wrong argument.
+        if any(result and result[0] == 7777 for result in results):
+            self.report("false-proof", program, f"inputs {[c[1] for c in calls]}\nresults {results}")
+
     def attack(self, before, fn, call, result):
         rng = self.rng
         _, args, cells = call
@@ -892,8 +1172,15 @@ class Case:
             requires = []
             for (name, ty, _), value in zip(fn.params, args):
                 requires += restrict(rng, name, ty, value, exact)
+            keys = [(n, v) for (n, ty, _), v in zip(fn.params, args) if ty == "K"]
             if fn.table:
                 requires += [f"T.len() == {ROWS}", f"W.len() == {ROWS}"]
+                for key, row in keys:
+                    for at, column in enumerate("an"):
+                        requires += near(rng, f"T[{key}].{column}", cells[2 * row + at], exact)
+                if len(keys) == 2:
+                    same = keys[0][1] == keys[1][1]
+                    requires.append(f"{keys[0][0]} {'==' if same else '!='} {keys[1][0]}")
                 for cell, value in zip(CELLS, cells):
                     requires += near(rng, cell, value, exact)
             guard = ""
@@ -906,7 +1193,10 @@ class Case:
             terms = [o.replace("{r}", "r") for o in observations(fn.ret)]
             seen = list(zip(terms, result))
             if fn.table:
-                seen += list(zip(CELLS, result[len(terms):]))
+                after = result[len(terms):]
+                seen += list(zip(CELLS, after))
+                for key, row in keys:
+                    seen += [(f"T[{key}].{c}", after[2 * row + at]) for at, c in enumerate("an")] * 2
             term, value = rng.choice(seen)
             shown = literal("I", value)
             extra = ""
@@ -925,6 +1215,8 @@ class Case:
     def entry_values(fn, args, cells):
         found = [(f"old({c})", v) for c, v in zip(CELLS, cells)] if fn.table else []
         for (name, ty, taken), value in zip(fn.params, args):
+            if ty == "K":
+                found += [(f"old(T[{name}].{c})", cells[2 * value + at]) for at, c in enumerate("an")]
             if taken:
                 found.append((f"old({name}.len())", len(value)))
                 found += [(f"old({name}.get({i}))", item) for i, item in enumerate(value)]
@@ -935,7 +1227,7 @@ class Case:
         rng = random.Random(0)
         facts = []
         for (name, ty, taken), value in zip(fn.params, args):
-            if not taken:
+            if not taken and ty != "K":
                 facts += restrict(rng, name, ty, value, True)
         for old, value in self.entry_values(fn, args, cells):
             if ".get(" in old:
