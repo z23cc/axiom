@@ -202,6 +202,16 @@ AX
 sorted sort_check/four network
 sorted insertion_check/sort insertion
 
+cat examples/insertion_check/argsort.ax - > "$out/argsort.ax" <<'AX'
+fn main() -> u64 {
+    let v = [30, 10, 20, 10];
+    let ids = argsort(v);
+    ids.get(0) * 1000 + ids.get(1) * 100 + ids.get(2) * 10 + ids.get(3)
+}
+AX
+echo '[Axiom Stage-1 Native] 1320' > "$out/argsort.expected"
+run argsort
+
 reject() {
     cat "$out/common" - > "$out/$1.ax" <<AX
 $2
@@ -375,11 +385,13 @@ proof unproven "$owned |r| { r == 9 } { let n = spoil(take v); n }"
 proof unproven "$owned |r| { v.get(0) == 5 } { spoil(take v) }"
 proof unproven "$owned |r| { v.len() == old(v.len()) } { spoil(take v) }"
 proof unproven 'fn f(take v: Vec<u64>) -> u64 ensures |r| { r == 1 } { let w = put(take v, 1); w.get(0) }'
-proof unproven "$lent { v.get(0) == old(v.get(0)) } {
+proof false "$lent { v.get(0) == old(v.get(0)) } {
     let mut i: u64 = 0; while i < x invariant { i <= x } { v.set(0, i); i += 1; } }"
 proof unproven 'fn one(mut v: Vec<u64>) requires { v.len() > 0 } ensures { v.get(0) == 1 } { v.set(0, 1); }
 fn f(mut v: Vec<u64>) -> u64 requires { v.len() > 0 } ensures |r| { r == old(v.get(0)) } { one(mut v); v.get(0) }'
-proof unsupported "$owned |r| { r == 1 + old(v.len()) } { v.push(1); v.len() }"
+proof proved "$owned |r| { r == 1 + old(v.len()) } { v.push(1); v.len() }"
+proof false "$owned |r| { r == old(v.len()) } { v.push(1); v.len() }"
+proof unsupported "$owned |r| { r == old(v.len()) - 1 } { let n = v.pop(); v.len() }"
 
 # The entry value of a vector proves no precondition after the vector changed.
 strict() {
@@ -394,7 +406,7 @@ reject old_result 'fn f(take v: Vec<u64>) -> Vec<u64> ensures |r| { r.len() == o
     3 'did not exist at the start' OLD_OF_LOCAL
 reject old_range 'fn f(take v: Vec<u64>) -> Vec<u64> ensures |r| { Range.new(0, r.len()).all(|i| r[i] == old(r[i])) } { v }' \
     3 'did not exist at the start' OLD_OF_LOCAL
-reject old_body 'fn f(x: u64) -> u64 { old(x) }' 2 '`old` outside of `ensures`' OLD_OUTSIDE_CONTRACT
-reject old_requires 'fn f(x: u64) -> u64 requires { old(x) > 1 } { x }' 2 '`old` outside of `ensures`' accepted
+reject old_body 'fn f(x: u64) -> u64 { old(x) }' 2 '`old` outside of `ensures` and `invariant`' OLD_OUTSIDE_CONTRACT
+reject old_requires 'fn f(x: u64) -> u64 requires { old(x) > 1 } { x }' 2 '`old` outside of `ensures` and `invariant`' accepted
 
 echo 'PASS moved, lent and returned Vec<u64> values and proofs of their contracts'

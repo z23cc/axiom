@@ -431,7 +431,7 @@ fn parse_old() -> u64
 {
     let tok = bump();
     if State[0].pure_ctx != 1 {
-        refuse(tok, "`old` outside of `ensures` is not in the self-hosted subset");
+        refuse(tok, "`old` outside of `ensures` and `invariant` is not in the self-hosted subset");
     }
     let _lp = expect(30, "`(`");
     let first = AstNodes.len();
@@ -447,7 +447,7 @@ fn refuse_old(from: u64)
     let mut i = from;
     while i < AstNodes.len() {
         if AstNodes[i].kind == 200 {
-            refuse(AstNodes[i].tok, "`old` outside of `ensures` or inside of `old` is not in the self-hosted subset");
+            refuse(AstNodes[i].tok, "`old` outside of `ensures` and `invariant` or inside of `old` is not in the self-hosted subset");
         }
         i += 1;
     }
@@ -1316,7 +1316,10 @@ fn parse_let() -> u64
     if eat(35) {
         // Resolve local annotations after all struct declarations have been read.
         ty = expect(20, "a type");
-        if tok_is(ty, "Tainted") {
+        if tok_is(ty, "Vec") && peek_k() == 62 {
+            State[0].pos = ty;
+            let _vec = parse_vector_type();
+        } else if tok_is(ty, "Tainted") {
             // A small code would look like a token, which check_let reads again.
             let tainted = parse_tainted_type();
             if tainted != 19 {
@@ -1778,7 +1781,6 @@ fn parse_while(tok: u64) -> u64
     let mut inv: u64 = 0;
     let mut last: u64 = 0;
     let mut measure: u64 = 0;
-    let clauses = AstNodes.len();
     while peek_k() == 28 || peek_k() == 201 {
         let clause = bump();
         if Tokens[clause].kind == 201 {
@@ -1787,7 +1789,9 @@ fn parse_while(tok: u64) -> u64
             }
             let _lb = expect(32, "`{`");
             State[0].pure_ctx = 1;
+            let from = AstNodes.len();
             measure = parse_expr();
+            refuse_old(from);
             State[0].pure_ctx = 0;
             let _rb = expect(33, "`}` after a single measure");
         } else {
@@ -1806,7 +1810,6 @@ fn parse_while(tok: u64) -> u64
             }
         }
     }
-    refuse_old(clauses);
     let first = AstNodes.len();
     let nid = new_node(14, tok, cond, parse_block(0), inv);
     AstNodes[nid].e = first;

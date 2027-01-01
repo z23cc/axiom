@@ -47,6 +47,76 @@ unproven after_loop_wrong "$f ensures |r| { r.get(0) == 3 } { v.set(0, 3); let m
 unproven set_in_loop "$f ensures |r| { r.get(0) == old(v.get(0)) } { let mut i: u64 = 0; while i < n { v.set(0, i); i += 1; } v }"
 unproven write_in_loop '@server fn f(x: Key<A>, n: u64) uses { A } requires { x < A.len() } ensures { A[x].a == old(A[x].a) } { let mut i: u64 = 0; while i < n { A[x].a = i; i += 1; } }'
 
+# The head of a loop knows only the proved invariants of a vector that the loop changes.
+verified() {
+    "$compiler" --verify-only "$1" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
+}
+# Each edit breaks an example that must have a proof.
+edited() {
+    sed "$2" "examples/$1.ax" > "$out/edited.ax"
+    if cmp -s "examples/$1.ax" "$out/edited.ax"; then
+        echo "no change: $2" >&2
+        exit 1
+    fi
+    status=0
+    "$compiler" --verify-only "$out/edited.ax" > "$out/log" 2>&1 || status=$?
+    if [ "$status" -ne 5 ] || ! grep -Eq 'UNPROVEN|Proof FAILED' "$out/log"; then
+        echo "$1 with $2: expected no proof, got exit $status" >&2
+        cat "$out/log" >&2
+        exit 1
+    fi
+}
+verified examples/vector_scans/scans.ax
+copy='/^fn copy/,/^}/'
+edited vector_scans/scans "$copy s/while i < v.len() decreases { v.len() - i }/while i + 1 < v.len() decreases { v.len() - i }/"
+edited vector_scans/scans "$copy s/let mut i: u64 = 0/let mut i: u64 = 1/"
+edited vector_scans/scans "$copy s/r.len() == v.len()/r.len() + 1 == v.len()/"
+edited vector_scans/scans "$copy s/out.push(v.get(i))/out.push(i)/"
+edited vector_scans/scans "$copy s/k >= v.len() ||/k > v.len() ||/"
+edited vector_scans/scans "$copy s/        i += 1;/        out.push(0); i += 1;/"
+edited vector_scans/scans "$copy s/        i += 1;/        if i == 3 { out.set(0, 9); } i += 1;/"
+edited vector_scans/scans '/^fn maximum/,/^}/ s/v.get(i) > best/v.get(i) < best/'
+
+f='fn f(take v: Vec<u64>, n: u64) -> Vec<u64> requires { v.len() > 1 }'
+loop='let mut i: u64 = 0; while i < v.len()'
+proved fill_loop "$f ensures |r| { r.len() == old(v.len()), Range.new(0, r.len()).all(|k| r[k] == n) } {
+    $loop invariant { i <= v.len(), v.len() == old(v.len()), Range.new(0, i).all(|k| v[k] == n) } { v.set(i, n); i += 1; } v }"
+failed fill_short "$f ensures |r| { Range.new(0, r.len()).all(|k| r[k] == n) } {
+    $loop - 1 invariant { i < v.len(), Range.new(0, i).all(|k| v[k] == n) } { v.set(i, n); i += 1; } v }"
+failed stale_length "$f ensures |r| { r.len() == old(v.len()) } {
+    $loop invariant { i <= v.len() } { v.set(i, n); i += 1; } v }"
+failed stale_element "$f ensures |r| { r.get(1) == old(v.get(1)) } {
+    $loop invariant { i <= v.len(), v.len() == old(v.len()) } { v.set(i, n); i += 1; } v }"
+failed lost_push "$f ensures |r| { r.len() == old(v.len()) } {
+    let mut i: u64 = 0; while i < n invariant { i <= n, v.len() >= old(v.len()) } { v.push(i); i += 1; } v }"
+pushed='{ let mut i: u64 = 0; while i < n invariant { i <= n, v.len() == 2 + i, v.get(0) == old(v.get(0)) } { v.push(i); i += 1; } v }'
+g='fn f(take v: Vec<u64>, n: u64) -> Vec<u64> requires { v.len() == 2, n < 9 }'
+proved pushes "$g ensures |r| { r.len() == old(v.len()) + n, r.get(0) == old(v.get(0)) } $pushed"
+failed pushed_element "$g ensures |r| { r.get(r.len() - 1) < 9 } $pushed"
+failed inner_breaks_outer "$f ensures |r| { r.get(0) == n } { v.set(0, n);
+    $loop invariant { i <= v.len(), v.len() > 1, v.get(0) == n } {
+        let mut j: u64 = 0; while j < i invariant { j <= i, i < v.len(), v.len() > 1 } { v.set(j, j); j += 1; }
+        i += 1; } v }"
+proved inner_keeps_outer "$f ensures |r| { r.get(0) == n } { v.set(0, n);
+    $loop invariant { i <= v.len(), v.len() > 1, v.get(0) == n } {
+        let mut j: u64 = 0; while j < i invariant { j <= i, i < v.len(), v.len() > 1, v.get(0) == n } { v.set(j + 1, j); j += 1; }
+        i += 1; } v }"
+
+# Equal keys keep their order, and the inner loop must repair what it changes.
+verified examples/insertion_check/stability.ax
+edited insertion_check/stability 's/v.get(j - 1) > v.get(j)/v.get(j - 1) >= v.get(j)/'
+edited insertion_check/stability '/v.set(j, t);/d'
+edited insertion_check/stability 's/v.set(j, t);/v.set(j, v.get(j - 1));/'
+edited insertion_check/stability 's/p = if p == j { j - 1 }/p = if p == j { j }/'
+edited insertion_check/stability 's/j <= i, i < v.len(), v.len() == old(v.len()),/j <= i, i < v.len(),/'
+edited insertion_check/stability 's/decreases { j }/decreases { i }/'
+unproven popped "$f ensures |r| { r.len() > 1 } {
+    $loop invariant { i <= v.len(), v.len() > 1, v.len() == old(v.len()) } { v.pop(); i += 1; } v }"
+check old_local 3 'did not exist at the start' "$f ensures |r| { r.len() > 1 } {
+    $loop invariant { i <= v.len(), v.len() > 1, v[0] == old(v[i]) } { i += 1; } v }"
+check old_local_range 3 'did not exist at the start' "$f ensures |r| { r.len() > 1 } {
+    $loop invariant { i <= v.len(), v.len() > 1, Range.new(0, 1).all(|k| v[k] == old(v[i])) } { i += 1; } v }"
+
 # Two keys can be one row, and two tables never are.
 f='@server fn f(x: Key<A>, y: Key<A>) uses { A } requires { x < A.len(), y < A.len()'
 proved keys_differ "$f, x != y } ensures { A[x].a == 1 } { A[x].a = 1; A[y].a = 2; }"
