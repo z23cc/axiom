@@ -18,8 +18,8 @@ fn requires_distinguishes_user_parameters_named_like_tuple_temporaries() {
 
 #[test]
 fn generated_tuple_names_can_change_and_formatting_round_trips() {
-    let f = "fn f(p: (u64, u64)) -> u64 { let (a, b) = p; a }";
-    let g = "fn g(p: (u64, u64)) -> u64 { let (x, y) = p; y }";
+    let f = "pub fn f(p: (u64, u64)) -> u64 { let (a, b) = p; a }";
+    let g = "pub fn g(p: (u64, u64)) -> u64 { let (x, y) = p; y }";
     let old = format!("module m\n{f}\n{g}");
     let moved = format!("module m\n{g}\n{f}");
     let formatted = format_source(&old).unwrap();

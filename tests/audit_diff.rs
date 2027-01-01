@@ -344,11 +344,11 @@ fn a_change_that_no_approval_covers_passes() {
         ),
         (
             "an impl in two parts",
-            "struct A { x: u64 }
-             impl A { fn g(self) -> u64 { self.x } fn h(self) -> u64 { 1 } }",
-            "struct A { x: u64 }
-             impl A { fn g(self) -> u64 { self.x } }
-             impl A { fn h(self) -> u64 { 1 } }",
+            "pub struct A { x: u64 }
+             impl A { pub fn g(self) -> u64 { self.x } pub fn h(self) -> u64 { 1 } }",
+            "pub struct A { x: u64 }
+             impl A { pub fn g(self) -> u64 { self.x } }
+             impl A { pub fn h(self) -> u64 { 1 } }",
             (&[], &[]),
         ),
         (
@@ -372,9 +372,9 @@ fn a_change_that_no_approval_covers_passes() {
         // The parser names the tuple after its place in the file.
         (
             "a moved helper with a tuple",
-            "fn h(a: u64) -> u64 { let (x, y) = (a, 1); x }
+            "pub fn h(a: u64) -> u64 { let (x, y) = (a, 1); x }
              fn f(a: u64) -> u64 ensures |r| { r == h(a) } { a }",
-            "// moved\n\n\nfn h(a: u64) -> u64 { let (x, y) = (a, 1); x }
+            "// moved\n\n\npub fn h(a: u64) -> u64 { let (x, y) = (a, 1); x }
              fn f(a: u64) -> u64 ensures |r| { r == h(a) } { a }",
             (&[], &[]),
         ),

@@ -7,7 +7,6 @@ pub fn encode(f: &FnDef) -> Result<String, String> {
         || f.reactive
         || f.memo
         || f.fast_math
-        || f.is_priv
         || !f.type_params.is_empty()
         || !f.type_bounds.is_empty()
         || !f.uses.is_empty()
