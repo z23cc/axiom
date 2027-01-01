@@ -41,7 +41,7 @@ pub fn auto_fix_source(src: &str) -> Result<AutoFixReport, String> {
 
 /// `auto_fix_source` for the text `src` of the file of `program`. No other file changes.
 pub fn auto_fix(program: &Program, src: &str) -> Result<AutoFixReport, String> {
-    let (src, slips) = match parse_module(src) {
+    let (mut src, mut slips) = match parse_module(src) {
         Ok(_) => (src.to_string(), Vec::new()),
         Err(e) => normalize_ai_syntax(src).ok_or_else(|| {
             format!(
@@ -50,6 +50,12 @@ pub fn auto_fix(program: &Program, src: &str) -> Result<AutoFixReport, String> {
             )
         })?,
     };
+    // An old spelling is an error, so nothing else can be repaired before it.
+    if let Some(new) = program.respell(&src) {
+        src = new.text;
+        let fixes = new.applied.iter();
+        slips.extend(fixes.map(|(code, n)| format!("{code}: {n} place(s) in the new syntax")));
+    }
     let original = program.load(&src)?;
     // Functions that must keep their preconditions, since a caller does not meet a stronger one.
     let mut settled = BTreeSet::new();

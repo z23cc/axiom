@@ -173,7 +173,7 @@ fn a_row_ends_the_borrow_when_the_row_itself_changes() {
 #[test]
 fn an_element_inside_a_struct_of_the_map_ends_with_it() {
     let setup = "let mut m = Map<u64, H>.new(); let rows = [make(1)];
-        m.set(1, new H { rows, n: 1 });";
+        m[1] = new H { rows, n: 1 };";
     ends(
         setup,
         "let h = m.get(1); let r = h.rows[0]; m.get(1).rows.set(0, make(5)); read(r)",
@@ -423,7 +423,7 @@ fn a_while_condition_keeps_a_borrow_that_no_later_turn_reads() {
 #[test]
 fn a_par_for_does_not_move_an_element_read_before_it() {
     let setup = "let mut v = [make(1), make(2)]; let d = v[0];";
-    let turns = "par_for i in 0..2 { v.set(i, make(i + 5)); }";
+    let turns = "par_for i in 0..2 { v[i] = make(i + 5); }";
     let source = program(setup, &format!("let n = read(d); {turns} n"));
     for args in ALL {
         let (out, _) = cli(&source, args, 0);
@@ -448,11 +448,11 @@ fn a_program_that_follows_the_advice_runs() {
     keeps(MAP, new_name, &["drop 1", "use 2", "drop 2"], 2);
 
     let setup = "let mut v = [make(1)]; let mut t = 0;";
-    let turn = "for r in v { t += read(r); v.set(0, make(2)); } t";
+    let turn = "for r in v { t += read(r); v[0] = make(2); } t";
     let out = refused(&program(setup, turn), "DROP_EXPIRED_BORROW");
     let advice = "hint: leave the loop with `break` after the change, or loop over the indices";
     assert!(out.contains(advice), "{out}");
-    let leaves = "for r in v { t += read(r); v.set(0, make(2)); break; } t";
+    let leaves = "for r in v { t += read(r); v[0] = make(2); break; } t";
     keeps(setup, leaves, &["use 1", "drop 1", "drop 2"], 1);
     let indices = "for i in 0..v.len() { t += read(v[i]); v[i] = make(2); } t";
     keeps(setup, indices, &["use 1", "drop 1", "drop 2"], 1);

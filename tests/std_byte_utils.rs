@@ -177,7 +177,7 @@ fn a_read_past_the_end_gives_0_at_every_offset() {
              }}\n"
         );
         checks += &format!(
-            "let got_{nth} = case_{nth}(b); if got_{nth} != 0 {{ return {nth}0 + got_{nth}; }}\n"
+            "let got_{nth} = case_{nth}(b); if got_{nth} != 0 {{ return 1{nth}0 + got_{nth}; }}\n"
         );
     }
     engines::agree(

@@ -33,7 +33,7 @@ fn a_key_that_an_engine_cannot_compare_is_refused() {
     ] {
         for body in [
             format!("let mut v = Map<{key}, u64>.new(); v.len()"),
-            format!("let mut v: Map<{key}, u64> = Map.new(); v.len()"),
+            format!("let mut v: Map<{key}, u64> = Map<{key}, u64>.new(); v.len()"),
         ] {
             let out = engines::refused(&program(&body), "UNSUPPORTED_MAP_KEY");
             assert!(out.contains("the keys of a Map cannot"), "{body}\n{out}");
@@ -56,11 +56,10 @@ fn an_untyped_map_is_not_a_map_of_strings() {
         "let mut v: Map<str, u64> = Map.new();
          v[\"a\"] = 7; v[\"b\"] = 9; v.len() * 100 + v.get_or(\"a\", 0)",
     );
-    let out = engines::refused(&source, "UNSUPPORTED_MAP_KEY");
-    assert!(out.contains("write `Map<str,u64>.new()`"), "{out}");
-    let fixed = apply_diagnostic_patches(&source).unwrap();
-    assert_eq!(fixed.remaining_errors, 0, "{}", fixed.patched_source);
-    engines::runs(&fixed.patched_source, ENGINES, "207");
+    let (_, err) = crate::support::cli(&source, &["check"], 1);
+    assert!(err.contains("[SYNTAX_MAP_NEW]"), "{err}");
+    let fixed = axiom::ai::syntax_fix::respell(&source).unwrap().text;
+    engines::runs(&fixed, ENGINES, "207");
 }
 
 #[test]

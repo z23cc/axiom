@@ -206,7 +206,7 @@ fn f(n: u64) -> str { f"文\n{{ok}} {match 1 { let n => n }} {match 2 { let n =>
 
 #[test]
 fn qualifying_a_constructor_preserves_the_payload() {
-    for pat in ["Some(x)", "Option<u64>.Some(x)"] {
+    for pat in ["Some(x)"] {
         let src = format!(
             r#"module m
 fn main() -> u64 {{ match Some(5) {{ {pat} => f"{{x}}".len(), None => 0 }} }}"#

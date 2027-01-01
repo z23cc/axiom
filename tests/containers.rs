@@ -242,7 +242,7 @@ fn a_message_can_be_a_literal() {
         ),
         // The channel and the map are fields.
         (
-            "let mut hub = new Hub { p: new Port { c: Channel.new() }, m: Map.new() };
+            "let mut hub = new Hub { p: new Port { c: Channel.new() }, m: Map<u64, u64>.new() };
              hub.p.c.send([4, 2]); hub.p.c.send(mk(6)); hub.m[1] = [7, 3]; hub.m[2] = mk(5);
              let u: Vec<u64> = hub.p.c.recv(); let v: Vec<u64> = hub.p.c.recv();
              u[1] * 1000 + v[0] * 100 + hub.m.get(1)[0] * 10 + hub.m.get(2)[0]",
@@ -553,7 +553,7 @@ fn a_map_without_the_key_has_only_the_zero_of_a_scalar_or_a_text() {
         ("Post", "new Post { id: 5 }"),
         ("Light", "Light.On"),
         ("Vec<u64>", "[5]"),
-        ("Map<u64, u64>", "Map.new()"),
+        ("Map<u64, u64>", "Map<u64, u64>.new()"),
         ("Option<u64>", "None"),
         ("(u64, u64)", "(1, 2)"),
     ] {
@@ -561,7 +561,7 @@ fn a_map_without_the_key_has_only_the_zero_of_a_scalar_or_a_text() {
             let source = format!(
                 "{DECLS}\nenum Light {{ On, Off }}
                  fn main() -> u64 {{
-                     let mut m = Map<u64, {ty}>.new(); m.set(1, {value}); let x = {read}; 7
+                     let mut m = Map<u64, {ty}>.new(); m[1] = {value}; let x = {read}; 7
                  }}"
             );
             for args in engines::ALL {
@@ -594,16 +594,22 @@ fn a_map_without_the_key_has_only_the_zero_of_a_scalar_or_a_text() {
             "module m
              fn main() -> u64 {{
                  let mut m = Map<u64, {ty}>.new(); m[3] = m.get_or(3, {zero}) + {step};
-                 if m[1] == {zero} && m.get_or(2, {zero}) == {zero} && m[3] == {new} && m.len() == 1 {{ 7 }} else {{ 0 }}
+                 if m.get_or(1, {zero}) == {zero} && m.get_or(2, {zero}) == {zero} && m[3] == {new} && m.len() == 1 {{ 7 }} else {{ 0 }}
              }}"
         );
         engines::runs(&source, engines::ALL, "7");
     }
-    for (ty, zero) in [("bool", "false"), ("str", "\"\"")] {
+    for (ty, empty) in [
+        ("bool", "!m.get_or(1, false) && !m.get_or(2, false)"),
+        (
+            "str",
+            "m.get_or(1, \"\") == \"\" && m.get_or(2, \"\") == \"\"",
+        ),
+    ] {
         let source = format!(
             "module m
              fn main() -> u64 {{
-                 let m = Map<u64, {ty}>.new(); if m[1] == {zero} && m.get_or(2, {zero}) == {zero} {{ 7 }} else {{ 0 }}
+                 let m = Map<u64, {ty}>.new(); if {empty} {{ 7 }} else {{ 0 }}
              }}"
         );
         engines::runs(&source, engines::ALL, "7");
@@ -908,7 +914,7 @@ fn a_program_cannot_call_a_method_of_the_compiler() {
             "get set push",
         ),
         ("Vec<E>", "[E.A]", "E.A", "get set push"),
-        ("Map<u64, u64>", "Map.new()", "1", "get set"),
+        ("Map<u64, u64>", "Map<u64, u64>.new()", "1", "get set"),
         ("Channel<u64>", "Channel.new()", "1", ""),
         ("StrBuf", "StrBuf.new()", "1", ""),
         ("Tensor", "Tensor.fill(1, 1, 1.0)", "1.0", "get set"),
@@ -1277,7 +1283,7 @@ fn replacing_a_vector_row_releases_only_its_own_share() {
 
 #[test]
 fn replacing_a_row_through_a_copy_is_still_refused() {
-    for arg in ["v.get(0)", "m.get_or(0, 0)"] {
+    for arg in ["m.get(0)"] {
         engines::refused(
             &format!(
                 "module m

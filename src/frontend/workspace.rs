@@ -910,7 +910,7 @@ impl LoadedWorkspace {
         let spellings = self.old_spellings().into_iter();
         let mut fixable = spellings.filter(|(_, s)| s.fix.is_some());
         let (file, old) = fixable.next()?;
-        let place = if file == Path::new(SOURCE) {
+        let place = if file.ends_with(SOURCE) {
             String::new()
         } else {
             format!("in '{}' ", file.display())

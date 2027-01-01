@@ -359,14 +359,19 @@ fn match_simd_loop(
     //   one  = ConstInt(1)
     //   next = BinOp(Add, cur2, one)
     //   Store(iv_slot, next)
+    // `i += 1` has the constant before the load.
     let n = bblk.insts.len();
     let inc_start = n - 4;
-    let cur2_id = match bblk.insts[inc_start].op {
-        SsaOp::Load { ptr, .. } if ptr == iv_slot => bblk.insts[inc_start].id,
+    let (cur2, one) = match bblk.insts[inc_start].op {
+        SsaOp::ConstInt(1) => (inc_start + 1, inc_start),
+        _ => (inc_start, inc_start + 1),
+    };
+    let cur2_id = match bblk.insts[cur2].op {
+        SsaOp::Load { ptr, .. } if ptr == iv_slot => bblk.insts[cur2].id,
         _ => return None,
     };
-    let one_id = match bblk.insts[inc_start + 1].op {
-        SsaOp::ConstInt(1) => bblk.insts[inc_start + 1].id,
+    let one_id = match bblk.insts[one].op {
+        SsaOp::ConstInt(1) => bblk.insts[one].id,
         _ => return None,
     };
     let next_id = match bblk.insts[inc_start + 2].op {

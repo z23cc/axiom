@@ -512,7 +512,7 @@ fn bool_match_scalar_prove_accepts_both_orders_and_rejects_false_claims() {
         if !b { false } else { true }
     }";
     assert_eq!(prove(src, &[], 0)["status"], "PROVEN");
-    let wrong = src.replace("true => true", "true => false");
+    let wrong = src.replace("else { true }", "else { false }");
     for flags in [&[][..], &["--alethe", "bundle"]] {
         let fail = prove(&wrong, flags, 2);
         assert!(
@@ -530,7 +530,7 @@ fn bool_match_prove_rejects_ill_typed_and_unsupported_targets() {
     for (body, expected) in [
         ("match b { true => 1, false => b }", "TYPE_MISMATCH"),
         ("match b { true => 1 }", "MATCH_NON_EXHAUSTIVE"),
-        ("match b { true => 1, _ => 0 }", "unsupported proof target"),
+        ("if b { 1 } else { 0 }", "unsupported proof target"),
         (
             "match b { true if x > 0 => 1, false => 0 }",
             "unsupported proof target",
@@ -540,14 +540,8 @@ fn bool_match_prove_rejects_ill_typed_and_unsupported_targets() {
             "unsupported proof target",
         ),
         ("match x { 0 => 1, _ => 0 }", "unsupported proof target"),
-        (
-            "match id(b) { true => 1, false => 0 }",
-            "unsupported proof target",
-        ),
-        (
-            "match b { true => 1, false => value(x) }",
-            "unsupported proof target",
-        ),
+        ("if id(b) { 1 } else { 0 }", "unsupported proof target"),
+        ("if b { 1 } else { value(x) }", "unsupported proof target"),
     ] {
         let src = format!(
             "module m

@@ -294,9 +294,9 @@ fn a_value_with_an_owner_is_moved_from_no_place() {
                     code => format!("fn out() -> T {{ {setup} {code} }}"),
                 };
                 let first = if ty == "Vec<u64>" {
-                    "get(0)"
+                    "[0]"
                 } else {
-                    "v.get(0)"
+                    ".v[0]"
                 };
                 format!(
                     "module m
@@ -310,7 +310,7 @@ fn a_value_with_an_owner_is_moved_from_no_place() {
                      fn main() -> u64 uses {{ Task }} {{ {setup} {code} }}"
                 )
                 .replace("out().first()", "let r = out(); r.first()")
-                .replace("first()", first)
+                .replace(".first()", first)
                 .replace("SRC", src)
                 .replace("<T>", &format!("<{ty}>"))
                 .replace(", T>", &format!(", {ty}>"))

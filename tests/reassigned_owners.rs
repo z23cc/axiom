@@ -252,7 +252,7 @@ fn a_map_has_a_share_of_each_container_in_it() {
         ),
         ("let same = take v; m[0] = same; m[1] = mk(3);", 53),
         (
-            "let w = mk(8); m.set(0, if w.len() > 9 { w } else { v }); m[1] = mk(8);",
+            "let w = mk(8); m[0] = if w.len() > 9 { w } else { v }; m[1] = mk(8);",
             58,
         ),
         ("m[0] = v; m[1] = mk(5); m[0] = mk(4);", 45),

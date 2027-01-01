@@ -630,7 +630,7 @@ fn numbers_of_mixed_sign_need_a_conversion() {
         ("if c <= D { 1 } else { 0 }", 1),
         ("let s = c + D; if s == -2 { 1 } else { 0 }", 1),
         ("match (c, D) { (let x, let y) if x == y => 1, _ => 0 }", 1),
-        ("match c == D { true => 1, _ => 0 }", 1),
+        ("let same = c == D; if same { 1 } else { 0 }", 1),
     ] {
         for main in [known, argument, unknown] {
             let program = |d: &str| {
@@ -1481,7 +1481,7 @@ fn a_sum_reports_the_first_fault() {
             "module sums
              fn total(v: Vec<u64>, from: u64, to: u64, start: u64) -> u64 {{
                  let mut t = start;
-                 for i in from..to {{ t = t {op} v[i]; }}
+                 for i in from..to {{ t {op}= v[i]; }}
                  t
              }}
              fn main() -> u64 {{ total([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], {call}) }}"
@@ -2780,7 +2780,7 @@ fn an_if_waits_for_the_operands_on_its_left() {
         (
             "",
             "let mut v = [5, 6]; let mut k = 1;
-             v.set(k, if k == 1 { k = 0; 9 } else { 0 });
+             v[k] = if k == 1 { k = 0; 9 } else { 0 };
              v[0] * 100 + v[1] * 10 + k",
             590,
         ),
@@ -3290,7 +3290,7 @@ fn a_loop_over_a_vector_does_not_see_what_its_body_changes() {
 /// The change can come through another name, a map, a method or a closure.
 #[test]
 fn a_loop_over_a_vector_does_not_see_a_change_from_another_place() {
-    let map = "let mut m: Map<u64, Vec<u64>> = Map.new(); m[0] = [10, 20, 30];
+    let map = "let mut m = Map<u64, Vec<u64>>.new(); m[0] = [10, 20, 30];
          let v = m[0]; let mut s = 0;";
     let holder = "let mut h = new Holder { v: [10, 20, 30] }; let mut s = 0;";
     for body in [

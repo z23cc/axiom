@@ -339,7 +339,7 @@ fn reuse() -> u64 { let mut s = 0; for i in 0..40 { let r = row(i % 8); s += r.l
 fn a_borrowed_value_stays_borrowed_under_another_name() {
     for body in [
         "let mut y = row(1); y = x; y",
-        "let mut y = row(1); y = x; return y;",
+        "let mut y = row(1); y = x; y",
         "let mut y = row(1); if x.len() > 1 { y = x; } y",
         "let mut y = row(1); y = x; eat(take y); row(1)",
         "let mut y = row(1); y = x; let b = new Bag { row: y }; row(1)",
@@ -589,7 +589,7 @@ fn replacing_a_holder_drops_its_resource_before_vector_exit() {
         let h = new Holder { r };
         v.push(h);
         Log.insert(8);
-        v.set(0, new Holder { r: res(2) });
+        v[0] = new Holder { r: res(2) };
         Log.insert(9);",
         "8192",
     );

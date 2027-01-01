@@ -15,7 +15,7 @@ fn all_in_one(cases: &[(&str, &str, u64)]) -> (String, String) {
         .map(|(_, main, value)| format!("if {main} == {value} {{ ok += 1; }}"))
         .collect();
     let source = format!(
-        "module m\n{items}\nfn main() -> u64 {{ let mut ok = 0; {} return ok; }}",
+        "module m\n{items}\nfn main() -> u64 {{ let mut ok = 0; {} ok }}",
         mains.join("\n")
     );
     (source, cases.len().to_string())

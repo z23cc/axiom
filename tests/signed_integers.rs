@@ -575,7 +575,7 @@ fn power_of_two_division_and_remainder_preserve_signedness() {
         ("fn g() -> i64 { -7 } fn main() -> i64 {", "g()"),
         (
             "fn main() -> i64 { let mut m: Map<u64, i64> = Map<u64, i64>.new(); m[0] = -7;",
-            "m.get(0)",
+            "m.get_or(0, 0)",
         ),
         ("fn main() -> i64 { f(-7) } fn f(x: i64) -> i64 {", "x"),
         ("fn main() -> i64 { let x: i64 = -14;", "(x >> 1)"),

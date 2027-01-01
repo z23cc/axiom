@@ -410,7 +410,7 @@ fn a_missing_text_entry_is_the_empty_text() {
              fn main() -> u64 uses {{ Console }} {{
                  let mut m = Map<{key}, str>.new();
                  m[{set}] = \"v\";
-                 let s = m.get({get});
+                 let s = m.get_or({get}, \"\");
                  let mut counts = Map<str, u64>.new();
                  counts[s] = 7;
                  let mut bits = 0;
@@ -418,7 +418,7 @@ fn a_missing_text_entry_is_the_empty_text() {
                  if s.contains(\"\") {{ bits += 2; }}
                  if s.len() == 0 {{ bits += 4; }}
                  if counts.get_or(\"\", 0) == 7 && counts.get_or(s, 0) == 7 {{ bits += 8; }}
-                 if m.get({set}) == \"v\" {{ bits += 16; }}
+                 if m.get_or({set}, \"\") == \"v\" {{ bits += 16; }}
                  Console.print(\"bits\", bits);
                  Console.print(\"<\", s, \">\");
                  bits

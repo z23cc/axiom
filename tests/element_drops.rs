@@ -95,11 +95,11 @@ fn a_map_and_a_channel_give_back_the_memory_of_their_values() {
         "let mut s = 0; arena { let mut m = Map<u64, T>.new(); m[1] = new(2); m[1] = new(4);
          s = size(m.get(1)); } s",
         // Each turn sees what the last one has changed.
-        "let mut m = Map<u64, T>.new(); while m.len() < 4 { m.set(m.len(), new(4)); } m.len()",
+        "let mut m = Map<u64, T>.new(); while m.len() < 4 { m[m.len()] = new(4); } m.len()",
         "let mut m = Map<u64, T>.new(); for i in 0..4 { m[i] = new(3); }
          let mut k = 0; while m.has(k) { m.remove(k); k += 1; } k + m.len()",
         // Each turn sees what the last one has changed.
-        "let mut m = Map<u64, T>.new(); while m.len() < 4 { m.set(m.len(), new(4)); } m.len()",
+        "let mut m = Map<u64, T>.new(); while m.len() < 4 { m[m.len()] = new(4); } m.len()",
         "let mut m = Map<u64, T>.new(); for i in 0..4 { m[i] = new(3); }
          let mut k = 0; while m.has(k) { m.remove(k); k += 1; } k + m.len()",
     ];
@@ -335,7 +335,7 @@ fn a_drop_of_the_program_runs_once_for_each_value() {
         // The map ends with the variable that it was moved to.
         (format!("{map} m[1] = res(1); if m.len() == 1 {{ let n = take m; }} Log.insert(9);"), 19),
         ("let mut s = new Shelf { m: Map<u64, Res>.new(), k: 1 }; s.m[1] = res(1); s.m[1] = res(2); Log.insert(9);".into(), 192),
-        ("let mut m = Map<u64, Pair>.new(); m.set(1, new Pair { a: res(1), b: res(2) }); Log.insert(9);".into(), 912),
+        ("let mut m = Map<u64, Pair>.new(); m[1] = new Pair { a: res(1), b: res(2) }; Log.insert(9);".into(), 912),
         (format!("{channel} c.send(res(1)); c.send(res(2)); c.send(res(3)); let r = c.recv(); Log.insert(9);"), 9123),
         (format!("{channel} for i in 1..4 {{ c.send(res(i)); }} Log.insert(9);"), 9123),
         // The last of the tasks and the function that have a channel drops what is left.

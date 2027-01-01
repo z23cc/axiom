@@ -1229,10 +1229,7 @@ fn a_huge_allocation_does_not_stop_the_next_test() {
     let (max, many) = ("18446744073709551615", "4000000000000000000");
     let map = "let mut m = Map<u64, u64>.new();";
     for (body, result) in [
-        (
-            format!("Range.new(0, {many}).map(|x| x & 1).sum()"),
-            "INCONCLUSIVE",
-        ),
+        (format!("(0..{many}).map(|x| x & 1).sum()"), "INCONCLUSIVE"),
         (
             format!("let v = Vec.with_capacity({max}); v.len()"),
             "Vec capacity overflow",

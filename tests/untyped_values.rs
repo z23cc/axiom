@@ -51,7 +51,13 @@ fn all_give(cases: &[(&str, &str, &str)]) {
         .collect();
     let checks: String = (cases.iter().enumerate())
         .map(|(nth, (_, _, value))| {
-            format!("if case_{nth}() == {value} {{ ok += 1; }} else {{ return 1{nth}000; }}\n")
+            let call = format!("case_{nth}()");
+            let holds = match &*value.to_string() {
+                "true" => call,
+                "false" => format!("!{call}"),
+                value => format!("{call} == {value}"),
+            };
+            format!("if {holds} {{ ok += 1; }} else {{ return 1{nth}000; }}\n")
         })
         .collect();
     let uses = if bodies.contains("Mem.") {
@@ -892,7 +898,7 @@ fn a_new_value_of_an_enum_moves_no_other_value() {
                 4,
             ),
             (
-                "let a = new Result<u64, str>.Ok { value: 4 }; let b = new Result<u64, str>.Err { error: \"x\" }; a.unwrap_or(0) * 10 + b.unwrap_or(3)",
+                "let a: Result<u64, str> = Ok(4); let b: Result<u64, str> = Err(\"x\"); a.unwrap_or(0) * 10 + b.unwrap_or(3)",
                 43,
             ),
             (

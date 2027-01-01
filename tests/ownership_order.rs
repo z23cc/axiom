@@ -82,9 +82,8 @@ fn value_if_drops_condition_temporaries_before_the_branch() {
     for body in [
         format!("let x = {branch}; x"),
         branch.to_owned(),
-        format!("return {branch};"),
         format!("if false {{ 0 }} else {branch}"),
-        format!("match true {{ true => {branch}, false => 0 }}"),
+        format!("match 1 {{ 1 => {branch}, _ => 0 }}"),
     ] {
         trace(&program(&body), &["make 1", "use 1", "drop 1", "p 7"], 7);
     }
@@ -370,12 +369,12 @@ fn capacity_counts_the_enum_tag_and_payload() {
 #[test]
 fn range_sum_requires_each_partial_sum_to_fit() {
     for bounds in [
-        "18446744073709551613, 18446744073709551615",
-        "-4294967296, 4294967297",
+        "18446744073709551613..18446744073709551615",
+        "-4294967296..4294967297",
     ] {
         proof_fault(
             &format!(
-                "fn f() -> u64 ensures |r| {{ r == 1 }} {{ Range.new({bounds}).sum(); 1 }}
+                "fn f() -> u64 ensures |r| {{ r == 1 }} {{ ({bounds}).sum(); 1 }}
                       fn main() -> u64 {{ f() }}"
             ),
             "overflow on range sum",

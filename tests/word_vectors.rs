@@ -11,24 +11,34 @@ fn word_methods_preserve_elements() {
         ("bool", "false", "true"),
         ("Key<Row>", "a", "b"),
     ] {
+        // A `bool` has no `== true`.
+        let is = |x: &str, value: &str| match value {
+            "true" => x.to_string(),
+            "false" => format!("!{x}"),
+            _ => format!("{x} == {value}"),
+        };
+        let (x_lo, x_hi) = (is("x", lo), is("x", hi));
+        let popped = is("v.pop()", hi);
+        let (v12, v13, v0) = (is("v[12]", lo), is("v[13]", hi), is("v[0]", hi));
+        let (w0, w1) = (is("w[0]", lo), is("w[1]", hi));
         let body = format!("{{
             let mut v: Vec<{ty}> = [];
             v.reserve(25);
-            if v.count() != 0 || v.any(|x| x == {lo}) || !v.all(|x| x == {hi}) {{ return 10; }}
+            if v.count() != 0 || v.any(|x| {x_lo}) || !v.all(|x| {x_hi}) {{ return 10; }}
             v.push({hi});
-            if v.pop() != {hi} {{ return 11; }}
+            if !({popped}) {{ return 11; }}
             for i in 0..12 {{ v.push({hi}); v.push({lo}); }}
-            v.set(0, {lo});
+            v[0] = {lo};
             if v.len() != 24 || v.bytes() != 192 || !v.contains({hi}) {{ return 12; }}
             v.sort();
-            if v.get(12) != {lo} || v.get(13) != {hi} {{ return 13; }}
+            if !({v12} && {v13}) {{ return 13; }}
             let w = v.slice(12, 14);
             v.reverse();
-            if v.get(0) != {hi} || w.get(0) != {lo} || w.get(1) != {hi} {{ return 14; }}
+            if !({v0} && {w0} && {w1}) {{ return 14; }}
             let copy: Vec<{ty}> = v.map(|x| x).collect();
-            let kept: Vec<{ty}> = copy.filter(|x| x == {lo});
-            if kept.len() != 13 || !kept.all(|x| x == {lo}) || !copy.any(|x| x == {hi}) {{ return 15; }}
-            if copy.fold(false, |acc, x| acc || x == {lo}) == false {{ return 16; }}
+            let kept: Vec<{ty}> = copy.filter(|x| {x_lo});
+            if kept.len() != 13 || !kept.all(|x| {x_lo}) || !copy.any(|x| {x_hi}) {{ return 15; }}
+            if !copy.fold(false, |acc, x| acc || {x_lo}) {{ return 16; }}
             v.clear();
             if v.len() != 0 || copy.len() != 24 {{ return 17; }}
             1
@@ -119,7 +129,7 @@ fn no_unsigned_proof_for_negative_values() {
         "v.pop() < 0",
         "v.filter(|x| x < 0).count() == 0",
         "v.map(|x| x).sum() > 0",
-        "v.get(0) == 3",
+        "v[0] == 3",
     ] {
         let program = format!(
             "module m fn f() -> bool ensures |r| {{ r }} {{

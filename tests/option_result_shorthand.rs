@@ -435,8 +435,7 @@ fn shorthand_and_full_syntax_prove_the_same_contract() {
             .map(|(status, _)| status.trim().to_owned())
             .unwrap_or_else(|| panic!("{out}"))
     }
-    let full =
-        verdict("let y = new Option<u64>.Some { value: x }; match y { Some(s) => s, None => 0, }");
+    let full = verdict("let y = Some(x); match y { Some(s) => s, None => 0, }");
     let short = verdict("let y = Some(x); match y { Some(v) => v, None => 0, }");
     assert!(full.contains("Proven"), "{full}");
     assert_eq!(short, full);

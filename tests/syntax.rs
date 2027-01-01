@@ -49,7 +49,7 @@ fn a_string_has_only_the_escapes_that_have_a_meaning() {
         "unterminated string",
     );
     let bytes = [10, 9, 13, 34, 92, 39];
-    let checks = |(i, byte)| format!("if Str.byte_at(s, {i}) != {byte} {{ return {i}; }}");
+    let checks = |(i, byte)| format!("if s.byte_at_or({i}, 0) != {byte} {{ return {i}; }}");
     let checks: String = bytes.iter().enumerate().map(checks).collect();
     let text = "\\n\\t\\r\\\"\\\\'/* é */";
     agree(
@@ -413,7 +413,7 @@ fn an_operator_cannot_follow_the_value_of_an_if_or_match() {
         "n = 2; if c { g() } else { h() }",
         "while c { if c { 5 } else { 6 } NEXT }",
         "match n { 0 => 5, _ => 6 }",
-        "n = 2; match c { true => g(), _ => h() }",
+        "n = 2; if c { g() } else { h() }",
         "if c { match n { 0 => 5, _ => 6 } NEXT }",
     ] {
         let last = first.rfind("match").max(first.rfind("if c")).unwrap();
@@ -438,20 +438,20 @@ fn an_operator_cannot_follow_the_value_of_an_if_or_match() {
         ("let x = if c { 5 } else { 6 } - 1; x", 4, 5),
         ("match n { 3 => if c { 5 } else { 6 } - 1, _ => 0 }", 4, 5),
         ("match n { 3 => 5, _ => 6 } + 1", 6, 6),
-        ("(match c { true => 5, _ => 6 }) - 1", 4, 5),
-        ("let x = match c { true => 5, _ => 6 } - 1; x", 4, 5),
+        ("(if c { 5 } else { 6 }) - 1", 4, 5),
+        ("let x = if c { 5 } else { 6 } - 1; x", 4, 5),
         // The value is dropped.
         (
-            "match c { true => 5, _ => 6 }; -n + match c { true => 1, _ => 2 } - 1",
+            "if c { 5 } else { 6 }; -n + if c { 1 } else { 2 } - 1",
             -3,
             -2,
         ),
-        ("match c { true => g(), _ => 6 }; (n)", 3, 3),
+        ("if c { g() } else { 6 }; (n)", 3, 3),
         ("if c { g() } else { g() }; -n", -3, -3),
         ("if c { 5 } else if n < 3 { 6 } else { 7 }; (n)", 3, 3),
         // The `if` has no value.
-        ("if c { n = 1; }; n", 1, 3),
-        ("if c { n = 1; } else { n = 2; }; -n", -1, -2),
+        ("if c { n = 1; } n", 1, 3),
+        ("if c { n = 1; } else { n = 2; } -n", -1, -2),
         ("if c { n = 1; } -n", -1, -3),
         ("if c { n = 1; } else { n = 2; } -n", -1, -2),
         ("if c { 5 } else { n = 1; }; -n", -3, -1),
@@ -656,7 +656,7 @@ fn a_binary_operator_has_the_value_of_its_level() {
         ("1 | (1 ^ 1)", 1),                       // 0
         ("1 ^ (1 & 0)", 1),                       // 0
         ("yes(1 < (1 << 1))", 1),
-        ("yes((3 > 2) == true)", 1),
+        ("yes(3 > 2)", 1),
         ("1 << (1 + 1)", 4),    // 3
         ("2 + 3 * 4", 14),      // 20
         ("10 - 3 - 2", 5),      // 9

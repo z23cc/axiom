@@ -185,7 +185,7 @@ fn compare_with_reference(arena: bool) {
 ))]
 #[test]
 fn excessive_capacity_is_rejected_before_allocation() {
-    for ty in ["Map", "StrMap"] {
+    for ty in ["Map<u64, u64>", "Map<str, u64>"] {
         let src = format!(
             "module huge\nfn main() -> u64 {{ let m = {ty}.with_capacity(U64.MAX); m.len() }}"
         );

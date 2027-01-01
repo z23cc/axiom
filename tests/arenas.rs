@@ -112,7 +112,7 @@ fn arena_memory_cannot_be_kept_in_an_older_value() {
         ),
         (
             "",
-            "let mut v = [\"1\"]; arena { v.set(0, f\"{6}\"); } v.len()",
+            "let mut v = [\"1\"]; arena { v[0] = f\"{6}\"; } v.len()",
             "in 'v'",
         ),
         // The container is still older than the arena under its new name.
@@ -128,12 +128,12 @@ fn arena_memory_cannot_be_kept_in_an_older_value() {
         ),
         (
             "",
-            "let mut m = Map<u64, str>.new(); arena { m.set(1, f\"{6}\"); } m.len()",
+            "let mut m = Map<u64, str>.new(); arena { m[1] = f\"{6}\"; } m.len()",
             "in 'm'",
         ),
         (
             "",
-            "let mut m = Map<str, str>.new(); arena { m.set(\"1\", f\"{6}\"); } m.len()",
+            "let mut m = Map<str, str>.new(); arena { m[\"1\"] = f\"{6}\"; } m.len()",
             "in 'm'",
         ),
         // The slice is new, but not the vector.
@@ -380,14 +380,14 @@ fn what_does_not_point_into_the_arena_can_leave_it() {
             ("let c: Channel<P> = Channel.new(); arena { c.send(new P { a: 6, b: 7 }); } junk(); let p: P = c.recv(); p.a * 10 + p.b", 67),
             // A number that was read from a string in the arena.
             ("let mut r = new R { s: \"4\", n: 1 }; arena { let t = f\"{12}\"; r = new R { s: \"13\", n: t.parse_u64().unwrap_or(0) }; } junk(); r.n * 100 + r.s.parse_u64().unwrap_or(0)", 1213),
-            ("let mut o: Result<u64, str> = new Result<u64, str>.Ok { value: 1 }; arena { o = read(f\"{12}\"); } junk(); match o { Result<u64, str>.Ok as ok => ok.value, Result<u64, str>.Err as e => 0 }", 12),
+            ("let mut o: Result<u64, str> = Ok(1); arena { o = read(f\"{12}\"); } junk(); match o { Ok(x) => x, Err(_) => 0 }", 12),
             // Only the key was made in the arena, and the result is not from it.
             ("let mut m = Map<str, str>.new(); m[\"k1\"] = \"12\"; let mut s = \"0\"; arena { s = look(m, f\"k{1}\"); } junk(); s.parse_u64().unwrap_or(0)", 12),
             // A string builder and the keys of a map copy the text.
             ("let mut b = StrBuf.new(); for i in 0..4 { arena { b.push_str(f\"{i + 5}\"); } } junk(); b.as_str().parse_u64().unwrap_or(0)", 5678),
-            ("let mut m = Map<str, u64>.new(); for i in 0..3 { arena { m.set(f\"k{i}\", i + 5); } } junk(); m.get_or(\"k0\", 0) * 100 + m.get_or(\"k1\", 0) * 10 + m.get_or(\"k2\", 0)", 567),
+            ("let mut m = Map<str, u64>.new(); for i in 0..3 { arena { m[f\"k{i}\"] = i + 5; } } junk(); m.get_or(\"k0\", 0) * 100 + m.get_or(\"k1\", 0) * 10 + m.get_or(\"k2\", 0)", 567),
             // Literals.
-            ("let mut m = Map<str, str>.new(); arena { m.set(f\"{1}\", if true { \"6\" } else { \"7\" }); } junk(); m.get_or(\"1\", \"\").parse_u64().unwrap_or(0)", 6),
+            ("let mut m = Map<str, str>.new(); arena { m[f\"{1}\"] = if true { \"6\" } else { \"7\" }; } junk(); m.get_or(\"1\", \"\").parse_u64().unwrap_or(0)", 6),
             ("let k = 3; let mut s = \"0\"; arena { s = match k { 1 | 2 => \"1\", 3..=5 => \"44\", _ => \"2\" }; } junk(); s.parse_u64().unwrap_or(0)", 44),
             ("let mut v: Vec<str> = []; for i in 0..3 { arena { let mut s = \"1\"; for j in 0..2 { v.push(s); s = \"2\"; } } } junk(); v.len() * 100 + v[1].parse_u64().unwrap_or(0)", 602),
             ("match work(30) { Ok(o) => o, Err(e) => e.parse_u64().unwrap_or(0) }", 404),
@@ -397,7 +397,7 @@ fn what_does_not_point_into_the_arena_can_leave_it() {
             ("let w = [f\"{4}\", f\"{5}\"]; let mut v: Vec<str> = []; arena { for s in w { v.push(s); } v.push(w[0]); v.push(w[1]); } junk(); let mut n = 0; for s in v { n = n * 10 + s.parse_u64().unwrap_or(0); } n", 4545),
             ("let w = [\"4\", \"5\", \"6\"]; let mut v: Vec<str> = []; arena { for (i, s) in w.enumerate() { if i > 0 { v.push(s); } } } junk(); v.len() * 10 + v[1].parse_u64().unwrap_or(0)", 26),
             ("let w = [f\"{4}\", f\"{5}\"]; let mut s = \"\"; arena { let e = new Opt.Som { v: w[1] }; s = match e { Opt.Som as b => b.v, Opt.Non => \"\" }; } junk(); s.parse_u64().unwrap_or(0)", 5),
-            ("let mut m = Map<u64, str>.new(); m.set(1, f\"{42}\"); let mut s = \"\"; arena { s = m.get_or(1, \"7\"); } let mut t = \"\"; arena { t = m.get_or(2, \"7\"); } junk(); s.parse_u64().unwrap_or(0) * 10 + t.parse_u64().unwrap_or(0)", 427),
+            ("let mut m = Map<u64, str>.new(); m[1] = f\"{42}\"; let mut s = \"\"; arena { s = m.get_or(1, \"7\"); } let mut t = \"\"; arena { t = m.get_or(2, \"7\"); } junk(); s.parse_u64().unwrap_or(0) * 10 + t.parse_u64().unwrap_or(0)", 427),
             // What a task allocates is not in the arena, and neither is a channel.
             ("let c = Channel<str>.new(2); arena { spawn { c.send(f\"{6}\"); } } junk(); c.recv().parse_u64().unwrap_or(0)", 6),
             ("let mut c = Channel<u64>.new(1); arena { let d = Channel<u64>.new(4); c = d; } junk(); c.send(7); c.recv()", 7),
@@ -458,7 +458,7 @@ fn an_automatic_arena_does_not_free_what_an_older_value_keeps() {
             40,
         ),
         (
-            "let mut m = Map<u64, str>.new(); for i in 0..3 { let mut w = take m; w.set(1, f\"{i + 40}\"); m = take w; } junk(); m.get_or(1, \"\").parse_u64().unwrap_or(0)",
+            "let mut m = Map<u64, str>.new(); for i in 0..3 { let mut w = take m; w[1] = f\"{i + 40}\"; m = take w; } junk(); m.get_or(1, \"\").parse_u64().unwrap_or(0)",
             42,
         ),
         (
@@ -603,8 +603,8 @@ fn a_container_grows_where_it_was_made() {
         ),
         (
             "Map<str, u64>",
-            "v.set(f\"k{i}\", i * 2);",
-            "w.set(f\"j{i}\", 7777);",
+            "v[f\"k{i}\"] = i * 2;",
+            "w[f\"j{i}\"] = 7777;",
             "for i in 0..100 { s += v.get_or(f\"k{i}\", 5); }",
             9900,
         ),
@@ -618,10 +618,14 @@ fn a_container_grows_where_it_was_made() {
     ];
     let mut cases = Vec::new();
     for (ty, add, add_other, total, value) in containers {
+        let new = match ty.starts_with("Vec") {
+            true => format!(": {ty} = []"),
+            false => format!(" = {ty}.new()"),
+        };
         let body = format!(
-            "let mut v = {ty}.new(); for i in 0..3 {{ {add} }}
+            "let mut v{new}; for i in 0..3 {{ {add} }}
              arena {{ for i in 3..100 {{ {add} }} }}
-             arena {{ let mut w = {ty}.new(); for i in 0..300 {{ {add_other} }} }}
+             arena {{ let mut w{new}; for i in 0..300 {{ {add_other} }} }}
              {total}"
         );
         cases.push((format!("let mut s = 0; arena {{ {body} }} s"), value));

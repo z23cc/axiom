@@ -2390,12 +2390,8 @@ fn main() -> u64 uses { Mem } {
 
 #[test]
 fn replacing_a_struct_keeps_its_saved_row_readable_and_releases_both_rows() {
-    for (read, replace) in [
-        ("v[0]", "v.set(0, new A { x: [22] });"),
-        ("v.get(0)", "v[0] = new A { x: [22] };"),
-    ] {
-        let source = format!(
-            "module row_holder
+    {
+        let source = "module row_holder
 struct A {{ x: Vec<u64> }}
 fn work() uses {{ Console }} {{
     let row = [10];

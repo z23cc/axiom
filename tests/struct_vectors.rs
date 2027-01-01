@@ -34,7 +34,7 @@ const FORMS: &[(&str, u64)] = &[
         21,
     ),
     (
-        "let mut v: Vec<P> = []; v.push(new P { a: A, n: 4 }); v.push(v[0]); let p = v[1]; v.set(0, new P { a: B, n: 9 }); v.push(p); at(v, 0) * 100 + at(v, 2)",
+        "let mut v: Vec<P> = []; v.push(new P { a: A, n: 4 }); v.push(v[0]); let p = v[1]; v[0] = new P { a: B, n: 9 }; v.push(p); at(v, 0) * 100 + at(v, 2)",
         2914,
     ),
     (
@@ -155,7 +155,7 @@ fn every_form_works_with_every_type_of_field() {
         main += &format!(
             "let live_{nth} = Mem.live_allocs(); let got_{nth} = case_{nth}();
              let left_{nth} = Mem.live_allocs(); Console.print(got_{nth});
-             if left_{nth} != live_{nth} {{ Console.print({nth}999999); }}\n"
+             if left_{nth} != live_{nth} {{ Console.print(1{nth}999999); }}\n"
         );
     }
     let source = format!(

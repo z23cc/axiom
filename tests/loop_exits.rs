@@ -31,7 +31,7 @@ fn no_leaks(cases: &[(&str, u64)]) -> String {
             format!(
                 "let live_{nth} = Mem.live_allocs(); let got_{nth} = case_{nth}();
                  if got_{nth} != {value} {{ return 1{nth}000000 + got_{nth}; }}
-                 if Mem.live_allocs() != live_{nth} {{ return {nth}999999; }}\n"
+                 if Mem.live_allocs() != live_{nth} {{ return 1{nth}999999; }}\n"
             )
         })
         .collect();

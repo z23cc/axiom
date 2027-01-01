@@ -99,7 +99,7 @@ fn generic_fixed_array_infers_match_argument() {
 fn generic_fixed_array_branches_infer_the_callback_parameter_type() {
     for argument in [
         "if b { [x, x] } else { [v; 2] }",
-        "match b { true => [x, x], false => [v; 2] }",
+        "if b { [x, x] } else { [v; 2] }",
     ] {
         let items = format!(
             r#"{PICK}

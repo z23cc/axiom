@@ -126,7 +126,7 @@ fn a_spawn_can_be_in_the_block_of_any_expression() {
             "16",
         ),
         (
-            "return if k == 3 { spawn { c.send(k); } c.recv() } else { 0 };",
+            "if k == 3 { spawn { c.send(k); } c.recv() } else { 0 }",
             "3",
         ),
         (

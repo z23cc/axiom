@@ -1,14 +1,14 @@
 use crate::engines;
 use crate::support;
 
-fn check_lookups(constructor: &str, ty: &str, first: &str, target: &str, fallback: &str) {
+fn check_lookups(element: &str, ty: &str, first: &str, target: &str, fallback: &str) {
     let source = format!(
         "module compact_lookup
          fn main() -> u64 {{
-             let mut v = {constructor};
+             let mut v: Vec<{element}> = [];
              v.push({first});
              v.push({target});
-             let expected: {ty} = v.get(1);
+             let expected: {ty} = v[1];
              let indexed: Option<{ty}> = v.get_opt(1);
              let found: Option<{ty}> = v.find_opt(|x| x == {target});
              if expected != {target} {{ return 1; }}
@@ -25,12 +25,12 @@ fn check_lookups(constructor: &str, ty: &str, first: &str, target: &str, fallbac
 
 #[test]
 fn byte_vector_lookups_return_option_u64() {
-    check_lookups("Vec.new_u8()", "u64", "1", "255", "300");
+    check_lookups("u8", "u64", "1", "255", "300");
 }
 
 #[test]
 fn float_vector_lookups_return_option_f64() {
-    check_lookups("Vec.new_f32()", "f64", "0.5", "3.25", "9.5");
+    check_lookups("f32", "f64", "0.5", "3.25", "9.5");
 }
 
 #[test]

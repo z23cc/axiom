@@ -265,7 +265,7 @@ fn growing_calls_in_generic_struct_modules_are_rejected() {
         r#"module m
          struct Box<T> { v: T }
          fn f<A, B, C, D, E>(a: A, b: B, c: C, d: D, e: E, n: u64) -> u64 { if n == 0 { 0 } else { f(b, a, c, d, e, n - 1) + f(b, c, d, e, a, n - 1) + f(new Box<A> { v: a }, b, c, d, e, n - 1) } }
-         fn main() -> u64 { f(1, "a", true, 1.5, Vec<str>.new(), 3) }"#,
+         fn main() -> u64 { let v: Vec<str> = []; f(1, "a", true, 1.5, v, 3) }"#,
         "module m
          struct Box<T> { v: T }
          struct Two<A, B> { a: A, b: B }

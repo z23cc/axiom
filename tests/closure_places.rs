@@ -160,7 +160,7 @@ fn closures_keep_captures_across_match_arms_and_loop_bindings() {
         ),
         (
             "u64",
-            r#"let t = 7; let g = |x| x.len() + t; let e = new E.A { s: "ab" }; match e { E.A as a => g(a.s), E.B => 0 }"#,
+            r#"let t = 7; let g = |x| Str.len(x) + t; let e = new E.A { s: "ab" }; match e { E.A as a => g(a.s), E.B => 0 }"#,
             "9",
         ),
         (

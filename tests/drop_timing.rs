@@ -240,7 +240,7 @@ fn the_return_call_reads_the_element_before_its_owner_drops_it() {
     let order = ["make 1", "use 1", "drop 1"];
     for tail in [
         "read(x)",
-        "return read(x);",
+        "read(x)",
         "if m.len() == 1 { read(x) } else { 0 }",
     ] {
         trace("", &format!("{MAP} let x = m.get(1); {tail}"), &order, 1);
@@ -264,7 +264,7 @@ fn the_return_call_reads_the_element_before_its_owner_drops_it() {
 fn discarded_blocks_drop_the_selected_value_before_the_next_statement() {
     trace(
         "",
-        "if true { make(1) } else { make(9) };
+        "if true { make(1) } else { make(9) }
          mark(1);
          if false { make(9) } else { if true { make(2) } }
          mark(2);
@@ -344,7 +344,7 @@ fn a_write_ends_borrows_of_resources_even_through_branches_and_aliases() {
     for (setup, borrow, write, cause) in [
         (MAP, map, "m.clear();", "m.clear"),
         (MAP, map, "m.remove(1);", "m.remove"),
-        (MAP, map, "m.set(1, make(2));", "m.set"),
+        (MAP, map, "m[1] = make(2);", "m.set"),
         (MAP, map, "m[1] = make(2);", "m[...] = ..."),
         (MAP, map, "m = Map<u64, R>.new();", "m = ..."),
         (VEC, vec, "v.set(0, make(2));", "v.set"),
@@ -422,7 +422,7 @@ fn a_closure_can_keep_a_number_copied_before_removal() {
 fn a_closure_capturing_the_map_reads_the_replacement() {
     trace(
         "",
-        &format!("{MAP} let f = || read(m.get(1)); m.set(1, make(2)); f()"),
+        &format!("{MAP} let f = || read(m.get(1)); m[1] = make(2); f()"),
         &["make 1", "make 2", "drop 1", "use 2", "drop 2"],
         2,
     );

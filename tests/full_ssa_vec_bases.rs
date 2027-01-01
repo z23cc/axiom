@@ -148,7 +148,7 @@ fn pairwise_simd_sums_keep_operand_order_seed_and_tail() {
             let mut total = a[end] +% b[end];
             let mut i = start;
             while i < end {{
-                total +%= (a.get(i) {op} b.get(i));
+                total +%= (a[i] {op} b[i]);
                 i +%= 1;
             }}
             total
@@ -191,7 +191,7 @@ fn pairwise_simd_sums_keep_operand_order_seed_and_tail() {
         assert!(!uses_sse_pairs(&src.replace("total +%=", "total +=")));
         assert!(!uses_pairs(&src.replace("total +%=", "total +=")));
         if op == "+%" {
-            assert!(!uses_pairs(&src.replace("a.get(i) +%", "a.get(i) +")));
+            assert!(!uses_pairs(&src.replace("a[i] +%", "a[i] +")));
         }
         engines::runs(&src, engines::ALL, "60");
     }
@@ -250,7 +250,7 @@ fn bitwise_folds_preserve_each_seed_across_group_boundaries() {
             let mut acc: u64 = {seed};
             let mut i = 0;
             while i < n {{
-                acc = acc {op} (a.get(i) -% b.get(i));
+                acc {op}= (a[i] -% b[i]);
                 i +%= 1;
             }}
             acc
@@ -263,7 +263,7 @@ fn bitwise_folds_preserve_each_seed_across_group_boundaries() {
         "
         );
         if op == "|" {
-            src = src.replace("a.get(i) -% b.get(i)", "b.get(i) -% a.get(i)");
+            src = src.replace("a[i] -% b[i]", "b[i] -% a[i]");
         }
         let mut expected = seed;
         for n in 0..=21u64 {

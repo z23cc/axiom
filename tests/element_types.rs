@@ -48,8 +48,8 @@ fn an_untyped_vector_holds_only_words() {
         ("E.B", "E"),
         ("[1.5]", "Vec<f64>"),
     ] {
-        for new in ["Vec.new()", "Vec<u64>.new()", "Vec.with_capacity(4)"] {
-            let source = main_of(&format!("let mut v = {new}; v.push({value}); v.len()"));
+        for new in [": Vec<u64> = []", " = Vec.with_capacity(4)"] {
+            let source = main_of(&format!("let mut v{new}; v.push({value}); v.len()"));
             let out = refused(&source, "TYPE_MISMATCH");
             assert!(out.contains("a `Vec` holds u64, found "), "{out}");
             assert!(
@@ -60,12 +60,12 @@ fn an_untyped_vector_holds_only_words() {
     }
     for body in [
         r#"let mut v: Vec<u64> = []; v.push("abc"); v.len()"#,
-        r#"let mut v = Vec.new(); let s: Name = "a"; v.push(s); v.len()"#,
+        r#"let mut v: Vec<u64> = []; let s: Name = "a"; v.push(s); v.len()"#,
         r#"let mut v = [1, 2]; v[0] = "a"; v[0]"#,
         r#"let mut v = [1, 2]; v[0] = "a"; v[0]"#,
         r#"let v = [1, 2]; if v.contains("a") { 1 } else { 0 }"#,
         r#"let mut h = new H { v: [], w: [] }; h.v.push("a"); h.v.len()"#,
-        "let c = Channel.new(); let mut v = Vec.new(); v.push(c); v.len()",
+        "let c = Channel.new(); let mut v: Vec<u64> = []; v.push(c); v.len()",
     ] {
         let out = refused(&main_of(body), "TYPE_MISMATCH");
         assert!(out.contains("a `Vec` holds u64, found "), "{out}");
@@ -341,10 +341,10 @@ fn a_label_does_not_get_lost_in_a_vector() {
 
 #[test]
 fn a_vector_converts_numbers() {
-    gives("let mut v = Vec.new(); v.push(true); v[0]", "1");
+    gives("let mut v: Vec<u64> = []; v.push(true); v[0]", "1");
     gives("let mut v = [5]; v.set(0, true); v[0]", "1");
     gives("let v = [1]; if v.contains(true) { 7 } else { 8 }", "7");
-    let negative = "let x: i64 = -3; let mut v = Vec.new(); v.push(x); let r: i64 = v[0];
+    let negative = "let x: i64 = -3; let mut v: Vec<u64> = []; v.push(x); let r: i64 = v[0];
                     if r == -3 { 7 } else { 8 }";
     gives(negative, "7");
     gives(
@@ -396,9 +396,15 @@ fn an_element_has_the_type_that_the_program_declares() {
             format!("{signed} let mut w = v[0]; w[0] -= 5; {}", below("w[0]")),
             "1",
         ),
-        (format!("{maps} w[1] = 4; {}", below("w[1] - 5")), "1"),
         (
-            format!("{maps} w[1] = w.get_or(1, 0) - 5; {}", below("w[1]")),
+            format!("{maps} w[1] = 4; {}", below("w.get_or(1, 0) - 5")),
+            "1",
+        ),
+        (
+            format!(
+                "{maps} w[1] = w.get_or(1, 0) - 5; {}",
+                below("w.get_or(1, 0)")
+            ),
             "1",
         ),
         (format!("{byte_map} let w = m[1]; w[0]"), "44"),
@@ -439,7 +445,7 @@ fn an_element_has_the_type_that_the_program_declares() {
             format!(
                 "let c = Channel<Map<u64, i64>>.new(); c.send(Map<u64, i64>.new());
                  let mut w = c.recv(); w[1] = 4; {}",
-                below("w[1] - 5")
+                below("w.get_or(1, 0) - 5")
             ),
             "1",
         ),
@@ -493,7 +499,7 @@ fn every_vector_checks_its_index() {
         for (access, op) in [
             (format!("let x = v[1]{field};"), "index"),
             (format!("let x = v[1]{field};"), "index"),
-            (format!("v.set(1, {value});"), "set index"),
+            (format!("v[1] = {value};"), "set index"),
             (format!("v[1] = {value};"), "set index"),
         ] {
             let source = main_of(&format!(
@@ -514,7 +520,7 @@ fn every_vector_checks_its_index() {
 fn a_generic_function_can_fill_a_vector() {
     let source = r#"module m
         fn all<T>(x: T) -> Vec<T> { let mut v: Vec<T> = []; v.push(x); v.push(x); v }
-        fn word<T>(x: T) -> u64 { let mut v = Vec.new(); v.push(x); v[0] }
+        fn word<T>(x: T) -> u64 { let mut v: Vec<u64> = []; v.push(x); v[0] }
         fn main() -> u64 {
             let s = all("abc"); let f = all(2.5);
             if f[1] == 2.5 { s[1].len() * 10 + word(6) } else { 0 }
@@ -522,7 +528,7 @@ fn a_generic_function_can_fill_a_vector() {
     runs(source, ENGINES, "36");
     runs(source, &[LLVM], "36");
     let source = r#"module m
-        fn word<T>(x: T) -> u64 { let mut v = Vec.new(); v.push(x); v[0] }
+        fn word<T>(x: T) -> u64 { let mut v: Vec<u64> = []; v.push(x); v[0] }
         fn main() -> u64 { word("abc") }"#;
     stops(source, "Vec");
 }
@@ -540,7 +546,7 @@ fn a_closure_can_fill_a_vector_of_its_type() {
             "7",
         ),
         (
-            "let mut v = Vec.new(); let g = |x| v.push(x); g(6); g(true); v[0] * 10 + v[1]",
+            "let mut v: Vec<u64> = []; let g = |x| v.push(x); g(6); g(true); v[0] * 10 + v[1]",
             "61",
         ),
         (
@@ -589,19 +595,19 @@ fn a_closure_cannot_put_a_wrong_value_into_a_vector() {
     for (vec, body) in [
         (
             "Vec",
-            r#"let g = |x| if 1 == 1 { let mut v = Vec.new(); v.push(x); v[0] } else { 0 }; g("abc")"#,
+            r#"let g = |x| if 1 == 1 { let mut v: Vec<u64> = []; v.push(x); v[0] } else { 0 }; g("abc")"#,
         ),
         (
             "Vec",
-            "let g = |x| if 1 == 1 { let mut v = Vec.new(); v.push(x); v[0] } else { 0 }; g(2.5)",
+            "let g = |x| if 1 == 1 { let mut v: Vec<u64> = []; v.push(x); v[0] } else { 0 }; g(2.5)",
         ),
         (
             "Vec",
-            r#"let mut v = Vec.new(); let g = |x| v.push(x); g("abc"); v[0]"#,
+            r#"let mut v: Vec<u64> = []; let g = |x| v.push(x); g("abc"); v[0]"#,
         ),
         (
             "Vec",
-            "let mut v = Vec.new(); let g = |x| v.push(x); g(new P { n: 1, m: 2 }); v.len()",
+            "let mut v: Vec<u64> = []; let g = |x| v.push(x); g(new P { n: 1, m: 2 }); v.len()",
         ),
         (
             "Vec",
@@ -617,7 +623,7 @@ fn a_closure_cannot_put_a_wrong_value_into_a_vector() {
         ),
         (
             "Vec",
-            r#"let g = |x| x; let r = g("abc"); let mut v = Vec.new(); v.push(r); v[0]"#,
+            r#"let g = |x| x; let r = g("abc"); let mut v: Vec<u64> = []; v.push(r); v[0]"#,
         ),
         (
             "Vec<str>",

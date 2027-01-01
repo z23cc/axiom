@@ -349,7 +349,7 @@ fn json_decodes_only_a_whole_string_token() {
     ];
     let checks: String = (ranges.iter().enumerate())
         .map(|(i, (range, text))| {
-            format!("if !Str.eq(__json_decode_str({range}), \"{text}\") {{ return {i}; }}\n")
+            format!("if __json_decode_str({range}) != \"{text}\" {{ return {i}; }}\n")
         })
         .collect();
     engines::agree(

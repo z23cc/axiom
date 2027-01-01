@@ -424,7 +424,7 @@ fn identical_fast_images_reuse_only_regular_executables() {
     let root = test_dir("reuse");
     let app = root.join("app");
     let other = root.join("other");
-    for body in ["42", "let mut v = Vec.new(); v.push(42); v.get(0)"] {
+    for body in ["42", "let mut v: Vec<u64> = []; v.push(42); v[0]"] {
         let source = format!("module demo\nfn main() -> u64 {{ {body} }}");
         let build = || build_fast(&root, &root, &source, &[]);
         build();

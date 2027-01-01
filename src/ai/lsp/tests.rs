@@ -1402,7 +1402,7 @@ fn contextual_keywords_do_not_participate_in_local_renames() {
             "count",
         ),
         (
-            "module m\nfn f(@as: u64, x: Option<u64>) -> u64 { match x { Option<u64>.Some as s => s.value, None => @as } }",
+            "module m\nfn f(@as: u64, x: Option<u64>) -> u64 { match x { Some(s) => s, None => @as } }",
             "fallback",
         ),
     ] {

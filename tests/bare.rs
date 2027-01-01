@@ -227,15 +227,11 @@ fn axiom_definition<'a>(ir: &'a str, name: &str) -> &'a str {
 #[test]
 fn wrong_intrinsic_signatures_fail_before_codegen() {
     for (name, signature, args) in [
-        (
-            "bare_volatile_write32",
-            "(addr: u64, value: i64) -> unit",
-            "0, 0",
-        ),
+        ("bare_volatile_write32", "(addr: u64, value: i64)", "0, 0"),
         ("bare_atomic_load_acquire", "(addr: u64) -> i64", "0"),
-        ("bare_fence_seqcst", "(state: u64) -> unit", "0"),
-        ("bare_irq_save", "() -> unit", ""),
-        ("bare_irq_restore", "(state: i64) -> unit", "0"),
+        ("bare_fence_seqcst", "(state: u64)", "0"),
+        ("bare_irq_save", "()", ""),
+        ("bare_irq_restore", "(state: i64)", "0"),
         ("bare_bss_pages_512_4096", "() -> i64", ""),
         ("bare_stack_512_4096", "() -> i64", ""),
     ] {

@@ -285,6 +285,10 @@ fn a_table_that_cannot_grow_ends_the_program() {
 fn fill_seq_appends_rows_with_empty_columns() {
     // After `clear`, the new rows reuse the memory of the old ones.
     let program = |column: &str, value: &str, empty: &str| {
+        let (changed, filled) = match column {
+            "v: bool" => ("!T[0].v".to_string(), "T[i].v".to_string()),
+            _ => (format!("T[0].v != {value}"), format!("T[i].v != {empty}")),
+        };
         format!(
             "module fill
              table T {{ id: u64, {column}, }}
@@ -292,14 +296,14 @@ fn fill_seq_appends_rows_with_empty_columns() {
                  let _k = T.insert(77, {value});
                  T.fill_seq(3, 10);
                  if T.len() != 4 || T[0].id != 77 || T[1].id != 10 || T[3].id != 12 {{ return 1; }}
-                 if T[0].v != {value} {{ return 2; }}
-                 for i in 1..4 {{ if T[i].v != {empty} {{ return 3; }} }}
+                 if {changed} {{ return 2; }}
+                 for i in 1..4 {{ if {filled} {{ return 3; }} }}
                  T.clear();
                  for i in 0..4 {{ let _j = T.insert(i, {value}); }}
                  T.clear();
                  T.fill_seq(4, 5);
                  if T.len() != 4 || T[0].id != 5 || T[3].id != 8 {{ return 4; }}
-                 for i in 0..4 {{ if T[i].v != {empty} {{ return 5; }} }}
+                 for i in 0..4 {{ if {filled} {{ return 5; }} }}
                  42
              }}"
         )
@@ -452,8 +456,8 @@ fn a_compiled_table_refuses_a_column_that_it_cannot_keep() {
         struct D { n: u64 } impl Drop for D { fn drop(self) { } } struct W { n: u64, d: D }";
     // LLVM keeps a whole struct or enum, if a row that owns nothing can have it.
     for (ty, value, get, llvm) in [
-        ("Vec", "[42]", "v.get(0)", false),
-        ("Map", "one()", "v.get(1)", false),
+        ("Vec", "[42]", "v[0]", false),
+        ("Map", "one()", "v.get_or(1, 0)", false),
         ("P", "new P { a: 42, b: 1 }", "v.a", true),
         (
             "Q",

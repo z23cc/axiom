@@ -45,7 +45,7 @@ fn respell_file(path: &Path, src: &str) -> Result<Respelled, ParseError> {
     })
 }
 
-fn respell_module(
+pub(crate) fn respell_module(
     src: &str,
     load: impl Fn(&str) -> Option<LoadedWorkspace>,
 ) -> Result<Respelled, ParseError> {

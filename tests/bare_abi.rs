@@ -84,13 +84,13 @@ fn _start() uses {{ Ffi }} {{
 #[test]
 fn constrained_asm_rejects_mismatched_ffi_signatures() {
     for (name, ty, ret, constraints) in [
-        ("bare_asm_in", "u64", "u64", "r"),
-        ("bare_asm_out", "u64", "unit", "=r,0"),
-        ("bare_asm_out", "i64", "u64", "=r,0"),
+        ("bare_asm_in", "u64", " -> u64", "r"),
+        ("bare_asm_out", "u64", "", "=r,0"),
+        ("bare_asm_out", "i64", " -> u64", "=r,0"),
     ] {
         let source = format!(
             r#"module operands
-extern fn instruction(code: str, constraints: str, x: {ty}) -> {ret} uses {{ Ffi }} = {name};
+extern fn instruction(code: str, constraints: str, x: {ty}){ret} uses {{ Ffi }} = {name};
 fn _start() uses {{ Ffi }} {{ instruction("nop", "{constraints}", 41); }}
 "#
         );
