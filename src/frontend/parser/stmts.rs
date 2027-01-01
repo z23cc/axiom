@@ -1,6 +1,6 @@
 //! Block and statement parsing (`let`, assignments, `return`, `fail`, `if`, `while`, `for`, `par_for`, `parallel`, `spawn`, `arena`).
 
-use super::{DistinctNames, ParseError, Parser};
+use super::{DistinctNames, ParseError, Parser, spellings};
 use crate::ast::*;
 use crate::lexer::TokenKind;
 
@@ -84,10 +84,17 @@ impl Parser {
                             ..
                         }
                     );
-                    if !self.eat(&TokenKind::Semi)
-                        && ((has_else && branch_tail) || self.check(&TokenKind::Question))
-                    {
+                    let end = self.consumed_end();
+                    let semi = self.eat(&TokenKind::Semi);
+                    let separates = (has_else && branch_tail || self.check(&TokenKind::Question))
+                        && self.expect_no_operator_after("if").is_err();
+                    if !semi && separates {
                         self.expect_no_operator_after("if")?;
+                    }
+                    // Without the `;` an `if` at the end can be the value of the block.
+                    if semi && !separates && !(self.check(&TokenKind::RBrace) && has_value(&stmt)) {
+                        let semi = self.consumed_end();
+                        self.old(spellings::IF_SEMICOLON, [(end..semi, "")]);
                     }
                     stmts.push(stmt);
                 }

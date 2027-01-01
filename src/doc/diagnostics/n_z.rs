@@ -92,6 +92,86 @@ pub(super) const ENTRIES: &[Entry] = &[
         "Call it on the defining type with `Type.method(...)`.",
     ),
     Entry::new(
+        "SYNTAX_FIELD_INIT",
+        "An old spelling: write a field that takes the variable of its name once: `x` for `x: x`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_IF_SEMICOLON",
+        "An old spelling: no `;` after the block of an `if` statement.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_IMPORT_SEMICOLON",
+        "An old spelling: end an `import` with `;`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_MAP_TYPE",
+        "An old spelling: write the key and the value type: `Map<u64, u64>` for `Map`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_MODULE_SEMICOLON",
+        "An old spelling: no `;` after the module name.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_NUMBER",
+        "An old spelling: write a number without leading zeros and its prefix in lower case.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_PAYLOAD_PATTERN",
+        "An old spelling: show that the pattern ignores a value: `Some(_)` for `Some`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_RANGE_NEW",
+        "An old spelling: write `(a..b)` for `Range.new(a, b)`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_REPEATED_CLAUSE",
+        "An old spelling: write one clause of a kind, with commas in it.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_TEST_NAME",
+        "An old spelling: write the name of a test as a string.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_TUPLE_FIELD",
+        "An old spelling: write `.0` for `._0`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_TUPLE_TYPE",
+        "An old spelling: write `(A, B)` for `Tuple2<A, B>`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_TUPLE_VALUE",
+        "An old spelling: write `(a, b)` for `new Tuple2 { _0: a, _1: b }`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_TYPE_PARENS",
+        "An old spelling: no parentheses around a single type.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_UNIT_RETURN",
+        "An old spelling: leave out the result type of a function without a result.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_UNIT_VARIANT",
+        "An old spelling: write `E.A` for `new E.A {}`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
         "TIER_BOUNDARY_VIOLATION",
         "Client code directly calls a server function or accesses a server table.",
         "Put the call or table access inside an explicit `@server { ... }` block.",
