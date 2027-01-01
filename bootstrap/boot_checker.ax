@@ -534,25 +534,6 @@ fn borrowed_vector(sy: u64) -> bool
     SymTab[sy].slot < Fns[State[0].fn_id].param_count && Tokens[SymTab[sy].name_tok - 1].kind != 93
 }
 
-// The prover gives these slots their entry values inside of `old`.
-fn changed_slots(fi: u64) -> u64
-    uses { Tokens, ListItems, Params, Fns }
-{
-    let mut head: u64 = 0;
-    let mut p = Fns[fi].param_head;
-    let mut slot: u64 = 0;
-    while p != 0 {
-        if vector_mode(p) != 0 {
-            let item = ListItems.len();
-            let _s = ListItems.insert(slot, head);
-            head = item;
-        }
-        slot += 1;
-        p = Params[p].next;
-    }
-    head
-}
-
 fn check_vector_result(nid: u64)
     uses { State, LoadedMods, Tokens, AstNodes, Fns, SymTab, Io, Out, Console }
 {
@@ -2310,7 +2291,6 @@ fn expr_type(nid: u64) -> u64
     let tok = AstNodes[nid].tok;
     if k == 200 {
         AstNodes[nid].e = State[0].fn_id;
-        AstNodes[nid].c = changed_slots(State[0].fn_id);
         check_old_names(nid);
         let ty = check_expr(AstNodes[nid].a);
         check_old(nid);
@@ -2865,39 +2845,6 @@ fn check_assignment(nid: u64)
     check_compound(nid);
 }
 
-// The parser allocates the whole body (including both arms of branches) before the
-// while node. Slots allocated inside it are local, even when they shadow an outer name.
-fn loop_writes(nid: u64, outer_slots: u64) -> u64
-    uses { AstNodes, ListItems }
-{
-    let mut seen = Map.new();
-    let mut head: u64 = 0;
-    let mut i = AstNodes[nid].e;
-    while i < nid {
-        let k = AstNodes[i].kind;
-        if k == 11 || k == 253 || k == 254 {
-            let mut slot = AstNodes[i].e;
-            if k != 11 {
-                slot = AstNodes[i].f;
-            }
-            if slot < outer_slots && !seen.has(slot) {
-                seen.set(slot, 1);
-                let mut target = AstNodes[i].a;
-                if k != 11 {
-                    target = new_node(2, AstNodes[i].tok, 0, 0, 0);
-                    AstNodes[target].e = slot;
-                    AstNodes[target].ty = 5;
-                }
-                let item = ListItems.len();
-                let _w = ListItems.insert(target, head);
-                head = item;
-            }
-        }
-        i += 1;
-    }
-    head
-}
-
 // The variable takes the type of the bounds. Stage-0 compares an i64 range with
 // its sign, so a u64 value that could be a negative i64 is refused.
 fn check_for(nid: u64)
@@ -3051,7 +2998,6 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
         if consumed_before(scope) != consumed {
             refuse(tok, "consuming an outer variable in a loop is not in the self-hosted subset");
         }
-        AstNodes[nid].d = loop_writes(nid, outer_slots);
         return false;
     }
     if k == 270 {

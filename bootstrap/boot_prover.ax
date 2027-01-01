@@ -12,10 +12,13 @@ import boot_checker;
 //
 // For a function with `ensures`, one formula says: on each path from `requires`, each operation is
 // defined and in range, each call has the `requires` of its callee, and the result has `ensures`.
-// Calls use contracts or a checked direct constructor. A variable is `s` and its slot, and a new value
-// shadows it with `let`, so the text after a statement nests in it.
-// Each column of a table is an array `t`, shadowed in the same way by a write, and `o` is the
-// column at the start of the function. `n` is the number of rows, which no proved function changes.
+// Calls use contracts or a checked direct constructor.
+//
+// What a function can change is a place: a variable `s`, which includes the length and elements of
+// a vector, a column `t` of a table, or the number `n` of its rows. A new value shadows the name of
+// the place with `let`, so the text after a statement nests in it. Other versions of a place have
+// the number of its item in a list of places: `o` at the start of the function, `h` at the head of
+// a loop, `q` after the function gives a vector away. `m` is what a callee leaves of an argument.
 // ============================================================================
 
 fn smt_operator(op: u64) -> str {
@@ -67,7 +70,7 @@ fn smt_vec_len(slot: u64)
 }
 
 fn smt_range_open(nid: u64, universal: bool)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
 {
     let slot = AstNodes[nid].e;
     if universal {
@@ -95,7 +98,7 @@ fn smt_range_open(nid: u64, universal: bool)
 // all reaches this index only after a true prefix, any after a false one.
 // Rebind the predicate's slot locally, leaving the current index in scope outside.
 fn smt_reached(nid: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
 {
     let slot = AstNodes[nid].e;
     Out.str("(forall ((prior Int)) (=> (and (<= ");
@@ -142,6 +145,210 @@ fn opaque_effect(nid: u64) -> bool
         && tok_is(AstNodes[nid].tok, "Clock") && tok_is(AstNodes[nid].a, "now"))
 }
 
+// The name of the place that the node reads or writes.
+fn smt_place(nid: u64)
+    uses { AstNodes, Out }
+{
+    let k = AstNodes[nid].kind;
+    if k == 8 || k == 16 {
+        smt_slot("t", AstNodes[nid].e);
+        smt_slot("_", AstNodes[nid].f);
+    } else if k == 7 {
+        smt_slot("n", AstNodes[nid].f);
+    } else if k == 253 || k == 254 {
+        smt_slot("s", AstNodes[nid].f);
+    } else {
+        smt_slot("s", AstNodes[nid].e);
+    }
+}
+
+// A list has one node for each place: 2 for a variable, 8 for a column and 7 for the rows.
+fn new_place(kind: u64, tok: u64, e: u64, f: u64, ty: u64) -> u64
+    uses { AstNodes }
+{
+    let nid = new_node(kind, tok, 0, 0, 0);
+    AstNodes[nid].e = e;
+    AstNodes[nid].f = f;
+    AstNodes[nid].ty = ty;
+    nid
+}
+
+// The place that the node changes, or 0. This is the only list of what has an effect on a place.
+fn written_place(nid: u64) -> u64
+    uses { AstNodes }
+{
+    let k = AstNodes[nid].kind;
+    let tok = AstNodes[nid].tok;
+    if k == 10 {
+        return new_place(2, tok, AstNodes[nid].e, 0, AstNodes[nid].ty);
+    }
+    if k == 11 {
+        return new_place(2, tok, AstNodes[nid].e, 0, AstNodes[AstNodes[nid].a].ty);
+    }
+    if k == 253 || k == 254 {
+        return new_place(2, tok, AstNodes[nid].f, 0, 5);
+    }
+    if k == 124 && AstNodes[nid].ty == 5 {
+        return new_place(2, tok, AstNodes[nid].e, 0, 5);
+    }
+    if k == 16 {
+        return new_place(8, tok, AstNodes[nid].e, AstNodes[nid].f, 2);
+    }
+    0
+}
+
+fn find_place(head: u64, place: u64) -> u64
+    uses { AstNodes, ListItems }
+{
+    let mut cur = head;
+    while cur != 0 {
+        let other = ListItems[cur].node_id;
+        if AstNodes[other].kind == AstNodes[place].kind && AstNodes[other].e == AstNodes[place].e
+            && AstNodes[other].f == AstNodes[place].f {
+            return cur;
+        }
+        cur = ListItems[cur].next;
+    }
+    0
+}
+
+fn add_place(head: u64, place: u64) -> u64
+    uses { AstNodes, ListItems }
+{
+    if place == 0 || find_place(head, place) != 0 {
+        return head;
+    }
+    let item = ListItems.len();
+    let _p = ListItems.insert(place, head);
+    item
+}
+
+// The places that exist before the nodes first..end, and that these nodes change.
+fn written_places(first: u64, end: u64) -> u64
+    uses { AstNodes, ListItems }
+{
+    let mut head: u64 = 0;
+    let mut nid = first;
+    while nid < end {
+        let place = written_place(nid);
+        if AstNodes[place].kind != 2 || let_of(AstNodes[place].e, first, end) == 0 {
+            head = add_place(head, place);
+        }
+        nid += 1;
+    }
+    head
+}
+
+// The places of a function are lists at its body: c what can differ from its value at the start,
+// d the parameters that it gives away, e the columns and rows that it names.
+fn find_places(fi: u64)
+    uses { Tokens, AstNodes, ListItems, Params, Fns }
+{
+    let body = Fns[fi].body;
+    let first = Fns[fi].first_node;
+    let end = Fns[fi].last_node;
+    let mut changed: u64 = 0;
+    let mut given: u64 = 0;
+    let mut named: u64 = 0;
+    let mut p = Fns[fi].param_head;
+    let mut slot: u64 = 0;
+    while p != 0 {
+        if vector_mode(p) != 0 {
+            changed = add_place(changed, new_place(2, Params[p].name_tok, slot, 0, 5));
+        }
+        slot += 1;
+        p = Params[p].next;
+    }
+    let mut nid = first;
+    while nid < end {
+        let k = AstNodes[nid].kind;
+        let tok = AstNodes[nid].tok;
+        if k == 16 {
+            changed = add_place(changed, written_place(nid));
+        } else if k == 124 && AstNodes[nid].ty == 5 && AstNodes[nid].e < Fns[fi].param_count {
+            given = add_place(given, written_place(nid));
+        }
+        if k == 8 || k == 16 {
+            named = add_place(named, new_place(8, tok, AstNodes[nid].e, AstNodes[nid].f, 2));
+            named = add_place(named, new_place(7, tok, 0, AstNodes[nid].e, 2));
+        } else if k == 7 && AstNodes[nid].d == 3 {
+            named = add_place(named, new_place(7, tok, 0, AstNodes[nid].f, 2));
+        }
+        nid += 1;
+    }
+    AstNodes[body].c = changed;
+    AstNodes[body].d = given;
+    AstNodes[body].e = named;
+}
+
+// Opens the scope where each place of the list has its version with this letter.
+fn smt_rebind(version: str, places: u64) -> u64
+    uses { AstNodes, ListItems, Out }
+{
+    if places == 0 {
+        return 0;
+    }
+    Out.str("(let (");
+    let mut cur = places;
+    while cur != 0 {
+        Out.str("(");
+        smt_place(ListItems[cur].node_id);
+        Out.str(" ");
+        smt_slot(version, cur);
+        Out.str(")");
+        cur = ListItems[cur].next;
+    }
+    Out.str(") ");
+    1
+}
+
+fn declare_versions(version: str, places: u64)
+    uses { AstNodes, ListItems, Out }
+{
+    let mut cur = places;
+    while cur != 0 {
+        declare_place(version, cur, ListItems[cur].node_id);
+        cur = ListItems[cur].next;
+    }
+}
+
+// An arbitrary value that the place can have.
+fn declare_place(version: str, id: u64, place: u64)
+    uses { AstNodes, Out }
+{
+    if AstNodes[place].kind != 8 {
+        declare_const(version, id, AstNodes[place].ty);
+        return;
+    }
+    Out.str("(declare-const ");
+    smt_slot(version, id);
+    Out.str(" (Array Int Int))\n");
+}
+
+// At the start, each place of the list and not of `others` has its version `o`.
+fn declare_start(places: u64, others: u64)
+    uses { AstNodes, ListItems, Out }
+{
+    let mut cur = places;
+    while cur != 0 {
+        let place = ListItems[cur].node_id;
+        if find_place(others, place) == 0 {
+            declare_place("o", cur, place);
+            Out.str("(define-fun ");
+            smt_place(place);
+            if AstNodes[place].kind == 8 {
+                Out.str(" () (Array Int Int)");
+            } else {
+                Out.str(" () ");
+                smt_sort(AstNodes[place].ty);
+            }
+            smt_slot(" o", cur);
+            Out.str(")\n");
+        }
+        cur = ListItems[cur].next;
+    }
+}
+
 fn smt_sort(ty: u64)
     uses { AstNodes, Out }
 {
@@ -176,38 +383,12 @@ fn smt_slot(name: str, slot: u64)
     Out.u64(slot);
 }
 
-// `old` gives the changed vectors their entry values `o`. The other parameters never change.
-fn smt_old_open(nid: u64) -> u64
-    uses { AstNodes, ListItems, Out }
-{
-    let mut cur = AstNodes[nid].c;
-    let mut opened: u64 = 0;
-    while cur != 0 {
-        smt_slot("(let ((s", ListItems[cur].node_id);
-        smt_slot(" o", ListItems[cur].node_id);
-        Out.str(")) ");
-        opened += 1;
-        cur = ListItems[cur].next;
-    }
-    opened
-}
-
 // A callee can change a vector that it takes. So `ensures` can say nothing about such a
 // parameter without `old`: its name there is the arbitrary vector `q`.
 fn smt_ensures(fi: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
 {
-    let mut opened: u64 = 0;
-    let mut nid = Fns[fi].first_node;
-    while nid < Fns[fi].last_node {
-        if AstNodes[nid].kind == 124 && AstNodes[nid].ty == 5 && AstNodes[nid].e < Fns[fi].param_count {
-            smt_slot("(let ((s", AstNodes[nid].e);
-            smt_slot(" q", AstNodes[nid].e);
-            Out.str(")) ");
-            opened += 1;
-        }
-        nid += 1;
-    }
+    let opened = smt_rebind("q", AstNodes[Fns[fi].body].d);
     smt_conditions(Fns[fi].ens_head);
     close_parens(opened);
 }
@@ -270,7 +451,7 @@ fn smt_operands(nid: u64, p: u64, sorts: bool)
 
 // 1 if the predicate holds for the element, else 0.
 fn smt_counts(nid: u64, element: u64, of_slot: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
 {
     smt_slot(" (ite (let ((s", AstNodes[nid].e);
     Out.str(" ");
@@ -375,70 +556,135 @@ fn smt_count_functions(fi: u64)
     }
 }
 
-// The index is in bounds, and the rest of the path sees the changed vector.
-fn vc_set(fi: u64, nid: u64) -> u64
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
-{
-    let args = AstNodes[nid].b;
-    let index = ListItems[args].node_id;
-    let value = ListItems[ListItems[args].next].node_id;
-    let slot = AstNodes[nid].f;
-    let mut opened = vc_open(index, 0);
-    opened += vc_open(value, 0);
-    smt_claim();
-    Out.str("(< ");
-    smt_term(index);
-    Out.str(" ");
-    smt_vec_len(slot);
-    Out.str(") ");
-    opened += vc_counts(fi, slot, index, value);
-    smt_slot("(let ((s", slot);
-    Out.str(" (mkvec ");
-    smt_vec_len(slot);
-    smt_slot(" (store (vdata s", slot);
-    Out.str(") ");
-    smt_term(index);
-    Out.str(" ");
-    smt_term(value);
-    Out.str(")))) ");
-    opened + 2
-}
-
 // An expression without a value can only be a statement or the end of a block.
 fn vc_effect(fi: u64, nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
 {
-    if AstNodes[nid].kind == 253 {
-        return vc_set(fi, nid);
-    }
-    if AstNodes[nid].kind == 254 {
-        return vc_push(fi, nid);
+    if AstNodes[nid].kind == 253 || AstNodes[nid].kind == 254 {
+        return vc_write(fi, nid);
     }
     vc_open(nid, 0)
 }
 
-// The new element follows the others. Memory ends long before the length leaves u64, so no
-// path continues after a push to a vector of the greatest length.
-fn vc_push(fi: u64, nid: u64) -> u64
+// Opens what must hold for a write, and then the scope where the place has its new value.
+fn vc_write(fi: u64, nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
 {
-    let value = ListItems[AstNodes[nid].b].node_id;
-    let slot = AstNodes[nid].f;
-    let mut opened = vc_open(value, 0);
-    Out.str("(=> (< ");
-    smt_vec_len(slot);
-    Out.str(" 18446744073709551615) ");
-    opened += vc_counts(fi, slot, 0, value);
-    smt_slot("(let ((s", slot);
-    Out.str(" (mkvec (+ ");
-    smt_vec_len(slot);
-    smt_slot(" 1) (store (vdata s", slot);
-    Out.str(") ");
-    smt_vec_len(slot);
+    let k = AstNodes[nid].kind;
+    let op = AstNodes[nid].a;
+    let value = written_value(nid);
+    let mut index: u64 = 0;
+    let mut opened: u64 = 1;
+    if k == 16 {
+        index = AstNodes[nid].b;
+    } else if k == 253 {
+        index = ListItems[AstNodes[nid].b].node_id;
+    }
+    if index != 0 {
+        opened += vc_open(index, 0);
+    }
+    opened += vc_open(value, 0);
+    if k == 16 {
+        smt_row_exists(nid, 0);
+        opened += 1;
+    } else if k == 253 {
+        smt_claim();
+        Out.str("(< ");
+        smt_term(index);
+        Out.str(" ");
+        smt_vec_len(AstNodes[nid].f);
+        Out.str(") ");
+        opened += 1;
+    } else if k == 254 {
+        // Memory ends long before the length leaves u64, so no path continues after a push to a
+        // vector of the greatest length.
+        Out.str("(=> (< ");
+        smt_vec_len(AstNodes[nid].f);
+        Out.str(" 18446744073709551615) ");
+        opened += 1;
+    }
+    if k == 16 && (op == 51 || op == 52) {
+        if op == 51 {
+            Out.str("(and (<= ");
+        } else {
+            Out.str("(and (<= 0 ");
+        }
+        smt_sum(nid, op);
+        if op == 51 {
+            Out.str(" 18446744073709551615");
+        }
+        Out.str(") ");
+        opened += 1;
+    }
+    if k == 253 || k == 254 {
+        opened += vc_counts(fi, AstNodes[nid].f, index, value);
+    }
+    Out.str("(let ((");
+    smt_place(nid);
     Out.str(" ");
-    smt_term(value);
-    Out.str(")))) ");
-    opened + 2
+    smt_new_value(nid);
+    Out.str(")) ");
+    opened
+}
+
+// The operand that a write stores or combines with the old value.
+fn written_value(nid: u64) -> u64
+    uses { AstNodes, ListItems }
+{
+    let k = AstNodes[nid].kind;
+    let args = AstNodes[nid].b;
+    if k == 253 {
+        return ListItems[ListItems[args].next].node_id;
+    }
+    if k == 254 {
+        return ListItems[args].node_id;
+    }
+    AstNodes[nid].c
+}
+
+// The whole place after the write. Two keys can be equal, and a later read of the column then
+// sees the write.
+fn smt_new_value(nid: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
+{
+    let k = AstNodes[nid].kind;
+    let op = AstNodes[nid].a;
+    let value = written_value(nid);
+    if k == 253 || k == 254 {
+        let slot = AstNodes[nid].f;
+        Out.str("(mkvec ");
+        if k == 253 {
+            smt_vec_len(slot);
+        } else {
+            Out.str("(+ ");
+            smt_vec_len(slot);
+            Out.str(" 1)");
+        }
+        smt_slot(" (store (vdata s", slot);
+        Out.str(") ");
+        if k == 253 {
+            smt_term(ListItems[AstNodes[nid].b].node_id);
+        } else {
+            smt_vec_len(slot);
+        }
+        Out.str(" ");
+        smt_term(value);
+        Out.str("))");
+    } else if k == 16 {
+        Out.str("(store ");
+        smt_place(nid);
+        Out.str(" ");
+        smt_term(AstNodes[nid].b);
+        Out.str(" ");
+        if op == 50 {
+            smt_term(value);
+        } else {
+            smt_sum(nid, op);
+        }
+        Out.str(")");
+    } else {
+        smt_term(value);
+    }
 }
 
 fn is_new_vector(nid: u64) -> bool
@@ -579,7 +825,7 @@ fn smt_field_path(nid: u64) -> u64
 }
 
 fn smt_test(nid: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
 {
     let ty = AstNodes[nid].ty;
     if is_variant_type(ty) || is_option_type(ty) {
@@ -604,7 +850,7 @@ fn match_value(nid: u64) -> u64
 // Slots are distinct even when both arms use the same source name.
 // Bind the same projection in the term and in its guarded safety checks.
 fn smt_match_bind(nid: u64, arm: u64) -> u64
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
 {
     let mut binding = arm;
     let mut selector = "";
@@ -642,106 +888,28 @@ fn smt_match_bind(nid: u64, arm: u64) -> u64
     1
 }
 
-fn smt_array(name: str, nid: u64)
-    uses { AstNodes, Out }
-{
-    Out.str(name);
-    Out.u64(AstNodes[nid].e);
-    Out.str("_");
-    Out.u64(AstNodes[nid].f);
-}
-
-fn smt_row_count(tbl: u64)
-    uses { Out }
-{
-    Out.str("n");
-    Out.u64(tbl);
-}
-
 // Node 8 or 16: the cell before the node writes to it. Every stored value is a u64, and so is
 // every cell of the arbitrary first array, without a quantified axiom.
 fn smt_cell(nid: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
 {
     Out.str("(mod (select ");
-    smt_array("t", nid);
+    smt_place(nid);
     Out.str(" ");
     smt_term(AstNodes[nid].b);
     Out.str(") 18446744073709551616)");
 }
 
-// True if an access before `nid`, and not before `from`, names the same column, or the same table.
-fn column_seen(from: u64, nid: u64, same_column: bool) -> bool
-    uses { AstNodes }
+// What `old` gives the values at the start. The places are those of the function with this
+// contract, which can be a callee of the function in the proof.
+fn entry_places(nid: u64) -> u64
+    uses { AstNodes, Fns }
 {
-    let mut i = from;
-    while i < nid {
-        if same_column && is_column_access(i) && AstNodes[i].e == AstNodes[nid].e && AstNodes[i].f == AstNodes[nid].f {
-            return true;
-        }
-        if !same_column && accessed_table(i) != 0 && accessed_table(i) == accessed_table(nid) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn is_column_access(nid: u64) -> bool
-    uses { AstNodes }
-{
-    AstNodes[nid].kind == 8 || AstNodes[nid].kind == 16
-}
-
-// 1 + the table, or 0 for another node.
-fn accessed_table(nid: u64) -> u64
-    uses { AstNodes }
-{
-    if is_column_access(nid) {
-        return AstNodes[nid].e + 1;
-    }
-    if AstNodes[nid].kind == 7 && AstNodes[nid].d == 3 {
-        return AstNodes[nid].f + 1;
-    }
-    0
-}
-
-// Opens what `old` reads: the table columns and the vectors at the start of the function.
-fn smt_entry(nid: u64) -> u64
-    uses { AstNodes, ListItems, Out }
-{
-    smt_old(nid) + smt_old_open(nid)
-}
-
-// In `old`, the current names stand for the columns at the start. Returns the open parentheses.
-fn smt_old(nid: u64) -> u64
-    uses { AstNodes, Out }
-{
-    let from = AstNodes[nid].b;
-    let mut i = from;
-    let mut opened: u64 = 0;
-    while i < nid {
-        if is_column_access(i) && !column_seen(from, i, true) {
-            if opened == 0 {
-                Out.str("(let (");
-                opened = 1;
-            }
-            Out.str("(");
-            smt_array("t", i);
-            Out.str(" ");
-            smt_array("o", i);
-            Out.str(")");
-        }
-        i += 1;
-    }
-    if opened == 1 {
-        Out.str(") ");
-    }
-    opened
+    AstNodes[Fns[AstNodes[nid].e].body].c
 }
 
 fn smt_term(nid: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
 {
     let k = AstNodes[nid].kind;
     if k == 1 {
@@ -789,7 +957,7 @@ fn smt_term(nid: u64)
     } else if is_new_vector(nid) {
         Out.str("(mkvec 0 blank)");
     } else if k == 7 && AstNodes[nid].d == 3 {
-        smt_row_count(AstNodes[nid].f);
+        smt_place(nid);
     } else if k == 33 {
         if AstNodes[nid].a == 72 {
             Out.str("(mod (+ ");
@@ -801,7 +969,7 @@ fn smt_term(nid: u64)
         smt_term(AstNodes[nid].c);
         Out.str(") 18446744073709551616)");
     } else if k == 200 {
-        let opened = smt_entry(nid);
+        let opened = smt_rebind("o", entry_places(nid));
         smt_term(AstNodes[nid].a);
         close_parens(opened);
     } else if k == 41 || k == 125 {
@@ -920,7 +1088,7 @@ fn smt_term(nid: u64)
 }
 
 fn smt_guard(guard: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Guards, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
 {
     Out.str("(=> (and true");
     let mut g = guard;
@@ -975,6 +1143,17 @@ fn constructor_result(fi: u64) -> u64
     0
 }
 
+// The item of a parameter in the list of what the function can change.
+fn changed_param(fi: u64, slot: u64) -> u64
+    uses { AstNodes, ListItems, Fns }
+{
+    let mut cur = AstNodes[Fns[fi].body].c;
+    while cur != 0 && (AstNodes[ListItems[cur].node_id].kind != 2 || AstNodes[ListItems[cur].node_id].e != slot) {
+        cur = ListItems[cur].next;
+    }
+    cur
+}
+
 // Bind the callee's slots simultaneously, before any can shadow a caller slot.
 fn smt_contract(call: u64, fi: u64, post: bool)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
@@ -993,7 +1172,7 @@ fn smt_contract(call: u64, fi: u64, post: bool)
                 // The callee's `old` reads the argument. What it leaves of it is unknown here.
                 smt_slot("(s", slot);
                 smt_slot(" m", value);
-                smt_slot(")(o", slot);
+                smt_slot(")(o", changed_param(fi, slot));
             } else {
                 smt_slot("(s", slot);
             }
@@ -1132,7 +1311,7 @@ fn vc_open(nid: u64, guard: u64) -> u64
         // Only the operand sees the entry values, not the guard or the text that follows.
         Out.str("(and ");
         smt_guard(guard);
-        let rebound = smt_entry(nid);
+        let rebound = smt_rebind("o", entry_places(nid));
         let inside = vc_open(AstNodes[nid].a, 0);
         Out.str("true");
         close_parens(inside + rebound + 1);
@@ -1254,67 +1433,16 @@ fn vc_open(nid: u64, guard: u64) -> u64
     opened + 2
 }
 
-// Opens the condition that the key of node 8 or 16 is a row of its table.
-fn smt_row_exists(nid: u64, guard: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Guards, Io, Out, Console }
+fn smt_sum(nid: u64, op: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
 {
-    smt_claim();
-    smt_guard(guard);
-    Out.str("(< ");
-    smt_term(AstNodes[nid].b);
-    Out.str(" ");
-    smt_row_count(AstNodes[nid].e);
-    Out.str(")) ");
-}
-
-// A write to one cell. Two keys can be equal, and a later read of the array then sees the write.
-fn vc_write(nid: u64) -> u64
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
-{
-    let op = AstNodes[nid].a;
-    let value = AstNodes[nid].c;
-    let mut opened = vc_open(AstNodes[nid].b, 0) + vc_open(value, 0);
-    smt_row_exists(nid, 0);
-    opened += 1;
-    if op == 51 || op == 52 {
-        if op == 51 {
-            Out.str("(and (<= ");
-        } else {
-            Out.str("(and (<= 0 ");
-        }
-        smt_written(nid);
-        if op == 51 {
-            Out.str(" 18446744073709551615");
-        }
-        Out.str(") ");
-        opened += 1;
-    }
-    Out.str("(let ((");
-    smt_array("t", nid);
-    Out.str(" (store ");
-    smt_array("t", nid);
-    Out.str(" ");
-    smt_term(AstNodes[nid].b);
-    Out.str(" ");
-    smt_written(nid);
-    Out.str("))) ");
-    opened + 1
-}
-
-fn smt_written(nid: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
-{
-    let op = AstNodes[nid].a;
-    if op == 50 {
-        smt_term(AstNodes[nid].c);
-        return;
-    }
     if op == 55 {
-        Out.str("(mod (+ ");
-    } else if op == 51 {
-        Out.str("(+ ");
-    } else {
+        Out.str("(mod ");
+    }
+    if op == 52 {
         Out.str("(- ");
+    } else {
+        Out.str("(+ ");
     }
     smt_cell(nid);
     Out.str(" ");
@@ -1323,6 +1451,19 @@ fn smt_written(nid: u64)
     if op == 55 {
         Out.str(" 18446744073709551616)");
     }
+}
+
+// Opens the condition that the key of node 8 or 16 is a row of its table.
+fn smt_row_exists(nid: u64, guard: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+{
+    smt_claim();
+    smt_guard(guard);
+    Out.str("(< ");
+    smt_term(AstNodes[nid].b);
+    Out.str(" ");
+    smt_slot("n", AstNodes[nid].e);
+    Out.str(")) ");
 }
 
 fn close_parens(n: u64)
@@ -1386,20 +1527,7 @@ fn vc_loop(fi: u64, cur: u64, tail: u64, cont: u64)
     smt_invariants(nid);
     Out.str(" ");
     let mut opened: u64 = 3;
-    let mut w = AstNodes[nid].d;
-    if w != 0 {
-        Out.str("(let (");
-        while w != 0 {
-            Out.str("(s");
-            Out.u64(AstNodes[ListItems[w].node_id].e);
-            Out.str(" h");
-            Out.u64(w);
-            Out.str(")");
-            w = ListItems[w].next;
-        }
-        Out.str(") ");
-        opened += 1;
-    }
+    opened += smt_rebind("h", AstNodes[nid].d);
     Out.str("(=> ");
     smt_facts(inv);
     Out.str(" ");
@@ -1479,19 +1607,6 @@ fn vc_loop_end(nid: u64)
     close_parens(opened + 3);
 }
 
-fn vc_bind(nid: u64) -> u64
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
-{
-    let value = AstNodes[nid].c;
-    let opened = vc_open(value, 0);
-    Out.str("(let ((s");
-    Out.u64(AstNodes[nid].e);
-    Out.str(" ");
-    smt_term(value);
-    Out.str(")) ");
-    opened + 1
-}
-
 fn vc_next(fi: u64, cur: u64, tail: u64, cont: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Conts, Io, Out, Console }
 {
@@ -1517,12 +1632,8 @@ fn vc_next(fi: u64, cur: u64, tail: u64, cont: u64)
     let k = AstNodes[nid].kind;
     if k == 12 {
         vc_result(fi, AstNodes[nid].a);
-    } else if k == 10 || k == 11 {
-        let opened = vc_bind(nid);
-        vc_stmts(fi, next, tail, cont);
-        close_parens(opened);
-    } else if k == 16 {
-        let opened = vc_write(nid);
+    } else if k == 10 || k == 11 || k == 16 {
+        let opened = vc_write(fi, nid);
         vc_stmts(fi, next, tail, cont);
         close_parens(opened);
     } else if k == 15 {
@@ -1835,29 +1946,6 @@ fn smt_vec_sort()
     Out.str("(declare-const blank (Array Int Int))\n");
 }
 
-fn smt_tables(fi: u64)
-    uses { AstNodes, Fns, Out }
-{
-    let from = Fns[fi].first_node;
-    let mut nid = from;
-    while nid < Fns[fi].last_node {
-        let table1 = accessed_table(nid);
-        if table1 != 0 && !column_seen(from, nid, false) {
-            declare_const("n", table1 - 1, 2);
-        }
-        if is_column_access(nid) && !column_seen(from, nid, true) {
-            Out.str("(declare-const ");
-            smt_array("o", nid);
-            Out.str(" (Array Int Int))\n(define-fun ");
-            smt_array("t", nid);
-            Out.str(" () (Array Int Int) ");
-            smt_array("o", nid);
-            Out.str(")\n");
-        }
-        nid += 1;
-    }
-}
-
 fn uses_vectors(fi: u64) -> bool
     uses { AstNodes, Params, Fns }
 {
@@ -1886,19 +1974,16 @@ fn smt_declarations(fi: u64)
     let mut p = Fns[fi].param_head;
     let mut slot: u64 = 0;
     while p != 0 {
-        if Params[p].ty != 4 && Params[p].ty != 9 {
+        if Params[p].ty != 4 && Params[p].ty != 9 && changed_param(fi, slot) == 0 {
             declare_const("s", slot, Params[p].ty);
-        }
-        if vector_mode(p) != 0 {
-            smt_slot("(define-fun o", slot);
-            smt_slot(" () Vec s", slot);
-            Out.str(")\n");
-            declare_const("q", slot, 5);
         }
         slot += 1;
         p = Params[p].next;
     }
-    smt_tables(fi);
+    let body = Fns[fi].body;
+    declare_start(AstNodes[body].c, 0);
+    declare_start(AstNodes[body].e, AstNodes[body].c);
+    declare_versions("q", AstNodes[body].d);
     smt_count_functions(fi);
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
@@ -1908,12 +1993,8 @@ fn smt_declarations(fi: u64)
         if AstNodes[nid].ty == 5 && (AstNodes[nid].kind == 124 || AstNodes[nid].kind == 250) {
             declare_const("m", nid, 5);
         }
-        if AstNodes[nid].kind == 14 && Fns[fi].proof != 0 {
-            let mut w = AstNodes[nid].d;
-            while w != 0 {
-                declare_const("h", w, AstNodes[ListItems[w].node_id].ty);
-                w = ListItems[w].next;
-            }
+        if AstNodes[nid].kind == 14 {
+            declare_versions("h", AstNodes[nid].d);
         }
         nid += 1;
     }
@@ -2361,7 +2442,7 @@ fn guess_from_result(fi: u64, loop_id: u64, counter: u64, limit: u64)
             let mut w = AstNodes[loop_id].d;
             while w != 0 {
                 let value = ListItems[w].node_id;
-                if AstNodes[value].ty == Fns[fi].ret {
+                if AstNodes[value].kind == 2 && AstNodes[value].ty == Fns[fi].ret {
                     guess_promise(fi, loop_id, promise, value, counter, limit);
                 }
                 w = ListItems[w].next;
@@ -2411,7 +2492,7 @@ fn guess_from_variables(fi: u64, loop_id: u64)
     let mut w = AstNodes[loop_id].d;
     while w != 0 {
         let x = ListItems[w].node_id;
-        if AstNodes[x].ty == 2 || AstNodes[x].ty == 7 {
+        if AstNodes[x].kind == 2 && (AstNodes[x].ty == 2 || AstNodes[x].ty == 7) {
             let start = start_value(fi, loop_id, AstNodes[x].e);
             if start != 0 {
                 guess(loop_id, binary(65, x, start));
@@ -2419,7 +2500,7 @@ fn guess_from_variables(fi: u64, loop_id: u64)
             }
             let mut v = AstNodes[loop_id].d;
             while v != 0 {
-                if v != w {
+                if v != w && AstNodes[ListItems[v].node_id].kind == 2 {
                     guess(loop_id, binary(62, x, ListItems[v].node_id));
                     guess(loop_id, binary(63, x, ListItems[v].node_id));
                 }
@@ -2529,7 +2610,7 @@ fn orders_neighbors(nid: u64) -> bool
 
 // The comparison of the elements at two positions, each a term of the formula.
 fn smt_order(nid: u64, first: str, last: str)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
 {
     let order = AstNodes[nid].c;
     Out.str(smt_operator(AstNodes[order].a));
@@ -2549,7 +2630,7 @@ fn smt_order(nid: u64, first: str, last: str)
 }
 
 fn smt_pair(nid: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
 {
     Out.str("(and (<= ");
     smt_term(AstNodes[nid].a);
@@ -2683,7 +2764,7 @@ fn guess_gaps(fi: u64, loop_id: u64, all: u64)
     let mut w = AstNodes[loop_id].d;
     while w != 0 {
         let x = ListItems[w].node_id;
-        if AstNodes[x].ty == 2 && here != 0 {
+        if AstNodes[x].kind == 2 && AstNodes[x].ty == 2 && here != 0 {
             let next = binary(40, x, literal(x, 1));
             let wide = new_node(110, AstNodes[x].tok, low, binary(40, high, literal(x, 1)),
                 binary(71, binary(60, variable(x, binder), x), each));
@@ -2868,6 +2949,13 @@ fn prove(fi: u64)
 {
     let prefix = prefix_loop(fi);
     let calls = check_provable(fi, prefix);
+    let mut nid = Fns[fi].first_node;
+    while nid < Fns[fi].last_node {
+        if AstNodes[nid].kind == 14 {
+            AstNodes[nid].d = written_places(AstNodes[nid].e, nid);
+        }
+        nid += 1;
+    }
     let inferred = prefix == 0 && lacks_invariant(fi);
     let answer = solve(fi, prefix);
     if answer != 0 && inferred {
@@ -2898,6 +2986,7 @@ fn prove_all() -> u64
             Fns[fi].proof = 1;
             proven += 1;
         }
+        find_places(fi);
         fi += 1;
     }
     let mut found = proven > 0;
@@ -3180,7 +3269,7 @@ fn prove_call_inputs(fi: u64, call: u64) -> bool
             if init == 0 {
                 return false;
             }
-            opened += vc_bind(init);
+            opened += vc_write(fi, init);
         }
         arg = ListItems[arg].next;
     }

@@ -258,12 +258,13 @@ fn build_methods()
 //   25 if expression a=condition b=then value c=else value
 //   10 let a=mut b=type token c=value e=slot 11 assignment a=variable or field c=value e=slot
 //   12 return a=value|0                      13 if a=condition b=then c=else|0
-//   14 while a=condition b=body c=invariants d=outer variables written e=first body node
+//   14 while a=condition b=body c=invariants d=places that it changes, for the prover e=first body node
 //      f=measure of `decreases`|0
 //  160 break                                161 continue
 //   15 expression a=value
 //   16 column assignment a=token kind b=key c=value d=name token e=table f=position
 //   17 arena a=block                         20 block a=statements b=result|0
+//      c,d,e of the body of a function: lists of places, see find_places in boot_prover
 //   30 table definition                      31 trait implementation
 //  180 constructor of a container: a=name token b=arguments c=count e=row of Methods f=type
 //  181 method of a container field: the same fields with d=field access
@@ -297,7 +298,7 @@ fn build_methods()
 //  173 AuditLog.record: b=arguments c=count
 //  175 sanitize: a=operand
 //  176 @server durable table. Its storage is a row of Tables, like that of node 30.
-//  200 old: a=operand b=first node inside c=list of the slots of `take` and `mut` vectors e=function
+//  200 old: a=operand b=first node inside e=function
 //  240 secret: a=operand
 //  241 union of two states: a,b=types of the states c=family. The result type of a function.
 //      A constructor 122 or 125 of such a result has f=1|2, the position of its state.
