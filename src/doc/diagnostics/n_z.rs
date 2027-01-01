@@ -97,6 +97,16 @@ pub(super) const ENTRIES: &[Entry] = &[
         "Correct the handler name or define a top-level function with that name.",
     ),
     Entry::new(
+        "SHIFT_RANGE",
+        "A shift has a constant count that is not from 0 to 63.",
+        "Write a count below 64. To shift by a count that can be larger, decide first what the result is then.",
+    ),
+    Entry::new(
+        "SIGN_MISMATCH",
+        "A `u64` value is used where the program needs an `i64`, or an `i64` where it needs a `u64`.",
+        "Write `I64.from_bits(x)` or `U64.from_bits(x)` to keep the 64 bits, or give the value the right type where it is made.",
+    ),
+    Entry::new(
         "STATIC_METHOD_ON_INSTANCE",
         "An instance calls a method that takes no `self` parameter.",
         "Call it on the defining type with `Type.method(...)`.",

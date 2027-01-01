@@ -97,7 +97,7 @@ fn expr(
         }
         Expr::Binary { op, lhs, rhs, .. } => {
             let a = expr(lhs, env, smt, path)?;
-            let mut b = expr(rhs, env, smt, path)?;
+            let b = expr(rhs, env, smt, path)?;
             let op = match op {
                 BinOp::WrapAdd => "bvadd",
                 BinOp::WrapSub => "bvsub",
@@ -114,7 +114,7 @@ fn expr(
                     }
                 }
                 BinOp::Shl | BinOp::Shr => {
-                    b = format!("((_ zero_extend 58) ((_ extract 5 0) {b}))");
+                    smt.trap_if(path, &format!("(bvuge {b} (_ bv64 64))"));
                     if *op == BinOp::Shl { "bvshl" } else { "bvlshr" }
                 }
                 _ => return Err(format!("unsupported source operator {op:?}")),

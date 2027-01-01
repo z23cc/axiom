@@ -5,7 +5,7 @@ use crate::support;
 use engines::{ALL, ENGINES, agree, no_check, refused, runs, traps, wasm};
 
 /// The program ends with `fault` on every engine that compiles it.
-fn stops(source: &str, fault: &str, native_exit: i32) {
+pub(crate) fn stops(source: &str, fault: &str, native_exit: i32) {
     traps(source);
     stops_native(source, fault, native_exit);
 }
@@ -850,8 +850,7 @@ fn a_u64_compares_with_an_i64_after_a_conversion() {
 #[test]
 fn a_crc_loop_keeps_the_bits_above_32() {
     for (ty, shift, main, value) in [
-        // The count of a shift is its low six bits, so this is `x >> 6`.
-        ("u64", 70, "crc(18446744073709551615)", 1125899151675506),
+        ("u64", 6, "crc(18446744073709551615)", 1125899151675506),
         ("i64", 32, "if crc(-1) == -755167118 { 1 } else { 0 }", 1),
     ] {
         agree(

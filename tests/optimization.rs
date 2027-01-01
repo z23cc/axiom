@@ -45,6 +45,7 @@ mod mono_scalar;
 mod native_adapters;
 mod native_link;
 mod nested_inference;
+mod number_stops;
 mod par_for_jump;
 mod polynomial_inference;
 mod power_of_two_remainder;

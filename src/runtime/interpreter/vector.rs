@@ -105,11 +105,17 @@ impl Elem {
     }
 
     /// `value` as an element.
-    fn hold(self, value: &Value) -> Result<Value, RuntimeFault> {
+    pub(super) fn hold(self, value: &Value) -> Result<Value, RuntimeFault> {
         let held = match self {
             Elem::U64 => word(value).map(Value::U64),
             Elem::I64 => word(value).map(|n| Value::I64(n as i64)),
-            Elem::U8 => word(value).map(|n| Value::U64(n as u8 as u64)),
+            Elem::U8 => match word(value) {
+                Some(n) if n > u8::MAX.into() => {
+                    let text = value.display();
+                    return Err(RuntimeFault::Overflow(format!("u8_overflow on {text}")));
+                }
+                byte => byte.map(Value::U64),
+            },
             Elem::F64 => value.as_f64().map(Value::F64),
             Elem::F32 => value.as_f64().map(|n| Value::F64(n as f32 as f64)),
             Elem::Str => matches!(value, Value::Str(_)).then(|| value.clone()),
@@ -227,15 +233,18 @@ impl Vector {
 
     /// The element type of the place that the vector is in: `Vec.new()` does not say what it is
     /// for, and `[1, 2]` is no `Vec<u8>` by itself.
-    pub(super) fn become_(&mut self, elem: Elem) {
+    pub(super) fn become_(&mut self, elem: Elem) -> Result<(), RuntimeFault> {
         if self.elem == elem || elem == Elem::U64 {
-            return;
+            return Ok(());
         }
-        if let Items::List(items) = &self.items
-            && let Ok(vec) = Vector::holding(elem, items)
-        {
-            *self = vec;
+        if let Items::List(items) = &self.items {
+            match Vector::holding(elem, items) {
+                Ok(vec) => *self = vec,
+                Err(fault @ RuntimeFault::Overflow(_)) => return Err(fault),
+                Err(_) => {}
+            }
         }
+        Ok(())
     }
 
     /// The fault of the runtime, with the names that it has for the vectors.
@@ -368,7 +377,7 @@ impl Interpreter<'_> {
             "push" => vec.push(arg(0))?,
             "get" | "get_unchecked" => {
                 let stored = vec.get(arg_u64(args, 0))?;
-                return Ok(self.element(Container::Vec(id), Some(stored)));
+                return self.element(Container::Vec(id), Some(stored));
             }
             "set" | "set_unchecked" => vec.set(arg_u64(args, 0), arg(1))?,
             "len" => return Ok(Value::U64(vec.len() as u64)),
@@ -380,7 +389,7 @@ impl Interpreter<'_> {
                     _ => None,
                 };
                 let last = vec.list()?.pop().or(zero);
-                return Ok(self.element(Container::Vec(id), last));
+                return self.element(Container::Vec(id), last);
             }
             "sort" => vec.sort()?,
             "reverse" => vec.list()?.reverse(),
@@ -405,7 +414,7 @@ impl Interpreter<'_> {
                     },
                 };
                 let slice = self.world.new_vec(slice);
-                return Ok(self.world.reassign(Some(&Value::VecHandle(id)), slice));
+                return self.world.reassign(Some(&Value::VecHandle(id)), slice);
             }
             "sum" | "wrapping_sum"
                 if method == "sum" || matches!(vec.elem, Elem::U64 | Elem::I64 | Elem::U8) =>

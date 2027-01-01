@@ -96,7 +96,7 @@ impl Checker<'_> {
     }
 
     /// Refuses a literal that an `u8` cannot hold as an element of the vector `vec`. Any other
-    /// value keeps its low 8 bits there.
+    /// value above 255 stops the program.
     pub(super) fn check_byte_literal(&mut self, value: &Expr, vec: &str, f: &FnDef) {
         let number = match value {
             Expr::IntLit(n, _) => *n,

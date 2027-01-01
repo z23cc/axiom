@@ -1854,7 +1854,7 @@ func main() {
 	fmt.Println(top(3))
 	fmt.Println(sum(5))
 	fmt.Println(div(-7, 2))
-	fmt.Println(div(-9223372036854775807 - 1, -1))
+	fmt.Println(div(-9223372036854775807 - 1, 1))
 }
 "#;
 

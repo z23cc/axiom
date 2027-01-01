@@ -86,6 +86,7 @@ impl Interpreter<'_> {
             }
         };
         self.conform(value, &ty)
+            .expect("an input has its declared type")
     }
 
     fn place_fields(

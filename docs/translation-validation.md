@@ -36,8 +36,8 @@ An unsigned division or remainder by zero sets the trap condition, including
 in a binding whose value goes unused. SMT bit-vector division has a value
 even at zero, so comparing only the values would miss faults. Values printed
 for a trapping side have no runtime meaning. Both sides trapping counts as
-agreement. The source shift count uses a six-bit extraction and the Wasm
-shift count uses a mask of 63, following the
+agreement. A source shift by 64 or more sets the trap condition. The Wasm
+shift count uses a mask of 63 behind the check that the backend emits, following the
 [integer semantics](verification-and-execution.md#integer-behavior-and-proof-scope).
 
 For a source `if`, the condition is evaluated unconditionally. A division

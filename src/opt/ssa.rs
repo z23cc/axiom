@@ -31,6 +31,7 @@ mod cfg_build;
 mod desugar;
 mod dom;
 mod fusion;
+mod guards;
 mod gvn;
 mod inline;
 mod liveness;
@@ -50,6 +51,7 @@ pub use simd::{SsaSimdKind, SsaSimdLoop, VecSimdOp, detect_ssa_simd_loops};
 use cfg_build::*;
 use desugar::*;
 use dom::*;
+use guards::Guards;
 use inline::inline_small_pure_fns;
 use reconstruct::reconstruct_ast_from_ssa;
 

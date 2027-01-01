@@ -17,8 +17,8 @@ fn zeroed_vectors_have_writable_elements_and_can_grow() {
             let mut v = Vec<u8>.zeroed(n);
             if v.len() != n { return 0; }
             for i in 0..n { if v[i] != 0 { return 0; } }
-            v[n - 1] = 299 + 1;
-            v.push(510 + 1);
+            v[n - 1] = 43 + 1;
+            v.push(254 + 1);
             if v.len() != n + 1 || v[n - 1] != 44 || v[0] != 0 { return 0; }
             v[n]
         }"#,
@@ -35,7 +35,7 @@ fn zeroed_vectors_have_writable_elements_and_can_grow() {
             (
                 "let mut v = Vec<u8>.zeroed(0);
                  if v.len() != 0 { return 0; }
-                 v.push(299 + 1); if v.len() != 1 { return 0; } v[0]",
+                 v.push(43 + 1); if v.len() != 1 { return 0; } v[0]",
                 44,
             ),
         ],

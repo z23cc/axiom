@@ -76,7 +76,7 @@ impl<'a> Interpreter<'a> {
                 for (k, v) in fields {
                     let v = self.eval_expr(v, env)?;
                     let ty = self.types.field(name, k).cloned();
-                    map.insert(k.clone(), self.conform_opt(v, ty.as_ref()));
+                    map.insert(k.clone(), self.conform_opt(v, ty.as_ref())?);
                 }
                 Ok(Value::Struct(name.clone(), map))
             }
@@ -90,7 +90,7 @@ impl<'a> Interpreter<'a> {
                 for (k, v) in fields {
                     let v = self.eval_expr(v, env)?;
                     let ty = self.types.variant_field(typestate, variant, k).cloned();
-                    map.insert(k.clone(), self.conform_opt(v, ty.as_ref()));
+                    map.insert(k.clone(), self.conform_opt(v, ty.as_ref())?);
                 }
                 Ok(Value::Variant(typestate.clone(), variant.clone(), map))
             }
@@ -235,7 +235,7 @@ impl<'a> Interpreter<'a> {
             return match bval {
                 Value::VecHandle(id) => {
                     let stored = self.world.vecs[id].get(arg_u64(&[kv], 0))?;
-                    Ok(self.element(Container::Vec(id), Some(stored)))
+                    self.element(Container::Vec(id), Some(stored))
                 }
                 Value::MapHandle(id) => self.map_value(id, &MapKey::new(kv)?),
                 other => Err(RuntimeFault::RuntimeError(format!(
@@ -418,14 +418,19 @@ impl<'a> Interpreter<'a> {
         ty: Option<&TypeExpr>,
         env: &mut BTreeMap<String, Value>,
     ) -> Result<Value, RuntimeFault> {
-        let mut vals = Vec::with_capacity(elems.len());
-        for el in elems {
-            vals.push(self.eval_expr(el, env)?);
-        }
         let elem = ty.and_then(|ty| match self.types.resolve(ty) {
             TypeExpr::Named(name) => Elem::of(&self.types, name),
             _ => None,
         });
+        let mut vals = Vec::with_capacity(elems.len());
+        for el in elems {
+            let val = self.eval_expr(el, env)?;
+            // A wrong element stops the program before the next one runs.
+            vals.push(match elem {
+                Some(elem) => elem.hold(&val)?,
+                None => val,
+            });
+        }
         let vec = match elem {
             Some(elem) => Vector::holding(elem, &vals)?,
             None => Vector::literal(&vals)?,
@@ -550,12 +555,12 @@ impl<'a> Interpreter<'a> {
                 }
             }
             BinOp::Div => match (l.as_i128(), r.as_i128()) {
-                (Some(n), Some(-1)) => self.negated(n),
+                (Some(n), Some(-1)) if n != i64::MIN.into() => self.negated(n),
                 _ => eval_arith_div(&l, &r, &fmt::format_expr(expr)),
             },
             BinOp::Mod => eval_arith_mod(&l, &r, &fmt::format_expr(expr)),
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
-                Ok(eval_bitwise(op, &l, &r))
+                eval_bitwise(op, &l, &r, || fmt::format_expr(expr))
             }
             BinOp::And | BinOp::Or => unreachable!(),
         }
@@ -655,7 +660,7 @@ impl<'a> Interpreter<'a> {
                         "{n} does not fit the C type of a parameter of `{symbol}`"
                     )));
                 }
-                *arg = self.conform(arg.clone(), &p.ty);
+                *arg = self.conform(arg.clone(), &p.ty)?;
             }
             if let Some(res) = crate::stdlib::call_extern_runtime(
                 &symbol,
@@ -671,7 +676,7 @@ impl<'a> Interpreter<'a> {
                     Value::I64(n) => Value::I64(signature.ret.narrow(n as u64) as i64),
                     v => v,
                 };
-                return Ok(self.conform(v, &external.ret_ty));
+                return self.conform(v, &external.ret_ty);
             }
         }
         let res = self.call_fn(callee, &mut evaluated)?;

@@ -60,11 +60,6 @@ impl<'a> Encoder<'a> {
             Shr => "bvlshr",
             _ => return None,
         };
-        let b = if matches!(op, Shl | Shr) {
-            format!("(bvand {b} (_ bv63 64))")
-        } else {
-            b
-        };
         let id = self.next;
         self.next += 1;
         let value = format!("v{id}");
@@ -76,6 +71,7 @@ impl<'a> Encoder<'a> {
         match op {
             Add => self.trap_if(id, format!("(bvult {value} {a})"), OVERFLOW),
             Sub => self.trap_if(id, format!("(bvult {a} {b})"), UNDERFLOW),
+            Shl | Shr => self.trap_if(id, format!("(bvugt {b} (_ bv63 64))"), OVERFLOW),
             Div | Mod => self.trap_if(id, format!("(= {b} (_ bv0 64))"), DIV_ZERO),
             Mul => {
                 // A constant multiplier needs only a bound comparison. For

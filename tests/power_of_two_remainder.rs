@@ -52,7 +52,7 @@ fn shifted_remainder_matches_the_low_bits_across_guarded_paths() {
     let bad = check(
         "fn f(x: u64, n: u64) -> u64 requires { n < 64 }
          ensures |r| { r == (x << n) }
-         { (x % (1 << (64 - n))) << n }",
+         { (x % (1 << ((64 - n) & 63))) << n }",
         VerifyStatus::ProofFailed,
     );
     let witness = bad.counterexample.unwrap();
@@ -72,9 +72,9 @@ fn conditional_keeps_the_wider_integer_branch() {
 }
 
 #[test]
-fn literal_and_variable_counts_use_the_low_six_bits() {
-    for k in [0u64, 1, 63, 64, 65, u64::MAX] {
-        let expected = u64::MAX % 1u64.wrapping_shl(k as u32);
+fn literal_and_variable_counts_agree_up_to_63() {
+    for k in [0u64, 1, 62, 63] {
+        let expected = u64::MAX % (1 << k);
         let result = check(
             &format!(
                 "fn f(x: u64) -> u64 requires {{ x == {} }}
@@ -90,7 +90,7 @@ fn literal_and_variable_counts_use_the_low_six_bits() {
     check(
         &format!(
             "fn f(x: u64, {count}: u64) -> u64
-         ensures |r| {{ r < (1 << {count}) }}
+         requires {{ {count} < 64 }} ensures |r| {{ r < (1 << {count}) }}
          {{ x % (1 << {count}) }}"
         ),
         VerifyStatus::Proven,
@@ -100,19 +100,20 @@ fn literal_and_variable_counts_use_the_low_six_bits() {
 #[test]
 fn safety_obligations_are_not_absorbed_by_the_mask() {
     let result = check(
-        "fn f(x: u64, k: u64) -> u64 requires { k <= 64 }
+        "fn f(x: u64, k: u64) -> u64 requires { k > 0, k <= 64 }
          ensures |r| { r <= x } { x % (1 << (64 - k)) }",
         VerifyStatus::Proven,
     );
     assert_eq!(
         (result.obligations_checked, result.obligations_proven),
-        (3, 3)
+        (4, 4)
     );
     for (expr, fault) in [
         ("x % (1 << (k - 1))", "u64_underflow"),
         ("x % (1 << (k + 1))", "u64_overflow"),
         ("(x + 1) % (1 << k)", "u64_overflow"),
-        ("x % (2 << k)", "mod_by_zero"),
+        ("x % (1 << k)", "shift_range"),
+        ("x % (2 << (k & 63))", "mod_by_zero"),
     ] {
         let bad = check(
             &format!("fn f(x: u64, k: u64) -> u64 ensures |r| {{ r == r }} {{ {expr} }}"),
@@ -141,22 +142,22 @@ fn signed_and_non_power_divisors_do_not_use_the_mask_law() {
 #[test]
 fn quotient_by_a_shifted_one_is_a_logical_shift_for_unsigned_words() {
     check(
-        "fn word(x: u64, k: u64) -> u64
+        "fn word(x: u64, k: u64) -> u64 requires { k < 64 }
          ensures |r| { r == (x >> k) } { x / (1 << k) }",
         VerifyStatus::Proven,
     );
     check(
-        "fn word(x: u64, k: u64) -> u64
+        "fn word(x: u64, k: u64) -> u64 requires { k < 64 }
          ensures |r| { r == ((x % 2) >> k) } { (x % 2) / (1 << k) }",
         VerifyStatus::Proven,
     );
-    for k in [0, 4, 63, 64, 65, u64::MAX] {
+    for k in [0, 4, 62, 63] {
         check(
             &format!(
                 "fn word(x: u64, k: u64) -> u64
              requires {{ k == {k}, x == 18446744073709551615 }}
              ensures |r| {{ r == {} }} {{ x / (1 << k) }}",
-                u64::MAX >> (k & 63)
+                u64::MAX >> k
             ),
             VerifyStatus::Proven,
         );
@@ -178,7 +179,7 @@ fn quotient_shift_preserves_faults_and_rejects_invalid_identities() {
         check(f, VerifyStatus::ProofFailed);
     }
     let bad = check(
-        "fn word(x: u64, k: u64) -> u64
+        "fn word(x: u64, k: u64) -> u64 requires { k < 64 }
          ensures |r| { r <= x } { x / (2 << k) }",
         VerifyStatus::ProofFailed,
     );

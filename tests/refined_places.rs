@@ -1176,15 +1176,14 @@ fn a_loop_over_a_column_checks_each_row() {
 #[test]
 fn a_right_value_is_not_refused() {
     for (body, value) in [
-        // A vector keeps the low 8 bits of an `u8`. It checks the other small types, and gives back
-        // the last number that fits.
-        ("let mut v: Vec<u8> = [1]; v.push(299 + 1); v[1]", 44),
+        // A vector of a small type gives back the last number that fits.
+        ("let mut v: Vec<u8> = [1]; v.push(254 + 1); v[1]", 255),
         (
             "let v: Vec<u16> = [65535]; let w: Vec<u32> = [4294967295]; v[0] + w[0]",
             4295032830,
         ),
         (
-            "let mut v: Vec<u8> = [1, 299 + 1]; v[0] = 300 + 1; v[1] = 301 + 1; v[0] * 1000 + v[1]",
+            "let mut v: Vec<u8> = [1, 254 + 1]; v[0] = 44 + 1; v[1] = 45 + 1; v[0] * 1000 + v[1]",
             45046,
         ),
         (

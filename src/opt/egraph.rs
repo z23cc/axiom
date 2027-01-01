@@ -218,7 +218,9 @@ impl<'e> EGraph<'e> {
             ENode::BitAnd(a, b) => [a, b]
                 .iter()
                 .any(|&x| self.const_val(x).is_some_and(|k| k <= bound)),
-            ENode::Shr(_, n) => self.const_val(n).is_some_and(|v| v & 63 >= shift as i128),
+            ENode::Shr(_, n) => self
+                .const_val(n)
+                .is_some_and(|v| (shift.into()..64).contains(&v)),
             ENode::Mod(_, n) => self.const_val(n).is_some_and(|v| v > 0 && v - 1 <= bound),
             _ => false,
         })
@@ -1534,13 +1536,7 @@ fn hoist_pure_calls_in_expr(
             walk(lhs);
             false
         }
-        Expr::Binary { op, lhs, rhs, .. } => {
-            let can_fault = matches!(
-                op,
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
-            );
-            walk(lhs) && walk(rhs) && !can_fault
-        }
+        Expr::Binary { op, lhs, rhs, .. } => walk(lhs) && walk(rhs) && !op.can_fault(rhs),
         Expr::Unary { op, expr, .. } => walk(expr) && *op == UnaryOp::Not,
         Expr::FieldAccess { expr, .. } => walk(expr),
         Expr::TableIndex { key, .. } => {

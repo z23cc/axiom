@@ -28,10 +28,8 @@ fn expr_is_pure_for_dce<'a>(e: &'a Expr, pure_fns: PureFns<'_, 'a>) -> bool {
         | Expr::Try { expr, .. } => expr_is_pure_for_dce(expr, pure_fns),
         Expr::Binary { op, lhs, rhs, .. } => {
             // The effect list alone cannot tell us whether a call can trap.
-            !matches!(
-                op,
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
-            ) && expr_is_pure_for_dce(lhs, pure_fns)
+            !op.can_fault(rhs)
+                && expr_is_pure_for_dce(lhs, pure_fns)
                 && expr_is_pure_for_dce(rhs, pure_fns)
         }
         Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => fields
@@ -400,6 +398,16 @@ struct CfgBuilder<'a> {
     has_early_return: bool,
     shadow_seen: BTreeSet<String>,
     ok: bool,
+}
+
+impl Guards for CfgBuilder<'_> {
+    fn push(&mut self, ty: SsaType, op: SsaOp, span: Span) -> ValueId {
+        self.emit(ty, op, span)
+    }
+
+    fn block(&self) -> &[SsaInst] {
+        &self.blocks[self.cur_bb].insts
+    }
 }
 
 impl<'a> CfgBuilder<'a> {
@@ -784,6 +792,10 @@ impl<'a> CfgBuilder<'a> {
                     )
                 {
                     self.ok = false;
+                }
+                if lty != SsaType::F64 {
+                    let signed = (lty == SsaType::I64, rty == SsaType::I64);
+                    self.check_operands(*op, (l, r), signed, *span);
                 }
                 let ty = match op {
                     BinOp::Eq

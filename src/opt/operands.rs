@@ -167,26 +167,7 @@ pub(crate) fn cannot_fail(e: &Expr) -> bool {
             ..
         } => cannot_fail(expr),
         Expr::Binary { op, lhs, rhs, .. } => {
-            let op_cannot_fail = match op {
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => false,
-                BinOp::Shl
-                | BinOp::Shr
-                | BinOp::WrapAdd
-                | BinOp::WrapSub
-                | BinOp::WrapMul
-                | BinOp::BitAnd
-                | BinOp::BitOr
-                | BinOp::BitXor
-                | BinOp::Eq
-                | BinOp::Ne
-                | BinOp::Lt
-                | BinOp::Le
-                | BinOp::Gt
-                | BinOp::Ge
-                | BinOp::And
-                | BinOp::Or => true,
-            };
-            op_cannot_fail && cannot_fail(lhs) && cannot_fail(rhs)
+            !op.can_fault(rhs) && cannot_fail(lhs) && cannot_fail(rhs)
         }
         _ => is_constant(e),
     }

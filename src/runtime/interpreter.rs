@@ -591,7 +591,7 @@ impl<'a> Interpreter<'a> {
 
         let mut env: BTreeMap<String, Value> = BTreeMap::new();
         for (p, val) in f.params.iter().zip(args.iter()) {
-            env.insert(p.name.clone(), self.conform_in(&f, val.clone(), &p.ty));
+            env.insert(p.name.clone(), self.conform_in(&f, val.clone(), &p.ty)?);
         }
         if let Some(events) = &mut self.world.sandbox
             && events.len() < 128
@@ -692,7 +692,9 @@ impl<'a> Interpreter<'a> {
         env: &mut BTreeMap<String, Value>,
     ) -> Result<Value, RuntimeFault> {
         let ret_val = match self.exec_block(&f.body, env) {
-            Ok(ControlFlow::Normal(v) | ControlFlow::Return(v)) => self.conform_in(f, v, &f.ret_ty),
+            Ok(ControlFlow::Normal(v) | ControlFlow::Return(v)) => {
+                self.conform_in(f, v, &f.ret_ty)?
+            }
             Ok(ControlFlow::Break | ControlFlow::Continue) => Value::Unit,
             Err(fault) => {
                 self.world
@@ -902,7 +904,9 @@ fn eval_arith_div(l: &Value, r: &Value, ctx: &str) -> Result<Value, RuntimeFault
     }
     match (l, r) {
         (Value::U64(a), Value::U64(bv)) => Ok(Value::U64(a / bv)),
-        _ => Ok(Value::I64((l.as_i128().unwrap_or(0) / b) as i64)),
+        _ => i64::try_from(l.as_i128().unwrap_or(0) / b)
+            .map(Value::I64)
+            .map_err(|_| RuntimeFault::Overflow(format!("i64_overflow on {ctx}"))),
     }
 }
 
@@ -913,6 +917,10 @@ fn eval_arith_mod(l: &Value, r: &Value, ctx: &str) -> Result<Value, RuntimeFault
     }
     match (l, r) {
         (Value::U64(a), Value::U64(bv)) => Ok(Value::U64(a % bv)),
+        // Its quotient does not fit.
+        _ if b == -1 && l.as_i128() == Some(i64::MIN.into()) => {
+            Err(RuntimeFault::Overflow(format!("i64_overflow on {ctx}")))
+        }
         _ => Ok(Value::I64((l.as_i128().unwrap_or(0) % b) as i64)),
     }
 }

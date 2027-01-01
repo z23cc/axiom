@@ -9,7 +9,10 @@ fn negative_literals_select_i64_unless_the_vector_is_typed() {
             ("let v = [0, -1]; if v[1] < 0 { 1 } else { 0 }", 1),
             ("let v = [-8, 0]; if v[0] / 2 == -4 { 1 } else { 0 }", 1),
             ("let v = [0, -8, 1]; if v[1] / 2 == -4 { 1 } else { 0 }", 1),
-            ("let v: Vec<u64> = [0, -1]; if v[1] < 0 { 1 } else { 0 }", 0),
+            (
+                "let v: Vec<u64> = [0, U64.from_bits(-1)]; if v[1] < 0 { 1 } else { 0 }",
+                0,
+            ),
             (
                 "let v: Vec<i64> = [0, 1]; if v[0] - v[1] < 0 { 1 } else { 0 }",
                 1,
@@ -66,13 +69,16 @@ fn main() -> u64 { let n: i64 = neg(); let u: u64 = word();";
 
 #[test]
 fn first_negative_push_selects_i64_unless_the_empty_vector_is_typed() {
-    for (annotation, expected) in [("", 1), (": Vec<u64>", 0), (": Vec<i64>", 1)] {
-        let source = format!(
+    let source = |annotation: &str| {
+        format!(
             "module m fn main() -> u64 {{ let mut v{annotation} = [];
              v.push(-1); if v[0] < 0 {{ 1 }} else {{ 0 }} }}"
-        );
-        engines::agree(&source, expected);
+        )
+    };
+    for annotation in ["", ": Vec<i64>"] {
+        engines::agree(&source(annotation), 1);
     }
+    engines::no_check(&source(": Vec<u64>"), "SIGN_MISMATCH", "needs u64");
 }
 
 #[test]
@@ -117,7 +123,7 @@ fn a_move_or_branch_keeps_the_default_vector_element_type() {
 const NEG: &str = "fn neg(n: u64) -> i64 { let z: i64 = 0; z - I64.from_bits(n) }
     table It { n: u64 }
     fn made() -> Vec<u64> { [1, 2] }
-    fn put(mut v: Vec<u64>) { v.push(neg(7)); }";
+    fn put(mut v: Vec<u64>) { v.push(U64.from_bits(neg(7))); }";
 
 /// It does not matter whether the vector has elements already.
 #[test]
@@ -183,7 +189,7 @@ fn a_vector_without_a_written_type_takes_the_other_words() {
 }
 
 #[test]
-fn a_written_u64_keeps_the_bits_of_a_signed_value() {
+fn a_written_u64_takes_a_signed_value_only_as_bits() {
     let half = -7i64 as u64 / 2;
     let turns = [
         "let mut v: Vec<u64> = [1, 2]; v.push(neg(7)); v[2] / 2",
@@ -194,9 +200,17 @@ fn a_written_u64_keeps_the_bits_of_a_signed_value() {
         "let mut v = made().map(|x| x + 1).collect(); v.set(0, neg(7)); v[0] / 2",
         "let mut m = Map<u64,u64>.new(); m[1] = 2; let mut v = m.keys(); v.push(neg(7)); v[1] / 2",
         "let mut v = made(); v.push(neg(7)); v[2] / 2",
-        "let mut v = [1, 2]; put(mut v); v[2] / 2",
     ];
-    engines::agree_all(NEG, "", &turns.map(|turn| (turn, half)));
+    for turn in turns {
+        let source = format!("module m {NEG} fn main() -> u64 {{ {turn} }}");
+        engines::no_check(&source, "SIGN_MISMATCH", "`neg(7)` has the type i64");
+    }
+    let mut bits = turns
+        .map(|turn| turn.replace("neg(7)", "U64.from_bits(neg(7))"))
+        .to_vec();
+    bits.push("let mut v = [1, 2]; put(mut v); v[2] / 2".into());
+    let cases: Vec<_> = bits.iter().map(|turn| (turn.as_str(), half)).collect();
+    engines::agree_all(NEG, "", &cases);
 }
 
 #[test]
@@ -223,7 +237,7 @@ fn a_direct_push_or_annotation_keeps_the_chosen_integer_type() {
                 1,
             ),
             (
-                "let mut v: Vec<u64> = []; for i in 0..3 { v.push(neg(7 + i)); }
+                "let mut v: Vec<u64> = []; for i in 0..3 { v.push(U64.from_bits(neg(7 + i))); }
                  if v[0] > 0 { 1 } else { 0 }",
                 1,
             ),
@@ -241,13 +255,14 @@ fn nested_integer_vectors_with_mixed_signs_need_an_explicit_type() {
         let source = format!("module m fn main() -> u64 {{ let v = {rows}; v.len() }}");
         engines::no_check(&source, "TYPE_MISMATCH", "");
 
-        for (ty, expected) in [("i64", 1), ("u64", 0)] {
-            let source = format!(
+        let typed = |ty: &str| {
+            format!(
                 "module m fn main() -> u64 {{ let v: Vec<Vec<{ty}>> = {rows};
                  if v[1][1] < 0 {{ 1 }} else {{ 0 }} }}"
-            );
-            engines::agree(&source, expected);
-        }
+            )
+        };
+        engines::agree(&typed("i64"), 1);
+        engines::no_check(&typed("u64"), "SIGN_MISMATCH", "needs u64");
     }
 }
 

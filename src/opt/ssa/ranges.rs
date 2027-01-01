@@ -126,7 +126,12 @@ impl SsaFn {
         if has_op(self, &[BinOp::Div, BinOp::Mod]) {
             self.reduce_pow2_divisions();
         }
-        if !has_op(self, &[BinOp::Add, BinOp::Sub, BinOp::Mul]) {
+        self.drop_division_checks();
+        let is_check =
+            |i: &SsaInst| matches!(i.op, SsaOp::Assert { fault, .. } if fault == Fault::Overflow);
+        if !has_op(self, &[BinOp::Add, BinOp::Sub, BinOp::Mul])
+            && !self.blocks.iter().flat_map(|bb| &bb.insts).any(is_check)
+        {
             return;
         }
         if self.idom.len() != self.blocks.len() {
@@ -138,11 +143,74 @@ impl SsaFn {
             return;
         };
         let safe = ranges.safe_arithmetic();
+        let passed = ranges.passed_checks();
         self.stats.overflow_checks_elided += safe.len();
         for ((bb, at), wrapping) in safe {
             if let SsaOp::BinOp { op, .. } = &mut self.blocks[bb].insts[at].op {
                 *op = wrapping;
             }
+        }
+        self.stats.overflow_checks_elided += passed.len();
+        for (bb, at) in passed {
+            self.blocks[bb].insts[at].op = SsaOp::ConstUnit;
+        }
+    }
+
+    /// The check of `guards` for a division whose divisor is now a constant other than -1.
+    fn drop_division_checks(&mut self) {
+        let mut defs = vec![None; self.next_val];
+        for (bb, block) in self.blocks.iter().enumerate() {
+            for (at, inst) in block.insts.iter().enumerate() {
+                defs[inst.id] = Some((bb, at));
+            }
+        }
+        let def =
+            |v: ValueId| defs[v].map(|(bb, at): (usize, usize)| &self.blocks[bb].insts[at].op);
+        let constant = |v: ValueId| match def(v) {
+            Some(SsaOp::ConstInt(n)) => Some(*n),
+            _ => None,
+        };
+        let never_zero = |v: ValueId| match def(v) {
+            Some(&SsaOp::BinOp { op, lhs, rhs }) => match op {
+                BinOp::BitOr => [lhs, rhs].iter().any(|&v| {
+                    let calculated = match def(v) {
+                        Some(&SsaOp::BinOp {
+                            op: BinOp::BitXor,
+                            lhs,
+                            rhs,
+                        }) => constant(lhs)
+                            .zip(constant(rhs))
+                            .map(|(a, b)| a as u64 ^ b as u64),
+                        _ => constant(v).map(|n| n as u64),
+                    };
+                    calculated.is_some_and(|n| n != 0)
+                }),
+                _ => false,
+            },
+            _ => false,
+        };
+        let mut passed = Vec::new();
+        for (bb, block) in self.blocks.iter().enumerate() {
+            for (at, inst) in block.insts.iter().enumerate() {
+                if let SsaOp::Assert {
+                    cond,
+                    fault: Fault::Overflow,
+                } = inst.op
+                    && let Some(&SsaOp::BinOp {
+                        op: BinOp::Ne,
+                        lhs,
+                        rhs,
+                    }) = def(cond)
+                    && constant(rhs) == Some(0)
+                    && never_zero(lhs)
+                {
+                    passed.push((bb, at));
+                }
+            }
+        }
+        self.stats.overflow_checks_elided += passed.len();
+        for (bb, at) in passed {
+            self.blocks[bb].insts[at].op = SsaOp::ConstUnit;
         }
     }
 }
@@ -513,10 +581,7 @@ impl<'a> Ranges<'a> {
                 .unwrap_or(ANY),
             SsaOp::VecLen { .. } => (0, max_len(op).unwrap_or(u64::MAX)),
             SsaOp::RuntimeCall { callee, .. } => match callee.as_str() {
-                "axiom_vec_u8_get"
-                | "axiom_vec_u8_get_unchecked"
-                | "axiom_vec_u8_pop"
-                | "axiom_str_byte_at" => (0, u64::from(u8::MAX)),
+                callee if super::guards::gives_byte(callee) => (0, u64::from(u8::MAX)),
                 "axiom_vec_u8_len" | "axiom_vec_f32_len" | "axiom_str_len" => {
                     (0, max_len(op).unwrap_or(u64::MAX))
                 }
@@ -573,6 +638,37 @@ impl<'a> Ranges<'a> {
             }
         }
         safe
+    }
+
+    /// The checks of `guards` that the ranges answer.
+    fn passed_checks(&self) -> Vec<Place> {
+        let mut passed = Vec::new();
+        let insts = self.ssa.blocks.iter().flat_map(|bb| &bb.insts);
+        let tests: HashMap<ValueId, (ValueId, ValueId)> = insts
+            .filter_map(|inst| match inst.op {
+                SsaOp::BinOp {
+                    op: BinOp::Lt,
+                    lhs,
+                    rhs,
+                } => Some((inst.id, (lhs, rhs))),
+                _ => None,
+            })
+            .collect();
+        for bb in &self.ssa.blocks {
+            for (at, inst) in bb.insts.iter().enumerate() {
+                if let SsaOp::Assert {
+                    cond,
+                    fault: Fault::Overflow,
+                } = inst.op
+                    && let Some(&(lhs, rhs)) = tests.get(&cond)
+                    && [lhs, rhs].iter().all(|&v| self.values[v].is_some())
+                    && self.at(lhs, (bb.id, at)).1 < self.at(rhs, (bb.id, at)).0
+                {
+                    passed.push((bb.id, at));
+                }
+            }
+        }
+        passed
     }
 
     /// Looks for loops with a counter, and for the phis that change by a limited amount in each

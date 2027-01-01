@@ -24,7 +24,7 @@ fn unsigned_or_never_decreases() {
 #[test]
 fn unsigned_right_shift_never_increases() {
     check(
-        "fn f(a: u64, s: u64) -> u64 ensures |r| { r <= a } { a >> s }",
+        "fn f(a: u64, s: u64) -> u64 requires { s < 64 } ensures |r| { r <= a } { a >> s }",
         VerifyStatus::Proven,
     );
 }
@@ -54,9 +54,10 @@ fn signed_or_with_complement_sets_every_bit() {
 }
 
 #[test]
-fn shift_count_uses_only_the_low_six_bits() {
+fn a_mask_of_63_keeps_a_shift_count_below_64() {
     check(
-        "fn f(a: u64, s: u64) -> u64 ensures |r| { r == (a << (s & 63)) } { a << s }",
+        "fn f(a: u64, s: u64) -> u64 requires { s < 64 }
+         ensures |r| { r == (a << (s & 63)) } { a << s }",
         VerifyStatus::Proven,
     );
 }
@@ -104,9 +105,9 @@ fn signed_or_counterexample_uses_negative_decimal() {
 }
 
 #[test]
-fn signed_right_shift_masks_the_count_and_preserves_the_sign() {
+fn signed_right_shift_preserves_the_sign() {
     check(
-        "fn f(x: i64, s: i64) -> i64 requires { x == -7, s == 65 }
+        "fn f(x: i64, s: i64) -> i64 requires { x == -7, s == 1 }
          ensures |r| { r == -4 } { x >> s }",
         VerifyStatus::Proven,
     );

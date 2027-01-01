@@ -698,6 +698,7 @@ fn expr_is_pure_const(e: &Expr) -> bool {
         } => expr_is_pure_const(expr),
         Expr::Binary { op, lhs, rhs, .. } => {
             !matches!(op, BinOp::Div | BinOp::Mod)
+                && !(matches!(op, BinOp::Shl | BinOp::Shr) && op.can_fault(rhs))
                 && expr_is_pure_const(lhs)
                 && expr_is_pure_const(rhs)
         }
@@ -721,6 +722,7 @@ fn expr_cannot_mutate_or_effect(e: &Expr) -> bool {
         | Expr::Comptime { expr, .. } => expr_cannot_mutate_or_effect(expr),
         Expr::Binary { op, lhs, rhs, .. } => {
             !matches!(op, BinOp::Div | BinOp::Mod)
+                && !(matches!(op, BinOp::Shl | BinOp::Shr) && op.can_fault(rhs))
                 && expr_cannot_mutate_or_effect(lhs)
                 && expr_cannot_mutate_or_effect(rhs)
         }

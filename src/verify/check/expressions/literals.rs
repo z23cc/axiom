@@ -257,6 +257,11 @@ impl Checker<'_> {
                             .into(),
                     ],
                 );
+            } else if matches!(
+                (elem.as_ref(), self.resolve_alias(&found)),
+                (Some(TypeExpr::U64), TypeExpr::I64)
+            ) {
+                self.refuse_sign(value, ("i64", "u64"), f);
             } else if !elem.as_ref().is_some_and(fits) {
                 self.refuse_elem((literal, name), &found, f, value.span());
             }

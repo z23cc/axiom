@@ -473,6 +473,9 @@ impl Checker<'_> {
                                 vec![],
                             );
                         }
+                        if ity == TypeExpr::U64 {
+                            self.require_signed(inner, f, env);
+                        }
                         if ity == TypeExpr::F64 {
                             TypeExpr::F64
                         } else {
@@ -508,6 +511,18 @@ impl Checker<'_> {
                 self.check_operands_stay(held.as_slice(), f);
                 let rty = self.resolve_alias(&raw_rty).clone();
                 self.check_same_sign((lhs, &lty), &rty, f, env);
+                if matches!(op, BinOp::Shl | BinOp::Shr)
+                    && let Some(count) = crate::opt::shorthand::literal_count(rhs)
+                    && !(0..64).contains(&count)
+                {
+                    self.error(
+                        "SHIFT_RANGE",
+                        &f.name,
+                        rhs.span(),
+                        format!("a shift by {count} is out of range: the count must be 0 to 63"),
+                        vec!["write a count below 64".into()],
+                    );
+                }
                 let lhs_tp =
                     matches!(&lty, TypeExpr::Named(n) if self.active_type_params.contains(n));
                 match op {
