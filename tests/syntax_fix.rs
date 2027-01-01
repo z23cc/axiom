@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The code of a rule, an old spelling and the new one.
-const RULES: [(&str, &str, &str); 24] = [
+const RULES: [(&str, &str, &str); 27] = [
     (
         "SYNTAX_FIELD_INIT",
         "struct P { x: u64, y: u64 } fn f(x: u64) -> P { new P { x: x, y: x + 1 } }",

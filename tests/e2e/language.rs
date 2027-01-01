@@ -477,10 +477,10 @@ fn v20_multifile_module_namespaces_collision_free_mod_colon_sym() {
     std::fs::write(
         dir.join("billing.ax"),
         r#"module billing
-struct Record {
-    amount: u64,
+pub struct Record {
+    pub amount: u64,
 }
-fn compute(x: u64) -> u64
+pub fn compute(x: u64) -> u64
     requires { x < 10000 }
 {
     let r: Record = new Record { amount: x * 2 };
@@ -493,10 +493,10 @@ fn compute(x: u64) -> u64
     std::fs::write(
         dir.join("analytics.ax"),
         r#"module analytics
-struct Record {
-    score: u64,
+pub struct Record {
+    pub score: u64,
 }
-fn compute(x: u64) -> u64
+pub fn compute(x: u64) -> u64
     requires { x < 10000 }
 {
     let r: Record = new Record { score: x + 100 };
@@ -797,12 +797,12 @@ fn v31_module_pub_priv_visibility_enforcement_and_multi_package_axiom_toml_deps(
     std::fs::create_dir_all(&math_dir).expect("mkdir mathpkg/src");
     std::fs::create_dir_all(&app_dir).expect("mkdir app");
 
-    // External dependency package `mathpkg` with explicit `pub` and `priv` encapsulation!
+    // External dependency package `mathpkg` with one `pub` function.
     std::fs::write(
         math_dir.join("lib.ax"),
         r#"module mathpkg
 
-priv fn secret_bias(x: u64) -> u64 {
+fn secret_bias(x: u64) -> u64 {
     x + 17
 }
 
@@ -850,7 +850,7 @@ pub fn public_score(x: u64) -> u64 {
     let jit_ok = jit_run_native(&ws_ok.merged).expect("jit multi-package app");
     assert_eq!(jit_ok.value, axiom::codegen_arm64::JitValue::U64(67));
 
-    // 2. Illegal consumer accessing `priv fn secret_bias` AND unexported `unexported_helper` -> REJECTED!
+    // 2. Illegal consumer accessing `secret_bias` and `unexported_helper`, which are not `pub`.
     let bad_app = app_dir.join("bad_main.ax");
     std::fs::write(
         &bad_app,
@@ -4664,7 +4664,7 @@ fn main() -> u64 uses { Io, Clock, Rand } {
     std::fs::create_dir_all(&ws_dir).unwrap();
     std::fs::write(
         ws_dir.join("math.ax"),
-        "module math\nfn safe_div(a: u64, b: u64) -> u64 { a / b }\n",
+        "module math\npub fn safe_div(a: u64, b: u64) -> u64 { a / b }\n",
     )
     .unwrap();
     std::fs::write(

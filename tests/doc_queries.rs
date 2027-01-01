@@ -84,7 +84,7 @@ fn search_combines_type_effect_and_visibility_filters() {
     let root = project(
         r#"module guide
 pub fn copy_number(x: u64) -> u64 { x }
-priv fn copy_secret(x: u64) -> u64 { x }
+fn copy_secret(x: u64) -> u64 { x }
 pub fn copy_logged(x: u64) -> u64 uses { Io } { x }
 pub fn from_flag(x: bool) -> u64 { if x { 1 } else { 0 } }
 pub fn to_flag(x: u64) -> bool { x > 0 }
@@ -303,7 +303,7 @@ fn related_uses_aliases_even_when_a_real_module_shares_the_alias() {
         project("module main\nimport a as alt;\npub fn id(x: alt::Widget) -> u64 { x.val }\n");
     fs::write(
         root.join("a.ax"),
-        "module a\npub struct Widget { val: u64 }",
+        "module a\npub struct Widget { pub val: u64 }",
     )
     .unwrap();
     fs::write(
@@ -325,7 +325,7 @@ fn related_uses_aliases_even_when_a_real_module_shares_the_alias() {
 #[test]
 fn related_excludes_generic_bindings_and_state_labels() {
     let root = project(
-        "module a\nstruct T { i:u64 } struct Wrap<T> { v:T } impl<T> Wrap<T> { fn inner(self) -> T { self.v } }\nstruct State { i:u64 } typestate Data { State { f:u64 }, Other { g:u64 } } fn id(x:Data<State>) -> Data<State> {x}",
+        "module a\npub struct T { i:u64 } pub struct Wrap<T> { v:T } impl<T> Wrap<T> { pub fn inner(self) -> T { self.v } }\npub struct State { i:u64 } pub typestate Data { State { f:u64 }, Other { g:u64 } } pub fn id(x:Data<State>) -> Data<State> {x}",
     );
     for (name, owner) in [("inner", "a::Wrap"), ("id", "a::Data")] {
         let related = query(&root, &["related", name]);

@@ -15,7 +15,7 @@ SOURCE = """module guide
 /// assert_eq(identity(7), 8);
 /// ```
 pub fn identity(x: u64) -> u64 requires { x > 0 } { x }
-priv fn secret(x: u64) -> u64 { x }
+fn secret(x: u64) -> u64 { x }
 pub struct Rect { w: u64 }
 impl Rect { pub fn width(self) -> u64 { self.w } }
 """

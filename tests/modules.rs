@@ -80,14 +80,14 @@ fn a_module_does_not_use_the_items_of_its_importer() {
 #[test]
 fn two_modules_can_have_types_of_the_same_name() {
     let lib = "module lib
-        pub struct R { v: u64 }
-        pub struct Bad { c: u64 }
+        pub struct R { pub v: u64 }
+        pub struct Bad { pub c: u64 }
         pub enum S { A, B { r: R } }
         pub trait Show { fn show(self) -> u64; }
         impl Show for R { fn show(self) -> u64 { self.v } }
-        impl R { fn new(v: u64) -> R { new R { v } } fn twice(self) -> u64 { self.v * 2 } }
-        pub struct Box<T> { r: T }
-        impl<T> Box<T> { fn get(self) -> T { self.r } }
+        impl R { pub fn new(v: u64) -> R { new R { v } } pub fn twice(self) -> u64 { self.v * 2 } }
+        pub struct Box<T> { pub r: T }
+        impl<T> Box<T> { pub fn get(self) -> T { self.r } }
         pub effect Log { fn note(x: u64) -> u64; }
         pub fn work(x: u64) -> u64 uses { Log } { Log.note(x) + 1 }
         pub fn quiet(x: u64) -> u64 { handle work(x) with Log { note(x) => x * 5 } }
@@ -160,8 +160,8 @@ fn a_type_parameter_or_a_state_is_no_item() {
     let lib = "module lib
         pub struct T { a: u64 }
         pub struct Open { q: bool }
-        pub struct U<T> { t: T }
-        impl<T> U<T> { fn get(self) -> T { self.t } }
+        pub struct U<T> { pub t: T }
+        impl<T> U<T> { pub fn get(self) -> T { self.t } }
         pub fn id<T>(x: T) -> T { let y: T = x; y }
         pub fn first<T>(v: Vec<T>) -> T { v[0] }
         pub fn go() -> u64 { let t = new T { a: 5 }; id(t.a) }
@@ -224,7 +224,7 @@ fn a_variable_hides_an_item() {
         pub fn total(x: u64) -> u64 { x + 100 }
         pub fn twice(x: u64) -> u64 { x * 2 }
         pub fn n(x: u64) -> u64 { 1000 }
-        priv fn hidden(x: u64) -> u64 { 1000 }
+        fn hidden(x: u64) -> u64 { 1000 }
         pub fn a(v: Vec<u64>) -> u64 { let total = v.wrapping_sum(); lib::total(total) }
         pub fn b(total: fn(u64) -> u64) -> u64 { total(1) }
         pub fn c(x: u64) -> u64 { let n = |y| y * 2; n(x) + x }
@@ -293,13 +293,13 @@ fn an_import_gives_the_items_of_that_module_only() {
              pub fn f() -> u64 { 2 }
              pub fn read(p: q::P) -> u64 { p.v + c::f() }
              pub fn down(x: u64) -> u64 { if x == 0 { main::base() } else { base() + main::down(x - 1) } }
-             priv fn mk() -> u64 { 1000 }",
+             fn mk() -> u64 { 1000 }",
         ),
         (
             "c.ax",
             "module c
-             pub struct P { v: u64 }
-             impl P { fn up(self) -> P { new P { v: self.v + 1 } } }
+             pub struct P { pub v: u64 }
+             impl P { pub fn up(self) -> P { new P { v: self.v + 1 } } }
              pub fn p() -> P { new P { v: 3 } }
              pub fn f() -> u64 { 5 }",
         ),
@@ -328,7 +328,7 @@ fn an_item_can_have_the_name_that_joining_gives_to_another_one() {
         (
             "Lib.ax",
             "module Lib
-             pub struct P { v: u64 }
+             pub struct P { pub v: u64 }
              pub fn f(x: u64) -> u64 { x + 1 }
              pub fn g() -> P { new P { v: 7 } }",
         ),
@@ -464,8 +464,8 @@ fn a_message_shows_a_generic_type_as_a_program_writes_it() {
 #[test]
 fn each_item_and_each_method_has_a_name_of_its_own_in_the_compiled_program() {
     let lib = "module lib
-        pub struct A { v: u64 }
-        impl A { fn get(self) -> u64 { self.v } }
+        pub struct A { pub v: u64 }
+        impl A { pub fn get(self) -> u64 { self.v } }
         pub fn read(a: A) -> u64 { a.get() }";
     let get = "pub fn get(x: u64) -> u64 { x + 999 }";
     let (s, box_u64) = (
@@ -664,9 +664,9 @@ fn an_import_with_as_gives_the_alias_only() {
 #[test]
 fn a_private_item_of_an_import_does_not_hide_a_built_in_type() {
     let lib = "module lib
-        priv struct Option { z: u64 }
-        priv struct Tuple2 { z: u64 }
-        priv type u8 = u64;
+        struct Option { z: u64 }
+        struct Tuple2 { z: u64 }
+        type u8 = u64;
         pub fn helper() -> u64 { 1 }";
     let main = "module main
         import lib;
@@ -861,8 +861,7 @@ fn library(name: &str, vis: &str) -> String {
 #[test]
 fn each_kind_of_reference_to_an_item_that_it_cannot_mean_is_an_error() {
     let public = library("lib", "pub ");
-    let private = library("lib", "priv ");
-    let unmarked = library("lib", "");
+    let private = library("lib", "");
     let empty = "module lib\npub fn open() -> u64 { 1 }";
     let two = library("two", "pub ");
     let between = "module between\nimport lib;\npub fn open() -> u64 { 1 }";
@@ -870,7 +869,6 @@ fn each_kind_of_reference_to_an_item_that_it_cannot_mean_is_an_error() {
     for (code, imports, prefix, lib, uses) in [
         ("PRIVATE_SYMBOL_ACCESS", "lib", "", &private[..], &[][..]),
         ("PRIVATE_SYMBOL_ACCESS", "lib", "lib::", &private, &[]),
-        ("PRIVATE_SYMBOL_ACCESS", "lib", "lib::", &unmarked, &[]),
         ("AMBIGUOUS_NAME", "lib; import two", "", &public, USES),
         ("UNKNOWN_MODULE", "between", "lib::", &public, USES),
         ("UNKNOWN_SYMBOL", "lib", "lib::", empty, USES),
@@ -900,7 +898,7 @@ fn each_kind_of_reference_to_an_item_that_it_cannot_mean_is_an_error() {
 #[test]
 fn a_reference_that_is_clear_is_no_error() {
     let lib = library("lib", "pub ");
-    let private = library("two", "priv ");
+    let private = library("two", "");
     let mut main = "module main\nimport lib;\nimport two;\nfn main() -> u64 { f(41) + open(1) }
         fn open(x: u64) -> u64 { x }"
         .to_owned();

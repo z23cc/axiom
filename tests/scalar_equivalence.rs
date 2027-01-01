@@ -143,7 +143,7 @@ fn diff_verify_reports_a_modifier_that_only_one_version_has() {
     let plain = "module m\nfn f(x: u64) -> u64 { x }\nfn g(x: u64) -> u64 { x }\n";
     let mut faults = Vec::new();
     for word in [
-        "priv",
+        "pub",
         "@server",
         "@client",
         "@edge",

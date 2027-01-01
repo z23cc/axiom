@@ -116,20 +116,20 @@ fn a_change_of_what_a_person_approved_is_a_violation() {
         ),
         (
             "a private struct field",
-            "struct U { priv id: u64 }",
             "struct U { id: u64 }",
+            "struct U { pub id: u64 }",
             (&[("U", "STRUCT_SCHEMA_CHANGED")], &[]),
         ),
         (
             "a test with the name of a private function",
-            "priv fn clamp(x: u64) -> u64 { x }\ntest \"clamp\" { assert_eq(clamp(1), 1); }",
-            "priv fn clamp(x: u64) -> u64 { x }",
+            "fn clamp(x: u64) -> u64 { x }\ntest \"clamp\" { assert_eq(clamp(1), 1); }",
+            "fn clamp(x: u64) -> u64 { x }",
             (&[("test::clamp", "TEST_REMOVED")], &[]),
         ),
         (
             "a private enum that becomes a struct",
-            "priv enum Out1 { A, B }\npub fn f(x: Out1) -> u64 { 1 }",
-            "priv struct Out1 { pin: u64 }\npub fn f(x: Out1) -> u64 { x.pin }",
+            "enum Out1 { A, B }\npub fn f(x: Out1) -> u64 { 1 }",
+            "struct Out1 { pin: u64 }\npub fn f(x: Out1) -> u64 { x.pin }",
             (&[("Out1", "TYPESTATE_CHANGED")], &["f"]),
         ),
         (
@@ -140,7 +140,7 @@ fn a_change_of_what_a_person_approved_is_a_violation() {
         ),
         (
             "a removed struct",
-            "struct V { a: u64 }",
+            "pub struct V { a: u64 }",
             "",
             (&[("V", "STRUCT_REMOVED")], &[]),
         ),
@@ -161,9 +161,9 @@ fn a_change_of_what_a_person_approved_is_a_violation() {
         ),
         (
             "a removed Drop",
-            "struct A { x: u64 }
+            "pub struct A { x: u64 }
              impl Drop for A { fn drop(self) uses { Console } { Console.print(\"r\", self.x); } }",
-            "struct A { x: u64 }",
+            "pub struct A { x: u64 }",
             (
                 &[("A", "DROP_IMPL_REMOVED"), ("A.drop", "PUBLIC_FN_REMOVED")],
                 &[],
@@ -311,18 +311,18 @@ fn a_change_that_no_approval_covers_passes() {
         (
             "a new private helper",
             "fn f(a: u64) -> u64 { a }",
-            "priv fn h(a: u64) -> u64 { a }\nfn f(a: u64) -> u64 { h(a) }",
+            "fn h(a: u64) -> u64 { a }\nfn f(a: u64) -> u64 { h(a) }",
             (&[], &["f"]),
         ),
         (
             "a removed private helper",
-            "priv fn h(a: u64) -> u64 { a }\nfn f(a: u64) -> u64 { h(a) }",
+            "fn h(a: u64) -> u64 { a }\nfn f(a: u64) -> u64 { h(a) }",
             "fn f(a: u64) -> u64 { a }",
             (&[], &["f"]),
         ),
         (
             "a removed private helper with a proof",
-            "priv fn h(a: u64) -> u64 ensures |r| { r == a } { a }
+            "fn h(a: u64) -> u64 ensures |r| { r == a } { a }
              fn f(a: u64) -> u64 { h(a) }",
             "fn f(a: u64) -> u64 { a }",
             (&[], &["f"]),
@@ -394,7 +394,7 @@ fn a_change_that_no_approval_covers_passes() {
 }
 
 const LIB: &str = "module lib
-fn pay(x: u64) -> u64 requires { x < 10 } ensures |r| { r == x + 1 } { x + 1 }
+pub fn pay(x: u64) -> u64 requires { x < 10 } ensures |r| { r == x + 1 } { x + 1 }
 ";
 const MAIN: &str = "module main
 import lib;
@@ -413,7 +413,7 @@ fn an_import_is_compared_as_a_part_of_the_program() {
 fn k(a: u64) -> u64 { h(a) }
 ");
     let net = lib("fn n() -> u64 uses { Net } { 1 }\n");
-    let lim = lib("fn lim(a: u64) -> u64 { a }\n");
+    let lim = lib("pub fn lim(a: u64) -> u64 { a }\n");
     let limited =
         main("fn f(a: u64) -> u64 requires { a < 9 } ensures |r| { r <= lim(a) } { a }\n");
     let import = |name: &str| MAIN.replace("lib;", &format!("lib;\nimport {name};"));
@@ -453,7 +453,7 @@ fn k(a: u64) -> u64 { h(a) }
         (
             "a new private name that the import has too",
             [&private_calls, MAIN],
-            [&private_calls, &main("priv fn h(a: u64) -> u64 { a }\n")],
+            [&private_calls, &main("fn h(a: u64) -> u64 { a }\n")],
             (&[], &[]),
         ),
         (
@@ -534,14 +534,14 @@ fn a_name_that_now_means_another_item_is_a_change() {
             "a private refinement that gives way to an imported one",
             "pub type Small = u64 where self < 1000;",
             "pub fn f(x: u64) -> Small { 1 }",
-            ["priv type Small = u64 where self < 10;", ""],
+            ["type Small = u64 where self < 10;", ""],
             (&[("f", "SIGNATURE_CHANGED")], &[]),
         ),
         (
             "a struct with a secret in a parameter",
-            "pub struct User { id: u64, pin: Secret<owner, u64> }",
+            "pub struct User { pub id: u64, pin: Secret<owner, u64> }",
             "pub fn show(u: User) -> u64 { u.id }",
-            ["", "struct User { id: u64, pin: u64 }"],
+            ["", "struct User { pub id: u64, pin: u64 }"],
             (&[("show", "SIGNATURE_CHANGED")], &[]),
         ),
         (
@@ -598,7 +598,7 @@ fn a_name_that_now_means_another_item_is_a_change() {
             "a function in a body",
             "pub fn h(x: u64) -> u64 { 0 }",
             "pub fn f(x: u64) -> u64 { h(x) }",
-            ["priv fn h(x: u64) -> u64 ensures |r| { r == x } { x }", ""],
+            ["fn h(x: u64) -> u64 ensures |r| { r == x } { x }", ""],
             (&[], &["f"]),
         ),
     ];
@@ -648,7 +648,7 @@ fn main() -> i64 { f(3) }
 
 #[test]
 fn a_drop_for_a_type_of_an_import_is_a_change() {
-    let lib = "module lib\npub struct Point { x: u64 }\n";
+    let lib = "module lib\npub struct Point { pub x: u64 }\n";
     let main = "module main
 import lib;
 pub fn f(x: u64) -> u64 { let p = new Point { x }; p.x }
@@ -964,7 +964,7 @@ fn changing_a_string_that_looks_like_a_tuple_temporary_changes_the_precondition(
 
 #[test]
 fn a_report_restores_the_imported_function_name_and_keeps_the_quoted_text() {
-    let lib = "module lib\nfn tag(x: str) -> str { x }\n";
+    let lib = "module lib\npub fn tag(x: str) -> str { x }\n";
     let old = "module main\nimport lib;\nfn f(x: str) -> str { x }\nfn main() -> u64 { 0 }\n";
     let new = old.replace(
         "str { x }",
@@ -983,7 +983,7 @@ fn a_report_restores_the_imported_function_name_and_keeps_the_quoted_text() {
 fn an_earlier_destructuring_does_not_change_a_helper_used_in_a_contract() {
     let old = "fn h(a: u64) -> u64 { let (x, y) = (a, 1); x }
                fn f(a: u64) -> u64 ensures |r| { r == h(a) } { a }";
-    let new = format!("priv fn first() -> u64 {{ let (a, b) = (1, 2); a }}\n{old}");
+    let new = format!("fn first() -> u64 {{ let (a, b) = (1, 2); a }}\n{old}");
     compare(&[(
         "only the generated tuple number shifts",
         old,

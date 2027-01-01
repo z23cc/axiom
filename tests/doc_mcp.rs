@@ -10,7 +10,7 @@ pub fn identity(x: u64) -> u64
     requires { x > 0 }
     ensures |r| { r == x }
 { x }
-priv fn hidden(x: u64) -> u64 { x }
+fn hidden(x: u64) -> u64 { x }
 pub fn logged(x: u64) -> u64 uses { Io } { x }
 pub fn from_flag(x: bool) -> u64 { if x { 1 } else { 0 } }
 pub fn to_flag(x: u64) -> bool { x > 0 }

@@ -1664,7 +1664,7 @@ fn direction_a3_init_nested_imports_aliases_and_package_deps() {
         dep_dir.join("src/math/ops.ax"),
         r#"module ops
 
-priv fn secret_bias() -> u64 {
+fn secret_bias() -> u64 {
     999
 }
 
@@ -1740,7 +1740,8 @@ fn main() -> u64 {
 "#,
     )
     .unwrap();
-    let ws_bad = axiom::workspace::load_workspace(&app_dir).expect("load workspace with priv call");
+    let ws_bad =
+        axiom::workspace::load_workspace(&app_dir).expect("load workspace with private call");
     let chk_bad = axiom::check::check_module(&ws_bad.merged);
     assert!(
         chk_bad
@@ -2435,7 +2436,7 @@ fn the_repo_map_shows_what_a_program_declares() {
     let plain = "pure module a
 import std_math;
 pub type Small=u64 where self<10;
-priv struct Point{x:u64,y:i64}
+struct Point{x:u64,y:i64}
 struct Pair<A,B>{a:A,b:B}
 pub enum Shape{Dot,Circle{r:u64}}
 typestate Door{Open{key:u64},Closed}
@@ -2446,7 +2447,7 @@ extern fn labs(n:i64)->i64;
 ";
     let source = format!(
         "{plain}impl Area for Point{{fn area(self)->u64{{self.x}}}}
-impl Point{{pub fn twice(self)->u64{{self.x*2}} priv fn half(self)->u64{{self.x/2}}}}
+impl Point{{pub fn twice(self)->u64{{self.x*2}} fn half(self)->u64{{self.x/2}}}}
 pub fn boom(x:Small)->u64 requires{{x>0}} ensures|r|{{r>0}} fails{{Boom}} uses{{Console}}{{x}}
 fn caller(p:Point)->u64{{p.twice()}}
 "
@@ -2461,14 +2462,14 @@ fn caller(p:Point)->u64{{p.twice()}}
         &shown,
         &[
             "pub type Small = u64 where (self < 10);",
-            "priv struct Point { x: u64, y: i64, }",
+            "struct Point { x: u64, y: i64, }",
             "struct Pair<A, B> { a: A, b: B, }",
             "pub enum Shape { Dot, Circle { r: u64 }, }",
             "typestate Door { Open { key: u64 }, Closed, }",
             "effect Mail { fn send(to: str, n: u64) -> bool; }",
             "trait Area { fn area(self) -> u64; }",
             "impl Area for Point { fn area(self) -> u64; }",
-            "impl Point { fn twice(self) -> u64; priv fn half(self) -> u64; }",
+            "impl Point { pub fn twice(self) -> u64; fn half(self) -> u64; }",
             "durable table Users { owner: u64, name: str, }",
         ],
     );
@@ -2543,7 +2544,7 @@ fn a_folder_with_only_wrong_files_names_them() {
 fn a_context_pack_shows_who_can_use_an_item() {
     let source = "module a
         pub fn open() -> u64 { 1 }
-        priv fn hidden() -> u64 { 2 }
+        fn hidden() -> u64 { 2 }
         fn plain() -> u64 { open() + hidden() }
     ";
     for args in [&["context-pack"][..], &["context-pack", "--focus", "plain"]] {
@@ -2552,7 +2553,7 @@ fn a_context_pack_shows_who_can_use_an_item() {
             &out,
             &[
                 "pub fn open() -> u64 { /* ... */ }",
-                "priv fn hidden() -> u64 { /* ... */ }",
+                "fn hidden() -> u64 { /* ... */ }",
                 "fn plain() -> u64 { /* ... */ }",
             ],
         );
@@ -2615,12 +2616,12 @@ fn a_context_pack_finds_who_uses_the_focus_in_other_files() {
     for (focus, shown, neighbours) in [
         (
             "Token.twice",
-            "impl Token {\n    fn twice(self) -> u64;\n}\n",
+            "impl Token {\n    pub fn twice(self) -> u64;\n}\n",
             &[token, caller][..],
         ),
         (
             "twice",
-            "impl Token {\n    fn twice(self) -> u64;\n}\n",
+            "impl Token {\n    pub fn twice(self) -> u64;\n}\n",
             &[token, caller],
         ),
         (
@@ -2670,7 +2671,7 @@ fn a_context_pack_tells_items_of_one_name_apart() {
         ),
         (
             "mk",
-            "impl P {\n    fn area(self) -> u64;",
+            "impl P {\n    pub fn area(self) -> u64;",
             "fn other",
             p,
             "module app
@@ -2693,7 +2694,7 @@ fn a_context_pack_tells_items_of_one_name_apart() {
         ),
         (
             "A.get",
-            "[FOCUS]\nimpl A {\n    fn get(self) -> u64;",
+            "[FOCUS]\nimpl A {\n    pub fn get(self) -> u64;",
             "impl B",
             "module lib
             pub struct A { x: u64 }
@@ -2707,7 +2708,7 @@ fn a_context_pack_tells_items_of_one_name_apart() {
         ),
         (
             "P.target",
-            "[FOCUS]\nimpl<T> P<T> {\n    fn target(self) -> u64;",
+            "[FOCUS]\nimpl<T> P<T> {\n    pub fn target(self) -> u64;",
             "fn other",
             "module lib
             pub struct P<T> { v: T, n: u64 }
@@ -2757,7 +2758,7 @@ fn a_context_pack_follows_the_imports_of_a_file() {
             "fn load",
             [
                 "module db
-                pub struct S { id: u64 }",
+                pub struct S { pub id: u64 }",
                 "module fake_db
                 pub fn load(id: u64) -> u64 { 7 }",
                 "module app_test

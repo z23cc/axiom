@@ -1148,12 +1148,12 @@ fn track3_rejects_visibility_encapsulation_and_ownership_violations() {
         );
     }
 
-    // Cross-module `priv` impl method rejection
+    // Cross-module private impl method rejection
     let dir = std::env::temp_dir().join(format!("axiom-priv-method-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     fs::write(
         dir.join("privlib.ax"),
-        "module privlib\npub struct Helper { x: u64 }\nimpl Helper { priv fn hidden() -> u64 { 44 } }\n",
+        "module privlib\npub struct Helper { x: u64 }\nimpl Helper { fn hidden() -> u64 { 44 } }\n",
     )
     .unwrap();
     fs::write(
@@ -1168,7 +1168,7 @@ fn track3_rejects_visibility_encapsulation_and_ownership_violations() {
         rep.diagnostics
             .iter()
             .any(|d| d.code == "PRIVATE_SYMBOL_ACCESS"),
-        "expected PRIVATE_SYMBOL_ACCESS for priv impl method, got {:?}",
+        "expected PRIVATE_SYMBOL_ACCESS for private impl method, got {:?}",
         rep.diagnostics
     );
 

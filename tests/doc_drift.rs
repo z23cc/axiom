@@ -12,7 +12,7 @@ const GUIDE: &str = r#"module guide
 pub fn identity(x: u64) -> u64
     requires { x > 0 }
 { x }
-priv fn hidden() -> u64 { 0 }
+fn hidden() -> u64 { 0 }
 "#;
 
 fn baseline(source: &str) -> temp::TempPath {
@@ -206,7 +206,7 @@ fn unknown_kind_example_language_and_parameter_mode_are_baseline_errors() {
 
 #[test]
 fn full_export_with_a_private_field_requires_a_public_only_baseline() {
-    let root = baseline("module guide\npub struct Rect { priv w: u64 }\n");
+    let root = baseline("module guide\npub struct Rect { w: u64 }\n");
     assert_drift(&root, &[]);
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_axiom"));

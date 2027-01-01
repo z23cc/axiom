@@ -110,33 +110,33 @@ fn each_use_by_another_module_gets_pub_at_once() {
     assert!(fix.new.contains("    fn unused(self)"));
     assert_eq!(fixed(&root, Mixed, "main.ax").new, MAIN);
 
+    // With the new rule nothing is missing, and the last `priv`s go.
+    fs::write(root.join("lib.ax"), &fix.new).unwrap();
+    assert_eq!(errors(&root, Mixed), []);
+    let last = fixed(&root, PrivateByDefault, "lib.ax");
+    assert_eq!(names(&last.added), [""; 0]);
+    assert_eq!(names(&last.removed), ["Gate.key", "Gate.hidden"]);
+    assert!(!last.new.contains("priv "));
+
+    // The command reads the files by the rule of the language.
     let run = |command: &[&str]| {
         let mut axiom = std::process::Command::new(env!("CARGO_BIN_EXE_axiom"));
         axiom.args(command);
         let (status, out, err) = support::process::run(axiom, &root);
         (status.code(), format!("{out}{err}"))
     };
-    let (_, before) = run(&["run", "main.ax"]);
-    assert!(before.contains("=> 28"), "{before}");
     let (code, out) = run(&["fix", ".", "--visibility"]);
     assert_eq!(code, Some(0), "{out}");
     assert!(
-        out.contains("13 `pub` added, 2 word(s) removed in 1 of 2"),
+        out.contains("0 `pub` added, 2 word(s) removed in 1 of 2"),
         "{out}"
     );
-    assert_eq!(fs::read_to_string(root.join("lib.ax")).unwrap(), LIB);
-    run(&["fix", ".", "--visibility", "--write"]);
     assert_eq!(fs::read_to_string(root.join("lib.ax")).unwrap(), fix.new);
-    assert_eq!(run(&["run", "main.ax"]).1, before);
-
-    // With the new rule nothing is missing, and the last `priv`s go.
+    run(&["fix", ".", "--visibility", "--write"]);
+    assert_eq!(fs::read_to_string(root.join("lib.ax")).unwrap(), last.new);
     assert_eq!(errors(&root, PrivateByDefault), []);
-    let last = fixed(&root, PrivateByDefault, "lib.ax");
-    assert_eq!(names(&last.added), [""; 0]);
-    assert_eq!(names(&last.removed), ["Gate.key", "Gate.hidden"]);
-    assert!(!last.new.contains("priv "));
-    fs::write(root.join("lib.ax"), &last.new).unwrap();
-    assert_eq!(errors(&root, PrivateByDefault), []);
+    let (_, out) = run(&["run", "main.ax"]);
+    assert!(out.contains("=> 28"), "{out}");
     assert_eq!(fixed(&root, PrivateByDefault, "lib.ax").new, last.new);
 }
 

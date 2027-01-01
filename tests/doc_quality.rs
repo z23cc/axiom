@@ -15,7 +15,7 @@ const COMPLETE: &str = r#"module guide
 /// assert_eq(identity(7), 7);
 /// ```
 pub fn identity(x: u64) -> u64 { x }
-priv fn hidden() -> u64 { 42 }
+fn hidden() -> u64 { 42 }
 "#;
 
 const INCOMPLETE: &str = r#"module guide
@@ -28,7 +28,7 @@ const INCOMPLETE: &str = r#"module guide
 ///
 /// ```
 pub fn answer() -> u64 { 42 }
-priv fn hidden() -> u64 { 0 }
+fn hidden() -> u64 { 0 }
 "#;
 
 fn project(source: &str) -> temp::TempPath {

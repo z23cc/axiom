@@ -50,9 +50,14 @@ impl Parser {
             return Ok(m);
         }
         for (&n, &span) in &self.arrays {
+            let name = format!("{PREFIX}{n}");
+            if self.rule == VisibilityRule::PrivateByDefault {
+                // As for every item that is printed without `pub`.
+                m.private_symbols.insert(name.clone());
+            }
             m.items.push(Item::Struct(StructDef {
                 repr: Default::default(),
-                name: format!("{PREFIX}{n}"),
+                name,
                 type_params: vec!["T".into()],
                 fields: (0..n)
                     .map(|i| FieldDef {

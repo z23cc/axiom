@@ -66,7 +66,8 @@ fn module_node(m: &Module) -> SymbolNode {
         imports,
         items: _,
         public_symbols,
-        private_symbols,
+        // All the others, and an item is no part of this.
+        private_symbols: _,
         pure_modules,
         // Found when modules are merged. No text says it.
         visibility_violations: _,
@@ -78,7 +79,7 @@ fn module_node(m: &Module) -> SymbolNode {
         imports: imports.into_iter().collect(),
         items: Vec::new(),
         public_symbols: public_symbols.clone(),
-        private_symbols: private_symbols.clone(),
+        private_symbols: BTreeSet::new(),
         pure_modules: pure_modules.clone(),
         visibility_violations: Vec::new(),
     };

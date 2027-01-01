@@ -13,11 +13,11 @@ pub fn identity(x: u64) -> u64 uses { Io }
     requires { x > 0 }
     ensures |r| { r == x }
 { x }
-priv fn hidden() -> u64 { 42 }
+fn hidden() -> u64 { 42 }
 pub struct Rect { w: u64 }
 impl Rect {
     pub fn width(self) -> u64 { self.w }
-    priv fn internal(self) -> u64 { self.w }
+    fn internal(self) -> u64 { self.w }
 }
 "#;
 
@@ -167,7 +167,7 @@ fn type_lookup_prefers_the_declaration_and_preserves_impl_ids() {
 #[test]
 fn public_index_excludes_implementations_of_private_traits() {
     let root = temp::temp_folder();
-    fs::write(root.join("main.ax"), "module guide\npub struct Rect { w:u64 }\npriv trait Hidden { fn width(self) -> u64; }\nimpl Hidden for Rect { fn width(self) -> u64 {self.w} }").unwrap();
+    fs::write(root.join("main.ax"), "module guide\npub struct Rect { w:u64 }\ntrait Hidden { fn width(self) -> u64; }\nimpl Hidden for Rect { fn width(self) -> u64 {self.w} }").unwrap();
     let public = doc_json(&root, &["main.ax", "--public-only"]);
     assert_eq!(symbols(&public).len(), 1);
     assert_eq!(symbols(&public)[0]["name"], "Rect");

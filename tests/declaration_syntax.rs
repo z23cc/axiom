@@ -48,7 +48,7 @@ fn missing_module_names_cannot_consume_the_next_items_visibility() {
             assert!(parse_module(&source).is_err(), "accepted {source}");
         }
     }
-    let module = parse_module("module geometry\npriv fn f() {}\npub fn g() {}").unwrap();
+    let module = parse_module("module geometry\nfn f() {}\npub fn g() {}").unwrap();
     assert_eq!(module.name, "geometry");
     assert!(module.private_symbols.contains("f"));
     assert!(module.public_symbols.contains("g"));

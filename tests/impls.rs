@@ -8,9 +8,9 @@ trait Tm { fn m(self) -> u64; }
 struct Box<T> { v: T }
 struct S { v: u64 }";
 const SHAPES: &str = "module shapes
-struct S { v: u64 }
-trait Tr { fn m(self) -> u64; }
-impl S { fn a(self) -> u64 { 1 } }
+pub struct S { pub v: u64 }
+pub trait Tr { fn m(self) -> u64; }
+impl S { pub fn a(self) -> u64 { 1 } }
 impl Tr for S { fn m(self) -> u64 { 1 } }";
 
 #[test]

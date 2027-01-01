@@ -6,7 +6,7 @@ use std::{fs, process::Command};
 const GUIDE: &str = r#"module guide
 /// Returns <value> & nothing else.
 fn identity(x: u64) -> u64 { x }
-priv fn hidden_helper() -> u64 { 42 }
+fn hidden_helper() -> u64 { 42 }
 "#;
 
 fn doc(source: &str, flags: &[&str], exit: i32) -> (temp::TempPath, String) {
@@ -64,7 +64,7 @@ fn reference_has_stable_anchors_search_and_escaped_docs() {
 fn private_docs_do_not_carry_over_to_a_public_function_on_the_same_line() {
     let source = r#"module guide
 /// Secret.
-priv fn hidden() -> u64 { 0 } pub fn visible() -> u64 { 1 }
+fn hidden() -> u64 { 0 } pub fn visible() -> u64 { 1 }
 "#;
     let (root, _) = doc(source, &["--public-only"], 0);
     let html = fs::read_to_string(root.join("site/index.html")).unwrap();

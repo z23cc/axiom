@@ -130,7 +130,7 @@ impl Kv {
         }
     }
 
-    fn len(self) -> u64 {
+    pub fn len(self) -> u64 {
         self.index.len()
     }
 

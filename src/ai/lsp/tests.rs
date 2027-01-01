@@ -1117,7 +1117,7 @@ import lib;
 import two;
 fn main() -> u64 { f(4) + two::h(5) }
 fn local(f: u64) -> u64 { f + 6 }";
-    let two = "module two\npriv fn f(x: u64) -> u64 { x + 2 }\npub fn h(x: u64) -> u64 { f(x) }";
+    let two = "module two\nfn f(x: u64) -> u64 { x + 2 }\npub fn h(x: u64) -> u64 { f(x) }";
     let files = [
         ("lib.ax", lib),
         ("main.ax", main),

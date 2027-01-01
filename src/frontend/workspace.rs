@@ -146,9 +146,10 @@ impl SourceSet<'_> {
         }
     }
 
-    /// The same files, read by another rule.
+    /// The same files, read by another rule. `priv` has a meaning in the old one.
     pub fn by(mut self, rule: VisibilityRule) -> Self {
         self.rule = rule;
+        self.old_syntax |= rule == VisibilityRule::Mixed;
         self
     }
 

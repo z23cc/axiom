@@ -182,7 +182,7 @@ fn names_that_do_not_meet_are_no_duplicates() {
         fn h() -> u64 { 7 }
         fn main() -> u64 { a::fa() * 10 + h() }";
     let a = "module a
-        priv fn h() -> u64 { 1 }
+        fn h() -> u64 { 1 }
         pub fn fa() -> u64 { h() }";
     for args in ENGINES {
         let (out, _) = workspace(main, &[("a.ax", a)], args, 0);
@@ -236,8 +236,8 @@ fn the_tests_of_every_module_run() {
 #[test]
 fn a_test_uses_the_private_parts_of_its_own_module_only() {
     let lib = "module lib
-        pub struct S { priv a: u64 }
-        impl S { priv fn twice(self) -> u64 { self.a * 2 } }
+        pub struct S { a: u64 }
+        impl S { fn twice(self) -> u64 { self.a * 2 } }
         pub fn make() -> S { new S { a: 4 } }
         test \"private\" { let s = new S { a: 1 }; assert(s.a + s.twice() == 3); }";
     let main = "module main
@@ -271,7 +271,7 @@ fn the_server_that_split_writes_uses_an_extern_function_and_types_of_an_import()
     let lib = "module lib
         pub extern fn labs(x: i64) -> i64 uses { Ffi };
         pub enum S { A, B { n: i64 } }
-        pub struct P { v: S }
+        pub struct P { pub v: S }
         pub fn f(s: S) -> i64 uses { Ffi } { match s { S.A => sanitize(labs(-3)), S.B as b => b.n } }";
     support::write_files(&root, &[("main.ax", main), ("lib.ax", lib)]);
     let mut split = std::process::Command::new(env!("CARGO_BIN_EXE_axiom"));
@@ -442,7 +442,7 @@ fn main() -> u64 { 0 }";
     for (main, lib, expected) in [
         (
             "module main\nimport lib;\nfn main() -> u64 {\n    hidden()\n}",
-            "module lib\npriv fn hidden() -> u64 {\n    1\n}",
+            "module lib\nfn hidden() -> u64 {\n    1\n}",
             "[PRIVATE_SYMBOL_ACCESS] 4:5: hidden ",
         ),
         (

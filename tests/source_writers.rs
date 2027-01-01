@@ -193,8 +193,8 @@ fn a_write_that_fails_leaves_the_file_and_is_an_error() {
 #[test]
 fn a_workspace_is_written_as_a_whole_or_not_at_all() {
     use std::os::unix::fs::PermissionsExt;
-    let a = "module a\nfn low(x: u64) -> u64 { x % 7 }\n";
-    let b = "module b\nfn half(x: u64) -> u64 { x / 2 }\n";
+    let a = "module a\npub fn low(x: u64) -> u64 { x % 7 }\n";
+    let b = "module b\npub fn half(x: u64) -> u64 { x / 2 }\n";
     let mut faults = Vec::new();
     for command in ["infer-specs", "heal"] {
         // Whatever file comes first, the other one has to stay as it is.
@@ -441,7 +441,7 @@ fn library_with_links(linked: bool) -> Folder {
 
 #[cfg(unix)]
 const CLAMP: &str = "module lib
-fn clamp(x: u64, lo: u64, hi: u64) -> u64 { if x < lo { return lo; } if x > hi { return hi; } x }
+pub fn clamp(x: u64, lo: u64, hi: u64) -> u64 { if x < lo { return lo; } if x > hi { return hi; } x }
 ";
 
 #[cfg(unix)]
@@ -1253,7 +1253,7 @@ fn mcp_text(name: &str, arguments: serde_json::Value) -> String {
 #[cfg(unix)]
 #[test]
 fn workspace_tools_write_only_files_of_their_folder() {
-    let shared = "module shared\nfn half(x: u64) -> u64 { x / 2 }\n";
+    let shared = "module shared\npub fn half(x: u64) -> u64 { x / 2 }\n";
     let manifest = "[package]\nname = \"app\"\nentry = \"main.ax\"\n[dependencies]\nshared = \"../shared/shared.ax\"\n";
     let app = "module app\nimport shared;\nfn low(x: u64) -> u64 { x % 7 }\nfn main() -> u64 { shared::half(low(9)) }\n";
     let mut faults = Vec::new();

@@ -4,11 +4,11 @@ use std::fs;
 const GUIDE: &str = r#"module guide
 pub fn identity(x: u64) -> u64 { let body_marker = x; body_marker } // <tag> & more
 /// Private prose.
-priv fn hidden_helper() -> u64 { 42 }
-pub struct Zoom { level: u64, priv secret_field: u64 }
+fn hidden_helper() -> u64 { 42 }
+pub struct Zoom { level: u64, secret_field: u64 }
 impl Zoom {
     pub fn read(self) -> u64 { self.level }
-    priv fn secret_method(self) -> u64 { self.secret_field }
+    fn secret_method(self) -> u64 { self.secret_field }
 }
 "#;
 

@@ -313,7 +313,7 @@ fn the_package_hash_changes_with_the_meaning_and_only_with_it() {
         ("deps/d.ax", "module d\nfn g() -> u64 { 3 }\n"),
         (
             "src/more.ax",
-            "module more\nstruct A { priv x: u64 }\nextern fn e(c: str) -> u64 uses { Ffi };\nfn s() -> str { let x = 5; f\"{{x}}\" }\n",
+            "module more\nstruct A { x: u64 }\nextern fn e(c: str) -> u64 uses { Ffi };\nfn s() -> str { let x = 5; f\"{{x}}\" }\n",
         ),
     ];
     let with = |name: &str, text: &str| {
@@ -342,7 +342,7 @@ fn the_package_hash_changes_with_the_meaning_and_only_with_it() {
         ("axiom.toml", format!("{toml}{CONSOLE}\n")),
         ("src/main.ax", main.replace("safe;", "evil as safe;")),
         ("src/safe.ax", format!("pure {safe}")),
-        ("src/more.ax", more.replace("priv x", "x")),
+        ("src/more.ax", more.replace("{ x: u64 }", "{ pub x: u64 }")),
         ("src/more.ax", more.replace("{ Ffi }", "{}")),
         ("src/more.ax", more.replace("{{x}}", "{x}")),
         ("deps/d.ax", base[4].1.replace('3', "1")),

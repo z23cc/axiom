@@ -35,7 +35,7 @@ fn an_unrelated_literal_does_not_change_a_helper_used_in_a_contract() {
     let old = "module m
         fn h(a: u64) -> u64 { let (x, y) = (a, 1); x }
         fn f(a: u64) -> u64 ensures |r| { r == h(a) } { a }";
-    let new = format!("{old}\npriv fn other() -> str {{ \"__tup_9\" }}");
+    let new = format!("{old}\nfn other() -> str {{ \"__tup_9\" }}");
     let report = audit_diff_modules(old, &new).unwrap();
     assert!(report.passed, "{report:?}");
     assert!(report.fns_body_changed.is_empty(), "{report:?}");

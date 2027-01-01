@@ -410,7 +410,7 @@ pub fn plan(root: &Path, rule: VisibilityRule) -> Result<Plan, String> {
         ));
     }
     let exports = Exports::below(root)?;
-    let sources = Sources::disk().by(rule);
+    let sources = Sources::disk().by(rule).with_old_syntax();
     let mut problems = Vec::new();
     let mut files = Vec::new();
     for path in files_that_can_call(root)? {
@@ -564,7 +564,7 @@ fn verify(
     fixes: &[FileFix],
     checked: &[(&PathBuf, &LoadedWorkspace)],
 ) -> Result<(), String> {
-    let mut sources = Sources::disk().by(rule);
+    let mut sources = Sources::disk().by(rule).with_old_syntax();
     for (file, fix) in files.iter().zip(fixes) {
         let refuse = |why: &str| Err(format!("'{}' would change: {why}", file.path.display()));
         if !file.is_embedded() {

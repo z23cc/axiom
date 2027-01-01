@@ -134,7 +134,7 @@ fn a_field_of_self_and_of_an_imported_type_has_elements() {
          fn main() -> u64 { let mut l = make(); l.p[1] = 8; l.p[1] += 1; l.p[1] * 10 + make().p[0] }",
         &[(
             "lib.ax",
-            "module lib pub struct L { p: Vec<u64> } pub fn make() -> L { new L { p: [1, 2] } }",
+            "module lib pub struct L { pub p: Vec<u64> } pub fn make() -> L { new L { p: [1, 2] } }",
         )],
         91,
     );

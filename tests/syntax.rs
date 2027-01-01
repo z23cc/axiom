@@ -577,7 +577,7 @@ fn an_item_has_every_modifier_that_it_takes() {
         ("", (Tier::Shared, false, false, false)),
         ("@server @memo", (Tier::Server, true, false, false)),
         ("@memo @fast_math @edge", (Tier::Edge, true, true, false)),
-        ("priv @client reactive", (Tier::Client, false, false, true)),
+        ("@client reactive", (Tier::Client, false, false, true)),
         ("pub @gpu @fast_math", (Tier::Gpu, false, true, false)),
     ] {
         let source = format!("module m\n{modifiers} fn f(x: u64) -> u64 {{ x }}");
@@ -896,7 +896,7 @@ struct Box<T> { item: T }
 #[test]
 fn explicit_constructors_resolve_module_aliases_and_nested_fields() {
     let lib = "module shapes
-pub struct Box<T> { item: T }
+pub struct Box<T> { pub item: T }
 pub enum Token { hit { value: u64 }, miss }";
     let main = "module main
 import shapes as S;

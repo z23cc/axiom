@@ -229,18 +229,18 @@ b\t\"\\";
   parallel { spawn { } arena { } }
   if a { b } else { (if c { d; } else { }) }
 }
-impl<T> Show for Box<T> { priv fn a(mut self, x: u64) uses { E } { } pub fn b(self) { } }
+impl<T> Show for Box<T> { fn a(mut self, x: u64) uses { E } { } pub fn b(self) { } }
 impl (i64 | u64) { } impl (A | Vec<(B | C)>) for (u64, u64) { }
 type Nested = ((i64 | u64) | str) where true; type Inner = Vec<str | (u64, u64) | (bool | str)> where true;
 trait Show { fn a(take self) -> u64 uses { Io };  fn b(self, f: fn() -> (bool | str)); }
-enum Shape { Empty, Dot { priv x: u64, y: Key<T> }, A }
-durable table T { priv id: Key<T>, name: Secret<Bob, Tainted<str>> } struct P<T> { priv a: T, b: Vec<u64> }
+enum Shape { Empty, Dot { x: u64, y: Key<T> }, A }
+durable table T { id: Key<T>, name: Secret<Bob, Tainted<str>> } struct P<T> { a: T, pub b: Vec<u64> }
 extern fn puts(s: str) uses { }; extern fn quiet(); extern fn io() -> u64 uses { Io, Net };
 extern fn lib__labs(x: i64) -> i64 uses { } = labs; extern fn same() = same; extern fn other()=quiet;
 type Small = u64 where self < 10; type Alias = (u64, u64);
 effect E { fn op(a: u64) -> u64; fn stop(); }
 test "the \"low\" \\ case" { } test ident { ?; }
-priv fn last() { } /* the end */ // of it"##;
+fn last() { } /* the end */ // of it"##;
 
 #[test]
 fn every_form_of_the_language_survives_formatting_and_printing() {
@@ -261,21 +261,21 @@ const GRAMMAR: &[(char, &[&str], &[&str])] = &[
             "impl $y { }",
         ],
         &[
-            "pub struct S#<A, B> { priv a: $t, b: $t }",
-            "@server durable table T# { a: $t, priv b: $t }",
-            "enum E# { A, B { a: $t, priv b: $t }, C { a: $t } }",
+            "pub struct S#<A, B> { a: $t, pub b: $t }",
+            "@server durable table T# { a: $t, b: $t }",
+            "enum E# { A, B { a: $t, b: $t }, C { a: $t } }",
             "typestate D#<A> { A { a: $t } }",
             "effect E# { fn a(x: $g) -> $t; fn b(); }",
             "trait R# { fn a(self) -> $t; fn b(mut self, x: $g); }",
-            "impl<A> $y for $y { fn a(self, x: $g) -> $t uses { E } $b priv fn b(take self) $b }",
-            "priv type A# = $t where $e;",
+            "impl<A> $y for $y { fn a(self, x: $g) -> $t uses { E } $b pub fn b(take self) $b }",
+            "pub type A# = $t where $e;",
             "extern fn f#(a: $g, b: $t) -> $t uses { Ffi, lib::E };",
             "pub extern fn f#(a: $t) -> $t uses { } = c_f#;",
             "test \"a \\\"#\\\"\" $b",
             "fn f#(a: $g, mut b: $t, take c: $g) -> $t $b",
             "pub @memo @fast_math @gpu fn f#(a: $g) $b",
             "reactive fn f#() -> $t $b",
-            "priv fn f#<A, B: Show + lib::Ord>(a: A) -> $t uses { E, lib::E } fails { Bad } requires { $e, $e } requires { $e } ensures |r| { $e } decreases { $e } $b",
+            "pub fn f#<A, B: Show + lib::Ord>(a: A) -> $t uses { E, lib::E } fails { Bad } requires { $e, $e } requires { $e } ensures |r| { $e } decreases { $e } $b",
             "fn f#() ensures { $e } decreases { $c } ensures { $e, $e } $b",
         ],
     ),
@@ -722,11 +722,8 @@ fn formatting_refuses_what_it_would_change() {
 #[test]
 fn a_lost_marker_or_comment_is_a_difference() {
     let differ = [
-        ("struct A { priv x: u64 }", "struct A { x: u64 }"),
-        (
-            "impl A { priv fn f(self) { } }",
-            "impl A { fn f(self) { } }",
-        ),
+        ("struct A { pub x: u64 }", "struct A { x: u64 }"),
+        ("impl A { pub fn f(self) { } }", "impl A { fn f(self) { } }"),
         ("extern fn f() uses { };", "extern fn f();"),
         ("extern fn f() = g;", "extern fn f();"),
         (r#"fn f() { f"{{n}}"; }"#, r#"fn f() { f"{n}"; }"#),

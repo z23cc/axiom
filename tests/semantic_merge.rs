@@ -519,7 +519,7 @@ fn concurrent_type_shadowing_preserves_imported_drop_bindings_in_both_orders() {
                     &mut cli,
                     json!({"op":"open","entry":"main.ax","files":{
                         "main.ax":"module app\nimport prices;\nfn base() -> u64 { 0 }\n",
-                        "prices.ax":"module prices\npub fn note() -> u64 { 1 }\npub struct P { x: u64 }\nimpl Drop for P { fn drop(self) { let _v = note(); } }\n"
+                        "prices.ax":"module prices\npub fn note() -> u64 { 1 }\npub struct P { pub x: u64 }\nimpl Drop for P { fn drop(self) { let _v = note(); } }\n"
                     }}),
                 );
                 for session in ["type", "use"] {

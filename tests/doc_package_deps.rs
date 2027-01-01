@@ -42,14 +42,14 @@ fn transitive_dependencies_have_separate_public_indexes() {
         "mid",
         "1.0.0",
         "leaf = './leaf'",
-        "pub fn wrapper() -> u64 { 1 }\npriv fn hidden() -> u64 { 2 }",
+        "pub fn wrapper() -> u64 { 1 }\nfn hidden() -> u64 { 2 }",
     );
     package(
         &mid.join("leaf"),
         "leaf",
         "2.0.0",
         "",
-        "/// @deprecated Use wrapper\npub fn legacy() -> u64 { 3 }\npriv fn secret() -> u64 { 4 }",
+        "/// @deprecated Use wrapper\npub fn legacy() -> u64 { 3 }\nfn secret() -> u64 { 4 }",
     );
 
     let result = deps(&root, true);
