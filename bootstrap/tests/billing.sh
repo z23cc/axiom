@@ -251,9 +251,9 @@ reject union_take_twice "$E fn f(k: Key<Accounts>) -> str $A { $M let a = $T; le
 reject union_take "$E fn f(k: Key<Accounts>) -> str $A { $M $T }" 3 'is a state of a union'
 
 # `old` belongs to ensures, and to what existed when the function started.
-reject old_body 'fn f(x: u64) -> u64 { old(x) }' 2 '`old` outside of `ensures`' 2 '[OLD_OUTSIDE_CONTRACT]'
+reject old_body 'fn f(x: u64) -> u64 { old(x) }' 2 '`old` outside of `ensures` and `invariant`' 2 '[OLD_OUTSIDE_CONTRACT]'
 reject old_result 'fn f(x: u64) -> u64 ensures |r| { old(r) == x } { x }' 3 'did not exist at the start' 2 '[OLD_OF_LOCAL]'
-reject old_requires 'fn f(x: u64) -> u64 requires { old(x) == x } { x }' 2 '`old` outside of `ensures`'
+reject old_requires 'fn f(x: u64) -> u64 requires { old(x) == x } { x }' 2 '`old` outside of `ensures` and `invariant`'
 reject brace 'fn f() -> str { f"a}" }' 2 'unmatched `}`' 1 'unmatched'
 
 # The original files: settle has a proof, and the calls of it keep their runtime check.

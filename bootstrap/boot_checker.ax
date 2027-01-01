@@ -945,6 +945,8 @@ fn mark_vector_method(nid: u64)
         AstNodes[nid].kind = 112;
     } else if tok_is(meth, "set") {
         AstNodes[nid].kind = 253;
+    } else if tok_is(meth, "push") {
+        AstNodes[nid].kind = 254;
     }
 }
 
@@ -2751,12 +2753,22 @@ fn loop_writes(nid: u64, outer_slots: u64) -> u64
     let mut head: u64 = 0;
     let mut i = AstNodes[nid].e;
     while i < nid {
-        if AstNodes[i].kind == 11 {
-            let slot = AstNodes[i].e;
+        let k = AstNodes[i].kind;
+        if k == 11 || k == 253 || k == 254 {
+            let mut slot = AstNodes[i].e;
+            if k != 11 {
+                slot = AstNodes[i].f;
+            }
             if slot < outer_slots && !seen.has(slot) {
                 seen.set(slot, 1);
+                let mut target = AstNodes[i].a;
+                if k != 11 {
+                    target = new_node(2, AstNodes[i].tok, 0, 0, 0);
+                    AstNodes[target].e = slot;
+                    AstNodes[target].ty = 5;
+                }
                 let item = ListItems.len();
-                let _w = ListItems.insert(AstNodes[i].a, head);
+                let _w = ListItems.insert(target, head);
                 head = item;
             }
         }
@@ -3006,17 +3018,31 @@ fn check_state_flow(fi: u64)
     }
 }
 
+// The bars of `|i|` also surround the name of the result.
+fn is_range_index(slot: u64) -> bool
+    uses { State, Tokens, Fns, SymTab }
+{
+    let mut sy = State[0].sym_start;
+    while sy < SymTab.len() {
+        let name = SymTab[sy].name_tok;
+        if SymTab[sy].slot == slot {
+            return Tokens[name - 1].kind == 47 && Tokens[name + 1].kind == 47 && name != Fns[State[0].fn_id].ens_tok;
+        }
+        sy += 1;
+    }
+    false
+}
+
 // `old` reads the tables and parameters as they were at the start. Nothing else existed then.
 fn check_old(nid: u64)
-    uses { State, LoadedMods, Tokens, AstNodes, Fns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, AstNodes, Fns, SymTab, Io, Out, Console }
 {
     let mut i = AstNodes[nid].b;
     while i < nid {
         let k = AstNodes[i].kind;
         let params = Fns[State[0].fn_id].param_count;
         // A range inside or around `old` binds a number, which has no earlier value.
-        let index = k == 2 && AstNodes[i].ty == 2 && State[0].pure_ctx == 3
-            && (Fns[State[0].fn_id].ens_tok == 0 || AstNodes[i].e != params);
+        let index = k == 2 && is_range_index(AstNodes[i].e);
         if ((k == 2 || k == 43 || k == 113 || k == 123) && AstNodes[i].e >= params && !index)
             || ((k == 100 || k == 101 || k == 112) && AstNodes[i].f >= params) {
             refuse_name(AstNodes[i].tok, "`old` of ", ", which did not exist at the start of the function");

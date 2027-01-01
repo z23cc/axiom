@@ -303,7 +303,7 @@ fn build_methods()
 //  244 @server { ... }: a=value b=first node inside
 //  124 is also a named Vec<u64> argument that moves to the callee: e=slot ty=5
 //  250 take of a new Vec<u64>: a=operand     251 `mut` argument: e=slot
-//  253 v.set(i, x) on a Vec<u64>: same fields as a method of a variable
+//  253 v.set(i, x), 254 v.push(x) on a Vec<u64>: same fields as a method of a variable
 //  150 None a=explicit payload type token or zero, 151 Some a=value b=as for 150
 //  152 Option match a=subject b=Some value c=None value d=payload name, or whole value after `as`
 //      e=its slot f=explicit payload type token
@@ -391,6 +391,7 @@ fn build_constructs()
     construct(250, "`take` of a new vector", true, false, false, false, true);
     construct(251, "a `mut` argument", true, false, false, false, false);
     construct(253, "a Vec<u64> write", true, false, false, false, true);
+    construct(254, "a Vec<u64> push", true, false, false, false, true);
     construct(127, "`audit declassify`", true, false, false, false, false);
     construct(170, "an external function", true, false, false, false, false);
     construct(171, "an external call", true, false, false, false, false);

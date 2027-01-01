@@ -246,7 +246,38 @@ fn vc_effect(nid: u64) -> u64
     if AstNodes[nid].kind == 253 {
         return vc_set(nid);
     }
+    if AstNodes[nid].kind == 254 {
+        return vc_push(nid);
+    }
     vc_open(nid, 0)
+}
+
+// The new element follows the others. Memory ends long before the length leaves u64, so no
+// path continues after a push to a vector of the greatest length.
+fn vc_push(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+{
+    let value = ListItems[AstNodes[nid].b].node_id;
+    let slot = AstNodes[nid].f;
+    let opened = vc_open(value, 0);
+    Out.str("(=> (< ");
+    smt_vec_len(slot);
+    smt_slot(" 18446744073709551615) (let ((s", slot);
+    Out.str(" (mkvec (+ ");
+    smt_vec_len(slot);
+    smt_slot(" 1) (store (vdata s", slot);
+    Out.str(") ");
+    smt_vec_len(slot);
+    Out.str(" ");
+    smt_term(value);
+    Out.str(")))) ");
+    opened + 2
+}
+
+fn is_new_vector(nid: u64) -> bool
+    uses { AstNodes }
+{
+    AstNodes[nid].kind == 7 && AstNodes[nid].d == 1 && AstNodes[nid].ty == 5
 }
 
 fn smt_selector(def: u64, at: u64)
@@ -581,6 +612,8 @@ fn smt_term(nid: u64)
         Out.str("0");
     } else if k == 8 {
         smt_cell(nid);
+    } else if is_new_vector(nid) {
+        Out.str("(mkvec 0 blank)");
     } else if k == 7 && AstNodes[nid].d == 3 {
         smt_row_count(AstNodes[nid].f);
     } else if k == 33 {
@@ -933,7 +966,7 @@ fn vc_open(nid: u64, guard: u64) -> u64
         Out.str(" ");
         return 1;
     }
-    if k == 253 {
+    if k == 253 || k == 254 {
         refuse_node(nid);
     }
     if k == 110 || k == 111 {
@@ -1441,8 +1474,7 @@ fn prefix_loop(fi: u64) -> u64
     let push = AstNodes[stmt].a;
     let add = AstNodes[step].c;
     let slot = AstNodes[vec].e;
-    if AstNodes[push].kind != 7 || AstNodes[push].d != 2 || AstNodes[push].f != slot
-        || !tok_is(AstNodes[push].a, "push") || !reads_slot(vec_index(push), i)
+    if AstNodes[push].kind != 254 || AstNodes[push].f != slot || !reads_slot(vec_index(push), i)
         || AstNodes[add].kind != 3 || AstNodes[add].a != 40 || !reads_slot(AstNodes[add].b, i)
         || AstNodes[AstNodes[add].c].kind != 1 || AstNodes[AstNodes[add].c].a != 1 {
         return 0;
@@ -1519,7 +1551,7 @@ fn is_modeled(nid: u64) -> bool
     let k = AstNodes[nid].kind;
     let op = AstNodes[nid].a;
     let number = AstNodes[nid].ty == 2 || is_key_type(AstNodes[nid].ty);
-    (k == 5 && AstNodes[nid].d == 1) || (k == 7 && AstNodes[nid].d == 3 && AstNodes[nid].e == 1)
+    is_new_vector(nid) || (k == 5 && AstNodes[nid].d == 1) || (k == 7 && AstNodes[nid].d == 3 && AstNodes[nid].e == 1)
         || (k == 8 && number) || (k == 16 && number && (op == 50 || op == 51 || op == 52 || op == 55))
         || (k == 33 && AstNodes[nid].ty == 2 && (op == 72 || op == 73))
 }
@@ -1571,11 +1603,6 @@ fn check_provable(fi: u64, prefix: u64) -> bool
         let mut modeled = opaque_effect(nid);
         if modeled {
             calls = true;
-        } else if k == 7 && prefix != 0 {
-            let body = Fns[fi].body;
-            let vec = ListItems[AstNodes[body].a].node_id;
-            let stmt = ListItems[AstNodes[AstNodes[prefix].b].a].node_id;
-            modeled = nid == AstNodes[vec].c || nid == AstNodes[stmt].a || nid == AstNodes[body].b;
         } else {
             modeled = is_modeled(nid);
         }
@@ -1593,16 +1620,6 @@ fn check_provable(fi: u64, prefix: u64) -> bool
         }
         if k == 11 && AstNodes[AstNodes[nid].a].kind == 43 {
             unproven(fi, ": the self-hosted prover cannot use struct field assignments");
-        }
-        if k == 14 {
-            // An invariant covers the variables that the loop assigns, not a changed vector.
-            let mut inner = AstNodes[nid].e;
-            while inner < nid {
-                if AstNodes[inner].kind == 253 {
-                    unproven(fi, ": the self-hosted prover cannot use `set` inside of `while`");
-                }
-                inner += 1;
-            }
         }
         let named = is_key_type(AstNodes[nid].ty) || is_union_type(AstNodes[nid].ty);
         if k == 2 && !named && AstNodes[nid].ty != 2 && AstNodes[nid].ty != 3 && AstNodes[nid].ty != 5 && AstNodes[nid].ty != 7
@@ -1629,6 +1646,8 @@ fn smt_vec_sort()
 {
     Out.str("(declare-datatype Vec ((mkvec (vlen Int) (vdata (Array Int Int)))))\n");
     Out.str("(define-fun vget ((v Vec) (i Int)) Int (select (vdata v) i))\n");
+    // Nothing reads the elements of a vector after its end.
+    Out.str("(declare-const blank (Array Int Int))\n");
 }
 
 fn smt_tables(fi: u64)
@@ -1869,7 +1888,7 @@ fn same_term(x: u64, y: u64) -> bool
     if k == 100 {
         return AstNodes[x].f == AstNodes[y].f;
     }
-    if k == 6 {
+    if k == 6 || k == 200 {
         return same_term(AstNodes[x].a, AstNodes[y].a);
     }
     k == 3 && AstNodes[x].a == AstNodes[y].a && same_term(AstNodes[x].b, AstNodes[y].b)
@@ -1883,6 +1902,9 @@ fn has_part(nid: u64, slot: u64, term: u64) -> bool
 {
     let k = AstNodes[nid].kind;
     if same_term(nid, term) || (k == 2 && AstNodes[nid].e == slot) {
+        return true;
+    }
+    if (k == 100 || k == 101 || k == 112 || k == 113) && vec_slot(nid) == slot {
         return true;
     }
     if k == 101 || k == 113 {
@@ -1943,8 +1965,12 @@ fn term_at_head(nid: u64, loop_id: u64, slot: u64, value: u64, part: u64, part_v
     if same_term(nid, part) {
         return part_value;
     }
-    if k == 1 || k == 9 || k == 100 {
+    // The value of `old` is the same everywhere.
+    if k == 1 || k == 9 || k == 200 || (k == 100 && vec_slot(nid) != slot) {
         return nid;
+    }
+    if (k == 100 || k == 101 || k == 113) && vec_slot(nid) == slot && AstNodes[value].kind != 2 {
+        return 0;
     }
     if k == 2 {
         if AstNodes[nid].e == slot {
@@ -1976,7 +2002,7 @@ fn term_at_head(nid: u64, loop_id: u64, slot: u64, value: u64, part: u64, part_v
         }
     } else if k == 3 {
         a = AstNodes[nid].a;
-    } else {
+    } else if k != 100 {
         return 0;
     }
     if k == 3 || k == 25 || k == 110 || k == 111 {
@@ -1990,8 +2016,14 @@ fn term_at_head(nid: u64, loop_id: u64, slot: u64, value: u64, part: u64, part_v
     AstNodes[copy].ty = AstNodes[nid].ty;
     AstNodes[copy].mixed_signed = AstNodes[nid].mixed_signed;
     AstNodes[copy].e = AstNodes[nid].e;
-    if kind == 113 {
-        AstNodes[copy].e = vec_slot(nid);
+    if kind == 113 || kind == 100 {
+        let mut vec = vec_slot(nid);
+        if vec == slot {
+            vec = AstNodes[value].e;
+        }
+        // Node 100 has its slot in the other field.
+        AstNodes[copy].e = vec;
+        AstNodes[copy].f = vec;
     }
     copy
 }
@@ -2143,8 +2175,8 @@ fn guess_promise(fi: u64, loop_id: u64, promise: u64, value: u64, counter: u64, 
     let result = result_slot(fi);
     let whole = term_at_head(promise, loop_id, result, value, 0, 0);
     guess(loop_id, whole);
-    if has_part(promise, Fns[fi].slots, limit) {
-        guess(loop_id, term_at_head(promise, loop_id, result, value, limit, counter));
+    if whole != 0 && has_part(whole, Fns[fi].slots, limit) {
+        guess(loop_id, term_at_head(whole, loop_id, Fns[fi].slots, 0, limit, counter));
     }
     if same_term(value, counter) {
         return;
