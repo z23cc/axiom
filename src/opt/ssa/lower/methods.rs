@@ -360,7 +360,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 self.emit_ty(TypeExpr::Unit, SsaOp::Print { args: pvals }, span);
                 return Ok(self.emit_unit(span));
             }
-            ("Clock", "now") => {
+            ("Clock", "unix_seconds") => {
                 return Ok(self.emit_ty(TypeExpr::U64, SsaOp::GlobalClockNow, span));
             }
             ("Rand", "next_u64") => {
@@ -430,7 +430,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             return self.lower_wide_vec_new(receiver, &elem, eval_args.first().copied(), span);
         }
         let static_res = match (receiver, method) {
-            ("Clock", "elapsed_us") => {
+            ("Clock", "monotonic_us") => {
                 Some(self.emit_rt("axiom_timer_us", &[], TypeExpr::U64, span))
             }
             ("Str", "len") => Some(self.emit_rt("axiom_str_len", &eval_args, TypeExpr::U64, span)),
@@ -512,10 +512,10 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 Some(self.emit_rt_bool_i8("axiom_str_slice_eq", &eval_args, span))
             }
             (TEXT, _) => self.lower_text_method(method, &eval_args, span),
-            ("Clock", "now_ms") => {
+            ("Clock", "monotonic_ms") => {
                 Some(self.emit_rt("axiom_time_now_ms", &[], TypeExpr::U64, span))
             }
-            ("Clock", "now_ns") => {
+            ("Clock", "monotonic_ns") => {
                 Some(self.emit_rt("axiom_time_now_ns", &[], TypeExpr::U64, span))
             }
             ("Fs", "read_text") => {
@@ -983,7 +983,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             ))
                         }
                         "wrapping_sum" => Ok(self.emit_rt("axiom_vec_sum", &[h], elem, span)),
-                        "bytes" => Ok(self.emit_rt("axiom_vec_bytes", &[h], TypeExpr::U64, span)),
+                        "byte_size" => {
+                            Ok(self.emit_rt("axiom_vec_bytes", &[h], TypeExpr::U64, span))
+                        }
                         "reserve" => {
                             let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
                             Ok(self.emit_rt("axiom_vec_reserve", &[h, cap], TypeExpr::Unit, span))
@@ -1075,7 +1077,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                                 span,
                             ))
                         }
-                        "bytes" => Ok(self.emit_rt("axiom_vec_bytes", &[h], TypeExpr::U64, span)),
+                        "byte_size" => {
+                            Ok(self.emit_rt("axiom_vec_bytes", &[h], TypeExpr::U64, span))
+                        }
                         "reserve" => {
                             let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
                             Ok(self.emit_rt("axiom_vec_reserve", &[h, cap], TypeExpr::Unit, span))
@@ -1119,7 +1123,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         "__copy_utf8" => {
                             Ok(self.emit_rt("axiom_vec_u8_copy_utf8", &[h], TypeExpr::Str, span))
                         }
-                        "bytes" => {
+                        "byte_size" => {
                             Ok(self.emit_rt("axiom_vec_u8_bytes", &[h], TypeExpr::U64, span))
                         }
                         "reserve" => {
@@ -1162,7 +1166,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         "len" => Ok(self.emit_rt("axiom_vec_f32_len", &[h], TypeExpr::U64, span)),
                         "pop" => Ok(self.emit_rt("axiom_vec_f32_pop", &[h], TypeExpr::F64, span)),
                         "sum" => Ok(self.emit_rt("axiom_vec_f32_sum", &[h], TypeExpr::F64, span)),
-                        "bytes" => {
+                        "byte_size" => {
                             Ok(self.emit_rt("axiom_vec_f32_bytes", &[h], TypeExpr::U64, span))
                         }
                         "reserve" => {

@@ -1509,7 +1509,7 @@ impl Checker<'_> {
         });
     }
 
-    /// Refuses `Clock.now` as the name of a user's operation. Every engine reads that call as one
+    /// Refuses `Clock.unix_seconds` as the name of a user's operation. Every engine reads that call as one
     /// of the built-in module.
     fn reserve_builtin_module(&mut self, module: &str, method: &str, span: Span) {
         if builtins::is_module(module) {

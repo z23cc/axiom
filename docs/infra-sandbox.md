@@ -35,7 +35,7 @@ test "loopback" {
 
 * Paths are opaque keys, including absolute paths. Missing files and
   `Io.env` return empty strings. The interpreter captures console lines.
-* Each `Clock.now` advances the seconds counter by one. The separate
+* Each `Clock.unix_seconds` advances the seconds counter by one. The separate
   high-resolution counter advances by 1,000 ns per `now_ns`, `now_ms` or
   `elapsed_us` read, before conversion. No host sleep or clock is involved.
 * HTTP serves fixed bodies by virtual port. Port zero allocates from 18080.

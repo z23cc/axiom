@@ -76,9 +76,9 @@ fn contracts_reject_external_operations_even_with_declared_capabilities() {
     reject_predicates(&[
         r#"#Fs.write_text("p", "x")"#,
         r#"Str.len(sanitize(#Fs.read_text("p"))) >= 0"#,
-        "#Clock.now() >= 0",
+        "#Clock.unix_seconds() >= 0",
         "#Rand.range(0, 5) >= 0",
-        "#Clock.now_ns() >= 0",
+        "#Clock.monotonic_ns() >= 0",
         "#Gpu.softmax(4) >= 0.0",
         "#Mem.live_allocs() >= 0",
         "#c.send(1) == ()",
@@ -112,7 +112,7 @@ fn formatting_an_effectful_expression_is_rejected() {
     // Interpolation currently uses spans relative to the embedded expression.
     let result = check(
         r#"fn t() -> u64 uses { Clock }
-        requires { f"{Clock.now()}".len() > 0 } { 0 }"#,
+        requires { f"{Clock.unix_seconds()}".len() > 0 } { 0 }"#,
     );
     assert!(
         result
@@ -321,7 +321,7 @@ fn a_contract_that_only_observes_is_accepted() {
 fn the_predicate_of_a_type_is_checked_like_a_contract() {
     for predicate in [
         r#"Str.len(#Fs.read_text("/etc/hosts")) < self"#,
-        "#Clock.now() < self",
+        "#Clock.unix_seconds() < self",
         "#save(self) == self",
         "apply(self, #save) == self",
         "#E.op(self)",

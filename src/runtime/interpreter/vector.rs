@@ -416,7 +416,7 @@ impl Interpreter<'_> {
                 }
                 return vec.sum(wrapping);
             }
-            "bytes" => return Ok(Value::U64(vec.len() as u64 * vec.elem.size())),
+            "byte_size" => return Ok(Value::U64(vec.len() as u64 * vec.elem.size())),
             "reserve" => vec.reserve(arg_u64(args, 0))?,
             "__freeze_utf8" | "__copy_utf8" => return vec.bytes(method == "__freeze_utf8"),
             _ => {

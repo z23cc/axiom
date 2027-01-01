@@ -1115,7 +1115,7 @@ fn a_container_keeps_the_condition_of_its_elements() {
         (types, "u64", "Map.new()", "Map<u64, Pct>"),
         (types, "u64", "Some(Map.new())", "Option<Map<u64, Pct>>"),
         (types, "u64", "Channel.new()", "Channel<Pct>"),
-        (types, "u64", "Channel<Pct>.new(2)", "Channel<Pct>"),
+        (types, "u64", "Channel<Pct>.new()", "Channel<Pct>"),
         (types, "Row", "v", "Vec<Pct>"),
         (types, "Vec<Pct>", "v", "Row"),
         // The other name has no condition, or the module has none.

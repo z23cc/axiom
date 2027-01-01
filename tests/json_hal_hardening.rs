@@ -376,7 +376,7 @@ fn json_leaves_the_names_of_structs_to_the_program() {
 
 const HAL: &str = r#"module hal_hardening
 fn main() -> u64 uses { Clock, Rand, Console } {
-    let clock = Clock.now();
+    let clock = Clock.unix_seconds();
     let random = Rand.next_u64();
     Console.print("clock", clock);
     Console.print("random", random);

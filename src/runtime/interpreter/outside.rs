@@ -58,7 +58,7 @@ impl VirtualWorld {
         Ok(result)
     }
 
-    /// What `Clock.now()` says: seconds.
+    /// What `Clock.unix_seconds()` says: seconds.
     pub(super) fn now(&mut self) -> u64 {
         match self.outside {
             Outside::Virtual(_) => {

@@ -174,6 +174,7 @@ impl Checker<'_> {
             );
             let advice = match name {
                 "get" => "check that the element is there, and read it with `[]`",
+                "find" => "look for its index in a loop, and read it with `[]`",
                 _ => "read the last element with `[]`",
             };
             self.error("OPTION_OF_OWNED", sym, span, message, vec![advice.into()]);

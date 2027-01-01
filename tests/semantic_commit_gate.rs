@@ -122,7 +122,7 @@ fn capability_escalation_rejects_new_uses() {
     assert_opt_in(
         CAPABILITY,
         json!({
-            "kind":"add_fn","fn_name":"tick","code":"fn tick() -> u64 uses { Clock } { Clock.now() }"
+            "kind":"add_fn","fn_name":"tick","code":"fn tick() -> u64 uses { Clock } { Clock.unix_seconds() }"
         }),
     );
 }

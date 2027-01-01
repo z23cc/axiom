@@ -45,7 +45,7 @@ impl Interpreter<'_> {
         let id = *id;
         if !matches!(
             method,
-            "map" | "filter" | "fold" | "count" | "collect" | "any" | "all" | "find"
+            "map" | "filter" | "fold" | "count" | "collect" | "any" | "all"
         ) {
             return Ok(None);
         }
@@ -89,10 +89,6 @@ impl Interpreter<'_> {
                 "filter" if holds => out.push(item),
                 "any" if holds => return Ok(Some(Value::Bool(true))),
                 "all" if !holds => return Ok(Some(Value::Bool(false))),
-                "find" if holds => {
-                    let found = item.as_i128().unwrap_or(0) as i64;
-                    return Ok(Some(Value::I64(found)));
-                }
                 _ => {}
             }
         }
@@ -100,7 +96,6 @@ impl Interpreter<'_> {
             "fold" => acc,
             "any" => Value::Bool(false),
             "all" => Value::Bool(true),
-            "find" => Value::I64(-1),
             _ => {
                 let out = Vector::holding(items.elem(), &out)?;
                 self.world.new_vec(out)

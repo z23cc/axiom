@@ -209,14 +209,14 @@ pub fn __axiom_vec_pop<C, T>(mut items: C) -> Option<T> {
     }
 }
 
-/// Implements `find_opt`. Returns the first matching item in index order or `None` if none match.
+/// Implements `Vec.find`. Returns the first matching item in index order or `None` if none match.
 ///
 /// ```axiom
 /// let scores = [42, 76, 90];
-/// let first_pass = scores.find_opt(|score| score >= 60);
+/// let first_pass = scores.find(|score| score >= 60);
 /// assert_eq(first_pass.unwrap_or(0), 76);
 /// ```
-pub fn __axiom_vec_find_opt<C, T>(items: C, predicate: fn(T) -> bool) -> Option<T> {
+pub fn __axiom_vec_find<C, T>(items: C, predicate: fn(T) -> bool) -> Option<T> {
     for i in 0..items.len() {
         let item: T = items[i];
         if predicate(item) {

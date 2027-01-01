@@ -17,6 +17,8 @@ pub(crate) enum Holds {
     /// Elements of this type.
     List(String),
     Map,
+    /// What a `map`, a `filter` or a range gives.
+    Pipeline,
     /// The new map in a place of this type.
     NewMap(String),
     Other,
@@ -90,6 +92,7 @@ impl Desugar<'_> {
         }
         Some(match vec_elem_ty(name) {
             Some(elem) => Holds::List(type_source(&elem)),
+            None if pipeline_elem_ty(&ty).is_some() || name == "Range" => Holds::Pipeline,
             None => Holds::Other,
         })
     }

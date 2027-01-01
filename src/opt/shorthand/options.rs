@@ -5,6 +5,24 @@ use super::*;
 /// The index or the key of a read. A program cannot write this name.
 const AT: &str = "$at";
 
+/// The element and the result in the loop of a `find`. A program cannot write these names.
+const ITEM: &str = "$item";
+const FOUND: &str = "$found";
+
+/// Whether `e` is a range, a `map` or a `filter`.
+fn is_stage(e: &Expr) -> bool {
+    match e {
+        Expr::MethodCall {
+            receiver, method, ..
+        } => matches!(
+            (receiver.as_str(), method.as_str()),
+            ("Range", "new") | (_, "map" | "filter")
+        ),
+        Expr::MethodCallExpr { method, .. } => matches!(method.as_str(), "map" | "filter"),
+        _ => false,
+    }
+}
+
 /// Whether `e` names something that is stored, and can run twice.
 fn is_place(e: &Expr) -> bool {
     match e {
@@ -68,6 +86,100 @@ impl Desugar<'_> {
         }
     }
 
+    /// Replaces `receiver.find(step)` by a loop if the receiver is a pipeline, which has no list with
+    /// its elements, or if `generic_fns` cannot replace it, see `option_read_in_impl`.
+    pub(super) fn find_in_pipeline(&mut self, e: &mut Expr) -> Option<TypeExpr> {
+        let span = e.span();
+        let (items, step) = match &*e {
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } if method == "$find" => (Expr::Var(receiver.clone(), span), args),
+            Expr::MethodCallExpr {
+                receiver,
+                method,
+                args,
+                ..
+            } if method == "$find" => ((**receiver).clone(), args),
+            _ => return None,
+        };
+        if step.len() != 1 {
+            return None;
+        }
+        // The loop has the receiver as the program wrote it.
+        let reported = self.diagnostics.len();
+        let owner = self.expr(&mut items.clone(), None);
+        self.diagnostics.truncate(reported);
+        let owner = self.known(&owner?);
+        let owner = self.decls.types.resolve(&owner).clone();
+        let in_impl = self.depends_on_impl(&owner) && self.decls.types.can_clone(&owner);
+        // A program with an `Option` of its own does not have the function.
+        let helper = self.decls.fns.contains_key("__axiom_vec_find");
+        if !helper || !is_stage(&items) && !in_impl {
+            return None;
+        }
+        let elem = self.elem_ty(&owner)?;
+        let hits = Expr::MethodCallExpr {
+            receiver: Box::new(items),
+            method: "filter".into(),
+            args: step.clone(),
+            span,
+        };
+        let some = Expr::Call {
+            callee: "Some".into(),
+            args: vec![CallArg::read(Expr::Var(ITEM.into(), span))],
+            span,
+        };
+        let block = |stmts, tail: Option<Expr>| Block {
+            stmts,
+            tail: tail.map(Box::new),
+            span,
+        };
+        let hit = vec![
+            Stmt::Assign {
+                target: LValue::Var(FOUND.into(), span),
+                op: AssignOp::Assign,
+                value: some,
+                span,
+            },
+            Stmt::Break(span),
+        ];
+        let search = Stmt::ForIn {
+            var: ITEM.into(),
+            iter: hits,
+            body: block(hit, None),
+            span,
+        };
+        let option = TypeExpr::Named(format!("Option<{}>", elem.display()));
+        let found = Stmt::Let {
+            mutable: true,
+            name: FOUND.into(),
+            ty: Some(option.clone()),
+            value: Expr::Var("None".into(), span),
+            span,
+        };
+        let all = block(vec![found, search], Some(Expr::Var(FOUND.into(), span)));
+        *e = Expr::IfExpr {
+            cond: Box::new(Expr::BoolLit(true, span)),
+            then_blk: all,
+            else_blk: block(Vec::new(), Some(Expr::Var("None".into(), span))),
+            span,
+        };
+        self.expr(e, Some(&option));
+        Some(option)
+    }
+
+    /// Whether a type parameter of the `impl` is in `ty`.
+    fn depends_on_impl(&self, ty: &TypeExpr) -> bool {
+        let params = self.impl_params.iter();
+        let other = params
+            .map(|param| (param.clone(), TypeExpr::Unit))
+            .collect();
+        subst_type_expr(ty, &other) != *ty
+    }
+
     /// Replaces the call `e` of a method in `OPTION_READS` on a receiver of the type `owner`, if the
     /// type of the elements depends on a parameter of the `impl`. `generic_fns`, which replaces the
     /// other calls, runs before the copies of an `impl` exist.
@@ -82,7 +194,7 @@ impl Desugar<'_> {
         let (Expr::MethodCall { method, .. } | Expr::MethodCallExpr { method, .. }) = &*e else {
             return None;
         };
-        let plain = option_read(method)?;
+        let plain = option_read(method).filter(|plain| *plain != "find")?;
         let owner = self.decls.types.resolve(&self.known(owner)).clone();
         let TypeExpr::Named(name) = &owner else {
             return None;
@@ -91,13 +203,9 @@ impl Desugar<'_> {
             Some((_, value)) => (true, value),
             None => (false, vec_elem_ty(name)?),
         };
-        let params = self.impl_params.iter();
-        let other = params
-            .map(|param| (param.clone(), TypeExpr::Unit))
-            .collect();
         // A program with an `Option` of its own does not have the function.
         let helper = format!("__axiom_{}_{plain}", if is_map { "map" } else { "vec" });
-        if subst_type_expr(&owner, &other) == owner || !self.decls.fns.contains_key(&helper) {
+        if !self.depends_on_impl(&owner) || !self.decls.fns.contains_key(&helper) {
             return None;
         }
         let span = e.span();

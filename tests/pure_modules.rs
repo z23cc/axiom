@@ -45,7 +45,7 @@ fn formatting_preserves_purity_and_explicit_mutation_is_allowed() {
 #[test]
 fn only_pure_modules_forbid_declared_effects_and_externs() {
     let source = "module demo
-        fn stamp() -> u64 uses { Clock } { Clock.now_ns() }
+        fn stamp() -> u64 uses { Clock } { Clock.monotonic_ns() }
         struct S { n: u64 }
         impl S { fn log(self) uses { Console } { Console.print(self.n); } }
         extern fn native_probe() -> u64 uses {};";
@@ -64,7 +64,7 @@ fn missing_effects_are_undeclared_in_every_module() {
         fn read(k: Key<Entries>) -> u64 { Entries[k].value }
         fn write(k: Key<Entries>) { Entries[k].value = 2; }
         fn args() -> u64 { Io.argc() }
-        fn clock() -> u64 { Clock.now_ns() }
+        fn clock() -> u64 { Clock.monotonic_ns() }
         fn wait() { Task.join_all(); }";
     for prefix in ["", "pure "] {
         let result = check(&format!("{prefix}{source}"));
@@ -113,7 +113,7 @@ fn trusted_standard_library_externs_can_have_no_effects() {
 fn pure_importers_can_use_ordinary_helpers_without_effects() {
     let helpers = "module helpers
         pub fn answer(mut v: Vec<u64>) { v.push(42); }
-        pub fn timestamp() -> u64 uses { Clock } { Clock.now_ns() }";
+        pub fn timestamp() -> u64 uses { Clock } { Clock.monotonic_ns() }";
     let files = [("helpers.ax", helpers)];
     let source = "pure module demo
         import helpers;
@@ -135,7 +135,7 @@ fn pure_importers_can_use_ordinary_helpers_without_effects() {
 fn an_ordinary_importer_preserves_the_imported_modules_purity_requirement() {
     let root = "module demo\nimport helpers;\nfn main() -> u64 { 1 }";
     let helpers =
-        "pure module helpers\npub fn timestamp() -> u64 uses { Clock } { Clock.now_ns() }";
+        "pure module helpers\npub fn timestamp() -> u64 uses { Clock } { Clock.monotonic_ns() }";
     let (out, _) = support::workspace(root, &[("helpers.ax", helpers)], &["check"], 2);
     assert!(
         out.contains("[PURE_EFFECT_VIOLATION]") && out.contains("timestamp"),
@@ -146,7 +146,7 @@ fn an_ordinary_importer_preserves_the_imported_modules_purity_requirement() {
 #[test]
 fn incremental_checks_revisit_unchanged_functions_when_only_purity_changes() {
     let mut db = IncrementalDb::new();
-    let source = "module demo\nfn main() -> u64 uses { Clock } { Clock.now_ns() }";
+    let source = "module demo\nfn main() -> u64 uses { Clock } { Clock.monotonic_ns() }";
     let ordinary = parse_module(source).unwrap();
     let initial = db.check_incremental(&ordinary);
     assert!(!initial.tier0.has_errors(), "{initial:?}");

@@ -332,17 +332,17 @@ fn main() -> u64
 
     // Timed HOT PASS 1: 3-stage pipeline automatically FUSED by E-Graph into ONE single GPU map-reduce kernel!
     //   add_all(10) + map_gpu(2, 5) + add_all(3) + sum()  ==>  map_reduce_sum_gpu(2, 28)
-    let t0 = Clock.elapsed_us();
+    let t0 = Clock.monotonic_us();
     Ledger.add_all(balance, 10);
     Ledger.map_gpu(balance, 2, 5);
     Ledger.add_all(balance, 3);
     let fused_sum = Ledger.sum(balance);
-    let t1 = Clock.elapsed_us();
+    let t1 = Clock.monotonic_us();
 
     // Timed HOT PASS 2: Custom Z3-proven `@gpu fn risk_boost` compiled to Metal Shading Language across 10M rows!
-    let t2 = Clock.elapsed_us();
+    let t2 = Clock.monotonic_us();
     Ledger.gpu_apply(balance, risk_boost, 10_000_000);
-    let t3 = Clock.elapsed_us();
+    let t3 = Clock.monotonic_us();
 
     Console.print("HOT_FUSED_US", t1 - t0, "HOT_CUSTOM_GPU_US", t3 - t2, "SUM", fused_sum);
     fused_sum

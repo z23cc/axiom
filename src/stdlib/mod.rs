@@ -879,7 +879,7 @@ fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
             out.insert(format!(".{method}"));
         }
         match method.as_str() {
-            "find_opt" | "find_byte_opt" => {
+            "find_byte_opt" => {
                 out.insert("Option".into());
                 out.insert(format!(".{method}"));
             }

@@ -525,14 +525,7 @@ impl GenericMonomorphizer {
         }
         if !matches!(
             method.as_str(),
-            "map"
-                | "map_err"
-                | "and_then"
-                | "$get"
-                | "$pop"
-                | "find_opt"
-                | "find_byte_opt"
-                | "clone"
+            "map" | "map_err" | "and_then" | "$get" | "$pop" | "$find" | "find_byte_opt" | "clone"
         ) {
             return;
         }

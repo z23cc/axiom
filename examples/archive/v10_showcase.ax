@@ -90,9 +90,9 @@ fn main() -> u64
 
     // Apple Silicon Metal simdgroup_float8x8 hardware tensor GEMM (1024x1024 = 2.15 GFLOP)
     let _warm = Gpu.matmul_f32(1024);
-    let t0 = Clock.elapsed_us();
+    let t0 = Clock.monotonic_us();
     let chk = Gpu.matmul_f32(1024);
-    let dt = Clock.elapsed_us() - t0;
+    let dt = Clock.monotonic_us() - t0;
     Console.print("[v1.0] eff:", eff, "area:", a1, a2, "max_u:", mx_u, "max_f:", mx_f, "hash:", hs);
     Console.print("[v1.0] Metal simdgroup 1024x1024 checksum:", chk, "warm_us:", dt);
     eff + a1 + a2 + mx_u + hs

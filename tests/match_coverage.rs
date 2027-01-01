@@ -157,7 +157,7 @@ fn a_pattern_has_the_type_of_the_value() {
         ),
         (
             "pattern Option<u64>.Some",
-            "fn f() -> u64 { let v = [1, 2]; match v.find(|x| x > 1) { Option<u64>.Some as s => s.value, Option<u64>.None => 9 } }",
+            "fn f() -> u64 { let v = [1, 2]; match v.sum() { Option<u64>.Some as s => s.value, Option<u64>.None => 9 } }",
         ),
         (
             "pattern Option<u64>.Some",
@@ -216,7 +216,7 @@ fn a_pattern_of_the_right_type_matches_on_every_engine() {
             ("small(1) * 10 + small(2)", 12),
             ("name(\"a\") * 10 + name(\"b\")", 23),
             (
-                "let v = [1, 2, 3]; match v.find(|x| x > 1) { -1 => 9, let n => 4 }",
+                "let v = [1, 2, 3]; match v.find(|x| x > 3) { Some(_) => 9, None => 4 }",
                 4,
             ),
             (

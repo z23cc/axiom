@@ -40,8 +40,8 @@ fn absolute_paths_are_virtual_and_private_to_each_test() {
 fn clock_replays_the_same_ticks_and_failure_includes_a_trace() {
     let source = r#"module demo
         fn sample() -> u64 uses { Clock } {
-            let first = Clock.now_ns();
-            let second = Clock.now_ns();
+            let first = Clock.monotonic_ns();
+            let second = Clock.monotonic_ns();
             assert_eq(second - first, 1000);
             first
         }

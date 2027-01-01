@@ -144,7 +144,7 @@ fn each_element_of_a_literal_fits_into_the_vector_of_its_place() {
         ),
         (
             "Vec<str>",
-            "let c = Channel<Vec<str>>.new(2); c.send([5]); c.len()",
+            "let c = Channel<Vec<str>>.new(); c.send([5]); c.len()",
         ),
         ("Vec", "let v = [5, \"abc\"]; v[0]"),
         ("Vec", "let v = [2, 1.5]; v.len()"),

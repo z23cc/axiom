@@ -715,7 +715,7 @@ fn infer_quick_var_ty(ty_ann: Option<&TypeExpr>, val: &Expr) -> Option<TypeExpr>
             ("Str", "find_byte") => Some(TypeExpr::I64),
             ("Str", "eq" | "contains" | "starts_with" | "ends_with") => Some(TypeExpr::Bool),
             ("Str", "concat" | "slice" | "trim" | "replace") => Some(TypeExpr::Str),
-            ("Clock", "now_ns" | "now_ms" | "elapsed_us") => Some(TypeExpr::U64),
+            ("Clock", "monotonic_ns" | "monotonic_ms" | "monotonic_us") => Some(TypeExpr::U64),
             _ => None,
         },
         _ => None,

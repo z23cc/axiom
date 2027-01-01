@@ -853,7 +853,7 @@ fn is_readonly_method(method: &str) -> bool {
             | "sum"
             | "wrapping_sum"
             | "has"
-            | "bytes"
+            | "byte_size"
             | "find_byte"
             | "count_byte"
             | "parse_u64_at"

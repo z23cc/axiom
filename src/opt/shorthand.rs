@@ -930,6 +930,9 @@ impl<'a> Desugar<'a> {
                 span,
             };
         }
+        if let Some(ty) = self.find_in_pipeline(e) {
+            return Some(ty);
+        }
         match e {
             Expr::Var(name, _) if enum_of(name).is_some() => {
                 let name = std::mem::take(name);
@@ -1724,8 +1727,8 @@ impl<'a> Desugar<'a> {
         match method {
             "$get" => (vec![TypeExpr::U64], option(&elem)),
             "$pop" => (Vec::new(), option(&elem)),
-            "find_opt" => (function(&elem, &TypeExpr::Bool), option(&elem)),
-            "filter" | "any" | "all" | "find" => (function(&elem, &TypeExpr::Bool), None),
+            "$find" => (function(&elem, &TypeExpr::Bool), option(&elem)),
+            "filter" | "any" | "all" => (function(&elem, &TypeExpr::Bool), None),
             "map" => (function(&elem, &self.fresh()), None),
             _ => (Vec::new(), None),
         }

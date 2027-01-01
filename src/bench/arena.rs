@@ -1114,9 +1114,9 @@ pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String>
         let uses = crate::ast::display_uses(&native_effects);
         let axiom_src = format!(
             r#"{}fn main() -> u64{uses} {{
-    let t0 = Clock.now_ns();
+    let t0 = Clock.monotonic_ns();
     let res = bench();
-    Console.print("ARENA", res, (Clock.now_ns() - t0) / 1000);
+    Console.print("ARENA", res, (Clock.monotonic_ns() - t0) / 1000);
     res
 }}
 "#,

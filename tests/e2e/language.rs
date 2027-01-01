@@ -111,7 +111,7 @@ fn v17_comptime_folding_zero_cost_trait_impl_and_try_propagation() {
     // 1. Impure `comptime(...)` MUST be rejected at Tier 0 with `COMPTIME_IMPURE`!
     let impure_ct = r#"module impure_ct
 fn bad() -> u64 uses { Clock } {
-    comptime(Clock.now())
+    comptime(Clock.unix_seconds())
 }
 "#;
     let imp_rep = acp::analyze_source(impure_ct).expect("analyze impure_ct");
@@ -1985,7 +1985,7 @@ fn work() -> u64 {
     let f32_real: u64 = if abs_diff > 0.0000000001 && abs_diff < 0.0000001 { 1 } else { 0 };
 
     // Memory footprint checks: 100 bytes vs 400 bytes vs 800 bytes (8x / 2x reduction!)
-    let bytes_ok: u64 = if v8.bytes() == 100 && vf.bytes() == 400 && v64.bytes() == 800 {
+    let bytes_ok: u64 = if v8.byte_size() == 100 && vf.byte_size() == 400 && v64.byte_size() == 800 {
         1
     } else {
         0
@@ -2538,7 +2538,7 @@ fn test_all_containers() -> u64 {
         vu8.push((b & 255));
         b += 1;
     }
-    let u8_ok: u64 = if vu8.bytes() == 100 && vu8.wrapping_sum() == 4950 { 1 } else { 0 };
+    let u8_ok: u64 = if vu8.byte_size() == 100 && vu8.wrapping_sum() == 4950 { 1 } else { 0 };
 
     let mut vf32: Vec<f32> = Vec<f32>.with_capacity(64);
     vf32.reserve(128);
@@ -2547,7 +2547,7 @@ fn test_all_containers() -> u64 {
         vf32.push(2.0);
         m += 1;
     }
-    let f32_ok: u64 = if vf32.bytes() == 320 && vf32.sum() > 159.9 && vf32.sum() < 160.1 { 1 } else { 0 };
+    let f32_ok: u64 = if vf32.byte_size() == 320 && vf32.sum() > 159.9 && vf32.sum() < 160.1 { 1 } else { 0 };
 
     // 4. Auto-SoA Vec<Particle>.with_capacity(n) + pts.reserve(n * 2) across all 5 heterogeneous columns!
     let mut pts: Vec<Particle> = Vec<Particle>.with_capacity(100);
@@ -4612,11 +4612,11 @@ fn main() -> u64 uses { Io, Clock, Rand } {
     let a1 = Io.arg(1);
     let a2 = Io.arg(2);
     let arg_ok: u64 = if argc == 3 && a1 == "hello" && a2 == "42" { 1000 } else { 0 };
-    let t0 = Clock.now_ns();
+    let t0 = Clock.monotonic_ns();
     let simd_res = simd_loops_kernel(11);
-    let t1 = Clock.now_ns();
-    let ms = Clock.now_ms();
-    let clk = Clock.now();
+    let t1 = Clock.monotonic_ns();
+    let ms = Clock.monotonic_ms();
+    let clk = Clock.unix_seconds();
     let time_ok: u64 = if t0 > 0 && t1 >= t0 && ms > 0 && clk >= t0 { 10000 } else { 0 };
     let r1 = Rand.next_u64();
     let r2 = Rand.next_u64();

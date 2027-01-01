@@ -1124,7 +1124,7 @@ mod sqlite {
         let m = module(
             "
             @server fn token() -> u64 uses { Rand } { Rand.next_u64() }
-            @server fn now() -> u64 uses { Clock } { Clock.now() }
+            @server fn now() -> u64 uses { Clock } { Clock.unix_seconds() }
         ",
         );
         let seconds = || {

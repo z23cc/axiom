@@ -387,7 +387,7 @@ fn every_container_holds_the_types_behind_its_aliases() {
         fn f(c: Channel<J>) -> u64 uses { Task } { let a = c.recv(); a.v * 10 + a.w }
         fn g(x: Vec<Channel<U>>) -> u64 { 0 }
         fn main() -> u64 uses { Task } {
-            let c = Channel<P<u64>>.new(4); c.send(new P<u64> { v: 5, w: 6 });
+            let c = Channel<P<u64>>.new(); c.send(new P<u64> { v: 5, w: 6 });
             let v: Vec<Channel<P<u64> | str>> = [];
             f(c) + g(v)
         }";

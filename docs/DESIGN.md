@@ -185,7 +185,7 @@ fn settle(
     // 下面如果 AI 误写了 `AuditLog.write(src.ssn_last4)`，Tier 0 信息流检查直接报错阻断！
     Accounts[p.from].balance -= p.amount;
     Accounts[p.to].balance += p.amount;
-    let id = AuditLog.record(p.from, p.to, p.amount, Clock.now());
+    let id = AuditLog.record(p.from, p.to, p.amount, Clock.unix_seconds());
     new Payment.Settled { receipt: id }
 }
 

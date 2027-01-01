@@ -268,6 +268,24 @@ impl Checker<'_> {
         }
     }
 
+    /// Refuses the call of `method` on a value whose type comes from a parameter of a closure in a
+    /// variable. Returns the type that such a value has here.
+    fn unknown_closure_type(&mut self, method: &str, f: &FnDef, span: Span) -> TypeExpr {
+        let code = "CANNOT_INFER_TYPE";
+        let is_known = |d: &Diagnostic| d.code == code && (d.line, d.col) == (span.line, span.col);
+        if !self.diagnostics.iter().any(is_known) {
+            let method = source_method(method);
+            let message = format!(
+                "write the parameter type: `.{method}` needs it, and nothing gives the type of this closure parameter"
+            );
+            let advice = "write a function instead, such as `fn f(x: str) -> u64 { x.len() }`, or \
+                          give the closure directly to a function with a parameter such as \
+                          `f: fn(str) -> u64`";
+            self.error(code, &f.name, span, message, vec![advice.into()]);
+        }
+        TypeExpr::U64
+    }
+
     fn check_str_method(
         &mut self,
         text: &TypeExpr,
@@ -728,6 +746,8 @@ impl Checker<'_> {
                         env,
                         in_contract,
                     )
+                } else if env.get(other).is_some_and(|var| var.guessed) {
+                    self.unknown_closure_type(method, f, *span)
                 } else {
                     self.error(
                         "UNKNOWN_RECEIVER",
@@ -961,6 +981,9 @@ impl Checker<'_> {
         for a in args {
             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
         }
+        if matches!(resolved_rty, TypeExpr::U64 | TypeExpr::I64) && Self::is_guess(receiver, env) {
+            return self.unknown_closure_type(method, f, *span);
+        }
         self.error(
             "UNKNOWN_METHOD",
             &f.name,
@@ -968,7 +991,7 @@ impl Checker<'_> {
             format!(
                 "type '{}' has no method '{}'",
                 resolved_rty.display(),
-                method
+                source_method(method)
             ),
             vec![],
         );

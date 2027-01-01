@@ -11,7 +11,7 @@ fn count(log: Vec<u64>) -> u64 { log.len() }
 
 fn append(mut log: Vec<u64>, x: u64) { log.push(x); }
 
-fn stamp() -> u64 uses { Clock } { Clock.now_ms() }
+fn stamp() -> u64 uses { Clock } { Clock.monotonic_ms() }
 
 fn main() -> u64 uses { Clock } {
     let mut log: Vec<u64> = [];
@@ -148,8 +148,8 @@ An index counts bytes. A range is a start and an exclusive end.
 
 ## Values that may be absent
 
-Use `v.get(index)`, `v.find_opt(predicate)`, `m.get(key)`, `v.pop()` or
-`Str.find_byte_opt(text, byte, start)` when a missing entry matters. A
+Use `v.get(index)`, `v.find(predicate)`, `m.get(key)`, `v.pop()` or
+`text.find_byte(byte, start)` when a missing entry matters. A
 vector search returns the first matching **element**. A string search
 returns the byte **index**. Zero and negative values remain valid data.
 Compact storage reads use the same value types as `v[i]`, so a byte

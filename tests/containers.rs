@@ -468,7 +468,7 @@ fn an_assignment_and_a_call_read_from_left_to_right() {
 fn a_vector_keeps_the_type_of_its_elements_after_a_generic_call() {
     for (body, value) in [
         (
-            "let mut v: Vec<u8> = []; v.push(1); size(v); v.push(299 + 1); v[1] + v.bytes() * 100",
+            "let mut v: Vec<u8> = []; v.push(1); size(v); v.push(299 + 1); v[1] + v.byte_size() * 100",
             "244",
         ),
         (
@@ -776,11 +776,11 @@ fn a_compact_vector_is_packed_in_every_place() {
     for (items, value) in [
         (
             "fn new() -> Vec<u8> { [] }
-             fn main() -> u64 { let mut v = new(); v.push(299 + 1); v.wrapping_sum() + v.bytes() * 1000 }",
+             fn main() -> u64 { let mut v = new(); v.push(299 + 1); v.wrapping_sum() + v.byte_size() * 1000 }",
             "1044",
         ),
         (
-            "fn main() -> u64 { let v: Vec<u8> = [1, 2, 299 + 1]; v.wrapping_sum() + v.bytes() * 1000 }",
+            "fn main() -> u64 { let v: Vec<u8> = [1, 2, 299 + 1]; v.wrapping_sum() + v.byte_size() * 1000 }",
             "3047",
         ),
         (
@@ -801,11 +801,11 @@ fn a_compact_vector_is_packed_in_every_place() {
         ),
         (
             "fn new() -> Vec<f32> { [] }
-             fn main() -> u64 { let mut v = new(); v.push(0.1); if v[0] == 0.1 { 1 } else { v.bytes() } }",
+             fn main() -> u64 { let mut v = new(); v.push(0.1); if v[0] == 0.1 { 1 } else { v.byte_size() } }",
             "4",
         ),
         (
-            "fn main() -> u64 { let v: Vec<f32> = [0.1, 0.5]; if v[0] == 0.1 { 1 } else { v.bytes() } }",
+            "fn main() -> u64 { let v: Vec<f32> = [0.1, 0.5]; if v[0] == 0.1 { 1 } else { v.byte_size() } }",
             "8",
         ),
     ] {

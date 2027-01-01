@@ -555,13 +555,13 @@ fn sim_and_fuzz_give_a_contract_the_same_verdict() {
         // The time comes from the seed, and the environment is empty.
         (
             "fn f(x: u64) -> u64 uses { Clock } ensures |r| { r / 100000 == 17000 } {
-                 Clock.now_ns() / 1000000000
+                 Clock.monotonic_ns() / 1000000000
              }",
             None,
         ),
         (
             "fn f(x: u64) -> u64 uses { Clock } ensures |r| { r / 100000 == 17000 } {
-                 Clock.now_ms() / 1000
+                 Clock.monotonic_ms() / 1000
              }",
             None,
         ),
@@ -639,7 +639,7 @@ fn a_simulation_does_not_write_the_files_of_the_user() {
 #[test]
 fn a_simulation_has_the_same_time_in_every_run() {
     let source = "module odd
-        fn f(x: u64) -> u64 uses { Clock } ensures |r| { r == 0 } { Clock.now_ns() / 1000 % 2 }";
+        fn f(x: u64) -> u64 uses { Clock } ensures |r| { r == 0 } { Clock.monotonic_ns() / 1000 % 2 }";
     let first = sims(source, &["--seeds", "3"], 2);
     for _ in 0..4 {
         assert_eq!(sims(source, &["--seeds", "3"], 2), first);
@@ -726,7 +726,7 @@ fn only_a_run_has_the_clock_of_the_computer() {
         since_1970.unwrap().as_secs()
     };
     let before = seconds();
-    let source = "module clock\nfn main() -> u64 uses { Clock } { Clock.now() }";
+    let source = "module clock\nfn main() -> u64 uses { Clock } { Clock.unix_seconds() }";
     let (out, _) = support::cli(source, &["run"], 0);
     let clock: u64 = out.trim_end().rsplit(' ').next().unwrap().parse().unwrap();
     assert!((before - 2..=seconds() + 2).contains(&clock), "{out}");
@@ -734,16 +734,16 @@ fn only_a_run_has_the_clock_of_the_computer() {
     // It advances by more than a step each time that the program looks.
     let source = "module timer
         fn main() -> bool uses { Clock } {
-            let start = Clock.elapsed_us();
+            let start = Clock.monotonic_us();
             for _i in 0..100000 { }
-            Clock.elapsed_us() - start > 100
+            Clock.monotonic_us() - start > 100
         }";
     let (out, _) = support::cli(source, &["run"], 0);
     assert!(out.trim_end().ends_with("=> true"), "{out}");
 
     let source = "module virtual_clock
-        test \"now\" { assert(Clock.now() / 100000 == 17000); }
-        test \"elapsed\" { assert(Clock.elapsed_us() / 100000000000 == 17000); }";
+        test \"now\" { assert(Clock.unix_seconds() / 100000 == 17000); }
+        test \"elapsed\" { assert(Clock.monotonic_us() / 100000000000 == 17000); }";
     support::cli(source, &["test"], 0);
 }
 
