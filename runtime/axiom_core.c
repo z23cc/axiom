@@ -1,6 +1,10 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE  // `dladdr` and the names of the registers in a signal
+#endif
 #include "axiom_core.h"
 #include "axiom_events.h"
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -17,7 +21,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <stdatomic.h>
+#include <sys/ucontext.h>
 
 // JIT workers share the first fault and live handles. Each callback
 // catches on its own stack, so a fault never jumps through a scheduler frame.
@@ -195,6 +201,8 @@ _Noreturn void axiom_str_index_fault(uint64_t index, uint64_t len) {
     ax_index_fault("str", index, len);
 }
 
+#define AX_TOO_DEEP "the calls are too deep for the stack"
+
 _Noreturn void axiom_fault(int fault) {
     switch (fault) {
     case 1: ax_fault(101, "arithmetic overflow");
@@ -206,8 +214,92 @@ _Noreturn void axiom_fault(int fault) {
     case 7: ax_fault(102, "declared failure");
     case 9: ax_fault(102, "JsonDoc is no longer live");
     case 10: ax_fault(102, "str index out of bounds");
+    case 11: ax_fault(102, AX_TOO_DEEP);
     default: ax_fault(102, "Vec index out of bounds, or the key is not in the map");
     }
+}
+
+// === Calls that are too deep for the stack ===
+// Generated code does not count its calls. Below each stack are pages that nobody can write, and the
+// signal of the first write there becomes a fault. The signal needs a stack of its own.
+
+#if defined(__APPLE__) && defined(__aarch64__)
+#define AX_SIGNAL_PC(context) ((context)->uc_mcontext->__ss.__pc)
+#define AX_SIGNAL_SP(context) ((context)->uc_mcontext->__ss.__sp)
+#define AX_ENTRY_SP_OFFSET 0
+#elif defined(__APPLE__) && defined(__x86_64__)
+#define AX_SIGNAL_PC(context) ((context)->uc_mcontext->__ss.__rip)
+#define AX_SIGNAL_SP(context) ((context)->uc_mcontext->__ss.__rsp)
+#define AX_ENTRY_SP_OFFSET 8
+#elif defined(__linux__) && defined(__x86_64__)
+#define AX_SIGNAL_PC(context) ((context)->uc_mcontext.gregs[REG_RIP])
+#define AX_SIGNAL_SP(context) ((context)->uc_mcontext.gregs[REG_RSP])
+#define AX_ENTRY_SP_OFFSET 8
+#elif defined(__linux__) && defined(__aarch64__)
+#define AX_SIGNAL_PC(context) ((context)->uc_mcontext.pc)
+#define AX_SIGNAL_SP(context) ((context)->uc_mcontext.sp)
+#define AX_ENTRY_SP_OFFSET 0
+#endif
+
+#ifdef AX_SIGNAL_PC
+
+static struct sigaction g_old_segv, g_old_bus;
+
+// An old C library has `dladdr` in a library that programs do not link.
+#pragma weak dladdr
+
+static _Noreturn void ax_jit_too_deep(void) { axiom_fault(11); }
+
+static void ax_stack_signal(int sig, siginfo_t* info, void* raw) {
+    ucontext_t* context = raw;
+    const struct sigaction* old = sig == SIGBUS ? &g_old_bus : &g_old_segv;
+    uintptr_t at = (uintptr_t)info->si_addr, sp = (uintptr_t)AX_SIGNAL_SP(context);
+    uintptr_t apart = at < sp ? sp - at : at - sp;
+    // The code of a tool can run into the end of the stack too. That is for the handler of the tool.
+    if (apart > AX_STACK_GUARD || (!tl_jit_guard && old->sa_handler != SIG_DFL)) {
+        sigaction(sig, old, NULL);
+        return;
+    }
+    // The tool goes on after a JIT invocation. Generated code holds no lock, so the thread can take up
+    // its work where the invocation starts, as after any other fault. A C function can hold one.
+    Dl_info image;
+    if (tl_jit_guard && dladdr && !dladdr((void*)(uintptr_t)AX_SIGNAL_PC(context), &image)) {
+        uintptr_t start = ((uintptr_t)tl_jit_guard - 4096) & ~(uintptr_t)15;
+        AX_SIGNAL_SP(context) = start - AX_ENTRY_SP_OFFSET;
+        AX_SIGNAL_PC(context) = (uintptr_t)ax_jit_too_deep;
+        return;
+    }
+    static const char panic[] = "[Axiom Panic] " AX_TOO_DEEP "\n";
+    (void)!write(STDERR_FILENO, panic, sizeof(panic) - 1);
+    if (ftrylockfile(stdout) == 0) fflush(stdout);
+    _exit(102);
+}
+
+static void ax_stack_watch(void) {
+    struct sigaction action = { .sa_sigaction = ax_stack_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK };
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGSEGV, &action, &g_old_segv);
+    sigaction(SIGBUS, &action, &g_old_bus);
+}
+
+#else
+static void ax_stack_watch(void) {}
+#endif
+
+void ax_signal_stack(void* bytes) {
+    stack_t stack = { .ss_sp = bytes, .ss_size = AX_SIGNAL_STACK };
+    sigaltstack(&stack, NULL);
+}
+
+int ax_thread_start(pthread_t* thread, int detached, void* (*run)(void*), void* arg) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    if (detached) pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, AX_THREAD_STACK);
+    pthread_attr_setguardsize(&attr, AX_STACK_GUARD);
+    int failed = pthread_create(thread, &attr, run, arg);
+    pthread_attr_destroy(&attr);
+    return failed;
 }
 
 // The number of `lo..hi` that the random number `word` stands for.
@@ -231,11 +323,6 @@ uint64_t axiom_rand_range(uint64_t lo, uint64_t hi) {
 #include <emmintrin.h>
 #endif
 
-
-
-// The usual stack of a main thread. A task runs there or on a worker, whichever is free first, so
-// it has to recurse as deep on both. The default for a new thread is 512 KB on macOS.
-#define AX_WS_STACK_SIZE ((size_t)8 << 20)
 
 // === v1.8 Deterministic O(1) Scoped Bump Arena (`arena { ... }`) ===
 // The chunks of a `par_for` and the branches of a `parallel` block take memory from the arena around
@@ -1408,6 +1495,9 @@ static void ax_jit_clean_up(AxJitFault* run, AxArenaFrame* arena, AxArenaFrame* 
 //   AX_RUN_EXIT   and the status of `Io.exit` in `out`
 //   another code  and the fault in `text`, which has room for AX_FAULT_TEXT bytes.
 int axiom_checked_entry(uint64_t (*entry)(void*), void* ctx, uint64_t* out, char* text) {
+    // A thread of a Rust program already has a stack for signals.
+    static pthread_once_t watch = PTHREAD_ONCE_INIT;
+    pthread_once(&watch, ax_stack_watch);
     AxJitHandle local[AX_JIT_INLINE_HANDLES];
     AxTaskGroup root_group = {
         .parent = NULL, .scope = NULL, .active = 0, .refs = 1, .is_root = 1
@@ -3059,7 +3149,12 @@ void* axiom_smap_packet(void* mp, const char* key, uint64_t words) {
 static int g_axiom_argc = 0;
 static char** g_axiom_argv = NULL;
 
+// The start of a native program. A library that another program loads does not call this, and leaves
+// the signals of that program alone.
 void axiom_io_set_args(int argc, char** argv) {
+    static _Alignas(16) char signal_stack[AX_SIGNAL_STACK];
+    ax_signal_stack(signal_stack);
+    ax_stack_watch();
     g_axiom_argc = argc;
     g_axiom_argv = argv;
     g_ax_mem_scope = &g_root_mem_scope;
@@ -5010,6 +5105,8 @@ static int ax_ws_try_pop_or_steal(int self_wid, AxWsTask* out) {
 // The worker `wid` has a queue of its own. One with -1 replaces a worker that waits, and ends when it
 // has had nothing to do for 2 seconds.
 static void* ax_ws_worker_main(void* raw) {
+    _Alignas(16) char signal_stack[AX_SIGNAL_STACK];
+    ax_signal_stack(signal_stack);
     int wid = (int)(intptr_t)raw;
     tl_ws_wid = wid;
     tl_ws_is_worker = 1;
@@ -5067,14 +5164,8 @@ static void* ax_ws_worker_main(void* raw) {
 // The caller holds `wake_mu`. Returns 0 if the system gives no more threads, or the pool has too many.
 static int ax_ws_start_worker(int wid) {
     if (g_ws_pool.total_workers >= AX_WS_MAX_TOTAL_WORKERS) return 0;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&attr, AX_WS_STACK_SIZE);
     pthread_t thread;
-    int failed = pthread_create(&thread, &attr, ax_ws_worker_main, (void*)(intptr_t)wid);
-    pthread_attr_destroy(&attr);
-    if (failed) return 0;
+    if (ax_thread_start(&thread, 1, ax_ws_worker_main, (void*)(intptr_t)wid)) return 0;
     g_ws_pool.total_workers++;
     return 1;
 }

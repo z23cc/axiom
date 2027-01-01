@@ -34,8 +34,8 @@ Rust and Cargo, Z3, Clang and the SQLite development libraries.
 - A successful `axiom check` can include functions without a contract. They
   appear as `UNCHECKED`. A `FALLBACK_SIM` function was tested but not proven,
   and `axiom build` rejects it.
-- Programs built with `--fast` crash on very deep recursion instead of
-  stopping with a reason.
+- An exported native library crashes its host on recursion that is too deep
+  for the stack. A native program stops and prints the reason.
 - A generic type with a field such as `Vec<Point>`, where `Point` is a
   struct, runs only in the interpreter.
 - WebAssembly has no `Vec<f32>` and no `pop` on `Vec<u8>`.

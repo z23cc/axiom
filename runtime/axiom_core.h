@@ -152,6 +152,17 @@ int ax_jit_has_fault(void);
 void ax_jit_propagate_fault(void);
 // Calls the handler `fn` of a server of the program and joins the tasks that it leaves behind.
 void ax_call_handler(AxMemScope* scope, axiom_par_task_fn fn, void* ctx);
+// The usual stack of a main thread. A task runs there or on a worker, whichever is free first, so
+// it has to recurse as deep on both. The default for a new thread is 512 KB on macOS.
+#define AX_THREAD_STACK ((size_t)8 << 20)
+// What is kept free below the stack of a thread. A frame that is larger can miss it.
+#define AX_STACK_GUARD ((size_t)1 << 20)
+#define AX_SIGNAL_STACK ((size_t)64 << 10)
+// Starts a thread that runs Axiom code. Returns 0, or an error as `pthread_create`.
+int ax_thread_start(pthread_t* thread, int detached, void* (*run)(void*), void* arg);
+// Gives the signals of this thread `AX_SIGNAL_STACK` bytes that last as long as the thread, so that
+// calls that are too deep end with a fault.
+void ax_signal_stack(void* bytes);
 // Around a wait for something outside of the program. Another thread runs the other tasks.
 void ax_ws_enter_blocking(void);
 void ax_ws_leave_blocking(void);

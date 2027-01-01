@@ -391,6 +391,8 @@ A proof of a call to `Rand.range(lo, hi)` requires `lo < hi`. The sum of an inte
 
 An arithmetic fault, a failed assertion, a declared `fail` or an index out of bounds ends the program. The native JIT returns the fault to its caller after joining child tasks, so `axiom test --jit`, the daemon and the MCP server report it and go on. `run --jit` prints it as an error and exits with code 1. On a fault the runtime restores nested arenas and releases live Vec, Map, StrBuf and Channel handles tracked for the invocation. Standalone native binaries print the fault on standard error and exit with code 101 for arithmetic and tables and 102 for the others. WebAssembly traps.
 
+A recursion that is too deep ends the program too. The interpreter stops at 10000 calls. A native program goes on until its stack is full and then ends with the fault `the calls are too deep for the stack` and code 102. On the JIT the whole tool ends that way if the stack runs out inside the runtime, for example while it allocates. An exported library leaves the signals of its host alone, so there the process crashes.
+
 A native program runs its tasks on at most 1024 threads, and a task that waits keeps its thread. If tasks of the program need a thread and all of them wait, that is the fault `too many tasks wait at the same time`. If only the tasks of a request handler need one, that request waits for ever. The interpreter has no such limit.
 
 ### Native TCP waits

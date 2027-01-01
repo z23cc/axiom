@@ -20,10 +20,12 @@ pub enum Fault {
     Index = 8,
     /// A byte that a `str` does not have.
     Byte = 10,
+    /// Calls that are too deep for the stack. No code jumps there: a signal does.
+    Depth = 11,
 }
 
 impl Fault {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Overflow,
         Self::Underflow,
         Self::Zero,
@@ -32,6 +34,7 @@ impl Fault {
         Self::Declared,
         Self::Index,
         Self::Byte,
+        Self::Depth,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -43,6 +46,7 @@ impl Fault {
             Self::Declared => "!fail",
             Self::Index => "!index",
             Self::Byte => "!byte",
+            Self::Depth => "!depth",
         }
     }
     /// For a program without the runtime.
@@ -56,12 +60,13 @@ impl Fault {
             Self::Declared => b"declared failure\n",
             Self::Index => b"Vec index out of bounds, or the key is not in the map\n",
             Self::Byte => b"str index out of bounds\n",
+            Self::Depth => b"the calls are too deep for the stack\n",
         }
     }
     pub fn exit_code(self) -> u8 {
         match self {
             Self::Overflow | Self::Underflow | Self::Zero | Self::Row => 101,
-            Self::Assertion | Self::Declared | Self::Index | Self::Byte => 102,
+            Self::Assertion | Self::Declared | Self::Index | Self::Byte | Self::Depth => 102,
         }
     }
 }

@@ -619,7 +619,36 @@ impl Arm64Emitter {
         self.emit(0xd65f_03c0);
     }
 
+    /// `ax_signal_stack` and `ax_stack_watch` of the runtime, for a program without it. Such a
+    /// program has no memory but its stack, so each of the two signals means that the stack is full.
+    fn emit_stack_watch(&mut self) {
+        self.emit(0xd140_43ff); // SUB SP, SP, #64K, the stack of the signals
+        self.emit(0x9100_03e2); // MOV X2, SP
+        self.emit(0xd2a0_0023); // MOVZ X3, #64K
+        self.emit(0xa900_0fe2); // STP X2, X3, [SP]
+        self.emit(0xb900_13ff); // STR WZR, [SP, #16], the flags
+        self.emit(0x9100_03e0); // MOV X0, SP
+        self.emit(0xd280_0001); // MOVZ X1, #0
+        self.emit(0xd280_06b0); // MOVZ X16, #53 (SYS_sigaltstack)
+        self.emit(0xd400_1001); // SVC #0x80
+        let handler = self.emit(0); // ADRP X0, handler@PAGE (patched!)
+        self.emit(0); // ADD X0, X0, handler@PAGEOFF (patched!)
+        self.fn_addr_patches
+            .push((handler, super::integer::Fault::Depth.label().into()));
+        self.emit(0xa900_03e0); // STP X0, X0, [SP], the handler and what calls it
+        self.emit(0xd2c0_0023); // MOVZ X3, #1, LSL #32, no mask and SA_ONSTACK
+        self.emit(0xf900_0be3); // STR X3, [SP, #16]
+        for signal in [10, 11] {
+            self.emit_imm64_reg(0, signal); // SIGBUS, SIGSEGV
+            self.emit(0x9100_03e1); // MOV X1, SP
+            self.emit(0xd280_0002); // MOVZ X2, #0
+            self.emit(0xd280_05d0); // MOVZ X16, #46 (SYS_sigaction)
+            self.emit(0xd400_1001); // SVC #0x80
+        }
+    }
+
     fn emit_start_stub(&mut self, main_kind: ValKind) {
+        self.emit_stack_watch();
         let start_call = self.emit(0);
         self.call_patches.push((start_call, "main".to_string()));
         self.emit(enc_mov_reg(19, 0));
@@ -1251,6 +1280,7 @@ impl Arm64Emitter {
             if !self
                 .call_patches
                 .iter()
+                .chain(&self.fn_addr_patches)
                 .any(|(_, name)| name == fault.label())
             {
                 continue;

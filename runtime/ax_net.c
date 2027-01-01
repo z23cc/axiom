@@ -1230,6 +1230,8 @@ static void ax_http_collect(AxHttpServer* h) {
 }
 
 static void* ax_http_worker(void* raw) {
+    _Alignas(16) char signal_stack[AX_SIGNAL_STACK];
+    ax_signal_stack(signal_stack);
     AxHttpServer* h = raw;
     pthread_mutex_lock(&h->lock);
     for (;;) {
@@ -1261,7 +1263,7 @@ static int ax_http_enqueue(AxHttpServer* h, AxHttpJob* job) {
     pthread_mutex_lock(&h->lock);
     // Handlers can wait for each other, so a request does not wait for one of them to end.
     if (h->queued >= h->idle && h->workers < AX_HTTP_WORKERS
-        && pthread_create(&h->threads[h->workers], NULL, ax_http_worker, h) == 0) h->workers++;
+        && ax_thread_start(&h->threads[h->workers], 0, ax_http_worker, h) == 0) h->workers++;
     int taken = h->workers > 0;
     if (taken) {
         if (h->first) h->last->next = job;
@@ -1347,6 +1349,8 @@ static void ax_http_free(AxHttpServer* h) {
 }
 
 static void* ax_http_loop(void* raw) {
+    _Alignas(16) char signal_stack[AX_SIGNAL_STACK];
+    ax_signal_stack(signal_stack);
     AxHttpServer* h = raw;
     AxTcpServer* s = h->tcp;
     while (!s->stop) {
@@ -1405,7 +1409,7 @@ static uint64_t ax_http_start(AxHttpRouter* router, const char* fixed, uint64_t 
         h->tcp->http = 1;
         port = h->tcp->port;
         ax_net_server_started(h->scope);
-        if (pthread_create(&h->loop, NULL, ax_http_loop, h) == 0) {
+        if (ax_thread_start(&h->loop, 0, ax_http_loop, h) == 0) {
             ax_server_own(&h->server);
             return port;
         }

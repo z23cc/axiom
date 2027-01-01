@@ -354,8 +354,42 @@ impl X86Emitter {
         self.emit(&[0x48, 0x89, 0xec, 0x5d, 0xc3]);
     }
 
+    /// `ax_signal_stack` and `ax_stack_watch` of the runtime, for a program without it. Such a
+    /// program has no memory but its stack, so the signal means that the stack is full.
+    fn emit_stack_watch(&mut self) {
+        self.emit(&[
+            0x48, 0x81, 0xec, 0x00, 0x00, 0x01, 0x00, // SUB RSP, 64K, the stack of the signal
+            0x48, 0x89, 0x24, 0x24, // MOV [RSP], RSP
+            0x48, 0xc7, 0x44, 0x24, 0x08, 0, 0, 0, 0, // MOV QWORD [RSP+8], 0, the flags
+            0x48, 0xc7, 0x44, 0x24, 0x10, 0x00, 0x00, 0x01, 0x00, // MOV QWORD [RSP+16], 64K
+            0x48, 0x89, 0xe7, // MOV RDI, RSP
+            0x31, 0xf6, // XOR ESI, ESI
+            0xb8, 131, 0, 0, 0, // MOV EAX, 131 (SYS_sigaltstack)
+            0x0f, 0x05, // SYSCALL
+            0x48, 0x8d, 0x05, // LEA RAX, [RIP + handler]
+        ]);
+        let handler = self.code.len();
+        self.emit_i32(0);
+        self.fn_addr_patches
+            .push((handler, super::integer::Fault::Depth.label().into()));
+        self.emit(&[
+            0x48, 0x89, 0x04, 0x24, // MOV [RSP], RAX
+            0x48, 0xc7, 0x44, 0x24, 0x08, 0x00, 0x00, 0x00,
+            0x0c, // MOV QWORD [RSP+8], SA_ONSTACK | SA_RESTORER
+            0x48, 0x89, 0x44, 0x24, 0x10, // MOV [RSP+16], RAX. The kernel demands a restorer.
+            0x48, 0xc7, 0x44, 0x24, 0x18, 0, 0, 0, 0, // MOV QWORD [RSP+24], 0, the mask
+            0xbf, 11, 0, 0, 0, // MOV EDI, 11 (SIGSEGV)
+            0x48, 0x89, 0xe6, // MOV RSI, RSP
+            0x31, 0xd2, // XOR EDX, EDX
+            0x41, 0xba, 8, 0, 0, 0, // MOV R10D, 8
+            0xb8, 13, 0, 0, 0, // MOV EAX, 13 (SYS_rt_sigaction)
+            0x0f, 0x05, // SYSCALL
+        ]);
+    }
+
     fn emit_start_stub(&mut self, main_kind: ValKind) {
         self.emit(&[0x48, 0x83, 0xe4, 0xf0]);
+        self.emit_stack_watch();
         self.emit(&[0xe8]);
         let p = self.code.len();
         self.emit_i32(0);
@@ -996,6 +1030,7 @@ impl X86Emitter {
             if !self
                 .call_patches
                 .iter()
+                .chain(&self.fn_addr_patches)
                 .any(|(_, name)| name == fault.label())
             {
                 continue;

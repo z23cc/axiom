@@ -1776,6 +1776,63 @@ fn a_recursion_without_an_end_is_a_fault() {
          fn main() -> u64 { f(0) }",
         "more than 10000 calls deep",
     );
+    for (items, uses, body) in [
+        ("fn f(n: u64) -> u64 { f(n + 1) + 1 }", "", "f(0)"),
+        // The stack can also end in the runtime, which allocates here.
+        (
+            "fn f(n: u64) -> u64 { let v = [n, n + 1]; f(v[1]) + v[0] }",
+            "uses { Console }",
+            "Console.print(\"first\"); f(0)",
+        ),
+        // Each thread has a stack.
+        (
+            "fn f(n: u64) -> u64 { f(n + 1) + 1 }",
+            "uses { Task }",
+            "let c = Channel<u64>.new();
+             for i in 0..8 { spawn { c.send(f(i)); } }
+             c.recv()",
+        ),
+    ] {
+        let source = format!("module m\n{items}\nfn main() -> u64 {uses} {{ {body} }}");
+        for args in &ALL[1..] {
+            let (status, out, err) = support::outcome(&source, &[], args);
+            // A JIT invocation that ends in the runtime takes the tool with it.
+            let as_expected = match status.code() {
+                Some(1) => args[0] == "run",
+                code => code == Some(102),
+            };
+            let output = out + &err;
+            assert!(as_expected, "{args:?}: {source}\n{status}\n{output}");
+            let fault = "the calls are too deep for the stack";
+            assert!(output.contains(fault), "{args:?}: {source}\n{output}");
+            let printed = output.contains("first\n");
+            assert_eq!(printed, body.contains("first"), "{args:?}: {output}");
+        }
+    }
+}
+
+#[test]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn a_tool_goes_on_after_a_recursion_without_an_end() {
+    use axiom::codegen_arm64::JitValue;
+    use axiom::codegen_x86_64::jit_run_native_entry;
+
+    let module = axiom::parser::parse_module(
+        "module m
+         fn f(n: u64) -> u64 { f(n + 1) + 1 }
+         fn deep() -> u64 { f(0) }
+         fn main() -> u64 { 42 }",
+    )
+    .unwrap();
+    for _ in 0..3 {
+        let err = jit_run_native_entry(&module, "deep").unwrap_err();
+        assert_eq!(err.to_string(), "the calls are too deep for the stack");
+        let result = jit_run_native_entry(&module, "main").unwrap();
+        assert_eq!(result.value, JitValue::U64(42));
+    }
 }
 
 #[test]
