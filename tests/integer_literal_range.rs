@@ -210,16 +210,16 @@ fn a_literal_in_a_byte_vector_is_at_most_255() {
             "{report}"
         );
     }
-    // A computed value keeps its low 8 bits, and a compound assignment computes.
+    // A computed value above 255 stops the program. See `number_stops`.
     engines::agree_all(
         "",
         "",
         &[
             (
-                "let n = 300; let mut v: Vec<u8> = [0, 255, n, 299 + 1]; v.push(n); v[2] + v[3] + v[4]",
-                132,
+                "let n = 250; let mut v: Vec<u8> = [0, 255, n, 249 + 1]; v.push(n); v[2] + v[3] + v[4]",
+                750,
             ),
-            ("let mut v: Vec<u8> = [1]; v[0] += 300; v[0]", 45),
+            ("let mut v: Vec<u8> = [1]; v[0] += 254; v[0]", 255),
             ("let v: Vec<u8> = [0, 255]; v[0] + v[1]", 255),
         ],
     );

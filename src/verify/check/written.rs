@@ -34,6 +34,25 @@ impl Checker<'_> {
             && self.has_unwritten_elems(vector, env)
     }
 
+    /// Refuses the `i64` `value` as an element of the `u64` vector `vector`, and says whether it did.
+    /// `loses_sign` has the vector whose type nobody wrote.
+    pub(super) fn refuse_signed_elem(
+        &mut self,
+        value: &Expr,
+        (vector, elem): (&Expr, &TypeExpr),
+        found: &TypeExpr,
+        f: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+    ) -> bool {
+        let loses = self.resolve_alias(elem) == &TypeExpr::U64
+            && self.resolve_alias(found) == &TypeExpr::I64
+            && !self.has_unwritten_elems(vector, env);
+        if loses {
+            self.refuse_sign(value, ("i64", "u64"), f);
+        }
+        loses
+    }
+
     fn is_unwritten(&self, value: &Expr, env: &BTreeMap<String, VarInfo>, locals: &Locals) -> bool {
         let of = |e: &Expr| self.is_unwritten(e, env, locals);
         let of_var = |name: &str| {

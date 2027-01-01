@@ -46,6 +46,9 @@ impl Checker<'_> {
                 continue;
             }
             let compares = method == "contains";
+            if !compares && self.refuse_signed_elem(&a.expr, (vector, elem), &found, f, env) {
+                continue;
+            }
             if !self.vec_takes(&found, elem, compares)
                 || !compares && self.loses_sign((vector, elem), &found, env)
             {

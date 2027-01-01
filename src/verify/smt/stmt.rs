@@ -808,11 +808,14 @@ impl<'a> SmtBuilder<'a> {
                 let at = self.eval_expr(index, state, initial)?;
                 let mut new = self.eval_binding(value, state, initial)?;
                 let container = state.vars.get(base)?.clone();
+                let mut written = self.label(value);
                 if op != AssignOp::Assign {
                     let place = format!("{base}[{}]", self.label(index));
+                    written = format!("{place} {} {written}", op.as_str());
                     let old = self.read_elem(&container, base, index, at.clone(), state)?;
                     new = self.compound_assign(&place, old, op, new, value, state)?;
                 }
+                self.byte_fits(&new, &written, &container.ty().display(), state)?;
                 let changed = self.write_elem(container.clone(), base, index, at, new, state)?;
                 let changed = self.changed(&container, changed, false, state);
                 self.store(base, &[], changed, state)?;

@@ -241,6 +241,20 @@ fn run_until(
                 }
             }
             0x42 => stack.push(Value::Word(format!("(_ bv{} 64)", code.constant()?))),
+            0x45 => {
+                let Some(Value::Flag(test)) = stack.pop() else {
+                    return Err("expected i32 operand".into());
+                };
+                stack.push(Value::Flag(format!("(not {test})")));
+            }
+            // A check is `if unreachable end`.
+            0x04 => {
+                code.expect(&[0x40, 0x00, 0x0b])?;
+                let Some(Value::Flag(test)) = stack.pop() else {
+                    return Err("expected i32 condition".into());
+                };
+                smt.trap_if(path, &test);
+            }
             _ => {
                 let operator = match op {
                     0x51 => "=",

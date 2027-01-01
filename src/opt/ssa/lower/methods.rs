@@ -1087,6 +1087,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     return match method {
                         "push" => {
                             let val = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            self.assert_below(val, 256, span);
                             Ok(self.emit_rt("axiom_vec_u8_push", &[h, val], TypeExpr::Unit, span))
                         }
                         "get" | "get_unchecked" => {
@@ -1101,6 +1102,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         "set" | "set_unchecked" => {
                             let idx = self.coerce(eval_args[0], &TypeExpr::U64, span);
                             let val = self.coerce(eval_args[1], &TypeExpr::U64, span);
+                            self.assert_below(val, 256, span);
                             let sym = if method == "set_unchecked" {
                                 "axiom_vec_u8_set_unchecked"
                             } else {

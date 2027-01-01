@@ -115,6 +115,8 @@ impl SsaFn {
                     self.verify_after("run_licm");
                     self.elide_vector_checks(&loops, true);
                     self.verify_after("elide_vector_checks");
+                    self.hoist_checks(&loops);
+                    self.verify_after("hoist_checks");
                 }
                 if convert_diamonds {
                     self.if_convert_diamonds();

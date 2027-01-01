@@ -100,8 +100,8 @@ fn cause(row: &FnVerification) -> Option<&'static str> {
             "loop_invariant_entry_violated" | "loop_invariant_not_preserved" => "invalid_invariant",
             "div_by_zero" | "mod_by_zero" => "missing_requires",
             s if s.starts_with("callee_precondition_violated(") => "missing_requires",
-            "u64_overflow" | "u64_underflow" | "i64_overflow" | "capacity_overflow"
-            | "overflow" => "arithmetic_overflow",
+            "u64_overflow" | "u64_underflow" | "i64_overflow" | "u8_overflow" | "shift_range"
+            | "capacity_overflow" | "overflow" => "arithmetic_overflow",
             _ => "contract_violation",
         },
     )

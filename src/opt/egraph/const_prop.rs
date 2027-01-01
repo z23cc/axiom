@@ -257,7 +257,7 @@ fn is_pure_dead_removable(e: &Expr) -> bool {
                     _ => unreachable!(),
                 };
             }
-            is_pure_dead_removable(lhs) && is_pure_dead_removable(rhs)
+            !op.can_fault(rhs) && is_pure_dead_removable(lhs) && is_pure_dead_removable(rhs)
         }
         _ => false,
     }

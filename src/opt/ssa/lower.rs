@@ -252,6 +252,16 @@ fn unwrap_ty(mut ty: &TypeExpr) -> TypeExpr {
     ty.clone()
 }
 
+impl Guards for FullLowerCtx<'_, '_> {
+    fn push(&mut self, ty: SsaType, op: SsaOp, span: Span) -> ValueId {
+        self.emit_ty(ty.to_type_expr(), op, span)
+    }
+
+    fn block(&self) -> &[SsaInst] {
+        &self.blocks[self.cur_bb].insts
+    }
+}
+
 impl<'m, 'c> FullLowerCtx<'m, 'c> {
     fn enter_debug_scope(&mut self, span: Span) -> usize {
         let Some(debug) = &mut self.debug else {

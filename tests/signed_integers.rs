@@ -655,15 +655,21 @@ fn signed_vec_push_infers_i64_declared_after_construction() {
 
 #[test]
 fn signed_vec_push_preserves_explicit_u64_constructor() {
-    check_vec_element_sign("let mut v: Vec<u64> = []; let x: i64 = -8; v.push(x);", 0);
+    check_vec_element_sign(
+        "let mut v: Vec<u64> = []; let x: i64 = -8; v.push(U64.from_bits(x));",
+        0,
+    );
 }
 
 #[test]
 fn signed_vec_explicit_annotations_control_element_sign() {
-    for (ty, expected) in [("i64", 3), ("u64", 0)] {
-        check_vec_element_sign(&format!("let v: Vec<{ty}> = [-8];"), expected);
+    for (ty, value, pushed, expected) in [
+        ("i64", "-8", "x", 3),
+        ("u64", "U64.from_bits(-8)", "U64.from_bits(x)", 0),
+    ] {
+        check_vec_element_sign(&format!("let v: Vec<{ty}> = [{value}];"), expected);
         check_vec_element_sign(
-            &format!("let x: i64 = -8; let mut v: Vec<{ty}> = []; v.push(x);"),
+            &format!("let x: i64 = -8; let mut v: Vec<{ty}> = []; v.push({pushed});"),
             expected,
         );
     }
@@ -979,15 +985,25 @@ fn smt_proves_machine_integer_arithmetic() {
         ("i64", "let x: i64 = 0; x -% 1", "r > 0", "r == -1"),
         ("i64", "let x: i64 = -7; x / 2", "r == -4", "r == -3"),
         ("i64", "let x: i64 = -7; x % 4", "r >= 0", "r == -3"),
-        ("i64", "let x: i64 = -7; x >> 65", "r == -3", "r == -4"),
         (
             "i64",
-            "let x: i64 = -7; let n = 127; x >> n",
+            "let x: i64 = -7; let n = 1; x >> n",
+            "r == -3",
+            "r == -4",
+        ),
+        (
+            "i64",
+            "let x: i64 = -7; let n = 63; x >> n",
             "r == 0",
             "r == -1",
         ),
         ("u64", "1 << 63", "r == 0", "r == 9223372036854775808"),
-        ("u64", "let n = 64; 1 << n", "r == 0", "r == 1"),
+        (
+            "u64",
+            "let n = 62; 1 << n",
+            "r == 0",
+            "r == 4611686018427387904",
+        ),
         ("i64", "let x: i64 = -7; x >> 1", "r == -3", "r == -4"),
         ("i64", "let x: i64 = -7; x *% 3", "r > 0", "r == -21"),
         (
@@ -1082,7 +1098,7 @@ fn smt_rejects_claims_invalidated_by_signed_overflow() {
         "fn f(x: i64) -> bool ensures |r| { r } { let mut y = x; y += 1; y > x }",
         "fn f(x: i64) -> bool ensures |r| { r } { if x < 0 { -x > 0 } else { true } }",
         "fn f(x: i64) -> bool ensures |r| { r } { if x < -5 { x / -1 > 0 } else { true } }",
-        "fn f(x: u64) -> bool ensures |r| { r } { -x <= 0 }",
+        "fn f(x: u64) -> bool ensures |r| { r } { -I64.from_bits(x) <= 0 }",
         "fn inc(x: i64) -> i64 ensures |r| { r == x + 1 } { x + 1 }
          fn f(x: i64) -> bool requires { x >= 0 } decreases { inc(x) } ensures |r| { r } {
              x != 9223372036854775807
@@ -1133,30 +1149,30 @@ fn smt_wraps_signed_elements_stored_in_unsigned_vectors() {
     for (wrong, right) in [
         (
             "fn f(x: i64) -> u64 requires { x < 0 } ensures |r| { r == 77 } {
-                 let mut v: Vec<u64> = []; v.push(x); v[0]
+                 let mut v: Vec<u64> = []; v.push(U64.from_bits(x)); v[0]
              }",
             "fn f(x: i64) -> u64 requires { x == -3 } ensures |r| { r == 18446744073709551613 } {
-                 let mut v: Vec<u64> = []; v.push(x); v[0]
+                 let mut v: Vec<u64> = []; v.push(U64.from_bits(x)); v[0]
              }",
         ),
         (
             "fn f(mut v: Vec<u64>, x: i64, a: u64, b: u64) -> u64
                  requires { x < 0, v.len() == 2 } {
-                 v.set(0, x); let y = v[0]; a - b
+                 v.set(0, U64.from_bits(x)); let y = v[0]; a - b
              }",
             "fn f(mut v: Vec<u64>, x: i64, a: u64, b: u64) -> u64
                  requires { x == -1, v.len() == 2, a >= b }
                  ensures |r| { v[0] == 18446744073709551615, r == a - b } {
-                 v.set(0, x); let y = v[0]; a - b
+                 v.set(0, U64.from_bits(x)); let y = v[0]; a - b
              }",
         ),
         (
             "fn f(x: i64, a: u64, b: u64) -> u64 requires { x < 0 } {
-                 let v: Vec<u64> = [1, x]; let y = v[1]; a - b
+                 let v: Vec<u64> = [1, U64.from_bits(x)]; let y = v[1]; a - b
              }",
             "fn f(x: i64, a: u64, b: u64) -> u64
                  requires { x == -1, a >= b } ensures |r| { r == 18446744073709551615 } {
-                 let v: Vec<u64> = [1, x]; let y = v[1]; let z = a - b; y
+                 let v: Vec<u64> = [1, U64.from_bits(x)]; let y = v[1]; let z = a - b; y
              }",
         ),
     ] {

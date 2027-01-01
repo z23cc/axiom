@@ -336,7 +336,7 @@ impl<'a> Interpreter<'a> {
                 };
                 for col in &tdef.fields {
                     if let Some(v) = row.remove(&col.name) {
-                        let v = self.conform(v, &col.ty);
+                        let v = self.conform(v, &col.ty)?;
                         row.insert(col.name.clone(), v);
                     }
                 }
@@ -366,7 +366,7 @@ impl<'a> Interpreter<'a> {
                     for col in &tdef.fields {
                         let mut v = self.zero(&col.ty);
                         if v.as_i128().is_some() {
-                            v = self.conform(Value::U64(start.wrapping_add(i)), &col.ty);
+                            v = self.conform(Value::U64(start.wrapping_add(i)), &col.ty)?;
                         }
                         row.insert(col.name.clone(), v);
                     }
@@ -560,7 +560,7 @@ impl<'a> Interpreter<'a> {
             (vec, "new" | "with_capacity") if Elem::of(&self.types, vec).is_some() => {
                 let elem = Elem::of(&self.types, vec).unwrap_or(Elem::U64);
                 let new = self.make_vec(elem, &eval_args)?;
-                Ok(self.conform(new, &TypeExpr::Named(vec.to_string())))
+                self.conform(new, &TypeExpr::Named(vec.to_string()))
             }
             (ty, "new" | "new_str" | "with_capacity" | "with_capacity_str")
                 if parse_map_kv_tys(ty).is_some() =>
@@ -570,11 +570,11 @@ impl<'a> Interpreter<'a> {
                 let result = crate::verify::builtins::lookup(ty, method, true)
                     .map(|op| op.result(ty))
                     .unwrap_or_else(|| TypeExpr::Named(ty.to_string()));
-                Ok(self.conform(map, &result))
+                self.conform(map, &result)
             }
             (ty, "new") if parse_channel_elem_ty(ty).is_some() => {
                 let chan = self.world.new_chan();
-                Ok(self.conform(chan, &TypeExpr::Named(ty.to_string())))
+                self.conform(chan, &TypeExpr::Named(ty.to_string()))
             }
             ("Task", "join_all") => self.join_all().map(|()| Value::Unit),
             ("StrBuf", "new") => Ok(self.world.new_strbuf()),
@@ -616,7 +616,7 @@ impl<'a> Interpreter<'a> {
                         let elem = Elem::of(&self.types, &vec_ty.display()).unwrap_or(Elem::Other);
                         let keys = Vector::holding(elem, &keys.collect::<Vec<_>>())?;
                         let keys = self.world.new_vec(keys);
-                        return Ok(self.conform(keys, &vec_ty));
+                        return self.conform(keys, &vec_ty);
                     }
                     if method == "values" {
                         let vals = self.world.maps[mid].iter().map(|(_, value)| value.clone());
@@ -628,7 +628,7 @@ impl<'a> Interpreter<'a> {
                         let vec_ty = crate::verify::expr_ty::map_elem_vec_ty(ty);
                         let elem = Elem::of(&self.types, &vec_ty.display()).unwrap_or(Elem::Other);
                         let vals = self.world.new_vec(Vector::holding(elem, &vals)?);
-                        return Ok(self.conform(vals, &vec_ty));
+                        return self.conform(vals, &vec_ty);
                     }
                     if method == "reserve" {
                         return check_map_capacity(&eval_args).map(|()| Value::Unit);
@@ -653,7 +653,7 @@ impl<'a> Interpreter<'a> {
                             let k = key()?;
                             let def = args.next().unwrap_or(Value::U64(0));
                             let stored = map.get(&k).cloned().unwrap_or(def);
-                            Ok(self.element(Container::Map(mid), Some(stored)))
+                            self.element(Container::Map(mid), Some(stored))
                         }
                         "clear" => {
                             map.clear();
@@ -718,7 +718,7 @@ impl<'a> Interpreter<'a> {
                         }
                         "recv" => {
                             let sent = q.pop_front();
-                            Ok(self.element(Container::Chan(cid), sent))
+                            self.element(Container::Chan(cid), sent)
                         }
                         "len" => Ok(Value::U64(q.len() as u64)),
                         _ => Err(RuntimeFault::RuntimeError(format!(
@@ -791,13 +791,13 @@ impl<'a> Interpreter<'a> {
                     };
                     let mut params = Vec::new();
                     for (i, (pname, val)) in arm.params.iter().zip(eval_args).enumerate() {
-                        params.push((pname.clone(), self.conform_opt(val, param_tys.get(i))));
+                        params.push((pname.clone(), self.conform_opt(val, param_tys.get(i))?));
                     }
                     // The arm is outside of its own `handle`.
                     let inner = self.handlers.split_off(nth);
                     let v = self.eval_in(&arm.body, scope, params);
                     self.handlers.extend(inner);
-                    return Ok(self.conform_opt(v?, ret_ty.as_ref()));
+                    return self.conform_opt(v?, ret_ty.as_ref());
                 }
                 Err(RuntimeFault::RuntimeError(format!(
                     "unsupported method call '{}.{}'",

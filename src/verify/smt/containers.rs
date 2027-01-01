@@ -129,7 +129,7 @@ impl SmtBuilder<'_> {
         };
         if !arr.is_empty() {
             for (i, elem) in elems.into_iter().enumerate() {
-                let Some(word) = self.stored_word(elem, ty_name, &elem_ty) else {
+                let Some(word) = self.stored_word(elem, &elem_ty) else {
                     return self.untracked(|this| this.any_vec("elems", ty_name, len));
                 };
                 arr = self.symbols.vector_store(arr, &i.to_string(), word);
@@ -144,18 +144,37 @@ impl SmtBuilder<'_> {
         })
     }
 
-    /// The word that a vector of type `ty_name` keeps for `v`.
-    fn stored_word(&mut self, v: SymVal, ty_name: &str, elem_ty: &TypeExpr) -> Option<String> {
-        let word = match v {
-            SymVal::Bool(b) => format!("(ite {b} 1 0)"),
-            v => self.conform(v, elem_ty).smt_expr()?,
-        };
-        let fits = word.parse::<u8>().is_ok();
-        Some(if ty_name == "Vec<u8>" && !fits {
-            format!("(mod {word} 256)")
-        } else {
-            word
-        })
+    /// The word that a vector of `elem_ty` keeps for `v`.
+    fn stored_word(&mut self, v: SymVal, elem_ty: &TypeExpr) -> Option<String> {
+        match v {
+            SymVal::Bool(b) => Some(format!("(ite {b} 1 0)")),
+            v => self.conform(v, elem_ty).smt_expr(),
+        }
+    }
+
+    /// Writing `value`, which `label` shows in the source, into a vector of type `ty_name` stops
+    /// the program if the vector holds bytes and `value` is not one.
+    pub(super) fn byte_fits(
+        &mut self,
+        value: &SymVal,
+        label: &str,
+        ty_name: &str,
+        state: &mut SymState,
+    ) -> Option<()> {
+        if ty_name != "Vec<u8>" {
+            return Some(());
+        }
+        let word = value.clone().smt_expr()?;
+        if word.parse::<u8>().is_err() {
+            self.require(
+                format!("byte safety: {label}"),
+                format!("u8_overflow on {label}"),
+                format!("(and (<= 0 {word}) (<= {word} 255))"),
+                vec![format!("write `{label} & 255` to keep its low 8 bits")],
+                state,
+            );
+        }
+        Some(())
     }
 
     /// The container `v` in a place of type `ty_name`. A literal and an empty container get their
@@ -178,6 +197,11 @@ impl SmtBuilder<'_> {
                 arr, len, elem_ty, ..
             } => match len.parse::<usize>() {
                 Ok(n) if n <= MAX_CONVERTED && (n == 0 || !arr.is_empty()) => {
+                    // The elements were evaluated as words, and no obligation says that they fit.
+                    if n > 0 && ty_name == "Vec<u8>" {
+                        self.unsupported_reason =
+                            Some("a literal of words becomes a `Vec<u8>` here".into());
+                    }
                     let elem = |i| SymVal::Int(format!("(select {arr} {i})"), elem_ty.clone());
                     self.vec_of(ty_name, (0..n).map(elem).collect())
                 }
@@ -434,7 +458,7 @@ impl SmtBuilder<'_> {
         if arr.is_empty() {
             return Some(arr);
         }
-        let Some(word) = self.stored_word(value, ty_name, elem_ty) else {
+        let Some(word) = self.stored_word(value, elem_ty) else {
             self.unsupported_reason = Some(format!("a `{ty_name}` cannot hold such an element"));
             return None;
         };
@@ -533,8 +557,10 @@ impl SmtBuilder<'_> {
                 let elem = self.read_elem(&container, label, &index.expr, at, state)?;
                 return Some((elem, None));
             }
-            ("set" | "set_unchecked", [index, _]) => {
+            ("set" | "set_unchecked", [index, written]) => {
                 let (at, value) = (values.next()?, values.next()?);
+                let ty_name = container.ty().display();
+                self.byte_fits(&value, &self.label(&written.expr), &ty_name, state)?;
                 let changed = self.write_elem(container, label, &index.expr, at, value, state)?;
                 return Some((SymVal::Unit, Some(changed)));
             }
@@ -573,9 +599,10 @@ impl SmtBuilder<'_> {
                         };
                         Some((SymVal::Int(size, TypeExpr::U64), None))
                     }
-                    ("push", [_]) => {
-                        let pushed =
-                            self.store_elem(arr, &len, values.next()?, &ty_name, &elem_ty)?;
+                    ("push", [pushed]) => {
+                        let value = values.next()?;
+                        self.byte_fits(&value, &self.label(&pushed.expr), &ty_name, state)?;
+                        let pushed = self.store_elem(arr, &len, value, &ty_name, &elem_ty)?;
                         let len = self.symbols.short("Int", format!("(+ {len} 1)"));
                         Some((SymVal::Unit, with(pushed, len)))
                     }

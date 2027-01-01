@@ -400,7 +400,7 @@ fn gvn_uses_the_original_definition_for_inverse_and_absorption_laws() {
         "(y ^ x) ^ y",
         "(y | x) & x",
         "x | (x & y)",
-        "(x | 0) << 64",
+        "(x | 0) << 0",
         "(x / 1) ^ (y % 1)",
     ] {
         let src = format!("module inverse fn f(x: u64, y: u64) -> u64 {{ {expr} }}");

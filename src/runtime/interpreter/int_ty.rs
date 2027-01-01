@@ -16,21 +16,25 @@ impl VirtualWorld {
     ///
     /// The checker lets a `u64` into an `i64` place but not the reverse. So an `i64` arriving
     /// over a `U64` proves that place `i64`: what it held was a literal.
-    pub(super) fn reassign(&mut self, old: Option<&Value>, new: Value) -> Value {
+    pub(super) fn reassign(
+        &mut self,
+        old: Option<&Value>,
+        new: Value,
+    ) -> Result<Value, RuntimeFault> {
         if let (Some(from), Some(to)) = (old.and_then(Value::container), new.container())
             && let Some(ty) = self.elem_tys.get(&from).cloned()
         {
             self.elem_tys.insert(to, ty);
         }
         match (old, &new) {
-            (Some(Value::I64(_)), Value::U64(n)) => return Value::I64(*n as i64),
+            (Some(Value::I64(_)), Value::U64(n)) => return Ok(Value::I64(*n as i64)),
             (Some(Value::VecHandle(old)), Value::VecHandle(new)) => {
                 let elem = self.vecs[*old].elem();
-                self.vecs[*new].become_(elem);
+                self.vecs[*new].become_(elem)?;
             }
             _ => {}
         }
-        new
+        Ok(new)
     }
 }
 
@@ -78,10 +82,18 @@ pub(super) fn same_int_ty(l: Value, r: Value) -> (Value, Value) {
 }
 
 /// Bitwise operators follow the checker: the result is `i64` if either side is.
-pub(super) fn eval_bitwise(op: BinOp, l: &Value, r: &Value) -> Value {
+pub(super) fn eval_bitwise(
+    op: BinOp,
+    l: &Value,
+    r: &Value,
+    text: impl FnOnce() -> String,
+) -> Result<Value, RuntimeFault> {
     let a = l.as_i128().unwrap_or(0) as u64;
     let b = r.as_i128().unwrap_or(0) as u64;
     let signed = matches!(l, Value::I64(_)) || matches!(r, Value::I64(_));
+    if matches!(op, BinOp::Shl | BinOp::Shr) && b > 63 {
+        return Err(RuntimeFault::Overflow(format!("shift_range on {}", text())));
+    }
     let shift = b as u32 & 63;
     let bits = match op {
         BinOp::BitAnd => a & b,
@@ -92,11 +104,11 @@ pub(super) fn eval_bitwise(op: BinOp, l: &Value, r: &Value) -> Value {
         BinOp::Shr => a >> shift,
         _ => unreachable!("not a bitwise operator"),
     };
-    if signed {
+    Ok(if signed {
         Value::I64(bits as i64)
     } else {
         Value::U64(bits)
-    }
+    })
 }
 
 /// Element type of the container type `name`.
@@ -109,13 +121,17 @@ fn element_ty(name: &str) -> Option<TypeExpr> {
 
 impl Interpreter<'_> {
     /// An element read from `container`, or the zero that a missing one reads as.
-    pub(super) fn element(&mut self, container: Container, stored: Option<Value>) -> Value {
+    pub(super) fn element(
+        &mut self,
+        container: Container,
+        stored: Option<Value>,
+    ) -> Result<Value, RuntimeFault> {
         match self.world.elem_tys.get(&container).cloned() {
             Some(ty) => {
                 let v = stored.unwrap_or_else(|| self.zero(&ty));
                 self.conform(v, &ty)
             }
-            None => stored.unwrap_or(Value::U64(0)),
+            None => Ok(stored.unwrap_or(Value::U64(0))),
         }
     }
 
@@ -128,7 +144,7 @@ impl Interpreter<'_> {
             let missing = "the key is not in the map";
             return Err(RuntimeFault::RuntimeError(missing.into()));
         }
-        Ok(self.element(map, stored))
+        self.element(map, stored)
     }
 
     /// What native code has in a place of type `ty` that nobody wrote.
@@ -143,8 +159,8 @@ impl Interpreter<'_> {
     }
 
     /// `v` as it is held in a place declared `ty`.
-    pub(super) fn conform(&mut self, v: Value, ty: &TypeExpr) -> Value {
-        match (v, self.types.resolve(ty)) {
+    pub(super) fn conform(&mut self, v: Value, ty: &TypeExpr) -> Result<Value, RuntimeFault> {
+        Ok(match (v, self.types.resolve(ty)) {
             (Value::U64(n), TypeExpr::I64) => Value::I64(n as i64),
             (Value::I64(n), TypeExpr::U64) => Value::U64(n as u64),
             (Value::ClosureVal(mut closure), ty) => {
@@ -155,7 +171,7 @@ impl Interpreter<'_> {
             }
             (v, TypeExpr::Named(name)) => {
                 let Some(container) = v.container() else {
-                    return v;
+                    return Ok(v);
                 };
                 if let Value::MapHandle(id) = v
                     && let Some((key, _)) = parse_map_kv_tys(name)
@@ -165,11 +181,11 @@ impl Interpreter<'_> {
                 if let Value::VecHandle(id) = v {
                     let vec = &mut self.world.vecs[id];
                     if let Some(elem) = Elem::of(&self.types, name) {
-                        vec.become_(elem);
+                        vec.become_(elem)?;
                     }
                     // Every other vector holds its elements in their type.
                     if vec.elem() != Elem::Other {
-                        return v;
+                        return Ok(v);
                     }
                 }
                 if !self.world.elem_tys.contains_key(&container) {
@@ -181,22 +197,31 @@ impl Interpreter<'_> {
                 v
             }
             (v, _) => v,
-        }
+        })
     }
 
     /// `conform` for a type in the signature of `f`. A type parameter says nothing about a value.
-    pub(super) fn conform_in(&mut self, f: &FnDef, v: Value, ty: &TypeExpr) -> Value {
+    pub(super) fn conform_in(
+        &mut self,
+        f: &FnDef,
+        v: Value,
+        ty: &TypeExpr,
+    ) -> Result<Value, RuntimeFault> {
         if f.type_params.is_empty() {
             self.conform(v, ty)
         } else {
-            v
+            Ok(v)
         }
     }
 
-    pub(super) fn conform_opt(&mut self, v: Value, ty: Option<&TypeExpr>) -> Value {
+    pub(super) fn conform_opt(
+        &mut self,
+        v: Value,
+        ty: Option<&TypeExpr>,
+    ) -> Result<Value, RuntimeFault> {
         match ty {
             Some(ty) => self.conform(v, ty),
-            None => v,
+            None => Ok(v),
         }
     }
 
