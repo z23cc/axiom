@@ -301,6 +301,10 @@ pub fn __axiom_strbuf_clone<C>(items: C) -> StrBuf {
 }
 
 /// Implements `Fs.read_text`. An empty file gives an empty text, and a file that cannot be read `None`.
+///
+/// ```axiom
+/// assert(Fs.read_text("/no/such/file").is_none());
+/// ```
 pub fn __axiom_fs_read_text(path: str) -> Option<Tainted<str>> uses { Fs } {
     let found = Fs.__read_text(path);
     if found.len() == 0 {
@@ -311,6 +315,10 @@ pub fn __axiom_fs_read_text(path: str) -> Option<Tainted<str>> uses { Fs } {
 }
 
 /// Implements `Io.env`. A variable without a value gives an empty text, and one that is not set `None`.
+///
+/// ```axiom
+/// assert(Io.env("AXIOM_NO_SUCH_NAME").is_none());
+/// ```
 pub fn __axiom_io_env(name: str) -> Option<str> uses { Io } {
     let found = Io.__env(name);
     if found.len() == 0 {

@@ -119,6 +119,16 @@ pub(crate) fn helper_of(method: &str) -> Option<&'static str> {
     }
 }
 
+/// What is wrong with a search for the byte `n`, and what to write.
+pub(crate) fn no_byte(n: i128) -> Option<(String, String)> {
+    (!(0..=255).contains(&n)).then(|| {
+        (
+            format!("a byte is 0 to 255, found {n}"),
+            "give the value of one byte, such as 44 for a comma".into(),
+        )
+    })
+}
+
 impl Desugar<'_> {
     /// Reports an argument of the operation `name` of `Str` that is written out and wrong.
     fn check_literal(&mut self, name: &str, args: &[CallArg]) {
@@ -131,12 +141,11 @@ impl Desugar<'_> {
                 format!("`{name}` needs a text that is not empty"),
                 "give the text to look for".into(),
             ),
-            (Demand::Byte(_), Some(Expr::IntLit(n, span))) if !(0..=255).contains(n) => self.error(
-                "BYTE_RANGE",
-                *span,
-                format!("a byte is 0 to 255, found {n}"),
-                "give the value of one byte, such as 44 for a comma".into(),
-            ),
+            (Demand::Byte(_), Some(Expr::IntLit(n, span))) => {
+                if let Some((message, suggestion)) = no_byte(*n) {
+                    self.error("BYTE_RANGE", *span, message, suggestion);
+                }
+            }
             _ => {}
         }
     }

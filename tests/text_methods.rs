@@ -248,6 +248,48 @@ fn a_byte_behind_the_end_is_a_fault() {
 }
 
 #[test]
+fn a_read_of_bytes_that_are_not_there_gives_none() {
+    const B: &str = r#"let b = Bytes.from_hex("610000000000000002");"#;
+    let mut cases = vec![
+        (format!("{B} b.find_byte(0, 0).unwrap_or(99)"), 1),
+        (format!("{B} b.find_byte(2, 8).unwrap_or(99)"), 8),
+        (format!("{B} b.find_byte(97, 1).unwrap_or(99)"), 99),
+        (format!("{B} b.find_byte(97, 9).unwrap_or(99)"), 99),
+        (
+            format!("{B} b.find_byte(2, 18446744073709551615).unwrap_or(99)"),
+            99,
+        ),
+    ];
+    for (method, last, value) in [
+        ("read_u16_le", 7, 0x200),
+        ("read_u16_be", 7, 2),
+        ("read_u32_le", 5, 0x0200_0000),
+        ("read_u32_be", 5, 2),
+        ("read_u64_le", 1, 0x0200_0000_0000_0000),
+        ("read_u64_be", 1, 2),
+    ] {
+        let read = |at: u64| format!("{B} b.{method}({at}).unwrap_or(99)");
+        // A zero that is there is not the same as no bytes.
+        let zero = format!("let b = Bytes.zeroed(8); b.{method}(0).unwrap_or(99)");
+        cases.extend([
+            (read(last), value),
+            (read(last + 1), 99),
+            (read(u64::MAX), 99),
+            (zero, 0),
+        ]);
+    }
+    let cases: Vec<_> = cases.iter().map(|(body, n)| (&**body, *n)).collect();
+    engines::agree_all("", "", &cases);
+    // A method of the same name on a type of the program is another one.
+    engines::agree(
+        "module m struct Bytes { x: u64 }
+         impl Bytes { fn find_byte(self, n: u64, k: u64) -> u64 { n + k + self.x } }
+         fn main() -> u64 { let b = new Bytes { x: 1 }; b.find_byte(353, 0) }",
+        354,
+    );
+}
+
+#[test]
 fn an_empty_text_to_look_for_and_a_number_that_is_no_byte_stop_the_program() {
     for (ok, wrong, call) in [
         (1, 0, "s.split(s.slice(0, n)).len()"),
@@ -255,6 +297,11 @@ fn an_empty_text_to_look_for_and_a_number_that_is_no_byte_stop_the_program() {
         (255, 256, "s.find_byte(n, 0).unwrap_or(4)"),
         (255, 353, "if Str.find_byte(s, n, 0) < 0 { 4 } else { 0 }"),
         (0, 4294967296, "s.find_byte(n, 9).unwrap_or(4)"),
+        (
+            255,
+            353,
+            "let b = Bytes.from_str(s); b.find_byte(n, 0).unwrap_or(4)",
+        ),
     ] {
         let program = |n: u64| {
             format!(
@@ -354,6 +401,11 @@ fn a_call_that_is_not_right_is_refused() {
         ),
         (
             r#"if Str.find_byte("abc", 256, 0) < 0 { 1 } else { 0 }"#,
+            "BYTE_RANGE",
+            "found 256",
+        ),
+        (
+            r#"let b = Bytes.from_str("abc"); b.find_byte(256, 0).unwrap_or(0)"#,
             "BYTE_RANGE",
             "found 256",
         ),

@@ -176,24 +176,25 @@ impl Bytes {
         true
     }
 
-    /// Finds the first occurrence of the low eight bits of `target` at or after `from`. Returns −1 if absent.
+    /// Finds the first occurrence of the byte `target` at or after `from`, or returns `None`.
+    /// A target above 255 is no byte and stops the program.
     ///
     /// ```axiom
     /// let bytes = Bytes.from_str("a,b,c");
-    /// assert_eq(bytes.find_byte(0x2c, 2), 3);
-    /// assert_eq(bytes.find_byte(0x2c, 4), -1);
+    /// assert_eq(bytes.find_byte(0x2c, 2).unwrap_or(0), 3);
+    /// assert(bytes.find_byte(0x2c, 4).is_none());
     /// ```
-    pub fn find_byte(self, target: u64, from: u64) -> i64 {
+    pub fn find_byte(self, target: u64, from: u64) -> Option<u64> {
+        assert(target <= 255);
         let n: u64 = self.data.len();
-        let want: u64 = target & 0xFF;
         let mut i: u64 = from;
         while i < n {
-            if self.data[i] == want {
-                return I64.from_bits(i);
+            if self.data[i] == target {
+                return Some(i);
             }
             i += 1;
         }
-        -1
+        None
     }
 
     /// Appends the low 16 bits of `v` in little-endian order.
@@ -284,108 +285,116 @@ impl Bytes {
         self.data.push(v & 0xFF);
     }
 
-    /// Reads a 16-bit little-endian integer at byte offset `off`, returning zero if fewer than 2 bytes remain.
+    /// Reads a 16-bit little-endian integer at byte offset `off`, or returns `None` if fewer than 2 bytes remain.
     ///
     /// ```axiom
     /// let bytes = Bytes.from_hex("ff0201");
-    /// assert_eq(bytes.read_u16_le(1), 0x0102);
-    /// assert_eq(bytes.read_u16_le(2), 0);
+    /// assert_eq(bytes.read_u16_le(1).unwrap_or(0), 0x0102);
+    /// assert(bytes.read_u16_le(2).is_none());
     /// ```
-    pub fn read_u16_le(self, off: u64) -> u64 {
+    pub fn read_u16_le(self, off: u64) -> Option<u64> {
         if !__bytes_in_range(self.data.len(), off, 2) {
-            return 0;
+            return None;
         }
-        self.data[off] | (self.data[off + 1] << 8)
+        Some(self.data[off] | (self.data[off + 1] << 8))
     }
 
-    /// Reads a 16-bit big-endian integer at byte offset `off`, returning zero if fewer than 2 bytes remain.
+    /// Reads a 16-bit big-endian integer at byte offset `off`, or returns `None` if fewer than 2 bytes remain.
     ///
     /// ```axiom
     /// let bytes = Bytes.from_hex("ff0102");
-    /// assert_eq(bytes.read_u16_be(1), 0x0102);
-    /// assert_eq(bytes.read_u16_be(2), 0);
+    /// assert_eq(bytes.read_u16_be(1).unwrap_or(0), 0x0102);
+    /// assert(bytes.read_u16_be(2).is_none());
     /// ```
-    pub fn read_u16_be(self, off: u64) -> u64 {
+    pub fn read_u16_be(self, off: u64) -> Option<u64> {
         if !__bytes_in_range(self.data.len(), off, 2) {
-            return 0;
+            return None;
         }
-        (self.data[off] << 8) | self.data[off + 1]
+        Some((self.data[off] << 8) | self.data[off + 1])
     }
 
-    /// Reads a 32-bit little-endian integer at byte offset `off`, returning zero if fewer than 4 bytes remain.
+    /// Reads a 32-bit little-endian integer at byte offset `off`, or returns `None` if fewer than 4 bytes remain.
     ///
     /// ```axiom
     /// let bytes = Bytes.from_hex("ff04030201");
-    /// assert_eq(bytes.read_u32_le(1), 0x01020304);
-    /// assert_eq(bytes.read_u32_le(2), 0);
+    /// assert_eq(bytes.read_u32_le(1).unwrap_or(0), 0x01020304);
+    /// assert(bytes.read_u32_le(2).is_none());
     /// ```
-    pub fn read_u32_le(self, off: u64) -> u64 {
+    pub fn read_u32_le(self, off: u64) -> Option<u64> {
         if !__bytes_in_range(self.data.len(), off, 4) {
-            return 0;
+            return None;
         }
-        self.data[off]
-            | (self.data[off + 1] << 8)
-            | (self.data[off + 2] << 16)
-            | (self.data[off + 3] << 24)
+        Some(
+            self.data[off]
+                | (self.data[off + 1] << 8)
+                | (self.data[off + 2] << 16)
+                | (self.data[off + 3] << 24),
+        )
     }
 
-    /// Reads a 32-bit big-endian integer at byte offset `off`, returning zero if fewer than 4 bytes remain.
+    /// Reads a 32-bit big-endian integer at byte offset `off`, or returns `None` if fewer than 4 bytes remain.
     ///
     /// ```axiom
     /// let bytes = Bytes.from_hex("ff01020304");
-    /// assert_eq(bytes.read_u32_be(1), 0x01020304);
-    /// assert_eq(bytes.read_u32_be(2), 0);
+    /// assert_eq(bytes.read_u32_be(1).unwrap_or(0), 0x01020304);
+    /// assert(bytes.read_u32_be(2).is_none());
     /// ```
-    pub fn read_u32_be(self, off: u64) -> u64 {
+    pub fn read_u32_be(self, off: u64) -> Option<u64> {
         if !__bytes_in_range(self.data.len(), off, 4) {
-            return 0;
+            return None;
         }
-        (self.data[off] << 24)
-            | (self.data[off + 1] << 16)
-            | (self.data[off + 2] << 8)
-            | self.data[off + 3]
+        Some(
+            (self.data[off] << 24)
+                | (self.data[off + 1] << 16)
+                | (self.data[off + 2] << 8)
+                | self.data[off + 3],
+        )
     }
 
-    /// Reads a 64-bit little-endian integer at byte offset `off`, returning zero if fewer than 8 bytes remain.
+    /// Reads a 64-bit little-endian integer at byte offset `off`, or returns `None` if fewer than 8 bytes remain.
     ///
     /// ```axiom
     /// let bytes = Bytes.from_hex("ff0807060504030201");
-    /// assert_eq(bytes.read_u64_le(1), 0x0102030405060708);
-    /// assert_eq(bytes.read_u64_le(2), 0);
+    /// assert_eq(bytes.read_u64_le(1).unwrap_or(0), 0x0102030405060708);
+    /// assert(bytes.read_u64_le(2).is_none());
     /// ```
-    pub fn read_u64_le(self, off: u64) -> u64 {
+    pub fn read_u64_le(self, off: u64) -> Option<u64> {
         if !__bytes_in_range(self.data.len(), off, 8) {
-            return 0;
+            return None;
         }
-        self.data[off]
-            | (self.data[off + 1] << 8)
-            | (self.data[off + 2] << 16)
-            | (self.data[off + 3] << 24)
-            | (self.data[off + 4] << 32)
-            | (self.data[off + 5] << 40)
-            | (self.data[off + 6] << 48)
-            | (self.data[off + 7] << 56)
+        Some(
+            self.data[off]
+                | (self.data[off + 1] << 8)
+                | (self.data[off + 2] << 16)
+                | (self.data[off + 3] << 24)
+                | (self.data[off + 4] << 32)
+                | (self.data[off + 5] << 40)
+                | (self.data[off + 6] << 48)
+                | (self.data[off + 7] << 56),
+        )
     }
 
-    /// Reads a 64-bit big-endian integer at byte offset `off`, returning zero if fewer than 8 bytes remain.
+    /// Reads a 64-bit big-endian integer at byte offset `off`, or returns `None` if fewer than 8 bytes remain.
     ///
     /// ```axiom
     /// let bytes = Bytes.from_hex("ff0102030405060708");
-    /// assert_eq(bytes.read_u64_be(1), 0x0102030405060708);
-    /// assert_eq(bytes.read_u64_be(2), 0);
+    /// assert_eq(bytes.read_u64_be(1).unwrap_or(0), 0x0102030405060708);
+    /// assert(bytes.read_u64_be(2).is_none());
     /// ```
-    pub fn read_u64_be(self, off: u64) -> u64 {
+    pub fn read_u64_be(self, off: u64) -> Option<u64> {
         if !__bytes_in_range(self.data.len(), off, 8) {
-            return 0;
+            return None;
         }
-        (self.data[off] << 56)
-            | (self.data[off + 1] << 48)
-            | (self.data[off + 2] << 40)
-            | (self.data[off + 3] << 32)
-            | (self.data[off + 4] << 24)
-            | (self.data[off + 5] << 16)
-            | (self.data[off + 6] << 8)
-            | self.data[off + 7]
+        Some(
+            (self.data[off] << 56)
+                | (self.data[off + 1] << 48)
+                | (self.data[off + 2] << 40)
+                | (self.data[off + 3] << 32)
+                | (self.data[off + 4] << 24)
+                | (self.data[off + 5] << 16)
+                | (self.data[off + 6] << 8)
+                | self.data[off + 7],
+        )
     }
 
     /// Encodes each byte as two lowercase hexadecimal digits with no separators.

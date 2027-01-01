@@ -302,6 +302,59 @@ fn invalid_representations_report_the_layout_error() {
 }
 
 #[test]
+fn a_struct_with_repr_has_no_field_that_c_stores_in_fewer_bytes() {
+    let source = |repr: &str, field: &str| {
+        format!(
+            "module layout
+type Small = u8 where self < 100;
+type Row = [i32; 2];
+type Count = u64;
+struct Box<T> {{ v: T }}
+struct In {{ n: u64, x: u32 }}
+#[repr({repr})]
+struct P<T> {{ ok: bool, a: {field} }}
+fn main() -> u64 {{ 0 }}"
+        )
+        .replace("P<T>", if field.contains('T') { "P<T>" } else { "P" })
+    };
+    for repr in ["C", "packed", "C, align(64)"] {
+        for (field, holds) in [
+            (
+                "u8",
+                "a value of type `u8`, which takes 8 bytes here and 1 in C",
+            ),
+            (
+                "u16",
+                "a value of type `u16`, which takes 8 bytes here and 2 in C",
+            ),
+            (
+                "u32",
+                "a value of type `u32`, which takes 8 bytes here and 4 in C",
+            ),
+            ("i32", "a value of type `i32`"),
+            ("f32", "a value of type `f32`"),
+            ("Small", "a value of type `u8`"),
+            ("In", "a value of type `u32`"),
+            ("[u32; 3]", "a value of type `u32`"),
+            ("Row", "a value of type `i32`"),
+            ("Box<u16>", "a value of type `u16`"),
+            ("T", "a type with the parameter `T`"),
+            ("Box<T>", "a type with the parameter `T`"),
+        ] {
+            check_rejects(&source(repr, field), "[INVALID_REPR]");
+            check_rejects(&source(repr, field), holds);
+        }
+        for field in [
+            "bool", "u64", "i64", "f64", "Ptr", "Count", "[u64; 3]", "Box<u64>",
+        ] {
+            support::cli(&source(repr, field), &["check"], 0);
+        }
+    }
+    let plain = source("C", "u32").replace("#[repr(C)]\n", "");
+    support::cli(&plain, &["check"], 0);
+}
+
+#[test]
 fn field_updates_preserve_rhs_mutations_and_inner_bindings() {
     let src = r#"module fixed
 struct P { a: [u64; 2] }

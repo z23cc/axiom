@@ -97,6 +97,11 @@ pub(super) const ENTRIES: &[Entry] = &[
         "Keep one `Drop` implementation on a struct with only `fn drop(self)` and no result.",
     ),
     Entry::new(
+        "INVALID_REPR",
+        "A struct with `repr` has no fields, or one that it cannot lay out as C does.",
+        "Use fields of 64 bits, `bool`, `Ptr` or structs of these, or leave out `#[repr]`.",
+    ),
+    Entry::new(
         "INVALID_SPEC_VIEW",
         "The call to `view()` is outside a specification or has an invalid receiver.",
         "Use `view()` in a specification on a read-only input, result or local.",

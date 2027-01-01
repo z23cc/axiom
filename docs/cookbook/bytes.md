@@ -6,10 +6,10 @@ integer. For example, `41 00 02 48 69` declares two payload bytes, `48 69`
 (“Hi”). Reject the whole frame if the tag is wrong, the header is incomplete,
 or the payload has too few or too many bytes.
 
-Check the buffer length before reading either field. `Bytes.get(0)` needs
-an existing byte, and `read_u16_be(1)` returns zero when fewer than two
-bytes remain at offset 1. Without the length check, a truncated header
-like `41 00` could pass as a valid empty frame, `41 00 00`.
+Check the buffer length before reading the tag, because `Bytes.get(0)` needs
+an existing byte. `read_u16_be(1)` returns `None` when fewer than two bytes
+remain at offset 1, so a truncated header like `41 00` cannot pass as a valid
+empty frame, `41 00 00`.
 
 Save this as `header.ax`.
 
@@ -27,7 +27,10 @@ fn valid_frame(frame: Bytes) -> bool {
     let total = frame.len();
     if total < 3 { return false; }
     if frame.get(0) != 0x41 { return false; }
-    frame.read_u16_be(1) == payload_size(total)
+    match frame.read_u16_be(1) {
+        Some(size) => size == payload_size(total),
+        None => false,
+    }
 }
 
 fn main() -> u64 {
