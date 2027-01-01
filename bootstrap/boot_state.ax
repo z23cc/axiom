@@ -183,7 +183,7 @@ pub table SymTab {
     arenas: u64,
     open: u64, // the strongest use that is allowed now, see use_variable
     last_use: u64, // State.use_count at that use
-    result_variant: u64, // 1 Ok or 2 Err bound with `as`, 3 a state of a union
+    of_union: bool, // a state of a union, bound in a match
 }
 
 pub table Guards {

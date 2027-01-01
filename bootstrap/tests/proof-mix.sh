@@ -27,24 +27,24 @@ unproven() { check "$1" 5 'UNPROVEN' "$2"; }
 
 # `old` restores both the columns and the vectors.
 f='fn f(take v: Vec<u64>, k: u64) -> Vec<u64> uses { A } requires { v.len() > 1, k < A.len() }'
-write='{ A[k].a = 5; v.set(0, 5); v }'
-proved both_changed "$f ensures |r| { A[k].a == r.get(0), A[k].n == old(A[k].n), r.get(1) == old(v.get(1)) } $write"
+write='{ A[k].a = 5; v[0] = 5; v }'
+proved both_changed "$f ensures |r| { A[k].a == r[0], A[k].n == old(A[k].n), r[1] == old(v[1]) } $write"
 failed old_column "$f ensures |r| { A[k].a == old(A[k].a) } $write"
-failed old_vector "$f ensures |r| { r.get(0) == old(v.get(0)) } $write"
-failed old_both "$f ensures |r| { old(A[k].a + v.get(0)) == 10 } $write"
-proved old_index "$f ensures |r| { old(v.get(k % 2)) == old(v.get(k % 2)), r.len() == old(v.len()) } $write"
+failed old_vector "$f ensures |r| { r[0] == old(v[0]) } $write"
+failed old_both "$f ensures |r| { old(A[k].a + v[0]) == 10 } $write"
+proved old_index "$f ensures |r| { old(v[k % 2]) == old(v[k % 2]), r.len() == old(v.len()) } $write"
 
 f='fn f(take v: Vec<u64>) -> Vec<u64> requires { v.len() > 1 }'
-proved swap "$f ensures |r| { r.get(0) == old(v.get(1)), r.get(1) == old(v.get(0)) } { let t = v.get(0); v.set(0, v.get(1)); v.set(1, t); v }"
-failed lost "$f ensures |r| { r.get(0) == old(v.get(1)), r.get(1) == old(v.get(0)) } { v.set(0, v.get(1)); v.set(1, v.get(0)); v }"
-proved range "$f ensures |r| { Range.new(1, r.len()).all(|i| r[i] == old(v[i])) } { v.set(0, 1); v }"
-failed range_changed "$f ensures |r| { Range.new(0, r.len()).all(|i| r[i] == old(v[i])) } { v.set(0, 1); v }"
+proved swap "$f ensures |r| { r[0] == old(v[1]), r[1] == old(v[0]) } { let t = v[0]; v[0] = v[1]; v[1] = t; v }"
+failed lost "$f ensures |r| { r[0] == old(v[1]), r[1] == old(v[0]) } { v[0] = v[1]; v[1] = v[0]; v }"
+proved range "$f ensures |r| { (1..r.len()).all(|i| r[i] == old(v[i])) } { v[0] = 1; v }"
+failed range_changed "$f ensures |r| { (0..r.len()).all(|i| r[i] == old(v[i])) } { v[0] = 1; v }"
 
 # A loop changes the numbers that later writes store.
 f='fn f(take v: Vec<u64>, n: u64) -> Vec<u64> requires { v.len() > 0 }'
-proved after_loop "$f ensures |r| { r.get(0) == n } { let mut i: u64 = 0; while i < n { i += 1; } v.set(0, i); v }"
-unproven after_loop_wrong "$f ensures |r| { r.get(0) == 3 } { v.set(0, 3); let mut i: u64 = 0; while i < n { i += 1; } v.set(0, i); v }"
-unproven set_in_loop "$f ensures |r| { r.get(0) == old(v.get(0)) } { let mut i: u64 = 0; while i < n { v.set(0, i); i += 1; } v }"
+proved after_loop "$f ensures |r| { r[0] == n } { let mut i: u64 = 0; while i < n { i += 1; } v[0] = i; v }"
+unproven after_loop_wrong "$f ensures |r| { r[0] == 3 } { v[0] = 3; let mut i: u64 = 0; while i < n { i += 1; } v[0] = i; v }"
+unproven set_in_loop "$f ensures |r| { r[0] == old(v[0]) } { let mut i: u64 = 0; while i < n { v[0] = i; i += 1; } v }"
 unproven write_in_loop '@server fn f(x: Key<A>, n: u64) uses { A } requires { x < A.len() } ensures { A[x].a == old(A[x].a) } { let mut i: u64 = 0; while i < n { A[x].a = i; i += 1; } }'
 
 # The head of a loop knows only the proved invariants of a vector that the loop changes.
@@ -53,9 +53,8 @@ verified() {
 }
 # Each edit breaks an example that must have a proof.
 edited() {
-    sed -E -f bootstrap/tests/elements.sed "examples/$1.ax" > "$out/example.ax"
-    sed "$2" "$out/example.ax" > "$out/edited.ax"
-    if cmp -s "$out/example.ax" "$out/edited.ax"; then
+    sed "$2" "examples/$1.ax" > "$out/edited.ax"
+    if cmp -s "examples/$1.ax" "$out/edited.ax"; then
         echo "no change: $2" >&2
         exit 1
     fi
@@ -80,27 +79,27 @@ edited vector_scans/scans '/^fn maximum/,/^}/ s/v\[i\] > best/v[i] < best/'
 
 f='fn f(take v: Vec<u64>, n: u64) -> Vec<u64> requires { v.len() > 1 }'
 loop='let mut i: u64 = 0; while i < v.len()'
-proved fill_loop "$f ensures |r| { r.len() == old(v.len()), Range.new(0, r.len()).all(|k| r[k] == n) } {
-    $loop invariant { i <= v.len(), v.len() == old(v.len()), Range.new(0, i).all(|k| v[k] == n) } { v.set(i, n); i += 1; } v }"
-failed fill_short "$f ensures |r| { Range.new(0, r.len()).all(|k| r[k] == n) } {
-    $loop - 1 invariant { i < v.len(), Range.new(0, i).all(|k| v[k] == n) } { v.set(i, n); i += 1; } v }"
+proved fill_loop "$f ensures |r| { r.len() == old(v.len()), (0..r.len()).all(|k| r[k] == n) } {
+    $loop invariant { i <= v.len(), v.len() == old(v.len()), (0..i).all(|k| v[k] == n) } { v[i] = n; i += 1; } v }"
+failed fill_short "$f ensures |r| { (0..r.len()).all(|k| r[k] == n) } {
+    $loop - 1 invariant { i < v.len(), (0..i).all(|k| v[k] == n) } { v[i] = n; i += 1; } v }"
 failed stale_length "$f ensures |r| { r.len() == old(v.len()) } {
-    $loop invariant { i <= v.len() } { v.set(i, n); i += 1; } v }"
-failed stale_element "$f ensures |r| { r.get(1) == old(v.get(1)) } {
-    $loop invariant { i <= v.len(), v.len() == old(v.len()) } { v.set(i, n); i += 1; } v }"
+    $loop invariant { i <= v.len() } { v[i] = n; i += 1; } v }"
+failed stale_element "$f ensures |r| { r[1] == old(v[1]) } {
+    $loop invariant { i <= v.len(), v.len() == old(v.len()) } { v[i] = n; i += 1; } v }"
 failed lost_push "$f ensures |r| { r.len() == old(v.len()) } {
     let mut i: u64 = 0; while i < n invariant { i <= n, v.len() >= old(v.len()) } { v.push(i); i += 1; } v }"
-pushed='{ let mut i: u64 = 0; while i < n invariant { i <= n, v.len() == 2 + i, v.get(0) == old(v.get(0)) } { v.push(i); i += 1; } v }'
+pushed='{ let mut i: u64 = 0; while i < n invariant { i <= n, v.len() == 2 + i, v[0] == old(v[0]) } { v.push(i); i += 1; } v }'
 g='fn f(take v: Vec<u64>, n: u64) -> Vec<u64> requires { v.len() == 2, n < 9 }'
-proved pushes "$g ensures |r| { r.len() == old(v.len()) + n, r.get(0) == old(v.get(0)) } $pushed"
-failed pushed_element "$g ensures |r| { r.get(r.len() - 1) < 9 } $pushed"
-failed inner_breaks_outer "$f ensures |r| { r.get(0) == n } { v.set(0, n);
-    $loop invariant { i <= v.len(), v.len() > 1, v.get(0) == n } {
-        let mut j: u64 = 0; while j < i invariant { j <= i, i < v.len(), v.len() > 1 } { v.set(j, j); j += 1; }
+proved pushes "$g ensures |r| { r.len() == old(v.len()) + n, r[0] == old(v[0]) } $pushed"
+failed pushed_element "$g ensures |r| { r[r.len() - 1] < 9 } $pushed"
+failed inner_breaks_outer "$f ensures |r| { r[0] == n } { v[0] = n;
+    $loop invariant { i <= v.len(), v.len() > 1, v[0] == n } {
+        let mut j: u64 = 0; while j < i invariant { j <= i, i < v.len(), v.len() > 1 } { v[j] = j; j += 1; }
         i += 1; } v }"
-proved inner_keeps_outer "$f ensures |r| { r.get(0) == n } { v.set(0, n);
-    $loop invariant { i <= v.len(), v.len() > 1, v.get(0) == n } {
-        let mut j: u64 = 0; while j < i invariant { j <= i, i < v.len(), v.len() > 1, v.get(0) == n } { v.set(j + 1, j); j += 1; }
+proved inner_keeps_outer "$f ensures |r| { r[0] == n } { v[0] = n;
+    $loop invariant { i <= v.len(), v.len() > 1, v[0] == n } {
+        let mut j: u64 = 0; while j < i invariant { j <= i, i < v.len(), v.len() > 1, v[0] == n } { v[j + 1] = j; j += 1; }
         i += 1; } v }"
 
 # Equal keys keep their order, and the inner loop must repair what it changes.
@@ -149,35 +148,35 @@ index 's/if key < v.len() { 1 }/if key <= v.len() { 1 }/'
 index 's/ids\[j\] < ids\[j - 1\]))/ids[j] > ids[j - 1]))/'
 index 's/(v\[ids\[j\]\] < v\[ids\[j - 1\]\])/(v[ids[j]] > v[ids[j - 1]])/'
 
-f='fn f(take v: Vec<u64>, x: u64, y: u64) -> Vec<u64> requires { v.len() > 1, v.get(0) != x }'
+f='fn f(take v: Vec<u64>, x: u64, y: u64) -> Vec<u64> requires { v.len() > 1, v[0] != x }'
 n='r.filter(|e| e == x).count()'
 o='old(v.filter(|e| e == x).count())'
-proved count_set "$f ensures |r| { $n > $o } { v.set(0, x); v }"
-failed count_same "$f ensures |r| { $n == $o } { v.set(0, x); v }"
+proved count_set "$f ensures |r| { $n > $o } { v[0] = x; v }"
+failed count_same "$f ensures |r| { $n == $o } { v[0] = x; v }"
 proved count_push "$f ensures |r| { $n == $o || x == y } { v.push(y); v }"
 failed count_push_equal "$f ensures |r| { $n == $o } { v.push(y); v }"
-proved count_new "fn f(x: u64) -> Vec<u64> ensures |r| { $n == 1, r.filter(|e| e < x).count() == 0 } { let mut r1 = Vec.new(); r1.push(x); r1 }"
-failed count_new_wrong "fn f(x: u64) -> Vec<u64> ensures |r| { $n == 2 } { let mut r1 = Vec.new(); r1.push(x); r1 }"
+proved count_new "fn f(x: u64) -> Vec<u64> ensures |r| { $n == 1, r.filter(|e| e < x).count() == 0 } { let mut r1: Vec<u64> = []; r1.push(x); r1 }"
+failed count_new_wrong "fn f(x: u64) -> Vec<u64> ensures |r| { $n == 2 } { let mut r1: Vec<u64> = []; r1.push(x); r1 }"
 failed count_other "$f ensures |r| { $n == r.filter(|e| e == y).count() } { v }"
 failed count_order "$f ensures |r| { r.filter(|e| e < x).count() == r.filter(|e| x < e).count() } { v }"
 proved count_loop "$f ensures |r| { $n == $o } { let mut i: u64 = 1; while i < v.len()
-    invariant { i > 0, v.len() > 1, v.filter(|e| e == x).count() == $o } { let t = v.get(i - 1); v.set(i - 1, v.get(i)); v.set(i, t); i += 1; } v }"
+    invariant { i > 0, v.len() > 1, v.filter(|e| e == x).count() == $o } { let t = v[i - 1]; v[i - 1] = v[i]; v[i] = t; i += 1; } v }"
 failed count_forgotten "$f ensures |r| { $n == $o } { let mut i: u64 = 0; while i < v.len()
-    invariant { v.len() > 1 } { let t = v.get(i); v.set(i, t); i += 1; } v }"
+    invariant { v.len() > 1 } { let t = v[i]; v[i] = t; i += 1; } v }"
 
 # A callee counts with its own names for the element and the key.
 g='fn g(take w: Vec<u64>, key: u64) -> Vec<u64> requires { w.len() > 1 }
     ensures |s| { s.filter(|k| k == key).count() == old(w.filter(|k| k == key).count()) }
-    { let t = w.get(0); w.set(0, w.get(1)); w.set(1, t); w }'
+    { let t = w[0]; w[0] = w[1]; w[1] = t; w }'
 check count_call 0 'PROVEN functions: 2' "$g $f ensures |r| { $n == $o } { let u = g(take v, x); u }"
 unproven count_call_key "$g $f ensures |r| { $n == $o } { let u = g(take v, y); u }"
 unproven count_call_change "$g $f ensures |r| { $n == $o } { let mut u = g(take v, x); u.push(x); u }"
 check count_requires 2 'a count of elements' "fn f(v: Vec<u64>) -> u64 requires { v.filter(|e| e == 1).count() > 0 } { 1 }"
-check count_variable 3 'a counted predicate' "fn f(v: Vec<u64>) -> Vec<u64> ensures |r| { r.filter(|e| e == r.len()).count() == 0 } { Vec.new() }"
+check count_variable 3 'a counted predicate' "fn f(v: Vec<u64>) -> Vec<u64> ensures |r| { r.filter(|e| e == r.len()).count() == 0 } { [] }"
 check old_local 3 'did not exist at the start' "$f ensures |r| { r.len() > 1 } {
     $loop invariant { i <= v.len(), v.len() > 1, v[0] == old(v[i]) } { i += 1; } v }"
 check old_local_range 3 'did not exist at the start' "$f ensures |r| { r.len() > 1 } {
-    $loop invariant { i <= v.len(), v.len() > 1, Range.new(0, 1).all(|k| v[k] == old(v[i])) } { i += 1; } v }"
+    $loop invariant { i <= v.len(), v.len() > 1, (0..1).all(|k| v[k] == old(v[i])) } { i += 1; } v }"
 
 # A loop forgets each place that it writes, and nothing else. The first ones have no invariant.
 f='@server fn f(x: Key<A>, y: Key<A>, n: u64) uses { A } requires { x < A.len(), y < A.len() }'
@@ -207,29 +206,29 @@ failed inner_breaks_column "$f ensures { A[x].n == 1 || x == y } { A[x].n = 1; $
 
 # A vector and a column change in one loop, each with its own facts.
 f='@server fn f(take v: Vec<u64>, x: Key<A>, n: u64) -> Vec<u64> uses { A } requires { x < A.len(), v.len() > 0 }'
-both='{ v.set(0, i); A[x].a = i; i += 1; } v }'
+both='{ v[0] = i; A[x].a = i; i += 1; } v }'
 proved mixed_kept "$f ensures |r| { r.len() == old(v.len()), A[x].n == old(A[x].n) } { $rows invariant { v.len() == old(v.len()) } $both"
-proved mixed_equal "$f ensures |r| { n == 0 || r.get(0) == A[x].a } { $rows invariant { v.len() > 0, i == 0 || v.get(0) == A[x].a } $both"
-failed mixed_vector "$f ensures |r| { r.get(0) == old(v.get(0)) } { $rows invariant { v.len() == old(v.len()) } $both"
+proved mixed_equal "$f ensures |r| { n == 0 || r[0] == A[x].a } { $rows invariant { v.len() > 0, i == 0 || v[0] == A[x].a } $both"
+failed mixed_vector "$f ensures |r| { r[0] == old(v[0]) } { $rows invariant { v.len() == old(v.len()) } $both"
 failed mixed_column "$f ensures |r| { A[x].a == old(A[x].a) } { $rows invariant { v.len() == old(v.len()) } $both"
 
 # `old` in the contract of a callee is its own argument, whatever the caller has done with it or
 # with a parameter of the same position.
-g='fn g(take w: Vec<u64>) -> Vec<u64> requires { w.len() > 0 } ensures |r| { r.len() == old(w.len()), r.get(0) == old(w.get(0)) + 0 } { w }'
+g='fn g(take w: Vec<u64>) -> Vec<u64> requires { w.len() > 0 } ensures |r| { r.len() == old(w.len()), r[0] == old(w[0]) + 0 } { w }'
 f='fn f(take a: Vec<u64>, take b: Vec<u64>) -> Vec<u64> requires { a.len() > 0, b.len() > 0 }'
-check callee_old 0 'PROVEN functions: 2' "$g $f ensures |r| { r.get(0) == old(b.get(0)) } { a.set(0, 5); let u = g(take b); u }"
-unproven callee_old_other "$g $f ensures |r| { r.get(0) == old(a.get(0)) } { a.set(0, 5); let u = g(take b); u }"
-check callee_old_changed 0 'PROVEN functions: 2' "$g $f ensures |r| { r.get(0) == 5 } { b.set(0, 5); let u = g(take b); u }"
-unproven callee_old_start "$g $f ensures |r| { r.get(0) == old(b.get(0)) } { b.set(0, 5); let u = g(take b); u }"
+check callee_old 0 'PROVEN functions: 2' "$g $f ensures |r| { r[0] == old(b[0]) } { a[0] = 5; let u = g(take b); u }"
+unproven callee_old_other "$g $f ensures |r| { r[0] == old(a[0]) } { a[0] = 5; let u = g(take b); u }"
+check callee_old_changed 0 'PROVEN functions: 2' "$g $f ensures |r| { r[0] == 5 } { b[0] = 5; let u = g(take b); u }"
+unproven callee_old_start "$g $f ensures |r| { r[0] == old(b[0]) } { b[0] = 5; let u = g(take b); u }"
 
 # What a constructor evaluates can stop the program too.
 proved capacity 'fn f(x: u64) -> Vec<u64> requires { x > 0 } ensures |r| { r.len() == 0 } { Vec.with_capacity(1 / x) }'
 failed capacity_division 'fn f(x: u64) -> Vec<u64> ensures |r| { r.len() == 0 } { Vec.with_capacity(1 / x) }'
 failed capacity_limit 'fn f(x: u64) -> Vec<u64> ensures |r| { r.len() == 0 } { Vec.with_capacity(x) }'
-proved literal 'fn f(x: u64) -> u64 requires { x < 9 } ensures |r| { r == x + 5 } { let v = [4, x + 1]; v.get(0) + v.get(1) }'
-failed literal_wrong 'fn f(x: u64) -> u64 requires { x < 9 } ensures |r| { r == x + 4 } { let v = [4, x + 1]; v.get(0) + v.get(1) }'
-failed literal_overflow 'fn f(x: u64) -> u64 ensures |r| { r == 4 } { let v = [4, x + 1]; v.get(0) }'
-failed literal_bound 'fn f(x: u64) -> u64 ensures |r| { true } { let v = [4, x]; v.get(2) }'
+proved literal 'fn f(x: u64) -> u64 requires { x < 9 } ensures |r| { r == x + 5 } { let v = [4, x + 1]; v[0] + v[1] }'
+failed literal_wrong 'fn f(x: u64) -> u64 requires { x < 9 } ensures |r| { r == x + 4 } { let v = [4, x + 1]; v[0] + v[1] }'
+failed literal_overflow 'fn f(x: u64) -> u64 ensures |r| { r == 4 } { let v = [4, x + 1]; v[0] }'
+failed literal_bound 'fn f(x: u64) -> u64 ensures |r| { true } { let v = [4, x]; v[2] }'
 
 # A range has one value for each bound. An empty one leaves everything as it was.
 proved for_count 'fn f(n: u64) -> u64 ensures |r| { r == n } { let mut t = 0; for i in 0..n { t += 1; } t }'
@@ -249,7 +248,7 @@ unproven for_bound_changed 'fn f(n: u64) -> u64 ensures |r| { r == 0 } { let mut
 unproven for_bound_safe 'fn f(n: u64) -> u64 ensures |r| { r == 0 } { for i in 0..n - 1 { } 0 }'
 proved for_find 'fn f(v: Vec<u64>, x: u64) -> u64 ensures |r| { r == v.len() || (r < v.len() && v[r] == x) } { for i in 0..v.len() { if v[i] == x { return i; } } v.len() }'
 unproven for_past_end 'fn f(v: Vec<u64>) -> u64 ensures |r| { true } { let mut t = 0; for i in 0..v.len() { t = v[i + 1]; } t }'
-proved for_fill 'fn f(n: u64) -> Vec<u64> ensures |r| { r.len() == n } { let mut v = Vec.new(); for i in 0..n { v.push(i); } v }'
+proved for_fill 'fn f(n: u64) -> Vec<u64> ensures |r| { r.len() == n } { let mut v: Vec<u64> = []; for i in 0..n { v.push(i); } v }'
 proved for_nested 'fn f(n: u64) -> u64 ensures |r| { r == n } { let mut t = 0; for i in 0..n { let mut k = 0; for j in i..n { k += 1; } t += 1; } t }'
 unproven for_nested_wrong 'fn f(n: u64) -> u64 ensures |r| { r == n } { let mut t = 0; for i in 0..n { for j in i..n { t += 1; } } t }'
 f='@server fn f(x: Key<A>, n: u64) uses { A } requires { x < A.len() }'
@@ -259,7 +258,7 @@ proved for_in_while "fn f(n: u64) -> u64 ensures |r| { r == n } { let mut t = 0;
 
 # A vector is changed in place. The caller knows its old value and what the contract says.
 g='fn g(mut v: Vec<u64>, x: u64) -> u64 requires { v.len() > 0 }
-    ensures |r| { r == old(v[0]), v.len() == old(v.len()), v[0] == x } { let t = v[0]; v.set(0, x); t }'
+    ensures |r| { r == old(v[0]), v.len() == old(v.len()), v[0] == x } { let t = v[0]; v[0] = x; t }'
 f='fn f(x: u64) -> u64'
 two() { check "$1" 0 'PROVEN functions: 2' "$g $2"; }
 two mut_changed "$f ensures |r| { r == x } { let mut a = [1, 2]; g(mut a, x); a[0] }"
@@ -268,7 +267,7 @@ unproven mut_rest "$g $f ensures |r| { r == 2 } { let mut a = [1, 2]; g(mut a, x
 two mut_result "$f ensures |r| { r == x } { let mut a = [x]; let t = g(mut a, 5); t }"
 unproven mut_result_new "$g $f ensures |r| { r == 5 } { let mut a = [x]; let t = g(mut a, 5); t }"
 two mut_twice "$f ensures |r| { r == 5 } { let mut a = [x]; g(mut a, 5); let t = g(mut a, x); t }"
-unproven mut_requires "$g $f ensures |r| { true } { let mut a = Vec.new(); g(mut a, x) }"
+unproven mut_requires "$g $f ensures |r| { true } { let mut a: Vec<u64> = []; g(mut a, x) }"
 f='fn f(mut a: Vec<u64>, n: u64) requires { a.len() > 1 }'
 two mut_parameter "$f ensures { a.len() == old(a.len()), a[0] == n } { g(mut a, 5); g(mut a, n); }"
 unproven mut_parameter_old "$g $f ensures { a[0] == old(a[0]) } { g(mut a, 5); g(mut a, n); }"
@@ -282,17 +281,17 @@ unproven mut_in_expression "$g fn f(x: u64) -> u64 requires { x < 9 } ensures |r
 
 # A Map: which keys it has, the value of each and their number.
 f='fn f(k: u64, j: u64) -> u64'
-m='{ let mut m = Map.new(); m.set(k, 5);'
+m='{ let mut m = Map<u64, u64>.new(); m[k] = 5;'
 proved map_set "$f ensures |r| { r == 5 } $m m.get_or(k, 0) }"
 failed map_set_wrong "$f ensures |r| { r == 0 } $m m.get_or(k, 0) }"
 proved map_default "$f requires { j != k } ensures |r| { r == 7 } $m m.get_or(j, 7) }"
 failed map_default_alias "$f ensures |r| { r == 7 } $m m.get_or(j, 7) }"
-proved map_overwrite "$f ensures |r| { r == 6 || j != k } $m m.set(j, 6); m.get_or(k, 0) }"
-failed map_overwrite_wrong "$f ensures |r| { r == 5 } $m m.set(j, 6); m.get_or(k, 0) }"
-proved map_self "$f ensures |r| { r == 8 } $m m.set(k, m.get_or(k, 0) + 3); m.get_or(k, 0) }"
-failed map_unsafe "$f ensures |r| { true } $m m.set(j, 18446744073709551615); m.get_or(k, 0) + 1 }"
-proved map_len "$f ensures |r| { r == 1 || (r == 2 && j != k) } $m m.set(j, 6); m.len() }"
-failed map_len_alias "$f ensures |r| { r == 2 } $m m.set(j, 6); m.len() }"
+proved map_overwrite "$f ensures |r| { r == 6 || j != k } $m m[j] = 6; m.get_or(k, 0) }"
+failed map_overwrite_wrong "$f ensures |r| { r == 5 } $m m[j] = 6; m.get_or(k, 0) }"
+proved map_self "$f ensures |r| { r == 8 } $m m[k] = m.get_or(k, 0) + 3; m.get_or(k, 0) }"
+failed map_unsafe "$f ensures |r| { true } $m m[j] = 18446744073709551615; m.get_or(k, 0) + 1 }"
+proved map_len "$f ensures |r| { r == 1 || (r == 2 && j != k) } $m m[j] = 6; m.len() }"
+failed map_len_alias "$f ensures |r| { r == 2 } $m m[j] = 6; m.len() }"
 f='fn f(k: u64, j: u64) -> bool'
 proved map_has "$f ensures |r| { r == (j == k) } $m m.has(j) }"
 failed map_has_wrong "$f ensures |r| { r } $m m.has(j) }"
@@ -303,18 +302,17 @@ failed map_removed_wrong "$f ensures |r| { !r } $m let was = m.remove(j); was }"
 proved map_remove_twice "$f ensures |r| { !r } $m let a = m.remove(k); let b = m.remove(k); b }"
 proved map_clear "$f ensures |r| { !r } $m m.clear(); m.has(k) || m.len() > 0 }"
 failed map_clear_wrong "$f ensures |r| { r } $m m.clear(); m.has(k) }"
-proved map_branch "$f ensures |r| { r || j == 0 } { let mut m = Map.new(); if j > 0 { m.set(k, 1); } m.has(k) }"
-failed map_branch_wrong "$f ensures |r| { r } { let mut m = Map.new(); if j > 0 { m.set(k, 1); } m.has(k) }"
+proved map_branch "$f ensures |r| { r || j == 0 } { let mut m = Map<u64, u64>.new(); if j > 0 { m[k] = 1; } m.has(k) }"
+failed map_branch_wrong "$f ensures |r| { r } { let mut m = Map<u64, u64>.new(); if j > 0 { m[k] = 1; } m.has(k) }"
 f='fn f(k: u64, n: u64) -> bool'
 loop="$m let mut i: u64 = 0; while i < n"
-proved map_loop "$f ensures |r| { r } $loop invariant { m.has(k) } { m.set(i, i); i += 1; } m.has(k) }"
-failed map_loop_forgotten "$f ensures |r| { r } $loop invariant { i <= n } { m.set(i, i); i += 1; } m.has(k) }"
+proved map_loop "$f ensures |r| { r } $loop invariant { m.has(k) } { m[i] = i; i += 1; } m.has(k) }"
+failed map_loop_forgotten "$f ensures |r| { r } $loop invariant { i <= n } { m[i] = i; i += 1; } m.has(k) }"
 failed map_loop_removed "$f ensures |r| { r } $loop invariant { m.has(k) } { m.remove(i); i += 1; } m.has(k) }"
-failed map_loop_value "$f ensures |r| { r } $loop invariant { m.get_or(k, 5) == 5 } { m.set(i, i); i += 1; } true }"
+failed map_loop_value "$f ensures |r| { r } $loop invariant { m.get_or(k, 5) == 5 } { m[i] = i; i += 1; } true }"
 proved map_loop_kept "$f ensures |r| { r } $loop { i += 1; } m.has(k) }"
-proved map_two "$f ensures |r| { !r } $m let mut w = Map.new(); w.set(n, 1); w.clear(); m.len() != 1 || w.has(k) }"
+proved map_two "$f ensures |r| { !r } $m let mut w = Map<u64, u64>.new(); w[n] = 1; w.clear(); m.len() != 1 || w.has(k) }"
 # The keys and values of `get` and `m[k]` have no model, and neither has a change inside of an expression.
-unproven map_get "fn f(k: u64) -> u64 ensures |r| { r == 5 } $m m.get(k) }"
 unproven map_in_condition "$f ensures |r| { true } $m if m.remove(k) { return true; } false }"
 
 # The prover knows nothing of a str, so two texts are neither equal nor different.
@@ -331,10 +329,10 @@ failed keys_alias "$f } ensures { A[x].a == 1 } { A[x].a = 1; A[y].a = 2; }"
 proved tables_differ '@server fn f(x: Key<A>, y: Key<B>) uses { A, B } requires { x < A.len(), y < B.len() } ensures { B[y].a == old(B[y].a) } { A[x].a = 5; }'
 
 # Only the contract of a callee is known.
-unproven callee_change 'fn g(take v: Vec<u64>) -> Vec<u64> requires { v.len() > 0 } ensures |r| { r.len() == old(v.len()) } { v.set(0, 9); v }
-fn f(take v: Vec<u64>) -> Vec<u64> requires { v.len() > 0, v.get(0) == 1 } ensures |r| { r.get(0) == 1 } { let w = g(take v); w }'
+unproven callee_change 'fn g(take v: Vec<u64>) -> Vec<u64> requires { v.len() > 0 } ensures |r| { r.len() == old(v.len()) } { v[0] = 9; v }
+fn f(take v: Vec<u64>) -> Vec<u64> requires { v.len() > 0, v[0] == 1 } ensures |r| { r[0] == 1 } { let w = g(take v); w }'
 unproven receiver_change 'struct C { n: u64 }
-impl C { fn b(mut self) -> unit { self.n = self.n + 1; } }
+impl C { fn b(mut self) { self.n += 1; } }
 fn f(n: u64) -> u64 ensures |r| { r == 0 } { let mut c = new C { n: 0 }; let mut i: u64 = 0; while i < n { c.b(); i += 1; } c.n }'
 unproven endless 'fn f(n: u64) -> u64 ensures |r| { r == 99 } { let mut i: u64 = 0; while i < n { } i }'
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. `v[i] = x`, `v[i] += x`, `m[k]` and `[]`, which are other forms of
+# Run from the repository root. `v[i] = x`, `v[i] += x`, `m[k] = x` and `[]`, which the checker turns into
 # method calls, and containers that move into a struct.
 set -eu
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -36,16 +36,16 @@ fn main() -> u64 uses { Console } {
     v[2] += v[1];
     let mut m = Map<u64, u64>.new();
     m[e("k", 5)] = e("x", 9);
-    m[e("k", 5)] += e("x", 1);
-    m[6] += 3;
-    let mut h = new H { xs: [4, 5], m: Map<str, u64>.new(), b: Vec<u8>.new() };
+    m[5] = m.get_or(5, 0) + e("x", 1);
+    m[6] = m.get_or(6, 0) + 3;
+    let mut h = new H { xs: [4, 5], m: Map<str, u64>.new(), b: [] };
     h.xs[1] = 8;
     h.xs[1] += h.xs[0];
     h.m["a"] = 3;
-    h.m["a"] += 4;
+    h.m["a"] = h.m.get_or("a", 0) + 4;
     h.b.push(7);
     h.b[0] = 255;
-    Console.print(v[0], v[1], v[2], m[5], m[6], m[7], h.xs[1], h.m["a"], h.m["z"], h.b[0]);
+    Console.print(v[0], v[1], v[2], m.get_or(5, 0), m.get_or(6, 0), m.get_or(7, 0), h.xs[1], h.m.get_or("a", 0), h.m.get_or("z", 0), h.b[0]);
     lists()
 }
 struct P { xs: Vec<u64>, b: Vec<u8> }
@@ -68,7 +68,7 @@ fn lists() -> u64 uses { Console } {
     let p2 = new P { xs: two(), b: [] };
     let p3 = mkp();
     Console.print(sum([]), sum(a), eat(take []), eat(take c), sum(p.xs), sum(p2.xs), p3.xs.len(), m.len(), sb.len(), b.len());
-    let z = Vec<u64>.new();
+    let z: Vec<u64> = [];
     Console.print(p2.b.len(), eat(take z), sum(mk()));
     Console.print(bits());
     out()
@@ -86,7 +86,7 @@ fn out() -> u64 {
             v.push(7); v[0] += i;
             p.xs.push(i); p.xs[i] += 3; p.b.push(i); p.b[i] = i + 1;
             let q = wrap(50);
-            let w: Vec<u64> = Vec<u64>.new();
+            let w: Vec<u64> = [];
             v[1] = q.xs[49] + sum(q.xs) + w.len();
             if i == 3 { let k = up(3); v[2] += eat(take k); }
         }
@@ -103,7 +103,6 @@ i 1
 x 7
 k 5
 x 9
-k 5
 x 1
 0 14 18 10 3 0 12 7 0 255
 0 5 0 2 18 3 0 0 0 1
@@ -127,12 +126,12 @@ fn all(n: u64) -> C {
     let mut t = StrBuf.new();
     let mut v: Vec<u64> = [];
     b.push(n); s["a"] = n; m[n] = 4; t.push_str("hi"); v.push(n);
-    if n == 9 { return new C { b: [], s: s, m: m, t: t, v: v }; }
-    new C { b: b, s: s, m: m, t: t, v: v }
+    if n == 9 { return new C { b: [], s, m, t, v }; }
+    new C { b, s, m, t, v }
 }
 fn some(n: u64) -> u64 {
     let v = [1, 2, 3];
-    if n > 1 { let p = new P { xs: v, n: n }; return p.xs.len() + p.n; }
+    if n > 1 { let p = new P { xs: v, n }; return p.xs.len() + p.n; }
     arena { let w = [n]; let q = new P { xs: w, n: 1 }; if q.xs[0] == 7 { let z = [1]; } }
     v.len()
 }
@@ -184,23 +183,6 @@ esac
 clang -O1 -Wno-override-module "$@"
 "$out/traced" | diff "$out/expected" - >&2
 
-# An old form and its replacement are one program after the checker.
-pair() {
-    i=0
-    for body in "$1" "$2"; do
-        i=$((i + 1))
-        printf 'module sample\nstruct P { xs: Vec<u64>, b: Vec<u8>, m: Map<str, u64> }\nimpl P { fn f(mut self, i: u64) -> u64 { %s } }\nfn main() -> u64 { 0 }\n' "$body" > "$out/pair$i.ax"
-        "$compiler" --llvm "$out/pair$i.ax" "$out/pair$i.ll" > "$out/log" || { cat "$out/log" >&2; exit 1; }
-    done
-    cmp "$out/pair1.ll" "$out/pair2.ll" || { echo "$2" >&2; exit 1; }
-}
-pair 'let mut v = Vec.new(); v.push(i); v.set(0, 2); v.get(0)' 'let mut v: Vec<u64> = []; v.push(i); v[0] = 2; v[0]'
-pair 'let v = Vec<u64>.new(); v.len()' 'let v = []; v.len()'
-pair 'let mut b = Vec<u8>.new(); b.push(i); b.set(0, 2); b.get(0)' 'let mut b: Vec<u8> = []; b.push(i); b[0] = 2; b[0]'
-pair 'let mut m = Map.new(); m.set(i, 2); m.get(i)' 'let mut m: Map<u64, u64> = Map<u64, u64>.new(); m[i] = 2; m[i]'
-pair 'self.xs.set(i, 1); self.b.set(0, i); self.m.set("a", i); self.xs.get(i) + self.b.get(1)' 'self.xs[i] = 1; self.b[0] = i; self.m["a"] = i; self.xs[i] + self.b[1]'
-pair 'let mut x = i; x = x & 7; x = x ^ 3; x = x >> 1; x' 'let mut x = i; x &= 7; x ^= 3; x >>= 1; x'
-
 fault() {
     printf 'module sample\nfn say(x: u64) -> u64 uses { Console } { Console.print("x", x); x }\nfn main() -> u64 uses { Console } { %s }\n' "$1" > "$out/fault.ax"
     build fault
@@ -244,7 +226,7 @@ reject 3 'struct P { xs: Vec<u64> } fn main() -> u64 { let v = [1]; let p = new 
 reject 3 'struct P { xs: Vec<u64>, ys: Vec<u64> } fn main() -> u64 { let v = [1]; let p = new P { xs: v, ys: v }; 0 }' 'use of moved variable `v`'
 reject 3 'struct P { xs: Vec<u64> } fn f(v: Vec<u64>) -> P { new P { xs: v } } fn main() -> u64 { 0 }' 'cannot move the borrowed parameter `v`'
 reject 3 'struct P { xs: Vec<u64> } fn main() -> u64 { let v = [1]; while true { let p = new P { xs: v }; } 0 }' 'cannot change or move `v`'
-reject 3 'struct P { b: Vec<u8> } fn main() -> u64 { let b: Vec<u8> = []; arena { let p = new P { b: b }; } 0 }' 'outside of the `arena`'
+reject 3 'struct P { b: Vec<u8> } fn main() -> u64 { let b: Vec<u8> = []; arena { let p = new P { b }; } 0 }' 'outside of the `arena`'
 reject 3 'struct P { xs: Vec<u64> } fn main() -> u64 { let p = new P { xs: [] }; let v = p.xs; 0 }' 'copies or moves a value with one owner'
 reject 3 'struct P { xs: Vec<u64> } fn f(p: P) -> Vec<u64> { p.xs } fn main() -> u64 { 0 }' 'copies or moves a value with one owner'
 reject 3 'fn f(x: u64) -> u64 requires { x == 0 } { let mut m = Map<u64, u64>.new(); let mut i = x; while i < 1 invariant { m[0] == 0 } { i += 1; } i } fn main() -> u64 { 0 }' 'only an element of a Vec<u64> variable'
@@ -263,41 +245,41 @@ verify() {
 while IFS= read -r body; do
     verify "$body" 5 'error:'
 done <<'AX'
-fn f(take v: Vec<u64>, k: u64, x: u64) -> Vec<u64> requires { k < v.len(), x < 100, v.get(k) < 100 } ensures |r| { r.get(k) == old(v.get(k)) } { v[k] = x; v }
-fn f(take v: Vec<u64>, k: u64, x: u64) -> Vec<u64> requires { k < v.len(), x < 100, v.get(k) < 100 } ensures |r| { r.get(k) == x } { v[k] += x; v }
-fn f(take v: Vec<u64>, k: u64, x: u64) -> Vec<u64> requires { k < v.len(), x < 100, v.get(k) < 100 } ensures |r| { r.get(k) == old(v.get(k)) } { v[k] += v[k]; v }
-fn f(take v: Vec<u64>, k: u64, x: u64) -> Vec<u64> requires { k < v.len(), x < 100, v.get(k) < 100 } ensures |r| { Range.new(0, r.len()).all(|i| r.get(i) == old(v.get(i))) } { v[k] += 1; v }
+fn f(take v: Vec<u64>, k: u64, x: u64) -> Vec<u64> requires { k < v.len(), x < 100, v[k] < 100 } ensures |r| { r[k] == old(v[k]) } { v[k] = x; v }
+fn f(take v: Vec<u64>, k: u64, x: u64) -> Vec<u64> requires { k < v.len(), x < 100, v[k] < 100 } ensures |r| { r[k] == x } { v[k] += x; v }
+fn f(take v: Vec<u64>, k: u64, x: u64) -> Vec<u64> requires { k < v.len(), x < 100, v[k] < 100 } ensures |r| { r[k] == old(v[k]) } { v[k] += v[k]; v }
+fn f(take v: Vec<u64>, k: u64, x: u64) -> Vec<u64> requires { k < v.len(), x < 100, v[k] < 100 } ensures |r| { (0..r.len()).all(|i| r[i] == old(v[i])) } { v[k] += 1; v }
 fn f(take v: Vec<u64>, k: u64) -> Vec<u64> requires { k < v.len() } ensures |r| { r.len() == old(v.len()) } { v[k] -= 1; v }
 fn f(take v: Vec<u64>, k: u64) -> Vec<u64> ensures |r| { r.len() == old(v.len()) } { v[k] = 3; v }
 fn f() -> Vec<u64> ensures |r| { r.len() == 1 } { [] }
 fn f() -> Vec<u64> ensures |r| { r.len() == 0 } { let mut v: Vec<u64> = []; v.push(7); v }
-fn f() -> Vec<u64> ensures |r| { r.get(0) == 8 } { let mut v = Vec<u64>.new(); v.push(7); v }
-fn f(take v: Vec<u64>, n: u64) -> Vec<u64> requires { v.len() > 0 } ensures |r| { r.get(0) == old(v.get(0)) } { let mut i: u64 = 0; while i < n { v[0] = i; i += 1; } v }
-fn f(take v: Vec<u64>) -> Vec<u64> requires { v.len() == 2, v.get(0) < 9, v.get(1) < 9 } ensures |r| { r.get(1) == old(v.get(0)) + old(v.get(1)) } { v[0] += v[1]; v[1] += v[0]; v }
+fn f() -> Vec<u64> ensures |r| { r[0] == 8 } { let mut v: Vec<u64> = []; v.push(7); v }
+fn f(take v: Vec<u64>, n: u64) -> Vec<u64> requires { v.len() > 0 } ensures |r| { r[0] == old(v[0]) } { let mut i: u64 = 0; while i < n { v[0] = i; i += 1; } v }
+fn f(take v: Vec<u64>) -> Vec<u64> requires { v.len() == 2, v[0] < 9, v[1] < 9 } ensures |r| { r[1] == old(v[0]) + old(v[1]) } { v[0] += v[1]; v[1] += v[0]; v }
 fn f(x: u64) -> u64 ensures |r| { r == x } { let mut y = x; y &= 1; y }
 fn f(x: u64) -> u64 ensures |r| { r == x } { let mut y = x; y ^= 1; y }
 fn f(x: u64) -> u64 ensures |r| { r == x } { let mut y = x; y >>= 1; y }
 table A { n: u64 } fn f(x: Key<A>) uses { A } requires { x < A.len() } ensures { A[x].n == old(A[x].n) } { A[x].n ^= 1; }
 struct P { xs: Vec<u64> } fn f(x: u64) -> u64 ensures |r| { r == 1 } { let mut p = new P { xs: [] }; p.xs.push(x); p.xs[0] }
 struct P { xs: Vec<u64> } fn f(x: u64) -> u64 ensures |r| { r == 0 } { let mut p = new P { xs: [0] }; p.xs[0] = x; p.xs[0] }
-fn f(x: u64) -> u64 ensures |r| { r == 0 } { let mut m = Map<u64, u64>.new(); m[x] = 1; m[x] }
+fn f(x: u64) -> u64 ensures |r| { r == 0 } { let mut m = Map<u64, u64>.new(); m[x] = 1; m.get_or(x, 0) }
 struct P { xs: Vec<u64> } fn f(take v: Vec<u64>) -> u64 ensures |r| { r == 0 } { let p = new P { xs: v }; p.xs.len() }
-fn f(x: u64) -> u64 ensures |r| { r == 0 } { let mut m = Map<u64, u64>.new(); m[x] += 1; m.get_or(x, 0) }
+fn f(x: u64) -> u64 ensures |r| { r == 0 } { let mut m = Map<u64, u64>.new(); m[x] = m.get_or(x, 0) + 1; m.get_or(x, 0) }
 fn f(x: u64) -> u64 ensures |r| { r == x } { let mut b: Vec<u8> = []; b.push(x); b[0] }
 AX
 while IFS= read -r body; do
     verify "$body" 0 'PROVEN functions: 1'
 done <<'AX'
-fn f(take v: Vec<u64>, k: u64, x: u64) -> Vec<u64> requires { k < v.len(), x < 100, v.get(k) < 100 } ensures |r| { r.get(k) == x, r.len() == old(v.len()) } { v[k] = x; v }
-fn f(take v: Vec<u64>, k: u64, x: u64) -> Vec<u64> requires { k < v.len(), x < 100, v.get(k) < 100 } ensures |r| { r.get(k) == old(v.get(k)) + x } { v[k] += x; v }
-fn f(take v: Vec<u64>, k: u64, x: u64) -> Vec<u64> requires { k < v.len(), x < 100, v.get(k) < 100 } ensures |r| { r.get(k) == old(v.get(k)) * 2 } { v[k] += v[k]; v }
-fn f(take v: Vec<u64>, k: u64, x: u64) -> Vec<u64> requires { k < v.len(), x < 100, v.get(k) < 100 } ensures |r| { Range.new(0, r.len()).all(|i| i == k || r.get(i) == old(v.get(i))) } { v[k] += 1; v }
-fn f(take v: Vec<u64>, k: u64) -> Vec<u64> requires { k < v.len(), v.get(k) > 0 } ensures |r| { r.get(k) + 1 == old(v.get(k)) } { v[k] -= 1; v }
-fn f(take v: Vec<u64>, k: u64) -> Vec<u64> requires { k < v.len() } ensures |r| { r.get(k) == 3 } { v[k] = 3; v }
+fn f(take v: Vec<u64>, k: u64, x: u64) -> Vec<u64> requires { k < v.len(), x < 100, v[k] < 100 } ensures |r| { r[k] == x, r.len() == old(v.len()) } { v[k] = x; v }
+fn f(take v: Vec<u64>, k: u64, x: u64) -> Vec<u64> requires { k < v.len(), x < 100, v[k] < 100 } ensures |r| { r[k] == old(v[k]) + x } { v[k] += x; v }
+fn f(take v: Vec<u64>, k: u64, x: u64) -> Vec<u64> requires { k < v.len(), x < 100, v[k] < 100 } ensures |r| { r[k] == old(v[k]) * 2 } { v[k] += v[k]; v }
+fn f(take v: Vec<u64>, k: u64, x: u64) -> Vec<u64> requires { k < v.len(), x < 100, v[k] < 100 } ensures |r| { (0..r.len()).all(|i| i == k || r[i] == old(v[i])) } { v[k] += 1; v }
+fn f(take v: Vec<u64>, k: u64) -> Vec<u64> requires { k < v.len(), v[k] > 0 } ensures |r| { r[k] + 1 == old(v[k]) } { v[k] -= 1; v }
+fn f(take v: Vec<u64>, k: u64) -> Vec<u64> requires { k < v.len() } ensures |r| { r[k] == 3 } { v[k] = 3; v }
 fn f() -> Vec<u64> ensures |r| { r.len() == 0 } { [] }
-fn f() -> Vec<u64> ensures |r| { r.len() == 1, r.get(0) == 7 } { let mut v: Vec<u64> = []; v.push(7); v }
-fn f() -> Vec<u64> ensures |r| { r.len() == 1, r.get(0) == 7 } { let mut v = Vec<u64>.new(); v.push(7); v }
+fn f() -> Vec<u64> ensures |r| { r.len() == 1, r[0] == 7 } { let mut v: Vec<u64> = []; v.push(7); v }
+fn f() -> Vec<u64> ensures |r| { r.len() == 1, r[0] == 7 } { let mut v: Vec<u64> = []; v.push(7); v }
 fn f(take v: Vec<u64>, n: u64) -> Vec<u64> requires { v.len() > 0 } ensures |r| { r.len() == old(v.len()) } { let mut i: u64 = 0; while i < n invariant { v.len() == old(v.len()) } { v[0] = i; i += 1; } v }
-fn f(take v: Vec<u64>) -> Vec<u64> requires { v.len() == 2, v.get(0) < 9, v.get(1) < 9 } ensures |r| { r.get(0) == old(v.get(0)) + old(v.get(1)), r.get(1) == old(v.get(0)) + 2 * old(v.get(1)) } { v[0] += v[1]; v[1] += v[0]; v }
+fn f(take v: Vec<u64>) -> Vec<u64> requires { v.len() == 2, v[0] < 9, v[1] < 9 } ensures |r| { r[0] == old(v[0]) + old(v[1]), r[1] == old(v[0]) + 2 * old(v[1]) } { v[0] += v[1]; v[1] += v[0]; v }
 AX
 echo 'PASS assignments to elements, empty lists, their runs, IR, faults, refusals and proofs'

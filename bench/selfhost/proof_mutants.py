@@ -31,7 +31,7 @@ def stale(version, test):
     """The places with this property have their present value and not the one of this version."""
     return (
         PROVER, "smt_rebind", "smt_slot(version, cur);",
-        f"if Str.byte_at(version, 0) == {ord(version)} && AstNodes[ListItems[cur].node_id].{test} "
+        f"if version.byte_at_or(0, 0) == {ord(version)} && AstNodes[ListItems[cur].node_id].{test} "
         "{ smt_place(ListItems[cur].node_id); } else { smt_slot(version, cur); }",
     )
 
@@ -61,7 +61,6 @@ PROOFS = {
     "short-circuit": (PROVER, "vc_open", "op == 70, guard", "op == 71, guard"),
     "question-mark": (PROVER, "vc_open", "smt_ensures(fi);", 'Out.str("true");'),
     "index-at-length": (PROVER, "vc_open", '        Out.str("(< ");\n        smt_term(index);', '        Out.str("(<= ");\n        smt_term(index);'),
-    "option-arm": (PROVER, "smt_match_bind", "if !binds_option(nid)", "if binds_option(nid)"),
     # Calls
     "requires-of-call": (PROVER, "smt_contract", "smt_conditions(Fns[fi].req_head);", 'Out.str("true");'),
     "taken-argument": (PROVER, "smt_contract", 'smt_slot(" m", value);', 'Out.str(" "); smt_term(value);'),

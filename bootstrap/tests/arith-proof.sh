@@ -97,7 +97,7 @@ failed negation_range "$f ensures |r| { r == -x } { -x }"
 failed negation_same "$f requires { x != I64.MIN } ensures |r| { r == x } { -x }"
 proved magnitude "$f requires { x > I64.MIN } ensures |r| { r >= 0, r == x || r == -x } { if x < 0 { -x } else { x } }"
 proved digits "fn f(n: i64) -> i64 requires { n > 0 } ensures |r| { r == 0 } {
-    let mut i = n; while i > 0 invariant { i >= 0 } decreases { i } { i = i / 10; } i }"
+    let mut i = n; while i > 0 invariant { i >= 0 } decreases { i } { i /= 10; } i }"
 failed digits_up "fn f(n: i64) -> i64 requires { n > 0 } ensures |r| { r == 0 } {
     let mut i = n; while i > 0 invariant { i >= 0 } decreases { i } { i = (i + 1) / 2; } i }"
 
@@ -108,7 +108,7 @@ check mixed_div 5 "$mixed" "$h ensures |r| { r <= 0 || x > 0 } { x / n }"
 check mixed_rem 5 "$mixed" "$h ensures |r| { r < 9 } { x % n }"
 check mixed_negation 5 "$mixed" "$h ensures |r| { r <= 0 } { -n }"
 check mixed_compare 5 "$mixed" "$h ensures |r| { r < n } { -1 }"
-check mixed_count 5 "$mixed" 'fn f(v: Vec<u64>, k: i64) -> Vec<u64> ensures |r| { r.filter(|e| e < k).count() == 0 } { Vec.new() }'
+check mixed_count 5 "$mixed" 'fn f(v: Vec<u64>, k: i64) -> Vec<u64> ensures |r| { r.filter(|e| e < k).count() == 0 } { [] }'
 
 # The count of any vector is at most its length, with no other fact in sight.
 v='fn f(take v: Vec<u64>, x: u64) -> Vec<u64>'
@@ -117,19 +117,19 @@ o='old(v.filter(|e| e == x).count())'
 proved count_range "$v ensures |r| { $n <= r.len(), $o <= old(v.len()) } { v }"
 proved count_empty "$v requires { v.len() == 0 } ensures |r| { $n == 0, r.filter(|e| e < 3).count() == 0 } { v }"
 proved count_fits "$v ensures |r| { $n == $o + 1 } { v.push(x); v }"
-proved count_after_set "$v requires { v.len() > 0 } ensures |r| { $n <= r.len(), $n + 1 >= $o } { v.set(0, 7); v }"
+proved count_after_set "$v requires { v.len() > 0 } ensures |r| { $n <= r.len(), $n + 1 >= $o } { v[0] = 7; v }"
 proved count_next "$v ensures |r| { $n + 1 > $o, r.len() + 1 > old(v.len()) } { v }"
 failed length_range "fn f(v: Vec<u64>) -> u64 ensures |r| { r > 0 } { v.len() + 17293822569102704641 }"
-proved count_all "$v requires { v.len() == 1, v.get(0) != x } ensures |r| { $n == r.len() } { v.set(0, x); v }"
-proved count_two "$v ensures |r| { $n + r.filter(|e| e < x).count() <= 2 } { let mut w = Vec.new(); w.push(x); w }"
+proved count_all "$v requires { v.len() == 1, v[0] != x } ensures |r| { $n == r.len() } { v[0] = x; v }"
+proved count_two "$v ensures |r| { $n + r.filter(|e| e < x).count() <= 2 } { let mut w: Vec<u64> = []; w.push(x); w }"
 proved count_loop "$v ensures |r| { $n <= r.len() } { let mut i: u64 = 0;
-    while i < v.len() invariant { i <= v.len(), v.filter(|e| e == x).count() <= v.len() } { v.set(i, 5); i += 1; } v }"
-check count_call 0 'PROVEN functions: 2' "fn g(take w: Vec<u64>) -> Vec<u64> ensures |r| { r.len() == 2 } { let mut u = Vec.new(); u.push(1); u.push(1); u }
+    while i < v.len() invariant { i <= v.len(), v.filter(|e| e == x).count() <= v.len() } { v[i] = 5; i += 1; } v }"
+check count_call 0 'PROVEN functions: 2' "fn g(take w: Vec<u64>) -> Vec<u64> ensures |r| { r.len() == 2 } { let mut u: Vec<u64> = []; u.push(1); u.push(1); u }
 $v ensures |r| { $n < 3 } { let w = g(take v); w }"
 
 # No fact about a count contradicts another one, whatever the vector holds.
-for body in 'v' 'v.push(x); v' 'v.push(1); v.push(x); v.set(0, x); v' \
-    'let mut i: u64 = 0; while i < v.len() invariant { i <= v.len() } { v.set(i, x); i += 1; } v'; do
+for body in 'v' 'v.push(x); v' 'v.push(1); v.push(x); v[0] = x; v' \
+    'let mut i: u64 = 0; while i < v.len() invariant { i <= v.len() } { v[i] = x; i += 1; } v'; do
     failed count_false "$v ensures |r| { $n <= r.len(), $o <= old(v.len()), r.filter(|e| e < x).count() <= r.len(), 1 == 0 } { $body }"
 done
 failed count_below "$v ensures |r| { $n < r.len() } { v }"
@@ -138,6 +138,6 @@ failed count_full "$v ensures |r| { $n == r.len() } { v }"
 failed count_push "$v ensures |r| { $n == $o } { v.push(x); v }"
 failed count_one "$v requires { v.len() > 0 } ensures |r| { $n + 1 <= r.len() } { v }"
 failed count_loop_all "$v ensures |r| { $n == r.len() } { let mut i: u64 = 0;
-    while i < v.len() invariant { i <= v.len() } { v.set(i, 5); i += 1; } v }"
+    while i < v.len() invariant { i <= v.len() } { v[i] = 5; i += 1; } v }"
 
 echo 'PASS i64 division, remainder and negation as in programs, and counts within the length'

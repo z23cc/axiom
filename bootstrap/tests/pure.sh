@@ -29,7 +29,7 @@ pure module demo
 fn main() -> u64 uses {} {
     let mut x = 40;
     x += 2;
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(x);
     v[0]
 }

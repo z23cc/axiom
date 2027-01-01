@@ -16,30 +16,30 @@ module builder
 
 struct JsonBuilder { fields: str, count: u64 }
 
-fn quote(s: str) -> str { Str.concat("\"", Str.concat(s, "\"")) }
+fn quote(s: str) -> str { f"\"{s}\"" }
 
 impl JsonBuilder {
     fn new() -> JsonBuilder { new JsonBuilder { fields: "", count: 0 } }
 
-    fn add_raw(mut self, key: str, value: str) -> unit {
+    fn add_raw(mut self, key: str, value: str) {
         let mut prefix = self.fields;
-        if Str.len(prefix) != 0 { prefix = Str.concat(prefix, ","); }
-        let field = Str.concat(quote(key), Str.concat(":", value));
-        self.fields = Str.concat(prefix, field);
-        self.count = self.count + 1;
+        if prefix.len() != 0 { prefix = f"{prefix},"; }
+        let field = f"{quote(key)}:{value}";
+        self.fields = f"{prefix}{field}";
+        self.count += 1;
     }
 
-    fn add_str(mut self, key: str, value: str) -> unit {
+    fn add_str(mut self, key: str, value: str) {
         self.add_raw(key, quote(value));
     }
 
-    fn pair(mut self, value: str) -> unit {
+    fn pair(mut self, value: str) {
         self.add_str("name", value);
         self.add_raw("active", "true");
     }
 
     fn finish(self) -> str {
-        Str.concat("{", Str.concat(self.fields, "}"))
+        f"{{{self.fields}}}"
     }
 }
 AX
@@ -47,7 +47,7 @@ AX
 cat "$out/types" - > "$out/builder.ax" <<'AX'
 struct Counter { n: u64 }
 impl Counter {
-    fn new(n: u64) -> Counter { new Counter { n: n } }
+    fn new(n: u64) -> Counter { new Counter { n } }
     fn finish(self) -> u64 { self.n }
 }
 
@@ -123,9 +123,9 @@ AX
 
 reject immutable 'fn bad() { let b = JsonBuilder.new(); b.pair("Ada"); }' \
     3 'cannot mutate immutable binding' 2 '[IMMUTABLE_MUTATION]'
-reject immutable_self 'impl JsonBuilder { fn bad(self) -> unit { self.add_raw("id", "42"); } }' \
+reject immutable_self 'impl JsonBuilder { fn bad(self) { self.add_raw("id", "42"); } }' \
     3 'cannot mutate immutable binding' 2 '[IMMUTABLE_MUTATION]'
-reject assign_self 'impl JsonBuilder { fn bad(self) -> unit { self.fields = "x"; } }' \
+reject assign_self 'impl JsonBuilder { fn bad(self) { self.fields = "x"; } }' \
     3 'cannot mutate immutable binding' 2 '[MVS_IMMUTABLE_WRITE]'
 
 reject duplicate 'impl JsonBuilder { fn finish(self) -> str { "" } }' \
@@ -140,7 +140,7 @@ reject arg_count 'fn bad() { let mut b = JsonBuilder.new(); b.add_raw("id"); }' 
     3 'another number of arguments' 2 '[ARG_COUNT_MISMATCH]'
 reject arg_type 'fn bad() { let mut b = JsonBuilder.new(); b.add_raw("id", 42); }' \
     3 'expected str, found u64' 2 '[TYPE_MISMATCH]'
-reject wrong_return 'impl JsonBuilder { fn bad(self) -> unit { self.count } }' \
+reject wrong_return 'impl JsonBuilder { fn bad(self) { self.count } }' \
     3 'expected no value, found u64' 2 '[RETURN_TYPE_MISMATCH]'
 
 # Only a builder created inside the current arena can retain its strings.

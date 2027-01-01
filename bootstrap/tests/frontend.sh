@@ -299,7 +299,7 @@ accept "$dir/moves" 6
 
 # The prover finds the invariant of the range itself. Only one of these results is true.
 for result in n 0; do
-    printf 'module demo\nfn count(n: u64) -> u64 ensures |r| { r == %s } { let mut t = 0; for i in 0..n { t = t + 1; } t }\nfn main() -> u64 { count(3) }\n' "$result" > "$dir/proof.ax"
+    printf 'module demo\nfn count(n: u64) -> u64 ensures |r| { r == %s } { let mut t = 0; for i in 0..n { t += 1; } t }\nfn main() -> u64 { count(3) }\n' "$result" > "$dir/proof.ax"
     status=0
     "$compiler" --verify-only "$dir/proof.ax" > "$dir/log" 2>&1 || status=$?
     expected=5
@@ -334,7 +334,7 @@ test "[fast] every \"effect\"" {
     assert_eq(Rows[k].v, 4);
     Console.print("never printed");
 }
-test named {
+test "named" {
     let signed: i64 = 3;
     let flag: bool = same(true);
     for i in 0..3 { assert(i < 3); }
@@ -369,7 +369,7 @@ block strings 'test "a" { assert_eq("a", 1); }' 3 'expected str, found u64' '[TY
 block message 'test "a" { assert(true, "m"); }' 3 'undefined function `assert`' '[UNKNOWN_FUNCTION]'
 block write 'test "a" { let x = 1; x = 2; }' 3 'cannot mutate immutable binding' '[MVS_IMMUTABLE_WRITE]'
 block public 'pub test "a" { }' 2 'after `pub`' 'cannot be `pub`'
-block call 'test named { } fn f() { named(); }' 3 'undefined function `named`' '[UNKNOWN_FUNCTION]'
+block call 'test "named" { } fn f() { named(); }' 3 'undefined function `named`' '[UNKNOWN_FUNCTION]'
 
 echo 'PASS range loops, loop exits and checked test blocks'
 
@@ -387,7 +387,7 @@ fn typed(c: bool) -> i64 { let x: i64 = if c { 2 } else { 0 - 7 }; x }
 fn tail(c: bool) -> i64 { if c { 2 } else { 0 - 7 } }
 fn bits(c: bool, i: i64, u: u64) -> i64 { let x = if c { I64.from_bits(u) } else { i }; x }
 fn nested(c: bool, i: i64) -> i64 {
-    i + if c { if i < 0 { 0 - 1 } else { 4 } } else { match c { true => 1, false => 0 - 7 } }
+    i + if c { if i < 0 { 0 - 1 } else { 4 } } else { if c { 1 } else { 0 - 7 } }
 }
 fn less(c: bool, i: i64) -> bool { i < if c { 2 } else { 0 - 7 } }
 fn main() -> i64 uses { Console } {
@@ -453,7 +453,7 @@ printf 'module demo\n%s\nfn main() -> u64 { let mut p = new P { x: 1 }; let mut 
     "$counter" > "$dir/order.ax"
 accept "$dir/order" 6101
 
-refused old_binder 'fn f(x: u64) ensures { Range.new(0, 2).all(|x| old(x) == x) } { }
+refused old_binder 'fn f(x: u64) ensures { (0..2).all(|x| old(x) == x) } { }
 fn main() -> u64 { f(5); 1 }' 3 'a contract binding hides the parameter `x` in `old`' '[OLD_SHADOW]'
 refused alias_later 'fn add(mut v: Vec<u64>, x: u64) { v.push(x); }
 fn main() -> u64 { let mut v = [1, 2]; add(mut v, v.pop()); v.len() }' \

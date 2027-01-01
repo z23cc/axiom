@@ -70,10 +70,10 @@ impl Drop for Res {
 
 impl Res {
     fn new(id: u64, name: str) -> Res uses { Ffi } {
-        new Res { raw: sanitize(res_open(id)), id: id, name: name }
+        new Res { raw: sanitize(res_open(id)), id, name }
     }
     fn twin(self, id: u64) -> Res uses { Ffi } { Res.new(id, self.name) }
-    fn rename(mut self, id: u64) -> unit { self.id = id; }
+    fn rename(mut self, id: u64) { self.id = id; }
     fn raw_handle(self, other: Ptr) -> bool uses { Ffi } { sanitize(res_same(self.raw, other, true)) }
 }
 
@@ -96,7 +96,7 @@ fn choose(first: bool) -> Res uses { Ffi, Console } {
     if first { return a; }
     let b = Res.new(31, "b");
     Console.print("choose", a.id);
-    return b;
+    b
 }
 
 fn early(n: u64) -> u64 uses { Ffi, Console } {
@@ -112,7 +112,7 @@ fn loops() -> u64 uses { Ffi, Console } {
     let outer = open(50);
     let mut i = 0;
     while i < 5 {
-        i = i + 1;
+        i += 1;
         let each = open(50 + i);
         let v = [i, i + 1];
         if i == 2 { continue; }
@@ -150,7 +150,7 @@ fn releases() -> u64 uses { Ffi, Console } {
     s.rename(720);
     s.name = "renamed";
     arena {
-        let t = Res.new(73, Str.concat("in ", "arena"));
+        let t = Res.new(73, f"in {\"arena\"}");
         Console.print(t.name, s.raw_handle(s.raw), s.raw_handle(t.raw));
     }
     peek(r, 1) + peek(s, 2)
@@ -249,14 +249,14 @@ fi
 cat > "$out/web.ax" <<'AX'
 module web
 
-fn echo(param: str, body: str) -> str { Str.concat(param, Str.concat(":", body)) }
+fn echo(param: str, body: str) -> str { f"{param}:{body}" }
 fn size(_param: str, body: str) -> str {
     let mut out = "";
     let mut i: u64 = 0;
-    while i < 20 { out = Str.concat(out, body); i += 1; }
+    while i < 20 { out = f"{out}{body}"; i += 1; }
     out
 }
-fn add(router: HttpRouter, path: str, handler: HttpHandler) -> unit uses { Net } { router.route_fn("POST", path, handler); }
+fn add(router: HttpRouter, path: str, handler: HttpHandler) uses { Net } { router.route_fn("POST", path, handler); }
 fn build() -> HttpRouter uses { Net } {
     let router = HttpRouter.new();
     add(router, "/size", size);
@@ -271,7 +271,7 @@ fn main() -> u64 uses { Net, Console } {
     while i < 3 {
         arena {
             Console.print(sanitize(Net.http_post("127.0.0.1", port, "/echo/42", "hi")));
-            Console.print(Str.len(sanitize(Net.http_post("127.0.0.1", port, "/size", "abcde"))));
+            Console.print(sanitize(Net.http_post("127.0.0.1", port, "/size", "abcde")).len());
             Console.print(sanitize(Net.http_post("127.0.0.1", port, "/fixed", "")));
             Console.print(sanitize(Net.http_post("127.0.0.1", port, "/only", "")));
             Console.print(sanitize(Net.http_post("127.0.0.1", port, "/none", "x")));
@@ -281,7 +281,7 @@ fn main() -> u64 uses { Net, Console } {
     let r = build();
     let async_port = r.serve_async(0);
     Console.print(sanitize(Net.http_post("127.0.0.1", async_port, "/echo/a", "b")), async_port > 0);
-    Console.print("closed", Str.len(sanitize(Net.http_post("127.0.0.1", 1, "/", ""))));
+    Console.print("closed", sanitize(Net.http_post("127.0.0.1", 1, "/", "")).len());
     7
 }
 fn serve_it() -> u64 uses { Net } { let r = build(); r.serve(0) }
@@ -365,7 +365,7 @@ reject ptr_order 'fn bad(p: Ptr) -> bool { p == p }' 3 'expected u64 or i64' -
 reject ptr_column 'table T { p: Ptr }' 2 'may not be the type' -
 reject vec_param 'extern fn take_vec(v: Vec<u64>) -> u64;' 2 'an external function takes only' -
 reject struct_result 'extern fn get_count() -> Count;' 2 'an external function returns only' -
-reject free_sig 'extern fn free(p: u64) -> unit;' 3 'another signature' FFI_ABI_MISMATCH
+reject free_sig 'extern fn free(p: u64);' 3 'another signature' FFI_ABI_MISMATCH
 reject malloc_sig 'extern fn malloc(n: i64) -> Ptr;' 3 'another signature' FFI_ABI_MISMATCH
 reject reserved 'extern fn axiom_str_len(s: str) -> u64;' 3 'the name of a symbol that the compiler defines' -
 reject twice 'extern fn res_open(id: u64) -> Ptr;' 3 'is defined twice' DUPLICATE_DEFINITION
@@ -391,7 +391,7 @@ reject take_arg "fn see(r: Res) { } fn bad() $fx { $open see(take r); }" 3 'take
 reject nested 'struct Holder { r: Res }' 3 'its own destructor' -
 reject no_effect 'fn bad() uses { Ffi } { let r = Res.new(1, "r"); }' 3 'needs an effect' UNDECLARED_EFFECT
 reject no_effect_unused 'fn bad() uses { Ffi } { Res.new(1, "r"); }' 3 'needs an effect' UNDECLARED_EFFECT
-reject arena_name "fn bad() $fx { let mut r = Res.new(1, \"r\"); arena { r.name = Str.concat(\"a\", \"b\"); } }" \
+reject arena_name "fn bad() $fx { let mut r = Res.new(1, \"r\"); arena { r.name = f\"a{1}\"; } }" \
     3 'would keep a str' ARENA_ESCAPE_VIOLATION
 
 reject drop_twice 'impl Drop for Res { fn drop(self) { } }' 2 'has two `impl Drop`' INVALID_DROP_IMPL

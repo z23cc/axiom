@@ -1167,12 +1167,7 @@ fn emit_result_arm(arm: u64, ty: u64, value: u64, index: u64) -> u64
     uses { State, AstNodes, Out }
 {
     if AstNodes[arm].b != 0 {
-        let slot = AstNodes[arm].e;
-        if AstNodes[arm].d != 0 {
-            emit_store_slot(slot, ty, value);
-        } else {
-            emit_store_slot(slot, variant_payload(ty, index), extract_member(ty, value, index));
-        }
+        emit_store_slot(AstNodes[arm].e, variant_payload(ty, index), extract_member(ty, value, index));
     }
     AstNodes[arm].a
 }
@@ -1553,8 +1548,6 @@ fn emit_expr(nid: u64) -> u64
         let mut no_expr = AstNodes[nid].c;
         if k == 193 {
             yes_expr = emit_result_arm(yes_expr, ty, value, 1);
-        } else if k == 152 && binds_option(nid) {
-            emit_store_slot(AstNodes[nid].e, ty, value);
         } else if k == 152 && AstNodes[nid].d != 0 {
             emit_store_slot(AstNodes[nid].e, option_payload(ty), extract_member(ty, value, 1));
         }
@@ -1968,7 +1961,7 @@ fn emit_block(blk: u64, outer: u64) -> bool
             let cell = emit_cell(AstNodes[nid].e, AstNodes[nid].f, key);
             if AstNodes[nid].a != 50 {
                 let before = emit_cast("load i64, ptr ", cell, "\n");
-                value = emit_arith(compound_operator(AstNodes[nid].a), before, value, AstNodes[nid].ty == 7);
+                value = emit_arith(AstNodes[nid].a - 300, before, value, AstNodes[nid].ty == 7);
             }
             Out.str("  store i64 ");
             emit_tmp(value);
