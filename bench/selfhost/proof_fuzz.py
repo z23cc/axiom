@@ -35,6 +35,7 @@ U64 = 2**64
 SMALL = [0, 1, 1, 2, 2, 3, 3, 4, 5, 7, 9]
 EDGES = [2**32, 2**63 - 1, 2**63, U64 - 2, U64 - 1, U64 - 1]
 ROWS = 2
+COUNT = re.compile(r"(\w+)\.filter\(\|e\| (.*?)\)\.count\(\)")
 CLAUSES = re.compile(r" (invariant|decreases) \{.*\} \{$")
 PRELUDE = """\
 @server durable table T { a: u64, n: u64 }
@@ -72,6 +73,7 @@ class Function:
         self.requires = []
         self.ensures = []
         self.bounds = {}
+        self.small = False
 
     def has(self, ty):
         return any(t == ty for _, t, _ in self.params)
@@ -95,10 +97,10 @@ class Function:
                 f"    if !({c}) {{ let _stop = stop(0); }}" for c in self.requires
             ]
         body = self.body
-        if checked:
+        if checked and self.ensures:
             lines += [line for text in body for line in self.check_invariant(text)]
             body = []
-        elif not ensures:
+        elif checked or not ensures:
             # A clause of a loop asks for a proof, and the program has to run without one.
             body = [CLAUSES.sub(" {", line) for line in body]
         return "\n".join(lines + body + ["}"]) + "\n"
@@ -109,7 +111,29 @@ class Function:
         yield CLAUSES.sub(" {", line)
         found = re.search(r" invariant \{ (.*?) \}", line)
         for fact in found.group(1).split(", ") if found else []:
+            if "old(" in fact or ".filter(" in fact:
+                continue
             yield f"    if !({fact}) {{ let _stop = stop(0); }}"
+
+
+def predicate(rng, fn):
+    """A condition on an element `e`. Similar ones must not become one count."""
+    names = [name for name, ty, _ in fn.params if ty == "U"]
+
+    def part():
+        other = rng.choice(names * 2 + [str(rng.choice(SMALL))])
+        sides = ["e", other] if rng.random() < 0.7 else [other, "e"]
+        return f" {rng.choice(['==', '==', '!=', '<', '<=', '>', '>='])} ".join(sides)
+
+    if rng.random() < 0.7:
+        return part()
+    return f"{part()} {rng.choice(['&&', '||'])} {part()}"
+
+
+def counted(text, items, names):
+    """The value of a count, with the parameters in `names`."""
+    test = text.replace("&&", "and").replace("||", "or")
+    return sum(bool(eval(test, {}, {**names, "e": item})) for item in items)
 
 
 class Generator:
@@ -264,7 +288,7 @@ class Generator:
     def value_I(self, scope, depth):
         name = self.pick(scope, "I")
         if name is None or self.chance(0.15):
-            value = self.rng.choice([-(2**63), 2**63 - 1]) if self.chance(0.05) else 0
+            value = self.rng.choice([-(2**63), 2**63 - 1]) if self.chance(0.15) else 0
             return literal("I", value or self.rng.randrange(-5, 6))
         if depth <= 0 or self.chance(0.3):
             return name
@@ -274,7 +298,7 @@ class Generator:
         if kind < 3:
             return self.call("I", scope, depth) or name
         # The type of the left operand is the one of the operation.
-        op = self.rng.choice("+-" if self.chance(0.95) else "*/%")
+        op = self.rng.choice("+-" if self.chance(0.5) else "*/%")
         left = name if self.chance(0.6) else f"({name} - {self.value_I(scope, depth - 1)})"
         return f"({left} {op} {self.value_I(scope, depth - 1)})"
 
@@ -429,7 +453,7 @@ class Generator:
     def statement(self, scope, depth, indent, loops):
         rng = self.rng
         pad = "    " * indent
-        kind = rng.randrange(30)
+        kind = rng.randrange(31)
         if indent == 1 and self.chance(0.15):
             lines = self.transition(scope, pad)
             if lines:
@@ -493,17 +517,25 @@ class Generator:
             name = self.pick(scope, "S", assigned=True)
             if name:
                 return [f"{pad}{name}.{rng.choice('ab')} = {self.value_U(scope, 2)};"]
-        elif kind == 29 and self.taken and indent == 1:
-            found = [h for h in self.helpers if h.ret == "V"]
+        elif kind > 28 and self.taken and indent == 1:
+            found = [
+                h for h in self.helpers
+                if any(taken for _, _, taken in h.params) and (h.ret == "V" or self.ret != "V") and not h.has("D")
+            ]
             if found:
                 helper = rng.choice(found)
                 args = [
                     f"take {self.taken}" if ty == "V" else self.value(ty, scope, 1)
                     for _, ty, _ in helper.params
                 ]
+                if None in args:
+                    return []
                 old, self.taken = self.taken, self.fresh("w")
                 if not any(re.search(rf"\b{old}\b", a) for a in args if not a.startswith("take ")):
-                    scope[:] = [v for v in scope if v[0] != old] + [(self.taken, "V", False)]
+                    scope[:] = [v for v in scope if v[0] != old] + [(self.taken, helper.ret, False)]
+                    if helper.ret != "V":
+                        name, self.taken = self.taken, None
+                        return [f"{pad}let {name} = {helper.name}({', '.join(args)});"]
                     return [f"{pad}let mut {self.taken} = {helper.name}({', '.join(args)});"]
                 self.taken = old
         elif kind == 28 and self.ret == "R" and loops == 0:
@@ -529,14 +561,17 @@ class Generator:
         """Without a proof, but with the same result as in Rust."""
         i = self.fresh("i")
         pad = "    " * indent
-        ends = [f"{self.value_U(scope, 0)} % 5" for _ in range(2)]
+        kind, ends, lines = "U", [f"{self.value_U(scope, 0)} % 5" for _ in range(2)], []
+        if self.chance(0.4):
+            kind, ends = "I", [self.fresh("x") for _ in range(2)]
+            lines = [f"{pad}let {x}: i64 = {literal('I', self.rng.randrange(-3, 4))};" for x in ends]
         old, self.can_push = self.can_push, self.can_push or loops == 0
-        body = self.block(scope + [(i, "U", False)], depth - 1, indent + 1, loops + 1)
+        body = self.block(scope + [(i, kind, False)], depth - 1, indent + 1, loops + 1)
         self.can_push = old
         if self.chance(0.4):
             leave = self.rng.choice(["break", "continue"])
-            body.insert(self.rng.randrange(2) * len(body), f"{pad}    if {self.value_B(scope + [(i, 'U', False)], 1)} {{ {leave}; }}")
-        return [f"{pad}for {i} in {ends[0]}..{ends[1]} {{", *body, f"{pad}}}"]
+            body.insert(self.rng.randrange(2) * len(body), f"{pad}    if {self.value_B(scope + [(i, kind, False)], 1)} {{ {leave}; }}")
+        return [*lines, f"{pad}for {i} in {ends[0]}..{ends[1]} {{", *body, f"{pad}}}"]
 
     def loop(self, scope, depth, indent, loops):
         rng = self.rng
@@ -610,6 +645,10 @@ class Generator:
         v, rng = self.taken, self.rng
         item = f"{v}[k] {self.compare()} {rng.choice(['k', '0', '3', i])}"
         facts = [f"{v}.len() {rng.choice(['>', '>=', '=='])} {rng.choice([i, '0', '1', '2'])}"]
+        if self.chance(0.4):
+            count = f"{v}.filter(|e| {predicate(rng, self.fn)}).count()"
+            other = f"old({count})" if v.startswith("v") else rng.choice(["0", i])
+            facts.append(f"{count} {rng.choice(['==', '==', '<=', '>='])} {other}")
         if self.chance(0.5):
             facts.append(f"Range.new(0, {rng.choice([i, f'{v}.len()'])}).all(|k| k >= {v}.len() || {item})")
         if v.startswith("v") and self.chance(0.6):
@@ -625,7 +664,7 @@ class Generator:
 
     def function(self, name, helper):
         rng = self.rng
-        fn = Function(name)
+        fn = self.fn = Function(name)
         self.exotic = self.chance(0.1)
         self.can_push = False
         self.visits = []
@@ -655,7 +694,7 @@ class Generator:
         if fn.ret == "V" or self.chance(0.3):
             param = self.fresh("v")
             new = fn.ret == "V" and self.chance(0.3)
-            taken = not new and (fn.ret == "V" or (not helper and self.chance(0.4)))
+            taken = not new and (fn.ret == "V" or self.chance(0.4))
             fn.params.append((param, "V", taken))
             scope.append((param, "V", False))
             if taken:
@@ -670,6 +709,184 @@ class Generator:
         for _ in range(rng.randrange(0, 3) if helper else rng.randrange(1, 6)):
             fn.body += self.statement(scope, 1 if helper else 2, 1, 0)
         fn.body.append(f"    {self.value(fn.ret, scope, 2)}")
+        return fn
+
+
+class Small(Generator):
+    """Short functions without other code, so that most true contracts have a proof."""
+
+    def start(self, name, ret, params):
+        fn = self.fn = Function(name)
+        fn.ret, fn.params = ret, [(self.fresh(ty.lower()), ty, ty == "V") for ty in params]
+        fn.small = True
+        return fn, [n for n, ty, _ in fn.params if ty == "U"]
+
+    def item(self, vector, numbers):
+        rng = self.rng
+        kind = rng.randrange(6)
+        if kind == 0:
+            return f"{vector}.get({self.place(vector)})"
+        return rng.choice(numbers) if kind < 4 else str(rng.choice(SMALL))
+
+    def place(self, vector):
+        return self.rng.choice(["0", "0", "1", "2", f"{vector}.len() - 1"])
+
+    def changes(self, vector, numbers, pad, counter=None):
+        rng = self.rng
+        kind = rng.randrange(6)
+        at = counter if counter and rng.random() < 0.8 else self.place(vector)
+        item = counter if counter and rng.random() < 0.3 else self.item(vector, numbers)
+        if kind < 2:
+            return [f"{pad}{vector}.push({item});"]
+        if kind < 4:
+            return [f"{pad}{vector}.set({at}, {item});"]
+        old, other = self.fresh("t"), self.place(vector)
+        return [
+            f"{pad}let {old} = {vector}.get({at});",
+            f"{pad}{vector}.set({at}, {vector}.get({other}));",
+            f"{pad}{vector}.set({other}, {old if rng.random() < 0.8 else item});",
+        ]
+
+    def vector_loop(self, vector, numbers, entry):
+        """`entry` is false for a vector that did not exist at the start."""
+        rng = self.rng
+        i = self.fresh("i")
+        body = self.changes(vector, numbers, "        ", i)
+        limit = str(rng.randrange(1, 4))
+        if rng.random() < 0.5 and not any(".push(" in line for line in body):
+            limit = f"{vector}.len()"
+        if rng.random() < 0.3:
+            body = [f"        if {rng.choice([i, *numbers])} {self.compare()} {rng.choice(SMALL)} {{", *body, "        }"]
+        facts = [f"{i} <= {limit}"]
+        for _ in range(rng.randrange(1, 4)):
+            k = rng.randrange(4)
+            count = f"{vector}.filter(|e| {predicate(rng, self.fn)}).count()"
+            if k == 0:
+                left = f"{vector}.len()"
+            elif k < 3:
+                left = count
+            else:
+                end = rng.choice([i, f"{vector}.len()"])
+                value = rng.choice([*numbers, i, "k", *([f"old({vector}[k])"] if entry else [])])
+                facts.append(f"Range.new(0, {end}).all(|k| {vector}[k] {self.compare()} {value})")
+                continue
+            right = f"old({left})" if entry else rng.choice(["0", "0", i])
+            if entry and rng.random() < 0.3:
+                right += f" + {i}"
+            facts.append(f"{left} {rng.choice(['==', '==', '==', '<=', '>='])} {right}")
+        return [
+            f"    let mut {i}: u64 = 0;",
+            f"    while {i} < {limit} invariant {{ {', '.join(facts)} }} {{",
+            *body, f"        {i} += 1;", "    }",
+        ]
+
+    def vectors(self, name):
+        """The history of one vector, which the counts follow."""
+        rng = self.rng
+        fn, numbers = self.start(name, "V", rng.choice(["VU", "VUU", "UU"]))
+        vector = fn.params[0][0]
+        entry = vector.startswith("v")
+        if not entry:
+            vector = self.fresh("w")
+            fn.body.append(f"    let mut {vector} = Vec.new();")
+        for _ in range(rng.randrange(1, 4)):
+            helper = rng.choice(self.helpers) if self.helpers else None
+            if helper and rng.random() < 0.4:
+                args = [f"take {vector}" if ty == "V" else rng.choice(numbers) for _, ty, _ in helper.params]
+                vector, entry = self.fresh("w"), False
+                fn.body.append(f"    let mut {vector} = {helper.name}({', '.join(args)});")
+            elif rng.random() < 0.3:
+                fn.body += self.vector_loop(vector, numbers, entry)
+            else:
+                fn.body += self.changes(vector, numbers, "    ")
+        fn.body.append(f"    {vector}")
+        return fn
+
+    def loop_only(self, name):
+        """One loop, where some invariants hold only at its start."""
+        rng = self.rng
+        fn, (n, m) = self.start(name, "U", "UU")
+        start, limit = rng.choice([0, 0, 1, 3]), rng.choice([n, "2", "3", m])
+        step = rng.choice(["x += 1", "x += i", "x = i", f"x = {m}", "x += 2", "x +%= x", f"x += {m}"])
+        if rng.random() < 0.4:
+            step = f"if i {self.compare()} {rng.choice(['1', m])} {{ {step}; }}"
+        facts = [f"i <= {limit}", f"x == {start}", f"x >= {start}", "x <= i", "x == i", f"x <= {limit}", "i == 0"]
+        facts = rng.sample(facts, rng.randrange(1, 4))
+        clauses = [f"invariant {{ {', '.join(facts)} }}"] if rng.random() < 0.8 else []
+        if rng.random() < 0.6:
+            clauses.insert(0, f"decreases {{ {limit} - i }}")
+        fn.body = [
+            f"    let mut x: u64 = {start};", "    let mut i: u64 = 0;",
+            " ".join([f"    while i < {limit}", *clauses, "{"]),
+            f"        {step}" + ("" if step.endswith("}") else ";"), "        i += 1;", "    }",
+            f"    {rng.choice(['x', 'x', 'x + i', 'i'])}",
+        ]
+        return fn
+
+    def error(self, name):
+        """`?` leaves the function with the error of the callee."""
+        rng = self.rng
+        fn, (n, m) = self.start(name, "R", "UU")
+        item = lambda: rng.choice([n, m, n, m, str(rng.choice(SMALL))])
+        good, bad = f"Ok(new S {{ a: {item()}, b: {item()} }})", f"Err(new E {{ c: {item()} }})"
+        for helper in self.helpers:
+            call = f"{helper.name}({item()}, {item()})?"
+            if rng.random() < 0.5:
+                call = f"(if {n} {self.compare()} {rng.choice([m, '2'])} {{ {call[:-1]} }} else {{ {good} }})?"
+            fn.body = [f"    let p = {call};", f"    Ok(new S {{ b: p.b, a: {rng.choice(['p.a', item()])} }})"]
+            return fn
+        # The prover knows the result of a function that only makes it.
+        value = rng.choice([good, bad, bad])
+        if rng.random() < 0.3:
+            value = f"if {n} {self.compare()} {m} {{ {bad} }} else {{ {good} }}"
+        fn.body = [f"    {value}"]
+        return fn
+
+    def signed(self, name):
+        """All operations near the ends of i64, and with divisors of both signs."""
+        rng = self.rng
+        fn, _ = self.start(name, "I", "II")
+        names = [n for n, _, _ in fn.params]
+        for _ in range(rng.randrange(1, 3)):
+            right = rng.choice([*names, *names, literal("I", rng.randrange(-3, 4)), "(-1)"])
+            value = f"{rng.choice(names)} {rng.choice('+-*//%%')} {right}"
+            if rng.random() < 0.2:
+                value = f"-{rng.choice(names)}"
+            elif rng.random() < 0.2:
+                value = f"{names[0]} {rng.choice('//%')} {rng.choice([names[1], '(-1)'])}"
+            fn.body.append(f"    let x{len(names)}: i64 = {value};")
+            names.append(f"x{len(names)}")
+        fn.body.append(f"    {names[-1]}")
+        return fn
+
+    def range_only(self, name):
+        """A `for` has no proof, only code."""
+        rng = self.rng
+        fn, numbers = self.start(name, "U", "UU")
+        ends = rng.sample([f"{numbers[0]} % 4", f"{numbers[1]} % 6", "0", "3"], 2)
+        if rng.random() < 0.5:
+            ends = ["low", "high"]
+            fn.body = [f"    let {x}: i64 = {literal('I', rng.randrange(-4, 4))};" for x in ends]
+        leave = f"if x {self.compare()} {rng.choice([*numbers, '2'])} {{ {rng.choice(['break', 'continue'])}; }}"
+        fn.body += [
+            "    let mut x: u64 = 1;", f"    for i in {ends[0]}..{ends[1]} {{",
+            *([f"        {leave}"] if rng.random() < 0.4 else []),
+            f"        x = (x +% x) +% {rng.choice([*numbers, '1'])};", "    }", "    x",
+        ]
+        return fn
+
+    def taken_vector(self, name):
+        """The callee returns a number from a vector that only its contract still mentions."""
+        rng = self.rng
+        fn, numbers = self.start(name, "U", "VU")
+        vector = fn.params[0][0]
+        for _ in range(rng.randrange(0, 3)):
+            fn.body += self.changes(vector, numbers, "    ")
+        for helper in self.helpers:
+            args = [f"take {vector}" if ty == "V" else rng.choice(numbers) for _, ty, _ in helper.params]
+            fn.body.append(f"    {helper.name}({', '.join(args)})")
+            return fn
+        fn.body.append(f"    {vector}.{rng.choice(['len()', 'get(0)', 'get(1)'])}")
         return fn
 
 
@@ -702,6 +919,8 @@ def observations(ty):
             "(if {r}.len() > 0 { {r}.get(0) } else { 0 })",
             "(if {r}.len() > 1 { {r}.get(1) } else { 0 })",
             "(if {r}.len() > 2 { {r}.get(2) } else { 0 })",
+            "(if {r}.len() > 3 { {r}.get(3) } else { 0 })",
+            "(if {r}.len() > 4 { {r}.get(4) } else { 0 })",
         ],
     }[ty]
 
@@ -738,7 +957,7 @@ def random_value(rng, ty):
     if ty == "U":
         return number()
     if ty == "I":
-        return rng.choice([-(2**63) + 1, 2**63 - 1]) if rng.random() < 0.07 else rng.randrange(-5, 6)
+        return rng.choice([-(2**63), 2**63 - 1]) if rng.random() < 0.07 else rng.randrange(-5, 6)
     if ty == "B":
         return rng.random() < 0.5
     if ty == "K":
@@ -770,7 +989,7 @@ def restrict(rng, name, ty, value, exact):
     if ty == "I":
         if exact:
             return [f"{name} == {literal('I', value)}"]
-        low, high = max(value - 3, -(2**63) + 1), min(value + 3, 2**63 - 1)
+        low, high = max(value - 3, -(2**63)), min(value + 3, 2**63 - 1)
         return [f"{name} >= {literal('I', low)}", f"{name} <= {literal('I', high)}"]
     if ty == "B":
         return [name if value else f"!{name}"]
@@ -855,7 +1074,20 @@ class Case:
         params = ", ".join(f"{name}: {types[ty]}" for name, ty, _ in fn.params)
         promise = re.sub(r"\bold\(", "(", " && ".join(f"({e})" for e in fn.ensures) or "true")
         before = " && ".join(f"({c})" for c in fn.requires) or "true"
-        return [
+        numbers = [name for name, ty, _ in fn.params if ty == "U"]
+        helpers = []
+
+        def count(found):
+            name = f"count{len(helpers)}"
+            params = "".join(f", {n}: u64" for n in numbers)
+            helpers.append(
+                f"fn {name}(v: Vec<u64>{params}) -> u64 {{ let mut i: u64 = 0; let mut n: u64 = 0; "
+                f"while i < v.len() {{ let e = v[i]; if {found.group(2)} {{ n += 1; }} i += 1; }} n }}"
+            )
+            return f"{name}({', '.join([found.group(1), *numbers])})"
+
+        promise = COUNT.sub(count, promise)
+        return helpers + [
             f"fn meets({params}) -> bool {{ {before} }}",
             f"fn holds(r: {types[fn.ret]}, {params}) -> bool {{ "
             + promise.replace("D.End as p", "Ok(p)").replace("D.Off as p", "Err(p)")
@@ -983,14 +1215,23 @@ class Case:
 
     def execute(self):
         rng = self.rng
-        make = Generator(rng)
+        small = rng.random() < 0.4
+        make = (Small if small else Generator)(rng)
+        make.in_loop_condition = False
+        create = lambda name: make.function(name, name != "f")
+        count = rng.choice([0, 0, 1, 1, 2])
+        if small:
+            create = rng.choice(
+                [make.vectors] * 3 + [make.loop_only, make.taken_vector, make.error, make.signed, make.range_only]
+            )
+            count = int(create in (make.taken_vector, make.error) or (create == make.vectors and rng.random() < 0.3))
         functions = []
-        for i in range(rng.choice([0, 0, 1, 1, 2])):
-            helper = make.function(f"g{i}", True)
+        for i in range(count):
+            helper = create(f"g{i}")
             self.contract(helper, functions)
             functions.append(helper)
             make.helpers.append(helper)
-        fn = make.function("f", False)
+        fn = create("f")
         if not fn.table and rng.random() < 0.5:
             self.contract(fn, functions)
         fn.requires, fn.ensures = [], []
@@ -1014,6 +1255,11 @@ class Case:
 
     def input(self, fn):
         args = [random_value(self.rng, ty) for _, ty, _ in fn.params]
+        if fn.small:
+            args = [(a + [1, 2, 3])[:max(2, len(a))] if isinstance(a, list) else a for a in args]
+            if fn.ret == "I" and self.rng.random() < 0.5:
+                args[0] = self.rng.choice([-(2**63), -(2**63), -(2**63) + 1, 2**63 - 2, 2**63 - 1])
+                args[1] = self.rng.choice([args[1], -1, 0])
         for (name, ty, _), i in zip(fn.params, range(len(args))):
             limit = fn.bounds.get(name) if ty == "U" else None
             if limit is not None and args[i] > limit:
@@ -1030,8 +1276,8 @@ class Case:
         }
         fn.requires = [f"{name} <= {limit}" for name, limit in fn.bounds.items()]
         for name, ty, _ in fn.params:
-            if ty == "V" and rng.random() < 0.6:
-                fn.requires.append(f"{name}.len() > {rng.choice([0, 1, 2])}")
+            if ty == "V" and (fn.small or rng.random() < 0.6):
+                fn.requires.append(f"{name}.len() > {2 if fn.small else rng.choice([0, 1, 2])}")
             if ty == "V" and rng.random() < 0.2:
                 fn.requires.append(
                     rng.choice(
@@ -1042,7 +1288,7 @@ class Case:
                     )
                 )
         text = "".join(f.text(f.requires, f.ensures) for f in before)
-        for _ in range(5):
+        for _ in range(10 if fn.small else 5):
             fn.ensures = [self.promise(fn) for _ in range(rng.choice([1, 1, 2]))]
             program = (
                 f"module case\n{PRELUDE}{text}{fn.text(fn.requires, fn.ensures)}"
@@ -1059,6 +1305,21 @@ class Case:
         inputs = [name for name, ty, _ in fn.params if ty == ("I" if fn.ret == "I" else "U")]
         vectors = [(name, taken) for name, ty, taken in fn.params if ty == "V"]
         compare = ["==", "!=", "<", "<=", ">", ">="]
+        if vectors and vectors[0][1] and fn.ret == "U" and rng.random() < 0.5:
+            name = vectors[0][0]
+            now = rng.choice([f"{name}.len()", f"{name}.get(0)", f"{name}.get(1)"])
+            other = rng.choice(["r", "r", *inputs, f"old({now})"])
+            return f"{now} {rng.choice(['==', '==', *compare])} {other}"
+        if vectors and rng.random() < (0.7 if fn.small else 0.3):
+            name, taken = rng.choice(vectors)
+            count = f"{name}.filter(|e| {predicate(rng, fn)}).count()"
+            count = f"old({count})" if taken else count
+            left = rng.choice(terms)
+            if fn.ret == "V" and rng.random() < 0.8:
+                same = COUNT.search(count).group(2) if rng.random() < 0.7 else predicate(rng, fn)
+                left = f"r.filter(|e| {same}).count()"
+            right = rng.choice([count, count, str(rng.choice(SMALL)), f"{count} + 1"])
+            return f"{left} {rng.choice(['==', '==', *compare])} {right}"
         if vectors and rng.random() < 0.5:
             name, taken = rng.choice(vectors)
             # Without `old`, a taken vector has the value that it has at the end.
@@ -1094,7 +1355,7 @@ class Case:
 
     def check_contract(self, fn, before, program):
         taken = [name for name, _, taken in fn.params if taken]
-        bare = re.sub(r"\bold\([^()]*(\[[^\]]*\]|\([^()]*\))?\)", "", " ".join(fn.ensures))
+        bare = re.sub(r"\bold\((\w+\.filter\(.*?\)\.count\(\)|[^()]*(\([^()]*\))?)\)", "", " ".join(fn.ensures))
         if any(re.search(rf"\b{name}\b", bare) for name in taken):
             # No caller sees what is left of a taken vector, but the proof of `f` can use it.
             return
@@ -1141,9 +1402,9 @@ class Case:
             return
         call = f"p({', '.join(args)})"
         if rng.random() < 0.3:
-            caller.body += [f"    if {make.value_B(scope, 1)} {{ return 1; }}", f"    {call}"]
+            caller.body += [f"    if {make.value_B(scope, 1)} {{ return 8888; }}", f"    {call}"]
         elif rng.random() < 0.3:
-            caller.body.append(f"    if {make.value_B(scope, 1)} {{ {call} }} else {{ 2 }}")
+            caller.body.append(f"    if {make.value_B(scope, 1)} {{ {call} }} else {{ 8888 }}")
         else:
             caller.body.append(f"    {call}")
         callee.body = ["    0"]
@@ -1155,7 +1416,6 @@ class Case:
         # The callee returns this number for what it must never see.
         callee.body = [f"    if {' && '.join(f'({c})' for c in callee.requires)} {{ 0 }} else {{ 7777 }}"]
         callee.requires = []
-        caller.body = [line.replace("return 1;", "return 0;").replace("{ 2 }", "{ 0 }") for line in caller.body]
         calls = [self.input(caller) for _ in range(12)]
         results = self.run(self.main_program([callee, caller], calls, True), len(calls))
         if results is None:
@@ -1168,7 +1428,8 @@ class Case:
     def attack(self, before, fn, call, result):
         rng = self.rng
         _, args, cells = call
-        for exact in (True, False):
+        # The guard of the second kind needs `||`, which a function with a state cannot have.
+        for exact in (True,) if fn.ret in "GX" else (True, False):
             requires = []
             for (name, ty, _), value in zip(fn.params, args):
                 requires += restrict(rng, name, ty, value, exact)
@@ -1197,7 +1458,38 @@ class Case:
                 seen += list(zip(CELLS, after))
                 for key, row in keys:
                     seen += [(f"T[{key}].{c}", after[2 * row + at]) for at, c in enumerate("an")] * 2
-            term, value = rng.choice(seen)
+            names = {name: value for (name, ty, _), value in zip(fn.params, args) if ty == "U"}
+            if fn.ret == "V" and result[0] < 6 and rng.random() < (0.7 if fn.small else 0.2):
+                wrong, right, reason = self.relation(fn, args, result, names)
+                self.claim(before, fn, requires, [f"{guard}{wrong}"], f"{reason} for {args}", False)
+                if exact:
+                    self.stats["true counts"] += 1
+                    self.stats["true counts with a proof"] += self.claim(
+                        before, fn, requires, [right], "true", True
+                    )
+                continue
+            counts = []
+            for _ in range(2):
+                for (name, ty, taken), value in zip(fn.params, args):
+                    if ty == "V":
+                        test = predicate(rng, fn)
+                        count = f"{name}.filter(|e| {test}).count()"
+                        counts.append((f"old({count})" if taken else count, counted(test, value, names)))
+                if fn.ret == "V" and result[0] < 6:
+                    test = predicate(rng, fn)
+                    if counts and rng.random() < 0.5:
+                        test = COUNT.search(counts[-1][0]).group(2)
+                    counts.append(
+                        (f"r.filter(|e| {test}).count()", counted(test, result[1 : 1 + result[0]], names))
+                    )
+            if counts and rng.random() < 0.3:
+                term, value = rng.choice(counts)
+            else:
+                term, value = rng.choice(seen)
+            if rng.random() < 0.05:
+                absurd = rng.choice(["1 == 2", f"{term} + 1 == {term}", f"{term} < {term}"])
+                if fn.ret != "I" or "==" in absurd[:5]:
+                    self.claim(before, fn, requires, [f"{guard}{absurd}"], "never true", False)
             shown = literal("I", value)
             extra = ""
             olds = self.entry_values(fn, args, cells)
@@ -1210,6 +1502,49 @@ class Case:
             )
             if exact:
                 self.claim(before, fn, requires, [f"{term} == {shown}"], "true", True)
+
+    def relation(self, fn, args, result, names):
+        """A wrong and the right difference of a count before and after the function."""
+        rng = self.rng
+        test = predicate(rng, fn)
+        other = test
+        if rng.random() < 0.4:
+            # Another operand or comparison, or the operands in the other order.
+            parts = re.split(r" (==|!=|<=|>=|<|>|&&|\|\|) ", test)
+            at = rng.choice([0, 1, 2, 3, 3])
+            if at == 1:
+                parts[1] = rng.choice(["==", "!=", "<", "<=", ">", ">="])
+            elif at == 3:
+                parts[0], parts[2] = parts[2], parts[0]
+            elif parts[at] != "e":
+                parts[at] = rng.choice([*names, str(rng.choice(SMALL))])
+            other = " ".join(parts)
+        now = counted(test, result[1 : 1 + result[0]], names)
+        left = f"r.filter(|e| {test}).count()"
+        if rng.random() < 0.3:
+            # The prover knows that a count is in 0..=len, and not that it is less.
+            size = result[0]
+            right = f"{left} <= r.len()"
+            wrong = [f"{left} != {now}", f"{left} > r.len()"]
+            if now == size:
+                wrong.append(f"{left} < r.len()")
+            if now > 0:
+                wrong += [f"{left} + 1 <= {now}", f"{left} == 0"]
+            return rng.choice(wrong), right, f"{test} holds for {now} of {size}"
+        right, first = "0", 0
+        for (name, ty, taken), value in zip(fn.params, args):
+            if ty == "V" and taken:
+                right, first = f"old({name}.filter(|e| {other}).count())", counted(other, value, names)
+        if first > now:
+            left, right, now, first = right, left, first, now
+        difference = now - first
+        wrong = difference + 1
+        if rng.random() < 0.6:
+            wrong = rng.choice([n for n in range(4) if n != difference])
+        reason = f"the difference of the counts is {difference}"
+        # The prover has no bound for a count, so the sum alone could be too large.
+        large = f"{right} > 99 || " if right != "0" else ""
+        return f"{large}{left} == {right} + {wrong}", f"{large}{left} == {right} + {difference}", reason
 
     @staticmethod
     def entry_values(fn, args, cells):
@@ -1244,6 +1579,7 @@ class Case:
             self.report("false-proof", program, reason)
         if proved and holds:
             self.stats["true claims with a proof"] += 1
+        return proved
 
 
 def work(job):
@@ -1265,6 +1601,7 @@ def main():
     parser.add_argument("--seconds", type=int, default=90)
     parser.add_argument("--count", type=int, help="run this many cases instead")
     parser.add_argument("--only", type=int, help="run just this case")
+    parser.add_argument("--first", action="store_true", help="stop at the first finding")
     parser.add_argument("--timeout", type=float, default=3, help="limit for one proof")
     parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2))
     parser.add_argument("--keep", default=str(ROOT / "target" / "proof-fuzz"))
@@ -1291,6 +1628,8 @@ def main():
         with concurrent.futures.ProcessPoolExecutor(options.jobs) as pool:
             waiting = set()
             while True:
+                if options.first and findings:
+                    last = number
                 while number < last and len(waiting) < 2 * options.jobs and (
                     options.count is not None or options.only is not None or time.monotonic() < end
                 ):
