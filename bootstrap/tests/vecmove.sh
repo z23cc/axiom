@@ -250,6 +250,7 @@ both='fn both(mut a: Vec<u64>, b: Vec<u64>) -> u64 { a.push(1); b.len() }'
 reject mut_shared "$both fn f() -> u64 { let mut v = [1]; both(mut v, v) }" 3 "$alias" MVS_ALIASING_VIOLATION
 reject shared_mut 'fn b(a: Vec<u64>, mut b: Vec<u64>) -> u64 { b.push(1); a.len() }
 fn f() -> u64 { let mut v = [1]; b(v, mut v) }' 3 "$alias" MVS_ALIASING_VIOLATION
+reject mut_pop 'fn f() -> u64 { let mut v = [1]; grow(mut v, v.pop()) }' 3 "$alias" MVS_ALIASING_VIOLATION
 reject mut_mut 'fn b(mut a: Vec<u64>, mut b: Vec<u64>) { b.push(1); a.push(1); }
 fn f() { let mut v = [1]; b(mut v, mut v); }' 3 "$alias" MVS_ALIASING_VIOLATION
 reject shared_take 'fn b(a: Vec<u64>, n: u64) -> u64 { a.len() + n }
@@ -348,7 +349,7 @@ proof() {
 }
 owned='fn f(take v: Vec<u64>, x: u64) -> u64 requires { v.len() > 1, v.get(0) == 3 } ensures'
 lent='fn f(mut v: Vec<u64>, x: u64) requires { v.len() > 0 } ensures'
-proof proved "$owned |r| { r == x } { let w = put(take v, 4); let u = put(take w, x); u.get(0) }"
+proof proved "$owned |r| { r == x } { let w = put(take v, 4); let u = put(take w, x); u[0] }"
 proof proved "$owned |r| { r == old(v[1]) } { let t = v.get(1); v.set(1, x); v.set(0, v.get(1)); t }"
 proof proved "$owned |r| { r == old(v.len()) } { let w = put(take put(take v, 1), 2); w.len() }"
 proof proved "$lent { v.get(0) == x, v.len() == old(v.len()) } { if x > 3 { v.set(0, x) } else { v.set(0, x); } }"
@@ -364,6 +365,8 @@ proof false "$owned |r| { r == old(v.get(0)) } { v.set(0, x); v.get(0) }"
 proof false 'fn f(mut v: Vec<u64>, i: u64) requires { v.len() > 0 } ensures { v.len() > 0 } { v.set(i, 1); }'
 proof false 'fn f(take v: Vec<u64>) -> Vec<u64> ensures |r| { r.get(0) == old(v.get(0)) } { v }'
 proof false 'fn f(take v: Vec<u64>, i: u64) -> Vec<u64> ensures |r| { old(v.get(i)) == r.get(i) || i < 3 } { v }'
+proof false 'fn f(take v: Vec<u64>) -> Vec<u64> requires { v.len() > 0 }
+    ensures |r| { Range.new(0, r.len()).all(|i| r[i] == old(v[i])) } { v.set(0, 3); v }'
 proof false 'fn f(take v: Vec<u64>) requires { v.len() > 0 } ensures { true } { v.set(0, v.get(0) + 1); }'
 
 # A caller knows the contract of its callee, not what the callee leaves in a vector that it took.
@@ -388,6 +391,8 @@ fn f(take v: Vec<u64>) -> u64 requires { v.len() > 0 } { let _n = v.pop(); let w
 strict 0 'VERIFY OK' 'fn main() -> u64 { let v = [1, 2]; let w = put(take v, 1); let u = put(take [3], 2); w.len() + u.len() }' 0
 
 reject old_result 'fn f(take v: Vec<u64>) -> Vec<u64> ensures |r| { r.len() == old(r.len()) } { v }' \
+    3 'did not exist at the start' OLD_OF_LOCAL
+reject old_range 'fn f(take v: Vec<u64>) -> Vec<u64> ensures |r| { Range.new(0, r.len()).all(|i| r[i] == old(r[i])) } { v }' \
     3 'did not exist at the start' OLD_OF_LOCAL
 reject old_body 'fn f(x: u64) -> u64 { old(x) }' 2 '`old` outside of `ensures`' OLD_OUTSIDE_CONTRACT
 reject old_requires 'fn f(x: u64) -> u64 requires { old(x) > 1 } { x }' 2 '`old` outside of `ensures`' accepted

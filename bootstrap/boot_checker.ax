@@ -529,7 +529,7 @@ fn check_vector_arg(arg: u64, mode: u64)
 // The callee reads a borrowed vector after all arguments have been evaluated, so no later argument
 // may change or move it. The nodes after an argument and before the call belong to the later ones.
 fn check_aliases(call: u64)
-    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Methods, AstNodes, ListItems, Io, Out, Console }
 {
     let mut cur = AstNodes[call].b;
     while cur != 0 {
@@ -539,8 +539,11 @@ fn check_aliases(call: u64)
             let mut n = arg + 1;
             while n < call {
                 let other = AstNodes[n].kind;
-                if AstNodes[n].ty == 5 && AstNodes[n].e == AstNodes[arg].e
-                    && (other == 124 || other == 251 || (k == 251 && other == 2)) {
+                let moves = AstNodes[n].ty == 5 && AstNodes[n].e == AstNodes[arg].e
+                    && (other == 124 || other == 251 || (k == 251 && other == 2));
+                let pops = k == 251 && other == 7 && AstNodes[n].d == 2 && AstNodes[n].f == AstNodes[arg].e
+                    && Methods[AstNodes[n].e].receiver == 2;
+                if moves || pops {
                     refuse_name(AstNodes[n].tok, "", " is also an earlier argument of this call, which changes or moves it");
                 }
                 n += 1;
@@ -2440,11 +2443,10 @@ fn expr_type(nid: u64) -> u64
     }
     if k == 22 {
         check_type(tok, SymTab[sy].ty, 5);
-        if contract_vector(sy) {
-            AstNodes[nid].kind = 113;
-        } else if State[0].pure_ctx != 0 {
+        if State[0].pure_ctx != 0 && !contract_vector(sy) {
             refuse(tok, "only Vec<u64> parameters can be indexed in a contract or range query");
         }
+        AstNodes[nid].kind = 113;
         check_expr_type(AstNodes[nid].b, 2);
         check_vector_live(tok, sy);
         return 2;
