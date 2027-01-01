@@ -859,14 +859,22 @@ fn hoisting_rewrites_both_sums_when_one_seeds_the_next() {
 
 #[test]
 fn a_key_is_looked_up_again_only_after_a_change() {
-    for (body, lookups) in [
-        ("m.get_or(k, 5)", 1),
-        ("m[k]", 1),
-        ("if m.has(k) { m[k] } else { 0 }", 1),
-        ("let a = m.get_or(k, 5); let b = m.get_or(k, 6); a +% b", 1),
-        ("if m.has(k) { m.remove(k); } m.get_or(k, 0)", 2),
-        ("let a = m.get_or(k, 5); m[k +% 1] = 2; a +% m[k]", 2),
-        ("m.get_or(k, 0) +% m.get_or(k +% 1, 0)", 2),
+    for (body, lookups, sets) in [
+        ("m.get_or(k, 5)", 1, 1),
+        ("m[k]", 1, 1),
+        ("if m.has(k) { m[k] } else { 0 }", 1, 1),
+        (
+            "let a = m.get_or(k, 5); let b = m.get_or(k, 6); a +% b",
+            1,
+            1,
+        ),
+        ("if m.has(k) { m.remove(k); } m.get_or(k, 0)", 2, 1),
+        ("let a = m.get_or(k, 5); m[k +% 1] = 2; a +% m[k]", 2, 2),
+        ("let a = m[k] / n; (a % n) +% m[k]", 1, 1),
+        ("m[k] += n; m[k] /= n; m[k]", 1, 1),
+        ("let a = m.get_or(k, 5); m[k] = a +% 1; a", 1, 2),
+        ("let a = m[k]; m.remove(k); m[k] = a; a", 1, 2),
+        ("m.get_or(k, 0) +% m.get_or(k +% 1, 0)", 2, 1),
     ] {
         for key in ["u64", "str"] {
             let body = if key == "str" {
@@ -880,10 +888,13 @@ fn a_key_is_looked_up_again_only_after_a_change() {
             let mut ssa = lower_first(&source);
             ssa.run_full_ssa_pipeline();
             ssa.verify_ssa().unwrap();
-            let found = instructions(&ssa)
-                .filter(|i| matches!(&i.op, SsaOp::RuntimeCall { callee, .. } if callee.ends_with("map_at")))
-                .count();
-            assert_eq!(found, lookups, "{source}\n{}", ssa.dump());
+            let calls = |name: &str| {
+                instructions(&ssa)
+                    .filter(|i| matches!(&i.op, SsaOp::RuntimeCall { callee, .. } if callee.ends_with(name)))
+                    .count()
+            };
+            let found = (calls("map_at"), calls("map_set"));
+            assert_eq!(found, (lookups, sets), "{source}\n{}", ssa.dump());
         }
     }
 }

@@ -180,11 +180,15 @@ fn main() -> u64 {{
 }
 
 fn faults_without_the_key(source: &str) {
+    faults(source, 102, "the key is not in the map");
+}
+
+fn faults(source: &str, exit: i32, reason: &str) {
     for args in ALL {
-        let exit = if args[0] == "run" { 1 } else { 102 };
+        let exit = if args[0] == "run" { 1 } else { exit };
         let (out, err) = support::cli(source, args, exit);
         assert!(
-            format!("{out}{err}").contains("the key is not in the map"),
+            format!("{out}{err}").replace('_', " ").contains(reason),
             "{args:?}: {source}\n{out}{err}"
         );
     }
@@ -243,6 +247,36 @@ fn main() -> u64 {
     total + sum(m, 420)
 }";
     for_each_key(source, |source| agree(source, 19394770));
+}
+
+#[test]
+fn a_changed_entry_is_written_where_it_was_found() {
+    let source = "module m
+fn grow(mut m: Map<KEY, u64>) -> u64 { for i in 50..400 { m[key(i)] = i; } 3 }
+fn cut(mut m: Map<KEY, u64>, k: KEY) -> u64 { m.remove(k); 9 }
+fn main() -> u64 {
+    let mut m = Map<KEY, u64>.new();
+    let k = key(1);
+    let missing = m.get_or(k, 5);
+    m[k] = missing;
+    m[k] += 7; m[k] *= 4; m[k] /= 3; m[k] %= 10;
+    let half = m[k] / 2 + m[k];
+    m[k] += grow(mut m);
+    let moved = m[k];
+    m[k] = m[k] + cut(mut m, k);
+    half * 100000 + moved * 1000 + m[k] * 10 + m.len() % 10
+}";
+    for_each_key(source, |source| agree(source, 909181));
+}
+
+#[test]
+fn a_missing_key_stops_before_a_division_by_zero() {
+    let missing = "module m
+fn half(mut m: Map<KEY, u64>, z: u64) -> u64 { let k = key(2); m[k] /= z; m[k] }
+fn main() -> u64 { let mut m = Map<KEY, u64>.new(); m[key(1)] = 8; half(mut m, m.len() - 1) }";
+    for_each_key(missing, faults_without_the_key);
+    let divided = missing.replace("key(2)", "key(1)");
+    for_each_key(&divided, |source| faults(source, 101, "by zero"));
 }
 
 #[test]
