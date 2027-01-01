@@ -46,20 +46,25 @@ fn mixed_integer_values_need_an_explicit_vector_type() {
 fn neg() -> i64 { -8 }
 fn word() -> u64 { 2 }
 fn main() -> u64 { let n: i64 = neg(); let u: u64 = word();";
-    for items in [
-        "0, n",
-        "u, n",
-        "n, u",
-        "0, neg()",
-        "word(), neg()",
-        "neg(), word()",
-        "0, -(1 + 1)",
-    ] {
+    for items in ["0, n", "u, n", "0, neg()", "word(), neg()", "0, -(1 + 1)"] {
         let source = format!("{header} let v = [{items}]; v.len() }}");
         engines::no_check(&source, "TYPE_MISMATCH", "explicit vector type");
     }
+    // The first value chooses `i64`, and a written type does not convert the others.
+    for (vector, value) in [
+        ("let v = [n, u]", "u"),
+        ("let v = [neg(), word()]", "word()"),
+        ("let v: Vec<i64> = [0, n, u]", "u"),
+    ] {
+        let source = format!("{header} {vector}; v.len() }}");
+        let words = format!("`{value}` has the type u64, and this place needs i64");
+        engines::no_check(&source, "SIGN_MISMATCH", &words);
+        let report = engines::refused(&source, "SIGN_MISMATCH");
+        let advice = format!("write `I64.from_bits({value})`");
+        assert!(report.contains(&advice), "{report}");
+    }
     let source = format!(
-        "{header} let v: Vec<i64> = [0, n, u];
+        "{header} let v: Vec<i64> = [0, n, I64.from_bits(u)];
          if v[0] == 0 && v[1] / v[2] == -4 {{ 1 }} else {{ 0 }} }}"
     );
     engines::agree(&source, 1);
@@ -91,7 +96,7 @@ fn signed_stores_need_a_type_when_the_empty_vector_defaults_to_u64() {
         ] {
             let source = format!(
                 "module m
-                 fn neg(n: u64) -> i64 {{ let z: i64 = 0; z - n }}
+                 fn neg(n: u64) -> i64 {{ let z: i64 = 0; z - I64.from_bits(n) }}
                  fn main() -> i64 {{ let mut v = {empty}; {body} v.get(0) / 2 }}"
             );
             let report = engines::refused(&source, "TYPE_MISMATCH");
@@ -105,9 +110,9 @@ fn signed_stores_need_a_type_when_the_empty_vector_defaults_to_u64() {
 }
 
 #[test]
-fn an_alias_or_branch_keeps_the_default_vector_element_type() {
+fn a_move_or_branch_keeps_the_default_vector_element_type() {
     for binding in [
-        "let v = Vec.new(); let mut w = v;",
+        "let v = Vec.new(); let mut w = take v;",
         "let mut w = if c { Vec.new() } else { [] };",
         "let mut w = match c { true => Vec.new(), false => [] };",
     ] {
@@ -120,7 +125,7 @@ fn an_alias_or_branch_keeps_the_default_vector_element_type() {
     }
 }
 
-const NEG: &str = "fn neg(n: u64) -> i64 { let z: i64 = 0; z - n }
+const NEG: &str = "fn neg(n: u64) -> i64 { let z: i64 = 0; z - I64.from_bits(n) }
     table It { n: u64 }
     fn made() -> Vec<u64> { [1, 2] }
     fn put(mut v: Vec<u64>) { v.push(neg(7)); }";
@@ -206,10 +211,10 @@ fn a_written_u64_keeps_the_bits_of_a_signed_value() {
 }
 
 #[test]
-fn an_alias_and_a_typed_branch_accept_unsigned_pushes() {
+fn a_moved_vector_and_a_typed_branch_accept_unsigned_pushes() {
     let source = "module m
         fn f(c: bool) -> u64 {
-            let v = Vec.new(); let mut w = v; w.push(7);
+            let v = Vec.new(); let mut w = take v; w.push(7);
             let mut x = if c { Vec<u64>.new() } else { Vec<u64>.new() };
             x.push(3); w[0] * 10 + x[0]
         }
@@ -220,7 +225,7 @@ fn an_alias_and_a_typed_branch_accept_unsigned_pushes() {
 #[test]
 fn a_direct_push_or_annotation_keeps_the_chosen_integer_type() {
     engines::agree_all(
-        "fn neg(n: u64) -> i64 { let z: i64 = 0; z - n }",
+        "fn neg(n: u64) -> i64 { let z: i64 = 0; z - I64.from_bits(n) }",
         "",
         &[
             (

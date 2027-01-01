@@ -69,14 +69,16 @@ fn a_literal_beyond_u64_is_an_error_in_every_position() {
 
 #[test]
 fn i64_return_does_not_make_a_wide_if_shift_signed() {
-    engines::agree(
-        "module m
-         fn f() -> i64 ensures |r| { r == 1 } {
-             (if false { 0 } else { 18446744073709551615 }) >> 63
-         }
-         fn main() -> i64 { f() }",
-        1,
-    );
+    let program = |body: &str| {
+        format!(
+            "module m
+             fn f() -> i64 ensures |r| {{ r == 1 }} {{ {body} }}
+             fn main() -> i64 {{ f() }}"
+        )
+    };
+    let shift = "(if false { 0 } else { 18446744073709551615 }) >> 63";
+    engines::no_check(&program(shift), "SIGN_MISMATCH", "this place needs i64");
+    engines::agree(&program(&format!("I64.from_bits({shift})")), 1);
 }
 
 #[test]
@@ -96,7 +98,15 @@ fn dynamic_if_preserves_operand_signedness_in_both_branch_orders() {
     ] {
         for (yes, no, flag) in [(value, "0", true), ("0", value, false)] {
             let operand = format!("(if b {{ {yes} }} else {{ {no} }})");
-            let body = operation.replace('X', &operand);
+            let mut body = operation.replace('X', &operand);
+            // A wide literal makes the result a `u64`, except where it is only compared.
+            if value == max && !operation.starts_with("if") {
+                let source = format!(
+                    "module m fn f(b: bool) -> i64 {{ {body} }} fn main() -> i64 {{ f(true) }}"
+                );
+                engines::no_check(&source, "SIGN_MISMATCH", "this place needs i64");
+                body = format!("I64.from_bits({body})");
+            }
             let name = format!("f{}", failures.len());
             source.push_str(&format!("fn {name}(b: bool) -> i64 {{ {body} }}\n"));
             failures.push(format!(
@@ -104,7 +114,7 @@ fn dynamic_if_preserves_operand_signedness_in_both_branch_orders() {
             ));
         }
     }
-    source.push_str(&format!("fn main() -> i64 {{ {} }}", failures.join(" + ")));
+    source.push_str(&format!("fn main() -> u64 {{ {} }}", failures.join(" + ")));
     engines::agree(&source, 0);
 }
 

@@ -208,8 +208,11 @@ impl Checker<'_> {
     /// Refuses `expr`, which has the type `from`, in a place for a `to`.
     pub(super) fn refuse_sign(&mut self, expr: &Expr, (from, to): (&str, &str), f: &FnDef) {
         let (text, module) = (fmt::format_expr(expr), to.to_uppercase());
+        // `v.map(f)` calls `f` with a variable that the program does not have.
+        let is_step =
+            matches!(expr, Expr::Var(name, _) if name.starts_with(crate::ast::PIPELINE_ARG));
         // A block takes more than one line.
-        let (what, text) = match text.contains('\n') {
+        let (what, text) = match is_step || text.contains('\n') {
             true => ("this value".to_string(), "value".to_string()),
             false => (format!("`{text}`"), text),
         };
@@ -219,9 +222,10 @@ impl Checker<'_> {
             _ => "a negative number becomes a large one",
         };
         let converted = format!("{module}.from_bits({text})");
-        let advice = format!("write `{converted}` to keep the 64 bits: {advice}");
+        let place = if is_step { " in a closure" } else { "" };
+        let advice = format!("write `{converted}`{place} to keep the 64 bits: {advice}");
         // The span of any other expression is only a part of it.
-        let fix = matches!(expr, Expr::Var(..)).then(|| crate::parser::QuickFix {
+        let fix = (!is_step && matches!(expr, Expr::Var(..))).then(|| crate::parser::QuickFix {
             span: expr.span(),
             replacement: converted,
         });
@@ -435,7 +439,7 @@ impl Checker<'_> {
                     None
                 };
                 // The count of a shift is a number of bits, whatever the sign of the other operand.
-                let counts = matches!(op, BinOp::Shl | BinOp::Shr) && !is_literal_calculation(rhs);
+                let counts = matches!(op, BinOp::Shl | BinOp::Shr) && !gives_only_literals(rhs);
                 let peer = (!counts).then_some(&lty);
                 let raw_rty = self.check_expr(rhs, f, active_tier, env, peer, in_contract);
                 if let Some(skipped) = skipped {
@@ -1235,6 +1239,18 @@ impl Checker<'_> {
                 self.check_vec_lit(expr, elems, expected, f, active_tier, env, in_contract)
             }
         }
+    }
+}
+
+/// Is each value that `expr` can choose a calculation with nothing but literals?
+fn gives_only_literals(expr: &Expr) -> bool {
+    let tail = |block: &Block| block.tail.as_deref().is_some_and(gives_only_literals);
+    match expr {
+        Expr::IfExpr {
+            then_blk, else_blk, ..
+        } => tail(then_blk) && tail(else_blk),
+        Expr::Match { arms, .. } => arms.iter().all(|arm| gives_only_literals(&arm.body)),
+        _ => is_literal_calculation(expr),
     }
 }
 
