@@ -215,7 +215,6 @@ fn parse_struct_literal() -> u64
         state = expect(20, "a state name");
     }
     let _lb = expect(32, "`{`");
-    let first = AstNodes.len();
     let mut head: u64 = 0;
     let mut tail: u64 = 0;
     while peek_k() != 33 {
@@ -236,9 +235,7 @@ fn parse_struct_literal() -> u64
     }
     let _rb = bump();
     if state != 0 {
-        let nid = new_node(122, name, state, head, 0);
-        AstNodes[nid].d = first;
-        return nid;
+        return new_node(122, name, state, head, 0);
     }
     new_node(41, name, 0, head, 0)
 }

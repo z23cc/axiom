@@ -119,7 +119,7 @@ prove views 3 5 16
 prove queries 4 3 42
 prove last 1 3 42
 
-expect 3 'copy of a container' "$compiler" --verify-only "$out/alias.ax"
+expect 3 'copies or moves a value with one owner' "$compiler" --verify-only "$out/alias.ax"
 for name in $invalid same; do
     case $name in
         left|right) callee=choose ;;

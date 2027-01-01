@@ -163,7 +163,7 @@ expect 3 '`decreases` in a test' "$compiler" --verify-only "$out/measure.ax"
 for loop in 'for i in 0..2' 'while true'; do
     printf 'module again\nimport std_bytes;\nfn main() -> u64 { let mut b = Bytes.new(); %s { let t = b.into_utf8(); } 0 }\n' \
         "$loop" > "$out/again.ax"
-    expect 3 'consuming an outer variable in a loop' "$compiler" --verify-only "$out/again.ax"
+    expect 3 'still uses' "$compiler" --verify-only "$out/again.ax"
     if [ -n "${AXIOM:-}" ]; then expect 2 'AFFINE_USE_AFTER_MOVE' "$AXIOM" check "$out/again.ax"; fi
 done
 

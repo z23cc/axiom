@@ -41,7 +41,7 @@ fn compile(mode: str, in_path: str, out_path: str)
     uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, Io, Out, Console }
 {
     State.clear();
-    let _s = State.insert("", 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false);
+    let _s = State.insert("", 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0);
     build_words();
     build_symbols();
     build_types();

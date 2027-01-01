@@ -292,7 +292,7 @@ fn main() -> u64 { f() }' 3 'can end without a result' '[MISSING_RETURN]'
 taker='fn eat(take v: Vec<u64>) -> u64 { v.len() }'
 loop move_outer "$taker
 fn main() -> u64 { let v = [1, 2]; let mut t = 0; for i in 0..3 { t += eat(take v); } t }" \
-    3 'cannot move the outer vector `v` inside of a loop' "'v'"
+    3 'cannot change or move `v`' "'v'"
 printf 'module demo\n%s\nfn main() -> u64 { let v = [1, 2]; let mut t = 0; for i in 0..eat(take v) { let w = [i, i, i]; t += eat(take w); } t }\n' \
     "$taker" > "$dir/moves.ax"
 accept "$dir/moves" 6
@@ -441,7 +441,7 @@ refused comparison_arm 'fn main() -> u64 { let x = 3; match x { 3 => x < 1, _ =>
 counter='struct P { x: u64 } impl P { fn take_one(mut self) -> u64 { self.x = 100; 1 } }'
 refused compound "$counter
 fn main() -> u64 { let mut p = new P { x: 1 }; p.x += p.take_one(); p.x }" \
-    3 'may modify `p`' '[COMPOUND_TARGET_WRITE]'
+    3 'cannot change or move `p`' '[COMPOUND_TARGET_WRITE]'
 # Another variable, or a plain assignment, keeps its order of evaluation.
 printf 'module demo\n%s\nfn main() -> u64 { let mut p = new P { x: 1 }; let mut y = 5; y += p.take_one(); p.x = p.x + p.take_one(); y * 1000 + p.x }\n' \
     "$counter" > "$dir/order.ax"
@@ -451,7 +451,7 @@ refused old_binder 'fn f(x: u64) ensures { Range.new(0, 2).all(|x| old(x) == x) 
 fn main() -> u64 { f(5); 1 }' 3 'a contract binding hides the parameter `x` in `old`' '[OLD_SHADOW]'
 refused alias_later 'fn add(mut v: Vec<u64>, x: u64) { v.push(x); }
 fn main() -> u64 { let mut v = [1, 2]; add(mut v, v.pop()); v.len() }' \
-    3 'is also an earlier argument of this call' '[MVS_ALIASING_VIOLATION]'
+    3 'still uses' '[MVS_ALIASING_VIOLATION]'
 
 for name in Net Gpu Fs Rand Task Mem Arena Channel Tensor I64; do
     refused "local_$name" "fn main() -> u64 { let $name = 3; $name }" 3 'is a builtin name' "$name"

@@ -286,7 +286,7 @@ fn build_methods()
 //      AstNodes[0].a heads the list of templates. The original body is checked but never emitted.
 //  120 typestate family a=first state b=count c=token after declaration
 //  121 state a=fields in Params b=count c=family d=runtime payload type
-//  122 state constructor tok=family a=state b=initializers c=single value d=first initializer node
+//  122 state constructor tok=family a=state b=initializers c=single value
 //  123 state field read (resolved from 43): c=payload type e=slot f=payload index
 //  124 take: e=slot
 //  125,126 checked state payload literal and initializer (layout as for 41,42), including multi-field states

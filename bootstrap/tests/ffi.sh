@@ -344,7 +344,7 @@ AX
     expect "$3" "$4" "$compiler" --llvm "$out/$1.ax" "$out/$1.ll"
     test ! -e "$out/$1.ll"
 }
-one='needs one owner'
+one='with one owner'
 open='let r = Res.new(1, "r");'
 fx='uses { Ffi, Console }'
 
@@ -376,8 +376,8 @@ reject arena_ptr 'fn bad(mut_p: Ptr) -> Ptr uses { Ffi } { let mut p = mut_p; ar
 # Exactly one owner for each resource.
 reject alias "fn bad() $fx { $open let s = r; }" 3 "$one" DROP_ALIAS
 reject alias_param "fn bad(r: Res) $fx { let s = r; }" 3 "$one" DROP_ALIAS
-reject return_param "fn bad(r: Res) -> Res $fx { r }" 3 "$one" MVS_BORROW_ESCAPE_RETURN
-reject return_self 'impl Res { fn bad(self) -> Res { self } }' 3 "$one" MVS_BORROW_ESCAPE_RETURN
+reject return_param "fn bad(r: Res) -> Res $fx { r }" 3 'cannot move the borrowed parameter' MVS_BORROW_ESCAPE_RETURN
+reject return_self 'impl Res { fn bad(self) -> Res { self } }' 3 'cannot move the borrowed parameter' MVS_BORROW_ESCAPE_RETURN
 reject overwrite "fn bad() $fx { let mut r = Res.new(1, \"r\"); r = Res.new(2, \"s\"); }" 3 "$one" DROP_OVERWRITE
 reject shadow "fn bad() $fx { $open let r = Res.new(2, \"s\"); }" 3 'a name of its own' DROP_ALIAS
 reject shadow_inner "fn bad() $fx { $open if true { let r = Res.new(2, \"s\"); } }" 3 'a name of its own' DROP_ALIAS
