@@ -220,30 +220,27 @@ reject() {
 owner='struct B { data: Vec<u8> }
 fn make() -> u64 { 0 }'
 open='let mut b = new B { data: Vec<u8>.with_capacity(1) };'
-copies='copies or moves a Vec<u8>'
+copies='copies or moves a container'
 reject copy "$owner fn main() -> u64 { $open let c = b; 0 }" 3 "$copies"
 reject argument "$owner fn f(b: B) -> u64 { 0 } fn main() -> u64 { $open f(b) }" 3 "$copies"
 reject returned "$owner fn f() -> B { $open b } fn main() -> u64 { 0 }" 3 "$copies"
-reject literal_result "$owner fn f() -> B { new B { data: Vec<u8>.with_capacity(1) } } fn main() -> u64 { 0 }" 3 "$copies"
 reject nested "$owner struct C { b: B } fn main() -> u64 { $open let c = new C { b: b }; 0 }" 3 "$copies"
 reject replaced "$owner fn main() -> u64 { $open b = new B { data: Vec<u8>.with_capacity(1) }; 0 }" 3 "$copies"
 reject new_field "$owner fn main() -> u64 { $open b.data = Vec<u8>.with_capacity(1); 0 }" 3 "$copies"
 reject moved_field "$owner fn main() -> u64 { $open let d = b.data; 0 }" 3 "$copies"
 reject shared_field "$owner fn main() -> u64 { $open let c = new B { data: b.data }; 0 }" 3 "$copies"
-reject loose "fn main() -> u64 { let d = Vec<u8>.with_capacity(1); 0 }" 3 "$copies"
 reject optional "$owner fn main() -> u64 { let o = Some(new B { data: Vec<u8>.with_capacity(1) }); 0 }" 3 "$copies"
 reject immutable "$owner fn main() -> u64 { let b = new B { data: Vec<u8>.with_capacity(1) }; b.data.push(1); 0 }" \
     3 'cannot mutate immutable binding'
 reject immutable_self "$owner impl B { fn f(self) -> unit { self.data.push(1); } } fn main() -> u64 { 0 }" \
     3 'cannot mutate immutable binding'
-reject inner_arena "$owner fn main() -> u64 { $open arena { b.data.push(1); } 0 }" 3 'from an `arena`'
 reject library_only "$owner fn main() -> u64 { $open Str.len(b.data.__copy_utf8()) }" \
     3 'is private to the standard library'
-reject element 'struct B { data: Vec<u64> } fn main() -> u64 { 0 }' 2 'only Vec<u8> is supported'
+reject element 'struct B { data: Vec<str> } fn main() -> u64 { 0 }' 2 'only Vec<u8>, Vec<u64>'
 
 # Reachable code that the subset lacks is still refused, and so is a private helper.
 reject unsupported 'import std_json_value;
-fn main() -> u64 { let d = Json.parse("{}"); 0 }' 2 'error: std_json:'
+fn main() -> u64 { let d = JsonObj.new(); 0 }' 2 'error: std_json:'
 reject private_helper 'import std_json_value;
 fn main() -> u64 { Str.len(__json_escape_str("a")) }' 3 'cannot access private symbol'
 

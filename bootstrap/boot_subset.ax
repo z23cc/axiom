@@ -14,7 +14,8 @@ import boot_state;
 //   30..39 and 45 punctuation, 40..44 arithmetic, 46 !, 47 |, 48 =>,
 //   50..55 assignment, 60..65 comparison, 70 &&, 71 ||, 72..74 wrapping arithmetic,
 //   75 &, 76 ^, 77 <<, 78 >>, 80 enum, 90 @gpu, 91 @server, 92 typestate, 93 take,
-//   94 audit, 95 declassify, 96 break, 97 continue, 99 the end, 182 durable, 201 decreases
+//   94 audit, 95 declassify, 96 break, 97 continue, 99 the end, 182 durable, 200 old, 201 decreases,
+//   240 @client, 241 reactive, 242..245 f-string: its start, { and } of a hole, its end
 fn build_words()
     uses { Words }
 {
@@ -52,11 +53,12 @@ fn build_words()
     word("with", 98);
     word("test", 98);
     word("extern", 180);
-    word("reactive", 98);
+    word("@client", 240);
+    word("reactive", 241);
     word("take", 93);
     word("fails", 98);
     word("decreases", 201);
-    word("old", 98);
+    word("old", 200);
     word("in", 98);
     word("break", 96);
     word("continue", 97);
@@ -119,12 +121,18 @@ fn build_symbols()
 
 // Type codes: 1 no value, 2 u64, 3 bool, 4 str, 5 Vec, 6 Map, 7 i64, 8 the bound type in a generic signature.
 // 9 is a read-only fn(u64) -> u64 parameter.
-// 10 is a Vec<u8> struct field. The `let` of the struct literal owns its buffer.
-// 19 is Tainted<i64>. Only sanitize removes this marker.
+// 10 and 13..16 are containers with one owner: Vec<u8>, Vec<u64>, Map<str, u64>, StrBuf and Map<u64, u64>.
+// 5 and 6 are the older untyped local Vec and Map, which nothing else can hold.
+// 18 is Secret<owner, str>, the type of a column. Only secret(...) makes one, directly for a write.
+// 17 is Ptr, an opaque address from foreign code. It can be stored and passed on, nothing else.
+// 2^60 is HttpHandler, a parameter for a named fn(str, str) -> str.
+// 19 is Tainted<i64>, and 2^61 + T is Tainted<T> for u64, bool, str and Ptr. Only sanitize
+// removes this marker.
 // 20..99 are nominal enums (19 + the declaration node).
 // 100 + 2*n is the key of table n, 101 + 2*n the struct declared by node n.
 // 2^31 + the type code of a struct, u64, i64, bool or str identifies an inline Option.
 // 2^32 + n identifies a typestate family or concrete state by declaration node.
+// The declaration node 241 identifies a union of two states of one family.
 // 2^33 + n identifies a Secret<label, u64> parameter by its label token.
 // 2^62 + ok * 2^31 + err encodes the two payload type codes of Result<Ok, Err>.
 // `in_signature`: also for parameters, results and columns. Only parse_param_type admits Vec<u64>, a callback or a Secret parameter.
@@ -137,6 +145,8 @@ fn build_types()
     let _s = Types.insert("str", 4, true);
     let _v = Types.insert("Vec", 5, false);
     let _m = Types.insert("Map", 6, false);
+    let _p = Types.insert("Ptr", 17, false);
+    let _h = Types.insert("HttpHandler", 1152921504606846976, false);
 }
 
 // `params`: u = u64, s = str. `receiver`: 0 = the name itself, 1 = a variable, 2 = a `let mut`
@@ -149,12 +159,15 @@ fn build_methods()
     method("Str", "byte_at", "su", 2, "", 0, "axiom_str_byte_at");
     // Unlike eq_slice and slice_eq, axiom_str_eq returns a uint64_t boolean.
     let _eq = Methods.insert("Str", "eq", "ss", 3, "", 0, "axiom_str_eq", 2);
+    let _find = Methods.insert("Str", "find_byte", "suu", 7, "", 0, "axiom_str_find_byte", 2);
     method("Str", "to_u64", "s", 2, "", 0, "axiom_str_to_u64");
     method("Str", "concat", "ss", 4, "", 0, "axiom_str_concat");
     method("Str", "slice", "suu", 4, "", 0, "axiom_str_slice");
     method("Str", "eq_slice", "suus", 3, "", 0, "axiom_str_eq_slice");
     method("Str", "slice_eq", "suuuu", 3, "", 0, "axiom_str_slice_eq");
     method("Clock", "now", "", 2, "Clock", 0, "axiom_clock_now");
+    // 2^61 + 4 is Tainted<str>.
+    let _post = Methods.insert("Net", "http_post", "suss", 2305843009213693956, "Net", 0, "axiom_net_http_post", 4);
     method("Io", "argc", "", 2, "Io", 0, "axiom_io_argc");
     method("Io", "arg", "u", 4, "Io", 0, "axiom_io_arg");
     method("Io", "read_file", "s", 4, "Io", 0, "axiom_io_read_file");
@@ -181,16 +194,43 @@ fn build_methods()
     let _contains = Methods.insert("Vec", "contains", "u", 3, "", 1, "axiom_vec_contains", 2);
     method("Vec", "pop", "", 2, "", 2, "axiom_vec_pop");
     method("Vec", "wrapping_sum", "", 2, "", 1, "axiom_vec_sum");
-    // Only a struct field holds a Vec<u8>, so no variable or parameter has this receiver.
+    method("Vec", "with_capacity", "u", 5, "", 0, "axiom_vec_with_capacity");
+    method("Vec", "clear", "", 1, "", 2, "axiom_vec_clear");
+    method("Vec<u8>", "new", "", 10, "", 0, "axiom_vec_u8_new");
     method("Vec<u8>", "with_capacity", "u", 10, "", 0, "axiom_vec_u8_with_capacity");
     method("Vec<u8>", "push", "u", 1, "", 2, "axiom_vec_u8_push");
+    method("Vec<u8>", "get", "u", 2, "", 1, "axiom_vec_u8_get");
+    method("Vec<u8>", "set", "uu", 1, "", 2, "axiom_vec_u8_set");
+    method("Vec<u8>", "len", "", 2, "", 1, "axiom_vec_u8_len");
+    method("Vec<u8>", "pop", "", 2, "", 2, "axiom_vec_u8_pop");
     method("Vec<u8>", "__copy_utf8", "", 4, "", 1, "axiom_vec_u8_copy_utf8");
+    method("Vec<u8>", "__freeze_utf8", "", 4, "", 1, "axiom_vec_u8_freeze_utf8");
     method("Map", "new", "", 6, "", 0, "axiom_map_new");
     method("Map", "set", "uu", 1, "", 2, "axiom_map_set");
     method("Map", "get", "u", 2, "", 1, "axiom_map_get");
     method("Map", "has", "u", 3, "", 1, "axiom_map_has");
     method("Map", "len", "", 2, "", 1, "axiom_map_len");
-    method("Map", "remove", "u", 1, "", 2, "axiom_map_remove");
+    method("Map", "remove", "u", 3, "", 2, "axiom_map_remove");
+    // The prelude defines each `ax.` symbol.
+    method("Map", "get_or", "uu", 2, "", 1, "ax.map_get_or");
+    method("Map", "clear", "", 1, "", 2, "axiom_map_clear");
+    method("Map<str, u64>", "new", "", 14, "", 0, "axiom_smap_new");
+    method("Map<str, u64>", "set", "su", 1, "", 2, "axiom_smap_set");
+    method("Map<str, u64>", "get", "s", 2, "", 1, "axiom_smap_get");
+    method("Map<str, u64>", "get_or", "su", 2, "", 1, "ax.smap_get_or");
+    let _has = Methods.insert("Map<str, u64>", "has", "s", 3, "", 1, "axiom_smap_has", 2);
+    method("Map<str, u64>", "len", "", 2, "", 1, "axiom_smap_len");
+    let _remove = Methods.insert("Map<str, u64>", "remove", "s", 3, "", 2, "axiom_smap_remove", 2);
+    method("Map<str, u64>", "clear", "", 1, "", 2, "axiom_smap_clear");
+    method("StrBuf", "new", "", 15, "", 0, "axiom_strbuf_new");
+    method("StrBuf", "with_capacity", "u", 15, "", 0, "axiom_strbuf_with_capacity");
+    method("StrBuf", "push_str", "s", 1, "", 2, "axiom_strbuf_push_str");
+    method("StrBuf", "push_slice", "suu", 1, "", 2, "axiom_strbuf_push_slice");
+    method("StrBuf", "push_byte", "u", 1, "", 2, "axiom_strbuf_push_byte");
+    method("StrBuf", "push_u64", "u", 1, "", 2, "axiom_strbuf_push_u64");
+    method("StrBuf", "len", "", 2, "", 1, "axiom_strbuf_len");
+    method("StrBuf", "clear", "", 1, "", 2, "axiom_strbuf_clear");
+    method("StrBuf", "as_str", "", 4, "", 1, "axiom_strbuf_as_str");
 }
 
 // Each kind of syntax node with the backends that compile it, and if the prover has a meaning for
@@ -222,11 +262,12 @@ fn build_methods()
 //   16 column assignment a=token kind b=key c=value d=name token e=table f=position
 //   17 arena a=block                         20 block a=statements b=result|0
 //   30 table definition                      31 trait implementation
-//  180 Vec<u8> constructor and 181 method of a Vec<u8> field: a=name token b=arguments c=count
-//      e=row of Methods d=field access (181) or 1 inside of an owning struct literal (180)
+//  180 constructor of a container: a=name token b=arguments c=count e=row of Methods f=type
+//  181 method of a container field: the same fields with d=field access
 //   40 struct definition a=fields in Params b=count c=layout check (0 fresh, 1 visiting, 2 done)
-//      d=1 contains str, 2 owns a Vec<u8> e=unsupported by prover f=next layout in SMT dependency order
-//   41 struct literal b=initializers in source order d=1 directly bound by `let`
+//      d=1 contains str, 2 owns a container, 3 both e=unsupported by prover f=next layout in SMT dependency order
+//      ty=1 + the function of its `impl Drop`, or 0
+//   41 struct literal b=initializers in source order
 //   42 field initializer a=value f=field index
 //   43 field access a=name token b=next field|0 d=1 receiver of 181 f=field index; head c=root type e=slot
 //   60 enum definition a=variants in Params b=count c=1 if a variant has fields. The `ty` of such
@@ -248,13 +289,21 @@ fn build_methods()
 //  125,126 checked state payload literal and initializer (layout as for 41,42), including multi-field states
 //  127 audit declassify: a=parameter name token b=secret type e=slot
 //  170 extern declaration: a=parameter head b=next declaration (head in AstNodes[0].b)
+//      c=parameter count d=1 priv e=uses f=1 if it has a `uses` clause ty=result
 //  171 extern call: b=arguments c=count e=declaration
 //  173 AuditLog.record: b=arguments c=count
 //  175 sanitize: a=operand
+//  176 @server durable table. Its storage is a row of Tables, like that of node 30.
+//  200 old: a=operand b=first node inside e=function
+//  240 secret: a=operand
+//  241 union of two states: a,b=types of the states c=family. The result type of a function.
+//      A constructor 122 or 125 of such a result has f=1|2, the position of its state.
+//  242 f-string: b=pieces
+//  243 match of states, fields as for 193. The checker turns it into 193 with the arms in order.
+//  244 @server { ... }: a=value b=first node inside
 //  124 is also a named Vec<u64> argument that moves to the callee: e=slot ty=5
 //  250 take of a new Vec<u64>: a=operand      251 `mut` argument: e=slot
 //  253 v.set(i, x) on a Vec<u64>: same fields as a method of a variable
-//  176 unused @server durable table: a=columns b=count c=next declaration from AstNodes[0].c
 //  150 None a=explicit payload type token or zero, 151 Some a=value b=as for 150
 //  152 Option match a=subject b=Some value c=None value d=payload name, or whole value after `as`
 //      e=its slot f=explicit payload type token
@@ -263,6 +312,8 @@ fn build_methods()
 //  193 Result match: a=subject b=Ok arm c=Err arm
 //  194 Result arm: a=value b=binder c=explicit type token d=wrapper index e=slot
 //  195 field after ?: a=record f=field index
+//  220 is_ok (d=1) or is_err (d=0) of a Result variable: c=its type e=slot
+//  221 unwrap_or of a Result variable: b=the other value c=its type e=slot
 //  Node zero d/e: record layout list head/tail. Record e: unsupported
 //  proof field, f: next layout in dependency order.
 fn build_constructs()
@@ -309,8 +360,8 @@ fn build_constructs()
     construct(41, "a struct literal", true, false, false, false, true);
     construct(42, "a struct field initializer", true, false, false, false, true);
     construct(43, "a struct field", true, false, false, false, true);
-    construct(180, "a Vec<u8> constructor", true, false, false, false, false);
-    construct(181, "a method of a Vec<u8> field", true, false, false, false, false);
+    construct(180, "a container constructor", true, false, false, false, false);
+    construct(181, "a method of a container field", true, false, false, false, false);
     construct(150, "Option.None", true, false, false, false, true);
     construct(151, "Option.Some", true, false, false, false, true);
     construct(152, "an Option match", true, false, false, false, true);
@@ -320,6 +371,8 @@ fn build_constructs()
     construct(193, "a Result match", true, false, false, false, true);
     construct(194, "a Result match arm", true, false, false, false, true);
     construct(195, "a propagated struct field", true, false, false, false, true);
+    construct(220, "a test of a Result", true, false, false, false, false);
+    construct(221, "`unwrap_or`", true, false, false, false, false);
     construct(60, "an enum", true, false, false, false, false);
     construct(61, "an enum variant", true, false, false, false, false);
     construct(210, "a `match`", true, false, false, false, false);
@@ -344,6 +397,12 @@ fn build_constructs()
     construct(173, "`AuditLog.record`", true, false, false, false, false);
     construct(175, "`sanitize`", true, false, false, false, false);
     construct(176, "a durable table declaration", true, true, true, true, false);
+    construct(200, "`old`", true, false, false, false, true);
+    construct(240, "`secret`", true, false, false, false, false);
+    construct(241, "a union of states", true, false, false, false, true);
+    construct(242, "an f-string", true, false, false, false, false);
+    construct(243, "a match of states", false, false, false, false, false);
+    construct(244, "a `@server` block", true, false, false, false, false);
     construct(64, "a generic function", true, true, true, true, true);
 }
 

@@ -84,14 +84,20 @@ fn all_small(v: Vec<u64>, n: u64) -> bool
     ensures |r| { r == Range.new(0, v.len()).all(|k| v[k] < n) }
 {
     let mut i: u64 = 0;
-    while i < v.len() decreases { v.view().len() - i } {
+    while i < v.len() {
         if v[i] >= n { return false; }
         i += 1;
     }
     true
 }
+
+fn walk(v: Vec<u64>) -> u64 {
+    let mut i: u64 = 0;
+    while i < v.len() decreases { v.view().len() - i } { i += 1; }
+    i
+}
 AX
-proves "$out/measures.ax" 5
+proves "$out/measures.ax" 6
 
 cat > "$out/scalar.ax" <<'AX'
 module scalar
@@ -370,6 +376,7 @@ reject false_callee 'fn f(n: u64) -> u64 { let mut i: u64 = 0; while i < n { i =
 reject bool_measure 'fn bad(n: u64) { while n > 0 decreases { true } { } }' 3 'expected u64, found bool' 2
 reject second_measure 'fn bad(n: u64) { while n > 0 decreases { n } decreases { n } { } }' 2 'a second `decreases`' 1
 reject two_measures 'fn bad(n: u64) { while n > 0 decreases { n, n } { } }' 2 'after a single measure' 1
+reject old_measure 'fn bad(n: u64) { while n > 0 decreases { old(n) } { } }' 2 '`old` outside of `ensures`' 2
 reject no_measure 'fn bad(n: u64) { while n > 0 decreases { } { } }' 2 'expected an expression' 1
 
 # The result of a call can be a new one each time, so the prover has no measure for it.

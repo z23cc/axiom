@@ -247,9 +247,24 @@ fn push_temp_vector(value: u64, ty: u64)
     CallTmps[0].next = head;
 }
 
+// The containers in the struct that a call has returned.
+fn push_owned_fields(value: u64, ty: u64)
+    uses { State, AstNodes, Params, CallTmps, Out }
+{
+    let def = struct_def(ty);
+    let mut at: u64 = 0;
+    while at < AstNodes[def].b {
+        let field = Params[AstNodes[def].a + at].ty;
+        if is_container(field) {
+            push_temp_vector(extract_member(ty, value, at), field);
+        }
+        at += 1;
+    }
+}
+
 // Evaluates the arguments into a list of temporaries.
 fn emit_args(args: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     let mut head: u64 = 0;
     let mut tail: u64 = 0;
@@ -391,7 +406,7 @@ fn emit_runtime_call(row: u64, self_ptr: u64, args: u64) -> u64
 }
 
 fn emit_print(nid: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     let mut arg = AstNodes[nid].b;
     let mut cur = emit_args(arg);
@@ -419,7 +434,7 @@ fn emit_print(nid: u64)
             } else {
                 p = emit_ptr(value);
             }
-            Out.str("  call i32 (ptr, ...) @printf(ptr @.s1_str, ptr ");
+            Out.str("  call void @ax.print_str(ptr ");
             emit_tmp(p);
             Out.str(")\n");
         }
@@ -432,16 +447,16 @@ fn emit_print(nid: u64)
 fn emit_value_type(ty: u64)
     uses { AstNodes, Out }
 {
-    if ty == 9 {
+    if ty == 9 || ty == handler_type() {
         Out.str("ptr");
+    } else if is_variant_type(ty) {
+        Out.str("{ i64, ");
+        emit_value_type(variant_payload(ty, 1));
+        Out.str(", ");
+        emit_value_type(variant_payload(ty, 2));
+        Out.str(" }");
     } else if is_state_type(ty) {
         emit_value_type(AstNodes[state_def(ty)].d);
-    } else if is_result_type(ty) {
-        Out.str("{ i64, ");
-        emit_value_type(result_payload(ty, 1));
-        Out.str(", ");
-        emit_value_type(result_payload(ty, 2));
-        Out.str(" }");
     } else if is_option_type(ty) {
         Out.str("{ i64, ");
         emit_value_type(option_payload(ty));
@@ -517,7 +532,7 @@ fn emit_enum_tag(ty: u64, tag: u64) -> u64
 }
 
 fn emit_variant_literal(nid: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     let record = AstNodes[nid].a;
     let fields = emit_struct_literal(record);
@@ -538,7 +553,7 @@ fn emit_variant_literal(nid: u64) -> u64
 }
 
 fn emit_option_method(nid: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     let ty = AstNodes[nid].f;
     let option = emit_load_slot(AstNodes[nid].e, ty);
@@ -593,7 +608,7 @@ fn emit_store_slot(slot: u64, ty: u64, value: u64)
 }
 
 fn emit_bulk_call(tbl: u64, target: u64, args: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     if target == 3 {
         let values = emit_args(args);
@@ -652,7 +667,7 @@ fn emit_bulk_call(tbl: u64, target: u64, args: u64) -> u64
 }
 
 fn emit_method_call(nid: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     let class = AstNodes[nid].d;
     let target = AstNodes[nid].e;
@@ -669,7 +684,7 @@ fn emit_method_call(nid: u64) -> u64
         // aliases the caller's slot, including changes made by nested calls.
         let receiver = Fns[target].receiver;
         let mut value: u64 = 0;
-        if receiver == 1 {
+        if receiver == 1 || receiver == 3 {
             value = emit_load_slot(AstNodes[nid].f, Fns[target].self_ty);
         }
         let args = emit_args(AstNodes[nid].b);
@@ -679,7 +694,7 @@ fn emit_method_call(nid: u64) -> u64
         Out.str(" ");
         emit_fn_name(target);
         Out.str("(");
-        if receiver == 1 {
+        if receiver == 1 || receiver == 3 {
             emit_value_type(Fns[target].self_ty);
             Out.str(" ");
             emit_tmp(value);
@@ -854,7 +869,7 @@ fn emit_phi(ty: u64, l: u64, from: u64, r: u64, rhs_from: u64) -> u64
 }
 
 fn emit_operator(nid: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     let op = AstNodes[nid].a;
     let l = emit_expr(AstNodes[nid].b);
@@ -922,7 +937,7 @@ fn emit_field_ptr(nid: u64) -> u64
 
 // Build the complete value before storing it: a later initializer may read the old slot.
 fn emit_struct_literal(nid: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     let mut cur = AstNodes[nid].b;
     let mut aggregate: u64 = 0;
@@ -952,7 +967,7 @@ fn emit_struct_literal(nid: u64) -> u64
 }
 
 fn emit_range_query(nid: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     let all = AstNodes[nid].kind == 110;
     let slot = AstNodes[nid].e;
@@ -1059,8 +1074,8 @@ fn emit_tagged(ty: u64, index: u64, payload: u64) -> u64
     Out.str(" ");
     emit_tmp(tagged);
     Out.str(", ");
-    if is_result_type(ty) {
-        emit_value_type(result_payload(ty, index));
+    if is_variant_type(ty) {
+        emit_value_type(variant_payload(ty, index));
     } else {
         emit_value_type(option_payload(ty));
     }
@@ -1080,15 +1095,159 @@ fn emit_result_arm(arm: u64, ty: u64, value: u64, index: u64) -> u64
         if AstNodes[arm].d != 0 {
             emit_store_slot(slot, ty, value);
         } else {
-            emit_store_slot(slot, result_payload(ty, index), extract_member(ty, value, index));
+            emit_store_slot(slot, variant_payload(ty, index), extract_member(ty, value, index));
         }
     }
     AstNodes[arm].a
 }
 
+fn emit_result_method(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let ty = AstNodes[nid].c;
+    let value = emit_load_slot(AstNodes[nid].e, ty);
+    let tag = extract_member(ty, value, 0);
+    if AstNodes[nid].kind == 220 {
+        if AstNodes[nid].d == 1 {
+            return tag;
+        }
+        return emit_cast("xor i64 ", tag, ", 1\n");
+    }
+    let other = emit_expr(AstNodes[nid].b);
+    let payload = extract_member(ty, value, 1);
+    let ok = emit_cast("icmp ne i64 ", tag, ", 0\n");
+    let t = new_tmp();
+    Out.str("select i1 ");
+    emit_tmp(ok);
+    Out.str(", ");
+    emit_value_type(AstNodes[nid].ty);
+    Out.str(" ");
+    emit_tmp(payload);
+    Out.str(", ");
+    emit_value_type(AstNodes[nid].ty);
+    Out.str(" ");
+    emit_tmp(other);
+    Out.str("\n");
+    t
+}
+
+// The type of a value in the C ABI.
+fn emit_c_type(ty: u64)
+    uses { Out }
+{
+    if ty == 1 {
+        Out.str("void");
+    } else if ty == 3 {
+        Out.str("i1");
+    } else if ty == 2 || ty == 7 {
+        Out.str("i64");
+    } else {
+        Out.str("ptr");
+    }
+}
+
+// C leaves the other bits of a small argument or result undefined.
+fn emit_extern_call(def: u64, args: u64) -> u64
+    uses { State, Tokens, Types, AstNodes, Fns, CallTmps, Out }
+{
+    let mut cur = args;
+    while cur != 0 {
+        let ty = CallTmps[cur].ty;
+        if ty == 3 {
+            CallTmps[cur].tmp_id = emit_cast("trunc i64 ", CallTmps[cur].tmp_id, " to i1\n");
+        } else if ty == 4 || ty == 17 {
+            CallTmps[cur].tmp_id = emit_ptr(CallTmps[cur].tmp_id);
+        }
+        cur = CallTmps[cur].next;
+    }
+    let ret = AstNodes[def].ty;
+    let mut t: u64 = 0;
+    if ret == 1 {
+        Out.str("  ");
+    } else {
+        t = new_tmp();
+    }
+    Out.str("call ");
+    emit_c_type(ret);
+    Out.str(" @");
+    emit_tok(AstNodes[def].tok);
+    Out.str("(");
+    cur = args;
+    while cur != 0 {
+        if cur != args {
+            Out.str(", ");
+        }
+        emit_c_type(CallTmps[cur].ty);
+        if CallTmps[cur].ty == 3 {
+            Out.str(" zeroext");
+        }
+        Out.str(" ");
+        if CallTmps[cur].fn_ref != 0 {
+            emit_fn_name(CallTmps[cur].fn_ref - 1);
+        } else {
+            emit_tmp(CallTmps[cur].tmp_id);
+        }
+        cur = CallTmps[cur].next;
+    }
+    Out.str(") nobuiltin\n");
+    if ret == 3 {
+        return emit_cast("zext i1 ", t, " to i64\n");
+    }
+    if ret == 4 || ret == 17 {
+        return emit_cast("ptrtoint ptr ", t, " to i64\n");
+    }
+    t
+}
+
+// Joins the pieces from left to right. Each one is evaluated just before it is joined.
+fn emit_format(pieces: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let mut all = new_tmp();
+    Out.str("getelementptr inbounds i8, ptr @.s1_empty, i64 0\n");
+    let mut cur = pieces;
+    while cur != 0 {
+        let piece = ListItems[cur].node_id;
+        let ty = AstNodes[piece].ty;
+        let value = emit_expr(piece);
+        let mut text: u64 = 0;
+        if ty == 2 {
+            text = emit_cast("call ptr @axiom_u64_to_str(i64 ", value, ")\n");
+        } else if ty == 7 {
+            text = emit_cast("call ptr @axiom_i64_to_str(i64 ", value, ")\n");
+        } else if ty == 3 {
+            text = emit_cast("call ptr @axiom_bool_to_str(i64 ", value, ")\n");
+        } else {
+            text = emit_ptr(value);
+        }
+        let joined = new_tmp();
+        Out.str("call ptr @axiom_str_concat(ptr ");
+        emit_tmp(all);
+        Out.str(", ptr ");
+        emit_tmp(text);
+        Out.str(")\n");
+        all = joined;
+        cur = ListItems[cur].next;
+    }
+    emit_cast("ptrtoint ptr ", all, " to i64\n")
+}
+
+// A constructor in a function with a union result. Inside, it is the plain value of its state.
+fn emit_union(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let ty = AstNodes[nid].ty;
+    let index = AstNodes[nid].f;
+    AstNodes[nid].ty = variant_payload(ty, index);
+    let value = emit_expr(nid);
+    AstNodes[nid].ty = ty;
+    // The second state has tag 0 and the payload field 2, like Err.
+    emit_tagged(ty, index, value)
+}
+
 // The checker admits no duplicate pattern and no value without an arm.
 fn emit_match(nid: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     let subject = emit_expr(AstNodes[nid].a);
     let ty = AstNodes[AstNodes[nid].a].ty;
@@ -1180,18 +1339,11 @@ fn emit_match(nid: u64) -> u64
 }
 
 fn emit_expr(nid: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     let k = AstNodes[nid].kind;
     if k == 171 {
-        let arg = emit_expr(ListItems[AstNodes[nid].b].node_id);
-        let t = new_tmp();
-        Out.str("call i64 @");
-        emit_tok(AstNodes[AstNodes[nid].e].tok);
-        Out.str("(i64 ");
-        emit_tmp(arg);
-        Out.str(") nobuiltin\n");
-        return t;
+        return emit_extern_call(AstNodes[nid].e, emit_args(AstNodes[nid].b));
     }
     if k == 175 {
         return emit_expr(AstNodes[nid].a);
@@ -1225,6 +1377,15 @@ fn emit_expr(nid: u64) -> u64
         Out.u64(AstNodes[nid].a);
         Out.str("\n");
         return t;
+    }
+    if (k == 122 || k == 125) && is_union_type(AstNodes[nid].ty) {
+        return emit_union(nid);
+    }
+    if k == 240 || k == 244 {
+        return emit_expr(AstNodes[nid].a);
+    }
+    if k == 242 {
+        return emit_format(AstNodes[nid].b);
     }
     // The state tag is static. The single field is the entire runtime value.
     if k == 122 {
@@ -1295,6 +1456,9 @@ fn emit_expr(nid: u64) -> u64
         Out.str("\n");
         emit_label(success);
         return extract_member(ty, value, 1);
+    }
+    if k == 220 || k == 221 {
+        return emit_result_method(nid);
     }
     if k == 25 || k == 152 || k == 193 {
         let guard = AstNodes[nid].a;
@@ -1377,7 +1541,7 @@ fn emit_expr(nid: u64) -> u64
     }
     if k == 180 {
         let buffer = emit_runtime_call(AstNodes[nid].e, 0, emit_args(AstNodes[nid].b));
-        push_temp_vector(buffer, 10);
+        push_temp_vector(buffer, AstNodes[nid].ty);
         return buffer;
     }
     if k == 181 {
@@ -1417,7 +1581,7 @@ fn emit_expr(nid: u64) -> u64
 }
 
 fn emit_if(nid: u64, live: u64) -> bool
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     let cond = emit_expr(AstNodes[nid].a);
     let else_blk = AstNodes[nid].c;
@@ -1479,6 +1643,12 @@ fn emit_vector_drop(value: u64, ty: u64)
     let ptr = emit_ptr(value);
     if ty == 10 {
         Out.str("  call void @axiom_vec_u8_drop(ptr ");
+    } else if ty == 14 {
+        Out.str("  call void @axiom_smap_drop(ptr ");
+    } else if ty == 15 {
+        Out.str("  call void @axiom_strbuf_drop(ptr ");
+    } else if ty == 16 {
+        Out.str("  call void @axiom_map_drop(ptr ");
     } else {
         Out.str("  call void @axiom_vec_drop(ptr ");
     }
@@ -1486,8 +1656,37 @@ fn emit_vector_drop(value: u64, ty: u64)
     Out.str(")\n");
 }
 
-// The cleanup stack interleaves owned vectors (5 or 10, as a value or as the slot fn_ref - 1), arena boundaries (17)
-// and loops (14, with condition and end labels). A jump stops at the first
+fn emit_resource_drop(value: u64, ty: u64)
+    uses { State, AstNodes, Out }
+{
+    let _unit = new_tmp();
+    Out.str("call i64 @s1_record.");
+    Out.u64(struct_def(ty));
+    Out.str(".drop(");
+    emit_value_type(ty);
+    Out.str(" ");
+    emit_tmp(value);
+    Out.str(")\n");
+}
+
+// A returned variable takes its value out of the function. Other paths to the
+// end of the scope still release it, so its entry only changes for this one.
+fn resource_entry(value: u64, live: u64) -> u64
+    uses { AstNodes, CallTmps }
+{
+    if value == 0 || AstNodes[value].kind != 2 || !owns_resource(AstNodes[value].ty) {
+        return 0;
+    }
+    let mut cur = live;
+    while CallTmps[cur].ty != AstNodes[value].ty || CallTmps[cur].tmp_id != AstNodes[value].e {
+        cur = CallTmps[cur].next;
+    }
+    cur
+}
+
+// The cleanup stack interleaves owned containers (their type, as a value or as
+// the slot fn_ref - 1), the slots of structs with an `impl Drop` (their type), returned ones (0), arena boundaries (17)
+// and loops (18, with condition and end labels). A jump stops at the first
 // loop. A return crosses all loops. Fallthrough consumes only this block.
 fn emit_cleanup(live: u64, outer: u64, jump: u64)
     uses { State, AstNodes, CallTmps, Out }
@@ -1495,7 +1694,7 @@ fn emit_cleanup(live: u64, outer: u64, jump: u64)
     let mut cur = live;
     while cur != outer {
         let kind = CallTmps[cur].ty;
-        if kind == 14 {
+        if kind == 18 {
             if jump == 160 {
                 emit_br(CallTmps[cur].fn_ref);
                 return;
@@ -1508,7 +1707,10 @@ fn emit_cleanup(live: u64, outer: u64, jump: u64)
             Out.str("  call void @axiom_arena_exit()\n");
         } else if CallTmps[cur].fn_ref != 0 {
             emit_vector_drop(emit_load_slot(CallTmps[cur].fn_ref - 1, kind), kind);
-        } else {
+        } else if is_struct_type(kind) {
+            // The body can have changed the fields since the `let`.
+            emit_resource_drop(emit_load_slot(CallTmps[cur].tmp_id, kind), kind);
+        } else if kind != 0 {
             emit_vector_drop(CallTmps[cur].tmp_id, kind);
         }
         cur = CallTmps[cur].next;
@@ -1516,7 +1718,7 @@ fn emit_cleanup(live: u64, outer: u64, jump: u64)
 }
 
 fn emit_ret(value: u64, live: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     let mut t: u64 = 0;
     if value != 0 && AstNodes[value].ty == 5 && AstNodes[value].kind == 2 {
@@ -1524,7 +1726,14 @@ fn emit_ret(value: u64, live: u64)
     } else if value != 0 {
         t = emit_expr(value);
     }
+    let given = resource_entry(value, live);
+    if given != 0 {
+        CallTmps[given].ty = 0;
+    }
     emit_cleanup(live, 0, 0);
+    if given != 0 {
+        CallTmps[given].ty = AstNodes[value].ty;
+    }
     if t == 0 {
         Out.str("  ret i64 0\n");
         return;
@@ -1538,7 +1747,7 @@ fn emit_ret(value: u64, live: u64)
 
 // Returns true if no path falls through to the next instruction.
 fn emit_block(blk: u64, outer: u64) -> bool
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     let mut live = outer;
     let mut cur = AstNodes[blk].a;
@@ -1561,10 +1770,19 @@ fn emit_block(blk: u64, outer: u64) -> bool
             } else {
                 emit_store_slot(AstNodes[nid].e, AstNodes[rhs].ty, value);
             }
-            // The buffers in a literal stay on the stack until this block ends.
+            if (AstNodes[rhs].kind == 4 || AstNodes[rhs].kind == 7) && is_struct_type(AstNodes[rhs].ty)
+                && owns_buffer(AstNodes[rhs].ty) {
+                push_owned_fields(value, AstNodes[rhs].ty);
+            }
+            // The containers in a literal stay on the stack until this block ends.
             live = CallTmps[0].next;
             if owns_vector(rhs) {
                 live = push_vector_owner(AstNodes[nid].e, live);
+            }
+            if k == 10 && owns_resource(AstNodes[rhs].ty) {
+                let head = CallTmps.len();
+                let _owner = CallTmps.insert(AstNodes[nid].e, 0, AstNodes[rhs].ty, live);
+                live = head;
             }
         } else if k == 12 {
             emit_ret(AstNodes[nid].a, live);
@@ -1582,7 +1800,7 @@ fn emit_block(blk: u64, outer: u64) -> bool
             emit_br_if(emit_expr(AstNodes[nid].a), l_body, l_end);
             emit_label(l_body);
             let boundary = CallTmps.len();
-            let _loop = CallTmps.insert(l_cond, l_end, 14, live);
+            let _loop = CallTmps.insert(l_cond, l_end, 18, live);
             if !emit_block(AstNodes[nid].b, boundary) {
                 emit_br(l_cond);
             }
@@ -1595,6 +1813,8 @@ fn emit_block(blk: u64, outer: u64) -> bool
             let value = emit_expr(expr);
             if owns_vector(expr) {
                 emit_vector_drop(value, 5);
+            } else if owns_resource(AstNodes[expr].ty) {
+                emit_resource_drop(value, AstNodes[expr].ty);
             }
         } else if k == 16 {
             let key = emit_expr(AstNodes[nid].b);
@@ -1809,49 +2029,92 @@ fn emit_map_helper(arity: u64)
     Out.str("  br i1 %more, label %loop, label %done\ndone:\n  ret void\n}\n\n");
 }
 
+fn emit_runtime_declaration(row: u64)
+    uses { Methods, Out }
+{
+    Out.str("declare ");
+    Out.str(llvm_type(Methods[row].abi_ret));
+    Out.str("@");
+    Out.str(Methods[row].symbol);
+    Out.str("(");
+    let params = Methods[row].params;
+    if Methods[row].receiver > 0 {
+        Out.str("ptr");
+    }
+    let mut i: u64 = 0;
+    while i < Str.len(params) {
+        if i > 0 || Methods[row].receiver > 0 {
+            Out.str(", ");
+        }
+        if Str.byte_at(params, i) == 115 {
+            Out.str("ptr");
+        } else {
+            Out.str("i64");
+        }
+        i += 1;
+    }
+    Out.str(")\n");
+}
+
+fn emit_get_or(map: str, flag: str, key: str)
+    uses { Out }
+{
+    Out.str("define internal i64 @ax.");
+    Out.str(map);
+    Out.str("_get_or(ptr %m, ");
+    Out.str(key);
+    Out.str(" %k, i64 %d) {\n  %h = call ");
+    Out.str(flag);
+    Out.str(" @axiom_");
+    Out.str(map);
+    Out.str("_has(ptr %m, ");
+    Out.str(key);
+    Out.str(" %k)\n  %f = icmp ne ");
+    Out.str(flag);
+    Out.str(" %h, 0\n  %v = call i64 @axiom_");
+    Out.str(map);
+    Out.str("_get(ptr %m, ");
+    Out.str(key);
+    Out.str(" %k)\n  %r = select i1 %f, i64 %v, i64 %d\n  ret i64 %r\n}\n");
+}
+
 fn emit_llvm_prelude()
     uses { Methods, Out }
 {
     Out.str("; Emitted by Axiom Self-Hosting Compiler (axiomc_self.ax)\n");
     let mut row: u64 = 0;
     while row < Methods.len() {
-        Out.str("declare ");
-        Out.str(llvm_type(Methods[row].abi_ret));
-        Out.str("@");
-        Out.str(Methods[row].symbol);
-        Out.str("(");
-        let params = Methods[row].params;
-        if Methods[row].receiver > 0 {
-            Out.str("ptr");
+        if !Str.eq_slice(Methods[row].symbol, 0, 3, "ax.") {
+            emit_runtime_declaration(row);
         }
-        let mut i: u64 = 0;
-        while i < Str.len(params) {
-            if i > 0 || Methods[row].receiver > 0 {
-                Out.str(", ");
-            }
-            if Str.byte_at(params, i) == 115 {
-                Out.str("ptr");
-            } else {
-                Out.str("i64");
-            }
-            i += 1;
-        }
-        Out.str(")\n");
         row += 1;
     }
     Out.str("declare i32 @printf(ptr, ...)\n");
+    Out.str("declare ptr @axiom_u64_to_str(i64)\ndeclare ptr @axiom_i64_to_str(i64)\ndeclare ptr @axiom_bool_to_str(i64)\n");
+    Out.str("@.s1_empty = private unnamed_addr constant [1 x i8] zeroinitializer\n");
     Out.str("declare ptr @axiom_realloc_aligned(ptr, i64, i64)\n");
     Out.str("declare void @axiom_io_set_args(i32, ptr)\n");
     Out.str("declare void @axiom_arena_enter()\n");
     Out.str("declare void @axiom_arena_exit()\n");
     Out.str("declare void @axiom_vec_drop(ptr)\n");
     Out.str("declare void @axiom_vec_u8_drop(ptr)\n");
+    Out.str("declare void @axiom_map_drop(ptr)\n");
+    Out.str("declare void @axiom_smap_drop(ptr)\n");
+    Out.str("declare void @axiom_strbuf_drop(ptr)\n");
     Out.str("declare void @axiom_fault(i32) noreturn\n");
+    Out.str("declare void @axiom_program_end()\n");
+    // A StrBuf can put a NUL into a str, so `%s` would not print all of it.
+    Out.str("declare i32 @putchar(i32)\n");
+    Out.str("define internal void @ax.print_str(ptr %s) {\nentry:\n  %n = call i64 @axiom_str_len(ptr %s)\n  br label %next\nnext:\n");
+    Out.str("  %i = phi i64 [ 0, %entry ], [ %j, %put ]\n  %more = icmp ult i64 %i, %n\n  br i1 %more, label %put, label %done\nput:\n");
+    Out.str("  %p = getelementptr inbounds i8, ptr %s, i64 %i\n  %b = load i8, ptr %p\n  %c = zext i8 %b to i32\n");
+    Out.str("  %r = call i32 @putchar(i32 %c)\n  %j = add i64 %i, 1\n  br label %next\ndone:\n  ret void\n}\n");
+    emit_get_or("map", "i8", "i64");
+    emit_get_or("smap", "i64", "ptr");
     Out.str("@.s1_fmt = private unnamed_addr constant [29 x i8] c\"[Axiom Stage-1 Native] %llu\\0A\\00\"\n");
     Out.str("@.s1_signed_fmt = private unnamed_addr constant [29 x i8] c\"[Axiom Stage-1 Native] %lld\\0A\\00\"\n");
     Out.str("@.s1_i64 = private unnamed_addr constant [5 x i8] c\"%lld\\00\"\n");
     Out.str("@.s1_u64 = private unnamed_addr constant [5 x i8] c\"%llu\\00\"\n");
-    Out.str("@.s1_str = private unnamed_addr constant [3 x i8] c\"%s\\00\"\n");
     Out.str("@.s1_true = private unnamed_addr constant [5 x i8] c\"true\\00\"\n");
     Out.str("@.s1_false = private unnamed_addr constant [6 x i8] c\"false\\00\"\n");
     Out.str("@.s1_sp = private unnamed_addr constant [2 x i8] c\" \\00\"\n");
@@ -1870,13 +2133,27 @@ fn emit_llvm_prelude()
 }
 
 fn emit_externs()
-    uses { State, Tokens, AstNodes, Out }
+    uses { State, Tokens, AstNodes, Params, Out }
 {
     let mut def = AstNodes[0].b;
     while def != 0 {
-        Out.str("declare i64 @");
+        Out.str("declare ");
+        emit_c_type(AstNodes[def].ty);
+        Out.str(" @");
         emit_tok(AstNodes[def].tok);
-        Out.str("(i64)\n");
+        Out.str("(");
+        let mut p = AstNodes[def].a;
+        while p != 0 {
+            emit_c_type(Params[p].ty);
+            if Params[p].ty == 3 {
+                Out.str(" zeroext");
+            }
+            p = Params[p].next;
+            if p != 0 {
+                Out.str(", ");
+            }
+        }
+        Out.str(")\n");
         def = AstNodes[def].b;
     }
 }
@@ -1917,7 +2194,7 @@ fn emit_llvm_module() -> u64
     }
     Out.str("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n  call void @axiom_io_set_args(i32 %argc, ptr %argv)\n  %res = call i64 ");
     emit_fn_name(main_fi);
-    Out.str("()\n  call i32 (ptr, ...) @printf(ptr ");
+    Out.str("()\n  call void @axiom_program_end()\n  call i32 (ptr, ...) @printf(ptr ");
     if Fns[main_fi].ret == 7 {
         Out.str("@.s1_signed_fmt");
     } else {

@@ -437,7 +437,7 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (2, p("", "12 10"), "t:4:6: expected `;` or `}`, found `10`"),
         (3, p("", "-1"), "t:4:3: expected u64, found i64"),
         (3, p("", "1?"), "t:4:4: `?` requires a Result operand"),
-        (2, p("", "match 1 { _ => 2 }"), "t:4:3: `match` is not in"),
+        (2, p("", "match 1 { 1 if true => 2, _ => 3 }"), "t:4:15: expected"),
         (3, p("", "break; 1"), "t:4:3: `break` outside of `while`"),
         (3, p("", "let x = if true { 1 } else { false }; x"), "t:4:32: expected u64, found bool"),
         (2, p("", "let (a, b) = (1, 2); 1"), "t:4:7: expected a name"),
@@ -445,14 +445,14 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (2, p("", "1 = 2; 1"), "t:4:5: only a variable, struct field or table column"),
         (3, p("", "if true { 1 } else { false }"), "t:4:24: expected u64, found bool"),
         // Items.
-        (2, p("struct P { x: i64 }", "1"), "t:2:15: only u64, bool, str, named structs and Option<Record> are supported as struct fields"),
+        (2, p("struct P { x: i64 }", "1"), "t:2:15: only u64, bool, str, Ptr, named structs and Option<Record> are supported as struct fields"),
         (2, p("enum E {}", "1"), "t:2:6: an enum without variants"),
         (2, p("test \"a\" { assert(true); }", "1"), "t:2:1: `test` is not in"),
         (2, p("const X: u64 = 3;", "1"), "t:2:1: expected `fn`, `table`, `struct`, `enum`, `typestate`, `trait` or `impl`"),
-        (2, p("@memo", "1"), "t:2:1: only `@gpu` and `@server` annotations are in the self-hosted subset"),
+        (2, p("@memo", "1"), "t:2:1: only `@gpu`, `@server` and `@client` annotations are in the self-hosted subset"),
         (2, p("fn f<T,U>(x:T)->T {x}", "1"), "t:2:7: generic functions support one type parameter"),
-        (2, p("fn f(x: u64) -> u64 decreases { x } { x }", "1"), "t:2:21: `decreases` is not in"),
-        (2, p("fn f(x: u64) -> u64 ensures |r| { r == old(x) } { x }", "1"), "t:2:40: `old` is not in"),
+        (2, p("fn f(x: u64) -> u64 decreases { x } { x }", "1"), "t:2:21: expected `{`, found `decreases`"),
+        (2, p("fn f(x: u64) -> u64 { old(x) }", "1"), "`old`"),
         (2, p("fn f(x: u64, x: u64) -> u64 { x }", "1"), "t:2:14: `x` is defined twice"),
         // Names, types, effects and mutability.
         (3, p("", "12 & true"), "t:4:8: expected u64, found bool"),
@@ -678,14 +678,15 @@ fn a_contract_is_proven_only_if_it_holds() {
         (f("requires { x > 5 && x < 3 } ensures |r| { r == 99 }", "x"), "no input satisfies `requires`"),
         (f("requires { x > 5, x < 3 }", "x"), "no input satisfies `requires`"),
         ("module t\nfn main() -> u64 requires { false } { 0 }\n".to_owned(), "no input satisfies `requires`"),
-        (f("ensures |r| { r == 0 }", "let mut i = x; while i > 0 { i -= 1; } i"), "cannot use `while`"),
+        (f("ensures |r| { r == 0 }", "let mut i = x; while i > 1 { i -= 1; } i"), "UNPROVEN `f`: the inferred loop invariants"),
+        (f("ensures |r| { r == 0 }", "while x > 0 { } x"), "UNPROVEN `f`: the inferred loop invariants"),
         // Only the contract of a callee counts.
         (calls(&format!("{positive} {{ x }}"), &format!("{one} {{ g(x) }}")), weak),
         (calls("{ if x > 0 { return x; } 1 }", &format!("{one} {{ g(x) }}")), weak),
         // A callee without `ensures` has to end with a result too, however far away it is.
         (calls("requires { x < 10 } { 1 / 0 }", &zero("g(0)")), "Proof FAILED (counterexample found) for `g`"),
         (calls("{ 18446744073709551615 + 1 }", &zero("g(0)")), "Proof FAILED (counterexample found) for `g`"),
-        (calls("{ let mut i = x; while i < 1 { i = 1 / 0; } i }", &zero("g(0)")), "UNPROVEN `g`: the self-hosted prover cannot use `while`"),
+        (calls("{ let mut i = x; while i < 1 { i = 1 / 0; } i }", &zero("g(0)")), "UNPROVEN `g`: the inferred loop invariants"),
         (calls("{ h(x) }\nfn h(x: u64) -> u64 { 1 / x }", &zero("g(0)")), "Proof FAILED (counterexample found) for `h`"),
         // Nothing runs here that could check a `requires` which has no proof.
         (calls(&format!("{positive} {{ x }}"), "{ g(0) }"), "t:3:23: UNPROVEN `requires` of `g`"),
@@ -693,6 +694,7 @@ fn a_contract_is_proven_only_if_it_holds() {
     #[rustfmt::skip]
     let kept: &[(String, &[&str])] = &[
         (f("ensures |r| { r <= 10 }", "let mut y = x; if x > 10 { y = 10; } y"), &["f"]),
+        (f("ensures |r| { r == 0 }", "let mut i = x; while i > 0 { i -= 1; } i"), &["f"]),
         (f("requires { x < 10 } ensures |r| { r <= 10 }", "let mut y = x; y += 1; y"), &["f"]),
         (f("requires { x < 100 } ensures |r| { r > x }", "x + 1"), &["f"]),
         (f("ensures |r| { r == x }", "let y = x; if x > 3 { let y = 1; } y"), &["f"]),
