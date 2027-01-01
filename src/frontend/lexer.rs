@@ -386,11 +386,17 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                     })?;
                 TokenKind::Float(value.to_bits())
             } else {
-                let value = i128::from_str_radix(digits, radix).map_err(|_| LexError {
-                    message: format!("invalid integer literal '{}'", &src[start..i]),
+                // Only digits remain, so this fails for no other reason. A `-` is a token of its
+                // own, and the type checker knows the smaller range of an `i64`.
+                let value = u64::from_str_radix(digits, radix).map_err(|_| LexError {
+                    message: format!(
+                        "integer literal '{}' does not fit in u64, whose largest value is {} (U64.MAX)",
+                        &src[start..i],
+                        u64::MAX
+                    ),
                     span,
                 })?;
-                TokenKind::Int(value)
+                TokenKind::Int(value.into())
             };
             tokens.push(Token { kind, span });
             col += i - start;
