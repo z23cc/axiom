@@ -151,6 +151,7 @@ impl Parser {
             let mod_origin = Some(name.clone());
             match &mut item {
                 Item::Struct(s) => s.origin_module = mod_origin,
+                Item::TypeAlias(t) => t.origin_module = mod_origin,
                 Item::Test(t) => t.origin_module = mod_origin,
                 Item::Fn(f) => {
                     f.is_priv = is_priv;
@@ -412,6 +413,7 @@ impl Parser {
             name,
             base_ty,
             predicate,
+            origin_module: None,
             span: start,
         })
     }

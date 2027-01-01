@@ -104,6 +104,7 @@ pub struct RefinementTypeDef {
     pub name: String,
     pub base_ty: TypeExpr,
     pub predicate: Expr,
+    pub origin_module: Option<String>,
     pub span: Span,
 }
 

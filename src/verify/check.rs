@@ -850,6 +850,7 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
                     span: td.span,
                 };
                 let mut synth = FnDef::of_body(td.name.clone(), &m.name, body, td.span);
+                synth.origin_module.clone_from(&td.origin_module);
                 synth.params.push(Param {
                     name: "self".into(),
                     ty: td.base_ty.clone(),

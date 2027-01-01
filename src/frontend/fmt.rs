@@ -93,6 +93,7 @@ pub fn format_item(item: &Item) -> String {
             name,
             base_ty,
             predicate,
+            origin_module: _,
             span: _,
         }) => format!(
             "type {} = {} where {};",

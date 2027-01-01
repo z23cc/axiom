@@ -747,6 +747,26 @@ fn main() -> u64 { open().twice() }";
 }
 
 #[test]
+fn the_condition_of_an_imported_type_can_call_a_private_function() {
+    let lib = "module lib
+fn ok(x: u64) -> bool { x > 1 }
+pub type Good = u64 where ok(self);
+pub fn same(x: Good) -> u64 { x }";
+    let files = [("lib.ax", lib)];
+    let main = "module main\nimport lib;\nfn main() -> u64 { let g: Good = VALUE; same(g) }";
+    let (out, _) = workspace(&main.replace("VALUE", "2"), &files, &["check"], 0);
+    assert!(out.contains("Proven (SMT_T1)  main"), "{out}");
+    let (out, _) = workspace(&main.replace("VALUE", "1"), &files, &["check"], 2);
+    assert!(out.contains("Proof Failed"), "{out}");
+    let other = "module main
+import lib;
+type Mine = u64 where lib::ok(self);
+fn main() -> u64 { 0 }";
+    let (out, _) = workspace(other, &files, &["check"], 2);
+    assert!(out.contains("[PRIVATE_SYMBOL_ACCESS]"), "{out}");
+}
+
+#[test]
 fn the_methods_of_a_trait_are_as_visible_as_the_trait() {
     let lib = "module lib
         pub struct Account { balance: u64 }
