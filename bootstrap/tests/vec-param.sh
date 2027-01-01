@@ -104,7 +104,7 @@ reject_llvm push 'fn bad(v: Vec<u64>) { v.push(1); }' \
 reject_llvm set 'fn bad(v: Vec<u64>) { v[0] = 1; }' \
     3 'cannot mutate immutable binding' IMMUTABLE_MUTATION
 reject_llvm pop 'fn bad(v: Vec<u64>) { v.pop(); }' \
-    3 'cannot mutate immutable binding' MVS_IMMUTABLE_BORROW_AS_MUT
+    3 'cannot mutate immutable binding' IMMUTABLE_MUTATION
 reject_llvm alias_mut 'fn bad(v: Vec<u64>) { let mut w = v; w.push(1); }' \
     3 'copies or moves a value with one owner' MVS_IMMUTABLE_BORROW_AS_MUT
 reject_llvm escape 'fn bad(v: Vec<u64>) -> Vec<u64> { v }' \
