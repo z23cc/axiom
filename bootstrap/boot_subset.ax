@@ -322,6 +322,7 @@ pub fn build_methods()
 //  170 extern declaration: a=parameter head b=next declaration (head in AstNodes[0].b)
 //      c=parameter count d=1 private e=uses f=1 if it has a `uses` clause ty=result
 //  171 extern call: b=arguments c=count e=declaration
+//  172 assert, or assert_eq as `==`: a=condition. The prover refuses it, as Stage-0 does.
 //  173 AuditLog.record: b=arguments c=count
 //  175 sanitize: a=operand
 //  176 @server durable table. Its storage is a row of Tables, like that of node 30.
@@ -437,6 +438,7 @@ pub fn build_constructs()
     construct(127, "`audit declassify`", true, false, false, false);
     construct(170, "an external function", true, false, false, false);
     construct(171, "an external call", true, false, false, false);
+    construct(172, "`assert`", true, false, false, false);
     construct(173, "`AuditLog.record`", true, false, false, false);
     construct(175, "`sanitize`", true, false, false, false);
     construct(176, "a durable table declaration", true, true, true, true);

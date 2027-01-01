@@ -360,8 +360,9 @@ in the proof or call functions with effects are reported as UNPROVEN.
 Inclusive ranges and iteration over containers are unsupported. The prover infers
 the invariants of a range as for a `while` and needs no measure. It knows that
 the variable stays between the bounds and that an empty range changes nothing. A `test` block is checked with every effect
-available and leaves no code. `assert` and `assert_eq` are only available there.
-As in `axiom check`, the preconditions of calls in a test are not proved.
+available and leaves no code. In a function, `assert` and `assert_eq` end the
+program with exit code 102 if they do not hold. They are no facts for a proof, so
+a function with one is UNPROVEN where it needs a proof. As in `axiom check`, the preconditions of calls in a test are not proved.
 
 ## Seed provenance
 

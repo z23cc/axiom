@@ -31,7 +31,10 @@ fn rejects(items: &str, code: &str) -> Diagnostic {
 #[test]
 fn unknown_methods_suggest_an_operation_on_the_receiver() {
     for (items, expected) in [
-        ("fn f() uses { Clock } { Clock.now_mss(); }", "now_ms"),
+        (
+            "fn f() uses { Clock } { Clock.monotonic_mss(); }",
+            "monotonic_ms",
+        ),
         ("fn f() { Tensor.zeross(1, 1); }", "zeros"),
         ("fn f() { let mut v: Vec<u64> = []; v.pushh(1); }", "push"),
     ] {
@@ -246,6 +249,8 @@ fn program(op: &Op) -> String {
             "u64" if op.owner == "Rand" && i == 1 => "1",
             "u64" | "K" | "V" | "Row..." | "..." => "0",
             "i64" => "-1",
+            // `split` and `replace` need a text to look for.
+            "str" if matches!(op.owner, "Str" | "str") => "\"a\"",
             "str" => "\"\"",
             "f64" => "0.0",
             "A" => "0",
@@ -259,6 +264,9 @@ fn program(op: &Op) -> String {
             "Fn" => match op.name {
                 "map" => "|x| x",
                 "fold" => "|a, x| a + x",
+                _ if op.owner == "Vec<str>" => "|x| x == \"\"",
+                _ if matches!(op.owner, "Vec<f64>" | "Vec<f32>") => "|x| x == 0.0",
+                _ if op.owner == "Vec<T>" => "|x| x.value == 0",
                 _ => "|x| x == 0",
             },
             ty => panic!("missing argument for {ty}"),
@@ -285,8 +293,8 @@ fn each_builtin_has_interpreter_and_native_dispatch() {
     for op in OPS.iter().filter(|op| op.owner != TEXT) {
         let source = program(op);
         let m = parse_module(&source).unwrap_or_else(|e| panic!("{source}\n{e:?}"));
-        // The two internal UTF-8 operations are only exposed inside std_bytes.
-        if !matches!(op.name, "__freeze_utf8" | "__copy_utf8") {
+        // Only the library can call an operation whose name starts with `__`.
+        if !op.name.starts_with("__") {
             let result = check_module(&m);
             assert!(!result.has_errors(), "{source}\n{:?}", result.diagnostics);
         }
