@@ -1173,7 +1173,7 @@ fn smt_wraps_signed_elements_stored_in_unsigned_vectors() {
 fn smt_unrolls_while_conditions_on_converted_bits_with_signed_comparison() {
     let body = "let a: u64 = 18446744073709551615;
         let mut i: i64 = 0; let mut n: u64 = 0;
-        while I64.from_bits(a) < i { n += 1; i = i - 1; }
+        while I64.from_bits(a) < i { n += 1; i -= 1; }
         n";
     assert_claim("", "u64", body, "r == 0", VerifyStatus::ProofFailed);
     assert_claim("", "u64", body, "r == 1", VerifyStatus::Proven);

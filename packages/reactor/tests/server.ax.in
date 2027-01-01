@@ -25,7 +25,7 @@ fn main() -> u64 uses { Ffi, Net, Io, Console } {
         let path = sanitize(server.path());
         let body = sanitize(server.body());
         if !server.reply(201, f"{version} {method} {path} {body}") { Io.exit(5); }
-        served = served + 1;
+        served += 1;
     }
     if !server.shutdown(2000) { Io.exit(6); }
     0
