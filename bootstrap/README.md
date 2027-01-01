@@ -66,9 +66,20 @@ the postcondition. In `examples/proof_views.ax`, three functions are proved.
 Strict verification can use consecutive immutable literal bindings before a call.
 The executable retains its precondition checks and returns 16.
 
-For annotated loops the verifier checks the invariant on entry, after a
-loop iteration and at exit against the remaining proof obligations.
-This establishes partial correctness. It does not prove termination.
+A `while` loop can have `invariant` clauses and one `decreases` measure of type
+`u64` or `i64`. The verifier proves that the measure stays nonnegative and gets
+smaller in each iteration. It has no effect when the program runs. A loop with
+only an `invariant` is proved partially correct, without termination.
+
+For a loop without an `invariant` the verifier guesses candidates from the
+condition, the first values of the variables, the branches and the
+postcondition. It keeps those that Z3 proves on entry and after each iteration,
+and checks them again in the proof of the function. It also has to prove that
+such a loop ends. This covers binary searches, linear scans and simple sums,
+including `examples/partition`, `examples/index_lookup/search.ax` and
+`examples/verification/auto_invariant_loop.ax`. An adjacent order in a
+precondition extends to all pairs by an induction that Z3 checks. Loops with
+`break` or `continue` and functions that change or return vectors have no proof.
 The inductive sum example must return 5050.
 
 The LLVM backend accepts named `Vec<u64>` values and vector literals as read-only borrows
@@ -90,14 +101,26 @@ name yet, and `import a::b` and `as` are unsupported.
 
 Modules with explicit `pub` exports restrict which declarations importers can
 use. Fields and methods marked `priv` can only be accessed within the declaring module.
-Inherent `impl` blocks on named structs support static functions, `self` and
-`mut self`. Contracts on these methods are unsupported.
+Inherent `impl` blocks on named structs support static functions, `self`,
+`mut self` and `take self`. Contracts on these methods are unsupported.
 
 Importing `std_json_value` compiles the original library source together with
 the parts of `std_json` that the program can reach. All reachable code must be
-in the subset. A struct field can be a `Vec<u8>` that grows with `push`. The
-`let` that binds the struct literal owns the buffer, and the checker rejects
-copying, returning or replacing such a struct. The ledger gateway in
+in the subset.
+
+A struct field or a local variable can be a `Vec<u64>`, `Vec<u8>`,
+`Map<str, u64>`, `Map<u64, u64>` or `StrBuf`. Each container has one owner, the
+`let` that binds its constructor or the struct around it, and is released
+exactly once on every path. A function can return a struct that owns containers
+if the result is a literal or another call. The checker rejects copying,
+replacing or passing such a struct, and returning a named one. Methods borrow it
+through `self` and change it through `mut self`, also inside an inner `arena`.
+Programs that import `std_bytes` compile the reachable part of its original
+source. `Bytes.into_utf8` consumes its variable, and a Result variable has the
+methods `is_ok`, `is_err` and `unwrap_or`. The prover reports functions that use
+containers as unproven.
+
+The ledger gateway in
 `examples/ledger/edge.ax` decodes and answers JSON requests and returns 42.
 
 LLVM supports `Result<Success, Error>` with named records for both payloads.
