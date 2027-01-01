@@ -21,11 +21,11 @@ fn exact_sums_use_the_current_length() {
     verify(
         r#"module sums
         fn one(x: u64) -> u64 ensures |r| { r == x } {
-            let mut v = Vec.new(); v.push(x); v.wrapping_sum()
+            let mut v: Vec<u64> = []; v.push(x); v.wrapping_sum()
         }
-        fn input(v: Vec<u64>) -> u64 requires { v.len() == 1 } ensures |r| { r == v.get(0) } { v.wrapping_sum() }
+        fn input(v: Vec<u64>) -> u64 requires { v.len() == 1 } ensures |r| { r == v[0] } { v.wrapping_sum() }
         fn reversed(v: Vec<u64>) -> u64 requires { 2 == v.len() }
-            ensures |r| { r == v.get(0) +% v.get(1) } { v.wrapping_sum() }
+            ensures |r| { r == v[0] +% v[1] } { v.wrapping_sum() }
         fn bad(v: Vec<u64>) -> u64 requires { v.len() == 1 }
             ensures |r| { r == 42 } { v.wrapping_sum() }
         fn may_have_one(v: Vec<u64>) -> u64 requires { v.len() <= 1 }
@@ -105,8 +105,8 @@ fn guarded_sums_count_only_present_elements_and_wrap() {
         r#"module guarded
         fn prefix(v: Vec<u64>) -> u64 requires { v.len() < 3 }
             ensures |r| { v.len() != 0 || r == 0,
-                          v.len() != 1 || r == v.get(0),
-                          v.len() != 2 || r == v.get(0) +% v.get(1) } { v.wrapping_sum() }
+                          v.len() != 1 || r == v[0],
+                          v.len() != 2 || r == v[0] +% v[1] } { v.wrapping_sum() }
         fn reversed(v: Vec<u8>) -> u64 requires { 16 >= v.len() }
             ensures |r| { r <= 4080 } { v.wrapping_sum() }
         fn strict(v: Vec<u8>) -> u64 requires { 17 > v.len() }
@@ -171,7 +171,7 @@ fn guarded_sum_does_not_hide_an_earlier_bounds_fault() {
     let module = parse_module(
         r#"module faults
         fn first(v: Vec<u64>) -> u64 requires { v.len() <= 1 }
-            ensures |r| { r == 0 } { let x = v.get(0); v.wrapping_sum() }"#,
+            ensures |r| { r == 0 } { let x = v[0]; v.wrapping_sum() }"#,
     )
     .unwrap();
     let check = check_module(&module);
@@ -198,7 +198,7 @@ fn push_of_pop_does_not_force_an_even_sum() {
 fn push_of_pop_restores_a_single_element() {
     let source = r#"module restore
         fn main() -> u64 ensures |r| { r == 5 } {
-            let mut v = Vec.new(); v.push(5); v.push(v.pop()); v.wrapping_sum()
+            let mut v: Vec<u64> = []; v.push(5); v.push(v.pop()); v.wrapping_sum()
         }"#;
     let module = parse_module(source).unwrap();
     let mut interp = Interpreter::new(&module, 1);
@@ -210,8 +210,8 @@ fn push_of_pop_restores_a_single_element() {
 fn get_checks_bounds_after_popping_its_index() {
     let module = parse_module(
         r#"module popped_index
-        fn read(mut v: Vec<u64>) -> u64 requires { v.len() == 1, v.get(0) == 0 }
-            ensures |r| { r == 0 } { v.get(v.pop()) }"#,
+        fn read(mut v: Vec<u64>) -> u64 requires { v.len() == 1, v[0] == 0 }
+            ensures |r| { r == 0 } { v[v.pop()] }"#,
     )
     .unwrap();
     let check = check_module(&module);
@@ -235,9 +235,9 @@ fn bounded_sums_require_a_current_unaliased_receiver() {
             v.clear(); v.wrapping_sum()
         }
         fn write(mut v: Vec<u64>) -> u64 requires { v.len() == 1 } ensures |r| { r == 0 } {
-            v.set(0, v.pop()); 0
+            v[0] = v.pop(); 0
         }
-        fn order(mut v: Vec<u64>) -> u64 requires { v.len() == 3, v.get(2) == 0, v.get(1) == 5 }
+        fn order(mut v: Vec<u64>) -> u64 requires { v.len() == 3, v[2] == 0, v[1] == 5 }
             ensures |r| { r == 5 } { v.set(v.pop(), v.pop()); v.wrapping_sum() }
         "#,
         &[
@@ -253,7 +253,7 @@ fn bounded_sums_require_a_current_unaliased_receiver() {
 fn sum_matches_wrapping_runtime_arithmetic() {
     let source = r#"module wrapping
         fn main() -> u64 ensures |r| { r == 0 } {
-            let mut v = Vec.new(); v.push(18446744073709551615); v.push(1); v.wrapping_sum()
+            let mut v: Vec<u64> = []; v.push(18446744073709551615); v.push(1); v.wrapping_sum()
         }"#;
     verify(source, &[("main", Proven)]);
     let module = parse_module(source).unwrap();
@@ -267,10 +267,10 @@ fn induction_proves_only_the_requested_identity_fill() {
         fn element(n: u64, j: u64) -> u64
             requires { j < n, n <= 1000 } ensures |r| { r == j }
         {
-            let mut v = Vec.new();
+            let mut v: Vec<u64> = [];
             let mut i: u64 = 0;
-            while i < n { v.push(i); i = i + 1; }
-            v.get(j)
+            while i < n { v.push(i); i += 1; }
+            v[j]
         }"#;
     verify(source, &[("element", Proven)]);
     verify(&source.replace("v.get(j)", "v[j]"), &[("element", Proven)]);
@@ -286,16 +286,16 @@ fn induction_proves_only_the_requested_identity_fill() {
 #[test]
 fn integer_views_are_read_only_array_projections() {
     let source = r#"module projections
-        fn make(x: u64) -> Vec<u64> ensures |r| { r.view().len() == 1, r.view().get(0) == x }
-        { let mut v = Vec.new(); v.push(x); v }
-        fn first(v: Vec<u64>) -> u64 requires { v.view().len() > 0 }
-            ensures |r| { r == v.view().get(0) } { v.get(0) }
-        fn lookup(m: Map, k: u64) -> u64 requires { m.view().has(k) }
-            ensures |r| { m.view().len() > 0, r == m.view().get(k) } { m.get(k) }
+        fn make(x: u64) -> Vec<u64> ensures |r| { r.len() == 1, r[0] == x }
+        { let mut v: Vec<u64> = []; v.push(x); v }
+        fn first(v: Vec<u64>) -> u64 requires { v.len() > 0 }
+            ensures |r| { r == v[0] } { v[0] }
+        fn lookup(m: Map<u64, u64>, k: u64) -> u64 requires { m.has(k) }
+            ensures |r| { m.len() > 0, r == m.get_or(k, 0) } { m.get_or(k, 0) }
         fn main() -> u64 {
             let v = make(99);
-            let mut m = Map.new();
-            m.set(1, first(v));
+            let mut m = Map<u64, u64>.new();
+            m[1] = first(v);
             lookup(m, 1)
         }"#;
     verify(
@@ -310,12 +310,12 @@ fn integer_views_are_read_only_array_projections() {
 fn byte_and_signed_map_views_preserve_the_element_type() {
     verify(
         r#"module typed_views
-        fn byte(v: Vec<u8>) -> u64 requires { v.view().len() == 1 }
-            ensures |r| { r == v.view().get(0), r < 256 } { v.get(0) }
+        fn byte(v: Vec<u8>) -> u64 requires { v.len() == 1 }
+            ensures |r| { r == v[0], r < 256 } { v[0] }
         fn signed(m: Map<u64,i64>, k: u64) -> i64
-            ensures |r| { r == m.view().get(k) } { m.get(k) }
-        fn missing(m: Map, k: u64) -> u64 requires { !m.view().has(k) }
-            ensures |r| { r == 0 } { m.get(k) }
+            ensures |r| { r == m.get_or(k, 0) } { m.get_or(k, 0) }
+        fn missing(m: Map<u64, u64>, k: u64) -> u64 requires { !m.has(k) }
+            ensures |r| { r == 0 } { m.get_or(k, 0) }
         "#,
         &[("byte", Proven), ("signed", Proven), ("missing", Proven)],
     );
@@ -326,11 +326,11 @@ fn view_get_must_have_a_valid_index_on_each_reachable_path() {
     verify(
         r#"module checked
         fn guarded(v: Vec<u64>) -> u64
-            ensures |r| { v.view().len() == 0 || r == v.view().get(0) }
-            { if v.len() == 0 { 0 } else { v.get(0) } }
-        fn bad(v: Vec<u64>) -> u64 ensures |r| { v.view().get(0) >= 0 } { 0 }
-        fn wrong(v: Vec<u64>) -> u64 requires { v.view().len() == 1 }
-            ensures |r| { r != v.view().get(0) } { v.get(0) }
+            ensures |r| { v.len() == 0 || r == v[0] }
+            { if v.len() == 0 { 0 } else { v[0] } }
+        fn bad(v: Vec<u64>) -> u64 ensures |r| { v[0] >= 0 } { 0 }
+        fn wrong(v: Vec<u64>) -> u64 requires { v.len() == 1 }
+            ensures |r| { r != v[0] } { v[0] }
         "#,
         &[
             ("guarded", Proven),
@@ -364,11 +364,11 @@ fn byte_vector_literals_narrow_elements_to_u8() {
         (
             "module m
              fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 300 } {
-                 let v: Vec<u8> = [n]; v.get(0)
+                 let v: Vec<u8> = [n]; v[0]
              }",
             "module m
              fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 44 } {
-                 let v: Vec<u8> = [n]; v.get(0)
+                 let v: Vec<u8> = [n]; v[0]
              }",
         ),
         (
@@ -376,42 +376,42 @@ fn byte_vector_literals_narrow_elements_to_u8() {
              fn f(mut t: Vec<u64>, n: u64) -> u64
                  requires { t.len() == 2, n == 300 } ensures |r| { r == 0 } {
                  let v: Vec<u8> = [n];
-                 if v.get(0) == 300 { 0 } else { t.set(5000, 7); 0 }
+                 if v[0] == 300 { 0 } else { t[5000] = 7; 0 }
              }",
             "module m
              fn f(mut t: Vec<u64>, n: u64) -> u64
                  requires { t.len() == 2, n == 300 } ensures |r| { r == 0 } {
                  let v: Vec<u8> = [n];
-                 if v.get(0) == 44 { 0 } else { t.set(5000, 7); 0 }
+                 if v[0] == 44 { 0 } else { t[5000] = 7; 0 }
              }",
         ),
         (
             "module m
-             fn g(v: Vec<u8>) -> u64 { v.get(0) }
+             fn g(v: Vec<u8>) -> u64 { v[0] }
              fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 300 } { g([n]) }",
             "module m
-             fn g(v: Vec<u8>) -> u64 { v.get(0) }
+             fn g(v: Vec<u8>) -> u64 { v[0] }
              fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 44 } { g([n]) }",
         ),
         (
             "module m
              struct B { b: Vec<u8> }
              fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 300 } {
-                 let b = new B { b: [n] }; b.b.get(0)
+                 let b = new B { b: [n] }; b.b[0]
              }",
             "module m
              struct B { b: Vec<u8> }
              fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 44 } {
-                 let b = new B { b: [n] }; b.b.get(0)
+                 let b = new B { b: [n] }; b.b[0]
              }",
         ),
         (
             "module m
              fn make(n: u64) -> Vec<u8> { [n] }
-             fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 300 } { make(n).get(0) }",
+             fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 300 } { make(n)[0] }",
             "module m
              fn make(n: u64) -> Vec<u8> { [n] }
-             fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 44 } { make(n).get(0) }",
+             fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 44 } { make(n)[0] }",
         ),
     ] {
         verify(wrong, &[("f", ProofFailed)]);
@@ -431,10 +431,10 @@ fn vector_element_access_requires_bounds_for_signed_and_struct_elements() {
         ),
         (
             "module m
-             fn f(mut v: Vec<i64>, i: u64) -> u64 ensures |r| { r == 1 } { v.set(i, -7); 1 }",
+             fn f(mut v: Vec<i64>, i: u64) -> u64 ensures |r| { r == 1 } { v[i] = -7; 1 }",
             "module m
              fn f(mut v: Vec<i64>, i: u64) -> u64
-                 requires { i < v.len() } ensures |r| { r == 1 } { v.set(i, -7); 1 }",
+                 requires { i < v.len() } ensures |r| { r == 1 } { v[i] = -7; 1 }",
         ),
         (
             "module m
@@ -461,11 +461,11 @@ fn vector_element_access_requires_bounds_for_signed_and_struct_elements() {
         (
             "module m
              struct P { x: u64, y: u64 }
-             fn f(vs: Vec<P>, i: u64) -> u64 ensures |r| { r >= 0 } { let p = vs.get(i); p.x }",
+             fn f(vs: Vec<P>, i: u64) -> u64 ensures |r| { r >= 0 } { let p = vs[i]; p.x }",
             "module m
              struct P { x: u64, y: u64 }
              fn f(vs: Vec<P>, i: u64) -> u64
-                 requires { i < vs.len() } ensures |r| { r >= 0 } { let p = vs.get(i); p.x }",
+                 requires { i < vs.len() } ensures |r| { r >= 0 } { let p = vs[i]; p.x }",
         ),
     ] {
         verify(wrong, &[("f", ProofFailed)]);
@@ -550,7 +550,7 @@ fn a_proof_follows_the_elements_of_an_aliased_type() {
 fn a_generic_push_falls_back() {
     verify(
         "module m
-         fn bad<T>(x: T) -> u64 ensures |r| { r == 0 } { let mut v = Vec.new(); v.push(x); 0 }",
+         fn bad<T>(x: T) -> u64 ensures |r| { r == 0 } { let mut v: Vec<T> = []; v.push(x); 0 }",
         &[("bad", FallbackSim)],
     );
 }
@@ -561,7 +561,7 @@ fn map_len_fits_without_overflow_and_clear_sets_length_to_zero() {
         "module m
          fn insert_len(mut m: Map<u64, u64>, k: u64) -> u64
              requires { !m.has(k) } ensures |r| { r == old(m.len()) + 1 }
-         { m.set(k, 1); m.len() }
+         { m[k] = 1; m.len() }
          fn clear_len(mut m: Map<u64, u64>) -> u64
              ensures |r| { r == 0 }
          { m.clear(); m.len() }",
@@ -574,15 +574,15 @@ fn a_view_resolves_the_container_and_its_type_arguments() {
     let source = "module m
         type N = u64;
         type Row = Vec<u64>;
-        fn size(v: Row) -> u64 ensures |r| { r == v.view().len() } { v.len() }
-        fn length(v: Vec<N>) -> u64 ensures |r| { r == v.view().len() } { v.len() }
-        fn lookup(m: Map<u64, N>, k: N) -> u64 requires { m.view().has(k) }
-            ensures |r| { r == m.view().get(k) } { m.get(k) }
+        fn size(v: Row) -> u64 ensures |r| { r == v.len() } { v.len() }
+        fn length(v: Vec<N>) -> u64 ensures |r| { r == v.len() } { v.len() }
+        fn lookup(m: Map<u64, N>, k: N) -> u64 requires { m.has(k) }
+            ensures |r| { r == m.get_or(k, 0) } { m.get_or(k, 0) }
         fn main() -> u64 {
             let row: Row = [1];
             let numbers: Vec<N> = [2, 3];
             let mut m = Map<u64, N>.new();
-            m.set(1, 39);
+            m[1] = 39;
             size(row) + length(numbers) + lookup(m, 1)
         }";
     verify(

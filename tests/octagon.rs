@@ -37,11 +37,7 @@ fn local_proofs_skip_solver_and_mixed_queries_keep_their_original_order() {
         fn parity(x: u64, y: u64) -> u64 requires { x == y, x + y == 1 } { x }
         fn nonlinear(x: u64) -> u64 requires { x * x < 0 } { x }
         fn bad(x: u64) -> u64 requires { x == 3 }
-            ensures |r| { r == 3 }
-            ensures |r| { r * r == 9 }
-            ensures |r| { r > 0 }
-            ensures |r| { r * r == 8 }
-            ensures |r| { r <= 3 }
+            ensures |r| { r == 3, r * r == 9, r > 0, r * r == 8, r <= 3 }
         { x }
     ",
     )

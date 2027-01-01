@@ -344,8 +344,8 @@ enum Q { A { v: Vec<u64> }, B }
 struct W { q: Q }
 effect E { fn op(v: Vec<u64>) -> u64; fn two(w: Vec<u64>, v: Vec<u64>) -> u64; }
 impl H {
-    fn plus(self, n: u64) -> u64 { self.v.get(0) + n }
-    fn join(self, take h: H) -> u64 { self.v.get(0) + eath(take h) }
+    fn plus(self, n: u64) -> u64 { self.v[0] + n }
+    fn join(self, take h: H) -> u64 { self.v[0] + eath(take h) }
     fn end(take self) -> u64 { self.v.len() }
 }
 fn mk(n: u64) -> Vec<u64> { [n, n + 1] }
@@ -456,7 +456,7 @@ fn eat(take v: Vec<u64>) -> u64 { v.len() }
 fn grow(mut v: Vec<u64>) -> u64 { v.push(1); v.len() }
 fn work(v: Vec<u64>) -> u64 uses { Log } { let n = Log.note(1); v.len() + n }
 fn pops(mut v: Vec<u64>) -> u64 uses { Log } { let n = v.len(); Log.note(1); n - v.len() }
-fn read(v: Vec<u64>) -> u64 uses { Log } requires { v.len() == 2000 } ensures |r| { r >= 0 } { Log.note(1); v.get(1500) }
+fn read(v: Vec<u64>) -> u64 uses { Log } requires { v.len() == 2000 } ensures |r| { r >= 0 } { Log.note(1); v[1500] }
 fn keep(x: u64) -> u64 uses { T } { let k = T.insert(x); T.len() }";
 
 #[test]
@@ -562,7 +562,7 @@ fn a_handler_uses_what_is_around_it_and_can_fill_a_table() {
 
 #[test]
 fn an_element_does_not_leave_its_container() {
-    let lists = "fn lists() -> Map<u64, Vec<u64>> { let mut m = Map<u64, Vec<u64>>.new(); m.set(1, [7, 8]); m }";
+    let lists = "fn lists() -> Map<u64, Vec<u64>> { let mut m = Map<u64, Vec<u64>>.new(); m[1] = [7, 8]; m }";
     for body in [
         "if true { let m = p; m.get_or(1, [0]) } else { [0] }",
         "if true { let m: Map<u64, Vec<u64>> = p; m.get_or(1, [0]) } else { [0] }",

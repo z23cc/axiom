@@ -66,7 +66,7 @@ fn parameter_memory_flows_to_returns_shares_and_distinct_stores() {
         "module capture
         fn identity(s: str) -> str { s }
         fn wrapper(s: str) -> str { identity(s) }
-        fn scalar(s: str) -> u64 { Str.len(s) }
+        fn scalar(s: str) -> u64 { s.len() }
         fn save(mut dst: Vec<str>, input: str) { dst.push(input); }
         fn relay(mut dst: Vec<str>, msg: str) { save(mut dst, msg); }
         table Entry { text: str }

@@ -14,12 +14,12 @@ fn own(p: (u64, u64)) -> u64 {
     let own_map = 1;
     let (a, b) = p;
     let m = new Map { 1: 2 };
-    own_tuple + a + b + own_map + m.get(1)
+    own_tuple + a + b + own_map + m.get_or(1, 0)
 }
 fn nested(p: (u64, u64)) -> u64 {
     let (a, b) = swap(p);
     let outer = new Map {
-        a: if a > 0 { let (x, y) = swap((a, b)); let inner = new Map { x: y }; inner.get(x) } else { 0 },
+        a: if a > 0 { let (x, y) = swap((a, b)); let inner = new Map { x: y }; inner.get_or(x, 0) } else { 0 },
         5: b
     };
     let mut sum = 0;
@@ -124,7 +124,7 @@ fn a_function_cannot_have_the_name_of_a_built_in_one() {
 
 #[test]
 fn a_table_cannot_have_the_name_of_a_built_in_module_with_a_method_of_tables() {
-    let lib = "module lib\npub fn f(s: str) -> u64 { Str.len(s) }";
+    let lib = "module lib\npub fn f(s: str) -> u64 { s.len() }";
     for kind in ["table", "durable table"] {
         let program = |name: &str, import: &str, value: &str| {
             format!(
@@ -427,14 +427,14 @@ fn an_error_names_the_file_that_has_its_line() {
     let shapes = "module lib
 struct Circle { r: u64 }
 impl Circle {
-    fn new(r: u64) -> Circle { new Circle { r: r } }
+    fn new(r: u64) -> Circle { new Circle { r } }
     fn area(self) -> u64 { self.r * self.r * 3 }
 }";
     let square = "module main
 import lib;
 struct Square { w: u64 }
 impl Square {
-    fn new(w: u64) -> Square { new Square { w: w, h: 1 } }
+    fn new(w: u64) -> Square { new Square { w, h: 1 } }
     fn area(self) -> u64 { self.w * self.q }
 }
 fn main() -> u64 { 0 }";
@@ -482,7 +482,7 @@ struct Circle { r: u64 }
 impl Circle {
     fn new(r: u64) -> Circle {
         let bad: u64 = \"oops\";
-        new Circle { r: r }
+        new Circle { r }
     }
 }";
     let main = "module main
@@ -558,10 +558,10 @@ fn imports_cannot_declare_constructors_even_with_a_module_prefix() {
 fn a_table_of_the_entry_does_not_take_a_built_in_name_from_an_import() {
     let lib = "module lib
         pub fn half(n: u64) -> Result<u64, str> {
-            if n % 2 == 0 { new Result<u64, str>.Ok { value: n / 2 } } else { new Result<u64, str>.Err { error: \"odd\" } }
+            if n % 2 == 0 { Ok(n / 2) } else { Err(\"odd\") }
         }
         pub fn code(n: u64) -> u64 {
-            match half(n) { Result<u64, str>.Ok as o => o.value, Result<u64, str>.Err as e => 9 }
+            match half(n) { Ok(o) => o, Err(e) => 9 }
         }
         pub fn now() -> u64 uses { Clock } { Clock.now_ms() }";
     for table in ["Result", "Clock", "Json"] {
@@ -716,7 +716,7 @@ fn drop_fault_preserves_shadowed_self_in_text_and_json() {
     let source = "module m
         struct D { n: u64 }
         impl Drop for D { fn drop(self) { let self = self.n; 1 / self; } }
-        fn mk(n: u64) -> D { new D { n: n } }
+        fn mk(n: u64) -> D { new D { n } }
         fn f() ensures { true } { mk(0); }
         fn main() { f() }";
     let expected = "div_by_zero on (1 / self)";
@@ -745,7 +745,7 @@ fn smt_fallback_shows_the_source_call_without_generated_drop_names() {
     let source = "module m
 struct D { n: u64 }
 impl Drop for D { fn drop(self) { 1 / self.n; } }
-fn mk(n: u64) -> D { new D { n: n } }
+fn mk(n: u64) -> D { new D { n } }
 fn f() -> bool ensures { true } {
     let z = true || mk(0).n == 0;
     let y = false || mk(0).n == 0;
@@ -824,7 +824,7 @@ fn counterexample_distinguishes_table_reads_across_key_reassignment() {
 table T { v: u64 }
 struct D { k: Key<T> }
 impl Drop for D { fn drop(self) { 1 / 1; } }
-fn mk(k: Key<T>) -> D { new D { k: k } }
+fn mk(k: Key<T>) -> D { new D { k } }
 fn f(a: Key<T>, b: Key<T>) -> bool uses { T }
     requires { a < T.len(), b < T.len() } ensures |r| { r } {
     let mut x = a;

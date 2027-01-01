@@ -6,12 +6,12 @@ use support::cli;
 const MAXIMUM: &str = "pure module scans
 fn maximum(v: Vec<u64>, k: u64) -> u64
     requires { k < v.len() }
-    ensures |r| { r >= v.get(k) }
+    ensures |r| { r >= v[k] }
 {
     let mut best: u64 = 0;
     let mut i: u64 = 0;
     while i < v.len() {
-        if v.get(i) > best { best = v.get(i); }
+        if v[i] > best { best = v[i]; }
         i += 1;
     }
     best
@@ -21,11 +21,11 @@ fn maximum(v: Vec<u64>, k: u64) -> u64
 const LOCATE: &str = "pure module scans
 fn locate(v: Vec<u64>, x: u64, k: u64) -> u64
     requires { k < v.len() }
-    ensures |r| { r <= v.len(), r == v.len() || v.get(r) == x, k >= r || v.get(k) != x }
+    ensures |r| { r <= v.len(), r == v.len() || v[r] == x, k >= r || v[k] != x }
 {
     let mut i: u64 = 0;
     while i < v.len() {
-        if v.get(i) == x { return i; }
+        if v[i] == x { return i; }
         i += 1;
     }
     i
@@ -35,12 +35,12 @@ fn locate(v: Vec<u64>, x: u64, k: u64) -> u64
 const COPY: &str = "pure module scans
 fn copy(v: Vec<u64>, k: u64) -> Vec<u64>
     requires { k < v.len() }
-    ensures |r| { r.len() == v.len(), r.get(k) == v.get(k) }
+    ensures |r| { r.len() == v.len(), r[k] == v[k] }
 {
-    let mut out = Vec.new();
+    let mut out: Vec<u64> = [];
     let mut i: u64 = 0;
     while i < v.len() {
-        out.push(v.get(i));
+        out.push(v[i]);
         i += 1;
     }
     out

@@ -255,8 +255,8 @@ fn protocol_errors_close_only_the_offending_client() {
     if seed.commands != 1 { return 1; }
     let mut block = "a";
     for _i in 0..20 { block = Str.concat(block, block); }
-    let bulk = Str.concat("$1048576\r\n", Str.concat(block, "\r\n"));
-    let oversized = Str.concat("*2\r\n", Str.concat(bulk, bulk));
+    let bulk = f"$1048576\r\n{block}\r\n";
+    let oversized = f"*2\r\n{bulk}{bulk}";
     "#,
     );
     for (i, (input, reason)) in [

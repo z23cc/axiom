@@ -76,7 +76,7 @@ fn invalid_docs() -> u64 {
     if !rejected("[\"\\uDC00\"]") { return 14; }
     if !rejected("{\"\\uDC00\":1}") { return 15; }
     let nul_val = Json.parse("{\"role\":\"admin\\u0000-not\"}");
-    if nul_val.is_valid() || nul_val.len() != 0 || !Str.eq(sanitize(nul_val.get_str("role")), "") { return 37; }
+    if nul_val.is_valid() || nul_val.len() != 0 || sanitize(nul_val.get_str("role")) != "" { return 37; }
     if !rejected("{\"a\\u0000b\":1}") { return 38; }
     if !rejected("{\"a\":[\"x\\u0000y\"]}") { return 39; }
     if !rejected("\"\\u0000\"") { return 40; }
@@ -100,13 +100,13 @@ fn numbers() -> u64 {
     let typed = Json.parse("{\"flag\":true,\"one\":1}");
     if !typed.get_bool("flag") || sanitize(typed.get_u64("one")) != 1 { return 21; }
     if sanitize(typed.get_u64("flag")) != 0 || typed.get_bool("one")
-        || !Str.eq(sanitize(typed.get_str("one")), "") { return 22; }
+        || sanitize(typed.get_str("one")) != "" { return 22; }
     0
 }
 
 fn decoded(text: str, expected: str) -> bool {
     let doc = Json.parse(text);
-    doc.is_valid() && doc.has(expected) && Str.eq(sanitize(doc.get_str(expected)), expected)
+    doc.is_valid() && doc.has(expected) && sanitize(doc.get_str(expected)) == expected
 }
 
 fn strings() -> u64 {
@@ -122,15 +122,15 @@ fn duplicates() -> u64 {
     let doc = Json.parse(text);
     let obj = JsonObj.parse(text);
     if !doc.is_valid() || doc.len() != 2 || sanitize(doc.get_u64("a")) != 2
-        || !Str.eq(sanitize(doc.get_str("b")), "second") { return 26; }
+        || sanitize(doc.get_str("b")) != "second" { return 26; }
     if !obj.is_valid() || obj.len() != doc.len() || obj.get_u64("a") != sanitize(doc.get_u64("a"))
-        || !Str.eq(obj.get_str("b"), sanitize(doc.get_str("b"))) { return 27; }
+        || obj.get_str("b") != sanitize(doc.get_str("b")) { return 27; }
     let escaped = Json.parse("{\"a\":1,\"\\u0061\":9}");
     if !escaped.is_valid() || escaped.len() != 1 || sanitize(escaped.get_u64("a")) != 9 { return 28; }
     let mixed = Json.parse("{\"x\":\"old\",\"x\":7,\"y\":8,\"y\":\"new\"}");
     if !mixed.is_valid() || mixed.len() != 2 || sanitize(mixed.get_u64("x")) != 7
-        || !Str.eq(sanitize(mixed.get_str("x")), "") || sanitize(mixed.get_u64("y")) != 0
-        || !Str.eq(sanitize(mixed.get_str("y")), "new") { return 29; }
+        || sanitize(mixed.get_str("x")) != "" || sanitize(mixed.get_u64("y")) != 0
+        || sanitize(mixed.get_str("y")) != "new" { return 29; }
     0
 }
 
@@ -193,11 +193,11 @@ fn json_llvm() {
 const OBJECTS: &str = r#"
 fn keeps(text: str) -> bool {
     let o = JsonObj.parse(text);
-    o.is_valid() && Str.eq(o.to_json(), text)
+    o.is_valid() && o.to_json() == text
 }
 
 fn raw(o: JsonObj, key: str, text: str) -> bool {
-    o.kind(key) == 5 && Str.eq(o.get_str(key), text) && o.get_u64(key) == 0 && !o.get_bool(key)
+    o.kind(key) == 5 && o.get_str(key) == text && o.get_u64(key) == 0 && !o.get_bool(key)
 }
 
 fn numbers() -> u64 {
@@ -226,7 +226,7 @@ fn big_integers() -> u64 {
 }
 
 fn holds(o: JsonObj) -> bool {
-    o.is_valid() && o.len() == 2 && Str.eq(o.get_str("CONTROLS"), "é中😀") && Str.eq(o.get_str("é😀"), "CONTROLS")
+    o.is_valid() && o.len() == 2 && o.get_str("CONTROLS") == "é中😀" && o.get_str("é😀") == "CONTROLS"
 }
 
 fn refused(text: str) -> bool {
@@ -262,11 +262,11 @@ fn whole_numbers() -> u64 {
 fn levels() -> u64 {
     let mut value = "1";
     for level in 1..70 {
-        let text = Str.concat("{\"a\":", Str.concat(value, "}"));
+        let text = f"{{\"a\":{value}}}";
         let o = JsonObj.parse(text);
         let fits = level <= 64;
         if o.is_valid() != fits || Json.is_valid(text) != fits { return level; }
-        value = Str.concat("[", Str.concat(value, "]"));
+        value = f"[{value}]";
     }
     0
 }
@@ -319,8 +319,8 @@ fn json_escape_gives_a_text_of_its_own() {
             let first = escaped("plain");
             let second = escaped("other");
             let quoted = escaped("a\"b");
-            if !Str.eq(first, "plain") || !Str.eq(second, "other") { return 1; }
-            if !Str.eq(quoted, "a\\\"b") || !Str.eq(escaped(""), "") { return 2; }
+            if first != "plain" || second != "other" { return 1; }
+            if quoted != "a\\\"b" || escaped("") != "" { return 2; }
             42
         }"#,
         42,

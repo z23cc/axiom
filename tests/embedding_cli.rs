@@ -55,7 +55,7 @@ pub struct Dynamic { pub label: str }
 fn return_bytes() -> Bytes { Bytes.new() }
 fn mutate(mut b: Bytes) { b.push(0); }
 fn consume(take b: Bytes) -> u64 { b.len() }
-fn nested(d: Dynamic) -> u64 { Str.len(d.label) }
+fn nested(d: Dynamic) -> u64 { d.label.len() }
 fn fallible() -> Result<u64, str> { Err("bad") }
 "#,
     )

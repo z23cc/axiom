@@ -16,7 +16,7 @@ fn an_arbitrary_key_appears_once_in_the_initialized_prefix() {
         ensures |r| { r.len() == v.len(),
             r.filter(|x| x == key).count() == (if key < v.len() { 1 } else { 0 }) }
     {
-        let mut ids: Vec<u64> = Vec.new();
+        let mut ids: Vec<u64> = [];
         let mut next: u64 = 0;
         while next < v.len()
             invariant { next <= v.len(), ids.len() == next,
@@ -58,7 +58,7 @@ fn overwriting_the_appended_slot_counts_only_its_last_value() {
     {
         let n = v.len();
         v.push(0);
-        v.set(n, key);
+        v[n] = key;
         v
     }";
     check(append, VerifyStatus::Proven);
@@ -100,7 +100,7 @@ fn empty_and_popped_slots_do_not_contribute() {
     let count = "fn count() -> u64
         ensures |r| { r == 1 }
     {
-        let mut v: Vec<u64> = Vec.new();
+        let mut v: Vec<u64> = [];
         v.push(0);
         v.push(0);
         v.pop();

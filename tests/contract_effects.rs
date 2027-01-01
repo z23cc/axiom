@@ -10,13 +10,13 @@ const PRELUDE: &str = r#"module demo
 table T { v: u64 }
 struct S { n: u64 }
 impl S {
-    fn bump(mut self) -> bool { self.n = self.n + 1; true }
+    fn bump(mut self) -> bool { self.n += 1; true }
     fn save(self) -> bool uses { Fs } { Fs.write_text("p", "s") }
     fn get(self) -> u64 { self.n }
 }
 struct Guard { n: u64 }
 impl Drop for Guard {
-    fn drop(self) -> unit uses { Fs } { let ok = Fs.write_text("p", "d"); }
+    fn drop(self) uses { Fs } { let ok = Fs.write_text("p", "d"); }
 }
 extern fn ext(x: u64) -> u64;
 effect E { fn op(x: u64) -> bool; }
@@ -112,7 +112,7 @@ fn formatting_an_effectful_expression_is_rejected() {
     // Interpolation currently uses spans relative to the embedded expression.
     let result = check(
         r#"fn t() -> u64 uses { Clock }
-        requires { Str.len(f"{Clock.now()}") > 0 } { 0 }"#,
+        requires { f"{Clock.now()}".len() > 0 } { 0 }"#,
     );
     assert!(
         result
@@ -206,7 +206,7 @@ fn a_contract_runs_nothing_that_can_fail() {
         "fn f(x: u64) -> u64 fails { Zero } ensures |r| { div(10, x) > 1 } { x }",
         "fn f() -> u64 fails { Zero } { let mut i = 0; while i < 3 invariant { div(10, i) >= 0 } { i += 1; } i }",
         "fn f() -> u64 fails { Zero } { let mut i = 0; while i < 3 decreases { div(10, i) } { i += 1; } i }",
-        "fn f(x: u64) -> u64 fails { Zero } requires { Range.new(1, 3).all(|k| div(10, k) > 1) } { x }",
+        "fn f(x: u64) -> u64 fails { Zero } requires { (1..3).all(|k| div(10, k) > 1) } { x }",
         "fn f(x: u64) -> u64 fails { Zero } requires { half_by(x, div) > 0 } { x }",
         "fn f(x: u64) -> u64 fails { Zero } requires { if x == 0 { fail Zero; true } else { x > 1 } } { x }",
     ] {
@@ -301,7 +301,7 @@ fn a_contract_that_only_observes_is_accepted() {
     // The proof of these is left to a run, which only the interpreter does.
     for (item, value) in [
         (
-            "fn f(mut v: Vec<u64>) ensures { Range.new(0, v.len()).all(|i| v[i] == old(v[i])) } { } fn main() -> u64 { let mut v = [1]; f(mut v); 1 }",
+            "fn f(mut v: Vec<u64>) ensures { (0..v.len()).all(|i| v[i] == old(v[i])) } { } fn main() -> u64 { let mut v = [1]; f(mut v); 1 }",
             "1",
         ),
         (
@@ -351,7 +351,7 @@ fn the_predicate_of_a_type_is_checked_like_a_contract() {
 #[test]
 fn an_effect_cannot_have_the_name_of_a_built_in_one() {
     let hidden = r#"effect Fs { }
-        fn main() -> u64 { handle Str.len(sanitize(Fs.read_text("/etc/hosts"))) with Fs { } }"#;
+        fn main() -> u64 { handle sanitize(Fs.read_text("/etc/hosts")).len() with Fs { } }"#;
     let mut cases = vec![("Fs", hidden.to_owned())];
     for name in [
         "AuditLog", "Clock", "Console", "Ffi", "Fs", "Gpu", "Io", "Mem", "Net", "Out", "Rand",
@@ -383,8 +383,8 @@ fn pure_predicates_and_handlers_of_other_effects_keep_working() {
             "7",
         ),
         (
-            "type A = str where Str.len(self) > 0;
-             fn f(x: A) -> u64 { Str.len(x) }
+            "type A = str where self.len() > 0;
+             fn f(x: A) -> u64 { x.len() }
              fn main() -> u64 { f(\"abc\") }",
             "3",
         ),
@@ -425,7 +425,7 @@ fn pure_predicates_and_handlers_of_other_effects_keep_working() {
         engines::runs(&format!("module m\n{items}"), engines::ENGINES, value);
     }
     let tainted = "module m
-        type K = Tainted<str> where Str.len(self) > 0;
+        type K = Tainted<str> where self.len() > 0;
         fn main() -> u64 { 1 }";
     support::cli(tainted, &["check"], 0);
 }
@@ -444,7 +444,7 @@ fn main() -> u64 uses { Fs } {
     let ok = Fs.write_text("contract_effect_probe.txt", "before");
     let x = f();
     let after = sanitize(Fs.read_text("contract_effect_probe.txt"));
-    if ok && Str.eq(after, "contract") { x } else { 0 }
+    if ok && after == "contract" { x } else { 0 }
 }
 "#;
     let root = std::env::temp_dir().join(format!("axiom-contract-{}", std::process::id()));
@@ -521,9 +521,9 @@ fn an_ensures_result_cannot_shadow_a_parameter() {
 
 #[test]
 fn old_cannot_read_an_entry_parameter_hidden_by_a_closure_parameter() {
-    let item = "fn f(x: u64) ensures { Range.new(0, 2).all(|x| old(x) == x) } {}";
+    let item = "fn f(x: u64) ensures { (0..2).all(|x| old(x) == x) } {}";
     assert_eq!(contract_errors(item), ["OLD_SHADOW"], "{item}");
-    let valid = "fn f(x: u64) ensures { Range.new(0, 2).all(|i| old(x) == x && i < 2) } {}";
+    let valid = "fn f(x: u64) ensures { (0..2).all(|i| old(x) == x && i < 2) } {}";
     assert!(contract_errors(valid).is_empty(), "{valid}");
 }
 

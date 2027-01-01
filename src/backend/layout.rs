@@ -1349,7 +1349,7 @@ fn run_loop(a: Acc, n: u64, stride: u64) -> u64 {
         if i % 2 == 0 {
             s = s + stride + n;
         }
-        i = i + 1;
+        i += 1;
     }
     s
 }
@@ -1392,11 +1392,11 @@ fn main() -> u64 {
                  let mut lag = 0;
                  while i < n {
                      lag = sum;
-                     sum = sum +% a;
+                     sum +%= a;
                      let saved = a;
                      a = b;
                      b = saved;
-                     i = i +% 1;
+                     i +%= 1;
                  }
                  sum ^ lag ^ a ^ b
              }",
@@ -1474,7 +1474,7 @@ fn main() -> u64 {
                      while i < n {{
                          let saved = split;
                          if i < pivot {{ split = bump(split); }}
-                         i = i +% {step};
+                         i +%= {step};
                      }}
                      split
                  }}"
@@ -1571,7 +1571,7 @@ fn fib_swap(cfg: Cfg, n: u64) -> u64 {
         a = b;
         b = tmp + b;
         acc = acc + a + inv - dup;
-        i = i + 1;
+        i += 1;
     }
     acc + b
 }
@@ -1654,13 +1654,13 @@ fn signed_loop(b: Bounds, limit: i64) -> i64 {
     let mut acc: i64 = 0;
     while i < limit {
         if i < -5 {
-            acc = acc + (i + 10);
+            acc += (i + 10);
         } else if i >= 5 {
-            acc = acc + (i - 3);
+            acc += (i - 3);
         } else {
             acc = acc + b.lo + b.hi;
         }
-        i = i + 1;
+        i += 1;
     }
     acc
 }
@@ -1697,7 +1697,7 @@ fn main() -> i64 {
         let sr_src = r#"module full_ssa_sr_fp
 struct Scale { mul: u64, bias: f64, tag: str }
 fn vec_bounds_and_select(s: Scale, x: u64, neg: i64) -> u64 {
-    let mut v: Vec<u64> = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(x * 8);
     v.push((x + 15) / 4);
     v.push((x + 7) % 16);
@@ -1705,16 +1705,16 @@ fn vec_bounds_and_select(s: Scale, x: u64, neg: i64) -> u64 {
     let mut i: u64 = 0;
     let mut sum: u64 = 0;
     while i < v.len() {
-        let cur = v.get(i);
+        let cur = v[i];
         let pick = if (cur & 1) == 0 { cur +% 3 } else { cur ^ 5 };
-        sum = sum + pick;
-        i = i + 1;
+        sum += pick;
+        i += 1;
     }
     let sd: i64 = (neg / 2) + (neg % 2);
     let f1: f64 = s.bias * 2.5 + 1.25;
     let f2: f64 = (f1 * f1) - (f1 / 2.0);
     let fp_bonus: u64 = if f2 > 10.0 { 100 } else { 0 };
-    if sd == -3 { sum + fp_bonus + s.mul + Str.len(s.tag) } else { 0 }
+    if sd == -3 { sum + fp_bonus + s.mul + s.tag.len() } else { 0 }
 }
 fn main() -> u64 {
     let s = new Scale { mul: 7, bias: 3.0, tag: "ok" };
@@ -1788,15 +1788,15 @@ fn sroa_two_loops(n: u64) -> u64 {
     let mut i: u64 = 0;
     while i < n {
         a.sum = a.sum + i + a.bias;
-        a.cnt = a.cnt + 1;
-        i = i + 1;
+        a.cnt += 1;
+        i += 1;
     }
     let mut b = new Accum { sum: a.sum, cnt: 0, bias: 5 };
     let mut j: u64 = 0;
     while j < n {
         b.sum = b.sum + (j * 2) + b.bias;
-        b.cnt = b.cnt + 1;
-        j = j + 1;
+        b.cnt += 1;
+        j += 1;
     }
     b.sum + a.cnt + b.cnt
 }
@@ -1807,15 +1807,15 @@ fn sum_vec_tail(v: Vec<u64>, idx: u64, acc: u64) -> u64 {
     if idx >= v.len() {
         return acc;
     }
-    sum_vec_tail(v, idx + 1, acc + v.get(idx))
+    sum_vec_tail(v, idx + 1, acc + v[idx])
 }
 
 fn main() -> u64 {
-    let mut v: Vec<u64> = Vec.new();
+    let mut v: Vec<u64> = [];
     let mut k: u64 = 1;
     while k <= 50 {
         v.push(k);
-        k = k + 1;
+        k += 1;
     }
     sroa_two_loops(10) + sum_vec_tail(v, 0, 0)
 }

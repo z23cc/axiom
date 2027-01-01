@@ -207,14 +207,14 @@ fn guarded_pairs_resume_at_the_first_bad_index() {
             let mut total = 11;
             let mut i = start;
             while i < end {
-                total +%= (a.get(i) ^ b.get(i));
+                total +%= (a[i] ^ b[i]);
                 i +%= 1;
             }
             total
         }
         fn main() -> u64 {
-            let mut a = Vec.new();
-            let mut b = Vec.new();
+            let mut a: Vec<u64> = [];
+            let mut b: Vec<u64> = [];
             for i in 0..10 { a.push(i); }
             for i in 0..8 { b.push(15 - i); }
             pairs(mut a, b, 1, 8)

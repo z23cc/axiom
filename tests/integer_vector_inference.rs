@@ -181,8 +181,8 @@ fn a_vector_without_a_written_type_takes_the_other_words() {
     let keys = "module m
         table It { n: u64 }
         fn main() -> u64 uses { It } {
-            let mut v = Vec.new(); for i in 0..3 { v.push(It.insert(i)); }
-            let mut w = Vec.zeroed(2); w.set(1, It.insert(5));
+            let mut v: Vec<u64> = []; for i in 0..3 { v.push(It.insert(i)); }
+            let mut w = Vec.zeroed(2); w[1] = It.insert(5);
             It[v[2]].n * 10 + It[w[1]].n
         }";
     engines::runs(keys, engines::ALL, "25");
@@ -209,8 +209,8 @@ fn a_written_u64_keeps_the_bits_of_a_signed_value() {
 fn an_alias_and_a_typed_branch_accept_unsigned_pushes() {
     let source = "module m
         fn f(c: bool) -> u64 {
-            let v = Vec.new(); let mut w = v; w.push(7);
-            let mut x = if c { Vec<u64>.new() } else { Vec<u64>.new() };
+            let v: Vec<u64> = []; let mut w = v; w.push(7);
+            let mut x = if c { [] } else { [] };
             x.push(3); w[0] * 10 + x[0]
         }
         fn main() -> u64 { f(true) + f(false) }";
@@ -250,7 +250,7 @@ fn nested_integer_vectors_with_mixed_signs_need_an_explicit_type() {
         for (ty, expected) in [("i64", 1), ("u64", 0)] {
             let source = format!(
                 "module m fn main() -> u64 {{ let v: Vec<Vec<{ty}>> = {rows};
-                 if v.get(1).get(1) < 0 {{ 1 }} else {{ 0 }} }}"
+                 if v[1][1] < 0 {{ 1 }} else {{ 0 }} }}"
             );
             engines::agree(&source, expected);
         }

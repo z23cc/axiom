@@ -68,7 +68,7 @@ fn fib(n: u64) -> u64 {
         let next: u64 = a + b;
         a = b;
         b = next;
-        i = i + 1;
+        i += 1;
     }
     a
 }
@@ -140,12 +140,12 @@ fn abs_if_expr(x: i64) -> i64 {
 
 fn str_checksum() -> u64 {
     let s: str = "axiom";
-    let n: u64 = Str.len(s);
+    let n: u64 = s.len();
     let mut sum: u64 = 0;
     let mut i: u64 = 0;
     while i < n {
-        sum = sum + Str.byte_at(s, i);
-        i = i + 1;
+        sum += s.byte_at_or(i, 0);
+        i += 1;
     }
     sum * 10 + n
 }
@@ -154,7 +154,7 @@ fn struct_linear_mem(x: u64) -> u64 {
     let mut b = new Box5 { a: x, b: x + 1, c: x + 2, d: x + 3, e: x + 4 };
     let mut copy_b = b;
     copy_b.a = 999;
-    b.e = b.e + 10;
+    b.e += 10;
     b.a + b.b + b.c + b.d + b.e + copy_b.a
 }
 "#;
@@ -240,7 +240,7 @@ struct Pair { x: u64, y: u64 }
 
 impl Pair {
     fn sum(self) -> u64 { self.x + self.y }
-    fn bump(mut self, d: u64) { self.x = self.x + d; }
+    fn bump(mut self, d: u64) { self.x += d; }
 }
 
 enum ExprVal {
@@ -261,10 +261,10 @@ fn test_str_and_json() -> u64 {
     let doc: str = "{\"host\":\"edge\",\"port\":8080,\"ok\":true}";
     let port: u64 = sanitize(Json.get_u64(doc, "port"));
     let host: str = sanitize(Json.get_str(doc, "host"));
-    let full: str = Str.concat(host, "-wasm");
-    let eq_ok: u64 = if Str.eq(full, "edge-wasm") { 100 } else { 0 };
-    let sl: str = Str.slice(full, 5, 9);
-    let sl_ok: u64 = if Str.eq(sl, "wasm") && Str.starts_with(full, "edge") && Str.ends_with(full, "wasm") {
+    let full: str = f"{host}-wasm";
+    let eq_ok: u64 = if full == "edge-wasm" { 100 } else { 0 };
+    let sl: str = full.slice(5, 9);
+    let sl_ok: u64 = if sl == "wasm" && full.starts_with("edge") && full.ends_with("wasm") {
         10
     } else {
         0
@@ -273,25 +273,25 @@ fn test_str_and_json() -> u64 {
 }
 
 fn test_vec_growth_and_ops(n: u64) -> u64 {
-    let mut v: Vec<u64> = Vec.new();
+    let mut v: Vec<u64> = [];
     let mut i: u64 = 1;
     while i <= n {
         v.push(i * 10);
-        i = i + 1;
+        i += 1;
     }
-    v.set(0, 100);
+    v[0] = 100;
     let popped: u64 = v.pop();
-    v.wrapping_sum() + v.len() + v.get(1) + popped
+    v.wrapping_sum() + v.len() + v[1] + popped
 }
 
 fn test_enum_match_and_mut_method(x: u64) -> u64 {
-    let mut p = new Pair { x: x, y: 7 };
+    let mut p = new Pair { x, y: 7 };
     p.bump(3);
     let e0 = ExprVal.Zero;
     let r0 = eval_val(e0);
     let e1 = new ExprVal.Lit { val: 15 };
     let r1 = eval_val(e1);
-    let e2 = new ExprVal.PairVal { p: p };
+    let e2 = new ExprVal.PairVal { p };
     let r2 = eval_val(e2);
     r0 + r1 + r2
 }
@@ -369,45 +369,45 @@ fn wasm_linear_memory_map_smap_and_rich_str_ops_run_in_v8() {
     let src = r#"module wasm_collections
 
 fn test_u64_map(n: u64) -> u64 {
-    let mut m: Map = Map.new();
+    let mut m: Map<u64, u64> = Map<u64, u64>.new();
     let mut i: u64 = 0;
     while i < n {
-        m.set(i, i * i + 1);
-        i = i + 1;
+        m[i] = i * i + 1;
+        i += 1;
     }
     // Overwrite existing key + remove + re-insert across tombstones
-    m.set(0, 1000);
+    m[0] = 1000;
     let had_5: u64 = if m.has(5) { 1 } else { 0 };
     let rm_5: u64 = if m.remove(5) { 10 } else { 0 };
     let gone_5: u64 = if !m.has(5) && !m.remove(5) { 100 } else { 0 };
-    let miss: u64 = m.get(9999);
-    m.set(5, 77);
-    m.get(0) + m.get(5) + m.get(n - 1) + m.len() + had_5 + rm_5 + gone_5 + miss
+    let miss: u64 = m.get_or(9999, 0);
+    m[5] = 77;
+    m.get_or(0, 0) + m.get_or(5, 0) + m.get_or(n - 1, 0) + m.len() + had_5 + rm_5 + gone_5 + miss
 }
 
 fn test_str_map_and_rich_str() -> u64 {
     let mut headers: Map<str, str> = Map<str, str>.new();
     let mut i: u64 = 0;
     while i < 12 {
-        let k: str = Str.concat("k", Str.slice("0123456789ab", i, i + 1));
-        headers.set(k, "ok");
-        i = i + 1;
+        let k: str = f"k{\"0123456789ab\".slice(i, i + 1)}";
+        headers[k] = "ok";
+        i += 1;
     }
-    headers.set("content-type", "  application/json \r\n");
-    headers.set("x-port", "  8443\t");
+    headers["content-type"] = "  application/json \r\n";
+    headers["x-port"] = "  8443\t";
     let removed_old: bool = headers.remove("k0");
-    let raw_ct: str = headers.get("content-type");
-    let trimmed: str = Str.trim(raw_ct);
-    let replaced: str = Str.replace(trimmed, "json", "axiom");
-    let has_ax: u64 = if Str.contains(replaced, "axiom") && Str.eq(replaced, "application/axiom") {
+    let raw_ct: str = headers.get_or("content-type", "");
+    let trimmed: str = raw_ct.trim_ascii();
+    let replaced: str = trimmed.replace("json", "axiom");
+    let has_ax: u64 = if replaced.contains("axiom") && replaced == "application/axiom" {
         1000
     } else {
         0
     };
-    let port: u64 = Str.to_u64(headers.get("x-port"));
-    let slice_ok: u64 = if Str.eq_slice(replaced, 12, 5, "axiom")
-        && Str.slice_eq("ab_ab", 0, 2, 3, 2)
-        && !Str.slice_eq("ab_cd", 0, 2, 3, 2)
+    let port: u64 = headers.get_or("x-port", "").parse_u64().unwrap_or(0);
+    let slice_ok: u64 = if replaced.slice_eq(12, 17, "axiom")
+        && "ab_ab".slices_eq(0, 2, 3, 5)
+        && !"ab_cd".slices_eq(0, 2, 3, 5)
     {
         100
     } else {
@@ -489,7 +489,7 @@ fn route_echo(raw_req: str) -> str {
     let path: str = Http.parse_path(raw_req);
     let uid: str = Http.route_param("/users/:id/profile", path, "id");
     let role: str = Http.parse_header(raw_req, "x-role");
-    let body: str = Str.concat(Str.concat(uid, ":"), role);
+    let body: str = f"{uid}:{role}";
     Http.response("200 OK", "text/plain", body)
 }
 
@@ -505,7 +505,7 @@ fn deep_tail_sum(n: u64, acc: u64) -> u64 {
 fn sroa_branchless(x: u64) -> u64 {
     let mut a = new Accum { sum: x, bonus: 10 };
     let add: u64 = if (x & 1) == 0 { a.bonus +% 5 } else { a.bonus +% 2 };
-    a.sum = a.sum +% add;
+    a.sum +%= add;
     a.sum
 }
 "#;

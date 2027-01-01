@@ -13,15 +13,15 @@ const TARGETS: [(&str, u16); 3] = [
 ];
 
 const PROGRAM: &str = r#"module kernel
-extern fn bare_volatile_write32(addr: u64, value: u64) -> unit uses { Ffi };
+extern fn bare_volatile_write32(addr: u64, value: u64) uses { Ffi };
 extern fn bare_atomic_load_acquire(addr: u64) -> u64 uses { Ffi };
-extern fn barrier() -> unit uses { Ffi } = bare_fence_seqcst;
+extern fn barrier() uses { Ffi } = bare_fence_seqcst;
 extern fn bare_irq_save() -> u64 uses { Ffi };
-extern fn bare_irq_restore(state: u64) -> unit uses { Ffi };
+extern fn bare_irq_restore(state: u64) uses { Ffi };
 extern fn bare_bss_pages_512_4096() -> u64 uses { Ffi };
 extern fn bare_stack_512_4096() -> u64 uses { Ffi };
 
-fn _start() -> unit uses { Ffi } {
+fn _start() uses { Ffi } {
     let state = sanitize(bare_irq_save());
     let pages = sanitize(bare_bss_pages_512_4096());
     let value = sanitize(bare_atomic_load_acquire(pages));
@@ -99,11 +99,11 @@ fn freestanding_ir_defines_the_entry_and_intrinsics_without_a_host_runtime() {
 fn freestanding_hooks_call_the_axiom_handlers() {
     let source = r#"module hooks
 extern fn bare_alloc(size: u64, align: u64) -> u64 uses { Ffi };
-extern fn bare_free(addr: u64, size: u64, align: u64) -> unit uses { Ffi };
+extern fn bare_free(addr: u64, size: u64, align: u64) uses { Ffi };
 fn kernel_alloc(size: u64, align: u64) -> u64 { 4096 }
-fn kernel_free(addr: u64, size: u64, align: u64) -> unit {}
-fn fault_handler(code: u64) -> unit {}
-fn _start() -> unit uses { Ffi } {
+fn kernel_free(addr: u64, size: u64, align: u64) {}
+fn fault_handler(code: u64) {}
+fn _start() uses { Ffi } {
     let addr = sanitize(bare_alloc(64, 8));
     bare_free(addr, 64, 8);
 }
@@ -118,8 +118,8 @@ fn _start() -> unit uses { Ffi } {
 #[test]
 fn fault_handler_rejects_preconditions_before_specialization() {
     let source = r#"module hooks
-fn fault_handler(code: u64) -> unit requires { code == 0 } {}
-fn _start() -> unit {}
+fn fault_handler(code: u64) requires { code == 0 } {}
+fn _start() {}
 "#;
     let Err(error) = build(source, TARGETS[0].0, &["--emit-llvm"]) else {
         panic!("accepted a fault_handler with a precondition");
@@ -132,8 +132,8 @@ fn bare_pointer_conversions_and_inline_assembly() {
     let source = r#"module pointers
 extern fn bare_ptr(addr: u64) -> Ptr uses { Ffi };
 extern fn bare_addr(p: Ptr) -> u64 uses { Ffi };
-extern fn bare_asm(code: str) -> unit uses { Ffi };
-fn _start() -> unit uses { Ffi } {
+extern fn bare_asm(code: str) uses { Ffi };
+fn _start() uses { Ffi } {
     let p = sanitize(bare_ptr(4096));
     bare_asm("nop");
     bare_addr(p);
@@ -148,8 +148,8 @@ fn _start() -> unit uses { Ffi } {
 #[test]
 fn freestanding_ir_rejects_hosted_calls_and_floating_point() {
     for source in [
-        "module io\nfn _start() -> unit uses { Console } { Console.print(1); }",
-        "module fp\nfn scale(x: f64) -> f64 { x * 2.0 }\nfn _start() -> unit { scale(1.5); }",
+        "module io\nfn _start() uses { Console } { Console.print(1); }",
+        "module fp\nfn scale(x: f64) -> f64 { x * 2.0 }\nfn _start() { scale(1.5); }",
     ] {
         let error = build(source, TARGETS[0].0, &["--emit-llvm"]).unwrap_err();
         assert!(error.contains("freestanding"), "{source}: {error}");
@@ -159,8 +159,8 @@ fn freestanding_ir_rejects_hosted_calls_and_floating_point() {
 #[test]
 fn bare_naked_is_lowered_as_a_single_assembly_stub() {
     let source = r#"module stub
-extern fn bare_naked(code: str) -> unit uses { Ffi };
-fn _start() -> unit uses { Ffi } { bare_naked("nop"); }
+extern fn bare_naked(code: str) uses { Ffi };
+fn _start() uses { Ffi } { bare_naked("nop"); }
 "#;
     let ir = String::from_utf8(build(source, TARGETS[0].0, &["--emit-llvm"]).unwrap()).unwrap();
     assert!(ir.split_whitespace().any(|word| word == "naked"), "{ir}");
@@ -171,15 +171,15 @@ fn _start() -> unit uses { Ffi } { bare_naked("nop"); }
 fn stack_address_passed_to_recursion_keeps_the_callers_frame() {
     let source = r#"module rec
 extern fn bare_stack_1_8() -> u64 uses { Ffi };
-extern fn bare_volatile_write64(addr: u64, value: u64) -> unit uses { Ffi };
+extern fn bare_volatile_write64(addr: u64, value: u64) uses { Ffi };
 extern fn bare_volatile_read64(addr: u64) -> u64 uses { Ffi };
 fn descend(n: u64, last: u64) -> u64 uses { Ffi } {
     let current = sanitize(bare_stack_1_8());
     bare_volatile_write64(current, n);
     if n == 0 { return sanitize(bare_volatile_read64(last)); }
-    return descend(n - 1, current);
+    descend(n - 1, current)
 }
-fn _start() -> unit uses { Ffi } { descend(5, 0); }
+fn _start() uses { Ffi } { descend(5, 0); }
 "#;
     let ir =
         String::from_utf8(build(source, "x86_64-unknown-none", &["--emit-llvm"]).unwrap()).unwrap();
@@ -194,10 +194,10 @@ fn _start() -> unit uses { Ffi } { descend(5, 0); }
 #[test]
 fn returning_naked_stub_keeps_the_following_store_reachable() {
     let source = r#"module returning
-extern fn bare_naked(code: str) -> unit uses { Ffi };
-extern fn bare_volatile_write64(addr: u64, value: u64) -> unit uses { Ffi };
-fn stub() -> unit uses { Ffi } { bare_naked("retq"); }
-fn _start() -> unit uses { Ffi } {
+extern fn bare_naked(code: str) uses { Ffi };
+extern fn bare_volatile_write64(addr: u64, value: u64) uses { Ffi };
+fn stub() uses { Ffi } { bare_naked("retq"); }
+fn _start() uses { Ffi } {
     stub();
     bare_volatile_write64(4096, 42);
 }

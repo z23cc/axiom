@@ -11,7 +11,7 @@ const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
 const FNS: &str = r#"
 struct P { v: Vec<u64>, n: u64 }
 enum O { Has { v: Vec<u64> }, No }
-fn mk(i: u64) -> Vec<u64> { let mut v = Vec.new(); v.push(i); v.push(i + 1); v }
+fn mk(i: u64) -> Vec<u64> { let mut v: Vec<u64> = []; v.push(i); v.push(i + 1); v }
 fn eat(take v: Vec<u64>) -> u64 { v.len() }
 fn len(v: Vec<u64>) -> u64 { v.len() }
 fn opt(i: u64) -> O { if i == 1 { O.No } else { new O.Has { v: mk(i) } } }

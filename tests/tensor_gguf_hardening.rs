@@ -242,9 +242,9 @@ fn large_archive_preserves_named_tensors_and_metadata() {
     check(
         r#"module layers
 import std_gguf;
-fn digit(i: u64) -> str { Str.slice("0123456789", i, i + 1) }
+fn digit(i: u64) -> str { "0123456789".slice(i, i + 1) }
 fn name(i: u64) -> str {
-    Str.concat(digit(i / 100), Str.concat(digit(i / 10 % 10), digit(i % 10)))
+    f"{digit(i / 100)}{digit(i / 10 % 10)}{digit(i % 10)}"
 }
 fn main() -> u64 uses { Fs } {
     let mut g = Gguf.new();
@@ -254,7 +254,7 @@ fn main() -> u64 uses { Fs } {
         let t = Tensor.fill(1, 2, value);
         g.add_tensor(key, t);
         g.set_meta_u64(key, i + 1);
-        value = value + 1.0;
+        value += 1.0;
     }
     if g.count() != 320 || g.get_meta_u64("319") != 320 { return 1; }
     if g.get_tensor("319").get(0, 1) != 320.0 { return 2; }
@@ -266,7 +266,7 @@ fn main() -> u64 uses { Fs } {
         let key = name(i);
         if saved.get_meta_u64(key) != i + 1 { return 5; }
         if saved.get_tensor(key).get(0, 1) != expected { return 6; }
-        expected = expected + 1.0;
+        expected += 1.0;
     }
     0
 }"#,

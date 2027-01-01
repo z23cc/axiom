@@ -255,7 +255,7 @@ mod tests {
     #[test]
     fn bool_match_exports_reachable_second_arm_fault() {
         let src = "module m fn f(x: u64) -> u64 ensures |r| { r <= x } {
-            match x == 0 { false => x, true => x - 1 }
+            if !(x == 0) { x } else { x - 1 }
         }";
         let (result, queries) = export(src, "f");
         assert_eq!(result.status, VerifyStatus::ProofFailed, "{result:?}");

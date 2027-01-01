@@ -111,7 +111,7 @@ struct Q { p: P, m: u64 }
 enum E { X { n: u64 }, Y }
 impl P { fn plus(self, v: Vec<P>) -> u64 { k(self.a) + k(v[1].a) + v[1].n } }
 fn k(x: T) -> u64 { if IS_A { 1 } else { if IS_B { 2 } else { 3 } } }
-fn mk(n: u64) -> Vec<P> { let mut v = Vec<P>.new(); for i in 0..n { v.push(new P { a: A, n: i + 1 }); } v }
+fn mk(n: u64) -> Vec<P> { let mut v: Vec<P> = []; for i in 0..n { v.push(new P { a: A, n: i + 1 }); } v }
 fn at(v: Vec<P>, i: u64) -> u64 { k(v[i].a) * 10 + v[i].n }
 fn first(v: Vec<P>) -> P { v[0] }
 fn sum(v: Vec<P>) -> u64 { let mut s = 0; for p in v { s += k(p.a); } s }
@@ -200,8 +200,8 @@ fn columns_belong_to_one_vector_and_one_field() {
           struct S { b__c: u64, b: I }
           fn main() -> u64 { let s = [new S { b__c: 1, b: new I { c: 3 } }]; s[0].b__c * 10 + s[0].b.c }", "13"),
         ("struct P { a: u64, b: u64 }
-          fn next(mut c: u64) -> u64 { c = c + 1; c }
-          fn main() -> u64 { let mut c = 0; let mut v = Vec<P>.new(); v.push(new P { b: next(mut c), a: next(mut c) }); v[0].a * 10 + v[0].b }", "21"),
+          fn next(mut c: u64) -> u64 { c += 1; c }
+          fn main() -> u64 { let mut c = 0; let mut v: Vec<P> = []; v.push(new P { b: next(mut c), a: next(mut c) }); v[0].a * 10 + v[0].b }", "21"),
         ("struct P { a: u64, b: u64 }
           fn made(mut p: P) -> Vec<P> { p.a = 7; [new P { a: 1, b: 2 }] }
           fn tens(p: P, v: Vec<P>) -> u64 { p.a * 10 + v[0].b }
@@ -311,9 +311,9 @@ struct P { a: u64, b: u64, c: u64 }
 struct Q { a: u64, b: u64 }
 fn main() -> u64 {
     let mut n = 0;
-    if n == 0 { let mut v = Vec<P>.new(); v.push(new P { a: 1, b: 2, c: 3 }); n += v[0].a; }
-    if n == 1 { let mut v = Vec<Q>.new(); v.push(new Q { a: 1, b: 2 }); n += v[0].a + v[0].b; }
-    let mut read_v = Vec<P>.new();
+    if n == 0 { let mut v: Vec<P> = []; v.push(new P { a: 1, b: 2, c: 3 }); n += v[0].a; }
+    if n == 1 { let mut v: Vec<Q> = []; v.push(new Q { a: 1, b: 2 }); n += v[0].a + v[0].b; }
+    let mut read_v: Vec<P> = [];
     read_v.push(new P { a: 1, b: 2, c: 3 });
     n + read_v[0].c
 }";

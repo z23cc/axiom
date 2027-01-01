@@ -14,7 +14,7 @@ fn append(mut log: Vec<u64>, x: u64) { log.push(x); }
 fn stamp() -> u64 uses { Clock } { Clock.now_ms() }
 
 fn main() -> u64 uses { Clock } {
-    let mut log = Vec.new();
+    let mut log: Vec<u64> = [];
     append(mut log, stamp());
     count(log)
 }

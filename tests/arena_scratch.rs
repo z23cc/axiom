@@ -22,7 +22,7 @@ fn a_function_called_in_a_loop_gets_its_own_arena_for_temporary_strings() {
                 "module scratch
                 fn step(i: u64) -> u64 {{
                     let s = {text};
-                    Str.len(s)
+                    s.len()
                 }}
                 fn main() -> u64 {{
                     let mut total = 0;
@@ -62,7 +62,7 @@ fn scratch_is_reclaimed_after_the_last_read_each_iteration() {
                for k in 0..4 {
                    let mut v = Vec.with_capacity(k);
                    for i in 0..k { v.push(k + i); }
-                   if k > 0 { total += v.get(k - 1); }
+                   if k > 0 { total += v[k - 1]; }
                    total += v.len();
                }
            }
@@ -96,15 +96,15 @@ fn a_vector_used_in_the_following_iteration_keeps_its_storage() {
         fn main() -> u64 {
             let mut total = 0;
             arena {
-                let mut prev = Vec.new();
+                let mut prev: Vec<u64> = [];
                 prev.push(9);
                 for k in 0..4 {
-                    let mut v = Vec.new();
+                    let mut v: Vec<u64> = [];
                     v.push(k);
-                    total = total * 10 + prev.get(0);
+                    total = total * 10 + prev[0];
                     prev = v;
                 }
-                total = total * 10 + prev.get(0);
+                total = total * 10 + prev[0];
             }
             total
         }";
@@ -123,13 +123,13 @@ fn external_references_and_control_flow_keep_the_original_scope() {
     ] {
         let source = format!(
             "module scratch
-            fn read(v: Vec<u64>) -> u64 {{ v.get(0) }}
+            fn read(v: Vec<u64>) -> u64 {{ v[0] }}
             fn main() -> u64 {{
                 let mut total = 0;
                 arena {{
-                    let mut other = Vec.new();
+                    let mut other: Vec<u64> = [];
                     for k in 0..4 {{
-                        let mut v = Vec.new();
+                        let mut v: Vec<u64> = [];
                         v.push(k);
                         {last}
                     }}
@@ -220,14 +220,14 @@ fn avoid_speculation_when_the_fill_or_size_is_unknown_or_excessive() {
 #[test]
 fn arena_cleanup_can_release_nested_vectors() {
     let source = "fn row(n: u64) -> Vec<f64> {
-            let mut v: Vec<f64> = Vec.new();
+            let mut v: Vec<f64> = [];
             for i in 0..n { v.push(1.5); }
             v
         }
         fn turn() -> u64 {
-            let mut rows: Vec<Vec<f64>> = Vec.new();
+            let mut rows: Vec<Vec<f64>> = [];
             for i in 0..4 { rows.push(row(17)); }
-            rows.set(3, row(5));
+            rows[3] = row(5);
             let saved = rows[2];
             rows[2] = row(4);
             saved.len() + rows[2].len()
@@ -264,7 +264,7 @@ fn loop_arenas_distinguish_memory_from_nested_resources() {
              struct Handle {{ file: File }}
              fn main() -> u64 {{
                  let mut n = 0;
-                 for i in 0..3 {{ let v: Vec<{ty}> = Vec.new(); n += v.len(); }}
+                 for i in 0..3 {{ let v: Vec<{ty}> = []; n += v.len(); }}
                  n
              }}"
         );
@@ -276,10 +276,10 @@ fn loop_arenas_distinguish_memory_from_nested_resources() {
 fn a_function_arena_would_accumulate_replaced_rows() {
     let source = "fn row(x: u64) -> Vec<u64> { [x, x] }
         fn turn(n: u64) -> u64 {
-            let mut rows: Vec<Vec<u64>> = Vec.new();
+            let mut rows: Vec<Vec<u64>> = [];
             rows.push(row(0));
-            for i in 0..n { rows.set(0, row(i)); }
-            rows.get(0).get(1)
+            for i in 0..n { rows[0] = row(i); }
+            rows[0][1]
         }
         fn main() -> u64 {
             let mut total = 0;

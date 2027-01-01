@@ -37,15 +37,15 @@ fn a_filtered_sum_uses_each_elements_own_position() {
             let mut i = 0;
             let n = v.len();
             while i < n {
-                let x = v.get(i);
+                let x = v[i];
                 let next = i + 1;
-                if x != 0 { total = total +% next; }
+                if x != 0 { total +%= next; }
                 i = next;
             }
             total
         }
         fn main() -> u64 {
-            let mut v = Vec.new();
+            let mut v: Vec<u64> = [];
             for i in 0..35 { v.push(i % 3); }
             sum_at(v)
         }";
@@ -213,7 +213,7 @@ fn a_pipeline_calls_a_function() {
         ],
     );
     let wrong = "module m
-         fn len(s: str) -> u64 { Str.len(s) }
+         fn len(s: str) -> u64 { s.len() }
          fn main() -> u64 { [1, 2].map(len).sum() }";
     refused(wrong, "TYPE_MISMATCH");
 }
@@ -230,7 +230,7 @@ fn a_vector_keeps_the_numbers_of_a_pipeline() {
          }
          fn main() -> u64 uses { Mem } {
              let before = Mem.live_allocs();
-             let mut s = 0; for i in 0..100 { s = s + go(); }
+             let mut s = 0; for i in 0..100 { s += go(); }
              (Mem.live_allocs() - before) * 1000000 + s
          }";
     runs(source, ENGINES, "17200");
@@ -256,7 +256,7 @@ fn a_range_in_a_variable_can_be_cut_and_searched() {
         ("r.slice(1, 4).slice(1, 3).get(0)", "4"),
         ("if r.contains(2) && !r.contains(7) { 1 } else { 0 }", "1"),
     ] {
-        let source = format!("module m\nfn main() -> u64 {{ let r = Range.new(2, 7); {body} }}");
+        let source = format!("module m\nfn main() -> u64 {{ let r = (2..7); {body} }}");
         runs(&source, &[&["run"]], value);
     }
 }
@@ -443,8 +443,8 @@ fn lane_sum_wraps_with_invariants_across_rounds_and_tails() {
         let n = v.len();
         let mut acc = 18446744073709551611;
         for i in 0..n {
-            let x = v.get(i);
-            acc = acc +% ((x & mask) *% k +% b);
+            let x = v[i];
+            acc +%= ((x & mask) *% k +% b);
         }
         acc +% n +% k
     }";
@@ -483,8 +483,8 @@ fn lane_sum_shifts_masks_and_flips_across_rounds_and_tails() {
         let n = v.len();
         let mut acc = 7;
         for i in 0..n {
-            let x = v.get(i);
-            acc = acc +% ((((x >> 7) & mask) ^ flip) *% k +% b);
+            let x = v[i];
+            acc +%= ((((x >> 7) & mask) ^ flip) *% k +% b);
         }
         acc
     }";
@@ -519,8 +519,8 @@ fn lane_sum_shifts_a_signed_lane() {
         let n = v.len();
         let mut acc = -3;
         for i in 0..n {
-            let x = v.get(i);
-            acc = acc +% (((x ^ k) >> 3) *% b);
+            let x = v[i];
+            acc +%= (((x ^ k) >> 3) *% b);
         }
         acc
     }";
@@ -540,8 +540,8 @@ fn lane_sum_preserves_spilled_invariants() {
         for i in 0..len { v.push(i *% 9223372036854775809); }
         let n = v.len();
         for i in 0..n {
-            let x = v.get(i);
-            acc = acc +% (((x & mask) ^ b) *% k +% 11);
+            let x = v[i];
+            acc +%= (((x & mask) ^ b) *% k +% 11);
         }
         acc +% n +% k +% b +% mask
     }";
@@ -623,7 +623,7 @@ fn each_gives(items: &str, cases: &[(&str, u64)]) {
 fn a_pipeline_can_start_with_a_field_an_element_or_a_call() {
     each_gives(
         "struct H { v: Vec<u64> }
-         fn six() -> Vec<u64> { let mut v = Vec.new(); v.push(6); v }",
+         fn six() -> Vec<u64> { let mut v: Vec<u64> = []; v.push(6); v }",
         &[
             (
                 "let h = new H { v: [1, 2, 3] }; h.v.fold(0, |a, x| a + x * 2)",
@@ -756,7 +756,7 @@ fn a_step_reads_a_captured_variable_as_it_was_before_the_pipeline() {
 fn a_step_takes_its_variables_from_before_the_loop() {
     each_gives(
         "struct P { a: u64, b: u64 }
-         impl P { fn add(mut self) -> u64 { self.a = self.a + 10; self.a } }",
+         impl P { fn add(mut self) -> u64 { self.a += 10; self.a } }",
         &[
             (
                 "let mut n = 0; let mut best = 0; let v = [3, 1, 4, 1, 5];
@@ -837,7 +837,7 @@ fn a_step_takes_its_variables_from_before_the_loop() {
 fn the_first_value_of_a_fold_does_not_change_what_comes_before_it() {
     each_gives(
         "struct P { a: u64, b: u64 }
-         fn add(mut c: u64) -> u64 { c = c + 10; 0 }",
+         fn add(mut c: u64) -> u64 { c += 10; 0 }",
         &[
             // 2 + 3 + 4
             (
@@ -879,13 +879,13 @@ fn the_first_value_of_a_fold_does_not_change_what_comes_before_it() {
 fn the_source_of_a_pipeline_can_have_a_question_mark() {
     each_gives(
         "fn two(n: u64) -> Option<Vec<u64>> {
-             if n == 0 { return Option<Vec<u64>>.None; }
+             if n == 0 { return None; }
              Some([n, n + 1])
          }
-         fn some(n: u64) -> Option<u64> { if n == 0 { return Option<u64>.None; } Some(n) }
+         fn some(n: u64) -> Option<u64> { if n == 0 { return None; } Some(n) }
          fn vector(n: u64) -> Option<u64> {
              let mut k = 1; let mut s = 0;
-             for y in two(n)?.map(|x| x + k) { k = k + 10; s = s * 100 + y; }
+             for y in two(n)?.map(|x| x + k) { k += 10; s = s * 100 + y; }
              Some(s)
          }
          fn range(n: u64) -> Option<u64> {

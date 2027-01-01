@@ -17,7 +17,7 @@ fn safe_next_port(p: Port) -> Port {
 }
 
 fn pipeline_closures(scale: u64) -> u64 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     for i in 1..21 {
         v.push(i);
     }
@@ -43,7 +43,7 @@ fn main() -> u64
     let clo_sum = pipeline_closures(2);
     let cfg = "{\"workers\": 16, \"mode\": \"singularity\"}";
     let workers = sanitize(Json.get_u64(cfg, "workers"));
-    let mode_ok = Str.eq(sanitize(Json.get_str(cfg, "mode")), "singularity");
+    let mode_ok = sanitize(Json.get_str(cfg, "mode")) == "singularity";
     let fa = Gpu.flash_attention_f16(64);
     let xf = Gpu.transformer_block_f16(64);
     if mode_ok && fa > 1000.0 && xf > 1000.0 {

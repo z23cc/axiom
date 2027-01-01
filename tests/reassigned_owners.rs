@@ -4,9 +4,9 @@ use engines::{ALL, agree, refused, runs};
 
 const FNS: &str = "module m
 struct P { v: Vec<u64>, n: u64 }
-impl P { fn ten(self, k: u64) -> u64 { self.v.get(0) * 10 + k } }
+impl P { fn ten(self, k: u64) -> u64 { self.v[0] * 10 + k } }
 fn mk(n: u64) -> Vec<u64> { [n, n + 1] }
-fn mp(n: u64) -> P { new P { v: mk(n), n: n } }
+fn mp(n: u64) -> P { new P { v: mk(n), n } }
 fn renew(mut v: Vec<u64>, n: u64) -> u64 { v = mk(n); 1 }
 fn renew_buf(mut b: StrBuf) -> u64 { b = StrBuf.new(); b.push_str(\"x\"); 1 }
 fn more(take v: Vec<u64>) -> Vec<u64> { let mut w = v; w.push(9); w }
@@ -40,7 +40,7 @@ const JUMPS: &[Row] = &[
     ),
     (
         "fn f(c: u64) -> u64 { let mut v = mk(1); let mut i: u64 = 0;
-        while i < 5 { i = i + 1; if i == c { return v[0] * 10 + i; } v = mk(i + 2); } v[0] }
+        while i < 5 { i += 1; if i == c { return v[0] * 10 + i; } v = mk(i + 2); } v[0] }
       fn work() -> u64 { f(1) * 1000 + f(4) * 10 + f(9) }",
         11547,
     ),
@@ -122,8 +122,8 @@ const PARAMETERS: &[Row] = &[
     ),
     (
         "fn work() -> u64 { let mut p = mp(1); let mut q = mp(2);
-        for i in 0..3 { renew(mut p.v, i + 4); if i == 1 { continue; } renew(mut q.v, p.v.get(0)); }
-        p.v.get(0) * 10 + q.v.get(0) }",
+        for i in 0..3 { renew(mut p.v, i + 4); if i == 1 { continue; } renew(mut q.v, p.v[0]); }
+        p.v[0] * 10 + q.v[0] }",
         66,
     ),
 ];
@@ -138,7 +138,7 @@ const OPERANDS: &[Row] = &[
         615,
     ),
     (
-        "fn work() -> u64 { let mut p = mp(3); p.ten(renew(mut p.v, 5)) * 100 + p.v.get(0) }",
+        "fn work() -> u64 { let mut p = mp(3); p.ten(renew(mut p.v, 5)) * 100 + p.v[0] }",
         3105,
     ),
     (
@@ -148,7 +148,7 @@ const OPERANDS: &[Row] = &[
     ),
     (
         "fn work() -> u64 { let mut p = mp(3); p.v.push(renew(mut p.v, 5));
-        p.v.len() * 10 + p.v.get(0) }",
+        p.v.len() * 10 + p.v[0] }",
         35,
     ),
 ];
@@ -166,8 +166,8 @@ const CLOSURES: &[Row] = &[
         1024,
     ),
     (
-        "fn work() -> u64 { let mut p = mp(1); let g = |x| p.v.get(0) + x; renew(mut p.v, 5);
-        g(1) * 10 + p.v.get(0) }",
+        "fn work() -> u64 { let mut p = mp(1); let g = |x| p.v[0] + x; renew(mut p.v, 5);
+        g(1) * 10 + p.v[0] }",
         25,
     ),
 ];
@@ -185,9 +185,9 @@ const KINDS: &[Row] = &[
         51,
     ),
     (
-        "fn work() -> u64 { let mut m: Map<u64, u64> = Map.new(); m.set(1, 5); let was = m;
-        for i in 0..3 { m = Map.new(); m.set(1, was.get(1) + i); if i == 1 { break; } }
-        was.get(1) * 10 + m.get(1) }",
+        "fn work() -> u64 { let mut m: Map<u64, u64> = Map<u64, u64>.new(); m[1] = 5; let was = m;
+        for i in 0..3 { m = Map<u64, u64>.new(); m[1] = was.get_or(1, 0) + i; if i == 1 { break; } }
+        was.get_or(1, 0) * 10 + m.get_or(1, 0) }",
         56,
     ),
     (
@@ -229,7 +229,7 @@ fn no_old_container_stays_after_the_function() {
     for (items, _) in TABLES.concat() {
         let main = "fn main() -> u64 uses { Mem, Task } {
     let mut sum = work(); let before = Mem.live_allocs();
-    for turn in 0..50 { sum = sum + work(); }
+    for turn in 0..50 { sum += work(); }
     Mem.live_allocs() - before
 }";
         runs(&format!("{FNS}{items}\n{main}"), ALL, "0");

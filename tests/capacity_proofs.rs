@@ -18,7 +18,7 @@ fn existing_lengths_bound_capacity_and_reserve() {
         }
         fn main() -> u64 {
             let mut m = Map<u64, u64>.new();
-            m.set(1, 2);
+            m[1] = 2;
             let mut b = StrBuf.new();
             b.push_str("abc");
             copy([1, 2], m, "hello", b)

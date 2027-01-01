@@ -20,23 +20,23 @@ fn proven(function: &str) {
 fn membership_is_any_match_and_absence_is_all_mismatches() {
     proven(
         "fn f(v: Vec<u64>, x: u64) -> bool
-         ensures |r| { r == Range.new(0, v.len()).any(|i| v[i] == x) }
+         ensures |r| { r == (0..v.len()).any(|i| v[i] == x) }
          { v.contains(x) }",
     );
     proven(
         "fn f(v: Vec<u64>, x: u64) -> bool
          ensures |r| { r == v.contains(x) }
-         { Range.new(0, v.len()).any(|i| v.get(i) == x) }",
+         { (0..v.len()).any(|i| v[i] == x) }",
     );
     proven(
         "fn f(v: Vec<u64>, x: u64) -> bool
-         ensures |r| { r == Range.new(0, v.len()).all(|i| v.get(i) != x) }
+         ensures |r| { r == (0..v.len()).all(|i| v[i] != x) }
          { !v.contains(x) }",
     );
     proven(
         "fn f(v: Vec<u64>) -> bool
          ensures |r| { r == v.contains(18446744073709551615) }
-         { Range.new(0, v.len()).any(|j| v[j] == 18446744073709551615) }",
+         { (0..v.len()).any(|j| v[j] == 18446744073709551615) }",
     );
 }
 
@@ -44,18 +44,18 @@ fn membership_is_any_match_and_absence_is_all_mismatches() {
 fn neighboring_pairs_are_ordered_exactly_when_no_inversion_exists() {
     proven(
         "fn f(v: Vec<u64>) -> bool
-         ensures |r| { r == !Range.new(1, v.len()).any(|j| v[j - 1] > v.get(j)) }
-         { Range.new(1, v.len()).all(|i| v.get(i - 1) <= v[i]) }",
+         ensures |r| { r == !(1..v.len()).any(|j| v[j - 1] > v[j]) }
+         { (1..v.len()).all(|i| v[i - 1] <= v[i]) }",
     );
     proven(
         "fn f(v: Vec<u64>, k: u64) -> bool
-         requires { Range.new(1, v.len()).all(|i| v[i - 1] <= v[i]), k > 0, k < v.len() }
+         requires { (1..v.len()).all(|i| v[i - 1] <= v[i]), k > 0, k < v.len() }
          ensures |r| { r }
-         { v.get(k - 1) <= v[k] }",
+         { v[k - 1] <= v[k] }",
     );
     proven(
         "fn f(v: Vec<u64>) -> bool
-         requires { v.len() >= 2, Range.new(1, v.len()).all(|i| v[i - 1] <= v[i]) }
+         requires { v.len() >= 2, (1..v.len()).all(|i| v[i - 1] <= v[i]) }
          ensures |r| { r }
          { v[0] <= v[1] }",
     );
@@ -65,8 +65,8 @@ fn neighboring_pairs_are_ordered_exactly_when_no_inversion_exists() {
 fn boolean_connectives_inside_the_predicate() {
     proven(
         "fn f(v: Vec<u64>, x: u64) -> bool
-         ensures |r| { r == Range.new(0, v.len()).all(|k| !(v[k] < x || v.get(k) > x)) }
-         { Range.new(0, v.len()).all(|j| v[j] >= x && v.get(j) <= x) }",
+         ensures |r| { r == (0..v.len()).all(|k| !(v[k] < x || v[k] > x)) }
+         { (0..v.len()).all(|j| v[j] >= x && v[j] <= x) }",
     );
 }
 
@@ -76,21 +76,21 @@ fn empty_and_singleton_ranges_have_no_adjacent_pair() {
         proven(&format!(
             "fn f(v: Vec<u64>) -> bool
              requires {{ v.len() == {len} }}
-             ensures |r| {{ r, Range.new(1, v.len()).all(|i| v[i - 1] <= v[i]) }}
-             {{ !Range.new(1, v.len()).any(|i| v.get(i - 1) > v[i]) }}"
+             ensures |r| {{ r, (1..v.len()).all(|i| v[i - 1] <= v[i]) }}
+             {{ !(1..v.len()).any(|i| v[i - 1] > v[i]) }}"
         ));
     }
     proven(
         "fn f(v: Vec<u64>) -> bool
          requires { v.len() == 0 }
          ensures |r| { !r }
-         { Range.new(0, v.len()).any(|i| v[i] == 0) }",
+         { (0..v.len()).any(|i| v[i] == 0) }",
     );
     proven(
         "fn f(v: Vec<u64>, x: u64) -> bool
          requires { v.len() == 1 }
-         ensures |r| { r == Range.new(0, v.len()).any(|i| v[i] == x) }
-         { v.get(0) == x }",
+         ensures |r| { r == (0..v.len()).any(|i| v[i] == x) }
+         { v[0] == x }",
     );
 }
 
@@ -98,21 +98,21 @@ fn empty_and_singleton_ranges_have_no_adjacent_pair() {
 fn wrong_implementations_and_stronger_claims_are_not_proven() {
     for function in [
         "fn f(v: Vec<u64>, x: u64) -> bool
-         ensures |r| { r == Range.new(0, v.len()).any(|i| v[i] == x) }
+         ensures |r| { r == (0..v.len()).any(|i| v[i] == x) }
          { !v.contains(x) }",
         "fn f(v: Vec<u64>, x: u64) -> bool
          ensures |r| { r == v.contains(x) }
-         { Range.new(1, v.len()).any(|i| v[i] == x) }",
+         { (1..v.len()).any(|i| v[i] == x) }",
         "fn f(v: Vec<u64>, x: u64) -> bool
          requires { v.len() == 2 }
          ensures |r| { r == v.contains(x) }
-         { Range.new(0, v.len()).all(|i| v[i] == x) }",
+         { (0..v.len()).all(|i| v[i] == x) }",
         "fn f(v: Vec<u64>) -> bool
          requires { v.len() == 2 }
-         ensures |r| { r == Range.new(1, v.len()).all(|i| v[i - 1] <= v[i]) }
-         { v.get(0) < v.get(1) }",
+         ensures |r| { r == (1..v.len()).all(|i| v[i - 1] <= v[i]) }
+         { v[0] < v[1] }",
         "fn f(v: Vec<u64>) -> bool
-         requires { v.len() == 0, Range.new(1, v.len()).all(|i| v[i - 1] <= v[i]) }
+         requires { v.len() == 0, (1..v.len()).all(|i| v[i - 1] <= v[i]) }
          ensures |r| { r }
          { false }",
     ] {
@@ -141,7 +141,7 @@ fn unsupported_ranges_and_unsafe_accesses_cannot_prove_tautologies() {
     }
     let signed = "fn f(v: Vec<i64>) -> bool
                   ensures |r| { r }
-                  { Range.new(0, v.len()).all(|i| v[i] == v[i]) }";
+                  { (0..v.len()).all(|i| v[i] == v[i]) }";
     assert_ne!(status(signed), VerifyStatus::Proven);
 }
 
@@ -154,7 +154,7 @@ fn an_unsupported_quantifier_cannot_disappear_from_the_entry_check() {
         assert_eq!(
             status(&format!(
                 "fn f(v: Vec<u64>) -> u64
-            requires {{ v.len() == 0, Range.new({start}, v.len()).any(|i| v[i] == 0) }}
+            requires {{ v.len() == 0, ({start}..v.len()).any(|i| v[i] == 0) }}
             ensures |r| {{ r == 1 }} {{ 1 }}"
             )),
             expected
@@ -163,7 +163,7 @@ fn an_unsupported_quantifier_cannot_disappear_from_the_entry_check() {
     assert_eq!(
         status(
             "fn f(v: Vec<u64>) -> u64
-        requires { !Range.new(0, v.len()).any(|i| v[i - 1] == 0) }
+        requires { !(0..v.len()).any(|i| v[i - 1] == 0) }
         ensures |r| { r == 1 } { 1 }"
         ),
         VerifyStatus::FallbackSim
@@ -176,24 +176,24 @@ fn the_binder_is_local_and_the_array_is_current() {
         "fn f(v: Vec<u64>, i: u64) -> bool
         requires { i == 7, v.len() == 1, v[0] == 0 }
         ensures |r| { r }
-        { Range.new(0, v.len()).all(|i| v[i] == i) }",
+        { (0..v.len()).all(|i| v[i] == i) }",
     );
     proven(
         "fn f(take v: Vec<u64>, x: u64) -> Vec<u64>
-        ensures |r| { Range.new(0, r.len()).any(|i| r[i] == x) }
+        ensures |r| { (0..r.len()).any(|i| r[i] == x) }
         { v.clear(); v.push(x); v }",
     );
     proven(
         "fn f(v: Vec<u64>) -> bool
         ensures |r| { r }
-        { Range.new(0, v.len()).all(|i| v[i] >= 0 && v[i] <= 18446744073709551615) }",
+        { (0..v.len()).all(|i| v[i] >= 0 && v[i] <= 18446744073709551615) }",
     );
     assert_eq!(
         status(
             "fn f(v: Vec<u64>, i: u64) -> bool
         requires { i == 7, v.len() == 1, v[0] == 7 }
         ensures |r| { r }
-        { Range.new(0, v.len()).all(|i| v[i] == i) }"
+        { (0..v.len()).all(|i| v[i] == i) }"
         ),
         VerifyStatus::ProofFailed
     );
@@ -203,7 +203,7 @@ fn the_binder_is_local_and_the_array_is_current() {
 fn a_quantified_precondition_is_checked_at_the_call() {
     let source = "pure module calls
         fn ordered(v: Vec<u64>) -> u64
-            requires { Range.new(1, v.len()).all(|i| v[i - 1] <= v[i]) }
+            requires { (1..v.len()).all(|i| v[i - 1] <= v[i]) }
             ensures |r| { r == v.len() }
         { v.len() }
         fn invalid() -> u64 ensures |r| { r == 2 } { ordered([2,1]) }

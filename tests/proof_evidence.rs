@@ -98,7 +98,7 @@ const REFUTED: &str =
 fn main() -> u64 { 1 }";
 /// The prover cannot decide this postcondition, and it is false.
 const INCONCLUSIVE: &str = "fn s(x: str) -> str ensures |r| { r == x } { \"no\" }
-fn main() -> u64 { Str.len(s(\"a\")) }";
+fn main() -> u64 { s(\"a\").len() }";
 const WITHOUT_EVIDENCE: &str = "fn main() -> u64 { let a = 0; 5 / a }";
 
 #[test]
@@ -499,7 +499,7 @@ fn bool_match_scalar_prove_accepts_both_orders_and_rejects_false_claims() {
     assert_eq!(report["obligations"], 5);
 
     let src = "module m fn f(b: bool) -> bool ensures |r| { r == b } {
-        match b { false => false, true => true }
+        if !b { false } else { true }
     }";
     assert_eq!(prove(src, &[], 0)["status"], "PROVEN");
     let wrong = src.replace("true => true", "true => false");

@@ -1,32 +1,32 @@
 pure module queries
 
 fn member(v: Vec<u64>, key: u64) -> bool
-    ensures |r| { r == Range.new(0, v.len()).any(|i| v[i] == key) }
+    ensures |r| { r == (0..v.len()).any(|i| v[i] == key) }
 {
     v.contains(key)
 }
 
 fn absent(v: Vec<u64>, key: u64) -> bool
-    ensures |r| { r == Range.new(0, v.len()).all(|i| v[i] != key) }
+    ensures |r| { r == (0..v.len()).all(|i| v[i] != key) }
 {
     !v.contains(key)
 }
 
 fn ordered_pair(v: Vec<u64>, k: u64) -> bool
-    requires { k > 0, k < v.len(), Range.new(1, v.len()).all(|i| v[i - 1] <= v[i]) }
+    requires { k > 0, k < v.len(), (1..v.len()).all(|i| v[i - 1] <= v[i]) }
     ensures |r| { r }
 {
     v[k - 1] <= v[k]
 }
 
 fn ordered(v: Vec<u64>) -> bool
-    ensures |r| { r == !Range.new(1, v.len()).any(|i| v[i - 1] > v[i]) }
+    ensures |r| { r == !(1..v.len()).any(|i| v[i - 1] > v[i]) }
 {
-    Range.new(1, v.len()).all(|i| v[i - 1] <= v[i])
+    (1..v.len()).all(|i| v[i - 1] <= v[i])
 }
 
 fn main() -> u64 {
-    let empty = Vec.new();
+    let empty: Vec<u64> = [];
     if !ordered(empty) || member(empty, 0) { return 1; }
     let a = [0, 2, 2, 18446744073709551615];
     if !ordered(a) || !ordered_pair(a, 2) || !member(a, 18446744073709551615) || !absent(a, 3) { return 2; }

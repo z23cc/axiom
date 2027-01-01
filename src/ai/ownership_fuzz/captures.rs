@@ -6,20 +6,20 @@ use std::collections::{BTreeMap, BTreeSet};
 const HEAD: &str = r#"module changed_captures
 struct P { s: str, n: u64, f: f64, i: i64 }
 fn id(s: str) -> str { s }
-fn cut(s: str) -> str { if Str.len(s) > 24 { "cut" } else { s } }
+fn cut(s: str) -> str { if s.len() > 24 { "cut" } else { s } }
 fn half(x: f64) -> f64 { x / 2.0 }
 fn sc(n: u64) -> f64 { if n % 2 == 1 { 1.5 } else { 2.5 } }
-fn mk(n: u64) -> P { new P { s: f"p{n}", n: n, f: 1.5, i: -3 } }
+fn mk(n: u64) -> P { new P { s: f"p{n}", n, f: 1.5, i: -3 } }
 fn more(mut p: P) { p.n += 1; }
 fn add(mut v: Vec<u64>) { v.push(3); }
 fn grow(mut v: Vec<u64>, x: u64) -> u64 { v.push(x); x }
 fn size(v: Vec<u64>) -> u64 { v.len() }
 fn sum(v: Vec<u64>) -> u64 { let mut t = 0; for i in 0..v.len() { t += v[i]; } t }
-fn hu(f: fn(u64) -> u64) -> u64 { let t = 5; let s = "z"; f(t) + Str.len(s) }
+fn hu(f: fn(u64) -> u64) -> u64 { let t = 5; let s = "z"; f(t) + s.len() }
 fn hs(f: fn(u64) -> str) -> str { let t = "q"; let x = f(1); let y = f(2); f"{x}{t}{y}" }
-fn join(v: Vec<str>) -> str { Str.join(v, ",") }
-fn hash(s: str) -> u64 { let mut a = 7; for i in 0..Str.len(s) { a = (a * 31 + Str.byte_at(s, i)) % 1000003; } a }
-fn bits(x: f64) -> u64 { let mut n = 0; let mut y = x; let mut p = 4096.0; for i in 0..20 { n = n * 2; if y >= p { y -= p; n += 1; } p = p / 2.0; } n }
+fn join(v: Vec<str>) -> str { v.join(",") }
+fn hash(s: str) -> u64 { let mut a = 7; for i in 0..s.len() { a = (a * 31 + s.byte_at_or(i, 0)) % 1000003; } a }
+fn bits(x: f64) -> u64 { let mut n = 0; let mut y = x; let mut p = 4096.0; for i in 0..20 { n *= 2; if y >= p { y -= p; n += 1; } p /= 2.0; } n }
 "#;
 
 /// Few names, so that a new variable often hides one that a closure captured.

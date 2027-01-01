@@ -170,12 +170,11 @@ pure module hard // name
 
 /* block
      with its own   layout */
-import std::math as m; import other
+import std::math as m; import other;
 @memo   @fast_math
 fn  f<T: Show+Ord, U>(cb:fn(fn(u64)->u64 uses { Clock , Io }, (u64, str)) -> u64|unit,mut v : Vec<Option<Vec<u64>>>)->(u64, u64)
 // between the clauses
-  requires {  v.len()>0 , true }
-requires {} uses { Console }
+  requires {  v.len()>0 , true} uses { Console }
   ensures |r| { r==1 } decreases { (N) }
 {
 let x = (if v.len()>1 { 1 } else { 2 }).max(3);
@@ -184,7 +183,7 @@ let x = (if v.len()>1 { 1 } else { 2 }).max(3);
   let g = (|a, b| a).call; let h = || x;
   while (new Empty {}).ok invariant { x>1 } invariant { x > 2 } decreases { (Up.Down) } { }
   if x == Shape.Empty { return; } else if x>2 { y *= 2; } else { t[1].f -= 1; }
-  par_for i in 0..(N) reduce(+%: acc) { acc = acc +% i; }
+  par_for i in 0..(N) reduce(+%: acc) { acc +%= i; }
   for (i, _) in v.enumerate() { } for (k, w) in make() { w; }
   let (a, mut b, _) = (b, a, 1); let mm = new Map { "a": 1, "b": 2 };
   let s = f"{{x}} {a}}} {g(\"q{1}\")} \n \\ é"; let t = "a
@@ -204,7 +203,7 @@ impl (i64 | u64) { } impl (A | Vec<(B | C)>) for (u64, u64) { }
 type Nested = ((i64 | u64) | str) where true; type Inner = Vec<str | (u64, u64) | (bool | str)> where true;
 trait Show { fn a(take self) -> u64 uses { Io };  fn b(self, f: fn() -> (bool | str)); }
 enum Shape { Empty, Dot { priv x: u64, y: Key<T> }, A }
-durable table T { priv id: Key<T>, name: Secret<Bob, Tainted<str>> } struct P<T> { priv a: (T), b: Vec<(u64)> }
+durable table T { priv id: Key<T>, name: Secret<Bob, Tainted<str>> } struct P<T> { priv a: T, b: Vec<u64> }
 extern fn puts(s: str) uses { }; extern fn quiet(); extern fn io() -> u64 uses { Io, Net };
 extern fn lib__labs(x: i64) -> i64 uses { } = labs; extern fn same() = same; extern fn other()=quiet;
 type Small = u64 where self < 10; type Alias = (u64, u64);
@@ -733,7 +732,7 @@ fn a_lost_marker_or_comment_is_a_difference() {
 #[test]
 fn the_formatter_indents_lines_and_never_joins_or_splits_them() {
     let src = "module g
-import a; import b
+import a; import b;
 struct P { x: u64,  y: u64 }
 
 
@@ -758,7 +757,7 @@ x
 }
 ";
     let expected = "module g
-import a; import b
+import a; import b;
 struct P { x: u64, y: u64 }
 
 // about f
@@ -786,12 +785,12 @@ fn formatting_and_printing_keep_what_a_program_computes() {
     let low = "fn low(x: u64) -> u64 { x % 7 }";
     for (items, value) in [
         (
-            r#"fn main() -> u64 { let n = 12345; let s = f"{{n}}={n}"; Str.len(s) + low(9) }"#,
+            r#"fn main() -> u64 { let n = 12345; let s = f"{{n}}={n}"; s.len() + low(9) }"#,
             "11",
         ),
         (
             "fn find(v: Vec<u64>, x: u64) -> Option<u64> { v.find_opt(|y| y == x) }
-fn val(v: Vec<u64>, x: u64) -> u64 { match find(v, x) { Option<u64>.Some as s => s.value, Option<u64>.None => 0 } }
+fn val(v: Vec<u64>, x: u64) -> u64 { match find(v, x) { Some(s) => s, None => 0 } }
 fn main() -> u64 { val([1, 2], 2) + low(9) }",
             "4",
         ),

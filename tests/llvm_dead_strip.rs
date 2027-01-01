@@ -53,12 +53,12 @@ fn native_keeps_used_containers_and_strings() {
     check_native(
         r#"module data
         fn main() -> u64 {
-            let mut v = Vec<u64>.new();
+            let mut v: Vec<u64> = [];
             v.push(37);
-            let mut m = Map.new();
-            m.set(7, v.get(0));
-            let label = Str.concat("axi", "om");
-            m.get(7) + Str.len(label)
+            let mut m = Map<u64, u64>.new();
+            m[7] = v[0];
+            let label = f"axi{\"om\"}";
+            m.get_or(7, 0) + label.len()
         }"#,
         42,
     );

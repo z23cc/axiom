@@ -20,9 +20,9 @@ struct Mixed { a: u64, e: Num, u: Unit, b: u64 }
 struct Lists { c: Channel<List> }
 struct Hub { nums: Channel<Num>, ps: Channel<P> }
 enum Wide { A { p: P }, B { w: W }, C { e: Num }, D }
-fn p(n: u64) -> P { new P { n: n, b: true, s: "abc", f: 2.5, i: -4, last: 6 } }
+fn p(n: u64) -> P { new P { n, b: true, s: "abc", f: 2.5, i: -4, last: 6 } }
 fn of_p(p: P) -> u64 {
-    if p.b && p.f == 2.5 && p.i == -4 { p.n * 100 + Str.len(p.s) * 10 + p.last } else { 0 }
+    if p.b && p.f == 2.5 && p.i == -4 { p.n * 100 + p.s.len() * 10 + p.last } else { 0 }
 }
 fn of_num(e: Num) -> u64 { match e { Num.Some as q => q.n, Num.Nil => 3 } }
 fn of_unit(e: Unit) -> u64 { match e { Unit.X => 1, Unit.Y => 2, Unit.Z => 3 } }
@@ -32,7 +32,7 @@ fn of_mixed(m: Mixed) -> u64 { m.a * 1000 + of_num(m.e) * 100 + of_unit(m.u) * 1
 fn mixed() -> Mixed { new Mixed { a: 1, e: new Num.Some { n: 5 }, u: Unit.Z, b: 2 } }
 fn of_any(e: Any) -> u64 {
     match e {
-        Any.S as q => Str.len(q.s),
+        Any.S as q => q.s.len(),
         Any.F as q => if q.f == 2.5 { 5 } else { 0 },
         Any.I as q => if q.i == -3 { 6 } else { 0 },
         Any.B as q => if q.b { 7 } else { 0 },
@@ -43,13 +43,13 @@ fn of_wide(e: Wide) -> u64 {
     match e { Wide.A as q => of_p(q.p), Wide.B as q => q.w.v.wrapping_sum() + q.w.k, Wide.C as q => of_num(q.e), Wide.D => 9 }
 }
 fn conn(n: u64) -> Conn<Open> | Conn<Closed> {
-    if n > 0 { return new Conn.Open { n: n }; }
-    return new Conn.Closed { c: "abc" };
+    if n > 0 { return new Conn.Open { n }; }
+    new Conn.Closed { c: "abc" }
 }
 fn of_conn(e: Conn<Open> | Conn<Closed>) -> u64 {
-    match e { Conn.Open as q => q.n, Conn.Closed as q => Str.len(q.c) }
+    match e { Conn.Open as q => q.n, Conn.Closed as q => q.c.len() }
 }
-fn put(c: Channel<Num>, n: u64) uses { Task } { c.send(new Num.Some { n: n }); }
+fn put(c: Channel<Num>, n: u64) uses { Task } { c.send(new Num.Some { n }); }
 fn get(c: Channel<Num>) -> Num uses { Task } { c.recv() }
 fn put_p(h: Hub, n: u64) uses { Task } { h.ps.send(p(n)); }
 "#;

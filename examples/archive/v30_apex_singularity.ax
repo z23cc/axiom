@@ -54,8 +54,8 @@ fn vec_sum(v: Vec<u64>) -> u64 {
     let mut i: u64 = 0;
     let mut s: u64 = 0;
     while i < v.len() {
-        s = s + v.get(i);
-        i = i + 1;
+        s += v[i];
+        i += 1;
     }
     s
 }
@@ -72,7 +72,7 @@ fn run_concurrent_pipeline(iters: u64) -> u64 uses { Task } {
     }
 
     for k in 0..iters {
-        let mut batch = Vec.new();
+        let mut batch: Vec<u64> = [];
         batch.push(k + 1);
         batch.push(k * 2 + 3);
         ch_in.send(take batch);
@@ -80,7 +80,7 @@ fn run_concurrent_pipeline(iters: u64) -> u64 uses { Task } {
 
     let mut total: u64 = 0;
     for _k in 0..iters {
-        total = total + ch_out.recv();
+        total += ch_out.recv();
     }
     Task.join_all();
     total
@@ -95,9 +95,9 @@ fn main() -> u64 uses { Mem, Task } {
     let par: u64 = run_concurrent_pipeline(20);
 
     let mut ledger = Map<str, u64>.new();
-    ledger.set("tri", tri);
-    ledger.set("par", par);
-    let sum: u64 = (hot % 100000) + ledger.get("tri") + ledger.get("par");
+    ledger["tri"] = tri;
+    ledger["par"] = par;
+    let sum: u64 = (hot % 100000) + ledger.get_or("tri", 0) + ledger.get_or("par", 0);
 
     let live1: u64 = Mem.live_allocs();
     let freed1: u64 = Mem.freed_allocs();
@@ -117,7 +117,7 @@ test "apex_compute_edge_cases" {
 
 test "tri_sum_and_vec_sum" {
     assert_eq(tri_sum(100), 4950);
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(10);
     v.push(20);
     v.push(30);

@@ -2049,16 +2049,16 @@ fn jit_map_get_checks_the_full_key_and_reloads_after_growth() {
     let module = crate::parser::parse_module(
         "module map_probe
         fn main() -> u64 {
-            let mut m = Map.new();
-            m.set(0, 42);
-            let missing = m.get(3704);
-            m.set(3704, 11);
-            let collision = m.get(3704);
-            for i in 1..256 { m.set(i, i + 1); }
-            m.set(3704, 99);
-            let mut sum = missing + collision + m.get(3704);
-            for i in 0..256 { sum += m.get(i); }
-            sum + m.get(5000)
+            let mut m = Map<u64, u64>.new();
+            m[0] = 42;
+            let missing = m.get_or(3704, 0);
+            m[3704] = 11;
+            let collision = m.get_or(3704, 0);
+            for i in 1..256 { m[i] = i + 1; }
+            m[3704] = 99;
+            let mut sum = missing + collision + m.get_or(3704, 0);
+            for i in 0..256 { sum += m.get_or(i, 0); }
+            sum + m.get_or(5000, 0)
         }",
     )
     .unwrap();

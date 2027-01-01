@@ -9,7 +9,7 @@ table Log { n: u64 }
 struct Counter { n: u64 }
 struct Bag { v: Vec<u64> }
 struct Res { n: u64 }
-impl Counter { fn inc(mut self) -> u64 { self.n = self.n + 1; self.n } fn get(self) -> u64 { self.n } }
+impl Counter { fn inc(mut self) -> u64 { self.n += 1; self.n } fn get(self) -> u64 { self.n } }
 impl Drop for Res { fn drop(self) uses { Log } { Log.insert(self.n); } }
 fn fill(n: u64) uses { T } { for i in 0..n { T.insert(i, i * 2); } }
 fn bump() uses { T } { T[0].a += 1; }
@@ -20,8 +20,8 @@ fn apply(f: fn(u64) -> u64 uses { T }, x: u64) -> u64 uses { T } { f(x) }
 fn by_value(x: u64) uses { T } { apply(keep, x); }
 fn eat(take b: StrBuf) -> u64 { b.len() }
 fn size(v: Vec<u64>) -> u64 { v.len() }
-fn put(mut v: Vec<u64>, i: u64, x: u64) { v.set(i, x); }
-fn turns(mut v: Vec<u64>, f: fn(u64) -> u64) uses { Task } { let n = v.len(); par_for i in 0..n { v.set(i, f(i)); } }
+fn put(mut v: Vec<u64>, i: u64, x: u64) { v[i] = x; }
+fn turns(mut v: Vec<u64>, f: fn(u64) -> u64) uses { Task } { let n = v.len(); par_for i in 0..n { v[i] = f(i); } }
 fn go(f: fn(u64) -> u64, c: Channel<u64>) uses { Task } { spawn { c.send(f(1)); } }
 fn pass(f: fn(u64) -> u64, c: Channel<u64>) uses { Task } { go(f, c); }
 effect Ask { fn ask(x: u64) -> u64; }
@@ -35,7 +35,7 @@ fn later(c: Channel<u64>) uses { Ask, Task } { spawn { c.send(Ask.ask(1)); } }
 fn through(n: u64) -> u64 uses { Ask, Task } { asks(n) }
 fn of(f: fn(u64) -> u64 uses { Ask }, n: u64) -> u64 uses { Ask, Task } { let mut s = 0; par_for i in 0..n reduce(+: s) { s += f(i); } s }
 fn before(n: u64) -> u64 uses { Ask, Task } { let k = Ask.ask(n); let mut s = 0; par_for i in 0..n reduce(+: s) { s += i; } s + k }
-fn into(mut v: Vec<u64>) uses { Ask, Task } { let n = v.len(); par_for i in 0..n { v.set(i, Ask.ask(i)); } }
+fn into(mut v: Vec<u64>) uses { Ask, Task } { let n = v.len(); par_for i in 0..n { v[i] = Ask.ask(i); } }
 fn rows() uses { T, Ask, Task } { let n = T.len(); par_for i in 0..n { T[i].a = Ask.ask(i); } }
 ";
 

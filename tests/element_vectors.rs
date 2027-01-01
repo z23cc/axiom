@@ -93,18 +93,18 @@ enum Three { One, Two { n: u64 }, Owner { row: Vec<u64> } }
 struct Bag { on: bool, row: Vec<u64>, x: f64, name: str }
 struct Pair { bag: Bag, three: Three }
 struct Holder { v: Vec<T>, n: u64 }
-fn row(n: u64) -> Vec<u64> { let mut v = Vec.new(); for i in 0..n { v.push(n); } v }
+fn row(n: u64) -> Vec<u64> { let mut v: Vec<u64> = []; for i in 0..n { v.push(n); } v }
 fn bag(n: u64) -> Bag { new Bag { on: n > 3, row: row(n), x: 0.5, name: \"ab\" } }
 fn in_bag(b: Bag) -> u64 {
-    if b.on == (b.row.len() > 3) && b.x < 1.0 && Str.len(b.name) == 2 { b.row.len() } else { 99 }
+    if b.on == (b.row.len() > 3) && b.x < 1.0 && b.name.len() == 2 { b.row.len() } else { 99 }
 }
 fn three(n: u64) -> Three {
-    if n == 0 { Three.One } else if n % 2 == 1 { new Three.Two { n: n } } else { new Three.Owner { row: row(n) } }
+    if n == 0 { Three.One } else if n % 2 == 1 { new Three.Two { n } } else { new Three.Owner { row: row(n) } }
 }
 fn in_three(t: Three) -> u64 { match t { Three.One => 0, Three.Two as x => x.n, Three.Owner as o => o.row.len() } }
 fn new(n: u64) -> T { NEW }
 fn k(x: T) -> u64 { K }
-fn made(n: u64) -> Vec<T> { let mut v = Vec<T>.new(); for i in 0..n { v.push(new(i)); } v }
+fn made(n: u64) -> Vec<T> { let mut v: Vec<T> = []; for i in 0..n { v.push(new(i)); } v }
 fn all(v: Vec<T>) -> u64 { let mut s = 0; for x in v { s += k(x); } s }
 fn add(mut v: Vec<T>, n: u64) { let x = new(n); v.push(x); }
 fn give(mut v: Vec<T>, take x: T) { v.push(x); }
@@ -257,7 +257,7 @@ fn main() -> u64 {{ 1 }}",
 const BAGS: &str = "module bags
 struct Bag { tag: u64, row: Vec<u64>, tail: u64 }
 fn bag(x: u64) -> Bag { new Bag { row: [x, x + 1], tail: x + 2, tag: x } }
-fn digits(b: Bag) -> u64 { b.tag * 100 + b.row.get(1) * 10 + b.tail }
+fn digits(b: Bag) -> u64 { b.tag * 100 + b.row[1] * 10 + b.tail }
 ";
 
 #[test]
@@ -270,9 +270,9 @@ fn vector_row_ownership_after_replacement() {
         v.push(bag(i));
         v.push(bag(2));
         v.push(bag(i + 1));
-        v.set(0, bag(4));
+        v[0] = bag(4);
         v[2] = bag(6);
-        s += digits(v[0]) * 1000000 + digits(v.get(1)) * 1000 + digits(v[2]);
+        s += digits(v[0]) * 1000000 + digits(v[1]) * 1000 + digits(v[2]);
     }
     s
 }
@@ -296,10 +296,10 @@ fn snapshot_and_alias() -> u64 {
     let mut s = 0;
     for b in v {
         if s == 0 { v[1] = outer(4); }
-        s = s * 10 + b.inner.row.get(1);
+        s = s * 10 + b.inner.row[1];
     }
-    v.set(0, outer(6));
-    s * 100 + w[0].inner.row.get(1) * 10 + w[1].inner.row.get(1)
+    v[0] = outer(6);
+    s * 100 + w[0].inner.row[1] * 10 + w[1].inner.row[1]
 }
 fn main() -> u64 uses { Mem } {
     let before = Mem.live_allocs();
@@ -313,8 +313,8 @@ fn main() -> u64 uses { Mem } {
 #[test]
 fn vector_row_ownership_when_a_later_argument_replaces_an_aliased_element() {
     let source = BAGS.to_owned()
-        + "fn replace(mut v: Vec<Bag>) -> u64 { v.set(0, bag(4)); 2 }
-fn read(b: Bag, t: u64) -> u64 { b.row.get(1) * 10 + t }
+        + "fn replace(mut v: Vec<Bag>) -> u64 { v[0] = bag(4); 2 }
+fn read(b: Bag, t: u64) -> u64 { b.row[1] * 10 + t }
 fn run() -> u64 {
     let mut v = [bag(1)];
     let w = v;
@@ -331,7 +331,7 @@ fn main() -> u64 uses { Mem } {
 const ROWS: &str = "
 effect Ask { fn ask(x: Vec<u64>) -> Vec<u64>; }
 struct Bag { row: Vec<u64> }
-fn row(n: u64) -> Vec<u64> { let mut v = Vec.new(); for i in 0..n { v.push(n); } v }
+fn row(n: u64) -> Vec<u64> { let mut v: Vec<u64> = []; for i in 0..n { v.push(n); } v }
 fn eat(take x: Vec<u64>) -> u64 { x.len() }
 fn call(f: fn(Vec<u64>) -> Vec<u64>, x: Vec<u64>) -> Vec<u64> { f(x) }
 fn all(g: Vec<Vec<u64>>) -> u64 { let mut s = 0; for x in g { s = s * 10 + x.len(); } s }
@@ -488,12 +488,12 @@ fn index_assignment_drops_only_the_replaced_resource() {
 fn json_tail_getter_runs_before_vector_cleanup() {
     let source = r#"module saved
 fn saved() -> str {
-    let mut v = Vec<JsonDoc>.new();
+    let mut v: Vec<JsonDoc> = [];
     v.push(Json.parse("{\"a\":\"hello\"}"));
-    let d = v.get(0);
+    let d = v[0];
     sanitize(d.get_str("a"))
 }
-fn main() -> u64 { Str.len(saved()) }
+fn main() -> u64 { saved().len() }
 "#;
     runs(source, ALL, "5");
 }
@@ -502,10 +502,10 @@ fn main() -> u64 { Str.len(saved()) }
 fn replacing_a_document_invalidates_its_borrow() {
     let source = r#"module stale_doc
 fn main() -> u64 {
-    let mut docs = Vec<JsonDoc>.new();
+    let mut docs: Vec<JsonDoc> = [];
     docs.push(Json.parse("{\"a\":1}"));
-    let borrowed = docs.get(0);
-    docs.set(0, Json.parse("{\"b\":2}"));
+    let borrowed = docs[0];
+    docs[0] = Json.parse("{\"b\":2}");
     borrowed.len()
 }
 "#;
@@ -528,9 +528,9 @@ fn made() -> Vec<JsonDoc> {
 }
 fn read() -> str {
     let mut docs = made();
-    let d = docs.get(0);
+    let d = docs[0];
     let name = sanitize(d.get_str("user"));
-    docs.set(0, Json.parse("{\"a\":1,\"b\":2,\"c\":3}"));
+    docs[0] = Json.parse("{\"a\":1,\"b\":2,\"c\":3}");
     if docs[0].len() != 3 || docs[1].len() != 2 { return "bad"; }
     name
 }
@@ -539,7 +539,7 @@ fn main() -> u64 uses { Mem } {
     let freed = Mem.freed_allocs();
     let name = read();
     if Mem.live_allocs() != live { return 1; }
-    if !Str.eq(name, "alice") { return 2; }
+    if name != "alice" { return 2; }
     Mem.freed_allocs() - freed
 }
 "#;
@@ -551,7 +551,7 @@ fn main() -> u64 uses { Mem } {
 fn only_the_caller_drops_the_resource_in_a_returned_vector() {
     let made = "fn made() -> Vec<Res> uses { Log } {
         let r = new Res { id: 1 };
-        let mut v = Vec<Res>.new();
+        let mut v: Vec<Res> = [];
         v.push(r);
         v
     }";
@@ -641,9 +641,9 @@ fn work() -> u64 {
     let mut sum = 0;
     for x in v {
         v[1] = new Row { a: [3] };
-        sum += x.a.get(0);
+        sum += x.a[0];
     }
-    sum + v[1].a.get(0)
+    sum + v[1].a[0]
 }
 fn main() -> u64 uses { Mem } {
     let live = Mem.live_allocs();
@@ -670,7 +670,7 @@ fn main() -> u64 uses {{ Mem }} {{
 #[test]
 fn retained_rows_survive_replacement_and_all_rows_are_released() {
     let items = "fn row(n: u64) -> Vec<T> {
-    let mut v = Vec<T>.new();
+    let mut v: Vec<T> = [];
     for i in 0..n { v.push(X); }
     v
 }
@@ -678,10 +678,10 @@ fn rows() -> Vec<Vec<T>> { [row(1), row(2)] }
 fn work() -> u64 {
     let mut v = rows();
     let first = v[0];
-    let second = v.get(1);
+    let second = v[1];
     v[0] = row(3);
-    v.set(1, row(5));
-    v.set(1, row(4));
+    v[1] = row(5);
+    v[1] = row(4);
     first.len() * 1000 + second.len() * 100 + v[0].len() * 10 + v[1].len()
 }";
     for (ty, value) in [("bool", "true"), ("f64", "1.5"), ("str", "\"a\"")] {
@@ -710,9 +710,9 @@ fn nested_rows_outlive_map_replacement_and_clear() {
     let items = "fn grid(flag: bool) -> Vec<Vec<bool>> { [[flag], [false, flag]] }
 fn work() -> u64 {
     let mut m = Map<u64, Vec<Vec<bool>>>.new();
-    m.set(1, grid(true));
+    m[1] = grid(true);
     let original = m.get(1);
-    m.set(1, grid(false));
+    m[1] = grid(false);
     let current = m.get(1);
     m.clear();
     let a = original[1];
@@ -795,10 +795,10 @@ fn read(row: Vec<bool>) -> u64 { if row[0] { 1 } else { 2 } }
 fn main() -> u64 {
     let mut v = rows();
     let first = v[0];
-    let second = v.get(1);
+    let second = v[1];
     v[0] = [false];
-    v.set(1, [true]);
-    read(first) * 1000 + read(second) * 100 + read(v[0]) * 10 + read(v.get(1))
+    v[1] = [true];
+    read(first) * 1000 + read(second) * 100 + read(v[0]) * 10 + read(v[1])
 }";
     engines::agree(program, 1221);
 }
@@ -812,8 +812,8 @@ fn main() -> u64 {
     let mut v = made();
     v.push(E.Y);
     v[0] = new E.X { n: 4 };
-    v.set(2, new E.X { n: 2 });
-    read(v[0]) * 100 + read(v.get(1)) * 10 + read(v[2])
+    v[2] = new E.X { n: 2 };
+    read(v[0]) * 100 + read(v[1]) * 10 + read(v[2])
 }";
     engines::agree(program, 412);
     for target in ["wasm", "wasi"] {

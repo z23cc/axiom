@@ -339,7 +339,7 @@ fn sim_makes_correct_functions_inputs_that_a_program_can_build() {
         type One = u64 where self == 1;
         enum Shape { Circle { r: u64 }, Empty }
         struct Host { port: Port }
-        fn vector(x: Vec<u64>, s: str) -> u64 ensures |r| { r == x.len() + Str.len(s) } { x.len() + Str.len(s) }
+        fn vector(x: Vec<u64>, s: str) -> u64 ensures |r| { r == x.len() + s.len() } { x.len() + s.len() }
         fn map(x: Map<u64, u64>) -> u64 ensures |r| { r == x.len() } { x.len() }
         fn shape(x: Shape) -> u64 ensures |r| { r < 2 } { match x { Shape.Circle as c => 1, Shape.Empty => 0 } }
         fn option(x: Option<u64>) -> u64 ensures |r| { r == x.unwrap_or(0) } { x.unwrap_or(0) }
@@ -349,7 +349,7 @@ fn sim_makes_correct_functions_inputs_that_a_program_can_build() {
         fn field(x: Host) -> bool ensures |r| { r } { port(x.port) }
         fn payload(x: Option<Port>) -> bool ensures |r| { r } { port(x.unwrap_or(1)) }
         fn elements(x: Vec<Port>) -> bool ensures |r| { r } {
-            for i in 0..x.len() { if !port(x.get(i)) { return false; } }
+            for i in 0..x.len() { if !port(x[i]) { return false; } }
             true
         }
         fn keys(x: Map<Port, u64>) -> bool ensures |r| { r } { !x.has(0) }

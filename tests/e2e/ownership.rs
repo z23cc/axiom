@@ -7,7 +7,7 @@ fn v15_zero_data_race_par_for_parallel_compile_rejection_and_multicore_exec() {
 fn bad() -> u64 {
     let mut acc = 0;
     par_for i in 0..10 {
-        acc = acc + i;
+        acc += i;
     }
     acc
 }
@@ -68,11 +68,11 @@ fn v18_escape_proven_arena_allocator_rejects_escape_and_reclaims_o1() {
     let bad_ret = r#"module bad_arena_ret
 fn leak() -> Vec<u64> {
     arena {
-        let mut v = Vec.new();
+        let mut v: Vec<u64> = [];
         v.push(42);
         return v;
     }
-    Vec.new()
+    []
 }
 "#;
     let r1 = acp::analyze_source(bad_ret).expect("analyze bad_arena_ret");
@@ -114,7 +114,7 @@ fn main() -> u64 uses { Mem } {
     let mut iter: u64 = 0;
     while iter < 40 {
         arena {
-            let mut v = Vec.new();
+            let mut v: Vec<u64> = [];
             v.push(iter + 1);
             v.push(iter + 2);
             let t = Tensor.fill(16, 16, 1.0);
@@ -179,14 +179,14 @@ fn v20_zero_leak_deterministic_mvs_auto_drop_across_10000_iters_llvm_and_jit() {
 fn burn_allocs(iters: u64) -> u64 {
     let mut total: u64 = 0;
     for i in 0..iters {
-        let mut v = Vec.new();
+        let mut v: Vec<u64> = [];
         v.push(i);
         v.push(i + 1);
-        let mut m = Map.new();
-        m.set(7, v[0] + v[1]);
+        let mut m = Map<u64, u64>.new();
+        m[7] = v[0] + v[1];
         let t = Tensor.fill(2, 2, 1.0);
         if t.sum() > 3.5 {
-            total = total + m.get(7);
+            total += m.get_or(7, 0);
         }
     }
     total
@@ -247,7 +247,7 @@ fn v21_cross_fn_mvs_take_move_use_after_move_rejection_and_zero_leak_pipeline() 
     let uaf_meth = r#"module v21_uaf_meth
 fn consume(take v: Vec<u64>) -> u64 { v.len() }
 fn main() -> u64 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(1);
     let n: u64 = consume(take v);
     n + v.len()
@@ -267,7 +267,7 @@ fn main() -> u64 {
     let uaf_idx = r#"module v21_uaf_idx
 fn consume(take v: Vec<u64>) -> u64 { v.len() }
 fn main() -> u64 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(42);
     let _n: u64 = consume(take v);
     v[0]
@@ -317,7 +317,7 @@ fn escape_borrow(v: Vec<u64>) -> Vec<u64> { v }
     //    ZERO LEAKS, ZERO DOUBLE-FREE, ZERO COPIES!
     let src = r#"module v21_take_pipeline
 fn make_vec(n: u64) -> Vec<u64> {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     for i in 0..n {
         v.push(i + 1);
     }
@@ -426,7 +426,7 @@ struct Particle {
 }
 
 fn make_particles(n: u64) -> Vec<Particle> {
-    let mut ps: Vec<Particle> = Vec<Particle>.new();
+    let mut ps: Vec<Particle> = [];
     for i in 0..n {
         ps.push(new Particle {
             id: i + 1,
@@ -456,7 +456,7 @@ fn sum_mass_and_x(ps: Vec<Particle>) -> f64 {
 fn consume_particles(take ps: Vec<Particle>) -> u64 {
     let mut id_sum: u64 = 0;
     for p in ps {
-        id_sum = id_sum + p.id;
+        id_sum += p.id;
     }
     // Nested column projection on SoA Vec<Particle>!
     let y0: f64 = ps[0].pos.y;
@@ -481,7 +481,7 @@ fn main() -> u64 uses { Mem } {
     let freed0: u64 = Mem.freed_allocs();
     let mut ok_cnt: u64 = 0;
     for _k in 0..1000 {
-        ok_cnt = ok_cnt + run_once();
+        ok_cnt += run_once();
     }
     let live1: u64 = Mem.live_allocs();
     let freed1: u64 = Mem.freed_allocs();
@@ -571,7 +571,7 @@ fn v22_concurrent_ownership_static_rejection_channel_send_take_and_spawn_move() 
     let no_take_send = r#"module v22_no_take_send
 fn main() -> u64 uses { Task } {
     let ch = Channel<Vec<u64>>.new();
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(1);
     ch.send(v);
     0
@@ -591,7 +591,7 @@ fn main() -> u64 uses { Task } {
     let uaf_after_send = r#"module v22_uaf_after_send
 fn main() -> u64 uses { Task } {
     let ch = Channel<Vec<u64>>.new();
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(42);
     ch.send(take v);
     v.len()
@@ -626,7 +626,7 @@ fn forward(v: Vec<u64>, ch: Channel<Vec<u64>>) uses { Task } {
     // 4. Borrowing a parent-owned `Vec` inside `spawn` without `take` MUST be rejected!
     let shared_spawn = r#"module v22_shared_spawn
 fn main() -> u64 uses { Task } {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(10);
     let ch = Channel.new();
     spawn {
@@ -649,7 +649,7 @@ fn main() -> u64 uses { Task } {
     let uaf_after_spawn = r#"module v22_uaf_after_spawn
 fn consume(take v: Vec<u64>) -> u64 { v.wrapping_sum() }
 fn main() -> u64 uses { Task } {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(99);
     let ch = Channel.new();
     spawn {
@@ -672,7 +672,7 @@ fn main() -> u64 uses { Task } {
     let ok_spawn_move = r#"module v22_ok_spawn_move
 fn consume(take v: Vec<u64>) -> u64 { v.wrapping_sum() }
 fn run_once() -> u64 uses { Task } {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(10);
     v.push(32);
     let ch = Channel.new();
@@ -689,7 +689,7 @@ fn main() -> u64 uses { Mem, Task } {
     let freed0: u64 = Mem.freed_allocs();
     let mut acc: u64 = 0;
     for _i in 0..40 {
-        acc = acc + run_once();
+        acc += run_once();
     }
     let live1: u64 = Mem.live_allocs();
     let freed1: u64 = Mem.freed_allocs();
@@ -744,7 +744,7 @@ fn main() -> u64 uses { Mem, Task } {
             let t = ch_ten.recv();
             let p = ch_pkt.recv();
             let tag = ch_str.recv();
-            let ok: f64 = if v.wrapping_sum() == 15 && Str.eq(tag, "ok") && p.id > 0 {
+            let ok: f64 = if v.wrapping_sum() == 15 && tag == "ok" && p.id > 0 {
                 t.sum() * p.scale
             } else {
                 0.0
@@ -754,7 +754,7 @@ fn main() -> u64 uses { Mem, Task } {
     }
 
     for k in 0..100 {
-        let mut v = Vec.new();
+        let mut v: Vec<u64> = [];
         v.push(5);
         v.push(10);
         let t = Tensor.fill(2, 2, 1.5); // sum = 6.0
@@ -767,7 +767,7 @@ fn main() -> u64 uses { Mem, Task } {
 
     let mut total: f64 = 0.0;
     for _k in 0..100 {
-        total = total + ch_out.recv(); // 12.0 * 100 = 1200.0
+        total += ch_out.recv(); // 12.0 * 100 = 1200.0
     }
     Task.join_all();
 
@@ -812,7 +812,7 @@ fn v22_generic_map_kv_all_types_and_zero_leak_auto_drop() {
     let bad_map = r#"module v22_bad_map
 fn main() -> u64 {
     let mut m = Map<str, f64>.new();
-    m.set(123, 4.5);
+    m[123] = 4.5;
     0
 }
 "#;
@@ -830,23 +830,23 @@ fn main() -> u64 {
     let src = r#"module v22_generic_maps
 fn run_maps_once() -> u64 {
     let mut mf = Map<u64, f64>.new();
-    mf.set(1, 3.25);
-    mf.set(2, 6.75);
-    let sf: f64 = mf.get(1) + mf.get(2); // 10.0
+    mf[1] = 3.25;
+    mf[2] = 6.75;
+    let sf: f64 = mf.get_or(1, 0.0) + mf.get_or(2, 0.0); // 10.0
 
     let mut ms = Map<u64, str>.new();
-    ms.set(42, "axiom");
-    let s_ok: bool = ms.has(42) && Str.eq(ms.get(42), "axiom");
+    ms[42] = "axiom";
+    let s_ok: bool = ms.has(42) && ms.get_or(42, "") == "axiom";
 
     let mut smf = Map<str, f64>.new();
-    smf.set("alpha", 1.5);
-    smf.set("beta", 2.5);
+    smf["alpha"] = 1.5;
+    smf["beta"] = 2.5;
     let rem_ok: bool = smf.remove("alpha");
-    let smf_ok: bool = rem_ok && !smf.has("alpha") && smf.len() == 1 && smf.get("beta") > 2.4 && smf.get("beta") < 2.6;
+    let smf_ok: bool = rem_ok && !smf.has("alpha") && smf.len() == 1 && smf.get_or("beta", 0.0) > 2.4 && smf.get_or("beta", 0.0) < 2.6;
 
     let mut sms = Map<str, str>.new();
-    sms.set("lang", "Axiom");
-    let sms_ok: bool = Str.eq(sms.get("lang"), "Axiom");
+    sms["lang"] = "Axiom";
+    let sms_ok: bool = sms.get_or("lang", "") == "Axiom";
 
     if sf > 9.9 && sf < 10.1 && s_ok && smf_ok && sms_ok { 1 } else { 0 }
 }
@@ -856,7 +856,7 @@ fn main() -> u64 uses { Mem } {
     let freed0: u64 = Mem.freed_allocs();
     let mut ok_cnt: u64 = 0;
     for _k in 0..500 {
-        ok_cnt = ok_cnt + run_maps_once();
+        ok_cnt += run_maps_once();
     }
     let live1: u64 = Mem.live_allocs();
     let freed1: u64 = Mem.freed_allocs();

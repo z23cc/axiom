@@ -11,7 +11,7 @@ fn user() -> str {
 }
 fn main() -> u64 {
  let doc = Json.parse("{\"user\":\"alice_chen\"}"); let x = sanitize(doc.get_str("user"));
- if Str.eq(x, "alice_chen") { 42 } else { 7 }
+ if x == "alice_chen" { 42 } else { 7 }
 }
 "#;
 
@@ -22,7 +22,7 @@ fn user() -> str {
 }
 fn main() -> u64 {
  let x = user();
- if Str.eq(x, "alice_chen") { 42 } else { 7 }
+ if x == "alice_chen" { 42 } else { 7 }
 }
 "#;
 
@@ -144,7 +144,7 @@ struct Size {{ width: u64, height: u64 }}
 enum One {{ Some {{ a: u64 }}, None }}
 struct Holder {{ x: u64, one: One }}
 struct Outer {{ x: u64, pair: (u64, u64), size: Size }}
-fn next(mut c: u64) -> u64 {{ c = c + 1; c }}
+fn next(mut c: u64) -> u64 {{ c += 1; c }}
 fn main() -> u64 {{
     let mut c = 0;
     {body}
@@ -180,7 +180,7 @@ fn main() -> u64 {{
     // The direct engines and Wasm refuse a variant with more than one field.
     let variant = "module order
 enum Two { Both { a: u64, b: u64 }, None }
-fn next(mut c: u64) -> u64 { c = c + 1; c }
+fn next(mut c: u64) -> u64 { c += 1; c }
 fn main() -> u64 {
     let mut c = 0;
     let t = new Two.Both { b: next(mut c), a: next(mut c) };
@@ -257,16 +257,16 @@ impl Drop for Outer {
 }
 fn sink(take g: Guard) -> u64 uses { Console } { g.id }
 fn make_holder(id: u64, n: u64) -> Holder uses { Console } {
-    let g = new Guard { id: id };
-    new Holder { g: g, n: n }
+    let g = new Guard { id };
+    new Holder { g, n }
 }
 fn cond_stmt(c: bool, id: u64) -> u64 uses { Console } {
-    let g = new Guard { id: id };
+    let g = new Guard { id };
     if c { let v = sink(take g); }
     1
 }
 fn cond_expr(c: bool, id: u64) -> u64 uses { Console } {
-    let g = new Guard { id: id };
+    let g = new Guard { id };
     let z = if c { sink(take g) } else { g.id };
     z
 }
@@ -278,7 +278,7 @@ fn cond_bind(c: bool) -> u64 uses { Console } {
 }
 fn nested_test() -> u64 uses { Console } {
     let h = make_holder(10, 2);
-    let o = new Outer { h: h, tag: 99 };
+    let o = new Outer { h, tag: 99 };
     o.h.g.id + o.h.n + o.tag
 }
 fn main() -> u64 uses { Console } {
@@ -322,7 +322,7 @@ fn reject_invalid_drop_aliasing_and_moves_before_codegen() {
             "struct Holder { g: Guard, n: u64 }
          fn use_after_pack() -> u64 uses { Console } {
              let g = new Guard { id: 7 };
-             let h = new Holder { g: g, n: 1 };
+             let h = new Holder { g, n: 1 };
              g.id + h.n
          }",
             "AFFINE_USE_AFTER_MOVE",
@@ -331,7 +331,7 @@ fn reject_invalid_drop_aliasing_and_moves_before_codegen() {
             "fn loop_move(n: u64) -> u64 uses { Console } {
              let g = new Guard { id: 7 };
              let mut i: u64 = 0;
-             while i < n { let v = sink(take g); i = i + 1; }
+             while i < n { let v = sink(take g); i += 1; }
              0
          }",
             "AFFINE_USE_AFTER_MOVE",
@@ -397,7 +397,7 @@ fn bump(mut o: Outer, d: u64) -> u64 {
         x: o.inner.x + d,
         y: o.inner.y,
     };
-    o.tag = o.tag + 1;
+    o.tag += 1;
     o.inner.x + o.inner.y + o.tag
 }
 
@@ -468,9 +468,9 @@ fn signed_neg() -> u64 {
     if x < 0 { 1 } else { 9 }
 }
 fn check_sc_vec(flag: bool) -> u64 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(7);
-    if flag && v.get(99) > 0 { 1 } else { v.get(0) }
+    if flag && v[99] > 0 { 1 } else { v[0] }
 }
 fn check_sc_div(d: u64) -> u64 {
     if d != 0 && 10 / d > 1 { 1 } else { 3 }
@@ -509,30 +509,30 @@ const TRACK1_SIMD_AND_F64: &str = r#"module track1_simd_f64
 fn sum_mut_vec(mut v: Vec<u64>, n: u64) -> u64 {
     let mut acc: u64 = 0;
     for i in 0..n {
-        acc = acc + v.get(i);
+        acc += v[i];
     }
     acc
 }
 fn sum_mut_acc(mut acc: u64, n: u64) -> u64 {
     for i in 0..n {
-        acc = acc + i;
+        acc += i;
     }
     acc
 }
 fn strict_f64_sub() -> i64 {
-    let mut v = Vec.new_f64();
+    let mut v: Vec<f64> = [];
     v.push(10000000000000000.0);
     v.push(-10000000000000000.0);
     v.push(1.0);
     v.push(0.0);
     let mut acc: f64 = 0.0;
     for i in 0..4 {
-        acc = acc - v.get(i);
+        acc -= v[i];
     }
     if acc < -0.5 { 1 } else { 0 }
 }
 fn main() -> u64 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(1);
     v.push(2);
     v.push(3);
@@ -672,7 +672,7 @@ fn big_frame() -> u64 {
     first
 }
 fn main() -> u64 {
-    let mut it = new Item { m: new Maybe.None {}, count: 9 };
+    let mut it = new Item { m: Maybe.None, count: 9 };
     it.m = new Maybe.Some { val: 77 };
     let e = new Combo { left: new Empty {}, right: 42 };
     let mp = new MaybePair.Some { val: new Pair { a: 3, b: 77 } };
@@ -848,11 +848,11 @@ fn main() -> u64 uses { Console } { let a: u64 = 9; use_n(a) }
 
         let negsub = r#"module negsub
 fn main() -> u64 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(5);
     let mut acc: i64 = 0;
     let s: i64 = -1;
-    for i in s..1 { acc = acc - v.get(U64.from_bits(i)); }
+    for i in s..1 { acc -= v[U64.from_bits(i)]; }
     0
 }
 "#;
@@ -1020,14 +1020,14 @@ fn track3_rejects_visibility_encapsulation_and_ownership_violations() {
         (
             r#"module t
             struct H { v: Vec<u64> }
-            fn get() -> Vec<u64> { let v = Vec.new(); let h = new H { v: v }; h.v }
+            fn get() -> Vec<u64> { let v: Vec<u64> = []; let h = new H { v }; h.v }
             fn main() -> u64 { let _v = get(); 0 }"#,
             "DROP_ALIAS",
         ),
         (
             r#"module t
             struct H { v: Vec<u64> }
-            fn main() -> u64 { let a = Vec.new(); let b = Vec.new(); let mut h = new H { v: a }; h.v = b; 0 }"#,
+            fn main() -> u64 { let a: Vec<u64> = []; let b: Vec<u64> = []; let mut h = new H { v: a }; h.v = b; 0 }"#,
             "DROP_OVERWRITE",
         ),
         (
@@ -1078,7 +1078,7 @@ fn track3_rejects_visibility_encapsulation_and_ownership_violations() {
             impl Drop for G { fn drop(self) uses { Console } { Console.print(self.id); } }
             struct H { g: G }
             fn ok(take h: H, i: u64) -> bool uses { Console } { i == 0 }
-            fn main() -> u64 uses { Console } { let a = new G { id: 1 }; let mut i: u64 = 0; while ok(take new H { g: a }, i) { i = i + 1; } i }"#,
+            fn main() -> u64 uses { Console } { let a = new G { id: 1 }; let mut i: u64 = 0; while ok(take new H { g: a }, i) { i += 1; } i }"#,
             "AFFINE_USE_AFTER_MOVE",
         ),
         (
@@ -1110,7 +1110,7 @@ fn track3_rejects_visibility_encapsulation_and_ownership_violations() {
             struct G { id: u64 }
             impl Drop for G { fn drop(self) uses { Console } { Console.print(self.id); } }
             struct H { g: G }
-            fn main() -> u64 uses { Console } { let a = new G { id: 1 }; let mut i: u64 = 0; while i < 2 { let _h = new H { g: a }; let a = 7; i = i + 1; } 0 }"#,
+            fn main() -> u64 uses { Console } { let a = new G { id: 1 }; let mut i: u64 = 0; while i < 2 { let _h = new H { g: a }; let a = 7; i += 1; } 0 }"#,
             "AFFINE_USE_AFTER_MOVE",
         ),
         (
@@ -1177,7 +1177,7 @@ fn track3_rejects_visibility_encapsulation_and_ownership_violations() {
     fs::create_dir(&fault_dir).unwrap();
     fs::write(
         fault_dir.join("main.ax"),
-        "module t\ntest first { let _d = Json.parse(\"{}\"); assert(false); }\ntest second { assert(Mem.live_allocs() == 0); }\n",
+        "module t\ntest \"first\" { let _d = Json.parse(\"{}\"); assert(false); }\ntest \"second\" { assert(Mem.live_allocs() == 0); }\n",
     )
     .unwrap();
     let tout = Command::new(env!("CARGO_BIN_EXE_axiom"))
@@ -1315,22 +1315,22 @@ impl Drop for Guard {
 fn bump(mut n: u64) -> u64 { n += 1; n }
 fn dbl(x: u64) -> u64 { x * 2 }
 fn combine_pair(a: u64, b: u64) -> u64 { a * 100 + b }
-fn mkv(i: u64) -> Vec<u64> { let mut v = Vec.new(); v.push(i); v }
-fn first(v: Vec<u64>) -> u64 { v.get(0) }
+fn mkv(i: u64) -> Vec<u64> { let mut v: Vec<u64> = []; v.push(i); v }
+fn first(v: Vec<u64>) -> u64 { v[0] }
 fn pushy(mut v: Vec<u64>) -> u64 { v.push(9); v.len() }
-fn cp(v: Vec<u64>) -> Vec<u64> { let mut r = Vec.new(); r.push(v.len()); r }
-fn bump10(mut n: u64) -> u64 { n = n + 10; n }
+fn cp(v: Vec<u64>) -> Vec<u64> { let mut r: Vec<u64> = []; r.push(v.len()); r }
+fn bump10(mut n: u64) -> u64 { n += 10; n }
 fn sink(take g: Guard) -> u64 uses { Console } { Console.print("sink", g.id); g.id }
 fn peek(g: Guard) -> u64 uses { Console } { g.id }
 fn mk(i: u64) -> Guard uses { Console } { Console.print("mk", i); new Guard { id: i } }
 fn tick(i: u64) -> u64 uses { Console } { Console.print("tick", i); i }
 
 fn sc_plain(v: Vec<u64>, i: u64) -> bool {
-    i < v.len() && first(mkv(v.get(i))) == 3
+    i < v.len() && first(mkv(v[i])) == 3
 }
 
 fn sc_guard_oob(v: Vec<u64>, i: u64) -> bool uses { Console } {
-    i < v.len() && peek(mk(v.get(i))) == 3
+    i < v.len() && peek(mk(v[i])) == 3
 }
 
 fn sc_guard_div(d: u64) -> bool uses { Console } {
@@ -1346,14 +1346,14 @@ fn main() -> u64 uses { Console } {
     Console.print("eo", eo1 * 1000 + eo2);
 
     // Review A P0 #1: short-circuit RHS owned temporaries
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(3);
     let p_ok = if sc_plain(v, 0) && !sc_plain(v, 5) { 1 } else { 0 };
     let oob_ok = if sc_guard_oob(v, 0) && !sc_guard_oob(v, 5) { 1 } else { 0 };
     let div_ok = if sc_guard_div(2) && !sc_guard_div(0) { 1 } else { 0 };
 
     // Review A P0 #1: temp hoisting must not reorder earlier operands
-    let mut v2 = Vec.new();
+    let mut v2: Vec<u64> = [];
     let ord_push = pushy(mut v2) * 10 + first(cp(v2));
     let mut n3: u64 = 1;
     let ord_vec = bump10(mut n3) + first(mkv(n3));
@@ -1392,10 +1392,10 @@ impl Drop for Guard {
 struct HolderVec { v: Vec<u64>, n: u64 }
 struct GenBox<T> { v: T }
 
-fn mkv(i: u64) -> Vec<u64> { let mut v = Vec.new(); v.push(i); v }
-fn look(m: Map<u64, Vec<u64>>, k: u64) -> u64 { let a = m.get(k); a.get(0) }
+fn mkv(i: u64) -> Vec<u64> { let mut v: Vec<u64> = []; v.push(i); v }
+fn look(m: Map<u64, Vec<u64>>, k: u64) -> u64 { let a = m.get(k); a[0] }
 fn mk_doc(i: u64) -> JsonDoc { Json.parse("{}") }
-fn mk_hv(i: u64) -> HolderVec { let mut v = Vec.new(); v.push(i); new HolderVec { v: v, n: i } }
+fn mk_hv(i: u64) -> HolderVec { let mut v: Vec<u64> = []; v.push(i); new HolderVec { v, n: i } }
 fn hv_n(h: HolderVec) -> u64 { h.n }
 fn sink(take g: Guard) -> u64 uses { Console } { Console.print("sink", g.id); g.id }
 fn mk(i: u64) -> Guard uses { Console } { Console.print("mk", i); new Guard { id: i } }
@@ -1439,18 +1439,18 @@ fn main() -> u64 uses { Console, Mem, Task } {
     // Review A P0 #2: Map<u64, Vec<u64>> borrow + temp store + Map<u64, JsonDoc>
     let mut mv = Map<u64, Vec<u64>>.new();
     let v0 = mkv(7);
-    mv.set(1, v0);
+    mv[1] = v0;
     let c1 = look(mv, 1) + look(mv, 1);
 
     let mut mv2 = Map<u64, Vec<u64>>.new();
-    mv2.set(1, mkv(8));
+    mv2[1] = mkv(8);
     let a2 = mv2.get(1);
     let _b2 = mkv(9);
-    let c2 = a2.get(0);
+    let c2 = a2[0];
 
     let mut mj = Map<u64, JsonDoc>.new();
     let d1 = Json.parse("{\"x\":1}");
-    mj.set(1, d1);
+    mj[1] = d1;
     let d2 = mj.get(1);
     let c3 = d2.len();
 
@@ -1472,7 +1472,7 @@ fn main() -> u64 uses { Console, Mem, Task } {
 
     // Review A P1 #4: discarded match with heterogeneous arm types & union match
     let _u = union_match(1);
-    let mut v3 = Vec.new();
+    let mut v3: Vec<u64> = [];
     let k: u64 = 1;
     match k { 1 => v3.push(3), _ => v3.len() };
     let m_len = v3.len();
@@ -1683,9 +1683,9 @@ fn main() -> u64 {
 
     let jv_src = r#"module r2_jvec
 fn main() -> u64 {
-    let mut v = Vec<JsonDoc>.new();
+    let mut v: Vec<JsonDoc> = [];
     v.push(Json.parse("{\"x\":1}"));
-    let d = v.get(0);
+    let d = v[0];
     d.len()
 }
 "#;
@@ -1715,8 +1715,8 @@ fn r2_rejects_spawn_sanitize_uaf_match_bind_dup_and_stdlib_hijack() {
             r#"module t
             fn main() -> u64 {
                 let ch = Channel<u64>.new();
-                let mut m = Map.new();
-                m.set(0, 7);
+                let mut m = Map<u64, u64>.new();
+                m[0] = 7;
                 spawn { ch.send(sanitize(m.get(0))); }
                 ch.recv()
             }"#,
@@ -1901,11 +1901,11 @@ fn main() -> f64 { conv(new M.V { x: 7.5 }, 3) }"#,
     let x86_src = r#"
 module demo
 fn main() -> u64 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(50); v.push(60); v.push(1);
-    let _q = v.get(2);
+    let _q = v[2];
     v.set(0.0, 9);
-    v.get(0.0) * 100 + v.get(1)
+    v[0.0] * 100 + v[1]
 }
 "#;
     let x86_m = axiom::parser::parse_module(x86_src).unwrap();
@@ -1934,21 +1934,21 @@ fn r3_spawn_for_bounds_diverging_match_types_and_container_provenance() {
             r#"module t
             fn main() -> u64 {
                 let ch = Channel<u64>.new();
-                let mut v = Vec.new();
+                let mut v: Vec<u64> = [];
                 v.push(4);
-                spawn { let mut n: u64 = 0; for j in 0..v.get(0) { n += 1; } ch.send(n); }
+                spawn { let mut n: u64 = 0; for j in 0..v[0] { n += 1; } ch.send(n); }
                 ch.recv()
             }"#,
             "CONCURRENT_SHARED_OWNED_HANDLE",
         ),
         (
             r#"module t
-            fn mkv(i: u64) -> Vec<u64> { let mut v = Vec.new(); v.push(i); v }
+            fn mkv(i: u64) -> Vec<u64> { let mut v: Vec<u64> = []; v.push(i); v }
             fn f(m: Map<u64, Vec<u64>>, c: bool) -> u64 {
                 let a = if c { let t = m.get(1); t } else { mkv(2) };
-                a.get(0)
+                a[0]
             }
-            fn main() -> u64 { let mut m = Map<u64, Vec<u64>>.new(); m.set(1, mkv(7)); f(m, true) }"#,
+            fn main() -> u64 { let mut m = Map<u64, Vec<u64>>.new(); m[1] = mkv(7); f(m, true) }"#,
             "MVS_BORROW_ESCAPE_RETURN",
         ),
         (
@@ -1957,9 +1957,9 @@ fn r3_spawn_for_bounds_diverging_match_types_and_container_provenance() {
             impl Drop for G { fn drop(self) uses { Console } { Console.print("drop", self.id); } }
             fn sink(take g: G) -> u64 uses { Console } { g.id }
             fn main() -> u64 uses { Console } {
-                let mut v = Vec<G>.new();
+                let mut v: Vec<G> = [];
                 v.push(new G { id: 1 });
-                let a = v.get(0);
+                let a = v[0];
                 sink(take a)
             }"#,
             "MVS_MOVE_FROM_BORROW",
@@ -1972,7 +1972,7 @@ fn r3_spawn_for_bounds_diverging_match_types_and_container_provenance() {
         ),
         (
             r#"module t
-            fn sinkv(take v: Vec<u64>) -> u64 { v.get(0) }
+            fn sinkv(take v: Vec<u64>) -> u64 { v[0] }
             fn bad(m: Map<u64, Vec<u64>>) -> u64 { sinkv(take m.get(1)) }
             fn main() -> u64 { 0 }"#,
             "MVS_MOVE_FROM_BORROW",
@@ -1983,10 +1983,10 @@ fn r3_spawn_for_bounds_diverging_match_types_and_container_provenance() {
             struct G { id: u64 }
             impl Drop for G { fn drop(self) uses { Console } { Console.print("drop", self.id); } }
             fn main() -> u64 uses { Console } {
-                let mut v = Vec<G>.new();
+                let mut v: Vec<G> = [];
                 v.push(new G { id: 1 });
                 let ch = Channel<G>.new();
-                ch.send(v.get(0));
+                ch.send(v[0]);
                 let r: G = ch.recv();
                 r.id
             }"#,
@@ -1997,10 +1997,10 @@ fn r3_spawn_for_bounds_diverging_match_types_and_container_provenance() {
             struct G { id: u64 }
             impl Drop for G { fn drop(self) uses { Console } { Console.print("drop", self.id); } }
             fn main() -> u64 uses { Console } {
-                let mut v = Vec<G>.new();
+                let mut v: Vec<G> = [];
                 v.push(new G { id: 1 });
                 let ch = Channel<G>.new();
-                ch.send(if v.len() > 0 { v.get(0) } else { new G { id: 3 } });
+                ch.send(if v.len() > 0 { v[0] } else { new G { id: 3 } });
                 let r: G = ch.recv();
                 r.id
             }"#,
@@ -2011,10 +2011,10 @@ fn r3_spawn_for_bounds_diverging_match_types_and_container_provenance() {
             struct G { id: u64 }
             impl Drop for G { fn drop(self) uses { Console } { Console.print("drop", self.id); } }
             fn main() -> u64 uses { Console } {
-                let mut v = Vec<G>.new();
+                let mut v: Vec<G> = [];
                 v.push(new G { id: 1 });
                 let ch = Channel<G>.new();
-                ch.send(match v.len() { 1 => v.get(0), _ => new G { id: 3 } });
+                ch.send(match v.len() { 1 => v[0], _ => new G { id: 3 } });
                 let r: G = ch.recv();
                 r.id
             }"#,
@@ -2022,9 +2022,9 @@ fn r3_spawn_for_bounds_diverging_match_types_and_container_provenance() {
         ),
         (
             r#"module t
-            fn mkv(i: u64) -> Vec<u64> { let mut v = Vec.new(); v.push(i); v }
-            fn f(m: Map<u64, Vec<u64>>) -> u64 { let ch = Channel<Vec<u64>>.new(); ch.send(m.get(1)); let r: Vec<u64> = ch.recv(); r.get(0) }
-            fn main() -> u64 { let mut m = Map<u64, Vec<u64>>.new(); m.set(1, mkv(7)); f(m) }"#,
+            fn mkv(i: u64) -> Vec<u64> { let mut v: Vec<u64> = []; v.push(i); v }
+            fn f(m: Map<u64, Vec<u64>>) -> u64 { let ch = Channel<Vec<u64>>.new(); ch.send(m.get(1)); let r: Vec<u64> = ch.recv(); r[0] }
+            fn main() -> u64 { let mut m = Map<u64, Vec<u64>>.new(); m[1] = mkv(7); f(m) }"#,
             "MVS_MOVE_FROM_BORROW",
         ),
     ];
@@ -2072,7 +2072,7 @@ fn main() -> f64 { f(0) }"#,
             "md3",
             r#"module repro
 struct P { a: u64, b: f64, c: str }
-fn f(x: u64) -> u64 { let y = match x { 0 => new P { a: 3, b: 1.5, c: "xy" }, _ => if x > 5 { return 99; } else { return 98; }, }; y.a * 10 + Str.len(y.c) }
+fn f(x: u64) -> u64 { let y = match x { 0 => new P { a: 3, b: 1.5, c: "xy" }, _ => if x > 5 { return 99; } else { return 98; }, }; y.a * 10 + y.c.len() }
 fn main() -> u64 { f(0) * 10000 + f(1) * 100 + f(9) }"#,
             "=> 329899",
             "[Axiom Native] 329899",
@@ -2169,16 +2169,16 @@ fn main() -> u64 uses { Console, Task } {
         "r3_container_arms",
         r#"
 module r3_arms
-fn mkv(i: u64) -> Vec<u64> { let mut v = Vec.new(); v.push(i); v }
-fn peekv(v: Vec<u64>) -> u64 { v.get(0) }
+fn mkv(i: u64) -> Vec<u64> { let mut v: Vec<u64> = []; v.push(i); v }
+fn peekv(v: Vec<u64>) -> u64 { v[0] }
 fn f_t3(m: Map<u64, Vec<u64>>, c: bool) -> u64 { let a = if c { m.get(1) } else { mkv(2) }; peekv(a) }
 fn f_t4(m: Map<u64, Vec<u64>>, c: bool) -> u64 { peekv(if c { m.get(1) } else { mkv(2) }) }
 fn f_c3(m: Map<u64, Vec<u64>>, c: bool) -> u64 { let a = if c { m.get(1) } else { m.get(1) }; peekv(a) }
-fn f_c4(m: Map<u64, Vec<u64>>) -> u64 { let a = if m.has(1) { m.get(1) } else { Vec.new() }; peekv(a) }
+fn f_c4(m: Map<u64, Vec<u64>>) -> u64 { let a = if m.has(1) { m.get(1) } else { [] }; peekv(a) }
 fn f_b4(m: Map<u64, Vec<u64>>, k: u64) -> u64 { let a = match k { 0 => m.get(1), _ => mkv(2) }; peekv(a) }
 fn main() -> u64 uses { Console, Mem } {
     let mut m = Map<u64, Vec<u64>>.new();
-    m.set(1, mkv(7));
+    m[1] = mkv(7);
     let r1 = f_t3(m, true) + f_t3(m, true);
     let r2 = f_t4(m, true) + f_t4(m, true);
     let r3 = f_c3(m, true) + f_c3(m, false);
@@ -2188,7 +2188,7 @@ fn main() -> u64 uses { Console, Mem } {
     let base = Mem.live_allocs();
     for i in 0..3 {
         let a = if i > 0 { m.get(1) } else { mkv(2) };
-        r6 = r6 + peekv(a);
+        r6 += peekv(a);
     }
     let r7 = f_t3(m, false) + f_t4(m, false) + f_b4(m, 1);
     let leaked = Mem.live_allocs() - base;
@@ -2211,21 +2211,21 @@ struct Guard { id: u64 }
 impl Drop for Guard { fn drop(self) uses { Console } { Console.print("drop", self.id); } }
 fn peek(g: Guard) -> u64 uses { Console } { Console.print("peek", g.id); g.id }
 fn mk(i: u64) -> Guard uses { Console } { Console.print("mk", i); new Guard { id: i } }
-fn total(v: Vec<Guard>) -> u64 uses { Console } { peek(v.get(0)) }
+fn total(v: Vec<Guard>) -> u64 uses { Console } { peek(v[0]) }
 fn g6_case(use_vec: bool) -> u64 uses { Console } {
-    let mut v = Vec<Guard>.new();
+    let mut v: Vec<Guard> = [];
     if use_vec { v.push(mk(10)); }
-    let a = if v.len() > 0 { v.get(0) } else { mk(30) };
+    let a = if v.len() > 0 { v[0] } else { mk(30) };
     a.id
 }
 fn main() -> u64 uses { Console } {
-    let mut v = Vec<Guard>.new();
+    let mut v: Vec<Guard> = [];
     v.push(mk(1));
-    let r = peek(v.get(0));
+    let r = peek(v[0]);
     Console.print("mid");
-    let r2 = r + peek(v.get(0)) + total(v);
-    let a = v.get(0);
-    let b = v.get(0);
+    let r2 = r + peek(v[0]) + total(v);
+    let a = v[0];
+    let b = v[0];
     let r3 = g6_case(true) + g6_case(false);
     r2 + a.id + b.id + r3
 }
@@ -2272,7 +2272,7 @@ fn forward(take value: E | F) -> E | F { value }
 fn work(owned: bool) -> u64 {
     let raw = make(owned);
     let v = forward(take raw);
-    match v { E.A as a => a.x.get(0), F.A as b => b.x, _ => 0 }
+    match v { E.A as a => a.x[0], F.A as b => b.x, _ => 0 }
 }
 fn main() -> u64 uses { Console, Mem } {
     let live = Mem.live_allocs();
@@ -2293,12 +2293,12 @@ fn a_returned_map_union_drops_vectors_only_for_the_nested_map() {
 fn make(n: u64) -> Map<u64, u64> | Map<u64, Vec<u64>> {
     if n == 0 {
         let mut a = Map<u64, u64>.new();
-        a.set(1, 10);
+        a[1] = 10;
         return a;
     }
     let mut b = Map<u64, Vec<u64>>.new();
     let row = [22];
-    b.set(1, row);
+    b[1] = row;
     b
 }
 fn work(n: u64) -> u64 { let v = make(n); 1 }
@@ -2377,7 +2377,7 @@ fn work() -> u64 {
     let row = [10];
     let a = new A { x: row };
     let v = [a];
-    v[0].x.get(0)
+    v[0].x[0]
 }
 fn main() -> u64 uses { Mem } {
     let live = Mem.live_allocs();
@@ -2432,7 +2432,7 @@ fn work(take g: Guard, ok: bool) -> Result<u64, u64> uses { Console } {
     Ok(n + doc.len())
 }
 fn score(id: u64, ok: bool) -> u64 uses { Console } {
-    let g = new Guard { id: id };
+    let g = new Guard { id };
     match work(take g, ok) { Ok(n) => n, Err(e) => e + 100 }
 }
 fn main() -> u64 uses { Console, Mem } {
@@ -2470,8 +2470,8 @@ fn read(ok: bool) -> Option<u64> {
     None
 }
 fn work(id: u64, ok: bool) -> Option<u64> uses { Console } {
-    let mut v = Vec<Token>.new();
-    v.push(new Token { id: id, rank: 2 });
+    let mut v: Vec<Token> = [];
+    v.push(new Token { id, rank: 2 });
     v.push(new Token { id: id + 1, rank: 3 });
     let n = v[0].rank + read(ok)?;
     Console.print("use", n);

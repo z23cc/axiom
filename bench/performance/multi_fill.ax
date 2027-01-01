@@ -3,13 +3,13 @@ fn main() -> u64 {
     let mut sum = 0;
     arena {
         let n = 500006;
-        let mut v = Vec.new();
-        let mut w = Vec.new();
+        let mut v: Vec<u64> = [];
+        let mut w: Vec<u64> = [];
         for i in 6..n {
             v.push(i);
             w.push(i + 5);
         }
-        sum = v.get(499999) + w.get(499999);
+        sum = v[499999] + w[499999];
     }
     sum
 }

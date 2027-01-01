@@ -15,8 +15,8 @@ fn replay() -> Result<Transition, LedgerError>
     let sent = apply(start, first)?;
     let retry = apply(sent.state, first)?;
     let duplicate = match retry.event {
-        Option<Event>.None => true,
-        Option<Event>.Some(_) => false,
+        None => true,
+        Some(_) => false,
     };
     if !duplicate { return reject(2); }
     apply(retry.state, new Command { id: 3, from: 1, amount: 4 })
@@ -24,7 +24,7 @@ fn replay() -> Result<Transition, LedgerError>
 
 fn main() -> u64 {
     match replay() {
-        Result<Transition, LedgerError>.Ok as ok => ok.value.state.left,
-        Result<Transition, LedgerError>.Err as err => err.error.code,
+        Ok(ok) => ok.state.left,
+        Err(err) => err.code,
     }
 }

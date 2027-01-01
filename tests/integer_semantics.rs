@@ -42,12 +42,12 @@ fn checked_operations_preserve_faults() {
         ("x % (x - x)", "zero"),
     ] {
         let body = format!(
-            "fn main() -> u64 {{ let mut v = Vec.new(); v.push(18446744073709551615); let x = v.get(0); {expr} }}"
+            "fn main() -> u64 {{ let mut v: Vec<u64> = []; v.push(18446744073709551615); let x = v[0]; {expr} }}"
         );
         check(&body, Err(fault));
     }
     check(
-        "fn main() -> u64 { let mut v = Vec.new(); v.push(18446744073709551615); let unused = v.get(0) + 1; 42 }",
+        "fn main() -> u64 { let mut v: Vec<u64> = []; v.push(18446744073709551615); let unused = v[0] + 1; 42 }",
         Err("overflow"),
     );
 }
@@ -173,21 +173,21 @@ fn vec_add_preserves_overflow_and_wrap() {
 fn plus(mut out: Vec<u64>, a: Vec<u64>, b: Vec<u64>, n: u64) -> u64 {
     let mut i: u64 = 0;
     while i < n {
-        out.set(i, a.get(i) + b.get(i));
-        i = i + 1;
+        out[i] = a[i] + b[i];
+        i += 1;
     }
-    out.get(0)
+    out[0]
 }
 fn main() -> u64 {
-    let mut a: Vec<u64> = Vec.new();
-    let mut b: Vec<u64> = Vec.new();
-    let mut out: Vec<u64> = Vec.new();
+    let mut a: Vec<u64> = [];
+    let mut b: Vec<u64> = [];
+    let mut out: Vec<u64> = [];
     let mut i: u64 = 0;
     while i < 8 {
         a.push(18446744073709551615);
         b.push(1);
         out.push(0);
-        i = i + 1;
+        i += 1;
     }
     plus(mut out, a, b, 8)
 }
@@ -201,11 +201,11 @@ fn checked_reductions_include_the_start_value_and_tail() {
     let body = r#"
 fn sum(v: Vec<u64>, n: u64) -> u64 {
     let mut acc: u64 = 1;
-    for i in 0..n { acc += v.get(i); }
+    for i in 0..n { acc += v[i]; }
     acc
 }
 fn main() -> u64 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     for i in 0..8 { v.push(2305843009213693951); }
     v.push(7);
     sum(v, 9)
@@ -264,11 +264,11 @@ fn vector_stream_preserves_final_index_and_skips_empty_ranges() {
 fn sum(v: Vec<u64>, n: u64) -> u64 {
     let mut i: u64 = 1;
     let mut acc: u64 = 0;
-    while i < n { acc = acc + v.get(i); i = i + 1; }
+    while i < n { acc += v[i]; i += 1; }
     acc + i
 }
 fn main() -> u64 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(1); v.push(2); v.push(3); v.push(4);
     sum(v, 4)
 }

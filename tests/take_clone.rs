@@ -105,7 +105,7 @@ fn a_clone_shares_nothing_with_its_source() {
          struct Mine { a: u64 }
          impl Mine { fn clone(self) -> Mine { new Mine { a: self.a + 1 } } }
          type Small = u64 where self < 10;
-         fn twice<T>(v: Vec<T>) -> u64 { let mut w = v.clone(); w.push(v.get(0)); w.len() * 10 + v.len() }
+         fn twice<T>(v: Vec<T>) -> u64 { let mut w = v.clone(); w.push(v[0]); w.len() * 10 + v.len() }
          fn made() -> Vec<u64> { [7, 8] }",
         "",
         &[
@@ -149,7 +149,7 @@ fn a_container_of_owners_has_no_clone() {
             "let v = [new H { v: [1] }]; let w = v.clone(); 0",
         ),
         (
-            "struct R { n: u64 } impl Drop for R { fn drop(self) -> unit { } }",
+            "struct R { n: u64 } impl Drop for R { fn drop(self) { } }",
             "let v = [new R { n: 1 }]; let w = v.clone(); 0",
         ),
     ] {

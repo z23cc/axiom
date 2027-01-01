@@ -277,7 +277,7 @@ fn main() -> u64 {
 
     let tags = ["alpha", "beta", "gamma"];
     let mut s_ok: u64 = 0;
-    if Str.eq(tags[1], "beta") {
+    if tags[1] == "beta" {
         s_ok = 200;
     }
 
@@ -343,7 +343,7 @@ enum Option<T> {
 }
 fn bad(o: Option<u64>) -> u64 {
     match o {
-        Option<u64>.Some as s => s.val,
+        Some(s) => s,
     }
 }
 "#;
@@ -383,27 +383,27 @@ struct Point {
 
 fn eval_opt(o: Option<u64>) -> u64 {
     match o {
-        Option<u64>.Some as s => s.val,
-        Option<u64>.None => 100,
+        Some(s) => s,
+        None => 100,
     }
 }
 
 fn eval_res(r: Result<u64, u64>) -> u64 {
     match r {
-        Result<u64, u64>.Ok as ok => ok.val,
-        Result<u64, u64>.Err as e => e.err,
+        Ok(ok) => ok,
+        Err(e) => e,
     }
 }
 
 fn main() -> u64 {
     let p: Pair<u64, f64> = new Pair<u64, f64> { first: 30, second: 4.5 };
     let o1: Option<u64> = new Option<u64>.Some { val: p.first + 12 };
-    let o2: Option<u64> = Option<u64>.None;
+    let o2: Option<u64> = None;
     let r1: Result<u64, u64> = new Result<u64, u64>.Ok { val: eval_opt(o1) + eval_opt(o2) };
     let r2: Result<u64, u64> = new Result<u64, u64>.Err { err: 7 };
     let adt_sum: u64 = eval_res(r1) + eval_res(r2); // 142 + 7 = 149
 
-    let mut pts: Vec<Point> = Vec<Point>.new();
+    let mut pts: Vec<Point> = [];
     pts.push(new Point { x: 10, y: 1.5, active: true });
     pts.push(new Point { x: 20, y: 2.5, active: false });
     pts.push(new Point { x: 30, y: 3.5, active: true });
@@ -413,9 +413,9 @@ fn main() -> u64 {
     let mut y_acc: f64 = 0.0;
     for pt in pts {
         if pt.active {
-            active_x = active_x + pt.x;
+            active_x += pt.x;
         }
-        y_acc = y_acc + pt.y;
+        y_acc += pt.y;
     }
     let col_proj: u64 = pts[2].x; // SoA column projection!
     let y_ok: u64 = if y_acc > 6.9 && y_acc < 7.1 && p.second > 4.4 { 1000 } else { 0 };
@@ -708,15 +708,15 @@ enum Option<T> {
 impl<T> Option<T> {
     fn unwrap_or(self, def: T) -> T {
         match self {
-            Option<T>.Some as s => s.val,
-            Option<T>.None => def,
+            Some(s) => s,
+            None => def,
         }
     }
 
     fn is_some(self) -> bool {
         match self {
-            Option<T>.Some as _s => true,
-            Option<T>.None => false,
+            Some(_s) => true,
+            None => false,
         }
     }
 }
@@ -729,8 +729,8 @@ enum Result<T, E> {
 impl<T, E> Result<T, E> {
     fn unwrap_or(self, def: T) -> T {
         match self {
-            Result<T, E>.Ok as ok => ok.val,
-            Result<T, E>.Err as _e => def,
+            Ok(ok) => ok,
+            Err(_e) => def,
         }
     }
 }
@@ -747,7 +747,7 @@ fn main() -> u64 {
     let b: Box<u64> = new Box<u64> { val: 7 };
     let ba: u64 = double_area(b); // 200
     let o1: Option<u64> = new Option<u64>.Some { val: 42 };
-    let o2: Option<u64> = Option<u64>.None;
+    let o2: Option<u64> = None;
     let r1: Result<u64, u64> = new Result<u64, u64>.Ok { val: 58 };
     let r2: Result<u64, u64> = new Result<u64, u64>.Err { err: 99 };
     let flag: u64 = if o1.is_some() && !o2.is_some() { 10 } else { 0 };
@@ -938,17 +938,17 @@ fn v32_inline_vec_heapsort_and_bsearch_csel() {
     let src = r#"
 module v32_sort_bsearch
 fn heapsort_sum(n: u64) -> u64 {
-    let mut arr = Vec.new();
+    let mut arr: Vec<u64> = [];
     let mut rng: u64 = 123456789;
     let mut i: u64 = 0;
     while i < n {
         rng = (rng * 48271) % 2147483647;
         arr.push(rng);
-        i = i + 1;
+        i += 1;
     }
     let mut start: u64 = n / 2;
     while start > 0 {
-        start = start - 1;
+        start -= 1;
         let mut root: u64 = start;
         let mut done: u64 = 0;
         while done == 0 {
@@ -957,18 +957,18 @@ fn heapsort_sum(n: u64) -> u64 {
                 done = 1;
             } else {
                 let mut sw: u64 = root;
-                let mut sw_val: u64 = arr.get(sw);
-                let c_val: u64 = arr.get(child);
+                let mut sw_val: u64 = arr[sw];
+                let c_val: u64 = arr[child];
                 if sw_val < c_val { sw = child; sw_val = c_val; }
                 let right: u64 = child + 1;
                 if right < n {
-                    let r_val: u64 = arr.get(right);
+                    let r_val: u64 = arr[right];
                     if sw_val < r_val { sw = right; sw_val = r_val; }
                 }
                 if sw == root { done = 1; } else {
-                    let rv: u64 = arr.get(root);
-                    arr.set(root, sw_val);
-                    arr.set(sw, rv);
+                    let rv: u64 = arr[root];
+                    arr[root] = sw_val;
+                    arr[sw] = rv;
                     root = sw;
                 }
             }
@@ -976,44 +976,44 @@ fn heapsort_sum(n: u64) -> u64 {
     }
     let mut end: u64 = n - 1;
     while end > 0 {
-        let top: u64 = arr.get(0);
-        let last: u64 = arr.get(end);
-        arr.set(0, last);
-        arr.set(end, top);
+        let top: u64 = arr[0];
+        let last: u64 = arr[end];
+        arr[0] = last;
+        arr[end] = top;
         let mut root: u64 = 0;
         let mut done: u64 = 0;
         while done == 0 {
             let child: u64 = root * 2 + 1;
             if child >= end { done = 1; } else {
                 let mut sw: u64 = root;
-                let mut sw_val: u64 = arr.get(sw);
-                let c_val: u64 = arr.get(child);
+                let mut sw_val: u64 = arr[sw];
+                let c_val: u64 = arr[child];
                 if sw_val < c_val { sw = child; sw_val = c_val; }
                 let right: u64 = child + 1;
                 if right < end {
-                    let r_val: u64 = arr.get(right);
+                    let r_val: u64 = arr[right];
                     if sw_val < r_val { sw = right; sw_val = r_val; }
                 }
                 if sw == root { done = 1; } else {
-                    let rv: u64 = arr.get(root);
-                    arr.set(root, sw_val);
-                    arr.set(sw, rv);
+                    let rv: u64 = arr[root];
+                    arr[root] = sw_val;
+                    arr[sw] = rv;
                     root = sw;
                 }
             }
         }
-        end = end - 1;
+        end -= 1;
     }
     // Verify sorted via binary search for median
-    let target: u64 = arr.get(n / 2);
+    let target: u64 = arr[n / 2];
     let mut lo: u64 = 0;
     let mut hi: u64 = n;
     while lo < hi {
         let mid: u64 = lo + ((hi - lo) >> 1);
-        let mv: u64 = arr.get(mid);
+        let mv: u64 = arr[mid];
         if mv < target { lo = mid + 1; } else { hi = mid; }
     }
-    lo + (arr.get(0) ^ arr.get(n - 1))
+    lo + (arr[0] ^ arr[n - 1])
 }
 fn main() -> u64 {
     heapsort_sum(48)
@@ -1074,17 +1074,17 @@ fn v32_packed_flat_hashmap_sentinels_and_growth() {
     let src = r#"
 module v32_map_sentinels
 fn main() -> u64 {
-    let mut m = Map.new();
+    let mut m = Map<u64, u64>.new();
     let max_k: u64 = 0 -% 1;
     // Test sentinel keys 0 and u64::MAX alongside normal keys + growth + remove + re-insert!
-    m.set(0, 100);
-    m.set(max_k, 200);
+    m[0] = 100;
+    m[max_k] = 200;
     let mut i: u64 = 1;
     while i <= 500 {
-        m.set(i * 17, i * 3);
-        i = i + 1;
+        m[i * 17] = i * 3;
+        i += 1;
     }
-    let ok1: u64 = if m.has(0) && m.has(max_k) && m.get(0) == 100 && m.get(max_k) == 200 && m.len() == 502 {
+    let ok1: u64 = if m.has(0) && m.has(max_k) && m.get_or(0, 0) == 100 && m.get_or(max_k, 0) == 200 && m.len() == 502 {
         1000
     } else {
         0
@@ -1097,9 +1097,9 @@ fn main() -> u64 {
     } else {
         0
     };
-    m.set(0, 777);
-    m.set(17, 888);
-    ok1 + ok2 + m.get(0) + m.get(17) + m.get(500 * 17)
+    m[0] = 777;
+    m[17] = 888;
+    ok1 + ok2 + m.get_or(0, 0) + m.get_or(17, 0) + m.get_or(500 * 17, 0)
 }
 "#;
     let m = parse_module(src).expect("parse map sentinels");
@@ -1150,28 +1150,28 @@ struct BigPack {
 }
 
 fn make_big(seed: u64) -> BigPack {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(seed);
     v.push(seed + 1);
     new BigPack { a: seed, b: seed + 2, c: seed + 3, d: seed + 4, e: seed + 5, buf: v }
 }
 
 fn consume_big_and_many(p: BigPack, x1: u64, x2: u64, x3: u64, x4: u64, x5: u64) -> u64 {
-    p.a + p.b + p.c + p.d + p.e + p.buf.get(0) + p.buf.get(1) + x1 + x2 + x3 + x4 + x5
+    p.a + p.b + p.c + p.d + p.e + p.buf[0] + p.buf[1] + x1 + x2 + x3 + x4 + x5
 }
 
 fn safe_div_opt(a: u64, b: u64) -> Option<u64> {
     if b == 0 {
-        return Option<u64>.None;
+        return None;
     }
-    new Option<u64>.Some { value: a / b }
+    Some(a / b)
 }
 
 fn safe_div_res(a: u64, b: u64) -> Result<u64, u64> {
     if b == 0 {
-        return new Result<u64, u64>.Err { error: 400 };
+        return Err(400);
     }
-    new Result<u64, u64>.Ok { value: a / b }
+    Ok(a / b)
 }
 
 // Formal Z3 SMT proof THROUGH `Option<u64>?` and `Result<u64, u64>?`!
@@ -1179,48 +1179,48 @@ fn verified_opt_chain(a: u64) -> Option<u64>
     requires { a <= 1000 }
     ensures |r| {
         match r {
-            Option<u64>.Some as s => s.value == a / 2 + 1,
-            Option<u64>.None => false,
+            Some(s) => s == a / 2 + 1,
+            None => false,
         }
     }
 {
     let q: u64 = safe_div_opt(a, 2)?;
-    new Option<u64>.Some { value: q + 1 }
+    Some(q + 1)
 }
 
 fn verified_res_chain(a: u64, d: u64) -> Result<u64, u64>
     requires { a <= 1000 }
     ensures |r| {
         match r {
-            Result<u64, u64>.Ok as v => d > 0 && v.value == a / d + 1,
-            Result<u64, u64>.Err as e => d == 0 && e.error == 400,
+            Ok(v) => d > 0 && v == a / d + 1,
+            Err(e) => d == 0 && e == 400,
         }
     }
 {
     let q: u64 = safe_div_res(a, d)?;
-    new Result<u64, u64>.Ok { value: q + 1 }
+    Ok(q + 1)
 }
 
 // Early `?` return with owned `Vec` + `JsonDoc` in scope — MUST drop cleanly with 0 leaks!
 fn try_with_owned_cleanup(a: u64, d: u64) -> Result<u64, u64> {
-    let mut tmp = Vec.new();
+    let mut tmp: Vec<u64> = [];
     tmp.push(a);
     let doc = Json.parse("{}");
     let q: u64 = safe_div_res(a, d)?;
     let extra: u64 = safe_div_res(q + 10, 2)?;
     let doc_ok: bool = doc.is_valid();
     let bonus: u64 = if doc_ok { 0 } else { 1 };
-    new Result<u64, u64>.Ok { value: tmp.get(0) + extra + bonus }
+    Ok(tmp[0] + extra + bonus)
 }
 
 // Cross-type `?` propagation (`Option<u64>?` inside `-> Option<bool>`, and expression-level `?`)
 fn sum_two_opts(a: u64, b: u64, c: u64, d: u64) -> Option<u64> {
-    new Option<u64>.Some { value: safe_div_opt(a, b)? + safe_div_opt(c, d)? }
+    Some(safe_div_opt(a, b)? + safe_div_opt(c, d)?)
 }
 
 fn opt_is_even(a: u64, b: u64) -> Option<bool> {
     let q: u64 = safe_div_opt(a, b)?;
-    new Option<bool>.Some { value: (q % 2) == 0 }
+    Some((q % 2) == 0)
 }
 
 fn run_owned_work() -> u64 {
@@ -1230,8 +1230,8 @@ fn run_owned_work() -> u64 {
     let big_sum: u64 = consume_big_and_many(bp, 1, 2, 3, 4, 5);  // 100
     let r_ok_v: u64 = r_ok.unwrap_or(0);
     let r_err_v: u64 = match r_err {
-        Result<u64, u64>.Ok(_) => 0,
-        Result<u64, u64>.Err as e => e.error,
+        Ok(_) => 0,
+        Err(e) => e,
     };
     let flags: u64 = if r_ok.is_ok() && r_err.is_err() { 1000 } else { 0 };
     r_ok_v + r_err_v + big_sum + flags
@@ -1319,16 +1319,16 @@ fn main() -> u64 uses { Mem } {
     let drop_guard_src = r#"module a4_drop_guard
 struct Guard { id: u64 }
 impl Drop for Guard {
-    fn drop(self) -> unit uses { Out } { Out.str("D"); }
+    fn drop(self) uses { Out } { Out.str("D"); }
 }
 fn maybe(d: u64) -> Result<u64, u64> {
-    if d == 0 { return new Result<u64, u64>.Err { error: 1 }; }
-    new Result<u64, u64>.Ok { value: 42 / d }
+    if d == 0 { return Err(1); }
+    Ok(42 / d)
 }
 fn step(d: u64) -> Result<u64, u64> uses { Out } {
     let g: Guard = new Guard { id: d };
     let v: u64 = maybe(d)?;
-    new Result<u64, u64>.Ok { value: v + g.id }
+    Ok(v + g.id)
 }
 fn main() -> u64 uses { Out } {
     Out.reset();
@@ -1367,14 +1367,14 @@ fn f(x: Option<u64>) -> u64 {
         r#"module bad_try2
 fn f(x: Result<u64, str>) -> Result<u64, u64> {
     let v: u64 = x?;
-    new Result<u64, u64>.Ok { value: v }
+    Ok(v)
 }
 "#,
         // Option<u64>? inside -> Result<u64, u64>
         r#"module bad_try3
 fn f(x: Option<u64>) -> Result<u64, u64> {
     let v: u64 = x?;
-    new Result<u64, u64>.Ok { value: v }
+    Ok(v)
 }
 "#,
     ];
@@ -1404,11 +1404,11 @@ fn sum_u64_proven(v: Vec<u64>, n: u64) -> u64
         invariant { acc <= i * 1000 }
         decreases { n - i }
     {
-        let x: u64 = v.get(i);
+        let x: u64 = v[i];
         if x <= 1000 {
-            acc = acc + x;
+            acc += x;
         }
-        i = i + 1;
+        i += 1;
     }
     acc
 }
@@ -1422,9 +1422,9 @@ fn copy_f64_proven(mut dst: Vec<f64>, src: Vec<f64>, n: u64) -> u64
         invariant { n <= dst.len() }
         decreases { n - i }
     {
-        let x: f64 = src.get(i);
-        dst.set(i, x + 1.0);
-        i = i + 1;
+        let x: f64 = src[i];
+        dst[i] = x + 1.0;
+        i += 1;
     }
     n
 }
@@ -1432,30 +1432,30 @@ fn copy_f64_proven(mut dst: Vec<f64>, src: Vec<f64>, n: u64) -> u64
 fn consume_owned(take v: Vec<u64>) -> u64
     requires { v.len() > 0 }
 {
-    v.get(0)
+    v[0]
 }
 
 fn main() -> u64 {
-    let mut a: Vec<u64> = Vec.new();
+    let mut a: Vec<u64> = [];
     let mut i: u64 = 0;
     while i < 16 {
         a.push(i * 3);
-        i = i + 1;
+        i += 1;
     }
     let s: u64 = sum_u64_proven(a, 16);
 
-    let mut f_src: Vec<f64> = Vec<f64>.new();
-    let mut f_dst: Vec<f64> = Vec<f64>.new();
+    let mut f_src: Vec<f64> = [];
+    let mut f_dst: Vec<f64> = [];
     let mut j: u64 = 0;
     while j < 8 {
         f_src.push(2.5);
         f_dst.push(0.0);
-        j = j + 1;
+        j += 1;
     }
     let copied: u64 = copy_f64_proven(mut f_dst, f_src, 8);
     let fsum_ok: u64 = if f_dst.sum() > 27.9 && f_dst.sum() < 28.1 { 1000 } else { 0 };
 
-    let mut owned: Vec<u64> = Vec.new();
+    let mut owned: Vec<u64> = [];
     owned.push(77);
     let first: u64 = consume_owned(take owned);
 
@@ -1556,8 +1556,8 @@ struct Particle {
 fn vec_add_u64(mut out: Vec<u64>, a: Vec<u64>, b: Vec<u64>, n: u64) -> u64 {
     let mut i: u64 = 0;
     while i < n {
-        out.set(i, a.get(i) + b.get(i));
-        i = i + 1;
+        out[i] = a[i] + b[i];
+        i += 1;
     }
     out.wrapping_sum()
 }
@@ -1565,8 +1565,8 @@ fn vec_add_u64(mut out: Vec<u64>, a: Vec<u64>, b: Vec<u64>, n: u64) -> u64 {
 fn vec_xor_u64(mut out: Vec<u64>, a: Vec<u64>, b: Vec<u64>, n: u64) -> u64 {
     let mut i: u64 = 0;
     while i < n {
-        out.set(i, a.get(i) ^ b.get(i));
-        i = i + 1;
+        out[i] = a[i] ^ b[i];
+        i += 1;
     }
     out.wrapping_sum()
 }
@@ -1574,8 +1574,8 @@ fn vec_xor_u64(mut out: Vec<u64>, a: Vec<u64>, b: Vec<u64>, n: u64) -> u64 {
 fn axpy_f64(mut y: Vec<f64>, x: Vec<f64>, dt: f64, n: u64) -> f64 {
     let mut i: u64 = 0;
     while i < n {
-        y.set(i, y.get(i) + x.get(i) * dt);
-        i = i + 1;
+        y[i] += x[i] * dt;
+        i += 1;
     }
     y.sum()
 }
@@ -1583,31 +1583,31 @@ fn axpy_f64(mut y: Vec<f64>, x: Vec<f64>, dt: f64, n: u64) -> f64 {
 fn main() -> u64 {
     // Non-multiple-of-4 length exercises BOTH 4x64-bit NEON/SSE2 vector body AND 3-elem scalar tail!
     let n: u64 = 1003;
-    let mut a: Vec<u64> = Vec.new();
-    let mut b: Vec<u64> = Vec.new();
-    let mut out_add: Vec<u64> = Vec.new();
-    let mut out_xor: Vec<u64> = Vec.new();
+    let mut a: Vec<u64> = [];
+    let mut b: Vec<u64> = [];
+    let mut out_add: Vec<u64> = [];
+    let mut out_xor: Vec<u64> = [];
     let mut i: u64 = 0;
     while i < n {
         a.push(i + 1);
         b.push(i * 2 + 3);
         out_add.push(0);
         out_xor.push(0);
-        i = i + 1;
+        i += 1;
     }
     let s_add: u64 = vec_add_u64(mut out_add, a, b, n);
     let s_xor: u64 = vec_xor_u64(mut out_xor, a, b, n);
 
     // Direct Vec<f64> AXPY + SoA Vec<Particle> position integration
-    let mut y: Vec<f64> = Vec<f64>.new();
-    let mut x: Vec<f64> = Vec<f64>.new();
-    let mut pts: Vec<Particle> = Vec<Particle>.new();
+    let mut y: Vec<f64> = [];
+    let mut x: Vec<f64> = [];
+    let mut pts: Vec<Particle> = [];
     let mut j: u64 = 0;
     while j < n {
         y.push(1.0);
         x.push(2.0);
         pts.push(new Particle { x: 1.0, vx: 2.0 });
-        j = j + 1;
+        j += 1;
     }
     let ax_sum: f64 = axpy_f64(mut y, x, 0.5, n);
     // Each element becomes 1.0 + 2.0 * 0.5 = 2.0 => exact sum = 2006.0
@@ -1676,36 +1676,36 @@ struct ErrPayload { code: u64, log: Vec<u64> }
 
 fn make_opt_vec(ok: bool) -> Option<Vec<u64>> {
     if !ok {
-        return new Option<Vec<u64>>.None {};
+        return None;
     }
-    let mut v: Vec<u64> = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(10);
     v.push(20);
-    new Option<Vec<u64>>.Some { value: v }
+    Some(v)
 }
 
 fn make_res_vec(ok: bool) -> Result<Vec<u64>, ErrPayload> {
     if !ok {
-        let mut l: Vec<u64> = Vec.new();
+        let mut l: Vec<u64> = [];
         l.push(99);
-        return new Result<Vec<u64>, ErrPayload>.Err { error: new ErrPayload { code: 7, log: l } };
+        return Err(new ErrPayload { code: 7, log: l });
     }
-    let mut v: Vec<u64> = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(30);
     v.push(40);
-    new Result<Vec<u64>, ErrPayload>.Ok { value: v }
+    Ok(v)
 }
 
 fn make_opt_bytes(ok: bool) -> Option<Bytes> {
     if !ok {
-        return new Option<Bytes>.None {};
+        return None;
     }
-    new Option<Bytes>.Some { value: Bytes.from_str("hello") }
+    Some(Bytes.from_str("hello"))
 }
 
 fn try_chain_owned(ok: bool) -> Result<u64, ErrPayload> {
     let v: Vec<u64> = make_res_vec(ok)?;
-    new Result<u64, ErrPayload>.Ok { value: v.wrapping_sum() }
+    Ok(v.wrapping_sum())
 }
 
 fn drop_unused_enums() -> u64 {
@@ -1718,12 +1718,12 @@ fn drop_unused_enums() -> u64 {
 fn extract_from_owned_match() -> u64 {
     let opt_local: Option<Vec<u64>> = make_opt_vec(true);
     let v1: Vec<u64> = match opt_local {
-        Option<Vec<u64>>.Some as s => s.value,
-        Option<Vec<u64>>.None => Vec.new(),
+        Some(s) => s,
+        None => [],
     };
     let b1: Bytes = match make_opt_bytes(true) {
-        Option<Bytes>.Some as s => s.value,
-        Option<Bytes>.None => Bytes.new(),
+        Some(s) => s,
+        None => Bytes.new(),
     };
     v1.wrapping_sum() + b1.len()
 }
@@ -1733,13 +1733,13 @@ fn run_all() -> u64 {
     let m1: u64 = extract_from_owned_match();
     let r_ok: Result<u64, ErrPayload> = try_chain_owned(true);
     let v_ok: u64 = match r_ok {
-        Result<u64, ErrPayload>.Ok as o => o.value,
-        Result<u64, ErrPayload>.Err as e => e.error.code,
+        Ok(o) => o,
+        Err(e) => e.code,
     };
     let r_err: Result<u64, ErrPayload> = try_chain_owned(false);
     let v_err: u64 = match r_err {
-        Result<u64, ErrPayload>.Ok as o => o.value,
-        Result<u64, ErrPayload>.Err as e => e.error.code,
+        Ok(o) => o,
+        Err(e) => e.code,
     };
     d1 + m1 + v_ok + v_err
 }
@@ -1798,20 +1798,20 @@ fn main() -> u64 uses { Mem } {
     let guard_src = r#"module wave7_b3_guard_count
 struct ErrGuard { code: u64 }
 impl Drop for ErrGuard {
-    fn drop(self) -> unit uses { Out } { Out.str("E"); }
+    fn drop(self) uses { Out } { Out.str("E"); }
 }
 fn fail_owned() -> Result<Vec<u64>, ErrGuard> {
-    new Result<Vec<u64>, ErrGuard>.Err { error: new ErrGuard { code: 9 } }
+    Err(new ErrGuard { code: 9 })
 }
 fn prop() -> Result<u64, ErrGuard> {
     let v: Vec<u64> = fail_owned()?;
-    new Result<u64, ErrGuard>.Ok { value: v.len() }
+    Ok(v.len())
 }
 fn run_once() -> u64 uses { Out } {
     let r: Result<u64, ErrGuard> = prop();
     match r {
-        Result<u64, ErrGuard>.Ok as o => o.value,
-        Result<u64, ErrGuard>.Err as e => e.error.code,
+        Ok(o) => o,
+        Err(e) => e.code,
     }
 }
 fn main() -> u64 uses { Out } {
@@ -1848,8 +1848,8 @@ fn main() -> u64 uses { Out } {
     let borrow_match = r#"module b3_bad_borrow_match
 fn f(opt: Option<Vec<u64>>) -> Vec<u64> {
     match opt {
-        Option<Vec<u64>>.Some as s => s.value,
-        Option<Vec<u64>>.None => Vec.new(),
+        Some(s) => s,
+        None => [],
     }
 }
 "#;
@@ -1866,7 +1866,7 @@ fn f(opt: Option<Vec<u64>>) -> Vec<u64> {
     let borrow_try = r#"module b3_bad_borrow_try
 fn f(opt: Option<Vec<u64>>) -> Option<u64> {
     let v: Vec<u64> = opt?;
-    new Option<u64>.Some { value: v.len() }
+    Some(v.len())
 }
 "#;
     let bt = parse_module(borrow_try).unwrap();
@@ -1882,10 +1882,10 @@ fn f(opt: Option<Vec<u64>>) -> Option<u64> {
 
     let uam = r#"module b3_bad_uam
 fn f() -> u64 {
-    let opt: Option<Vec<u64>> = new Option<Vec<u64>>.Some { value: Vec.new() };
+    let opt: Option<Vec<u64>> = Some([]);
     let v: Vec<u64> = match opt {
-        Option<Vec<u64>>.Some as s => s.value,
-        Option<Vec<u64>>.None => Vec.new(),
+        Some(s) => s,
+        None => [],
     };
     let _again: Option<Vec<u64>> = opt;
     v.len()
@@ -1933,8 +1933,8 @@ fn sum_u8_proven(buf: Vec<u8>, n: u64) -> u64
         invariant { acc <= i * 255 }
         decreases { n - i }
     {
-        acc = acc + buf.get(i);
-        i = i + 1;
+        acc += buf[i];
+        i += 1;
     }
     acc
 }
@@ -1948,9 +1948,9 @@ fn scale_f32_proven(mut buf: Vec<f32>, n: u64) -> u64
         invariant { n <= buf.len() }
         decreases { n - i }
     {
-        let x: f32 = buf.get(i);
-        buf.set(i, x * 2.0);
-        i = i + 1;
+        let x: f32 = buf[i];
+        buf[i] = x * 2.0;
+        i += 1;
     }
     n
 }
@@ -1960,24 +1960,24 @@ fn work() -> u64 {
     let _c32: i32 = clamp_i32_safe(-25);
 
     // Truly packed Vec<u8> (1 byte/elem) vs Vec<f32> (4 bytes/elem) vs Vec (8 bytes/elem)
-    let mut v8: Vec<u8> = Vec<u8>.new();
-    let mut vf: Vec<f32> = Vec<f32>.new();
-    let mut v64: Vec<u64> = Vec.new();
+    let mut v8: Vec<u8> = [];
+    let mut vf: Vec<f32> = [];
+    let mut v64: Vec<u64> = [];
     let mut i: u64 = 0;
     while i < 100 {
         v8.push(i);
         vf.push(0.5);
         v64.push(i);
-        i = i + 1;
+        i += 1;
     }
     // Check true u8 wrap/truncation on push(300) => 44
     v8.push(300);
     let popped_u8: u64 = v8.pop();
 
     // Check true IEEE-754 f32 precision rounding (1.0/3.0 as f32 != 1.0/3.0 as f64!)
-    let mut vf_prec: Vec<f32> = Vec<f32>.new();
+    let mut vf_prec: Vec<f32> = [];
     vf_prec.push(1.0 / 3.0);
-    let f32_val: f64 = vf_prec.get(0);
+    let f32_val: f64 = vf_prec[0];
     let diff: f64 = f32_val - (1.0 / 3.0);
     let abs_diff: f64 = if diff < 0.0 { 0.0 - diff } else { diff };
     // f32 rounding error for 1/3 is ~9.93e-9 (strictly > 1e-10 and < 1e-7)
@@ -1996,7 +1996,7 @@ fn work() -> u64 {
     let f32_sum_ok: u64 = if vf.sum() > 99.99 && vf.sum() < 100.01 { 1 } else { 0 };
 
     // SoA Vec<Pixel> with packed u8 columns!
-    let mut img: Vec<Pixel> = Vec<Pixel>.new();
+    let mut img: Vec<Pixel> = [];
     img.push(new Pixel { r: 10, g: 20, b: 30 });
     img.push(new Pixel { r: 40, g: 50, b: 60 });
     let mut pix_sum: u64 = 0;
@@ -2117,8 +2117,8 @@ fn work_unit(seed: u64) -> u64 {
     let mut i: u64 = 0;
     let mut acc: u64 = 0;
     while i < 64 {
-        acc = acc + (seed + i);
-        i = i + 1;
+        acc += (seed + i);
+        i += 1;
     }
     acc
 }
@@ -2135,24 +2135,24 @@ fn test_work_stealing_nested_spawn() -> u64 uses { Task } {
             }
             ch.send(id * 10);
         }
-        w = w + 1;
+        w += 1;
     }
     Task.join_all();
     let mut total: u64 = 0;
     let mut k: u64 = 0;
     while k < 32 {
-        total = total + ch.recv();
-        k = k + 1;
+        total += ch.recv();
+        k += 1;
     }
     total
 }
 
 fn test_fused_iterators() -> u64 uses { Mem } {
-    let mut v: Vec<u64> = Vec.new();
+    let mut v: Vec<u64> = [];
     let mut i: u64 = 0;
     while i < 50 {
         v.push(i + 1);
-        i = i + 1;
+        i += 1;
     }
     let scale: u64 = 3;
     let bias: u64 = 1;
@@ -2500,7 +2500,7 @@ fn sum_prealloc_proven(n: u64) -> u64
         decreases { n - i }
     {
         v.push(i * 3 + 1);
-        i = i + 1;
+        i += 1;
     }
     v.reserve(n + 16);
     let mut acc: u64 = 0;
@@ -2509,8 +2509,8 @@ fn sum_prealloc_proven(n: u64) -> u64
         invariant { k <= n }
         decreases { n - k }
     {
-        acc = acc +% v.get(k);
-        k = k + 1;
+        acc +%= v[k];
+        k += 1;
     }
     acc
 }
@@ -2525,7 +2525,7 @@ fn test_all_containers() -> u64 {
     let mut j: u64 = 0;
     while j < 50 {
         vf.push(1.5);
-        j = j + 1;
+        j += 1;
     }
     let fsum_ok: u64 = if vf.sum() > 74.9 && vf.sum() < 75.1 { 1 } else { 0 };
 
@@ -2535,7 +2535,7 @@ fn test_all_containers() -> u64 {
     let mut b: u64 = 0;
     while b < 100 {
         vu8.push((b & 255));
-        b = b + 1;
+        b += 1;
     }
     let u8_ok: u64 = if vu8.bytes() == 100 && vu8.wrapping_sum() == 4950 { 1 } else { 0 };
 
@@ -2544,7 +2544,7 @@ fn test_all_containers() -> u64 {
     let mut m: u64 = 0;
     while m < 80 {
         vf32.push(2.0);
-        m = m + 1;
+        m += 1;
     }
     let f32_ok: u64 = if vf32.bytes() == 320 && vf32.sum() > 159.9 && vf32.sum() < 160.1 { 1 } else { 0 };
 
@@ -2554,13 +2554,13 @@ fn test_all_containers() -> u64 {
     let mut p: u64 = 0;
     while p < 150 {
         pts.push(new Particle { id: p, x: 2.0, vx: 1.0, flags: 3, weight: 0.5 });
-        p = p + 1;
+        p += 1;
     }
     let mut p_acc: f64 = 0.0;
     let mut p_flags: u64 = 0;
     for pt in pts {
         p_acc += pt.x + pt.vx * 0.5;
-        p_flags = p_flags +% pt.flags;
+        p_flags +%= pt.flags;
     }
     // 150 * 2.5 = 375.0, 150 * 3 = 450
     let soa_ok: u64 = if p_acc > 374.9 && p_acc < 375.1 && p_flags == 450 { 1 } else { 0 };
@@ -2690,7 +2690,7 @@ fn run_exact() -> f64 {
         let fi: f64 = i * 0.1 + 0.3;
         let fv: f64 = (i % 7) * 0.17 - 0.11;
         bs.push(new Body { x: fi, vx: fv, mass: 1.0 });
-        i = i + 1;
+        i += 1;
     }
     let mut acc: f64 = 0.0;
     for b in bs {
@@ -2771,7 +2771,7 @@ fn bench_vrp_and_swiss() -> u64 uses { Task } {
     let mut i = 0;
     while i < n {
         v.push((i * 5 + 1) & 1023);
-        i = i + 1;
+        i += 1;
     }
     // Fused iterator inlined + VRP proves `x * 3 + 1` overflow-free -> branchless `Select`!
     let iter_sum = v
@@ -2780,22 +2780,22 @@ fn bench_vrp_and_swiss() -> u64 uses { Task } {
         .fold(0, |acc, y| acc +% y);
 
     // SwissTable Map with edge-case keys (0 and u64::MAX!) + reserve + remove
-    let mut m = Map.with_capacity(64);
+    let mut m = Map<u64, u64>.with_capacity(64);
     m.reserve(256);
-    m.set(0, 111);
-    m.set(18446744073709551615, 222);
+    m[0] = 111;
+    m[18446744073709551615] = 222;
     let mut k = 1;
     while k <= 100 {
-        m.set(k * 17, k * 3);
-        k = k + 1;
+        m[k * 17] = k * 3;
+        k += 1;
     }
     let removed = m.remove(34);
-    let map_ok = if m.get(0) == 111
-        && m.get(18446744073709551615) == 222
+    let map_ok = if m.get_or(0, 0) == 111
+        && m.get_or(18446744073709551615, 0) == 222
         && m.has(0)
         && !m.has(34)
         && removed
-        && m.get(51) == 9
+        && m.get_or(51, 0) == 9
         && m.len() == 101
     {
         1
@@ -2804,12 +2804,12 @@ fn bench_vrp_and_swiss() -> u64 uses { Task } {
     };
 
     // SwissTable StrMap with_capacity + reserve
-    let mut sm = StrMap.with_capacity(16);
+    let mut sm = Map<str, u64>.with_capacity(16);
     sm.reserve(64);
-    sm.set("alpha", 10);
-    sm.set("beta", 20);
-    sm.set("gamma", 30);
-    let sm_ok = if sm.get("alpha") + sm.get("beta") + sm.get("gamma") == 60
+    sm["alpha"] = 10;
+    sm["beta"] = 20;
+    sm["gamma"] = 30;
+    let sm_ok = if sm.get_or("alpha", 0) + sm.get_or("beta", 0) + sm.get_or("gamma", 0) == 60
         && sm.remove("beta")
         && !sm.has("beta")
         && sm.len() == 2
@@ -2822,10 +2822,10 @@ fn bench_vrp_and_swiss() -> u64 uses { Task } {
     // Arena-scoped SwissTable Map (0 heap alloc leaks!)
     let mut arena_ok = 0;
     arena {
-        let mut am = Map.with_capacity(32);
-        am.set(7, 42);
-        am.set(99, 58);
-        if am.get(7) + am.get(99) == 100 {
+        let mut am = Map<u64, u64>.with_capacity(32);
+        am[7] = 42;
+        am[99] = 58;
+        if am.get_or(7, 0) + am.get_or(99, 0) == 100 {
             arena_ok = 1;
         }
     }
@@ -2963,7 +2963,7 @@ fn safe_div(a: u64, b: u64) -> u64
 fn safe_read(v: Vec<u64>, idx: u64) -> u64
     ensures |r| { r >= 0 }
 {
-    v.get(idx)
+    v[idx]
 }
 fn push_item(x: u64) -> u64 {
     let v = Vec.with_capacity(4);
@@ -2999,7 +2999,7 @@ fn test_fill_and_vrp() -> u64 {
     }
     let mut s = 0;
     for j in 0..n {
-        s = s +% v.get(j);
+        s +%= v[j];
     }
     s
 }
@@ -3007,11 +3007,11 @@ fn test_fill_and_vrp() -> u64 {
 fn test_par_reduce() -> u64 uses { Task } {
     let mut sum = 0;
     par_for i in 0..4096 reduce(+%: sum) {
-        sum = sum +% ((i *% 2654435761) >> 16);
+        sum +%= ((i *% 2654435761) >> 16);
     }
     let mut xr = 0;
     par_for k in 0..2048 reduce(^: xr) {
-        xr = xr ^ (k * 3 + 1);
+        xr ^= (k * 3 + 1);
     }
     (sum & 65535) + (xr & 65535)
 }
@@ -3026,21 +3026,20 @@ fn test_strbuf_and_simd() -> u64 {
         sb.push_str("}\n");
     }
     let doc = sb.as_str();
-    let lines = Str.count_byte(doc, 10);
+    let lines = doc.count_byte(10);
     let mut acc = 0;
     let mut pos: u64 = 0;
-    while pos < Str.len(doc) {
-        let c = Str.find_byte(doc, 44, pos);
-        if c < 0 {
-            pos = Str.len(doc);
+    while pos < doc.len() {
+        let c = doc.find_byte(44, pos).unwrap_or(doc.len());
+        if c == doc.len() {
+            pos = c;
         } else {
-            let value = U64.from_bits(c) + 5;
-            acc = acc + Str.parse_u64_at(doc, value);
-            let nl = Str.find_byte(doc, 10, value);
-            pos = if nl < 0 { Str.len(doc) } else { U64.from_bits(nl) + 1 };
+            let value = c + 5;
+            acc += doc.parse_u64_at(value).unwrap_or(0);
+            pos = match doc.find_byte(10, value) { Some(nl) => nl + 1, None => doc.len() };
         }
     }
-    let has_v = if Str.contains(doc, "\"v\":") && !Str.contains(doc, "\"nope\":") {
+    let has_v = if doc.contains("\"v\":") && !doc.contains("\"nope\":") {
         1
     } else {
         0
@@ -3178,12 +3177,12 @@ fn main() -> u64 uses { Mem, Task } {
 module wave11_autofix2
 fn build_str_map() -> u64 {
     let mut m: Map<str, u64> = Map.with_capacity(16);
-    m.set("k", 7);
+    m["k"] = 7;
     let total = 0;
     par_for i in 0..16 reduce(+%: total) {
-        total = total +% i;
+        total +%= i;
     }
-    m.get("k") + total
+    m.get_or("k", 0) + total
 }
 "#;
     let fix_rep = auto_fix_source(broken_src).expect("auto_fix_source wave11");
@@ -3265,8 +3264,8 @@ fn sum_pure(v: Vec<u64>, n: u64) -> u64
         invariant { i <= n }
         decreases { n - i }
     {
-        acc +%= v.get(i);
-        i = i + 1;
+        acc +%= v[i];
+        i += 1;
     }
     acc
 }
@@ -3278,7 +3277,7 @@ fn scratch_worker(k: u64) -> u64 {
     }
     let mut s = 0;
     for i in 0..8 {
-        s +%= tmp.get(i);
+        s +%= tmp[i];
     }
     s
 }
@@ -3290,7 +3289,7 @@ fn multi_loop_fast(n: u64) -> u64 {
     }
     let mut acc = 0;
     for i in 0..n {
-        acc +%= v.get(i);
+        acc +%= v[i];
     }
     acc
 }
@@ -3336,17 +3335,17 @@ fn test_strbuf_inline() -> u64 {
         sb.push_str("}\n");
     }
     let doc = sb.as_str();
-    let lines = Str.count_byte(doc, 10);
+    let lines = doc.count_byte(10);
     let mut pos: u64 = 0;
     let mut sum = 0;
-    while pos < Str.len(doc) {
-        let colon = Str.find_byte(doc, 58, pos);
-        if colon < 0 { break; }
-        let value = U64.from_bits(colon) + 1;
-        sum +%= Str.parse_u64_at(doc, value);
-        let nl = Str.find_byte(doc, 10, value);
-        if nl < 0 { break; }
-        pos = U64.from_bits(nl) + 1;
+    while pos < doc.len() {
+        let colon = doc.find_byte(58, pos).unwrap_or(doc.len());
+        if colon == doc.len() { break; }
+        let value = colon + 1;
+        sum +%= doc.parse_u64_at(value).unwrap_or(0);
+        let nl = doc.find_byte(10, value).unwrap_or(doc.len());
+        if nl == doc.len() { break; }
+        pos = nl + 1;
     }
     // values: 7, 17, 27, 37, 47, 57 -> sum = 192; lines = 6 -> 198
     sum + lines
@@ -3473,13 +3472,13 @@ fn run_wasm() -> u64 {
         if i == 2 { continue; }
         v.push(i);
     }
-    let mut mp = Map.with_capacity(8);
-    mp.set(1, 42);
+    let mut mp = Map<u64, u64>.with_capacity(8);
+    mp[1] = 42;
     let s = "a:123,b:456";
-    let p = Str.find_byte(s, 58, 0);
-    let val = Str.parse_u64_at(s, p + 1);
-    let cnt = Str.count_byte(s, 58);
-    v.wrapping_sum() + mp.get(1) + val + cnt
+    let p = s.find_byte(58, 0).unwrap_or(0);
+    let val = s.parse_u64_at(p + 1).unwrap_or(0);
+    let cnt = s.count_byte(58);
+    v.wrapping_sum() + mp.get_or(1, 0) + val + cnt
 }
 "#;
     let wm = parse_module(wasm_src).expect("parse wave12_wasm");
@@ -3511,7 +3510,7 @@ fn count_down(n: u64) -> u64
     while i > 0
         invariant { i <= n }
     {
-        i = i - 1;
+        i -= 1;
     }
     i
 }
@@ -3546,7 +3545,7 @@ fn count_down(n: u64) -> u64
     let mcp_req = format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{{\"name\":\"axiom_autofix_and_bench\",\"arguments\":{{\"source\":{}}}}}}}",
         axiom::util::json::esc(
-            "module mcp_af3\nfn main() -> u64 {\n  let x = 0;\n  x = x + 41;\n  x + 1\n}\n"
+            "module mcp_af3\nfn main() -> u64 {\n  let x = 0;\n  x += 41;\n  x + 1\n}\n"
         )
     );
     let resp = axiom::ai::acp::handle_mcp_message(&mut mcp, &mcp_req)
@@ -3566,20 +3565,20 @@ module wave13_fast_math
 fn axpy_fast(y: Vec<f64>, x: Vec<f64>, s: f64) -> f64 {
     let mut acc: f64 = 0.0;
     for i in 0..y.len() {
-        acc = acc + (y.get(i) + x.get(i) * s);
+        acc += (y[i] + x[i] * s);
     }
     acc
 }
 fn axpy_strict(y: Vec<f64>, x: Vec<f64>, s: f64) -> f64 {
     let mut acc: f64 = 0.0;
     for i in 0..y.len() {
-        acc = acc + (y.get(i) + x.get(i) * s);
+        acc += (y[i] + x[i] * s);
     }
     acc
 }
 fn main() -> u64 {
-    let mut y = Vec.with_capacity_f64(64);
-    let mut x = Vec.with_capacity_f64(64);
+    let mut y = Vec<f64>.with_capacity(64);
+    let mut x = Vec<f64>.with_capacity(64);
     for i in 0..64 {
         y.push(1.5);
         x.push(2.0);
@@ -3637,24 +3636,24 @@ fn main() -> u64 {
         sb.push_str(f"{{\"k\":{i},\"v\":{i * 3 + 1}}}\n");
     }
     let doc = sb.as_str();
-    let lines = Str.count_byte(doc, 10);
+    let lines = doc.count_byte(10);
     let mut sum: u64 = 0;
     let mut pos: u64 = 0;
-    while pos < Str.len(doc) {
-        let c1 = Str.find_byte(doc, 44, pos);
-        if c1 < 0 { break; }
-        let value = U64.from_bits(c1) + 5;
-        sum = sum + Str.parse_u64_at(doc, value);
-        let nl = Str.find_byte(doc, 10, value);
-        if nl < 0 { break; }
-        pos = U64.from_bits(nl) + 1;
+    while pos < doc.len() {
+        let c1 = doc.find_byte(44, pos).unwrap_or(doc.len());
+        if c1 == doc.len() { break; }
+        let value = c1 + 5;
+        sum += doc.parse_u64_at(value).unwrap_or(0);
+        let nl = doc.find_byte(10, value).unwrap_or(doc.len());
+        if nl == doc.len() { break; }
+        pos = nl + 1;
     }
     let m1 = new Map { "alpha": 100, "beta": 200 };
     let m2 = new Map { 1: 7, 2: 8 };
     let mf = new Map<str, f64> { "half": 0.5 };
-    let half_ok: u64 = if mf.get("half") > 0.49 && mf.get("half") < 0.51 { 1 } else { 0 };
+    let half_ok: u64 = if mf.get_or("half", 0.0) > 0.49 && mf.get_or("half", 0.0) < 0.51 { 1 } else { 0 };
     // lines=10, sum=sum_{0..10}(3i+1)=145, m1=300, m2=15, half_ok=1 => 471
-    lines + sum + m1.get("alpha") + m1.get("beta") + m2.get(1) + m2.get(2) + half_ok
+    lines + sum + m1.get_or("alpha", 0) + m1.get_or("beta", 0) + m2.get_or(1, 0) + m2.get_or(2, 0) + half_ok
 }
 "#;
     let em = parse_module(ergo_src).expect("parse wave13_ergo");
@@ -3708,11 +3707,11 @@ pub fn compute(n: u64) -> u64 {
     sb.push_str(f"id={n},sum={v.wrapping_sum()}");
     sb.push_byte(33);
     let s = sb.as_str();
-    let eq_pos = Str.find_byte(s, 61, 0);
-    let parsed_n = Str.parse_u64_at(s, eq_pos + 1);
+    let eq_pos = s.find_byte(61, 0).unwrap_or(0);
+    let parsed_n = s.parse_u64_at(eq_pos + 1).unwrap_or(0);
     let mp = new Map { "k": 100 };
     // For n=11 (odd to test SIMD128 + odd tail!): v.wrapping_sum()=66, sb.len()=13 ("id=11,sum=66!"), parsed_n=11, mp=100 => 190
-    v.wrapping_sum() + sb.len() + parsed_n + mp.get("k")
+    v.wrapping_sum() + sb.len() + parsed_n + mp.get_or("k", 0)
 }
 "#;
     let wm = parse_module(wasm_src).expect("parse wave13_wasm");
@@ -3876,8 +3875,8 @@ module wave14_loop_arena
 fn main() -> u64 {
     let mut tot: u64 = 0;
     for i in 0..2000 {
-        let s = Str.concat("abc_", "defghij");
-        tot +%= Str.len(s);
+        let s = f"abc_{\"defghij\"}";
+        tot +%= s.len();
     }
     tot
 }
@@ -3922,8 +3921,8 @@ fn main() -> u64 {
     }
     let mut sum: f64 = 0.0;
     for i in 0..ps.len() {
-        let p = ps.get(i);
-        sum = sum + (p.x + p.vx);
+        let p = ps[i];
+        sum += (p.x + p.vx);
     }
     if sum > 255.99 && sum < 256.01 { 256 } else { 0 }
 }
@@ -4015,7 +4014,7 @@ fn main() -> u64 {
     }
     let mut sum: u64 = 0;
     for i in 0..32 {
-        sum = sum + active.recv();
+        sum += active.recv();
     }
     sum + idle.len()
 }
@@ -4055,38 +4054,38 @@ fn main() -> u64 {
 
     let mut v = [50, 10, 40, 20, 30];
     v.sort();
-    let sorted_ok = if v.get(0) == 10 && v.get(2) == 30 && v.get(4) == 50 { 1 } else { 0 };
+    let sorted_ok = if v[0] == 10 && v[2] == 30 && v[4] == 50 { 1 } else { 0 };
 
-    let mut vf = Vec.new_f64();
+    let mut vf: Vec<f64> = [];
     vf.push(3.5);
     vf.push(1.5);
     vf.push(2.5);
     vf.sort();
-    let f_ok = if vf.get(0) < vf.get(1) && vf.get(1) < vf.get(2) { 1 } else { 0 };
+    let f_ok = if vf[0] < vf[1] && vf[1] < vf[2] { 1 } else { 0 };
 
-    let mut parts = Str.split("pear,apple,banana", ",");
+    let mut parts = "pear,apple,banana".split(",");
     let plen = parts.len();
     parts.sort();
-    let s_ok = if Str.eq(parts.get(0), "apple") && Str.eq(parts.get(2), "pear") { 1 } else { 0 };
+    let s_ok = if parts[0] == "apple" && parts[2] == "pear" { 1 } else { 0 };
 
     let m = new Map { "alpha": 100, "beta": 200, "gamma": 300 };
     let mut msum: u64 = 0;
     let mut klen: u64 = 0;
     for (k, val) in m {
-        klen = klen + Str.len(k);
-        msum = msum + val;
+        klen += k.len();
+        msum += val;
     }
 
     let im = new Map { 1: 10, 2: 20, 3: 30 };
     let mut ik_sum: u64 = 0;
     let mut iv_sum: u64 = 0;
     for (k, val) in im {
-        ik_sum = ik_sum + k;
-        iv_sum = iv_sum + val;
+        ik_sum += k;
+        iv_sum += val;
     }
 
     // 5 + 42 + 25 + 10 + 60 + 6 + 1 + 1 + 3 + 1 + 600 + 14 + 6 + 60 = 834
-    Str.len(s) + n + x + y + nsum + ts + sorted_ok + f_ok + plen + s_ok + msum + klen + ik_sum + iv_sum
+    s.len() + n + x + y + nsum + ts + sorted_ok + f_ok + plen + s_ok + msum + klen + ik_sum + iv_sum
 }
 "#;
     let lang_mod = parse_module(lang_src).expect("parse lang_src");
@@ -4198,14 +4197,14 @@ fn main() -> u64 {
     for i in 0..64 {
         bs.push(new Body { x: 1.0, y: 2.0, z: 3.0, mass: 4.0 });
     }
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     for i in 0..64 {
         v.push(i);
     }
     let mut s: f64 = 0.0;
     for i in 0..bs.len() {
-        let b = bs.get(i);
-        s = s + b.x;
+        let b = bs[i];
+        s += b.x;
     }
     if s > 63.5 { v.len() } else { 0 }
 }
@@ -4283,12 +4282,12 @@ fn main() -> u64 {
 module wave15_f64x2
 @fast_math
 fn fast_sum(n: u64) -> f64 {
-    let mut v = Vec.with_capacity_f64(n);
+    let mut v = Vec<f64>.with_capacity(n);
     for i in 0..n { v.push(0.5); }
     v.sum()
 }
 fn strict_sum(n: u64) -> f64 {
-    let mut v = Vec.with_capacity_f64(n);
+    let mut v = Vec<f64>.with_capacity(n);
     for i in 0..n { v.push(0.5); }
     v.sum()
 }
@@ -4301,7 +4300,7 @@ fn strict_sum(n: u64) -> f64 {
         "expected WASM SIMD128 `f64x2.add` (0xFD 0xF0 0x01) in @fast_math Vec<f64>.sum"
     );
     let strict_only = parse_module(
-        "module m\nfn s(n: u64) -> f64 { let mut v = Vec.with_capacity_f64(n); for i in 0..n { v.push(0.5); } v.sum() }\n",
+        "module m\nfn s(n: u64) -> f64 { let mut v = Vec<f64>.with_capacity(n); for i in 0..n { v.push(0.5); } v.sum() }\n",
     )
     .unwrap();
     let strict_wasm =
@@ -4381,7 +4380,7 @@ fn main() -> u64 {
     spawn { for i in 0..per { ch.send(15000 + i); } }
     let mut sum: u64 = 0;
     for _i in 0..(per * 4) {
-        sum = sum + ch.recv();
+        sum += ch.recv();
     }
     Task.join_all();
     // Sum of 0..20000 = 19999 * 20000 / 2 = 199990000
@@ -4400,7 +4399,7 @@ fn main() -> u64 {
     // 2. Pillar 2: Typed capturing closures (inline & named), `match` on `str` & Tuple (Z3-proven!),
     //    `Vec.reverse/clear/contains`, `Str.join/to_lower/to_upper` across ALL 5 engines!
     let lang_src = r#"
-module wave16_lang;
+module wave16_lang
 
 fn tuple_score(a: u64, b: u64) -> u64
     requires { a <= 1000 && b <= 1000 }
@@ -4424,7 +4423,7 @@ fn route(cmd: str) -> u64 {
 }
 
 fn main() -> u64 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(1);
     v.push(2);
     v.push(3);
@@ -4443,7 +4442,7 @@ fn main() -> u64 {
     let t3 = tuple_score(4, 5);
 
     v.reverse();
-    let rev_ok: u64 = if v.get(0) == 4 && v.get(3) == 1 && v.contains(3) && !v.contains(99) {
+    let rev_ok: u64 = if v[0] == 4 && v[3] == 1 && v.contains(3) && !v.contains(99) {
         1
     } else {
         0
@@ -4451,25 +4450,25 @@ fn main() -> u64 {
     v.clear();
     let clr_ok: u64 = if v.len() == 0 { 1 } else { 0 };
 
-    let mut vf = Vec.new_f64();
+    let mut vf: Vec<f64> = [];
     vf.push(1.5);
     vf.push(2.5);
     vf.reverse();
     let vf_ok: u64 = if vf.contains(2.5) && !vf.contains(9.0) { 1 } else { 0 };
     vf.clear();
 
-    let mut vs = Vec.new_str();
+    let mut vs: Vec<str> = [];
     vs.push("Alpha");
     vs.push("Beta");
     vs.push("Gamma");
     vs.reverse();
-    let joined = Str.join(vs, "-");
-    let lo = Str.to_lower(joined);
-    let hi = Str.to_upper("hi!");
+    let joined = vs.join("-");
+    let lo = joined.to_ascii_lowercase();
+    let hi = "hi!".to_ascii_uppercase();
     let str_ok: u64 = if vs.contains("Beta")
         && !vs.contains("Delta")
-        && Str.eq(lo, "gamma-beta-alpha")
-        && Str.eq(hi, "HI!")
+        && lo == "gamma-beta-alpha"
+        && hi == "HI!"
     {
         1
     } else {
@@ -4572,16 +4571,16 @@ fn main() -> u64 {
     // 3. Pillar 3: WASI 2.0 (`args_sizes_get`, `args_get`, `clock_time_get`, `random_get`) +
     //    General WASM SIMD128 Loops (`VecMap2`, `VecStream`, `VecAxpy`)
     let wasi2_src = r#"
-module wave16_wasi2;
+module wave16_wasi2
 
 @fast_math
 fn simd_loops_kernel(n: u64) -> u64 {
     let mut a = Vec.with_capacity(n);
     let mut b = Vec.with_capacity(n);
     let mut out = Vec.with_capacity(n);
-    let mut fa = Vec.with_capacity_f64(n);
-    let mut fb = Vec.with_capacity_f64(n);
-    let mut fout = Vec.with_capacity_f64(n);
+    let mut fa = Vec<f64>.with_capacity(n);
+    let mut fb = Vec<f64>.with_capacity(n);
+    let mut fout = Vec<f64>.with_capacity(n);
     for i in 0..n {
         a.push(i + 1);
         b.push(2);
@@ -4592,15 +4591,15 @@ fn simd_loops_kernel(n: u64) -> u64 {
     }
     for i in 0..n {
         // SIMD128 i64x2.add is a wrapping operation.
-        out.set(i, a.get(i) +% b.get(i));
+        out[i] = a[i] +% b[i];
     }
     let mut isum: u64 = 0;
     for i in 0..n {
-        isum = isum +% out.get(i);
+        isum +%= out[i];
     }
     let dt: f64 = 0.5;
     for i in 0..n {
-        fout.set(i, fa.get(i) + fb.get(i) * dt);
+        fout[i] = fa[i] + fb[i] * dt;
     }
     let fsum = fout.sum();
     let fsum_ok: u64 = if fsum > 27.49 && fsum < 27.51 { 100 } else { 0 };
@@ -4611,7 +4610,7 @@ fn main() -> u64 uses { Io, Clock, Rand } {
     let argc = Io.argc();
     let a1 = Io.arg(1);
     let a2 = Io.arg(2);
-    let arg_ok: u64 = if argc == 3 && Str.eq(a1, "hello") && Str.eq(a2, "42") { 1000 } else { 0 };
+    let arg_ok: u64 = if argc == 3 && a1 == "hello" && a2 == "42" { 1000 } else { 0 };
     let t0 = Clock.now_ns();
     let simd_res = simd_loops_kernel(11);
     let t1 = Clock.now_ns();
@@ -4664,12 +4663,12 @@ fn main() -> u64 uses { Io, Clock, Rand } {
     std::fs::create_dir_all(&ws_dir).unwrap();
     std::fs::write(
         ws_dir.join("math.ax"),
-        "module math;\nfn safe_div(a: u64, b: u64) -> u64 { a / b }\n",
+        "module math\nfn safe_div(a: u64, b: u64) -> u64 { a / b }\n",
     )
     .unwrap();
     std::fs::write(
         ws_dir.join("main.ax"),
-        "module main;\nimport math;\nfn ratio(x: u64, y: u64) -> u64 { safe_div(x, y) }\nfn main() -> u64 { ratio(20, 4) }\n",
+        "module main\nimport math;\nfn ratio(x: u64, y: u64) -> u64 { safe_div(x, y) }\nfn main() -> u64 { ratio(20, 4) }\n",
     )
     .unwrap();
     let wrep = axiom::infer_specs::infer_specs_workspace(&ws_dir).expect("workspace infer-specs");
@@ -4717,29 +4716,29 @@ fn main() -> u64 uses { Io, Clock, Rand } {
 
     // 4B. Pillar 4: `audit-diff --mem` & MCP `axiom_audit_diff(check_mem: true)` regression gate
     let mem_old = r#"
-module mem_gate;
+module mem_gate
 struct Particle { x: f64, y: f64, z: f64 }
 fn sum_x(n: u64) -> f64 {
     let mut ps = Vec<Particle>.with_capacity(n);
     for i in 0..n { ps.push(new Particle { x: 1.0, y: 2.0, z: 3.0 }); }
     let mut s: f64 = 0.0;
     for i in 0..n {
-        let p = ps.get(i);
-        s = s + p.x;
+        let p = ps[i];
+        s += p.x;
     }
     s
 }
 fn main() -> u64 { if sum_x(10) > 9.5 { 1 } else { 0 } }
 "#;
     let mem_new = r#"
-module mem_gate;
+module mem_gate
 struct Particle { x: f64, y: f64, z: f64 }
 fn sum_x(n: u64) -> f64 {
     let mut ps = Vec<Particle>.with_capacity(n);
     for i in 0..n { ps.push(new Particle { x: 1.0, y: 2.0, z: 3.0 }); }
     let mut s: f64 = 0.0;
     for i in 0..n {
-        let p = ps.get(i);
+        let p = ps[i];
         s = s + p.x + p.y * 0.0 + p.z * 0.0;
     }
     s
@@ -4778,7 +4777,7 @@ fn wave17_arm64_jit_sweep_match_ranges_or_hof_wasi2_fs_env_inlay_heal() {
     //        Pillar 2 (match ranges/or-patterns + Z3, enumerate, Vec.slice/any/all/find,
     //                  Map.get_or/clear, zero-cost HOF fn(...) -> ...) across all engines!
     let lang_src = r#"
-module wave17_lang;
+module wave17_lang
 
 fn classify(x: i64) -> u64
     ensures |res| { res >= 1 && res <= 4 }
@@ -4801,19 +4800,19 @@ fn classify_verb(v: str) -> u64 {
 }
 
 fn double_u64(x: u64) -> u64 {
-    return x * 2;
+    x * 2
 }
 
 fn apply_twice(x: u64, f: fn(u64) -> u64) -> u64 {
-    return f(f(x));
+    f(f(x))
 }
 
 fn pure_compute_kernel(n: u64) -> u64 {
     let mut acc: u64 = 0;
     for i in 0..n {
-        acc = acc +% ((i *% 2654435761) ^ (i >> 3));
+        acc +%= ((i *% 2654435761) ^ (i >> 3));
     }
-    return acc & 65535;
+    acc & 65535
 }
 
 fn strbuf_pipeline_kernel() -> u64 {
@@ -4826,20 +4825,20 @@ fn strbuf_pipeline_kernel() -> u64 {
     let s = sb.as_str();
     let mut pos: u64 = 0;
     let mut total: u64 = 0;
-    while pos < Str.len(s) {
-        let c = Str.find_byte(s, 58, pos);
-        if c < 0 {
+    while pos < s.len() {
+        let c = s.find_byte(58, pos).unwrap_or(s.len());
+        if c == s.len() {
             break;
         }
-        let value = U64.from_bits(c) + 1;
-        total = total +% Str.parse_u64_at(s, value);
-        let nl = Str.find_byte(s, 10, value);
-        if nl < 0 {
+        let value = c + 1;
+        total +%= s.parse_u64_at(value).unwrap_or(0);
+        let nl = s.find_byte(10, value).unwrap_or(s.len());
+        if nl == s.len() {
             break;
         }
-        pos = U64.from_bits(nl) + 1;
+        pos = nl + 1;
     }
-    return total;
+    total
 }
 
 fn fused_select_kernel(n: u64) -> u64 {
@@ -4847,7 +4846,7 @@ fn fused_select_kernel(n: u64) -> u64 {
     for i in 0..n {
         v.push(i + 1);
     }
-    return v.filter(|x| (x & 1) == 0).map(|x| x *% 3 +% 1).fold(0, |acc, x| acc +% x);
+    v.filter(|x| (x & 1) == 0).map(|x| x *% 3 +% 1).fold(0, |acc, x| acc +% x)
 }
 
 fn run_lang_suite() -> u64 {
@@ -4858,9 +4857,9 @@ fn run_lang_suite() -> u64 {
     // + 30 => 41
 
     let k: u64 = 3;
-    score = score + apply_twice(5, double_u64); // 20 => 61
-    score = score + apply_twice(5, |x| x + 2);  // 9 => 70
-    score = score + apply_twice(5, |x| x + k);  // 11 => 81
+    score += apply_twice(5, double_u64); // 20 => 61
+    score += apply_twice(5, |x| x + 2);  // 9 => 70
+    score += apply_twice(5, |x| x + k);  // 11 => 81
 
     let mut v = Vec.with_capacity(6);
     v.push(10);
@@ -4881,20 +4880,20 @@ fn run_lang_suite() -> u64 {
     let idx99 = sub.find(|x| x == 99); // -1
     let find_ok: u64 = if idx30 == 1 && idx99 == -1 { 10 } else { 0 };
 
-    let mut mp = Map.new();
-    mp.set(1, 77);
+    let mut mp = Map<u64, u64>.new();
+    mp[1] = 77;
     let g1 = mp.get_or(1, 5); // 77
     let g2 = mp.get_or(2, 5); // 5
     mp.clear();
     let g3 = mp.get_or(1, 9); // 9
     let mut sm = Map<str, u64>.new();
-    sm.set("k", 12);
+    sm["k"] = 12;
     let sg1 = sm.get_or("k", 1); // 12
     sm.clear();
     let sg2 = sm.get_or("k", 3); // 3
 
-    return score + enum_sum + sub.wrapping_sum() + has_big + all_pos + find_ok + g1 + g2 + g3 + sg1 + sg2
-        + pure_compute_kernel(128) + strbuf_pipeline_kernel() + fused_select_kernel(65);
+    score + enum_sum + sub.wrapping_sum() + has_big + all_pos + find_ok + g1 + g2 + g3 + sg1 + sg2
+        + pure_compute_kernel(128) + strbuf_pipeline_kernel() + fused_select_kernel(65)
 }
 
 fn main() -> u64 uses { Mem } {
@@ -4902,7 +4901,7 @@ fn main() -> u64 uses { Mem } {
     let ans = run_lang_suite();
     let after = Mem.live_allocs();
     let leaked = if after > base { after - base } else { 0 };
-    return ans + leaked * 1000000000;
+    ans + leaked * 1000000000
 }
 "#;
     let lang_mod = parse_module(lang_src).expect("parse wave17_lang");
@@ -5013,7 +5012,8 @@ fn main() -> u64 uses { Mem } {
 
     // Immutable `Map.clear()` must be rejected by Tier 0
     let immut_map =
-        parse_module("module m\nfn f() -> u64 { let mp = Map.new(); mp.clear(); 0 }\n").unwrap();
+        parse_module("module m\nfn f() -> u64 { let mp = Map<u64, u64>.new(); mp.clear(); 0 }\n")
+            .unwrap();
     let im_chk = axiom::check::check_module(&immut_map);
     assert!(
         im_chk
@@ -5027,25 +5027,25 @@ fn main() -> u64 uses { Mem } {
     // 3. Pillar 3: WASI 2.0 (`Io.env`, `Fs.write_text`, `Fs.read_text`, `Io.read_file`, `Io.exit`) +
     //    WASM SIMD128 `v128.bitselect` live in Node.js `node:wasi`!
     let wasi_src = r#"
-module wave17_wasi2;
+module wave17_wasi2
 
 fn simd_filter_map_fold(n: u64) -> u64 {
     let mut v = Vec.with_capacity(n);
     for i in 0..n {
         v.push(i + 1);
     }
-    return v.filter(|x| (x & 1) == 0).map(|x| x *% 3 +% 1).fold(0, |acc, x| acc +% x);
+    v.filter(|x| (x & 1) == 0).map(|x| x *% 3 +% 1).fold(0, |acc, x| acc +% x)
 }
 
 fn main() -> u64 uses { Io, Fs } {
     let env_v = Io.env("AXIOM_W17_ENV");
     let miss_v = Io.env("AXIOM_W17_MISSING");
-    let ok_env: u64 = if Str.eq(env_v, "ok-wasi") && Str.len(miss_v) == 0 { 100 } else { 0 };
+    let ok_env: u64 = if env_v == "ok-wasi" && miss_v.len() == 0 { 100 } else { 0 };
     let wrote = Fs.write_text("w17.txt", "wasi2-live-io");
     let r1 = Fs.read_text("w17.txt");
     let r2 = Io.read_file("w17.txt");
-    let ok_fs: u64 = if wrote && Str.eq(r1, "wasi2-live-io") && Str.eq(r2, r1) { 27 } else { 0 };
-    return simd_filter_map_fold(100) + simd_filter_map_fold(101) + ok_env + ok_fs;
+    let ok_fs: u64 = if wrote && r1 == "wasi2-live-io" && r2 == r1 { 27 } else { 0 };
+    simd_filter_map_fold(100) + simd_filter_map_fold(101) + ok_env + ok_fs
 }
 "#;
     let wasi_mod = parse_module(wasi_src).expect("parse wave17_wasi2");
@@ -5061,7 +5061,7 @@ fn main() -> u64 uses { Io, Fs } {
     std::fs::write(&wasi_wasm, &wasi_res.bytes).unwrap();
 
     let exit_mod =
-        parse_module("module m;\nfn main() -> u64 uses { Io } { Io.exit(42); 0 }\n").unwrap();
+        parse_module("module m\nfn main() -> u64 uses { Io } { Io.exit(42); 0 }\n").unwrap();
     let exit_res = axiom::codegen_wasm::emit_wasi_module(&exit_mod).expect("emit wasi exit");
     let exit_wasm = tmp.join("wave17_exit.wasm");
     std::fs::write(&exit_wasm, &exit_res.bytes).unwrap();
@@ -5109,7 +5109,7 @@ fn main() -> u64 uses { Io, Fs } {
     }
 
     // 4A. Pillar 4: LSP `textDocument/inlayHint` with Z3 Proven + Auto-SoA dead cols + Auto-Arena badges
-    let lsp_src = r#"module lsp_w17;
+    let lsp_src = r#"module lsp_w17
 struct Particle { x: f64, y: f64, z: f64 }
 fn proven_add(a: u64, b: u64) -> u64
     requires { a <= 100, b <= 100 }
@@ -5123,14 +5123,14 @@ fn soa_worker(n: u64) -> f64 {
     for i in 0..n { ps.push(new Particle { x: 1.0, y: 2.0, z: 3.0 }); }
     let mut acc: f64 = 0.0;
     for i in 0..n {
-        let p = ps.get(i);
-        acc = acc + p.x;
+        let p = ps[i];
+        acc += p.x;
     }
     acc
 }
 fn main() -> u64 {
     let mut t: f64 = 0.0;
-    for i in 0..3 { t = t + soa_worker(4); }
+    for i in 0..3 { t += soa_worker(4); }
     proven_add(1, 2)
 }
 "#;
@@ -5162,12 +5162,12 @@ fn main() -> u64 {
     std::fs::create_dir_all(&heal_dir).unwrap();
     std::fs::write(
         heal_dir.join("math.ax"),
-        "module math;\npub fn safe_div(a: u64, b: u64) -> u64 { a / b }\n",
+        "module math\npub fn safe_div(a: u64, b: u64) -> u64 { a / b }\n",
     )
     .unwrap();
     std::fs::write(
         heal_dir.join("main.ax"),
-        "module main;\nimport math;\nfn ratio(x: u64, y: u64) -> u64 { safe_div(x, y) }\nfn main() -> u64 { ratio(20, 4) }\n",
+        "module main\nimport math;\nfn ratio(x: u64, y: u64) -> u64 { safe_div(x, y) }\nfn main() -> u64 { ratio(20, 4) }\n",
     )
     .unwrap();
 

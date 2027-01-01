@@ -2,35 +2,35 @@ pure module vector_scans
 
 // k appears only in the contracts. The same scan result must work for every k.
 fn maximum(v: Vec<u64>, k: u64) -> u64
-    ensures |r| { k >= v.len() || r >= v.get(k) }
+    ensures |r| { k >= v.len() || r >= v[k] }
 {
     let mut best: u64 = 0;
     let mut i: u64 = 0;
     while i < v.len() decreases { v.len() - i } {
-        if v.get(i) > best { best = v.get(i); }
+        if v[i] > best { best = v[i]; }
         i += 1;
     }
     best
 }
 
 fn locate(v: Vec<u64>, x: u64, k: u64) -> u64
-    ensures |r| { r <= v.len(), r == v.len() || v.get(r) == x, k >= r || v.get(k) != x }
+    ensures |r| { r <= v.len(), r == v.len() || v[r] == x, k >= r || v[k] != x }
 {
     let mut i: u64 = 0;
     while i < v.len() decreases { v.len() - i } {
-        if v.get(i) == x { return i; }
+        if v[i] == x { return i; }
         i += 1;
     }
     i
 }
 
 fn copy(v: Vec<u64>, k: u64) -> Vec<u64>
-    ensures |r| { r.len() == v.len(), k >= v.len() || r.get(k) == v.get(k) }
+    ensures |r| { r.len() == v.len(), k >= v.len() || r[k] == v[k] }
 {
-    let mut out = Vec.new();
+    let mut out: Vec<u64> = [];
     let mut i: u64 = 0;
     while i < v.len() decreases { v.len() - i } {
-        out.push(v.get(i));
+        out.push(v[i]);
         i += 1;
     }
     out
@@ -38,12 +38,12 @@ fn copy(v: Vec<u64>, k: u64) -> Vec<u64>
 
 fn argmax(v: Vec<u64>, k: u64) -> u64
     requires { v.len() > 0 }
-    ensures |r| { r < v.len(), k >= v.len() || v.get(r) >= v.get(k), k >= v.len() || v.get(r) != v.get(k) || r <= k }
+    ensures |r| { r < v.len(), k >= v.len() || v[r] >= v[k], k >= v.len() || v[r] != v[k] || r <= k }
 {
     let mut best: u64 = 0;
     let mut i: u64 = 1;
     while i < v.len() decreases { v.len() - i } {
-        if v.get(i) > v.get(best) { best = i; }
+        if v[i] > v[best] { best = i; }
         i += 1;
     }
     best
@@ -51,11 +51,11 @@ fn argmax(v: Vec<u64>, k: u64) -> u64
 
 fn inversion(v: Vec<u64>, k: u64) -> u64
     requires { v.len() > 0 }
-    ensures |r| { r > 0, r <= v.len(), r == v.len() || v.get(r - 1) > v.get(r), k == 0 || k >= r || v.get(k - 1) <= v.get(k) }
+    ensures |r| { r > 0, r <= v.len(), r == v.len() || v[r - 1] > v[r], k == 0 || k >= r || v[k - 1] <= v[k] }
 {
     let mut i: u64 = 1;
     while i < v.len() decreases { v.len() - i } {
-        if v.get(i - 1) > v.get(i) { return i; }
+        if v[i - 1] > v[i] { return i; }
         i += 1;
     }
     i

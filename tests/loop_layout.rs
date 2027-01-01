@@ -19,29 +19,29 @@ fn partition_keeps_both_sides_of_the_branch_and_the_exit_index() {
     runs(
         "module partition
          fn split(mut v: Vec<u64>, lo: u64, hi: u64) -> u64 {
-             let pivot = v.get(hi - 1);
+             let pivot = v[hi - 1];
              let mut i = lo;
              let mut j = lo;
              while j < hi - 1 {
-                 let x = v.get(j);
+                 let x = v[j];
                  if x < pivot {
-                     let y = v.get(i);
-                     v.set(i, x);
-                     v.set(j, y);
+                     let y = v[i];
+                     v[i] = x;
+                     v[j] = y;
                      i += 1;
                  }
                  j += 1;
              }
-             let last = v.get(i);
-             v.set(i, pivot);
-             v.set(hi - 1, last);
+             let last = v[i];
+             v[i] = pivot;
+             v[hi - 1] = last;
              i
          }
          fn main() -> u64 {
              let mut v = [91, 92, 8, 2, 11, 4, 1, 7, U64.MAX, 0, 7, 99];
              let cut = split(mut v, 2, 11);
              let expected = [91, 92, 2, 4, 1, 0, 7, 7, U64.MAX, 8, 11, 99];
-             for k in 0..12 { assert(v.get(k) == expected.get(k)); }
+             for k in 0..12 { assert(v[k] == expected[k]); }
              cut
          }",
         6,
@@ -57,7 +57,7 @@ fn rotated_loop_swaps_once_per_trip_and_never_on_empty_ranges() {
              let mut a = 3;
              let mut b = 8;
              while i < hi {
-                 v.set(i, a);
+                 v[i] = a;
                  let saved = a;
                  a = b;
                  b = saved;
@@ -74,7 +74,7 @@ fn rotated_loop_swaps_once_per_trip_and_never_on_empty_ranges() {
              let three = paint(mut v, 4, 7);
              assert(empty == 38 && reversed == 38 && one == 83 && two == 38);
              let expected = [11, 3, 3, 8, 3, 8, 3];
-             for k in 0..7 { assert(v.get(k) == expected.get(k)); }
+             for k in 0..7 { assert(v[k] == expected[k]); }
              three
          }",
         83,
@@ -91,12 +91,12 @@ fn inner_break_and_normal_exit_both_resume_the_outer_loop() {
                  let mut j = i;
                  let mut digits = 0;
                  while j < end {
-                     let x = v.get(j);
+                     let x = v[j];
                      if x == 0 { break; }
                      digits = digits * 10 + x;
                      j += 1;
                  }
-                 v.set(i, digits);
+                 v[i] = digits;
                  i += 1;
              }
              i
@@ -105,7 +105,7 @@ fn inner_break_and_normal_exit_both_resume_the_outer_loop() {
              let mut v = [99, 0, 2, 3, 0, 4, 5];
              let stop = suffixes(mut v, 1, 7);
              let expected = [99, 0, 23, 3, 0, 45, 5];
-             for k in 0..7 { assert(v.get(k) == expected.get(k)); }
+             for k in 0..7 { assert(v[k] == expected[k]); }
              stop
          }",
         7,
@@ -122,8 +122,8 @@ fn loop_header_rechecks_fallible_operations_after_the_backedge() {
             "module header
             fn scan(mut v: Vec<u64>, start: u64) -> u64 {{
                 let mut i = start;
-                while v.get(i) + 1 < 6 {{
-                    v.set(i, 9);
+                while v[i] + 1 < 6 {{
+                    v[i] = 9;
                     i += 1;
                 }}
                 i

@@ -40,10 +40,10 @@ fn a_key_that_an_engine_cannot_compare_is_refused() {
         }
     }
     for items in [
-        "fn f<T>(a: T) -> u64 { let mut v = Map<T, u64>.new(); v.set(a, 5); v.len() }
+        "fn f<T>(a: T) -> u64 { let mut v = Map<T, u64>.new(); v[a] = 5; v.len() }
          fn main() -> u64 { f(1) + f(1.5) }",
-        "fn main() -> u64 { let b = new Box<f64> { m: Map.new() }; b.m.len() }",
-        "fn f() -> Map<f64, u64> { Map.new() }
+        "fn main() -> u64 { let b = new Box<f64> { m: Map<u64, u64>.new() }; b.m.len() }",
+        "fn f() -> Map<f64, u64> { Map<f64, u64>.new() }
          fn main() -> u64 { f().len() }",
     ] {
         engines::refused(&format!("{DECLS}\n{items}"), "UNSUPPORTED_MAP_KEY");
@@ -132,13 +132,13 @@ fn every_engine_finds_the_same_keys() {
         (
             "type Name = str;
              fn main() -> u64 {
-               let mut v = Map<Name, u64>.new(); v.set(\"a\", 7); v.set(\"b\", 9); v.len() * 100 + v.get(\"a\")
+               let mut v = Map<Name, u64>.new(); v[\"a\"] = 7; v[\"b\"] = 9; v.len() * 100 + v.get_or(\"a\", 0)
              }",
             "207",
         ),
         (
             "fn f<T>(a: T, b: T) -> u64 {
-               let mut v = Map<T, u64>.new(); v.set(a, 5); v.set(b, 6); v.len() * 10 + v.get(b)
+               let mut v = Map<T, u64>.new(); v[a] = 5; v[b] = 6; v.len() * 10 + v.get_or(b, 0)
              }
              fn main() -> u64 { f(\"x\", \"y\") * 100 + f(true, false) }",
             "2626",
@@ -151,8 +151,8 @@ fn every_engine_finds_the_same_keys() {
          table User { n: u64 }
          fn main() -> u64 uses { User } {
            let a = User.insert(5); let b = User.insert(6);
-           let mut v = Map<Key<User>, u64>.new(); v.set(a, 3); v.set(b, 4);
-           v.len() * 100 + v.get(a) * 10 + v[b]
+           let mut v = Map<Key<User>, u64>.new(); v[a] = 3; v[b] = 4;
+           v.len() * 100 + v.get_or(a, 0) * 10 + v.get_or(b, 0)
          }",
         &[&["run"]],
         "234",
@@ -435,11 +435,11 @@ fn an_untyped_vector_holds_the_elements_of_its_place() {
     engines::runs(
         "module m
          struct N { names: Vec<str> }
-         fn mk() -> Vec<str> { Vec.new() }
+         fn mk() -> Vec<str> { [] }
          fn main() -> u64 {
            let mut v = mk(); v.push(\"abc\");
-           let mut n = new N { names: Vec.new() }; n.names.push(\"ab\");
-           Str.len(v[0]) * 10 + Str.len(n.names.get(0))
+           let mut n = new N { names: [] }; n.names.push(\"ab\");
+           v[0].len() * 10 + n.names[0].len()
          }",
         ENGINES,
         "32",
@@ -458,31 +458,31 @@ fn has(m: Map<KEY, u64>, keys: Vec<u64>, values: Vec<u64>) -> bool {
 }
 fn replaced() -> bool {
     let mut m = Map<KEY, u64>.new();
-    m.set(key(50), 1); m.set(key(3), 2); m.set(key(1000003), 3); m.set(key(17), 4);
-    m.set(key(3), 9);
+    m[key(50)] = 1; m[key(3)] = 2; m[key(1000003)] = 3; m[key(17)] = 4;
+    m[key(3)] = 9;
     if !has(m, [50, 3, 1000003, 17], [1, 9, 3, 4]) { return false; }
     let gone = m.remove(key(50));
-    m.set(key(50), 5);
+    m[key(50)] = 5;
     gone && has(m, [3, 1000003, 17, 50], [9, 3, 4, 5])
 }
 fn grown() -> bool {
     let mut m = Map<KEY, u64>.new();
-    let mut keys = Vec.new();
-    let mut values = Vec.new();
+    let mut keys: Vec<u64> = [];
+    let mut values: Vec<u64> = [];
     for i in 0..1000 {
         let k = i * 7919 % 1009;
-        m.set(key(k), i); keys.push(k); values.push(i);
+        m[key(k)] = i; keys.push(k); values.push(i);
     }
     has(m, keys, values)
 }
 fn queue() -> bool {
     let mut m = Map<KEY, u64>.new();
     for i in 0..20000 {
-        m.set(key(i), i * 2);
+        m[key(i)] = i * 2;
         if i >= 10 { let _gone = m.remove(key(i - 10)); }
     }
-    let mut keys = Vec.new();
-    let mut values = Vec.new();
+    let mut keys: Vec<u64> = [];
+    let mut values: Vec<u64> = [];
     for i in 19990..20000 { keys.push(i); values.push(i * 2); }
     has(m, keys, values)
 }

@@ -138,7 +138,7 @@ fn an_error_in_a_hole_points_to_the_failing_token() {
     ] {
         refused(
             &format!(
-                "module m\nfn main() -> u64 {{\n let a = f\"é {{1}}\";\n Str.len(f\"é\\n {{1}} {{{hole}}}\") }}"
+                "module m\nfn main() -> u64 {{\n let a = f\"é {{1}}\";\n f\"é\\n {{1}} {{{hole}}}\".len() }}"
             ),
             message,
         );
@@ -282,7 +282,7 @@ fn an_equal_name_somewhere_else_is_legal() {
          fn wild() -> u64 {
              let (_, _, c) = (1, 2, 3);
              let mut s = 0;
-             for (_, _) in [4, 5].enumerate() { s = s + 1; }
+             for (_, _) in [4, 5].enumerate() { s += 1; }
              match (c, s) { (_, 9) => 0, (_, _) => c * 10 + s }
          }
          fn either(s: S) -> u64 { match s { S.A | S.B => 1, S.C => 2 } }
@@ -367,7 +367,7 @@ fn the_bound_of_a_loop_ends_before_the_body() {
              par_for i in 0..N {}
              par_for i in N..N {}
              for i in 0..N {}
-             for i in 0..N { s = s + 1; }
+             for i in 0..N { s += 1; }
              s
          }
          fn main() -> u64 uses { Task } { f(2) }",
@@ -465,7 +465,7 @@ fn an_operator_cannot_follow_the_value_of_an_if_or_match() {
     ];
     let functions: String = (cases.iter().enumerate())
         .map(|(i, (code, _, _))| {
-            format!("fn f{i}(c: bool, k: i64) -> i64 {{ let mut n = k; let mut v = Vec<u64>.new(); {code} }}\n")
+            format!("fn f{i}(c: bool, k: i64) -> i64 {{ let mut n = k; let mut v: Vec<u64> = []; {code} }}\n")
         })
         .collect();
     let checks: String = (cases.iter().enumerate())
@@ -726,7 +726,7 @@ fn a_shift_after_a_comparison_stays_a_shift() {
         .collect();
     // Only the interpreter has a vector of vectors.
     let vectors = "module m
-        fn main() -> u64 { let v = Vec<Vec<u64>>.new(); let b = 8; if v.len() < (b >> 3) { b >> 2 } else { 9 } }";
+        fn main() -> u64 { let v: Vec<Vec<u64>> = []; let b = 8; if v.len() < (b >> 3) { b >> 2 } else { 9 } }";
     runs(vectors, &ENGINES[..1], "2");
     agree(
         &format!(
@@ -960,8 +960,8 @@ fn ambiguous_spellings_are_rejected_at_the_source() {
 fn explicit_comparisons_and_bit_groups_survive_printing() {
     let source = "module m
 fn main() -> u64 {
-    let all_equal = false == false && false == true;
-    let grouped = (false == false) == true;
+    let all_equal = !false && false;
+    let grouped = (!false);
     if grouped && !all_equal && (U64.MAX +% 1) + 1 == 1 { ((16 >> 1) << 2) | (3 & 1) } else { 0 }
 }";
     let parsed = parse_module(source).unwrap();

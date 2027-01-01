@@ -7,17 +7,17 @@ fn fingerprint(input: Vec<u8>) -> u64 {
     let mut state: u64 = 0xFFFFFFFF;
     let mut offset: u64 = 0;
     while offset < input.len() {
-        state = state ^ input.get(offset);
+        state ^= input[offset];
         let mut round: u64 = 0;
         while round < 8 {
             if (state & 1) == 1 {
                 state = (state >> 1) ^ 0xEDB88320;
             } else {
-                state = state >> 1;
+                state >>= 1;
             }
-            round = round + 1;
+            round += 1;
         }
-        offset = offset + 1;
+        offset += 1;
     }
     state ^ 0xFFFFFFFF
 }
@@ -35,41 +35,41 @@ fn armor(data: Vec<u8>) -> str {
     let mut text = StrBuf.with_capacity(((size + 2) / 3) * 4);
     let mut pos: u64 = 0;
     while pos + 3 <= size {
-        let a: u64 = data.get(pos);
-        let b: u64 = data.get(pos + 1);
-        let c: u64 = data.get(pos + 2);
+        let a: u64 = data[pos];
+        let b: u64 = data[pos + 1];
+        let c: u64 = data[pos + 2];
         let first: u64 = (a >> 2) & 0x3F;
         let second: u64 = ((a & 0x03) << 4) | ((b >> 4) & 0x0F);
         let third: u64 = ((b & 0x0F) << 2) | ((c >> 6) & 0x03);
         let fourth: u64 = c & 0x3F;
-        text.push_byte(Str.byte_at(symbols, first));
-        text.push_byte(Str.byte_at(symbols, second));
-        text.push_byte(Str.byte_at(symbols, third));
-        text.push_byte(Str.byte_at(symbols, fourth));
-        pos = pos + 3;
+        text.push_byte(symbols.byte_at_or(first, 0));
+        text.push_byte(symbols.byte_at_or(second, 0));
+        text.push_byte(symbols.byte_at_or(third, 0));
+        text.push_byte(symbols.byte_at_or(fourth, 0));
+        pos += 3;
     }
     let left: u64 = size - pos;
     if left == 1 {
-        let a: u64 = data.get(pos);
+        let a: u64 = data[pos];
         let first: u64 = (a >> 2) & 0x3F;
         let second: u64 = (a & 0x03) << 4;
-        text.push_byte(Str.byte_at(symbols, first));
-        text.push_byte(Str.byte_at(symbols, second));
+        text.push_byte(symbols.byte_at_or(first, 0));
+        text.push_byte(symbols.byte_at_or(second, 0));
         text.push_str("==");
     } else {
         if left == 2 {
-            let a: u64 = data.get(pos);
-            let b: u64 = data.get(pos + 1);
+            let a: u64 = data[pos];
+            let b: u64 = data[pos + 1];
             let first: u64 = (a >> 2) & 0x3F;
             let second: u64 = ((a & 0x03) << 4) | ((b >> 4) & 0x0F);
             let third: u64 = (b & 0x0F) << 2;
-            text.push_byte(Str.byte_at(symbols, first));
-            text.push_byte(Str.byte_at(symbols, second));
-            text.push_byte(Str.byte_at(symbols, third));
+            text.push_byte(symbols.byte_at_or(first, 0));
+            text.push_byte(symbols.byte_at_or(second, 0));
+            text.push_byte(symbols.byte_at_or(third, 0));
             text.push_str("=");
         }
     }
-    Str.slice(text.as_str(), 0, text.len())
+    text.as_str().slice(0, text.len())
 }
 "#;
 
@@ -147,11 +147,11 @@ fn changed_alphabet_groups_and_tails_keep_the_loop() {
 fn fast_handles_empty_input_complete_groups_and_binary_tails() {
     let main = r#"
 fn matches(v: Vec<u8>, ieee: u64, cast: u64, encoded: str) -> bool {
-    fingerprint(v) == ieee && tag(v) == cast && Str.eq(armor(v), encoded)
+    fingerprint(v) == ieee && tag(v) == cast && armor(v) == encoded
 }
 
 fn main() -> u64 {
-    let mut v = Vec.new_u8();
+    let mut v: Vec<u8> = [];
     if !matches(v, 0, 0, "") { return 1; }
     for digit in 49..58 { v.push(digit); }
     if !matches(v, 0xCBF43926, 0xE3069283, "MTIzNDU2Nzg5") { return 2; }

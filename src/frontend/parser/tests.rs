@@ -37,10 +37,10 @@ fn vector_types_require_an_element_and_print_it_even_inside_generic_arguments() 
     let module = parse_module(
         "module vectors
          fn f(v: Vec<u64>, x: Boxed<Vec<u64>>) -> Vec<Vec<u64>> {
-             let a: Vec<i64> = Vec.new();
+             let a: Vec<i64> = [];
              let b = new Boxed<Vec<u64>>.Some { item: v };
              let c = match x { Boxed<Vec<u64>>.Empty => 1, _ => 0 };
-             Vec<Vec<u64>>.new()
+             []
          }",
     )
     .unwrap();
@@ -127,7 +127,7 @@ fn struct_and_variant_field_shorthand_and_control_flow_disambiguation() {
         fn for_over_struct_lit(k: u64) -> u64 {
             let mut a = 0;
             for x in new Command { id: k, from: 0, amount: 1 }.id..3 {
-                a = a + x;
+                a += x;
             }
             a
         }",

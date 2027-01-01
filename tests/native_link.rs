@@ -53,11 +53,11 @@ fn fast_links_runtime_without_external_tools() {
         let source = format!(
             "module demo
             fn main() -> u64 {{
-                let mut v = Vec.new();
+                let mut v: Vec<u64> = [];
                 v.push({value});
-                let mut m = Map.new();
-                m.set(7, v.get(0));
-                m.get(7) + 2
+                let mut m = Map<u64, u64>.new();
+                m[7] = v[0];
+                m.get_or(7, 0) + 2
             }}"
         );
         let built = build_fast(&root, &tmp, &source, &[]);
@@ -101,19 +101,19 @@ fn fast_linked_runtime_grows_when_json_is_used() {
     let small = build(
         "module demo
         fn main() -> u64 {
-            let mut v = Vec.new();
+            let mut v: Vec<u64> = [];
             v.push(40);
-            v.get(0)
+            v[0]
         }",
         40,
     );
     let with_json = build(
         r#"module demo
         fn main() -> u64 {
-            let mut v = Vec.new();
+            let mut v: Vec<u64> = [];
             v.push(40);
             let doc = Json.parse("{\"n\":2}");
-            v.get(0) + sanitize(doc.get_u64("n"))
+            v[0] + sanitize(doc.get_u64("n"))
         }"#,
         42,
     );
@@ -166,10 +166,10 @@ fn fast_links_runtime_and_c_externs_with_repeated_objects_or_libraries() {
         extern fn ax_scale(x: u64, y: u64) -> u64;
         extern fn ax_offset() -> u64;
         fn main() -> u64 uses { Ffi } {
-            let mut v = Vec.new();
+            let mut v: Vec<u64> = [];
             v.push(4294967316);
             let offset = sanitize(ax_offset());
-            sanitize(ax_scale(v.get(0), offset))
+            sanitize(ax_scale(v[0], offset))
         }",
     )
     .unwrap();
@@ -287,9 +287,9 @@ fn fast_console_prints_values_without_debug_map_helpers() {
     let root = test_dir("console");
     let source = "module demo
         fn main() -> u64 uses { Console } {
-            let mut m = Map.new();
-            m.set(7, 42);
-            Console.print(m.get(7));
+            let mut m = Map<u64, u64>.new();
+            m[7] = 42;
+            Console.print(m.get_or(7, 0));
             Console.print(1.5);
             42
         }";
@@ -308,7 +308,7 @@ fn fast_run_executes_bare_output_name_in_working_directory() {
     fs::write(
         root.join("main.ax"),
         "module demo
-        fn main() -> u64 { let mut m = Map.new(); m.set(7, 42); m.get(7) }",
+        fn main() -> u64 { let mut m = Map<u64, u64>.new(); m[7] = 42; m.get_or(7, 0) }",
     )
     .unwrap();
     let run = Command::new(env!("CARGO_BIN_EXE_axiom"))
@@ -475,7 +475,7 @@ fn fast_timings_are_opt_in_and_report_fallback_costs() {
     let root = test_dir("build-timings");
     fs::write(
         root.join("main.ax"),
-        "module m\nfn main() -> u64 { let mut v=Vec.new(); v.push(3); v.get(0) }",
+        "module m\nfn main() -> u64 { let mut v: Vec<u64>=[]; v.push(3); v[0] }",
     )
     .unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_axiom"));

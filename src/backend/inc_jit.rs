@@ -511,7 +511,7 @@ mod mapping_tests {
     use crate::parser::parse_module;
 
     const SOURCE: &str = r#"module strings
-        fn number() -> u64 { Str.to_u64("41") }
+        fn number() -> u64 { "41".parse_u64().unwrap_or(0) }
         fn main() -> u64 { number() + 1 }"#;
 
     fn mapping(daemon: &AxiomDaemonEngine) -> Weak<Executable> {

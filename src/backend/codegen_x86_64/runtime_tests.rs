@@ -55,7 +55,7 @@ const PMOVMSKB: &[u8] = &[0x66, 0x0f, 0xd7, 0xc8];
 #[test]
 fn map_get_checks_the_full_key_and_keeps_the_runtime_fallback() {
     check_object(
-        "fn lookup(m: Map<u64, u64>, k: u64) -> u64 { m.get(k) }",
+        "fn lookup(m: Map<u64, u64>, k: u64) -> u64 { m.get_or(k, 0) }",
         &["axiom_map_get"],
         &[PCMPEQB, PMOVMSKB, &[0x48, 0x39, 0x32], CALL_REL32], // cmp [rdx], rsi
     );
@@ -73,7 +73,7 @@ fn find_byte_gets_the_length_before_scanning_with_sse2() {
 #[test]
 fn parse_u64_at_accumulates_digits_inline() {
     check_object(
-        "fn digits(s: str, pos: u64) -> u64 { Str.parse_u64_at(s, pos) }",
+        "fn digits(s: str, pos: u64) -> u64 { s.parse_u64_at(pos).unwrap_or(0) }",
         &["axiom_str_len"],
         &[
             CALL_REL32,
@@ -92,17 +92,17 @@ fn jit_map_get_distinguishes_keys_with_the_same_low_word_and_tag() {
     let module = parse_module(
         "module collision
         fn main() -> u64 {
-            let mut m = Map.new();
+            let mut m = Map<u64, u64>.new();
             let key = 18266495909888;
-            m.set(0, 42);
-            let missing = m.get(key);
-            m.set(key, 11);
-            let collision = m.get(key);
-            for i in 1..256 { m.set(i, i + 1); }
-            m.set(key, 99);
-            let mut sum = missing + collision + m.get(key);
-            for i in 0..256 { sum += m.get(i); }
-            sum + m.get(5000)
+            m[0] = 42;
+            let missing = m.get_or(key, 0);
+            m[key] = 11;
+            let collision = m.get_or(key, 0);
+            for i in 1..256 { m[i] = i + 1; }
+            m[key] = 99;
+            let mut sum = missing + collision + m.get_or(key, 0);
+            for i in 0..256 { sum += m.get_or(i, 0); }
+            sum + m.get_or(5000, 0)
         }",
     )
     .unwrap();

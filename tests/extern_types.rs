@@ -92,10 +92,10 @@ fn an_extern_fn_gets_and_gives_its_c_types() {
 type Code = i32 where self != 5;
 type Half = f32;
 type Byte = u8;
-extern fn show_u(x: u64) -> unit;
-extern fn show_i(x: i64) -> unit;
-extern fn show_b(x: bool) -> unit;
-extern fn show_f(x: f64) -> unit;
+extern fn show_u(x: u64);
+extern fn show_i(x: i64);
+extern fn show_b(x: bool);
+extern fn show_f(x: f64);
 extern fn r_u8(x: i64) -> u8;
 extern fn r_u16(x: i64) -> u16;
 extern fn r_u32(x: i64) -> u32;
@@ -109,8 +109,8 @@ extern fn p_i32(x: i32) -> i64;
 extern fn p_bool(a: bool, b: bool) -> u64;
 extern fn p_f32(a: f32, b: f32) -> f64;
 extern fn alias(a: Code, b: Half, c: Byte) -> Code;
-extern fn ints(a: i32, b: u8, c: u16, d: u32, e: i32, f: u8, g: u16, h: u32, i: i32, j: u8, k: u16, l: bool, m: i64, n: u8, o: bool, p: bool, q: u32, r: i32) -> unit;
-extern fn floats(a: f32, b: i32, c: f64, d: u8, e: f32, f: f32, g: f32, h: f32, i: f32, j: f32, k: f32, l: f32, m: f64, n: f32, o: i32) -> unit;";
+extern fn ints(a: i32, b: u8, c: u16, d: u32, e: i32, f: u8, g: u16, h: u32, i: i32, j: u8, k: u16, l: bool, m: i64, n: u8, o: bool, p: bool, q: u32, r: i32);
+extern fn floats(a: f32, b: i32, c: f64, d: u8, e: f32, f: f32, g: f32, h: f32, i: f32, j: f32, k: f32, l: f32, m: f64, n: f32, o: i32);";
     const C: &str = r#"
 #define sanitize(x) (x)
 void show_u(uint64_t x) { dprintf(1, "%llu\n", (unsigned long long)x); }
@@ -173,10 +173,10 @@ extern fn bits() -> u64;
 extern fn unsigned_value() -> u64;
 extern fn signed_value() -> i64;
 extern fn last() -> u64;
-extern fn take_u8(x: u8, y: u64) -> unit;
-extern fn take_u16(x: u16, y: u64) -> unit;
-extern fn take_u32(x: u32, y: u64) -> unit;
-extern fn take_i32(x: i32, y: u64) -> unit;
+extern fn take_u8(x: u8, y: u64);
+extern fn take_u16(x: u16, y: u64);
+extern fn take_u32(x: u32, y: u64);
+extern fn take_i32(x: i32, y: u64);
 fn main() -> u64 uses { Ffi } {
     let bits = sanitize(bits());
     if bits == 8 { take_u8(sanitize(unsigned_value()), sanitize(last())); }
@@ -287,7 +287,7 @@ fn main() -> u64 uses { Ffi } { sanitize(abs(-300)) }";
 extern fn abs(x: i32) -> bool;
 fn main() -> u64 uses { Ffi } {
     let yes = sanitize(abs(-1)); let no = sanitize(abs(0));
-    if no { 1 } else { if yes { if yes == true && no == false && !no { 2 } else { 3 } } else { 4 } }
+    if no { 1 } else { if yes { if yes && !no && !no { 2 } else { 3 } } else { 4 } }
 }";
     let order = "module m
 extern fn strcasecmp(a: str, b: str) -> i32;

@@ -28,7 +28,7 @@ fn ssa_compute_kernel(n: u64, a: u64, b: u64) -> u64 {
         if mode == 42 {
             acc = acc + k1 + k2 + i;
         } else {
-            acc = acc + unused_work * 13;
+            acc += unused_work * 13;
         }
     }
     acc
@@ -39,8 +39,8 @@ fn ssa_while_vec_sum(v: Vec<u64>) -> u64 {
     let mut i: u64 = 0;
     let mut s: u64 = 0;
     while i < v.len() {
-        s = s + v.get(i);
-        i = i + 1;
+        s += v[i];
+        i += 1;
     }
     s
 }
@@ -67,7 +67,7 @@ fn run_concurrent_pipeline(iters: u64) -> u64 uses { Task } {
 
     // Main thread produces & transfers ownership via zero-copy `take`!
     for k in 0..iters {
-        let mut v = Vec.new();
+        let mut v: Vec<u64> = [];
         v.push(10);
         v.push(20);
         v.push(30);
@@ -80,7 +80,7 @@ fn run_concurrent_pipeline(iters: u64) -> u64 uses { Task } {
 
     let mut total: f64 = 0.0;
     for _k in 0..iters {
-        total = total + ch_out.recv(); // 6.0 + 2.5 = 8.5 per iter
+        total += ch_out.recv(); // 6.0 + 2.5 = 8.5 per iter
     }
     Task.join_all();
     // 50 * 8.5 = 425.0
@@ -93,14 +93,14 @@ fn run_concurrent_pipeline(iters: u64) -> u64 uses { Task } {
 
 fn run_generic_maps() -> u64 {
     let mut prices = Map<str, f64>.new();
-    prices.set("gpu", 199.5);
-    prices.set("cpu", 100.5);
+    prices["gpu"] = 199.5;
+    prices["cpu"] = 100.5;
     let mut labels = Map<u64, str>.new();
-    labels.set(7, "axiom-ssa");
+    labels[7] = "axiom-ssa";
     let mut removed: bool = prices.remove("cpu");
-    let p_gpu: f64 = prices.get("gpu");
-    let lbl: str = labels.get(7);
-    if removed && prices.len() == 1 && p_gpu > 199.4 && p_gpu < 199.6 && Str.eq(lbl, "axiom-ssa") {
+    let p_gpu: f64 = prices.get_or("gpu", 0.0);
+    let lbl: str = labels.get_or(7, "");
+    if removed && prices.len() == 1 && p_gpu > 199.4 && p_gpu < 199.6 && lbl == "axiom-ssa" {
         500
     } else {
         0

@@ -71,7 +71,7 @@ fn wide_rows_and_column_operations_without_external_tools() {
             let second = Rows.insert(22, "b", false, -3, 0.5, 16, 17, 18, 19, 20);
             Rows.reserve(32);
             if Rows.len() != 2 || Rows[first].id != 11 || Rows[second].id != 22 { return 2; }
-            if Str.len(Rows[first].title) != 5 || !Rows[first].active { return 3; }
+            if Rows[first].title.len() != 5 || !Rows[first].active { return 3; }
             if Rows[first].amount != -17 || Rows[first].rate != 2.5 { return 4; }
             if Rows[first].a != 6 || Rows[first].b != 7 || Rows[first].c != 8 { return 5; }
             if Rows[first].d != 9 || Rows[first].total != 10 || Rows[second].total != 20 { return 6; }
@@ -80,7 +80,7 @@ fn wide_rows_and_column_operations_without_external_tools() {
             Rows[second].amount = -31;
             Rows[second].rate = 3.25;
             Rows[second].total = Rows[first].total + 1;
-            if Str.len(Rows[second].title) != 4 || !Rows[second].active { return 7; }
+            if Rows[second].title.len() != 4 || !Rows[second].active { return 7; }
             if Rows[second].amount != -31 || Rows[second].rate != 3.25 { return 8; }
             if Rows.sum(total) != 21 { return 9; }
 
@@ -157,7 +157,7 @@ fn table_columns_of_every_type_keep_their_values_as_they_grow() {
         fn main() -> u64 uses { Row } {
             for _i in 0..3000 { let _k = Row.insert(0.25); }
             let mut x = 0.0;
-            for i in 0..3000 { x = x + Row[i].x; }
+            for i in 0..3000 { x += Row[i].x; }
             Row[2999].x = 2.5;
             if x == 750.0 && Row[2999].x == 2.5 && Row[2998].x == 0.25 { 42 } else { 1 }
         }";
@@ -338,7 +338,7 @@ const ROUTE_INSERT: &str = r#"module route_insert
         r.route_fn("GET", "/add/:id", respond);
         let port = r.serve(0);
         let reply = sanitize(Net.http_get("127.0.0.1", port, "/add/1"));
-        if Str.eq(reply, "inserted") && Rows.len() == 1 { 42 } else { 0 }
+        if reply == "inserted" && Rows.len() == 1 { 42 } else { 0 }
     }"#;
 
 const ROUTE_LOOKUP: &str = r#"module route_lookup
@@ -351,7 +351,7 @@ const ROUTE_LOOKUP: &str = r#"module route_lookup
         r.route_fn("GET", "/name/:id", respond);
         let port = r.serve(0);
         let reply = sanitize(Net.http_get("127.0.0.1", port, "/name/0"));
-        if Str.eq(reply, "axiom") { 42 } else { 0 }
+        if reply == "axiom" { 42 } else { 0 }
     }"#;
 
 #[test]

@@ -113,9 +113,9 @@ fn checked_faults_survive_ssa_control_flow_and_full_ssa() {
         }
         fn unused(x: u64) -> u64 { let y = x + 1; 42 }
         fn from_vec(a: u64, b: u64) -> u64 {
-            let mut v = Vec.new();
+            let mut v: Vec<u64> = [];
             v.push(a);
-            v.get(0) * b
+            v[0] * b
         }
         fn accumulate(x: u64) -> u64 {
             let mut n = x;
@@ -177,7 +177,7 @@ fn wasm_select_reduction_uses_simd_only_for_wrapping_arithmetic() {
         fn total(n: u64) -> u64 {
             let mut v = Vec.with_capacity(n);
             for i in 0..n { v.push(18446744073709551615); }
-            return v.filter(|x| (x & 1) == 1).map(|x| x +% 1).fold(0, |acc, x| acc +% x);
+            v.filter(|x| (x & 1) == 1).map(|x| x +% 1).fold(0, |acc, x| acc +% x)
         }
     "#;
     let wrapping = emit_wasm_module(&parse_module(source).unwrap(), &Default::default()).unwrap();
@@ -225,9 +225,9 @@ fn wasm_vectorizes_an_unfiltered_affine_sum_only_when_the_map_is_safe() {
 #[test]
 fn wasm_allocations_past_4gib_trap_instead_of_wrapping() {
     let heap_wrap = r#"module heap_wrap
-fn scratch(cap: u64, i: u64) -> u64 { let mut v = Vec.with_capacity(cap); v.push(i); v.get(0) }
+fn scratch(cap: u64, i: u64) -> u64 { let mut v = Vec.with_capacity(cap); v.push(i); v[0] }
 fn run(cap: u64) -> u64 {
-    let mut keep = Vec.new();
+    let mut keep: Vec<u64> = [];
     for i in 0..32 { keep.push(1000 + i); }
     let mut s: u64 = 0;
     for i in 0..34 { s += scratch(cap, i); }
@@ -239,7 +239,7 @@ fn hold(n: u64, cap: u64) -> u64 {
     let mut v = Vec.with_capacity(cap);
     v.push(n);
     if n == 0 { return 0; }
-    hold(n - 1, cap) + v.get(0)
+    hold(n - 1, cap) + v[0]
 }
 fn main() -> u64 { run(16777212) }
 "#;
@@ -263,14 +263,14 @@ fn run(n: u64) -> u64 {
     let mut b = Vec.with_capacity(4);
     a.push(100); a.push(200);
     b.push(1);
-    b.get(0) * 1000 + a.get(0) + a.len()
+    b[0] * 1000 + a[0] + a.len()
 }
 fn main() -> u64 {
     let mut a = Vec.with_capacity(536870912);
     let mut b = Vec.with_capacity(4);
     a.push(100); a.push(200);
     b.push(1);
-    b.get(0) * 1000 + a.get(0) + a.len()
+    b[0] * 1000 + a[0] + a.len()
 }
 "#;
     let wasm = emit_wasm_module(&parse_module(vec_cap).unwrap(), &Default::default()).unwrap();
@@ -293,7 +293,7 @@ fn cap(n: u64) -> u64 {
     c.push_str("AAAAAAAA");
     for i in 0..40 { b.push_byte(66); }
     let s = c.as_str();
-    Str.count_byte(s, 65) * 100 + b.len()
+    s.count_byte(65) * 100 + b.len()
 }
 fn main() -> u64 { cap(4294967290) }
 "#;

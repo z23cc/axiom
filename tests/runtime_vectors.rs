@@ -9,19 +9,19 @@ fn interpreter_slices_clamp_bounds_and_copy_into_writable_vectors() {
         let source = format!(
             "module slices
             fn main() -> u64 {{
-                let empty = Vec<u64>.new();
+                let empty: Vec<u64> = [];
                 if empty.slice(0, 9).len() != 0 {{ return 1; }}
                 let v = {input};
                 if v.slice(2, 2).len() != 0 {{ return 2; }}
                 if v.slice(3, 1).len() != 0 {{ return 3; }}
                 if v.slice(8, 9).len() != 0 {{ return 4; }}
                 let mut tail = v.slice(1, 9);
-                if tail.len() != 3 || tail.get(0) != 11 || tail.get(2) != 13 {{ return 5; }}
-                tail.set(0, 42);
+                if tail.len() != 3 || tail[0] != 11 || tail[2] != 13 {{ return 5; }}
+                tail[0] = 42;
                 tail.push(99);
-                if tail.get(0) != 42 || tail.get(1) != 12 || tail.get(3) != 99 {{ return 6; }}
-                if v.len() != 4 || v.get(0) != 10 || v.get(1) != 11 {{ return 7; }}
-                if v.get(2) != 12 || v.get(3) != 13 {{ return 8; }}
+                if tail[0] != 42 || tail[1] != 12 || tail[3] != 99 {{ return 6; }}
+                if v.len() != 4 || v[0] != 10 || v[1] != 11 {{ return 7; }}
+                if v[2] != 12 || v[3] != 13 {{ return 8; }}
                 0
             }}"
         );
@@ -81,13 +81,13 @@ fn alias_writes_change_the_live_vector_but_preserve_iteration_values_and_length(
             let mut seen = 0;
             for item in values {
                 if item == 1 {
-                    alias.set(1, 8);
+                    alias[1] = 8;
                     alias.push(4);
-                    if values.get(1) != 8 || values.len() != 4 { return 0; }
+                    if values[1] != 8 || values.len() != 4 { return 0; }
                 }
                 seen = seen * 10 + item;
             }
-            if values.get(1) != 8 || values.get(3) != 4 { return 0; }
+            if values[1] != 8 || values[3] != 4 { return 0; }
             seen
         }"#;
     let module = parse_module(source).unwrap();
@@ -107,7 +107,7 @@ fn nested_loops_snapshot_the_same_vector_at_each_loop_entry() {
             for x in values {
                 outer = outer * 10 + x;
                 if x == 1 {
-                    values.set(1, 4);
+                    values[1] = 4;
                     for y in values {
                         inner = inner * 10 + y;
                         if y == 1 {
@@ -118,7 +118,7 @@ fn nested_loops_snapshot_the_same_vector_at_each_loop_entry() {
                 }
             }
             if inner != 143 { return 1; }
-            if values.len() != 1 || values.get(0) != 9 { return 2; }
+            if values.len() != 1 || values[0] != 9 { return 2; }
             outer
         }"#;
     let module = parse_module(source).unwrap();

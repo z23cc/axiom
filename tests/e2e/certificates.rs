@@ -106,7 +106,7 @@ fn main() -> u64
 
     // 2. Autonomous AI Verification Loop (`run_verify_loop`):
     //    Input has AI syntax slip (`module ...;`), `?synth` hole, contracts, and `test` block!
-    let messy_ai_src = r#"module v18_loop_demo;
+    let messy_ai_src = r#"module v18_loop_demo
 
 fn sat_sub(a: u64, b: u64) -> u64
     ensures |r| { r <= a }
@@ -141,13 +141,13 @@ fn xor_mix(n: u64) -> u64 {
     let mut h: u64 = 0;
     for i in 0..n {
         // Hash mixing intentionally discards high product bits.
-        h = h ^ ((i *% 2654435761) ^ (i >> 3));
+        h ^= ((i *% 2654435761) ^ (i >> 3));
     }
     h
 }
 
 fn vec_stream_sum(n: u64) -> u64 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     for i in 0..n {
         v.push(i * 3 + 7);
     }

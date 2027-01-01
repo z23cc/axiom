@@ -59,15 +59,15 @@ enum Option<T> {
 impl<T> Option<T> {
     fn unwrap_or(self, def: T) -> T {
         match self {
-            Option<T>.Some as s => s.val,
-            Option<T>.None => def,
+            Some(s) => s,
+            None => def,
         }
     }
 
     fn is_some(self) -> bool {
         match self {
-            Option<T>.Some as _s => true,
-            Option<T>.None => false,
+            Some(_s) => true,
+            None => false,
         }
     }
 }
@@ -80,8 +80,8 @@ enum Result<T, E> {
 impl<T, E> Result<T, E> {
     fn unwrap_or(self, def: T) -> T {
         match self {
-            Result<T, E>.Ok as ok => ok.val,
-            Result<T, E>.Err as _e => def,
+            Ok(ok) => ok,
+            Err(_e) => def,
         }
     }
 }
@@ -92,7 +92,7 @@ fn pick_opt<T>(o: Option<T>, fallback: T) -> T {
 
 // Cross-function zero-copy MVS `take` ownership pipeline for `Vec`!
 fn make_vec(n: u64) -> Vec<u64> {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     for i in 0..n {
         v.push(i + 1);
     }
@@ -125,7 +125,7 @@ struct Particle {
 }
 
 fn make_particles(n: u64) -> Vec<Particle> {
-    let mut ps: Vec<Particle> = Vec<Particle>.new();
+    let mut ps: Vec<Particle> = [];
     for i in 0..n {
         ps.push(new Particle {
             id: i + 1,
@@ -155,7 +155,7 @@ fn sum_energy(ps: Vec<Particle>) -> f64 {
 fn consume_particles(take ps: Vec<Particle>) -> u64 {
     let mut ids: u64 = 0;
     for p in ps {
-        ids = ids + p.id;
+        ids += p.id;
     }
     let y0: f64 = ps[0].pos.y;
     if y0 > 2.4 && y0 < 2.6 { ids } else { 0 }
@@ -169,7 +169,7 @@ fn main() -> u64 uses { Mem } {
 
     // 2. Generic `impl<T> Option<T>` / `impl<T, E> Result<T, E>` + Generic Fn over Generic ADTs
     let o1: Option<u64> = new Option<u64>.Some { val: 40 };
-    let o2: Option<u64> = Option<u64>.None;
+    let o2: Option<u64> = None;
     let r1: Result<u64, u64> = new Result<u64, u64>.Ok { val: 60 };
     let r2: Result<u64, u64> = new Result<u64, u64>.Err { err: 9 };
     let has1: u64 = if o1.is_some() { 1 } else { 0 };
@@ -182,7 +182,7 @@ fn main() -> u64 uses { Mem } {
         let mut v = make_vec(4); // 1+2+3+4 = 10
         append_bonus(mut v, 5);  // +5 = 15
         let v2 = transform_owned(take v, 5); // +5 = 20 (ZERO COPY MOVE!)
-        vec_cs = vec_cs + consume_vec(take v2); // auto-dropped inside consume_vec!
+        vec_cs += consume_vec(take v2); // auto-dropped inside consume_vec!
     }
     let live1: u64 = Mem.live_allocs();
     let move_ok: u64 = if live1 == live0 && vec_cs == 4000 { 1000 } else { 0 };
@@ -196,7 +196,7 @@ fn main() -> u64 uses { Mem } {
         let en: f64 = sum_energy(ps);
         let id_sum: u64 = consume_particles(take ps);  // ids 1+2+3+4 = 10, all 4 SoA cols auto-dropped!
         if en > 20.4 && en < 20.6 && id_sum == 10 {
-            part_ok_cnt = part_ok_cnt + 1;
+            part_ok_cnt += 1;
         }
     }
     let live3: u64 = Mem.live_allocs();

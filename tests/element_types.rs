@@ -89,7 +89,7 @@ fn an_element_equals_a_value_of_its_type() {
     ] {
         let source = format!(
             "fn flags() -> Vec<bool> {{
-    let mut v = Vec<bool>.new(); v.push(true); v.push(false); v
+    let mut v: Vec<bool> = []; v.push(true); v.push(false); v
 }}
 fn main() -> u64 {{ {body} }}"
         );
@@ -222,8 +222,8 @@ fn a_literal_has_the_type_of_its_place_on_every_engine() {
     );
     // Only the interpreter runs a vector of vectors.
     let nested = "module m
-         fn f(v: Vec<Vec<str>>) -> u64 { v.get(1).get(0).len() }
-         fn g(v: Vec<Vec<f64>>) -> u64 { if v.get(1).get(0) == 2.0 { 1 } else { 0 } }
+         fn f(v: Vec<Vec<str>>) -> u64 { v[1][0].len() }
+         fn g(v: Vec<Vec<f64>>) -> u64 { if v[1][0] == 2.0 { 1 } else { 0 } }
          fn main() -> u64 { f([[\"a\"], [\"bcd\"]]) * 10 + g([[1], [2, 3]]) }";
     runs(nested, &[&["run"]], "31");
 }
@@ -332,7 +332,7 @@ fn a_label_does_not_get_lost_in_a_vector() {
     for ty in ["Tainted<u64>", "Secret<alice, u64>"] {
         let source = format!(
             "module m
-             fn f(x: {ty}) -> u64 {{ let mut v = Vec.new(); v.push(x); v[0] }}
+             fn f(x: {ty}) -> u64 {{ let mut v: Vec<u64> = []; v.push(x); v[0] }}
              fn main() -> u64 {{ 3 }}"
         );
         refused(&source, "TYPE_MISMATCH");
@@ -510,11 +510,11 @@ fn every_vector_checks_its_index() {
 #[test]
 fn a_generic_function_can_fill_a_vector() {
     let source = r#"module m
-        fn all<T>(x: T) -> Vec<T> { let mut v = Vec<T>.new(); v.push(x); v.push(x); v }
+        fn all<T>(x: T) -> Vec<T> { let mut v: Vec<T> = []; v.push(x); v.push(x); v }
         fn word<T>(x: T) -> u64 { let mut v = Vec.new(); v.push(x); v[0] }
         fn main() -> u64 {
             let s = all("abc"); let f = all(2.5);
-            if f[1] == 2.5 { Str.len(s[1]) * 10 + word(6) } else { 0 }
+            if f[1] == 2.5 { s[1].len() * 10 + word(6) } else { 0 }
         }"#;
     runs(source, ENGINES, "36");
     runs(source, &[LLVM], "36");

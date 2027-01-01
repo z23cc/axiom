@@ -153,11 +153,11 @@ fn generic_arguments_from_fields_and_methods() {
             -3,
         ),
         (
-            "struct P { a: i64 }\ntrait D { fn delta(self) -> i64; }\nimpl D for P { fn delta(self) -> i64 { return self.a; } }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let p = new P { a: -7 }; half(p.delta()) }",
+            "struct P { a: i64 }\ntrait D { fn delta(self) -> i64; }\nimpl D for P { fn delta(self) -> i64 { self.a } }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let p = new P { a: -7 }; half(p.delta()) }",
             -3,
         ),
         (
-            "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let mut m = Map<u64, i64>.new(); m.set(1, -7); half(m.get(1)) }",
+            "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let mut m = Map<u64, i64>.new(); m[1] = -7; half(m.get_or(1, 0)) }",
             -3,
         ),
     ] {
@@ -175,7 +175,7 @@ fn generic_calls_keep_signed_arithmetic() {
             -1,
         ),
         (
-            "fn halve<T>(mut a: T) { a = a / 2; }\nfn main() -> i64 { let mut n = if false { 0 } else { -7 }; halve(mut n); n }",
+            "fn halve<T>(mut a: T) { a /= 2; }\nfn main() -> i64 { let mut n = if false { 0 } else { -7 }; halve(mut n); n }",
             -3,
         ),
         (
@@ -205,7 +205,7 @@ fn generic_calls_in_nested_expressions_and_blocks() {
             -3,
         ),
         (
-            "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> u64 { let mut v = Vec.new(); v.push(8); let mut r = 0; for x in v { r = half(x); } r }",
+            "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> u64 { let mut v: Vec<u64> = []; v.push(8); let mut r = 0; for x in v { r = half(x); } r }",
             4,
         ),
         (
@@ -243,7 +243,7 @@ fn refinement_aliases_lower_through_generics_and_containers() {
             -3,
         ),
         (
-            "type Age = i64 where self >= -100;\nfn main() -> i64 { let mut m = Map<u64, Age>.new(); m.set(1, -7); m.get(1) / 2 }",
+            "type Age = i64 where self >= -100;\nfn main() -> i64 { let mut m = Map<u64, Age>.new(); m[1] = -7; m.get_or(1, 0) / 2 }",
             -3,
         ),
         (
@@ -296,7 +296,7 @@ fn generic_calls_with_closures_use_the_types_of_the_arguments() {
 #[test]
 fn generic_vector_return_requires_ownership_transfer() {
     let borrowed = "fn id<T>(x: T) -> T { x }
-        fn main() -> u64 { let mut v = Vec.new(); v.push(7); let w = id(v); v.get(0) }";
+        fn main() -> u64 { let mut v: Vec<u64> = []; v.push(7); let w = id(v); v[0] }";
     run_expect(
         borrowed,
         Err("MVS_BORROW_ESCAPE_RETURN"),
@@ -307,7 +307,7 @@ fn generic_vector_return_requires_ownership_transfer() {
     let owned = "fn id<T>(take x: T) -> T { x }
         fn main() -> u64 {
             let mut s: u64 = 0;
-            for i in 0..1000 { let mut v = Vec.new(); v.push(i); let w = id(take v); s += w.get(0); }
+            for i in 0..1000 { let mut v: Vec<u64> = []; v.push(i); let w = id(take v); s += w[0]; }
             s
         }";
     check_all(owned, 499500);
@@ -357,7 +357,7 @@ fn generic_type_arguments_use_alias_targets() {
 fn channel_receive_returns_a_struct_by_value() {
     for mk in [
         "fn mk(x: Q) -> Q uses { Task } { let v = Channel<Q>.new(); v.send(x); v.recv() }",
-        "fn mk(x: Q) -> Q uses { Task } { let v = Channel<Q>.new(); v.send(x); return v.recv(); }",
+        "fn mk(x: Q) -> Q uses { Task } { let v = Channel<Q>.new(); v.send(x); v.recv() }",
         "fn mk<T>(x: T) -> T uses { Task } { let v = Channel<T>.new(); v.send(x); v.recv() }",
     ] {
         let source = format!(
@@ -602,14 +602,14 @@ fn power_of_two_division_and_remainder_preserve_signedness() {
 #[test]
 fn signed_container_values() {
     for source in [
-        "fn main() -> u64 { let mut m: Map<u64, i64> = Map.new(); m.set(0, -7); if m.get(0) < 0 { 1 } else { 0 } }",
-        "fn main() -> u64 { let m: Map<u64, i64> = Map.new(); let v = m.get(3); if v -% 1 < 0 { 1 } else { 0 } }",
-        r#"fn main() -> u64 { let mut m: Map<str, i64> = Map<str, i64>.new(); m.set("key", 0); if m.get("key") -% 1 < 0 { 1 } else { 0 } }"#,
+        "fn main() -> u64 { let mut m: Map<u64, i64> = Map<u64, i64>.new(); m[0] = -7; if m.get_or(0, 0) < 0 { 1 } else { 0 } }",
+        "fn main() -> u64 { let m: Map<u64, i64> = Map<u64, i64>.new(); let v = m.get_or(3, 0); if v -% 1 < 0 { 1 } else { 0 } }",
+        r#"fn main() -> u64 { let mut m: Map<str, i64> = Map<str, i64>.new(); m["key"] = 0; if m.get_or("key", 0) -% 1 < 0 { 1 } else { 0 } }"#,
         "fn main() -> u64 uses { Task } { let ch: Channel<i64> = Channel.new(); ch.send(0); if ch.recv() -% 1 < 0 { 1 } else { 0 } }",
-        "fn main() -> u64 { let w: Vec<i64> = [-4, -5]; if w[0] < 0 && w.get(0) / 2 == -2 { 1 } else { 0 } }",
+        "fn main() -> u64 { let w: Vec<i64> = [-4, -5]; if w[0] < 0 && w[0] / 2 == -2 { 1 } else { 0 } }",
         "fn below(w: Vec<i64>) -> u64 { let mut n = 0; for x in w { if x < 0 { n += 1; } } n }\nfn main() -> u64 { below([-4, 5]) }",
         "fn make() -> Vec<i64> { [-4, 5] }\nfn main() -> u64 { let w = make(); if w[0] / 2 == -2 { 1 } else { 0 } }",
-        "struct B { w: Vec<i64> }\nfn main() -> u64 { let b = new B { w: [-4, 5] }; if b.w.get(0) < 0 { 1 } else { 0 } }",
+        "struct B { w: Vec<i64> }\nfn main() -> u64 { let b = new B { w: [-4, 5] }; if b.w[0] < 0 { 1 } else { 0 } }",
     ] {
         check(source, 1);
     }
@@ -662,7 +662,7 @@ fn signed_vec_explicit_annotations_control_element_sign() {
 fn signed_container_reads_survive_reassignment_and_mut_calls() {
     for (source, expected) in [
         (
-            "fn main() -> i64 { let mut m = Map<u64,i64>.new(); m.set(0, 0); let mut best = m.get(0); let mut i = 0; while i < 3 { let d: i64 = -5; if d < best { best = d; } i = i + 1; } best / 2 }",
+            "fn main() -> i64 { let mut m = Map<u64,i64>.new(); m[0] = 0; let mut best = m.get_or(0, 0); let mut i = 0; while i < 3 { let d: i64 = -5; if d < best { best = d; } i += 1; } best / 2 }",
             -2,
         ),
         (
@@ -670,15 +670,15 @@ fn signed_container_reads_survive_reassignment_and_mut_calls() {
             -2,
         ),
         (
-            "fn main() -> i64 { let mut m: Map<u64,i64> = Map.new(); m.set(0, 3); m = Map.new(); m.set(0, 0); let mut b = m.get(0); let d: i64 = -5; b = d; b / 2 }",
+            "fn main() -> i64 { let mut m: Map<u64,i64> = Map<u64, i64>.new(); m[0] = 3; m = Map<u64, i64>.new(); m[0] = 0; let mut b = m.get_or(0, 0); let d: i64 = -5; b = d; b / 2 }",
             -2,
         ),
         (
-            "fn low(mut b: i64) { b = -5; }\nfn main() -> i64 { let mut m = Map<u64,i64>.new(); m.set(0, 0); let mut b = m.get(0); low(mut b); b / 2 }",
+            "fn low(mut b: i64) { b = -5; }\nfn main() -> i64 { let mut m = Map<u64,i64>.new(); m[0] = 0; let mut b = m.get_or(0, 0); low(mut b); b / 2 }",
             -2,
         ),
         (
-            "fn main() -> i64 { let mut m = Map<u64,i64>.new(); m.set(0, 0); m.get(0) - 1 }",
+            "fn main() -> i64 { let mut m = Map<u64,i64>.new(); m[0] = 0; m.get_or(0, 0) - 1 }",
             -1,
         ),
     ] {
@@ -858,7 +858,7 @@ fn signed_table_column_after_update_and_add_all() {
     let source = "table T { x: i64 }
         fn main() -> u64 uses { T } {
             let k = T.insert(-3);
-            T[k].x = T[k].x -% 2;
+            T[k].x -%= 2;
             T.add_all(x, 1);
             if T[k].x < 0 && T[k].x == -4 { 1 } else { 0 }
         }";
@@ -944,7 +944,7 @@ fn signed_ssa_constants_and_loop_values() {
             0,
         ),
         (
-            "fn main() -> u64 { let mut x: i64 = 3; for i in 0..4 { x = x -% 1; } if x < 0 { 1 } else { 0 } }",
+            "fn main() -> u64 { let mut x: i64 = 3; for i in 0..4 { x -%= 1; } if x < 0 { 1 } else { 0 } }",
             1,
         ),
         ("fn main() -> i64 { let x: i64 = -7; x >> 1 }", -4),
@@ -1028,7 +1028,7 @@ fn smt_does_not_assume_signed_reads_are_nonnegative() {
         "table T { v: i64 }
          fn f(k: Key<T>) -> i64 uses { T } ensures |r| { r >= 0 } { T[k].v }",
         "fn f() -> i64 ensures |r| { r >= 0 } {
-             let mut m: Map<u64, i64> = Map<u64, i64>.new(); m.set(1, -5); m.get(1)
+             let mut m: Map<u64, i64> = Map<u64, i64>.new(); m[1] = -5; m.get_or(1, 0)
          }",
     ] {
         assert_contract(source, VerifyStatus::ProofFailed);
@@ -1073,7 +1073,7 @@ fn smt_rejects_claims_invalidated_by_signed_overflow() {
              let a = ng(m - 1);
              n - 5
          }
-         fn main() -> u64 { let mut v = Vec.new(); v.push(3); f(v.get(0)) }",
+         fn main() -> u64 { let mut v: Vec<u64> = []; v.push(3); f(v[0]) }",
     ] {
         assert_contract(source, VerifyStatus::ProofFailed);
     }
@@ -1113,21 +1113,21 @@ fn smt_wraps_signed_elements_stored_in_unsigned_vectors() {
     for (wrong, right) in [
         (
             "fn f(x: i64) -> u64 requires { x < 0 } ensures |r| { r == 77 } {
-                 let mut v: Vec<u64> = Vec.new(); v.push(x); v.get(0)
+                 let mut v: Vec<u64> = []; v.push(x); v[0]
              }",
             "fn f(x: i64) -> u64 requires { x == -3 } ensures |r| { r == 18446744073709551613 } {
-                 let mut v: Vec<u64> = Vec.new(); v.push(x); v.get(0)
+                 let mut v: Vec<u64> = []; v.push(x); v[0]
              }",
         ),
         (
             "fn f(mut v: Vec<u64>, x: i64, a: u64, b: u64) -> u64
                  requires { x < 0, v.len() == 2 } {
-                 v.set(0, x); let y = v.get(0); a - b
+                 v[0] = x; let y = v[0]; a - b
              }",
             "fn f(mut v: Vec<u64>, x: i64, a: u64, b: u64) -> u64
                  requires { x == -1, v.len() == 2, a >= b }
-                 ensures |r| { v.get(0) == 18446744073709551615, r == a - b } {
-                 v.set(0, x); let y = v.get(0); a - b
+                 ensures |r| { v[0] == 18446744073709551615, r == a - b } {
+                 v[0] = x; let y = v[0]; a - b
              }",
         ),
         (

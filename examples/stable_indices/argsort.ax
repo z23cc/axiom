@@ -3,12 +3,12 @@ pure module stable_indices
 fn argsort(v: Vec<u64>, key: u64) -> Vec<u64>
     ensures |r| {
         r.len() == v.len(),
-        Range.new(0, r.len()).all(|k| r[k] < v.len()),
+        (0..r.len()).all(|k| r[k] < v.len()),
         r.filter(|x| x == key).count() == (if key < v.len() { 1 } else { 0 }),
-        Range.new(1, r.len()).all(|k| (v[r[k - 1]] < v[r[k]]) || ((v[r[k - 1]] == v[r[k]]) && r[k - 1] <= r[k]))
+        (1..r.len()).all(|k| (v[r[k - 1]] < v[r[k]]) || ((v[r[k - 1]] == v[r[k]]) && r[k - 1] <= r[k]))
     }
 {
-    let mut ids: Vec<u64> = Vec.new();
+    let mut ids: Vec<u64> = [];
     let mut next: u64 = 0;
     while next < v.len()
     decreases { v.len() - next }
@@ -24,9 +24,9 @@ fn argsort(v: Vec<u64>, key: u64) -> Vec<u64>
         while j > 0 && ((v[ids[j]] < v[ids[j - 1]]) || ((v[ids[j]] == v[ids[j - 1]]) && ids[j] < ids[j - 1]))
         decreases { j }
         {
-            let t = ids.get(j - 1);
-            ids.set(j - 1, ids.get(j));
-            ids.set(j, t);
+            let t = ids[j - 1];
+            ids[j - 1] = ids[j];
+            ids[j] = t;
             j -= 1;
         }
         i += 1;

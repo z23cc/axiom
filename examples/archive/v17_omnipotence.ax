@@ -62,15 +62,15 @@ fn main() -> u64
     let params: u64 = spec.param_count();
 
     // 3. Typed `Vec<f64>` + `Map<str, u64>`
-    let mut weights: Vec<f64> = Vec.new_f64();
+    let mut weights: Vec<f64> = [];
     weights.push(1.5);
     weights.push(2.5);
     let wsum: f64 = weights.sum();
 
-    let mut cfg: Map<str, u64> = Map.new_str();
-    cfg.set("batch", 8);
-    cfg.set("heads", 32);
-    let heads: u64 = cfg.get("heads");
+    let mut cfg: Map<str, u64> = Map<str, u64>.new();
+    cfg["batch"] = 8;
+    cfg["heads"] = 32;
+    let heads: u64 = cfg.get_or("heads", 0);
 
     // 4. Race-free `Channel` + `spawn`
     let ch = Channel.new();
@@ -82,7 +82,7 @@ fn main() -> u64
     // 5. Native POSIX Socket HTTP/1.1 Loopback (Zero-Trust Tainted -> sanitize)
     let port: u64 = Net.http_serve(0, "axiom-v17-ok");
     let resp: str = sanitize(Net.http_get("127.0.0.1", port, "/health"));
-    let http_ok: u64 = if Str.contains(resp, "axiom-v17-ok") { 1 } else { 0 };
+    let http_ok: u64 = if resp.contains("axiom-v17-ok") { 1 } else { 0 };
 
     // 6. Reverse-Mode Autograd SGD + Metal 3 Q4_0 4-bit LLM Decode
     let trained: u64 = if train_linear_step() { 1 } else { 0 };

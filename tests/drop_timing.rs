@@ -112,24 +112,24 @@ fn text_outlives_every_owner_before_a_native_tail_call() {
 fn text_from_an_ended_container_is_still_there() {
     let source = r#"
         struct T { t: str, n: u64 }
-        fn text(end: str) -> str { Str.concat("ab", end) }
+        fn text(end: str) -> str { f"ab{end}" }
         fn read(t: str) -> u64 {
             let v = [9, 9, 9, 9];
-            let other = Str.concat("xy", if v.len() == 4 { "z" } else { "" });
-            if Str.eq(t, "ab7") { other.len() } else { 100 }
+            let other = f"xy{if v.len() == 4 { \"z\" } else { \"\" }}";
+            if t == "ab7" { other.len() } else { 100 }
         }
-        fn elem() -> u64 { let v = [text("7")]; read(v.get(0)) }
+        fn elem() -> u64 { let v = [text("7")]; read(v[0]) }
         fn field() -> u64 {
             let mut m = Map<u64, T>.new();
-            m.set(1, new T { t: text("7"), n: 1 });
+            m[1] = new T { t: text("7"), n: 1 };
             let t = m.get(1).t;
             read(if m.len() == 1 { t } else { "" })
         }
         fn key() -> u64 {
             let mut m = Map<str, u64>.new();
-            m.set(text("7"), 1);
+            m[text("7")] = 1;
             let keys = m.keys();
-            read(keys.get(0))
+            read(keys[0])
         }
         fn built() -> u64 {
             let mut b = StrBuf.new();

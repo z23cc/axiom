@@ -32,7 +32,7 @@ fn check_base64(n: u64, expected: str) -> bool {
     let b = binary_pattern(n);
     let encoded = b.to_base64();
     let decoded = Bytes.from_base64(expected);
-    Str.eq(encoded, expected) && decoded.eq(b)
+    encoded == expected && decoded.eq(b)
 }
 
 // is_valid_utf8 permits NUL. String conversion must reject it, reporting
@@ -45,8 +45,8 @@ fn rejected(prefix: u64, tail: str, valid: bool) -> bool {
     if b.is_valid_utf8() != valid { return false; }
     let decoded = b.into_utf8();
     match decoded {
-        Result<str, BytesError>.Ok(_) => false,
-        Result<str, BytesError>.Err as e => e.error.offset == prefix,
+        Ok(_) => false,
+        Err(e) => e.offset == prefix,
     }
 }
 
@@ -82,8 +82,8 @@ fn cases() -> u64 {
     if !b.is_valid_utf8() { return 30; }
     let decoded = b.to_utf8();
     let same = match decoded {
-        Result<str, BytesError>.Ok as v => Str.eq(v.value, text),
-        Result<str, BytesError>.Err(_) => false,
+        Ok(v) => v == text,
+        Err(_) => false,
     };
     if !same { return 31; }
     if !rejected(15, "c080", false) { return 32; }

@@ -35,7 +35,7 @@ fn main() -> u64 {
     1
 }
 
-test frame_lengths {
+test "frame_lengths" {
     assert_eq(valid_frame(Bytes.from_hex("410000")), true);
     assert_eq(valid_frame(Bytes.from_hex("4100")), false);
     assert_eq(valid_frame(Bytes.from_hex("420000")), false);

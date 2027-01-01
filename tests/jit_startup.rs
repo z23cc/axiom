@@ -30,7 +30,7 @@ fn program(edited: bool) -> String {
             source,
             "fn f{i}(x: u64) -> u64 {{
     let mut y: u64 = {input};
-    if y > {i} {{ y = y ^ {}; }} else {{ y = y +% {}; }}
+    if y > {i} {{ y ^= {}; }} else {{ y +%= {}; }}
     {result}
 }}",
             2 * i + 3,

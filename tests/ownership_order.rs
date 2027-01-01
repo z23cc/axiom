@@ -146,7 +146,7 @@ fn tuple_and_vector_elements_share_a_statement() {
 fn vector_literals_in_a_tuple_share_the_tuple_drop_order() {
     trace(
         "fn main() -> u64 uses { Console } {
-             let (a, b) = ([look(mk(1)), p(5)].get(0), [look(mk(2)), p(6)].get(1) + 1);
+             let (a, b) = ([look(mk(1)), p(5)][0], [look(mk(2)), p(6)][1] + 1);
              p(9); a + b
          }",
         &[
@@ -156,7 +156,7 @@ fn vector_literals_in_a_tuple_share_the_tuple_drop_order() {
     );
     trace(
         "fn main() -> u64 uses { Console } {
-             let (a, b, c) = (look(mk(1)), [6, p(5)].get(0), look(mk(6)));
+             let (a, b, c) = (look(mk(1)), [6, p(5)][0], look(mk(6)));
              p(9); a + b + c
          }",
         &[
@@ -171,13 +171,13 @@ fn map_literal_temporaries_live_until_the_enclosing_statement_ends() {
     trace(
         "fn main() -> u64 uses { Console } {
              let m = new Map { 1: look(mk(3)), 2: p(5) };
-             p(9); m.get(1) + m.get(2) - 8
+             p(9); m.get_or(1, 0) + m.get_or(2, 0) - 8
          }",
         &["make 3", "use 3", "p 5", "drop 3", "p 9"],
         0,
     );
     trace(
-        "fn add(m: Map<u64, u64>, n: u64) -> u64 { m.get(1) + m.get(2) + n }
+        "fn add(m: Map<u64, u64>, n: u64) -> u64 { m.get_or(1, 0) + m.get_or(2, 0) + n }
          fn main() -> u64 uses { Console } {
              let x = add(new Map { 1: look(mk(3)), 2: p(5) }, p(7));
              p(9); x
@@ -225,7 +225,7 @@ fn column_writes_keep_temporaries_through_the_last_field() {
         "fn main() -> u64 uses { Console } {
              let mut ps = [new H { a: look(mk(1)), b: p(7) }]; p(8);
              ps.push(new H { a: look(mk(1)), b: p(7) }); p(8);
-             ps.set(0, new H { a: look(mk(1)), b: p(7) }); p(8);
+             ps[0] = new H { a: look(mk(1)), b: p(7) }; p(8);
              ps[1] = new H { a: look(mk(1)), b: p(7) }; p(8);
              ps[0].b + ps[1].b
          }",
@@ -241,12 +241,12 @@ fn column_assignment_evaluates_the_index_once_before_either_field() {
          struct Pt { a: u64, b: u64 }
          fn next() -> u64 uses { Log } { Log.insert(1); Log.len() - 1 }
          fn main() -> u64 uses { Log } {
-             let mut ps: Vec<Pt> = Vec.new();
+             let mut ps: Vec<Pt> = [];
              ps.push(new Pt { a: 7, b: 7 });
              ps.push(new Pt { a: 7, b: 7 });
              ps.push(new Pt { a: 7, b: 7 });
              ps[next()] = new Pt { a: next(), b: next() };
-             ps.get(0).a * 100 + ps.get(1).a * 10 + ps.get(2).a
+             ps[0].a * 100 + ps[1].a * 10 + ps[2].a
          }",
         engines::ALL,
         "177",
@@ -382,7 +382,7 @@ fn range_sum_requires_each_partial_sum_to_fit() {
         );
     }
     proven(
-        "fn f() -> u64 ensures |r| { r == 9 } { Range.new(2, 5).sum() }
+        "fn f() -> u64 ensures |r| { r == 9 } { (2..5).sum() }
          fn main() -> u64 { f() }",
         "9",
     );

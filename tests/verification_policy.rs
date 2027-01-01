@@ -58,14 +58,14 @@ fn passing_check_distinguishes_zero_obligations_from_a_proof() {
 fn fallback_requires_interpretation_and_still_checks_the_postcondition() {
     // Str.contains is executable but unsupported by the SMT encoder.
     let source = r#"module policy
-        fn main() -> u64 ensures |r| { Str.contains("a", "a") } { 7 }"#;
+        fn main() -> u64 ensures |r| { "a".contains("a") } { 7 }"#;
     let proofs = check_policy(source, "FALLBACK_SIM", 0, 1);
     assert_eq!(proofs[0]["status"], "FALLBACK_SIM");
     let (out, _) = cli(source, &["run"], 0);
     assert!(out.trim_end().ends_with("=> 7"), "{out}");
 
     let invalid = r#"module policy
-        fn main() -> u64 ensures |r| { Str.contains("a", "b") } { 7 }"#;
+        fn main() -> u64 ensures |r| { "a".contains("b") } { 7 }"#;
     let (_, err) = cli(invalid, &["run"], 1);
     assert!(err.contains("ensures violated"), "{err}");
 }

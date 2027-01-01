@@ -109,7 +109,7 @@ fn main() -> u64
     // 7. Zero-Cost String Interpolation (`f"..."`)
     let msg = f"tier={tier_sum}, kv={kv_len}, ok={saved}";
     let mut fmt_ok: u64 = 0;
-    if Str.contains(msg, "tier=405") && Str.contains(msg, "kv=3") && Str.contains(msg, "ok=true") {
+    if msg.contains("tier=405") && msg.contains("kv=3") && msg.contains("ok=true") {
         fmt_ok = 600;
     }
 

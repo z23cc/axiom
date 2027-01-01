@@ -11,13 +11,13 @@ use axiom::parser::parse_module;
 
 const SOURCE: &str = r#"module map_batch
 fn update(mut dst: Vec<u64>, a: Vec<u64>, b: Vec<u64>, n: u64) -> u64 {
-    for i in 1..n { dst.set(i, a.get(i) + b.get(i)); }
+    for i in 1..n { dst[i] = a[i] + b[i]; }
     dst.wrapping_sum()
 }
 fn main() -> u64 {
-    let mut a = Vec.new();
-    let mut b = Vec.new();
-    let mut dst = Vec.new();
+    let mut a: Vec<u64> = [];
+    let mut b: Vec<u64> = [];
+    let mut dst: Vec<u64> = [];
     for i in 0..20 {
         a.push(if i == 10 { 11 } else { 8 });
         b.push(2);

@@ -27,10 +27,10 @@ fn total(v: Vec<f64>) -> f64 { let mut sum = 0.0; for x in v { sum += x; } sum }
 fn size(v: Vec<u64>) -> u64 { v.len() }
 fn size_of(v: Vec<str>) -> u64 { v.len() }
 fn grow(mut v: Vec<u64>) -> u64 { v.push(7); 1 }
-fn words() -> Vec<str> { let mut v = Vec.new_str(); v.push("ab"); v.push("cd"); v }
+fn words() -> Vec<str> { let mut v: Vec<str> = []; v.push("ab"); v.push("cd"); v }
 fn text(f: fn(u64) -> str) -> str { f(1) }
 fn of_text(f: fn(str) -> str) -> str { f("7") }
-fn both(f: fn(u64) -> str, g: fn(u64) -> str) -> str { Str.concat(f(1), g(2)) }
+fn both(f: fn(u64) -> str, g: fn(u64) -> str) -> str { f"{f(1)}{g(2)}" }
 fn number(f: fn(u64) -> u64) -> u64 { let t = 5; f(t) }
 fn number_of(t: u64, f: fn(u64) -> u64) -> u64 { f(t) }
 fn float(f: fn(f64) -> f64) -> f64 { f(2.5) }
@@ -676,7 +676,7 @@ fn a_closure_returns_only_new_containers() {
         let source = format!(
             "module m
              struct Names {{ all: Vec<str>, n: u64 }}
-             fn words() -> Vec<str> {{ let mut v = Vec.new_str(); v.push(\"ab\"); v }}
+             fn words() -> Vec<str> {{ let mut v: Vec<str> = []; v.push(\"ab\"); v }}
              fn ap(v: Vec<u64>, h: fn(Vec<u64>) -> Vec<u64>) {{ let mut c = h(v); c.push(1); }}
              fn main() {{ let v = [1, 5]; {body} }}"
         );
@@ -1047,7 +1047,7 @@ fn an_enum_in_a_tuple_or_from_a_generic_function_has_its_type() {
             ),
             ("", "let (a, b) = (5, E.B); a * 10 + n(b)", 59),
             (
-                "fn g(x: u64) -> (u64, E) { return (x, E.B); }",
+                "fn g(x: u64) -> (u64, E) { (x, E.B) }",
                 "let (a, b) = g(3); a * 10 + n(b)",
                 39,
             ),

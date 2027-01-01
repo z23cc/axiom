@@ -143,10 +143,10 @@ fn sort(take j: Vec<u64>) -> Vec<u64> {
     let mut v: u64 = 0;
     while v < j.len() decreases { j.len() - v } {
         let mut cursor = v;
-        while cursor > 0 && j.get(cursor - 1) <= j.get(cursor) decreases { cursor } {
-            let i = j.get(cursor - 1); // keep the old left value
-            j.set(cursor - 1, j.get(cursor));
-            j.set(cursor, i);
+        while cursor > 0 && j[cursor - 1] <= j[cursor] decreases { cursor } {
+            let i = j[cursor - 1]; // keep the old left value
+            j[cursor - 1] = j[cursor];
+            j[cursor] = i;
             cursor -= 1;
         }
         v += 1;

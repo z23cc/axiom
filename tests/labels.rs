@@ -39,8 +39,8 @@ fn a_secret_cannot_be_printed_through_another_type() {
         "fn main() -> u64 uses { Console } {
            let x: Secret<owner, u64> | str = secret(17); let y: u64 | str = audit declassify(x);
            let z: Secret<owner, u64> = secret(17); Console.print(\"z\", audit declassify(z));
-           let mut v = Vec<Secret<owner, u64>>.new(); v.push(secret(4));
-           let mut t = 0; for s in v { t = t + audit declassify(s); } t
+           let mut v: Vec<Secret<owner, u64>> = []; v.push(secret(4));
+           let mut t = 0; for s in v { t += audit declassify(s); } t
          }",
         ENGINES,
         "4",
@@ -71,7 +71,7 @@ const SECRETS: &str = "struct U { k: Secret<owner, u64>, n: u64 }
     type Pin = Secret<owner, u64>;
     fn show<T>(x: T) uses { Console } { Console.print(x); }
     fn same<T>(a: T, b: T) -> bool { a == b }
-    fn note<T>(a: T, b: T, mut out: Map<u64, bool>) { out.set(1, a == b); }
+    fn note<T>(a: T, b: T, mut out: Map<u64, bool>) { out[1] = a == b; }
     fn id<T>(a: T) -> T { a }";
 
 fn with_secrets(body: &str) -> String {
@@ -236,7 +236,7 @@ fn containers_of_labelled_values_run_like_plain_ones() {
                 "fn main() -> u64 {{
                    let mut v = Map<{ty}, u64>.new();
                    v.set({label}(Str.concat(\"a\", \"b\")), 7);
-                   v.set({label}(\"cd\"), 9);
+                   v[{label}(\"cd\")] = 9;
                    let absent = if {open}(v.has({label}(\"zz\"))) {{ 1 }} else {{ 0 }};
                    {open}(v.get({label}(\"ab\"))) * 100 + v.len() * 10 + absent
                  }}"
@@ -291,7 +291,7 @@ fn a_label_does_not_hide_who_owns_a_value() {
             "MVS_BORROW_ESCAPE_RETURN",
         ),
         (
-            "fn main() -> u64 { let mut o = Vec.new(); arena { let v = [1]; o = taint(v); } o.len() }",
+            "fn main() -> u64 { let mut o: Vec<u64> = []; arena { let v = [1]; o = taint(v); } o.len() }",
             "ARENA_ESCAPE_VIOLATION",
         ),
     ] {
@@ -306,8 +306,8 @@ fn a_generic_struct_can_hold_keys_of_the_table_that_it_names() {
          struct Ref<T> { k: Key<T>, all: Vec<Key<T>> }
          @server fn main() -> u64 uses { Users } {
            let k = Users.insert(\"a\", 4);
-           let mut all = Vec<Key<Users>>.new(); all.push(k);
-           let r = new Ref<Users> { k: k, all: all };
+           let mut all: Vec<Key<Users>> = []; all.push(k);
+           let r = new Ref<Users> { k, all };
            Users[r.k].age * 10 + r.all.len()
          }",
         &[&["run"]],
@@ -420,7 +420,7 @@ fn an_alias_of_a_label_keeps_its_condition() {
     let program = |text: &str| {
         format!(
             "module m
-             type N = Tainted<str> where Str.len(self) > 1;
+             type N = Tainted<str> where self.len() > 1;
              fn f(k: N) -> u64 {{ 5 }}
              fn main() -> u64 {{ f(taint(\"{text}\")) }}"
         )

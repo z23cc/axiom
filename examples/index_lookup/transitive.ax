@@ -2,8 +2,8 @@ pure module order_induction
 
 fn transitive(v: Vec<u64>, ids: Vec<u64>, a: u64, b: u64) -> bool
     requires {
-        Range.new(0, ids.len()).all(|k| ids[k] < v.len()),
-        Range.new(1, ids.len()).all(|k| v[ids[k - 1]] <= v[ids[k]]),
+        (0..ids.len()).all(|k| ids[k] < v.len()),
+        (1..ids.len()).all(|k| v[ids[k - 1]] <= v[ids[k]]),
         a < b, b < ids.len()
     }
     ensures |r| { r }

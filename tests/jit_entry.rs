@@ -98,8 +98,8 @@ fn out_and_slices_of_texts_run_on_the_jit() {
             Out.slice("xyzzy", 1, 3);
             let s = Out.snapshot();
             if Out.len() != 8 || s != "ab42\nyzz" { return 1; }
-            if !Str.eq_slice(s, 5, 3, "yzz") || Str.eq_slice(s, 0, 2, "ax") { return 2; }
-            if !Str.slice_eq(s, 6, 1, 7, 1) || Str.slice_eq(s, 0, 1, 1, 1) { return 3; }
+            if !s.slice_eq(5, 8, "yzz") || s.slice_eq(0, 2, "ax") { return 2; }
+            if !s.slices_eq(6, 7, 7, 8) || s.slices_eq(0, 1, 1, 2) { return 3; }
             if !Out.write_file("out.txt") || Io.read_file("out.txt") != s { return 4; }
             if !Out.write_exec_file("out.bin") || Io.read_file("out.bin") != s { return 5; }
             if Io.read_sibling("main.ax", "main", 0, 4).len() == 0 { return 6; }

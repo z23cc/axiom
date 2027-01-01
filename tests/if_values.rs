@@ -39,7 +39,7 @@ fn an_else_if_chain_is_the_value_of_its_block() {
         (
             "fn c(n: u64) -> u64 {
                  let x = if n == 1 { 10 } else if n == 2 { 20 } else { 30 };
-                 return x + if n > 2 { 3 } else if n > 1 { 2 } else { 1 };
+                 x + if n > 2 { 3 } else if n > 1 { 2 } else { 1 }
              }",
             "(c(1) * 100 + c(2)) * 100 + c(3)",
             112233,
@@ -58,7 +58,7 @@ fn an_else_if_chain_is_the_value_of_its_block() {
             "fn e() -> u64 {
                  let size = |x| if x < 2 { 1 } else if x < 4 { 10 } else { 100 };
                  let mut s = 0;
-                 for i in 0..5 { s = s + size(i); }
+                 for i in 0..5 { s += size(i); }
                  s
              }",
             "e()",
@@ -81,16 +81,16 @@ fn an_else_if_chain_is_the_value_of_its_block() {
         ),
         (
             "fn name(n: u64) -> str {
-                 if n == 1 { \"11\" } else if n == 2 { f\"{n}2\" } else { Str.slice(\"3344\", 0, 2) }
+                 if n == 1 { \"11\" } else if n == 2 { f\"{n}2\" } else { \"3344\".slice(0, 2) }
              }",
             "Str.to_u64(name(1)) * 10000 + Str.to_u64(name(2)) * 100 + Str.to_u64(name(3))",
             112233,
         ),
         (
             "fn list(n: u64) -> Vec<u64> {
-                 if n == 1 { [1, 2] } else if n == 2 { [3, 4, 5] } else { let mut v: Vec<u64> = Vec.new(); v.push(n); v }
+                 if n == 1 { [1, 2] } else if n == 2 { [3, 4, 5] } else { let mut v: Vec<u64> = []; v.push(n); v }
              }
-             fn h(n: u64) -> u64 { let v = list(n); return v.wrapping_sum() * 10 + v.len(); }",
+             fn h(n: u64) -> u64 { let v = list(n); v.wrapping_sum() * 10 + v.len() }",
             "(h(1) * 1000 + h(2)) * 1000 + h(9)",
             32123091,
         ),
@@ -99,7 +99,7 @@ fn an_else_if_chain_is_the_value_of_its_block() {
              fn make(n: u64) -> P {
                  if n == 1 { new P { a: 1, s: \"5\" } } else if n == 2 { new P { a: 2, s: \"6\" } } else { new P { a: 3, s: \"7\" } }
              }
-             fn i(n: u64) -> u64 { let p = make(n); return p.a * 10 + Str.to_u64(p.s); }",
+             fn i(n: u64) -> u64 { let p = make(n); p.a * 10 + p.s.parse_u64().unwrap_or(0) }",
             "(i(1) * 100 + i(2)) * 100 + i(3)",
             152637,
         ),
@@ -176,7 +176,7 @@ fn a_function_that_can_end_without_its_value_is_refused() {
     }
     let in_method = "struct P { a: u64 }
          impl P { fn get(self) -> u64 { let x = self.a; } }
-         fn main() -> u64 { let p = new P { a: 1 }; return p.get(); }";
+         fn main() -> u64 { let p = new P { a: 1 }; p.get() }";
     refused(in_method, "MISSING_RETURN");
 }
 
@@ -191,13 +191,13 @@ fn a_function_that_never_reaches_its_end_needs_no_value() {
         (
             "fn b(n: u64) -> u64 {
                  let mut i = n;
-                 while true { i = i + 1; for k in 0..9 { break; } if i % 10 == 0 { return i; } }
+                 while true { i += 1; for k in 0..9 { break; } if i % 10 == 0 { return i; } }
              }",
             "b(33)",
             40,
         ),
         (
-            "fn c(n: u64) -> u64 { arena { let t = f\"{n}\"; return Str.to_u64(t) + 1; } }",
+            "fn c(n: u64) -> u64 { arena { let t = f\"{n}\"; return t.parse_u64().unwrap_or(0) + 1; } }",
             "c(3)",
             4,
         ),

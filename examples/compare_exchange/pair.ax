@@ -4,16 +4,16 @@ fn exchange(take v: Vec<u64>, i: u64, j: u64, k: u64) -> Vec<u64>
     requires { i < j, j < v.len() }
     ensures |r| {
         r.len() == old(v.len()),
-        r.get(i) <= r.get(j),
-        (r.get(i) == old(v.get(i)) && r.get(j) == old(v.get(j))) ||
-        (r.get(i) == old(v.get(j)) && r.get(j) == old(v.get(i))),
-        k == i || k == j || k >= r.len() || r.get(k) == old(v.get(k))
+        r[i] <= r[j],
+        (r[i] == old(v[i]) && r[j] == old(v[j])) ||
+        (r[i] == old(v[j]) && r[j] == old(v[i])),
+        k == i || k == j || k >= r.len() || r[k] == old(v[k])
     }
 {
-    if v.get(i) > v.get(j) {
-        let t = v.get(i);
-        v.set(i, v.get(j));
-        v.set(j, t);
+    if v[i] > v[j] {
+        let t = v[i];
+        v[i] = v[j];
+        v[j] = t;
     }
     v
 }

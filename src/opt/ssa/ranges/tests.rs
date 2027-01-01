@@ -568,9 +568,9 @@ fn a_counter_that_wraps_in_an_inner_loop_counts_no_rounds() {
             let mut i: u64 = 1;
             while i < a {
                 let mut j: u64 = 0;
-                while j < 1 { i = i +% b; j = j + 1; }
-                x = x + 9;
-                i = i + 1;
+                while j < 1 { i +%= b; j += 1; }
+                x += 9;
+                i += 1;
             }
             x
         }";
@@ -617,7 +617,7 @@ fn these_loops_keep_no_overflow_check() {
             "fn f(v: Vec<u8>) -> u64 {
                 let mut s: u64 = 0;
                 let mut i: u64 = 0;
-                while i < v.len() { s = s + v.get(i); i = i + 1; }
+                while i < v.len() { s += v[i]; i += 1; }
                 s
             }",
             &[],
@@ -627,7 +627,7 @@ fn these_loops_keep_no_overflow_check() {
             "fn f(t: str) -> u64 {
                 let mut s: u64 = 0;
                 let mut i: u64 = 0;
-                while i < Str.len(t) { s = s + Str.byte_at(t, i); i = i + 1; }
+                while i < t.len() { s += t.byte_at_or(i, 0); i += 1; }
                 s
             }",
             &[],
@@ -635,11 +635,11 @@ fn these_loops_keep_no_overflow_check() {
         (
             "sum of the bytes of a vector of its own",
             "fn f(a: u64, b: u64) -> u64 {
-                let mut v: Vec<u8> = Vec.new();
+                let mut v: Vec<u8> = [];
                 v.push(255); v.push(a % 256); v.push(b % 256);
                 let mut s: u64 = 0;
                 let mut i: u64 = 0;
-                while i < v.len() { s = s + v.get(i); i = i + 1; }
+                while i < v.len() { s += v[i]; i += 1; }
                 s
             }",
             &[[255, 255], [0, MAX]],
@@ -649,7 +649,7 @@ fn these_loops_keep_no_overflow_check() {
             "fn f(v: Vec<u64>, m: u64) -> u64 {
                 let mut n: u64 = 0;
                 let mut i: u64 = 0;
-                while i < m { if v.get(i) > 9 { n = n + 1; } i = i + 1; }
+                while i < m { if v[i] > 9 { n += 1; } i += 1; }
                 n
             }",
             &[],
@@ -657,11 +657,11 @@ fn these_loops_keep_no_overflow_check() {
         (
             "count of a filter over a vector of its own",
             "fn f(a: u64, b: u64) -> u64 {
-                let mut v: Vec<u64> = Vec.new();
+                let mut v: Vec<u64> = [];
                 v.push(b); v.push(10); v.push(9);
                 let mut n: u64 = 0;
                 let mut i: u64 = 0;
-                while i < a { if v.get(i) > 9 { n = n + 1; } i = i + 1; }
+                while i < a { if v[i] > 9 { n += 1; } i += 1; }
                 n
             }",
             &[[3, MAX], [2, 0], [MAX, 10]],
@@ -669,11 +669,11 @@ fn these_loops_keep_no_overflow_check() {
         (
             "elements below an assert",
             "fn f(a: u64, b: u64) -> u64 {
-                let mut v: Vec<u64> = Vec.new();
+                let mut v: Vec<u64> = [];
                 v.push(a); v.push(b);
                 let mut s: u64 = 0;
                 let mut i: u64 = 0;
-                while i < v.len() { let x = v.get(i); assert(x <= 1000); s = s + x; i = i + 1; }
+                while i < v.len() { let x = v[i]; assert(x <= 1000); s += x; i += 1; }
                 s
             }",
             &[[1000, 1000], [1000, 1001]],
@@ -681,15 +681,15 @@ fn these_loops_keep_no_overflow_check() {
         (
             "elements below a smaller limit",
             "fn f(a: u64, b: u64) -> u64 {
-                let mut v: Vec<u64> = Vec.new();
+                let mut v: Vec<u64> = [];
                 v.push(a); v.push(b);
                 let mut s: u64 = 0;
                 let mut i: u64 = 0;
                 while i < v.len() {
-                    let x = v.get(i);
+                    let x = v[i];
                     let y = if x < 1000 { x } else { 1000 };
-                    s = s + y;
-                    i = i + 1;
+                    s += y;
+                    i += 1;
                 }
                 s
             }",
@@ -701,7 +701,7 @@ fn these_loops_keep_no_overflow_check() {
                 assert(a <= 1000);
                 let mut s: u64 = 0;
                 let mut i: u64 = 0;
-                while i < a { s = s + i; i = i + 1; }
+                while i < a { s += i; i += 1; }
                 s
             }",
             &[[1000, 0], [1001, 0]],
@@ -713,7 +713,7 @@ fn these_loops_keep_no_overflow_check() {
                 assert(b <= 3689348814741910323);
                 let mut s: u64 = 0;
                 let mut i: u64 = 0;
-                while i < a { s = s + b; i = i + 1; }
+                while i < a { s += b; i += 1; }
                 s
             }",
             &[[5, MAX / 5], [5, MAX / 5 + 1]],
@@ -727,8 +727,8 @@ fn these_loops_keep_no_overflow_check() {
                 let mut i: u64 = 0;
                 while i < a {
                     let mut j: u64 = 0;
-                    while j < b { s = s + i * j; j = j + 1; }
-                    i = i + 1;
+                    while j < b { s += i * j; j += 1; }
+                    i += 1;
                 }
                 s
             }",
@@ -740,7 +740,7 @@ fn these_loops_keep_no_overflow_check() {
                 assert(a <= 1000000);
                 let mut s: u64 = b & 7;
                 let mut i: u64 = a;
-                while i > 0 { i = i - 1; s = s + 5; }
+                while i > 0 { i -= 1; s += 5; }
                 s
             }",
             &[[200, 7], [0, MAX]],
@@ -751,7 +751,7 @@ fn these_loops_keep_no_overflow_check() {
                 assert(a <= 1001);
                 let mut s: u64 = 0;
                 let mut i: u64 = 0;
-                while i < a { s = s + 3; i = i + 2; }
+                while i < a { s += 3; i += 2; }
                 s
             }",
             &[[1000, 0], [1001, 0]],
@@ -762,7 +762,7 @@ fn these_loops_keep_no_overflow_check() {
                 assert(a <= 1001);
                 let mut s: u64 = 0;
                 let mut i: u64 = 0;
-                while i < a { s = s + 3; i = i + 5 - 3; }
+                while i < a { s += 3; i = i + 5 - 3; }
                 s
             }",
             &[[1000, 0], [1001, 0]],
@@ -775,8 +775,8 @@ fn these_loops_keep_no_overflow_check() {
                 let mut i: u64 = 0;
                 while i < a {
                     let mut j: u64 = 0;
-                    while j < 10 { s = s + (b & 255); j = j + 1; }
-                    i = i + 1;
+                    while j < 10 { s += (b & 255); j += 1; }
+                    i += 1;
                 }
                 s
             }",
@@ -788,7 +788,7 @@ fn these_loops_keep_no_overflow_check() {
                 assert(a <= 1000);
                 let mut s: u64 = 0;
                 let mut i: u64 = 0;
-                while i < a { if i == b { break; } s = s + 7; i = i + 1; }
+                while i < a { if i == b { break; } s += 7; i += 1; }
                 s
             }",
             &[[1000, 3], [100, MAX]],
@@ -799,7 +799,7 @@ fn these_loops_keep_no_overflow_check() {
                 assert(a <= 1000);
                 let mut s: u64 = 0;
                 let mut i: u64 = 0;
-                while i < a { i = i + 1; if i == b { continue; } s = s + 7; }
+                while i < a { i += 1; if i == b { continue; } s += 7; }
                 s
             }",
             &[[1000, 3], [100, MAX]],
@@ -810,7 +810,7 @@ fn these_loops_keep_no_overflow_check() {
                 assert(a <= 1000);
                 let mut s: u64 = 0;
                 let mut i: u64 = 0;
-                while i < a { if ((i ^ b) & 1) == 1 { s = s + 7; } i = i + 1; }
+                while i < a { if ((i ^ b) & 1) == 1 { s += 7; } i += 1; }
                 s
             }",
             &[[1000, 0], [999, 1]],

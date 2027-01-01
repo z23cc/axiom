@@ -97,12 +97,12 @@ fn signed_vector_reads_compile_with_empty_branches_and_narrow_elements() {
         (
             "module m
              fn f(c: bool) -> Vec<i32> { if c { [7, 2] } else { [] } }
-             fn main() -> i64 { let v = f(true); v.get(0) / 2 }",
+             fn main() -> i64 { let v = f(true); v[0] / 2 }",
             "3",
         ),
         (
             "module m
-             fn f(c: bool) -> i64 { let v: Vec<i32> = [-7, 2]; v.get(0) / 2 }
+             fn f(c: bool) -> i64 { let v: Vec<i32> = [-7, 2]; v[0] / 2 }
              fn main() -> i64 { f(true) }",
             "-3",
         ),
@@ -164,7 +164,7 @@ fn filter_and_collect_keep_a_refinement() {
         type Small = i64 where self < 20;
         fn keep(v: Vec<Small>) -> Vec<Small> { v.filter(|x| x < 0).collect() }
         fn main() -> u64 {
-            let mut v = Vec<Small>.new(); v.push(-7); v.push(3); v.sort();
+            let mut v: Vec<Small> = []; v.push(-7); v.push(3); v.sort();
             let w: Vec<Small> = keep(v);
             if w.len() == 1 && w[0] == -7 { 1 } else { 0 }
         }";

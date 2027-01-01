@@ -302,8 +302,8 @@ fn sum_proven(v: Vec<u64>, n: u64) -> u64
         invariant {{ i <= n }}
         decreases {{ n - i }}
     {{
-        acc = acc +% v.get(i);
-        i = i + 1;
+        acc +%= v[i];
+        i += 1;
     }}
     acc
 }}
@@ -315,7 +315,7 @@ fn bench() -> u64 {{
     }}
     let mut total = 0;
     for p in 0..{passes} {{
-        total = total +% sum_proven(v, n);
+        total +%= sum_proven(v, n);
     }}
     total
 }}
@@ -424,7 +424,7 @@ fn bench() -> u64 {{
             .filter(|x| x % 2 == 0)
             .map(|x| x * 3 + 1)
             .fold(0, |acc, y| acc +% y);
-        total = total +% s;
+        total +%= s;
     }}
     total
 }}
@@ -525,7 +525,7 @@ print(f"ARENA {{total}} {{us}}")
 fn bench() -> u64 uses {{ Task }} {{
     let mut total = 0;
     par_for i in 0..{par_limit} reduce(+%: total) {{
-        total = total +% ((i *% 2654435761) >> 16);
+        total +%= ((i *% 2654435761) >> 16);
     }}
     total
 }}
@@ -631,14 +631,14 @@ print(f"ARENA {{acc}} {{us}}")
             r#"module arena_hashmap
 fn bench() -> u64 {{
     let n = {map_n};
-    let mut m = Map.with_capacity(n);
+    let mut m = Map<u64, u64>.with_capacity(n);
     for i in 0..n {{
-        m.set(i * 13 + 7, i * 3 + 1);
+        m[i * 13 + 7] = i * 3 + 1;
     }}
     let mut acc = 0;
     for p in 0..{map_passes} {{
         for k in 0..n {{
-            acc = acc +% m.get(k * 13 + 7);
+            acc +%= m.get_or(k * 13 + 7, 0);
         }}
     }}
     acc
@@ -753,18 +753,18 @@ fn bench() -> u64 {{
         sb.push_str(f"{{{{\"id\":{{i}},\"v\":{{(i * 17 + 5) & 4095}}}}}}\n");
     }}
     let doc = sb.as_str();
-    let mut total = Str.count_byte(doc, 10);
-    let end = Str.len(doc);
+    let mut total = doc.count_byte(10);
+    let end = doc.len();
     for p in 0..{json_passes} {{
         let mut pos: u64 = 0;
         while pos < end {{
-            let c1 = Str.find_byte(doc, 44, pos);
-            if c1 < 0 {{ break; }}
-            let value = U64.from_bits(c1) + 5;
-            total +%= Str.parse_u64_at(doc, value);
-            let nl = Str.find_byte(doc, 10, value);
-            if nl < 0 {{ break; }}
-            pos = U64.from_bits(nl) + 1;
+            let c1 = doc.find_byte(44, pos).unwrap_or(end);
+            if c1 == end {{ break; }}
+            let value = c1 + 5;
+            total +%= doc.parse_u64_at(value).unwrap_or(0);
+            let nl = doc.find_byte(10, value).unwrap_or(end);
+            if nl == end {{ break; }}
+            pos = nl + 1;
         }}
     }}
     total

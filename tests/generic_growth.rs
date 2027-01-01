@@ -97,7 +97,7 @@ fn endless_growth_points_to_the_field_or_method() {
             (
                 "struct Box<T> { v: T }
                  impl<T> Box<T> {
-                     fn n(self) -> u64 { let x: Vec<Box<Box<T>>> = Vec.new(); 1 }
+                     fn n(self) -> u64 { let x: Vec<Box<Box<T>>> = []; 1 }
                  }",
                 4,
                 "method `n`",
@@ -147,7 +147,7 @@ fn growth_checks_follow_the_last_place_of_a_type_parameter() {
         let source = "module m
              struct Duo<A, B> { x: A, y: B }
              impl<T> Duo<T, T> {
-                 fn f(self) -> u64 { let z: Vec<Duo<Vec<T>, u64>> = Vec.new(); 1 }
+                 fn f(self) -> u64 { let z: Vec<Duo<Vec<T>, u64>> = []; 1 }
              }
              fn main() -> u64 { let d = new Duo<u64,u64>{x: 1, y: 2}; d.f() }";
         let m = parse_module(source).unwrap();
@@ -165,7 +165,7 @@ fn growth_checks_follow_every_impl_of_a_type() {
             "struct Box<T> { v: T }
              impl<T> Box<T> { fn a(self) -> u64 { 1 } }
              impl<T> Box<T> {
-                 fn b(self) -> u64 { let x: Vec<Box<Vec<T>>> = Vec.new(); 2 }
+                 fn b(self) -> u64 { let x: Vec<Box<Vec<T>>> = []; 2 }
              }
              fn f(b: Box<u64>) -> u64 { b.a() }",
         );
@@ -252,7 +252,7 @@ fn growing_calls_in_generic_struct_modules_are_rejected() {
         "module m
          struct Box<T> { v: T }
          struct Opt<T> { v: T }
-         fn f<T>(x: T, n: u64) -> u64 { if n == 0 { 0 } else { let a = new Box<T> { v: x }; let b = Vec<T>.new(); f(a, n - 1) + f(b, n - 1) } }
+         fn f<T>(x: T, n: u64) -> u64 { if n == 0 { 0 } else { let a = new Box<T> { v: x }; let b: Vec<T> = []; f(a, n - 1) + f(b, n - 1) } }
          fn main() -> u64 { f(1, 3) }",
         r#"module m
          struct Box<T> { v: T }
@@ -272,7 +272,7 @@ fn growing_calls_in_generic_struct_modules_are_rejected() {
          fn div<T>(v: T, c: T) -> T { v / c }
          fn f0<A, B>(a: A, b: B, y: i64, n: u64) -> i64 { if n == 0 { div(y, 2) } else { f1(taint(a), b, y + (4), n - 1) + f2([a], b, y + (9), n - 1) + f2(new Box<B> { v: b }, taint([a]), y + (3), n - 1) } }
          fn f1<A, B>(a: A, b: B, y: i64, n: u64) -> i64 { if n == 0 { div(y, 3) } else { f0(new Box<B> { v: b }, a, y + (7), n - 1) } }
-         fn f2<A, B>(a: A, b: B, y: i64, n: u64) -> i64 { if n == 0 { div(y, 5) } else { f2([b], new Two<A, u64> { a: a, b: 1 }, y + (-3), n - 1) + f0(taint([b]), taint([a]), y + (-2), n - 1) + f2(new Two<B, u64> { a: b, b: 1 }, taint([a]), y + (4), n - 1) } }
+         fn f2<A, B>(a: A, b: B, y: i64, n: u64) -> i64 { if n == 0 { div(y, 5) } else { f2([b], new Two<A, u64> { a, b: 1 }, y + (-3), n - 1) + f0(taint([b]), taint([a]), y + (-2), n - 1) + f2(new Two<B, u64> { a: b, b: 1 }, taint([a]), y + (4), n - 1) } }
          fn main() -> i64 { f0(1, true, 24, 5) }",
     ] {
         let (out, _) = cli(source, &["check"], 2);
@@ -287,8 +287,8 @@ fn other_copies_of_a_function_with_an_endless_call_are_still_checked() {
         fn f<T>(x: T, n: u64) -> u64 {
             let y = x;
             if n == 0 { 0 } else {
-                let v: Vec<T> = Vec<T>.new();
-                f(v, n - 1) + f(new S { v: Vec.new() }, n - 1)
+                let v: Vec<T> = [];
+                f(v, n - 1) + f(new S { v: [] }, n - 1)
             }
         }
         fn main() -> u64 { f(1, 2) }";
@@ -300,7 +300,7 @@ fn other_copies_of_a_function_with_an_endless_call_are_still_checked() {
 fn growing_calls_can_run_without_native_specialization() {
     for source in [
         "module m
-         fn f<T>(x: T, n: u64) -> u64 { let v: Vec<T> = Vec.new(); if n == 0 { 0 } else { f(v, n - 1) } }
+         fn f<T>(x: T, n: u64) -> u64 { let v: Vec<T> = []; if n == 0 { 0 } else { f(v, n - 1) } }
          fn main() -> u64 { f(1, 3) }",
         "module m
          fn f<T>(x: T, n: u64) -> u64 { if n == 0 { 0 } else { let y: T | str = x; f(y, n - 1) } }
@@ -308,7 +308,10 @@ fn growing_calls_can_run_without_native_specialization() {
     ] {
         let (out, _) = cli(source, &["run"], 0);
         assert!(out.trim_end().ends_with("=> 0"), "{out}");
-        #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
         {
             let (_, err) = cli(source, &["run", "--jit"], 1);
             assert!(err.contains("unknown fn 'f'"), "{err}");
@@ -327,7 +330,7 @@ fn growing_calls_can_run_without_native_specialization() {
         (r#"module m
           struct Box<T> { v: T }
           fn f<A, B, C, D, E>(a: A, b: B, c: C, d: D, e: E, n: u64) -> u64 { if n == 0 { 0 } else { f(b, a, c, d, e, n - 1) + f(b, c, d, e, a, n - 1) } }
-          fn main() -> u64 { f(1, "a", true, 1.5, Vec<str>.new(), 3) }"#, 0),
+          fn main() -> u64 { f(1, "a", true, 1.5, [], 3) }"#, 0),
         ("module m
           fn half<T>(v: T) -> T { v / 2 }
           fn rec<T>(take x: T, y: i64, n: u64) -> i64 {

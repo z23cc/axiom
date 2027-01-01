@@ -64,10 +64,10 @@ fn scanned(start: u64, count: u64, low: u64) -> u64
     let mut pos: u64 = start;
     let mut remaining: u64 = count;
     while remaining > low {
-        pos = pos + 8;
+        pos += 8;
         remaining -= 1;
     }
-    return pos;
+    pos
 }";
 
 #[test]

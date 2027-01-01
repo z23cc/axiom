@@ -15,7 +15,7 @@ const FILL: &str = "module scratch
     fn main() -> u64 {
         let mut total = 0;
         for k in 0..4 {
-            let mut v = Vec.new();
+            let mut v: Vec<u64> = [];
             v.push(k);
             total += v.len();
         }
@@ -72,7 +72,7 @@ fn arena_loop_reuses_the_grown_buffer_and_preserves_promotion_count() {
                     let mut v = Vec.with_capacity(1);
                     v.push(iter);
                     v.push(iter + 1);
-                    total += v.get(0) + v.len();
+                    total += v[0] + v.len();
                     iter += 1;
                 }
             }
@@ -94,16 +94,16 @@ fn zero_iterations_never_request_the_unallocatable_capacity() {
 fn a_vector_saved_for_the_next_iteration_keeps_its_contents() {
     let source = "module carry
         fn main() -> u64 {
-            let mut previous = Vec.new();
+            let mut previous: Vec<u64> = [];
             previous.push(9);
             let mut total = 0;
             for k in 0..4 {
-                let mut v = Vec.new();
+                let mut v: Vec<u64> = [];
                 v.push(k);
-                total = total * 10 + previous.get(0);
+                total = total * 10 + previous[0];
                 previous = v;
             }
-            total * 10 + previous.get(0)
+            total * 10 + previous[0]
         }";
     assert_clears(source, 0);
     engines::runs(source, engines::ENGINES, "90123");

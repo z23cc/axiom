@@ -59,7 +59,7 @@ fn circular_preconditions_and_refinements_are_rejected() {
 
 #[test]
 fn a_condition_can_call_its_function_behind_a_guard() {
-    let slow = "fn slow(n: u64) -> bool { let mut i = 0; while i < n { i = i + 1; } i == n }";
+    let slow = "fn slow(n: u64) -> bool { let mut i = 0; while i < n { i += 1; } i == n }";
     for (items, value) in [
         (
             "fn f(n: u64) -> u64 requires { slow(n) && (n == 0 || f(n - 1) > 0) } { n + 1 }
@@ -150,7 +150,7 @@ fn old_reads_a_container_as_it_was_on_entry() {
     }
     let recursive = "module m
         fn f(mut v: Vec<u64>, s: str, n: u64) -> u64
-            ensures |r| { n > 9 || old(v.len()) > 9 || (v.len() == old(v.len()) + n && Str.len(Str.trim(s)) == 2) }
+            ensures |r| { n > 9 || old(v.len()) > 9 || (v.len() == old(v.len()) + n && s.trim_ascii().len() == 2) }
             decreases { n }
         { if n > 0 { v.push(n); f(mut v, s, n - 1); } 1 }
         fn main() -> u64 { let mut v = [7]; f(mut v, \"ab\", 3) }";
@@ -163,12 +163,12 @@ fn old_reads_a_container_as_it_was_on_entry() {
 fn a_condition_reads_the_program_and_changes_nothing() {
     for (items, value) in [
         (
-            "fn f(r: Vec<u64>, s: str) -> u64 ensures |n| { n + Str.len(Str.trim(s)) == old(r).len() + Str.len(Str.trim(s)) } { r.len() }
-             fn main() -> u64 { f(Range.new(0, 5), \"ab\") }",
+            "fn f(r: Vec<u64>, s: str) -> u64 ensures |n| { n + s.trim_ascii().len() == old(r).len() + s.trim_ascii().len() } { r.len() }
+             fn main() -> u64 { f((0..5), \"ab\") }",
             "5",
         ),
         (
-            "fn f(n: u64, s: str) -> u64 requires { Str.len(Str.trim(s)) > 0 && old(n) == n } ensures { old(n) == n } {
+            "fn f(n: u64, s: str) -> u64 requires { s.trim_ascii().len() > 0 && old(n) == n } ensures { old(n) == n } {
                  if n == 0 { 0 } else { f(n - 1, s) }
              }
              fn main() -> u64 { f(2, \"a\") }",
@@ -178,32 +178,32 @@ fn a_condition_reads_the_program_and_changes_nothing() {
             "effect Rate { fn rate(x: u64) -> u64; }
              fn callee(y: u64) -> u64 uses { Rate } { Rate.rate(y) }
              fn f(mut a: u64, s: str) -> u64
-                 ensures |r| { handle callee(r) with Rate { rate(x) => x + old(a) } == Str.len(Str.trim(s)) + 14 }
+                 ensures |r| { handle callee(r) with Rate { rate(x) => x + old(a) } == s.trim_ascii().len() + 14 }
              { a = 99; 11 }
              fn main() -> u64 { let mut a: u64 = 5; f(mut a, \"ab\") }",
             "11",
         ),
         (
-            "fn f(ch: Channel<u64>, s: str) -> u64 uses { Task } ensures { ch.len() + Str.len(Str.trim(s)) == old(ch).len() + 1 } { ch.recv() }
+            "fn f(ch: Channel<u64>, s: str) -> u64 uses { Task } ensures { ch.len() + s.trim_ascii().len() == old(ch).len() + 1 } { ch.recv() }
              fn main() -> u64 uses { Task } { let ch: Channel<u64> = Channel.new(); ch.send(42); f(ch, \"ab\") }",
             "42",
         ),
         (
             "fn f(mut v: Vec<u64>, s: str)
-                 ensures { Str.len(Str.trim(s)) == 1 && Range.new(0, v.len()).all(|i| v[i] == old(v[i]) + 1) }
-             { let mut i = 0; while i < v.len() { v[i] = v[i] + 1; i += 1; } }
+                 ensures { s.trim_ascii().len() == 1 && (0..v.len()).all(|i| v[i] == old(v[i]) + 1) }
+             { let mut i = 0; while i < v.len() { v[i] += 1; i += 1; } }
              fn main() -> u64 { let mut v: Vec<u64> = [1, 2, 3]; f(mut v, \"a\"); v[2] }",
             "4",
         ),
         (
-            "fn f(n: i64, s: str) -> i64 ensures |r| { Str.len(Str.trim(s)) == 0 || n <= 0 || r == n + old(f(n - 1, s)) } {
+            "fn f(n: i64, s: str) -> i64 ensures |r| { s.trim_ascii().len() == 0 || n <= 0 || r == n + old(f(n - 1, s)) } {
                  if n <= 0 { 0 } else { n + f(n - 1, s) }
              }
              fn main() -> i64 { f(6, \"a\") }",
             "21",
         ),
         (
-            "fn f(v: Vec<u64>, s: str) ensures { Str.len(Str.trim(s)) == 1 && old(v).len() == [1, 2].len() } {}
+            "fn f(v: Vec<u64>, s: str) ensures { s.trim_ascii().len() == 1 && old(v).len() == [1, 2].len() } {}
              fn main() -> u64 uses { Mem } { let live = Mem.live_allocs(); f([1, 2], \"a\"); Mem.live_allocs() - live }",
             "0",
         ),
@@ -234,7 +234,7 @@ fn a_condition_reads_the_program_and_changes_nothing() {
             "1",
         ),
         (
-            "fn main() -> u64 { let mut x: f64 = 3.0; while x > 0.0 decreases { x } { x = x - 1.0; } 1 }",
+            "fn main() -> u64 { let mut x: f64 = 3.0; while x > 0.0 decreases { x } { x -= 1.0; } 1 }",
             "1",
         ),
     ] {

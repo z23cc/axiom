@@ -229,7 +229,7 @@ fn the_client_sends_exactly_its_request() {
             fn main() -> u64 uses {{ Net }} {{
                 let mut p = "/";
                 for i in 0..300 {{ p = f"{{p}}aaaaaaaaaa"; }}
-                Str.len(sanitize({}))
+                sanitize({}).len()
             }}"#,
             call.replace("PORT", &gate.port().to_string())
         );
@@ -396,7 +396,7 @@ fn a_server_that_goes_silent_ends_a_request() {
             let source = format!(
                 r#"module m
                 fn main() -> u64 uses {{ Net }} {{
-                    Str.len(sanitize(Net.http_get("127.0.0.1", {}, "/")))
+                    sanitize(Net.http_get("127.0.0.1", {}, "/")).len()
                 }}"#,
                 gate.port()
             );
@@ -420,7 +420,7 @@ fn a_server_that_goes_silent_ends_a_request() {
 const HANDLERS: &str = r#"
     struct Packet { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64 }
     fn hello(param: str, _body: str) -> str { f"hi {param}" }
-    fn less(param: str, _body: str) -> str { let n: u64 = Str.to_u64(param); f"{n - 1}" }
+    fn less(param: str, _body: str) -> str { let n: u64 = param.parse_u64().unwrap_or(0); f"{n - 1}" }
     fn dump(_param: str, _body: str) -> str {
         let mut s = "0123456789abcdef";
         for i in 0..19 { s = f"{s}{s}"; }
@@ -434,7 +434,7 @@ const HANDLERS: &str = r#"
     }
     fn later(param: str, _body: str) -> str uses { Task } {
         let ch = Channel.new();
-        spawn { ch.send(Str.len(param)); }
+        spawn { ch.send(param.len()); }
         f"{ch.recv()}"
     }"#;
 
@@ -729,7 +729,7 @@ fn a_faulted_jit_server_leaves_no_port_and_no_message() {
 }
 
 const PAGES: &str = r#"
-    fn pay(param: str, body: str) -> str { f"{param}:{Str.len(body)}:{body}" }
+    fn pay(param: str, body: str) -> str { f"{param}:{body.len()}:{body}" }
     fn root(_param: str, _body: str) -> str { "ROOT" }
     fn dump(_param: str, _body: str) -> str {
         let mut s = "0123456789abcdef";
@@ -951,7 +951,7 @@ fn handlers_of_serve_can_wait_for_each_other() {
 #[test]
 fn a_fault_in_a_handler_of_the_interpreter_fails_its_request_only() {
     let item = "fn item(param: str, _body: str) -> str {
-        let v = [10, 20]; let i = Str.to_u64(param); f\"{v[i]}\"
+        let v = [10, 20]; let i = param.parse_u64().unwrap_or(0); f\"{v[i]}\"
     }";
     for mode in MODES {
         let start = format!(
@@ -974,13 +974,13 @@ fn a_fault_in_a_handler_needs_no_reader_of_stderr() {
     for mode in MODES {
         let source = format!(
             r#"module m
-            fn part(param: str, _body: str) -> str {{ f"{{10 / Str.to_u64(param)}}" }}
+            fn part(param: str, _body: str) -> str {{ f"{{10 / param.parse_u64().unwrap_or(0)}}" }}
             fn main() -> u64 uses {{ Net }} {{
                 let r = HttpRouter.new();
                 r.route_fn("GET", "/part/:n", part);
                 let port = r.{mode}(0);
                 let failed = sanitize(Net.http_get("127.0.0.1", port, "/part/0"));
-                Str.len(failed) * 10 + Str.to_u64(sanitize(Net.http_get("127.0.0.1", port, "/part/2")))
+                failed.len() * 10 + sanitize(Net.http_get("127.0.0.1", port, "/part/2")).parse_u64().unwrap_or(0)
             }}"#
         );
         let file = std::env::temp_dir().join(format!("axiom-stderr-{}", std::process::id()));

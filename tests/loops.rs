@@ -93,7 +93,7 @@ fn a_range_can_start_or_end_below_zero() {
             &format!(
                 "struct P {{ lo: i64, hi: u64 }}
                  fn same<T>(x: T) -> T {{ x }}
-                 fn times<T>(x: T, a: i64) -> i64 {{ let mut n: i64 = 0; for i in a..3 {{ n = n + 1; }} n }}
+                 fn times<T>(x: T, a: i64) -> i64 {{ let mut n: i64 = 0; for i in a..3 {{ n += 1; }} n }}
                  fn f(lo: i64, three: u64, p: P) -> i64 uses {{ Task }} {{ {body} }}
                  fn main() -> i64 uses {{ Task }} {{ f(-2, 3, new P {{ lo: -3, hi: 2 }}) }}"
             ),
@@ -138,7 +138,7 @@ fn a_loop_measure_can_have_a_negative_intermediate_value() {
     let source = "module m
         fn f() -> u64 ensures |r| { r == 2 } {
             let mut i = 0;
-            while i < 2 invariant { i <= 2 } decreases { 0 - i + 2 } { i = i + 1; }
+            while i < 2 invariant { i <= 2 } decreases { 0 - i + 2 } { i += 1; }
             i
         }
         fn main() -> u64 { f() }";
@@ -180,7 +180,7 @@ fn the_interpreter_checks_a_wide_measure_and_still_detects_u64_underflow() {
         @memo fn rem(x: u64) -> u64 { 0 - x + 2 }
         fn f() -> u64 ensures |r| { r == 2 } {
             let mut i = 0;
-            while i < 2 invariant { i <= 2 } decreases { rem(i) } { i = i + 1; }
+            while i < 2 invariant { i <= 2 } decreases { rem(i) } { i += 1; }
             i
         }
         fn main() -> u64 { f(); rem(1) }";
@@ -228,7 +228,7 @@ fn the_interpreter_checks_the_conditions_of_a_loop() {
             "module m
              fn walk(w: Vec<i64>, s: str) -> u64 {{
                  let mut i: u64 = 0;
-                 while i < w.len() decreases {{ w[i + Str.len(Str.trim(s))] }} {{ i += 1; }} i
+                 while i < w.len() decreases {{ w[i + s.trim_ascii().len()] }} {{ i += 1; }} i
              }}
              fn main() -> u64 {{ walk({list}, \" \") }}"
         )
@@ -502,7 +502,7 @@ fn a_call_in_a_loop_sees_what_the_loop_changes() {
             &format!(
                 "struct P {{ v: Vec<u64> }}
                  fn size(v: Vec<u64>) -> u64 {{ v.len() }}
-                 fn grow(mut v: Vec<u64>, x: u64) -> unit {{ v.push(x); }}
+                 fn grow(mut v: Vec<u64>, x: u64) {{ v.push(x); }}
                  fn pull(c: Channel<u64>) -> u64 uses {{ Task }} {{ c.recv() }}
                  fn pending(c: Channel<u64>) -> u64 uses {{ Task }} {{ c.len() }}
                  fn main() -> u64 uses {{ Task }} {{
@@ -591,7 +591,7 @@ fn a_loop_variable_can_be_read_after_its_next_value_is_made() {
     runs(
         "fn f(a: f64, b: f64) -> f64 {
              let mut p = a; let mut s = 0.0;
-             while p < b { let mut q = p; p = p + 1.0; while q < 5.0 { s = s + q; q = q + 1.0; } }
+             while p < b { let mut q = p; p += 1.0; while q < 5.0 { s += q; q += 1.0; } }
              s
          }
          fn main() -> u64 { if f(1.0, 4.0) == 26.0 { 1 } else { 0 } }",

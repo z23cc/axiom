@@ -30,7 +30,7 @@ fn formatting_preserves_purity_and_explicit_mutation_is_allowed() {
             fn twice(mut self, n: u64) { self.push(n); self.push(n); }
         }
         fn fill(mut b: Buffer) { let mut n = 20; n += 1; b.twice(n); }
-        fn main() -> u64 { let mut b = new Buffer { values: Vec.new() }; fill(mut b); b.values.wrapping_sum() }";
+        fn main() -> u64 { let mut b = new Buffer { values: [] }; fill(mut b); b.values.wrapping_sum() }";
     for prefix in ["", "pure "] {
         let source = format!("{prefix}{source}");
         let formatted = format_module(&parse_module(&source).unwrap());
@@ -117,7 +117,7 @@ fn pure_importers_can_use_ordinary_helpers_without_effects() {
     let files = [("helpers.ax", helpers)];
     let source = "pure module demo
         import helpers;
-        fn main() -> u64 { let mut v = Vec.new(); helpers::answer(mut v); v[0] }";
+        fn main() -> u64 { let mut v: Vec<u64> = []; helpers::answer(mut v); v[0] }";
     for args in ENGINES {
         let (out, _) = support::workspace(source, &files, args, 0);
         assert!(out.trim_end().ends_with("=> 42"), "{args:?}: {out}");
@@ -183,7 +183,7 @@ fn the_predicate_of_a_type_is_not_a_part_of_the_function_before_it() {
     let result = check(
         "pure module app
         fn one(x: u64) -> u64 { 1 }
-        type Q = u64 where Str.len(Fs.read_text(\"/etc/hosts\")) > 0;
+        type Q = u64 where Fs.read_text(\"/etc/hosts\").len() > 0;
         fn main() -> u64 { one(1) }",
     );
     let errors = result.diagnostics.iter().filter(|d| d.severity == "ERROR");

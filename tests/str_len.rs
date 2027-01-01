@@ -32,7 +32,7 @@ fn a_string_where_an_arena_was_has_its_own_length() {
     gives(
         r#"fn main() -> u64 {
              let mut n = 0;
-             for i in 0..12 { arena { let t = f"{i}"; n = n * 3 + Str.len(t); } }
+             for i in 0..12 { arena { let t = f"{i}"; n = n * 3 + t.len(); } }
              n
            }"#,
         "265724",
@@ -44,7 +44,7 @@ fn a_string_where_an_arena_was_has_its_own_length() {
                let mut sb = StrBuf.new();
                for _j in 0..i { sb.push_str("ab"); }
                let t = sb.as_str();
-               n = n + Str.len(t) * 1000 + Str.byte_at(t, 2);
+               n = n + t.len() * 1000 + t.byte_at_or(2, 0);
              } }
              n
            }"#,
@@ -58,9 +58,9 @@ fn a_buffer_that_changes_has_the_length_of_its_text() {
         r#"fn main() -> u64 {
              let mut sb = StrBuf.new();
              let mut sum = 0;
-             for _i in 0..10 { sb.push_str("ab"); sum = sum + Str.len(sb.as_str()); }
-             for _i in 0..10 { sb.push_byte(97); sum = sum + Str.len(sb.as_str()); }
-             for _i in 0..10 { sb.push_u64(123); sum = sum + Str.len(sb.as_str()); }
+             for _i in 0..10 { sb.push_str("ab"); sum += sb.as_str().len(); }
+             for _i in 0..10 { sb.push_byte(97); sum += sb.as_str().len(); }
+             for _i in 0..10 { sb.push_u64(123); sum += sb.as_str().len(); }
              sum
            }"#,
         "830",
@@ -72,7 +72,7 @@ fn a_buffer_that_changes_has_the_length_of_its_text() {
              let mut sum = 0;
              for _i in 0..10 {
                let s = sb.as_str();
-               sum = sum + Str.len(s) + Str.byte_at(s, 9);
+               sum = sum + s.len() + s.byte_at_or(9, 0);
                sb.clear();
                sb.push_str("xy");
              }
@@ -92,10 +92,10 @@ fn a_string_where_a_buffer_was_has_its_own_length() {
                  for i in 0..20 {{
                    let mut sb = StrBuf.new();
                    sb.push_str("abc");
-                   sum = sum + Str.len(sb.as_str());
+                   sum += sb.as_str().len();
                    for _j in 0..100 {{ sb.push_str("0123456789"); }}
-                   let t = Str.slice("{LETTERS}", 0, 50 + i % 9);
-                   sum = sum + Str.len(t);
+                   let t = "{LETTERS}".slice(0, 50 + i % 9);
+                   sum += t.len();
                  }}
                  sum
                }}"#
@@ -106,7 +106,7 @@ fn a_string_where_a_buffer_was_has_its_own_length() {
     let held = "fn held(text: str) -> u64 {
         let mut sb = StrBuf.new();
         sb.push_str(text);
-        let n = Str.len(sb.as_str());
+        let n = sb.as_str().len();
         n
     }";
     gives(
@@ -115,7 +115,7 @@ fn a_string_where_a_buffer_was_has_its_own_length() {
                fn main() -> u64 {{
                  let mut sum = 0;
                  for i in 0..20 {{
-                   let t = Str.slice("{LETTERS}", 0, 50 + i % 9);
+                   let t = "{LETTERS}".slice(0, 50 + i % 9);
                    sum = sum + Str.len(t) + held("abc") + held(t);
                  }}
                  sum
@@ -140,14 +140,14 @@ fn a_task_measures_the_string_that_it_gets() {
         r#"fn size(i: u64) -> u64 {
              let mut sb = StrBuf.new();
              for _j in 0..(i % 13) { sb.push_str("ab"); }
-             Str.len(sb.as_str())
+             sb.as_str().len()
            }
            fn main() -> u64 uses { Task } {
              let q = Channel<u64>.new();
              for i in 0..200 { spawn { q.send(size(i)); } }
              Task.join_all();
              let mut sum = 0;
-             for _i in 0..200 { sum = sum + q.recv(); }
+             for _i in 0..200 { sum += q.recv(); }
              sum
            }"#,
         "2360",
@@ -162,9 +162,9 @@ fn a_task_measures_the_string_that_it_gets() {
                sb.clear();
                for _j in 0..(i % 13) { sb.push_str("xy"); }
                let t = sb.as_str();
-               spawn { q.send(Str.len(t)); }
+               spawn { q.send(t.len()); }
                Task.join_all();
-               sum = sum + q.recv();
+               sum += q.recv();
              }
              sum
            }"#,
@@ -175,7 +175,7 @@ fn a_task_measures_the_string_that_it_gets() {
         r#"fn main() -> u64 uses { Task } {
              let q = Channel<str>.new();
              let r = Channel<u64>.new();
-             spawn { for _i in 0..9 { let t = q.recv(); r.send(Str.len(t)); } }
+             spawn { for _i in 0..9 { let t = q.recv(); r.send(t.len()); } }
              let mut sb = StrBuf.new();
              let mut n = 0;
              for i in 0..9 {
@@ -207,10 +207,10 @@ fn a_json_string_in_reused_memory_has_its_own_length() {
              let small = doc(1);
              let big = doc(400);
              let first = axiom_json_get_str(small.as_str(), "k");
-             let n = sanitize(Str.len(first));
+             let n = sanitize(first.len());
              let mut last = first;
              for _i in 0..66 { last = axiom_json_get_str(big.as_str(), "k"); }
-             n * 10000 + sanitize(Str.len(last))
+             n * 10000 + sanitize(last.len())
            }"#,
         "104000",
     );
@@ -220,9 +220,9 @@ fn a_json_string_in_reused_memory_has_its_own_length() {
 fn each_http_request_has_the_length_of_its_own_body() {
     // One thread answers all requests, and keeps them at the same address.
     gives(
-        r#"fn size(_id: str, body: str) -> str { f"{Str.len(body)}" }
+        r#"fn size(_id: str, body: str) -> str { f"{body.len()}" }
            fn ask(port: u64, body: str) -> u64 uses { Net } {
-             Str.to_u64(sanitize(Net.http_post("127.0.0.1", port, "/n/1", body)))
+             sanitize(Net.http_post("127.0.0.1", port, "/n/1", body)).parse_u64().unwrap_or(0)
            }
            fn main() -> u64 uses { Net } {
              let router = HttpRouter.new();
@@ -240,16 +240,16 @@ fn a_scan_measures_a_large_text_once() {
     let source = r#"module m
         fn main() -> u64 {
           let mut text = StrBuf.new();
-          while Str.len(text.as_str()) < 4000000 { text.push_byte(97); }
+          while text.as_str().len() < 4000000 { text.push_byte(97); }
           let s = text.as_str();
           let mut copy = StrBuf.new();
           let mut sum = 0;
           let mut i = 0;
-          while i < Str.len(s) {
-            let c = Str.byte_at(s, i);
+          while i < s.len() {
+            let c = s.byte_at_or(i, 0);
             copy.push_byte(c);
-            sum = sum + c;
-            i = i + 1;
+            sum += c;
+            i += 1;
           }
           sum + copy.len()
         }"#;
@@ -277,7 +277,7 @@ fn find_byte_finds_an_embedded_zero_in_a_string_buffer() {
             let mut b = StrBuf.new();
             b.push_str("a"); b.push_byte(0); b.push_str("b");
             let t = b.as_str();
-            if Str.find_byte(t, 0, 0) == 1 { 1 } else { 0 }
+            if t.find_byte(0, 0).unwrap_or(9) == 1 { 1 } else { 0 }
         }"#;
     runs(source, &[&["run"]], "1");
     runs(source, FIND_BYTE_NATIVE, "1");
@@ -298,17 +298,17 @@ fn find_byte_alternates_between_two_growing_buffers() {
           let y = b.as_str();
           let mut found = 0;
           for i in 0..600000 {
-            if Str.find_byte(x, 44, i * 10) == i * 10 + 9 { found += 1; }
-            if Str.find_byte(y, 44, i * 8) == i * 8 + 7 { found += 1; }
+            if x.find_byte(44, i * 10).unwrap_or(0) == i * 10 + 9 { found += 1; }
+            if y.find_byte(44, i * 8).unwrap_or(0) == i * 8 + 7 { found += 1; }
           }
           b.push_byte(44);
-          if Str.find_byte(b.as_str(), 44, 4800000) == 4800000 { found += 1; }
+          if b.as_str().find_byte(44, 4800000).unwrap_or(0) == 4800000 { found += 1; }
           a.clear();
           a.push_str("x,");
           let short = a.as_str();
-          if Str.find_byte(short, 44, 0) == 1 { found += 1; }
-          if Str.find_byte(short, 44, 2) < 0 { found += 1; }
-          if Str.find_byte(short, 44, 9) < 0 { found += 1; }
+          if short.find_byte(44, 0).unwrap_or(0) == 1 { found += 1; }
+          if short.find_byte(44, 2).is_none() { found += 1; }
+          if short.find_byte(44, 9).is_none() { found += 1; }
           found
         }"#;
     runs(source, FIND_BYTE_NATIVE, "1200004");
@@ -329,16 +329,16 @@ fn a_string_where_a_task_dropped_a_buffer_has_its_own_length() {
           for i in 0..20 {
             let mut sb = StrBuf.new();
             for _j in 0..(900000 + i) { sb.push_byte(97); }
-            if Str.len(sb.as_str()) == 900000 + i { right = right + 1; }
+            if sb.as_str().len() == 900000 + i { right += 1; }
             spawn { r.send(eat(take sb)); }
             while r.len() == 0 { }
             if i % 2 == 0 {
               let mut next = StrBuf.with_capacity(1000000);
               next.push_str("xy");
-              if Str.len(next.as_str()) == 2 { right = right + 1; }
+              if next.as_str().len() == 2 { right += 1; }
             } else {
-              let next = Str.slice(s, 0, 990000 + i);
-              if Str.len(next) == 990000 + i { right = right + 1; }
+              let next = s.slice(0, 990000 + i);
+              if next.len() == 990000 + i { right += 1; }
             }
             let _n = r.recv();
           }
@@ -355,16 +355,16 @@ fn a_string_where_a_task_dropped_a_buffer_has_its_own_length() {
 #[test]
 fn find_byte_stays_within_the_current_string() {
     let source = r#"module scan
-        fn search(s: str, b: u64, start: u64) -> i64 {
-            Str.find_byte(s, b, start)
+        fn search(s: str, b: u64, start: u64) -> u64 {
+            s.find_byte(b, start).unwrap_or(999)
         }
         fn main() -> u64 {
-            if Str.find_byte("", 0, 0) != -1 { return 1; }
-            if search("abc", 0, 0) != -1 { return 2; }
-            if search("abc", 97, 3) != -1 { return 3; }
-            if search("abc", 97, 99999999) != -1 { return 4; }
+            if "".find_byte(0, 0).is_some() { return 1; }
+            if search("abc", 0, 0) != 999 { return 2; }
+            if search("abc", 97, 3) != 999 { return 3; }
+            if search("abc", 97, 99999999) != 999 { return 4; }
             let mut sb = StrBuf.with_capacity(128);
-            let mut index: i64 = 0;
+            let mut index = 0;
             for i in 0..65 {
                 sb.clear();
                 for _j in 0..i { sb.push_byte(120); }
@@ -373,10 +373,10 @@ fn find_byte_stays_within_the_current_string() {
                 if search(s, 44, 0) != index { return 10; }
                 if search(s, 300, 0) != index { return 5; }
                 if search(s, 44, i + 1) != index + 6 { return 6; }
-                if search(s, 44, i + 7) != -1 { return 7; }
-                if search(s, 97, 0) != -1 { return 8; }
-                if Str.parse_u64_at(s, i + 1) != 12345 { return 9; }
-                index = index + 1;
+                if search(s, 44, i + 7) != 999 { return 7; }
+                if search(s, 97, 0) != 999 { return 8; }
+                if s.parse_u64_at(i + 1).unwrap_or(0) != 12345 { return 9; }
+                index += 1;
             }
             42
         }"#;
@@ -429,14 +429,14 @@ fn parse_u64_at_stops_at_each_digit_boundary_and_wraps() {
             let mut sb = StrBuf.new();
             sb.push_str("9187:18446744073709551623");
             let s = sb.as_str();
-            if Str.parse_u64_at(s, 4) != 0 { return 1; }
-            if Str.parse_u64_at(s, 3) != 7 { return 2; }
-            if Str.parse_u64_at(s, 2) != 87 { return 3; }
-            if Str.parse_u64_at(s, 1) != 187 { return 4; }
-            if Str.parse_u64_at(s, 0) != 9187 { return 5; }
-            if Str.parse_u64_at(s, 5) != 7 { return 6; }
-            if Str.parse_u64_at(s, 15) != 3709551623 { return 7; }
-            if Str.parse_u64_at(s, Str.len(s)) != 0 { return 8; }
+            if s.parse_u64_at(4).unwrap_or(0) != 0 { return 1; }
+            if s.parse_u64_at(3).unwrap_or(0) != 7 { return 2; }
+            if s.parse_u64_at(2).unwrap_or(0) != 87 { return 3; }
+            if s.parse_u64_at(1).unwrap_or(0) != 187 { return 4; }
+            if s.parse_u64_at(0).unwrap_or(0) != 9187 { return 5; }
+            if s.parse_u64_at(5).unwrap_or(0) != 7 { return 6; }
+            if s.parse_u64_at(15).unwrap_or(0) != 3709551623 { return 7; }
+            if s.parse_u64_at(s.len()).unwrap_or(0) != 0 { return 8; }
             42
         }"#;
     runs(source, ENGINES, "42");
@@ -456,8 +456,8 @@ fn find_byte_reaches_the_last_byte_from_short_and_long_offsets() {
             sb.push_byte(44);
             let s = sb.as_str();
             for start in 1..130 {
-                if Str.find_byte(s, 44, start) != 129 { return 1; }
-                if Str.find_byte(s, 0, start) != -1 { return 2; }
+                if s.find_byte(44, start).unwrap_or(0) != 129 { return 1; }
+                if s.find_byte(0, start).is_some() { return 2; }
             }
             42
         }"#;
@@ -469,27 +469,27 @@ fn a_scan_with_reused_key_buffer_keeps_the_text_length_cached() {
     let source = r#"module scan_key
         fn main() -> u64 {
             let mut text = StrBuf.new();
-            while Str.len(text.as_str()) < 4000000 {
+            while text.as_str().len() < 4000000 {
                 text.push_str("alpha beta gamma delta ");
             }
             let s = text.as_str();
             let mut m = Map<str, u64>.new();
-            m.set("alpha", 1);
-            m.set("beta", 2);
-            m.set("gamma", 3);
-            m.set("delta", 4);
+            m["alpha"] = 1;
+            m["beta"] = 2;
+            m["gamma"] = 3;
+            m["delta"] = 4;
             let mut key = StrBuf.new();
             let mut i = 0;
             let mut sum = 0;
-            while i < Str.len(s) {
-                let b = Str.byte_at(s, i);
+            while i < s.len() {
+                let b = s.byte_at_or(i, 0);
                 if b == 32 {
-                    sum = sum + m.get_or(key.as_str(), 0);
+                    sum += m.get_or(key.as_str(), 0);
                     key.clear();
                 } else {
                     key.push_byte(b);
                 }
-                i = i + 1;
+                i += 1;
             }
             sum
         }"#;
@@ -501,7 +501,7 @@ fn wasm_string_positions_above_u32_do_not_wrap() {
     for (source, expected) in [
         (
             r#"module m
-fn g(p: u64) -> u64 { Str.parse_u64_at("123x", p) }
+fn g(p: u64) -> u64 { "123x".parse_u64_at(p).unwrap_or(0) }
 fn main() -> u64 { g(4294967297) * 1000 + g(1) }"#,
             "23",
         ),
@@ -513,9 +513,9 @@ fn main() -> u64 { g(4294967296, 4294967299) * 1000 + g(1, 4294967298) * 100 + g
         ),
         (
             r#"module m
-fn f(s: str, from: u64) -> i64 { Str.find_byte(s, 98, from) }
-fn main() -> i64 { f("abcb", 4294967296) }"#,
-            "-1",
+fn f(s: str, from: u64) -> u64 { s.find_byte(98, from).unwrap_or(7) }
+fn main() -> u64 { f("abcb", 4294967296) }"#,
+            "7",
         ),
     ] {
         runs(source, &[&["run"]], expected);

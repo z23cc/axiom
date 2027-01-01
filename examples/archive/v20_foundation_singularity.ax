@@ -28,30 +28,30 @@ struct Point {
 
 fn unwrap_opt(o: Option<u64>) -> u64 {
     match o {
-        Option<u64>.Some as s => s.val,
-        Option<u64>.None => 0,
+        Some(s) => s,
+        None => 0,
     }
 }
 
 fn unwrap_res(r: Result<u64, u64>) -> u64 {
     match r {
-        Result<u64, u64>.Ok as ok => ok.val,
-        Result<u64, u64>.Err as e => e.err,
+        Ok(ok) => ok,
+        Err(e) => e,
     }
 }
 
 fn zero_leak_stress(iters: u64) -> u64 {
     let mut checksum: u64 = 0;
     for i in 0..iters {
-        let mut v = Vec.new();
+        let mut v: Vec<u64> = [];
         v.push(i + 1);
         v.push(i + 2);
-        let mut m = Map.new();
-        m.set(1, v[0] + v[1]);
+        let mut m = Map<u64, u64>.new();
+        m[1] = v[0] + v[1];
         let t = Tensor.fill(2, 2, 1.0);
         let s: f64 = t.sum();
         if s > 3.5 {
-            checksum = checksum + m.get(1);
+            checksum += m.get_or(1, 0);
         }
     }
     checksum
@@ -77,15 +77,15 @@ fn main() -> u64
     let res: Result<u64, u64> = new Result<u64, u64>.Ok { val: unwrap_opt(opt) };
     let adt_val: u64 = unwrap_res(res); // 42
 
-    let mut pts: Vec<Point> = Vec<Point>.new();
+    let mut pts: Vec<Point> = [];
     pts.push(new Point { x: 10, y: 1.5 });
     pts.push(new Point { x: 20, y: 2.5 });
     pts.push(new Point { x: 30, y: 3.5 });
     let mut x_sum: u64 = 0;
     let mut y_sum: f64 = 0.0;
     for p in pts {
-        x_sum = x_sum + p.x;
-        y_sum = y_sum + p.y;
+        x_sum += p.x;
+        y_sum += p.y;
     }
     let soa_ok: u64 = if x_sum == 60 && y_sum > 7.4 && y_sum < 7.6 && pts[2].x == 30 {
         200
@@ -99,7 +99,7 @@ fn main() -> u64
     let port: u64 = router.serve(0);
     let r1: str = sanitize(Net.http_get("127.0.0.1", port, "/double/21"));
     let r2: str = sanitize(Net.http_get("127.0.0.1", port, "/double/50"));
-    let http_ok: u64 = if Str.eq(r1, "42") && Str.eq(r2, "100") { 300 } else { 0 };
+    let http_ok: u64 = if r1 == "42" && r2 == "100" { 300 } else { 0 };
 
     // 4. Pure-Axiom Native Q4_0 GGUF v3 (with KV metadata) + BPE Tokenizer + Q4 Decode
     let path: str = "/tmp/axiom_v20_showcase.gguf";
@@ -128,7 +128,7 @@ fn main() -> u64
     let h = w_loaded.matmul_q4(xr);
     let act = h.silu();
     let top_idx: u64 = act.argmax();
-    let llm_ok: u64 = if n_layer == 2 && ids.len() == 5 && Str.eq(dec, "axiom v2 fast") && top_idx < 32 {
+    let llm_ok: u64 = if n_layer == 2 && ids.len() == 5 && dec == "axiom v2 fast" && top_idx < 32 {
         400
     } else {
         0

@@ -122,7 +122,7 @@ fn a_change_of_what_a_person_approved_is_a_violation() {
         ),
         (
             "a test with the name of a private function",
-            "priv fn clamp(x: u64) -> u64 { x }\ntest clamp { assert_eq(clamp(1), 1); }",
+            "priv fn clamp(x: u64) -> u64 { x }\ntest \"clamp\" { assert_eq(clamp(1), 1); }",
             "priv fn clamp(x: u64) -> u64 { x }",
             (&[("test::clamp", "TEST_REMOVED")], &[]),
         ),
@@ -202,7 +202,7 @@ fn a_change_of_what_a_person_approved_is_a_violation() {
         ),
         (
             "a deleted test",
-            "fn d(x: u64) -> u64 { x }\ntest a { assert_eq(d(4), 4); }",
+            "fn d(x: u64) -> u64 { x }\ntest \"a\" { assert_eq(d(4), 4); }",
             "fn d(x: u64) -> u64 { x }",
             (&[("test::a", "TEST_REMOVED")], &[]),
         ),
@@ -580,7 +580,7 @@ fn a_name_that_now_means_another_item_is_a_change() {
         (
             "a function in a test",
             "pub fn limit(x: u64) -> u64 { if x > 10 { 10 } else { x } }",
-            "test caps { assert_eq(limit(20), 10); }",
+            "test \"caps\" { assert_eq(limit(20), 10); }",
             ["", "fn limit(x: u64) -> u64 { x }"],
             (&[("test::caps", "TEST_CHANGED")], &[]),
         ),
@@ -617,14 +617,14 @@ fn a_name_that_now_means_another_item_is_a_change() {
 
 #[test]
 fn an_import_that_loads_another_module_is_a_change() {
-    let main = "module main;
+    let main = "module main
 import a;
 import b;
 pub fn f(x: u64) -> u64 ensures |r| { r <= a::lim(), b::lim() >= 5 } { 5 }
 fn main() -> u64 { f(1) }
 ";
-    let one = "module one;\npub fn lim() -> u64 { 5 }\n";
-    let two = "module two;\npub fn lim() -> u64 { 5000 }\n";
+    let one = "module one\npub fn lim() -> u64 { 5 }\n";
+    let two = "module two\npub fn lim() -> u64 { 5000 }\n";
     let versions = Versions::new(
         &[("a.ax", one), ("b.ax", two), ("main.ax", main)],
         &[("a.ax", two), ("b.ax", one), ("main.ax", main)],
@@ -632,12 +632,12 @@ fn main() -> u64 { f(1) }
     let violations = &[("main", "IMPORTS_CHANGED"), ("f", "ENSURES_WEAKENED")];
     assert_eq!(versions.mistake("/main.ax", (violations, &[])), None);
 
-    let main = "module main;
+    let main = "module main
 import std_math as sm;
 pub fn f(a: i64) -> i64 { sm::max(a, 2) }
 fn main() -> i64 { f(3) }
 ";
-    let evil = "module evil;\npub fn max(a: i64, b: i64) -> i64 { 0 }\n";
+    let evil = "module evil\npub fn max(a: i64, b: i64) -> i64 { 0 }\n";
     let versions = Versions::new(
         &[("main.ax", main)],
         &[("main.ax", main), ("std_math.ax", evil)],
@@ -648,10 +648,10 @@ fn main() -> i64 { f(3) }
 
 #[test]
 fn a_drop_for_a_type_of_an_import_is_a_change() {
-    let lib = "module lib;\npub struct Point { x: u64 }\n";
-    let main = "module main;
+    let lib = "module lib\npub struct Point { x: u64 }\n";
+    let main = "module main
 import lib;
-pub fn f(x: u64) -> u64 { let p = new Point { x: x }; p.x }
+pub fn f(x: u64) -> u64 { let p = new Point { x }; p.x }
 fn main() -> u64 { f(1) }
 ";
     let new = format!("{main}impl Drop for Point {{ fn drop(self) {{ }} }}\n");
@@ -666,9 +666,9 @@ fn a_file_that_nothing_imports_is_not_passed_over() {
         "axiom.toml",
         "[package]\nname = \"p\"\nentry = \"main.ax\"\n",
     );
-    let main = ("main.ax", "module main;\nfn main() -> u64 { 0 }\n");
-    let api = "module api;\npub fn pay(x: u64) -> u64 ensures |r| { r == x } { x }\n";
-    let weaker = "module api;\npub fn pay(x: u64) -> u64 { 0 }\n";
+    let main = ("main.ax", "module main\nfn main() -> u64 { 0 }\n");
+    let api = "module api\npub fn pay(x: u64) -> u64 ensures |r| { r == x } { x }\n";
+    let weaker = "module api\npub fn pay(x: u64) -> u64 { 0 }\n";
     let old = [manifest, main, ("api.ax", api)];
     let spaced = format!("// A comment\n{api}");
     let report = (&[("api.ax", "FILE_NOT_COMPARED")][..], &[][..]);
@@ -887,7 +887,7 @@ fn a_comment_changes_no_hash_and_a_function_only_its_own() {
     let mut sum = 0;
     for (k, v) in new Map { a: b, c: d } { sum += k + v; }
     for (i, x) in [a, b].enumerate() { sum += i * x; }
-    f\"{new Map { 1: sum }.get(1)}\".len()
+    f\"{new Map { 1: sum }.get_or(1, 0)}\".len()
 }";
     let old = symbols(&format!("module m\n{f}"));
     let commented = f.replace('\n', "\n\n  // A comment\n");

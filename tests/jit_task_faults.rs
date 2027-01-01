@@ -220,7 +220,7 @@ fn test_jit_reports_each_failure_and_runs_the_other_tests() {
         let source = format!(
             "module suite
              fn main() -> u64 {{ 42 }}
-             fn helper(n: u64) -> unit {{ assert(n == 0); }}
+             fn helper(n: u64) {{ assert(n == 0); }}
              test \"first\" {{ assert(true); }}
              test \"case\" {{ {body} }}
              test \"later\" {{ assert(1 + 1 == 2); }}"
@@ -381,7 +381,7 @@ fn incremental_jit_compares_multi_field_variants() {
     let module = parse_module(
         "module wide
          enum Reply { Empty, Found { n: u64, score: u64 } }
-         fn found(n: u64) -> Reply { new Reply.Found { n: n, score: 1 } }
+         fn found(n: u64) -> Reply { new Reply.Found { n, score: 1 } }
          fn main() -> u64 { if found(1) == found(2) { 1 } else { 0 } }",
     )
     .unwrap();

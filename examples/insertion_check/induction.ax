@@ -2,18 +2,18 @@ pure module induction
 
 // k is the right endpoint of an adjacent pair. The prefix [0,i) is sorted.
 fn initial(v: Vec<u64>, k: u64) -> u64
-    ensures |i| { i <= v.len(), k == 0 || k >= i || v.get(k - 1) <= v.get(k) }
+    ensures |i| { i <= v.len(), k == 0 || k >= i || v[k - 1] <= v[k] }
 {
     0
 }
 
 // Extend the prefix by one element. Only the edge ending at j may be unordered.
 fn enter(v: Vec<u64>, i: u64, k: u64) -> u64
-    requires { i < v.len(), k == 0 || k >= i || v.get(k - 1) <= v.get(k) }
+    requires { i < v.len(), k == 0 || k >= i || v[k - 1] <= v[k] }
     ensures |j| {
         j <= i,
-        k == 0 || k > i || k == j || v.get(k - 1) <= v.get(k),
-        j == 0 || j == i || v.get(j - 1) <= v.get(j + 1)
+        k == 0 || k > i || k == j || v[k - 1] <= v[k],
+        j == 0 || j == i || v[j - 1] <= v[j + 1]
     }
 {
     i
@@ -24,37 +24,37 @@ fn enter(v: Vec<u64>, i: u64, k: u64) -> u64
 fn shift(take v: Vec<u64>, i: u64, j: u64, k: u64, key: u64) -> Vec<u64>
     requires {
         i < v.len(), j <= i, j > 0,
-        k == 0 || k > i || k == j || v.get(k - 1) <= v.get(k),
-        j == i || v.get(j - 1) <= v.get(j + 1),
-        j == 1 || v.get(j - 2) <= v.get(j - 1),
-        v.get(j - 1) > v.get(j)
+        k == 0 || k > i || k == j || v[k - 1] <= v[k],
+        j == i || v[j - 1] <= v[j + 1],
+        j == 1 || v[j - 2] <= v[j - 1],
+        v[j - 1] > v[j]
     }
     ensures |r| {
         r.len() == old(v.len()), j - 1 < j, j - 1 <= i,
-        k == 0 || k > i || k == j - 1 || r.get(k - 1) <= r.get(k),
-        j == 1 || r.get(j - 2) <= r.get(j),
-        k >= r.len() || k == j - 1 || k == j || r.get(k) == old(v.get(k)),
-        (if r.get(j - 1) == key { 1 } else { 0 }) +
-        (if r.get(j) == key { 1 } else { 0 }) ==
-        (if old(v.get(j - 1)) == key { 1 } else { 0 }) +
-        (if old(v.get(j)) == key { 1 } else { 0 })
+        k == 0 || k > i || k == j - 1 || r[k - 1] <= r[k],
+        j == 1 || r[j - 2] <= r[j],
+        k >= r.len() || k == j - 1 || k == j || r[k] == old(v[k]),
+        (if r[j - 1] == key { 1 } else { 0 }) +
+        (if r[j] == key { 1 } else { 0 }) ==
+        (if old(v[j - 1]) == key { 1 } else { 0 }) +
+        (if old(v[j]) == key { 1 } else { 0 })
     }
 {
-    let t = v.get(j - 1);
-    v.set(j - 1, v.get(j));
-    v.set(j, t);
+    let t = v[j - 1];
+    v[j - 1] = v[j];
+    v[j] = t;
     v
 }
 
 fn advance(v: Vec<u64>, i: u64, j: u64, k: u64) -> u64
     requires {
         i < v.len(), j <= i,
-        k == 0 || k > i || k == j || v.get(k - 1) <= v.get(k),
-        !(j > 0 && v.get(j - 1) > v.get(j))
+        k == 0 || k > i || k == j || v[k - 1] <= v[k],
+        !(j > 0 && v[j - 1] > v[j])
     }
     ensures |next| {
         next <= v.len(), v.len() - next < v.len() - i,
-        k == 0 || k >= next || v.get(k - 1) <= v.get(k)
+        k == 0 || k >= next || v[k - 1] <= v[k]
     }
 {
     i + 1
@@ -63,9 +63,9 @@ fn advance(v: Vec<u64>, i: u64, j: u64, k: u64) -> u64
 fn finish(v: Vec<u64>, i: u64, k: u64) -> bool
     requires {
         i <= v.len(), i >= v.len(),
-        k == 0 || k >= i || v.get(k - 1) <= v.get(k)
+        k == 0 || k >= i || v[k - 1] <= v[k]
     }
     ensures |r| { r }
 {
-    k == 0 || k >= v.len() || v.get(k - 1) <= v.get(k)
+    k == 0 || k >= v.len() || v[k - 1] <= v[k]
 }

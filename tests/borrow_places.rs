@@ -20,11 +20,11 @@ fn wipe(mut m: Map<u64, R>) -> u64 uses { Console } { m.clear(); 0 }
 fn put_row(mut m: Map<u64, Vec<R>>) uses { Console } { m.get(1).set(0, make(9)); }
 fn maps() -> S uses { Console } {
     let mut a = Map<u64, R>.new();
-    a.set(1, make(1));
+    a[1] = make(1);
     let b = Map<u64, u64>.new();
     let mut c = Map<u64, R>.new();
-    c.set(1, make(3));
-    new S { a: a, b: b, c: c }
+    c[1] = make(3);
+    new S { a, b, c }
 }
 "#;
 

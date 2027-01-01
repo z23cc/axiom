@@ -64,7 +64,7 @@ pub fn closure_pipeline(scale: u64, bias: u64, x: u64) -> u64 {
 }
 
 priv fn handle_async_triple(param: str, _body: str) -> str {
-    let n: u64 = Str.to_u64(param);
+    let n: u64 = param.parse_u64().unwrap_or(0);
     f"async_triple={n * 3}"
 }
 
@@ -82,13 +82,13 @@ pub fn main() -> u64 uses { Net, Clock } {
     let cl: u64 = closure_pipeline(7, 5, 6);
 
     // 4. Production Str stdlib (`trim`, `slice`, `starts_with`, `ends_with`, `replace`)
-    let clean: str = Str.trim("  axiom_v31_ironclad  ");
-    let sub: str = Str.slice(clean, 0, 9);
-    let rep: str = Str.replace(clean, "ironclad", "apex");
-    let str_ok: u64 = if Str.starts_with(clean, "axiom_")
-        && Str.ends_with(clean, "ironclad")
-        && Str.eq(sub, "axiom_v31")
-        && Str.eq(rep, "axiom_v31_apex")
+    let clean: str = "  axiom_v31_ironclad  ".trim_ascii();
+    let sub: str = clean.slice(0, 9);
+    let rep: str = clean.replace("ironclad", "apex");
+    let str_ok: u64 = if clean.starts_with("axiom_")
+        && clean.ends_with("ironclad")
+        && sub == "axiom_v31"
+        && rep == "axiom_v31_apex"
     {
         2000
     } else {
@@ -102,7 +102,7 @@ pub fn main() -> u64 uses { Net, Clock } {
     let port: u64 = router.serve_async(0);
     let r1: str = sanitize(Net.http_get("127.0.0.1", port, "/triple/14"));
     let r2: str = sanitize(Net.http_post("127.0.0.1", port, "/echo", "kqueue_epoll"));
-    let net_ok: u64 = if Str.eq(r1, "async_triple=42") && Str.eq(r2, "ok=kqueue_epoll") {
+    let net_ok: u64 = if r1 == "async_triple=42" && r2 == "ok=kqueue_epoll" {
         3000
     } else {
         0
@@ -118,9 +118,9 @@ test "v31_spilling_f64_closures_and_str" {
     let fp: f64 = f64_decay_4x(20, 0.5);
     assert(fp > 2.499 && fp < 2.501);
     assert_eq(closure_pipeline(7, 5, 6), 67);
-    assert_eq(Str.trim("  hi  "), "hi");
-    assert_eq(Str.slice("abcdef", 1, 4), "bcd");
-    assert(Str.starts_with("axiom_v31", "axiom"));
-    assert(Str.ends_with("axiom_v31", "v31"));
-    assert_eq(Str.replace("a-b-c", "-", "_"), "a_b_c");
+    assert_eq("  hi  ".trim_ascii(), "hi");
+    assert_eq("abcdef".slice(1, 4), "bcd");
+    assert("axiom_v31".starts_with("axiom"));
+    assert("axiom_v31".ends_with("v31"));
+    assert_eq("a-b-c".replace("-", "_"), "a_b_c");
 }

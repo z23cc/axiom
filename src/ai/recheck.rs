@@ -445,7 +445,7 @@ mod tests {
         let source = "module m
             struct D { n: u64 }
             impl Drop for D { fn drop(self) { 1 / self.n; } }
-            fn mk(n: u64) -> D { new D { n: n } }
+            fn mk(n: u64) -> D { new D { n } }
             fn f() -> u64 ensures { true } { 1 / mk(0).n }
             fn main() -> u64 { f() }";
         let (row, run) = check(source, true);
@@ -498,7 +498,7 @@ mod tests {
             "module m
              fn f() -> u64 ensures |r| { r == 2 } {
                  let mut i = 0;
-                 while i < 2 invariant { i <= 2 } decreases { 0 - i + 2 } { i = i + 1; }
+                 while i < 2 invariant { i <= 2 } decreases { 0 - i + 2 } { i += 1; }
                  i
              }
              fn main() -> u64 { f() }",
@@ -560,10 +560,10 @@ mod tests {
             ),
             (
                 "module m
-             extern fn my_unknown_c_fn(x: i32) -> unit;
+             extern fn my_unknown_c_fn(x: i32);
              struct Good { n: i32 }
              impl Drop for Good { fn drop(self) uses { Ffi } { my_unknown_c_fn(self.n); } }
-             fn f(n: i32) uses { Ffi } ensures { true } { let g = new Good { n: n }; }",
+             fn f(n: i32) uses { Ffi } ensures { true } { let g = new Good { n }; }",
                 "it calls the foreign function `my_unknown_c_fn`",
             ),
             (

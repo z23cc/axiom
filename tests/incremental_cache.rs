@@ -358,7 +358,7 @@ fn generic_signed_field_proofs_agree_across_checkers() {
             fn f() -> u64 ensures |r| {{ {claim} }} {{
                 let b: Box<i64> = new Box<i64> {{ v: 0 }};
                 if b.v -% 1 > 3 {{ return 1; }}
-                return 2;
+                2
             }}
             fn main() -> u64 {{ f() }}"
         );
@@ -546,8 +546,8 @@ fn each_run_gives_the_same_code() {
             let mut v: Vec<u64> = Vec<u64>.with_capacity(n);
             let mut x: Vec<u64> = Vec<u64>.with_capacity(n);
             let mut i: u64 = 0;
-            while i < n { v.push(i *% 3); x.push(i *% 5); i = i + 1; }
-            v.get(7) + x.get(9)
+            while i < n { v.push(i *% 3); x.push(i *% 5); i += 1; }
+            v[7] + x[9]
         }";
     fs::write(root.join("main.ax"), source).unwrap();
     // Each process has its own order of the hash maps.
@@ -601,7 +601,7 @@ fn cold_jits_compile_four_thousand_functions_within_thirty_seconds() {
     let a = x *% {} +% y;
     let b = a ^ (x >> 7);
     let mut s: u64 = b;
-    if a > b {{ s = s +% {i}; }} else {{ s = s ^ y; }}
+    if a > b {{ s +%= {i}; }} else {{ s ^= y; }}
     {tail}
 }}",
             2 * i + 3
@@ -668,7 +668,7 @@ impl Meter {
         let mut i: u64 = 0;
         while i < n {
             s = s + self.step + i;
-            i = i + 1;
+            i += 1;
         }
         s
     }
@@ -695,7 +695,7 @@ impl Meter {
         let mut i: u64 = 0;
         while i < n {
             s = s + self.step + i;
-            i = i + 1;
+            i += 1;
         }
         s
     }
@@ -749,16 +749,16 @@ fn full_ssa_jit_fn_cache_persists_strings_and_runtime_calls_across_engines() {
     let m = module(
         r#"module full_ssa_disk_cache
 fn score_payload(n: u64) -> u64 {
-    let mut v: Vec<u64> = Vec.new();
+    let mut v: Vec<u64> = [];
     let mut i: u64 = 0;
     while i < n {
         v.push(i + 1);
-        i = i + 1;
+        i += 1;
     }
     let label: str = "axiom-disk-cached";
     let mut mp: Map<str, u64> = Map<str, u64>.new();
-    mp.set(label, v.wrapping_sum());
-    mp.get(label) + Str.len(label)
+    mp[label] = v.wrapping_sum();
+    mp.get_or(label, 0) + label.len()
 }
 fn main() -> u64 {
     score_payload(10)

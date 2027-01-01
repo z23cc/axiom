@@ -7,7 +7,7 @@ An Axiom source file (`.ax`) contains a module header, imports, and declarations
 Save this as `peak.ax`. The function keeps the larger of two readings. Its contract says that the result is at least as large as each input and is one of the two inputs.
 
 ```axiom
-module peak;
+module peak
 
 fn higher(a: u64, b: u64) -> u64
     ensures |r| { r >= a, r >= b, r == a || r == b }

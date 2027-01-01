@@ -5,9 +5,9 @@ const SWAP: &str = "fn f(take v: Vec<u64>, i: u64, j: u64, key: u64) -> Vec<u64>
     requires { i < v.len(), j < v.len() }
     ensures |r| { r.filter(|x| x == key).count() == old(v.filter(|x| x == key).count()) }
 {
-    let t = v.get(i);
-    v.set(i, v.get(j));
-    v.set(j, t);
+    let t = v[i];
+    v[i] = v[j];
+    v[j] = t;
     v
 }";
 
@@ -32,9 +32,9 @@ fn fixed_swap_preserves_a_literal_count() {
     requires { v.len() >= 2 }
     ensures |r| { r.filter(|x| x == 18446744073709551615).count() == old(v.filter(|x| x == 18446744073709551615).count()) }
 {
-    let t = v.get(0);
-    v.set(0, v.get(1));
-    v.set(1, t);
+    let t = v[0];
+    v[0] = v[1];
+    v[1] = t;
     v
 }";
     assert_eq!(status(fixed), VerifyStatus::Proven);
@@ -47,12 +47,12 @@ fn arbitrary_swaps_preserve_counts_even_when_indices_coincide() {
     requires { i < v.len(), j < v.len(), k < v.len() }
     ensures |r| { r.filter(|x| x == key).count() == old(v.filter(|x| x == key).count()) }
 {
-    let t = v.get(i);
-    v.set(i, v.get(j));
-    v.set(j, t);
-    let u = v.get(j);
-    v.set(j, v.get(k));
-    v.set(k, u);
+    let t = v[i];
+    v[i] = v[j];
+    v[j] = t;
+    let u = v[j];
+    v[j] = v[k];
+    v[k] = u;
     v
 }";
     assert_eq!(status(twice), VerifyStatus::Proven);

@@ -18,7 +18,7 @@ fn valid(hex: str) -> bool {
 fn check_bytes(b: Bytes, crc: u64, expected: str) -> bool {
     let actual: u64 = b.crc32();
     let digest: Bytes = b.sha256();
-    actual == crc && digest.len() == 32 && Str.eq(digest.to_hex(), expected)
+    actual == crc && digest.len() == 32 && digest.to_hex() == expected
 }
 fn main() -> u64 {
     // ASCII including NUL, then the endpoints of each UTF-8 scalar range.
@@ -195,17 +195,17 @@ fn a_payload_of_the_library_has_the_methods_of_its_type() {
         import std_codec;
         fn len(hex: str) -> u64 {
             match Bytes.try_from_hex(hex) {
-                Result<Bytes, BytesError>.Ok as v => v.value.len(),
-                Result<Bytes, BytesError>.Err as e => 90 + e.error.offset
+                Ok(v) => v.len(),
+                Err(e) => 90 + e.offset
             }
         }
-        fn first(o: Option<Bytes>) -> u64 { match o { Option<Bytes>.Some as b => b.value.get(0), Option<Bytes>.None => 0 } }
+        fn first(o: Option<Bytes>) -> u64 { match o { Some(b) => b.get(0), None => 0 } }
         fn main() -> u64 {
             let rows = match Codec.csv_decode(Bytes.from_str(\"a,b\")) {
-                Result<Csv, BytesError>.Ok as v => v.value.rows(),
-                Result<Csv, BytesError>.Err as e => 90
+                Ok(v) => v.rows(),
+                Err(_) => 90
             };
-            len(\"abcd\") * 10000 + rows * 1000 + first(new Option<Bytes>.Some { value: Bytes.from_str(\"AB\") })
+            len(\"abcd\") * 10000 + rows * 1000 + first(Some(Bytes.from_str(\"AB\")))
         }";
     engines::agree_in(source, &[], 21065);
 }

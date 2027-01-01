@@ -8,8 +8,8 @@ use support::cli;
 const ITEMS: &str = "module m
 struct Bag { row: Vec<u64>, n: u64 }
 enum Item { One, Many { row: Vec<u64> } }
-fn row(n: u64) -> Vec<u64> { let mut v = Vec.new(); for i in 0..n { v.push(n); } v }
-fn cell(n: u64) -> Map<u64, Vec<u64>> { let mut m = Map<u64, Vec<u64>>.new(); m.set(n, row(n)); m }
+fn row(n: u64) -> Vec<u64> { let mut v: Vec<u64> = []; for i in 0..n { v.push(n); } v }
+fn cell(n: u64) -> Map<u64, Vec<u64>> { let mut m = Map<u64, Vec<u64>>.new(); m[n] = row(n); m }
 fn text(n: u64) -> StrBuf { let mut s = StrBuf.new(); s.push_u64(n); s }
 fn new(n: u64) -> T { NEW }
 fn size(x: T) -> u64 { SIZE }
@@ -20,7 +20,7 @@ fn same(n: u64) -> u64 { n }
 struct Net { items: Vec<T> }
 trait Step { fn step(mut self) -> u64; }
 impl Step for Net { fn step(mut self) -> u64 { swap(mut self.items) } }
-fn swap(mut v: Vec<T>) -> u64 { v.set(0, new(2)); noise(); 1 }
+fn swap(mut v: Vec<T>) -> u64 { v[0] = new(2); noise(); 1 }
 fn swapped(mut v: Vec<T>) -> bool { swap(mut v) == 1 }
 fn cut(mut row: Vec<u64>) -> u64 { row = [9]; noise(); 1 }
 fn cleared(mut m: Map<u64, T>) -> bool { wipe(mut m) == 1 }
@@ -282,8 +282,8 @@ fn a_tensor_stays_when_its_place_gets_another_one() {
     let items = "fn t(n: u64) -> Tensor { Tensor.fill(n, 1, 1.0) }
         fn both(x: Tensor, n: u64) -> u64 { x.rows() * 10 + n }
         struct Net { w: Vec<Tensor> }
-        impl Net { fn step(mut self) -> u64 { self.w.set(0, t(5)); 1 } }
-        fn swap(mut v: Vec<Tensor>) -> u64 { v.set(0, t(5)); 1 }";
+        impl Net { fn step(mut self) -> u64 { self.w[0] = t(5); 1 } }
+        fn swap(mut v: Vec<Tensor>) -> u64 { v[0] = t(5); 1 }";
     let cases = [
         (
             "let mut v: Vec<Tensor> = Vec.new(); v.push(t(3)); both(v[0], swap(mut v))",

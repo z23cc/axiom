@@ -29,8 +29,8 @@ fn even_sum(n: u64) -> u64
     let mut sum: u64 = 0;
     while i < n invariant { i <= n } {
         sum = term + sum;
-        term = term + 2;
-        i = i + 1;
+        term += 2;
+        i += 1;
     }
     sum
 }";

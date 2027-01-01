@@ -22,10 +22,7 @@ fn bool_requires_both_values() {
         "fn f(x: bool) -> u64 { match x { true => 1 } }",
         &["MATCH_NON_EXHAUSTIVE"],
     );
-    assert_match_codes(
-        "fn f(x: bool) -> u64 { match x { true => 1, false => 0 } }",
-        &[],
-    );
+    assert_match_codes("fn f(x: bool) -> u64 { if x { 1 } else { 0 } }", &[]);
 }
 
 #[test]

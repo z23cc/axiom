@@ -286,8 +286,8 @@ mod tests {
                 let mut sb = StrBuf.new();
                 sb.push_str("alpha");
                 let mut m = Map<str, u64>.new();
-                m.set("alpha", 7);
-                Str.len(sb.as_str()) + m.get_or(sb.as_str(), 0)
+                m["alpha"] = 7;
+                sb.as_str().len() + m.get_or(sb.as_str(), 0)
             }"#,
         );
         assert!(
@@ -311,7 +311,7 @@ mod tests {
                 sb.push_str(sb.as_str());
                 let kept = snap(sb);
                 sb.clear();
-                Str.len(kept)
+                kept.len()
             }"#,
         );
         assert_eq!(

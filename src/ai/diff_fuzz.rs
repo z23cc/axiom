@@ -281,7 +281,7 @@ fn gen_unroll_inlining_gvn(rng: &mut Rng, idx: usize) -> String {
                 if mode == {mode_eq} {{\n\
                     acc = step_{idx}(acc, i, inv1 ^ inv2);\n\
                 }} else {{\n\
-                    acc = acc + dead_v;\n\
+                    acc += dead_v;\n\
                 }}\n\
             }}\n\
             acc\n\
@@ -354,9 +354,9 @@ fn gen_signed_i64_diamond(rng: &mut Rng, idx: usize) -> String {
                 }} else {{\n\
                     delta = -(x % {d}) + (y / {d});\n\
                 }}\n\
-                x = x +% delta;\n\
-                y = y -% ((delta -% bias) >> {shift});\n\
-                i = i + 1;\n\
+                x +%= delta;\n\
+                y -%= ((delta -% bias) >> {shift});\n\
+                i += 1;\n\
             }}\n\
             x *% 3 -% y\n\
         }}\n\n\
@@ -427,9 +427,9 @@ fn gen_nested_struct_mut(rng: &mut Rng, idx: usize) -> String {
          fn step_outer(mut o: Outer, k: u64) -> i64 {{\n\
              let mut next_a: i64 = o.inner.a + {step_a};\n\
              if (k & 1) == 0 {{\n\
-                 next_a = next_a - 3;\n\
+                 next_a -= 3;\n\
              }} else {{\n\
-                 next_a = next_a + 2;\n\
+                 next_a += 2;\n\
              }}\n\
              let next_b: f64 = o.inner.b + {scale:.1};\n\
              o.inner = new Inner {{ a: next_a, b: next_b }};\n\
@@ -441,8 +441,8 @@ fn gen_nested_struct_mut(rng: &mut Rng, idx: usize) -> String {
              let mut acc: i64 = 0;\n\
              let mut i: u64 = 0;\n\
              while i < {n} {{\n\
-                 acc = acc + step_outer(mut o, i);\n\
-                 i = i + 1;\n\
+                 acc += step_outer(mut o, i);\n\
+                 i += 1;\n\
              }}\n\
              let bonus: i64 = if o.inner.b > 3.0 {{ 17 }} else {{ -11 }};\n\
              acc + o.inner.a + bonus + (o.tag % 97)\n\
@@ -489,9 +489,9 @@ fn gen_payload_enum_match(rng: &mut Rng, idx: usize) -> String {
                          Packet.Empty\n\
                      }}\n\
                  }};\n\
-                 sum = sum + eval_pkt(p, i - 4);\n\
-                 i = i + 1;\n\
-                 uval = uval + 7;\n\
+                 sum += eval_pkt(p, i - 4);\n\
+                 i += 1;\n\
+                 uval += 7;\n\
              }}\n\
              sum\n\
          }}\n"
@@ -510,23 +510,23 @@ fn gen_vec_cond_take_drop(rng: &mut Rng, idx: usize) -> String {
              let mut i: u64 = 0;\n\
              let len: u64 = v.len();\n\
              while i < len {{\n\
-                 s = s + v.get(i);\n\
-                 i = i + 1;\n\
+                 s += v[i];\n\
+                 i += 1;\n\
              }}\n\
              s + len\n\
          }}\n\
          fn run_once(k: u64) -> u64 {{\n\
-             let mut v = Vec.new();\n\
+             let mut v: Vec<u64> = [];\n\
              let mut i: u64 = 0;\n\
              while i < {n} {{\n\
                  v.push((i * {seed_mul} + k) & 255);\n\
-                 i = i + 1;\n\
+                 i += 1;\n\
              }}\n\
              let mut out: u64 = 0;\n\
              if (k & 1) == {take_bit} {{\n\
                  out = consume_vec(take v);\n\
              }} else {{\n\
-                 out = v.get(0) + v.get(v.len() - 1) + v.len();\n\
+                 out = v[0] + v[v.len() - 1] + v.len();\n\
              }}\n\
              out\n\
          }}\n\
@@ -535,8 +535,8 @@ fn gen_vec_cond_take_drop(rng: &mut Rng, idx: usize) -> String {
              let mut total: u64 = 0;\n\
              let mut k: u64 = 0;\n\
              while k < 6 {{\n\
-                 total = total + run_once(k);\n\
-                 k = k + 1;\n\
+                 total += run_once(k);\n\
+                 k += 1;\n\
              }}\n\
              let after: u64 = Mem.live_allocs();\n\
              if after == before {{ total }} else {{ 999999999 }}\n\
@@ -586,7 +586,7 @@ fn gen_short_circuit(rng: &mut Rng, idx: usize) -> String {
     format!(
         r#"module fuzz_short_{idx}
 fn hit(mut n: u64, delta: u64) -> bool {{
-    n = n + delta;
+    n += delta;
     true
 }}
 fn visit(gate: bool) -> bool {{
@@ -638,7 +638,7 @@ fn gen_capturing_vec_chain(rng: &mut Rng, idx: usize) -> String {
     format!(
         r#"module fuzz_capture_{idx}
 fn main() -> u64 {{
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     for i in 0..{length} {{ v.push(i); }}
     let scale: u64 = {scale};
     let bias: u64 = {bias};

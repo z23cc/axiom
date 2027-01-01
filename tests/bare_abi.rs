@@ -59,8 +59,8 @@ fn constrained_asm_passes_the_output_to_the_next_instruction() {
         let source = format!(
             r#"module operands
 extern fn increment(code: str, constraints: str, x: u64) -> u64 uses {{ Ffi }} = bare_asm_out;
-extern fn bare_asm_in(code: str, constraints: str, x: u64) -> unit uses {{ Ffi }};
-fn _start() -> unit uses {{ Ffi }} {{
+extern fn bare_asm_in(code: str, constraints: str, x: u64) uses {{ Ffi }};
+fn _start() uses {{ Ffi }} {{
     let value = sanitize(increment("{code}", "{constraints},~{{cc}},~{{memory}}", 41));
     bare_asm_in("{consume}", "r,~{{{clobber}}}", value);
 }}
@@ -91,7 +91,7 @@ fn constrained_asm_rejects_mismatched_ffi_signatures() {
         let source = format!(
             r#"module operands
 extern fn instruction(code: str, constraints: str, x: {ty}) -> {ret} uses {{ Ffi }} = {name};
-fn _start() -> unit uses {{ Ffi }} {{ instruction("nop", "{constraints}", 41); }}
+fn _start() uses {{ Ffi }} {{ instruction("nop", "{constraints}", 41); }}
 "#
         );
         rejected(&source, X86, name);
@@ -111,7 +111,7 @@ fn constrained_asm_rejects_invalid_operands_before_assembly() {
         let source = format!(
             r#"module operands
 extern fn bare_asm_out(code: str, constraints: str, x: u64) -> u64 uses {{ Ffi }};
-fn _start() -> unit uses {{ Ffi }} {{ bare_asm_out("{code}", "{constraints}", 41); }}
+fn _start() uses {{ Ffi }} {{ bare_asm_out("{code}", "{constraints}", 41); }}
 "#
         );
         rejected(&source, X86, "bare_asm_out");
@@ -120,9 +120,9 @@ fn _start() -> unit uses {{ Ffi }} {{ bare_asm_out("{code}", "{constraints}", 41
 
 const VECTOR: &str = r#"module vectors
 extern fn vector() -> u64 uses { Ffi } = bare_interrupt_tick;
-extern fn bare_volatile_write64(addr: u64, value: u64) -> unit uses { Ffi };
-fn tick(frame: u64) -> unit uses { Ffi } { bare_volatile_write64(4096, frame); }
-fn _start() -> unit uses { Ffi } { bare_volatile_write64(8192, sanitize(vector())); }
+extern fn bare_volatile_write64(addr: u64, value: u64) uses { Ffi };
+fn tick(frame: u64) uses { Ffi } { bare_volatile_write64(4096, frame); }
+fn _start() uses { Ffi } { bare_volatile_write64(8192, sanitize(vector())); }
 "#;
 
 fn vector_stub<'a>(ir: &'a str, getter: &str, vector: &str) -> &'a str {
@@ -222,10 +222,10 @@ fn interrupt_rejects_invalid_getters_and_handlers() {
         .unwrap();
     for invalid in [
         "",
-        "fn tick() -> unit {}",
-        "fn tick(frame: i64) -> unit {}",
+        "fn tick() {}",
+        "fn tick(frame: i64) {}",
         "fn tick(frame: u64) -> u64 { frame }",
-        "fn tick(frame: u64) -> unit requires { frame == 0 } {}",
+        "fn tick(frame: u64) requires { frame == 0 } {}",
     ] {
         rejected(&VECTOR.replace(handler, invalid), X86, "tick");
     }

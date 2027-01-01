@@ -490,7 +490,7 @@ fn a_function_passes_its_callback_on() {
              trait Mapper { fn total(self, f: fn(u64) -> u64) -> u64; }
              impl Mapper for Bag {
                  fn total(self, f: fn(u64) -> u64) -> u64 {
-                     let mut s = 0; for x in self.v { s = s + f(x) * self.k; } s
+                     let mut s = 0; for x in self.v { s += f(x) * self.k; } s
                  }
              }
              impl Bag {
@@ -624,7 +624,7 @@ fn a_call_with_a_closure_runs_its_arguments_from_left_to_right() {
     for (items, body, value) in [
         // 1, then 2 * 100 + (2 + 2) * 10 + 3
         (
-            "fn next(mut id: u64) -> u64 { id = id + 1; id }
+            "fn next(mut id: u64) -> u64 { id += 1; id }
              fn call(id: u64, f: fn(u64) -> u64, last: u64) -> u64 {
                  id * 100 + f(id) * 10 + last
              }",
@@ -665,7 +665,7 @@ fn a_closure_and_an_arm_of_handle_drop_what_they_make() {
         impl Drop for Track {
             fn drop(self) uses { Console } { Console.print(2000 + self.id); }
         }
-        fn mk(id: u64) -> Track uses { Console } { Console.print(1000 + id); new Track { id: id } }
+        fn mk(id: u64) -> Track uses { Console } { Console.print(1000 + id); new Track { id } }
         fn eat(take t: Track) -> u64 uses { Console } { Console.print(4000 + t.id); 0 }
         fn two(a: u64, b: u64) -> u64 { a + b }
         fn sum(v: Vec<u64>) -> u64 { let mut s: u64 = 0; for x in v { s += x; } s }";
@@ -754,7 +754,7 @@ fn a_closure_can_call_a_generic_function() {
             "6",
         ),
         (
-            "fn some(x: u64) -> Option<u64> { new Option<u64>.Some { value: x } }",
+            "fn some(x: u64) -> Option<u64> { Some(x) }",
             "u64",
             "[6].map(|z| some(z).map(|w| w + 1).unwrap_or(0)).sum()",
             "7",

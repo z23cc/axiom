@@ -168,7 +168,7 @@ fn autofix_repairs_syntax_slips_only_in_code_and_only_if_there_are_any() {
     let program = axiom::ai::program::Program::at(&dir.join("m.ax"));
     let mut faults = Vec::new();
     for body in [
-        "/* the 6\" pipe */\nfn main() -> u64 { Str.len(\"std::io -> ()\") }",
+        "/* the 6\" pipe */\nfn main() -> u64 { \"std::io -> ()\".len() }",
         "effect E { fn note(op: u64) -> u64; }\nfn main() -> u64 { 1 }",
         "fn f(elif: u64) -> u64 { let op = elif; op }",
         "import lib;\nfn main() -> u64 { lib::pay(2) }",
@@ -253,7 +253,7 @@ fn autofix_changes_the_method_and_not_a_function_of_the_same_name() {
     let src = "module m
 struct A { x: u64 }
 fn go(x: u64) -> u64 { x }
-impl A { fn go(self) -> u64 { Console.print(\"x\", self.x); let n = 1; n = n + self.x; n } }
+impl A { fn go(self) -> u64 { Console.print(\"x\", self.x); let n = 1; n += self.x; n } }
 fn set(n: u64) -> u64 { let m = n; m }
 ";
     // The function can also come last.
@@ -552,7 +552,7 @@ fn compute(x: u64) -> u64
     requires { x <= 100000 }
     ensures |r| { r == x * 2 + 1 }
 {
-    return 0;
+    0
 }
 fn main() -> u64 {
     compute(42)
@@ -1093,7 +1093,7 @@ fn fuzz_calls_a_function_with_values_of_its_parameter_types() {
     );
     support::cli(&proven, &["verify-loop"], 0);
     support::cli(&proven, &["ship", "-o", "./prog"], 0);
-    let text = "fn text(x: str) -> u64 ensures |r| { r == Str.len(x) } { Str.len(x) }";
+    let text = "fn text(x: str) -> u64 ensures |r| { r == x.len() } { x.len() }";
     let report = fuzz(&format!("{proven}\n{text}"), 0);
     assert_eq!(report["all_passed"], true);
     assert_eq!(report["functions"].as_array().unwrap().len(), 3);
@@ -1160,7 +1160,7 @@ fn fuzz_ends_when_a_function_does_not() {
 fn fuzz_simplifies_an_index_and_the_length_that_it_exceeds() {
     let source = "module index
         fn f(v: Vec<u64>, n: u64) -> u64 requires { v.len() > 0 && n > 50 } ensures |r| { r == 0 } {
-            v.get(n)
+            v[n]
         }";
     let finding = &fuzz(source, 2)["functions"][0]["finding"];
     let simplest = serde_json::json!({ "v": "[0]", "n": "51" });
@@ -1215,8 +1215,8 @@ fn a_function_ships_only_with_a_proof_or_a_run() {
 #[test]
 fn a_failed_test_shows_what_it_printed() {
     let source = "module tests
-        test bad { Console.print(\"value\", 41); assert_eq(41, 42); }
-        test good { Console.print(\"quiet\"); assert_eq(1, 1); }";
+        test \"bad\" { Console.print(\"value\", 41); assert_eq(41, 42); }
+        test \"good\" { Console.print(\"quiet\"); assert_eq(1, 1); }";
     let (out, _) = support::cli(source, &["test"], 1);
     let lines: Vec<_> = out.lines().collect();
     let failed = lines.iter().position(|line| line.contains("FAILED"));
@@ -1258,8 +1258,8 @@ fn a_huge_allocation_does_not_stop_the_next_test() {
             "module tests
              table T {{ a: u64 }}
              fn make() -> u64 uses {{ T }} {{ {body} }}
-             test huge {{ assert_eq(make(), 1); }}
-             test next {{ assert_eq(1, 1); }}"
+             test \"huge\" {{ assert_eq(make(), 1); }}
+             test \"next\" {{ assert_eq(1, 1); }}"
         );
         let (out, err) = support::cli(&source, &["test"], 1);
         let line = |name: &str| out.lines().find(|line| line.contains(name));
@@ -1406,7 +1406,7 @@ fn pass_through(v: Vec<u64>) -> Vec<u64> {
 
 fn send_batch() -> u64 uses { Task } {
     let ch = Channel<Vec<u64>>.new();
-    let batch = Vec.new();
+    let batch: Vec<u64> = [];
     batch.push(42);
     ch.send(batch);
     let out = ch.recv();
@@ -1486,7 +1486,7 @@ fn auto_patches_change_the_place_of_their_diagnostic_or_nothing() {
             "    v.len()\n",
         ),
         (
-            "fn f(x: u64) -> u64\n    requires { x < 5 }\n{\n    // let n\n    let n = x;\n    n = n + 1;\n    n\n}".to_string(),
+            "fn f(x: u64) -> u64\n    requires { x < 5 }\n{\n    // let n\n    let n = x;\n    n += 1;\n    n\n}".to_string(),
             "    let mut n = x;\n",
             "    // let n\n",
         ),
@@ -1503,7 +1503,7 @@ fn auto_patches_change_the_place_of_their_diagnostic_or_nothing() {
     // With `mut n`, the caller would have to change too. Whatever the tool does, the report is true.
     let src = "module r
 fn bump(n: u64) -> u64 { let m = n; m }
-fn f(n: u64) -> u64 { n = n + 1; n }
+fn f(n: u64) -> u64 { n += 1; n }
 fn main() -> u64 { let n = 4; f(n) + n }
 ";
     let rep = axiom::superopt::apply_diagnostic_patches(src).unwrap();
@@ -2596,7 +2596,7 @@ fn a_context_pack_finds_who_uses_the_focus_in_other_files() {
     let library = "module lib_b
         pub struct Token { v: u64 }
         impl Token { pub fn twice(self) -> u64 { self.v * 2 } }
-        pub fn make_token(v: u64) -> Token { new Token { v: v } }
+        pub fn make_token(v: u64) -> Token { new Token { v } }
         pub fn a() -> u64 { 1 }
     ";
     let main = "module main
@@ -2691,7 +2691,7 @@ fn a_context_pack_tells_items_of_one_name_apart() {
             "module app
             import lib;
             struct Q { p: P }
-            impl Q { fn area(self) -> u64 { return self.p.area(); } }
+            impl Q { fn area(self) -> u64 { self.p.area() } }
             fn other() -> u64 { 1 }",
         ),
         (
@@ -2746,12 +2746,12 @@ fn a_context_pack_follows_the_imports_of_a_file() {
             "// === file: db.ax",
             [
                 "module db
-                pub fn load(id: u64) -> u64 { return id * 100; }",
+                pub fn load(id: u64) -> u64 { id * 100 }",
                 "module fake_db
-                pub fn load(id: u64) -> u64 { return 7; }",
+                pub fn load(id: u64) -> u64 { 7 }",
                 "module app_test
                 import fake_db as db;
-                fn price(id: u64) -> u64 { return db::load(id) + 1; }",
+                fn price(id: u64) -> u64 { db::load(id) + 1 }",
             ],
         ),
         (
@@ -2762,11 +2762,11 @@ fn a_context_pack_follows_the_imports_of_a_file() {
                 "module db
                 pub struct S { id: u64 }",
                 "module fake_db
-                pub fn load(id: u64) -> u64 { return 7; }",
+                pub fn load(id: u64) -> u64 { 7 }",
                 "module app_test
                 import db;
                 trait Show { fn show(self) -> u64; }
-                impl Show for db::S { fn show(self) -> u64 { return self.id; } }",
+                impl Show for db::S { fn show(self) -> u64 { self.id } }",
             ],
         ),
     ] {

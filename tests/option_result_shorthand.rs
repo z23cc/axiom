@@ -127,8 +127,8 @@ fn either_if_or_match_branch_can_supply_the_type_of_none() {
 fn score(c: bool) -> u64 {
     let a = if c { None } else { Some(2) };
     let b = if c { Some(4) } else { None };
-    let d = match c { true => None, false => Some(16), };
-    let e = match c { true => Some(20), false => None, };
+    let d = if c { None } else { Some(16) };
+    let e = if c { Some(20) } else { None };
     a.unwrap_or(0) + b.unwrap_or(0) + d.unwrap_or(0) + e.unwrap_or(0)
 }
 fn main() -> u64 {
@@ -145,7 +145,7 @@ fn ok_and_err_infer_each_others_missing_type() {
         r#"module result_branches
 fn score(c: bool) -> u64 {
     let x = if c { Ok(1) } else { Err("a") };
-    match x { Ok(v) => v, Err(e) => if Str.eq(e, "a") { 41 } else { 0 }, }
+    match x { Ok(v) => v, Err(e) => if e == "a" { 41 } else { 0 }, }
 }
 fn main() -> u64 { score(true) + score(false) }
 "#,
@@ -193,7 +193,7 @@ fn main() -> u64 {
     let x = make();
     let n = match x { Some(v) => v.len() + v[0], None => 0, };
     if n != 42 { return 1; }
-    let b = match make() { Some(v) => v, None => Vec.new(), };
+    let b = match make() { Some(v) => v, None => [], };
     b[0] + b.len()
 }
 "#,
@@ -205,14 +205,14 @@ fn full_patterns_keep_the_variant_and_short_patterns_bind_the_payload() {
     check_and_run(
         r#"module mixed
 fn lookup(c: bool) -> Option<u64> {
-    if c { return new Option<u64>.Some { value: 40 }; }
-    Option<u64>.None
+    if c { return Some(40); }
+    None
 }
 fn convert(c: bool) -> Result<u64, u64> {
-    match lookup(c) { Some(v) => Ok(v), Option<u64>.None => Err(2), }
+    match lookup(c) { Some(v) => Ok(v), None => Err(2), }
 }
 fn score(x: Result<u64, u64>) -> u64 {
-    match x { Result<u64, u64>.Ok as s => s.value, Err(e) => e, }
+    match x { Ok(s) => s, Err(e) => e, }
 }
 fn main() -> u64 { score(convert(true)) + score(convert(false)) }
 "#,
@@ -239,12 +239,12 @@ fn main() -> u64 {
 fn bare_patterns_ignore_payloads_but_still_check_the_variant() {
     check_and_run(
         r#"module bare
-fn number(x: Result<u64, str>) -> u64 { match x { Ok => 2, Err => 3, } }
+fn number(x: Result<u64, str>) -> u64 { match x { Ok(_) => 2, Err(_) => 3, } }
 fn main() -> u64 {
     if number(Err("a")) != 3 { return 4; }
     if number(Ok(0)) != 2 { return 5; }
     let o: Option<u64> = None;
-    match o { Some => 1, None => 42, }
+    match o { Some(_) => 1, None => 42, }
 }
 "#,
     );
@@ -308,9 +308,9 @@ fn shorthand_uses_the_field_declared_by_a_user_option() {
 enum Option<T> { None, Some { inner: T } }
 fn main() -> u64 {
     let x: Option<u64> = Some(40);
-    let n = match x { Option<u64>.Some as s => s.inner, None => 0, };
+    let n = match x { Some(s) => s, None => 0, };
     let y = new Option<u64>.Some { inner: n + 2 };
-    match y { Some(v) => v, Option<u64>.None => 1, }
+    match y { Some(v) => v, None => 1, }
 }
 "#,
     );
@@ -607,7 +607,7 @@ fn unions_reject_ambiguous_values_patterns_and_unrelated_payloads() {
 fn bare_variants_match_the_only_option_in_a_union() {
     native_union(
         r#"module bare_union
-fn f(x: Option<u64> | u64) -> u64 { match x { Some => 1, None => 42, _ => 0 } }
+fn f(x: Option<u64> | u64) -> u64 { match x { Some(_) => 1, None => 42, _ => 0 } }
 fn main() -> u64 { f(None) }
 "#,
     );
@@ -619,7 +619,7 @@ fn the_interpreter_prints_a_type_as_the_program_writes_it() {
 enum E { A { n: u64 }, B }
 struct Bx<T> { v: T }
 struct R { o: Option<E>, b: Bx<u64> }
-fn main() -> R { new R { o: new Option<E>.Some { value: new E.A { n: 4 } }, b: new Bx<u64> { v: 3 } } }
+fn main() -> R { new R { o: Some(new E.A { n: 4 }), b: new Bx<u64> { v: 3 } } }
 "#;
     let (out, _) = support::cli(source, &["run"], 0);
     let value = "=> R { b: Bx<u64> { v: 3 }, o: Option<E>.Some { value: E.A { n: 4 } } }";

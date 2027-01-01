@@ -141,8 +141,8 @@ fn an_operand_keeps_its_value_when_a_later_one_changes_the_variable() {
              fn grow(mut v: Vec<u64>) -> Vec<u64> { v.push(9); vec(1) }
              fn main() -> u64 {
                  let mut o = new H { v: vec(3) }; let mut h = vec(3);
-                 o.v.set(h.len() - 2, len(grow(mut h)));
-                 o.v.get(0) * 10 + o.v.get(1)
+                 o.v[h.len() - 2] = len(grow(mut h));
+                 o.v[0] * 10 + o.v[1]
              }",
             24,
         ),
@@ -198,7 +198,7 @@ fn a_value_for_a_call_is_dropped_when_a_later_operand_leaves() {
             703,
         ),
         (
-            "fn f(c: bool) -> u64 uses { Console } { return eat(take mk(1), if c { return 7; } else { look(mk(2), 0) }); }",
+            "fn f(c: bool) -> u64 uses { Console } { eat(take mk(1), if c { return 7; } else { look(mk(2), 0) }) }",
             "1001 1 1001 1002 3002 2 4001 1",
             703,
         ),
@@ -216,7 +216,7 @@ fn a_value_for_a_call_is_dropped_when_a_later_operand_leaves() {
         ),
         (
             "fn f(c: bool) -> u64 uses { Console } {
-                 let mut v = Vec<u64>.new(); v.push(eat(take mk(1), if c { return 7; } else { 2 })); v[0]
+                 let mut v: Vec<u64> = []; v.push(eat(take mk(1), if c { return 7; } else { 2 })); v[0]
              }",
             "1001 1 1001 4001 1",
             703,
@@ -332,13 +332,13 @@ fn a_value_that_a_call_took_is_not_dropped_again_when_the_statement_leaves() {
 fn a_new_receiver_in_a_later_operand_is_dropped() {
     let lock = "struct Lock { held: Vec<u64> }
         impl Drop for Lock { fn drop(self) uses { Console } { Console.print(9); } }
-        fn lock() -> Lock { new Lock { held: Vec.new() } }
+        fn lock() -> Lock { new Lock { held: [] } }
         fn main() -> u64 uses { Console } { 1 + lock().held.len() }";
     prints(lock, "9", 1);
     let items = "struct H { v: Vec<u64>, n: u64 }
         impl H { fn plus(self, take v: Vec<u64>) -> u64 { self.n + v.len() } }
         struct O { f: H }
-        fn mkh(n: u64) -> H { new H { v: vec(n), n: n } }";
+        fn mkh(n: u64) -> H { new H { v: vec(n), n } }";
     for (body, value) in [
         ("s = s + mkh(i).v.get(0);", 10),
         ("s = s + three(i, mkh(i).v.get(0), len(vec(i)));", 1110),
@@ -557,7 +557,7 @@ fn a_new_value_can_be_changed_before_it_is_dropped() {
             fn put(mut self, x: u64) -> u64 { self.v.push(x); self.v.len() }
             fn next(mut self, x: u64) -> Buf { self.v.push(x); new Buf { v: [x, self.v.len()] } }
         }
-        fn buf() -> Buf { new Buf { v: Vec.new() } }
+        fn buf() -> Buf { new Buf { v: [] } }
         fn renew(mut v: Vec<u64>, k: u64) -> u64 { v.push(k); v.len() * 10 + v[v.len() - 1] }
         fn fill(mut b: Buf, k: u64) -> u64 { b.put(k) * 10 + k }
         struct Q { id: u64 }
@@ -705,7 +705,7 @@ fn a_function_with_the_name_of_a_destructor_only_reads_its_argument() {
          impl H { fn drop(self, k: u64) -> u64 { self.v.len() + k } }
          struct F { id: u64, v: Vec<u64> }
          impl Drop for F { fn drop(self) uses { Console } { Console.print(self.id); } }
-         fn mkh(n: u64) -> H { let mut v: Vec<u64> = []; v.push(n); new H { v: v } }
+         fn mkh(n: u64) -> H { let mut v: Vec<u64> = []; v.push(n); new H { v } }
          fn my__drop(h: H, w: H) -> u64 { h.v.len() + w.v.len() }
          fn len__drop(n: u64) -> u64 { n }
          fn main() -> u64 uses { Mem, Console } {

@@ -37,7 +37,7 @@ fn float_vector_lookups_return_option_f64() {
 fn llvm_native_find_opt_preserves_signed_values() {
     let source = r#"module signed_find
 fn main() -> u64 {
-    let mut v = Vec<i64>.new();
+    let mut v: Vec<i64> = [];
     let first: i64 = 5;
     v.push(first);
     v.push(-1);

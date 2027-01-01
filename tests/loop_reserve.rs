@@ -56,7 +56,7 @@ fn assert_capacity(module: &Module, n: u64, expected: u64) {
 
 const STRIDE: &str = "module dynamic_fill
 fn fill(n: u64) -> u64 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     let mut i: u64 = 7;
     while i < n { v.push(i); i += 3; }
     v.wrapping_sum() + v.len()
@@ -103,8 +103,8 @@ fn dynamic_stride_counts_partial_final_steps_and_guards_the_budget() {
 fn repeated_pushes_and_mixed_destinations_share_one_byte_budget() {
     let src = "module reserve
         fn fill(n: u64) -> u64 {
-            let mut a = Vec.new();
-            let mut b = Vec<u8>.new();
+            let mut a: Vec<u64> = [];
+            let mut b: Vec<u8> = [];
             for i in 0..n { a.push(i); b.push(i); a.push(i); }
             a.len() + b.len()
         }";
@@ -207,7 +207,7 @@ fn guarded_preallocation_keeps_per_iteration_arena_reclamation() {
             let mut sum = 0;
             arena {
                 for k in 0..3 {
-                    let mut v = Vec.new();
+                    let mut v: Vec<u64> = [];
                     let mut i: u64 = 7;
                     while i < n { v.push(i); i += 3; }
                     sum += v.wrapping_sum() + v.len();
@@ -298,7 +298,7 @@ fn range_over_a_read_parameter_and_a_local_limit() {
     let src = "module slice
         fn fill(start: u64, size: u64) -> u64 {
             let end: u64 = size + 1;
-            let mut v = Vec.new();
+            let mut v: Vec<u64> = [];
             for i in start..end { v.push(i); }
             v.len()
         }";
@@ -314,13 +314,13 @@ fn literal_and_column_constructors_are_adjacent_to_the_fill() {
         "fn fill(n: u64) -> u64 {
             let mut v: Vec<u64> = [];
             for i in 0..n { v.push(i); }
-            v.get(n - 1) + v.len()
+            v[n - 1] + v.len()
         }",
         "struct P { x: u64, y: u64 }
         fn fill(n: u64) -> u64 {
-            let mut v = Vec<P>.new();
+            let mut v: Vec<P> = [];
             for i in 0..n { v.push(new P { x: i, y: i }); }
-            v.get(n - 1).x + v.get(n - 1).y + v.len()
+            v[n - 1].x + v[n - 1].y + v.len()
         }",
     ] {
         let module = specialize(source, 1);
