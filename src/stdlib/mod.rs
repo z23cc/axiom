@@ -205,6 +205,14 @@ fn link(m: &mut Module, refs: Referenced) -> Vec<Diagnostic> {
     }
 }
 
+/// What the values in the linked `m` hold, for `fix --syntax`.
+pub(crate) fn site_types(m: &Module) -> shorthand::Sites {
+    let refs = referenced_items(m);
+    let mut linked = m.clone();
+    linked.items.extend(refs.items);
+    shorthand::site_types(&mut linked)
+}
+
 struct Referenced {
     items: Vec<Item>,
     pure: BTreeSet<String>,

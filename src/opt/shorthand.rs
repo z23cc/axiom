@@ -13,6 +13,7 @@
 
 mod elements;
 mod places;
+mod sites;
 mod texts;
 
 use crate::ast::*;
@@ -28,6 +29,8 @@ use crate::verify::expr_ty::{
 };
 use places::{Callee, Known, let_stmt, read_field};
 pub(crate) use places::{check_places, is_compound_part};
+pub(crate) use sites::{Holds, Sites, site_types};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 pub(crate) use texts::{helper_of, is_text_call};
 
@@ -61,32 +64,35 @@ pub(crate) fn pattern_enum(typestate: &str) -> Option<&str> {
 /// Replaces every shorthand in `m`, which must have `Option` and `Result` linked. One that is
 /// wrong still becomes a value of some type, so that the module can be checked further.
 pub(crate) fn desugar(m: &mut Module) -> Vec<Diagnostic> {
-    let decls = Decls::of(m);
+    desugar_with(m, &Decls::of(m))
+}
+
+fn desugar_with(m: &mut Module, decls: &Decls) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     for item in &mut m.items {
         match item {
-            Item::Fn(f) => desugar_fn(&decls, f, None, &mut diagnostics),
+            Item::Fn(f) => desugar_fn(decls, f, None, &mut diagnostics),
             Item::Impl(im) => {
                 let this = TypeExpr::Named(im.target_ty.clone());
                 for f in &mut im.methods {
-                    desugar_fn(&decls, f, Some(&this), &mut diagnostics);
+                    desugar_fn(decls, f, Some(&this), &mut diagnostics);
                 }
             }
             Item::Test(t) => {
-                if !block_has_shorthand(&mut t.body) {
+                if decls.sites.is_none() && !block_has_shorthand(&mut t.body) {
                     continue;
                 }
-                let mut pass = Desugar::new(&decls, format!("test::{}", t.name), None);
+                let mut pass = Desugar::new(decls, format!("test::{}", t.name), None);
                 pass.block(&mut t.body, None);
                 pass.settle(0);
                 pass.write_types(&mut t.body);
                 diagnostics.append(&mut pass.diagnostics);
             }
             Item::TypeAlias(t) => {
-                if !has_shorthand(&mut t.predicate) {
+                if decls.sites.is_none() && !has_shorthand(&mut t.predicate) {
                     continue;
                 }
-                let mut pass = Desugar::new(&decls, t.name.clone(), None);
+                let mut pass = Desugar::new(decls, t.name.clone(), None);
                 pass.bind("self", Some(t.base_ty.clone()));
                 pass.expr(&mut t.predicate, Some(&TypeExpr::Bool));
                 pass.settle(0);
@@ -110,7 +116,7 @@ fn desugar_fn(decls: &Decls, f: &mut FnDef, this: Option<&TypeExpr>, out: &mut V
     for e in contract(f) {
         found |= has_shorthand(e);
     }
-    if !found {
+    if !found && decls.sites.is_none() {
         return;
     }
     let this: Subst = this
@@ -203,6 +209,8 @@ struct Decls {
     structs: BTreeMap<String, (Vec<String>, Vec<FieldDef>)>,
     enums: BTreeMap<String, Variants>,
     tables: BTreeMap<String, Vec<FieldDef>>,
+    /// What `site_types` collects.
+    sites: Option<RefCell<Sites>>,
 }
 
 fn base_name(ty: &str) -> &str {
@@ -218,6 +226,7 @@ impl Decls {
             structs: BTreeMap::new(),
             enums: BTreeMap::new(),
             tables: BTreeMap::new(),
+            sites: None,
         };
         for item in &m.items {
             match item {
@@ -671,6 +680,9 @@ impl<'a> Desugar<'a> {
                     return;
                 }
                 let found = found.map(|ty| self.known(&ty));
+                if is_vec_new(value) {
+                    self.note_elements(value.span(), &TypeExpr::U64);
+                }
                 if is_shorthand {
                     // Without it, the variable could only hold this variant.
                     *ty = found.clone();
@@ -700,6 +712,7 @@ impl<'a> Desugar<'a> {
                         self.decls.types.field(table, field).cloned()
                     }
                     LValue::Index { base, index, span } => {
+                        self.note_variable(*span, base);
                         let key = self.map_key(base);
                         let key = key.filter(|ty| places::check_store(ty, index));
                         self.place(index, key.as_ref(), Known::ToRunOnly);
@@ -912,6 +925,9 @@ impl<'a> Desugar<'a> {
             }
             _ => {}
         }
+        if let Expr::MethodCall { receiver: name, .. } | Expr::TableIndex { table: name, .. } = e {
+            self.note_variable(span, name);
+        }
         if let Expr::MethodCall { receiver, .. } = e
             && let Some(ty) = self.in_scope(receiver).flatten()
             && let Some(ty) = self.text_call(e, Some(&ty))
@@ -1085,12 +1101,14 @@ impl<'a> Desugar<'a> {
                     ty
                 }
                 None => {
+                    self.note_new_map(span, expected);
                     let ty = self.static_call(receiver, method, args, span);
                     self.empty_container(receiver, method, expected).or(ty)
                 }
             },
             Expr::MethodCallExpr { receiver, .. } => {
                 let ty = self.expr(receiver, None);
+                self.note_value(span, ty.as_ref());
                 if let Some(ty) = self.text_call(e, ty.as_ref()) {
                     return Some(ty);
                 }
@@ -2366,9 +2384,17 @@ fn set_field_element(stmt: Stmt, out: &mut Vec<Stmt>) {
             span,
         });
     };
-    let LValue::TableField { table, mut key, .. } = target else {
+    let LValue::TableField {
+        table,
+        mut key,
+        span: site,
+        ..
+    } = target
+    else {
         unreachable!()
     };
+    // A place for `site_types`.
+    let span = if site.line == 0 { site } else { span };
     let place = read_field(&table, &field, span);
     let element = |method: &str, args| Expr::MethodCallExpr {
         receiver: Box::new(place.clone()),

@@ -92,6 +92,21 @@ pub(super) const ENTRIES: &[Entry] = &[
         "Call it on the defining type with `Type.method(...)`.",
     ),
     Entry::new(
+        "SYNTAX_BOOL_COMPARE",
+        "An old spelling: write `b` for `b == true`, and `!b` for `b == false`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_BOOL_MATCH",
+        "An old spelling: write an `if` for a `match` of a `bool`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_COMPOUND_ASSIGN",
+        "An old spelling: write `x += y` for `x = x + y`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
         "SYNTAX_FIELD_INIT",
         "An old spelling: write a field that takes the variable of its name once: `x` for `x: x`.",
         "Apply the quick fix or run `axiom fix --syntax --write`.",
@@ -104,6 +119,41 @@ pub(super) const ENTRIES: &[Entry] = &[
     Entry::new(
         "SYNTAX_IMPORT_SEMICOLON",
         "An old spelling: end an `import` with `;`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_INDEX_GET",
+        "An old spelling: write `v[i]` for `v.get(i)`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_INDEX_SET",
+        "An old spelling: write `v[i] = x` for `v.set(i, x)`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_LIST_NEW",
+        "An old spelling: write `[]` for a new `Vec`, with a type on the variable.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_LIST_TYPE",
+        "An old spelling: write the type of the elements: `Vec<str>.with_capacity(n)`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_MAP_COMPOUND",
+        "An old spelling: say what a missing key counts as: `m[k] = m.get_or(k, 0) + x` for `m[k] += x`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_MAP_GET",
+        "An old spelling: say what a missing key gives: `m.get_or(k, 0)`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_MAP_NEW",
+        "An old spelling: write the key and the value type: `Map<str, u64>.new()`.",
         "Apply the quick fix or run `axiom fix --syntax --write`.",
     ),
     Entry::new(
@@ -122,6 +172,16 @@ pub(super) const ENTRIES: &[Entry] = &[
         "Apply the quick fix or run `axiom fix --syntax --write`.",
     ),
     Entry::new(
+        "SYNTAX_OPTION_PATTERN",
+        "An old spelling: write `Some(x)`, `None`, `Ok(x)` and `Err(e)` without the type in a pattern.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_OPTION_VALUE",
+        "An old spelling: write `Some(x)`, `None`, `Ok(x)` and `Err(e)` for a value.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
         "SYNTAX_PAYLOAD_PATTERN",
         "An old spelling: show that the pattern ignores a value: `Some(_)` for `Some`.",
         "Apply the quick fix or run `axiom fix --syntax --write`.",
@@ -132,13 +192,48 @@ pub(super) const ENTRIES: &[Entry] = &[
         "Apply the quick fix or run `axiom fix --syntax --write`.",
     ),
     Entry::new(
+        "SYNTAX_RANGE_PARENS",
+        "An old spelling: no parentheses around the range of a `for`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
         "SYNTAX_REPEATED_CLAUSE",
         "An old spelling: write one clause of a kind, with commas in it.",
         "Apply the quick fix or run `axiom fix --syntax --write`.",
     ),
     Entry::new(
+        "SYNTAX_TAIL_RETURN",
+        "An old spelling: end a function with its value, without `return`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
         "SYNTAX_TEST_NAME",
         "An old spelling: write the name of a test as a string.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_TEXT_CONCAT",
+        "An old spelling: write `f\"{a}{b}\"` for `Str.concat(a, b)`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_TEXT_EQ",
+        "An old spelling: write `a == b` for `Str.eq(a, b)`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_TEXT_FIND_BYTE",
+        "An old spelling: write `s.find_byte(b, from)`, which gives an `Option`.",
+        "Change it by hand, or keep `-1` for a byte that is not there with a `match`.",
+    ),
+    Entry::new(
+        "SYNTAX_TEXT_METHOD",
+        "An old spelling: call the method of the text.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_TEXT_RANGE",
+        "An old spelling: write `s.slice_eq(a, b, t)` or `s.slices_eq(a, b, c, d)` with the ends of the parts, not their lengths.",
         "Apply the quick fix or run `axiom fix --syntax --write`.",
     ),
     Entry::new(
@@ -167,8 +262,18 @@ pub(super) const ENTRIES: &[Entry] = &[
         "Apply the quick fix or run `axiom fix --syntax --write`.",
     ),
     Entry::new(
+        "SYNTAX_UNIT_VALUE",
+        "An old spelling: no `()` at the end of a function without a result.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
         "SYNTAX_UNIT_VARIANT",
         "An old spelling: write `E.A` for `new E.A {}`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
+        "SYNTAX_VIEW",
+        "An old spelling: no `view()` to read an element.",
         "Apply the quick fix or run `axiom fix --syntax --write`.",
     ),
     Entry::new(

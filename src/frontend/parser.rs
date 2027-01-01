@@ -109,12 +109,19 @@ pub use fixes::QuickFix;
 pub(crate) use fixes::syntax_fix;
 mod spellings;
 pub use spellings::Spelling;
-pub(crate) use spellings::parse_with_spellings;
+pub(crate) use spellings::{Edits, Reading};
 
 struct Parser {
     arrays: BTreeMap<usize, Span>,
     grouping: Option<fixes::Grouping>,
     spellings: Vec<spellings::Note>,
+    /// The whole text and its number, for a `Reading`. It also has the notes of `calls` and `forms`.
+    source: Option<Rc<str>>,
+    file: usize,
+    /// Whether this is the code in an f-string.
+    in_format: bool,
+    /// Patterns in the arms that are open.
+    whole_variants: Vec<spellings::WholeVariant>,
     /// Original source positions indexed by decoded character, including the closing quote.
     format_positions: BTreeMap<usize, Vec<Span>>,
     tokens: Vec<Token>,
@@ -233,6 +240,10 @@ impl Parser {
             height: 0,
             grouping: None,
             spellings,
+            source: None,
+            file: 0,
+            in_format: false,
+            whole_variants: Vec::new(),
             split_tokens: Vec::new(),
             first_made_up,
             next_made_up: first_made_up,

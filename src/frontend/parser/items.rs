@@ -486,6 +486,7 @@ impl Parser {
                 Vec::new()
             };
             let body = self.parse_block()?;
+            self.body_spellings(&body);
             methods.push(FnDef {
                 tier: Tier::Shared,
                 reactive: false,
@@ -811,6 +812,7 @@ impl Parser {
         let ensures_bind = ensures_bind.flatten();
 
         let body = self.parse_block()?;
+        self.body_spellings(&body);
         Ok(FnDef {
             tier: Tier::Shared,
             reactive: false,
