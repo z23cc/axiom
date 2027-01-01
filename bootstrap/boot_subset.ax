@@ -122,7 +122,8 @@ fn build_symbols()
 
 // Type codes: 1 no value, 2 u64, 3 bool, 4 str, 5 Vec, 6 Map, 7 i64, 8 the bound type in a generic signature.
 // 9 is a read-only fn(u64) -> u64 parameter.
-// 10 is a Vec<u8> struct field. The `let` of the struct literal owns its buffer.
+// 10 and 13..16 are containers with one owner: Vec<u8>, Vec<u64>, Map<str, u64>, StrBuf and Map<u64, u64>.
+// 5 and 6 are the older untyped local Vec and Map, which nothing else can hold.
 // 18 is Secret<owner, str>, the type of a column. Only secret(...) makes one, directly for a write.
 // 17 is Ptr, an opaque address from foreign code. It can be stored and passed on, nothing else.
 // 2^60 is HttpHandler, a parameter for a named fn(str, str) -> str.
@@ -159,6 +160,7 @@ fn build_methods()
     method("Str", "byte_at", "su", 2, "", 0, "axiom_str_byte_at");
     // Unlike eq_slice and slice_eq, axiom_str_eq returns a uint64_t boolean.
     let _eq = Methods.insert("Str", "eq", "ss", 3, "", 0, "axiom_str_eq", 2);
+    let _find = Methods.insert("Str", "find_byte", "suu", 7, "", 0, "axiom_str_find_byte", 2);
     method("Str", "to_u64", "s", 2, "", 0, "axiom_str_to_u64");
     method("Str", "concat", "ss", 4, "", 0, "axiom_str_concat");
     method("Str", "slice", "suu", 4, "", 0, "axiom_str_slice");
@@ -193,16 +195,43 @@ fn build_methods()
     let _contains = Methods.insert("Vec", "contains", "u", 3, "", 1, "axiom_vec_contains", 2);
     method("Vec", "pop", "", 2, "", 2, "axiom_vec_pop");
     method("Vec", "wrapping_sum", "", 2, "", 1, "axiom_vec_sum");
-    // Only a struct field holds a Vec<u8>, so no variable or parameter has this receiver.
+    method("Vec", "with_capacity", "u", 5, "", 0, "axiom_vec_with_capacity");
+    method("Vec", "clear", "", 1, "", 2, "axiom_vec_clear");
+    method("Vec<u8>", "new", "", 10, "", 0, "axiom_vec_u8_new");
     method("Vec<u8>", "with_capacity", "u", 10, "", 0, "axiom_vec_u8_with_capacity");
     method("Vec<u8>", "push", "u", 1, "", 2, "axiom_vec_u8_push");
+    method("Vec<u8>", "get", "u", 2, "", 1, "axiom_vec_u8_get");
+    method("Vec<u8>", "set", "uu", 1, "", 2, "axiom_vec_u8_set");
+    method("Vec<u8>", "len", "", 2, "", 1, "axiom_vec_u8_len");
+    method("Vec<u8>", "pop", "", 2, "", 2, "axiom_vec_u8_pop");
     method("Vec<u8>", "__copy_utf8", "", 4, "", 1, "axiom_vec_u8_copy_utf8");
+    method("Vec<u8>", "__freeze_utf8", "", 4, "", 1, "axiom_vec_u8_freeze_utf8");
     method("Map", "new", "", 6, "", 0, "axiom_map_new");
     method("Map", "set", "uu", 1, "", 2, "axiom_map_set");
     method("Map", "get", "u", 2, "", 1, "axiom_map_get");
     method("Map", "has", "u", 3, "", 1, "axiom_map_has");
     method("Map", "len", "", 2, "", 1, "axiom_map_len");
-    method("Map", "remove", "u", 1, "", 2, "axiom_map_remove");
+    method("Map", "remove", "u", 3, "", 2, "axiom_map_remove");
+    // The prelude defines each `ax.` symbol.
+    method("Map", "get_or", "uu", 2, "", 1, "ax.map_get_or");
+    method("Map", "clear", "", 1, "", 2, "axiom_map_clear");
+    method("Map<str, u64>", "new", "", 14, "", 0, "axiom_smap_new");
+    method("Map<str, u64>", "set", "su", 1, "", 2, "axiom_smap_set");
+    method("Map<str, u64>", "get", "s", 2, "", 1, "axiom_smap_get");
+    method("Map<str, u64>", "get_or", "su", 2, "", 1, "ax.smap_get_or");
+    let _has = Methods.insert("Map<str, u64>", "has", "s", 3, "", 1, "axiom_smap_has", 2);
+    method("Map<str, u64>", "len", "", 2, "", 1, "axiom_smap_len");
+    let _remove = Methods.insert("Map<str, u64>", "remove", "s", 3, "", 2, "axiom_smap_remove", 2);
+    method("Map<str, u64>", "clear", "", 1, "", 2, "axiom_smap_clear");
+    method("StrBuf", "new", "", 15, "", 0, "axiom_strbuf_new");
+    method("StrBuf", "with_capacity", "u", 15, "", 0, "axiom_strbuf_with_capacity");
+    method("StrBuf", "push_str", "s", 1, "", 2, "axiom_strbuf_push_str");
+    method("StrBuf", "push_slice", "suu", 1, "", 2, "axiom_strbuf_push_slice");
+    method("StrBuf", "push_byte", "u", 1, "", 2, "axiom_strbuf_push_byte");
+    method("StrBuf", "push_u64", "u", 1, "", 2, "axiom_strbuf_push_u64");
+    method("StrBuf", "len", "", 2, "", 1, "axiom_strbuf_len");
+    method("StrBuf", "clear", "", 1, "", 2, "axiom_strbuf_clear");
+    method("StrBuf", "as_str", "", 4, "", 1, "axiom_strbuf_as_str");
 }
 
 // Each kind of syntax node with the backends that compile it, and if the prover has a meaning for
@@ -232,12 +261,12 @@ fn build_methods()
 //   16 column assignment a=token kind b=key c=value d=name token e=table f=position
 //   17 arena a=block                         20 block a=statements b=result|0
 //   30 table definition                      31 trait implementation
-//  180 Vec<u8> constructor and 181 method of a Vec<u8> field: a=name token b=arguments c=count
-//      e=row of Methods d=field access (181) or 1 inside of an owning struct literal (180)
+//  180 constructor of a container: a=name token b=arguments c=count e=row of Methods f=type
+//  181 method of a container field: the same fields with d=field access
 //   40 struct definition a=fields in Params b=count c=layout check (0 fresh, 1 visiting, 2 done)
-//      d=1 contains str, 2 owns a Vec<u8> e=unsupported by prover f=next layout in SMT dependency order
+//      d=1 contains str, 2 owns a container, 3 both e=unsupported by prover f=next layout in SMT dependency order
 //      ty=1 + the function of its `impl Drop`, or 0
-//   41 struct literal b=initializers in source order d=1 directly bound by `let`
+//   41 struct literal b=initializers in source order
 //   42 field initializer a=value f=field index
 //   43 field access a=name token b=next field|0 d=1 receiver of 181 f=field index; head c=root type e=slot
 //   60 enum definition a=variants in Params b=count c=1 if a variant has fields. The `ty` of such
@@ -282,6 +311,8 @@ fn build_methods()
 //  193 Result match: a=subject b=Ok arm c=Err arm
 //  194 Result arm: a=value b=binder c=explicit type token d=wrapper index e=slot
 //  195 field after ?: a=record f=field index
+//  220 is_ok (d=1) or is_err (d=0) of a Result variable: c=its type e=slot
+//  221 unwrap_or of a Result variable: b=the other value c=its type e=slot
 //  270 for loop: tok=variable a=start b=body c=end e=slot ty=u64|i64. The bounds are evaluated once.
 //  271 test: tok=`test` a=name token b=`test` c=next (head in AstNodes[0].f) d=module e=body
 //      Like a template, it is checked but never emitted.
@@ -331,8 +362,8 @@ fn build_constructs()
     construct(41, "a struct literal", true, false, false, false, true);
     construct(42, "a struct field initializer", true, false, false, false, true);
     construct(43, "a struct field", true, false, false, false, true);
-    construct(180, "a Vec<u8> constructor", true, false, false, false, false);
-    construct(181, "a method of a Vec<u8> field", true, false, false, false, false);
+    construct(180, "a container constructor", true, false, false, false, false);
+    construct(181, "a method of a container field", true, false, false, false, false);
     construct(150, "Option.None", true, false, false, false, true);
     construct(151, "Option.Some", true, false, false, false, true);
     construct(152, "an Option match", true, false, false, false, true);
@@ -342,6 +373,8 @@ fn build_constructs()
     construct(193, "a Result match", true, false, false, false, true);
     construct(194, "a Result match arm", true, false, false, false, true);
     construct(195, "a propagated struct field", true, false, false, false, true);
+    construct(220, "a test of a Result", true, false, false, false, false);
+    construct(221, "`unwrap_or`", true, false, false, false, false);
     construct(60, "an enum", true, false, false, false, false);
     construct(61, "an enum variant", true, false, false, false, false);
     construct(210, "a `match`", true, false, false, false, false);

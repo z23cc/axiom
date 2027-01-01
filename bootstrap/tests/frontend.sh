@@ -447,7 +447,11 @@ printf 'module demo\n%s\nfn main() -> u64 { let mut p = new P { x: 1 }; let mut 
     "$counter" > "$dir/order.ax"
 accept "$dir/order" 6101
 
-for name in Net Gpu Fs Rand Task Mem Arena Channel Tensor I64 StrBuf; do
+refused alias_later 'fn add(mut v: Vec<u64>, x: u64) { v.push(x); }
+fn main() -> u64 { let mut v = [1, 2]; add(mut v, v.pop()); v.len() }' \
+    3 'a later argument changes `v`' '[MVS_ALIASING_VIOLATION]'
+
+for name in Net Gpu Fs Rand Task Mem Arena Channel Tensor I64; do
     refused "local_$name" "fn main() -> u64 { let $name = 3; $name }" 3 'is a builtin name' "$name"
 done
 for name in u8 i32 f64 unit BytesError; do
