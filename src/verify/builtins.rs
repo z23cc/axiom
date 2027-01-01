@@ -8,6 +8,15 @@ use std::sync::LazyLock;
 /// Internal receiver and effect placeholder. No source identifier can spell it.
 pub const TABLE: &str = "<table>";
 
+/// The module of the text methods that have no function in `Str`. `opt::shorthand` writes a call
+/// of them as `$str.byte_at(text, index)`, which no source can.
+pub const TEXT: &str = "$str";
+
+/// Whether the functions of the module `owner` are operations on texts.
+pub(crate) fn is_text_module(owner: &str) -> bool {
+    matches!(owner, "Str" | TEXT)
+}
+
 pub struct Op {
     pub module: bool,
     pub owner: &'static str,
@@ -21,10 +30,10 @@ pub struct Op {
 
 impl Op {
     pub(crate) fn display_owner(&self) -> &'static str {
-        if self.owner == TABLE {
-            "Table"
-        } else {
-            self.owner
+        match self.owner {
+            TABLE => "Table",
+            TEXT => "str",
+            owner => owner,
         }
     }
 
@@ -265,7 +274,11 @@ pub const OPS: &[Op] = &[
     op!(module "Str", "parse_u64_at", ["str", "u64"], "u64", "", false, "Parse decimal digits at a byte offset."),
     op!(module "Str", "eq_slice", ["str", "u64", "u64", "str"], "bool", "", false, "Compare a slice specified by offset and length with a string."),
     op!(module "Str", "slice_eq", ["str", "u64", "u64", "u64", "u64"], "bool", "", false, "Compare two slices of one string by offset and length."),
-    op!(module "StrBuf", "new", [], "StrBuf", "", false, "Create an empty string buffer."),
+    op!(module TEXT, "byte_at", ["str", "u64"], "u64", "", false, "Read the byte at an offset, which must be before the end."),
+    op!(module TEXT, "byte_at_or", ["str", "u64", "u64"], "u64", "", false, "Read the byte at an offset, or return the supplied default behind the end."),
+    op!(module TEXT, "slice_eq", ["str", "u64", "u64", "str"], "bool", "", false, "Compare the bytes from the start offset up to the exclusive end with a text, without a copy."),
+    op!(module TEXT, "slices_eq", ["str", "u64", "u64", "u64", "u64"], "bool", "", false, "Compare two byte ranges, each a start offset and an exclusive end."),
+    op!(module "StrBuf", "new", [],"StrBuf", "", false, "Create an empty string buffer."),
     op!(module "StrBuf", "with_capacity", ["u64"], "StrBuf", "", false, "Create a string buffer with the given byte capacity."),
     op!(module "StrMap", "new", [], "Map<str,u64>", "", false, "Create an empty map from strings to unsigned integers."),
     op!(module "StrMap", "with_capacity", ["u64"], "Map<str,u64>", "", false, "Create a string-keyed map with room for the given number of entries."),
@@ -338,6 +351,7 @@ pub const OPS: &[Op] = &[
     op!(instance "Vec<str>", "clear", [], "unit", "", true, "Remove all elements."),
     op!(instance "Vec<str>", "contains", ["str"], "bool", "", false, "Check whether the vector contains the given value."),
     op!(instance "Vec<str>", "slice", ["u64", "u64"], "Vec<str>", "", false, "Copy elements from the start index up to the exclusive end."),
+    op!(instance "Vec<str>", "join", ["str"], "str", "", false, "Join the texts with a separator."),
     op!(instance "Vec<f64>", "push", ["f64"], "unit", "", true, "Append one element."),
     op!(instance "Vec<f64>", "get", ["u64"], "f64", "", false, "Read the element at an index."),
     op!(instance "Vec<f64>", "set", ["u64", "f64"], "unit", "", true, "Replace the element at an index."),
@@ -397,6 +411,23 @@ pub const OPS: &[Op] = &[
     op!(instance "StrBuf", "clear", [], "unit", "", true, "Remove all text from the buffer."),
     op!(instance "StrBuf", "as_str", [], "str", "", false, "Return the buffer contents as a string."),
     op!(instance "str", "len", [], "u64", "", false, "Return the UTF-8 length in bytes."),
+    op!(instance "str", "byte_at", ["u64"], "u64", "", false, "Read the byte at an offset, which must be before the end."),
+    op!(instance "str", "byte_at_or", ["u64", "u64"], "u64", "", false, "Read the byte at an offset, or return the supplied default behind the end."),
+    op!(instance "str", "slice", ["u64", "u64"], "str", "", false, "Copy the bytes from the start offset up to the exclusive end, as far as the text has them."),
+    op!(instance "str", "slice_eq", ["u64", "u64", "str"], "bool", "", false, "Compare the bytes from the start offset up to the exclusive end with a text, without a copy."),
+    op!(instance "str", "slices_eq", ["u64", "u64", "u64", "u64"], "bool", "", false, "Compare two byte ranges, each a start offset and an exclusive end."),
+    op!(instance "str", "contains", ["str"], "bool", "", false, "Test whether the text contains a substring."),
+    op!(instance "str", "starts_with", ["str"], "bool", "", false, "Test whether the text starts with a prefix."),
+    op!(instance "str", "ends_with", ["str"], "bool", "", false, "Test whether the text ends with a suffix."),
+    op!(instance "str", "replace", ["str", "str"], "str", "", false, "Replace each occurrence of a substring."),
+    op!(instance "str", "split", ["str"], "Vec<str>", "", false, "Split the text at each occurrence of a delimiter."),
+    op!(instance "str", "count_byte", ["u64"], "u64", "", false, "Count the occurrences of a byte."),
+    op!(instance "str", "find_byte", ["u64", "u64"], "Option<u64>", "", false, "Find the first offset of a byte, from a start offset on."),
+    op!(instance "str", "parse_u64", [], "Option<u64>", "", false, "Read the text as an unsigned decimal number."),
+    op!(instance "str", "parse_u64_at", ["u64"], "Option<u64>", "", false, "Read the decimal digits at an offset."),
+    op!(instance "str", "trim_ascii", [], "str", "", false, "Remove ASCII whitespace from both ends."),
+    op!(instance "str", "to_ascii_lowercase", [], "str", "", false, "Convert ASCII letters to lowercase."),
+    op!(instance "str", "to_ascii_uppercase", [], "str", "", false, "Convert ASCII letters to uppercase."),
     op!(instance TABLE, "insert", ["Row..."], "Key<Row>", TABLE, true, "Insert values in column order and return the new row key."),
     op!(instance TABLE, "len", [], "u64", TABLE, false, "Return the number of rows."),
     op!(instance TABLE, "clear", [], "unit", TABLE, true, "Remove every row."),

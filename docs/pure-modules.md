@@ -124,6 +124,28 @@ obligations. A warning alone does not imply that SMT ran.
 `MATCH_UNREACHABLE` warns about fully covered or out-of-domain patterns.
 `MATCH_OVERLAP` warns about a partially covered range.
 
+## Methods of a text
+
+Every expression of type `str` has these methods: a variable, a field, a
+table cell, an element, the result of a call, a literal and an f-string.
+An index counts bytes. A range is a start and an exclusive end.
+
+| Method | Result |
+| --- | --- |
+| `s.len()` | The length in bytes |
+| `s.byte_at(i)` | The byte. An `i` that is not before the end is a runtime fault, and a proof needs `i < s.len()`. |
+| `s.byte_at_or(i, d)` | The byte, or `d` behind the end |
+| `s.slice(a, b)` | A copy of the range, cut off at the end of `s` |
+| `s.slice_eq(a, b, t)` | Whether the range is `t`, without a copy. `false` for a range that is not in `s`. |
+| `s.slices_eq(a, b, c, d)` | Whether two ranges of `s` are the same |
+| `s.contains(t)`, `s.starts_with(t)`, `s.ends_with(t)` | `bool` |
+| `s.find_byte(b, from)` | The index as an `Option<u64>` |
+| `s.count_byte(b)` | The number of bytes `b` |
+| `s.parse_u64()`, `s.parse_u64_at(i)` | The number as an `Option<u64>` |
+| `s.replace(t, u)`, `s.trim_ascii()` | A new `str` |
+| `s.to_ascii_lowercase()`, `s.to_ascii_uppercase()` | A new `str` |
+| `s.split(t)`, `parts.join(t)` | A `Vec<str>`, and the text of one |
+
 ## Values that may be absent
 
 Use `v.get_opt(index)`, `v.find_opt(predicate)`, `map.get_opt(key)` or

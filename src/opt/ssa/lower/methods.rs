@@ -1,6 +1,7 @@
 //! Full-SSA builtin/stdlib method & instance method lowering.
 
 use super::*;
+use crate::verify::builtins::TEXT;
 use crate::verify::expr_ty::{
     converts_to_elem, only_counts, vec_elem_arg, vec_elem_ty, word_vec_elem, wrong_elem_in_closure,
 };
@@ -40,6 +41,49 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         span: Span,
     ) -> ValueId {
         self.emit_rt(callee, args, TypeExpr::Bool, span)
+    }
+
+    /// An operation of `TEXT`. The runtime takes a start and a length. If the end is before the
+    /// start, the length is behind every text, so nothing is equal.
+    fn lower_text_method(&mut self, method: &str, args: &[ValueId], span: Span) -> Option<ValueId> {
+        let text = args[0];
+        let word = |ctx: &mut Self, nth: usize| ctx.coerce(args[nth], &TypeExpr::U64, span);
+        Some(match method {
+            "byte_at" | "byte_at_or" => {
+                let at = word(self, 1);
+                let len = self.emit_rt("axiom_str_len", &[text], TypeExpr::U64, span);
+                let cond = self.binary(&TypeExpr::Bool, BinOp::Lt, at, len, span);
+                if method == "byte_at" {
+                    let fault = Fault::Byte;
+                    self.emit_ty(TypeExpr::Unit, SsaOp::Assert { cond, fault }, span);
+                    return Some(self.emit_rt(
+                        "axiom_str_byte_at",
+                        &[text, at],
+                        TypeExpr::U64,
+                        span,
+                    ));
+                }
+                let byte = self.emit_rt("axiom_str_byte_at", &[text, at], TypeExpr::U64, span);
+                let select = SsaOp::Select {
+                    cond,
+                    then_val: byte,
+                    else_val: word(self, 2),
+                };
+                self.emit_ty(TypeExpr::U64, select, span)
+            }
+            "slice_eq" => {
+                let (start, end) = (word(self, 1), word(self, 2));
+                let len = self.word(BinOp::WrapSub, end, start, span);
+                self.emit_rt_bool_i8("axiom_str_eq_slice", &[text, start, len, args[3]], span)
+            }
+            "slices_eq" => {
+                let [a, b, c, d] = [1, 2, 3, 4].map(|nth| word(self, nth));
+                let first = self.word(BinOp::WrapSub, b, a, span);
+                let second = self.word(BinOp::WrapSub, d, c, span);
+                self.emit_rt_bool_i8("axiom_str_slice_eq", &[text, a, first, c, second], span)
+            }
+            _ => return None,
+        })
     }
 
     /// The word that takes `val` through a channel or into a spawned task. A struct or an enum goes
@@ -459,6 +503,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             ("Str", "slice_eq") => {
                 Some(self.emit_rt_bool_i8("axiom_str_slice_eq", &eval_args, span))
             }
+            (TEXT, _) => self.lower_text_method(method, &eval_args, span),
             ("Clock", "now_ms") => {
                 Some(self.emit_rt("axiom_time_now_ms", &[], TypeExpr::U64, span))
             }

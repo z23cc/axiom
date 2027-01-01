@@ -246,6 +246,44 @@ impl SmtBuilder<'_> {
         );
     }
 
+    /// `s.byte_at(i)` and `s.byte_at_or(i, default)`. A text has the same bytes at each call.
+    pub(super) fn text_byte(
+        &mut self,
+        method: &str,
+        args: &[CallArg],
+        values: &[SymVal],
+        state: &mut SymState,
+    ) -> Option<SymVal> {
+        let (SymVal::Text { id, len }, at) = (values.first()?, values.get(1)?) else {
+            return None;
+        };
+        let at = at.clone().into_u64().smt_expr()?;
+        let bytes = self.symbols.text_bytes();
+        let byte = format!("(select (select {bytes} {id}) {at})");
+        let term = match method {
+            "byte_at" => {
+                let (text, index) = (self.label(&args[0].expr), self.label(&args[1].expr));
+                self.require(
+                    format!("str bounds safety: {text}.byte_at({index})"),
+                    "str_index_out_of_bounds".into(),
+                    format!("(and (>= {at} 0) (< {at} {len}))"),
+                    vec![format!(
+                        "ensure 0 <= {index} && {index} < {text}.len() before indexing"
+                    )],
+                    state,
+                );
+                byte.clone()
+            }
+            "byte_at_or" => {
+                let default = values.get(2)?.clone().into_u64().smt_expr()?;
+                format!("(ite (< {at} {len}) {byte} {default})")
+            }
+            _ => return None,
+        };
+        state.assume(in_range(&byte, ("0", "255")));
+        Some(SymVal::Int(self.symbols.short("Int", term), TypeExpr::U64))
+    }
+
     /// `container[index]`.
     pub(super) fn read_elem(
         &mut self,

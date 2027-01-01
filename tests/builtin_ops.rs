@@ -2,7 +2,7 @@ use crate::support;
 
 use axiom::check::{Diagnostic, check_module};
 use axiom::parser::parse_module;
-use axiom::verify::builtins::{OPS, Op, TABLE};
+use axiom::verify::builtins::{OPS, Op, TABLE, TEXT};
 
 fn errors(items: &str) -> Vec<Diagnostic> {
     let m =
@@ -221,7 +221,7 @@ fn program(op: &Op) -> String {
             "Channel" => "let v = Channel.new(); v.send(0);",
             "Tensor" => "let mut v = Tensor.zeros(2, 2);",
             "StrBuf" => "let mut v = StrBuf.new();",
-            "str" => r#"let v = "";"#,
+            "str" => r#"let v = "a";"#,
             TABLE => {
                 receiver = "Rows";
                 decl = match op.name {
@@ -281,7 +281,8 @@ fn program(op: &Op) -> String {
 fn each_builtin_has_interpreter_and_native_dispatch() {
     // HTTP calls must stay inside the virtual network. File operations get empty paths.
     let _hal = axiom::jit_rt::VirtualHalGuard::enter(7);
-    for op in OPS {
+    // The operations of `TEXT` have no name in a program: the methods of `str` become them.
+    for op in OPS.iter().filter(|op| op.owner != TEXT) {
         let source = program(op);
         let m = parse_module(&source).unwrap_or_else(|e| panic!("{source}\n{e:?}"));
         // The two internal UTF-8 operations are only exposed inside std_bytes.
