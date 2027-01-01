@@ -471,7 +471,7 @@ pub const OPS: &[Op] = &[
     op!(instance TABLE, "gpu_apply2", ["Column", "Column", "GpuFn", "Any?"], "unit", TABLE, true, "Apply a GPU function to two columns and update the first."),
 ];
 
-/// The method of `owner` that `method` is a misspelling of, if there is one.
+/// The method of `owner` that `method` means or is a misspelling of, if there is one.
 pub(crate) fn suggest(owner: &str, method: &str, module: bool) -> Vec<String> {
     fn distance(a: &str, b: &str) -> usize {
         let mut row: Vec<_> = (0..=b.len()).collect();
@@ -488,6 +488,9 @@ pub(crate) fn suggest(owner: &str, method: &str, module: bool) -> Vec<String> {
     }
     if !module && method == "sum" && lookup(owner, "wrapping_sum", false).is_some() {
         return vec!["use `wrapping_sum()` to add modulo 2^64".into()];
+    }
+    if let Some(advice) = super::habits::method(owner, method) {
+        return vec![advice.into()];
     }
     methods(owner, module)
         .map(|op| (distance(method, op.name), op.name))

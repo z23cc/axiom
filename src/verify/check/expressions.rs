@@ -16,6 +16,10 @@ fn hides_function(var: &VarInfo) -> bool {
     var.guessed || closure_sig(&var.ty).is_some()
 }
 
+fn function_advice(name: &str) -> Vec<String> {
+    habits::function(name).map(Into::into).into_iter().collect()
+}
+
 impl Checker<'_> {
     fn check_builtin_name(
         &mut self,
@@ -242,7 +246,15 @@ impl Checker<'_> {
         let (left, right) = (left.display(), right.display());
         let message =
             format!("arithmetic '{op}' requires numeric operands, found {left} and {right}");
-        self.error("TYPE_MISMATCH", &f.name, span, message, vec![]);
+        let joins = op.starts_with('+') && [left, right].contains(&"str".into());
+        let advice = joins.then(|| habits::JOIN_TEXTS.into());
+        self.error(
+            "TYPE_MISMATCH",
+            &f.name,
+            span,
+            message,
+            advice.into_iter().collect(),
+        );
         false
     }
 
@@ -585,8 +597,11 @@ impl Checker<'_> {
                     | BinOp::WrapMul
                     | BinOp::Div
                     | BinOp::Mod => {
-                        self.check_arithmetic(op.as_str(), (&lty, &rty), f, *span);
-                        if lhs_tp {
+                        let computes = self.check_arithmetic(op.as_str(), (&lty, &rty), f, *span);
+                        // The error is complete. A second one about `u64` would mislead.
+                        if !computes && lty == TypeExpr::Str && rty == TypeExpr::Str {
+                            TypeExpr::Str
+                        } else if lhs_tp {
                             lty
                         } else if lty == TypeExpr::F64 || rty == TypeExpr::F64 {
                             TypeExpr::F64
@@ -992,7 +1007,7 @@ impl Checker<'_> {
                         &f.name,
                         *span,
                         format!("undefined function '{}'", callee),
-                        vec![],
+                        function_advice(callee),
                     );
                     TypeExpr::Unit
                 } else {
@@ -1020,7 +1035,7 @@ impl Checker<'_> {
                         _ => (
                             "UNKNOWN_FUNCTION",
                             format!("undefined function '{}'", callee),
-                            vec![],
+                            function_advice(callee),
                         ),
                     };
                     self.error(code, &f.name, *span, message, advice);

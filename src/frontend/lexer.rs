@@ -115,6 +115,24 @@ pub struct LexError {
     pub span: Span,
 }
 
+/// What to write for a character between single quotes, which `rest` starts with.
+fn quoted_byte(rest: &str) -> String {
+    let Some((name, _)) = rest.strip_prefix('\'').and_then(|s| s.split_once('\'')) else {
+        return String::new();
+    };
+    let byte = match name.as_bytes() {
+        [b'\\'] => b'\'',
+        [byte] => *byte,
+        [b'\\', b'n'] => b'\n',
+        [b'\\', b't'] => b'\t',
+        [b'\\', b'r'] => b'\r',
+        [b'\\', b'0'] => 0,
+        [b'\\', b'\\'] => b'\\',
+        _ => return ": a text stands between double quotes".into(),
+    };
+    format!(": write the byte of `{name}` as the number {byte}")
+}
+
 pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
     let bytes = src.as_bytes();
     let len = bytes.len();
@@ -609,7 +627,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
         }
 
         return Err(LexError {
-            message: format!("unexpected character '{}'", ch),
+            message: format!("unexpected character '{ch}'{}", quoted_byte(&src[i..])),
             span: Span {
                 line: start_line,
                 col: start_col,

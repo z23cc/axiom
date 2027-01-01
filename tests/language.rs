@@ -29,6 +29,7 @@ mod generic_growth;
 mod generic_impl;
 mod generic_local_names;
 mod guarded_or_patterns;
+mod habit_advice;
 mod handler_arity;
 mod if_statement_continuations;
 mod if_values;

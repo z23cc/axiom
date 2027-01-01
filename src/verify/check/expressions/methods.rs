@@ -774,6 +774,13 @@ impl Checker<'_> {
                     let message = format!("type '{}' has no method '{method}'", ty.display());
                     self.error("UNKNOWN_METHOD", &f.name, *span, message, vec![advice]);
                     TypeExpr::Unit
+                } else if let Some(var) = env.get(other) {
+                    let ty = self.resolve_alias(&var.ty).display();
+                    let message = format!("type '{ty}' has no method '{method}'");
+                    let advice = habits::method(&ty, method).map(Into::into);
+                    let advice = advice.into_iter().collect();
+                    self.error("UNKNOWN_METHOD", &f.name, *span, message, advice);
+                    TypeExpr::Unit
                 } else {
                     self.error(
                         "UNKNOWN_RECEIVER",
@@ -1020,6 +1027,7 @@ impl Checker<'_> {
                 source_method(method)
             ),
             self.take_out_advice(&resolved_rty, None)
+                .or_else(|| habits::method(&resolved_rty.display(), method).map(Into::into))
                 .into_iter()
                 .collect(),
         );

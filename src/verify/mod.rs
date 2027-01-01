@@ -5,6 +5,7 @@ pub mod check;
 pub mod csg;
 pub(crate) mod effects;
 pub(crate) mod expr_ty;
+mod habits;
 pub mod incremental;
 pub mod smt;
 pub(crate) mod solver;

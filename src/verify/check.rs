@@ -44,6 +44,7 @@ use crate::verify::effects::CallGraph;
 use crate::verify::{
     builtins,
     expr_ty::{DeclaredTypes, base_name, closure_sig},
+    habits,
 };
 pub(crate) use arenas::unsafe_arenas;
 use effects::{ClosureFacts, ClosureFrame, ClosureRun, Handled, RunKey};
@@ -241,7 +242,7 @@ fn check_effect_names(m: &Module, diagnostics: &mut Vec<Diagnostic>) {
                 line: span.line,
                 col: span.col,
                 message: format!("unknown effect '{effect}' in uses of '{name}'"),
-                suggestions: vec![],
+                suggestions: habits::effect(effect).map(Into::into).into_iter().collect(),
                 quick_fix: None,
                 auto_patches: vec![],
             });
