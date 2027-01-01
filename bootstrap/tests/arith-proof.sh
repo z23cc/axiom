@@ -23,8 +23,7 @@ check() {
     fi
 }
 # Rust may leave a count with another comparison than `==` to its simulation, but it must not
-# disprove a contract. It wraps -I64.MIN, which is no
-# fault, so what this compiler refuses there can be fine in Rust.
+# disprove a contract.
 proved() {
     check "$1" 0 'PROVEN functions: 1' "$2"
     if [ -n "${AXIOM:-}" ] && ! "$AXIOM" check "$out/$1.ax" > "$out/log" 2>&1 \
@@ -85,6 +84,12 @@ failed remainder_positive "$f ensures |r| { r >= 0 } { x % 5 }"
 proved variable_divisor "$g requires { y > 0 } ensures |r| { r < y } { x % y }"
 proved remainder_minus_one "$f requires { x > I64.MIN } ensures |r| { r == 0 } { x % -1 }"
 proved guarded "$g ensures |r| { y != 0 || r == 0 } { if y == 0 || y == -1 { 0 } else { x / y } }"
+# A measure is calculated too.
+for divided in 3/n 3%n; do
+    loop="ensures |r| { r == 5 } { let mut i: u64 = 0; while i < 5 invariant { i <= 5 } decreases { (5 - i) + ($divided) } { i += 1; } i }"
+    proved measure "fn f(n: u64) -> u64 requires { n > 0 } $loop"
+    failed measure_by_zero "fn f(n: u64) -> u64 $loop"
+done
 failed by_zero "$g ensures |r| { r == r } { x / y }"
 failed remainder_by_zero "$g ensures |r| { r == r } { x % y }"
 failed remainder_range "$f requires { x == I64.MIN } ensures |r| { r == 0 } { x % -1 }"
