@@ -220,13 +220,21 @@ impl Checker<'_> {
             return;
         };
         let kind = container.split('<').next().unwrap_or(container);
-        // `let v = v;` hides the old name.
-        if !matches!(kind, "Vec" | "Map" | "StrBuf") || source == name {
+        // `let v = v;` hides the old name, but only up to the end of its block.
+        let is_gone = source == name
+            && (info.binding_id >= self.block_from || self.block_depth == 1 && self.is_owned(info));
+        if !matches!(kind, "Vec" | "Map" | "StrBuf") || is_gone {
             return;
         }
-        let message = format!(
-            "'{name}' and '{source}' would be two names of one {kind}, so a change of one would also change the other"
-        );
+        let message = if source == name {
+            format!(
+                "the new '{name}' and the one outside of this block would be two names of one {kind}, so a change of one would also change the other"
+            )
+        } else {
+            format!(
+                "'{name}' and '{source}' would be two names of one {kind}, so a change of one would also change the other"
+            )
+        };
         let at_end = Span {
             start: span.end,
             ..span
@@ -239,7 +247,13 @@ impl Checker<'_> {
                 // Two containers mean the same as one only if nobody changes either.
                 let fix = (!mutable && !info.mutable && copied == source)
                     .then(|| crate::parser::QuickFix::insert(at_end, ".clone()"));
-                (format!("copy it with `{copied}.clone()`"), fix)
+                let mut advice = format!("copy it with `{copied}.clone()`");
+                if source == name && movable && self.is_owned(info) {
+                    advice += &format!(
+                        ", or move it with `take {source}` if nothing uses the old one afterwards"
+                    );
+                }
+                (advice, fix)
             } else {
                 let reason = match self.types.can_clone(ty) {
                     true => "a value with a label",

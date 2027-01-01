@@ -12,6 +12,7 @@
 //! Only a table never gets another name, because its name can be in a database.
 
 use crate::ast::*;
+use crate::lexer::{Token, TokenKind, tokenize};
 use crate::parser::arrays;
 use crate::verify::builtins;
 use crate::verify::check::BUILT_IN;
@@ -181,6 +182,35 @@ pub(crate) fn base_type(target: &str) -> &str {
     target.split('<').next().unwrap_or(target)
 }
 
+/// Where `name` is in the result type of the function at `start`. The tree has no places of types.
+fn place_in_result(source: &str, start: Span, name: &str) -> Option<Span> {
+    let text = source.get(start.start..)?;
+    let end = text.find(['{', ';']).unwrap_or(text.len());
+    let tokens = tokenize(&text[..end]).ok()?;
+    let mut depth = 0;
+    let arrow = tokens.iter().position(|token| {
+        match token.kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen => depth -= 1,
+            _ => {}
+        }
+        depth == 0 && token.kind == TokenKind::Arrow
+    })?;
+    let is_name = |token: &&Token| matches!(&token.kind, TokenKind::Ident(found) if found == name);
+    let found = tokens[arrow..].iter().find(is_name)?.span;
+    let is_first_line = found.line == 1;
+    Some(Span {
+        line: start.line + found.line - 1,
+        col: if is_first_line {
+            start.col + found.col - 1
+        } else {
+            found.col
+        },
+        start: start.start + found.start,
+        end: start.start + found.end,
+    })
+}
+
 /// The name that the engines give to the function of a method.
 pub(crate) fn method_symbol(target: &str, method: &str) -> String {
     format!("{}__{method}", base_type(target))
@@ -189,6 +219,7 @@ pub(crate) fn method_symbol(target: &str, method: &str) -> String {
 struct Program<'a> {
     entry: &'a str,
     files: BTreeMap<&'a str, &'a Module>,
+    sources: BTreeMap<&'a str, &'a str>,
     definitions: BTreeMap<&'a str, BTreeMap<&'a str, &'a Item>>,
     /// The number of modules with a test of this name.
     tests: BTreeMap<&'a str, usize>,
@@ -217,6 +248,7 @@ impl<'a> Program<'a> {
         let mut program = Self {
             entry,
             files: BTreeMap::new(),
+            sources: BTreeMap::new(),
             definitions: BTreeMap::new(),
             tests: BTreeMap::new(),
             linked: BTreeSet::new(),
@@ -228,8 +260,9 @@ impl<'a> Program<'a> {
             families: BTreeSet::new(),
         };
         for (name, file) in files {
-            let (path, _, module) = file.borrow();
+            let (path, source, module) = file.borrow();
             program.files.insert(name, module);
+            program.sources.insert(name, source);
             if path.starts_with("<stdlib>") && crate::stdlib::is_linked_by_name(name) {
                 program.linked.insert(name);
             }
@@ -885,11 +918,20 @@ impl<'p, 'a> Resolver<'p, 'a> {
 
     /// Parameters that no body can use.
     fn signature(&mut self, params: &mut [Param], ret: &mut TypeExpr) {
+        let start = self.span;
         for param in params {
             self.span = param.span;
             self.ty(&mut param.ty);
         }
+        self.span = start;
+        let reported = self.violations.len();
         self.ty(ret);
+        for violation in &mut self.violations[reported..] {
+            let source = self.program.sources[self.module];
+            if let Some(place) = place_in_result(source, start, &violation.symbol) {
+                violation.span = place;
+            }
+        }
     }
 
     fn item(&mut self, item: &mut Item) {

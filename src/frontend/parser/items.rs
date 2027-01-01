@@ -613,6 +613,10 @@ impl Parser {
         let mut ops = Vec::new();
         let mut names = DistinctNames::new("operation");
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            let vis = self.visibility();
+            if vis == 2 {
+                self.bump_visibility(vis);
+            }
             let ospan = self.expect(&TokenKind::Fn, "'fn'")?.span;
             let (oname, name_span) = self.expect_ident("effect op name")?;
             names.add(&oname, name_span)?;

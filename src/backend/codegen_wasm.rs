@@ -184,7 +184,10 @@ fn emit_wasm_module_impl(
         .collect();
 
     if exported_candidates.is_empty() {
-        return Err("no WebAssembly-compatible functions found in module".into());
+        return Err(
+            "no WebAssembly-compatible functions found in module: only `main` and functions with `pub` are exported"
+                .into(),
+        );
     }
     if is_wasi
         && !exported_candidates
@@ -1382,8 +1385,8 @@ fn emit_wasm_ssa_inst(
     Some(())
 }
 
-/// The functions of `m` that the host may call. It can read what they return, so a function with a
-/// `Secret` in its type is not one. This needs `m` as it was written, because specialization
+/// The functions of `m` that the host may call: `main` and those with `pub`. It can read what they
+/// return, so a function with a `Secret` in its type is not one. This needs `m` as it was written, because specialization
 /// removes the labels and adds functions.
 fn public_fns(m: &Module) -> BTreeSet<&str> {
     let aliases: BTreeMap<_, _> = m
@@ -1416,7 +1419,8 @@ fn public_fns(m: &Module) -> BTreeSet<&str> {
         Item::Fn(f) => Some(f),
         _ => None,
     });
-    fns.filter(|f| is_public(&f.ret_ty) && f.params.iter().all(|p| is_public(&p.ty)))
+    fns.filter(|f| f.name == "main" || !f.is_priv)
+        .filter(|f| is_public(&f.ret_ty) && f.params.iter().all(|p| is_public(&p.ty)))
         .map(|f| f.name.as_str())
         .collect()
 }

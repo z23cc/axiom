@@ -52,6 +52,11 @@ pub(super) const ENTRIES: &[Entry] = &[
         "Annotate the value's type or qualify the variant with its concrete type.",
     ),
     Entry::new(
+        "CHANGED_IN_FOR",
+        "The body of a `for` changes the length of the list that it goes through, or replaces it.",
+        "Change the list after the loop, go through a `clone()` of it, or loop over the indices.",
+    ),
+    Entry::new(
         "CHANGE_OF_COPY",
         "The operation changes a copy, so the original element may stay unchanged.",
         "Read the element into a mutable local, change it, then store it back in the same place.",

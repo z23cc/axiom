@@ -387,10 +387,16 @@ impl Checker<'_> {
                 self.check_operands_stay(base.as_slice(), f);
                 match target {
                     LValue::Var(name, _) => self.replace_value(name, *span, env),
-                    LValue::Index { base, .. } => {
+                    LValue::Index { base, index, .. } => {
                         let what = format!("{base}[...] = ...");
-                        let base = Expr::Var(base.clone(), *span);
-                        self.change_container(&base, false, &what, *span, env);
+                        let whole = Expr::Var(base.clone(), *span);
+                        self.change_container(&whole, Does::Swaps, &what, *span, env);
+                        let element = Expr::TableIndex {
+                            table: base.clone(),
+                            key: index.clone(),
+                            span: *span,
+                        };
+                        self.change_container(&element, Does::Keeps, &what, *span, env);
                     }
                     // An owned field cannot get another value.
                     LValue::Field { .. } | LValue::TableField { .. } => {}
@@ -617,7 +623,9 @@ impl Checker<'_> {
                 vi.unwritten_elems = self.has_unwritten_elems(iter, env);
                 self.note_value(&vi, iter, Gets::Element, f, env);
                 self.bind(&mut body_env, var, vi, f, *span);
+                self.start_iteration(iter, env);
                 self.check_loop_body(None, body, f, active_tier, &body_env, (env, &before));
+                self.end_iteration(f);
                 self.sync_env_moved(env);
             }
             Stmt::ForRange {
