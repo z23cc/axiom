@@ -487,6 +487,8 @@ struct Loader<'a> {
     one_file: bool,
     /// The declared name of each file, before its imports are followed, for import cycles.
     visited: BTreeMap<PathBuf, String>,
+    /// The canonical package root owning the first file that claimed each module name.
+    module_packages: BTreeMap<String, Option<PathBuf>>,
     files: BTreeMap<String, Arc<SourceFile>>,
     aliases: BTreeMap<(String, String), String>,
 }
@@ -504,6 +506,7 @@ impl<'a> Loader<'a> {
             parsed: BTreeMap::new(),
             item_ranges: BTreeMap::new(),
             visited: BTreeMap::new(),
+            module_packages: BTreeMap::new(),
             files: BTreeMap::new(),
             aliases: BTreeMap::new(),
         }
@@ -648,28 +651,96 @@ impl<'a> Loader<'a> {
         };
         let (_, src, m) = file.as_ref();
         let embedded = crate::stdlib::module_source(&m.name);
-        let name = m.name.clone();
+        let declared_name = m.name.clone();
         let alone = self.one_file && self.visited.is_empty();
         if embedded.is_some_and(|text| {
             self.sources.mode == SourceMode::Virtual || (!alone && text != src.as_str())
         }) {
             return Err(at(
                 format!(
-                    "'{}' declares module '{name}', which is a module of the standard library",
+                    "'{}' declares module '{declared_name}', which is a module of the standard library",
                     canon.display()
                 ),
                 Span::default(),
             ));
         }
-        self.visited.insert(canon.clone(), name.clone());
 
-        let package = if m.imports.is_empty() || self.sources.mode == SourceMode::Virtual {
+        let package = if self.sources.mode == SourceMode::Virtual {
             None
         } else {
             self.package_of(canon.parent().unwrap_or(Path::new(".")))?
         };
+        let cur_pkg_root = package.as_ref().map(|(r, _)| r.clone());
+        let existing_other = self
+            .files
+            .get(&declared_name)
+            .filter(|other| other.0 != canon)
+            .map(|other| other.0.clone())
+            .or_else(|| {
+                self.visited
+                    .iter()
+                    .find(|(p, n)| *p != &canon && n.as_str() == declared_name.as_str())
+                    .map(|(p, _)| p.clone())
+            });
+        let other_pkg_root = self.module_packages.get(&declared_name).cloned().flatten();
+        // Unison-inspired content-hashed package isolation: when two distinct dependency
+        // package roots declare the same module name (diamond dependency), isolate the
+        // colliding version under a deterministic content-addressed internal namespace.
+        let isolate = existing_other.is_some()
+            && self.in_dependency
+            && cur_pkg_root.is_some()
+            && cur_pkg_root != other_pkg_root;
+
+        let (name, file) = if isolate {
+            let content_hex = crate::util::sha256::sha256_hex(src.as_bytes());
+            let mut isolated = format!("{declared_name}__h{}", &content_hex[..8]);
+            if self.files.get(&isolated).is_some_and(|o| o.0 != canon)
+                || self
+                    .visited
+                    .iter()
+                    .any(|(p, n)| n == &isolated && *p != canon)
+            {
+                let path_hex = crate::util::sha256::sha256_hex(
+                    format!("{}\0{content_hex}", canon.display()).as_bytes(),
+                );
+                isolated = format!("{declared_name}__h{}", &path_hex[..8]);
+            }
+            let mut isolated_mod = m.clone();
+            isolated_mod.name = isolated.clone();
+            if isolated_mod.pure_modules.remove(&declared_name) {
+                isolated_mod.pure_modules.insert(isolated.clone());
+            }
+            let origin = Some(isolated.clone());
+            for item in &mut isolated_mod.items {
+                match item {
+                    Item::Struct(s) => s.origin_module = origin.clone(),
+                    Item::TypeAlias(t) => t.origin_module = origin.clone(),
+                    Item::Test(t) => t.origin_module = origin.clone(),
+                    Item::Fn(f) => f.origin_module = origin.clone(),
+                    Item::ExternFn(ef) => ef.origin_module = origin.clone(),
+                    Item::Impl(im) => {
+                        for mf in &mut im.methods {
+                            mf.origin_module = origin.clone();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let isolated_file = Arc::new((canon.clone(), src.clone(), isolated_mod));
+            (isolated, isolated_file)
+        } else {
+            (declared_name, file)
+        };
+
+        self.visited.insert(canon.clone(), name.clone());
+        self.module_packages
+            .entry(name.clone())
+            .or_insert(cur_pkg_root);
+
+        let (_, src, m) = file.as_ref();
+        let pkg_for_imports = (!m.imports.is_empty()).then_some(package).flatten();
         for (nth, import) in m.imports.iter().enumerate() {
-            self.import(&canon, &name, import, package.as_ref())
+            self.import(&canon, &name, import, pkg_for_imports.as_ref())
                 .map_err(|e| match e.file {
                     Some(_) => e,
                     None => at(e.message, import_span(src, nth)),

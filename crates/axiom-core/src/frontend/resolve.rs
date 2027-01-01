@@ -61,10 +61,10 @@ impl Resolution {
                 }
             })
             .collect();
-        let mut names = BTreeSet::new();
+        let mut roots_seen = BTreeSet::new();
         while let Some(parent) = reachable.pop_first() {
-            for ((dir, name), child) in &self.edges {
-                if dir == &parent && names.insert(name.clone()) {
+            for ((dir, _name), child) in &self.edges {
+                if dir == &parent && roots_seen.insert(child.clone()) {
                     reachable.insert(child.clone());
                 }
             }
@@ -72,7 +72,7 @@ impl Resolution {
         let packages = self
             .packages
             .iter()
-            .filter(|p| names.contains(&p.name))
+            .filter(|p| roots_seen.contains(&p.root))
             .cloned()
             .collect();
         Self {
@@ -230,18 +230,36 @@ impl Graph {
 
     // Path packages are fixed inputs. Discover all their requirements before
     // deciding whether any remote pin can be replayed, even for symbolic Git refs.
-    fn prepare_paths(&mut self, manifests: &mut BTreeMap<String, String>) -> Result<()> {
+    fn prepare_paths(
+        &mut self,
+        manifests: &mut BTreeMap<String, String>,
+        multi_version: bool,
+    ) -> Result<()> {
         let mut index = 0;
+        let mut visited_roots = BTreeSet::new();
         while let Some(req) = self.pending.get(index) {
             index += 1;
             let Some(root) = req.path.clone() else {
                 continue;
             };
-            if self.chosen.contains_key(&req.name) {
+            if !multi_version && self.chosen.contains_key(&req.name) {
                 continue;
             }
+            if multi_version && !visited_roots.insert((req.name.clone(), root.clone())) {
+                continue;
+            }
+            let checksum = fetch::checksum(&root, true)?;
+            let label = if multi_version {
+                format!("path:{}:{}", req.name, &checksum[..checksum.len().min(12)])
+            } else {
+                format!("path:{}", req.name)
+            };
             let manifest = if root.join("axiom.toml").is_file() {
-                read_input(&root, format!("path:{}", req.name), manifests)?
+                if manifests.contains_key(&label) {
+                    read(&root)?
+                } else {
+                    read_input(&root, label, manifests)?
+                }
             } else {
                 Manifest::default()
             };
@@ -250,16 +268,18 @@ impl Graph {
                 version: manifest.package.version.clone().unwrap_or_default(),
                 source: req.source.clone(),
                 rev: None,
-                checksum: fetch::checksum(&root, true)?,
+                checksum: checksum.clone(),
             };
-            self.chosen.insert(
-                req.name.clone(),
-                Choice {
-                    root: root.clone(),
-                    pin,
-                    requested_rev: None,
-                },
-            );
+            let slot_key = if multi_version {
+                format!("{}@{}", req.name, &checksum[..checksum.len().min(12)])
+            } else {
+                req.name.clone()
+            };
+            self.chosen.entry(slot_key).or_insert(Choice {
+                root: root.clone(),
+                pin,
+                requested_rev: None,
+            });
             // Leave each request queued so solve checks every incoming constraint.
             self.expand(&root, &manifest, false)?;
         }
@@ -271,6 +291,7 @@ struct Solver<'a> {
     cache: PathBuf,
     locked: Option<&'a Lock>,
     offline: bool,
+    multi_version: bool,
     indexes: BTreeMap<(String, String), fetch::Registry>,
 }
 
@@ -292,7 +313,11 @@ impl Solver<'_> {
             let pin = lock
                 .packages
                 .iter()
-                .find(|p| p.name == req.name && p.source == req.source)
+                .find(|p| {
+                    p.name == req.name
+                        && p.source == req.source
+                        && (!self.multi_version || p.version.is_empty() || req.accepts(&p.version))
+                })
                 .ok_or_else(|| format!("axiom.lock lacks matching source for {}", req.name))?;
             if req.source.starts_with("git+") {
                 let rev = pin
@@ -411,7 +436,18 @@ impl Solver<'_> {
         // have matched. A conflicting diamond can require an older parent release.
         while let Some(req) = graph.pending.pop() {
             let key = (req.parent.clone(), req.name.clone());
-            if let Some(found) = graph.chosen.get(&req.name) {
+            if self.multi_version {
+                if let Some(found) = graph.chosen.values().find(|c| {
+                    c.pin.name == req.name
+                        && c.pin.source == req.source
+                        && c.requested_rev == req.rev
+                        && req.path.as_ref().is_none_or(|p| *p == c.root)
+                        && (c.pin.version.is_empty() || req.accepts(&c.pin.version))
+                }) {
+                    graph.edges.insert(key, found.root.clone());
+                    continue;
+                }
+            } else if let Some(found) = graph.chosen.get(&req.name) {
                 if found.pin.source != req.source
                     || found.requested_rev != req.rev
                     || req.path.as_ref().is_some_and(|p| *p != found.root)
@@ -439,7 +475,17 @@ impl Solver<'_> {
                     let mut next = graph.clone();
                     next.edges.insert(key.clone(), choice.root.clone());
                     next.expand(&choice.root, &manifest, true)?;
-                    next.chosen.insert(req.name.clone(), choice);
+                    let slot_key = if self.multi_version {
+                        format!(
+                            "{}@{}#{}",
+                            req.name,
+                            choice.pin.version,
+                            &choice.pin.checksum[..choice.pin.checksum.len().min(12)]
+                        )
+                    } else {
+                        req.name.clone()
+                    };
+                    next.chosen.insert(slot_key, choice);
                     self.solve(next)
                 })();
                 match result {
@@ -627,14 +673,16 @@ fn resolve_inner(path: &Path, args: &[String], mode: Mode) -> Result<Resolution>
     }
     let mut graph = Graph::default();
     let mut manifests = BTreeMap::new();
+    let mut multi_version = false;
     for dir in std::iter::once(&root).chain(members.iter().filter(|m| **m != root)) {
         let label = dir.strip_prefix(&root)?.join("axiom.toml");
         let manifest = read_input(dir, label.display().to_string(), &mut manifests)?;
+        multi_version |= manifest.package.multi_version;
         if members.contains(dir) {
             graph.expand(dir, &manifest, false)?;
         }
     }
-    graph.prepare_paths(&mut manifests)?;
+    graph.prepare_paths(&mut manifests, multi_version)?;
     let lockpath = root.join("axiom.lock");
     let old: Option<Lock> = if lockpath.try_exists()? {
         let data = fs::read(&lockpath)?;
@@ -662,6 +710,7 @@ fn resolve_inner(path: &Path, args: &[String], mode: Mode) -> Result<Resolution>
         cache: root.join(".axiom/packages"),
         locked: replay,
         offline,
+        multi_version,
         indexes: BTreeMap::new(),
     };
     let graph = solver.solve(graph)?;
@@ -701,9 +750,9 @@ fn resolve_inner(path: &Path, args: &[String], mode: Mode) -> Result<Resolution>
     };
     let packages = graph
         .chosen
-        .into_iter()
-        .map(|(name, c)| ResolvedPackage {
-            name,
+        .into_values()
+        .map(|c| ResolvedPackage {
+            name: c.pin.name,
             root: c.root,
             source: c.pin.source,
             version: c.pin.version,

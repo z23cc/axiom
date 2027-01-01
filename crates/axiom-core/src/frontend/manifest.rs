@@ -29,6 +29,8 @@ pub struct Package {
     pub version: Option<String>,
     pub name: Option<String>,
     pub entry: Option<toml::Value>,
+    #[serde(default)]
+    pub multi_version: bool,
     #[serde(flatten)]
     other: Table,
 }

@@ -326,8 +326,11 @@ impl Audit<'_> {
             if !package.files.contains_key(path) {
                 continue;
             }
-            let mut check = |kind: &str, symbol: String, uses: &[String]| {
+            let mut check = |kind: &str, symbol: String, uses: &[String], eps: &[String]| {
                 for effect in uses {
+                    if eps.contains(effect) {
+                        continue;
+                    }
                     let own = effect.rsplit("::").next().unwrap_or(effect);
                     // A table does not hide the effect that has its name.
                     if !tables.contains(own) && !package.limits.permit(own) {
@@ -341,18 +344,24 @@ impl Audit<'_> {
             };
             for item in &module.items {
                 match item {
-                    Item::Fn(f) => check("function", f.name.clone(), &f.uses),
+                    Item::Fn(f) => check("function", f.name.clone(), &f.uses, &f.effect_params),
                     Item::Impl(im) => {
                         for m in &im.methods {
-                            check("method", format!("{}.{}", im.target_ty, m.name), &m.uses);
+                            check(
+                                "method",
+                                format!("{}.{}", im.target_ty, m.name),
+                                &m.uses,
+                                &m.effect_params,
+                            );
                         }
                     }
                     Item::ExternFn(ef) => {
-                        check("extern fn", ef.name.clone(), &["Ffi".into()]);
+                        check("extern fn", ef.name.clone(), &["Ffi".into()], &[]);
                         check(
                             "extern fn",
                             ef.name.clone(),
                             ef.uses.as_deref().unwrap_or(&[]),
+                            &[],
                         );
                     }
                     _ => {}
