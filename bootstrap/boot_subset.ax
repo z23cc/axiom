@@ -257,8 +257,9 @@ fn build_methods()
 //   43 field access a=name token b=next field|0 d=1 receiver of 181 f=field index; head c=root type e=slot
 //   60 enum definition a=variants in Params b=count
 //   61 enum variant a=tag (resolved from a dotted name, kind 43)
-//   62 tail enum match a=scrutinee b=arms
-//   63 enum arm tok=enum name a=variant token b=result e=tag f=LLVM label
+//  210 match a=subject b=arms d=1 value unused. It compares an integer, a bool or the tag of an enum.
+//  211 arm a=value b=patterns f=LLVM label
+//  212 pattern a=value or tag b=variant token c=0 `_`, 1 integer, 2 negative integer, 3 bool, 4 variant
 //   64 generic function a=module b=type parameter token c=params d=count e=body f=next ty=result
 //      AstNodes[0].a heads the list of templates. The original body is checked but never emitted.
 //  120 typestate family a=first state b=count c=token after declaration
@@ -341,8 +342,9 @@ fn build_constructs()
     construct(221, "`unwrap_or`", true, false, false, false, false);
     construct(60, "an enum", true, false, false, false, false);
     construct(61, "an enum variant", true, false, false, false, false);
-    construct(62, "an enum match", true, false, false, false, false);
-    construct(63, "an enum match arm", true, false, false, false, false);
+    construct(210, "a `match`", true, false, false, false, false);
+    construct(211, "a match arm", true, false, false, false, false);
+    construct(212, "a match pattern", true, false, false, false, false);
     construct(120, "a typestate", true, false, false, false, true);
     construct(121, "a typestate state", true, false, false, false, true);
     construct(122, "a typestate constructor", true, false, false, false, true);

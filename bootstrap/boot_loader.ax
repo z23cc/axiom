@@ -286,25 +286,64 @@ fn dependency_dir(dir: str, text: str, name: str, child: u64) -> str
     root
 }
 
+fn mark_import(mi: u64, target: u64)
+    uses { LoadedMods, Out }
+{
+    let marks = LoadedMods[mi].imports;
+    Out.reset();
+    let mut i: u64 = 0;
+    while i < Str.len(marks) || i <= target {
+        if i == target || Str.byte_at(marks, i) == 49 {
+            Out.str("1");
+        } else {
+            Out.str("0");
+        }
+        i += 1;
+    }
+    LoadedMods[mi].imports = Out.snapshot();
+}
+
+// Stage-0 links these library modules by the names of their items, so what
+// they export needs no import. Keep the list in sync with auto_modules in
+// src/stdlib/mod.rs.
+fn linked_module(mi: u64) -> bool
+    uses { State, LoadedMods }
+{
+    let text = State[0].text;
+    let at = LoadedMods[mi].name_start;
+    let n = LoadedMods[mi].name_len;
+    Str.eq_slice(LoadedMods[mi].path, 0, 11, "src/stdlib/")
+        && (Str.eq_slice(text, at, n, "std_ffi") || Str.eq_slice(text, at, n, "std_bytes")
+            || Str.eq_slice(text, at, n, "std_json") || Str.eq_slice(text, at, n, "std_http")
+            || Str.eq_slice(text, at, n, "std_gguf") || Str.eq_slice(text, at, n, "std_kv")
+            || Str.eq_slice(text, at, n, "std_tokenizer") || Str.eq_slice(text, at, n, "std_result")
+            || Str.eq_slice(text, at, n, "std_compact") || Str.eq_slice(text, at, n, "std_tuple"))
+}
+
+// Only direct imports count, as in Stage-0.
+fn can_use_module(mi: u64, owner: u64) -> bool
+    uses { State, LoadedMods }
+{
+    mi == owner || Str.byte_at(LoadedMods[mi].imports, owner) == 49 || linked_module(owner)
+}
+
 // Check the resolved file, not just the requested name. The queue includes
 // in-progress modules, so repeated edges and cycles never append a file twice.
-fn try_module(path: str, name: str, child: u64) -> bool
-    uses { State, LoadedMods, Io, Out, Console }
+fn try_module(path: str, name: str, child: u64, importer: u64) -> bool
+    uses { State, Words, LoadedMods, Io, Out, Console }
 {
     let mut i: u64 = 0;
-    let mut conflict = false;
     while i < LoadedMods.len() {
-        if Str.eq_slice(State[0].text, LoadedMods[i].name_start, LoadedMods[i].name_len, name) {
-            if Str.eq_slice(path, 0, Str.len(path), LoadedMods[i].path) {
-                return true;
-            }
-            conflict = true;
+        if Str.eq_slice(path, 0, Str.len(path), LoadedMods[i].path) {
+            LoadedMods[i].import_start = child;
+            LoadedMods[i].import_len = Str.len(name);
+            mark_import(importer, i);
+            return true;
         }
         i += 1;
     }
     let file = Io.read_file(path);
     if Str.len(file) == 0 { return false; }
-    if conflict { refuse_at(child, "this module has two files"); }
     check_file(file, child);
     if builtin_module(name) {
         let builtin = path_join("src/stdlib/", name, ".ax");
@@ -319,42 +358,44 @@ fn try_module(path: str, name: str, child: u64) -> bool
     let start = Out.len();
     Out.str(file);
     State[0].text = Out.snapshot();
-    let _m = LoadedMods.insert(child, Str.len(name), start, 0, false, path, false);
+    let _m = LoadedMods.insert(child, Str.len(name), start, 0, false, path, false, child, Str.len(name), "");
+    read_head(i);
+    mark_import(importer, i);
     true
 }
 
-fn module_in(dir: str, name: str, child: u64) -> bool
-    uses { State, LoadedMods, Io, Out, Console }
+fn module_in(dir: str, name: str, child: u64, importer: u64) -> bool
+    uses { State, Words, LoadedMods, Io, Out, Console }
 {
-    try_module(path_join(dir, name, ".ax"), name, child)
-        || try_module(path_join(dir, name, "/mod.ax"), name, child)
+    try_module(path_join(dir, name, ".ax"), name, child, importer)
+        || try_module(path_join(dir, name, "/mod.ax"), name, child, importer)
 }
 
-fn resolve_import(dir: str, child: u64, len: u64)
-    uses { State, LoadedMods, Io, Out, Console }
+fn resolve_import(dir: str, child: u64, len: u64, importer: u64)
+    uses { State, Words, LoadedMods, Io, Out, Console }
 {
     Out.reset();
     Out.slice(State[0].text, child, len);
     let name = Out.snapshot();
-    if module_in(dir, name, child) { return; }
+    if module_in(dir, name, child, importer) { return; }
     let manifest = Io.read_file(path_join(dir, "axiom.toml", ""));
     if Str.len(manifest) > 0 {
-        if module_in(path_join(dir, "src/", ""), name, child) { return; }
+        if module_in(path_join(dir, "src/", ""), name, child, importer) { return; }
         let root = dependency_dir(dir, manifest, name, child);
         if Str.len(root) > 0 {
-            if module_in(path_join(root, "src/", ""), name, child)
-                || module_in(root, name, child) { return; }
+            if module_in(path_join(root, "src/", ""), name, child, importer)
+                || module_in(root, name, child, importer) { return; }
             refuse_at(child, "cannot read this dependency module");
         }
     }
-    if builtin_module(name) && try_module(path_join("src/stdlib/", name, ".ax"), name, child) {
+    if builtin_module(name) && try_module(path_join("src/stdlib/", name, ".ax"), name, child, importer) {
         return;
     }
     refuse_at(child, "cannot read this module, or its file is empty");
 }
 
-// Reads `[pure] module <name>` and the imports of one module, and appends the files of new imports.
-fn load_imports(mi: u64)
+// Reads `[pure] module <name>`. That name identifies the module, not the one of its file.
+fn read_head(mi: u64)
     uses { State, Words, LoadedMods, Io, Out, Console }
 {
     let mut keyword = skip_space(State[0].text, LoadedMods[mi].start);
@@ -379,17 +420,35 @@ fn load_imports(mi: u64)
     if end == name || classify_word(State[0].text, name, end - name) != 20 {
         refuse_at(name, "expected a module name");
     }
-    if mi == 0 {
-        LoadedMods[0].name_start = name;
-        LoadedMods[0].name_len = end - name;
-    } else if !Str.slice_eq(State[0].text, name, end - name, LoadedMods[mi].name_start, LoadedMods[mi].name_len) {
-        refuse_at(name, "the module has another name than its import");
+    let len = end - name;
+    let mut i: u64 = 0;
+    while i < mi {
+        if Str.slice_eq(State[0].text, name, len, LoadedMods[i].name_start, LoadedMods[i].name_len) {
+            refuse_at(name, "this module has two files");
+        }
+        i += 1;
     }
+    Out.reset();
+    Out.slice(State[0].text, name, len);
+    if mi != 0 && builtin_module(Out.snapshot())
+        && !Str.slice_eq(State[0].text, name, len, LoadedMods[mi].import_start, LoadedMods[mi].import_len) {
+        refuse_at(name, "this name belongs to the standard library");
+    }
+    LoadedMods[mi].name_start = name;
+    LoadedMods[mi].name_len = len;
+}
+
+// Appends the files that the module imports and that are not loaded yet.
+fn load_imports(mi: u64)
+    uses { State, Words, LoadedMods, Io, Out, Console }
+{
+    let name = LoadedMods[mi].name_start;
+    let mut end = name + LoadedMods[mi].name_len;
 
     // Stage-0 links std_json by reference. This module uses its helpers without
     // an import, so load it here. Its name is a prefix of this module's name.
     if Str.eq_slice(State[0].text, name, end - name, "std_json_value")
-        && !try_module("src/stdlib/std_json.ax", "std_json", name) {
+        && !try_module("src/stdlib/std_json.ax", "std_json", name, mi) {
         refuse_at(name, "cannot read src/stdlib/std_json.ax, which this module uses");
     }
 
@@ -405,9 +464,30 @@ fn load_imports(mi: u64)
             || (next != 0 && next != 59 && next != 64 && !is_ident_start_byte(next)) {
             refuse_at(child, "expected a single module name after `import`");
         }
-        resolve_import(dir, child, end - child);
+        resolve_import(dir, child, end - child, mi);
         pos = skip_space(text, skip_semicolon(text, end));
         end = skip_name(text, pos);
+    }
+}
+
+// Stage-0 finds an import by either name. It refuses one module that gives two
+// others the same name. This is wider: no name may mean two modules anywhere.
+fn check_module_names()
+    uses { State, LoadedMods, Io, Out, Console }
+{
+    let mut i: u64 = 0;
+    while i < LoadedMods.len() {
+        let at = LoadedMods[i].import_start;
+        let len = LoadedMods[i].import_len;
+        let mut other: u64 = 0;
+        while len > 0 && other < LoadedMods.len() {
+            if other != i
+                && Str.slice_eq(State[0].text, at, len, LoadedMods[other].name_start, LoadedMods[other].name_len) {
+                refuse_at(at, "this name belongs to two modules: one declares it, and the file of another has it");
+            }
+            other += 1;
+        }
+        i += 1;
     }
 }
 
@@ -415,7 +495,7 @@ fn load_workspace(entry_path: str)
     uses { State, Words, LoadedMods, Io, Out, Console }
 {
     LoadedMods.clear();
-    let _m = LoadedMods.insert(0, 0, 0, 0, false, entry_path, false);
+    let _m = LoadedMods.insert(0, 0, 0, 0, false, entry_path, false, 0, 0, "");
     let file = Io.read_file(entry_path);
     if Str.len(file) == 0 {
         Console.print("[axiomc-self] error: cannot read input", entry_path);
@@ -423,9 +503,11 @@ fn load_workspace(entry_path: str)
     }
     check_file(file, 0);
     State[0].text = file;
+    read_head(0);
     let mut mi: u64 = 0;
     while mi < LoadedMods.len() {
         load_imports(mi);
         mi += 1;
     }
+    check_module_names();
 }

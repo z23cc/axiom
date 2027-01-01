@@ -79,10 +79,20 @@ fn method_lookup(ty: u64, tok: u64) -> u64
 fn table_lookup(tok: u64) -> u64
     uses { State, LoadedMods, Tokens, Tables, Io, Out, Console }
 {
+    let table1 = declared_table(tok);
+    if table1 != 0 {
+        check_export(tok, Tables[table1 - 1].name_tok);
+    }
+    table1
+}
+
+// The table with this name in any module, for conflicts between definitions.
+fn declared_table(tok: u64) -> u64
+    uses { State, Tokens, Tables }
+{
     let mut i: u64 = 0;
     while i < Tables.len() {
         if same_tok(tok, Tables[i].name_tok) {
-            check_export(tok, Tables[i].name_tok);
             return i + 1;
         }
         i += 1;
@@ -134,7 +144,7 @@ fn is_builtin_name(tok: u64) -> bool
         }
         i += 1;
     }
-    let ty = type_code(tok);
+    let ty = declared_type(tok);
     tok_is(tok, "Console") || tok_is(tok, "Range") || tok_is(tok, "Some") || tok_is(tok, "None")
         || tok_is(tok, "Result") || tok_is(tok, "Ok") || tok_is(tok, "Err")
         || tok_is(tok, "Option") || (ty >= 2 && ty <= 7)
@@ -148,16 +158,16 @@ fn check_new_name(tok: u64)
     if is_builtin_name(tok) {
         refuse_name(tok, "", " is a builtin name");
     }
-    if is_state_type(type_code(tok)) {
+    if is_state_type(declared_type(tok)) {
         refuse_name(tok, "", " is also the name of a typestate");
     }
-    if is_enum_type(type_code(tok)) {
+    if is_enum_type(declared_type(tok)) {
         refuse_name(tok, "", " is also the name of an enum");
     }
-    if is_struct_type(type_code(tok)) {
+    if is_struct_type(declared_type(tok)) {
         refuse_name(tok, "", " is also the name of a struct");
     }
-    let table1 = table_lookup(tok);
+    let table1 = declared_table(tok);
     let stored = durable_lookup(tok);
     if (table1 != 0 && Tables[table1 - 1].name_tok != tok) || (stored != 0 && AstNodes[stored].tok != tok) {
         refuse_name(tok, "", " is also the name of a table");
@@ -240,10 +250,27 @@ fn mixed_signed_operand(nid: u64) -> bool
     AstNodes[nid].ty == 2 && (AstNodes[nid].kind != 1 || AstNodes[nid].a > 9223372036854775807)
 }
 
+fn signed_arms(nid: u64)
+    uses { AstNodes, ListItems }
+{
+    let mut cur = AstNodes[nid].b;
+    while cur != 0 {
+        let value = AstNodes[ListItems[cur].node_id].a;
+        signed_context(value);
+        if AstNodes[value].ty == 7 {
+            AstNodes[nid].ty = 7;
+        }
+        cur = ListItems[cur].next;
+    }
+}
+
 fn signed_context(nid: u64)
-    uses { AstNodes }
+    uses { AstNodes, ListItems }
 {
     let k = AstNodes[nid].kind;
+    if k == 210 && AstNodes[nid].ty == 2 {
+        signed_arms(nid);
+    }
     if AstNodes[nid].ty != 2 || (k != 3 && k != 33) {
         return;
     }
@@ -270,7 +297,7 @@ fn signed_context(nid: u64)
 // A u64 variable keeps its bits and its own arithmetic. Only a bare
 // positive literal needs a range check when used as i64.
 fn as_signed(nid: u64, shift_count: bool)
-    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
     if AstNodes[nid].ty == 2 && AstNodes[nid].kind == 1 && AstNodes[nid].a > 9223372036854775807 {
         refuse(AstNodes[nid].tok, "integer literal is out of range for i64");
@@ -290,6 +317,9 @@ fn check_expr_type(nid: u64, want: u64)
     let k = AstNodes[nid].kind;
     if (is_option_type(want) && (k == 150 || k == 151 || k == 25))
         || (is_result_type(want) && (k == 190 || k == 191 || k == 25 || k == 193)) {
+        AstNodes[nid].ty = want;
+    }
+    if k == 210 {
         AstNodes[nid].ty = want;
     }
     let got = check_expr(nid);
@@ -1070,35 +1100,85 @@ fn variant_tag(ty: u64, variant: u64) -> u64
     0
 }
 
-fn check_enum_match(nid: u64)
-    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+// The value that the backend compares with the subject: the bits of an integer or the tag of a
+// variant. Stage-0 only warns about a pattern that no value of the type matches.
+fn pattern_value(pattern: u64, ty: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Io, Out, Console }
 {
-    let value = AstNodes[nid].a;
-    let ty = check_expr(value);
-    if !is_enum_type(ty) {
-        refuse(AstNodes[value].tok, "expected an enum for this match");
+    let tok = AstNodes[pattern].tok;
+    let form = AstNodes[pattern].c;
+    let value = AstNodes[pattern].a;
+    if form == 4 {
+        check_type(tok, type_code(tok), ty);
+        return variant_tag(ty, AstNodes[pattern].b);
     }
+    if form == 3 {
+        check_type(tok, 3, ty);
+        return value;
+    }
+    if ty != 2 && ty != 7 {
+        check_type(tok, 2, ty);
+    }
+    if form == 2 && value != 0 {
+        if ty == 2 || value > 9223372036854775808 {
+            refuse(tok, "no value of this type matches the pattern");
+        }
+        return 18446744073709551615 - value + 1;
+    }
+    if ty == 7 && value > 9223372036854775807 {
+        refuse(tok, "no value of this type matches the pattern");
+    }
+    value
+}
+
+// Each value has exactly one arm, so the order of the arms has no effect.
+fn check_patterns(nid: u64, ty: u64)
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
+{
     let mut seen = Map.new();
+    let mut open = true;
     let mut cur = AstNodes[nid].b;
     while cur != 0 {
-        let arm = ListItems[cur].node_id;
-        let name = AstNodes[arm].tok;
-        check_type(name, type_code(name), ty);
-        let variant = AstNodes[arm].a;
-        let tag = variant_tag(ty, variant);
-        if seen.has(tag) {
-            refuse_name(variant, "duplicate enum match arm ", "");
+        let mut item = AstNodes[ListItems[cur].node_id].b;
+        while item != 0 {
+            let pattern = ListItems[item].node_id;
+            let tok = AstNodes[pattern].tok;
+            if !open {
+                refuse(tok, "no value reaches a pattern after `_`");
+            }
+            if AstNodes[pattern].c == 0 {
+                open = false;
+            } else {
+                let value = pattern_value(pattern, ty);
+                if seen.has(value) {
+                    if is_enum_type(ty) {
+                        refuse_name(AstNodes[pattern].b, "duplicate enum match arm ", "");
+                    }
+                    if ty == 3 {
+                        refuse_name(tok, "duplicate bool match arm ", "");
+                    }
+                    refuse(tok, "duplicate integer match arm");
+                }
+                seen.set(value, 1);
+                AstNodes[pattern].a = value;
+            }
+            item = ListItems[item].next;
         }
-        seen.set(tag, 1);
-        AstNodes[arm].e = tag;
-        check_expr_type(AstNodes[arm].b, Fns[State[0].fn_id].ret);
         cur = ListItems[cur].next;
     }
-    let def = enum_def(ty);
+    if !open {
+        return;
+    }
+    if ty == 3 && seen.len() < 2 {
+        refuse(AstNodes[nid].tok, "non-exhaustive bool match: expected both `true` and `false` arms");
+    }
+    if ty == 2 || ty == 7 {
+        refuse(AstNodes[nid].tok, "a match on an integer needs a `_` arm in the self-hosted subset");
+    }
     let mut tag: u64 = 0;
-    while tag < AstNodes[def].b {
+    while is_enum_type(ty) && tag < AstNodes[enum_def(ty)].b {
         if !seen.has(tag) {
-            let missing = Params[AstNodes[def].a + tag].name_tok;
+            let missing = Params[AstNodes[enum_def(ty)].a + tag].name_tok;
             Out.reset();
             Out.str("non-exhaustive enum match: missing `");
             Out.slice(State[0].text, Tokens[missing].start, Tokens[missing].len);
@@ -1107,6 +1187,61 @@ fn check_enum_match(nid: u64)
         }
         tag += 1;
     }
+}
+
+// The other types have one owner, or a meaning only in certain places.
+fn arm_type(ty: u64) -> bool
+    uses { AstNodes }
+{
+    !owns_buffer(ty) && ((ty >= 1 && ty <= 4) || ty == 7 || ty == 8 || is_enum_type(ty) || is_struct_type(ty)
+        || is_option_type(ty) || is_result_type(ty))
+}
+
+// `want` is 0 if the place of the match does not decide its type. Then an i64 arm makes the
+// u64 arms signed, as in Stage-0.
+fn check_match(nid: u64, want: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let subject = AstNodes[nid].a;
+    let input = check_expr(subject);
+    if input != 2 && input != 3 && input != 7 && !is_enum_type(input) {
+        refuse(AstNodes[subject].tok, "expected an integer, a bool or an enum for this match");
+    }
+    check_patterns(nid, input);
+    let unused = AstNodes[nid].d == 1;
+    let mut ty = want;
+    let mut cur = AstNodes[nid].b;
+    while cur != 0 {
+        let value = AstNodes[ListItems[cur].node_id].a;
+        if want != 0 {
+            check_expr_type(value, want);
+        } else {
+            let got = check_expr(value);
+            if !arm_type(got) {
+                refuse(AstNodes[value].tok, "a match arm cannot have a value of this type in the self-hosted subset");
+            }
+            if ty == 0 || (ty == 2 && got == 7) {
+                ty = got;
+            } else if unused && got != ty {
+                ty = 1;
+            } else if !(ty == 7 && got == 2) {
+                check_type(AstNodes[value].tok, got, ty);
+            }
+        }
+        cur = ListItems[cur].next;
+    }
+    cur = AstNodes[nid].b;
+    while cur != 0 && ty == 7 {
+        let value = AstNodes[ListItems[cur].node_id].a;
+        if AstNodes[value].ty == 2 {
+            as_signed(value, false);
+        }
+        cur = ListItems[cur].next;
+    }
+    if !arm_type(ty) {
+        refuse(AstNodes[nid].tok, "a match cannot have a value of this type in the self-hosted subset");
+    }
+    ty
 }
 
 fn check_operator(nid: u64) -> u64
@@ -1578,6 +1713,9 @@ fn expr_type(nid: u64) -> u64
     if k == 25 || k == 152 || k == 193 {
         return check_branches(nid, false);
     }
+    if k == 210 {
+        return check_match(nid, AstNodes[nid].ty);
+    }
     if k == 6 {
         check_expr_type(AstNodes[nid].a, 3);
         return 3;
@@ -2004,10 +2142,6 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
         check_consumed();
         return true;
     }
-    if k == 62 {
-        check_enum_match(nid);
-        return true;
-    }
     if k == 13 {
         return check_branches(nid, in_loop) == 1;
     }
@@ -2170,13 +2304,13 @@ fn check_state_flow(fi: u64)
         let k = AstNodes[i].kind;
         let op = AstNodes[i].a;
         linear = linear || is_state_type(AstNodes[i].ty);
-        if k == 14 || k == 62 || (k == 3 && (op == 70 || op == 71)) {
+        if k == 14 || k == 210 || (k == 3 && (op == 70 || op == 71)) {
             branch = AstNodes[i].tok;
         }
         i += 1;
     }
     if linear && branch != 0 {
-        refuse(branch, "typestate does not support loops, enum matches or short-circuit operators");
+        refuse(branch, "typestate does not support loops, this form of `match` or short-circuit operators");
     }
 }
 
@@ -2377,7 +2511,7 @@ fn check_all()
     i = 0;
     while i < Traits.len() {
         let name = Traits[i].name_tok;
-        if trait_lookup(name) != i + 1 || durable_lookup(name) != 0 || fn_lookup(name) != 0 || generic_lookup(name) != 0 {
+        if trait_lookup(name) != i + 1 || durable_lookup(name) != 0 || method_lookup(0, name) != 0 || generic_lookup(name) != 0 {
             refuse_name(name, "", " is defined twice");
         }
         i += 1;
@@ -2391,7 +2525,7 @@ fn check_all()
     while ext != 0 {
         let name = AstNodes[ext].tok;
         check_new_name(name);
-        if extern_lookup(name) != ext || fn_lookup(name) != 0 || generic_lookup(name) != 0 {
+        if extern_lookup(name) != ext || method_lookup(0, name) != 0 || generic_lookup(name) != 0 {
             refuse_name(name, "", " is defined twice");
         }
         ext = AstNodes[ext].b;
@@ -2401,7 +2535,7 @@ fn check_all()
         let name = AstNodes[def].tok;
         check_new_name(name);
         check_new_name(AstNodes[def].b);
-        if generic_lookup(name) != def || fn_lookup(name) != 0 {
+        if generic_lookup(name) != def || method_lookup(0, name) != 0 {
             refuse_name(name, "", " is defined twice");
         }
         def = AstNodes[def].f;
@@ -2441,7 +2575,7 @@ fn find_main() -> u64
 {
     let mut i: u64 = 0;
     while i < Fns.len() {
-        if Fns[i].self_ty == 0 && tok_is(Fns[i].name_tok, "main") {
+        if Fns[i].module_id == 0 && Fns[i].self_ty == 0 && tok_is(Fns[i].name_tok, "main") {
             if Fns[i].param_count != 0 || (Fns[i].ret != 2 && Fns[i].ret != 7) {
                 refuse(Fns[i].name_tok, "the self-hosted subset has only `fn main() -> u64` or `fn main() -> i64`");
             }
