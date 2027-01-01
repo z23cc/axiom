@@ -447,6 +447,8 @@ printf 'module demo\n%s\nfn main() -> u64 { let mut p = new P { x: 1 }; let mut 
     "$counter" > "$dir/order.ax"
 accept "$dir/order" 6101
 
+refused old_binder 'fn f(x: u64) ensures { Range.new(0, 2).all(|x| old(x) == x) } { }
+fn main() -> u64 { f(5); 1 }' 3 'a contract binding hides the parameter `x` in `old`' '[OLD_SHADOW]'
 refused alias_later 'fn add(mut v: Vec<u64>, x: u64) { v.push(x); }
 fn main() -> u64 { let mut v = [1, 2]; add(mut v, v.pop()); v.len() }' \
     3 'is also an earlier argument of this call' '[MVS_ALIASING_VIOLATION]'
