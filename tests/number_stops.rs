@@ -56,6 +56,45 @@ fn a_loop_with_a_fixed_wrong_shift_stops_in_its_first_turn() {
     agree_all(OPAQUE, "", &[(&empty, 0), (&right, 720), (until, 9)]);
 }
 
+/// The direct backends compile these functions inside their callers.
+#[test]
+fn a_function_that_returns_an_option_stops_only_where_it_shifts_or_divides() {
+    let items = "
+        fn wide(x: u64, n: u64) -> Option<u64> { Some(x << n) }
+        fn shifted(x: u64, n: u64) -> Option<u64> { if n >= 64 { return None; } Some(x << n) }
+        fn divided(a: i64, b: i64) -> Option<i64> {
+            if a == I64.MIN && b == -1 { None } else { Some(a / b) }
+        }";
+    for body in [
+        "wide(1, w(64)).unwrap_or(5)",
+        "let unused = wide(1, w(64)); 7",
+        "let n = w(64); let mut t = 0; for i in 0..w(9) { t +%= wide(i, n).unwrap_or(5); } t",
+    ] {
+        overflows(items, body);
+    }
+    agree_all(
+        &format!("{OPAQUE} {items}"),
+        "",
+        &[
+            ("shifted(1, w(64)).unwrap_or(5) + shifted(1, w(4)).unwrap_or(5)", 21),
+            (
+                "let n = w(64); let mut t = 0;
+                 for i in 0..w(9) { t += shifted(i, n).unwrap_or(5) + shifted(i, n - 62).unwrap_or(5); } t",
+                189,
+            ),
+            (
+                "let a = s(I64.MIN); let b = s(-1); let mut t = 0;
+                 for i in 0..w(9) { if divided(a, b).is_none() { t += 1; } if divided(-4, b).unwrap_or(0) == 4 { t += 1; } } t",
+                18,
+            ),
+            (
+                "let n = w(64); let mut t = 7; for i in 0..w(0) { t += wide(i, n).unwrap_or(5); } t",
+                7,
+            ),
+        ],
+    );
+}
+
 #[test]
 fn a_loop_that_never_runs_does_not_stop() {
     agree_all(

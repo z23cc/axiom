@@ -270,13 +270,37 @@ fn main() -> u64 {
 }
 
 #[test]
-fn a_missing_key_stops_before_a_division_by_zero() {
+fn a_missing_key_stops_before_a_wrong_number() {
     let missing = "module m
 fn half(mut m: Map<KEY, u64>, z: u64) -> u64 { let k = key(2); m[k] /= z; m[k] }
 fn main() -> u64 { let mut m = Map<KEY, u64>.new(); m[key(1)] = 8; half(mut m, m.len() - 1) }";
     for_each_key(missing, faults_without_the_key);
     let divided = missing.replace("key(2)", "key(1)");
     for_each_key(&divided, |source| faults(source, 101, "by zero"));
+
+    // `z` is 64, and the other two changes of the entry find it again.
+    let shifted = missing
+        .replace("m[k] /= z;", "m[k] += 1; m[k] <<= z; m[k] += 1;")
+        .replace("m.len() - 1", "m.len() * 64");
+    for_each_key(&shifted, faults_without_the_key);
+    let shifted = shifted.replace("key(2)", "key(1)");
+    for_each_key(&shifted, |source| faults(source, 101, "overflow"));
+    let right = shifted.replace("* 64", "* 3");
+    for_each_key(&right, |source| engines::runs(source, ALL, "73"));
+
+    let least = "module m
+fn change(mut m: Map<KEY, i64>, d: i64) -> u64 {
+    let k = key(1); m[k] -= 1; m[k] /= d; if m[k] < 0 { 1 } else { 2 }
+}
+fn main() -> u64 {
+    let mut m = Map<KEY, i64>.new(); m[key(1)] = I64.MIN + 1; m[key(2)] = D; change(mut m, m[key(2)])
+}";
+    for_each_key(&least.replace("D;", "-1;"), |source| {
+        faults(source, 101, "overflow");
+    });
+    for_each_key(&least.replace("D;", "-2;"), |source| {
+        engines::runs(source, ALL, "2");
+    });
 }
 
 #[test]
