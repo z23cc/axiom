@@ -3,9 +3,9 @@
 
 Collects the examples, the benchmarks and the programs in string literals of the
 Rust tests. Each program that the bootstrap compiler accepts must pass
-`axiom check`. If it has a `main`, it must also print the same lines and return
-the same result as `axiom run`, or both must fault. An endless program is listed
-as a timeout.
+`axiom check`, if need be with the loop invariants of `axiom infer-specs`. If it
+has a `main`, it must also print the same lines and return the same result as
+`axiom run`, or both must fault. An endless program is listed as a timeout.
 
     python3 bench/selfhost/differential.py target/debug/axiom target/bootstrap/axiomc
 
@@ -19,6 +19,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
 from collections import Counter
@@ -142,6 +143,21 @@ class Runner:
             return None, "no result line"
         return (lines, found[1] or found[2]), ""
 
+    @staticmethod
+    def siblings(path):
+        return "".join(p.read_text(encoding="utf-8") for p in path.parent.glob("*.ax"))
+
+    def infer(self, path, folder):
+        """Stage-0 infers loop invariants only on request, and writes them down."""
+        copy = folder / "inferred"
+        copy.mkdir()
+        for source in path.parent.glob("*.ax"):
+            shutil.copy(source, copy)
+            self.call(self.axiom, "infer-specs", copy / source.name, "--write")
+        return self.call(
+            self.axiom, "check", copy / path.name, "--no-cache", "--json"
+        )
+
     def compare(self, name, text, path):
         folder = Path(tempfile.mkdtemp(dir=self.work))
         row = {"program": name}
@@ -159,7 +175,23 @@ class Runner:
                 row["detail"] = (built.stdout + built.stderr).strip()[-200:]
                 return row
             check = self.call(self.axiom, "check", path, "--no-cache", "--json")
+            if check.returncode and "while" in text + self.siblings(path):
+                inferred = self.infer(path, folder)
+                if inferred.returncode == 0:
+                    row["inferred"] = True
+                    check = inferred
+                    path = folder / "inferred" / path.name
             if check.returncode:
+                try:
+                    unproven = json.loads(check.stdout).get("status") == "FALLBACK_SIM"
+                except (ValueError, AttributeError):
+                    unproven = False
+                if unproven:
+                    # Stage-0 found no error and no proof. Review what the
+                    # bootstrap compiler says that it has proved.
+                    row["status"] = "unproven_by_stage0"
+                    row["detail"] = built.stdout.strip()[:200]
+                    return row
                 plain = self.call(self.axiom, "check", path, "--no-cache")
                 lines = (plain.stdout + plain.stderr).splitlines()
                 found = [x.strip() for x in lines if "✗" in x or "error" in x]
@@ -215,7 +247,8 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
             rows = list(pool.map(lambda p: runner.compare(*p), chosen))
     wrong = ("false_accept", "different_result", "compiler_failure")
-    shown = [r for r in rows if args.all or r["status"] in (*wrong, "timeout")]
+    review = (*wrong, "unproven_by_stage0", "timeout")
+    shown = [r for r in rows if args.all or r["status"] in review]
     counts = Counter(r["status"] for r in rows)
     report = {"scanned": len(rows), "counts": dict(counts), "programs": shown}
     print(json.dumps(report, indent=2, ensure_ascii=False))
