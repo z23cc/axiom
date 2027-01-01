@@ -101,15 +101,9 @@ impl Parser {
                 _ => {
                     self.statement = self.pos;
                     let expr = self.parse_expr()?;
-                    // Check assignment operator (`=`, `+=`, `-=`, `*=`, `/=`, `+%=`)
                     if matches!(
                         self.peek().kind,
-                        TokenKind::Eq
-                            | TokenKind::PlusEq
-                            | TokenKind::MinusEq
-                            | TokenKind::StarEq
-                            | TokenKind::SlashEq
-                            | TokenKind::PlusPctEq
+                        TokenKind::Eq | TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::OpEq(_)
                     ) {
                         let op_tok = self.bump();
                         if op_tok.kind == TokenKind::Eq
@@ -130,14 +124,10 @@ impl Parser {
                             TokenKind::Eq => (AssignOp::Assign, value),
                             TokenKind::PlusEq => (AssignOp::AddAssign, value),
                             TokenKind::MinusEq => (AssignOp::SubAssign, value),
-                            TokenKind::StarEq | TokenKind::SlashEq | TokenKind::PlusPctEq => (
+                            TokenKind::OpEq(op) => (
                                 AssignOp::Assign,
                                 Expr::Binary {
-                                    op: match op_tok.kind {
-                                        TokenKind::StarEq => BinOp::Mul,
-                                        TokenKind::SlashEq => BinOp::Div,
-                                        _ => BinOp::WrapAdd,
-                                    },
+                                    op,
                                     lhs: Box::new(expr.clone()),
                                     rhs: Box::new(value),
                                     span: op_tok.span,

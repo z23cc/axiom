@@ -354,6 +354,7 @@ impl Parser {
         let remainder = match self.peek().kind {
             TokenKind::Shr => Some(TokenKind::Gt),
             TokenKind::Ge => Some(TokenKind::Eq),
+            TokenKind::OpEq(BinOp::Shr) => Some(TokenKind::Ge),
             _ => None,
         };
         if let Some(kind) = remainder {

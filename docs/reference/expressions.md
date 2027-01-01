@@ -55,7 +55,7 @@ operations accept.
 Use `let limit = 5;` for an immutable binding. Add `mut` to allow reassignment
 and a type after the name to specify it explicitly, as in the declaration of
 `total`. Assignment is a statement. The compound forms are `+=`, `-=`, `*=`,
-`/=` and `+%=`. Write `x = -y;` with a space to distinguish assignment of a
+`/=`, `%=`, `+%=`, `-%=`, `*%=`, `&=`, `|=`, `^=`, `<<=` and `>>=`. Write `x = -y;` with a space to distinguish assignment of a
 negative value from subtraction with `x -= y;`.
 
 Use `return value;` to leave the function early. In a function with a declared

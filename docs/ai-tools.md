@@ -93,7 +93,7 @@ Use `x -= 1;` and `x += 1;` for updates. For double negation write
 Use `x = 2;` to assign and `assert(x == 2);` to check equality.
 Writing `x == 2;` discards the result and triggers `DISCARDED_COMPARISON`.
 
-For indexed `*=`, `/=` and `+%=`, put calls and complex expressions in
+For an indexed compound assignment other than `+=` and `-=`, put calls and complex expressions in
 bindings before the update. For example, write `let i = next(); v[i] *= 2;`
 so the index is evaluated once. If a right-hand side also changes the target,
 make the order explicit with a separate statement.
