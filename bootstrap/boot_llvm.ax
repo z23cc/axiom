@@ -434,7 +434,7 @@ fn emit_print(nid: u64)
             } else {
                 p = emit_ptr(value);
             }
-            Out.str("  call i32 (ptr, ...) @printf(ptr @.s1_str, ptr ");
+            Out.str("  call void @ax.print_str(ptr ");
             emit_tmp(p);
             Out.str(")\n");
         }
@@ -1705,13 +1705,18 @@ fn emit_llvm_prelude()
     Out.str("declare void @axiom_smap_drop(ptr)\n");
     Out.str("declare void @axiom_strbuf_drop(ptr)\n");
     Out.str("declare void @axiom_fault(i32) noreturn\n");
+    // A StrBuf can put a NUL into a str, so `%s` would not print all of it.
+    Out.str("declare i32 @putchar(i32)\n");
+    Out.str("define internal void @ax.print_str(ptr %s) {\nentry:\n  %n = call i64 @axiom_str_len(ptr %s)\n  br label %next\nnext:\n");
+    Out.str("  %i = phi i64 [ 0, %entry ], [ %j, %put ]\n  %more = icmp ult i64 %i, %n\n  br i1 %more, label %put, label %done\nput:\n");
+    Out.str("  %p = getelementptr inbounds i8, ptr %s, i64 %i\n  %b = load i8, ptr %p\n  %c = zext i8 %b to i32\n");
+    Out.str("  %r = call i32 @putchar(i32 %c)\n  %j = add i64 %i, 1\n  br label %next\ndone:\n  ret void\n}\n");
     emit_get_or("map", "i8", "i64");
     emit_get_or("smap", "i64", "ptr");
     Out.str("@.s1_fmt = private unnamed_addr constant [29 x i8] c\"[Axiom Stage-1 Native] %llu\\0A\\00\"\n");
     Out.str("@.s1_signed_fmt = private unnamed_addr constant [29 x i8] c\"[Axiom Stage-1 Native] %lld\\0A\\00\"\n");
     Out.str("@.s1_i64 = private unnamed_addr constant [5 x i8] c\"%lld\\00\"\n");
     Out.str("@.s1_u64 = private unnamed_addr constant [5 x i8] c\"%llu\\00\"\n");
-    Out.str("@.s1_str = private unnamed_addr constant [3 x i8] c\"%s\\00\"\n");
     Out.str("@.s1_true = private unnamed_addr constant [5 x i8] c\"true\\00\"\n");
     Out.str("@.s1_false = private unnamed_addr constant [6 x i8] c\"false\\00\"\n");
     Out.str("@.s1_sp = private unnamed_addr constant [2 x i8] c\" \\00\"\n");
