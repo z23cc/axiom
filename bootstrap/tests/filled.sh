@@ -13,7 +13,7 @@ trap 'exit 1' HUP INT TERM
 
 {
     echo 'module demo'
-    sed -n '/^fn filled(/,/^}/p' examples/proof_views.ax
+    sed -n '/^fn filled(/,/^}/p' examples/proof_views.ax | sed -E -f bootstrap/tests/elements.sed
     echo 'fn main() -> u64 { 0 }'
 } > "$out/filled.ax"
 
@@ -44,7 +44,7 @@ variant wrong_post 's/r == j/r != j/'
 variant missing 's/j < n, //'
 variant weak 's/j < n/j <= n/'
 # Keep the postcondition consistent with the read. Only the bound fails.
-variant past_end 's/get(j)/get(n)/; s/r == j/r == n/'
+variant past_end 's/v\[j\]/v[n]/; s/r == j/r == n/'
 variant short_loop 's/i < n/i < j/'
 
 # None of these loops justifies using the inferred sequence at the final read.
@@ -54,8 +54,8 @@ variant payload 's/push(i)/push(i + 1)/'
 variant reversed '/v.push(i);/d; s/i += 1;/i += 1; v.push(i);/'
 variant twice 's/v.push(i);/v.push(i); v.push(i);/'
 variant nonempty 's/while/v.push(7); while/'
-variant overwritten 's/v.get(j)/v.set(0, 7); v.get(j)/'
-variant other 's/while/let mut w = Vec.new(); while/; s/v.get/w.get/'
+variant overwritten 's/v\[j\]/v[0] = 7; v[j]/'
+variant other 's/while/let mut w: Vec<u64> = []; while/; s/v\[j\]/w[j]/'
 
 expect() {
     expected=$1

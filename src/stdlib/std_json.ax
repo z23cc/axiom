@@ -272,7 +272,8 @@ pub fn __json_u64_to_str(v: u64) -> str {
     let mut out: str = "";
     while x > 0 {
         let d: u64 = x % 10;
-        out = Str.concat(Str.slice("0123456789", d, d + 1), out);
+        let digit = Str.slice("0123456789", d, d + 1);
+        out = f"{digit}{out}";
         x = x / 10;
     }
     out

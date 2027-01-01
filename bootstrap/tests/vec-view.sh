@@ -11,7 +11,7 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-vec-view.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
 
-sed -n '/^fn first(/,/^}/p' examples/proof_views.ax > "$out/first"
+sed -n '/^fn first(/,/^}/p' examples/proof_views.ax | sed -E -f bootstrap/tests/elements.sed > "$out/first"
 test -s "$out/first"
 program() {
     {
@@ -27,7 +27,7 @@ AX
 sed '/requires/d' "$out/first.ax" > "$out/missing.ax"
 sed 's/ == / != /' "$out/first.ax" > "$out/wrong.ax"
 # Keep the postcondition equal to the body. Only the bound fails for a singleton.
-sed 's/get(0)/get(1)/g' "$out/first.ax" > "$out/second.ax"
+sed 's/v\[0\]/v[1]/g' "$out/first.ax" > "$out/second.ax"
 
 # The callee's view must refer to the caller's actual argument.
 program forward <<'AX'
