@@ -87,50 +87,53 @@ if [ -n "${AXIOM:-}" ]; then
     sed '$d' "$out/actual" | diff "$out/expected" - >&2
 fi
 
-# fault EXIT MESSAGE BODY : `n` is 64, `b` is 256, `lo` is I64.MIN and `one` is -1, and the
+# fault EXIT MESSAGE RUST BODY : `n` is 64, `b` is 256, `lo` is I64.MIN and `one` is -1, and the
 # compiler does not know it.
 fault() {
-    printf 'module sample\ntable T { n: u64 }\nstruct H { b: Vec<u8> }\nfn f(n: u64, b: u64, lo: i64, one: i64) -> u64 uses { T } { %s }\nfn main() -> u64 uses { T } { f(64, 256, I64.MIN, -1) }\n' "$3" > "$out/fault.ax"
+    printf 'module sample\ntable T { n: u64 }\nstruct H { b: Vec<u8> }\nfn f(n: u64, b: u64, lo: i64, one: i64) -> u64 uses { T } { %s }\nfn main() -> u64 uses { T } { f(64, 256, I64.MIN, -1) }\n' "$4" > "$out/fault.ax"
     build fault
     status=0
     "$out/fault" > "$out/log" 2>&1 || status=$?
     if [ "$status" -ne "$1" ] || ! grep -Fq "$2" "$out/log"; then
-        echo "expected exit $1 and '$2', got exit $status: $3" >&2
+        echo "expected exit $1 and '$2', got exit $status: $4" >&2
         cat "$out/log" >&2
         exit 1
     fi
-    if [ -n "${AXIOM:-}" ] && "$AXIOM" run "$out/fault.ax" > "$out/log" 2>&1; then
-        echo "Rust runs it: $3" >&2
-        exit 1
+    if [ -n "${AXIOM:-}" ]; then
+        if "$AXIOM" run "$out/fault.ax" > "$out/log" 2>&1 || ! grep -Fq "$3" "$out/log"; then
+            echo "expected '$3' from Rust: $4" >&2
+            cat "$out/log" >&2
+            exit 1
+        fi
     fi
 }
-while IFS= read -r body; do
-    fault 101 'arithmetic overflow' "$body"
+while IFS=: read -r kind body; do
+    fault 101 'arithmetic overflow' "overflow: $kind" "$body"
 done <<'AX'
-b << n
-b >> n
-b >> (n + b)
-U64.from_bits(lo >> n)
-let mut x = b; x <<= n; x
-let mut x = b; x >>= n; x
-let k = T.insert(b); T[k].n <<= n; 0
-let mut w = [b]; w[0] <<= n; w[0]
-U64.from_bits(lo / one)
-U64.from_bits(lo % one)
-U64.from_bits(lo % -1)
-let v: Vec<u8> = [0, b]; v[0]
-let v: Vec<u8> = [255 + 1]; v[0]
-let mut v: Vec<u8> = []; v.push(b); v[0]
-let mut v: Vec<u8> = [1]; v[0] = b; v[0]
-let mut v: Vec<u8> = [1]; v[0] += 255; v[0]
-let mut v: Vec<u8> = [1]; v[9] = b; v[0]
-let mut h = new H { b: [] }; h.b.push(b); h.b[0]
-let mut h = new H { b: [1] }; h.b[0] = b; h.b[0]
+shift_range:b << n
+shift_range:b >> n
+shift_range:b >> (n + b)
+shift_range:U64.from_bits(lo >> n)
+shift_range:let mut x = b; x <<= n; x
+shift_range:let mut x = b; x >>= n; x
+shift_range:let k = T.insert(b); T[k].n <<= n; 0
+shift_range:let mut w = [b]; w[0] <<= n; w[0]
+i64_overflow:U64.from_bits(lo / one)
+i64_overflow:U64.from_bits(lo % one)
+i64_overflow:U64.from_bits(lo % -1)
+u8_overflow:let v: Vec<u8> = [0, b]; v[0]
+u8_overflow:let v: Vec<u8> = [255 + 1]; v[0]
+u8_overflow:let mut v: Vec<u8> = []; v.push(b); v[0]
+u8_overflow:let mut v: Vec<u8> = [1]; v[0] = b; v[0]
+u8_overflow:let mut v: Vec<u8> = [1]; v[0] += 255; v[0]
+u8_overflow:let mut v: Vec<u8> = [1]; v[9] = b; v[0]
+u8_overflow:let mut h = new H { b: [] }; h.b.push(b); h.b[0]
+u8_overflow:let mut h = new H { b: [1] }; h.b[0] = b; h.b[0]
 AX
-fault 101 'division by zero' 'U64.from_bits(lo % (one + 1))'
-fault 102 'index 9 out of bounds (len=1)' 'let mut v: Vec<u8> = [1]; v[9] += b; v[0]'
-fault 102 'assertion failed' 'if "abc".find_byte(b + 97, 0).is_some() { 1 } else { 0 }'
-fault 102 'assertion failed' 'if Str.find_byte("abc", b + 97, 0) < 0 { 1 } else { 0 }'
+fault 101 'division by zero' 'div_by_zero: ' 'U64.from_bits(lo % (one + 1))'
+fault 102 'index 9 out of bounds (len=1)' 'index 9 out of bounds (len=1)' 'let mut v: Vec<u8> = [1]; v[9] += b; v[0]'
+fault 102 'assertion failed' 'assert' 'if "abc".find_byte(b + 97, 0).is_some() { 1 } else { 0 }'
+fault 102 'assertion failed' 'assert' 'if Str.find_byte("abc", b + 97, 0) < 0 { 1 } else { 0 }'
 
 # reject EXIT MESSAGE RUST BODY
 reject() {
