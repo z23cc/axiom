@@ -449,14 +449,14 @@ fn emit_value_type(ty: u64)
 {
     if ty == 9 || ty == handler_type() {
         Out.str("ptr");
+    } else if is_variant_type(ty) {
+        Out.str("{ i64, ");
+        emit_value_type(variant_payload(ty, 1));
+        Out.str(", ");
+        emit_value_type(variant_payload(ty, 2));
+        Out.str(" }");
     } else if is_state_type(ty) {
         emit_value_type(AstNodes[state_def(ty)].d);
-    } else if is_result_type(ty) {
-        Out.str("{ i64, ");
-        emit_value_type(result_payload(ty, 1));
-        Out.str(", ");
-        emit_value_type(result_payload(ty, 2));
-        Out.str(" }");
     } else if is_option_type(ty) {
         Out.str("{ i64, ");
         emit_value_type(option_payload(ty));
@@ -1074,8 +1074,8 @@ fn emit_tagged(ty: u64, index: u64, payload: u64) -> u64
     Out.str(" ");
     emit_tmp(tagged);
     Out.str(", ");
-    if is_result_type(ty) {
-        emit_value_type(result_payload(ty, index));
+    if is_variant_type(ty) {
+        emit_value_type(variant_payload(ty, index));
     } else {
         emit_value_type(option_payload(ty));
     }
@@ -1095,7 +1095,7 @@ fn emit_result_arm(arm: u64, ty: u64, value: u64, index: u64) -> u64
         if AstNodes[arm].d != 0 {
             emit_store_slot(slot, ty, value);
         } else {
-            emit_store_slot(slot, result_payload(ty, index), extract_member(ty, value, index));
+            emit_store_slot(slot, variant_payload(ty, index), extract_member(ty, value, index));
         }
     }
     AstNodes[arm].a
@@ -1197,6 +1197,52 @@ fn emit_extern_call(def: u64, args: u64) -> u64
         return emit_cast("ptrtoint ptr ", t, " to i64\n");
     }
     t
+}
+
+// Joins the pieces from left to right. Each one is evaluated just before it is joined.
+fn emit_format(pieces: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let mut all = new_tmp();
+    Out.str("getelementptr inbounds i8, ptr @.s1_empty, i64 0\n");
+    let mut cur = pieces;
+    while cur != 0 {
+        let piece = ListItems[cur].node_id;
+        let ty = AstNodes[piece].ty;
+        let value = emit_expr(piece);
+        let mut text: u64 = 0;
+        if ty == 2 {
+            text = emit_cast("call ptr @axiom_u64_to_str(i64 ", value, ")\n");
+        } else if ty == 7 {
+            text = emit_cast("call ptr @axiom_i64_to_str(i64 ", value, ")\n");
+        } else if ty == 3 {
+            text = emit_cast("call ptr @axiom_bool_to_str(i64 ", value, ")\n");
+        } else {
+            text = emit_ptr(value);
+        }
+        let joined = new_tmp();
+        Out.str("call ptr @axiom_str_concat(ptr ");
+        emit_tmp(all);
+        Out.str(", ptr ");
+        emit_tmp(text);
+        Out.str(")\n");
+        all = joined;
+        cur = ListItems[cur].next;
+    }
+    emit_cast("ptrtoint ptr ", all, " to i64\n")
+}
+
+// A constructor in a function with a union result. Inside, it is the plain value of its state.
+fn emit_union(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let ty = AstNodes[nid].ty;
+    let index = AstNodes[nid].f;
+    AstNodes[nid].ty = variant_payload(ty, index);
+    let value = emit_expr(nid);
+    AstNodes[nid].ty = ty;
+    // The second state has tag 0 and the payload field 2, like Err.
+    emit_tagged(ty, index, value)
 }
 
 // The checker admits no duplicate pattern and no value without an arm.
@@ -1331,6 +1377,15 @@ fn emit_expr(nid: u64) -> u64
         Out.u64(AstNodes[nid].a);
         Out.str("\n");
         return t;
+    }
+    if (k == 122 || k == 125) && is_union_type(AstNodes[nid].ty) {
+        return emit_union(nid);
+    }
+    if k == 240 || k == 244 {
+        return emit_expr(AstNodes[nid].a);
+    }
+    if k == 242 {
+        return emit_format(AstNodes[nid].b);
     }
     // The state tag is static. The single field is the entire runtime value.
     if k == 122 {
@@ -2035,6 +2090,8 @@ fn emit_llvm_prelude()
         row += 1;
     }
     Out.str("declare i32 @printf(ptr, ...)\n");
+    Out.str("declare ptr @axiom_u64_to_str(i64)\ndeclare ptr @axiom_i64_to_str(i64)\ndeclare ptr @axiom_bool_to_str(i64)\n");
+    Out.str("@.s1_empty = private unnamed_addr constant [1 x i8] zeroinitializer\n");
     Out.str("declare ptr @axiom_realloc_aligned(ptr, i64, i64)\n");
     Out.str("declare void @axiom_io_set_args(i32, ptr)\n");
     Out.str("declare void @axiom_arena_enter()\n");

@@ -537,6 +537,7 @@ fn main() -> u64 uses { Console } {
     a.s.push_byte(0);
     a.s.push_u64(18446744073709551615);
     Console.print(a.s.as_str(), Str.len(a.s.as_str()));
+    Console.print(Str.find_byte("a-b-c", 45, 2), Str.find_byte("abc", 45, 0), Str.find_byte("abc", 97, 9));
     Console.print(leave(1), leave(5), leave(99));
     Console.print(code(All.sized(3)), code(All.sized(4)), code(All.sized(5)));
     42
