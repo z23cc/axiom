@@ -150,6 +150,10 @@ impl SsaFn {
                 || first == header
                 || turn.preds != [header]
                 || self.blocks[preheader].succs != [header]
+                || self.blocks[preheader]
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i.op, SsaOp::Trap))
                 || !turn.insts.iter().any(|i| is_check(&i.op))
                 || !head
                     .insts
