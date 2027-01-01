@@ -452,7 +452,7 @@ impl Checker<'_> {
     }
 
     fn refuse_copy_change(&mut self, part: &Expr, element: &Expr, caller: &str, span: Span) {
-        let place = fmt::format_expr(element);
+        let mut place = fmt::format_expr(element);
         let mut advice = "take the element out, change it and store it".to_string();
         let store = match element {
             Expr::MethodCall {
@@ -462,7 +462,8 @@ impl Checker<'_> {
                 ..
             } if method == "get" && args.len() == 1 => {
                 let key = fmt::format_expr(&args[0].expr);
-                Some(format!("{receiver}.set({key}, element)"))
+                place = format!("{receiver}[{key}]");
+                Some(format!("{place} = element"))
             }
             Expr::TableIndex { .. } | Expr::FieldAccess { .. } => {
                 Some(format!("{place} = element"))

@@ -134,7 +134,7 @@ pub(super) fn prelude(m: &Module, target: &str) -> Result<String, String> {
                         || !f.type_params.is_empty()
                     {
                         return Err(
-                            "freestanding entry must be fn _start() -> unit without preconditions"
+                            "freestanding entry must be fn _start() without a result or preconditions"
                                 .into(),
                         );
                     }
@@ -167,7 +167,7 @@ pub(super) fn prelude(m: &Module, target: &str) -> Result<String, String> {
                             }]
                         ) || f.ret_ty != TypeExpr::Unit
                         {
-                            return Err(format!("{name} expects (str) -> unit"));
+                            return Err(format!("{name} expects one str and gives no result"));
                         }
                         continue;
                     }
@@ -224,7 +224,7 @@ pub(super) fn prelude(m: &Module, target: &str) -> Result<String, String> {
         }
     }
     if !entry {
-        return Err("freestanding build requires fn _start() -> unit".into());
+        return Err("freestanding build requires fn _start() without a result".into());
     }
     ir.push_str("@_start = alias i64 (), ptr @axiom_fn__start\n");
     ir.push_str(&hooks::emit(m, target)?);

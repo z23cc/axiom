@@ -100,6 +100,10 @@ fn expr_uses_only_params_and_pure_ops(e: &Expr, params: &BTreeSet<String>) -> bo
 }
 
 fn subst_expr_vars(e: &Expr, map: &BTreeMap<String, Expr>) -> Expr {
+    let renamed = |name: &String| match map.get(name) {
+        Some(Expr::Var(new, _)) => new.clone(),
+        _ => name.clone(),
+    };
     match e {
         Expr::Var(n, _) => map.get(n).cloned().unwrap_or_else(|| e.clone()),
         Expr::Unary { op, expr, span } => Expr::Unary {
@@ -118,25 +122,24 @@ fn subst_expr_vars(e: &Expr, map: &BTreeMap<String, Expr>) -> Expr {
             method,
             args,
             span,
-        } => {
-            let new_recv = match map.get(receiver) {
-                Some(Expr::Var(rn, _)) => rn.clone(),
-                _ => receiver.clone(),
-            };
-            Expr::MethodCall {
-                receiver: new_recv,
-                method: method.clone(),
-                args: args
-                    .iter()
-                    .map(|a| CallArg {
-                        mode: a.mode,
-                        expr: subst_expr_vars(&a.expr, map),
-                        span: a.span,
-                    })
-                    .collect(),
-                span: *span,
-            }
-        }
+        } => Expr::MethodCall {
+            receiver: renamed(receiver),
+            method: method.clone(),
+            args: args
+                .iter()
+                .map(|a| CallArg {
+                    mode: a.mode,
+                    expr: subst_expr_vars(&a.expr, map),
+                    span: a.span,
+                })
+                .collect(),
+            span: *span,
+        },
+        Expr::TableIndex { table, key, span } => Expr::TableIndex {
+            table: renamed(table),
+            key: Box::new(subst_expr_vars(key, map)),
+            span: *span,
+        },
         Expr::Call { callee, args, span } => Expr::Call {
             callee: callee.clone(),
             args: args
@@ -842,6 +845,20 @@ fn refuted_relation(
     (label.split_once(": ")?.1 == expected).then_some(index)
 }
 
+/// The variable and the index of `v[i]` or `v.get(i)`.
+fn element(expr: &Expr) -> Option<(&str, &Expr)> {
+    match expr {
+        Expr::TableIndex { table, key, .. } => Some((table, key)),
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } if method == "get" && args.len() == 1 => Some((receiver, &args[0].expr)),
+        _ => None,
+    }
+}
+
 fn loop_bound(op: BinOp, lhs: &Expr, rhs: &Expr) -> Option<String> {
     let bound = match op {
         BinOp::Lt => "<=",
@@ -1450,6 +1467,7 @@ fn is_writable(clause: &Expr, f: &FnDef, m: &Module) -> bool {
         }
         Expr::Binary { lhs, rhs, .. } => is_writable(lhs, f, m) && is_writable(rhs, f, m),
         Expr::MethodCall { args: list, .. } => args(list),
+        Expr::TableIndex { table, key, .. } => !merged(table) && is_writable(key, f, m),
         Expr::Call {
             callee, args: list, ..
         } => {

@@ -242,7 +242,7 @@ fn gen_high_pressure_spill(rng: &mut Rng, idx: usize) -> String {
         if op == "^" {
             s.push_str(&format!("    acc = (acc ^ v{}) + {};\n", v, v + 1));
         } else {
-            s.push_str(&format!("    acc = acc + v{};\n", v));
+            s.push_str(&format!("    acc += v{};\n", v));
         }
     }
     s.push_str("    acc\n}\n\n");
@@ -355,7 +355,7 @@ fn gen_signed_i64_diamond(rng: &mut Rng, idx: usize) -> String {
                     delta = -(x % {d}) + (y / {d});\n\
                 }}\n\
                 x +%= delta;\n\
-                y -%= ((delta -% bias) >> {shift});\n\
+                y -%= (delta -% bias) >> {shift};\n\
                 i += 1;\n\
             }}\n\
             x *% 3 -% y\n\
@@ -403,7 +403,7 @@ fn gen_nested_calls_spill(rng: &mut Rng, idx: usize) -> String {
     s.push_str("    let r3: u64 = big_callee(p9, p10, p11, p12, p13);\n");
     s.push_str("    let mut sum: u64 = r1 + r2 + r3;\n");
     for v in 0..14usize {
-        s.push_str(&format!("    sum = sum + p{};\n", v));
+        s.push_str(&format!("    sum += p{};\n", v));
     }
     s.push_str("    sum\n}\n\n");
     s.push_str(&format!(
@@ -445,7 +445,7 @@ fn gen_nested_struct_mut(rng: &mut Rng, idx: usize) -> String {
                  i += 1;\n\
              }}\n\
              let bonus: i64 = if o.inner.b > 3.0 {{ 17 }} else {{ -11 }};\n\
-             acc + o.inner.a + bonus + (o.tag % 97)\n\
+             acc + o.inner.a + bonus + I64.from_bits(o.tag % 97)\n\
          }}\n"
     )
 }
@@ -469,8 +469,8 @@ fn gen_payload_enum_match(rng: &mut Rng, idx: usize) -> String {
              match p {{\n\
                  Packet.Signed as s if s.v < -{thresh} => s.v / 2 - k,\n\
                  Packet.Signed as s => s.v * 3 + {bias},\n\
-                 Packet.Raw as r if r.u > 20 => (r.u % 19) - k,\n\
-                 Packet.Raw as r => r.u + 5,\n\
+                 Packet.Raw as r if r.u > 20 => I64.from_bits(r.u % 19) - k,\n\
+                 Packet.Raw as r => I64.from_bits(r.u + 5),\n\
                  Packet.Empty => -7,\n\
              }}\n\
          }}\n\
@@ -573,7 +573,7 @@ fn gen_generics_mixed_signedness(rng: &mut Rng, idx: usize) -> String {
              let u = id({u_a}) / id({u_b});\n\
              let f = pick(true, {fl:.1}, 2.5) + id(1.5);\n\
              let f_tag: i64 = if f > 3.0 {{ 100 }} else {{ -100 }};\n\
-             s + u + f_tag\n\
+             s + I64.from_bits(u) + f_tag\n\
          }}\n"
     )
 }
@@ -582,7 +582,7 @@ fn gen_short_circuit(rng: &mut Rng, idx: usize) -> String {
     let start = rng.range(0, 1000);
     let lhs = rng.range(1, 31);
     let rhs = rng.range(32, 63);
-    let expected = rng.range(0, 2) != 0;
+    let result = ["!ok", "ok"][rng.range(0, 2) as usize];
     format!(
         r#"module fuzz_short_{idx}
 fn hit(mut n: u64, delta: u64) -> bool {{
@@ -598,7 +598,7 @@ fn visit(gate: bool) -> bool {{
 }}
 fn main() -> bool {{
     let ok = visit(true) && visit(false);
-    ok == {expected}
+    {result}
 }}
 "#
     )

@@ -1,5 +1,6 @@
 use crate::ast::*;
 use crate::frontend::fmt::made_up_number;
+use crate::frontend::namespaces::VisibilityRule;
 use crate::lexer::{Token, TokenKind, tokenize};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -70,8 +71,18 @@ pub(crate) fn parse_marked_module(
 pub(crate) fn parse_with_ranges(
     src: &str,
 ) -> Result<(Module, Vec<std::ops::Range<usize>>), ParseError> {
+    parse_by(src, VisibilityRule::CURRENT)
+}
+
+/// `parse_with_ranges` for a text that follows `rule`.
+pub(crate) fn parse_by(
+    src: &str,
+    rule: VisibilityRule,
+) -> Result<(Module, Vec<std::ops::Range<usize>>), ParseError> {
     let mut ranges = Vec::new();
-    let module = Parser::new(src)?.parse_arrays(Some(&mut ranges))?;
+    let mut parser = Parser::new(src)?;
+    parser.rule = rule;
+    let module = parser.parse_arrays(Some(&mut ranges))?;
     Ok((module, ranges))
 }
 
@@ -112,6 +123,7 @@ pub use spellings::Spelling;
 pub(crate) use spellings::{Edits, Reading};
 
 struct Parser {
+    rule: VisibilityRule,
     arrays: BTreeMap<usize, Span>,
     grouping: Option<fixes::Grouping>,
     spellings: Vec<spellings::Note>,
@@ -228,6 +240,7 @@ impl Parser {
         let taken = tokens.iter().filter_map(|t| made_up_number(&t.kind)).max();
         let first_made_up = taken.map_or(0, |n| n + 1);
         Ok(Self {
+            rule: VisibilityRule::CURRENT,
             arrays: BTreeMap::new(),
             format_positions,
             tokens,

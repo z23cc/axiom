@@ -98,8 +98,6 @@ struct Server {
     /// The native program, or the source that the interpreter runs.
     file: PathBuf,
     port: u16,
-    // Keeps `main` waiting.
-    _gate: TcpStream,
 }
 
 impl Server {
@@ -126,16 +124,19 @@ impl Server {
             .spawn()
             .unwrap();
         let told = std::panic::catch_unwind(|| gate.told());
-        let Ok((port, gate)) = told else {
+        let Ok((port, mut gate)) = told else {
             let _ = child.kill();
             panic!("the server did not start");
         };
-        Server {
-            child,
-            file,
-            port,
-            _gate: gate,
-        }
+        // Keeps `main` waiting until the program ends: its request fails after 30 s without a byte.
+        std::thread::spawn(move || {
+            let mut sent = gate.write_all(b"HTTP/1.1 200 OK\r\nX: ");
+            while sent.is_ok() {
+                std::thread::sleep(Duration::from_secs(5));
+                sent = gate.write_all(b".");
+            }
+        });
+        Server { child, file, port }
     }
 
     fn assert_runs(&mut self) {

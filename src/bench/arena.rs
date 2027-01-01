@@ -525,7 +525,7 @@ print(f"ARENA {{total}} {{us}}")
 fn bench() -> u64 uses {{ Task }} {{
     let mut total = 0;
     par_for i in 0..{par_limit} reduce(+%: total) {{
-        total +%= ((i *% 2654435761) >> 16);
+        total +%= (i *% 2654435761) >> 16;
     }}
     total
 }}
@@ -738,7 +738,7 @@ print(f"ARENA {{acc}} {{us}}")
         safety_py: "Dict + GC",
     };
 
-    // 6. Zero-Copy NDJSON Telemetry Build (`StrBuf`) + 16B SIMD Scanning (`Str.find_byte` / `parse_u64_at`)
+    // 6. Zero-Copy NDJSON Telemetry Build (`StrBuf`) + 16B SIMD Scanning (`find_byte` / `parse_u64_at`)
     let json_n = (n / 10).max(1_000);
     let json_passes = (passes / 4).max(2);
     let w6 = WorkloadSpec {
@@ -762,9 +762,7 @@ fn bench() -> u64 {{
             if c1 == end {{ break; }}
             let value = c1 + 5;
             total +%= doc.parse_u64_at(value).unwrap_or(0);
-            let nl = doc.find_byte(10, value).unwrap_or(end);
-            if nl == end {{ break; }}
-            pos = nl + 1;
+            pos = doc.find_byte(10, value).unwrap_or(end) + 1;
         }}
     }}
     total

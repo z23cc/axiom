@@ -159,7 +159,7 @@ let mut os = "z";
 {}
 let j = [77, 88, 99];
 let j2 = f"{{j[0]}}{{t}}";
-t * 100 + Str.len(os) * 10 + j[1] % 10 + Str.len(j2)
+t * 100 + os.len() * 10 + j[1] % 10 + j2.len()
 }}
 fn main() -> u64 uses {{ Task }} {{
 let mut a = 0;
@@ -238,7 +238,7 @@ impl Generator<'_> {
         self.cost += self.turns;
         let a = self.num();
         match self.rng.range(0, 8) {
-            0 => return format!(r#"t += Str.len(f"{{{a}}}x");"#),
+            0 => return format!(r#"t += f"{{{a}}}x".len();"#),
             1 => {
                 return format!(
                     "t += match {} {{ 1 => {a}, 2 => {}, _ => 3 }};",
@@ -253,17 +253,17 @@ impl Generator<'_> {
             3 => {
                 if let Some(h) = self.any(Kind::Struct) {
                     self.seen.insert("container in a struct");
-                    return format!("t += {0}.v.get(1) + {0}.k;", h.name);
+                    return format!("t += {0}.v[1] + {0}.k;", h.name);
                 }
             }
             4 => {
                 if let Some(s) = self.any(Kind::Str) {
-                    return format!("t += Str.len({});", s.name);
+                    return format!("t += {}.len();", s.name);
                 }
             }
             5 => {
                 if let Some(l) = self.any(Kind::Strs) {
-                    return format!("t += Str.len({}[0]);", l.name);
+                    return format!("t += {}[0].len();", l.name);
                 }
             }
             6 => {
@@ -569,23 +569,20 @@ impl Generator<'_> {
                 format!("let mut {} = mk({n});", self.declare("v", Kind::Vec, true))
             }
             3 => {
-                let v = self.any(Kind::Vec).filter(|_| self.allowed.second_names)?;
-                self.seen.insert("second name");
+                let v = self.any(Kind::Vec)?;
+                self.seen.insert("copy");
                 let w = self.declare("w", Kind::Vec, false);
-                self.share(self.names, v.id);
-                format!("let {w} = {};", v.name)
+                format!("let {w} = {}.clone();", v.name)
             }
             4 => self.eat(&[Kind::Vec], None)?,
             5 => {
                 let vars = self.assignable();
                 let v = self.rng.pick(&vars)?.clone();
-                if self.allowed.second_names && self.rng.percent(40) {
+                if self.rng.percent(40) {
                     let from = self.any(Kind::Vec)?;
-                    if from.id == v.id || from.arenas > v.arenas || !self.share(v.id, from.id) {
-                        return None;
-                    }
-                    self.seen.insert("second name by assignment");
-                    format!("{} = {};", v.name, from.name)
+                    self.seen.insert("copy by assignment");
+                    self.new_value(&v);
+                    format!("{} = {}.clone();", v.name, from.name)
                 } else {
                     let n = self.num();
                     self.new_value(&v);
@@ -647,7 +644,7 @@ impl Generator<'_> {
                 };
                 self.seen.insert("send");
                 format!(
-                    "ch.send({sent}); t += match ch.recv() {{ Q.A as p => p.v.get(0), Q.N as p => p.n, Q.B => {} }};",
+                    "ch.send({sent}); t += match ch.recv() {{ Q.A as p => p.v[0], Q.N as p => p.n, Q.B => {} }};",
                     self.num()
                 )
             }
@@ -678,7 +675,7 @@ impl Generator<'_> {
                 let keep = if self.arenas == 0 {
                     format!("os = {b}.as_str();")
                 } else {
-                    format!("t += Str.len({b}.as_str());")
+                    format!("t += {b}.as_str().len();")
                 };
                 format!(
                     r#"let mut {b} = StrBuf.new(); {b}.push_str("ab"); {b}.push_str(f"{{{n}}}"); {keep}"#
@@ -751,8 +748,7 @@ impl Generator<'_> {
                 }
                 self.seen.insert("for over a container");
                 // The loop is one more owner, so nothing in it moves the elements that later turns
-                // read. The checker allows that for a second name, `for e in v { let w = v;
-                // eat(take w); v = mk(1); }`, and native code reads freed memory (an open bug).
+                // read.
                 self.declare("iterated", Kind::Iterated, false);
                 self.share(self.names, v.id);
                 let (e, body) = self.turns(depth, turns, stmts, Some("e"));

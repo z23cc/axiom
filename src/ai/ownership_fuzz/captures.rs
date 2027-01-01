@@ -18,7 +18,7 @@ fn sum(v: Vec<u64>) -> u64 { let mut t = 0; for i in 0..v.len() { t += v[i]; } t
 fn hu(f: fn(u64) -> u64) -> u64 { let t = 5; let s = "z"; f(t) + s.len() }
 fn hs(f: fn(u64) -> str) -> str { let t = "q"; let x = f(1); let y = f(2); f"{x}{t}{y}" }
 fn join(v: Vec<str>) -> str { v.join(",") }
-fn hash(s: str) -> u64 { let mut a = 7; for i in 0..s.len() { a = (a * 31 + s.byte_at_or(i, 0)) % 1000003; } a }
+fn hash(s: str) -> u64 { let mut a = 7; for i in 0..s.len() { a = (a * 31 + s.byte_at(i)) % 1000003; } a }
 fn bits(x: f64) -> u64 { let mut n = 0; let mut y = x; let mut p = 4096.0; for i in 0..20 { n *= 2; if y >= p { y -= p; n += 1; } p /= 2.0; } n }
 "#;
 
@@ -156,6 +156,20 @@ fn limited(ty: Ty, value: Value, max: u64) -> String {
     }
 }
 
+/// `f"{a}{b}"`. The text of a literal needs no hole.
+fn joined(a: &str, b: &str) -> String {
+    let part = |code: &str| {
+        let literal = code
+            .strip_prefix('"')
+            .and_then(|text| text.strip_suffix('"'));
+        match literal {
+            Some(text) if !text.contains(['"', '\\', '{', '}']) => text.to_string(),
+            _ => format!("{{{}}}", code.replace('\\', r"\\").replace('"', r#"\""#)),
+        }
+    };
+    format!("f\"{}{}\"", part(a), part(b))
+}
+
 impl Generator<'_> {
     fn vars(scope: &Scope, is_wanted: impl Fn(Ty, bool) -> bool) -> Vec<(&String, Ty, u64)> {
         let vars = scope.iter().filter_map(|(name, what)| match what {
@@ -203,12 +217,15 @@ impl Generator<'_> {
     }
 
     fn expr(&mut self, scope: &Scope, ty: Ty, depth: u64) -> Value {
-        if (ty.is_scalar() || self.allowed.second_names)
+        if (ty != Ty::Struct || self.allowed.second_names)
             && self.rng.percent(50)
-            && let Some(var) = self.var(scope, ty)
+            && let Some(mut var) = self.var(scope, ty)
         {
-            if !ty.is_scalar() {
+            if ty == Ty::Struct {
                 self.seen.insert("second name");
+            } else if !ty.is_scalar() {
+                self.seen.insert("copy");
+                var.code += ".clone()";
             }
             return var;
         }
@@ -251,7 +268,7 @@ impl Generator<'_> {
                 }
                 6 | 7 => {
                     let (a, b) = (self.expr(scope, ty, inner), self.expr(scope, ty, 0));
-                    value(format!("Str.concat({}, {})", a.code, b.code), a.max + b.max)
+                    value(joined(&a.code, &b.code), a.max + b.max)
                 }
                 8 => {
                     let (list, len) = self.list(scope, ty, inner);
@@ -270,7 +287,15 @@ impl Generator<'_> {
                 }
                 _ => {
                     let s = self.expr(scope, Ty::Str, inner);
-                    value(format!("Str.len({})", s.code), s.max)
+                    // The checker refuses `x.len()` for the parameter of `let g = |x| ..`, whose
+                    // type it does not know.
+                    let is_param =
+                        matches!(scope.get(&s.code), Some(Name::Var { is_param: true, .. }));
+                    let code = match is_param {
+                        true => format!("f\"{{{}}}\".len()", s.code),
+                        false => format!("{}.len()", s.code),
+                    };
+                    value(code, s.max)
                 }
             },
             Ty::F64 => match form {
@@ -329,7 +354,6 @@ impl Generator<'_> {
             0 if ty == Ty::U64 => value(format!("{v}.len()"), MAX_LEN),
             1 if ty == Ty::U64 => value(self.size(&v), MAX_LEN),
             2 if ty == Ty::U64 => value(format!("sum({v})"), MAX_LEN * SMALL_INT),
-            3 if ty == Ty::Str => value(format!("{v}.get(0)"), SMALL_STR),
             _ => value(format!("{v}[0]"), ty.small()),
         })
     }
@@ -408,7 +432,7 @@ impl Generator<'_> {
                     format!("{} + {name}[0] + sum({name})", self.size(name)),
                 ),
                 Ty::Floats => (250, format!("{name}.len() + bits({name}[0])")),
-                _ => (10, format!("Str.len({name}.s) + {name}.n")),
+                _ => (10, format!("{name}.s.len() + {name}.n")),
             };
             if self.has_time_for(steps) {
                 code.push(format!("out = (out * 31 + {seen}) % 1000003;"));
@@ -443,7 +467,11 @@ impl Generator<'_> {
         } else {
             value.max
         };
-        let code = limited(ty, value, max);
+        let mut code = limited(ty, value, max);
+        // `let v = v;` hides the old name, so it needs no copy.
+        if code.strip_suffix(".clone()") == Some(name) {
+            code = name.into();
+        }
         self.bind(name, ty, max);
         let declared = if ty == Ty::I64 { ": i64" } else { "" };
         format!("let mut {name}{declared} = {code};")
@@ -476,7 +504,7 @@ impl Generator<'_> {
         let max = closure.max + more.max;
         value(
             match closure.ret {
-                Ty::Str => format!("Str.concat({name}({arg}), {})", more.code),
+                Ty::Str => joined(&format!("{name}({arg})"), &more.code),
                 _ => format!("({name}({arg}) + {})", more.code),
             },
             max,
@@ -598,9 +626,9 @@ impl Generator<'_> {
             0 => (format!("{name}.push({x}); {name}.len()"), MAX_LEN),
             1 => return Some(value(format!("grow(mut {name}, {x} % 99)"), 98)),
             2 => (format!("{name}[0] = {x}; size({name})"), MAX_LEN),
-            3 if self.allowed.second_names && x != "w" => {
-                self.seen.insert("second name");
-                (format!("let mut w = {name}; w.push({x}); {x}"), 98)
+            3 if x != "w" => {
+                self.seen.insert("copy");
+                (format!("let mut w = {name}.clone(); w.push({x}); {x}"), 98)
             }
             _ => (format!("{name} = [{x}, 4]; {name}.push(1); {x}"), 98),
         };
@@ -657,12 +685,16 @@ impl Generator<'_> {
         };
         let (name, ty, max) = *self.rng.pick(&vars)?;
         let form = self.rng.range(0, 5);
-        if form == 4 && self.allowed.second_names && !ty.is_scalar() {
+        if form == 4 && !ty.is_scalar() && (ty != Ty::Struct || self.allowed.second_names) {
             let same = Self::vars(&scope, |other, _| other == ty);
             let from = self.rng.pick(&same).map(|var| var.0);
             let from = from.filter(|from| *from != name)?;
-            self.seen.insert("second name by assignment");
             self.outdate(name);
+            if ty != Ty::Struct {
+                self.seen.insert("copy by assignment");
+                return Some(format!("{name} = {from}.clone();"));
+            }
+            self.seen.insert("second name by assignment");
             return Some(format!("{name} = {from};"));
         }
         self.outdate(name);
