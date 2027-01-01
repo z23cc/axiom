@@ -1456,12 +1456,28 @@ fn emit_match(nid: u64) -> u64
     t
 }
 
+// Ends the program if the condition is false.
+fn emit_assertion(condition: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let l_ok = new_label();
+    let l_bad = new_label();
+    emit_br_if(emit_expr(condition), l_ok, l_bad);
+    emit_label(l_bad);
+    Out.str("  call void @axiom_fault(i32 6)\n  unreachable\n");
+    emit_label(l_ok);
+}
+
 fn emit_expr(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     let k = AstNodes[nid].kind;
     if k == 171 {
         return emit_extern_call(AstNodes[nid].e, emit_args(AstNodes[nid].b));
+    }
+    if k == 172 {
+        emit_assertion(AstNodes[nid].a);
+        return 0;
     }
     if k == 175 {
         return emit_expr(AstNodes[nid].a);
@@ -2098,12 +2114,7 @@ fn emit_llvm_fn(fi: u64)
     }
     let mut cur = Fns[fi].req_head;
     while cur != 0 {
-        let l_ok = new_label();
-        let l_bad = new_label();
-        emit_br_if(emit_expr(ListItems[cur].node_id), l_ok, l_bad);
-        emit_label(l_bad);
-        Out.str("  call void @axiom_fault(i32 6)\n  unreachable\n");
-        emit_label(l_ok);
+        emit_assertion(ListItems[cur].node_id);
         cur = ListItems[cur].next;
     }
     let body = Fns[fi].body;

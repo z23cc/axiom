@@ -530,36 +530,27 @@ fn in_test() -> bool
     def != 0 && AstNodes[def].kind == 271
 }
 
-// The assertions of a test, which has no code, so only the types matter.
+// Gives a call of `assert` or `assert_eq` its condition. A local name hides the builtin.
 fn check_assertion(nid: u64) -> bool
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     let tok = AstNodes[nid].tok;
-    if !in_test() {
+    if sym_lookup(tok) != 0 {
         return false;
     }
     let first = ListItems[AstNodes[nid].b].node_id;
+    let mut condition: u64 = 0;
     if tok_is(tok, "assert") && AstNodes[nid].c == 1 {
-        check_expr_type(first, 3);
-        return true;
-    }
-    if !tok_is(tok, "assert_eq") || AstNodes[nid].c != 2 {
+        condition = first;
+    } else if tok_is(tok, "assert_eq") && AstNodes[nid].c == 2 {
+        // The code 60 is that of `==`.
+        condition = new_node(3, tok, 60, first, ListItems[ListItems[AstNodes[nid].b].next].node_id);
+    } else {
         return false;
     }
-    let second = ListItems[ListItems[AstNodes[nid].b].next].node_id;
-    let l = check_expr(first);
-    if l == 3 || l == 4 || is_enum_type(l) {
-        check_expr_type(second, l);
-        return true;
-    }
-    let r = check_expr(second);
-    if (l != 2 && l != 7) || (r != 2 && r != 7) {
-        refuse(tok, "`assert_eq` compares u64, i64, bool, str and enum values in the self-hosted subset");
-    }
-    if l == 7 || r == 7 {
-        as_signed(first);
-        as_signed(second);
-    }
+    check_expr_type(condition, 3);
+    AstNodes[nid].kind = 172;
+    AstNodes[nid].a = condition;
     true
 }
 
