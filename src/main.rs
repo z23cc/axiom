@@ -26,6 +26,5 @@ fn raise_stack_limit() {
 fn main() {
     #[cfg(target_os = "linux")]
     raise_stack_limit();
-    axiom_rt::set_cache_build_id(axiom::build_id());
     axiom::cli::run();
 }

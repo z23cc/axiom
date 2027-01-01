@@ -1266,3 +1266,72 @@ fn a_proof_depends_on_bodies_outside_the_caller() {
         }
     }
 }
+
+#[test]
+fn alpha_renaming_reuses_z3_proofs_jit_code_and_csg_hashes() {
+    let before_src = "module m
+        fn helper(x: u64) -> u64 requires { x < 1000 } ensures |r| { r == x + 1 } {
+            let step = x + 1;
+            step
+        }
+        fn main() -> u64 ensures |out| { out == 42 } {
+            let base = 41;
+            helper(base)
+        }";
+    let after_src = "module m
+        fn helper(value: u64) -> u64 requires { value < 1000 } ensures |res| { res == value + 1 } {
+            let next_value = value + 1;
+            next_value
+        }
+        fn main() -> u64 ensures |answer| { answer == 42 } {
+            let input = 41;
+            helper(input)
+        }";
+    let before = module(before_src);
+    let after = module(after_src);
+
+    // 1. Z3 proof cache: 100% cache hits, 0 Z3 invocations across parameter/local/binder renames!
+    let mut db = IncrementalDb::new();
+    let first = db.check_incremental(&before);
+    assert!(!first.tier0.has_errors(), "{:?}", first.tier0.diagnostics);
+    assert!(first.z3_invocations >= 2);
+    assert!(
+        first
+            .verifications
+            .iter()
+            .all(|v| v.status == VerifyStatus::Proven),
+        "{:?}",
+        first.verifications
+    );
+    let second = db.check_incremental(&after);
+    assert_eq!(second.z3_invocations, 0, "expected 0 Z3 calls on α-rename");
+    assert_eq!(
+        second.cache_hits, 2,
+        "expected 2 proof cache hits on α-rename"
+    );
+
+    // 2. CSG hashes remain identical across α-renaming!
+    let g1 = axiom::csg::SemanticGraph::build(&before);
+    let g2 = axiom::csg::SemanticGraph::build(&after);
+    assert_eq!(g1.nodes["helper"].hash, g2.nodes["helper"].hash);
+    assert_eq!(g1.nodes["main"].hash, g2.nodes["main"].hash);
+
+    // 3. Incremental ARM64 & x86_64 JIT codegen: 100% hits, 0 recompiles!
+    let mut a64 = IncrementalJitEngine::new();
+    let _ = a64.compile_arm64_incremental(&before).unwrap().unwrap();
+    let warm_a64 = a64.compile_arm64_incremental(&after).unwrap().unwrap();
+    assert_eq!(
+        (warm_a64.3, warm_a64.4),
+        (2, 0),
+        "expected 2 ARM64 JIT hits and 0 recompiles"
+    );
+
+    let mut x64 = IncrementalJitEngine::new();
+    let _ = x64.compile_x86_64_incremental(&before).unwrap().unwrap();
+    let warm_x64 = x64.compile_x86_64_incremental(&after).unwrap().unwrap();
+    assert_eq!(
+        (warm_x64.3, warm_x64.4),
+        (2, 0),
+        "expected 2 x86_64 JIT hits and 0 recompiles"
+    );
+}

@@ -12,7 +12,11 @@ pub mod syntax_fix;
 pub mod verify;
 
 // Internal crate-local aliases (private, so they do not bloat `.rmeta` exports).
-pub(crate) use axiom_rt::cache_build_id as build_id;
+const CORE_BUILD_ID: &str = include_str!(concat!(env!("OUT_DIR"), "/core_build_id.txt"));
+
+pub(crate) fn build_id() -> &'static str {
+    CORE_BUILD_ID.trim()
+}
 pub(crate) use axiom_rt::{json, sha256, util};
 pub(crate) mod backend {
     pub use axiom_rt::jit_rt;

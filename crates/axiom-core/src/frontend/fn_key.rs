@@ -15,6 +15,8 @@
 //! What a function contributes to its *callers* is a summary, so editing a body leaves the
 //! callers cached whenever they cannot see that body.
 
+mod alpha;
+
 use crate::ast::*;
 use crate::util::sha256::sha256_bytes;
 use crate::verify::effects::{CallGraph, changed_takes, collect_expr_calls};
@@ -76,6 +78,15 @@ pub struct FnKey<'a> {
     pub callees: Vec<&'a str>,
 }
 
+/// Purely structural α-equivalent digest of a function (independent of both the function's own
+/// name and all locally bound parameter/variable names, inspired by Unison content addressing).
+pub fn alpha_fn_digest(f: &FnDef) -> Digest {
+    let symbols = Symbols::default();
+    let mut h = KeyHasher::new(&symbols);
+    alpha::hash_fn_alpha(f, false, &mut h);
+    h.into_parts().0
+}
+
 /// Keys for machine code, one per function in module order. A caller's code depends on a
 /// callee's signature and purity, and on the body of a callee that it contains.
 pub fn codegen_keys(m: &Module, is_pure: impl Fn(&str) -> bool) -> Vec<FnKey<'_>> {
@@ -85,9 +96,9 @@ pub fn codegen_keys(m: &Module, is_pure: impl Fn(&str) -> bool) -> Vec<FnKey<'_>
     });
     let enums: HashSet<_> = enums.collect();
     fn_keys(m, |f, h| {
-        hash_without_body(f, h);
+        let mut scope = alpha::hash_fn_header_alpha(f, true, h);
         if opened_size(f, |name| enums.contains(name)).is_some() {
-            f.body.hash(h);
+            alpha::hash_block_alpha(&f.body, &mut scope, h);
         }
         is_pure(&f.name).hash(h);
         None
@@ -183,7 +194,7 @@ fn item_summaries(m: &Module) -> Vec<Summary> {
     let summarize = |(item, ranks): (&Item, &Vec<usize>)| {
         let mut h = KeyHasher::new(&symbols);
         ranks.hash(&mut h);
-        item.hash(&mut h);
+        alpha::hash_item_alpha(item, &mut h);
         let (digest, mentions) = h.into_parts();
         Summary {
             digest,
@@ -210,10 +221,10 @@ fn contract_keys(m: &Module) -> Vec<FnKey<'_>> {
             // (e.g. an inherent impl's empty trait name) absent from the body.
             let reuse = h.mentions.len() == h.symbols.ambient.len();
             let start = h.bytes.len();
-            f.hash(h);
+            alpha::hash_fn_alpha(f, true, h);
             reuse.then(|| sha256_bytes(&h.bytes[start..]))
         } else {
-            hash_without_body(f, h);
+            alpha::hash_fn_header_alpha(f, true, h);
             None
         }
     })
@@ -267,10 +278,99 @@ fn proof_body_dependencies_exclude_mentions_from_the_rank() {
     )
     .unwrap();
     let separate = fn_keys(&m, |f, h| {
-        f.hash(h);
+        alpha::hash_fn_alpha(f, true, h);
         None
     });
     assert_eq!(proof_keys(&m)[0].key, separate[0].key);
+}
+
+#[test]
+fn alpha_equivalence_ignores_local_and_param_names_but_preserves_semantics() {
+    let a = crate::parser::parse_module(
+        "module m
+         struct Box2 { x: u64, y: u64 }
+         fn calc(a: u64, b: u64) -> u64
+             requires { a < 100, b < 100 }
+             ensures |r| { r == a + b }
+         {
+             let mut acc = a;
+             for i in 0..b { acc += 1; }
+             let clo = |z| z + 0;
+             let box2 = new Box2 { x: clo(acc), y: b };
+             box2.x
+         }",
+    )
+    .unwrap();
+    let b = crate::parser::parse_module(
+        "module m
+         struct Box2 { x: u64, y: u64 }
+         fn calc(lhs: u64, rhs: u64) -> u64
+             requires { lhs < 100, rhs < 100 }
+             ensures |out| { out == lhs + rhs }
+         {
+             let mut total = lhs;
+             for step in 0..rhs { total += 1; }
+             let id = |v| v + 0;
+             let pair = new Box2 { x: id(total), y: rhs };
+             pair.x
+         }",
+    )
+    .unwrap();
+    assert_eq!(proof_keys(&a)[0].key, proof_keys(&b)[0].key);
+    assert_eq!(proof_keys(&a)[0].summary, proof_keys(&b)[0].summary);
+    assert_eq!(
+        codegen_keys(&a, |_| true)[0].key,
+        codegen_keys(&b, |_| true)[0].key
+    );
+    assert_eq!(item_keys(&a)[1].digest, item_keys(&b)[1].digest);
+
+    // Function rename still preserves purely structural `alpha_fn_digest`.
+    let renamed = crate::parser::parse_module(
+        "module m
+         struct Box2 { x: u64, y: u64 }
+         fn renamed_calc(p: u64, q: u64) -> u64
+             requires { p < 100, q < 100 }
+             ensures |ans| { ans == p + q }
+         {
+             let mut s = p;
+             for k in 0..q { s += 1; }
+             let f = |w| w + 0;
+             let b2 = new Box2 { x: f(s), y: q };
+             b2.x
+         }",
+    )
+    .unwrap();
+    let (Item::Fn(fa), Item::Fn(fr)) = (&a.items[1], &renamed.items[1]) else {
+        unreachable!()
+    };
+    assert_eq!(alpha_fn_digest(fa), alpha_fn_digest(fr));
+
+    // Distinct semantics MUST produce distinct digests: swapped operands, field names, shadowing.
+    let swapped = crate::parser::parse_module(
+        "module m
+         fn sub(a: u64, b: u64) -> u64 { a - b }",
+    )
+    .unwrap();
+    let swapped2 = crate::parser::parse_module(
+        "module m
+         fn sub(a: u64, b: u64) -> u64 { b - a }",
+    )
+    .unwrap();
+    assert_ne!(proof_keys(&swapped)[0].key, proof_keys(&swapped2)[0].key);
+
+    let field_x = crate::parser::parse_module(
+        "module m
+         struct P { x: u64, y: u64 }
+         fn get(p: P) -> u64 { p.x }",
+    )
+    .unwrap();
+    let field_y = crate::parser::parse_module(
+        "module m
+         struct P { x: u64, y: u64 }
+         fn get(p: P) -> u64 { p.y }",
+    )
+    .unwrap();
+    assert_ne!(proof_keys(&field_x)[0].key, proof_keys(&field_y)[0].key);
 }
 
 struct Summary {
@@ -291,7 +391,7 @@ fn fn_keys(
         let full_function = match item {
             Item::Fn(f) => summarize(f, &mut h),
             other => {
-                other.hash(&mut h);
+                alpha::hash_item_alpha(other, &mut h);
                 None
             }
         };
@@ -312,7 +412,7 @@ fn fn_keys(
             (own, summary.mentions)
         } else {
             let mut h = KeyHasher::new(&symbols);
-            f.hash(&mut h);
+            alpha::hash_fn_alpha(f, true, &mut h);
             h.into_parts()
         };
         let callees = mentions
