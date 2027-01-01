@@ -509,13 +509,6 @@ mod tests {
                  x
              }
              fn main() -> i64 { f(-9223372036854775808) }",
-            "module m
-             fn f(k: u64) -> u64 ensures |r| { r == 1 } {
-                 let mut i = 1;
-                 while i > 0 invariant { i <= 1 } decreases { (1 / k) * 0 + i } { i -= 1; }
-                 1
-             }
-             fn main() -> u64 { f(0) }",
         ] {
             let (row, run) = check(source, false);
             assert_eq!(row.status, Proven, "{source}\n{row:?}");

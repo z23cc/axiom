@@ -880,7 +880,12 @@ impl<'a> Desugar<'a> {
         if let Some(expected) = expected {
             let known = [expected, &ty].iter().all(|ty| open_vars(ty).is_empty());
             if !known {
-                if ty == TypeExpr::U64 && (matches!(e, Expr::IntLit(..)) || is_below_zero(e)) {
+                let is_literal = match e {
+                    Expr::IntLit(..) => true,
+                    Expr::Binary { op, .. } => *op == BinOp::Sub && is_below_zero(e),
+                    _ => false,
+                };
+                if ty == TypeExpr::U64 && is_literal {
                     self.vars.push(TypeVar {
                         ty: Some(TypeExpr::U64),
                         literal: true,
@@ -2285,65 +2290,107 @@ pub(crate) fn is_empty_vec(e: &Expr) -> bool {
     is_vec_new(e) || matches!(e, Expr::VecLit { elems, ty: None, .. } if elems.is_empty())
 }
 
-/// The value of a calculation that only has literals, if an `i64` holds each step of it.
-fn literal_value(e: &Expr) -> Option<i128> {
-    literal_steps(e, false)
+/// Why a calculation has no value as an `i64`.
+pub(crate) enum NoValue<'e> {
+    /// The value of this literal or step, the first such one, is not an `i64`.
+    Outside(&'e Expr, i128),
+    /// It is not a calculation that only has literals, or it always stops the program.
+    Unknown,
 }
 
-/// The value of the count of a shift that only has literals. It can also have bit operations, and
-/// a `u64` can hold a step of it.
+/// The value of a calculation that only has literals, in a place for an `i64`.
+pub(crate) fn signed_value(e: &Expr) -> Result<i128, NoValue<'_>> {
+    let wrap = |value: i128| i128::from(value as i64);
+    let value = match e {
+        Expr::IntLit(value, _) => *value,
+        Expr::Comptime { expr, .. } => return signed_value(expr),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+            ..
+        } => match expr.as_ref() {
+            Expr::IntLit(magnitude, _) => -magnitude,
+            expr => -signed_value(expr)?,
+        },
+        Expr::Binary { op, lhs, rhs, .. } => {
+            // In `x - 1 - 1` this is the short side.
+            let rhs = match op {
+                BinOp::Shl | BinOp::Shr => literal_count(rhs)
+                    .filter(|count| (0..64).contains(count))
+                    .ok_or(NoValue::Unknown),
+                _ => signed_value(rhs),
+            };
+            if matches!(rhs, Err(NoValue::Unknown)) {
+                return rhs;
+            }
+            let (lhs, rhs) = (signed_value(lhs)?, rhs?);
+            match op {
+                BinOp::Add => lhs + rhs,
+                BinOp::Sub => lhs - rhs,
+                BinOp::Mul => lhs * rhs,
+                BinOp::WrapAdd => wrap(lhs + rhs),
+                BinOp::WrapSub => wrap(lhs - rhs),
+                BinOp::WrapMul => wrap(lhs * rhs),
+                BinOp::Div | BinOp::Mod if rhs == 0 => return Err(NoValue::Unknown),
+                // The remainder stops where the quotient does.
+                BinOp::Mod if rhs != -1 => lhs % rhs,
+                BinOp::Mod if lhs != i64::MIN.into() => 0,
+                BinOp::Div | BinOp::Mod => lhs / rhs,
+                BinOp::BitAnd => lhs & rhs,
+                BinOp::BitOr => lhs | rhs,
+                BinOp::BitXor => lhs ^ rhs,
+                BinOp::Shl => wrap(lhs << rhs),
+                BinOp::Shr => lhs >> rhs,
+                _ => return Err(NoValue::Unknown),
+            }
+        }
+        _ => return Err(NoValue::Unknown),
+    };
+    match i64::try_from(value) {
+        Ok(_) => Ok(value),
+        Err(_) => Err(NoValue::Outside(e, value)),
+    }
+}
+
+/// The value of the count of a shift that only has literals, if an `i64` or a `u64` holds each step
+/// of it.
 pub(crate) fn literal_count(e: &Expr) -> Option<i128> {
-    literal_steps(e, true)
-}
-
-fn literal_steps(e: &Expr, is_count: bool) -> Option<i128> {
     let value = match e {
         Expr::IntLit(value, _) => *value,
         Expr::Unary {
             op: UnaryOp::Neg,
             expr,
             ..
-        } => -literal_steps(expr, is_count)?,
+        } => -literal_count(expr)?,
         Expr::Binary { op, lhs, rhs, .. } => {
-            // In `x - 1 - 1` this is the short side.
-            let rhs = literal_steps(rhs, is_count)?;
-            let lhs = literal_steps(lhs, is_count)?;
+            let rhs = literal_count(rhs)?;
+            let lhs = literal_count(lhs)?;
             match op {
                 BinOp::Add => lhs + rhs,
                 BinOp::Sub => lhs - rhs,
-                BinOp::Mul => lhs * rhs,
+                BinOp::Mul => lhs.checked_mul(rhs)?,
                 BinOp::Div => lhs.checked_div(rhs)?,
                 BinOp::Mod => lhs.checked_rem(rhs)?,
-                BinOp::BitAnd if is_count => lhs & rhs,
-                BinOp::BitOr if is_count => lhs | rhs,
-                BinOp::BitXor if is_count => lhs ^ rhs,
-                BinOp::Shl if is_count && lhs >= 0 && (0..64).contains(&rhs) => {
-                    ((lhs as u64) << rhs).into()
-                }
-                BinOp::Shr if is_count && (0..64).contains(&rhs) => lhs >> rhs,
+                BinOp::BitAnd => lhs & rhs,
+                BinOp::BitOr => lhs | rhs,
+                BinOp::BitXor => lhs ^ rhs,
+                BinOp::Shl if lhs >= 0 && (0..64).contains(&rhs) => ((lhs as u64) << rhs).into(),
+                BinOp::Shr if (0..64).contains(&rhs) => lhs >> rhs,
                 _ => return None,
             }
         }
         _ => return None,
     };
-    let fits = i64::try_from(value).is_ok() || is_count && u64::try_from(value).is_ok();
-    fits.then_some(value)
+    (i64::try_from(value).is_ok() || u64::try_from(value).is_ok()).then_some(value)
 }
 
-/// The value of a difference such as `0 - 7`, which no `u64` holds. With a negative operand, the
-/// calculation is signed already.
+/// The value of a calculation such as `0 - 7` or `1 << 63`, which is another number as a `u64`.
 fn below_zero(e: &Expr) -> Option<i128> {
-    let Expr::Binary {
-        op: BinOp::Sub,
-        lhs,
-        rhs,
-        ..
-    } = e
-    else {
-        return None;
+    let value = match e {
+        Expr::Binary { .. } => signed_value(e).ok()?,
+        _ => return None,
     };
-    let (rhs, lhs) = (literal_value(rhs)?, literal_value(lhs)?);
-    (lhs >= 0 && lhs < rhs).then_some(lhs - rhs)
+    (value < 0).then_some(value)
 }
 
 pub(crate) fn is_below_zero(e: &Expr) -> bool {

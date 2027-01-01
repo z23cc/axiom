@@ -904,6 +904,19 @@ pub enum BinOp {
     Or,
 }
 
+impl UnaryOp {
+    /// Whether the operation can stop the program. No `i64` holds `-x` for `I64.MIN`.
+    pub(crate) fn can_fault(self, operand: &Expr) -> bool {
+        const MIN: i128 = i64::MIN as i128;
+        self == UnaryOp::Neg
+            && match operand {
+                Expr::IntLit(n, _) => *n == MIN,
+                Expr::FloatLit(..) => false,
+                _ => true,
+            }
+    }
+}
+
 impl BinOp {
     pub(crate) fn is_comparison(self) -> bool {
         matches!(

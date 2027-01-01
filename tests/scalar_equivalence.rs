@@ -32,6 +32,23 @@ fn signed_division_truncates_toward_zero_and_remainder_has_dividend_sign() {
 }
 
 #[test]
+fn a_negation_stops_where_the_difference_does() {
+    let signed = "(x: i64) -> i64";
+    assert_eq!(
+        compare(signed, "-x", "0 - x").status,
+        DiffStatus::Equivalent
+    );
+    let r = compare(signed, "-x", "0 -% x");
+    assert_eq!(r.status, DiffStatus::Divergent, "{r:?}");
+    assert_eq!(r.counterexample["x"], i64::MIN.to_string());
+    assert_eq!(r.counterexample["old_result"], "overflow");
+    assert_eq!(
+        compare(signed, "-5", "0 -% 5").status,
+        DiffStatus::Equivalent
+    );
+}
+
+#[test]
 fn equivalence_observes_intermediate_faults_and_short_circuiting() {
     let sig = "(x: u64) -> u64";
     for expr in [

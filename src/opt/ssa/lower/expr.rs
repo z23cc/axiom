@@ -83,6 +83,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             } => {
                 let v = self.lower_expr(inner, env)?;
                 let vty = self.val_ty(v);
+                if vty != TypeExpr::F64 && op.can_fault(inner) {
+                    return Ok(self.negate(v, *span));
+                }
                 let rty = match op {
                     UnaryOp::Not => TypeExpr::Bool,
                     UnaryOp::Neg if vty == TypeExpr::F64 => TypeExpr::F64,

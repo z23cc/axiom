@@ -1103,7 +1103,7 @@ fn smt_rejects_claims_invalidated_by_signed_overflow() {
          fn f(x: i64) -> bool requires { x >= 0 } decreases { inc(x) } ensures |r| { r } {
              x != 9223372036854775807
          }",
-        "fn ng(x: i64) -> i64 ensures |r| { r == -x } { -x }
+        "fn ng(x: i64) -> i64 requires { x > -9223372036854775808 } ensures |r| { r == -x } { -x }
          fn f(n: u64) -> u64 ensures |r| { r == 42 } {
              let m: i64 = -9223372036854775807;
              let a = ng(m - 1);

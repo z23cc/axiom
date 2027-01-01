@@ -7,6 +7,7 @@ mod methods;
 mod tables;
 use super::maps::KeyUse;
 use crate::opt::generic_types::unlabelled;
+use crate::opt::shorthand::{NoValue, literal_count, signed_value};
 use crate::verify::expr_ty::{TryKind, container_elem_ty, container_method_ty, vec_elem_ty};
 
 // A closure parameter starts out with a guessed u64 type. Resolving its call to a
@@ -221,14 +222,26 @@ impl Checker<'_> {
     }
 
     fn check_signed_literal_range(&mut self, v: i128, span: Span, f: &FnDef) {
-        if v > i64::MAX as i128 {
+        if i64::try_from(v).is_err() {
+            let advice =
+                u64::try_from(v).map(|v| format!("use I64.from_bits({v}) to reinterpret the bits"));
             self.error(
                 "TYPE_MISMATCH",
                 &f.name,
                 span,
                 format!("integer literal {v} is out of range for i64"),
-                vec![format!("use I64.from_bits({v}) to reinterpret the bits")],
+                advice.into_iter().collect(),
             );
+        }
+    }
+
+    /// Checks the last step of `expr`, which has the type `i64`, if it only has literals. The check
+    /// of an operand has the steps before it.
+    fn check_last_step(&mut self, expr: &Expr, f: &FnDef) {
+        if let Err(NoValue::Outside(step, v)) = signed_value(expr)
+            && std::ptr::eq(step, expr)
+        {
+            self.check_signed_literal_range(v, expr.span(), f);
         }
     }
 
@@ -257,7 +270,12 @@ impl Checker<'_> {
                 }
             }
             Expr::TierRpc { body, .. } => self.require_signed_tail(body, f, env),
-            _ if is_literal_calculation(expr) || Self::is_guess(expr, env) => {}
+            _ if is_literal_calculation(expr) => {
+                if let Err(NoValue::Outside(step, v)) = signed_value(expr) {
+                    self.check_signed_literal_range(v, step.span(), f);
+                }
+            }
+            _ if Self::is_guess(expr, env) => {}
             _ => self.refuse_sign(expr, ("u64", "i64"), f),
         }
     }
@@ -441,16 +459,8 @@ impl Checker<'_> {
                 span,
             } => {
                 // The parser represents -2^63 as unary minus applied to a u64 magnitude.
-                if let (UnaryOp::Neg, Expr::IntLit(magnitude, _)) = (op, inner.as_ref()) {
-                    if *magnitude > -(i64::MIN as i128) {
-                        self.error(
-                            "TYPE_MISMATCH",
-                            &f.name,
-                            *span,
-                            format!("integer literal -{magnitude} is out of range for i64"),
-                            vec![],
-                        );
-                    }
+                if let (UnaryOp::Neg, Expr::IntLit(..)) = (op, inner.as_ref()) {
+                    self.check_last_step(expr, f);
                     return TypeExpr::I64;
                 }
                 let ity = self.check_expr(inner, f, active_tier, env, expected, in_contract);
@@ -484,6 +494,7 @@ impl Checker<'_> {
                         if ity == TypeExpr::F64 {
                             TypeExpr::F64
                         } else {
+                            self.check_last_step(expr, f);
                             TypeExpr::I64
                         }
                     }
@@ -516,8 +527,11 @@ impl Checker<'_> {
                 self.check_operands_stay(held.as_slice(), f);
                 let rty = self.resolve_alias(&raw_rty).clone();
                 self.check_same_sign((lhs, &lty), &rty, f, env);
+                if [&lty, &rty].contains(&&TypeExpr::I64) {
+                    self.check_last_step(expr, f);
+                }
                 if matches!(op, BinOp::Shl | BinOp::Shr)
-                    && let Some(count) = crate::opt::shorthand::literal_count(rhs)
+                    && let Some(count) = literal_count(rhs)
                     && !(0..64).contains(&count)
                 {
                     self.error(

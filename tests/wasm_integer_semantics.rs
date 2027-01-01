@@ -50,7 +50,9 @@ fn scalar_arithmetic_matches_bigint_and_traps_on_checked_overflow() {
     run_in_v8(
         &wasm.bytes,
         r#"
-        assert.equal(f.i_neg(min), min);
+        assert.throws(() => f.i_neg(min), WebAssembly.RuntimeError);
+        assert.equal(f.i_neg(max), min + 1n);
+        assert.equal(f.i_neg(min + 1n), max);
         const ops = {add: (a,b) => a+b, sub: (a,b) => a-b, mul: (a,b) => a*b};
         for (const [kind, lo, hi] of [['i',min,max], ['u',0n,umax]]) {
             const values = [lo, lo+1n, -3n, -2n, -1n, 0n, 1n, 2n, 3n, 3037000499n,

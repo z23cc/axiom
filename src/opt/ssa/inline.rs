@@ -715,8 +715,8 @@ fn expr_cannot_mutate_or_effect(e: &Expr) -> bool {
         | Expr::StrLit(_, _)
         | Expr::UnitLit(_)
         | Expr::Var(_, _) => true,
-        Expr::Unary { expr, .. }
-        | Expr::FieldAccess { expr, .. }
+        Expr::Unary { op, expr, .. } => !op.can_fault(expr) && expr_cannot_mutate_or_effect(expr),
+        Expr::FieldAccess { expr, .. }
         | Expr::Sanitize { expr, .. }
         | Expr::Declassify { expr, .. }
         | Expr::Comptime { expr, .. } => expr_cannot_mutate_or_effect(expr),

@@ -235,7 +235,7 @@ fn is_propagatable_rhs(
 fn is_pure_dead_removable(e: &Expr) -> bool {
     match e {
         Expr::IntLit(_, _) | Expr::FloatLit(_, _) | Expr::BoolLit(_, _) | Expr::Var(_, _) => true,
-        Expr::Unary { expr, .. } => is_pure_dead_removable(expr),
+        Expr::Unary { op, expr, .. } => !op.can_fault(expr) && is_pure_dead_removable(expr),
         Expr::Binary { op, lhs, rhs, .. } => {
             // Even an unused binding evaluates its initializer. Keep checked
             // arithmetic unless a constant calculation rules out a trap.
