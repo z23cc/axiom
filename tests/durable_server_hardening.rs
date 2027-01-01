@@ -937,7 +937,7 @@ mod sqlite {
     fn both_parts_can_use_the_library() {
         for (body, value) in [
             (
-                "match Bytes.from_str(s).into_utf8() { Ok(text) => Str.len(text), Err(e) => 0 }",
+                "match Bytes.from_str(s).into_utf8() { Ok(text) => text.len(), Err(e) => 0 }",
                 7,
             ),
             ("if Json.is_valid(s) { 1 } else { 0 }", 1),

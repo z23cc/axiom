@@ -96,7 +96,7 @@ fn every_engine_finds_the_same_keys() {
             "720",
         ),
         (
-            "let mut v = Map<str, u64>.new(); v[\"a\"] = 7; v[Str.concat(\"b\", \"c\")] = 9;
+            "let mut v = Map<str, u64>.new(); v[\"a\"] = 7; let b = \"b\"; v[f\"{b}c\"] = 9;
              let gone = if v.remove(\"a\") { 1 } else { 0 };
              v.get_or(\"bc\", 0) * 100 + v.len() * 10 + gone",
             "911",

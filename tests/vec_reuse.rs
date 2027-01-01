@@ -85,9 +85,11 @@ fn arena_loop_reuses_the_grown_buffer_and_preserves_promotion_count() {
 
 #[test]
 fn zero_iterations_never_request_the_unallocatable_capacity() {
-    let source = FILL
-        .replace("0..4", "0..0")
-        .replace("Vec.new()", "Vec.with_capacity(18446744073709551615)");
+    let source = changed(
+        &changed(FILL, "0..4", "0..0"),
+        "= []",
+        "= Vec.with_capacity(18446744073709551615)",
+    );
     engines::runs(&source, engines::ENGINES, "0");
 }
 

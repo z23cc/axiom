@@ -353,7 +353,9 @@ fn leak(p: str) uses { Fs, AuditLog } {
         r#"module ok_fs
 fn main() -> u64 uses {{ Fs }} {{
     let p = "{}";
-    let payload = Str.concat("{{\"port\": ", "8080}}");
+    let head = "{{\"port\": ";
+    let tail = "8080}}";
+    let payload = f"{{head}}{{tail}}";
     let wrote = Fs.write_text(p, payload);
     let raw = sanitize(Fs.read_text(p).unwrap_or(""));
     let has_port = raw.contains("8080");

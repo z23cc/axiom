@@ -130,9 +130,9 @@ fn shrinking_through_an_alias_keeps_the_length_and_read_check_in_the_loop() {
         // A phi can also merge a private allocation with the scanned vector.
         (
             "choose: bool",
-            "let mut v = Vec.new();
+            "let mut v: Vec<u64> = [];
             v.push(11); v.push(22);
-            let mut other = Vec.new();
+            let mut other: Vec<u64> = [];
             other.push(44);
             if choose { other = v; }",
         ),

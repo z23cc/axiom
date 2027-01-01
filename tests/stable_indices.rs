@@ -40,7 +40,7 @@ fn inferred_program_is_stable_in_both_directions() {
         let again = infer(written);
         assert_eq!(again["annotated_source"], written);
         assert_eq!(again["inferred_count"], 0);
-        let module=parse_module(&format!("{written}\nfn empty() -> Vec<u64> {{ Vec.new() }}\nfn add(take a: Vec<u64>, x: u64) -> Vec<u64> {{a.push(x); a}}")).unwrap();
+        let module=parse_module(&format!("{written}\nfn empty() -> Vec<u64> {{ let v: Vec<u64> = []; v }}\nfn add(take a: Vec<u64>, x: u64) -> Vec<u64> {{a.push(x); a}}")).unwrap();
         for n in 0..=4usize {
             for mut code in 0..3usize.pow(n as u32) {
                 let mut vm = Interpreter::new(&module, 0);

@@ -693,7 +693,7 @@ fn untracked_container_and_operator_results_need_simulation() {
             "r == 1",
         ),
         (
-            "fn f() -> u64 CLAIM { let mut v = Vec.new(); v.push(3); v[0] }",
+            "fn f() -> u64 CLAIM { let mut v: Vec<u64> = []; v.push(3); v[0] }",
             "r == 3",
         ),
         (

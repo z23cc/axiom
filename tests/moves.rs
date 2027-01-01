@@ -466,7 +466,7 @@ fn a_handler_and_the_code_it_handles_do_not_both_use_a_container_that_goes_away(
     refuse(
         "changes 'v', which the handled expression uses",
         &[
-            "let mut v = Vec.new(); for i in 0..2000 { v.push(i); } handle read(v) with Log { note(x) => if x > 0 { v.clear(); 1 } else { 0 } }",
+            "let mut v: Vec<u64> = []; for i in 0..2000 { v.push(i); } handle read(v) with Log { note(x) => if x > 0 { v.clear(); 1 } else { 0 } }",
             "let mut v = [1, 2]; handle pops(mut v) with Log { note(x) => v.pop().unwrap_or(0) }",
             "let mut v = [1, 2]; handle work(v) with Log { note(x) => grow(mut v) }",
             "let mut v = [1, 2]; handle work(v) with Log { note(x) => if x == 1 { v[0] = 9; 1 } else { 0 } }",

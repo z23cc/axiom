@@ -173,7 +173,7 @@ fn contracts_allow_reads_pure_calls_local_mutation_and_local_handlers() {
         "s.get() == x",
         "apply(x, identity) == x",
         "apply(x, |y| y) == x",
-        "if x > 0 { let mut w: Vec<u64> = Vec.new(); w.push(1); w.len() == 1 } else { true }",
+        "if x > 0 { let mut w: Vec<u64> = []; w.push(1); w.len() == 1 } else { true }",
         "a == b && a.len() == b.len()",
     ] {
         let result = check(&format!("{SIGNATURE} requires {{ {expr} }} {{ x }}"));
@@ -252,7 +252,7 @@ fn old_asks_only_for_what_was_there_at_the_start() {
         ),
         (
             "x",
-            "let x = \"abc\"; let mut i = 0; while i < 3 invariant { Str.len(old(x)) == 3 } { i += 1; } i",
+            "let x = \"abc\"; let mut i = 0; while i < 3 invariant { old(x).len() == 3 } { i += 1; } i",
         ),
         (
             "k",

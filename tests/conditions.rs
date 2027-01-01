@@ -81,7 +81,7 @@ fn a_condition_can_call_its_function_behind_a_guard() {
     }
 }
 
-/// `Str.len(Str.trim(s))` keeps the proof from deciding these conditions before the run.
+/// `s.trim_ascii().len()` keeps the proof from deciding these conditions before the run.
 #[test]
 fn old_reads_a_container_as_it_was_on_entry() {
     let vec = "let mut v = [7]; f(mut v, \"ab\")";

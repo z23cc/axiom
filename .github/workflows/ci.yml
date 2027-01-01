@@ -74,7 +74,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Check runnable API documentation
         run: |
           cargo run --locked --bin axiom -- doc examples/devtools.ax --test --deny-missing-docs
@@ -94,6 +94,9 @@ jobs:
           python3 -B -m unittest discover -s bench/ai
           python3 -B -m unittest discover -s bench/stdlib
           python3 -B tests/doc_sdk.py
+          python3 -B tests/semantic_git.py
+          python3 -B tests/semantic_mcp.py
+          python3 -B tests/semantic_write.py target/debug/axiom
           python3 -B -m unittest discover -s bench/doc
           python3 -B bench/doc/run.py offline --axiom target/debug/axiom
       - name: Exercise native hosts and the Component Model
@@ -105,7 +108,7 @@ jobs:
           target/debug/axiom build examples/pure_core.ax --emit component --export remaining -o "$RUNNER_TEMP/stock.wasm"
           "$RUNNER_TEMP/component-env/bin/python" examples/embedding/component.py "$RUNNER_TEMP/stock.wasm"
       - name: Run full test suite
-        run: cargo test --no-fail-fast -- --nocapture
+        run: cargo test --workspace --no-fail-fast -- --nocapture
       - name: Run the tests that need SQLite
         run: cargo test --locked --features sqlite --no-fail-fast -- durable sqlite run_db
 
@@ -126,7 +129,7 @@ jobs:
           target/debug/axiom build packages/all_native -o target/all-native
           test "$(target/all-native)" = '[Axiom Native] true'
       - name: Run full test suite (with Apple Silicon Metal GPU runtime)
-        run: cargo test --no-fail-fast -- --nocapture
+        run: cargo test --workspace --no-fail-fast -- --nocapture
       - name: Replay language diagnostics, proof pairs and execution results
         run: |
           cargo build --locked --bin axiom

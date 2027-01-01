@@ -121,7 +121,7 @@ fn empty_prefix_is_only_a_refutation_search() {
     );
 
     let src = format!(
-        "pure module occurrences\n{strict}\nfn replay() -> u64 {{ let mut v = Vec.new(); v.push(1); v.clear(); f(v,0) }}"
+        "pure module occurrences\n{strict}\nfn replay() -> u64 {{ let mut v: Vec<u64> = []; v.push(1); v.clear(); f(v,0) }}"
     );
     let report = analyze_source(&src).unwrap();
     assert!(!report.tier0.has_errors(), "{:?}", report.tier0.diagnostics);

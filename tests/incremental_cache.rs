@@ -130,7 +130,7 @@ fn changed_dependencies_match_a_fresh_compile() {
          fn g() -> u64 { 0 }
          fn main() -> u64 { let unused = g(); 7 }",
             "{ 0 }",
-            "{ if false { let v = Vec.new(); } 0 }",
+            "{ if false { let v: Vec<u64> = []; } 0 }",
             (0, 2),
         ),
         (
@@ -655,7 +655,7 @@ fn impurity_propagates_to_the_entire_call_chain() {
     }
     source.push_str("fn f128() -> u64 { 0 }");
     // Only the purity analysis sees the allocation. SSA removes the unreachable branch.
-    let impure = module(&source.replace("{ 0 }", "{ if false { let v = Vec.new(); } 0 }"));
+    let impure = module(&source.replace("{ 0 }", "{ if false { let v: Vec<u64> = []; } 0 }"));
     compare_edit("purity chain", &module(&source), &impure, (0, 130));
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     assert_eq!(

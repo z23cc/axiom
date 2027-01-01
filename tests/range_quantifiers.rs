@@ -130,12 +130,12 @@ fn unsafe_accesses_cannot_prove_tautologies() {
     }
     // Equality to itself must not hide a potentially faulting operand.
     for expression in [
-        "Range.new(0, v.len()).all(|i| v[i - 1] == v[i - 1])",
-        "Range.new(0, v.len()).all(|i| v[i + 1] == v[i + 1])",
-        "Range.new(0, v.len()).all(|i| v[start] == v[start])",
-        "Range.new(0, v.len()).all(|i| other[i] == other[i])",
-        "Range.new(0, v.len()).all(|i| v[i] + 1 == v[i] + 1)",
-        "Range.new(0, start).all(|i| v[i] == v[i])",
+        "(0..v.len()).all(|i| v[i - 1] == v[i - 1])",
+        "(0..v.len()).all(|i| v[i + 1] == v[i + 1])",
+        "(0..v.len()).all(|i| v[start] == v[start])",
+        "(0..v.len()).all(|i| other[i] == other[i])",
+        "(0..v.len()).all(|i| v[i] + 1 == v[i] + 1)",
+        "(0..start).all(|i| v[i] == v[i])",
     ] {
         let function = format!(
             "fn f(v: Vec<u64>, other: Vec<u64>, start: u64) -> bool

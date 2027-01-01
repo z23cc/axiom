@@ -260,7 +260,7 @@ const PLACES: &[(&str, &str)] = &[
     ("u16 vec lit", "let v: Vec<u16> = [65535 + x / 1000];"),
     (
         "u16 vec push",
-        "let mut v = Vec<u16>.new(); v.push(65535 + x / 1000);",
+        "let mut v: Vec<u16> = []; v.push(65535 + x / 1000);",
     ),
     (
         "u16 vec index",
@@ -269,7 +269,7 @@ const PLACES: &[(&str, &str)] = &[
     ("u32 vec lit", "let v: Vec<u32> = [4294967295 + x / 1000];"),
     (
         "u32 vec push",
-        "let mut v = Vec<u32>.new(); v.push(4294967295 + x / 1000);",
+        "let mut v: Vec<u32> = []; v.push(4294967295 + x / 1000);",
     ),
     (
         "u32 vec set",
@@ -302,7 +302,7 @@ const PLACES: &[(&str, &str)] = &[
     (
         "i32 vec push, negative",
         "let i: i64 = if x > 100 { -2147483649 } else { -2147483648 };
-         let mut v = Vec<i32>.new(); v.push(i);",
+         let mut v: Vec<i32> = []; v.push(i);",
     ),
     (
         "i32 vec index",

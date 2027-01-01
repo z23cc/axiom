@@ -51,6 +51,7 @@ pub struct OptStats {
 }
 
 impl OptStats {
+    #[allow(clippy::too_many_arguments)]
     pub fn record_ssa_counts(
         &mut self,
         phis_inserted: usize,

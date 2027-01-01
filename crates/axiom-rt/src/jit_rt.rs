@@ -428,6 +428,11 @@ pub fn format_f64(value: f64) -> String {
 /// The JIT owns the buffer of the code until this returns.
 /// The C invocation drains child tasks before returning. The caller
 /// can then unmap its code on both the success and error paths.
+///
+/// # Safety
+/// `code` must point to valid, executable machine code using the C ABI
+/// signature `extern "C" fn(*mut c_void) -> u64` that remains mapped for
+/// the duration of this call.
 pub unsafe fn run_code(code: *const c_void) -> Result<u64, JitError> {
     unsafe {
         let entry = std::mem::transmute::<*const c_void, extern "C" fn(*mut c_void) -> u64>(code);

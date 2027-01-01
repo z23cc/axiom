@@ -116,7 +116,7 @@ fn external_references_and_control_flow_keep_the_original_scope() {
         "if k > 0 { break; }",
         "other.push(v[0]);",
         "total += read(v);",
-        "let mut second = Vec.new(); second = v;",
+        "let mut second: Vec<u64> = []; second = v;",
     ] {
         let source = format!(
             "module scratch
@@ -150,7 +150,7 @@ fn instrumentation_observes_the_original_scope() {
             fn observer() -> u64 {{ {read} 0 }}
             fn main() -> u64 {{
                 arena {{
-                    for k in 0..3 {{ let mut v = Vec.new(); v.push(k); }}
+                    for k in 0..3 {{ let mut v: Vec<u64> = []; v.push(k); }}
                 }}
                 observer()
             }}"
@@ -199,16 +199,16 @@ fn reserve_each_destination_once_for_the_exact_number_of_pushes() {
 #[test]
 fn avoid_speculation_when_the_fill_or_size_is_unknown_or_excessive() {
     for body in [
-        "let mut v = Vec.new(); for i in 2..18 { v.push(i); }",
-        "let mut v = Vec.new(); for i in 30..20 { v.push(i); }",
-        "let mut v = Vec.new(); for i in 0..1048577 { v.push(i); }",
-        "let mut v = Vec.new(); for i in 0..524289 { v.push(i); v.push(i); }",
-        "let mut v = Vec.new(); let mut w = Vec.new(); for i in 0..524289 { v.push(i); w.push(i); }",
-        "let mut v = Vec.new(); v.push(1); let mut w = Vec.new(); for i in 0..20 { v.push(i); w.push(i); }",
-        "let mut v = Vec.new(); for i in 0..20 { if i > 5 { break; } v.push(i); }",
-        "let mut n = 50; let mut v = Vec.new(); for i in 0..n { v.push(i); }",
-        "let mut v = Vec.new(); let mut i = 0; while i < 30 { v.push(i); i += 2; }",
-        "let mut v = Vec.new(); let mut i = 0; while i < 30 { v.push(i); i += 1; v.push(i); }",
+        "let mut v: Vec<u64> = []; for i in 2..18 { v.push(i); }",
+        "let mut v: Vec<u64> = []; for i in 30..20 { v.push(i); }",
+        "let mut v: Vec<u64> = []; for i in 0..1048577 { v.push(i); }",
+        "let mut v: Vec<u64> = []; for i in 0..524289 { v.push(i); v.push(i); }",
+        "let mut v: Vec<u64> = []; let mut w: Vec<u64> = []; for i in 0..524289 { v.push(i); w.push(i); }",
+        "let mut v: Vec<u64> = []; v.push(1); let mut w: Vec<u64> = []; for i in 0..20 { v.push(i); w.push(i); }",
+        "let mut v: Vec<u64> = []; for i in 0..20 { if i > 5 { break; } v.push(i); }",
+        "let mut n = 50; let mut v: Vec<u64> = []; for i in 0..n { v.push(i); }",
+        "let mut v: Vec<u64> = []; let mut i = 0; while i < 30 { v.push(i); i += 2; }",
+        "let mut v: Vec<u64> = []; let mut i = 0; while i < 30 { v.push(i); i += 1; v.push(i); }",
     ] {
         assert_eq!(specialized(body).0, 0, "{body}");
     }
@@ -335,19 +335,19 @@ fn scalar_builtins_in_a_long_loop_keep_the_function_arena() {
     use axiom::ast::{Item, Stmt};
     for (container, step) in [
         (
-            "let mut v = Vec.new(); v.push(1);",
+            "let mut v: Vec<u64> = []; v.push(1);",
             "if v.contains(i) { n += 1; }",
         ),
         (
-            "let mut v = Vec.new();",
+            "let mut v: Vec<u64> = [];",
             "v.push(i); n += v.pop().unwrap_or(0);",
         ),
         (
             "let mut m = Map<u64, u64>.new();",
-            "m.set(i, i); if m.remove(i) { n += 1; }",
+            "m[i] = i; if m.remove(i) { n += 1; }",
         ),
         (
-            "let mut v = Vec.new(); v.push(1);",
+            "let mut v: Vec<u64> = []; v.push(1);",
             "n += U64.from_bits(I64.from_bits(v.wrapping_sum()));",
         ),
     ] {
