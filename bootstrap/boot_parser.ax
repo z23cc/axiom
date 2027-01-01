@@ -1068,17 +1068,51 @@ fn parse_assignment(target: u64) -> u64
     new_node(11, name, target, 0, value)
 }
 
-fn parse_enum_match(tok: u64, cond: u64) -> u64
+fn parse_pattern() -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
+{
+    let k = peek_k();
+    let tok = State[0].pos;
+    let pattern = new_node(212, tok, 0, 0, 0);
+    if eat(27) {
+        return pattern;
+    }
+    if k == 9 || k == 10 {
+        let _b = bump();
+        AstNodes[pattern].a = 10 - k;
+        AstNodes[pattern].c = 3;
+        return pattern;
+    }
+    if k == 21 || k == 41 {
+        AstNodes[pattern].c = 1;
+        if eat(41) {
+            AstNodes[pattern].c = 2;
+        }
+        AstNodes[pattern].a = Tokens[expect(21, "an integer")].int_val;
+        return pattern;
+    }
+    let _name = expect(20, "a pattern");
+    let _dot = expect(38, "`.`");
+    AstNodes[pattern].b = expect(20, "a variant name");
+    AstNodes[pattern].c = 4;
+    pattern
+}
+
+// The checker knows the type of the subject, so it compares the patterns with it.
+fn parse_arms(tok: u64, subject: u64) -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
     let mut head: u64 = 0;
     let mut tail: u64 = 0;
     while peek_k() != 33 {
-        let name = expect(20, "an enum name");
-        let _dot = expect(38, "`.`");
-        let variant = expect(20, "a variant name");
+        let first = State[0].pos;
+        let patterns = append_item(0, parse_pattern());
+        let mut last = patterns;
+        while eat(47) {
+            last = append_item(last, parse_pattern());
+        }
         let _arrow = expect(48, "`=>`");
-        tail = append_item(tail, new_node(63, name, variant, parse_expr(), 0));
+        tail = append_item(tail, new_node(211, first, parse_expr(), patterns, 0));
         if head == 0 {
             head = tail;
         }
@@ -1087,10 +1121,10 @@ fn parse_enum_match(tok: u64, cond: u64) -> u64
         }
     }
     let _rb = bump();
-    if peek_k() != 33 {
-        refuse(tok, "only a function-tail `match` is in the self-hosted subset");
+    if head == 0 {
+        refuse(tok, "a `match` needs at least one arm");
     }
-    new_node(62, tok, cond, head, 0)
+    new_node(210, tok, subject, head, 0)
 }
 
 // Like an if expression, b is the true (Some) arm and c the false (None) arm.
@@ -1190,7 +1224,6 @@ fn parse_result_match(tok: u64, cond: u64) -> u64
     nid
 }
 
-// Option and Result matches are values. Bool and enum matches lower to tail statements.
 fn parse_match() -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
@@ -1205,39 +1238,60 @@ fn parse_match() -> u64
         if tok_is(first, "Some") || tok_is(first, "None") || (tok_is(first, "Option") && Tokens[first + 1].kind == 62) {
             return parse_option_match(tok, cond);
         }
-        return parse_enum_match(tok, cond);
     }
-    let mut then_blk: u64 = 0;
-    let mut else_blk: u64 = 0;
-    while peek_k() != 33 {
-        let k = peek_k();
-        if k != 9 && k != 10 {
-            refuse(tok, "`match` is not in the self-hosted subset except with explicit bool, enum or Option arms");
-        }
-        let arm = bump();
-        if (k == 9 && then_blk != 0) || (k == 10 && else_blk != 0) {
-            refuse_name(arm, "duplicate bool match arm ", "");
-        }
-        let _arrow = expect(48, "`=>`");
-        let ret = new_node(12, arm, parse_expr(), 0, 0);
-        let blk = new_node(20, arm, append_item(0, ret), 0, 0);
-        if k == 9 {
-            then_blk = blk;
-        } else {
-            else_blk = blk;
-        }
-        if peek_k() != 33 {
-            let _c = expect(34, "`,` or `}`");
-        }
+    parse_arms(tok, cond)
+}
+
+// The prover reads a function-tail match with the arms `true` and `false` as an `if`.
+// Returns the match itself if it has another form.
+fn tail_bool_match(nid: u64) -> u64
+    uses { AstNodes, ListItems }
+{
+    let first = AstNodes[nid].b;
+    if AstNodes[nid].kind != 210 || ListItems[first].next == 0 || ListItems[ListItems[first].next].next != 0 {
+        return nid;
     }
-    let _rb = bump();
-    if then_blk == 0 || else_blk == 0 {
-        refuse(tok, "non-exhaustive bool match: expected both `true` and `false` arms");
+    let one = ListItems[first].node_id;
+    let two = ListItems[ListItems[first].next].node_id;
+    let p = AstNodes[one].b;
+    let q = AstNodes[two].b;
+    let yes = ListItems[p].node_id;
+    let no = ListItems[q].node_id;
+    if ListItems[p].next != 0 || ListItems[q].next != 0 || AstNodes[yes].c != 3 || AstNodes[no].c != 3
+        || AstNodes[yes].a == AstNodes[no].a {
+        return nid;
     }
-    if peek_k() != 33 {
-        refuse(tok, "only a function-tail `match` is in the self-hosted subset");
+    let mut then_arm = one;
+    let mut else_arm = two;
+    if AstNodes[yes].a == 0 {
+        then_arm = two;
+        else_arm = one;
     }
-    new_node(13, tok, cond, then_blk, else_blk)
+    let then_blk = return_arm(then_arm);
+    let else_blk = return_arm(else_arm);
+    drop_arm(one, yes);
+    drop_arm(two, no);
+    AstNodes[nid].kind = 13;
+    AstNodes[nid].b = then_blk;
+    AstNodes[nid].c = else_blk;
+    nid
+}
+
+fn return_arm(arm: u64) -> u64
+    uses { AstNodes, ListItems }
+{
+    let tok = AstNodes[arm].tok;
+    let ret = new_node(12, tok, AstNodes[arm].a, 0, 0);
+    new_node(20, tok, append_item(0, ret), 0, 0)
+}
+
+// Both nodes stay in the table, and the prover and each backend look at every node.
+fn drop_arm(arm: u64, pattern: u64)
+    uses { AstNodes }
+{
+    AstNodes[arm].kind = 9;
+    AstNodes[arm].a = 0;
+    AstNodes[pattern].kind = 9;
 }
 
 fn parse_conditions() -> u64
@@ -1356,7 +1410,7 @@ fn parse_block(fn_ret: u64) -> u64
         } else {
             let e = parse_expr();
             let nk = peek_k();
-            if k == 26 && fn_ret != 0 && (AstNodes[e].kind == 13 || AstNodes[e].kind == 62) {
+            if k == 26 && fn_ret > 1 && nk == 33 && AstNodes[tail_bool_match(e)].kind == 13 {
                 stmt = e;
             } else if nk >= 50 && nk <= 55 {
                 stmt = parse_assignment(e);
@@ -1365,6 +1419,9 @@ fn parse_block(fn_ret: u64) -> u64
             } else {
                 let _sc = expect(36, "`;` or `}`");
                 stmt = new_node(15, tok, e, 0, 0);
+                if AstNodes[e].kind == 210 {
+                    AstNodes[e].d = 1;
+                }
             }
         }
         if stmt != 0 {
@@ -1587,10 +1644,13 @@ fn add_param(name: u64, ty: u64, count: u64)
 fn parse_value_type(self_ty: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
 {
-    if is_struct_type(self_ty) && peek_k() == 20 && is_struct_type(type_code(State[0].pos)) {
-        return type_code(bump());
+    let mut free_fn = self_ty == 0;
+    if is_struct_type(self_ty) && peek_k() == 20 {
+        let tok = State[0].pos;
+        let ty = type_code(tok);
+        free_fn = is_struct_type(ty) || is_enum_type(ty) || tok_is(tok, "Option") || tok_is(tok, "Result");
     }
-    parse_signature_type(self_ty == 0)
+    parse_signature_type(free_fn)
 }
 
 fn parse_param_type(self_ty: u64) -> u64
