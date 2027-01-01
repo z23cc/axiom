@@ -1036,6 +1036,11 @@ fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
         if shorthand::is_demanding(e) {
             out.insert(NEEDS_DESUGAR.into());
         }
+        if shorthand::outside_read(e).is_some() {
+            need_enum("Option", out);
+            out.insert(NEEDS_DESUGAR.into());
+            out.insert(format!(".{method}"));
+        }
         if let Some(method) = option_read(method) {
             need_enum("Option", out);
             out.insert(NEEDS_DESUGAR.into());

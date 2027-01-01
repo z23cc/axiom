@@ -398,8 +398,8 @@ fn the_native_engines_check_each_place() {
     let program = |places: &[(&str, &str)]| {
         let mut source = functions(places, LATE);
         source += "fn main() -> u64 uses { T, Console, Io } {
-            let place = Str.parse_u64_at(Io.env(\"PLACE\"), 0);
-            let x = Str.parse_u64_at(Io.env(\"X\"), 0);\n";
+            let place = Io.env(\"PLACE\").unwrap_or(\"\").parse_u64().unwrap_or(0);
+            let x = Io.env(\"X\").unwrap_or(\"\").parse_u64().unwrap_or(0);\n";
         for nth in 0..places.len() {
             source += &format!("if place == {nth} {{ place{nth}(x); }}\n");
         }

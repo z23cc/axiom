@@ -331,7 +331,7 @@ fn bad_caller() -> Port {
     // 2. Zero-Trust `Fs.read_text` + `Json.get_str`: MUST reject untrusted sink without `sanitize(...)`!
     let tainted_fs = r#"module bad_fs
 fn leak(p: str) uses { Fs, AuditLog } {
-    let raw = Fs.read_text(p);
+    let raw = Fs.read_text(p).unwrap_or("");
     let _id = AuditLog.record(raw);
 }
 "#;
@@ -355,7 +355,7 @@ fn main() -> u64 uses {{ Fs }} {{
     let p = "{}";
     let payload = Str.concat("{{\"port\": ", "8080}}");
     let wrote = Fs.write_text(p, payload);
-    let raw = sanitize(Fs.read_text(p));
+    let raw = sanitize(Fs.read_text(p).unwrap_or(""));
     let has_port = raw.contains("8080");
     let port_num = sanitize(Json.get_u64(raw, "port"));
     if wrote && has_port {{

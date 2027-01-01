@@ -439,7 +439,7 @@ pub(super) fn emit_module(
     header.push_str("declare i64 @axiom_clock_now()\n");
     header.push_str("declare i64 @axiom_rand_next_u64()\n");
     header.push_str("declare i64 @axiom_rand_range(i64, i64)\n");
-    header.push_str("declare ptr @axiom_fs_read_text(ptr)\n");
+    header.push_str("declare noalias ptr @axiom_fs_find_text(ptr)\n");
     header.push_str("declare i64 @axiom_fs_write_text(ptr, ptr)\n");
     header.push_str("declare noalias ptr @axiom_vec_new()\n");
     header.push_str("declare noalias ptr @axiom_vec_zeroed(i64)\n");
@@ -517,7 +517,7 @@ pub(super) fn emit_module(
     header.push_str("declare void @axiom_program_end()\n");
     header.push_str("declare i64 @axiom_io_argc()\n");
     header.push_str("declare ptr @axiom_io_arg(i64)\n");
-    header.push_str("declare ptr @axiom_io_env(ptr)\n");
+    header.push_str("declare noalias ptr @axiom_io_find_env(ptr)\n");
     header.push_str("declare void @axiom_io_exit(i64)\n");
     header.push_str("declare ptr @axiom_io_read_file(ptr)\n");
     header.push_str("declare ptr @axiom_io_read_sibling(ptr, ptr, i64, i64)\n");

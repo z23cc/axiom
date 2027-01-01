@@ -521,7 +521,7 @@ fn sim_and_fuzz_give_a_contract_the_same_verdict() {
         // Every case has its own world.
         (
             r#"fn f(x: u64) -> bool uses { Fs } ensures |r| { r } {
-                 let fresh = Fs.read_text("/slot") == "";
+                 let fresh = Fs.read_text("/slot").is_none();
                  let _ok = Fs.write_text("/slot", "seen");
                  fresh
              }"#,
@@ -529,7 +529,7 @@ fn sim_and_fuzz_give_a_contract_the_same_verdict() {
         ),
         (
             r#"fn f(x: u64) -> u64 uses { Fs } ensures |r| { r == 0 } {
-                 let text = sanitize(Fs.read_text("count.txt"));
+                 let text = sanitize(Fs.read_text("count.txt").unwrap_or(""));
                  Fs.write_text("count.txt", f"{text}x");
                  text.len()
              }"#,
@@ -566,7 +566,7 @@ fn sim_and_fuzz_give_a_contract_the_same_verdict() {
             None,
         ),
         (
-            r#"fn f(x: u64) -> str uses { Io } ensures |r| { r == "" } { Io.env("TMPDIR") }"#,
+            r#"fn f(x: u64) -> bool uses { Io } ensures |r| { r } { Io.env("TMPDIR").is_none() }"#,
             None,
         ),
     ] {

@@ -574,7 +574,7 @@ fn virtual_fs_hal_and_jit_sim_and_jit_test_runner() {
             r#"module vfs_dst
 fn main() -> u64 uses {{ Fs }} {{
     let ok: bool = Fs.write_text("{vfs_path}", "deterministic");
-    let got: str = sanitize(Fs.read_text("{vfs_path}"));
+    let got: str = sanitize(Fs.read_text("{vfs_path}").unwrap_or(""));
     if ok && got == "deterministic" {{ 42 }} else {{ 0 }}
 }}
 "#

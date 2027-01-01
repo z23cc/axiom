@@ -555,15 +555,19 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             ("Clock", "monotonic_ns") => {
                 Some(self.emit_rt("axiom_time_now_ns", &[], TypeExpr::U64, span))
             }
-            ("Fs", "read_text") => {
-                Some(self.emit_rt("axiom_fs_read_text", &eval_args, TypeExpr::Str, span))
+            ("Fs", "__read_text") | ("Io", "__env") => {
+                let callee = match receiver {
+                    "Fs" => "axiom_fs_find_text",
+                    _ => "axiom_io_find_env",
+                };
+                let texts = TypeExpr::Named("Vec<str>".into());
+                Some(self.emit_rt(callee, &eval_args, texts, span))
             }
             ("Fs", "write_text") => {
                 Some(self.emit_rt_bool_i64("axiom_fs_write_text", &eval_args, span))
             }
             ("Io", "argc") => Some(self.emit_rt("axiom_io_argc", &[], TypeExpr::U64, span)),
             ("Io", "arg") => Some(self.emit_rt("axiom_io_arg", &eval_args, TypeExpr::Str, span)),
-            ("Io", "env") => Some(self.emit_rt("axiom_io_env", &eval_args, TypeExpr::Str, span)),
             ("Io", "exit") => Some(self.emit_rt("axiom_io_exit", &eval_args, TypeExpr::Unit, span)),
             ("Io", "read_file") => {
                 Some(self.emit_rt("axiom_io_read_file", &eval_args, TypeExpr::Str, span))

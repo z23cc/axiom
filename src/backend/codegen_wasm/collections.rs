@@ -80,6 +80,10 @@ pub(super) enum RtHelper {
     WasiEnv,
     WasiExit,
     WasiFsRead,
+    /// A `Vec<str>` with the text, or an empty one for 0.
+    FoundText,
+    /// The text, or an empty one for 0.
+    FoundOrEmpty,
     WasiFsWrite,
     StrAlloc,
     StrCopy,
@@ -178,9 +182,11 @@ impl RtHelper {
             | RtHelper::WasiClockNs
             | RtHelper::WasiClockMs
             | RtHelper::WasiRandU64 => (vec![], vec![VAL_I64]),
-            RtHelper::WasiArg | RtHelper::WasiEnv | RtHelper::WasiFsRead => {
-                (vec![VAL_I64], vec![VAL_I64])
-            }
+            RtHelper::WasiArg
+            | RtHelper::WasiEnv
+            | RtHelper::WasiFsRead
+            | RtHelper::FoundText
+            | RtHelper::FoundOrEmpty => (vec![VAL_I64], vec![VAL_I64]),
             RtHelper::WasiExit => (vec![VAL_I64], vec![]),
             RtHelper::WasiFsWrite => (vec![VAL_I64, VAL_I64], vec![VAL_I64]),
             RtHelper::StrAlloc | RtHelper::HostStrAlloc => (vec![VAL_I32], vec![VAL_I64]),
@@ -252,6 +258,8 @@ impl RtHelper {
             VecContainsStr => &[StrEqI32],
             StrJoin | StrToLower | StrToUpper => &[StrAlloc],
             StrSplit => &[VecNew, StrAlloc, VecPush],
+            FoundText => &[VecNew, VecPush],
+            FoundOrEmpty => &[StrAlloc],
             StrBufNew => &[StrBufWithCap],
             StrBufPushByte | StrBufPushStr | StrBufPushSlice => &[StrBufReserve],
             StrBufPushU64 => &[StrBufReserve, StrBufPushByte],
@@ -259,7 +267,7 @@ impl RtHelper {
             PrintEnd => &[ConsoleStr],
             WasiPrintEnd => &[StrBufPushByte],
             WasiArg | WasiEnv => &[Alloc, StrAlloc, Free],
-            WasiFsRead => &[Alloc, StrAlloc, StrBufWithCap, StrBufReserve, Free],
+            WasiFsRead => &[Alloc, StrBufWithCap, StrBufReserve, Free],
             MapNew => &[Alloc, AllocZero],
             MapGrow => &[Alloc, AllocZero, Free],
             MapSet => &[MapFind, MapGrow],
@@ -451,10 +459,13 @@ impl WasmRtHelpers {
                 self.idx(RtHelper::StrAlloc),
                 self.idx(RtHelper::Free),
             ),
+            RtHelper::FoundText => {
+                emit_found_text(self.idx(RtHelper::VecNew), self.idx(RtHelper::VecPush))
+            }
+            RtHelper::FoundOrEmpty => emit_found_or_empty(self.idx(RtHelper::StrAlloc)),
             RtHelper::WasiExit => emit_wasi_exit(),
             RtHelper::WasiFsRead => emit_wasi_fs_read(
                 self.idx(RtHelper::Alloc),
-                self.idx(RtHelper::StrAlloc),
                 self.idx(RtHelper::StrBufWithCap),
                 self.idx(RtHelper::StrBufReserve),
                 self.idx(RtHelper::Free),
@@ -3876,8 +3887,7 @@ fn emit_wasi_env(alloc_idx: u32, str_alloc_idx: u32, free_idx: u32) -> Vec<u8> {
     a.local_tee(1);
     a.i32_eqz();
     a.if_void();
-    a.i32_const(0);
-    a.call(str_alloc_idx);
+    a.i64_const(0);
     a.ret();
     a.end();
     a.local_get(1);
@@ -3893,8 +3903,7 @@ fn emit_wasi_env(alloc_idx: u32, str_alloc_idx: u32, free_idx: u32) -> Vec<u8> {
     a.local_tee(3); // cnt
     a.i32_eqz();
     a.if_void();
-    a.i32_const(0);
-    a.call(str_alloc_idx);
+    a.i64_const(0);
     a.ret();
     a.end();
     a.i32_const(4);
@@ -4042,8 +4051,7 @@ fn emit_wasi_env(alloc_idx: u32, str_alloc_idx: u32, free_idx: u32) -> Vec<u8> {
     a.end();
 
     free_blocks(&mut a);
-    a.i32_const(0);
-    a.call(str_alloc_idx);
+    a.i64_const(0);
     a.finish(&[
         VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32,
         VAL_I32, VAL_I32, VAL_I64,
@@ -4059,10 +4067,38 @@ fn emit_wasi_exit() -> Vec<u8> {
     a.finish(&[])
 }
 
-/// WASI preview1 (`path_open`=8, `fd_read`=9, `fd_close`=10): read file from preopen fd 3 -> `str`.
+fn emit_found_text(vec_new_idx: u32, vec_push_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    a.call(vec_new_idx);
+    a.local_set(1);
+    a.local_get(0);
+    a.i64_eqz();
+    a.i32_eqz();
+    a.if_void();
+    a.local_get(1);
+    a.local_get(0);
+    a.call(vec_push_idx);
+    a.end();
+    a.local_get(1);
+    a.finish(&[VAL_I64])
+}
+
+fn emit_found_or_empty(str_alloc_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    a.local_get(0);
+    a.i64_eqz();
+    a.if_void();
+    a.i32_const(0);
+    a.call(str_alloc_idx);
+    a.ret();
+    a.end();
+    a.local_get(0);
+    a.finish(&[])
+}
+
+/// WASI preview1 (`path_open`=8, `fd_read`=9, `fd_close`=10): read file from preopen fd 3 -> `str`, or 0.
 fn emit_wasi_fs_read(
     alloc_idx: u32,
-    str_alloc_idx: u32,
     strbuf_with_cap_idx: u32,
     strbuf_reserve_idx: u32,
     free_idx: u32,
@@ -4070,14 +4106,13 @@ fn emit_wasi_fs_read(
     let mut a = WasmAsm::new();
     // param: 0=path(i64)
     // locals: 1=pp(i32), 2=plen(i32), 3=fd(i32), 4=sb(i32), 5=chunk(i32), 6=nread(i32),
-    //         7=cur_len(i32), 8=sb_data(i32), 9=i(i32)
+    //         7=cur_len(i32), 8=sb_data(i32), 9=i(i32), 10=errno(i32)
     a.local_get(0);
     a.i32_wrap_i64();
     a.local_tee(1);
     a.i32_eqz();
     a.if_void();
-    a.i32_const(0);
-    a.call(str_alloc_idx);
+    a.i64_const(0);
     a.ret();
     a.end();
     a.local_get(1);
@@ -4097,9 +4132,8 @@ fn emit_wasi_fs_read(
     a.i32_const(0);
     a.i32_const(12);
     a.call(8);
-    a.if_void(); // errno != 0 -> ""
-    a.i32_const(0);
-    a.call(str_alloc_idx);
+    a.if_void(); // errno != 0 -> 0
+    a.i64_const(0);
     a.ret();
     a.end();
 
@@ -4131,7 +4165,8 @@ fn emit_wasi_fs_read(
     a.i32_const(1);
     a.i32_const(16);
     a.call(9);
-    a.br_if(1); // errno != 0 -> stop
+    a.local_tee(10); // errno
+    a.br_if(1);
     a.i32_const(16);
     a.i32_load(0);
     a.local_tee(6); // nread
@@ -4201,13 +4236,23 @@ fn emit_wasi_fs_read(
 
     a.local_get(5);
     a.call(free_idx);
+    a.local_get(10);
+    a.if_void();
+    a.local_get(4);
+    a.i32_load(0);
+    a.call(free_idx);
+    a.local_get(4);
+    a.call(free_idx);
+    a.i64_const(0);
+    a.ret();
+    a.end();
     a.local_get(4);
     a.i32_load(0); // the data of the buffer is the result, so only the header goes
     a.i64_extend_i32_u();
     a.local_get(4);
     a.call(free_idx);
     a.finish(&[
-        VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32,
+        VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32,
     ])
 }
 

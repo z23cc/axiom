@@ -4877,9 +4877,8 @@ fn run_lang_suite() -> u64 {
     let sub = v.slice(1, 4); // [20, 30, 40] -> sum 90
     let has_big: u64 = if sub.any(|x| x >= 40) { 10 } else { 0 };
     let all_pos: u64 = if sub.all(|x| x >= 20) { 10 } else { 0 };
-    let idx30 = sub.find(|x| x == 30); // 1
-    let idx99 = sub.find(|x| x == 99); // -1
-    let find_ok: u64 = if idx30 == 1 && idx99 == -1 { 10 } else { 0 };
+    let found_30 = sub.find(|x| x == 30).unwrap_or(0);
+    let find_ok: u64 = if found_30 == 30 && sub.find(|x| x == 99).is_none() { 10 } else { 0 };
 
     let mut mp = Map<u64, u64>.new();
     mp[1] = 77;
@@ -5039,13 +5038,15 @@ fn simd_filter_map_fold(n: u64) -> u64 {
 }
 
 fn main() -> u64 uses { Io, Fs } {
-    let env_v = Io.env("AXIOM_W17_ENV");
-    let miss_v = Io.env("AXIOM_W17_MISSING");
-    let ok_env: u64 = if env_v == "ok-wasi" && miss_v.len() == 0 { 100 } else { 0 };
+    let env_v = Io.env("AXIOM_W17_ENV").unwrap_or("");
+    let no_value = match Io.env("AXIOM_W17_EMPTY") { Some(v) => v.len() == 0, None => false };
+    let ok_env: u64 = if env_v == "ok-wasi" && no_value && Io.env("AXIOM_W17_MISSING").is_none() { 100 } else { 0 };
     let wrote = Fs.write_text("w17.txt", "wasi2-live-io");
-    let r1 = Fs.read_text("w17.txt");
+    let r1 = Fs.read_text("w17.txt").unwrap_or("");
     let r2 = Io.read_file("w17.txt");
-    let ok_fs: u64 = if wrote && r1 == "wasi2-live-io" && r2 == r1 { 27 } else { 0 };
+    let missing = Fs.read_text("w17_missing.txt").is_none() && Io.read_file("w17_missing.txt") == "";
+    let empty = Fs.write_text("w17_empty.txt", "") && Fs.read_text("w17_empty.txt").is_some();
+    let ok_fs: u64 = if wrote && r1 == "wasi2-live-io" && r2 == r1 && missing && empty { 27 } else { 0 };
     simd_filter_map_fold(100) + simd_filter_map_fold(101) + ok_env + ok_fs
 }
 "#;
@@ -5074,7 +5075,7 @@ fn main() -> u64 uses { Io, Fs } {
                 .args([
                     "-e",
                     &format!(
-                        "const fs=require('fs'),{{WASI}}=require('node:wasi'); const w=new WASI({{version:'preview1',args:['prog'],env:{{AXIOM_W17_ENV:'ok-wasi'}},preopens:{{'.':{:?}}},returnOnExit:true}}); const inst=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync({:?})), w.getImportObject()); const ec=w.start(inst); console.log('EC='+ec);",
+                        "const fs=require('fs'),{{WASI}}=require('node:wasi'); const w=new WASI({{version:'preview1',args:['prog'],env:{{AXIOM_W17_ENV:'ok-wasi',AXIOM_W17_EMPTY:''}},preopens:{{'.':{:?}}},returnOnExit:true}}); const inst=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync({:?})), w.getImportObject()); const ec=w.start(inst); console.log('EC='+ec);",
                         wasi_dir, wasi_wasm
                     ),
                 ])

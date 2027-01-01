@@ -482,13 +482,39 @@ fn a_text_keeps_bytes_that_are_not_utf_8() {
         engines::agree(&on_bytes(body), value);
     }
     for body in [
-        "let s = sanitize(Fs.read_text(\"bytes.txt\"));
+        "let s = sanitize(Fs.read_text(\"bytes.txt\").unwrap_or(\"\"));
          s.len() * 1000000 + s.byte_at_or(0, 0) * 1000 + s.byte_at_or(1, 0)",
         "bytes(Io.read_file(\"bytes.txt\")) + 2000000",
     ] {
         let write = "Fs.write_text(\"bytes.txt\", of(255, 128));";
         runs(&on_bytes(&format!("{write} {body}")), ALL, "2255128");
     }
+}
+
+#[test]
+fn a_missing_file_and_variable_are_none_and_an_empty_file_is_a_text() {
+    let source = r#"module m
+        fn of(path: str) -> u64 uses { Fs } {
+            match Fs.read_text(path) { Some(text) => sanitize(text).len() + 1, None => 0 }
+        }
+        fn main() -> u64 uses { Fs, Io } {
+            let wrote = Fs.write_text("empty.txt", "") && Fs.write_text("two.txt", "ab");
+            let files = of("empty.txt") * 100 + of("two.txt") * 10 + of("missing.txt") + of(".");
+            let path = Io.env("PATH").map(|text| text.len() > 0).unwrap_or(false);
+            if wrote && path && Io.env("AXIOM_NOT_SET").is_none() { files } else { 0 }
+        }"#;
+    runs(source, ALL, "130");
+    engines::no_check(
+        "module m fn f() -> bool { Fs.read_text(\"x\").is_some() }",
+        "UNDECLARED_EFFECT",
+        "calling 'Fs.read_text' requires effect 'Fs'",
+    );
+    engines::no_check(
+        "module m fn g(s: str) -> u64 { s.len() }
+         fn f() -> u64 uses { Fs } { g(Fs.read_text(\"x\").unwrap_or(\"\")) }",
+        "INFO_FLOW_TAINTED_SINK",
+        "'s'",
+    );
 }
 
 #[test]

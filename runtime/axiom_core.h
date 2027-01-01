@@ -209,6 +209,7 @@ typedef struct {
     uint64_t (*now_ns)(void* ctx);
     uint64_t (*clock_now)(void* ctx);
     uint64_t (*rand_u64)(void* ctx);
+    // NULL for a file that cannot be read.
     const char* (*fs_read_text)(void* ctx, const char* path);
     uint64_t (*fs_write_text)(void* ctx, const char* path, const char* content);
     uint64_t (*net_http_serve_bg)(void* ctx, uint64_t port, const char* body);
@@ -226,6 +227,8 @@ uint64_t axiom_rand_next_u64(void);
 uint64_t axiom_rand_range(uint64_t lo, uint64_t hi);
 uint64_t ax_rand_pick(uint64_t word, uint64_t lo, uint64_t hi);
 const char* axiom_fs_read_text(const char* path);
+void* axiom_fs_find_text(const char* path);
+void* ax_found_text(const char* text);
 uint64_t axiom_fs_write_text(const char* path, const char* content);
 
 // Children keep their parents alive. Cancellation is permanent and travels down the tree.

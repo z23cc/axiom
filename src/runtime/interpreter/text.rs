@@ -156,8 +156,8 @@ impl Value {
 }
 
 /// The bytes of a file, or nothing if it cannot be read.
-pub(super) fn read_file(path: &Path) -> Text {
-    Text::new(&std::fs::read(path).unwrap_or_default())
+pub(super) fn read_file(path: &Path) -> Option<Text> {
+    std::fs::read(path).ok().map(|bytes| Text::new(&bytes))
 }
 
 /// `bytes[start..end]`, as far as `bytes` has it.

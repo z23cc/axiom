@@ -86,6 +86,31 @@ pub(crate) fn is_demanding(e: &Expr) -> bool {
         if receiver == "Str" && demand(method).is_some())
 }
 
+/// The functions of `std_result` that read something outside that can be missing, each with the
+/// module and the name that a program calls.
+const OUTSIDE: [(&str, &str, &str); 2] = [
+    ("__axiom_fs_read_text", "Fs", "read_text"),
+    ("__axiom_io_env", "Io", "env"),
+];
+
+/// What a program calls for the function `callee` of `OUTSIDE`.
+pub(crate) fn outside_source(callee: &str) -> Option<String> {
+    let found = OUTSIDE.iter().find(|(name, ..)| *name == callee)?;
+    Some(format!("{}.{}", found.1, found.2))
+}
+
+/// The function of `OUTSIDE` for the call `e`.
+pub(crate) fn outside_read(e: &Expr) -> Option<&'static str> {
+    let Expr::MethodCall {
+        receiver, method, ..
+    } = e
+    else {
+        return None;
+    };
+    let is_it = |of: &&(&str, &str, &str)| (of.1, of.2) == (receiver, method);
+    OUTSIDE.iter().find(is_it).map(|found| found.0)
+}
+
 /// The function of `std_result` that a text method of the name `method` needs.
 pub(crate) fn helper_of(method: &str) -> Option<&'static str> {
     match target(method)? {
@@ -127,6 +152,29 @@ impl Desugar<'_> {
             && receiver == "Str"
         {
             self.check_literal(method, args);
+        }
+    }
+
+    /// Replaces the call `e` of `outside_read`. The checker reports a wrong number of arguments of
+    /// the call as it is written.
+    pub(super) fn read_outside(&mut self, e: &mut Expr) {
+        let Some(callee) = outside_read(e).filter(|name| self.decls.fns.contains_key(*name)) else {
+            return;
+        };
+        if let Expr::MethodCall {
+            receiver,
+            args,
+            span,
+            ..
+        } = e
+            && args.len() == 1
+            && self.in_scope(receiver).is_none()
+        {
+            *e = Expr::Call {
+                callee: callee.into(),
+                args: std::mem::take(args),
+                span: *span,
+            };
         }
     }
 

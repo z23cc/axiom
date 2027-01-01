@@ -176,9 +176,9 @@ impl<'a> Interpreter<'a> {
             })?;
         }
         match (receiver, method) {
-            ("Fs", "read_text") => {
-                let path = arg_text(&eval_args, 0);
-                self.world.read_file(&path).map(Value::Str)
+            ("Fs", "__read_text") => {
+                let text = self.world.find_file(&arg_text(&eval_args, 0))?;
+                self.world.found_text(text)
             }
             ("Fs", "write_text") => {
                 let (path, text) = (arg_text(&eval_args, 0), arg_text(&eval_args, 1));
@@ -190,9 +190,9 @@ impl<'a> Interpreter<'a> {
                 let arg = self.world.cli_args.get(idx).cloned();
                 Ok(Value::Str(arg.unwrap_or_default().into()))
             }
-            ("Io", "env") => {
-                let name = arg_text(&eval_args, 0);
-                Ok(Value::Str(self.world.outside.env(&name)))
+            ("Io", "__env") => {
+                let value = self.world.outside.env(&arg_text(&eval_args, 0));
+                self.world.found_text(value)
             }
             ("Io", "exit") => {
                 let code = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0);

@@ -137,13 +137,17 @@ fn is_offered(op: &Op, owner: &str, family: &str) -> bool {
     if !op.module && family == "Vec" && op.name == "wrapping_sum" {
         return word_vec_elem(owner).is_some_and(|ty| ty.is_numeric());
     }
-    !op.name.starts_with("__") && (!op.module || owner == family || op.ret == family)
+    let of_the_library = op.name.starts_with("__") && !op.module;
+    !of_the_library && (!op.module || owner == family || op.ret == family)
 }
 
 pub fn methods(owner: &str, module: bool) -> impl Iterator<Item = &'static Op> + '_ {
     let family = family(owner, module);
     OPS.iter().filter(move |op| {
-        op.module == module && op.owner == family && is_offered(op, owner, family)
+        op.module == module
+            && op.owner == family
+            && !op.name.starts_with("__")
+            && is_offered(op, owner, family)
     })
 }
 
@@ -223,7 +227,8 @@ pub const OPS: &[Op] = &[
     op!(module "Clock", "unix_seconds", [], "u64", "Clock", false, "Read the seconds since 1970-01-01 in UTC."),
     op!(module "Clock", "monotonic_us", [], "u64", "Clock", false, "Read microseconds since an unspecified start. They never go back."),
     op!(module "Console", "print", ["..."], "unit", "Console", false, "Print a line of space-separated values."),
-    op!(module "Fs", "read_text", ["str"], "Tainted<str>", "Fs", false, "Read a text file as untrusted input."),
+    op!(module "Fs", "read_text", ["str"], "Option<Tainted<str>>", "Fs", false, "Read a text file as untrusted input, or return `None` if it cannot be read."),
+    op!(module "Fs", "__read_text", ["str"], "Vec<str>", "Fs", false, "The text of a file, if it can be read, for `__axiom_fs_read_text`."),
     op!(module "Fs", "write_text", ["str", "str"], "bool", "Fs", false, "Write text to a file and report success."),
     op!(module "Gpu", "matmul_f32", ["u64"], "f64", "Gpu", false, "Return the checksum of a square FP32 matrix product."),
     op!(module "Gpu", "matmul_f16", ["u64"], "f64", "Gpu", false, "Return the checksum of a square FP16 matrix product."),
@@ -238,7 +243,8 @@ pub const OPS: &[Op] = &[
     op!(module "I64", "from_bits", ["u64"], "i64", "", false, "Reinterpret unsigned bits as a signed integer."),
     op!(module "Io", "argc", [], "u64", "Io", false, "Count command-line arguments."),
     op!(module "Io", "arg", ["u64"], "str", "Io", false, "Read a command-line argument by index."),
-    op!(module "Io", "env", ["str"], "str", "Io", false, "Read an environment variable by name."),
+    op!(module "Io", "env", ["str"], "Option<str>", "Io", false, "Read an environment variable by name, or return `None` if it is not set."),
+    op!(module "Io", "__env", ["str"], "Vec<str>", "Io", false, "The value of a variable, if it is set, for `__axiom_io_env`."),
     op!(module "Io", "exit", ["u64"], "unit", "Io", false, "Request process exit with a status code."),
     op!(module "Io", "read_file", ["str"], "str", "Io", false, "Read a file into a string."),
     op!(module "Io", "read_sibling", ["str", "str", "u64", "u64"], "str", "Io", false, "Read a sibling .ax file named by a source offset and length."),

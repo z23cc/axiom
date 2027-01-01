@@ -33,6 +33,7 @@ impl VirtualWorld {
             return Ok(());
         };
         let owner = op.owner;
+        let method = method.trim_start_matches('_');
         if op.effect.is_empty() && owner != "Tensor" {
             return Ok(());
         }

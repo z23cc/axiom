@@ -29,15 +29,16 @@ fn response() -> bool uses { Net } {
 test "loopback" {
     assert(response());
     assert(Fs.write_text("/example", "one"));
-    assert(Fs.read_text("/example") == "one");
+    assert(Fs.read_text("/example").unwrap_or("") == "one");
 }
 ```
 
-* Paths are opaque keys, including absolute paths. Missing files and
-  `Io.env` return empty strings. The interpreter captures console lines.
+* Paths are opaque keys, including absolute paths. `Fs.read_text` of a
+  missing file and `Io.env` return `None`. The interpreter captures console
+  lines.
 * Each `Clock.unix_seconds` advances the seconds counter by one. The separate
-  high-resolution counter advances by 1,000 ns per `now_ns`, `now_ms` or
-  `elapsed_us` read, before conversion. No host sleep or clock is involved.
+  high-resolution counter advances by 1,000 ns per `monotonic_ns`,
+  `monotonic_ms` or `monotonic_us` read, before conversion. No host sleep or clock is involved.
 * HTTP serves fixed bodies by virtual port. Port zero allocates from 18080.
   GET and POST accept only `localhost`, `127.0.0.1`, `::1` and `[::1]`.
   Unbound ports return empty strings. No socket or DNS request is made.

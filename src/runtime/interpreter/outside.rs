@@ -28,8 +28,19 @@ pub(super) const BYTES_OF_A_STEP: usize = 4;
 
 impl VirtualWorld {
     pub(super) fn read_file(&mut self, path: &Text) -> Result<Text, RuntimeFault> {
+        Ok(self.find_file(path)?.unwrap_or_default())
+    }
+
+    /// The bytes of a file, if it can be read.
+    pub(super) fn find_file(&mut self, path: &Text) -> Result<Option<Text>, RuntimeFault> {
         self.spend(self.outside.file_size(path) / BYTES_OF_A_STEP)?;
         Ok(self.outside.read(path))
+    }
+
+    /// A list with `text`, if there is one.
+    pub(super) fn found_text(&mut self, text: Option<Text>) -> Result<Value, RuntimeFault> {
+        let texts: Vec<_> = text.into_iter().map(Value::Str).collect();
+        Ok(self.new_vec(Vector::holding(Elem::Str, &texts)?))
     }
 
     pub(super) fn write_file(&mut self, path: &Text, bytes: &[u8]) -> Result<Value, RuntimeFault> {
@@ -101,10 +112,10 @@ impl Outside {
         }
     }
 
-    /// The bytes of a file, or nothing if it cannot be read.
-    fn read(&self, path: &Text) -> Text {
+    /// The bytes of a file, if it can be read.
+    fn read(&self, path: &Text) -> Option<Text> {
         match self {
-            Outside::Virtual(sim) => sim.files.get(path).cloned().unwrap_or_default(),
+            Outside::Virtual(sim) => sim.files.get(path).cloned(),
             Outside::Real => read_file(path.path()),
         }
     }
@@ -148,12 +159,12 @@ impl Outside {
         result
     }
 
-    pub(super) fn env(&self, name: &Text) -> Text {
+    pub(super) fn env(&self, name: &Text) -> Option<Text> {
         match self {
-            Outside::Virtual(_) => Text::default(),
+            Outside::Virtual(_) => None,
             Outside::Real => {
-                let value = std::env::var_os(name.path()).unwrap_or_default();
-                Text::new(value.as_encoded_bytes())
+                let value = std::env::var_os(name.path())?;
+                Some(Text::new(value.as_encoded_bytes()))
             }
         }
     }

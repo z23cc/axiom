@@ -16,11 +16,11 @@ fn files(path: &std::path::Path) -> String {
         r#"module demo
         fn probe() -> bool uses {{ Net }} {{ false }}
         test "write" {{
-            assert(Fs.read_text("{path}") == "");
+            assert(Fs.read_text("{path}").is_none());
             assert(Fs.write_text("{path}", "virtual"));
-            assert(Fs.read_text("{path}") == "virtual");
+            assert(Fs.read_text("{path}").unwrap_or("") == "virtual");
         }}
-        test "fresh" {{ assert(Fs.read_text("{path}") == ""); }}
+        test "fresh" {{ assert(Fs.read_text("{path}").is_none()); }}
         "#,
         path = path.display()
     )

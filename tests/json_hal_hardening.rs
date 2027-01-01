@@ -449,7 +449,7 @@ fn parse_once(raw: str) -> u64 {
     42
 }
 fn main() -> u64 uses { Fs, Mem } {
-    let raw = sanitize(Fs.read_text("./large.json"));
+    let raw = sanitize(Fs.read_text("./large.json").unwrap_or(""));
     let before = Mem.live_allocs();
     let res = parse_once(raw);
     if Mem.live_allocs() != before { return 6; }

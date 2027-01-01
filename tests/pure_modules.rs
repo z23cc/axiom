@@ -183,7 +183,7 @@ fn the_predicate_of_a_type_is_not_a_part_of_the_function_before_it() {
     let result = check(
         "pure module app
         fn one(x: u64) -> u64 { 1 }
-        type Q = u64 where Fs.read_text(\"/etc/hosts\").len() > 0;
+        type Q = u64 where Fs.read_text(\"/etc/hosts\").is_some();
         fn main() -> u64 { one(1) }",
     );
     let errors = result.diagnostics.iter().filter(|d| d.severity == "ERROR");
