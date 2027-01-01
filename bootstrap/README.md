@@ -78,7 +78,11 @@ and checks them again in the proof of the function. It also has to prove that
 such a loop ends. This covers binary searches, linear scans and simple sums,
 including `examples/partition`, `examples/index_lookup/search.ax` and
 `examples/verification/auto_invariant_loop.ax`. An adjacent order in a
-precondition extends to all pairs by an induction that Z3 checks. Loops with
+precondition extends to all pairs by an induction that Z3 checks. For nested loops
+without invariants the verifier also tries what the outer loop knows, and an
+order with a gap at the element that the inner loop moves. This proves that the
+insertion sort in `examples/quantifiers/ordered_sort.ax` returns a sorted
+vector of the same length. Loops with
 `break` or `continue` have no proof.
 The inductive sum example must return 5050.
 
