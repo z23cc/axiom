@@ -1970,8 +1970,8 @@ fn work() -> u64 {
         v64.push(i);
         i += 1;
     }
-    // Check true u8 wrap/truncation on push(300) => 44
-    v8.push(300);
+    // Check true u8 wrap/truncation on a push of the calculated value 300 => 44
+    v8.push(i + 200);
     let popped_u8: u64 = v8.pop();
 
     // Check true IEEE-754 f32 precision rounding (1.0/3.0 as f32 != 1.0/3.0 as f64!)

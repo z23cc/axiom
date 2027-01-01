@@ -851,11 +851,11 @@ fn what_the_body_of_a_for_saves_outlives_the_container() {
         fn last() -> str { let mut t = \"\"; for b in texts() { t = b.as_str(); } t }";
     for (body, result) in [
         (
-            "let mut b = [9]; for r in rows() { b = r; } let z = [7, 7]; b[0] + b[1]",
+            "let mut b = [9]; for r in rows() { b = r.clone(); } let z = [7, 7]; b[0] + b[1]",
             "7",
         ),
         (
-            "let mut b = [9]; for r in rows() { b = r; break; } let z = [7, 7]; b[0] + b[1]",
+            "let mut b = [9]; for r in rows() { b = r.clone(); break; } let z = [7, 7]; b[0] + b[1]",
             "3",
         ),
         (
@@ -863,7 +863,7 @@ fn what_the_body_of_a_for_saves_outlives_the_container() {
             "7",
         ),
         (
-            "let mut b = text(\"\"); for r in texts() { b = r; } let z = text(\"zzz\"); b.len()",
+            "let mut b = text(\"\"); for r in texts() { b = r.clone(); } let z = text(\"zzz\"); b.len()",
             "3",
         ),
         (

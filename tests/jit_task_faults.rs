@@ -193,7 +193,7 @@ fn the_incremental_engine_agrees_with_the_interpreter() {
             42,
         ),
         (
-            "let from: i64 = -2; let to: u64 = 3; let mut n = 0; for i in from..to { n = n + 1; } n",
+            "let from: i64 = -2; let to: u64 = 3; let mut n = 0; for i in from..I64.from_bits(to) { n = n + 1; } n",
             5,
         ),
     ] {

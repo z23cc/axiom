@@ -115,10 +115,10 @@ fn arena_memory_cannot_be_kept_in_an_older_value() {
             "let mut v = [\"1\"]; arena { v.set(0, f\"{6}\"); } v.len()",
             "in 'v'",
         ),
-        // Another name for the same container.
+        // The container is still older than the arena under its new name.
         (
             "",
-            "let mut v = Vec<str>.new(); arena { let mut w = v; w.push(f\"{6}\"); } v.len()",
+            "let mut v = Vec<str>.new(); arena { let mut w = take v; w.push(f\"{6}\"); } 1",
             "in 'w'",
         ),
         (
@@ -197,8 +197,8 @@ fn arena_memory_cannot_be_shared_or_returned() {
         ),
         // The text of the error is in the arena.
         (
-            "fn bad(n: u64) -> Result<u64, str> { if n > 1 { return Err(f\"{n}\"); } Ok(n) }
-             fn f(n: u64) -> Result<u64, str> { let mut s = 0; arena { s = bad(n)?; } Ok(s) }",
+            "fn bad(n: u64) -> Result<u64, str> { if n > 1 { return new Result<u64, str>.Err { error: f\"{n}\" }; } new Result<u64, str>.Ok { value: n } }
+             fn f(n: u64) -> Result<u64, str> { let mut s = 0; arena { s = bad(n)?; } new Result<u64, str>.Ok { value: s } }",
             "match f(3) { Result<u64, str>.Ok as o => o.value, Result<u64, str>.Err as e => Str.to_u64(e.error) }",
             "f — cannot return arena-scoped value (str)",
         ),
@@ -256,7 +256,7 @@ fn a_call_cannot_keep_arena_memory() {
             shared,
         ),
         (
-            "fn keep(s: str, c: Channel<u64>) uses { Task } { spawn { c.send(s.parse_u64().unwrap_or(0)); } }",
+            "fn keep(s: str, c: Channel<u64>) uses { Task } { spawn { c.send(Str.to_u64(s)); } }",
             "let c = Channel<u64>.new(2); arena { keep(f\"{6}\", c); } c.recv()",
             shared,
         ),
@@ -306,12 +306,12 @@ fn a_closure_cannot_keep_arena_memory() {
         // The arena is in the function that runs the closure.
         (
             "table T { s: str }
-             fn each(n: u64, f: fn(u64) -> u64 uses { T }) -> u64 uses { T } { let mut t = 0; for i in 0..n { arena { t += f(i); } } t }",
+             fn each(n: u64, f: fn(u64) -> u64 uses { T }) -> u64 uses { T } { let mut t = 0; for i in 0..n { arena { t = t + f(i); } } t }",
             "each(4, |x| if true { T.insert(f\"{x}\"); 1 } else { 0 })",
             "in table 'T', which lives on after `arena { ... }` ('each' runs this closure in an arena",
         ),
         (
-            "fn fill(f: fn(u64) -> str) -> u64 { let mut v: Vec<str> = []; arena { v.push(f(1)); } v.len() }",
+            "fn fill(f: fn(u64) -> str) -> u64 { let mut v = Vec<str>.new(); arena { v.push(f(1)); } v.len() }",
             "fill(|x| f\"{x}\")",
             "fill — cannot store arena-scoped value (str) in 'v'",
         ),
@@ -364,13 +364,13 @@ fn what_does_not_point_into_the_arena_can_leave_it() {
         "struct P { a: u64, b: u64 }
          enum Opt { Som { v: str }, Non }
          fn mk() -> P { arena { let v = [4, 5]; return new P { a: v[0], b: v[1] }; } new P { a: 0, b: 0 } }
-         fn pick(a: str, b: str) -> str { if a.parse_u64().unwrap_or(0) > b.parse_u64().unwrap_or(0) { a } else { b } }
-         fn check(n: u64) -> Result<u64, str> { if n > 9 { return Err(\"404\"); } Ok(n) }
-         fn work(n: u64) -> Result<u64, str> { let mut s = 0; arena { s = check(n)?; } Ok(s) }
+         fn pick(a: str, b: str) -> str { if Str.to_u64(a) > Str.to_u64(b) { a } else { b } }
+         fn check(n: u64) -> Result<u64, str> { if n > 9 { return new Result<u64, str>.Err { error: \"404\" }; } new Result<u64, str>.Ok { value: n } }
+         fn work(n: u64) -> Result<u64, str> { let mut s = 0; arena { s = check(n)?; } new Result<u64, str>.Ok { value: s } }
          fn same<T>(x: T) -> T { x }
          struct R { s: str, n: u64 }
-         fn read(s: str) -> Result<u64, str> { Ok(s.parse_u64().unwrap_or(0)) }
-         fn look(m: Map<str, str>, k: str) -> str { m.get_or(k, \"\") }\n",
+         fn read(s: str) -> Result<u64, str> { new Result<u64, str>.Ok { value: Str.to_u64(s) } }
+         fn look(m: Map<str, str>, k: str) -> str { m.get(k) }\n",
         &[
             // Numbers.
             ("let mut n = 0; arena { let v = [1, 2, 3]; n = v.wrapping_sum(); } junk(); n", 6),
@@ -411,7 +411,7 @@ fn what_does_not_point_into_the_arena_can_leave_it() {
 #[test]
 fn a_closure_can_run_in_an_arena() {
     all_give(
-        "fn fill(n: u64, f: fn(u64) -> str) -> u64 { let mut v: Vec<str> = []; for i in 0..n { v.push(f(i + 10)); } let mut t = 0; for s in v { t = t * 100 + s.parse_u64().unwrap_or(0); } t }
+        "fn fill(n: u64, f: fn(u64) -> str) -> u64 { let mut v = Vec<str>.new(); for i in 0..n { v.push(f(i + 10)); } let mut t = 0; for s in v { t = t * 100 + Str.to_u64(s); } t }
          fn give(n: u64, f: fn(str) -> u64) -> u64 { let mut t = 0; for i in 0..n { arena { t = t * 100 + f(f\"{i + 10}\"); } } t }
          fn pick(b: bool, f: fn(u64) -> str) -> str { if b { f(1) } else { \"0\" } }
          fn inner(f: fn(u64) -> u64) -> u64 { f(1) }
@@ -443,22 +443,22 @@ fn automatic(source: &str) -> usize {
 
 #[test]
 fn an_automatic_arena_does_not_free_what_an_older_value_keeps() {
-    let fns = "fn put(mut v: Vec<str>, i: u64) { let mut w = v; w.push(f\"{i + 40}\"); }
-         fn put_all(mut v: Vec<str>, i: u64) -> u64 { let mut m = Map<u64, u64>.new(); m[i] = 40; let mut w = v; w.push(f\"{m.get_or(i, 0) + i}\"); w.len() }
+    let fns = "fn put(mut v: Vec<str>, i: u64) { v.push(f\"{i + 40}\"); }
+         fn put_all(mut v: Vec<str>, i: u64) -> u64 { let mut m = Map<u64, u64>.new(); m.set(i, 40); v.push(f\"{m.get(i) + i}\"); v.len() }
          fn add(mut v: Vec<str>, s: str) -> u64 { v.push(s); 1 }
-         fn each(n: u64, mut v: Vec<str>) -> u64 { let f = |x| add(mut v, f\"{x + 40}\"); let mut t = 0; for i in 0..n { let s = f\"{i}\"; t += f(s.parse_u64().unwrap_or(0)); } t }\n";
+         fn each(n: u64, mut v: Vec<str>) -> u64 { let f = |x| add(mut v, f\"{x + 40}\"); let mut t = 0; for i in 0..n { let s = f\"{i}\"; t = t + f(Str.to_u64(s)); } t }\n";
     let cases = [
-        // `w` is another name for the container.
+        // `w` has the container for a part of each round.
         (
-            "let mut v = [\"12\", \"13\"]; for i in 0..3 { let mut w = v; w[0] = f\"{i + 40}\"; } junk(); Str.to_u64(v.get(0))",
+            "let mut v = [\"12\", \"13\"]; for i in 0..3 { let mut w = take v; w[0] = f\"{i + 40}\"; v = take w; } junk(); Str.to_u64(v.get(0))",
             42,
         ),
         (
-            "let mut v = [\"12\", \"13\"]; for i in 0..3 { let mut w = v; w.push(f\"{i + 40}\"); } junk(); Str.to_u64(v.get(2))",
+            "let mut v = [\"12\", \"13\"]; for i in 0..3 { let mut w = take v; w.push(f\"{i + 40}\"); v = take w; } junk(); Str.to_u64(v.get(2))",
             40,
         ),
         (
-            "let mut m = Map<u64, str>.new(); for i in 0..3 { let mut w = m; w.set(1, f\"{i + 40}\"); } junk(); Str.to_u64(m.get(1))",
+            "let mut m = Map<u64, str>.new(); for i in 0..3 { let mut w = take m; w.set(1, f\"{i + 40}\"); m = take w; } junk(); Str.to_u64(m.get(1))",
             42,
         ),
         (
@@ -496,8 +496,8 @@ fn an_automatic_arena_does_not_free_what_an_older_value_keeps() {
 #[test]
 fn a_loop_that_only_keeps_numbers_has_an_automatic_arena() {
     let fns = "struct P { s: str, n: u64 }
-         fn twice(s: str) -> str { f\"{s}{s}\" }
-         fn total(v: Vec<u64>) -> u64 { let mut t = 0; for x in v { t += x; } t }\n";
+         fn twice(s: str) -> str { Str.concat(s, s) }
+         fn total(v: Vec<u64>) -> u64 { let mut t = 0; for x in v { t = t + x; } t }\n";
     let cases = [
         ("let s = f\"{i}\"; n = n + Str.len(s);", 5),
         (
@@ -509,11 +509,11 @@ fn a_loop_that_only_keeps_numbers_has_an_automatic_arena() {
             7,
         ),
         (
-            "let w = words; let s = Str.trim(w.get(1)); n = n + Str.to_u64(s);",
+            "let w = words.clone(); let s = Str.trim(w.get(1)); n = n + Str.to_u64(s);",
             10,
         ),
         (
-            "let mut v: Vec<str> = Vec.new(); v.push(f\"{i}\"); let mut w = v; w.push(\"5\"); n = n + v.len();",
+            "let mut v: Vec<str> = Vec.new(); v.push(f\"{i}\"); let mut w = take v; w.push(\"5\"); n = n + w.len();",
             10,
         ),
         (
@@ -696,7 +696,7 @@ fn automatic_arena_handles_strbuf_snapshots_safely() {
 
     // A copying snapshot passed to a non-escaping function in a loop promotes an automatic arena.
     let copying = program(
-        "fn measure(s: str) -> u64 { s.len() }",
+        "fn measure(s: str) -> u64 { Str.len(s) }",
         "let mut sb = StrBuf.new(); sb.push_str(\"hello\"); let mut n = 0;
          for _i in 0..5 { n = n + measure(sb.as_str()); }
          n",

@@ -137,10 +137,15 @@ fn a_drop_checks_the_arguments_of_a_foreign_call() {
     let source = "module m
         extern fn abs(x: i32) -> i32;
         struct Bad { n: u64 }
-        impl Drop for Bad { fn drop(self) uses { Ffi } { abs(self.n); } }
-        fn f(n: u64) uses { Ffi } ensures { true } { let b = new Bad { n }; }";
+        impl Drop for Bad { fn drop(self) uses { Ffi } { abs(I64.from_bits(self.n)); } }
+        fn f(n: u64) uses { Ffi } ensures { true } { let b = new Bad { n: n }; }";
     assert_f(source, ProofFailed);
-    assert_f(&source.replace("u64", "i32"), Proven);
+    assert_f(
+        &source
+            .replace("I64.from_bits(self.n)", "self.n")
+            .replace("u64", "i32"),
+        Proven,
+    );
     assert_f(
         "module m
          extern fn c_close(h: u64) uses { Ffi };
@@ -236,7 +241,7 @@ fn a_method_can_fault_in_or_after_a_loop() {
              }
          }
          fn f(n: u64) -> u64 ensures |r| { r == r } {
-             let cell = new Cell { n }; cell.next()
+             let cell = new Cell { n: n }; cell.next()
          }",
     ] {
         assert_f(source, FallbackSim);
@@ -338,7 +343,7 @@ fn a_bound_method_must_be_safe_for_every_implementation() {
              struct S { k: Key<T> }
              impl P for S { fn put(self) -> u64 uses { T } { T[self.k].v = 9; 1 } }
              fn f<X: P>(x: X, k: Key<T>) -> bool uses { T } requires { k < T.len() } ensures |r| { r } { T[k].v = 1; let z = x.put(); T[k].v == 1 }
-             fn main() -> bool uses { T } { let k = T.insert(3); f(new S { k }, k) }",
+             fn main() -> bool uses { T } { let k = T.insert(3); f(new S { k: k }, k) }",
             FallbackSim,
         ),
         (
@@ -371,7 +376,7 @@ fn a_method_on_a_result_can_have_effects_outside_its_receiver() {
             "module m
              struct P { a: u64, b: u64 }
              struct Q { p: P }
-             impl P { fn inc(mut self, x: u64) { self.a = x; } }
+             impl P { fn inc(mut self, x: u64) -> unit { self.a = x; } }
              fn make(mut n: u64) -> Q requires { n < 100 } ensures |r| { n == old(n) + 1 } { n += 1; new Q { p: new P { a: 1, b: 100 } } }
              fn f(x: u64) -> u64 ensures |r| { r == 1 } { let mut n: u64 = 0; make(mut n).p.inc(x); n }
              fn main() -> u64 { f(1) }",
@@ -380,7 +385,7 @@ fn a_method_on_a_result_can_have_effects_outside_its_receiver() {
         (
             "module m
              struct P { a: u64 }
-             impl P { fn inc(mut self) { self.a = 2; } }
+             impl P { fn inc(mut self) -> unit { self.a = 2; } }
              fn id(p: P) -> P { p }
              fn f() -> u64 ensures |r| { r == 1 } { let mut v = new P { a: 1 }; id(v).inc(); v.a }
              fn main() -> u64 { f() }",
@@ -390,9 +395,9 @@ fn a_method_on_a_result_can_have_effects_outside_its_receiver() {
             "module m
              table T { v: u64 }
              struct P { k: Key<T> }
-             impl P { fn inc(mut self) uses { T } { T[self.k].v = 2; } }
+             impl P { fn inc(mut self) -> unit uses { T } { T[self.k].v = 2; } }
              fn id(p: P) -> P { p }
-             fn f(k: Key<T>) -> bool uses { T } requires { k < T.len() } ensures |r| { r } { T[k].v = 1; id(new P { k }).inc(); T[k].v == 1 }
+             fn f(k: Key<T>) -> bool uses { T } requires { k < T.len() } ensures |r| { r } { T[k].v = 1; id(new P { k: k }).inc(); T[k].v == 1 }
              fn main() -> bool uses { T } { let k = T.insert(3); f(k) }",
             ProofFailed,
         ),
@@ -478,7 +483,7 @@ fn a_contract_can_leave_two_mutable_arguments_aliased() {
         fn g(mut a: Vec<Vec<u64>>, mut x: Vec<u64>)
             requires { a.len() == 1 } ensures { a.len() == 1 } { x = a[0]; }
         fn f(mut a: Vec<Vec<u64>>) -> u64 requires { a.len() == 1 } ensures |r| { r == 0 } {
-            let mut x: Vec<u64> = [];
+            let mut x: Vec<u64> = Vec.new();
             g(mut a, mut x);
             let n = x.len();
             let mut y = a[0]; y.push(1);
@@ -513,7 +518,7 @@ fn recheck_charges_for_text_growth() {
             let mut out = "a";
             let mut i: u64 = 0;
             while i < 19 invariant { i <= 19 } decreases { 19 - i } {
-                out = f"{out}{out}"; i += 1;
+                out = Str.concat(out, out); i += 1;
             }
             out
         }"#;

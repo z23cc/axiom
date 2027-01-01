@@ -365,11 +365,11 @@ fn a_table_works_with_values_of_its_columns() {
             1,
         ),
         (
-            "let n: u64 = 7; let k = V.insert(n, 1.5, false); if V[k].i == 7 { 1 } else { 0 }",
+            "let n: u64 = 7; let k = V.insert(I64.from_bits(n), 1.5, false); if V[k].i == 7 { 1 } else { 0 }",
             1,
         ),
         (
-            "V.clear(); let a = V.insert(5, 1.5, true); let b = V.insert(-6, 1.5, true); if V.sum(i) == -1 { 1 } else { 0 }",
+            "V.clear(); let a = V.insert(5, 1.5, true); let b = V.insert(-6, 1.5, true); if I64.from_bits(V.sum(i)) == -1 { 1 } else { 0 }",
             1,
         ),
         (

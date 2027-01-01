@@ -33,6 +33,69 @@ fn trace(items: &str, body: &str, events: &[&str], result: u64) {
     }
 }
 
+/// `body` with a vector `v` that it moves and gives a new value in one expression.
+fn moved_and_replaced(body: &str) -> String {
+    format!(
+        "module replaced
+        struct P {{ a: Vec<u64>, n: u64 }}
+        enum E {{ A {{ v: Vec<u64>, n: u64 }}, B }}
+        fn eat(take v: Vec<u64>, n: u64) -> u64 {{ v[0] * 10 + n }}
+        fn two(a: u64, b: u64) -> u64 {{ a * 100 + b }}
+        fn f(c: bool) -> u64 {{ let mut v = [1, 2]; {body} }}
+        fn main() -> u64 {{ f(true) * 1000 + f(false) }}"
+    )
+}
+
+#[test]
+fn a_vector_that_is_replaced_and_then_moved_in_one_expression_is_released_once() {
+    const NEW: &str = "if c { v = [7]; 1 } else { 2 }";
+    for (body, value) in [
+        (format!("two({NEW}, eat(take v, 1))"), 171_211),
+        (format!("({NEW}) + eat(take v, 1)"), 72_013),
+        (
+            format!("let p = new P {{ n: {NEW}, a: v }}; p.a[0] + p.n"),
+            8_003,
+        ),
+        (
+            format!("two(two({NEW}, 3), eat(take v, 1)) % 1000"),
+            371_311,
+        ),
+        // The next statement can use the variable again.
+        (
+            format!("let a = two({NEW}, eat(take v, 1)); v = [6]; a + v[0]"),
+            177_217,
+        ),
+    ] {
+        engines::agree(&moved_and_replaced(&body), value);
+    }
+}
+
+#[test]
+fn a_vector_gets_no_new_value_while_an_expression_still_moves_the_old_one() {
+    for body in [
+        "eat(take v, if c { v = [7]; 1 } else { 2 })",
+        "eat(take v, if c { if c { v = [7]; } 1 } else { 2 })",
+        "eat(take v, 1) + (if c { v = [7]; 1 } else { 2 })",
+        "two(eat(take v, 1), eat(take [1], if c { v = [7]; 1 } else { 2 }))",
+        "let p = new P { a: v, n: if c { v = [7]; 1 } else { 2 } }; p.n",
+        "let e = new E.A { v: v, n: if c { v = [7]; 1 } else { 2 } }; 1",
+    ] {
+        let out = refused(&moved_and_replaced(body), "MVS_ALIASING_VIOLATION");
+        assert!(out.contains("'v' gets a new value here"), "{out}");
+    }
+    // Here the move is over before the assignment, or is on another path.
+    for (body, value) in [
+        ("if eat(take v, 1) > 0 { v = [7]; v[0] } else { 0 }", 7_007),
+        ("if c { eat(take v, 1) } else { v = [4]; v[0] }", 11_004),
+        (
+            "two(if c { let n = eat(take v, 1); v = [4]; n + v[0] } else { 3 }, 4)",
+            1_504_304,
+        ),
+    ] {
+        engines::agree(&moved_and_replaced(body), value);
+    }
+}
+
 const MAP: &str = "let mut m = Map<u64, R>.new(); m.set(1, make(1));";
 const VEC: &str = "let mut v = Vec<R>.new(); v.push(make(1));";
 

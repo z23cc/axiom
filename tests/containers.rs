@@ -8,7 +8,7 @@ const DECLS: &str = "module m
 enum Holder { Full { v: Vec<u64> }, Empty }
 struct Post { id: u64 }
 impl Post { fn send(self, v: Vec<u64>) -> u64 { v.len() } }
-fn mk(k: u64) -> Vec<u64> { let mut v: Vec<u64> = []; v.push(k); v }
+fn mk(k: u64) -> Vec<u64> { let mut v: Vec<u64> = Vec.new(); v.push(k); v }
 struct Pair { v: Vec<u64>, n: u64 }
 struct Nest { p: Pair }
 struct Port { c: Channel<Vec<u64>> }
@@ -200,8 +200,8 @@ fn a_loop_reads_the_elements_of_a_result() {
                 "struct Row {{ f: Vec<f64>, s: Vec<str>, b: Vec<u8> }}
                  fn halves() -> Vec<f64> {{ [1.5, 2.5] }}
                  fn row() -> Row {{
-                     let mut b: Vec<u8> = []; b.push(1); b.push(299 + 1);
-                     new Row {{ f: halves(), s: [\"ab\", \"abc\"], b }}
+                     let mut b: Vec<u8> = Vec.new(); b.push(1); b.push(299 + 1);
+                     new Row {{ f: halves(), s: [\"ab\", \"abc\"], b: b }}
                  }}
                  fn main() -> u64 uses {{ Task }} {{ {body} }}"
             ),
@@ -331,8 +331,8 @@ fn a_message_outlives_the_function_that_sends_it() {
          table Names { id: u64, name: str }
          fn put(i: u64) -> u64 uses { Names } { let w = [i, i + 1]; let k = Names.insert(i, f\"{w.wrapping_sum()}\"); w.len() }
          fn main() -> u64 uses { Names } {
-             let mut n = 0; for i in 0..4 { n += put(i); }
-             let mut s = 0; for i in 0..4 { s = s * 10 + Names[i].name.parse_u64().unwrap_or(0); }
+             let mut n = 0; for i in 0..4 { n = n + put(i); }
+             let mut s = 0; for i in 0..4 { s = s * 10 + Str.to_u64(Names[i].name); }
              s
          }",
         &[
@@ -386,10 +386,10 @@ fn a_string_does_not_run_into_the_next_one() {
                 "fn main() -> u64 {{
                      let text = \"abcdefghijklmnopqrstuvwxyz\"; let mut good = 0;
                      for i in 1..27 {{
-                         let part = text.slice(0, i); let padded = f\" {{part}} \";
+                         let part = Str.slice(text, 0, i); let padded = f\" {{part}} \";
                          arena {{
                              let a = {made}; let b = Str.concat(\"1234567\", \"8\");
-                             if a == part && b == \"12345678\" {{ good += 1; }}
+                             if Str.eq(a, part) && Str.eq(b, \"12345678\") {{ good = good + 1; }}
                          }}
                      }}
                      good
@@ -459,7 +459,7 @@ fn an_assignment_and_a_call_read_from_left_to_right() {
                  impl S {{
                      fn bump(mut self) -> u64 {{ self.n = 50; 0 }}
                      fn add(self, k: u64) -> u64 {{ self.n + k }}
-                     fn grow(mut self, k: u64) -> u64 {{ self.n += k; self.n }}
+                     fn grow(mut self, k: u64) -> u64 {{ self.n = self.n + k; self.n }}
                  }}
                  fn log(mut c: u64, n: u64) -> u64 {{ c = c * 10 + n; n }}
                  fn renew(mut v: Vec<u64>) -> u64 {{ v = [99]; 0 }}
@@ -599,8 +599,8 @@ fn a_map_without_the_key_has_only_the_zero_of_a_scalar_or_a_text() {
         let source = format!(
             "module m
              fn main() -> u64 {{
-                 let mut m = Map<u64, {ty}>.new(); m[3] = m.get_or(3, {zero}) + {step};
-                 if m[1] == {zero} && m.get_or(2, {zero}) == {zero} && m[3] == {new} && m.len() == 1 {{ 7 }} else {{ 0 }}
+                 let mut m = Map<u64, {ty}>.new(); m[3] += {step};
+                 if m[1] == {zero} && m.get(2) == {zero} && m[3] == {new} && m.len() == 1 {{ 7 }} else {{ 0 }}
              }}"
         );
         engines::runs(&source, engines::ALL, "7");
@@ -609,7 +609,7 @@ fn a_map_without_the_key_has_only_the_zero_of_a_scalar_or_a_text() {
         let source = format!(
             "module m
              fn main() -> u64 {{
-                 let m = Map<u64, {ty}>.new(); if m[1] == {zero} && m.get_or(2, {zero}) == {zero} {{ 7 }} else {{ 0 }}
+                 let m = Map<u64, {ty}>.new(); if m[1] == {zero} && m.get(2) == {zero} {{ 7 }} else {{ 0 }}
              }}"
         );
         engines::runs(&source, engines::ALL, "7");
@@ -653,7 +653,7 @@ fn every_engine_sorts_long_lists_in_the_same_order() {
             let some: Vec<f64> = [nan, -z, 1.0 / z, z, -nan, -1.5, z, 1.5, -1.0 / z, -z];
             let mut h: u64 = 0; let mut r: u64 = 1;
             for n in [2, 16, 17, 18, 40, 100, 1000] {
-                let mut v: Vec<f64> = []; let mut w: Vec<u64> = []; let mut t: Vec<str> = [];
+                let mut v = Vec<f64>.new(); let mut w = Vec<u64>.new(); let mut t = Vec<str>.new();
                 for i in 0..n {
                     r = (r * 1103515245 + 12345) % 2147483648;
                     v.push(some[r / 65536 % 10]);
@@ -662,7 +662,7 @@ fn every_engine_sorts_long_lists_in_the_same_order() {
                 }
                 v.sort(); w.sort(); t.sort();
                 for i in 0..n {
-                    h = (h * 31 + digit(v[i]) * 1000 + w[i] % 1009 + t[i].parse_u64().unwrap_or(0)) % 1000000007;
+                    h = (h * 31 + digit(v[i]) * 1000 + w[i] % 1009 + Str.to_u64(t[i])) % 1000000007;
                 }
             }
             h
@@ -779,7 +779,7 @@ fn a_compact_vector_is_packed_in_every_place() {
     // 300 does not fit into a `u8`, and 0.1 is another number as an `f32`.
     for (items, value) in [
         (
-            "fn new() -> Vec<u8> { [] }
+            "fn new() -> Vec<u8> { Vec.new() }
              fn main() -> u64 { let mut v = new(); v.push(299 + 1); v.wrapping_sum() + v.bytes() * 1000 }",
             "1044",
         ),
@@ -790,26 +790,26 @@ fn a_compact_vector_is_packed_in_every_place() {
         (
             "struct P { a: Vec<u8>, b: Vec<f32> }
              fn main() -> u64 {
-                 let mut p = new P { a: [], b: [] };
+                 let mut p = new P { a: Vec.new(), b: Vec.new() };
                  p.a.push(299 + 1); p.b.push(0.1);
-                 if p.b[0] == 0.1 { 1 } else { p.a[0] }
+                 if p.b.get(0) == 0.1 { 1 } else { p.a.get(0) }
              }",
             "44",
         ),
         (
             "fn main() -> u64 {
-                 let mut v: Vec<u8> = []; v.push(299 + 1);
-                 v = []; v.push(298 + 1); v.wrapping_sum()
+                 let mut v: Vec<u8> = Vec<u8>.new(); v.push(299 + 1);
+                 v = Vec.new(); v.push(298 + 1); v.wrapping_sum()
              }",
             "43",
         ),
         (
-            "fn new() -> Vec<f32> { [] }
-             fn main() -> u64 { let mut v = new(); v.push(0.1); if v[0] == 0.1 { 1 } else { v.bytes() } }",
+            "fn new() -> Vec<f32> { Vec.new() }
+             fn main() -> u64 { let mut v = new(); v.push(0.1); if v.get(0) == 0.1 { 1 } else { v.bytes() } }",
             "4",
         ),
         (
-            "fn main() -> u64 { let v: Vec<f32> = [0.1, 0.5]; if v[0] == 0.1 { 1 } else { v.bytes() } }",
+            "fn main() -> u64 { let v: Vec<f32> = [0.1, 0.5]; if v.get(0) == 0.1 { 1 } else { v.bytes() } }",
             "8",
         ),
     ] {
@@ -839,7 +839,7 @@ fn interleaved_arena_growth_preserves_values() {
                 b.push(77);
                 a.reserve(300);
                 b.push(99);
-                result = a[64] + a.len() + b[0] + b[1];
+                result = a.get(64) + a.len() + b.get(0) + b.get(1);
             }
             result
         }"#,
@@ -853,13 +853,13 @@ fn arena_map_updates_at_growth_threshold_preserve_keys() {
         r#"fn main() -> u64 {
             let mut result: u64 = 0;
             arena {
-                let mut m = Map<u64, u64>.new();
-                for i in 0..14 { m[i] = i; }
-                m[7] = 55;
+                let mut m = Map.new();
+                for i in 0..14 { m.set(i, i); }
+                m.set(7, 55);
                 m.remove(8);
-                m[8] = 80;
-                m[14] = 140;
-                result = m.len() + m.get_or(7, 0) + m.get_or(8, 0) + m.get_or(14, 0);
+                m.set(8, 80);
+                m.set(14, 140);
+                result = m.len() + m.get(7) + m.get(8) + m.get(14);
             }
             result
         }"#,
@@ -872,12 +872,12 @@ fn reserve_only_for_fixed_fills_and_report_remaining_opportunities() {
     let report = axiom::mem_profile::profile_memory_source(
         r#"module fills
 fn main() -> u64 {
-    let mut a: Vec<u64> = [];
+    let mut a = Vec.new();
     for i in 0..40 { a.push(i); }
-    let mut b: Vec<u64> = [];
+    let mut b = Vec.new();
     let mut j = 0;
     while j < 64 { b.push(j * 2); j += 1; }
-    let mut c: Vec<u64> = [];
+    let mut c = Vec.new();
     for k in 0..100 { if k < 5 { c.push(k); } }
     a.len() + b.len() + c.len()
 }"#,
@@ -989,7 +989,7 @@ fn a_program_cannot_call_a_method_of_the_compiler() {
 #[test]
 fn a_read_of_an_empty_vector_is_refused_or_stops_on_every_engine() {
     let read = |method: &str| {
-        format!("module m\nfn main() -> u64 {{ let v: Vec<u64> = []; v.{method}(0) }}")
+        format!("module m\nfn main() -> u64 {{ let v: Vec<u64> = Vec.new(); v.{method}(0) }}")
     };
     let source = read("get_unchecked");
     engines::refused(&source, "UNKNOWN_METHOD");
@@ -1013,9 +1013,9 @@ fn a_read_of_an_empty_vector_is_refused_or_stops_on_every_engine() {
 fn the_compiler_still_calls_its_own_methods() {
     let sum = "module m
          fn sum(n: u64) -> u64 {
-             let mut v: Vec<u64> = []; let mut s = 0;
+             let mut v: Vec<u64> = Vec.new(); let mut s = 0;
              for i in 0..n { v.push(i * 2); }
-             for i in 0..v.len() { s +%= v[i]; }
+             for i in 0..v.len() { s = s +% v.get(i); }
              s
          }";
     engines::agree(
@@ -1055,24 +1055,24 @@ const ELEMENTS: &str = "struct P { a: u64, b: u64 }
     struct O { v: Vec<S> }
     enum C { Red, Blue }
     table T { c: u64 }
-    impl P { fn inc(mut self, x: u64) { self.a = x; } fn see(self) -> u64 { self.a } }
-    impl S { fn put(mut self, x: u64) { self.a = x; } }
-    fn bump(mut n: u64, x: u64) { n = x; }
-    fn puts(mut s: S, x: u64) { s.a = x; }
-    fn pair(mut t: (u64, u64)) { t = (7, 7); }
-    fn some(mut o: Option<u64>) { o = Some(7); }
+    impl P { fn inc(mut self, x: u64) -> unit { self.a = x; } fn see(self) -> u64 { self.a } }
+    impl S { fn put(mut self, x: u64) -> unit { self.a = x; } }
+    fn bump(mut n: u64, x: u64) -> unit { n = x; }
+    fn puts(mut s: S, x: u64) -> unit { s.a = x; }
+    fn pair(mut t: (u64, u64)) -> unit { t = (7, 7); }
+    fn some(mut o: Option<u64>) -> unit { o = Some(7); }
     fn vo() -> Vec<Option<u64>> { [None] }
-    fn pushl(mut l: L) { l.l.push(7); }
+    fn pushl(mut l: L) -> unit { l.l.push(7); }
     fn red(c: C) -> u64 { match c { C.Red => 1, C.Blue => 7 } }
-    fn blue(mut c: C) { c = C.Blue; }
-    fn name(mut s: str) { s = \"seven77\"; }
-    fn add(mut l: Vec<u64>, x: u64) { l.push(x); }
+    fn blue(mut c: C) -> unit { c = C.Blue; }
+    fn name(mut s: str) -> unit { s = \"seven77\"; }
+    fn add(mut l: Vec<u64>, x: u64) -> unit { l.push(x); }
     fn mk() -> S { new S { a: 1, p: new P { a: 1, b: 1 } } }
     fn vs() -> Vec<S> { [mk()] }
-    fn ms() -> Map<u64, S> { let mut m: Map<u64, S> = Map<u64, S>.new(); m[1] = mk(); m }
-    fn mn() -> Map<u64, u64> { let mut m: Map<u64, u64> = Map<u64, u64>.new(); m[1] = 1; m }
+    fn ms() -> Map<u64, S> { let mut m: Map<u64, S> = Map.new(); m.set(1, mk()); m }
+    fn mn() -> Map<u64, u64> { let mut m: Map<u64, u64> = Map.new(); m.set(1, 1); m }
     fn ls() -> Vec<L> { [new L { l: [1] }] }
-    fn ml() -> Map<u64, L> { let mut m: Map<u64, L> = Map<u64, L>.new(); m[1] = new L { l: [1] }; m }";
+    fn ml() -> Map<u64, L> { let mut m: Map<u64, L> = Map.new(); m.set(1, new L { l: [1] }); m }";
 
 /// A container and a table give a copy of a number or a struct. Every engine lost a change of it.
 #[test]
@@ -1123,13 +1123,13 @@ fn a_change_of_a_copy_of_an_element_is_refused() {
         hints.push((format!("let mut v = {make}; {code} {read}"), 7));
     }
     for function in [
-        "fn f(v: Vec<S>) { v[0].put(7); }",
-        "fn f(mut v: Vec<S>) { v[0].put(7); }",
-        "fn f(mut o: O) { o.v[0].put(7); }",
-        "fn f(mut v: Vec<Vec<S>>) { v[0][0].put(7); }",
-        "fn f(m: Map<u64, S>) { m.get_or(1, mk()).put(7); }",
+        "fn f(v: Vec<S>) -> unit { v[0].put(7); }",
+        "fn f(mut v: Vec<S>) -> unit { v[0].put(7); }",
+        "fn f(mut o: O) -> unit { o.v.get(0).put(7); }",
+        "fn f(mut v: Vec<Vec<S>>) -> unit { v.get(0).get(0).put(7); }",
+        "fn f(m: Map<u64, S>) -> unit { m.get_or(1, mk()).put(7); }",
         // The vector in the element would take the push, but `pushl` could also change a number.
-        "fn f(mut v: Vec<L>) { pushl(mut v[0]); }",
+        "fn f(mut v: Vec<L>) -> unit { pushl(mut v[0]); }",
     ] {
         let found = errors(function);
         if found.len() != 1 || found[0].code != "CHANGE_OF_COPY" {
@@ -1153,10 +1153,10 @@ fn a_change_of_a_copy_of_an_element_is_refused() {
 #[test]
 fn a_mut_vector_row_keeps_replacements_and_in_place_changes() {
     let items = "
-        fn reset(mut row: Vec<u64>) { row = [7, 8]; }
-        fn forward(mut row: Vec<u64>) { reset(mut row); }
-        fn append(mut row: Vec<u64>) { row.push(9); }
-        fn next(mut calls: u64) -> u64 { calls += 1; calls }";
+        fn reset(mut row: Vec<u64>) -> unit { row = [7, 8]; }
+        fn forward(mut row: Vec<u64>) -> unit { reset(mut row); }
+        fn append(mut row: Vec<u64>) -> unit { row.push(9); }
+        fn next(mut calls: u64) -> u64 { calls = calls + 1; calls }";
     let cases = [
         (
             "let mut v: Vec<Vec<u64>> = [[1]];
@@ -1190,8 +1190,8 @@ fn a_mut_vector_row_keeps_replacements_and_in_place_changes() {
 fn a_read_only_vector_cannot_lend_a_row_for_replacement() {
     engines::refused(
         "module m
-         fn reset(mut row: Vec<u64>) { row = [7]; }
-         fn f(v: Vec<Vec<u64>>) { reset(mut v[0]); }",
+         fn reset(mut row: Vec<u64>) -> unit { row = [7]; }
+         fn f(v: Vec<Vec<u64>>) -> unit { reset(mut v[0]); }",
         "MVS_IMMUTABLE_BORROW_AS_MUT",
     );
 }
@@ -1259,7 +1259,7 @@ fn replacing_a_vector_row_releases_only_its_own_share() {
              let previous = v[0];
              let n = reset(mut v[0]);
              reset(mut v[0]);
-             previous[0] * 100 + n * 10 + v[0][0]
+             previous.get(0) * 100 + n * 10 + v[0].get(0)
          }
          fn main() -> u64 uses { Mem } {
              let live = Mem.live_allocs();
@@ -1291,16 +1291,15 @@ fn replacing_a_row_through_a_copy_is_still_refused() {
 fn a_row_stays_with_the_vector_read_before_later_arguments() {
     engines::runs(
         "module m
-         fn reset(mut row: Vec<u64>, x: u64) { row = [x]; }
+         fn reset(mut row: Vec<u64>, x: u64) -> u64 { let was = row.get(0); row = [x]; was * 10 + row.get(0) }
          fn replace(mut a: Vec<Vec<u64>>) -> u64 { a = [[3]]; 7 }
          fn main() -> u64 {
              let mut v: Vec<Vec<u64>> = [[1]];
-             let original = v;
-             reset(mut v[0], replace(mut v));
-             original[0][0] * 10 + v[0][0]
+             let rows = reset(mut v[0], replace(mut v));
+             rows * 10 + v[0].get(0)
          }",
         engines::ALL,
-        "73",
+        "173",
     );
 }
 
@@ -1309,8 +1308,8 @@ fn scalar_vector_reads_cannot_be_passed_as_mutable_places() {
     for arg in ["a[0]", "a.get(0)"] {
         let source = format!(
             "module m
-             fn set(mut x: u64) {{ x = 7; }}
-             fn f() {{ let mut a = [1]; set(mut {arg}); }}"
+             fn set(mut x: u64) -> unit {{ x = 7; }}
+             fn f() -> unit {{ let mut a = [1]; set(mut {arg}); }}"
         );
         let result = check_module(&parse_module(&source).unwrap());
         assert!(
@@ -1326,12 +1325,22 @@ fn scalar_vector_reads_cannot_be_passed_as_mutable_places() {
 
 #[test]
 fn assertions_and_console_output_only_read_their_arguments() {
-    for call in ["assert_eq(v, v)", "Console.print(v)"] {
+    for (call, value) in [
+        ("assert_eq(v, v)", "[1]"),
+        ("assert_eq(v, v)", "Some(1)"),
+        ("Console.print(v)", "[1]"),
+    ] {
         for mode in ["", "take ", "mut "] {
+            let compares_containers = call.starts_with("assert_eq") && value == "[1]";
             let call = call.replacen('v', &format!("{mode}v"), 1);
-            let source = format!("module m\nfn f() uses {{ Console }} {{ let v = [1]; {call}; }}");
+            let source = format!(
+                "module m\nfn f() -> unit uses {{ Console }} {{ let v = {value}; {call}; }}"
+            );
             let result = check_module(&parse_module(&source).unwrap());
-            if mode.is_empty() {
+            if mode.is_empty() && compares_containers {
+                let codes: Vec<_> = result.diagnostics.iter().map(|d| &d.code).collect();
+                assert_eq!(codes, ["CONTAINER_EQUALITY"], "{call}");
+            } else if mode.is_empty() {
                 assert!(!result.has_errors(), "{call}: {:?}", result.diagnostics);
             } else {
                 assert!(

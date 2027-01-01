@@ -50,7 +50,7 @@ fn f() -> u64 ensures |q| { q == 5 } { let mut x = 0; g(mut x); x }
 fn main() -> u64 { f() }";
 
 pub const SIGNED_JOIN: &str = "module m
-fn f(u: u64) -> bool ensures |r| { r } { (if true { u } else { -1 }) >= 0 }
+fn f(u: u64) -> bool ensures |r| { r } { (if true { I64.from_bits(u) } else { -1 }) >= 0 }
 fn main() -> bool { f(18446744073709551615) }";
 
 pub const RECURSIVE_CLAUSE: &str = "module m

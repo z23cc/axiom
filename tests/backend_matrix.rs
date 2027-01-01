@@ -603,7 +603,7 @@ case!(
     signed_and_empty_ranges,
     5_u64,
     r#"module ranges
-fn count(lo: i64, hi: u64) -> u64 {
+fn count(lo: i64, hi: i64) -> u64 {
     let mut result: u64 = 0;
     for i in lo..hi { result += 1; }
     result

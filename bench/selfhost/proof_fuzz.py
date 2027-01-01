@@ -30,7 +30,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from fuzz_syntax import NEW_VECTOR, START, append, appends, element, is_element, store
+from fuzz_syntax import NEW_MAPS, NEW_VECTOR, START, append, appends, element, is_element, move, store, update
 
 ROOT = Path(__file__).resolve().parents[2]
 U64 = 2**64
@@ -68,7 +68,7 @@ TYPES = {
 class Function:
     def __init__(self, name):
         self.name = name
-        self.params = []  # (name, type, taken)
+        self.params = []  # (name, type, taken), where `taken` can also be "mut"
         self.ret = "U"
         self.table = False
         self.body = []
@@ -82,7 +82,7 @@ class Function:
 
     def text(self, requires=None, ensures=None, checked=False):
         params = ", ".join(
-            f"{'take ' if taken or ty == 'D' else ''}{name}: {TYPES[ty]}"
+            f"{'mut ' if taken == 'mut' else 'take ' if taken or ty == 'D' else ''}{name}: {TYPES[ty]}"
             for name, ty, taken in self.params
         )
         lines = [f"fn {self.name}({params}) -> {TYPES[self.ret]}"]
@@ -710,7 +710,7 @@ class Generator:
             if new:
                 self.taken = self.fresh("w")
                 scope.append((self.taken, "V", False))
-                fn.body.append(f"    let mut {self.taken} = {NEW_VECTOR};")
+                fn.body.append(f"    let mut {self.taken}: Vec<u64> = {NEW_VECTOR};")
         self.ret = fn.ret
         for _ in range(rng.randrange(0, 3) if helper else rng.randrange(1, 6)):
             fn.body += self.statement(scope, 1 if helper else 2, 1, 0)
@@ -739,9 +739,19 @@ class Small(Generator):
 
     def changes(self, vector, numbers, pad, counter=None):
         rng = self.rng
-        kind = rng.randrange(6)
+        kind = rng.randrange(9)
         at = counter if counter and rng.random() < 0.8 else self.place(vector)
         item = counter if counter and rng.random() < 0.3 else self.item(vector, numbers)
+        if kind > 6 and not vector.startswith("b"):
+            # The variable gets another vector, or its own one back.
+            if counter or rng.random() < 0.3:
+                return [f"{pad}{vector} = [{item}, {rng.choice(numbers)}];"]
+            new = f"{vector} = [{rng.choice(numbers)}, {rng.choice(SMALL)}];"
+            old = self.fresh("m")
+            lines = [move(f"let mut {old}", vector), new, *([store(old, self.place(old), item)] if rng.random() < 0.4 else [])]
+            return [pad + line for line in [*lines, *([move(vector, old)] if rng.random() < 0.6 else [])]]
+        if kind > 4:
+            return [pad + update(vector, at, rng.choice(["+", "+", "+%", "-", "*"]), item)]
         if kind < 2:
             return [pad + append(vector, item)]
         if kind < 4:
@@ -794,7 +804,7 @@ class Small(Generator):
         entry = vector.startswith("v")
         if not entry:
             vector = self.fresh("w")
-            fn.body.append(f"    let mut {vector} = {NEW_VECTOR};")
+            fn.body.append(f"    let mut {vector}: Vec<u64> = {NEW_VECTOR};")
         for _ in range(rng.randrange(1, 4)):
             helper = rng.choice(self.helpers) if self.helpers else None
             if helper and rng.random() < 0.4:
@@ -895,7 +905,7 @@ class Small(Generator):
         return fn
 
     def range_only(self, name):
-        """A `for` has no proof, only code."""
+        """A `for`, whose invariants the prover has to find itself."""
         rng = self.rng
         fn, numbers = self.start(name, "U", "UU")
         ends = rng.sample([f"{numbers[0]} % 4", f"{numbers[1]} % 6", "0", "3"], 2)
@@ -908,6 +918,94 @@ class Small(Generator):
             *([f"        {leave}"] if rng.random() < 0.4 else []),
             f"        x = (x +% x) +% {rng.choice([*numbers, '1'])};", "    }", "    x",
         ]
+        return fn
+
+    def lent(self, name):
+        """A callee changes a vector, of which the caller only knows the contract of the callee."""
+        rng = self.rng
+        if not self.helpers:
+            fn, numbers = self.start(name, "U", "VU")
+            vector = fn.params[0][0]
+            # A name with `b` never gets another vector, for it belongs to the caller.
+            fn.params[0] = ("b" + vector, "V", "mut")
+            vector = "b" + vector
+            for _ in range(rng.randrange(0, 3)):
+                fn.body += self.changes(vector, numbers, "    ")
+            fn.body.append(f"    {rng.choice([f'{vector}.len()', element(vector, 0), *numbers, '1'])}")
+            return fn
+        fn, numbers = self.start(name, rng.choice("VU"), "VU")
+        vector, callee = fn.params[0][0], self.helpers[0].name
+        for _ in range(rng.randrange(0, 2)):
+            fn.body += self.changes(vector, numbers, "    ")
+        for _ in range(rng.randrange(1, 3)):
+            call = f"{callee}(mut {vector}, {rng.choice([*numbers, *numbers, '1'])})"
+            way, t = rng.randrange(7), self.fresh("t")
+            if way < 2:
+                fn.body.append(f"    let {t} = {call};")
+                numbers.append(t)
+            elif way == 2:
+                fn.body.append(f"    let _{t} = {call};")
+            elif way == 3:
+                fn.body.append("    " + update(vector, self.place(vector), "+", call))
+            elif way == 4:
+                fn.body.append("    " + store(vector, self.place(vector), call))
+            elif way == 5:
+                fn.body.append(f"    if {numbers[0]} {self.compare()} {rng.choice(SMALL)} {{ let _{t} = {call}; }}")
+            else:
+                i = self.fresh("i")
+                fn.body += [f"    for {i} in 0..{rng.randrange(1, 3)} {{ let _{t} = {call}; }}"]
+            if rng.random() < 0.3:
+                fn.body += self.changes(vector, numbers, "    ")
+        fn.body.append(f"    {vector}" if fn.ret == "V" else f"    {rng.choice([numbers[-1], f'{vector}.len()', element(vector, 0)])}")
+        return fn
+
+    def maps(self, name):
+        """The keys, the values and the size of a local map."""
+        rng = self.rng
+        fn, numbers = self.start(name, "U", "UU")
+        m = self.fresh("m")
+        new = NEW_MAPS["u64"]
+        keys = [*numbers, "0", "1"]
+
+        def change(pad, i=None):
+            key = lambda: i if i and rng.random() < 0.6 else rng.choice(keys)
+            item = rng.choice([*numbers, "0", "5", f"{m}.get_or({key()},{rng.choice(['0', '3'])}) +% 1", f"{m}.len()"])
+            kind = rng.randrange(14)
+            if kind < 6:
+                return [f"{pad}{m}.set({key()}, {item});"]
+            if kind < 9:
+                t = self.fresh("t")
+                return [f"{pad}let {t} = {m}.remove({key()});"]
+            if kind == 9:
+                return [f"{pad}{m}.clear();"]
+            if kind == 10:
+                return [f"{pad}{m} = {new};"]
+            if kind == 11 and not i:
+                old = self.fresh("o")
+                back = [f"{pad}{m}.set({key()}, 2);", pad + move(m, old)] if rng.random() < 0.6 else []
+                return [pad + move(f"let mut {old}", m), f"{pad}{m} = {new};", *back]
+            if kind == 12:
+                # Without a model, so this only compares the code.
+                return [f"{pad}{m}[{key()}] {rng.choice(['=', '+='])} {rng.choice([*numbers, '2'])};"]
+            test = rng.choice([f"{m}.has({key()})", f"{rng.choice(keys)} {self.compare()} {rng.choice(keys)}", f"{m}.len() > 1"])
+            return [f"{pad}if {test} {{", *change(pad + "    ", i or "0"), f"{pad}}}"]
+
+        fn.body = [f"    let mut {m} = {new};"]
+        for _ in range(rng.randrange(1, 5)):
+            if rng.random() > 0.25:
+                fn.body += change("    ")
+                continue
+            i, limit = self.fresh("i"), rng.choice(["2", "3", f"{numbers[0]} % 4"])
+            body = [line for _ in range(rng.randrange(1, 3)) for line in change("        ", i)]
+            if rng.random() < 0.4:
+                fn.body += [f"    for {i} in 0..{limit} {{", *body, "    }"]
+                continue
+            k = rng.choice(keys)
+            facts = [f"{i} <= {limit}", f"{m}.len() {rng.choice(['==', '<=', '>='])} {rng.choice([i, '0', '1'])}"]
+            facts += rng.sample([f"{m}.has({k})", f"!{m}.has({k})", f"{m}.get_or({k},0) == {rng.choice([*numbers, '5', '0'])}"], rng.randrange(0, 2))
+            fn.body += [f"    let mut {i}: u64 = 0;", f"    while {i} < {limit} invariant {{ {', '.join(facts)} }} {{", *body, f"        {i} += 1;", "    }"]
+        k = rng.choice(keys)
+        fn.body.append("    " + rng.choice([f"{m}.len()", f"{m}.get_or({k},{rng.choice(['0', '9', numbers[1]])})", f"if {m}.has({k}) {{ 1 }} else {{ 0 }}"]))
         return fn
 
     def taken_vector(self, name):
@@ -1140,21 +1238,22 @@ class Case:
             names = []
             for (name, ty, taken), value in zip(fn.params, args):
                 text = literal(ty, value)
-                if ty == "V" and not taken:
+                if ty == "V" and (not taken or taken == "mut"):
                     # A variable, as a borrowed literal has no name for the contract.
-                    lines.append(f"        let mut b = {NEW_VECTOR};")
-                    lines += ["        " + append("b", item) for item in value]
-                    names.append("b")
+                    for copy in "bc" if taken and proved else "b":
+                        lines.append(f"        let mut {copy}: Vec<u64> = {NEW_VECTOR};")
+                        lines += ["        " + append(copy, item) for item in value]
+                    names.append("mut b" if taken else "b")
                     continue
                 if ty == "D":
                     lines.append(f"        let s = {text};")
                     names.append("take s")
                     continue
                 if proved and ty == "V":
-                    lines.append(f"        let mut c = {NEW_VECTOR};")
+                    lines.append(f"        let mut c: Vec<u64> = {NEW_VECTOR};")
                     lines += ["        " + append("c", item) for item in value]
                 if ty == "V" and not value:
-                    lines.append(f"        let e = {NEW_VECTOR};")
+                    lines.append(f"        let e: Vec<u64> = {NEW_VECTOR};")
                     text = "take e"
                 elif ty == "V":
                     text = f"take {text}"
@@ -1162,7 +1261,7 @@ class Case:
             pad = "        "
             if proved:
                 given = ", ".join(
-                    literal("S", value) if ty == "D" else "c" if name.startswith("take ") else name
+                    literal("S", value) if ty == "D" else "c" if name.startswith(("take ", "mut ")) else name
                     for name, value, (_, ty, _) in zip(names, args, fn.params)
                 )
                 lines.append(f"{pad}if meets({given}) {{")
@@ -1253,9 +1352,9 @@ class Case:
         count = rng.choice([0, 0, 1, 1, 2])
         if small:
             create = rng.choice(
-                [make.vectors] * 3 + [make.rows, make.rows] + [make.loop_only, make.taken_vector, make.error, make.signed, make.range_only]
+                [make.vectors] * 3 + [make.rows, make.rows] + [make.lent, make.lent, make.maps, make.maps] + [make.loop_only, make.taken_vector, make.error, make.signed, make.range_only]
             )
-            count = int(create in (make.taken_vector, make.error) or (create == make.vectors and rng.random() < 0.3))
+            count = int(create in (make.taken_vector, make.error, make.lent) or (create == make.vectors and rng.random() < 0.3))
         functions = []
         for i in range(count):
             helper = create(f"g{i}")
