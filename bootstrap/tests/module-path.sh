@@ -78,7 +78,7 @@ fn invoke() -> u64 { start() + 2 }
 AX
     accept "$dir/edge.ax" 3
     echo 'pure module ledger' > "$dir/gateway.ax"
-    reject "$dir/edge.ax" 'another name than its import' "module 'ledger' has two files"
+    reject "$dir/edge.ax" 'this module has two files' "module 'ledger' has two files"
 
     for path in '../ledger' '"/ledger"' '9ledger'; do
         printf 'module echo\nimport %s;\nfn main() -> u64 { 42 }\n' "$path" > "$dir/app/echo.ax"
