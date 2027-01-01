@@ -3,6 +3,7 @@ module boot_prover
 import boot_state;
 import boot_subset;
 import boot_diagnostics;
+import boot_loader;
 import boot_lexer;
 import boot_parser;
 import boot_checker;
@@ -460,7 +461,7 @@ fn smt_sort(ty: u64)
 // 1001 a vector without elements, 1002 the number of rows, 1003 an arbitrary u64. Two calls for the
 // clock or for a receipt have different ones, even with the same arguments. 1004 is an empty Map,
 // which has the set of its keys, a value for each key and the number of keys. 1005 to 1010 are its
-// methods. `get` and `m[k]` have no meaning.
+// methods.
 fn meaning(nid: u64) -> u64
     uses { State, Methods, Tokens, AstNodes, Params, Fns }
 {
@@ -484,24 +485,25 @@ fn meaning(nid: u64) -> u64
         if AstNodes[nid].d == 3 && AstNodes[nid].e == 1 {
             return 1002;
         }
-        if AstNodes[nid].d == 2 && Methods[AstNodes[nid].e].recv.slice_eq(0, 3, "Map")
-            && Methods[AstNodes[nid].e].recv.len() == 3 {
-            if tok_is(op, "has") {
+        if AstNodes[nid].d == 2 && same_text(Methods[AstNodes[nid].e].recv, "Map") {
+            // `m[k] = x` has no name.
+            let name = Methods[AstNodes[nid].e].name;
+            if same_text(name, "has") {
                 return 1005;
             }
-            if tok_is(op, "get_or") {
+            if same_text(name, "get_or") {
                 return 1006;
             }
-            if tok_is(op, "len") {
+            if same_text(name, "len") {
                 return 1007;
             }
-            if tok_is(op, "set") {
+            if same_text(name, "set") {
                 return 1008;
             }
-            if tok_is(op, "remove") {
+            if same_text(name, "remove") {
                 return 1009;
             }
-            if tok_is(op, "clear") {
+            if same_text(name, "clear") {
                 return 1010;
             }
         }
@@ -512,7 +514,7 @@ fn meaning(nid: u64) -> u64
         || (k == 5 && AstNodes[nid].d != 1)
         || (k == 8 && !number)
         || (k == 11 && AstNodes[op].kind == 43)
-        || (k == 16 && !(number && (op == 50 || op == 51 || op == 52 || op == 55)))
+        || (k == 16 && !(number && (op == 50 || op == 340 || op == 341 || op == 372)))
         || (k == 33 && !(ty == 2 && (op == 72 || op == 73)))
         || (k == 43 && unsupported_proof_struct(AstNodes[nid].c)) {
         return 0;
@@ -847,15 +849,15 @@ fn vc_write(fi: u64, nid: u64) -> u64
         Out.str(" longest) ");
         opened += 1;
     }
-    if k == 16 && (op == 51 || op == 52) {
+    if k == 16 && (op == 340 || op == 341) {
         smt_claim();
-        if op == 51 {
+        if op == 340 {
             Out.str("(<= ");
         } else {
             Out.str("(<= 0 ");
         }
         smt_sum(nid, op);
-        if op == 51 {
+        if op == 340 {
             Out.str(" 18446744073709551615");
         }
         Out.str(") ");
@@ -1140,32 +1142,22 @@ fn smt_match_bind(nid: u64, arm: u64) -> u64
             return 0;
         }
         binding = nid;
-        if !binds_option(nid) {
-            selector = "oval";
-        }
+        selector = "oval";
     } else if AstNodes[nid].kind == 193 && AstNodes[arm].b != 0 {
-        if AstNodes[arm].d == 0 {
-            selector = "error";
-            if arm == AstNodes[nid].b {
-                selector = "value";
-            }
+        selector = "error";
+        if arm == AstNodes[nid].b {
+            selector = "value";
         }
     } else {
         return 0;
     }
     Out.str("(let ((s");
     Out.u64(AstNodes[binding].e);
+    Out.str(" (");
+    Out.str(selector);
     Out.str(" ");
-    if selector.len() != 0 {
-        Out.str("(");
-        Out.str(selector);
-        Out.str(" ");
-    }
     smt_term(AstNodes[nid].a);
-    if selector.len() != 0 {
-        Out.str(")");
-    }
-    Out.str(")) ");
+    Out.str("))) ");
     1
 }
 
@@ -1789,10 +1781,10 @@ fn smt_in_range(nid: u64, guard: u64)
 fn smt_sum(nid: u64, op: u64)
     uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
 {
-    if op == 55 {
+    if op == 372 {
         Out.str("(mod ");
     }
-    if op == 52 {
+    if op == 341 {
         Out.str("(- ");
     } else {
         Out.str("(+ ");
@@ -1801,7 +1793,7 @@ fn smt_sum(nid: u64, op: u64)
     Out.str(" ");
     smt_term(AstNodes[nid].c);
     Out.str(")");
-    if op == 55 {
+    if op == 372 {
         Out.str(" 18446744073709551616)");
     }
 }

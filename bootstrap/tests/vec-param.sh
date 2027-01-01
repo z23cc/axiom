@@ -18,7 +18,7 @@ fn includes(v: Vec<u64>, key: u64) -> bool { v.contains(key) }
 fn main() -> u64 uses { Console } {
     let fixed = [7, 42];
     Console.print(includes(fixed, 7));
-    let mut values = Vec.new();
+    let mut values: Vec<u64> = [];
     Console.print(includes(values, 42));
     values.push(7);
     values.push(42);
@@ -101,7 +101,7 @@ reject_llvm quoted_element 'fn bad(v: Vec<"u64">) -> u64 { 1 }' \
 
 reject_llvm push 'fn bad(v: Vec<u64>) { v.push(1); }' \
     3 'cannot mutate immutable binding' IMMUTABLE_MUTATION
-reject_llvm set 'fn bad(v: Vec<u64>) { v.set(0, 1); }' \
+reject_llvm set 'fn bad(v: Vec<u64>) { v[0] = 1; }' \
     3 'cannot mutate immutable binding' IMMUTABLE_MUTATION
 reject_llvm pop 'fn bad(v: Vec<u64>) { v.pop(); }' \
     3 'cannot mutate immutable binding' IMMUTABLE_MUTATION

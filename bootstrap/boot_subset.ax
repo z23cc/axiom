@@ -12,7 +12,7 @@ import boot_state;
 //   12 table, 13 uses, 14 requires, 15 ensures, 16 trait, 17 impl, 18 for, 19 comptime, 25 arena,
 //   20 name, 21 integer, 22 string, 26 match, 27 _ (reserved), 28 invariant, 29 struct,
 //   30..39 and 45 punctuation, 40..44 arithmetic, 46 !, 47 |, 48 =>,
-//   50..55 assignment, 60..65 comparison, 70 &&, 71 ||, 72..74 wrapping arithmetic,
+//   50 =, 300 + an operator: its compound assignment, 60..65 comparison, 70 &&, 71 ||, 72..74 wrapping arithmetic,
 //   75 &, 76 ^, 77 <<, 78 >>, 80 enum, 90 @gpu, 91 @server, 92 typestate, 93 take,
 //   94 audit, 95 declassify, 96 break, 97 continue, 99 the end, 182 durable, 200 old, 201 decreases,
 //   240 @client, 241 reactive, 242..245 f-string: its start, { and } of a hole, its end,
@@ -73,28 +73,33 @@ pub fn build_words()
 pub fn build_symbols()
     uses { Symbols }
 {
-    symbol("+%=", 55);
-    symbol(">>=", 58);
-    symbol("&=", 56);
-    symbol("^=", 57);
+    symbol("+%=", 372);
+    symbol("-%=", 373);
+    symbol("*%=", 374);
+    symbol("<<=", 377);
+    symbol(">>=", 378);
+    symbol("&=", 375);
+    symbol("^=", 376);
     symbol("..=", 98);
     symbol("->", 37);
     symbol("==", 60);
     symbol("!=", 61);
     symbol("<=", 63);
     symbol(">=", 65);
-    symbol("+=", 51);
-    symbol("-=", 52);
+    symbol("+=", 340);
+    symbol("-=", 341);
+    symbol("%=", 344);
     symbol("&&", 70);
     symbol("||", 71);
+    symbol("|=", 347);
     symbol("::", 273);
     symbol("..", 271);
     symbol("=>", 48);
     symbol("+%", 72);
     symbol("-%", 73);
     symbol("*%", 74);
-    symbol("*=", 53);
-    symbol("/=", 54);
+    symbol("*=", 342);
+    symbol("/=", 343);
     symbol("/*", 98);
     symbol("<<", 77);
     symbol(">>", 78);
@@ -154,8 +159,7 @@ pub fn build_types()
 }
 
 // `params`: u = u64, s = str. `receiver`: 0 = the name itself, 1 = a variable, 2 = a `let mut`
-// variable, 3 = both `Str.len(s)` and `s.len()`, 4 = only `s.byte_at(i)`. The first parameter of
-// 3 and 4 is the str itself. The `symbol` is the function in the native runtime.
+// variable, 3 = a str, which is the first parameter. The `symbol` is the function in the native runtime.
 // `Console.print` and the methods of tables have no fixed parameters, so the checker has them.
 pub fn build_methods()
     uses { Methods }
@@ -165,19 +169,18 @@ pub fn build_methods()
     // Unlike eq_slice and slice_eq, axiom_str_eq returns a uint64_t boolean.
     let _eq = Methods.insert("Str", "eq", "ss", 3, "", 0, "axiom_str_eq", 2);
     let _find = Methods.insert("Str", "find_byte", "suu", 7, "", 0, "axiom_str_find_byte", 2);
-    method("Str", "to_u64", "s", 2, "", 0, "axiom_str_to_u64");
     method("Str", "concat", "ss", 4, "", 0, "axiom_str_concat");
     method("Str", "slice", "suu", 4, "", 3, "axiom_str_slice");
     method("Str", "eq_slice", "suus", 3, "", 0, "axiom_str_eq_slice");
     method("Str", "slice_eq", "suuuu", 3, "", 0, "axiom_str_slice_eq");
     // The prelude defines each `ax.` symbol. A range has a start and an end, not a length.
     // 2^31 + 2 is Option<u64>.
-    method("Str", "byte_at", "su", 2, "", 4, "ax.str_byte_at");
-    method("Str", "byte_at_or", "suu", 2, "", 4, "ax.str_byte_at_or");
-    method("Str", "slice_eq", "suus", 3, "", 4, "ax.str_slice_eq");
-    method("Str", "slices_eq", "suuuu", 3, "", 4, "ax.str_slices_eq");
-    method("Str", "parse_u64", "s", 2147483650, "", 4, "ax.str_parse_u64");
-    method("Str", "find_byte", "suu", 2147483650, "", 4, "ax.str_find_byte");
+    method("Str", "byte_at", "su", 2, "", 3, "ax.str_byte_at");
+    method("Str", "byte_at_or", "suu", 2, "", 3, "ax.str_byte_at_or");
+    method("Str", "slice_eq", "suus", 3, "", 3, "ax.str_slice_eq");
+    method("Str", "slices_eq", "suuuu", 3, "", 3, "ax.str_slices_eq");
+    method("Str", "parse_u64", "s", 2147483650, "", 3, "ax.str_parse_u64");
+    method("Str", "find_byte", "suu", 2147483650, "", 3, "ax.str_find_byte");
     method("Clock", "now", "", 2, "Clock", 0, "axiom_clock_now");
     // 2^61 + 4 is Tainted<str>.
     let _post = Methods.insert("Net", "http_post", "suss", 2305843009213693956, "Net", 0, "axiom_net_http_post", 4);
@@ -271,6 +274,7 @@ pub fn build_methods()
 //  113 Vec parameter index: same fields as 22
 //    8 column a=name token b=key e=table f=position of the column
 //   21 vector b=items c=count                22 index b=index e=slot d=0|field access f=the bracket
+//      c=the operator if `v[i] += x` reads it
 //   25 if expression a=condition b=then value c=else value
 //   10 let a=mut b=type token c=value d=type of a container e=slot
 //   11 assignment a=variable or field c=value e=slot
@@ -329,19 +333,18 @@ pub fn build_methods()
 //  252 v.filter(|x| p).count() in a contract: a=method name b=first node of p c=p d=binder token e=its slot
 //      f=slot of v
 //  253 v.set(i, x), 254 v.push(x) on a Vec<u64>: same fields as a method of a variable
-//  150 None a=explicit payload type token or zero, 151 Some a=value b=as for 150
-//  152 Option match a=subject b=Some value c=None value d=payload name, or whole value after `as`
-//      e=its slot f=explicit payload type token
-//  190 Ok, 191 Err: a=payload b=explicit success type token or zero
+//  150 None, 151 Some a=value
+//  152 Option match a=subject b=Some value c=None value d=payload name e=its slot
+//  190 Ok, 191 Err: a=payload
 //  192 ?: a=operand b=enclosing Result type c=enclosing function
 //  193 Result match: a=subject b=Ok arm c=Err arm
-//  194 Result arm: a=value b=binder c=explicit type token d=wrapper index e=slot
+//  194 Result arm: a=value b=binder c=the family, in a match of states e=slot
 //  195 field after ?: a=record f=field index
 //  220 is_ok (d=1) or is_err (d=0) of a Result variable: c=its type e=slot
 //  221 unwrap_or of a Result variable: b=the other value c=its type e=slot
 //  222 method of any other expression d: fields as for 181. The checker turns it into 7 or 213.
 //  223 v[i] = x: b=index c=value d=0|field access e,f=the two `let` of `v[i] += x`, before this.
-//      The checker turns it into 7, 181 or 253.
+//      Without them, e is the `=` of `v[i] = v[i] + x`. The checker turns it into 7, 181 or 253.
 //  270 for loop: tok=variable a=start b=body c=end e=slot ty=u64|i64. The bounds are evaluated once.
 //  271 test: tok=`test` a=name token b=`test` c=next (head in AstNodes[0].f) d=module e=body
 //      Like a template, it is checked but never emitted.

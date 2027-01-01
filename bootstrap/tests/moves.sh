@@ -28,13 +28,13 @@ struct C { b: Vec<u8>, s: Map<str, u64>, m: Map<u64, u64>, t: StrBuf, v: Vec<u64
 enum E { No }
 fn two() -> Vec<u64> { [1, 2] }
 fn add(take v: Vec<u64>, x: u64) -> Vec<u64> { let mut w = take v; w.push(x); w }
-fn part(n: u64) -> P { new P { xs: [n, n], n: n } }
+fn part(n: u64) -> P { new P { xs: [n, n], n } }
 fn all() -> C {
     let mut b: Vec<u8> = [1, 255]; b.push(7);
     let mut s = Map<str, u64>.new(); s["b"] = 2; s["a"] = 1;
     let mut m = Map<u64, u64>.new(); m[9] = 1; m[2] = 5;
     let mut t = StrBuf.new(); t.push_str("hi");
-    new C { b: b, s: s, m: m, t: t, v: [4] }
+    new C { b, s, m, t, v: [4] }
 }
 fn plain() -> u64 uses { Console } {
     let v = [1]; let mut w = take v; w.push(2);
@@ -45,7 +45,7 @@ fn plain() -> u64 uses { Console } {
     let mut s = StrBuf.new(); s.push_str("ab"); let mut t = take s; t.push_byte(99); s = take t;
     let b: Vec<u8> = [3, 4]; let mut c = take b; c.push(5);
     let p = part(4); let mut q = take p; q.xs.push(1); q.n = 7; let r = take q;
-    Console.print(y.len(), x.len(), x[2], n[1], s.len(), s.as_str(), c[2], r.xs.len(), r.n, r.xs[2]);
+    Console.print(y.len(), x.len(), x[2], n.get_or(1, 0), s.len(), s.as_str(), c[2], r.xs.len(), r.n, r.xs[2]);
     0
 }
 fn paths(k: u64) -> u64 {
@@ -81,9 +81,9 @@ fn copies() -> u64 uses { Console } {
     let mut h = all(); let mut d = h.v.clone(); d.push(1);
     let mut s = h.s.clone(); s["c"] = 3; s["b"] = 7;
     let mut m = h.m.clone(); let _r = m.remove(9); m[9] = 4;
-    Console.print(v.len(), v[0], w.len(), w[0], b.len(), c.len(), h.v.len(), d.len(), h.s.len(), h.s.get("b"), s.len(), s.get("b"), h.m.get(9), m.get(9));
+    Console.print(v.len(), v[0], w.len(), w[0], b.len(), c.len(), h.v.len(), d.len(), h.s.len(), h.s.get_or("b", 0), s.len(), s.get_or("b", 0), h.m.get_or(9, 0), m.get_or(9, 0));
     let mut t = StrBuf.new(); t.push_byte(0); t.push_str("é"); let mut u = t.clone(); u.push_str("c");
-    Console.print(t.len(), u.len(), two().clone().get(1), two().len(), h.t.clone().as_str(), h.t.clone().clone().len(), Str.eq(h.t.clone().as_str(), h.t.as_str()));
+    Console.print(t.len(), u.len(), two().clone()[1], two().len(), h.t.clone().as_str(), h.t.clone().clone().len(), h.t.clone().as_str() == h.t.as_str());
     let empty: Vec<u64> = []; let none: Vec<u8> = [];
     w = v.clone(); w = w.clone();
     Console.print(empty.clone().len(), none.clone().len(), Map<str, u64>.new().len(), StrBuf.new().len(), w[0]);
@@ -193,8 +193,8 @@ number of arguments|let v = [1]; let w = v.clone(1); 0
 integer literal 300 is out of range for u8: write 44 for its low 8 bits|let v: Vec<u8> = [1, 300]; 0
 integer literal -1 is out of range for u8: write 255 for its low 8 bits|let v: Vec<u8> = [-1]; 0
 integer literal -256 is out of range for u8: write 0 for its low 8 bits|let v: Vec<u8> = [-256]; 0
-integer literal 256 is out of range for u8|let mut v = Vec<u8>.new(); v.push(0x100); 0
-integer literal 999 is out of range for u8: write 231|let mut v: Vec<u8> = [1]; v.set(0, 999); 0
+integer literal 256 is out of range for u8|let mut v: Vec<u8> = []; v.push(0x100); 0
+integer literal 999 is out of range for u8: write 231|let mut v: Vec<u8> = [1]; v[0] = 999; 0
 integer literal 300 is out of range for u8|let mut v: Vec<u8> = [1]; v[0] = 300; 0
 AX
 reject 3 'struct P { b: Vec<u8> } fn main() -> u64 { let p = new P { b: [300] }; 0 }' 'integer literal 300 is out of range for u8'
@@ -208,7 +208,7 @@ for self in self 'mut self'; do
     reject 3 "struct P { xs: Vec<u64> } impl P { fn f($self) -> u64 { let q = take self; 0 } } fn main() -> u64 { 0 }" 'cannot move the borrowed parameter `self`'
 done
 reject 3 'struct P { xs: Vec<u64> } impl P { fn f(take self) -> u64 { let q = take self; 0 } } fn main() -> u64 { 0 }' 'the caller releases `self`'
-reject 3 'struct P { n: u64 } impl Drop for P { fn drop(self) -> unit { } } fn main() -> u64 { let p = new P { n: 1 }; let q = take p; 0 }' '`p` is not'
+reject 3 'struct P { n: u64 } impl Drop for P { fn drop(self) { } } fn main() -> u64 { let p = new P { n: 1 }; let q = take p; 0 }' '`p` is not'
 for body in 'let w = take [1];' 'let w = take f();' 'let w = take v.xs;' 'let w = take v[0];' 'let w = take v + 1;' 'let w = 1 + take v;' 'x += take v;'; do
     reject 2 "fn main() -> u64 { let v = [1]; let mut x = 1; $body 0 }" 'error:'
 done
@@ -241,9 +241,9 @@ fn f(x: u64) -> u64 ensures |r| { r == 0 } { let v = [x]; let w = v.clone(); w.l
 fn f(v: Vec<u64>) -> Vec<u64> ensures |r| { r.len() == v.len() + 1 } { v.clone() }
 fn f(v: Vec<u64>) -> Vec<u64> ensures |r| { 1 == 0 } { v.clone() }
 fn f(x: u64) -> u64 ensures |r| { r == 2 } { let v = [x]; let mut w = v.clone(); w.push(1); v.len() }
-fn f(x: u64) -> u64 ensures |r| { r == 0 } { let mut m = Map<u64, u64>.new(); m.set(x, 1); let n = take m; n.len() }
-fn f(x: u64) -> u64 ensures |r| { r == 1 } { let mut m = Map<u64, u64>.new(); m.set(x, 1); m = Map<u64, u64>.new(); m.len() }
-fn f(x: u64) -> u64 ensures |r| { r == 1 } { let mut m = Map<u64, u64>.new(); let mut n = m.clone(); n.set(x, 1); m.len() }
+fn f(x: u64) -> u64 ensures |r| { r == 0 } { let mut m = Map<u64, u64>.new(); m[x] = 1; let n = take m; n.len() }
+fn f(x: u64) -> u64 ensures |r| { r == 1 } { let mut m = Map<u64, u64>.new(); m[x] = 1; m = Map<u64, u64>.new(); m.len() }
+fn f(x: u64) -> u64 ensures |r| { r == 1 } { let mut m = Map<u64, u64>.new(); let mut n = m.clone(); n[x] = 1; m.len() }
 struct P { xs: Vec<u64>, n: u64 } fn f(x: u64) -> u64 ensures |r| { r == 0 } { let p = new P { xs: [x], n: x }; let q = take p; q.n }
 fn f(x: u64) -> u64 ensures |r| { r == 300 } { let b: Vec<u8> = [x + 300]; b[0] }
 AX

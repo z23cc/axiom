@@ -85,13 +85,13 @@ AX
 
 cat "$out/common" - > "$out/moves.ax" <<'AX'
 fn swap(take v: Vec<u64>, i: u64, j: u64) -> Vec<u64> {
-    let t = v.get(i);
-    v.set(i, v.get(j));
-    v.set(j, t);
+    let t = v[i];
+    v[i] = v[j];
+    v[j] = t;
     v
 }
 
-fn write(mut v: Vec<u64>, x: u64) { v.set(0, x); }
+fn write(mut v: Vec<u64>, x: u64) { v[0] = x; }
 
 fn either(c: bool, take v: Vec<u64>) -> Vec<u64> {
     if c { v } else { [7] }
@@ -148,12 +148,12 @@ fn fill(take v: Vec<u64>, n: u64) -> Vec<u64> {
 
 fn main() -> u64 uses { Console } {
     let a = swap(take [1, 2, 3], 0, 2);
-    Console.print("swap", a.get(0), a[1], a.get(2), a.contains(3));
+    Console.print("swap", a[0], a[1], a[2], a.contains(3));
     let mut b = swap(take a, 1, 1);
     write(mut b, 9);
-    Console.print("write", b.get(0), grow(mut b, b.len()), b.get(3));
+    Console.print("write", b[0], grow(mut b, b.len()), b[3]);
     b.push(grow(mut b, 5));
-    Console.print("order", b.get(4), b.get(5));
+    Console.print("order", b[4], b[5]);
     let c = either(true, take [1, 2]);
     let d = either(false, take [1, 2]);
     Console.print("either", c.len(), d.len());
@@ -162,8 +162,8 @@ fn main() -> u64 uses { Console } {
     let f = from_loop(take [1, 2], 9);
     Console.print("loop", e.len(), f.len(), jumps());
     Console.print("question", outcome(1), outcome(2), outcome(7));
-    let g = fill(take Vec.new(), 20);
-    Console.print("fill", g.len(), g.get(19));
+    let g = fill(take [], 20);
+    Console.print("fill", g.len(), g[19]);
     same(take [1]);
     Console.print("borrow", size(same(take same(take [1, 2]))));
     arena {
@@ -195,7 +195,7 @@ sorted() {
 
 fn sorted(take v: Vec<u64>) -> u64 {
     let s = sort(take v);
-    s.get(0) * 1000 + s.get(1) * 100 + s.get(2) * 10 + s.get(3)
+    s[0] * 1000 + s[1] * 100 + s[2] * 10 + s[3]
 }
 fn main() -> u64 {
     sorted(take [4, 3, 2, 1]) + sorted(take [2, 4, 1, 3]) + sorted(take [1, 1, 0, 1])
@@ -211,7 +211,7 @@ cat examples/insertion_check/argsort.ax - > "$out/argsort.ax" <<'AX'
 fn main() -> u64 {
     let v = [30, 10, 20, 10];
     let ids = argsort(v);
-    ids.get(0) * 1000 + ids.get(1) * 100 + ids.get(2) * 10 + ids.get(3)
+    ids[0] * 1000 + ids[1] * 100 + ids[2] * 10 + ids[3]
 }
 AX
 echo '[Axiom Stage-1 Native] 1320' > "$out/argsort.expected"
@@ -222,7 +222,7 @@ cat examples/stable_indices/argsort.ax - > "$out/stable.ax" <<'AX'
 fn main() -> u64 {
     let v = [30, 10, 20, 10];
     let ids = argsort(v, 2);
-    ids.get(0) * 1000 + ids.get(1) * 100 + ids.get(2) * 10 + ids.get(3)
+    ids[0] * 1000 + ids[1] * 100 + ids[2] * 10 + ids[3]
 }
 AX
 echo '[Axiom Stage-1 Native] 1320' > "$out/stable.expected"
@@ -230,7 +230,7 @@ run stable infer
 cat examples/quantifiers/permutation_sort.ax - > "$out/permutation.ax" <<'AX'
 fn main() -> u64 {
     let s = sort(take [3, 1, 2, 1], 1);
-    s.get(0) * 1000 + s.get(1) * 100 + s.get(2) * 10 + s.get(3)
+    s[0] * 1000 + s[1] * 100 + s[2] * 10 + s[3]
 }
 AX
 echo '[Axiom Stage-1 Native] 1123' > "$out/permutation.expected"
@@ -270,7 +270,7 @@ reject after_else 'fn f(c: bool) -> u64 { let v = [1]; if c { return 1; } else {
     3 "$moved" AFFINE_USE_AFTER_MOVE
 reject after_and 'fn f(c: bool) -> u64 { let v = [1]; if c && eat(take v) == 1 { return 1; } v.len() }' \
     3 "$moved" AFFINE_USE_AFTER_MOVE
-reject receiver 'fn f() { let mut v = [1]; v.set(0, eat(take v)); }' 3 "$alias" MVS_ALIASING_VIOLATION
+reject receiver 'fn f() { let mut v = [1]; v[0] = eat(take v); }' 3 "$alias" MVS_ALIASING_VIOLATION
 reject index 'fn f() -> u64 { let v = [1]; v[eat(take v) - 1] }' 3 "$alias" MVS_ALIASING_VIOLATION
 reject loop 'fn f() { let v = [1]; let mut i: u64 = 0; while i < 2 { i += eat(take v); } }' \
     3 'still uses' AFFINE_USE_AFTER_MOVE
@@ -298,7 +298,7 @@ reject result_immutable 'fn f() { let v = same(take [1]); v.push(1); }' 3 'immut
 reject take_borrowed 'fn f(v: Vec<u64>) -> u64 { eat(take v) }' 3 'cannot move the borrowed parameter' MVS_MOVE_FROM_BORROW
 reject take_lent 'fn f(mut v: Vec<u64>) -> u64 { eat(take v) }' 3 'cannot move the borrowed parameter' MVS_MOVE_FROM_BORROW
 reject return_borrowed 'fn f(v: Vec<u64>) -> Vec<u64> { v }' 3 'cannot move the borrowed parameter' MVS_BORROW_ESCAPE_RETURN
-reject return_lent 'fn f(mut v: Vec<u64>) -> Vec<u64> { return v; }' 3 'cannot move the borrowed parameter' MVS_BORROW_ESCAPE_RETURN
+reject return_lent 'fn f(mut v: Vec<u64>) -> Vec<u64> { v }' 3 'cannot move the borrowed parameter' MVS_BORROW_ESCAPE_RETURN
 reject scalar_mut 'fn f(mut n: u64) { n += 1; }' 2 'only Vec<u64> parameters may be `mut`' accepted
 reject outer_arena 'fn f() { let mut v = [1]; arena { let _n = eat(take v); } }' 3 'outside of the `arena`' accepted
 
@@ -342,7 +342,7 @@ cat examples/compare_exchange/pair.ax - > "$out/exchange.ax" <<'AX'
 fn main() -> u64 {
     let a = exchange(take [5, 2, 9], 0, 1, 2);
     let b = exchange(take a, 1, 2, 0);
-    b.get(0) * 100 + b.get(1) * 10 + b.get(2)
+    b[0] * 100 + b[1] * 10 + b[2]
 }
 AX
 echo '[Axiom Stage-1 Native] 259' > "$out/exchange.expected"
@@ -357,21 +357,21 @@ broken() {
     fi
     verify 5 'counterexample found' "$out/broken.ax" 2
 }
-broken pair '/v.set(j, t);/d'
-broken pair 's/v.set(j, t);/v.set(j, v.get(i));/'
+broken pair '/v\[j\] = t;/d'
+broken pair 's/v\[j\] = t;/v\[j\] = v\[i\];/'
 broken pair 's/, j < v.len()//'
-broken pair 's/v.set(i, v.get(j));/v.set(j + 1, v.get(j));/'
+broken pair 's/v\[i\] = v\[j\];/v\[j + 1\] = v\[j\];/'
 broken pair 's/k == i || //'
-broken pair 's/r.get(k) == old(v.get(k))/r.get(k) == r.get(i)/'
-broken four '/if v.get(1) > v.get(2) {/,/^    }/d'
+broken pair 's/r\[k\] == old(v\[k\])/r\[k\] == r\[i\]/'
+broken four '/if v\[1\] > v\[2\] {/,/^    }/d'
 broken four 's/v.len() == 4/v.len() == 3/'
-broken four 's/v.set(3, t);/v.set(3, v.get(3));/'
-broken four 's/if old(v.get(3)) == key/if v.get(3) == key/'
-broken four 's/if r.get(3) == key { 1 }/if r.get(3) == key { 2 }/'
+broken four 's/v\[3\] = t;/v\[3\] = v\[3\];/'
+broken four 's/if old(v\[3\]) == key/if v\[3\] == key/'
+broken four 's/if r\[3\] == key { 1 }/if r\[3\] == key { 2 }/'
 
 put='fn put(take v: Vec<u64>, x: u64) -> Vec<u64> requires { v.len() > 0 }
-    ensures |r| { r.len() == old(v.len()), r.get(0) == x } { v.set(0, x); v }
-fn spoil(take v: Vec<u64>) -> u64 requires { v.len() > 0 } ensures |r| { v.get(0) == 5 } { v.set(0, 5); 1 }'
+    ensures |r| { r.len() == old(v.len()), r[0] == x } { v[0] = x; v }
+fn spoil(take v: Vec<u64>) -> u64 requires { v.len() > 0 } ensures |r| { v[0] == 5 } { v[0] = 5; 1 }'
 proof() {
     printf 'module proof\n%s\n%s\nfn main() -> u64 { 0 }\n' "$put" "$2" > "$out/proof.ax"
     case $1 in
@@ -381,38 +381,38 @@ proof() {
         unsupported) verify 5 'UNPROVEN `f`' "$out/proof.ax" 0 ;;
     esac
 }
-owned='fn f(take v: Vec<u64>, x: u64) -> u64 requires { v.len() > 1, v.get(0) == 3 } ensures'
+owned='fn f(take v: Vec<u64>, x: u64) -> u64 requires { v.len() > 1, v[0] == 3 } ensures'
 lent='fn f(mut v: Vec<u64>, x: u64) requires { v.len() > 0 } ensures'
 proof proved "$owned |r| { r == x } { let w = put(take v, 4); let u = put(take w, x); u[0] }"
-proof proved "$owned |r| { r == old(v[1]) } { let t = v.get(1); v.set(1, x); v.set(0, v.get(1)); t }"
+proof proved "$owned |r| { r == old(v[1]) } { let t = v[1]; v[1] = x; v[0] = v[1]; t }"
 proof proved "$owned |r| { r == old(v.len()) } { let w = put(take put(take v, 1), 2); w.len() }"
-proof proved "$lent { v.get(0) == x, v.len() == old(v.len()) } { if x > 3 { v.set(0, x) } else { v.set(0, x); } }"
-proof proved "$lent { v.get(0) == 4 } {
-    let mut i: u64 = 0; while i < x invariant { i <= x } { i += 1; } v.set(0, 4); }"
+proof proved "$lent { v[0] == x, v.len() == old(v.len()) } { if x > 3 { v[0] = x; } else { v[0] = x; } }"
+proof proved "$lent { v[0] == 4 } {
+    let mut i: u64 = 0; while i < x invariant { i <= x } { i += 1; } v[0] = 4; }"
 proof proved 'fn f(take a: Vec<u64>, take b: Vec<u64>, c: bool) -> Vec<u64> requires { a.len() == 1, b.len() == 2 }
     ensures |r| { r.len() == old(if c { a.len() } else { b.len() }) } { if c { a } else { b } }'
 
 # The postcondition sees the final value, and old the entry value.
-proof false "$lent { v.get(0) == old(v.get(0)) } { v.set(0, x) }"
-proof false "$lent { v.get(0) == x } { if x > 3 { v.set(0, x) } }"
-proof false "$owned |r| { r == old(v.get(0)) } { v.set(0, x); v.get(0) }"
-proof false 'fn f(mut v: Vec<u64>, i: u64) requires { v.len() > 0 } ensures { v.len() > 0 } { v.set(i, 1); }'
-proof false 'fn f(take v: Vec<u64>) -> Vec<u64> ensures |r| { r.get(0) == old(v.get(0)) } { v }'
-proof false 'fn f(take v: Vec<u64>, i: u64) -> Vec<u64> ensures |r| { old(v.get(i)) == r.get(i) || i < 3 } { v }'
+proof false "$lent { v[0] == old(v[0]) } { v[0] = x; }"
+proof false "$lent { v[0] == x } { if x > 3 { v[0] = x; } }"
+proof false "$owned |r| { r == old(v[0]) } { v[0] = x; v[0] }"
+proof false 'fn f(mut v: Vec<u64>, i: u64) requires { v.len() > 0 } ensures { v.len() > 0 } { v[i] = 1; }'
+proof false 'fn f(take v: Vec<u64>) -> Vec<u64> ensures |r| { r[0] == old(v[0]) } { v }'
+proof false 'fn f(take v: Vec<u64>, i: u64) -> Vec<u64> ensures |r| { old(v[i]) == r[i] || i < 3 } { v }'
 proof false 'fn f(take v: Vec<u64>) -> Vec<u64> requires { v.len() > 0 }
-    ensures |r| { Range.new(0, r.len()).all(|i| r[i] == old(v[i])) } { v.set(0, 3); v }'
-proof false 'fn f(take v: Vec<u64>) requires { v.len() > 0 } ensures { true } { v.set(0, v.get(0) + 1); }'
+    ensures |r| { (0..r.len()).all(|i| r[i] == old(v[i])) } { v[0] = 3; v }'
+proof false 'fn f(take v: Vec<u64>) requires { v.len() > 0 } ensures { true } { v[0] += 1; }'
 
 # A caller knows the contract of its callee, not what the callee leaves in a vector that it took.
-proof unproven "$owned |r| { r == old(v.get(1)) } { let w = put(take v, 7); w.get(1) }"
+proof unproven "$owned |r| { r == old(v[1]) } { let w = put(take v, 7); w[1] }"
 proof unproven "$owned |r| { r == 9 } { let n = spoil(take v); n }"
-proof unproven "$owned |r| { v.get(0) == 5 } { spoil(take v) }"
+proof unproven "$owned |r| { v[0] == 5 } { spoil(take v) }"
 proof unproven "$owned |r| { v.len() == old(v.len()) } { spoil(take v) }"
-proof unproven 'fn f(take v: Vec<u64>) -> u64 ensures |r| { r == 1 } { let w = put(take v, 1); w.get(0) }'
-proof false "$lent { v.get(0) == old(v.get(0)) } {
-    let mut i: u64 = 0; while i < x invariant { i <= x } { v.set(0, i); i += 1; } }"
-proof unproven 'fn one(mut v: Vec<u64>) requires { v.len() > 0 } ensures { v.get(0) == 1 } { v.set(0, 1); }
-fn f(mut v: Vec<u64>) -> u64 requires { v.len() > 0 } ensures |r| { r == old(v.get(0)) } { one(mut v); v.get(0) }'
+proof unproven 'fn f(take v: Vec<u64>) -> u64 ensures |r| { r == 1 } { let w = put(take v, 1); w[0] }'
+proof false "$lent { v[0] == old(v[0]) } {
+    let mut i: u64 = 0; while i < x invariant { i <= x } { v[0] = i; i += 1; } }"
+proof unproven 'fn one(mut v: Vec<u64>) requires { v.len() > 0 } ensures { v[0] == 1 } { v[0] = 1; }
+fn f(mut v: Vec<u64>) -> u64 requires { v.len() > 0 } ensures |r| { r == old(v[0]) } { one(mut v); v[0] }'
 proof proved "$owned |r| { r == 1 + old(v.len()) } { v.push(1); v.len() }"
 proof false "$owned |r| { r == old(v.len()) } { v.push(1); v.len() }"
 proof unsupported "$owned |r| { r == old(v.len()) - 1 } { let n = v.pop(); v.len() }"
@@ -428,7 +428,7 @@ strict 0 'VERIFY OK' 'fn main() -> u64 { let v = [1, 2]; let w = put(take v, 1);
 
 reject old_result 'fn f(take v: Vec<u64>) -> Vec<u64> ensures |r| { r.len() == old(r.len()) } { v }' \
     3 'did not exist at the start' OLD_OF_LOCAL
-reject old_range 'fn f(take v: Vec<u64>) -> Vec<u64> ensures |r| { Range.new(0, r.len()).all(|i| r[i] == old(r[i])) } { v }' \
+reject old_range 'fn f(take v: Vec<u64>) -> Vec<u64> ensures |r| { (0..r.len()).all(|i| r[i] == old(r[i])) } { v }' \
     3 'did not exist at the start' OLD_OF_LOCAL
 reject old_body 'fn f(x: u64) -> u64 { old(x) }' 2 '`old` outside of `ensures` and `invariant`' OLD_OUTSIDE_CONTRACT
 reject old_requires 'fn f(x: u64) -> u64 requires { old(x) > 1 } { x }' 2 '`old` outside of `ensures` and `invariant`' accepted

@@ -486,7 +486,7 @@ fn check_transfer(tok: u64, sy: u64)
     if SymTab[sy].slot < Fns[State[0].fn_id].param_count && Tokens[SymTab[sy].name_tok - 1].kind != 93 {
         refuse_name(tok, "cannot move the borrowed parameter ", "");
     }
-    if SymTab[sy].result_variant == 3 {
+    if SymTab[sy].of_union {
         // The union stays available to another match, which would give out the same state again.
         refuse_name(tok, "", " is a state of a union, and moving it out of the match is not in the self-hosted subset");
     }
@@ -977,7 +977,7 @@ fn text_method(name: u64) -> u64
     uses { State, Tokens, Methods }
 {
     let mut row: u64 = 0;
-    while row < Methods.len() && !(Methods[row].receiver >= 3 && tok_is(name, Methods[row].name)) {
+    while row < Methods.len() && !(Methods[row].receiver == 3 && tok_is(name, Methods[row].name)) {
         row += 1;
     }
     row
@@ -1072,7 +1072,7 @@ fn find_method(nid: u64, recv: str, of_variable: bool) -> u64
         if tok_is(AstNodes[nid].a, Methods[row].name)
             && recv.len() == Methods[row].recv.len()
             && recv.slice_eq(0, recv.len(), Methods[row].recv)
-            && (Methods[row].receiver == 1 || Methods[row].receiver == 2) == of_variable && Methods[row].receiver != 4
+            && (Methods[row].receiver == 1 || Methods[row].receiver == 2) == of_variable && Methods[row].receiver != 3
         {
             return row;
         }
@@ -1100,7 +1100,7 @@ fn check_result_method(nid: u64, sy: u64) -> u64
     let count = AstNodes[nid].c;
     let ty = SymTab[sy].ty;
     let tests = tok_is(name, "is_ok") || tok_is(name, "is_err");
-    if SymTab[sy].result_variant != 0 || (!tests && !tok_is(name, "unwrap_or")) {
+    if !tests && !tok_is(name, "unwrap_or") {
         refuse_name(name, "method ", " of a Result is not in the self-hosted subset");
     }
     if (tests && count != 0) || (!tests && count != 1) {
@@ -1199,7 +1199,7 @@ fn check_lent_method(nid: u64, sy: u64, ty: u64) -> u64
     if is_result_type(ty) {
         return check_result_method(nid, sy);
     }
-    if is_option_type(ty) && SymTab[sy].result_variant == 0 {
+    if is_option_type(ty) {
         return check_option_method(nid, ty, 0, SymTab[sy].slot);
     }
     if ty == 4 && method_lookup(4, AstNodes[nid].a) == 0 {
@@ -1761,7 +1761,7 @@ fn check_arm_type(value: u64, ty: u64)
     uses { State, LoadedMods, Tokens, AstNodes, Params, Io, Out, Console }
 {
     if !arm_type(ty) {
-        refuse(AstNodes[value].tok, "a match arm cannot have a value of this type in the self-hosted subset");
+        refuse(AstNodes[value].tok, "an arm of a `match` or an `if` cannot have a value of this type in the self-hosted subset");
     }
 }
 
@@ -2046,13 +2046,34 @@ pub fn is_owner(ty: u64) -> bool
     is_container(ty) || (is_struct_type(ty) && owns_buffer(ty))
 }
 
+fn refuse_old_read(tok: u64, ty: u64)
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    if ty == 14 || ty == 16 {
+        refuse_old_form(tok, "MAP_GET", "say what a missing key gives: `m.get_or(k, 0)`");
+    }
+    refuse_old_form(tok, "INDEX_GET", "write `v[i]` for `v.get(i)`");
+}
+
+// The row of `v.name(args)`. An argument of `set` that is not stable has to come first.
 fn container_row(nid: u64, ty: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, Methods, AstNodes, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Methods, AstNodes, ListItems, Io, Out, Console }
 {
     let name = AstNodes[nid].a;
+    if tok_is(name, "view") {
+        refuse_old_form(name, "VIEW", "no `view()` to read an element");
+    }
     let row = find_method(nid, type_name(ty), true);
     if Methods[row].name.byte_at_or(0, 0) == 95 && !library_module(Tokens[name].module_id) {
         refuse_name(name, "method ", " is private to the standard library");
+    }
+    if tok_is(name, "get") {
+        refuse_old_read(name, ty);
+    }
+    let args = AstNodes[nid].b;
+    if tok_is(name, "set") && AstNodes[nid].c == 2
+        && (stable(ListItems[args].node_id) || stable(ListItems[ListItems[args].next].node_id)) {
+        refuse_old_form(name, "INDEX_SET", "write `v[i] = x` for `v.set(i, x)`");
     }
     row
 }
@@ -2081,14 +2102,16 @@ fn check_element(nid: u64, method: str) -> u64
     if State[0].pure_ctx != 0 {
         refuse(tok, "only an element of a Vec<u64> variable is supported in a contract or range query");
     }
+    let value = field != 0 && AstNodes[field].kind != 43;
     let sy1 = sym_lookup(tok);
-    if sy1 == 0 {
+    if sy1 == 0 && !value {
         refuse_name(tok, "undefined variable ", "");
     }
-    let sy = sy1 - 1;
-    let mut ty = SymTab[sy].ty;
+    let mut ty: u64 = 0;
     if field != 0 {
         ty = check_expr_at(field, 3);
+    } else {
+        ty = SymTab[sy1 - 1].ty;
     }
     let mut row: u64 = 0;
     while row < Methods.len() && !(same_text(Methods[row].recv, type_name(ty)) && same_text(Methods[row].name, method)) {
@@ -2097,6 +2120,16 @@ fn check_element(nid: u64, method: str) -> u64
     if row == Methods.len() {
         refuse_name(tok, "", " has no elements to index");
     }
+    if ty == 14 || ty == 16 {
+        if same_text(method, "get") && AstNodes[nid].c != 0 {
+            refuse_old_form(AstNodes[nid].c, "MAP_COMPOUND", "say what a missing key counts as: `m[k] = m.get_or(k, 0) + x` for `m[k] += x`");
+        }
+        if same_text(method, "get") {
+            refuse_old_read(tok, ty);
+        }
+    } else if same_text(method, "set") && AstNodes[nid].e != 0 && AstNodes[nid].f == 0 {
+        refuse_old_form(AstNodes[nid].e, "COMPOUND_ASSIGN", "write `x += y` for `x = x + y`");
+    }
     let args = append_item(0, AstNodes[nid].b);
     if same_text(method, "set") {
         let _value = append_item(args, AstNodes[nid].c);
@@ -2104,6 +2137,13 @@ fn check_element(nid: u64, method: str) -> u64
     AstNodes[nid].b = args;
     AstNodes[nid].c = list_len(args);
     AstNodes[nid].kind = 181;
+    if value {
+        if Methods[row].receiver == 2 {
+            refuse(tok, "this changes a container that nothing else can read");
+        }
+        return check_builtin(nid, row);
+    }
+    let sy = sy1 - 1;
     if field == 0 {
         AstNodes[nid].kind = 7;
         AstNodes[nid].d = 2;
@@ -2236,20 +2276,10 @@ fn check_from_bits(nid: u64) -> u64
 fn check_result_arm(arm: u64, input: u64, index: u64, want: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
-    let explicit = AstNodes[arm].c;
-    if explicit != 0 {
-        check_type(explicit, resolve_result(explicit), input);
-    }
     let scope = SymTab.len();
     if AstNodes[arm].b != 0 {
-        let wrapper = AstNodes[arm].d;
-        let mut ty = input;
-        if wrapper == 0 { ty = variant_payload(input, index); }
-        AstNodes[arm].e = declare_pattern(AstNodes[arm].b, ty);
-        SymTab[scope].result_variant = wrapper;
-        if is_union_type(input) {
-            SymTab[scope].result_variant = 3;
-        }
+        AstNodes[arm].e = declare_pattern(AstNodes[arm].b, variant_payload(input, index));
+        SymTab[scope].of_union = is_union_type(input);
     }
     let value = AstNodes[arm].a;
     let mut ty = want;
@@ -2279,10 +2309,6 @@ fn check_branches(nid: u64, in_loop: bool) -> u64
         if !is_option_type(input) {
             refuse(AstNodes[guard].tok, "expected an Option for this match");
         }
-        let name = AstNodes[nid].f;
-        if name != 0 {
-            check_type(name, resolve_option(name), input);
-        }
     } else {
         check_expr_type(guard, 3);
     }
@@ -2297,10 +2323,7 @@ fn check_branches(nid: u64, in_loop: bool) -> u64
         ty = check_result_arm(yes, AstNodes[guard].ty, 1, AstNodes[nid].ty);
     } else if kind == 152 {
         let scope = SymTab.len();
-        if binds_option(nid) {
-            AstNodes[nid].e = declare_pattern(AstNodes[nid].d, AstNodes[guard].ty);
-            SymTab[scope].result_variant = 1;
-        } else if AstNodes[nid].d != 0 {
+        if AstNodes[nid].d != 0 {
             AstNodes[nid].e = declare_pattern(AstNodes[nid].d, option_payload(AstNodes[guard].ty));
         }
         ty = AstNodes[nid].ty;
@@ -2317,9 +2340,7 @@ fn check_branches(nid: u64, in_loop: bool) -> u64
             check_expr_type(yes, ty);
         } else {
             ty = check_expr(yes);
-            if ty != 2 && ty != 3 && ty != 7 {
-                refuse(AstNodes[nid].tok, "only u64, i64 and bool `if` expressions are in the self-hosted subset");
-            }
+            check_arm_type(yes, ty);
         }
     } else {
         yes_ends = check_block(yes, in_loop);
@@ -2517,10 +2538,8 @@ fn expr_type(nid: u64) -> u64
         return check_operator(nid);
     }
     if k == 190 || k == 191 {
-        let mut ty = AstNodes[nid].ty;
-        if AstNodes[nid].b != 0 {
-            ty = resolve_result(AstNodes[nid].b);
-        } else if !is_result_type(ty) {
+        let ty = AstNodes[nid].ty;
+        if !is_result_type(ty) {
             refuse_name(tok, "", " needs a Result<T, E> context");
         }
         check_expr_type(AstNodes[nid].a, result_payload(ty, k - 189));
@@ -2555,9 +2574,6 @@ fn expr_type(nid: u64) -> u64
         return Params[AstNodes[def].a + at].ty;
     }
     if k == 150 {
-        if AstNodes[nid].a != 0 {
-            return resolve_option(AstNodes[nid].a);
-        }
         if !is_option_type(AstNodes[nid].ty) {
             refuse(tok, "`None` needs an Option context");
         }
@@ -2565,9 +2581,6 @@ fn expr_type(nid: u64) -> u64
     }
     if k == 151 {
         let value = AstNodes[nid].a;
-        if AstNodes[nid].b != 0 {
-            AstNodes[nid].ty = resolve_option(AstNodes[nid].b);
-        }
         if is_option_type(AstNodes[nid].ty) {
             check_expr_type(value, option_payload(AstNodes[nid].ty));
             return AstNodes[nid].ty;
@@ -2811,29 +2824,14 @@ fn expr_type(nid: u64) -> u64
     if SymTab[sy].ty == 9 || SymTab[sy].ty == handler_type() {
         refuse_name(tok, "callback ", " can only be called or forwarded");
     }
-    let variant = SymTab[sy].result_variant;
-    if variant != 0 && k != 43 {
-        refuse(tok, "a Result variant binding requires a payload field");
+    if SymTab[sy].of_union && k != 43 {
+        refuse(tok, "only the fields of a state of a union can be read in the self-hosted subset");
     }
     if k == 43 {
         let mut ty = SymTab[sy].ty;
         AstNodes[nid].c = ty;
         let mut cur = nid;
         let mut base = tok;
-        if variant != 0 {
-            base = AstNodes[cur].a;
-            let whole = ty;
-            if (variant == 1 && !tok_is(base, "value")) || (variant == 2 && !tok_is(base, "error")) {
-                refuse_name(base, "this variant has no field ", "");
-            }
-            AstNodes[cur].f = variant;
-            if is_option_type(whole) {
-                ty = option_payload(whole);
-            } else {
-                ty = result_payload(whole, variant);
-            }
-            cur = AstNodes[cur].b;
-        }
         while cur != 0 {
             if !is_struct_type(ty) {
                 refuse_name(base, "", " is not a struct");
@@ -2925,7 +2923,7 @@ fn declare(tok: u64, is_mut: u64, ty: u64) -> u64
     check_new_name(tok);
     let slot = State[0].slot;
     State[0].slot = slot + 1;
-    let _s = SymTab.insert(tok, is_mut, slot, 1, ty, State[0].arenas, 5, 0, 0);
+    let _s = SymTab.insert(tok, is_mut, slot, 1, ty, State[0].arenas, 5, 0, false);
     slot
 }
 
@@ -3044,7 +3042,7 @@ fn check_assignment(nid: u64)
     let value = AstNodes[nid].c;
     let op = Tokens[AstNodes[value].tok].kind;
     let mut limit: u64 = 4;
-    if op >= 51 && op <= 58 {
+    if op > 300 {
         limit = 2;
     }
     let held = hold(0, sy, limit);

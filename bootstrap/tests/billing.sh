@@ -87,7 +87,7 @@ fn decide(take v: Visit<Asked>, max: u64) -> Visit<Granted> | Visit<Denied>
         return new Visit.Denied { why: f"{why}: {n} > {max}" };
     }
     Accounts[who].uses_left += n;
-    new Visit.Granted { text: why, who: who }
+    new Visit.Granted { text: why, who }
 }
 AX
 
@@ -104,7 +104,7 @@ fn uses_of(k: Key<Accounts>) -> u64
 fn visit(who: Key<Accounts>, n: u64) -> str
     uses { Accounts }
 {
-    let v = new Visit.Asked { n: n, who: who, why: "call" };
+    let v = new Visit.Asked { n, who, why: "call" };
     let r = decide(take v, 10);
     let left = match r {
         Visit.Denied => 0,
@@ -379,15 +379,15 @@ G='fn g(take s: S<A>, cap: u64) -> S<B> | S<C>
 fn first(a: Key<T>, b: Key<T>) -> Key<T> ensures |r| { r == a } { a }'
 calls() { column "$1" "$G
 fn f(k: Key<T>, j: Key<T>, n: u64) -> Key<T> ensures |r| { r == k } {
-    let s = new S.A { k: $2, n: $3 };
+    let s = new S.A { $2 };
     let r = g(take s, n);
-    match r { S.C => j, S.B as x => $4 }
+    match r { S.C => j, S.B as x => $3 }
 }"; }
-calls calls_ok k n 'first(x.k, j)'
+calls calls_ok 'k, n' 'first(x.k, j)'
 expect 0 'PROVEN functions: 3' "$compiler" --verify-only "$out/calls_ok.ax"
-calls calls_state k 9 'first(x.k, j)'
-calls calls_field j n 'first(x.k, j)'
-calls calls_key k n 'first(j, x.k)'
+calls calls_state 'k, n: 9' 'first(x.k, j)'
+calls calls_field 'k: j, n' 'first(x.k, j)'
+calls calls_key 'k, n' 'first(j, x.k)'
 for name in calls_state calls_field calls_key; do
     expect 5 "UNPROVEN \`f\`: $counterexample" "$compiler" --verify-only "$out/$name.ax"
 done

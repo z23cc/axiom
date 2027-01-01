@@ -64,21 +64,6 @@ build text
 "$out/text" > "$out/actual"
 diff "$out/expected" "$out/actual" >&2
 
-# An old form and its replacement are one program after the checker.
-pair() {
-    i=0
-    for body in "$1" "$2"; do
-        i=$((i + 1))
-        printf 'module sample\ntable T { name: str, n: u64 }\nfn f(a: str, b: str, i: u64) -> u64 uses { T } { %s }\nfn main() -> u64 { 0 }\n' "$body" > "$out/pair$i.ax"
-        "$compiler" --llvm "$out/pair$i.ax" "$out/pair$i.ll" > "$out/log" || { cat "$out/log" >&2; exit 1; }
-    done
-    cmp "$out/pair1.ll" "$out/pair2.ll" || { echo "$2" >&2; exit 1; }
-}
-pair 'Str.len(a) + Str.len(T[i].name)' 'a.len() + T[i].name.len()'
-pair 'Str.byte_at(a, i) + Str.byte_at(T[0].name, i + 1)' 'a.byte_at_or(i, 0) + T[0].name.byte_at_or(i + 1, 0)'
-pair 'Str.len(Str.slice(Str.slice(a, i, 3), 0, 1))' 'a.slice(i, 3).slice(0, 1).len()'
-pair 'if Str.eq(a, b) && !Str.eq(T[i].name, "x") { return 1; } 0' 'if a == b && T[i].name != "x" { return 1; } 0'
-
 # The faults of `byte_at` and of a precondition.
 fault() {
     printf 'module sample\n%s\n' "$1" > "$out/fault.ax"
@@ -144,7 +129,7 @@ fn f(a: str) -> u64 ensures |r| { r == 1 } { if a != "x" && a.len() > 1 { return
 fn f(a: str) -> u64 requires { a.len() == 0 } ensures |r| { r == 2 } { 1 }
 fn f(a: str) -> u64 ensures |r| { old(a.len()) == r } { 1 }
 fn f(a: str) -> u64 ensures |r| { a.byte_at(0) == r } { 1 }
-fn f(a: str) -> u64 ensures |r| { Range.new(0, 3).all(|i| a.byte_at(i) == r) } { 1 }
+fn f(a: str) -> u64 ensures |r| { (0..3).all(|i| a.byte_at(i) == r) } { 1 }
 fn f(a: str) -> u64 ensures |r| { r == 3 } { a.len() }
 fn f(a: str) -> u64 ensures |r| { r == 3 } { a.byte_at(0) }
 fn f(a: str) -> u64 ensures |r| { r == 3 } { "3".parse_u64().unwrap_or(3) }
@@ -159,7 +144,7 @@ fn f(k: u64) -> u64 uses { T } requires { k < T.len() } ensures |r| { r == 2 } {
 fn f(k: u64) -> u64 uses { T } requires { k < T.len() } ensures |r| { r == 0 } { T[k].name.len() }
 fn f(a: str) -> u64 ensures |r| { r == 1 } { let t = a == "x"; if t { 2 } else { 1 } }
 fn f(a: str) -> u64 ensures |r| { r == 1 } { if (if a == "x" { true } else { false }) { return 2; } 1 }
-fn f(a: str) -> u64 ensures |r| { r == 1 } { match a == "x" { true => 2, false => 1 } }
+fn f(a: str) -> u64 ensures |r| { r == 1 } { if a == "x" { 2 } else { 1 } }
 fn f(a: str, b: str) -> u64 requires { a == b } ensures |r| { r == 2 } { 1 }
 fn f(a: str, b: str) -> u64 requires { a == b, a != b } ensures |r| { r == 2 } { 1 }
 fn f(a: str, b: str) -> u64 ensures |r| { a == b || r == 2 } { 1 }

@@ -19,7 +19,7 @@ fn main() -> u64 uses { Console } {
     let mut source = new Record { high: 4294967333, low: 5, enabled: true };
     let mut copy = source;
     Console.print(source.low, source.enabled, source.high);
-    copy.low = copy.low + copy.high;
+    copy.low += copy.high;
     copy.enabled = false;
     source.high = 8;
     Console.print(source.low, source.enabled, source.high);

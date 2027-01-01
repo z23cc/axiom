@@ -87,7 +87,7 @@ KINDS = {
         "move": ["eat(take X)", "ea1(take X, @)", "ea2(@, take X)", "both(take X, @, take Y)", "eat(same(take X))"],
     },
     "B": {
-        "new": [NEW_VECTOR, "Vec<u8>.with_capacity(@ % 9)"],
+        "new": ["[]", "Vec<u8>.with_capacity(@ % 9)"],
         "read": ["X.len()", "X[0]", "X.clone().len()"],
         "change": ["X.pop()", "!X.push(@ % 250);", "!X.push(@ % 250);", "!X[0] = @;", "!X[@ % X.len()] += @;"],
         "move": [],
@@ -95,13 +95,13 @@ KINDS = {
     "T": {
         "new": [NEW_MAPS["u64"]],
         "read": ["X.len()", "X.get_or(@, @)", "bit(X.has(@))", "X.clone().get_or(@, @)"],
-        "change": ["bit(X.remove(@))", "!X[@] = @;", "!X[@] = X.get_or(@, 0) + @ % 9;", "!X[X.len()] = X.len();", "!X.clear();"],
+        "change": ["bit(X.remove(@))", "!X[@] = @;", "!X[@] = X.get_or(@, @) + @ % 9;", "!X[X.len()] = X.get_or(X.len(), 0);", "!X.clear();"],
         "move": [],
     },
     "W": {
         "new": [NEW_MAPS["str"]],
         "read": ["X.len()", 'X.get_or("a", @)', 'bit(X.has("b"))', 'X.clone().get_or("b", @)'],
-        "change": ['bit(X.remove("a"))', '!X["a"] = @;', '!X["b"] = @;', '!X["a"] = X.get_or("a", 0) + @ % 9;', "!X.clear();"],
+        "change": ['bit(X.remove("a"))', '!X["b"] = @;', '!X["a"] = X.get_or("a", 0) + @ % 9;', "!X.clear();"],
         "move": [],
     },
     "U": {
@@ -114,7 +114,7 @@ KINDS = {
         "new": ["mk(@)"],
         "read": ["X.size()", "X.n", "X.v.len()", "X.b.len()", "X.t.get_or(@, @)", "X.v[0]", "X.b[0]", "X.v.clone().len()"],
         "change": ["X.bump(@)", "!X.v.push(@);", "!X.b.push(@ % 99);", '!X.w["z"] = @;', "!X.n = @;", "!X.n += @ % 9;",
-                   "!X.v[0] = @;", "!X.v[@ % X.v.len()] += @ % 9;", "!X.b[0] += @;", "!X.t[@] = @;", "!X.t[X.n] = X.t.get_or(X.n, 0) + @ % 9;", '!X.w["z"] = X.w.get_or("z", 0) + 1;'],
+                   "!X.v[0] = @;", "!X.v[@ % X.v.len()] += @ % 9;", "!X.b[0] += @;", "!X.t[@] = @;", "!X.t[X.n] = X.t.get_or(X.n, 0) + @ % 9;"],
         "move": ["X.end(@)"],
     },
     "D": {
@@ -131,8 +131,6 @@ KINDS = {
     },
     "S": {"new": ["open(@)"], "read": ["X.n"], "change": [], "move": ["shut(take X, @)"]},
 }
-# A variable with an empty list needs its type.
-EMPTY = {"B": ": Vec<u8>"}
 TYPES = {"V": "Vec<u64>", "D": "D", "S": "S<Open>"}
 ARGUMENTS = [("true", 0), ("false", 1), ("true", 2), ("false", 3), ("true", 5), ("false", 9)]
 
@@ -286,10 +284,12 @@ class Generator:
                     text = f"same(take {old.name})"
                 gone.add(old.name)
             else:
-                text = self.new(new, scope, gone, held)
+                text = rng.choice(KINDS[new]["new"])
+                while "@" in text:
+                    text = text.replace("@", self.number(scope, gone, held, 1), 1)
             changes = self.chance(0.85) and new != "S"
             scope.append(Variable(name, new, changes, True, depth))
-            return [f"let {'mut ' if changes else ''}{name}{EMPTY.get(new, '') if text == NEW_VECTOR else ''} = {text};"]
+            return [f"let {'mut ' if changes else ''}{name}{': Vec<u8>' if new == 'B' else ''} = {text};"]
         if kind < 11:
             text = self.use(scope, gone, held, 2, True)
             if text is None:
@@ -321,17 +321,18 @@ class Generator:
                 "c": ["true", "false"],
             }.get(subject, ["0", "1 | 2", "_"])
             ends, arms, z = [], [], self.fresh("z")
-            for pattern in patterns:
-                pattern = re.sub(r"[ze](?=\))", z, pattern)
+            patterns = [re.sub(r"[ze](?=\))", z, pattern) for pattern in patterns]
+            for _ in patterns:
                 end = set(gone)
-                arms.append(f"{pattern} => {self.number(scope, end, held, 2)}")
+                arms.append(self.number(scope, end, held, 2))
                 ends.append(end)
             for end in ends:
                 gone |= end
+            name = self.fresh("m")
             if subject == "c":
-                yes, no = (arm.split(" => ", 1)[1] for arm in arms)
-                return [f"let {self.fresh('m')} = if c {{ {yes} }} else {{ {no} }};"]
-            return [f"let {self.fresh('m')} = match {subject} {{ {', '.join(arms)} }};"]
+                return [f"let {name} = if c {{ {arms[0]} }} else {{ {arms[1]} }};"]
+            arms = ", ".join(f"{pattern} => {arm}" for pattern, arm in zip(patterns, arms))
+            return [f"let {name} = match {subject} {{ {arms} }};"]
         if kind < 20 and depth > 0:
             return self.loop(scope, gone, held, depth)
         if kind == 20 and depth > 0:
@@ -347,7 +348,7 @@ class Generator:
         text = self.rng.choice(KINDS[kind]["new"])
         while "@" in text:
             text = text.replace("@", self.number(scope, gone, held, 1), 1)
-        return re.sub(r"\b(\w+): \1(?=[, ])", r"\1", text)
+        return text
 
     def owner(self, scope, gone, held, depth, loop, kind):
         """A container that gets another variable, or a variable that gets another container."""
@@ -467,7 +468,8 @@ class Generator:
             lines.append("}")
         lines.append(f"fn main() -> u64 uses {{ Console, Io }} {{ let from = {START};")
         lines += [f'if from <= {at} {{ Console.print("run", {at}); run{at}(); }}' for at in range(len(ARGUMENTS))]
-        return "\n".join(lines + ["0 }"]) + "\n"
+        # A field with the name of its value is `n`, not `n: n`.
+        return re.sub(r"\b(n|m): \1(?=,| \})", r"\1", "\n".join(lines + ["0 }"]) + "\n")
 
 
 CREATE = ["vec_new", "vec_with_capacity", "vec_u8_new", "vec_u8_with_capacity", "map_new", "smap_new", "strbuf_new", "strbuf_with_capacity"]

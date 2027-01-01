@@ -33,7 +33,7 @@ fn choose(early: bool) -> u64 uses { Console } {
     let outer = [30];
     let mut i: u64 = 0;
     while i < 2 {
-        let mut local = Vec.new();
+        let mut local: Vec<u64> = [];
         local.push(i + 4);
         if early {
             let extra = [8];
@@ -49,12 +49,12 @@ fn choose(early: bool) -> u64 uses { Console } {
 }
 
 fn main() -> u64 uses { Console } {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(7);
     v;
     Console.print("borrow", first(v), v[0]);
     [9, 10];
-    Vec.new();
+    [];
     Console.print("kept", v[0]);
 
     let normal = choose(false);
@@ -64,7 +64,7 @@ fn main() -> u64 uses { Console } {
 
     arena {
         let a = [11];
-        let mut b = Vec.new();
+        let mut b: Vec<u64> = [];
         b.push(12);
         Console.print("arena", first(a), first(b));
     }
@@ -184,4 +184,4 @@ clang -O0 -Wno-override-module "$@"
 "$out/demo" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 
-echo 'PASS Vec literal and Vec.new() lifetimes'
+echo 'PASS lifetimes of Vec literals'

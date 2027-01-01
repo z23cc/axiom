@@ -59,7 +59,7 @@ core payload_fits 's/^    start <= have \&\& /    /'
 core payload_fits 's/len <= have - start - 2/len < have - start - 2/'
 core block_size 's/r <= 2097152/r <= 2097151/'
 core block_size 's/, size <= 2097152 }/ }/'
-core block_size 's/size = size \* 2;/size = size * 3;/'
+core block_size 's/size \*= 2;/size *= 3;/'
 core block_size 's/len <= 1048576 }/len <= 2097153 }/'
 
 # Products at both ends of i64.
@@ -122,11 +122,11 @@ impl Index {
 fn main() -> u64 uses { Console } {
     let mut x = new Index { seen: Map<str, u64>.new(), key: StrBuf.new() };
     Console.print(x.load("first"));
-    x.seen.set(x.key.as_str(), 1);
+    x.seen[x.key.as_str()] = 1;
     Console.print(x.load("other"), x.seen.has("first"), x.seen.has(x.key.as_str()));
-    x.seen.set(x.key.as_str(), 2);
-    Console.print(x.load("first"), x.both(), x.seen.get(x.key.as_str()), x.both());
-    Console.print(Str.eq(x.key.as_str(), "other"), Str.len(x.key.as_str()), Str.byte_at(x.key.as_str(), 4));
+    x.seen[x.key.as_str()] = 2;
+    Console.print(x.load("first"), x.both(), x.seen.get_or(x.key.as_str(), 0), x.both());
+    Console.print(x.key.as_str() == "other", x.key.as_str().len(), x.key.as_str().byte_at_or(4, 0));
     let kept = x.key.as_str();
     Console.print(x.load("changed"), kept, x.key.as_str());
     x.seen.remove("first");
@@ -154,7 +154,7 @@ fi
 # Nothing proves the loops of a test, so a wrong measure there must not pass.
 cat > "$out/measure.ax" <<'AX'
 module measure
-test "counts" { let mut i: u64 = 0; while i < 3 decreases { i } { i = i + 1; } assert_eq(i, 3); }
+test "counts" { let mut i: u64 = 0; while i < 3 decreases { i } { i += 1; } assert_eq(i, 3); }
 fn main() -> u64 { 0 }
 AX
 expect 3 '`decreases` in a test' "$compiler" --verify-only "$out/measure.ax"

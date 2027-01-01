@@ -36,7 +36,7 @@ fn block_size(len: u64) -> u64
 {
     let mut size = 16;
     while size < len {
-        size = size * 2;
+        size *= 2;
     }
     size
 }
@@ -74,12 +74,12 @@ impl Kv {
     pub fn new() -> Kv {
         new Kv {
             index: Map<str, u64>.new(),
-            starts: Vec<u64>.new(),
-            sizes: Vec<u64>.new(),
-            lens: Vec<u64>.new(),
+            starts: [],
+            sizes: [],
+            lens: [],
             free: Map<u64, u64>.new(),
-            heap: Vec<u8>.new(),
-            args: Vec<u64>.new(),
+            heap: [],
+            args: [],
             key: StrBuf.new(),
             number: 0,
             broken: false,
@@ -98,7 +98,7 @@ impl Kv {
     pub fn feed(mut self, input: str, max_commands: u64) -> Fed {
         self.out.clear();
         self.broken = false;
-        let len = Str.len(input);
+        let len = input.len();
         let have = len;
         let mut used = 0;
         let mut commands = 0;
@@ -111,7 +111,7 @@ impl Kv {
             used = end;
             if self.args.len() > 0 {
                 self.execute(input);
-                commands = commands + 1;
+                commands += 1;
             }
         }
         new Fed { used, commands, close: self.broken }
@@ -119,23 +119,23 @@ impl Kv {
 
     fn parse(mut self, input: str, at: u64, have: u64) -> u64 {
         self.args.clear();
-        if Str.byte_at(input, at) != 42 { return self.parse_inline(input, at, have); }
+        if input.byte_at_or(at, 0) != 42 { return self.parse_inline(input, at, have); }
         let mut next = self.header(input, at + 1, have, max_args());
         if next == 0 { return 0; }
         let mut count = self.number;
         while count > 0 {
             if next >= have { return 0; }
-            if Str.byte_at(input, next) != 36 { return self.reject("expected '$'"); }
+            if input.byte_at_or(next, 0) != 36 { return self.reject("expected '$'"); }
             let start = self.header(input, next + 1, have, max_bulk());
             if start == 0 || !payload_fits(start, self.number, have) { return 0; }
             let end = start + self.number;
-            if Str.byte_at(input, end) != 13 || Str.byte_at(input, end + 1) != 10 {
+            if input.byte_at_or(end, 0) != 13 || input.byte_at_or(end + 1, 0) != 10 {
                 return self.reject("expected CRLF after bulk");
             }
             self.args.push(start);
             self.args.push(end);
             next = end + 2;
-            count = count - 1;
+            count -= 1;
         }
         next
     }
@@ -144,17 +144,17 @@ impl Kv {
         let mut n = 0;
         let mut i = start;
         while i < have {
-            let b = Str.byte_at(input, i);
+            let b = input.byte_at_or(i, 0);
             if b == 13 && i > start {
                 if i + 1 >= have { return 0; }
-                if Str.byte_at(input, i + 1) != 10 { return self.reject("invalid length"); }
+                if input.byte_at_or(i + 1, 0) != 10 { return self.reject("invalid length"); }
                 self.number = n;
                 return i + 2;
             }
             if b < 48 || b > 57 { return self.reject("invalid length"); }
             n = append_digit(n, b - 48);
             if n > limit { return self.reject("invalid length"); }
-            i = i + 1;
+            i += 1;
         }
         0
     }
@@ -163,7 +163,7 @@ impl Kv {
         let mut start = at;
         let mut i = at;
         while i < have {
-            let b = Str.byte_at(input, i);
+            let b = input.byte_at_or(i, 0);
             if b == 10 || b == 13 || b == 32 || b == 9 {
                 if i > start {
                     if self.args.len() >= max_args() * 2 || i - start > max_bulk() {
@@ -174,7 +174,7 @@ impl Kv {
                 }
                 start = i + 1;
             }
-            i = i + 1;
+            i += 1;
             if b == 10 { return i; }
         }
         0
@@ -188,7 +188,7 @@ impl Kv {
         0
     }
 
-    fn execute(mut self, input: str) -> unit {
+    fn execute(mut self, input: str) {
         let argc = self.args.len() / 2;
         let command = self.command(input);
         if !takes(command, argc) {
@@ -207,14 +207,14 @@ impl Kv {
     }
 
     fn command(self, input: str) -> u64 {
-        let mut i = self.args.get(0);
-        let end = self.args.get(1);
+        let mut i = self.args[0];
+        let end = self.args[1];
         if end - i > 6 { return 0; }
         let mut name = 0;
         while i < end {
-            let b = Str.byte_at(input, i);
+            let b = input.byte_at_or(i, 0);
             name = name * 256 + if b >= 97 && b <= 122 { b - 32 } else { b };
-            i = i + 1;
+            i += 1;
         }
         if name == 0x474554 { return 4; }
         if name == 0x534554 { return 3; }
@@ -227,65 +227,65 @@ impl Kv {
         0
     }
 
-    fn ping(mut self, input: str, argc: u64) -> unit {
+    fn ping(mut self, input: str, argc: u64) {
         if argc == 2 { self.echo(input); } else { self.out.push_str("+PONG\r\n"); }
     }
 
-    fn echo(mut self, input: str) -> unit {
-        let start = self.args.get(2);
-        let end = self.args.get(3);
+    fn echo(mut self, input: str) {
+        let start = self.args[2];
+        let end = self.args[3];
         self.bulk_header(end - start);
         self.out.push_slice(input, start, end);
         self.out.push_str("\r\n");
     }
 
-    fn set(mut self, input: str, argc: u64) -> unit {
+    fn set(mut self, input: str, argc: u64) {
         if argc > 3 {
             self.error("ERR syntax error");
             return;
         }
-        let start = self.args.get(4);
-        let end = self.args.get(5);
+        let start = self.args[4];
+        let end = self.args[5];
         let slot = self.find(input, 1);
         self.store(slot, input, start, end);
         self.out.push_str("+OK\r\n");
     }
 
-    fn get(mut self, input: str) -> unit {
+    fn get(mut self, input: str) {
         let slot = self.find(input, 1);
         if slot == 0 {
             self.out.push_str("$-1\r\n");
             return;
         }
-        let start = self.starts.get(slot - 1);
-        let len = self.lens.get(slot - 1);
+        let start = self.starts[slot - 1];
+        let len = self.lens[slot - 1];
         self.bulk_header(len);
         let mut i = start;
         let mut ascii = true;
         while i < start + len {
-            if self.heap.get(i) > 127 { ascii = false; }
-            i = i + 1;
+            if self.heap[i] > 127 { ascii = false; }
+            i += 1;
         }
         if ascii { self.push_bytes(start, start + len); } else { self.push_text(start, start + len); }
         self.out.push_str("\r\n");
     }
 
-    fn push_bytes(mut self, start: u64, end: u64) -> unit {
+    fn push_bytes(mut self, start: u64, end: u64) {
         let mut i = start;
         while i < end {
-            self.out.push_byte(self.heap.get(i));
-            i = i + 1;
+            self.out.push_byte(self.heap[i]);
+            i += 1;
         }
     }
 
-    fn push_text(mut self, start: u64, end: u64) -> unit {
+    fn push_text(mut self, start: u64, end: u64) {
         let mut decoded = false;
         arena {
             let mut bytes = Bytes.with_capacity(end - start);
             let mut i = start;
             while i < end {
-                bytes.push(self.heap.get(i));
-                i = i + 1;
+                bytes.push(self.heap[i]);
+                i += 1;
             }
             let text = bytes.into_utf8();
             decoded = text.is_ok();
@@ -294,7 +294,7 @@ impl Kv {
         if !decoded { self.push_bytes(start, end); }
     }
 
-    fn delete(mut self, input: str, argc: u64) -> unit {
+    fn delete(mut self, input: str, argc: u64) {
         let mut removed = 0;
         let mut arg = 1;
         while arg < argc {
@@ -302,42 +302,42 @@ impl Kv {
             if slot != 0 {
                 self.release(slot);
                 self.index.remove(self.key.as_str());
-                removed = removed + 1;
+                removed += 1;
             }
-            arg = arg + 1;
+            arg += 1;
         }
         self.integer(removed);
     }
 
-    fn exists(mut self, input: str, argc: u64) -> unit {
+    fn exists(mut self, input: str, argc: u64) {
         let mut found = 0;
         let mut arg = 1;
         while arg < argc {
-            if self.find(input, arg) != 0 { found = found + 1; }
-            arg = arg + 1;
+            if self.find(input, arg) != 0 { found += 1; }
+            arg += 1;
         }
         self.integer(found);
     }
 
-    fn size(mut self) -> unit {
+    fn size(mut self) {
         let keys = self.index.len();
         self.integer(keys);
     }
 
-    fn step(mut self, input: str) -> unit {
+    fn step(mut self, input: str) {
         let slot = self.find(input, 1);
         let mut value = 0;
         if slot != 0 {
-            let start = self.starts.get(slot - 1);
+            let start = self.starts[slot - 1];
             let mut i = start;
-            while i < start + self.lens.get(slot - 1) {
-                let b = self.heap.get(i);
+            while i < start + self.lens[slot - 1] {
+                let b = self.heap[i];
                 if b < 48 || b > 57 {
                     self.error("ERR value is not an integer or out of range");
                     return;
                 }
                 value = value * 10 + b - 48;
-                i = i + 1;
+                i += 1;
             }
         }
         arena {
@@ -351,38 +351,38 @@ impl Kv {
     }
 
     fn find(mut self, input: str, arg: u64) -> u64 {
-        let mut i = self.args.get(arg * 2);
-        let end = self.args.get(arg * 2 + 1);
+        let mut i = self.args[arg * 2];
+        let end = self.args[arg * 2 + 1];
         self.key.clear();
         while i < end {
-            self.key.push_byte(Str.byte_at(input, i));
-            i = i + 1;
+            self.key.push_byte(input.byte_at_or(i, 0));
+            i += 1;
         }
         self.index.get_or(self.key.as_str(), 0)
     }
 
-    fn store(mut self, found: u64, text: str, start: u64, end: u64) -> unit {
+    fn store(mut self, found: u64, text: str, start: u64, end: u64) {
         let len = end - start;
         let size = block_size(len);
         let mut slot = found;
-        if slot == 0 || self.sizes.get(slot - 1) != size {
+        if slot == 0 || self.sizes[slot - 1] != size {
             if slot != 0 { self.release(slot); }
             slot = self.acquire(size);
-            arena { self.index.set(Str.slice(self.key.as_str(), 0, self.key.len()), slot); }
+            arena { self.index[self.key.as_str().slice(0, self.key.len())] = slot; }
         }
-        self.lens.set(slot - 1, len);
-        let block = self.starts.get(slot - 1);
+        self.lens[slot - 1] = len;
+        let block = self.starts[slot - 1];
         let mut i = 0;
         while i < len {
-            self.heap.set(block + i, Str.byte_at(text, start + i));
-            i = i + 1;
+            self.heap[block + i] = text.byte_at_or(start + i, 0);
+            i += 1;
         }
     }
 
     fn acquire(mut self, size: u64) -> u64 {
         let slot = self.free.get_or(size, 0);
         if slot != 0 {
-            self.free.set(size, self.lens.get(slot - 1));
+            self.free[size] = self.lens[slot - 1];
             return slot;
         }
         self.starts.push(self.heap.len());
@@ -391,37 +391,37 @@ impl Kv {
         let mut i = 0;
         while i < size {
             self.heap.push(0);
-            i = i + 1;
+            i += 1;
         }
         self.starts.len()
     }
 
-    fn release(mut self, slot: u64) -> unit {
-        let size = self.sizes.get(slot - 1);
-        self.lens.set(slot - 1, self.free.get_or(size, 0));
-        self.free.set(size, slot);
+    fn release(mut self, slot: u64) {
+        let size = self.sizes[slot - 1];
+        self.lens[slot - 1] = self.free.get_or(size, 0);
+        self.free[size] = slot;
     }
 
-    fn error(mut self, reason: str) -> unit {
+    fn error(mut self, reason: str) {
         self.out.push_byte(45);
         self.out.push_str(reason);
         self.out.push_str("\r\n");
     }
 
-    fn integer(mut self, n: u64) -> unit {
+    fn integer(mut self, n: u64) {
         self.out.push_byte(58);
         self.out.push_u64(n);
         self.out.push_str("\r\n");
     }
 
-    fn bulk_header(mut self, len: u64) -> unit {
+    fn bulk_header(mut self, len: u64) {
         self.out.push_byte(36);
         self.out.push_u64(len);
         self.out.push_str("\r\n");
     }
 }
 
-fn show(reply: str) uses { Console } { Console.print(Str.len(reply), reply); }
+fn show(reply: str) uses { Console } { Console.print(reply.len(), reply); }
 
 fn main() -> u64 uses { Console } {
     let mut kv = Kv.new();
@@ -446,7 +446,7 @@ fn main() -> u64 uses { Console } {
             let step = kv.feed(line.as_str(), 9);
             if step.commands != 3 { Console.print("bad round", round); }
         }
-        round = round + 1;
+        round += 1;
     }
     show(kv.reply());
     let end = kv.feed("GET key88\r\nDBSIZE\r\n*1\r\n!", 9);
@@ -466,7 +466,7 @@ struct Fault { code: u64 }
 impl All {
     fn new(n: u64) -> All {
         if n == 0 { return All.made(1); }
-        new All { n, s: StrBuf.new(), m: Map<u64, u64>.new(), t: Map<str, u64>.new(), b: Vec<u8>.new(), v: Vec<u64>.new() }
+        new All { n, s: StrBuf.new(), m: Map<u64, u64>.new(), t: Map<str, u64>.new(), b: [], v: [] }
     }
     fn made(n: u64) -> All { All.new(n) }
     fn sized(n: u64) -> Result<Count, Fault> {
@@ -496,36 +496,36 @@ fn leave(at: u64) -> u64 {
         arena {
             let mut inner = All.made(i);
             outer.s.push_str(text.as_str());
-            outer.t.set(Str.concat("k", text.as_str()), i);
+            outer.t[f"k{text.as_str()}"] = i;
             total += inner.grow() + outer.grow();
             if i == 3 { continue; }
             if i == 7 { break; }
         }
         let mut words = Map<str, u64>.new();
-        words.set(text.as_str(), 1);
+        words[text.as_str()] = 1;
         if i == at { return total * 100 + words.len(); }
     }
-    total * 100 + outer.t.get("k7")
+    total * 100 + outer.t.get_or("k7", 0)
 }
 
 fn main() -> u64 uses { Console } {
     let mut a = All.new(3);
     // A call that changes the containers of its receiver does so before the receiver reads them.
-    Console.print(a.grow(), a.peek(a.grow()), a.v.get(a.grow() - 1));
-    Console.print(a.m.get_or(3, 9), a.t.get_or("x", 8), a.m.get(3), a.t.get("x"), a.v.pop());
+    Console.print(a.grow(), a.peek(a.grow()), a.v[a.grow() - 1]);
+    Console.print(a.m.get_or(3, 9), a.t.get_or("x", 8), a.m.get_or(3, 0), a.t.get_or("x", 0), a.v.pop());
     let mut i = 0;
     while i < 3000 {
-        a.m.set(i, i * 2);
-        a.t.set(Str.concat("k", a.s.as_str()), i);
+        a.m[i] = i * 2;
+        a.t[f"k{a.s.as_str()}"] = i;
         a.s.push_byte(65 + i % 26);
         a.b.push(i);
         i += 1;
     }
-    Console.print(a.m.len(), a.t.len(), a.s.len(), a.b.len(), a.m.get_or(77, 1), a.b.get(300));
+    Console.print(a.m.len(), a.t.len(), a.s.len(), a.b.len(), a.m.get_or(77, 1), a.b[300]);
     Console.print(a.m.has(4000), a.t.has("kabababA"), a.m.remove(1), a.t.remove("q"), a.t.remove("kabababA"), a.t.len());
-    a.b.set(0, 510 + 1);
-    a.v.set(0, 99);
-    Console.print(a.b.get(0), a.b.pop(), a.v.contains(99));
+    a.b[0] = 510 + 1;
+    a.v[0] = 99;
+    Console.print(a.b[0], a.b.pop(), a.v.contains(99));
     a.m.clear();
     a.t.clear();
     a.v.clear();
@@ -536,7 +536,7 @@ fn main() -> u64 uses { Console } {
     a.s.push_slice("hello", 2, 90);
     a.s.push_byte(0);
     a.s.push_u64(18446744073709551615);
-    Console.print(a.s.as_str(), Str.len(a.s.as_str()));
+    Console.print(a.s.as_str(), a.s.as_str().len());
     Console.print(Str.find_byte("a-b-c", 45, 2), Str.find_byte("abc", 45, 0), Str.find_byte("abc", 97, 9));
     Console.print(leave(1), leave(5), leave(99));
     Console.print(code(All.sized(3)), code(All.sized(4)), code(All.sized(5)));
@@ -568,12 +568,12 @@ fn side(n: u64) -> str uses {Console} { Console.print("side", n); "def" }
 fn at(n: u64) -> u64 {
   let mut b = Bytes.new();
   b.push(n); b.push(256 + 65);
-  match b.into_utf8() { Ok(s) => 100 + Str.len(s), Err(e) => e.offset }
+  match b.into_utf8() { Ok(s) => 100 + s.len(), Err(e) => e.offset }
 }
 fn main() -> u64 uses {Console} {
   let mut t = new T { out: StrBuf.new(), n: 0 };
   Console.print(t.text(65, 0xC3, 0xA9), t.text(66, 0xFF, 1), t.text(0, 1, 2), t.n);
-  Console.print(t.out.as_str(), Str.slice("hello", 1, 3));
+  Console.print(t.out.as_str(), "hello".slice(1, 3));
   let mut i: u64 = 0;
   while i < 3 { let mut b = Bytes.with_capacity(0); b.push(i * 100); let r = b.to_utf8(); let k = b.into_utf8(); Console.print(r.is_ok(), k.is_err(), k.unwrap_or(side(i))); i += 1; if i == 2 { continue; } }
   Console.print(at(0), at(66), at(200));
@@ -666,7 +666,7 @@ reject() {
     fi
 }
 owner='struct B { v: Vec<u64>, s: StrBuf }
-fn mk() -> B { new B { v: Vec<u64>.new(), s: StrBuf.new() } }'
+fn mk() -> B { new B { v: [], s: StrBuf.new() } }'
 main='fn main() -> u64 { 0 }'
 open='let mut b = mk();'
 text='let mut s = StrBuf.new();'
@@ -686,21 +686,21 @@ reject nested "$owner struct C { b: B } fn main() -> u64 { let c = new C { b: mk
 reject returned_self "$owner impl B { fn f(self) -> B { self } } $main" 3 "$copies"
 reject local_copy "fn main() -> u64 { $text let t = s; 0 }" 3 "$copies"
 reject local_replaced "fn main() -> u64 { $text s = [1]; 0 }" 3 'expected StrBuf, found Vec'
-reject local_field "$owner fn main() -> u64 { $text let b = new B { v: Vec<u64>.new(), s: s }; s.len() }" 3 'use of moved variable `s`'
+reject local_field "$owner fn main() -> u64 { $text let b = new B { v: [], s }; s.len() }" 3 'use of moved variable `s`'
 reject loose "fn main() -> u64 { StrBuf.new(); 0 }" 3 'a new container needs a `let`'
-reject old_vector "$owner fn main() -> u64 { let v = Vec.new(); let b = new B { v: v, s: StrBuf.new() }; v.len() }" 3 'use of moved variable `v`'
+reject old_vector "$owner fn main() -> u64 { let v: Vec<u64> = []; let b = new B { v, s: StrBuf.new() }; v.len() }" 3 'use of moved variable `v`'
 reject element 'struct B { v: Vec<str> } fn main() -> u64 { 0 }' 2 'are supported as containers'
 reject key 'struct B { v: Map<u64, str> } fn main() -> u64 { 0 }' 2 'are supported as containers'
 reject text_arg "$owner fn main() -> u64 { $open b.s.push_str(1); 0 }" 3 'expected str, found u64' both
 reject immutable "$owner fn main() -> u64 { let b = mk(); b.v.push(1); 0 }" 3 'cannot mutate immutable binding' both
-reject immutable_self "$owner impl B { fn f(self) -> unit { self.s.clear(); } } $main" 3 'cannot mutate immutable binding' both
+reject immutable_self "$owner impl B { fn f(self) { self.s.clear(); } } $main" 3 'cannot mutate immutable binding' both
 reject immutable_local "fn main() -> u64 { let s = StrBuf.new(); s.push_byte(1); 0 }" 3 'cannot mutate immutable binding' both
 # The containers keep copies, but a str in the same struct would not.
 reject arena_str 'struct N { s: StrBuf, last: str }
-impl N { fn put(mut self, t: str) -> unit { self.s.push_str(t); self.last = t; } }
-fn main() -> u64 { let mut n = new N { last: "", s: StrBuf.new() }; arena { n.put(Str.concat("a", "b")); } Str.len(n.last) }' \
+impl N { fn put(mut self, t: str) { self.s.push_str(t); self.last = t; } }
+fn main() -> u64 { let mut n = new N { last: "", s: StrBuf.new() }; arena { n.put(f"a{1}"); } n.last.len() }' \
     3 'would keep a str' both
-reject arena_text "fn main() -> u64 { let mut t = \"\"; arena { $text s.push_byte(65); t = s.as_str(); } Str.len(t) }" 3 'would keep a str' both
+reject arena_text "fn main() -> u64 { let mut t = \"\"; arena { $text s.push_byte(65); t = s.as_str(); } t.len() }" 3 'would keep a str' both
 
 bytes='import std_bytes;
 fn eaten() -> u64 { let mut b = Bytes.new(); b.push(65);'
@@ -708,22 +708,22 @@ used='use of moved variable'
 reject consumed "$bytes let t = b.into_utf8(); b.len() } $main" 3 "$used" both
 reject consumed_twice "$bytes let t = b.into_utf8(); let u = b.into_utf8(); 0 } $main" 3 "$used" both
 reject consumed_push "$bytes let t = b.into_utf8(); b.push(1); 0 } $main" 3 "$used" both
-reject consumed_branch "$bytes if Str.len(\"a\") == 1 { let t = b.into_utf8(); } b.len() } $main" 3 "$used" both
+reject consumed_branch "$bytes if \"a\".len() == 1 { let t = b.into_utf8(); } b.len() } $main" 3 "$used" both
 reject consumed_loop "$bytes let mut i = 0; while i < 2 { let t = b.into_utf8(); i += 1; } i } $main" 3 'still uses' both
 ends='struct O { v: Vec<u64> }
 impl O { fn end(take self) -> u64 { self.v.len() } fn at(self, n: u64) -> u64 { n } fn put(mut self, n: u64) -> u64 { n } }
-fn main() -> u64 { let mut o = new O { v: Vec<u64>.new() };'
+fn main() -> u64 { let mut o = new O { v: [] };'
 reject consumed_receiver "$bytes b.get(n(b.into_utf8()) - 1) }
-fn n(r: Result<str, BytesError>) -> u64 { match r { Ok(s) => Str.len(s), Err(e) => 9 } } $main" 3 'still uses' both
-reject consumed_field "$ends o.v.get(o.end()) }" 3 'still uses' both
+fn n(r: Result<str, BytesError>) -> u64 { match r { Ok(s) => s.len(), Err(e) => 9 } } $main" 3 'still uses' both
+reject consumed_field "$ends o.v[o.end()] }" 3 'still uses' both
 reject consumed_value "$ends o.at(o.end()) }" 3 'still uses' both
 reject consumed_mut "$ends o.put(o.end()) }" 3 'still uses' both
 # A struct with a destructor has other rules, so it holds no container.
-reject destructor 'struct O { v: Vec<u64> } impl Drop for O { fn drop(self) -> unit { } } fn main() -> u64 { 0 }' 3 'its own destructor'
+reject destructor 'struct O { v: Vec<u64> } impl Drop for O { fn drop(self) { } } fn main() -> u64 { 0 }' 3 'its own destructor'
 reject payload 'enum E { A { v: Vec<u64> }, B } fn main() -> u64 { 0 }' 2 'are supported as struct fields'
 reject consumed_self "$owner impl B { fn end(take self) -> u64 { self.v.len() } fn f(self) -> u64 { self.end() } } $main" 3 'cannot move the borrowed parameter'
 reject private_data "$bytes b.data.len() } $main" 3 'cannot access private field' both
-reject freeze "$owner struct D { d: Vec<u8> } fn main() -> u64 { let d = new D { d: Vec<u8>.new() }; Str.len(d.d.__freeze_utf8()) }" 3 'is private to the standard library'
+reject freeze "$owner struct D { d: Vec<u8> } fn main() -> u64 { let d = new D { d: [] }; d.d.__freeze_utf8().len() }" 3 'is private to the standard library'
 reject default_type "$bytes let t = b.into_utf8(); let u = t.unwrap_or(1); 0 } $main" 3 'expected str, found u64' both
 
 # The prover has no model of containers, nor of a Result with a str.
@@ -739,7 +739,7 @@ unproven() {
 }
 unproven local "fn f() -> u64 ensures |r| { r == 0 } { $text s.push_byte(1); s.len() } $main" 'UNPROVEN `f`'
 unproven count "$owner fn f() -> u64 ensures |r| { r == 1 } { $open b.v.push(1); b.v.len() } $main" 'UNPROVEN `f`'
-unproven receiver "$owner impl B { fn put(mut self) -> unit { self.v.push(1); } }
+unproven receiver "$owner impl B { fn put(mut self) { self.v.push(1); } }
 fn f() -> u64 ensures |r| { r == 0 } { $open b.put(); b.v.len() } $main" 'UNPROVEN `f`'
 unproven text_result "import std_bytes;
 fn f() -> u64 ensures |r| { r == 1 } { let b = Bytes.new(); let t = b.into_utf8(); if t.is_ok() { 1 } else { 0 } } $main" 'UNPROVEN `f`'
