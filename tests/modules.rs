@@ -676,6 +676,42 @@ fn a_private_item_of_an_import_does_not_hide_a_built_in_type() {
 }
 
 #[test]
+fn only_pub_is_public() {
+    let lib = "module lib
+pub struct S { pub a: u64, b: u64 }
+impl S {
+    pub fn make() -> S { new S { a: 1, b: 2 } }
+    fn inner(self) -> u64 { self.b }
+}
+pub enum E { One { n: u64 } }
+pub trait Show { fn show(self) -> u64; }
+impl Show for S { fn show(self) -> u64 { self.inner() } }
+pub fn one() -> E { new E.One { n: 1 } }
+fn hidden() -> u64 { 1 }
+";
+    let main = |body: &str| format!("module main\nimport lib;\nfn main() -> u64 {{ {body} }}\n");
+    let public = "let s = S.make(); let n = match one() { E.One as e => e.n }; s.a + s.show() + n";
+    agree_in(&main(public), &[("lib.ax", lib)], 4);
+    let plain = "module lib\nfn hidden() -> u64 { 1 }\n";
+    for (lib, body, code) in [
+        (lib, "S.make().b", "PRIVATE_FIELD_ACCESS"),
+        (
+            lib,
+            "let s = new S { a: 1, b: 2 }; s.a",
+            "PRIVATE_FIELD_ACCESS",
+        ),
+        (lib, "S.make().inner()", "PRIVATE_SYMBOL_ACCESS"),
+        (lib, "lib::hidden()", "PRIVATE_SYMBOL_ACCESS"),
+        (lib, "hidden()", "PRIVATE_SYMBOL_ACCESS"),
+        // A module without any `pub`.
+        (plain, "hidden()", "PRIVATE_SYMBOL_ACCESS"),
+    ] {
+        let found = errors(&main(body), &[("lib.ax", lib)]);
+        assert!(found.iter().any(|(c, ..)| c == code), "{body}: {found:?}");
+    }
+}
+
+#[test]
 fn the_methods_of_a_trait_are_as_visible_as_the_trait() {
     let lib = "module lib
         pub struct Account { balance: u64 }

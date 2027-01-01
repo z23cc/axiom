@@ -1,6 +1,6 @@
 use crate::ast::*;
 use crate::frontend::manifest::Manifest;
-use crate::frontend::namespaces::{Names, VisibilityRule, merge_files};
+use crate::frontend::namespaces::{Names, merge_files};
 use crate::frontend::resolve::{Resolution, replay};
 use crate::lexer::{TokenKind, tokenize};
 use crate::opt::shorthand::Sites;
@@ -99,8 +99,6 @@ pub struct SourceSet<'src> {
     open: BTreeMap<PathBuf, Cow<'src, str>>,
     mode: SourceMode,
     imports: Option<Arc<ImportMap>>,
-    /// The rule of these files. The embedded library follows the one of the language.
-    rule: VisibilityRule,
     /// Whether old spellings are fine, for the tool that replaces them.
     old_syntax: bool,
 }
@@ -131,7 +129,6 @@ impl SourceSet<'_> {
             open: BTreeMap::new(),
             mode: SourceMode::Virtual,
             imports: imports.cloned().map(Arc::new),
-            rule: VisibilityRule::CURRENT,
             old_syntax: false,
         }
     }
@@ -141,16 +138,8 @@ impl SourceSet<'_> {
             open: BTreeMap::new(),
             mode: SourceMode::Disk,
             imports: None,
-            rule: VisibilityRule::CURRENT,
             old_syntax: false,
         }
-    }
-
-    /// The same files, read by another rule. `priv` has a meaning in the old one.
-    pub fn by(mut self, rule: VisibilityRule) -> Self {
-        self.rule = rule;
-        self.old_syntax |= rule == VisibilityRule::Mixed;
-        self
     }
 
     /// The same files, which can have old spellings.
@@ -628,13 +617,12 @@ impl<'a> Loader<'a> {
                 .sources
                 .read(fpath)
                 .map_err(|e| at(e, Span::default()))?;
-            let syntax =
-                crate::parser::parse_by(&src, self.sources.rule).map(|(module, ranges)| {
-                    if self.sources.mode == SourceMode::Virtual {
-                        self.item_ranges.insert(canon.clone(), ranges.into());
-                    }
-                    module
-                });
+            let syntax = crate::parser::parse_with_ranges(&src).map(|(module, ranges)| {
+                if self.sources.mode == SourceMode::Virtual {
+                    self.item_ranges.insert(canon.clone(), ranges.into());
+                }
+                module
+            });
             let mut m = syntax.map_err(|e| {
                 let place = if fpath == Path::new(SOURCE) {
                     String::new()

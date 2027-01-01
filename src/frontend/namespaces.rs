@@ -21,32 +21,9 @@ use std::path::PathBuf;
 type SourceFile = (PathBuf, String, Module);
 type Files = BTreeMap<String, SourceFile>;
 
-/// What a declaration without `pub` and `priv` means.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VisibilityRule {
-    /// A method and a field are public. An item is, as long as its module has no `pub`.
-    Mixed,
-    /// It is private. Columns, the fields of variants and the methods of traits have no visibility
-    /// of their own.
-    PrivateByDefault,
-}
-
-impl VisibilityRule {
-    /// The rule of the language. `Mixed` was the one before it.
-    pub const CURRENT: Self = Self::PrivateByDefault;
-}
-
-impl Default for VisibilityRule {
-    fn default() -> Self {
-        Self::CURRENT
-    }
-}
-
-/// Whether no other module may use the item `name` of `m`: a `priv` one, and once something is
-/// `pub`, each that is not. With `PrivateByDefault` the parser adds the rest to `private_symbols`.
+/// Whether no other module may use the item `name` of `m`, because it has no `pub`.
 pub(crate) fn is_private(m: &Module, name: &str) -> bool {
     m.private_symbols.contains(name)
-        || (!m.public_symbols.is_empty() && !m.public_symbols.contains(name))
 }
 
 pub fn merge_namespaced_modules(entry: &str, files: &Files) -> Module {

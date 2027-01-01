@@ -62,18 +62,6 @@ that do not parse are listed and stay. Run `cargo fmt` afterwards.
 `bench/selfhost/respelled.py` compares the LLVM IR, the runs and the proofs
 of every changed program before and after.
 
-## Visibility
-
-Everything without `pub` is private. `axiom fix <dir> --visibility` takes the
-`pub` off a method or field that no other module uses. Name the folder with every
-program that uses the modules. Columns, the fields of variants and
-the methods of traits follow what they belong to, and `main` needs no `pub`.
-
-The standard library and a package without `main` keep what they offer now.
-The report lists files that nothing here uses, and programs with errors, whose
-uses are not all known. In the second case the exit code is 2. A build script
-with `--export` counts as a use. Without `--write` the command only reports.
-
 ## Editing a draft
 
 Pass a top-level boolean `normalize` on `patch`, `batch`, `add_fn` or

@@ -51,10 +51,8 @@ impl Parser {
         }
         for (&n, &span) in &self.arrays {
             let name = format!("{PREFIX}{n}");
-            if self.rule == VisibilityRule::PrivateByDefault {
-                // As for every item that is printed without `pub`.
-                m.private_symbols.insert(name.clone());
-            }
+            // As for every item that is printed without `pub`.
+            m.private_symbols.insert(name.clone());
             m.items.push(Item::Struct(StructDef {
                 repr: Default::default(),
                 name,

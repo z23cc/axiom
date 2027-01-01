@@ -236,7 +236,6 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
             1..=1,
             &[
                 ("--syntax", Switch),
-                ("--visibility", Switch),
                 ("--write", Switch),
                 ("--json", Switch),
             ],

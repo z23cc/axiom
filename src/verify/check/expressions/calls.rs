@@ -168,8 +168,8 @@ impl Checker<'_> {
         env: &mut BTreeMap<String, VarInfo>,
         in_contract: bool,
     ) -> TypeExpr {
-        if self.is_foreign_use(&f.origin_module, &target_fn.origin_module, target_fn.span)
-            && target_fn.is_priv
+        if target_fn.is_priv
+            && !Self::same_module(&f.origin_module, &target_fn.origin_module)
             && !self.diagnostics.iter().any(|d| {
                 d.code == "PRIVATE_SYMBOL_ACCESS" && d.line == span.line && d.col == span.col
             })

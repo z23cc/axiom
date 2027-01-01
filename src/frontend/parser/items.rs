@@ -1,6 +1,6 @@
 //! Top-level module and item parsing (`struct`, `table`, `enum`/`typestate`, `trait`, `impl`, `fn`, `extern fn`, `effect`, `test`).
 
-use super::{DistinctNames, ParseError, Parser, VisibilityRule, spellings};
+use super::{DistinctNames, ParseError, Parser, spellings};
 use crate::ast::*;
 use crate::lexer::TokenKind;
 
@@ -140,12 +140,12 @@ impl Parser {
             if let Some(ranges) = &mut ranges {
                 ranges.push(start..self.tokens[self.pos - 1].span.end);
             }
-            let is_priv = self.is_priv(vis, false);
+            let is_priv = vis != 1;
             if let Some(sym) = item_top_symbol_name(&item) {
-                if vis == 1 {
-                    public_symbols.insert(sym);
-                } else if is_priv {
+                if is_priv {
                     private_symbols.insert(sym);
+                } else {
+                    public_symbols.insert(sym);
                 }
             }
             let mod_origin = Some(name.clone());
@@ -189,31 +189,23 @@ impl Parser {
         }
     }
 
-    /// Reads what stands before a field or a method, and says whether that makes it private.
+    /// Reads what stands before a field or a method, and says whether that makes it private. One
+    /// that `follows` is as visible as what it belongs to.
     fn parse_member_visibility(&mut self, follows: bool) -> bool {
         let vis = self.visibility();
         if vis != 0 {
             self.bump_visibility(vis);
         }
-        self.is_priv(vis, follows)
+        vis != 1 && !follows
     }
 
     fn bump_visibility(&mut self, vis: u8) -> Span {
         let span = self.bump().span;
-        if vis == 2 && self.rule == VisibilityRule::PrivateByDefault {
+        if vis == 2 {
             let word = span.start..self.peek().span.start;
             self.old(spellings::PRIV, [(word, "")]);
         }
         span
-    }
-
-    /// Whether a declaration with this `visibility` is private in itself. One that `follows` is as
-    /// visible as what it belongs to.
-    fn is_priv(&self, vis: u8, follows: bool) -> bool {
-        match self.rule {
-            VisibilityRule::Mixed => vis == 2,
-            VisibilityRule::PrivateByDefault => vis != 1 && !follows,
-        }
     }
 
     /// Returns `(vis, item)` with the `visibility` of the item.

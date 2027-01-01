@@ -465,7 +465,7 @@ pub(crate) fn is_program_file(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "ax") || is_template(path)
 }
 
-pub(crate) fn is_template(path: &Path) -> bool {
+fn is_template(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|name| name.as_encoded_bytes().ends_with(b".ax.in"))
 }

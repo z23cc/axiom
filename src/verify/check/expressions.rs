@@ -724,7 +724,7 @@ impl Checker<'_> {
                         in_contract,
                     )
                 } else if let Some(ef) = self.extern_fns.get(callee).filter(|_| !hides).cloned() {
-                    if self.is_foreign_use(&f.origin_module, &ef.origin_module, ef.span)
+                    if !Self::same_module(&f.origin_module, &ef.origin_module)
                         && (ef.is_priv || ef.trusted_stdlib)
                         && !self.diagnostics.iter().any(|d| {
                             d.code == "PRIVATE_SYMBOL_ACCESS"

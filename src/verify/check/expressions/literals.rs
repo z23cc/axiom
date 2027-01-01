@@ -35,13 +35,9 @@ impl Checker<'_> {
     ) -> TypeExpr {
         let def = self.structs.get(name).cloned();
         if let Some(def) = &def {
-            let mut foreign = Vec::new();
-            for field in &def.fields {
-                if self.is_foreign_use(&f.origin_module, &def.origin_module, field.span) {
-                    foreign.push(field);
-                }
-            }
-            if let Some(field) = foreign.into_iter().find(|field| field.is_priv) {
+            if !Self::same_module(&f.origin_module, &def.origin_module)
+                && let Some(field) = def.fields.iter().find(|field| field.is_priv)
+            {
                 self.error(
                     "PRIVATE_FIELD_ACCESS",
                     &f.name,

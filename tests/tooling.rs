@@ -86,4 +86,3 @@ mod semantic_storage;
 mod semantic_workspace;
 mod source_writers;
 mod syntax_fix;
-mod visibility_fix;
