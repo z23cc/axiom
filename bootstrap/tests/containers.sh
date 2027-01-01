@@ -709,6 +709,14 @@ reject consumed_twice "$bytes let t = b.into_utf8(); let u = b.into_utf8(); 0 } 
 reject consumed_push "$bytes let t = b.into_utf8(); b.push(1); 0 } $main" 3 "$used" both
 reject consumed_branch "$bytes if Str.len(\"a\") == 1 { let t = b.into_utf8(); } b.len() } $main" 3 "$used" both
 reject consumed_loop "$bytes let mut i = 0; while i < 2 { let t = b.into_utf8(); i += 1; } i } $main" 3 'in a loop' both
+ends='struct O { v: Vec<u64> }
+impl O { fn end(take self) -> u64 { self.v.len() } fn at(self, n: u64) -> u64 { n } fn put(mut self, n: u64) -> u64 { n } }
+fn main() -> u64 { let mut o = new O { v: Vec<u64>.new() };'
+reject consumed_receiver "$bytes b.get(n(b.into_utf8()) - 1) }
+fn n(r: Result<str, BytesError>) -> u64 { match r { Ok(s) => Str.len(s), Err(e) => 9 } } $main" 3 'consumes its receiver' both
+reject consumed_field "$ends o.v.get(o.end()) }" 3 'consumes its receiver' both
+reject consumed_value "$ends o.at(o.end()) }" 3 'consumes its receiver' both
+reject consumed_mut "$ends o.put(o.end()) }" 3 'consumes its receiver' both
 reject consumed_self "$owner impl B { fn end(take self) -> u64 { self.v.len() } fn f(self) -> u64 { self.end() } } $main" 3 'is a parameter'
 reject private_data "$bytes b.data.len() } $main" 3 'cannot access private field' both
 reject freeze "$owner struct D { d: Vec<u8> } fn main() -> u64 { let d = new D { d: Vec<u8>.new() }; Str.len(d.d.__freeze_utf8()) }" 3 'is private to the standard library'

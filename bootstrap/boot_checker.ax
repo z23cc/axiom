@@ -606,6 +606,15 @@ fn consume(tok: u64, sy: u64)
     SymTab[sy].moved = true;
 }
 
+// The backend reads the receiver before the arguments, which must not consume it.
+fn check_receiver(tok: u64, sy: u64)
+    uses { State, LoadedMods, Tokens, SymTab, Io, Out, Console }
+{
+    if SymTab[sy].moved {
+        refuse_name(tok, "an argument of this call consumes its receiver ", "");
+    }
+}
+
 // The body of a loop is checked once, so it must not consume an outer variable.
 fn consumed_before(end: u64) -> u64
     uses { State, SymTab }
@@ -680,7 +689,11 @@ fn check_impl_call(nid: u64, ty: u64, sy1: u64) -> u64
         count -= 1;
     }
     AstNodes[nid].d = 4;
-    check_call(nid, name, fi, AstNodes[nid].b, AstNodes[nid].c, params, count)
+    let ret = check_call(nid, name, fi, AstNodes[nid].b, AstNodes[nid].c, params, count);
+    if receiver == 1 || receiver == 2 {
+        check_receiver(AstNodes[nid].tok, sy1 - 1);
+    }
+    ret
 }
 
 fn check_variable_method(nid: u64, sy: u64) -> u64
@@ -1410,7 +1423,9 @@ fn check_container_method(nid: u64, ty: u64) -> u64
     if Str.byte_at(Methods[row].name, 0) == 95 && !library_module(Tokens[name].module_id) {
         refuse_name(name, "method ", " is private to the standard library");
     }
-    check_builtin(nid, row)
+    let ret = check_builtin(nid, row);
+    check_receiver(tok, sym_lookup(tok) - 1);
+    ret
 }
 
 fn check_buffer_method(nid: u64) -> u64
