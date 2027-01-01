@@ -567,7 +567,7 @@ fn smt_contract(call: u64, fi: u64, post: bool)
     if !post {
         smt_conditions(Fns[fi].req_head);
     } else if Fns[fi].ens_head != 0 {
-        smt_conditions(Fns[fi].ens_head);
+        smt_facts(Fns[fi].ens_head);
     } else {
         let value = constructor_result(fi);
         if value == 0 {
@@ -624,6 +624,17 @@ fn smt_conditions(head: u64)
     Guards[0].node_id = probe;
 }
 
+// The conditions as facts. That a range query is defined for each index has a quantifier inside
+// of another one, which is hard for Z3 and rarely of use, so these facts leave it out.
+fn smt_facts(head: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+{
+    let outer = Guards[0].holds;
+    Guards[0].holds = false;
+    smt_conditions(head);
+    Guards[0].holds = outer;
+}
+
 // Opens what must hold to evaluate the expression, and what its calls promise. Returns the number
 // of parentheses that the caller closes after the text that depends on it.
 fn vc_open(nid: u64, guard: u64) -> u64
@@ -672,6 +683,9 @@ fn vc_open(nid: u64, guard: u64) -> u64
     if k == 110 || k == 111 {
         let mut opened = vc_open(AstNodes[nid].a, guard);
         opened += vc_open(AstNodes[nid].b, guard);
+        if !Guards[0].holds {
+            return opened;
+        }
         smt_claim();
         smt_guard(guard);
         smt_range_open(nid, true);
@@ -846,7 +860,7 @@ fn vc_loop(fi: u64, cur: u64, tail: u64, cont: u64)
         opened += 1;
     }
     Out.str("(=> ");
-    smt_conditions(inv);
+    smt_facts(inv);
     Out.str(" ");
     opened += vc_open(cond, 0);
     Out.str("(ite ");
@@ -1271,7 +1285,7 @@ fn smt_header(fi: u64)
 {
     smt_declarations(fi);
     Out.str("(assert ");
-    smt_conditions(Fns[fi].req_head);
+    smt_facts(Fns[fi].req_head);
     Out.str(")\n");
 }
 
@@ -1453,6 +1467,24 @@ fn has_part(nid: u64, slot: u64, term: u64) -> bool
         || has_part(AstNodes[nid].b, slot, term) || has_part(AstNodes[nid].c, slot, term))
 }
 
+// Whether the expression reads an element at a position that depends on the variable `slot`.
+fn is_position(nid: u64, slot: u64) -> bool
+    uses { AstNodes, ListItems }
+{
+    let k = AstNodes[nid].kind;
+    if k == 101 || k == 113 {
+        return has_part(vec_index(nid), slot, 0);
+    }
+    if k == 6 {
+        return is_position(AstNodes[nid].a, slot);
+    }
+    if k == 3 {
+        return is_position(AstNodes[nid].b, slot) || is_position(AstNodes[nid].c, slot);
+    }
+    k == 25 && (is_position(AstNodes[nid].a, slot) || is_position(AstNodes[nid].b, slot)
+        || is_position(AstNodes[nid].c, slot))
+}
+
 // The `let` of a variable of the function among the nodes before `end`, or 0.
 fn let_of(slot: u64, first: u64, end: u64) -> u64
     uses { AstNodes }
@@ -1599,7 +1631,11 @@ fn start_value(fi: u64, loop_id: u64, slot: u64) -> u64
     if init == 0 {
         return 0;
     }
-    term_at_head(AstNodes[init].c, loop_id, Fns[fi].slots, 0, 0, 0)
+    let value = AstNodes[init].c;
+    if AstNodes[value].kind == 1 {
+        return literal(init, AstNodes[value].a);
+    }
+    term_at_head(value, loop_id, Fns[fi].slots, 0, 0, 0)
 }
 
 // A loop over `low < high`: the two meet at its end, and their distance gets smaller.
@@ -1682,7 +1718,7 @@ fn guess_promise(fi: u64, loop_id: u64, promise: u64, value: u64, counter: u64, 
     let mut p = Fns[fi].param_head;
     let mut slot: u64 = 0;
     while p != 0 {
-        if Params[p].ty == AstNodes[counter].ty && has_part(promise, slot, 0) {
+        if Params[p].ty == AstNodes[counter].ty && is_position(promise, slot) {
             let watched = variable(counter, slot);
             guess(loop_id, binary(71, binary(65, watched, counter), whole));
         }
@@ -1727,24 +1763,24 @@ fn guess_from_variables(fi: u64, loop_id: u64)
 }
 
 // A search moves an end of its interval to a tested element, or just after it. What the test
-// found is then true for the neighbor of the interval, and for all elements outside if they are
-// in order.
-fn guess_from_branches(fi: u64, loop_id: u64)
+// found is then true for the neighbor of the interval. With `outside` it is for all elements
+// outside, which is so if they are in order.
+fn guess_from_branches(fi: u64, loop_id: u64, outside: bool)
     uses { AstNodes, ListItems, Fns }
 {
     let mut nid = AstNodes[loop_id].e;
     while nid < loop_id {
         if AstNodes[nid].kind == 13 {
-            guess_from_arm(fi, loop_id, AstNodes[nid].a, AstNodes[nid].b, true);
+            guess_from_arm(fi, loop_id, AstNodes[nid].a, AstNodes[nid].b, true, outside);
             if AstNodes[nid].c != 0 {
-                guess_from_arm(fi, loop_id, AstNodes[nid].a, AstNodes[nid].c, false);
+                guess_from_arm(fi, loop_id, AstNodes[nid].a, AstNodes[nid].c, false, outside);
             }
         }
         nid += 1;
     }
 }
 
-fn guess_from_arm(fi: u64, loop_id: u64, cond: u64, arm: u64, holds: bool)
+fn guess_from_arm(fi: u64, loop_id: u64, cond: u64, arm: u64, holds: bool, outside: bool)
     uses { AstNodes, ListItems, Fns }
 {
     let mut cur = AstNodes[arm].a;
@@ -1765,9 +1801,12 @@ fn guess_from_arm(fi: u64, loop_id: u64, cond: u64, arm: u64, holds: bool)
             if after {
                 neighbor = binary(41, x, literal(x, 1));
             }
-            let found = test_at(loop_id, cond, AstNodes[pivot].e, neighbor, holds);
-            guess(loop_id, binary(71, binary(60, x, start), found));
-            guess(loop_id, all_outside(fi, loop_id, cond, pivot, x, start, after, holds));
+            if outside {
+                guess(loop_id, all_outside(fi, loop_id, cond, pivot, x, start, after, holds));
+            } else {
+                let found = test_at(loop_id, cond, AstNodes[pivot].e, neighbor, holds);
+                guess(loop_id, binary(71, binary(60, x, start), found));
+            }
         }
     }
 }
@@ -1782,18 +1821,13 @@ fn test_at(loop_id: u64, cond: u64, pivot: u64, at: u64, holds: bool) -> u64
     negation(copy)
 }
 
-// Only for a contract with a range: otherwise a quantifier makes the proof just harder.
 // No variable of the function has the slot of the binder.
 fn all_outside(fi: u64, loop_id: u64, cond: u64, pivot: u64, x: u64, start: u64, after: bool, holds: bool) -> u64
     uses { AstNodes, ListItems, Fns }
 {
-    let mut nid = Fns[fi].first_node;
-    while AstNodes[nid].kind != 110 && nid < Fns[fi].last_node {
-        nid += 1;
-    }
     let binder = variable(x, Fns[fi].slots);
     let each = test_at(loop_id, cond, AstNodes[pivot].e, binder, holds);
-    if nid == Fns[fi].last_node || start == 0 || each == 0 {
+    if start == 0 || each == 0 {
         return 0;
     }
     let mut first = x;
@@ -1808,16 +1842,110 @@ fn all_outside(fi: u64, loop_id: u64, cond: u64, pivot: u64, x: u64, start: u64,
     all
 }
 
+// Whether a precondition compares each element with the one before it. No loop has the number 0,
+// so term_at_head looks for no variables of a body here.
+fn orders_neighbors(nid: u64) -> bool
+    uses { AstNodes, ListItems }
+{
+    let order = AstNodes[nid].c;
+    let op = AstNodes[order].a;
+    if AstNodes[nid].kind != 110 || AstNodes[order].kind != 3 || op < 60 || op == 61 || op > 65 {
+        return false;
+    }
+    let slot = AstNodes[nid].e;
+    let item = AstNodes[order].c;
+    let here = variable(AstNodes[nid].a, slot);
+    let before = term_at_head(item, 0, slot, binary(41, here, literal(here, 1)), 0, 0);
+    has_part(item, slot, 0) && before != 0 && same_term(before, AstNodes[order].b)
+}
+
+// The comparison of the elements at two positions, each a term of the formula.
+fn smt_order(nid: u64, first: str, last: str)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
+{
+    let order = AstNodes[nid].c;
+    Out.str(smt_operator(AstNodes[order].a));
+    Out.str("(let ((s");
+    Out.u64(AstNodes[nid].e);
+    Out.str(" ");
+    Out.str(first);
+    Out.str(")) ");
+    smt_term(AstNodes[order].c);
+    Out.str(") (let ((s");
+    Out.u64(AstNodes[nid].e);
+    Out.str(" ");
+    Out.str(last);
+    Out.str(")) ");
+    smt_term(AstNodes[order].c);
+    Out.str("))");
+}
+
+fn smt_pair(nid: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
+{
+    Out.str("(and (<= ");
+    smt_term(AstNodes[nid].a);
+    Out.str(" (+ first 1)) (< first last) (< last ");
+    smt_term(AstNodes[nid].b);
+    Out.str("))");
+}
+
+// Z3 makes no inductions. So prove that the order of neighbors gives the order of the pair
+// (first, first + 1), and the one of (first, last) also the one of (first, last + 1).
+fn prove_orders(fi: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+{
+    let mut cur = Fns[fi].req_head;
+    while cur != 0 {
+        let nid = ListItems[cur].node_id;
+        if orders_neighbors(nid) {
+            smt_header(fi);
+            Out.str("(declare-const first Int)\n(declare-const last Int)\n(assert ");
+            smt_pair(nid);
+            Out.str(")\n(assert (not (and ");
+            smt_order(nid, "first", "(+ first 1)");
+            Out.str(" (=> (and (< (+ last 1) ");
+            smt_term(AstNodes[nid].b);
+            Out.str(") ");
+            smt_order(nid, "first", "last");
+            Out.str(") ");
+            smt_order(nid, "first", "(+ last 1)");
+            Out.str("))))\n(check-sat)\n");
+            if Io.check_z3_buf() == 0 {
+                AstNodes[nid].f = 1;
+            }
+        }
+        cur = ListItems[cur].next;
+    }
+}
+
+fn smt_proven_orders(fi: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+{
+    let mut cur = Fns[fi].req_head;
+    while cur != 0 {
+        let nid = ListItems[cur].node_id;
+        if AstNodes[nid].kind == 110 && AstNodes[nid].f == 1 {
+            Out.str("(assert (forall ((first Int) (last Int)) (=> ");
+            smt_pair(nid);
+            Out.str(" ");
+            smt_order(nid, "first", "last");
+            Out.str(")))\n");
+        }
+        cur = ListItems[cur].next;
+    }
+}
+
 fn infer_invariants(fi: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
 {
-    let old_items = ListItems.len();
+    let first_item = ListItems.len();
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
         if AstNodes[nid].kind == 14 && AstNodes[nid].c == 0 {
             guess_from_condition(fi, nid, AstNodes[nid].a);
             guess_from_variables(fi, nid);
-            guess_from_branches(fi, nid);
+            guess_from_branches(fi, nid, false);
             // Without an end, a loop can have any result.
             if AstNodes[nid].f == 0 {
                 unproven(fi, ": the self-hosted prover cannot use this `while` without an `invariant` or `decreases`");
@@ -1825,13 +1953,47 @@ fn infer_invariants(fi: u64)
         }
         nid += 1;
     }
-    // A candidate can depend on one that is gone, so look at all until each one holds.
+    filter_invariants(fi, first_item);
+}
+
+// More invariants for the loops with inferred ones: these start at `first_item` or have no list.
+// A quantifier makes each query harder, so this is only for a contract with a range that has no
+// proof yet. Returns false if there is nothing to add.
+fn infer_ranges(fi: u64, first_item: u64) -> bool
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
+{
+    let mut nid = Fns[fi].first_node;
+    while nid < Fns[fi].last_node && AstNodes[nid].kind != 110 && AstNodes[nid].kind != 111 && AstNodes[nid].kind != 112 {
+        nid += 1;
+    }
+    if nid == Fns[fi].last_node {
+        return false;
+    }
+    let count = ListItems.len();
+    nid = Fns[fi].first_node;
+    while nid < Fns[fi].last_node {
+        if AstNodes[nid].kind == 14 && (AstNodes[nid].c == 0 || AstNodes[nid].c >= first_item) {
+            guess_from_branches(fi, nid, true);
+        }
+        nid += 1;
+    }
+    if ListItems.len() == count {
+        return false;
+    }
+    filter_invariants(fi, first_item);
+    true
+}
+
+// A candidate can depend on one that is gone, so look at all of them until each one holds.
+fn filter_invariants(fi: u64, first_item: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
+{
     let mut changed = true;
     while changed {
         changed = false;
-        nid = Fns[fi].first_node;
+        let mut nid = Fns[fi].first_node;
         while nid < Fns[fi].last_node {
-            if AstNodes[nid].kind == 14 && AstNodes[nid].c >= old_items {
+            if AstNodes[nid].kind == 14 && AstNodes[nid].c >= first_item {
                 changed = keep_proven(fi, nid) || changed;
             }
             nid += 1;
@@ -1871,7 +2033,16 @@ fn solve(fi: u64, prefix: u64) -> u64
         return 2;
     }
     if prefix == 0 {
+        if !lacks_invariant(fi) {
+            return solve_body(fi, 0);
+        }
+        prove_orders(fi);
+        let first_item = ListItems.len();
         infer_invariants(fi);
+        let answer = solve_body(fi, 0);
+        if answer == 0 || !infer_ranges(fi, first_item) {
+            return answer;
+        }
         return solve_body(fi, 0);
     }
     smt_header(fi);
@@ -1888,6 +2059,7 @@ fn solve_body(fi: u64, probe: u64) -> u64
     Conts.clear();
     let _c0 = Conts.insert(0, 0, 0, 0);
     smt_header(fi);
+    smt_proven_orders(fi);
     if probe != 0 {
         Out.str("(set-option :timeout 1000)\n");
         Guards[0].node_id = probe;

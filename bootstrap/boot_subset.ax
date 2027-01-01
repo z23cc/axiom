@@ -208,6 +208,7 @@ fn build_methods()
 //   71 named callback e=function            72 indirect call b=arguments c=count e=slot
 //  100 Vec parameter len, 101 get, 112 contains: same fields as a method of a variable
 //  110 Range.all, 111 Range.any: a=lo b=hi c=predicate d=binder token e=slot
+//      f=1 if the prover has shown that the order of neighbors is one of all pairs
 //  113 Vec parameter index: same fields as 22
 //    8 column a=name token b=key e=table f=position of the column
 //   21 vector b=items c=count                22 index b=index e=slot

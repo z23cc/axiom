@@ -1101,10 +1101,10 @@ fn check_pure(nid: u64)
     if (ctx == 1 || ctx == 3) && k == 32 && AstNodes[AstNodes[nid].a].kind == 1 {
         return;
     }
-    if ctx == 1 && (k == 110 || k == 111 || k == 123 || k == 43 || k == 152 || k == 193) {
+    if ctx == 1 && (k == 110 || k == 111 || k == 123 || k == 152 || k == 193) {
         return;
     }
-    if (ctx == 1 || ctx == 3) && !(k == 1 || k == 2 || k == 3 || k == 6 || k == 7 || k == 9 || k == 22 || k == 24 || k == 25) {
+    if (ctx == 1 || ctx == 3) && !(k == 1 || k == 2 || k == 3 || k == 6 || k == 7 || k == 9 || k == 22 || k == 24 || k == 25 || k == 43) {
         refuse_kind(AstNodes[nid].tok, k, " in a contract or range query is not in the self-hosted subset");
     }
     if ctx == 2 && !(k == 1 || k == 3 || k == 6 || k == 9 || k == 24) {
