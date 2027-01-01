@@ -212,8 +212,171 @@ fn smt_ensures(fi: u64)
     close_parens(opened);
 }
 
+// Whether two counted predicates have the same form. With `exact`, also the same operands.
+fn same_predicate(x: u64, y: u64, p: u64, q: u64, exact: bool) -> bool
+    uses { AstNodes }
+{
+    let k = AstNodes[p].kind;
+    if AstNodes[q].kind != k || AstNodes[p].ty != AstNodes[q].ty {
+        return false;
+    }
+    if k == 2 {
+        let of_element = AstNodes[p].e == AstNodes[x].e;
+        return of_element == (AstNodes[q].e == AstNodes[y].e)
+            && (of_element || !exact || AstNodes[p].e == AstNodes[q].e);
+    }
+    if k == 6 {
+        return same_predicate(x, y, AstNodes[p].a, AstNodes[q].a, exact);
+    }
+    if AstNodes[p].a != AstNodes[q].a {
+        return false;
+    }
+    k != 3 || (same_predicate(x, y, AstNodes[p].b, AstNodes[q].b, exact)
+        && same_predicate(x, y, AstNodes[p].c, AstNodes[q].c, exact))
+}
+
+// The first count in the program with this form of predicate names the function for all of them,
+// so that a caller and its callee use the same one.
+fn count_form(nid: u64) -> u64
+    uses { AstNodes }
+{
+    let mut first: u64 = 1;
+    while first < nid && (AstNodes[first].kind != 252
+        || !same_predicate(first, nid, AstNodes[first].c, AstNodes[nid].c, false)) {
+        first += 1;
+    }
+    first
+}
+
+// The operands other than the element and literals. Only parameters are possible.
+fn smt_operands(nid: u64, p: u64, sorts: bool)
+    uses { AstNodes, Out }
+{
+    let k = AstNodes[p].kind;
+    if k == 2 && AstNodes[p].e != AstNodes[nid].e {
+        if sorts {
+            Out.str(" ");
+            smt_sort(AstNodes[p].ty);
+        } else {
+            smt_slot(" s", AstNodes[p].e);
+        }
+    } else if k == 6 {
+        smt_operands(nid, AstNodes[p].a, sorts);
+    } else if k == 3 {
+        smt_operands(nid, AstNodes[p].b, sorts);
+        smt_operands(nid, AstNodes[p].c, sorts);
+    }
+}
+
+// 1 if the predicate holds for the element, else 0.
+fn smt_counts(nid: u64, element: u64, of_slot: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
+{
+    smt_slot(" (ite (let ((s", AstNodes[nid].e);
+    Out.str(" ");
+    if of_slot != 0 {
+        smt_slot("(elem s", of_slot - 1);
+        Out.str(" ");
+    }
+    smt_term(element);
+    if of_slot != 0 {
+        Out.str(")");
+    }
+    Out.str(")) ");
+    smt_term(AstNodes[nid].c);
+    Out.str(") 1 0)");
+}
+
+// What a write to the vector in `slot` does to each count that the function can mention. These
+// facts are true for every vector, as the count has no other axioms. `index` is 0 for a push.
+fn vc_counts(fi: u64, slot: u64, index: u64, value: u64) -> u64
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
+{
+    let mut opened: u64 = 0;
+    let mut nid = Fns[fi].first_node;
+    while nid < Fns[fi].last_node {
+        if AstNodes[nid].kind == 252 && first_count(fi, nid) {
+            smt_slot("(=> (= (cnt", count_form(nid));
+            smt_slot(" (store (vdata s", slot);
+            Out.str(") ");
+            if index == 0 {
+                smt_vec_len(slot);
+            } else {
+                smt_term(index);
+            }
+            Out.str(" ");
+            smt_term(value);
+            Out.str(") ");
+            if index == 0 {
+                Out.str("(+ ");
+                smt_vec_len(slot);
+                Out.str(" 1)");
+            } else {
+                smt_vec_len(slot);
+            }
+            smt_operands(nid, AstNodes[nid].c, false);
+            smt_slot(") (+ (cnt", count_form(nid));
+            smt_slot(" (vdata s", slot);
+            Out.str(") ");
+            smt_vec_len(slot);
+            smt_operands(nid, AstNodes[nid].c, false);
+            Out.str(")");
+            smt_counts(nid, value, 0);
+            if index != 0 {
+                Out.str(" (-");
+                smt_counts(nid, index, slot + 1);
+                Out.str(")");
+            }
+            Out.str(")) ");
+            opened += 1;
+        }
+        nid += 1;
+    }
+    opened
+}
+
+// False if an earlier count of the function has the same predicate and operands.
+fn first_count(fi: u64, nid: u64) -> bool
+    uses { AstNodes, Fns }
+{
+    let mut i = Fns[fi].first_node;
+    while i < nid {
+        if AstNodes[i].kind == 252 && same_predicate(i, nid, AstNodes[i].c, AstNodes[nid].c, true) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// An empty vector has nothing to count.
+fn smt_count_functions(fi: u64)
+    uses { AstNodes, Fns, Out }
+{
+    let mut nid: u64 = 1;
+    while nid < AstNodes.len() {
+        if AstNodes[nid].kind == 252 && count_form(nid) == nid {
+            smt_slot("(declare-fun cnt", nid);
+            Out.str(" ((Array Int Int) Int");
+            smt_operands(nid, AstNodes[nid].c, true);
+            Out.str(") Int)\n");
+        }
+        nid += 1;
+    }
+    nid = Fns[fi].first_node;
+    while nid < Fns[fi].last_node {
+        if AstNodes[nid].kind == 252 && first_count(fi, nid) {
+            smt_slot("(assert (= (cnt", count_form(nid));
+            Out.str(" blank 0");
+            smt_operands(nid, AstNodes[nid].c, false);
+            Out.str(") 0))\n");
+        }
+        nid += 1;
+    }
+}
+
 // The index is in bounds, and the rest of the path sees the changed vector.
-fn vc_set(nid: u64) -> u64
+fn vc_set(fi: u64, nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
 {
     let args = AstNodes[nid].b;
@@ -227,7 +390,9 @@ fn vc_set(nid: u64) -> u64
     smt_term(index);
     Out.str(" ");
     smt_vec_len(slot);
-    smt_slot(") (let ((s", slot);
+    Out.str(") ");
+    opened += vc_counts(fi, slot, index, value);
+    smt_slot("(let ((s", slot);
     Out.str(" (mkvec ");
     smt_vec_len(slot);
     smt_slot(" (store (vdata s", slot);
@@ -240,29 +405,31 @@ fn vc_set(nid: u64) -> u64
 }
 
 // An expression without a value can only be a statement or the end of a block.
-fn vc_effect(nid: u64) -> u64
+fn vc_effect(fi: u64, nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
 {
     if AstNodes[nid].kind == 253 {
-        return vc_set(nid);
+        return vc_set(fi, nid);
     }
     if AstNodes[nid].kind == 254 {
-        return vc_push(nid);
+        return vc_push(fi, nid);
     }
     vc_open(nid, 0)
 }
 
 // The new element follows the others. Memory ends long before the length leaves u64, so no
 // path continues after a push to a vector of the greatest length.
-fn vc_push(nid: u64) -> u64
+fn vc_push(fi: u64, nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
 {
     let value = ListItems[AstNodes[nid].b].node_id;
     let slot = AstNodes[nid].f;
-    let opened = vc_open(value, 0);
+    let mut opened = vc_open(value, 0);
     Out.str("(=> (< ");
     smt_vec_len(slot);
-    smt_slot(" 18446744073709551615) (let ((s", slot);
+    Out.str(" 18446744073709551615) ");
+    opened += vc_counts(fi, slot, 0, value);
+    smt_slot("(let ((s", slot);
     Out.str(" (mkvec (+ ");
     smt_vec_len(slot);
     smt_slot(" 1) (store (vdata s", slot);
@@ -612,6 +779,13 @@ fn smt_term(nid: u64)
         Out.str("0");
     } else if k == 8 {
         smt_cell(nid);
+    } else if k == 252 {
+        smt_slot("(cnt", count_form(nid));
+        smt_slot(" (vdata s", AstNodes[nid].f);
+        Out.str(") ");
+        smt_vec_len(AstNodes[nid].f);
+        smt_operands(nid, AstNodes[nid].c, false);
+        Out.str(")");
     } else if is_new_vector(nid) {
         Out.str("(mkvec 0 blank)");
     } else if k == 7 && AstNodes[nid].d == 3 {
@@ -702,8 +876,7 @@ fn smt_term(nid: u64)
             smt_vec_len(slot);
             Out.str(") (= ");
         }
-        // Restrict the arbitrary element function to u64 without quantified axioms.
-        Out.str("(mod (vget s");
+        Out.str("(elem s");
         Out.u64(slot);
         Out.str(" ");
         if k == 112 {
@@ -711,7 +884,7 @@ fn smt_term(nid: u64)
         } else {
             smt_term(vec_index(nid));
         }
-        Out.str(") 18446744073709551616)");
+        Out.str(")");
         if k == 112 {
             Out.str(" ");
             smt_term(ListItems[AstNodes[nid].b].node_id);
@@ -1173,7 +1346,7 @@ fn vc_result(fi: u64, value: u64)
         smt_ensures(fi);
         return;
     }
-    let mut opened = vc_effect(value);
+    let mut opened = vc_effect(fi, value);
     if AstNodes[value].ty != 1 {
         Out.str("(let ((s");
         Out.u64(result_slot(fi));
@@ -1329,7 +1502,7 @@ fn vc_next(fi: u64, cur: u64, tail: u64, cont: u64)
         }
         let mut opened: u64 = 0;
         if tail != 0 {
-            opened = vc_effect(tail);
+            opened = vc_effect(fi, tail);
         }
         if Conts[cont].loop_id != 0 {
             vc_loop_end(Conts[cont].loop_id);
@@ -1353,7 +1526,7 @@ fn vc_next(fi: u64, cur: u64, tail: u64, cont: u64)
         vc_stmts(fi, next, tail, cont);
         close_parens(opened);
     } else if k == 15 {
-        let opened = vc_effect(AstNodes[nid].a);
+        let opened = vc_effect(fi, AstNodes[nid].a);
         vc_stmts(fi, next, tail, cont);
         close_parens(opened);
     } else if k == 13 {
@@ -1413,7 +1586,9 @@ fn declare_const(name: str, id: u64, ty: u64)
     if ty == 5 {
         Out.str(" Vec)\n(assert (<= 0 (vlen ");
         smt_slot(name, id);
-        Out.str(") 18446744073709551615))\n");
+        Out.str(") 18446744073709551615))\n(assert (numbers ");
+        smt_slot(name, id);
+        Out.str("))\n");
         return;
     }
     if ty == 7 {
@@ -1641,11 +1816,21 @@ fn check_provable(fi: u64, prefix: u64) -> bool
     calls
 }
 
+// The elements of an arbitrary array are not in u64. Without quantifiers, each read takes the
+// remainder, and Z3 can answer with a counterexample. A range query makes the remainder too hard.
+// Then an axiom for each array states the range, and only the answer `unsat` has a meaning.
 fn smt_vec_sort()
-    uses { Out }
+    uses { State, Out }
 {
     Out.str("(declare-datatype Vec ((mkvec (vlen Int) (vdata (Array Int Int)))))\n");
     Out.str("(define-fun vget ((v Vec) (i Int)) Int (select (vdata v) i))\n");
+    if State[0].element_axioms {
+        Out.str("(define-fun elem ((v Vec) (i Int)) Int (vget v i))\n(define-fun numbers ((v Vec)) Bool ");
+        Out.str("(forall ((i Int)) (! (<= 0 (select (vdata v) i) 18446744073709551615) :pattern ((select (vdata v) i)))))\n");
+    } else {
+        Out.str("(define-fun elem ((v Vec) (i Int)) Int (mod (vget v i) 18446744073709551616))\n");
+        Out.str("(define-fun numbers ((v Vec)) Bool true)\n");
+    }
     // Nothing reads the elements of a vector after its end.
     Out.str("(declare-const blank (Array Int Int))\n");
 }
@@ -1714,6 +1899,7 @@ fn smt_declarations(fi: u64)
         p = Params[p].next;
     }
     smt_tables(fi);
+    smt_count_functions(fi);
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
         if (AstNodes[nid].kind == 4 || opaque_effect(nid)) && AstNodes[nid].ty != 1 {
@@ -1891,6 +2077,9 @@ fn same_term(x: u64, y: u64) -> bool
     if k == 6 || k == 200 {
         return same_term(AstNodes[x].a, AstNodes[y].a);
     }
+    if k == 252 {
+        return AstNodes[x].f == AstNodes[y].f && same_predicate(x, y, AstNodes[x].c, AstNodes[y].c, true);
+    }
     if k == 110 || k == 111 {
         return AstNodes[x].e == AstNodes[y].e && same_term(AstNodes[x].a, AstNodes[y].a)
             && same_term(AstNodes[x].b, AstNodes[y].b) && same_term(AstNodes[x].c, AstNodes[y].c);
@@ -1908,7 +2097,7 @@ fn has_part(nid: u64, slot: u64, term: u64) -> bool
     if same_term(nid, term) || (k == 2 && AstNodes[nid].e == slot) {
         return true;
     }
-    if (k == 100 || k == 101 || k == 112 || k == 113) && vec_slot(nid) == slot {
+    if (k == 100 || k == 101 || k == 112 || k == 113 || k == 252) && vec_slot(nid) == slot {
         return true;
     }
     if k == 101 || k == 113 {
@@ -1970,11 +2159,20 @@ fn term_at_head(nid: u64, loop_id: u64, slot: u64, value: u64, part: u64, part_v
         return part_value;
     }
     // The value of `old` is the same everywhere.
-    if k == 1 || k == 9 || k == 200 || (k == 100 && vec_slot(nid) != slot) {
+    if k == 1 || k == 9 || k == 200 || ((k == 100 || k == 252) && vec_slot(nid) != slot) {
         return nid;
     }
-    if (k == 100 || k == 101 || k == 113) && vec_slot(nid) == slot && AstNodes[value].kind != 2 {
+    if (k == 100 || k == 101 || k == 113 || k == 252) && vec_slot(nid) == slot && AstNodes[value].kind != 2 {
         return 0;
+    }
+    if k == 252 {
+        // The predicate has only parameters, so both counts can share it.
+        let count = new_node(k, AstNodes[nid].tok, AstNodes[nid].a, AstNodes[nid].b, AstNodes[nid].c);
+        AstNodes[count].d = AstNodes[nid].d;
+        AstNodes[count].e = AstNodes[nid].e;
+        AstNodes[count].f = AstNodes[value].e;
+        AstNodes[count].ty = 2;
+        return count;
     }
     if k == 2 {
         if AstNodes[nid].e == slot {
@@ -2535,15 +2733,11 @@ fn infer_invariants(fi: u64)
 fn infer_ranges(fi: u64, first_item: u64) -> bool
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
 {
-    let mut nid = Fns[fi].first_node;
-    while nid < Fns[fi].last_node && AstNodes[nid].kind != 110 && AstNodes[nid].kind != 111 && AstNodes[nid].kind != 112 {
-        nid += 1;
-    }
-    if nid == Fns[fi].last_node {
+    if !has_range(fi) {
         return false;
     }
     let count = ListItems.len();
-    nid = Fns[fi].first_node;
+    let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
         if AstNodes[nid].kind == 14 && (AstNodes[nid].c == 0 || AstNodes[nid].c >= first_item) {
             guess_from_branches(fi, nid, true);
@@ -2583,7 +2777,7 @@ fn keep_proven(fi: u64, loop_id: u64) -> bool
     let mut cur = AstNodes[loop_id].c;
     while cur != 0 {
         let next = ListItems[cur].next;
-        if solve_body(fi, cur) == 0 {
+        if solve_body(fi, cur, false) == 0 {
             last = cur;
         } else {
             removed = true;
@@ -2607,16 +2801,16 @@ fn solve(fi: u64, prefix: u64) -> u64
     }
     if prefix == 0 {
         if !lacks_invariant(fi) {
-            return solve_body(fi, 0);
+            return solve_body(fi, 0, true);
         }
         prove_orders(fi);
         let first_item = ListItems.len();
         infer_invariants(fi);
-        let answer = solve_body(fi, 0);
+        let answer = solve_body(fi, 0, false);
         if answer == 0 || !infer_ranges(fi, first_item) {
             return answer;
         }
-        return solve_body(fi, 0);
+        return solve_body(fi, 0, false);
     }
     smt_header(fi);
     vc_prefix(fi, prefix);
@@ -2626,7 +2820,32 @@ fn solve(fi: u64, prefix: u64) -> u64
 
 // Proves the function, or with `probe` only that one invariant of a loop: it holds on entry, and
 // each iteration keeps it if all invariants of all loops hold before.
-fn solve_body(fi: u64, probe: u64) -> u64
+// Only a formula without axioms can have a `counterexample`, which is of no use for guessed invariants.
+fn solve_body(fi: u64, probe: u64, counterexample: bool) -> u64
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
+{
+    if uses_vectors(fi) && has_range(fi) {
+        State[0].element_axioms = true;
+        let answer = solve_formula(fi, probe);
+        State[0].element_axioms = false;
+        if answer == 0 || !counterexample {
+            return answer;
+        }
+    }
+    solve_formula(fi, probe)
+}
+
+fn has_range(fi: u64) -> bool
+    uses { AstNodes, Fns }
+{
+    let mut nid = Fns[fi].first_node;
+    while nid < Fns[fi].last_node && AstNodes[nid].kind != 110 && AstNodes[nid].kind != 111 && AstNodes[nid].kind != 112 {
+        nid += 1;
+    }
+    nid < Fns[fi].last_node
+}
+
+fn solve_formula(fi: u64, probe: u64) -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
 {
     Conts.clear();
@@ -2651,7 +2870,7 @@ fn prove(fi: u64)
     let calls = check_provable(fi, prefix);
     let inferred = prefix == 0 && lacks_invariant(fi);
     let answer = solve(fi, prefix);
-    if answer == 1 && inferred {
+    if answer != 0 && inferred {
         // The state at the head of a loop can be one that no run reaches.
         unproven(fi, ": the inferred loop invariants do not imply it, write an `invariant`");
     } else if answer == 1 && !calls {

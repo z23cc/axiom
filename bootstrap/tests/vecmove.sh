@@ -53,9 +53,14 @@ link() {
 }
 
 # Compares the output with the Rust CLI if AXIOM is set, and with $out/NAME.expected always.
+# With `infer`, Rust first writes the loop invariants down that it needs for a proof.
 run() {
     if [ -n "${AXIOM:-}" ]; then
-        "$AXIOM" run "$out/$1.ax" > "$out/rust"
+        cp "$out/$1.ax" "$out/reference.ax"
+        if [ "${2:-}" = infer ]; then
+            "$AXIOM" infer-specs "$out/reference.ax" --write > "$out/log"
+        fi
+        "$AXIOM" run "$out/reference.ax" > "$out/rust"
         sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
         diff -u "$out/$1.expected" "$out/reference"
     fi
@@ -211,6 +216,25 @@ fn main() -> u64 {
 AX
 echo '[Axiom Stage-1 Native] 1320' > "$out/argsort.expected"
 run argsort
+
+# Contracts that count elements leave no code.
+cat examples/stable_indices/argsort.ax - > "$out/stable.ax" <<'AX'
+fn main() -> u64 {
+    let v = [30, 10, 20, 10];
+    let ids = argsort(v, 2);
+    ids.get(0) * 1000 + ids.get(1) * 100 + ids.get(2) * 10 + ids.get(3)
+}
+AX
+echo '[Axiom Stage-1 Native] 1320' > "$out/stable.expected"
+run stable infer
+cat examples/quantifiers/permutation_sort.ax - > "$out/permutation.ax" <<'AX'
+fn main() -> u64 {
+    let s = sort(take [3, 1, 2, 1], 1);
+    s.get(0) * 1000 + s.get(1) * 100 + s.get(2) * 10 + s.get(3)
+}
+AX
+echo '[Axiom Stage-1 Native] 1123' > "$out/permutation.expected"
+run permutation infer
 
 reject() {
     cat "$out/common" - > "$out/$1.ax" <<AX

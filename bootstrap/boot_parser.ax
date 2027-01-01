@@ -382,6 +382,9 @@ fn parse_name_expr() -> u64
             }
             return first;
         }
+        if State[0].pure_ctx == 1 && tok_is(meth, "filter") {
+            return parse_count(name, meth);
+        }
         let args = parse_list(31, "`,` or `)`");
         if tok_is(name, "Range") && tok_is(meth, "new") {
             return parse_range_query(name, args);
@@ -439,6 +442,41 @@ fn parse_old() -> u64
     let _rp = expect(31, "`)`");
     refuse_old(first);
     new_node(200, tok, inner, first, 0)
+}
+
+// v.filter(|x| predicate).count() in a contract.
+fn parse_count(name: u64, meth: u64) -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let _open = expect(47, "`|`");
+    let binder = expect(20, "the name of an element");
+    let _close = expect(47, "`|`");
+    let from = AstNodes.len();
+    let predicate = parse_expr();
+    let _rp = expect(31, "`)`");
+    let _dot = expect(38, "`.count()` after `filter` in a contract");
+    let count = expect(20, "`count`");
+    if !tok_is(count, "count") {
+        refuse(count, "only `count()` after `filter` in a contract is in the self-hosted subset");
+    }
+    let _lp = expect(30, "`(`");
+    let _end = expect(31, "`)`");
+    let nid = new_node(252, name, meth, from, predicate);
+    AstNodes[nid].d = binder;
+    nid
+}
+
+// The backend has no code for a count, and it evaluates `requires`.
+fn refuse_count(from: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
+{
+    let mut i = from;
+    while i < AstNodes.len() {
+        if AstNodes[i].kind == 252 {
+            refuse(AstNodes[i].tok, "a count of elements is only in the self-hosted subset in `ensures` and `invariant`");
+        }
+        i += 1;
+    }
 }
 
 fn refuse_old(from: u64)
@@ -1792,6 +1830,7 @@ fn parse_while(tok: u64) -> u64
             let from = AstNodes.len();
             measure = parse_expr();
             refuse_old(from);
+            refuse_count(from);
             State[0].pure_ctx = 0;
             let _rb = expect(33, "`}` after a single measure");
         } else {
@@ -2571,6 +2610,7 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
             let conditions = parse_conditions();
             if k == 14 {
                 refuse_old(first);
+                refuse_count(first);
                 seen_req = true;
                 req_head = conditions;
             } else if conditions != 0 {
