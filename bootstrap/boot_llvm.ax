@@ -674,7 +674,7 @@ fn borrow_texts(args: u64, row: u64)
     uses { Methods, AstNodes, ListItems }
 {
     let recv = Methods[row].recv;
-    if !(Str.eq(recv, "Str") && Methods[row].ret != 4) && !Str.eq(recv, "Map<str, u64>") {
+    if !(same_text(recv, "Str") && Methods[row].ret != 4) && !same_text(recv, "Map<str, u64>") {
         return;
     }
     let mut cur = args;
@@ -687,7 +687,7 @@ fn borrow_texts(args: u64, row: u64)
         cur = ListItems[cur].next;
     }
     let mut borrow: u64 = 0;
-    while !Str.eq(Methods[borrow].symbol, "axiom_strbuf_borrow_str") {
+    while !same_text(Methods[borrow].symbol, "axiom_strbuf_borrow_str") {
         borrow += 1;
     }
     cur = args;
@@ -704,7 +704,11 @@ fn copies_buffer(nid: u64) -> bool
     uses { Methods, AstNodes }
 {
     (AstNodes[nid].kind == 181 || (AstNodes[nid].kind == 7 && AstNodes[nid].d == 2))
-        && Str.eq(Methods[AstNodes[nid].e].symbol, "axiom_strbuf_as_str")
+        && same_text(Methods[AstNodes[nid].e].symbol, "axiom_strbuf_as_str")
+}
+
+fn same_text(a: str, b: str) -> bool {
+    Str.eq_slice(a, 0, Str.len(a), b)
 }
 
 fn emit_method_call(nid: u64) -> u64
@@ -1819,7 +1823,7 @@ fn emit_for(nid: u64, live: u64)
     emit_branch_i1(more, l_body, l_end);
     emit_label(l_body);
     let boundary = CallTmps.len();
-    let _loop = CallTmps.insert(l_step, l_end, 14, live);
+    let _loop = CallTmps.insert(l_step, l_end, 18, live);
     if !emit_block(AstNodes[nid].b, boundary) {
         emit_br(l_step);
     }
