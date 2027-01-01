@@ -407,6 +407,10 @@ fn check_move(arg: u64, want: u64)
     if SymTab[sy].moved {
         refuse_name(tok, "use of moved variable ", "");
     }
+    if SymTab[sy].result_variant == 3 {
+        // The union stays available to another match, which would give out the same state again.
+        refuse_name(tok, "", " is a state of a union, and moving it out of the match is not in the self-hosted subset");
+    }
     check_type(tok, SymTab[sy].ty, want);
     AstNodes[arg].e = SymTab[sy].slot;
     AstNodes[arg].ty = want;
@@ -1826,6 +1830,9 @@ fn check_result_arm(arm: u64, input: u64, index: u64, want: u64) -> u64
         if wrapper == 0 { ty = variant_payload(input, index); }
         AstNodes[arm].e = declare(AstNodes[arm].b, 0, ty);
         SymTab[scope].result_variant = wrapper;
+        if is_union_type(input) {
+            SymTab[scope].result_variant = 3;
+        }
     }
     let value = AstNodes[arm].a;
     let mut ty = want;

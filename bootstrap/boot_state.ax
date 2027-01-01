@@ -170,7 +170,7 @@ table SymTab {
     ty: u64,
     arenas: u64,
     moved: bool,
-    result_variant: u64,
+    result_variant: u64, // 1 Ok or 2 Err bound with `as`, 3 a state of a union
 }
 
 table Guards {

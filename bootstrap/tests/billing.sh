@@ -242,6 +242,14 @@ reject union_same 'fn f(take v: Visit<Asked>) -> Visit<Denied> | Visit<Denied> {
 reject union_dropped "fn f($R $A { if v.n > 1 { return new Visit.Denied { why: \"\" }; } let n = v.n; decide(take v, n) }
     fn g(take d: Visit<Denied>) -> u64 { 1 }" 3 'unconsumed typestate parameter' 2 '[LINEAR_UNCONSUMED_STATE]'
 
+# The union survives a match, so a match may not give its state away, not even once.
+E='fn eat(take d: Visit<Denied>) -> str { let g = new Visit.Denied { why: d.why }; g.why }'
+M='let v = new Visit.Asked { who: k, why: "", n: 1 }; let r = decide(take v, 1);'
+T='match r { Visit.Denied as d => eat(take d), Visit.Granted => "" }'
+reject union_take_twice "$E fn f(k: Key<Accounts>) -> str $A { $M let a = $T; let b = $T; a }" \
+    3 'is a state of a union' 2 '[AFFINE_USE_AFTER_MOVE]'
+reject union_take "$E fn f(k: Key<Accounts>) -> str $A { $M $T }" 3 'is a state of a union'
+
 # `old` belongs to ensures, and to what existed when the function started.
 reject old_body 'fn f(x: u64) -> u64 { old(x) }' 2 '`old` outside of `ensures`' 2 '[OLD_OUTSIDE_CONTRACT]'
 reject old_result 'fn f(x: u64) -> u64 ensures |r| { old(r) == x } { x }' 3 'did not exist at the start' 2 '[OLD_OF_LOCAL]'
@@ -265,7 +273,7 @@ unproved() {
 }
 
 # Clock and AuditLog give arbitrary values, so the report of a counterexample names calls. An
-# unsupported construct has another text, and cannot pass for a counterexample here.
+# unsupported construct has another text.
 counterexample='the contracts of the functions that it calls do not imply it'
 unproved examples/billing/billing_buggy_overflow.ax "UNPROVEN \`settle_unsafe\`: $counterexample"
 
