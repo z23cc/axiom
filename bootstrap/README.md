@@ -231,8 +231,18 @@ read. A function can return a union of two states of one typestate, and a
 `match` with one arm per state reads the result. `@client` functions and
 `@server { ... }` blocks run in the same process. The checker rejects direct
 client access to server tables and functions and requires the `Net` effect for
-a block. Format strings accept `u64`, `i64`, `bool` and `str` values. Contracts
-that read tables are not proved yet and are reported as UNPROVEN.
+a block. Format strings accept `u64`, `i64`, `bool` and `str` values.
+
+The prover models each `u64` or `Key` column as an array and each write as an
+array update, so two equal keys name the same cell. It checks the row of every
+access and the range of `+=` and `-=`, and supports `old(...)` and a `match` on
+the resulting state in `ensures`. In `examples/billing/billing_proven.ax` and
+`billing_fullstack.ax` it proves `settle`. It rejects
+`billing_buggy_overflow.ax`, which lacks the overflow guard. Calls whose
+preconditions depend on table contents keep their runtime check and fail strict
+verification. Functions that write to a table and contain a loop, insert or
+clear rows, use columns of other types in the proof or call functions with
+effects are reported as UNPROVEN.
 
 ## Seed provenance
 
