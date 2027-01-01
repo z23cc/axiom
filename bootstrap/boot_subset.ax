@@ -294,7 +294,7 @@ fn build_methods()
 //  173 AuditLog.record: b=arguments c=count
 //  175 sanitize: a=operand
 //  176 @server durable table. Its storage is a row of Tables, like that of node 30.
-//  200 old: a=operand b=first node inside e=function
+//  200 old: a=operand b=first node inside c=list of the slots of `take` and `mut` vectors e=function
 //  240 secret: a=operand
 //  241 union of two states: a,b=types of the states c=family. The result type of a function.
 //      A constructor 122 or 125 of such a result has f=1|2, the position of its state.
@@ -302,7 +302,7 @@ fn build_methods()
 //  243 match of states, fields as for 193. The checker turns it into 193 with the arms in order.
 //  244 @server { ... }: a=value b=first node inside
 //  124 is also a named Vec<u64> argument that moves to the callee: e=slot ty=5
-//  250 take of a new Vec<u64>: a=operand      251 `mut` argument: e=slot
+//  250 take of a new Vec<u64>: a=operand     251 `mut` argument: e=slot
 //  253 v.set(i, x) on a Vec<u64>: same fields as a method of a variable
 //  150 None a=explicit payload type token or zero, 151 Some a=value b=as for 150
 //  152 Option match a=subject b=Some value c=None value d=payload name, or whole value after `as`
@@ -388,9 +388,9 @@ fn build_constructs()
     construct(124, "`take`", true, false, false, false, true);
     construct(125, "a typestate payload", true, false, false, false, true);
     construct(126, "a typestate payload field", true, false, false, false, true);
-    construct(250, "`take` of a new vector", true, false, false, false, false);
+    construct(250, "`take` of a new vector", true, false, false, false, true);
     construct(251, "a `mut` argument", true, false, false, false, false);
-    construct(253, "a Vec<u64> write", true, false, false, false, false);
+    construct(253, "a Vec<u64> write", true, false, false, false, true);
     construct(127, "`audit declassify`", true, false, false, false, false);
     construct(170, "an external function", true, false, false, false, false);
     construct(171, "an external call", true, false, false, false, false);

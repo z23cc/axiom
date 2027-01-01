@@ -79,7 +79,7 @@ such a loop ends. This covers binary searches, linear scans and simple sums,
 including `examples/partition`, `examples/index_lookup/search.ax` and
 `examples/verification/auto_invariant_loop.ax`. An adjacent order in a
 precondition extends to all pairs by an induction that Z3 checks. Loops with
-`break` or `continue` and functions that change or return vectors have no proof.
+`break` or `continue` and ones that change vectors have no proof.
 The inductive sum example must return 5050.
 
 The LLVM backend accepts named `Vec<u64>` values and vector literals as read-only borrows
@@ -193,7 +193,14 @@ returned vector belongs to the `let` that binds it. Every vector is dropped
 exactly once on each path, including early returns, loop exits and `?`. The
 checker rejects use after a move, a move out of a borrowed parameter and
 passing one vector to two parameters when one of them changes or moves it.
-Contracts on these functions are unproven for now.
+
+The verifier proves contracts on these functions. In `ensures`, a parameter
+name means its final value and `old(..)` its value on entry. Each `v.set(i, x)`
+outside of a loop is modeled as an array store with a proved index bound. After
+a call takes a vector, the caller knows only what the callee's contract states
+about the result. The compare-exchange and four-element sorting examples are
+proved. Proofs reject `set` inside of `while`, `push`, `pop`, `mut` arguments
+and vector literals in the function being proved.
 
 Single-column `u64` tables support `fill_seq`, `map_gpu`, `add_all`,
 `sum` and `gpu_apply`. The bootstrap compiler runs these operations on the
