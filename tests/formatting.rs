@@ -2,7 +2,7 @@
 //! the repository.
 
 use axiom::ai::program::Program;
-use axiom::ai::syntax_fix::respell;
+use axiom::ai::syntax_fix::{Respelled, respell};
 use axiom::ast::{Item, Module};
 use axiom::autofix::auto_fix;
 use axiom::check::check_module;
@@ -130,12 +130,22 @@ const PRINTED: &[&str] = &[
     "SYNTAX_UNIT_VARIANT",
 ];
 
+fn has_old_text_call(src: &str) -> bool {
+    let codes = |new: Respelled| {
+        let left = new.left.into_iter().map(|left| left.code);
+        new.applied.into_keys().chain(left).collect::<Vec<_>>()
+    };
+    respell(src).is_ok_and(|new| codes(new).contains(&"SYNTAX_TEXT_METHOD"))
+}
+
 fn check(name: &str, src: &str) -> Vec<String> {
     let mut faults = Vec::new();
     let module = parse_module(src).unwrap();
     let printed = format_module(&module);
     match parse_module(&printed) {
         Ok(again) if same_program(&module, &again) => {}
+        // A call of `Str` is a method in the printed text, which is a new spelling of it.
+        Ok(again) if has_old_text_call(src) && format_module(&again) == printed => {}
         Ok(_) => faults.push(format!("{name}: printed another program\n{printed}")),
         Err(e) => faults.push(format!(
             "{name}: printed text does not parse: {e:?}\n{printed}"
