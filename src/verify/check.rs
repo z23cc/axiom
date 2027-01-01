@@ -1759,10 +1759,12 @@ impl Checker<'_> {
                     f.ret_ty.display(),
                     body_ty.display()
                 ),
-                vec![format!(
-                    "return a value compatible with {}",
-                    f.ret_ty.display()
-                )],
+                vec![
+                    self.take_out_advice(&body_ty, Some(&f.ret_ty))
+                        .unwrap_or_else(|| {
+                            format!("return a value compatible with {}", f.ret_ty.display())
+                        }),
+                ],
             );
         }
 

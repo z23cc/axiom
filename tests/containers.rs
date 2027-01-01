@@ -946,6 +946,10 @@ fn a_program_cannot_call_a_method_of_the_compiler() {
         );
         let mut found = axiom::check::check_module(&axiom::parser::parse_module(&source).unwrap());
         found.diagnostics.retain(|d| d.severity == "ERROR");
+        for found in &mut found.diagnostics {
+            // What to do with any `Option` names no method of the compiler.
+            (found.suggestions).retain(|s| !s.starts_with("a value of type `Option<"));
+        }
         found.diagnostics
     };
     let mut wrong = Vec::new();

@@ -327,6 +327,32 @@ pub fn __axiom_io_env(name: str) -> Option<str> uses { Io } {
     Some(found[0])
 }
 
+/// Implements `Io.arg`. An empty argument gives an empty text, and an index past the last one `None`.
+///
+/// ```axiom
+/// assert(Io.arg(Io.argc()).is_none());
+/// ```
+pub fn __axiom_io_arg(index: u64) -> Option<str> uses { Io } {
+    let found = Io.__arg(index);
+    if found.len() == 0 {
+        return None;
+    }
+    Some(found[0])
+}
+
+/// Implements `Io.read_file`. An empty file gives an empty text, and a file that cannot be read `None`.
+///
+/// ```axiom
+/// assert(Io.read_file("/no/such/file").is_none());
+/// ```
+pub fn __axiom_io_read_file(path: str) -> Option<str> uses { Io } {
+    let found = Io.__read_file(path);
+    if found.len() == 0 {
+        return None;
+    }
+    Some(found[0])
+}
+
 /// Implements `find_byte`. Searches from `start` inclusive and returns the first matching byte offset or `None`.
 /// A target above 255 is no byte and stops the program.
 ///

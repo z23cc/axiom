@@ -1096,7 +1096,7 @@ fn custom_gpu_default_and_measured_thresholds_match_cpu() {
     if f > 1.0 { x } else { k }
 }
 fn main() -> u64 uses { Console, Data, Gpu, Io } {
-    let rows = Io.arg(1).parse_u64_at(0).unwrap_or(0);
+    let rows = Io.arg(1).unwrap_or("").parse_u64_at(0).unwrap_or(0);
     Data.fill_seq(rows, 1);
     if rows == 100000 {
         Data.gpu_apply(a, light, 18446744073709551615);

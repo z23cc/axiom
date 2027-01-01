@@ -3,7 +3,7 @@ import reactor;
 import reactor_tls;
 
 fn main() -> u64 uses { Ffi, Net, Io, Console } {
-    let server = TlsServer.listen(0, Io.arg(1), Io.arg(2));
+    let server = TlsServer.listen(0, Io.arg(1).unwrap_or(""), Io.arg(2).unwrap_or(""));
     let scope = Cancellation.root();
     if server.port() == 0 { Io.exit(1); }
     if server.wait_for(scope, 20) != 0 || server.status() != 1 { Io.exit(2); }

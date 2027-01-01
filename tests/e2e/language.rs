@@ -4608,9 +4608,11 @@ fn simd_loops_kernel(n: u64) -> u64 {
 
 fn main() -> u64 uses { Io, Clock, Rand } {
     let argc = Io.argc();
-    let a1 = Io.arg(1);
-    let a2 = Io.arg(2);
-    let arg_ok: u64 = if argc == 3 && a1 == "hello" && a2 == "42" { 1000 } else { 0 };
+    let a1 = Io.arg(1).unwrap_or("");
+    let a2 = Io.arg(2).unwrap_or("");
+    let empty = match Io.arg(3) { Some(a) => a.len() == 0, None => false };
+    let past = Io.arg(4).is_none() && Io.arg(4294967297).is_none() && Io.arg(U64.MAX).is_none();
+    let arg_ok: u64 = if argc == 4 && a1 == "hello" && a2 == "42" && empty && past { 1000 } else { 0 };
     let t0 = Clock.monotonic_ns();
     let simd_res = simd_loops_kernel(11);
     let t1 = Clock.monotonic_ns();
@@ -4644,7 +4646,7 @@ fn main() -> u64 uses { Io, Clock, Rand } {
                 .args([
                     "-e",
                     &format!(
-                        "const fs=require('fs'),{{WASI}}=require('node:wasi'); const w=new WASI({{version:'preview1',args:['prog','hello','42']}}); WebAssembly.instantiate(fs.readFileSync({:?}), w.getImportObject()).then(r=>w.start(r.instance))",
+                        "const fs=require('fs'),{{WASI}}=require('node:wasi'); const w=new WASI({{version:'preview1',args:['prog','hello','42','']}}); WebAssembly.instantiate(fs.readFileSync({:?}), w.getImportObject()).then(r=>w.start(r.instance))",
                         wasi2_path
                     ),
                 ])
@@ -5042,9 +5044,9 @@ fn main() -> u64 uses { Io, Fs } {
     let ok_env: u64 = if env_v == "ok-wasi" && no_value && Io.env("AXIOM_W17_MISSING").is_none() { 100 } else { 0 };
     let wrote = Fs.write_text("w17.txt", "wasi2-live-io");
     let r1 = Fs.read_text("w17.txt").unwrap_or("");
-    let r2 = Io.read_file("w17.txt");
-    let missing = Fs.read_text("w17_missing.txt").is_none() && Io.read_file("w17_missing.txt") == "";
-    let empty = Fs.write_text("w17_empty.txt", "") && Fs.read_text("w17_empty.txt").is_some();
+    let r2 = Io.read_file("w17.txt").unwrap_or("");
+    let missing = Fs.read_text("w17_missing.txt").is_none() && Io.read_file("w17_missing.txt").is_none() && Io.read_file(".").is_none();
+    let empty = Fs.write_text("w17_empty.txt", "") && Fs.read_text("w17_empty.txt").is_some() && Io.read_file("w17_empty.txt").is_some();
     let ok_fs: u64 = if wrote && r1 == "wasi2-live-io" && r2 == r1 && missing && empty { 27 } else { 0 };
     simd_filter_map_fold(100) + simd_filter_map_fold(101) + ok_env + ok_fs
 }

@@ -402,8 +402,8 @@ unsafe extern "C" {
     fn axiom_io_read_sibling(base: *const i8, src: *const i8, start: u64, len: u64) -> *const i8;
     fn axiom_io_check_z3_buf() -> u64;
     pub fn axiom_io_argc() -> u64;
-    pub fn axiom_io_arg(idx: u64) -> *const i8;
-    pub fn axiom_io_read_file(path: *const i8) -> *const i8;
+    pub fn axiom_io_find_arg(idx: u64) -> *mut c_void;
+    pub fn axiom_io_find_file(path: *const i8) -> *mut c_void;
     pub fn axiom_io_find_env(name: *const i8) -> *mut c_void;
     pub fn axiom_io_exit(code: u64);
     pub fn axiom_json_get_u64(json: *const i8, key: *const i8) -> u64;
@@ -796,8 +796,8 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_io_read_sibling" => (axiom_io_read_sibling as *const () as usize as u64, false),
         "axiom_io_check_z3_buf" => (axiom_io_check_z3_buf as *const () as usize as u64, false),
         "axiom_io_argc" => (axiom_io_argc as *const () as usize as u64, false),
-        "axiom_io_arg" => (axiom_io_arg as *const () as usize as u64, false),
-        "axiom_io_read_file" => (axiom_io_read_file as *const () as usize as u64, false),
+        "axiom_io_find_arg" => (axiom_io_find_arg as *const () as usize as u64, false),
+        "axiom_io_find_file" => (axiom_io_find_file as *const () as usize as u64, false),
         "axiom_io_find_env" => (axiom_io_find_env as *const () as usize as u64, false),
         "axiom_io_exit" => (axiom_io_exit as *const () as usize as u64, false),
         "axiom_json_get_u64" => (axiom_json_get_u64 as *const () as usize as u64, false),

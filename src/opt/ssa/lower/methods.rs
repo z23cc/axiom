@@ -555,9 +555,11 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             ("Clock", "monotonic_ns") => {
                 Some(self.emit_rt("axiom_time_now_ns", &[], TypeExpr::U64, span))
             }
-            ("Fs", "__read_text") | ("Io", "__env") => {
-                let callee = match receiver {
-                    "Fs" => "axiom_fs_find_text",
+            ("Fs", "__read_text") | ("Io", "__env" | "__arg" | "__read_file") => {
+                let callee = match method {
+                    "__read_text" => "axiom_fs_find_text",
+                    "__arg" => "axiom_io_find_arg",
+                    "__read_file" => "axiom_io_find_file",
                     _ => "axiom_io_find_env",
                 };
                 let texts = TypeExpr::Named("Vec<str>".into());
@@ -567,11 +569,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 Some(self.emit_rt_bool_i64("axiom_fs_write_text", &eval_args, span))
             }
             ("Io", "argc") => Some(self.emit_rt("axiom_io_argc", &[], TypeExpr::U64, span)),
-            ("Io", "arg") => Some(self.emit_rt("axiom_io_arg", &eval_args, TypeExpr::Str, span)),
             ("Io", "exit") => Some(self.emit_rt("axiom_io_exit", &eval_args, TypeExpr::Unit, span)),
-            ("Io", "read_file") => {
-                Some(self.emit_rt("axiom_io_read_file", &eval_args, TypeExpr::Str, span))
-            }
             ("Io", "read_sibling") => {
                 Some(self.emit_rt("axiom_io_read_sibling", &eval_args, TypeExpr::Str, span))
             }

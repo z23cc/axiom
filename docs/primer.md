@@ -35,7 +35,7 @@ test "exactly at the limit" {
 - A collection parameter `v: Vec<u64>` reads via `size(v)`. Write through `mut v: Vec<u64>` with `append(mut v, x)`. Transfer ownership via `take v: Vec<u64>` and `finish(take v)`. Move to another variable with `let w = take v;` and copy with `v.clone()`. Stop using a moved binding. Pass values directly without & or *. Avoid overlapping mutable and read arguments.
 - `let mut v: Vec<u64> = []; v.push(7); v[0] = 8;`. Specify nested types when mixing signs. `let mut m = Map<str, u64>.new();` Use `for (key, value) in m`. A scalar read from a collection is a copy. Write back updates explicitly.
 - `for i in 0..v.len()` excludes the upper bound. Also `for x in v`, `for (i, x) in v.enumerate()`. Destructure with `let (a, _) = pair;`. Use compatible branches in `let lo = if a < b { a } else { b };`.
-- `let n: Option<u64> = Some(3);` then `match n { Some(x) => x, _ => 0 }`. Write absence as `None` with a typed `let` or result. Guard with `let n if n > 10 => n` and include a fallback. Alternatives must bind the same names. For `Result<T, E>` use Ok/Err and propagate with `?` in a compatible function.
+- `let n: Option<u64> = Some(3);` then `match n { Some(x) => x, _ => 0 }`. Write absence as `None` with a typed `let` or result. Guard with `let n if n > 10 => n` and include a fallback. Alternatives must bind the same names. For `Result<T, E>` use Ok/Err and propagate with `?` in a compatible function. `Io.arg(1)`, `Io.env("HOME")` and `Io.read_file(path)` give an `Option<str>`, e.g. `Io.arg(1).unwrap_or("")`.
 
 ## Contracts and common errors
 

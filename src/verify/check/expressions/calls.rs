@@ -546,7 +546,9 @@ impl Checker<'_> {
                         resolved_param_ty.display(),
                         aty.display()
                     ),
-                    vec![],
+                    self.take_out_advice(&aty, Some(&resolved_param_ty))
+                        .into_iter()
+                        .collect(),
                 );
             }
             if arg.mode == ParamMode::Mut {

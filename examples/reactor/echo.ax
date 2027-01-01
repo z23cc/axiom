@@ -4,7 +4,7 @@ import reactor;
 fn main() -> u64 uses { Ffi, Net, Console, Io } {
     let server = TcpServer.listen(0);
     let root = Cancellation.root();
-    let lifetime = if Io.argc() > 1 { Io.arg(1).parse_u64().unwrap_or(0) } else { U64.MAX };
+    let lifetime = if Io.argc() > 1 { Io.arg(1).unwrap_or("").parse_u64().unwrap_or(0) } else { U64.MAX };
     let scope = root.with_timeout(lifetime);
     if server.port() == 0 || !server.limits(1024, 65536, 65536) { return 1; }
     Console.print("listening on 127.0.0.1 port", server.port());

@@ -136,7 +136,7 @@ impl<'m> Checker<'m> {
         }
         let advice = match self.resolve_alias(found) {
             TypeExpr::Secret(..) => vec![DECLASSIFY.into()],
-            _ => vec![],
+            _ => (self.take_out_advice(found, Some(expected)).into_iter()).collect(),
         };
         let (expects, found) = (expected.display(), found.display());
         let message = format!("{place} expects {expects}, found {found}");

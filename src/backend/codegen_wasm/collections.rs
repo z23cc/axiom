@@ -82,8 +82,6 @@ pub(super) enum RtHelper {
     WasiFsRead,
     /// A `Vec<str>` with the text, or an empty one for 0.
     FoundText,
-    /// The text, or an empty one for 0.
-    FoundOrEmpty,
     WasiFsWrite,
     StrAlloc,
     StrCopy,
@@ -182,11 +180,9 @@ impl RtHelper {
             | RtHelper::WasiClockNs
             | RtHelper::WasiClockMs
             | RtHelper::WasiRandU64 => (vec![], vec![VAL_I64]),
-            RtHelper::WasiArg
-            | RtHelper::WasiEnv
-            | RtHelper::WasiFsRead
-            | RtHelper::FoundText
-            | RtHelper::FoundOrEmpty => (vec![VAL_I64], vec![VAL_I64]),
+            RtHelper::WasiArg | RtHelper::WasiEnv | RtHelper::WasiFsRead | RtHelper::FoundText => {
+                (vec![VAL_I64], vec![VAL_I64])
+            }
             RtHelper::WasiExit => (vec![VAL_I64], vec![]),
             RtHelper::WasiFsWrite => (vec![VAL_I64, VAL_I64], vec![VAL_I64]),
             RtHelper::StrAlloc | RtHelper::HostStrAlloc => (vec![VAL_I32], vec![VAL_I64]),
@@ -259,7 +255,6 @@ impl RtHelper {
             StrJoin | StrToLower | StrToUpper => &[StrAlloc],
             StrSplit => &[VecNew, StrAlloc, VecPush],
             FoundText => &[VecNew, VecPush],
-            FoundOrEmpty => &[StrAlloc],
             StrBufNew => &[StrBufWithCap],
             StrBufPushByte | StrBufPushStr | StrBufPushSlice => &[StrBufReserve],
             StrBufPushU64 => &[StrBufReserve, StrBufPushByte],
@@ -462,7 +457,6 @@ impl WasmRtHelpers {
             RtHelper::FoundText => {
                 emit_found_text(self.idx(RtHelper::VecNew), self.idx(RtHelper::VecPush))
             }
-            RtHelper::FoundOrEmpty => emit_found_or_empty(self.idx(RtHelper::StrAlloc)),
             RtHelper::WasiExit => emit_wasi_exit(),
             RtHelper::WasiFsRead => emit_wasi_fs_read(
                 self.idx(RtHelper::Alloc),
@@ -3685,14 +3679,13 @@ fn emit_wasi_arg(alloc_idx: u32, str_alloc_idx: u32, free_idx: u32) -> Vec<u8> {
     a.i32_load(0);
     a.local_set(2); // buf_sz
 
-    // If idx >= argc (unsigned), return empty string ""
+    // If idx >= argc (unsigned), there is no argument: 0
     a.local_get(0);
     a.local_get(1);
     a.i64_extend_i32_u();
     a.i64_ge_u();
     a.if_void();
-    a.i32_const(0);
-    a.call(str_alloc_idx);
+    a.i64_const(0);
     a.ret();
     a.end();
 
@@ -4081,19 +4074,6 @@ fn emit_found_text(vec_new_idx: u32, vec_push_idx: u32) -> Vec<u8> {
     a.end();
     a.local_get(1);
     a.finish(&[VAL_I64])
-}
-
-fn emit_found_or_empty(str_alloc_idx: u32) -> Vec<u8> {
-    let mut a = WasmAsm::new();
-    a.local_get(0);
-    a.i64_eqz();
-    a.if_void();
-    a.i32_const(0);
-    a.call(str_alloc_idx);
-    a.ret();
-    a.end();
-    a.local_get(0);
-    a.finish(&[])
 }
 
 /// WASI preview1 (`path_open`=8, `fd_read`=9, `fd_close`=10): read file from preopen fd 3 -> `str`, or 0.

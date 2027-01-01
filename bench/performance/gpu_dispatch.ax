@@ -3,7 +3,7 @@ table Data { a: u64, b: u64 }
 @gpu fn bump(x: u64, k: u64) -> u64 { x + k }
 @gpu fn add_col(x: u64, y: u64, k: u64) -> u64 { x + y + k }
 fn main() -> u64 uses { Data, Gpu, Io } {
-    Data.fill_seq(Io.arg(1).parse_u64_at(0).unwrap_or(0), 1);
+    Data.fill_seq(Io.arg(1).unwrap_or("").parse_u64_at(0).unwrap_or(0), 1);
     Data.gpu_apply(a, bump, 2);
     Data.gpu_apply2(a, b, add_col, 3);
     Data.gpu_apply2(a, b, add_col, 7);

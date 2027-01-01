@@ -4,6 +4,7 @@ use crate::support;
 use axiom::parser::parse_module;
 use axiom::runtime::{Interpreter, RuntimeFault, Value};
 use engines::{ALL, no_check, runs};
+use std::process::Command;
 
 const SOURCE: &str = r#"pure module string_checks
 type Name = str;
@@ -484,7 +485,7 @@ fn a_text_keeps_bytes_that_are_not_utf_8() {
     for body in [
         "let s = sanitize(Fs.read_text(\"bytes.txt\").unwrap_or(\"\"));
          s.len() * 1000000 + s.byte_at_or(0, 0) * 1000 + s.byte_at_or(1, 0)",
-        "bytes(Io.read_file(\"bytes.txt\")) + 2000000",
+        "bytes(Io.read_file(\"bytes.txt\").unwrap_or(\"\")) + 2000000",
     ] {
         let write = "Fs.write_text(\"bytes.txt\", of(255, 128));";
         runs(&on_bytes(&format!("{write} {body}")), ALL, "2255128");
@@ -497,11 +498,18 @@ fn a_missing_file_and_variable_are_none_and_an_empty_file_is_a_text() {
         fn of(path: str) -> u64 uses { Fs } {
             match Fs.read_text(path) { Some(text) => sanitize(text).len() + 1, None => 0 }
         }
+        fn plain(path: str) -> u64 uses { Io } {
+            match Io.read_file(path) { Some(text) => text.len() + 1, None => 0 }
+        }
         fn main() -> u64 uses { Fs, Io } {
             let wrote = Fs.write_text("empty.txt", "") && Fs.write_text("two.txt", "ab");
             let files = of("empty.txt") * 100 + of("two.txt") * 10 + of("missing.txt") + of(".");
+            let same = plain("empty.txt") == 1 && plain("two.txt") == 3
+                && plain("missing.txt") == 0 && plain(".") == 0 && plain("two.txt/x") == 0;
+            let past = Io.arg(Io.argc()).is_none() && Io.arg(4294967296).is_none()
+                && Io.arg(U64.MAX).is_none();
             let path = Io.env("PATH").map(|text| text.len() > 0).unwrap_or(false);
-            if wrote && path && Io.env("AXIOM_NOT_SET").is_none() { files } else { 0 }
+            if wrote && path && same && past && Io.env("AXIOM_NOT_SET").is_none() { files } else { 0 }
         }"#;
     runs(source, ALL, "130");
     engines::no_check(
@@ -516,13 +524,20 @@ fn a_missing_file_and_variable_are_none_and_an_empty_file_is_a_text() {
         "'s'",
     );
     // What the library uses gives a text without a taint.
-    for call in ["Fs.__read_text(\"x\")", "Io.__env(\"x\")"] {
+    for call in [
+        "Fs.__read_text(\"x\")",
+        "Io.__env(\"x\")",
+        "Io.__arg(0)",
+        "Io.__read_file(\"x\")",
+    ] {
         let source = format!("module m fn f() -> u64 uses {{ Fs, Io }} {{ {call}.len() }}");
         engines::no_check(&source, "UNKNOWN_METHOD", "has no method");
     }
     for contract in [
         "let a = Fs.read_text(p).is_none(); Fs.write_text(p, \"\"); a == Fs.read_text(p).is_none()",
         "Io.env(p).is_some()",
+        "Io.arg(p.len()).is_some()",
+        "let a = Io.read_file(p).is_none(); Fs.write_text(p, \"\"); a == Io.read_file(p).is_none()",
     ] {
         let source = format!(
             "module m fn f(p: str) -> bool uses {{ Fs, Io }} ensures |r| {{ r }} {{ {contract} }}"
@@ -532,6 +547,86 @@ fn a_missing_file_and_variable_are_none_and_an_empty_file_is_a_text() {
         let proven = &axiom::verify::smt::VerifyStatus::Proven;
         assert_ne!(&report.tier1[0].status, proven, "{source}");
     }
+}
+
+#[test]
+fn an_empty_argument_is_a_text_and_one_past_the_last_is_none() {
+    let source = r#"module m
+        fn size(index: u64) -> u64 uses { Io } {
+            match Io.arg(index) { Some(text) => text.len() + 1, None => 0 }
+        }
+        fn main() -> u64 uses { Io } {
+            Io.argc() * 10000 + size(1) * 1000 + size(2) * 100 + size(3) * 10 + size(4)
+        }"#;
+    let module = parse_module(source).unwrap();
+    let mut world = Interpreter::new(&module, 1);
+    world.world.cli_args = ["prog", "ab", "", "c"].map(String::from).to_vec();
+    let found = world.call_fn("main", &mut []).unwrap().as_i128();
+    assert_eq!(found, Some(43120));
+
+    let root = std::env::temp_dir().join(format!("axiom-arguments-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    support::write_files(&root, &[("main.ax", source)]);
+    // The direct backend and LLVM. The WASI program of `tests/e2e/language.rs` has arguments too.
+    for engine in ALL.iter().filter(|engine| engine[0] == "build") {
+        let mut build = Command::new(env!("CARGO_BIN_EXE_axiom"));
+        build.args(["build", "main.ax"]);
+        build.args(engine[1..].iter().filter(|arg| **arg != "--run"));
+        let (status, out, err) = support::process::run(build, &root);
+        assert!(status.success(), "{engine:?}\n{out}\n{err}");
+        let mut program = Command::new("./prog");
+        program.args(["ab", "", "c"]);
+        let (_, out, err) = support::process::run(program, &root);
+        assert_eq!(out, "[Axiom Native] 43120\n", "{engine:?}\n{err}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_text_that_can_be_missing_is_not_used_as_a_text() {
+    let errors = |body: &str| {
+        let source = format!(
+            "module m fn count(s: str) -> u64 {{ s.len() }}
+             struct Named {{ name: str }}
+             fn f() -> u64 uses {{ Io, Out }} {{ {body} }}"
+        );
+        let module = parse_module(&source).unwrap();
+        (axiom::check::check_module(&module).diagnostics.into_iter())
+            .filter(|d| d.severity == "ERROR")
+            .collect::<Vec<_>>()
+    };
+    for (body, code) in [
+        ("let s: str = @; s.len()", "TYPE_MISMATCH"),
+        ("let mut s = \"\"; s = @; s.len()", "TYPE_MISMATCH"),
+        ("let s = @; s.len()", "UNKNOWN_METHOD"),
+        ("let s = @; s.slice(0, 1).len()", "UNKNOWN_METHOD"),
+        ("@.len()", "UNKNOWN_METHOD"),
+        ("@.parse_u64().unwrap_or(0)", "UNKNOWN_METHOD"),
+        ("count(@)", "TYPE_MISMATCH"),
+        ("Out.str(@); 0", "TYPE_MISMATCH"),
+        ("if @ == \"x\" { 1 } else { 0 }", "TYPE_MISMATCH"),
+        (
+            "let n = new Named { name: @ }; n.name.len()",
+            "TYPE_MISMATCH",
+        ),
+    ] {
+        for call in ["Io.read_file(\"x\")", "Io.arg(1)"] {
+            let body = body.replace('@', call);
+            let found = errors(&body);
+            assert_eq!(found[0].code, code, "{body}: {found:?}");
+            assert!(found[0].message.contains("Option<str>"), "{found:?}");
+            let advice = found[0].suggestions.join(" ");
+            assert!(advice.contains("can be `None`"), "{body}: {found:?}");
+            assert!(advice.contains("`.unwrap_or(..)`"), "{body}: {found:?}");
+        }
+    }
+    // Two different `Option` types need another change.
+    let other = errors("let n: Option<u64> = Io.arg(1); n.unwrap_or(0)");
+    assert_eq!(other[0].code, "TYPE_MISMATCH", "{other:?}");
+    assert!(
+        !other[0].suggestions.join(" ").contains("None"),
+        "{other:?}"
+    );
 }
 
 #[test]
@@ -564,7 +659,7 @@ fn a_zero_byte_is_a_byte_of_a_text() {
     ] {
         engines::agree(&program(body), value);
     }
-    let file = "Fs.write_text(\"zero.txt\", s); Io.read_file(\"zero.txt\").len()";
+    let file = "Fs.write_text(\"zero.txt\", s); Io.read_file(\"zero.txt\").unwrap_or(\"\").len()";
     runs(&program(file), ALL, "3");
     let source = "module shown
          fn main() -> str {

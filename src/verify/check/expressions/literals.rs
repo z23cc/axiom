@@ -140,9 +140,11 @@ impl Checker<'_> {
                 continue;
             };
             if !self.type_assignable(&found, expected) {
+                let advice = self.take_out_advice(&found, Some(expected));
                 let (expects, found) = (expected.display(), found.display());
                 let message = format!("field '{of}.{name}' expects {expects}, found {found}");
-                self.error("TYPE_MISMATCH", &f.name, value.span(), message, vec![]);
+                let advice = advice.into_iter().collect();
+                self.error("TYPE_MISMATCH", &f.name, value.span(), message, advice);
             }
             if !in_contract {
                 let place = format!("into '{of}.{name}'");

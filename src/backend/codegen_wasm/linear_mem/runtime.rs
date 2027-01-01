@@ -1152,10 +1152,10 @@ pub(super) fn emit_wasm_runtime_call(
                 && matches!(
                     callee.as_str(),
                     "axiom_io_argc"
-                        | "axiom_io_arg"
+                        | "axiom_io_find_arg"
                         | "axiom_io_find_env"
                         | "axiom_io_exit"
-                        | "axiom_io_read_file"
+                        | "axiom_io_find_file"
                         | "axiom_fs_find_text"
                         | "axiom_fs_write_text"
                         | "axiom_time_now_ns"
@@ -1167,10 +1167,10 @@ pub(super) fn emit_wasm_runtime_call(
             }
             let (helper, void_ret) = match callee.as_str() {
                 "axiom_io_argc" => (RtHelper::WasiArgc, false),
-                "axiom_io_arg" => (RtHelper::WasiArg, false),
+                "axiom_io_find_arg" => (RtHelper::WasiArg, false),
                 "axiom_io_find_env" => (RtHelper::WasiEnv, false),
                 "axiom_io_exit" => (RtHelper::WasiExit, true),
-                "axiom_io_read_file" | "axiom_fs_find_text" => (RtHelper::WasiFsRead, false),
+                "axiom_io_find_file" | "axiom_fs_find_text" => (RtHelper::WasiFsRead, false),
                 "axiom_fs_write_text" => (RtHelper::WasiFsWrite, false),
                 "axiom_time_now_ns" => (RtHelper::WasiClockNs, false),
                 "axiom_time_now_ms" => (RtHelper::WasiClockMs, false),
@@ -1179,14 +1179,12 @@ pub(super) fn emit_wasm_runtime_call(
             let helper_idx = rt_helpers.require(helper, mem_pool);
             code.push(0x10);
             write_u32_leb(code, helper_idx);
-            // `WasiEnv` and `WasiFsRead` give 0 if there is no text.
-            let found = match callee.as_str() {
-                "axiom_io_read_file" => Some(RtHelper::FoundOrEmpty),
-                "axiom_io_find_env" | "axiom_fs_find_text" => Some(RtHelper::FoundText),
-                _ => None,
-            };
-            if let Some(found) = found {
-                let found = rt_helpers.require(found, mem_pool);
+            // These give 0 if there is no text.
+            if matches!(
+                helper,
+                RtHelper::WasiArg | RtHelper::WasiEnv | RtHelper::WasiFsRead
+            ) {
+                let found = rt_helpers.require(RtHelper::FoundText, mem_pool);
                 code.push(0x10);
                 write_u32_leb(code, found);
             }

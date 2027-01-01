@@ -750,7 +750,7 @@ fn is_strbuf_borrowing_method(receiver: &str, method: &str, arg_idx: usize) -> b
         | (TEXT, _)
         | ("Out", "str" | "slice" | "write_file" | "write_exec_file")
         | ("Console", "print")
-        | ("Io", "read_file" | "read_sibling" | "__env")
+        | ("Io", "__read_file" | "read_sibling" | "__env")
         | ("Fs", "__read_text" | "write_text")
         | ("Json", "get_u64" | "get_str" | "parse") => true,
         (_, "get" | "get_or" | "has" | "remove" | "set") if arg_idx == 0 => true,

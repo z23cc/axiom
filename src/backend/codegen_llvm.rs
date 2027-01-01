@@ -516,10 +516,10 @@ pub(super) fn emit_module(
     header.push_str("declare void @axiom_io_set_args(i32, ptr)\n");
     header.push_str("declare void @axiom_program_end()\n");
     header.push_str("declare i64 @axiom_io_argc()\n");
-    header.push_str("declare ptr @axiom_io_arg(i64)\n");
+    header.push_str("declare noalias ptr @axiom_io_find_arg(i64)\n");
     header.push_str("declare noalias ptr @axiom_io_find_env(ptr)\n");
     header.push_str("declare void @axiom_io_exit(i64)\n");
-    header.push_str("declare ptr @axiom_io_read_file(ptr)\n");
+    header.push_str("declare noalias ptr @axiom_io_find_file(ptr)\n");
     header.push_str("declare ptr @axiom_io_read_sibling(ptr, ptr, i64, i64)\n");
     header.push_str("declare i64 @axiom_io_check_z3_buf()\n");
     header.push_str("declare i64 @axiom_str_len(ptr) readonly nounwind willreturn\n");

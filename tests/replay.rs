@@ -537,15 +537,15 @@ fn sim_and_fuzz_give_a_contract_the_same_verdict() {
         ),
         (
             r#"fn f(x: u64) -> bool uses { Io, Out } ensures |r| { r } {
-                 let fresh = Io.read_file("out.txt") == "";
+                 let fresh = Io.read_file("out.txt").is_none();
                  Out.reset(); Out.str("ab");
-                 fresh && Out.write_file("out.txt") && Io.read_file("out.txt") == "ab"
+                 fresh && Out.write_file("out.txt") && Io.read_file("out.txt").unwrap_or("") == "ab"
              }"#,
             None,
         ),
         (
             r#"fn f(x: u64) -> bool uses { Fs, Io } ensures |r| { r } {
-                 let fresh = Io.read_file("w.gguf") == "";
+                 let fresh = Io.read_file("w.gguf").is_none();
                  let saved = Tensor.fill(2, 3, 1.5).save_gguf("w.gguf");
                  let t = Tensor.load_gguf("w.gguf");
                  fresh && saved && t.rows() == 2 && t.cols() == 3 && t.get(1, 2) == 1.5
@@ -567,6 +567,16 @@ fn sim_and_fuzz_give_a_contract_the_same_verdict() {
         ),
         (
             r#"fn f(x: u64) -> bool uses { Io } ensures |r| { r } { Io.env("TMPDIR").is_none() }"#,
+            None,
+        ),
+        // A simulated program has no arguments, and an empty file is not a missing one.
+        (
+            r#"fn f(x: u64) -> bool uses { Fs, Io } ensures |r| { r } {
+                 let missing = Io.read_file("empty.txt").is_none();
+                 Fs.write_text("empty.txt", "");
+                 let empty = match Io.read_file("empty.txt") { Some(s) => s.len() == 0, None => false };
+                 missing && empty && Io.arg(Io.argc()).is_none() && Io.arg(x).is_none()
+             }"#,
             None,
         ),
     ] {

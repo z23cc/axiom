@@ -103,7 +103,9 @@ impl Checker<'_> {
                                 name,
                                 ann.display()
                             ),
-                            vec![format!("convert expression to {}", ann.display())],
+                            vec![self.take_out_advice(&vty, Some(ann)).unwrap_or_else(|| {
+                                format!("convert expression to {}", ann.display())
+                            })],
                         );
                     }
                     ann.clone()
@@ -452,7 +454,9 @@ impl Checker<'_> {
                                 vty.display(),
                                 target_ty.display()
                             ),
-                            vec![],
+                            self.take_out_advice(&vty, Some(&target_ty))
+                                .into_iter()
+                                .collect(),
                         ),
                     }
                 }

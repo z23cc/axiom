@@ -16,9 +16,9 @@ table Data { a: u64, b: u64 }
 }
 @gpu fn select(x: u64, k: u64) -> u64 { if x > k { x ^ k } else { x | k } }
 fn main() -> u64 uses { Console, Data, Gpu, Io, Clock } {
-    let kernel = Io.arg(1).parse_u64_at(0).unwrap_or(0);
-    let rows = Io.arg(2).parse_u64_at(0).unwrap_or(0);
-    let calls = Io.arg(3).parse_u64_at(0).unwrap_or(0);
+    let kernel = Io.arg(1).unwrap_or("").parse_u64_at(0).unwrap_or(0);
+    let rows = Io.arg(2).unwrap_or("").parse_u64_at(0).unwrap_or(0);
+    let calls = Io.arg(3).unwrap_or("").parse_u64_at(0).unwrap_or(0);
     Data.fill_seq(rows, 1);
     for call in 0..calls {
         let start = Clock.monotonic_ns();

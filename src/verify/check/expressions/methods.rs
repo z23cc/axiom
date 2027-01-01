@@ -243,7 +243,8 @@ impl Checker<'_> {
                 "use a `u64`, or `U64.from_bits(...)` after a check that the value is not negative"
                     .into()
             }
-            _ => format!("use a value of type {}", expected.display()),
+            _ => (self.take_out_advice(&value, Some(&expected)))
+                .unwrap_or_else(|| format!("use a value of type {}", expected.display())),
         };
         self.error(
             "TYPE_MISMATCH",
@@ -643,7 +644,9 @@ impl Checker<'_> {
                                             pty.display(),
                                             aty.display()
                                         ),
-                                        vec![],
+                                        self.take_out_advice(&aty, Some(&pty))
+                                            .into_iter()
+                                            .collect(),
                                     );
                                 }
                             }
@@ -733,7 +736,9 @@ impl Checker<'_> {
                                         param.ty.display(),
                                         aty.display()
                                     ),
-                                    vec![],
+                                    self.take_out_advice(&aty, Some(&param.ty))
+                                        .into_iter()
+                                        .collect(),
                                 );
                             }
                         }
@@ -762,6 +767,13 @@ impl Checker<'_> {
                     )
                 } else if env.get(other).is_some_and(|var| var.guessed) {
                     self.unknown_closure_type(method, f, *span)
+                } else if let Some((ty, advice)) = env
+                    .get(other)
+                    .and_then(|var| Some((&var.ty, self.take_out_advice(&var.ty, None)?)))
+                {
+                    let message = format!("type '{}' has no method '{method}'", ty.display());
+                    self.error("UNKNOWN_METHOD", &f.name, *span, message, vec![advice]);
+                    TypeExpr::Unit
                 } else {
                     self.error(
                         "UNKNOWN_RECEIVER",
@@ -1007,7 +1019,9 @@ impl Checker<'_> {
                 resolved_rty.display(),
                 source_method(method)
             ),
-            vec![],
+            self.take_out_advice(&resolved_rty, None)
+                .into_iter()
+                .collect(),
         );
         TypeExpr::Unit
     }

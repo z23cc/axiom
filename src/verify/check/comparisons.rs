@@ -30,7 +30,9 @@ impl Checker<'_> {
             ) {
                 vec!["compare a bool with `true` or `false`".into()]
             } else {
-                vec![]
+                let advice = self.take_out_advice(lty, Some(rty));
+                let advice = advice.or_else(|| self.take_out_advice(rty, Some(lty)));
+                advice.into_iter().collect()
             };
             self.error("TYPE_MISMATCH", &f.name, span, message, hints);
         } else if !self.refuse_container_equality(lty, f, span) && guessed {

@@ -64,6 +64,34 @@ impl Checker<'_> {
         leaks
     }
 
+    /// The name of the enum `ty` without its type arguments.
+    fn enum_base<'t>(&self, ty: &'t TypeExpr) -> Option<&'t str> {
+        self.enum_of(ty)?.split(['<', '$']).next()
+    }
+
+    /// How to get the value in `found`, which stands where the program needs the value itself.
+    pub(super) fn take_out_advice(
+        &self,
+        found: &TypeExpr,
+        expected: Option<&TypeExpr>,
+    ) -> Option<String> {
+        let found = self.resolve_alias(found);
+        let name = self.enum_base(found)?;
+        let nothing = match name {
+            "Option" => "`None`",
+            "Result" => "an error",
+            _ => return None,
+        };
+        let expected = expected.and_then(|ty| self.enum_base(self.resolve_alias(ty)));
+        (expected != Some(name)).then(|| {
+            format!(
+                "a value of type `{}` can be {nothing}: give a default with `.unwrap_or(..)`, \
+                 or use `match`",
+                found.display()
+            )
+        })
+    }
+
     /// Refuses to write a value of type `ty`, if such a value has no text.
     fn refuse_no_text(&mut self, ty: &TypeExpr, f: &FnDef, span: Span) {
         let plain = unlabelled(self.resolve_alias(ty));
@@ -75,10 +103,7 @@ impl Checker<'_> {
         if plain.has_text() || is_param || is_reported {
             return;
         }
-        let advice = match self
-            .enum_of(plain)
-            .and_then(|name| name.split(['<', '$']).next())
-        {
+        let advice = match self.enum_base(plain) {
             Some("Option" | "Result") => {
                 "write the value in it: give a default with `.unwrap_or(..)`, or use `match`"
             }
@@ -913,7 +938,7 @@ impl Checker<'_> {
                                         pty.display(),
                                         aty.display()
                                     ),
-                                    vec![],
+                                    self.take_out_advice(&aty, Some(pty)).into_iter().collect(),
                                 );
                             }
                         }

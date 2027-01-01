@@ -100,8 +100,8 @@ fn out_and_slices_of_texts_run_on_the_jit() {
             if Out.len() != 8 || s != "ab42\nyzz" { return 1; }
             if !s.slice_eq(5, 8, "yzz") || s.slice_eq(0, 2, "ax") { return 2; }
             if !s.slices_eq(6, 7, 7, 8) || s.slices_eq(0, 1, 1, 2) { return 3; }
-            if !Out.write_file("out.txt") || Io.read_file("out.txt") != s { return 4; }
-            if !Out.write_exec_file("out.bin") || Io.read_file("out.bin") != s { return 5; }
+            if !Out.write_file("out.txt") || Io.read_file("out.txt").unwrap_or("") != s { return 4; }
+            if !Out.write_exec_file("out.bin") || Io.read_file("out.bin").unwrap_or("") != s { return 5; }
             if Io.read_sibling("main.ax", "main", 0, 4).len() == 0 { return 6; }
             42
         }"#;

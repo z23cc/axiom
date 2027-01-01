@@ -28,12 +28,12 @@ fn check_order(url: str, ca: str) uses { Ffi, Net, Console } {
 }
 
 fn main() -> i64 uses { Ffi, Io, Net, Console } {
-    let ca = Io.arg(1);
+    let ca = Io.arg(1).unwrap_or("");
     let root = r::Cancellation.root();
     let stop = root.child();
-    let slow = h::HttpsRequest.open(Io.arg(2), ca, root.borrow_ptr(), 1500);
-    let pending = h::HttpsRequest.open(Io.arg(3), ca, stop.borrow_ptr(), 30000);
-    let fast = h::HttpsRequest.tls13(Io.arg(4), ca, root.borrow_ptr(), 5000);
+    let slow = h::HttpsRequest.open(Io.arg(2).unwrap_or(""), ca, root.borrow_ptr(), 1500);
+    let pending = h::HttpsRequest.open(Io.arg(3).unwrap_or(""), ca, stop.borrow_ptr(), 30000);
+    let fast = h::HttpsRequest.tls13(Io.arg(4).unwrap_or(""), ca, root.borrow_ptr(), 5000);
     if slow.poll() || pending.poll() { return 1; }
 
     // The server only answers fast while both partial responses are outstanding.
@@ -54,14 +54,14 @@ fn main() -> i64 uses { Ffi, Io, Net, Console } {
     Console.print("deadline", sanitize(expired.error()), sanitize(expired.status()), sanitize(expired.size()), sanitize(expired.byte(0)));
 
     let short = root.with_timeout(100);
-    let scoped = h::HttpsRequest.open(Io.arg(5), ca, short.borrow_ptr(), 30000);
+    let scoped = h::HttpsRequest.open(Io.arg(5).unwrap_or(""), ca, short.borrow_ptr(), 30000);
     if !scoped.wait_for(5000) || !short.cancelled() { return 6; }
     let interrupted = scoped.response();
     Console.print("scope", sanitize(interrupted.error()), sanitize(interrupted.status()), sanitize(interrupted.size()), sanitize(interrupted.byte(0)));
 
-    check_order(Io.arg(7), ca);
+    check_order(Io.arg(7).unwrap_or(""), ca);
     let signal = root.child();
-    let blocked = h::HttpsRequest.open(Io.arg(6), ca, signal.borrow_ptr(), 30000);
+    let blocked = h::HttpsRequest.open(Io.arg(6).unwrap_or(""), ca, signal.borrow_ptr(), 30000);
     if blocked.wait_for(250) { return 7; }
     // Keep the scope alive until the worker has fired, even if the wait fails.
     test_cancel_start(signal.borrow_ptr());

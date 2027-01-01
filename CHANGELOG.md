@@ -4,6 +4,7 @@
 
 ### Moving existing programs
 
+- `Io.read_file(path)` and `Io.arg(i)` now return `Option<str>`: `None` for a file that cannot be read and for an index past the last argument, `Some("")` for an empty file or argument. Write `Io.arg(1).unwrap_or("")` for the old result.
 - Tier 1 now follows signed vector elements and uses the declared vector type for empty branches. Functions that read `Vec<i64>` or `Vec<i32>` can compile when their proof obligations hold.
 - Map and channel writes now check byte literals, and map snapshots preserve `u16`, `u32` and `i32` constraints while `u8` and `f32` snapshots use full-word vectors.
 - Map snapshots and pair iteration preserve signed keys, signed values and booleans. Word vectors support pipelines and sorting in element order, including signed map snapshots. Signed pipelines and `wrapping_sum()` on `Vec<i64>` keep signed results. Use `any` or `filter` to search booleans and keys. Read values with a custom `drop` using `get`.

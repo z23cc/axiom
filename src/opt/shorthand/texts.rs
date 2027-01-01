@@ -88,9 +88,11 @@ pub(crate) fn is_demanding(e: &Expr) -> bool {
 
 /// The functions of `std_result` that read something outside that can be missing, each with the
 /// module and the name that a program calls.
-const OUTSIDE: [(&str, &str, &str); 2] = [
+const OUTSIDE: [(&str, &str, &str); 4] = [
     ("__axiom_fs_read_text", "Fs", "read_text"),
     ("__axiom_io_env", "Io", "env"),
+    ("__axiom_io_arg", "Io", "arg"),
+    ("__axiom_io_read_file", "Io", "read_file"),
 ];
 
 /// What a program calls for the function `callee` of `OUTSIDE`.

@@ -6,5 +6,5 @@ fn fill(first: u64, n: u64) -> u64 {
     v.wrapping_sum() + v.len()
 }
 fn main() -> u64 uses { Io } {
-    fill(Io.arg(1).parse_u64_at(0).unwrap_or(0), Io.arg(2).parse_u64_at(0).unwrap_or(0))
+    fill(Io.arg(1).unwrap_or("").parse_u64_at(0).unwrap_or(0), Io.arg(2).unwrap_or("").parse_u64_at(0).unwrap_or(0))
 }

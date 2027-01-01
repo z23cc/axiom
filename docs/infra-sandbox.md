@@ -33,9 +33,9 @@ test "loopback" {
 }
 ```
 
-* Paths are opaque keys, including absolute paths. `Fs.read_text` of a
-  missing file and `Io.env` return `None`. The interpreter captures console
-  lines.
+* Paths are opaque keys, including absolute paths. `Fs.read_text` and
+  `Io.read_file` of a missing file, `Io.arg` and `Io.env` return `None`. The
+  interpreter captures console lines.
 * Each `Clock.unix_seconds` advances the seconds counter by one. The separate
   high-resolution counter advances by 1,000 ns per `monotonic_ns`,
   `monotonic_ms` or `monotonic_us` read, before conversion. No host sleep or clock is involved.

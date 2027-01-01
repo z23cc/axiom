@@ -118,11 +118,13 @@ impl Checker<'_> {
         }
         match &self.body {
             Body::Function if !self.type_assignable(&given.1, &f.ret_ty) => {
+                let advice = self.take_out_advice(&given.1, Some(&f.ret_ty));
                 let (given, ret) = (given.1.display(), f.ret_ty.display());
                 let message = format!(
                     "return value type {given} is incompatible with function return type {ret}"
                 );
-                self.error("RETURN_TYPE_MISMATCH", &f.name, span, message, vec![]);
+                let advice = advice.into_iter().collect();
+                self.error("RETURN_TYPE_MISMATCH", &f.name, span, message, advice);
             }
             Body::Expression(_) => self.refuse_jump("RETURN_OUT_OF_BLOCK", "return", f, span),
             _ => {}

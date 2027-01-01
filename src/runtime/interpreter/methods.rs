@@ -185,10 +185,10 @@ impl<'a> Interpreter<'a> {
                 self.world.write_file(&path, text.bytes())
             }
             ("Io", "argc") => Ok(Value::U64(self.world.cli_args.len() as u64)),
-            ("Io", "arg") => {
-                let idx = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as usize;
+            ("Io", "__arg") => {
+                let idx = arg_u64(&eval_args, 0) as usize;
                 let arg = self.world.cli_args.get(idx).cloned();
-                Ok(Value::Str(arg.unwrap_or_default().into()))
+                self.world.found_text(arg.map(Text::from))
             }
             ("Io", "__env") => {
                 let value = self.world.outside.env(&arg_text(&eval_args, 0));
@@ -198,9 +198,9 @@ impl<'a> Interpreter<'a> {
                 let code = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0);
                 Err(RuntimeFault::Exit(code as u64))
             }
-            ("Io", "read_file") => {
-                let path = arg_text(&eval_args, 0);
-                self.world.read_file(&path).map(Value::Str)
+            ("Io", "__read_file") => {
+                let text = self.world.find_file(&arg_text(&eval_args, 0))?;
+                self.world.found_text(text)
             }
             ("Io", "read_sibling") => {
                 let (base, source) = (arg_text(&eval_args, 0), arg_text(&eval_args, 1));
