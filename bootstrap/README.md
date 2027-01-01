@@ -82,7 +82,12 @@ precondition extends to all pairs by an induction that Z3 checks. For nested loo
 without invariants the verifier also tries what the outer loop knows, and an
 order with a gap at the element that the inner loop moves. This proves that the
 insertion sort in `examples/quantifiers/ordered_sort.ax` returns a sorted
-vector of the same length. Loops with
+vector of the same length. Contracts can count elements with
+`v.filter(|x| p).count()` in `ensures` and `invariant`. The predicate compares
+the element with literals and scalar parameters. Each write states how it
+changes the count, so the verifier can show that a sort loses no element. It
+proves `examples/quantifiers/permutation_sort.ax` and
+`examples/stable_indices/argsort.ax` without invariants in the source. Loops with
 `break` or `continue` have no proof.
 The inductive sum example must return 5050.
 
@@ -143,7 +148,7 @@ that would let a string escape its arena. Recursive layouts are rejected. Ordina
 value. Bind a returned struct to a local variable before reading its fields.
 The prover supports nested records with `u64` leaves and optional record
 fields, including the ledger's `Option<Event>`.
-Signed proofs cover checked `i64` addition, subtraction and comparisons of like types.
+Signed proofs cover checked `i64` addition, subtraction, multiplication and comparisons of like types.
 LLVM stores optional records inline and supports exhaustive `Some` and
 `None` matches. Loop exits via `break` and `continue` release local vectors
 and close arenas up to the innermost loop boundary.
@@ -165,6 +170,15 @@ effects or contracts, because the server calls it from its own threads. An
 Link `runtime/ax_net.c` and `runtime/ax_hal.c` with such a program. The ledger
 example in `examples/ledger/native.ax` serves one request over loopback and
 returns 42. The echo server in `examples/reactor/echo.ax` also runs natively.
+
+The key-value server in `examples/resp_kv/server.ax` compiles unchanged. All
+six functions with contracts in its core are proved, and other calls check
+their preconditions when the program runs. `bootstrap/tests/resp.sh` sends it
+pipelined, split, binary and malformed requests over TCP. With `AXIOM` set, the
+test expects the replies of the server that the Rust compiler builds. A
+`StrBuf.as_str()` that is only read by a `Str` function or as the key of a
+`Map<str, u64>` does not copy the text. Use an `arena` around other uses in a
+long loop.
 
 `Clock.now()` reads the host clock. `AuditLog.record` evaluates its arguments
 in order and returns a sequence number without persisting the payload.

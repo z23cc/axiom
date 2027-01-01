@@ -534,14 +534,6 @@ fn borrowed_vector(sy: u64) -> bool
     SymTab[sy].slot < Fns[State[0].fn_id].param_count && Tokens[SymTab[sy].name_tok - 1].kind != 93
 }
 
-// A contract can name only the parameters and the result.
-fn contract_vector(sy: u64) -> bool
-    uses { State, Fns, SymTab }
-{
-    let fi = State[0].fn_id;
-    SymTab[sy].slot < Fns[fi].param_count || (Fns[fi].ens_tok != 0 && SymTab[sy].name_tok == Fns[fi].ens_tok)
-}
-
 // The prover gives these slots their entry values inside of `old`.
 fn changed_slots(fi: u64) -> u64
     uses { Tokens, ListItems, Params, Fns }
@@ -1240,7 +1232,7 @@ fn check_method(nid: u64) -> u64
 {
     let tok = AstNodes[nid].tok;
     let sy1 = sym_lookup(tok);
-    if sy1 != 0 && SymTab[sy1 - 1].ty == 5 && contract_vector(sy1 - 1) {
+    if sy1 != 0 && SymTab[sy1 - 1].ty == 5 {
         let meth = AstNodes[nid].a;
         if tok_is(meth, "len") {
             AstNodes[nid].kind = 100;
@@ -1252,7 +1244,7 @@ fn check_method(nid: u64) -> u64
     }
     let row_count = State[0].pure_ctx == 1 && sy1 == 0 && table_lookup(tok) != 0 && tok_is(AstNodes[nid].a, "len");
     if State[0].pure_ctx != 0 && AstNodes[nid].kind == 7 && !row_count {
-        refuse(tok, "expected `len`, `get` or `contains` on a Vec<u64> parameter in a contract or range query");
+        refuse(tok, "expected `len`, `get` or `contains` on a Vec<u64> in a contract or range query");
     }
     if sy1 != 0 {
         return check_variable_method(nid, sy1 - 1);
@@ -1776,7 +1768,7 @@ fn check_pure(nid: u64)
     if ctx == 1 && (k == 8 || k == 200 || (k == 33 && (AstNodes[nid].a == 72 || AstNodes[nid].a == 73))) {
         return;
     }
-    if ctx == 1 && (k == 110 || k == 111 || k == 123 || k == 152 || k == 193) {
+    if ctx == 1 && (k == 110 || k == 111 || k == 252 || k == 123 || k == 152 || k == 193) {
         return;
     }
     if (ctx == 1 || ctx == 3) && !(k == 1 || k == 2 || k == 3 || k == 6 || k == 7 || k == 9 || k == 22 || k == 24 || k == 25 || k == 43) {
@@ -2477,6 +2469,9 @@ fn expr_type(nid: u64) -> u64
         check_expr_type(AstNodes[nid].a, 3);
         return 3;
     }
+    if k == 252 {
+        return check_count(nid);
+    }
     if k == 110 || k == 111 {
         let outer = State[0].pure_ctx;
         State[0].pure_ctx = 3;
@@ -2712,9 +2707,6 @@ fn expr_type(nid: u64) -> u64
     }
     if k == 22 {
         check_type(tok, SymTab[sy].ty, 5);
-        if State[0].pure_ctx != 0 && !contract_vector(sy) {
-            refuse(tok, "only Vec<u64> parameters can be indexed in a contract or range query");
-        }
         AstNodes[nid].kind = 113;
         check_expr_type(AstNodes[nid].b, 2);
         check_vector_live(tok, sy);
@@ -2930,8 +2922,8 @@ fn check_for(nid: u64)
     AstNodes[nid].ty = ty;
     let outer_slots = State[0].slot;
     let scope = SymTab.len();
-    let consumed = consumed_before(scope);
     AstNodes[nid].e = declare(AstNodes[nid].tok, 0, ty);
+    let consumed = consumed_before(scope);
     let _b = check_block(AstNodes[nid].b, true);
     check_loop_moves(nid, to + 1, outer_slots);
     if consumed_before(scope) != consumed {
@@ -3036,8 +3028,8 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
         }
         let inv = AstNodes[nid].c;
         let outer_slots = State[0].slot;
-        if inv != 0 && in_test() {
-            refuse(tok, "an `invariant` in a test is not in the self-hosted subset");
+        if (inv != 0 || AstNodes[nid].f != 0) && in_test() {
+            refuse(tok, "an `invariant` or `decreases` in a test is not in the self-hosted subset");
         }
         if inv != 0 {
             State[0].pure_ctx = 1;
@@ -3235,6 +3227,42 @@ fn check_state_flow(fi: u64)
     }
 }
 
+// The prover counts with one function for each form of predicate. Its arguments are the other
+// operands, so these must have the same value everywhere: literals and scalar parameters.
+fn check_count(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[nid].tok;
+    let sy1 = sym_lookup(tok);
+    if sy1 == 0 {
+        refuse_name(tok, "undefined variable ", "");
+    }
+    if SymTab[sy1 - 1].ty != 5 {
+        refuse(tok, "only the elements of a Vec<u64> can be counted in the self-hosted subset");
+    }
+    check_vector_live(tok, sy1 - 1);
+    AstNodes[nid].f = SymTab[sy1 - 1].slot;
+    let outer = State[0].pure_ctx;
+    State[0].pure_ctx = 3;
+    let scope = SymTab.len();
+    let binder = declare(AstNodes[nid].d, 0, 2);
+    AstNodes[nid].e = binder;
+    check_expr_type(AstNodes[nid].c, 3);
+    close_scope(scope);
+    State[0].pure_ctx = outer;
+    let mut i = AstNodes[nid].b;
+    while i < nid {
+        let k = AstNodes[i].kind;
+        let variable = k == 2 && (AstNodes[i].e == binder || AstNodes[i].e < Fns[State[0].fn_id].param_count)
+            && (AstNodes[i].ty == 2 || AstNodes[i].ty == 3 || AstNodes[i].ty == 7);
+        if !variable && k != 1 && k != 9 && k != 6 && !(k == 3 && AstNodes[i].a >= 60) {
+            refuse(AstNodes[i].tok, "a counted predicate can only compare the element, literals and scalar parameters in the self-hosted subset");
+        }
+        i += 1;
+    }
+    2
+}
+
 // The bars of `|i|` also surround the name of the result.
 fn is_range_index(slot: u64) -> bool
     uses { State, Tokens, Fns, SymTab }
@@ -3261,7 +3289,7 @@ fn check_old(nid: u64)
         // A range inside or around `old` binds a number, which has no earlier value.
         let index = k == 2 && is_range_index(AstNodes[i].e);
         if ((k == 2 || k == 43 || k == 113 || k == 123) && AstNodes[i].e >= params && !index)
-            || ((k == 100 || k == 101 || k == 112) && AstNodes[i].f >= params) {
+            || ((k == 100 || k == 101 || k == 112 || k == 252) && AstNodes[i].f >= params) {
             refuse_name(AstNodes[i].tok, "`old` of ", ", which did not exist at the start of the function");
         }
         i += 1;

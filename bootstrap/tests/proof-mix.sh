@@ -126,6 +126,53 @@ order 's/        i += 1;/        v.set(0, 7); i += 1;/'
 order 's/        i += 1;/        v.push(0); i += 2;/'
 order 's/j -= 1;/j -= 1; if j == 3 { break; }/'
 order 's/let mut j = i;/let mut j = i \/ 2;/'
+
+# The count of each element shows that a sort loses none.
+verified examples/quantifiers/permutation_sort.ax
+count() { edited quantifiers/permutation_sort "$1"; }
+count '/v.set(j, t);/d'
+count 's/v.set(j, t);/v.set(j, v.get(j - 1));/'
+count 's/v.set(j - 1, v.get(j));/v.set(j - 1, t);/'
+count 's/        i += 1;/        v.push(0); i += 2;/'
+count 's/r.filter(|x| x == key).count() ==/r.filter(|x| x != key).count() ==/'
+count 's/r.filter(|x| x == key).count() ==/1 + r.filter(|x| x == key).count() ==/'
+count 's/v.get(j - 1) > v.get(j)/v.get(j - 1) < v.get(j)/'
+verified examples/stable_indices/argsort.ax
+index() { edited stable_indices/argsort "$1"; }
+index 's/let mut next: u64 = 0;/let mut next: u64 = 1;/'
+index 's/        ids.push(next);/        ids.push(0);/'
+index 's/        ids.push(next);/        ids.push(next); ids.push(next);/'
+index '/ids.set(j, t);/d'
+index 's/while next < v.len()/while next + 1 < v.len()/'
+index 's/if key < v.len() { 1 }/if key <= v.len() { 1 }/'
+index 's/ids\[j\] < ids\[j - 1\]))/ids[j] > ids[j - 1]))/'
+index 's/(v\[ids\[j\]\] < v\[ids\[j - 1\]\])/(v[ids[j]] > v[ids[j - 1]])/'
+
+f='fn f(take v: Vec<u64>, x: u64, y: u64) -> Vec<u64> requires { v.len() > 1, v.get(0) != x }'
+n='r.filter(|e| e == x).count()'
+o='old(v.filter(|e| e == x).count())'
+proved count_set "$f ensures |r| { $n > $o } { v.set(0, x); v }"
+failed count_same "$f ensures |r| { $n == $o } { v.set(0, x); v }"
+proved count_push "$f ensures |r| { $n == $o || x == y } { v.push(y); v }"
+failed count_push_equal "$f ensures |r| { $n == $o } { v.push(y); v }"
+proved count_new "fn f(x: u64) -> Vec<u64> ensures |r| { $n == 1, r.filter(|e| e < x).count() == 0 } { let mut r1 = Vec.new(); r1.push(x); r1 }"
+failed count_new_wrong "fn f(x: u64) -> Vec<u64> ensures |r| { $n == 2 } { let mut r1 = Vec.new(); r1.push(x); r1 }"
+failed count_other "$f ensures |r| { $n == r.filter(|e| e == y).count() } { v }"
+failed count_order "$f ensures |r| { r.filter(|e| e < x).count() == r.filter(|e| x < e).count() } { v }"
+proved count_loop "$f ensures |r| { $n == $o } { let mut i: u64 = 1; while i < v.len()
+    invariant { i > 0, v.len() > 1, v.filter(|e| e == x).count() == $o } { let t = v.get(i - 1); v.set(i - 1, v.get(i)); v.set(i, t); i += 1; } v }"
+failed count_forgotten "$f ensures |r| { $n == $o } { let mut i: u64 = 0; while i < v.len()
+    invariant { v.len() > 1 } { let t = v.get(i); v.set(i, t); i += 1; } v }"
+
+# A callee counts with its own names for the element and the key.
+g='fn g(take w: Vec<u64>, key: u64) -> Vec<u64> requires { w.len() > 1 }
+    ensures |s| { s.filter(|k| k == key).count() == old(w.filter(|k| k == key).count()) }
+    { let t = w.get(0); w.set(0, w.get(1)); w.set(1, t); w }'
+check count_call 0 'PROVEN functions: 2' "$g $f ensures |r| { $n == $o } { let u = g(take v, x); u }"
+unproven count_call_key "$g $f ensures |r| { $n == $o } { let u = g(take v, y); u }"
+unproven count_call_change "$g $f ensures |r| { $n == $o } { let mut u = g(take v, x); u.push(x); u }"
+check count_requires 2 'a count of elements' "fn f(v: Vec<u64>) -> u64 requires { v.filter(|e| e == 1).count() > 0 } { 1 }"
+check count_variable 3 'a counted predicate' "fn f(v: Vec<u64>) -> Vec<u64> ensures |r| { r.filter(|e| e == r.len()).count() == 0 } { Vec.new() }"
 check old_local 3 'did not exist at the start' "$f ensures |r| { r.len() > 1 } {
     $loop invariant { i <= v.len(), v.len() > 1, v[0] == old(v[i]) } { i += 1; } v }"
 check old_local_range 3 'did not exist at the start' "$f ensures |r| { r.len() > 1 } {

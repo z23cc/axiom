@@ -15,6 +15,7 @@ table State {
     lbl: u64,
     cur_lbl: u64,
     body_start: u64,
+    element_axioms: bool, // how the prover states that the elements of a vector are u64
 }
 
 table Words {

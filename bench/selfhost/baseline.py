@@ -19,6 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 MAIN = re.compile(r"^\s*(?:pub\s+)?fn\s+main\s*\(", re.MULTILINE)
 EMITTED = {
+    "examples/resp_kv/server.ax",
     "examples/billing/billing_fullstack.ax",
     "examples/billing/billing_proven.ax",
     "examples/ledger/edge.ax",
@@ -39,9 +40,7 @@ EMITTED = {
     "examples/systems/silicon_10m_gpu.ax",
     "examples/systems/soa_perf_bench.ax",
 }
-CHECKED = EMITTED | {
-    "examples/resp_kv/server.ax",
-}
+CHECKED = EMITTED
 
 
 def invoke(*args):

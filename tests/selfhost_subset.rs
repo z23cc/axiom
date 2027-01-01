@@ -430,7 +430,7 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (2, text("module t\nfn main() -> u64 { let s = \"abc; 1 }\n"), "t:2:28: a string must end"),
         // Types.
         (3, p("", "let x: i64 = 9223372036854775808; 1"), "t:4:16: integer literal is out of range for i64"),
-        (5, p("fn f(x: i64) -> i64 ensures |r| { r == x } { x * 1 }", "1"), "t:2:4: UNPROVEN `f`: i64 proofs"),
+        (5, p("fn f(x: i64) -> i64 ensures |r| { r == x } { x / 1 }", "1"), "t:2:4: UNPROVEN `f`: i64 proofs"),
         (2, p("fn f(x: u8) -> u64 { 1 }", "1"), "t:2:9: type `u8` is not in"),
         (2, p("table T { a: f64 }", "1"), "t:2:14: type `f64` is not in"),
         // Expressions and statements.
@@ -447,6 +447,7 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         // Items.
         (2, p("struct P { x: i64 }", "1"), "t:2:15: only u64, bool, str, Ptr, named structs and Option<Record> are supported as struct fields"),
         (2, p("enum E {}", "1"), "t:2:6: an enum without variants"),
+        (3, p("test \"a\" { while false decreases { 1 } { } }", "1"), "t:2:12: an `invariant` or `decreases` in a test"),
         (3, p("test \"a\" { assert(1); }", "1"), "t:2:19: expected bool, found u64"),
         (2, p("const X: u64 = 3;", "1"), "t:2:1: expected `fn`, `table`, `struct`, `enum`, `typestate`, `trait`, `impl` or `test`"),
         (2, p("@memo", "1"), "t:2:1: only `@gpu`, `@server` and `@client` annotations are in the self-hosted subset"),
