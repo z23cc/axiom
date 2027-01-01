@@ -61,6 +61,33 @@ fn match_patterns_and_guards_select_the_right_paths() {
     );
 }
 
+/// A conversion keeps the 64 bits, so a large number becomes negative and the other way around.
+#[test]
+fn a_proof_follows_the_bits_through_a_conversion() {
+    check_pairs(&[
+        (
+            "fn f(x: u64) -> i64 CLAIM { I64.from_bits(x) }",
+            "r >= 0",
+            "x >= 9223372036854775808 || (r >= 0 && U64.from_bits(r) == x)",
+        ),
+        (
+            "fn f(x: u64) -> i64 CLAIM { I64.from_bits(x) }",
+            "x < 9223372036854775808 || r > -9223372036854775807",
+            "x < 9223372036854775808 || r < 0",
+        ),
+        (
+            "fn f(x: i64) -> u64 CLAIM { U64.from_bits(x) }",
+            "r < 9223372036854775808",
+            "I64.from_bits(r) == x",
+        ),
+        (
+            "fn f() -> i64 CLAIM { I64.from_bits(18446744073709551615) }",
+            "r == 1",
+            "r == -1",
+        ),
+    ]);
+}
+
 #[test]
 fn match_result_type_includes_unselected_arms() {
     check_pairs(&[

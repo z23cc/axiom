@@ -2061,6 +2061,15 @@ impl<'a> SmtBuilder<'a> {
                 let before = state.vars.get(receiver).cloned();
                 let values = self.eval_args(args, state, initial)?;
                 self.require_builtin(receiver, before.as_ref(), method, &values, state)?;
+                if method == "from_bits"
+                    && let [bits @ SymVal::Int(..)] = values.as_slice()
+                {
+                    match receiver.as_str() {
+                        "I64" => return Some(bits.clone().into_i64()),
+                        "U64" => return Some(bits.clone().into_u64()),
+                        _ => {}
+                    }
+                }
                 if !state.vars.contains_key(receiver)
                     && !self.is_declared_method(receiver, method)
                     && (method.starts_with("new") || method.starts_with("with_capacity"))
