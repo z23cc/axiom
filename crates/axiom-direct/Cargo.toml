@@ -6,7 +6,6 @@ license = "MIT"
 publish = false
 
 [dependencies]
-axiom-build-id = { path = "../axiom-build-id" }
 axiom-core = { path = "../axiom-core" }
 axiom-rt = { path = "../axiom-rt" }
 axiom-ssa = { path = "../axiom-ssa" }

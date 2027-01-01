@@ -10,7 +10,6 @@ default = []
 sqlite = ["axiom-rt/sqlite"]
 
 [dependencies]
-axiom-build-id = { path = "../axiom-build-id" }
 axiom-rt = { path = "../axiom-rt" }
 num-bigint = "0.5"
 num-integer = "0.1"

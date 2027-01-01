@@ -55,7 +55,6 @@ version = "0.1.0"
 name = "axiom-core"
 version = "0.1.0"
 dependencies = [
- "axiom-build-id",
  "axiom-rt",
  "num-bigint",
  "num-integer",
@@ -70,7 +69,6 @@ dependencies = [
 name = "axiom-direct"
 version = "0.1.0"
 dependencies = [
- "axiom-build-id",
  "axiom-core",
  "axiom-rt",
  "axiom-ssa",

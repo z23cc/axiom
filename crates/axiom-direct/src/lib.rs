@@ -1,9 +1,9 @@
 //! Axiom direct native code generators (ARM64 Mach-O, x86_64 ELF64, SSA-Direct, incremental JIT, native object linker) and Tier-2 simulator/sweep runtime.
 
-pub(crate) use axiom_build_id::build_id;
 #[cfg(test)]
 pub(crate) use axiom_core::mono;
 pub(crate) use axiom_core::{ast, fmt, frontend, lexer, parser, stdlib, verify};
+pub(crate) use axiom_rt::cache_build_id as build_id;
 pub(crate) use axiom_rt::{sha256, util};
 pub(crate) use axiom_ssa::opt::egraph;
 #[cfg(test)]
