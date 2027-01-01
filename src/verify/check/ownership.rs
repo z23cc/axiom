@@ -373,8 +373,53 @@ impl Checker<'_> {
         if let Some(tail) = &blk.tail {
             self.leave_branch(tail, &ty, "from this block", f, env);
             self.check_outlives_block(tail, &ty, first, f, env);
+            self.check_closure_outlives_block(tail, &ty, first, f, env);
         }
         ty
+    }
+
+    /// Refuses the closure `value` if it uses a resource that is dropped at the end of the block. The
+    /// variables from `first` on belong to the block.
+    fn check_closure_outlives_block(
+        &mut self,
+        value: &Expr,
+        ty: &TypeExpr,
+        first: usize,
+        f: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
+        if closure_sig(ty).is_none() {
+            return;
+        }
+        let mut names = BTreeSet::new();
+        collect_free_vars_expr(value, &BTreeSet::new(), &mut names);
+        let used = names.iter().filter_map(|name| {
+            let name = name.strip_prefix("fn:").unwrap_or(name);
+            env.get_key_value(name)
+        });
+        let mut left: Vec<_> = used
+            .map(|(name, info)| (name.clone(), info.clone()))
+            .collect();
+        while let Some((name, info)) = left.pop() {
+            if info.binding_id < first {
+                continue;
+            }
+            if let Some(code) = self.closure_code.get(&info.binding_id) {
+                let inner = code.env.iter();
+                left.extend(inner.map(|(name, info)| (name.clone(), info.clone())));
+            } else if self.is_owned(&info) && self.type_needs_drop(&info.ty) {
+                self.error(
+                    "MVS_BORROW_ESCAPE_RETURN",
+                    &f.name,
+                    value.span(),
+                    format!(
+                        "cannot give a closure that uses '{name}' from this block, where '{name}' ends"
+                    ),
+                    vec![format!("declare '{name}' before the block")],
+                );
+                return;
+            }
+        }
     }
 
     /// Refuses the element `value` of a container that ends with the block. The variables from
