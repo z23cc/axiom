@@ -37,6 +37,8 @@ struct Declaration {
     follows: bool,
     /// Whether other modules can use it, and what it belongs to, today.
     is_public: bool,
+    /// Whether it is private in itself today. Only a program with an error uses it then.
+    is_hidden: bool,
     at: usize,
     line: usize,
     /// The `pub` or `priv` in front of it with the space after it, and whether it is `pub`.
@@ -159,6 +161,7 @@ fn declarations(
             is_item: false,
             follows: false,
             is_public: true,
+            is_hidden: false,
             at: span.start,
             line: span.line,
             written,
@@ -191,6 +194,7 @@ fn declarations(
             found.push(Declaration {
                 is_item: true,
                 is_public,
+                is_hidden: !is_public,
                 ..declare(owner.to_string(), item_span(item), first)
             });
         }
@@ -215,6 +219,7 @@ fn declarations(
             found.push(Declaration {
                 follows,
                 is_public: is_public && !is_priv,
+                is_hidden: is_priv,
                 ..member(format!("{owner}.{name}"), span)
             });
         }
@@ -443,12 +448,13 @@ pub fn plan(root: &Path, rule: VisibilityRule) -> Result<Plan, String> {
             checked.push((path, ws));
         }
     }
+    let mut built = BTreeSet::new();
     for file in files.iter_mut().filter(|file| file.keeps.is_none()) {
         let names = exports.of(&file.path);
         if !names.is_empty()
             && let Ok(ws) = sources.load(&file.path)
         {
-            exported(&ws, &names, &mut uses);
+            exported(&ws, &names, &mut built);
         }
         if unchecked.contains(&file.id) || in_broken.contains(&file.module.name) {
             file.keeps = Some(Keeps::Unchecked);
@@ -463,7 +469,7 @@ pub fn plan(root: &Path, rule: VisibilityRule) -> Result<Plan, String> {
 
     let fixes: Vec<FileFix> = files
         .iter()
-        .map(|file| fix(file, rule, &uses))
+        .map(|file| fix(file, rule, &uses, &built))
         .collect::<Result<_, _>>()?;
     verify(rule, &files, &fixes, &checked)?;
     let no_user = files.iter().filter(|file| file.no_user);
@@ -474,8 +480,17 @@ pub fn plan(root: &Path, rule: VisibilityRule) -> Result<Plan, String> {
     })
 }
 
-fn fix(file: &File, rule: VisibilityRule, uses: &BTreeSet<Use>) -> Result<FileFix, String> {
-    let is_used = |d: &Declaration| uses.contains(&(file.id.clone(), d.at));
+/// The changes of `file` for the `uses` by other modules and by what a command has `built`.
+fn fix(
+    file: &File,
+    rule: VisibilityRule,
+    uses: &BTreeSet<Use>,
+    built: &BTreeSet<Use>,
+) -> Result<FileFix, String> {
+    let is_used = |d: &Declaration| {
+        let place = (file.id.clone(), d.at);
+        uses.contains(&place) && !d.is_hidden || built.contains(&place)
+    };
     let wanted = |d: &Declaration| {
         let has_pub = matches!(d.written, Some((_, true)));
         let stays = has_pub && (d.is_item || file.no_user);

@@ -215,7 +215,11 @@ fn uses_outside_of_the_programs_are_kept_or_named() {
         ),
         (
             "wrong.ax",
-            "module wrong\nimport used;\nfn main() -> u64 { a() + true }\n",
+            "module wrong\nimport used;\nimport shut;\nfn main() -> u64 { a() + shut::hidden() }\n",
+        ),
+        (
+            "shut.ax",
+            "module shut\npub fn open() -> u64 { 1 }\nfn hidden() -> u64 { 2 }\n",
         ),
     ]);
     let plan = plan(&root, Mixed).unwrap();
@@ -228,6 +232,8 @@ fn uses_outside_of_the_programs_are_kept_or_named() {
     assert!(plan.no_user.len() == 1 && plan.no_user[0].ends_with("alone.ax"));
     // Nobody knows all that a program with an error would use.
     assert_eq!(names(&of("used.ax").added), ["U", "U.n", "a", "b"]);
+    // But a use that is an error today publishes nothing.
+    assert_eq!(of("shut.ax").old, of("shut.ax").new);
     assert_eq!(plan.problems.len(), 1);
     assert!(plan.problems[0].0.ends_with("wrong.ax"));
 }
