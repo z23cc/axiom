@@ -48,6 +48,9 @@ fn a_mutable_name_shares_no_container_with_an_element() {
         assert!(out.contains(words), "{source}\n{out}");
     };
     refused(items, "1", "`self.items[0].clone()`");
+    let table = "table T { v: Vec<u64> }
+        fn f() uses { T } { T.insert([5]); let mut v = T[0].v; v.push(1); }";
+    refused(table, "1", "`T[0].v.clone()`");
     let map = "let mut m = Map<u64, Vec<u64>>.new(); m[1] = [5];";
     let list = "let mut g = [[5]];";
     let structs = "let mut g = [new B { v: [5] }];";
@@ -84,6 +87,8 @@ fn a_mutable_name_shares_no_container_with_an_element() {
         ("let mut g = [[[5]]];", "let mut v = g[0];", in_place),
         ("let g = [StrBuf.new()];", "let mut b = g[0];", clone),
         (structs, "let mut b = g[0]; b.v.push(1);", in_place),
+        ("let g = [([5], 1)];", "let mut t = g[0];", "`g[0]`"),
+        ("let g = [Some([5])];", "let mut o = g[0];", "`g[0]`"),
         (
             "let b = new L<Vec<u64>> { items: [[5]] };",
             "let mut v = b.items[0];",

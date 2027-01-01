@@ -178,7 +178,8 @@ pub(crate) fn check_edit<'a>(
             Item::Typestate(ts) if ts.name == "Option" => Some(ts),
             _ => None,
         });
-        if let Some(own) = own {
+        let hides = |_: &&TypestateDef| !crate::stdlib::replaces_library_enum(m, "Option");
+        if let Some(own) = own.filter(hides) {
             // The other errors can follow from it.
             res.diagnostics = vec![crate::stdlib::hides_library_enum(own)];
             return (res, linked);

@@ -353,10 +353,13 @@ fn main() -> u64 {
         "let z = [nosuch(1)]; z.find(|x| true); 1",
         "let z = [nosuch(1)]; let n = z.get(0).unwrap_or(1); 1",
     ] {
-        let source = format!("module m\nfn main() -> u64 {{ {body} }}");
-        let out = engines::refused(&source, "UNKNOWN_FUNCTION");
-        assert!(out.contains("undefined function 'nosuch'"), "{out}");
-        assert_eq!(out.matches('✗').count(), 1, "{out}");
+        // An enum with only the standard variants hides nothing.
+        for own in ["", "enum Option<T> { Some { value: T }, None }\n"] {
+            let source = format!("module m\n{own}fn main() -> u64 {{ {body} }}");
+            let out = engines::refused(&source, "UNKNOWN_FUNCTION");
+            assert!(out.contains("undefined function 'nosuch'"), "{out}");
+            assert_eq!(out.matches('✗').count(), 1, "{out}");
+        }
     }
     // A module that this program imports needs the one of the library.
     engines::agree_in(

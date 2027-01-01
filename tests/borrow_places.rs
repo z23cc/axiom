@@ -176,6 +176,13 @@ fn a_row_ends_the_borrow_when_the_row_itself_changes() {
     ] {
         ends(ROWS, &format!("{body} read(r)"), "r", cause);
     }
+    for (change, cause) in [
+        ("row[0] = make(5);", "row[...] = ..."),
+        ("row = [];", "row = ..."),
+    ] {
+        let body = format!("let r = row[0]; {change} read(r)");
+        ends("let mut row = [make(1)];", &body, "r", cause);
+    }
 }
 
 #[test]
@@ -448,6 +455,7 @@ fn handled_code_cannot_read_an_element_after_an_arm_dropped_it() {
     for (body, var) in [
         (handle("Ask.get(1) + read(r)"), "r"),
         (handle("late(r)"), "r"),
+        (handle("late(m[1][0])"), "m[1][0]"),
         (closure, "f"),
         (handle(turns), "r"),
     ] {
