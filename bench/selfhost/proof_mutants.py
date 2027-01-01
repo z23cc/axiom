@@ -42,15 +42,18 @@ MUTANTS = {
     "requires-of-call": (PROVER, "smt_contract", "smt_conditions(Fns[fi].req_head);", 'Out.str("true");'),
     "taken-argument": (PROVER, "smt_contract", 'smt_slot(" m", value);', 'Out.str(" "); smt_term(value);'),
     # Entry values
-    "old-vector": (PROVER, "smt_old_open", '" o"', '" s"'),
+    "old-vector": (PROVER, "find_places", "if vector_mode(p) != 0", "if vector_mode(p) == 99"),
+    "old-column": (PROVER, "find_places", "changed = add_place(changed, written_place(nid));", ""),
     # Loops
     "invariant-at-entry": (PROVER, "vc_loop", "    smt_invariants(nid);", '    if probed() == 0 { Out.str("true"); } else { smt_invariants(nid); }'),
     "invariant-at-end": (PROVER, "vc_loop_end", "        smt_invariants(nid);", '        if probed() == 0 { Out.str("true"); } else { smt_invariants(nid); }'),
-    "loop-keeps-variable": (CHECKER, "loop_writes", "if slot < outer_slots", "if slot + 1 < outer_slots"),
-    "loop-keeps-set": (CHECKER, "loop_writes", "if k == 11 || k == 253 || k == 254", "if k == 11 || k == 254"),
-    "loop-keeps-push": (CHECKER, "loop_writes", "if k == 11 || k == 253 || k == 254", "if k == 11 || k == 253"),
+    "loop-keeps-variable": (PROVER, "written_place", "if k == 11 {", "if k == 11 && AstNodes[nid].e % 2 == 0 {"),
+    "loop-keeps-set": (PROVER, "written_place", "if k == 253 || k == 254", "if k == 254"),
+    "loop-keeps-push": (PROVER, "written_place", "if k == 253 || k == 254", "if k == 253"),
+    # Columns
+    "column-sum": (PROVER, "vc_write", "k == 16 && (op == 51 || op == 52)", "k == 16 && op == 52"),
     # Vectors, their elements and counts
-    "push-length": (PROVER, "vc_push", '" 1) (store', '" 0) (store'),
+    "push-length": (PROVER, "smt_new_value", 'Out.str(" 1)");', 'Out.str(" 0)");'),
     "new-vector-length": (PROVER, "smt_term", '"(mkvec 0 blank)"', '"(mkvec 1 blank)"'),
     "contradictory-elements": (PROVER, "smt_vec_sort", "(vdata v) i) 18446744073709551615)", "(vdata v) i) 9)"),
     "count-range": (PROVER, "smt_count_functions", "(<= 0 x len) x 0)", "(< 0 x len) x 0)"),
