@@ -232,6 +232,8 @@ fn build_methods()
     method("StrBuf", "len", "", 2, "", 1, "axiom_strbuf_len");
     method("StrBuf", "clear", "", 1, "", 2, "axiom_strbuf_clear");
     method("StrBuf", "as_str", "", 4, "", 1, "axiom_strbuf_as_str");
+    // Not a name that a program can write. borrow_texts puts it in the place of `as_str`.
+    method("StrBuf", "as_str without a copy", "", 4, "", 1, "axiom_strbuf_borrow_str");
 }
 
 // Each kind of syntax node with the backends that compile it, and if the prover has a meaning for

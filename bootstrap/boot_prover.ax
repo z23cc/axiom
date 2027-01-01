@@ -1697,7 +1697,7 @@ fn unsupported_signed(nid: u64) -> bool
         return true;
     }
     if AstNodes[nid].kind == 3 && AstNodes[nid].ty == 7 {
-        return AstNodes[nid].a != 40 && AstNodes[nid].a != 41;
+        return AstNodes[nid].a < 40 || AstNodes[nid].a > 42;
     }
     false
 }
@@ -1712,7 +1712,7 @@ fn check_signed_proof(fi: u64)
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
         if unsupported_signed(nid) {
-            unproven(fi, ": i64 proofs support only checked addition, subtraction and comparisons without mixed signedness");
+            unproven(fi, ": i64 proofs support only checked addition, subtraction, multiplication and comparisons without mixed signedness");
         }
         nid += 1;
     }
