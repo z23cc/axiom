@@ -1,3 +1,4 @@
+use crate::support::changed;
 use axiom::acp::analyze_source;
 use axiom::smt::VerifyStatus::{ProofFailed, Proven};
 
@@ -13,17 +14,13 @@ fn each_induction_case_is_proven_and_the_bridge_is_necessary() {
         assert!(f.obligations_proven > 0);
     }
     for (name, from, to) in [
-        ("shift", "j == i || v.get(j - 1) <= v.get(j + 1),", ""),
-        ("shift", "v.set(j, t);", "v.set(j, v.get(j - 1));"),
-        (
-            "shift",
-            "v.set(j, t);",
-            "v.set(j, t); if j > 2 { v.set(0, t); }",
-        ),
+        ("shift", "j == i || v[j - 1] <= v[j + 1],", ""),
+        ("shift", "v[j] = t;", "v[j] = v[j - 1];"),
+        ("shift", "v[j] = t;", "v[j] = t; if j > 2 { v[0] = t; }"),
         ("advance", "    i + 1", "    i"),
-        ("advance", "!(j > 0 && v.get(j - 1) > v.get(j))", "true"),
+        ("advance", "!(j > 0 && v[j - 1] > v[j])", "true"),
     ] {
-        let bad = LEMMAS.replace(from, to);
+        let bad = changed(LEMMAS, from, to);
         let report = analyze_source(&bad).unwrap();
         assert!(!report.tier0.has_errors());
         let failed = report.tier1.iter().find(|f| f.fn_name == name).unwrap();

@@ -2269,7 +2269,7 @@ void axiom_checked_map(const uint64_t *a, const uint64_t *b, uint64_t *dst,
 void axiom_checked_map_range(void *av, void *bv, void *dv,
                              uint64_t start, uint64_t end, uint64_t flags) {
     // See VecSimdOp::checked_map_flags in src/opt/ssa/simd.rs.
-    enum { SUB = 1, CHECK_A = 2, CHECK_B = 4, CHECK_DST = 8 };
+    enum { SUB = 1, CHECK_A = 2, CHECK_B = 4, CHECK_DST = 8, B_FIRST = 16 };
     AxVec *a = av, *b = bv, *dst = dv;
     uint64_t limit = end;
     if ((flags & CHECK_A) && axiom_vec_len(a) < limit) limit = axiom_vec_len(a);
@@ -2284,6 +2284,7 @@ void axiom_checked_map_range(void *av, void *bv, void *dv,
 
     // First invalid iteration, including a negative signed start. Check
     // both reads, then arithmetic, then the destination, in scalar order.
+    if ((flags & B_FIRST) && (flags & CHECK_B)) axiom_vec_get(b, start);
     uint64_t x = flags & CHECK_A ? axiom_vec_get(a, start) : a->data[start];
     uint64_t y = flags & CHECK_B ? axiom_vec_get(b, start) : b->data[start];
     uint64_t value;

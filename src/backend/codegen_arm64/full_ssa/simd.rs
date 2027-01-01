@@ -600,6 +600,7 @@ impl Arm64Emitter {
                 checked_dst,
                 checked_a,
                 checked_b,
+                b_first,
             } => {
                 // X10 = start, X11 = end
                 self.emit_load_fp_neg(10, iv_off);
@@ -619,7 +620,8 @@ impl Arm64Emitter {
                     for (dst, src) in [(0, 12), (1, 13), (2, 14), (3, 10), (4, 11)] {
                         self.emit(enc_mov_reg(dst, src));
                     }
-                    let flags = op.checked_map_flags(*checked_a, *checked_b, *checked_dst);
+                    let flags =
+                        op.checked_map_flags(*checked_a, *checked_b, *checked_dst, *b_first);
                     self.emit_imm64_reg(5, u64::from(flags));
                     self.emit_ext_rt_call("axiom_checked_map_range")?;
                     let done = self.bind_label();
@@ -627,11 +629,14 @@ impl Arm64Emitter {
                     return Ok(());
                 }
 
-                if *checked_a {
-                    self.emit_arm64_vec_range_check(12);
+                let mut reads = [(checked_a, 12), (checked_b, 13)];
+                if *b_first {
+                    reads.reverse();
                 }
-                if *checked_b {
-                    self.emit_arm64_vec_range_check(13);
+                for (checked, reg) in reads {
+                    if *checked {
+                        self.emit_arm64_vec_range_check(reg);
+                    }
                 }
                 if *checked_dst {
                     self.emit_arm64_vec_range_check(14);

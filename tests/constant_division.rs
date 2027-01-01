@@ -65,7 +65,7 @@ const JIT: &[&str] = &["run", "--jit"];
 fn unsigned_constant_quotients_and_remainders_match_rust() {
     let mut source = String::from("module division\n");
     let mut main =
-        String::from("fn main() -> u64 { let mut v = Vec.new(); let mut bad: u64 = 0;\n");
+        String::from("fn main() -> u64 { let mut v: Vec<u64> = []; let mut bad: u64 = 0;\n");
     let mut index = 0;
     for (k, &d) in DIVISORS.iter().enumerate() {
         writeln!(
@@ -93,7 +93,7 @@ fn unsigned_constant_quotients_and_remainders_match_rust() {
         ] {
             writeln!(
                 main,
-                "v.push({x}); bad = bad | probe{k}(v.get({index}), {}, {});",
+                "v.push({x}); bad |= probe{k}(v[{index}], {}, {});",
                 x / d,
                 x % d
             )
@@ -118,7 +118,7 @@ fn literal_zero_divisor_keeps_the_runtime_fault() {
         let source = format!(
             "module zero
             fn f(x: u64) -> u64 {{ x {op} 0 }}
-            fn main() -> u64 {{ let mut v = Vec.new(); v.push(1); f(v.get(0)) }}"
+            fn main() -> u64 {{ let mut v: Vec<u64> = []; v.push(1); f(v[0]) }}"
         );
         for (args, status) in [(JIT, 1), (FAST, 101)] {
             let (out, err) = support::cli(&source, args, status);

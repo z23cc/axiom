@@ -180,11 +180,9 @@ fn lower(v: Vec<u64>, ids: Vec<u64>, key: u64) -> u64
         let report = infer_specs_source(new).unwrap();
         assert_eq!(report.proven_after, 1, "{name}");
         assert_new(name, &report.annotated_source);
-        let clauses = |source| -> Vec<String> {
-            let report = infer_specs_source(source).unwrap();
-            report.inferred.into_iter().map(|c| c.clause).collect()
-        };
-        assert_eq!(clauses(new), clauses(&old), "{name}");
+        let refused = infer_specs_source(&old).unwrap_err();
+        assert!(refused.contains("SYNTAX_INDEX_GET"), "{name}: {refused}");
+        assert_eq!(respell(&old).unwrap().text, new, "{name}");
     }
 }
 

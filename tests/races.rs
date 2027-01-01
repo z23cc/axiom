@@ -102,10 +102,7 @@ fn a_turn_of_par_for_changes_only_what_is_its_own() {
             "V par_for i in 0..9 { let k = i; if k < 99 { let i = k % 2; v[i] = k; } } v[0]",
             "v",
         ),
-        (
-            "V par_for i in 0..9 { v[i] = v.wrapping_sum(); } v[0]",
-            "v",
-        ),
+        ("V par_for i in 0..9 { v[i] = v.wrapping_sum(); } v[0]", "v"),
         ("V par_for i in 0..9 { v[i] = size(v); } v[0]", "v"),
         (
             "V let g = |x| v[x + 1]; par_for i in 0..9 { v.set(i, g(i)); } v[0]",

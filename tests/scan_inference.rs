@@ -64,12 +64,22 @@ fn verify(source: &str, name: &str) {
     // Only the gap before the loop body can change, including on partial input.
     let text = report["annotated_source"].as_str().unwrap();
     let (header, body) = source.split_once(" {\n").unwrap();
-    let inserted = text
-        .strip_prefix(header)
-        .unwrap()
-        .strip_suffix(body)
-        .unwrap();
-    assert!(inserted.contains("invariant"));
+    let facts: Vec<_> = added
+        .iter()
+        .map(|c| c["clause"].as_str().unwrap())
+        .collect();
+    let facts = facts.join(", ");
+    let inserted = if header.contains("invariant") {
+        assert_eq!(changed(text, &format!(", {facts} }}"), " }"), source);
+        &facts
+    } else {
+        let inserted = text.strip_prefix(header).unwrap();
+        inserted.strip_suffix(body).unwrap()
+    };
+    assert_eq!(
+        inserted.contains("invariant"),
+        !header.contains("invariant")
+    );
     assert!(!inserted.contains("decreases"));
     for clause in added {
         assert_eq!(clause["fn"], name);

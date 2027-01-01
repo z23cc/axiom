@@ -45,16 +45,23 @@ fn verify(source: &str, name: &str) {
     assert_eq!(report["proven_before"], 0, "{report}");
     assert_eq!(report["proven_after"], 1, "{report}");
     let text = report["annotated_source"].as_str().unwrap();
+    let clauses = report["inferred"].as_array().unwrap();
     // Keep the signature, contract, handwritten annotations and entire loop body intact.
     let (prefix, body) = source.split_at(source.find("{\n        let ").unwrap());
-    let added = text
-        .strip_prefix(prefix.trim_end())
-        .unwrap()
-        .strip_suffix(body)
-        .unwrap();
-    assert!(added.contains("invariant"));
+    let facts: Vec<_> = clauses
+        .iter()
+        .map(|c| c["clause"].as_str().unwrap())
+        .collect();
+    let facts = facts.join(", ");
+    let added = if prefix.contains("invariant") {
+        assert_eq!(changed(text, &format!(", {facts} }}"), " }"), source);
+        &facts
+    } else {
+        let added = text.strip_prefix(prefix.trim_end()).unwrap();
+        added.strip_suffix(body).unwrap()
+    };
+    assert_eq!(added.contains("invariant"), !prefix.contains("invariant"));
     assert!(!added.contains("decreases"));
-    let clauses = report["inferred"].as_array().unwrap();
     assert!(!clauses.is_empty());
     assert_eq!(report["inferred_count"], clauses.len());
     for clause in clauses {

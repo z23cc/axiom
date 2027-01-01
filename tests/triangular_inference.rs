@@ -102,8 +102,12 @@ fn handwritten_bounds_and_measure_survive_completion() {
             "j < i + 1 invariant { j <= i + 1 } decreases { i + 1 - j } {",
         );
     let text = verify(&partial, 2);
-    assert!(text.contains("invariant { i <= n } // user bound"));
-    assert!(text.contains("invariant { j <= i + 1 } decreases { i + 1 - j }"));
+    // The new facts go behind those of the program.
+    let (_, outer) = text.split_once("invariant { i <= n, ").unwrap();
+    assert!(outer.lines().next().unwrap().ends_with(" } // user bound"));
+    let (_, inner) = text.split_once("invariant { j <= i + 1, ").unwrap();
+    let inner = inner.lines().next().unwrap();
+    assert!(inner.contains(" } decreases { i + 1 - j }"), "{text}");
 }
 
 #[test]
