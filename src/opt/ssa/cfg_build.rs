@@ -341,6 +341,7 @@ fn expr_is_ssa_eligible(e: &Expr) -> bool {
                     | "Net"
                     | "Fs"
                     | "Str"
+                    | crate::verify::builtins::TEXT
                     | "Clock"
                     | "Map"
                     | "StrMap"

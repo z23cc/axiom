@@ -61,6 +61,7 @@ mod signed_places;
 mod str_ergonomics;
 mod str_len;
 mod syntax;
+mod text_methods;
 mod transaction_typestate;
 mod tuple_destructuring;
 mod type_aliases;

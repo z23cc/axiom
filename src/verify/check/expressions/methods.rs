@@ -38,6 +38,7 @@ impl Checker<'_> {
             };
             if elements::keeps_value(method) {
                 self.keep_vec_element(&a.expr, elem, f, env, in_contract);
+                self.check_byte_literal(&a.expr, vec_ty, f);
             }
             // Only `u64` is a guess, and what is made of it: `-x`, `[x]`. The native backends and the
             // interpreter refuse the wrong values among these.
@@ -206,7 +207,7 @@ impl Checker<'_> {
             return;
         };
         let mut value = self.resolve_alias(found).clone();
-        if let (true, TypeExpr::Tainted(text)) = (op.owner == "Str", &value) {
+        if let (true, TypeExpr::Tainted(text)) = (builtins::is_text_module(op.owner), &value) {
             // What the operations on text read stays with the program.
             value = self.resolve_alias(text).clone();
         }
@@ -272,7 +273,34 @@ impl Checker<'_> {
         f: &FnDef,
         span: Span,
     ) -> TypeExpr {
+        let errors = self.diagnostics.len();
         self.check_instance_op("str", method, args.len(), f, span);
+        if method != "len"
+            && errors == self.diagnostics.len()
+            && self.types.instance_op("str", method).is_some()
+        {
+            // `opt::shorthand` has replaced every other call of a method of a text.
+            let helper = crate::opt::shorthand::helper_of(method);
+            let (message, hint) = match helper {
+                Some(name) if !self.fns.contains_key(&format!("__axiom_str_{name}")) => (
+                    format!(
+                        "`.{method}` gives the `Option` of the standard library, which this program replaces"
+                    ),
+                    "rename the `Option` of the program",
+                ),
+                _ => (
+                    format!("the type of the value before `.{method}` is not known at this point"),
+                    "give the variable a type: `let text: str = ...`",
+                ),
+            };
+            self.error(
+                "CANNOT_INFER_TYPE",
+                &f.name,
+                span,
+                message,
+                vec![hint.into()],
+            );
+        }
         let ret = self.container_method_ty(("str", &[]), method, &f.name, span);
         if self.in_contract {
             return ret;
@@ -354,7 +382,9 @@ impl Checker<'_> {
                 }
                 builtin_ty
             }
-            "Str" if !self.in_contract => self.types.text_result(builtin_ty, &found),
+            "Str" | builtins::TEXT if !self.in_contract => {
+                self.types.text_result(builtin_ty, &found)
+            }
             "Range" if method == "new" && args.len() == 2 => {
                 let [start, end] = [&args[0].expr, &args[1].expr];
                 pipeline_ty(&self.check_range(start, end, f, active_tier, env, in_contract))

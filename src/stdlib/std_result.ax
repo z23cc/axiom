@@ -225,6 +225,64 @@ fn __axiom_map_get_opt<K, V>(items: Map<K, V>, key: K) -> Option<V> {
     }
 }
 
+/// Implements `clone` for vectors. The copy has storage of its own, so a change of one does not reach the other.
+/// An element that owns memory itself has a single owner, so a vector of these has no `clone`.
+///
+/// ```axiom
+/// let scores = [12, 15];
+/// let mut more = scores.clone();
+/// more.push(18);
+/// assert_eq(scores.len(), 2);
+/// assert_eq(more.len(), 3);
+/// ```
+fn __axiom_vec_clone<C, T>(items: C) -> C
+    ensures |r| { r.len() == items.len() }
+{
+    let mut copy: C = [];
+    copy.reserve(items.len());
+    let mut i: u64 = 0;
+    while i < items.len()
+        invariant { i <= items.len(), copy.len() == i }
+    {
+        copy.push(items.get(i));
+        i = i + 1;
+    }
+    copy
+}
+
+/// Implements `Map.clone`. The copy has the same entries in the same order, and storage of its own.
+///
+/// ```axiom
+/// let mut stock = Map<u64, u64>.new();
+/// stock.set(7, 3);
+/// let mut later = stock.clone();
+/// later.set(7, 0);
+/// assert_eq(stock.get(7), 3);
+/// ```
+fn __axiom_map_clone<K, V>(items: Map<K, V>) -> Map<K, V> {
+    let mut copy = Map<K, V>.new();
+    copy.reserve(items.len());
+    for key in items.keys() {
+        copy.set(key, items.get(key));
+    }
+    copy
+}
+
+/// Implements `StrBuf.clone`. The copy has the same text, and storage of its own.
+///
+/// ```axiom
+/// let mut line = StrBuf.new();
+/// line.push_str("ab");
+/// let mut next = line.clone();
+/// next.push_str("c");
+/// assert_eq(line.len(), 2);
+/// ```
+fn __axiom_strbuf_clone<C>(items: C) -> StrBuf {
+    let mut copy = StrBuf.with_capacity(items.len());
+    copy.push_str(items.as_str());
+    copy
+}
+
 /// Implements `Str.find_byte_opt`. Searches from `start` inclusive and returns the first matching byte offset or `None`.
 ///
 /// ```axiom
@@ -233,12 +291,66 @@ fn __axiom_map_get_opt<K, V>(items: Map<K, V>, key: K) -> Option<V> {
 /// assert(Str.find_byte_opt("a,b,c", comma, 4).is_none());
 /// ```
 fn __axiom_str_find_byte_opt(text: str, target: u64, start: u64) -> Option<u64> {
-    let mut i = start;
-    while i < Str.len(text) {
-        if Str.byte_at(text, i) == target {
-            return new Option<u64>.Some { value: i };
+    // `Str.find_byte` only looks at the low 8 bits of the target.
+    if target > 255 {
+        return Option<u64>.None;
+    }
+    let at = Str.find_byte(text, target, start);
+    if at < 0 {
+        return Option<u64>.None;
+    }
+    new Option<u64>.Some { value: U64.from_bits(at) }
+}
+
+/// Implements `parse_u64` of a text. Reads the text as a decimal number, with ASCII whitespace around it and a `+` before it if any. Returns `None` for any other text and for a number that `u64` cannot hold.
+///
+/// ```axiom
+/// assert_eq("42".parse_u64().unwrap_or(7), 42);
+/// assert_eq("0".parse_u64().unwrap_or(7), 0);
+/// assert("4x".parse_u64().is_none());
+/// ```
+fn __axiom_str_parse_u64(text: str) -> Option<u64> {
+    let value = Str.to_u64(text);
+    if value > 0 {
+        return new Option<u64>.Some { value: value };
+    }
+    // 0 is also the result for a text that is not a number.
+    let digits = Str.trim(text);
+    let mut i = 0;
+    if Str.byte_at(digits, 0) == 43 {
+        i = 1;
+    }
+    if i >= Str.len(digits) {
+        return Option<u64>.None;
+    }
+    while i < Str.len(digits) {
+        if Str.byte_at(digits, i) != 48 {
+            return Option<u64>.None;
         }
         i = i + 1;
     }
-    Option<u64>.None
+    new Option<u64>.Some { value: 0 }
+}
+
+/// Implements `parse_u64_at` of a text. Reads the decimal digits from byte offset `start` up to the first other byte. Returns `None` if no digit is there or `u64` cannot hold the number.
+///
+/// ```axiom
+/// assert_eq("a=17;".parse_u64_at(2).unwrap_or(0), 17);
+/// assert("a=17;".parse_u64_at(0).is_none());
+/// ```
+fn __axiom_str_parse_u64_at(text: str, start: u64) -> Option<u64> {
+    let value = Str.parse_u64_at(text, start);
+    if value > 0 {
+        return new Option<u64>.Some { value: value };
+    }
+    // 0 is also the result for no digits and for too many. A byte behind the end reads as 0.
+    let mut i = start;
+    while Str.byte_at(text, i) == 48 {
+        i = i + 1;
+    }
+    let next = Str.byte_at(text, i);
+    if i == start || (next >= 48 && next <= 57) {
+        return Option<u64>.None;
+    }
+    new Option<u64>.Some { value: 0 }
 }

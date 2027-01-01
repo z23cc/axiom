@@ -523,7 +523,7 @@ fn main() -> u64 uses { Console } {
     }
     Console.print(a.m.len(), a.t.len(), a.s.len(), a.b.len(), a.m.get_or(77, 1), a.b.get(300));
     Console.print(a.m.has(4000), a.t.has("kabababA"), a.m.remove(1), a.t.remove("q"), a.t.remove("kabababA"), a.t.len());
-    a.b.set(0, 511);
+    a.b.set(0, 510 + 1);
     a.v.set(0, 99);
     Console.print(a.b.get(0), a.b.pop(), a.v.contains(99));
     a.m.clear();

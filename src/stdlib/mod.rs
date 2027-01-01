@@ -274,7 +274,7 @@ fn referenced_items(m: &Module) -> Referenced {
     // user-defined enum of the same name).
     let want_option = refs.contains("Option") && !defined_typestates.contains("Option");
     let want_result = refs.contains("Result") && !defined_typestates.contains("Result");
-    if (want_option || want_result)
+    if (want_option || want_result || refs.contains(".clone"))
         && let Some(module) = parsed_stdlib("std_result")
     {
         for item in &module.items {
@@ -284,7 +284,9 @@ fn referenced_items(m: &Module) -> Referenced {
                     .strip_prefix("__axiom_")
                     .and_then(|name| name.split_once('_'))
                     .is_some_and(|(owner, method)| {
-                        let wanted = if owner == "result" {
+                        let wanted = if method == "clone" {
+                            true
+                        } else if owner == "result" {
                             want_result
                         } else {
                             want_option
@@ -810,12 +812,19 @@ fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
         out.insert(NEEDS_DESUGAR.into());
     }
     if let Expr::MethodCall { method, .. } | Expr::MethodCallExpr { method, .. } = e {
+        if shorthand::is_text_call(e) {
+            out.insert(NEEDS_DESUGAR.into());
+            if let Some(helper) = shorthand::helper_of(method) {
+                out.insert("Option".into());
+                out.insert(format!(".{helper}"));
+            }
+        }
         match method.as_str() {
             "get_opt" | "find_opt" | "find_byte_opt" => {
                 out.insert("Option".into());
                 out.insert(format!(".{method}"));
             }
-            "map" | "map_err" | "and_then" => {
+            "map" | "map_err" | "and_then" | "clone" => {
                 out.insert(format!(".{method}"));
             }
             _ => {}

@@ -1253,7 +1253,7 @@ fn synthesize_overflow_guard(
                 "[Tier 1 Z3 Auto-Spec] Added non-zero divisor precondition `{text}` to `fn {fn_name}`"
             ))
         }
-        ("vec_index_out_of_bounds", _) => {
+        ("vec_index_out_of_bounds" | "str_index_out_of_bounds", _) => {
             let (req, text) = suggestions.iter().find_map(|suggestion| {
                 let rest = suggestion.strip_prefix("ensure ")?;
                 known(rest.strip_suffix(" before indexing")?.to_string())

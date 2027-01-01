@@ -11,7 +11,7 @@ The compiler without an error then runs the same cases and must have no finding.
 
 Exit code 1 means that a mutant survived. Exit code 2 means that a mutant could not be made: its
 snippet is not in the function exactly once or the result does not compile. Then adapt MUTANTS.
-It also means that the compiler without an error has a finding.
+It also means that no program of a mutant ran, or that the compiler without an error has a finding.
 """
 
 import argparse
@@ -38,10 +38,15 @@ def stale(version, test):
 
 # name: (file, function, snippet of it, replacement)
 OWNERSHIP = {
-    "use-after-move": (CHECKER, "use_variable", "if SymTab[sy].open == 0 {", "if SymTab[sy].open == 9 {"),
+    "use-after-move": (CHECKER, "take_variable", "SymTab[sy].open = 0;",
+        "if is_state_type(SymTab[sy].ty) { SymTab[sy].open = 0; }"),
+    "move-on-one-path": (CHECKER, "merge_paths", "if SymTab[sy].open < other {", "if SymTab[sy].open > other {"),
+    "move-in-loop": (CHECKER, "enter_loop", "if SymTab[sy].open > 4 {", "if SymTab[sy].open > 5 {"),
     "change-while-held": (CHECKER, "use_variable", "if strength > SymTab[sy].open {", "if strength > SymTab[sy].open + 4 {"),
     "move-of-borrowed": (CHECKER, "check_transfer", "< Fns[State[0].fn_id].param_count &&", "< 0 &&"),
     "no-release": (LLVM, "emit_cleanup", "if entry == 2 {", "if entry == 9 {"),
+    "no-release-at-break": (LLVM, "emit_cleanup", "if entry == 2 {", "if entry == 2 && jump != 160 {"),
+    "no-release-at-continue": (LLVM, "emit_cleanup", "if entry == 2 {", "if entry == 2 && jump != 161 {"),
     "no-bytes-release": (LLVM, "emit_vector_drop", "axiom_vec_u8_drop(ptr ", "axiom_vec_drop(ptr "),
     "no-destructor": (LLVM, "emit_cleanup", "if entry == 3 {", "if entry == 9 {"),
 }
@@ -65,7 +70,7 @@ PROOFS = {
     "old-column": stale("o", "kind == 8"),
     # Loops
     "invariant-at-entry": (PROVER, "vc_loop", "    smt_invariants(nid);", '    if probed() == 0 { Out.str("true"); } else { smt_invariants(nid); }'),
-    "invariant-at-end": (PROVER, "vc_loop_end", "        smt_invariants(nid);", '        if probed() == 0 { Out.str("true"); } else { smt_invariants(nid); }'),
+    "invariant-at-end": (PROVER, "vc_loop_end", "{\n        smt_invariants(nid);", '{\n        if probed() == 0 { Out.str("true"); } else { smt_invariants(nid); }'),
     "loop-keeps-variable": (PROVER, "written_place", "if k == 11 {", "if k == 9999 {"),
     "loop-keeps-set": (PROVER, "written_place", "if k == 253 || k == 254 {", "if k == 254 {"),
     "loop-keeps-push": (PROVER, "written_place", "if k == 253 || k == 254 {", "if k == 253 {"),
@@ -83,8 +88,6 @@ PROOFS = {
     "signed-range": (LLVM, "emit_for", "icmp slt i64", "icmp ult i64"),
     "range-end": (LLVM, "emit_for", "icmp ult i64", "icmp ule i64"),
 }
-# A local `Map.new()` has no release yet, which would be the finding for each mutant.
-KNOWN = {"ownership_fuzz.py": ["--without", "M"]}
 MUTANTS = {**PROOFS, **OWNERSHIP}
 
 
@@ -129,7 +132,7 @@ def fuzz(script, axiom, compiler, seed, keep, *limit):
     done = subprocess.run(
         [
             sys.executable, str(ROOT / f"bench/selfhost/{script}"), axiom, str(compiler),
-            "--seed", str(seed), "--first", "--keep", str(keep), *limit, *KNOWN.get(script, []),
+            "--seed", str(seed), "--first", "--keep", str(keep), *limit,
         ],
         capture_output=True, text=True,
     )
@@ -182,6 +185,10 @@ def main():
             if lines is None:
                 broken.append(name)
                 print(f"BROKEN    {name}: the fuzzer failed", flush=True)
+            elif found is None and not any(re.search(r"\d (programs|accepted by both)$", line) for line in lines):
+                # Such a mutant hides its error, for example with a refusal of the common declarations.
+                broken.append(name)
+                print(f"BROKEN    {name}: no program ran", flush=True)
             elif found is None:
                 survived.append(name)
                 print(f"SURVIVED  {name}: {lines[-1]}", flush=True)

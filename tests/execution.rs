@@ -49,6 +49,7 @@ mod std_json_value;
 mod std_math;
 mod std_pure_imports;
 mod struct_vectors;
+mod take_clone;
 mod tasks;
 mod tensor_gguf_hardening;
 mod word_vectors;

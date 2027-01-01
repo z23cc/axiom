@@ -235,6 +235,7 @@ impl Checker<'_> {
                 };
                 literal_ty(self.resolve_alias(&found), is_variant).display()
             });
+            self.check_byte_literal(value, name, f);
             let elem = elem.or_else(|| vec_elem_ty(name));
             let fits = |elem| self.vec_takes(&found, elem, false);
             if !is_known || is_guess {

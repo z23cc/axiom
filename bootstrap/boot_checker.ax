@@ -1341,7 +1341,9 @@ fn check_method(nid: u64) -> u64
     }
     let row_count = State[0].pure_ctx == 1 && sy1 == 0 && item_of(tok, 12) != 0 && tok_is(AstNodes[nid].a, "len");
     let text = sy1 != 0 && SymTab[sy1 - 1].ty == 4 && (tok_is(AstNodes[nid].a, "len") || tok_is(AstNodes[nid].a, "byte_at"));
-    if State[0].pure_ctx != 0 && AstNodes[nid].kind == 7 && !row_count && !text {
+    let map = sy1 != 0 && SymTab[sy1 - 1].ty == 16
+        && (tok_is(AstNodes[nid].a, "has") || tok_is(AstNodes[nid].a, "get_or") || tok_is(AstNodes[nid].a, "len"));
+    if State[0].pure_ctx != 0 && AstNodes[nid].kind == 7 && !row_count && !text && !map {
         refuse(tok, "expected `len`, `get` or `contains` on a Vec<u64> in a contract or range query");
     }
     if sy1 != 0 {
