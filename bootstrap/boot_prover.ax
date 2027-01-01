@@ -1587,6 +1587,15 @@ fn prove_call_inputs(fi: u64, call: u64) -> bool
     if has_enum(fi) {
         return false;
     }
+    // A caller has no facts about the rows of a table, so such a `requires` stays a runtime check.
+    let callee = AstNodes[call].e;
+    let mut pre = Fns[callee].req_head;
+    while pre != 0 {
+        if !is_term(ListItems[pre].node_id, Fns[callee].slots, 0) {
+            return false;
+        }
+        pre = ListItems[pre].next;
+    }
     smt_header(fi);
     let mut arg = AstNodes[call].b;
     while arg != 0 {

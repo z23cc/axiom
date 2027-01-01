@@ -31,6 +31,15 @@ fn add_token(kind: u64, start: u64, end: u64, value: u64)
     }
 }
 
+fn check_escape(text: str, i: u64)
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    let b = Str.byte_at(text, i);
+    if b != 110 && b != 116 && b != 114 && b != 34 && b != 92 {
+        refuse_at(i, "unknown escape in a string: use \\n, \\t, \\r, \\\" or \\\\");
+    }
+}
+
 // Returns the position after the closing quote. The token has the text between the quotes.
 fn lex_string(text: str, open: u64) -> u64
     uses { State, LoadedMods, Tokens, Io, Out, Console }
@@ -43,10 +52,7 @@ fn lex_string(text: str, open: u64) -> u64
         }
         if b == 92 {
             i += 1;
-            b = Str.byte_at(text, i);
-            if b != 110 && b != 116 && b != 114 && b != 34 && b != 92 {
-                refuse_at(i, "unknown escape in a string: use \\n, \\t, \\r, \\\" or \\\\");
-            }
+            check_escape(text, i);
         }
         i += 1;
         b = Str.byte_at(text, i);
@@ -102,6 +108,57 @@ fn lex_number(text: str, start: u64) -> u64
     i
 }
 
+// The pieces of an f-string, up to its end or the start of a hole. The tokens of a hole are lexed
+// like any others, so a hole may not have what hides its end: a string, a brace or a comment.
+fn lex_format(text: str, start: u64) -> u64
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    let mut from = start;
+    let mut i = start;
+    while true {
+        let b = Str.byte_at(text, i);
+        let next = Str.byte_at(text, i + 1);
+        if i >= Str.len(text) || b == 10 {
+            refuse_at(start, "a string must end in the line where it starts");
+        }
+        if b == 34 || (b == 123 && next != 123) {
+            if i > from {
+                add_token(22, from, i, 0);
+            }
+            if b == 34 {
+                add_token(245, i, i + 1, 0);
+                return i + 1;
+            }
+            add_token(243, i, i + 1, 0);
+            let mut end = i + 1;
+            while Str.byte_at(text, end) != 125 {
+                let inner = Str.byte_at(text, end);
+                let after = Str.byte_at(text, end + 1);
+                if end >= Str.len(text) || inner == 10 || inner == 34 || inner == 92 || inner == 123
+                    || (inner == 47 && (after == 47 || after == 42)) {
+                    refuse_at(end, "a string, brace, comment or line end inside `{...}` of an f-string is not in the self-hosted subset");
+                }
+                end += 1;
+            }
+            return i + 1;
+        }
+        if b == 123 || b == 125 {
+            if b == 125 && next != 125 {
+                refuse_at(i, "unmatched `}` in an f-string: use `}}` for a literal `}`");
+            }
+            add_token(22, from, i + 1, 0);
+            i += 1;
+            from = i + 1;
+        }
+        if b == 92 {
+            i += 1;
+            check_escape(text, i);
+        }
+        i += 1;
+    }
+    i
+}
+
 fn lex_source() -> u64
     uses { State, LoadedMods, Tokens, Words, Symbols, Io, Out, Console }
 {
@@ -109,10 +166,19 @@ fn lex_source() -> u64
     let text = State[0].text;
     let total = Str.len(text);
     let mut i = skip_space(text, 0);
+    let mut hole = false;
     while i < total {
         let b = Str.byte_at(text, i);
         if b == 34 {
             i = lex_string(text, i);
+        } else if b == 102 && Str.byte_at(text, i + 1) == 34 {
+            add_token(242, i, i + 2, 0);
+            i = lex_format(text, i + 2);
+            hole = Tokens[Tokens.len() - 1].kind == 243;
+        } else if b == 125 && hole {
+            add_token(244, i, i + 1, 0);
+            i = lex_format(text, i + 1);
+            hole = Tokens[Tokens.len() - 1].kind == 243;
         } else if is_digit_byte(b) {
             i = lex_number(text, i);
         } else if b == 64 {
@@ -120,7 +186,7 @@ fn lex_source() -> u64
             i = skip_name(text, i + 1);
             let kind = classify_word(text, start, i - start);
             if kind == 20 {
-                refuse_at(start, "only `@gpu` and `@server` annotations are in the self-hosted subset");
+                refuse_at(start, "only `@gpu`, `@server` and `@client` annotations are in the self-hosted subset");
             }
             add_token(kind, start, i, 0);
         } else if is_ident_start_byte(b) {

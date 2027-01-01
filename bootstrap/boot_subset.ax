@@ -14,7 +14,8 @@ import boot_state;
 //   30..39 and 45 punctuation, 40..44 arithmetic, 46 !, 47 |, 48 =>,
 //   50..55 assignment, 60..65 comparison, 70 &&, 71 ||, 72..74 wrapping arithmetic,
 //   75 &, 76 ^, 77 <<, 78 >>, 80 enum, 90 @gpu, 91 @server, 92 typestate, 93 take,
-//   94 audit, 95 declassify, 96 break, 97 continue, 99 the end, 182 durable
+//   94 audit, 95 declassify, 96 break, 97 continue, 99 the end, 182 durable, 200 old,
+//   240 @client, 241 reactive, 242..245 f-string: its start, { and } of a hole, its end
 fn build_words()
     uses { Words }
 {
@@ -52,11 +53,12 @@ fn build_words()
     word("with", 98);
     word("test", 98);
     word("extern", 180);
-    word("reactive", 98);
+    word("@client", 240);
+    word("reactive", 241);
     word("take", 93);
     word("fails", 98);
     word("decreases", 98);
-    word("old", 98);
+    word("old", 200);
     word("in", 98);
     word("break", 96);
     word("continue", 97);
@@ -120,11 +122,13 @@ fn build_symbols()
 // Type codes: 1 no value, 2 u64, 3 bool, 4 str, 5 Vec, 6 Map, 7 i64, 8 the bound type in a generic signature.
 // 9 is a read-only fn(u64) -> u64 parameter.
 // 10 is a Vec<u8> struct field. The `let` of the struct literal owns its buffer.
+// 18 is Secret<owner, str>, the type of a column. Only secret(...) makes one, directly for a write.
 // 19 is Tainted<i64>. Only sanitize removes this marker.
 // 20..99 are nominal enums (19 + the declaration node).
 // 100 + 2*n is the key of table n, 101 + 2*n the struct declared by node n.
 // 2^31 + the struct type code identifies an inline Option<Record>.
 // 2^32 + n identifies a typestate family or concrete state by declaration node.
+// The declaration node 241 identifies a union of two states of one family.
 // 2^33 + n identifies a Secret<label, u64> parameter by its label token.
 // 2^62 + ok * 2^31 + err encodes the two payload type codes of Result<Ok, Err>.
 // `in_signature`: also for parameters, results and columns. Only parse_param_type admits Vec<u64>, a callback or a Secret parameter.
@@ -244,7 +248,14 @@ fn build_methods()
 //  171 extern call: b=arguments c=count e=declaration
 //  173 AuditLog.record: b=arguments c=count
 //  175 sanitize: a=operand
-//  176 unused @server durable table: a=columns b=count c=next declaration from AstNodes[0].c
+//  176 @server durable table. Its storage is a row of Tables, like that of node 30.
+//  200 old: a=operand b=first node inside e=function
+//  240 secret: a=operand
+//  241 union of two states: a,b=types of the states c=family. The result type of a function.
+//      A constructor 122 or 125 of such a result has f=1|2, the position of its state.
+//  242 f-string: b=pieces
+//  243 match of states, fields as for 193. The checker turns it into 193 with the arms in order.
+//  244 @server { ... }: a=value b=first node inside
 //  190 Ok, 191 Err: a=payload b=explicit success type token or zero
 //  192 ?: a=operand b=enclosing Result type c=enclosing function
 //  193 Result match: a=subject b=Ok arm c=Err arm
@@ -324,6 +335,12 @@ fn build_constructs()
     construct(173, "`AuditLog.record`", true, false, false, false, false);
     construct(175, "`sanitize`", true, false, false, false, false);
     construct(176, "a durable table declaration", true, true, true, true, false);
+    construct(200, "`old`", true, false, false, false, true);
+    construct(240, "`secret`", true, false, false, false, false);
+    construct(241, "a union of states", true, false, false, false, true);
+    construct(242, "an f-string", true, false, false, false, false);
+    construct(243, "a match of states", false, false, false, false, false);
+    construct(244, "a `@server` block", true, false, false, false, false);
     construct(64, "a generic function", true, true, true, true, true);
 }
 
