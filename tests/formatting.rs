@@ -110,6 +110,26 @@ fn kinds(src: &str) -> Vec<TokenKind> {
     tokens.into_iter().map(|t| t.kind).collect()
 }
 
+/// The spellings that a syntax tree does not record, so the printer picks them.
+const PRINTED: &[&str] = &[
+    "SYNTAX_FIELD_INIT",
+    "SYNTAX_IF_SEMICOLON",
+    "SYNTAX_IMPORT_SEMICOLON",
+    "SYNTAX_MAP_TYPE",
+    "SYNTAX_MODULE_SEMICOLON",
+    "SYNTAX_NUMBER",
+    "SYNTAX_PAYLOAD_PATTERN",
+    "SYNTAX_RANGE_NEW",
+    "SYNTAX_REPEATED_CLAUSE",
+    "SYNTAX_TEST_NAME",
+    "SYNTAX_TUPLE_FIELD",
+    "SYNTAX_TUPLE_TYPE",
+    "SYNTAX_TUPLE_VALUE",
+    "SYNTAX_TYPE_PARENS",
+    "SYNTAX_UNIT_RETURN",
+    "SYNTAX_UNIT_VARIANT",
+];
+
 fn check(name: &str, src: &str) -> Vec<String> {
     let mut faults = Vec::new();
     let module = parse_module(src).unwrap();
@@ -121,14 +141,14 @@ fn check(name: &str, src: &str) -> Vec<String> {
             "{name}: printed text does not parse: {e:?}\n{printed}"
         )),
     }
-    match respell(&printed) {
-        Ok(new) if new.applied.is_empty() && new.left.is_empty() => {}
-        Ok(new) => faults.push(format!(
-            "{name}: printed old spellings {:?}\n{printed}",
-            (new.applied, new.left)
-        )),
-        // Told above.
-        Err(_) => {}
+    // Told above if it does not parse.
+    if let Ok(new) = respell(&printed) {
+        let codes = new.applied.keys().copied();
+        let codes = codes.chain(new.left.iter().map(|left| left.code));
+        let old: Vec<_> = codes.filter(|code| PRINTED.contains(code)).collect();
+        if !old.is_empty() {
+            faults.push(format!("{name}: printed old spellings {old:?}\n{printed}"));
+        }
     }
     let text = format_source(src).unwrap();
     if kinds(&text) != kinds(src) || !same_program(&module, &parse_module(&text).unwrap()) {
