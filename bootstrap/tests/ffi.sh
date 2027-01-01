@@ -223,6 +223,28 @@ if [ -n "${AXIOM:-}" ]; then
     diff -u "$out/reference" "$out/actual-O2"
 fi
 
+# The library's own declarations: a JsonDoc needs no effect to open, read or release.
+cat > "$out/document.ax" <<'AX'
+module document
+import std_json_value;
+
+fn main() -> u64 uses { Console } {
+    let d = Json.parse("{\"id\":42,\"name\":\"ada\"}");
+    let bad = Json.parse("{");
+    Console.print(d.is_valid(), bad.is_valid(), d.has("name"), d.has("x"), sanitize(d.get_str("name")));
+    sanitize(d.get_u64("id"))
+}
+AX
+"$compiler" --llvm "$out/document.ax" "$out/document.ll" > "$out/log" || { cat "$out/log" >&2; exit 1; }
+build document runtime/ax_json.c
+"$out/document" > "$out/actual"
+printf '%s\n' 'true false true false ada' '[Axiom Stage-1 Native] 42' > "$out/expected"
+diff -u "$out/expected" "$out/actual"
+if [ -n "${AXIOM:-}" ]; then
+    "$AXIOM" run "$out/document.ax" | sed '$s/^.* => /[Axiom Stage-1 Native] /' > "$out/reference"
+    diff -u "$out/expected" "$out/reference"
+fi
+
 # reject NAME DECLARATIONS STAGE1_EXIT STAGE1_TEXT RUST_CODE
 # The code is '-' if Rust accepts the program, and 'proof' if only its proof fails.
 reject() {

@@ -1427,7 +1427,7 @@ fn check_branches(nid: u64, in_loop: bool) -> u64
 }
 
 // Foreign code can do anything, so a call in a program needs `Ffi`, whatever
-// the declaration says. The library's own declarations name their effects.
+// the declaration says. The library's own declarations name all their effects.
 fn check_extern_call(nid: u64, ext: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
@@ -1439,7 +1439,7 @@ fn check_extern_call(nid: u64, ext: u64) -> u64
         refuse_name(tok, "cannot call private external function ", " outside its defining module");
     }
     let mut cur = AstNodes[ext].e;
-    if !trusted || cur == 0 {
+    if !trusted || AstNodes[ext].f == 0 {
         check_effect(tok, "Ffi");
     } else {
         while cur != 0 {

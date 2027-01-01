@@ -1628,6 +1628,10 @@ fn parse_value_type(self_ty: u64) -> u64
         if is_struct_type(ty) || ty == 17 {
             return type_code(bump());
         }
+        if tok_is(State[0].pos, "Tainted") {
+            let _tainted = bump();
+            return parse_tainted_type();
+        }
     }
     parse_signature_type(self_ty == 0)
 }
@@ -2102,7 +2106,8 @@ fn parse_extern(mi: u64)
         refuse(name, "an external function returns only u64, i64, bool, str, Ptr or unit in the self-hosted subset");
     }
     let mut effects: u64 = 0;
-    if eat(13) {
+    let declares = eat(13);
+    if declares {
         effects = parse_uses();
     }
     let _sc = expect(36, "`;`");
@@ -2111,6 +2116,9 @@ fn parse_extern(mi: u64)
         AstNodes[def].d = 1;
     }
     AstNodes[def].e = effects;
+    if declares {
+        AstNodes[def].f = 1;
+    }
     AstNodes[def].ty = ret;
     AstNodes[0].b = def;
 }
