@@ -372,12 +372,22 @@ impl<'a> Edits<'a> {
                 None => range.end - 1,
             }),
         };
+        // A hole right after the `}` of an `if` would read as the operator `?`.
+        let after = match (block.stmts.get(nth), &block.tail) {
+            (Some(stmt), _) => stmt_start(stmt),
+            (None, tail) => tail.as_deref().map(expr_start),
+        };
+        let end = match (added.last(), after) {
+            (Some(Stmt::If { .. }), Some(at)) if self.src[at..].starts_with('?') => ";",
+            _ => "",
+        };
         let text = |indent: &str| -> String {
             added
                 .iter()
                 .map(|s| fmt::format_stmt(s, 0).replace('\n', &format!("\n{indent}")))
                 .collect::<Vec<_>>()
                 .join(&format!("\n{indent}"))
+                + end
         };
         if let Some(next) = next {
             // An expression in brackets starts after them.
@@ -814,12 +824,10 @@ pub fn write_sources(
     })
 }
 
-/// `write_sources` for a tool that only respells a program, so that the old text need not parse.
+/// `write_sources` for `syntax_fix`, which has checked each program itself. The old text need not
+/// parse, and the file can be one that only has programs in it.
 pub(crate) fn write_respelled(changes: &[SourceChange<'_>]) -> Result<Vec<PathBuf>, String> {
-    write_checked(None, changes, |SourceChange { old, new, .. }, _| {
-        parse(new)?;
-        keeps_comments(old, new)
-    })
+    write_checked(None, changes, |_, _| Ok(()))
 }
 
 /// Replaces every text that `check` accepts, or none. `check` also gets the file behind the links.

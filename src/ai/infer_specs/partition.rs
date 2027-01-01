@@ -32,21 +32,12 @@ pub(super) fn candidates(stmt: &Stmt) -> Vec<String> {
     else {
         return vec![];
     };
-    let Expr::MethodCall {
-        receiver,
-        method,
-        args,
-        ..
-    } = &**lhs
-    else {
+    let Some((receiver, index)) = element(lhs) else {
         return vec![];
     };
     let Expr::Var(key, _) = &**rhs else {
         return vec![];
     };
-    if method != "get" || args.len() != 1 {
-        return vec![];
-    }
     let target = |block: &Block, expected: &str| {
         matches!(
             block.stmts.as_slice(),
@@ -68,39 +59,30 @@ pub(super) fn candidates(stmt: &Stmt) -> Vec<String> {
     } else {
         return vec![];
     };
-    if let Expr::MethodCall {
-        receiver: ids,
-        method,
-        args,
-        ..
-    } = &args[0].expr
-    {
-        if method != "get"
-            || args.len() != 1
-            || !matches!(&args[0].expr, Expr::Var(v, _) if v == mid)
-        {
+    if let Some((ids, position)) = element(index) {
+        if !matches!(position, Expr::Var(v, _) if v == mid) {
             return vec![];
         }
         let mut k = String::from("edge");
-        while [ids, receiver, lo, hi, key].contains(&&k) {
+        while [ids, receiver, lo, hi, key].contains(&k.as_str()) {
             k.push('_');
         }
         return vec![
             format!("{hi} <= {ids}.len()"),
             format!(
-                "Range.new(0, {ids}.len()).all(|{k}| {k} >= {lo} || {receiver}.get({ids}.get({k})) {left} {key})"
+                "(0..{ids}.len()).all(|{k}| {k} >= {lo} || {receiver}[{ids}[{k}]] {left} {key})"
             ),
             format!(
-                "Range.new(0, {ids}.len()).all(|{k}| {k} < {hi} || {receiver}.get({ids}.get({k})) {right} {key})"
+                "(0..{ids}.len()).all(|{k}| {k} < {hi} || {receiver}[{ids}[{k}]] {right} {key})"
             ),
         ];
     }
-    if !matches!(&args[0].expr, Expr::Var(v, _) if v == mid) {
+    if !matches!(index, Expr::Var(v, _) if v == mid) {
         return vec![];
     }
     vec![
         format!("{hi} <= {receiver}.len()"),
-        format!("{lo} == 0 || {receiver}.get({lo} - 1) {left} {key}"),
-        format!("{hi} == {receiver}.len() || {receiver}.get({hi}) {right} {key}"),
+        format!("{lo} == 0 || {receiver}[{lo} - 1] {left} {key}"),
+        format!("{hi} == {receiver}.len() || {receiver}[{hi}] {right} {key}"),
     ]
 }

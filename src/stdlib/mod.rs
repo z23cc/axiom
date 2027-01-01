@@ -205,10 +205,18 @@ fn link(m: &mut Module, refs: Referenced) -> Vec<Diagnostic> {
     }
 }
 
+/// What the values in the linked `m` hold, for `fix --syntax`.
+pub(crate) fn site_types(m: &Module) -> shorthand::Sites {
+    let refs = referenced_items(m);
+    let mut linked = m.clone();
+    linked.items.extend(refs.items);
+    shorthand::site_types(&mut linked)
+}
+
 struct Referenced {
     items: Vec<Item>,
     pure: BTreeSet<String>,
-    /// Whether `Some(x)` or the like is in the module.
+    /// Whether `Some(x)` or the like is in the module or in `items`.
     shorthand: bool,
 }
 
@@ -216,13 +224,28 @@ struct Referenced {
 // require the same desugaring pass after linking their owner types.
 const NEEDS_DESUGAR: &str = "$desugar";
 
+/// What `m` needs from the library, and what these items need in turn.
 fn referenced_items(m: &Module) -> Referenced {
+    let mut refs = BTreeSet::new();
+    collect_refs(&m.items, &mut refs);
+    loop {
+        let (items, pure) = items_for(m, &refs);
+        let known = refs.len();
+        collect_refs(items.iter().copied(), &mut refs);
+        if refs.len() == known {
+            return Referenced {
+                items: items.into_iter().cloned().collect(),
+                pure,
+                shorthand: refs.contains(NEEDS_DESUGAR),
+            };
+        }
+    }
+}
+
+/// The library items that `refs` names and `m` does not have, and the pure modules among them.
+fn items_for(m: &Module, refs: &BTreeSet<String>) -> (Vec<&'static Item>, BTreeSet<String>) {
     let mut pure = BTreeSet::new();
     let mut extra = Vec::new();
-    let mut refs = BTreeSet::new();
-    collect_module_refs(m, &mut refs);
-
-    let has_shorthand = refs.contains(NEEDS_DESUGAR);
 
     let mut defined_structs = BTreeSet::new();
     let mut defined_typestates = BTreeSet::new();
@@ -246,13 +269,6 @@ fn referenced_items(m: &Module) -> Referenced {
         }
     }
 
-    // Bytes brings its own generic dependencies even for an inferred receiver.
-    let want_bytes = refs.contains("Bytes") || refs.contains("BytesError");
-    if want_bytes && !defined_structs.contains("Bytes") {
-        refs.insert("u8".into());
-        refs.insert("Result".into());
-    }
-
     // Selectively link built-in compact numeric refinement types (`u8`, `u16`, `u32`, `i32`, `f32`)
     // without clobbering any user-defined alias of the same name.
     if ["u8", "u16", "u32", "i32", "f32"]
@@ -265,7 +281,7 @@ fn referenced_items(m: &Module) -> Referenced {
                 && refs.contains(&ta.name)
                 && defined_aliases.insert(ta.name.clone())
             {
-                extra.push(item.clone());
+                extra.push(item);
             }
         }
     }
@@ -300,7 +316,7 @@ fn referenced_items(m: &Module) -> Referenced {
                 _ => false,
             };
             if keep {
-                extra.push(item.clone());
+                extra.push(item);
             }
         }
     }
@@ -318,7 +334,7 @@ fn referenced_items(m: &Module) -> Referenced {
                     || (s.name == "Tuple3" && want_t3)
                     || (s.name == "Tuple4" && want_t4);
                 if keep && defined_structs.insert(s.name.clone()) {
-                    extra.push(item.clone());
+                    extra.push(item);
                 }
             }
         }
@@ -341,7 +357,11 @@ fn referenced_items(m: &Module) -> Referenced {
             refs.contains("KvCache") || refs.contains("KvStore"),
             "KvCache",
         ),
-        ("std_bytes", want_bytes, "Bytes"),
+        (
+            "std_bytes",
+            refs.contains("Bytes") || refs.contains("BytesError"),
+            "Bytes",
+        ),
         ("std_tokenizer", refs.contains("Tokenizer"), "Tokenizer"),
     ];
 
@@ -359,14 +379,10 @@ fn referenced_items(m: &Module) -> Referenced {
                 Item::ExternFn(ef) if !defined_externs.insert(ef.name.clone()) => continue,
                 _ => {}
             }
-            extra.push(item.clone());
+            extra.push(item);
         }
     }
-    Referenced {
-        items: extra,
-        pure,
-        shorthand: has_shorthand,
-    }
+    (extra, pure)
 }
 
 /// Prune uncalled `<stdlib>/*` helper functions not reachable from `main` (post-monomorphization).
@@ -589,8 +605,8 @@ pub(crate) fn prune_unused_stdlib_fns(m: &mut Module) {
     });
 }
 
-fn collect_module_refs(m: &Module, out: &mut BTreeSet<String>) {
-    for item in &m.items {
+fn collect_refs<'a>(items: impl IntoIterator<Item = &'a Item>, out: &mut BTreeSet<String>) {
+    for item in items {
         match item {
             Item::Struct(s) => {
                 for f in &s.fields {

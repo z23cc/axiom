@@ -1,9 +1,10 @@
 use crate::ast::*;
 use crate::frontend::manifest::Manifest;
-use crate::frontend::namespaces::{Names, merge_files};
+use crate::frontend::namespaces::{Names, VisibilityRule, merge_files};
 use crate::frontend::resolve::{Resolution, replay};
 use crate::lexer::{TokenKind, tokenize};
-use crate::parser::parse_module;
+use crate::opt::shorthand::Sites;
+use crate::parser::{Reading, parse_module};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -98,6 +99,8 @@ pub struct SourceSet<'src> {
     open: BTreeMap<PathBuf, Cow<'src, str>>,
     mode: SourceMode,
     imports: Option<Arc<ImportMap>>,
+    /// The rule of these files. The embedded library follows the one of the language.
+    rule: VisibilityRule,
 }
 
 /// One name for a file, also for one that is not saved yet.
@@ -126,6 +129,7 @@ impl SourceSet<'_> {
             open: BTreeMap::new(),
             mode: SourceMode::Virtual,
             imports: imports.cloned().map(Arc::new),
+            rule: VisibilityRule::CURRENT,
         }
     }
 
@@ -134,7 +138,14 @@ impl SourceSet<'_> {
             open: BTreeMap::new(),
             mode: SourceMode::Disk,
             imports: None,
+            rule: VisibilityRule::CURRENT,
         }
+    }
+
+    /// The same files, read by another rule.
+    pub fn by(mut self, rule: VisibilityRule) -> Self {
+        self.rule = rule;
+        self
     }
 
     fn key(&self, path: &Path) -> PathBuf {
@@ -594,14 +605,13 @@ impl<'a> Loader<'a> {
                 .sources
                 .read(fpath)
                 .map_err(|e| at(e, Span::default()))?;
-            let syntax = if self.sources.mode == SourceMode::Virtual {
-                crate::parser::parse_with_ranges(&src).map(|(module, ranges)| {
-                    self.item_ranges.insert(canon.clone(), ranges.into());
+            let syntax =
+                crate::parser::parse_by(&src, self.sources.rule).map(|(module, ranges)| {
+                    if self.sources.mode == SourceMode::Virtual {
+                        self.item_ranges.insert(canon.clone(), ranges.into());
+                    }
                     module
-                })
-            } else {
-                parse_module(&src)
-            };
+                });
             let mut m = syntax.map_err(|e| {
                 let place = if fpath == Path::new(SOURCE) {
                     String::new()
@@ -876,21 +886,42 @@ impl LoadedWorkspace {
     /// workspace writes it.
     pub(crate) fn old_spellings(&self) -> Vec<(String, crate::parser::Spelling)> {
         let root = canonical(&self.root_dir.join("."));
-        let mut found = Vec::new();
-        for (name, (file, text, _)) in &self.files {
-            if crate::stdlib::module_source(name) == Some(text.as_str()) {
-                continue;
+        let mut readings = BTreeMap::new();
+        for (nth, (name, (_, text, _))) in self.files.iter().enumerate() {
+            if crate::stdlib::module_source(name) != Some(text.as_str())
+                && let Ok(reading) = Reading::new(text, nth)
+            {
+                readings.insert(name.as_str(), reading);
             }
+        }
+        let types = self.site_types(readings.iter().map(|(name, r)| (*name, r)).collect());
+        let mut found = Vec::new();
+        for (name, reading) in readings {
+            let (file, text, _) = &self.files[name];
             let file = file.strip_prefix(&root).unwrap_or(file);
-            let spellings = crate::parser::parse_with_spellings(text);
-            let spellings = spellings.map_or_else(|_| Vec::new(), |(_, found)| found);
-            found.extend(
-                spellings
-                    .into_iter()
-                    .map(|s| (file.display().to_string(), s)),
-            );
+            let spellings = reading.spellings(text, &types).into_iter();
+            found.extend(spellings.map(|s| (file.display().to_string(), s)));
         }
         found
+    }
+
+    /// What the values in `readings` hold, which are new versions of modules by name.
+    pub(crate) fn site_types(&self, readings: BTreeMap<&str, &Reading>) -> Sites {
+        if !readings.values().any(|r| r.needs_types()) {
+            return Sites::new();
+        }
+        let modules = readings.into_iter().map(|(name, r)| (name, &r.module));
+        crate::stdlib::site_types(&self.merged_with(&modules.collect()))
+    }
+
+    /// The module of this workspace with other versions of some modules, by name.
+    pub(crate) fn merged_with(&self, modules: &BTreeMap<&str, &Module>) -> Module {
+        let file = |(name, old): (&String, &SourceFile)| {
+            let module = modules.get(name.as_str()).map_or(&old.2, |m| *m);
+            (name.clone(), (old.0.clone(), String::new(), module.clone()))
+        };
+        let files: Files = self.files.iter().map(file).collect();
+        merge_files(&self.entry_module, &files, &self.aliases, None).0
     }
 
     pub fn origins(&self) -> Origins {

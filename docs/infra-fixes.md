@@ -36,9 +36,40 @@ type for an unspecified vector or a key type for an unsupported map.
 has to be made by hand. `axiom explain <code>` describes a rule.
 
 `axiom fix <file.ax|dir> --syntax` applies these fixes until none is left.
-Every edit keeps the syntax tree, the comments and the layout. It proves
-nothing and changes no contract. Without `--write` it only reports. The
-exit code is 2 if a file does not parse or a place is left.
+Every edit keeps the comments and the layout. Most keep the syntax tree,
+too. After the others, such as `v[i]` for `v.get(i)`, the checker has to
+find the same as before, and each `Option` and `Result` needs the same
+type. It proves nothing, so check the program again. Without `--write` it
+only reports. The exit code is 2 if a file does not parse or a place is
+left.
+
+Some rules need the type of a value: `m.get(k)` of a `Map` becomes
+`m.get_or(k, 0)`, with the zero value of its type. Without the type, or if
+an operand with a call would run in another order, the place is listed.
+
+A folder also gives its `.rs`, `.sh` and `.md` files: the programs in Rust
+string literals, which can be templates for `format!`, in here-documents
+and in `axiom` code blocks. The
+value of a placeholder is unknown, so nothing next to one changes. Programs
+that do not parse are listed and stay. Run `cargo fmt` afterwards.
+
+`bench/selfhost/respelled.py` compares the LLVM IR, the runs and the proofs
+of every changed program before and after.
+
+## Visibility
+
+`axiom fix <dir> --visibility` prepares sources for a language in which
+everything is private without `pub`. Name the folder with every program that
+uses the modules. Items, methods and struct fields that another module uses
+get `pub`, a module at a time, and an unused `pub` on a method or field goes.
+Every program keeps its meaning under the rules of today, so a `priv` that
+still hides something stays and is listed. Columns, the fields of variants and
+the methods of traits follow what they belong to, and `main` needs no `pub`.
+
+The standard library and a package without `main` keep what they offer now.
+The report lists files that nothing here uses, and programs with errors, whose
+uses are not all known. In the second case the exit code is 2. A build script
+with `--export` counts as a use. Without `--write` the command only reports.
 
 ## Editing a draft
 

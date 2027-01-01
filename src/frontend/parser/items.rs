@@ -140,15 +140,12 @@ impl Parser {
             if let Some(ranges) = &mut ranges {
                 ranges.push(start..self.tokens[self.pos - 1].span.end);
             }
+            let is_priv = self.is_priv(vis);
             if let Some(sym) = item_top_symbol_name(&item) {
-                match vis {
-                    1 => {
-                        public_symbols.insert(sym);
-                    }
-                    2 => {
-                        private_symbols.insert(sym);
-                    }
-                    _ => {}
+                if vis == 1 {
+                    public_symbols.insert(sym);
+                } else if is_priv {
+                    private_symbols.insert(sym);
                 }
             }
             let mod_origin = Some(name.clone());
@@ -156,11 +153,11 @@ impl Parser {
                 Item::Struct(s) => s.origin_module = mod_origin,
                 Item::Test(t) => t.origin_module = mod_origin,
                 Item::Fn(f) => {
-                    f.is_priv = vis == 2;
+                    f.is_priv = is_priv;
                     f.origin_module = mod_origin;
                 }
                 Item::ExternFn(ef) => {
-                    ef.is_priv = vis == 2;
+                    ef.is_priv = is_priv;
                     ef.origin_module = mod_origin;
                 }
                 Item::Impl(im) => {
@@ -183,7 +180,30 @@ impl Parser {
         })
     }
 
-    /// Returns `(vis, item)` where `vis`: 0 = default, 1 = `pub`, 2 = `priv`.
+    /// What stands before a declaration: 0 = nothing, 1 = `pub`, 2 = `priv`.
+    fn visibility(&self) -> u8 {
+        match &self.peek().kind {
+            TokenKind::Ident(kw) if kw == "pub" => 1,
+            TokenKind::Ident(kw) if kw == "priv" => 2,
+            _ => 0,
+        }
+    }
+
+    /// Reads what stands before a field or a method, and says whether that makes it private.
+    fn parse_member_visibility(&mut self, follows: bool) -> bool {
+        let vis = self.visibility();
+        if vis != 0 {
+            self.bump();
+        }
+        self.is_priv(vis) && !(follows && vis == 0)
+    }
+
+    /// Whether a declaration with this `visibility` is private in itself.
+    fn is_priv(&self, vis: u8) -> bool {
+        vis == 2 || vis == 0 && self.rule == super::VisibilityRule::PrivateByDefault
+    }
+
+    /// Returns `(vis, item)` with the `visibility` of the item.
     pub(super) fn parse_item_with_visibility(&mut self) -> Result<(u8, Item), ParseError> {
         let repr = if self.eat(&TokenKind::Hash) {
             Some(self.parse_repr()?)
@@ -191,11 +211,7 @@ impl Parser {
             None
         };
         let mut modifiers = Modifiers::default();
-        let vis = match &self.peek().kind {
-            TokenKind::Ident(kw) if kw == "pub" => 1,
-            TokenKind::Ident(kw) if kw == "priv" => 2,
-            _ => 0,
-        };
+        let vis = self.visibility();
         if vis != 0 {
             let name = if vis == 1 { "`pub`" } else { "`priv`" };
             modifiers.add("visibility", name.into(), self.bump().span)?;
@@ -349,20 +365,13 @@ impl Parser {
         }
     }
 
-    pub(super) fn parse_fields(&mut self) -> Result<Vec<FieldDef>, ParseError> {
+    /// The fields of a struct, or with `follow` those that are as visible as what they are in.
+    pub(super) fn parse_fields(&mut self, follow: bool) -> Result<Vec<FieldDef>, ParseError> {
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut fields = Vec::new();
         let mut names = DistinctNames::new("field");
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
-            let mut is_priv = false;
-            if let TokenKind::Ident(ref kw) = self.peek().kind {
-                if kw == "priv" {
-                    self.bump();
-                    is_priv = true;
-                } else if kw == "pub" {
-                    self.bump();
-                }
-            }
+            let is_priv = self.parse_member_visibility(follow);
             let (name, span) = self.expect_ident("field name")?;
             names.add(&name, span)?;
             self.expect(&TokenKind::Colon, "':'")?;
@@ -467,15 +476,7 @@ impl Parser {
         let mut methods = Vec::new();
         let self_ty = TypeExpr::Named(target_ty.clone());
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
-            let mut is_priv = false;
-            if let TokenKind::Ident(ref kw) = self.peek().kind {
-                if kw == "priv" {
-                    self.bump();
-                    is_priv = true;
-                } else if kw == "pub" {
-                    self.bump();
-                }
-            }
+            let is_priv = self.parse_member_visibility(!trait_name.is_empty());
             let mspan = self.expect(&TokenKind::Fn, "'fn'")?.span;
             let (mname, _) = self.expect_ident("impl method name")?;
             let params = self.parse_params(true, Some(&self_ty))?;
@@ -486,6 +487,7 @@ impl Parser {
                 Vec::new()
             };
             let body = self.parse_block()?;
+            self.body_spellings(&body);
             methods.push(FnDef {
                 tier: Tier::Shared,
                 reactive: false,
@@ -524,7 +526,7 @@ impl Parser {
         let (name, _) = self.expect_type_binding("struct name")?;
         self.check_type_params()?;
         let type_params = self.parse_type_params_opt()?;
-        let fields = self.parse_fields()?;
+        let fields = self.parse_fields(false)?;
         Ok(StructDef {
             repr: StructRepr::Native,
             name,
@@ -542,7 +544,7 @@ impl Parser {
     ) -> Result<TableDef, ParseError> {
         let span = self.expect(&TokenKind::Table, "'table'")?.span;
         let (name, _) = self.expect_type_binding("table name")?;
-        let fields = self.parse_fields()?;
+        let fields = self.parse_fields(true)?;
         Ok(TableDef {
             tier,
             durable,
@@ -574,7 +576,7 @@ impl Parser {
             self.check_type_name(&vname, vspan, "variant name")?;
             names.add(&vname, vspan)?;
             let fields = if self.check(&TokenKind::LBrace) {
-                self.parse_fields()?
+                self.parse_fields(true)?
             } else {
                 Vec::new()
             };
@@ -811,6 +813,7 @@ impl Parser {
         let ensures_bind = ensures_bind.flatten();
 
         let body = self.parse_block()?;
+        self.body_spellings(&body);
         Ok(FnDef {
             tier: Tier::Shared,
             reactive: false,

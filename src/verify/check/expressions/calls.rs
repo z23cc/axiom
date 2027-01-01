@@ -20,6 +20,7 @@ impl Checker<'_> {
         let mut base = self.moves.clone();
         let mut paths = Vec::new();
         let mut arm_ty: Option<TypeExpr> = None;
+        let mut unsigned = Vec::new();
         let clean = self.types.untainted(&sty).cloned();
         self.check_match_coverage(
             scrutinee,
@@ -113,6 +114,10 @@ impl Checker<'_> {
                     arm_ty = Some(exp.clone());
                     continue;
                 }
+                if self.resolve_alias(&t) == &TypeExpr::U64 && !Self::is_guess(&arm.body, &arm_env)
+                {
+                    unsigned.push(&arm.body);
+                }
                 arm_ty = Some(match arm_ty {
                     Some(first) => {
                         if !self.types_branch_compatible(&first, &t) {
@@ -136,7 +141,13 @@ impl Checker<'_> {
         }
         self.moves = base.after_branches(paths.into_iter());
         self.sync_env_moved(env);
-        arm_ty.unwrap_or(TypeExpr::Unit)
+        let joined = arm_ty.unwrap_or(TypeExpr::Unit);
+        if self.resolve_alias(&joined) == &TypeExpr::I64 {
+            for value in unsigned {
+                self.require_signed(value, f, env);
+            }
+        }
+        joined
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -153,8 +164,8 @@ impl Checker<'_> {
         env: &mut BTreeMap<String, VarInfo>,
         in_contract: bool,
     ) -> TypeExpr {
-        if target_fn.is_priv
-            && !Self::same_module(&f.origin_module, &target_fn.origin_module)
+        if self.is_foreign_use(&f.origin_module, &target_fn.origin_module, target_fn.span)
+            && target_fn.is_priv
             && !self.diagnostics.iter().any(|d| {
                 d.code == "PRIVATE_SYMBOL_ACCESS" && d.line == span.line && d.col == span.col
             })

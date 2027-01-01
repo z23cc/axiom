@@ -127,6 +127,8 @@ AI Agent Tools
   axiom fix          <file.ax> [--write] [--json]
   axiom fix          <file.ax|dir> --syntax [--write] [--json]
       --syntax only replaces old spellings by new ones, and proves nothing.
+  axiom fix          <dir> --visibility [--write] [--json]
+      Write `pub` where another module uses a declaration. It proves nothing.
   axiom infer-specs  <file.ax|dir> [--write] [--strength] [--json]
   axiom heal         <file.ax|dir> [--write] [--mem] [--json]
   axiom verify-loop  <file.ax> [--iters 50000] [--write] [--json]

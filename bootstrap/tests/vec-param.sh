@@ -110,9 +110,8 @@ reject_llvm alias_mut 'fn bad(v: Vec<u64>) { let mut w = v; w.push(1); }' \
 reject_llvm escape 'fn bad(v: Vec<u64>) -> Vec<u64> { v }' \
     3 'cannot move the borrowed parameter' MVS_BORROW_ESCAPE_RETURN
 
-# Rust also permits a plain alias.
 reject_llvm alias_read 'fn read(v: Vec<u64>) -> u64 { let w = v; w.len() }' \
-    3 'copies or moves a value with one owner' accepted
+    3 'copies or moves a value with one owner' CONTAINER_ALIAS
 
 # No vector literal or method call can mask a missing backend signature check.
 cat > "$out/signature.ax" <<'AX'

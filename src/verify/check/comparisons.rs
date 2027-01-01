@@ -33,6 +33,8 @@ impl Checker<'_> {
                 vec![]
             };
             self.error("TYPE_MISMATCH", &f.name, span, message, hints);
+        } else if !guessed {
+            self.refuse_container_equality(lty, f, span);
         }
         // The parts of the left value are read when both operands are there.
         if !self.is_owned_heap_handle_ty(lty) {
@@ -53,6 +55,41 @@ impl Checker<'_> {
                 )],
             );
         }
+    }
+
+    /// Refuses `==` on a container, also as a part of a struct or a variant. It would only ask
+    /// whether both sides are the same storage.
+    fn refuse_container_equality(&mut self, ty: &TypeExpr, f: &FnDef, span: Span) {
+        let ty = unlabelled(self.resolve_alias(ty));
+        let kind = |part: &TypeExpr| match self.resolve_alias(part) {
+            TypeExpr::Named(name) => ["Vec", "Map", "StrBuf"]
+                .into_iter()
+                .find(|kind| *kind == name.split('<').next().unwrap_or(name)),
+            _ => None,
+        };
+        let Some(found) = ["Vec", "Map", "StrBuf"]
+            .into_iter()
+            .find(|one| self.types.has_part(&ty, &|part| kind(part) == Some(*one)))
+        else {
+            return;
+        };
+        let shown = ty.display();
+        let message = match kind(&ty) {
+            Some(_) => format!("`==` cannot compare the contents of two {shown} values"),
+            None => format!("`==` cannot compare two {shown} values, because they hold a {found}"),
+        };
+        let advice = match found {
+            "StrBuf" => "compare the text with `a.as_str() == b.as_str()`",
+            "Vec" => "compare the lengths, and then each element in a loop",
+            _ => "compare the lengths, and then the value of each key in a loop",
+        };
+        self.error(
+            "CONTAINER_EQUALITY",
+            &f.name,
+            span,
+            message,
+            vec![advice.into()],
+        );
     }
 
     /// Whether `<` and the like can compare these types. A key is the number of its row, so a
