@@ -316,7 +316,7 @@ fn comparisons_are_not_updates_and_double_signs_are_not_operators() {
         );
     }
     check(
-        "module m fn f() -> bool { let mut x = 3; x -= 1; x += 1; x = 4; assert(x == 4); -(-x) == 4 }",
+        "module m fn f() -> bool { let mut x: i64 = 3; x -= 1; x += 1; x = 4; assert(x == 4); -(-x) == 4 }",
         0,
     );
     check(r#"module m fn f() -> str { /* -- */ "--" }"#, 0);

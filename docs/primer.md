@@ -69,7 +69,7 @@ fn get(self, i: u64) -> u64
 fn set(mut self, i: u64, b: u64)
 fn push(mut self, b: u64)
 fn slice(self, start: u64, end: u64) -> Bytes
-fn find_byte(self, target: u64, from: u64) -> i64
+fn find_byte(self, target: u64, from: u64) -> Option<u64>
 fn to_hex(self) -> str
 ```
 

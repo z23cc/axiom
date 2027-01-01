@@ -33,7 +33,7 @@ fn an_empty_list_has_the_type_of_its_place() {
                 27,
             ),
             (
-                "let mut l = line(); l.b.push(\"xyz\"); l.d.push(-1); l.e.push(l.b.len() + 299); if l.d[0] < 0 { l.b[0].len() * 100 + l.e[0] } else { 0 }",
+                "let mut l = line(); l.b.push(\"xyz\"); l.d.push(-1); l.e.push(l.b.len() + 43); if l.d[0] < 0 { l.b[0].len() * 100 + l.e[0] } else { 0 }",
                 344,
             ),
             ("line().add([]) + L.none().len() + line().f.len()", 2),
