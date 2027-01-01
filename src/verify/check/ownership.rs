@@ -185,18 +185,31 @@ impl Checker<'_> {
         let Owner::Variable(source, span) = self.owner(value, env) else {
             return;
         };
+        let Some(info) = env.get(source) else {
+            return;
+        };
         // `taint(v)` and the like cannot hold a `take`.
         let movable = matches!(value, Expr::Var(..));
-        let (TypeExpr::Secret(_, plain) | TypeExpr::Tainted(plain)) = self.resolve_alias(ty) else {
-            return self.check_second_name((source, span, movable), ty, (name, mutable), f, env);
+        let [held, ty] = [&info.ty, ty].map(|ty| self.resolve_alias(ty));
+        let (plain, has_label) = match ty {
+            TypeExpr::Secret(_, plain) | TypeExpr::Tainted(plain) => (plain.as_ref().clone(), true),
+            _ => (ty.clone(), false),
         };
-        let plain = plain.clone();
-        self.check_second_name((source, span, movable), &plain, (name, mutable), f, env);
+        // A value with a label has no `clone`.
+        let copied = match (held, has_label) {
+            (TypeExpr::Secret(..) | TypeExpr::Tainted(_), true) => None,
+            (TypeExpr::Secret(..) | TypeExpr::Tainted(_), false) => Some(fmt::format_expr(value)),
+            _ => Some(source.to_string()),
+        };
+        let place = (source, span, movable);
+        self.check_second_name(place, copied, &plain, (name, mutable), f, env);
     }
 
+    /// `copied` is the expression that has a `clone`.
     fn check_second_name(
         &mut self,
         (source, span, movable): (&str, Span, bool),
+        copied: Option<String>,
         ty: &TypeExpr,
         (name, mutable): (&str, bool),
         f: &FnDef,
@@ -222,14 +235,14 @@ impl Checker<'_> {
             if movable && self.is_owned(info) && !is_used_after(&f.body, source, span) {
                 let fix = crate::parser::QuickFix::insert(span, "take ");
                 (format!("move it with `{name} = take {source}`"), Some(fix))
-            } else if self.types.can_clone(ty) {
+            } else if let Some(copied) = copied.filter(|_| self.types.can_clone(ty)) {
                 // Two containers mean the same as one only if nobody changes either.
-                let fix = (!mutable && !info.mutable)
+                let fix = (!mutable && !info.mutable && copied == source)
                     .then(|| crate::parser::QuickFix::insert(at_end, ".clone()"));
-                (format!("copy it with `{source}.clone()`"), fix)
+                (format!("copy it with `{copied}.clone()`"), fix)
             } else {
                 (
-                    format!("use '{source}' itself, because its elements cannot be copied"),
+                    format!("use '{source}' itself, because it cannot be copied"),
                     None,
                 )
             };

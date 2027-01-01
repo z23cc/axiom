@@ -1,7 +1,7 @@
 //! The operands of an expression run from left to right, and each new value in them is dropped once.
 use crate::engines;
 use crate::support;
-use engines::{ALL, runs};
+use engines::{ALL, no_check, runs};
 
 /// `mk` prints 1000 and the number, `look` 3000, `eat` 4000, `p` 5000, and a drop only the number.
 const FNS: &str = "module m
@@ -163,7 +163,7 @@ fn a_container_shows_what_a_later_operand_does_with_it() {
         (
             "fn new(mut v: Vec<u64>) -> u64 { v = [10, 20, 30, 40, 50]; 2 }
              fn main() -> u64 {
-                 let mut v = [1, 2, 3]; let w = v; let k = new(mut v);
+                 let mut v = [1, 2, 3]; let w = v.clone(); let k = new(mut v);
                  w.len() * 10 + v.len() * 100 + k
              }",
             532,
@@ -187,6 +187,13 @@ fn a_container_shows_what_a_later_operand_does_with_it() {
     ] {
         gives(items, value);
     }
+    let second_name = "fn new(mut v: Vec<u64>) -> u64 { v = [10, 20]; 2 }
+        fn main() -> u64 { let mut v = [1, 2, 3]; let w = v; let k = new(mut v); w.len() + k }";
+    no_check(
+        &format!("{FNS}{second_name}"),
+        "CONTAINER_ALIAS",
+        "'w' and 'v'",
+    );
 }
 
 #[test]
