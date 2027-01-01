@@ -210,7 +210,7 @@ cat > "$out/results.ax" <<'AX'
 module results
 struct A { x: u64 } struct B { y: u64 }
 fn r(n: u64) -> Result<A, B> { if n == 0 { Ok(new A { x: 1 }) } else { Err(new B { y: 2 }) } }
-fn h(n: u64) -> i64 { match r(n) { Ok(a) => a.x, Err(b) => -5 } }
+fn h(n: u64) -> i64 { match r(n) { Ok(a) => I64.from_bits(a.x), Err(b) => -5 } }
 fn main() -> u64 uses { Console } { let v = match r(1) { Ok(a) => 3, _ => -4 }; Console.print(h(0), h(1), v);
  match r(0) { Ok(a) => Console.print("ok", a.x), Err(b) => Console.print("err", b.y) }; 0 }
 AX
@@ -416,7 +416,7 @@ AX
 "$compiler" --verify-only "$out/fresh.ax" > /dev/null
 [ -z "${AXIOM:-}" ] || "$AXIOM" check "$out/fresh.ax" > /dev/null
 reject bits_of_u64 u64 'U64.from_bits(x)' \
-    3 'expected i64, found u64' TYPE_MISMATCH
+    3 'expected i64, found u64' SIGN_MISMATCH
 
 # Nothing may be proven that is false or has no meaning for the prover.
 unproven() {
