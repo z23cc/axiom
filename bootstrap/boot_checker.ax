@@ -2411,6 +2411,10 @@ fn check_take(nid: u64) -> u64
         refuse_name(tok, "`take` here moves a container or a struct with one, which ", " is not");
     }
     take_variable(tok, sy);
+    if SymTab[sy].slot < Fns[State[0].fn_id].param_count && SymTab[sy].ty != 5 {
+        // Only a function that takes a Vec<u64> releases its parameter itself.
+        refuse_name(tok, "the caller releases ", ", so moving it here is not in the self-hosted subset");
+    }
     AstNodes[nid].e = SymTab[sy].slot;
     SymTab[sy].ty
 }

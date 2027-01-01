@@ -204,6 +204,10 @@ reject 3 'struct P { xs: Vec<u64> } fn main() -> u64 { let mut p = new P { xs: [
 reject 3 'fn f(v: Vec<u64>) -> u64 { let w = take v; 0 } fn main() -> u64 { 0 }' 'cannot move the borrowed parameter `v`'
 reject 3 'fn f(mut v: Vec<u64>) -> u64 { let w = take v; 0 } fn main() -> u64 { 0 }' 'cannot move the borrowed parameter `v`'
 reject 3 'fn f(mut v: Vec<u64>) -> u64 { v = [1]; 0 } fn main() -> u64 { 0 }' 'which the caller owns'
+for self in self 'mut self'; do
+    reject 3 "struct P { xs: Vec<u64> } impl P { fn f($self) -> u64 { let q = take self; 0 } } fn main() -> u64 { 0 }" 'cannot move the borrowed parameter `self`'
+done
+reject 3 'struct P { xs: Vec<u64> } impl P { fn f(take self) -> u64 { let q = take self; 0 } } fn main() -> u64 { 0 }' 'the caller releases `self`'
 reject 3 'struct P { n: u64 } impl Drop for P { fn drop(self) -> unit { } } fn main() -> u64 { let p = new P { n: 1 }; let q = take p; 0 }' '`p` is not'
 for body in 'let w = take [1];' 'let w = take f();' 'let w = take v.xs;' 'let w = take v[0];' 'let w = take v + 1;' 'let w = 1 + take v;' 'x += take v;'; do
     reject 2 "fn main() -> u64 { let v = [1]; let mut x = 1; $body 0 }" 'error:'

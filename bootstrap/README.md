@@ -160,6 +160,7 @@ container. `v[i]` and `m[k]` are `get`, `v[i] = x` and `m[k] = x` are `set`, and
 `Vec<u8>` must be at most 255. Three forms of Stage-0 are refused: moving a
 variable from outside of a loop, even if the loop gives it a new value, moving
 one from outside of an `arena`, and replacing the value of a `mut` parameter.
+`take self` cannot move on to a variable either, because the caller releases it.
 
 Methods borrow such a struct through `self` and change it through `mut self`, also
 inside an inner `arena`.
