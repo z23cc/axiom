@@ -38,6 +38,7 @@ impl Checker<'_> {
             };
             if elements::keeps_value(method) {
                 self.keep_vec_element(&a.expr, elem, f, env, in_contract);
+                self.check_byte_literal(&a.expr, vec_ty, f);
             }
             // Only `u64` is a guess, and what is made of it: `-x`, `[x]`. The native backends and the
             // interpreter refuse the wrong values among these.
@@ -829,6 +830,20 @@ impl Checker<'_> {
     ) -> TypeExpr {
         let method = &method.to_string();
         let span = &span;
+        // `opt::shorthand` has replaced it for a vector and a map.
+        if crate::opt::shorthand::element_method(method).is_some() {
+            for a in args {
+                self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+            }
+            self.error(
+                "NOT_INDEXABLE",
+                &f.name,
+                *span,
+                format!("`[]` needs a vector or a map here, found {}", rty.display()),
+                vec!["put the value in a variable with a type first".into()],
+            );
+            return TypeExpr::Unit;
+        }
         if self.is_string(&rty) {
             return self.check_str_method(&rty, method, args, f, *span);
         }

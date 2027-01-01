@@ -282,7 +282,7 @@ fn referenced_items(m: &Module) -> Referenced {
     // user-defined enum of the same name).
     let want_option = refs.contains("Option") && !defined_typestates.contains("Option");
     let want_result = refs.contains("Result") && !defined_typestates.contains("Result");
-    if (want_option || want_result)
+    if (want_option || want_result || refs.contains(".clone"))
         && let Some(module) = parsed_stdlib("std_result")
     {
         for item in &module.items {
@@ -292,7 +292,9 @@ fn referenced_items(m: &Module) -> Referenced {
                     .strip_prefix("__axiom_")
                     .and_then(|name| name.split_once('_'))
                     .is_some_and(|(owner, method)| {
-                        let wanted = if owner == "result" {
+                        let wanted = if method == "clone" {
+                            true
+                        } else if owner == "result" {
                             want_result
                         } else {
                             want_option
@@ -723,6 +725,9 @@ fn collect_block_refs(blk: &Block, out: &mut BTreeSet<String>) {
                 if let LValue::TableField { key, .. } | LValue::Index { index: key, .. } = target {
                     collect_expr_refs(key, out);
                 }
+                if shorthand::indexed_field(target).is_some() {
+                    out.insert(NEEDS_DESUGAR.into());
+                }
                 collect_expr_refs(value, out);
             }
             Stmt::Return { value: Some(v), .. }
@@ -818,6 +823,9 @@ fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
         out.insert(NEEDS_DESUGAR.into());
     }
     if let Expr::MethodCall { method, .. } | Expr::MethodCallExpr { method, .. } = e {
+        if shorthand::element_method(method).is_some() {
+            out.insert(NEEDS_DESUGAR.into());
+        }
         if shorthand::is_text_call(e) {
             out.insert(NEEDS_DESUGAR.into());
             if let Some(helper) = shorthand::helper_of(method) {
@@ -830,7 +838,7 @@ fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
                 out.insert("Option".into());
                 out.insert(format!(".{method}"));
             }
-            "map" | "map_err" | "and_then" => {
+            "map" | "map_err" | "and_then" | "clone" => {
                 out.insert(format!(".{method}"));
             }
             _ => {}

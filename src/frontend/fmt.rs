@@ -586,6 +586,11 @@ fn format_lvalue(lv: &LValue, level: usize) -> String {
         LValue::Field { base, field, .. } => format!("{}.{}", base, field),
         LValue::TableField {
             table, key, field, ..
+        } if field.starts_with("$index") => {
+            format!("{table}.{}[{}]", &field[6..], expr_at(key, level))
+        }
+        LValue::TableField {
+            table, key, field, ..
         } => format!("{}[{}].{}", table, expr_at(key, level), field),
         LValue::Index { base, index, .. } => format!("{}[{}]", base, expr_at(index, level)),
     }
@@ -916,6 +921,11 @@ fn expr_at(e: &Expr, level: usize) -> String {
                 .iter()
                 .map(|x| format!("{}{}", x.mode.prefix(), expr_at(&x.expr, level)))
                 .collect();
+            match method.as_str() {
+                "$index" => return format!("{}[{}]", receiver_at(receiver, level), a[0]),
+                "$set" => return format!("{}[{}] = {}", receiver_at(receiver, level), a[0], a[1]),
+                _ => {}
+            }
             format!(
                 "{}.{}({})",
                 receiver_at(receiver, level),
@@ -952,6 +962,9 @@ fn expr_at(e: &Expr, level: usize) -> String {
                 condition(scrutinee, level),
                 a.join(", ")
             )
+        }
+        Expr::IfExpr { .. } if e.taken().is_some() => {
+            format!("take {}", expr_at(e.taken().unwrap(), level))
         }
         Expr::IfExpr {
             cond,

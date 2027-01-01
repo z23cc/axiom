@@ -377,7 +377,7 @@ A batch accepts up to 16 samples. Each uses an independent deterministic world w
 
 For `u64` and `i64`, binary `+`, `-` and `*` check overflow. Use `+%`, `-%` and `*%` to keep the low 64 bits. Division and remainder by zero fault. Unary negation wraps, so negating `I64.MIN` gives `I64.MIN`. Signed division truncates toward zero, with `I64.MIN / -1` returning `I64.MIN` and remainder zero. Shifts use the low six bits of the shift count. Signed right shift extends the sign bit.
 
-An integer literal larger than `U64.MAX` is an error everywhere, in any base. An integer literal in an `i64` context must be in the range `-9223372036854775808` through `9223372036854775807`. This applies on either side of a binary operator with an `i64` operand. Assigning an existing `u64` variable to an `i64` preserves all 64 bits. To interpret a larger positive literal as a signed bit pattern, write `I64.from_bits(18446744073709551615)`, which gives `-1`.
+An integer literal larger than `U64.MAX` is an error everywhere, in any base. A literal written into a `Vec<u8>` must be from 0 to 255. A computed value keeps its low 8 bits there. An integer literal in an `i64` context must be in the range `-9223372036854775808` through `9223372036854775807`. This applies on either side of a binary operator with an `i64` operand. Assigning an existing `u64` variable to an `i64` preserves all 64 bits. To interpret a larger positive literal as a signed bit pattern, write `I64.from_bits(18446744073709551615)`, which gives `-1`.
 
 A calculation that only has literals, such as `0 - 7` or `(2 - 9) * 3`, is signed where the program needs an `i64`: in an argument, an element, a key, a field, a result, a variable with that type, or next to an `i64` operand. So `m.set(1, 0 - 7)` on a `Map<u64, i64>` stores -7. Without such a place it is a `u64`, and `let y = 0 - 7;` faults.
 
@@ -524,11 +524,13 @@ For a vector of containers such as `Vec<Vec<f64>>`, a call with `mut rows[i]` ca
 
 A vector owns its elements, and a map owns its values. For supported element types, when the type of `x` needs an owner (a vector, a map, a channel, or a struct or enum that has one of these or a `drop`), `v.push(x)`, `v.set(i, x)`, `v[i] = x`, `m.set(k, x)`, `m[k] = x` and the literal `[x]` move `x` into the container. A later use of `x`, or of another name for the same value, is the error `AFFINE_USE_AFTER_MOVE`. A vector or a map in a variable can get a new value after that: `rows.push(row); row = Vec.new();`.
 
+Write `let w = take v;` or `w = take v;` to move a `Vec`, `Map`, `StrBuf` or a struct to another variable. The rules are those of a `take` argument: `v` cannot be used afterward until it gets a new value, and a borrowed value, a field or an element cannot be moved. `v.clone()` makes a copy of a `Vec`, `Map` or `StrBuf` with storage of its own. A container whose elements own memory themselves has no `clone`.
+
 A value that is only borrowed cannot go into a container, because it already has an owner. The error is `MVS_MOVE_FROM_BORROW`. Borrowed values are a parameter without `take`, a field of a struct, an element (`v[i]`, `v.get(i)`), the variable of a `for` over a vector, and the parameters and captures of a closure. A variable that gets one of these with `y = x` borrows it too. Take the value over, or keep a copy:
 
 ```axiom
 fn add_row(mut grid: Vec<Vec<u64>>, take row: Vec<u64>) { grid.push(row); }
-fn add_copy(mut grid: Vec<Vec<u64>>, row: Vec<u64>) { grid.push(row.slice(0, row.len())); }
+fn add_copy(mut grid: Vec<Vec<u64>>, row: Vec<u64>) { grid.push(row.clone()); }
 fn main() -> u64 {
     let mut grid = Vec<Vec<u64>>.new();
     let first = [1, 2];

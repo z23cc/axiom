@@ -117,42 +117,41 @@ impl Parser {
         self.spellings.retain(|n| {
             n.rule.code != MAP_GET.code || n.site.as_ref().map(|s| &s.0) != Some(&place)
         });
-        let key = match target {
-            Expr::TableIndex { key, .. } => Some(&**key),
-            _ => None,
+        let is_element = match target {
+            Expr::TableIndex { .. } => true,
+            Expr::MethodCallExpr { method, .. } => method == "$index",
+            _ => false,
         };
-        let end = self.last();
-        let kind = &self.tokens[operator].kind;
-        if *kind == TokenKind::Eq {
-            self.compound(target, value, first, operator, place);
-            return;
-        }
-        let (Some(key), Expr::TableIndex { table, .. }) = (key, target) else {
-            return;
-        };
-        let op = match kind {
-            TokenKind::PlusEq => "+",
-            TokenKind::MinusEq => "-",
-            TokenKind::StarEq => "*",
-            TokenKind::SlashEq => "/",
-            TokenKind::PlusPctEq => "+%",
+        let op = match &self.tokens[operator].kind {
+            TokenKind::Eq => {
+                self.compound(target, value, first, operator, is_element);
+                return;
+            }
+            TokenKind::PlusEq => BinOp::Add,
+            TokenKind::MinusEq => BinOp::Sub,
+            TokenKind::OpEq(op) => *op,
             _ => return,
         };
-        let text = self.source.as_deref().unwrap_or_default();
-        let index = self.tokens[first + 2].span.start..self.tokens[operator - 2].span.end;
-        let index = text.get(index).unwrap_or_default();
+        let Some(open) = self.opening(operator - 1).filter(|_| is_element) else {
+            return;
+        };
+        let op = op.as_str();
+        let map = self.text(self.start(first)..self.start(open));
+        let index = self.text(self.end(open)..self.start(operator - 1));
+        let read = format!("= {map}.get_or({index}, {ZERO}) {op} ");
+        let end = self.last();
         let loose = matches!(value, Expr::Binary { .. }) && !self.is_closed(operator + 1, end - 1);
         let (open, shut) = if loose { ("(", ")") } else { ("", "") };
         let last = self.tokens[end - 1].span.end;
         let edits = vec![
             (
                 self.tokens[operator].span.start..self.tokens[operator + 1].span.start,
-                format!("= {table}.get_or({index}, {ZERO}) {op} {open}"),
+                read + open,
             ),
             (last..last, shut.into()),
         ];
         // The value was computed before the read, and the key once.
-        let same = stable_operand(key) && stable_operand(value);
+        let same = stable_operand(target) && stable_operand(value);
         self.note(MAP_COMPOUND, edits)
             .at(place, Want::Map)
             .only_if(same);
@@ -165,19 +164,14 @@ impl Parser {
         value: &Expr,
         first: usize,
         operator: usize,
-        place: Range<usize>,
+        is_element: bool,
     ) {
         let Expr::Binary { op, lhs, rhs, .. } = value else {
             return;
         };
-        let text = match op {
-            BinOp::Add => "+=",
-            BinOp::Sub => "-=",
-            BinOp::Mul => "*=",
-            BinOp::Div => "/=",
-            BinOp::WrapAdd => "+%=",
-            _ => return,
-        };
+        if op.is_comparison() || matches!(op, BinOp::And | BinOp::Or) {
+            return;
+        }
         let len = operator - first;
         let same = (0..len)
             .all(|nth| self.tokens[first + nth].kind == self.tokens[operator + 1 + nth].kind);
@@ -203,11 +197,12 @@ impl Parser {
         }
         let edit = (
             self.tokens[operator].span.start..self.tokens[operand].span.start,
-            format!("{text} "),
+            format!("{}= ", op.as_str()),
         );
+        let read = self.range(operator + 1, operator + len);
         let note = self.note(COMPOUND_ASSIGN, vec![edit]);
-        if let Expr::TableIndex { .. } = target {
-            note.at(place, Want::NotMap);
+        if is_element {
+            note.at(read, Want::NotMap);
         }
     }
 

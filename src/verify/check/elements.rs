@@ -95,6 +95,32 @@ impl Checker<'_> {
         }
     }
 
+    /// Refuses a literal that an `u8` cannot hold as an element of the vector `vec`. Any other
+    /// value keeps its low 8 bits there.
+    pub(super) fn check_byte_literal(&mut self, value: &Expr, vec: &str, f: &FnDef) {
+        let number = match value {
+            Expr::IntLit(n, _) => *n,
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr,
+                ..
+            } => match expr.as_ref() {
+                Expr::IntLit(n, _) => -*n,
+                _ => return,
+            },
+            _ => return,
+        };
+        if vec == "Vec<u8>" && !(0..=255).contains(&number) {
+            self.error(
+                "TYPE_MISMATCH",
+                &f.name,
+                value.span(),
+                format!("integer literal {number} is out of range for u8, which holds 0 to 255"),
+                vec![format!("write {} for its low 8 bits", number & 255)],
+            );
+        }
+    }
+
     pub(super) fn keep_vec_element(
         &mut self,
         e: &Expr,

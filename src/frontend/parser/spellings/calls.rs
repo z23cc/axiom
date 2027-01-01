@@ -46,7 +46,7 @@ struct Call {
 impl Parser {
     fn call(&self, first: usize, args: &[CallArg]) -> Option<Call> {
         let close = self.pos - 1;
-        if args.iter().any(|a| a.mode != ParamMode::Read) {
+        if args.iter().any(|a| a.mode == ParamMode::Mut) {
             return None;
         }
         let starts = args.iter().map(|a| self.token_at(a.span.start));
@@ -143,7 +143,7 @@ impl Parser {
     }
 
     /// The `[` of the `]` at token `close`.
-    fn opening(&self, close: usize) -> Option<usize> {
+    pub(super) fn opening(&self, close: usize) -> Option<usize> {
         let mut depth = 0;
         (0..=close).rev().find(|&at| {
             match self.tokens[at].kind {

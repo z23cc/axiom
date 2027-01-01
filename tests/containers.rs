@@ -200,7 +200,7 @@ fn a_loop_reads_the_elements_of_a_result() {
                 "struct Row {{ f: Vec<f64>, s: Vec<str>, b: Vec<u8> }}
                  fn halves() -> Vec<f64> {{ [1.5, 2.5] }}
                  fn row() -> Row {{
-                     let mut b: Vec<u8> = Vec.new(); b.push(1); b.push(300);
+                     let mut b: Vec<u8> = Vec.new(); b.push(1); b.push(299 + 1);
                      new Row {{ f: halves(), s: [\"ab\", \"abc\"], b: b }}
                  }}
                  fn main() -> u64 uses {{ Task }} {{ {body} }}"
@@ -237,8 +237,8 @@ fn a_message_can_be_a_literal() {
             "1",
         ),
         (
-            "let c: Channel<Vec<u8>> = Channel.new(); let n = Channel.new().len(); c.send([1, 300]);
-             c.send(if n > 0 { [9] } else { [2, 300] }); c.send(match n { 0 => [3, 300], _ => [9] });
+            "let c: Channel<Vec<u8>> = Channel.new(); let n = Channel.new().len(); c.send([1, 299 + 1]);
+             c.send(if n > 0 { [9] } else { [2, 299 + 1] }); c.send(match n { 0 => [3, 299 + 1], _ => [9] });
              let u: Vec<u8> = c.recv(); let v: Vec<u8> = c.recv(); let w: Vec<u8> = c.recv();
              u.wrapping_sum() * 10000 + v.wrapping_sum() * 100 + w.wrapping_sum()",
             "454647",
@@ -252,7 +252,7 @@ fn a_message_can_be_a_literal() {
             "2675",
         ),
         (
-            "let b = new Bytes { c: Channel.new() }; b.c.send([1, 300]);
+            "let b = new Bytes { c: Channel.new() }; b.c.send([1, 299 + 1]);
              let v: Vec<u8> = b.c.recv(); v.wrapping_sum()",
             "45",
         ),
@@ -475,7 +475,7 @@ fn an_assignment_and_a_call_read_from_left_to_right() {
 fn a_vector_keeps_the_type_of_its_elements_after_a_generic_call() {
     for (body, value) in [
         (
-            "let mut v: Vec<u8> = Vec.new_u8(); v.push(1); size(v); v.push(300); v[1] + v.bytes() * 100",
+            "let mut v: Vec<u8> = Vec.new_u8(); v.push(1); size(v); v.push(299 + 1); v[1] + v.bytes() * 100",
             "244",
         ),
         (
@@ -780,26 +780,26 @@ fn a_compact_vector_is_packed_in_every_place() {
     for (items, value) in [
         (
             "fn new() -> Vec<u8> { Vec.new() }
-             fn main() -> u64 { let mut v = new(); v.push(300); v.wrapping_sum() + v.bytes() * 1000 }",
+             fn main() -> u64 { let mut v = new(); v.push(299 + 1); v.wrapping_sum() + v.bytes() * 1000 }",
             "1044",
         ),
         (
-            "fn main() -> u64 { let v: Vec<u8> = [1, 2, 300]; v.wrapping_sum() + v.bytes() * 1000 }",
+            "fn main() -> u64 { let v: Vec<u8> = [1, 2, 299 + 1]; v.wrapping_sum() + v.bytes() * 1000 }",
             "3047",
         ),
         (
             "struct P { a: Vec<u8>, b: Vec<f32> }
              fn main() -> u64 {
                  let mut p = new P { a: Vec.new(), b: Vec.new() };
-                 p.a.push(300); p.b.push(0.1);
+                 p.a.push(299 + 1); p.b.push(0.1);
                  if p.b.get(0) == 0.1 { 1 } else { p.a.get(0) }
              }",
             "44",
         ),
         (
             "fn main() -> u64 {
-                 let mut v: Vec<u8> = Vec<u8>.new(); v.push(300);
-                 v = Vec.new(); v.push(299); v.wrapping_sum()
+                 let mut v: Vec<u8> = Vec<u8>.new(); v.push(299 + 1);
+                 v = Vec.new(); v.push(298 + 1); v.wrapping_sum()
              }",
             "43",
         ),
@@ -816,7 +816,7 @@ fn a_compact_vector_is_packed_in_every_place() {
         runs(items, value);
     }
     let bodies = [
-        ("let v: Vec<u8> = [k, 300]; v.len()", 1),
+        ("let v: Vec<u8> = [k, 299 + 1]; v.len()", 1),
         ("let v: Vec<f32> = [1.5]; v.len()", 1),
         (
             "let mut n = 0; arena { let mut v: Vec<u8> = Vec.new(); v.push(k); n = v.len(); } n",

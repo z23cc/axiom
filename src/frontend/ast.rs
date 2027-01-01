@@ -1358,6 +1358,37 @@ impl Expr {
         }
     }
 
+    /// `take self` as a value: the variable gives its value away. Both branches give it, so every
+    /// pass can read this as an `if`. Only the type checker and the formatter look for it.
+    pub(crate) fn into_taken(self, span: Span) -> Expr {
+        let block = |tail| Block {
+            stmts: Vec::new(),
+            tail: Some(Box::new(tail)),
+            span,
+        };
+        Expr::IfExpr {
+            cond: Box::new(Expr::BoolLit(true, span)),
+            then_blk: block(self.clone()),
+            else_blk: block(self),
+            span,
+        }
+    }
+
+    /// The operand of `take`, which `into_taken` made. The blocks of a program have their own places.
+    pub(crate) fn taken(&self) -> Option<&Expr> {
+        match self {
+            Expr::IfExpr {
+                then_blk, else_blk, ..
+            } if then_blk.span == else_blk.span
+                && then_blk.stmts.is_empty()
+                && else_blk.stmts.is_empty() =>
+            {
+                else_blk.tail.as_deref().and(then_blk.tail.as_deref())
+            }
+            _ => None,
+        }
+    }
+
     /// Array lowering uses an expression block before type checking. The shared
     /// block span distinguishes it from a user-written `if true { x } else {}`.
     pub(crate) fn array_block(&self) -> Option<&Block> {

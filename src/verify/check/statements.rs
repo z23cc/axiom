@@ -325,7 +325,7 @@ impl Checker<'_> {
                 };
                 let before_rhs = self.changes.len();
                 let vty = self.check_expr(value, f, active_tier, env, Some(&target_ty), false);
-                // Lowered *=, /= and +%= use the assignment token for the binary operator.
+                // Except for += and -=, the parser gives the binary operator the assignment token.
                 // Resolve mutations by binding after checking the RHS, including method modes.
                 let compound = *op != AssignOp::Assign
                     || matches!(value,
@@ -343,6 +343,13 @@ impl Checker<'_> {
                         format!("compound assignment value may modify '{name}'"),
                         vec!["evaluate it in a let binding first".into()],
                     );
+                }
+                if !compound
+                    && let LValue::Index { base, .. } = target
+                    && let Some(TypeExpr::Named(vec)) =
+                        env.get(base).map(|var| self.resolve_alias(&var.ty).clone())
+                {
+                    self.check_byte_literal(value, &vec, f);
                 }
                 // The right side can still read the old element.
                 let is_element = |base: &str| {

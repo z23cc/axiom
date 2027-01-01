@@ -2,7 +2,7 @@
 //! function for the types of its arguments, with zero boxing and no vtables.
 
 use crate::ast::*;
-use crate::opt::generic_types::subst_fn_types;
+use crate::opt::generic_types::{subst_fn_types, unify_type_params};
 use crate::verify::expr_ty::{DeclaredTypes, Takes, VarTy, hides_fn, is_open, vec_elem_ty};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -524,7 +524,7 @@ impl GenericMonomorphizer {
         };
         if !matches!(
             method.as_str(),
-            "map" | "map_err" | "and_then" | "get_opt" | "find_opt" | "find_byte_opt"
+            "map" | "map_err" | "and_then" | "get_opt" | "find_opt" | "find_byte_opt" | "clone"
         ) {
             return;
         }
@@ -544,6 +544,13 @@ impl GenericMonomorphizer {
                 return;
             };
             match name.split('<').next() {
+                // The checker gives the reason for a container that has no `clone`.
+                Some("Vec" | "Map" | "StrBuf")
+                    if method == "clone" && !self.types.can_clone(ty) =>
+                {
+                    return;
+                }
+                Some("StrBuf") if method == "clone" => "StrBuf",
                 Some(owner @ ("Option" | "Result" | "Vec" | "Map")) => owner,
                 _ => return,
             }
@@ -621,6 +628,20 @@ impl GenericMonomorphizer {
             Err(partial) if self.on_unknown == OnUnknownType::AssumeU64 => partial,
             Err(_) => return None,
         };
+        // A copy has the type of its source, also if an alias puts a condition on the elements.
+        if self.result_helpers.contains(callee)
+            && callee.ends_with("_clone")
+            && let Some(ty) = self.types.expr_ty(&args.first()?.expr, &lookup(env))
+        {
+            let source = self.types.resolve(&ty).clone();
+            subst.clear();
+            unify_type_params(
+                &template.params[0].ty,
+                &source,
+                &template.type_params,
+                &mut subst,
+            );
+        }
         // C fixes the storage layout. T is the value a read produces, which
         // can be wider than the storage element (u8 -> u64, f32 -> f64).
         if self.result_helpers.contains(callee) && callee.starts_with("__axiom_vec_") {

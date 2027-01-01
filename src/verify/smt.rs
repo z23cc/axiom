@@ -232,6 +232,8 @@ pub(crate) fn specialize_for_proof(m: &mut Module) -> Vec<Item> {
         .collect();
     let roots: BTreeSet<_> = templates
         .iter()
+        // A program cannot call the function for a library method, only its copies.
+        .filter(|f| f.origin_module.as_deref() != Some("<stdlib>/std_result"))
         .filter(|f| !f.type_bounds.is_empty() || !copies.contains(f.name.as_str()))
         .map(|f| f.name.clone())
         .collect();
