@@ -1101,6 +1101,7 @@ impl<'a> Desugar<'a> {
                     ty
                 }
                 None => {
+                    self.note_new_map(span, expected);
                     let ty = self.static_call(receiver, method, args, span);
                     self.empty_container(receiver, method, expected).or(ty)
                 }

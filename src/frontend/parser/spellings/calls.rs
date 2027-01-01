@@ -251,8 +251,10 @@ impl Parser {
 
     fn map_constructor(&mut self, call: &Call, name: &str, key: &str) {
         let range = self.start(call.first)..self.start(call.open);
-        let text = format!("Map<{key}, u64>.{name}");
-        self.note(MAP_NEW, vec![(range, text)]);
+        let site = range.start..self.end(call.close);
+        let note = self.note(MAP_NEW, vec![(range, format!("{ELEMENT}.{name}"))]);
+        note.place = Some(format!("Map<{key}, u64>"));
+        note.at(site, Want::NewMap);
     }
 
     /// Notes `Str.name(args)`.

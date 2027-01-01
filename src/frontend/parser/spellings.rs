@@ -50,7 +50,7 @@ rules! { false
     TEXT_EQ "SYNTAX_TEXT_EQ" "write `a == b` for `Str.eq(a, b)`";
     TEXT_FIND_BYTE "SYNTAX_TEXT_FIND_BYTE" "write `s.find_byte(b, from)`, which gives an `Option`";
     TEXT_METHOD "SYNTAX_TEXT_METHOD" "call the method of the text";
-    TEXT_RANGE "SYNTAX_TEXT_RANGE" "write `s.slice_eq(a, b, t)` or `s.slices_eq(a, b, t, c, d)` with the ends of the parts, not their lengths";
+    TEXT_RANGE "SYNTAX_TEXT_RANGE" "write `s.slice_eq(a, b, t)` or `s.slices_eq(a, b, c, d)` with the ends of the parts, not their lengths";
     UNIT_VALUE "SYNTAX_UNIT_VALUE" "no `()` at the end of a function without a result";
     VIEW "SYNTAX_VIEW" "no `view()` to read an element";
 }
@@ -93,7 +93,7 @@ pub(crate) type Edits = Vec<(Range<usize>, String)>;
 
 /// The value of a missing key, in the new text of an edit.
 const ZERO: &str = "\0";
-/// The type of the elements, in the new text of an edit.
+/// The type of the elements of a new list, or of a new map, in the new text of an edit.
 const ELEMENT: &str = "\u{1}";
 
 /// The value for which an old spelling is one.
@@ -105,6 +105,8 @@ enum Want {
     NotMap,
     /// Nothing. Only the type of the elements is open.
     NewList,
+    /// Nothing. Only the type of the map is open.
+    NewMap,
 }
 
 /// A rule and the changes of the text for it.
@@ -114,7 +116,8 @@ pub(super) struct Note {
     by_hand: bool,
     /// The expression whose value, or whose receiver, has to be what the rule wants.
     site: Option<(Range<usize>, Want)>,
-    /// The type that a `let` needs for the new spelling of its value.
+    /// The type that a `let` needs for the new spelling of its value, or the one of a new map in a
+    /// place without a type.
     place: Option<String>,
 }
 
@@ -224,6 +227,8 @@ impl Note {
         Some(match (want, site) {
             (Want::NewList, Some(Some(Holds::List(elem)))) => (fill(ELEMENT, elem), true),
             (Want::NewList, _) => (fill(ELEMENT, "u64"), true),
+            (Want::NewMap, Some(Some(Holds::NewMap(ty)))) => (fill(ELEMENT, ty), true),
+            (Want::NewMap, _) => (fill(ELEMENT, self.place.as_deref()?), true),
             // No code of the program, or an array.
             (_, None) => return None,
             (_, Some(None)) => (self.edits.clone(), false),

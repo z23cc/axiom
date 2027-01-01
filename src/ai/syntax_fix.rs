@@ -223,6 +223,12 @@ fn respell_code(
             spellings = draft.spellings();
         }
     }
+    for s in &mut spellings {
+        let old = &draft.reading.text[s.span.start..s.span.end];
+        if draft.refused.contains(&(s.code, old.to_string())) {
+            s.fix = None;
+        }
+    }
     if draft.reading.is_embedded() {
         for s in &mut spellings {
             let end = draft.reading.place(s.span.end);

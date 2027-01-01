@@ -17,6 +17,8 @@ pub(crate) enum Holds {
     List(String),
     /// Values with this zero value, if their type has one.
     Map(Option<&'static str>),
+    /// The new map in a place of this type.
+    NewMap(String),
     Other,
 }
 
@@ -56,6 +58,21 @@ impl Desugar<'_> {
     /// Notes the type of the elements of the new list at `span`.
     pub(super) fn note_elements(&self, span: Span, ty: &TypeExpr) {
         self.note(span, Some(Holds::List(ty.display())));
+    }
+
+    /// Notes the type that its place gives to the new map at `span`.
+    pub(super) fn note_new_map(&self, span: Span, place: Option<&TypeExpr>) {
+        if self.decls.sites.is_none() {
+            return;
+        }
+        let place = place.map(|ty| self.known(self.decls.types.resolve(&self.follow(ty).0)));
+        if let Some(TypeExpr::Named(name)) = place
+            && let Some((key, value)) = parse_map_kv_tys(&name)
+            && [&key, &value].iter().all(|ty| open_vars(ty).is_empty())
+        {
+            let text = format!("Map<{}, {}>", key.display(), value.display());
+            self.note(span, Some(Holds::NewMap(text)));
+        }
     }
 
     fn holds(&self, ty: &TypeExpr) -> Option<Holds> {

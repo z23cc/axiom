@@ -135,10 +135,19 @@ impl Decoded {
                 text
             }
             Code::Escaped => text.replace('\\', "\\\\").replace('"', "\\\""),
-            Code::Shell => text
-                .replace('\\', "\\\\")
-                .replace('$', "\\$")
-                .replace('`', "\\`"),
+            Code::Shell => {
+                // A `\` stays one before anything that the shell does not know.
+                let mut out = String::new();
+                let mut chars = text.chars().peekable();
+                while let Some(c) = chars.next() {
+                    let last = !matches!(chars.peek(), Some(c) if !"$`\\\n".contains(*c));
+                    if matches!(c, '$' | '`') || c == '\\' && last {
+                        out.push('\\');
+                    }
+                    out.push(c);
+                }
+                out
+            }
         };
         Some((source, text))
     }

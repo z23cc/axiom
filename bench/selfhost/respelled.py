@@ -12,9 +12,11 @@ working tree, to check a migration before the commit:
     python3 bench/selfhost/respelled.py target/debug/axiom --base HEAD
 
 Takes the `.ax` files, the programs in string literals of the Rust sources and the
-ones in here-documents of the shell scripts. Both versions must give the same LLVM
-IR, or fail to build in the same way, and a program with a `main` must do the same
-in `axiom run`. With `--stage1 target/bootstrap/axiomc` the bootstrap compiler
+ones in here-documents of the shell scripts. Some new spellings have another tree, so
+the LLVM IR can differ. Then a program with a `main` is the proof: it must do the same
+in `axiom run` (`same_run`), and one without is listed as `other_ir`, to be read. Both
+versions must have the same proofs (`different_proof`), or fail to build with the same
+errors. With `--stage1 target/bootstrap/axiomc` the bootstrap compiler
 builds both versions, too. A program that both versions cannot build proves little
 and is counted as `refused`. Programs in text that did not change are not built.
 
@@ -42,8 +44,12 @@ HEREDOC = re.compile(
 )
 MODULE = re.compile(r"^\s*(?:pure\s+)?module\s+(\w+)", re.MULTILINE)
 PLACE = re.compile(r"\b\d+:\d+\b|\bline \d+\b")
+STEPS = re.compile(r"\bsteps=\d+")
+PROOF = re.compile(r"^ +\S (?P<status>[A-Z].*?)  (?P<name>[\w.<>,:$]+)[# ].*?\((?P<done>\d+/\d+) ", re.M)
+CODE = re.compile(r"\[([A-Z][A-Z0-9_]+)\]")
+CONTRACT = re.compile(r"\b(?:requires|ensures|invariant|decreases|type)\b")
 TIME = re.compile(r"\b\d+(?:\.\d+)? ?(?:ns|µs|us|ms|s)\b")
-FAILURES = ("different_ir", "different_run", "different_error", "unpaired")
+FAILURES = ("different_proof", "different_run", "different_error", "unpaired")
 
 
 def embedded(path):
@@ -53,13 +59,13 @@ def embedded(path):
     for match in (HEREDOC if shell else LITERAL).finditer(source):
         if shell:
             text = match["text"]
+            if not match["quote"]:
+                text = re.sub(r"\\([\\$`])", r"\1", text)
         elif match["raw"] is not None:
             text = match["raw"]
         else:
             text = unescape(match["text"])
         if ITEM.search(text) and "{" in text:
-            if "{{" in text:
-                text = text.replace("{{", "{").replace("}}", "}")
             yield text, source.count("\n", 0, match.start()) + 1
 
 
@@ -92,6 +98,9 @@ def pairs(old, new):
             yield file.as_posix(), None, None, None
             continue
         for (x, line), (y, _) in zip(olds, news):
+            # A template for `format!`, and not an f-string that is new.
+            if "{{" in x and file.suffix == ".rs":
+                x, y = (t.replace("{{", "{").replace("}}", "}") for t in (x, y))
             if x != y:
                 yield f"{file.as_posix()}:{line}", x, y, None
 
@@ -99,7 +108,19 @@ def pairs(old, new):
 def plain(text, folder):
     """Without what differs between two runs of one program, or after an edit."""
     text = text.replace(str(folder), "")
+    text = STEPS.sub("STEPS", text)
     return TIME.sub("TIME", PLACE.sub("PLACE", text)).strip()
+
+
+def failure(result):
+    """What a failed build says: the proofs, the codes of the errors, or all of it."""
+    code, text = result
+    proofs = {m["name"]: m["status"] for m in PROOF.finditer(text)}
+    # A new spelling can need more of the library.
+    proofs = {n: s for n, s in proofs.items() if s != "Unchecked"}
+    if code == 0:
+        return code, proofs
+    return code, proofs or sorted(CODE.findall(text)) or text
 
 
 class Runner:
@@ -168,18 +189,30 @@ class Runner:
             status = "refused"
             for build in builders:
                 results = [build(*side) for side in sides]
-                if results[0] != results[1]:
-                    both = results[0][0] and results[1][0]
-                    row["status"] = "different_ir" if both else "different_error"
+                built = results[0][0] and results[1][0]
+                if built:
+                    same = results[0] == results[1] and status != "other_ir"
+                    status = "same_ir" if same else "other_ir"
+                elif results[0][0] != results[1][0] or failure(results[0][1]) != failure(
+                    results[1][1]
+                ):
+                    row["status"] = "different_error"
                     row["detail"] = [
-                        "built" if built else str(text)[-400:]
+                        "built" if built else str(failure(text))[-1000:]
                         for built, text in results
                     ]
                     row["tool"] = build.__name__
                     return row
-                if results[0][0]:
-                    status = "same_ir"
-            if status == "same_ir" and MAIN.search(old) and not HOST.search(old):
+            if status != "refused" and CONTRACT.search(old):
+                proofs = [
+                    failure(self.call(axiom, "check", path, cwd=place))
+                    for axiom, place, path in sides
+                ]
+                if proofs[0] != proofs[1]:
+                    row["status"] = "different_proof"
+                    row["detail"] = [str(proof)[-1000:] for proof in proofs]
+                    return row
+            if status != "refused" and MAIN.search(old) and not HOST.search(old):
                 runs = [
                     self.call(axiom, "run", path, cwd=place)
                     for axiom, place, path in sides
@@ -252,7 +285,7 @@ def main():
         chosen = [p for p in pairs(old, new) if args.filter in p[0]]
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
             rows = list(pool.map(lambda p: runner.compare(*p), chosen))
-    review = (*FAILURES, "timeout")
+    review = (*FAILURES, "other_ir", "timeout")
     counts = Counter(r["status"] for r in rows)
     shown = [r for r in rows if args.all or r["status"] in review]
     report = {"changed": len(rows), "counts": dict(counts), "programs": shown}
