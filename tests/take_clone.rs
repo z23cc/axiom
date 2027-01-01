@@ -65,6 +65,14 @@ fn a_new_name_for_a_borrowed_value_only_borrows_it() {
             "CONTAINER_ALIAS",
         ),
         (
+            "let t = [([5], 1)]; let (y, n) = t[0]; let mut y = y;",
+            "CONTAINER_ALIAS",
+        ),
+        (
+            "let o = Some([5]); match o { Some(y) => if true { let mut y = y; 1 } else { 0 }, None => 0 };",
+            "CONTAINER_ALIAS",
+        ),
+        (
             "let y = match g.len() { 1 => g[0], _ => g[0] }; let mut y = y;",
             "CONTAINER_ALIAS",
         ),
@@ -200,9 +208,15 @@ fn an_immutable_name_does_not_change_at_any_depth() {
         "let o = Some([[5]]); match o { Some(r) => r[0].push(1), None => () };",
     ] {
         let out = refused(body);
-        assert!(out.contains("the immutable 'r' holds"), "{out}");
-        assert!(out.contains("change it where 'r' is from"), "{out}");
+        assert!(out.contains("cannot change what `r` only borrows"), "{out}");
+        assert!(out.contains("change it where `r` is from"), "{out}");
+        assert!(!out.contains("auto_patch"), "{out}");
     }
+    let source = "module m
+        struct L<T> { items: Vec<T> }
+        impl L<Vec<u64>> { fn f(self) { self.items[0].push(1); } }";
+    let out = engines::refused(source, "MVS_IMMUTABLE_BORROW_AS_MUT");
+    assert_eq!(out.matches('✗').count(), 1, "{out}");
 }
 
 #[test]

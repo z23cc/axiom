@@ -335,12 +335,18 @@ impl Checker<'_> {
         let Some((name, info)) = fixed else {
             return;
         };
-        let advice = match self.is_owned(info) {
-            true => format!("declare `let mut {name} = ...;`"),
-            // A mutable name for a part of something else is refused too.
-            false => format!("change it where '{name}' is from, or change a copy of '{name}'"),
+        let (message, advice) = match self.is_owned(info) {
+            true => (
+                format!("cannot change what the immutable '{name}' holds"),
+                format!("declare `let mut {name} = ...;`"),
+            ),
+            // A mutable name for a part of something else is refused too. A name in single quotes
+            // would get a patch that makes it mutable.
+            false => (
+                format!("cannot change what `{name}` only borrows"),
+                format!("change it where `{name}` is from, or change a copy of `{name}`"),
+            ),
         };
-        let message = format!("cannot change what the immutable '{name}' holds");
         self.error("IMMUTABLE_MUTATION", &f.name, span, message, vec![advice]);
     }
 
