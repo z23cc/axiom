@@ -380,7 +380,7 @@ fn llvm_type(ty: u64) -> str {
 
 // Calls a function of the native runtime. `self_ptr` is 0 without a receiver.
 fn emit_runtime_call(row: u64, self_ptr: u64, args: u64) -> u64
-    uses { State, Methods, CallTmps, Out }
+    uses { State, Methods, AstNodes, CallTmps, Out }
 {
     let params = Methods[row].params;
     let ret = Methods[row].abi_ret;
@@ -400,7 +400,12 @@ fn emit_runtime_call(row: u64, self_ptr: u64, args: u64) -> u64
         t = new_tmp();
     }
     Out.str("call ");
-    Out.str(llvm_type(ret));
+    if is_option_type(ret) {
+        emit_value_type(ret);
+        Out.str(" ");
+    } else {
+        Out.str(llvm_type(ret));
+    }
     Out.str("@");
     Out.str(Methods[row].symbol);
     Out.str("(");
@@ -427,7 +432,7 @@ fn emit_runtime_call(row: u64, self_ptr: u64, args: u64) -> u64
     if ret == 3 {
         return emit_cast("zext i8 ", t, " to i64\n");
     }
-    if ret > 3 {
+    if ret > 3 && !is_option_type(ret) {
         return emit_cast("ptrtoint ptr ", t, " to i64\n");
     }
     t
@@ -584,7 +589,12 @@ fn emit_option_method(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     let ty = AstNodes[nid].f;
-    let option = emit_load_slot(AstNodes[nid].e, ty);
+    let mut option: u64 = 0;
+    if AstNodes[nid].c != 0 {
+        option = emit_expr(AstNodes[nid].c);
+    } else {
+        option = emit_load_slot(AstNodes[nid].e, ty);
+    }
     let tag = extract_member(ty, option, 0);
     if AstNodes[nid].d == 1 {
         return tag;
@@ -782,7 +792,11 @@ fn emit_method_call(nid: u64) -> u64
     }
     let args = emit_args(AstNodes[nid].b);
     if class == 1 {
-        return emit_runtime_call(target, 0, args);
+        let value = emit_runtime_call(target, 0, args);
+        if tbl == 1 {
+            return emit_cast("xor i64 ", value, ", 1\n");
+        }
+        return value;
     }
     if class == 2 {
         let self_ptr = emit_ptr(emit_load_slot(AstNodes[nid].f, 2));
@@ -2137,12 +2151,13 @@ fn emit_runtime_declaration(row: u64)
     Out.str(Methods[row].symbol);
     Out.str("(");
     let params = Methods[row].params;
-    if Methods[row].receiver > 0 {
+    let receiver = Methods[row].receiver == 1 || Methods[row].receiver == 2;
+    if receiver {
         Out.str("ptr");
     }
     let mut i: u64 = 0;
     while i < Str.len(params) {
-        if i > 0 || Methods[row].receiver > 0 {
+        if i > 0 || receiver {
             Out.str(", ");
         }
         if Str.byte_at(params, i) == 115 {
@@ -2153,6 +2168,33 @@ fn emit_runtime_declaration(row: u64)
         i += 1;
     }
     Out.str(")\n");
+}
+
+// The runtime ranges have a length. An end before the start gives one that no str has.
+fn emit_text_methods()
+    uses { Out }
+{
+    Out.str("declare void @axiom_str_index_fault(i64, i64) noreturn\ndeclare i64 @axiom_str_parse_u64(ptr, ptr)\n");
+    Out.str("define internal i64 @ax.str_byte_at(ptr %s, i64 %i) {\n  %n = call i64 @axiom_str_len(ptr %s)\n");
+    Out.str("  %in = icmp ult i64 %i, %n\n  br i1 %in, label %read, label %bad\nbad:\n");
+    Out.str("  call void @axiom_str_index_fault(i64 %i, i64 %n)\n  unreachable\nread:\n");
+    Out.str("  %p = getelementptr inbounds i8, ptr %s, i64 %i\n  %b = load i8, ptr %p\n");
+    Out.str("  %r = zext i8 %b to i64\n  ret i64 %r\n}\n");
+    Out.str("define internal i64 @ax.str_byte_at_or(ptr %s, i64 %i, i64 %d) {\n  %n = call i64 @axiom_str_len(ptr %s)\n");
+    Out.str("  %in = icmp ult i64 %i, %n\n  %b = call i64 @axiom_str_byte_at(ptr %s, i64 %i)\n");
+    Out.str("  %r = select i1 %in, i64 %b, i64 %d\n  ret i64 %r\n}\n");
+    Out.str("define internal i8 @ax.str_slice_eq(ptr %s, i64 %a, i64 %b, ptr %t) {\n  %n = sub i64 %b, %a\n");
+    Out.str("  %r = call i8 @axiom_str_eq_slice(ptr %s, i64 %a, i64 %n, ptr %t)\n  ret i8 %r\n}\n");
+    Out.str("define internal i8 @ax.str_slices_eq(ptr %s, i64 %a, i64 %b, i64 %c, i64 %d) {\n  %n = sub i64 %b, %a\n");
+    Out.str("  %m = sub i64 %d, %c\n  %r = call i8 @axiom_str_slice_eq(ptr %s, i64 %a, i64 %n, i64 %c, i64 %m)\n  ret i8 %r\n}\n");
+    Out.str("define internal { i64, i64 } @ax.str_parse_u64(ptr %s) {\n  %v = alloca i64\n  store i64 0, ptr %v\n");
+    Out.str("  %k = call i64 @axiom_str_parse_u64(ptr %s, ptr %v)\n  %n = load i64, ptr %v\n");
+    Out.str("  %o = insertvalue { i64, i64 } undef, i64 %k, 0\n  %r = insertvalue { i64, i64 } %o, i64 %n, 1\n  ret { i64, i64 } %r\n}\n");
+    Out.str("define internal { i64, i64 } @ax.str_find_byte(ptr %s, i64 %b, i64 %from) {\n");
+    Out.str("  %at = call i64 @axiom_str_find_byte(ptr %s, i64 %b, i64 %from)\n  %found = icmp sge i64 %at, 0\n");
+    Out.str("  %byte = icmp ult i64 %b, 256\n  %both = and i1 %found, %byte\n  %k = zext i1 %both to i64\n");
+    Out.str("  %n = select i1 %both, i64 %at, i64 0\n  %o = insertvalue { i64, i64 } undef, i64 %k, 0\n");
+    Out.str("  %r = insertvalue { i64, i64 } %o, i64 %n, 1\n  ret { i64, i64 } %r\n}\n");
 }
 
 fn emit_get_or(map: str, flag: str, key: str)
@@ -2208,6 +2250,7 @@ fn emit_llvm_prelude()
     Out.str("  %i = phi i64 [ 0, %entry ], [ %j, %put ]\n  %more = icmp ult i64 %i, %n\n  br i1 %more, label %put, label %done\nput:\n");
     Out.str("  %p = getelementptr inbounds i8, ptr %s, i64 %i\n  %b = load i8, ptr %p\n  %c = zext i8 %b to i32\n");
     Out.str("  %r = call i32 @putchar(i32 %c)\n  %j = add i64 %i, 1\n  br label %next\ndone:\n  ret void\n}\n");
+    emit_text_methods();
     emit_get_or("map", "i8", "i64");
     emit_get_or("smap", "i64", "ptr");
     Out.str("@.s1_fmt = private unnamed_addr constant [29 x i8] c\"[Axiom Stage-1 Native] %llu\\0A\\00\"\n");

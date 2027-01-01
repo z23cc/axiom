@@ -906,13 +906,20 @@ fn check_call(nid: u64, tok: u64, fi: u64, args: u64, count: u64, params: u64, p
 fn check_builtin(nid: u64, row: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
+    check_builtin_from(nid, row, AstNodes[nid].b, 0)
+}
+
+// Checks the arguments from `args`, which has the number `first`.
+fn check_builtin_from(nid: u64, row: u64, args: u64, first: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
     let meth = AstNodes[nid].a;
     let params = Methods[row].params;
     if AstNodes[nid].c != Str.len(params) {
         refuse_name(meth, "", " is called with another number of arguments than it has parameters");
     }
-    let mut cur = AstNodes[nid].b;
-    let mut i: u64 = 0;
+    let mut cur = args;
+    let mut i = first;
     while cur != 0 {
         if Str.byte_at(params, i) == 115 {
             check_expr_type(ListItems[cur].node_id, 4);
@@ -929,6 +936,90 @@ fn check_builtin(nid: u64, row: u64) -> u64
     Methods[row].ret
 }
 
+// The row of a method that a str has itself, or the number of rows.
+fn text_method(name: u64) -> u64
+    uses { State, Tokens, Methods }
+{
+    let mut row: u64 = 0;
+    while row < Methods.len() && !(Methods[row].receiver >= 3 && tok_is(name, Methods[row].name)) {
+        row += 1;
+    }
+    row
+}
+
+fn row_of_symbol(symbol: str) -> u64
+    uses { Methods }
+{
+    let mut row: u64 = 0;
+    while !same_text(Methods[row].symbol, symbol) {
+        row += 1;
+    }
+    row
+}
+
+// Gives `s.m(x)` the form of a builtin call with `s` as the first argument, which is checked.
+fn check_text_method(nid: u64, text: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let name = AstNodes[nid].a;
+    let args = AstNodes[nid].b;
+    let mut row = text_method(name);
+    if row == Methods.len() {
+        refuse_name(name, "method ", " of a str is not in the self-hosted subset");
+    }
+    let head = append_item(0, text);
+    ListItems[head].next = args;
+    AstNodes[nid].kind = 7;
+    AstNodes[nid].b = head;
+    AstNodes[nid].c += 1;
+    AstNodes[nid].d = 1;
+    AstNodes[nid].f = 0;
+    let ret = check_builtin_from(nid, row, args, 1);
+    if tok_is(name, "byte_at_or") {
+        let index = ListItems[args].node_id;
+        let other = ListItems[ListItems[args].next].node_id;
+        if AstNodes[other].kind == 1 && AstNodes[other].a == 0 {
+            // The same call as `Str.byte_at`.
+            row = row_of_symbol("axiom_str_byte_at");
+            ListItems[head].next = append_item(0, index);
+            AstNodes[nid].c = 2;
+            AstNodes[nid].e = row;
+        }
+    }
+    ret
+}
+
+// `s == t` is the same call as `Str.eq(s, t)`, so nothing else has to know an operator on str.
+fn compare_texts(nid: u64)
+    uses { Methods, AstNodes, ListItems }
+{
+    let op = AstNodes[nid].a;
+    let args = append_item(0, AstNodes[nid].b);
+    let _rhs = append_item(args, AstNodes[nid].c);
+    AstNodes[nid].kind = 7;
+    AstNodes[nid].a = AstNodes[nid].tok;
+    AstNodes[nid].b = args;
+    AstNodes[nid].c = 2;
+    AstNodes[nid].d = 1;
+    AstNodes[nid].e = row_of_symbol("axiom_str_eq");
+    AstNodes[nid].f = op - 60;
+}
+
+// The receiver is not a variable: a call, a table cell, a literal or another method.
+fn check_value_method(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let value = AstNodes[nid].d;
+    let ty = check_expr(value);
+    if ty == 4 {
+        return check_text_method(nid, value);
+    }
+    if !is_option_type(ty) {
+        refuse_name(AstNodes[nid].a, "method ", " of a value of this type is not in the self-hosted subset");
+    }
+    check_option_method(nid, ty, value, 0)
+}
+
 fn find_method(nid: u64, recv: str, of_variable: bool) -> u64
     uses { State, LoadedMods, Tokens, Methods, AstNodes, Io, Out, Console }
 {
@@ -937,7 +1028,7 @@ fn find_method(nid: u64, recv: str, of_variable: bool) -> u64
         if tok_is(AstNodes[nid].a, Methods[row].name)
             && Str.len(recv) == Str.len(Methods[row].recv)
             && Str.eq_slice(recv, 0, Str.len(recv), Methods[row].recv)
-            && (Methods[row].receiver > 0) == of_variable
+            && (Methods[row].receiver == 1 || Methods[row].receiver == 2) == of_variable && Methods[row].receiver != 4
         {
             return row;
         }
@@ -1065,7 +1156,13 @@ fn check_lent_method(nid: u64, sy: u64, ty: u64) -> u64
         return check_result_method(nid, sy);
     }
     if is_option_type(ty) && SymTab[sy].result_variant == 0 {
-        return check_option_method(nid, sy);
+        return check_option_method(nid, ty, 0, SymTab[sy].slot);
+    }
+    if ty == 4 && method_lookup(4, AstNodes[nid].a) == 0 {
+        let text = new_node(2, AstNodes[nid].tok, 0, 0, 0);
+        AstNodes[text].e = SymTab[sy].slot;
+        AstNodes[text].ty = 4;
+        return check_text_method(nid, text);
     }
     if ty == 5 || is_container(ty) {
         AstNodes[nid].d = 2;
@@ -1237,7 +1334,8 @@ fn check_method(nid: u64) -> u64
         }
     }
     let row_count = State[0].pure_ctx == 1 && sy1 == 0 && item_of(tok, 12) != 0 && tok_is(AstNodes[nid].a, "len");
-    if State[0].pure_ctx != 0 && AstNodes[nid].kind == 7 && !row_count {
+    let text = sy1 != 0 && SymTab[sy1 - 1].ty == 4 && (tok_is(AstNodes[nid].a, "len") || tok_is(AstNodes[nid].a, "byte_at"));
+    if State[0].pure_ctx != 0 && AstNodes[nid].kind == 7 && !row_count && !text {
         refuse(tok, "expected `len`, `get` or `contains` on a Vec<u64> in a contract or range query");
     }
     if sy1 != 0 {
@@ -1692,8 +1790,11 @@ fn check_operator(nid: u64) -> u64
     if has_payloads(l) {
         refuse(AstNodes[lhs].tok, "comparing enums with fields is not in the self-hosted subset");
     }
-    if (l == 3 || is_enum_type(l)) && (op == 60 || op == 61) {
+    if (l == 3 || l == 4 || is_enum_type(l)) && (op == 60 || op == 61) {
         check_expr_type(rhs, l);
+        if l == 4 {
+            compare_texts(nid);
+        }
         return 3;
     }
     if l != 2 && l != 7 && !is_key_type(l) {
@@ -1940,6 +2041,9 @@ fn check_buffer_method(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     let ty = check_expr_at(AstNodes[nid].d, 3);
+    if ty == 4 {
+        return check_text_method(nid, AstNodes[nid].d);
+    }
     if !is_container(ty) {
         refuse_name(AstNodes[nid].a, "method ", " of a field is not in the self-hosted subset");
     }
@@ -1971,11 +2075,11 @@ fn check_variant_literal(nid: u64) -> u64
     ty
 }
 
-fn check_option_method(nid: u64, sy: u64) -> u64
+// The Option is `value`, or the variable in `slot` if that is 0.
+fn check_option_method(nid: u64, ty: u64, value: u64, slot: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     let meth = AstNodes[nid].a;
-    let ty = SymTab[sy].ty;
     let mut count: u64 = 0;
     if tok_is(meth, "is_some") {
         AstNodes[nid].d = 1;
@@ -1991,7 +2095,8 @@ fn check_option_method(nid: u64, sy: u64) -> u64
         refuse_name(meth, "", " is called with another number of arguments than it has parameters");
     }
     AstNodes[nid].kind = 213;
-    AstNodes[nid].e = SymTab[sy].slot;
+    AstNodes[nid].c = value;
+    AstNodes[nid].e = slot;
     AstNodes[nid].f = ty;
     if count == 0 {
         return 3;
@@ -2377,6 +2482,9 @@ fn expr_type(nid: u64) -> u64
     }
     if k == 181 {
         return check_buffer_method(nid);
+    }
+    if k == 222 {
+        return check_value_method(nid);
     }
     if k == 8 {
         return check_column(nid, AstNodes[nid].a);

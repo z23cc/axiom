@@ -469,7 +469,7 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (3, p("", "if 1 { return 1; } 2"), "t:4:6: expected bool, found u64"),
         (3, p("", "true"), "t:4:3: expected u64, found bool"),
         (3, p("", "if true { return 1; }"), "t:3:4: `main` can end without a result"),
-        (3, p("", "if \"a\" == \"a\" { return 1; } 2"), "t:4:7: expected u64 or i64"),
+        (3, p("", "if \"a\" < \"a\" { return 1; } 2"), "t:4:7: expected u64 or i64"),
         (3, p("fn f() -> u64 { 1 }\nfn f() -> u64 { 2 }", "1"), "t:3:4: `f` is defined twice"),
         (3, p("", "let x = 1; x = 2; x"), "cannot mutate immutable binding `x`"),
         (3, p("fn f(x: u64) -> u64 { x = 2; x }", "1"), "cannot mutate immutable binding `x`"),
