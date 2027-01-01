@@ -900,6 +900,10 @@ fn expr_at(e: &Expr, level: usize) -> String {
                 .iter()
                 .map(|x| format!("{}{}", x.mode.prefix(), expr_at(&x.expr, level)))
                 .collect();
+            if receiver == crate::verify::builtins::TEXT {
+                let text = receiver_at(&args[0].expr, level);
+                return format!("{text}.{method}({})", a[1..].join(", "));
+            }
             format!("{}.{}({})", generic_source(receiver), method, a.join(", "))
         }
         Expr::MethodCallExpr {

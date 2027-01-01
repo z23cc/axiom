@@ -201,6 +201,7 @@ _Noreturn void axiom_fault(int fault) {
     case 6: ax_fault(102, "assertion failed");
     case 7: ax_fault(102, "declared failure");
     case 9: ax_fault(102, "JsonDoc is no longer live");
+    case 10: ax_fault(102, "str index out of bounds");
     default: ax_fault(102, "Vec index out of bounds, or the key is not in the map");
     }
 }

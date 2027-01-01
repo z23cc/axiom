@@ -1,6 +1,7 @@
 use super::text::{arg_text, part_of};
 use super::*;
 use crate::check::{parse_channel_elem_ty, parse_map_kv_tys};
+use crate::verify::builtins::TEXT;
 use std::io::Write;
 
 /// `axiom_map_with_capacity` stores 16 bytes for each entry, and takes memory for at most 2^25 of
@@ -155,6 +156,9 @@ impl<'a> Interpreter<'a> {
             && let Some(value) = self.world.call_str(method, &eval_args)?
         {
             return Ok(value);
+        }
+        if receiver == TEXT {
+            return self.world.call_text(method, &eval_args);
         }
         if receiver == "Tensor"
             && let Some(value) = self.make_tensor(method, &eval_args)?

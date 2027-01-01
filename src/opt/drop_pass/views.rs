@@ -1,6 +1,7 @@
 //! Owners that something outside of their block still reads when the block ends.
 
 use super::*;
+use crate::verify::builtins::is_text_module;
 
 /// The owners in `blk` that a value outside of it can point into: the text of a `StrBuf`
 /// (`o = b.as_str()`), or a container in a struct (`k = p.v`). They cannot be dropped with the
@@ -73,7 +74,7 @@ impl Views<'_> {
             // The other functions of `Str` make new text.
             Expr::MethodCall {
                 receiver, method, ..
-            } if receiver == "Str" && method != "replace" => {}
+            } if is_text_module(receiver) && method != "replace" => {}
             Expr::MethodCall {
                 receiver,
                 args,

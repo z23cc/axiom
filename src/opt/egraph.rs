@@ -861,8 +861,10 @@ fn is_readonly_method(method: &str) -> bool {
             | "starts_with"
             | "ends_with"
             | "byte_at"
+            | "byte_at_or"
             | "eq_slice"
             | "slice_eq"
+            | "slices_eq"
     )
 }
 
@@ -1034,7 +1036,8 @@ pub(crate) trait MutatedVars {
     }
 
     fn method_called(&mut self, receiver: &str, method: &str) {
-        let is_module = matches!(receiver, "Str" | "Vec" | "Map" | "StrMap" | "StrBuf");
+        let is_module = crate::verify::builtins::is_text_module(receiver)
+            || matches!(receiver, "Vec" | "Map" | "StrMap" | "StrBuf");
         if matches!(method, "set" | "set_unchecked") {
             self.element_set(receiver);
         } else if method == "push" {

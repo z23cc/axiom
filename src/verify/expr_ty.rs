@@ -1666,7 +1666,7 @@ impl<'e> Typer<'_, 'e> {
             }));
         }
         if let Some(ty) = builtin_method_ty(receiver, method) {
-            if receiver != "Str" {
+            if !super::builtins::is_text_module(receiver) {
                 return Some(ty);
             }
             let gets: Vec<_> = args.iter().filter_map(|a| self.expr(&a.expr)).collect();
