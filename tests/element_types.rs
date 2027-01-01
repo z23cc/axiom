@@ -53,7 +53,7 @@ fn an_untyped_vector_holds_only_words() {
             let out = refused(&source, "TYPE_MISMATCH");
             assert!(out.contains("a `Vec` holds u64, found "), "{out}");
             assert!(
-                out.contains(&format!("`let mut v = Vec<{ty}>.new();`")),
+                out.contains(&format!("`let mut v: Vec<{ty}> = [];`")),
                 "{out}"
             );
         }
