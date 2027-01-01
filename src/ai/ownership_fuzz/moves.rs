@@ -11,7 +11,7 @@ fn mk(n: u64) -> Vec<u64> { [n, n + 1, n + 2] }
 fn mks(n: u64) -> Vec<str> { [f"a{n}", "bc"] }
 fn mkh(n: u64) -> H { new H { v: mk(n), k: n } }
 fn mkq(n: u64) -> Q { if n % 3 == 0 { Q.B } else if n % 3 == 1 { new Q.N { n } } else { new Q.A { v: mk(n) } } }
-fn ofq(q: Q) -> u64 { match q { Q.A as p => p.v.len() + p.v.get(0), Q.N as p => p.n, Q.B => 5 } }
+fn ofq(q: Q) -> u64 { match q { Q.A as p => p.v.len() + p.v[0], Q.N as p => p.n, Q.B => 5 } }
 fn eat(take v: Vec<u64>) -> u64 { v.len() + v[0] }
 fn eath(take h: H) -> u64 { h.v.len() + h.k }
 "#;
@@ -253,7 +253,7 @@ impl Generator<'_> {
             3 => {
                 if let Some(h) = self.any(Kind::Struct) {
                     self.seen.insert("container in a struct");
-                    return format!("t += {0}.v.get(1) + {0}.k;", h.name);
+                    return format!("t += {0}.v[1] + {0}.k;", h.name);
                 }
             }
             4 => {
@@ -647,7 +647,7 @@ impl Generator<'_> {
                 };
                 self.seen.insert("send");
                 format!(
-                    "ch.send({sent}); t += match ch.recv() {{ Q.A as p => p.v.get(0), Q.N as p => p.n, Q.B => {} }};",
+                    "ch.send({sent}); t += match ch.recv() {{ Q.A as p => p.v[0], Q.N as p => p.n, Q.B => {} }};",
                     self.num()
                 )
             }

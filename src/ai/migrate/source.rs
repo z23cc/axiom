@@ -827,6 +827,8 @@ impl Parser {
         if let Some(value) = &mut body.value {
             self.unify(value, ret)?;
             body.text.push_str(&format!("    {}\n", value.text));
+        } else {
+            body.text = without_last_return(body.text);
         }
         let changed: String = self.vars[first..first + params.len()]
             .iter()
@@ -1968,6 +1970,22 @@ impl Parser {
     }
 }
 
+/// The body of a function with its value at the end for a last `return value;`.
+fn without_last_return(text: String) -> String {
+    let (before, last) = match text.trim_end().rsplit_once('\n') {
+        Some((before, last)) => (format!("{before}\n"), last),
+        None => (String::new(), text.trim_end()),
+    };
+    let value = last
+        .strip_prefix("    return")
+        .and_then(|end| end.strip_suffix(';'));
+    match value {
+        Some("") => before,
+        Some(value) => format!("{before}    {}\n", value.trim_start()),
+        None => text,
+    }
+}
+
 /// `x = value;`, or `x += y;` for a value `(x + y)`. `y` is one operand, so it has no space outside
 /// its brackets.
 fn assignment(name: &str, value: &str) -> String {
@@ -1979,7 +1997,12 @@ fn assignment(name: &str, value: &str) -> String {
                 .strip_prefix(' ')
         })
         .and_then(|text| text.split_once(' '))
-        .filter(|(op, _)| matches!(*op, "+" | "-" | "*" | "/" | "+%"));
+        .filter(|(op, _)| {
+            let ops = [
+                "+", "-", "*", "/", "%", "+%", "-%", "*%", "&", "|", "^", "<<", ">>",
+            ];
+            ops.contains(op)
+        });
     let Some((op, operand)) = change else {
         return format!("{name} = {value};");
     };

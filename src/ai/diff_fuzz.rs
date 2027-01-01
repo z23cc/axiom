@@ -355,7 +355,7 @@ fn gen_signed_i64_diamond(rng: &mut Rng, idx: usize) -> String {
                     delta = -(x % {d}) + (y / {d});\n\
                 }}\n\
                 x +%= delta;\n\
-                y = y -% ((delta -% bias) >> {shift});\n\
+                y -%= (delta -% bias) >> {shift};\n\
                 i += 1;\n\
             }}\n\
             x *% 3 -% y\n\
