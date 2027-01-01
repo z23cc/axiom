@@ -180,7 +180,7 @@ AX
         expect 2 'Needs Tier 2 Sim' "$AXIOM" check "$out/proof.ax"
         expect 0 'Tier 0 Safety' "$AXIOM" check "$out/scalar.ax"
     fi
-    expect 3 "\`$jump\` outside of \`while\`" "$compiler" --llvm "$out/outside.ax" "$out/rejected"
+    expect 3 "\`$jump\` outside of a loop" "$compiler" --llvm "$out/outside.ax" "$out/rejected"
     expect 2 "expected \`;\`" "$compiler" --llvm "$out/missing.ax" "$out/rejected"
     expect 3 'no path reaches' "$compiler" --llvm "$out/dead.ax" "$out/rejected"
     unproven="UNPROVEN \`main\`: the self-hosted prover cannot use \`$jump\`"
