@@ -384,6 +384,16 @@ fn parse_primary() -> u64
         let _rp = expect(31, "`)`");
         return new_node(175, tok, inner, 0, 0);
     }
+    if k == 200 {
+        let tok = bump();
+        if State[0].pure_ctx != 1 {
+            refuse(tok, "`old` is only in the self-hosted subset inside of `ensures`");
+        }
+        let _lp = expect(30, "`(`");
+        let inner = parse_expr();
+        let _rp = expect(31, "`)`");
+        return new_node(200, tok, inner, 0, 0);
+    }
     if k == 94 {
         let tok = bump();
         let _dc = expect(95, "`declassify` after `audit`");
@@ -1318,6 +1328,18 @@ fn parse_conditions() -> u64
     head
 }
 
+fn refuse_old(from: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
+{
+    let mut i = from;
+    while i < AstNodes.len() {
+        if AstNodes[i].kind == 200 {
+            refuse(AstNodes[i].tok, "`old` is only in the self-hosted subset inside of `ensures`");
+        }
+        i += 1;
+    }
+}
+
 // A leading if is parsed as a statement until both arms and the end of
 // the function are known. Only single-expression arms can supply a value.
 fn arm_value(blk: u64) -> u64
@@ -1413,7 +1435,9 @@ fn parse_block(fn_ret: u64) -> u64
             let cond = parse_expr();
             let mut inv: u64 = 0;
             if eat(28) {
+                let contract = AstNodes.len();
                 inv = parse_conditions();
+                refuse_old(contract);
                 if inv == 0 {
                     refuse(tok, "expected a nonempty `invariant`");
                 }
@@ -2024,8 +2048,10 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
                     refuse(clause, "every `ensures` of a function must give the result the same name");
                 }
             }
+            let contract = AstNodes.len();
             let conditions = parse_conditions();
             if k == 14 {
+                refuse_old(contract);
                 seen_req = true;
                 req_head = conditions;
             } else if conditions != 0 {

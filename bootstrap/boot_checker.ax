@@ -414,6 +414,41 @@ fn borrowed_vector(sy: u64) -> bool
     SymTab[sy].slot < Fns[State[0].fn_id].param_count && Tokens[SymTab[sy].name_tok - 1].kind != 93
 }
 
+// A contract can name only the parameters and the result.
+fn contract_vector(sy: u64) -> bool
+    uses { State, Fns, SymTab }
+{
+    let fi = State[0].fn_id;
+    SymTab[sy].slot < Fns[fi].param_count || (Fns[fi].ens_tok != 0 && SymTab[sy].name_tok == Fns[fi].ens_tok)
+}
+
+// The result did not exist at the start of the function, so `old` hides its name.
+fn check_old(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let fi = State[0].fn_id;
+    let binder = State[0].sym_start + Fns[fi].param_count;
+    let mut p = Fns[fi].param_head;
+    let mut slot: u64 = 0;
+    while p != 0 {
+        if vector_mode(p) != 0 {
+            let item = ListItems.len();
+            let _s = ListItems.insert(slot, AstNodes[nid].b);
+            AstNodes[nid].b = item;
+        }
+        slot += 1;
+        p = Params[p].next;
+    }
+    if Fns[fi].ens_tok == 0 {
+        return check_expr(AstNodes[nid].a);
+    }
+    let active = SymTab[binder].active;
+    SymTab[binder].active = 0;
+    let ty = check_expr(AstNodes[nid].a);
+    SymTab[binder].active = active;
+    ty
+}
+
 fn check_vector_result(nid: u64)
     uses { State, LoadedMods, Tokens, AstNodes, Fns, SymTab, Io, Out, Console }
 {
@@ -756,6 +791,22 @@ fn check_impl_call(nid: u64, ty: u64, sy1: u64) -> u64
     check_call(nid, name, fi, AstNodes[nid].b, AstNodes[nid].c, params, count)
 }
 
+// The prover has a meaning for these methods of a Vec<u64>, but not for those of a Map.
+fn mark_vector_method(nid: u64)
+    uses { State, Tokens, AstNodes }
+{
+    let meth = AstNodes[nid].a;
+    if tok_is(meth, "len") {
+        AstNodes[nid].kind = 100;
+    } else if tok_is(meth, "get") {
+        AstNodes[nid].kind = 101;
+    } else if tok_is(meth, "contains") {
+        AstNodes[nid].kind = 112;
+    } else if tok_is(meth, "set") {
+        AstNodes[nid].kind = 253;
+    }
+}
+
 fn check_variable_method(nid: u64, sy: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
@@ -775,8 +826,8 @@ fn check_variable_method(nid: u64, sy: u64) -> u64
         let ret = check_builtin(nid, row);
         // The receiver is read after the arguments.
         check_vector_live(tok, sy);
-        if ty == 5 && tok_is(AstNodes[nid].a, "set") {
-            AstNodes[nid].kind = 253;
+        if ty == 5 {
+            mark_vector_method(nid);
         }
         return ret;
     }
@@ -931,7 +982,7 @@ fn check_method(nid: u64) -> u64
 {
     let tok = AstNodes[nid].tok;
     let sy1 = sym_lookup(tok);
-    if sy1 != 0 && SymTab[sy1 - 1].ty == 5 && SymTab[sy1 - 1].slot < Fns[State[0].fn_id].param_count {
+    if sy1 != 0 && SymTab[sy1 - 1].ty == 5 && contract_vector(sy1 - 1) {
         let meth = AstNodes[nid].a;
         if tok_is(meth, "len") {
             AstNodes[nid].kind = 100;
@@ -1383,6 +1434,9 @@ fn check_pure(nid: u64)
     if (ctx == 1 || ctx == 3) && k == 32 && AstNodes[AstNodes[nid].a].kind == 1 {
         return;
     }
+    if (ctx == 1 || ctx == 3) && k == 200 {
+        return;
+    }
     if ctx == 1 && (k == 110 || k == 111 || k == 123 || k == 43 || k == 152 || k == 193) {
         return;
     }
@@ -1760,6 +1814,9 @@ fn expr_type(nid: u64) -> u64
         check_expr_type(AstNodes[nid].a, 3);
         return 3;
     }
+    if k == 200 {
+        return check_old(nid);
+    }
     if k == 110 || k == 111 {
         let outer = State[0].pure_ctx;
         State[0].pure_ctx = 3;
@@ -1968,7 +2025,7 @@ fn expr_type(nid: u64) -> u64
     }
     if k == 22 {
         check_type(tok, SymTab[sy].ty, 5);
-        if SymTab[sy].slot < Fns[State[0].fn_id].param_count {
+        if contract_vector(sy) {
             AstNodes[nid].kind = 113;
         } else if State[0].pure_ctx != 0 {
             refuse(tok, "only Vec<u64> parameters can be indexed in a contract or range query");
