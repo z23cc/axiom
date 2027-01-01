@@ -911,11 +911,17 @@ impl<'a> SsaLowering<'a> {
         }
         if !index.typestates.is_empty() {
             let is_enum = |name: &str| index.typestates.contains_key(name);
-            let sizes = index.fns.iter().filter_map(|(&name, f)| {
-                let size = opened_size(f, is_enum)?;
-                Some((name, size))
+            let fns = module.items.iter().filter_map(|item| match item {
+                Item::Fn(f) => Some(f),
+                _ => None,
             });
-            index.opened = sizes.collect();
+            // The last of several functions with one name counts, as in `fns`.
+            let sizes = fns.map(|f| (f.name.as_str(), opened_size(f, is_enum)));
+            let last: BTreeMap<_, _> = sizes.collect();
+            let opened = last
+                .into_iter()
+                .filter_map(|(name, size)| Some((name, size?)));
+            index.opened = opened.collect();
         }
         index
     }

@@ -12,7 +12,8 @@ const MAX_GROWTH: usize = 1024;
 struct Shape {
     /// The type and the variant of each field, after the tag.
     fields: Vec<(TypeExpr, SsaType, usize)>,
-    /// Where the fields of each variant start.
+    /// Where the fields of each variant start. Variants with the same fields can stand for each
+    /// other in a pattern with `|`, so they have them in common.
     starts: Vec<usize>,
 }
 
@@ -23,7 +24,16 @@ impl Shape {
             fields: Vec::new(),
             starts: Vec::new(),
         };
+        let layout = |variant: &StateVariant| -> Vec<_> {
+            let fields = variant.fields.iter();
+            fields.map(|f| (f.name.clone(), unwrap_ty(&f.ty))).collect()
+        };
         for (nth, variant) in def.variants.iter().enumerate() {
+            let mut before = def.variants[..nth].iter();
+            if let Some(same) = before.position(|other| layout(other) == layout(variant)) {
+                shape.starts.push(shape.starts[same]);
+                continue;
+            }
             shape.starts.push(shape.fields.len());
             for field in &variant.fields {
                 let ty = unwrap_ty(&field.ty);
@@ -35,6 +45,30 @@ impl Shape {
             }
         }
         (shape.fields.len() <= 4).then_some(shape)
+    }
+}
+
+/// A table by value. The ids are dense, and hashing them took most of the time of this pass.
+struct Ids<T>(Vec<Option<T>>);
+
+impl<T> Ids<T> {
+    fn of(ssa: &SsaFn) -> Self {
+        Ids(std::iter::repeat_with(|| None).take(ssa.next_val).collect())
+    }
+
+    fn get(&self, id: &ValueId) -> Option<&T> {
+        self.0.get(*id)?.as_ref()
+    }
+
+    fn contains_key(&self, id: &ValueId) -> bool {
+        self.get(id).is_some()
+    }
+
+    fn insert(&mut self, id: ValueId, val: T) -> Option<T> {
+        if self.0.len() <= id {
+            self.0.resize_with(id + 1, || None);
+        }
+        self.0[id].replace(val)
     }
 }
 
@@ -93,8 +127,8 @@ pub(super) fn split(ssa: &mut SsaFn, module: &SsaLowering) -> BTreeMap<ValueId, 
     }
 
     // A value of an enum under another type is the same value.
-    let mut values: HashMap<ValueId, &str> = HashMap::new();
-    let mut origin: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut values: Ids<&str> = Ids::of(ssa);
+    let mut origin: Ids<ValueId> = Ids::of(ssa);
     let mut order = ssa.compute_rpo();
     let reached: HashSet<BlockId> = order.iter().copied().collect();
     order.extend((0..ssa.blocks.len()).filter(|id| !reached.contains(id)));
@@ -115,7 +149,7 @@ pub(super) fn split(ssa: &mut SsaFn, module: &SsaLowering) -> BTreeMap<ValueId, 
     let root = |val: ValueId| origin.get(&val).copied().unwrap_or(val);
 
     // A slot is split if nothing needs its value or its address as a whole.
-    let mut loads: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut loads: Ids<ValueId> = Ids::of(ssa);
     for inst in insts() {
         if let SsaOp::Load { ptr, .. } = inst.op
             && slots.contains_key(&ptr)
@@ -216,7 +250,7 @@ pub(super) fn split(ssa: &mut SsaFn, module: &SsaLowering) -> BTreeMap<ValueId, 
 
     // What the rest needs to know of the old instructions.
     enum Value {
-        Variant(usize, Vec<ValueId>),
+        Variant(usize, Vec<(ValueId, Option<SsaType>)>),
         Loaded(ValueId),
         /// The value that no arm of a `match` gives.
         Zero,
@@ -224,14 +258,18 @@ pub(super) fn split(ssa: &mut SsaFn, module: &SsaLowering) -> BTreeMap<ValueId, 
     }
     let zeros = insts().filter(|inst| matches!(inst.op, SsaOp::ConstInt(0)));
     let zeros: HashSet<ValueId> = zeros.map(|inst| inst.id).collect();
-    let mut known: HashMap<ValueId, Value> = HashMap::new();
+    let types = ssa.value_types_map();
+    let mut known: Ids<Value> = Ids::of(ssa);
     for inst in insts().filter(|inst| values.contains_key(&inst.id)) {
         let value = match &inst.op {
             SsaOp::VariantInit {
                 variant_idx,
                 fields,
                 ..
-            } => Value::Variant(*variant_idx, fields.clone()),
+            } => {
+                let typed = |&val: &ValueId| (val, types[val].cloned());
+                Value::Variant(*variant_idx, fields.iter().map(typed).collect())
+            }
             SsaOp::Load { ptr, .. } if slots.contains_key(ptr) && !whole.contains(ptr) => {
                 Value::Loaded(*ptr)
             }
@@ -246,11 +284,6 @@ pub(super) fn split(ssa: &mut SsaFn, module: &SsaLowering) -> BTreeMap<ValueId, 
         };
         known.insert(inst.id, value);
     }
-    let types: HashMap<ValueId, SsaType> = (ssa.value_types())
-        .map(|(id, ty)| (id, ty.clone()))
-        .collect();
-    let origin = origin.clone();
-    let root = |val: ValueId| origin.get(&val).copied().unwrap_or(val);
     slots.retain(|slot, _| !whole.contains(slot));
     let tag_ty = (TypeExpr::U64, SsaType::U64);
     let type_of = |name: &str, piece: usize| {
@@ -323,7 +356,7 @@ pub(super) fn split(ssa: &mut SsaFn, module: &SsaLowering) -> BTreeMap<ValueId, 
                 for (&(_, piece), &to) in slot_pieces.range((ptr, 0)..=(ptr, usize::MAX)) {
                     let (ty, ssa_ty) = type_of(name, piece);
                     let shape = shapes[name].as_ref().expect("a split enum has a shape");
-                    let part = match &known[&val] {
+                    let part = match known.get(&val).expect("a value of the enum") {
                         Value::Loaded(_) => loaded[&(val, piece)],
                         Value::Other => {
                             let op = match piece.checked_sub(1) {
@@ -348,13 +381,11 @@ pub(super) fn split(ssa: &mut SsaFn, module: &SsaLowering) -> BTreeMap<ValueId, 
                         }
                         Value::Variant(variant, fields) => {
                             let field = piece.checked_sub(1);
-                            let given = field
-                                .filter(|&field| shape.fields[field].2 == *variant)
-                                .map(|field| fields[field - shape.starts[*variant]]);
+                            let given = field.and_then(|field| {
+                                fields.get(field.checked_sub(shape.starts[*variant])?)
+                            });
                             match given {
-                                Some(field) => {
-                                    typed(ssa, &types, field, ty, ssa_ty, span, &mut new)
-                                }
+                                Some(field) => typed(ssa, field, ty, ssa_ty, span, &mut new),
                                 None if piece == 0 => {
                                     constant(ssa, &ty, ssa_ty, *variant, span, &mut new)
                                 }
@@ -384,8 +415,8 @@ pub(super) fn split(ssa: &mut SsaFn, module: &SsaLowering) -> BTreeMap<ValueId, 
                         } = &item.op
                             && variant_idx == variant
                         {
-                            let val = fields[*field_idx];
-                            item.op = if types.get(&val) == Some(&item.ty) {
+                            let (val, ty) = fields[*field_idx].clone();
+                            item.op = if ty.as_ref() == Some(&item.ty) {
                                 SsaOp::Copy(val)
                             } else {
                                 let to_ty = unwrap_ty(field_ty);
@@ -441,14 +472,14 @@ fn constant(
 /// `val` as a value of the type of its slot.
 fn typed(
     ssa: &mut SsaFn,
-    types: &HashMap<ValueId, SsaType>,
-    val: ValueId,
+    (val, has_ty): &(ValueId, Option<SsaType>),
     to_ty: TypeExpr,
     ssa_ty: SsaType,
     span: Span,
     out: &mut Vec<SsaInst>,
 ) -> ValueId {
-    if types.get(&val) == Some(&ssa_ty) {
+    let val = *val;
+    if has_ty.as_ref() == Some(&ssa_ty) {
         return val;
     }
     let made = inst(ssa, ssa_ty, SsaOp::Coerce { val, to_ty }, span);
@@ -499,6 +530,7 @@ fn thread_known_tags(
         })
     };
     // The way from such a block to its test is part of it.
+    let mut joined = false;
     for id in 0..ssa.blocks.len() {
         if ssa.blocks[id].preds.len() < 2 || !reads_tag(&ssa.blocks[id]) {
             continue;
@@ -513,9 +545,19 @@ fn thread_known_tags(
             ssa.blocks[id].insts.append(&mut insts);
             ssa.blocks[id].term = ssa.blocks[next].term;
             ssa.blocks[next].term = Terminator::Unreachable;
-            ssa.rebuild_cfg_edges();
-            ssa.compute_dominators();
+            for after in std::mem::take(&mut ssa.blocks[next].succs) {
+                for pred in &mut ssa.blocks[after].preds {
+                    if *pred == next {
+                        *pred = id;
+                    }
+                }
+            }
+            joined = true;
         }
+    }
+    if joined {
+        ssa.rebuild_cfg_edges();
+        ssa.compute_dominators();
     }
     let fits = |bb: &&BasicBlock| {
         bb.preds.len() >= 2
@@ -531,7 +573,7 @@ fn thread_known_tags(
     }
 
     // A value of such a block goes to other blocks through a slot, for it gets several definitions.
-    let mut home: HashMap<ValueId, (BlockId, SsaType)> = HashMap::new();
+    let mut home: Ids<(BlockId, SsaType)> = Ids::of(ssa);
     let mut moved = Vec::new();
     for &id in &joins {
         for inst in &ssa.blocks[id].insts {
@@ -577,7 +619,7 @@ fn thread_known_tags(
         });
     }
     leaving.retain(|_, (id, _)| joins.contains(id));
-    let mut via: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut via: Ids<ValueId> = Ids::of(ssa);
     for (&val, (_, ty)) in &leaving {
         let slot = slot_of(ssa, ty.to_type_expr(), Span::default());
         new_slots.insert(slot.id, ty.clone());
@@ -589,31 +631,42 @@ fn thread_known_tags(
         let mut new = Vec::with_capacity(old.len());
         let is_join = joins.contains(&block);
         let mut here: HashMap<ValueId, ValueId> = HashMap::new();
+        // The value as this block has it, if that is another one.
         let mut load = |ssa: &mut SsaFn, val: ValueId, span: Span, new: &mut Vec<SsaInst>| {
+            if !via.contains_key(&val) {
+                return None;
+            }
             if let Some((id, ty)) = leaving.get(&val)
                 && *id != block
                 && !here.contains_key(&val)
             {
                 let op = SsaOp::Load {
-                    ptr: via[&val],
+                    ptr: *via.get(&val)?,
                     ty: ty.to_type_expr(),
                 };
                 let read = inst(ssa, ty.clone(), op, span);
                 here.insert(val, read.id);
                 new.push(read);
             }
-            here.get(&val).copied().unwrap_or(val)
+            here.get(&val).copied()
         };
         for mut item in old {
             if is_join && matches!(item.op, SsaOp::Alloca(_)) {
                 moved.push(item);
                 continue;
             }
-            let mut map = HashMap::new();
-            for val in item.op.operands() {
-                map.insert(val, load(ssa, val, item.span, &mut new));
+            let mut is_moved = false;
+            item.op
+                .visit_operands(|val| is_moved |= via.contains_key(&val));
+            if is_moved {
+                let mut map = HashMap::new();
+                for val in item.op.operands() {
+                    if let Some(here) = load(ssa, val, item.span, &mut new) {
+                        map.insert(val, here);
+                    }
+                }
+                item.op.remap_operands(&map);
             }
-            item.op.remap_operands(&map);
             let (id, span) = (item.id, item.span);
             new.push(item);
             if let Some(&ptr) = via.get(&id) {
@@ -627,7 +680,7 @@ fn thread_known_tags(
         }
         let mut term = ssa.blocks[block].term;
         if let Terminator::Branch { cond: val, .. } | Terminator::Return(Some(val)) = &mut term {
-            *val = load(ssa, *val, Span::default(), &mut new);
+            *val = load(ssa, *val, Span::default(), &mut new).unwrap_or(*val);
         }
         ssa.blocks[block].term = term;
         ssa.blocks[block].insts = new;
@@ -640,7 +693,7 @@ fn thread_known_tags(
         Int(i128),
         Bool(bool),
     }
-    let mut consts: HashMap<ValueId, Const> = HashMap::new();
+    let mut consts: Ids<Const> = Ids::of(ssa);
     for inst in ssa.blocks.iter().flat_map(|bb| &bb.insts) {
         match inst.op {
             SsaOp::ConstInt(n) => consts.insert(inst.id, Const::Int(n)),

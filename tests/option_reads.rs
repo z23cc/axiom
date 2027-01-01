@@ -234,7 +234,7 @@ fn main() -> u64 { let v = [1]; v.get(0); 1 }";
 #[test]
 fn a_small_function_on_an_enum_does_the_same_inside_its_caller() {
     let items = "struct P { a: u64, b: f64 }
-enum E { N { n: u64 }, F { f: f64, s: str }, C }
+enum E { C, N { n: u64 }, F { f: f64, s: str } }
 fn at(v: Vec<u64>, want: u64) -> Option<u64> {
     let mut i = 0;
     while true {
