@@ -1,6 +1,6 @@
 //! Type expression parsing (`u64`, `Key<T>`, `Secret<O, T>`, `Tainted<T>`, generics, unions).
 
-use super::{ParseError, Parser};
+use super::{ParseError, Parser, spellings};
 use crate::ast::*;
 use crate::lexer::TokenKind;
 
@@ -20,6 +20,20 @@ impl Parser {
         } else {
             Ok(first)
         }
+    }
+
+    /// The type after `->`, or unit if there is none.
+    pub(super) fn parse_return_type(&mut self) -> Result<TypeExpr, ParseError> {
+        let before = self.consumed_end();
+        if !self.eat(&TokenKind::Arrow) {
+            return Ok(TypeExpr::Unit);
+        }
+        let ty = self.parse_type()?;
+        if ty == TypeExpr::Unit {
+            let end = self.consumed_end();
+            self.old(spellings::UNIT_RETURN, [(before..end, "")]);
+        }
+        Ok(ty)
     }
 
     pub(super) fn parse_signature_uses(&mut self) -> Result<Vec<String>, ParseError> {
@@ -42,11 +56,7 @@ impl Parser {
                 }
             }
             self.expect(&TokenKind::RParen, "')'")?;
-            let ret = if self.eat(&TokenKind::Arrow) {
-                self.parse_type()?
-            } else {
-                TypeExpr::Unit
-            };
+            let ret = self.parse_return_type()?;
             return Ok(TypeExpr::Fn {
                 params,
                 ret: Box::new(ret),
@@ -71,6 +81,7 @@ impl Parser {
             });
         }
         // Unit `()` or tuple types `(T0, T1)` .. `(T0, T1, T2, T3)`
+        let open = self.peek().span;
         if self.eat(&TokenKind::LParen) {
             if self.eat(&TokenKind::RParen) {
                 return Ok(TypeExpr::Unit);
@@ -101,7 +112,11 @@ impl Parser {
                     .join(",");
                 return Ok(TypeExpr::Named(format!("Tuple{}<{}>", elems.len(), joined)));
             }
-            self.expect(&TokenKind::RParen, "')'")?;
+            let close = self.expect(&TokenKind::RParen, "')'")?.span;
+            if !matches!(first, TypeExpr::Union(_)) {
+                let edits = [(open.start..open.end, ""), (close.start..close.end, "")];
+                self.old(spellings::TYPE_PARENS, edits);
+            }
             return Ok(first);
         }
         let name_span = self.peek().span;
@@ -165,6 +180,8 @@ impl Parser {
                         )))
                     }
                 } else {
+                    let end = name_span.end;
+                    self.old(spellings::MAP_TYPE, [(end..end, "<u64, u64>")]);
                     Ok(TypeExpr::Named("Map".into()))
                 }
             }
@@ -182,6 +199,7 @@ impl Parser {
                 }
             }
             _ => {
+                let less = self.peek().span;
                 if self.eat(&TokenKind::Lt) {
                     let mut args = Vec::new();
                     loop {
@@ -191,6 +209,11 @@ impl Parser {
                         }
                     }
                     self.expect_gt()?;
+                    if (2..=4).contains(&args.len()) && name == format!("Tuple{}", args.len()) {
+                        let end = self.consumed_end();
+                        let edits = [(name_span.start..less.end, "("), (end - 1..end, ")")];
+                        self.old(spellings::TUPLE_TYPE, edits);
+                    }
                     Ok(generic_type(name, &args))
                 } else {
                     Ok(TypeExpr::Named(name))

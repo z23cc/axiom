@@ -1,6 +1,6 @@
 //! Top-level module and item parsing (`struct`, `table`, `enum`/`typestate`, `trait`, `impl`, `fn`, `extern fn`, `effect`, `test`).
 
-use super::{DistinctNames, ParseError, Parser};
+use super::{DistinctNames, ParseError, Parser, spellings};
 use crate::ast::*;
 use crate::lexer::TokenKind;
 
@@ -103,7 +103,11 @@ impl Parser {
                 });
             }
             let (n, _) = self.expect_ident("module name")?;
-            let _ = self.eat(&TokenKind::Semi);
+            let end = self.consumed_end();
+            if self.eat(&TokenKind::Semi) {
+                let semi = self.consumed_end();
+                self.old(spellings::MODULE_SEMICOLON, [(end..semi, "")]);
+            }
             n
         } else {
             "main".to_string()
@@ -120,7 +124,10 @@ impl Parser {
                 let (alias, _) = self.expect_ident("import alias")?;
                 imp = format!("{imp} as {alias}");
             }
-            let _ = self.eat(&TokenKind::Semi);
+            let end = self.consumed_end();
+            if !self.eat(&TokenKind::Semi) {
+                self.old(spellings::IMPORT_SEMICOLON, [(end..end, ";")]);
+            }
             imports.push(imp);
         }
 
@@ -407,11 +414,7 @@ impl Parser {
             let (mname, name_span) = self.expect_ident("trait method name")?;
             names.add(&mname, name_span)?;
             let params = self.parse_params(true, Some(&self_ty))?;
-            let ret_ty = if self.eat(&TokenKind::Arrow) {
-                self.parse_type()?
-            } else {
-                TypeExpr::Unit
-            };
+            let ret_ty = self.parse_return_type()?;
             let uses = self.parse_signature_uses()?;
             self.expect(&TokenKind::Semi, "';' after trait method signature")?;
             methods.push(TraitMethodSig {
@@ -476,11 +479,7 @@ impl Parser {
             let mspan = self.expect(&TokenKind::Fn, "'fn'")?.span;
             let (mname, _) = self.expect_ident("impl method name")?;
             let params = self.parse_params(true, Some(&self_ty))?;
-            let ret_ty = if self.eat(&TokenKind::Arrow) {
-                self.parse_type()?
-            } else {
-                TypeExpr::Unit
-            };
+            let ret_ty = self.parse_return_type()?;
             let uses = if self.eat(&TokenKind::Uses) {
                 self.parse_ident_brace_list()?
             } else {
@@ -607,11 +606,7 @@ impl Parser {
             let (oname, name_span) = self.expect_ident("effect op name")?;
             names.add(&oname, name_span)?;
             let params = self.parse_params(false, None)?;
-            let ret_ty = if self.eat(&TokenKind::Arrow) {
-                self.parse_type()?
-            } else {
-                TypeExpr::Unit
-            };
+            let ret_ty = self.parse_return_type()?;
             self.expect(&TokenKind::Semi, "';' after effect operation signature")?;
             ops.push(EffectOpDef {
                 name: oname,
@@ -633,7 +628,9 @@ impl Parser {
                 s
             }
             TokenKind::Ident(s) => {
-                self.bump();
+                let Span { start, end, .. } = self.bump().span;
+                let edits = [(start..start, "\""), (end..end, "\"")];
+                self.old(spellings::TEST_NAME, edits);
                 s
             }
             other => {
@@ -704,11 +701,7 @@ impl Parser {
         self.expect(&TokenKind::Fn, "'fn'")?;
         let (name, _) = self.expect_binding("extern function name")?;
         let params = self.parse_params(false, None)?;
-        let ret_ty = if self.eat(&TokenKind::Arrow) {
-            self.parse_type()?
-        } else {
-            TypeExpr::Unit
-        };
+        let ret_ty = self.parse_return_type()?;
         let uses = if self.eat(&TokenKind::Uses) {
             Some(self.parse_ident_brace_list()?)
         } else {
@@ -766,11 +759,7 @@ impl Parser {
         }
         let params = self.parse_params(true, None)?;
 
-        let ret_ty = if self.eat(&TokenKind::Arrow) {
-            self.parse_type()?
-        } else {
-            TypeExpr::Unit
-        };
+        let ret_ty = self.parse_return_type()?;
 
         let mut uses = Vec::new();
         let mut fails = Vec::new();
@@ -779,8 +768,10 @@ impl Parser {
         let mut ensures = Vec::new();
 
         let mut decreases = None;
+        let mut clauses = Vec::new();
 
         loop {
+            let first = self.pos;
             if self.eat(&TokenKind::Uses) {
                 uses.extend(self.parse_ident_brace_list()?);
             } else if self.eat(&TokenKind::Fails) {
@@ -815,6 +806,7 @@ impl Parser {
             } else if !self.parse_decreases_opt(&mut decreases)? {
                 break;
             }
+            self.repeated_clause(&mut clauses, first);
         }
         let ensures_bind = ensures_bind.flatten();
 

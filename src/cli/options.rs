@@ -231,7 +231,15 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
                 ("--json", Switch),
             ],
         ),
-        "synth" | "fix" => (1..=1, WRITE),
+        "synth" => (1..=1, WRITE),
+        "fix" => (
+            1..=1,
+            &[
+                ("--syntax", Switch),
+                ("--write", Switch),
+                ("--json", Switch),
+            ],
+        ),
         "infer-specs" => (
             1..=1,
             &[
