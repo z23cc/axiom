@@ -635,7 +635,8 @@ for name in kv owners bytes; do
     build "$out/$name" "$out/traced.ll" "$out/trace.c"
     "$out/$name" > "$out/$name.actual"
     build "$out/checked" -fsanitize=address "$out/$name.ll"
-    "$out/checked" > "$out/$name.checked"
+    # A str outside of an arena lives until the end. The trace above finds open containers.
+    ASAN_OPTIONS=detect_leaks=0 "$out/checked" > "$out/$name.checked"
     cmp "$out/$name.actual" "$out/$name.checked"
     grep -Fqx '[Axiom Stage-1 Native] 42' "$out/$name.actual"
     if [ -n "${AXIOM:-}" ]; then
