@@ -13,8 +13,15 @@ use support::cli;
 /// The names of runtime functions in the passes and backends that can emit a call for the JIT,
 /// and in the `extern` functions of the standard library.
 fn runtime_names() -> BTreeSet<String> {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut paths = vec![src.join("opt"), src.join("backend"), src.join("stdlib")];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut paths = vec![
+        root.join("crates/axiom-core/src/opt"),
+        root.join("crates/axiom-ssa/src/opt"),
+        root.join("crates/axiom-ssa/src/backend"),
+        root.join("crates/axiom-direct/src/backend"),
+        root.join("crates/axiom-ai/src/backend"),
+        root.join("src/stdlib"),
+    ];
     let mut names = BTreeSet::new();
     while let Some(path) = paths.pop() {
         // These emit no code for the JIT, and `jit_rt.rs` has the list that is checked.
