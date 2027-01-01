@@ -136,9 +136,8 @@ transitive, but values keep their fields and methods where their type cannot be
 named. Library modules such as `std_json`, which the Rust compiler links by
 name, need no import.
 
-Modules with explicit `pub` exports restrict which declarations importers can
-use. `pub` can stand before every kind of item, and before a field or a method,
-which are public without it. Fields and methods marked `priv` can only be accessed within the declaring module.
+Only its own module can use an item, a struct field or a method without `pub`.
+Columns, variants and the methods of a trait are as visible as what they belong to.
 Inherent `impl` blocks on named structs support static functions, `self`,
 `mut self` and `take self`. Contracts on these methods are unsupported.
 

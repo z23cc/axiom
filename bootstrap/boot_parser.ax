@@ -820,11 +820,31 @@ fn index_exports()
         } else if depth == 0 && i > 0 && i + 2 < Tokens.len()
             && Tokens[i].kind == 20 && tok_is(i, "pub") && exported_name(i) != 0
             && Tokens[i - 1].kind != 1 && Tokens[i - 1].kind != 11 {
-            LoadedMods[mi].has_exports = true;
             Tokens[exported_name(i)].exported = true;
         }
         i += 1;
     }
+}
+
+// The old word for what is private without it, too.
+fn refuse_priv()
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    if peek_k() == 20 && tok_is(State[0].pos, "priv") {
+        refuse_old_form(State[0].pos, "PRIV", "no `priv`: everything without `pub` is private");
+    }
+}
+
+// Whether a member has a `pub`, which this reads.
+fn eat_pub() -> bool
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    refuse_priv();
+    if peek_k() != 20 || !tok_is(State[0].pos, "pub") {
+        return false;
+    }
+    let _pub = bump();
+    true
 }
 
 // The keyword of an item that starts at `tok`, after `pub`, `priv` and `extern`.
@@ -2216,10 +2236,8 @@ fn parse_fields(is_struct: bool, visibility: bool) -> u64
     let _lb = expect(32, "`{`");
     let mut count: u64 = 0;
     while peek_k() != 33 {
-        let private_field = visibility && peek_k() == 20 && tok_is(State[0].pos, "priv");
-        if private_field || (visibility && peek_k() == 20 && tok_is(State[0].pos, "pub")) {
-            let _visibility = bump();
-        }
+        refuse_priv();
+        let private_field = visibility && !eat_pub();
         let col = expect(20, "the name of a column or field");
         let _cl = expect(35, "`:`");
         if is_struct {
@@ -2243,7 +2261,7 @@ fn parse_fields(is_struct: bool, visibility: bool) -> u64
             let _secret = bump();
             add_param(col, parse_secret_column(), count);
         } else {
-            if tok_is(col, "pub") || tok_is(col, "priv") {
+            if tok_is(col, "pub") {
                 refuse_name(col, "a column cannot have the name ", "");
             }
             add_param(col, parse_signature_type(false), count);
@@ -2617,13 +2635,8 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
 {
     let first_node = AstNodes.len();
     let is_gpu = self_ty == 0 && eat(90);
-    let mut is_private = false;
-    if self_ty != 0 && peek_k() == 20 {
-        is_private = tok_is(State[0].pos, "priv");
-        if is_private || tok_is(State[0].pos, "pub") {
-            let _visibility = bump();
-        }
-    }
+    // The methods of a trait are as visible as the trait.
+    let is_private = self_ty != 0 && !eat_pub() && impl_id == 0;
     let _fk = expect(2, "`fn`");
     let name = expect(20, "the name of a function");
     check_plain(name);
@@ -2793,7 +2806,7 @@ fn parse_drop(mi: u64, name: u64)
         refuse_name(target, "", " has two `impl Drop`");
     }
     if Fns.len() != fi + 1 || !tok_is(Fns[fi].name_tok, "drop") || Fns[fi].receiver != 1
-        || Fns[fi].param_count != 1 || Fns[fi].ret != 1 || Fns[fi].is_private {
+        || Fns[fi].param_count != 1 || Fns[fi].ret != 1 {
         refuse(name, "`impl Drop` requires exactly `fn drop(self)` without a result");
     }
     AstNodes[struct_def(ty)].ty = fi + 1;
@@ -2886,7 +2899,7 @@ fn parse_extern(mi: u64)
     }
     let _sc = expect(36, "`;`");
     let def = new_node(170, name, params, AstNodes[0].b, count);
-    if ext > 0 && Tokens[ext - 1].kind == 20 && tok_is(ext - 1, "priv") {
+    if !Tokens[name].exported {
         AstNodes[def].d = 1;
     }
     AstNodes[def].e = effects;
@@ -2924,13 +2937,11 @@ pub fn parse_all()
     register_typestates();
     let mut mi: u64 = 0;
     while peek_k() != 99 {
+        refuse_priv();
         if peek_k() == 20 && tok_is(State[0].pos, "pub") {
             if exported_name(bump()) == 0 {
                 refuse_expected("an item with a name after `pub`");
             }
-        }
-        if peek_k() == 20 && tok_is(State[0].pos, "priv") && Tokens[State[0].pos + 1].kind == 180 {
-            let _priv = bump();
         }
         let k = peek_k();
         if k == 1 || (k == 20 && tok_is(State[0].pos, "pure")) {

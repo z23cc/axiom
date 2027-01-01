@@ -68,12 +68,12 @@ AX
     cat > "$dir/ledger.ax" <<'AX'
 pure module ledger
 import gateway;
-fn start() -> u64 { 20 }
+pub fn start() -> u64 { 20 }
 AX
     cat > "$dir/gateway.ax" <<'AX'
 pure module gateway
 import ledger;
-fn invoke() -> u64 { start() + 2 }
+pub fn invoke() -> u64 { start() + 2 }
 AX
     accept "$dir/edge.ax" 3
     echo 'pure module ledger' > "$dir/gateway.ax"
@@ -98,15 +98,15 @@ TOML
     cp "$dir/package" "$dir/app/axiom.toml"
     echo 'transport = { path = "../vendor" }' >> "$dir/app/axiom.toml"
     echo 'module transport
-fn remote() -> u64 { 42 }' > "$dir/vendor/src/transport.ax"
+pub fn remote() -> u64 { 42 }' > "$dir/vendor/src/transport.ax"
     printf 'module echo\nimport transport;\nfn main() -> u64 { remote() }\n' > "$dir/app/echo.ax"
     accept "$dir/app/echo.ax" 2
     mkdir "$dir/app/transport"
-    printf 'module transport\nfn nested() -> u64 { 42 }\n' > "$dir/app/transport/mod.ax"
+    printf 'module transport\npub fn nested() -> u64 { 42 }\n' > "$dir/app/transport/mod.ax"
     printf 'module echo\nimport transport;\nfn main() -> u64 { nested() }\n' > "$dir/app/echo.ax"
     accept "$dir/app/echo.ax" 2
     echo 'module transport
-fn nearby() -> u64 { 42 }' > "$dir/app/transport.ax"
+pub fn nearby() -> u64 { 42 }' > "$dir/app/transport.ax"
     printf 'module echo\nimport transport;\nfn main() -> u64 { nearby() }\n' > "$dir/app/echo.ax"
     accept "$dir/app/echo.ax" 2
 

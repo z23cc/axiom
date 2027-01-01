@@ -51,7 +51,7 @@ cat > "$out/types" <<'AX'
 module resources
 
 extern fn res_open(id: u64) -> Ptr uses { Net };
-priv extern fn res_close(p: Ptr, id: u64);
+extern fn res_close(p: Ptr, id: u64);
 extern fn res_live() -> i64;
 extern fn res_same(a: Ptr, b: Ptr, want: bool) -> bool;
 extern fn res_name(prefix: str, loud: bool) -> str;

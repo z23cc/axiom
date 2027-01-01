@@ -67,25 +67,25 @@ mkdir "$out/imports"
 dir=$out/imports
 cat > "$dir/base.ax" <<'AX'
 module base
-struct Cell { n: u64 }
-enum Side { Left, Right }
-typestate Door { Open { v: u64 }, Shut { v: u64 } }
-trait Sized { fn size(self) -> u64; }
-table Log { v: u64 }
-extern fn labs(x: i64) -> i64;
-fn seven() -> u64 { 7 }
-fn same<X>(x: X) -> X { x }
-fn cell() -> Cell { new Cell { n: 3 } }
-fn right() -> Side { Side.Right }
-fn note() -> u64 uses { Log } { let _k = Log.insert(4); Log.len() }
-impl Cell { fn get(self) -> u64 { self.n } }
+pub struct Cell { pub n: u64 }
+pub enum Side { Left, Right }
+pub typestate Door { Open { v: u64 }, Shut { v: u64 } }
+pub trait Sized { fn size(self) -> u64; }
+pub table Log { v: u64 }
+pub extern fn labs(x: i64) -> i64;
+pub fn seven() -> u64 { 7 }
+pub fn same<X>(x: X) -> X { x }
+pub fn cell() -> Cell { new Cell { n: 3 } }
+pub fn right() -> Side { Side.Right }
+pub fn note() -> u64 uses { Log } { let _k = Log.insert(4); Log.len() }
+impl Cell { pub fn get(self) -> u64 { self.n } }
 AX
 cat > "$dir/middle.ax" <<'AX'
 module middle
 import base;
-fn a_cell() -> Cell { cell() }
-fn a_side() -> Side { right() }
-fn a_note() -> u64 uses { Log } { note() }
+pub fn a_cell() -> Cell { cell() }
+pub fn a_side() -> Side { right() }
+pub fn a_note() -> u64 uses { Log } { note() }
 AX
 
 # A value keeps its methods and fields where its type has no name.
@@ -123,19 +123,19 @@ unimported trait 'impl Sized for u64 { fn size(self) -> u64 { self } }
 fn main() -> u64 { let x: u64 = 4; x.size() }' 3 'undefined trait `Sized`' '[UNKNOWN_RECEIVER]'
 
 # The import of the entry module does not help the module that lacks one.
-printf 'module low\nfn up() -> u64 { seven() }\n' > "$dir/low.ax"
+printf 'module low\npub fn up() -> u64 { seven() }\n' > "$dir/low.ax"
 printf 'module demo\nimport base;\nimport low;\nfn main() -> u64 { up() }\n' > "$dir/sibling.ax"
 reject "$dir/sibling" 3 'undefined function `seven`' '[UNKNOWN_FUNCTION]'
 
 # The library modules that Stage-0 links by name need no import, others do.
-printf 'module reader\nimport std_json_value;\nfn ok() -> bool { json_valid(json_value("12")) }\n' > "$dir/reader.ax"
+printf 'module reader\nimport std_json_value;\npub fn ok() -> bool { json_valid(json_value("12")) }\n' > "$dir/reader.ax"
 printf 'module demo\nimport reader;\nfn main() -> u64 { if ok() && __json_is_u64_text("12") { 5 } else { 0 } }\n' > "$dir/linked.ax"
 accept "$dir/linked" 5
 printf 'module demo\nimport reader;\nfn main() -> u64 { if json_valid(json_value("12")) { 1 } else { 0 } }\n' > "$dir/library.ax"
 reject "$dir/library" 3 'undefined function `json_valid`' '[UNKNOWN_FUNCTION]'
 
 # Only the entry module has the `main` of the program.
-printf 'module part\nfn one() -> u64 { 1 }\nfn main() -> u64 { 9 }\n' > "$dir/part.ax"
+printf 'module part\npub fn one() -> u64 { 1 }\npub fn main() -> u64 { 9 }\n' > "$dir/part.ax"
 printf 'module demo\nimport part;\nfn start() -> u64 { one() }\n' > "$dir/no_main.ax"
 status=0
 "$compiler" --llvm "$dir/no_main.ax" "$dir/no_main.ll" > "$dir/log" 2>&1 || status=$?
@@ -148,8 +148,8 @@ fi
 # The header names a module, and the importer finds it by its file.
 mkdir "$out/names"
 dir=$out/names
-printf 'module ranges\nimport search;\nfn span() -> u64 { find() + 1 }\n' > "$dir/range.ax"
-printf 'module finder\nimport range;\nfn find() -> u64 { 40 }\nfn again() -> u64 { span() }\n' > "$dir/search.ax"
+printf 'module ranges\nimport search;\npub fn span() -> u64 { find() + 1 }\n' > "$dir/range.ax"
+printf 'module finder\nimport range;\npub fn find() -> u64 { 40 }\npub fn again() -> u64 { span() }\n' > "$dir/search.ax"
 printf 'module demo\nimport range;\nimport search;\nfn main() -> u64 { again() + 1 }\n' > "$dir/demo.ax"
 accept "$dir/demo" 42
 printf 'module app\nimport search;\nfn main() -> u64 { span() }\n' > "$dir/hidden.ax"
@@ -158,7 +158,7 @@ printf 'module ranges\nimport range;\nfn main() -> u64 { span() }\n' > "$dir/sam
 reject "$dir/same" 1 'this module has two files' 'has two files'
 printf 'module range\nimport range;\nfn main() -> u64 { span() }\n' > "$dir/own.ax"
 reject "$dir/own" 1 'has the name of its own module' "own name"
-printf 'module std_math\nfn one() -> u64 { 1 }\n' > "$dir/math.ax"
+printf 'module std_math\npub fn one() -> u64 { 1 }\n' > "$dir/math.ax"
 printf 'module demo\nimport math;\nfn main() -> u64 { one() }\n' > "$dir/reserved.ax"
 reject "$dir/reserved" 1 'belongs to the standard library' 'standard library'
 

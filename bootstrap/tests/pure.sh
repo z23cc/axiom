@@ -60,8 +60,8 @@ done
 # Purity belongs to the defining module, even when both kinds are loaded.
 cat > "$work/helpers.ax" <<'AX'
 module helpers
-fn answer() -> u64 { 42 }
-fn count() -> u64 uses { Io } { Io.argc() }
+pub fn answer() -> u64 { 42 }
+pub fn count() -> u64 uses { Io } { Io.argc() }
 AX
 
 check pure_importer 0 'VERIFY OK .*modules: 2 ' <<'AX'
@@ -78,7 +78,7 @@ AX
 
 cat > "$work/helpers.ax" <<'AX'
 pure module helpers
-fn answer() -> u64 { 42 }
+pub fn answer() -> u64 { 42 }
 AX
 
 check ordinary_importer 0 'VERIFY OK .*modules: 2 ' <<'AX'

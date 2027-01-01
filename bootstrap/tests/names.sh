@@ -15,47 +15,47 @@ trap 'exit 1' HUP INT TERM
 twins() {
     cat > "$1/b.ax" <<'AX'
 module b
-struct P { x: u64 }
-enum E { A, B }
-enum F { Some1 { n: u64 }, Other }
-table T { v: u64 }
-trait Tr { fn size(self) -> u64; }
-typestate S { A { v: u64 }, B { v: u64 } }
-extern fn labs(x: i64) -> i64;
-fn f() -> u64 { 1 }
-fn id<X>(x: X) -> X { x }
-fn mk() -> P { new P { x: 10 } }
-fn add() -> u64 uses { T } { let _k = T.insert(1); T.len() }
-fn step(x: u64) -> u64 { x + 1 }
-fn open(v: u64) -> S<A> { new S.A { v } }
-fn shut(take s: S<A>) -> S<B> { new S.B { v: s.v } }
-fn one(x: u64) -> u64 ensures |r| { r == 1 } { 1 }
-fn pos(x: u64) -> u64 requires { x > 0 } ensures |r| { r == x } { x }
-fn rec() -> P ensures |r| { r.x == 1 } { new P { x: 1 } }
-@gpu fn k(x: u64) -> u64 { x + 1 }
-impl P { fn get(self) -> u64 { self.x }  fn base() -> u64 { 3 } }
-fn main() -> u64 { 50 }
+pub struct P { pub x: u64 }
+pub enum E { A, B }
+pub enum F { Some1 { n: u64 }, Other }
+pub table T { v: u64 }
+pub trait Tr { fn size(self) -> u64; }
+pub typestate S { A { v: u64 }, B { v: u64 } }
+pub extern fn labs(x: i64) -> i64;
+pub fn f() -> u64 { 1 }
+pub fn id<X>(x: X) -> X { x }
+pub fn mk() -> P { new P { x: 10 } }
+pub fn add() -> u64 uses { T } { let _k = T.insert(1); T.len() }
+pub fn step(x: u64) -> u64 { x + 1 }
+pub fn open(v: u64) -> S<A> { new S.A { v } }
+pub fn shut(take s: S<A>) -> S<B> { new S.B { v: s.v } }
+pub fn one(x: u64) -> u64 ensures |r| { r == 1 } { 1 }
+pub fn pos(x: u64) -> u64 requires { x > 0 } ensures |r| { r == x } { x }
+pub fn rec() -> P ensures |r| { r.x == 1 } { new P { x: 1 } }
+pub @gpu fn k(x: u64) -> u64 { x + 1 }
+impl P { pub fn get(self) -> u64 { self.x }  pub fn base() -> u64 { 3 } }
+pub fn main() -> u64 { 50 }
 test "same" { assert_eq(f(), 1); }
 AX
     cat > "$1/c.ax" <<'AX'
 module c
-struct P { y: u64, x: u64 }
-enum E { B, A }
-enum F { Other, Some1 { n: u64 } }
-table T { w: u64, v: u64 }
-trait Tr { fn size(self, n: u64) -> u64; }
-typestate S { A { v: u64, w: u64 }, B { v: u64 } }
-extern fn labs(x: i64) -> i64;
-fn f() -> u64 { 2 }
-fn id<X>(x: X) -> X { let y = x; y }
-fn mk() -> P { new P { y: 5, x: 20 } }
-fn add() -> u64 uses { T } { let _k = T.insert(1, 5); let _j = T.insert(2, 6); T.len() }
-fn step(x: u64) -> u64 { x * 10 }
-fn one(x: u64) -> u64 ensures |r| { r == 2 } { 2 }
-fn pos(x: u64) -> u64 requires { x > 5 } ensures |r| { r == x } { x }
-fn rec() -> P ensures |r| { r.x == 2, r.y == 1 } { new P { x: 2, y: 1 } }
-@gpu fn k(x: u64) -> u64 { x * 10 }
-impl P { fn get(self) -> u64 { self.x + self.y }  fn base() -> u64 { 4 } }
+pub struct P { pub y: u64, pub x: u64 }
+pub enum E { B, A }
+pub enum F { Other, Some1 { n: u64 } }
+pub table T { w: u64, v: u64 }
+pub trait Tr { fn size(self, n: u64) -> u64; }
+pub typestate S { A { v: u64, w: u64 }, B { v: u64 } }
+pub extern fn labs(x: i64) -> i64;
+pub fn f() -> u64 { 2 }
+pub fn id<X>(x: X) -> X { let y = x; y }
+pub fn mk() -> P { new P { y: 5, x: 20 } }
+pub fn add() -> u64 uses { T } { let _k = T.insert(1, 5); let _j = T.insert(2, 6); T.len() }
+pub fn step(x: u64) -> u64 { x * 10 }
+pub fn one(x: u64) -> u64 ensures |r| { r == 2 } { 2 }
+pub fn pos(x: u64) -> u64 requires { x > 5 } ensures |r| { r == x } { x }
+pub fn rec() -> P ensures |r| { r.x == 2, r.y == 1 } { new P { x: 2, y: 1 } }
+pub @gpu fn k(x: u64) -> u64 { x * 10 }
+impl P { pub fn get(self) -> u64 { self.x + self.y }  pub fn base() -> u64 { 4 } }
 test "same" { assert_eq(f(), 2); }
 AX
 }
@@ -256,11 +256,11 @@ printf 'module demo\nimport p;\nfn main() -> u64 uses { Log } { Log.len() }\n' >
 reject "$dir/table" 3 'cannot access private symbol `Log`' '[PRIVATE_SYMBOL_ACCESS]'
 
 # A module sees neither the items of its importer nor those of an import of an import.
-printf 'module low\nfn up() -> u64 { helper() }\n' > "$dir/low.ax"
-printf 'module demo\nimport low;\nfn helper() -> u64 { 1 }\nfn main() -> u64 { up() }\n' > "$dir/importer.ax"
+printf 'module low\npub fn up() -> u64 { helper() }\n' > "$dir/low.ax"
+printf 'module demo\nimport low;\npub fn helper() -> u64 { 1 }\nfn main() -> u64 { up() }\n' > "$dir/importer.ax"
 reject "$dir/importer" 3 'undefined function `helper`' '[UNKNOWN_FUNCTION]'
-printf 'module ring\nimport round;\nfn f() -> u64 { 1 }\nfn main() -> u64 { round::f() * 10 + f() }\n' > "$dir/ring.ax"
-printf 'module round\nimport ring;\nfn f() -> u64 { ring::f() + 1 }\n' > "$dir/round.ax"
+printf 'module ring\nimport round;\npub fn f() -> u64 { 1 }\nfn main() -> u64 { round::f() * 10 + f() }\n' > "$dir/ring.ax"
+printf 'module round\nimport ring;\npub fn f() -> u64 { ring::f() + 1 }\n' > "$dir/round.ax"
 accept "$dir/ring" 21
 
 # The library gives way to the program, but its own calls keep their meaning.
@@ -298,10 +298,10 @@ mkdir "$out/paths" "$out/paths/d" "$out/paths/e" "$out/paths/vendor" "$out/paths
 dir=$out/paths
 twins "$dir/d"
 twins "$dir"
-printf 'module far\nimport near as n;\nfn f() -> u64 { n::f() + 1 }\n' > "$dir/e/remote.ax"
-printf 'module near\nfn f() -> u64 { 60 }\n' > "$dir/e/near.ax"
+printf 'module far\nimport near as n;\npub fn f() -> u64 { n::f() + 1 }\n' > "$dir/e/remote.ax"
+printf 'module near\npub fn f() -> u64 { 60 }\n' > "$dir/e/near.ax"
 mkdir "$dir/e/inner"
-printf 'module inner\nfn g() -> u64 { 5 }\n' > "$dir/e/inner/mod.ax"
+printf 'module inner\npub fn g() -> u64 { 5 }\n' > "$dir/e/inner/mod.ax"
 cat > "$dir/path.ax" <<'AX'
 module path
 import d::b as q;
@@ -351,8 +351,8 @@ entry = "app.ax"
 [dependencies]
 pkg = { path = "../vendor" }
 TOML
-printf 'module part\nfn f() -> u64 { 4 }\n' > "$dir/vendor/src/part.ax"
-printf 'module pkg\nfn f() -> u64 { 5 }\n' > "$dir/vendor/src/pkg.ax"
+printf 'module part\npub fn f() -> u64 { 4 }\n' > "$dir/vendor/src/part.ax"
+printf 'module pkg\npub fn f() -> u64 { 5 }\n' > "$dir/vendor/src/pkg.ax"
 printf 'module app\nimport pkg::part;\nimport pkg;\nfn main() -> u64 { pkg::part::f() * 10 + pkg::f() }\n' > "$dir/app/app.ax"
 accept "$dir/app/app" 45
 

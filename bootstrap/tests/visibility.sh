@@ -16,7 +16,7 @@ struct Hidden { n: u64 }
 enum Internal { First, Second }
 fn initial_value() -> u64 { 40 }
 
-pub struct Entry { count: u64, priv value: u64 }
+pub struct Entry { pub count: u64, value: u64 }
 pub struct Envelope { pub entry: Entry }
 pub enum Status { Empty, Ready }
 pub fn make() -> Entry {
@@ -26,20 +26,18 @@ pub fn make() -> Entry {
 }
 pub fn read(e: Entry) -> u64 { e.value }
 
-// Methods are public unless marked `priv`, even in a module with exports.
 impl Entry {
-    priv fn secret(self) -> u64 { self.value }
-    priv fn origin() -> u64 { 0 }
-    fn total(self) -> u64 { self.secret() + self.count + Entry.origin() }
+    fn secret(self) -> u64 { self.value }
+    fn origin() -> u64 { 0 }
+    pub fn total(self) -> u64 { self.secret() + self.count + Entry.origin() }
     pub fn add(mut self, n: u64) { self.value += n; }
 }
 AX
 
-# A module without pub items retains its implicit exports.
 cat > "$out/plain.ax" <<'AX'
 module plain
-struct Extra { n: u64 }
-fn extra() -> Extra { new Extra { n: 2 } }
+pub struct Extra { pub n: u64 }
+pub fn extra() -> Extra { new Extra { n: 2 } }
 AX
 
 cat > "$out/demo.ax" <<'AX'
@@ -115,7 +113,7 @@ reject hidden_enum 'fn main() -> u64 { let s = Internal.First; 0 }' \
 reject hidden_type 'fn get(h: Hidden) -> u64 { h.n }
 fn main() -> u64 { 0 }' PRIVATE_SYMBOL_ACCESS 2 'cannot access private symbol'
 
-# `pub` exports each kind of item, and makes the others of its module private.
+# `pub` exports each kind of item. The others are private, also in a module without any `pub`.
 exports() {
     printf 'module lib\n%s %s\n%s\n' "$1" "$2" 'fn hidden() -> u64 { 1 }' > "$out/lib.ax"
     printf 'module use\nimport lib;\n%s\n' "$3" > "$out/use.ax"
@@ -140,6 +138,7 @@ while IFS='|' read -r item name use; do
     exports pub "$item" "$use" 0 OK
     exports pub "$item" 'fn main() -> u64 { hidden() }' 1 'private symbol `hidden`'
     exports 'pub fn other() -> u64 { 1 }' "$item" "$use" 1 "private symbol \`$name\`"
+    exports '' "$item" "$use" 1 "private symbol \`$name\`"
 done <<'EOF'
 fn f() -> u64 { 1 }|f|fn main() -> u64 { f() }
 table T { a: u64 }|T|fn main() -> u64 uses { T } { T.len() }
@@ -150,5 +149,9 @@ typestate W { A { n: u64 }, B { n: u64 } }|W|fn g(take w: W<A>) -> W<B> { new W.
 trait Z { fn b(self) -> u64; }|Z|impl Z for u64 { fn b(self) -> u64 { 1 } } fn main() -> u64 { 0 }
 extern fn ext(x: u64) -> u64;|ext|fn main() -> u64 uses { Ffi } { sanitize(ext(1)) }
 EOF
+# The methods of a trait need no `pub`.
+name=Z
+exports pub 'trait Z { fn b(self) -> u64; } impl Z for u64 { fn b(self) -> u64 { 1 } }' \
+    'fn main() -> u64 { let x: u64 = 4; x.b() }' 0 OK
 
 echo 'PASS module exports, private struct fields and methods'

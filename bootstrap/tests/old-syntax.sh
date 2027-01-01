@@ -122,6 +122,12 @@ old TEST_NAME 'as a string' "test sums { assert(true); } $main" "test \"sums\" {
 old IMPORT_SEMICOLON 'end an `import` with `;`' "import std_bytes
 $main" "import std_bytes; $main"
 old MODULE_SEMICOLON 'no `;` after the module name' "; $main" "$main"
+old PRIV 'no `priv`' "priv fn f() { } $main" "fn f() { } $main"
+old PRIV 'no `priv`' "struct Q { priv n: u64 } $main" "struct Q { n: u64 } $main"
+old PRIV 'no `priv`' "table Q { priv n: u64 } $main" "table Q { n: u64 } $main"
+old PRIV 'no `priv`' "struct Q { n: u64 } impl Q { priv fn f(self) -> u64 { self.n } } $main" \
+    "struct Q { n: u64 } impl Q { fn f(self) -> u64 { self.n } } $main"
+old PRIV 'no `priv`' "priv extern fn labs(x: i64) -> i64; $main" "extern fn labs(x: i64) -> i64; $main"
 
 # No new spelling does the same here, so Stage-0 only gives a hint.
 compiles() {

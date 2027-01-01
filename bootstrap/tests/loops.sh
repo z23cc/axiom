@@ -28,11 +28,11 @@ proves() {
     expect 0 "Z3 Formal Verification: PROVEN functions: $2" "$compiler" --verify-only "$1"
 }
 
-# The examples stay as they are. Their vector results need another proof.
+# Programs below import the examples, so some get a `pub`. The vector result needs another proof.
 cp examples/partition/search.ax examples/partition/range.ax "$out/"
 cp examples/index_lookup/search.ax "$out/index_lookup.ax"
-cp examples/verification/auto_invariant_loop.ax "$out/auto_invariant_demo.ax"
-sed '/^fn copy(/,/^}/d' examples/vector_scans/scans.ax > "$out/vector_scans.ax"
+sed 's/^fn /pub fn /' examples/verification/auto_invariant_loop.ax > "$out/auto_invariant_demo.ax"
+sed '/^fn copy(/,/^}/d; s/^fn /pub fn /' examples/vector_scans/scans.ax > "$out/vector_scans.ax"
 proves "$out/search.ax" 4
 proves "$out/range.ax" 5
 proves "$out/vector_scans.ax" 4
@@ -50,7 +50,7 @@ fn signed(n: i64) -> i64 {
 }
 
 // The clauses come in any order.
-fn ordered(n: u64) -> u64
+pub fn ordered(n: u64) -> u64
     ensures |r| { r == n }
 {
     let mut i: u64 = 0;
@@ -58,7 +58,7 @@ fn ordered(n: u64) -> u64
     i
 }
 
-fn down(n: u64) -> u64
+pub fn down(n: u64) -> u64
     ensures |r| { r == 0 }
 {
     let mut i = n;
@@ -66,7 +66,7 @@ fn down(n: u64) -> u64
     i
 }
 
-fn nested(n: u64) -> u64
+pub fn nested(n: u64) -> u64
     ensures |r| { r == n }
 {
     let mut i: u64 = 0;
@@ -78,7 +78,7 @@ fn nested(n: u64) -> u64
     i
 }
 
-fn all_small(v: Vec<u64>, n: u64) -> bool
+pub fn all_small(v: Vec<u64>, n: u64) -> bool
     ensures |r| { r == (0..v.len()).all(|k| v[k] < n) }
 {
     let mut i: u64 = 0;
@@ -273,7 +273,7 @@ refute() {
 
 {
     echo 'pure module lower_only'
-    sed -n '/^fn lower(/,/^}/p' examples/partition/search.ax
+    sed -n '/^pub fn lower(/,/^}/p' examples/partition/search.ax
 } > "$out/lower_only.ax"
 proves "$out/lower_only.ax" 1
 lower='UNPROVEN `lower`: the inferred loop invariants do not imply it'

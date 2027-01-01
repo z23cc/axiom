@@ -57,17 +57,17 @@ pub struct Fed {
 }
 
 pub struct Kv {
-    priv index: Map<str, u64>,
-    priv starts: Vec<u64>,
-    priv sizes: Vec<u64>,
-    priv lens: Vec<u64>,
-    priv free: Map<u64, u64>,
-    priv heap: Vec<u8>,
-    priv args: Vec<u64>,
-    priv key: StrBuf,
-    priv number: u64,
-    priv broken: bool,
-    priv out: StrBuf,
+    index: Map<str, u64>,
+    starts: Vec<u64>,
+    sizes: Vec<u64>,
+    lens: Vec<u64>,
+    free: Map<u64, u64>,
+    heap: Vec<u8>,
+    args: Vec<u64>,
+    key: StrBuf,
+    number: u64,
+    broken: bool,
+    out: StrBuf,
 }
 
 impl Kv {

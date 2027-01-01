@@ -185,9 +185,9 @@ pub fn index_names()
 }
 
 fn is_hidden(decl: u64) -> bool
-    uses { LoadedMods, Tokens }
+    uses { Tokens }
 {
-    LoadedMods[Tokens[decl].module_id].has_exports && !Tokens[decl].exported
+    !Tokens[decl].exported
 }
 
 // The name token of the item that `tok` means in its module, or 0. `mode`: 0 never
