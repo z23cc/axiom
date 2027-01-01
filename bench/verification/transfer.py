@@ -9,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 
 # Each row is a postcondition RHS, a correct body and an incorrect body.
-# Inputs are unrestricted u64. Shifts in Axiom use the low six count bits.
+# x and y are unrestricted u64. A shift by 64 or more stops, so k is below 64.
 CASES = {
     "alignment": ("x & (18446744073709551615 ^ ((1 << k) - 1))",
                   "x - (x % (1 << k))", "x % (1 << k)"),
@@ -35,7 +35,7 @@ def programs():
     for name, (rhs, good, bad) in CASES.items():
         for variant, body in (("valid", good), ("mutant", bad)):
             yield name, variant, (
-                "pure module transfer\nfn f(x: u64, y: u64, k: u64) -> u64\n"
+                "pure module transfer\nfn f(x: u64, y: u64, k: u64) -> u64\nrequires { k < 64 }\n"
                 f"ensures |r| {{ r == ({rhs}) }}\n{{ {body} }}\n"
             )
 
