@@ -675,7 +675,7 @@ reject field "$owner fn main() -> u64 { $open let c = b.v; 0 }" 3 "$copies"
 reject shared "$owner fn main() -> u64 { $open let c = new B { v: b.v, s: StrBuf.new() }; 0 }" 3 "$copies"
 reject replaced "$owner fn main() -> u64 { $open b = mk(); 0 }" 3 "$copies"
 reject new_field "$owner fn main() -> u64 { $open b.s = StrBuf.new(); 0 }" 3 "$copies"
-reject dropped "$owner fn main() -> u64 { mk(); 0 }" 3 "$copies"
+reject dropped "$owner fn main() -> u64 { mk(); 0 }" 3 'a new container needs a `let`'
 reject returned "$owner fn f() -> B { $open b } $main" 3 "$copies"
 reject argument "$owner fn f(b: B) -> u64 { 0 } fn main() -> u64 { f(mk()) }" 3 "$copies"
 reject optional "$owner fn main() -> u64 { let o = Some(mk()); 0 }" 3 "$copies"
@@ -686,7 +686,7 @@ reject returned_self "$owner impl B { fn f(self) -> B { self } } $main" 3 "$copi
 reject local_copy "fn main() -> u64 { $text let t = s; 0 }" 3 "$copies"
 reject local_replaced "fn main() -> u64 { $text s = StrBuf.new(); 0 }" 3 "$copies"
 reject local_field "$owner fn main() -> u64 { $text let b = new B { v: Vec<u64>.new(), s: s }; 0 }" 3 "$copies"
-reject loose "fn main() -> u64 { StrBuf.new(); 0 }" 3 "$copies"
+reject loose "fn main() -> u64 { StrBuf.new(); 0 }" 3 'a new container needs a `let`'
 reject old_vector "$owner fn main() -> u64 { let v = Vec.new(); let b = new B { v: v, s: StrBuf.new() }; 0 }" 3 'expected Vec<u64>'
 reject element 'struct B { v: Vec<str> } fn main() -> u64 { 0 }' 2 'are supported as containers'
 reject key 'struct B { v: Map<u64, str> } fn main() -> u64 { 0 }' 2 'are supported as containers'
@@ -717,6 +717,9 @@ fn n(r: Result<str, BytesError>) -> u64 { match r { Ok(s) => Str.len(s), Err(e) 
 reject consumed_field "$ends o.v.get(o.end()) }" 3 'consumes its receiver' both
 reject consumed_value "$ends o.at(o.end()) }" 3 'consumes its receiver' both
 reject consumed_mut "$ends o.put(o.end()) }" 3 'consumes its receiver' both
+# A struct with a destructor has other rules, so it holds no container.
+reject destructor 'struct O { v: Vec<u64> } impl Drop for O { fn drop(self) -> unit { } } fn main() -> u64 { 0 }' 3 'its own destructor'
+reject payload 'enum E { A { v: Vec<u64> }, B } fn main() -> u64 { 0 }' 2 'are supported as struct fields'
 reject consumed_self "$owner impl B { fn end(take self) -> u64 { self.v.len() } fn f(self) -> u64 { self.end() } } $main" 3 'is a parameter'
 reject private_data "$bytes b.data.len() } $main" 3 'cannot access private field' both
 reject freeze "$owner struct D { d: Vec<u8> } fn main() -> u64 { let d = new D { d: Vec<u8>.new() }; Str.len(d.d.__freeze_utf8()) }" 3 'is private to the standard library'

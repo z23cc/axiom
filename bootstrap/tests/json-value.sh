@@ -240,7 +240,7 @@ reject element 'struct B { data: Vec<str> } fn main() -> u64 { 0 }' 2 'only Vec<
 
 # Reachable code that the subset lacks is still refused, and so is a private helper.
 reject unsupported 'import std_json_value;
-fn main() -> u64 { let d = Json.parse("{}"); 0 }' 2 'error: std_json:'
+fn main() -> u64 { let d = JsonObj.new(); 0 }' 2 'error: std_json:'
 reject private_helper 'import std_json_value;
 fn main() -> u64 { Str.len(__json_escape_str("a")) }' 3 'cannot access private symbol'
 
