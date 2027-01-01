@@ -327,11 +327,12 @@ fn build_methods()
 fn build_constructs()
     uses { Constructs, Io, Console }
 {
+    construct(0, "no node", false, false, false, false, false);
     construct(1, "an integer", true, true, true, true, true);
     construct(9, "a bool", true, true, true, true, true);
     construct(2, "a variable", true, true, true, true, true);
     construct(3, "an operator", true, true, true, true, true);
-    construct(32, "unary `-` (i64)", true, false, false, false, false);
+    construct(32, "unary `-` (i64)", true, false, false, false, true);
     construct(33, "a wrapping or bitwise operator", true, false, false, false, false);
     construct(4, "a call", true, true, true, true, true);
     construct(5, "a string", true, false, false, false, false);

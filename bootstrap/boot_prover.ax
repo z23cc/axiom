@@ -18,7 +18,17 @@ import boot_checker;
 // column at the start of the function. `n` is the number of rows, which no proved function changes.
 // ============================================================================
 
-fn smt_operator(op: u64) -> str {
+// The only meaning of `/` and `%` on i64. SMT-LIB rounds `div` so that `mod` is never negative,
+// but i64 division rounds toward zero, and the remainder has the sign of the dividend. On u64
+// both agree. The divisor is not 0 here. Only I64.MIN / -1 leaves i64, which vc_open rules out.
+fn smt_signed_division()
+    uses { Out }
+{
+    Out.str("(define-fun sdiv ((x Int) (y Int)) Int (ite (<= 0 x) (div x y) (- (div (- x) y))))\n");
+    Out.str("(define-fun srem ((x Int) (y Int)) Int (ite (<= 0 x) (mod x y) (- (mod (- x) y))))\n");
+}
+
+fn smt_operator(op: u64, signed: bool) -> str {
     if op == 40 {
         return "(+ ";
     }
@@ -27,6 +37,12 @@ fn smt_operator(op: u64) -> str {
     }
     if op == 42 {
         return "(* ";
+    }
+    if op == 43 && signed {
+        return "(sdiv ";
+    }
+    if op == 44 && signed {
+        return "(srem ";
     }
     if op == 43 {
         return "(div ";
@@ -248,23 +264,31 @@ fn count_form(nid: u64) -> u64
     first
 }
 
-// The operands other than the element and literals. Only parameters are possible.
-fn smt_operands(nid: u64, p: u64, sorts: bool)
+// The operands other than the element and literals. Only parameters are possible. `form` is 0 for
+// their values, 1 for their sorts, 2 for the parameters of a definition and 3 for its arguments.
+fn smt_operands(nid: u64, p: u64, form: u64)
     uses { AstNodes, Out }
 {
     let k = AstNodes[p].kind;
     if k == 2 && AstNodes[p].e != AstNodes[nid].e {
-        if sorts {
+        if form == 1 {
             Out.str(" ");
             smt_sort(AstNodes[p].ty);
+        } else if form == 2 {
+            smt_slot(" (p", p);
+            Out.str(" ");
+            smt_sort(AstNodes[p].ty);
+            Out.str(")");
+        } else if form == 3 {
+            smt_slot(" p", p);
         } else {
             smt_slot(" s", AstNodes[p].e);
         }
     } else if k == 6 {
-        smt_operands(nid, AstNodes[p].a, sorts);
+        smt_operands(nid, AstNodes[p].a, form);
     } else if k == 3 {
-        smt_operands(nid, AstNodes[p].b, sorts);
-        smt_operands(nid, AstNodes[p].c, sorts);
+        smt_operands(nid, AstNodes[p].b, form);
+        smt_operands(nid, AstNodes[p].c, form);
     }
 }
 
@@ -288,7 +312,7 @@ fn smt_counts(nid: u64, element: u64, of_slot: u64)
 }
 
 // What a write to the vector in `slot` does to each count that the function can mention. These
-// facts are true for every vector, as the count has no other axioms. `index` is 0 for a push.
+// facts are true of the real count of every vector. `index` is 0 for a push.
 fn vc_counts(fi: u64, slot: u64, index: u64, value: u64) -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Io, Out, Console }
 {
@@ -314,12 +338,12 @@ fn vc_counts(fi: u64, slot: u64, index: u64, value: u64) -> u64
             } else {
                 smt_vec_len(slot);
             }
-            smt_operands(nid, AstNodes[nid].c, false);
+            smt_operands(nid, AstNodes[nid].c, 0);
             smt_slot(") (+ (cnt", count_form(nid));
             smt_slot(" (vdata s", slot);
             Out.str(") ");
             smt_vec_len(slot);
-            smt_operands(nid, AstNodes[nid].c, false);
+            smt_operands(nid, AstNodes[nid].c, 0);
             Out.str(")");
             smt_counts(nid, value, 0);
             if index != 0 {
@@ -349,27 +373,27 @@ fn first_count(fi: u64, nid: u64) -> bool
     true
 }
 
-// An empty vector has nothing to count.
-fn smt_count_functions(fi: u64)
-    uses { AstNodes, Fns, Out }
+// Z3 knows nothing of a count but its range, which the definition states for every vector: `any` is
+// an arbitrary number, and a value of it outside of 0..len stands for 0. So an empty vector counts
+// 0, also at the head of a loop or in the result of a call. The real count is one choice for `any`,
+// for which all facts of vc_counts hold as well. So these never exclude a run of the program.
+fn smt_count_functions()
+    uses { AstNodes, Out }
 {
     let mut nid: u64 = 1;
     while nid < AstNodes.len() {
         if AstNodes[nid].kind == 252 && count_form(nid) == nid {
-            smt_slot("(declare-fun cnt", nid);
+            let predicate = AstNodes[nid].c;
+            smt_slot("(declare-fun any", nid);
             Out.str(" ((Array Int Int) Int");
-            smt_operands(nid, AstNodes[nid].c, true);
-            Out.str(") Int)\n");
-        }
-        nid += 1;
-    }
-    nid = Fns[fi].first_node;
-    while nid < Fns[fi].last_node {
-        if AstNodes[nid].kind == 252 && first_count(fi, nid) {
-            smt_slot("(assert (= (cnt", count_form(nid));
-            Out.str(" blank 0");
-            smt_operands(nid, AstNodes[nid].c, false);
-            Out.str(") 0))\n");
+            smt_operands(nid, predicate, 1);
+            smt_slot(") Int)\n(define-fun cnt", nid);
+            Out.str(" ((v (Array Int Int)) (len Int)");
+            smt_operands(nid, predicate, 2);
+            smt_slot(") Int (let ((x (any", nid);
+            Out.str(" v len");
+            smt_operands(nid, predicate, 3);
+            Out.str("))) (ite (<= 0 x len) x 0)))\n");
         }
         nid += 1;
     }
@@ -417,8 +441,8 @@ fn vc_effect(fi: u64, nid: u64) -> u64
     vc_open(nid, 0)
 }
 
-// The new element follows the others. Memory ends long before the length leaves u64, so no
-// path continues after a push to a vector of the greatest length.
+// The new element follows the others. No path continues after a push to a vector of the greatest
+// length, because the runtime ends the program.
 fn vc_push(fi: u64, nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
 {
@@ -427,7 +451,7 @@ fn vc_push(fi: u64, nid: u64) -> u64
     let mut opened = vc_open(value, 0);
     Out.str("(=> (< ");
     smt_vec_len(slot);
-    Out.str(" 18446744073709551615) ");
+    Out.str(" longest) ");
     opened += vc_counts(fi, slot, 0, value);
     smt_slot("(let ((s", slot);
     Out.str(" (mkvec (+ ");
@@ -784,7 +808,7 @@ fn smt_term(nid: u64)
         smt_slot(" (vdata s", AstNodes[nid].f);
         Out.str(") ");
         smt_vec_len(AstNodes[nid].f);
-        smt_operands(nid, AstNodes[nid].c, false);
+        smt_operands(nid, AstNodes[nid].c, 0);
         Out.str(")");
     } else if is_new_vector(nid) {
         Out.str("(mkvec 0 blank)");
@@ -897,8 +921,12 @@ fn smt_term(nid: u64)
         Out.str("(not ");
         smt_term(AstNodes[nid].a);
         Out.str(")");
+    } else if k == 32 {
+        Out.str("(- ");
+        smt_term(AstNodes[nid].a);
+        Out.str(")");
     } else if k == 3 {
-        Out.str(smt_operator(AstNodes[nid].a));
+        Out.str(smt_operator(AstNodes[nid].a, AstNodes[nid].ty == 7));
         smt_term(AstNodes[nid].b);
         Out.str(" ");
         smt_term(AstNodes[nid].c);
@@ -1209,26 +1237,23 @@ fn vc_open(nid: u64, guard: u64) -> u64
         if op > 44 {
             return opened;
         }
-        smt_claim();
-        smt_guard(guard);
-        if AstNodes[nid].ty == 7 {
-            Out.str("(<= (- 9223372036854775808) ");
-            smt_term(nid);
-            Out.str(" 9223372036854775807)");
-        } else if op == 40 || op == 42 {
-            Out.str("(<= ");
-            smt_term(nid);
-            Out.str(" 18446744073709551615)");
-        } else if op == 41 {
-            Out.str("(>= ");
-            smt_term(nid);
-            Out.str(" 0)");
-        } else {
+        if op >= 43 {
+            smt_claim();
+            smt_guard(guard);
             Out.str("(distinct ");
             smt_term(rhs);
-            Out.str(" 0)");
+            Out.str(" 0)) ");
+            opened += 1;
         }
-        Out.str(") ");
+        if op < 43 || (op == 43 && AstNodes[nid].ty == 7) {
+            smt_in_range(nid, guard);
+            opened += 1;
+        }
+        return opened;
+    }
+    if k == 32 {
+        let opened = vc_open(AstNodes[nid].a, guard);
+        smt_in_range(nid, guard);
         return opened + 1;
     }
     if k != 4 && !opaque_effect(nid) {
@@ -1252,6 +1277,28 @@ fn vc_open(nid: u64, guard: u64) -> u64
     smt_contract(nid, fi, true);
     Out.str(") ");
     opened + 2
+}
+
+// Opens the condition that the exact result of node 3 or 32 is a value of its type.
+fn smt_in_range(nid: u64, guard: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Guards, Io, Out, Console }
+{
+    smt_claim();
+    smt_guard(guard);
+    if AstNodes[nid].ty == 7 {
+        Out.str("(<= (- 9223372036854775808) ");
+        smt_term(nid);
+        Out.str(" 9223372036854775807)");
+    } else if AstNodes[nid].a == 41 {
+        Out.str("(>= ");
+        smt_term(nid);
+        Out.str(" 0)");
+    } else {
+        Out.str("(<= ");
+        smt_term(nid);
+        Out.str(" 18446744073709551615)");
+    }
+    Out.str(") ");
 }
 
 // Opens the condition that the key of node 8 or 16 is a row of its table.
@@ -1586,7 +1633,7 @@ fn declare_const(name: str, id: u64, ty: u64)
     if ty == 5 {
         Out.str(" Vec)\n(assert (<= 0 (vlen ");
         smt_slot(name, id);
-        Out.str(") 18446744073709551615))\n(assert (numbers ");
+        Out.str(") longest))\n(assert (numbers ");
         smt_slot(name, id);
         Out.str("))\n");
         return;
@@ -1693,13 +1740,8 @@ fn vc_prefix(fi: u64, loop_id: u64)
 fn unsupported_signed(nid: u64) -> bool
     uses { AstNodes }
 {
-    if AstNodes[nid].mixed_signed || AstNodes[nid].ty == 19 {
-        return true;
-    }
-    if AstNodes[nid].kind == 3 && AstNodes[nid].ty == 7 {
-        return AstNodes[nid].a < 40 || AstNodes[nid].a > 42;
-    }
-    false
+    AstNodes[nid].mixed_signed || AstNodes[nid].ty == 19
+        || (AstNodes[nid].kind == 32 && AstNodes[AstNodes[nid].a].ty != 7)
 }
 
 // Check before a caller can import a contract, including requires-only functions.
@@ -1712,7 +1754,7 @@ fn check_signed_proof(fi: u64)
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
         if unsupported_signed(nid) {
-            unproven(fi, ": i64 proofs support only checked addition, subtraction, multiplication and comparisons without mixed signedness");
+            unproven(fi, ": i64 proofs cannot use mixed signedness or Tainted<i64>");
         }
         nid += 1;
     }
@@ -1823,6 +1865,8 @@ fn smt_vec_sort()
     uses { State, Out }
 {
     Out.str("(declare-datatype Vec ((mkvec (vlen Int) (vdata (Array Int Int)))))\n");
+    // The runtime refuses more than PTRDIFF_MAX / 8 elements, see ax_vec_grow.
+    Out.str("(define-fun longest () Int 1152921504606846975)\n");
     Out.str("(define-fun vget ((v Vec) (i Int)) Int (select (vdata v) i))\n");
     if State[0].element_axioms {
         Out.str("(define-fun elem ((v Vec) (i Int)) Int (vget v i))\n(define-fun numbers ((v Vec)) Bool ");
@@ -1878,6 +1922,7 @@ fn smt_declarations(fi: u64)
     let _g0 = Guards.insert(0, true, 0);
     Out.reset();
     Out.str("(set-option :timeout 10000)\n(set-logic ALL)\n");
+    smt_signed_division();
     smt_record_sorts();
     // Passing the vector itself in smt_contract binds both observations to the same input.
     if uses_vectors(fi) {
@@ -1899,7 +1944,7 @@ fn smt_declarations(fi: u64)
         p = Params[p].next;
     }
     smt_tables(fi);
-    smt_count_functions(fi);
+    smt_count_functions();
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
         if (AstNodes[nid].kind == 4 || opaque_effect(nid)) && AstNodes[nid].ty != 1 {
@@ -2024,7 +2069,7 @@ fn is_term(nid: u64, params: u64, binder: u64) -> bool
     if k == 3 {
         return is_term(AstNodes[nid].b, params, binder) && is_term(AstNodes[nid].c, params, binder);
     }
-    if k == 6 {
+    if k == 6 || k == 32 {
         return is_term(AstNodes[nid].a, params, binder);
     }
     if k == 25 || k == 152 || k == 193 {
@@ -2074,7 +2119,7 @@ fn same_term(x: u64, y: u64) -> bool
     if k == 100 {
         return AstNodes[x].f == AstNodes[y].f;
     }
-    if k == 6 || k == 200 {
+    if k == 6 || k == 32 || k == 200 {
         return same_term(AstNodes[x].a, AstNodes[y].a);
     }
     if k == 252 {
@@ -2106,7 +2151,7 @@ fn has_part(nid: u64, slot: u64, term: u64) -> bool
     if k == 112 {
         return has_part(ListItems[AstNodes[nid].b].node_id, slot, term);
     }
-    if k == 6 {
+    if k == 6 || k == 32 {
         return has_part(AstNodes[nid].a, slot, term);
     }
     if k == 3 {
@@ -2124,7 +2169,7 @@ fn is_position(nid: u64, slot: u64) -> bool
     if k == 101 || k == 113 {
         return has_part(vec_index(nid), slot, 0);
     }
-    if k == 6 {
+    if k == 6 || k == 32 {
         return is_position(AstNodes[nid].a, slot);
     }
     if k == 3 {
@@ -2197,7 +2242,7 @@ fn term_at_head(nid: u64, loop_id: u64, slot: u64, value: u64, part: u64, part_v
         if b == 0 {
             return 0;
         }
-    } else if k == 6 || k == 25 || k == 110 || k == 111 {
+    } else if k == 6 || k == 32 || k == 25 || k == 110 || k == 111 {
         a = term_at_head(AstNodes[nid].a, loop_id, slot, value, part, part_value);
         if a == 0 {
             return 0;
@@ -2532,7 +2577,7 @@ fn smt_order(nid: u64, first: str, last: str)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
 {
     let order = AstNodes[nid].c;
-    Out.str(smt_operator(AstNodes[order].a));
+    Out.str(smt_operator(AstNodes[order].a, false));
     Out.str("(let ((s");
     Out.u64(AstNodes[nid].e);
     Out.str(" ");
@@ -2657,7 +2702,7 @@ fn element_at(nid: u64, slot: u64) -> u64
         }
         return element_at(index, slot);
     }
-    if k == 6 {
+    if k == 6 || k == 32 {
         return element_at(AstNodes[nid].a, slot);
     }
     if k != 3 {

@@ -140,7 +140,7 @@ bad_value wrong_type true
 
 cat > "$work/contract.ax" <<'AX'
 module contract
-fn identity(x: i64) -> i64 ensures |r| { r == x } { x / 1 }
+fn identity(x: i64, n: u64) -> i64 requires { n == 1 } ensures |r| { r == x } { x / n }
 fn main() -> u64 { 0 }
 AX
 reject contract 5 'i64|signed' --llvm

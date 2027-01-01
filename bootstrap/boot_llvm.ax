@@ -255,9 +255,23 @@ fn emit_table(tbl: u64)
 fn push_temp_vector(value: u64, ty: u64)
     uses { CallTmps }
 {
+    CallTmps[0].next = push_cleanup(1, value, ty, CallTmps[0].next);
+}
+
+fn push_cleanup(entry: u64, value: u64, ty: u64, live: u64) -> u64
+    uses { CallTmps }
+{
     let head = CallTmps.len();
-    let _owner = CallTmps.insert(value, 0, ty, CallTmps[0].next);
-    CallTmps[0].next = head;
+    let _e = CallTmps.insert(entry, value, 0, ty, live);
+    head
+}
+
+fn push_loop(l_next: u64, l_end: u64, live: u64) -> u64
+    uses { CallTmps }
+{
+    let head = push_cleanup(5, l_next, 0, live);
+    CallTmps[head].fn_ref = l_end;
+    head
 }
 
 // The containers in the struct that a call has returned.
@@ -296,7 +310,7 @@ fn emit_args(args: u64) -> u64
             }
         }
         let id = CallTmps.len();
-        let _k = CallTmps.insert(t, fn_ref, AstNodes[arg].ty, 0);
+        let _k = CallTmps.insert(0, t, fn_ref, AstNodes[arg].ty, 0);
         if head == 0 {
             head = id;
         } else {
@@ -1079,6 +1093,7 @@ fn drop_call_literals(args: u64, values: u64)
     while cur != 0 {
         let next = CallTmps[value].next;
         if owns_vector(ListItems[cur].node_id) {
+            CallTmps[value].entry = 1;
             CallTmps[value].next = live;
             live = value;
         }
@@ -1687,15 +1702,6 @@ fn emit_vector_move(nid: u64) -> u64
     value
 }
 
-// Adds the vector in a variable to the cleanup stack.
-fn push_vector_owner(slot: u64, live: u64) -> u64
-    uses { CallTmps }
-{
-    let head = CallTmps.len();
-    let _owner = CallTmps.insert(0, slot + 1, 5, live);
-    head
-}
-
 fn emit_vector_drop(value: u64, ty: u64)
     uses { State, Out }
 {
@@ -1737,40 +1743,38 @@ fn resource_entry(value: u64, live: u64) -> u64
         return 0;
     }
     let mut cur = live;
-    while CallTmps[cur].ty != AstNodes[value].ty || CallTmps[cur].tmp_id != AstNodes[value].e {
+    while CallTmps[cur].entry != 3 || CallTmps[cur].tmp_id != AstNodes[value].e {
         cur = CallTmps[cur].next;
     }
     cur
 }
 
-// The cleanup stack interleaves owned containers (their type, as a value or as
-// the slot fn_ref - 1), the slots of structs with an `impl Drop` (their type), returned ones (0), arena boundaries (17)
-// and loops (18, with condition and end labels). A jump stops at the first
-// loop. A return crosses all loops. Fallthrough consumes only this block.
+// The cleanup stack interleaves values to release, arena boundaries and loops.
+// A jump (160 `break`, 161 `continue`) stops at the first loop. A return crosses
+// all loops. Fallthrough consumes only this block.
 fn emit_cleanup(live: u64, outer: u64, jump: u64)
     uses { State, AstNodes, CallTmps, Out }
 {
     let mut cur = live;
     while cur != outer {
-        let kind = CallTmps[cur].ty;
-        if kind == 18 {
-            if jump == 160 {
-                emit_br(CallTmps[cur].fn_ref);
-                return;
-            }
-            if jump == 161 {
-                emit_br(CallTmps[cur].tmp_id);
-                return;
-            }
-        } else if kind == 17 {
-            Out.str("  call void @axiom_arena_exit()\n");
-        } else if CallTmps[cur].fn_ref != 0 {
-            emit_vector_drop(emit_load_slot(CallTmps[cur].fn_ref - 1, kind), kind);
-        } else if is_struct_type(kind) {
+        let entry = CallTmps[cur].entry;
+        let value = CallTmps[cur].tmp_id;
+        let ty = CallTmps[cur].ty;
+        if entry == 1 {
+            emit_vector_drop(value, ty);
+        } else if entry == 2 {
+            emit_vector_drop(emit_load_slot(value, ty), ty);
+        } else if entry == 3 {
             // The body can have changed the fields since the `let`.
-            emit_resource_drop(emit_load_slot(CallTmps[cur].tmp_id, kind), kind);
-        } else if kind != 0 {
-            emit_vector_drop(CallTmps[cur].tmp_id, kind);
+            emit_resource_drop(emit_load_slot(value, ty), ty);
+        } else if entry == 4 {
+            Out.str("  call void @axiom_arena_exit()\n");
+        } else if entry == 5 && jump == 160 {
+            emit_br(CallTmps[cur].fn_ref);
+            return;
+        } else if entry == 5 && jump == 161 {
+            emit_br(value);
+            return;
         }
         cur = CallTmps[cur].next;
     }
@@ -1787,11 +1791,11 @@ fn emit_ret(value: u64, live: u64)
     }
     let given = resource_entry(value, live);
     if given != 0 {
-        CallTmps[given].ty = 0;
+        CallTmps[given].entry = 6;
     }
     emit_cleanup(live, 0, 0);
     if given != 0 {
-        CallTmps[given].ty = AstNodes[value].ty;
+        CallTmps[given].entry = 3;
     }
     if t == 0 {
         Out.str("  ret i64 0\n");
@@ -1832,8 +1836,7 @@ fn emit_for(nid: u64, live: u64)
     Out.str("\n");
     emit_branch_i1(more, l_body, l_end);
     emit_label(l_body);
-    let boundary = CallTmps.len();
-    let _loop = CallTmps.insert(l_step, l_end, 18, live);
+    let boundary = push_loop(l_step, l_end, live);
     if !emit_block(AstNodes[nid].b, boundary) {
         emit_br(l_step);
     }
@@ -1875,12 +1878,10 @@ fn emit_block(blk: u64, outer: u64) -> bool
             // The containers in a literal stay on the stack until this block ends.
             live = CallTmps[0].next;
             if owns_vector(rhs) {
-                live = push_vector_owner(AstNodes[nid].e, live);
+                live = push_cleanup(2, AstNodes[nid].e, 5, live);
             }
             if k == 10 && owns_resource(AstNodes[rhs].ty) {
-                let head = CallTmps.len();
-                let _owner = CallTmps.insert(AstNodes[nid].e, 0, AstNodes[rhs].ty, live);
-                live = head;
+                live = push_cleanup(3, AstNodes[nid].e, AstNodes[rhs].ty, live);
             }
         } else if k == 12 {
             emit_ret(AstNodes[nid].a, live);
@@ -1897,8 +1898,7 @@ fn emit_block(blk: u64, outer: u64) -> bool
             emit_label(l_cond);
             emit_br_if(emit_expr(AstNodes[nid].a), l_body, l_end);
             emit_label(l_body);
-            let boundary = CallTmps.len();
-            let _loop = CallTmps.insert(l_cond, l_end, 18, live);
+            let boundary = push_loop(l_cond, l_end, live);
             if !emit_block(AstNodes[nid].b, boundary) {
                 emit_br(l_cond);
             }
@@ -1935,8 +1935,7 @@ fn emit_block(blk: u64, outer: u64) -> bool
             Out.str("\n");
         } else if k == 17 {
             Out.str("  call void @axiom_arena_enter()\n");
-            let boundary = CallTmps.len();
-            let _arena = CallTmps.insert(0, 0, 17, live);
+            let boundary = push_cleanup(4, 0, 0, live);
             if emit_block(AstNodes[nid].a, boundary) {
                 return true;
             }
@@ -2029,7 +2028,7 @@ fn emit_llvm_fn(fi: u64)
     cur = Fns[fi].param_head;
     while cur != 0 {
         if vector_mode(cur) == 93 {
-            live = push_vector_owner(i, live);
+            live = push_cleanup(2, i, 5, live);
         }
         i += 1;
         cur = Params[cur].next;
@@ -2283,7 +2282,7 @@ fn emit_llvm_module() -> u64
     Out.reset();
     CallTmps.clear();
     StrPool.clear();
-    let _c0 = CallTmps.insert(0, 0, 0, 0);
+    let _c0 = CallTmps.insert(0, 0, 0, 0, 0);
     emit_llvm_prelude();
     emit_externs();
     emit_audit_helper();
