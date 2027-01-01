@@ -1,5 +1,6 @@
 //! Resident Axiom daemon: JSON-line requests over a local Unix socket.
 
+use crate::ai::eval_probe;
 use crate::ai::evidence::run_tests;
 use crate::ai::recheck;
 use crate::backend::inc_jit::{IncrementalJitEngine, IncrementalRunResult};
@@ -11,6 +12,7 @@ use crate::util::rpc;
 use crate::verify::incremental::{
     CheckOutcome, IncrementalCheckReport, IncrementalDb, ModuleInput, ResidentReport,
 };
+use crate::verify::test_cache::EvalCache;
 use std::io::{self, BufRead, BufReader, Write};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -19,10 +21,11 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Keeps the JIT cache of functions and the proof cache in memory between requests.
+/// Keeps the JIT cache of functions, proof cache, and pure eval cache in memory between requests.
 pub struct AxiomDaemonEngine {
     pub jit: IncrementalJitEngine,
     pub verify_db: IncrementalDb,
+    pub eval_cache: EvalCache,
 }
 
 impl Default for AxiomDaemonEngine {
@@ -56,14 +59,17 @@ impl AxiomDaemonEngine {
         Self {
             jit: IncrementalJitEngine::new(),
             verify_db: IncrementalDb::new(),
+            eval_cache: EvalCache::default(),
         }
     }
 
     pub fn load_cache_from_dir(&mut self, dir: &Path) {
         self.verify_db = IncrementalDb::load_from_dir(dir);
+        self.eval_cache = EvalCache::load_from_dir(dir);
     }
 
-    pub fn save_cache_to_dir(&self, dir: &Path) -> Result<(), String> {
+    pub fn save_cache_to_dir(&mut self, dir: &Path) -> Result<(), String> {
+        self.eval_cache.persist_changes(dir);
         self.verify_db.save_to_dir(dir)
     }
 
@@ -107,25 +113,52 @@ impl AxiomDaemonEngine {
             "run" => self.run(&request),
             "check" => self.check(&request),
             "test" => self.test(&request),
+            "eval" => self.eval(&request),
             "repo_map" => match request.get("path") {
                 None => repo_map("."),
                 Some(Value::String(path)) => repo_map(path),
                 Some(_) => Err("'path' is not a string".into()),
             },
             "stats" => Ok(format!(
-                "{{\"ok\":true,\"total_runs\":{},\"cumulative_cache_hits\":{},\"cumulative_recompiles\":{},\"verify_cache_entries\":{}}}",
+                "{{\"ok\":true,\"total_runs\":{},\"cumulative_cache_hits\":{},\"cumulative_recompiles\":{},\"verify_cache_entries\":{},\"eval_cache_entries\":{}}}",
                 self.jit.total_runs,
                 self.jit.cumulative_cache_hits,
                 self.jit.cumulative_recompiles,
-                self.verify_db.cache_len()
+                self.verify_db.cache_len(),
+                self.eval_cache.len()
             )),
             "shutdown" => Ok("{\"ok\":true,\"status\":\"shutting_down\"}".into()),
             _ if request == Value::Null => Err("the request is not JSON".into()),
-            _ => Err("unknown axiomd cmd (use run|check|test|repo_map|stats|shutdown)".into()),
+            _ => Err("unknown axiomd cmd (use run|check|test|eval|repo_map|stats|shutdown)".into()),
         };
         let mut reply = reply.unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":{}}}", esc(&e)));
         reply.push('\n');
         (reply, cmd == "shutdown")
+    }
+
+    fn eval(&mut self, request: &Value) -> Result<String, String> {
+        let expr = request
+            .get("expr")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "eval request requires 'expr' string".to_owned())?;
+        let module = match (request.get("path"), request.get("source")) {
+            (Some(Value::String(path)), None) => {
+                crate::workspace::load_workspace(Path::new(path))?.merged
+            }
+            (None, Some(Value::String(source))) => {
+                crate::workspace::Sources::link_text(source)
+                    .map_err(String::from)?
+                    .merged
+            }
+            _ => return Err("eval request needs either 'path' or 'source' as a string".into()),
+        };
+        let res = eval_probe::eval_pure_expr(
+            &module,
+            expr,
+            Some(&mut self.eval_cache),
+            Some(&mut self.jit),
+        )?;
+        serde_json::to_string(&res).map_err(|e| e.to_string())
     }
 
     fn run(&mut self, request: &Value) -> Result<String, String> {

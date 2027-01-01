@@ -4,8 +4,8 @@ use super::inputs::Location;
 use super::*;
 use crate::ai::evidence::run_tests;
 use crate::ai::{
-    bindgen, cert, diff_fuzz, fuzzer, heal, infer_specs, mem_profile, migration_patch, ship,
-    superopt, synth,
+    bindgen, cert, diff_fuzz, eval_probe, fuzzer, heal, infer_specs, mem_profile, migration_patch,
+    ship, superopt, synth,
 };
 use crate::json::Value;
 use crate::parser::ParseError;
@@ -197,6 +197,42 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
                 )?,
             };
             migration_patch::render_migration_report_json(&report)?
+        }
+        "axiom_eval" => {
+            let (module, entry_src) = match a.root(&[])? {
+                Some(root) => {
+                    let ws = crate::workspace::load_workspace(root)?;
+                    let src = ws.entry().1.to_owned();
+                    (ws.merged, src)
+                }
+                None => {
+                    let ws = a.load()?;
+                    let src = ws.entry().1.to_owned();
+                    (ws.merged, src)
+                }
+            };
+            if a.flag("watch", false) {
+                let probes = eval_probe::eval_watch_probes(
+                    &module,
+                    &entry_src,
+                    Some(&mut state.eval_cache),
+                    Some(&mut state.jit),
+                );
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": probes.iter().all(|p| p.ok),
+                    "probes": probes,
+                }))
+                .map_err(|e| e.to_string())?
+            } else {
+                let expr = a.need("expr")?;
+                let res = eval_probe::eval_pure_expr(
+                    &module,
+                    expr,
+                    Some(&mut state.eval_cache),
+                    Some(&mut state.jit),
+                )?;
+                serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+            }
         }
         "axiom_migrate" => render_migrate_json(&migrate_to_axiom(
             a.source()?,

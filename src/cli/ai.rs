@@ -39,6 +39,100 @@ fn basis(clause: &crate::infer_specs::InferredClause) -> String {
 
 pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bool) -> bool {
     match cmd {
+        "eval" => {
+            let watch = args.iter().any(|a| a == "--watch");
+            let no_cache = args.iter().any(|a| a == "--no-cache");
+            let expr_arg = args.get(3).filter(|a| !a.starts_with('-')).cloned();
+            if !watch && expr_arg.is_none() {
+                eprintln!("axiom eval requires <expr> or --watch");
+                process::exit(1);
+            }
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("eval load error: {e}");
+                process::exit(1);
+            });
+            let mut cache = (!no_cache)
+                .then(|| crate::verify::test_cache::EvalCache::load_from_dir(&ws.root_dir));
+            let mut jit = crate::inc_jit::IncrementalJitEngine::new();
+            if watch {
+                let entry_src = &ws.entry().1;
+                let probes = crate::eval_probe::eval_watch_probes(
+                    &ws.merged,
+                    entry_src,
+                    cache.as_mut(),
+                    Some(&mut jit),
+                );
+                if let Some(mut c) = cache {
+                    c.persist_changes(&ws.root_dir);
+                }
+                let all_ok = probes.iter().all(|p| p.ok);
+                if json_flag {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": all_ok,
+                            "probes": probes,
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    for p in &probes {
+                        if p.ok {
+                            let tag = if p.cached { " [CACHED]" } else { "" };
+                            println!(
+                                "line {}: //> {} => {} : {}{}",
+                                p.line,
+                                p.expr,
+                                p.value.as_deref().unwrap_or(""),
+                                p.ty.as_deref().unwrap_or(""),
+                                tag
+                            );
+                        } else {
+                            println!(
+                                "line {}: //> {} => ERROR: {}",
+                                p.line,
+                                p.expr,
+                                p.error.as_deref().unwrap_or("unknown")
+                            );
+                        }
+                    }
+                }
+                if !all_ok {
+                    process::exit(2);
+                }
+            } else {
+                let expr = expr_arg.unwrap();
+                match crate::eval_probe::eval_pure_expr(
+                    &ws.merged,
+                    &expr,
+                    cache.as_mut(),
+                    Some(&mut jit),
+                ) {
+                    Ok(res) => {
+                        if let Some(mut c) = cache {
+                            c.persist_changes(&ws.root_dir);
+                        }
+                        if json_flag {
+                            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                        } else {
+                            let tag = if res.cached { " [CACHED]" } else { "" };
+                            println!("{} : {}{}", res.value, res.ty, tag);
+                        }
+                    }
+                    Err(e) => {
+                        if json_flag {
+                            println!(
+                                "{}",
+                                serde_json::json!({ "ok": false, "expr": expr, "error": e })
+                            );
+                        } else {
+                            eprintln!("eval error: {e}");
+                        }
+                        process::exit(2);
+                    }
+                }
+            }
+        }
         "verify-bin" => {
             let integrity = args.iter().any(|arg| arg == "--integrity-only");
             let key = key_arg(args, "--trusted-key").map(|bytes| {

@@ -42,6 +42,7 @@ Build & Run
   axiom init         <dir> [--name <pkg>]
   axiom run          <file.ax|dir> [--jit] [--fn main] [--seed 0x1234]
                      [--db ./durable.db]
+  axiom eval         <file.ax|dir> [<expr>] [--watch] [--no-cache] [--json]
   axiom build        <file.ax|dir>
                      [--fast|--target native|arm64-fast|x86_64-fast|wasm|wasi]
                      [--cert [--sign-key seed.bin]] [-o out]

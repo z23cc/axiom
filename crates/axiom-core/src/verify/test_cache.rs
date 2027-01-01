@@ -25,11 +25,16 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const TEST_CACHE_FILE: &str = "test_cache.tsv";
+const EVAL_CACHE_FILE: &str = "eval_cache.tsv";
 const MAX_ENTRIES: usize = 2048;
 static TEST_CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn test_cache_header() -> String {
     format!("axiom-test-cache\t{}", crate::build_id())
+}
+
+fn eval_cache_header() -> String {
+    format!("axiom-eval-cache\t{}", crate::build_id())
 }
 
 fn test_cache_seal(payload: &str) -> Option<String> {
@@ -296,6 +301,137 @@ impl TestCache {
         ));
         if fs::write(&tmp, entries).is_ok() {
             let dst = dir.join(TEST_CACHE_FILE);
+            if fs::rename(&tmp, &dst).is_ok() {
+                self.dirty = false;
+            } else {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+}
+
+/// Cached result of a deterministic pure watch / eval expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvalCacheEntry {
+    pub ty: String,
+    pub value: String,
+}
+
+/// Sealed, content-addressed cache of pure expression evaluations (`axiom eval` / LSP `//>` / MCP `axiom_eval`).
+#[derive(Debug, Default, Clone)]
+pub struct EvalCache {
+    entries: BTreeMap<String, EvalCacheEntry>,
+    dirty: bool,
+}
+
+impl EvalCache {
+    pub fn load_from_dir(root_dir: &Path) -> Self {
+        let dir = resolve_proof_cache_dir(root_dir);
+        let mut cache = Self::default();
+        let cache_file = dir.join(".axiom").join(EVAL_CACHE_FILE);
+        let Ok(mut text) = fs::read_to_string(cache_file) else {
+            return cache;
+        };
+        let header = eval_cache_header();
+        let Some(rest) = text
+            .strip_prefix(header.as_str())
+            .and_then(|s| s.strip_prefix('\n'))
+        else {
+            return cache;
+        };
+        let Some((seal, _)) = rest.split_once('\n') else {
+            return cache;
+        };
+        let seal = seal.to_owned();
+        let start = header.len() + 1;
+        text.replace_range(start..start + seal.len() + 1, "");
+        if test_cache_seal(&text).as_deref() != Some(seal.as_str()) {
+            return cache;
+        }
+        for line in text[start..].lines() {
+            let Some((hash, payload)) = line.split_once('\t') else {
+                continue;
+            };
+            if hash.len() != 64 {
+                continue;
+            }
+            if let Some(crate::json::Value::Object(map)) = crate::json::parse(payload)
+                && let (
+                    Some(crate::json::Value::String(ty)),
+                    Some(crate::json::Value::String(value)),
+                ) = (map.get("ty"), map.get("value"))
+            {
+                cache.entries.insert(
+                    hash.to_owned(),
+                    EvalCacheEntry {
+                        ty: ty.clone(),
+                        value: value.clone(),
+                    },
+                );
+            }
+        }
+        cache
+    }
+
+    pub fn get(&self, key: &Digest) -> Option<&EvalCacheEntry> {
+        self.entries.get(&to_hex(key))
+    }
+
+    pub fn record(&mut self, key: &Digest, ty: &str, value: &str) {
+        let hex = to_hex(key);
+        let next = EvalCacheEntry {
+            ty: ty.to_owned(),
+            value: value.to_owned(),
+        };
+        if self.entries.get(&hex) != Some(&next) {
+            if self.entries.len() >= MAX_ENTRIES
+                && let Some(first) = self.entries.keys().next().cloned()
+            {
+                self.entries.remove(&first);
+            }
+            self.entries.insert(hex, next);
+            self.dirty = true;
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn persist_changes(&mut self, root_dir: &Path) {
+        if !self.dirty {
+            return;
+        }
+        let dir = resolve_proof_cache_dir(root_dir).join(".axiom");
+        if fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let mut out = format!("{}\n", eval_cache_header());
+        let start = out.len();
+        for (hash, entry) in &self.entries {
+            let _ = writeln!(
+                out,
+                "{hash}\t{{\"ty\":{},\"value\":{}}}",
+                crate::json::esc(&entry.ty),
+                crate::json::esc(&entry.value)
+            );
+        }
+        let Some(seal) = test_cache_seal(&out) else {
+            return;
+        };
+        out.insert_str(start, &format!("{seal}\n"));
+        let seq = TEST_CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(
+            ".{EVAL_CACHE_FILE}.{}.{}.tmp",
+            std::process::id(),
+            seq
+        ));
+        if fs::write(&tmp, out).is_ok() {
+            let dst = dir.join(EVAL_CACHE_FILE);
             if fs::rename(&tmp, &dst).is_ok() {
                 self.dirty = false;
             } else {

@@ -27,6 +27,7 @@ mod doctest_negative;
 mod doctest_proof;
 mod doctest_run;
 mod edit_and_verify;
+mod eval_probe;
 mod inc_reuse;
 mod incremental_cache;
 mod infra_combined;

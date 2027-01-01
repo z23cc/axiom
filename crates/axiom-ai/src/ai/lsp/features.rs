@@ -696,6 +696,21 @@ pub(super) fn build_inlay_hints(
             _ => {}
         }
     }
+
+    // Unison-inspired inline pure watch probes (`//> <expr>` -> `=> <value>` inlay hint).
+    for (line, expr) in crate::ai::eval_probe::extract_watch_probes(src) {
+        if line >= lo && line <= hi {
+            let label = match crate::ai::eval_probe::eval_pure_expr(&ws.merged, &expr, None, None) {
+                Ok(res) => format!(" => {} : {}", res.value, res.ty),
+                Err(err) => format!(" => [watch error: {err}]"),
+            };
+            hints.push(format!(
+                "{{\"position\":{},\"label\":{},\"kind\":1,\"paddingLeft\":true,\"paddingRight\":false}}",
+                index.position_json(index.line_end(line - 1)),
+                esc(&label)
+            ));
+        }
+    }
     hints
 }
 

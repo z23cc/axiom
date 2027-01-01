@@ -40,6 +40,14 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
                 ("--db", Text),
             ],
         ),
+        "eval" => (
+            1..=2,
+            &[
+                ("--watch", Switch),
+                ("--no-cache", Switch),
+                ("--json", Switch),
+            ],
+        ),
         "build" => (
             1..=1,
             &[

@@ -5,6 +5,7 @@ pub mod bindgen;
 pub mod cert;
 pub mod debug_map;
 pub mod diff_fuzz;
+pub mod eval_probe;
 pub(crate) mod evidence;
 pub mod fuzzer;
 pub mod heal;
