@@ -19,6 +19,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 MAIN = re.compile(r"^\s*(?:pub\s+)?fn\s+main\s*\(", re.MULTILINE)
 EMITTED = {
+    "examples/billing/billing_fullstack.ax",
+    "examples/billing/billing_proven.ax",
     "examples/ledger/edge.ax",
     "examples/ledger/native.ax",
     "examples/reactor/echo.ax",
@@ -38,8 +40,6 @@ EMITTED = {
     "examples/systems/soa_perf_bench.ax",
 }
 CHECKED = EMITTED | {
-    "examples/billing/billing_fullstack.ax",
-    "examples/billing/billing_proven.ax",
     "examples/resp_kv/server.ax",
 }
 
