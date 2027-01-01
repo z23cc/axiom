@@ -642,6 +642,14 @@ impl<'p, 'a> Resolver<'p, 'a> {
         });
     }
 
+    /// Whether `raw` refers to a private item of this module.
+    fn is_own_private(&self, raw: &str) -> bool {
+        let (prefix, name) = raw.rsplit_once("::").unwrap_or((self.module, raw));
+        self.prefixes.get(prefix) == Some(&self.module)
+            && self.program.has(self.module, name)
+            && is_private(self.program.files[self.module], name)
+    }
+
     /// The modules with an item that `name`, without a prefix, can mean here.
     fn candidates(&self, name: &str) -> Vec<&'a str> {
         if self.program.has(self.module, name) {
@@ -962,6 +970,13 @@ impl<'p, 'a> Resolver<'p, 'a> {
             Item::Impl(im) => {
                 self.span = im.span;
                 if !im.trait_name.is_empty() {
+                    // The methods of a trait are as visible as the trait. Only its own module can
+                    // implement a private one.
+                    if self.is_own_private(&im.trait_name) {
+                        im.methods
+                            .iter_mut()
+                            .for_each(|method| method.is_priv = true);
+                    }
                     im.trait_name = self.reference(&im.trait_name);
                 }
                 let params = im.type_params.clone();

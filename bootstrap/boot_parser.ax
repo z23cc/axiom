@@ -2635,8 +2635,7 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
 {
     let first_node = AstNodes.len();
     let is_gpu = self_ty == 0 && eat(90);
-    // The methods of a trait are as visible as the trait.
-    let is_private = self_ty != 0 && !eat_pub() && impl_id == 0;
+    let is_private = self_ty != 0 && !eat_pub();
     let _fk = expect(2, "`fn`");
     let name = expect(20, "the name of a function");
     check_plain(name);
@@ -2831,11 +2830,20 @@ fn parse_impl(mi: u64)
         refuse(name, "an inherent impl requires a named struct");
     }
     let _n = new_node(31, name, 0, 0, 0);
+    let mut fi = Fns.len();
     let _lb = expect(32, "`{`");
     while peek_k() != 33 {
         parse_fn(mi, ty, impl_id);
     }
     let _rb = bump();
+    if impl_id != 0 {
+        // The methods of a trait are as visible as the trait. check_impl refuses an unknown one.
+        let owner = find_item(name, 0);
+        while fi < Fns.len() {
+            Fns[fi].is_private = owner != 0 && is_hidden(owner);
+            fi += 1;
+        }
+    }
 }
 
 fn parse_module_head() -> u64

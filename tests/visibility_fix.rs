@@ -47,7 +47,7 @@ fn main() -> u64 uses { Rows } {
     let p = new l::Pair { left: 1, right: 2 };
     let g = Gate.make(7);
     let n = Rows.insert(5, 6);
-    l::start() +% p.left +% keep(g.size()) +% guarded(g) +% open(10) +% small(1)
+    l::start() +% p.left +% keep(2) +% guarded(g) +% open(10) +% small(1)
         +% sizes(line()) +% Rows[0].n
 }
 ";
@@ -149,7 +149,7 @@ impl S {
     fn inner(self) -> u64 { self.b }
 }
 pub enum E { One { n: u64 } }
-trait Show { fn show(self) -> u64; }
+pub trait Show { fn show(self) -> u64; }
 impl Show for S { fn show(self) -> u64 { self.inner() } }
 pub fn one() -> E { new E.One { n: 1 } }
 pub @server table T { id: u64 }
