@@ -656,12 +656,12 @@ fn main() -> u64 { left(4) + right(5) + value() }
 }
 
 #[test]
-fn smt_fallback_shows_the_take_call_without_the_generated_live_flag() {
+fn a_failed_proof_about_a_take_in_a_branch_hides_the_live_flag() {
     let source = "module m
 struct D { n: u64 }
 impl Drop for D { fn drop(self) { 1 / 1; } }
 fn eat(take v: Vec<u64>) -> u64 { 1 }
-fn f(b: bool) -> u64 ensures |r| { r <= 1 } {
+fn f(b: bool) -> u64 ensures |r| { r < 1 } {
     let d = new D { n: 1 };
     let v = [1];
     let n = if b { eat(take v) } else { 0 };
@@ -677,9 +677,8 @@ fn main() -> u64 { f(true) }";
         .iter()
         .find(|row| row["symbol"].as_str().unwrap().starts_with("m.f#"))
         .unwrap();
-    assert_eq!(verification["status"], "FALLBACK_SIM", "{json}");
-    for output in [text.as_str(), verification["note"].as_str().unwrap()] {
-        assert!(output.contains("eat(take v)"), "{output}");
+    assert_eq!(verification["status"], "PROOF_FAILED", "{json}");
+    for output in [text, verification.to_string()] {
         assert!(!output.contains("__ax_live_"), "{output}");
     }
 }
@@ -741,7 +740,7 @@ fn drop_fault_preserves_shadowed_self_in_text_and_json() {
 }
 
 #[test]
-fn smt_fallback_shows_the_source_call_without_generated_drop_names() {
+fn a_fault_in_the_drop_of_an_operand_hides_generated_names() {
     let source = "module m
 struct D { n: u64 }
 impl Drop for D { fn drop(self) { 1 / self.n; } }
@@ -761,9 +760,9 @@ fn main() -> bool { f() }";
         .iter()
         .find(|row| row["symbol"].as_str().unwrap().starts_with("m.f#"))
         .unwrap();
-    assert_eq!(verification["status"], "FALLBACK_SIM", "{json}");
-    for output in [text.as_str(), verification["note"].as_str().unwrap()] {
-        assert!(output.contains("mk(0)"), "{output}");
+    assert_eq!(verification["status"], "PROOF_FAILED", "{json}");
+    for output in [text, verification.to_string()] {
+        assert!(output.contains("div_by_zero on (1 / self.n)"), "{output}");
         assert!(
             !output.contains("__ax_") && !output.contains("D__drop"),
             "{output}"

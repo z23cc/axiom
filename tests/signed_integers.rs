@@ -1072,11 +1072,10 @@ fn smt_does_not_assume_signed_reads_are_nonnegative() {
 }
 
 #[test]
-fn smt_falls_back_for_return_inside_if_expression() {
+fn smt_follows_a_return_inside_an_if_expression() {
     let body = "let c: u64 = 1; let y = if c == 1 { return 7; 2 } else { 3 }; y";
-    for claim in ["r == 2", "r == 7"] {
-        assert_claim("", "u64", body, claim, VerifyStatus::FallbackSim);
-    }
+    assert_claim("", "u64", body, "r == 2", VerifyStatus::ProofFailed);
+    assert_claim("", "u64", body, "r == 7", VerifyStatus::Proven);
 }
 
 #[test]

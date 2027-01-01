@@ -876,222 +876,115 @@ impl<'a> SmtBuilder<'a> {
             return self.match_variants(cases, arms, state, initial);
         }
         let (arm, rest) = arms.split_first()?;
-        fn smt_int_lit(n: i128) -> String {
-            if n < 0 {
-                format!("(- {})", -n)
-            } else {
-                n.to_string()
-            }
-        }
-        fn smt_simple_pat_cond(pat: &Pattern, val: &SymVal) -> Option<String> {
-            match (pat, val) {
-                (Pattern::Wildcard, _) => Some("true".into()),
-                (Pattern::Int(n), SymVal::Int(s, _)) => {
-                    Some(format!("(= {s} {})", smt_int_lit(*n)))
-                }
-                (
-                    Pattern::Range {
-                        start,
-                        end,
-                        inclusive,
-                    },
-                    SymVal::Int(s, _),
-                ) => {
-                    let lo = smt_int_lit(*start);
-                    let hi = smt_int_lit(*end);
-                    let upper = if *inclusive {
-                        format!("(<= {s} {hi})")
-                    } else {
-                        format!("(< {s} {hi})")
-                    };
-                    Some(format!("(and (>= {s} {lo}) {upper})"))
-                }
-                (Pattern::Bool(want), SymVal::Bool(b)) => Some(if *want {
-                    b.clone()
-                } else {
-                    format!("(not {b})")
-                }),
-                (Pattern::Or(alts), v) => {
-                    let mut cs = Vec::with_capacity(alts.len());
-                    for a in alts {
-                        cs.push(smt_simple_pat_cond(a, v)?);
-                    }
-                    if cs.iter().any(|c| c == "true") {
-                        Some("true".into())
-                    } else if cs.len() == 1 {
-                        Some(cs.remove(0))
-                    } else {
-                        Some(format!("(or {})", cs.join(" ")))
-                    }
-                }
-                (Pattern::Tuple(sub), SymVal::Struct(_, sfields)) if sub.len() == sfields.len() => {
-                    let mut cs = Vec::new();
-                    for (i, sp) in sub.iter().enumerate() {
-                        let fv = sfields.get(&format!("_{i}"))?;
-                        let c = smt_simple_pat_cond(sp, fv)?;
-                        if c != "true" {
-                            cs.push(c);
-                        }
-                    }
-                    match cs.len() {
-                        0 => Some("true".into()),
-                        1 => Some(cs.remove(0)),
-                        _ => Some(format!("(and {})", cs.join(" "))),
-                    }
-                }
-                _ => None,
-            }
-        }
-        let (pattern_cond, bound) = match (&arm.pattern, scrutinee) {
-            (Pattern::Wildcard, _) => (None, None),
-            (Pattern::Bind(name), _) => (None, Some(name)),
-            (Pattern::Bool(want), SymVal::Bool(b)) => {
-                let cond = if *want {
-                    b.clone()
-                } else {
-                    format!("(not {b})")
-                };
-                (Some(cond), None)
-            }
-            (Pattern::Int(n), SymVal::Int(s, _)) => {
-                (Some(format!("(= {s} {})", smt_int_lit(*n))), None)
-            }
-            (Pattern::Range { .. }, SymVal::Int(_, _)) | (Pattern::Or(_), _) => {
-                let c = smt_simple_pat_cond(&arm.pattern, scrutinee)?;
-                if c == "true" {
-                    (None, None)
-                } else {
-                    (Some(c), None)
-                }
-            }
-            (
-                Pattern::Variant {
-                    typestate,
-                    variant,
-                    bind,
-                    ..
-                },
-                SymVal::Variant(ts, held, _),
-            ) if typestate == ts => {
-                if variant != held {
-                    return self.eval_arms(scrutinee, rest, state, initial);
-                }
-                (None, bind.as_ref())
-            }
-            (Pattern::Tuple(pats), SymVal::Struct(_, fields)) if pats.len() == fields.len() => {
-                let mut conds: Vec<String> = Vec::new();
-                let mut binds: Vec<(&str, SymVal)> = Vec::new();
-                let mut stack: Vec<(&Pattern, &SymVal)> = Vec::new();
-                for (i, p) in pats.iter().enumerate() {
-                    let fv = fields.get(&format!("_{i}"))?;
-                    stack.push((p, fv));
-                }
-                while let Some((p, fv)) = stack.pop() {
-                    match (p, fv) {
-                        (Pattern::Wildcard, _) => {}
-                        (Pattern::Bind(n), v) => binds.push((n.as_str(), v.clone())),
-                        (Pattern::Int(n), SymVal::Int(s, _)) => {
-                            conds.push(format!("(= {s} {})", smt_int_lit(*n)))
-                        }
-                        (Pattern::Range { .. }, SymVal::Int(_, _)) | (Pattern::Or(_), _) => {
-                            let c = smt_simple_pat_cond(p, fv)?;
-                            if c != "true" {
-                                conds.push(c);
-                            }
-                        }
-                        (Pattern::Bool(want), SymVal::Bool(b)) => {
-                            conds.push(if *want {
-                                b.clone()
-                            } else {
-                                format!("(not {b})")
-                            });
-                        }
-                        (Pattern::Tuple(sub), SymVal::Struct(_, sfields))
-                            if sub.len() == sfields.len() =>
-                        {
-                            for (i, sp) in sub.iter().enumerate() {
-                                stack.push((sp, sfields.get(&format!("_{i}"))?));
-                            }
-                        }
-                        _ => return None,
-                    }
-                }
-                let pat_cond = match conds.len() {
-                    0 => None,
-                    1 => Some(conds.remove(0)),
-                    _ => Some(format!("(and {})", conds.join(" "))),
-                };
-                let with_binds = |this: &mut Self, e: &Expr, state: &mut SymState| {
-                    let depth = state.shadowed.len();
-                    for (name, val) in &binds {
-                        state.bind(name, val.clone(), None);
-                    }
-                    let v = this.eval_expr(e, state, initial);
-                    state.leave_scope(depth);
-                    v
-                };
-                let cond = match (pat_cond, &arm.guard) {
-                    (None, None) => return with_binds(self, &arm.body, state),
-                    (Some(pattern), None) => pattern,
-                    (None, Some(guard)) => with_binds(self, guard, state)?.smt_expr()?,
-                    (Some(pattern), Some(guard)) => {
-                        let (guard, ()) = self.fork(
-                            &pattern,
-                            state,
-                            |this, state| with_binds(this, guard, state),
-                            |_, _| Some(()),
-                        )?;
-                        format!("(and {pattern} {})", guard.smt_expr()?)
-                    }
-                };
-                if rest.is_empty() {
-                    self.require_match(arm, cond, state);
-                    return with_binds(self, &arm.body, state);
-                }
-                let (matched, rest_val) = self.fork(
-                    &cond,
-                    state,
-                    |this, state| with_binds(this, &arm.body, state),
-                    |this, state| this.eval_arms(scrutinee, rest, state, initial),
-                )?;
-                return self.either(&cond, matched, rest_val);
-            }
-            _ => return None,
+        let Some((cond, names)) = self.arm_test(arm, scrutinee, state, initial)? else {
+            return self.eval_arms(scrutinee, rest, state, initial);
         };
-        let with_bound = |this: &mut Self, e: &Expr, state: &mut SymState| {
-            let depth = state.shadowed.len();
-            if let Some(name) = bound {
-                state.bind(name, scrutinee.clone(), None);
+        if cond != "true" && !rest.is_empty() {
+            let (then, other) = self.fork(
+                &cond,
+                state,
+                |this, state| this.eval_named(&arm.body, &names, state, initial),
+                |this, state| this.eval_arms(scrutinee, rest, state, initial),
+            )?;
+            return self.either(&cond, then, other);
+        }
+        if cond != "true" {
+            self.require_match(arm, cond, state);
+        }
+        self.eval_named(&arm.body, &names, state, initial)
+    }
+
+    /// Follows each arm of a `match` as a path of its own, because its statements can assign,
+    /// return or fail.
+    pub(super) fn exec_arms(
+        &mut self,
+        scrutinee: &SymVal,
+        arms: &[MatchArm],
+        mut state: SymState,
+        initial: &SymState,
+        paths: &mut Vec<SymState>,
+    ) -> Option<()> {
+        if let SymVal::Variants(_, cases) = scrutinee {
+            let ((_, last), earlier) = cases.split_last()?;
+            for (guard, value) in earlier {
+                let (held, other) = state.split(guard);
+                self.exec_arms(value, arms, held, initial, paths)?;
+                state = other;
             }
-            let v = this.eval_expr(e, state, initial);
-            state.leave_scope(depth);
-            v
+            return self.exec_arms(last, arms, state, initial, paths);
+        }
+        let (arm, rest) = arms.split_first()?;
+        let Some((cond, names)) = self.arm_test(arm, scrutinee, &mut state, initial)? else {
+            return self.exec_arms(scrutinee, rest, state, initial, paths);
         };
-        let cond = match (pattern_cond, &arm.guard) {
-            (None, None) => return with_bound(self, &arm.body, state),
-            (Some(pattern), None) => pattern,
-            (None, Some(guard)) => with_bound(self, guard, state)?.smt_expr()?,
-            (Some(pattern), Some(guard)) => {
+        let other = if cond == "true" {
+            None
+        } else if rest.is_empty() {
+            self.require_match(arm, cond, &mut state);
+            None
+        } else {
+            let (matched, other) = state.split(&cond);
+            state = matched;
+            Some(other)
+        };
+        let depth = state.shadowed.len();
+        for (name, value) in names {
+            state.bind(&name, value, None);
+        }
+        let first = paths.len();
+        self.exec_stmts(&[], Some(&arm.body), state, initial, paths)?;
+        for path in paths[first..].iter_mut().filter(|path| !path.has_left()) {
+            path.leave_scope(depth);
+        }
+        match other {
+            Some(other) => self.exec_arms(scrutinee, rest, other, initial, paths),
+            None => Some(()),
+        }
+    }
+
+    /// When `arm` runs, and the names that it gives to parts of the value. `None` in the result
+    /// means that its pattern cannot match.
+    fn arm_test(
+        &mut self,
+        arm: &MatchArm,
+        scrutinee: &SymVal,
+        state: &mut SymState,
+        initial: &SymState,
+    ) -> Option<Option<(String, Names)>> {
+        let mut names = Names::new();
+        let pattern = pattern_test(&arm.pattern, scrutinee, &mut names)?;
+        let cond = match (pattern.as_str(), &arm.guard) {
+            ("false", _) => return Some(None),
+            (_, None) => pattern,
+            ("true", Some(guard)) => self.eval_named(guard, &names, state, initial)?.smt_expr()?,
+            (_, Some(guard)) => {
                 let (guard, ()) = self.fork(
                     &pattern,
                     state,
-                    |this, state| with_bound(this, guard, state),
+                    |this, state| this.eval_named(guard, &names, state, initial),
                     |_, _| Some(()),
                 )?;
                 format!("(and {pattern} {})", guard.smt_expr()?)
             }
         };
-        if rest.is_empty() {
-            self.require_match(arm, cond, state);
-            return with_bound(self, &arm.body, state);
+        Some(Some((cond, names)))
+    }
+
+    /// The value of `expr`, where `names` are in scope.
+    fn eval_named(
+        &mut self,
+        expr: &Expr,
+        names: &Names,
+        state: &mut SymState,
+        initial: &SymState,
+    ) -> Option<SymVal> {
+        let depth = state.shadowed.len();
+        for (name, value) in names {
+            state.bind(name, value.clone(), None);
         }
-        let (then, other) = self.fork(
-            &cond,
-            state,
-            |this, state| with_bound(this, &arm.body, state),
-            |this, state| this.eval_arms(scrutinee, rest, state, initial),
-        )?;
-        self.either(&cond, then, other)
+        let value = self.eval_expr(expr, state, initial);
+        state.leave_scope(depth);
+        value
     }
 
     /// The value of `expr`, of which only the type is known.
@@ -2645,6 +2538,85 @@ impl<'a> SmtBuilder<'a> {
 }
 
 /// Whether `a` and `b` have the same text, if both are a `str`.
+/// The names that a pattern gives to parts of the value.
+type Names = Vec<(String, SymVal)>;
+
+/// The condition under which `value` matches `pattern`. It is `true` or `false` if that is known.
+fn pattern_test(pattern: &Pattern, value: &SymVal, names: &mut Names) -> Option<String> {
+    let literal = |n: i128| match n {
+        0.. => n.to_string(),
+        _ => format!("(- {})", n.unsigned_abs()),
+    };
+    Some(match (pattern, value) {
+        (Pattern::Wildcard, _) => "true".into(),
+        (Pattern::Bind(name), _) => {
+            names.push((name.clone(), value.clone()));
+            "true".into()
+        }
+        (Pattern::Bool(true), SymVal::Bool(b)) => b.clone(),
+        (Pattern::Bool(false), SymVal::Bool(b)) => format!("(not {b})"),
+        (Pattern::Int(n), SymVal::Int(s, _)) => format!("(= {s} {})", literal(*n)),
+        (
+            Pattern::Range {
+                start,
+                end,
+                inclusive,
+            },
+            SymVal::Int(s, _),
+        ) => {
+            let below = if *inclusive { "<=" } else { "<" };
+            let (start, end) = (literal(*start), literal(*end));
+            format!("(and (>= {s} {start}) ({below} {s} {end}))")
+        }
+        (
+            Pattern::Variant {
+                typestate,
+                variant,
+                bind,
+                ..
+            },
+            SymVal::Variant(ts, held, _),
+        ) if typestate == ts => {
+            if variant != held {
+                return Some("false".into());
+            }
+            names.extend(bind.iter().map(|name| (name.clone(), value.clone())));
+            "true".into()
+        }
+        (Pattern::Or(alternatives), _) => {
+            let named = names.len();
+            let mut tests = Vec::new();
+            for alternative in alternatives {
+                tests.push(pattern_test(alternative, value, names)?);
+            }
+            if names.len() > named {
+                return None;
+            }
+            tests.retain(|test| test != "false");
+            match tests.as_slice() {
+                [] => "false".into(),
+                [test] => test.clone(),
+                tests if tests.iter().any(|test| test == "true") => "true".into(),
+                tests => format!("(or {})", tests.join(" ")),
+            }
+        }
+        (Pattern::Tuple(parts), SymVal::Struct(_, fields)) if parts.len() == fields.len() => {
+            let mut tests = Vec::new();
+            for (i, part) in parts.iter().enumerate() {
+                tests.push(pattern_test(part, fields.get(&format!("_{i}"))?, names)?);
+            }
+            tests.retain(|test| test != "true");
+            match tests.as_slice() {
+                [] => "true".into(),
+                [test] => test.clone(),
+                tests if tests.iter().any(|test| test == "false") => "false".into(),
+                tests => format!("(and {})", tests.join(" ")),
+            }
+        }
+        _ => return None,
+    })
+}
+
 fn same_text(a: &SymVal, b: &SymVal, state: &mut SymState) -> Option<String> {
     let (SymVal::Text { id: a, len: m }, SymVal::Text { id: b, len: n }) = (a, b) else {
         return None;

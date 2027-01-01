@@ -2,11 +2,38 @@
 
 use super::*;
 
-/// Whether an arm of an `if`, or an arm of the `if` that is its value, has statements.
+/// Whether an arm of an `if`, or an arm of the branches that are its value, has statements.
 fn arm_has_statements(arm: &Block) -> bool {
-    !arm.stmts.is_empty()
-        || matches!(arm.tail.as_deref(), Some(Expr::IfExpr { then_blk, else_blk, .. })
-            if arm_has_statements(then_blk) || arm_has_statements(else_blk))
+    !arm.stmts.is_empty() || arm.tail.as_deref().is_some_and(has_paths)
+}
+
+/// Whether `expr` branches, and an arm has statements that can assign, return or fail. Then each
+/// arm is a path of its own.
+fn has_paths(expr: &Expr) -> bool {
+    match expr {
+        Expr::IfExpr {
+            then_blk, else_blk, ..
+        } => match expr.as_block() {
+            Some(block) => block_has_paths(block),
+            None => arm_has_statements(then_blk) || arm_has_statements(else_blk),
+        },
+        Expr::Match { arms, .. } => arms.iter().any(|arm| match arm.body.as_block() {
+            Some(block) => block_has_paths(block),
+            None => has_paths(&arm.body) || matches!(arm.body, Expr::Try { .. }),
+        }),
+        _ => false,
+    }
+}
+
+/// Whether `block` has more than `eval_block` translates.
+fn block_has_paths(block: &Block) -> bool {
+    let leaves = |expr: &Expr| has_paths(expr) || matches!(expr, Expr::Try { .. });
+    block.tail.as_deref().is_some_and(leaves)
+        || block.stmts.iter().any(|stmt| match stmt {
+            Stmt::Let { value, .. } => leaves(value),
+            Stmt::ExprStmt { expr, .. } => leaves(expr),
+            _ => true,
+        })
 }
 
 // With no intervening statement the argument still has its binding-time value.
@@ -289,6 +316,20 @@ impl<'a> SmtBuilder<'a> {
                     return Some(());
                 }
             }
+            if let Some(Expr::Match {
+                scrutinee, arms, ..
+            }) = tail.filter(|tail| has_paths(tail))
+            {
+                let held = self.eval_expr(scrutinee, &mut cur, initial)?;
+                let ty = self.types.match_ty(scrutinee, arms, &cur.var_tys());
+                let first = out_paths.len();
+                self.exec_arms(&held, arms, cur, initial, out_paths)?;
+                for path in out_paths[first..].iter_mut().filter(|p| !p.has_left()) {
+                    let v = path.return_val.take()?;
+                    path.return_val = Some(self.conform_branch(v, ty.as_ref())?);
+                }
+                return Some(());
+            }
             if let Some(Expr::TierRpc { body, .. }) = tail {
                 out_paths.extend(self.exec_tier_block(body, cur, initial)?);
                 return Some(());
@@ -360,6 +401,25 @@ impl<'a> SmtBuilder<'a> {
                     }
                     return Some(());
                 }
+                if has_paths(value) {
+                    for mut path in self.exec_value(value, cur, initial)? {
+                        if path.has_left() {
+                            out_paths.push(path);
+                            continue;
+                        }
+                        let v = path.return_val.take()?;
+                        if v.holds_container() {
+                            self.unsupported_reason = Some(format!(
+                                "a proof does not follow the container that `{name}` gets from a \
+                                 branch with statements"
+                            ));
+                            return None;
+                        }
+                        self.let_var(name, ty.as_ref(), v, &mut path)?;
+                        self.exec_stmts(rest, tail, path, initial, out_paths)?;
+                    }
+                    return Some(());
+                }
                 let v = self.eval_binding(value, &mut cur, initial)?;
                 self.let_var(name, ty.as_ref(), v, &mut cur)?;
                 self.exec_stmts(rest, tail, cur, initial, out_paths)
@@ -382,6 +442,13 @@ impl<'a> SmtBuilder<'a> {
                         pstate.return_val = Some(rv);
                         pstate.returned = true;
                         out_paths.push(pstate);
+                    }
+                    return Some(());
+                }
+                if let Some(value) = value.as_ref().filter(|value| has_paths(value)) {
+                    for mut path in self.exec_value(value, cur, initial)? {
+                        path.returned |= !path.failed;
+                        out_paths.push(path);
                     }
                     return Some(());
                 }
@@ -684,6 +751,16 @@ impl<'a> SmtBuilder<'a> {
                 }
                 Some(())
             }
+            Stmt::ExprStmt { expr, .. } if has_paths(expr) => {
+                for path in self.exec_value(expr, cur, initial)? {
+                    if path.has_left() {
+                        out_paths.push(path);
+                    } else {
+                        self.exec_stmts(rest, tail, path, initial, out_paths)?;
+                    }
+                }
+                Some(())
+            }
             Stmt::ExprStmt { expr, .. } => {
                 self.eval_expr(expr, &mut cur, initial)?;
                 self.exec_stmts(rest, tail, cur, initial, out_paths)
@@ -844,6 +921,18 @@ impl<'a> SmtBuilder<'a> {
         for path in paths.iter_mut().filter(|p| !p.has_left()) {
             path.leave_scope(depth);
         }
+        Some(paths)
+    }
+
+    /// The paths through `expr`. The value is the `return_val` of a path that has not left.
+    fn exec_value(
+        &mut self,
+        expr: &Expr,
+        state: SymState,
+        initial: &SymState,
+    ) -> Option<Vec<SymState>> {
+        let mut paths = Vec::new();
+        self.exec_stmts(&[], Some(expr), state, initial, &mut paths)?;
         Some(paths)
     }
 
