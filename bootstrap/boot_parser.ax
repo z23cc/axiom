@@ -1892,6 +1892,14 @@ fn parse_block(fn_ret: u64) -> u64
     new_node(20, lb, head, result, 0)
 }
 
+fn check_type_free(name: u64)
+    uses { State, LoadedMods, Tokens, Types, Io, Out, Console }
+{
+    if builtin_type(name) != 0 {
+        refuse_name(name, "", " is a builtin type");
+    }
+}
+
 // Signatures can name later declarations, including those in imported modules.
 // Reserve enum nodes first so structs do not consume the 80 enum type codes.
 fn register_nominal_types(keyword: u64)
@@ -1901,6 +1909,7 @@ fn register_nominal_types(keyword: u64)
     while i + 1 < Tokens.len() {
         if Tokens[i].kind == keyword && Tokens[i + 1].kind == 20 {
             let name = i + 1;
+            check_type_free(name);
             let mut ty: u64 = 0;
             if keyword == 80 {
                 ty = 19 + new_node(60, name, 0, 0, 0);
@@ -1935,6 +1944,7 @@ fn register_typestates()
             let _skip = bump();
         } else {
             let name = expect(20, "a typestate name");
+            check_type_free(name);
             let family = new_node(120, name, 0, 0, 0);
             Tokens[name].item = state_type(family);
             Out.reset();
@@ -1994,7 +2004,7 @@ fn parse_enum()
 {
     let _ek = bump();
     let name = expect(20, "the name of an enum");
-    let def = enum_def(type_code(name));
+    let def = enum_def(Tokens[name].item);
     let _lb = expect(32, "`{`");
     AstNodes[def].a = Params.len();
     let mut count: u64 = 0;
@@ -2131,7 +2141,7 @@ fn parse_record(is_durable: bool)
         if count == 0 {
             refuse(name, "a struct without fields is not in the self-hosted subset");
         }
-        let def = struct_def(type_code(name));
+        let def = struct_def(Tokens[name].item);
         AstNodes[def].a = head;
         AstNodes[def].b = count;
         return;
@@ -2835,7 +2845,7 @@ fn parse_all()
         } else if k == 180 {
             parse_extern(mi);
         } else if k == 92 {
-            let family = state_def(type_code(State[0].pos + 1));
+            let family = state_def(Tokens[State[0].pos + 1].item);
             State[0].pos = AstNodes[family].c;
         } else if k == 80 {
             parse_enum();
