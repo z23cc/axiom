@@ -1040,6 +1040,20 @@ fn parse_let() -> u64
     new_node(10, name, is_mut, ty, value)
 }
 
+// The body comes after the bounds, as for `while`. Only half-open ranges have
+// a `for` in Stage-0.
+fn parse_for() -> u64
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
+{
+    let _fk = bump();
+    let name = expect(20, "the name of a loop variable");
+    let _in = expect(270, "`in`");
+    let from = parse_expr();
+    let _range = expect(271, "`..`, as only a range is in the self-hosted subset");
+    let to = parse_expr();
+    new_node(270, name, from, parse_block(0), to)
+}
+
 fn parse_assignment(target: u64) -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
@@ -1350,6 +1364,8 @@ fn parse_block(fn_ret: u64) -> u64
             let first = AstNodes.len();
             stmt = new_node(14, tok, cond, parse_block(0), inv);
             AstNodes[stmt].e = first;
+        } else if k == 18 {
+            stmt = parse_for();
         } else if k == 25 {
             let _ak = bump();
             stmt = new_node(17, tok, parse_block(0), 0, 0);
@@ -1930,6 +1946,28 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
     let _f = Fns.insert(name, mi, params, count, body, ret, req_head, ens_head, ens_tok, uses_head, self_ty, impl_id, 0, 0, first_node, AstNodes.len(), 0, is_gpu, 0, 0, seen_req || seen_ens, is_private, receiver);
 }
 
+fn parse_test(mi: u64)
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
+{
+    let tk = bump();
+    let name = State[0].pos;
+    if !eat(22) {
+        let _name = expect(20, "the name of a test");
+    }
+    let mut other = AstNodes[0].f;
+    while other != 0 {
+        if AstNodes[other].d == mi && same_tok(AstNodes[other].a, name) {
+            refuse_name(name, "a test named ", " is defined twice");
+        }
+        other = AstNodes[other].c;
+    }
+    let def = new_node(271, tk, name, tk, AstNodes[0].f);
+    AstNodes[def].d = mi;
+    AstNodes[0].f = def;
+    let body = parse_block(1);
+    AstNodes[def].e = body;
+}
+
 fn parse_trait()
     uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Traits, TraitFns, Io, Out, Console }
 {
@@ -2086,10 +2124,12 @@ fn parse_all()
             parse_trait();
         } else if k == 17 {
             parse_impl(mi);
+        } else if k == 272 {
+            parse_test(mi);
         } else if k == 11 {
             refuse(State[0].pos, "an `import` comes before the items of a module");
         } else {
-            refuse_expected("`fn`, `table`, `struct`, `enum`, `typestate`, `trait` or `impl`");
+            refuse_expected("`fn`, `table`, `struct`, `enum`, `typestate`, `trait`, `impl` or `test`");
         }
     }
 }

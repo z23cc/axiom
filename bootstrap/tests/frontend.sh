@@ -163,3 +163,198 @@ printf 'module demo\nimport math;\nfn main() -> u64 { one() }\n' > "$dir/reserve
 reject "$dir/reserved" 1 'belongs to the standard library' 'standard library'
 
 echo 'PASS direct imports, transitive names, linked library items and module headers'
+
+# ---------------------------------------------------------------------------
+# `for i in a..b` evaluates its bounds once and owns an immutable variable.
+# ---------------------------------------------------------------------------
+mkdir "$out/loops"
+dir=$out/loops
+cat > "$dir/for.ax" <<'AX'
+module loops
+
+fn bound(n: u64) -> u64 uses { Console } { Console.print("bound", n); n }
+
+fn find(n: u64) -> u64 {
+    for i in 0..n {
+        let pair = [i, i + 1];
+        if i == 3 { return pair[1]; }
+    }
+    0
+}
+
+fn repeat<T>(x: T, n: u64) -> T { for _k in 0..n { } x }
+
+fn main() -> u64 uses { Console } {
+    let i = 100;
+    let mut n = 3;
+    let mut sum = 0;
+    for i in bound(0)..bound(n) { n += 1; sum += i; }
+    Console.print("once", sum, n, i);
+    for i in 5..3 { sum += i; }
+    for i in U64.MAX - 2..U64.MAX { sum += 1; }
+    Console.print("edges", sum);
+    let low: i64 = 0 - 2;
+    for s in low..2 { Console.print("signed", s); }
+    for a in 0..4 {
+        for b in a..4 {
+            if b == 2 { continue; }
+            if a == 2 { break; }
+            sum += a * b;
+        }
+    }
+    Console.print("nested", sum);
+    for i in 0..7 {
+        let outer = [i, i + 1];
+        if i == 1 { continue; }
+        arena {
+            let inner = [i * 10];
+            if i == 2 { continue; }
+            if i == 5 { break; }
+            sum += inner[0];
+        }
+        sum += outer[1];
+    }
+    let mut k = 0;
+    while k < 3 {
+        k += 1;
+        for i in 0..k { if i == 1 { break; } sum += 100; }
+        if k == 2 { continue; }
+        sum += 1;
+    }
+    if repeat(true, 2) { sum += repeat(4, 3); }
+    Console.print("leaks", sum);
+    find(9) + find(2)
+}
+AX
+accept "$dir/for" 'bound 0
+bound 3
+once 3 6 100
+edges 5
+signed -2
+signed -1
+signed 0
+signed 1
+nested 18
+leaks 404
+4'
+
+# Every vector must be dropped exactly once on each way out of a loop.
+cat > "$dir/count.c" <<'C'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+extern void *axiom_vec_new(void);
+extern void axiom_vec_drop(void *);
+static void *live[64];
+static int count;
+static void finish(void) { fprintf(stderr, "vectors left: %d\n", count); }
+void *count_vec_new(void) {
+    if (!live[0]) atexit(finish);
+    if (count == 64) abort();
+    return live[count++] = axiom_vec_new();
+}
+void count_vec_drop(void *v) {
+    if (!count || live[count - 1] != v) { fprintf(stderr, "wrong drop\n"); abort(); }
+    count--;
+    axiom_vec_drop(v);
+}
+C
+sed -e '/^declare/!s/@axiom_vec_new(/@count_vec_new(/g' -e '/^declare/!s/@axiom_vec_drop(/@count_vec_drop(/g' \
+    "$dir/for.ll" > "$dir/counted.ll"
+printf 'declare ptr @count_vec_new()\ndeclare void @count_vec_drop(ptr)\n' >> "$dir/counted.ll"
+set -- "$dir/counted.ll" "$dir/count.c" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$dir/counted"
+case $(uname -s) in
+    Darwin) set -- "$@" -Wl,-dead_strip ;;
+    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
+esac
+clang -O0 -Wno-override-module "$@"
+"$dir/counted" > "$dir/counted.actual" 2> "$dir/counted.log"
+diff -u "$dir/for.actual" "$dir/counted.actual"
+grep -Fqx 'vectors left: 0' "$dir/counted.log"
+
+loop() {
+    printf 'module demo\n%s\n' "$2" > "$dir/$1.ax"
+    reject "$dir/$1" "$3" "$4" "$5"
+}
+loop write 'fn main() -> u64 { for i in 0..3 { i = 2; } 1 }' \
+    3 'cannot mutate immutable binding' '[MVS_IMMUTABLE_WRITE]'
+loop scope 'fn main() -> u64 { for i in 0..3 { } i }' 3 'undefined variable `i`' '[UNKNOWN_VAR]'
+loop own_bound 'fn main() -> u64 { for i in 0..i { } 1 }' 3 'undefined variable `i`' '[UNKNOWN_VAR]'
+loop bool_bound 'fn main() -> u64 { for i in true..false { } 1 }' \
+    3 'the bounds of a range must be u64 or i64' '[TYPE_MISMATCH]'
+loop inclusive 'fn main() -> u64 { for i in 0..=3 { } 1 }' \
+    2 '`..=` is not in the self-hosted subset' 'found DotDotEq'
+loop unnamed 'fn main() -> u64 { for _ in 0..3 { } 1 }' \
+    2 'expected the name of a loop variable' 'expected loop variable'
+loop no_result 'fn f() -> u64 { for i in 0..3 { return i; } }
+fn main() -> u64 { f() }' 3 'can end without a result' '[MISSING_RETURN]'
+
+# The prover has no model of `for`, so it accepts neither contract.
+for result in n 0; do
+    printf 'module demo\nfn count(n: u64) -> u64 ensures |r| { r == %s } { let mut t = 0; for i in 0..n { t = t + 1; } t }\nfn main() -> u64 { count(3) }\n' "$result" > "$dir/proof.ax"
+    status=0
+    "$compiler" --verify-only "$dir/proof.ax" > "$dir/log" 2>&1 || status=$?
+    if [ "$status" -ne 5 ] || ! grep -Fq 'UNPROVEN `count`: the self-hosted prover cannot use `for`' "$dir/log"; then
+        echo "proof $result: got exit $status" >&2
+        cat "$dir/log" >&2
+        exit 1
+    fi
+done
+
+# ---------------------------------------------------------------------------
+# A `test` is checked as in Stage-0 and leaves no code.
+# ---------------------------------------------------------------------------
+mkdir "$out/tests"
+dir=$out/tests
+cat > "$dir/plain.ax" <<'AX'
+module plain
+table Rows { v: u64 }
+enum Side { Left, Right }
+fn keep(x: u64) -> u64 ensures |r| { r == x } { x }
+fn same<T>(x: T) -> T { x }
+AX
+cat "$dir/plain.ax" - > "$dir/tested.ax" <<'AX'
+test "[fast] every \"effect\"" {
+    let k = Rows.insert(3);
+    Rows[k].v += 1;
+    assert_eq(Rows[k].v, 4);
+    Console.print("never printed");
+}
+test named {
+    let signed: i64 = 3;
+    let flag: bool = same(true);
+    for i in 0..3 { assert(i < 3); }
+    assert_eq(signed, same(3));
+    assert_eq("a", "b");
+    assert_eq(Side.Left, Side.Right);
+    if flag { return; }
+    assert(false);
+}
+AX
+for name in plain tested; do
+    echo 'fn main() -> u64 { keep(42) }' >> "$dir/$name.ax"
+done
+accept "$dir/plain" 42
+accept "$dir/tested" 42
+cmp "$dir/plain.ll" "$dir/tested.ll"
+for path in examples/devtools.ax "$dir/tested.ax"; do
+    "$compiler" --verify-only "$path" > "$dir/log"
+    grep -Fq 'PROVEN functions: 1' "$dir/log"
+done
+
+block() {
+    printf 'module demo\n%s\nfn main() -> u64 { 1 }\n' "$2" > "$dir/$1.ax"
+    reject "$dir/$1" "$3" "$4" "$5"
+}
+block twice 'test "a" { } test "a" { }' 2 'a test named `a` is defined twice' '[DUPLICATE_DEFINITION]'
+block value 'test "a" { 5 }' 3 'expected no value, found u64' '[RETURN_TYPE_MISMATCH]'
+block unknown 'test "a" { assert_eq(nope(1), 1); }' 3 'undefined function `nope`' '[UNKNOWN_FUNCTION]'
+block condition 'test "a" { assert(1); }' 3 'expected bool, found u64' '[TYPE_MISMATCH]'
+block compare 'test "a" { assert_eq(true, 1); }' 3 'expected bool, found u64' '[TYPE_MISMATCH]'
+block strings 'test "a" { assert_eq("a", 1); }' 3 'expected str, found u64' '[TYPE_MISMATCH]'
+block message 'test "a" { assert(true, "m"); }' 3 'undefined function `assert`' '[UNKNOWN_FUNCTION]'
+block write 'test "a" { let x = 1; x = 2; }' 3 'cannot mutate immutable binding' '[MVS_IMMUTABLE_WRITE]'
+block public 'pub test "a" { }' 2 'after `pub`' 'cannot be `pub`'
+block call 'test named { } fn f() { named(); }' 3 'undefined function `named`' '[UNKNOWN_FUNCTION]'
+
+echo 'PASS range loops, loop exits and checked test blocks'

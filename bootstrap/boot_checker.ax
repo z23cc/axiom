@@ -310,6 +310,47 @@ fn check_expr_type(nid: u64, want: u64)
     }
 }
 
+// A test has every effect, as in Stage-0. The `uses` of a function still holds.
+fn in_test() -> bool
+    uses { State, AstNodes, Fns }
+{
+    let def = Fns[State[0].fn_id].generic_def;
+    def != 0 && AstNodes[def].kind == 271
+}
+
+// The assertions of a test, which has no code, so only the types matter.
+fn check_assertion(nid: u64) -> bool
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[nid].tok;
+    if !in_test() {
+        return false;
+    }
+    let first = ListItems[AstNodes[nid].b].node_id;
+    if tok_is(tok, "assert") && AstNodes[nid].c == 1 {
+        check_expr_type(first, 3);
+        return true;
+    }
+    if !tok_is(tok, "assert_eq") || AstNodes[nid].c != 2 {
+        return false;
+    }
+    let second = ListItems[ListItems[AstNodes[nid].b].next].node_id;
+    let l = check_expr(first);
+    if l == 3 || l == 4 || is_enum_type(l) {
+        check_expr_type(second, l);
+        return true;
+    }
+    let r = check_expr(second);
+    if (l != 2 && l != 7) || (r != 2 && r != 7) {
+        refuse(tok, "`assert_eq` compares u64, i64, bool, str and enum values in the self-hosted subset");
+    }
+    if l == 7 || r == 7 {
+        as_signed(first, false);
+        as_signed(second, false);
+    }
+    true
+}
+
 fn is_method_effect(tok: u64) -> bool
     uses { State, Tokens, Methods }
 {
@@ -325,8 +366,11 @@ fn is_method_effect(tok: u64) -> bool
 
 // The current function must declare the builtin effect `needs`.
 fn check_effect(tok: u64, needs: str)
-    uses { State, LoadedMods, Tokens, ListItems, Fns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Fns, Io, Out, Console }
 {
+    if in_test() {
+        return;
+    }
     let mut cur = Fns[State[0].fn_id].uses_head;
     while cur != 0 {
         if tok_is(ListItems[cur].node_id, needs) {
@@ -344,6 +388,9 @@ fn check_effect_name(tok: u64, name: u64)
     check_durable_use(name);
     if State[0].arenas > 0 && table_lookup(name) != 0 {
         refuse_name(tok, "", " uses a table inside of `arena`, which is not in the self-hosted subset");
+    }
+    if in_test() {
+        return;
     }
     let mut cur = Fns[State[0].fn_id].uses_head;
     while cur != 0 {
@@ -1507,6 +1554,9 @@ fn expr_type(nid: u64) -> u64
         return check_column(nid, AstNodes[nid].a);
     }
     if k == 4 {
+        if check_assertion(nid) {
+            return 1;
+        }
         let sy1 = sym_lookup(tok);
         if sy1 != 0 {
             if SymTab[sy1 - 1].ty != 9 {
@@ -1867,6 +1917,34 @@ fn loop_writes(nid: u64, outer_slots: u64) -> u64
     head
 }
 
+// The variable takes the type of the bounds. Stage-0 compares an i64 range with
+// its sign, so a u64 value that could be a negative i64 is refused.
+fn check_for(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let from = AstNodes[nid].a;
+    let to = AstNodes[nid].c;
+    let l = check_expr(from);
+    let r = check_expr(to);
+    if (l != 2 && l != 7) || (r != 2 && r != 7) {
+        refuse(AstNodes[nid].tok, "the bounds of a range must be u64 or i64");
+    }
+    let mut ty: u64 = 2;
+    if l == 7 || r == 7 {
+        ty = 7;
+        as_signed(from, false);
+        as_signed(to, false);
+        if AstNodes[from].mixed_signed || AstNodes[to].mixed_signed {
+            refuse(AstNodes[nid].tok, "a range of both u64 and i64 is not in the self-hosted subset");
+        }
+    }
+    AstNodes[nid].ty = ty;
+    let scope = SymTab.len();
+    AstNodes[nid].e = declare(AstNodes[nid].tok, 0, ty);
+    let _b = check_block(AstNodes[nid].b, true);
+    close_scope(scope);
+}
+
 // Returns true if no path leaves the statement at its end.
 fn check_stmt(nid: u64, in_loop: bool) -> bool
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
@@ -1883,7 +1961,7 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
     }
     if k == 160 || k == 161 {
         if !in_loop {
-            refuse_kind(tok, k, " outside of `while`");
+            refuse_kind(tok, k, " outside of a loop");
         }
         return true;
     }
@@ -1914,6 +1992,9 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
         check_expr_type(AstNodes[nid].a, 3);
         let inv = AstNodes[nid].c;
         let outer_slots = State[0].slot;
+        if inv != 0 && in_test() {
+            refuse(tok, "an `invariant` in a test is not in the self-hosted subset");
+        }
         if inv != 0 {
             State[0].pure_ctx = 1;
             check_conditions(inv);
@@ -1924,6 +2005,10 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
         if inv != 0 {
             AstNodes[nid].d = loop_writes(nid, outer_slots);
         }
+        return false;
+    }
+    if k == 270 {
+        check_for(nid);
         return false;
     }
     if k == 15 {
@@ -2063,7 +2148,7 @@ fn check_state_flow(fi: u64)
         let k = AstNodes[i].kind;
         let op = AstNodes[i].a;
         linear = linear || is_state_type(AstNodes[i].ty);
-        if k == 14 || k == 62 || (k == 3 && (op == 70 || op == 71)) {
+        if k == 14 || k == 270 || k == 62 || (k == 3 && (op == 70 || op == 71)) {
             branch = AstNodes[i].tok;
         }
         i += 1;
@@ -2316,6 +2401,16 @@ fn check_all()
         i += 1;
         def = AstNodes[def].f;
     }
+    // A test is such a row too: no call finds it and no backend emits it.
+    def = AstNodes[0].f;
+    while def != 0 {
+        let _f = Fns.insert(AstNodes[def].tok, AstNodes[def].d, 0, 0, AstNodes[def].e, 1,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            def + 1, AstNodes[def].e + 1, 0, false, def, 8, false, false, 0);
+        check_fn(i);
+        i += 1;
+        def = AstNodes[def].c;
+    }
 }
 
 // The abstract rows form a suffix. Only the dense prefix has callable IDs.
@@ -2393,7 +2488,7 @@ fn check_backend(backend: u64)
         if !ok {
             refuse_kind(AstNodes[nid].tok, kind, " is not in the subset of this backend: use --llvm");
         }
-        if kind == 64 {
+        if kind == 64 || kind == 271 {
             nid = AstNodes[nid].e;
         }
         nid += 1;
