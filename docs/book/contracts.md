@@ -13,8 +13,7 @@ the example inputs passed directly to `remaining`.
 pure module seats
 
 fn remaining(available: u64, requested: u64) -> u64
-    ensures |r| { r <= available }
-    ensures |r| { if requested <= available { r == available - requested } else { r == available } }
+    ensures |r| { r <= available, if requested <= available { r == available - requested } else { r == available } }
 {
     if requested <= available {
         available - requested
@@ -27,7 +26,7 @@ fn main() -> u64 {
     remaining(50, 8)
 }
 
-test seat_requests {
+test "seat_requests" {
     assert_eq(remaining(50, 50), 0);
     assert_eq(remaining(50, 51), 50);
 }

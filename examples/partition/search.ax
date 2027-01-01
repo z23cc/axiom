@@ -3,13 +3,13 @@ pure module search
 // Each search certifies the two neighbors of the result on any input.
 // If the comparison holds on a prefix only, the result is its length.
 fn lower(v: Vec<u64>, key: u64) -> u64
-    ensures |r| { r <= v.len(), r == 0 || v.get(r - 1) < key, r == v.len() || v.get(r) >= key }
+    ensures |r| { r <= v.len(), r == 0 || v[r - 1] < key, r == v.len() || v[r] >= key }
 {
     let mut lo: u64 = 0;
     let mut hi: u64 = v.len();
     while lo < hi decreases { hi - lo } {
         let mid = lo + (hi - lo) / 2;
-        if v.get(mid) < key {
+        if v[mid] < key {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -19,13 +19,13 @@ fn lower(v: Vec<u64>, key: u64) -> u64
 }
 
 fn upper(v: Vec<u64>, key: u64) -> u64
-    ensures |r| { r <= v.len(), r == 0 || v.get(r - 1) <= key, r == v.len() || v.get(r) > key }
+    ensures |r| { r <= v.len(), r == 0 || v[r - 1] <= key, r == v.len() || v[r] > key }
 {
     let mut lo: u64 = 0;
     let mut hi: u64 = v.len();
     while lo < hi decreases { hi - lo } {
         let mid = lo + (hi - lo) / 2;
-        if v.get(mid) <= key {
+        if v[mid] <= key {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -35,13 +35,13 @@ fn upper(v: Vec<u64>, key: u64) -> u64
 }
 
 fn lower_desc(v: Vec<u64>, key: u64) -> u64
-    ensures |r| { r <= v.len(), r == 0 || v.get(r - 1) > key, r == v.len() || v.get(r) <= key }
+    ensures |r| { r <= v.len(), r == 0 || v[r - 1] > key, r == v.len() || v[r] <= key }
 {
     let mut lo: u64 = 0;
     let mut hi: u64 = v.len();
     while lo < hi decreases { hi - lo } {
         let mid = lo + (hi - lo) / 2;
-        if v.get(mid) > key {
+        if v[mid] > key {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -51,13 +51,13 @@ fn lower_desc(v: Vec<u64>, key: u64) -> u64
 }
 
 fn upper_desc(v: Vec<u64>, key: u64) -> u64
-    ensures |r| { r <= v.len(), r == 0 || v.get(r - 1) >= key, r == v.len() || v.get(r) < key }
+    ensures |r| { r <= v.len(), r == 0 || v[r - 1] >= key, r == v.len() || v[r] < key }
 {
     let mut lo: u64 = 0;
     let mut hi: u64 = v.len();
     while lo < hi decreases { hi - lo } {
         let mid = lo + (hi - lo) / 2;
-        if v.get(mid) >= key {
+        if v[mid] >= key {
             lo = mid + 1;
         } else {
             hi = mid;

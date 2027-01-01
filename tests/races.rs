@@ -9,7 +9,7 @@ table Log { n: u64 }
 struct Counter { n: u64 }
 struct Bag { v: Vec<u64> }
 struct Res { n: u64 }
-impl Counter { fn inc(mut self) -> u64 { self.n = self.n + 1; self.n } fn get(self) -> u64 { self.n } }
+impl Counter { fn inc(mut self) -> u64 { self.n += 1; self.n } fn get(self) -> u64 { self.n } }
 impl Drop for Res { fn drop(self) uses { Log } { Log.insert(self.n); } }
 fn fill(n: u64) uses { T } { for i in 0..n { T.insert(i, i * 2); } }
 fn bump() uses { T } { T[0].a += 1; }
@@ -20,7 +20,7 @@ fn apply(f: fn(u64) -> u64 uses { T }, x: u64) -> u64 uses { T } { f(x) }
 fn by_value(x: u64) uses { T } { apply(keep, x); }
 fn eat(take b: StrBuf) -> u64 { b.len() }
 fn size(v: Vec<u64>) -> u64 { v.len() }
-fn put(mut v: Vec<u64>, i: u64, x: u64) { v.set(i, x); }
+fn put(mut v: Vec<u64>, i: u64, x: u64) { v[i] = x; }
 fn turns(mut v: Vec<u64>, f: fn(u64) -> u64) uses { Task } { let n = v.len(); par_for i in 0..n { v.set(i, f(i)); } }
 fn go(f: fn(u64) -> u64, c: Channel<u64>) uses { Task } { spawn { c.send(f(1)); } }
 fn pass(f: fn(u64) -> u64, c: Channel<u64>) uses { Task } { go(f, c); }
@@ -58,7 +58,7 @@ fn all_run(cases: &[(&str, u64)]) {
 
 #[test]
 fn a_turn_of_par_for_changes_only_what_is_its_own() {
-    const V: &str = "let mut v = Vec<u64>.new(); for i in 0..99 { v.push(0); }";
+    const V: &str = "let mut v: Vec<u64> = []; for i in 0..99 { v.push(0); }";
     let all = [
         // Only in some statements or expressions.
         (
@@ -174,7 +174,7 @@ fn turns_of_par_for_that_have_nothing_in_common_run() {
             987,
         ),
         (
-            "let mut v = [1, 2, 3]; par_for i in 0..3 { v.set(i, v[i] * v.get(i)); } v.wrapping_sum()",
+            "let mut v = [1, 2, 3]; par_for i in 0..3 { v.set(i, v[i] * v[i]); } v.wrapping_sum()",
             14,
         ),
         (

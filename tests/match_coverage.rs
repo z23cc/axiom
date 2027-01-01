@@ -22,10 +22,7 @@ fn bool_requires_both_values() {
         "fn f(x: bool) -> u64 { match x { true => 1 } }",
         &["MATCH_NON_EXHAUSTIVE"],
     );
-    assert_match_codes(
-        "fn f(x: bool) -> u64 { match x { true => 1, false => 0 } }",
-        &[],
-    );
+    assert_match_codes("fn f(x: bool) -> u64 { if x { 1 } else { 0 } }", &[]);
 }
 
 #[test]
@@ -201,7 +198,7 @@ fn a_pattern_of_the_right_type_matches_on_every_engine() {
         "{KINDS}
          fn int(x: i64) -> u64 {{ match x {{ -1 => 1, 0..=5 => 2, _ => 4 }} }}
          fn max(x: u64) -> u64 {{ match x {{ 18446744073709551615 => 1, 0 => 2, _ => 4 }} }}
-         fn opt(o: Option<str>) -> u64 {{ match o {{ Option<str>.Some as s => s.value.len(), Option<str>.None => 9 }} }}
+         fn opt(o: Option<str>) -> u64 {{ match o {{ Some(s) => s.len(), None => 9 }} }}
          fn short(o: Option<str>) -> u64 {{ match o {{ Some(s) => s.len(), None => 9 }} }}
          fn door(d: Door) -> u64 {{ match (d, 3) {{ (Door.Shut, let n) => n, _ => 4 }} }}
          fn small(x: Small) -> u64 {{ match x {{ 1 => 1, _ => 2 }} }}

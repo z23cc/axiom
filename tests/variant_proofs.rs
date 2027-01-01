@@ -20,11 +20,11 @@ fn explicit_option_keeps_the_payload_and_guard_after_a_join() {
     check(
         "pure module limits
          fn f(x: u64) -> u64 ensures |r| { if x > 10 { r == 10 } else { r == x } } {
-             let n = if x == 0 { Option<u64>.None } else { new Option<u64>.Some { value: x } };
+             let n = if x == 0 { None } else { Some(x) };
              match n {
-                 Option<u64>.Some as s if s.value > 10 => 10,
-                 Option<u64>.Some as s => s.value,
-                 Option<u64>.None => 0,
+                 Some(s) if s > 10 => 10,
+                 Some(s) => s,
+                 None => 0,
              }
          }",
         "f",

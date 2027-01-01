@@ -12,16 +12,16 @@ fn steps(source: &str, budget: usize) -> Result<usize, RuntimeFault> {
 fn replacing_and_releasing_rows_fit_the_source_budget() {
     let options = "module m
         fn main() -> u64 {
-            let mut v = Vec<Option<Vec<bool>>>.new();
+            let mut v: Vec<Option<Vec<bool>>> = [];
             v.push(None);
-            for i in 0..2 { v.set(0, Some([true, false])); }
+            for i in 0..2 { v[0] = Some([true, false]); }
             v.len()
         }";
     let rows = "module m
         fn turn(i: u64) -> u64 {
-            let mut g: Vec<Vec<f64>> = Vec.new();
+            let mut g: Vec<Vec<f64>> = [];
             for k in 0..8 {
-                let mut r: Vec<f64> = Vec.new();
+                let mut r: Vec<f64> = [];
                 r.push(1.5);
                 g.push(r);
             }
@@ -39,7 +39,7 @@ fn a_user_drop_called_by_generated_code_still_needs_fuel() {
         struct R { n: u64 }
         impl Drop for R { fn drop(self) { for i in 0..self.n { let x = i; } } }
         fn main() -> u64 {
-            let mut v = Vec<R>.new();
+            let mut v: Vec<R> = [];
             v.push(new R { n: 1000 });
             v.len()
         }";
@@ -55,7 +55,7 @@ fn a_loop_in_an_argument_of_rewritten_set_still_needs_fuel() {
     let source = "module m
         fn main() -> u64 {
             let mut v = [[1]];
-            v.set(0, if true { for i in 0..1000 { let x = i; } [2] } else { [3] });
+            v[0] = if true { for i in 0..1000 { let x = i; } [2] } else { [3] };
             v.len()
         }";
     assert!(matches!(

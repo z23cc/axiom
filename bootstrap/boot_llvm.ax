@@ -117,7 +117,7 @@ fn emit_str_const(id: u64, tok: u64)
     let mut len: u64 = 1;
     let mut i = start;
     while i < end {
-        if Str.byte_at(text, i) == 92 {
+        if text.byte_at_or(i, 0) == 92 {
             i += 1;
         }
         i += 1;
@@ -130,10 +130,10 @@ fn emit_str_const(id: u64, tok: u64)
     Out.str(" x i8] c\"");
     i = start;
     while i < end {
-        let mut b = Str.byte_at(text, i);
+        let mut b = text.byte_at_or(i, 0);
         if b == 92 {
             i += 1;
-            b = Str.byte_at(text, i);
+            b = text.byte_at_or(i, 0);
             if b == 110 {
                 b = 10;
             } else if b == 116 {
@@ -372,7 +372,7 @@ fn emit_runtime_call(row: u64, self_ptr: u64, args: u64) -> u64
     let mut cur = args;
     let mut i: u64 = 0;
     while cur != 0 {
-        if Str.byte_at(params, i) == 115 {
+        if params.byte_at_or(i, 0) == 115 {
             CallTmps[cur].tmp_id = emit_ptr(CallTmps[cur].tmp_id);
         }
         cur = CallTmps[cur].next;
@@ -404,7 +404,7 @@ fn emit_runtime_call(row: u64, self_ptr: u64, args: u64) -> u64
         if i > 0 || self_ptr != 0 {
             Out.str(", ");
         }
-        if Str.byte_at(params, i) == 115 {
+        if params.byte_at_or(i, 0) == 115 {
             Out.str("ptr ");
         } else {
             Out.str("i64 ");
@@ -1374,8 +1374,8 @@ fn emit_match(nid: u64) -> u64
         emit_label(invalid);
         Out.str("  unreachable\n");
     }
-    let mut results = Vec.new();
-    let mut from = Vec.new();
+    let mut results: Vec<u64> = [];
+    let mut from: Vec<u64> = [];
     cur = AstNodes[nid].b;
     while cur != 0 {
         let arm = ListItems[cur].node_id;
@@ -1404,9 +1404,9 @@ fn emit_match(nid: u64) -> u64
             Out.str(",");
         }
         Out.str(" [ ");
-        emit_tmp(results.get(i));
+        emit_tmp(results[i]);
         Out.str(", %L");
-        Out.u64(from.get(i));
+        Out.u64(from[i]);
         Out.str(" ]");
         i += 1;
     }
@@ -2184,11 +2184,11 @@ fn emit_runtime_declaration(row: u64)
         Out.str("ptr");
     }
     let mut i: u64 = 0;
-    while i < Str.len(params) {
+    while i < params.len() {
         if i > 0 || receiver {
             Out.str(", ");
         }
-        if Str.byte_at(params, i) == 115 {
+        if params.byte_at_or(i, 0) == 115 {
             Out.str("ptr");
         } else {
             Out.str("i64");
@@ -2253,7 +2253,7 @@ fn emit_llvm_prelude()
     Out.str("; Emitted by Axiom Self-Hosting Compiler (axiomc_self.ax)\n");
     let mut row: u64 = 0;
     while row < Methods.len() {
-        if !Str.eq_slice(Methods[row].symbol, 0, 3, "ax.") {
+        if !Methods[row].symbol.slice_eq(0, 3, "ax.") {
             emit_runtime_declaration(row);
         }
         row += 1;
@@ -2346,7 +2346,7 @@ fn emit_audit_helper()
     Out.str("  store i64 %n, ptr @__axiom_audit_seq\n  ret i64 %n\n}\n\n");
 }
 
-fn emit_llvm_module() -> u64
+pub fn emit_llvm_module() -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
 {
     let main_fi = find_main();

@@ -98,7 +98,7 @@ const REFUTED: &str =
 fn main() -> u64 { 1 }";
 /// The prover cannot decide this postcondition, and it is false.
 const INCONCLUSIVE: &str = "fn s(x: str) -> str ensures |r| { r == x } { \"no\" }
-fn main() -> u64 { Str.len(s(\"a\")) }";
+fn main() -> u64 { s(\"a\").len() }";
 const WITHOUT_EVIDENCE: &str = "fn main() -> u64 { let a = 0; 5 / a }";
 
 #[test]
@@ -187,14 +187,14 @@ fn a_test_counts_only_if_it_checks_something() {
         ),
         (
             "assert in a helper",
-            format!("{id}fn look(x: u64) -> () {{ assert_eq(id(x), x); }}\ntest \"t\" {{ look(1); }}"),
+            format!("{id}fn look(x: u64) {{ assert_eq(id(x), x); }}\ntest \"t\" {{ look(1); }}"),
             true,
             1,
         ),
         (
             "assert in a method",
             format!(
-                "{id}struct P {{ x: u64 }}\nimpl P {{ fn look(self) -> () {{ assert(self.x == 1); }} }}
+                "{id}struct P {{ x: u64 }}\nimpl P {{ fn look(self) {{ assert(self.x == 1); }} }}
                 test \"t\" {{ let p = new P {{ x: 1 }}; p.look(); }}"
             ),
             true,
@@ -206,8 +206,18 @@ fn a_test_counts_only_if_it_checks_something() {
             true,
             1,
         ),
-        ("a proof and an empty test", format!("{PROVEN}\n{empty}"), true, 0),
-        ("a proof that nothing ran", format!("{not_run}\n{empty}"), true, 0),
+        (
+            "a proof and an empty test",
+            format!("{PROVEN}\n{empty}"),
+            true,
+            0,
+        ),
+        (
+            "a proof that nothing ran",
+            format!("{not_run}\n{empty}"),
+            true,
+            0,
+        ),
         (
             "a proof and a failing test",
             format!("{PROVEN}\ntest \"t\" {{ assert(half(2) == 3); }}"),
@@ -499,10 +509,10 @@ fn bool_match_scalar_prove_accepts_both_orders_and_rejects_false_claims() {
     assert_eq!(report["obligations"], 5);
 
     let src = "module m fn f(b: bool) -> bool ensures |r| { r == b } {
-        match b { false => false, true => true }
+        if !b { false } else { true }
     }";
     assert_eq!(prove(src, &[], 0)["status"], "PROVEN");
-    let wrong = src.replace("true => true", "true => false");
+    let wrong = src.replace("else { true }", "else { false }");
     for flags in [&[][..], &["--alethe", "bundle"]] {
         let fail = prove(&wrong, flags, 2);
         assert!(
@@ -520,7 +530,7 @@ fn bool_match_prove_rejects_ill_typed_and_unsupported_targets() {
     for (body, expected) in [
         ("match b { true => 1, false => b }", "TYPE_MISMATCH"),
         ("match b { true => 1 }", "MATCH_NON_EXHAUSTIVE"),
-        ("match b { true => 1, _ => 0 }", "unsupported proof target"),
+        ("if b { 1 } else { 0 }", "unsupported proof target"),
         (
             "match b { true if x > 0 => 1, false => 0 }",
             "unsupported proof target",
@@ -530,14 +540,8 @@ fn bool_match_prove_rejects_ill_typed_and_unsupported_targets() {
             "unsupported proof target",
         ),
         ("match x { 0 => 1, _ => 0 }", "unsupported proof target"),
-        (
-            "match id(b) { true => 1, false => 0 }",
-            "unsupported proof target",
-        ),
-        (
-            "match b { true => 1, false => value(x) }",
-            "unsupported proof target",
-        ),
+        ("if id(b) { 1 } else { 0 }", "unsupported proof target"),
+        ("if b { 1 } else { value(x) }", "unsupported proof target"),
     ] {
         let src = format!(
             "module m

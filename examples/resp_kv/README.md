@@ -57,9 +57,9 @@ import core;
 fn main() -> u64 {
     let mut kv = Kv.new();
     let first = kv.feed("*2\r\n$4\r\nINCR\r\n$1\r\nn\r\n*1\r\n$4\r\nPI", 100);
-    if first.used != 21 || !Str.eq(kv.reply(), ":1\r\n") { return 0; }
+    if first.used != 21 || kv.reply() != ":1\r\n" { return 0; }
     let second = kv.feed("*1\r\n$4\r\nPING\r\n", 100);
-    if second.commands == 1 && Str.eq(kv.reply(), "+PONG\r\n") { 42 } else { 0 }
+    if second.commands == 1 && kv.reply() == "+PONG\r\n" { 42 } else { 0 }
 }
 ```
 

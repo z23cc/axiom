@@ -17,8 +17,8 @@ order given by ids.
 ```axiom
 pure module gather
 fn query(v: Vec<u64>, ids: Vec<u64>, i: u64, j: u64) -> bool
-    requires { Range.new(0, ids.len()).all(|k| ids[k] < v.len()), i < j, j < ids.len(), Range.new(1, ids.len()).all(|k| v[ids[k - 1]] <= v[ids[k]]) }
-    ensures |r| { r == true }
+    requires { (0..ids.len()).all(|k| ids[k] < v.len()), i < j, j < ids.len(), (1..ids.len()).all(|k| v[ids[k - 1]] <= v[ids[k]]) }
+    ensures |r| { r }
 {
     v[ids[i]] <= v[ids[j]]
 }

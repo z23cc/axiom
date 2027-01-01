@@ -273,12 +273,12 @@ refute() {
 
 {
     echo 'pure module lower_only'
-    sed -n '/^fn lower(/,/^}/p' examples/partition/search.ax
+    sed -n '/^fn lower(/,/^}/p' examples/partition/search.ax | sed -E -f bootstrap/tests/elements.sed
 } > "$out/lower_only.ax"
 proves "$out/lower_only.ax" 1
 lower='UNPROVEN `lower`: the inferred loop invariants do not imply it'
-refute direction lower_only 's/if v.get(mid) < key/if v.get(mid) > key/' "$lower"
-refute inclusive lower_only 's/if v.get(mid) < key/if v.get(mid) <= key/' "$lower"
+refute direction lower_only 's/if v\[mid\] < key/if v[mid] > key/' "$lower"
+refute inclusive lower_only 's/if v\[mid\] < key/if v[mid] <= key/' "$lower"
 # No vector is long enough for the sum of two positions to overflow.
 sed 's|lo + (hi - lo) / 2|(lo + hi) / 2|' "$out/lower_only.ax" > "$out/mid_sum.ax"
 grep -Fq '(lo + hi) / 2' "$out/mid_sum.ax"
@@ -291,7 +291,7 @@ refute late_start lower_only 's/lo: u64 = 0/lo: u64 = 1/' "$lower"
 refute crossed lower_only 's/while lo < hi/while lo <= hi/' "$lower"
 refute early_return lower_only 's/hi = mid;/return mid + 1;/' "$lower"
 refute strict_post lower_only 's/r <= v.len()/r < v.len()/' "$lower"
-refute post_off_by_one lower_only 's/v.get(r) >= key/v.get(r) > key/' "$lower"
+refute post_off_by_one lower_only 's/v\[r\] >= key/v[r] > key/' "$lower"
 refute wrong_result lower_only 's/^    lo$/    lo + 1/' "$lower"
 refute growing_measure lower_only 's/decreases { hi - lo }/decreases { lo }/' "$lower"
 refute constant_measure lower_only 's/decreases { hi - lo }/decreases { 1 }/' "$lower"
@@ -302,7 +302,7 @@ refute moving_key lower_only \
 
 {
     echo 'pure module locate_only'
-    sed -n '/^fn locate(/,/^}/p' examples/vector_scans/scans.ax
+    sed -n '/^fn locate(/,/^}/p' examples/vector_scans/scans.ax | sed -E -f bootstrap/tests/elements.sed
 } > "$out/locate_only.ax"
 proves "$out/locate_only.ax" 1
 locate='UNPROVEN `locate`: the inferred loop invariants do not imply it'
@@ -314,12 +314,12 @@ refute scan_forever locate_only 's/i += 1;//; s/decreases { v.len() - i }//' "$l
 
 {
     echo 'pure module argmax_only'
-    sed -n '/^fn argmax(/,/^}/p' examples/vector_scans/scans.ax
+    sed -n '/^fn argmax(/,/^}/p' examples/vector_scans/scans.ax | sed -E -f bootstrap/tests/elements.sed
 } > "$out/argmax_only.ax"
 proves "$out/argmax_only.ax" 1
 argmax='UNPROVEN `argmax`: the inferred loop invariants do not imply it'
-refute last_maximum argmax_only 's/v.get(i) > v.get(best)/v.get(i) >= v.get(best)/' "$argmax"
-refute minimum argmax_only 's/v.get(i) > v.get(best)/v.get(i) < v.get(best)/' "$argmax"
+refute last_maximum argmax_only 's/v\[i\] > v\[best\]/v[i] >= v[best]/' "$argmax"
+refute minimum argmax_only 's/v\[i\] > v\[best\]/v[i] < v[best]/' "$argmax"
 refute empty_input argmax_only '/requires/d' "$argmax"
 
 sum='UNPROVEN `sum_upto_no_inv`: the inferred loop invariants do not imply it'

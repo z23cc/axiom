@@ -185,7 +185,7 @@ fn compare_with_reference(arena: bool) {
 ))]
 #[test]
 fn excessive_capacity_is_rejected_before_allocation() {
-    for ty in ["Map", "StrMap"] {
+    for ty in ["Map<u64, u64>", "Map<str, u64>"] {
         let src = format!(
             "module huge\nfn main() -> u64 {{ let m = {ty}.with_capacity(U64.MAX); m.len() }}"
         );
@@ -203,11 +203,11 @@ fn jit_probes_before_and_after_map_indices_widen() {
     let src = format!(
         "module widths
         fn main() -> u64 {{
-            let mut m = Map.with_capacity({COMPACT_LIMIT});
-            for i in 0..{COMPACT_LIMIT} {{ m.set(i, i + 1); }}
-            for i in 0..{COMPACT_LIMIT} {{ if m.get(i) != i + 1 {{ return 1; }} }}
-            for i in {COMPACT_LIMIT}..66000 {{ m.set(i, i + 1); }}
-            for i in 0..66000 {{ if m.get(i) != i + 1 {{ return 2; }} }}
+            let mut m = Map<u64, u64>.with_capacity({COMPACT_LIMIT});
+            for i in 0..{COMPACT_LIMIT} {{ m[i] = i + 1; }}
+            for i in 0..{COMPACT_LIMIT} {{ if m.get_or(i, 0) != i + 1 {{ return 1; }} }}
+            for i in {COMPACT_LIMIT}..66000 {{ m[i] = i + 1; }}
+            for i in 0..66000 {{ if m.get_or(i, 0) != i + 1 {{ return 2; }} }}
             m.len()
         }}"
     );

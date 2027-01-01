@@ -130,7 +130,7 @@ fn a_new_precondition_is_met_by_every_caller() {
          fn main() -> u64 { mul(2000000000, 2) }"
             .to_string(),
         "fn divides(n: u64) -> bool { n != 0 && 120 % n == 0 }
-         fn at_or_zero(v: Vec<u64>, i: u64) -> u64 { if i < v.len() { v.get(i) } else { 0 } }
+         fn at_or_zero(v: Vec<u64>, i: u64) -> u64 { if i < v.len() { v[i] } else { 0 } }
          fn main() -> u64 { let v = [1, 2]; if divides(0) { 1 } else { 7 + at_or_zero(v, 9) } }"
             .to_string(),
         format!("{part} {low} fn main() -> u64 {{ part(false, 0) + low(9) }}"),

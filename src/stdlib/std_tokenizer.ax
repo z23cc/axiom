@@ -9,8 +9,8 @@ module std_tokenizer
 /// tok.add_token("ab");
 /// let ids = tok.encode("ab?a");
 /// assert_eq(ids.len(), 2);
-/// assert_eq(ids.get(0), 1);
-/// assert_eq(ids.get(1), 0);
+/// assert_eq(ids[0], 1);
+/// assert_eq(ids[1], 0);
 /// ```
 pub struct Tokenizer {
     priv vocab: Vec<str>,
@@ -24,7 +24,7 @@ impl Tokenizer {
     /// assert_eq(tok.vocab_size(), 0);
     /// ```
     pub fn new() -> Tokenizer {
-        new Tokenizer { vocab: Vec.new_str() }
+        new Tokenizer { vocab: [] }
     }
 
     /// Appends a piece and returns its zero-based ID, even for duplicate pieces.
@@ -65,35 +65,35 @@ impl Tokenizer {
     /// tok.add_token("sunrise");
     /// let ids = tok.encode("sunrise!sun");
     /// assert_eq(ids.len(), 2);
-    /// assert_eq(ids.get(0), sunrise);
-    /// assert_eq(ids.get(1), sun);
+    /// assert_eq(ids[0], sunrise);
+    /// assert_eq(ids[1], sun);
     /// ```
     pub fn encode(self, text: str) -> Vec<u64> {
         let vlen: u64 = self.vocab.len();
-        let tlen: u64 = Str.len(text);
-        let mut ids = Vec.new();
+        let tlen: u64 = text.len();
+        let mut ids: Vec<u64> = [];
         let mut pos: u64 = 0;
         while pos < tlen {
             let mut best_len: u64 = 0;
             let mut best_id: u64 = 0;
             let mut i: u64 = 0;
             while i < vlen {
-                let piece: str = self.vocab.get(i);
-                let plen: u64 = Str.len(piece);
+                let piece: str = self.vocab[i];
+                let plen: u64 = piece.len();
                 if plen > best_len && pos + plen <= tlen {
-                    let seg: str = Str.slice(text, pos, pos + plen);
-                    if Str.eq(seg, piece) {
+                    let seg: str = text.slice(pos, pos + plen);
+                    if seg == piece {
                         best_len = plen;
                         best_id = i;
                     }
                 }
-                i = i + 1;
+                i += 1;
             }
             if best_len > 0 {
                 ids.push(best_id);
-                pos = pos + best_len;
+                pos += best_len;
             } else {
-                pos = pos + 1;
+                pos += 1;
             }
         }
         ids
@@ -106,7 +106,7 @@ impl Tokenizer {
     /// let blue = tok.add_token("blue");
     /// let sky = tok.add_token(" sky");
     /// let ids = [blue, 99, sky];
-    /// assert(Str.eq(tok.decode(ids), "blue sky"));
+    /// assert(tok.decode(ids) == "blue sky");
     /// ```
     pub fn decode(self, ids: Vec<u64>) -> str {
         let vlen: u64 = self.vocab.len();
@@ -114,12 +114,12 @@ impl Tokenizer {
         let mut out: str = "";
         let mut i: u64 = 0;
         while i < n {
-            let id: u64 = ids.get(i);
+            let id: u64 = ids[i];
             if id < vlen {
-                let piece: str = self.vocab.get(id);
-                out = Str.concat(out, piece);
+                let piece: str = self.vocab[id];
+                out = f"{out}{piece}";
             }
-            i = i + 1;
+            i += 1;
         }
         out
     }

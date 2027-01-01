@@ -17,7 +17,7 @@ table T { v: u64 }
 struct R { a: u64 }
 impl Drop for R { fn drop(self) uses { T } { T.insert(1); } }
 fn f(mut m: Map<u64, R>) uses { T } ensures { T.len() == old(T.len()) } { m.clear(); }
-fn main() -> u64 uses { T } { let mut m: Map<u64, R> = Map.new(); m.set(1, new R { a: 1 }); f(mut m); T.len() }";
+fn main() -> u64 uses { T } { let mut m: Map<u64, R> = Map<u64, R>.new(); m[1] = new R { a: 1 }; f(mut m); T.len() }";
 
 pub const GENERIC_DROP: &str = "module m
 table T { v: u64 }

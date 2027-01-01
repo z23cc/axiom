@@ -21,7 +21,7 @@ pub fn splitmix64_chain(n: u64, seed: u64) -> u64 {
         z = (z ^ (z >> 30)) *% 13787848793156543929;
         z = (z ^ (z >> 27)) *% 10723151780598845931;
         h = z ^ (z >> 31);
-        i = i + 1;
+        i += 1;
     }
     h
 }
@@ -31,35 +31,35 @@ pub fn crc32_ieee_bytes(n: u64) -> u64 {
     let mut i: u64 = 0;
     while i < n {
         let b: u64 = ((i * 131 + 17) ^ (i >> 3)) & 255;
-        crc = crc ^ b;
+        crc ^= b;
         let mut bit: u64 = 0;
         while bit < 8 {
             if (crc & 1) != 0 {
                 crc = (crc >> 1) ^ 3988292384;
             } else {
-                crc = crc >> 1;
+                crc >>= 1;
             }
-            bit = bit + 1;
+            bit += 1;
         }
-        i = i + 1;
+        i += 1;
     }
     crc ^ 4294967295
 }
 
 pub fn heapsort_and_bsearch(n: u64) -> u64 {
-    let mut arr = Vec.new();
+    let mut arr: Vec<u64> = [];
     let mut rng: u64 = 123456789;
     let mut i: u64 = 0;
     while i < n {
         rng = (rng * 48271) % 2147483647;
         arr.push(rng);
-        i = i + 1;
+        i += 1;
     }
 
     // Build max-heap
     let mut start: u64 = n / 2;
     while start > 0 {
-        start = start - 1;
+        start -= 1;
         let mut root: u64 = start;
         let mut done: u64 = 0;
         while done == 0 {
@@ -68,15 +68,15 @@ pub fn heapsort_and_bsearch(n: u64) -> u64 {
                 done = 1;
             } else {
                 let mut sw: u64 = root;
-                let mut sw_val: u64 = arr.get(sw);
-                let c_val: u64 = arr.get(child);
+                let mut sw_val: u64 = arr[sw];
+                let c_val: u64 = arr[child];
                 if sw_val < c_val {
                     sw = child;
                     sw_val = c_val;
                 }
                 let right: u64 = child + 1;
                 if right < n {
-                    let r_val: u64 = arr.get(right);
+                    let r_val: u64 = arr[right];
                     if sw_val < r_val {
                         sw = right;
                         sw_val = r_val;
@@ -85,9 +85,9 @@ pub fn heapsort_and_bsearch(n: u64) -> u64 {
                 if sw == root {
                     done = 1;
                 } else {
-                    let rv: u64 = arr.get(root);
-                    arr.set(root, sw_val);
-                    arr.set(sw, rv);
+                    let rv: u64 = arr[root];
+                    arr[root] = sw_val;
+                    arr[sw] = rv;
                     root = sw;
                 }
             }
@@ -97,10 +97,10 @@ pub fn heapsort_and_bsearch(n: u64) -> u64 {
     // Extract elements
     let mut end: u64 = n - 1;
     while end > 0 {
-        let top: u64 = arr.get(0);
-        let last: u64 = arr.get(end);
-        arr.set(0, last);
-        arr.set(end, top);
+        let top: u64 = arr[0];
+        let last: u64 = arr[end];
+        arr[0] = last;
+        arr[end] = top;
 
         let mut root: u64 = 0;
         let mut done: u64 = 0;
@@ -110,15 +110,15 @@ pub fn heapsort_and_bsearch(n: u64) -> u64 {
                 done = 1;
             } else {
                 let mut sw: u64 = root;
-                let mut sw_val: u64 = arr.get(sw);
-                let c_val: u64 = arr.get(child);
+                let mut sw_val: u64 = arr[sw];
+                let c_val: u64 = arr[child];
                 if sw_val < c_val {
                     sw = child;
                     sw_val = c_val;
                 }
                 let right: u64 = child + 1;
                 if right < end {
-                    let r_val: u64 = arr.get(right);
+                    let r_val: u64 = arr[right];
                     if sw_val < r_val {
                         sw = right;
                         sw_val = r_val;
@@ -127,42 +127,42 @@ pub fn heapsort_and_bsearch(n: u64) -> u64 {
                 if sw == root {
                     done = 1;
                 } else {
-                    let rv: u64 = arr.get(root);
-                    arr.set(root, sw_val);
-                    arr.set(sw, rv);
+                    let rv: u64 = arr[root];
+                    arr[root] = sw_val;
+                    arr[sw] = rv;
                     root = sw;
                 }
             }
         }
-        end = end - 1;
+        end -= 1;
     }
 
     // Branchless CSEL/CMOV Binary Search for median element!
-    let target: u64 = arr.get(n / 2);
+    let target: u64 = arr[n / 2];
     let mut lo: u64 = 0;
     let mut hi: u64 = n;
     while lo < hi {
         let mid: u64 = lo + ((hi - lo) >> 1);
-        let mv: u64 = arr.get(mid);
+        let mv: u64 = arr[mid];
         if mv < target {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
-    lo + (arr.get(0) & 255) + (arr.get(n - 1) & 255)
+    lo + (arr[0] & 255) + (arr[n - 1] & 255)
 }
 
 pub fn vec_simd_checked_sum(n: u64) -> u64 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     let mut i: u64 = 0;
     while i < n {
         v.push(i & 63);
-        i = i + 1;
+        i += 1;
     }
     let mut acc: u64 = 0;
     for j in 0..n {
-        acc = acc + v.get(j);
+        acc += v[j];
     }
     acc
 }
@@ -182,13 +182,13 @@ pub fn main() -> u64 {
     let vs: u64 = vec_simd_checked_sum(128);
 
     // 5. Cache-Line-Packed 16-byte Flat AxMap (including sentinel keys 0 & u64::MAX!)
-    let mut m = Map.new();
+    let mut m = Map<u64, u64>.new();
     let max_u64: u64 = 0 -% 1;
-    m.set(0, 111);
-    m.set(max_u64, 222);
-    m.set(77, 333);
+    m[0] = 111;
+    m[max_u64] = 222;
+    m[77] = 333;
     let m_ok: u64 = if m.has(0) && m.has(max_u64) && m.len() == 3 {
-        m.get(0) + m.get(max_u64) + m.get(77)
+        m.get_or(0, 0) + m.get_or(max_u64, 0) + m.get_or(77, 0)
     } else {
         0
     };
@@ -202,7 +202,7 @@ pub fn main() -> u64 {
         && doc.len() == 4
         && doc.has("user")
         && doc.get_bool("active")
-        && Str.eq(sanitize(doc.get_str("user")), "axiom_v32")
+        && sanitize(doc.get_str("user")) == "axiom_v32"
         && sanitize(doc.get_u64("score")) == 900
         && sanitize(Json.get_u64(payload, "id")) == 42
     {

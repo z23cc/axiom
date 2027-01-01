@@ -20,16 +20,16 @@ fn wipe(mut m: Map<u64, R>) -> u64 uses { Console } { m.clear(); 0 }
 fn put_row(mut m: Map<u64, Vec<R>>) uses { Console } { m.get(1).set(0, make(9)); }
 fn maps() -> S uses { Console } {
     let mut a = Map<u64, R>.new();
-    a.set(1, make(1));
+    a[1] = make(1);
     let b = Map<u64, u64>.new();
     let mut c = Map<u64, R>.new();
-    c.set(1, make(3));
-    new S { a: a, b: b, c: c }
+    c[1] = make(3);
+    new S { a, b, c }
 }
 "#;
 
-const MAP: &str = "let mut m = Map<u64, R>.new(); m.set(1, make(1));";
-const ROWS: &str = "let mut m = Map<u64, Vec<R>>.new(); m.set(1, [make(1)]);";
+const MAP: &str = "let mut m = Map<u64, R>.new(); m[1] = make(1);";
+const ROWS: &str = "let mut m = Map<u64, Vec<R>>.new(); m[1] = [make(1)];";
 const MAPS: &str = "let mut s = maps();";
 
 fn program(setup: &str, body: &str) -> String {
@@ -72,7 +72,7 @@ fn ends(setup: &str, body: &str, var: &str, cause: &str) {
 #[test]
 fn a_change_of_another_field_keeps_the_borrow() {
     for (change, events) in [
-        ("s.b.set(1, 5);", &["use 1", "drop 1", "drop 3"][..]),
+        ("s.b[1] = 5;", &["use 1", "drop 1", "drop 3"][..]),
         ("s.c.remove(1);", &["drop 3", "use 1", "drop 1"]),
         ("wipe(mut s.c);", &["drop 3", "use 1", "drop 1"]),
     ] {
@@ -95,7 +95,7 @@ fn a_change_of_another_field_keeps_the_borrow() {
 fn a_change_of_another_nested_field_keeps_the_borrow() {
     keeps(
         MAPS,
-        "let mut d = new Deep { s: s, n: 1 };
+        "let mut d = new Deep { s, n: 1 };
         let x = d.s.a.get(1);
         d.s.c.remove(1);
         d.n = 7;
@@ -122,7 +122,7 @@ fn a_change_of_the_same_field_ends_the_borrow() {
     );
     ends(
         MAPS,
-        "let mut d = new Deep { s: s, n: 1 }; let x = d.s.a.get(1); d.s.a.clear(); read(x)",
+        "let mut d = new Deep { s, n: 1 }; let x = d.s.a.get(1); d.s.a.clear(); read(x)",
         "x",
         "d.s.a.clear",
     );
@@ -133,26 +133,26 @@ fn a_named_row_keeps_its_elements_when_the_map_drops_it() {
     for row in [
         "let row = m.get(1);",
         "let row: Vec<R> = m.get(1);",
-        "let mut row = Vec<R>.new(); row = m.get(1);",
+        "let mut row: Vec<R> = []; row = m.get(1);",
         "let c = m.len() == 1; let row = if c { m.get(1) } else { m.get(1) };",
     ] {
         keeps(
             ROWS,
-            &format!("{row} let r = row.get(0); m.remove(1); read(r)"),
+            &format!("{row} let r = row[0]; m.remove(1); read(r)"),
             &["use 1", "drop 1"],
             1,
         );
     }
     keeps(
         MAP,
-        "let other = take m; let r = other.get(1); m = Map.new(); read(r)",
+        "let other = take m; let r = other.get(1); m = Map<u64, R>.new(); read(r)",
         &["use 1", "drop 1"],
         1,
     );
     let report = refused(
         &program(
             MAP,
-            "let other = m; let r = other.get(1); m = Map.new(); read(r)",
+            "let other = m; let r = other.get(1); m = Map<u64, R>.new(); read(r)",
         ),
         "CONTAINER_ALIAS",
     );
@@ -164,18 +164,18 @@ fn a_named_row_keeps_its_elements_when_the_map_drops_it() {
 
 #[test]
 fn a_row_ends_the_borrow_when_the_row_itself_changes() {
-    let named = "let mut row = m.get(1); let r = row.get(0);";
+    let named = "let mut row = m.get(1); let r = row[0];";
     for (body, cause) in [
-        ("let r = m.get(1).get(0); m.remove(1);", "m.remove"),
-        (&format!("{named} row.set(0, make(5));") as &str, "row.set"),
+        ("let r = m.get(1)[0]; m.remove(1);", "m.remove"),
+        (
+            &format!("{named} row[0] = make(5);") as &str,
+            "row[...] = ...",
+        ),
         (&format!("{named} m.get(1).set(0, make(5));"), "set"),
         (&format!("{named} put_row(mut m);"), "put_row"),
+        (&format!("{named} m.remove(1); row = [];"), "row = ..."),
         (
-            &format!("{named} m.remove(1); row = Vec.new();"),
-            "row = ...",
-        ),
-        (
-            "let r = if true { let row = m.get(1); row.get(0) } else { m.get(1).get(0) };
+            "let r = if true { let row = m.get(1); row[0] } else { m.get(1)[0] };
             m.remove(1);",
             "m.remove",
         ),
@@ -187,10 +187,10 @@ fn a_row_ends_the_borrow_when_the_row_itself_changes() {
 #[test]
 fn an_element_inside_a_struct_of_the_map_ends_with_it() {
     let setup = "let mut m = Map<u64, H>.new(); let rows = [make(1)];
-        m.set(1, new H { rows: rows, n: 1 });";
+        m[1] = new H { rows, n: 1 };";
     ends(
         setup,
-        "let h = m.get(1); let r = h.rows.get(0); m.get(1).rows.set(0, make(5)); read(r)",
+        "let h = m.get(1); let r = h.rows[0]; m.get(1).rows.set(0, make(5)); read(r)",
         "r",
         "set",
     );
@@ -236,8 +236,8 @@ fn a_closure_still_changes_the_container_that_its_variable_had() {
     ends(
         ROWS,
         "let mut row = m.get(1); let g = || row.set(0, make(5));
-        row = Vec.new();
-        let r = m.get(1).get(0);
+        row = [];
+        let r = m.get(1)[0];
         g();
         read(r)",
         "r",
@@ -248,7 +248,7 @@ fn a_closure_still_changes_the_container_that_its_variable_had() {
         "let c = m.len() == 1;
         let g = if c { let mut own = m.get(1); || own.set(0, make(5)) }
             else { let mut own = m.get(1); || own.set(0, make(6)) };
-        let r = m.get(1).get(0);
+        let r = m.get(1)[0];
         g();
         read(r)",
         "r",
@@ -278,9 +278,9 @@ fn a_closure_cannot_take_a_resource_out_of_the_block_that_drops_it() {
             let own = make(7); let h = if m.len() == 1 { || own.id } else { || 1 }; h
         } else { || 0 }; g()",
         "let v = if true { let own = make(7); [|| own.id] } else { [|| 0] };
-         let g = v.get(0); g()",
+         let g = v[0]; g()",
         "let v = if true { let own = make(7); let w = [|| own.id]; w } else { [|| 0] };
-         let g = v.get(0); g()",
+         let g = v[0]; g()",
     ] {
         let report = refused(&program(MAP, body), "MVS_BORROW_ESCAPE_RETURN");
         assert!(
@@ -377,10 +377,10 @@ fn a_closure_that_reads_an_element_survives_a_change_of_another_capture() {
     keeps(
         MAP,
         "let mut b = Map<u64, u64>.new();
-        b.set(1, 0);
+        b[1] = 0;
         let r = m.get(1);
-        let f = || read(r) + b.get(1);
-        b.set(2, 5);
+        let f = || read(r) + b.get_or(1, 0);
+        b[2] = 5;
         f()",
         &["use 1", "drop 1"],
         1,
@@ -460,14 +460,14 @@ fn handled_code_cannot_read_an_element_after_an_arm_dropped_it() {
     // The closure has the row that the map still has, so the arm changes no name that the handled
     // code uses.
     let setup = &format!(
-        "{ROWS} let mut row = m.get(1); let g = || row.set(0, make(5)); row = Vec.new();
-        let r = m.get(1).get(0);"
+        "{ROWS} let mut row = m.get(1); let g = || row.set(0, make(5)); row = [];
+        let r = m.get(1)[0];"
     );
     let with = "with Ask { get(k) => if true { g(); 1 } else { 0 }, put(k) => 0 }";
     let handle = |body: &str| format!("handle {body} {with}");
     ends(setup, &handle("Ask.get(1) + read(r)"), "r", "row.set");
     ends(setup, &handle("late(r)"), "r", "row.set");
-    let element = &handle("late(m.get(1).get(0))");
+    let element = &handle("late(m.get(1)[0])");
     ends(setup, element, "m.get(1).get(0)", "row.set");
     let closure = format!("let f = || Ask.get(1) + read(r); {}", handle("f()"));
     ends(setup, &closure, "f", "row.set");
@@ -517,7 +517,7 @@ fn a_while_condition_keeps_a_borrow_that_no_later_turn_reads() {
     keeps(
         MAPS,
         "let r = s.a.get(1); let mut i = 0;
-        while r.id > 0 && i < 2 { s.b.set(i, 1); i += 1; } i",
+        while r.id > 0 && i < 2 { s.b[i] = 1; i += 1; } i",
         &["drop 1", "drop 3"],
         2,
     );
@@ -525,7 +525,7 @@ fn a_while_condition_keeps_a_borrow_that_no_later_turn_reads() {
 
 #[test]
 fn a_par_for_does_not_move_an_element_read_before_it() {
-    let setup = "let mut v = [make(1), make(2)]; let d = v.get(0);";
+    let setup = "let mut v = [make(1), make(2)]; let d = v[0];";
     let turns = "par_for i in 0..2 { v.set(i, make(i + 5)); }";
     let source = program(setup, &format!("let n = read(d); {turns} n"));
     for args in ALL {
@@ -545,29 +545,29 @@ fn a_par_for_does_not_move_an_element_read_before_it() {
 
 #[test]
 fn a_program_that_follows_the_advice_runs() {
-    let read_first = "let r = m.get(1); let n = read(r); m.set(1, make(2)); n";
+    let read_first = "let r = m.get(1); let n = read(r); m[1] = make(2); n";
     keeps(MAP, read_first, &["use 1", "drop 1", "drop 2"], 1);
-    let new_name = "let r = m.get(1); m.set(1, make(2)); let next = m.get(1); read(next)";
+    let new_name = "let r = m.get(1); m[1] = make(2); let next = m.get(1); read(next)";
     keeps(MAP, new_name, &["drop 1", "use 2", "drop 2"], 2);
 
     let setup = "let mut v = [make(1)]; let mut t = 0;";
-    let turn = "for r in v { t += read(r); v.set(0, make(2)); } t";
+    let turn = "for r in v { t += read(r); v[0] = make(2); } t";
     let out = refused(&program(setup, turn), "DROP_EXPIRED_BORROW");
     let advice = "hint: leave the loop with `break` after the change, or loop over the indices";
     assert!(out.contains(advice), "{out}");
-    let leaves = "for r in v { t += read(r); v.set(0, make(2)); break; } t";
+    let leaves = "for r in v { t += read(r); v[0] = make(2); break; } t";
     keeps(setup, leaves, &["use 1", "drop 1", "drop 2"], 1);
-    let indices = "for i in 0..v.len() { t += read(v.get(i)); v.set(i, make(2)); } t";
+    let indices = "for i in 0..v.len() { t += read(v[i]); v[i] = make(2); } t";
     keeps(setup, indices, &["use 1", "drop 1", "drop 2"], 1);
 }
 
 #[test]
 fn a_loop_over_one_field_can_change_another() {
     let setup = "let items = [make(5), make(6)]; let seen = Map<u64, u64>.new();
-        let mut b = new Bag { items: items, seen: seen };";
+        let mut b = new Bag { items, seen };";
     keeps(
         setup,
-        "for r in b.items { b.seen.set(r.id, read(r)); } b.seen.len()",
+        "for r in b.items { b.seen[r.id] = read(r); } b.seen.len()",
         &["use 5", "use 6", "drop 5", "drop 6"],
         2,
     );
@@ -578,8 +578,8 @@ fn a_contract_can_name_a_borrowed_element() {
     let source = format!(
         "{ITEMS}fn first(v: Vec<R>) -> u64
             requires {{ v.len() > 0 }}
-            ensures |r| {{ if r > 0 {{ let x = v.get(0); x.id == r }} else {{ true }} }}
-        {{ v.get(0).id }}
+            ensures |r| {{ if r > 0 {{ let x = v[0]; x.id == r }} else {{ true }} }}
+        {{ v[0].id }}
         fn main() -> u64 uses {{ Console }} {{ let v = [make(4)]; first(v) }}"
     );
     // The solver cannot translate a `let`, and only the interpreter runs such a contract.
@@ -594,14 +594,14 @@ fn a_contract_can_name_a_borrowed_element() {
 fn a_contract_cannot_own_a_resource() {
     for value in [
         "make(r)",
-        "if r > 1 { v.get(0) } else { make(r) }",
-        "if r > 1 { make(r) } else { v.get(0) }",
+        "if r > 1 { v[0] } else { make(r) }",
+        "if r > 1 { make(r) } else { v[0] }",
     ] {
         refused(
             &format!(
                 "{ITEMS}fn first(v: Vec<R>) -> u64
                     ensures |r| {{ if r > 0 {{ let x = {value}; x.id == r }} else {{ true }} }}
-                {{ v.get(0).id }}
+                {{ v[0].id }}
                 fn main() -> u64 uses {{ Console }} {{ let v = [make(4)]; first(v) }}"
             ),
             "CONTRACT_EFFECT",

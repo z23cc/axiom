@@ -7,12 +7,12 @@ use std::process::{Command, Stdio};
 const SOURCE: &str = r#"module float_comparisons
 fn compare(a: f64, b: f64) -> u64 {
     let mut bits: u64 = 0;
-    if a == b { bits = bits | 1; }
-    if a != b { bits = bits | 2; }
-    if a < b  { bits = bits | 4; }
-    if a <= b { bits = bits | 8; }
-    if a > b  { bits = bits | 16; }
-    if a >= b { bits = bits | 32; }
+    if a == b { bits |= 1; }
+    if a != b { bits |= 2; }
+    if a < b  { bits |= 4; }
+    if a <= b { bits |= 8; }
+    if a > b  { bits |= 16; }
+    if a >= b { bits |= 32; }
     bits
 }
 
@@ -104,7 +104,7 @@ fn mean(v: Vec<u64>) -> f64 {
     s
 }
 fn mean_positive() -> u64 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(18000000000000000000);
     v.push(18000000000000000000);
     if mean(v) > 0.0 { 1 } else { 2 }

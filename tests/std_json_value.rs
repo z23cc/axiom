@@ -6,7 +6,7 @@ const SOURCE: &str = r#"pure module json_value_checks
 import std_json_value;
 
 fn check_builder() -> u64 {
-    if !Str.eq(json_finish(json_builder()), "{}") { return 1; }
+    if json_finish(json_builder()) != "{}" { return 1; }
     let key = "a\"b\\c";
     let text = "line\n\"quoted\"\\end\t";
     let b: JsonBuilder = json_add_str(json_builder(), key, text);
@@ -15,7 +15,7 @@ fn check_builder() -> u64 {
     let doc: JsonValue = json_value(json_finish(json_add_bool(flags, "off", false)));
     if !json_valid(doc) { return 2; }
     let name = json_field(doc, key);
-    if !json_is_str(name) || !Str.eq(json_as_str(name), text) { return 3; }
+    if !json_is_str(name) || json_as_str(name) != text { return 3; }
     let count = json_field(doc, "count");
     if !json_is_u64(count) || json_as_u64(count) != 18446744073709551615 { return 4; }
     let enabled = json_field(doc, "on");
@@ -24,12 +24,12 @@ fn check_builder() -> u64 {
     if !json_is_bool(disabled) || json_as_bool(disabled) { return 6; }
 
     let mut fluent = JsonBuilder.new();
-    if !Str.eq(fluent.finish(), "{}") { return 7; }
+    if fluent.finish() != "{}" { return 7; }
     fluent.add_str(key, text);
     fluent.add_u64("count", U64.MAX);
     fluent.add_bool("on", true);
     fluent.add_bool("off", false);
-    if !Str.eq(fluent.finish(), json_finish(json_add_bool(flags, "off", false))) { return 8; }
+    if fluent.finish() != json_finish(json_add_bool(flags, "off", false)) { return 8; }
     0
 }
 
@@ -38,7 +38,7 @@ fn check_navigation() -> u64 {
     let rows = json_field(doc, "rows");
     let row = json_at(rows, 1);
     let text = json_field(json_at(row, 0), "a\"b");
-    if !Str.eq(json_as_str(text), "x\ny") { return 10; }
+    if json_as_str(text) != "x\ny" { return 10; }
     let zero = json_at(row, 1);
     if !json_valid(zero) || !json_is_u64(zero) || json_as_u64(zero) != 0 { return 11; }
     let nil = json_at(row, 2);
@@ -56,7 +56,7 @@ fn check_types() -> u64 {
     let truth = json_value("\"true\"");
     if json_is_bool(truth) || json_as_bool(truth) { return 21; }
     let n = json_value("7");
-    if json_is_str(n) || !Str.eq(json_as_str(n), "") || json_as_bool(n) { return 22; }
+    if json_is_str(n) || json_as_str(n) != "" || json_as_bool(n) { return 22; }
     let bad = json_value("{\"ok\":1} trailing");
     if json_valid(bad) || json_valid(json_field(bad, "ok")) { return 23; }
     if json_valid(json_value("")) || json_valid(json_value("[1,]")) { return 24; }
@@ -174,11 +174,11 @@ fn a_string_decodes_every_escape_that_a_str_can_hold() {
         import std_json_value;
         fn text(raw: str, expected: str) -> bool {
             let v = json_value(raw);
-            json_is_str(v) && Str.eq(json_as_str(v), expected)
+            json_is_str(v) && json_as_str(v) == expected
         }
         fn no_text(raw: str) -> bool {
             let v = json_value(raw);
-            json_valid(v) && !json_is_str(v) && Str.len(json_as_str(v)) == 0
+            json_valid(v) && !json_is_str(v) && json_as_str(v).len() == 0
         }
         fn main() -> u64 {
             if !text("\"\\u0001\\u007f\\u0080\\u07ff\\u0800\\uD7FF\\ue000\\uFFFF\\uD800\\uDC00\\udbff\\udfff\"", "EDGES") { return 1; }

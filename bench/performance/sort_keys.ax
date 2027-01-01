@@ -7,5 +7,5 @@ fn main() -> u64 {
         v.push(x);
     }
     v.sort();
-    v.get(1000000)
+    v[1000000]
 }

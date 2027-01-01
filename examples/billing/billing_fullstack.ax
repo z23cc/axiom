@@ -51,7 +51,7 @@ fn settle(
 fn transfer_rpc(from: Key<Accounts>, to: Key<Accounts>, amount: u64, actor_id: u64) -> u64
     uses { Accounts, Clock, AuditLog }
 {
-    let p = new Payment.Pending { from: from, to: to, amount: amount };
+    let p = new Payment.Pending { from, to, amount };
     let _res = settle(take p, actor_id);
     Accounts[to].balance
 }

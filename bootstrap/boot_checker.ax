@@ -114,7 +114,7 @@ fn check_enum_names(def: u64)
 fn check_capital(tok: u64)
     uses { State, LoadedMods, Tokens, Io, Out, Console }
 {
-    let first = Str.byte_at(State[0].text, Tokens[tok].start);
+    let first = State[0].text.byte_at_or(Tokens[tok].start, 0);
     if first < 65 || first > 90 {
         refuse_name(tok, "", " must start with a capital letter");
     }
@@ -443,7 +443,7 @@ fn check_effect_name(tok: u64, name: u64)
 }
 
 // A literal, a constructor and a call give a new container. A named one keeps its owner.
-fn owns_vector(nid: u64) -> bool
+pub fn owns_vector(nid: u64) -> bool
     uses { AstNodes }
 {
     let k = AstNodes[nid].kind;
@@ -948,13 +948,13 @@ fn check_builtin_from(nid: u64, row: u64, args: u64, first: u64) -> u64
 {
     let meth = AstNodes[nid].a;
     let params = Methods[row].params;
-    if AstNodes[nid].c != Str.len(params) {
+    if AstNodes[nid].c != params.len() {
         refuse_name(meth, "", " is called with another number of arguments than it has parameters");
     }
     let mut cur = args;
     let mut i = first;
     while cur != 0 {
-        if Str.byte_at(params, i) == 115 {
+        if params.byte_at_or(i, 0) == 115 {
             check_expr_type(ListItems[cur].node_id, 4);
         } else {
             if ListItems[cur].next == 0 && Methods[row].ret == 1 && same_text(Methods[row].recv, "Vec<u8>") {
@@ -965,7 +965,7 @@ fn check_builtin_from(nid: u64, row: u64, args: u64, first: u64) -> u64
         cur = ListItems[cur].next;
         i += 1;
     }
-    if Str.len(Methods[row].needs) > 0 {
+    if Methods[row].needs.len() > 0 {
         check_effect(AstNodes[nid].tok, Methods[row].needs);
     }
     AstNodes[nid].e = row;
@@ -1070,8 +1070,8 @@ fn find_method(nid: u64, recv: str, of_variable: bool) -> u64
     let mut row: u64 = 0;
     while row < Methods.len() {
         if tok_is(AstNodes[nid].a, Methods[row].name)
-            && Str.len(recv) == Str.len(Methods[row].recv)
-            && Str.eq_slice(recv, 0, Str.len(recv), Methods[row].recv)
+            && recv.len() == Methods[row].recv.len()
+            && recv.slice_eq(0, recv.len(), Methods[row].recv)
             && (Methods[row].receiver == 1 || Methods[row].receiver == 2) == of_variable && Methods[row].receiver != 4
         {
             return row;
@@ -1571,7 +1571,7 @@ fn check_fields(nid: u64, def: u64)
             i += 1;
         }
     }
-    let mut seen = Map.new();
+    let mut seen = Map<u64, u64>.new();
     let mut cur = AstNodes[nid].b;
     while cur != 0 {
         let init = ListItems[cur].node_id;
@@ -1583,7 +1583,7 @@ fn check_fields(nid: u64, def: u64)
             }
             refuse_name(name, "duplicate struct field ", "");
         }
-        seen.set(at, 1);
+        seen[at] = 1;
         AstNodes[init].f = at;
         if state && AstNodes[AstNodes[init].a].kind == 5 {
             AstNodes[AstNodes[init].a].d = 1;
@@ -1679,7 +1679,7 @@ fn pattern_value(pattern: u64, ty: u64) -> u64
 fn check_patterns(nid: u64, ty: u64)
     uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
 {
-    let mut seen = Map.new();
+    let mut seen = Map<u64, u64>.new();
     let mut open = true;
     let mut cur = AstNodes[nid].b;
     while cur != 0 {
@@ -1703,7 +1703,7 @@ fn check_patterns(nid: u64, ty: u64)
                     }
                     refuse(tok, "duplicate integer match arm");
                 }
-                seen.set(value, 1);
+                seen[value] = 1;
                 AstNodes[pattern].a = value;
             }
             item = ListItems[item].next;
@@ -1872,7 +1872,7 @@ fn check_operator(nid: u64) -> u64
 }
 
 // Layout checking caches whether a record contains a non-u64 leaf.
-fn unsupported_proof_struct(ty: u64) -> bool
+pub fn unsupported_proof_struct(ty: u64) -> bool
     uses { AstNodes, Params }
 {
     if is_result_type(ty) {
@@ -2013,7 +2013,7 @@ fn check_state_match(nid: u64)
     AstNodes[nid].kind = 193;
 }
 
-fn is_container(ty: u64) -> bool {
+pub fn is_container(ty: u64) -> bool {
     ty == 5 || ty == 10 || (ty >= 14 && ty <= 16)
 }
 
@@ -2040,7 +2040,7 @@ fn owns_buffer(ty: u64) -> bool
 }
 
 // A value with one owner that `take` can give to another variable.
-fn is_owner(ty: u64) -> bool
+pub fn is_owner(ty: u64) -> bool
     uses { AstNodes, Params }
 {
     is_container(ty) || (is_struct_type(ty) && owns_buffer(ty))
@@ -2051,7 +2051,7 @@ fn container_row(nid: u64, ty: u64) -> u64
 {
     let name = AstNodes[nid].a;
     let row = find_method(nid, type_name(ty), true);
-    if Str.byte_at(Methods[row].name, 0) == 95 && !library_module(Tokens[name].module_id) {
+    if Methods[row].name.byte_at_or(0, 0) == 95 && !library_module(Tokens[name].module_id) {
         refuse_name(name, "method ", " is private to the standard library");
     }
     row
@@ -2120,7 +2120,7 @@ fn check_element(nid: u64, method: str) -> u64
 }
 
 // A struct with an `impl Drop`.
-fn owns_resource(ty: u64) -> bool
+pub fn owns_resource(ty: u64) -> bool
     uses { AstNodes }
 {
     is_struct_type(ty) && AstNodes[struct_def(ty)].ty != 0
@@ -3262,7 +3262,7 @@ fn check_conditions(head: u64)
 }
 
 // Check signatures too: an unused parameter has no variable expression.
-fn has_i64(fi: u64) -> bool
+pub fn has_i64(fi: u64) -> bool
     uses { Fns, Params, AstNodes }
 {
     if Fns[fi].ret == 7 || Fns[fi].ret == 19 {
@@ -3301,7 +3301,7 @@ fn has_foreign(fi: u64) -> bool
     false
 }
 
-fn has_enum(fi: u64) -> bool
+pub fn has_enum(fi: u64) -> bool
     uses { Fns, Params, AstNodes }
 {
     if contains_enum(Fns[fi].ret) || has_enum_param(Fns[fi].param_head) {
@@ -3405,13 +3405,13 @@ fn check_tier(fi: u64)
     if tier_of(Fns[fi].name_tok) != 240 {
         return;
     }
-    let mut server = Map.new();
+    let mut server = Map<u64, u64>.new();
     let mut i = Fns[fi].first_node;
     while i < Fns[fi].last_node {
         if AstNodes[i].kind == 244 {
             let mut inside = AstNodes[i].b;
             while inside < i {
-                server.set(inside, 1);
+                server[inside] = 1;
                 inside += 1;
             }
         }
@@ -3534,7 +3534,7 @@ fn check_fn(fi: u64)
 }
 
 // The slot of the result in `ensures`.
-fn result_slot(fi: u64) -> u64
+pub fn result_slot(fi: u64) -> u64
     uses { Fns }
 {
     Fns[fi].param_count
@@ -3553,7 +3553,7 @@ fn reserved_symbol(tok: u64) -> bool
         row += 1;
     }
     let text = State[0].text;
-    Str.eq_slice(text, Tokens[tok].start, 3, "s1_") || Str.eq_slice(text, Tokens[tok].start, 2, "__")
+    text.slice_eq(Tokens[tok].start, Tokens[tok].start + 3, "s1_") || text.slice_eq(Tokens[tok].start, Tokens[tok].start + 2, "__")
         || tok_is(tok, "main") || tok_is(tok, "printf") || tok_is(tok, "axiom_fault")
         || tok_is(tok, "axiom_program_end")
         || tok_is(tok, "axiom_realloc_aligned") || tok_is(tok, "axiom_io_set_args")
@@ -3664,7 +3664,7 @@ fn check_impl(id: u64)
     }
 }
 
-fn check_all()
+pub fn check_all()
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Io, Out, Console }
 {
     SymTab.clear();
@@ -3764,7 +3764,7 @@ fn check_all()
 }
 
 // The abstract rows form a suffix. Only the dense prefix has callable IDs.
-fn concrete_count() -> u64
+pub fn concrete_count() -> u64
     uses { Fns }
 {
     let mut n = Fns.len();
@@ -3774,7 +3774,7 @@ fn concrete_count() -> u64
     n
 }
 
-fn find_main() -> u64
+pub fn find_main() -> u64
     uses { State, LoadedMods, Tokens, Fns, Io, Out, Console }
 {
     let mut i: u64 = 0;
@@ -3793,7 +3793,7 @@ fn find_main() -> u64
 
 // Refuses each syntax node that the backend does not compile. Backends: 0 LLVM, 1 wasm, 2 arm64,
 // 3 x86_64.
-fn check_backend(backend: u64)
+pub fn check_backend(backend: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, Params, Fns, Io, Out, Console }
 {
     State[0].code = 6;
@@ -3852,7 +3852,7 @@ fn check_backend(backend: u64)
 }
 
 // A backend that meets a node which it does not know. `check_backend` leaves none.
-fn refuse_node(nid: u64)
+pub fn refuse_node(nid: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, Io, Out, Console }
 {
     refuse_kind(AstNodes[nid].tok, AstNodes[nid].kind, " has no code in this backend");

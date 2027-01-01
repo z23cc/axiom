@@ -10,10 +10,12 @@ use std::{env, fs, process::ExitCode};
 fn execute(source: &str, input: &[u64]) -> Result<Vec<u64>, String> {
     let program = format!(
         "{source}\nfn sample() -> Vec<u64> {{ {input:?} }}
-        fn read(v: Vec<u64>, i: u64) -> u64 {{ v.get(i) }}
+        fn read(v: Vec<u64>, i: u64) -> u64 {{ v[i] }}
         fn size(v: Vec<u64>) -> u64 {{ v.len() }}"
     );
-    let module = axiom::parser::parse_module(&program).map_err(|e| e.message)?;
+    let mut module = axiom::parser::parse_module(&program).map_err(|e| e.message)?;
+    // `v[i]` becomes a call here.
+    axiom::mono::specialize_module(&mut module);
     let mut vm = Interpreter::new(&module, 0);
     let mut call = |name: &str, args: &mut [Value]| {
         vm.call_fn(name, args).map_err(|e| e.display().to_string())
@@ -113,7 +115,7 @@ mod tests {
             let output: Vec<u64> = serde_json::from_value(failure["output"].clone()).unwrap();
             assert!(output.windows(2).any(|w| w[0] > w[1]));
         }
-        assert!(check(&FOUR.replace("v.set(1, t)", "v.set(1, v.get(0))")).is_err());
+        assert!(check(&FOUR.replace("v[1] = t", "v[1] = v[0]")).is_err());
     }
 
     #[test]

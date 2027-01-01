@@ -37,7 +37,7 @@ fn sum(mut v: Vec<u64>, pivot: u64, high: u64, low: u64) -> u64 {{
     let mut a = 0;
     let mut j = 0;
     while j < v.len() {{
-        let x = v.get(j);
+        let x = v[j];
         let mut b = {no};
         if x < {rhs} {{ b = {yes}; }}
         a +%= b;

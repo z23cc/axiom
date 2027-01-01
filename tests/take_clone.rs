@@ -24,7 +24,7 @@ fn take_gives_the_container_a_new_owner() {
                 3,
             ),
             (
-                "let m = Map<u64, u64>.new(); let mut w = take m; w.set(1, 2); w.get(1)",
+                "let m = Map<u64, u64>.new(); let mut w = take m; w[1] = 2; w.get_or(1, 0)",
                 2,
             ),
             (
@@ -105,7 +105,7 @@ fn a_clone_shares_nothing_with_its_source() {
          struct Mine { a: u64 }
          impl Mine { fn clone(self) -> Mine { new Mine { a: self.a + 1 } } }
          type Small = u64 where self < 10;
-         fn twice<T>(v: Vec<T>) -> u64 { let mut w = v.clone(); w.push(v.get(0)); w.len() * 10 + v.len() }
+         fn twice<T>(v: Vec<T>) -> u64 { let mut w = v.clone(); w.push(v[0]); w.len() * 10 + v.len() }
          fn made() -> Vec<u64> { [7, 8] }",
         "",
         &[
@@ -121,10 +121,10 @@ fn a_clone_shares_nothing_with_its_source() {
             ("let h = new H { v: [1] }; let mut w = h.v.clone(); w.push(2); h.v.len() * 10 + w.len()", 12),
             ("let v: Vec<Small> = [1, 9]; let w = v.clone(); w[1]", 9),
             ("twice([1, 2]) + twice([\"a\"])", 53),
-            ("made().clone().get(1)", 8),
-            ("let mut m = Map.new(); m.set(1, 5); let mut w = m.clone(); w.set(1, 2); m.get(1) * 10 + w.get(1)", 52),
-            ("let mut m = Map<str, u64>.new(); m.set(\"a\", 5); let mut w = m.clone(); w.set(\"a\", 2); m.get(\"a\") * 10 + w.get(\"a\")", 52),
-            ("let mut m = Map<u64, u64>.new(); m.set(9, 1); m.set(2, 1); m.remove(9); m.set(9, 1); let k = m.clone().keys(); k[0] * 10 + k[1]", 29),
+            ("made().clone()[1]", 8),
+            ("let mut m = Map<u64, u64>.new(); m[1] = 5; let mut w = m.clone(); w[1] = 2; m.get_or(1, 0) * 10 + w.get_or(1, 0)", 52),
+            ("let mut m = Map<str, u64>.new(); m[\"a\"] = 5; let mut w = m.clone(); w[\"a\"] = 2; m.get_or(\"a\", 0) * 10 + w.get_or(\"a\", 0)", 52),
+            ("let mut m = Map<u64, u64>.new(); m[9] = 1; m[2] = 1; m.remove(9); m[9] = 1; let k = m.clone().keys(); k[0] * 10 + k[1]", 29),
             ("let mut s = StrBuf.new(); s.push_byte(0); s.push_str(\"é\"); let mut w = s.clone(); w.push_str(\"c\"); s.len() * 10 + w.len()", 34),
             // A method of the program with this name stays what it is.
             ("new Mine { a: 1 }.clone().a", 2),
@@ -149,7 +149,7 @@ fn a_container_of_owners_has_no_clone() {
             "let v = [new H { v: [1] }]; let w = v.clone(); 0",
         ),
         (
-            "struct R { n: u64 } impl Drop for R { fn drop(self) -> unit { } }",
+            "struct R { n: u64 } impl Drop for R { fn drop(self) { } }",
             "let v = [new R { n: 1 }]; let w = v.clone(); 0",
         ),
     ] {

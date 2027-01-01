@@ -33,7 +33,7 @@ fn unknown_methods_suggest_an_operation_on_the_receiver() {
     for (items, expected) in [
         ("fn f() uses { Clock } { Clock.now_mss(); }", "now_ms"),
         ("fn f() { Tensor.zeross(1, 1); }", "zeros"),
-        ("fn f() { let mut v = Vec.new(); v.pushh(1); }", "push"),
+        ("fn f() { let mut v: Vec<u64> = []; v.pushh(1); }", "push"),
     ] {
         let d = rejects(items, "UNKNOWN_METHOD");
         assert!(
@@ -85,7 +85,7 @@ fn incorrect_argument_counts_are_rejected() {
     for items in [
         "fn f() uses { Clock } { Clock.now_ms(1); }",
         "fn f() { Tensor.zeros(1); }",
-        "fn f() { let mut v = Vec.new(); v.push(1, 2); }",
+        "fn f() { let mut v: Vec<u64> = []; v.push(1, 2); }",
         "fn f() uses { Task } { Channel.new(1, 2); }",
         "fn f() uses { Net } { Net.send(1, 2); }",
         "fn f() uses { Net } { Net.send(1, 2, 3, 4, 5); }",

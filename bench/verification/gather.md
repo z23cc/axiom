@@ -19,8 +19,8 @@ The following case instantiates a universal comparison at an arbitrary k.
 ```axiom
 pure module gather
 fn query(v: Vec<u64>, ids: Vec<u64>, k: u64) -> bool
-    requires { Range.new(0, ids.len()).all(|i| ids[i] < v.len()), Range.new(1, ids.len()).all(|i| v[ids[i - 1]] <= v[ids[i]]), k > 0, k < ids.len() }
-    ensures |r| { r == true }
+    requires { (0..ids.len()).all(|i| ids[i] < v.len()), (1..ids.len()).all(|i| v[ids[i - 1]] <= v[ids[i]]), k > 0, k < ids.len() }
+    ensures |r| { r }
 {
     v[ids[k - 1]] <= v[ids[k]]
 }

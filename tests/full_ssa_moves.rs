@@ -7,27 +7,27 @@ const SORT: &str = r#"module moves
 fn sort(mut v: Vec<u64>, lo: u64, hi: u64) {
     if lo + 1 < hi {
         let last = hi - 1;
-        let pivot = v.get(last);
+        let pivot = v[last];
         let mut i = lo;
         let mut j = lo;
         let mut a = pivot;
         let mut b = pivot +% 1;
         while j < last {
-            let x = v.get(j);
+            let x = v[j];
             if x < pivot {
-                let y = v.get(i);
-                v.set(i, x);
-                v.set(j, y);
-                i = i + 1;
+                let y = v[i];
+                v[i] = x;
+                v[j] = y;
+                i += 1;
             }
             let saved = a;
             a = b;
             b = saved;
-            j = j +% 1;
+            j +%= 1;
         }
-        let tmp = v.get(i);
-        v.set(i, pivot);
-        v.set(last, tmp);
+        let tmp = v[i];
+        v[i] = pivot;
+        v[last] = tmp;
         assert(a == pivot +% ((last - lo) & 1));
         sort(mut v, lo, i);
         sort(mut v, i + 1, hi);
@@ -79,7 +79,7 @@ fn partition_preserves_the_prefix_and_sorts_through_the_last_element() {
             sort(mut v, 10, 11);
             sort(mut v, 2, 11);
             let expected: Vec<u64> = [99, 98, 0, 0, 1, 7, 7, 7, 9223372036854775808, U64.MAX, U64.MAX];
-            for i in 0..11 {{ if v.get(i) != expected.get(i) {{ return i + 1; }} }}
+            for i in 0..11 {{ if v[i] != expected[i] {{ return i + 1; }} }}
             0
         }}");
     for (args, marker) in [(JIT, "JIT"), (FAST, "Built Direct")] {
@@ -113,7 +113,7 @@ fn partition_keeps_unproven_bounds_and_checked_addition() {
             fn main() -> u64 {{
                 let mut v: Vec<u64> = [9, 3, 2, 1];
                 sort(mut v, {range});
-                v.get(1)
+                v[1]
             }}"
         );
         for (args, exit) in [(JIT, 1), (FAST, status)] {
@@ -147,14 +147,14 @@ fn work(mut v: Vec<u64>, n: u64) -> u64 {
     let mut b: Bx = new Bx { q: fresh(n), z: n };
     let i: u64 = (n *% 7 +% 1) % 2;
     let x: u64 = n *% 13 +% 5;
-    b.q.set(i, x);
+    b.q[i] = x;
     if x *% 1000 +% i > 7000 { return 77; }
     if n > 1 {
-        let p: u64 = v.get(n - 1);
+        let p: u64 = v[n - 1];
         let mut j: u64 = 0;
         while j < n - 1 {
-            v.set(j, p);
-            j = j + 1;
+            v[j] = p;
+            j += 1;
         }
         return 1 +% work(mut v, n / 2);
     }
@@ -163,7 +163,7 @@ fn work(mut v: Vec<u64>, n: u64) -> u64 {
 fn main() -> u64 {
     let mut v: Vec<u64> = Vec.with_capacity(16);
     let mut i: u64 = 0;
-    while i < 16 { v.push(i); i = i + 1; }
+    while i < 16 { v.push(i); i += 1; }
     work(mut v, 16)
 }
 "#;
@@ -177,15 +177,15 @@ fn checked_store_preserves_live_operands_across_recursive_calls() {
     let t1: u64 = (p1 *% 13 +% 47) % 16;
     acc = acc *% 31 +% p0;
     let t2: u64 = t1 *% 87 +% p1;
-    v.set(t1, p0);
+    v[t1] = p0;
     let t4: u64 = p0 *% 76 +% t2;
     if n > 1 {
-        let t7: u64 = u.get(n - 1);
+        let t7: u64 = u[n - 1];
         let mut t5: u64 = 0;
         let mut t10: u64 = t4;
         let mut t11: u64 = t4;
         while t5 < n - 1 {
-            t5 = t5 + 1;
+            t5 += 1;
         }
         acc = acc *% 17 +% t10;
         acc = acc *% 17 +% t11;
@@ -197,7 +197,7 @@ fn main() -> u64 {
     let mut v: Vec<u64> = Vec.with_capacity(16);
     let mut u: Vec<u64> = Vec.with_capacity(16);
     let mut i: u64 = 0;
-    while i < 16 { v.push((i * 7 + 71) % 23); u.push((i * 5 + 3) % 19); i = i + 1; }
+    while i < 16 { v.push((i * 7 + 71) % 23); u.push((i * 5 + 3) % 19); i += 1; }
     let blocker: Vec<u64> = Vec.with_capacity(64);
     let z: u64 = work(mut v, mut u, 16, 3, 63, 582);
     let mut h: u64 = z; let mut k: u64 = 0;

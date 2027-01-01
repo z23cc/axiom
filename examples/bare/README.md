@@ -51,10 +51,10 @@ linking libc or libaxiom_rt. A short local name can use a link name.
 module critical
 extern fn pages() -> u64 uses { Ffi } = bare_bss_pages_512_4096;
 extern fn bare_irq_save() -> u64 uses { Ffi };
-extern fn bare_irq_restore(state: u64) -> unit uses { Ffi };
-extern fn bare_atomic_store_release(addr: u64, value: u64) -> unit uses { Ffi };
+extern fn bare_irq_restore(state: u64) uses { Ffi };
+extern fn bare_atomic_store_release(addr: u64, value: u64) uses { Ffi };
 
-fn publish(value: u64) -> unit uses { Ffi } {
+fn publish(value: u64) uses { Ffi } {
     let state = sanitize(bare_irq_save());
     let base = sanitize(pages());
     bare_atomic_store_release(base, value);
@@ -119,7 +119,7 @@ For example, the RV64 demo installs the address from this declaration in
 
 ```axiom
 extern fn vector() -> u64 uses { Ffi } = bare_interrupt_service;
-fn service(frame: u64) -> unit uses { Ffi } {
+fn service(frame: u64) uses { Ffi } {
     // Read the cause and acknowledge the device or advance the saved PC.
 }
 ```

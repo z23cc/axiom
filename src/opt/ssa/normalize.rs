@@ -520,7 +520,7 @@ mod tests {
     use crate::backend::{codegen_arm64, codegen_llvm, codegen_x86_64};
     #[test]
     fn aggregate_calls_and_runtime_use_all_three_ssa_emitters() {
-        let module = crate::parser::parse_module(
+        let module = crate::stdlib::parse_linked(
             r#"module ssa_abi
 struct Pair { x: u64, y: u64, }
 enum Maybe { None, Some { val: u64 }, }
@@ -529,7 +529,7 @@ fn unwrap(m: Maybe) -> u64 {
     match m { Maybe.Some as v => v.val + 1, Maybe.None => 5, }
 }
 fn lookup(n: u64) -> u64 {
-    let mut m = Map.new();
+    let mut m = Map<u64, u64>.new();
     m.set(7, n);
     let a = m.get(7);
     if m.has(7) { return a + 1; }

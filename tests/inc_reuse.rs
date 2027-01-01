@@ -171,7 +171,7 @@ fn warm_run_rechecks_dependencies_and_rejects_invalid_edits_before_jit() {
 fn direct_jit_replacement_invalidates_the_daemons_linked_code() {
     let mut daemon = AxiomDaemonEngine::new();
     let source = r#"module strings
-        fn number() -> u64 { Str.to_u64("41") }
+        fn number() -> u64 { "41".parse_u64().unwrap_or(0) }
         fn main() -> u64 { number() + 1 }"#;
     let other = parse_module(&source.replace("41", "73")).unwrap();
 

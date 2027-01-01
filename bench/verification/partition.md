@@ -22,13 +22,13 @@ the original input is
 ```axiom
 pure module scans
 fn partition(v: Vec<u64>, key: u64) -> u64
-    ensures |r| { r <= v.len(), r == 0 || v.get(r - 1) < key, r == v.len() || v.get(r) >= key }
+    ensures |r| { r <= v.len(), r == 0 || v[r - 1] < key, r == v.len() || v[r] >= key }
 {
     let mut lo: u64 = 0;
     let mut hi: u64 = v.len();
     while lo < hi decreases { hi - lo } {
         let mid = lo + (hi - lo) / 2;
-        if v.get(mid) < key { lo = mid + 1; } else { hi = mid; }
+        if v[mid] < key { lo = mid + 1; } else { hi = mid; }
     }
     lo
 }

@@ -887,9 +887,9 @@ fn scalar_body(body: &Block, params: &[Param]) -> bool {
 fn scalar_body_excludes_owned_inputs_and_nested_allocations() {
     let module = crate::parser::parse_module(
         "module m
-    fn leaf(x:u64) -> u64 { let mut y = x; y = y *% 9; y ^ 3 }
+    fn leaf(x:u64) -> u64 { let mut y = x; y *%= 9; y ^ 3 }
     fn owned(take v:Vec<u64>) -> u64 { 0 }
-    fn nested() -> u64 { let v = Vec<u64>.new(); v.len() }
+    fn nested() -> u64 { let v: Vec<u64> = []; v.len() }
     fn call(x:u64) -> u64 { leaf(x) +% 2 }",
     )
     .unwrap();

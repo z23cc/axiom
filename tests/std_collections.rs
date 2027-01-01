@@ -20,9 +20,9 @@ fn strings() -> u64 {
     let mut s = StrSet.new();
     if s.len() != 0 || s.contains("") || s.remove("") { return 11; }
     if !s.insert("") || !s.insert("axiom") { return 12; }
-    if s.insert(Str.concat("ax", "iom")) || s.len() != 2 { return 13; }
-    if !s.contains(Str.concat("axi", "om")) || s.contains("ax") { return 14; }
-    if !s.remove(Str.concat("a", "xiom")) || s.remove("axiom") { return 15; }
+    if s.insert(f"ax{\"iom\"}") || s.len() != 2 { return 13; }
+    if !s.contains(f"axi{\"om\"}") || s.contains("ax") { return 14; }
+    if !s.remove(f"a{\"xiom\"}") || s.remove("axiom") { return 15; }
     if s.contains("axiom") || !s.contains("") || s.len() != 1 { return 16; }
     if !s.insert("axiom") || s.len() != 2 { return 17; }
     0
@@ -70,7 +70,7 @@ fn heap_order() -> u64 {
 }
 
 fn search() -> u64 {
-    let mut v = Vec<u64>.new();
+    let mut v: Vec<u64> = [];
     if std_collections::binary_search(v, 1).is_some() { return 51; }
     v.push(1);
     v.push(5);

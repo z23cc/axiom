@@ -20,9 +20,9 @@ fn update(take v: Vec<u64>, key: u64) -> Vec<u64>
     requires { v.len() >= 2 }
     ensures |r| { r.filter(|x| x == key).count() == old(v.filter(|x| x == key).count()) }
 {
-    let t = v.get(0);
-    v.set(0, v.get(1));
-    v.set(1, t);
+    let t = v[0];
+    v[0] = v[1];
+    v[1] = t;
     v
 }
 ```

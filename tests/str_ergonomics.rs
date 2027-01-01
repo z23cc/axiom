@@ -9,7 +9,7 @@ const SOURCE: &str = r#"pure module string_checks
 type Name = str;
 struct Label { text: str }
 
-fn join(prefix: str) -> Name { Str.concat(prefix, "iom") }
+fn join(prefix: str) -> Name { f"{prefix}iom" }
 
 fn main() -> u64 {
     if !("abc" == "abc") || "abc" != "abc" { return 1; }
@@ -20,13 +20,13 @@ fn main() -> u64 {
 
     // Equal contents built with different splits must compare equal across allocations.
     let s: Name = join("ax");
-    let other = Str.concat("axi", "om");
+    let other = f"axi{\"om\"}";
     if !(s == other) || s != other || s != "axiom" { return 5; }
-    if s == Str.concat("ax", "ion") || !(s != "ax") { return 6; }
+    if s == f"ax{\"ion\"}" || !(s != "ax") { return 6; }
     if s.len() != 5 || escaped.len() != 4 || "".len() != 0 || "ax".len() != 2 { return 7; }
     let label = new Label { text: other };
     if label.text.len() != 5 || label.text != join("ax") { return 8; }
-    if join("a").len() != 4 || Str.concat(label.text, "!").len() != 6 { return 9; }
+    if join("a").len() != 4 || f"{label.text}!".len() != 6 { return 9; }
     42
 }
 "#;
@@ -49,7 +49,7 @@ fn string_contracts() {
 fn checked(s: str) -> str
     requires { s != "", s.len() == 2 }
     ensures |r| { r.len() == 3, r == "ax!" }
-{ Str.concat(s, "!") }
+{ f"{s}!" }
 "#;
     // String contracts are checked at runtime when SMT cannot translate them.
     let report = axiom::acp::analyze_source(source).unwrap();
@@ -110,7 +110,7 @@ fn main() -> u64 {{
     let mut sb = StrBuf.new();
     sb.push_str("ab");
     sb.push_str(f"{part}");
-    if Str.eq(sb.as_str(), "{text}") {{ 42 }} else {{ 100 + sb.len() }}
+    if sb.as_str() == "{text}" {{ 42 }} else {{ 100 + sb.len() }}
 }}"#
     )
 }
@@ -166,7 +166,7 @@ fn only_numbers_bools_and_strings_have_a_text() {
             r#"module no_text
 struct P {{ x: u64, y: u64 }}
 enum Color {{ Red, Green }}
-fn counts() -> Map<u64, u64> {{ let mut m = Map<u64, u64>.new(); m.set(1, 2); m }}
+fn counts() -> Map<u64, u64> {{ let mut m = Map<u64, u64>.new(); m[1] = 2; m }}
 fn main() -> u64 uses {{ Console }} {{
     Console.print("ran");
     let v = {value};
@@ -179,7 +179,7 @@ fn main() -> u64 uses {{ Console }} {{
         "new P { x: 5, y: 6 }",
         "(5, 6)",
         "Color.Green",
-        "new Option<u64>.Some { value: 7 }",
+        "Some(7)",
         "[5, 6]",
         "counts()",
     ] {
@@ -221,7 +221,7 @@ fn main() -> u64 uses { Console } {
     let f: Flag = true;
     let n: Name = "ax";
     Console.print(c, d, r, f, n);
-    if Str.eq(f"{c} {d} {r} {f} {n}", "7 -3 1.5 true ax") { 42 } else { 0 }
+    if f"{c} {d} {r} {f} {n}" == "7 -3 1.5 true ax" { 42 } else { 0 }
 }"#;
     engines::runs(scalars, engines::ALL, "42");
 }
@@ -280,23 +280,23 @@ fn an_offset_past_the_end_reads_nothing() {
     // The digits are next to `s` in memory. A read past its end finds them.
     let parse = r#"module parse
         fn main() -> u64 {
-            let s = Str.concat("ab", "7");
-            let digits = Str.concat("99999999", "99999999");
+            let s = f"ab{\"7\"}";
+            let digits = f"99999999{\"99999999\"}";
             let mut found = 0;
-            for i in 3..200 { if Str.parse_u64_at(s, i) != 0 { found = found + 1; } }
-            if Str.parse_u64_at(s, 18446744073709551615) != 0 { found = found + 1; }
-            if Str.parse_u64_at(s, 2) == 7 && digits.len() == 16 { found } else { 1000 }
+            for i in 3..200 { if s.parse_u64_at(i).unwrap_or(0) != 0 { found += 1; } }
+            if s.parse_u64_at(18446744073709551615).unwrap_or(0) != 0 { found += 1; }
+            if s.parse_u64_at(2).unwrap_or(0) == 7 && digits.len() == 16 { found } else { 1000 }
         }"#;
     runs(parse, ALL, "0");
 
     for (body, value) in [
         // `start + len` wraps to a small number.
-        ("yes(Str.slice_eq(s, big, 3, big, 3))", "0"),
-        ("yes(Str.slice_eq(s, 0, 3, big, 3))", "0"),
-        ("yes(Str.slice_eq(s, 0, 3, 3, 3))", "1"),
-        ("yes(Str.eq_slice(s, big, 3, \"abc\"))", "0"),
-        ("yes(Str.eq_slice(s, 4, 3, \"bc\"))", "0"),
-        ("yes(Str.eq_slice(s, 3, 3, \"abc\"))", "1"),
+        ("yes(s.slices_eq(big, big +% 3, big, big +% 3))", "0"),
+        ("yes(s.slices_eq(0, 3, big, big +% 3))", "0"),
+        ("yes(s.slices_eq(0, 3, 3, 6))", "1"),
+        ("yes(s.slice_eq(big, big +% 3, \"abc\"))", "0"),
+        ("yes(s.slice_eq(4, 7, \"bc\"))", "0"),
+        ("yes(s.slice_eq(3, 6, \"abc\"))", "1"),
         ("Out.slice(s, 2, big); Out.len()", "4"),
         ("Out.slice(s, big, 2); Out.len()", "0"),
         ("Out.slice(s, 6, 1); Out.len()", "0"),
@@ -325,14 +325,14 @@ fn a_buffer_snapshot_is_independent_of_its_buffer() {
         ),
         (
             "fn text() -> str {
-                 let mut b = StrBuf.new(); b.push_str(\"kept\"); Str.replace(b.as_str(), \"\", \"q\")
+                 let mut b = StrBuf.new(); b.push_str(\"kept\"); b.as_str().replace(\"\", \"q\")
              }",
             "let s = text(); reuse(); if s == \"kept\" { 42 } else { 0 }",
         ),
         (
             "",
             "let mut b = StrBuf.new();
-             let mut all = Vec<str>.new();
+             let mut all: Vec<str> = [];
              for i in 0..3 { b.clear(); b.push_str(\"n\"); b.push_u64(i); all.push(b.as_str()); }
              b.push_str(\"-tail\");
              if all[0] == \"n0\" && all[1] == \"n1\" && all[2] == \"n2\" { 42 } else { 0 }",
@@ -345,7 +345,7 @@ fn a_buffer_snapshot_is_independent_of_its_buffer() {
              for _i in 0..6 { b.push_str(b.as_str()); }
              let s = b.as_str();
              for i in 0..64 {
-                 if Str.slice(s, i * 10, i * 10 + 10) != \"0123456789\" { return i; }
+                 if s.slice(i * 10, i * 10 + 10) != \"0123456789\" { return i; }
              }
              if b.len() == 640 { 42 } else { 0 }",
         ),
@@ -391,12 +391,12 @@ fn to_u64_reads_only_a_whole_number() {
     let source = r#"module whole
         fn main() -> u64 {
             let mut bits = 0;
-            if Str.to_u64("-5") == 0 { bits = bits + 1; }
-            if Str.to_u64("12abc") == 0 { bits = bits + 2; }
-            if Str.to_u64("99999999999999999999") == 0 { bits = bits + 4; }
-            if Str.to_u64("18446744073709551616") == 0 { bits = bits + 8; }
-            if Str.to_u64("18446744073709551615") == 18446744073709551615 { bits = bits + 16; }
-            if Str.to_u64("  +42  ") == 42 { bits = bits + 32; }
+            if "-5".parse_u64().unwrap_or(0) == 0 { bits += 1; }
+            if "12abc".parse_u64().unwrap_or(0) == 0 { bits += 2; }
+            if "99999999999999999999".parse_u64().unwrap_or(0) == 0 { bits += 4; }
+            if "18446744073709551616".parse_u64().unwrap_or(0) == 0 { bits += 8; }
+            if "18446744073709551615".parse_u64().unwrap_or(0) == 18446744073709551615 { bits += 16; }
+            if "  +42  ".parse_u64().unwrap_or(0) == 42 { bits += 32; }
             bits
         }"#;
     runs(source, ALL, "63");
@@ -409,16 +409,16 @@ fn a_missing_text_entry_is_the_empty_text() {
             "module missing
              fn main() -> u64 uses {{ Console }} {{
                  let mut m = Map<{key}, str>.new();
-                 m.set({set}, \"v\");
-                 let s = m.get({get});
+                 m[{set}] = \"v\";
+                 let s = m.get_or({get}, \"\");
                  let mut counts = Map<str, u64>.new();
-                 counts.set(s, 7);
+                 counts[s] = 7;
                  let mut bits = 0;
-                 if s == \"\" {{ bits = bits + 1; }}
-                 if Str.contains(s, \"\") {{ bits = bits + 2; }}
-                 if s.len() == 0 {{ bits = bits + 4; }}
-                 if counts.get(\"\") == 7 && counts.get(s) == 7 {{ bits = bits + 8; }}
-                 if m.get({set}) == \"v\" {{ bits = bits + 16; }}
+                 if s == \"\" {{ bits += 1; }}
+                 if s.contains(\"\") {{ bits += 2; }}
+                 if s.len() == 0 {{ bits += 4; }}
+                 if counts.get_or(\"\", 0) == 7 && counts.get_or(s, 0) == 7 {{ bits += 8; }}
+                 if m.get_or({set}, \"\") == \"v\" {{ bits += 16; }}
                  Console.print(\"bits\", bits);
                  Console.print(\"<\", s, \">\");
                  bits
@@ -440,7 +440,7 @@ fn on_bytes(body: &str) -> String {
          }}
          fn bytes(s: str) -> u64 {{
              let mut n = 0;
-             for i in 0..s.len() {{ n = n * 1000 + Str.byte_at(s, i); }}
+             for i in 0..s.len() {{ n = n * 1000 + s.byte_at_or(i, 0); }}
              n
          }}
          fn yes(b: bool) -> u64 {{ if b {{ 1 }} else {{ 0 }} }}
@@ -462,13 +462,13 @@ fn a_text_keeps_bytes_that_are_not_utf_8() {
     for (body, value) in [
         ("bytes(of(255, 128))", 255128),
         ("yes(of(195, 169) == \"é\")", 1),
-        ("bytes(Str.slice(\"é\", 1, 2))", 169),
+        ("bytes(\"é\".slice(1, 2))", 169),
         (
-            "yes(Str.concat(Str.slice(\"é\", 0, 1), Str.slice(\"é\", 1, 2)) == \"é\")",
+            "yes(f\"{\\\"é\\\".slice(0, 1)}{\\\"é\\\".slice(1, 2)}\" == \"é\")",
             1,
         ),
         (
-            "bytes(Str.concat(of(255, 128), Str.slice(\"é\", 0, 1)))",
+            "bytes(f\"{of(255, 128)}{\\\"é\\\".slice(0, 1)}\")",
             255128195,
         ),
         (
@@ -478,17 +478,14 @@ fn a_text_keeps_bytes_that_are_not_utf_8() {
         ),
         ("let s = of(255, 128); bytes(f\"<{s}>\")", 60255128062),
         (
-            "let p = Str.split(\"é\", \"\"); bytes(p[0]) * 1000 + bytes(p[1])",
+            "let p = \"é\".split(\"\"); bytes(p[0]) * 1000 + bytes(p[1])",
             195169,
         ),
+        ("bytes(\"aé\".replace(\"é\".slice(0, 1), \"x\"))", 97120169),
+        ("bytes(of(255, 65).to_ascii_lowercase())", 255097),
+        ("yes(\"é\".contains(\"é\".slice(1, 2)))", 1),
         (
-            "bytes(Str.replace(\"aé\", Str.slice(\"é\", 0, 1), \"x\"))",
-            97120169,
-        ),
-        ("bytes(Str.to_lower(of(255, 65)))", 255097),
-        ("yes(Str.contains(\"é\", Str.slice(\"é\", 1, 2)))", 1),
-        (
-            "let mut v: Vec<str> = [Str.slice(of(255, 1), 0, 1), Str.slice(of(128, 1), 0, 1)];
+            "let mut v: Vec<str> = [of(255, 1).slice(0, 1), of(128, 1).slice(0, 1)];
              v.sort(); bytes(v[0]) * 1000 + bytes(v[1])",
             128255,
         ),
@@ -497,7 +494,7 @@ fn a_text_keeps_bytes_that_are_not_utf_8() {
     }
     for body in [
         "let s = sanitize(Fs.read_text(\"bytes.txt\"));
-         s.len() * 1000000 + Str.byte_at(s, 0) * 1000 + Str.byte_at(s, 1)",
+         s.len() * 1000000 + s.byte_at_or(0, 0) * 1000 + s.byte_at_or(1, 0)",
         "bytes(Io.read_file(\"bytes.txt\")) + 2000000",
     ] {
         let write = "Fs.write_text(\"bytes.txt\", of(255, 128));";
@@ -515,15 +512,15 @@ fn a_zero_byte_is_a_byte_of_a_text() {
     };
     for (body, value) in [
         (
-            "Str.len(s) * 1000 + Str.len(Str.concat(s, \"x\")) * 100 + b.len() * 10 + yes(s == \"A\")",
+            "s.len() * 1000 + f\"{s}x\".len() * 100 + b.len() * 10 + yes(s == \"A\")",
             3430,
         ),
         (
-            "let mut m = Map<str, u64>.new(); m.set(s, 5); m.set(\"A\", 6); m.get(s) * 10 + m.len()",
+            "let mut m = Map<str, u64>.new(); m[s] = 5; m[\"A\"] = 6; m.get_or(s, 0) * 10 + m.len()",
             52,
         ),
         (
-            "let mut m = Map<str, u64>.new(); m.set(s, 5); let keys = m.keys(); keys.get(0).len()",
+            "let mut m = Map<str, u64>.new(); m[s] = 5; let keys = m.keys(); keys[0].len()",
             3,
         ),
         (
@@ -531,7 +528,7 @@ fn a_zero_byte_is_a_byte_of_a_text() {
             4,
         ),
         ("let t = f\"<{s}>\"; t.len()", 5),
-        ("yes(Str.contains(s, \"B\"))", 1),
+        ("yes(s.contains(\"B\"))", 1),
     ] {
         engines::agree(&program(body), value);
     }
@@ -552,25 +549,25 @@ fn no_text_function_stops_at_a_zero_byte() {
     let source = on_bytes(
         "let mut b = StrBuf.new(); b.push_byte(65); b.push_byte(0); b.push_byte(66);
          let s = b.as_str();
-         let zero = Str.slice(s, 1, 2);
+         let zero = s.slice(1, 2);
          let mut t = StrBuf.new(); t.push_str(s);
          if s.len() * 10 + t.len() != 33 { return 1; }
          for i in 0..8 { if of(48 + i, 49).len() != 2 { return 2; } }
          if s.len() != 3 { return 3; }
-         if bytes(Str.trim(Str.concat(\" \", Str.concat(s, \" \")))) != 65000066 { return 4; }
-         let parts = Str.split(s, zero);
+         if bytes(f\" {s} \".trim_ascii()) != 65000066 { return 4; }
+         let parts = s.split(zero);
          if parts.len() != 2 || bytes(parts[0]) != 65 || bytes(parts[1]) != 66 { return 5; }
-         let halves = Str.split(s, \"B\");
+         let halves = s.split(\"B\");
          if halves[0].len() != 2 { return 6; }
-         if bytes(Str.replace(s, zero, \"x\")) != 65120066 { return 7; }
-         if bytes(Str.replace(s, \"B\", \"C\")) != 65000067 { return 8; }
+         if bytes(s.replace(zero, \"x\")) != 65120066 { return 7; }
+         if bytes(s.replace(\"B\", \"C\")) != 65000067 { return 8; }
          let words: Vec<str> = [\"a\", \"b\"];
-         if bytes(Str.join(words, zero)) != 97000098 { return 9; }
+         if bytes(words.join(zero)) != 97000098 { return 9; }
          let both: Vec<str> = [s, s];
-         if Str.join(both, \"-\").len() != 7 { return 10; }
-         if Str.to_u64(Str.concat(\"7\", zero)) != 0 { return 11; }
+         if both.join(\"-\").len() != 7 { return 10; }
+         if f\"7{zero}\".parse_u64().unwrap_or(0) != 0 { return 11; }
          // `check` refuses `<` for texts, so the order comes from `sort`.
-         let mut sorted: Vec<str> = [Str.concat(Str.slice(s, 0, 2), \"C\"), s];
+         let mut sorted: Vec<str> = [f\"{s.slice(0, 2)}C\", s];
          sorted.sort();
          if bytes(sorted[0]) != 65000066 { return 12; }
          42",
@@ -589,7 +586,7 @@ fn a_new_text_in_released_memory_has_its_own_length() {
                 b.push_byte(65);
                 b.push_byte(second);
                 for _i in 0..more { b.push_byte(66); }
-                let text = Str.concat(b.as_str(), \"\");
+                let text = f\"{b.as_str()}\";
                 n = text.len();
             }
             n
@@ -615,7 +612,7 @@ fn tasks_that_read_one_buffer_at_the_same_time_see_all_of_it() {
             let mut whole = 0;
             par_for _i in 0..2000 reduce(+: whole) {
                 let text = b.as_str();
-                if text.len() == 102 && Str.byte_at(text, 101) == 66 { whole = whole + 1; }
+                if text.len() == 102 && text.byte_at_or(101, 0) == 66 { whole += 1; }
             }
             if whole == 2000 { 42 } else { 1 }
         }";
@@ -642,7 +639,7 @@ fn texts_count_for_the_arena_that_has_them() {
          fn main() -> u64 uses { Mem } {
              let before = Arena.freed_bytes();
              arena {
-                 let parts = Str.split(Str.concat(\"hello \", \"world\"), \" \");
+                 let parts = Str.concat(\"hello \", \"world\").split(\" \");
                  let n = parts.len();
              }
              Arena.freed_bytes() - before
@@ -659,7 +656,7 @@ fn a_byte_is_found_after_a_zero_byte() {
     for (body, value) in [
         ("yes(Str.find_byte(s, 55, 0) == 2)", 1),
         ("yes(Str.find_byte(s, 0, 0) == 1)", 1),
-        ("Str.parse_u64_at(s, 2)", 7),
+        ("s.parse_u64_at(2).unwrap_or(0)", 7),
     ] {
         let source = on_bytes(&format!(
             "let mut b = StrBuf.new(); b.push_byte(65); b.push_byte(0); b.push_byte(55);
@@ -672,15 +669,15 @@ fn a_byte_is_found_after_a_zero_byte() {
 #[test]
 fn trim_removes_the_same_characters_on_every_engine() {
     for (body, value) in [
-        ("bytes(Str.trim(\"\u{a0}a\u{a0}\"))", 194160097194160),
-        ("bytes(Str.trim(\" \t\u{3000}a\r\n \"))", 227128128097),
-        ("Str.to_u64(\"\u{a0}7\")", 0),
+        ("bytes(\"\u{a0}a\u{a0}\".trim_ascii())", 194160097194160),
+        ("bytes(\" \t\u{3000}a\r\n \".trim_ascii())", 227128128097),
+        ("\"\u{a0}7\".parse_u64().unwrap_or(0)", 0),
     ] {
         engines::agree(&on_bytes(body), value);
     }
     for byte in [11, 12] {
         let source = on_bytes(&format!(
-            "let s = Str.concat(of({byte}, 97), of({byte}, {byte})); bytes(Str.trim(s))"
+            "let s = f\"{{of({byte}, 97)}}{{of({byte}, {byte})}}\"; bytes(s.trim_ascii())"
         ));
         let results = results(&source);
         assert!(
@@ -700,10 +697,10 @@ fn trim_removes_each_byte_that_to_u64_skips() {
          let mut after = 0;
          let mut bit = 1;
          for b in 0..33 {
-             if Str.to_u64(of(b, 55)) == 7 { read = read + bit; }
-             if Str.trim(of(b, 55)) == \"7\" { before = before + bit; }
-             if Str.trim(of(55, b)) == \"7\" { after = after + bit; }
-             bit = bit * 2;
+             if of(b, 55).parse_u64().unwrap_or(0) == 7 { read += bit; }
+             if of(b, 55).trim_ascii() == \"7\" { before += bit; }
+             if of(55, b).trim_ascii() == \"7\" { after += bit; }
+             bit *= 2;
          }
          if read != spaces { return read; }
          if before != spaces { return before; }
@@ -759,7 +756,7 @@ fn wasm_str_to_u64_matches_interpreter_table() {
     let mut src = String::from("module str_to_u64_table\n");
     for (i, (text, _)) in cases.iter().enumerate() {
         src.push_str(&format!(
-            "fn case_{i}() -> u64 {{ Str.to_u64({text:?}) }}\n"
+            "fn case_{i}() -> u64 {{ {text:?}.parse_u64().unwrap_or(0) }}\n"
         ));
     }
     let module = parse_module(&src).unwrap();
@@ -809,8 +806,8 @@ fn long_interpolation_preserves_order_bytes_and_snapshots() {
             sb.push_byte(0);
             let s = f"中{sb.as_str()}:{grow(mut sb)}:{sb.as_str()}:{grow(mut sb)}:{true}!";
             sb.push_str("later");
-            if s.len() != 17 || Str.byte_at(s, 3) != 0 || Str.byte_at(s, 7) != 0 { return 1; }
-            if Str.byte_at(s, 5) != 50 || Str.byte_at(s, 10) != 51 || sb.len() != 8 { return 2; }
+            if s.len() != 17 || s.byte_at_or(3, 0) != 0 || s.byte_at_or(7, 0) != 0 { return 1; }
+            if s.byte_at_or(5, 0) != 50 || s.byte_at_or(10, 0) != 51 || sb.len() != 8 { return 2; }
             42
         }"#;
     runs(source, ALL, "42");

@@ -16,7 +16,7 @@ import gateway;
 
 fn matches_reply(reply: Reply, expected: str) -> bool {
     let s = reply.state;
-    Str.eq(reply.body, expected) && s.left == 58 && s.right == 42
+    reply.body == expected && s.left == 58 && s.right == 42
         && s.last_id == 1 && s.last_from == 0 && s.last_amount == 42
 }
 
@@ -67,7 +67,7 @@ fn check_fields(doc: JsonValue) -> u64 {
     let s: Result<str, JsonReadError> = json_read_str(text);
     if n.unwrap_or(1) != 0 { return 3; }
     if b.unwrap_or(true) { return 4; }
-    if !Str.eq(s.unwrap_or("missing"), "") { return 5; }
+    if s.unwrap_or("missing") != "" { return 5; }
 
     let absent = json_field(doc, "missing");
     if !json_read_u64(absent).is_err() { return 6; }
@@ -83,8 +83,8 @@ fn main() -> u64 {
     if !json_parse_value("{").is_err() { return 1; }
     let parsed: Result<JsonValue, JsonReadError> = json_parse_value("{\"n\":0,\"b\":false,\"s\":\"\"}");
     match parsed {
-        Result<JsonValue, JsonReadError>.Err => 2,
-        Result<JsonValue, JsonReadError>.Ok as v => check_fields(v.value),
+        Err(_) => 2,
+        Ok(v) => check_fields(v),
     }
 }
 "#;

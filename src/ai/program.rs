@@ -1,5 +1,6 @@
 use crate::acp::{self, FullCheckReport};
 use crate::ai::evidence::{TestRun, functions, proven_in};
+use crate::ai::syntax_fix::{Respelled, respell_module};
 use crate::ast::*;
 use crate::check::Diagnostic;
 use crate::frontend::fn_key::visit_strings;
@@ -77,6 +78,17 @@ impl Program {
         let ws = Sources::load_virtual(entry, files)?;
         let origins = ws.origins_in(ws.root_dir.clone());
         Ok(Loaded::new(ws, origins))
+    }
+
+    /// The text with new spellings. A text that does not parse stays.
+    pub(crate) fn respell(&self, text: &str) -> Option<Respelled> {
+        let load = |text: &str| {
+            let mut sources = self.sources.clone().with_old_syntax();
+            sources.insert(&self.path, text.to_owned());
+            sources.load(&self.path).ok()
+        };
+        let done = respell_module(text, load).ok()?;
+        (!done.applied.is_empty()).then_some(done)
     }
 
     pub(crate) fn analyze(&self, text: &str) -> Result<FullCheckReport, String> {

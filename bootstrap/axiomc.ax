@@ -13,7 +13,7 @@ fn compile_file(in_path: str, out_path: str)
     uses { Source, Tokens, ParserState, AstNodes, ListItems, Params, Fns, SymTab, VerifyState, CgState, CallTmps, Io, Out, Console }
 {
     let src = Io.read_file(in_path);
-    if Str.len(src) == 0 {
+    if src.len() == 0 {
         Console.print("[axiomc stage-1] error: empty or unreadable input file:", in_path);
         Io.exit(1);
     }

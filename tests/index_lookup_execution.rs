@@ -3,7 +3,7 @@ use axiom::runtime::{Interpreter, Value};
 
 const SOURCE: &str = include_str!("../examples/index_lookup/search.ax");
 const HELPERS: &str = "
-fn empty() -> Vec<u64> { Vec.new() }
+fn empty() -> Vec<u64> { [] }
 fn append(take v: Vec<u64>, x: u64) -> Vec<u64> { v.push(x); v }
 fn span_lo(s: Span) -> u64 { s.lo }
 fn span_hi(s: Span) -> u64 { s.hi }

@@ -99,7 +99,7 @@ fn fresh(x: u64) -> u64 { match x { let n => n } }
 fn guarded(x: u64, n: u64) -> u64 { match x { let v if v == n => v, _ => 0 } }
 fn payload(x: Option<u64>) -> u64 { match x { Some(n) => n, None => 0 } }
 fn full(x: Option<u64>) -> u64 {
-    match x { Option<u64>.Some as n => n.value, Option<u64>.None => 0 }
+    match x { Some(n) => n, None => 0 }
 }";
     assert_eq!(check(source, 0)["status"], "OK");
 }
@@ -206,24 +206,20 @@ fn f(n: u64) -> str { f"文\n{{ok}} {match 1 { let n => n }} {match 2 { let n =>
 
 #[test]
 fn qualifying_a_constructor_preserves_the_payload() {
-    for pat in ["Some(x)", "Option<u64>.Some(x)"] {
-        let src = format!(
-            r#"module m
-fn main() -> u64 {{ match Some(5) {{ {pat} => Str.len(f"{{x}}"), None => 0 }} }}"#
-        );
-        let (out, _) = support::cli(&src, &["run"], 0);
-        assert!(out.trim_end().ends_with("=> 1"), "{out}");
-    }
+    let src = r#"module m
+fn main() -> u64 { match Some(5) { Some(x) => f"{x}".len(), None => 0 } }"#;
+    let (out, _) = support::cli(src, &["run"], 0);
+    assert!(out.trim_end().ends_with("=> 1"), "{out}");
     let src = "module m
 fn f(v: Result<u64, u64>) -> u64 {
     match v {
-        Result<u64, u64>.Ok(x) if x > 0 => x,
-        Result<u64, u64>.Ok as y => y.value,
-        Result<u64, u64>.Err(e) => e,
+        Ok(x) if x > 0 => x,
+        Ok(y) => y,
+        Err(e) => e,
     }
 }
 fn main() -> u64 {
-    f(new Result<u64, u64>.Ok { value: 40 }) + f(new Result<u64, u64>.Err { error: 2 })
+    f(Ok(40)) + f(Err(2))
 }";
     let formatted = axiom::fmt::format_source(src).unwrap();
     let (out, _) = support::cli(&formatted, &["run"], 0);
@@ -261,7 +257,7 @@ fn whole_and_payload_bindings_keep_their_meaning_after_printing() {
 enum Maybe { Some { value: u64 }, None }
 fn score(m: Maybe, o: Option<u64>) -> u64 {
     match (m, o) {
-        (Maybe.Some as a, Option<u64>.Some(b)) if a.value == b => a.value + b,
+        (Maybe.Some as a, Some(b)) if a.value == b => a.value + b,
         _ => 0,
     }
 }
@@ -269,7 +265,7 @@ fn main() -> u64 { score(new Maybe.Some { value: 21 }, Some(21)) }";
     let tree = axiom::parser::parse_module(src).unwrap();
     let printed = axiom::fmt::format_module(&tree);
     assert!(printed.contains("Maybe.Some as a"), "{printed}");
-    assert!(printed.contains("Option<u64>.Some(b)"), "{printed}");
+    assert!(printed.contains("Some(b)"), "{printed}");
     let (out, _) = support::cli(&printed, &["run"], 0);
     assert!(out.trim_end().ends_with("=> 42"), "{out}");
 }

@@ -123,11 +123,11 @@ fn llvm_releases_moved_resources_and_imports_std_ffi() {
 const PURE_AXIOM_BYTES_AND_TOKENIZER: &str = r#"module bytes_tok_test
 
 struct Counter { val: u64 }
-fn bump(mut x: u64) -> unit {
-    x = x + 10;
+fn bump(mut x: u64) {
+    x += 10;
 }
 impl Counter {
-    fn inc(mut self) -> unit {
+    fn inc(mut self) {
         bump(mut self.val);
     }
 }
@@ -142,14 +142,14 @@ fn run_bytes_and_tok() -> u64 {
     let sw_ok: u64 = if b.starts_with(prefix) { 1 } else { 0 };
     let idx_o: i64 = b.find_byte(111, 0);
     let idx_miss: i64 = b.find_byte(122, 0);
-    let byte_check: u64 = Str.byte_at("Axiom", 0) + b.get(5) + b.len();
+    let byte_check: u64 = "Axiom".byte_at_or(0, 0) + b.get(5) + b.len();
 
     let mut tok = Tokenizer.new();
     let t0: u64 = tok.add_token("he");
     let t1: u64 = tok.add_token("llo");
     let ids = tok.encode("hello");
     let dec: str = tok.decode(ids);
-    let dec_ok: u64 = if Str.eq(dec, "hello") { 1 } else { 0 };
+    let dec_ok: u64 = if dec == "hello" { 1 } else { 0 };
 
     let mut c = new Counter { val: 5 };
     c.inc();
@@ -359,8 +359,8 @@ fn helper_larger(n: u64) -> u64 {
     let mut acc: u64 = 0;
     let mut i: u64 = 0;
     while i < n {
-        acc = acc + helper_small(i);
-        i = i + 1;
+        acc += helper_small(i);
+        i += 1;
     }
     acc
 }
@@ -474,14 +474,14 @@ fn hex_bin_octal_literals_and_chained_field_method_calls_zero_leak() {
 struct Inner { count: u64 }
 impl Inner {
     fn inc(mut self, delta: u64) -> u64 {
-        self.count = self.count + delta;
+        self.count += delta;
         self.count
     }
 }
 struct Outer { inner: Inner, items: Vec<u64> }
 impl Outer {
     fn new() -> Outer {
-        new Outer { inner: new Inner { count: 0x10 }, items: Vec.new() }
+        new Outer { inner: new Inner { count: 0x10 }, items: [] }
     }
     fn push_and_bump(mut self, x: u64) -> u64 {
         self.items.push(x & 0xFF);
@@ -546,7 +546,7 @@ fn main() -> u64 uses { Console, Mem } {
         r#"module bad
 struct BoxVec { data: Vec<u64> }
 impl BoxVec {
-    fn bad_push(self, x: u64) -> unit {
+    fn bad_push(self, x: u64) {
         self.data.push(x);
     }
 }
@@ -575,7 +575,7 @@ fn virtual_fs_hal_and_jit_sim_and_jit_test_runner() {
 fn main() -> u64 uses {{ Fs }} {{
     let ok: bool = Fs.write_text("{vfs_path}", "deterministic");
     let got: str = sanitize(Fs.read_text("{vfs_path}"));
-    if ok && Str.eq(got, "deterministic") {{ 42 }} else {{ 0 }}
+    if ok && got == "deterministic" {{ 42 }} else {{ 0 }}
 }}
 "#
         );
@@ -630,7 +630,7 @@ fn buggy_cap(x: u64) -> u64
         // 3. `axiom test --jit` executes tests natively and reports failing assertions without aborting
         let test_src = r#"module test_jit_mod
 fn square(x: u64) -> u64 { x * x }
-test squares_pass {
+test "squares_pass" {
     assert_eq(square(7), 49);
     assert(square(0x10) == 256);
 }
@@ -642,7 +642,7 @@ test squares_pass {
         );
 
         let test_fail_src = r#"module test_jit_fail
-test bad_assert {
+test "bad_assert" {
     assert_eq(1 + 1, 3);
 }
 "#;
@@ -662,7 +662,7 @@ test bad_assert {
 fn check_drop(body: &str) -> String {
     let source = format!(
         "module drop_ffi
-        extern fn free(p: Ptr) -> unit;
+        extern fn free(p: Ptr);
         struct Buffer {{ raw: Ptr }}
         impl Drop for Buffer {{ {body} }}"
     );
@@ -693,7 +693,7 @@ fn main() -> u64 uses { Net } {
     let vport: u64 = Net.http_serve(0, payload);
     let body: str = sanitize(Net.http_get("127.0.0.1", vport, "/api/info"));
     let remote_port: u64 = sanitize(Json.get_u64(body, "port"));
-    if has_port && !has_missing && Str.eq(user, "ada") && port_num == 8443 && remote_port == 8443 {
+    if has_port && !has_missing && user == "ada" && port_num == 8443 && remote_port == 8443 {
         vport + port_num
     } else {
         0
@@ -730,7 +730,7 @@ fn main() -> u64 {
     let ok_has: bool = Json.has_key(raw, "id") && !Json.has_key(raw, "ghost");
     let id: u64 = sanitize(Json.get_u64(raw, "id"));
     let name: str = sanitize(Json.get_str(raw, "name"));
-    if ok_has && Str.eq(name, "grace") { id } else { 0 }
+    if ok_has && name == "grace" { id } else { 0 }
 }
 "#;
     let pm = axiom::parser::parse_module(pure_json_only).unwrap();
@@ -771,17 +771,17 @@ fn run_http_kv() -> u64 {
     let req: str = "POST /users/42/posts/7?sort=desc&limit=25 HTTP/1.1\r\nHost: edge.axiom\r\nX-Api-Version:  3 \r\nContent-Type: application/json\r\n\r\n{\"ok\":true}";
     let meth: str = Http.parse_method(req);
     let path: str = Http.parse_path(req);
-    let limit: u64 = Str.to_u64(Http.parse_query(req, "limit"));
-    let ver: u64 = Str.to_u64(Http.parse_header(req, "x-api-version"));
+    let limit: u64 = Http.parse_query(req, "limit").parse_u64().unwrap_or(0);
+    let ver: u64 = Http.parse_header(req, "x-api-version").parse_u64().unwrap_or(0);
     let body: str = Http.parse_body(req);
     let matched: bool = Http.match_route("/users/:uid/posts/:pid", path)
         && !Http.match_route("/users/:uid/comments", path);
-    let uid: u64 = Str.to_u64(Http.route_param("/users/:uid/posts/:pid", path, "uid"));
-    let pid: u64 = Str.to_u64(Http.route_param("/users/:uid/posts/:pid", path, "pid"));
+    let uid: u64 = Http.route_param("/users/:uid/posts/:pid", path, "uid").parse_u64().unwrap_or(0);
+    let pid: u64 = Http.route_param("/users/:uid/posts/:pid", path, "pid").parse_u64().unwrap_or(0);
     let resp: str = Http.response("200 OK", "application/json", body);
-    let resp_ok: u64 = if Str.starts_with(resp, "HTTP/1.1 200 OK\r\n")
-        && Str.contains(resp, "Content-Length: 11\r\n")
-        && Str.ends_with(resp, "\r\n\r\n{\"ok\":true}")
+    let resp_ok: u64 = if resp.starts_with("HTTP/1.1 200 OK\r\n")
+        && resp.contains("Content-Length: 11\r\n")
+        && resp.ends_with("\r\n\r\n{\"ok\":true}")
     {
         1000
     } else {
@@ -793,9 +793,9 @@ fn run_http_kv() -> u64 {
     kv.set("host", Http.parse_header(req, "HOST"));
     kv.set_u64("hits", 10);
     let after_incr: u64 = kv.incr("hits", 5);
-    let fallback_ok: u64 = if Str.eq(kv.get_or("missing", "none"), "none")
-        && Str.eq(kv.get("method"), "POST")
-        && Str.eq(kv.get("host"), "edge.axiom")
+    let fallback_ok: u64 = if kv.get_or("missing", "none") == "none"
+        && kv.get("method") == "POST"
+        && kv.get("host") == "edge.axiom"
     {
         100
     } else {
@@ -951,7 +951,7 @@ fn run_json_bytes() -> u64 {
         && obj.kind("active") == 3
         && obj.kind("empty") == 4
         && obj.kind("nested") == 5
-        && Str.eq(obj.get_str("name"), "ada \"lovelace\"")
+        && obj.get_str("name") == "ada \"lovelace\""
         && obj.get_bool("active")
     {
         100
@@ -967,8 +967,8 @@ fn run_json_bytes() -> u64 {
     let reparsed = Json.parse_obj(ser);
     let rt_ok: u64 = if reparsed.is_valid()
         && reparsed.get_u64("age") == 42
-        && Str.eq(reparsed.get_str("lang"), "axiom")
-        && Str.eq(reparsed.get_str("name"), "ada \"lovelace\"")
+        && reparsed.get_str("lang") == "axiom"
+        && reparsed.get_str("name") == "ada \"lovelace\""
         && reparsed.get_bool("active")
     {
         50
@@ -1004,13 +1004,13 @@ fn run_json_bytes() -> u64 {
     let from_b = Bytes.from_base64(b64_s);
     let b1 = Bytes.from_str("A");
     let b2 = Bytes.from_str("AB");
-    let codec_ok: u64 = if Str.eq(hex_s, "4178696f6d21")
+    let codec_ok: u64 = if hex_s == "4178696f6d21"
         && from_h.eq(msg)
-        && Str.eq(b64_s, "QXhpb20h")
+        && b64_s == "QXhpb20h"
         && from_b.eq(msg)
-        && Str.eq(b1.to_base64(), "QQ==")
+        && b1.to_base64() == "QQ=="
         && Bytes.from_base64("QQ==").eq(b1)
-        && Str.eq(b2.to_base64(), "QUI=")
+        && b2.to_base64() == "QUI="
         && Bytes.from_base64("QUI=").eq(b2)
     {
         10

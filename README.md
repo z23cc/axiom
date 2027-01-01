@@ -35,13 +35,9 @@ fits. It returns `42` for 50 available and 8 requested.
 pure module pure_core
 
 fn remaining(available: u64, requested: u64) -> u64
-    ensures |r| { r <= available }
-    ensures |r| { if requested <= available { r == available - requested } else { r == available } }
+    ensures |r| { r <= available, if requested <= available { r == available - requested } else { r == available } }
 {
-    match requested <= available {
-        true => available - requested,
-        false => available,
-    }
+    if requested <= available { available - requested } else { available }
 }
 
 fn main() -> u64 {

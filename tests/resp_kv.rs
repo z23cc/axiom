@@ -90,7 +90,7 @@ fn pipeline(name: &str, cases: &[(&str, &str)], keys: usize) {
         &format!(
             "let f = kv.feed({input:?}, 100);
          if f.close || f.used != {} || f.commands != {} {{ return 1; }}
-         if !Str.eq(kv.reply(), {expected:?}) {{ return 2; }}
+         if kv.reply() != {expected:?} {{ return 2; }}
          if kv.len() != {keys} {{ return 3; }}",
             input.len(),
             cases.len()
@@ -224,25 +224,25 @@ fn fragmented_and_limited_feeds() {
         "fragments",
         r#"
     let request = "*2\r\n$4\r\nINCR\r\n$1\r\nn\r\n";
-    let n = Str.len(request);
+    let n = request.len();
     let mut whole = Kv.new();
     let once = whole.feed(request, 1);
-    if once.close || once.used != n || once.commands != 1 || !Str.eq(whole.reply(), ":1\r\n") { return 1; }
+    if once.close || once.used != n || once.commands != 1 || whole.reply() != ":1\r\n" { return 1; }
     for i in 1..n {
-        let prefix = Str.slice(request, 0, i);
+        let prefix = request.slice(0, i);
         let part = kv.feed(prefix, 1);
         if part.close || part.used != 0 || part.commands != 0 { return 2; }
-        if kv.len() != 0 || !Str.eq(kv.reply(), "") { return 3; }
+        if kv.len() != 0 || kv.reply() != "" { return 3; }
     }
     let last = kv.feed(request, 1);
-    if last.close || last.used != n || last.commands != 1 || !Str.eq(kv.reply(), whole.reply()) { return 4; }
+    if last.close || last.used != n || last.commands != 1 || kv.reply() != whole.reply() { return 4; }
 
     let batch = "INCR n\nGET n\nDEL n\n";
     let first = kv.feed(batch, 2);
-    if first.close || first.used != 13 || first.commands != 2 || !Str.eq(kv.reply(), ":2\r\n$1\r\n2\r\n") { return 5; }
-    let rest = Str.slice(batch, first.used, Str.len(batch));
+    if first.close || first.used != 13 || first.commands != 2 || kv.reply() != ":2\r\n$1\r\n2\r\n" { return 5; }
+    let rest = batch.slice(first.used, batch.len());
     let second = kv.feed(rest, 2);
-    if second.close || second.used != 6 || second.commands != 1 || !Str.eq(kv.reply(), ":1\r\n") { return 6; }
+    if second.close || second.used != 6 || second.commands != 1 || kv.reply() != ":1\r\n" { return 6; }
     "#,
     );
 }
@@ -254,9 +254,9 @@ fn protocol_errors_close_only_the_offending_client() {
     let seed = kv.feed("SET n 7\n", 1);
     if seed.commands != 1 { return 1; }
     let mut block = "a";
-    for _i in 0..20 { block = Str.concat(block, block); }
-    let bulk = Str.concat("$1048576\r\n", Str.concat(block, "\r\n"));
-    let oversized = Str.concat("*2\r\n", Str.concat(bulk, bulk));
+    for _i in 0..20 { block = f"{block}{block}"; }
+    let bulk = f"$1048576\r\n{block}\r\n";
+    let oversized = f"*2\r\n{bulk}{bulk}";
     "#,
     );
     for (i, (input, reason)) in [
@@ -274,10 +274,10 @@ fn protocol_errors_close_only_the_offending_client() {
             r#"
         let bad{i} = kv.feed({input}, 1);
         if !bad{i}.close || bad{i}.commands != 0 || bad{i}.used != 0
-            || !Str.eq(kv.reply(), "-ERR Protocol error: {reason}\r\n") {{ return {}; }}
+            || kv.reply() != "-ERR Protocol error: {reason}\r\n" {{ return {}; }}
         let good{i} = kv.feed("GET n\n", 1);
         if good{i}.close || good{i}.commands != 1 || good{i}.used != 6
-            || !Str.eq(kv.reply(), "$1\r\n7\r\n") {{ return {}; }}
+            || kv.reply() != "$1\r\n7\r\n" {{ return {}; }}
         "#,
             2 * i + 2,
             2 * i + 3
@@ -309,9 +309,9 @@ fn a_zero_byte_is_refused_on_every_engine() {
         b{i}.push_str({after:?});
         let bad{i} = kv.feed(b{i}.as_str(), 9);
         if !bad{i}.close || bad{i}.used != {used} || kv.len() != 1 {{ return {}; }}
-        if !Str.eq(kv.reply(), {:?}) {{ return {}; }}
+        if kv.reply() != {:?} {{ return {}; }}
         let good{i} = kv.feed("GET n\n", 9);
-        if good{i}.close || !Str.eq(kv.reply(), "$1\r\n7\r\n") {{ return {}; }}
+        if good{i}.close || kv.reply() != "$1\r\n7\r\n" {{ return {}; }}
         "#,
             3 * i + 1,
             format!("{replies}-ERR Protocol error: zero byte\r\n"),

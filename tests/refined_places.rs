@@ -21,9 +21,9 @@ enum Res<T> { Good { v: T }, Bad }
 effect Ask { fn ask(x: u64) -> Pct; fn tell(x: Pct) -> u64; }
 table T { c: Pct, d: u64 }
 struct Row { c: u64, d: u64 }
-impl P { fn inc(mut self, x: u64) -> unit { self.a = x; } }
-fn bump(mut y: u64, x: u64) -> unit { y = x; }
-fn bumpb(mut y: B<u64>, x: u64) -> unit { y = new B<u64> { v: x }; }
+impl P { fn inc(mut self, x: u64) { self.a = x; } }
+fn bump(mut y: u64, x: u64) { y = x; }
+fn bumpb(mut y: B<u64>, x: u64) { y = new B<u64> { v: x }; }
 fn opt(x: u64) -> Option<u64> { Some(x) }
 fn box(x: u64) -> B<u64> { new B<u64> { v: x } }
 fn res(x: u64) -> Res<u64> { new Res<u64>.Good { v: x } }
@@ -95,10 +95,7 @@ const PLACES: &[(&str, &str)] = &[
     ("vec set", "let mut v: Vec<Pct> = [1]; v.set(0, x);"),
     ("vec index", "let mut v: Vec<Pct> = [1]; v[0] = x;"),
     ("vec index +=", "let mut v: Vec<Pct> = [1]; v[0] += x;"),
-    (
-        "map set",
-        "let mut m: Map<u64, Pct> = Map.new(); m.set(1, x);",
-    ),
+    ("map set", "let mut m: Map<u64, Pct> = Map.new(); m[1] = x;"),
     (
         "map index",
         "let mut m: Map<u64, Pct> = Map.new(); m[1] = x;",
@@ -343,7 +340,7 @@ fn the_jit_checks_each_place() {
     let run = |places: &[(&str, &str)], nth: usize, x: u64| {
         let effects = effects(places[nth].1);
         let source = functions(places, LATE);
-        let entry = format!("fn e() -> unit uses {{ {effects}Console }} {{ place{nth}({x}); }}");
+        let entry = format!("fn e() uses {{ {effects}Console }} {{ place{nth}({x}); }}");
         let module = parse_module(&(source + &entry)).unwrap();
         jit_run_native_entry(&module, "e").map(|_| ())
     };
@@ -590,13 +587,13 @@ const FUNCTIONS: &[(&str, &str)] = &[
     ("fn f(x: u64) -> Option<Pct> { Some(x) }", "f(1000);"),
     ("fn f(x: u64) -> B<Pct> { box(x) }", "f(1000);"),
     (
-        "fn f(mut b: B<Pct>, x: u64) -> unit { b.v = x; }",
+        "fn f(mut b: B<Pct>, x: u64) { b.v = x; }",
         "let mut b: B<Pct> = new B<Pct> { v: 1 }; f(mut b, 1000);",
     ),
     ("fn f(x: u64) -> May { Some(x) }", "f(1000);"),
     ("fn f(x: u64) -> BPct { box(x) }", "f(1000);"),
     (
-        "fn f(mut b: BPct, x: u64) -> unit { b.v = x; }",
+        "fn f(mut b: BPct, x: u64) { b.v = x; }",
         "let mut b: BPct = new B<Pct> { v: 1 }; f(mut b, 1000);",
     ),
 ];
@@ -658,7 +655,7 @@ const PROGRAMS: &[(&str, &str, &str, &str)] = &[
         "struct P { a: u64, b: u64 }
          type PP = P where self.a <= self.b;
          struct Q { p: PP }
-         impl P { fn inc(mut self, x: u64) -> unit { self.a = x; } }
+         impl P { fn inc(mut self, x: u64) { self.a = x; } }
          fn make(mut n: u64) -> Q requires { n < 100 } ensures |r| { n == old(n) + 1 } {
              n += 1; new Q { p: new P { a: 1, b: 100 } }
          }
@@ -973,7 +970,7 @@ fn a_proof_knows_the_condition_of_a_field_that_every_caller_meets() {
         // No proof covers a test, or follows the number that the loop gives.
         let test = format!(
             "{FIELDS}{function} fn main() -> u64 {{ 0 }}
-             test \"wrong\" {{ let mut x = 1; while x < {wrong} {{ x = x * 2; }} {}; }}",
+             test \"wrong\" {{ let mut x = 1; while x < {wrong} {{ x *= 2; }} {}; }}",
             call.replace(
                 'X',
                 if name == "S.f" {
@@ -1187,7 +1184,7 @@ fn a_right_value_is_not_refused() {
             4295032830,
         ),
         (
-            "let mut v: Vec<u8> = [1, 299 + 1]; v[0] = 300 + 1; v.set(1, 301 + 1); v[0] * 1000 + v[1]",
+            "let mut v: Vec<u8> = [1, 299 + 1]; v[0] = 300 + 1; v[1] = 301 + 1; v[0] * 1000 + v[1]",
             45046,
         ),
         (
@@ -1210,7 +1207,7 @@ fn a_right_value_is_not_refused() {
              type Plain = Vec<u64>;
              struct P {{ a: u64, b: u64 }}
              type PP = P where self.a <= self.b;
-             impl P {{ fn both(mut self, a: u64, b: u64) -> unit {{ self.a = a; self.b = b; }} }}
+             impl P {{ fn both(mut self, a: u64, b: u64) {{ self.a = a; self.b = b; }} }}
              fn main() -> u64 {{ {body} }}"
         );
         engines::agree(&source, value);

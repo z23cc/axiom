@@ -285,7 +285,7 @@ fn main() -> u64
     }
     let mut total: u64 = 0;
     for i in 0..Ledger.len() {
-        total = total +% Ledger[i].cents;
+        total +%= Ledger[i].cents;
     }
     total
 }
@@ -494,7 +494,7 @@ fn v15_arena_vec_map_parallel_and_metal_flash_attention_softmax() {
     // 1. Tier 0 rejects mutating an immutable `Vec` (`IMMUTABLE_MUTATION`)
     let bad_vec = r#"module bad_vec
 fn bad() -> u64 {
-    let v = Vec.new();
+    let v: Vec<u64> = [];
     v.push(42);
     v.len()
 }
@@ -918,12 +918,12 @@ fn run_llm() -> u64 uses {{ Fs }} {{
     let h0_act = h0.silu();
     let logits = l1.matmul_q4(h0_act);
     let next_id: u64 = logits.argmax();
-    let mut out_ids = Vec.new();
+    let mut out_ids: Vec<u64> = [];
     out_ids.push(next_id % 6);
     let next_tok: str = tok.decode(out_ids);
 
     let ok_gguf: u64 = if saved && nl == 2 && vs == 6 && cnt == 2 {{ 1000 }} else {{ 0 }};
-    let ok_tok: u64 = if tok.vocab_size() == 6 && enc.len() == 5 && Str.eq(dec_all, "hello axiom world") && Str.len(next_tok) > 0 {{ 200 }} else {{ 0 }};
+    let ok_tok: u64 = if tok.vocab_size() == 6 && enc.len() == 5 && dec_all == "hello axiom world" && next_tok.len() > 0 {{ 200 }} else {{ 0 }};
     let ok_dec: u64 = if next_id < 32 && logits.sum() > 0.0 {{ 34 }} else {{ 0 }};
     ok_gguf + ok_tok + ok_dec
 }}
@@ -1083,7 +1083,7 @@ fn custom_gpu_default_and_measured_thresholds_match_cpu() {
 @gpu fn repeated(x: u64, k: u64) -> u64 {
     let mut v = x;
     let mut i = 0;
-    while i < k { v = v + k; i += 1; }
+    while i < k { v += k; i += 1; }
     v
 }
 @gpu fn three(x: u64, k: u64) -> u64 {
@@ -1096,7 +1096,7 @@ fn custom_gpu_default_and_measured_thresholds_match_cpu() {
     if f > 1.0 { x } else { k }
 }
 fn main() -> u64 uses { Console, Data, Gpu, Io } {
-    let rows = Str.parse_u64_at(Io.arg(1), 0);
+    let rows = Io.arg(1).parse_u64_at(0).unwrap_or(0);
     Data.fill_seq(rows, 1);
     if rows == 100000 {
         Data.gpu_apply(a, light, 18446744073709551615);

@@ -34,7 +34,7 @@ fn compound_assignment_rejects_mutating_the_target_on_the_right() {
 #[test]
 fn compound_updates_respect_scopes_and_receiver_modes() {
     engines::runs(
-        "module m fn main()->u64{let mut x=1;x+=[2].map(|x|x).get(0);x}",
+        "module m fn main()->u64{let mut x=1;x+=[2].map(|x|x)[0];x}",
         engines::ENGINES,
         "3",
     );

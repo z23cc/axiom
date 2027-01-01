@@ -1,11 +1,11 @@
 module reads
 fn main() -> u64 {
     let n = 50000;
-    let mut m = Map.with_capacity(n);
-    for i in 0..n { m.set(i * 2, i + 1); }
+    let mut m = Map<u64, u64>.with_capacity(n);
+    for i in 0..n { m[i * 2] = i + 1; }
     let mut total = 0;
     for pass in 0..16 {
-        for i in 0..n { total +%= m.get(i * 2 + (pass & 1)); }
+        for i in 0..n { total +%= m.get_or(i * 2 + (pass & 1), 0); }
     }
     total
 }

@@ -1,7 +1,7 @@
 module boot_state
 
 // One row: the whole state that is not in a list.
-table State {
+pub table State {
     text: str,
     code: u64,
     pos: u64,
@@ -20,24 +20,24 @@ table State {
     use_count: u64, // the uses of variables so far
 }
 
-table Words {
+pub table Words {
     text: str,
     kind: u64,
 }
 
-table Symbols {
+pub table Symbols {
     text: str,
     len: u64,
     kind: u64,
 }
 
-table Types {
+pub table Types {
     name: str,
     ty: u64,
     in_signature: bool,
 }
 
-table Methods {
+pub table Methods {
     recv: str,
     name: str,
     params: str,
@@ -48,7 +48,7 @@ table Methods {
     abi_ret: u64,
 }
 
-table Constructs {
+pub table Constructs {
     kind: u64,
     what: str,
     llvm: bool,
@@ -57,7 +57,7 @@ table Constructs {
     x86_64: bool,
 }
 
-table LoadedMods {
+pub table LoadedMods {
     name_start: u64,
     name_len: u64,
     start: u64,
@@ -70,13 +70,13 @@ table LoadedMods {
 }
 
 // What can stand before `::` in the module `importer`.
-table Imports {
+pub table Imports {
     importer: u64,
     name: str,
     target: u64,
 }
 
-table Tokens {
+pub table Tokens {
     kind: u64,
     start: u64,
     len: u64,
@@ -90,7 +90,7 @@ table Tokens {
 }
 
 // The items and inherent methods of a standard library module, as token ranges.
-table LibraryItems {
+pub table LibraryItems {
     name: u64,
     first: u64,
     end: u64,
@@ -100,7 +100,7 @@ table LibraryItems {
     live: bool,
 }
 
-table AstNodes {
+pub table AstNodes {
     kind: u64,
     tok: u64,
     a: u64,
@@ -113,19 +113,19 @@ table AstNodes {
     mixed_signed: bool,
 }
 
-table ListItems {
+pub table ListItems {
     node_id: u64,
     next: u64,
 }
 
-table Params {
+pub table Params {
     name_tok: u64,
     is_private: bool,
     ty: u64,
     next: u64,
 }
 
-table Fns {
+pub table Fns {
     name_tok: u64,
     module_id: u64,
     param_head: u64,
@@ -151,17 +151,17 @@ table Fns {
     receiver: u64, // 0 free or static, 1 self by value, 2 mut self by address, 3 take self
 }
 
-table Tables {
+pub table Tables {
     name_tok: u64,
     col_head: u64,
     col_count: u64,
 }
 
-table Traits {
+pub table Traits {
     name_tok: u64,
 }
 
-table TraitFns {
+pub table TraitFns {
     trait_id: u64,
     name_tok: u64,
     param_head: u64,
@@ -169,12 +169,12 @@ table TraitFns {
     ret: u64,
 }
 
-table Impls {
+pub table Impls {
     trait_tok: u64,
     ty: u64,
 }
 
-table SymTab {
+pub table SymTab {
     name_tok: u64,
     is_mut: u64,
     slot: u64,
@@ -186,13 +186,13 @@ table SymTab {
     result_variant: u64, // 1 Ok or 2 Err bound with `as`, 3 a state of a union
 }
 
-table Guards {
+pub table Guards {
     node_id: u64,
     holds: bool,
     next: u64,
 }
 
-table Conts {
+pub table Conts {
     cur: u64,
     tail: u64,
     next: u64,
@@ -206,7 +206,7 @@ table Conts {
 //   3 struct with an `impl Drop` in slot tmp_id, ty
 //   4 arena                                      5 loop: tmp_id=label for `continue` fn_ref=its end
 //   6 a struct as in 3 that this path returns, so nothing releases it
-table CallTmps {
+pub table CallTmps {
     entry: u64,
     tmp_id: u64,
     fn_ref: u64,
@@ -214,23 +214,23 @@ table CallTmps {
     next: u64,
 }
 
-table StrPool {
+pub table StrPool {
     tok_idx: u64,
 }
 
-table CodeBytes {
+pub table CodeBytes {
     b: u64,
 }
 
-table A64Words {
+pub table A64Words {
     insn: u64,
 }
 
-table FnOffsets {
+pub table FnOffsets {
     at: u64,
 }
 
-table CallSites {
+pub table CallSites {
     at: u64,
     target: u64,
 }

@@ -12,7 +12,7 @@ const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
 fn program(items: &str, calls: &[(String, String)]) -> String {
     let checks: String = (calls.iter().enumerate())
         .map(|(nth, (call, value))| {
-            format!("let got_{nth} = {call}; if got_{nth} != {value} {{ return {nth}000; }}\n")
+            format!("let got_{nth} = {call}; if got_{nth} != {value} {{ return 1{nth}000; }}\n")
         })
         .collect();
     format!("module m\n{items}\nfn main() -> u64 {{ {checks} 7 }}")

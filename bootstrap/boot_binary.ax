@@ -2,20 +2,20 @@ module boot_binary
 
 import boot_state;
 
-fn put(b: u64)
+pub fn put(b: u64)
     uses { CodeBytes }
 {
     let _k = CodeBytes.insert(b % 256);
 }
 
-fn put2(a: u64, b: u64)
+pub fn put2(a: u64, b: u64)
     uses { CodeBytes }
 {
     put(a);
     put(b);
 }
 
-fn put3(a: u64, b: u64, c: u64)
+pub fn put3(a: u64, b: u64, c: u64)
     uses { CodeBytes }
 {
     put(a);
@@ -23,7 +23,7 @@ fn put3(a: u64, b: u64, c: u64)
     put(c);
 }
 
-fn out_code_bytes(from: u64, to: u64)
+pub fn out_code_bytes(from: u64, to: u64)
     uses { CodeBytes, Out }
 {
     let mut i = from;
@@ -33,7 +33,7 @@ fn out_code_bytes(from: u64, to: u64)
     }
 }
 
-fn out_u32le(v: u64)
+pub fn out_u32le(v: u64)
     uses { Out }
 {
     Out.byte(v % 256);
@@ -42,14 +42,14 @@ fn out_u32le(v: u64)
     Out.byte(v / 16777216 % 256);
 }
 
-fn out_u64le(v: u64)
+pub fn out_u64le(v: u64)
     uses { Out }
 {
     out_u32le(v % 4294967296);
     out_u32le(v / 4294967296);
 }
 
-fn fault_message(fault: u64) -> str {
+pub fn fault_message(fault: u64) -> str {
     if fault == 0 {
         return "[Axiom Panic] arithmetic overflow\n";
     }
@@ -62,7 +62,7 @@ fn fault_message(fault: u64) -> str {
     "[Axiom Panic] assertion failed\n"
 }
 
-fn fault_status(fault: u64) -> u64 {
+pub fn fault_status(fault: u64) -> u64 {
     if fault == 3 {
         return 102;
     }

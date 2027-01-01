@@ -3,9 +3,9 @@ module reactor
 extern fn axiom_cancel_new() -> Ptr uses { Net };
 extern fn axiom_cancel_child(parent: Ptr) -> Ptr uses { Net };
 extern fn axiom_cancel_after(parent: Ptr, timeout_ms: u64) -> Ptr uses { Net };
-extern fn axiom_cancel_trigger(scope: Ptr) -> unit uses { Net };
+extern fn axiom_cancel_trigger(scope: Ptr) uses { Net };
 extern fn axiom_cancelled(scope: Ptr) -> u64 uses { Net };
-extern fn axiom_cancel_drop(scope: Ptr) -> unit uses { Net };
+extern fn axiom_cancel_drop(scope: Ptr) uses { Net };
 
 pub struct Cancellation { priv raw: Ptr }
 
@@ -37,10 +37,10 @@ extern fn axiom_tcp_limits(server: Ptr, clients: u64, input_bytes: u64, output_b
 extern fn axiom_tcp_wait_for(server: Ptr, scope: Ptr, timeout_ms: u64) -> u64 uses { Net };
 extern fn axiom_tcp_status(server: Ptr) -> u64 uses { Net };
 extern fn axiom_tcp_input(server: Ptr) -> str uses { Net };
-extern fn axiom_tcp_reply(server: Ptr, used: u64, reply: str) -> unit uses { Net };
-extern fn axiom_tcp_hangup(server: Ptr, reply: str) -> unit uses { Net };
+extern fn axiom_tcp_reply(server: Ptr, used: u64, reply: str) uses { Net };
+extern fn axiom_tcp_hangup(server: Ptr, reply: str) uses { Net };
 extern fn axiom_tcp_shutdown(server: Ptr, timeout_ms: u64) -> u64 uses { Net };
-extern fn axiom_tcp_close(server: Ptr) -> unit uses { Net };
+extern fn axiom_tcp_close(server: Ptr) uses { Net };
 
 pub enum TcpEvent { Readable { bytes: u64 }, Timeout, Cancelled, Stopped, Error }
 

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from gather import measure
 
-BOUNDS = "Range.new(0, ids.len()).all(|k| ids[k] < v.len())"
+BOUNDS = "(0..ids.len()).all(|k| ids[k] < v.len())"
 
 
 def cases():
@@ -37,14 +37,14 @@ def mode_cases(mode):
         return f"""pure module gather
 fn query({params}, i: u64, j: u64) -> bool
     requires {{ {", ".join(pre)} }}
-    ensures |r| {{ r == true }}
+    ensures |r| {{ r }}
 {{
     {result}
 }}
 """
 
     def adjacent(op, start=1, suffix=""):
-        return f"Range.new({start}, {length}).all(|k| {prev} {op} {curr}{suffix})"
+        return f"({start}..{length}).all(|k| {prev} {op} {curr}{suffix})"
 
     for op, name in (("<=", "le"), ("<", "lt"), (">=", "ge"), (">", "gt")):
         yield (

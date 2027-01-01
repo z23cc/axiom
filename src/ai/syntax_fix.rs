@@ -26,7 +26,11 @@ pub struct Respelled {
     pub left: Vec<Spelling>,
     /// What looks like a program in `text` and does not parse.
     pub unread: Vec<ParseError>,
+    refused: Refused,
 }
+
+/// The rules and the old texts of the fixes that would change the program.
+type Refused = BTreeSet<(&'static str, String)>;
 
 /// The code of an edit that makes a text parse.
 const REPAIR: &str = "PARSE_ERROR";
@@ -39,13 +43,13 @@ pub fn respell(src: &str) -> Result<Respelled, ParseError> {
 /// `respell` for the file `path`, whose imports have types, too.
 fn respell_file(path: &Path, src: &str) -> Result<Respelled, ParseError> {
     respell_module(src, |text| {
-        let mut sources = Sources::disk();
+        let mut sources = Sources::disk().with_old_syntax();
         sources.insert(path, text.into());
         sources.load(path).ok()
     })
 }
 
-fn respell_module(
+pub(crate) fn respell_module(
     src: &str,
     load: impl Fn(&str) -> Option<LoadedWorkspace>,
 ) -> Result<Respelled, ParseError> {
@@ -59,7 +63,9 @@ fn respell_module(
         repairs += 1;
     }
     let mut readings = Decoded::readings(&text, Code::Plain);
-    let mut done = respell_code(&text, readings.remove(0), load(&text).as_ref())?;
+    let workspace = load(&text);
+    let workspace = workspace.as_ref().map(|ws| (ws, ws.entry_module.as_str()));
+    let mut done = respell_code(&text, readings.remove(0), workspace)?;
     if repairs > 0 {
         done.applied.insert(REPAIR, repairs);
     }
@@ -81,6 +87,29 @@ pub fn respell_shell(src: &str) -> Respelled {
 /// is in `unread`.
 pub fn respell_markdown(src: &str) -> Respelled {
     respell_parts(src, code_blocks(src), |_| true)
+}
+
+/// Takes the fix from those of `spellings` that `respell` leaves for a person. They are in `text`,
+/// the module `name` of `workspace`.
+pub(crate) fn keep_safe_fixes(
+    spellings: &mut [Spelling],
+    text: &str,
+    workspace: &LoadedWorkspace,
+    name: &str,
+) {
+    if spellings.iter().all(|s| s.fix.is_none()) {
+        return;
+    }
+    let reading = Decoded::readings(text, Code::Plain).remove(0);
+    let done = respell_code(text, reading, Some((workspace, name)));
+    let done = done.ok().filter(|done| !done.applied.is_empty());
+    for s in spellings {
+        let old = || text[s.span.start..s.span.end].to_string();
+        let is_safe = |done: &Respelled| !done.refused.contains(&(s.code, old()));
+        if !done.as_ref().is_some_and(is_safe) {
+            s.fix = None;
+        }
+    }
 }
 
 fn respell_parts(
@@ -180,18 +209,17 @@ struct Draft<'a> {
     text: String,
     reading: Decoded,
     parsed: Reading,
-    workspace: Option<&'a LoadedWorkspace>,
+    workspace: Option<(&'a LoadedWorkspace, &'a str)>,
     applied: BTreeMap<&'static str, usize>,
-    /// The rules and the old texts of the fixes that would change the program.
-    refused: BTreeSet<(&'static str, String)>,
+    refused: Refused,
 }
 
 /// The program `raw`, which `reading` decodes. The places of the result are offsets in its text.
-/// `workspace` has the module and its imports.
+/// `workspace` has the module, by this name, and its imports.
 fn respell_code(
     raw: &str,
     reading: Decoded,
-    workspace: Option<&LoadedWorkspace>,
+    workspace: Option<(&LoadedWorkspace, &str)>,
 ) -> Result<Respelled, ParseError> {
     let parsed = Reading::new(&reading.text, 0).map_err(|mut e| {
         if reading.is_embedded() {
@@ -241,27 +269,33 @@ fn respell_code(
         applied: draft.applied,
         left: spellings,
         unread: Vec::new(),
+        refused: draft.refused,
     })
 }
 
 impl Draft<'_> {
     fn spellings(&self) -> Vec<Spelling> {
         let types = match self.workspace {
-            Some(ws) => ws.site_types([(ws.entry_module.as_str(), &self.parsed)].into()),
+            Some((ws, name)) => ws.site_types([(name, &self.parsed)].into()),
             None if self.parsed.needs_types() => crate::stdlib::site_types(&self.parsed.module),
             None => Default::default(),
         };
-        self.parsed.spellings(&self.reading.text, &types)
+        let mut found = self.parsed.spellings(&self.reading.text, &types);
+        // The methods of a text call the functions of this module, which would then call themselves.
+        if self.parsed.module.name == "std_result" {
+            for s in found.iter_mut().filter(|s| s.code == "SYNTAX_TEXT_METHOD") {
+                s.fix = None;
+                s.edits.clear();
+            }
+        }
+        found
     }
 
     /// What has to stay the same about the program `text`.
     fn facts(&self, text: &str) -> Option<Facts> {
         let module = parse_module(text).ok()?;
         Some(match self.workspace {
-            Some(ws) => {
-                let entry = [(ws.entry_module.as_str(), &module)];
-                Facts::of(&ws.merged_with(&entry.into()))
-            }
+            Some((ws, name)) => Facts::of(&ws.merged_with(&[(name, &module)].into())),
             None => Facts::of(&module),
         })
     }
@@ -343,7 +377,8 @@ fn warning_json(file: &str, s: &Spelling) -> Value {
     warning
 }
 
-/// Adds `syntax_warnings` to a report if there are old spellings.
+/// Adds `syntax_warnings` to a report if there are old spellings. Those with a fix are errors of the
+/// loader, so these are for a person.
 pub(crate) fn append_warnings(mut report: String, found: &[(String, Spelling)]) -> String {
     if !found.is_empty() {
         let warnings = found.iter().map(|(file, s)| warning_json(file, s));
@@ -360,7 +395,7 @@ pub(crate) fn warnings(found: &[(String, Spelling)]) -> String {
         return String::new();
     }
     let mut out = format!(
-        "\n[Old Syntax: {} place(s), `axiom fix --syntax` changes them]\n",
+        "\n[Old Syntax: {} place(s) to change by hand]\n",
         found.len()
     );
     for (file, s) in found.iter().take(SHOWN) {
@@ -424,6 +459,16 @@ pub(crate) fn run(path: &Path, write: bool, json: bool) -> Result<(String, bool)
     Ok((report, done))
 }
 
+/// Whether the file has a program. A script copies a `.ax.in` to a folder with its imports.
+pub(crate) fn is_program_file(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "ax") || is_template(path)
+}
+
+pub(crate) fn is_template(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().ends_with(b".ax.in"))
+}
+
 fn sources(root: &Path) -> Result<Vec<PathBuf>, String> {
     if !root.is_dir() {
         return Ok(vec![root.into()]);
@@ -435,9 +480,10 @@ fn sources(root: &Path) -> Result<Vec<PathBuf>, String> {
         let Ok(kind) = entry.file_type() else {
             return false;
         };
-        let source = path
-            .extension()
-            .is_some_and(|e| e == "ax" || e == "rs" || e == "sh" || e == "md");
+        let source = is_program_file(&path)
+            || path
+                .extension()
+                .is_some_and(|e| e == "rs" || e == "sh" || e == "md");
         if kind.is_file() && source {
             files.push(path);
         }

@@ -11,8 +11,7 @@ module billing
 
 /// Deduct the fee, stopping at zero.
 pub fn net(balance: u64, fee: u64) -> u64
-    ensures |r| { r <= balance }
-    ensures |r| { if fee <= balance { r == balance - fee } else { r == 0 } }
+    ensures |r| { r <= balance, if fee <= balance { r == balance - fee } else { r == 0 } }
 {
     if fee <= balance { balance - fee } else { 0 }
 }

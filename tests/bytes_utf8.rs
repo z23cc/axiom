@@ -14,8 +14,8 @@ fn decode(s: str) -> Result<str, BytesError> {
 
 fn text_is(r: Result<str, BytesError>, expected: str) -> bool {
     match r {
-        Result<str, BytesError>.Ok as v => Str.eq(v.value, expected) && Str.len(v.value) == Str.len(expected),
-        Result<str, BytesError>.Err(_) => false,
+        Ok(v) => v == expected && v.len() == expected.len(),
+        Err(_) => false,
     }
 }
 
@@ -23,16 +23,16 @@ fn max_scalar() -> bool {
     let b = Bytes.from_hex("f48fbfbf");
     let r = b.into_utf8();
     match r {
-        Result<str, BytesError>.Ok as v => Bytes.from_str(v.value).eq(Bytes.from_hex("f48fbfbf")),
-        Result<str, BytesError>.Err(_) => false,
+        Ok(v) => Bytes.from_str(v).eq(Bytes.from_hex("f48fbfbf")),
+        Err(_) => false,
     }
 }
 
 fn url_text() -> bool {
     let decoded = Codec.url_decode(Bytes.from_str("%E4%BD%A0%E5%A5%BD"));
     let b: Bytes = match decoded {
-        Result<Bytes, BytesError>.Ok as v => v.value,
-        Result<Bytes, BytesError>.Err(_) => Bytes.new(),
+        Ok(v) => v,
+        Err(_) => Bytes.new(),
     };
     let r = b.to_utf8();
     text_is(r, "你好")
@@ -49,8 +49,8 @@ fn borrowed_snapshot() -> bool {
 
 fn has_offset(r: Result<str, BytesError>, offset: u64) -> bool {
     match r {
-        Result<str, BytesError>.Ok(_) => false,
-        Result<str, BytesError>.Err as e => e.error.offset == offset,
+        Ok(_) => false,
+        Err(e) => e.offset == offset,
     }
 }
 
@@ -92,18 +92,18 @@ fn grown(n: u64, byte: u64) -> str {
     let mut i: u64 = 0;
     while i < n {
         b.push(byte);
-        i = i + 1;
+        i += 1;
     }
     let r = b.into_utf8();
     match r {
-        Result<str, BytesError>.Ok as v => v.value,
-        Result<str, BytesError>.Err(_) => "failed",
+        Ok(v) => v,
+        Err(_) => "failed",
     }
 }
 fn filled(s: str, n: u64, byte: u64) -> bool {
-    if Str.len(s) != n { return false; }
+    if s.len() != n { return false; }
     for i in 0..n {
-        if Str.byte_at(s, i) != byte { return false; }
+        if s.byte_at_or(i, 0) != byte { return false; }
     }
     true
 }
@@ -114,7 +114,7 @@ fn main() -> u64 {
     let c = grown(64, 67);
     let d = grown(128, 68);
     if !filled(grown(256, 69), 256, 69) { return 1; }
-    if !Str.eq(empty, "") { return 2; }
+    if empty != "" { return 2; }
     if !filled(a, 16, 65) { return 3; }
     if !filled(b, 32, 66) { return 4; }
     if !filled(c, 64, 67) { return 5; }
@@ -141,15 +141,15 @@ fn main() -> u64 {
 fn user_modules_cannot_access_raw_utf8_methods() {
     for module in ["demo", "std_bytes"] {
         for (init, receiver) in [
-            ("Vec<u8>.new()", "v"),
-            ("new Local { data: Vec<u8>.new() }", "v.data"),
+            (": Vec<u8> = []", "v"),
+            (" = new Local { data: [] }", "v.data"),
         ] {
             for method in ["__freeze_utf8", "__copy_utf8"] {
                 let source = format!(
                     "pure module {module}
                      struct Local {{ data: Vec<u8> }}
                      fn main() -> u64 {{
-                         let v = {init};
+                         let v{init};
                          let s = {receiver}.{method}();
                          0
                      }}"
@@ -206,18 +206,18 @@ fn frozen(n: u64) -> str {
     let mut b = Bytes.with_capacity(n);
     for i in 0..n { b.push(97 + i % 26); }
     match b.into_utf8() {
-        Result<str, BytesError>.Ok as v => v.value,
-        Result<str, BytesError>.Err(_) => "failed",
+        Ok(v) => v,
+        Err(_) => "failed",
     }
 }
 fn keyed(n: u64, pad: u64) -> u64 {
-    let mut m: Map<str, u64> = StrMap.new();
-    m.set("a", 1);
+    let mut m: Map<str, u64> = Map<str, u64>.new();
+    m["a"] = 1;
     let p: Vec<u64> = Vec.with_capacity(pad);
     let t = frozen(n);
     m.remove("a");
-    m.set(t, 7);
-    m.get(t) + p.len()
+    m[t] = 7;
+    m.get_or(t, 0) + p.len()
 }
 fn main() -> u64 { keyed(7, 14096) }
 "#;

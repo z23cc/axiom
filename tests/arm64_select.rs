@@ -11,10 +11,10 @@ const CHOOSE: &str = r#"module choose
 fn cap(mut v: Vec<u64>, pivot: u64) {
     let mut i = 0;
     while i < v.len() {
-        let x = v.get(i);
+        let x = v[i];
         let mut y = pivot;
         if x < pivot { y = x; }
-        v.set(i, y);
+        v[i] = y;
         i += 1;
     }
 }
@@ -22,39 +22,39 @@ fn cap(mut v: Vec<u64>, pivot: u64) {
 fn floor_signed(mut v: Vec<i64>, pivot: i64) {
     let mut i = 0;
     while i < v.len() {
-        let x = v.get(i);
+        let x = v[i];
         let mut y = pivot;
         if x > pivot { y = x; }
-        v.set(i, y);
+        v[i] = y;
         i += 1;
     }
 }
 
 fn order(mut v: Vec<u64>, pivot: u64) {
-    let x = v.get(0);
+    let x = v[0];
     let mut low = pivot;
     let mut high = x;
     if x < pivot { low = x; high = pivot; }
-    v.set(0, low);
-    v.set(1, high);
+    v[0] = low;
+    v[1] = high;
 }
 
 fn main() -> u64 {
     let mut v: Vec<u64> = [0, 9223372036854775807, 9223372036854775808, U64.MAX];
     cap(mut v, 9223372036854775808);
-    assert(v.get(0) == 0 && v.get(1) == 9223372036854775807);
-    assert(v.get(2) == 9223372036854775808 && v.get(3) == 9223372036854775808);
+    assert(v[0] == 0 && v[1] == 9223372036854775807);
+    assert(v[2] == 9223372036854775808 && v[3] == 9223372036854775808);
 
     let mut w: Vec<i64> = [-9223372036854775808, -7, -1, 0, 23];
     floor_signed(mut w, -7);
-    assert(w.get(0) == -7 && w.get(1) == -7 && w.get(2) == -1);
-    assert(w.get(3) == 0 && w.get(4) == 23);
+    assert(w[0] == -7 && w[1] == -7 && w[2] == -1);
+    assert(w[3] == 0 && w[4] == 23);
 
     order(mut v, U64.MAX);
-    assert(v.get(0) == 0 && v.get(1) == U64.MAX);
-    v.set(0, U64.MAX);
+    assert(v[0] == 0 && v[1] == U64.MAX);
+    v[0] = U64.MAX;
     order(mut v, 5);
-    assert(v.get(0) == 5 && v.get(1) == U64.MAX);
+    assert(v[0] == 5 && v[1] == U64.MAX);
     1
 }
 "#;
@@ -116,7 +116,7 @@ fn only_the_taken_arm_can_fault_on_a_vector_read() {
             "module guarded
         fn pick(mut v: Vec<u64>, i: u64, limit: u64) -> u64 {{
             let mut y = 42;
-            if i < limit {{ y = v.get(i); }}
+            if i < limit {{ y = v[i]; }}
             y
         }}
         fn main() -> u64 {{

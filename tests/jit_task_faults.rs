@@ -165,7 +165,7 @@ fn every_fault_returns_from_the_incremental_engine() {
     let mut engine = IncrementalJitEngine::new();
     for (body, fault) in [
         ("assert(false); 0", "assertion failed"),
-        ("let v: Vec<u64> = Vec.new(); v.get(3)", "out of bounds"),
+        ("let v: Vec<u64> = []; v.get(3)", "out of bounds"),
         ("fail Odd(\"odd\"); 0", "declared failure"),
     ] {
         let source = format!("module faults\nfn main() -> u64 fails {{ Odd }} {{ {body} }}");
@@ -189,11 +189,11 @@ fn the_incremental_engine_agrees_with_the_interpreter() {
     use axiom::backend::inc_jit::IncrementalJitEngine;
     for (body, value) in [
         (
-            "let v: Vec<f64> = [1.5, 2.5]; if v.get(1) == 2.5 { 42 } else { 0 }",
+            "let v: Vec<f64> = [1.5, 2.5]; if v[1] == 2.5 { 42 } else { 0 }",
             42,
         ),
         (
-            "let from: i64 = -2; let to: u64 = 3; let mut n = 0; for i in from..I64.from_bits(to) { n = n + 1; } n",
+            "let from: i64 = -2; let to: u64 = 3; let mut n = 0; for i in from..I64.from_bits(to) { n += 1; } n",
             5,
         ),
     ] {
@@ -214,13 +214,13 @@ fn test_jit_reports_each_failure_and_runs_the_other_tests() {
         ("helper(1);", false),
         ("if main() == 42 { assert(false); }", false),
         ("if true { assert(false) }", false),
-        ("let v: Vec<u64> = Vec.new(); let x = v.get(3);", false),
+        ("let v: Vec<u64> = []; let x = v[3];", false),
     ] {
         // One suite for each body, so that a crash in one does not hide the others.
         let source = format!(
             "module suite
              fn main() -> u64 {{ 42 }}
-             fn helper(n: u64) -> unit {{ assert(n == 0); }}
+             fn helper(n: u64) {{ assert(n == 0); }}
              test \"first\" {{ assert(true); }}
              test \"case\" {{ {body} }}
              test \"later\" {{ assert(1 + 1 == 2); }}"
@@ -264,7 +264,7 @@ fn arithmetic_faults_reclaim_live_collections_after_workers_join() {
         "module cleanup
         fn main() -> u64 uses {{ Task }} {{
             {vectors}
-            let mut m = Map.new();
+            let mut m = Map<u64, u64>.new();
             m.set(1, 1);
             let mut buf = StrBuf.new();
             buf.push_u64(7);
@@ -348,7 +348,7 @@ fn main_does_not_go_on_after_an_http_handler_ends_the_program() {
             let source = format!(
                 r#"module m
                 fn handler(_param: str, body: str) -> str uses {{ Io }} {{
-                    let n = Str.len(body) - Str.len(body);
+                    let n = body.len() - body.len();
                     {end}
                     "reply"
                 }}
@@ -381,7 +381,7 @@ fn incremental_jit_compares_multi_field_variants() {
     let module = parse_module(
         "module wide
          enum Reply { Empty, Found { n: u64, score: u64 } }
-         fn found(n: u64) -> Reply { new Reply.Found { n: n, score: 1 } }
+         fn found(n: u64) -> Reply { new Reply.Found { n, score: 1 } }
          fn main() -> u64 { if found(1) == found(2) { 1 } else { 0 } }",
     )
     .unwrap();

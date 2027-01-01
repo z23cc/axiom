@@ -11,13 +11,13 @@ use axiom::parser::parse_module;
 
 const SOURCE: &str = r#"module map_batch
 fn update(mut dst: Vec<u64>, a: Vec<u64>, b: Vec<u64>, n: u64) -> u64 {
-    for i in 1..n { dst.set(i, a.get(i) + b.get(i)); }
+    for i in 1..n { dst[i] = a[i] + b[i]; }
     dst.wrapping_sum()
 }
 fn main() -> u64 {
-    let mut a = Vec.new();
-    let mut b = Vec.new();
-    let mut dst = Vec.new();
+    let mut a: Vec<u64> = [];
+    let mut b: Vec<u64> = [];
+    let mut dst: Vec<u64> = [];
     for i in 0..20 {
         a.push(if i == 10 { 11 } else { 8 });
         b.push(2);
@@ -56,7 +56,7 @@ fn native_modes_keep_their_own_simd_eligibility() {
 #[test]
 fn checked_and_wrapping_maps_match_across_engines() {
     let overflow = SOURCE.replace("{ 11 }", "{ 18446744073709551615 }");
-    let sub = SOURCE.replace(" + b.get", " - b.get");
+    let sub = SOURCE.replace(" + b[", " - b[");
     let underflow = sub.replace("== 10 { 11 }", "== 19 { 0 }");
     for (program, expected) in [
         (SOURCE.to_owned(), Ok(198)),
@@ -69,9 +69,9 @@ fn checked_and_wrapping_maps_match_across_engines() {
             overflow.replace("dst.push(5);", "if i < 10 { dst.push(5); }"),
             Err("overflow"),
         ),
-        (overflow.replace(" + b.get", " +% b.get"), Ok(186)),
+        (overflow.replace(" + b[", " +% b["), Ok(186)),
         (underflow.clone(), Err("underflow")),
-        (underflow.replace(" - b.get", " -% b.get"), Ok(111)),
+        (underflow.replace(" - b[", " -% b["), Ok(111)),
     ] {
         for (args, fault_code) in [
             (&["run"][..], 1),

@@ -49,7 +49,7 @@ fn another_name_for_a_moved_container_cannot_be_used() {
         "let v = mk(1); let w = v; let x = v; eat(take w); x[0]",
         "let v = mk(1); let w = v; let x = w; eat(take v); x[0]",
         "let v = mk(1); let mut w = mk(5); w = v; eat(take v); w[0]",
-        "let v = mk(1); let w = v; let h = new H { v: v }; w[0]",
+        "let v = mk(1); let w = v; let h = new H { v }; w[0]",
         "let v = mk(1); let w = v; if w[0] == 1 { eat(take v); } w[0]",
         "let v = mk(1); let mut w = mk(5); if v[0] == 1 { w = v; } eat(take v); w[0]",
         "let v = mk(1); let mut w = mk(5); if v[0] == 1 { w = v; } else { w = mk(3); } eat(take w); v[0]",
@@ -162,7 +162,7 @@ fn a_new_value_replaces_one_that_was_moved() {
             "4277",
         ),
         (
-            "let mut buf = mk(0); let c = Channel<Vec<u64>>.new(4); for i in 0..3 { buf.push(i); let full = take buf; c.send(take full); buf = Vec.new(); } END let r = c.recv(); r.len() * 1000 + buf.len() * 100 + j[0]",
+            "let mut buf = mk(0); let c = Channel<Vec<u64>>.new(4); for i in 0..3 { buf.push(i); let full = take buf; c.send(take full); buf = []; } END let r = c.recv(); r.len() * 1000 + buf.len() * 100 + j[0]",
             "3077",
         ),
         (
@@ -178,7 +178,7 @@ fn a_new_value_replaces_one_that_was_moved() {
             "77",
         ),
         (
-            "let mut s = 0; par_for i in 0..9 reduce(+: s) { let v = mk(i); s = s + eat(take v); } s",
+            "let mut s = 0; par_for i in 0..9 reduce(+: s) { let v = mk(i); s += eat(take v); } s",
             "18",
         ),
     ]);
@@ -252,7 +252,7 @@ fn many_closures_do_not_slow_down_the_interpreter() {
 fn a_value_with_an_owner_is_moved_from_no_place() {
     let places = [
         ("", "eat(take SRC)"),
-        ("return SRC;", "out().first()"),
+        ("if n > 0 { return SRC; } mk(7)", "out().first()"),
         ("SRC", "out().first()"),
         ("", "let h = new H { f: SRC }; h.f.first()"),
         (
@@ -287,30 +287,26 @@ fn a_value_with_an_owner_is_moved_from_no_place() {
                 continue;
             }
             let program = |src: &str| {
-                let setup = "let mut m = Map<u64, T>.new(); m.set(1, mk(1));
+                let setup = "let mut m = Map<u64, T>.new(); m[1] = mk(1);
                     let p = new H { f: mk(1) }; let n = m.len();";
                 let out = match out {
                     "" => String::new(),
                     code => format!("fn out() -> T {{ {setup} {code} }}"),
                 };
-                let first = if ty == "Vec<u64>" {
-                    "get(0)"
-                } else {
-                    "v.get(0)"
-                };
+                let first = if ty == "Vec<u64>" { "[0]" } else { ".v[0]" };
                 format!(
                     "module m
                      struct V {{ v: Vec<u64> }}
                      struct H {{ f: T }}
                      enum E {{ A {{ f: T }}, B }}
-                     impl V {{ fn done(take self) -> u64 {{ self.v.get(0) }} }}
+                     impl V {{ fn done(take self) -> u64 {{ self.v[0] }} }}
                      fn mk(n: u64) -> T {{ {new} }}
                      fn eat(take x: T) -> u64 {{ x.first() }}
                      {out}
                      fn main() -> u64 uses {{ Task }} {{ {setup} {code} }}"
                 )
                 .replace("out().first()", "let r = out(); r.first()")
-                .replace("first()", first)
+                .replace(".first()", first)
                 .replace("SRC", src)
                 .replace("<T>", &format!("<{ty}>"))
                 .replace(", T>", &format!(", {ty}>"))
@@ -344,8 +340,8 @@ enum Q { A { v: Vec<u64> }, B }
 struct W { q: Q }
 effect E { fn op(v: Vec<u64>) -> u64; fn two(w: Vec<u64>, v: Vec<u64>) -> u64; }
 impl H {
-    fn plus(self, n: u64) -> u64 { self.v.get(0) + n }
-    fn join(self, take h: H) -> u64 { self.v.get(0) + eath(take h) }
+    fn plus(self, n: u64) -> u64 { self.v[0] + n }
+    fn join(self, take h: H) -> u64 { self.v[0] + eath(take h) }
     fn end(take self) -> u64 { self.v.len() }
 }
 fn mk(n: u64) -> Vec<u64> { [n, n + 1] }
@@ -398,7 +394,7 @@ fn a_field_has_no_second_owner() {
         "MVS_MOVE_FROM_BORROW",
         "a container owns its elements",
         &[
-            "let h = new H { v: mk(1) }; let mut a = Vec<Vec<u64>>.new(); a.push(h.v); a.len()",
+            "let h = new H { v: mk(1) }; let mut a: Vec<Vec<u64>> = []; a.push(h.v); a.len()",
             "let h = new H { v: mk(1) }; let mut m = Map<u64, Vec<u64>>.new(); m.set(1, h.v); m.len()",
             "let h = new H { v: mk(1) }; let a = [h.v]; a.len()",
         ],
@@ -456,7 +452,7 @@ fn eat(take v: Vec<u64>) -> u64 { v.len() }
 fn grow(mut v: Vec<u64>) -> u64 { v.push(1); v.len() }
 fn work(v: Vec<u64>) -> u64 uses { Log } { let n = Log.note(1); v.len() + n }
 fn pops(mut v: Vec<u64>) -> u64 uses { Log } { let n = v.len(); Log.note(1); n - v.len() }
-fn read(v: Vec<u64>) -> u64 uses { Log } requires { v.len() == 2000 } ensures |r| { r >= 0 } { Log.note(1); v.get(1500) }
+fn read(v: Vec<u64>) -> u64 uses { Log } requires { v.len() == 2000 } ensures |r| { r >= 0 } { Log.note(1); v[1500] }
 fn keep(x: u64) -> u64 uses { T } { let k = T.insert(x); T.len() }";
 
 #[test]
@@ -491,7 +487,7 @@ fn a_handler_and_the_code_it_handles_do_not_both_use_a_container_that_goes_away(
 fn a_handler_uses_what_is_around_it_and_can_fill_a_table() {
     let cases = [
         (
-            "let mut m = Map<u64, u64>.new(); let r = handle Log.note(4) with Log { note(x) => if x > 0 { m.set(x, 1); 1 } else { 0 } }; r + m.len()",
+            "let mut m = Map<u64, u64>.new(); let r = handle Log.note(4) with Log { note(x) => if x > 0 { m[x] = 1; 1 } else { 0 } }; r + m.len()",
             2,
         ),
         (
@@ -562,7 +558,7 @@ fn a_handler_uses_what_is_around_it_and_can_fill_a_table() {
 
 #[test]
 fn an_element_does_not_leave_its_container() {
-    let lists = "fn lists() -> Map<u64, Vec<u64>> { let mut m = Map<u64, Vec<u64>>.new(); m.set(1, [7, 8]); m }";
+    let lists = "fn lists() -> Map<u64, Vec<u64>> { let mut m = Map<u64, Vec<u64>>.new(); m[1] = [7, 8]; m }";
     for body in [
         "if true { let m = p; m.get_or(1, [0]) } else { [0] }",
         "if true { let m: Map<u64, Vec<u64>> = p; m.get_or(1, [0]) } else { [0] }",
@@ -629,15 +625,15 @@ fn a_value_with_one_owner_at_a_time_runs() {
                 44,
             ),
             (
-                "let h = new H { v: mk(1) }; let mut n = 5; n = h.v.get(1); n + eath(take h)",
+                "let h = new H { v: mk(1) }; let mut n = 5; n = h.v[1]; n + eath(take h)",
                 4,
             ),
             (
-                "let h = new H { v: mk(1) }; let mut o = mk(5); o = mk(h.v.get(1)); o[0] + eath(take h)",
+                "let h = new H { v: mk(1) }; let mut o = mk(5); o = mk(h.v[1]); o[0] + eath(take h)",
                 4,
             ),
             (
-                "let q = mkq(1); let n = match q { Q.A as d => d.v.get(1), Q.B => 9 }; n + eatq(take q)",
+                "let q = mkq(1); let n = match q { Q.A as d => d.v[1], Q.B => 9 }; n + eatq(take q)",
                 4,
             ),
             (
@@ -668,7 +664,7 @@ fn a_value_with_one_owner_at_a_time_runs() {
     ];
     runs(&all_cases(&items, "Net", &tiers), ALL, "2");
     let tasks = [(
-        "let q = mkq(1); let c = Channel<Q>.new(2); c.send(take q); let r = c.recv(); match r { Q.A as d => d.v.get(1), Q.B => 9 }",
+        "let q = mkq(1); let c = Channel<Q>.new(2); c.send(take q); let r = c.recv(); match r { Q.A as d => d.v[1], Q.B => 9 }",
         2,
     )];
     runs(&all_cases(&items, "Task", &tasks), ALL, "1");

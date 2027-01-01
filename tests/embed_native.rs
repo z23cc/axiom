@@ -189,7 +189,7 @@ fn invalid_c_signatures_fail_before_emitting_files() {
             "unsupported C ABI type 'str'",
         ),
         (
-            "fn change(mut x: u64) -> unit { x = 1; }",
+            "fn change(mut x: u64) { x = 1; }",
             "change",
             "passed by value",
         ),

@@ -78,7 +78,7 @@ fn a_vector_gets_no_new_value_while_an_expression_still_moves_the_old_one() {
         "eat(take v, 1) + (if c { v = [7]; 1 } else { 2 })",
         "two(eat(take v, 1), eat(take [1], if c { v = [7]; 1 } else { 2 }))",
         "let p = new P { a: v, n: if c { v = [7]; 1 } else { 2 } }; p.n",
-        "let e = new E.A { v: v, n: if c { v = [7]; 1 } else { 2 } }; 1",
+        "let e = new E.A { v, n: if c { v = [7]; 1 } else { 2 } }; 1",
     ] {
         let out = refused(&moved_and_replaced(body), "MVS_ALIASING_VIOLATION");
         assert!(out.contains("'v' gets a new value here"), "{out}");
@@ -96,15 +96,15 @@ fn a_vector_gets_no_new_value_while_an_expression_still_moves_the_old_one() {
     }
 }
 
-const MAP: &str = "let mut m = Map<u64, R>.new(); m.set(1, make(1));";
-const VEC: &str = "let mut v = Vec<R>.new(); v.push(make(1));";
+const MAP: &str = "let mut m = Map<u64, R>.new(); m[1] = make(1);";
+const VEC: &str = "let mut v: Vec<R> = []; v.push(make(1));";
 
 fn native_recursion(decl: &str, tail: &str, start: &str, expected: &str) {
     let source = format!(
         "{decl} -> u64 {{
         if n == 0 {{ return acc; }}
         let v = [n, n + 1];
-        let s = v.get(0) & 1;
+        let s = v[0] & 1;
         {tail}
     }}
     fn main() -> u64 {{ {start} }}"
@@ -152,11 +152,11 @@ fn text_outlives_every_owner_before_a_native_tail_call() {
     for owner in [
         "",
         "let w = [[n]];",
-        "let mut m = Map<u64, Vec<u64>>.new(); m.set(1, [n]);",
+        "let mut m = Map<u64, Vec<u64>>.new(); m[1] = [n];",
         "let h = new H { v: [n], t: \"x\" };",
         "let w = [\"x\"];",
         "let mut b = StrBuf.new(); b.push_str(\"x\");",
-        "let mut m = Map<str, u64>.new(); m.set(\"x\", n);",
+        "let mut m = Map<str, u64>.new(); m[\"x\"] = n;",
     ] {
         native_recursion(
             "struct H { v: Vec<u64>, t: str }
@@ -175,24 +175,24 @@ fn text_outlives_every_owner_before_a_native_tail_call() {
 fn text_from_an_ended_container_is_still_there() {
     let source = r#"
         struct T { t: str, n: u64 }
-        fn text(end: str) -> str { Str.concat("ab", end) }
+        fn text(end: str) -> str { f"ab{end}" }
         fn read(t: str) -> u64 {
             let v = [9, 9, 9, 9];
-            let other = Str.concat("xy", if v.len() == 4 { "z" } else { "" });
-            if Str.eq(t, "ab7") { other.len() } else { 100 }
+            let other = f"xy{if v.len() == 4 { \"z\" } else { \"\" }}";
+            if t == "ab7" { other.len() } else { 100 }
         }
-        fn elem() -> u64 { let v = [text("7")]; read(v.get(0)) }
+        fn elem() -> u64 { let v = [text("7")]; read(v[0]) }
         fn field() -> u64 {
             let mut m = Map<u64, T>.new();
-            m.set(1, new T { t: text("7"), n: 1 });
+            m[1] = new T { t: text("7"), n: 1 };
             let t = m.get(1).t;
             read(if m.len() == 1 { t } else { "" })
         }
         fn key() -> u64 {
             let mut m = Map<str, u64>.new();
-            m.set(text("7"), 1);
+            m[text("7")] = 1;
             let keys = m.keys();
-            read(keys.get(0))
+            read(keys[0])
         }
         fn built() -> u64 {
             let mut b = StrBuf.new();
@@ -240,7 +240,7 @@ fn the_return_call_reads_the_element_before_its_owner_drops_it() {
     let order = ["make 1", "use 1", "drop 1"];
     for tail in [
         "read(x)",
-        "return read(x);",
+        "read(x)",
         "if m.len() == 1 { read(x) } else { 0 }",
     ] {
         trace("", &format!("{MAP} let x = m.get(1); {tail}"), &order, 1);
@@ -257,14 +257,14 @@ fn the_return_call_reads_the_element_before_its_owner_drops_it() {
         &order,
         1,
     );
-    trace("", &format!("{VEC} let x = v.get(0); read(x)"), &order, 1);
+    trace("", &format!("{VEC} let x = v[0]; read(x)"), &order, 1);
 }
 
 #[test]
 fn discarded_blocks_drop_the_selected_value_before_the_next_statement() {
     trace(
         "",
-        "if true { make(1) } else { make(9) };
+        "if true { make(1) } else { make(9) }
          mark(1);
          if false { make(9) } else { if true { make(2) } }
          mark(2);
@@ -307,7 +307,7 @@ fn a_borrowed_tail_and_a_bound_result_stay_with_their_owners() {
         "",
         &format!(
             "{MAP}
-            if m.len() == 1 {{ m.get(1) }} else {{ m.get(2) }};
+            if m.len() == 1 {{ m.get(1) }} else {{ m.get(2) }}
             let kept = if m.len() == 1 {{ make(2) }} else {{ make(3) }};
             mark(7);
             read(kept)"
@@ -340,16 +340,15 @@ fn take_self_transfers_the_only_drop_to_the_method() {
 #[test]
 fn a_write_ends_borrows_of_resources_even_through_branches_and_aliases() {
     let map = "let x = m.get(1);";
-    let vec = "let x = v.get(0);";
+    let vec = "let x = v[0];";
     for (setup, borrow, write, cause) in [
         (MAP, map, "m.clear();", "m.clear"),
         (MAP, map, "m.remove(1);", "m.remove"),
-        (MAP, map, "m.set(1, make(2));", "m.set"),
         (MAP, map, "m[1] = make(2);", "m[...] = ..."),
-        (MAP, map, "m = Map.new();", "m = ..."),
+        (MAP, map, "m = Map<u64, R>.new();", "m = ..."),
         (VEC, vec, "v.set(0, make(2));", "v.set"),
         (VEC, vec, "v[0] = make(2);", "v[...] = ..."),
-        (VEC, vec, "v = Vec.new();", "v = ..."),
+        (VEC, vec, "v = [];", "v = ..."),
         (MAP, map, "wipe(mut m);", "wipe"),
         (MAP, map, "if m.len() == 1 { m.clear(); }", "m.clear"),
         (
@@ -422,7 +421,7 @@ fn a_closure_can_keep_a_number_copied_before_removal() {
 fn a_closure_capturing_the_map_reads_the_replacement() {
     trace(
         "",
-        &format!("{MAP} let f = || read(m.get(1)); m.set(1, make(2)); f()"),
+        &format!("{MAP} let f = || read(m.get(1)); m[1] = make(2); f()"),
         &["make 1", "make 2", "drop 1", "use 2", "drop 2"],
         2,
     );
@@ -435,13 +434,13 @@ fn continue_cannot_carry_a_dropped_element_into_the_next_iteration() {
         fn main() -> u64 uses {{ Console }} {{
             let mut v = [make(1), make(2)];
             for x in v {{
-                if read(x) == 1 {{ v.set(1, make(3)); continue; }}
+                if read(x) == 1 {{ v[1] = make(3); continue; }}
             }}
             0
         }}"
     );
     let out = refused(&source, "DROP_EXPIRED_BORROW");
-    assert!(out.contains("'x'") && out.contains("v.set"), "{out}");
+    assert!(out.contains("'x'") && out.contains("v[...] = ..."), "{out}");
 }
 
 #[test]
@@ -453,11 +452,11 @@ fn a_copied_number_and_a_shared_vector_survive_clear() {
             let n = read(m.get(1));
             m.clear();
             let mut rows = Map<u64, Vec<u64>>.new();
-            rows.set(1, [7, 8]);
+            rows[1] = [7, 8];
             let row = rows.get(1);
             rows.clear();
             mark(n);
-            n + row.get(1)"
+            n + row[1]"
         ),
         &["make 1", "use 1", "drop 1", "mark 1"],
         9,

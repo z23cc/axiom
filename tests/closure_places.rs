@@ -28,7 +28,7 @@ fn all_give(cases: &[(&str, &str, &str)]) {
         .collect();
     let checks: String = (cases.iter().enumerate())
         .map(|(nth, (_, _, value))| {
-            format!("if case_{nth}() == {value} {{ ok = ok + 1; }} else {{ return {nth}000; }}\n")
+            format!("if case_{nth}() == {value} {{ ok += 1; }} else {{ return 1{nth}000; }}\n")
         })
         .collect();
     let source =
@@ -83,7 +83,7 @@ fn a_closure_is_called_in_a_struct_and_a_variant() {
         ),
         (
             "str",
-            r#"let t = "k"; let g = |x| f"{x}{t}"; let p = new P { s: g(1.5), n: Str.len(g("abc")), f: 1.0 }; f"{p.s}{p.n}""#,
+            r#"let t = "k"; let g = |x| f"{x}{t}"; let p = new P { s: g(1.5), n: g("abc").len(), f: 1.0 }; f"{p.s}{p.n}""#,
             r#""1.5k4""#,
         ),
         (
@@ -210,7 +210,7 @@ fn a_closure_takes_its_arguments_in_the_types_of_its_place() {
         fn g2(g: fn(i64, u64) -> i64) -> i64 { g(5, 6) }";
     for (body, value) in [
         ("gg(|a| a - 7)", "-2"),
-        ("gv(|v| v.get(0) / 2)", "-3"),
+        ("gv(|v| v[0] / 2)", "-3"),
         ("gr(|a| I64.from_bits(a))", "-6"),
         ("g2(|a, b| a - 7)", "-2"),
         ("let c: i64 = 7; gg(|a| a - c)", "-2"),
@@ -273,7 +273,7 @@ fn a_closure_is_called_in_an_arena() {
             "2",
         ),
         (
-            r#"let t = "ab"; let mut r = 0; arena { let u = f"{t}{1}"; let g = |s| Str.len(f"{s}{u}"); r = g("xyz") + g(u); } r"#,
+            r#"let t = "ab"; let mut r = 0; arena { let u = f"{t}{1}"; let g = |s| f"{s}{u}".len(); r = g("xyz") + g(u); } r"#,
             "12",
         ),
         // `v` grows in the arena and is read after it.
@@ -282,13 +282,13 @@ fn a_closure_is_called_in_an_arena() {
             "24506",
         ),
         (
-            "let mut h = new H { v: [1] }; let g = |x| h.v.push(x); arena { for i in 0..99 { g(i); } } let y = [6, 6]; h.v.get(99) + h.v.len()",
+            "let mut h = new H { v: [1] }; let g = |x| h.v.push(x); arena { for i in 0..99 { g(i); } } let y = [6, 6]; h.v[99] + h.v.len()",
             "198",
         ),
     ]);
     refused(
         &program(
-            r#"let mut v = Vec.new_str(); let g = |s| v.push(s); arena { let t = f"{1}x"; g(t); } v.len()"#,
+            r#"let mut v: Vec<str> = []; let g = |s| v.push(s); arena { let t = f"{1}x"; g(t); } v.len()"#,
         ),
         "ARENA_ESCAPE_VIOLATION",
     );
@@ -306,7 +306,7 @@ fn a_task_calls_a_closure_that_captured_no_container() {
             "2",
         ),
         (
-            r#"let t = f"{12}"; let k = 5; let f = 1.5; let g = |s| Str.len(f"{t}{s}{f}") + k; let c = Channel<u64>.new(); spawn { c.send(g("abc")); } c.recv()"#,
+            r#"let t = f"{12}"; let k = 5; let f = 1.5; let g = |s| f"{t}{s}{f}".len() + k; let c = Channel<u64>.new(); spawn { c.send(g("abc")); } c.recv()"#,
             "13",
         ),
         // The closure keeps the `t` from where it is made.
@@ -317,7 +317,7 @@ fn a_task_calls_a_closure_that_captured_no_container() {
     ]);
     for body in [
         "let v = [1]; let g = |x| v[0] + x; let c = Channel<u64>.new(); spawn { c.send(g(1)); } c.recv()",
-        "let h = new H { v: [1] }; let g = |x| h.v.get(0) + x; let c = Channel<u64>.new(); spawn { c.send(g(1)); } c.recv()",
+        "let h = new H { v: [1] }; let g = |x| h.v[0] + x; let c = Channel<u64>.new(); spawn { c.send(g(1)); } c.recv()",
         "let v = [1]; let g = |x| v[0] + x; let k = |x| g(x) + 1; let c = Channel<u64>.new(); spawn { c.send(k(1)); } c.recv()",
         "let v = [1]; let g = |x| v[0] + x; let k = g; let c = Channel<u64>.new(); spawn { c.send(k(1)); } c.recv()",
         // Another `v` hides the captured one.
@@ -345,7 +345,7 @@ fn a_closure_that_is_reached_in_many_ways_is_checked_once() {
 fn parallel_code_cannot_call_a_closure_that_changes_a_container() {
     each_gives(&[
         (
-            "let v = [4]; let g = |x| v[0] + x; let mut s = 0; par_for i in 0..100 reduce(+: s) { s = s + match i { 1 => 0, _ => g(i) }; } s",
+            "let v = [4]; let g = |x| v[0] + x; let mut s = 0; par_for i in 0..100 reduce(+: s) { s += match i { 1 => 0, _ => g(i) }; } s",
             "5345",
         ),
         (
@@ -382,7 +382,7 @@ fn turns_of_par_for_cannot_resize_a_shared_container() {
         refused(&program(body), "DATA_RACE_SHARED_MUT");
     }
     each_gives(&[(
-        "let mut s = 0; par_for i in 0..9 reduce(+: s) { let mut v = [1]; let g = |x| v.push(x); g(i); s = s + v.len(); } s",
+        "let mut s = 0; par_for i in 0..9 reduce(+: s) { let mut v = [1]; let g = |x| v.push(x); g(i); s += v.len(); } s",
         "18",
     )]);
 }
@@ -391,11 +391,11 @@ fn turns_of_par_for_cannot_resize_a_shared_container() {
 fn parallel_code_can_use_the_name_of_an_outer_closure_again() {
     each_gives(&[
         (
-            "let mut v = [1]; let g = |x| v.push(x); g(2); let mut s = 0; par_for i in 0..10 reduce(+: s) { let g = i + 1; s = s + g; } s + v.len()",
+            "let mut v = [1]; let g = |x| v.push(x); g(2); let mut s = 0; par_for i in 0..10 reduce(+: s) { let g = i + 1; s += g; } s + v.len()",
             "57",
         ),
         (
-            "let mut v = [1]; let g = |x| v.push(x); g(2); let h = |x| x + 1; let mut s = 0; par_for i in 0..10 reduce(+: s) { let g = |y| h(y); s = s + g(i); } s + v.len()",
+            "let mut v = [1]; let g = |x| v.push(x); g(2); let h = |x| x + 1; let mut s = 0; par_for i in 0..10 reduce(+: s) { let g = |y| h(y); s += g(i); } s + v.len()",
             "57",
         ),
         // `g` changes the first `v`, the other task the second one.
@@ -411,17 +411,17 @@ fn a_generic_function_gets_a_closure_from_a_variable() {
     const FNS: &str = "fn same<T>(f: fn(T) -> T, x: T) -> T { f(x) }
         fn size<T>(x: T, f: fn(T) -> u64) -> u64 { f(x) }";
     for (body, value) in [
-        (r#"let h = |s| f"{s}k"; Str.len(same(h, "abc"))"#, "4"),
+        (r#"let h = |s| f"{s}k"; same(h, "abc").len()"#, "4"),
         (
             "let h = |x| x * 2.0; if same(h, 1.25) == 2.5 { 7 } else { 8 }",
             "7",
         ),
         (
-            r#"let h = |s| Str.len(f"{s}k"); let q = h; size("abc", h) * 10 + size("abcd", q)"#,
+            r#"let h = |s| f"{s}k".len(); let q = h; size("abc", h) * 10 + size("abcd", q)"#,
             "45",
         ),
         (
-            r#"let k = 3; let h = |x| x + k; same(h, 4) * 10 + size("ab", |s| Str.len(s) + k)"#,
+            r#"let k = 3; let h = |x| x + k; same(h, 4) * 10 + size("ab", |s| s.len() + k)"#,
             "75",
         ),
     ] {
@@ -499,7 +499,7 @@ fn a_function_passes_its_callback_on() {
              trait Mapper { fn total(self, f: fn(u64) -> u64) -> u64; }
              impl Mapper for Bag {
                  fn total(self, f: fn(u64) -> u64) -> u64 {
-                     let mut s = 0; for x in self.v { s = s + f(x) * self.k; } s
+                     let mut s = 0; for x in self.v { s += f(x) * self.k; } s
                  }
              }
              impl Bag {
@@ -556,7 +556,7 @@ fn a_callback_keeps_the_values_from_where_it_is_made() {
         (
             "",
             "let mut n = 1; let mut v = [1, 2];
-             let f = |x| if true { n = n + x; v.push(n); n } else { 0 };
+             let f = |x| if true { n += x; v.push(n); n } else { 0 };
              let g = |y| f(y) * 10 + f(y + 1);
              n = 50;
              let r = g(3); r * 1000 + n * 10 + v.len()",
@@ -633,7 +633,7 @@ fn a_call_with_a_closure_runs_its_arguments_from_left_to_right() {
     for (items, body, value) in [
         // 1, then 2 * 100 + (2 + 2) * 10 + 3
         (
-            "fn next(mut id: u64) -> u64 { id = id + 1; id }
+            "fn next(mut id: u64) -> u64 { id += 1; id }
              fn call(id: u64, f: fn(u64) -> u64, last: u64) -> u64 {
                  id * 100 + f(id) * 10 + last
              }",
@@ -674,7 +674,7 @@ fn a_closure_and_an_arm_of_handle_drop_what_they_make() {
         impl Drop for Track {
             fn drop(self) uses { Console } { Console.print(2000 + self.id); }
         }
-        fn mk(id: u64) -> Track uses { Console } { Console.print(1000 + id); new Track { id: id } }
+        fn mk(id: u64) -> Track uses { Console } { Console.print(1000 + id); new Track { id } }
         fn eat(take t: Track) -> u64 uses { Console } { Console.print(4000 + t.id); 0 }
         fn two(a: u64, b: u64) -> u64 { a + b }
         fn sum(v: Vec<u64>) -> u64 { let mut s: u64 = 0; for x in v { s += x; } s }";
@@ -763,7 +763,7 @@ fn a_closure_can_call_a_generic_function() {
             "6",
         ),
         (
-            "fn some(x: u64) -> Option<u64> { new Option<u64>.Some { value: x } }",
+            "fn some(x: u64) -> Option<u64> { Some(x) }",
             "u64",
             "[6].map(|z| some(z).map(|w| w + 1).unwrap_or(0)).sum()",
             "7",
@@ -910,7 +910,7 @@ fn an_arm_and_a_closure_reach_a_closure_value_around_them() {
         "let q = || handle Ask.get(1) with Ask { get(k) => g() }; q()",
         "handle Ask.get(1) with Ask { get(k) => handle Ask.get(1) with Ask { get(j) => g() } }",
         "handle Ask.get(1) with Ask {
-             get(k) => if k == 1 { let v = [1]; let w = v.map(|x| g()); w.get(0) } else { 3 }
+             get(k) => if k == 1 { let v = [1]; let w = v.map(|x| g()); w[0] } else { 3 }
          }",
         "let mut t = 0;
          for i in 0..2 { t += handle Ask.get(1) with Ask { get(k) => g() }; }
@@ -918,7 +918,7 @@ fn an_arm_and_a_closure_reach_a_closure_value_around_them() {
         "ap(|x| g() + x - 1)",
         "let m = match n { 5 => || n, _ => || 0 };
          handle Ask.get(1) with Ask { get(k) => m() }",
-        "let v = [|| n]; let first = v.get(0);
+        "let v = [|| n]; let first = v[0];
          handle Ask.get(1) with Ask { get(k) => first() }",
     ] {
         let source = format!(

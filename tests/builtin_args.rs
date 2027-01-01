@@ -21,7 +21,7 @@ fn rejects(items: &str, code: &str, symbol: &str, message: &str) -> String {
 fn vector_indices_bounds_and_capacity_require_unsigned_integers() {
     for ty in ["i64", "f64", "str"] {
         for (expr, method) in [
-            ("v.get(i)", "get"),
+            ("v[i]", "get"),
             ("v[i]", "get"),
             ("v[i] = 1", "get"),
             ("v.set(i, 1)", "set"),
@@ -44,7 +44,7 @@ fn builtins_report_the_expected_and_actual_argument_types() {
             "`len` of Str takes str here, found u64",
         ),
         (
-            "fn f(s: str) { Str.slice(s, -1, 2); }",
+            "fn f(s: str) { s.slice(-1, 2); }",
             "`slice` of Str takes u64 here, found i64",
         ),
         (
@@ -69,12 +69,12 @@ fn suggestions_distinguish_float_literals_secrets_and_tainted_values() {
             "write `5.0`",
         ),
         (
-            "fn f(v: Vec<u64>, i: Secret<owner, u64>) { v.get(i); }",
+            "fn f(v: Vec<u64>, i: Secret<owner, u64>) { v[i]; }",
             "`get` of Vec takes u64 here, found Secret<owner, u64>",
             "declassify",
         ),
         (
-            "fn f(v: Vec<u64>, i: Tainted<u64>) { v.get(i); }",
+            "fn f(v: Vec<u64>, i: Tainted<u64>) { v[i]; }",
             "`get` of Vec takes u64 here, found Tainted<u64>",
             "sanitize",
         ),
@@ -91,19 +91,19 @@ fn suggestions_distinguish_float_literals_secrets_and_tainted_values() {
 #[test]
 fn builtins_accept_literals_conversions_and_inferred_text() {
     for (body, value) in [
-        (r#"let s = taint("abc"); sanitize(Str.len(s))"#, "3"),
-        (r#"sanitize(Str.len(Str.slice(taint("abcd"), 1, 3)))"#, "2"),
+        (r#"let s = taint("abc"); sanitize(s.len())"#, "3"),
+        (r#"sanitize(taint("abcd").slice(1, 3).len())"#, "2"),
         (r#"let f = |s| Str.len(s); f("ab")"#, "2"),
         (
-            "let mut v = Vec.with_capacity(2); v.push(4); v.set(0, 5); let w = v.slice(0, 1); v[0] + w.get(0)",
+            "let mut v = Vec.with_capacity(2); v.push(4); v[0] = 5; let w = v.slice(0, 1); v[0] + w[0]",
             "10",
         ),
         (
-            "let i: i64 = 1; let v = [5, 6]; v[U64.from_bits(i)] + v.get(U64.from_bits(i))",
+            "let i: i64 = 1; let v = [5, 6]; v[U64.from_bits(i)] + v[U64.from_bits(i)]",
             "12",
         ),
         (
-            r#"let mut m = Map<str, u64>.new(); m.reserve(3); m.set("a", 4); m.get("a")"#,
+            r#"let mut m = Map<str, u64>.new(); m.reserve(3); m["a"] = 4; m.get_or("a", 0)"#,
             "4",
         ),
         (
@@ -123,7 +123,7 @@ fn builtins_accept_literals_conversions_and_inferred_text() {
 fn a_template_must_supply_the_concrete_type_a_builtin_requires() {
     for (items, symbol, message) in [
         (
-            "fn at<T>(v: Vec<u64>, i: T) -> u64 { v.get(i) }",
+            "fn at<T>(v: Vec<u64>, i: T) -> u64 { v[i] }",
             "at",
             "`get` of Vec takes u64 here, found T",
         ),
@@ -139,27 +139,27 @@ fn a_template_must_supply_the_concrete_type_a_builtin_requires() {
 
 const FIRST: &str = "fn first<T>(v: Vec<T>) -> T { v[0] }";
 const LENGTH: &str = "fn n<T>(v: Vec<T>) -> u64 { v.len() }";
-const PUT: &str = "fn put<K, V>(mut m: Map<K, V>, k: K, v: V) { m.set(k, v); }";
+const PUT: &str = "fn put<K, V>(mut m: Map<K, V>, k: K, v: V) { m[k] = v; }";
 const MAKE: &str = "fn mk<T>(f: fn(u64) -> T) -> T { f(3) }";
 const SAME: &str = "fn same<T>(f: fn(T) -> T, x: T) -> T { f(x) }";
 
 #[test]
 fn generic_calls_infer_container_arguments_and_results() {
-    let all = "fn all<T>(x: T) -> Vec<T> { let mut v = Vec<T>.new(); v.push(x); v }
-        fn n(s: str) -> u64 { Str.len(s) }";
+    let all = "fn all<T>(x: T) -> Vec<T> { let mut v: Vec<T> = []; v.push(x); v }
+        fn n(s: str) -> u64 { s.len() }";
     let recursive = "fn go<T>(v: Vec<T>, n: u64) -> u64 {
         if n == 0 { v.len() } else { go(v, n - 1) }
     }";
     for (items, body, value) in [
-        (FIRST, r#"Str.len(first(["abc"]))"#, "3"),
+        (FIRST, r#"first(["abc"]).len()"#, "3"),
         (all, r#"let s = all("abc"); n(s[0])"#, "3"),
         (
             PUT,
-            r#"let mut m = Map<str, u64>.new(); put(mut m, "a", 4); m.get("a")"#,
+            r#"let mut m = Map<str, u64>.new(); put(mut m, "a", 4); m.get_or("a", 0)"#,
             "4",
         ),
         (LENGTH, "n([])", "0"),
-        (LENGTH, "n(Vec<str>.new())", "0"),
+        (LENGTH, "n([])", "0"),
         (recursive, r#"go(["a"], 3)"#, "1"),
     ] {
         let source = format!("module demo\n{items}\nfn main() -> u64 {{ {body} }}");
@@ -175,15 +175,11 @@ fn generic_calls_infer_types_from_callbacks_and_later_arguments() {
     let named = format!("{SAME} fn inc(x: u64) -> u64 {{ x + 1 }}");
     for (items, body, value) in [
         (MAKE, "mk(|x| x + 1)", "4"),
-        (MAKE, r#"Str.len(mk(|x| f"ab{x}"))"#, "3"),
+        (MAKE, r#"mk(|x| f"ab{x}").len()"#, "3"),
         (SAME, "same(|x| x + 1, 4)", "5"),
-        (SAME, r#"Str.len(same(|s| Str.slice(s, 0, 2), "abc"))"#, "2"),
+        (SAME, r#"same(|s| s.slice(0, 2), "abc").len()"#, "2"),
         (&named, "same(inc, 3)", "4"),
-        (
-            fold,
-            r#"go(["a", "bc"], take 0, |a, s| a + Str.len(s))"#,
-            "3",
-        ),
+        (fold, r#"go(["a", "bc"], take 0, |a, s| a + s.len())"#, "3"),
     ] {
         let source = format!("module demo\n{items}\nfn main() -> u64 {{ {body} }}");
         runs(&source, ENGINES, value);

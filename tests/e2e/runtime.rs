@@ -202,20 +202,20 @@ fn bad() uses { Net, AuditLog } {
     // 3. Full native POSIX socket HTTP/1.1 loopback + Channel + spawn + Vec<f64> + Vec<str> + Map<str,u64>!
     let src = r#"module v17_net_conc
 fn main() -> u64 uses { Net, Task } {
-    let mut vf: Vec<f64> = Vec.new_f64();
+    let mut vf: Vec<f64> = [];
     vf.push(1.25);
     vf.push(2.75);
     let fsum: f64 = vf.sum();
 
-    let mut vs: Vec<str> = Vec.new_str();
+    let mut vs: Vec<str> = [];
     vs.push("alpha");
     vs.push("beta");
-    let vs_ok: u64 = if Str.eq(vs.get(1), "beta") && vs.len() == 2 { 10 } else { 0 };
+    let vs_ok: u64 = if vs[1] == "beta" && vs.len() == 2 { 10 } else { 0 };
 
-    let mut sm: Map<str, u64> = Map.new_str();
-    sm.set("tokens", 42);
-    sm.set("layers", 32);
-    let sm_val: u64 = if sm.has("tokens") { sm.get("tokens") + sm.len() } else { 0 };
+    let mut sm: Map<str, u64> = Map<str, u64>.new();
+    sm["tokens"] = 42;
+    sm["layers"] = 32;
+    let sm_val: u64 = if sm.has("tokens") { sm.get_or("tokens", 0) + sm.len() } else { 0 };
 
     let ch = Channel.new();
     spawn {
@@ -227,7 +227,7 @@ fn main() -> u64 uses { Net, Task } {
 
     let port: u64 = Net.http_serve(0, "hello-from-axiom-socket");
     let resp: str = sanitize(Net.http_get("127.0.0.1", port, "/ping"));
-    let net_ok: u64 = if Str.contains(resp, "hello-from-axiom-socket") && fsum > 3.99 { 1000 } else { 0 };
+    let net_ok: u64 = if resp.contains("hello-from-axiom-socket") && fsum > 3.99 { 1000 } else { 0 };
 
     // 10 + (42 + 2) + 700 + 77 + 1000 = 1831
     vs_ok + sm_val + a + b + net_ok
@@ -309,7 +309,7 @@ fn main() -> u64 uses { Net } {
     let h = sanitize(Net.http_get("127.0.0.1", port, "/health"));
     let a = sanitize(Net.http_get("127.0.0.1", port, "/api"));
     let m = sanitize(Net.http_get("127.0.0.1", port, "/missing"));
-    if Str.contains(h, "ok") && Str.contains(a, "band=241,ver=18") && Str.contains(m, "Not Found") {
+    if h.contains("ok") && a.contains("band=241,ver=18") && m.contains("Not Found") {
         return b;
     }
     0
@@ -368,16 +368,16 @@ fn main() -> u64
     let miss = sanitize(Net.http_get("127.0.0.1", port, "/unknown"));
 
     let mut score: u64 = 0;
-    if Str.contains(g1, "profile=777") {
+    if g1.contains("profile=777") {
         score += 100;
     }
-    if Str.contains(g2, "cat=gpu,code=m5max") {
+    if g2.contains("cat=gpu,code=m5max") {
         score += 200;
     }
-    if Str.contains(p1, "received=payload_ok") {
+    if p1.contains("received=payload_ok") {
         score += 300;
     }
-    if Str.contains(miss, "Not Found") || Str.contains(miss, "404") {
+    if miss.contains("Not Found") || miss.contains("404") {
         score += 400;
     }
     score
@@ -440,12 +440,12 @@ fn main() -> u64 uses { Net } {
     // 2. Real dynamic Axiom function-callback handlers over POSIX TCP loopback!
     let src = r#"module v20_route_fn
 fn handle_double(param: str, _body: str) -> str {
-    let n: u64 = Str.to_u64(param);
+    let n: u64 = param.parse_u64().unwrap_or(0);
     f"{n * 2}"
 }
 
 fn handle_post_tag(param: str, body: str) -> str {
-    let blen: u64 = Str.len(body);
+    let blen: u64 = body.len();
     f"{param}:{blen}"
 }
 
@@ -459,9 +459,9 @@ fn main() -> u64 uses { Net } {
     let g2: str = sanitize(Net.http_get("127.0.0.1", port, "/double/100"));
     let p1: str = sanitize(Net.http_post("127.0.0.1", port, "/tag/axiom", "hello-v20"));
 
-    let ok1: u64 = if Str.eq(g1, "42") { 100 } else { 0 };
-    let ok2: u64 = if Str.eq(g2, "200") { 200 } else { 0 };
-    let ok3: u64 = if Str.eq(p1, "axiom:9") { 300 } else { 0 };
+    let ok1: u64 = if g1 == "42" { 100 } else { 0 };
+    let ok2: u64 = if g2 == "200" { 200 } else { 0 };
+    let ok3: u64 = if p1 == "axiom:9" { 300 } else { 0 };
     ok1 + ok2 + ok3
 }
 "#;
@@ -508,19 +508,19 @@ fn v31_kqueue_epoll_nonblocking_async_http_reactor_and_production_str_time_stdli
     let src = r#"module v31_async_http_stdlib
 
 fn handle_sq(param: str, _body: str) -> str {
-    let n: u64 = Str.to_u64(param);
+    let n: u64 = param.parse_u64().unwrap_or(0);
     f"sq={n * n}"
 }
 
 fn main() -> u64 uses { Net, Clock } {
     let t0: u64 = Clock.now_ms();
-    let trimmed: str = Str.trim("  hello-axiom-v31  ");
-    let sliced: str = Str.slice(trimmed, 6, 11);
-    let replaced: str = Str.replace(trimmed, "-", "_");
-    let s_ok: u64 = if Str.starts_with(trimmed, "hello")
-        && Str.ends_with(trimmed, "v31")
-        && Str.eq(sliced, "axiom")
-        && Str.eq(replaced, "hello_axiom_v31")
+    let trimmed: str = "  hello-axiom-v31  ".trim_ascii();
+    let sliced: str = trimmed.slice(6, 11);
+    let replaced: str = trimmed.replace("-", "_");
+    let s_ok: u64 = if trimmed.starts_with("hello")
+        && trimmed.ends_with("v31")
+        && sliced == "axiom"
+        && replaced == "hello_axiom_v31"
     {
         100
     } else {
@@ -537,12 +537,12 @@ fn main() -> u64 uses { Net, Clock } {
         let path: str = f"/sq/{k}";
         let resp: str = sanitize(Net.http_get("127.0.0.1", port, path));
         let exp: str = f"sq={k * k}";
-        if Str.eq(resp, exp) {
-            hits = hits + 1;
+        if resp == exp {
+            hits += 1;
         }
     }
     let post_resp: str = sanitize(Net.http_post("127.0.0.1", port, "/ping", "reactor_ok"));
-    let p_ok: u64 = if Str.eq(post_resp, "pong=reactor_ok") { 200 } else { 0 };
+    let p_ok: u64 = if post_resp == "pong=reactor_ok" { 200 } else { 0 };
     let t1: u64 = Clock.now_ms();
     let t_ok: u64 = if t1 >= t0 { 10 } else { 0 };
     s_ok + hits + p_ok + t_ok
@@ -593,7 +593,7 @@ fn main() -> u64 {
     let bad = Json.parse("{\"unterminated\": [1, 2");
     let v1: u64 = if doc.is_valid() && !bad.is_valid() && doc.len() == 5 { 100 } else { 0 };
     let v2: u64 = if doc.has("user") && !doc.has("missing") && doc.get_bool("verified") { 200 } else { 0 };
-    let v3: u64 = if Str.eq(sanitize(doc.get_str("user")), "alice_chen")
+    let v3: u64 = if sanitize(doc.get_str("user")) == "alice_chen"
         && sanitize(doc.get_u64("id")) == 1048576
         && sanitize(doc.get_u64("amount")) == 987654
     {
@@ -601,7 +601,7 @@ fn main() -> u64 {
     } else {
         0
     };
-    let v4: u64 = if Str.eq(sanitize(Json.get_str(raw, "user")), "alice_chen")
+    let v4: u64 = if sanitize(Json.get_str(raw, "user")) == "alice_chen"
         && sanitize(Json.get_u64(raw, "amount")) == 987654
     {
         400

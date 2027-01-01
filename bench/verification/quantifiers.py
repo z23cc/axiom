@@ -8,14 +8,14 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-FIND = "Range.new(0, v.len()).any(|i| v[i] == x)"
-ORDERED = "Range.new(1, v.len()).all(|i| v[i - 1] <= v[i])"
+FIND = "(0..v.len()).any(|i| v[i] == x)"
+ORDERED = "(1..v.len()).all(|i| v[i - 1] <= v[i])"
 INDEX = "k > 0, k < v.len()"
 VALUE_ARGS = "v: Vec<u64>, x: u64"
 INDEX_ARGS = "v: Vec<u64>, k: u64"
 
 
-def query(args, body, post="r == true", pre=""):
+def query(args, body, post="r", pre=""):
     requires = f"    requires {{ {pre} }}\n" if pre else ""
     return f"""pure module quantifiers
 fn query({args}) -> bool
@@ -32,22 +32,22 @@ def cases():
     yield (
         "index_equal",
         "control_true",
-        query(INDEX_ARGS, "v[k] == v.get(k)", pre="k < v.len()"),
+        query(INDEX_ARGS, "v[k] == v[k]", pre="k < v.len()"),
     )
     yield (
         "index_unequal",
         "control_false",
-        query(INDEX_ARGS, "v[k] != v.get(k)", pre="k < v.len()"),
+        query(INDEX_ARGS, "v[k] != v[k]", pre="k < v.len()"),
     )
 
-    witness = "k < v.len(), v.get(k) == x"
+    witness = "k < v.len(), v[k] == x"
     for name, program in (
         ("contains", query(VALUE_ARGS, "v.contains(x)", f"r == {FIND}")),
         (
             "any_get",
             query(
                 "v: Vec<u64>, x: u64",
-                "Range.new(0, v.len()).any(|p| v.get(p) == x)",
+                "(0..v.len()).any(|p| v[p] == x)",
                 "r == v.contains(x)",
             ),
         ),
@@ -56,7 +56,7 @@ def cases():
             query(
                 VALUE_ARGS,
                 "!v.contains(x)",
-                "r == Range.new(0, v.len()).all(|i| v.get(i) != x)",
+                "r == (0..v.len()).all(|i| v[i] != x)",
             ),
         ),
         ("witness_any", query(VALUE_ARGS + ", k: u64", FIND, pre=witness)),
@@ -66,21 +66,21 @@ def cases():
         ),
         (
             "ordered_pair",
-            query(INDEX_ARGS, "v.get(k - 1) <= v.get(k)", pre=f"{INDEX}, {ORDERED}"),
+            query(INDEX_ARGS, "v[k - 1] <= v[k]", pre=f"{INDEX}, {ORDERED}"),
         ),
         (
             "descending_pair",
             query(
                 INDEX_ARGS,
                 "v[k - 1] > v[k]",
-                pre=f"{INDEX}, Range.new(1, v.len()).all(|i| v.get(i - 1) > v.get(i))",
+                pre=f"{INDEX}, (1..v.len()).all(|i| v[i - 1] > v[i])",
             ),
         ),
         (
             "no_inversion",
             query(
                 "v: Vec<u64>",
-                "!Range.new(1, v.len()).any(|i| v.get(i - 1) > v.get(i))",
+                "!(1..v.len()).any(|i| v[i - 1] > v[i])",
                 f"r == {ORDERED}",
             ),
         ),
@@ -88,20 +88,20 @@ def cases():
             "interval",
             query(
                 INDEX_ARGS + ", lo: u64, hi: u64",
-                "v[k] >= lo && v.get(k) <= hi",
-                pre="k < v.len(), Range.new(0, v.len()).all(|i| v.get(i) >= lo && v[i] <= hi)",
+                "v[k] >= lo && v[k] <= hi",
+                pre="k < v.len(), (0..v.len()).all(|i| v[i] >= lo && v[i] <= hi)",
             ),
         ),
         (
             "boolean",
             query(
                 "v: Vec<u64>",
-                "Range.new(0, v.len()).all(|n| v.get(n) != 0 && v[n] < 8)",
-                "r == Range.new(0, v.len()).all(|i| !(v[i] == 0 || v[i] >= 8))",
+                "(0..v.len()).all(|n| v[n] != 0 && v[n] < 8)",
+                "r == (0..v.len()).all(|i| !(v[i] == 0 || v[i] >= 8))",
             ),
         ),
         ("singleton_ordered", query("v: Vec<u64>", ORDERED, pre="v.len() == 1")),
-        ("empty_any", query(VALUE_ARGS, FIND, "r == false", "v.len() == 0")),
+        ("empty_any", query(VALUE_ARGS, FIND, "!r", "v.len() == 0")),
         ("empty_ordered", query("v: Vec<u64>", ORDERED, pre="v.len() == 0")),
     ):
         yield name, "valid", program
@@ -113,7 +113,7 @@ def cases():
             query(
                 VALUE_ARGS,
                 "v.contains(x)",
-                "r == Range.new(0, v.len()).all(|i| v[i] == x)",
+                "r == (0..v.len()).all(|i| v[i] == x)",
             ),
         ),
         ("always_sorted", query("v: Vec<u64>", ORDERED)),
@@ -121,7 +121,7 @@ def cases():
             "excluded_head",
             query(
                 VALUE_ARGS,
-                "Range.new(1, v.len()).any(|i| v[i] == x)",
+                "(1..v.len()).any(|i| v[i] == x)",
                 pre="v.len() == 1, v[0] == x",
             ),
         ),
@@ -133,40 +133,40 @@ def cases():
         yield name, "invalid", program
 
     for name, program in (
-        ("start_two", query(VALUE_ARGS, "Range.new(2, v.len()).any(|i| v[i] == x)")),
+        ("start_two", query(VALUE_ARGS, "(2..v.len()).any(|i| v[i] == x)")),
         (
             "dynamic_start",
-            query(VALUE_ARGS + ", k: u64", "Range.new(k, v.len()).any(|i| v[i] == x)"),
+            query(VALUE_ARGS + ", k: u64", "(k..v.len()).any(|i| v[i] == x)"),
         ),
         (
             "dynamic_end",
-            query(VALUE_ARGS + ", k: u64", "Range.new(0, k).any(|i| v[i] == x)"),
+            query(VALUE_ARGS + ", k: u64", "(0..k).any(|i| v[i] == x)"),
         ),
         (
             "other_vector",
-            query(VALUE_ARGS + ", w: Vec<u64>", "Range.new(0, v.len()).any(|i| w[i] == x)"),
+            query(VALUE_ARGS + ", w: Vec<u64>", "(0..v.len()).any(|i| w[i] == x)"),
         ),
         (
             "unsafe_previous",
-            query(VALUE_ARGS, "Range.new(0, v.len()).any(|i| v[i - 1] == x)"),
+            query(VALUE_ARGS, "(0..v.len()).any(|i| v[i - 1] == x)"),
         ),
         (
             "next_index",
-            query(VALUE_ARGS, "Range.new(0, v.len()).any(|i| v.get(i + 1) == x)"),
+            query(VALUE_ARGS, "(0..v.len()).any(|i| v[i + 1] == x)"),
         ),
         (
             "captured_index",
-            query(VALUE_ARGS + ", k: u64", "Range.new(0, v.len()).any(|i| v[k] == x)"),
+            query(VALUE_ARGS + ", k: u64", "(0..v.len()).any(|i| v[k] == x)"),
         ),
         (
             "arithmetic",
-            query(VALUE_ARGS, "Range.new(0, v.len()).any(|i| v[i] + 1 == x)"),
+            query(VALUE_ARGS, "(0..v.len()).any(|i| v[i] + 1 == x)"),
         ),
         (
             "bool_capture",
             query(
                 VALUE_ARGS + ", flag: bool",
-                "Range.new(0, v.len()).any(|i| flag && v[i] == x)",
+                "(0..v.len()).any(|i| flag && v[i] == x)",
             ),
         ),
         ("bool_elements", query("v: Vec<bool>, x: bool", FIND)),
@@ -174,8 +174,8 @@ def cases():
             "unsupported_pre",
             query(
                 VALUE_ARGS,
-                "v.get(0) == x",
-                pre="v.len() > 0, Range.new(2, v.len()).all(|i| v[i] == x)",
+                "v[0] == x",
+                pre="v.len() > 0, (2..v.len()).all(|i| v[i] == x)",
             ),
         ),
     ):

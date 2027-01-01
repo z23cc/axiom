@@ -523,7 +523,7 @@ fn rename_changes_each_use_of_the_symbol_and_nothing_else() {
         (
             "module m
 struct P { x: u64 }
-fn main() -> u64 { let x = 5; let p = new P { x }; let q = new P { x: x }; p.x + q.x + x }",
+fn main() -> u64 { let x = 5; let p = new P { x }; let q = new P { x }; p.x + q.x + x }",
             "x = 5",
             "total",
             "module m
@@ -561,7 +561,7 @@ fn main() -> u64 { let total = 1; let b = if total == 1 { let a = 2; a } else { 
 fn rename_changes_the_files_that_use_the_symbol() {
     let lib = "module lib
 pub struct Item { n: u64 }
-pub fn make(n: u64) -> Item { new Item { n: n } }
+pub fn make(n: u64) -> Item { new Item { n } }
 pub fn some(n: u64) -> Option<Item> { Some(make(n)) }
 ";
     let main = "module main
@@ -1260,7 +1260,7 @@ struct Circle { r: u64 }
 impl Circle {
     fn new(r: u64) -> Circle {
         let bad: u64 = \"oops\";
-        new Circle { r: r }
+        new Circle { r }
     }
 }";
     let main = "module main
@@ -1377,7 +1377,7 @@ fn constructors_cannot_be_rename_targets() {
 #[test]
 fn references_in_interpolations_skip_braces_inside_strings_and_comments() {
     let src = r#"module m
-fn f(n: u64) -> str { f"{Str.len(\"}\") + n} {1 /* } n */ + n}" }"#;
+fn f(n: u64) -> str { f"{\"}\".len() + n} {1 /* } n */ + n}" }"#;
     let refs = names::uses(src, "n", None).unwrap();
     assert_eq!(refs.len(), 3);
     assert!(
@@ -1402,7 +1402,7 @@ fn contextual_keywords_do_not_participate_in_local_renames() {
             "count",
         ),
         (
-            "module m\nfn f(@as: u64, x: Option<u64>) -> u64 { match x { Option<u64>.Some as s => s.value, None => @as } }",
+            "module m\nfn f(@as: u64, x: Option<u64>) -> u64 { match x { Some(s) => s, None => @as } }",
             "fallback",
         ),
     ] {

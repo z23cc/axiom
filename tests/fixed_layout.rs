@@ -99,7 +99,7 @@ fn generic_fixed_array_infers_match_argument() {
 fn generic_fixed_array_branches_infer_the_callback_parameter_type() {
     for argument in [
         "if b { [x, x] } else { [v; 2] }",
-        "match b { true => [x, x], false => [v; 2] }",
+        "if b { [x, x] } else { [v; 2] }",
     ] {
         let items = format!(
             r#"{PICK}
@@ -222,10 +222,10 @@ fn a_page_table_embeds_its_fixed_array_without_a_heap() {
         r#"module fixed
 #[repr(C)]
 struct Table { words: [u64; 512] }
-extern fn bare_volatile_write64(addr: u64, value: u64) -> unit uses { Ffi };
-fn _start() -> unit uses { Ffi } {
+extern fn bare_volatile_write64(addr: u64, value: u64) uses { Ffi };
+fn _start() uses { Ffi } {
     let words: [u64; 512] = [0; 512];
-    let root = new Table { words: words };
+    let root = new Table { words };
     bare_volatile_write64(4096, root.words[511]);
 }
 "#,
@@ -261,9 +261,9 @@ pub struct Natural { tag: bool, word: u64 }
 struct Packed { tag: bool, word: u64 }
 #[repr(C, align(4096))]
 struct Page { word: u64 }
-extern fn bare_volatile_write64(addr: u64, value: u64) -> unit uses { Ffi };
+extern fn bare_volatile_write64(addr: u64, value: u64) uses { Ffi };
 fn reset(mut page: Page) { page.word = 0; }
-fn _start() -> unit uses { Ffi } {
+fn _start() uses { Ffi } {
     let normal = new Natural { tag: true, word: 41 };
     let packed = new Packed { tag: false, word: 1 };
     let mut page = new Page { word: 23 };

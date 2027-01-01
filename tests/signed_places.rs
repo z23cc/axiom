@@ -50,18 +50,18 @@ fn a_calculation_of_literals_has_the_type_of_its_place() {
 #[test]
 fn a_built_in_method_gives_its_argument_the_type_of_the_element() {
     for body in [
-        "let mut m = Map<u64, i64>.new(); m.set(1, 0 - 7); m.get(1)",
-        "let mut m = Map<u64, i64>.new(); m[1] = 0 - 7; m[1]",
+        "let mut m = Map<u64, i64>.new(); m[1] = 0 - 7; m.get_or(1, 0)",
+        "let mut m = Map<u64, i64>.new(); m[1] = 0 - 7; m.get_or(1, 0)",
         "let m = Map<u64, i64>.new(); m.get_or(1, 0 - 7)",
-        "let mut m = Map<i64, i64>.new(); m.set(0 - 3, 0 - 7); m.get(0 - 3)",
-        "let mut m = Map<i64, i64>.new(); m[0 - 3] = 0 - 7; m[0 - 3]",
-        "let mut m = Map<i64, i64>.new(); m[-3] = -7; if m.has(0 - 3) { m[-3] } else { 0 }",
-        "let mut v = Vec<i64>.new(); v.push(0 - 7); v.get(0)",
-        "let mut v: Vec<i64> = [1]; v.set(0, 0 - 7); v.get(0)",
+        "let mut m = Map<i64, i64>.new(); m[0 - 3] = 0 - 7; m.get_or(0 - 3, 0)",
+        "let mut m = Map<i64, i64>.new(); m[0 - 3] = 0 - 7; m.get_or(0 - 3, 0)",
+        "let mut m = Map<i64, i64>.new(); m[-3] = -7; if m.has(0 - 3) { m.get_or(-3, 0) } else { 0 }",
+        "let mut v: Vec<i64> = []; v.push(0 - 7); v[0]",
         "let mut v: Vec<i64> = [1]; v[0] = 0 - 7; v[0]",
-        "let v: Vec<i64> = [0 - 7]; v.get(0)",
-        "let v = [0 - 7, seven()]; v.get(0)",
-        "let v: Vec<i64> = [-7]; if v.contains(0 - 7) { v.get(0) } else { 0 }",
+        "let mut v: Vec<i64> = [1]; v[0] = 0 - 7; v[0]",
+        "let v: Vec<i64> = [0 - 7]; v[0]",
+        "let v = [0 - 7, seven()]; v[0]",
+        "let v: Vec<i64> = [-7]; if v.contains(0 - 7) { v[0] } else { 0 }",
         "let v: Vec<i64> = [1, 2]; v.fold(0 - 10, |a, x| a + x)",
         "I64.from_bits(U64.from_bits(0 - 7))",
     ] {
@@ -101,7 +101,7 @@ fn an_unsigned_calculation_below_zero_still_faults() {
         "let y: u64 = 0 - 7; 1",
         "let k: u64 = 7; let y: i64 = I64.from_bits(0 - k); y",
         "let mut v: Vec<u64> = [1]; v.push(0 - 7); 1",
-        "let mut m = Map<u64, i64>.new(); m.set(0 - 7, 1); 1",
+        "let mut m = Map<u64, i64>.new(); m[0 - 7] = 1; 1",
     ] {
         let (out, err) = workspace(&program(body), &[], &["run"], 1);
         assert!(

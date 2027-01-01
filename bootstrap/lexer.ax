@@ -84,7 +84,7 @@ fn refuse_at(code: u64, pos: u64, reason: str)
     let mut col: u64 = 1;
     let mut p: u64 = 0;
     while p < pos {
-        if Str.byte_at(text, p) == 10 {
+        if text.byte_at_or(p, 0) == 10 {
             line += 1;
             col = 1;
         } else {
@@ -139,57 +139,57 @@ fn leave()
 fn same_tok(t1: u64, t2: u64) -> bool
     uses { Source, Tokens }
 {
-    Str.slice_eq(Source[0].text, Tokens[t1].start, Tokens[t1].len, Tokens[t2].start, Tokens[t2].len)
+    Source[0].text.slices_eq(Tokens[t1].start, Tokens[t1].start +% Tokens[t1].len, Tokens[t2].start, Tokens[t2].start +% Tokens[t2].len)
 }
 
 fn tok_is(tok: u64, word: str) -> bool
     uses { Source, Tokens }
 {
-    Str.eq_slice(Source[0].text, Tokens[tok].start, Tokens[tok].len, word)
+    Source[0].text.slice_eq(Tokens[tok].start, Tokens[tok].start +% Tokens[tok].len, word)
 }
 
 // A word of Axiom that has no meaning in the subset, so it is no name either.
 fn is_reserved(src: str, start: u64, len: u64) -> bool {
-    let w1 = Str.eq_slice(src, start, len, "struct") || Str.eq_slice(src, start, len, "table") || Str.eq_slice(src, start, len, "durable") || Str.eq_slice(src, start, len, "typestate");
-    let w2 = Str.eq_slice(src, start, len, "enum") || Str.eq_slice(src, start, len, "effect") || Str.eq_slice(src, start, len, "handle") || Str.eq_slice(src, start, len, "with");
-    let w3 = Str.eq_slice(src, start, len, "test") || Str.eq_slice(src, start, len, "extern") || Str.eq_slice(src, start, len, "reactive") || Str.eq_slice(src, start, len, "take");
-    let w4 = Str.eq_slice(src, start, len, "uses") || Str.eq_slice(src, start, len, "fails") || Str.eq_slice(src, start, len, "requires") || Str.eq_slice(src, start, len, "ensures");
-    let w5 = Str.eq_slice(src, start, len, "invariant") || Str.eq_slice(src, start, len, "old") || Str.eq_slice(src, start, len, "for") || Str.eq_slice(src, start, len, "in");
-    let w6 = Str.eq_slice(src, start, len, "break") || Str.eq_slice(src, start, len, "continue") || Str.eq_slice(src, start, len, "match") || Str.eq_slice(src, start, len, "fail");
-    let w7 = Str.eq_slice(src, start, len, "audit") || Str.eq_slice(src, start, len, "declassify") || Str.eq_slice(src, start, len, "sanitize") || Str.eq_slice(src, start, len, "_");
-    let w8 = Str.eq_slice(src, start, len, "import") || Str.eq_slice(src, start, len, "trait") || Str.eq_slice(src, start, len, "impl") || Str.eq_slice(src, start, len, "arena");
+    let w1 = src.slice_eq(start, start +% len, "struct") || src.slice_eq(start, start +% len, "table") || src.slice_eq(start, start +% len, "durable") || src.slice_eq(start, start +% len, "typestate");
+    let w2 = src.slice_eq(start, start +% len, "enum") || src.slice_eq(start, start +% len, "effect") || src.slice_eq(start, start +% len, "handle") || src.slice_eq(start, start +% len, "with");
+    let w3 = src.slice_eq(start, start +% len, "test") || src.slice_eq(start, start +% len, "extern") || src.slice_eq(start, start +% len, "reactive") || src.slice_eq(start, start +% len, "take");
+    let w4 = src.slice_eq(start, start +% len, "uses") || src.slice_eq(start, start +% len, "fails") || src.slice_eq(start, start +% len, "requires") || src.slice_eq(start, start +% len, "ensures");
+    let w5 = src.slice_eq(start, start +% len, "invariant") || src.slice_eq(start, start +% len, "old") || src.slice_eq(start, start +% len, "for") || src.slice_eq(start, start +% len, "in");
+    let w6 = src.slice_eq(start, start +% len, "break") || src.slice_eq(start, start +% len, "continue") || src.slice_eq(start, start +% len, "match") || src.slice_eq(start, start +% len, "fail");
+    let w7 = src.slice_eq(start, start +% len, "audit") || src.slice_eq(start, start +% len, "declassify") || src.slice_eq(start, start +% len, "sanitize") || src.slice_eq(start, start +% len, "_");
+    let w8 = src.slice_eq(start, start +% len, "import") || src.slice_eq(start, start +% len, "trait") || src.slice_eq(start, start +% len, "impl") || src.slice_eq(start, start +% len, "arena");
     w1 || w2 || w3 || w4 || w5 || w6 || w7 || w8
 }
 
 fn classify_word(src: str, start: u64, len: u64) -> u64 {
-    if Str.eq_slice(src, start, len, "module") {
+    if src.slice_eq(start, start +% len, "module") {
         return 1;
     }
-    if Str.eq_slice(src, start, len, "fn") {
+    if src.slice_eq(start, start +% len, "fn") {
         return 2;
     }
-    if Str.eq_slice(src, start, len, "let") {
+    if src.slice_eq(start, start +% len, "let") {
         return 3;
     }
-    if Str.eq_slice(src, start, len, "mut") {
+    if src.slice_eq(start, start +% len, "mut") {
         return 4;
     }
-    if Str.eq_slice(src, start, len, "if") {
+    if src.slice_eq(start, start +% len, "if") {
         return 5;
     }
-    if Str.eq_slice(src, start, len, "else") {
+    if src.slice_eq(start, start +% len, "else") {
         return 6;
     }
-    if Str.eq_slice(src, start, len, "while") {
+    if src.slice_eq(start, start +% len, "while") {
         return 7;
     }
-    if Str.eq_slice(src, start, len, "return") {
+    if src.slice_eq(start, start +% len, "return") {
         return 8;
     }
-    if Str.eq_slice(src, start, len, "true") {
+    if src.slice_eq(start, start +% len, "true") {
         return 9;
     }
-    if Str.eq_slice(src, start, len, "false") {
+    if src.slice_eq(start, start +% len, "false") {
         return 10;
     }
     if is_reserved(src, start, len) {
@@ -282,12 +282,12 @@ fn one_byte_symbol(b: u64) -> u64 {
 fn lex_integer(src: str, st: u64) -> u64
     uses { Source, Tokens, Io, Console, Out }
 {
-    let total = Str.len(src);
+    let total = src.len();
     let mut i = st;
     let mut val: u64 = 0;
-    while i < total && (is_digit(Str.byte_at(src, i)) || Str.byte_at(src, i) == 95) {
-        if Str.byte_at(src, i) != 95 {
-            let d = Str.byte_at(src, i) - 48;
+    while i < total && (is_digit(src.byte_at_or(i, 0)) || src.byte_at_or(i, 0) == 95) {
+        if src.byte_at_or(i, 0) != 95 {
+            let d = src.byte_at_or(i, 0) - 48;
             if val > (18446744073709551615 - d) / 10 {
                 refuse_at(2, st, "the integer does not fit in u64");
             }
@@ -295,7 +295,7 @@ fn lex_integer(src: str, st: u64) -> u64
         }
         i += 1;
     }
-    if i < total && is_ident_start(Str.byte_at(src, i)) {
+    if i < total && is_ident_start(src.byte_at_or(i, 0)) {
         refuse_at(2, st, "only decimal integers are in the subset of this compiler");
     }
     let _t = Tokens.insert(21, st, i - st, val);
@@ -308,26 +308,26 @@ fn lex_source(src: str) -> u64
     Source.clear();
     let _s = Source.insert(src, 0);
     Tokens.clear();
-    let total = Str.len(src);
+    let total = src.len();
     let mut i: u64 = 0;
     while i < total {
-        let b = Str.byte_at(src, i);
+        let b = src.byte_at_or(i, 0);
         let mut next_b: u64 = 0;
         if i + 1 < total {
-            next_b = Str.byte_at(src, i + 1);
+            next_b = src.byte_at_or(i + 1, 0);
         }
         let mut kind: u64 = 0;
         let mut len: u64 = 0;
         if is_space(b) {
             i += 1;
         } else if b == 47 && next_b == 47 {
-            while i < total && Str.byte_at(src, i) != 10 {
+            while i < total && src.byte_at_or(i, 0) != 10 {
                 i += 1;
             }
         } else if is_digit(b) {
             i = lex_integer(src, i);
         } else if is_ident_start(b) {
-            while i + len < total && is_ident_cont(Str.byte_at(src, i + len)) {
+            while i + len < total && is_ident_cont(src.byte_at_or(i + len, 0)) {
                 len += 1;
             }
             kind = classify_word(src, i, len);

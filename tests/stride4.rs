@@ -10,7 +10,7 @@ const SUM: &str = "module stride
     fn sum(v: Vec<u64>, start: u64) -> u64 {
         let mut acc = 0;
         let mut i = start;
-        while i < v.len() { acc +%= v.get(i); i += 3; }
+        while i < v.len() { acc +%= v[i]; i += 3; }
         acc
     }";
 

@@ -39,19 +39,19 @@ fn is_space(b: u64) -> bool
 
 // The prover cannot reason about Str.byte_at or loops. Prove the byte bound
 // at each predicate call in a pure function that accepts any u64.
-fn is_digit_byte(b: u64) -> bool
+pub fn is_digit_byte(b: u64) -> bool
     ensures |ok| { ok == (b >= 48 && b <= 57) }
 {
     b <= 255 && is_digit(b)
 }
 
-fn is_ident_start_byte(b: u64) -> bool
+pub fn is_ident_start_byte(b: u64) -> bool
     ensures |ok| { ok == ((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95) }
 {
     b <= 255 && is_ident_start(b)
 }
 
-fn is_ident_cont_byte(b: u64) -> bool
+pub fn is_ident_cont_byte(b: u64) -> bool
     ensures |ok| {
         ok == ((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95),
     }
@@ -66,24 +66,24 @@ fn is_space_byte(b: u64) -> bool
 }
 
 fn is_comment(text: str, pos: u64) -> bool {
-    Str.byte_at(text, pos) == 47 && Str.byte_at(text, pos + 1) == 47
+    text.byte_at_or(pos, 0) == 47 && text.byte_at_or(pos + 1, 0) == 47
 }
 
 fn skip_line(text: str, from: u64) -> u64 {
     let mut pos = from;
-    while pos < Str.len(text) && Str.byte_at(text, pos) != 10 {
+    while pos < text.len() && text.byte_at_or(pos, 0) != 10 {
         pos += 1;
     }
     pos
 }
 
-fn skip_space(text: str, from: u64) -> u64 {
+pub fn skip_space(text: str, from: u64) -> u64 {
     let mut pos = from;
     let mut more = true;
     while more {
         if is_comment(text, pos) {
             pos = skip_line(text, pos);
-        } else if pos < Str.len(text) && is_space_byte(Str.byte_at(text, pos)) {
+        } else if pos < text.len() && is_space_byte(text.byte_at_or(pos, 0)) {
             pos += 1;
         } else {
             more = false;
@@ -92,10 +92,10 @@ fn skip_space(text: str, from: u64) -> u64 {
     pos
 }
 
-fn skip_name(text: str, from: u64) -> u64 {
+pub fn skip_name(text: str, from: u64) -> u64 {
     let mut pos = from;
-    if is_ident_start_byte(Str.byte_at(text, pos)) {
-        while is_ident_cont_byte(Str.byte_at(text, pos)) {
+    if is_ident_start_byte(text.byte_at_or(pos, 0)) {
+        while is_ident_cont_byte(text.byte_at_or(pos, 0)) {
             pos += 1;
         }
     }
@@ -104,18 +104,18 @@ fn skip_name(text: str, from: u64) -> u64 {
 
 fn skip_semicolon(text: str, from: u64) -> u64 {
     let pos = skip_space(text, from);
-    if Str.byte_at(text, pos) == 59 {
+    if text.byte_at_or(pos, 0) == 59 {
         return pos + 1;
     }
     pos
 }
 
-fn classify_word(text: str, start: u64, len: u64) -> u64
+pub fn classify_word(text: str, start: u64, len: u64) -> u64
     uses { Words }
 {
     let mut i: u64 = 0;
     while i < Words.len() {
-        if Str.eq_slice(text, start, len, Words[i].text) {
+        if text.slice_eq(start, start + len, Words[i].text) {
             return Words[i].kind;
         }
         i += 1;
@@ -127,13 +127,13 @@ fn classify_word(text: str, start: u64, len: u64) -> u64
 fn check_file(file: str, pos: u64)
     uses { State, LoadedMods, Io, Out, Console }
 {
-    let len = Str.len(file);
+    let len = file.len();
     if len == 0 {
         refuse_at(pos, "cannot read this module, or its file is empty");
     }
     let mut i: u64 = 0;
     while i < len {
-        if Str.byte_at(file, i) == 0 {
+        if file.byte_at_or(i, 0) == 0 {
             refuse_at(pos, "the file of this module has a zero byte");
         }
         i += 1;
@@ -153,8 +153,8 @@ fn path_join(dir: str, name: str, suffix: str) -> str
 fn module_dir(path: str) -> str
     uses { Out }
 {
-    let mut n = Str.len(path);
-    while n > 0 && Str.byte_at(path, n - 1) != 47 {
+    let mut n = path.len();
+    while n > 0 && path.byte_at_or(n - 1, 0) != 47 {
         n -= 1;
     }
     Out.reset();
@@ -165,18 +165,18 @@ fn module_dir(path: str) -> str
 // Keep this list in sync with MODULES in src/stdlib/mod.rs. Only these names
 // may fall back to the checkout's sources, relative to the working directory.
 fn builtin_module(name: str) -> bool {
-    let n = Str.len(name);
-    Str.eq_slice(name, 0, n, "std_bytes") || Str.eq_slice(name, 0, n, "std_codec")
-        || Str.eq_slice(name, 0, n, "std_collections") || Str.eq_slice(name, 0, n, "std_compact")
-        || Str.eq_slice(name, 0, n, "std_ffi") || Str.eq_slice(name, 0, n, "std_gguf")
-        || Str.eq_slice(name, 0, n, "std_http") || Str.eq_slice(name, 0, n, "std_json")
-        || Str.eq_slice(name, 0, n, "std_json_value") || Str.eq_slice(name, 0, n, "std_kv")
-        || Str.eq_slice(name, 0, n, "std_math") || Str.eq_slice(name, 0, n, "std_result")
-        || Str.eq_slice(name, 0, n, "std_tokenizer") || Str.eq_slice(name, 0, n, "std_tuple")
+    let n = name.len();
+    name.slice_eq(0, n, "std_bytes") || name.slice_eq(0, n, "std_codec")
+        || name.slice_eq(0, n, "std_collections") || name.slice_eq(0, n, "std_compact")
+        || name.slice_eq(0, n, "std_ffi") || name.slice_eq(0, n, "std_gguf")
+        || name.slice_eq(0, n, "std_http") || name.slice_eq(0, n, "std_json")
+        || name.slice_eq(0, n, "std_json_value") || name.slice_eq(0, n, "std_kv")
+        || name.slice_eq(0, n, "std_math") || name.slice_eq(0, n, "std_result")
+        || name.slice_eq(0, n, "std_tokenizer") || name.slice_eq(0, n, "std_tuple")
 }
 
 // try_module has compared each import of this name with the checkout's file.
-fn library_module(mi: u64) -> bool
+pub fn library_module(mi: u64) -> bool
     uses { State, LoadedMods, Out }
 {
     Out.reset();
@@ -189,7 +189,7 @@ fn library_module(mi: u64) -> bool
 // name = { path = "../other" }
 fn horizontal_space(text: str, from: u64) -> u64 {
     let mut i = from;
-    while Str.byte_at(text, i) == 32 || Str.byte_at(text, i) == 9 || Str.byte_at(text, i) == 13 {
+    while text.byte_at_or(i, 0) == 32 || text.byte_at_or(i, 0) == 9 || text.byte_at_or(i, 0) == 13 {
         i += 1;
     }
     i
@@ -199,10 +199,10 @@ fn dependency_token(text: str, from: u64, token: str, child: u64) -> u64
     uses { State, LoadedMods, Io, Out, Console }
 {
     let i = horizontal_space(text, from);
-    if !Str.eq_slice(text, i, Str.len(token), token) {
+    if !text.slice_eq(i, i + token.len(), token) {
         refuse_at(child, "expected a local dependency of the form name = { path = \"dir\" }");
     }
-    horizontal_space(text, i + Str.len(token))
+    horizontal_space(text, i + token.len())
 }
 
 fn dependency_path(dir: str, text: str, key: u64, end: u64, child: u64) -> str
@@ -212,18 +212,18 @@ fn dependency_path(dir: str, text: str, key: u64, end: u64, child: u64) -> str
     let open = dependency_token(text, eq, "{", child);
     let field = dependency_token(text, open, "path", child);
     let quote = dependency_token(text, field, "=", child);
-    if Str.byte_at(text, quote) != 34 {
+    if text.byte_at_or(quote, 0) != 34 {
         refuse_at(child, "expected a quoted relative dependency path");
     }
     let first = quote + 1;
     let mut i = first;
-    if Str.eq_slice(text, i, 2, "./") { i += 2; }
-    while Str.eq_slice(text, i, 3, "../") {
+    if text.slice_eq(i, i + 2, "./") { i += 2; }
+    while text.slice_eq(i, i + 3, "../") {
         i += 3;
     }
     let mut part = i;
-    while i < end && Str.byte_at(text, i) != 34 {
-        let c = Str.byte_at(text, i);
+    while i < end && text.byte_at_or(i, 0) != 34 {
+        let c = text.byte_at_or(i, 0);
         if c == 47 && i > part {
             part = i + 1;
         } else if !is_ident_cont_byte(c) && c != 45 {
@@ -235,7 +235,7 @@ fn dependency_path(dir: str, text: str, key: u64, end: u64, child: u64) -> str
         refuse_at(child, "invalid dependency path");
     }
     let tail = dependency_token(text, i + 1, "}", child);
-    if tail < end && Str.byte_at(text, tail) != 35 {
+    if tail < end && text.byte_at_or(tail, 0) != 35 {
         refuse_at(child, "unexpected text after dependency");
     }
     Out.reset();
@@ -251,31 +251,31 @@ fn dependency_dir(dir: str, text: str, name: str, child: u64) -> str
     let mut deps = false;
     let mut root = "";
     let mut line: u64 = 0;
-    while line < Str.len(text) {
+    while line < text.len() {
         let start = horizontal_space(text, line);
         let end = skip_line(text, start);
-        let b = Str.byte_at(text, start);
+        let b = text.byte_at_or(start, 0);
         // A line inside a multiline string could look like a dependency.
         let mut i = start;
         while i < end && b != 35 {
-            let c = Str.byte_at(text, i);
-            if (c == 34 || c == 39) && Str.byte_at(text, i + 1) == c && Str.byte_at(text, i + 2) == c {
+            let c = text.byte_at_or(i, 0);
+            if (c == 34 || c == 39) && text.byte_at_or(i + 1, 0) == c && text.byte_at_or(i + 2, 0) == c {
                 refuse_at(child, "multiline strings are outside the dependency manifest subset");
             }
             i += 1;
         }
         if b == 91 {
-            deps = Str.eq_slice(text, start, 14, "[dependencies]");
+            deps = text.slice_eq(start, start + 14, "[dependencies]");
             if deps {
                 let tail = horizontal_space(text, start + 14);
-                if tail < end && Str.byte_at(text, tail) != 35 {
+                if tail < end && text.byte_at_or(tail, 0) != 35 {
                     refuse_at(child, "invalid dependency section");
                 }
             }
         } else if deps && start < end && b != 35 {
             let key = skip_name(text, start);
-            if Str.eq_slice(text, start, key - start, name) {
-                if Str.len(root) > 0 {
+            if text.slice_eq(start, key, name) {
+                if root.len() > 0 {
                     refuse_at(child, "duplicate dependency in axiom.toml");
                 }
                 root = dependency_path(dir, text, key, end, child);
@@ -286,8 +286,8 @@ fn dependency_dir(dir: str, text: str, name: str, child: u64) -> str
     root
 }
 
-fn same_text(a: str, b: str) -> bool {
-    Str.eq_slice(a, 0, Str.len(a), b)
+pub fn same_text(a: str, b: str) -> bool {
+    a.slice_eq(0, a.len(), b)
 }
 
 fn mark_import(mi: u64, target: u64)
@@ -296,8 +296,8 @@ fn mark_import(mi: u64, target: u64)
     let marks = LoadedMods[mi].imports;
     Out.reset();
     let mut i: u64 = 0;
-    while i < Str.len(marks) || i <= target {
-        if i == target || Str.byte_at(marks, i) == 49 {
+    while i < marks.len() || i <= target {
+        if i == target || marks.byte_at_or(i, 0) == 49 {
             Out.str("1");
         } else {
             Out.str("0");
@@ -310,25 +310,25 @@ fn mark_import(mi: u64, target: u64)
 // Stage-0 links these library modules by the names of their items, so what
 // they export needs no import. Keep the list in sync with auto_modules in
 // src/stdlib/mod.rs.
-fn linked_module(mi: u64) -> bool
+pub fn linked_module(mi: u64) -> bool
     uses { State, LoadedMods }
 {
     let text = State[0].text;
     let at = LoadedMods[mi].name_start;
     let n = LoadedMods[mi].name_len;
-    Str.eq_slice(LoadedMods[mi].path, 0, 11, "src/stdlib/")
-        && (Str.eq_slice(text, at, n, "std_ffi") || Str.eq_slice(text, at, n, "std_bytes")
-            || Str.eq_slice(text, at, n, "std_json") || Str.eq_slice(text, at, n, "std_http")
-            || Str.eq_slice(text, at, n, "std_gguf") || Str.eq_slice(text, at, n, "std_kv")
-            || Str.eq_slice(text, at, n, "std_tokenizer") || Str.eq_slice(text, at, n, "std_result")
-            || Str.eq_slice(text, at, n, "std_compact") || Str.eq_slice(text, at, n, "std_tuple"))
+    LoadedMods[mi].path.slice_eq(0, 11, "src/stdlib/")
+        && (text.slice_eq(at, at + n, "std_ffi") || text.slice_eq(at, at + n, "std_bytes")
+            || text.slice_eq(at, at + n, "std_json") || text.slice_eq(at, at + n, "std_http")
+            || text.slice_eq(at, at + n, "std_gguf") || text.slice_eq(at, at + n, "std_kv")
+            || text.slice_eq(at, at + n, "std_tokenizer") || text.slice_eq(at, at + n, "std_result")
+            || text.slice_eq(at, at + n, "std_compact") || text.slice_eq(at, at + n, "std_tuple"))
 }
 
 // Only direct imports count, as in Stage-0.
-fn imports_module(mi: u64, owner: u64) -> bool
+pub fn imports_module(mi: u64, owner: u64) -> bool
     uses { LoadedMods }
 {
-    Str.byte_at(LoadedMods[mi].imports, owner) == 49
+    LoadedMods[mi].imports.byte_at_or(owner, 0) == 49
 }
 
 // Returns 1 + the module, or 0 without such a file. Check the resolved file, not the
@@ -345,7 +345,7 @@ fn try_module(path: str, child: u64) -> u64
         i += 1;
     }
     let file = Io.read_file(path);
-    if Str.len(file) == 0 { return 0; }
+    if file.len() == 0 { return 0; }
     check_file(file, child);
     Out.reset();
     Out.str(State[0].text);
@@ -372,20 +372,20 @@ fn resolve_import(dir: str, first: str, rest: str, child: u64) -> u64
     uses { State, Words, LoadedMods, Io, Out, Console }
 {
     let mut name = first;
-    if Str.len(rest) > 0 {
+    if rest.len() > 0 {
         name = path_join(first, "/", rest);
     }
     let near = module_in(dir, name, child);
     if near != 0 { return near; }
     let manifest = Io.read_file(path_join(dir, "axiom.toml", ""));
-    if Str.len(manifest) > 0 {
+    if manifest.len() > 0 {
         let source = module_in(path_join(dir, "src/", ""), name, child);
         if source != 0 { return source; }
         let root = dependency_dir(dir, manifest, first, child);
-        if Str.len(root) > 0 {
+        if root.len() > 0 {
             // The first part names the dependency. Alone, it is also the module.
             let mut inner = first;
-            if Str.len(rest) > 0 {
+            if rest.len() > 0 {
                 inner = rest;
             }
             let nested = module_in(path_join(root, "src/", ""), inner, child);
@@ -410,17 +410,17 @@ fn read_head(mi: u64, file: str)
     let mut keyword = skip_space(State[0].text, LoadedMods[mi].start);
     LoadedMods[mi].head = keyword;
     let mut end = skip_name(State[0].text, keyword);
-    if Str.eq_slice(State[0].text, keyword, end - keyword, "pure") {
+    if State[0].text.slice_eq(keyword, end, "pure") {
         LoadedMods[mi].is_pure = true;
         keyword = skip_space(State[0].text, end);
         end = skip_name(State[0].text, keyword);
     }
-    if !Str.eq_slice(State[0].text, keyword, end - keyword, "module") {
+    if !State[0].text.slice_eq(keyword, end, "module") {
         refuse_at(keyword, "expected `module <name>`");
     }
     let name = skip_space(State[0].text, end);
     while LoadedMods[mi].is_pure && end < name {
-        if Str.byte_at(State[0].text, end) == 10 {
+        if State[0].text.byte_at_or(end, 0) == 10 {
             refuse_at(name, "expected module name on the same line as `module`");
         }
         end += 1;
@@ -432,7 +432,7 @@ fn read_head(mi: u64, file: str)
     let len = end - name;
     let mut i: u64 = 0;
     while i < mi {
-        if Str.slice_eq(State[0].text, name, len, LoadedMods[i].name_start, LoadedMods[i].name_len) {
+        if State[0].text.slices_eq(name, name + len, LoadedMods[i].name_start, LoadedMods[i].name_start + LoadedMods[i].name_len) {
             refuse_at(name, "this module has two files");
         }
         i += 1;
@@ -454,7 +454,7 @@ fn read_head(mi: u64, file: str)
 fn add_import(mi: u64, name: str, target: u64, child: u64)
     uses { State, LoadedMods, Imports, Io, Out, Console }
 {
-    let own = Str.eq_slice(State[0].text, LoadedMods[mi].name_start, LoadedMods[mi].name_len, name);
+    let own = State[0].text.slice_eq(LoadedMods[mi].name_start, LoadedMods[mi].name_start + LoadedMods[mi].name_len, name);
     if own && target != mi {
         refuse_at(child, "this import has the name of its own module");
     }
@@ -499,7 +499,7 @@ fn load_imports(mi: u64)
 
     // Stage-0 links std_json by reference. This module uses its helpers without
     // an import, so load it here.
-    if Str.eq_slice(State[0].text, name, end - name, "std_json_value") {
+    if State[0].text.slice_eq(name, end, "std_json_value") {
         let json = try_module("src/stdlib/std_json.ax", name);
         if json == 0 {
             refuse_at(name, "cannot read src/stdlib/std_json.ax, which this module uses");
@@ -511,7 +511,7 @@ fn load_imports(mi: u64)
     let dir = module_dir(LoadedMods[mi].path);
     let mut pos = skip_space(text, skip_semicolon(text, end));
     end = skip_name(text, pos);
-    while Str.eq_slice(text, pos, end - pos, "import") {
+    while text.slice_eq(pos, end, "import") {
         let child = skip_space(text, end);
         end = import_word(text, child);
         let first = copy_text(text, child, end);
@@ -519,11 +519,11 @@ fn load_imports(mi: u64)
         let mut rest = "";
         let mut short = first;
         let mut next = skip_space(text, end);
-        while Str.eq_slice(text, next, 2, "::") {
+        while text.slice_eq(next, next + 2, "::") {
             let part = skip_space(text, next + 2);
             end = import_word(text, part);
             short = copy_text(text, part, end);
-            if Str.len(rest) > 0 {
+            if rest.len() > 0 {
                 rest = path_join(rest, "/", short);
             } else {
                 rest = short;
@@ -531,13 +531,13 @@ fn load_imports(mi: u64)
             full = path_join(full, "::", short);
             next = skip_space(text, end);
         }
-        if Str.eq_slice(text, next, skip_name(text, next) - next, "as") {
+        if text.slice_eq(next, skip_name(text, next), "as") {
             let alias = skip_space(text, next + 2);
             end = import_word(text, alias);
             short = copy_text(text, alias, end);
             next = skip_space(text, end);
         }
-        let after = Str.byte_at(text, next);
+        let after = text.byte_at_or(next, 0);
         if after != 0 && after != 59 && after != 64 && !is_ident_start_byte(after) {
             refuse_at(next, "expected the end of the `import`");
         }
@@ -558,23 +558,23 @@ fn names_http(text: str) -> bool {
     let mut found = false;
     let mut declares = false;
     let mut pos = skip_space(text, 0);
-    while pos < Str.len(text) {
+    while pos < text.len() {
         let start = pos;
         pos = skip_name(text, start);
         if pos > start {
-            if Str.eq_slice(text, start, pos - start, "HttpRouter")
-                || (Str.eq_slice(text, start, pos - start, "Http") && Str.byte_at(text, pos) == 46) {
+            if text.slice_eq(start, pos, "HttpRouter")
+                || (text.slice_eq(start, pos, "Http") && text.byte_at_or(pos, 0) == 46) {
                 found = true;
-            } else if Str.eq_slice(text, start, pos - start, "struct") {
+            } else if text.slice_eq(start, pos, "struct") {
                 let name = skip_space(text, pos);
-                if Str.eq_slice(text, name, skip_name(text, name) - name, "HttpRouter") {
+                if text.slice_eq(name, skip_name(text, name), "HttpRouter") {
                     declares = true;
                 }
             }
-        } else if Str.byte_at(text, pos) == 34 {
+        } else if text.byte_at_or(pos, 0) == 34 {
             pos += 1;
-            while pos < Str.len(text) && Str.byte_at(text, pos) != 34 {
-                if Str.byte_at(text, pos) == 92 {
+            while pos < text.len() && text.byte_at_or(pos, 0) != 34 {
+                if text.byte_at_or(pos, 0) == 92 {
                     pos += 1;
                 }
                 pos += 1;
@@ -594,7 +594,7 @@ fn link_http()
     let path = "src/stdlib/std_http.ax";
     let mut i: u64 = 0;
     while i < LoadedMods.len() {
-        if Str.eq_slice(State[0].text, LoadedMods[i].name_start, LoadedMods[i].name_len, "std_http") {
+        if State[0].text.slice_eq(LoadedMods[i].name_start, LoadedMods[i].name_start + LoadedMods[i].name_len, "std_http") {
             return;
         }
         i += 1;
@@ -607,14 +607,14 @@ fn link_http()
     mark_import(0, http - 1);
 }
 
-fn load_workspace(entry_path: str)
+pub fn load_workspace(entry_path: str)
     uses { State, Words, LoadedMods, Imports, Io, Out, Console }
 {
     LoadedMods.clear();
     Imports.clear();
     let _m = LoadedMods.insert(0, 0, 0, 0, false, entry_path, false, "", 0);
     let file = Io.read_file(entry_path);
-    if Str.len(file) == 0 {
+    if file.len() == 0 {
         Console.print("[axiomc-self] error: cannot read input", entry_path);
         Io.exit(1);
     }

@@ -2,6 +2,8 @@ use super::{Item, SsaLowering, SsaType, X86Emitter};
 use crate::codegen_ssa_x86_64::emit_ssa_fn_x86_64_obj;
 use crate::parser::parse_module;
 
+/// Checks the code of one function. It calls the built-in operations themselves, which the methods of
+/// a program become.
 fn check_object(function: &str, symbols: &[&str], instructions: &[&[u8]]) {
     let module = parse_module(&format!("module probe\n{function}")).unwrap();
     let Item::Fn(f) = &module.items[0] else {
@@ -92,17 +94,17 @@ fn jit_map_get_distinguishes_keys_with_the_same_low_word_and_tag() {
     let module = parse_module(
         "module collision
         fn main() -> u64 {
-            let mut m = Map.new();
+            let mut m = Map<u64, u64>.new();
             let key = 18266495909888;
-            m.set(0, 42);
-            let missing = m.get(key);
-            m.set(key, 11);
-            let collision = m.get(key);
-            for i in 1..256 { m.set(i, i + 1); }
-            m.set(key, 99);
-            let mut sum = missing + collision + m.get(key);
-            for i in 0..256 { sum += m.get(i); }
-            sum + m.get(5000)
+            m[0] = 42;
+            let missing = m.get_or(key, 0);
+            m[key] = 11;
+            let collision = m.get_or(key, 0);
+            for i in 1..256 { m[i] = i + 1; }
+            m[key] = 99;
+            let mut sum = missing + collision + m.get_or(key, 0);
+            for i in 0..256 { sum += m.get_or(i, 0); }
+            sum + m.get_or(5000, 0)
         }",
     )
     .unwrap();

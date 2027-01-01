@@ -163,13 +163,13 @@ enum Mode {
 }
 
 fn identity<T>(x: T) -> T {
-    return x;
+    x
 }
 
 fn apply_scale(x: u64) -> u64
     uses { Scale }
 {
-    return Scale.factor(x);
+    Scale.factor(x)
 }
 
 @memo
@@ -177,7 +177,7 @@ fn fib_memo(n: u64) -> u64 {
     if n < 2 {
         return n;
     }
-    return fib_memo(n - 1) + fib_memo(n - 2);
+    fib_memo(n - 1) + fib_memo(n - 2)
 }
 
 fn sum_billion(n: u64) -> u64 {
@@ -187,14 +187,14 @@ fn sum_billion(n: u64) -> u64 {
         acc += i;
         i += 1;
     }
-    return acc;
+    acc
 }
 
 fn tco_sum(n: u64, acc: u64) -> u64 {
     if n == 0 {
         return acc;
     }
-    return tco_sum(n - 1, acc + n);
+    tco_sum(n - 1, acc + n)
 }
 
 fn main() -> u64 {
@@ -211,7 +211,7 @@ fn main() -> u64 {
     let g = identity(scaled + bonus);
     let bw: u64 = ((64 << 2) ^ 15) & 255;
     let t = tco_sum(100000, 0);
-    return f80 + sb + t + g + bw;
+    f80 + sb + t + g + bw
 }
 "#;
     let m = parse_module(src).expect("parse fast_arm64_e2e");
@@ -713,7 +713,7 @@ fn splitmix64(n: u64, seed: u64) -> u64 {
         z = (z ^ (z >> 30)) *% 13787848793156543929;
         z = (z ^ (z >> 27)) *% 10723151780598845931;
         h = z ^ (z >> 31);
-        i = i + 1;
+        i += 1;
     }
     h
 }
@@ -769,17 +769,17 @@ fn crc32_ieee(n: u64) -> u64 {
     let mut i: u64 = 0;
     while i < n {
         let b: u64 = ((i * 131 + 17) ^ (i >> 3)) & 255;
-        crc = crc ^ b;
+        crc ^= b;
         let mut bit: u64 = 0;
         while bit < 8 {
             if (crc & 1) != 0 {
                 crc = (crc >> 1) ^ 3988292384;
             } else {
-                crc = crc >> 1;
+                crc >>= 1;
             }
-            bit = bit + 1;
+            bit += 1;
         }
-        i = i + 1;
+        i += 1;
     }
     crc ^ 4294967295
 }
@@ -791,9 +791,9 @@ fn crc_highbits_sound(seed: u64) -> u64 {
         if (crc & 1) != 0 {
             crc = (crc >> 1) ^ 3988292384;
         } else {
-            crc = crc >> 1;
+            crc >>= 1;
         }
-        bit = bit + 1;
+        bit += 1;
     }
     crc
 }

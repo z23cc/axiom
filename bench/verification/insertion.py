@@ -31,13 +31,13 @@ def replace(source, old, new):
 
 
 def variant(source, op, ranks, rename=False):
-    source = replace(source, "v.get(j - 1) > v.get(j)", f"v.get(j - 1) {op} v.get(j)")
+    source = replace(source, "v[j - 1] > v[j]", f"v[j - 1] {op} v[j]")
     if ranks in ("outer", "both"):
         source = replace(
             source, "while i < v.len()", "while i < v.len() decreases { v.len() - i }"
         )
     if ranks in ("inner", "both"):
-        source = replace(source, "v.get(j) {", "v.get(j) decreases { j } {")
+        source = replace(source, "v[j] {", "v[j] decreases { j } {")
     if rename:
         names = {"i": "end", "j": "pos", "t": "saved"}
         source = re.sub(r"\b[ijt]\b", lambda m: names[m[0]], source)
@@ -59,20 +59,20 @@ def cases():
         ("wrong_cursor", "mut j = i", "mut j = 0"),
         ("unguarded", "j > 0 && ", ""),
         ("skip_first", "j > 0 && ", "j > 1 && "),
-        ("wrong_comparison", "> v.get(j)", "!= v.get(j)"),
-        ("wrong_neighbor", "v.get(j - 1) >", "v.get(i) >"),
-        ("lost_element", "let t = v.get(j - 1)", "let t = v.get(j)"),
-        ("wrong_destination", "v.set(j, t)", "v.set(i, t)"),
+        ("wrong_comparison", "> v[j]", "!= v[j]"),
+        ("wrong_neighbor", "v[j - 1] >", "v[i] >"),
+        ("lost_element", "let t = v[j - 1]", "let t = v[j]"),
+        ("wrong_destination", "v[j] = t", "v[i] = t"),
         ("stuck_inner", "j -= 1", "j -= 0"),
         ("skip_outer", "i += 1", "i += 2"),
-        ("wrong_inner_rank", "v.get(j) {", "v.get(j) decreases { i } {"),
+        ("wrong_inner_rank", "v[j] {", "v[j] decreases { i } {"),
         ("wrong_outer_rank", "i < v.len() {", "i < v.len() decreases { i } {"),
         (
             "extra_invariant",
             "i < v.len() {",
             "i < v.len() invariant { i <= v.len() } {",
         ),
-        ("extra_write", "i += 1;", "v.set(i, 0); i += 1;"),
+        ("extra_write", "i += 1;", "v[i] = 0; i += 1;"),
     ):
         yield name, replace(source, old, new), None
     yield "shadow_index", re.sub(r"\bt\b", "i", source), None
@@ -81,12 +81,11 @@ def cases():
 def sample_main(order):
     lines = ["", "fn main() -> u64 {"]
     for i, values in enumerate(SAMPLES, 1):
-        lines.append(f"    let mut a{i} = Vec.new();")
-        lines.extend(f"    a{i}.push({v});" for v in values)
+        lines.append(f"    let a{i}: Vec<u64> = {list(values)};")
         lines.append(f"    let b{i} = sort(take a{i});")
         lines.append(f"    if b{i}.len() != {len(values)} {{ return {i}; }}")
         for j, value in enumerate(sorted(values, reverse=order == "descending")):
-            lines.append(f"    if b{i}.get({j}) != {value} {{ return {i}; }}")
+            lines.append(f"    if b{i}[{j}] != {value} {{ return {i}; }}")
     return "\n".join(lines + ["    0", "}", ""])
 
 

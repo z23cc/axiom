@@ -30,10 +30,15 @@ type for an unspecified vector or a key type for an unsupported map.
 
 ## Old spellings
 
-`axiom check --json` lists spellings that a newer one replaces in
-`syntax_warnings`, which is absent when there are none. Each has a stable
-`SYNTAX_...` code, its file and place, and a `quick_fix` unless the change
-has to be made by hand. `axiom explain <code>` describes a rule.
+A spelling that a newer one replaces with the same meaning is an error for
+every command that loads a program from a file or from a given source. The
+diagnostic has a stable `SYNTAX_...` code, the file and the place, a
+`quick_fix`, and the number of further places. `axiom explain <code>`
+describes a rule.
+
+An old spelling without a mechanical edit is no error, for example if the
+type of a value is not known. `axiom check --json` lists these in
+`syntax_warnings`, which is absent when there are none.
 
 `axiom fix <file.ax|dir> --syntax` applies these fixes until none is left.
 Every edit keeps the comments and the layout. Most keep the syntax tree,
@@ -47,10 +52,11 @@ Some rules need the type of a value: `m.get(k)` of a `Map` becomes
 `m.get_or(k, 0)`, with the zero value of its type. Without the type, or if
 an operand with a call would run in another order, the place is listed.
 
-A folder also gives its `.rs`, `.sh` and `.md` files: the programs in Rust
-string literals, which can be templates for `format!`, in here-documents
-and in `axiom` code blocks. The
-value of a placeholder is unknown, so nothing next to one changes. Programs
+A folder also gives its `.ax.in`, `.rs`, `.sh` and `.md` files. A `.ax.in`
+is a whole program that a script copies next to its imports, so the types of
+those are unknown. In the others, the programs are in Rust string literals,
+which can be templates for `format!`, in here-documents and in `axiom` code
+blocks. The value of a placeholder is unknown, so nothing next to one changes. Programs
 that do not parse are listed and stay. Run `cargo fmt` afterwards.
 
 `bench/selfhost/respelled.py` compares the LLVM IR, the runs and the proofs

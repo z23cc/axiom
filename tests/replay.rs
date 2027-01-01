@@ -300,8 +300,8 @@ fn used_up_steps_are_inconclusive_and_never_a_failure() {
                  while i < {rounds} {{ i += 1; }}
                  i
              }}
-             test short {{ assert(true); }}
-             test long {{ assert(count(7) == {rounds}); }}"
+             test \"short\" {{ assert(true); }}
+             test \"long\" {{ assert(count(7) == {rounds}); }}"
         )
     };
     // A round takes 6 steps. Two calls use more than 10,000,000 steps, but none does alone.
@@ -339,7 +339,7 @@ fn sim_makes_correct_functions_inputs_that_a_program_can_build() {
         type One = u64 where self == 1;
         enum Shape { Circle { r: u64 }, Empty }
         struct Host { port: Port }
-        fn vector(x: Vec<u64>, s: str) -> u64 ensures |r| { r == x.len() + Str.len(s) } { x.len() + Str.len(s) }
+        fn vector(x: Vec<u64>, s: str) -> u64 ensures |r| { r == x.len() + s.len() } { x.len() + s.len() }
         fn map(x: Map<u64, u64>) -> u64 ensures |r| { r == x.len() } { x.len() }
         fn shape(x: Shape) -> u64 ensures |r| { r < 2 } { match x { Shape.Circle as c => 1, Shape.Empty => 0 } }
         fn option(x: Option<u64>) -> u64 ensures |r| { r == x.unwrap_or(0) } { x.unwrap_or(0) }
@@ -349,7 +349,7 @@ fn sim_makes_correct_functions_inputs_that_a_program_can_build() {
         fn field(x: Host) -> bool ensures |r| { r } { port(x.port) }
         fn payload(x: Option<Port>) -> bool ensures |r| { r } { port(x.unwrap_or(1)) }
         fn elements(x: Vec<Port>) -> bool ensures |r| { r } {
-            for i in 0..x.len() { if !port(x.get(i)) { return false; } }
+            for i in 0..x.len() { if !port(x[i]) { return false; } }
             true
         }
         fn keys(x: Map<Port, u64>) -> bool ensures |r| { r } { !x.has(0) }
@@ -404,12 +404,9 @@ fn simplified_inputs_meet_the_predicates_of_their_types() {
 #[test]
 fn signed_elements_of_a_vector_argument_keep_their_sign() {
     for (param, body) in [
-        (
-            "Vec<i64>",
-            "x.len() == 0 || x.get(0) <= 9223372036854775807",
-        ),
-        ("Vec<Cold>", "x.len() == 0 || x.get(0) < 0"),
-        ("Log", "x.v.len() == 0 || x.v.get(0) <= 9223372036854775807"),
+        ("Vec<i64>", "x.len() == 0 || x[0] <= 9223372036854775807"),
+        ("Vec<Cold>", "x.len() == 0 || x[0] < 0"),
+        ("Log", "x.v.len() == 0 || x.v[0] <= 9223372036854775807"),
     ] {
         let source = format!(
             "module signed

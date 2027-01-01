@@ -251,7 +251,7 @@ const OK: &str = "HTTP/1.1 200 OK";
 const ORDINARY: &str = "module m\nfn main() -> u64 { 42 }";
 const PRINTS: &str = "module m\nfn main() -> u64 uses { Console } { Console.print(\"it ran\"); 0 }";
 const ENDLESS_LOOP: &str =
-    "module m\nfn main() -> u64 { let mut i: u64 = 1; while i > 0 { i = i | 1; } i }";
+    "module m\nfn main() -> u64 { let mut i: u64 = 1; while i > 0 { i |= 1; } i }";
 const STOPPED: &str = "the program was stopped after 3 s";
 
 #[test]
@@ -345,7 +345,7 @@ fn each_of_the_two_measured_runs_has_a_time_limit_of_its_own() {
 fn main() -> u64 uses { Clock } {
     let start = Clock.elapsed_us();
     let mut i: u64 = 0;
-    while Clock.elapsed_us() - start < 1700000 { i = i +% 1; }
+    while Clock.elapsed_us() - start < 1700000 { i +%= 1; }
     7
 }";
     let mut mcp = Mcp::start();

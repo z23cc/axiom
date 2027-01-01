@@ -21,7 +21,7 @@ fn all_give(fns: &str, cases: &[(&str, u64, u64)]) {
         .collect();
     let checks: String = (cases.iter().enumerate())
         .map(|(nth, (_, n, value))| {
-            format!("if case_{nth}({n}) != {value} {{ return {nth}000; }}\n")
+            format!("if case_{nth}({n}) != {value} {{ return 1{nth}000; }}\n")
         })
         .collect();
     let source = format!("module m\n{fns}\n{bodies}fn main() -> u64 {{ {checks} 7 }}");
@@ -64,7 +64,7 @@ fn a_loop_adds_the_values_that_its_variable_has_there() {
                         hash = (hash * 31 + sum * 100 + i) % 1_000_003;
                     }
                     checks += &format!(
-                        "h = 0; for n in 0..12 {{ h = (h * 31 + f{nth}(n)) % 1000003; }} if h != {hash} {{ return {nth}000; }}\n"
+                        "h = 0; for n in 0..12 {{ h = (h * 31 + f{nth}(n)) % 1000003; }} if h != {hash} {{ return 1{nth}000; }}\n"
                     );
                     expected += usize::from(step == 1 || is_line);
                 }

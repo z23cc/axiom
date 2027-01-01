@@ -34,7 +34,7 @@ fn distinct_impls_keep_all_their_methods() {
         );
     }
     let source = "module main
-        import shapes
+        import shapes;
         impl S { fn b(self) -> u64 { 2 } }
         fn main() -> u64 { let s = new S { v: 1 }; s.a() * 10 + s.b() }";
     let (out, _) = workspace(source, &[("shapes.ax", SHAPES)], &["run"], 0);
@@ -81,7 +81,7 @@ fn overlapping_impls_and_duplicate_methods_are_rejected() {
         ("impl Tr for S { fn m(self) -> u64 { 1 } } impl Tr for S { fn m(self) -> u64 { 2 } }
           fn main() -> u64 { let a = new S { v: 1 }; a.m() }", "DUPLICATE_IMPL"),
         ("impl<T> Tr for Box<Vec<T>> { fn m(self) -> u64 { 1 } } impl<T> Tr for Box<T> { fn m(self) -> u64 { 2 } }
-          fn main() -> u64 { let a = new Box<u64> { v: 1 }; let b = new Box<Vec<str>> { v: Vec<str>.new() }; a.m() *10 + b.m() }", "DUPLICATE_IMPL"),
+          fn main() -> u64 { let a = new Box<u64> { v: 1 }; let b = new Box<Vec<str>> { v: [] }; a.m() *10 + b.m() }", "DUPLICATE_IMPL"),
         ("impl Tr for S { fn m(self) -> u64 { 1 } } impl Tm for S { fn m(self) -> u64 { 2 } }
           fn main() -> u64 { let a = new S { v: 1 }; a.m() }", "DUPLICATE_METHOD"),
         ("impl S { fn a(self) -> u64 { 1 } } impl S { fn a(self) -> u64 { 2 } }
@@ -100,7 +100,7 @@ fn overlapping_impls_and_duplicate_methods_are_rejected() {
         assert!(out.contains(&format!("[{code}]")), "{items}\n{out}");
     }
     let source = "module main2
-        import shapes
+        import shapes;
         impl S { fn a(self) -> u64 { 2 } }
         impl Tr for S { fn m(self) -> u64 { 1 } }
         fn main() -> u64 { let s = new S { v: 1 }; s.a() * 10 }";

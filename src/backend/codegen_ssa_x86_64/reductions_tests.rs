@@ -96,7 +96,7 @@ fn arena_fused_iterator_uses_sse2() {
             for p in 0..4 {
                 let s = v.filter(|x| x % 2 == 0).map(|x| x * 3 + 1)
                          .fold(0, |acc, y| acc +% y);
-                total = total +% s;
+                total +%= s;
             }
             total
         }",
@@ -125,7 +125,7 @@ fn index_dependent_sum_stays_scalar() {
             let mut v = Vec.with_capacity(n);
             for i in 0..n { v.push(i); }
             let mut a = 7;
-            for i in 0..n { a = a +% (v.get_unchecked(i) +% i); }
+            for i in 0..n { a +%= (v.get_unchecked(i) +% i); }
             a
         }",
         false,
@@ -141,7 +141,7 @@ fn floating_point_accumulator_stays_scalar() {
             for i in 0..n { v.push(i); }
             let mut a = 0.0;
             for i in 0..n {
-                if v.get_unchecked(i) == 8 { a = a + 0.25; }
+                if v.get_unchecked(i) == 8 { a += 0.25; }
             }
             a
         }",

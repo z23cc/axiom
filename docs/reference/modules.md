@@ -14,9 +14,7 @@ Save this as `quota.ax`. The first line names the module. Inside it,
 module quota
 
 pub fn grant(requested: u64, available: u64) -> u64
-    ensures |n| { n <= requested }
-    ensures |n| { n <= available }
-    ensures |n| { n == requested || n == available }
+    ensures |n| { n <= requested, n <= available, n == requested || n == available }
 {
     if requested < available { requested } else { available }
 }

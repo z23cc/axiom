@@ -11,7 +11,7 @@ const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
 const FNS: &str = r#"
 struct P { v: Vec<u64>, n: u64 }
 enum O { Has { v: Vec<u64> }, No }
-fn mk(i: u64) -> Vec<u64> { let mut v = Vec.new(); v.push(i); v.push(i + 1); v }
+fn mk(i: u64) -> Vec<u64> { let mut v: Vec<u64> = []; v.push(i); v.push(i + 1); v }
 fn eat(take v: Vec<u64>) -> u64 { v.len() }
 fn len(v: Vec<u64>) -> u64 { v.len() }
 fn opt(i: u64) -> O { if i == 1 { O.No } else { new O.Has { v: mk(i) } } }
@@ -30,8 +30,8 @@ fn no_leaks(cases: &[(&str, u64)]) -> String {
         .map(|(nth, (_, value))| {
             format!(
                 "let live_{nth} = Mem.live_allocs(); let got_{nth} = case_{nth}();
-                 if got_{nth} != {value} {{ return {nth}000000 + got_{nth}; }}
-                 if Mem.live_allocs() != live_{nth} {{ return {nth}999999; }}\n"
+                 if got_{nth} != {value} {{ return 1{nth}000000 + got_{nth}; }}
+                 if Mem.live_allocs() != live_{nth} {{ return 1{nth}999999; }}\n"
             )
         })
         .collect();
@@ -81,7 +81,7 @@ fn an_exit_frees_what_the_body_of_the_loop_has_made() {
             5,
         ),
         (
-            "for i in 0..10 { let v = [\"a\", \"bcd\"]; if i == 7 { break; } if i > 1 { continue; } s += Str.len(v[1]); }",
+            "for i in 0..10 { let v = [\"a\", \"bcd\"]; if i == 7 { break; } if i > 1 { continue; } s += v[1].len(); }",
             6,
         ),
         (
@@ -89,11 +89,11 @@ fn an_exit_frees_what_the_body_of_the_loop_has_made() {
             12,
         ),
         (
-            "for i in 0..10 { let mut k = Map.new(); k.set(i, 2); if i == 3 { continue; } s += k.get(i); }",
+            "for i in 0..10 { let mut k = Map<u64, u64>.new(); k[i] = 2; if i == 3 { continue; } s += k.get_or(i, 0); }",
             18,
         ),
         (
-            "for i in 0..10 { let mut b = StrBuf.new(); b.push_str(\"ab\"); if i == 3 { continue; } s += Str.len(b.as_str()); }",
+            "for i in 0..10 { let mut b = StrBuf.new(); b.push_str(\"ab\"); if i == 3 { continue; } s += b.as_str().len(); }",
             18,
         ),
         (
@@ -140,7 +140,7 @@ fn an_exit_keeps_what_is_outside_of_the_loop() {
             314,
         ),
         (
-            "let mut k = Map.new(); k.set(1, 2); k.set(3, 4); for r in 0..3 { for (a, b) in k { let v = mk(a); if a == 1 { continue; } s += b + v[0]; } if r == 1 { break; } }",
+            "let mut k = Map<u64, u64>.new(); k[1] = 2; k[3] = 4; for r in 0..3 { for (a, b) in k { let v = mk(a); if a == 1 { continue; } s += b + v[0]; } if r == 1 { break; } }",
             14,
         ),
         (
@@ -169,7 +169,7 @@ fn an_exit_drops_no_value_that_is_not_there() {
             46,
         ),
         (
-            "for i in 0..6 { let v = mk(i); let p = new P { v: v, n: 3 }; if i == 2 { continue; } s += p.n; }",
+            "for i in 0..6 { let v = mk(i); let p = new P { v, n: 3 }; if i == 2 { continue; } s += p.n; }",
             15,
         ),
         (
@@ -241,14 +241,14 @@ fn an_exit_can_be_in_a_value() {
 #[test]
 fn a_view_outlives_the_block_of_its_owner() {
     let text = [
-        "let mut o = \"\"; FOR { o = b.as_str(); EXIT } } NEW s = Str.byte_at(o, 0);",
-        "let mut o = \"\"; FOR { let t = b.as_str(); o = f\"{t}\"; EXIT } } NEW s = Str.byte_at(o, 0);",
-        "let mut o = \"\"; FOR { o = same(b.as_str()); EXIT } } NEW s = Str.byte_at(o, 0);",
-        "let mut o = \"\"; FOR { o = text(b); EXIT } } NEW s = Str.byte_at(o, 0);",
-        "let mut o = Vec.new_str(); FOR { o.push(b.as_str()); EXIT } } NEW s = Str.byte_at(o[0], 0);",
-        "let mut o = Vec.new_str(); FOR { add(mut o, b.as_str()); EXIT } } NEW s = Str.byte_at(o[0], 0);",
-        "let mut o = new Name { s: \"\" }; FOR { o = new Name { s: b.as_str() }; EXIT } } NEW s = Str.byte_at(o.s, 0);",
-        "let mut o = new Name { s: \"\" }; FOR { o.s = b.as_str(); EXIT } } NEW s = Str.byte_at(o.s, 0);",
+        "let mut o = \"\"; FOR { o = b.as_str(); EXIT } } NEW s = o.byte_at_or(0, 0);",
+        "let mut o = \"\"; FOR { let t = b.as_str(); o = f\"{t}\"; EXIT } } NEW s = o.byte_at_or(0, 0);",
+        "let mut o = \"\"; FOR { o = same(b.as_str()); EXIT } } NEW s = o.byte_at_or(0, 0);",
+        "let mut o = \"\"; FOR { o = text(b); EXIT } } NEW s = o.byte_at_or(0, 0);",
+        "let mut o: Vec<str> = []; FOR { o.push(b.as_str()); EXIT } } NEW s = o[0].byte_at_or(0, 0);",
+        "let mut o: Vec<str> = []; FOR { add(mut o, b.as_str()); EXIT } } NEW s = o[0].byte_at_or(0, 0);",
+        "let mut o = new Name { s: \"\" }; FOR { o = new Name { s: b.as_str() }; EXIT } } NEW s = o.s.byte_at_or(0, 0);",
+        "let mut o = new Name { s: \"\" }; FOR { o.s = b.as_str(); EXIT } } NEW s = o.s.byte_at_or(0, 0);",
         "let mut o = mk(0); for i in 0..3 { let v = mk(96 + i); if i == 1 { o = take v; EXIT } } let z = mk(40); s = o[0] + z[0] - 40;",
         "let mut o = mk(0); for i in 0..3 { let p = new P { v: mk(96 + i), n: i }; if i == 1 { o = p.v; EXIT } } let z = mk(40); s = o[0] + z[0] - 40;",
     ];
@@ -266,7 +266,7 @@ fn a_view_outlives_the_block_of_its_owner() {
         .map(|(nth, body)| format!("fn case_{nth}() -> u64 {{ let mut s = 0; {body} s }}\n"))
         .collect();
     let checks: String = (0..cases.len())
-        .map(|nth| format!("if case_{nth}() != 97 {{ return {nth}000000; }}\n"))
+        .map(|nth| format!("if case_{nth}() != 97 {{ return 1{nth}000000; }}\n"))
         .collect();
     let count = cases.len().to_string();
     let source = format!(
@@ -289,19 +289,19 @@ fn a_view_outlives_the_block_of_its_owner() {
             17,
         ),
         (
-            "let mut o = \"\"; for i in 0..5 { let p = new P { v: mk(i), n: i }; o = f\"n{p.n}\"; if i == 3 { break; } } s = Str.len(o);",
+            "let mut o = \"\"; for i in 0..5 { let p = new P { v: mk(i), n: i }; o = f\"n{p.n}\"; if i == 3 { break; } } s = o.len();",
             2,
         ),
         (
-            "let mut o = \"\"; for i in 0..5 { let mut b = StrBuf.new(); b.push_str(\"ab\"); o = Str.concat(b.as_str(), \"x\"); if i == 3 { break; } } s = Str.len(o);",
+            "let mut o = \"\"; for i in 0..5 { let mut b = StrBuf.new(); b.push_str(\"ab\"); o = f\"{b.as_str()}x\"; if i == 3 { break; } } s = o.len();",
             3,
         ),
         (
-            "let mut o = Map.new_str(); for i in 0..5 { let mut b = StrBuf.new(); b.push_str(\"ab\"); o.set(b.as_str(), i); if i == 3 { break; } } s = o.get(\"ab\");",
+            "let mut o = Map<str, u64>.new(); for i in 0..5 { let mut b = StrBuf.new(); b.push_str(\"ab\"); o[b.as_str()] = i; if i == 3 { break; } } s = o.get_or(\"ab\", 0);",
             3,
         ),
         (
-            "for i in 0..5 { let mut t = \"\"; let mut b = StrBuf.new(); b.push_str(\"ab\"); t = b.as_str(); if i == 3 { continue; } s += Str.len(t); }",
+            "for i in 0..5 { let mut t = \"\"; let mut b = StrBuf.new(); b.push_str(\"ab\"); t = b.as_str(); if i == 3 { continue; } s += t.len(); }",
             8,
         ),
     ]);
@@ -413,7 +413,7 @@ fn a_return_in_a_par_for_keeps_what_is_outside_of_the_loop() {
             2,
         ),
         (
-            "let mut v = Vec<u64>.new(); v.push(1); let mut m = Map<u64, u64>.new(); m.set(1, 2);
+            "let mut v: Vec<u64> = []; v.push(1); let mut m = Map<u64, u64>.new(); m[1] = 2;
           let mut b = StrBuf.new(); b.push_str(\"abc\"); let c = Channel<u64>.new(); c.send(7);
           par_for i in 0..64 { if i % 2 == 0 { return; } }
           s += v.len() + m.len() * 10 + b.len() * 100 + c.recv() * 1000;",

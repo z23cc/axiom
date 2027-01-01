@@ -6,7 +6,7 @@ fn main() -> u64 {
     let input = "{\"id\":1,\"from\":0,\"amount\":42}";
     let first = dispatch_request(initial(100, 0), 0, input);
     let replay = dispatch_request(first.state, 0, input);
-    if !Str.eq(first.body, "{\"code\":0,\"left\":58,\"right\":42,\"event\":true}") { return 1; }
-    if !Str.eq(replay.body, "{\"code\":0,\"left\":58,\"right\":42,\"event\":false}") { return 2; }
+    if first.body != "{\"code\":0,\"left\":58,\"right\":42,\"event\":true}" { return 1; }
+    if replay.body != "{\"code\":0,\"left\":58,\"right\":42,\"event\":false}" { return 2; }
     replay.state.right
 }

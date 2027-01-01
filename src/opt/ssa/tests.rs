@@ -1,5 +1,5 @@
 use super::*;
-use crate::parser::parse_module;
+use crate::stdlib::parse_linked as parse_module;
 
 fn lower(source: &str) -> SsaFn {
     let module = parse_module(source).unwrap();
@@ -98,7 +98,7 @@ fn main() -> u64 {
         let p = safe_next_port(65534 + (i % 2));
         let shifted = vec2_add(base, new Vec2 { x: i, y: 1 });
         acc = acc + p + vec2_dot(shifted, base);
-        i = i + 1;
+        i += 1;
     }
     acc
 }
@@ -357,7 +357,7 @@ fn fuse_vec_sum_rejects_unproven_fills_and_other_vector_uses() {
                 for i in 0..8 {{ {push} }}
                 {tail}
             }}
-            fn observe(x: Vec<u64>) -> u64 {{ x.get(0) }}"
+            fn observe(x: Vec<u64>) -> u64 {{ x[0] }}"
         ));
         let before = ssa.dump();
         assert_eq!(ssa.fuse_vec_sum(), 0, "{before}");
@@ -485,7 +485,7 @@ fn gvn_respects_branch_scopes_vector_mutations_and_traps() {
         fn f(x: u64, v: Vec<u64>) -> u64 {
             let a = (x + 1) & 0;
             let b = (1 / x) & 0;
-            let c = v.get(10) & 0;
+            let c = v[10] & 0;
             let d = may_fail(x) & 0;
             a +% b +% c +% d
         }

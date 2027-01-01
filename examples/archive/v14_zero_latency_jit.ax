@@ -34,7 +34,7 @@ fn safe_scale(v: u64, flag: bool) -> CalcRes {
     if flag {
         return new CalcRes.Ok { val: v * 3 + 1 };
     }
-    new CalcRes.None {}
+    CalcRes.None
 }
 
 fn unwrap_or_zero(r: CalcRes) -> u64 {

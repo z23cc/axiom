@@ -9,12 +9,12 @@ use axiom::parser::parse_module;
 const SOURCE: &str = r#"module vec_map_reduce
 fn reduce(a: Vec<u64>, b: Vec<u64>, n: u64, seed: u64) -> u64 {
     let mut acc = seed;
-    for i in 0..n { acc += a.get(i) ^ b.get(i); }
+    for i in 0..n { acc += a[i] ^ b[i]; }
     acc
 }
 fn main() -> u64 {
-    let mut a = Vec.new();
-    let mut b = Vec.new();
+    let mut a: Vec<u64> = [];
+    let mut b: Vec<u64> = [];
     for i in 0..17 {
         a.push(4294967296 + i * 11);
         b.push(3 + i * 5);

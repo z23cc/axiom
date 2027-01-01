@@ -8,8 +8,8 @@
 fn scale(mut w: Vec<u64>, at: u64, by: u64) {
     let mut carry: u64 = 0;
     for i in at..at + 36 {
-        let x = w.get(i) * by + carry;
-        w.set(i, x % 4294967296);
+        let x = w[i] * by + carry;
+        w[i] = x % 4294967296;
         carry = x / 4294967296;
     }
 }
@@ -25,10 +25,10 @@ fn order(mut w: Vec<u64>, add: u64, other: u64) -> u64 {
     let mut result: u64 = 1;
     let mut carry: u64 = 0;
     for i in 0..36 {
-        let x = w.get(i) + w.get(72 + i) * add + carry;
+        let x = w[i] + w[72 + i] * add + carry;
         let limb = x % 4294967296;
         carry = x / 4294967296;
-        let y = w.get(other + i);
+        let y = w[other + i];
         if limb < y { result = 0; }
         if limb > y { result = 2; }
     }
@@ -38,8 +38,8 @@ fn order(mut w: Vec<u64>, add: u64, other: u64) -> u64 {
 fn take_scale(mut w: Vec<u64>) {
     let mut borrow: u64 = 0;
     for i in 0..36 {
-        let x = w.get(i) + 4294967296 - w.get(36 + i) - borrow;
-        w.set(i, x % 4294967296);
+        let x = w[i] + 4294967296 - w[36 + i] - borrow;
+        w[i] = x % 4294967296;
         borrow = 1 - x / 4294967296;
     }
 }
@@ -64,10 +64,10 @@ fn f64_text(bits: u64, mut line: StrBuf, mut w: Vec<u64>) {
     w.clear();
     for i in 0..108 { w.push(0); }
     let whole = 2 * wide * mantissa;
-    w.set(0, whole % 4294967296);
-    w.set(1, whole / 4294967296);
-    w.set(36, 2 * wide);
-    w.set(72, 1);
+    w[0] = whole % 4294967296;
+    w[1] = whole / 4294967296;
+    w[36] = 2 * wide;
+    w[72] = 1;
     if power >= 1075 {
         shift(mut w, 0, power - 1075);
         shift(mut w, 72, power - 1075);
@@ -83,13 +83,13 @@ fn f64_text(bits: u64, mut line: StrBuf, mut w: Vec<u64>) {
     // The value is 0.ddd * 10^up, or 0.ddd / 10^down.
     let mut up: u64 = 0;
     let mut down: u64 = 0;
-    while order(mut w, wide, 36) >= above { scale(mut w, 36, 10); up = up + 1; }
+    while order(mut w, wide, 36) >= above { scale(mut w, 36, 10); up += 1; }
     scale(mut w, 0, 10);
     scale(mut w, 72, 10);
     while order(mut w, wide, 36) < above {
         scale(mut w, 0, 10);
         scale(mut w, 72, 10);
-        down = down + 1;
+        down += 1;
     }
 
     let mut digits: u64 = 0;
@@ -97,20 +97,20 @@ fn f64_text(bits: u64, mut line: StrBuf, mut w: Vec<u64>) {
     let mut last = false;
     while !last {
         let mut digit: u64 = 0;
-        while order(mut w, 0, 36) >= 1 { take_scale(mut w); digit = digit + 1; }
+        while order(mut w, 0, 36) >= 1 { take_scale(mut w); digit += 1; }
         let low = order(mut w, 0, 72) <= below;
         let high = order(mut w, wide, 36) >= above;
         last = low || high;
         if last {
             scale(mut w, 0, 2);
             let half = order(mut w, 0, 36);
-            if high && (!low || half == 2 || (half == 1 && digit % 2 == 1)) { digit = digit + 1; }
+            if high && (!low || half == 2 || (half == 1 && digit % 2 == 1)) { digit += 1; }
         } else {
             scale(mut w, 0, 10);
             scale(mut w, 72, 10);
         }
         digits = digits * 10 + digit;
-        n = n + 1;
+        n += 1;
     }
 
     if up == 0 {
@@ -122,11 +122,11 @@ fn f64_text(bits: u64, mut line: StrBuf, mut w: Vec<u64>) {
         zeros(mut line, up - n);
     } else {
         let mut unit: u64 = 1;
-        for i in up..n { unit = unit * 10; }
+        for i in up..n { unit *= 10; }
         line.push_u64(digits / unit);
         line.push_str(".");
         while unit > 1 {
-            unit = unit / 10;
+            unit /= 10;
             line.push_byte(48 + digits / unit % 10);
         }
     }

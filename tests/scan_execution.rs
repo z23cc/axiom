@@ -23,14 +23,14 @@ fn every_short_scan_matches_rust_including_ties_and_out_of_range_observers() {
         report.annotated_source,
         r#"
 fn make(n: u64, a: u64, b: u64, c: u64, d: u64) -> Vec<u64> {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     if n > 0 { v.push(a); }
     if n > 1 { v.push(b); }
     if n > 2 { v.push(c); }
     if n > 3 { v.push(d); }
     v
 }
-fn read(v: Vec<u64>, i: u64) -> u64 { v.get(i) }
+fn read(v: Vec<u64>, i: u64) -> u64 { v[i] }
 fn size(v: Vec<u64>) -> u64 { v.len() }
 "#
     );

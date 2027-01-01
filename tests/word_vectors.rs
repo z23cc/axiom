@@ -11,28 +11,40 @@ fn word_methods_preserve_elements() {
         ("bool", "false", "true"),
         ("Key<Row>", "a", "b"),
     ] {
-        let body = format!("{{
-            let mut v = Vec<{ty}>.new();
+        // A `bool` has no `== true`.
+        let is = |x: &str, value: &str| match value {
+            "true" => x.to_string(),
+            "false" => format!("!{x}"),
+            _ => format!("{x} == {value}"),
+        };
+        let (x_lo, x_hi) = (is("x", lo), is("x", hi));
+        let popped = is("v.pop()", hi);
+        let (v12, v13, v0) = (is("v[12]", lo), is("v[13]", hi), is("v[0]", hi));
+        let (w0, w1) = (is("w[0]", lo), is("w[1]", hi));
+        let body = format!(
+            "{{
+            let mut v: Vec<{ty}> = [];
             v.reserve(25);
-            if v.count() != 0 || v.any(|x| x == {lo}) || !v.all(|x| x == {hi}) {{ return 10; }}
+            if v.count() != 0 || v.any(|x| {x_lo}) || !v.all(|x| {x_hi}) {{ return 10; }}
             v.push({hi});
-            if v.pop() != {hi} {{ return 11; }}
+            if !({popped}) {{ return 11; }}
             for i in 0..12 {{ v.push({hi}); v.push({lo}); }}
-            v.set(0, {lo});
+            v[0] = {lo};
             if v.len() != 24 || v.bytes() != 192 || !v.contains({hi}) {{ return 12; }}
             v.sort();
-            if v.get(12) != {lo} || v.get(13) != {hi} {{ return 13; }}
+            if !({v12} && {v13}) {{ return 13; }}
             let w = v.slice(12, 14);
             v.reverse();
-            if v.get(0) != {hi} || w.get(0) != {lo} || w.get(1) != {hi} {{ return 14; }}
+            if !({v0} && {w0} && {w1}) {{ return 14; }}
             let copy: Vec<{ty}> = v.map(|x| x).collect();
-            let kept: Vec<{ty}> = copy.filter(|x| x == {lo});
-            if kept.len() != 13 || !kept.all(|x| x == {lo}) || !copy.any(|x| x == {hi}) {{ return 15; }}
-            if copy.fold(false, |acc, x| acc || x == {lo}) == false {{ return 16; }}
+            let kept: Vec<{ty}> = copy.filter(|x| {x_lo});
+            if kept.len() != 13 || !kept.all(|x| {x_lo}) || !copy.any(|x| {x_hi}) {{ return 15; }}
+            if !copy.fold(false, |acc, x| acc || {x_lo}) {{ return 16; }}
             v.clear();
             if v.len() != 0 || copy.len() != 24 {{ return 17; }}
             1
-        }}");
+        }}"
+        );
         if ty.starts_with("Key") {
             let test = format!(
                 "module m table Row {{ x: u64 }} fn keys(a: Key<Row>, b: Key<Row>) -> u64 {body}"
@@ -62,14 +74,14 @@ fn signed_loops_and_tails_keep_the_sign() {
             if half == -41 && shifted == -62 && real == -83.0 && low == -7
                 && v.filter(|x| x < 0).count() == 21 { 1 } else { 0 }
         }", "", &[
-        ("let mut v = Vec<i64>.new(); for i in 0..20 { v.push(-7); v.push(3); } v.push(-3); check(v)",1),
-        ("let mut v = Vec<Small>.new(); v.push(-7); v.push(3); v.sort();
-          if v.slice(0, 1).get(0) == -7 && total(v) == -7 && v.wrapping_sum() == -4 { 1 } else { 0 }",1),
+        ("let mut v: Vec<i64> = []; for i in 0..20 { v.push(-7); v.push(3); } v.push(-3); check(v)",1),
+        ("let mut v: Vec<Small> = []; v.push(-7); v.push(3); v.sort();
+          if v.slice(0, 1)[0] == -7 && total(v) == -7 && v.wrapping_sum() == -4 { 1 } else { 0 }",1),
         ("let v: Vec<i64> = [I64.MAX, 1]; if v.wrapping_sum() == I64.MIN { 1 } else { 0 }",1),
         ("let v = [-7, 3]; let flags: Vec<bool> = v.map(|x| x < 0);
           if flags[0] && !flags[1] && v.find(|x| x < 0) == -7 && v.find(|x| x == 0) == -1 { 1 } else { 0 }",1),
-        ("let mut v = Vec<bool>.new(); if v.pop() { 0 } else { 1 }",1),
-        ("let mut v = Vec<i64>.new(); if v.pop() == 0 && v.wrapping_sum() == 0 { 1 } else { 0 }",1),
+        ("let mut v: Vec<bool> = []; if v.pop() { 0 } else { 1 }",1),
+        ("let mut v: Vec<i64> = []; if v.pop() == 0 && v.wrapping_sum() == 0 { 1 } else { 0 }",1),
         ("let v = [2, 3]; if v.find(|x| x == 3) == 3 && v.wrapping_sum() == 5 { 1 } else { 0 }",1),
     ]);
 }
@@ -97,12 +109,12 @@ fn signed_vector_reads_compile_with_empty_branches_and_narrow_elements() {
         (
             "module m
              fn f(c: bool) -> Vec<i32> { if c { [7, 2] } else { [] } }
-             fn main() -> i64 { let v = f(true); v.get(0) / 2 }",
+             fn main() -> i64 { let v = f(true); v[0] / 2 }",
             "3",
         ),
         (
             "module m
-             fn f(c: bool) -> i64 { let v: Vec<i32> = [-7, 2]; v.get(0) / 2 }
+             fn f(c: bool) -> i64 { let v: Vec<i32> = [-7, 2]; v[0] / 2 }
              fn main() -> i64 { f(true) }",
             "-3",
         ),
@@ -119,7 +131,7 @@ fn no_unsigned_proof_for_negative_values() {
         "v.pop() < 0",
         "v.filter(|x| x < 0).count() == 0",
         "v.map(|x| x).sum() > 0",
-        "v.get(0) == 3",
+        "v[0] == 3",
     ] {
         let program = format!(
             "module m fn f() -> bool ensures |r| {{ r }} {{
@@ -164,7 +176,7 @@ fn filter_and_collect_keep_a_refinement() {
         type Small = i64 where self < 20;
         fn keep(v: Vec<Small>) -> Vec<Small> { v.filter(|x| x < 0).collect() }
         fn main() -> u64 {
-            let mut v = Vec<Small>.new(); v.push(-7); v.push(3); v.sort();
+            let mut v: Vec<Small> = []; v.push(-7); v.push(3); v.sort();
             let w: Vec<Small> = keep(v);
             if w.len() == 1 && w[0] == -7 { 1 } else { 0 }
         }";

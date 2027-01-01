@@ -236,8 +236,8 @@ fn lim() -> u64 { 100 }
 pub fn scale(x: u64) -> u64 requires { x < lim() } { x + 100 }
 ";
     let main = "module main
-import liba
-import libb
+import liba;
+import libb;
 fn main() -> u64 { liba__scale(3) + libb__scale(4) }
 ";
     let mut faults = Vec::new();
@@ -428,7 +428,7 @@ fn library_with_links(linked: bool) -> Folder {
         ),
         (
             "app/src/app.ax",
-            "module app\nimport lib;\nfn g() -> u64 { return clamp(1, 9, 3); }\n",
+            "module app\nimport lib;\nfn g() -> u64 { clamp(1, 9, 3) }\n",
         ),
     ]);
     symlink("..", folder.path("lib/src/up")).unwrap();
@@ -441,7 +441,7 @@ fn library_with_links(linked: bool) -> Folder {
 
 #[cfg(unix)]
 const CLAMP: &str = "module lib
-fn clamp(x: u64, lo: u64, hi: u64) -> u64 { if x < lo { return lo; } if x > hi { return hi; } return x; }
+fn clamp(x: u64, lo: u64, hi: u64) -> u64 { if x < lo { return lo; } if x > hi { return hi; } x }
 ";
 
 #[cfg(unix)]
@@ -993,7 +993,7 @@ fn a_variable_with_the_name_of_an_imported_function_keeps_its_name() {
 pub fn size(x: u64) -> u64 requires { x < 100 } ensures |r| { r == x + 1 } { x + 1 }
 ";
     let hole = "module main
-import lib
+import lib;
 fn f(x: u64) -> u64
     requires { x < 50 }
     ensures |r| { r == x + 1 }
@@ -1044,7 +1044,7 @@ fn f(a: u64, b: u64) -> u64 { a + b }
 fn a_proof_of_a_generic_function_counts() {
     let main = "module m
 fn pick<T>(x: u64, y: T) -> u64 requires { x < 10 } ensures |r| { r == x + 1 } { x + 1 }
-fn main() -> u64 { let o: Option<u64> = new Option<u64>.Some { value: pick(3, 4) }; o.unwrap_or(0) }
+fn main() -> u64 { let o: Option<u64> = Some(pick(3, 4)); o.unwrap_or(0) }
 ";
     let folder = Folder::new(&[("m.ax", main)]);
     for line in [
@@ -1089,7 +1089,7 @@ fn f(x: u64) -> u64 requires { x < 10 } ensures |r| { r < lim(x) } { x }
 #[test]
 fn an_effect_is_written_with_the_alias_of_its_module() {
     let lib = "module lib
-pub effect Log { fn info() -> (); }
+pub effect Log { fn info(); }
 pub fn ping() uses { Log } {}
 ";
     let main = "module main
@@ -1183,7 +1183,7 @@ fn low() -> T { 100 }
 fn synth_proves_a_file_next_to_generic_functions() {
     let lib = "module lib
 pub struct Boxed<T> { pub v: T }
-pub fn wrap<T>(v: T) -> Boxed<T> { new Boxed<T> { v: v } }
+pub fn wrap<T>(v: T) -> Boxed<T> { new Boxed<T> { v } }
 ";
     let double =
         "fn double(x: u64) -> u64 requires { x <= 1000 } ensures |r| { r == x * 2 } { ?h }";

@@ -45,8 +45,8 @@ const SUMS: &str = r#"
         for i in 0..n { v.push(i); }
         let mut acc = v.map(|x| x *% 5 +% 1).fold(13, |a, y| a +% y);
         for j in 0..v.len() {
-            let x = v.get(j);
-            if x < 8 {} else { acc = acc +% (x *% 3 +% 2); }
+            let x = v[j];
+            if x < 8 {} else { acc +%= (x *% 3 +% 2); }
         }
         if acc < 100 { return acc; }
         acc ^ 42
@@ -58,7 +58,7 @@ const SUMS: &str = r#"
         for pass in 0..3 {
             let s = v.filter(|x| (x & 7) == 3).map(|x| x *% 3 +% 5)
                      .fold(pass, |a, y| a +% y);
-            total = total +% s;
+            total +%= s;
         }
         total
     }
@@ -154,7 +154,7 @@ fn wasm_prefix_respects_signed_limits_and_only_reads_available_operands() {
             "fn sum(v: Vec<u64>, start: u64, stop: i64) -> u64 {
                 let mut i = start;
                 let mut a: u64 = 7;
-                while i < stop { a = a +% (v.get(i) *% 3); i = i +% 1; }
+                while i < stop { a +%= (v[i] *% 3); i +%= 1; }
                 a
             }",
             "sum(v, 9223372036854775807, -9223372036854775807)",
@@ -165,9 +165,9 @@ fn wasm_prefix_respects_signed_limits_and_only_reads_available_operands() {
                 let mut i = 0;
                 let mut a: u64 = 0;
                 while i < n {
-                    let x = v.get(i);
+                    let x = v[i];
                     let j = i +% 1;
-                    if j < 2 { a = a +% (x *% 3 +% 1); }
+                    if j < 2 { a +%= (x *% 3 +% 1); }
                     i = j;
                 }
                 a
@@ -180,9 +180,9 @@ fn wasm_prefix_respects_signed_limits_and_only_reads_available_operands() {
                 let mut i = 0;
                 let mut a: u64 = 0;
                 while i < 4 {
-                    let x = v.get(i);
-                    if x < 4 { a = a +% (x *% 3 +% 1); }
-                    i = i +% 1;
+                    let x = v[i];
+                    if x < 4 { a +%= (x *% 3 +% 1); }
+                    i +%= 1;
                 }
                 a
             }",

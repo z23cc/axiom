@@ -1,6 +1,6 @@
 module dynamic_fill
 fn fill(n: u64) -> u64 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     let mut i: u64 = 7;
     while i < n {
         v.push(i);
@@ -9,5 +9,5 @@ fn fill(n: u64) -> u64 {
     v.wrapping_sum() + v.len()
 }
 fn main() -> u64 uses { Io } {
-    fill(Str.parse_u64_at(Io.arg(1), 0))
+    fill(Io.arg(1).parse_u64_at(0).unwrap_or(0))
 }

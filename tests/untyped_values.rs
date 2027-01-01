@@ -27,10 +27,10 @@ fn total(v: Vec<f64>) -> f64 { let mut sum = 0.0; for x in v { sum += x; } sum }
 fn size(v: Vec<u64>) -> u64 { v.len() }
 fn size_of(v: Vec<str>) -> u64 { v.len() }
 fn grow(mut v: Vec<u64>) -> u64 { v.push(7); 1 }
-fn words() -> Vec<str> { let mut v = Vec.new_str(); v.push("ab"); v.push("cd"); v }
+fn words() -> Vec<str> { let mut v: Vec<str> = []; v.push("ab"); v.push("cd"); v }
 fn text(f: fn(u64) -> str) -> str { f(1) }
 fn of_text(f: fn(str) -> str) -> str { f("7") }
-fn both(f: fn(u64) -> str, g: fn(u64) -> str) -> str { Str.concat(f(1), g(2)) }
+fn both(f: fn(u64) -> str, g: fn(u64) -> str) -> str { f"{f(1)}{g(2)}" }
 fn number(f: fn(u64) -> u64) -> u64 { let t = 5; f(t) }
 fn number_of(t: u64, f: fn(u64) -> u64) -> u64 { f(t) }
 fn float(f: fn(f64) -> f64) -> f64 { f(2.5) }
@@ -51,7 +51,13 @@ fn all_give(cases: &[(&str, &str, &str)]) {
         .collect();
     let checks: String = (cases.iter().enumerate())
         .map(|(nth, (_, _, value))| {
-            format!("if case_{nth}() == {value} {{ ok = ok + 1; }} else {{ return {nth}000; }}\n")
+            let call = format!("case_{nth}()");
+            let holds = match &*value.to_string() {
+                "true" => call,
+                "false" => format!("!{call}"),
+                value => format!("{call} == {value}"),
+            };
+            format!("if {holds} {{ ok += 1; }} else {{ return 1{nth}000; }}\n")
         })
         .collect();
     let uses = if bodies.contains("Mem.") {
@@ -93,12 +99,12 @@ fn a_vector_literal_holds_strings_without_a_written_type() {
         ("str", r#"let v = [id("b")]; f"{v[0]}""#, r#""b""#),
         (
             "str",
-            r#"let v = [Str.trim(" b ")]; let t = v.get(0); f"{t}""#,
+            r#"let v = [" b ".trim_ascii()]; let t = v[0]; f"{t}""#,
             r#""b""#,
         ),
         (
             "str",
-            r#"let a = words(); let v = [a[1], a.get(0)]; f"{v[0]}{v[1]}""#,
+            r#"let a = words(); let v = [a[1], a[0]]; f"{v[0]}{v[1]}""#,
             r#""cdab""#,
         ),
         (
@@ -118,7 +124,7 @@ fn a_vector_literal_holds_strings_without_a_written_type() {
         ),
         (
             "str",
-            r#"let mut m: Map<u64, str> = Map.new(); m.set(1, id("mm")); let v = [m.get(1)]; f"{v[0]}""#,
+            r#"let mut m: Map<u64, str> = Map<u64, str>.new(); m[1] = id("mm"); let v = [m.get_or(1, "")]; f"{v[0]}""#,
             r#""mm""#,
         ),
         (
@@ -134,12 +140,12 @@ fn a_vector_literal_holds_strings_without_a_written_type() {
         // The literal has no name.
         (
             "str",
-            r#"let p = p(); Str.join([p.s, id("8"), f"{p.n}"], ",")"#,
+            r#"let p = p(); ([p.s, id("8"), f"{p.n}"]).join(",")"#,
             r#""six,8,6""#,
         ),
         (
             "str",
-            r#"let p = p(); let w = new Names { all: [p.s, p.s], n: 1 }; f"{w.all.get(1)}""#,
+            r#"let p = p(); let w = new Names { all: [p.s, p.s], n: 1 }; f"{w.all[1]}""#,
             r#""six""#,
         ),
         (
@@ -149,7 +155,7 @@ fn a_vector_literal_holds_strings_without_a_written_type() {
         ),
         (
             "u64",
-            r#"let s = "11"; let v = [s, s]; Str.to_u64(v[0]) + Str.len(v[1])"#,
+            r#"let s = "11"; let v = [s, s]; v[0].parse_u64().unwrap_or(0) + v[1].len()"#,
             "13",
         ),
         (
@@ -200,7 +206,7 @@ fn a_vector_literal_of_an_alias_holds_what_the_alias_stands_for() {
         ),
         (
             "f64",
-            "let v = prices(); let w = new Shop { prices: [price()] }; v[1] + w.prices.get(0)",
+            "let v = prices(); let w = new Shop { prices: [price()] }; v[1] + w.prices[0]",
             "4.5",
         ),
         ("f64", "last([price(), 1.5])", "1.5"),
@@ -222,7 +228,7 @@ fn a_vector_literal_holds_floats_without_a_written_type() {
         ("u64", "let p = p(); let v = [p.n, 1]; v[0] + v[1]", "7"),
         (
             "u64",
-            r#"let v = [Str.len("abc"), words().len()]; v[0] + v[1]"#,
+            r#"let v = ["abc".len(), words().len()]; v[0] + v[1]"#,
             "5",
         ),
         ("u64", "let mut v = []; v.push(p().n); v[0]", "6"),
@@ -396,7 +402,7 @@ fn the_parameters_of_a_closure_have_the_types_of_the_arguments() {
         ),
         (
             "u64",
-            r#"let x = "abc"; let g = |y| y / 2; let v = [3, 5]; v.map(|x| g(x)).sum() + v.map(g).sum() + Str.len(x)"#,
+            r#"let x = "abc"; let g = |y| y / 2; let v = [3, 5]; v.map(|x| g(x)).sum() + v.map(g).sum() + x.len()"#,
             "9",
         ),
     ]);
@@ -461,7 +467,7 @@ fn a_closure_can_make_and_index_a_vector() {
     all_give(&[
         (
             "str",
-            r#"let t = p().s; text(|x| Str.join([t, f"{x}"], "-"))"#,
+            r#"let t = p().s; text(|x| ([t, f"{x}"]).join("-"))"#,
             r#""six-1""#,
         ),
         (
@@ -471,7 +477,7 @@ fn a_closure_can_make_and_index_a_vector() {
         ),
         (
             "u64",
-            r#"let p = p(); let v = [1, 2, 3]; v.map(|x| x + Str.len(Str.join([p.s, f"{x}"], "-"))).sum()"#,
+            r#"let p = p(); let v = [1, 2, 3]; v.map(|x| x + ([p.s, f"{x}"]).join("-").len()).sum()"#,
             "21",
         ),
         (
@@ -481,12 +487,12 @@ fn a_closure_can_make_and_index_a_vector() {
         ),
         (
             "u64",
-            r#"let p = p(); let v = [1, 2]; v.fold(0, |a, x| a + x + Str.len(p.s))"#,
+            r#"let p = p(); let v = [1, 2]; v.fold(0, |a, x| a + x + p.s.len())"#,
             "9",
         ),
         (
             "u64",
-            r#"let v = [1, 2]; v.fold(0, |a, x| a + Str.to_u64(f"{x}{a}"))"#,
+            r#"let v = [1, 2]; v.fold(0, |a, x| a + f"{x}{a}".parse_u64().unwrap_or(0))"#,
             "220",
         ),
         (
@@ -576,7 +582,7 @@ fn a_closure_keeps_the_value_from_where_it_is_made() {
         // `number` and `number_of` have a `t` of their own.
         ("u64", "let t = 7; number(|x| x + t)", "12"),
         ("u64", "let t = 7; number_of(1, |x| x + t)", "8"),
-        ("u64", "let t = p().s; number(|x| x + Str.len(t))", "8"),
+        ("u64", "let t = p().s; number(|x| x + t.len())", "8"),
         // The name of the closure stands for a number.
         (
             "u64",
@@ -596,7 +602,7 @@ fn a_closure_keeps_the_vector_from_where_it_is_made() {
         ),
         (
             "u64",
-            r#"let v = [4, 5]; let g = |x| v[0] + x; let v = "s"; number(g) + Str.len(v)"#,
+            r#"let v = [4, 5]; let g = |x| v[0] + x; let v = "s"; number(g) + v.len()"#,
             "10",
         ),
         (
@@ -709,7 +715,7 @@ fn a_closure_returns_only_new_containers() {
         let source = format!(
             "module m
              struct Names {{ all: Vec<str>, n: u64 }}
-             fn words() -> Vec<str> {{ let mut v = Vec.new_str(); v.push(\"ab\"); v }}
+             fn words() -> Vec<str> {{ let mut v: Vec<str> = []; v.push(\"ab\"); v }}
              fn ap(v: Vec<u64>, h: fn(Vec<u64>) -> Vec<u64>) {{ let mut c = h(v); c.push(1); }}
              fn main() {{ let v = [1, 5]; {body} }}"
         );
@@ -777,14 +783,14 @@ impl H { fn both(self, f: fn(u64) -> u64, take v: Vec<u64>) -> u64 { eat(take v)
         assert!(report.contains("a closure can run many times"), "{report}");
     }
     let moved = [
-        "let g = |x| new H { v: v }; g(1);",
-        "let g = |x| new K { h: new H { v: v } }; g(1);",
-        "let g = |x| new E.A { v: v }; g(1);",
+        "let g = |x| new H { v }; g(1);",
+        "let g = |x| new K { h: new H { v } }; g(1);",
+        "let g = |x| new E.A { v }; g(1);",
         "let g = |x| keep(take v); g(1);",
         "let g = |x| eat(take v); g(1);",
         "made(|x| keep(take v));",
         "let w = v; let n = w.map(|x| eat(take v)).sum();",
-        "let w = v; let n = w.filter(|x| if x > 0 { let h = new H { v: v }; true } else { false }).count();",
+        "let w = v; let n = w.filter(|x| if x > 0 { let h = new H { v }; true } else { false }).count();",
     ];
     for code in moved {
         let report = refused(&program(code), "MVS_MOVE_FROM_BORROW");
@@ -928,15 +934,15 @@ fn a_new_value_of_an_enum_moves_no_other_value() {
         "",
         &[
             (
-                "let a = new Option<u64>.Some { value: 4 }; let b = Option<u64>.None; a.unwrap_or(0) + b.unwrap_or(0)",
+                "let a = Some(4); let b: Option<u64> = None; a.unwrap_or(0) + b.unwrap_or(0)",
                 4,
             ),
             (
-                "let a = new Option<u64>.Some { value: 4 }; let b = new Option<u64>.Some { value: 0 }; a.unwrap_or(0) + b.unwrap_or(0)",
+                "let a = Some(4); let b = Some(0); a.unwrap_or(0) + b.unwrap_or(0)",
                 4,
             ),
             (
-                "let a = new Result<u64, str>.Ok { value: 4 }; let b = new Result<u64, str>.Err { error: \"x\" }; a.unwrap_or(0) * 10 + b.unwrap_or(3)",
+                "let a: Result<u64, str> = Ok(4); let b: Result<u64, str> = Err(\"x\"); a.unwrap_or(0) * 10 + b.unwrap_or(3)",
                 43,
             ),
             (
@@ -992,10 +998,7 @@ fn only_numbers_are_added_to_a_variable() {
             "+=",
             "let mut p = new P { n: 1, s: \"a\" }; p.s += \"b\"; p.s.len()",
         ),
-        (
-            "+=",
-            "let mut o = new Option<u64>.Some { value: 1 }; o += new Option<u64>.Some { value: 2 }; o.unwrap_or(0)",
-        ),
+        ("+=", "let mut o = Some(1); o += Some(2); o.unwrap_or(0)"),
         ("+=", "let mut v = [\"a\"]; v[0] += \"z\"; v[0].len()"),
         (
             "+=",
@@ -1022,13 +1025,13 @@ fn only_numbers_are_added_to_a_variable() {
         &[
             (
                 "let mut n = 5; n += 3; n -= 1; let mut p = new P { n: 1, s: \"a\" }; p.n += n; let mut v = [1, 2]; v[1] += p.n;
-                 let mut m = Map<u64, u64>.new(); m.set(1, 5); m[1] -= 2; v[1] * 10 + m[1]",
+                 let mut m = Map<u64, u64>.new(); m[1] = 5; m[1] = m.get_or(1, 0) - 2; v[1] * 10 + m.get_or(1, 0)",
                 103,
             ),
             ("let mut f = 1.5; f += 2.0; f -= 0.5; let mut i: i64 = 3; i -= 5; if f == 3.0 && i == -2 { 1 } else { 0 }", 1),
             ("if add(1.5, 2.5) == 4.0 { add(3, 4) } else { 0 }", 7),
             ("let s: Small = 7; let mut n: u64 = 1; n += s; n", 8),
-            ("let mut s = \"abc\"; s = Str.concat(s, \"de\"); s.len()", 5),
+            ("let mut s = \"abc\"; s = f\"{s}de\"; s.len()", 5),
         ],
     );
     let column = "module m
@@ -1091,7 +1094,7 @@ fn an_enum_in_a_tuple_or_from_a_generic_function_has_its_type() {
             ),
             ("", "let (a, b) = (5, E.B); a * 10 + n(b)", 59),
             (
-                "fn g(x: u64) -> (u64, E) { return (x, E.B); }",
+                "fn g(x: u64) -> (u64, E) { (x, E.B) }",
                 "let (a, b) = g(3); a * 10 + n(b)",
                 39,
             ),
@@ -1153,11 +1156,7 @@ fn an_enum_in_a_tuple_or_from_a_generic_function_has_its_type() {
                 "let b = new Box<E> { v: E.B }; n(b.v)",
                 9,
             ),
-            (
-                "",
-                "let mut m = Map<u64, E>.new(); m.set(2, E.B); n(m[2])",
-                9,
-            ),
+            ("", "let mut m = Map<u64, E>.new(); m[2] = E.B; n(m[2])", 9),
             // The type of the result is made from `E`, and not from `E.B`.
             (
                 "fn op<T>(x: T) -> Option<T> { Some(x) }",
@@ -1213,7 +1212,7 @@ fn an_enum_with_a_known_variant_keeps_it_in_another_value() {
              let mut r = at(pay(q)) + n;
              let o = new Order {{ p: new Pay.Pending {{ id: 3 }}, n: 4 }};
              r = r * 100 + at(pay(o.p)) + o.n;
-             let s = new Option<Pay<Paid>>.Some {{ value: pay(new Pay.Pending {{ id: 3 }}) }};
+             let s: Option<Pay<Paid>> = Some(pay(new Pay.Pending {{ id: 3 }}));
              r = r * 100 + match s {{ Some(paid) => at(paid), None => 0 }};
              let b = new Box<Pay<Paid>> {{ v: pay(new Pay.Pending {{ id: 3 }}) }};
              r = r * 100 + at(b.v);

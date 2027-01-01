@@ -279,30 +279,57 @@ impl<'a> Edits<'a> {
             }
             let added = added.join(", ");
             match header.clone().find(|i| self.tokens[*i].kind == word) {
-                Some(at) => {
-                    let close = self.closing(at + 1)?;
-                    let last = self.tokens[close - 1].span.end;
-                    let sep = match self.tokens[close - 1].kind {
-                        TokenKind::LBrace | TokenKind::Comma => " ",
-                        _ => ", ",
-                    };
-                    self.insert(last, format!("{sep}{added}"));
-                }
+                Some(at) => self.extend_clause(at + 1, &added)?,
                 None if word == TokenKind::Uses => clauses.push(format!("uses {{ {added} }}")),
                 None => clauses.push(format!("fails {{ {added} }}")),
             }
         }
         if let Some(added) = added_clauses(&old.requires, &new.requires) {
-            clauses.push(format!("requires {{ {added} }}"));
+            clauses.extend(self.condition(
+                header.clone(),
+                TokenKind::Requires,
+                "requires",
+                added,
+            )?);
         }
         if let Some(added) = added_clauses(&old.ensures, &new.ensures) {
             let bind = new.ensures_bind.as_ref();
-            let bind = bind.map(|b| format!("|{b}| ")).unwrap_or_default();
-            clauses.push(format!("ensures {bind}{{ {added} }}"));
+            let bind = bind.map(|b| format!(" |{b}|")).unwrap_or_default();
+            let word = format!("ensures{bind}");
+            clauses.extend(self.condition(header, TokenKind::Ensures, &word, added)?);
         }
         clauses.extend(added_measure(&old.decreases, &new.decreases));
         self.clauses(old.span.start, brace, &clauses);
         self.block(&old.body, &new.body)
+    }
+
+    /// Puts `added` in the clause `kind` of `header`, or gives the text of a new clause.
+    fn condition(
+        &mut self,
+        header: Range<usize>,
+        kind: TokenKind,
+        word: &str,
+        added: String,
+    ) -> Result<Option<String>, String> {
+        let end = header.end;
+        let Some(at) = header.rev().find(|i| self.tokens[*i].kind == kind) else {
+            return Ok(Some(format!("{word} {{ {added} }}")));
+        };
+        // `ensures |r| { .. }` has a name before the block.
+        let open = (at..end).find(|i| self.tokens[*i].kind == TokenKind::LBrace);
+        self.extend_clause(open.ok_or("a clause has no `{`")?, &added)?;
+        Ok(None)
+    }
+
+    /// Puts `added` at the end of the list in the block at the token `open`.
+    fn extend_clause(&mut self, open: usize, added: &str) -> Result<(), String> {
+        let last = &self.tokens[self.closing(open)? - 1];
+        let sep = match last.kind {
+            TokenKind::LBrace | TokenKind::Comma => " ",
+            _ => ", ",
+        };
+        self.insert(last.span.end, format!("{sep}{added}"));
+        Ok(())
     }
 
     /// Put `clauses` on lines of their own in front of the block at `brace`.
@@ -528,7 +555,9 @@ impl<'a> Edits<'a> {
                 self.expr(old_cond, cond, false)?;
                 let mut clauses = Vec::new();
                 if let Some(added) = added_clauses(old_invariants, invariants) {
-                    clauses.push(format!("invariant {{ {added} }}"));
+                    let header = self.token_at(span.start)?..self.token_at(old_body.span.start)?;
+                    let kind = TokenKind::Invariant;
+                    clauses.extend(self.condition(header, kind, "invariant", added)?);
                 }
                 clauses.extend(added_measure(old_decreases, decreases));
                 self.clauses(span.start, old_body.span.start, &clauses);

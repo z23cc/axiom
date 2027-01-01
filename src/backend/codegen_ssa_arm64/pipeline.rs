@@ -511,7 +511,7 @@ mod tests {
                 for p in 0..10 {
                     let s = v.filter(|x| x % 2 == 0).map(|x| x * 3 + 1)
                              .fold(0, |acc, y| acc +% y);
-                    total = total +% s;
+                    total +%= s;
                 }
                 total
             }",
@@ -731,7 +731,7 @@ mod tests {
                         let mut v = Vec.with_capacity({limit});
                         for i in 0..{limit} {{ v.push(i); }}
                         let mut acc = 0;
-                        for i in 0..{limit} {{ acc = acc +% (v.get_unchecked(i) ^ k); }}
+                        for i in 0..{limit} {{ acc +%= (v.get_unchecked(i) ^ k); }}
                         acc
                     }}"
                 ),
@@ -750,8 +750,8 @@ mod tests {
                  let n = v.len();
                  let mut acc = -3;
                  for i in 0..n {
-                     let x = v.get(i);
-                     acc = acc +% (((x ^ k) >> 3) *% b);
+                     let x = v[i];
+                     acc +%= (((x ^ k) >> 3) *% b);
                  }
                  acc
              }",
@@ -781,8 +781,8 @@ mod tests {
                  for i in 0..len { v.push(i *% 9223372036854775809); }
                  let n = v.len();
                  for i in 0..n {
-                     let x = v.get(i);
-                     acc = acc +% (((x & mask) ^ b) *% k +% 11);
+                     let x = v[i];
+                     acc +%= (((x & mask) ^ b) *% k +% 11);
                  }
                  acc +% n +% k +% b +% mask
              }",

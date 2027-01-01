@@ -328,11 +328,11 @@ mod vector_resource_drops {
 struct Res { id: u64 }
 impl Drop for Res { fn drop(self) uses { Console } { Console.print(self.id); } }
 fn main() -> u64 uses { Console } {
-    let mut v = Vec<Res>.new();
+    let mut v: Vec<Res> = [];
     v.push(new Res { id: 1 });
     v.push(new Res { id: 2 });
     Console.print(8);
-    v.set(0, new Res { id: 3 });
+    v[0] = new Res { id: 3 };
     Console.print(9);
     v.len()
 }";
@@ -367,7 +367,7 @@ fn wasm_console_print_matches_wasi_and_interpreter() {
 fn min_i64() -> i64 { -9223372036854775807 - 1 }
 fn min_subnormal() -> f64 {
     let mut x = 1.0;
-    for i in 0..1074 { x = x * 0.5; }
+    for i in 0..1074 { x *= 0.5; }
     x
 }
 fn main() uses {Console} {
@@ -453,8 +453,8 @@ fn enum_variants_with_multiple_payload_fields() {
 struct Q { a: u64, b: f64 }
 enum Pay { Pending { id: u64, amt: f64, ok: bool }, Settled { q: Q, tag: u64, name: str }, Open }
 fn mk(n: u64) -> Pay { if n == 0 { return new Pay.Pending { id: 7, amt: 2.5, ok: true }; } if n == 1 { return new Pay.Settled { q: new Q { a: 30, b: 0.5 }, tag: 400, name: "hello" }; } Pay.Open }
-fn pend(id: u64, amt: f64, ok: bool) -> u64 { let mut r = id * 10; if amt == 2.5 { r = r + 1; } if ok { r = r + 2; } r }
-fn sett(q: Q, tag: u64, name: str) -> u64 { let mut r = q.a + tag + Str.len(name); if q.b == 0.5 { r = r + 1000; } r }
+fn pend(id: u64, amt: f64, ok: bool) -> u64 { let mut r = id * 10; if amt == 2.5 { r += 1; } if ok { r += 2; } r }
+fn sett(q: Q, tag: u64, name: str) -> u64 { let mut r = q.a + tag + name.len(); if q.b == 0.5 { r += 1000; } r }
 fn val(p: Pay) -> u64 { match p { Pay.Pending as x => pend(x.id, x.amt, x.ok), Pay.Settled as s => sett(s.q, s.tag, s.name), Pay.Open as o => 5 } }
 fn main() -> u64 { val(mk(0)) * 1000000 + val(mk(1)) * 10 + val(mk(2)) }
 "#;
@@ -465,7 +465,7 @@ fn main() -> u64 { val(mk(0)) * 1000000 + val(mk(1)) * 10 + val(mk(2)) }
 
     let unused_enum = r#"module unused_enum
 enum P { A { x: u64, y: u64 }, B }
-fn len_of(s: str) -> u64 { Str.len(s) }
+fn len_of(s: str) -> u64 { s.len() }
 fn main() -> u64 { len_of("abcdefg") }
 "#;
     let (out, _) = support::cli(unused_enum, &["run"], 0);
@@ -526,7 +526,7 @@ fn wasi_main_unit_alias_and_secret_print_no_result() {
 fn wasi_trim_and_to_u64_skip_vt_and_ff() {
     use axiom::codegen_wasm::emit_wasi_module;
 
-    let source = "module m\nfn main() -> u64 uses {Console} { Console.print(Str.to_u64(\"\x0b\x0c 42\x0b\")); Console.print(Str.len(Str.trim(\"\x0c\x0bab\x0b\"))); 0 }\n";
+    let source = "module m\nfn main() -> u64 uses {Console} { Console.print(\"\x0b\x0c 42\x0b\".parse_u64().unwrap_or(0)); Console.print(\"\x0c\x0bab\x0b\".trim_ascii().len()); 0 }\n";
     let module = axiom::parser::parse_module(source).unwrap();
     let wasi = emit_wasi_module(&module).unwrap();
     assert_eq!(wasi_stdout(&wasi.bytes), "42\n2\n0\n");
@@ -587,7 +587,7 @@ case!(
     21_u64,
     r#"module captures
 fn main() -> u64 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     for i in 1..4 { v.push(i); }
     let scale: u64 = 3;
     let bias: u64 = 2;
@@ -640,16 +640,16 @@ case!(
     406,
     r#"module fill
 fn main() -> u64 {
-    let mut a = Vec.new();
+    let mut a: Vec<u64> = [];
     for j in 0..65 { a.push(j * 2); }
-    let mut b = Vec.new();
+    let mut b: Vec<u64> = [];
     let mut i: u64 = 0;
     while i < 70 {
         b.push(i + 2);
         i += 1;
     }
     a.push(72);
-    a.get(64) + a.get(65) + a.len() + b.get(68) + b.len()
+    a[64] + a[65] + a.len() + b[68] + b.len()
 }
 "#
 );
@@ -690,14 +690,14 @@ case!(
     r#"module bytes_round_trip
 fn decoded(result: Result<Bytes, BytesError>, expected: Bytes) -> bool {
     match result {
-        Result<Bytes, BytesError>.Ok as ok => ok.value.eq(expected),
-        Result<Bytes, BytesError>.Err(_) => false,
+        Ok(ok) => ok.eq(expected),
+        Err(_) => false,
     }
 }
 fn round_trip(b: Bytes, hex: str, b64: str) -> bool {
     let h = b.to_hex();
     let s = b.to_base64();
-    Str.eq(h, hex) && Str.eq(s, b64)
+    h == hex && s == b64
         && decoded(Bytes.try_from_hex(h), b)
         && decoded(Bytes.try_from_base64(s), b)
 }

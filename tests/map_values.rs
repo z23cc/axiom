@@ -19,13 +19,13 @@ fn for_each_key(source: &str, test: impl Fn(&str)) {
 fn an_entry_holds_a_whole_struct_through_every_change() {
     let source = "module m
 struct P { a: u64, b: u64 }
-fn step(mut m: Map<KEY, P>, k: KEY) { let p = m.get(k); m.set(k, new P { a: p.b, b: p.a + p.b }); }
+fn step(mut m: Map<KEY, P>, k: KEY) { let p = m.get(k); m[k] = new P { a: p.b, b: p.a + p.b }; }
 fn main() -> u64 {
     let mut m = Map<KEY, P>.new();
-    for i in 0..150 { m.set(key(i), new P { a: i, b: i * 2 }); }
+    for i in 0..150 { m[key(i)] = new P { a: i, b: i * 2 }; }
     for i in 0..150 { let p = m.get(key(i)); if p.a != i || p.b != i * 2 || m.len() != 150 { return 1; } }
     let before = m.get(key(3));
-    m.set(key(3), new P { a: 0, b: 1 });
+    m[key(3)] = new P { a: 0, b: 1 };
     for i in 0..20 { step(mut m, key(3)); }
     let after = m.get(key(3));
     if before.a * 10 + before.b != 36 || after.a != 6765 || after.b != 10946 { return 2; }
@@ -52,23 +52,23 @@ enum E { A { p: P }, B { s: str }, C }
 fn size(e: E) -> u64 { match e { E.A as a => a.p.a * a.p.b, E.B as b => b.s.len(), E.C => 9 } }
 fn main() -> u64 {
     let mut t = Map<KEY, (u64, u64, u64)>.new();
-    t.set(key(1), (0, 0, 0)); t.set(key(1), (5, 6, 7));
+    t[key(1)] = (0, 0, 0); t[key(1)] = (5, 6, 7);
     let (a, b, c) = t.get(key(1));
     if a * 100 + b * 10 + c != 567 { return 1; }
     let mut e = Map<KEY, E>.new();
-    e.set(key(1), E.C); e.set(key(2), new E.B { s: "hello" }); e.set(key(3), E.C); e.set(key(1), new E.A { p: new P { a: 3, b: 4 } });
+    e[key(1)] = E.C; e[key(2)] = new E.B { s: "hello" }; e[key(3)] = E.C; e[key(1)] = new E.A { p: new P { a: 3, b: 4 } };
     if size(e.get(key(1))) * 100 + size(e.get(key(2))) * 10 + size(e.get(key(3))) != 1259 { return 2; }
     let mut o = Map<KEY, Option<u64>>.new();
-    o.set(key(1), None); o.set(key(2), Some(5)); o.set(key(1), Some(8)); o.set(key(3), None);
+    o[key(1)] = None; o[key(2)] = Some(5); o[key(1)] = Some(8); o[key(3)] = None;
     if o.get(key(1)).unwrap_or(1) * 100 + o.get(key(2)).unwrap_or(1) * 10 + o.get(key(3)).unwrap_or(1) != 851 { return 3; }
     let mut s = Map<KEY, S>.new();
-    s.set(key(1), new S { n: 1, s: "a", f: 0.5, b: false }); s.set(key(1), new S { n: 2, s: "bcd", f: 1.5, b: true });
+    s[key(1)] = new S { n: 1, s: "a", f: 0.5, b: false }; s[key(1)] = new S { n: 2, s: "bcd", f: 1.5, b: true };
     let x = s.get(key(1));
     if x.n * 10 + x.s.len() != 23 || x.f != 1.5 || !x.b { return 4; }
     let mut v = Map<KEY, V>.new();
-    v.set(key(1), new V { n: 1, v: [3] }); v.set(key(1), new V { n: 2, v: [4, 6] });
+    v[key(1)] = new V { n: 1, v: [3] }; v[key(1)] = new V { n: 2, v: [4, 6] };
     let y = v.get(key(1));
-    if y.n * 100 + y.v.len() * 10 + y.v.get(1) != 226 { return 5; }
+    if y.n * 100 + y.v.len() * 10 + y.v[1] != 226 { return 5; }
     42
 }"#;
     for_each_key(source, |source| agree(source, 42));
@@ -83,7 +83,7 @@ fn main() -> u64 {
     for r in 0..20 {
         arena {
             let mut m = Map<KEY, P>.new();
-            for i in 0..120 { m.set(key(i), new P { a: i + r, b: "abc" }); }
+            for i in 0..120 { m[key(i)] = new P { a: i + r, b: "abc" }; }
             let p = m.get(key(7)); n += p.a + p.b.len();
             m.clear(); n += m.len();
         }
@@ -94,7 +94,7 @@ fn main() -> u64 {
 struct P { a: u64, b: u64 }
 fn main() -> u64 uses { Task } {
     let mut m = Map<KEY, P>.new();
-    for i in 0..100 { m.set(key(i), new P { a: i, b: i * 3 }); }
+    for i in 0..100 { m[key(i)] = new P { a: i, b: i * 3 }; }
     let mut s = 0;
     par_for i in 0..5000 reduce(+: s) { s += m.get(key(i % 100)).b; }
     s
@@ -127,14 +127,14 @@ struct P { a: R, b: R, c: R, d: R }
 fn q(n: u64) -> Q { new Q { a: n, b: n, c: n, d: n, e: n, f: n, g: n, h: n } }
 fn r(n: u64) -> R { new R { a: q(n), b: q(n), c: q(n), d: q(n) } }
 fn p(n: u64) -> P { new P { a: r(n), b: r(n), c: r(n), d: r(n) } }
-fn made(k: KEY) -> Map<KEY, P> { let mut m = Map<KEY, P>.new(); m.set(k, p(1)); m }
+fn made(k: KEY) -> Map<KEY, P> { let mut m = Map<KEY, P>.new(); m[k] = p(1); m }
 fn main() -> u64 {
     let k = key(7);
     let mut m = Map<KEY, P>.new();
     let mut n = 0;
-    for i in 0..500000 { m.set(k, p(1)); n += m.get(k).a.a.a; }
-    for i in 0..500000 { m.set(k, p(1)); if m.remove(k) { n += 1; } }
-    for i in 0..500000 { m.set(k, p(1)); m.clear(); n += 1 - m.len(); }
+    for i in 0..500000 { m[k] = p(1); n += m.get(k).a.a.a; }
+    for i in 0..500000 { m[k] = p(1); if m.remove(k) { n += 1; } }
+    for i in 0..500000 { m[k] = p(1); m.clear(); n += 1 - m.len(); }
     for i in 0..500000 { let d = made(k); n += d.get(k).d.d.h; }
     n
 }";
@@ -149,11 +149,11 @@ fn main() -> u64 {
 fn a_key_that_is_not_there_has_a_value_only_for_a_word() {
     let words = r#"module m
 fn main() -> u64 {
-    let mut a = Map<KEY, u64>.new(); a.set(key(1), 5);
-    let mut b = Map<KEY, bool>.new(); b.set(key(1), true);
-    let mut c = Map<KEY, str>.new(); c.set(key(1), "a");
-    if b.get(key(2)) || c.get(key(2)).len() != 0 { return 1; }
-    a.get(key(2)) + 42
+    let mut a = Map<KEY, u64>.new(); a[key(1)] = 5;
+    let mut b = Map<KEY, bool>.new(); b[key(1)] = true;
+    let mut c = Map<KEY, str>.new(); c[key(1)] = "a";
+    if b.get_or(key(2), false) || c.get_or(key(2), "").len() != 0 { return 1; }
+    a.get_or(key(2), 0) + 42
 }"#;
     for_each_key(words, |source| agree(source, 42));
 
@@ -168,7 +168,7 @@ fn main() -> u64 {
 struct P {{ a: u64 }}
 enum E {{ A, B }}
 fn main() -> u64 {{
-    let mut m = Map<KEY, {ty}>.new(); m.set(key(1), {value});
+    let mut m = Map<KEY, {ty}>.new(); m[key(1)] = {value};
     let v = m.get(key(2)); {get}
 }}"
         );
@@ -196,7 +196,7 @@ fn a_zero_in_a_map_is_not_a_missing_key() {
 table U { n: u64 }
 fn main() -> u64 uses { U } {
     let mut m = Map<KEY, Key<U>>.new();
-    m.set(key(1), U.insert(4)); m.set(key(2), U.insert(5));
+    m[key(1)] = U.insert(4); m[key(2)] = U.insert(5);
     let found = match m.get_opt(key(1)) { Some(k) => U[k].n, None => 0 };
     U[m.get(key(1))].n * 1000 + U[m[key(1)]].n * 100 + U[m.get(key(2))].n * 10 + found
 }";
@@ -208,7 +208,7 @@ fn word(n: u64) -> u64 | bool { if n < 9 { return n; } n == 10 }
 fn seen(x: u64 | bool) -> u64 { 14 }
 fn main() -> u64 {
     let mut m = Map<KEY, u64 | bool>.new();
-    m.set(key(1), word(0)); m.set(key(2), word(9)); m.set(key(3), word(5));
+    m[key(1)] = word(0); m[key(2)] = word(9); m[key(3)] = word(5);
     seen(m.get(key(READ))) + seen(m[key(2)]) + seen(m.get(key(3)))
 }";
     for_each_key(&union.replace("READ", "1"), |source| {
@@ -224,7 +224,7 @@ fn a_map_with_bool_keys_holds_whole_structs() {
 struct P { a: u64, b: u64 }
 fn main() -> u64 {
     let mut m = Map<bool, P>.new();
-    m.set(true, new P { a: 1, b: 2 }); m.set(false, new P { a: 3, b: 4 }); m.set(true, new P { a: 5, b: 6 });
+    m[true] = new P { a: 1, b: 2 }; m[false] = new P { a: 3, b: 4 }; m[true] = new P { a: 5, b: 6 };
     let t = m.get(true); let f = m.get(false);
     (t.a * 1000 + t.b * 100 + f.a * 10 + f.b) * 10 + m.len()
 }",
@@ -238,7 +238,7 @@ fn a_map_of_an_enum_without_an_end_is_refused() {
 enum L { N, C { t: L } }
 fn main() -> u64 {
     let l = new L.C { t: L.N };
-    let mut m = Map<u64, L>.new(); m.set(1, l);
+    let mut m = Map<u64, L>.new(); m[1] = l;
     match m.get(1) { L.N => 0, L.C as c => 1 }
 }";
     // A compiler that runs out of its stack would end this test program too.
@@ -268,7 +268,7 @@ fn main() -> u64 {
         b.push_str("a key that is long enough to matter for the memory of this program, number ");
         b.push_str("and that takes more than one hundred and twenty-eight bytes of the heap: ");
         b.push_u64(i % 10);
-        m.set(b.as_str(), new P { a: i, b: "x" });
+        m[b.as_str()] = new P { a: i, b: "x" };
         n += m.len();
     }
     n
@@ -283,37 +283,37 @@ fn an_entry_keeps_the_memory_of_a_variable_that_ends() {
     for (body, value) in [
         (
             "let mut m = Map<u64, Vec<u64>>.new();
-             if true { let mut i = Vec<u64>.new(); i.push(53); m.set(2, i); }
-             let none = junk(); m.get(2).get(0) * 10 + m.get(2).len() + none",
+             if true { let mut i: Vec<u64> = []; i.push(53); m[2] = i; }
+             let none = junk(); m.get(2)[0] * 10 + m.get(2).len() + none",
             531,
         ),
         (
             "let mut m = Map<u64, V>.new();
-             for i in 0..5 { let mut w = Vec<u64>.new(); w.push(i + 10); let s = new V { n: i, v: w }; m.set(i, s); }
-             let mut n = junk(); for i in 0..5 { n = n * 100 + m.get(i).v.get(0); } n",
+             for i in 0..5 { let mut w: Vec<u64> = []; w.push(i + 10); let s = new V { n: i, v: w }; m[i] = s; }
+             let mut n = junk(); for i in 0..5 { n = n * 100 + m.get(i).v[0]; } n",
             1011121314,
         ),
         (
             "let mut m = Map<u64, (u64, Vec<u64>)>.new();
-             for i in 0..5 { let s = (i, [i + 10]); m.set(i, s); }
-             let mut n = junk(); for i in 0..5 { n = n * 100 + m.get(i).1.get(0); } n",
+             for i in 0..5 { let s = (i, [i + 10]); m[i] = s; }
+             let mut n = junk(); for i in 0..5 { n = n * 100 + m.get(i).1[0]; } n",
             1011121314,
         ),
         (
             "let mut m = Map<u64, Vec<u64>>.new(); let mut s = Map<u64, V>.new();
              for i in 0..3 { fill(mut m, i + 10); fill_struct(mut s, i + 20); }
              let mut n = junk();
-             for i in 0..3 { n = (n * 100 + m.get(i + 10).get(0)) * 100 + s.get(i + 20).v.get(0); } n",
+             for i in 0..3 { n = (n * 100 + m.get(i + 10)[0]) * 100 + s.get(i + 20).v[0]; } n",
             102011211222,
         ),
         (
-            "let mut h = new H { m: Map.new(), s: Map.new() };
+            "let mut h = new H { m: Map<u64, u64>.new(), s: Map<u64, V>.new() };
              for k in 0..3 {
-                 let mut i = Vec<u64>.new(); i.push(k + 50); h.m.set(k, i);
-                 let s = new V { n: k, v: [k + 60] }; h.s.set(k, s);
+                 let mut i: Vec<u64> = []; i.push(k + 50); h.m[k] = i;
+                 let s = new V { n: k, v: [k + 60] }; h.s[k] = s;
              }
              let mut n = junk();
-             for k in 0..3 { n = (n * 100 + h.m.get(k).get(0)) * 100 + h.s.get(k).v.get(0); } n",
+             for k in 0..3 { n = (n * 100 + h.m.get(k)[0]) * 100 + h.s.get(k).v[0]; } n",
             506051615262,
         ),
     ] {
@@ -321,8 +321,8 @@ fn an_entry_keeps_the_memory_of_a_variable_that_ends() {
             "module m
 struct V {{ n: u64, v: Vec<u64> }}
 struct H {{ m: Map<u64, Vec<u64>>, s: Map<u64, V> }}
-fn fill(mut m: Map<u64, Vec<u64>>, k: u64) {{ let mut i = Vec<u64>.new(); i.push(k); m.set(k, i); }}
-fn fill_struct(mut m: Map<u64, V>, k: u64) {{ let s = new V {{ n: k, v: [k] }}; m.set(k, s); }}
+fn fill(mut m: Map<u64, Vec<u64>>, k: u64) {{ let mut i: Vec<u64> = []; i.push(k); m[k] = i; }}
+fn fill_struct(mut m: Map<u64, V>, k: u64) {{ let s = new V {{ n: k, v: [k] }}; m[k] = s; }}
 fn junk() -> u64 {{ let mut n = 0; for i in 0..50 {{ let z: Vec<u64> = [9, 9]; n += z.len(); }} n - 100 }}
 fn main() -> u64 {{ {body} }}"
         );
@@ -336,7 +336,7 @@ fn a_compiled_program_names_the_line_that_asks_for_a_vector_of_structs() {
 struct P { a: u64, b: u64 }
 fn main() -> u64 {
     let mut m = Map<KEY, P>.new();
-    m.set(key(1), new P { a: 6, b: 7 });
+    m[key(1)] = new P { a: 6, b: 7 };
     m.values().len() + 41
 }";
     let message = "line 6: a compiled program has no vector of `P`; read the values with `get`";
@@ -355,10 +355,10 @@ fn main() -> u64 {
 #[test]
 fn word_containers_check_byte_literals() {
     for body in [
-        "let mut m = Map<u64,u8>.new(); m.set(1, 256); m.len()",
+        "let mut m = Map<u64,u8>.new(); m[1] = 256; m.len()",
         "let mut m = Map<u64,u8>.new(); m[1] = 256; m.len()",
         "let mut m = Map<u8,u64>.new(); m[256] = 1; m.len()",
-        "let mut m = Map<u8,u64>.new(); m.set(256, 1); m.len()",
+        "let mut m = Map<u8,u64>.new(); m[256] = 1; m.len()",
         "let c = Channel<u8>.new(); c.send(256); c.recv()",
     ] {
         let source = format!("module m fn main() -> u64 uses {{ Task }} {{ {body} }}");
@@ -377,7 +377,7 @@ fn byte_histograms_and_lookup_defaults_use_words() {
     fn count(k: u64) -> u64 {
         let mut m = Map<u8,u8>.new();
         m[k] = k;
-        m.set(k, m[k] + 1);
+        m[k] = m.get_or(k, 0) + 1;
         m.get_or(k, 70000) + m.get_or(256, 70000)
     }
     fn main() -> u64 { count(7) }",
@@ -390,7 +390,7 @@ fn map_snapshots_expand_plain_aliases() {
     agree(
         "module m type N = u64; type Id = N;
     fn main() -> u64 {
-        let mut m = Map<N,Id>.new(); m.set(2, 7);
+        let mut m = Map<N,Id>.new(); m[2] = 7;
         let k: Vec<u64> = m.keys(); let v: Vec<u64> = m.values();
         k[0] + v[0]
     }",

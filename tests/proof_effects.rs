@@ -587,7 +587,7 @@ fn checker_rejects_builtin_collisions_and_impure_memoization() {
         ),
         (
             "table T { v: u64 }
-             fn b(x: Vec<u64>) -> u64 { let mut s: u64 = 0; for T in x { s = s + T; } s }",
+             fn b(x: Vec<u64>) -> u64 { let mut s: u64 = 0; for T in x { s += T; } s }",
             Some("RESERVED_SYMBOL"),
         ),
         (
@@ -606,7 +606,7 @@ fn checker_rejects_builtin_collisions_and_impure_memoization() {
         ),
         (
             "@memo
-             fn g(mut a: u64) -> u64 { a = a + 1; a }",
+             fn g(mut a: u64) -> u64 { a += 1; a }",
             Some("MEMO_IMPURE_FN"),
         ),
     ] {
@@ -1114,7 +1114,7 @@ fn generic_copies_enforce_concurrent_and_arena_ownership() {
             ch.send(x);
         }
         fn main() -> u64 uses { Task } {
-            let v = Vec.new();
+            let v: Vec<u64> = [];
             let ch = Channel<Vec<u64>>.new();
             forward(v, ch);
             0
@@ -1137,7 +1137,7 @@ fn generic_copies_enforce_concurrent_and_arena_ownership() {
             0
         }
         fn main() -> u64 uses { Task } {
-            let v = Vec.new();
+            let v: Vec<u64> = [];
             share_in_spawn(v)
         }";
     let m2 = axiom::parser::parse_module(spawn_src).unwrap();
@@ -1160,7 +1160,7 @@ fn generic_copies_enforce_concurrent_and_arena_ownership() {
             0
         }
         fn main() -> u64 {
-            let v = Vec.new();
+            let v: Vec<u64> = [];
             leak_arena(v)
         }";
     let m3 = axiom::parser::parse_module(arena_src).unwrap();
@@ -1343,7 +1343,7 @@ fn container_indexing_and_compound_assignment_require_safety() {
                  requires { i < v.len() } ensures |r| { r <= 18446744073709551615 } { v[i].a }",
         ),
         (
-            r#"fn f(mut m: Map<str, u64>, i: u64) -> u64 ensures |r| { r == i } { m["a"] += 1; i }"#,
+            r#"fn f(mut m: Map<str, u64>, i: u64) -> u64 ensures |r| { r == i } { m["a"] = m.get_or("a", 0) + 1; i }"#,
             ProofFailed,
             r#"fn f(mut m: Map<str, u64>, i: u64) -> u64 ensures |r| { r == i } { m["a"] = 1; i }"#,
         ),
@@ -1368,12 +1368,12 @@ fn index_assignment_and_call_argument_evaluation_order() {
              }",
         ),
         (
-            "fn bump(mut n: u64) -> u64 { n = n + 1; n }
+            "fn bump(mut n: u64) -> u64 { n += 1; n }
              fn f(a: u64) -> u64 requires { a == 0 } ensures |r| { r == 1 } {
                  let mut x = a; let mut v = [10, 20, 30]; v[x] = bump(mut x);
                  if v[0] == 10 && v[1] == 1 { 1 } else { 2 }
              }",
-            "fn bump(mut n: u64) -> u64 { n = n + 1; n }
+            "fn bump(mut n: u64) -> u64 { n += 1; n }
              fn f(a: u64) -> u64 requires { a == 0 } ensures |r| { r == 2 } {
                  let mut x = a; let mut v = [10, 20, 30]; v[x] = bump(mut x);
                  if v[0] == 10 && v[1] == 1 { 1 } else { 2 }
@@ -1412,11 +1412,11 @@ fn index_assignment_and_call_argument_evaluation_order() {
     for source in [
         "fn add(mut v: Vec<u64>, x: u64) { v.push(x); }
          fn f(mut v: Vec<u64>) -> u64 { add(mut v, v.pop()); v.len() }",
-        "fn poke(mut v: Vec<u64>, i: u64, x: u64) requires { i < v.len() } { v.set(i, x); }
+        "fn poke(mut v: Vec<u64>, i: u64, x: u64) requires { i < v.len() } { v[i] = x; }
          fn reset(mut v: Vec<u64>) -> u64 { v = [1]; 7 }
          fn f(mut v: Vec<u64>) requires { v.len() == 5000 } { poke(mut v, 4999, reset(mut v)); }",
-        "fn add(mut n: u64, x: u64) { n = n +% x; }
-         fn inc(mut n: u64) -> u64 { n = n +% 1; n }
+        "fn add(mut n: u64, x: u64) { n +%= x; }
+         fn inc(mut n: u64) -> u64 { n +%= 1; n }
          fn f() -> u64 { let mut n: u64 = 0; add(mut n, inc(mut n)); n }",
     ] {
         let m = axiom::parser::parse_module(&format!("module m\n{source}")).unwrap();
@@ -1435,7 +1435,7 @@ fn a_change_in_a_struct_that_a_vector_holds_falls_back() {
          }",
         "struct P { v: Vec<u64> }
          fn f() -> u64 ensures |r| { r == 1 } {
-             let p = new P { v: [1] }; let mut w = Vec<P>.new(); w.push(p); w[0].v.push(2); w[0].v.len()
+             let p = new P { v: [1] }; let mut w: Vec<P> = []; w.push(p); w[0].v.push(2); w[0].v.len()
          }",
     ] {
         assert_statuses(source, &[("f", FallbackSim)]);
@@ -1497,7 +1497,7 @@ fn container_lent_to_an_effect_falls_back() {
     assert_statuses(
         "effect Sink { fn put(v: Vec<u64>) -> u64; }
          fn f() -> u64 uses { Sink } ensures |r| { r == 0 } {
-             let mut v: Vec<u64> = Vec.new(); Sink.put(v); v.len()
+             let mut v: Vec<u64> = []; Sink.put(v); v.len()
          }",
         &[("f", FallbackSim)],
     );
@@ -1508,9 +1508,9 @@ fn callers_follow_method_bodies_and_check_method_safety() {
     assert_statuses(
         "struct C { n: u64 }
          impl C {
-             fn inc(mut self) { self.n = self.n + 1; }
+             fn inc(mut self) { self.n += 1; }
              fn get(self) -> u64 { self.n }
-             fn new(n: u64) -> C { new C { n: n } }
+             fn new(n: u64) -> C { new C { n } }
              fn div(self, d: u64) -> u64 { self.n / d }
              fn pick(self, k: u64) -> u64 {
                  if k == 0 { 1 }
@@ -1539,10 +1539,10 @@ fn methods_follow_borrowed_and_mut_containers() {
              fn add(self, mut v: Vec<u64>) { v.push(self.n); }
          }
          fn g(b: B) -> u64 ensures |r| { r == 0 } {
-             let mut v: Vec<u64> = Vec.new(); b.look(v); v.len()
+             let mut v: Vec<u64> = []; b.look(v); v.len()
          }
          fn h(b: B) -> u64 ensures |r| { r == b.n } {
-             let mut v: Vec<u64> = Vec.new(); b.add(mut v); v[0]
+             let mut v: Vec<u64> = []; b.add(mut v); v[0]
          }",
         &[("g", Proven), ("h", Proven)],
     );
@@ -1552,7 +1552,7 @@ fn methods_follow_borrowed_and_mut_containers() {
 fn nested_mut_field_calls_and_methods_in_loops_prove_and_run() {
     let source = "struct T { n: u64 }
         struct Node { t: T, u: T }
-        impl T { fn bump(mut self) { self.n = self.n + 1; } }
+        impl T { fn bump(mut self) { self.n += 1; } }
         fn set(mut x: u64) { x = 5; }
         fn f() -> u64 ensures |r| { r == 312 } {
             let mut k = new Node { t: new T { n: 1 }, u: new T { n: 2 } };
@@ -1567,7 +1567,7 @@ fn nested_mut_field_calls_and_methods_in_loops_prove_and_run() {
         fn loopy() -> u64 ensures |r| { r == 3 } {
             let mut c = new T { n: 0 };
             let mut i: u64 = 0;
-            while i < 3 invariant { c.n == i, i <= 3 } { c.bump(); i = i + 1; }
+            while i < 3 invariant { c.n == i, i <= 3 } { c.bump(); i += 1; }
             c.n
         }
         fn main() -> u64 { f() + loopy() }";
@@ -1633,7 +1633,7 @@ fn trait_generic_table_and_value_methods_prove_in_callers() {
             "struct A { n: u64 }
              impl A {
                  fn n2(self) -> u64 { let n = self.n; let r = n + 1; r }
-                 fn inc(mut self) -> u64 { self.n = self.n + 1; self.n }
+                 fn inc(mut self) -> u64 { self.n += 1; self.n }
              }
              fn f() -> u64 ensures |r| { r == 126 } {
                  let n: u64 = 5; let mut a = new A { n: 1 };

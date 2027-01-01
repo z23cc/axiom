@@ -93,7 +93,7 @@ fn main() -> u64
     let r_get = sanitize(Net.http_get("127.0.0.1", port, "/users/42"));
     let r_post = sanitize(Net.http_post("127.0.0.1", port, "/echo", "apex19"));
     let mut http_ok: u64 = 0;
-    if Str.contains(r_get, "user=42") && Str.contains(r_post, "echo=apex19") {
+    if r_get.contains("user=42") && r_post.contains("echo=apex19") {
         http_ok = 500;
     }
 

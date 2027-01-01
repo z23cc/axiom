@@ -62,23 +62,23 @@ fn correct_state(s: State, left: u64, right: u64, cmd: Command) -> bool {
 
 fn correct_event(event: Option<Event>, cmd: Command) -> bool {
     match event {
-        Option<Event>.Some as e => e.value.id == cmd.id && e.value.from == cmd.from && e.value.amount == cmd.amount,
-        Option<Event>.None => false,
+        Some(e) => e.id == cmd.id && e.from == cmd.from && e.amount == cmd.amount,
+        None => false,
     }
 }
 
 fn transfer_and_retry(s: State, cmd: Command, left: u64, right: u64) -> Result<Transition, LedgerError> {
     let sent = apply(s, cmd)?;
     if !correct_state(sent.state, left, right, cmd) || !correct_event(sent.event, cmd) {
-        return new Result<Transition, LedgerError>.Err { error: new LedgerError { code: 10 } };
+        return Err(new LedgerError { code: 10 });
     }
     apply(sent.state, cmd)
 }
 
 fn replay_ok(t: Transition, left: u64, right: u64, cmd: Command) -> bool {
     let silent = match t.event {
-        Option<Event>.Some => false,
-        Option<Event>.None => true,
+        Some(_) => false,
+        None => true,
     };
     silent && correct_state(t.state, left, right, cmd)
 }
@@ -88,7 +88,7 @@ fn round_trip(last: Command) -> Result<Transition, LedgerError> {
     let first = new Command { id: 1, from: 0, amount: max };
     let retry = transfer_and_retry(initial(max, 0), first, 0, max)?;
     if !replay_ok(retry, 0, max, first) {
-        return new Result<Transition, LedgerError>.Err { error: new LedgerError { code: 11 } };
+        return Err(new LedgerError { code: 11 });
     }
     transfer_and_retry(retry.state, last, 7, 18446744073709551608)
 }
@@ -96,8 +96,8 @@ fn round_trip(last: Command) -> Result<Transition, LedgerError> {
 fn main() -> u64 {
     let last = new Command { id: 18446744073709551615, from: 1, amount: 7 };
     match round_trip(last) {
-        Result<Transition, LedgerError>.Ok as ok => if replay_ok(ok.value, 7, 18446744073709551608, last) { 42 } else { 12 },
-        Result<Transition, LedgerError>.Err as err => err.error.code,
+        Ok(ok) => if replay_ok(ok, 7, 18446744073709551608, last) { 42 } else { 12 },
+        Err(err) => err.code,
     }
 }
 "#;
@@ -110,9 +110,9 @@ fn invalid_commands_return_distinct_ledger_errors() {
 import ledger;
 
 fn code(s: State, id: u64, from: u64, amount: u64) -> u64 {
-    match apply(s, new Command { id: id, from: from, amount: amount }) {
-        Result<Transition, LedgerError>.Ok => 0,
-        Result<Transition, LedgerError>.Err as e => e.error.code,
+    match apply(s, new Command { id, from, amount }) {
+        Ok(_) => 0,
+        Err(e) => e.code,
     }
 }
 

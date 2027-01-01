@@ -21,7 +21,7 @@ fn index_get_and_iteration_borrow_until_the_last_use() {
             let mut t = 0;
             for i in 0..v.len() {
                 let r = v[i];
-                let q = v.get(i);
+                let q = v[i];
                 t += r.len() + q[0];
             }
             for r in v { t += r.len(); }
@@ -33,7 +33,7 @@ fn index_get_and_iteration_borrow_until_the_last_use() {
 
     let source = "module a
         fn read(mut v: Vec<Vec<u64>>) -> u64 {
-            let x = v[0]; let n = x.len(); v.set(0, [1]); n
+            let x = v[0]; let n = x.len(); v[0] = [1]; n
         }
         fn main() -> u64 { let mut v = [[7, 8, 9]]; read(mut v) }";
     assert!(!read_retains(source));
@@ -58,7 +58,7 @@ fn a_later_iteration_can_still_need_the_original_row() {
 fn a_table_can_hold_another_handle_to_the_same_rows() {
     let source = "module a
         table T { rows: Vec<Vec<u64>> }
-        fn change(k: Key<T>) uses { T } { T[k].rows.set(0, [1]); }
+        fn change(k: Key<T>) uses { T } { T[k].rows[0] = [1]; }
         fn read(v: Vec<Vec<u64>>, k: Key<T>) -> u64 uses { T } {
             let x = v[0]; change(k); x.len()
         }
@@ -73,20 +73,20 @@ fn a_table_can_hold_another_handle_to_the_same_rows() {
 #[test]
 fn a_reader_can_outlive_a_slot_an_iteration_or_a_temporary() {
     for body in [
-        "let v = rows(); let mut a = take v; let x = a.get(0); a.set(0, [1]); x.len()",
+        "let v = rows(); let mut a = take v; let x = a[0]; a[0] = [1]; x.len()",
         "let mut v = rows(); let x = v[0]; replace(mut v); x.len()",
         "let mut v = rows(); let x = v[0]; v = [[2]]; x.len()",
-        "let x = rows().get(0); x.len()",
-        "let mut v = rows(); let mut saved = Vec.new();
-         for x in v { saved = x.clone(); } v.set(0, [1]); saved.len()",
-        "let mut v = rows(); let x = v.get(0); let mut saved = Vec.new();
-         if x.len() > 1 { saved = x.clone(); } v.set(0, [1]); saved.len()",
-        "let mut v = rows(); let x = v[0]; let size = |i| x.len() + i; v.set(0, [1]); size(0)",
+        "let x = rows()[0]; x.len()",
+        "let mut v = rows(); let mut saved: Vec<u64> = [];
+         for x in v { saved = x.clone(); } v[0] = [1]; saved.len()",
+        "let mut v = rows(); let x = v[0]; let mut saved: Vec<u64> = [];
+         if x.len() > 1 { saved = x.clone(); } v[0] = [1]; saved.len()",
+        "let mut v = rows(); let x = v[0]; let size = |i| x.len() + i; v[0] = [1]; size(0)",
     ] {
         let source = format!(
             "module a
             fn rows() -> Vec<Vec<u64>> {{ [[7, 8, 9]] }}
-            fn replace(mut v: Vec<Vec<u64>>) {{ v.set(0, [1]); }}
+            fn replace(mut v: Vec<Vec<u64>>) {{ v[0] = [1]; }}
             fn main() -> u64 {{ {body} }}"
         );
         engines::agree(&source, 3);

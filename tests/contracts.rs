@@ -118,18 +118,18 @@ fn a_function_or_loop_has_one_decreases() {
 fn a_measure_ends_before_the_body() {
     engines::agree(
         "module measures
-        fn empty(N: u64) -> unit
+        fn empty(N: u64)
             decreases { N }
         {}
         fn last(N: u64) -> u64 decreases { N } { if N == 0 { 7 } else { last(N - 1) } }
         fn up(N: u64) -> u64 {
             let mut i = 0;
-            while i < N decreases { N - i } { i = i + 1; }
+            while i < N decreases { N - i } { i += 1; }
             i
         }
         fn down(n: u64) -> u64 {
             let mut I = n;
-            while I > 0 decreases { I } { I = I - 1; }
+            while I > 0 decreases { I } { I -= 1; }
             I
         }
         fn main() -> u64 { empty(3); last(3) * 100 + up(4) * 10 + down(5) }",
@@ -587,19 +587,19 @@ fn vec_array_ops(x: u64) -> u64
     requires { x <= 1000 }
     ensures |r| { r == x * 2 + 15 }
 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(10);
     v.push(x);
     v[0] = 15;
     v.push(x);
     let last = v.pop();
-    v.get(0) + v[1] + last
+    v[0] + v[1] + last
 }
 
 fn vec_oob_bug() -> u64
     ensures |r| { r >= 0 }
 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(42);
     v[2]
 }
@@ -608,23 +608,23 @@ fn map_array_ops(k1: u64, k2: u64, val: u64) -> u64
     requires { k1 != k2, val <= 500 }
     ensures |r| { r == val + 7 }
 {
-    let mut m: Map<u64, u64> = Map.new();
-    m.set(k1, val);
-    m.set(k2, 99);
-    m.set(k1, val + 5);
+    let mut m: Map<u64, u64> = Map<u64, u64>.new();
+    m[k1] = val;
+    m[k2] = 99;
+    m[k1] = val + 5;
     let had_k2 = m.remove(k2);
-    let bonus: u64 = if had_k2 && !m.has(k2) && m.len() == 1 && m.get(k2) == 0 { 2 } else { 0 };
-    m.get(k1) + bonus
+    let bonus: u64 = if had_k2 && !m.has(k2) && m.len() == 1 && m.get_or(k2, 0) == 0 { 2 } else { 0 };
+    m.get_or(k1, 0) + bonus
 }
 
 fn const_while_vec_unroll() -> u64
     ensures |r| { r == 10 }
 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     let mut i: u64 = 0;
     while i < 5 {
         v.push(i);
-        i = i + 1;
+        i += 1;
     }
     v[0] + v[1] + v[2] + v[3] + v[4]
 }
@@ -636,8 +636,8 @@ fn auto_inv_linear_acc(n: u64, k: u64) -> u64
     let mut acc: u64 = 0;
     let mut i: u64 = 0;
     while i < n {
-        acc = acc + k;
-        i = i + 1;
+        acc += k;
+        i += 1;
     }
     acc
 }
@@ -649,8 +649,8 @@ fn auto_inv_triangular(n: u64) -> u64
     let mut acc: u64 = 0;
     let mut i: u64 = 0;
     while i < n {
-        acc = acc + i;
-        i = i + 1;
+        acc += i;
+        i += 1;
     }
     acc
 }
@@ -659,11 +659,11 @@ fn auto_inv_vec_fill(n: u64) -> u64
     requires { n <= 1000 }
     ensures |r| { r == n }
 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     let mut i: u64 = 0;
     while i < n {
         v.push(i);
-        i = i + 1;
+        i += 1;
     }
     v.len()
 }
@@ -675,8 +675,8 @@ fn auto_inv_countdown(n: u64) -> u64
     let mut acc: u64 = 0;
     let mut k: u64 = n;
     while k > 0 {
-        acc = acc + 3;
-        k = k - 1;
+        acc += 3;
+        k -= 1;
     }
     acc
 }
@@ -688,8 +688,8 @@ fn auto_inv_buggy_post(n: u64) -> u64
     let mut acc: u64 = 0;
     let mut i: u64 = 0;
     while i < n {
-        acc = acc + 3;
-        i = i + 1;
+        acc += 3;
+        i += 1;
     }
     acc
 }
@@ -731,7 +731,7 @@ fn contract_calls_check_argument_domains_before_using_postconditions() {
                  let n = v.len();
                  let mut k: u64 = 0;
                  while k < 3 invariant { k <= 3, v.len() == n, id(n - i - 1) >= 0 } { k += 1; }
-                 v.set(i, 7);
+                 v[i] = 7;
              }",
             "fn id(x: u64) -> u64 ensures |r| { r == x } { x }
              fn f(mut v: Vec<u64>, i: u64)
@@ -739,7 +739,7 @@ fn contract_calls_check_argument_domains_before_using_postconditions() {
                  let n = v.len();
                  let mut k: u64 = 0;
                  while k < 3 invariant { k <= 3, v.len() == n, id(n - i - 1) >= 0 } { k += 1; }
-                 v.set(i, 7);
+                 v[i] = 7;
              }",
         ),
         (
@@ -778,8 +778,8 @@ fn contract_expressions_prove_checked_arithmetic_and_bounds() {
             "fn f(a: u64, b: u64) -> u64 requires { b > 0 } ensures |r| { r == 0 || a / b == a / b } { 1 }",
         ),
         (
-            "fn f(v: Vec<u64>) -> u64 ensures |r| { r == v.get(5) || r == 1 } { 1 }",
-            "fn f(v: Vec<u64>) -> u64 requires { v.len() > 5 } ensures |r| { r == v.get(5) || r == 1 } { 1 }",
+            "fn f(v: Vec<u64>) -> u64 ensures |r| { r == v[5] || r == 1 } { 1 }",
+            "fn f(v: Vec<u64>) -> u64 requires { v.len() > 5 } ensures |r| { r == v[5] || r == 1 } { 1 }",
         ),
     ] {
         verify_fn(wrong, "f", VerifyStatus::ProofFailed);
@@ -817,7 +817,7 @@ fn loops_in_measures_add_no_facts() {
 fn untracked_requires_clause_reports_precondition_unknown() {
     let m = parse_module(
         r#"module m
-        fn f() -> u64 requires { Str.contains("left", "right") } ensures |r| { r == 1 } { 0 }"#,
+        fn f() -> u64 requires { "left".contains("right") } ensures |r| { r == 1 } { 0 }"#,
     )
     .unwrap();
     let chk = axiom::check::check_module(&m);
@@ -835,7 +835,7 @@ fn untracked_requires_clause_reports_precondition_unknown() {
 #[test]
 fn text_length_requires_passes_unchecked_and_proves_numeric_contract() {
     verify_fn(
-        "fn first(s: str) -> u64 requires { s.len() > 0 } { Str.byte_at(s, 0) }",
+        "fn first(s: str) -> u64 requires { s.len() > 0 } { s.byte_at_or(0, 0) }",
         "first",
         VerifyStatus::Unchecked,
     );
@@ -850,7 +850,7 @@ fn text_length_requires_passes_unchecked_and_proves_numeric_contract() {
 fn untracked_text_requires_clause_proves_unrelated_ensures_or_falls_back() {
     verify_fn(
         r#"fn sub(s: str, k: u64) -> u64
-               requires { Str.contains(s, "a"), k < 9 }
+               requires { s.contains("a"), k < 9 }
                ensures |r| { r < 10 } { k + 1 }"#,
         "sub",
         VerifyStatus::Proven,
@@ -858,7 +858,7 @@ fn untracked_text_requires_clause_proves_unrelated_ensures_or_falls_back() {
     let m = parse_module(
         r#"module m
         fn sub(s: str, k: u64) -> u64
-            requires { Str.contains(s, "a"), k < 9 }
+            requires { s.contains("a"), k < 9 }
             ensures |r| { r < 5 } { k + 1 }"#,
     )
     .unwrap();
@@ -878,7 +878,7 @@ fn untracked_text_requires_clause_proves_unrelated_ensures_or_falls_back() {
 fn text_length_callers_check_requires_and_prove_length_bounds() {
     let m = parse_module(
         r#"module m
-        fn first(s: str) -> u64 requires { s.len() > 0 } { Str.byte_at(s, 0) }
+        fn first(s: str) -> u64 requires { s.len() > 0 } { s.byte_at_or(0, 0) }
         fn ok() -> u64 ensures |r| { true } { first("x") }
         fn empty() -> u64 ensures |r| { true } { first("") }
         fn unguarded(s: str) -> u64 ensures |r| { true } { first(s) }
@@ -931,7 +931,7 @@ fn text_equality_tracks_length_transitivity_and_contradictions() {
 #[test]
 fn empty_string_is_unique_by_length_and_equality() {
     verify_fn(
-        r#"fn is_empty(s: str) -> bool requires { Str.len(s) == 0 } ensures |r| { r } { s == "" }"#,
+        r#"fn is_empty(s: str) -> bool requires { s.len() == 0 } ensures |r| { r } { s == "" }"#,
         "is_empty",
         VerifyStatus::Proven,
     );

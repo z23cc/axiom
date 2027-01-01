@@ -10,13 +10,13 @@ fn equal_range(v: Vec<u64>, key: u64, k: u64) -> Certificate
     ensures |r| {
         r.lo <= v.len(), r.hi <= v.len(),
         if r.left < r.right {
-            r.right < v.len() && v.get(r.left) > v.get(r.right)
+            r.right < v.len() && v[r.left] > v[r.right]
         } else {
             r.lo <= r.hi &&
             (k >= v.len() ||
-                (k < r.lo && v.get(k) < key) ||
-                (k >= r.lo && k < r.hi && v.get(k) == key) ||
-                (k >= r.hi && v.get(k) > key))
+                (k < r.lo && v[k] < key) ||
+                (k >= r.lo && k < r.hi && v[k] == key) ||
+                (k >= r.hi && v[k] > key))
         }
     }
 {
@@ -26,7 +26,7 @@ fn equal_range(v: Vec<u64>, key: u64, k: u64) -> Certificate
         return new Certificate { lo, hi, left: hi, right: lo - 1 };
     }
     if k < v.len() {
-        let x = v.get(k);
+        let x = v[k];
         if k < lo && x >= key {
             return new Certificate { lo, hi, left: k, right: lo - 1 };
         }

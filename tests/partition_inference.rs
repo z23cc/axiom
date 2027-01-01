@@ -5,13 +5,13 @@ use support::cli;
 
 const LOWER_BOUND: &str = "pure module partition
 fn lower_bound(v: Vec<u64>, key: u64) -> u64
-    ensures |r| { r <= v.len(), r == 0 || v.get(r - 1) < key, r == v.len() || v.get(r) >= key }
+    ensures |r| { r <= v.len(), r == 0 || v[r - 1] < key, r == v.len() || v[r] >= key }
 {
     let mut lo: u64 = 0;
     let mut hi = v.len();
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if v.get(mid) < key {
+        if v[mid] < key {
             lo = mid + 1;
         } else {
             hi = mid;

@@ -12,7 +12,7 @@ const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
 const FORMS: &[(&str, u64)] = &[
     // Reads.
     (
-        "let v = [new P { a: A, n: 4 }, new P { a: B, n: 5 }]; k(v[1].a) * 10 + v.get(0).n",
+        "let v = [new P { a: A, n: 4 }, new P { a: B, n: 5 }]; k(v[1].a) * 10 + v[0].n",
         24,
     ),
     (
@@ -34,7 +34,7 @@ const FORMS: &[(&str, u64)] = &[
         21,
     ),
     (
-        "let mut v: Vec<P> = Vec.new(); v.push(new P { a: A, n: 4 }); v.push(v[0]); let p = v[1]; v.set(0, new P { a: B, n: 9 }); v.push(p); at(v, 0) * 100 + at(v, 2)",
+        "let mut v: Vec<P> = []; v.push(new P { a: A, n: 4 }); v.push(v[0]); let p = v[1]; v[0] = new P { a: B, n: 9 }; v.push(p); at(v, 0) * 100 + at(v, 2)",
         2914,
     ),
     (
@@ -42,7 +42,7 @@ const FORMS: &[(&str, u64)] = &[
         1437,
     ),
     (
-        "let mut v = Vec<P>.new(); for i in 0..5 { v.push(new P { a: if i == 3 { B } else { A }, n: v.len() }); } at(v, 3) * 100 + at(v, 4)",
+        "let mut v: Vec<P> = []; for i in 0..5 { v.push(new P { a: if i == 3 { B } else { A }, n: v.len() }); } at(v, 3) * 100 + at(v, 4)",
         2314,
     ),
     // A loop over the elements sees the vector as it was.
@@ -111,7 +111,7 @@ struct Q { p: P, m: u64 }
 enum E { X { n: u64 }, Y }
 impl P { fn plus(self, v: Vec<P>) -> u64 { k(self.a) + k(v[1].a) + v[1].n } }
 fn k(x: T) -> u64 { if IS_A { 1 } else { if IS_B { 2 } else { 3 } } }
-fn mk(n: u64) -> Vec<P> { let mut v = Vec<P>.new(); for i in 0..n { v.push(new P { a: A, n: i + 1 }); } v }
+fn mk(n: u64) -> Vec<P> { let mut v: Vec<P> = []; for i in 0..n { v.push(new P { a: A, n: i + 1 }); } v }
 fn at(v: Vec<P>, i: u64) -> u64 { k(v[i].a) * 10 + v[i].n }
 fn first(v: Vec<P>) -> P { v[0] }
 fn sum(v: Vec<P>) -> u64 { let mut s = 0; for p in v { s += k(p.a); } s }
@@ -155,7 +155,7 @@ fn every_form_works_with_every_type_of_field() {
         main += &format!(
             "let live_{nth} = Mem.live_allocs(); let got_{nth} = case_{nth}();
              let left_{nth} = Mem.live_allocs(); Console.print(got_{nth});
-             if left_{nth} != live_{nth} {{ Console.print({nth}999999); }}\n"
+             if left_{nth} != live_{nth} {{ Console.print(1{nth}999999); }}\n"
         );
     }
     let source = format!(
@@ -200,8 +200,8 @@ fn columns_belong_to_one_vector_and_one_field() {
           struct S { b__c: u64, b: I }
           fn main() -> u64 { let s = [new S { b__c: 1, b: new I { c: 3 } }]; s[0].b__c * 10 + s[0].b.c }", "13"),
         ("struct P { a: u64, b: u64 }
-          fn next(mut c: u64) -> u64 { c = c + 1; c }
-          fn main() -> u64 { let mut c = 0; let mut v = Vec<P>.new(); v.push(new P { b: next(mut c), a: next(mut c) }); v[0].a * 10 + v[0].b }", "21"),
+          fn next(mut c: u64) -> u64 { c += 1; c }
+          fn main() -> u64 { let mut c = 0; let mut v: Vec<P> = []; v.push(new P { b: next(mut c), a: next(mut c) }); v[0].a * 10 + v[0].b }", "21"),
         ("struct P { a: u64, b: u64 }
           fn made(mut p: P) -> Vec<P> { p.a = 7; [new P { a: 1, b: 2 }] }
           fn tens(p: P, v: Vec<P>) -> u64 { p.a * 10 + v[0].b }
@@ -251,7 +251,7 @@ fn an_unused_field_or_element_still_faults() {
     let programs = [
         ("let v = [new P { a: 1, b: 10 / z }]; v[0].a", "div"),
         (
-            "let mut v = Vec<P>.new(); v.push(new P { a: 1, b: z - 1 }); v[0].a",
+            "let mut v: Vec<P> = []; v.push(new P { a: 1, b: z - 1 }); v[0].a",
             "underflow",
         ),
         ("let v = [new F { a: 1, f: 1.5 + (10 / z) }]; v[0].a", "div"),
@@ -330,9 +330,9 @@ struct P { a: u64, b: u64, c: u64 }
 struct Q { a: u64, b: u64 }
 fn main() -> u64 {
     let mut n = 0;
-    if n == 0 { let mut v = Vec<P>.new(); v.push(new P { a: 1, b: 2, c: 3 }); n += v[0].a; }
-    if n == 1 { let mut v = Vec<Q>.new(); v.push(new Q { a: 1, b: 2 }); n += v[0].a + v[0].b; }
-    let mut read_v = Vec<P>.new();
+    if n == 0 { let mut v: Vec<P> = []; v.push(new P { a: 1, b: 2, c: 3 }); n += v[0].a; }
+    if n == 1 { let mut v: Vec<Q> = []; v.push(new Q { a: 1, b: 2 }); n += v[0].a + v[0].b; }
+    let mut read_v: Vec<P> = [];
     read_v.push(new P { a: 1, b: 2, c: 3 });
     n + read_v[0].c
 }";

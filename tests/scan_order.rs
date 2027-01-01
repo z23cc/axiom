@@ -5,12 +5,12 @@ use support::cli;
 const ARGMAX: &str = "pure module scans
 fn argmax(v: Vec<u64>, k: u64) -> u64
     requires { k < v.len() }
-    ensures |r| { r < v.len(), v.get(r) >= v.get(k) }
+    ensures |r| { r < v.len(), v[r] >= v[k] }
 {
     let mut best: u64 = 0;
     let mut i: u64 = 1;
     while i < v.len() decreases { v.len() - i } {
-        if v.get(i) > v.get(best) { best = i; }
+        if v[i] > v[best] { best = i; }
         i += 1;
     }
     best
@@ -20,11 +20,11 @@ fn argmax(v: Vec<u64>, k: u64) -> u64
 const INVERSION: &str = "pure module scans
 fn inversion(v: Vec<u64>, k: u64) -> u64
     requires { k < v.len() }
-    ensures |r| { r > 0, r <= v.len(), r == v.len() || v.get(r - 1) > v.get(r), k == 0 || k >= r || v.get(k - 1) <= v.get(k) }
+    ensures |r| { r > 0, r <= v.len(), r == v.len() || v[r - 1] > v[r], k == 0 || k >= r || v[k - 1] <= v[k] }
 {
     let mut i: u64 = 1;
     while i < v.len() decreases { v.len() - i } {
-        if v.get(i - 1) > v.get(i) { return i; }
+        if v[i - 1] > v[i] { return i; }
         i += 1;
     }
     i

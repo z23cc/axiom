@@ -356,10 +356,10 @@ fn main() -> u64 uses {{ Fs }} {{
     let payload = Str.concat("{{\"port\": ", "8080}}");
     let wrote = Fs.write_text(p, payload);
     let raw = sanitize(Fs.read_text(p));
-    let has_port = Str.contains(raw, "8080");
+    let has_port = raw.contains("8080");
     let port_num = sanitize(Json.get_u64(raw, "port"));
     if wrote && has_port {{
-        return port_num + Str.to_u64("42");
+        return port_num + "42".parse_u64().unwrap_or(0);
     }}
     0
 }}

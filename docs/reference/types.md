@@ -111,7 +111,7 @@ fn finish(take log: Vec<u64>) -> u64 {
 fn main() -> u64 {
     let counts: Pair<u8> = new Pair<u8> { first: 19, second: 23 };
     let total: u8 = add_counts(counts.first, counts.second);
-    let mut log = Vec.new();
+    let mut log: Vec<u64> = [];
     record(mut log, total);
     let before = size(log);
     record(mut log, 7);

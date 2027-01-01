@@ -71,7 +71,7 @@ fn wide_rows_and_column_operations_without_external_tools() {
             let second = Rows.insert(22, "b", false, -3, 0.5, 16, 17, 18, 19, 20);
             Rows.reserve(32);
             if Rows.len() != 2 || Rows[first].id != 11 || Rows[second].id != 22 { return 2; }
-            if Str.len(Rows[first].title) != 5 || !Rows[first].active { return 3; }
+            if Rows[first].title.len() != 5 || !Rows[first].active { return 3; }
             if Rows[first].amount != -17 || Rows[first].rate != 2.5 { return 4; }
             if Rows[first].a != 6 || Rows[first].b != 7 || Rows[first].c != 8 { return 5; }
             if Rows[first].d != 9 || Rows[first].total != 10 || Rows[second].total != 20 { return 6; }
@@ -80,7 +80,7 @@ fn wide_rows_and_column_operations_without_external_tools() {
             Rows[second].amount = -31;
             Rows[second].rate = 3.25;
             Rows[second].total = Rows[first].total + 1;
-            if Str.len(Rows[second].title) != 4 || !Rows[second].active { return 7; }
+            if Rows[second].title.len() != 4 || !Rows[second].active { return 7; }
             if Rows[second].amount != -31 || Rows[second].rate != 3.25 { return 8; }
             if Rows.sum(total) != 21 { return 9; }
 
@@ -137,7 +137,7 @@ fn table_columns_of_every_type_keep_their_values_as_they_grow() {
                 if p.a != i || p.b != i + 1 || p.c != i + 2 {{ return 1; }}
                 if number(Row[i].e) != number(shape(i)) {{ return 2; }}
                 if Row[i].on != (i % 2 == 0) {{ return 3; }}
-                x = x + Row[i].x;
+                x += Row[i].x;
             }}
             if x != 1500.0 {{ return 4; }}
             Row[2999].p = new P {{ a: 7, b: 8, c: 9 }};
@@ -157,7 +157,7 @@ fn table_columns_of_every_type_keep_their_values_as_they_grow() {
         fn main() -> u64 uses { Row } {
             for _i in 0..3000 { let _k = Row.insert(0.25); }
             let mut x = 0.0;
-            for i in 0..3000 { x = x + Row[i].x; }
+            for i in 0..3000 { x += Row[i].x; }
             Row[2999].x = 2.5;
             if x == 750.0 && Row[2999].x == 2.5 && Row[2998].x == 0.25 { 42 } else { 1 }
         }";
@@ -213,7 +213,7 @@ fn every_engine_stops_at_a_key_that_is_not_a_row() {
         (1, "T[1].x"),
         (1, "if T[1].on { 1 } else { 0 }"),
         (1, "if T[1].rate > 1.0 { 1 } else { 0 }"),
-        (1, "Str.len(T[1].name)"),
+        (1, "T[1].name.len()"),
         (1, "T[1].x = 2; 0"),
         (1, "T[1].on = false; 0"),
         (1, "T[1].rate = 2.5; 0"),
@@ -285,6 +285,10 @@ fn a_table_that_cannot_grow_ends_the_program() {
 fn fill_seq_appends_rows_with_empty_columns() {
     // After `clear`, the new rows reuse the memory of the old ones.
     let program = |column: &str, value: &str, empty: &str| {
+        let (changed, filled) = match column {
+            "v: bool" => ("!T[0].v".to_string(), "T[i].v".to_string()),
+            _ => (format!("T[0].v != {value}"), format!("T[i].v != {empty}")),
+        };
         format!(
             "module fill
              table T {{ id: u64, {column}, }}
@@ -292,14 +296,14 @@ fn fill_seq_appends_rows_with_empty_columns() {
                  let _k = T.insert(77, {value});
                  T.fill_seq(3, 10);
                  if T.len() != 4 || T[0].id != 77 || T[1].id != 10 || T[3].id != 12 {{ return 1; }}
-                 if T[0].v != {value} {{ return 2; }}
-                 for i in 1..4 {{ if T[i].v != {empty} {{ return 3; }} }}
+                 if {changed} {{ return 2; }}
+                 for i in 1..4 {{ if {filled} {{ return 3; }} }}
                  T.clear();
                  for i in 0..4 {{ let _j = T.insert(i, {value}); }}
                  T.clear();
                  T.fill_seq(4, 5);
                  if T.len() != 4 || T[0].id != 5 || T[3].id != 8 {{ return 4; }}
-                 for i in 0..4 {{ if T[i].v != {empty} {{ return 5; }} }}
+                 for i in 0..4 {{ if {filled} {{ return 5; }} }}
                  42
              }}"
         )
@@ -338,7 +342,7 @@ const ROUTE_INSERT: &str = r#"module route_insert
         r.route_fn("GET", "/add/:id", respond);
         let port = r.serve(0);
         let reply = sanitize(Net.http_get("127.0.0.1", port, "/add/1"));
-        if Str.eq(reply, "inserted") && Rows.len() == 1 { 42 } else { 0 }
+        if reply == "inserted" && Rows.len() == 1 { 42 } else { 0 }
     }"#;
 
 const ROUTE_LOOKUP: &str = r#"module route_lookup
@@ -351,7 +355,7 @@ const ROUTE_LOOKUP: &str = r#"module route_lookup
         r.route_fn("GET", "/name/:id", respond);
         let port = r.serve(0);
         let reply = sanitize(Net.http_get("127.0.0.1", port, "/name/0"));
-        if Str.eq(reply, "axiom") { 42 } else { 0 }
+        if reply == "axiom" { 42 } else { 0 }
     }"#;
 
 #[test]
@@ -452,8 +456,8 @@ fn a_compiled_table_refuses_a_column_that_it_cannot_keep() {
         struct D { n: u64 } impl Drop for D { fn drop(self) { } } struct W { n: u64, d: D }";
     // LLVM keeps a whole struct or enum, if a row that owns nothing can have it.
     for (ty, value, get, llvm) in [
-        ("Vec", "[42]", "v.get(0)", false),
-        ("Map", "one()", "v.get(1)", false),
+        ("Vec", "[42]", "v[0]", false),
+        ("Map", "one()", "v.get_or(1, 0)", false),
         ("P", "new P { a: 42, b: 1 }", "v.a", true),
         (
             "Q",
@@ -477,7 +481,7 @@ table T {{
     k: u64,
     v: {column},
 }}
-fn one() -> Map<u64, u64> {{ let mut m = Map<u64, u64>.new(); m.set(1, 42); m }}
+fn one() -> Map<u64, u64> {{ let mut m = Map<u64, u64>.new(); m[1] = 42; m }}
 fn add() uses {{ T }} {{ T.insert(1, {value}); }}
 fn main() -> u64 uses {{ T }} {{ add(); T[0].{get} }}"
         );

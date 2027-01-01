@@ -335,7 +335,7 @@ fn master_pin() -> Secret<owner, u64> { secret(987654321) }
 #[test]
 fn split_and_server_refuse_fallback_sim_modules() {
     let src = r#"module unproven
-fn hard(s: str, n: u64) -> u64 requires { n < 5 } ensures |r| { r == Str.len(Str.replace(s, "a", "bb")) } { n }
+fn hard(s: str, n: u64) -> u64 requires { n < 5 } ensures |r| { r == s.replace("a", "bb").len() } { n }
 @client fn look(q: u64) -> u64 uses { Net } { @server { q + 1 } }
 "#;
     let m = parse_module(src).unwrap();
@@ -2385,7 +2385,7 @@ fn shared_helper(x: u64) -> u64 { x +% 1 }
         for (kind, src) in [
             (
                 "reassigned",
-                "module m\n@client fn f(mut amt: u64) -> u64 uses { Net } requires { amt <= 100 } {\n    amt = amt +% 1;\n    @server { amt }\n}",
+                "module m\n@client fn f(mut amt: u64) -> u64 uses { Net } requires { amt <= 100 } {\n    amt +%= 1;\n    @server { amt }\n}",
             ),
             (
                 "shadowed",
@@ -2412,7 +2412,7 @@ fn shared_helper(x: u64) -> u64 { x +% 1 }
     let mut sum: u64 = 0;
     for i in 0..n {
         let step: u64 = @server { i +% 100 };
-        sum = sum +% step;
+        sum +%= step;
     }
     sum
 }
@@ -2463,13 +2463,13 @@ assert.strictEqual(BigInt.asUintN(64, exports.inner_shadow()), 1008n);
                 "vec capture",
                 "5:",
                 "Vec",
-                "module m\n@client fn f() -> u64 uses { Net } {\n    let mut v: Vec<u64> = Vec.new();\n    v.push(1);\n    @server { v.len() }\n}",
+                "module m\n@client fn f() -> u64 uses { Net } {\n    let mut v: Vec<u64> = [];\n    v.push(1);\n    @server { v.len() }\n}",
             ),
             (
                 "struct capture",
                 "5:",
                 "Point",
-                "module m\nstruct Point { x: u64 }\n@client fn f(x: u64) -> u64 uses { Net } {\n    let p = new Point { x: x };\n    @server { p.x }\n}",
+                "module m\nstruct Point { x: u64 }\n@client fn f(x: u64) -> u64 uses { Net } {\n    let p = new Point { x };\n    @server { p.x }\n}",
             ),
             (
                 "closure param",
@@ -2481,7 +2481,7 @@ assert.strictEqual(BigInt.asUintN(64, exports.inner_shadow()), 1008n);
                 "assign client var",
                 "4:",
                 "changes",
-                "module m\n@client fn f(x: u64) -> u64 uses { Net } {\n    let mut y: u64 = x;\n    @server { y = y +% 1; 0 };\n    y\n}",
+                "module m\n@client fn f(x: u64) -> u64 uses { Net } {\n    let mut y: u64 = x;\n    @server { y +%= 1; 0 };\n    y\n}",
             ),
             (
                 "return in block",
@@ -2572,9 +2572,9 @@ fn small_fn() -> Small { 3 }
 type Port = u64 where self >= 1024;
 @server durable table Config { port: u64 }
 @client fn save_ports(p: Port) -> u64 uses { Config, Net } {
-    let mut ports = Vec<Port>.new();
+    let mut ports: Vec<Port> = [];
     ports.push(p);
-    let first = ports.get(0);
+    let first = ports[0];
     @server { Config.insert(first); first }
 }
 "#,
@@ -2602,7 +2602,7 @@ fn mk(x: u64) -> Small { if x < 100 { x } else { 0 } }
 fn main() -> u64 uses { T } { T.insert(80); T.insert(443); 0 }
 @client fn column(at: u64) -> u64 uses { T, Net } { @server { T[at].port } }
 @client fn looped(x: u64) -> u64 uses { Net } {
-    @server { let mut t: u64 = 0; for i in 0..x { t = t +% i; } mk(t) }
+    @server { let mut t: u64 = 0; for i in 0..x { t +%= i; } mk(t) }
 }
 @server fn need(s: Small) -> u64 { s }
 @client fn two(x: u64) -> u64 uses { Net } { let y = @server { mk(x) }; @server { need(y) } }
@@ -2888,7 +2888,7 @@ trait Drop {{ fn drop(self); }}
             r#"module client_drop
 type Id = u64;
 struct Guard<T> { v: T }
-fn guard<T>(v: T) -> Guard<T> { new Guard<T> { v: v } }
+fn guard<T>(v: T) -> Guard<T> { new Guard<T> { v } }
 trait Drop { fn drop(self); }
 impl Drop for Guard<Id> { fn drop(self) { let v = [1, 2]; let _x = v[self.v]; } }
 @client fn f(x: u64) -> u64 { let g = guard(x); 5 }

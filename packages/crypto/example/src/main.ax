@@ -13,7 +13,7 @@ fn main() -> bool uses { Ffi } {
     let sig = sanitize(c::ed25519_sign(seed, "hello"));
     let jwt_key = sanitize(c::random_hex(32));
     let token = sanitize(c::jwt_hs256_issue(jwt_key, "alice", "example", "app", 4102444800));
-    Str.len(key) == 64 && opened == "+hello" && rejected == ""
+    key.len() == 64 && opened == "+hello" && rejected == ""
         && sanitize(c::hmac_sha256_verify(mac_key, "hello", tag)) == 1
         && sanitize(c::hmac_sha256_verify(mac_key, "other", tag)) == 0
         && sanitize(c::ed25519_verify(pk, "hello", sig)) == 1

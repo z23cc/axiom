@@ -2,7 +2,7 @@ module xor_sum
 
 fn reduce(a: Vec<u64>, b: Vec<u64>, n: u64) -> u64 {
     let mut acc: u64 = 7;
-    for i in 0..n { acc += a.get(i) ^ b.get(i); }
+    for i in 0..n { acc += a[i] ^ b[i]; }
     acc
 }
 

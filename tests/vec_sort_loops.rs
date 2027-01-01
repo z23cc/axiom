@@ -84,8 +84,8 @@ fn loop_header_length_is_hoisted_and_strided_reads_are_unchecked() {
                 let mut i: u64 = {start};
                 let mut s: u64 = 0;
                 while i < v.len() {{
-                    s = s +% v.get(i);
-                    i = i + {step};
+                    s +%= v[i];
+                    i += {step};
                 }}
                 s
             }}"
@@ -258,7 +258,7 @@ fn partition(guard: &str, pivot: &str, resize: &str, step: u64) -> SsaFn {
                         let y: u64 = v.get(i);
                         v.set(i, x);
                         v.set(j, y);
-                        i = i + {step};
+                        i += {step};
                     }}
                     j = j + 1;
                 }}
@@ -290,7 +290,7 @@ fn ordinary_push_preserves_every_element_through_growth() {
              for i in 0..1025 { v.push(i * 13 + 7); }
              let mut i: u64 = 0;
              while i < v.len() {
-                 assert(v.get(i) == i * 13 + 7);
+                 assert(v[i] == i * 13 + 7);
                  i += 1;
              }
              v.len()

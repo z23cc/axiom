@@ -50,11 +50,11 @@ fn same(take v: Vec<u64>) -> Vec<u64> { v }
 fn pick(c: bool, take v: Vec<u64>, take w: Vec<u64>) -> Vec<u64> { if c { return w; } v.push(8); v }
 struct C { v: Vec<u64>, b: Vec<u8>, t: Map<u64, u64>, w: Map<str, u64>, s: StrBuf, n: u64 }
 fn mk(n: u64) -> C {
-    new C { v: Vec<u64>.new(), b: Vec<u8>.with_capacity(2), t: Map<u64, u64>.new(), w: Map<str, u64>.new(), s: StrBuf.new(), n }
+    new C { v: [], b: Vec<u8>.with_capacity(2), t: Map<u64, u64>.new(), w: Map<str, u64>.new(), s: StrBuf.new(), n }
 }
 impl C {
     fn size(self) -> u64 { self.v.len() +% self.b.len() +% self.t.len() +% self.w.len() +% self.s.len() +% self.n }
-    fn bump(mut self, k: u64) -> u64 { self.v.push(k); self.b.push(k % 250); self.t.set(k, 1); self.w.set("a", k); self.s.push_byte(65); self.n }
+    fn bump(mut self, k: u64) -> u64 { self.v.push(k); self.b.push(k % 250); self.t[k] = 1; self.w["a"] = k; self.s.push_byte(65); self.n }
     fn end(take self, k: u64) -> u64 { self.v.len() *% 10 +% self.b.len() +% k }
 }
 struct D { n: u64, m: u64 }
@@ -62,13 +62,13 @@ impl Drop for D { fn drop(self) uses { Console } { Console.print("drop", self.n,
 fn mkd(n: u64) -> D { new D { n, m: 1 } }
 impl D {
     fn size(self) -> u64 { self.n }
-    fn bump(mut self, k: u64) -> u64 { self.n = self.n +% k; self.n }
+    fn bump(mut self, k: u64) -> u64 { self.n +%= k; self.n }
 }
 fn see(d: D, k: u64) -> u64 { d.n *% 10 +% k }
 struct Q { n: u64, m: u64 }
 impl Q {
     fn size(self) -> u64 { self.n }
-    fn bump(mut self, k: u64) -> u64 { self.n = self.n +% k; self.n }
+    fn bump(mut self, k: u64) -> u64 { self.n +%= k; self.n }
     fn end(take self, k: u64) -> u64 { self.n *% 3 +% k }
 }
 typestate S { Open { n: u64 }, Shut { n: u64 } }
@@ -82,32 +82,26 @@ KINDS = {
     "V": {
         "new": ["[1, 2, 3]", "[@]", "[@, @]", NEW_VECTOR],
         "read": ["X.len()", "rd(X)", "rd1(X, @)", "rd2(@, X)", "bit(X.contains(@))", "X[@ % X.len()]", "X[0]"],
-        "change": ["grow(mut X)", "gr1(mut X, @)", "two(mut X, @, Y)", "X.pop()", "!X.push(@);", "!X.set(0, @);", "!X.clear();",
+        "change": ["grow(mut X)", "gr1(mut X, @)", "two(mut X, @, Y)", "X.pop()", "!X.push(@);", "!X.clear();",
                    "!X[0] = @;", "!X[@ % X.len()] = @;", "!X[@ % X.len()] += @ % 9;", "!X[0] *= 2;", "!X[X.pop() % X.len()] += X.len();"],
         "move": ["eat(take X)", "ea1(take X, @)", "ea2(@, take X)", "both(take X, @, take Y)", "eat(same(take X))"],
     },
     "B": {
-        "new": ["Vec<u8>.new()", "Vec<u8>.with_capacity(@ % 9)"],
+        "new": [NEW_VECTOR, "Vec<u8>.with_capacity(@ % 9)"],
         "read": ["X.len()", "X[0]", "X.clone().len()"],
         "change": ["X.pop()", "!X.push(@ % 250);", "!X.push(@ % 250);", "!X[0] = @;", "!X[@ % X.len()] += @;"],
         "move": [],
     },
     "T": {
         "new": [NEW_MAPS["u64"]],
-        "read": ["X.len()", "X.get_or(@, @)", "bit(X.has(@))", "X[@]", "X.clone().get_or(@, @)"],
-        "change": ["bit(X.remove(@))", "!X.set(@, @);", "!X[@] = @;", "!X[@] += @ % 9;", "!X[X.len()] -= 0;", "!X.clear();"],
-        "move": [],
-    },
-    "M": {
-        "new": [NEW_MAPS["plain"]],
-        "read": ["X.len()", "X.get(@)", "bit(X.has(@))"],
-        "change": ["!X.set(@, @);", "!X[@] = @;"],
+        "read": ["X.len()", "X.get_or(@, @)", "bit(X.has(@))", "X.clone().get_or(@, @)"],
+        "change": ["bit(X.remove(@))", "!X[@] = @;", "!X[@] = X.get_or(@, 0) + @ % 9;", "!X[X.len()] = X.len();", "!X.clear();"],
         "move": [],
     },
     "W": {
         "new": [NEW_MAPS["str"]],
-        "read": ["X.len()", 'X.get_or("a", @)', 'bit(X.has("b"))', 'X["a"]', 'X.clone().get_or("b", @)'],
-        "change": ['bit(X.remove("a"))', '!X.set("a", @);', '!X["b"] = @;', '!X["a"] += @ % 9;', "!X.clear();"],
+        "read": ["X.len()", 'X.get_or("a", @)', 'bit(X.has("b"))', 'X.clone().get_or("b", @)'],
+        "change": ['bit(X.remove("a"))', '!X["a"] = @;', '!X["b"] = @;', '!X["a"] = X.get_or("a", 0) + @ % 9;', "!X.clear();"],
         "move": [],
     },
     "U": {
@@ -118,9 +112,9 @@ KINDS = {
     },
     "C": {
         "new": ["mk(@)"],
-        "read": ["X.size()", "X.n", "X.v.len()", "X.b.len()", "X.t.get_or(@, @)", "X.v[0]", "X.b[0]", "X.t[@]", "X.v.clone().len()"],
-        "change": ["X.bump(@)", "!X.v.push(@);", "!X.b.push(@ % 99);", "!X.t.set(@, @);", '!X.w.set("z", @);', "!X.n = @;", "!X.n += @ % 9;",
-                   "!X.v[0] = @;", "!X.v[@ % X.v.len()] += @ % 9;", "!X.b[0] += @;", "!X.t[@] = @;", "!X.t[X.n] += @ % 9;", '!X.w["z"] += 1;'],
+        "read": ["X.size()", "X.n", "X.v.len()", "X.b.len()", "X.t.get_or(@, @)", "X.v[0]", "X.b[0]", "X.v.clone().len()"],
+        "change": ["X.bump(@)", "!X.v.push(@);", "!X.b.push(@ % 99);", '!X.w["z"] = @;', "!X.n = @;", "!X.n += @ % 9;",
+                   "!X.v[0] = @;", "!X.v[@ % X.v.len()] += @ % 9;", "!X.b[0] += @;", "!X.t[@] = @;", "!X.t[X.n] = X.t.get_or(X.n, 0) + @ % 9;", '!X.w["z"] = X.w.get_or("z", 0) + 1;'],
         "move": ["X.end(@)"],
     },
     "D": {
@@ -137,6 +131,8 @@ KINDS = {
     },
     "S": {"new": ["open(@)"], "read": ["X.n"], "change": [], "move": ["shut(take X, @)"]},
 }
+# A variable with an empty list needs its type.
+EMPTY = {"B": ": Vec<u8>"}
 TYPES = {"V": "Vec<u64>", "D": "D", "S": "S<Open>"}
 ARGUMENTS = [("true", 0), ("false", 1), ("true", 2), ("false", 3), ("true", 5), ("false", 9)]
 
@@ -154,7 +150,7 @@ class Generator:
         self.names = 0
         self.in_arena = False
         self.wrong = rng.choice([0, 0, 0.03, 0.1])
-        self.kinds = rng.choice(["VVD", "VVVC", "VBTC", "BTWU", "VDQ", "CDBT", "VMWUC", "VVS", "VVVV", "CD"])
+        self.kinds = rng.choice(["VVD", "VVVC", "VBTC", "BTWU", "VDQ", "CDBT", "VTWUC", "VVS", "VVVV", "CD"])
         self.kinds = "".join(k for k in self.kinds if k not in without)
         self.ret = rng.choice(["u64", "u64", "Result<u64, Er>", "Result<u64, Er>", "Vec<u64>"])
 
@@ -290,12 +286,10 @@ class Generator:
                     text = f"same(take {old.name})"
                 gone.add(old.name)
             else:
-                text = rng.choice(KINDS[new]["new"])
-                while "@" in text:
-                    text = text.replace("@", self.number(scope, gone, held, 1), 1)
+                text = self.new(new, scope, gone, held)
             changes = self.chance(0.85) and new != "S"
             scope.append(Variable(name, new, changes, True, depth))
-            return [f"let {'mut ' if changes else ''}{name} = {text};"]
+            return [f"let {'mut ' if changes else ''}{name}{EMPTY.get(new, '') if text == NEW_VECTOR else ''} = {text};"]
         if kind < 11:
             text = self.use(scope, gone, held, 2, True)
             if text is None:
@@ -334,6 +328,9 @@ class Generator:
                 ends.append(end)
             for end in ends:
                 gone |= end
+            if subject == "c":
+                yes, no = (arm.split(" => ", 1)[1] for arm in arms)
+                return [f"let {self.fresh('m')} = if c {{ {yes} }} else {{ {no} }};"]
             return [f"let {self.fresh('m')} = match {subject} {{ {', '.join(arms)} }};"]
         if kind < 20 and depth > 0:
             return self.loop(scope, gone, held, depth)
@@ -350,7 +347,7 @@ class Generator:
         text = self.rng.choice(KINDS[kind]["new"])
         while "@" in text:
             text = text.replace("@", self.number(scope, gone, held, 1), 1)
-        return text
+        return re.sub(r"\b(\w+): \1(?=[, ])", r"\1", text)
 
     def owner(self, scope, gone, held, depth, loop, kind):
         """A container that gets another variable, or a variable that gets another container."""
@@ -447,7 +444,7 @@ class Generator:
         # The names of the block are not in `scope`, so the result uses only parameters.
         states = [v.name for v in scope if v.kind == "S" and v.name not in gone]
         states = [] if self.ended else states
-        lines += [f"t = t +% shut(take {s}, 1);" for s in states if not self.chance(self.wrong)]
+        lines += [f"t +%= shut(take {s}, 1);" for s in states if not self.chance(self.wrong)]
         gone |= set(states)
         result = "" if self.ended else self.result(scope, gone, set())
         text = f"fn f({', '.join([*params, 'c: bool', 'n: u64'])}) -> {self.ret} uses {{ Console }} {{\n"

@@ -532,7 +532,7 @@ A value that is only borrowed cannot go into a container, because it already has
 fn add_row(mut grid: Vec<Vec<u64>>, take row: Vec<u64>) { grid.push(row); }
 fn add_copy(mut grid: Vec<Vec<u64>>, row: Vec<u64>) { grid.push(row.clone()); }
 fn main() -> u64 {
-    let mut grid = Vec<Vec<u64>>.new();
+    let mut grid: Vec<Vec<u64>> = [];
     let first = [1, 2];
     add_copy(mut grid, first);
     add_row(mut grid, take first);

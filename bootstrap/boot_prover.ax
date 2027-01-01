@@ -468,7 +468,7 @@ fn meaning(nid: u64) -> u64
     let op = AstNodes[nid].a;
     let ty = AstNodes[nid].ty;
     let number = ty == 2 || is_key_type(ty);
-    if Str.len(sort_problem(ty)) != 0 || unsupported_signed(nid) {
+    if sort_problem(ty).len() != 0 || unsupported_signed(nid) {
         return 0;
     }
     if k == 173 || (k == 7 && AstNodes[nid].d == 1 && tok_is(AstNodes[nid].tok, "Clock") && tok_is(op, "now")) {
@@ -484,8 +484,8 @@ fn meaning(nid: u64) -> u64
         if AstNodes[nid].d == 3 && AstNodes[nid].e == 1 {
             return 1002;
         }
-        if AstNodes[nid].d == 2 && Str.eq_slice(Methods[AstNodes[nid].e].recv, 0, 3, "Map")
-            && Str.len(Methods[AstNodes[nid].e].recv) == 3 {
+        if AstNodes[nid].d == 2 && Methods[AstNodes[nid].e].recv.slice_eq(0, 3, "Map")
+            && Methods[AstNodes[nid].e].recv.len() == 3 {
             if tok_is(op, "has") {
                 return 1005;
             }
@@ -565,7 +565,7 @@ fn meaning_problem(nid: u64) -> str
 {
     let k = AstNodes[nid].kind;
     let sort = sort_problem(AstNodes[nid].ty);
-    if Str.len(sort) != 0 {
+    if sort.len() != 0 {
         return sort;
     }
     if k == 2 {
@@ -1156,13 +1156,13 @@ fn smt_match_bind(nid: u64, arm: u64) -> u64
     Out.str("(let ((s");
     Out.u64(AstNodes[binding].e);
     Out.str(" ");
-    if Str.len(selector) != 0 {
+    if selector.len() != 0 {
         Out.str("(");
         Out.str(selector);
         Out.str(" ");
     }
     smt_term(AstNodes[nid].a);
-    if Str.len(selector) != 0 {
+    if selector.len() != 0 {
         Out.str(")");
     }
     Out.str(")) ");
@@ -1289,17 +1289,17 @@ fn smt_term(nid: u64)
         }
         Out.str("(mk");
         Out.u64(struct_def(ty));
-        let mut fields = Map.new();
+        let mut fields = Map<u64, u64>.new();
         let mut cur = AstNodes[nid].b;
         while cur != 0 {
             let init = ListItems[cur].node_id;
-            fields.set(AstNodes[init].f, AstNodes[init].a);
+            fields[AstNodes[init].f] = AstNodes[init].a;
             cur = ListItems[cur].next;
         }
         let mut at: u64 = 0;
         while at < fields.len() {
             Out.str(" ");
-            smt_term(fields.get(at));
+            smt_term(fields.get_or(at, 0));
             at += 1;
         }
         Out.str(")");
@@ -2201,7 +2201,7 @@ fn check_sort(fi: u64, ty: u64)
     uses { State, LoadedMods, Tokens, AstNodes, Params, Fns, Io, Out, Console }
 {
     let problem = sort_problem(ty);
-    if Str.len(problem) != 0 {
+    if problem.len() != 0 {
         unproven(fi, problem);
     }
 }
@@ -2613,7 +2613,7 @@ fn binary(op: u64, x: u64, y: u64) -> u64
     nid
 }
 
-fn literal(like: u64, value: u64) -> u64
+pub fn literal(like: u64, value: u64) -> u64
     uses { AstNodes }
 {
     let nid = new_node(1, AstNodes[like].tok, value, 0, 0);
@@ -2825,7 +2825,7 @@ fn guess_promise(fi: u64, loop_id: u64, promise: u64, value: u64, counter: u64, 
     }
 }
 
-fn variable(like: u64, slot: u64) -> u64
+pub fn variable(like: u64, slot: u64) -> u64
     uses { AstNodes }
 {
     let nid = new_node(2, AstNodes[like].tok, 0, 0, 0);
@@ -3335,7 +3335,7 @@ fn prove(fi: u64)
 // Proves each function with `ensures` or an invariant and all that it calls. The checker
 // already marked functions with invariants. `proof` is 1 for a function that needs a
 // proof and 2 for one that has it.
-fn prove_all() -> u64
+pub fn prove_all() -> u64
     uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
 {
     let mut proven: u64 = 0;
@@ -3611,7 +3611,7 @@ fn prove_call_inputs(fi: u64, call: u64) -> bool
     Io.check_z3_buf() == 0
 }
 
-fn report_proofs(proven: u64, verify_only: bool)
+pub fn report_proofs(proven: u64, verify_only: bool)
     uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
     let mut count: u64 = 0;

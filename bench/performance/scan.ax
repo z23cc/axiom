@@ -7,10 +7,10 @@ fn main() -> u64 {
     for pass in 0..8 {
         let mut pos = 0;
         while true {
-            let end = Str.find_byte(s, 44, pos);
-            if end < 0 { break; }
-            total +%= Str.parse_u64_at(s, pos);
-            pos = U64.from_bits(end) + 1;
+            let end = s.find_byte(44, pos).unwrap_or(s.len());
+            if end == s.len() { break; }
+            total +%= s.parse_u64_at(pos).unwrap_or(0);
+            pos = end + 1;
         }
     }
     total

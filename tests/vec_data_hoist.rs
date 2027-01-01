@@ -13,7 +13,7 @@ const FILL: &str = "
     fn fill(n: u64) -> u64 {
         let mut v = Vec.with_capacity(n);
         for i in 0..n { v.push(i); }
-        for j in 0..n { if v.get(j) != j { return 0; } }
+        for j in 0..n { if v[j] != j { return 0; } }
         1
     }";
 
@@ -22,7 +22,7 @@ const PUSH: &str = "
         let mut v = Vec.with_capacity(n);
         for i in 0..n { v.push(37); }
         if v.len() != n { return 0; }
-        for j in 0..n { if v.get(j) != 37 { return 0; } }
+        for j in 0..n { if v[j] != 37 { return 0; } }
         1
     }";
 
@@ -30,7 +30,7 @@ const PUSH: &str = "
 const REDUCE: &str = "
     fn reduce(v: Vec<u64>) -> u64 {
         let mut acc: u64 = 18446744073709551612;
-        for i in 0..v.len() { acc +%= v.get(i) +% i; }
+        for i in 0..v.len() { acc +%= v[i] +% i; }
         acc
     }";
 
@@ -43,7 +43,7 @@ const GROW: &str = "
         let mut acc: u64 = 0;
         for i in 0..n {
             add(mut v, i + 1);
-            acc +%= v.get(i);
+            acc +%= v[i];
         }
         acc + blocker.len()
     }";
@@ -56,23 +56,23 @@ fn arm64_full_ssa_hoists_partition_data_only_when_stable() {
             "module partition
             fn sort(mut v: Vec<u64>, lo: u64, hi: u64) {{
                 if lo + 1 < hi {{
-                    let pivot = v.get(hi - 1);
+                    let pivot = v[hi - 1];
                     let mut i = lo;
                     let mut j = lo;
                     while j < hi - 1 {{
-                        let x = v.get(j);
+                        let x = v[j];
                         if x < pivot {{
-                            let y = v.get(i);
+                            let y = v[i];
                             {push}
-                            v.set(i, x);
-                            v.set(j, y);
-                            i = i + 1;
+                            v[i] = x;
+                            v[j] = y;
+                            i += 1;
                         }}
-                        j = j + 1;
+                        j += 1;
                     }}
-                    let last = v.get(i);
-                    v.set(i, pivot);
-                    v.set(hi - 1, last);
+                    let last = v[i];
+                    v[i] = pivot;
+                    v[hi - 1] = last;
                     sort(mut v, lo, i);
                     sort(mut v, i + 1, hi);
                 }}
@@ -82,8 +82,8 @@ fn arm64_full_ssa_hoists_partition_data_only_when_stable() {
                 v.push(4); v.push(1); v.push(5); v.push(2); v.push(3);
                 let blocker = Vec.with_capacity(64);
                 sort(mut v, 0, 5);
-                assert(v.get(0) == 1 && v.get(1) == 2 && v.get(2) == 3);
-                assert(v.get(3) == 4 && v.get(4) == 5);
+                assert(v[0] == 1 && v[1] == 2 && v[2] == 3);
+                assert(v[3] == 4 && v[4] == 5);
                 v.len() + blocker.len()
             }}"
         );
@@ -191,15 +191,15 @@ fn fills_preserve_the_prefix_even_when_the_range_is_empty() {
         fn check(first: u64, n: u64) -> u64 {
             let mut v = Vec.with_capacity(n);
             for j in 0..n { v.push(j + 100); }
-            for i in first..v.len() { v.set(i, i); }
+            for i in first..v.len() { v[i] = i; }
             for j in 0..n {
                 let expected = if j < first { j + 100 } else { j };
-                if v.get(j) != expected { return 1; }
+                if v[j] != expected { return 1; }
             }
-            for i in first..v.len() { v.set(i, 37); }
+            for i in first..v.len() { v[i] = 37; }
             for j in 0..n {
                 let expected = if j < first { j + 100 } else { 37 };
-                if v.get(j) != expected { return 2; }
+                if v[j] != expected { return 2; }
             }
             0
         }
@@ -222,7 +222,7 @@ fn native_fill_and_reduction_share_the_same_function() {
                 let mut v = Vec.with_capacity({n});
                 for i in 0..{n} {{ v.push(i); }}
                 let mut s = 0;
-                for j in 0..{n} {{ s +%= v.get(j); }}
+                for j in 0..{n} {{ s +%= v[j]; }}
                 s
             }}"
         );

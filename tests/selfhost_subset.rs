@@ -144,7 +144,7 @@ const SHADOW: (&str, &str) = (
 fn f(x: u64) -> u64 {
     let y = x;
     let mut r = y;
-    if x > 2 { let y = 100; r = r + y; } else { let z = 3; r = r + z; }
+    if x > 2 { let y = 100; r += y; } else { let z = 3; r += z; }
     r + y
 }
 fn main() -> u64 { f(5) * 1000 + f(1) }",
@@ -168,7 +168,7 @@ const LOOPS: (&str, &str) = (
 fn collatz(n: u64) -> u64 {
     let mut x = n;
     let mut s: u64 = 0;
-    while x != 1 { if x % 2 == 0 { x = x / 2; } else { x = 3 * x + 1; } s += 1; }
+    while x != 1 { if x % 2 == 0 { let half = x / 2; x = half; } else { x = 3 * x + 1; } s += 1; }
     s
 }
 fn main() -> u64 {
@@ -245,7 +245,7 @@ fn main() -> u64 uses { Rows } {
     let mut t: u64 = 0;
     let mut i: u64 = 0;
     while i < Rows.len() {
-        if Rows[i].ok && Str.len(Rows[i].s) == 5 { t += Rows[i].a; }
+        if Rows[i].ok && Rows[i].s.len() == 5 { t += Rows[i].a; }
         i += 1;
     }
     Rows.clear();
@@ -256,13 +256,13 @@ fn main() -> u64 uses { Rows } {
 const VEC_AND_MAP: (&str, &str) = (
     "module t
 fn main() -> u64 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(5); v.push(7); v.push(11);
-    v.set(1, 70);
-    let mut m = Map.new();
-    m.set(9, 90); m.set(9, 91); m.set(1, 2);
+    v[1] = 70;
+    let mut m = Map<u64, u64>.new();
+    m[9] = 90; m[9] = 91; m[1] = 2;
     m.remove(1);
-    let mut r = v.wrapping_sum() + m.get(9);
+    let mut r = v.wrapping_sum() + m.get_or(9, 0);
     if m.has(1) { r += 100000; }
     if m.has(9) { r += 1000; }
     let p = v.pop();
@@ -278,7 +278,7 @@ fn main() -> u64 {
     let mut t: u64 = 0;
     while i < 3 { t = t * 10 + v[i]; i += 1; }
     let s = \"ab\\n\";
-    t * 10000 + Str.len(s) * 1000 + Str.byte_at(s, 1)
+    t * 10000 + s.len() * 1000 + s.byte_at_or(1, 0)
 }",
     "4563098",
 );

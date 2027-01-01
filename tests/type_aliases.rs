@@ -127,7 +127,7 @@ fn imported_and_nested_variant_names_do_not_form_alias_cycles() {
     within_minute(|| {
         for source in [
             "module m
-             import conn
+             import conn;
              type Open = Conn<Open>;
              fn f(x: Open) -> u64 { 1 }
              fn answer(x: u64) -> u64 ensures |r| { r == 42 } { ?synth }
@@ -370,8 +370,8 @@ fn type_arguments_preserve_union_aliases_and_secret_elements() {
     }
     let secret = r#"module m
         fn main() -> u64 uses { Console } {
-            let mut v: Vec<Secret<owner, u64>> = Vec<Secret<owner, u64>>.new();
-            v.push(secret(3)); let x = v.get(0); Console.print("x", x); v.len()
+            let mut v: Vec<Secret<owner, u64>> = [];
+            v.push(secret(3)); let x = v[0]; Console.print("x", x); v.len()
         }"#;
     let (out, _) = cli(secret, &["check"], 2);
     assert!(out.contains("[INFO_FLOW_SECRET_LEAK]"), "{out}");
@@ -388,7 +388,7 @@ fn every_container_holds_the_types_behind_its_aliases() {
         fn g(x: Vec<Channel<U>>) -> u64 { 0 }
         fn main() -> u64 uses { Task } {
             let c = Channel<P<u64>>.new(4); c.send(new P<u64> { v: 5, w: 6 });
-            let v: Vec<Channel<P<u64> | str>> = Vec.new();
+            let v: Vec<Channel<P<u64> | str>> = [];
             f(c) + g(v)
         }";
     #[cfg(any(
@@ -410,7 +410,7 @@ fn every_container_holds_the_types_behind_its_aliases() {
 #[test]
 fn an_alias_named_like_a_state_does_not_change_an_enum_that_is_not_loaded() {
     let source = "module m
-        import absent
+        import absent;
         struct P<T> { v: T }
         type I = Other<Closed> | bool;
         type Closed = Conn<Closed>;
@@ -829,13 +829,13 @@ fn refined_types_check_writes_externs_effects_and_try_statements() {
          type Pos = u64 where self > 0;
          struct Config { count: Pos }
          fn banner(n: u64) -> str {
-             let mut i: u64 = 0; while i < n { i = i +% 1; } "total count reached"
+             let mut i: u64 = 0; while i < n { i +%= 1; } "total count reached"
          }
          fn local(n: u64) -> u64 {
-             let mut count: u64 = 0; while count < n { count = count +% 1; } count
+             let mut count: u64 = 0; while count < n { count +%= 1; } count
          }
          fn show(c: Config) -> u64 {
-             let mut i: u64 = 0; while i < c.count { i = i +% 1; } i
+             let mut i: u64 = 0; while i < c.count { i +%= 1; } i
          }
          fn make(n: u64) -> Config { new Config { count: n } }
          fn make2() -> Config { new Config { count: 2 } }"#,
@@ -962,8 +962,8 @@ fn the_hints_for_a_write_to_a_whole_column_lead_to_a_program() {
             "module m
              type Pct = u64 where self <= 100;
              table T {{ c: Pct, d: u64 }}
-             fn fill(rows: u64) -> unit uses {{ T }} requires {{ rows <= 100 }} {{ {fill} }}
-             fn write() -> unit uses {{ T }} {{ {write} }}
+             fn fill(rows: u64) uses {{ T }} requires {{ rows <= 100 }} {{ {fill} }}
+             fn write() uses {{ T }} {{ {write} }}
              fn main() -> u64 uses {{ T }} {{ fill(50); write(); T.len() + T.sum(c) }}"
         )
     };
@@ -1024,7 +1024,7 @@ fn method_calls_on_refined_struct_fields_preserve_or_reject_predicates() {
              fn grow(mut self) { self.b = 9; }
              fn slow(mut self) {
                  let mut i: u64 = 0;
-                 while i < self.a { i = i + 1; }
+                 while i < self.a { i += 1; }
                  self.b = i;
              }
          }
@@ -1060,7 +1060,7 @@ fn a_variable_cannot_hide_a_function_that_a_condition_calls() {
     for function in [
         // The first one was proven, and `f(|y| 5000, 1000)` gave 1000.
         "fn f(NAME: fn(u64) -> u64, p: Pct) -> u64 ensures |r| { r <= 100 } { p }",
-        "fn f(mut NAME: u64) -> unit { NAME = 1; }",
+        "fn f(mut NAME: u64) { NAME = 1; }",
         "impl S { fn f(self, NAME: u64) -> u64 { NAME } }",
         "fn f<T>(NAME: T) -> T { NAME } fn g() -> u64 { f(1) }",
         "fn f(x: u64) -> u64 ensures |NAME| { NAME >= 0 } { x }",
@@ -1125,7 +1125,7 @@ fn a_mutable_row_is_written_back_through_an_alias() {
          type Row = Vec<f64>;
          fn renew(mut r: Row) { r = [3.0, 4.0]; }
          fn main() -> u64 {
-             let mut v: Vec<Row> = Vec.new();
+             let mut v: Vec<Row> = [];
              let r: Row = [1.0];
              v.push(r);
              renew(mut v[0]);

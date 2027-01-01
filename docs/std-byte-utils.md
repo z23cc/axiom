@@ -41,8 +41,8 @@ pure module utf8_example
 fn main() -> u64 {
     let b = Bytes.from_hex("e4bda0e5a5bd");
     match b.into_utf8() {
-        Result<str, BytesError>.Ok as v => Str.len(v.value),
-        Result<str, BytesError>.Err(_) => 0,
+        Ok(v) => v.len(),
+        Err(_) => 0,
     }
 }
 ```

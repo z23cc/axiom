@@ -210,17 +210,12 @@ mod tests {
     }
 
     #[test]
-    fn bool_match_exports_remaining_coverage_safety_and_both_postconditions() {
+    fn a_branch_exports_its_safety_and_both_postconditions() {
         let (result, queries) = export(PURE_CORE, "remaining");
         assert_eq!(result.status, VerifyStatus::Proven, "{result:?}");
         // The subtraction runs in the body and in `ensures[1]`.
-        assert_eq!(queries.len(), 5);
-        for prefix in [
-            "match covers every value",
-            "arithmetic safety",
-            "ensures[0]",
-            "ensures[1]",
-        ] {
+        assert_eq!(queries.len(), 4);
+        for prefix in ["arithmetic safety", "ensures[0]", "ensures[1]"] {
             let query = queries
                 .iter()
                 .find(|q| q.clause.starts_with(prefix))
@@ -230,8 +225,8 @@ mod tests {
     }
 
     #[test]
-    fn bool_match_wrong_false_arm_has_a_counterexample_in_the_export() {
-        let wrong = PURE_CORE.replace("false => available,", "false => 0,");
+    fn a_wrong_branch_has_a_counterexample_in_the_export() {
+        let wrong = PURE_CORE.replace("else { available }\n", "else { 0 }\n");
         let (result, queries) = export(&wrong, "remaining");
         assert_eq!(result.status, VerifyStatus::ProofFailed, "{result:?}");
         let witness = result.counterexample.unwrap();
@@ -240,7 +235,7 @@ mod tests {
         let available = witness.values["available"].parse::<u64>().unwrap();
         let requested = witness.values["requested"].parse::<u64>().unwrap();
         assert!(requested > available && available > 0);
-        assert_eq!(queries.len(), 5);
+        assert_eq!(queries.len(), 4);
         assert!(queries.iter().any(|q| q.clause == witness.violated_clause));
         for query in &queries {
             let expected = if query.clause == witness.violated_clause {
@@ -255,7 +250,7 @@ mod tests {
     #[test]
     fn bool_match_exports_reachable_second_arm_fault() {
         let src = "module m fn f(x: u64) -> u64 ensures |r| { r <= x } {
-            match x == 0 { false => x, true => x - 1 }
+            if !(x == 0) { x } else { x - 1 }
         }";
         let (result, queries) = export(src, "f");
         assert_eq!(result.status, VerifyStatus::ProofFailed, "{result:?}");

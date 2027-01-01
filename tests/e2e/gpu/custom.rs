@@ -248,7 +248,7 @@ table D { a: u64, b: u64 }
 @gpu fn looped(x: u64, k: u64) -> u64 { let mut v = k - x; for i in 0..3 { v -= 1; } v }
 @gpu fn pair(x: u64, y: u64, k: u64) -> u64 { k - x - y }
 fn main() -> u64 uses { D, Gpu, Io } {
-    let i = Str.parse_u64_at(Io.arg(1), 0);
+    let i = Io.arg(1).parse_u64_at(0).unwrap_or(0);
     D.fill_seq(100000, 1);
     if i == 1 { D.gpu_apply(a, add, 18446744073709551615 - 60000); }
     if i == 2 { D.gpu_apply(a, sub, 69999); }
@@ -297,7 +297,7 @@ table D { a: u64, b: i64 }
 @gpu fn saturate(x: f64) -> f64 { (x - 6.0) * 1000000000000000000000000.0 }
 @gpu fn caller(x: u64) -> u64 { helper(x) }
 fn main() -> u64 uses { D, Gpu, Io, Console } {
-    let n = Str.parse_u64_at(Io.arg(1), 0);
+    let n = Io.arg(1).parse_u64_at(0).unwrap_or(0);
     D.fill_seq(n, 5);
     D.gpu_apply(a, local);
     Console.print("LOCAL", D.sum(a));

@@ -70,7 +70,7 @@ hide the mistake and rule out the original call with 19 and 23.
 Append this test to `sums/src/main.ax`, alongside `smoke_add`.
 
 ```axiom
-test unequal_inputs {
+test "unequal_inputs" {
     assert_eq(u::add_safe(0, 1), 1);
 }
 ```

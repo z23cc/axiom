@@ -219,7 +219,7 @@ fn stage2_fixed_point_self_hosting_bootstrap_converges_bit_for_bit() {
     // Stage-2 lexical block shadowing check
     std::fs::write(
         &shadow_ax,
-        "module sh\nfn main() -> u64 {\n  let x: u64 = 10;\n  if 1 == 1 {\n    let x: u64 = 99;\n  }\n  return x;\n}\n",
+        "module sh\nfn main() -> u64 {\n  let x: u64 = 10;\n  if 1 == 1 {\n    let x: u64 = 99;\n  }\n  x\n}\n",
     )
     .unwrap();
     let sh_c = Command::new(&stage2_bin)
@@ -238,7 +238,7 @@ fn stage2_fixed_point_self_hosting_bootstrap_converges_bit_for_bit() {
     // Stage-2 MVS immutability enforcement
     std::fs::write(
         &bad_ax,
-        "module bad\nfn main() -> u64 {\n  let x: u64 = 1;\n  x = 2;\n  return x;\n}\n",
+        "module bad\nfn main() -> u64 {\n  let x: u64 = 1;\n  x = 2;\n  x\n}\n",
     )
     .unwrap();
     let b_run = Command::new(&stage2_bin)
@@ -489,7 +489,7 @@ fn v10_self_hosted_arm64_regalloc_tco_and_constant_folding() {
         "module tco_test\n\
          fn tail_sum(n: u64, acc: u64) -> u64 {\n\
            if n == 0 { return acc; }\n\
-           return tail_sum(n - 1, acc + n);\n\
+           tail_sum(n - 1, acc + n)\n\
          }\n\
          fn main() -> u64 {\n\
            let c = 100 + 200 * 3;\n\
@@ -612,14 +612,14 @@ fn main() -> u64 {
     let ct: u64 = comptime(100 * 6 + 42);
     let base: u64 = 15;
     let tr = base.boost(7);
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(10);
     v.push(20);
     v.push(30);
     let vs = v.wrapping_sum() + v.len();
-    let mut mp = Map.new();
-    mp.set(7, 500);
-    let mv = mp.get(7) + mp.len();
+    let mut mp = Map<u64, u64>.new();
+    mp[7] = 500;
+    let mv = mp.get_or(7, 0) + mp.len();
     ct + tr + vs + mv
 }
 "#;

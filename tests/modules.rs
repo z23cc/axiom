@@ -85,7 +85,7 @@ fn two_modules_can_have_types_of_the_same_name() {
         pub enum S { A, B { r: R } }
         pub trait Show { fn show(self) -> u64; }
         impl Show for R { fn show(self) -> u64 { self.v } }
-        impl R { fn new(v: u64) -> R { new R { v: v } } fn twice(self) -> u64 { self.v * 2 } }
+        impl R { fn new(v: u64) -> R { new R { v } } fn twice(self) -> u64 { self.v * 2 } }
         pub struct Box<T> { r: T }
         impl<T> Box<T> { fn get(self) -> T { self.r } }
         pub effect Log { fn note(x: u64) -> u64; }
@@ -116,7 +116,7 @@ fn two_modules_can_have_types_of_the_same_name() {
         fn up(r: l::R) -> l::R { new l::R { v: r.v * 10 } }
         fn value(r: Result<l::R, l::Bad>) -> u64 { match r { Ok(row) => row.v, Err(e) => e.c } }
         fn long(r: Result<l::R, l::Bad>) -> u64 {
-            match r { Result<l::R, l::Bad>.Ok as ok => ok.value.v, Result<l::R, l::Bad>.Err as e => 1000 }
+            match r { Ok(ok) => ok.v, Err(e) => 1000 }
         }
         fn main() -> u64 {
             let b = new l::Box<l::R> { r: l::R.new(21) };
@@ -131,7 +131,7 @@ fn two_modules_can_have_types_of_the_same_name() {
             let ours = handle note() with Log { note(x) => x };
             if theirs * 100 + ours * 10 + l::quiet(1) != 1626 { return 5; }
             let v: Vec<l::R> = l::all();
-            let r = v.get(1);
+            let r = v[1];
             if v.len() * 10 + r.v != 22 { return 6; }
             let r = l::apply(up, new l::R { v: 2 });
             if r.v != 20 { return 7; }
@@ -163,7 +163,7 @@ fn a_type_parameter_or_a_state_is_no_item() {
         pub struct U<T> { t: T }
         impl<T> U<T> { fn get(self) -> T { self.t } }
         pub fn id<T>(x: T) -> T { let y: T = x; y }
-        pub fn first<T>(v: Vec<T>) -> T { v.get(0) }
+        pub fn first<T>(v: Vec<T>) -> T { v[0] }
         pub fn go() -> u64 { let t = new T { a: 5 }; id(t.a) }
         pub typestate Door { Open { n: u64 }, Closed { n: u64 } }
         pub fn mk() -> Door<Open> { new Door.Open { n: 10 } }
@@ -211,7 +211,7 @@ fn two_modules_can_have_tables_of_the_same_name() {
             T[j].v += w();
             if read(k) * 1000 + T.sum(v) * 10 + v() != 9715 { return 1; }
             if lib::T.sum(w) * 10 + lib::own() != 95 { return 2; }
-            if Str.len(f\"{lib::text()}{w()}\") != 5 { return 3; }
+            if f\"{lib::text()}{w()}\".len() != 5 { return 3; }
             42
         }";
     // Wasm has no tables and no number in a text.
@@ -228,18 +228,18 @@ fn a_variable_hides_an_item() {
         pub fn a(v: Vec<u64>) -> u64 { let total = v.wrapping_sum(); lib::total(total) }
         pub fn b(total: fn(u64) -> u64) -> u64 { total(1) }
         pub fn c(x: u64) -> u64 { let n = |y| y * 2; n(x) + x }
-        pub fn d(v: Vec<u64>) -> u64 { let mut n = 0; for (i, helper) in v.enumerate() { n = n + helper * i; } n }
+        pub fn d(v: Vec<u64>) -> u64 { let mut n = 0; for (i, helper) in v.enumerate() { n += helper * i; } n }
         pub fn e(x: u64) -> u64 { match x { 0 => 7, let helper => helper + 1 } }
         pub fn g(twice: u64) -> u64 { let mut total = 0; for twice in 0..3 { total += twice; } total * 10 + twice }
         pub fn h(o: Option<u64>) -> u64 { match o { Some(n) => n, None => 0 } }
         pub fn i() -> u64 { let f = |total| total + 1; f(4) }
         pub fn j(n: u64) -> u64 { let k = n; if k > 0 { let n = 5; } k + n }
-        pub fn k(N: u64) -> u64 uses { Task } { let mut total = 0; par_for i in 0..(N) reduce(+: total) { total = total + i; } total }
+        pub fn k(N: u64) -> u64 uses { Task } { let mut total = 0; par_for i in 0..(N) reduce(+: total) { total += i; } total }
         pub fn low(low: u64, r: u64) -> u64 requires { low > 1 && low < 9 } ensures |result| { result == low + 4 } { low + 4 }
         pub fn m(x: u64) -> u64 requires { x < 9 } ensures |r| { r == x } {
             let mut g = x;
             let mut e = 0;
-            while g > 0 invariant { e + g == x } decreases { g } { g = g - 1; e = e + 1; }
+            while g > 0 invariant { e + g == x } decreases { g } { g -= 1; e += 1; }
             e
         }";
     let main = "module main
@@ -359,13 +359,13 @@ fn a_copy_of_a_generic_type_has_a_name_that_no_program_can_write() {
     for (items, body, value) in [
         (
             "struct Option__u64 { a: u64 }",
-            "let t = new Option<u64>.Some { value: 10 }; let u = new Option__u64 { a: 20 };
+            "let t = Some(10); let u = new Option__u64 { a: 20 };
              t.unwrap_or(1) + u.a",
             30,
         ),
         (
             "struct Vec_u8 { a: u64 }
-             fn bytes() -> Option<Vec<u8>> { let mut b = Vec<u8>.new(); b.push(7); Some(b) }
+             fn bytes() -> Option<Vec<u8>> { let mut b: Vec<u8> = []; b.push(7); Some(b) }
              fn own() -> Option<Vec_u8> { Some(new Vec_u8 { a: 30 }) }",
             "let x = match bytes() { Some(v) => v.len(), None => 0 };
              x * 100 + match own() { Some(v) => v.a, None => 0 }",
@@ -428,7 +428,7 @@ fn a_message_shows_a_generic_type_as_a_program_writes_it() {
     for (wrong, exit, message) in [
         (
             "fn f(b: Box<Option<u64>>) -> u64 { 1 }
-             fn g() -> u64 { f(new Box<Option<str>> { v: new Option<str>.Some { value: \"a\" } }) }",
+             fn g() -> u64 { f(new Box<Option<str>> { v: Some(\"a\") }) }",
             2,
             "argument for 'b' expects Box<Option<u64>>, found Box<Option<str>>",
         ),
@@ -473,7 +473,7 @@ fn each_item_and_each_method_has_a_name_of_its_own_in_the_compiled_program() {
         format!("module Box__u64\n{get}"),
     );
     let generic = "struct Box<T> { s: str, v: T }
-        impl<T> Box<T> { fn get(self) -> u64 { Str.len(self.s) } }
+        impl<T> Box<T> { fn get(self) -> u64 { self.s.len() } }
         fn boxed() -> u64 { let b = new Box<u64> { s: \"hello\", v: 42 }; b.get() * 10000 }";
     let show = "module b
         import a;
@@ -533,7 +533,7 @@ fn each_item_and_each_method_has_a_name_of_its_own_in_the_compiled_program() {
         (
             "import S;
              struct S { s: str }
-             impl S { fn get(self) -> u64 { Str.len(self.s) } }
+             impl S { fn get(self) -> u64 { self.s.len() } }
              fn main() -> u64 { let v = new S { s: \"hello\" }; v.get() * 10000 + S::get(1) }",
             &[("S.ax", &s)],
             51_000,

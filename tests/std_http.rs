@@ -38,48 +38,48 @@ fn request_lines() -> u64 uses {} {
 fn fields() -> u64 uses {} {
     let req = "POST /users/42?flag&key=abc=1&k=last HTTP/1.1\r\nHost: test\r\nX-Id:  7  \r\n\r\nSecret: body";
     if !Http.valid_request_line(req) { return 30; }
-    if !Str.eq(Http.parse_method(req), "POST") { return 31; }
+    if Http.parse_method(req) != "POST" { return 31; }
     let target = Http.parse_target(req);
-    if !Str.eq(target, "/users/42?flag&key=abc=1&k=last") { return 32; }
-    if !Str.eq(Http.parse_path(req), "/users/42") { return 33; }
-    if !Str.eq(Http.parse_query(req, "key"), "abc=1") { return 34; }
-    if !Str.eq(Http.parse_query(target, "k"), "last") { return 35; }
-    if !Str.eq(Http.parse_header(req, "x-ID"), "7") { return 36; }
-    if !Str.eq(Http.parse_header(req, "Secret"), "") { return 37; }
+    if target != "/users/42?flag&key=abc=1&k=last" { return 32; }
+    if Http.parse_path(req) != "/users/42" { return 33; }
+    if Http.parse_query(req, "key") != "abc=1" { return 34; }
+    if Http.parse_query(target, "k") != "last" { return 35; }
+    if Http.parse_header(req, "x-ID") != "7" { return 36; }
+    if Http.parse_header(req, "Secret") != "" { return 37; }
     if !Http.match_route("/users/:id", target) { return 38; }
-    if !Str.eq(Http.route_param("/users/:id", target, "id"), "42") { return 39; }
+    if Http.route_param("/users/:id", target, "id") != "42" { return 39; }
     if Http.match_route("/users/:id/edit", target) { return 40; }
-    if !Str.eq(Http.route_param("/users/:id/edit", target, "id"), "") { return 41; }
-    if !Str.eq(Http.parse_method(""), "") { return 42; }
-    if !Str.eq(Http.parse_target(""), "") { return 43; }
-    if !Str.eq(Http.parse_path(""), "") { return 44; }
-    if !Str.eq(Http.parse_query("", "k"), "") { return 45; }
-    if !Str.eq(Http.parse_header("", "Host"), "") { return 46; }
-    if !Str.eq(Http.parse_query("/?x=1&k=&", "k"), "") { return 47; }
-    if !Str.eq(Http.parse_header("GET / HTTP/1.0\nLast: tail", "last"), "tail") { return 48; }
+    if Http.route_param("/users/:id/edit", target, "id") != "" { return 41; }
+    if Http.parse_method("") != "" { return 42; }
+    if Http.parse_target("") != "" { return 43; }
+    if Http.parse_path("") != "" { return 44; }
+    if Http.parse_query("", "k") != "" { return 45; }
+    if Http.parse_header("", "Host") != "" { return 46; }
+    if Http.parse_query("/?x=1&k=&", "k") != "" { return 47; }
+    if Http.parse_header("GET / HTTP/1.0\nLast: tail", "last") != "tail" { return 48; }
     0
 }
 
 fn bodies() -> u64 uses {} {
-    if !Str.eq(Http.parse_body(""), "") { return 50; }
-    if !Str.eq(Http.parse_body("\n"), "") { return 51; }
-    if !Str.eq(Http.parse_body("\r\n\r"), "") { return 52; }
-    if !Str.eq(Http.parse_body("GET / HTTP/1.0\r\n\r\n"), "") { return 53; }
-    if !Str.eq(Http.parse_body("GET / HTTP/1.0\n\nx"), "x") { return 54; }
+    if Http.parse_body("") != "" { return 50; }
+    if Http.parse_body("\n") != "" { return 51; }
+    if Http.parse_body("\r\n\r") != "" { return 52; }
+    if Http.parse_body("GET / HTTP/1.0\r\n\r\n") != "" { return 53; }
+    if Http.parse_body("GET / HTTP/1.0\n\nx") != "x" { return 54; }
     let lf = "POST / HTTP/1.1\nHost: a\n\nfirst\r\n\r\nlast";
-    if !Str.eq(Http.parse_body(lf), "first\r\n\r\nlast") { return 55; }
+    if Http.parse_body(lf) != "first\r\n\r\nlast" { return 55; }
     let crlf = "POST / HTTP/1.1\r\n\r\nfirst\n\nlast\r";
-    if !Str.eq(Http.parse_body(crlf), "first\n\nlast\r") { return 56; }
+    if Http.parse_body(crlf) != "first\n\nlast\r" { return 56; }
     let empty = Http.response("200 OK", "text/plain", "");
-    if !Str.eq(empty, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") { return 57; }
+    if empty != "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" { return 57; }
     let mut body = "0123456789abcdef";
-    for _i in 0..10 { body = Str.concat(body, body); }
+    for _i in 0..10 { body = f"{body}{body}"; }
     let resp = Http.response("200 OK", "text/plain", body);
-    if !Str.eq(Http.parse_header(resp, "Content-Length"), "16384") { return 58; }
-    if !Str.eq(Http.parse_body(resp), body) { return 59; }
-    let req = Str.concat("POST / HTTP/1.1\r\n\r\n", body);
+    if Http.parse_header(resp, "Content-Length") != "16384" { return 58; }
+    if Http.parse_body(resp) != body { return 59; }
+    let req = f"POST / HTTP/1.1\r\n\r\n{body}";
     if !Http.valid_request_line(req) { return 60; }
-    if !Str.eq(Http.parse_body(req), body) { return 61; }
+    if Http.parse_body(req) != body { return 61; }
     0
 }
 

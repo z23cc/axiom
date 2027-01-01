@@ -77,7 +77,7 @@ fn aggregates_compare_every_field() {
         (
             "struct Pair { x: u64, y: u64 }
              struct Item { id: u64, pair: Pair }
-             fn item(y: u64) -> Item { new Item { id: 1, pair: new Pair { x: 2, y: y } } }
+             fn item(y: u64) -> Item { new Item { id: 1, pair: new Pair { x: 2, y } } }
              fn main() -> u64 {
                  let a = item(3);
                  let b = item(3);
@@ -88,16 +88,16 @@ fn aggregates_compare_every_field() {
         ),
         (
             "enum Reply { Empty, Missing, Found { n: u64 } }
-             fn found(n: u64) -> Reply { new Reply.Found { n: n } }
+             fn found(n: u64) -> Reply { new Reply.Found { n } }
              fn empty() -> Reply { Reply.Empty }
              fn missing() -> Reply { Reply.Missing }
              fn main() -> u64 {
                  let mut bits = 0;
-                 if found(2) == found(2) { bits = bits + 1; }
-                 if found(2) != found(3) { bits = bits + 2; }
-                 if empty() == empty() { bits = bits + 4; }
-                 if empty() != missing() { bits = bits + 8; }
-                 if found(0) != empty() { bits = bits + 16; }
+                 if found(2) == found(2) { bits += 1; }
+                 if found(2) != found(3) { bits += 2; }
+                 if empty() == empty() { bits += 4; }
+                 if empty() != missing() { bits += 8; }
+                 if found(0) != empty() { bits += 16; }
                  bits
              }",
             31,
@@ -131,9 +131,9 @@ fn aggregates_compare_every_field() {
             "struct Pair { x: u64, y: u64 }
              fn log(mut v: Vec<u64>, n: u64) -> Pair { v.push(n); new Pair { x: 1, y: 2 } }
              fn main() -> u64 {
-                 let mut v = Vec.new();
+                 let mut v: Vec<u64> = [];
                  let same = log(mut v, 1) == log(mut v, 2);
-                 if same && v.len() == 2 { v.get(0) * 10 + v.get(1) } else { 0 }
+                 if same && v.len() == 2 { v[0] * 10 + v[1] } else { 0 }
              }",
             12,
         ),
@@ -142,7 +142,7 @@ fn aggregates_compare_every_field() {
              fn apply(f: fn(u64) -> bool) -> u64 { if f(2) { 1 } else { 0 } }
              fn main() -> u64 {
                  let a = new Pair { x: 1, y: 2 };
-                 apply(|y| new Pair { x: 1, y: y } == a) * 10
+                 apply(|y| new Pair { x: 1, y } == a) * 10
                      + apply(|y| new Pair { x: 1, y: y + 1 } == a)
              }",
             10,
@@ -177,9 +177,9 @@ fn aggregates_compare_every_field() {
 
 #[test]
 fn a_field_of_a_struct_parameter_reaches_a_helper() {
-    let text = "fn at(s: str, i: u64) -> u64 { Str.byte_at(s, i) }";
-    let list = "fn at(v: Vec<u64>, i: u64) -> u64 { v.get(i) }
-                fn list() -> Vec<u64> { let mut v = Vec.new(); v.push(97); v.push(98); v }";
+    let text = "fn at(s: str, i: u64) -> u64 { s.byte_at_or(i, 0) }";
+    let list = "fn at(v: Vec<u64>, i: u64) -> u64 { v[i] }
+                fn list() -> Vec<u64> { let mut v: Vec<u64> = []; v.push(97); v.push(98); v }";
     for (helper, value) in [(text, "\"abc\""), (list, "list()")] {
         for (fields, init, more) in [
             ("n: u64", "n: 1", ""),
@@ -204,19 +204,19 @@ fn a_field_of_a_struct_parameter_reaches_a_helper() {
 fn a_proven_function_keeps_its_runtime_checks() {
     let from_vector = "
         fn proven(v: Vec<u64>) -> u64 requires { v.len() > 0 } ensures |r| { r == r } {
-            let cell = new Cell { n: v.get(0) };
+            let cell = new Cell { n: v[0] };
             cell.CALL
         }
         fn main() -> u64 { proven(one(BAD)) }";
     let from_method = "
         fn proven(n: u64) -> u64 ensures |r| { r == r } {
-            let cell = new Cell { n: n };
+            let cell = new Cell { n };
             cell.CALL
         }
         fn main() -> u64 { proven(BAD) }";
     let from_value = "
         fn proven(n: u64) -> u64 ensures |r| { r == r } {
-            let cell = new Cell { n: n };
+            let cell = new Cell { n };
             cell.CALL
         }
         fn apply(f: fn(u64) -> u64, n: u64) -> u64 { f(n) }
@@ -224,7 +224,7 @@ fn a_proven_function_keeps_its_runtime_checks() {
     // The caller breaks the precondition that proves this index, so the call stops before it.
     let broken_precondition = "
         fn proven(v: Vec<u64>, i: u64) -> u64
-            requires { i < v.len() } ensures |r| { r == r } { v.get(i) }
+            requires { i < v.len() } ensures |r| { r == r } { v[i] }
         fn apply(f: fn(Vec<u64>, u64) -> u64, i: u64) -> u64 { f(one(1), i) }
         fn main() -> u64 { apply(proven, BAD) }";
     // The refined parameter proves the precondition of `small`.
@@ -261,10 +261,10 @@ fn a_proven_function_keeps_its_runtime_checks() {
                      }}
                      fn pick(self, v: Vec<u64>) -> u64 {{
                          let mut i: u64 = 0; while i < self.n && i < 1 {{ i += 1; }}
-                         v.get(self.n)
+                         v[self.n]
                      }}
                  }}
-                 fn one(n: u64) -> Vec<u64> {{ let mut v = Vec.new(); v.push(n); v }}
+                 fn one(n: u64) -> Vec<u64> {{ let mut v: Vec<u64> = []; v.push(n); v }}
                  {}",
                 program.replace("CALL", call).replace("BAD", bad)
             );
@@ -309,8 +309,8 @@ fn concurrent_writes_to_out_stay_whole() {
             let mut low = 0;
             let mut high = 0;
             for i in 0..40000 {
-                if Str.eq_slice(s, i * 8, 8, "abcdefgh") { low = low + 1; }
-                if Str.eq_slice(s, i * 8, 8, "ABCDEFGH") { high = high + 1; }
+                if s.slice_eq(i * 8, (i * 8) +% 8, "abcdefgh") { low += 1; }
+                if s.slice_eq(i * 8, (i * 8) +% 8, "ABCDEFGH") { high += 1; }
             }
             if low == 20000 && high == 20000 { 42 } else { 2 }
         }"#;
@@ -391,7 +391,7 @@ fn par_for_covers_a_range_that_ends_at_the_largest_integer() {
     let source = "module near
         fn main() -> u64 uses { Task } {
             let mut n = 0;
-            par_for i in 18446744073709549614..18446744073709551615 reduce(+: n) { n = n + 1; }
+            par_for i in 18446744073709549614..18446744073709551615 reduce(+: n) { n += 1; }
             n
         }";
     runs(source, ALL, "2001");
@@ -400,7 +400,7 @@ fn par_for_covers_a_range_that_ends_at_the_largest_integer() {
          fn main() -> u64 uses { Task } {
              let v = [1, 2, 3];
              let mut n = 0;
-             par_for i in 0..18446744073709551615 reduce(+: n) { n = n + v[i]; }
+             par_for i in 0..18446744073709551615 reduce(+: n) { n += v[i]; }
              n
          }",
         "out of bounds",
@@ -495,7 +495,7 @@ fn main() -> u64 { let a = new P { x: 0.0 / 0.0 }; if a == a { 11 } else { 22 } 
         ),
         (
             r#"struct P { x: u64, y: u64 }
-fn inc(mut a: P) -> P { a.y = a.y + 1; new P { x: 3, y: a.y } }
+fn inc(mut a: P) -> P { a.y += 1; new P { x: 3, y: a.y } }
 fn main() -> u64 { let mut a = new P { x: 3, y: 4 }; if a == inc(mut a) { 11 } else { 22 } }"#,
             22,
         ),
@@ -541,7 +541,7 @@ fn main() -> u64 { app(dec, 10) * 100 + app(inc, 10) }"#,
         ),
         // A number on the left side keeps the value from before the call.
         (
-            "fn bump(mut a: u64) -> u64 { a = a + 1; 4 }
+            "fn bump(mut a: u64) -> u64 { a += 1; 4 }
             fn main() -> u64 { let mut a = 4; if a == bump(mut a) { a } else { 99 } }",
             5,
         ),
@@ -589,7 +589,7 @@ fn a_generic_result_and_a_closure_can_be_compared() {
             "let v = all(2.5); if v[1] == 2.5 && v[1] != 2.0 { 1 } else { 0 }",
             1,
         ),
-        ("if all(2.5).get(1) == 2.5 { 1 } else { 0 }", 1),
+        ("if all(2.5)[1] == 2.5 { 1 } else { 0 }", 1),
         (
             "let v: Vec<f64> = all(2.5); if v[1] == 2.5 { 1 } else { 0 }",
             1,
@@ -607,7 +607,7 @@ fn a_generic_result_and_a_closure_can_be_compared() {
         agree(
             &format!(
                 "module m
-                 fn all<T>(x: T) -> Vec<T> {{ let mut v = Vec<T>.new(); v.push(x); v.push(x); v }}
+                 fn all<T>(x: T) -> Vec<T> {{ let mut v: Vec<T> = []; v.push(x); v.push(x); v }}
                  fn ap(f: fn(u64) -> u64) -> Vec<u64> {{ [f(5), 2] }}
                  fn main() -> u64 {{ {body} }}"
             ),
@@ -621,7 +621,7 @@ fn a_generic_result_and_a_closure_can_be_compared() {
 fn numbers_of_mixed_sign_need_a_conversion() {
     let known = "let c: i64 = -1; let d: u64 = 18446744073709551615; CODE";
     let argument = "f(-1, 18446744073709551615)";
-    let unknown = "let a = signed(); let b = words(); f(a.get(3), b.get(3))";
+    let unknown = "let a = signed(); let b = words(); f(a[3], b[3])";
     for (code, value) in [
         ("if c == D { 1 } else { 0 }", 1),
         ("if D != c { 1 } else { 0 }", 0),
@@ -630,7 +630,7 @@ fn numbers_of_mixed_sign_need_a_conversion() {
         ("if c <= D { 1 } else { 0 }", 1),
         ("let s = c + D; if s == -2 { 1 } else { 0 }", 1),
         ("match (c, D) { (let x, let y) if x == y => 1, _ => 0 }", 1),
-        ("match c == D { true => 1, _ => 0 }", 1),
+        ("let same = c == D; if same { 1 } else { 0 }", 1),
     ] {
         for main in [known, argument, unknown] {
             let program = |d: &str| {
@@ -725,7 +725,7 @@ impl Drop for G {
 }
 struct P { g: G, y: u64 }
 fn inc(mut a: P) -> P {
-    a.y = a.y + 1;
+    a.y += 1;
     new P { g: new G { tag: 1 }, y: a.y }
 }
 fn main() -> u64 {
@@ -737,15 +737,15 @@ fn main() -> u64 {
         (
             r#"struct P { v: Vec<u64>, y: u64 }
 fn inc(mut a: P) -> P {
-    a.y = a.y + 1;
-    let mut v = Vec.new();
+    a.y += 1;
+    let mut v: Vec<u64> = [];
     v.push(1);
-    new P { v: v, y: a.y }
+    new P { v, y: a.y }
 }
 fn main() -> u64 {
-    let mut v = Vec.new();
+    let mut v: Vec<u64> = [];
     v.push(1);
-    let mut a = new P { v: v, y: 4 };
+    let mut a = new P { v, y: 4 };
     if a == inc(mut a) { 11 } else { 22 }
 }"#,
             "MVS_ALIASING_VIOLATION",
@@ -798,7 +798,7 @@ fn a_helper_in_a_condition_gets_a_converted_argument() {
              fn f(start: u64) -> u64 {
                  let mut n = start;
                  let mut steps = 0;
-                 while negative(I64.from_bits(n)) { n = n +% 1; steps = steps + 1; }
+                 while negative(I64.from_bits(n)) { n +%= 1; steps += 1; }
                  steps
              }
              fn main() -> u64 { f(18446744073709551611) }",
@@ -860,7 +860,7 @@ fn a_crc_loop_keeps_the_bits_above_32() {
                  fn crc(x: {ty}) -> {ty} {{
                      let mut c = x >> {shift};
                      for k in 0..8 {{
-                         if (c & 1) == 1 {{ c = (c >> 1) ^ 3988292384; }} else {{ c = c >> 1; }}
+                         if (c & 1) == 1 {{ c = (c >> 1) ^ 3988292384; }} else {{ c >>= 1; }}
                      }}
                      c
                  }}
@@ -900,13 +900,13 @@ fn a_vector_picked_by_an_if_is_one_of_the_two() {
     agree(
         "module pick
          fn f(k: u64) -> u64 {
-             let mut v = Vec.new();
-             let mut w = Vec.new();
+             let mut v: Vec<u64> = [];
+             let mut w: Vec<u64> = [];
              v.push(1);
              w.push(2);
              let mut p = if k > 3 { v } else { w };
-             p.set(0, 7);
-             p.get(0)
+             p[0] = 7;
+             p[0]
          }
          fn main() -> u64 { f(7) * 10 + f(0) }",
         77,
@@ -914,10 +914,10 @@ fn a_vector_picked_by_an_if_is_one_of_the_two() {
     stops(
         "module pick
          fn f(c: bool, x: u64) -> u64 {
-             let mut a = Vec.new();
-             let mut b = Vec.new();
+             let mut a: Vec<u64> = [];
+             let mut b: Vec<u64> = [];
              if c { b.push(x); } else { a.push(x); }
-             a.get(0) + 1
+             a[0] + 1
          }
          fn main() -> u64 { f(false, 18446744073709551615) }",
         "arithmetic overflow",
@@ -926,16 +926,16 @@ fn a_vector_picked_by_an_if_is_one_of_the_two() {
     stops(
         "module pick
          fn f(c: bool) -> u64 {
-             let mut a = Vec.new();
+             let mut a: Vec<u64> = [];
              a.push(1);
              a.push(2);
-             let mut b = Vec.new();
+             let mut b: Vec<u64> = [];
              let mut s = 0;
              let mut i = 0;
              while i < a.len() {
                  if i == 1 { let p = if c { b.pop() } else { a.pop() }; }
-                 s = s + a.get(i);
-                 i = i + 1;
+                 s += a[i];
+                 i += 1;
              }
              s
          }
@@ -971,7 +971,7 @@ fn a_guard_in_a_loop_does_not_cover_the_code_after_it() {
         "module guard
          fn f(n: u64, m: u64) -> u64 {
              let mut t = 0;
-             for i in 0..m { if n > 5 { t = t +% (n - 5); } }
+             for i in 0..m { if n > 5 { t +%= (n - 5); } }
              t +% (n - 5)
          }
          fn main() -> u64 { f(3, 4) }",
@@ -988,8 +988,8 @@ fn a_crc_loop_keeps_the_fault_of_its_condition() {
              let mut c = x & 4294967295;
              let mut k = 0;
              while k + ((y + 1) - (y + 1)) < 8 {
-                 if (c & 1) == 1 { c = (c >> 1) ^ 3988292384; } else { c = c >> 1; }
-                 k = k + 1;
+                 if (c & 1) == 1 { c = (c >> 1) ^ 3988292384; } else { c >>= 1; }
+                 k += 1;
              }
              c
          }
@@ -1005,7 +1005,7 @@ fn the_result_of_a_parallel_loop_can_overflow() {
         "module reduce
          fn main() -> u64 uses { Task } {
              let mut x: u64 = 0;
-             par_for i in 0..1 reduce(+%: x) { x = x +% 18446744073709551615; }
+             par_for i in 0..1 reduce(+%: x) { x +%= 18446744073709551615; }
              x + 1
          }",
         "arithmetic overflow",
@@ -1022,7 +1022,7 @@ fn a_value_used_after_a_loop_with_continue_is_kept() {
                  let mut s = 0;
                  let mut k = 0;
                  while k < n {
-                     k = k + 1;
+                     k += 1;
                      if k % 3 == 0 { continue; }
                      s = (s +% (k *% p)) ^ k;
                  }
@@ -1035,7 +1035,7 @@ fn a_value_used_after_a_loop_with_continue_is_kept() {
             "module kept
              fn keep(n: u64, bias: u64) -> u64 {
                  let mut i = 0;
-                 while i < n { i = i + 1; if i % 2 == 0 { continue; } }
+                 while i < n { i += 1; if i % 2 == 0 { continue; } }
                  bias
              }
              fn main() -> u64 { keep(50, 3) }",
@@ -1047,10 +1047,10 @@ fn a_value_used_after_a_loop_with_continue_is_kept() {
                  let mut i = 0;
                  let mut t = 0;
                  while i < v.len() {
-                     let x = v.get(i);
-                     i = i + 1;
+                     let x = v[i];
+                     i += 1;
                      if x == 0 { continue; }
-                     t = t + x;
+                     t += x;
                  }
                  t * 100 + bias
              }
@@ -1070,7 +1070,7 @@ fn a_reduction_can_have_fewer_rounds_than_lanes() {
              let mut a = 7;
              let mut b = a;
              let mut y = p;
-             for i in 0..3 { y = y ^ (a *% b); }
+             for i in 0..3 { y ^= (a *% b); }
              y
          }
          fn main() -> u64 { f(0) }",
@@ -1085,7 +1085,7 @@ fn a_loop_with_negative_products_stops_at_its_limit() {
          fn f(start: i64, n: u64) -> i64 {
              let mut j = start;
              let mut t: i64 = 0;
-             for i in 0..n { t = t + j * 3; j = j + 1; }
+             for i in 0..n { t += j * 3; j += 1; }
              t
          }
          fn main() -> u64 { if f(-100, 8) == -2316 { 1 } else { 0 } }",
@@ -1106,7 +1106,7 @@ fn an_unused_parameter_does_not_replace_a_used_one() {
             "module unused
              fn sixth(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
                  let mut x = f;
-                 for i in 0..3 { x = x *% e; }
+                 for i in 0..3 { x *%= e; }
                  x
              }
              fn main() -> u64 { sixth(1, 2, 3, 4, 5, 6) }",
@@ -1125,7 +1125,7 @@ fn a_call_in_a_loop_stays_after_what_comes_before_it() {
              fn share(n: u64) -> u64 {{ 100 / n }}
              fn f(n: u64) -> u64 {effects} {{
                  let mut t = 0;
-                 for i in 0..3 {{ {before} t = t +% share(n); }}
+                 for i in 0..3 {{ {before} t +%= share(n); }}
                  t
              }}
              fn main() -> u64 {effects} {{ f(0) }}"
@@ -1163,7 +1163,7 @@ fn a_call_in_a_loop_stays_after_what_comes_before_it() {
          fn next(b: u64) -> u64 { b + 1 }
          fn f(a: u64, b: u64) -> u64 {
              let mut t = 0;
-             for i in 0..3 { t = t +% (7 % a - next(b)); }
+             for i in 0..3 { t +%= (7 % a - next(b)); }
              t
          }
          fn main() -> u64 { f(0, 18446744073709551615) }",
@@ -1182,8 +1182,8 @@ fn a_counter_keeps_its_value_after_a_crc_loop() {
                      let mut c = x & 4294967295;
                      let mut k = 0;
                      while k < {steps} {{
-                         if (c & 1) == 1 {{ c = (c >> 1) ^ 3988292384; }} else {{ c = c >> 1; }}
-                         k = k + 1;
+                         if (c & 1) == 1 {{ c = (c >> 1) ^ 3988292384; }} else {{ c >>= 1; }}
+                         k += 1;
                      }}
                      c + k
                  }}
@@ -1205,7 +1205,7 @@ fn a_loop_over_a_table_checks_its_arithmetic() {
                  T.insert(50, 2);
                  let mut s = 0;
                  for i in 0..T.len() {{ {body} }}
-                 for i in 0..T.len() {{ s = s +% T[i].a; }}
+                 for i in 0..T.len() {{ s +%= T[i].a; }}
                  s
              }}"
         )
@@ -1323,7 +1323,7 @@ fn a_random_number_is_in_its_range() {
              for _i in 0..1000 {
                  let n = Rand.range(5, 10);
                  assert(n >= 5 && n < 10);
-                 seen = seen | (1 << (n - 5));
+                 seen |= (1 << (n - 5));
              }
              seen
          }",
@@ -1345,20 +1345,13 @@ fn a_random_number_is_in_its_range() {
 fn a_comparison_keeps_its_result_when_its_variable_changes() {
     let digit = "if c { 1 } else { 2 }";
     for (init, test, update, digit, n, value) in [
-        ("", "i < 2", "i = i + 1;", digit, 4, 1122),
-        ("", "(i & 1) == 0", "i = i + 1;", digit, 4, 1212),
-        (
-            "let mut j = 2;",
-            "i < j",
-            "i = i + 2; j = j + 1;",
-            digit,
-            8,
-            1122,
-        ),
+        ("", "i < 2", "i += 1;", digit, 4, 1122),
+        ("", "(i & 1) == 0", "i += 1;", digit, 4, 1212),
+        ("let mut j = 2;", "i < j", "i += 2; j += 1;", digit, 8, 1122),
         (
             "let mut x = 0.0;",
             "x < 1.0",
-            "i = i + 1; x = x + 0.5;",
+            "i += 1; x += 0.5;",
             digit,
             4,
             1122,
@@ -1366,7 +1359,7 @@ fn a_comparison_keeps_its_result_when_its_variable_changes() {
         (
             "",
             "i < 3",
-            "if i == 1 { i = i + 2; } else { i = i + 1; }",
+            "if i == 1 { i += 2; } else { i += 1; }",
             digit,
             6,
             11222,
@@ -1374,11 +1367,11 @@ fn a_comparison_keeps_its_result_when_its_variable_changes() {
         (
             "",
             "i < 2",
-            "i = i + 1;
+            "i += 1;
              let mut j = 0;
              while j < 2 {
                  let d = j < 1;
-                 j = j + 1;
+                 j += 1;
                  t = t * 10 + (if d { 3 } else { 4 });
              }",
             digit,
@@ -1388,7 +1381,7 @@ fn a_comparison_keeps_its_result_when_its_variable_changes() {
         (
             "let mut a = 1; let mut b = 2;",
             "a < b",
-            "i = i + 1; let next = a + 1; a = b; b = next;",
+            "i += 1; let next = a + 1; a = b; b = next;",
             "if c { a } else { b }",
             4,
             2334,
@@ -1420,12 +1413,12 @@ fn a_product_is_rounded_before_it_is_added() {
          { x - 1.0 }
          fn main() -> u64 {
              let v = [1.000000000931322574615478515625, 0.999999999068677425384521484375];
-             if gap(v.get(0) * v.get(1)) == 0.0 { 1 } else { 0 }
+             if gap(v[0] * v[1]) == 0.0 { 1 } else { 0 }
          }",
         "module rounded
          fn sum(xs: Vec<f64>, ys: Vec<f64>, s: f64) -> f64 {
              let mut a = 0.0;
-             for i in 0..xs.len() { a = a + (ys.get(i) + xs.get(i) * s); }
+             for i in 0..xs.len() { a += (ys[i] + xs[i] * s); }
              a
          }
          fn main() -> u64 {
@@ -1472,7 +1465,7 @@ fn a_memo_table_has_each_key_once() {
              let mut t = 0;
              let mut s: i64 = 0;
              for round in 0..2 {
-                 for i in 0..4 { t = t + f(i) + f(4094 + i); }
+                 for i in 0..4 { t += f(i) + f(4094 + i); }
                  for j in -2..2 { s = s * 10 + g(j); }
              }
              if s == 21022102 { t } else { 0 }
@@ -1488,7 +1481,7 @@ fn a_sum_reports_the_first_fault() {
             "module sums
              fn total(v: Vec<u64>, from: u64, to: u64, start: u64) -> u64 {{
                  let mut t = start;
-                 for i in from..to {{ t = t {op} v.get(i); }}
+                 for i in from..to {{ t {op}= v[i]; }}
                  t
              }}
              fn main() -> u64 {{ total([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], {call}) }}"
@@ -1515,7 +1508,7 @@ fn a_function_can_call_itself_twice() {
     agree(
         "module tree
          fn tree(n: u64) -> u64 { if n < 3 { return 1; } tree(n / 2) + tree(n / 3) }
-         fn main() -> u64 { let mut v = Vec.new(); v.push(tree(1000)); v.get(0) }",
+         fn main() -> u64 { let mut v: Vec<u64> = []; v.push(tree(1000)); v[0] }",
         151,
     );
 }
@@ -1595,7 +1588,7 @@ fn a_name_ends_with_its_block() {
 fn a_text_is_read_inside_its_length_and_a_buffer_grows() {
     agree(
         "module digits
-         fn at(s: str, p: u64) -> u64 { Str.parse_u64_at(s, p) }
+         fn at(s: str, p: u64) -> u64 { s.parse_u64_at(p).unwrap_or(0) }
          fn add(t: u64, n: u64) -> u64 { t *% 7 +% n }
          fn read(s: str, empty: str) -> u64 {
              let mut t = add(at(s, 0), at(s, 1));
@@ -1708,7 +1701,7 @@ fn main() -> u64 { let x: u64 | f64 = pick(true); 0 }
         ),
         (
             r#"module m
-fn f(x: Option<u64> | u64) -> u64 { match x { Some => 1, None => 42, _ => 0 } }
+fn f(x: Option<u64> | u64) -> u64 { match x { Some(_) => 1, None => 42, _ => 0 } }
 fn main() -> u64 { f(7) }
 "#,
             "cannot hold a value of type `Option<u64> | u64`",
@@ -1732,7 +1725,7 @@ typestate Conn { Open { n: u64 }, Shut { why: str }, Gone }
 type Live = Conn<Open> | Conn<Shut>;
 type Any = Live | Conn<Gone>;
 struct Link { a: u64, c: Any }
-fn mk(n: u64) -> Live { if n > 2 { return new Conn.Open { n: n }; } new Conn.Shut { why: \"abc\" } }
+fn mk(n: u64) -> Live { if n > 2 { return new Conn.Open { n }; } new Conn.Shut { why: \"abc\" } }
 fn any(n: u64) -> Any { if n == 0 { return Conn.Gone; } mk(n) }
 fn score(c: Any) -> u64 { match c { Conn.Open as o => o.n, Conn.Shut as w => w.why.len(), Conn.Gone => 9 } }
 fn field(l: Link) -> u64 { l.a * 10 + score(l.c) }
@@ -1752,7 +1745,7 @@ fn ok(n: u64) -> Result<Live, str> { if n > 9 { return Err(\"no\"); } let c = mk
             531,
         ),
         (
-            "match ok(5) { Ok(c) => score(c), Err(e) => 1 } * 10 + match ok(10) { Ok(c) => score(c), Err(e) => Str.len(e) }",
+            "match ok(5) { Ok(c) => score(c), Err(e) => 1 } * 10 + match ok(10) { Ok(c) => score(c), Err(e) => e.len() }",
             52,
         ),
     ] {
@@ -1765,7 +1758,7 @@ typestate Conn { Open { n: u64, s: str }, Shut { why: str }, Gone }
 type Live = Conn<Open> | Conn<Shut>;
 type Any = Live | Conn<Gone>;
 struct Link { a: u64, c: Any }
-fn mk(n: u64) -> Any { if n > 2 { return new Conn.Open { n: n, s: "xy" }; } if n == 2 { return Conn.Gone; } new Conn.Shut { why: "abc" } }
+fn mk(n: u64) -> Any { if n > 2 { return new Conn.Open { n, s: "xy" }; } if n == 2 { return Conn.Gone; } new Conn.Shut { why: "abc" } }
 fn score(c: Any) -> u64 { match c { Conn.Open as o => o.n + o.s.len(), Conn.Shut as w => w.why.len(), Conn.Gone => 9 } }
 fn field(l: Link) -> u64 { l.a * 10 + score(l.c) }
 fn main() -> u64 { score(mk(5)) * 10000 + score(mk(1)) * 1000 + score(mk(2)) * 100 + field(new Link { a: 3, c: mk(4) }) }"#;
@@ -1808,7 +1801,7 @@ type N = i64;
 struct H { n: u64 }
 impl H { fn go(self, g: fn(N, Vec<N>) -> N, c: N, v: Vec<N>) -> N { g(c, v) } }
 fn whole(g: fn(N) -> N, c: N) -> N { g(c) }
-fn live(n: u64) -> Live { if n > 2 { return new Conn.Open { n: n }; } new Conn.Shut { why: \"abc\" } }
+fn live(n: u64) -> Live { if n > 2 { return new Conn.Open { n }; } new Conn.Shut { why: \"abc\" } }
 fn one(n: u64) -> One { if n > 2 { return new E.A { x: n }; } E.B }
 fn state(g: fn(Live) -> u64, n: u64) -> u64 { g(live(n)) }
 fn variant(g: fn(One) -> u64, n: u64) -> u64 { g(one(n)) }
@@ -1826,7 +1819,7 @@ fn real(g: fn(Real) -> Real, x: Real) -> Real { g(x) }";
         ("if real(|x| x * 2.0, 1.5) == 3.0 { 42 } else { 1 }", 42),
         ("if whole(|c| c / 2, -6) == -3 { 42 } else { 1 }", 42),
         (
-            "let h = new H { n: 1 }; if h.go(|c, v| c / 2 + v.get(0) / 2, -9, [-7, 8]) == -7 { 42 } else { 1 }",
+            "let h = new H { n: 1 }; if h.go(|c, v| c / 2 + v[0] / 2, -9, [-7, 8]) == -7 { 42 } else { 1 }",
             42,
         ),
     ] {
@@ -1838,20 +1831,20 @@ fn real(g: fn(Real) -> Real, x: Real) -> Real { g(x) }";
 fn a_vector_of_i64_takes_a_number_without_a_sign() {
     for (body, value) in [
         (
-            "let v: Vec<i64> = [2147483647, -5]; v.get(0) + v.get(1)",
+            "let v: Vec<i64> = [2147483647, -5]; v[0] + v[1]",
             "2147483642",
         ),
-        ("let v: Vec<i64> = [-5, 4]; v.get(0) / 2 - v.get(1)", "-6"),
+        ("let v: Vec<i64> = [-5, 4]; v[0] / 2 - v[1]", "-6"),
         (
-            "let mut v = Vec<i64>.new(); v.push(5); let k: i64 = 3; v.push(k); v.get(0) - v.get(1) * 2",
+            "let mut v: Vec<i64> = []; v.push(5); let k: i64 = 3; v.push(k); v[0] - v[1] * 2",
             "-1",
         ),
         (
-            "let mut v: Vec<i64> = [-1, -2]; v[0] = 7; v.set(1, 4); v.get(1) - v.get(0)",
+            "let mut v: Vec<i64> = [-1, -2]; v[0] = 7; v[1] = 4; v[1] - v[0]",
             "-3",
         ),
         (
-            "let mut s = new S { v: [-4] }; s.v.push(2); s.v.get(0) + s.v.get(1)",
+            "let mut s = new S { v: [-4] }; s.v.push(2); s.v[0] + s.v[1]",
             "-2",
         ),
         ("first([4, 5]) - first([5, -4])", "-1"),
@@ -1859,7 +1852,7 @@ fn a_vector_of_i64_takes_a_number_without_a_sign() {
         let source = format!(
             "module m
 struct S {{ v: Vec<i64> }}
-fn first(v: Vec<i64>) -> i64 {{ v.get(0) }}
+fn first(v: Vec<i64>) -> i64 {{ v[0] }}
 fn main() -> i64 {{ {body} }}"
         );
         runs(&source, ALL, value);
@@ -1979,7 +1972,7 @@ fn main() -> u64 {
             "4800",
         ),
         (
-            "(e, n) { (E.A as a, 3) | (E.A as a, 4) if a.v.get(0) > 3 => a.v.len() * 10, (_, let z) => z }",
+            "(e, n) { (E.A as a, 3) | (E.A as a, 4) if a.v[0] > 3 => a.v.len() * 10, (_, let z) => z }",
             "3100",
         ),
     ] {
@@ -2084,7 +2077,7 @@ fn par_for_and_parallel_work_in_methods() {
     agree(
         r#"module m
 struct A { n: u64 }
-impl A { fn go(self) -> u64 uses { Task } { let mut v = Vec.new(); v.push(0); v.push(0); par_for i in 0..2 { v.set(i, i + 5); } v.get(0) + v.get(1) * 10 + self.n } }
+impl A { fn go(self) -> u64 uses { Task } { let mut v: Vec<u64> = []; v.push(0); v.push(0); par_for i in 0..2 { v[i] = i + 5; } v[0] + v[1] * 10 + self.n } }
 trait T { fn t(self) -> u64 uses { Task }; }
 impl T for A { fn t(self) -> u64 uses { Task } { parallel { let q = self.n; } self.n + 1 } }
 fn main() -> u64 uses { Task } { let a = new A { n: 100 }; a.go() + a.t() }
@@ -2097,14 +2090,14 @@ fn main() -> u64 uses { Task } { let a = new A { n: 100 }; a.go() + a.t() }
 fn par_for_keeps_range_and_closure_returns_local_and_handles_none_explicitly() {
     agree(
         r#"module m
-fn f(n: u64) -> u64 uses { Task } { let mut v = Vec.new(); v.push(0); v.push(0); par_for i in 0..(if n == 0 { return 42; } else { n }) { v.set(i, 7); } v.get(0) + v.get(1) }
+fn f(n: u64) -> u64 uses { Task } { let mut v: Vec<u64> = []; v.push(0); v.push(0); par_for i in 0..(if n == 0 { return 42; } else { n }) { v[i] = 7; } v[0] + v[1] }
 fn main() -> u64 uses { Task } { f(0) * 100 + f(2) }
 "#,
         4214,
     );
     agree(
         r#"module m
-fn main() -> u64 uses { Task } { let mut v = Vec.new(); v.push(0); v.push(0); par_for i in 0..2 { let f = |x| if x == 0 { return 10; } else { x }; v.set(i, f(i)); } v.get(0) + v.get(1) }
+fn main() -> u64 uses { Task } { let mut v: Vec<u64> = []; v.push(0); v.push(0); par_for i in 0..2 { let f = |x| if x == 0 { return 10; } else { x }; v[i] = f(i); } v[0] + v[1] }
 "#,
         11,
     );
@@ -2112,7 +2105,7 @@ fn main() -> u64 uses { Task } { let mut v = Vec.new(); v.push(0); v.push(0); pa
     agree(
         r#"module m
 fn g(i: u64) -> Option<u64> { if i == 1 { None } else { Some(i) } }
-fn f(n: u64) -> Option<u64> uses { Task } { let mut v = Vec.new(); v.push(0); v.push(0); v.push(0); par_for i in 0..n { let k = match g(i) { Some(x) => x + 1, None => 0 }; v.set(i, k); } Some(v.get(0) + v.get(1) * 10 + v.get(2) * 100) }
+fn f(n: u64) -> Option<u64> uses { Task } { let mut v: Vec<u64> = []; v.push(0); v.push(0); v.push(0); par_for i in 0..n { let k = match g(i) { Some(x) => x + 1, None => 0 }; v[i] = k; } Some(v[0] + v[1] * 10 + v[2] * 100) }
 fn main() -> u64 uses { Task } { match f(3) { Some(x) => x, None => 999 } }
 "#,
         301,
@@ -2188,27 +2181,27 @@ fn wasm_unit_fields_do_not_overrun_page() {
             r#"module m
 enum E { A { x: u64, u: () }, B }
 fn mk(n: u64) -> E { new E.A { x: n, u: () } }
-fn main() -> u64 { let mut s = 0; for i in 0..9000 { s = s + (match mk(i) { E.A as a => a.x, E.B => 0 }); } s }"#,
+fn main() -> u64 { let mut s = 0; for i in 0..9000 { s += (match mk(i) { E.A as a => a.x, E.B => 0 }); } s }"#,
             "40495500",
         ),
         (
             r#"module m
 struct S { x: u64, u: () }
 fn mk(n: u64) -> S { new S { x: n, u: () } }
-fn main() -> u64 { let mut s = 0; for i in 0..9000 { let k = mk(i); let q = k.u; s = s + k.x; } s }"#,
+fn main() -> u64 { let mut s = 0; for i in 0..9000 { let k = mk(i); let q = k.u; s += k.x; } s }"#,
             "40495500",
         ),
         (
             r#"module m
 fn mk(n: u64) -> Option<()> { if n == 3 { None } else { Some(()) } }
-fn main() -> u64 { let mut s = 0; for i in 0..9000 { s = s + (match mk(i) { Some(u) => 1, None => 0 }); } s }"#,
+fn main() -> u64 { let mut s = 0; for i in 0..9000 { s += (match mk(i) { Some(u) => 1, None => 0 }); } s }"#,
             "8999",
         ),
         (
             r#"module m
 struct S { x: u64, u: () }
-fn touch(mut s: S) -> u64 { s.u = (); s.x = s.x + 1; s.x }
-fn main() -> u64 { let mut t = 0; for i in 0..9000 { let mut k = new S { x: i, u: () }; t = t + touch(mut k); k.u = (); let g = new S { x: 5, u: k.u }; t = t + g.x; } t }"#,
+fn touch(mut s: S) -> u64 { s.u = (); s.x += 1; s.x }
+fn main() -> u64 { let mut t = 0; for i in 0..9000 { let mut k = new S { x: i, u: () }; t += touch(mut k); k.u = (); let g = new S { x: 5, u: k.u }; t += g.x; } t }"#,
             "40549500",
         ),
     ] {
@@ -2278,7 +2271,7 @@ fn a_broken_precondition_stops_whoever_calls() {
              fn weight(op: Op) -> u64 { match op { Op.Add as a => a.n, Op.Nop => 0 } }
              fn step(op: Op, x: u64) -> u64 requires { weight(op) < 5 } { weight(op) +% x }
              fn both(f: fn(Op, u64) -> u64, n: u64) -> u64 {
-                 f(new Op.Add { n: n }, 1) * 100 + f(Op.Nop, 2)
+                 f(new Op.Add { n }, 1) * 100 + f(Op.Nop, 2)
              }
              fn main() -> u64 { both(step, K) }",
             "4",
@@ -2287,7 +2280,7 @@ fn a_broken_precondition_stops_whoever_calls() {
             "(weight(op) < 5)",
         ),
         (
-            "fn draw(mut host: Host, n: u64) requires { n < 2 } { host.n = host.n -% n; }
+            "fn draw(mut host: Host, n: u64) requires { n < 2 } { host.n -%= n; }
              impl Host { fn go(self, n: u64) -> u64 {
                  let mut host = new Host { n: 10 };
                  draw(mut host, n);
@@ -2478,9 +2471,9 @@ fn an_assertion_stops_at_its_place_in_the_program() {
         // The third turn fails before the index that is out of bounds.
         (
             "fn f(v: Vec<u64>, n: u64) -> u64 {
-                 let mut out = Vec.new();
+                 let mut out: Vec<u64> = [];
                  let mut i = 0;
-                 while i < n { assert(out.len() < 2); out.push(v.get(i)); i = i + 1; }
+                 while i < n { assert(out.len() < 2); out.push(v[i]); i += 1; }
                  out.len()
              }",
             "[1, 2], 2",
@@ -2499,7 +2492,7 @@ fn an_assertion_stops_at_its_place_in_the_program() {
                      let first = a;
                      a = b;
                      b = first;
-                     i = i + 1;
+                     i += 1;
                      assert(ordered);
                  }
                  a
@@ -2510,7 +2503,7 @@ fn an_assertion_stops_at_its_place_in_the_program() {
             failed,
         ),
         (
-            "fn f(v: Vec<f64>) -> u64 { let x = v.get(0) / v.get(1); assert(x == x); 7 }",
+            "fn f(v: Vec<f64>) -> u64 { let x = v[0] / v[1]; assert(x == x); 7 }",
             "[0.0, 2.0]",
             7,
             "[0.0, 0.0]",
@@ -2570,7 +2563,7 @@ fn an_assertion_stops_at_its_place_in_the_program() {
     agree(
         "module place
          fn add(mut v: Vec<u64>) -> u64 { v.push(1); 1 }
-         fn main() -> u64 { let mut v = Vec.new(); assert(add(mut v) >= 0); v.len() }",
+         fn main() -> u64 { let mut v: Vec<u64> = []; assert(add(mut v) >= 0); v.len() }",
         1,
     );
 }
@@ -2603,7 +2596,7 @@ fn a_vector_literal_waits_for_the_operands_on_its_left() {
         (
             "struct P { a: u64, v: Vec<u64>, b: u64 }",
             "let p = new P { a: lg(mut c, 1), v: [lg(mut c, 2), 5], b: lg(mut c, 3) };
-             c * 1000 + p.a * 100 + p.v.get(0) * 10 + p.b",
+             c * 1000 + p.a * 100 + p.v[0] * 10 + p.b",
             123123,
         ),
         (
@@ -2623,7 +2616,7 @@ fn a_vector_literal_waits_for_the_operands_on_its_left() {
         (
             "",
             "let mut n = 0;
-             while lg(mut c, 1) + n < [lg(mut c, 2), 5, 6].len() { n = n + 1; }
+             while lg(mut c, 1) + n < [lg(mut c, 2), 5, 6].len() { n += 1; }
              c * 10 + n",
             1212122,
         ),
@@ -2633,7 +2626,7 @@ fn a_vector_literal_waits_for_the_operands_on_its_left() {
 
     // Wasm does not build this program.
     let text = "let s = f\"{lg(mut c, 1)}{[lg(mut c, 2), 5].len()}{lg(mut c, 3)}\";
-        c * 1000 + Str.to_u64(s)";
+        c * 1000 + s.parse_u64().unwrap_or(0)";
     runs(&logged("", text), ALL, "123123");
 
     // Only the interpreter and LLVM have a variant with more than one field.
@@ -2684,7 +2677,7 @@ fn an_operand_keeps_its_value_when_a_later_literal_changes_the_variable() {
             "\"12\"",
             "x",
             "x = \"3\"",
-            "Str.to_u64(r.left) * 100 + r.n * 10 + Str.to_u64(x)",
+            "r.left.parse_u64().unwrap_or(0) * 100 + r.n * 10 + x.parse_u64().unwrap_or(0)",
             1223,
         ),
         (
@@ -2787,7 +2780,7 @@ fn an_if_waits_for_the_operands_on_its_left() {
         (
             "",
             "let mut v = [5, 6]; let mut k = 1;
-             v.set(k, if k == 1 { k = 0; 9 } else { 0 });
+             v[k] = if k == 1 { k = 0; 9 } else { 0 };
              v[0] * 100 + v[1] * 10 + k",
             590,
         ),
@@ -2848,11 +2841,11 @@ fn the_right_side_of_and_and_or_runs_only_if_needed() {
 /// `v[i] += e` runs `i` once and first, then `e`, and then reads the old element.
 #[test]
 fn an_indexed_assignment_runs_its_index_once_and_first() {
-    let items = "fn next(mut c: u64) -> u64 { let r = c; c = c + 1; r }
+    let items = "fn next(mut c: u64) -> u64 { let r = c; c += 1; r }
          fn five(mut v: Vec<u64>) -> u64 { v[0] = 5; 3 }
-         fn five_in(mut m: Map<u64, u64>) -> u64 { m.set(0, 5); 3 }";
+         fn five_in(mut m: Map<u64, u64>) -> u64 { m[0] = 5; 3 }";
     let vector = "c * 1000 + v[0] * 100 + v[1] * 10 + v[2]";
-    let map = "let mut m = Map<u64, u64>.new(); m.set(0, 2); m.set(1, 6);";
+    let map = "let mut m = Map<u64, u64>.new(); m[0] = 2; m[1] = 6;";
     for (body, value) in [
         (
             format!("let mut v = [1, 2, 3]; v[next(mut c)] += 6; {vector}"),
@@ -2863,7 +2856,7 @@ fn an_indexed_assignment_runs_its_index_once_and_first() {
             1423,
         ),
         (
-            format!("{map} m[next(mut c)] += 2; c * 100 + m.get(0) * 10 + m.get(1)"),
+            format!("{map} m[next(mut c)] += 2; c * 100 + m.get_or(0, 0) * 10 + m.get_or(1, 0)"),
             146,
         ),
         // The value changes the element before `+=` reads it.
@@ -2872,7 +2865,7 @@ fn an_indexed_assignment_runs_its_index_once_and_first() {
             823,
         ),
         (
-            format!("{map} m[0] += five_in(mut m); m.get(0) * 10 + m.get(1)"),
+            format!("{map} m[0] += five_in(mut m); m.get_or(0, 0) * 10 + m.get_or(1, 0)"),
             86,
         ),
         // The index stands before the value.
@@ -2891,7 +2884,7 @@ fn an_indexed_assignment_runs_its_index_once_and_first() {
             2723,
         ),
         (
-            format!("{map} m[lg(mut c, 1)] += lg(mut c, 2); c * 10 + m.get(1)"),
+            format!("{map} m[lg(mut c, 1)] += lg(mut c, 2); c * 10 + m.get_or(1, 0)"),
             128,
         ),
     ] {
@@ -2911,7 +2904,7 @@ fn a_closure_reads_what_it_captures_before_the_later_arguments() {
          fn half(f: fn(f64) -> f64, x: f64) -> f64 { f(x) }
          fn set(mut s: S) -> u64 { s.n = 50; 3 }
          fn nine(mut k: f64) -> f64 { k = 9.0; 3.0 }
-         fn more(mut k: u64) -> u64 { let r = k; k = k + 10; r }";
+         fn more(mut k: u64) -> u64 { let r = k; k += 10; r }";
     for (body, value) in [
         (
             "let mut k = 10; ap(|x| x + k, if k > 1 { k = 50; 3 } else { 4 }) * 100 + k",
@@ -2959,10 +2952,10 @@ fn an_inner_vector_does_not_change_the_outer_map_of_its_name() {
         ),
     ] {
         let body = format!(
-            "let mut m = Map<u64, u64>.new(); m.set(0, 1); m.set(1, 2);
+            "let mut m = Map<u64, u64>.new(); m[0] = 1; m[1] = 2;
              let mut s = 0;
              {inner}
-             for i in 0..m.len() {{ s += m[i]; }}
+             for i in 0..m.len() {{ s += m.get_or(i, 0); }}
              s"
         );
         agree(&logged("", &body), value);
@@ -3019,7 +3012,7 @@ fn a_qualified_call_survives_a_loop_or_closure_binding() {
         (
             "let v = [1, 2]; let mut s = 0;
              for x in v.map(|x| x + 1) { s += m::x(x); }
-             for x in Range.new(0, 2) { s += m::x(x); }
+             for x in 0..2 { s += m::x(x); }
              s",
             406,
         ),
@@ -3237,9 +3230,9 @@ fn an_index_is_checked_when_the_vector_gets_shorter_in_the_loop() {
 fn a_loop_over_a_vector_does_not_see_what_its_body_changes() {
     let items = "struct Bytes8 { v: Vec<u8> }
          struct Floats { v: Vec<f32> }
-         fn bytes() -> Vec<u8> { let mut v = Vec.new_u8(); for i in 1..5 { v.push(i); } v }
+         fn bytes() -> Vec<u8> { let mut v: Vec<u8> = []; for i in 1..5 { v.push(i); } v }
          fn floats() -> Vec<f32> {
-             let mut v = Vec.new_f32(); v.push(1.0); v.push(2.0); v.push(3.0); v.push(4.0); v
+             let mut v: Vec<f32> = []; v.push(1.0); v.push(2.0); v.push(3.0); v.push(4.0); v
          }
          fn set(mut v: Vec<u64>) -> u64 { v[3] = 100; 0 }";
     let program = |body: &str| format!("module m\n{items}\nfn main() -> u64 {{ {body} }}");
@@ -3254,14 +3247,14 @@ fn a_loop_over_a_vector_does_not_see_what_its_body_changes() {
              s"
         ),
         format!("{numbers} for x in v {{ let mut w = v.clone(); w[3] = 100; s += x; }} s"),
-        "let mut s = 0; let mut m = Map<u64, Vec<u64>>.new(); m.set(0, [1, 2, 3, 4]);
+        "let mut s = 0; let mut m = Map<u64, Vec<u64>>.new(); m[0] = [1, 2, 3, 4];
              let v = m.get(0); for x in v { let mut w = m.get(0); w[3] = 100; s += x; }
              s"
         .to_string(),
         format!("{numbers} for x in v {{ s += x + set(mut v); }} s"),
         "let mut v = bytes(); let mut s = 0; for x in v { v[3] = 100; s += x; } s".to_string(),
         "let mut h = new Bytes8 { v: bytes() }; let mut s = 0;
-         for x in h.v { h.v.set(3, 100); s += x; }
+         for x in h.v { h.v[3] = 100; s += x; }
          s"
         .to_string(),
         "let mut v = [\"abc\", \"defghij\"]; let mut s = 0;
@@ -3278,7 +3271,7 @@ fn a_loop_over_a_vector_does_not_see_what_its_body_changes() {
          for x in h.v { h.v.pop(); s += x; }
          s",
         "let mut h = new Floats { v: floats() }; let mut s = 0.0;
-         for x in h.v { h.v.set(3, 100.0); s += x; }
+         for x in h.v { h.v[3] = 100.0; s += x; }
          if s == 10.0 { 10 } else { 0 }",
         "let mut h = new Floats { v: floats() }; let mut s = 0.0;
          for x in h.v { h.v.pop(); s += x; }
@@ -3297,7 +3290,7 @@ fn a_loop_over_a_vector_does_not_see_what_its_body_changes() {
 /// The change can come through another name, a map, a method or a closure.
 #[test]
 fn a_loop_over_a_vector_does_not_see_a_change_from_another_place() {
-    let map = "let mut m: Map<u64, Vec<u64>> = Map.new(); m.set(0, [10, 20, 30]);
+    let map = "let mut m = Map<u64, Vec<u64>>.new(); m[0] = [10, 20, 30];
          let v = m[0]; let mut s = 0;";
     let holder = "let mut h = new Holder { v: [10, 20, 30] }; let mut s = 0;";
     for body in [
@@ -3305,11 +3298,11 @@ fn a_loop_over_a_vector_does_not_see_a_change_from_another_place() {
          for x in v { f(1); s += x; }
          if s == -14 { 60 } else { 0 }"
             .to_string(),
-        format!("{map} for x in m[0] {{ m[0].set(1, 999); s += x; }} s"),
+        format!("{map} for x in m[0] {{ m[0][1] = 999; s += x; }} s"),
         format!("{map} for x in m[0] {{ m[0].clear(); s += x; }} s"),
-        format!("{map} for x in v {{ m[0].set(1, 999); s += x; }} s"),
+        format!("{map} for x in v {{ m[0][1] = 999; s += x; }} s"),
         format!(
-            "{map} let f = |k| if true {{ m[0].set(1, 999); k }} else {{ 0 }};
+            "{map} let f = |k| if true {{ m[0][1] = 999; k }} else {{ 0 }};
              for x in v {{ s += f(x); }}
              s"
         ),
@@ -3322,9 +3315,9 @@ fn a_loop_over_a_vector_does_not_see_a_change_from_another_place() {
             "module m
              struct Holder {{ v: Vec<u64> }}
              impl Holder {{
-                 fn sum(mut self) -> u64 {{ self.v.set(1, 999); 0 }}
+                 fn sum(mut self) -> u64 {{ self.v[1] = 999; 0 }}
                  fn len(mut self) -> u64 {{ self.v.clear(); 0 }}
-                 fn get(mut self, i: u64) -> u64 {{ self.v.set(i, 999); 0 }}
+                 fn get(mut self, i: u64) -> u64 {{ self.v[i] = 999; 0 }}
              }}
              fn main() -> u64 {{ {body} }}"
         );
@@ -3399,7 +3392,7 @@ fn an_or_pattern_matches_the_variants_of_a_generic_enum() {
          enum Box<T> { Full { v: T }, Empty, Off }
          fn short(a: Option<u64>) -> u64 { match a { None | Some(_) => 1, _ => 0 } }
          fn long(a: Option<u64>) -> u64 {
-             match a { Option<u64>.None | Option<u64>.Some(_) => 1, _ => 0 }
+             match a { None | Some(_) => 1, _ => 0 }
          }
          fn pair(a: Option<u64>, b: u64) -> u64 { match (a, b) { (None | Some(_), 1) => 1, _ => 2 } }
          fn result(a: Result<u64, u64>) -> u64 { match a { Ok(_) | Err(_) => 1, _ => 0 } }
@@ -3562,7 +3555,7 @@ fn a_handler_arm_uses_what_is_around_the_handle() {
             "",
             "let mut s = 0; let mut k = 1;
              for i in 0..4 {
-                 let r = handle (if true { k = k + 1; note(i) } else { 0 })
+                 let r = handle (if true { k += 1; note(i) } else { 0 })
                      with Log { note(x) => x + k };
                  s = s * 10 + r;
              }
@@ -3574,7 +3567,7 @@ fn a_handler_arm_uses_what_is_around_the_handle() {
             "",
             "let mut v = [1]; let mut n = 0;
              let r = handle Log.note(3) + Log.note(4) with Log {
-                 note(x) => if true { v.push(x); n = n + 1; v.len() + n } else { 0 }
+                 note(x) => if true { v.push(x); n += 1; v.len() + n } else { 0 }
              };
              r * 100 + v.len() * 10 + n",
             730,
@@ -3583,7 +3576,7 @@ fn a_handler_arm_uses_what_is_around_the_handle() {
         (
             "fn ap(g: fn(u64) -> u64 uses { Log }, n: u64) -> u64 uses { Log } { g(n) + g(n + 1) }
              fn run(n: u64) -> u64 uses { Log } { ap(|x| note(x) + Log.note(x), n) }",
-            "let mut t: Vec<u64> = Vec.new();
+            "let mut t: Vec<u64> = [];
              let r = handle run(5) with Log {
                  note(x) => if true { t.push(x); x + t.len() } else { 0 }
              };
@@ -3678,32 +3671,32 @@ fn a_loop_without_overflow_checks_still_overflows() {
     let step = "assert(a <= 5);
         let mut s = 0;
         let mut i = 0;
-        while i < a { s = s + b; i = i + 1; }
+        while i < a { s += b; i += 1; }
         s";
     let elements = "let v = [a, b];
         let mut s = 0;
         let mut i = 0;
-        while i < v.len() { s = s + v.get(i); i = i + 1; }
+        while i < v.len() { s += v[i]; i += 1; }
         s";
-    let bytes = "let mut v: Vec<u8> = Vec.new();
+    let bytes = "let mut v: Vec<u8> = [];
         for k in 0..a { v.push(255); }
         let mut s = b;
         let mut i = 0;
-        while i < v.len() { s = s + v.get(i); i = i + 1; }
+        while i < v.len() { s += v[i]; i += 1; }
         s";
     let filter = "assert(a <= 1000);
         let mut n = b;
         let mut i = 0;
-        while i < a { if i % 3 == 0 { n = n + 1; } i = i + 1; }
+        while i < a { if i % 3 == 0 { n += 1; } i += 1; }
         n";
     let square = "assert(a <= 4294967296); a * a";
     let early = "let mut i = 0;
-        while i < a { if i == b { break; } i = i + 1; }
+        while i < a { if i == b { break; } i += 1; }
         i - a";
-    let last = "let mut i = 18446744073709551610; while i <= a { i = i + 1; } i";
+    let last = "let mut i = 18446744073709551610; while i <= a { i += 1; } i";
     let wraps = "let mut s = 18446744073709551610;
         let mut i = 0;
-        while i < a { s = s + 1; i = i +% 9223372036854775808; }
+        while i < a { s += 1; i +%= 9223372036854775808; }
         s";
     for (body, args, value) in [
         (step, ["5", fifth], Some(u64::MAX)),
@@ -3729,7 +3722,7 @@ fn a_loop_without_overflow_checks_still_overflows() {
              fn f(a: u64, b: u64) -> u64 {{ {body} }}
              fn main() -> u64 {{
                  let args = [{}];
-                 if f(args.get(0), args.get(1)) == {} {{ 42 }} else {{ 7 }}
+                 if f(args[0], args[1]) == {} {{ 42 }} else {{ 7 }}
              }}",
             args.join(", "),
             value.unwrap_or(0)
@@ -3751,12 +3744,12 @@ fn a_loop_without_overflow_checks_still_overflows() {
 
 #[test]
 fn checked_access_through_mut_vec_retains_index_faults() {
-    for body in ["v.get(i)", "v.set(i, 99); 0"] {
+    for body in ["v[i]", "v[i] = 99; 0"] {
         let source = format!(
             "module m
             fn access(mut v: Vec<u64>, i: u64) -> u64 {{ {body} }}
             fn main() -> u64 {{
-                let mut v = Vec.new();
+                let mut v: Vec<u64> = [];
                 v.push(7);
                 access(mut v, 1)
             }}"
