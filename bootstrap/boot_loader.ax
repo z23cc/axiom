@@ -491,6 +491,63 @@ fn check_module_names()
     }
 }
 
+// Stage-0 links std_http into a program that names one of its types, unless the
+// program declares an HttpRouter of its own. No import says so in the source.
+fn names_http(text: str) -> bool {
+    let mut found = false;
+    let mut declares = false;
+    let mut pos = skip_space(text, 0);
+    while pos < Str.len(text) {
+        let start = pos;
+        pos = skip_name(text, start);
+        if pos > start {
+            if Str.eq_slice(text, start, pos - start, "HttpRouter")
+                || (Str.eq_slice(text, start, pos - start, "Http") && Str.byte_at(text, pos) == 46) {
+                found = true;
+            } else if Str.eq_slice(text, start, pos - start, "struct") {
+                let name = skip_space(text, pos);
+                if Str.eq_slice(text, name, skip_name(text, name) - name, "HttpRouter") {
+                    declares = true;
+                }
+            }
+        } else if Str.byte_at(text, pos) == 34 {
+            pos += 1;
+            while pos < Str.len(text) && Str.byte_at(text, pos) != 34 {
+                if Str.byte_at(text, pos) == 92 {
+                    pos += 1;
+                }
+                pos += 1;
+            }
+            pos += 1;
+        } else {
+            pos += 1;
+        }
+        pos = skip_space(text, pos);
+    }
+    found && !declares
+}
+
+fn link_http()
+    uses { State, Words, LoadedMods, Io, Out, Console }
+{
+    let path = "src/stdlib/std_http.ax";
+    let mut i: u64 = 0;
+    while i < LoadedMods.len() {
+        if Str.slice_eq(State[0].text, LoadedMods[i].name_start, LoadedMods[i].name_len,
+            LoadedMods[i].import_start, LoadedMods[i].import_len)
+            && Str.eq_slice(State[0].text, LoadedMods[i].name_start, LoadedMods[i].name_len, "std_http") {
+            return;
+        }
+        i += 1;
+    }
+    if !names_http(State[0].text) { return; }
+    // The name in the head of the added file stands in for an import. read_head
+    // checks that it is there, after a newline and `module `.
+    if !try_module(path, "std_http", Str.len(State[0].text) + 8, 0) {
+        refuse_at(0, "cannot read src/stdlib/std_http.ax, which this program uses");
+    }
+}
+
 fn load_workspace(entry_path: str)
     uses { State, Words, LoadedMods, Io, Out, Console }
 {
@@ -509,5 +566,6 @@ fn load_workspace(entry_path: str)
         load_imports(mi);
         mi += 1;
     }
+    link_http();
     check_module_names();
 }

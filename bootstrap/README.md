@@ -121,8 +121,24 @@ LLVM stores optional records inline and supports exhaustive `Some` and
 `None` matches. Loop exits via `break` and `continue` release local vectors
 and close arenas up to the innermost loop boundary.
 
-The LLVM FFI subset accepts explicit declarations of `labs` and `llabs`
-with one `i64` argument. Results remain tainted until explicitly sanitized.
+External functions take and return `u64`, `i64`, `bool`, `str` and the opaque
+`Ptr`, or return `unit`. Calls require `Ffi`, and each result is a `Tainted<T>`
+until `sanitize`. A `Ptr` can be stored in a struct and passed on, but not
+compared or used in arithmetic. Link the C files that define the external
+symbols. A struct with an `impl Drop` has one owner and is released exactly
+once at the end of its scope, including on `return`, `?`, `break` and
+`continue`. A function can return it or lend it to a call. Resources inside
+other structs, `Option` or `Result` are refused, and functions that use foreign
+values or destructors cannot be proved.
+
+A program that names `HttpRouter` links the parts of `std_http` it can reach,
+without an import. `route_fn` takes the name of a `fn(str, str) -> str` without
+effects or contracts, because the server calls it from its own threads. An
+`HttpHandler` parameter can forward it. `Net.http_post` returns a `Tainted<str>`.
+Link `runtime/ax_net.c` and `runtime/ax_hal.c` with such a program. The ledger
+example in `examples/ledger/native.ax` serves one request over loopback and
+returns 42. The echo server in `examples/reactor/echo.ax` also runs natively.
+
 `Clock.now()` reads the host clock. `AuditLog.record` evaluates its arguments
 in order and returns a sequence number without persisting the payload.
 
@@ -184,9 +200,16 @@ The transaction example proves six and checks both commit and rollback.
 The escrow example proves the fee bound and payout conservation across
 two modules. The prover treats clock reads and audit receipts as independent
 `u64` values. The LLVM executable pays 9750 and charges 250.
-`@server` functions run locally. The compiler checks unused durable table
-declarations and rejects attempts to access them or request their effects.
-No persistent storage is generated.
+Durable tables are stored in memory for the life of the process, as in Rust
+without `--db`. `Key<Table>` values can index their table, be compared for
+equality and be stored in columns or typestate fields. A `Secret<owner, str>`
+column is write-only: only `secret(...)` can be written to it and it cannot be
+read. A function can return a union of two states of one typestate, and a
+`match` with one arm per state reads the result. `@client` functions and
+`@server { ... }` blocks run in the same process. The checker rejects direct
+client access to server tables and functions and requires the `Net` effect for
+a block. Format strings accept `u64`, `i64`, `bool` and `str` values. Contracts
+that read tables are not proved yet and are reported as UNPROVEN.
 
 ## Seed provenance
 
