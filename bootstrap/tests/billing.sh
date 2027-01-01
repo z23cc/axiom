@@ -196,6 +196,7 @@ reject block_effect '@client fn f() -> u64 { @server { 3 } }' 3 'needs an effect
 reject block_return '@client fn f() -> u64 uses { Net } { @server { return 3; } }' \
     2 'expected an expression' 2 '[RETURN_OUT_OF_BLOCK]'
 reject block_statement "@client fn f() -> u64 $N { @server { let n = Accounts.len(); n } }" 2 'expected an expression'
+reject block_vector '@client fn f() uses { Net } { let v = @server { [1, 2] }; }' 3 'a `@server` block gives'
 reject no_effect 'fn f() -> u64 { Accounts.len() }' 3 'needs an effect' 2 '[UNDECLARED_EFFECT]'
 
 # A key belongs to its table, and is no number.
