@@ -82,7 +82,12 @@ precondition extends to all pairs by an induction that Z3 checks. For nested loo
 without invariants the verifier also tries what the outer loop knows, and an
 order with a gap at the element that the inner loop moves. This proves that the
 insertion sort in `examples/quantifiers/ordered_sort.ax` returns a sorted
-vector of the same length. Loops with
+vector of the same length. Contracts can count elements with
+`v.filter(|x| p).count()` in `ensures` and `invariant`. The predicate compares
+the element with literals and scalar parameters. Each write states how it
+changes the count, so the verifier can show that a sort loses no element. It
+proves `examples/quantifiers/permutation_sort.ax` and
+`examples/stable_indices/argsort.ax` without invariants in the source. Loops with
 `break` or `continue` have no proof.
 The inductive sum example must return 5050.
 
