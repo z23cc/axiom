@@ -97,6 +97,10 @@ impl Checker<'_> {
                     self.leave_branch(&arm.body, &t, "from this match arm", f, &mut arm_env);
                 }
             }
+            if !discarded && !arm_diverges {
+                let ends = (first_bound, Some(scrutinee));
+                self.check_closure_outlives(&arm.body, &t, ends, f, &arm_env);
+            }
             let is_borrowed =
                 !Self::moves_out_of_variant(arm) && self.is_borrowed(&arm.body, &arm_env);
             self.note_tail(&arm.body, is_borrowed, first_bound, &arm_env);

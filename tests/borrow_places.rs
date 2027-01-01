@@ -145,9 +145,20 @@ fn a_named_row_keeps_its_elements_when_the_map_drops_it() {
     }
     keeps(
         MAP,
-        "let other = m; let r = other.get(1); m = Map.new(); read(r)",
+        "let other = take m; let r = other.get(1); m = Map.new(); read(r)",
         &["use 1", "drop 1"],
         1,
+    );
+    let report = refused(
+        &program(
+            MAP,
+            "let other = m; let r = other.get(1); m = Map.new(); read(r)",
+        ),
+        "CONTAINER_ALIAS",
+    );
+    assert!(
+        report.contains("hint: move it with `other = take m`"),
+        "{report}"
     );
 }
 
@@ -221,26 +232,114 @@ fn a_closure_changes_a_container_when_it_runs() {
 
 #[test]
 fn a_closure_still_changes_the_container_that_its_variable_had() {
+    // An element can have a name of its own next to its place in the map.
     ends(
-        MAP,
-        "let other = m; let g = || m.remove(1);
-        m = Map.new();
-        let r = other.get(1);
+        ROWS,
+        "let mut row = m.get(1); let g = || row.set(0, make(5));
+        row = Vec.new();
+        let r = m.get(1).get(0);
         g();
         read(r)",
         "r",
-        "m.remove",
+        "row.set",
     );
     ends(
-        MAP,
+        ROWS,
         "let c = m.len() == 1;
-        let g = if c { let mut own = m; || own.remove(1) } else { || false };
-        let r = m.get(1);
+        let g = if c { let mut own = m.get(1); || own.set(0, make(5)) }
+            else { let mut own = m.get(1); || own.set(0, make(6)) };
+        let r = m.get(1).get(0);
         g();
         read(r)",
         "r",
-        "own.remove",
+        "own.set",
     );
+    let second_name = "let c = m.len() == 1;
+        let g = if c { let mut own = m; || own.remove(1) } else { || false };
+        g(); m.len()";
+    let report = refused(&program(MAP, second_name), "CONTAINER_ALIAS");
+    assert!(
+        report.contains("hint: use 'm' itself, because its elements cannot be copied"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_closure_cannot_take_a_resource_out_of_the_block_that_drops_it() {
+    for body in [
+        "let g = if true { let mut own = take m; || own.remove(1) } else { || false }; g(); 0",
+        "let g = if true { let own = make(7); || own.id } else { || 0 }; g()",
+        "let g = if true { let own = [make(7)]; || own.len() } else { || 0 }; g()",
+        "let g = if true { let own = make(7); let h = || own.id; h } else { || 0 }; g()",
+        "let g = if true { let own = make(7); let h = || own.id; || h() + 1 } else { || 0 }; g()",
+        "let g = if true { let own = make(7); if m.len() == 1 { || own.id } else { || 1 } }
+            else { || 0 }; g()",
+        "let g = if true {
+            let own = make(7); let h = if m.len() == 1 { || own.id } else { || 1 }; h
+        } else { || 0 }; g()",
+        "let v = if true { let own = make(7); [|| own.id] } else { [|| 0] };
+         let g = v.get(0); g()",
+        "let v = if true { let own = make(7); let w = [|| own.id]; w } else { [|| 0] };
+         let g = v.get(0); g()",
+    ] {
+        let report = refused(&program(MAP, body), "MVS_BORROW_ESCAPE_RETURN");
+        assert!(
+            report.contains(
+                "cannot give a closure that can use 'own' from this block, where 'own' ends"
+            ) && report.contains("hint: declare it before the block"),
+            "{body}\n{report}"
+        );
+    }
+    for body in [
+        "let g = match make(7) { let own => || read(own) }; g()",
+        "let g = match Some(make(7)) { Some(own) => || read(own), None => || 0 }; g()",
+    ] {
+        let report = refused(&program(MAP, body), "MVS_BORROW_ESCAPE_RETURN");
+        assert!(
+            report.contains(
+                "cannot give a closure that can use 'own' from this match arm, where 'own' ends"
+            ) && report.contains("hint: give the matched value a name before the `match`"),
+            "{body}\n{report}"
+        );
+    }
+    // The closure uses what does not end with the block. Native code has no such closure.
+    for (body, events, result) in [
+        (
+            "let g = if true { || m.remove(1) } else { || false }; if g() { 1 } else { 0 }",
+            &["drop 1"][..],
+            "1",
+        ),
+        (
+            "let g = if true { let row = m.get(1); || row.id } else { || 0 }; g()",
+            &["drop 1"],
+            "1",
+        ),
+        (
+            "let g = if true { let own = make(7); let n = own.id; || n } else { || 0 }; g()",
+            &["drop 7", "drop 1"],
+            "7",
+        ),
+        (
+            "let r = make(7); let g = match r { let own => || own.id }; g()",
+            &["drop 7", "drop 1"],
+            "7",
+        ),
+        (
+            "let g = if true { let own = [5, 6]; || own[1] } else { || 0 }; g()",
+            &["drop 1"],
+            "6",
+        ),
+    ] {
+        let (out, _) = cli(&program(MAP, body), &["run"], 0);
+        let drops: Vec<_> = (out.lines())
+            .filter(|line| line.starts_with("drop "))
+            .collect();
+        assert_eq!(drops, events, "{body}\n{out}");
+        assert!(
+            out.trim_end().ends_with(&format!("=> {result}")),
+            "{body}\n{out}"
+        );
+    }
 }
 
 #[test]
@@ -358,26 +457,27 @@ fn a_handler_arm_cannot_read_what_an_arm_ended() {
 
 #[test]
 fn handled_code_cannot_read_an_element_after_an_arm_dropped_it() {
-    // The closure has the container that `other` still names, so the arm changes no name that the
-    // handled code uses.
+    // The closure has the row that the map still has, so the arm changes no name that the handled
+    // code uses.
     let setup = &format!(
-        "{MAP} let other = m; let g = || m.remove(1); m = Map.new(); let r = other.get(1);"
+        "{ROWS} let mut row = m.get(1); let g = || row.set(0, make(5)); row = Vec.new();
+        let r = m.get(1).get(0);"
     );
-    let with = "with Ask { get(k) => if g() { 1 } else { 0 }, put(k) => 0 }";
+    let with = "with Ask { get(k) => if true { g(); 1 } else { 0 }, put(k) => 0 }";
     let handle = |body: &str| format!("handle {body} {with}");
-    ends(setup, &handle("Ask.get(1) + read(r)"), "r", "m.remove");
-    ends(setup, &handle("late(r)"), "r", "m.remove");
-    let element = &handle("late(other.get(1))");
-    ends(setup, element, "other.get(1)", "m.remove");
+    ends(setup, &handle("Ask.get(1) + read(r)"), "r", "row.set");
+    ends(setup, &handle("late(r)"), "r", "row.set");
+    let element = &handle("late(m.get(1).get(0))");
+    ends(setup, element, "m.get(1).get(0)", "row.set");
     let closure = format!("let f = || Ask.get(1) + read(r); {}", handle("f()"));
-    ends(setup, &closure, "f", "m.remove");
+    ends(setup, &closure, "f", "row.set");
     let turns = "if true { let mut i = 0; let mut t = 0;
         while i < 2 { t += read(r); t += Ask.get(1); i += 1; } t } else { 0 }";
-    ends(setup, &handle(turns), "r", "m.remove");
+    ends(setup, &handle(turns), "r", "row.set");
     keeps(
         setup,
         &handle("read(r) + Ask.get(1)"),
-        &["use 1", "drop 1"],
+        &["use 1", "drop 1", "drop 5"],
         2,
     );
 }
