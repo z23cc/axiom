@@ -666,6 +666,47 @@ fn emit_bulk_call(tbl: u64, target: u64, args: u64) -> u64
     0
 }
 
+// The copy that `as_str` makes outlives a loop that runs outside of any arena.
+// A Str function with another kind of result only reads its texts, and a map
+// copies its keys. They can read the buffer itself, if no other argument could
+// change it first. Stage-0 does the same in more places.
+fn borrow_texts(args: u64, row: u64)
+    uses { Methods, AstNodes, ListItems }
+{
+    let recv = Methods[row].recv;
+    if !(Str.eq(recv, "Str") && Methods[row].ret != 4) && !Str.eq(recv, "Map<str, u64>") {
+        return;
+    }
+    let mut cur = args;
+    while cur != 0 {
+        let arg = ListItems[cur].node_id;
+        let k = AstNodes[arg].kind;
+        if k != 1 && k != 2 && k != 5 && k != 9 && k != 43 && !copies_buffer(arg) {
+            return;
+        }
+        cur = ListItems[cur].next;
+    }
+    let mut borrow: u64 = 0;
+    while !Str.eq(Methods[borrow].symbol, "axiom_strbuf_borrow_str") {
+        borrow += 1;
+    }
+    cur = args;
+    while cur != 0 {
+        let arg = ListItems[cur].node_id;
+        if copies_buffer(arg) {
+            AstNodes[arg].e = borrow;
+        }
+        cur = ListItems[cur].next;
+    }
+}
+
+fn copies_buffer(nid: u64) -> bool
+    uses { Methods, AstNodes }
+{
+    (AstNodes[nid].kind == 181 || (AstNodes[nid].kind == 7 && AstNodes[nid].d == 2))
+        && Str.eq(Methods[AstNodes[nid].e].symbol, "axiom_strbuf_as_str")
+}
+
 fn emit_method_call(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
@@ -707,6 +748,9 @@ fn emit_method_call(nid: u64) -> u64
         }
         emit_arg_list(args);
         return t;
+    }
+    if class == 1 || class == 2 {
+        borrow_texts(AstNodes[nid].b, target);
     }
     let args = emit_args(AstNodes[nid].b);
     if class == 1 {
@@ -1545,6 +1589,7 @@ fn emit_expr(nid: u64) -> u64
         return buffer;
     }
     if k == 181 {
+        borrow_texts(AstNodes[nid].b, AstNodes[nid].e);
         let args = emit_args(AstNodes[nid].b);
         return emit_runtime_call(AstNodes[nid].e, emit_ptr(emit_expr(AstNodes[nid].d)), args);
     }
