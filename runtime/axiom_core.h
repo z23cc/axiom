@@ -226,7 +226,6 @@ uint64_t axiom_clock_now(void);
 uint64_t axiom_rand_next_u64(void);
 uint64_t axiom_rand_range(uint64_t lo, uint64_t hi);
 uint64_t ax_rand_pick(uint64_t word, uint64_t lo, uint64_t hi);
-const char* axiom_fs_read_text(const char* path);
 void* axiom_fs_find_text(const char* path);
 void* ax_found_text(const char* text);
 uint64_t axiom_fs_write_text(const char* path, const char* content);

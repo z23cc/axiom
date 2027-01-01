@@ -509,12 +509,6 @@ uint64_t axiom_rand_next_u64(void) {
     return hal->rand_u64(hal->ctx);
 }
 
-const char* axiom_fs_read_text(const char* path) {
-    const AxHal* hal = __atomic_load_n(&g_ax_hal, __ATOMIC_ACQUIRE);
-    const char* text = hal->fs_read_text(hal->ctx, path);
-    return text ? text : "";
-}
-
 // The text of a file, if it can be read.
 void* axiom_fs_find_text(const char* path) {
     const AxHal* hal = __atomic_load_n(&g_ax_hal, __ATOMIC_ACQUIRE);

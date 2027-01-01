@@ -3257,12 +3257,6 @@ const char* axiom_io_arg(uint64_t idx) {
     return text ? text : "";
 }
 
-const char* axiom_io_env(const char* name) {
-    if (!name) return "";
-    const char* v = getenv(name);
-    return v ? v : "";
-}
-
 // A `Vec<str>` with `text`, or an empty one for NULL.
 void* ax_found_text(const char* text) {
     void* out = axiom_vec_new();
