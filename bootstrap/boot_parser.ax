@@ -106,6 +106,21 @@ fn list_len(head: u64) -> u64
     n
 }
 
+// An argument after `take` or `mut`. Only a bare name is a move out of a variable.
+fn parse_marked_arg() -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let word = bump();
+    if Tokens[word].kind == 4 {
+        return new_node(251, expect(20, "a variable after `mut`"), 0, 0, 0);
+    }
+    let name = State[0].pos;
+    if peek_k() == 20 && (Tokens[name + 1].kind == 34 || Tokens[name + 1].kind == 31) {
+        return new_node(124, bump(), 0, 0, 0);
+    }
+    new_node(250, word, parse_expr(), 0, 0)
+}
+
 // Expressions with commas between them, up to the token `close`.
 fn parse_list(close: u64, what: str) -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
@@ -113,9 +128,8 @@ fn parse_list(close: u64, what: str) -> u64
     let mut head: u64 = 0;
     let mut tail: u64 = 0;
     while peek_k() != close {
-        if close == 31 && eat(93) {
-            let name = expect(20, "a variable after `take`");
-            tail = append_item(tail, new_node(124, name, 0, 0, 0));
+        if close == 31 && (peek_k() == 93 || peek_k() == 4) {
+            tail = append_item(tail, parse_marked_arg());
         } else {
             tail = append_item(tail, parse_expr());
         }
@@ -1469,7 +1483,10 @@ fn parse_block(fn_ret: u64) -> u64
         } else if k == 5 {
             stmt = parse_if();
             if fn_ret != 0 && fn_ret != 1 && peek_k() == 33 {
-                result = tail_if_value(stmt);
+                // A vector leaves its owner only through a return.
+                if fn_ret != 5 {
+                    result = tail_if_value(stmt);
+                }
                 if result != 0 {
                     stmt = 0;
                 } else if AstNodes[stmt].c != 0 {
@@ -1828,14 +1845,45 @@ fn parse_param_type(self_ty: u64) -> u64
     if self_ty != 0 || peek_k() != 20 || !tok_is(State[0].pos, "Vec") {
         return parse_value_type(self_ty);
     }
+    parse_vector_type()
+}
+
+fn parse_vector_type() -> u64
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
     let _vec = bump();
     let _lt = expect(62, "`<u64>` after `Vec`");
     let elem = expect(20, "`u64` in `Vec<u64>`");
     if !tok_is(elem, "u64") {
-        refuse(elem, "only Vec<u64> parameters are in the self-hosted subset");
+        refuse(elem, "only Vec<u64> parameters and results are in the self-hosted subset");
     }
     let _gt = expect(64, "`>`");
     5
+}
+
+// 93 for a Vec<u64> that `take` passes to the function, 4 for one that `mut` lends to it, else 0.
+fn vector_mode(param: u64) -> u64
+    uses { Tokens, Params }
+{
+    let word = Tokens[Params[param].name_tok - 1].kind;
+    if Params[param].ty == 5 && (word == 93 || word == 4) {
+        return word;
+    }
+    0
+}
+
+// True if the function can change a vector that it gets from its caller.
+fn has_changed_vector(head: u64) -> bool
+    uses { Tokens, Params }
+{
+    let mut p = head;
+    while p != 0 {
+        if vector_mode(p) != 0 {
+            return true;
+        }
+        p = Params[p].next;
+    }
+    false
 }
 
 fn has_secret_param(head: u64) -> bool
@@ -1906,7 +1954,7 @@ fn parse_params(self_ty: u64, binder: u64) -> u64
     let mut count: u64 = 0;
     while peek_k() != 31 {
         let takes = eat(93);
-        let mutable = inherent && count == 0 && eat(4);
+        let mutable = !takes && ((inherent && count == 0) || self_ty == 0) && eat(4);
         let name = expect(20, "the name of a parameter");
         if self_ty != 0 && count == 0 && (!inherent || mutable || tok_is(name, "self")) {
             if !tok_is(name, "self") || peek_k() == 35 {
@@ -1925,8 +1973,12 @@ fn parse_params(self_ty: u64, binder: u64) -> u64
                 add_param(name, parse_param_type(self_ty), count);
             }
         }
-        if takes != is_state_type(Params[Params.len() - 1].ty) {
-            refuse(name, "exactly the typestate parameters require `take` in the self-hosted subset");
+        let ty = Params[Params.len() - 1].ty;
+        if takes != is_state_type(ty) && !(takes && ty == 5) {
+            refuse(name, "only typestate and Vec<u64> parameters use `take`, and typestate requires it, in the self-hosted subset");
+        }
+        if mutable && self_ty == 0 && ty != 5 {
+            refuse(name, "only Vec<u64> parameters may be `mut` in the self-hosted subset");
         }
         count += 1;
         if peek_k() != 31 {
@@ -1951,6 +2003,9 @@ fn parse_result(self_ty: u64, binder: u64) -> u64
         if binder != 0 && peek_k() == 20 && same_tok(State[0].pos, binder) {
             let _type = bump();
             return 8;
+        }
+        if self_ty == 0 && peek_k() == 20 && tok_is(State[0].pos, "Vec") {
+            return parse_vector_type();
         }
         return parse_value_type(self_ty);
     }
