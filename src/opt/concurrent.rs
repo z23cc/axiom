@@ -684,6 +684,7 @@ pub(crate) fn collect_free_vars_expr(
                     | "Tensor"
                     | "StrBuf"
                     | "Str"
+                    | crate::verify::builtins::TEXT
                     | "Fs"
                     | "Net"
                     | "Gpu"

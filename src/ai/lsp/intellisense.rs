@@ -214,7 +214,8 @@ pub(super) fn build_completions(
     for im in crate::stdlib::public_impls() {
         push_item(&im.target_ty, 22, "standard library");
     }
-    for op in builtins::OPS.iter().filter(|op| op.module) {
+    let spelled = |op: &&builtins::Op| op.module && op.owner != builtins::TEXT;
+    for op in builtins::OPS.iter().filter(spelled) {
         push_item(op.owner, 9, "builtin module");
     }
     items

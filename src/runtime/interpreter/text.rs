@@ -210,6 +210,32 @@ impl VirtualWorld {
         value
     }
 
+    /// An operation of `TEXT`.
+    pub(super) fn call_text(
+        &mut self,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Value, RuntimeFault> {
+        let text = arg_text(args, 0);
+        let bytes = text.bytes();
+        let range = |nth| bytes.get(arg_u64(args, nth) as usize..arg_u64(args, nth + 1) as usize);
+        let byte = |at: u64| bytes.get(at as usize).map(|&byte| Value::U64(byte.into()));
+        match method {
+            "byte_at" => {
+                let (at, len) = (arg_u64(args, 1), bytes.len());
+                byte(at).ok_or_else(|| {
+                    RuntimeFault::RuntimeError(format!("str index {at} out of bounds (len={len})"))
+                })
+            }
+            "byte_at_or" => {
+                Ok(byte(arg_u64(args, 1)).unwrap_or_else(|| Value::U64(arg_u64(args, 2))))
+            }
+            "slice_eq" => Ok(Value::Bool(range(1) == Some(arg_text(args, 3).bytes()))),
+            "slices_eq" => Ok(Value::Bool(range(1).is_some() && range(1) == range(3))),
+            _ => unreachable!("the checker knows the operations"),
+        }
+    }
+
     fn call_str_with(
         &mut self,
         method: &str,

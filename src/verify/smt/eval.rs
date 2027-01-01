@@ -2105,6 +2105,11 @@ impl<'a> SmtBuilder<'a> {
                         _ => {}
                     }
                 }
+                if receiver == builtins::TEXT
+                    && let Some(byte) = self.text_byte(method, args, &values, state)
+                {
+                    return Some(byte);
+                }
                 if recv_val.is_some() || receiver == "Str" {
                     let texts: Vec<_> = recv_val.iter().chain(&values).collect();
                     if let Some(v) = text_method(method, &texts, state) {

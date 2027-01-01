@@ -3,7 +3,7 @@
 use crate::ast::BinOp;
 
 /// What compiled code gives to `axiom_fault` in the runtime, which knows the same numbers. A table
-/// that cannot grow has 5.
+/// that cannot grow has 5, and a `JsonDoc` that is gone has 9.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum Fault {
@@ -18,10 +18,12 @@ pub enum Fault {
     Declared = 7,
     /// An element that a `Vec` or a `Map` does not have.
     Index = 8,
+    /// A byte that a `str` does not have.
+    Byte = 10,
 }
 
 impl Fault {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Overflow,
         Self::Underflow,
         Self::Zero,
@@ -29,6 +31,7 @@ impl Fault {
         Self::Assertion,
         Self::Declared,
         Self::Index,
+        Self::Byte,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -39,6 +42,7 @@ impl Fault {
             Self::Assertion => "!assert",
             Self::Declared => "!fail",
             Self::Index => "!index",
+            Self::Byte => "!byte",
         }
     }
     /// For a program without the runtime.
@@ -51,12 +55,13 @@ impl Fault {
             Self::Assertion => b"assertion failed\n",
             Self::Declared => b"declared failure\n",
             Self::Index => b"Vec index out of bounds, or the key is not in the map\n",
+            Self::Byte => b"str index out of bounds\n",
         }
     }
     pub fn exit_code(self) -> u8 {
         match self {
             Self::Overflow | Self::Underflow | Self::Zero | Self::Row => 101,
-            Self::Assertion | Self::Declared | Self::Index => 102,
+            Self::Assertion | Self::Declared | Self::Index | Self::Byte => 102,
         }
     }
 }
