@@ -27,7 +27,7 @@ fn scaffold(dir: &Path, name: &str) -> Result<[(&'static str, String); 3], Strin
         (
             "src/main.ax",
             format!(
-                "module {name}\n\nimport util as u;\n\nfn main() -> u64\n    ensures |r| {{ r == 42 }}\n{{\n    u::add_safe(19, 23)\n}}\n\ntest smoke_add {{\n    assert_eq(main(), 42);\n}}\n"
+                "module {name}\n\nimport util as u;\n\nfn main() -> u64\n    ensures |r| {{ r == 42 }}\n{{\n    u::add_safe(19, 23)\n}}\n\ntest \"smoke_add\" {{\n    assert_eq(main(), 42);\n}}\n"
             ),
         ),
     ];

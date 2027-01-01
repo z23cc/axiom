@@ -269,7 +269,7 @@ fn a_loop_has_each_element_from_its_start() {
     let turns = [
         "for x in v { cut(mut v[1]); s += size(x); } s",
         "for x in v { cut(mut v[1]); s += size(x); } swap(mut v); s",
-        "let mut w = v; for x in v { cut(mut w[1]); s += size(x); } s",
+        "let mut w = take v; for x in w { cut(mut w[1]); s += size(x); } s",
     ]
     .map(|turn| format!("{vec}{turn}"));
     let turns: Vec<_> = turns.iter().map(String::as_str).collect();
@@ -341,8 +341,8 @@ fn a_drop_of_the_program_runs_once_for_each_value() {
         // The map takes the value from its variable.
         (format!("{map} let r = res(1); m.set(1, r); let s = res(2); Log.insert(9);"), 921),
         (format!("{map} let r = res(1); if m.len() == 0 {{ m.set(1, r); }} Log.insert(9);"), 91),
-        // The first of two names is not the end.
-        (format!("{map} m.set(1, res(1)); if m.len() == 1 {{ let n = m; }} Log.insert(9);"), 91),
+        // The map ends with the variable that it was moved to.
+        (format!("{map} m.set(1, res(1)); if m.len() == 1 {{ let n = take m; }} Log.insert(9);"), 19),
         ("let mut s = new Shelf { m: Map<u64, Res>.new(), k: 1 }; s.m.set(1, res(1)); s.m.set(1, res(2)); Log.insert(9);".into(), 192),
         ("let mut m = Map<u64, Pair>.new(); m.set(1, new Pair { a: res(1), b: res(2) }); Log.insert(9);".into(), 912),
         (format!("{channel} c.send(res(1)); c.send(res(2)); c.send(res(3)); let r = c.recv(); Log.insert(9);"), 9123),

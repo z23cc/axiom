@@ -390,7 +390,7 @@ pub(crate) fn bindgen_with_clang_flags(
                 }
                 if mf.ret_ty == "unit" {
                     ax.push_str(&format!(
-                        "    pub fn {}({}) -> unit uses {{ Ffi }} {{\n        {}({});\n    }}\n",
+                        "    pub fn {}({}) uses {{ Ffi }} {{\n        {}({});\n    }}\n",
                         mname,
                         mp.join(", "),
                         mf.name,

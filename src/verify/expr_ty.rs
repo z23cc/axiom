@@ -2010,7 +2010,9 @@ pub(crate) fn wrong_elem(vec: &str, found: &str) -> String {
 /// checker does not know.
 pub(crate) fn wrong_elem_in_closure(vec: &str, found: &str) -> String {
     let wrong = wrong_elem(vec, found);
-    format!("{wrong}; make a vector for the type of the value, as `Vec<str>.new()` for strings")
+    format!(
+        "{wrong}; make a vector for the type of the value, as `let mut v: Vec<str> = [];` for strings"
+    )
 }
 
 /// The type of `x[i]` for an `x` of type `container`.

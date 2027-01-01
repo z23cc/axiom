@@ -290,7 +290,7 @@ fn backward_scan(
         .find(|k| ![v, i, j.as_str()].contains(k))?;
     let prefix = |guard: &str| {
         parse_expr_str(&format!(
-            "Range.new(1, {v}.len()).all(|{k}| {guard} || {v}[{k} - 1] {order} {v}[{k}])"
+            "(1..{v}.len()).all(|{k}| {guard} || {v}[{k} - 1] {order} {v}[{k}])"
         ))
         .ok()
     };
@@ -299,7 +299,7 @@ fn backward_scan(
     inner.push(clause(
         m,
         idx,
-        &format!("{j} == 0 || {j} == {i} || {v}.get({j} - 1) {order} {v}.get({j} + 1)"),
+        &format!("{j} == 0 || {j} == {i} || {v}[{j} - 1] {order} {v}[{j} + 1]"),
     )?);
     certify(m, idx, f, outer, inner, measures)
 }

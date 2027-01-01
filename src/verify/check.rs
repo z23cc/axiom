@@ -524,6 +524,8 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
         unconsumed: BTreeSet::new(),
         tails: BTreeMap::new(),
         changes: Vec::new(),
+        changes_before: 0,
+        in_transit: BTreeSet::new(),
         parallel: 0,
         tasks: 0,
         noting: 0,
@@ -629,7 +631,7 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
                             "INVALID_DROP_IMPL",
                             &im.target_ty,
                             im.span,
-                            "Drop requires a unique impl for a struct with fn drop(self) -> unit"
+                            "Drop requires a unique impl for a struct with fn drop(self) and no result"
                                 .into(),
                             vec![],
                         );
@@ -926,6 +928,10 @@ struct Checker<'m> {
     tails: BTreeMap<(usize, usize, usize, usize), Tail>,
     /// The variables that the code so far changed or moved, in this order, and whether it moved them.
     changes: Vec<(usize, bool)>,
+    /// How many of the `changes` came before the statement or the block value that is checked now.
+    changes_before: usize,
+    /// The variables whose value the unfinished expressions around the code have moved.
+    in_transit: BTreeSet<usize>,
     /// How many blocks around the code run at the same time as other code, and how many of these are
     /// tasks.
     parallel: usize,
@@ -1957,9 +1963,12 @@ impl Checker<'_> {
             self.note_value(&vi, value, Gets::Value, f, env);
             self.bind(env, name, vi, f, *span);
         }
+        let changes_before = self.changes_before;
         for stmt in &blk.stmts[prefix..] {
+            self.changes_before = self.changes.len();
             self.check_stmt(stmt, f, active_tier, env);
         }
+        self.changes_before = self.changes.len();
         let ty = if let Some(ref tail) = blk.tail {
             let ty = self.check_expr(tail, f, active_tier, env, expected_tail, false);
             self.note_tail(tail, self.is_borrowed(tail, env), first, env);
@@ -1967,6 +1976,7 @@ impl Checker<'_> {
         } else {
             TypeExpr::Unit
         };
+        self.changes_before = changes_before;
         self.moves.loans.end(&|var| var >= first);
         ty
     }

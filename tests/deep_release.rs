@@ -10,7 +10,7 @@ fn main() -> u64 {
     for i in 0..COUNT {
         let mut next: Vec<Node> = Vec.new();
         next.push(new Node { n: i, next: head });
-        head = next;
+        head = take next;
     }
     head.get(0).n
 }";
@@ -20,7 +20,7 @@ fn main() -> u64 {
     for i in 0..COUNT {
         let mut next = Map<u64, Node>.new();
         next.set(1, new Node { n: i, next: head });
-        head = next;
+        head = take next;
     }
     head.get(1).n
 }";
@@ -31,7 +31,7 @@ fn main() -> u64 {
     for i in 0..COUNT {
         let mut next: Vec<Node> = Vec.new();
         next.push(new Node { n: i, next: Some(head) });
-        head = next;
+        head = take next;
     }
     head.get(0).n
 }";

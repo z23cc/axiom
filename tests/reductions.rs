@@ -1,7 +1,7 @@
 //! `par_for .. reduce(op: t)`. Only a loop with more than 1024 turns is split.
 use crate::engines;
 use crate::support;
-use engines::{ALL, agree, traps};
+use engines::{ALL, agree, no_check, traps};
 use support::outcome;
 
 const DECLS: &str = "struct P { x: u64, d: i64 }
@@ -166,27 +166,17 @@ fn main() -> u64 uses {{ Task }} {{ let total = sum(); if total == 0 {{ 1 }} els
 }
 
 #[test]
-fn a_u64_term_of_an_i64_sum_counts_with_its_value() {
-    for (start, turns, body, total) in [
-        (
-            "0",
-            3000,
-            "let big: u64 = 9223372036854775808; let low: i64 = -9223372036854775808;
-             if i == 0 { t = t + big; } if i == 2999 { t = t + low; }",
-            "0",
-        ),
-        (
-            "-9223372036854775808",
-            1,
-            "let big: u64 = 18446744073709551615; t += big;",
-            "9223372036854775807",
-        ),
-    ] {
-        agree(&is(&sum("i64", start, turns, "+", body), total), 42);
-    }
+fn a_u64_term_of_an_i64_sum_needs_a_conversion() {
+    let program = |term: &str| {
+        let body = format!("let big: u64 = 18446744073709551615; t = t + {term};");
+        sum("i64", "5", 3000, "+", &body)
+    };
+    no_check(&program("big"), "SIGN_MISMATCH", "`big` has the type u64");
+    // The bits of `U64.MAX` are those of -1.
+    agree(&is(&program("I64.from_bits(big)"), "-2995"), 42);
     for turns in [1, 3000] {
-        let body = "let big: u64 = 18446744073709551615; t = t + big;";
-        overflows(&sum("i64", "0", turns, "+", body));
+        let body = "let big: u64 = 9223372036854775808; t += I64.from_bits(big);";
+        overflows(&sum("i64", "-1", turns, "+", body));
     }
 }
 

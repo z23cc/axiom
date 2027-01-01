@@ -153,7 +153,7 @@ fn rpc_ast_arithmetic_evaluates_each_operand_once() {
             a
         }
         @client fn divide(x: i64) -> i64 uses { Net } { x / -(@server { 1 }) }
-        @client fn branch(x: i64) -> i64 uses { Net } { (if x < 0 { x } else { @server { 1 } }) / 2 }
+        @client fn branch(x: i64) -> i64 uses { Net } { (if x < 0 { x } else { I64.from_bits(@server { 1 }) }) / 2 }
     "#,
     )
     .unwrap();

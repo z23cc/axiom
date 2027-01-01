@@ -1,7 +1,7 @@
 //! Every engine goes through a loop the same number of times, with the same values.
 use crate::engines;
 use crate::support;
-use engines::ENGINES;
+use engines::{ENGINES, no_check};
 use support::cli;
 
 fn runs(source: &str, value: &str) {
@@ -10,36 +10,40 @@ fn runs(source: &str, value: &str) {
 
 #[test]
 fn a_range_can_start_or_end_below_zero() {
+    for body in ["for i in lo..three { }", "for i in three..lo { }"] {
+        let source = format!("module m fn f(lo: i64, three: u64) {{ {body} }}");
+        no_check(&source, "SIGN_MISMATCH", "`three` has the type u64");
+    }
     for (body, value) in [
-        ("let mut n = 0; for i in -2..2 { n = n + 1; } n", "4"),
+        ("let mut n: i64 = 0; for i in -2..2 { n = n + 1; } n", "4"),
         ("let mut s: i64 = 0; for i in -3..2 { s = s + i; } s", "-5"),
-        // One of the bounds is enough. The other one has to become `i64` as well.
-        ("let mut n = 0; for i in lo..2 { n = n + 1; } n", "4"),
-        ("let mut n = 0; for i in lo..three { n = n + 1; } n", "5"),
+        // One of the bounds is enough for a literal.
+        ("let mut n: i64 = 0; for i in lo..2 { n = n + 1; } n", "4"),
+        ("let mut n: i64 = 0; for i in lo..I64.from_bits(three) { n = n + 1; } n", "5"),
         (
-            "let v = [7, 8, 9]; let mut n = 0; for i in -1..v.len() { n = n + 1; } n",
+            "let v = [7, 8, 9]; let mut n: i64 = 0; for i in -1..I64.from_bits(v.len()) { n = n + 1; } n",
             "4",
         ),
         // No rounds, not `U64.MAX` ones.
         ("let mut s: i64 = 9; for i in 0..lo { s = s + i; } s", "9"),
-        ("let mut n = 9; for i in -1..-4 { n = n + 1; } n", "9"),
+        ("let mut n: i64 = 9; for i in -1..-4 { n = n + 1; } n", "9"),
         // The variable is an `i64`.
         (
-            "let mut n = 0; for i in lo..2 { if i < 0 { n = n + 1; } } n",
+            "let mut n: i64 = 0; for i in lo..2 { if i < 0 { n = n + 1; } } n",
             "2",
         ),
         (
             "let mut s: i64 = 0; for i in -7..0 { s = s * 2 + i / 2; } s",
             "-342",
         ),
-        ("for i in -4..three { if i * i == 4 { return i; } } 9", "-2"),
+        ("for i in -4..I64.from_bits(three) { if i * i == 4 { return i; } } 9", "-2"),
         // The bounds are read once, before the variable hides `n`.
         (
             "let mut n: i64 = 2; let mut c: i64 = 0; for n in lo..n { c = c * 10 + n; } c * 10 + n",
             "-20988",
         ),
         (
-            "let mut e: i64 = 1; let mut c = 0; for i in lo..e { e = 5; c = c + 1; } c",
+            "let mut e: i64 = 1; let mut c: i64 = 0; for i in lo..e { e = 5; c = c + 1; } c",
             "3",
         ),
         (
@@ -49,7 +53,7 @@ fn a_range_can_start_or_end_below_zero() {
         (
             "let c: Channel<i64> = Channel.new();
              par_for i in lo..2 { c.send(i * i); }
-             let mut s: i64 = 0; for i in 0..4 { s = s + c.recv(); } s * 10 + c.len()",
+             let mut s: i64 = 0; for i in 0..4 { s = s + c.recv(); } s * 10 + I64.from_bits(c.len())",
             "60",
         ),
         (
@@ -59,7 +63,7 @@ fn a_range_can_start_or_end_below_zero() {
             "-2",
         ),
         (
-            "let mut s: i64 = 0; for i in p.lo..p.hi { s = s + same(i); } s",
+            "let mut s: i64 = 0; for i in p.lo..I64.from_bits(p.hi) { s = s + same(i); } s",
             "-5",
         ),
         ("times(1.5, -2) + times(1, lo)", "10"),
@@ -84,8 +88,8 @@ fn a_range_can_start_or_end_below_zero() {
         // The size of the vector is known before the loop.
         (
             "let mut v = Vec.with_capacity(9);
-             for i in 0..lo { v.push(1); } for i in lo..three { v.push(1); }
-             let n: i64 = v.len(); n",
+             for i in 0..lo { v.push(1); } for i in lo..I64.from_bits(three) { v.push(1); }
+             I64.from_bits(v.len())",
             "5",
         ),
     ] {
@@ -311,7 +315,7 @@ fn the_body_can_give_the_variable_another_vector() {
 fn the_body_can_change_the_vector_in_place() {
     for (body, value) in [
         ("for e in v { v[2] = 9; s = s * 10 + e; }", "123"),
-        ("for e in v { let w = v; v.set(1, 8); s = s * 10 + e; }", "123"),
+        ("for e in v { let w = v.clone(); v.set(1, 8); s = s * 10 + e; }", "123"),
         ("for e in v { v.pop(); s = s * 10 + e; }", "123"),
         ("for e in v { v.clear(); v.push(7); s = s * 10 + e; } s = s * 10 + v.len();", "1231"),
         ("for e in v { v.push(e); s = s * 10 + e; } s = s * 10 + v.len();", "1236"),
@@ -494,9 +498,12 @@ fn a_call_in_a_loop_sees_what_the_loop_changes() {
         ),
         // A channel changes without `mut`.
         ("let x = pull(c); s = s * 10 + pending(c);", "210"),
-        // `w` and `v` are the same vector.
-        ("w.push(i); s = s * 10 + size(v);", "234"),
-        ("let mut u = v; u.push(i); s = s * 10 + size(w);", "234"),
+        ("v.push(i); s = s * 10 + size(v);", "234"),
+        // A copy changes alone.
+        (
+            "let mut u = v.clone(); u.push(i); s = s * 10 + size(v);",
+            "111",
+        ),
     ] {
         runs(
             &format!(
@@ -507,7 +514,7 @@ fn a_call_in_a_loop_sees_what_the_loop_changes() {
                  fn pending(c: Channel<u64>) -> u64 uses {{ Task }} {{ c.len() }}
                  fn main() -> u64 uses {{ Task }} {{
                      let mut p = new P {{ v: [7] }};
-                     let mut v = [7]; let mut w = v;
+                     let mut v = [7];
                      let c: Channel<u64> = Channel.new(); for i in 0..3 {{ c.send(i); }}
                      let mut s: u64 = 0;
                      for i in 0..3 {{ {body} }}

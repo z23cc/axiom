@@ -27,7 +27,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from fuzz_syntax import NEW_MAPS, NEW_VECTOR, START
+from fuzz_syntax import NEW_MAPS, NEW_VECTOR, START, TEXT_USES
 
 ROOT = Path(__file__).resolve().parents[2]
 COMMON = """\
@@ -82,43 +82,45 @@ KINDS = {
     "V": {
         "new": ["[1, 2, 3]", "[@]", "[@, @]", NEW_VECTOR],
         "read": ["X.len()", "rd(X)", "rd1(X, @)", "rd2(@, X)", "bit(X.contains(@))", "X[@ % X.len()]", "X[0]"],
-        "change": ["grow(mut X)", "gr1(mut X, @)", "two(mut X, @, Y)", "X.pop()", "!X.push(@);", "!X.set(0, @);", "!X.clear();"],
+        "change": ["grow(mut X)", "gr1(mut X, @)", "two(mut X, @, Y)", "X.pop()", "!X.push(@);", "!X.set(0, @);", "!X.clear();",
+                   "!X[0] = @;", "!X[@ % X.len()] = @;", "!X[@ % X.len()] += @ % 9;", "!X[0] *= 2;", "!X[X.pop() % X.len()] += X.len();"],
         "move": ["eat(take X)", "ea1(take X, @)", "ea2(@, take X)", "both(take X, @, take Y)", "eat(same(take X))"],
     },
     "B": {
         "new": ["Vec<u8>.new()", "Vec<u8>.with_capacity(@ % 9)"],
-        "read": ["X.len()"],
-        "change": ["X.pop()", "!X.push(@ % 250);", "!X.push(@ % 250);"],
+        "read": ["X.len()", "X[0]", "X.clone().len()"],
+        "change": ["X.pop()", "!X.push(@ % 250);", "!X.push(@ % 250);", "!X[0] = @;", "!X[@ % X.len()] += @;"],
         "move": [],
     },
     "T": {
         "new": [NEW_MAPS["u64"]],
-        "read": ["X.len()", "X.get_or(@, @)", "bit(X.has(@))"],
-        "change": ["bit(X.remove(@))", "!X.set(@, @);", "!X.set(@, @);", "!X.clear();"],
+        "read": ["X.len()", "X.get_or(@, @)", "bit(X.has(@))", "X[@]", "X.clone().get_or(@, @)"],
+        "change": ["bit(X.remove(@))", "!X.set(@, @);", "!X[@] = @;", "!X[@] += @ % 9;", "!X[X.len()] -= 0;", "!X.clear();"],
         "move": [],
     },
     "M": {
         "new": [NEW_MAPS["plain"]],
         "read": ["X.len()", "X.get(@)", "bit(X.has(@))"],
-        "change": ["!X.set(@, @);"],
+        "change": ["!X.set(@, @);", "!X[@] = @;"],
         "move": [],
     },
     "W": {
         "new": [NEW_MAPS["str"]],
-        "read": ["X.len()", 'X.get_or("a", @)', 'bit(X.has("b"))'],
-        "change": ['bit(X.remove("a"))', '!X.set("a", @);', '!X.set("b", @);', "!X.clear();"],
+        "read": ["X.len()", 'X.get_or("a", @)', 'bit(X.has("b"))', 'X["a"]', 'X.clone().get_or("b", @)'],
+        "change": ['bit(X.remove("a"))', '!X.set("a", @);', '!X["b"] = @;', '!X["a"] += @ % 9;', "!X.clear();"],
         "move": [],
     },
     "U": {
         "new": ["StrBuf.new()", "StrBuf.with_capacity(3)"],
-        "read": ["X.len()"],
+        "read": ["X.len()", "X.clone().len()", 'bit(X.as_str() == "ab")', "X.as_str().byte_at_or(@, @)", "X.clone().as_str().len()"],
         "change": ["!X.push_byte(65 + @ % 26);", "!X.push_u64(@);", '!X.push_str("ab");', "!X.clear();"],
         "move": [],
     },
     "C": {
         "new": ["mk(@)"],
-        "read": ["X.size()", "X.n", "X.v.len()", "X.b.len()", "X.t.get_or(@, @)"],
-        "change": ["X.bump(@)", "!X.v.push(@);", "!X.b.push(@ % 99);", "!X.t.set(@, @);", '!X.w.set("z", @);', "!X.n = @;", "!X.n += @ % 9;"],
+        "read": ["X.size()", "X.n", "X.v.len()", "X.b.len()", "X.t.get_or(@, @)", "X.v[0]", "X.b[0]", "X.t[@]", "X.v.clone().len()"],
+        "change": ["X.bump(@)", "!X.v.push(@);", "!X.b.push(@ % 99);", "!X.t.set(@, @);", '!X.w.set("z", @);', "!X.n = @;", "!X.n += @ % 9;",
+                   "!X.v[0] = @;", "!X.v[@ % X.v.len()] += @ % 9;", "!X.b[0] += @;", "!X.t[@] = @;", "!X.t[X.n] += @ % 9;", '!X.w["z"] += 1;'],
         "move": ["X.end(@)"],
     },
     "D": {
@@ -166,7 +168,7 @@ class Generator:
     def number(self, scope, gone, held, depth, move=True):
         """A u64. `held` are variables that an enclosing call, assignment or loop still needs."""
         rng = self.rng
-        kind = rng.randrange(12)
+        kind = rng.randrange(13)
         if depth <= 0 or kind < 3:
             return rng.choice(["n", "n", str(rng.randrange(5)), "t"])
         if kind < 8:
@@ -177,6 +179,9 @@ class Generator:
             return f"one({self.number(scope, gone, held, depth - 1, move)})"
         if kind == 9 and self.ret.startswith("Result") and not self.in_arena:
             return f"risk({self.number(scope, gone, held, depth - 1, move)})?"
+        if kind == 12:
+            text = rng.choice(TEXT_USES).split("@")
+            return text[0] + "".join(self.number(scope, gone, held, depth - 1, move) + part for part in text[1:])
         if kind == 10:
             left = self.number(scope, gone, held, depth - 1, move)
             return f"({left} +% {self.number(scope, gone, held, depth - 1, move)})"
@@ -269,7 +274,9 @@ class Generator:
     def statement(self, scope, gone, held, depth, loop):
         rng = self.rng
         self.ended = False
-        kind = rng.randrange(22)
+        kind = rng.randrange(27)
+        if kind >= 22:
+            return self.owner(scope, gone, held, depth, loop, kind)
         if kind < 4:
             new = rng.choice(self.kinds)
             name = self.fresh("x")
@@ -338,6 +345,65 @@ class Generator:
         if kind == 21 and self.ret.startswith("Result") and not self.in_arena:
             return [f"let {self.fresh('q')} = risk({self.number(scope, gone, held, 2)})?;"]
         return ['Console.print("t", t);']
+
+    def new(self, kind, scope, gone, held):
+        text = self.rng.choice(KINDS[kind]["new"])
+        while "@" in text:
+            text = text.replace("@", self.number(scope, gone, held, 1), 1)
+        return text
+
+    def owner(self, scope, gone, held, depth, loop, kind):
+        """A container that gets another variable, or a variable that gets another container."""
+        rng = self.rng
+        containers = [v for v in scope if v.kind in "VBTWU" and (v.changes or kind == 22)]
+        if kind < 24:
+            need = "move" if kind == 22 else "read"
+            found = [v for v in scope if v.kind in ("VBTWUC" if kind == 22 else "VBTWU")]
+            found = [v for v in found if self.chance(self.wrong) or (v.name not in gone and (need == "read" or (v.moves and v.name not in held)))]
+            if not found:
+                return []
+            v, name = rng.choice(found), self.fresh("x")
+            if kind == 22:
+                gone.add(v.name)
+            scope.append(Variable(name, v.kind, True, True, depth))
+            return [f"let mut {name} = {f'take {v.name}' if kind == 22 else f'{v.name}.clone()'};"]
+        containers = [v for v in containers if v.name not in held or self.chance(self.wrong)]
+        if not containers:
+            return []
+        v = rng.choice(containers)
+        others = [o for o in scope if o.kind == v.kind and o.name not in gone and o.name not in held]
+        if kind < 26:
+            way = rng.randrange(4)
+            if way == 0 and others:
+                o = rng.choice(others)
+                if o.moves or self.chance(self.wrong):
+                    gone.add(o.name)
+                    gone.discard(v.name)
+                    return [f"{v.name} = take {o.name};"]
+            if way == 1 and others:
+                gone.discard(v.name)
+                return [f"{v.name} = {rng.choice(others).name}.clone();"]
+            if way == 2 and v.kind == "V" and v.name not in gone and v.moves:
+                return [f"{v.name} = same(take {v.name});"]
+            text = self.new(v.kind, scope, gone, held)
+            gone.discard(v.name)
+            return [f"{v.name} = {text};"]
+        # Each round gives the variable a value that the round can move, for it had none before.
+        if depth <= 0 or v.name in gone or not v.moves:
+            return []
+        gone.add(v.name)
+        inner, end = [*scope], set(gone)
+        inner = [Variable(o.name, o.kind, o.changes, o is v, o.depth) for o in inner]
+        lines = [f"let mut {self.fresh('x')} = take {v.name};", f"for {self.fresh('i')} in 0..{rng.randrange(1, 4)} {{"]
+        lines.append(f"{v.name} = {self.new(v.kind, scope, end, held)};")
+        end.discard(v.name)
+        lines += self.block(inner, end, held, depth - 1, True, rng.randrange(1, 3))
+        ended, self.ended = self.ended, False
+        if not ended and v.name not in end:
+            if self.chance(0.4):
+                lines.append(f"if {self.condition(inner, end, held, 1)} {{ {self.leave(inner, set(end)) if self.chance(0.7) else 'continue;'} }}")
+            lines.append(f"let {self.fresh('x')} = take {v.name};")
+        return lines + ["}"]
 
     def loop(self, scope, gone, held, depth):
         rng = self.rng
@@ -408,6 +474,7 @@ class Generator:
 
 
 CREATE = ["vec_new", "vec_with_capacity", "vec_u8_new", "vec_u8_with_capacity", "map_new", "smap_new", "strbuf_new", "strbuf_with_capacity"]
+CLONE = ["vec_clone", "vec_u8_clone", "map_clone", "smap_clone", "strbuf_clone"]
 DROP = ["vec_drop", "vec_u8_drop", "map_drop", "smap_drop", "strbuf_drop"]
 
 
@@ -443,6 +510,9 @@ __attribute__((destructor)) static void end(void) { for (unsigned i = 0; i < cou
         sized = name.endswith("capacity")
         given, passed = ("uint64_t n", "n") if sized else ("void", "")
         lines.append(f"extern void *axiom_{name}({given});\nvoid *trace_{name}({given}) {{ return keep(axiom_{name}({passed}), \"{kind}\"); }}")
+    for name in CLONE:
+        kind = name.removesuffix("_clone")
+        lines.append(f"extern void *axiom_{name}(void *);\nvoid *trace_{name}(void *v) {{ return keep(axiom_{name}(v), \"{kind}\"); }}")
     for name in DROP:
         kind = name.removesuffix("_drop")
         lines.append(f"extern void axiom_{name}(void *);\nvoid trace_{name}(void *v) {{ if (release(v, \"{kind}\")) axiom_{name}(v); }}")
@@ -498,7 +568,7 @@ class Case:
     def run(self, folder, program):
         ir, binary, source = folder / "case.ll", folder / "case", folder / "case.ax"
         text = ir.read_text()
-        for name in CREATE + DROP:
+        for name in CREATE + CLONE + DROP:
             text = text.replace(f"@axiom_{name}(", f"@trace_{name}(")
         # Without the attribute AddressSanitizer leaves the code of a function alone.
         text = re.sub(r"^(define [^\n]*?\))([^\n()]*)\{$", r"\1 sanitize_address\2{", text, flags=re.M)
@@ -519,6 +589,12 @@ class Case:
             if code is None:
                 self.stats["time limit"] += 1
                 return
+            if self.options.native and start == 0:
+                _, compiled = self.call(self.options.axiom, "build", source, "-o", folder / "rust", "--run", timeout=120)
+                pattern = r"^(?:drop|t|run|result|left) .*$"
+                if re.findall(pattern, compiled, re.M) != re.findall(pattern, rust, re.M):
+                    self.report("rust-native", program, f"native:\n{compiled[-3000:]}\ninterpreter:\n{rust[:3000]}")
+                    return
             problem = re.search(r"AddressSanitizer: .*|RELEASED TWICE.*|WRONG DROP.*", native)
             pattern = r"^(?:drop|t|run|result|left) .*$"
             shown, expected = re.findall(pattern, native, re.M), re.findall(pattern, rust, re.M)
@@ -559,6 +635,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2))
     parser.add_argument("--keep", default=str(ROOT / "target" / "ownership-fuzz"))
     parser.add_argument("--without", default="", help="letters of KINDS with a known problem")
+    parser.add_argument("--native", action="store_true", help="also compare the native code of Rust with its interpreter")
     parser.add_argument("--verbose", action="store_true", help="count each reason of a refusal")
     options = parser.parse_args()
     if options.only is not None and options.show:

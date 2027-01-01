@@ -2,7 +2,7 @@
 use crate::engines;
 use crate::support;
 
-use engines::{ALL, ENGINES, agree, refused, runs, traps, wasm};
+use engines::{ALL, ENGINES, agree, no_check, refused, runs, traps, wasm};
 
 /// The program ends with `fault` on every engine that compiles it.
 fn stops(source: &str, fault: &str, native_exit: i32) {
@@ -448,6 +448,16 @@ fn a_failed_assertion_in_a_task_ends_the_program() {
 
 #[test]
 fn equality_is_by_value_and_ignores_names() {
+    for right in ["a", "b"] {
+        let source = format!(
+            "module equality
+             struct H {{ v: Vec<u64> }}
+             fn main() -> bool {{
+                 let a = new H {{ v: [1] }}; let b = new H {{ v: [1] }}; a == {right}
+             }}"
+        );
+        no_check(&source, "CONTAINER_EQUALITY", "because they hold a Vec");
+    }
     for (source, value) in [
         // Source code can use the names that the compiler once gave its functions.
         (
@@ -482,17 +492,6 @@ fn main() -> u64 { let a = new P { x: -0.0 }; let b = new P { x: 0.0 }; if a == 
             r#"struct P { x: f64 }
 fn main() -> u64 { let a = new P { x: 0.0 / 0.0 }; if a == a { 11 } else { 22 } }"#,
             22,
-        ),
-        // Containers compare by identity.
-        (
-            r#"struct H { v: Vec<u64> }
-fn main() -> u64 { let a = new H { v: [1] }; let b = new H { v: [1] }; if a == b { 11 } else { 22 } }"#,
-            22,
-        ),
-        (
-            r#"struct H { v: Vec<u64> }
-fn main() -> u64 { let a = new H { v: [1] }; if a == a { 11 } else { 22 } }"#,
-            11,
         ),
         (
             r#"struct P { x: u64, y: u64 }
@@ -530,7 +529,7 @@ fn main() -> u64 { app(dec, 10) * 100 + app(inc, 10) }"#,
         (
             "fn main() -> u64 {
                 let a: i32 = 7; let b: i64 = 7; let c: u8 = 7; let d: u64 = 7;
-                if a == b && c == d && a == d { 42 } else { 0 }
+                if a == b && c == d && b == I64.from_bits(d) { 42 } else { 0 }
             }",
             42,
         ),
@@ -601,7 +600,7 @@ fn a_generic_result_and_a_closure_can_be_compared() {
             1,
         ),
         (
-            "let a = [1, 2]; if a != ap(|x| x + a[0]) { a[0] } else { 9 }",
+            "let a = [1, 2]; let b = ap(|x| x + a[0]); if a[0] != b[0] { a[0] } else { 9 }",
             1,
         ),
     ] {
@@ -619,41 +618,38 @@ fn a_generic_result_and_a_closure_can_be_compared() {
 
 /// A `u64` that meets an `i64` is an `i64`, whether the compiler knows the numbers or not.
 #[test]
-fn numbers_of_mixed_sign_have_one_meaning() {
+fn numbers_of_mixed_sign_need_a_conversion() {
     let known = "let c: i64 = -1; let d: u64 = 18446744073709551615; CODE";
     let argument = "f(-1, 18446744073709551615)";
     let unknown = "let a = signed(); let b = words(); f(a.get(3), b.get(3))";
     for (code, value) in [
-        ("if c == d { 1 } else { 0 }", 1),
-        ("if d != c { 1 } else { 0 }", 0),
-        ("if d == -1 { 1 } else { 0 }", 1),
-        ("if c < d { 1 } else { 0 }", 0),
-        ("if c <= d { 1 } else { 0 }", 1),
-        ("let t: u64 = 3; if c < t && t > c { 1 } else { 0 }", 1),
-        (
-            "let t: u64 = 3; let s = c + t; if s == 2 { 1 } else { 0 }",
-            1,
-        ),
-        ("let s = c + d; if s == -2 { 1 } else { 0 }", 1),
-        ("match (c, d) { (let x, let y) if x == y => 1, _ => 0 }", 1),
-        ("match c == d { true => 1, _ => 0 }", 1),
+        ("if c == D { 1 } else { 0 }", 1),
+        ("if D != c { 1 } else { 0 }", 0),
+        ("if D == -1 { 1 } else { 0 }", 1),
+        ("if c < D { 1 } else { 0 }", 0),
+        ("if c <= D { 1 } else { 0 }", 1),
+        ("let s = c + D; if s == -2 { 1 } else { 0 }", 1),
+        ("match (c, D) { (let x, let y) if x == y => 1, _ => 0 }", 1),
+        ("match c == D { true => 1, _ => 0 }", 1),
     ] {
         for main in [known, argument, unknown] {
-            agree(
-                &format!(
+            let program = |d: &str| {
+                let code = code.replace('D', d);
+                format!(
                     "module m
                      fn signed() -> Vec<i64> {{
-                         let mut v = Vec<i64>.new(); for i in 0..5 {{ v.push(-1); }} v
+                         let mut v: Vec<i64> = []; for i in 0..5 {{ v.push(-1); }} v
                      }}
                      fn words() -> Vec<u64> {{
-                         let mut v = Vec.new(); for i in 0..5 {{ v.push(18446744073709551615); }} v
+                         let mut v: Vec<u64> = []; for i in 0..5 {{ v.push(18446744073709551615); }} v
                      }}
                      fn f(c: i64, d: u64) -> u64 {{ {code} }}
                      fn main() -> u64 {{ {} }}",
-                    main.replace("CODE", code)
-                ),
-                value,
-            );
+                    main.replace("CODE", &code)
+                )
+            };
+            no_check(&program("d"), "SIGN_MISMATCH", "");
+            agree(&program("I64.from_bits(d)"), value);
         }
     }
 }
@@ -773,19 +769,26 @@ fn an_exit_ends_the_program_with_its_status() {
 }
 
 #[test]
-fn a_helper_in_a_condition_converts_its_argument() {
+fn a_helper_in_a_condition_gets_a_converted_argument() {
+    no_check(
+        "module helper
+         fn negative(x: i64) -> bool { x < 0 }
+         fn f(n: u64) -> u64 { if n != 5 && negative(n) { 1 } else { 0 } }",
+        "SIGN_MISMATCH",
+        "`n` has the type u64",
+    );
     for (source, value) in [
         (
             "module helper
              fn negative(x: i64) -> bool { x < 0 }
-             fn f(n: u64) -> u64 { if n != 5 && negative(n) { 1 } else { 0 } }
+             fn f(n: u64) -> u64 { if n != 5 && negative(I64.from_bits(n)) { 1 } else { 0 } }
              fn main() -> u64 { f(18446744073709551615) }",
             1,
         ),
         (
             "module helper
              fn small(x: i64) -> bool { x / 2 < 10 }
-             fn f(n: u64) -> u64 { if n == 5 || small(n) { 1 } else { 0 } }
+             fn f(n: u64) -> u64 { if n == 5 || small(I64.from_bits(n)) { 1 } else { 0 } }
              fn main() -> u64 { f(18446744073709551615) }",
             1,
         ),
@@ -795,7 +798,7 @@ fn a_helper_in_a_condition_converts_its_argument() {
              fn f(start: u64) -> u64 {
                  let mut n = start;
                  let mut steps = 0;
-                 while negative(n) { n = n +% 1; steps = steps + 1; }
+                 while negative(I64.from_bits(n)) { n = n +% 1; steps = steps + 1; }
                  steps
              }
              fn main() -> u64 { f(18446744073709551611) }",
@@ -828,17 +831,20 @@ fn the_right_side_of_a_short_circuit_runs_only_if_needed() {
 }
 
 #[test]
-fn a_known_u64_compares_with_an_i64_as_signed() {
-    agree(
-        "module mixed
-         fn f(p: i64) -> u64 {
-             let big: u64 = 1 << 63;
-             let zero = p - p;
-             if big < zero { 1 } else { 0 }
-         }
-         fn main() -> u64 { f(3) }",
-        1,
-    );
+fn a_u64_compares_with_an_i64_after_a_conversion() {
+    let program = |big: &str| {
+        format!(
+            "module mixed
+             fn f(p: i64) -> u64 {{
+                 let big: u64 = 1 << 63;
+                 let zero = p - p;
+                 if {big} < zero {{ 1 }} else {{ 0 }}
+             }}
+             fn main() -> u64 {{ f(3) }}"
+        )
+    };
+    no_check(&program("big"), "SIGN_MISMATCH", "`big` has the type u64");
+    agree(&program("I64.from_bits(big)"), 1);
 }
 
 #[test]
@@ -866,6 +872,30 @@ fn a_crc_loop_keeps_the_bits_above_32() {
 }
 
 #[test]
+fn a_second_name_for_a_container_is_refused_and_a_copy_changes_alone() {
+    for (made, change, value) in [
+        ("[1, 2]", "w[0] = 9;", 12),
+        ("[1, 2]", "w.clear();", 12),
+        ("[1, 2]", "w.push(9);", 12),
+    ] {
+        for bind in ["let mut w = NEW;", "let mut w = [5]; w = NEW;"] {
+            let program = |new: &str| {
+                let bind = bind.replace("NEW", new);
+                format!(
+                    "module m
+                     fn main() -> u64 {{
+                         let mut v = {made}; {bind} {change}
+                         let mut s = 0; for x in v {{ s = s * 10 + x; }} s
+                     }}"
+                )
+            };
+            no_check(&program("v"), "CONTAINER_ALIAS", "'w' and 'v'");
+            agree(&program("v.clone()"), value);
+        }
+    }
+}
+
+#[test]
 fn a_vector_picked_by_an_if_is_one_of_the_two() {
     agree(
         "module pick
@@ -886,9 +916,7 @@ fn a_vector_picked_by_an_if_is_one_of_the_two() {
          fn f(c: bool, x: u64) -> u64 {
              let mut a = Vec.new();
              let mut b = Vec.new();
-             let mut w = a;
-             if c { w = b; }
-             w.push(x);
+             if c { b.push(x); } else { a.push(x); }
              a.get(0) + 1
          }
          fn main() -> u64 { f(false, 18446744073709551615) }",
@@ -902,12 +930,10 @@ fn a_vector_picked_by_an_if_is_one_of_the_two() {
              a.push(1);
              a.push(2);
              let mut b = Vec.new();
-             let mut w = a;
-             if c { w = b; }
              let mut s = 0;
              let mut i = 0;
              while i < a.len() {
-                 if i == 1 { let p = w.pop(); }
+                 if i == 1 { let p = if c { b.pop() } else { a.pop() }; }
                  s = s + a.get(i);
                  i = i + 1;
              }
@@ -1817,7 +1843,7 @@ fn a_vector_of_i64_takes_a_number_without_a_sign() {
         ),
         ("let v: Vec<i64> = [-5, 4]; v.get(0) / 2 - v.get(1)", "-6"),
         (
-            "let mut v = Vec<i64>.new(); v.push(5); let k = 3; v.push(k); v.get(0) - v.get(1) * 2",
+            "let mut v = Vec<i64>.new(); v.push(5); let k: i64 = 3; v.push(k); v.get(0) - v.get(1) * 2",
             "-1",
         ),
         (
@@ -3184,13 +3210,13 @@ fn a_vector_in_comptime_is_not_made_at_run_time() {
 
 /// `i < v.len()` says nothing about `v[i]` when something else can make the vector shorter.
 #[test]
-fn an_index_is_checked_when_the_vector_gets_shorter_under_another_name() {
+fn an_index_is_checked_when_the_vector_gets_shorter_in_the_loop() {
     for body in [
-        "let mut w = v; for i in 0..v.len() { s += v[i]; w.clear(); }",
-        "let mut w = v; for i in 0..v.len() { w.clear(); v[i] = 7; }",
+        "for i in 0..v.len() { s += v[i]; v.clear(); }",
+        "for i in 0..v.len() { v.clear(); v[i] = 7; }",
         "for i in 0..v.len() { s += v[i]; cut(mut v); }",
         "for i in 0..v.len() { v[i] = 7; cut(mut v); }",
-        "let mut w = v; let f = |x| if true { w.clear(); x } else { 0 };
+        "let f = |x| if true { v.clear(); x } else { 0 };
          for i in 0..v.len() { s += f(1) + v[i]; }",
         // Another vector with the name.
         "for i in 0..v.len() { let v = [5]; s += v[i]; }",
@@ -3219,15 +3245,15 @@ fn a_loop_over_a_vector_does_not_see_what_its_body_changes() {
     let program = |body: &str| format!("module m\n{items}\nfn main() -> u64 {{ {body} }}");
     let numbers = "let mut v = [1, 2, 3, 4]; let mut s = 0;";
     for body in [
-        format!("{numbers} let mut w = v; for x in v {{ w[3] = 100; s += x; }} s"),
-        format!("{numbers} let mut w = v; for x in v {{ if x == 2 {{ w.clear(); }} s += x; }} s"),
+        format!("{numbers} for x in v {{ v[3] = 100; s += x; }} s"),
+        format!("{numbers} for x in v {{ if x == 2 {{ v.clear(); }} s += x; }} s"),
         // New elements stand where the old ones were.
         format!(
-            "{numbers} let mut w = v;
-             for x in v {{ if x == 1 {{ w.clear(); for i in 0..4 {{ w.push(9); }} }} s += x; }}
+            "{numbers} 
+             for x in v {{ if x == 1 {{ v.clear(); for i in 0..4 {{ v.push(9); }} }} s += x; }}
              s"
         ),
-        format!("{numbers} for x in v {{ let mut w = v; w[3] = 100; s += x; }} s"),
+        format!("{numbers} for x in v {{ let mut w = v.clone(); w[3] = 100; s += x; }} s"),
         "let mut s = 0; let mut m = Map<u64, Vec<u64>>.new(); m.set(0, [1, 2, 3, 4]);
              let v = m.get(0); for x in v { let mut w = m.get(0); w[3] = 100; s += x; }
              s"
@@ -3238,8 +3264,8 @@ fn a_loop_over_a_vector_does_not_see_what_its_body_changes() {
          for x in h.v { h.v.set(3, 100); s += x; }
          s"
         .to_string(),
-        "let mut v = [\"abc\", \"defghij\"]; let mut w = v; let mut s = 0;
-         for x in v { w[1] = \"\"; s += x.len(); }
+        "let mut v = [\"abc\", \"defghij\"]; let mut s = 0;
+         for x in v { v[1] = \"\"; s += x.len(); }
          s"
         .to_string(),
     ] {
@@ -3257,11 +3283,11 @@ fn a_loop_over_a_vector_does_not_see_what_its_body_changes() {
         "let mut h = new Floats { v: floats() }; let mut s = 0.0;
          for x in h.v { h.v.pop(); s += x; }
          if s == 10.0 { 10 } else { 0 }",
-        "let mut v = floats(); let mut w = v; let mut s = 0.0;
-         for x in v { w[3] = 100.0; s += x; }
+        "let mut v = floats(); let mut s = 0.0;
+         for x in v { v[3] = 100.0; s += x; }
          if s == 10.0 { 10 } else { 0 }",
-        "let mut v = [1.5, 8.5]; let mut w = v; let mut s = 0.0;
-         for x in v { w[1] = 100.0; s += x; }
+        "let mut v = [1.5, 8.5]; let mut s = 0.0;
+         for x in v { v[1] = 100.0; s += x; }
          if s == 10.0 { 10 } else { 0 }",
     ] {
         runs(&program(body), ALL, "10");
@@ -3275,8 +3301,8 @@ fn a_loop_over_a_vector_does_not_see_a_change_from_another_place() {
          let v = m[0]; let mut s = 0;";
     let holder = "let mut h = new Holder { v: [10, 20, 30] }; let mut s = 0;";
     for body in [
-        "let v: Vec<i64> = [-10, -4]; let mut w: Vec<i64> = v; let mut s: i64 = 0;
-         for x in v { w[1] = -999; s += x; }
+        "let mut v: Vec<i64> = [-10, -4]; let f = |k| if true { v[1] = -999; k } else { k }; let mut s: i64 = 0;
+         for x in v { f(1); s += x; }
          if s == -14 { 60 } else { 0 }"
             .to_string(),
         format!("{map} for x in m[0] {{ m[0].set(1, 999); s += x; }} s"),
@@ -3325,7 +3351,7 @@ fn a_loop_over_a_changed_vector_keeps_the_element_type() {
 fn a_loop_over_a_changed_vector_frees_the_elements_it_keeps() {
     for (items, work) in [
         (
-            "fn len(v: Vec<i64>) -> i64 { v.len() }",
+            "fn len(v: Vec<i64>) -> i64 { I64.from_bits(v.len()) }",
             "let v: Vec<i64> = [-10, -4]; let mut w: Vec<i64> = [-1, -2]; let mut s: i64 = 0;
              for x in v { w[0] = -99 + len(v); if x < 0 { s += x / 2; } }
              if s == -7 { 11111 } else { 0 }",

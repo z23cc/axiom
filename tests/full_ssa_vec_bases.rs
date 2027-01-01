@@ -5,7 +5,7 @@ use axiom::codegen_arm64::compile_to_arm64_jit_words;
 use axiom::parser::parse_module;
 
 // The mut parameter keeps dot on the Full SSA path. Fill a to capacity and keep
-// b live after it so a push through an alias has to move a's storage.
+// b live after it so a push has to move a's storage.
 fn dot(first: &str, body: &str) -> String {
     format!(
         "module bases
@@ -54,11 +54,8 @@ fn two_checked_reads_seed_distinct_loop_bases() {
 }
 
 #[test]
-fn alias_growth_in_the_loop_prevents_caching() {
-    let source = dot(
-        "let mut alias = a; let seed = a.get(limit);",
-        "alias.push(i); alias.set(i, 20 + i);",
-    );
+fn growth_in_the_loop_prevents_caching() {
+    let source = dot("let seed = a.get(limit);", "a.push(i); a.set(i, 20 + i);");
     engines::runs(&source, engines::ALL, "675");
     assert_eq!(base_loads(&source), [(0, 0), (0, 0)]);
 }
@@ -66,7 +63,7 @@ fn alias_growth_in_the_loop_prevents_caching() {
 #[test]
 fn a_later_check_on_b_cannot_prove_a_is_still_in_bounds() {
     for first in [
-        "let mut alias = a; let seed = a.get(limit); alias.pop(); alias.pop();",
+        "let seed = a.get(limit); a.pop(); a.pop();",
         "a.pop(); a.pop(); let seed = a.get(0);",
     ] {
         let source = dot(first, "");

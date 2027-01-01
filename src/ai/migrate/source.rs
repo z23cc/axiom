@@ -827,6 +827,8 @@ impl Parser {
         if let Some(value) = &mut body.value {
             self.unify(value, ret)?;
             body.text.push_str(&format!("    {}\n", value.text));
+        } else {
+            body.text = without_last_return(body.text);
         }
         let changed: String = self.vars[first..first + params.len()]
             .iter()
@@ -1200,7 +1202,7 @@ impl Parser {
                 let id = self.change(&name)?;
                 let target = self.read(id);
                 let value = self.binary(&op[..1], target, Value::constant(1))?;
-                return Ok(Ok(format!("{name} = {};", value.text)));
+                return Ok(Ok(assignment(&name, &value.text)));
             }
             Some((op, 1)) if op.ends_with('=') && !matches!(op, "==" | "!=" | "<=" | ">=") => {
                 let name = self.name()?;
@@ -1210,7 +1212,7 @@ impl Parser {
                 let target = self.read(id);
                 let mut value = self.binary(&op[..op.len() - 1], target, value)?;
                 self.unify(&mut value, self.vars[id].ty)?;
-                return Ok(Ok(format!("{name} = {};", value.text)));
+                return Ok(Ok(assignment(&name, &value.text)));
             }
             _ => return self.expression().map(Err),
         }
@@ -1231,7 +1233,7 @@ impl Parser {
         let mut value = self.expression()?;
         let id = self.change(&name)?;
         self.unify(&mut value, self.vars[id].ty)?;
-        Ok(Ok(format!("{name} = {};", value.text)))
+        Ok(Ok(assignment(&name, &value.text)))
     }
 
     /// `a, b = b, a + b`. All values are computed before the first change.
@@ -1751,7 +1753,7 @@ impl Parser {
         };
         let name = self.fresh(name);
         let text = format!(
-            "fn {name}(a: i64, b: i64) -> i64 {{\n    if (b == (-1)) {{\n        return {special};\n    }}\n    (a {op} b)\n}}\n\n"
+            "fn {name}(a: i64, b: i64) -> i64 {{\n    if b == -1 {{\n        return {special};\n    }}\n    a {op} b\n}}\n\n"
         );
         self.helpers.insert(name.clone(), text);
         format!("{name}({lhs}, {rhs})")
@@ -1966,6 +1968,54 @@ impl Parser {
         let value = Value::new(result, format!("({left} {op} {})", rhs.text));
         Ok(Value { chain, ..value }.with(&[&lhs, &rhs]))
     }
+}
+
+/// The body of a function with its value at the end for a last `return value;`.
+fn without_last_return(text: String) -> String {
+    let (before, last) = match text.trim_end().rsplit_once('\n') {
+        Some((before, last)) => (format!("{before}\n"), last),
+        None => (String::new(), text.trim_end()),
+    };
+    let value = last
+        .strip_prefix("    return")
+        .and_then(|end| end.strip_suffix(';'));
+    match value {
+        Some("") => before,
+        Some(value) => format!("{before}    {}\n", value.trim_start()),
+        None => text,
+    }
+}
+
+/// `x = value;`, or `x += y;` for a value `(x + y)`. `y` is one operand, so it has no space outside
+/// its brackets.
+fn assignment(name: &str, value: &str) -> String {
+    let change = value
+        .strip_prefix('(')
+        .and_then(|text| {
+            text.strip_suffix(')')?
+                .strip_prefix(name)?
+                .strip_prefix(' ')
+        })
+        .and_then(|text| text.split_once(' '))
+        .filter(|(op, _)| {
+            let ops = [
+                "+", "-", "*", "/", "%", "+%", "-%", "*%", "&", "|", "^", "<<", ">>",
+            ];
+            ops.contains(op)
+        });
+    let Some((op, operand)) = change else {
+        return format!("{name} = {value};");
+    };
+    let mut depth = 0usize;
+    for c in operand.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ' ' | '"' if depth == 0 => return format!("{name} = {value};"),
+            _ => {}
+        }
+    }
+    format!("{name} {op}= {operand};")
 }
 
 fn fits(number: i128, ty: Ty, line: usize) -> Parsed<()> {

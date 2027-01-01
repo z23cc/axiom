@@ -9,7 +9,7 @@ fn mk(n: u64) -> Vec<u64> { [n, n + 1] }
 fn mp(n: u64) -> P { new P { v: mk(n), n: n } }
 fn renew(mut v: Vec<u64>, n: u64) -> u64 { v = mk(n); 1 }
 fn renew_buf(mut b: StrBuf) -> u64 { b = StrBuf.new(); b.push_str(\"x\"); 1 }
-fn more(take v: Vec<u64>) -> Vec<u64> { let mut w = v; w.push(9); w }
+fn more(take v: Vec<u64>) -> Vec<u64> { let mut w = take v; w.push(9); w }
 fn len(take v: Vec<u64>) -> u64 { v.len() }
 fn ten(v: Vec<u64>, k: u64) -> u64 { v[0] * 10 + k }
 fn call(g: fn(u64) -> u64, x: u64) -> u64 { g(x) }
@@ -23,7 +23,7 @@ type Row = (&'static str, u64);
 const JUMPS: &[Row] = &[
     (
         "fn work() -> u64 { let mut a = mk(1); let mut b = mk(2);
-        for i in 0..3 { let t = a; a = b; b = t; } a[0] * 10 + b[0] }",
+        for i in 0..3 { let t = take a; a = take b; b = take t; } a[0] * 10 + b[0] }",
         21,
     ),
     (
@@ -34,7 +34,7 @@ const JUMPS: &[Row] = &[
     ),
     (
         "fn work() -> u64 { let mut v = mk(1); let mut t: u64 = 0;
-        for i in 0..3 { let was = v; v = mk(i + 2); if i == 1 { continue; } t = t * 10 + was[0]; }
+        for i in 0..3 { let was = take v; v = mk(i + 2); if i == 1 { continue; } t = t * 10 + was[0]; }
         t * 10 + v[0] }",
         134,
     ),
@@ -45,14 +45,14 @@ const JUMPS: &[Row] = &[
         11547,
     ),
     (
-        "fn f(c: u64) -> Result<u64, u64> { let mut v = mk(1); let w = v; v = mk(5);
+        "fn f(c: u64) -> Result<u64, u64> { let mut v = mk(1); let w = take v; v = mk(5);
         let k = check(c)?; v = mk(k); Ok(v[0] * 10 + w[0]) }
       fn work() -> u64 { or_error(f(8)) * 10 + or_error(f(9)) }",
         819,
     ),
     (
         "fn f(c: bool) -> u64 { let mut v = mk(1); let mut w = mk(3);
-        if c { w = v; } else { w = mk(4); } v = mk(8); w[0] * 10 + v[0] }
+        if c { w = take v; } else { w = mk(4); } v = mk(8); w[0] * 10 + v[0] }
       fn work() -> u64 { f(true) * 100 + f(false) }",
         1848,
     ),
@@ -77,7 +77,7 @@ const MOVES: &[Row] = &[
     ),
     (
         "fn f(c: bool) -> u64 { let mut v = mk(1); if c { let k = len(take v); return k; }
-        v = mk(6); let w = v; v = mk(7); v[0] * 10 + w[0] }
+        v = mk(6); let w = take v; v = mk(7); v[0] * 10 + w[0] }
       fn work() -> u64 { f(true) * 100 + f(false) }",
         276,
     ),
@@ -91,13 +91,13 @@ const MOVES: &[Row] = &[
 
 const PARAMETERS: &[Row] = &[
     (
-        "fn f(mut v: Vec<u64>) -> u64 { let mut w = v; w = mk(7); w[0] * 10 + v[0] }
+        "fn f(mut v: Vec<u64>) -> u64 { let mut w = v.clone(); w = mk(7); w[0] * 10 + v[0] }
       fn work() -> u64 { let mut v = mk(1); f(mut v) * 10 + v[0] }",
         711,
     ),
     (
-        "fn f(mut v: Vec<u64>, c: bool) -> u64 { let was = v;
-        if c { v = mk(6); return was[0]; } v = was; v[0] }
+        "fn f(mut v: Vec<u64>, c: bool) -> u64 { let was = v.clone();
+        if c { v = mk(6); return was[0]; } v = take was; v[0] }
       fn work() -> u64 { let mut v = mk(2); let a = f(mut v, true); let b = f(mut v, false);
         a * 100 + b * 10 + v[0] }",
         266,
@@ -105,19 +105,19 @@ const PARAMETERS: &[Row] = &[
     (
         "fn f(mut v: Vec<u64>, n: u64) -> Result<u64, u64> {
         v = mk(n); let k = check(n)?; v = mk(k + 1); Ok(k) }
-      fn work() -> u64 { let mut v = mk(1); let w = v; let a = or_error(f(mut v, 9)); let k = v[0];
+      fn work() -> u64 { let mut v = mk(1); let w = v.clone(); let a = or_error(f(mut v, 9)); let k = v[0];
         let b = or_error(f(mut v, 3)); a * 1000 + k * 100 + v[0] * 10 + w[0] }",
         9941,
     ),
     (
-        "fn f(mut a: Vec<u64>, mut b: Vec<u64>) { let t = a; a = b; b = t; }
+        "fn f(mut a: Vec<u64>, mut b: Vec<u64>) { let t = a.clone(); a = b.clone(); b = take t; }
       fn work() -> u64 { let mut x = mk(1); let mut y = mk(4); f(mut x, mut y);
         x[0] * 10 + y[0] }",
         41,
     ),
     (
         "fn f(mut v: Vec<u64>, n: u64) { if n == 0 { return; } v = mk(n); f(mut v, n - 1); }
-      fn work() -> u64 { let mut v = mk(9); let w = v; f(mut v, 4); v[0] * 10 + w[0] }",
+      fn work() -> u64 { let mut v = mk(9); let w = v.clone(); f(mut v, 4); v[0] * 10 + w[0] }",
         19,
     ),
     (
@@ -142,7 +142,7 @@ const OPERANDS: &[Row] = &[
         3105,
     ),
     (
-        "fn work() -> u64 { let mut v = mk(3); let w = v; v.push(renew(mut v, 5));
+        "fn work() -> u64 { let mut v = mk(3); let w = v.clone(); v.push(renew(mut v, 5));
         w.len() * 100 + v.len() * 10 + v[0] }",
         235,
     ),
@@ -174,24 +174,24 @@ const CLOSURES: &[Row] = &[
 
 const KINDS: &[Row] = &[
     (
-        "fn work() -> u64 { let mut a = mk(1); let mut b = a; a.push(5); b.push(6);
-        let k = a.len() * 10 + b.len(); a = b; a.push(1); k * 100 + a.len() * 10 + b.len() }",
-        4455,
+        "fn work() -> u64 { let mut a = mk(1); let mut b = a.clone(); a.push(5); b.push(6);
+        let k = a.len() * 10 + b.len(); a = b.clone(); a.push(1); k * 100 + a.len() * 10 + b.len() }",
+        3343,
     ),
     (
         "fn work() -> u64 { let mut v = mk(1); let mut t: u64 = 0;
-        arena { let w = v; let mut u = mk(4); u = mk(5); t = u[0] * 10 + w[0]; }
+        arena { let w = v.clone(); let mut u = mk(4); u = mk(5); t = u[0] * 10 + w[0]; }
         v = mk(t); v[0] }",
         51,
     ),
     (
-        "fn work() -> u64 { let mut m: Map<u64, u64> = Map.new(); m.set(1, 5); let was = m;
+        "fn work() -> u64 { let mut m: Map<u64, u64> = Map.new(); m.set(1, 5); let was = m.clone();
         for i in 0..3 { m = Map.new(); m.set(1, was.get(1) + i); if i == 1 { break; } }
         was.get(1) * 10 + m.get(1) }",
         56,
     ),
     (
-        "fn work() -> u64 { let mut b = StrBuf.new(); b.push_str(\"abc\"); let was = b;
+        "fn work() -> u64 { let mut b = StrBuf.new(); b.push_str(\"abc\"); let was = b.clone();
         renew_buf(mut b); was.len() * 10 + b.len() }",
         31,
     ),
@@ -250,7 +250,7 @@ fn a_map_has_a_share_of_each_container_in_it() {
             "let mut row = mk(1); m.set(0, row); row = mk(7); m.set(1, row); row = mk(8);",
             17,
         ),
-        ("let same = v; m.set(0, same); m.set(1, mk(3));", 53),
+        ("let same = take v; m.set(0, same); m.set(1, mk(3));", 53),
         (
             "let w = mk(8); m.set(0, if w.len() > 9 { w } else { v }); m.set(1, mk(8));",
             58,
