@@ -137,7 +137,7 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
         "serve" => (1..=1, &[("--port", Port), ("--db", Text)]),
         "studio" => (0..=0, &[("--port", Port)]),
         "daemon" => (0..=0, &[("--socket", Text), ("--cache-dir", Text)]),
-        "bootstrap" => (0..=1, &[]),
+        "bootstrap" => (0..=1, &[("--asm", Switch)]),
         "inspect-debug" => (1..=1, &[("--pc", Hex), ("--json", Switch)]),
         "check" => (
             1..=1,

@@ -664,3 +664,174 @@ fn main() -> u64 {
         stdout
     );
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn stage2_arm64_asm_self_hosting_bootstrap_converges_bit_for_bit() {
+    let self_path = Path::new("bootstrap/axiomc_self.ax");
+    let ws = load_workspace(self_path).expect("load axiomc_self.ax");
+    let rep = acp::analyze_module(&ws.merged);
+    assert!(
+        !rep.tier0.has_errors(),
+        "axiomc_self.ax Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+
+    let tmp = temp_folder();
+    let stage1_bin = tmp.join("axiom_asm_stage1");
+    let stage2_s = tmp.join("axiom_asm_stage2.s");
+    let stage2_o = tmp.join("axiom_asm_stage2.o");
+    let stage2_bin = tmp.join("axiom_asm_stage2");
+    let stage3_s = tmp.join("axiom_asm_stage3.s");
+
+    // Stage-0 -> Stage-1 using built-in ARM64 fast linker (ZERO LLVM!)
+    axiom::backend::codegen_arm64::compile_to_arm64_fast_linked(&ws.merged, &stage1_bin)
+        .expect("Stage-0 fast-link axiomc_stage1");
+
+    // Stage-1 -> Stage-2 native ARM64 assembly (`.s`)
+    let s1 = Command::new(&stage1_bin)
+        .args([
+            "--asm-arm64",
+            self_path.to_str().unwrap(),
+            stage2_s.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run stage1 --asm-arm64");
+    assert!(
+        s1.status.success(),
+        "Stage-1 --asm-arm64 failed:\n{}{}",
+        String::from_utf8_lossy(&s1.stdout),
+        String::from_utf8_lossy(&s1.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&s1.stdout).contains("[axiomc-self] ARM64 ASM OK"),
+        "unexpected Stage-1 stdout: {}",
+        String::from_utf8_lossy(&s1.stdout)
+    );
+
+    // Assemble & link stage2.s with system `as` + cached C runtime archive (ZERO LLVM!)
+    let as_res = Command::new("as")
+        .args([stage2_s.to_str().unwrap(), "-o", stage2_o.to_str().unwrap()])
+        .output()
+        .expect("assemble stage2.s");
+    assert!(
+        as_res.status.success(),
+        "as failed:\n{}",
+        String::from_utf8_lossy(&as_res.stderr)
+    );
+    let rt_archive = axiom_rt::archive::cached_runtime_archive_path().expect("runtime archive");
+    let cc_res = Command::new("cc")
+        .args([
+            stage2_o.to_str().unwrap(),
+            rt_archive.to_str().unwrap(),
+            "-Wl,-dead_strip",
+            "-o",
+            stage2_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("link stage2");
+    assert!(
+        cc_res.status.success(),
+        "cc failed:\n{}",
+        String::from_utf8_lossy(&cc_res.stderr)
+    );
+
+    // Stage-2 (compiled purely via ARM64 assembly) compiles itself -> stage3.s
+    let s2 = Command::new(&stage2_bin)
+        .args([
+            "--asm-arm64",
+            self_path.to_str().unwrap(),
+            stage3_s.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run stage2 --asm-arm64");
+    assert!(
+        s2.status.success(),
+        "Stage-2 --asm-arm64 failed:\n{}{}",
+        String::from_utf8_lossy(&s2.stdout),
+        String::from_utf8_lossy(&s2.stderr)
+    );
+
+    let bytes2 = std::fs::read(&stage2_s).expect("read stage2.s");
+    let bytes3 = std::fs::read(&stage3_s).expect("read stage3.s");
+    assert!(bytes2.len() > 1_000_000, "unexpectedly small stage2.s");
+    assert_eq!(
+        sha256_hex(&bytes2),
+        sha256_hex(&bytes3),
+        "ARM64 assembly fixed-point SHA-256 mismatch!"
+    );
+    assert_eq!(
+        bytes2, bytes3,
+        "stage2.s and stage3.s must be byte-identical"
+    );
+
+    // Stage-2 verifies its own contracts and compiles real multi-file + target programs to native ARM64 asm!
+    let verify = Command::new(&stage2_bin)
+        .args(["--verify-only", self_path.to_str().unwrap()])
+        .output()
+        .expect("run stage2 --verify-only");
+    assert!(
+        verify.status.success(),
+        "stage2 --verify-only failed:\n{}",
+        String::from_utf8_lossy(&verify.stdout)
+    );
+
+    for (src, expected) in [
+        (
+            "examples/bootstrap/bootstrap_target.ax",
+            "[Axiom Stage-1 Native] 3635586",
+        ),
+        (
+            "examples/bootstrap_multifile/app_main.ax",
+            "[Axiom Stage-1 Native] 400",
+        ),
+        (
+            "examples/systems/soa_perf_bench.ax",
+            "[Axiom Stage-1 Native] 500014500000",
+        ),
+    ] {
+        let ex_s = tmp.join("ex.s");
+        let ex_o = tmp.join("ex.o");
+        let ex_bin = tmp.join("ex_bin");
+        let c = Command::new(&stage2_bin)
+            .args(["--asm-arm64", src, ex_s.to_str().unwrap()])
+            .output()
+            .expect("compile example via --asm-arm64");
+        assert!(
+            c.status.success(),
+            "failed compiling {src}:\n{}",
+            String::from_utf8_lossy(&c.stdout)
+        );
+        let a = Command::new("as")
+            .args([ex_s.to_str().unwrap(), "-o", ex_o.to_str().unwrap()])
+            .output()
+            .expect("as example");
+        assert!(
+            a.status.success(),
+            "as {src}: {}",
+            String::from_utf8_lossy(&a.stderr)
+        );
+        let l = Command::new("cc")
+            .args([
+                ex_o.to_str().unwrap(),
+                rt_archive.to_str().unwrap(),
+                "-Wl,-dead_strip",
+                "-o",
+                ex_bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("cc example");
+        assert!(
+            l.status.success(),
+            "cc {src}: {}",
+            String::from_utf8_lossy(&l.stderr)
+        );
+        let r = Command::new(&ex_bin).output().expect("run example");
+        assert!(r.status.success(), "run {src} failed");
+        let out = String::from_utf8_lossy(&r.stdout);
+        assert!(
+            out.contains(expected),
+            "{src}: expected `{expected}`, got:\n{out}"
+        );
+    }
+}

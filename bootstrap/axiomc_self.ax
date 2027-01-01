@@ -13,6 +13,7 @@ import boot_llvm;
 import boot_binary;
 import boot_wasm;
 import boot_arm64;
+import boot_arm64_asm;
 import boot_x86_64;
 
 // ============================================================================
@@ -83,6 +84,15 @@ fn compile(mode: str, in_path: str, out_path: str)
         Console.print("[axiomc-self] ARM64 DIRECT OK | modules:", LoadedMods.len(), "| fns:", Fns.len(), "| insns:", A64Words.len(), "| macho_bytes:", bytes);
         return;
     }
+    if is_mode(mode, "--asm-arm64") {
+        check_backend(0);
+        let bytes = emit_arm64_asm_module();
+        if !Out.write_file(out_path) {
+            output_failed(out_path);
+        }
+        Console.print("[axiomc-self] ARM64 ASM OK | modules:", LoadedMods.len(), "| tables:", Tables.len(), "| fns:", Fns.len(), "| asm_bytes:", bytes);
+        return;
+    }
     if is_mode(mode, "--x86_64") || is_mode(mode, "--x86_64-cert") {
         check_backend(3);
         let bytes = emit_x86_64_elf();
@@ -126,13 +136,14 @@ fn main() -> u64
             || is_mode(first, "--wasm")
             || is_mode(first, "--arm64")
             || is_mode(first, "--arm64-cert")
+            || is_mode(first, "--asm-arm64")
             || is_mode(first, "--x86_64")
             || is_mode(first, "--x86_64-cert"))
     {
         compile(first, Io.arg(2).unwrap_or(""), Io.arg(3).unwrap_or(""));
         return 0;
     }
-    Console.print("Usage: axiomc_self [--llvm|--wasm|--arm64[-cert]|--x86_64[-cert]] <input.ax> <output>, or --verify-only <input.ax>");
+    Console.print("Usage: axiomc_self [--llvm|--wasm|--arm64[-cert]|--asm-arm64|--x86_64[-cert]] <input.ax> <output>, or --verify-only <input.ax>");
     Io.exit(1);
     1
 }

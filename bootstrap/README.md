@@ -20,6 +20,18 @@ target/bootstrap/axiomc examples/bootstrap/bootstrap_target.ax target/bootstrap/
 sh bootstrap/check.sh "$PWD/target/bootstrap/axiomc"
 ```
 
+### Native ARM64 Assembly Self-Hosting (`--asm-arm64`, Zero LLVM)
+
+On Apple Silicon (`Darwin-arm64`), `boot_arm64_asm.ax` compiles the entire
+self-hosting compiler (`axiomc_self.ax` and all 16 modules) directly to native
+ARM64 assembly (`.s`), assembled with `/usr/bin/as` and linked with the C
+runtime (no LLVM IR on Stage-2 or Stage-3):
+
+```sh
+sh bootstrap/rebuild-asm.sh       # Rust-free seed -> Stage-2.s == Stage-3.s + full check.sh -> target/bootstrap/axiomc-asm
+axiom bootstrap --asm             # Stage-0 -> Stage-1 -> Stage-2.s == Stage-3.s fixed-point verification
+```
+
 The compiler entry point is `axiomc_self.ax`. The smaller five-file compiler
 starting at `axiomc.ax` is a separate test fixture. Neither supports every
 program accepted by the Rust implementation. A fixed point establishes
@@ -31,9 +43,9 @@ Start at `axiomc_self.ax` for argument handling and the order of passes.
 `boot_state` holds the compiler tables and `boot_subset` lists the supported
 language features. The loader, lexer and parser populate the tables.
 `find_item` in `boot_names` decides which declaration a name means. The
-checker and prover validate them before the LLVM, Wasm, ARM64 or x86_64
-backend runs. The direct binary emitters share `boot_binary`. Errors go
-through `boot_diagnostics`.
+checker and prover validate them before the LLVM, Wasm, ARM64 (`boot_arm64` /
+`boot_arm64_asm`) or x86_64 backend runs. The direct binary emitters share
+`boot_binary`. Errors go through `boot_diagnostics`.
 
 Tokens, nodes and types have numbers written by hand. `build_words`,
 `build_symbols`, `build_constructs`, `build_types` and `type_name` register

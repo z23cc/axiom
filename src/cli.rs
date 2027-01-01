@@ -84,7 +84,7 @@ Build & Run
   axiom serve        <file.ax|dir> [--port 8787] [--db ./axiom_durable.db]
   axiom studio       [--port 8080]
   axiom daemon       [--socket <path>] [--cache-dir <dir>]
-  axiom bootstrap    [bootstrap/axiomc_self.ax]
+  axiom bootstrap    [--asm] [bootstrap/axiomc_self.ax]
   axiom inspect-debug <binary> [--pc 0x...] [--json]
 
 Verify & Proof
@@ -429,11 +429,13 @@ pub fn run() {
     }
 
     if cmd == "bootstrap" {
-        let self_path = args
-            .get(2)
+        let use_asm = args[2..].iter().any(|a| a == "--asm");
+        let self_path = args[2..]
+            .iter()
+            .find(|a| !a.starts_with('-'))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("bootstrap/axiomc_self.ax"));
-        if let Err(e) = runner::run_fixed_point_bootstrap(&self_path) {
+        if let Err(e) = runner::run_fixed_point_bootstrap(&self_path, use_asm) {
             eprintln!("bootstrap error: {}", e);
             process::exit(1);
         }
