@@ -637,10 +637,10 @@ fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64) ->
         }
         if Params[p].ty == 9 {
             check_callback(arg);
-        } else if Params[p].ty == handler_type() {
-            check_handler(arg);
         } else if Params[p].ty == 5 {
             check_vector_arg(arg, vector_mode(p));
+        } else if Params[p].ty == handler_type() {
+            check_handler(arg);
         } else if is_state_type(Params[p].ty) {
             check_move(arg, Params[p].ty);
         } else if Params[p].ty == 8 {
@@ -1095,10 +1095,6 @@ fn contains_str(ty: u64) -> bool
         return contains_str(option_payload(ty));
     }
     // A buffer grows in the innermost arena, so it has the same limits as a str.
-    // Foreign code can return an address inside of a str argument.
-    if is_tainted_type(ty) {
-        return contains_str(untainted(ty));
-    }
     if has_payloads(ty) {
         let def = enum_def(ty);
         let mut tag: u64 = 0;
@@ -1108,6 +1104,10 @@ fn contains_str(ty: u64) -> bool
             }
             tag += 1;
         }
+    }
+    // Foreign code can return an address inside of a str argument.
+    if is_tainted_type(ty) {
+        return contains_str(untainted(ty));
     }
     ty == 4 || ty == 10 || ty == 17 || (is_struct_type(ty) && AstNodes[struct_def(ty)].d != 0)
 }
@@ -3042,11 +3042,11 @@ fn check_backend(backend: u64)
         if backend != 0 && has_param_type(Fns[fi].param_head, 5) {
             refuse_name(Fns[fi].name_tok, "", " has a Vec<u64> parameter: use --llvm");
         }
-        if backend != 0 && has_foreign(fi) {
-            refuse_name(Fns[fi].name_tok, "", " has a Ptr, Tainted or handler value: use --llvm");
-        }
         if backend != 0 && Fns[fi].ret == 5 {
             refuse_name(Fns[fi].name_tok, "", " has a Vec<u64> result: use --llvm");
+        }
+        if backend != 0 && has_foreign(fi) {
+            refuse_name(Fns[fi].name_tok, "", " has a Ptr, Tainted or handler value: use --llvm");
         }
         if backend != 0 && has_i64(fi) {
             refuse(Fns[fi].name_tok, "i64 is not in the subset of this backend: use --llvm");

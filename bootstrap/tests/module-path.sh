@@ -43,13 +43,12 @@ reject() {
     fi
 }
 
-# Load the complete sources. The current subset must reach the indicated
-# syntax error, with no IR, after resolving all imports.
-subset() {
+# The program waits for clients, so only load and check its complete sources.
+loads() {
     if [ "$mode" = rust ]; then
         expect 0 "Loaded multi-file workspace \($2 modules\)" "$AXIOM" check "$1"
     else
-        expect 2 "$3" "$compiler" --llvm "$1" "$out/rejected.ll"
+        expect 0 "VERIFY OK .*modules: $2 " "$compiler" --verify-only "$1"
     fi
 }
 
@@ -131,6 +130,6 @@ fn nearby() -> u64 { 42 }' > "$dir/app/transport.ax"
     reject "$dir/gateway.ax" 'standard library' 'standard library'
 
     accept examples/ledger/edge.ax 5
-    subset examples/reactor/echo.ax 2 "reactor:[0-9]+:[0-9]+: external function"
+    loads examples/reactor/echo.ax 2
     echo "PASS $mode module lookup for ledger and reactor"
 done

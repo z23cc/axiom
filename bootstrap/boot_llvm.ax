@@ -1575,8 +1575,8 @@ fn resource_entry(value: u64, live: u64) -> u64
     cur
 }
 
-// The cleanup stack interleaves owned vectors (5 or 10, as a value or
-// as the slot fn_ref - 1), the slots of structs
+// The cleanup stack interleaves owned vectors (5 or 10, as a value or as the
+// slot fn_ref - 1), the slots of structs
 // with an `impl Drop` (their type), returned ones (0), arena boundaries (17)
 // and loops (14, with condition and end labels). A jump stops at the first
 // loop. A return crosses all loops. Fallthrough consumes only this block.
@@ -1597,11 +1597,11 @@ fn emit_cleanup(live: u64, outer: u64, jump: u64)
             }
         } else if kind == 17 {
             Out.str("  call void @axiom_arena_exit()\n");
+        } else if CallTmps[cur].fn_ref != 0 {
+            emit_vector_drop(emit_load_slot(CallTmps[cur].fn_ref - 1, kind), kind);
         } else if is_struct_type(kind) {
             // The body can have changed the fields since the `let`.
             emit_resource_drop(emit_load_slot(CallTmps[cur].tmp_id, kind), kind);
-        } else if CallTmps[cur].fn_ref != 0 {
-            emit_vector_drop(emit_load_slot(CallTmps[cur].fn_ref - 1, kind), kind);
         } else if kind != 0 {
             emit_vector_drop(CallTmps[cur].tmp_id, kind);
         }

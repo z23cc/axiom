@@ -306,6 +306,14 @@ build native runtime/ax_net.c runtime/ax_hal.c
 echo '[Axiom Stage-1 Native] 42' > "$out/expected"
 diff -u "$out/expected" "$out/actual"
 
+# Two kinds of resources from another package. The time limit ends the server.
+"$compiler" --llvm examples/reactor/echo.ax "$out/echo.ll" > "$out/log" || { cat "$out/log" >&2; exit 1; }
+build echo runtime/ax_net.c runtime/ax_hal.c
+"$out/echo" 100 > "$out/actual"
+sed 's/port [1-9][0-9]*$/port N/' "$out/actual" > "$out/echo.out"
+printf '%s\n' 'listening on 127.0.0.1 port N' '[Axiom Stage-1 Native] 0' > "$out/expected"
+diff -u "$out/expected" "$out/echo.out"
+
 # A program with its own HttpRouter does not get the one of the library.
 cat > "$out/own.ax" <<'AX'
 module own
