@@ -23,7 +23,7 @@ const _: () = assert!(SEED_STEP.wrapping_mul(SEED_STEP_INVERSE) == 1);
 /// How often a failing case may run again to become simpler.
 const SHRINK_RUNS: usize = 2_000;
 
-pub(crate) fn seed_of(case: u64) -> u64 {
+pub fn seed_of(case: u64) -> u64 {
     FIRST_SEED.wrapping_add(case.wrapping_mul(SEED_STEP))
 }
 
@@ -33,7 +33,7 @@ fn case_of(seed: u64) -> u64 {
 }
 
 /// What one case says about the function.
-pub(crate) enum Verdict {
+pub enum Verdict {
     /// The function kept its contract, or ended in a way that its signature allows.
     Holds,
     /// The function does not take these arguments.
@@ -44,7 +44,7 @@ pub(crate) enum Verdict {
 }
 
 /// A native loop over many cases.
-pub(crate) enum NativeRun {
+pub enum NativeRun {
     /// All of them hold. This many were not rejected.
     Holds(u64),
     Failed(NativeFailure),
@@ -52,7 +52,7 @@ pub(crate) enum NativeRun {
     Declined,
 }
 
-pub(crate) struct NativeFailure {
+pub struct NativeFailure {
     /// The number of the failing case in the loop.
     pub index: u64,
     /// The number of cases before it that were not rejected.
@@ -61,7 +61,7 @@ pub(crate) struct NativeFailure {
     pub case: Case,
 }
 
-pub(crate) struct Subject<'m> {
+pub struct Subject<'m> {
     m: &'m Module,
     pub f: &'m FnDef,
     pub inputs: Inputs,
@@ -72,12 +72,12 @@ pub(crate) struct Subject<'m> {
 }
 
 impl<'m> Subject<'m> {
-    pub(crate) fn new(m: &'m Module, f: &'m FnDef) -> Self {
+    pub fn new(m: &'m Module, f: &'m FnDef) -> Self {
         Subject::in_vm(Interpreter::new(m, 0), m, f)
     }
 
     /// `vm` runs `m`. Functions of one module can take turns with it.
-    pub(crate) fn in_vm(vm: Interpreter<'m>, m: &'m Module, f: &'m FnDef) -> Self {
+    pub fn in_vm(vm: Interpreter<'m>, m: &'m Module, f: &'m FnDef) -> Self {
         Subject {
             m,
             f,
@@ -88,11 +88,11 @@ impl<'m> Subject<'m> {
         }
     }
 
-    pub(crate) fn into_vm(self) -> Interpreter<'m> {
+    pub fn into_vm(self) -> Interpreter<'m> {
         self.vm
     }
 
-    pub(crate) fn with_steps(mut self, steps: usize) -> Self {
+    pub fn with_steps(mut self, steps: usize) -> Self {
         // The predicates of the refined types run before the first run.
         self.vm.world.max_steps = steps;
         Subject { steps, ..self }
@@ -100,20 +100,20 @@ impl<'m> Subject<'m> {
 
     /// The steps of the last run, and of the predicates that inputs had to meet since this was
     /// asked before.
-    pub(crate) fn take_steps(&mut self) -> usize {
+    pub fn take_steps(&mut self) -> usize {
         std::mem::take(&mut self.vm.world.steps) + std::mem::take(&mut self.vm.steps_of_checks)
     }
 
-    pub(crate) fn case(&mut self, seed: u64) -> Result<Case, NoInput> {
+    pub fn case(&mut self, seed: u64) -> Result<Case, NoInput> {
         self.inputs.case(&mut self.vm, seed, case_of(seed))
     }
 
     /// Whether the arguments meet the predicates of their refined types.
-    pub(crate) fn accepts(&mut self, case: &Case) -> bool {
+    pub fn accepts(&mut self, case: &Case) -> bool {
         self.inputs.accept(&mut self.vm, case)
     }
 
-    pub(crate) fn outcome(&mut self, case: &Case, seed: u64) -> Outcome {
+    pub fn outcome(&mut self, case: &Case, seed: u64) -> Outcome {
         self.vm.restart(seed);
         self.vm.world.max_steps = self.steps;
         for (table, rows) in &case.tables {
@@ -124,7 +124,7 @@ impl<'m> Subject<'m> {
         self.vm.run_entry(&self.f.name, &mut args)
     }
 
-    pub(crate) fn run(&mut self, case: &Case, seed: u64) -> Verdict {
+    pub fn run(&mut self, case: &Case, seed: u64) -> Verdict {
         match self.outcome(case, seed) {
             Outcome::Value(_)
             | Outcome::Exit(_)
@@ -148,7 +148,7 @@ impl<'m> Subject<'m> {
     }
 
     /// The simplest case that was found with the same fault, and what the fault says there.
-    pub(crate) fn shrink(&mut self, case: &Case, seed: u64, fault: String) -> (Case, String) {
+    pub fn shrink(&mut self, case: &Case, seed: u64, fault: String) -> (Case, String) {
         let mut best = (case.clone(), fault);
         let mut runs = 0;
         // A fault that only native code has cannot be tried on other cases.
@@ -188,7 +188,7 @@ impl<'m> Subject<'m> {
     }
 
     /// Runs `count` cases in native code, from the one with the seed `first` on.
-    pub(crate) fn run_native(&mut self, first: u64, count: u64) -> NativeRun {
+    pub fn run_native(&mut self, first: u64, count: u64) -> NativeRun {
         if count == 0 || !self.has_native_form() {
             return NativeRun::Declined;
         }
@@ -274,7 +274,7 @@ impl<'m> Subject<'m> {
     }
 }
 
-pub(crate) fn seed_after(first: u64, cases: u64) -> u64 {
+pub fn seed_after(first: u64, cases: u64) -> u64 {
     first.wrapping_add(cases.wrapping_mul(SEED_STEP))
 }
 

@@ -1471,10 +1471,7 @@ pub fn compile_to_arm64_fast(
     emit_direct(&FastModule::direct(module), out_bin)
 }
 
-pub(crate) fn emit_direct(
-    input: &FastModule,
-    out_bin: &Path,
-) -> Result<Arm64FastBuildResult, String> {
+pub fn emit_direct(input: &FastModule, out_bin: &Path) -> Result<Arm64FastBuildResult, String> {
     let t0 = input.started;
     let m = &input.module;
     let mut opt_stats = input.stats.clone();
@@ -1542,7 +1539,7 @@ pub fn compile_to_arm64_fast_linked(
     emit_linked(&FastModule::object(module), out_bin, &[])
 }
 
-pub(crate) fn emit_linked(
+pub fn emit_linked(
     input: &FastModule,
     out_bin: &Path,
     inputs: &[std::ffi::OsString],

@@ -6,6 +6,9 @@ members = [
     "crates/axiom-rt",
     "crates/axiom-core",
     "crates/axiom-ssa",
+    "crates/axiom-wasm",
+    "crates/axiom-llvm",
+    "crates/axiom-direct",
 ]
 
 [workspace.lints.clippy]
@@ -41,8 +44,11 @@ workspace = true
 [dependencies]
 axiom-build-id = { path = "crates/axiom-build-id" }
 axiom-core = { path = "crates/axiom-core" }
+axiom-direct = { path = "crates/axiom-direct" }
+axiom-llvm = { path = "crates/axiom-llvm" }
 axiom-rt = { path = "crates/axiom-rt" }
 axiom-ssa = { path = "crates/axiom-ssa" }
+axiom-wasm = { path = "crates/axiom-wasm" }
 ed25519-dalek = "2.2"
 num-bigint = "0.5"
 num-integer = "0.1"

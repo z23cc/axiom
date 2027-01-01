@@ -383,7 +383,7 @@ impl IncrementalJitEngine {
         self.run_incremental_entry(module, "main")
     }
 
-    pub(crate) fn run_incremental_entry(
+    pub fn run_incremental_entry(
         &mut self,
         module: &Module,
         entry: &str,
@@ -423,7 +423,7 @@ impl IncrementalJitEngine {
         Ok(Some((code, tag, n, hits, dirty, threads, loops)))
     }
 
-    pub(super) fn run_impl(
+    pub fn run_impl(
         &mut self,
         mut input: ModuleInput<'_>,
         entry: &str,
@@ -495,95 +495,36 @@ impl IncrementalJitEngine {
             total_us: t_total.elapsed().as_micros(),
         })
     }
-}
 
-#[cfg(all(
-    test,
-    any(
+    #[cfg(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
-    )
+    ))]
+    #[doc(hidden)]
+    pub fn linked_mapping(&self) -> Option<LinkedMappingRef> {
+        self.linked
+            .as_ref()
+            .map(|(_, image)| LinkedMappingRef(Arc::downgrade(&image.0)))
+    }
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
 ))]
-mod mapping_tests {
-    use super::{Arc, JitValue, Weak, image::Executable};
-    use crate::backend::daemon::AxiomDaemonEngine;
-    use crate::backend::jit_rt::VirtualHalGuard;
-    use crate::parser::parse_module;
+#[doc(hidden)]
+pub struct LinkedMappingRef(Weak<image::Executable>);
 
-    const SOURCE: &str = r#"module strings
-        fn number() -> u64 { "41".parse_u64().unwrap_or(0) }
-        fn main() -> u64 { number() + 1 }"#;
-
-    fn mapping(daemon: &AxiomDaemonEngine) -> Weak<Executable> {
-        let (_, image) = daemon.jit.linked.as_ref().expect("linked native image");
-        Arc::downgrade(&image.0)
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+impl LinkedMappingRef {
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
     }
 
-    #[test]
-    fn repeat_reuses_mapping_until_a_string_edit() {
-        let mut daemon = AxiomDaemonEngine::new();
-        assert_eq!(daemon.run_source(SOURCE).unwrap().value, JitValue::U64(42));
-        let old = mapping(&daemon);
-        let warm = daemon.run_source(SOURCE).unwrap();
-        assert!(old.ptr_eq(&mapping(&daemon)));
-        assert_eq!(warm.value, JitValue::U64(42));
-        // `number`, `main` and the library functions of `parse_u64` and `unwrap_or`.
-        assert_eq!((warm.cache_hits, warm.recompiled_fns), (6, 0));
-
-        let edited = SOURCE.replace("41", "73");
-        let changed = daemon.run_source(&edited).unwrap();
-        assert!(old.upgrade().is_none());
-        assert_eq!(changed.value, JitValue::U64(74));
-        assert_eq!((changed.cache_hits, changed.recompiled_fns), (5, 1));
-        let current = mapping(&daemon);
-        assert_eq!(daemon.run_source(&edited).unwrap().value, changed.value);
-        assert!(current.ptr_eq(&mapping(&daemon)));
-    }
-
-    #[test]
-    fn public_compilers_release_the_linked_mapping() {
-        let mut daemon = AxiomDaemonEngine::new();
-        let other = parse_module(&SOURCE.replace("41", "73")).unwrap();
-        assert_eq!(daemon.run_source(SOURCE).unwrap().value, JitValue::U64(42));
-        let first = mapping(&daemon);
-        daemon
-            .jit
-            .compile_arm64_incremental(&other)
-            .unwrap()
-            .unwrap();
-        assert!(daemon.jit.linked.is_none());
-        assert!(first.upgrade().is_none());
-
-        assert_eq!(daemon.run_source(SOURCE).unwrap().value, JitValue::U64(42));
-        let second = mapping(&daemon);
-        daemon
-            .jit
-            .compile_x86_64_incremental(&other)
-            .unwrap()
-            .unwrap();
-        assert!(daemon.jit.linked.is_none());
-        assert!(second.upgrade().is_none());
-        assert_eq!(daemon.run_source(SOURCE).unwrap().value, JitValue::U64(42));
-    }
-
-    #[test]
-    fn runtime_fault_and_retry_use_the_same_mapping() {
-        let hal = VirtualHalGuard::enter(42);
-        let mut daemon = AxiomDaemonEngine::new();
-        let source = r#"module retry
-            fn main() -> u64 uses { Fs } {
-                let divisor: u64 = if Fs.write_text("probe", "ok") { 2 } else { 0 };
-                84 / divisor
-            }"#;
-        assert_eq!(daemon.run_source(source).unwrap().value, JitValue::U64(42));
-        let original = mapping(&daemon);
-        hal.inject_fs_write_fault(true);
-        let err = daemon.run_source(source).unwrap_err();
-        assert!(err.contains("division by zero"), "{err}");
-        assert!(original.ptr_eq(&mapping(&daemon)));
-
-        hal.inject_fs_write_fault(false);
-        assert_eq!(daemon.run_source(source).unwrap().value, JitValue::U64(42));
-        assert!(original.ptr_eq(&mapping(&daemon)));
+    pub fn is_alive(&self) -> bool {
+        self.0.upgrade().is_some()
     }
 }

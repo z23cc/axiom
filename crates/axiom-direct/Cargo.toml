@@ -1,0 +1,16 @@
+[package]
+name = "axiom-direct"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+axiom-build-id = { path = "../axiom-build-id" }
+axiom-core = { path = "../axiom-core" }
+axiom-rt = { path = "../axiom-rt" }
+axiom-ssa = { path = "../axiom-ssa" }
+tempfile = { version = "3", default-features = false }
+
+[lints]
+workspace = true

@@ -1139,10 +1139,7 @@ pub fn compile_to_x86_64_fast(
     emit_direct(&FastModule::direct(module), out_bin)
 }
 
-pub(crate) fn emit_direct(
-    input: &FastModule,
-    out_bin: &Path,
-) -> Result<X86FastBuildResult, String> {
+pub fn emit_direct(input: &FastModule, out_bin: &Path) -> Result<X86FastBuildResult, String> {
     let t0 = input.started;
     let m = &input.module;
     let mut opt_stats = input.stats.clone();
@@ -1259,7 +1256,7 @@ pub fn compile_to_x86_64_fast_linked(
     emit_linked(&FastModule::object(module), out_bin, &[])
 }
 
-pub(crate) fn emit_linked(
+pub fn emit_linked(
     input: &FastModule,
     out_bin: &Path,
     inputs: &[std::ffi::OsString],
@@ -1603,7 +1600,7 @@ pub fn jit_run_native_entry(module: &Module, entry: &str) -> Result<Arm64JitResu
 
 /// A one-shot CLI invocation can transfer its checked AST directly to
 /// specialization. Library callers can keep their original module.
-pub(crate) fn jit_run_native_input(
+pub fn jit_run_native_input(
     module: Cow<'_, Module>,
     entry: &str,
 ) -> Result<Arm64JitResult, JitError> {

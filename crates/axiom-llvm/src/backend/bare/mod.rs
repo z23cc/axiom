@@ -11,7 +11,7 @@ mod storage;
 use crate::ast::*;
 use std::path::Path;
 
-pub(crate) fn build(
+pub fn build(
     m: &Module,
     target: &str,
     output: &Path,

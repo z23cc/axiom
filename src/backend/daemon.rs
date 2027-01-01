@@ -476,3 +476,94 @@ pub fn try_query_daemon(socket_path: &Path, request_json: &str) -> Option<String
     reader.read_line(&mut reply).ok()?;
     (!reply.is_empty()).then_some(reply)
 }
+
+#[cfg(all(
+    test,
+    any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )
+))]
+mod mapping_tests {
+    use super::AxiomDaemonEngine;
+    use crate::backend::codegen_arm64::JitValue;
+    use crate::backend::inc_jit::LinkedMappingRef;
+    use crate::backend::jit_rt::VirtualHalGuard;
+    use crate::parser::parse_module;
+
+    const SOURCE: &str = r#"module strings
+        fn number() -> u64 { "41".parse_u64().unwrap_or(0) }
+        fn main() -> u64 { number() + 1 }"#;
+
+    fn mapping(daemon: &AxiomDaemonEngine) -> LinkedMappingRef {
+        daemon.jit.linked_mapping().expect("linked native image")
+    }
+
+    #[test]
+    fn repeat_reuses_mapping_until_a_string_edit() {
+        let mut daemon = AxiomDaemonEngine::new();
+        assert_eq!(daemon.run_source(SOURCE).unwrap().value, JitValue::U64(42));
+        let old = mapping(&daemon);
+        let warm = daemon.run_source(SOURCE).unwrap();
+        assert!(old.ptr_eq(&mapping(&daemon)));
+        assert_eq!(warm.value, JitValue::U64(42));
+        // `number`, `main` and the library functions of `parse_u64` and `unwrap_or`.
+        assert_eq!((warm.cache_hits, warm.recompiled_fns), (6, 0));
+
+        let edited = SOURCE.replace("41", "73");
+        let changed = daemon.run_source(&edited).unwrap();
+        assert!(!old.is_alive());
+        assert_eq!(changed.value, JitValue::U64(74));
+        assert_eq!((changed.cache_hits, changed.recompiled_fns), (5, 1));
+        let current = mapping(&daemon);
+        assert_eq!(daemon.run_source(&edited).unwrap().value, changed.value);
+        assert!(current.ptr_eq(&mapping(&daemon)));
+    }
+
+    #[test]
+    fn public_compilers_release_the_linked_mapping() {
+        let mut daemon = AxiomDaemonEngine::new();
+        let other = parse_module(&SOURCE.replace("41", "73")).unwrap();
+        assert_eq!(daemon.run_source(SOURCE).unwrap().value, JitValue::U64(42));
+        let first = mapping(&daemon);
+        daemon
+            .jit
+            .compile_arm64_incremental(&other)
+            .unwrap()
+            .unwrap();
+        assert!(daemon.jit.linked_mapping().is_none());
+        assert!(!first.is_alive());
+
+        assert_eq!(daemon.run_source(SOURCE).unwrap().value, JitValue::U64(42));
+        let second = mapping(&daemon);
+        daemon
+            .jit
+            .compile_x86_64_incremental(&other)
+            .unwrap()
+            .unwrap();
+        assert!(daemon.jit.linked_mapping().is_none());
+        assert!(!second.is_alive());
+        assert_eq!(daemon.run_source(SOURCE).unwrap().value, JitValue::U64(42));
+    }
+
+    #[test]
+    fn runtime_fault_and_retry_use_the_same_mapping() {
+        let hal = VirtualHalGuard::enter(42);
+        let mut daemon = AxiomDaemonEngine::new();
+        let source = r#"module retry
+            fn main() -> u64 uses { Fs } {
+                let divisor: u64 = if Fs.write_text("probe", "ok") { 2 } else { 0 };
+                84 / divisor
+            }"#;
+        assert_eq!(daemon.run_source(source).unwrap().value, JitValue::U64(42));
+        let original = mapping(&daemon);
+        hal.inject_fs_write_fault(true);
+        let err = daemon.run_source(source).unwrap_err();
+        assert!(err.contains("division by zero"), "{err}");
+        assert!(original.ptr_eq(&mapping(&daemon)));
+
+        hal.inject_fs_write_fault(false);
+        assert_eq!(daemon.run_source(source).unwrap().value, JitValue::U64(42));
+        assert!(original.ptr_eq(&mapping(&daemon)));
+    }
+}

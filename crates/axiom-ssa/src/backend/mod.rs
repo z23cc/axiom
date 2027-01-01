@@ -76,3 +76,13 @@ pub fn jit_entry_kind(module: &crate::ast::Module, entry: &str) -> Result<u8, St
         _ => 0,
     })
 }
+
+/// Create parent directories for an output binary/component path if needed.
+pub fn ensure_output_dir(out_bin: &std::path::Path) -> Result<(), String> {
+    if let Some(parent) = out_bin.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {}", e))?;
+    }
+    Ok(())
+}

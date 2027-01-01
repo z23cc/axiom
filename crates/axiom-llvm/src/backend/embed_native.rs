@@ -50,7 +50,7 @@ fn check_source_type(
     Ok(())
 }
 
-pub(crate) fn build(
+pub fn build(
     module: &Module,
     exports: &[String],
     output: &Path,

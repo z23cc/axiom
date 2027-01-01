@@ -1,0 +1,14 @@
+[package]
+name = "axiom-wasm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+axiom-core = { path = "../axiom-core" }
+axiom-rt = { path = "../axiom-rt" }
+axiom-ssa = { path = "../axiom-ssa" }
+
+[lints]
+workspace = true

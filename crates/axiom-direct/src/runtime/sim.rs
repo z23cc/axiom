@@ -31,7 +31,7 @@ const JIT_PREFIX: usize = 16;
 /// After this many cases without a result, more of them are a waste of time.
 const MAX_INCONCLUSIVE: usize = 4;
 
-pub(crate) use axiom_core::runtime::cluster_sim::parse_sim_seed;
+pub use axiom_core::runtime::cluster_sim::parse_sim_seed;
 
 /// Accept ordinary seeds and native batch replay URIs from the CLI or MCP.
 pub fn simulate_with_replay(

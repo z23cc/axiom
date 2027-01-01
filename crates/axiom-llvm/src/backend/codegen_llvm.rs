@@ -994,12 +994,12 @@ pub fn compile_to_native_with_debug(
     compile_with_inputs(m, proven_fns, out_bin, keep_ll, debug.as_ref(), &[])
 }
 
-pub(crate) struct DebugSources {
+pub struct DebugSources {
     pub entry: PathBuf,
     pub modules: BTreeMap<String, PathBuf>,
 }
 
-pub(crate) fn compile_with_inputs(
+pub fn compile_with_inputs(
     m: &Module,
     proven_fns: &BTreeSet<String>,
     out_bin: &Path,

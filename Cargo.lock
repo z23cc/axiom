@@ -14,8 +14,11 @@ version = "0.1.0"
 dependencies = [
  "axiom-build-id",
  "axiom-core",
+ "axiom-direct",
+ "axiom-llvm",
  "axiom-rt",
  "axiom-ssa",
+ "axiom-wasm",
  "ed25519-dalek",
  "libc",
  "num-bigint",
@@ -49,6 +52,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "axiom-direct"
+version = "0.1.0"
+dependencies = [
+ "axiom-build-id",
+ "axiom-core",
+ "axiom-rt",
+ "axiom-ssa",
+ "tempfile",
+]
+
+[[package]]
+name = "axiom-llvm"
+version = "0.1.0"
+dependencies = [
+ "axiom-core",
+ "axiom-rt",
+ "axiom-ssa",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "axiom-rt"
 version = "0.1.0"
 dependencies = [
@@ -61,6 +86,15 @@ version = "0.1.0"
 dependencies = [
  "axiom-core",
  "axiom-rt",
+]
+
+[[package]]
+name = "axiom-wasm"
+version = "0.1.0"
+dependencies = [
+ "axiom-core",
+ "axiom-rt",
+ "axiom-ssa",
 ]
 
 [[package]]

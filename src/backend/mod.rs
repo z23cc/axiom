@@ -1,29 +1,13 @@
-//! Multi-target compilation backends: Ultra-fast direct ARM64 Mach-O (`--fast`) & Linux x86_64 ELF64, in-process Zero-LLVM JIT runtime bridge (`jit_rt`), LLVM native SoA/Metal GPU, MSL compiler, WebAssembly 1.0, and multi-tier splitter.
-pub(crate) mod bare;
-pub mod codegen_arm64;
-pub mod codegen_llvm;
-pub mod codegen_metal;
-pub mod codegen_ssa_arm64;
-pub mod codegen_ssa_x86_64;
-pub mod codegen_wasm;
-pub mod codegen_x86_64;
-pub mod daemon;
-pub(crate) mod embed_component;
-pub(crate) mod embed_native;
-pub(crate) use axiom_ssa::backend::fast;
-pub mod inc_jit;
-pub(crate) use axiom_core::integer;
-#[cfg(test)]
-mod integer_rules;
-pub use axiom_rt::jit_rt;
-pub(crate) use axiom_ssa::backend::layout;
-pub(crate) use axiom_ssa::backend::narrow;
-pub mod native_obj;
-pub(crate) use axiom_ssa::backend::record_index;
-pub(crate) use axiom_ssa::backend::strbuf_borrow;
-pub(crate) use axiom_ssa::backend::table;
-pub mod tier_split;
-pub use axiom_rt::worker;
-pub(crate) use axiom_ssa::backend::vec_stream;
+//! Multi-target compilation backends re-exported from the layered backend crates (`axiom-direct`, `axiom-llvm`, `axiom-wasm`, `axiom-ssa`, `axiom-rt`), plus the resident daemon and multi-tier splitter.
+pub use axiom_direct::backend::{
+    codegen_arm64, codegen_ssa_arm64, codegen_ssa_x86_64, codegen_x86_64, inc_jit, native_obj,
+};
+pub(crate) use axiom_llvm::backend::{bare, embed_native};
+pub use axiom_llvm::backend::{codegen_llvm, codegen_metal};
+pub use axiom_rt::{jit_rt, worker};
+pub(crate) use axiom_ssa::backend::{fast, jit_entry};
+pub use axiom_wasm::backend::codegen_wasm;
+pub(crate) use axiom_wasm::backend::embed_component;
 
-pub(crate) use axiom_ssa::backend::{console_part, jit_entry, jit_entry_kind, shown_result};
+pub mod daemon;
+pub mod tier_split;

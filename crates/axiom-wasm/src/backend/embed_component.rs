@@ -236,7 +236,7 @@ impl Interface {
     }
 }
 
-pub(crate) fn build(module: &Module, exports: &[String], output: &Path) -> Result<(), String> {
+pub fn build(module: &Module, exports: &[String], output: &Path) -> Result<(), String> {
     let mut interface = Interface::default();
     let mut signatures = BTreeMap::new();
     let mut aliases = Vec::new();
@@ -310,7 +310,7 @@ pub(crate) fn build(module: &Module, exports: &[String], output: &Path) -> Resul
         interface.declarations, interface.functions
     );
     let sidecar = output.with_extension("wit");
-    super::codegen_llvm::ensure_output_dir(output)?;
+    super::ensure_output_dir(output)?;
     fs::write(output, bytes).map_err(|e| format!("{}: {e}", output.display()))?;
     fs::write(&sidecar, wit).map_err(|e| format!("{}: {e}", sidecar.display()))
 }
