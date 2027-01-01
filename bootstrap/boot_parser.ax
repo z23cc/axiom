@@ -1632,10 +1632,13 @@ fn add_param(name: u64, ty: u64, count: u64)
 fn parse_value_type(self_ty: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
 {
-    if is_struct_type(self_ty) && peek_k() == 20 && is_struct_type(type_code(State[0].pos)) {
-        return type_code(bump());
+    let mut free_fn = self_ty == 0;
+    if is_struct_type(self_ty) && peek_k() == 20 {
+        let tok = State[0].pos;
+        let ty = type_code(tok);
+        free_fn = is_struct_type(ty) || is_enum_type(ty) || tok_is(tok, "Option") || tok_is(tok, "Result");
     }
-    parse_signature_type(self_ty == 0)
+    parse_signature_type(free_fn)
 }
 
 fn parse_param_type(self_ty: u64) -> u64

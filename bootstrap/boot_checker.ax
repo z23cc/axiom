@@ -240,10 +240,27 @@ fn mixed_signed_operand(nid: u64) -> bool
     AstNodes[nid].ty == 2 && (AstNodes[nid].kind != 1 || AstNodes[nid].a > 9223372036854775807)
 }
 
+fn signed_arms(nid: u64)
+    uses { AstNodes, ListItems }
+{
+    let mut cur = AstNodes[nid].b;
+    while cur != 0 {
+        let value = AstNodes[ListItems[cur].node_id].a;
+        signed_context(value);
+        if AstNodes[value].ty == 7 {
+            AstNodes[nid].ty = 7;
+        }
+        cur = ListItems[cur].next;
+    }
+}
+
 fn signed_context(nid: u64)
-    uses { AstNodes }
+    uses { AstNodes, ListItems }
 {
     let k = AstNodes[nid].kind;
+    if k == 210 && AstNodes[nid].ty == 2 {
+        signed_arms(nid);
+    }
     if AstNodes[nid].ty != 2 || (k != 3 && k != 33) {
         return;
     }
@@ -270,7 +287,7 @@ fn signed_context(nid: u64)
 // A u64 variable keeps its bits and its own arithmetic. Only a bare
 // positive literal needs a range check when used as i64.
 fn as_signed(nid: u64, shift_count: bool)
-    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
     if AstNodes[nid].ty == 2 && AstNodes[nid].kind == 1 && AstNodes[nid].a > 9223372036854775807 {
         refuse(AstNodes[nid].tok, "integer literal is out of range for i64");
