@@ -449,7 +449,7 @@ accept "$dir/order" 6101
 
 refused alias_later 'fn add(mut v: Vec<u64>, x: u64) { v.push(x); }
 fn main() -> u64 { let mut v = [1, 2]; add(mut v, v.pop()); v.len() }' \
-    3 'a later argument changes `v`' '[MVS_ALIASING_VIOLATION]'
+    3 'is also an earlier argument of this call' '[MVS_ALIASING_VIOLATION]'
 
 for name in Net Gpu Fs Rand Task Mem Arena Channel Tensor I64; do
     refused "local_$name" "fn main() -> u64 { let $name = 3; $name }" 3 'is a builtin name' "$name"

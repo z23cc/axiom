@@ -652,10 +652,6 @@ fn check_aliases(call: u64)
                 if moves || pops {
                     refuse_name(AstNodes[n].tok, "", " is also an earlier argument of this call, which changes or moves it");
                 }
-                if k == 251 && AstNodes[n].f == AstNodes[arg].e && (other == 253
-                    || (other == 7 && AstNodes[n].d == 2 && Methods[AstNodes[n].e].receiver == 2)) {
-                    refuse_name(AstNodes[n].tok, "a later argument changes ", ", which this call passes as `mut`");
-                }
                 n += 1;
             }
         }
