@@ -26,7 +26,23 @@ impl SsaInst {
     }
 }
 
+impl SsaOp {
+    /// The `str` whose length this reads.
+    pub(super) fn text_len(&self) -> Option<ValueId> {
+        match self {
+            SsaOp::RuntimeCall { callee, args } if callee == "axiom_str_len" => Some(args[0].1),
+            _ => None,
+        }
+    }
+}
+
 impl SsaFn {
+    /// No part of the language changes a `str`, but C code could.
+    pub(super) fn texts_are_fixed(&self) -> bool {
+        let mut insts = self.blocks.iter().flat_map(|bb| &bb.insts);
+        !insts.any(|inst| matches!(inst.op, SsaOp::ExternCall { .. }))
+    }
+
     /// Values of type `i64`. Comparisons, division and shifts pick signed or unsigned from
     /// their operands' types, so a pass may only replace a value by one of the same type.
     pub(super) fn i64_values(&self) -> HashSet<ValueId> {
@@ -120,7 +136,7 @@ impl SsaFn {
         #[derive(Clone, Copy, PartialEq)]
         struct Place {
             at: ValueId,
-            /// An `assert` has shown that the entry is there.
+            /// An `assert` or a branch has shown that the entry is there.
             present: bool,
         }
         type Places = BTreeMap<(ValueId, ValueId), Place>;
@@ -140,6 +156,17 @@ impl SsaFn {
         // The place that a later lookup of the same key found again, or that a condition tests.
         let mut same: BTreeMap<ValueId, ValueId> = BTreeMap::new();
         for id in self.compute_rpo() {
+            let found = match *self.blocks[id].preds {
+                [pred] => match self.blocks[pred].term {
+                    Terminator::Branch {
+                        cond,
+                        then_bb,
+                        else_bb,
+                    } if then_bb == id && else_bb != id => same.get(&cond).copied(),
+                    _ => None,
+                },
+                _ => None,
+            };
             let bb = &mut self.blocks[id];
             // What all ways into the block have found. The end of a loop is not known yet.
             let mut ways = bb.preds.iter().map(|&pred| ends[pred].as_ref());
@@ -150,6 +177,9 @@ impl SsaFn {
                     place.present &= other.is_some_and(|other| other.present);
                     other.is_some_and(|other| other.at == place.at)
                 });
+            }
+            for place in places.values_mut() {
+                place.present |= Some(place.at) == found;
             }
             for inst in &mut bb.insts {
                 match &inst.op {
@@ -178,11 +208,11 @@ impl SsaFn {
                         same.insert(inst.id, same.get(at).copied().unwrap_or(*at));
                     }
                     SsaOp::Assert { cond, .. } => {
-                        if let Some(at) = same.get(cond) {
-                            places
-                                .values_mut()
-                                .filter(|place| place.at == *at)
-                                .for_each(|place| place.present = true);
+                        let at = same.get(cond);
+                        if let Some(place) = places.values_mut().find(|p| Some(&p.at) == at)
+                            && std::mem::replace(&mut place.present, true)
+                        {
+                            inst.op = SsaOp::ConstUnit;
                         }
                     }
                     // A store writes to a slot or to a value, and moves no entry. A division
@@ -658,6 +688,26 @@ impl SsaFn {
                 }
             }
 
+            // The blocks that every turn runs before it can end or leave the loop.
+            let mut every_turn: BTreeSet<BlockId> = BTreeSet::new();
+            let reads_text = |&lb: &BlockId| {
+                (self.blocks[lb].insts.iter()).any(|inst| inst.op.text_len().is_some())
+            };
+            if direct_entry && loop_blocks.iter().any(reads_text) && self.texts_are_fixed() {
+                let ends: Vec<BlockId> = (loop_blocks.iter().copied())
+                    .filter(|&lb| {
+                        let bb = &self.blocks[lb];
+                        bb.succs.is_empty()
+                            || (bb.succs.iter())
+                                .any(|succ| *succ == header || !loop_blocks.contains(succ))
+                    })
+                    .collect();
+                every_turn.extend(
+                    (loop_blocks.iter().copied())
+                        .filter(|&lb| ends.iter().all(|&end| self.dominates(lb, end))),
+                );
+            }
+
             loop {
                 let mut loop_defs: BTreeSet<ValueId> = BTreeSet::new();
                 for &lb in loop_blocks {
@@ -682,6 +732,7 @@ impl SsaFn {
                             SsaOp::VecLen { vec_val, .. } => {
                                 (!self.is_full_ssa || lb == header) && fixed_vecs.contains(vec_val)
                             }
+                            op if op.text_len().is_some() => every_turn.contains(&lb),
                             _ if lb == header => false,
                             SsaOp::ConstStr(_) if self.is_full_ssa => false,
                             other => other.is_hoistable_pure() && !inst.may_overflow(),

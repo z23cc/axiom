@@ -44,7 +44,7 @@ pub mod simd;
 
 pub(crate) use affine::{Affine, AffineKernel, AffineReduction, Guard, LaneTest};
 pub(crate) use liveness::LiveRanges;
-pub(crate) use lower::SsaDebug;
+pub(crate) use lower::{SsaDebug, opened_size};
 pub use simd::{SsaSimdKind, SsaSimdLoop, VecSimdOp, detect_ssa_simd_loops};
 
 use cfg_build::*;
@@ -864,6 +864,8 @@ pub(crate) struct SsaLowering<'a> {
     fns: HashMap<&'a str, &'a FnDef>,
     extern_fns: HashMap<&'a str, &'a ExternFnDef>,
     sigs: BTreeMap<String, FnSigInfo>,
+    /// The functions whose calls the direct backends lower in place, with their sizes.
+    opened: HashMap<&'a str, usize>,
     /// The target has no threads: `par_for` is a loop, and `parallel` runs in order.
     one_thread: bool,
 }
@@ -884,6 +886,7 @@ impl<'a> SsaLowering<'a> {
             extern_fns: HashMap::new(),
             sigs: collect_fn_sigs(module),
             types: DeclaredTypes::of(module),
+            opened: HashMap::new(),
             one_thread: false,
         };
         for item in &module.items {
@@ -905,6 +908,14 @@ impl<'a> SsaLowering<'a> {
                 }
                 _ => {}
             }
+        }
+        if !index.typestates.is_empty() {
+            let is_enum = |name: &str| index.typestates.contains_key(name);
+            let sizes = index.fns.iter().filter_map(|(&name, f)| {
+                let size = opened_size(f, is_enum)?;
+                Some((name, size))
+            });
+            index.opened = sizes.collect();
         }
         index
     }
