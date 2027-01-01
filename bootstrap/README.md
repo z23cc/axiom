@@ -121,20 +121,47 @@ LLVM stores optional records inline and supports exhaustive `Some` and
 `None` matches. Loop exits via `break` and `continue` release local vectors
 and close arenas up to the innermost loop boundary.
 
-The LLVM FFI subset accepts explicit declarations of `labs` and `llabs`
-with one `i64` argument. Results remain tainted until explicitly sanitized.
+External functions take and return `u64`, `i64`, `bool`, `str` and the opaque
+`Ptr`, or return `unit`. Calls require `Ffi`, and each result is a `Tainted<T>`
+until `sanitize`. A `Ptr` can be stored in a struct and passed on, but not
+compared or used in arithmetic. Link the C files that define the external
+symbols. A struct with an `impl Drop` has one owner and is released exactly
+once at the end of its scope, including on `return`, `?`, `break` and
+`continue`. A function can return it or lend it to a call. Resources inside
+other structs, `Option` or `Result` are refused, and functions that use foreign
+values or destructors cannot be proved.
 `Clock.now()` reads the host clock. `AuditLog.record` evaluates its arguments
 in order and returns a sequence number without persisting the payload.
 
-The LLVM subset accepts up to 80 payload-free enum types per compilation.
+The LLVM subset accepts up to 80 enum types per compilation. Variants can have
+`u64`, `bool`, `str`, struct and Option fields. `new Event.Data { n: 1 }`
+builds such a variant, and `Event.Data as d => d.n` reads its fields. Enums
+with fields cannot be compared with `==`.
+
 Ordinary functions can pass and return enum values. A `match` on a `u64`, an
-`i64`, a `bool` or a payload-free enum can appear wherever an expression can,
+`i64`, a `bool` or an enum can appear wherever an expression can,
 including as a statement. Patterns can be integers, `true`, `false`, variants,
 alternatives joined with `|` and `_`. Each value must have exactly one arm,
 and a match on an integer needs a `_` arm. Rust only warns about some programs
 that this rule rejects. Arms can be calls without a value. The prover supports
 a function-tail match with the two arms `true` and `false` and reports any
 other form as UNPROVEN.
+
+An Option can hold a named struct, a `u64`, an `i64`, a `bool` or a `str`.
+Option variables have the methods `is_some`, `is_none` and `unwrap_or`. A match
+on an Option or a Result can end with a `_` arm, and its arms can be calls
+without a value. `U64.from_bits` reinterprets an `i64`. The prover supports
+matches on Options of records and Results of records. It reports Options of
+other types and enums as unsupported.
+
+Ordinary functions can own, change and return `Vec<u64>` values. A
+`take v: Vec<u64>` parameter owns its argument, and the call site marks it with
+`take`. A `mut v: Vec<u64>` parameter changes the caller's vector in place. A
+returned vector belongs to the `let` that binds it. Every vector is dropped
+exactly once on each path, including early returns, loop exits and `?`. The
+checker rejects use after a move, a move out of a borrowed parameter and
+passing one vector to two parameters when one of them changes or moves it.
+Contracts on these functions are unproven for now.
 
 Single-column `u64` tables support `fill_seq`, `map_gpu`, `add_all`,
 `sum` and `gpu_apply`. The bootstrap compiler runs these operations on the

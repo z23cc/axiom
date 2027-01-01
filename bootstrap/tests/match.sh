@@ -145,6 +145,120 @@ cat > "$out/propagate.expected" <<'TRACE'
 TRACE
 echo '[Axiom Stage-1 Native] 9' > "$out/proof.expected"
 
+# Variants with fields, `as`, and an Option of a record, an integer, a bool or a str.
+cat > "$out/payloads.ax" <<'AX'
+module payloads
+struct Pt { x: u64, tag: str }
+enum Ev { Readable { bytes: u64, pt: Pt }, Closed, Error, Note { text: str, ok: bool, more: Option<u64> } }
+struct Srv { n: u64 }
+impl Srv { fn next(mut self) -> Ev { self.n += 1; match self.n { 1 => new Ev.Readable { bytes: 12, pt: new Pt { x: 7, tag: "pt" } }, 2 => new Ev.Note { ok: true, text: "hey", more: Some(5) }, 3 => Ev.Closed, _ => Ev.Error } }
+ fn pick(self, n: u64) -> Option<i64> { if n == 0 { return Option<i64>.None; } new Option<i64>.Some { value: -4 } } }
+fn note(e: Ev) -> str { match e { Ev.Note as m => match m.ok { true => m.text, false => "off" }, Ev.Readable as r => r.pt.tag, _ => "-" } }
+fn fin(e: Ev) -> Result<u64, Ev> { match e { Ev.Readable as r => Ok(r.bytes), Ev.Closed => Ok(0), _ => Err(e) } }
+fn thru(e: Ev) -> Result<u64, Ev> { let v = [4, 5]; let a = fin(e)?; Ok(a + v.get(1)) }
+fn main() -> u64 uses { Console } {
+ let mut s = new Srv { n: 0 }; let mut failed = false;
+ while true { let event = s.next();
+  let count = match event { Ev.Readable as data => data.bytes, _ => 0 };
+  Console.print(count, note(event));
+  match thru(event) { Ok(v) => Console.print("ok", v), Err(x) => Console.print("err", note(x)) };
+  if count == 0 && s.n > 2 { failed = match event { Ev.Error => true, _ => false }; if failed { break; } } }
+ let stored = s.pick(1); if stored.is_none() { return 1; } let v = stored.unwrap_or(0);
+ let z = s.pick(0); Console.print(v, z.unwrap_or(v), z.is_none()); if failed { 0 } else { 1 } }
+AX
+cat > "$out/options.ax" <<'AX'
+module options
+fn f(n: u64) -> Option<i64> { if n == 0 { return Option<i64>.None; } if n == 1 { return Some(-3); } new Option<i64>.Some { value: n } }
+fn b(n: u64) -> Option<bool> { if n == 0 { None } else { Some(n == 2) } }
+fn s(n: u64) -> Option<str> { match n { 0 => None, 1 => Some("x"), _ => Option<str>.None } }
+fn main() -> u64 uses { Console } {
+ let f0 = f(0); let f1 = f(1); let f7 = f(7);
+ Console.print(f0.is_none(), f1.unwrap_or(9), f7.unwrap_or(9), f0.unwrap_or(-4), f0.is_some());
+ let o = b(2); let b0 = b(0); Console.print(o.is_none(), o.is_some(), o.unwrap_or(false), b0.unwrap_or(true));
+ let t = s(1); let s0 = s(0); Console.print(t.unwrap_or("none"), s0.unwrap_or("none"));
+ match f(7) { Option<i64>.Some as q => Console.print(q.value), _ => Console.print("no") };
+ match f(0) { Some(v) => Console.print(v), None => Console.print("no") };
+ let r = match f(1) { Some(v) => v, _ => 5 }; Console.print(r);
+ let w = match f(1) { None => "n", Some(_) => "s" }; Console.print(w);
+ let big: u64 = 18446744073709551615; let c = Some(big); Console.print(c.unwrap_or(1));
+ Console.print(U64.from_bits(-1), U64.from_bits(r), I64.MAX, I64.MIN); 0 }
+AX
+cat > "$out/records.ax" <<'AX'
+module records
+struct P { x: u64, y: u64 }
+struct Q { o: Option<u64>, p: Option<P> }
+fn f(n: u64) -> Option<P> { if n == 0 { None } else { Some(new P { x: n, y: 2 }) } }
+fn g(o: Option<P>) -> P { match o { Some(p) => p, _ => new P { x: 0, y: 0 } } }
+fn main() -> u64 uses { Console } { let a = g(f(3)); let b = g(f(0)); Console.print(a.x, b.x);
+ let w = match f(5) { Option<P>.Some as s => s.value.x + s.value.y, Option<P>.None => 0 }; Console.print(w);
+ let q = new Q { o: Some(4), p: f(1) }; let oo = q.o; Console.print(oo.unwrap_or(1));
+ let d = f(0); let e = d.unwrap_or(a); Console.print(e.x);
+ match q.p { Some(r) => Console.print(r.y), None => Console.print("none") }; 0 }
+AX
+cat > "$out/joins.ax" <<'AX'
+module joins
+fn o(n: u64) -> Option<i64> { match n { 0 => None, _ => Some(-8) } }
+fn main() -> u64 uses { Console } { let i: i64 = 3; let a = i + match o(1) { Some(v) => v, None => 0 - 7 }; let b = i + match o(0) { Some(v) => 2, None => 0 - 7 }; let c = match o(0) { Some(v) => 1, None => i }; let d = match o(1) { Some(v) => v, _ => 1 }; Console.print(a, b, c, d); 0 }
+AX
+cat > "$out/eager.ax" <<'AX'
+module eager
+fn p(x: u64) -> u64 uses { Console } { Console.print("p", x); x }
+fn main() -> u64 uses { Console } { let o = Some(3); o.unwrap_or(p(4)) }
+AX
+cat > "$out/results.ax" <<'AX'
+module results
+struct A { x: u64 } struct B { y: u64 }
+fn r(n: u64) -> Result<A, B> { if n == 0 { Ok(new A { x: 1 }) } else { Err(new B { y: 2 }) } }
+fn h(n: u64) -> i64 { match r(n) { Ok(a) => a.x, Err(b) => -5 } }
+fn main() -> u64 uses { Console } { let v = match r(1) { Ok(a) => 3, _ => -4 }; Console.print(h(0), h(1), v);
+ match r(0) { Ok(a) => Console.print("ok", a.x), Err(b) => Console.print("err", b.y) }; 0 }
+AX
+cat > "$out/payloads.expected" <<'TRACE'
+12 pt
+ok 17
+0 hey
+err hey
+0 -
+ok 5
+0 -
+err -
+-4 -4 true
+[Axiom Stage-1 Native] 0
+TRACE
+cat > "$out/options.expected" <<'TRACE'
+true -3 7 -4 false
+false true true true
+x none
+7
+no
+-3
+s
+18446744073709551615
+18446744073709551615 18446744073709551613 9223372036854775807 -9223372036854775808
+[Axiom Stage-1 Native] 0
+TRACE
+cat > "$out/records.expected" <<'TRACE'
+3 0
+7
+4
+3
+2
+[Axiom Stage-1 Native] 0
+TRACE
+cat > "$out/joins.expected" <<'TRACE'
+-5 -4 3 -8
+[Axiom Stage-1 Native] 0
+TRACE
+cat > "$out/eager.expected" <<'TRACE'
+p 4
+[Axiom Stage-1 Native] 3
+TRACE
+cat > "$out/results.expected" <<'TRACE'
+1 -5 -4
+ok 1
+[Axiom Stage-1 Native] 0
+TRACE
+
 compare() {
     if [ -n "${AXIOM:-}" ]; then
         "$AXIOM" run "$out/$1.ax" > "$out/rust" 2> "$out/rust.log"
@@ -163,7 +277,7 @@ compare() {
     diff -u "$out/$name.expected" "$out/actual"
 }
 
-for name in choices general integers propagate proof; do
+for name in choices general integers propagate proof payloads options records joins eager results; do
     compare "$name"
 done
 grep -Fq 'PROVEN functions: 1' "$out/proof.log"
@@ -173,6 +287,7 @@ reject() {
 module $1
 enum Color { Red, Green, Blue }
 struct Box { n: u64 }
+enum Event { Data { n: u64, s: str }, End }
 fn choose(x: $2) -> u64 { $3 }
 fn main() -> u64 { 0 }
 AX
@@ -245,17 +360,89 @@ reject vector_arm u64 'let v = match x { 0 => [1], _ => [2] }; v.len()' \
 reject statement_without_semicolon u64 'match x { 0 => choose(1), _ => 2 } 0' \
     2 'expected' syntax
 
-# A match in a function with a contract has no meaning for the prover yet, so nothing is proven.
-cat > "$out/unproven.ax" <<'AX'
-module unproven
-fn pick(x: u64) -> u64 ensures |r| { r <= 9 } { match x { 1 => 9, _ => 10 } }
-fn main() -> u64 { pick(1) }
-AX
-status=0
-"$compiler" "$out/unproven.ax" "$out/unproven.ll" > "$out/log" 2>&1 || status=$?
-if [ "$status" -ne 5 ] || [ -e "$out/unproven.ll" ] || ! grep -Fq 'cannot use a match' "$out/log"; then
-    cat "$out/log" >&2
-    exit 1
-fi
+reject missing_fields u64 'let e = Event.Data; 0' \
+    3 'missing the fields of variant' MISSING_FIELD
+reject missing_one u64 'let e = new Event.Data { n: 1 }; 0' \
+    3 'missing struct field' MISSING_FIELD
+reject wrong_field Event 'match x { Event.Data as d => d.m, _ => 0 }' \
+    3 'has no field' UNKNOWN_FIELD
+reject wrong_payload u64 'let e = new Event.Data { n: true, s: "" }; 0' \
+    3 'expected u64, found bool' TYPE_MISMATCH
+reject uncovered Event 'match x { Event.Data as d => d.n }' \
+    3 'missing `End`' MATCH_NON_EXHAUSTIVE
+reject binding_ends Event 'let y = match x { Event.Data as d => d.n, _ => 0 }; d.n' \
+    3 'undefined variable' UNKNOWN_VAR
+reject several_bindings Event 'match x { Event.Data as d | Event.Data as d => d.n, _ => 0 }' \
+    2 'a binding for several variants' MATCH_UNREACHABLE
+reject compared Event 'if x == Event.End { 1 } else { 0 }' \
+    3 'comparing enums with fields' accepted
+reject wrong_default Option\<u64\> 'x.unwrap_or(true)' \
+    3 'expected u64, found bool' TYPE_MISMATCH
+reject wrong_some u64 'let o = new Option<i64>.Some { value: true }; 0' \
+    3 'expected i64, found bool' TYPE_MISMATCH
+reject no_none Option\<u64\> 'match x { Some(v) => v }' \
+    2 'non-exhaustive Option match' MATCH_NON_EXHAUSTIVE
+reject extra_wildcard Option\<u64\> 'match x { Some(v) => v, None => 1, _ => 0 }' \
+    2 'no value reaches' MATCH_UNREACHABLE
+reject whole_option Option\<u64\> 'let y = match x { Option<u64>.Some as q => q, _ => x }; 0' \
+    3 'variant binding requires a payload field' accepted
+reject bits_of_u64 u64 'U64.from_bits(x)' \
+    3 'expected i64, found u64' TYPE_MISMATCH
 
-echo 'PASS match on integers, bools and enums in every expression position'
+# Nothing may be proven that is false or has no meaning for the prover.
+unproven() {
+    { printf 'module %s\nstruct P { x: u64, y: u64 }\n' "$1"; cat; echo 'fn main() -> u64 { 0 }'; } > "$out/$1.ax"
+    status=0
+    "$compiler" --verify-only "$out/$1.ax" > "$out/log" 2>&1 || status=$?
+    if [ "$status" -ne "$2" ] || ! grep -Fq "$3" "$out/log"; then
+        printf '%s: expected exit %s and "%s", got exit %s\n' "$1" "$2" "$3" "$status" >&2
+        cat "$out/log" >&2
+        exit 1
+    fi
+}
+unproven general_match 5 'cannot use a match' <<'AX'
+fn pick(x: u64) -> u64 ensures |r| { r <= 9 } { match x { 1 => 9, _ => 10 } }
+AX
+unproven whole_binding 5 'counterexample found' <<'AX'
+fn f(o: Option<P>) -> u64 ensures |r| { r <= 5 } { match o { Option<P>.Some as s => s.value.x, _ => 0 } }
+AX
+unproven other_arm 5 'counterexample found' <<'AX'
+fn f(o: Option<P>) -> u64 ensures |r| { r <= 5 } { match o { None => 3, _ => 6 } }
+AX
+unproven other_error 5 'counterexample found' <<'AX'
+struct Q { z: u64 }
+fn f(o: Result<P, Q>) -> u64 ensures |r| { r <= 1 } { match o { Err(q) => q.z, _ => 0 } }
+AX
+unproven signed_arm 5 'counterexample found' <<'AX'
+fn f(o: Option<P>, i: i64) -> i64 requires { i >= 0 } ensures |r| { r >= -6 } { match o { Some(p) => i, _ => 0 - 7 } }
+AX
+unproven mixed_arm 5 'mixed signedness' <<'AX'
+fn f(o: Option<P>) -> i64 ensures |r| { r >= -1 } { match o { Some(p) => p.x, _ => -1 } }
+AX
+unproven scalar_option 3 'contracts require only u64 fields' <<'AX'
+fn f(o: Option<u64>) -> u64 ensures |r| { r <= 5 } { match o { Some(v) => v, _ => 0 } }
+AX
+unproven payload_enum 3 'contracts for functions using enums' <<'AX'
+enum E { A { n: u64 }, B }
+fn f(e: E) -> u64 ensures |r| { r <= 5 } { match e { E.A as a => a.n, _ => 0 } }
+AX
+unproven missing_condition 5 'UNPROVEN `requires`' <<'AX'
+fn need(n: u64) -> u64 requires { n < 4 } { n }
+fn f(o: Option<u64>) -> u64 { match o { Some(v) => need(v), _ => need(2) } }
+AX
+unproven changed_subject 5 'UNPROVEN `requires`' <<'AX'
+fn need(n: u64) -> u64 requires { n < 4 } { n }
+fn f(k: u64) -> u64 { let mut n = 1; n += k; match n { 1 => need(n), _ => 0 } }
+AX
+
+cat > "$out/proven.ax" <<'AX'
+module proven
+struct P { x: u64, y: u64 }
+fn half(o: Option<P>) -> u64 ensures |r| { r <= 9223372036854775807 } { match o { Option<P>.Some as s => s.value.x / 2, _ => 0 } }
+fn sign(o: Option<P>, i: i64) -> i64 requires { i >= 0 } ensures |r| { r >= -7 } { match o { Some(p) => i, _ => 0 - 7 } }
+fn main() -> u64 { 0 }
+AX
+"$compiler" --verify-only "$out/proven.ax" > "$out/log"
+grep -Fq 'PROVEN functions: 2' "$out/log"
+
+echo 'PASS match on integers, bools, enums with fields, Options and Results'
