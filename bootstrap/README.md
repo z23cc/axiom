@@ -90,14 +90,26 @@ name yet, and `import a::b` and `as` are unsupported.
 
 Modules with explicit `pub` exports restrict which declarations importers can
 use. Fields and methods marked `priv` can only be accessed within the declaring module.
-Inherent `impl` blocks on named structs support static functions, `self` and
-`mut self`. Contracts on these methods are unsupported.
+Inherent `impl` blocks on named structs support static functions, `self`,
+`mut self` and `take self`. Contracts on these methods are unsupported.
 
 Importing `std_json_value` compiles the original library source together with
 the parts of `std_json` that the program can reach. All reachable code must be
-in the subset. A struct field can be a `Vec<u8>` that grows with `push`. The
-`let` that binds the struct literal owns the buffer, and the checker rejects
-copying, returning or replacing such a struct. The ledger gateway in
+in the subset.
+
+A struct field or a local variable can be a `Vec<u64>`, `Vec<u8>`,
+`Map<str, u64>`, `Map<u64, u64>` or `StrBuf`. Each container has one owner, the
+`let` that binds its constructor or the struct around it, and is released
+exactly once on every path. A function can return a struct that owns containers
+if the result is a literal or another call. The checker rejects copying,
+replacing or passing such a struct, and returning a named one. Methods borrow it
+through `self` and change it through `mut self`, also inside an inner `arena`.
+Programs that import `std_bytes` compile the reachable part of its original
+source. `Bytes.into_utf8` consumes its variable, and a Result variable has the
+methods `is_ok`, `is_err` and `unwrap_or`. The prover reports functions that use
+containers as unproven.
+
+The ledger gateway in
 `examples/ledger/edge.ax` decodes and answers JSON requests and returns 42.
 
 LLVM supports `Result<Success, Error>` with named records for both payloads.

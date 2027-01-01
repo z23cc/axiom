@@ -637,6 +637,13 @@ fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64) ->
         if is_secret_type(Params[p].ty) {
             refuse(AstNodes[arg].tok, "passing Secret arguments is not in the self-hosted subset");
         }
+        if Params[p].ty == 10 {
+            // Only std_bytes has such a parameter. It borrows the field of a struct.
+            if AstNodes[arg].kind != 43 {
+                refuse(AstNodes[arg].tok, "a Vec<u8> argument must be a field in the self-hosted subset");
+            }
+            allow_resource(arg);
+        }
         if Params[p].ty == 9 {
             check_callback(arg);
         } else if Params[p].ty == 5 {
@@ -787,6 +794,75 @@ fn check_write(tok: u64, sy: u64, target_ty: u64)
     }
 }
 
+// `take self` ends the use of the variable. Its `let` still frees the containers
+// at the end of the block, so a path on which the call does not run is no problem.
+// After a branch the variable stays unusable, even if only one arm consumed it.
+fn consume(tok: u64, sy: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Fns, SymTab, Io, Out, Console }
+{
+    if SymTab[sy].slot < Fns[State[0].fn_id].param_count {
+        refuse_name(tok, "", " is a parameter, and consuming one is not in the self-hosted subset");
+    }
+    if owns_resource(SymTab[sy].ty) {
+        refuse_name(tok, "consuming ", ", which has an `impl Drop`, is not in the self-hosted subset");
+    }
+    SymTab[sy].moved = true;
+}
+
+// The backend reads the receiver before the arguments, which must not consume it.
+fn check_receiver(tok: u64, sy: u64)
+    uses { State, LoadedMods, Tokens, SymTab, Io, Out, Console }
+{
+    if SymTab[sy].moved {
+        refuse_name(tok, "an argument of this call consumes its receiver ", "");
+    }
+}
+
+// The body of a loop is checked once, so it must not consume an outer variable.
+fn consumed_before(end: u64) -> u64
+    uses { State, SymTab }
+{
+    let mut count: u64 = 0;
+    let mut sy = State[0].sym_start;
+    while sy < end {
+        if SymTab[sy].active == 1 && SymTab[sy].moved && SymTab[sy].ty != 5 {
+            count += 1;
+        }
+        sy += 1;
+    }
+    count
+}
+
+// A Result variable stays usable after each of these reads.
+fn check_result_method(nid: u64, sy: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let name = AstNodes[nid].a;
+    let args = AstNodes[nid].b;
+    let count = AstNodes[nid].c;
+    let ty = SymTab[sy].ty;
+    let tests = tok_is(name, "is_ok") || tok_is(name, "is_err");
+    if SymTab[sy].result_variant != 0 || (!tests && !tok_is(name, "unwrap_or")) {
+        refuse_name(name, "method ", " of a Result is not in the self-hosted subset");
+    }
+    if (tests && count != 0) || (!tests && count != 1) {
+        refuse_name(name, "", " is called with another number of arguments than it has parameters");
+    }
+    AstNodes[nid].e = SymTab[sy].slot;
+    AstNodes[nid].c = ty;
+    if tests {
+        AstNodes[nid].kind = 220;
+        if tok_is(name, "is_ok") {
+            AstNodes[nid].d = 1;
+        }
+        return 3;
+    }
+    AstNodes[nid].kind = 221;
+    AstNodes[nid].b = ListItems[args].node_id;
+    check_expr_type(AstNodes[nid].b, result_payload(ty, 1));
+    result_payload(ty, 1)
+}
+
 fn check_impl_call(nid: u64, ty: u64, sy1: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
@@ -796,7 +872,7 @@ fn check_impl_call(nid: u64, ty: u64, sy1: u64) -> u64
         refuse_name(name, "no `impl` in this program has a method ", " for this receiver type");
     }
     let fi = fi1 - 1;
-    if AstNodes[struct_def(ty)].ty == fi1 && is_struct_type(ty) {
+    if is_struct_type(ty) && AstNodes[struct_def(ty)].ty == fi1 {
         refuse_name(name, "", " of an `impl Drop` runs only at the end of a scope");
     }
     if Fns[fi].is_private && Tokens[name].module_id != Fns[fi].module_id {
@@ -812,11 +888,18 @@ fn check_impl_call(nid: u64, ty: u64, sy1: u64) -> u64
         if receiver == 2 {
             check_write(AstNodes[nid].tok, sy1 - 1, ty);
         }
+        if receiver == 3 {
+            consume(AstNodes[nid].tok, sy1 - 1);
+        }
         params = Params[params].next;
         count -= 1;
     }
     AstNodes[nid].d = 4;
-    check_call(nid, name, fi, AstNodes[nid].b, AstNodes[nid].c, params, count)
+    let ret = check_call(nid, name, fi, AstNodes[nid].b, AstNodes[nid].c, params, count);
+    if receiver == 1 || receiver == 2 {
+        check_receiver(AstNodes[nid].tok, sy1 - 1);
+    }
+    ret
 }
 
 fn check_variable_method(nid: u64, sy: u64) -> u64
@@ -825,6 +908,12 @@ fn check_variable_method(nid: u64, sy: u64) -> u64
     let tok = AstNodes[nid].tok;
     let ty = SymTab[sy].ty;
     AstNodes[nid].f = SymTab[sy].slot;
+    if SymTab[sy].moved {
+        refuse_name(tok, "use of moved variable ", "");
+    }
+    if is_result_type(ty) {
+        return check_result_method(nid, sy);
+    }
     if ty == 5 || ty == 6 {
         let row = find_method(nid, type_name(ty), true);
         if Methods[row].receiver == 2 {
@@ -845,6 +934,10 @@ fn check_variable_method(nid: u64, sy: u64) -> u64
     }
     if is_option_type(ty) && SymTab[sy].result_variant == 0 {
         return check_option_method(nid, sy);
+    }
+    if is_container(ty) {
+        AstNodes[nid].d = 2;
+        return check_container_method(nid, ty);
     }
     check_impl_call(nid, ty, sy + 1)
 }
@@ -1100,7 +1193,7 @@ fn contains_str(ty: u64) -> bool
     if is_option_type(ty) {
         return contains_str(option_payload(ty));
     }
-    // A buffer grows in the innermost arena, so it has the same limits as a str.
+    // A container grows in its own arena and copies each key and text that it keeps.
     if has_payloads(ty) {
         let def = enum_def(ty);
         let mut tag: u64 = 0;
@@ -1115,7 +1208,7 @@ fn contains_str(ty: u64) -> bool
     if is_tainted_type(ty) {
         return contains_str(untainted(ty));
     }
-    ty == 4 || ty == 10 || ty == 17 || (is_struct_type(ty) && AstNodes[struct_def(ty)].d != 0)
+    ty == 4 || ty == 17 || (is_struct_type(ty) && AstNodes[struct_def(ty)].d % 2 == 1)
 }
 
 // A by-value layout must be acyclic, even if no function constructs it.
@@ -1134,7 +1227,7 @@ fn check_struct_layout(def: u64)
     let mut at: u64 = 0;
     while at < AstNodes[def].b {
         let ty = Params[AstNodes[def].a + at].ty;
-        if owns_resource(ty) || (ty == 10 && AstNodes[def].ty != 0) {
+        if owns_resource(ty) || (is_container(ty) && AstNodes[def].ty != 0) {
             refuse_name(name, "struct ", " has a field with its own destructor, which is not in the self-hosted subset");
         }
         if is_option_type(ty) {
@@ -1144,10 +1237,11 @@ fn check_struct_layout(def: u64)
         } else if is_struct_type(ty) {
             check_struct_layout(struct_def(ty));
         }
-        if ty == 10 {
-            AstNodes[def].d = 2;
-        } else if AstNodes[def].d == 0 && contains_str(ty) {
-            AstNodes[def].d = 1;
+        if contains_str(ty) && AstNodes[def].d % 2 == 0 {
+            AstNodes[def].d += 1;
+        }
+        if owns_buffer(ty) && AstNodes[def].d < 2 {
+            AstNodes[def].d += 2;
         }
         if AstNodes[def].d != 0 || ty == 3 || unsupported_proof_struct(ty) {
             AstNodes[def].e = 1;
@@ -1211,7 +1305,10 @@ fn check_fields(nid: u64, def: u64)
         }
         seen.set(at, 1);
         AstNodes[init].f = at;
-        if AstNodes[AstNodes[init].a].kind == 180 || (state && AstNodes[AstNodes[init].a].kind == 5) {
+        if AstNodes[AstNodes[init].a].kind == 180 {
+            allow_resource(AstNodes[init].a);
+        }
+        if state && AstNodes[AstNodes[init].a].kind == 5 {
             AstNodes[AstNodes[init].a].d = 1;
         }
         check_expr_type(AstNodes[init].a, Params[head + at].ty);
@@ -1376,14 +1473,14 @@ fn bind_variant(arm: u64, ty: u64)
 
 // The other types have one owner, or a meaning only in certain places.
 fn arm_type(ty: u64) -> bool
-    uses { AstNodes }
+    uses { AstNodes, Params }
 {
     !owns_buffer(ty) && ((ty >= 1 && ty <= 4) || ty == 7 || ty == 8 || is_enum_type(ty) || is_struct_type(ty)
         || is_option_type(ty) || is_result_type(ty) || is_key_type(ty))
 }
 
 fn check_arm_type(value: u64, ty: u64)
-    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, AstNodes, Params, Io, Out, Console }
 {
     if !arm_type(ty) {
         refuse(AstNodes[value].tok, "a match arm cannot have a value of this type in the self-hosted subset");
@@ -1491,7 +1588,8 @@ fn unsupported_proof_struct(ty: u64) -> bool
     uses { AstNodes, Params }
 {
     if is_result_type(ty) {
-        return unsupported_proof_struct(result_payload(ty, 1)) || unsupported_proof_struct(result_payload(ty, 2));
+        return (result_payload(ty, 1) == 4 && is_struct_type(result_payload(ty, 2)))
+            || unsupported_proof_struct(result_payload(ty, 1)) || unsupported_proof_struct(result_payload(ty, 2));
     }
     if is_option_type(ty) {
         return !is_struct_type(option_payload(ty)) || unsupported_proof_struct(option_payload(ty));
@@ -1562,8 +1660,8 @@ fn check_expr(nid: u64) -> u64
     if owns_resource(ty) && !has_owner {
         refuse(AstNodes[nid].tok, "a value with an `impl Drop` needs one owner: bind a new one with `let`, return it, or pass a variable");
     }
-    if owns_buffer(ty) {
-        check_owner(nid);
+    if owns_buffer(ty) && (!has_owner || AstNodes[nid].kind == 2) {
+        refuse_name(AstNodes[nid].tok, "", " copies or moves a container, which is not in the self-hosted subset");
     }
     leave();
     ty
@@ -1605,23 +1703,63 @@ fn check_state_match(nid: u64)
     AstNodes[nid].kind = 193;
 }
 
-// A struct with a Vec<u8> has one owner: the `let` that binds its literal. All
-// other values of the type would copy the handle, and both would free the buffer.
-// Method calls and field access go to the variable without a value of this type.
-fn check_owner(nid: u64)
-    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
-{
-    let k = AstNodes[nid].kind;
-    if (k == 41 || k == 43 || k == 180) && AstNodes[nid].d == 1 {
-        return;
-    }
-    refuse_name(AstNodes[nid].tok, "", " copies or moves a Vec<u8>, which is not in the self-hosted subset");
+fn is_container(ty: u64) -> bool {
+    ty == 10 || (ty >= 13 && ty <= 16)
 }
 
+// A container has one owner too: a `let` of its constructor, or a `let` of a
+// struct with the container in a field. Any other value would copy the handle,
+// and both would free it. They use the marks of the structs with an `impl Drop`
+// below, but a named variable never gives away or lends its containers.
 fn owns_buffer(ty: u64) -> bool
-    uses { AstNodes }
+    uses { AstNodes, Params }
 {
-    ty == 10 || (is_struct_type(ty) && AstNodes[struct_def(ty)].d == 2)
+    if is_option_type(ty) {
+        return owns_buffer(option_payload(ty));
+    }
+    if is_result_type(ty) {
+        return owns_buffer(result_payload(ty, 1)) || owns_buffer(result_payload(ty, 2));
+    }
+    if has_payloads(ty) {
+        let mut tag: u64 = 0;
+        while tag < AstNodes[enum_def(ty)].b {
+            if owns_buffer(variant_fields(ty, tag)) {
+                return true;
+            }
+            tag += 1;
+        }
+    }
+    is_container(ty) || (is_struct_type(ty) && AstNodes[struct_def(ty)].d >= 2)
+}
+
+// The receiver in Methods.
+fn container_name(ty: u64) -> str
+    uses { Types }
+{
+    if ty == 13 {
+        return "Vec";
+    }
+    if ty == 16 {
+        return "Map";
+    }
+    type_name(ty)
+}
+
+fn check_container_method(nid: u64, ty: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[nid].tok;
+    let name = AstNodes[nid].a;
+    let row = find_method(nid, container_name(ty), true);
+    if Methods[row].receiver == 2 {
+        check_mutable(tok, sym_lookup(tok) - 1);
+    }
+    if Str.byte_at(Methods[row].name, 0) == 95 && !library_module(Tokens[name].module_id) {
+        refuse_name(name, "method ", " is private to the standard library");
+    }
+    let ret = check_builtin(nid, row);
+    check_receiver(tok, sym_lookup(tok) - 1);
+    ret
 }
 
 // A struct with an `impl Drop` has exactly one owner, which releases it. Each
@@ -1648,7 +1786,7 @@ fn allow_new_resource(nid: u64)
     uses { AstNodes }
 {
     let k = AstNodes[nid].kind;
-    if k == 4 || k == 7 || k == 41 {
+    if k == 4 || k == 7 || k == 41 || k == 180 {
         allow_resource(nid);
     }
 }
@@ -1683,21 +1821,13 @@ fn check_release(tok: u64, ty: u64)
 fn check_buffer_method(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
-    let tok = AstNodes[nid].tok;
-    let name = AstNodes[nid].a;
     let field = AstNodes[nid].d;
-    AstNodes[field].d = 1;
+    allow_resource(field);
     let ty = check_expr(field);
-    if ty != 10 {
-        refuse_name(name, "method ", " of a field is not in the self-hosted subset");
+    if !is_container(ty) {
+        refuse_name(AstNodes[nid].a, "method ", " of a field is not in the self-hosted subset");
     }
-    let row = find_method(nid, "Vec<u8>", true);
-    if Methods[row].receiver == 2 {
-        check_write(tok, sym_lookup(tok) - 1, ty);
-    } else if !library_module(Tokens[name].module_id) {
-        refuse_name(name, "method ", " is private to the standard library");
-    }
-    check_builtin(nid, row)
+    check_container_method(nid, ty)
 }
 
 // The fields become a literal of the struct of the variant.
@@ -2186,7 +2316,9 @@ fn expr_type(nid: u64) -> u64
         return check_method(nid);
     }
     if k == 180 {
-        return check_builtin(nid, find_method(nid, "Vec<u8>", false));
+        let ty = AstNodes[nid].f;
+        let _type = check_builtin(nid, find_method(nid, container_name(ty), false));
+        return ty;
     }
     if k == 181 {
         return check_buffer_method(nid);
@@ -2498,9 +2630,6 @@ fn check_let(nid: u64)
 {
     let value = AstNodes[nid].c;
     let annotation = AstNodes[nid].b;
-    if AstNodes[value].kind == 41 {
-        AstNodes[value].d = 1;
-    }
     allow_new_resource(value);
     let mut ty: u64 = 0;
     if annotation == 0 {
@@ -2628,6 +2757,8 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
         return check_branches(nid, in_loop) == 1;
     }
     if k == 14 {
+        let scope = SymTab.len();
+        let consumed = consumed_before(scope);
         let moved = moved_vectors();
         check_expr_type(AstNodes[nid].a, 3);
         if moved_vectors() != moved {
@@ -2643,6 +2774,9 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
         }
         let _b = check_block(AstNodes[nid].b, true);
         check_loop_moves(nid, outer_slots);
+        if consumed_before(scope) != consumed {
+            refuse(tok, "consuming an outer variable in a loop is not in the self-hosted subset");
+        }
         if inv != 0 {
             AstNodes[nid].d = loop_writes(nid, outer_slots);
         }
@@ -2650,7 +2784,11 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
     }
     if k == 15 {
         allow_new_resource(AstNodes[nid].a);
-        check_release(tok, check_expr(AstNodes[nid].a));
+        let ty = check_expr(AstNodes[nid].a);
+        if owns_buffer(ty) {
+            refuse(tok, "a new container needs a `let` in the self-hosted subset, and this statement drops it");
+        }
+        check_release(tok, ty);
         return false;
     }
     if k == 16 {
@@ -3000,6 +3138,8 @@ fn reserved_symbol(tok: u64) -> bool
         || tok_is(tok, "axiom_realloc_aligned") || tok_is(tok, "axiom_io_set_args")
         || tok_is(tok, "axiom_arena_enter") || tok_is(tok, "axiom_arena_exit")
         || tok_is(tok, "axiom_vec_drop") || tok_is(tok, "axiom_vec_u8_drop")
+        || tok_is(tok, "axiom_map_drop") || tok_is(tok, "axiom_smap_drop") || tok_is(tok, "axiom_strbuf_drop")
+        || tok_is(tok, "putchar")
         || tok_is(tok, "axiom_table_realloc_col") || tok_is(tok, "axiom_parallel_sum_u64")
 }
 
