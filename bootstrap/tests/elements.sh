@@ -238,7 +238,6 @@ reject 3 'fn main() -> u64 { let mut m = Map<str, u64>.new(); m[1] = 1; 0 }' 'ex
 reject 3 'fn main() -> u64 { let mut x = 1; x[0] = 1; 0 }' '`x` has no elements'
 reject 3 'fn main() -> u64 { let s = "a"; s[0] }' '`s` has no elements'
 reject 3 'struct P { n: u64 } fn main() -> u64 { let p = new P { n: 1 }; p.n[0] }' '`p` has no elements'
-reject 3 'fn main() -> u64 { let b: Vec<u8> = [1]; 0 }' 'expected Vec<u8>, found Vec'
 reject 3 'fn main() -> u64 { let m: Map<u64, u64> = []; 0 }' 'expected Map, found Vec'
 # A named container moves into the field of a new struct.
 reject 3 'struct P { xs: Vec<u64> } fn main() -> u64 { let v = [1]; let p = new P { xs: v }; v.len() }' 'use of moved variable `v`'

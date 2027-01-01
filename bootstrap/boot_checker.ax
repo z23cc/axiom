@@ -447,7 +447,7 @@ fn owns_vector(nid: u64) -> bool
     uses { AstNodes }
 {
     let k = AstNodes[nid].kind;
-    is_container(AstNodes[nid].ty) && (k == 21 || k == 180 || k == 4 || (k == 7 && AstNodes[nid].d == 1))
+    is_container(AstNodes[nid].ty) && (k == 21 || k == 180 || k == 4 || k == 7 || k == 181)
 }
 
 // ----------------------------------------------------------------------------
@@ -669,7 +669,7 @@ fn check_place(nid: u64, ty: u64, place: u64)
     }
     let vector = ty == 5;
     let container = !vector && owns_buffer(ty);
-    if !vector && !container && !owns_resource(ty) {
+    if k == 124 || (!vector && !container && !owns_resource(ty)) {
         return;
     }
     if k == 2 && !container {
@@ -690,11 +690,11 @@ fn check_place(nid: u64, ty: u64, place: u64)
     if k == 43 && place == 3 {
         return;
     }
-    let new = k == 4 || k == 7 || k == 21 || k == 41 || k == 180;
+    let new = k == 4 || k == 7 || k == 21 || k == 41 || k == 180 || k == 181;
     if new && place == 4 && container {
         refuse(tok, "a new container needs a `let` in the self-hosted subset, and this statement drops it");
     }
-    if new && (place == 1 || place == 2 || place == 4 || (place == 3 && vector) || (place == 5 && (vector || k == 180))) {
+    if new && (place == 1 || place == 2 || place == 4 || ((place == 3 || place == 5) && is_container(ty))) {
         return;
     }
     if new {
@@ -915,6 +915,33 @@ fn check_builtin(nid: u64, row: u64) -> u64
     check_builtin_from(nid, row, AstNodes[nid].b, 0)
 }
 
+// A vector of bytes keeps the low 8 bits of a value. In a literal this is most likely a mistake.
+fn check_byte(nid: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
+{
+    let negative = AstNodes[nid].kind == 32;
+    let mut literal = nid;
+    if negative {
+        literal = AstNodes[nid].a;
+    }
+    let n = AstNodes[literal].a;
+    if AstNodes[literal].kind != 1 || n == 0 || (n <= 255 && !negative) {
+        return;
+    }
+    Out.reset();
+    Out.str("integer literal ");
+    let mut low = n % 256;
+    if negative {
+        Out.str("-");
+        low = (256 - low) % 256;
+    }
+    Out.u64(n);
+    Out.str(" is out of range for u8: write ");
+    Out.u64(low);
+    Out.str(" for its low 8 bits");
+    refuse(AstNodes[nid].tok, Out.snapshot());
+}
+
 // Checks the arguments from `args`, which has the number `first`.
 fn check_builtin_from(nid: u64, row: u64, args: u64, first: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
@@ -930,6 +957,9 @@ fn check_builtin_from(nid: u64, row: u64, args: u64, first: u64) -> u64
         if Str.byte_at(params, i) == 115 {
             check_expr_type(ListItems[cur].node_id, 4);
         } else {
+            if ListItems[cur].next == 0 && Methods[row].ret == 1 && same_text(Methods[row].recv, "Vec<u8>") {
+                check_byte(ListItems[cur].node_id);
+            }
             check_expr_type(ListItems[cur].node_id, 2);
         }
         cur = ListItems[cur].next;
@@ -1016,9 +1046,17 @@ fn check_value_method(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     let value = AstNodes[nid].d;
-    let ty = check_expr(value);
+    let ty = check_expr_at(value, 3);
     if ty == 4 {
         return check_text_method(nid, value);
+    }
+    if is_container(ty) {
+        let row = container_row(nid, ty);
+        if Methods[row].receiver == 2 {
+            refuse_name(AstNodes[nid].a, "", " changes a container that nothing else can read");
+        }
+        AstNodes[nid].kind = 181;
+        return check_builtin(nid, row);
     }
     if !is_option_type(ty) {
         refuse_name(AstNodes[nid].a, "method ", " of a value of this type is not in the self-hosted subset");
@@ -2001,15 +2039,28 @@ fn owns_buffer(ty: u64) -> bool
     is_container(ty) || (is_struct_type(ty) && AstNodes[struct_def(ty)].d >= 2)
 }
 
-fn check_container_method(nid: u64, sy: u64, ty: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+// A value with one owner that `take` can give to another variable.
+fn is_owner(ty: u64) -> bool
+    uses { AstNodes, Params }
+{
+    is_container(ty) || (is_struct_type(ty) && owns_buffer(ty))
+}
+
+fn container_row(nid: u64, ty: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, AstNodes, Io, Out, Console }
 {
     let name = AstNodes[nid].a;
     let row = find_method(nid, type_name(ty), true);
     if Str.byte_at(Methods[row].name, 0) == 95 && !library_module(Tokens[name].module_id) {
         refuse_name(name, "method ", " is private to the standard library");
     }
-    check_container_row(nid, sy, row)
+    row
+}
+
+fn check_container_method(nid: u64, sy: u64, ty: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    check_container_row(nid, sy, container_row(nid, ty))
 }
 
 fn check_container_row(nid: u64, sy: u64, row: u64) -> u64
@@ -2343,6 +2394,27 @@ fn check_extern_call(nid: u64, ext: u64) -> u64
     tainted_type(AstNodes[ext].ty)
 }
 
+// The parser makes this node only for `let w = take v` and `w = take v`. `check_arg` has the other.
+fn check_take(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, Params, Fns, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[nid].tok;
+    if AstNodes[nid].b == 0 {
+        refuse(tok, "`take` requires a typestate parameter");
+    }
+    let sy1 = sym_lookup(tok);
+    if sy1 == 0 {
+        refuse_name(tok, "undefined variable ", "");
+    }
+    let sy = sy1 - 1;
+    if !is_owner(SymTab[sy].ty) {
+        refuse_name(tok, "`take` here moves a container or a struct with one, which ", " is not");
+    }
+    take_variable(tok, sy);
+    AstNodes[nid].e = SymTab[sy].slot;
+    SymTab[sy].ty
+}
+
 fn expr_type(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
@@ -2609,9 +2681,16 @@ fn expr_type(nid: u64) -> u64
     }
     if k == 21 {
         let mut cur = AstNodes[nid].b;
+        let bytes = AstNodes[nid].ty == 10;
         while cur != 0 {
+            if bytes {
+                check_byte(ListItems[cur].node_id);
+            }
             check_expr_type(ListItems[cur].node_id, 2);
             cur = ListItems[cur].next;
+        }
+        if bytes {
+            return 10;
         }
         return 5;
     }
@@ -2672,7 +2751,7 @@ fn expr_type(nid: u64) -> u64
         return ty;
     }
     if k == 124 {
-        refuse(tok, "`take` requires a typestate parameter");
+        return check_take(nid);
     }
     if k != 2 && k != 22 && k != 43 && k != 123 {
         refuse_kind(tok, k, " has no type");
@@ -2911,6 +2990,30 @@ fn check_let(nid: u64)
     AstNodes[nid].e = declare(tok, AstNodes[nid].a, ty);
 }
 
+// A new value, which the variable also can get after its old one has moved. The old one ends here.
+fn check_replacement(nid: u64, sy: u64)
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[nid].tok;
+    let target = AstNodes[nid].a;
+    let ty = SymTab[sy].ty;
+    State[0].place = 1;
+    check_expr_type(AstNodes[nid].c, ty);
+    if SymTab[sy].open == 0 {
+        SymTab[sy].open = 5;
+    }
+    use_variable(tok, sy, 4);
+    if SymTab[sy].slot < Fns[State[0].fn_id].param_count && Tokens[SymTab[sy].name_tok - 1].kind != 93 {
+        refuse_name(tok, "replacing the value of ", ", which the caller owns, is not in the self-hosted subset");
+    }
+    if SymTab[sy].arenas < State[0].arenas {
+        refuse_name(tok, "", " would keep a value from an `arena`, which is not in the self-hosted subset");
+    }
+    AstNodes[target].e = SymTab[sy].slot;
+    AstNodes[target].ty = ty;
+    AstNodes[nid].e = SymTab[sy].slot;
+}
+
 fn check_assignment(nid: u64)
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
@@ -2921,8 +3024,9 @@ fn check_assignment(nid: u64)
     }
     let sy = sy1 - 1;
     let ty = SymTab[sy].ty;
-    if ty == 5 {
-        refuse_name(tok, "", " is a container, and assigning one is not in the self-hosted subset");
+    if is_container(ty) {
+        check_replacement(nid, sy);
+        return;
     }
     use_variable(tok, sy, 3);
     let target_ty = check_expr(AstNodes[nid].a);

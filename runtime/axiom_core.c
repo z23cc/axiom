@@ -1143,6 +1143,14 @@ const char* axiom_strbuf_as_str(void* sbp) {
     return out;
 }
 
+// The bootstrap compiler copies each container with one call. Stage-0 has the same as Axiom code.
+void* axiom_strbuf_clone(void* sbp) {
+    AxStrBuf* sb = (AxStrBuf*)sbp;
+    void* out = axiom_strbuf_with_capacity(axiom_strbuf_len(sb));
+    if (sb) axiom_strbuf_push_bytes(out, sb->data, sb->len);
+    return out;
+}
+
 static void axiom_strbuf_free(void* sbp) {
     AxStrBuf* sb = (AxStrBuf*)sbp;
     ax_str_len_forget(sb->data, sb->cap);
@@ -1962,6 +1970,8 @@ void* axiom_vec_slice(void* vp, uint64_t start, uint64_t end) {
     return out;
 }
 
+void* axiom_vec_clone(void* vp) { return axiom_vec_slice(vp, 0, UINT64_MAX); }
+
 uint64_t axiom_vec_contains(void* vp, uint64_t needle) {
     AxVec* v = (AxVec*)vp;
     if (!v || !v->data) return 0;
@@ -2382,6 +2392,15 @@ void axiom_vec_u8_push(void* vp, uint64_t val) {
         axiom_vec_u8_reserve(v, v->cap == 0 ? 16 : v->cap * 2);
     }
     v->data[v->len++] = (uint8_t)val;
+}
+
+void* axiom_vec_u8_clone(void* vp) {
+    AxVecU8* v = (AxVecU8*)vp;
+    uint64_t len = v ? v->len : 0;
+    AxVecU8* out = (AxVecU8*)axiom_vec_u8_with_capacity(len);
+    if (len) memcpy(out->data, v->data, (size_t)len);
+    out->len = len;
+    return out;
 }
 
 uint64_t axiom_vec_u8_get(void* vp, uint64_t idx) {
@@ -2930,6 +2949,18 @@ uint64_t axiom_map_len(void* mp) {
     return m ? m->len : 0;
 }
 
+// The entries keep their order.
+void* axiom_map_clone(void* mp) {
+    AxMap* m = (AxMap*)mp;
+    AxMap* out = (AxMap*)axiom_map_with_capacity(axiom_map_len(m));
+    for (uint64_t at = 0; m && at < m->used; at++) {
+        if (!ax_map_has_entry(m, at, 0)) continue;
+        const AxMapEntry* e = &((AxMapEntry*)m->entries)[at];
+        ax_map_put(out, ax_map_word(e->key), e->val, 0);
+    }
+    return out;
+}
+
 int8_t axiom_map_remove(void* mp, uint64_t key) {
     return (int8_t)ax_map_take_out((AxMap*)mp, ax_map_word(key), 0);
 }
@@ -2959,6 +2990,16 @@ AX_OWNERS(smap, AxMap)
 static inline AxMapKey ax_smap_key(const char* key) {
     // One pass over the key is enough where a NUL ends it.
     return ax_map_text(key ? key : "", ax_nul_texts() ? ax_str_size(key) : SIZE_MAX);
+}
+
+void* axiom_smap_clone(void* mp) {
+    AxMap* m = (AxMap*)mp;
+    AxMap* out = (AxMap*)axiom_smap_with_capacity(axiom_map_len(m));
+    for (uint64_t at = 0; m && at < m->used; at++) {
+        const AxTextEntry* e = &((AxTextEntry*)m->entries)[at];
+        if (e->key) ax_map_put(out, ax_map_text(e->key, e->len), e->val, 1);
+    }
+    return out;
 }
 
 void axiom_smap_set(void* mp, const char* key, uint64_t val) {

@@ -104,7 +104,7 @@ AX
 LC_ALL=C sed -e "s/\\\\u{e9}/$(printf '\303\251')/g" -e "s/\\\\u{1}/$(printf '\001')/g" \
     -e 's/\\u{6b}/k/g' "$out/values.ax" > "$out/bytes" && mv "$out/bytes" "$out/values.ax"
 
-# Each early return must free its buffers once, in reverse order.
+# Each early return must free its buffers once. The order in a struct is not part of the language.
 cat > "$out/owners.ax" <<'AX'
 module owners
 struct Pair { left: Vec<u8>, n: u64, right: Vec<u8> }
@@ -178,7 +178,10 @@ void *trace_open(uint64_t capacity) {
     return live[depth++] = axiom_vec_u8_with_capacity(capacity);
 }
 void trace_drop(void *v) {
-    if (!depth || live[--depth] != v) abort();
+    unsigned i = 0;
+    while (i < depth && live[i] != v) i++;
+    if (i == depth) abort();
+    live[i] = live[--depth];
     axiom_vec_u8_drop(v);
 }
 C

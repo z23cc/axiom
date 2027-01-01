@@ -130,11 +130,11 @@ modules can define the same names. Only the later ones then get a suffix such as
 `.m2` in the output, where the number is that of the module. Imports are not
 transitive, but values keep their fields and methods where their type cannot be
 named. Library modules such as `std_json`, which the Rust compiler links by
-name, need no import. `pub` and `priv` have no meaning for tables, traits and
-typestates yet, and `pub` in front of them is refused.
+name, need no import.
 
 Modules with explicit `pub` exports restrict which declarations importers can
-use. Fields and methods marked `priv` can only be accessed within the declaring module.
+use. `pub` can stand before every kind of item, and before a field or a method,
+which are public without it. Fields and methods marked `priv` can only be accessed within the declaring module.
 Inherent `impl` blocks on named structs support static functions, `self`,
 `mut self` and `take self`. Contracts on these methods are unsupported.
 
@@ -148,12 +148,25 @@ A struct field or a local variable can be a `Vec<u64>`, `Vec<u8>`,
 `let` that binds its constructor or the struct around it, and is released
 exactly once on every path. A function can return a struct that owns containers
 if the result is a literal or another call. The checker rejects copying,
-replacing or passing such a struct, and returning a named one. Methods borrow it
-through `self` and change it through `mut self`, also inside an inner `arena`.
+replacing or passing such a struct, and returning a named one.
+
+`let w = take v;` and `w = take v;` move a container to another variable, and
+`let` also moves a struct that owns containers. The old variable has no value
+until it gets a new one with `v = ..`. A named container in a field of a new
+struct moves there without `take`. `v.clone()` is an independent copy of a
+container. `v[i]` and `m[k]` are `get`, `v[i] = x` and `m[k] = x` are `set`, and
+`v[i] += x` evaluates `i` and `x` once. `[]` is an empty `Vec<u64>` or
+`Vec<u8>`, whichever its place has. An integer literal that goes into a
+`Vec<u8>` must be at most 255. Three forms of Stage-0 are refused: moving a
+variable from outside of a loop, even if the loop gives it a new value, moving
+one from outside of an `arena`, and replacing the value of a `mut` parameter.
+
+Methods borrow such a struct through `self` and change it through `mut self`, also
+inside an inner `arena`.
 Programs that import `std_bytes` compile the reachable part of its original
 source. `Bytes.into_utf8` consumes its variable, and a Result variable has the
 methods `is_ok`, `is_err` and `unwrap_or`. The prover reports functions that use
-containers as unproven.
+containers other than `Vec<u64>` and `Map<u64, u64>` as unproven.
 
 The ledger gateway in
 `examples/ledger/edge.ax` decodes and answers JSON requests and returns 42.
