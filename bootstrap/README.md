@@ -255,6 +255,12 @@ verification. Functions that write to a table and contain a loop, insert or
 clear rows, use columns of other types in the proof or call functions with
 effects are reported as UNPROVEN.
 
+`for i in a..b` evaluates its bounds once and binds an immutable `u64` or `i64`.
+Inclusive ranges and iteration over containers are unsupported, and the prover
+refuses a function with a `for`. A `test` block is checked with every effect
+available and leaves no code. `assert` and `assert_eq` are only available there.
+As in `axiom check`, the preconditions of calls in a test are not proved.
+
 ## Seed provenance
 
 Treat `seed/axiomc.ll` as executable input. Review its source revision before
@@ -284,3 +290,13 @@ With a Rust reference binary available, run
 `python3 bench/selfhost/baseline.py target/debug/axiom target/bootstrap/axiomc`.
 The report checks individual example paths for regressions. It counts
 nonempty IR separately from the executable checks in `check.sh`.
+
+Run the following to compare both compilers on the examples and on the programs
+in the Rust tests. It lists programs that only the bootstrap compiler accepts
+and those with another result. It currently reports two programs with an `impl`
+for `u64`, which only the bootstrap compiler supports, and one deep recursion
+that only Stage-0 optimizes.
+
+```sh
+python3 bench/selfhost/differential.py target/debug/axiom target/bootstrap/axiomc
+```
