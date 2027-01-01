@@ -180,7 +180,7 @@ table Conts {
     cur: u64,
     tail: u64,
     next: u64,
-    inv_head: u64,
+    loop_id: u64, // the end of the body of this `while`, or 0
 }
 
 table CallTmps {

@@ -789,6 +789,7 @@ fn vc_stmts(fi: u64, cur: u64, tail: u64, cont: u64)
 // I(entry) and, for arbitrary in-range values of all modified slots,
 // I(head) => (guard is safe and (guard ? wp(body, I) : wp(rest, post))).
 // The head symbols are free in the negated VC, so any bad iteration is a witness.
+// The body also sees its measure at the loop head as d, to compare at its end.
 fn vc_loop(fi: u64, cur: u64, tail: u64, cont: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Conts, Io, Out, Console }
 {
@@ -822,11 +823,44 @@ fn vc_loop(fi: u64, cur: u64, tail: u64, cont: u64)
     smt_term(cond);
     Out.str(" ");
     let back = Conts.len();
-    let _c = Conts.insert(0, 0, 0, inv);
+    let _c = Conts.insert(0, 0, 0, nid);
+    let measure = AstNodes[nid].f;
+    let mut bound: u64 = 0;
+    if measure != 0 {
+        bound = vc_open(measure, 0) + 1;
+        Out.str("(let ((d");
+        Out.u64(nid);
+        Out.str(" ");
+        smt_term(measure);
+        Out.str(")) ");
+    }
     vc_stmts(fi, AstNodes[body].a, AstNodes[body].b, back);
+    close_parens(bound);
     Out.str(" ");
     vc_stmts(fi, ListItems[cur].next, tail, cont);
     close_parens(opened);
+}
+
+// An iteration keeps the invariant and ends with a smaller, nonnegative measure.
+fn vc_loop_end(nid: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+{
+    let measure = AstNodes[nid].f;
+    if measure == 0 {
+        smt_conditions(AstNodes[nid].c);
+        return;
+    }
+    Out.str("(and ");
+    smt_conditions(AstNodes[nid].c);
+    Out.str(" ");
+    let opened = vc_open(measure, 0);
+    Out.str("(and (<= 0 ");
+    smt_term(measure);
+    Out.str(") (< ");
+    smt_term(measure);
+    Out.str(" d");
+    Out.u64(nid);
+    close_parens(opened + 3);
 }
 
 fn vc_bind(nid: u64) -> u64
@@ -854,8 +888,8 @@ fn vc_next(fi: u64, cur: u64, tail: u64, cont: u64)
         if tail != 0 {
             opened = vc_open(tail, 0);
         }
-        if Conts[cont].inv_head != 0 {
-            smt_conditions(Conts[cont].inv_head);
+        if Conts[cont].loop_id != 0 {
+            vc_loop_end(Conts[cont].loop_id);
         } else {
             vc_stmts(fi, Conts[cont].cur, Conts[cont].tail, Conts[cont].next);
         }
@@ -967,7 +1001,7 @@ fn prefix_loop(fi: u64) -> u64
     let counter = ListItems[second].node_id;
     let loop_id = ListItems[third].node_id;
     if ListItems[third].next != 0 || AstNodes[vec].kind != 10 || AstNodes[counter].kind != 10
-        || AstNodes[loop_id].kind != 14 || AstNodes[loop_id].c != 0 {
+        || AstNodes[loop_id].kind != 14 || AstNodes[loop_id].c != 0 || AstNodes[loop_id].f != 0 {
         return 0;
     }
     let init = AstNodes[vec].c;
@@ -1112,7 +1146,7 @@ fn check_provable(fi: u64, prefix: u64) -> bool
             && !is_struct_type(AstNodes[nid].ty) && !is_option_type(AstNodes[nid].ty) && !is_result_type(AstNodes[nid].ty) {
             unproven(fi, ": the self-hosted prover knows only u64, i64, bool, u64 structs and borrowed Vec<u64> variables");
         }
-        if k == 14 && AstNodes[nid].c == 0 && nid != prefix {
+        if k == 14 && AstNodes[nid].c == 0 && AstNodes[nid].f == 0 && nid != prefix {
             unproven(fi, ": the self-hosted prover cannot use `while` without an `invariant`");
         }
         if k == 4 {
@@ -1163,7 +1197,7 @@ fn smt_declarations(fi: u64)
         if (AstNodes[nid].kind == 4 || opaque_effect(nid)) && AstNodes[nid].ty != 1 {
             declare_const("c", nid, AstNodes[nid].ty);
         }
-        if AstNodes[nid].kind == 14 {
+        if AstNodes[nid].kind == 14 && Fns[fi].proof != 0 {
             let mut w = AstNodes[nid].d;
             while w != 0 {
                 declare_const("h", w, AstNodes[ListItems[w].node_id].ty);

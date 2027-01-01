@@ -14,7 +14,7 @@ import boot_state;
 //   30..39 and 45 punctuation, 40..44 arithmetic, 46 !, 47 |, 48 =>,
 //   50..55 assignment, 60..65 comparison, 70 &&, 71 ||, 72..74 wrapping arithmetic,
 //   75 &, 76 ^, 77 <<, 78 >>, 80 enum, 90 @gpu, 91 @server, 92 typestate, 93 take,
-//   94 audit, 95 declassify, 96 break, 97 continue, 99 the end, 182 durable
+//   94 audit, 95 declassify, 96 break, 97 continue, 99 the end, 182 durable, 201 decreases
 fn build_words()
     uses { Words }
 {
@@ -55,7 +55,7 @@ fn build_words()
     word("reactive", 98);
     word("take", 93);
     word("fails", 98);
-    word("decreases", 98);
+    word("decreases", 201);
     word("old", 98);
     word("in", 98);
     word("break", 96);
@@ -215,6 +215,7 @@ fn build_methods()
 //   10 let a=mut b=type token c=value e=slot 11 assignment a=variable or field c=value e=slot
 //   12 return a=value|0                      13 if a=condition b=then c=else|0
 //   14 while a=condition b=body c=invariants d=outer variables written e=first body node
+//      f=measure of `decreases`|0
 //  160 break                                161 continue
 //   15 expression a=value
 //   16 column assignment a=token kind b=key c=value d=name token e=table f=position
