@@ -98,8 +98,7 @@ done
 for literal in 0x 0X_1 0xff_ 0x1__a 0x1g 0o8 0b12 1__0 0x10000000000000000; do
     printf 'module malformed\nfn main() -> u64 { %s }\n' "$literal" > "$out/$literal.ax"
     reject "$literal" 2 'malformed:2:20:'
-    # Stage 0 can represent wider literals before conversion to u64.
-    if [ -n "${AXIOM:-}" ] && [ "$literal" != 0x10000000000000000 ]; then
+    if [ -n "${AXIOM:-}" ]; then
         expect 1 'parse error' "$AXIOM" check "$out/$literal.ax"
     fi
 done
