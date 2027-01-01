@@ -221,7 +221,14 @@ fn dispatch_one(
                 }
             }
             let loaded = Sources::disk().load(path);
-            let spellings = loaded.as_ref().map(|ws| ws.old_spellings());
+            let spellings = loaded.as_ref().map(|ws| {
+                let root = canonical(&ws.root_dir.join("."));
+                let found = ws.old_spellings().into_iter().map(|(file, s)| {
+                    let file = file.strip_prefix(&root).unwrap_or(&file);
+                    (file.display().to_string(), s)
+                });
+                found.collect::<Vec<_>>()
+            });
             let spellings = spellings.unwrap_or_default();
             let ws = input(loaded, path, json_flag);
             let incremental = args.iter().any(|a| a == "--incremental");

@@ -504,64 +504,89 @@ fn sources(folder: &Path, found: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn every_program_of_the_repository_gets_its_new_spelling_at_once() {
+fn every_program_of_the_repository_has_new_spellings() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
-    for folder in ["examples", "bench", "bootstrap", "src/stdlib", "tests"] {
+    for folder in ["examples", "packages", "bench", "bootstrap", "src", "tests"] {
         sources(&root.join(folder), &mut files);
     }
     assert!(files.len() > 100);
     for path in files {
         let source = fs::read_to_string(&path).unwrap();
         // Some examples show a mistake.
-        if parse_module(&source).is_err() {
-            continue;
+        if parse_module(&source).is_ok() {
+            let fixed = respell(&source).unwrap();
+            assert!(fixed.applied.is_empty(), "{}: {:?}", path.display(), fixed.applied);
         }
-        let fixed = respell(&source).unwrap();
-        let again = respell(&fixed.text).unwrap();
-        assert!(
-            again.applied.is_empty(),
-            "{}: {:?}",
-            path.display(),
-            again.applied
-        );
-        assert!(
-            fixed.left.iter().all(|s| s.fix.is_none()),
-            "{}: {:?}",
-            path.display(),
-            fixed.left
-        );
     }
 }
 
 const OLD: &str = "module app;\nfn f(m: Map) -> () {} // keep\nfn main() -> u64 { 7 }\n";
 const NEW: &str = "module app\nfn f(m: Map<u64, u64>) {} // keep\nfn main() -> u64 { 7 }\n";
 
-#[test]
-fn check_warns_and_its_fixes_apply() {
-    let (out, _) = support::cli(OLD, &["check", "--json"], 0);
-    let report: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(report["tier0_diagnostics"].as_array().unwrap().len(), 0);
-    let warnings = report["syntax_warnings"].as_array().unwrap();
-    assert_eq!(warnings.len(), 3, "{report}");
-    let mut fixed = OLD.to_string();
-    for warning in warnings.iter().rev() {
-        assert_eq!(warning["severity"], "WARNING");
-        assert_eq!(warning["file"], "main.ax");
-        let fix = &warning["quick_fix"];
-        let place = |key: &str| fix["span"][key].as_u64().unwrap() as usize;
-        fixed.replace_range(
-            place("start")..place("end"),
-            fix["replacement"].as_str().unwrap(),
-        );
-    }
-    assert_eq!(fixed, NEW);
+/// The report of `axiom check --json`.
+fn check(source: &str, status: i32) -> Value {
+    let (out, _) = support::cli(source, &["check", "--json"], status);
+    serde_json::from_str(&out).unwrap()
+}
 
-    let (out, _) = support::cli(OLD, &["check"], 0);
-    assert!(out.contains("[SYNTAX_MAP_TYPE] main.ax:2:12:"), "{out}");
-    let (out, _) = support::cli(NEW, &["check", "--json"], 0);
-    let report: Value = serde_json::from_str(&out).unwrap();
+#[test]
+fn an_old_spelling_is_an_error_whose_fix_applies() {
+    let mut text = OLD.to_string();
+    for (code, place) in [
+        ("SYNTAX_MODULE_SEMICOLON", (1, 11)),
+        ("SYNTAX_MAP_TYPE", (2, 12)),
+        ("SYNTAX_UNIT_RETURN", (2, 23)),
+    ] {
+        let report = check(&text, 1);
+        let [error] = report["tier0_diagnostics"].as_array().unwrap().as_slice() else {
+            panic!("{report}");
+        };
+        assert_eq!(error["severity"], "ERROR");
+        assert_eq!((&error["code"], &error["file"]), (&code.into(), &"main.ax".into()));
+        assert_eq!((&error["line"], &error["col"]), (&place.0.into(), &place.1.into()));
+        let fix = &error["quick_fix"];
+        let at = |key: &str| fix["span"][key].as_u64().unwrap() as usize;
+        text.replace_range(at("start")..at("end"), fix["replacement"].as_str().unwrap());
+    }
+    assert_eq!(text, NEW);
+    let report = check(NEW, 0);
     assert!(report.get("syntax_warnings").is_none(), "{report}");
+
+    for command in [&["run"][..], &["build"], &["test", "main.ax"]] {
+        let (out, err) = support::cli(OLD, command, 1);
+        let text = format!("{out}{err}");
+        assert!(text.contains("SYNTAX_MODULE_SEMICOLON"), "{command:?}: {text}");
+        assert!(text.contains(", and 2 more"), "{command:?}: {text}");
+    }
+}
+
+/// The type decides what an old spelling means.
+#[test]
+fn an_error_can_need_the_type_of_a_value() {
+    for (code, source) in [
+        ("SYNTAX_INDEX_GET", "fn main() -> u64 { let v = [7]; v.get(0) }"),
+        (
+            "SYNTAX_MAP_GET",
+            "fn main() -> u64 { let m = Map<u64, u64>.new(); m[1] }",
+        ),
+        ("SYNTAX_TEXT_EQ", "fn main() -> bool { Str.eq(\"a\", \"b\") }"),
+    ] {
+        let report = check(&format!("module app\n{source}\n"), 1);
+        assert_eq!(report["tier0_diagnostics"][0]["code"], code, "{report}");
+    }
+}
+
+#[test]
+fn an_old_spelling_without_a_fix_is_a_warning() {
+    let source = "module app\nstruct P { x: u64 }\nfn f(m: Map<u64, P>) -> u64 { m[1].x }\nfn main() -> i64 { Str.find_byte(\"a\", 97, 0) }\n";
+    let report = check(source, 0);
+    let warnings = report["syntax_warnings"].as_array().unwrap();
+    let codes: Vec<_> = warnings.iter().map(|w| &w["code"]).collect();
+    assert_eq!(codes, ["SYNTAX_MAP_GET", "SYNTAX_TEXT_FIND_BYTE"]);
+    assert!(warnings.iter().all(|w| w.get("quick_fix").is_none()));
+    let (out, _) = support::cli(source, &["check"], 0);
+    assert!(out.contains("[SYNTAX_MAP_GET] main.ax:3:"), "{out}");
 }
 
 #[test]

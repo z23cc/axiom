@@ -101,6 +101,8 @@ pub struct SourceSet<'src> {
     imports: Option<Arc<ImportMap>>,
     /// The rule of these files. The embedded library follows the one of the language.
     rule: VisibilityRule,
+    /// Whether old spellings are fine, for the tool that replaces them.
+    old_syntax: bool,
 }
 
 /// One name for a file, also for one that is not saved yet.
@@ -130,6 +132,7 @@ impl SourceSet<'_> {
             mode: SourceMode::Virtual,
             imports: imports.cloned().map(Arc::new),
             rule: VisibilityRule::CURRENT,
+            old_syntax: false,
         }
     }
 
@@ -139,12 +142,19 @@ impl SourceSet<'_> {
             mode: SourceMode::Disk,
             imports: None,
             rule: VisibilityRule::CURRENT,
+            old_syntax: false,
         }
     }
 
     /// The same files, read by another rule.
     pub fn by(mut self, rule: VisibilityRule) -> Self {
         self.rule = rule;
+        self
+    }
+
+    /// The same files, which can have old spellings.
+    pub(crate) fn with_old_syntax(mut self) -> Self {
+        self.old_syntax = true;
         self
     }
 
@@ -295,6 +305,18 @@ impl SourceSet<'_> {
     }
 
     pub(crate) fn load_resolved(
+        &self,
+        path: &Path,
+        resolution: Option<&Resolution>,
+    ) -> Result<LoadedWorkspace, LoadError> {
+        let ws = self.link_path(path, resolution)?;
+        match ws.old_syntax() {
+            Some(e) if !self.old_syntax => Err(e),
+            _ => Ok(ws),
+        }
+    }
+
+    fn link_path(
         &self,
         path: &Path,
         resolution: Option<&Resolution>,
@@ -882,10 +904,36 @@ impl LoadedWorkspace {
         self.files.values().map(|(_, _, m)| m).collect()
     }
 
-    /// The old spellings in the files of the user, with the file as a reader in the folder of the
-    /// workspace writes it.
-    pub(crate) fn old_spellings(&self) -> Vec<(String, crate::parser::Spelling)> {
-        let root = canonical(&self.root_dir.join("."));
+    /// The error for the first old spelling with a fix. One without a fix is no error: the type of
+    /// a value is not known, or only a person can tell what the code should do.
+    fn old_syntax(&self) -> Option<LoadError> {
+        let spellings = self.old_spellings().into_iter();
+        let mut fixable = spellings.filter(|(_, s)| s.fix.is_some());
+        let (file, old) = fixable.next()?;
+        let place = if file == Path::new(SOURCE) {
+            String::new()
+        } else {
+            format!("in '{}' ", file.display())
+        };
+        let more = match fixable.count() {
+            0 => String::new(),
+            n => format!(", and {n} more"),
+        };
+        let (line, col) = (old.span.line, old.span.col);
+        Some(LoadError {
+            message: format!(
+                "[{}] old syntax {place}at {line}:{col}: {} (`axiom fix --syntax --write` changes this{more})",
+                old.code, old.message
+            ),
+            quick_fix: old.fix.map(Box::new),
+            code: old.code,
+            file: Some(file),
+            span: old.span,
+        })
+    }
+
+    /// The old spellings in the files of the user.
+    pub(crate) fn old_spellings(&self) -> Vec<(PathBuf, crate::parser::Spelling)> {
         let mut readings = BTreeMap::new();
         for (nth, (name, (_, text, _))) in self.files.iter().enumerate() {
             if crate::stdlib::module_source(name) != Some(text.as_str())
@@ -898,9 +946,8 @@ impl LoadedWorkspace {
         let mut found = Vec::new();
         for (name, reading) in readings {
             let (file, text, _) = &self.files[name];
-            let file = file.strip_prefix(&root).unwrap_or(file);
             let spellings = reading.spellings(text, &types).into_iter();
-            found.extend(spellings.map(|s| (file.display().to_string(), s)));
+            found.extend(spellings.map(|s| (file.clone(), s)));
         }
         found
     }

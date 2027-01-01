@@ -310,7 +310,7 @@ fn __axiom_str_find_byte_opt(text: str, target: u64, start: u64) -> Option<u64> 
 /// assert("4x".parse_u64().is_none());
 /// ```
 fn __axiom_str_parse_u64(text: str) -> Option<u64> {
-    let value = text.parse_u64().unwrap_or(0);
+    let value = Str.to_u64(text);
     if value > 0 {
         return Some(value);
     }
@@ -339,7 +339,7 @@ fn __axiom_str_parse_u64(text: str) -> Option<u64> {
 /// assert("a=17;".parse_u64_at(0).is_none());
 /// ```
 fn __axiom_str_parse_u64_at(text: str, start: u64) -> Option<u64> {
-    let value = text.parse_u64_at(start).unwrap_or(0);
+    let value = Str.parse_u64_at(text, start);
     if value > 0 {
         return Some(value);
     }

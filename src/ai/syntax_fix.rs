@@ -39,7 +39,7 @@ pub fn respell(src: &str) -> Result<Respelled, ParseError> {
 /// `respell` for the file `path`, whose imports have types, too.
 fn respell_file(path: &Path, src: &str) -> Result<Respelled, ParseError> {
     respell_module(src, |text| {
-        let mut sources = Sources::disk();
+        let mut sources = Sources::disk().with_old_syntax();
         sources.insert(path, text.into());
         sources.load(path).ok()
     })
@@ -343,7 +343,8 @@ fn warning_json(file: &str, s: &Spelling) -> Value {
     warning
 }
 
-/// Adds `syntax_warnings` to a report if there are old spellings.
+/// Adds `syntax_warnings` to a report if there are old spellings. Those with a fix are errors of the
+/// loader, so these are for a person.
 pub(crate) fn append_warnings(mut report: String, found: &[(String, Spelling)]) -> String {
     if !found.is_empty() {
         let warnings = found.iter().map(|(file, s)| warning_json(file, s));
@@ -360,7 +361,7 @@ pub(crate) fn warnings(found: &[(String, Spelling)]) -> String {
         return String::new();
     }
     let mut out = format!(
-        "\n[Old Syntax: {} place(s), `axiom fix --syntax` changes them]\n",
+        "\n[Old Syntax: {} place(s) to change by hand]\n",
         found.len()
     );
     for (file, s) in found.iter().take(SHOWN) {
