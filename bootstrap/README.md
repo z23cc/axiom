@@ -88,7 +88,8 @@ only an `invariant` is proved partially correct, without termination.
 
 For a loop without an `invariant` the verifier guesses candidates from the
 condition, the first values of the variables, the branches and the
-postcondition. It keeps those that Z3 proves on entry and after each iteration,
+postcondition, whose clauses about only the parameters and tables are candidates
+as they are. It keeps those that Z3 proves on entry and after each iteration,
 and checks them again in the proof of the function. It also has to prove that
 such a loop ends. This covers binary searches, linear scans and simple sums,
 including `examples/partition`, `examples/index_lookup/search.ax` and
@@ -269,8 +270,15 @@ is modeled as an array store with a proved index bound. After a call takes a
 vector, the caller knows only what the callee's contract states about the
 result. The compare-exchange and four-element sorting examples are proved. In
 `examples/vector_scans/scans.ax` the verifier infers the invariants of all five
-scans, including the copy into a new vector. Proofs reject `pop` and `mut`
-arguments in the function being proved.
+scans, including the copy into a new vector. After a call with a `mut` argument
+the caller knows of that vector only what the contract of the callee says. Such
+a call must be a whole statement or the value of a `let`, an assignment or a
+`return`. Proofs reject `pop`.
+
+A local `Map<u64, u64>` has a model too: which keys it has, their values and how
+many they are. It covers `set`, `has`, `get_or`, `len`, `remove` and `clear`, and
+an `invariant` can use `has`, `get_or` and `len`. `get` and `m[k]` are reported
+as UNPROVEN.
 
 Variables, whole vectors, table columns and the number of rows are one kind of
 place for the verifier. At the head of a loop it forgets every place that the
@@ -325,8 +333,9 @@ verification. Functions that insert or clear rows, use columns of other types
 in the proof or call functions with effects are reported as UNPROVEN.
 
 `for i in a..b` evaluates its bounds once and binds an immutable `u64` or `i64`.
-Inclusive ranges and iteration over containers are unsupported, and the prover
-refuses a function with a `for`. A `test` block is checked with every effect
+Inclusive ranges and iteration over containers are unsupported. The prover infers
+the invariants of a range as for a `while` and needs no measure. It knows that
+the variable stays between the bounds and that an empty range changes nothing. A `test` block is checked with every effect
 available and leaves no code. `assert` and `assert_eq` are only available there.
 As in `axiom check`, the preconditions of calls in a test are not proved.
 
