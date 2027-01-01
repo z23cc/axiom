@@ -40,6 +40,21 @@ Every edit keeps the syntax tree, the comments and the layout. It proves
 nothing and changes no contract. Without `--write` it only reports. The
 exit code is 2 if a file does not parse or a place is left.
 
+## Visibility
+
+`axiom fix <dir> --visibility` prepares sources for a language in which
+everything is private without `pub`. Name the folder with every program that
+uses the modules. Items, methods and struct fields that another module uses
+get `pub`, a module at a time, and an unused `pub` on a method or field goes.
+Every program keeps its meaning under the rules of today, so a `priv` that
+still hides something stays and is listed. Columns, the fields of variants and
+the methods of traits follow what they belong to, and `main` needs no `pub`.
+
+The standard library and a package without `main` keep what they offer now.
+The report lists files that nothing here uses, and programs with errors, whose
+uses are not all known. In the second case the exit code is 2. A build script
+with `--export` counts as a use. Without `--write` the command only reports.
+
 ## Editing a draft
 
 Pass a top-level boolean `normalize` on `patch`, `batch`, `add_fn` or

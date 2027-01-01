@@ -373,9 +373,13 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 }
             }
         }
-        "fix" if args.iter().any(|a| a == "--syntax") => {
+        "fix" if args.iter().any(|a| a == "--syntax" || a == "--visibility") => {
             let write_disk = args.iter().any(|a| a == "--write");
-            match crate::ai::syntax_fix::run(path, write_disk, json_flag) {
+            let run = match args.iter().any(|a| a == "--visibility") {
+                true => crate::ai::visibility_fix::run,
+                false => crate::ai::syntax_fix::run,
+            };
+            match run(path, write_disk, json_flag) {
                 Ok((report, done)) => {
                     print!("{report}");
                     if !done {

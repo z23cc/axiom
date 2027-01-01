@@ -1,4 +1,5 @@
 use crate::ast::*;
+use crate::frontend::namespaces::VisibilityRule;
 
 mod text;
 
@@ -45,7 +46,10 @@ pub(crate) fn item_name(item: &Item) -> Option<&str> {
 pub(crate) fn visibility(m: &Module, item: &Item) -> &'static str {
     match item_name(item) {
         Some(name) if m.public_symbols.contains(name) => "pub ",
-        Some(name) if m.private_symbols.contains(name) => "priv ",
+        Some(name) if m.private_symbols.contains(name) => match VisibilityRule::CURRENT {
+            VisibilityRule::Mixed => "priv ",
+            VisibilityRule::PrivateByDefault => "",
+        },
         _ => "",
     }
 }
@@ -199,6 +203,7 @@ fn format_params(params: &[Param], this: Option<&str>) -> String {
     texts.join(", ")
 }
 
+/// A column or a field of a variant.
 fn format_field(f: &FieldDef) -> String {
     let FieldDef {
         name,
@@ -288,7 +293,11 @@ pub(crate) fn format_impl(im: &ImplDef, expand: impl Fn(&FnDef) -> bool) -> Stri
         format_type_params(type_params)
     );
     for f in methods {
-        let vis = if f.is_priv { "priv " } else { "" };
+        let vis = match trait_name.is_empty() {
+            true => VisibilityRule::of_member(f.is_priv),
+            false if f.is_priv => "priv ",
+            false => "",
+        };
         let include_bodies = expand(f);
         let end = if include_bodies { "" } else { ";" };
         out.push_str(&format!(
@@ -320,8 +329,15 @@ fn format_struct(s: &StructDef) -> String {
         name,
         format_type_params(type_params)
     );
-    for f in fields {
-        out.push_str(&format!("    {},\n", format_field(f)));
+    for FieldDef {
+        name,
+        ty,
+        is_priv,
+        span: _,
+    } in fields
+    {
+        let vis = VisibilityRule::of_member(*is_priv);
+        out.push_str(&format!("    {vis}{name}: {},\n", type_source(ty)));
     }
     out.push('}');
     out
