@@ -5,14 +5,13 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Identifies the compiler by its sources. Caches on disk carry it, so results from an older
-/// compiler are never reused and nobody has to remember to bump a version.
-fn build_id() -> String {
+/// The names and contents of all files below `root`.
+fn hash_tree(root: &str) -> u64 {
     let mut files = Vec::new();
-    let mut dirs = vec![PathBuf::from("src")];
+    let mut dirs = vec![PathBuf::from(root)];
     while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(&dir).expect("failed to list src") {
-            let path = entry.expect("failed to list src").path();
+        for entry in fs::read_dir(&dir).expect("failed to list sources") {
+            let path = entry.expect("failed to list sources").path();
             if path.is_dir() {
                 dirs.push(path);
             } else {
@@ -28,23 +27,16 @@ fn build_id() -> String {
         text.hash(&mut hasher);
         file.hash(&mut hasher);
     }
-    format!("{:016x}", hasher.finish())
+    hasher.finish()
 }
 
 fn main() {
     println!("cargo:rerun-if-changed=src");
-    println!("cargo:rustc-env=AXIOM_BUILD_ID={}", build_id());
-    println!("cargo:rerun-if-changed=runtime/axiom_core.c");
-    println!("cargo:rerun-if-changed=runtime/ax_table.c");
-    println!("cargo:rerun-if-changed=runtime/ax_json.c");
-    println!("cargo:rerun-if-changed=runtime/ax_tensor.c");
-    println!("cargo:rerun-if-changed=runtime/ax_net.c");
-    println!("cargo:rerun-if-changed=runtime/ax_hal.c");
-    println!("cargo:rerun-if-changed=runtime/ax_bytes_hw.c");
-    println!("cargo:rerun-if-changed=runtime/axiom_core.h");
-    println!("cargo:rerun-if-changed=runtime/axiom_events.h");
-    println!("cargo:rerun-if-changed=runtime/axiom_silicon.m");
-    println!("cargo:rerun-if-changed=runtime/axiom_portable.c");
+    println!("cargo:rerun-if-changed=runtime");
+    println!("cargo:rerun-if-env-changed=AXIOM_BUNDLE_LINUX_X86_64");
+    // Identifies the compiler by its sources. Caches on disk carry it, so results from an older
+    // compiler are never reused and nobody has to remember to bump a version.
+    println!("cargo:rustc-env=AXIOM_BUILD_ID={:016x}", hash_tree("src"));
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -58,6 +50,43 @@ fn main() {
     } else {
         "cc"
     };
+    // Each edit of `src` runs this script, but only the inputs of the C runtime build it again.
+    let stamp = out_dir.join("runtime.stamp");
+    let version = Command::new(compiler).arg("--version").output();
+    let mut hasher = DefaultHasher::new();
+    hash_tree("runtime").hash(&mut hasher);
+    include_str!("build.rs").hash(&mut hasher);
+    version
+        .expect("run the C compiler")
+        .stdout
+        .hash(&mut hasher);
+    for name in ["TARGET", "SDKROOT", "AXIOM_BUNDLE_LINUX_X86_64"] {
+        env::var_os(name).hash(&mut hasher);
+    }
+    let inputs = format!("{:016x}", hasher.finish());
+    if fs::read_to_string(&stamp).ok().as_ref() != Some(&inputs) {
+        let _ = fs::remove_file(&stamp);
+        compile_runtime(&out_dir, &target_os, compiler);
+        fs::write(&stamp, inputs).expect("record the inputs of the runtime");
+    }
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=axiom_rt");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_SQLITE");
+    if env::var_os("CARGO_FEATURE_SQLITE").is_some() {
+        println!("cargo:rustc-link-lib=sqlite3");
+    }
+    if mac {
+        println!("cargo:rustc-link-lib=framework=Metal");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+    } else {
+        println!("cargo:rustc-link-lib=m");
+        println!("cargo:rustc-link-lib=pthread");
+    }
+}
+
+fn compile_runtime(out_dir: &Path, target_os: &str, compiler: &str) {
+    let mac = target_os == "macos";
     let platform = if mac {
         "runtime/axiom_silicon.m"
     } else {
@@ -78,7 +107,7 @@ fn main() {
         let dir = if debug {
             out_dir.join("dwarf")
         } else {
-            out_dir.clone()
+            out_dir.to_path_buf()
         };
         fs::create_dir_all(&dir).expect("create runtime output directory");
         let lib_path = dir.join("libaxiom_rt.a");
@@ -92,6 +121,7 @@ fn main() {
             cmd
         };
         archive.arg(&lib_path);
+        let mut compilers = Vec::new();
         for (source, object) in &sources {
             let object = dir.join(object.file_name().unwrap());
             let mut cmd = Command::new(compiler);
@@ -111,14 +141,17 @@ fn main() {
             if target_os == "linux" {
                 cmd.args(["-fPIC", "-ffunction-sections", "-fdata-sections"]);
             }
-            let status = cmd
+            let child = cmd
                 .args(["-O3", "-c", source, "-o"])
                 .arg(&object)
-                .status()
+                .spawn()
                 .expect("failed to invoke runtime compiler");
-            assert!(status.success(), "compiling {source} failed with {status}");
-
+            compilers.push((source, child));
             archive.arg(object);
+        }
+        for (source, mut child) in compilers {
+            let status = child.wait().expect("wait for the runtime compiler");
+            assert!(status.success(), "compiling {source} failed with {status}");
         }
         let status = archive.status().expect("invoke runtime archiver");
         assert!(
@@ -127,30 +160,12 @@ fn main() {
             lib_path.display()
         );
     }
-    bundle_fast_runtime(&out_dir, &target_os, compiler, &sources);
-
-    println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static=axiom_rt");
-    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_SQLITE");
-    if env::var_os("CARGO_FEATURE_SQLITE").is_some() {
-        println!("cargo:rustc-link-lib=sqlite3");
-    }
-    if target_os == "macos" {
-        println!("cargo:rustc-link-lib=framework=Metal");
-        println!("cargo:rustc-link-lib=framework=Foundation");
-    } else {
-        println!("cargo:rustc-link-lib=m");
-        println!("cargo:rustc-link-lib=pthread");
-    }
+    bundle_fast_runtime(out_dir, target_os, compiler, &sources);
 }
 
 // Resolve the platform ABI once, alongside the compiler's C runtime. User
 // programs only need relocations against these images, never an SDK or ld.
 fn bundle_fast_runtime(out: &Path, os: &str, cc: &str, sources: &[(&str, PathBuf)]) {
-    for path in ["fast_macos.s", "fast_linux.S", "fast_linux.ld"] {
-        println!("cargo:rerun-if-changed=runtime/{path}");
-    }
-    println!("cargo:rerun-if-env-changed=AXIOM_BUNDLE_LINUX_X86_64");
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let mac = os == "macos" && arch == "aarch64";
     let linux = os == "linux" && arch == "x86_64";

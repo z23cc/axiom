@@ -1,0 +1,4 @@
+# kache, a compiler cache that can wrap rustc, turns incremental builds off. This crate is so large
+# that an edit then takes 25 seconds instead of 3.
+[env]
+KACHE_PRESERVE_INCREMENTAL = "1"
