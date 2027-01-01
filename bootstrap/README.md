@@ -369,10 +369,13 @@ a function with one is UNPROVEN where it needs a proof. As in `axiom check`, the
 Treat `seed/axiomc.ll` as executable input. Review its source revision before
 running it. The checksum detects accidental changes but does not authenticate
 the repository. This seed was emitted from revision
-`32baeddc8ba0c2a018910d2623b454ee235a6b4c` on macOS arm64. It is the first one
-that accepts the methods of text, `v[i] = x`, `take`, `clone` and `pub`. The
-seed before it, from `b830ffa6932952415adf2f09fbd79c02d44c4584`, compiles that
-revision to the same bytes.
+`8e75a089983fb038644306336a9997bbb87c255d` on macOS arm64. It is the first one
+whose `Io.read_file` and `Io.arg` give an `Option`. The seed before it, from
+`32baeddc8ba0c2a018910d2623b454ee235a6b4c`, gives these two calls another type, so
+it cannot compile that revision itself. It compiles
+`5e004d9867eefa1cef48fd8f6f6a242a9cc27b40`, where the compiler has the new types and
+its own sources still have the old ones. That compiler compiles the revision
+of this seed to the same bytes.
 To reproduce it independently, use a clean checkout of that revision and
 run the following commands. Compare the resulting file with the seed in
 the current checkout using `cmp`.
