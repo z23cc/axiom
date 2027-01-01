@@ -5,12 +5,12 @@ pub mod backend;
 pub mod bench;
 pub mod cli;
 pub mod doc;
-pub mod frontend;
+pub use axiom_core::frontend;
 pub mod opt;
 pub mod runtime;
-pub mod stdlib;
+pub use axiom_core::stdlib;
+pub use axiom_core::verify;
 pub use axiom_rt::util;
-pub mod verify;
 
 pub use axiom_build_id::build_id;
 

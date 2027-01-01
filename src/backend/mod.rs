@@ -12,7 +12,9 @@ pub(crate) mod embed_component;
 pub(crate) mod embed_native;
 pub(crate) mod fast;
 pub mod inc_jit;
-pub(crate) mod integer;
+pub(crate) use axiom_core::integer;
+#[cfg(test)]
+mod integer_rules;
 pub use axiom_rt::jit_rt;
 pub(crate) mod layout;
 mod narrow;

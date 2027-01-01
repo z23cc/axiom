@@ -1,34 +1,90 @@
-//! E-Graph equality saturation optimizer, true SSA middle-end IR, GPU/SoA kernel fusion, zero-cost specialization, generic ADT & SoA lowering, concurrent pthread/Channel lowering, deterministic MVS auto-drop pass, and automatic escape-analysis arena promotion.
-pub mod auto_arena;
-pub(crate) mod c_abi;
-pub mod concurrent;
-pub(crate) mod contracts;
-pub mod drop_pass;
-pub mod egraph;
-pub mod generic_fns;
-pub(crate) mod generic_growth;
-pub mod generic_types;
-pub mod mono;
-pub(crate) mod operands;
-pub(crate) mod reduction;
-pub(crate) mod scoped;
-pub(crate) mod shorthand;
-pub mod soa_vec;
+//! Optimization passes (AST passes from `axiom-core` plus true SSA IR).
+pub use axiom_core::opt::{
+    auto_arena, c_abi, concurrent, contracts, drop_pass, fill_trips, generic_fns, generic_growth,
+    generic_types, mono, operands, reduction, scoped, shorthand, soa_vec, struct_eq, unions,
+    unique_names, walk,
+};
 pub mod ssa;
-pub(crate) mod struct_eq;
-pub(crate) mod unions;
-pub(crate) mod unique_names;
-pub(crate) mod walk;
 
-/// Number of iterations of an unsigned, exclusive-end fill. Reject a
-/// stride whose final increment would overflow, even after the last push.
-fn fill_trips(start: i128, end: i128, step: i128) -> Option<i128> {
-    let start = u64::try_from(start).ok()?;
-    let end = u64::try_from(end).ok()?;
-    let step = u64::try_from(step).ok()?;
-    if step == 0 {
-        return None;
+pub mod egraph {
+    pub use axiom_core::opt::egraph::*;
+
+    fn run_ssa_phase(m: &mut crate::ast::Module, ast_roundtrip: bool, stats: &mut OptStats) {
+        if ast_roundtrip {
+            let ssa_stats = crate::opt::ssa::optimize_module_ssa(m);
+            stats.ssa_fns_inlined = ssa_stats.fns_inlined;
+            stats.ssa_functions_lowered = ssa_stats.functions_lowered;
+            stats.ssa_phis_inserted = ssa_stats.phis_inserted;
+            stats.ssa_constants_folded = ssa_stats.constants_folded;
+            stats.ssa_branches_pruned = ssa_stats.branches_pruned;
+            stats.ssa_gvn_eliminated = ssa_stats.gvn_eliminated;
+            stats.ssa_licm_hoisted += ssa_stats.licm_hoisted;
+            stats.ssa_bounds_elided = ssa_stats.bounds_elided;
+            stats.ssa_dce_removed = ssa_stats.dce_removed;
+            stats.copies_propagated += ssa_stats.constants_folded + ssa_stats.gvn_eliminated;
+            stats.dead_lets_eliminated += ssa_stats.dce_removed;
+        } else {
+            stats.ssa_fns_inlined = crate::opt::ssa::inline_small_pure_fns_for_codegen(m);
+        }
     }
-    let trips = end.saturating_sub(start).div_ceil(step);
-    (trips <= (u64::MAX - start) / step).then_some(i128::from(trips))
+
+    pub fn record_ssa_fn_stats(stats: &mut OptStats, ssa: &crate::opt::ssa::SsaFn) {
+        stats.record_ssa_counts(
+            ssa.stats.phis_inserted,
+            ssa.stats.constants_folded,
+            ssa.stats.branches_pruned,
+            ssa.stats.gvn_eliminated,
+            ssa.stats.licm_hoisted,
+            ssa.stats.bounds_elided,
+            ssa.stats.dce_removed,
+        );
+    }
+
+    pub fn optimize_module(m: &mut crate::ast::Module) -> OptStats {
+        optimize_module_with_ssa(
+            m,
+            Target {
+                gpu_kernels: true,
+                auto_memo: true,
+                ast_roundtrip: true,
+            },
+            run_ssa_phase,
+        )
+    }
+
+    pub fn optimize_module_for_codegen(m: &mut crate::ast::Module) -> OptStats {
+        optimize_module_with_ssa(
+            m,
+            Target {
+                gpu_kernels: true,
+                auto_memo: true,
+                ast_roundtrip: false,
+            },
+            run_ssa_phase,
+        )
+    }
+
+    pub fn optimize_module_for_direct(m: &mut crate::ast::Module) -> OptStats {
+        optimize_module_with_ssa(
+            m,
+            Target {
+                gpu_kernels: false,
+                auto_memo: true,
+                ast_roundtrip: false,
+            },
+            run_ssa_phase,
+        )
+    }
+
+    pub fn optimize_module_for_object(m: &mut crate::ast::Module) -> OptStats {
+        optimize_module_with_ssa(
+            m,
+            Target {
+                gpu_kernels: false,
+                auto_memo: false,
+                ast_roundtrip: false,
+            },
+            run_ssa_phase,
+        )
+    }
 }

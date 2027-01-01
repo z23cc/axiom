@@ -1099,7 +1099,7 @@ fn row_bytes(stored: &str) -> String {
 
 impl LlvmCodegen<'_> {
     fn record_ssa_stats(&mut self, ssa: &crate::ssa::SsaFn) {
-        self.ssa_opt_stats.record_ssa_fn_stats(ssa);
+        crate::opt::egraph::record_ssa_fn_stats(&mut self.ssa_opt_stats, ssa);
         self.elided_checks += ssa.stats.overflow_checks_elided;
     }
 

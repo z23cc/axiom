@@ -803,7 +803,7 @@ impl X86Emitter {
             tried_direct = true;
             if let Some(mut ssa_fn) = lowering.for_codegen(f) {
                 crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(&mut ssa_fn);
-                self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
+                crate::opt::egraph::record_ssa_fn_stats(&mut self.ssa_opt_stats, &ssa_fn);
                 let ssa_code_opt = if self.obj_mode {
                     crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_obj(&ssa_fn)
                 } else {
@@ -878,7 +878,7 @@ impl X86Emitter {
                 })
             };
             if let Some(ssa_fn) = alternate.as_ref().or(fused.then_some(&full_ssa)) {
-                self.ssa_opt_stats.record_ssa_fn_stats(ssa_fn);
+                crate::opt::egraph::record_ssa_fn_stats(&mut self.ssa_opt_stats, ssa_fn);
                 let ssa_code_opt = if self.obj_mode {
                     crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_obj(ssa_fn)
                 } else {

@@ -13,6 +13,7 @@ name = "axiom"
 version = "0.1.0"
 dependencies = [
  "axiom-build-id",
+ "axiom-core",
  "axiom-rt",
  "ed25519-dalek",
  "libc",
@@ -30,6 +31,21 @@ dependencies = [
 [[package]]
 name = "axiom-build-id"
 version = "0.1.0"
+
+[[package]]
+name = "axiom-core"
+version = "0.1.0"
+dependencies = [
+ "axiom-build-id",
+ "axiom-rt",
+ "num-bigint",
+ "num-integer",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
+]
 
 [[package]]
 name = "axiom-rt"

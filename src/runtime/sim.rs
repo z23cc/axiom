@@ -31,11 +31,7 @@ const JIT_PREFIX: usize = 16;
 /// After this many cases without a result, more of them are a waste of time.
 const MAX_INCONCLUSIVE: usize = 4;
 
-pub(crate) fn parse_sim_seed(value: &str) -> Result<u64, String> {
-    let raw = value.strip_prefix("sim://").unwrap_or(value);
-    u64::from_str_radix(raw.strip_prefix("0x").unwrap_or(raw), 16)
-        .map_err(|_| format!("invalid simulation seed: {value}"))
-}
+pub(crate) use axiom_core::runtime::cluster_sim::parse_sim_seed;
 
 /// Accept ordinary seeds and native batch replay URIs from the CLI or MCP.
 pub fn simulate_with_replay(

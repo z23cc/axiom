@@ -43,9 +43,10 @@ mod reconstruct;
 mod relations;
 pub mod simd;
 
+pub(crate) use crate::frontend::fn_key::opened_size;
 pub(crate) use affine::{Affine, AffineKernel, AffineReduction, Guard, LaneTest};
 pub(crate) use liveness::LiveRanges;
-pub(crate) use lower::{SsaDebug, opened_size};
+pub(crate) use lower::SsaDebug;
 pub use simd::{SsaSimdKind, SsaSimdLoop, VecSimdOp, detect_ssa_simd_loops};
 
 use cfg_build::*;

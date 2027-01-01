@@ -1035,7 +1035,7 @@ impl Arm64Emitter {
             tried_direct = true;
             if let Some(mut ssa_fn) = lowering.for_codegen(f) {
                 crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(&mut ssa_fn);
-                self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
+                crate::opt::egraph::record_ssa_fn_stats(&mut self.ssa_opt_stats, &ssa_fn);
                 let ssa_code_opt = if self.obj_mode {
                     emit_ssa_fn_arm64_obj(&ssa_fn)
                 } else {
@@ -1138,7 +1138,7 @@ impl Arm64Emitter {
             Mode::Shared
         };
         if let Some(ssa_fn) = direct_candidate {
-            self.ssa_opt_stats.record_ssa_fn_stats(ssa_fn);
+            crate::opt::egraph::record_ssa_fn_stats(&mut self.ssa_opt_stats, ssa_fn);
             let ssa_code_opt = if self.obj_mode {
                 emit_ssa_fn_arm64_obj(ssa_fn)
             } else {

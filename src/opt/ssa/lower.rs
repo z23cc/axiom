@@ -19,7 +19,6 @@ mod text;
 mod wide_vec;
 
 use self::opened::Opened;
-pub(crate) use self::opened::opened_size;
 use self::promote::optimize_full_ssa;
 use self::reduce::Reduction;
 use super::*;

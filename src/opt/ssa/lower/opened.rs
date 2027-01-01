@@ -2,10 +2,7 @@
 //! inliner of their own, and a call would pass an `Option` through memory.
 
 use super::*;
-use crate::verify::smt::index::{Node, walk_block};
 
-/// Large enough for the readers of numbers in `std_result`.
-const MAX_NODES: usize = 72;
 /// What all opened calls of one function may add to it.
 const MAX_ADDED: usize = 4096;
 
@@ -17,39 +14,6 @@ pub(super) struct Opened {
     result: Option<ValueId>,
     /// The arenas that are open around the call.
     arenas: usize,
-}
-
-/// The size of `f` if its callers contain its body. Their cached code then depends on the body, so
-/// `codegen_keys` asks here too.
-pub(crate) fn opened_size(f: &FnDef, is_enum: impl Fn(&str) -> bool) -> Option<usize> {
-    let on_enum = |ty: &TypeExpr| matches!(unwrap_ty(ty), TypeExpr::Named(name) | TypeExpr::Typestate(name, _) if is_enum(&name));
-    if !(on_enum(&f.ret_ty) || f.params.iter().any(|p| on_enum(&p.ty)))
-        || f.memo
-        || f.fast_math
-        || f.reactive
-        || f.tier == Tier::Gpu
-        || !f.type_params.is_empty()
-        || f.origin_module.as_deref() == Some("<stdlib>/std_bytes")
-    {
-        return None;
-    }
-    let mut size = 0;
-    let mut fits = true;
-    walk_block(&f.body, &mut |node| {
-        size += 1;
-        fits &= match node {
-            Node::Stmt(Stmt::ParFor { .. } | Stmt::Parallel { .. } | Stmt::Spawn { .. }) => false,
-            Node::Expr(Expr::Call { callee, .. }) => callee != &f.name,
-            Node::Expr(
-                Expr::TableIndex { .. }
-                | Expr::Handle { .. }
-                | Expr::Closure { .. }
-                | Expr::TierRpc { .. },
-            ) => false,
-            _ => true,
-        };
-    });
-    (fits && size <= MAX_NODES).then_some(size)
 }
 
 impl<'m> FullLowerCtx<'m, '_> {
