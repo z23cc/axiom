@@ -226,6 +226,17 @@ that this rule rejects. Arms can be calls without a value. The prover supports
 a function-tail match with the two arms `true` and `false` and reports any
 other form as UNPROVEN.
 
+A `str` has the methods `len`, `byte_at`, `byte_at_or`, `slice`, `slice_eq`,
+`slices_eq`, `parse_u64` and `find_byte`, and `==` and `!=` compare its bytes.
+The receiver can be any expression, such as `table[i].name.len()`. A range has a
+start and an end. `byte_at` faults outside the string, `slice` cuts its range to
+the string and the two comparisons of ranges give `false`. `parse_u64` and
+`find_byte` return an `Option<u64>`. The checker turns a method or `==` into the
+call that the `Str` function has, so later stages see one form. Contracts accept
+`len` and `byte_at` of a `str` variable and `==` without string literals. The
+program checks them in `requires`. The prover has no model of strings yet and
+reports such functions as UNPROVEN.
+
 An Option can hold a named struct, a `u64`, an `i64`, a `bool` or a `str`.
 Option variables have the methods `is_some`, `is_none` and `unwrap_or`. A match
 on an Option or a Result can end with a `_` arm, and its arms can be calls

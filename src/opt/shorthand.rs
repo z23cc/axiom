@@ -13,12 +13,13 @@
 
 mod elements;
 mod places;
+mod texts;
 
 use crate::ast::*;
 use crate::opt::contracts::Refinements;
 use crate::opt::generic_types::{parse_generic_inst_str, subst_type_expr, unlabelled};
 use crate::opt::walk::each_enum;
-use crate::verify::builtins::lookup;
+use crate::verify::builtins::{is_module, lookup};
 use crate::verify::check::{Diagnostic, parse_channel_elem_ty, parse_map_kv_tys};
 use crate::verify::expr_ty::{
     DeclaredTypes, TryKind, VarTy, closure_sig, hides_fn, pipeline_elem_ty, vec_elem_arg,
@@ -27,6 +28,7 @@ use crate::verify::expr_ty::{
 use places::{Callee, Known};
 pub(crate) use places::{check_places, is_compound_part};
 use std::collections::{BTreeMap, BTreeSet};
+pub(crate) use texts::{helper_of, is_text_call};
 
 /// Not the start of a name that a program can write.
 const PATTERN: &str = "$Shorthand";
@@ -902,6 +904,12 @@ impl<'a> Desugar<'a> {
             }
             _ => {}
         }
+        if let Expr::MethodCall { receiver, .. } = e
+            && let Some(ty) = self.in_scope(receiver).flatten()
+            && let Some(ty) = self.text_call(e, Some(&ty))
+        {
+            return Some(ty);
+        }
         match e {
             Expr::IntLit(..)
             | Expr::FloatLit(..)
@@ -1073,13 +1081,20 @@ impl<'a> Desugar<'a> {
                     self.empty_container(receiver, method, expected).or(ty)
                 }
             },
-            Expr::MethodCallExpr {
-                receiver,
-                method,
-                args,
-                ..
-            } => {
+            Expr::MethodCallExpr { receiver, .. } => {
                 let ty = self.expr(receiver, None);
+                if let Some(ty) = self.text_call(e, ty.as_ref()) {
+                    return Some(ty);
+                }
+                let Expr::MethodCallExpr {
+                    receiver,
+                    method,
+                    args,
+                    ..
+                } = e
+                else {
+                    unreachable!()
+                };
                 let ty = self.method_call(ty, method, args, expected, span);
                 self.check_receiver(receiver, method);
                 ty
@@ -2298,7 +2313,7 @@ fn has_shorthand(e: &mut Expr) -> bool {
         }
     }
     let mut found = match e {
-        _ if is_empty_vec(e) || is_below_zero(e) => true,
+        _ if is_empty_vec(e) || is_below_zero(e) || is_text_call(e) => true,
         Expr::Var(name, _)
         | Expr::Call { callee: name, .. }
         | Expr::MethodCall { receiver: name, .. } => enum_of(name).is_some(),

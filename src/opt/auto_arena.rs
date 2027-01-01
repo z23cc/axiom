@@ -16,6 +16,7 @@ mod scratch;
 
 use crate::ast::*;
 use crate::opt::drop_pass::{OwnedKind, kind_from_type_name};
+use crate::verify::builtins::TEXT;
 use crate::verify::check::unsafe_arenas;
 use crate::verify::effects::{CallGraph, collect_block_calls, root_var};
 use crate::verify::expr_ty::DeclaredTypes;
@@ -709,6 +710,8 @@ fn infer_quick_var_ty(ty_ann: Option<&TypeExpr>, val: &Expr) -> Option<TypeExpr>
             ("Str", "len" | "to_u64" | "byte_at" | "count_byte" | "parse_u64_at") => {
                 Some(TypeExpr::U64)
             }
+            (TEXT, "byte_at" | "byte_at_or") => Some(TypeExpr::U64),
+            (TEXT, "slice_eq" | "slices_eq") => Some(TypeExpr::Bool),
             ("Str", "find_byte") => Some(TypeExpr::I64),
             ("Str", "eq" | "contains" | "starts_with" | "ends_with") => Some(TypeExpr::Bool),
             ("Str", "concat" | "slice" | "trim" | "replace") => Some(TypeExpr::Str),
@@ -744,6 +747,7 @@ fn is_strbuf_borrowing_method(receiver: &str, method: &str, arg_idx: usize) -> b
             | "count_byte" | "parse_u64_at" | "to_u64" | "eq_slice" | "slice_eq" | "slice"
             | "concat" | "trim" | "replace" | "split" | "to_lower" | "to_upper",
         )
+        | (TEXT, _)
         | ("Out", "str" | "slice" | "write_file" | "write_exec_file")
         | ("Console", "print")
         | ("Io", "read_file" | "read_sibling" | "env")

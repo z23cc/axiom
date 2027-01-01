@@ -812,6 +812,13 @@ fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
         out.insert(NEEDS_DESUGAR.into());
     }
     if let Expr::MethodCall { method, .. } | Expr::MethodCallExpr { method, .. } = e {
+        if shorthand::is_text_call(e) {
+            out.insert(NEEDS_DESUGAR.into());
+            if let Some(helper) = shorthand::helper_of(method) {
+                out.insert("Option".into());
+                out.insert(format!(".{helper}"));
+            }
+        }
         match method.as_str() {
             "get_opt" | "find_opt" | "find_byte_opt" => {
                 out.insert("Option".into());

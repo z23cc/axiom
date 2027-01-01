@@ -241,6 +241,17 @@ impl Symbols {
         }
     }
 
+    /// The bytes of each text, by its number. What a literal has in it is not known here, so a
+    /// failure that depends on a byte is not a counterexample.
+    pub(super) fn text_bytes(&mut self) -> &'static str {
+        const BYTES: &str = "text.bytes";
+        if !self.by_name.contains_key(BYTES) {
+            self.add(BYTES.into(), "(Array Int (Array Int Int))", None);
+            self.list.last_mut().expect("just added").untracked = true;
+        }
+        BYTES
+    }
+
     /// A longer term gets a name. Each step of a program copies the terms it reads, so without
     /// names a term can double in size at every step.
     pub(super) const MAX_TERM: usize = 200;
