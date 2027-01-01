@@ -290,6 +290,11 @@ fn a_server_outlives_the_programs_that_it_runs() {
     let recursion = "module m
 fn r(n: u64) -> u64 { if n == 0 { 0 } else { r(n +% 1) +% 1 } }
 fn main() -> u64 { r(5) }";
+    // Its stack mostly ends in the allocator, and then the process of the program ends.
+    let allocates = "module m
+fn r(n: u64) -> u64 { let v = Vec<u64>.zeroed(40); r(n +% 1) +% v[0] }
+fn main() -> u64 { r(5) }";
+    let too_deep = "the calls are too deep for the stack";
     let mcp = |program: &str| {
         let mut server = Mcp::start();
         [program, ORDINARY].map(|source| server.run(source))
@@ -300,8 +305,9 @@ fn main() -> u64 { r(5) }";
     };
     let servers = [("mcp", mcp as fn(&str) -> [Value; 2]), ("daemon", daemon)];
     let programs = [
-        (ENDLESS_LOOP, STOPPED),
-        (recursion, "the program ended its process"),
+        (ENDLESS_LOOP, [STOPPED; 2]),
+        (recursion, [too_deep; 2]),
+        (allocates, [too_deep, "the program ended its process"]),
     ];
     let wrong: Vec<_> = thread::scope(|scope| {
         let mut runs = Vec::new();
@@ -313,7 +319,7 @@ fn main() -> u64 { r(5) }";
         let ends = runs.into_iter().map(|(name, why, run)| {
             let [stopped, next] = run.join().unwrap();
             let error = stopped["error"].as_str().unwrap_or_default();
-            let right = error.starts_with(why) && next["value"] == "42";
+            let right = why.iter().any(|why| error.starts_with(why)) && next["value"] == "42";
             (!right).then_some((name, why, stopped, next))
         });
         ends.flatten().collect()
