@@ -19,6 +19,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 MAIN = re.compile(r"^\s*(?:pub\s+)?fn\s+main\s*\(", re.MULTILINE)
 EMITTED = {
+    "examples/ledger/edge.ax",
+    "examples/ledger/native.ax",
+    "examples/reactor/echo.ax",
     "examples/ledger/replay.ax",
     "examples/workspace_escrow/escrow.ax",
     "examples/systems/zero_trust_ffi.ax",
@@ -37,9 +40,6 @@ EMITTED = {
 CHECKED = EMITTED | {
     "examples/billing/billing_fullstack.ax",
     "examples/billing/billing_proven.ax",
-    "examples/ledger/edge.ax",
-    "examples/ledger/native.ax",
-    "examples/reactor/echo.ax",
     "examples/resp_kv/server.ax",
 }
 

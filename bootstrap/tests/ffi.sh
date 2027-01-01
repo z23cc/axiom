@@ -306,6 +306,14 @@ build native runtime/ax_net.c runtime/ax_hal.c
 echo '[Axiom Stage-1 Native] 42' > "$out/expected"
 diff -u "$out/expected" "$out/actual"
 
+# Two kinds of resources from another package. The time limit ends the server.
+"$compiler" --llvm examples/reactor/echo.ax "$out/echo.ll" > "$out/log" || { cat "$out/log" >&2; exit 1; }
+build echo runtime/ax_net.c runtime/ax_hal.c
+"$out/echo" 100 > "$out/actual"
+sed 's/port [1-9][0-9]*$/port N/' "$out/actual" > "$out/echo.out"
+printf '%s\n' 'listening on 127.0.0.1 port N' '[Axiom Stage-1 Native] 0' > "$out/expected"
+diff -u "$out/expected" "$out/echo.out"
+
 # A program with its own HttpRouter does not get the one of the library.
 cat > "$out/own.ax" <<'AX'
 module own
@@ -377,6 +385,9 @@ reject explicit "fn bad() $fx { $open r.drop(); }" 3 'runs only at the end of a 
 reject temporary "fn see(r: Res) -> u64 { r.id } fn bad() -> u64 $fx { see(Res.new(1, \"r\")) }" 3 "$one" -
 reject option "fn bad() -> Option<Res> $fx { Some(Res.new(1, \"r\")) }" 3 "$one" -
 reject option_copy "fn bad() -> Option<Res> $fx { $open Some(r) }" 3 "$one" -
+reject variant "enum Slot { Free, Used { r: Res } } fn bad() -> Slot $fx { new Slot.Used { r: Res.new(1, \"r\") } }" 3 'destructor' -
+reject take_param "fn bad(take r: Res) $fx { }" 2 'only typestate and Vec<u64> parameters use `take`' -
+reject take_arg "fn see(r: Res) { } fn bad() $fx { $open see(take r); }" 3 'take' -
 reject nested 'struct Holder { r: Res }' 3 'its own destructor' -
 reject no_effect 'fn bad() uses { Ffi } { let r = Res.new(1, "r"); }' 3 'needs an effect' UNDECLARED_EFFECT
 reject no_effect_unused 'fn bad() uses { Ffi } { Res.new(1, "r"); }' 3 'needs an effect' UNDECLARED_EFFECT
