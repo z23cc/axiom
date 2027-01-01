@@ -435,8 +435,8 @@ fn a64_text(text: str)
     uses { A64Words }
 {
     let mut i: u64 = 0;
-    while i < Str.len(text) {
-        let _w = a64(Str.byte_at(text, i) + Str.byte_at(text, i + 1) * 256 + Str.byte_at(text, i + 2) * 65536 + Str.byte_at(text, i + 3) * 16777216);
+    while i < text.len() {
+        let _w = a64(text.byte_at_or(i, 0) + text.byte_at_or(i + 1, 0) * 256 + text.byte_at_or(i + 2, 0) * 65536 + text.byte_at_or(i + 3, 0) * 16777216);
         i += 4;
     }
 }
@@ -447,7 +447,7 @@ fn a64_fault_stub(fault: u64)
 {
     let message = fault_message(fault);
     let _w0 = a64(268435457 + 8 * 32); // ADR X1, message
-    let _w1 = a64(3531603970 + Str.len(message) * 32); // MOVZ X2, #len
+    let _w1 = a64(3531603970 + message.len() * 32); // MOVZ X2, #len
     let _w2 = a64(3531603968 + 2 * 32); // MOVZ X0, #2
     let _w3 = a64(3531604112); // MOVZ X16, #4 (SYS_write)
     let _w4 = a64(3556773889); // SVC #0x80
@@ -461,7 +461,7 @@ fn out_padded_str(s: str, total_len: u64)
     uses { Out }
 {
     Out.str(s);
-    let mut i = Str.len(s);
+    let mut i = s.len();
     while i < total_len {
         Out.byte(0);
         i += 1;
@@ -529,7 +529,7 @@ fn a64_code()
     }
 }
 
-fn emit_arm64_macho() -> u64
+pub fn emit_arm64_macho() -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, A64Words, FnOffsets, CallSites, Io, Out, Console }
 {
     a64_code();

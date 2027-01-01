@@ -17,7 +17,7 @@ import boot_state;
 //   94 audit, 95 declassify, 96 break, 97 continue, 99 the end, 182 durable, 200 old, 201 decreases,
 //   240 @client, 241 reactive, 242..245 f-string: its start, { and } of a hole, its end,
 //   270 in, 271 .., 272 test, 273 :: (join_names makes one name of `a::b`)
-fn build_words()
+pub fn build_words()
     uses { Words }
 {
     word("module", 1);
@@ -70,7 +70,7 @@ fn build_words()
 }
 
 // A longer symbol comes before each of its prefixes.
-fn build_symbols()
+pub fn build_symbols()
     uses { Symbols }
 {
     symbol("+%=", 55);
@@ -140,7 +140,7 @@ fn build_symbols()
 // 2^33 + n identifies a Secret<label, u64> parameter by its label token.
 // 2^62 + ok * 2^31 + err encodes the two payload type codes of Result<Ok, Err>.
 // `in_signature`: also for parameters, results and columns. Only parse_param_type admits Vec<u64>, a callback or a Secret parameter.
-fn build_types()
+pub fn build_types()
     uses { Types }
 {
     let _u = Types.insert("u64", 2, true);
@@ -157,7 +157,7 @@ fn build_types()
 // variable, 3 = both `Str.len(s)` and `s.len()`, 4 = only `s.byte_at(i)`. The first parameter of
 // 3 and 4 is the str itself. The `symbol` is the function in the native runtime.
 // `Console.print` and the methods of tables have no fixed parameters, so the checker has them.
-fn build_methods()
+pub fn build_methods()
     uses { Methods }
 {
     method("Str", "len", "s", 2, "", 3, "axiom_str_len");
@@ -347,7 +347,7 @@ fn build_methods()
 //      Like a template, it is checked but never emitted.
 //  Node zero d/e: record layout list head/tail. Record e: unsupported
 //  proof field, f: next layout in dependency order.
-fn build_constructs()
+pub fn build_constructs()
     uses { Constructs, Io, Console }
 {
     construct(0, "no node", false, false, false, false);
@@ -444,19 +444,19 @@ fn build_constructs()
     construct(271, "a test", true, true, true, true);
 }
 
-fn word(text: str, kind: u64)
+pub fn word(text: str, kind: u64)
     uses { Words }
 {
     let _w = Words.insert(text, kind);
 }
 
-fn symbol(text: str, kind: u64)
+pub fn symbol(text: str, kind: u64)
     uses { Symbols }
 {
-    let _s = Symbols.insert(text, Str.len(text), kind);
+    let _s = Symbols.insert(text, text.len(), kind);
 }
 
-fn method(recv: str, name: str, params: str, ret: u64, needs: str, receiver: u64, sym: str)
+pub fn method(recv: str, name: str, params: str, ret: u64, needs: str, receiver: u64, sym: str)
     uses { Methods }
 {
     let _m = Methods.insert(recv, name, params, ret, needs, receiver, sym, ret);
@@ -472,7 +472,7 @@ fn construct(kind: u64, what: str, llvm: bool, wasm: bool, arm64: bool, x86_64: 
     let _c = Constructs.insert(kind, what, llvm, wasm, arm64, x86_64);
 }
 
-fn construct_of(kind: u64) -> u64
+pub fn construct_of(kind: u64) -> u64
     uses { Constructs }
 {
     let mut i: u64 = 0;

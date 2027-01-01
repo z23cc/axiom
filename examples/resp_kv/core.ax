@@ -147,8 +147,7 @@ impl Kv {
         self.broken = false;
         let len = Str.len(input);
         // Nothing at or after a zero byte is read.
-        let zero = Str.find_byte(input, 0, 0);
-        let have = if zero < 0 { len } else { U64.from_bits(zero) };
+        let have = input.find_byte(0, 0).unwrap_or(len);
         let mut used = 0;
         let mut commands = 0;
         while used < len && commands < max_commands && self.out.len() < reply_limit() {

@@ -61,7 +61,7 @@ fn expect(k: u64, what: str) -> u64
 }
 
 // The parser and the checker count levels, so no later walk of the tree runs out of stack.
-fn enter(tok: u64)
+pub fn enter(tok: u64)
     uses { State, LoadedMods, Tokens, Io, Out, Console }
 {
     State[0].depth += 1;
@@ -70,13 +70,13 @@ fn enter(tok: u64)
     }
 }
 
-fn leave()
+pub fn leave()
     uses { State }
 {
     State[0].depth -= 1;
 }
 
-fn new_node(kind: u64, tok: u64, a: u64, b: u64, c: u64) -> u64
+pub fn new_node(kind: u64, tok: u64, a: u64, b: u64, c: u64) -> u64
     uses { AstNodes }
 {
     let id = AstNodes.len();
@@ -84,7 +84,7 @@ fn new_node(kind: u64, tok: u64, a: u64, b: u64, c: u64) -> u64
     id
 }
 
-fn append_item(tail: u64, nid: u64) -> u64
+pub fn append_item(tail: u64, nid: u64) -> u64
     uses { ListItems }
 {
     let id = ListItems.len();
@@ -95,7 +95,7 @@ fn append_item(tail: u64, nid: u64) -> u64
     id
 }
 
-fn list_len(head: u64) -> u64
+pub fn list_len(head: u64) -> u64
     uses { ListItems }
 {
     let mut n: u64 = 0;
@@ -910,7 +910,7 @@ fn link_library(name: str)
     LibraryItems.clear();
     let mut mi: u64 = 1;
     while mi < LoadedMods.len()
-        && !Str.eq_slice(State[0].text, LoadedMods[mi].name_start, LoadedMods[mi].name_len, name) {
+        && !State[0].text.slice_eq(LoadedMods[mi].name_start, LoadedMods[mi].name_start + LoadedMods[mi].name_len, name) {
         mi += 1;
     }
     if mi >= LoadedMods.len() {
@@ -960,7 +960,7 @@ fn link_library(name: str)
 }
 
 // The type that `tok` means in its module, or 0.
-fn type_code(tok: u64) -> u64
+pub fn type_code(tok: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Io, Out, Console }
 {
     let builtin = builtin_type(tok);
@@ -982,7 +982,7 @@ fn is_type_item(decl: u64) -> bool
 }
 
 // The rows of Types for the declared types have names only for diagnostics.
-fn builtin_type(tok: u64) -> u64
+pub fn builtin_type(tok: u64) -> u64
     uses { State, Tokens, Types }
 {
     let mut i: u64 = 0;
@@ -999,7 +999,7 @@ fn builtin_type(tok: u64) -> u64
     0
 }
 
-fn type_name(ty: u64) -> str
+pub fn type_name(ty: u64) -> str
     uses { Types }
 {
     let mut i: u64 = 0;
@@ -1049,34 +1049,34 @@ fn state_type(def: u64) -> u64 {
     4294967296 + def
 }
 
-fn state_def(ty: u64) -> u64 {
+pub fn state_def(ty: u64) -> u64 {
     ty - state_type(0)
 }
 
-fn secret_type(label: u64) -> u64 {
+pub fn secret_type(label: u64) -> u64 {
     8589934592 + label
 }
 
-fn is_secret_type(ty: u64) -> bool {
+pub fn is_secret_type(ty: u64) -> bool {
     ty >= secret_type(0) && ty < handler_type()
 }
 
-fn handler_type() -> u64 {
+pub fn handler_type() -> u64 {
     1152921504606846976
 }
 
-fn tainted_type(ty: u64) -> u64 {
+pub fn tainted_type(ty: u64) -> u64 {
     if ty == 7 {
         return 19;
     }
     2305843009213693952 + ty
 }
 
-fn is_tainted_type(ty: u64) -> bool {
+pub fn is_tainted_type(ty: u64) -> bool {
     ty == 19 || (ty >= 2305843009213693952 && !is_result_type(ty))
 }
 
-fn untainted(ty: u64) -> u64 {
+pub fn untainted(ty: u64) -> u64 {
     if ty == 19 {
         return 7;
     }
@@ -1101,29 +1101,29 @@ fn is_foreign_type(ty: u64) -> bool {
     ty == 2 || ty == 3 || ty == 4 || ty == 7 || ty == 17
 }
 
-fn is_state_type(ty: u64) -> bool {
+pub fn is_state_type(ty: u64) -> bool {
     ty >= state_type(0) && ty < secret_type(0)
 }
 
-fn is_key_type(ty: u64) -> bool {
+pub fn is_key_type(ty: u64) -> bool {
     ty >= 100 && ty < option_type(0) && ty % 2 == 0
 }
 
 // Two states of one family. The tag is that of a Result: 1 for the first state, 0 for the second.
-fn is_union_type(ty: u64) -> bool
+pub fn is_union_type(ty: u64) -> bool
     uses { AstNodes }
 {
     is_state_type(ty) && AstNodes[state_def(ty)].kind == 241
 }
 
 // A Result or a union: a tag and a payload for each of its two variants.
-fn is_variant_type(ty: u64) -> bool
+pub fn is_variant_type(ty: u64) -> bool
     uses { AstNodes }
 {
     is_result_type(ty) || is_union_type(ty)
 }
 
-fn variant_payload(ty: u64, index: u64) -> u64
+pub fn variant_payload(ty: u64, index: u64) -> u64
     uses { AstNodes }
 {
     if is_result_type(ty) {
@@ -1149,27 +1149,27 @@ fn union_type(tok: u64, first: u64, second: u64) -> u64
     state_type(new_node(241, tok, first, second, AstNodes[state_def(first)].c))
 }
 
-fn is_struct_type(ty: u64) -> bool {
+pub fn is_struct_type(ty: u64) -> bool {
     ty < option_type(0) && ty >= 101 && ty % 2 == 1
 }
 
-fn option_type(record: u64) -> u64 {
+pub fn option_type(record: u64) -> u64 {
     2147483648 + record
 }
 
-fn is_option_type(ty: u64) -> bool {
+pub fn is_option_type(ty: u64) -> bool {
     ty >= option_type(0) && ty < state_type(0)
 }
 
-fn option_payload(ty: u64) -> u64 {
+pub fn option_payload(ty: u64) -> u64 {
     ty - option_type(0)
 }
 
-fn is_result_type(ty: u64) -> bool {
+pub fn is_result_type(ty: u64) -> bool {
     ty >= 4611686018427387904
 }
 
-fn result_payload(ty: u64, index: u64) -> u64 {
+pub fn result_payload(ty: u64, index: u64) -> u64 {
     if index == 1 {
         return (ty - 4611686018427387904) / 2147483648;
     }
@@ -1189,7 +1189,7 @@ fn parse_result_payloads() -> u64
     ok
 }
 
-fn resolve_result(name: u64) -> u64
+pub fn resolve_result(name: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
 {
     let ok = type_code(name);
@@ -1203,11 +1203,11 @@ fn resolve_result(name: u64) -> u64
     4611686018427387904 + ok * 2147483648 + err
 }
 
-fn option_scalar(ty: u64) -> bool {
+pub fn option_scalar(ty: u64) -> bool {
     (ty >= 2 && ty <= 4) || ty == 7
 }
 
-fn resolve_option(name: u64) -> u64
+pub fn resolve_option(name: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
 {
     let ty = type_code(name);
@@ -1221,19 +1221,19 @@ fn struct_type(def: u64) -> u64 {
     101 + 2 * def
 }
 
-fn struct_def(ty: u64) -> u64 {
+pub fn struct_def(ty: u64) -> u64 {
     (ty - 101) / 2
 }
 
-fn is_enum_type(ty: u64) -> bool {
+pub fn is_enum_type(ty: u64) -> bool {
     ty >= 20 && ty < 100
 }
 
-fn enum_def(ty: u64) -> u64 {
+pub fn enum_def(ty: u64) -> u64 {
     ty - 19
 }
 
-fn resolve_state(name: u64, state: u64) -> u64
+pub fn resolve_state(name: u64, state: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
 {
     let ty = type_code(name);
@@ -1420,7 +1420,7 @@ fn parse_for() -> u64
 }
 
 // The operator of `+=` and the others.
-fn compound_operator(assign: u64) -> u64 {
+pub fn compound_operator(assign: u64) -> u64 {
     if assign >= 51 && assign <= 54 {
         return assign - 11;
     }
@@ -1585,7 +1585,7 @@ fn parse_other_arm(nid: u64) -> u64
 }
 
 // The name after `as` holds the whole Option. The checker permits only reads of its field.
-fn binds_option(nid: u64) -> bool
+pub fn binds_option(nid: u64) -> bool
     uses { State, Tokens, AstNodes }
 {
     AstNodes[nid].d != 0 && tok_is(AstNodes[nid].d - 1, "as")
@@ -1923,7 +1923,7 @@ fn parse_while(tok: u64) -> u64
 }
 
 // fn_ret is zero for nested blocks, otherwise the function result type.
-fn parse_block(fn_ret: u64) -> u64
+pub fn parse_block(fn_ret: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
 {
     enter(State[0].pos);
@@ -2042,7 +2042,7 @@ fn register_nominal_types(keyword: u64)
 }
 
 // What a state holds without a struct. A str has no meaning for the prover beyond its copies.
-fn is_state_scalar(ty: u64) -> bool {
+pub fn is_state_scalar(ty: u64) -> bool {
     ty == 2 || ty == 4 || is_key_type(ty)
 }
 
@@ -2182,14 +2182,14 @@ fn parse_variant_fields(def: u64)
     }
 }
 
-fn has_payloads(ty: u64) -> bool
+pub fn has_payloads(ty: u64) -> bool
     uses { AstNodes }
 {
     is_enum_type(ty) && AstNodes[enum_def(ty)].c == 1
 }
 
 // The struct with the fields of a variant, or 0.
-fn variant_fields(ty: u64, tag: u64) -> u64
+pub fn variant_fields(ty: u64, tag: u64) -> u64
     uses { AstNodes, Params }
 {
     Params[AstNodes[enum_def(ty)].a + tag].ty
@@ -2273,7 +2273,7 @@ fn parse_record(is_durable: bool)
 }
 
 // Adds a parameter or a column after `count` others.
-fn add_param(name: u64, ty: u64, count: u64)
+pub fn add_param(name: u64, ty: u64, count: u64)
     uses { State, LoadedMods, Tokens, Params, Io, Out, Console }
 {
     check_plain(name);
@@ -2357,7 +2357,7 @@ fn parse_vector_type() -> u64
 }
 
 // 93 for a Vec<u64> that `take` passes to the function, 4 for one that `mut` lends to it, else 0.
-fn vector_mode(param: u64) -> u64
+pub fn vector_mode(param: u64) -> u64
     uses { Tokens, Params }
 {
     let word = Tokens[Params[param].name_tok - 1].kind;
@@ -2368,7 +2368,7 @@ fn vector_mode(param: u64) -> u64
 }
 
 // True if the function can change a vector that it gets from its caller.
-fn has_changed_vector(head: u64) -> bool
+pub fn has_changed_vector(head: u64) -> bool
     uses { Tokens, Params }
 {
     let mut p = head;
@@ -2381,7 +2381,7 @@ fn has_changed_vector(head: u64) -> bool
     false
 }
 
-fn has_secret_param(head: u64) -> bool
+pub fn has_secret_param(head: u64) -> bool
     uses { Params }
 {
     let mut p = head;
@@ -2394,11 +2394,11 @@ fn has_secret_param(head: u64) -> bool
     false
 }
 
-fn contains_enum(ty: u64) -> bool {
+pub fn contains_enum(ty: u64) -> bool {
     is_enum_type(ty) || (is_result_type(ty) && is_enum_type(result_payload(ty, 2)))
 }
 
-fn has_enum_param(head: u64) -> bool
+pub fn has_enum_param(head: u64) -> bool
     uses { Params }
 {
     let mut p = head;
@@ -2427,7 +2427,7 @@ fn has_struct_signature(head: u64, ret: u64) -> bool
     false
 }
 
-fn has_param_type(head: u64, ty: u64) -> bool
+pub fn has_param_type(head: u64, ty: u64) -> bool
     uses { Params }
 {
     let mut p = head;
@@ -2895,7 +2895,7 @@ fn parse_extern(mi: u64)
     AstNodes[0].b = def;
 }
 
-fn parse_all()
+pub fn parse_all()
     uses { State, LoadedMods, Tokens, Imports, LibraryItems, Types, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, Io, Out, Console }
 {
     AstNodes.clear();

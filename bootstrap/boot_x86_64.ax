@@ -339,8 +339,8 @@ fn x64_text(text: str)
     uses { CodeBytes }
 {
     let mut i: u64 = 0;
-    while i < Str.len(text) {
-        put(Str.byte_at(text, i));
+    while i < text.len() {
+        put(text.byte_at_or(i, 0));
         i += 1;
     }
 }
@@ -357,7 +357,7 @@ fn x64_fault_stub(fault: u64)
     put3(72, 141, 53); // LEA RSI, [RIP + 19], which is the message
     x64_u32(19);
     put(186); // MOV EDX, len
-    x64_u32(Str.len(message));
+    x64_u32(message.len());
     put2(15, 5); // SYSCALL
     put(191); // MOV EDI, status
     x64_u32(fault_status(fault));
@@ -440,7 +440,7 @@ fn x64_code()
     }
 }
 
-fn emit_x86_64_elf() -> u64
+pub fn emit_x86_64_elf() -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, CodeBytes, FnOffsets, CallSites, Io, Out, Console }
 {
     x64_code();

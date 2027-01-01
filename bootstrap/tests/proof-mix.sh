@@ -53,8 +53,9 @@ verified() {
 }
 # Each edit breaks an example that must have a proof.
 edited() {
-    sed "$2" "examples/$1.ax" > "$out/edited.ax"
-    if cmp -s "examples/$1.ax" "$out/edited.ax"; then
+    sed -E -f bootstrap/tests/elements.sed "examples/$1.ax" > "$out/example.ax"
+    sed "$2" "$out/example.ax" > "$out/edited.ax"
+    if cmp -s "$out/example.ax" "$out/edited.ax"; then
         echo "no change: $2" >&2
         exit 1
     fi
@@ -71,11 +72,11 @@ copy='/^fn copy/,/^}/'
 edited vector_scans/scans "$copy s/while i < v.len() decreases { v.len() - i }/while i + 1 < v.len() decreases { v.len() - i }/"
 edited vector_scans/scans "$copy s/let mut i: u64 = 0/let mut i: u64 = 1/"
 edited vector_scans/scans "$copy s/r.len() == v.len()/r.len() + 1 == v.len()/"
-edited vector_scans/scans "$copy s/out.push(v.get(i))/out.push(i)/"
+edited vector_scans/scans "$copy s/out.push(v\[i\])/out.push(i)/"
 edited vector_scans/scans "$copy s/k >= v.len() ||/k > v.len() ||/"
 edited vector_scans/scans "$copy s/        i += 1;/        out.push(0); i += 1;/"
-edited vector_scans/scans "$copy s/        i += 1;/        if i == 3 { out.set(0, 9); } i += 1;/"
-edited vector_scans/scans '/^fn maximum/,/^}/ s/v.get(i) > best/v.get(i) < best/'
+edited vector_scans/scans "$copy s/        i += 1;/        if i == 3 { out[0] = 9; } i += 1;/"
+edited vector_scans/scans '/^fn maximum/,/^}/ s/v\[i\] > best/v[i] < best/'
 
 f='fn f(take v: Vec<u64>, n: u64) -> Vec<u64> requires { v.len() > 1 }'
 loop='let mut i: u64 = 0; while i < v.len()'
@@ -104,9 +105,9 @@ proved inner_keeps_outer "$f ensures |r| { r.get(0) == n } { v.set(0, n);
 
 # Equal keys keep their order, and the inner loop must repair what it changes.
 verified examples/insertion_check/stability.ax
-edited insertion_check/stability 's/v.get(j - 1) > v.get(j)/v.get(j - 1) >= v.get(j)/'
-edited insertion_check/stability '/v.set(j, t);/d'
-edited insertion_check/stability 's/v.set(j, t);/v.set(j, v.get(j - 1));/'
+edited insertion_check/stability 's/v\[j - 1\] > v\[j\]/v[j - 1] >= v[j]/'
+edited insertion_check/stability '/v\[j\] = t;/d'
+edited insertion_check/stability 's/v\[j\] = t;/v[j] = v[j - 1];/'
 edited insertion_check/stability 's/p = if p == j { j - 1 }/p = if p == j { j }/'
 edited insertion_check/stability 's/j <= i, i < v.len(), v.len() == old(v.len()),/j <= i, i < v.len(),/'
 edited insertion_check/stability 's/decreases { j }/decreases { i }/'
@@ -115,14 +116,14 @@ unproven popped "$f ensures |r| { r.len() > 1 } {
 # Both loops have no invariants in the source. The inner one moves a gap through the sorted part.
 verified examples/quantifiers/ordered_sort.ax
 order() { edited quantifiers/ordered_sort "$1"; }
-order 's/v.get(j - 1) > v.get(j)/v.get(j - 1) < v.get(j)/'
-order 's/while j > 0 \&\& v.get(j - 1) > v.get(j)/while j > 1 \&\& v.get(j - 1) > v.get(j)/'
+order 's/v\[j - 1\] > v\[j\]/v[j - 1] < v[j]/'
+order 's/while j > 0 \&\& v\[j - 1\] > v\[j\]/while j > 1 \&\& v[j - 1] > v[j]/'
 order 's/while i < v.len()/while i + 1 < v.len()/'
 order 's/r\[k - 1\] <= r\[k\]/r[k - 1] < r[k]/'
 order 's/r\[k - 1\] <= r\[k\]/r[k - 1] >= r[k]/'
 order 's/r.len() == old(v.len())/r.len() == old(v.len()) + 1/'
-order 's/v.set(j, t);/v.set(j, t + 0); v.set(0, t);/'
-order 's/        i += 1;/        v.set(0, 7); i += 1;/'
+order 's/v\[j\] = t;/v[j] = t + 0; v[0] = t;/'
+order 's/        i += 1;/        v[0] = 7; i += 1;/'
 order 's/        i += 1;/        v.push(0); i += 2;/'
 order 's/j -= 1;/j -= 1; if j == 3 { break; }/'
 order 's/let mut j = i;/let mut j = i \/ 2;/'
@@ -130,19 +131,19 @@ order 's/let mut j = i;/let mut j = i \/ 2;/'
 # The count of each element shows that a sort loses none.
 verified examples/quantifiers/permutation_sort.ax
 count() { edited quantifiers/permutation_sort "$1"; }
-count '/v.set(j, t);/d'
-count 's/v.set(j, t);/v.set(j, v.get(j - 1));/'
-count 's/v.set(j - 1, v.get(j));/v.set(j - 1, t);/'
+count '/v\[j\] = t;/d'
+count 's/v\[j\] = t;/v[j] = v[j - 1];/'
+count 's/v\[j - 1\] = v\[j\];/v[j - 1] = t;/'
 count 's/        i += 1;/        v.push(0); i += 2;/'
 count 's/r.filter(|x| x == key).count() ==/r.filter(|x| x != key).count() ==/'
 count 's/r.filter(|x| x == key).count() ==/1 + r.filter(|x| x == key).count() ==/'
-count 's/v.get(j - 1) > v.get(j)/v.get(j - 1) < v.get(j)/'
+count 's/v\[j - 1\] > v\[j\]/v[j - 1] < v[j]/'
 verified examples/stable_indices/argsort.ax
 index() { edited stable_indices/argsort "$1"; }
 index 's/let mut next: u64 = 0;/let mut next: u64 = 1;/'
 index 's/        ids.push(next);/        ids.push(0);/'
 index 's/        ids.push(next);/        ids.push(next); ids.push(next);/'
-index '/ids.set(j, t);/d'
+index '/ids\[j\] = t;/d'
 index 's/while next < v.len()/while next + 1 < v.len()/'
 index 's/if key < v.len() { 1 }/if key <= v.len() { 1 }/'
 index 's/ids\[j\] < ids\[j - 1\]))/ids[j] > ids[j - 1]))/'

@@ -14,7 +14,7 @@ import boot_lexer;
 // by find_item. The members of a type (methods, fields, variants) are not items.
 // ============================================================================
 
-fn move_token(from: u64, to: u64)
+pub fn move_token(from: u64, to: u64)
     uses { Tokens }
 {
     Tokens[to].kind = Tokens[from].kind;
@@ -26,7 +26,7 @@ fn move_token(from: u64, to: u64)
 }
 
 // The freed rows at the end repeat the end of the program.
-fn end_tokens(from: u64)
+pub fn end_tokens(from: u64)
     uses { Tokens }
 {
     let mut at = from;
@@ -42,7 +42,7 @@ fn module_of_prefix(tok: u64, prefix: str) -> u64
     uses { State, LoadedMods, Imports, Tokens, Io, Out, Console }
 {
     let mi = Tokens[tok].module_id;
-    if Str.eq_slice(State[0].text, LoadedMods[mi].name_start, LoadedMods[mi].name_len, prefix) {
+    if State[0].text.slice_eq(LoadedMods[mi].name_start, LoadedMods[mi].name_start + LoadedMods[mi].name_len, prefix) {
         return mi;
     }
     let mut i: u64 = 0;
@@ -58,7 +58,7 @@ fn module_of_prefix(tok: u64, prefix: str) -> u64
 
 // Makes one token of `a::b::name`. Its text is not that of any plain name, so only
 // find_item gives it a meaning. int_val is 1 + the module of the prefix.
-fn join_names()
+pub fn join_names()
     uses { State, LoadedMods, Imports, Tokens, Io, Out, Console }
 {
     let mut at: u64 = 0;
@@ -68,7 +68,7 @@ fn join_names()
         let mut prefix = "";
         while Tokens[i].kind == 20 && i + 2 < Tokens.len() && Tokens[i + 1].kind == 273 && Tokens[i + 2].kind == 20 {
             Out.reset();
-            if Str.len(prefix) > 0 {
+            if prefix.len() > 0 {
                 Out.str(prefix);
                 Out.str("::");
             }
@@ -78,7 +78,7 @@ fn join_names()
             Tokens[at].len = Tokens[i].start + Tokens[i].len - Tokens[at].start;
         }
         // The loader has read the path after `import`.
-        if Str.len(prefix) > 0 && Tokens[at - 1].kind != 11 {
+        if prefix.len() > 0 && Tokens[at - 1].kind != 11 {
             Tokens[at].int_val = 1 + module_of_prefix(at, prefix);
         }
         at += 1;
@@ -94,7 +94,7 @@ fn is_qualified(tok: u64) -> bool
 }
 
 // For the name in a declaration.
-fn check_plain(tok: u64)
+pub fn check_plain(tok: u64)
     uses { State, LoadedMods, Tokens, Io, Out, Console }
 {
     if is_qualified(tok) {
@@ -103,7 +103,7 @@ fn check_plain(tok: u64)
 }
 
 // Whether the last part of the name `tok` is the plain name `decl`.
-fn same_name(tok: u64, decl: u64) -> bool
+pub fn same_name(tok: u64, decl: u64) -> bool
     uses { State, Tokens }
 {
     if !is_qualified(tok) {
@@ -111,14 +111,14 @@ fn same_name(tok: u64, decl: u64) -> bool
     }
     let end = Tokens[tok].start + Tokens[tok].len;
     let mut start = end;
-    while is_ident_cont_byte(Str.byte_at(State[0].text, start - 1)) {
+    while is_ident_cont_byte(State[0].text.byte_at_or(start - 1, 0)) {
         start -= 1;
     }
-    Str.slice_eq(State[0].text, start, end - start, Tokens[decl].start, Tokens[decl].len)
+    State[0].text.slices_eq(start, end, Tokens[decl].start, Tokens[decl].start + Tokens[decl].len)
 }
 
 // The keyword of the item with the name `decl`. 180 is an external and 64 a generic function.
-fn item_kind(decl: u64) -> u64
+pub fn item_kind(decl: u64) -> u64
     uses { Tokens }
 {
     let keyword = Tokens[decl - 1].kind;
@@ -132,7 +132,7 @@ fn item_kind(decl: u64) -> u64
 }
 
 // The name token of the item of module `mi` with this name, or 0.
-fn item_in(mi: u64, tok: u64) -> u64
+pub fn item_in(mi: u64, tok: u64) -> u64
     uses { State, LoadedMods, Tokens }
 {
     let mut decl = LoadedMods[mi].items;
@@ -144,7 +144,7 @@ fn item_in(mi: u64, tok: u64) -> u64
 
 // Enters the items of all modules before the parser resolves a name. The parser
 // fills in `item` when it knows the row. Only tables have their rows from here.
-fn index_names()
+pub fn index_names()
     uses { State, LoadedMods, Tokens, Io, Out, Console }
 {
     let mut depth: u64 = 0;
@@ -193,7 +193,7 @@ fn is_hidden(decl: u64) -> bool
 // The name token of the item that `tok` means in its module, or 0. `mode`: 0 never
 // refuses, for the name of a new variable. 1 is a use. 2 is a name in `uses`, which
 // can be private, because a caller has to declare the effects of what it calls.
-fn find_item(tok: u64, mode: u64) -> u64
+pub fn find_item(tok: u64, mode: u64) -> u64
     uses { State, LoadedMods, Tokens, Io, Out, Console }
 {
     let mi = Tokens[tok].module_id;
@@ -250,7 +250,7 @@ fn find_item(tok: u64, mode: u64) -> u64
 }
 
 // The row of the item of this kind that `tok` means, or 0.
-fn item_of(tok: u64, kind: u64) -> u64
+pub fn item_of(tok: u64, kind: u64) -> u64
     uses { State, LoadedMods, Tokens, Io, Out, Console }
 {
     let decl = find_item(tok, 1);
@@ -261,7 +261,7 @@ fn item_of(tok: u64, kind: u64) -> u64
 }
 
 // The table that a name in `uses` means, or 0.
-fn effect_table(tok: u64) -> u64
+pub fn effect_table(tok: u64) -> u64
     uses { State, LoadedMods, Tokens, Io, Out, Console }
 {
     let decl = find_item(tok, 2);

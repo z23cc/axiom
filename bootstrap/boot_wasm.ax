@@ -14,7 +14,7 @@ fn put_uleb(value: u64)
     let mut v = value;
     while v >= 128 {
         put(v % 128 + 128);
-        v = v / 128;
+        v /= 128;
     }
     put(v);
 }
@@ -23,7 +23,7 @@ fn uleb_len(value: u64) -> u64 {
     let mut n: u64 = 1;
     let mut v = value;
     while v >= 128 {
-        v = v / 128;
+        v /= 128;
         n += 1;
     }
     n
@@ -39,7 +39,7 @@ fn wasm_const(value: u64)
         let mut i: u64 = 0;
         while i < 9 {
             put(v % 128 + 128);
-            v = v / 128;
+            v /= 128;
             i += 1;
         }
         put(127);
@@ -47,7 +47,7 @@ fn wasm_const(value: u64)
     }
     while v >= 64 {
         put(v % 128 + 128);
-        v = v / 128;
+        v /= 128;
     }
     put(v);
 }
@@ -58,7 +58,7 @@ fn out_uleb(value: u64)
     let mut v = value;
     while v >= 128 {
         Out.byte(v % 128 + 128);
-        v = v / 128;
+        v /= 128;
     }
     Out.byte(v);
 }
@@ -290,14 +290,14 @@ fn put_export(fi: u64)
     put_uleb(len);
     let mut i: u64 = 0;
     while i < len {
-        put(Str.byte_at(State[0].text, start + i));
+        put(State[0].text.byte_at_or(start + i, 0));
         i += 1;
     }
     put(0);
     put_uleb(fi);
 }
 
-fn emit_wasm_binary() -> u64
+pub fn emit_wasm_binary() -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, FnOffsets, CodeBytes, Io, Out, Console }
 {
     let fn_count = concrete_count();
