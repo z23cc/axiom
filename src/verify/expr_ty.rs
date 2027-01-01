@@ -619,6 +619,21 @@ impl DeclaredTypes {
         })
     }
 
+    /// Whether `ty` is a container that `clone` can copy: no element or value owns something itself.
+    pub(crate) fn can_clone(&self, ty: &TypeExpr) -> bool {
+        let TypeExpr::Named(name) = self.resolve(ty) else {
+            return false;
+        };
+        if !matches!(base_name(name), "Vec" | "Map" | "StrBuf") {
+            return false;
+        }
+        let part = vec_elem_ty(name).or_else(|| parse_map_kv_tys(name).map(|(_, value)| value));
+        let owns = |part: &TypeExpr| matches!(self.resolve(part), TypeExpr::Named(n) if crate::opt::drop_pass::is_container(n));
+        part.is_none_or(|part| {
+            !self.has_part(&part, &owns) && !self.has_custom_drop_outside_containers(&part)
+        })
+    }
+
     /// `ty` without the name of any alias, also in its type arguments.
     pub(crate) fn without_aliases(&self, ty: &TypeExpr) -> TypeExpr {
         self.aliases.expand(ty)
@@ -1572,6 +1587,9 @@ impl<'e> Typer<'_, 'e> {
             types.pipeline_method_elem(resolved, receiver, method, &|name| self.var(name))
         {
             return self.pipeline_method(elem, method, args);
+        }
+        if method == "clone" && types.can_clone(&ty) {
+            return Some(ty);
         }
         if let TypeExpr::Named(owner) = resolved
             && let Some(ret) = lowered_method_ty(owner, method)

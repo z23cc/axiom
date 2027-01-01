@@ -113,6 +113,13 @@ impl Checker<'_> {
         sym: &str,
         span: Span,
     ) -> TypeExpr {
+        if method == "clone" && ["Vec", "Map"].contains(&owner.split('<').next().unwrap_or(owner)) {
+            let message =
+                format!("cannot clone {owner}: each of its elements has an owner of its own");
+            let advice = "build the copy in a loop that makes each new element".into();
+            self.error("CLONE_OWNED_ELEMENT", sym, span, message, vec![advice]);
+            return TypeExpr::Unit;
+        }
         let checked = method.strip_suffix("_unchecked");
         let advice = match checked.filter(|name| container_method_ty(owner, name).is_some()) {
             Some(checked) => vec![format!(
@@ -196,6 +203,11 @@ impl Checker<'_> {
     ) -> TypeExpr {
         if let Some(block) = expr.array_block() {
             return self.check_value_block(block, f, active_tier, &mut env.clone(), expected);
+        }
+        if let Some(value) = expr.taken() {
+            let ty = self.check_expr(value, f, active_tier, env, expected, in_contract);
+            self.take_operand(value, &ty, Goes::To("via `take`"), f, env);
+            return ty;
         }
         match expr {
             Expr::IntLit(v, span) => {

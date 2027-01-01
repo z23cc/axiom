@@ -401,7 +401,10 @@ fn an_element_has_the_type_that_the_program_declares() {
         (format!("{byte_map} let w = m[1]; w[0]"), "44"),
         (format!("{byte_map} let w = m.get(1); w[0]"), "44"),
         (format!("{byte_map} let w = m.get_or(1, [7]); w[0]"), "44"),
-        (format!("{byte_map} let w = m.get_or(2, [298 + 1]); w[0]"), "43"),
+        (
+            format!("{byte_map} let w = m.get_or(2, [298 + 1]); w[0]"),
+            "43",
+        ),
         (
             format!("{signed_map} let w = m[1]; {}", below("w[0] - 5")),
             "1",

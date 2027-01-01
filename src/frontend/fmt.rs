@@ -949,6 +949,9 @@ fn expr_at(e: &Expr, level: usize) -> String {
                 a.join(", ")
             )
         }
+        Expr::IfExpr { .. } if e.taken().is_some() => {
+            format!("take {}", expr_at(e.taken().unwrap(), level))
+        }
         Expr::IfExpr {
             cond,
             then_blk,

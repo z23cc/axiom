@@ -225,6 +225,64 @@ fn __axiom_map_get_opt<K, V>(items: Map<K, V>, key: K) -> Option<V> {
     }
 }
 
+/// Implements `clone` for vectors. The copy has storage of its own, so a change of one does not reach the other.
+/// An element that owns memory itself has a single owner, so a vector of these has no `clone`.
+///
+/// ```axiom
+/// let scores = [12, 15];
+/// let mut more = scores.clone();
+/// more.push(18);
+/// assert_eq(scores.len(), 2);
+/// assert_eq(more.len(), 3);
+/// ```
+fn __axiom_vec_clone<C, T>(items: C) -> C
+    ensures |r| { r.len() == items.len() }
+{
+    let mut copy: C = [];
+    copy.reserve(items.len());
+    let mut i: u64 = 0;
+    while i < items.len()
+        invariant { i <= items.len(), copy.len() == i }
+    {
+        copy.push(items.get(i));
+        i = i + 1;
+    }
+    copy
+}
+
+/// Implements `Map.clone`. The copy has the same entries in the same order, and storage of its own.
+///
+/// ```axiom
+/// let mut stock = Map<u64, u64>.new();
+/// stock.set(7, 3);
+/// let mut later = stock.clone();
+/// later.set(7, 0);
+/// assert_eq(stock.get(7), 3);
+/// ```
+fn __axiom_map_clone<K, V>(items: Map<K, V>) -> Map<K, V> {
+    let mut copy = Map<K, V>.new();
+    copy.reserve(items.len());
+    for key in items.keys() {
+        copy.set(key, items.get(key));
+    }
+    copy
+}
+
+/// Implements `StrBuf.clone`. The copy has the same text, and storage of its own.
+///
+/// ```axiom
+/// let mut line = StrBuf.new();
+/// line.push_str("ab");
+/// let mut next = line.clone();
+/// next.push_str("c");
+/// assert_eq(line.len(), 2);
+/// ```
+fn __axiom_strbuf_clone<C>(items: C) -> StrBuf {
+    let mut copy = StrBuf.with_capacity(items.len());
+    copy.push_str(items.as_str());
+    copy
+}
+
 /// Implements `Str.find_byte_opt`. Searches from `start` inclusive and returns the first matching byte offset or `None`.
 ///
 /// ```axiom

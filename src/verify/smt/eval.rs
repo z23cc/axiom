@@ -2264,6 +2264,10 @@ impl<'a> SmtBuilder<'a> {
                 else_blk,
                 ..
             } => {
+                // Nobody reads the old name after a `take`, so the value has one name again.
+                if let Some(value) = expr.taken() {
+                    return self.eval_expr(value, state, initial);
+                }
                 if matches!(**cond, Expr::BoolLit(true, _)) {
                     let ty = self.types.expr_ty(expr, &state.var_tys());
                     let v = self.eval_block(then_blk, state, initial)?;

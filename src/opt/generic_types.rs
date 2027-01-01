@@ -29,6 +29,10 @@ pub fn has_generic_adts(m: &Module) -> bool {
         Item::Struct(s) => !s.type_params.is_empty(),
         Item::Typestate(ts) => !ts.type_params.is_empty(),
         Item::Impl(im) => !im.type_params.is_empty(),
+        // The library function for a method of a container, such as `clone`.
+        Item::Fn(f) => {
+            !f.type_params.is_empty() && f.origin_module.as_deref() == Some("<stdlib>/std_result")
+        }
         _ => false,
     })
 }
