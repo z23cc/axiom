@@ -1,4 +1,4 @@
-use crate::ast::Span;
+use crate::ast::{BinOp, Span};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
@@ -84,9 +84,8 @@ pub enum TokenKind {
     Eq,
     PlusEq,
     MinusEq,
-    StarEq,
-    SlashEq,
-    PlusPctEq,
+    /// Every other compound assignment, such as `*=`.
+    OpEq(BinOp),
     EqEq,
     BangEq,
     Lt,
@@ -464,12 +463,20 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
             continue;
         }
 
-        // Three-character operators (`+%=`, `..=`)
-        if ch == '+' && i + 2 < len && bytes[i + 1] == b'%' && bytes[i + 2] == b'=' {
+        // Three-character operators
+        let wide = match bytes.get(i..i + 3) {
+            Some(b"+%=") => Some(BinOp::WrapAdd),
+            Some(b"-%=") => Some(BinOp::WrapSub),
+            Some(b"*%=") => Some(BinOp::WrapMul),
+            Some(b"<<=") => Some(BinOp::Shl),
+            Some(b">>=") => Some(BinOp::Shr),
+            _ => None,
+        };
+        if let Some(op) = wide {
             i += 3;
             col += 3;
             tokens.push(Token {
-                kind: TokenKind::PlusPctEq,
+                kind: TokenKind::OpEq(op),
                 span: Span {
                     line: start_line,
                     col: start_col,
@@ -530,8 +537,12 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
             ('|', Some('|')) => Some(TokenKind::OrOr),
             ('+', Some('=')) => Some(TokenKind::PlusEq),
             ('-', Some('=')) => Some(TokenKind::MinusEq),
-            ('*', Some('=')) => Some(TokenKind::StarEq),
-            ('/', Some('=')) => Some(TokenKind::SlashEq),
+            ('*', Some('=')) => Some(TokenKind::OpEq(BinOp::Mul)),
+            ('/', Some('=')) => Some(TokenKind::OpEq(BinOp::Div)),
+            ('%', Some('=')) => Some(TokenKind::OpEq(BinOp::Mod)),
+            ('&', Some('=')) => Some(TokenKind::OpEq(BinOp::BitAnd)),
+            ('|', Some('=')) => Some(TokenKind::OpEq(BinOp::BitOr)),
+            ('^', Some('=')) => Some(TokenKind::OpEq(BinOp::BitXor)),
             ('+', Some('%')) => Some(TokenKind::PlusPct),
             ('-', Some('%')) => Some(TokenKind::MinusPct),
             ('*', Some('%')) => Some(TokenKind::StarPct),

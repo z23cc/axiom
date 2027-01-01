@@ -300,7 +300,7 @@ reject take_lent 'fn f(mut v: Vec<u64>) -> u64 { eat(take v) }' 3 'cannot move t
 reject return_borrowed 'fn f(v: Vec<u64>) -> Vec<u64> { v }' 3 'cannot move the borrowed parameter' MVS_BORROW_ESCAPE_RETURN
 reject return_lent 'fn f(mut v: Vec<u64>) -> Vec<u64> { return v; }' 3 'cannot move the borrowed parameter' MVS_BORROW_ESCAPE_RETURN
 reject scalar_mut 'fn f(mut n: u64) { n += 1; }' 2 'only Vec<u64> parameters may be `mut`' accepted
-reject outer_arena 'fn f() { let mut v = [1]; arena { let _n = grow(mut v, 1); } }' 3 'outside of the `arena`' accepted
+reject outer_arena 'fn f() { let mut v = [1]; arena { let _n = eat(take v); } }' 3 'outside of the `arena`' accepted
 
 cat "$out/common" - > "$out/backend.ax" <<'AX'
 fn main() -> u64 { eat(take same(take [1])) }

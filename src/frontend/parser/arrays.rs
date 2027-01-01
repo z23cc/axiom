@@ -479,21 +479,15 @@ impl Lower<'_> {
                 ..
             } if method == "$index" => {
                 self.expr(receiver, None)?;
-                let ty = self.ty(receiver);
-                // An imported call may have no signature until workspace linking.
-                if ty.is_none() && self.pending_imports {
-                    return Ok(());
-                }
-                let Some((n, _)) = ty
-                    .as_ref()
-                    .and_then(|t| shape(&self.types.without_aliases(t)))
-                else {
-                    return Err(ParseError {
-                        message: "expected a fixed array".into(),
-                        span,
-                    });
-                };
                 self.expr(&mut args[0].expr, None)?;
+                // `opt::shorthand` has the other containers. An imported call may have no signature
+                // until workspace linking.
+                let Some((n, _)) = self
+                    .ty(receiver)
+                    .and_then(|t| shape(&self.types.without_aliases(&t)))
+                else {
+                    return Ok(());
+                };
                 *e = self.read(
                     std::mem::replace(&mut **receiver, Expr::UnitLit(span)),
                     &args[0].expr,

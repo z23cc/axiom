@@ -303,7 +303,7 @@ for result in n 0; do
     status=0
     "$compiler" --verify-only "$dir/proof.ax" > "$dir/log" 2>&1 || status=$?
     expected=5
-    text='UNPROVEN `count`: the inferred loop invariants do not imply it'
+    text='the inferred loop invariants do not imply it, write the `for` as a `while` with an `invariant`'
     if [ "$result" = n ]; then
         expected=0
         text='PROVEN functions: 1'
