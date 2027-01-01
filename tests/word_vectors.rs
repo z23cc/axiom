@@ -47,7 +47,7 @@ fn word_methods_preserve_elements() {
         );
         if ty.starts_with("Key") {
             let test = format!(
-                "module m table Row {{ x: u64 }} fn keys(a: Key<Row>, b: Key<Row>) -> u64 {body}"
+                "module m table Row {{ x: u64 }} pub fn keys(a: Key<Row>, b: Key<Row>) -> u64 {body}"
             );
             let main = "fn main() -> u64 uses { Row } { let a = Row.insert(9); let b = Row.insert(2); keys(a, b) }";
             engines::runs(&format!("{test} {main}"), engines::ALL, "1");
