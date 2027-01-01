@@ -646,7 +646,13 @@ fn items_alone(module: &Module) -> Module {
             Item::Struct(s) => s.origin_module = None,
             Item::Test(t) => t.origin_module = None,
             Item::Table(t) => t.declared = t.name.clone(),
-            Item::Impl(im) => im.methods.iter_mut().for_each(|f| f.origin_module = None),
+            Item::Impl(im) => {
+                for f in &mut im.methods {
+                    f.origin_module = None;
+                    // That of the trait, which the joined program does not print either.
+                    f.is_priv &= im.trait_name.is_empty();
+                }
+            }
             Item::Fn(f) => (f.origin_module, f.is_priv) = (None, false),
             Item::ExternFn(f) => {
                 (f.origin_module, f.is_priv) = (None, false);
