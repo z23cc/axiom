@@ -357,8 +357,11 @@ As in `axiom check`, the preconditions of calls in a test are not proved.
 
 Treat `seed/axiomc.ll` as executable input. Review its source revision before
 running it. The checksum detects accidental changes but does not authenticate
-the repository. This initial seed was emitted from revision
-`b830ffa6932952415adf2f09fbd79c02d44c4584` on macOS arm64.
+the repository. This seed was emitted from revision
+`32baeddc8ba0c2a018910d2623b454ee235a6b4c` on macOS arm64. It is the first one
+that accepts the methods of text, `v[i] = x`, `take`, `clone` and `pub`. The
+seed before it, from `b830ffa6932952415adf2f09fbd79c02d44c4584`, compiles that
+revision to the same bytes.
 To reproduce it independently, use a clean checkout of that revision and
 run the following commands. Compare the resulting file with the seed in
 the current checkout using `cmp`.
