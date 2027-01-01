@@ -250,7 +250,7 @@ fn program(op: &Op) -> String {
             "u64" | "K" | "V" | "Row..." | "..." => "0",
             "i64" => "-1",
             // `split` and `replace` need a text to look for.
-            "str" if op.owner == "Str" => "\"a\"",
+            "str" if matches!(op.owner, "Str" | "str") => "\"a\"",
             "str" => "\"\"",
             "f64" => "0.0",
             "A" => "0",
@@ -264,6 +264,9 @@ fn program(op: &Op) -> String {
             "Fn" => match op.name {
                 "map" => "|x| x",
                 "fold" => "|a, x| a + x",
+                _ if op.owner == "Vec<str>" => "|x| x == \"\"",
+                _ if matches!(op.owner, "Vec<f64>" | "Vec<f32>") => "|x| x == 0.0",
+                _ if op.owner == "Vec<T>" => "|x| x.value == 0",
                 _ => "|x| x == 0",
             },
             ty => panic!("missing argument for {ty}"),
