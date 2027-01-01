@@ -248,4 +248,153 @@ reject old_result 'fn f(x: u64) -> u64 ensures |r| { old(r) == x } { x }' 3 'did
 reject old_requires 'fn f(x: u64) -> u64 requires { old(x) == x } { x }' 2 '`old` outside of `ensures`'
 reject brace 'fn f() -> str { f"a}" }' 2 'unmatched `}`' 1 'unmatched'
 
+# The original files: settle has a proof, and the calls of it keep their runtime check.
+for name in billing_proven billing_fullstack; do
+    run "examples/billing/$name.ax" "$name"
+    grep -q 'PROVEN functions: 1$' "$out/$name.log"
+done
+expect 5 'UNPROVEN `requires` of `settle`' "$compiler" --verify-only examples/billing/billing_proven.ax
+
+# $1 is the source, $2 the exact diagnostic. Stage-0 must find a counterexample too.
+unproved() {
+    expect 5 "$2" "$compiler" --llvm "$1" "$out/unproved.ll"
+    test ! -e "$out/unproved.ll"
+    if [ -n "${AXIOM:-}" ]; then
+        expect 2 'Proof Failed' "$AXIOM" check "$1"
+    fi
+}
+
+# Clock and AuditLog give arbitrary values, so the report of a counterexample names calls. An
+# unsupported construct has another text, and cannot pass for a counterexample here.
+counterexample='the contracts of the functions that it calls do not imply it'
+unproved examples/billing/billing_buggy_overflow.ax "UNPROVEN \`settle_unsafe\`: $counterexample"
+
+# Each program is the proved one with one change.
+mutate() {
+    sed "$2" examples/billing/billing_proven.ax > "$out/$1.ax"
+    if cmp -s "$out/$1.ax" examples/billing/billing_proven.ax; then
+        echo "$1: the change does not apply" >&2
+        exit 1
+    fi
+}
+broken() {
+    mutate "$1" "$2"
+    unproved "$out/$1.ax" "UNPROVEN \`settle\`: $counterexample"
+}
+broken same_keys '/p\.from != p\.to,/d'
+broken no_balance_guard 's/if Accounts\[p\.from\]\.balance < p\.amount/if Accounts[p.from].balance == 0/'
+broken no_overflow_guard 's/> 18446744073709551615 - p\.amount/== 18446744073709551615/'
+broken late_guard 's/balance > 18446744073709551615 - p\.amount/balance > 18446744073709551615 - p.amount + 1/'
+broken no_row '/p\.to < Accounts\.len(),/d'
+broken early_write 's/^        return new Payment\.Rejected { reason: "balance/        Accounts[p.from].balance -= 1;&/'
+broken early_move 's/^        return new Payment\.Rejected { reason: "balance/        Accounts[p.from].balance -= 1; Accounts[p.to].balance += 1;&/'
+broken lost_money 's/balance += p\.amount/balance += 0/'
+broken wrong_row 's/Accounts\[p\.to\]\.balance += p\.amount/Accounts[p.from].balance += p.amount/'
+broken overwritten 's/^    let ts = /    Accounts[p.to].balance = p.amount;&/'
+broken swapped_arms 's/Payment\.Settled => /Payment.X => /; s/Payment\.Rejected => /Payment.Settled => /; s/Payment\.X => /Payment.Rejected => /'
+broken wrong_state 's/new Payment\.Rejected { reason: "insufficient_funds" }/new Payment.Settled { receipt: 0 }/'
+broken wrong_amount 's/- p\.amount,$/- (p.amount - 1),/'
+broken no_old 's/== old(Accounts\[p\.from\]\.balance) - p\.amount/== Accounts[p.from].balance -% p.amount/'
+
+# The same change in another place keeps the proof, so the diagnostics above have a cause.
+proved() {
+    "$compiler" --llvm "$1" "$out/proved.ll" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
+    grep -q "PROVEN functions: $2\$" "$out/log" || { cat "$out/log" >&2; exit 1; }
+    rm "$out/proved.ll"
+    if [ -n "${AXIOM:-}" ]; then
+        expect 0 'Proven (SMT_T1)' "$AXIOM" check "$1"
+        if grep -q 'Proof Failed' "$out/log"; then
+            cat "$out/log" >&2
+            exit 1
+        fi
+    fi
+}
+mutate move_back 's/^        return new Payment\.Rejected { reason: "balance/        Accounts[p.from].balance -= 1; Accounts[p.from].balance += 1;&/'
+proved "$out/move_back.ax" 1
+mutate other_arm_order '/Payment\.Settled => /{h;d;}; /Payment\.Rejected => Accounts/G'
+proved "$out/other_arm_order.ax" 1
+
+cat > "$out/table" <<'AX'
+module columns
+table T { n: u64, next: Key<T>, open: bool }
+typestate S { A { k: Key<T>, n: u64 }, B { k: Key<T>, n: u64 }, C { why: str } }
+fn main() -> u64 { 0 }
+AX
+AX='uses { T } requires { a < T.len(), b < T.len() }'
+K='a: Key<T>, b: Key<T>'
+column() { { cat "$out/table"; echo "$2"; } > "$out/$1.ax"; }
+counter() { column "$1" "$2"; unproved "$out/$1.ax" 'Z3 Proof FAILED (counterexample found)'; }
+holds() { column "$1" "$2"; proved "$out/$1.ax" 1; }
+# The reasons of these are limits of the model, with a program that holds in Stage-0 or not.
+unmodeled() { column "$1" "$2"; expect 5 "$3" "$compiler" --verify-only "$out/$1.ax"; }
+
+# Equal keys name one cell. The last write wins, and other columns and rows keep their values.
+holds alias_ok "fn f($K) $AX ensures { T[a].n == 2, T[b].n == 2 || a != b } { T[b].n = 1; T[a].n = 2; }"
+counter alias "fn f($K) $AX ensures { T[a].n == 1 } { T[a].n = 1; T[b].n = 2; }"
+counter alias_sum "fn f($K) $AX ensures { T[a].n == old(T[a].n) +% 1 } { T[a].n +%= 1; T[b].n +%= 1; }"
+holds frame_ok "fn f($K) $AX ensures { T[b].next == old(T[b].next), a == b || T[b].n == old(T[b].n) } { T[a].n = 0; }"
+counter frame "fn f($K) $AX ensures { T[b].n == old(T[b].n) } { T[a].n = 0; }"
+holds key_value "fn f($K) -> Key<T> $AX ensures |r| { r == b, T[a].next == b } { T[a].next = b; T[a].next }"
+counter key_other "fn f($K) -> Key<T> $AX ensures |r| { r == a } { T[a].next = b; T[a].next }"
+
+# Arithmetic of a write, and the row of each read, write and contract.
+holds bounds_ok "fn f($K) $AX ensures { T[a].n <= 9 } { if T[a].n > 9 { T[a].n -= T[a].n - 9; } }"
+counter add_overflow "fn f($K) $AX ensures { T[a].n >= old(T[a].n) } { T[a].n += 1; }"
+counter sub_underflow "fn f($K) $AX ensures { true } { T[a].n -= 1; }"
+counter wrapped "fn f($K) $AX ensures { T[a].n > 0 } { T[a].n +%= 1; }"
+counter write_row "fn f(k: Key<T>) uses { T } ensures { true } { T[k].n = 1; }"
+counter read_row "fn f(k: Key<T>) -> u64 uses { T } ensures |r| { true } { T[k].n }"
+counter second_row "fn f($K) -> u64 $AX ensures |r| { true } { T[T[a].next].n }"
+counter ensures_row "fn f(k: Key<T>) uses { T } ensures { T[k].n == old(T[k].n) } { }"
+
+# The old value is that of the start, not of the last write or of the return.
+holds old_ok "fn f($K) -> u64 $AX ensures |r| { r == old(T[a].n), T[a].n == 2 } { let x = T[a].n; T[a].n = 1; T[a].n = 2; x }"
+counter old_last "fn f($K) -> u64 $AX ensures |r| { r == old(T[a].n) } { T[a].n = 1; let x = T[a].n; T[a].n = 2; x }"
+counter old_row "fn f($K) $AX ensures { T[old(T[a].next)].n == 1 } { T[a].next = b; T[b].n = 1; }"
+
+# Writes on one path only, and a return between two writes.
+holds paths_ok "fn f($K) -> u64 $AX ensures |r| { T[a].n == r } { if a == b { T[a].n = 5; return 5; } T[a].n = 6; 6 }"
+counter path_else "fn f($K) $AX ensures { T[a].n == 1 } { if a == b { T[a].n = 1; } }"
+counter path_return "fn f($K) $AX ensures { T[a].n == 2 } { T[a].n = 1; if a != b { return; } T[a].n = 2; }"
+
+# Each state of a union carries its own fields.
+holds union_ok "fn f($K) -> S<B> | S<C> $AX ensures |r| { match r { S.C => T[a].n == 0, S.B as x => x.k == a }, match r { S.C => T[a].n == 0, S.B as x => x.n == T[a].n } }
+    { if T[a].n == 0 { return new S.C { why: \"none\" }; } new S.B { n: T[a].n, k: a } }"
+counter union_field "fn f($K) -> S<B> | S<C> $AX ensures |r| { match r { S.B as x => x.k == a, S.C => true } } { new S.B { n: 0, k: b } }"
+counter union_tag "fn f($K) -> S<B> | S<C> $AX ensures |r| { match r { S.B => T[a].n > 0, S.C => true } } { new S.B { n: 0, k: b } }"
+
+# A caller gets what the contract says of the state and the key, and no more. Stage-0 has no answer
+# for these callers, as it cannot translate such a contract at a call. In calls_ok, C needs n > n.
+G='fn g(take s: S<A>, cap: u64) -> S<B> | S<C>
+    ensures |r| { match r { S.B as x => x.n == s.n, S.C => s.n > cap }, match r { S.B as x => x.k == s.k, S.C => true } }
+{ if s.n > cap { return new S.C { why: "no" }; } new S.B { k: s.k, n: s.n } }
+fn first(a: Key<T>, b: Key<T>) -> Key<T> ensures |r| { r == a } { a }'
+calls() { column "$1" "$G
+fn f(k: Key<T>, j: Key<T>, n: u64) -> Key<T> ensures |r| { r == k } {
+    let s = new S.A { k: $2, n: $3 };
+    let r = g(take s, n);
+    match r { S.C => j, S.B as x => $4 }
+}"; }
+calls calls_ok k n 'first(x.k, j)'
+expect 0 'PROVEN functions: 3' "$compiler" --verify-only "$out/calls_ok.ax"
+calls calls_state k 9 'first(x.k, j)'
+calls calls_field j n 'first(x.k, j)'
+calls calls_key k n 'first(j, x.k)'
+for name in calls_state calls_field calls_key; do
+    expect 5 "UNPROVEN \`f\`: $counterexample" "$compiler" --verify-only "$out/$name.ax"
+done
+
+# No fact about a column survives a loop, and what changes the number of rows has no model.
+unmodeled loop "fn f($K) $AX ensures { T[a].n == 1 } { T[a].n = 1; let mut i: u64 = 0;
+    while i < 1 invariant { i <= 1 } { T[b].n = 2; i += 1; } }" 'cannot use a loop in a function that writes to a table'
+unmodeled insert "fn f($K) $AX ensures { T.len() == old(T.len()) } { let _k = T.insert(1, a, true); }" 'cannot use a method call'
+unmodeled clear "fn f($K) $AX ensures { T.len() == old(T.len()) } { T.clear(); }" 'cannot use a method call'
+unmodeled bool_column "fn f($K) -> bool $AX ensures |r| { r == T[a].open } { T[a].open }" 'cannot use a table column'
+unmodeled product "fn f($K) $AX ensures { true } { T[a].n *= 2; }" 'cannot use an assignment to a table column'
+unmodeled callee "fn g($K) uses { T } { T[b].n = 2; }
+    fn f($K) $AX ensures { T[a].n == 1 } { T[a].n = 1; g(a, b); }" 'calls a function with effects'
+unmodeled unsafe_requires 'fn f(k: Key<T>) -> u64 uses { T } requires { T[k].n > 0 } ensures |r| { r > 0 } { T[k].n }' 'unsafe `requires`'
+unmodeled no_input "fn f(k: Key<T>) -> u64 uses { T } requires { k < T.len(), T[k].n > 0, T[k].n == 0 } ensures |r| { r > 0 } { 0 }" \
+    'no input satisfies `requires`'
+
 echo 'PASS billing tables, keys, secrets, state unions and client code'

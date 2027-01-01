@@ -1375,7 +1375,7 @@ fn arm_type(ty: u64) -> bool
     uses { AstNodes }
 {
     !owns_buffer(ty) && ((ty >= 1 && ty <= 4) || ty == 7 || ty == 8 || is_enum_type(ty) || is_struct_type(ty)
-        || is_option_type(ty) || is_result_type(ty))
+        || is_option_type(ty) || is_result_type(ty) || is_key_type(ty))
 }
 
 fn check_arm_type(value: u64, ty: u64)
