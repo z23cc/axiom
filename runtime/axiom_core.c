@@ -3246,9 +3246,15 @@ uint64_t axiom_io_argc(void) {
     return (uint64_t)g_axiom_argc;
 }
 
-const char* axiom_io_arg(uint64_t idx) {
-    if (g_axiom_argv == NULL || idx >= (uint64_t)g_axiom_argc) return "";
+// The argument, or NULL if there are not that many.
+const char* axiom_io_try_arg(uint64_t idx) {
+    if (g_axiom_argv == NULL || idx >= (uint64_t)g_axiom_argc) return NULL;
     return g_axiom_argv[idx];
+}
+
+const char* axiom_io_arg(uint64_t idx) {
+    const char* text = axiom_io_try_arg(idx);
+    return text ? text : "";
 }
 
 const char* axiom_io_env(const char* name) {
@@ -3262,6 +3268,10 @@ void* ax_found_text(const char* text) {
     void* out = axiom_vec_new();
     if (text) axiom_vec_push(out, (uint64_t)(uintptr_t)text);
     return out;
+}
+
+void* axiom_io_find_arg(uint64_t idx) {
+    return ax_found_text(axiom_io_try_arg(idx));
 }
 
 // The value of a variable, if there is one.
@@ -3285,20 +3295,35 @@ static inline size_t ax_strlen_fast(const char* s) {
     return len;
 }
 
-const char* axiom_io_read_file(const char* path) {
-    if (!path) return "";
+// The text of a file, or NULL if it cannot be read.
+const char* axiom_io_try_read_file(const char* path) {
+    if (!path) return NULL;
     FILE* f = fopen(path, "rb");
-    if (!f) return "";
+    if (!f) return NULL;
+    struct stat info;
+    // A folder opens, and has a size too.
+    if (fstat(fileno(f), &info) != 0 || S_ISDIR(info.st_mode)) { fclose(f); return NULL; }
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (sz < 0) { fclose(f); return ""; }
+    if (sz < 0) { fclose(f); return NULL; }
     char* buf = (char*)malloc((size_t)sz + 1);
-    if (!buf) { fclose(f); return ""; }
+    if (!buf) { fclose(f); return NULL; }
     size_t n = fread(buf, 1, (size_t)sz, f);
+    int failed = ferror(f);
     fclose(f);
+    if (failed) { free(buf); return NULL; }
     ax_str_len_insert(ax_str_len(), buf, n);
     return ax_str_made(buf, n);
+}
+
+void* axiom_io_find_file(const char* path) {
+    return ax_found_text(axiom_io_try_read_file(path));
+}
+
+const char* axiom_io_read_file(const char* path) {
+    const char* text = axiom_io_try_read_file(path);
+    return text ? text : "";
 }
 
 // These two run for every character of a scan. They do the rest in a tail call, which spares them a
