@@ -38,6 +38,79 @@ fn take_gives_the_container_a_new_owner() {
 }
 
 #[test]
+fn an_immutable_name_does_not_change_at_any_depth() {
+    let items = "struct B { v: Vec<Vec<u64>> }
+        struct C { v: Vec<u64> }
+        struct L<T> { items: Vec<T> }
+        impl L<Vec<u64>> { fn grow(mut self) { self.items[0].push(1); } }
+        fn add(mut v: Vec<u64>) { v.push(7); }
+        fn rows() -> Map<u64, Vec<u64>> {
+            let mut m = Map<u64, Vec<u64>>.new(); m[1] = [5]; m
+        }";
+    let list = "g = [[5]];";
+    let deep = "g = [[[5]]];";
+    let map = "m = rows();";
+    // The same change is allowed when the name is `mut`.
+    let cases = [
+        (list, "g[0].push(1);", "g[0].len()", 2),
+        (list, "(g[0]).push(1);", "g[0].len()", 2),
+        (list, "g[0].pop();", "g[0].len()", 0),
+        (list, "g[0][0] = 1;", "g[0][0]", 1),
+        (list, "g[0][0] += 1;", "g[0][0]", 6),
+        (list, "add(mut g[0]);", "g[0].len()", 2),
+        (list, "if true { g[0].push(1); }", "g[0].len()", 2),
+        (list, "let f = || g[0].push(1); f();", "g[0].len()", 2),
+        (deep, "g[0][0].push(1);", "g[0][0].len()", 2),
+        (map, "m[1].push(1);", "m[1].len()", 2),
+        (map, "m[1][0] = 1;", "m[1][0]", 1),
+        (
+            "s = new B { v: [[5]] };",
+            "s.v[0].push(1);",
+            "s.v[0].len()",
+            2,
+        ),
+        ("s = new B { v: [[5]] };", "s.v[0][0] = 9;", "s.v[0][0]", 9),
+        (
+            "g = [new C { v: [5] }];",
+            "g[0].v.push(1);",
+            "g[0].v.len()",
+            2,
+        ),
+        ("t = ([[5]], 1);", "t.0[0].push(1);", "t.0[0].len()", 2),
+        (
+            "b = new L<Vec<u64>> { items: [[5]] };",
+            "b.grow();",
+            "b.items[0].len()",
+            2,
+        ),
+    ];
+    let refused = |body: &str| {
+        let source = format!("module m\n{items}\nfn main() -> u64 {{ {body} 1 }}");
+        engines::refused(&source, "IMMUTABLE_MUTATION")
+    };
+    let mut allowed = Vec::new();
+    for (value, change, read, result) in cases {
+        let out = refused(&format!("let {value} {change}"));
+        assert_eq!(out.matches('✗').count(), 1, "{out}");
+        allowed.push((format!("let mut {value} {change} {read}"), result));
+    }
+    let allowed: Vec<_> = allowed.iter().map(|(b, n)| (b.as_str(), *n)).collect();
+    engines::agree_all(items, "", &allowed);
+    let out = refused("let g = [[5]]; g[0].push(1);");
+    assert!(out.contains("declare `let mut g = ...;`"), "{out}");
+    // A name for a part of something else cannot be `mut`, so the advice is another one.
+    for body in [
+        "let mut g = [[[5]]]; let r = g[0]; r[0].push(1);",
+        "let mut g = [[[5]]]; for r in g { r[0].push(1); }",
+        "let o = Some([[5]]); match o { Some(r) => r[0].push(1), None => () };",
+    ] {
+        let out = refused(body);
+        assert!(out.contains("the immutable 'r' holds"), "{out}");
+        assert!(out.contains("change it where 'r' is from"), "{out}");
+    }
+}
+
+#[test]
 fn a_mutable_name_shares_no_container_with_an_element() {
     let items = "struct B { v: Vec<u64> }
         struct L<T> { items: Vec<T> }

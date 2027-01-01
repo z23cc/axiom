@@ -33,7 +33,7 @@ fn calls_and_moves_change_what_a_contract_can_read() {
         (
             "module m
              fn f() -> bool ensures |r| { r } {
-                 let vv = [[1]]; let b = vv[0]; let n = b.len();
+                 let mut vv = [[1]]; let b = vv[0]; let n = b.len();
                  let mut i = 1;
                  while i > 0 invariant { i <= 1 } decreases { i } { vv[0].clear(); i -= 1; }
                  b.len() == n

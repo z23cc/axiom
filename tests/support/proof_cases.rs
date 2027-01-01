@@ -9,7 +9,7 @@ fn f(take v: Vec<u64>) requires { v.len() == 0 } ensures { v.len() == 0 } { eat(
 fn main() { f(take []) }";
 
 pub const NESTED_VECTOR: &str = "module m
-fn f() -> bool ensures |r| { r } { let vv = [[1]]; let w = vv[0]; let n = w.len(); vv[0].clear(); w.len() == n }
+fn f() -> bool ensures |r| { r } { let mut vv = [[1]]; let w = vv[0]; let n = w.len(); vv[0].clear(); w.len() == n }
 fn main() -> bool { f() }";
 
 pub const CLEAR_MAP: &str = "module m

@@ -314,6 +314,36 @@ impl Checker<'_> {
         }
     }
 
+    /// Refuses a change of `part`, which has the type `ty`, inside a variable that is not `mut`.
+    /// `check_borrowed_change` refuses it for a parameter.
+    fn refuse_fixed_root(
+        &mut self,
+        part: &Expr,
+        ty: &TypeExpr,
+        f: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+        span: Span,
+    ) {
+        let roots = self.roots(part, env);
+        if !self.is_shared_storage(ty) || roots.iter().any(|root| self.is_lent(root.var)) {
+            return;
+        }
+        let fixed = roots.iter().find_map(|root| {
+            let info = env.get(&root.name)?;
+            (info.binding_id == root.var && !info.mutable).then_some((&root.name, info))
+        });
+        let Some((name, info)) = fixed else {
+            return;
+        };
+        let advice = match self.is_owned(info) {
+            true => format!("declare `let mut {name} = ...;`"),
+            // A mutable name for a part of something else is refused too.
+            false => format!("change it where '{name}' is from, or change a copy of '{name}'"),
+        };
+        let message = format!("cannot change what the immutable '{name}' holds");
+        self.error("IMMUTABLE_MUTATION", &f.name, span, message, vec![advice]);
+    }
+
     /// Checks a change of `part`, which has the type `ty` and is a part of the variable `root`, or
     /// of something without a name.
     pub(super) fn check_part_change(
@@ -337,6 +367,7 @@ impl Checker<'_> {
                 Some(element) => self.refuse_copy_change(part, element, &f.name, span),
                 None => {
                     self.check_borrowed_change(part, ty, f, env, span);
+                    self.refuse_fixed_root(part, ty, f, env, span);
                     self.note_part_change(part, env, span);
                 }
             },
