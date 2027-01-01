@@ -45,7 +45,7 @@ pub(super) fn emit(m: &Module, getter: &ExternFnDef, target: &str) -> Result<Str
         || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
     {
         return Err(format!(
-            "{link} requires fn {name}(frame: u64) -> unit without preconditions, generics or fails"
+            "{link} requires fn {name}(frame: u64) without a result, preconditions, generics or fails"
         ));
     }
     let symbol = format!("axiom_fn_{name}");

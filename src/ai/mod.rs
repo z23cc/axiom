@@ -25,3 +25,4 @@ pub mod studio;
 pub mod superopt;
 pub mod syntax_fix;
 pub mod synth;
+pub mod visibility_fix;

@@ -97,6 +97,9 @@ pub struct CheckResult {
     pub holes: Vec<TypedHoleInfo>,
     /// The types of the module have no end, so no function was checked and `holes` is empty.
     pub stopped: bool,
+    /// The functions, methods and fields that code of another module uses, by their module and
+    /// where they start: each place that visibility can forbid, whether it does or not.
+    pub(crate) foreign_uses: BTreeSet<(String, usize)>,
 }
 
 impl CheckResult {
@@ -105,6 +108,7 @@ impl CheckResult {
             diagnostics,
             holes: Vec::new(),
             stopped: true,
+            foreign_uses: BTreeSet::new(),
         }
     }
 
@@ -400,7 +404,8 @@ fn check_module_linked(m: &Module, previous: Option<&Module>) -> CheckResult {
     {
         let place = |d: &Diagnostic| (d.code.clone(), d.line, d.col);
         let mut reported: BTreeSet<_> = res.diagnostics.iter().map(place).collect();
-        let specialized = check_items(&copies, None).0;
+        let mut specialized = check_items(&copies, None).0;
+        res.foreign_uses.append(&mut specialized.foreign_uses);
         for mut d in specialized.diagnostics {
             let depends_on_type = [
                 "MVS_",
@@ -532,6 +537,7 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
         closures_made: BTreeMap::new(),
         spawned_closures: BTreeSet::new(),
         diagnostics: Vec::new(),
+        foreign_uses: BTreeSet::new(),
         holes: Vec::new(),
         hole_counter: 0,
     };
@@ -623,7 +629,7 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
                             "INVALID_DROP_IMPL",
                             &im.target_ty,
                             im.span,
-                            "Drop requires a unique impl for a struct with fn drop(self) -> unit"
+                            "Drop requires a unique impl for a struct with fn drop(self) and no result"
                                 .into(),
                             vec![],
                         );
@@ -866,6 +872,7 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
         diagnostics: checker.diagnostics,
         holes: checker.holes,
         stopped: false,
+        foreign_uses: checker.foreign_uses,
     };
     (res, checker.can_escape)
 }
@@ -942,6 +949,7 @@ struct Checker<'m> {
     /// The closures already looked into for one use of a closure in a `spawn` block.
     spawned_closures: BTreeSet<usize>,
     diagnostics: Vec<Diagnostic>,
+    foreign_uses: BTreeSet<(String, usize)>,
     holes: Vec<TypedHoleInfo>,
     hole_counter: usize,
 }
@@ -1164,6 +1172,21 @@ impl Moves {
 impl Checker<'_> {
     pub(super) fn same_module(caller: &Option<String>, target: &Option<String>) -> bool {
         target.is_none() || caller == target
+    }
+
+    /// Whether code of `caller` uses a declaration of another module. Notes this use of the one
+    /// that starts at `span`.
+    pub(super) fn is_foreign_use(
+        &mut self,
+        caller: &Option<String>,
+        owner: &Option<String>,
+        span: Span,
+    ) -> bool {
+        if Self::same_module(caller, owner) {
+            return false;
+        }
+        (self.foreign_uses).extend(owner.iter().map(|owner| (owner.clone(), span.start)));
+        true
     }
 
     pub(super) fn peel_transparent_expr(e: &Expr) -> &Expr {
@@ -2018,7 +2041,7 @@ impl Checker<'_> {
                 if let Some(s) = self.structs.get(name).cloned()
                     && let Some(fd) = s.fields.iter().find(|x| x.name == field)
                 {
-                    if fd.is_priv && !Self::same_module(caller_origin, &s.origin_module) {
+                    if self.is_foreign_use(caller_origin, &s.origin_module, fd.span) && fd.is_priv {
                         self.error(
                                 "PRIVATE_FIELD_ACCESS",
                                 sym,
@@ -2177,7 +2200,9 @@ impl Checker<'_> {
                     return;
                 }
                 if let Some(hf) = self.fns.get(hname).copied() {
-                    if hf.is_priv && !Self::same_module(&f.origin_module, &hf.origin_module) {
+                    if self.is_foreign_use(&f.origin_module, &hf.origin_module, hf.span)
+                        && hf.is_priv
+                    {
                         self.error(
                             "PRIVATE_SYMBOL_ACCESS",
                             &f.name,

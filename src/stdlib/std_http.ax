@@ -11,11 +11,7 @@ fn __http_ascii_lower(b: u64) -> u64 {
 
 /// Finds the first target byte at or after from, returning the string length on a miss.
 fn __http_find_byte(s: str, target: u64, from: u64) -> u64 {
-    let found: i64 = Str.find_byte(s, target, from);
-    if found >= 0 {
-        return U64.from_bits(found);
-    }
-    Str.len(s)
+    s.find_byte(target, from).unwrap_or(s.len())
 }
 
 /// Returns the byte offset of the first CR or LF, or the string length.
@@ -93,7 +89,7 @@ impl Http {
         while i < sp {
             let b: u64 = Str.byte_at(raw_req, i);
             if !(b >= 65 && b <= 90) && !(b >= 97 && b <= 122)
-                && !(b >= 48 && b <= 57) && Str.find_byte("!#$%&'*+-.^_`|~", b, 0) < 0 {
+                && !(b >= 48 && b <= 57) && "!#$%&'*+-.^_`|~".find_byte(b, 0).is_none() {
                 return false;
             }
             i = i + 1;
@@ -234,7 +230,7 @@ impl Http {
                 colon = colon + 1;
             }
             if colon < end && __http_ci_eq_slice(raw_req, pos, colon - pos, name) {
-                return Str.trim(Str.slice(raw_req, colon + 1, end));
+                return raw_req.slice(colon + 1, end).trim_ascii();
             }
             pos = end;
             if pos < n && Str.byte_at(raw_req, pos) == 13 {
