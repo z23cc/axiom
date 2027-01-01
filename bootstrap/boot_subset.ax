@@ -14,7 +14,7 @@ import boot_state;
 //   30..39 and 45 punctuation, 40..44 arithmetic, 46 !, 47 |, 48 =>,
 //   50..55 assignment, 60..65 comparison, 70 &&, 71 ||, 72..74 wrapping arithmetic,
 //   75 &, 76 ^, 77 <<, 78 >>, 80 enum, 90 @gpu, 91 @server, 92 typestate, 93 take,
-//   94 audit, 95 declassify, 96 break, 97 continue, 99 the end, 182 durable, 200 old,
+//   94 audit, 95 declassify, 96 break, 97 continue, 99 the end, 182 durable, 200 old, 201 decreases,
 //   240 @client, 241 reactive, 242..245 f-string: its start, { and } of a hole, its end
 fn build_words()
     uses { Words }
@@ -57,7 +57,7 @@ fn build_words()
     word("reactive", 241);
     word("take", 93);
     word("fails", 98);
-    word("decreases", 98);
+    word("decreases", 201);
     word("old", 200);
     word("in", 98);
     word("break", 96);
@@ -248,6 +248,7 @@ fn build_methods()
 //   71 named callback e=function            72 indirect call b=arguments c=count e=slot
 //  100 Vec parameter len, 101 get, 112 contains: same fields as a method of a variable
 //  110 Range.all, 111 Range.any: a=lo b=hi c=predicate d=binder token e=slot
+//      f=1 if the prover has shown that the order of neighbors is one of all pairs
 //  113 Vec parameter index: same fields as 22
 //    8 column a=name token b=key e=table f=position of the column
 //   21 vector b=items c=count                22 index b=index e=slot
@@ -255,6 +256,7 @@ fn build_methods()
 //   10 let a=mut b=type token c=value e=slot 11 assignment a=variable or field c=value e=slot
 //   12 return a=value|0                      13 if a=condition b=then c=else|0
 //   14 while a=condition b=body c=invariants d=outer variables written e=first body node
+//      f=measure of `decreases`|0
 //  160 break                                161 continue
 //   15 expression a=value
 //   16 column assignment a=token kind b=key c=value d=name token e=table f=position
