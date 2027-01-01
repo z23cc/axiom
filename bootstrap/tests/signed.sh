@@ -26,7 +26,7 @@ fn main() -> i64 uses { Console } {
     Console.print(12 & 10, 12 ^ 10, 1 << 2, mask);
     let lo: i64 = -9223372036854775808;
     let hi: i64 = 9223372036854775807;
-    Console.print(lo, hi, invert(lo));
+    Console.print(lo, hi, invert(hi));
     Console.print(hi +% 1, lo -% 1, hi *% 2);
     Console.print(lo < hi, hi >= lo, lo > hi, hi <= lo);
     divrem(-7, 2);
@@ -50,7 +50,7 @@ AX
 
 cat > "$work/expected" <<'TRACE'
 8 6 4 6
--9223372036854775808 9223372036854775807 -9223372036854775808
+-9223372036854775808 9223372036854775807 -9223372036854775807
 -9223372036854775808 9223372036854775807 -2
 true true false false
 -3 -1

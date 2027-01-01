@@ -1539,7 +1539,7 @@ fn emit_expr(nid: u64) -> u64
         return t;
     }
     if k == 32 {
-        return emit_cast("sub i64 0, ", emit_expr(AstNodes[nid].a), "\n");
+        return emit_cast("call i64 @ax.ssub(i64 0, i64 ", emit_expr(AstNodes[nid].a), ")\n");
     }
     if k == 3 || k == 33 {
         return emit_operator(nid);

@@ -1,6 +1,8 @@
 #!/bin/sh
 # Run from the repository root. Set AXIOM to compare with the Rust CLI too.
-# The limits of a shift, of an i64 division, of a byte in a Vec<u8> and of the byte that `find_byte` looks for.
+# The limits of a shift, of an i64 division, of an i64
+# negation, of a calculation of literals, of a byte in a Vec<u8> and of the byte that `find_byte`
+# looks for.
 set -eu
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     echo 'Usage: sh bootstrap/tests/limits.sh ABS_COMPILER' >&2
@@ -56,7 +58,19 @@ fn bytes(n: u64) -> u64 uses { Console } {
 }
 fn a_count(n: u64) -> u64 { n }
 fn divide(x: i64, y: i64) -> i64 uses { Console } { Console.print(x / y, x % y); x / -1 + x % -1 }
+// Each step is an i64, and only `-(x)` of the literal 2^63 can have a literal above I64.MAX.
+fn literals(x: i64) -> u64 uses { Console } {
+    let a: i64 = (5 -% 9) / 2;
+    let b: i64 = (1 << 63) >> 1;
+    let c: i64 = 9223372036854775807 +% 1;
+    let d = (1 << (-1 + 63)) * -2;
+    let e: i64 = 5 - 9 + 4;
+    Console.print(a, b, c, d, e, -(9223372036854775808), -7 / 2, -7 % 2, -(5 - 9));
+    Console.print(-9223372036854775808 + 9223372036854775807, -3 * -3, -x, -(-x), - -5, 5 - -3);
+    0
+}
 fn main() -> u64 uses { Console, T } {
+    literals(9223372036854775807);
     shifts(5, -5, 0);
     shifts(5, -5, 63);
     bytes(255);
@@ -69,6 +83,8 @@ fn main() -> u64 uses { Console, T } {
 }
 AX
 cat > "$out/expected" <<'EOF'
+-2 -4611686018427387904 -9223372036854775808 -9223372036854775808 0 -9223372036854775808 -3 -1 4
+-1 9 -9223372036854775807 9223372036854775807 5 8
 5 5 -5 -5 9223372036854775808 0 -1 5
 2 1 9223372036854775808
 9223372036854775808 0 -9223372036854775808 -1 9223372036854775808 0 -1 5
@@ -121,6 +137,8 @@ shift_range:let mut w = [b]; w[0] <<= n; w[0]
 i64_overflow:U64.from_bits(lo / one)
 i64_overflow:U64.from_bits(lo % one)
 i64_overflow:U64.from_bits(lo % -1)
+i64_overflow:U64.from_bits(-lo)
+i64_overflow:if -(lo + 1 - 1) < 0 { 1 } else { 0 }
 u8_overflow:let v: Vec<u8> = [0, b]; v[0]
 u8_overflow:let v: Vec<u8> = [255 + 1]; v[0]
 u8_overflow:let mut v: Vec<u8> = []; v.push(b); v[0]
@@ -153,7 +171,8 @@ reject() {
         fi
     fi
 }
-for count in 64 '(60 + 4)' '(1 << 6)' '(1 | 64)' '(0 - 1)' 18446744073709551615; do
+for count in 64 '(60 + 4)' '(1 << 6)' '(1 | 64)' '(0 - 1)' '(5 - 3 - 3)' 18446744073709551615 '(1 << 63)' \
+    '(18446744073709551615 / 3)' '(0 - 9223372036854775808)'; do
     reject 3 '[SHIFT_RANGE] a shift by ' SHIFT_RANGE "a << $count"
 done
 reject 3 '[SHIFT_RANGE] a shift by 64 is out of range: the count must be 0 to 63' SHIFT_RANGE 'let mut x = a; x >>= 64; x'
@@ -170,6 +189,16 @@ for value in 'let x: i64 = a; 0' 'let x: i64 = a + 1; 0' 'let x = i + a; 0' 'let
 done
 for value in 'let mut w: Vec<u64> = []; w.push(i); 0' 'let mut w: Vec<u64> = [a]; w[0] = i; 0' 'let w: Vec<u8> = [i]; 0'; do
     reject 3 'expected u64, found i64' SIGN_MISMATCH "$value"
+done
+for value in '9223372036854775807 + 1' '9223372036854775807 + 1 - 1' '9223372036854775808 - 1' '9223372036854775807 * 2' \
+    '18446744073709551615 / 3' '(1 << 62) * 2' '-9223372036854775808 - 1' '-9223372036854775808 / -1' \
+    '-9223372036854775808 % -1' '-4611686018427387905 * 2' '-(-9223372036854775808)' '-(9223372036854775807 + 1)' \
+    'i + (9223372036854775807 + 1)' 'if c { 9223372036854775807 + 1 } else { 0 }'; do
+    reject 3 'integer literal is out of range for i64' 'out of range for i64' "let x: i64 = $value; 0"
+done
+reject 3 'integer literal is out of range for i64' 'out of range for i64' 'if i < 9223372036854775807 + 1 { 1 } else { 0 }'
+for value in 'let x: i64 = --5; 0' 'let x = --i; 0' 'a--1'; do
+    reject 2 'no `--` operator' 'no `--` operator' "$value"
 done
 # Rust has another code for the key and the value of a map.
 for value in 'let mut m = Map<u64, u64>.new(); m[1] = i; 0' 'let mut m = Map<u64, u64>.new(); m[i] = 1; 0' \
@@ -190,4 +219,4 @@ for value in p v; do
     reject 3 'has no text: write its parts' NO_TEXT "f\"{$value}\".len()"
 done
 
-echo 'PASS limits of shifts, i64 division, bytes and signs, chained comparisons and values without text'
+echo 'PASS limits of shifts, i64 division, negation and literals, bytes and signs, chained comparisons and values without text'

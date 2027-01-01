@@ -213,6 +213,8 @@ pub fn lex_source() -> u64
             let start = i;
             i = skip_name(text, i);
             add_token(classify_word(text, start, i - start), start, i, 0);
+        } else if b == 45 && text.byte_at_or(i + 1, 0) == 45 {
+            refuse_at(i, "no `--` operator: use `x -= 1` to decrement, `-(-x)` for double negation or `a - (-b)` for subtraction");
         } else {
             let s = find_symbol(text, i);
             if s == Symbols.len() {

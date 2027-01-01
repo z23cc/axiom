@@ -191,32 +191,27 @@ fn check_type(tok: u64, got: u64, want: u64)
     }
 }
 
-// Stage-0 interprets a literal difference such as 0 - 7 as negative in
-// an i64 context. Each operand must be a constant that fits in i64.
-// 2^63 is the sentinel for a nonconstant or out-of-range operand.
-fn literal_magnitude(nid: u64) -> u64
+// The value of a calculation of literals, as u64. A step that stops the program, or that no u64
+// holds, gives 0. The program reports that step when it runs.
+fn literal_count(nid: u64) -> u64
     uses { AstNodes }
 {
-    let limit = 9223372036854775808;
-    if AstNodes[nid].kind == 1 && AstNodes[nid].a < limit {
+    if AstNodes[nid].kind == 1 && AstNodes[nid].ty != 7 {
         return AstNodes[nid].a;
     }
-    if AstNodes[nid].kind != 3 && AstNodes[nid].kind != 33 {
-        return limit;
+    if (AstNodes[nid].kind != 3 && AstNodes[nid].kind != 33) || AstNodes[nid].ty == 7 {
+        return 0;
     }
     let op = AstNodes[nid].a;
-    let l = literal_magnitude(AstNodes[nid].b);
-    let r = literal_magnitude(AstNodes[nid].c);
-    if l == limit || r == limit {
-        return limit;
-    }
-    if op == 40 && l < limit - r {
+    let l = literal_count(AstNodes[nid].b);
+    let r = literal_count(AstNodes[nid].c);
+    if op == 40 && l <= 18446744073709551615 - r {
         return l + r;
     }
     if op == 41 && l >= r {
         return l - r;
     }
-    if op == 42 && (r == 0 || l <= (limit - 1) / r) {
+    if op == 42 && (r == 0 || l <= 18446744073709551615 / r) {
         return l * r;
     }
     if op == 43 && r != 0 {
@@ -234,13 +229,130 @@ fn literal_magnitude(nid: u64) -> u64
     if op == 76 {
         return l ^ r;
     }
-    if op == 77 && r < 63 && l <= ((limit - 1) >> r) {
+    if op == 77 && r < 64 {
         return l << r;
     }
     if op == 78 && r < 64 {
         return l >> r;
     }
-    limit
+    0
+}
+
+fn refuse_signed_range(nid: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
+{
+    refuse(AstNodes[nid].tok, "integer literal is out of range for i64");
+}
+
+fn is_negative(bits: u64) -> bool {
+    bits > 9223372036854775807
+}
+
+// The distance from 0 to the i64 with these bits.
+fn distance(bits: u64) -> u64 {
+    if is_negative(bits) {
+        return 0 -% bits;
+    }
+    bits
+}
+
+// Makes a calculation of literals signed and gives the bits of its value. Refuses a step whose
+// value no i64 holds. A step that stops the program gives 0, as in `literal_count`.
+fn signed_literals(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
+{
+    let min = 9223372036854775808;
+    if AstNodes[nid].kind == 1 {
+        if AstNodes[nid].ty != 7 && AstNodes[nid].a >= min {
+            refuse_signed_range(nid);
+        }
+        return AstNodes[nid].a;
+    }
+    AstNodes[nid].ty = 7;
+    if AstNodes[nid].kind == 32 {
+        let bits = signed_literals(AstNodes[nid].a);
+        if bits == min {
+            refuse_signed_range(nid);
+        }
+        return 0 -% bits;
+    }
+    let op = AstNodes[nid].a;
+    let l = signed_literals(AstNodes[nid].b);
+    if op == 77 || op == 78 {
+        let mut count = literal_count(AstNodes[nid].c);
+        if AstNodes[AstNodes[nid].c].ty == 7 {
+            count = signed_literals(AstNodes[nid].c);
+        }
+        if count > 63 {
+            return 0;
+        }
+        if op == 77 {
+            return l << count;
+        }
+        // The bits that come in are copies of the sign.
+        if is_negative(l) {
+            return ((l ^ 18446744073709551615) >> count) ^ 18446744073709551615;
+        }
+        return l >> count;
+    }
+    let r = signed_literals(AstNodes[nid].c);
+    if op == 75 {
+        return l & r;
+    }
+    if op == 47 {
+        return l | r;
+    }
+    if op == 76 {
+        return l ^ r;
+    }
+    if op == 72 {
+        return l +% r;
+    }
+    if op == 73 {
+        return l -% r;
+    }
+    if op == 74 {
+        return l *% r;
+    }
+    if op == 40 || op == 41 {
+        let mut value = l +% r;
+        let mut same_sign = is_negative(l) == is_negative(r);
+        if op == 41 {
+            value = l -% r;
+            same_sign = !same_sign;
+        }
+        if same_sign && is_negative(value) != is_negative(l) {
+            refuse_signed_range(nid);
+        }
+        return value;
+    }
+    let negative = is_negative(l) != is_negative(r);
+    let from = distance(l);
+    let by = distance(r);
+    let mut value: u64 = 0;
+    if op == 42 {
+        let mut limit = min - 1;
+        if negative {
+            limit = min;
+        }
+        if by != 0 && from > limit / by {
+            refuse_signed_range(nid);
+        }
+        value = from * by;
+    } else if by != 0 {
+        if l == min && by == 1 && !negative {
+            refuse_signed_range(nid);
+        }
+        value = from / by;
+        if op == 44 {
+            value = from % by;
+        }
+    }
+    // A remainder has the sign of the left operand.
+    if (op == 44 && is_negative(l)) || (op != 44 && negative) {
+        return 0 -% value;
+    }
+    value
 }
 
 // Only a calculation of literals can be a u64 in an i64 position. The integer prover can
@@ -290,27 +402,6 @@ fn signed_context(nid: u64)
     if AstNodes[nid].ty == 2 && (k == 25 || k == 152 || k == 193 || k == 210) {
         signed_arms(nid);
     }
-    if AstNodes[nid].ty != 2 || (k != 3 && k != 33) {
-        return;
-    }
-    let op = AstNodes[nid].a;
-    let l = AstNodes[nid].b;
-    let r = AstNodes[nid].c;
-    signed_context(l);
-    if op != 77 && op != 78 {
-        signed_context(r);
-    }
-    if AstNodes[l].ty == 7 || AstNodes[r].ty == 7 {
-        AstNodes[nid].ty = 7;
-    } else if op == 41 {
-        let right = literal_magnitude(r);
-        if right < 9223372036854775808 && literal_magnitude(l) < right {
-            AstNodes[nid].ty = 7;
-        }
-    }
-    if AstNodes[nid].ty == 7 {
-        AstNodes[nid].mixed_signed = mixed_signed_operand(l) || mixed_signed_operand(r);
-    }
 }
 
 // Whether only literals make the value. Such a value has no sign of its own.
@@ -326,30 +417,26 @@ fn is_literal_calculation(nid: u64) -> bool
 fn check_shift_count(nid: u64)
     uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
 {
-    let negated = AstNodes[nid].kind == 32;
-    let mut value = nid;
-    if negated {
-        value = AstNodes[nid].a;
-    }
-    let mut count = literal_magnitude(value);
-    let mut negative = negated && count != 0;
-    if AstNodes[value].kind == 1 {
-        count = AstNodes[value].a;
-        if AstNodes[value].ty == 7 && count > 9223372036854775807 {
-            count = 18446744073709551615 - count + 1;
-            negative = !negated;
-        }
-    } else if count == 9223372036854775808 && AstNodes[value].kind == 3 && AstNodes[value].a == 41 {
-        // `0 - 1` has a magnitude in the other order.
-        let l = literal_magnitude(AstNodes[value].b);
-        let r = literal_magnitude(AstNodes[value].c);
-        if l >= r || r == count {
-            return;
-        }
-        count = r - l;
-        negative = !negated;
-    } else if count == 9223372036854775808 {
+    if !is_literal_calculation(nid) {
         return;
+    }
+    let mut count: u64 = 0;
+    let mut negative = false;
+    if AstNodes[nid].ty == 7 || AstNodes[nid].kind == 32 {
+        count = signed_literals(nid);
+        negative = is_negative(count);
+        count = distance(count);
+    } else {
+        count = literal_count(nid);
+        if AstNodes[nid].kind == 3 && AstNodes[nid].a == 41 {
+            // `0 - 1` has a magnitude in the other order.
+            let l = literal_count(AstNodes[nid].b);
+            let r = literal_count(AstNodes[nid].c);
+            if l < r {
+                count = r - l;
+                negative = true;
+            }
+        }
     }
     if count < 64 && !negative {
         return;
@@ -373,9 +460,6 @@ fn require_signed(nid: u64)
         return;
     }
     let k = AstNodes[nid].kind;
-    if k == 1 && AstNodes[nid].a > 9223372036854775807 {
-        refuse(AstNodes[nid].tok, "integer literal is out of range for i64");
-    }
     if k == 210 {
         let mut cur = AstNodes[nid].b;
         while cur != 0 {
@@ -388,7 +472,9 @@ fn require_signed(nid: u64)
     } else if k == 25 || k == 152 {
         require_signed(AstNodes[nid].b);
         require_signed(AstNodes[nid].c);
-    } else if !is_literal_calculation(nid) {
+    } else if is_literal_calculation(nid) {
+        let _bits = signed_literals(nid);
+    } else {
         refuse(AstNodes[nid].tok, "[SIGN_MISMATCH] this value has the type u64, and this place needs i64: write `I64.from_bits(x)` to keep the 64 bits: a number above I64.MAX becomes negative");
     }
 }
@@ -1967,6 +2053,9 @@ fn check_operator(nid: u64) -> u64
             as_signed(rhs);
         }
         ty = 7;
+        if (op < 60 || op > 65) && is_literal_calculation(nid) {
+            let _bits = signed_literals(nid);
+        }
     }
     if op >= 60 && op <= 65 {
         return 3;
@@ -2625,8 +2714,10 @@ fn expr_type(nid: u64) -> u64
             }
             return 7;
         }
-        require_signed(inner);
-        signed_context(inner);
+        as_signed(inner);
+        if is_literal_calculation(nid) {
+            let _bits = signed_literals(nid);
+        }
         return 7;
     }
     if k == 3 || k == 33 {
