@@ -676,6 +676,81 @@ fn a_private_item_of_an_import_does_not_hide_a_built_in_type() {
 }
 
 #[test]
+fn the_methods_of_a_trait_are_as_visible_as_the_trait() {
+    let lib = "module lib
+        pub struct Account { balance: u64 }
+        pub struct Box<T> { pub v: T }
+        trait Internal { fn reset(mut self); fn twice(self) -> u64; fn zero() -> u64; }
+        impl Internal for Account {
+            fn reset(mut self) { self.balance = 0; }
+            fn twice(self) -> u64 { self.balance * 2 }
+            pub fn zero() -> u64 { 0 }
+        }
+        trait Size { fn size(self) -> u64; }
+        impl<T> lib::Size for Box<T> { fn size(self) -> u64 { 9 } }
+        pub trait Open { fn four(self) -> u64; fn one() -> u64; }
+        impl Open for Account { fn four(self) -> u64 { self.twice() * 2 } fn one() -> u64 { 1 } }
+        trait Show { fn show(self) -> str; }
+        impl Show for Account { fn show(self) -> str { \"acc\" } }
+        trait Eq { fn eq(self, o: Account) -> bool; }
+        impl Eq for Account { fn eq(self, o: Account) -> bool { true } }
+        pub fn open(n: u64) -> Account { new Account { balance: n } }
+        pub fn bounded<T: Internal>(x: T) -> u64 { x.twice() }
+        pub fn sized<T: Size>(x: T) -> u64 { x.size() }
+        pub fn same() -> u64 {
+            let mut a = open(3);
+            a.reset();
+            let add = |n| n + a.twice();
+            add(4) + Account.zero()
+        }";
+    let files = [("lib.ax", lib)];
+    let mut wrong = Vec::new();
+    for body in [
+        "fn main() -> u64 { let mut a = open(5); a.reset(); 0 }",
+        "fn main() -> u64 { open(5).twice() }",
+        "fn main() -> u64 { Account.zero() }",
+        "fn main() -> u64 { lib::Account.zero() }",
+        "fn main() -> u64 { let a = open(5); Internal.twice(a) }",
+        "fn main() -> u64 { let a = open(5); lib::Internal.twice(a) }",
+        "fn main() -> u64 { let b = new lib::Box<u64> { v: 1 }; b.size() }",
+        "fn main() -> u64 { open(1).show().len() }",
+        "fn main() -> u64 { let a = open(5); let add = |n| n + a.twice(); add(1) }",
+        "fn run(h: fn(Account) -> u64) -> u64 { h(open(4)) } fn main() -> u64 { run(|x| x.twice()) }",
+        "fn k<T>(x: T) -> u64 { x.twice() } fn main() -> u64 { k(open(4)) }",
+        "struct W<T> { v: T } impl<T> W<T> { fn go(self) -> u64 { self.v.twice() } }
+         fn main() -> u64 { let w = new W<Account> { v: open(4) }; w.go() }",
+        "fn q(a: Account) -> u64 requires { a.twice() > 1 } { 1 } fn main() -> u64 { q(open(4)) }",
+    ] {
+        let found = errors(&format!("module main\nimport lib;\n{body}"), &files);
+        if !found
+            .iter()
+            .any(|(code, ..)| code == "PRIVATE_SYMBOL_ACCESS")
+        {
+            wrong.push((body, found));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    // The trait of this module has the name of the private one.
+    let main = "module main
+        import lib;
+        struct Own { n: u64 }
+        trait Internal { fn twice(self) -> u64; }
+        impl Internal for Own { fn twice(self) -> u64 { self.n * 2 } }
+        trait Three { fn three(self) -> u64; }
+        impl Three for Account { fn three(self) -> u64 { 3 } }
+        fn main() -> u64 {
+            let (a, own) = (open(5), new Own { n: 2 });
+            if a.four() + Account.one() != 21 { return 1; }
+            if bounded(open(5)) + sized(new lib::Box<u64> { v: 1 }) != 19 { return 2; }
+            if same() != 4 { return 3; }
+            if own.twice() + a.three() != 7 { return 4; }
+            if open(5) == open(5) { 42 } else { 5 }
+        }";
+    agree_in(main, &files, 42);
+}
+
+#[test]
 fn an_effect_of_two_imports_is_named_with_its_module() {
     let module = |name: &str, n: u64| {
         format!(

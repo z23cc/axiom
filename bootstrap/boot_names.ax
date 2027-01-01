@@ -184,7 +184,7 @@ pub fn index_names()
     }
 }
 
-fn is_hidden(decl: u64) -> bool
+pub fn is_hidden(decl: u64) -> bool
     uses { Tokens }
 {
     !Tokens[decl].exported

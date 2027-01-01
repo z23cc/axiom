@@ -615,7 +615,9 @@ fn without_visibility(m: &Module, rule: VisibilityRule) -> Module {
             Item::Fn(f) => f.is_priv = false,
             Item::ExternFn(f) => f.is_priv = false,
             Item::Struct(s) if members => s.fields.iter_mut().for_each(|f| f.is_priv = false),
-            Item::Impl(im) if members => im.methods.iter_mut().for_each(|f| f.is_priv = false),
+            Item::Impl(im) if members || !im.trait_name.is_empty() => {
+                im.methods.iter_mut().for_each(|f| f.is_priv = false)
+            }
             _ => {}
         }
     }

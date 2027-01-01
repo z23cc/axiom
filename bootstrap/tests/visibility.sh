@@ -149,9 +149,18 @@ typestate W { A { n: u64 }, B { n: u64 } }|W|fn g(take w: W<A>) -> W<B> { new W.
 trait Z { fn b(self) -> u64; }|Z|impl Z for u64 { fn b(self) -> u64 { 1 } } fn main() -> u64 { 0 }
 extern fn ext(x: u64) -> u64;|ext|fn main() -> u64 uses { Ffi } { sanitize(ext(1)) }
 EOF
-# The methods of a trait need no `pub`.
+# The methods of a trait are as visible as the trait, whatever stands before them.
 name=Z
-exports pub 'trait Z { fn b(self) -> u64; } impl Z for u64 { fn b(self) -> u64 { 1 } }' \
-    'fn main() -> u64 { let x: u64 = 4; x.b() }' 0 OK
+private='cannot call private method `b`'
+for impl in 'impl Z for u64 { fn b(self) -> u64 { self * 2 } }' 'impl lib::Z for u64 { pub fn b(self) -> u64 { self * 2 } }'; do
+    lib="trait Z { fn b(self) -> u64; } $impl
+pub fn inside(x: u64) -> u64 { x.b() }"
+    call='fn main() -> u64 { let x: u64 = 4; x.b() }'
+    exports pub "$lib" "$call" 0 OK
+    exports '' "$lib" "$call" 1 "$private"
+    exports '' "$lib" 'fn main() -> u64 { inside(4) }' 0 OK
+done
+exports '' 'trait Z { fn b(self) -> u64; } impl Z for u64 { fn b(self) -> u64 { 1 } }' \
+    'trait Z { fn c(self) -> u64; } impl Z for u64 { fn c(self) -> u64 { 1 } } fn main() -> u64 { let x: u64 = 4; x.c() }' 0 OK
 
 echo 'PASS module exports, private struct fields and methods'
