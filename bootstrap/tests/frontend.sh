@@ -415,3 +415,49 @@ proof overflow 'i < 100' 'r == r'
 reject "$dir/overflow" 5 'Z3 Proof FAILED' 'Proof Failed'
 
 echo 'PASS signed arms of if values'
+
+# ---------------------------------------------------------------------------
+# Programs that only Stage-0 refused, found by bench/selfhost/differential.py.
+# ---------------------------------------------------------------------------
+mkdir "$out/refused"
+dir=$out/refused
+refused() {
+    printf 'module demo\n%s\n' "$2" > "$dir/$1.ax"
+    reject "$dir/$1" "$3" "$4" "$5"
+}
+refused comparison 'fn main() -> u64 { let x = 3; x == 1; 1 }' \
+    3 'the result of `==` is discarded' '[DISCARDED_COMPARISON]'
+refused comparison_arm 'fn main() -> u64 { let x = 3; match x { 3 => x < 1, _ => false }; 1 }' \
+    3 'the result of `<` is discarded' '[DISCARDED_COMPARISON]'
+
+counter='struct P { x: u64 } impl P { fn take_one(mut self) -> u64 { self.x = 100; 1 } }'
+refused compound "$counter
+fn main() -> u64 { let mut p = new P { x: 1 }; p.x += p.take_one(); p.x }" \
+    3 'may modify `p`' '[COMPOUND_TARGET_WRITE]'
+# Another variable, or a plain assignment, keeps its order of evaluation.
+printf 'module demo\n%s\nfn main() -> u64 { let mut p = new P { x: 1 }; let mut y = 5; y += p.take_one(); p.x = p.x + p.take_one(); y * 1000 + p.x }\n' \
+    "$counter" > "$dir/order.ax"
+accept "$dir/order" 6101
+
+for name in Net Gpu Fs Rand Task Mem Arena Channel Tensor I64 StrBuf; do
+    refused "local_$name" "fn main() -> u64 { let $name = 3; $name }" 3 'is a builtin name' "$name"
+done
+for name in Ptr u8 i32 f64 unit BytesError; do
+    refused "struct_$name" "struct $name { v: u64 }
+fn main() -> u64 { let x = new $name { v: 3 }; x.v }" 3 'is also a builtin or trait name' ''
+done
+# `axiom check` accepts this one and the program faults.
+(
+    AXIOM=
+    refused enum_library 'enum Bytes { A, B }
+fn main() -> u64 { let e = Bytes.A; match e { Bytes.A => 1, Bytes.B => 2 } }' \
+        3 'is also the name of a library type' ''
+)
+refused enum_lower 'enum side { A, B }
+fn main() -> u64 { let e = side.A; 1 }' 3 'must start with a capital letter' '[UNKNOWN_VAR]'
+refused variant_lower 'enum Side { left, Right }
+fn main() -> u64 { let e = Side.left; 1 }' 3 'must start with a capital letter' '[UNKNOWN_VAR]'
+refused column 'table T { pub: u64 }
+fn main() -> u64 { 1 }' 2 'a column cannot have the name `pub`' 'parse error'
+
+echo 'PASS discarded comparisons, compound writes and reserved names'

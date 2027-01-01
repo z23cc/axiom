@@ -149,6 +149,60 @@ fn is_builtin_name(tok: u64) -> bool
         || tok_is(tok, "Result") || tok_is(tok, "Ok") || tok_is(tok, "Err")
         || tok_is(tok, "Option") || (ty >= 2 && ty <= 7)
         || tok_is(tok, "Ffi") || tok_is(tok, "AuditLog") || tok_is(tok, "Tainted")
+        || is_stage0_name(tok)
+}
+
+// Names with a meaning in Stage-0 that the subset has no use for.
+fn is_stage0_name(tok: u64) -> bool
+    uses { State, Tokens }
+{
+    tok_is(tok, "Net") || tok_is(tok, "Gpu") || tok_is(tok, "Fs") || tok_is(tok, "Rand")
+        || tok_is(tok, "Task") || tok_is(tok, "Mem") || tok_is(tok, "Ptr") || tok_is(tok, "Arena")
+        || tok_is(tok, "Channel") || tok_is(tok, "Tensor") || tok_is(tok, "Drop") || tok_is(tok, "I64")
+        || tok_is(tok, "StrBuf") || tok_is(tok, "Secret")
+}
+
+// Stage-0 would read these as another type. The library can define its own.
+fn check_type_name(tok: u64)
+    uses { State, LoadedMods, Tokens, Types, Methods, AstNodes, Io, Out, Console }
+{
+    let other = tok_is(tok, "u8") || tok_is(tok, "u16") || tok_is(tok, "u32") || tok_is(tok, "i32")
+        || tok_is(tok, "f32") || tok_is(tok, "f64") || tok_is(tok, "unit");
+    let linked = tok_is(tok, "JsonObj") || tok_is(tok, "BytesError") || tok_is(tok, "KvStore");
+    if is_builtin_name(tok) || other || (linked && !library_module(Tokens[tok].module_id)) {
+        refuse_name(tok, "", " is also a builtin or trait name");
+    }
+}
+
+// An expression such as `Side.Left` names a variant only with two capitals.
+fn check_enum_names(def: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Params, Io, Out, Console }
+{
+    let tok = AstNodes[def].tok;
+    let linked = tok_is(tok, "JsonDoc") || tok_is(tok, "HttpRouter") || tok_is(tok, "Gguf") || tok_is(tok, "KvCache")
+        || tok_is(tok, "Bytes") || tok_is(tok, "Tokenizer");
+    if linked && !library_module(Tokens[tok].module_id) {
+        refuse_name(tok, "", " is also the name of a library type");
+    }
+    check_capital(tok);
+    let mut i: u64 = 0;
+    while i < AstNodes[def].b {
+        if AstNodes[def].kind == 60 {
+            check_capital(Params[AstNodes[def].a + i].name_tok);
+        } else {
+            check_capital(AstNodes[AstNodes[def].a + i].tok);
+        }
+        i += 1;
+    }
+}
+
+fn check_capital(tok: u64)
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    let first = Str.byte_at(State[0].text, Tokens[tok].start);
+    if first < 65 || first > 90 {
+        refuse_name(tok, "", " must start with a capital letter");
+    }
 }
 
 // A name with two meanings could mean another thing here than in Stage-0.
@@ -2041,6 +2095,7 @@ fn check_assignment(nid: u64)
     check_write(tok, sy, target_ty);
     check_expr_type(AstNodes[nid].c, target_ty);
     AstNodes[nid].e = SymTab[sy].slot;
+    check_compound(nid);
 }
 
 // The parser allocates the whole body (including both arms of branches) before the
@@ -2092,6 +2147,52 @@ fn check_for(nid: u64)
     AstNodes[nid].e = declare(AstNodes[nid].tok, 0, ty);
     let _b = check_block(AstNodes[nid].b, true);
     close_scope(scope);
+}
+
+// Stage-0 takes `x == 1;` for a mistyped assignment.
+fn check_discarded(nid: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let k = AstNodes[nid].kind;
+    if k == 3 && AstNodes[nid].a >= 60 && AstNodes[nid].a <= 65 {
+        refuse_name(AstNodes[nid].tok, "the result of ", " is discarded");
+    }
+    if k == 25 || k == 152 {
+        check_discarded(AstNodes[nid].b);
+        check_discarded(AstNodes[nid].c);
+    }
+    if k == 193 {
+        check_discarded(AstNodes[AstNodes[nid].b].a);
+        check_discarded(AstNodes[AstNodes[nid].c].a);
+    }
+    let mut cur: u64 = 0;
+    if k == 210 {
+        cur = AstNodes[nid].b;
+    }
+    while cur != 0 {
+        check_discarded(AstNodes[ListItems[cur].node_id].a);
+        cur = ListItems[cur].next;
+    }
+}
+
+// The parser writes `p.x += e` as `p.x = p.x + e`, with the token of `+=`. The
+// nodes of `e` lie between those of the target and of the operator.
+fn check_compound(nid: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Fns, Io, Out, Console }
+{
+    let value = AstNodes[nid].c;
+    let op = Tokens[AstNodes[value].tok].kind;
+    if op < 51 || op > 55 {
+        return;
+    }
+    let mut i = AstNodes[nid].a;
+    while i < value {
+        if AstNodes[i].kind == 7 && AstNodes[i].d == 4 && AstNodes[i].f == AstNodes[nid].e
+            && Fns[AstNodes[i].e].receiver == 2 {
+            refuse_name(AstNodes[i].tok, "compound assignment value may modify ", "");
+        }
+        i += 1;
+    }
 }
 
 // Returns true if no path leaves the statement at its end.
@@ -2158,6 +2259,7 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
     }
     if k == 15 {
         let _t = check_expr(AstNodes[nid].a);
+        check_discarded(AstNodes[nid].a);
         return false;
     }
     if k == 16 {
@@ -2480,8 +2582,12 @@ fn check_all()
         }
         if def != 0 {
             let tok = AstNodes[def].tok;
-            if is_builtin_name(tok) || trait_lookup(tok) != 0 {
+            check_type_name(tok);
+            if trait_lookup(tok) != 0 {
                 refuse_name(tok, "", " is also a builtin or trait name");
+            }
+            if !is_struct_type(ty) {
+                check_enum_names(def);
             }
         }
         i += 1;
@@ -2495,11 +2601,13 @@ fn check_all()
     while i < Tables.len() {
         let name = Tables[i].name_tok;
         check_new_name(name);
+        check_type_name(name);
         i += 1;
     }
     i = 0;
     while i < Traits.len() {
         let name = Traits[i].name_tok;
+        check_type_name(name);
         if trait_lookup(name) != i + 1 || durable_lookup(name) != 0 || method_lookup(0, name) != 0 || generic_lookup(name) != 0 {
             refuse_name(name, "", " is defined twice");
         }

@@ -1597,6 +1597,9 @@ fn parse_fields(is_struct: bool, visibility: bool) -> u64
             add_param(col, ty, count);
             Params[Params.len() - 1].is_private = private_field;
         } else {
+            if tok_is(col, "pub") || tok_is(col, "priv") {
+                refuse_name(col, "a column cannot have the name ", "");
+            }
             add_param(col, parse_signature_type(false), count);
         }
         count += 1;

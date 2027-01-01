@@ -4,7 +4,8 @@
 Collects the examples, the benchmarks and the programs in string literals of the
 Rust tests. Each program that the bootstrap compiler accepts must pass
 `axiom check`. If it has a `main`, it must also print the same lines and return
-the same result as `axiom run`, or both must fault.
+the same result as `axiom run`, or both must fault. An endless program is listed
+as a timeout.
 
     python3 bench/selfhost/differential.py target/debug/axiom target/bootstrap/axiomc
 
@@ -35,6 +36,8 @@ LITERAL = re.compile(
 )
 ESCAPE = re.compile(r"\\(\n\s*|.)", re.DOTALL)
 HOST = re.compile(r"\b(?:Net|Clock|Rand|Io|Fs)\s*\.|axiom_tcp_|axiom_net_")
+# Limits of the interpreter that say nothing about the program.
+LIMIT = re.compile(r"fuel exhausted|calls deep|unknown function")
 RESULT = "[Axiom Stage-1 Native] "
 
 
@@ -124,12 +127,20 @@ class Runner:
 
     def reference(self, path, folder):
         ran = self.call(self.axiom, "run", path, cwd=folder)
+        if ran.returncode and LIMIT.search(ran.stdout + ran.stderr):
+            exe = folder / "reference"
+            options = ("--target", "native", "--no-cache", "-o", exe)
+            built = self.call(self.axiom, "build", path, *options, cwd=folder)
+            if built.returncode:
+                return None, (built.stdout + built.stderr).strip()[-200:]
+            ran = self.call(exe, cwd=folder)
         if ran.returncode:
             return "fault", (ran.stdout + ran.stderr).strip()[-200:]
         *lines, last = ran.stdout.splitlines() or [""]
-        if " => " not in last:
+        found = re.search(r" => (.*)|^\[Axiom Native\] (.*)", last)
+        if not found:
             return None, "no result line"
-        return (lines, last.rsplit(" => ", 1)[1]), ""
+        return (lines, found[1] or found[2]), ""
 
     def compare(self, name, text, path):
         folder = Path(tempfile.mkdtemp(dir=self.work))
@@ -149,7 +160,6 @@ class Runner:
                 return row
             check = self.call(self.axiom, "check", path, "--no-cache", "--json")
             if check.returncode:
-                # An `=>` of the harness would hide which pass refused it.
                 plain = self.call(self.axiom, "check", path, "--no-cache")
                 lines = (plain.stdout + plain.stderr).splitlines()
                 found = [x.strip() for x in lines if "✗" in x or "error" in x]
