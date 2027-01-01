@@ -982,6 +982,9 @@ fn type_name(ty: u64) -> str
         }
         i += 1;
     }
+    if ty == 1 {
+        return "no value";
+    }
     if ty == 8 {
         return "a generic type parameter";
     }

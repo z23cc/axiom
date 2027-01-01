@@ -117,24 +117,29 @@ function uses(lo, hi,    i, at, what) {
 
 # --- dead comparisons. A fact (d, subject, N) says that the subject is not N in block or chain d.
 
-function forget(d, lo, hi, all,    i, f, part, changed) {
+# The code in lo..hi-1 can change each variable that it assigns, and what any other subject reads.
+function forget(d, lo, hi,    i, changed) {
     for (i = lo; i < hi; i++) {
         if (T[i] == "let") changed[T[i + 1] == "mut" ? T[i + 2] : T[i + 1]] = 1
         if (T[i] ~ /^(=|\+=|-=|\*=|\/=)$/ && name(i - 1) && T[i - 2] != ".") changed[T[i - 1]] = 1
     }
-    for (f in Fact) {
+    forget_in(Fact, d, changed)
+    forget_in(Later, d, changed)
+}
+
+function forget_in(facts, d, changed,    f, part) {
+    for (f in facts) {
         split(f, part, SUBSEP)
         if (part[1] != d) continue
-        # Any statement can change what a subject other than a variable reads.
-        if (all && part[2] !~ /^[A-Za-z_0-9]+$/) delete Fact[f]
-        else for (i in changed) if (index(" " part[4] " ", " " i " ")) delete Fact[f]
+        if (part[2] !~ /^[A-Za-z_0-9]+$/) delete facts[f]
+        else if (part[2] in changed) delete facts[f]
     }
 }
 
-# The names in a subject, which is the last part of the key of a fact.
-function names(lo, hi,    s) {
-    for (s = ""; lo < hi; lo++) if (name(lo)) s = s " " T[lo]
-    return substr(s, 2)
+# Whether lo..hi-1 calls a function that can change what a subject reads.
+function calls(lo, hi) {
+    for (; lo < hi; lo++) if (name(lo) && T[lo + 1] == "(" && T[lo] !~ /^(peek_k|byte_at|len)$/) return 1
+    return 0
 }
 
 # A comparison in lo..hi-1 that a fact of `chain` or `block` makes false is an error. With
@@ -155,10 +160,16 @@ function condition(lo, hi, block, chain, learn,    i, from, parts, key) {
         if (from > lo || i < hi) { condition(from, i, block, chain, 0); parts++ }
         from = i + 1
     }
-    if (parts > 1 || T[hi - 2] != "==" || !number(hi - 1)) return
+    if (parts > 1) return
+    if (calls(lo, hi)) {
+        forget(block, lo, lo)
+        forget(chain, lo, lo)
+        return
+    }
+    if (T[hi - 2] != "==" || !number(hi - 1)) return
     for (i = lo; i < hi - 2; i++) if (T[i] ~ /^[-+*\/%<>!]$/) return
     Compared++
-    key = text_of(lo, hi - 2) SUBSEP T[hi - 1] SUBSEP names(lo, hi - 2)
+    key = text_of(lo, hi - 2) SUBSEP T[hi - 1]
     if ((chain, key) in Fact) error(lo, "`" text_of(lo, hi - 2) " == " T[hi - 1] "` is never true, " Fact[chain, key] " has taken it")
     else if ((block, key) in Fact) error(lo, "`" text_of(lo, hi - 2) " == " T[hi - 1] "` is never true, " Fact[block, key] " has taken it")
     else if (learn) Fact[chain, key] = At[lo]
@@ -181,12 +192,12 @@ function if_chain(i, block,    chain, from, body, reach, f, part, closed, all) {
         walk(body + 1, Pair[body])
         if (!Left) {
             reach = all = 0
-            forget(block, body, Pair[body], 1)
+            forget(block, body, Pair[body])
         }
         # Behind the chain these facts hold only if each branch up to here has left.
         if (reach) for (f in Fact) {
             split(f, part, SUBSEP)
-            if (part[1] == chain) Later[block, part[2], part[3], part[4]] = Fact[f]
+            if (part[1] == chain) Later[block, part[2], part[3]] = Fact[f]
         }
         i = Pair[body] + 1
         if (T[i] != "else") break
@@ -227,7 +238,7 @@ function walk(lo, hi,    block, i, from, left) {
             } else i++
         }
         if (T[i] == ";") i++
-        forget(block, from, i, 1)
+        forget(block, from, i)
     }
     drop(block)
     Left = left

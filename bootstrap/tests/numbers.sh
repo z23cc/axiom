@@ -37,11 +37,16 @@ fn good(nid: u64) -> u64 uses { AstNodes, Tokens } {
     if peek_k() == 2 { return 7; }
     advance();
     if peek_k() == 2 { return 8; }
+    if !eat(32) { return 9; }
+    if peek_k() == 2 || (eat(32) && peek_k() == 2) { return 10; }
+    k = AstNodes[nid].kind;
+    if k == 6 { return 11; } else if nid == 5 { k = AstNodes[nid].kind; }
+    if k == 6 { return 12; }
     while nid == 9 { if nid == 9 { break; } nid = 9; }
     new_node(200, 0)
 }
 AX
-awk -f bootstrap/numbers.awk "$out/good.ax" > /dev/null
+awk -f bootstrap/numbers.awk "$out/good.ax" > "$out/log" || { cat "$out/log" >&2; exit 1; }
 
 # check_mistake NAME MESSAGE < function
 check_mistake() {
