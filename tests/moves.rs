@@ -162,7 +162,7 @@ fn a_new_value_replaces_one_that_was_moved() {
             "4277",
         ),
         (
-            "let mut buf = mk(0); let c = Channel<Vec<u64>>.new(4); for i in 0..3 { buf.push(i); let full = take buf; c.send(take full); buf = Vec.new(); } END let r = c.recv(); r.len() * 1000 + buf.len() * 100 + j[0]",
+            "let mut buf = mk(0); let c = Channel<Vec<u64>>.new(4); for i in 0..3 { buf.push(i); let full = take buf; c.send(take full); buf = []; } END let r = c.recv(); r.len() * 1000 + buf.len() * 100 + j[0]",
             "3077",
         ),
         (
@@ -178,7 +178,7 @@ fn a_new_value_replaces_one_that_was_moved() {
             "77",
         ),
         (
-            "let mut s = 0; par_for i in 0..9 reduce(+: s) { let v = mk(i); s = s + eat(take v); } s",
+            "let mut s = 0; par_for i in 0..9 reduce(+: s) { let v = mk(i); s += eat(take v); } s",
             "18",
         ),
     ]);
@@ -287,7 +287,7 @@ fn a_value_with_an_owner_is_moved_from_no_place() {
                 continue;
             }
             let program = |src: &str| {
-                let setup = "let mut m = Map<u64, T>.new(); m.set(1, mk(1));
+                let setup = "let mut m = Map<u64, T>.new(); m[1] = mk(1);
                     let p = new H { f: mk(1) }; let n = m.len();";
                 let out = match out {
                     "" => String::new(),
@@ -303,7 +303,7 @@ fn a_value_with_an_owner_is_moved_from_no_place() {
                      struct V {{ v: Vec<u64> }}
                      struct H {{ f: T }}
                      enum E {{ A {{ f: T }}, B }}
-                     impl V {{ fn done(take self) -> u64 {{ self.v.get(0) }} }}
+                     impl V {{ fn done(take self) -> u64 {{ self.v[0] }} }}
                      fn mk(n: u64) -> T {{ {new} }}
                      fn eat(take x: T) -> u64 {{ x.first() }}
                      {out}
@@ -491,7 +491,7 @@ fn a_handler_and_the_code_it_handles_do_not_both_use_a_container_that_goes_away(
 fn a_handler_uses_what_is_around_it_and_can_fill_a_table() {
     let cases = [
         (
-            "let mut m = Map<u64, u64>.new(); let r = handle Log.note(4) with Log { note(x) => if x > 0 { m.set(x, 1); 1 } else { 0 } }; r + m.len()",
+            "let mut m = Map<u64, u64>.new(); let r = handle Log.note(4) with Log { note(x) => if x > 0 { m[x] = 1; 1 } else { 0 } }; r + m.len()",
             2,
         ),
         (
@@ -629,15 +629,15 @@ fn a_value_with_one_owner_at_a_time_runs() {
                 44,
             ),
             (
-                "let h = new H { v: mk(1) }; let mut n = 5; n = h.v.get(1); n + eath(take h)",
+                "let h = new H { v: mk(1) }; let mut n = 5; n = h.v[1]; n + eath(take h)",
                 4,
             ),
             (
-                "let h = new H { v: mk(1) }; let mut o = mk(5); o = mk(h.v.get(1)); o[0] + eath(take h)",
+                "let h = new H { v: mk(1) }; let mut o = mk(5); o = mk(h.v[1]); o[0] + eath(take h)",
                 4,
             ),
             (
-                "let q = mkq(1); let n = match q { Q.A as d => d.v.get(1), Q.B => 9 }; n + eatq(take q)",
+                "let q = mkq(1); let n = match q { Q.A as d => d.v[1], Q.B => 9 }; n + eatq(take q)",
                 4,
             ),
             (
@@ -668,7 +668,7 @@ fn a_value_with_one_owner_at_a_time_runs() {
     ];
     runs(&all_cases(&items, "Net", &tiers), ALL, "2");
     let tasks = [(
-        "let q = mkq(1); let c = Channel<Q>.new(2); c.send(take q); let r = c.recv(); match r { Q.A as d => d.v.get(1), Q.B => 9 }",
+        "let q = mkq(1); let c = Channel<Q>.new(2); c.send(take q); let r = c.recv(); match r { Q.A as d => d.v[1], Q.B => 9 }",
         2,
     )];
     runs(&all_cases(&items, "Task", &tasks), ALL, "1");

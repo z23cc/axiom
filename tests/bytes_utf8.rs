@@ -140,10 +140,7 @@ fn main() -> u64 {
 #[test]
 fn user_modules_cannot_access_raw_utf8_methods() {
     for module in ["demo", "std_bytes"] {
-        for (init, receiver) in [
-            ("Vec<u8>.new()", "v"),
-            ("new Local { data: Vec<u8>.new() }", "v.data"),
-        ] {
+        for (init, receiver) in [("Vec<u8>.new()", "v"), ("new Local { data: [] }", "v.data")] {
             for method in ["__freeze_utf8", "__copy_utf8"] {
                 let source = format!(
                     "pure module {module}

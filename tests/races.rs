@@ -58,7 +58,7 @@ fn all_run(cases: &[(&str, u64)]) {
 
 #[test]
 fn a_turn_of_par_for_changes_only_what_is_its_own() {
-    const V: &str = "let mut v = Vec<u64>.new(); for i in 0..99 { v.push(0); }";
+    const V: &str = "let mut v: Vec<u64> = []; for i in 0..99 { v.push(0); }";
     let all = [
         // Only in some statements or expressions.
         (
@@ -174,7 +174,7 @@ fn turns_of_par_for_that_have_nothing_in_common_run() {
             987,
         ),
         (
-            "let mut v = [1, 2, 3]; par_for i in 0..3 { v.set(i, v[i] * v.get(i)); } v.wrapping_sum()",
+            "let mut v = [1, 2, 3]; par_for i in 0..3 { v.set(i, v[i] * v[i]); } v.wrapping_sum()",
             14,
         ),
         (

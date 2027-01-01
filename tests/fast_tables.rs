@@ -137,7 +137,7 @@ fn table_columns_of_every_type_keep_their_values_as_they_grow() {
                 if p.a != i || p.b != i + 1 || p.c != i + 2 {{ return 1; }}
                 if number(Row[i].e) != number(shape(i)) {{ return 2; }}
                 if Row[i].on != (i % 2 == 0) {{ return 3; }}
-                x = x + Row[i].x;
+                x += Row[i].x;
             }}
             if x != 1500.0 {{ return 4; }}
             Row[2999].p = new P {{ a: 7, b: 8, c: 9 }};
@@ -213,7 +213,7 @@ fn every_engine_stops_at_a_key_that_is_not_a_row() {
         (1, "T[1].x"),
         (1, "if T[1].on { 1 } else { 0 }"),
         (1, "if T[1].rate > 1.0 { 1 } else { 0 }"),
-        (1, "Str.len(T[1].name)"),
+        (1, "T[1].name.len()"),
         (1, "T[1].x = 2; 0"),
         (1, "T[1].on = false; 0"),
         (1, "T[1].rate = 2.5; 0"),
@@ -477,7 +477,7 @@ table T {{
     k: u64,
     v: {column},
 }}
-fn one() -> Map<u64, u64> {{ let mut m = Map<u64, u64>.new(); m.set(1, 42); m }}
+fn one() -> Map<u64, u64> {{ let mut m = Map<u64, u64>.new(); m[1] = 42; m }}
 fn add() uses {{ T }} {{ T.insert(1, {value}); }}
 fn main() -> u64 uses {{ T }} {{ add(); T[0].{get} }}"
         );

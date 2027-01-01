@@ -454,7 +454,7 @@ fn a_range_bound_keeps_the_left_side_of_and_through_the_right() {
                  fn main() -> u64 uses {{ Console }} {{
                      {setup}
                      let mut n = 0;
-                     for i in 0..turns({left}.id == 3 && look(mk(4)) == 4) {{ n = n + 1; }}
+                     for i in 0..turns({left}.id == 3 && look(mk(4)) == 4) {{ n += 1; }}
                      n
                  }}"
             ),
@@ -527,7 +527,7 @@ fn a_vector_literal_in_an_expression_ends_with_its_statement() {
             8,
         ),
         (
-            "let mut s = 0; for i in 0..2 { let n = [mk(1)].len(); p(i); s = s + n; } s",
+            "let mut s = 0; for i in 0..2 { let n = [mk(1)].len(); p(i); s += n; } s",
             &["make 1", "drop 1", "p 0", "make 1", "drop 1", "p 1"],
             2,
         ),

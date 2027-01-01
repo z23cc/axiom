@@ -10,7 +10,7 @@ use support::cli;
 const FORMS: &[(&str, u64)] = &[
     ("let v = made(20); reuse(); all(v) + v.len()", 210),
     (
-        "let mut v = Vec<T>.with_capacity(2); for i in 0..5 { v.push(new(i)); } reuse(); k(v[4]) * 10 + k(v.get(3))",
+        "let mut v = Vec<T>.with_capacity(2); for i in 0..5 { v.push(new(i)); } reuse(); k(v[4]) * 10 + k(v[3])",
         43,
     ),
     (
@@ -27,7 +27,7 @@ const FORMS: &[(&str, u64)] = &[
         185,
     ),
     (
-        "let mut v = made(3); let x = new(8); v[0] = x; let y = new(5); v.set(2, y); v.set(1, new(6)); reuse(); k(v[0]) * 100 + k(v[1]) * 10 + k(v[2])",
+        "let mut v = made(3); let x = new(8); v[0] = x; let y = new(5); v[2] = y; v[1] = new(6); reuse(); k(v[0]) * 100 + k(v[1]) * 10 + k(v[2])",
         865,
     ),
     (
@@ -123,18 +123,18 @@ const ELEMENTS: &[[&str; 3]] = &[
     ["Vec<u64>", "row(n)", "x.len()"],
     [
         "Vec<str>",
-        "let mut v = Vec.new_str(); for i in 0..n { v.push(\"a\"); } v",
+        "let mut v: Vec<str> = []; for i in 0..n { v.push(\"a\"); } v",
         "x.len()",
     ],
     [
         "Map<str,u64>",
-        "let mut m = Map<str,u64>.new(); m.set(\"a\", n); m",
-        "x.get(\"a\")",
+        "let mut m = Map<str,u64>.new(); m[\"a\"] = n; m",
+        "x.get_or(\"a\", 0)",
     ],
     [
         "Option<u64>",
         "if n == 0 { Option<u64>.None } else { new Option<u64>.Some { value: n } }",
-        "match x { Option<u64>.Some as s => s.value, Option<u64>.None => 0 }",
+        "match x { Some(s) => s, None => 0 }",
     ],
 ];
 
@@ -173,10 +173,10 @@ fn a_container_keeps_only_what_nothing_else_owns() {
             "g.push(if g.len() > 9 { x } else { new() });",
             owned_by_another,
         ),
-        ("g.set(0, v[0]);", owned_by_another),
-        ("g[0] = h.v.get(0);", owned_by_another),
+        ("g[0] = v[0];", owned_by_another),
+        ("g[0] = h.v[0];", owned_by_another),
         ("g.push(b.x);", owned_by_another),
-        ("let y = h.v.get(0); g.push(y);", owned_by_another),
+        ("let y = h.v[0]; g.push(y);", owned_by_another),
         ("for y in h.v { g.push(y); }", owned_by_another),
         ("let mut y = new(); y = b.x; g.push(y);", owned_by_another),
         (
@@ -188,10 +188,7 @@ fn a_container_keeps_only_what_nothing_else_owns() {
             owned_by_another,
         ),
         ("let n: Vec<T> = [new(), x];", owned_by_another),
-        (
-            "let mut m = Map<u64,T>.new(); m.set(1, x);",
-            owned_by_another,
-        ),
+        ("let mut m = Map<u64,T>.new(); m[1] = x;", owned_by_another),
         (
             "let mut m = Map<u64,T>.new(); m[1] = b.x;",
             owned_by_another,
@@ -383,7 +380,7 @@ fn a_variable_gets_a_new_value_after_a_container_kept_the_old_one() {
         ),
     ] {
         let source = format!(
-            "{ROWS}fn main() -> u64 {{ let mut g = Vec<Vec<u64>>.new(); let g0: Vec<Vec<u64>> = [row(5)]; {body} }}"
+            "{ROWS}fn main() -> u64 {{ let mut g: Vec<Vec<u64>> = []; let g0: Vec<Vec<u64>> = [row(5)]; {body} }}"
         );
         runs(&source, ALL, value);
     }
@@ -453,7 +450,7 @@ fn main() -> u64 uses {{ Log }} {{
 fn a_pushed_resource_lives_until_vector_exit() {
     resource_drops(
         "",
-        "let mut v = Vec<Res>.new(); v.push(res(1)); Log.insert(9);",
+        "let mut v: Vec<Res> = []; v.push(res(1)); Log.insert(9);",
         "91",
     );
 }
@@ -462,10 +459,10 @@ fn a_pushed_resource_lives_until_vector_exit() {
 fn set_drops_the_old_resource_before_vector_exit() {
     resource_drops(
         "",
-        "let mut v = Vec<Res>.new();
+        "let mut v: Vec<Res> = [];
         v.push(res(1));
         Log.insert(8);
-        v.set(0, res(2));
+        v[0] = res(2);
         Log.insert(9);",
         "8192",
     );
@@ -587,7 +584,7 @@ fn main() -> u64 {{ 1 }}"
 fn replacing_a_holder_drops_its_resource_before_vector_exit() {
     resource_drops(
         "struct Holder { r: Res }",
-        "let mut v = Vec<Holder>.new();
+        "let mut v: Vec<Holder> = [];
         let r = res(1);
         let h = new Holder { r: r };
         v.push(h);
@@ -609,7 +606,7 @@ fn iteration_cannot_read_a_holder_after_its_resource_was_replaced() {
         fn main() -> u64 uses {{ Log }} {{
             let mut v = [make(1), make(2)];
             for x in v {{
-                if x.r.id == 1 {{ v.set(1, make(3)); }}
+                if x.r.id == 1 {{ v[1] = make(3); }}
             }}
             Log.len()
         }}"
@@ -624,7 +621,7 @@ fn breaking_after_replacement_drops_each_holder_resource_once() {
         HOLDER,
         "let mut v = [make(1), make(2)];
         for x in v {
-            if x.r.id == 1 { v.set(1, make(3)); break; }
+            if x.r.id == 1 { v[1] = make(3); break; }
         }
         Log.insert(9);",
         "2913",
@@ -737,7 +734,7 @@ fn a_vector_declares_the_effects_of_its_elements_fields() {
     let source = format!(
         "{RESOURCE}
 struct Holder {{ r: Res }}
-fn f() {{ let v = Vec<Holder>.new(); }}
+fn f() {{ let v: Vec<Holder> = []; }}
 fn main() -> u64 {{ 1 }}"
     );
     refused(&source, "UNDECLARED_EFFECT");
@@ -847,8 +844,8 @@ fn made() -> Vec<E> { [E.Y, new E.X { n: 1 }] }";
         refused(&source, "UNKNOWN_METHOD");
     }
     for vector in [
-        "let mut v = Vec<R>.new();",
-        "let mut v: Vec<R> = Vec.new();",
+        "let mut v: Vec<R> = [];",
+        "let mut v: Vec<R> = [];",
         "let mut v: Vec<R> = Vec.with_capacity(2);",
     ] {
         let source = format!(

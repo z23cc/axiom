@@ -435,9 +435,8 @@ fn shorthand_and_full_syntax_prove_the_same_contract() {
             .map(|(status, _)| status.trim().to_owned())
             .unwrap_or_else(|| panic!("{out}"))
     }
-    let full = verdict(
-        "let y = new Option<u64>.Some { value: x }; match y { Option<u64>.Some as s => s.value, Option<u64>.None => 0, }",
-    );
+    let full =
+        verdict("let y = new Option<u64>.Some { value: x }; match y { Some(s) => s, None => 0, }");
     let short = verdict("let y = Some(x); match y { Some(v) => v, None => 0, }");
     assert!(full.contains("Proven"), "{full}");
     assert_eq!(short, full);
@@ -515,7 +514,7 @@ fn main() -> u64 {{ f(Some(42)) }}
         native_union(&format!(
             r#"module text
 fn f(x: {ty}) -> u64 {{
-    match x {{ Option<str>.Some as s => if Str.eq(s.value, "yes") {{ 42 }} else {{ 1 }}, _ => 0 }}
+    match x {{ Option<str>.Some as s => if s.value == "yes" {{ 42 }} else {{ 1 }}, _ => 0 }}
 }}
 fn main() -> u64 {{ f(Some("yes")) }}
 "#
@@ -693,7 +692,7 @@ fn main() -> u64 { f(id(2.5)) + f(id(7)) }
 #[test]
 fn vector_elements_supply_the_type_of_none_in_either_order() {
     for body in [
-        "let v = [Some(42), None]; match v[1] { Some => 1, _ => 42 }",
+        "let v = [Some(42), None]; match v[1] { Some(_) => 1, _ => 42 }",
         "let v = [None, Some(42)]; match v[1] { Some(x) => x, _ => 1 }",
     ] {
         let source = format!("module elements\nfn main() -> u64 {{ {body} }}");
@@ -753,10 +752,7 @@ fn closure_results_can_constrain_none_without_guessing_arithmetic_types() {
 
 #[test]
 fn full_patterns_decide_the_type_of_none_when_they_agree() {
-    for arms in [
-        "Option<u64>.Some as s => s.value, None => 42",
-        "None => 42, Option<u64>.Some as s => s.value",
-    ] {
+    for arms in ["Some(s) => s, None => 42", "None => 42, Some(s) => s"] {
         check_and_run_with_wasm(&format!(
             "module arms\nfn main() -> u64 {{ match None {{ {arms} }} }}"
         ));

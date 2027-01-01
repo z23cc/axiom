@@ -62,14 +62,14 @@ fn signed_loops_and_tails_keep_the_sign() {
             if half == -41 && shifted == -62 && real == -83.0 && low == -7
                 && v.filter(|x| x < 0).count() == 21 { 1 } else { 0 }
         }", "", &[
-        ("let mut v = Vec<i64>.new(); for i in 0..20 { v.push(-7); v.push(3); } v.push(-3); check(v)",1),
-        ("let mut v = Vec<Small>.new(); v.push(-7); v.push(3); v.sort();
-          if v.slice(0, 1).get(0) == -7 && total(v) == -7 && v.wrapping_sum() == -4 { 1 } else { 0 }",1),
+        ("let mut v: Vec<i64> = []; for i in 0..20 { v.push(-7); v.push(3); } v.push(-3); check(v)",1),
+        ("let mut v: Vec<Small> = []; v.push(-7); v.push(3); v.sort();
+          if v.slice(0, 1)[0] == -7 && total(v) == -7 && v.wrapping_sum() == -4 { 1 } else { 0 }",1),
         ("let v: Vec<i64> = [I64.MAX, 1]; if v.wrapping_sum() == I64.MIN { 1 } else { 0 }",1),
         ("let v = [-7, 3]; let flags: Vec<bool> = v.map(|x| x < 0);
           if flags[0] && !flags[1] && v.find(|x| x < 0) == -7 && v.find(|x| x == 0) == -1 { 1 } else { 0 }",1),
-        ("let mut v = Vec<bool>.new(); if v.pop() { 0 } else { 1 }",1),
-        ("let mut v = Vec<i64>.new(); if v.pop() == 0 && v.wrapping_sum() == 0 { 1 } else { 0 }",1),
+        ("let mut v: Vec<bool> = []; if v.pop() { 0 } else { 1 }",1),
+        ("let mut v: Vec<i64> = []; if v.pop() == 0 && v.wrapping_sum() == 0 { 1 } else { 0 }",1),
         ("let v = [2, 3]; if v.find(|x| x == 3) == 3 && v.wrapping_sum() == 5 { 1 } else { 0 }",1),
     ]);
 }

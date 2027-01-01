@@ -56,23 +56,23 @@ fn arm64_full_ssa_hoists_partition_data_only_when_stable() {
             "module partition
             fn sort(mut v: Vec<u64>, lo: u64, hi: u64) {{
                 if lo + 1 < hi {{
-                    let pivot = v.get(hi - 1);
+                    let pivot = v[hi - 1];
                     let mut i = lo;
                     let mut j = lo;
                     while j < hi - 1 {{
-                        let x = v.get(j);
+                        let x = v[j];
                         if x < pivot {{
-                            let y = v.get(i);
+                            let y = v[i];
                             {push}
-                            v.set(i, x);
-                            v.set(j, y);
-                            i = i + 1;
+                            v[i] = x;
+                            v[j] = y;
+                            i += 1;
                         }}
-                        j = j + 1;
+                        j += 1;
                     }}
-                    let last = v.get(i);
-                    v.set(i, pivot);
-                    v.set(hi - 1, last);
+                    let last = v[i];
+                    v[i] = pivot;
+                    v[hi - 1] = last;
                     sort(mut v, lo, i);
                     sort(mut v, i + 1, hi);
                 }}
@@ -82,8 +82,8 @@ fn arm64_full_ssa_hoists_partition_data_only_when_stable() {
                 v.push(4); v.push(1); v.push(5); v.push(2); v.push(3);
                 let blocker = Vec.with_capacity(64);
                 sort(mut v, 0, 5);
-                assert(v.get(0) == 1 && v.get(1) == 2 && v.get(2) == 3);
-                assert(v.get(3) == 4 && v.get(4) == 5);
+                assert(v[0] == 1 && v[1] == 2 && v[2] == 3);
+                assert(v[3] == 4 && v[4] == 5);
                 v.len() + blocker.len()
             }}"
         );

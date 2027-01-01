@@ -19,7 +19,7 @@ fn all_give_with(fns: &str, cases: &[(&str, &str, &str)]) {
         .collect();
     let checks: String = (cases.iter().enumerate())
         .map(|(nth, (_, _, value))| {
-            format!("if case_{nth}() == {value} {{ ok = ok + 1; }} else {{ return {nth}000; }}\n")
+            format!("if case_{nth}() == {value} {{ ok += 1; }} else {{ return {nth}000; }}\n")
         })
         .collect();
     let main = format!("fn main() -> u64 {{ let mut ok = 0; {checks} ok }}");
@@ -94,7 +94,7 @@ fn a_pipeline_over_numbers_below_zero_is_signed() {
         ),
         (
             "i64",
-            "let mut s: i64 = 0; for y in (-2..3) { s = s * 10 + y; } s",
+            "let mut s: i64 = 0; for y in -2..3 { s = s * 10 + y; } s",
             "-20988",
         ),
         (
@@ -136,7 +136,7 @@ fn a_closure_does_not_change_the_variables_around_a_pipeline() {
         (
             "i64",
             "let mut acc: i64 = 7; let s = (-2..3).fold(0, |acc, x| acc + x * x);
-             acc = acc + 1; s * 1000 + acc",
+             acc += 1; s * 1000 + acc",
             "10008",
         ),
         (
@@ -253,7 +253,7 @@ fn a_range_in_a_variable_can_be_cut_and_searched() {
     for (body, value) in [
         ("r.slice(1, 4).len()", "3"),
         ("r.slice(1, 4).wrapping_sum()", "12"),
-        ("r.slice(1, 4).slice(1, 3).get(0)", "4"),
+        ("r.slice(1, 4).slice(1, 3)[0]", "4"),
         ("if r.contains(2) && !r.contains(7) { 1 } else { 0 }", "1"),
     ] {
         let source = format!("module m\nfn main() -> u64 {{ let r = (2..7); {body} }}");
@@ -284,7 +284,7 @@ fn a_pipeline_with_the_wrong_types_is_refused() {
         ("[1, 2].map(|x| 1.5).len()", "holds u64"),
         ("(0.5..4.5).count()", "bounds of a range"),
         (
-            "let mut n = 0; for i in 0.5..4.5 { n = n + 1; } n",
+            "let mut n = 0; for i in 0.5..4.5 { n += 1; } n",
             "bounds of a range",
         ),
         ("[1, 2].filter(|x| x + 1).sum()", "returns bool"),
@@ -416,7 +416,7 @@ fn the_sum_of_a_pipeline_can_overflow() {
     for sum in [
         "v.map(|x| x).sum()",
         "v.filter(|x| x > 0).sum()",
-        "Range.new(0, 3).map(|x| x + 9223372036854775807).sum()",
+        "(0..3).map(|x| x + 9223372036854775807).sum()",
     ] {
         let source =
             format!("module m\nfn main() -> u64 {{ let v = [18446744073709551615, 2]; {sum} }}");
@@ -630,7 +630,7 @@ fn a_pipeline_can_start_with_a_field_an_element_or_a_call() {
                 12,
             ),
             (
-                "let mut m = Map<u64, Vec<u64>>.new(); m.set(0, [1, 2, 3]);
+                "let mut m = Map<u64, Vec<u64>>.new(); m[0] = [1, 2, 3];
                  m[0].map(|x| x * 2).sum()",
                 12,
             ),
@@ -678,25 +678,25 @@ fn a_pipeline_does_not_see_what_the_loop_changes() {
         &[
             (
                 "let mut v = [10, 20, 30]; let mut s = 0;
-                 for x in v.map(|x| x + 1) { v[1] = 999; v[2] = 999; s = s + x; }
+                 for x in v.map(|x| x + 1) { v[1] = 999; v[2] = 999; s += x; }
                  s",
                 63,
             ),
             (
                 "let mut v = [10, 20, 30]; let mut s = 0;
-                 for x in v.filter(|x| x > 10) { v[1] = 999; v[2] = 999; s = s + x; }
+                 for x in v.filter(|x| x > 10) { v[1] = 999; v[2] = 999; s += x; }
                  s",
                 50,
             ),
             (
                 "let mut v = [10, 20, 30]; let mut w = v; let mut s = 0;
-                 for x in v.map(|x| x + 1) { w[1] = 999; w[2] = 999; s = s + x; }
+                 for x in v.map(|x| x + 1) { w[1] = 999; w[2] = 999; s += x; }
                  s",
                 63,
             ),
             (
                 "let mut h = new H { v: [10, 20, 30] }; let mut s = 0;
-                 for x in h.v.map(|x| x + 1) { h.v.set(1, 999); h.v.set(2, 999); s = s + x; }
+                 for x in h.v.map(|x| x + 1) { h.v.set(1, 999); h.v.set(2, 999); s += x; }
                  s",
                 63,
             ),
@@ -725,7 +725,7 @@ fn a_step_reads_a_captured_variable_as_it_was_before_the_pipeline() {
             (
                 "let mut c = 1; let mut s = 0;
                  for y in (0..3).map(|x| c + x) {
-                     c = c + 50; s = s * 100 + y;
+                     c += 50; s = s * 100 + y;
                  }
                  s * 1000 + c",
                 10203151,
@@ -744,7 +744,7 @@ fn a_step_reads_a_captured_variable_as_it_was_before_the_pipeline() {
         "struct P { a: u64, b: u64 }",
         &[(
             "let mut p = new P { a: 1, b: 2 }; let mut s = 0;
-             for y in (0..3).map(|x| p.a + x) { p.a = p.a + 50; s = s * 100 + y; }
+             for y in (0..3).map(|x| p.a + x) { p.a += 50; s = s * 100 + y; }
              s * 1000 + p.a",
             10203151,
         )],
@@ -766,21 +766,21 @@ fn a_step_takes_its_variables_from_before_the_loop() {
             ),
             (
                 "let mut k = 0; let mut n = 0; let v = [1, 2, 3, 4];
-                 for y in v.map(|x| x + k) { k = k + 10; n = n * 100 + y; }
+                 for y in v.map(|x| x + k) { k += 10; n = n * 100 + y; }
                  n",
                 1020304,
             ),
             (
                 "let mut k = 0; let mut n = 0; let v = [1, 2, 3, 4];
                  for y in v.map(|x| if x > 0 { return x + k; } else { 0 }) {
-                     k = k + 10; n = n * 100 + y;
+                     k += 10; n = n * 100 + y;
                  }
                  n",
                 1020304,
             ),
             (
                 "let mut i = 10; let mut n = 0;
-                 for y in (0..3).map(|x| x + i) { i = i + 1; n = n * 100 + y; }
+                 for y in (0..3).map(|x| x + i) { i += 1; n = n * 100 + y; }
                  n",
                 101112,
             ),
@@ -795,7 +795,7 @@ fn a_step_takes_its_variables_from_before_the_loop() {
             ),
             (
                 "let mut p = new P { a: 1, b: 2 }; let mut n = 0;
-                 for y in (0..3).map(|x| x + p.a) { p.a = p.a + 10; n = n * 100 + y; }
+                 for y in (0..3).map(|x| x + p.a) { p.a += 10; n = n * 100 + y; }
                  n",
                 10203,
             ),
@@ -817,13 +817,13 @@ fn a_step_takes_its_variables_from_before_the_loop() {
             // -1, 0, 1 and 2
             (
                 "let mut k: i64 = 0; let mut n: i64 = 0;
-                 for y in (-1..3).map(|x| x + k) { k = k + 10; n = n * 100 + y; }
+                 for y in (-1..3).map(|x| x + k) { k += 10; n = n * 100 + y; }
                  if n == -999898 { 1 } else { 0 }",
                 1,
             ),
             (
                 "let mut k = 0.0; let mut n = 0.0;
-                 for y in (0..3).map(|x| 1.0 + k) { k = k + 10.0; n = n + y; }
+                 for y in (0..3).map(|x| 1.0 + k) { k += 10.0; n += y; }
                  if n == 3.0 { 1 } else { 0 }",
                 1,
             ),

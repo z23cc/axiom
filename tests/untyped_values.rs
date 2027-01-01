@@ -51,7 +51,7 @@ fn all_give(cases: &[(&str, &str, &str)]) {
         .collect();
     let checks: String = (cases.iter().enumerate())
         .map(|(nth, (_, _, value))| {
-            format!("if case_{nth}() == {value} {{ ok = ok + 1; }} else {{ return {nth}000; }}\n")
+            format!("if case_{nth}() == {value} {{ ok += 1; }} else {{ return {nth}000; }}\n")
         })
         .collect();
     let uses = if bodies.contains("Mem.") {
@@ -87,12 +87,12 @@ fn a_vector_literal_holds_strings_without_a_written_type() {
         ("str", r#"let v = [id("b")]; f"{v[0]}""#, r#""b""#),
         (
             "str",
-            r#"let v = [Str.trim(" b ")]; let t = v.get(0); f"{t}""#,
+            r#"let v = [" b ".trim_ascii()]; let t = v[0]; f"{t}""#,
             r#""b""#,
         ),
         (
             "str",
-            r#"let a = words(); let v = [a[1], a.get(0)]; f"{v[0]}{v[1]}""#,
+            r#"let a = words(); let v = [a[1], a[0]]; f"{v[0]}{v[1]}""#,
             r#""cdab""#,
         ),
         (
@@ -112,7 +112,7 @@ fn a_vector_literal_holds_strings_without_a_written_type() {
         ),
         (
             "str",
-            r#"let mut m: Map<u64, str> = Map.new(); m.set(1, id("mm")); let v = [m.get(1)]; f"{v[0]}""#,
+            r#"let mut m: Map<u64, str> = Map<u64, str>.new(); m[1] = id("mm"); let v = [m.get_or(1, "")]; f"{v[0]}""#,
             r#""mm""#,
         ),
         (
@@ -133,7 +133,7 @@ fn a_vector_literal_holds_strings_without_a_written_type() {
         ),
         (
             "str",
-            r#"let p = p(); let w = new Names { all: [p.s, p.s], n: 1 }; f"{w.all.get(1)}""#,
+            r#"let p = p(); let w = new Names { all: [p.s, p.s], n: 1 }; f"{w.all[1]}""#,
             r#""six""#,
         ),
         (
@@ -143,7 +143,7 @@ fn a_vector_literal_holds_strings_without_a_written_type() {
         ),
         (
             "u64",
-            r#"let s = "11"; let v = [s, s]; Str.to_u64(v[0]) + Str.len(v[1])"#,
+            r#"let s = "11"; let v = [s, s]; v[0].parse_u64().unwrap_or(0) + v[1].len()"#,
             "13",
         ),
         (
@@ -194,7 +194,7 @@ fn a_vector_literal_of_an_alias_holds_what_the_alias_stands_for() {
         ),
         (
             "f64",
-            "let v = prices(); let w = new Shop { prices: [price()] }; v[1] + w.prices.get(0)",
+            "let v = prices(); let w = new Shop { prices: [price()] }; v[1] + w.prices[0]",
             "4.5",
         ),
         ("f64", "last([price(), 1.5])", "1.5"),
@@ -216,7 +216,7 @@ fn a_vector_literal_holds_floats_without_a_written_type() {
         ("u64", "let p = p(); let v = [p.n, 1]; v[0] + v[1]", "7"),
         (
             "u64",
-            r#"let v = [Str.len("abc"), words().len()]; v[0] + v[1]"#,
+            r#"let v = ["abc".len(), words().len()]; v[0] + v[1]"#,
             "5",
         ),
         ("u64", "let mut v = []; v.push(p().n); v[0]", "6"),
@@ -376,7 +376,7 @@ fn the_parameters_of_a_closure_have_the_types_of_the_arguments() {
         ),
         (
             "u64",
-            r#"let x = "abc"; let g = |y| y / 2; let v = [3, 5]; v.map(|x| g(x)).sum() + v.map(g).sum() + Str.len(x)"#,
+            r#"let x = "abc"; let g = |y| y / 2; let v = [3, 5]; v.map(|x| g(x)).sum() + v.map(g).sum() + x.len()"#,
             "9",
         ),
     ]);
@@ -455,7 +455,7 @@ fn a_closure_can_make_and_index_a_vector() {
         ),
         (
             "u64",
-            r#"let p = p(); let v = [1, 2]; v.fold(0, |a, x| a + x + Str.len(p.s))"#,
+            r#"let p = p(); let v = [1, 2]; v.fold(0, |a, x| a + x + p.s.len())"#,
             "9",
         ),
         (
@@ -550,7 +550,7 @@ fn a_closure_keeps_the_value_from_where_it_is_made() {
         // `number` and `number_of` have a `t` of their own.
         ("u64", "let t = 7; number(|x| x + t)", "12"),
         ("u64", "let t = 7; number_of(1, |x| x + t)", "8"),
-        ("u64", "let t = p().s; number(|x| x + Str.len(t))", "8"),
+        ("u64", "let t = p().s; number(|x| x + t.len())", "8"),
         // The name of the closure stands for a number.
         (
             "u64",
@@ -570,7 +570,7 @@ fn a_closure_keeps_the_vector_from_where_it_is_made() {
         ),
         (
             "u64",
-            r#"let v = [4, 5]; let g = |x| v[0] + x; let v = "s"; number(g) + Str.len(v)"#,
+            r#"let v = [4, 5]; let g = |x| v[0] + x; let v = "s"; number(g) + v.len()"#,
             "10",
         ),
         (
@@ -978,7 +978,7 @@ fn only_numbers_are_added_to_a_variable() {
         &[
             (
                 "let mut n = 5; n += 3; n -= 1; let mut p = new P { n: 1, s: \"a\" }; p.n += n; let mut v = [1, 2]; v[1] += p.n;
-                 let mut m = Map<u64, u64>.new(); m.set(1, 5); m[1] -= 2; v[1] * 10 + m[1]",
+                 let mut m = Map<u64, u64>.new(); m[1] = 5; m[1] = m.get_or(1, 0) - 2; v[1] * 10 + m.get_or(1, 0)",
                 103,
             ),
             ("let mut f = 1.5; f += 2.0; f -= 0.5; let mut i: i64 = 3; i -= 5; if f == 3.0 && i == -2 { 1 } else { 0 }", 1),
@@ -1109,11 +1109,7 @@ fn an_enum_in_a_tuple_or_from_a_generic_function_has_its_type() {
                 "let b = new Box<E> { v: E.B }; n(b.v)",
                 9,
             ),
-            (
-                "",
-                "let mut m = Map<u64, E>.new(); m.set(2, E.B); n(m[2])",
-                9,
-            ),
+            ("", "let mut m = Map<u64, E>.new(); m[2] = E.B; n(m[2])", 9),
             // The type of the result is made from `E`, and not from `E.B`.
             (
                 "fn op<T>(x: T) -> Option<T> { Some(x) }",
@@ -1169,7 +1165,7 @@ fn an_enum_with_a_known_variant_keeps_it_in_another_value() {
              let mut r = at(pay(q)) + n;
              let o = new Order {{ p: new Pay.Pending {{ id: 3 }}, n: 4 }};
              r = r * 100 + at(pay(o.p)) + o.n;
-             let s = new Option<Pay<Paid>>.Some {{ value: pay(new Pay.Pending {{ id: 3 }}) }};
+             let s: Option<Pay<Paid>> = Some(pay(new Pay.Pending {{ id: 3 }}));
              r = r * 100 + match s {{ Some(paid) => at(paid), None => 0 }};
              let b = new Box<Pay<Paid>> {{ v: pay(new Pay.Pending {{ id: 3 }}) }};
              r = r * 100 + at(b.v);

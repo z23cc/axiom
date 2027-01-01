@@ -87,7 +87,7 @@ fn a_long_function_does_not_slow_down_the_compiler() {
     for i in 0..2000 {
         writeln!(
             source,
-            "    let v{i} = s ^ {i}; if v{i} % 3 == 0 {{ s = s +% v{i}; }} else {{ s = s *% 3; }}"
+            "    let v{i} = s ^ {i}; if v{i} % 3 == 0 {{ s = s +% v{i}; }} else {{ s *%= 3; }}"
         )
         .unwrap();
     }

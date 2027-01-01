@@ -172,8 +172,8 @@ fn specialized(body: &str) -> (usize, String) {
 #[test]
 fn reserve_each_destination_once_for_the_exact_number_of_pushes() {
     let source = "let n = 37;
-        let mut a = Vec.new();
-        let mut b = Vec<u8>.new();
+        let mut a: Vec<u64> = [];
+        let mut b: Vec<u8> = [];
         for i in 5..n { a.push(i); b.push(i); a.push(i + 1); }";
     let (presized, text) = specialized(source);
     assert_eq!(presized, 1, "{text}");
@@ -181,7 +181,7 @@ fn reserve_each_destination_once_for_the_exact_number_of_pushes() {
     assert!(text.contains("Vec.with_capacity_u8(32)"), "{text}");
     let source = format!(
         "module scratch\nfn main() -> u64 {{ {source}
-                         a.len() + b.len() + a.get(63) + b.get(0) }}"
+                         a.len() + b.len() + a[63] + b[0] }}"
     );
     engines::runs(&source, engines::ENGINES, "138");
 
@@ -189,7 +189,7 @@ fn reserve_each_destination_once_for_the_exact_number_of_pushes() {
         let elem = if kind == "u8" { "i" } else { "1.0" };
         let (presized, text) = specialized(&format!(
             "let mut v = Vec<{kind}>.new(); let mut i = 7;
-             while i < 32 {{ v.push({elem}); i = i + 1; }}"
+             while i < 32 {{ v.push({elem}); i += 1; }}"
         ));
         assert_eq!(presized, 1, "{text}");
         assert!(
@@ -343,7 +343,7 @@ fn scalar_builtins_in_a_long_loop_keep_the_function_arena() {
         ),
         ("let mut v = Vec.new();", "v.push(i); n += v.pop();"),
         (
-            "let mut m = Map.new();",
+            "let mut m = Map<u64, u64>.new();",
             "m.set(i, i); if m.remove(i) { n += 1; }",
         ),
         (

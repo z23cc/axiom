@@ -68,7 +68,7 @@ fn a_task_waits_for_a_message_that_comes_later() {
              spawn { for _i in 0..3 { b.send(a.recv() + 1); } }
              spawn { for _i in 0..3 { c.send(b.recv() * 10); } }
              for i in 0..3 { a.send(i); }
-             let mut s: u64 = 0; for _i in 0..3 { s = s + c.recv(); } s",
+             let mut s: u64 = 0; for _i in 0..3 { s += c.recv(); } s",
             "60",
         ),
         // A task starts another one.
@@ -239,7 +239,7 @@ fn a_task_keeps_a_channel_alive_that_a_match_arm_binds() {
         "match c { let d => if k == 2 { SEND 1 } else { 0 } }",
         "match (k, c) { (0, _) => 0, (let n, let d) => if n == 2 { SEND 1 } else { 0 } }",
         "match (k, c) { (let n, let d) if n == 2 => if n > 0 { SEND 1 } else { 0 }, _ => 0 }",
-        "match (new H { c: c, n: k }).c { let d => if k == 2 { SEND 1 } else { 0 } }",
+        "match (new H { c, n: k }).c { let d => if k == 2 { SEND 1 } else { 0 } }",
         "match c { let e => match e { let d => if k == 2 { SEND 1 } else { 0 } } }",
         "match c { let e => if k == 2 { let d = e; SEND 1 } else { 0 } }",
         "match c { let d => if k == 2 { SEND return 1; } else { 0 } }",
@@ -274,13 +274,13 @@ fn a_task_gets_a_variable_of_every_type_that_the_compiler_can_find() {
         (
             "",
             "let c = Channel<u64>.new(); let mut m = Map<i64, u64>.with_capacity(4);
-             m.set(-1, 42); let x = m.get(-1); spawn { c.send(x); } c.recv()",
+             m[-1] = 42; let x = m.get_or(-1, 0); spawn { c.send(x); } c.recv()",
             "42",
         ),
         (
             "",
-            "let c = Channel<u64>.new(); let mut v = Vec<i64>.new(); v.push(-8);
-             for x in v { v.set(0, -1); spawn { if x == -8 { c.send(1); } else { c.send(0); } } }
+            "let c = Channel<u64>.new(); let mut v: Vec<i64> = []; v.push(-8);
+             for x in v { v[0] = -1; spawn { if x == -8 { c.send(1); } else { c.send(0); } } }
              c.recv()",
             "1",
         ),
@@ -294,8 +294,8 @@ fn a_task_gets_a_variable_of_every_type_that_the_compiler_can_find() {
         // The bounds of the loop are i64, so `/` is signed.
         (
             "",
-            "let c = Channel<i64>.new(); let mut m = Map<u64, i64>.with_capacity(4); m.set(0, 0);
-             let lo = -4 + m.get(0); let hi = -3 + m.get(0);
+            "let c = Channel<i64>.new(); let mut m = Map<u64, i64>.with_capacity(4); m[0] = 0;
+             let lo = -4 + m.get_or(0, 0); let hi = -3 + m.get_or(0, 0);
              for x in lo..hi { spawn { c.send(x / 2); } }
              if c.recv() == -2 { 1 } else { 0 }",
             "1",
@@ -346,7 +346,7 @@ fn a_spawn_in_a_server_block_can_take_a_vector_of_the_function() {
             &format!(
                 "module m
                  fn mk(n: u64) -> Vec<u64> {{ let mut v = Vec.new(); v.push(n); v }}
-                 fn eat(take v: Vec<u64>, c: Channel<u64>) uses {{ Task }} {{ c.send(v.get(0)); }}
+                 fn eat(take v: Vec<u64>, c: Channel<u64>) uses {{ Task }} {{ c.send(v[0]); }}
                  @client fn go(k: u64, c: Channel<u64>) -> u64 uses {{ Net, Task }} {{ let v = mk(k); @server {{ {block} }} }}
                  fn main() -> u64 uses {{ Net, Task }} {{ let c = Channel<u64>.new(); let mut s: u64 = 0; {body} s }}"
             ),
@@ -605,11 +605,7 @@ fn the_end_of_main_waits_for_the_tasks_that_run() {
         let line = out.find("late 689634\n");
         assert!(line.is_some() && line < out.rfind(" 5"), "{args:?}: {out}");
     }
-    stops(
-        &task("let v = [1]; let _x = v.get(n);"),
-        "out of bounds",
-        102,
-    );
+    stops(&task("let v = [1]; let _x = v[n];"), "out of bounds", 102);
     stops(&task("assert(n == 0);"), "assertion failed", 102);
     // A task that waits for a message ends with `main`, and is not a fault.
     runs(
@@ -720,7 +716,7 @@ fn a_part_of_a_parallel_loop_can_wait_for_another_task() {
                  fn work(n: u64) -> u64 {{
                      let mut s = 1; for k in 0..n {{ s = (s *% 31 +% k) % 1000003; }} s
                  }}
-                 fn wait(a: Channel<u64>, b: Channel<u64>) -> unit uses {{ Task }} {{ b.send(a.recv()); }}
+                 fn wait(a: Channel<u64>, b: Channel<u64>) uses {{ Task }} {{ b.send(a.recv()); }}
                  {functions}
                  fn main() -> u64 uses {{ Task }} {{
                      let a = Channel<u64>.new(); let b = Channel<u64>.new(); {body}
@@ -804,7 +800,7 @@ fn too_many_waiting_tasks_are_a_fault() {
         "let r = HttpRouter.new(); r.route_fn(\"GET\", \"/\", page); let _port = r.serve(0);
          for _i in 0..1100 { spawn { hold(a, b); } }
          for i in 0..1100 { spawn { a.send(i); } }
-         let mut s = 0; for _i in 0..1100 { s = s + b.recv(); }
+         let mut s = 0; for _i in 0..1100 { s += b.recv(); }
          s",
     ] {
         let source = format!(
@@ -928,13 +924,13 @@ fn a_task_recurses_as_deep_as_the_main_program() {
         (
             "for i in 0..40 { spawn { b.send(rec(20000 + i)); } }
              Task.join_all();
-             let mut s: u64 = 0; for _i in 0..40 { s = s + b.recv(); }
+             let mut s: u64 = 0; for _i in 0..40 { s += b.recv(); }
              s",
             "800780",
         ),
         (
             "par_for i in 0..4096 { b.send(rec(20000 + i)); }
-             let mut s: u64 = 0; for _i in 0..4096 { s = s + b.recv(); }
+             let mut s: u64 = 0; for _i in 0..4096 { s += b.recv(); }
              s",
             "90306560",
         ),
@@ -943,7 +939,7 @@ fn a_task_recurses_as_deep_as_the_main_program() {
             "let c = Channel<u64>.new();
              for k in 0..12 { spawn { c.send(spread(b, k)); } }
              Task.join_all();
-             let mut s: u64 = 0; for _i in 0..12 { s = s + c.recv(); }
+             let mut s: u64 = 0; for _i in 0..12 { s += c.recv(); }
              s * 100000 + b.len()",
             "481523449152",
         ),
@@ -1056,7 +1052,7 @@ fn an_outer_variable_keeps_what_a_parallel_branch_gives_it() {
         ),
         (
             "let mut a = 1; let mut b = 0;
-             for k in 0..5 { parallel { if k < 9 { a = a * 2; } if k < 9 { b += k; } } }
+             for k in 0..5 { parallel { if k < 9 { a *= 2; } if k < 9 { b += k; } } }
              a * 100 + b",
             3210,
         ),
@@ -1078,7 +1074,7 @@ fn an_outer_variable_keeps_what_a_parallel_branch_gives_it() {
         ),
         (
             "let mut a = 0.5; let mut b = \"b\";
-             parallel { if a < 1.0 { a = 2.25; } if b == \"b\" { b = Str.concat(b, \"cd\"); } }
+             parallel { if a < 1.0 { a = 2.25; } if b == \"b\" { b = f\"{b}cd\"; } }
              if a == 2.25 && b == \"bcd\" { 42 } else { 0 }",
             42,
         ),
@@ -1747,8 +1743,8 @@ fn a_return_without_a_value_in_a_par_for_ends_only_the_turn() {
 fn a_task_does_not_use_the_arena_of_the_thread_that_waits() {
     for (wait, junk) in [
         // The functions can make their containers in an arena, because they are called in a loop.
-        ("n = n + finish();", "n = n + fill();"),
-        ("arena { Task.join_all(); }", "arena { n = n + fill(); }"),
+        ("n += finish();", "n += fill();"),
+        ("arena { Task.join_all(); }", "arena { n += fill(); }"),
     ] {
         runs(
             &format!(
@@ -1762,7 +1758,7 @@ fn a_task_does_not_use_the_arena_of_the_thread_that_waits() {
                          for i in 0..100 {{ spawn {{ c.send([i, i + 1, i + 2]); }} }}
                          {wait} {junk}
                      }}
-                     let mut s = 0; for i in 0..500 {{ let v: Vec<u64> = c.recv(); s = s + v.wrapping_sum(); }}
+                     let mut s = 0; for i in 0..500 {{ let v: Vec<u64> = c.recv(); s += v.wrapping_sum(); }}
                      s
                  }}"
             ),

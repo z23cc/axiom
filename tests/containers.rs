@@ -44,7 +44,7 @@ fn frees(bodies: &[(String, u64)]) {
     // A failure is the number of the body, 50 plus what is still live, and what was freed.
     runs(
         &format!(
-            "{items}fn main() -> u64 uses {{ Mem, Task }} {{ let mut w: Vec<u64> = Vec.new(); w.push(7); w.push(8);\n{calls} 77777777 }}"
+            "{items}fn main() -> u64 uses {{ Mem, Task }} {{ let mut w: Vec<u64> = []; w.push(7); w.push(8);\n{calls} 77777777 }}"
         ),
         "77777777",
     );
@@ -68,16 +68,13 @@ fn every_engine_frees_what_an_expression_makes() {
             ("eat(take @)", 1),
             ("if k > 0 && len(@) > 0 { 5 } else { 6 }", 1),
             ("if k > 9 && len(@) > 0 { 5 } else { 6 }", 0),
-            ("let mut a = 0; for x in @ { a = a + x; } a", in_loop),
+            ("let mut a = 0; for x in @ { a += x; } a", in_loop),
             (
                 "let mut a = 0; for x in @ { if x > 0 { return a; } } a",
                 in_loop,
             ),
-            ("let mut a = 0; for i in 0..len(@) { a = a + i; } a", 1),
-            (
-                "let mut i = 0; while i < 2 && len(@) > 0 { i = i + 1; } i",
-                2,
-            ),
+            ("let mut a = 0; for i in 0..len(@) { a += i; } a", 1),
+            ("let mut i = 0; while i < 2 && len(@) > 0 { i += 1; } i", 2),
             // The channel is a container, too.
             (
                 "let c: Channel = Channel.new(); c.send(len(@)); c.recv()",
@@ -91,7 +88,7 @@ fn every_engine_frees_what_an_expression_makes() {
             (
                 "let c: Channel<Vec<u64>> = Channel.new(); let mut a = 0;
                  for i in 0..3 { c.send(@); }
-                 for i in 0..3 { let v: Vec<u64> = c.recv(); a = a + v.len(); } a",
+                 for i in 0..3 { let v: Vec<u64> = c.recv(); a += v.len(); } a",
                 4,
             ),
             (
@@ -136,7 +133,7 @@ fn every_engine_frees_what_an_expression_makes() {
         ),
         ("w.filter(|x| x > 7).len()", 1),
         // These vectors get their type from the parameter, and then have to be freed by the caller.
-        ("floats(Vec.new())", 1),
+        ("floats([])", 1),
         ("floats([])", 1),
         ("floats([1.5])", 1),
         (
@@ -145,15 +142,15 @@ fn every_engine_frees_what_an_expression_makes() {
             2,
         ),
         // The loop reads the vector after the statement that made its owner.
-        ("let mut a = 0; for x in pair(k).v { a = a + x; } a", 1),
+        ("let mut a = 0; for x in pair(k).v { a += x; } a", 1),
         (
-            "let mut a = 0; for x in new Pair { v: [k, 2], n: k }.v { a = a + x; } a",
+            "let mut a = 0; for x in new Pair { v: [k, 2], n: k }.v { a += x; } a",
             1,
         ),
-        ("let mut a = 0; for x in nest(k).p.v { a = a + x; } a", 1),
+        ("let mut a = 0; for x in nest(k).p.v { a += x; } a", 1),
         ("for x in pair(k).v { if x > 0 { return x; } } 9", 1),
         (
-            "let mut a = 0; for i in 0..3 { for x in pair(i).v { a = a + x; } } a",
+            "let mut a = 0; for i in 0..3 { for x in pair(i).v { a += x; } } a",
             3,
         ),
     ];
@@ -183,11 +180,11 @@ fn a_loop_reads_the_elements_of_a_result() {
             "1",
         ),
         (
-            "let v = halves(); let mut a = 0.0; for x in v { a = a + x / 2.0; } if a == 2.0 { 1 } else { 0 }",
+            "let v = halves(); let mut a = 0.0; for x in v { a += x / 2.0; } if a == 2.0 { 1 } else { 0 }",
             "1",
         ),
         (
-            "let mut a = 0; for x in row().s { a = a * 10 + Str.len(x); } a",
+            "let mut a = 0; for x in row().s { a = a * 10 + x.len(); } a",
             "23",
         ),
         (
@@ -216,12 +213,12 @@ fn a_message_can_be_a_literal() {
         (
             "let c: Channel<Vec<u64>> = Channel.new(); c.send([4, 2]); c.send([]); c.send([5]);
              let u: Vec<u64> = c.recv(); let v: Vec<u64> = c.recv(); let w: Vec<u64> = c.recv();
-             u.get(0) * 1000 + u.len() * 100 + v.len() * 10 + w.get(0)",
+             u[0] * 1000 + u.len() * 100 + v.len() * 10 + w[0]",
             "4205",
         ),
         (
             "let c: Channel<Vec<str>> = Channel.new(); c.send([\"ab\", \"abc\"]);
-             let v: Vec<str> = c.recv(); Str.len(v.get(1)) * 10 + v.len()",
+             let v: Vec<str> = c.recv(); v[1].len() * 10 + v.len()",
             "32",
         ),
         (
@@ -246,9 +243,9 @@ fn a_message_can_be_a_literal() {
         // The channel and the map are fields.
         (
             "let mut hub = new Hub { p: new Port { c: Channel.new() }, m: Map.new() };
-             hub.p.c.send([4, 2]); hub.p.c.send(mk(6)); hub.m.set(1, [7, 3]); hub.m.set(2, mk(5));
+             hub.p.c.send([4, 2]); hub.p.c.send(mk(6)); hub.m[1] = [7, 3]; hub.m[2] = mk(5);
              let u: Vec<u64> = hub.p.c.recv(); let v: Vec<u64> = hub.p.c.recv();
-             u.get(1) * 1000 + v.get(0) * 100 + hub.m.get(1).get(0) * 10 + hub.m.get(2).get(0)",
+             u[1] * 1000 + v[0] * 100 + hub.m.get(1)[0] * 10 + hub.m.get(2)[0]",
             "2675",
         ),
         (
@@ -346,23 +343,20 @@ fn a_message_outlives_the_function_that_sends_it() {
 #[test]
 fn a_field_keeps_what_a_round_of_a_loop_gives_it() {
     for (give, read) in [
-        ("p.names.push(f\"{i}\");", "let x: str = p.names.get(i);"),
-        ("p.m.set(i, f\"{i}\");", "let x: str = p.m.get(i);"),
+        ("p.names.push(f\"{i}\");", "let x: str = p.names[i];"),
+        ("p.m.set(i, f\"{i}\");", "let x: str = p.m.get_or(i, \"\");"),
         ("p.c.send(f\"{i}\");", "let x: str = p.c.recv();"),
         // The vector grows, and its new memory has to stay.
-        (
-            "p.v.push(Str.to_u64(f\"{i}\"));",
-            "let x = f\"{p.v.get(i)}\";",
-        ),
+        ("p.v.push(Str.to_u64(f\"{i}\"));", "let x = f\"{p.v[i]}\";"),
     ] {
         runs(
             &format!(
                 "struct Room {{ names: Vec<str>, m: Map<u64, str>, c: Channel<str>, v: Vec<u64> }}
                  fn main() -> u64 uses {{ Task }} {{
-                     let names: Vec<str> = Vec.new_str();
-                     let mut p = new Room {{ names: names, m: Map<u64, str>.new(), c: Channel.new(), v: Vec.new() }};
+                     let names: Vec<str> = [];
+                     let mut p = new Room {{ names, m: Map<u64, str>.new(), c: Channel.new(), v: [] }};
                      for i in 0..400 {{ {give} }}
-                     let mut s = 0; for i in 0..400 {{ {read} s = s + Str.to_u64(x); }}
+                     let mut s = 0; for i in 0..400 {{ {read} s += x.parse_u64().unwrap_or(0); }}
                      s
                  }}"
             ),
@@ -376,10 +370,10 @@ fn a_field_keeps_what_a_round_of_a_loop_gives_it() {
 fn a_string_does_not_run_into_the_next_one() {
     for made in [
         "Str.slice(text, 0, i)",
-        "Str.concat(Str.slice(text, 0, i - 1), Str.slice(text, i - 1, i))",
+        "Str.concat(text.slice(0, i - 1), Str.slice(text, i - 1, i))",
         "Str.trim(padded)",
         "Str.replace(part, \"a\", \"a\")",
-        "f\"{Str.slice(text, 0, i - 1)}{Str.slice(text, i - 1, i)}\"",
+        "f\"{text.slice(0, i - 1)}{text.slice(i - 1, i)}\"",
     ] {
         runs(
             &format!(
@@ -403,16 +397,13 @@ fn a_string_does_not_run_into_the_next_one() {
 #[test]
 fn a_method_of_a_field_takes_every_kind_of_argument() {
     for (body, value) in [
+        ("let i: u64 = 1; if t.len() > 1 { p.v[i] } else { 0 }", "2"),
+        ("let i: u64 = 1; p.v.push([5, 7][i]); p.v[2]", "7"),
         (
-            "let i: u64 = 1; if t.len() > 1 { p.v.get(i) } else { 0 }",
-            "2",
-        ),
-        ("let i: u64 = 1; p.v.push([5, 7].get(i)); p.v.get(2)", "7"),
-        (
-            "p.v.push(t[1]); p.v.push([5, 7].len()); p.v.get(2) * 10 + p.v.get(3)",
+            "p.v.push(t[1]); p.v.push([5, 7].len()); p.v[2] * 10 + p.v[3]",
             "42",
         ),
-        ("p.v.set(0, len([1, 2, 3])); p.v.wrapping_sum()", "5"),
+        ("p.v[0] = len([1, 2, 3]); p.v.wrapping_sum()", "5"),
     ] {
         runs(
             &format!(
@@ -447,9 +438,9 @@ fn an_assignment_and_a_call_read_from_left_to_right() {
             "let mut s = new S { n: 1 }; s.grow(s.bump())".to_string(),
             "50",
         ),
-        (format!("{vec} v.get(renew(mut v))"), "99"),
+        (format!("{vec} v[renew(mut v)]"), "99"),
         (format!("{vec} v[renew(mut v)] = 77; v[0]"), "77"),
-        (format!("{vec} v.set(renew(mut v), 77); v[0]"), "77"),
+        (format!("{vec} v[renew(mut v)] = 77; v[0]"), "77"),
         (format!("{vec} v.push(renew(mut v)); v.len()"), "2"),
         (format!("{vec} v.fold(raise(mut v), |a, x| a + x)"), "100"),
     ] {
@@ -475,7 +466,7 @@ fn an_assignment_and_a_call_read_from_left_to_right() {
 fn a_vector_keeps_the_type_of_its_elements_after_a_generic_call() {
     for (body, value) in [
         (
-            "let mut v: Vec<u8> = Vec.new_u8(); v.push(1); size(v); v.push(299 + 1); v[1] + v.bytes() * 100",
+            "let mut v: Vec<u8> = []; v.push(1); size(v); v.push(299 + 1); v[1] + v.bytes() * 100",
             "244",
         ),
         (
@@ -483,7 +474,7 @@ fn a_vector_keeps_the_type_of_its_elements_after_a_generic_call() {
             "1",
         ),
         (
-            r#"let mut v: Vec<str> = ["b", "a"]; size(v); v.sort(); if Str.eq(v[0], "a") { 1 } else { 0 }"#,
+            r#"let mut v: Vec<str> = ["b", "a"]; size(v); v.sort(); if v[0] == "a" { 1 } else { 0 }"#,
             "1",
         ),
         ("let v = [[1], [2, 3]]; v.len()", "2"),
@@ -681,7 +672,10 @@ fn the_interpreter_keeps_the_order_of_insertion_in_a_map() {
         for ty in ["u64", "str"] {
             let [pair, key] = match ty {
                 "u64" => ["k * 10 + v", "k"],
-                _ => ["Str.to_u64(k) * 10 + v", "Str.to_u64(k)"],
+                _ => [
+                    "k.parse_u64().unwrap_or(0) * 10 + v",
+                    "k.parse_u64().unwrap_or(0)",
+                ],
             };
             for (list, step, value) in [
                 ("(k, v) in m", format!("d * 100 + {pair}"), pairs),
@@ -730,7 +724,7 @@ fn an_integer_becomes_a_float_in_a_vector_of_floats() {
         ("v.push(1); v.push(2.5); v.sum() == 4.0", "1"),
         ("v.push(k); v.push(0.5); v.sum() == 4.0", "1"),
         ("v.set(0, 7); v.sum() == 7.0", "1"),
-        ("v.set(0, k); v.get(0) == 3.0", "1"),
+        ("v.set(0, k); v[0] == 3.0", "1"),
     ] {
         runs(
             &format!(
@@ -747,7 +741,7 @@ fn a_literal_is_made_each_time_that_it_is_reached() {
     for (body, value) in [
         (
             "let mut i: u64 = 0;
-             while sum([i, 0]) < 3 { i = i + 1; if i > 50 { return 99; } }
+             while sum([i, 0]) < 3 { i += 1; if i > 50 { return 99; } }
              i",
             "3",
         ),
@@ -819,7 +813,7 @@ fn a_compact_vector_is_packed_in_every_place() {
         ("let v: Vec<u8> = [k, 299 + 1]; v.len()", 1),
         ("let v: Vec<f32> = [1.5]; v.len()", 1),
         (
-            "let mut n = 0; arena { let mut v: Vec<u8> = Vec.new(); v.push(k); n = v.len(); } n",
+            "let mut n = 0; arena { let mut v: Vec<u8> = []; v.push(k); n = v.len(); } n",
             0,
         ),
     ];
@@ -1161,21 +1155,21 @@ fn a_mut_vector_row_keeps_replacements_and_in_place_changes() {
         (
             "let mut v: Vec<Vec<u64>> = [[1]];
              reset(mut v[0]);
-             v[0].len() * 100 + v[0].get(0) * 10 + v[0].get(1)",
+             v[0].len() * 100 + v[0][0] * 10 + v[0][1]",
             278,
         ),
         (
             "let mut v: Vec<Vec<u64>> = [[1], [2], [3]];
              let mut calls = 0;
              forward(mut v[next(mut calls)]);
-             calls * 1000 + v[0].get(0) * 100 + v[1].get(0) * 10 + v[2].get(0)",
+             calls * 1000 + v[0][0] * 100 + v[1][0] * 10 + v[2][0]",
             1173,
         ),
         (
             "let mut v: Vec<Vec<u64>> = [[1], [2], [3]];
              let mut calls = 0;
              append(mut v[next(mut calls)]);
-             calls * 100 + v[1].get(0) * 10 + v[1].get(1)",
+             calls * 100 + v[1][0] * 10 + v[1][1]",
             129,
         ),
     ];
@@ -1201,29 +1195,29 @@ fn a_change_that_reaches_its_place_is_kept() {
     let cases = [
         // An element that is a container, or that has one.
         (
-            "let mut v: Vec<Vec<u64>> = [[1]]; v[0].push(7); v[0].get(1)",
+            "let mut v: Vec<Vec<u64>> = [[1]]; v[0].push(7); v[0][1]",
             7,
         ),
         (
-            "let mut v: Vec<Vec<u64>> = [[1]]; v.get(0).push(7); v[0].get(1)",
+            "let mut v: Vec<Vec<u64>> = [[1]]; v[0].push(7); v[0][1]",
             7,
         ),
         (
-            "let mut v: Vec<Vec<u64>> = [[1]]; add(mut v[0], 7); v[0].get(1)",
+            "let mut v: Vec<Vec<u64>> = [[1]]; add(mut v[0], 7); v[0][1]",
             7,
         ),
-        ("let mut v = ls(); v[0].l.push(7); v[0].l.get(1)", 7),
-        ("let mut v = ls(); v.get(0).l.push(7); v[0].l.get(1)", 7),
-        ("let mut v = ls(); add(mut v[0].l, 7); v[0].l.get(1)", 7),
-        ("let mut m = ml(); m[1].l.push(7); m[1].l.get(1)", 7),
-        ("let mut m = ml(); add(mut m[1].l, 7); m[1].l.get(1)", 7),
+        ("let mut v = ls(); v[0].l.push(7); v[0].l[1]", 7),
+        ("let mut v = ls(); v[0].l.push(7); v[0].l[1]", 7),
+        ("let mut v = ls(); add(mut v[0].l, 7); v[0].l[1]", 7),
+        ("let mut m = ml(); m[1].l.push(7); m[1].l[1]", 7),
+        ("let mut m = ml(); add(mut m[1].l, 7); m[1].l[1]", 7),
         (
-            "let mut m: Map<u64, Map<u64, u64>> = Map.new(); m.set(1, mn()); m[1].set(1, 7);
-             m[1].get(1)",
+            "let mut m: Map<u64, Map<u64, u64>> = Map<u64, Map<u64, u64>>.new(); m[1] = mn(); m[1][1] = 7;
+             m[1].get_or(1, 0)",
             7,
         ),
         // A method that only reads.
-        ("let v = vs(); v[0].p.see() + v.get(0).p.see()", 2),
+        ("let v = vs(); v[0].p.see() + v[0].p.see()", 2),
         ("let m = ms(); m[1].p.see() + m.get(1).p.see()", 2),
         // A variable, its fields and a tuple.
         ("let mut s = mk(); s.put(5); s.p.inc(7); s.a + s.p.a", 12),

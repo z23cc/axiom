@@ -300,8 +300,8 @@ fn used_up_steps_are_inconclusive_and_never_a_failure() {
                  while i < {rounds} {{ i += 1; }}
                  i
              }}
-             test short {{ assert(true); }}
-             test long {{ assert(count(7) == {rounds}); }}"
+             test \"short\" {{ assert(true); }}
+             test \"long\" {{ assert(count(7) == {rounds}); }}"
         )
     };
     // A round takes 6 steps. Two calls use more than 10,000,000 steps, but none does alone.
@@ -404,12 +404,9 @@ fn simplified_inputs_meet_the_predicates_of_their_types() {
 #[test]
 fn signed_elements_of_a_vector_argument_keep_their_sign() {
     for (param, body) in [
-        (
-            "Vec<i64>",
-            "x.len() == 0 || x.get(0) <= 9223372036854775807",
-        ),
-        ("Vec<Cold>", "x.len() == 0 || x.get(0) < 0"),
-        ("Log", "x.v.len() == 0 || x.v.get(0) <= 9223372036854775807"),
+        ("Vec<i64>", "x.len() == 0 || x[0] <= 9223372036854775807"),
+        ("Vec<Cold>", "x.len() == 0 || x[0] < 0"),
+        ("Log", "x.v.len() == 0 || x.v[0] <= 9223372036854775807"),
     ] {
         let source = format!(
             "module signed

@@ -159,7 +159,7 @@ fn program(functions: &str, start: &str, gate: u16) -> String {
         fn main() -> u64 uses {{ Net, Task }} {{
             {start}
             let go = sanitize(Net.http_get("127.0.0.1", {gate}, f"/{{port}}"));
-            port / (Str.len(go) / 2)
+            port / (go.len() / 2)
         }}"#
     )
 }
@@ -636,7 +636,7 @@ fn a_program_ends_although_a_handler_waits_for_a_silent_peer() {
             let silent = Gate::new();
             let source = program(
                 &format!(
-                    r#"fn quiet(_n: u64) -> unit uses {{ Net }} {{
+                    r#"fn quiet(_n: u64) uses {{ Net }} {{
                         let _r = sanitize(Net.http_get("127.0.0.1", {}, "/"));
                     }}
                     fn slow(_param: str, _body: str) -> str uses {{ Net, Task }} {{

@@ -574,7 +574,7 @@ fn power_of_two_division_and_remainder_preserve_signedness() {
         ),
         ("fn g() -> i64 { -7 } fn main() -> i64 {", "g()"),
         (
-            "fn main() -> i64 { let mut m: Map<u64, i64> = Map.new(); m.set(0, -7);",
+            "fn main() -> i64 { let mut m: Map<u64, i64> = Map<u64, i64>.new(); m[0] = -7;",
             "m.get(0)",
         ),
         ("fn main() -> i64 { f(-7) } fn f(x: i64) -> i64 {", "x"),
@@ -620,7 +620,7 @@ fn check_vec_element_sign(setup: &str, expected: i128) {
         "fn main() -> u64 {{
             {setup}
             let negative = if v[0] < 0 {{ 1 }} else {{ 0 }};
-            let signed_division = if v.get(0) / 2 == -4 {{ 2 }} else {{ 0 }};
+            let signed_division = if v[0] / 2 == -4 {{ 2 }} else {{ 0 }};
             negative + signed_division
         }}"
     );
@@ -644,7 +644,7 @@ fn signed_vec_push_infers_i64_declared_after_construction() {
 
 #[test]
 fn signed_vec_push_preserves_explicit_u64_constructor() {
-    check_vec_element_sign("let mut v = Vec<u64>.new(); let x: i64 = -8; v.push(x);", 0);
+    check_vec_element_sign("let mut v: Vec<u64> = []; let x: i64 = -8; v.push(x);", 0);
 }
 
 #[test]

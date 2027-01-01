@@ -20,7 +20,7 @@ fn a_secret_cannot_be_printed_through_another_type() {
     for body in [
         "let q = new P<Secret<owner, u64> | str> { v: s }; Console.print(\"x\", q.v);",
         "let x: Secret<owner, u64> | str = s; Console.print(\"x\", x);",
-        "let mut v = Vec<Secret<owner, u64>>.new(); v.push(s); for x in v { Console.print(\"x\", x); }",
+        "let mut v: Vec<Secret<owner, u64>> = []; v.push(s); for x in v { Console.print(\"x\", x); }",
         "let c = |x| s; Console.print(\"x\", c(1));",
     ] {
         refused(
@@ -100,7 +100,7 @@ fn a_result_has_the_labels_of_what_it_depends_on() {
             LEAK,
         ),
         (
-            "let mut m = Map<u64, u64>.new(); m.set(42, 7); Console.print(m[s]); 1",
+            "let mut m = Map<u64, u64>.new(); m[42] = 7; Console.print(m.get_or(s, 0)); 1",
             LEAK,
         ),
         (
@@ -108,11 +108,11 @@ fn a_result_has_the_labels_of_what_it_depends_on() {
             "TYPE_MISMATCH",
         ),
         (
-            "let mut m = Map<u64, Pin>.new(); m.set(1, s); let v = m.values(); Console.print(v[0]); 1",
+            "let mut m = Map<u64, Pin>.new(); m[1] = s; let v = m.values(); Console.print(v[0]); 1",
             LEAK,
         ),
         (
-            "let mut m = Map<Pin, u64>.new(); m.set(s, 1); let k = m.keys(); Console.print(k[0]); 1",
+            "let mut m = Map<Pin, u64>.new(); m[s] = 1; let k = m.keys(); Console.print(k[0]); 1",
             LEAK,
         ),
         ("Console.print(new U { k: s, n: 1 }); 1", LEAK),
@@ -201,8 +201,8 @@ fn a_declassified_result_runs_like_a_plain_one() {
             "0",
         ),
         (
-            "let mut m = Map<Pin, u64>.new(); m.set(secret(5), 7); let k = m.keys();
-             audit declassify(m.get(secret(5))) * 100 + m.len() * 10 + audit declassify(k[0])",
+            "let mut m = Map<Pin, u64>.new(); m[secret(5)] = 7; let k = m.keys();
+             audit declassify(m.get_or(secret(5), 0)) * 100 + m.len() * 10 + audit declassify(k[0])",
             "715",
         ),
         (
@@ -210,7 +210,7 @@ fn a_declassified_result_runs_like_a_plain_one() {
             "42",
         ),
         (
-            "let n = sanitize(Str.len(q)); if Str.contains(q, \"x\") { n + 10 } else { n }",
+            "let n = sanitize(q.len()); if q.contains(\"x\") { n + 10 } else { n }",
             "12",
         ),
     ] {
@@ -337,7 +337,7 @@ fn spellings(items: &str) -> [String; 3] {
 fn an_alias_of_a_label_accepts_what_the_label_accepts() {
     for (items, value) in [
         (
-            "fn f(k: $K) -> u64 { Str.len(sanitize(k)) } fn main() -> u64 { f(taint(\"ab\")) }",
+            "fn f(k: $K) -> u64 { sanitize(k).len() } fn main() -> u64 { f(taint(\"ab\")) }",
             "2",
         ),
         (
@@ -364,7 +364,7 @@ fn an_alias_of_a_label_refuses_what_the_label_refuses() {
         ("p: F", "p.s"),
         ("v: Vec<$S>", "v[0]"),
         ("v: Option<$S>", "match v { Some(x) => x, None => mk(), }"),
-        ("v: Map<str, $S>", "v.get(\"a\")"),
+        ("v: Map<str, $S>", "v.get_or(\"a\", 0)"),
         ("s: $S", "id(s)"),
         ("g: fn(u64) -> $S", "g(1)"),
     ] {

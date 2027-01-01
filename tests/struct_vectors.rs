@@ -12,7 +12,7 @@ const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
 const FORMS: &[(&str, u64)] = &[
     // Reads.
     (
-        "let v = [new P { a: A, n: 4 }, new P { a: B, n: 5 }]; k(v[1].a) * 10 + v.get(0).n",
+        "let v = [new P { a: A, n: 4 }, new P { a: B, n: 5 }]; k(v[1].a) * 10 + v[0].n",
         24,
     ),
     (
@@ -34,7 +34,7 @@ const FORMS: &[(&str, u64)] = &[
         21,
     ),
     (
-        "let mut v: Vec<P> = Vec.new(); v.push(new P { a: A, n: 4 }); v.push(v[0]); let p = v[1]; v.set(0, new P { a: B, n: 9 }); v.push(p); at(v, 0) * 100 + at(v, 2)",
+        "let mut v: Vec<P> = []; v.push(new P { a: A, n: 4 }); v.push(v[0]); let p = v[1]; v.set(0, new P { a: B, n: 9 }); v.push(p); at(v, 0) * 100 + at(v, 2)",
         2914,
     ),
     (
@@ -42,7 +42,7 @@ const FORMS: &[(&str, u64)] = &[
         1437,
     ),
     (
-        "let mut v = Vec<P>.new(); for i in 0..5 { v.push(new P { a: if i == 3 { B } else { A }, n: v.len() }); } at(v, 3) * 100 + at(v, 4)",
+        "let mut v: Vec<P> = []; for i in 0..5 { v.push(new P { a: if i == 3 { B } else { A }, n: v.len() }); } at(v, 3) * 100 + at(v, 4)",
         2314,
     ),
     // A loop over the elements sees the vector as it was.
@@ -251,7 +251,7 @@ fn an_unused_field_or_element_still_faults() {
     let programs = [
         ("let v = [new P { a: 1, b: 10 / z }]; v[0].a", "div"),
         (
-            "let mut v = Vec<P>.new(); v.push(new P { a: 1, b: z - 1 }); v[0].a",
+            "let mut v: Vec<P> = []; v.push(new P { a: 1, b: z - 1 }); v[0].a",
             "underflow",
         ),
         ("let v = [new F { a: 1, f: 1.5 + (10 / z) }]; v[0].a", "div"),

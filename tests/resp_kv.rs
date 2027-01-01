@@ -224,12 +224,12 @@ fn fragmented_and_limited_feeds() {
         "fragments",
         r#"
     let request = "*2\r\n$4\r\nINCR\r\n$1\r\nn\r\n";
-    let n = Str.len(request);
+    let n = request.len();
     let mut whole = Kv.new();
     let once = whole.feed(request, 1);
     if once.close || once.used != n || once.commands != 1 || !Str.eq(whole.reply(), ":1\r\n") { return 1; }
     for i in 1..n {
-        let prefix = Str.slice(request, 0, i);
+        let prefix = request.slice(0, i);
         let part = kv.feed(prefix, 1);
         if part.close || part.used != 0 || part.commands != 0 { return 2; }
         if kv.len() != 0 || !Str.eq(kv.reply(), "") { return 3; }
@@ -240,7 +240,7 @@ fn fragmented_and_limited_feeds() {
     let batch = "INCR n\nGET n\nDEL n\n";
     let first = kv.feed(batch, 2);
     if first.close || first.used != 13 || first.commands != 2 || !Str.eq(kv.reply(), ":2\r\n$1\r\n2\r\n") { return 5; }
-    let rest = Str.slice(batch, first.used, Str.len(batch));
+    let rest = batch.slice(first.used, batch.len());
     let second = kv.feed(rest, 2);
     if second.close || second.used != 6 || second.commands != 1 || !Str.eq(kv.reply(), ":1\r\n") { return 6; }
     "#,
@@ -254,7 +254,7 @@ fn protocol_errors_close_only_the_offending_client() {
     let seed = kv.feed("SET n 7\n", 1);
     if seed.commands != 1 { return 1; }
     let mut block = "a";
-    for _i in 0..20 { block = Str.concat(block, block); }
+    for _i in 0..20 { block = f"{block}{block}"; }
     let bulk = f"$1048576\r\n{block}\r\n";
     let oversized = f"*2\r\n{bulk}{bulk}";
     "#,

@@ -53,7 +53,7 @@ fn a_string_has_only_the_escapes_that_have_a_meaning() {
     let checks: String = bytes.iter().enumerate().map(checks).collect();
     let text = "\\n\\t\\r\\\"\\\\'/* é */";
     agree(
-        &format!("module m\nfn main() -> u64 {{ let s = \"{text}\"; {checks} Str.len(s) }}"),
+        &format!("module m\nfn main() -> u64 {{ let s = \"{text}\"; {checks} s.len() }}"),
         14,
     );
 }
@@ -709,11 +709,11 @@ fn a_shift_after_a_comparison_stays_a_shift() {
             2,
         ),
         (
-            "let w = new W<Vec<u64>> { v: [a, b] }; if w.v.len() < (b >> 1) { w.v.get(1) >> 1 } else { 9 }",
+            "let w = new W<Vec<u64>> { v: [a, b] }; if w.v.len() < (b >> 1) { w.v[1] >> 1 } else { 9 }",
             4,
         ),
         (
-            "if a < (b >> 1) { let w = new W<Vec<u64>> { v: [a] }; same(w.v.get(0)) } else { 9 }",
+            "if a < (b >> 1) { let w = new W<Vec<u64>> { v: [a] }; same(w.v[0]) } else { 9 }",
             3,
         ),
         ("b >> 1 >> 1", 2),

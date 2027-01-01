@@ -12,7 +12,7 @@ fn all_in_one(cases: &[(&str, &str, u64)]) -> (String, String) {
         .collect();
     let mains: Vec<String> = cases
         .iter()
-        .map(|(_, main, value)| format!("if {main} == {value} {{ ok = ok + 1; }}"))
+        .map(|(_, main, value)| format!("if {main} == {value} {{ ok += 1; }}"))
         .collect();
     let source = format!(
         "module m\n{items}\nfn main() -> u64 {{ let mut ok = 0; {} return ok; }}",

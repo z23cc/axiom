@@ -662,7 +662,7 @@ test "bad_assert" {
 fn check_drop(body: &str) -> String {
     let source = format!(
         "module drop_ffi
-        extern fn free(p: Ptr) -> unit;
+        extern fn free(p: Ptr);
         struct Buffer {{ raw: Ptr }}
         impl Drop for Buffer {{ {body} }}"
     );

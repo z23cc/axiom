@@ -90,7 +90,7 @@ fn old_reads_a_container_as_it_was_on_entry() {
         let source = format!(
             "module m
              table T {{ a: u64 }}
-             fn f({params}) -> u64 uses {{ T }} requires {{ Str.len(Str.trim(s)) == 2 }} ensures |r| {{ {ensures} }} {{ {body} 1 }}
+             fn f({params}) -> u64 uses {{ T }} requires {{ s.trim_ascii().len() == 2 }} ensures |r| {{ {ensures} }} {{ {body} 1 }}
              fn main() -> u64 uses {{ T }} {{ T.insert(5); {main} }}"
         );
         let (out, err) = cli(&source, &["run"], exit);
@@ -99,26 +99,26 @@ fn old_reads_a_container_as_it_was_on_entry() {
     for (params, ensures, body, main) in [
         (
             "mut v: Vec<u64>, s: str",
-            "v.len() == old(v.len()) + Str.len(Str.trim(s))",
+            "v.len() == old(v.len()) + s.trim_ascii().len()",
             "v.push(1); v.push(2);",
             vec,
         ),
         (
             "mut m: Map<u64, u64>, s: str",
-            "m.len() == Str.len(Str.trim(s)) && old(m.len()) == 1, m[1] == old(m[1]) + Str.len(Str.trim(s))",
-            "m[1] = m[1] + Str.len(s); m[2] = 1;",
+            "m.len() == s.trim_ascii().len() && old(m.len()) == 1, m.get_or(1, 0) == old(m.get_or(1, 0)) + s.trim_ascii().len()",
+            "m[1] = m.get_or(1, 0) + s.len(); m[2] = 1;",
             map,
         ),
         (
             "mut v: Vec<u64>, s: str",
-            "v.len() == 2 && old(v.len()) == 1 && old(v[0]) == 7 && v[0] == old(v[0]) + Str.len(Str.trim(s))",
-            "v.push(1); v[0] = v[0] + Str.len(s);",
+            "v.len() == 2 && old(v.len()) == 1 && old(v[0]) == 7 && v[0] == old(v[0]) + s.trim_ascii().len()",
+            "v.push(1); v[0] = v[0] + s.len();",
             vec,
         ),
         (
             "mut v: Vec<u64>, s: str",
-            "v.len() == 2 && old(v.len()) == 1 && old(T[0].a) == 5 && T[0].a == old(T[0].a) + Str.len(Str.trim(s))",
-            "T[0].a += Str.len(s); v.push(1);",
+            "v.len() == 2 && old(v.len()) == 1 && old(T[0].a) == 5 && T[0].a == old(T[0].a) + s.trim_ascii().len()",
+            "T[0].a += s.len(); v.push(1);",
             vec,
         ),
     ] {
@@ -128,13 +128,13 @@ fn old_reads_a_container_as_it_was_on_entry() {
     for (params, ensures, body, main) in [
         (
             "mut v: Vec<u64>, s: str",
-            "old(v.len()) == Str.len(Str.trim(s))",
+            "old(v.len()) == s.trim_ascii().len()",
             "v.push(1);",
             vec,
         ),
         (
             "mut m: Map<u64, u64>, s: str",
-            "old(m[1]) == Str.len(Str.trim(s))",
+            "old(m.get_or(1, 0)) == s.trim_ascii().len()",
             "m[1] = 2;",
             map,
         ),

@@ -240,22 +240,22 @@ fn no_old_container_stays_after_the_function() {
 #[test]
 fn a_map_has_a_share_of_each_container_in_it() {
     for (fill, value) in [
-        ("m.set(0, v); m.set(1, mk(6));", 56),
+        ("m[0] = v; m[1] = mk(6);", 56),
         ("m[0] = v; m[1] = mk(6);", 56),
         (
-            "let mut row = mk(1); for i in 0..2 { m.set(i, row); row = mk(i + 5); }",
+            "let mut row = mk(1); for i in 0..2 { m[i] = row; row = mk(i + 5); }",
             15,
         ),
         (
-            "let mut row = mk(1); m.set(0, row); row = mk(7); m.set(1, row); row = mk(8);",
+            "let mut row = mk(1); m[0] = row; row = mk(7); m[1] = row; row = mk(8);",
             17,
         ),
-        ("let same = take v; m.set(0, same); m.set(1, mk(3));", 53),
+        ("let same = take v; m[0] = same; m[1] = mk(3);", 53),
         (
-            "let w = mk(8); m.set(0, if w.len() > 9 { w } else { v }); m.set(1, mk(8));",
+            "let w = mk(8); m.set(0, if w.len() > 9 { w } else { v }); m[1] = mk(8);",
             58,
         ),
-        ("m.set(0, v); m.set(1, mk(5)); m.set(0, mk(4));", 45),
+        ("m[0] = v; m[1] = mk(5); m[0] = mk(4);", 45),
     ] {
         let fill = format!("fn fill(mut m: Map<u64, Vec<u64>>, take v: Vec<u64>) {{ {fill} }}");
         let main = "fn main() -> u64 {
@@ -270,7 +270,7 @@ fn a_map_has_a_share_of_each_container_in_it() {
 /// A struct has one owner.
 #[test]
 fn a_map_cannot_store_a_borrowed_struct() {
-    for store in ["m.set(1, p);", "m[1] = p;"] {
+    for store in ["m[1] = p;", "m[1] = p;"] {
         let program = |mode: &str| {
             format!(
                 "{FNS}fn fill(mut m: Map<u64, P>, {mode} p: P) {{ {store} }}

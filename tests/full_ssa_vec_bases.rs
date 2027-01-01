@@ -11,11 +11,11 @@ fn dot(first: &str, body: &str) -> String {
         "module bases
         fn dot(mut a: Vec<u64>, b: Vec<u64>, limit: u64) -> u64 {{
             {first}
-            let mut total: u64 = seed +% b.get(limit);
+            let mut total: u64 = seed +% b[limit];
             let mut i: u64 = 0;
             while i < limit {{
                 {body}
-                total +%= a.get(i) *% b.get(i);
+                total +%= a[i] *% b[i];
                 i +%= 1;
             }}
             total
@@ -47,7 +47,7 @@ fn base_loads(source: &str) -> [(usize, usize); 2] {
 
 #[test]
 fn two_checked_reads_seed_distinct_loop_bases() {
-    let source = dot("let seed = a.get(limit);", "");
+    let source = dot("let seed = a[limit];", "");
     engines::runs(&source, engines::ALL, "130");
     // Each base serves its checked seed and its unchecked loop read.
     assert_eq!(base_loads(&source), [(1, 2), (1, 2)]);
@@ -55,7 +55,7 @@ fn two_checked_reads_seed_distinct_loop_bases() {
 
 #[test]
 fn growth_in_the_loop_prevents_caching() {
-    let source = dot("let seed = a.get(limit);", "a.push(i); a.set(i, 20 + i);");
+    let source = dot("let seed = a[limit];", "a.push(i); a[i] = 20 + i;");
     engines::runs(&source, engines::ALL, "675");
     assert_eq!(base_loads(&source), [(0, 0), (0, 0)]);
 }
@@ -63,8 +63,8 @@ fn growth_in_the_loop_prevents_caching() {
 #[test]
 fn a_later_check_on_b_cannot_prove_a_is_still_in_bounds() {
     for first in [
-        "let seed = a.get(limit); a.pop(); a.pop();",
-        "a.pop(); a.pop(); let seed = a.get(0);",
+        "let seed = a[limit]; a.pop(); a.pop();",
+        "a.pop(); a.pop(); let seed = a[0];",
     ] {
         let source = dot(first, "");
         for args in engines::ALL {
@@ -88,17 +88,17 @@ fn wrapping_products_keep_both_bounds_and_scalar_tails() {
     let mut src = String::from(
         "module products
         fn dot(mut a: Vec<u64>, b: Vec<u64>, start: u64, end: u64) -> u64 {
-            let mut total = a.get(end) +% b.get(end);
+            let mut total = a[end] +% b[end];
             let mut i = start;
             while i < end {
-                total +%= a.get(i) *% b.get(i);
+                total +%= a[i] *% b[i];
                 i +%= 1;
             }
             total
         }
         fn main() -> u64 {
-            let mut a = Vec.new();
-            let mut b = Vec.new();
+            let mut a: Vec<u64> = [];
+            let mut b: Vec<u64> = [];
             for i in 0..20 { a.push(0 -% (i +% 3)); b.push(i +% 5); }
             let mut hits = 0;
         ",
@@ -145,7 +145,7 @@ fn pairwise_simd_sums_keep_operand_order_seed_and_tail() {
         let mut src = format!(
             "module pairs
         fn reduce(mut a: Vec<u64>, b: Vec<u64>, start: u64, end: u64) -> u64 {{
-            let mut total = a.get(end) +% b.get(end);
+            let mut total = a[end] +% b[end];
             let mut i = start;
             while i < end {{
                 total +%= (a.get(i) {op} b.get(i));
@@ -154,8 +154,8 @@ fn pairwise_simd_sums_keep_operand_order_seed_and_tail() {
             total
         }}
         fn main() -> u64 {{
-            let mut a = Vec.new();
-            let mut b = Vec.new();
+            let mut a: Vec<u64> = [];
+            let mut b: Vec<u64> = [];
             for i in 0..20 {{ a.push(0 -% (i +% 3)); b.push(i *% 7 +% 5); }}
             let mut hits = 0;
         "
@@ -256,8 +256,8 @@ fn bitwise_folds_preserve_each_seed_across_group_boundaries() {
             acc
         }}
         fn main() -> u64 {{
-            let mut a = Vec.new();
-            let mut b = Vec.new();
+            let mut a: Vec<u64> = [];
+            let mut b: Vec<u64> = [];
             for i in 0..21 {{ a.push(i); b.push(i *% 8 +% 1); }}
             let mut hits = 0;
         "

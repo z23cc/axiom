@@ -187,14 +187,14 @@ fn a_test_counts_only_if_it_checks_something() {
         ),
         (
             "assert in a helper",
-            format!("{id}fn look(x: u64) -> () {{ assert_eq(id(x), x); }}\ntest \"t\" {{ look(1); }}"),
+            format!("{id}fn look(x: u64) {{ assert_eq(id(x), x); }}\ntest \"t\" {{ look(1); }}"),
             true,
             1,
         ),
         (
             "assert in a method",
             format!(
-                "{id}struct P {{ x: u64 }}\nimpl P {{ fn look(self) -> () {{ assert(self.x == 1); }} }}
+                "{id}struct P {{ x: u64 }}\nimpl P {{ fn look(self) {{ assert(self.x == 1); }} }}
                 test \"t\" {{ let p = new P {{ x: 1 }}; p.look(); }}"
             ),
             true,
@@ -206,8 +206,18 @@ fn a_test_counts_only_if_it_checks_something() {
             true,
             1,
         ),
-        ("a proof and an empty test", format!("{PROVEN}\n{empty}"), true, 0),
-        ("a proof that nothing ran", format!("{not_run}\n{empty}"), true, 0),
+        (
+            "a proof and an empty test",
+            format!("{PROVEN}\n{empty}"),
+            true,
+            0,
+        ),
+        (
+            "a proof that nothing ran",
+            format!("{not_run}\n{empty}"),
+            true,
+            0,
+        ),
         (
             "a proof and a failing test",
             format!("{PROVEN}\ntest \"t\" {{ assert(half(2) == 3); }}"),

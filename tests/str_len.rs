@@ -116,7 +116,7 @@ fn a_string_where_a_buffer_was_has_its_own_length() {
                  let mut sum = 0;
                  for i in 0..20 {{
                    let t = "{LETTERS}".slice(0, 50 + i % 9);
-                   sum = sum + Str.len(t) + held("abc") + held(t);
+                   sum = sum + t.len() + held("abc") + held(t);
                  }}
                  sum
                }}"#

@@ -283,37 +283,37 @@ fn an_entry_keeps_the_memory_of_a_variable_that_ends() {
     for (body, value) in [
         (
             "let mut m = Map<u64, Vec<u64>>.new();
-             if true { let mut i = Vec<u64>.new(); i.push(53); m.set(2, i); }
-             let none = junk(); m.get(2).get(0) * 10 + m.get(2).len() + none",
+             if true { let mut i: Vec<u64> = []; i.push(53); m[2] = i; }
+             let none = junk(); m.get(2)[0] * 10 + m.get(2).len() + none",
             531,
         ),
         (
             "let mut m = Map<u64, V>.new();
-             for i in 0..5 { let mut w = Vec<u64>.new(); w.push(i + 10); let s = new V { n: i, v: w }; m.set(i, s); }
-             let mut n = junk(); for i in 0..5 { n = n * 100 + m.get(i).v.get(0); } n",
+             for i in 0..5 { let mut w: Vec<u64> = []; w.push(i + 10); let s = new V { n: i, v: w }; m[i] = s; }
+             let mut n = junk(); for i in 0..5 { n = n * 100 + m.get(i).v[0]; } n",
             1011121314,
         ),
         (
             "let mut m = Map<u64, (u64, Vec<u64>)>.new();
-             for i in 0..5 { let s = (i, [i + 10]); m.set(i, s); }
-             let mut n = junk(); for i in 0..5 { n = n * 100 + m.get(i).1.get(0); } n",
+             for i in 0..5 { let s = (i, [i + 10]); m[i] = s; }
+             let mut n = junk(); for i in 0..5 { n = n * 100 + m.get(i).1[0]; } n",
             1011121314,
         ),
         (
             "let mut m = Map<u64, Vec<u64>>.new(); let mut s = Map<u64, V>.new();
              for i in 0..3 { fill(mut m, i + 10); fill_struct(mut s, i + 20); }
              let mut n = junk();
-             for i in 0..3 { n = (n * 100 + m.get(i + 10).get(0)) * 100 + s.get(i + 20).v.get(0); } n",
+             for i in 0..3 { n = (n * 100 + m.get(i + 10)[0]) * 100 + s.get(i + 20).v[0]; } n",
             102011211222,
         ),
         (
-            "let mut h = new H { m: Map.new(), s: Map.new() };
+            "let mut h = new H { m: Map<u64, u64>.new(), s: Map<u64, V>.new() };
              for k in 0..3 {
-                 let mut i = Vec<u64>.new(); i.push(k + 50); h.m.set(k, i);
-                 let s = new V { n: k, v: [k + 60] }; h.s.set(k, s);
+                 let mut i: Vec<u64> = []; i.push(k + 50); h.m[k] = i;
+                 let s = new V { n: k, v: [k + 60] }; h.s[k] = s;
              }
              let mut n = junk();
-             for k in 0..3 { n = (n * 100 + h.m.get(k).get(0)) * 100 + h.s.get(k).v.get(0); } n",
+             for k in 0..3 { n = (n * 100 + h.m.get(k)[0]) * 100 + h.s.get(k).v[0]; } n",
             506051615262,
         ),
     ] {
@@ -355,10 +355,10 @@ fn main() -> u64 {
 #[test]
 fn word_containers_check_byte_literals() {
     for body in [
-        "let mut m = Map<u64,u8>.new(); m.set(1, 256); m.len()",
+        "let mut m = Map<u64,u8>.new(); m[1] = 256; m.len()",
         "let mut m = Map<u64,u8>.new(); m[1] = 256; m.len()",
         "let mut m = Map<u8,u64>.new(); m[256] = 1; m.len()",
-        "let mut m = Map<u8,u64>.new(); m.set(256, 1); m.len()",
+        "let mut m = Map<u8,u64>.new(); m[256] = 1; m.len()",
         "let c = Channel<u8>.new(); c.send(256); c.recv()",
     ] {
         let source = format!("module m fn main() -> u64 uses {{ Task }} {{ {body} }}");

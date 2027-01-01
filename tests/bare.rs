@@ -241,7 +241,7 @@ fn wrong_intrinsic_signatures_fail_before_codegen() {
     ] {
         let source = format!(
             "module bad\nextern fn alias{signature} uses {{ Ffi }} = {name};\n\
-             fn _start() -> unit uses {{ Ffi }} {{ alias({args}); }}"
+             fn _start() uses {{ Ffi }} {{ alias({args}); }}"
         );
         let error = build(&source, TARGETS[0].0, &["--emit-llvm"]).unwrap_err();
         assert!(error.contains(name), "{name}: {error}");

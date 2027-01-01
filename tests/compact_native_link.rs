@@ -52,13 +52,13 @@ fn byte_acceleration_and_map_operations_use_the_compact_runtime() {
           b.set(96, 255);
           let encoded = b.to_base64();
           let decoded = Bytes.from_base64(encoded);
-          if Str.len(encoded) != 132 || decoded.len() != 97 { return 0; }
+          if encoded.len() != 132 || decoded.len() != 97 { return 0; }
           decoded.get(0) * 256 + decoded.get(96)",
             255,
         ),
         (
-            "let mut m = Map.with_capacity(32);
-          m.set(7, 40);
+            "let mut m = Map<u64, u64>.with_capacity(32);
+          m[7] = 40;
           let hit = m.get_or(7, 99);
           if !m.remove(7) { return 0; }
           hit + m.get_or(7, 2)",

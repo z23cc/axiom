@@ -106,7 +106,7 @@ fn a_new_value_waits_for_the_operands_on_its_left() {
             10,
         ),
         (
-            "let s = f\"{p(1)}{mk(2).add(p(3), look(mk(4), 0))}{p(5)}\"; Str.to_u64(s)",
+            "let s = f\"{p(1)}{mk(2).add(p(3), look(mk(4), 0))}{p(5)}\"; s.parse_u64().unwrap_or(0)",
             "5001 1002 5003 1004 3004 3002 5005 4 2",
             195,
         ),
@@ -340,8 +340,8 @@ fn a_new_receiver_in_a_later_operand_is_dropped() {
         struct O { f: H }
         fn mkh(n: u64) -> H { new H { v: vec(n), n } }";
     for (body, value) in [
-        ("s = s + mkh(i).v.get(0);", 10),
-        ("s = s + three(i, mkh(i).v.get(0), len(vec(i)));", 1110),
+        ("s += mkh(i).v[0];", 10),
+        ("s += three(i, mkh(i).v[0], len(vec(i)));", 1110),
         (
             "let o = new O { f: mkh(1) }; s += mkh(i).plus(take vec(1)) + o.f.plus(take vec(i));",
             35,
@@ -369,14 +369,14 @@ fn a_condition_frees_what_its_right_side_makes() {
         }";
     for (body, value) in [
         (
-            "for i in 0..6 { if i % 2 == 0 && Str.split(\"a,b\", \",\").len() == 2 { s += 1; } }",
+            "for i in 0..6 { if i % 2 == 0 && \"a,b\".split(\",\").len() == 2 { s += 1; } }",
             3,
         ),
         (
-            "while s < 9 && Str.split(\"a,b\", \",\").len() == 2 { s += 1; }",
+            "while s < 9 && \"a,b\".split(\",\").len() == 2 { s += 1; }",
             9,
         ),
-        ("for i in 0..Str.split(\"a,b\", \",\").len() { s += 1; }", 2),
+        ("for i in 0..\"a,b\".split(\",\").len() { s += 1; }", 2),
         (
             "for i in 0..6 { if i % 2 == 0 && vec(i).slice(0, 2).len() > 1 { s += 1; } }",
             3,

@@ -372,7 +372,7 @@ fn dropping_a_temporary_requires_the_drop_effect() {
     }
     let items = format!(
         "{GUARD} fn o() -> Option<G> {{ new Option<G>.Some {{ value: mk() }} }}
-        fn f() -> Option<u64> {{ o()?; new Option<u64>.Some {{ value: 1 }} }}"
+        fn f() -> Option<u64> {{ o()?; Some(1) }}"
     );
     rejects(&items, "UNDECLARED_EFFECT", "f");
     // The call itself requires Console. The transferred temporary incurs no second drop.
@@ -406,7 +406,7 @@ fn a_returned_temporary_is_owned_by_the_recipient() {
         ),
         (
             "fn f() -> Option<G> { Some(mk()) }",
-            "match f() { Option<G>.Some as g => g.value.n, Option<G>.None => 0 }",
+            "match f() { Some(g) => g.n, None => 0 }",
         ),
         (
             "fn id(take g: G) -> G uses { Console } { g }",
@@ -415,12 +415,12 @@ fn a_returned_temporary_is_owned_by_the_recipient() {
         (
             "fn o() -> Option<G> { Some(mk()) }
              fn f() -> Option<G> { Some(o()?) }",
-            "match f() { Option<G>.Some as g => g.value.n, Option<G>.None => 0 }",
+            "match f() { Some(g) => g.n, None => 0 }",
         ),
         (
             "fn r() -> Result<u64, G> { Err(mk()) }
              fn f() -> Result<u64, G> { let v = r()?; Ok(v) }",
-            "match f() { Result<u64, G>.Ok as v => v.value, Result<u64, G>.Err as e => e.error.n }",
+            "match f() { Ok(v) => v, Err(e) => e.n }",
         ),
     ] {
         let source = format!(
@@ -657,7 +657,7 @@ fn a_projected_field_determines_the_callback_result_type() {
         fn ap<T, U>(x: T, f: fn(T) -> U) -> U { f(x) }";
     for (ty, body, value) in [
         ("i64", "half(ap(p, |q| q.n))", "-3"),
-        ("u64", "Str.len(ap(p, |q| q.s))", "3"),
+        ("u64", "ap(p, |q| q.s).len()", "3"),
         (
             "u64",
             r#"let o = new Option<P>.Some { value: p }; Str.len(o.map(|q| q.s).unwrap_or(""))"#,
@@ -682,7 +682,7 @@ fn callbacks_read_compact_elements_as_full_width_numbers() {
     for step in ["|x| x + 1", "inc"] {
         let source = format!(
             "{bytes}
-            fn main() -> u64 {{ let mut v = Vec.new_u8(); v.push(200); each(v, {step}) }}"
+            fn main() -> u64 {{ let mut v: Vec<u8> = []; v.push(200); each(v, {step}) }}"
         );
         runs(&source, ENGINES, "201");
     }
@@ -703,7 +703,7 @@ fn callback_parameters_must_match_even_when_results_agree() {
     for go in [concrete, "fn go<A>(f: fn(A) -> u64, a: A) -> u64 { f(a) }"] {
         let items = format!(
             "{go}
-            fn show(s: str) -> u64 {{ Str.len(s) }}
+            fn show(s: str) -> u64 {{ s.len() }}
             fn main() -> u64 {{ go(show, 5) }}"
         );
         let error = rejects(&items, "TYPE_MISMATCH", "main");
@@ -773,7 +773,7 @@ fn contracts_check_the_closure_they_actually_call() {
         ),
         (
             "",
-            "if true { let keep = |w| if true { let mut rows = Vec<Vec<u64>>.new(); rows.push(w); true } else { false }; keep(v) } else { true }",
+            "if true { let keep = |w| if true { let mut rows: Vec<Vec<u64>> = []; rows.push(w); true } else { false }; keep(v) } else { true }",
         ),
     ] {
         let items = format!(
@@ -922,7 +922,7 @@ fn map_values_copy_plain_elements_but_not_nested_containers() {
         ("", "let mut vs = m.values(); vs.sort(); vs[0]", "4"),
         (
             "",
-            "let mut vs = m.values(); vs[0] = 100; m.get(1) * 10 + m.get(2)",
+            "let mut vs = m.values(); vs[0] = 100; m.get_or(1, 0) * 10 + m.get_or(2, 0)",
             "94",
         ),
         ("", "let mut n = 0; for x in m.values() { n += x; } n", "13"),
@@ -952,7 +952,8 @@ fn map_values_copy_plain_elements_but_not_nested_containers() {
             "3",
         ),
     ] {
-        let source = format!("module demo\n{helpers} fn f(m: Map) -> u64 {{ {body} }} {main}");
+        let source =
+            format!("module demo\n{helpers} fn f(m: Map<u64, u64>) -> u64 {{ {body} }} {main}");
         runs(&source, ENGINES, value);
     }
     let items = "fn f(m: Map<u64, Vec<u64>>) { let mut rows = m.values(); }";
@@ -972,7 +973,7 @@ fn map_values_copy_plain_elements_but_not_nested_containers() {
         "fn f(m: Map<u64, u64>) -> u64 requires { if true { let mut vs = m.values(); vs.sort(); vs.len() > 0 } else { false } } { m.len() }",
     ] {
         let source = format!(
-            "module demo\n{function} fn main() -> u64 {{ let mut m = Map.new(); m.set(1, 7); f(m) }}"
+            "module demo\n{function} fn main() -> u64 {{ let mut m = Map<u64, u64>.new(); m[1] = 7; f(m) }}"
         );
         runs(&source, INTERPRETER, "1");
     }
@@ -1020,7 +1021,7 @@ fn generic_drop_effects_follow_only_owned_type_arguments() {
         ),
         (
             "fn ap<T>(mut v: Vec<T>) -> u64 { v.len() }",
-            "let mut v = Vec<G>.new(); ap(mut v)",
+            "let mut v: Vec<G> = []; ap(mut v)",
             "0",
             true,
         ),

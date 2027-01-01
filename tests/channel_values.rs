@@ -68,7 +68,7 @@ fn all_give(cases: &[(&str, u64)]) {
         .collect();
     let checks: String = (cases.iter().enumerate())
         .map(|(nth, (_, value))| {
-            format!("if case_{nth}() == {value} {{ ok = ok + 1; }} else {{ return {nth}000; }}\n")
+            format!("if case_{nth}() == {value} {{ ok += 1; }} else {{ return {nth}000; }}\n")
         })
         .collect();
     let effects = if bodies.contains("Mem.") {
@@ -98,7 +98,7 @@ fn a_channel_carries_an_enum() {
           let a = match c.recv() { Opt<u64>.Some as q => q.val, Opt<u64>.None => 1 };
           let b = match c.recv() { Opt<u64>.Some as q => q.val, Opt<u64>.None => 1 }; a * 10 + b", 61),
         ("let c = Channel<Res<u64, str>>.new(); c.send(new Res<u64, str>.Err { err: \"abc\" });
-          match c.recv() { Res<u64, str>.Ok as q => q.val, Res<u64, str>.Err as q => Str.len(q.err) }", 3),
+          match c.recv() { Res<u64, str>.Ok as q => q.val, Res<u64, str>.Err as q => q.err.len() }", 3),
         ("let c = Channel<Num>.new(); let k = 2; c.send(if k == 2 { new Num.Some { n: 5 } } else { Num.Nil });
           c.send(match k { 1 => Num.Nil, _ => new Num.Some { n: 7 } }); of_num(c.recv()) * 10 + of_num(c.recv())", 57),
         ("let c = Channel<Num>.new(); let e = new Num.Some { n: 5 }; c.send(e); c.send(e);

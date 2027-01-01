@@ -79,7 +79,7 @@ fn partition_preserves_the_prefix_and_sorts_through_the_last_element() {
             sort(mut v, 10, 11);
             sort(mut v, 2, 11);
             let expected: Vec<u64> = [99, 98, 0, 0, 1, 7, 7, 7, 9223372036854775808, U64.MAX, U64.MAX];
-            for i in 0..11 {{ if v.get(i) != expected.get(i) {{ return i + 1; }} }}
+            for i in 0..11 {{ if v[i] != expected[i] {{ return i + 1; }} }}
             0
         }}");
     for (args, marker) in [(JIT, "JIT"), (FAST, "Built Direct")] {

@@ -696,7 +696,7 @@ def fib_mod(n: int, m: int) -> int:
 def sum_sq(n: int) -> int:
     s = 0
     for i in range(n):
-        s = s + i * i
+        s += i * i
     return s
 "#;
     let py_rep = migrate_to_axiom(py_src, "auto").expect("migrate Python -> Axiom");
@@ -1113,7 +1113,7 @@ fn fuzz_calls_a_function_with_values_of_its_parameter_types() {
         ("Vec<Port>", "x.len()", "[1]"),
         (
             "Map<bool, Port>",
-            "if x.has(true) { x.get(true) } else { 0 }",
+            "if x.has(true) { x.get_or(true, 0) } else { 0 }",
             "{true: 1}",
         ),
     ] {
@@ -1842,7 +1842,7 @@ func top(a uint64) uint64 {
 func sum(n int) int {
 	s := 0
 	for i := 0; i < n; i++ {
-		s = s + i
+		s += i
 	}
 	return s
 }
@@ -2090,7 +2090,7 @@ fn migrate_refuses_what_has_no_exact_form() {
         (
             "rust",
             "line 2: ",
-            "fn f(n: i64) {\n    let mut x = -1;\n    for _i in 0..n { x = x * 2; }\n    println!(\"{}\", x);\n}\nfn main() { f(40); }\n",
+            "fn f(n: i64) {\n    let mut x = -1;\n    for _i in 0..n { x *= 2; }\n    println!(\"{}\", x);\n}\nfn main() { f(40); }\n",
         ),
         (
             "rust",
@@ -2811,21 +2811,21 @@ fn explain_names_the_table_of_each_loop() {
     let mut faults = Vec::new();
     for (body, wanted) in [
         (
-            "let mut acc: u64 = First.len(); for i in 0..Second.len() { acc = acc + Second[i].b; } acc",
+            "let mut acc: u64 = First.len(); for i in 0..Second.len() { acc += Second[i].b; } acc",
             &["Second"][..],
         ),
         (
-            "let mut acc: u64 = 0; for i in 0..Second.len() { acc = acc + Second[i].b + First.len(); } acc",
+            "let mut acc: u64 = 0; for i in 0..Second.len() { acc += Second[i].b + First.len(); } acc",
             &["Second"],
         ),
         (
-            "let mut acc: u64 = Second.len(); for i in 0..First.len() { acc = acc + First[i].a; } acc",
+            "let mut acc: u64 = Second.len(); for i in 0..First.len() { acc += First[i].a; } acc",
             &["First"],
         ),
         (
             "let mut acc: u64 = 0;
-             for i in 0..First.len() { acc = acc + First[i].a; }
-             for i in 0..Second.len() { acc = acc + Second[i].b; } acc",
+             for i in 0..First.len() { acc += First[i].a; }
+             for i in 0..Second.len() { acc += Second[i].b; } acc",
             &["First", "Second"],
         ),
         (
@@ -2878,7 +2878,7 @@ fn the_loops_that_explain_recommends_are_offloaded() {
     };
     for body in [
         "for i in 0..n { Ledger[i].other = Ledger[i].other * 3 + 7; }",
-        "for i in 0..n { acc = acc + Ledger[i].other; }",
+        "for i in 0..n { acc += Ledger[i].other; }",
     ] {
         let report = explain(body);
         assert_eq!(offloaded(&report), 0, "{report}");

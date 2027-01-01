@@ -28,18 +28,14 @@ fn cleared(mut m: Map<u64, T>) -> bool { wipe(mut m) == 1 }
 
 const TYPES: &[[&str; 3]] = &[
     ["Vec<u64>", "row(n)", "x.len()"],
-    [
-        "Map<u64, Vec<u64>>",
-        "cell(n)",
-        "x.get(x.keys().get(0)).len()",
-    ],
-    ["StrBuf", "text(n)", "Str.to_u64(x.as_str())"],
+    ["Map<u64, Vec<u64>>", "cell(n)", "x.get(x.keys()[0]).len()"],
+    ["StrBuf", "text(n)", "x.as_str().parse_u64().unwrap_or(0)"],
     [
         "Option<Vec<u64>>",
         "if n == 0 { None } else { Some(row(n)) }",
         "match x { None => 0, Some(v) => v.len() }",
     ],
-    ["Bag", "new Bag { row: row(n), n: n }", "x.row.len()"],
+    ["Bag", "new Bag { row: row(n), n }", "x.row.len()"],
     [
         "Item",
         "if n == 0 { Item.One } else { new Item.Many { row: row(n) } }",
@@ -87,24 +83,24 @@ fn gives([ty, new, size]: [&str; 3], turns: &[&str], value: usize) {
 #[test]
 fn a_map_and_a_channel_give_back_the_memory_of_their_values() {
     let maps = [
-        "let mut m = Map<u64, T>.new(); m.set(1, new(4)); m.set(2, new(3)); size(m.get(1))",
-        "let mut m = Map<str, T>.new(); m.set(\"a\", new(4)); m.set(\"b\", new(3)); size(m.get(\"a\"))",
-        "let mut m = Map<u64, T>.new(); let x = new(4); m.set(1, x); m.set(1, new(4)); size(m.get(1))",
+        "let mut m = Map<u64, T>.new(); m[1] = new(4); m[2] = new(3); size(m.get(1))",
+        "let mut m = Map<str, T>.new(); m[\"a\"] = new(4); m[\"b\"] = new(3); size(m.get_or(\"a\", 0))",
+        "let mut m = Map<u64, T>.new(); let x = new(4); m[1] = x; m[1] = new(4); size(m.get(1))",
         "let mut m = Map<u64, T>.new(); m[1] = new(3); m[1] = new(4); size(m[1])",
-        "let mut m = Map<u64, T>.new(); let x = new(4); if m.len() == 0 { m.set(1, x); } size(m.get(1))",
-        "let mut m = Map<u64, T>.new(); m.set(1, new(4)); m.set(2, new(3));
+        "let mut m = Map<u64, T>.new(); let x = new(4); if m.len() == 0 { m[1] = x; } size(m.get(1))",
+        "let mut m = Map<u64, T>.new(); m[1] = new(4); m[2] = new(3);
          let s = size(m.get(1)); if m.remove(1) && !m.remove(1) { s } else { 99 }",
-        "let mut m = Map<u64, T>.new(); m.set(1, new(4)); let s = size(m.get(1)); m.clear();
-         if m.len() == 0 { m.set(3, new(2)); s } else { 99 }",
-        "let mut s = 0; arena { let mut m = Map<u64, T>.new(); m.set(1, new(2)); m.set(1, new(4));
+        "let mut m = Map<u64, T>.new(); m[1] = new(4); let s = size(m.get(1)); m.clear();
+         if m.len() == 0 { m[3] = new(2); s } else { 99 }",
+        "let mut s = 0; arena { let mut m = Map<u64, T>.new(); m[1] = new(2); m[1] = new(4);
          s = size(m.get(1)); } s",
         // Each turn sees what the last one has changed.
         "let mut m = Map<u64, T>.new(); while m.len() < 4 { m.set(m.len(), new(4)); } m.len()",
-        "let mut m = Map<u64, T>.new(); for i in 0..4 { m.set(i, new(3)); }
+        "let mut m = Map<u64, T>.new(); for i in 0..4 { m[i] = new(3); }
          let mut k = 0; while m.has(k) { m.remove(k); k += 1; } k + m.len()",
         // Each turn sees what the last one has changed.
         "let mut m = Map<u64, T>.new(); while m.len() < 4 { m.set(m.len(), new(4)); } m.len()",
-        "let mut m = Map<u64, T>.new(); for i in 0..4 { m.set(i, new(3)); }
+        "let mut m = Map<u64, T>.new(); for i in 0..4 { m[i] = new(3); }
          let mut k = 0; while m.has(k) { m.remove(k); k += 1; } k + m.len()",
     ];
     let channels = [
@@ -125,26 +121,26 @@ fn a_map_and_a_channel_give_back_the_memory_of_their_values() {
 #[test]
 fn a_value_from_a_map_stays_when_the_map_drops_it() {
     let turns = [
-        "let mut m = Map<u64, T>.new(); m.set(1, new(4)); let x = m.get(1); m.set(1, new(3)); noise(); size(x)",
-        "let mut m = Map<u64, T>.new(); m.set(1, new(4)); let x = m.get(1); m.remove(1); noise(); size(x)",
-        "let mut m = Map<str, T>.new(); m.set(\"a\", new(4)); let x = m.get(\"a\"); m.clear(); noise(); size(x)",
-        "let mut m = Map<u64, T>.new(); m.set(1, new(4)); let x = m.get(1); m = Map<u64, T>.new(); noise(); size(x)",
-        "let mut m = Map<u64, T>.new(); m.set(1, new(4)); let c = m.len() == 1;
+        "let mut m = Map<u64, T>.new(); m[1] = new(4); let x = m.get(1); m[1] = new(3); noise(); size(x)",
+        "let mut m = Map<u64, T>.new(); m[1] = new(4); let x = m.get(1); m.remove(1); noise(); size(x)",
+        "let mut m = Map<str, T>.new(); m[\"a\"] = new(4); let x = m.get(\"a\"); m.clear(); noise(); size(x)",
+        "let mut m = Map<u64, T>.new(); m[1] = new(4); let x = m.get(1); m = Map<u64, T>.new(); noise(); size(x)",
+        "let mut m = Map<u64, T>.new(); m[1] = new(4); let c = m.len() == 1;
          let x = if c { m.get(1) } else { new(3) }; m.clear(); noise(); size(x)",
-        "let mut m = Map<u64, T>.new(); m.set(1, new(3)); let c = m.len() == 2;
+        "let mut m = Map<u64, T>.new(); m[1] = new(3); let c = m.len() == 2;
          let x = if c { m.get(1) } else { new(4) }; m.clear(); noise(); size(x)",
-        "let mut m = Map<u64, T>.new(); m.set(1, new(3)); let x = m.get_or(1, new(2));
+        "let mut m = Map<u64, T>.new(); m[1] = new(3); let x = m.get_or(1, new(2));
          let y = m.get_or(2, new(1)); m.clear(); noise(); size(x) + size(y)",
-        "let mut m = Map<u64, T>.new(); m.set(1, new(3)); size(m.get(1)) + wipe(mut m)",
-        "let mut m = Map<u64, T>.new(); m.set(1, new(3)); both(m.get(1), wipe(mut m))",
-        "let mut m = Map<u64, T>.new(); m.set(1, new(4)); for i in 0..5 { let x = m.get(1);
-         if i == 1 { continue; } m.clear(); noise(); if i == 2 { return size(x); } m.set(1, new(4)); } 9",
+        "let mut m = Map<u64, T>.new(); m[1] = new(3); size(m.get(1)) + wipe(mut m)",
+        "let mut m = Map<u64, T>.new(); m[1] = new(3); both(m.get(1), wipe(mut m))",
+        "let mut m = Map<u64, T>.new(); m[1] = new(4); for i in 0..5 { let x = m.get(1);
+         if i == 1 { continue; } m.clear(); noise(); if i == 2 { return size(x); } m[1] = new(4); } 9",
     ];
     for ty in TYPES {
         gives(*ty, &turns, 4 * turns.len());
     }
     // The checker lets no variable have a struct or an enum from `m[1]`.
-    let turn = "let mut m = Map<u64, T>.new(); m[1] = new(4); let x = m[1]; m[1] = new(3); noise(); size(x)";
+    let turn = "let mut m = Map<u64, T>.new(); m[1] = new(4); let x = m.get_or(1, 0); m[1] = new(3); noise(); size(x)";
     gives(TYPES[0], &[turn], 4);
 }
 
@@ -154,14 +150,14 @@ fn a_reader_has_its_element_until_the_statement_ends() {
     let vec = "let mut v: Vec<T> = Vec.new(); v.push(new(3)); v.push(new(3)); ";
     let turns = [
         "both(v[0], swap(mut v))",
-        "both(v.get(0), same(same(swap(mut v))))",
+        "both(v[0], same(same(swap(mut v))))",
         "both(v[0], if swapped(mut v) { 1 } else { 9 })",
         "let k = v.len(); both(if k == 2 { v[0] } else { new(9) }, swap(mut v))",
         "let k = v.len(); both(if k == 3 { v[0] } else { new(3) }, swap(mut v))",
         "let f = || swap(mut v); both(v[0], f())",
         "size(v[0]) + size(v[1]) + both(v[0], swap(mut v)) - 6",
-        "let mut net = new Net { items: v }; both(net.items.get(0), net.step())",
-        "let mut grid: Vec<Vec<T>> = Vec.new(); grid.push(v); both(grid.get(0).get(0), swap(mut grid[0]))",
+        "let mut net = new Net { items: v }; both(net.items[0], net.step())",
+        "let mut grid: Vec<Vec<T>> = Vec.new(); grid.push(v); both(grid[0][0], swap(mut grid[0]))",
     ]
     .map(|turn| format!("{vec}{turn}"));
     let turns: Vec<_> = turns.iter().map(String::as_str).collect();
@@ -173,8 +169,8 @@ fn a_reader_has_its_element_until_the_statement_ends() {
 #[test]
 fn a_row_stays_when_a_later_argument_replaces_it() {
     let turns = [
-        "let mut v: Vec<Vec<u64>> = Vec.new(); v.push(row(3)); both(v[0], cut(mut v[0]))",
-        "let mut v: Vec<Vec<u64>> = Vec.new(); v.push(row(3)); v[0].get(same(swap(mut v))) + 1",
+        "let mut v: Vec<Vec<u64>> = []; v.push(row(3)); both(v[0], cut(mut v[0]))",
+        "let mut v: Vec<Vec<u64>> = []; v.push(row(3)); v[0][same(swap(mut v))] + 1",
         "let mut v = row(3); both(v, cut(mut v))",
     ];
     gives(TYPES[0], &turns, 4 * turns.len());
@@ -183,9 +179,9 @@ fn a_row_stays_when_a_later_argument_replaces_it() {
 /// The variable that a closure or the arm of a handler captures is the one at the start of the place.
 #[test]
 fn a_row_stays_when_a_closure_replaces_it() {
-    let rows = "let mut v: Vec<Vec<u64>> = Vec.new(); v.push(row(3));";
-    let grid = "let mut v: Vec<Vec<Vec<u64>>> = Vec.new(); v.push([row(3)]); v.push([row(5)]);";
-    let map = "let mut m = Map<u64, Vec<Vec<u64>>>.new(); m.set(1, [row(3)]);";
+    let rows = "let mut v: Vec<Vec<u64>> = []; v.push(row(3));";
+    let grid = "let mut v: Vec<Vec<Vec<u64>>> = []; v.push([row(3)]); v.push([row(5)]);";
+    let map = "let mut m = Map<u64, Vec<Vec<u64>>>.new(); m[1] = [row(3)];";
     let set =
         |place: &str| format!("if true {{ {place}.set(0, row(2)); noise(); 1 }} else {{ 0 }}");
     let cases = [
@@ -198,7 +194,7 @@ fn a_row_stays_when_a_closure_replaces_it() {
             set("(if n == 0 { v[0] } else { v[1] })"),
             "v[0].get(0)",
         ),
-        (map, set("m.get(1)"), "m.get(1).get(0)"),
+        (map, set("m.get(1)"), "m.get(1)[0]"),
     ];
     let turns = cases.iter().flat_map(|(vars, change, read)| {
         [
@@ -230,13 +226,13 @@ fn a_row_stays_when_a_closure_replaces_it() {
 #[test]
 fn a_payload_stays_through_the_guards_and_the_arm() {
     let vec = "let mut v: Vec<T> = Vec.new(); v.push(new(4));";
-    let map = "let mut m = Map<u64, T>.new(); m.set(1, new(4));";
+    let map = "let mut m = Map<u64, T>.new(); m[1] = new(4);";
     let turns = [
         format!(
             "{vec} match v[0] {{ Some(p) if swapped(mut v) => p.len(), Some(p) => 9, None => 0 }}"
         ),
         format!(
-            "{vec} match v.get(0) {{ Some(p) if !swapped(mut v) => 9, Some(p) => p.len(), None => 0 }}"
+            "{vec} match v[0] {{ Some(p) if !swapped(mut v) => 9, Some(p) => p.len(), None => 0 }}"
         ),
         format!(
             "{map} match m.get(1) {{ Some(p) if cleared(mut m) => p.len(), Some(p) => 9, None => 0 }}"
@@ -252,13 +248,13 @@ fn a_payload_stays_through_the_guards_and_the_arm() {
 fn a_loop_has_each_element_from_its_start() {
     let vec = "let mut v: Vec<T> = Vec.new(); v.push(new(1)); v.push(new(3)); let mut s = 0; ";
     let turns = [
-        "for x in v { v.set(0, new(5)); noise(); s += size(x); } s",
-        "for x in v { v.set(1, new(5)); noise(); s += size(x); } s",
+        "for x in v { v[0] = new(5); noise(); s += size(x); } s",
+        "for x in v { v[1] = new(5); noise(); s += size(x); } s",
         "for x in v { v[1] = new(5); noise(); s += size(x); } s",
         "for x in v { swap(mut v); s += size(x); } s",
-        "for x in v { v.set(1, new(5)); s += size(x); if s == 4 { return s; } } 9",
-        "for x in v { v.set(1, new(5)); s += size(x); if s == 1 { continue; } break; } s",
-        "for i in 0..2 { for x in v { if i == 0 { v.set(1, new(3)); } s += size(x); } } s / 2",
+        "for x in v { v[1] = new(5); s += size(x); if s == 4 { return s; } } 9",
+        "for x in v { v[1] = new(5); s += size(x); if s == 1 { continue; } break; } s",
+        "for i in 0..2 { for x in v { if i == 0 { v[1] = new(3); } s += size(x); } } s / 2",
     ]
     .map(|turn| format!("{vec}{turn}"));
     let turns: Vec<_> = turns.iter().map(String::as_str).collect();
@@ -286,23 +282,23 @@ fn a_tensor_stays_when_its_place_gets_another_one() {
         fn swap(mut v: Vec<Tensor>) -> u64 { v[0] = t(5); 1 }";
     let cases = [
         (
-            "let mut v: Vec<Tensor> = Vec.new(); v.push(t(3)); both(v[0], swap(mut v))",
+            "let mut v: Vec<Tensor> = []; v.push(t(3)); both(v[0], swap(mut v))",
             31,
         ),
         (
-            "let mut n = new Net { w: [t(3)] }; both(n.w.get(0), n.step())",
+            "let mut n = new Net { w: [t(3)] }; both(n.w[0], n.step())",
             31,
         ),
         (
-            "let mut v = [t(3), t(4)]; let mut s = 0; for x in v { v.set(0, t(5)); s += x.rows(); } s",
+            "let mut v = [t(3), t(4)]; let mut s = 0; for x in v { v[0] = t(5); s += x.rows(); } s",
             7,
         ),
         (
-            "let mut v = [t(3), t(4)]; let mut s = 0; for x in v { v.set(1, t(5)); s += x.rows(); } s",
+            "let mut v = [t(3), t(4)]; let mut s = 0; for x in v { v[1] = t(5); s += x.rows(); } s",
             7,
         ),
         (
-            "let mut v = [[t(3)], [t(4)]]; let mut s = 0; for x in v { v.set(1, [t(5)]); s += x[0].rows(); } s",
+            "let mut v = [[t(3)], [t(4)]]; let mut s = 0; for x in v { v[1] = [t(5)]; s += x[0].rows(); } s",
             7,
         ),
     ];
@@ -333,17 +329,17 @@ fn a_drop_of_the_program_runs_once_for_each_value() {
     let channel = "let c = Channel<Res>.new();";
     for (body, order) in [
         // A map drops its values in the order of insertion.
-        (format!("{map} m.set(9, res(1)); m.set(3, res(2)); m.set(5, res(3));"), 123),
-        (format!("{map} m.set(1, res(1)); m.set(2, res(2)); m.set(1, res(3)); Log.insert(9);"), 1932),
-        (format!("{map} m.set(1, res(1)); m[1] = res(2); Log.insert(9);"), 192),
-        (format!("{map} m.set(1, res(1)); m.set(2, res(2)); m.remove(1); m.remove(1); Log.insert(9);"), 192),
-        (format!("{map} m.set(1, res(1)); m.set(2, res(2)); m.clear(); Log.insert(9);"), 129),
+        (format!("{map} m[9] = res(1); m[3] = res(2); m[5] = res(3);"), 123),
+        (format!("{map} m[1] = res(1); m[2] = res(2); m[1] = res(3); Log.insert(9);"), 1932),
+        (format!("{map} m[1] = res(1); m[1] = res(2); Log.insert(9);"), 192),
+        (format!("{map} m[1] = res(1); m[2] = res(2); m.remove(1); m.remove(1); Log.insert(9);"), 192),
+        (format!("{map} m[1] = res(1); m[2] = res(2); m.clear(); Log.insert(9);"), 129),
         // The map takes the value from its variable.
-        (format!("{map} let r = res(1); m.set(1, r); let s = res(2); Log.insert(9);"), 921),
-        (format!("{map} let r = res(1); if m.len() == 0 {{ m.set(1, r); }} Log.insert(9);"), 91),
+        (format!("{map} let r = res(1); m[1] = r; let s = res(2); Log.insert(9);"), 921),
+        (format!("{map} let r = res(1); if m.len() == 0 {{ m[1] = r; }} Log.insert(9);"), 91),
         // The map ends with the variable that it was moved to.
-        (format!("{map} m.set(1, res(1)); if m.len() == 1 {{ let n = take m; }} Log.insert(9);"), 19),
-        ("let mut s = new Shelf { m: Map<u64, Res>.new(), k: 1 }; s.m.set(1, res(1)); s.m.set(1, res(2)); Log.insert(9);".into(), 192),
+        (format!("{map} m[1] = res(1); if m.len() == 1 {{ let n = take m; }} Log.insert(9);"), 19),
+        ("let mut s = new Shelf { m: Map<u64, Res>.new(), k: 1 }; s.m[1] = res(1); s.m[1] = res(2); Log.insert(9);".into(), 192),
         ("let mut m = Map<u64, Pair>.new(); m.set(1, new Pair { a: res(1), b: res(2) }); Log.insert(9);".into(), 912),
         (format!("{channel} c.send(res(1)); c.send(res(2)); c.send(res(3)); let r = c.recv(); Log.insert(9);"), 9123),
         (format!("{channel} for i in 1..4 {{ c.send(res(i)); }} Log.insert(9);"), 9123),
@@ -365,7 +361,7 @@ fn a_function_declares_the_effects_of_the_drops_in_a_container() {
         ("take s: Shelf", ""),
         ("mut m: Map<u64, Res>", "m.remove(1);"),
         ("mut m: Map<u64, Res>", "m.clear();"),
-        ("mut m: Map<u64, Res>, take r: Res", "m.set(1, r);"),
+        ("mut m: Map<u64, Res>, take r: Res", "m[1] = r;"),
         ("mut s: Shelf", "s.m.clear();"),
     ] {
         let source = |uses: &str| {

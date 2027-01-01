@@ -2403,7 +2403,7 @@ fn work() uses {{ Console }} {{
     let mut v = [a];
     let saved = {read};
     {replace}
-    Console.print(\"use\", saved.x.get(0), v[0].x.get(0));
+    Console.print(\"use\", saved.x[0], v[0].x[0]);
 }}
 fn main() -> u64 uses {{ Console, Mem }} {{
     let live = Mem.live_allocs();

@@ -95,10 +95,7 @@ const PLACES: &[(&str, &str)] = &[
     ("vec set", "let mut v: Vec<Pct> = [1]; v.set(0, x);"),
     ("vec index", "let mut v: Vec<Pct> = [1]; v[0] = x;"),
     ("vec index +=", "let mut v: Vec<Pct> = [1]; v[0] += x;"),
-    (
-        "map set",
-        "let mut m: Map<u64, Pct> = Map.new(); m.set(1, x);",
-    ),
+    ("map set", "let mut m: Map<u64, Pct> = Map.new(); m[1] = x;"),
     (
         "map index",
         "let mut m: Map<u64, Pct> = Map.new(); m[1] = x;",
@@ -973,7 +970,7 @@ fn a_proof_knows_the_condition_of_a_field_that_every_caller_meets() {
         // No proof covers a test, or follows the number that the loop gives.
         let test = format!(
             "{FIELDS}{function} fn main() -> u64 {{ 0 }}
-             test \"wrong\" {{ let mut x = 1; while x < {wrong} {{ x = x * 2; }} {}; }}",
+             test \"wrong\" {{ let mut x = 1; while x < {wrong} {{ x *= 2; }} {}; }}",
             call.replace(
                 'X',
                 if name == "S.f" {
@@ -1187,7 +1184,7 @@ fn a_right_value_is_not_refused() {
             4295032830,
         ),
         (
-            "let mut v: Vec<u8> = [1, 299 + 1]; v[0] = 300 + 1; v.set(1, 301 + 1); v[0] * 1000 + v[1]",
+            "let mut v: Vec<u8> = [1, 299 + 1]; v[0] = 300 + 1; v[1] = 301 + 1; v[0] * 1000 + v[1]",
             45046,
         ),
         (

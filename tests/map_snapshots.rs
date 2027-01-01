@@ -10,61 +10,61 @@ fn map_snapshots_keep_the_element_type_and_insertion_order() {
         "",
         &[
             (
-                "let mut m = Map<i64, i64>.new(); m.set(-14, -10);
+                "let mut m = Map<i64, i64>.new(); m[-14] = -10;
                  let k = m.keys(); let v = m.values();
                  if k[0] / 2 == -7 && v[0] / 2 == -5 { 1 } else { 0 }",
                 1,
             ),
             (
-                "let mut m = Map<i64, i64>.new(); m.set(-14, -10);
-                 if m.keys().get(0) / 2 == -7 && m.values().get(0) / 2 == -5 { 1 } else { 0 }",
+                "let mut m = Map<i64, i64>.new(); m[-14] = -10;
+                 if m.keys()[0] / 2 == -7 && m.values()[0] / 2 == -5 { 1 } else { 0 }",
                 1,
             ),
             (
-                "let mut m = Map<i64, i64>.new(); m.set(-14, -10); let mut n = 0;
+                "let mut m = Map<i64, i64>.new(); m[-14] = -10; let mut n = 0;
                  for x in m.values() { if x / 2 == -5 { n += 1; } }
                  for (k, x) in m { if k / 2 == -7 && x / 2 == -5 { n += 2; } } n",
                 3,
             ),
             (
-                r#"let mut m = Map<str, Signed>.new(); m.set("abc", -14);
+                r#"let mut m = Map<str, Signed>.new(); m["abc"] = -14;
                  let k = m.keys(); let v = m.values();
                  if k[0] == "abc" && v[0] / 2 == -7 { 1 } else { 0 }"#,
                 1,
             ),
             (
-                r#"let mut m = Map.new_str(); m.set("abc", 1);
+                r#"let mut m = Map<str, u64>.new(); m["abc"] = 1;
                  let keys = m.keys(); keys[0].len()"#,
                 3,
             ),
             (
-                r#"let mut m = Map.with_capacity_str(3); m.set("abc", 1);
+                r#"let mut m = Map<str, u64>.with_capacity(3); m["abc"] = 1;
                  let keys = m.keys(); keys[0].len()"#,
                 3,
             ),
             (
-                "let mut h = new Holder { m: Map<u64, i64>.new() }; h.m.set(1, -14);
+                "let mut h = new Holder { m: Map<u64, i64>.new() }; h.m[1] = -14;
                  let v = h.m.values(); if v[0] / 2 == -7 { 1 } else { 0 }",
                 1,
             ),
             (
-                "let mut m = Map<bool, bool>.new(); m.set(true, false); m.set(false, true);
+                "let mut m = Map<bool, bool>.new(); m[true] = false; m[false] = true;
                  let k = m.keys(); let v = m.values();
                  if k[0] && !k[1] && !v[0] && v[1] { 1 } else { 0 }",
                 1,
             ),
             (
-                "let mut m = Map<u64, i64>.new(); m.set(1, -14);
+                "let mut m = Map<u64, i64>.new(); m[1] = -14;
                  let v: Vec<i64> = m.values(); if v[0] / 2 == -7 { 1 } else { 0 }",
                 1,
             ),
             (
-                "let mut m = Map<u64, u8>.new(); m.set(2, 200); m.set(1, 7);
+                "let mut m = Map<u64, u8>.new(); m[2] = 200; m[1] = 7;
                  let v = m.values(); v.get(1)",
                 7,
             ),
             (
-                "let mut m = Map<u64, f32>.new(); m.set(2, 1.5); m.set(1, 2.5);
+                "let mut m = Map<u64, f32>.new(); m[2] = 1.5; m[1] = 2.5;
                  let v = m.values(); if v[1] == 2.5 { 1 } else { 0 }",
                 1,
             ),
@@ -75,8 +75,8 @@ fn map_snapshots_keep_the_element_type_and_insertion_order() {
 #[test]
 fn signed_snapshots_sort_and_reduce_in_signed_order() {
     for (ty, insert, read) in [
-        ("u64, i64", "m.set(1, 3); m.set(2, -7);", "values"),
-        ("i64, u64", "m.set(3, 1); m.set(-7, 2);", "keys"),
+        ("u64, i64", "m[1] = 3; m[2] = -7;", "values"),
+        ("i64, u64", "m[3] = 1; m[-7] = 2;", "keys"),
     ] {
         let source = format!(
             "module m fn main() -> u64 {{
