@@ -439,13 +439,14 @@ fn main() -> u64 {
 }
 
 #[test]
-fn word_containers_check_byte_literals() {
+fn word_containers_check_each_byte() {
     for body in [
         "let mut m = Map<u64,u8>.new(); m[1] = 256; m.len()",
-        "let mut m = Map<u64,u8>.new(); m[1] = 256; m.len()",
+        "let mut m = Map<u64,u8>.new(); let n = 255; m[1] = n + 1; m.len()",
         "let mut m = Map<u8,u64>.new(); m[256] = 1; m.len()",
-        "let mut m = Map<u8,u64>.new(); m[256] = 1; m.len()",
+        "let mut m = Map<u8,u64>.new(); let n = 255; m[n + 1] = 1; m.len()",
         "let c = Channel<u8>.new(); c.send(256); c.recv()",
+        "let c = Channel<u8>.new(); let n = 255; c.send(n + 1); c.recv()",
     ] {
         let source = format!("module m fn main() -> u64 uses {{ Task }} {{ {body} }}");
         let (out, _) = support::cli(&source, &["check"], 2);
@@ -460,10 +461,10 @@ fn word_containers_check_byte_literals() {
 fn byte_histograms_and_lookup_defaults_use_words() {
     agree(
         "module m
-    fn count(k: u64) -> u64 {
+    fn count(k: u8) -> u64 {
         let mut m = Map<u8,u8>.new();
         m[k] = k;
-        m[k] = m.get_or(k, 0) + 1;
+        m[k] = m.get_or(k, 0) % 255 + 1;
         m.get_or(k, 70000) + m.get_or(256, 70000)
     }
     fn main() -> u64 { count(7) }",

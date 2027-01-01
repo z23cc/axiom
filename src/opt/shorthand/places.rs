@@ -142,9 +142,8 @@ fn number(e: &Expr) -> Option<i128> {
         _ => None,
     }
 }
-// Word containers keep dynamic byte values as words. Check literal stores
-// without turning unrelated accesses into proof obligations.
-pub(super) fn check_store(ty: &TypeExpr, e: &Expr) -> bool {
+/// Whether a `Vec` checks `e` before it stores it as an element of type `ty`.
+fn check_store(ty: &TypeExpr, e: &Expr) -> bool {
     !is_packed(ty) || number(e).is_some()
 }
 
@@ -168,9 +167,14 @@ fn within_bounds(e: &Expr, bounds: &[Expr], signed: bool) -> bool {
     number(e).is_some_and(|n| (n >= 0 || signed) && bounds.iter().all(|bound| holds(n, bound)))
 }
 
-/// A container keeps an element of these types in its own format, without a check.
+/// A `Vec` keeps an element of these types in its own format, without a check. A `Map` and a
+/// `Channel` keep words, so they check them like any other type.
 fn is_packed(ty: &TypeExpr) -> bool {
     matches!(ty, TypeExpr::Named(name) if matches!(name.as_str(), "u8" | "f32"))
+}
+
+fn is_vec(ty: &TypeExpr) -> bool {
+    matches!(unlabelled(ty), TypeExpr::Named(name) if vec_elem_ty(&name).is_some())
 }
 
 /// What happens to the arguments of a call.
@@ -183,7 +187,9 @@ pub(super) enum Callee<'a> {
     Value,
     /// It checks the range of a compact type before the value is converted.
     Extern,
-    /// It keeps the arguments.
+    /// It is a `Vec`, which keeps the arguments in its own format.
+    Vec,
+    /// It keeps the arguments as words.
     Container,
     GetOr,
     /// It is built in, and only looks at the arguments.
@@ -191,8 +197,11 @@ pub(super) enum Callee<'a> {
 }
 
 impl Callee<'_> {
-    pub(super) fn of_built_in(method: &str) -> Self {
+    /// `method` of a value of the type `owner`.
+    pub(super) fn of_built_in(owner: Option<&TypeExpr>, method: &str) -> Self {
+        let is_vec = owner.is_some_and(is_vec);
         match method {
+            "push" | "set" | "set_unchecked" if is_vec => Callee::Vec,
             "push" | "set" | "set_unchecked" | "send" => Callee::Container,
             "get_or" => Callee::GetOr,
             _ => Callee::Reader,
@@ -715,10 +724,11 @@ impl Desugar<'_> {
                 Callee::Extern if !is_compact(param) => {
                     self.check_value(&mut arg.expr, param, found, Known::ToProof);
                 }
-                Callee::Container if check_store(param, &arg.expr) => {
+                Callee::Vec if !check_store(param, &arg.expr) => {}
+                Callee::Vec | Callee::Container => {
                     self.check_value(&mut arg.expr, param, found, Known::ToRunOnly);
                 }
-                Callee::Extern | Callee::Container | Callee::Reader => {}
+                Callee::Extern | Callee::Reader => {}
             }
         }
     }
@@ -830,10 +840,15 @@ impl Desugar<'_> {
             // The checker refuses such a write. If it does not, a missing check must not go unseen.
             assert_parts(Expr::BoolLit(false, span), &mut self.after);
         }
+        let in_vec = match target {
+            LValue::Index { base, .. } => {
+                let container = self.in_scope(base).flatten();
+                container.is_some_and(|ty| is_vec(self.decls.types.resolve(&ty)))
+            }
+            _ => false,
+        };
         let place = place.filter(|ty| {
-            !matches!(target, LValue::Index { .. })
-                || !is_packed(ty)
-                || (*op == AssignOp::Assign && check_store(ty, value))
+            !in_vec || !is_packed(ty) || (*op == AssignOp::Assign && check_store(ty, value))
         });
         if let Some(ty) = &place {
             if let LValue::Var(name, _) = target {

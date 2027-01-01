@@ -84,7 +84,10 @@ impl Types<'_> {
             return self.narrow(target, params, seen);
         }
         let (base, args) = parse_generic_inst_str(&name).unwrap_or((name, Vec::new()));
-        let st = self.structs.get(base.as_str())?;
+        let Some(st) = self.structs.get(base.as_str()) else {
+            // A type of the library, such as a tuple, holds its arguments.
+            return args.iter().find_map(|arg| self.narrow(arg, params, seen));
+        };
         let args: BTreeMap<_, _> = st.type_params.iter().cloned().zip(args).collect();
         let mut fields = st.fields.iter();
         fields.find_map(|f| self.narrow(&subst_type_expr(&f.ty, &args), params, seen))

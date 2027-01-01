@@ -2,6 +2,8 @@ module embedding
 
 pub struct Point { pub x: i64, pub active: bool, pub scale: f64 }
 
+type Byte = u8;
+pub fn ax_byte(a: Byte, b: u8) -> u64 { a + b }
 pub fn ax_read(data: Bytes, text: str) -> u64 {
     if data.len() == 0 { return text.len(); }
     if text != "é" { return 0; }

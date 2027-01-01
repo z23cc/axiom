@@ -43,6 +43,10 @@ type Same = Pct;
 type Few = Vec<Pct> where self.len() < 3;
 type First = Vec<u64> where self[0] <= 100;
 struct H { v: Pcts, o: May }
+type Byte = u8;
+struct Bytewise { m: Map<u64, u8>, k: Map<u8, u64> }
+fn setv<T>(mut m: Map<u64, T>, x: T) { m[1] = x; }
+fn setk<T>(mut m: Map<T, u64>, x: T) { m[x] = 1; }
 fn wantsa(o: May) -> u64 { 0 }
 fn wantsv(v: Pcts) -> u64 { 0 }
 fn wantsb(b: BPct) -> u64 { 0 }
@@ -50,6 +54,46 @@ fn wantsb(b: BPct) -> u64 { 0 }
 
 /// Each one puts `x` into a place that takes 50 and not 1000.
 const PLACES: &[(&str, &str)] = &[
+    // A map keeps words, so a byte is checked like any other type.
+    (
+        "byte, map value",
+        "let mut m = Map<u64, u8>.new(); m[1] = x;",
+    ),
+    (
+        "byte, map value +=",
+        "let mut m = Map<u64, u8>.new(); m[1] = 1; m[1] += x;",
+    ),
+    ("byte, map key", "let mut m = Map<u8, u64>.new(); m[x] = 1;"),
+    ("byte, map lit value", "let m = new Map<u64, u8> { 1: x };"),
+    ("byte, map lit key", "let m = new Map<u8, u64> { x: 1 };"),
+    (
+        "byte, alias value",
+        "let mut m = Map<u64, Byte>.new(); m[1] = x;",
+    ),
+    (
+        "byte, alias key",
+        "let mut m = Map<Byte, u64>.new(); m[x] = 1;",
+    ),
+    (
+        "byte, field map value",
+        "let mut h = new Bytewise { m: Map.new(), k: Map.new() }; h.m[1] = x;",
+    ),
+    (
+        "byte, field map value +=",
+        "let mut h = new Bytewise { m: Map.new(), k: Map.new() }; h.m[1] = 1; h.m[1] += x;",
+    ),
+    (
+        "byte, field map key",
+        "let mut h = new Bytewise { m: Map.new(), k: Map.new() }; h.k[x] = 1;",
+    ),
+    (
+        "byte, generic value",
+        "let mut m = Map<u64, u8>.new(); setv(mut m, x);",
+    ),
+    (
+        "byte, generic key",
+        "let mut m = Map<u8, u64>.new(); setk(mut m, x);",
+    ),
     ("let", "let a: Pct = x;"),
     ("assign", "let mut a: Pct = 1; a = x;"),
     ("assign +=", "let mut a: Pct = 1; a += x;"),
@@ -456,9 +500,9 @@ fn a_proof_has_an_obligation_for_each_place() {
             | "closure arg"
             | "effect arg"
             | "handler result"
-            | "alias, vec in vec push" => {
-                (VerifyStatus::FallbackSim, VerifyStatus::FallbackSim, "")
-            }
+            | "alias, vec in vec push"
+            | "byte, map lit value"
+            | "byte, map lit key" => (VerifyStatus::FallbackSim, VerifyStatus::FallbackSim, ""),
             // `T` can have a row before the `insert`, so nothing is known about the first one.
             "column +=" => (
                 VerifyStatus::ProofFailed,
@@ -1210,6 +1254,42 @@ fn a_right_value_is_not_refused() {
              fn main() -> u64 {{ {body} }}"
         );
         engines::agree(&source, value);
+    }
+}
+
+/// A byte in a channel, and in a map or a channel of a task, ends the program as a `u16` does.
+#[test]
+fn a_channel_and_a_task_check_a_byte() {
+    for (nth, body) in [
+        "let c = Channel<TY>.new(); c.send(x); c.recv()",
+        "let c: Channel<TY> = Channel.new(); pass(c, x); c.recv()",
+        "let c = Channel<TY>.new(); spawn { c.send(x); } c.recv()",
+        "let c = Channel<u64>.new();
+         spawn { let mut m = Map<u64, TY>.new(); m[1] = x; c.send(m[1]); } c.recv()",
+        "let c = Channel<TY>.new(); par_for i in 0..1 { c.send(x + i); } c.recv()",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for (ty, most) in [("u8", 255), ("Byte", 255), ("u16", 65535)] {
+            let source = |x: u64| {
+                format!(
+                    "module m type Byte = u8;
+                     fn pass<T>(c: Channel<T>, x: T) uses {{ Task }} {{ c.send(x); }}
+                     fn f(x: u64) -> u64 uses {{ Task }} {{ {body} }}
+                     fn main() -> u64 uses {{ Task }} {{ f({x}) }}"
+                )
+                .replace("TY", ty)
+            };
+            for (x, expected) in [
+                (most, most.to_string()),
+                (most + 1, "assertion failed".into()),
+            ] {
+                for (engine, _, end) in ends(&format!("task{nth}{ty}{x}"), &source(x)) {
+                    assert!(end.contains(&expected), "{engine}: {ty} {x} {body}: {end}");
+                }
+            }
+        }
     }
 }
 

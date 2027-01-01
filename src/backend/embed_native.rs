@@ -1,6 +1,6 @@
 //! LLVM library entry points and their matching C declarations.
 use super::codegen_llvm as llvm;
-use crate::ast::{Item, Module, TypeExpr};
+use crate::ast::{Expr, Item, Module, TypeExpr};
 use crate::util::own_folder::Scratch;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -29,7 +29,12 @@ fn check_source_type(
             } else if n != "Bytes" {
                 for item in &module.items {
                     match item {
-                        Item::TypeAlias(a) if a.name == *n => return Err(fail()),
+                        Item::TypeAlias(a) if a.name == *n => {
+                            if !matches!(a.predicate, Expr::BoolLit(true, _)) {
+                                return Err(fail());
+                            }
+                            check_source_type(module, &a.base_ty, seen)?;
+                        }
                         Item::Struct(s) if s.name == *n => {
                             for field in &s.fields {
                                 check_source_type(module, &field.ty, seen)?;

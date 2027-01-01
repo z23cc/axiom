@@ -733,7 +733,6 @@ impl<'a> Desugar<'a> {
                     LValue::Index { base, index, span } => {
                         self.note_variable(*span, base);
                         let key = self.map_key(base);
-                        let key = key.filter(|ty| places::check_store(ty, index));
                         self.place(index, key.as_ref(), Known::ToRunOnly);
                         let place = Expr::TableIndex {
                             table: base.clone(),
@@ -1647,7 +1646,7 @@ impl<'a> Desugar<'a> {
             }
             let (takes, ret) = self.built_in_method(owner, method);
             if ret.is_some() {
-                self.args(args, &takes, Callee::of_built_in(method));
+                self.args(args, &takes, Callee::of_built_in(Some(owner), method));
                 return ret;
             }
             params = takes;
@@ -1664,7 +1663,8 @@ impl<'a> Desugar<'a> {
             self.expr(&mut step.expr, sig.as_ref());
             return init_ty;
         }
-        let mut of = self.args(args, &params, Callee::of_built_in(method));
+        let callee = Callee::of_built_in(owner.as_ref(), method);
+        let mut of = self.args(args, &params, callee);
         let shape = Expr::MethodCallExpr {
             receiver: Box::new(operand(of.len())),
             method: method.into(),
