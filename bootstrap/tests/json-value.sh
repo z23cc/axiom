@@ -114,7 +114,7 @@ struct Fault { code: u64 }
 impl Pair {
     fn add(mut self, b: u64) -> u64 {
         self.left.push(b);
-        self.right.push(b + 300);
+        self.right.push(b + 200);
         self.n += 1;
         self.n
     }

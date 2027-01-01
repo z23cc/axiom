@@ -56,21 +56,21 @@ fn transfer_rpc(from: Key<Accounts>, to: Key<Accounts>, amount: u64, actor_id: u
     Accounts[to].balance
 }
 
-@client
+pub @client
 fn transfer(from: Key<Accounts>, to: Key<Accounts>, amount: u64, actor_id: u64) -> u64
     uses { Accounts, Clock, AuditLog, Net }
 {
     @server { transfer_rpc(from, to, amount, actor_id) }
 }
 
-@client reactive
+pub @client reactive
 fn render_balance(acct: Key<Accounts>) -> u64
     uses { Accounts, Net }
 {
     @server { Accounts[acct].balance }
 }
 
-@client
+pub @client
 fn projected_balance(acct: Key<Accounts>, bonus: u64) -> u64
     uses { Accounts, Net }
 {

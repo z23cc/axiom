@@ -817,7 +817,7 @@ impl Checker<'_> {
             in_contract,
         );
         self.check_operands_stay(held.as_slice(), f);
-        self.end_method_borrows(receiver, &rty, method, span, env);
+        self.change_by_method(receiver, &rty, method, span, env);
         ty
     }
 
@@ -1056,7 +1056,7 @@ impl Checker<'_> {
         );
         if mode == ParamMode::Mut {
             let what = format!("{}.{method}", fmt::format_expr(receiver));
-            self.change_container(receiver, true, &what, span, env);
+            self.change_container(receiver, Does::All, &what, span, env);
         }
         result
     }

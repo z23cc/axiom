@@ -40,11 +40,11 @@ fn scalar_arithmetic_matches_bigint_and_traps_on_checked_overflow() {
             ("rem", "%"),
         ] {
             src.push_str(&format!(
-                "fn {kind}_{name}(a: {kind}64, b: {kind}64) -> {kind}64 {{ a {op} b }}\n"
+                "pub fn {kind}_{name}(a: {kind}64, b: {kind}64) -> {kind}64 {{ a {op} b }}\n"
             ));
         }
     }
-    src.push_str("fn i_neg(a: i64) -> i64 { -a }\n");
+    src.push_str("pub fn i_neg(a: i64) -> i64 { -a }\n");
     let wasm = emit_wasm_module(&parse_module(&src).unwrap(), &Default::default()).unwrap();
     assert_eq!(wasm.ssa_compiled_fns, 17);
     run_in_v8(
@@ -87,10 +87,10 @@ fn scalar_arithmetic_matches_bigint_and_traps_on_checked_overflow() {
 fn from_bits_wasm_shifts_and_compares_with_the_destination_signedness() {
     let module = parse_module(
         "module bits
-         fn logical(x: i64) -> u64 { U64.from_bits(x) >> 1 }
-         fn arithmetic(x: u64) -> i64 { I64.from_bits(x) >> 1 }
-         fn above(x: i64) -> u64 { if U64.from_bits(x) > 7 { 1 } else { 0 } }
-         fn below(x: u64) -> u64 { if I64.from_bits(x) < 0 { 1 } else { 0 } }",
+         pub fn logical(x: i64) -> u64 { U64.from_bits(x) >> 1 }
+         pub fn arithmetic(x: u64) -> i64 { I64.from_bits(x) >> 1 }
+         pub fn above(x: i64) -> u64 { if U64.from_bits(x) > 7 { 1 } else { 0 } }
+         pub fn below(x: u64) -> u64 { if I64.from_bits(x) < 0 { 1 } else { 0 } }",
     )
     .unwrap();
     let wasm = emit_wasm_module(&module, &Default::default()).unwrap();
@@ -111,16 +111,16 @@ fn from_bits_wasm_shifts_and_compares_with_the_destination_signedness() {
 fn checked_faults_survive_ssa_control_flow_and_full_ssa() {
     let module = parse_module(
         r#"module arithmetic
-        fn guard(x: i64) -> i64 {
+        pub fn guard(x: i64) -> i64 {
             if x < 0 { x + 1 } else { x }
         }
-        fn unused(x: u64) -> u64 { let y = x + 1; 42 }
-        fn from_vec(a: u64, b: u64) -> u64 {
+        pub fn unused(x: u64) -> u64 { let y = x + 1; 42 }
+        pub fn from_vec(a: u64, b: u64) -> u64 {
             let mut v: Vec<u64> = [];
             v.push(a);
             v[0] * b
         }
-        fn accumulate(x: u64) -> u64 {
+        pub fn accumulate(x: u64) -> u64 {
             let mut n = x;
             let mut i: u64 = 0;
             while i < 3 { n += 1; i += 1; }
@@ -149,14 +149,14 @@ fn checked_faults_survive_ssa_control_flow_and_full_ssa() {
 fn rpc_ast_arithmetic_evaluates_each_operand_once() {
     let module = parse_module(
         r#"module rpc
-        @client fn plus(x: u64) -> u64 uses { Net } { x + @server { 1 } }
-        @client fn minus(x: i64) -> i64 uses { Net } {
+        pub @client fn plus(x: u64) -> u64 uses { Net } { x + @server { 1 } }
+        pub @client fn minus(x: i64) -> i64 uses { Net } {
             let mut a: i64 = x;
             a -= @server { 1 };
             a
         }
-        @client fn divide(x: i64) -> i64 uses { Net } { x / -(@server { 1 }) }
-        @client fn branch(x: i64) -> i64 uses { Net } { (if x < 0 { x } else { I64.from_bits(@server { 1 }) }) / 2 }
+        pub @client fn divide(x: i64) -> i64 uses { Net } { x / -(@server { 1 }) }
+        pub @client fn branch(x: i64) -> i64 uses { Net } { (if x < 0 { x } else { I64.from_bits(@server { 1 }) }) / 2 }
     "#,
     )
     .unwrap();
@@ -178,7 +178,7 @@ fn rpc_ast_arithmetic_evaluates_each_operand_once() {
 #[test]
 fn wasm_select_reduction_uses_simd_only_for_wrapping_arithmetic() {
     let source = r#"module sum
-        fn total(n: u64) -> u64 {
+        pub fn total(n: u64) -> u64 {
             let mut v = Vec.with_capacity(n);
             for i in 0..n { v.push(18446744073709551615); }
             v.filter(|x| (x & 1) == 1).map(|x| x +% 1).fold(0, |acc, x| acc +% x)
@@ -200,7 +200,7 @@ fn wasm_select_reduction_uses_simd_only_for_wrapping_arithmetic() {
 #[test]
 fn wasm_vectorizes_an_unfiltered_affine_sum_only_when_the_map_is_safe() {
     let source = r#"module sum
-        fn total(n: u64) -> u64 {
+        pub fn total(n: u64) -> u64 {
             let mut v = Vec.with_capacity(n);
             for i in 0..n { v.push(i -% 1); }
             v.map(|x| x *% 3 +% 1).fold(7, |a, y| a +% y)
@@ -230,7 +230,7 @@ fn wasm_vectorizes_an_unfiltered_affine_sum_only_when_the_map_is_safe() {
 fn wasm_allocations_past_4gib_trap_instead_of_wrapping() {
     let heap_wrap = r#"module heap_wrap
 fn scratch(cap: u64, i: u64) -> u64 { let mut v = Vec.with_capacity(cap); v.push(i); v[0] }
-fn run(cap: u64) -> u64 {
+pub fn run(cap: u64) -> u64 {
     let mut keep: Vec<u64> = [];
     for i in 0..32 { keep.push(1000 + i); }
     let mut s: u64 = 0;
@@ -239,7 +239,7 @@ fn run(cap: u64) -> u64 {
     for x in keep { t += x; }
     t * 1000 + s
 }
-fn hold(n: u64, cap: u64) -> u64 {
+pub fn hold(n: u64, cap: u64) -> u64 {
     let mut v = Vec.with_capacity(cap);
     v.push(n);
     if n == 0 { return 0; }
@@ -262,7 +262,7 @@ fn main() -> u64 { run(16777212) }
     );
 
     let vec_cap = r#"module vec_cap
-fn run(n: u64) -> u64 {
+pub fn run(n: u64) -> u64 {
     let mut a = Vec.with_capacity(n);
     let mut b = Vec.with_capacity(4);
     a.push(100); a.push(200);
@@ -291,7 +291,7 @@ fn main() -> u64 {
     );
 
     let strbuf_cap = r#"module strbuf_cap
-fn cap(n: u64) -> u64 {
+pub fn cap(n: u64) -> u64 {
     let mut b = StrBuf.with_capacity(n);
     let mut c = StrBuf.with_capacity(8);
     c.push_str("AAAAAAAA");

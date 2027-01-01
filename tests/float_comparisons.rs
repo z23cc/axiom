@@ -95,15 +95,15 @@ fn wasm_u64_to_f64_converts_unsigned_and_i64_signed() {
     let source = r#"module u64_to_f64
 fn from_u64(n: u64) -> f64 { n * 1.0 }
 fn from_i64(n: i64) -> f64 { n * 1.0 }
-fn big_u64() -> f64 { from_u64(9223372036854775809) }
-fn neg_i64() -> f64 { from_i64(-3) }
-fn add_high(n: u64) -> u64 { if n + 0.0 > 1.0 { 1 } else { 2 } }
+pub fn big_u64() -> f64 { from_u64(9223372036854775809) }
+pub fn neg_i64() -> f64 { from_i64(-3) }
+pub fn add_high(n: u64) -> u64 { if n + 0.0 > 1.0 { 1 } else { 2 } }
 fn mean(v: Vec<u64>) -> f64 {
     let mut s = 0.0;
     for i in 0..v.len() { s += v[i] * 0.5; }
     s
 }
-fn mean_positive() -> u64 {
+pub fn mean_positive() -> u64 {
     let mut v: Vec<u64> = [];
     v.push(18000000000000000000);
     v.push(18000000000000000000);

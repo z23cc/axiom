@@ -749,7 +749,7 @@ fn wasm_str_to_u64_matches_interpreter_table() {
     let mut src = String::from("module str_to_u64_table\n");
     for (i, (text, _)) in cases.iter().enumerate() {
         src.push_str(&format!(
-            "fn case_{i}() -> u64 {{ {text:?}.parse_u64().unwrap_or(0) }}\n"
+            "pub fn case_{i}() -> u64 {{ {text:?}.parse_u64().unwrap_or(0) }}\n"
         ));
     }
     let module = parse_module(&src).unwrap();

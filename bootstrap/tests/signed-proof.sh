@@ -61,13 +61,13 @@ fixture div 'x: i64' 'ensures |r| { r == x }' 'x / 1'
 fixture rem 'x: i64' 'ensures |r| { r == 0 }' 'x % 1'
 fixture negate 'x: i64' 'requires { x > I64.MIN } ensures |r| { r == 0 - x }' '-x'
 
-# Rust asks for a conversion here. The self-hosted prover has no meaning for it.
+# A u64 needs a written conversion here.
 fixture mixed_add 'x: i64, y: u64' 'requires { y == 0 } ensures |r| { r == x }' 'x + y'
 fixture mixed_cmp 'x: i64, y: u64' 'requires { y == 0, x < y } ensures |r| { r < 0 }' 'x'
 
 overflows='add_max sub_min add_min sub_max post_overflow'
 supported='mul div rem negate'
-unsupported='mixed_add mixed_cmp'
+mixed='mixed_add mixed_cmp'
 if [ -n "${AXIOM:-}" ]; then
     expect 0 'Proven .*main#' "$AXIOM" check "$out/steps.ax"
     grep -Eq 'Proven .*increment#' "$out/log"
@@ -84,7 +84,7 @@ if [ -n "${AXIOM:-}" ]; then
     for name in $supported; do
         expect 0 'Proven .*step#' "$AXIOM" check "$out/$name.ax"
     done
-    for name in $unsupported; do
+    for name in $mixed; do
         expect 2 'SIGN_MISMATCH' "$AXIOM" check "$out/$name.ax"
     done
 fi
@@ -117,8 +117,8 @@ done
 for name in $supported; do
     expect 0 'PROVEN functions: 1$' "$compiler" --verify-only "$out/$name.ax"
 done
-for name in $unsupported; do
-    reject "$name" "UNPROVEN \`step\`.*(i64|signed)"
+for name in $mixed; do
+    expect 3 SIGN_MISMATCH "$compiler" --verify-only "$out/$name.ax"
 done
 
 echo 'PASS signed RESP counter contracts, checked arithmetic and proof refusals'

@@ -41,7 +41,8 @@ with no imports and checks four calls including the maximum unsigned input.
 Use the generated WIT world for host bindings. Axiom `ax_add` becomes
 `ax-add`. Components accept up to 16 parameters after canonical flattening
 (a buffer counts as two). Exported functions must omit `uses` and `fails`.
-For a browser core module use `--target wasm`.
+For a browser core module use `--target wasm`. It exports `main` and every
+function with `pub`.
 
 ## Choose an interface
 

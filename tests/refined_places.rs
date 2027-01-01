@@ -306,7 +306,7 @@ fn functions(places: &[(&str, &str)], after: &str) -> String {
     for (nth, (_, body)) in places.iter().enumerate() {
         let effects = effects(body);
         source += &format!(
-            "fn place{nth}(x: u64) -> unit uses {{ {effects}Console }} {{ {body} after(x); }}\n"
+            "pub fn place{nth}(x: u64) -> unit uses {{ {effects}Console }} {{ {body} after(x); }}\n"
         );
     }
     source

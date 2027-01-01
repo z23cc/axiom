@@ -267,7 +267,7 @@ fn the_server_that_split_writes_uses_an_extern_function_and_types_of_an_import()
             let p = new lib::P { v: new lib::S.B { n: sanitize(lib::labs(-4)) } };
             match p.v { lib::S.A => 0, lib::S.B as b => b.n * 10 + lib::f(lib::S.A) }
         }
-        @client fn add(a: u64) -> u64 { a + 1 }";
+        pub @client fn add(a: u64) -> u64 { a + 1 }";
     let lib = "module lib
         pub extern fn labs(x: i64) -> i64 uses { Ffi };
         pub enum S { A, B { n: i64 } }

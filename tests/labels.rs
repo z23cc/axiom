@@ -301,6 +301,21 @@ fn a_labelled_vector_runs_like_a_plain_one() {
 }
 
 #[test]
+fn a_read_of_a_labelled_vector_names_the_method_of_the_source() {
+    for (ty, call, method, hint) in [
+        ("Secret<owner, Vec<u64>>", "v.get(0)", "get", "declassify"),
+        ("Secret<owner, Vec<u64>>", "v.pop()", "pop", "declassify"),
+        ("Tainted<Vec<u64>>", "v.get(0)", "get", "sanitize"),
+    ] {
+        let source = format!("module m\nfn f(mut v: {ty}) -> u64 {{ {call}.unwrap_or(1) }}");
+        let out = engines::refused(&source, "INFO_FLOW_SECRET_LEAK");
+        let message = format!("`{method}` cannot read a labelled value");
+        assert!(out.contains(&message) && out.contains(hint), "{out}");
+        assert!(!out.contains("__axiom_"), "{out}");
+    }
+}
+
+#[test]
 fn a_label_does_not_hide_who_owns_a_value() {
     for (items, code) in [
         (

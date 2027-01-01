@@ -159,8 +159,9 @@ struct moves there without `take`. `v.clone()` is an independent copy of a
 container. `v[i]` and `m[k]` end the program if there is no such element, and so do
 `v[i] += x` and `m[k] += x`. `v.get(i)`, `m.get(k)` and `v.pop()` give an Option instead.
 `v[i] += x` evaluates `i` and `x` once. `[]` is an empty `Vec<u64>` or
-`Vec<u8>`, whichever its place has. An integer literal that goes into a
-`Vec<u8>` must be at most 255. Three forms of Stage-0 are refused: moving a
+`Vec<u8>`, whichever its place has. A `Vec<u8>` holds 0 to 255: a larger literal
+is an error, and another larger value ends the program like an overflow of `+`.
+Write `x & 255` for the low 8 bits. Three forms of Stage-0 are refused: moving a
 variable from outside of a loop, even if the loop gives it a new value, moving
 one from outside of an `arena`, and replacing the value of a `mut` parameter.
 `take self` cannot move on to a variable either, because the caller releases it.
@@ -194,8 +195,13 @@ fields, including the ledger's `Option<Event>`.
 Signed proofs cover `i64` arithmetic, negation and comparisons of like types.
 Division rounds toward zero, and a remainder has the sign of the dividend, as in
 the compiled program. The verifier proves that a divisor is not zero and that
-each result fits. So it refuses `I64.MIN / -1` and `-I64.MIN`, which wrap when
-the program runs. Operations that mix `i64` and `u64` values have no proof.
+each result fits. So it refuses `I64.MIN / -1`, `I64.MIN % -1` and `-I64.MIN`,
+which end the program like an overflow of `+`. A `u64` in the place of an `i64`
+needs `I64.from_bits(x)`. Only literals have no sign of their own. Each step of
+their calculation in such a place is an `i64`, and a step that does not fit is
+an error.
+A shift needs a count below 64. A constant count above it is an error, and
+another one ends the program. The prover reports shifts as UNPROVEN.
 LLVM stores optional records inline and supports exhaustive `Some` and
 `None` matches. Loop exits via `break` and `continue` release local vectors
 and close arenas up to the innermost loop boundary.
@@ -227,7 +233,7 @@ test expects the replies of the server that the Rust compiler builds. A
 `Map<str, u64>` does not copy the text. Use an `arena` around other uses in a
 long loop.
 
-`Clock.now()` reads the host clock. `AuditLog.record` evaluates its arguments
+`Clock.unix_seconds()` reads the host clock. `AuditLog.record` evaluates its arguments
 in order and returns a sequence number without persisting the payload.
 
 The LLVM subset accepts up to 80 enum types per compilation. Variants can have
@@ -248,7 +254,8 @@ A `str` has the methods `len`, `byte_at`, `byte_at_or`, `slice`, `slice_eq`,
 The receiver can be any expression, such as `table[i].name.len()`. A range has a
 start and an end. `byte_at` faults outside the string, `slice` cuts its range to
 the string and the two comparisons of ranges give `false`. `parse_u64` and
-`find_byte` return an `Option<u64>`. The checker turns a method or `==` into the
+`find_byte` return an `Option<u64>`. A byte above 255 to look for is an error, or ends
+the program. The checker turns a method or `==` into the
 call that the `Str` function has, so later stages see one form. Contracts accept
 `len` and `byte_at` of a `str` variable and `==` without string literals. The
 program checks them in `requires`. The prover has no model of strings yet and

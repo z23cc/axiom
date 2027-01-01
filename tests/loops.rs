@@ -277,83 +277,91 @@ fn the_interpreter_checks_the_conditions_of_a_loop() {
     }
 }
 
-/// The loop goes on with the vector that it started with.
+fn with_list(body: &str) -> String {
+    format!(
+        "struct H {{ v: Vec<u64> }}
+         impl H {{ fn more(mut self) {{ self.v.push(1); }} }}
+         fn mk(n: u64) -> Vec<u64> {{ [n, n + 1, n + 2] }}
+         fn empty(mut v: Vec<u64>) -> u64 {{ v.clear(); 0 }}
+         fn main() -> u64 uses {{ Mem }} {{ let mut v = mk(1); let mut s = 0; {body} s }}"
+    )
+}
+
+/// The body cannot change the length of the list that the loop goes through, or replace it.
 #[test]
-fn the_body_can_give_the_variable_another_vector() {
-    for (body, value) in [
-        ("for e in v { v = mk(7); s = s * 10 + e; }", "123"),
-        ("for e in v { v = [9]; s = s * 10 + e; }", "123"),
+fn the_body_cannot_change_the_length_of_the_list() {
+    for (body, what) in [
+        ("for e in v { v.push(e); }", "`v.push` changes 'v'"),
+        ("for e in v { v.pop(); }", "`v.pop` changes 'v'"),
+        ("for e in v { v.clear(); }", "`v.clear` changes 'v'"),
+        ("for e in v { v = mk(7); }", "`v = ...` changes 'v'"),
+        ("for e in v { empty(mut v); }", "`empty(mut v)` changes 'v'"),
+        ("for e in v { if e == 1 { v.push(3); break; } }", "`v.push`"),
+        ("for (i, e) in v.enumerate() { v.push(e); }", "`v.push`"),
+        ("for a in v { for b in [1, 2] { v.push(b); } }", "`v.push`"),
+        ("for a in v { for b in v { v = mk(b); } }", "`v = ...`"),
+        ("let g = |x| v.push(x); for e in v { g(1); }", "`v.push`"),
         (
-            "for e in v { s = s * 10 + e; if e == 1 { v = mk(7); } else { v.push(3); } }
-             s = s * 10 + v.len();",
-            "1235",
+            "let mut h = new H { v: mk(4) }; for e in h.v { h.v.clear(); }",
+            "`h.v.clear` changes 'h.v'",
         ),
         (
-            "for i in 0..2 { for e in v { v = mk(e + i); s = s * 10 + e; } }",
-            "123345",
+            "let mut h = new H { v: mk(4) }; for e in h.v { h.more(); }",
+            "`h.more` changes 'h.v'",
         ),
         (
-            "for a in v { for b in v { v = mk(b + 1); s = s * 10 + b; } s = s * 10 + a; }",
-            "123145627893",
+            "let mut g = [mk(1), mk(2)]; for e in g[0] { g[0].push(e); }",
+            "`g[0].push` changes 'g[0]'",
         ),
         (
-            "let mut t = [\"a\", \"bc\"]; for e in t { t = [\"def\"]; s = s * 10 + e.len(); }",
-            "12",
-        ),
-        // Another variable with the same name.
-        (
-            "for e in v { let v = mk(7); s = s * 10 + e + v[0]; }",
-            "900",
+            "let mut g = [mk(1), mk(2)]; for e in g[0] { g[0] = mk(e); }",
+            "changes 'g[0]'",
         ),
     ] {
-        runs(
-            &format!(
-                "fn mk(n: u64) -> Vec<u64> {{ [n, n + 1, n + 2] }}
-                 fn main() -> u64 {{ let mut v = mk(1); let mut s = 0; {body} s }}"
-            ),
-            value,
-        );
+        let source = format!("module m\n{}", with_list(body));
+        let out = engines::refused(&source, "CHANGED_IN_FOR");
+        assert!(out.contains(what), "{body}\n{out}");
     }
 }
 
-/// The loop goes on with the elements that the vector had at the start.
+/// The loop goes on with the elements that the list had at the start.
 #[test]
-fn the_body_can_change_the_vector_in_place() {
+fn the_body_can_change_elements_and_other_lists() {
     for (body, value) in [
         ("for e in v { v[2] = 9; s = s * 10 + e; }", "123"),
-        ("for e in v { let w = v.clone(); v[1] = 8; s = s * 10 + e; }", "123"),
-        ("for e in v { v.pop(); s = s * 10 + e; }", "123"),
-        ("for e in v { v.clear(); v.push(7); s = s * 10 + e; } s = s * 10 + v.len();", "1231"),
-        ("for e in v { v.push(e); s = s * 10 + e; } s = s * 10 + v.len();", "1236"),
-        ("for e in v { empty(mut v); s = s * 10 + e; }", "123"),
-        ("let g = |x| v.pop().unwrap_or(0) + x; for e in v { s = s * 10 + e; g(1); } s = s * 10 + v.len();", "1230"),
-        ("for a in v { for b in v { v[2] = b; s = s * 10 + b; } }", "123123123"),
-        ("for e in v { v = mk(5); v.clear(); s = s * 10 + e; }", "123"),
-        ("let mut h = new H { v: mk(4) }; for e in h.v { h.v.clear(); h.v.push(9); s = s * 10 + e; }", "456"),
+        ("for e in v { v[2] += 9; s = s * 10 + e; }", "123"),
+        ("for e in v { v.reverse(); s = s * 10 + e; }", "123"),
         (
-            "let mut t = [f\"a{1}\", \"bcd\"]; for e in t { t.clear(); t.push(\"zzzzz\"); s = s * 10 + e.len(); }",
-            "23",
+            "for e in v { let w = v.clone(); v[1] = 8; s = s * 10 + e; }",
+            "123",
         ),
         (
-            "let mut t = [1.5, 2.5]; let mut f = 0.0; for e in t { t.clear(); f += e; } if f == 4.0 { s = 7; }",
-            "7",
+            "for a in v { for b in v { v[2] = b; s = s * 10 + b; } }",
+            "123123123",
+        ),
+        // Another variable with the same name.
+        (
+            "for e in v { let mut v = mk(7); v.push(e); s = s * 10 + e + v[0]; }",
+            "900",
         ),
         (
-            "let before = Mem.live_allocs();
-             for i in 0..9 { let mut w = mk(i); for e in w { w.pop(); if e == 3 { break; } s += e; } }
-             s = s * 10 + Mem.live_allocs() - before;",
-            "1130",
+            "for e in v.clone() { v.push(e); s = s * 10 + e; } s = s * 10 + v.len();",
+            "1236",
         ),
+        (
+            "for e in v.filter(|x| x > 1) { v.push(e); } s = v.len();",
+            "5",
+        ),
+        ("for i in 0..v.len() { v.push(v[i]); } s = v.len();", "6"),
+        ("for e in v { s += e; } v.push(s); s = v.len();", "4"),
+        (
+            "let mut g = [mk(1), mk(2)]; for e in g[0] { g[1].push(e); } s = g[1].len();",
+            "6",
+        ),
+        // The closure never runs in the loop.
+        ("for e in v { let g = |x| v.push(x); s += e; }", "6"),
     ] {
-        runs(
-            &format!(
-                "struct H {{ v: Vec<u64> }}
-                 fn mk(n: u64) -> Vec<u64> {{ [n, n + 1, n + 2] }}
-                 fn empty(mut v: Vec<u64>) -> u64 {{ v.clear(); 0 }}
-                 fn main() -> u64 uses {{ Mem }} {{ let mut v = mk(1); let mut s = 0; {body} s }}"
-            ),
-            value,
-        );
+        runs(&with_list(body), value);
     }
 }
 
@@ -384,61 +392,33 @@ fn enumerates(cases: &[(&str, u64)]) -> String {
 fn enumerate_goes_over_the_elements_that_the_vector_had_at_the_start() {
     let all = [
         (
-            "for (i, x) in v.enumerate() { v.clear(); s = s * 100 + i * 10 + x; }",
-            11223,
-        ),
-        (
-            "for (i, x) in v.enumerate() { let e = v.pop().unwrap_or(0); s = s * 100 + i * 10 + x + e; }",
-            41424,
-        ),
-        (
-            "for (i, x) in v.enumerate() { v.push(x); s = s * 100 + i * 10 + x; } s = s * 10 + v.len();",
-            112236,
-        ),
-        (
-            "for (i, x) in v.enumerate() { v = [9]; s = s * 100 + i * 10 + x; } s = s * 10 + v.len();",
-            112231,
-        ),
-        (
             "for (i, x) in v.enumerate() { v[2] = 9; s = s * 100 + i * 10 + x; }",
-            11223,
-        ),
-        (
-            "for (i, x) in v.enumerate() { empty(mut v); s = s * 100 + i * 10 + x; }",
             11223,
         ),
         // An exit does not skip the step of the counter.
         (
-            "for (i, x) in v.enumerate() { v.clear(); if i == 1 { continue; } s = s * 100 + i * 10 + x; }",
+            "for (i, x) in v.enumerate() { v[2] = 9; if i == 1 { continue; } s = s * 100 + i * 10 + x; }",
             123,
         ),
         (
-            "for (i, x) in v.enumerate() { v = [9]; if i == 2 { break; } s = s * 100 + i * 10 + x; }",
+            "for (i, x) in v.enumerate() { v[1] = 9; if i == 2 { break; } s = s * 100 + i * 10 + x; }",
             112,
-        ),
-        // The inner loop starts with the vector that the outer body has changed.
-        (
-            "for (i, a) in v.enumerate() {
-                 for (j, b) in v.enumerate() { v.clear(); s = s * 10 + j + b; }
-                 s = s * 10 + i + a;
-             }",
-            135135,
         ),
         (
             "for (i, a) in v.enumerate() { for (j, b) in v.enumerate() { v[2] = i; s = s * 10 + j * b; } s += a; }",
             27022025,
         ),
         (
-            "for (i, _) in v.enumerate() { v.clear(); s = s * 10 + i + 1; }",
+            "for (i, _) in v.enumerate() { v[2] = 9; s = s * 10 + i + 1; }",
             123,
         ),
         (
-            "for (_, x) in v.enumerate() { v.clear(); s = s * 10 + x; }",
+            "for (_, x) in v.enumerate() { v[2] = 9; s = s * 10 + x; }",
             123,
         ),
-        ("for (_, _) in v.enumerate() { v.clear(); s += 1; }", 3),
+        ("for (_, _) in v.enumerate() { v[2] = 9; s += 1; }", 3),
         (
-            "let mut h = new H { v: mk(5) }; for (i, x) in h.v.enumerate() { h.v.clear(); s = s * 100 + i * 10 + x; }",
+            "let mut h = new H { v: mk(5) }; for (i, x) in h.v.enumerate() { h.v[2] = 9; s = s * 100 + i * 10 + x; }",
             51627,
         ),
         (
@@ -455,11 +435,11 @@ fn enumerate_goes_over_the_elements_that_the_vector_had_at_the_start() {
         ),
         (
             "let mut t = [new P { a: 3, b: \"xy\" }, new P { a: 4, b: \"z\" }];
-             for (i, p) in t.enumerate() { t.push(p); s = s * 100 + i * 10 + p.a + p.b.len(); }",
+             for (i, p) in t.enumerate() { t[1] = p; s = s * 100 + i * 10 + p.a + p.b.len(); }",
             515,
         ),
         (
-            "let mut t = [1.5, 2.5]; for (i, x) in t.enumerate() { t.clear(); if x > 2.0 { s += i + 7; } }",
+            "let mut t = [1.5, 2.5]; for (i, x) in t.enumerate() { t[1] = 0.5; if x > 2.0 { s += i + 7; } }",
             8,
         ),
     ];
@@ -468,12 +448,12 @@ fn enumerate_goes_over_the_elements_that_the_vector_had_at_the_start() {
     let native = [
         (
             "let mut t = [f\"a{1}\", \"bcd\"];
-             for (i, x) in t.enumerate() { t.clear(); t.push(\"zzzzz\"); s = s * 100 + i * 10 + x.len(); }",
+             for (i, x) in t.enumerate() { t[1] = \"zzzzz\"; s = s * 100 + i * 10 + x.len(); }",
             213,
         ),
         (
             "let before = Mem.live_allocs();
-             for n in 0..9 { let mut w = mk(n); for (i, x) in w.enumerate() { w.pop(); if x == 3 { break; } s += i; } }
+             for n in 0..9 { let mut w = mk(n); for (i, x) in w.enumerate() { w[2] = 9; if x == 3 { break; } s += i; } }
              s = s * 10 + Mem.live_allocs() - before;",
             190,
         ),

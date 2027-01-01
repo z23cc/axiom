@@ -63,7 +63,7 @@ const JUMPS: &[Row] = &[
     ),
     (
         "fn work() -> u64 { let mut v = mk(1); let mut t: u64 = 0;
-        for x in v { if x == 1 { v = mk(5); continue; } t = t + x + v[0]; break; } t }",
+        for x in v.clone() { if x == 1 { v = mk(5); continue; } t = t + x + v[0]; break; } t }",
         7,
     ),
 ];
