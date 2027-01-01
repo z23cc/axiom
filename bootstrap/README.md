@@ -142,7 +142,8 @@ the parts of `std_json` that the program can reach. All reachable code must be
 in the subset.
 
 A struct field or a local variable can be a `Vec<u64>`, `Vec<u8>`,
-`Map<str, u64>`, `Map<u64, u64>` or `StrBuf`. Each container has one owner, the
+`Map<str, u64>`, `Map<u64, u64>` or `StrBuf`. `Map.new()` is the same as
+`Map<u64, u64>.new()`. Each container has one owner, the
 `let` that binds its constructor or the struct around it, and is released
 exactly once on every path. A function can return a struct that owns containers
 if the result is a literal or another call. The checker rejects copying,

@@ -94,11 +94,13 @@ fn ea2(n: u64, take v: Vec<u64>) -> u64 { v.push(n); v.len() * 10 + n }
 )
 CONTAINER = (
     """
-struct C { v: Vec<u64>, t: StrBuf, n: u64 }
-fn mk() -> C { new C { v: Vec<u64>.new(), t: StrBuf.new(), n: 3 } }
+struct C { v: Vec<u64>, t: StrBuf, d: Vec<u8>, m: Map<u64, u64>, s: Map<str, u64>, n: u64 }
+fn mk() -> C {
+    new C { v: Vec<u64>.new(), t: StrBuf.new(), d: Vec<u8>.with_capacity(2), m: Map<u64, u64>.new(), s: Map<str, u64>.new(), n: 3 }
+}
 impl C {
     fn size(self) -> u64 { self.v.len() + self.n }
-    fn bump(mut self) -> u64 { self.v.push(7); self.t.push_byte(65); self.n = self.n + 1; self.n }
+    fn bump(mut self) -> u64 { self.v.push(7); self.t.push_byte(65); self.d.push(1); self.m.set(self.n, 1); self.s.set("k", 1); self.n = self.n + 1; self.n }
     fn end(take self) -> u64 { self.v.len() * 10 + self.n }
     fn size1(self, k: u64) -> u64 { self.v.len() * 100 + self.n * 10 + k }
     fn bump1(mut self, k: u64) -> u64 { self.v.push(k); self.n = self.n + k; self.n }
@@ -212,9 +214,20 @@ fn pick(take s: S<Raw>, k: u64) -> S<Open> | S<Shut> {
 )
 MAP = (
     "",
-    {"read": "X.len()", "index": "X.get(1)"},
+    {"read": "X.len()", "write": "bit(X.remove(1))"},
     {"method": "let r = bit(X.has(@));", "change": "X.set(1, @); let r = 1;"},
 )
+TEXTS = (
+    "",
+    {"read": "X.len()", "write": "bit(X.remove(key))"},
+    {"method": "let r = X.get_or(key, @);", "change": "X.set(key, @); let r = 1;"},
+)
+BYTES = (
+    "",
+    {"read": "X.len()", "write": "X.pop()"},
+    {"change": "X.push(@ % 200); let r = 1;"},
+)
+BUFFER = ("", {"read": "X.len()"}, {"change": "X.push_u64(@); let r = 1;"})
 
 # How X comes into the function: the family, the declaration around the body, the
 # statements before it and the text that calls it. # stands for the number of the case.
@@ -234,6 +247,10 @@ ORIGINS = {
     "state_take": (STATE, "fn case#(take x: S<Open>, c: bool, n: u64) -> <ret> { <body> }", "", "case#(take y, c, n)"),
     "state_union": (STATE, None, "let u = pick(take y, n);", "case#(c, n)"),
     "map": (MAP, None, "let mut x = Map.new();", "case#(c, n)"),
+    "map_typed": (MAP, None, "let mut x = Map<u64, u64>.new();", "case#(c, n)"),
+    "texts": (TEXTS, None, 'let key = "a"; let mut x = Map<str, u64>.new();', "case#(c, n)"),
+    "bytes": (BYTES, None, "let mut x = Vec<u8>.new(); x.push(3); x.push(4);", "case#(c, n)"),
+    "buffer": (BUFFER, None, "let mut x = StrBuf.new();", "case#(c, n)"),
 }
 SETUP = {
     "vector_mut": "let mut y = [1, 2, 3];",
@@ -374,30 +391,39 @@ def cases(everything=False):
 TRACE = r"""
 #include <stdio.h>
 #include <stdlib.h>
-extern void *axiom_vec_new(void);
-extern void axiom_vec_drop(void *);
-extern void *axiom_strbuf_new(void);
-extern void axiom_strbuf_drop(void *);
-static void *live[4096];
+#include <stdint.h>
+static struct { void *value; const char *kind; } live[4096];
 static unsigned count;
-static void *keep(void *v) {
+static void *keep(void *v, const char *kind) {
     if (count == 4096) abort();
-    return live[count++] = v;
+    live[count].kind = kind;
+    return live[count++].value = v;
 }
-static int release(void *v) {
+static int release(void *v, const char *kind) {
     if (!v) return 0;
     for (unsigned i = 0; i < count; i++)
-        if (live[i] == v) { live[i] = live[--count]; return 1; }
-    puts("RELEASED TWICE");
+        if (live[i].value == v) { live[i] = live[--count]; return 1; }
+    printf("RELEASED TWICE: %s\n", kind);
     fflush(stdout);
     _Exit(98);
 }
-void *trace_vec_new(void) { return keep(axiom_vec_new()); }
-void trace_vec_drop(void *v) { if (release(v)) axiom_vec_drop(v); }
-void *trace_strbuf_new(void) { return keep(axiom_strbuf_new()); }
-void trace_strbuf_drop(void *v) { if (release(v)) axiom_strbuf_drop(v); }
+#define TRACED(kind) \
+    extern void *axiom_##kind##_new(void); \
+    extern void *axiom_##kind##_with_capacity(uint64_t); \
+    extern void axiom_##kind##_drop(void *); \
+    void *trace_##kind##_new(void) { return keep(axiom_##kind##_new(), #kind); } \
+    void *trace_##kind##_with_capacity(uint64_t n) { return keep(axiom_##kind##_with_capacity(n), #kind); } \
+    void trace_##kind##_drop(void *v) { if (release(v, #kind)) axiom_##kind##_drop(v); }
+TRACED(vec)
+TRACED(vec_u8)
+TRACED(map)
+TRACED(smap)
+TRACED(strbuf)
 __attribute__((destructor)) static void end(void) {
-    if (count) { printf("NOT RELEASED %u\n", count); fflush(stdout); _Exit(97); }
+    if (!count) return;
+    printf("NOT RELEASED: %u, the last one is a %s\n", count, live[count - 1].kind);
+    fflush(stdout);
+    _Exit(97);
 }
 """
 ARGUMENTS = [("true", 0), ("false", 0), ("true", 1), ("false", 2), ("true", 9), ("false", 9)]
@@ -459,7 +485,7 @@ class Runner:
             found = re.search(r"case(\d+)", source.read_text().split("\n")[int(line.group(1)) - 1]) if line else None
             name = dict(numbered)[int(found.group(1))].name if found else "the accepted cases together"
             raise SystemExit(f"{name}: {out.splitlines()[0]}")
-        text = re.sub(r"@axiom_(vec|strbuf)_(new|drop)\(", r"@trace_\1_\2(", ir.read_text())
+        text = re.sub(r"@axiom_(vec_u8|vec|smap|map|strbuf)_(new|with_capacity|drop)\(", r"@trace_\1_\2(", ir.read_text())
         ir.write_text(text)
         link = ["-Wl,-dead_strip"] if sys.platform == "darwin" else ["-Wl,--gc-sections", "-pthread", "-lm"]
         code, out = call("clang", "-O0", "-w", "-Wno-override-module", *self.objects, ir, "-o", binary, *link, timeout=300)
