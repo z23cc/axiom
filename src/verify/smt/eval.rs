@@ -1936,25 +1936,42 @@ impl<'a> SmtBuilder<'a> {
                             vec![format!("add precondition: {} != 0", self.label(rhs))],
                             state,
                         );
-                        Some(if *op == BinOp::Div {
-                            self.wrapped_once(num_ty.clone(), truncating("div", &num_ty, &ls, &rs))
-                        } else {
-                            SymVal::Int(truncating("mod", &num_ty, &ls, &rs), num_ty)
-                        })
+                        let other_literal = rs.parse::<u64>().is_ok()
+                            || rs
+                                .strip_prefix("(- ")
+                                .is_some_and(|n| n != "1)" && !n.contains(' '));
+                        if num_ty == TypeExpr::I64 && !other_literal {
+                            self.require(
+                                format!("arithmetic safety: {label}"),
+                                format!("i64_overflow on {label}"),
+                                format!("(not (and (= {ls} {I64_MIN_STR}) (= {rs} (- 1))))"),
+                                vec!["bound the operands so the result fits in i64".into()],
+                                state,
+                            );
+                        }
+                        let smt_op = if *op == BinOp::Div { "div" } else { "mod" };
+                        Some(SymVal::Int(truncating(smt_op, &num_ty, &ls, &rs), num_ty))
                     }
                     BinOp::Shl | BinOp::Shr => {
-                        // Native and Wasm shifts consume the low six bits.
                         // Keep constant shifts in integer arithmetic. SMT div
                         // by a positive power of two rounds negative values
                         // down, which matches arithmetic right shift.
-                        if let Expr::IntLit(k, _) = rhs.as_ref() {
-                            let factor = 1u64 << (k & 63);
+                        if let Expr::IntLit(k @ 0..=63, _) = rhs.as_ref() {
+                            let factor = 1u64 << k;
                             return Some(if *op == BinOp::Shl {
                                 SymVal::wrapped(num_ty, &format!("(* {ls} {factor})"))
                             } else {
                                 SymVal::Int(format!("(div {ls} {factor})"), num_ty)
                             });
                         }
+                        let (label, count) = (self.label(expr), self.label(rhs));
+                        self.require(
+                            format!("shift safety: {label}"),
+                            format!("shift_range on {label}"),
+                            format!("(and (<= 0 {rs}) (< {rs} 64))"),
+                            vec![format!("add precondition: {count} < 64")],
+                            state,
+                        );
                         let shift = if *op == BinOp::Shl {
                             "bvshl"
                         } else if num_ty == TypeExpr::I64 {
@@ -2238,7 +2255,9 @@ impl<'a> SmtBuilder<'a> {
                 };
                 let mut values = Vec::with_capacity(elems.len());
                 for e in elems {
-                    values.push(self.eval_binding(e, state, initial)?);
+                    let value = self.eval_binding(e, state, initial)?;
+                    self.byte_fits(&value, &self.label(e), &ty, state)?;
+                    values.push(value);
                 }
                 self.vec_of(&ty, values)
             }

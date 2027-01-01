@@ -189,6 +189,10 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 if *op == BinOp::Mod && out_ty == TypeExpr::F64 {
                     return Ok(self.emit_rt("axiom_f64_rem", &[l, r], out_ty, *span));
                 }
+                if out_ty != TypeExpr::F64 {
+                    let signed = (lty == TypeExpr::I64, rty == TypeExpr::I64);
+                    self.check_operands(*op, (l, r), signed, *span);
+                }
                 Ok(self.emit_ty(
                     out_ty,
                     SsaOp::BinOp {

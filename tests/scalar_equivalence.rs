@@ -48,7 +48,7 @@ fn equivalence_observes_intermediate_faults_and_short_circuiting() {
     for (before, after) in [
         ("(x +% 1) -% 1", "x"),
         ("x *% 8", "x << 3"),
-        ("x << 64", "x"),
+        ("x << 3", "x << (x - x + 3)"),
         ("if x == 0 { 1 } else { x / x }", "1"),
     ] {
         let r = compare(sig, before, after);

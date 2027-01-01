@@ -152,11 +152,11 @@ impl<'a> Interpreter<'a> {
             return self.eval_in(&closure.body, closure.captured.clone(), args);
         };
         for (arg, ty) in args.iter_mut().zip(params) {
-            *arg = self.conform(std::mem::replace(arg, Value::Unit), ty);
+            *arg = self.conform(std::mem::replace(arg, Value::Unit), ty)?;
         }
         let args = closure.params.iter().cloned().zip(args);
         let value = self.eval_in(&closure.body, closure.captured.clone(), args)?;
-        Ok(self.conform(value, ret))
+        self.conform(value, ret)
     }
 
     /// The value of a clause of a contract. No native program runs it, so it changes neither the
@@ -214,7 +214,7 @@ impl<'a> Interpreter<'a> {
                 } => {
                     let mut v = self.eval_expr(value, env)?;
                     if let Some(ty) = ty {
-                        v = self.conform(v, ty);
+                        v = self.conform(v, ty)?;
                     }
                     let v_disp = if self.world.trace_enabled {
                         v.display()
@@ -464,7 +464,7 @@ impl<'a> Interpreter<'a> {
                     true,
                 );
             }
-            set_binding(env, var, self.element(container, Some(item)));
+            set_binding(env, var, self.element(container, Some(item))?);
             match self.exec_block(body, env)? {
                 ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
                 ControlFlow::Break => break,
@@ -499,7 +499,7 @@ impl<'a> Interpreter<'a> {
                     })?;
                     apply_assign_op(&old, op, &rhs, vname)?
                 };
-                let new_v = self.world.reassign(env.get(vname), new_v);
+                let new_v = self.world.reassign(env.get(vname), new_v)?;
                 let v_disp = if self.world.trace_enabled {
                     new_v.display()
                 } else {
@@ -530,7 +530,7 @@ impl<'a> Interpreter<'a> {
                 } else {
                     apply_assign_op(&old_val, op, &rhs, &label)?
                 };
-                let new_v = self.world.reassign(Some(&old_val), new_v);
+                let new_v = self.world.reassign(Some(&old_val), new_v)?;
                 if let Some(Value::Struct(_, fs)) | Some(Value::Variant(_, _, fs)) =
                     env.get_mut(base)
                 {
@@ -589,7 +589,7 @@ impl<'a> Interpreter<'a> {
                             rhs
                         } else {
                             let old = self.world.vecs[id].get(index)?;
-                            let old = self.element(Container::Vec(id), Some(old));
+                            let old = self.element(Container::Vec(id), Some(old))?;
                             apply_assign_op(&old, op, &rhs, base)?
                         };
                         self.world.vecs[id].set(index, &new)?;

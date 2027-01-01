@@ -438,7 +438,10 @@ impl Checker<'_> {
                     match vector {
                         Some((base, TypeExpr::Named(vec))) if vec_elem_ty(&vec).is_some() => {
                             let vector = Expr::Var(base.clone(), *span);
-                            self.refuse_elem((&vector, &vec), &vty, f, *span);
+                            let elem = vec_elem_ty(&vec).unwrap_or(TypeExpr::U64);
+                            if !self.refuse_signed_elem(value, (&vector, &elem), &vty, f, env) {
+                                self.refuse_elem((&vector, &vec), &vty, f, *span);
+                            }
                         }
                         _ => self.error(
                             "TYPE_MISMATCH",

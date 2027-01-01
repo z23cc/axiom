@@ -70,6 +70,9 @@ fn scalar_arithmetic_matches_bigint_and_traps_on_checked_overflow() {
                 if (b == 0n) {
                     assert.throws(() => f[kind+'_div'](a,b), WebAssembly.RuntimeError);
                     assert.throws(() => f[kind+'_rem'](a,b), WebAssembly.RuntimeError);
+                } else if (kind == 'i' && a == min && b == -1n) {
+                    assert.throws(() => f.i_div(a,b), /unreachable/);
+                    assert.throws(() => f.i_rem(a,b), /unreachable/);
                 } else {
                     assert.equal(f[kind+'_div'](a,b), bits(a/b));
                     assert.equal(f[kind+'_rem'](a,b), bits(a%b));
@@ -164,9 +167,10 @@ fn rpc_ast_arithmetic_evaluates_each_operand_once() {
         r#"
         assert.throws(() => f.plus(umax), /unreachable/);
         assert.throws(() => f.minus(min), /unreachable/);
-        assert.equal(f.divide(min), min);
+        assert.throws(() => f.divide(min), /unreachable/);
+        assert.equal(f.divide(min + 1n), max);
         assert.equal(f.branch(-3n), -1n);
-        assert.equal(calls, 3);
+        assert.equal(calls, 4);
     "#,
     );
 }

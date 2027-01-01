@@ -142,14 +142,14 @@ table D { a: u64, b: u64 }
 @gpu fn checked(x: u64, k: u64) -> u64 { x * k + k }
 @gpu fn pair(x: u64, y: u64, k: u64) -> u64 { x * 2 + y + k }
 @gpu fn wrap(x: u64, k: u64) -> u64 { (x *% 11400714819323198485 +% k) -% (x *% x) }
-@gpu fn shifts(x: u64, k: u64) -> u64 { (x << k) ^ (x >> (x & 127)) }
+@gpu fn shifts(x: u64, k: u64) -> u64 { (x << k) ^ (x >> (x & 63)) }
 @gpu fn divneg(x: i64, k: i64) -> i64 { (0 -% x) / k }
 @gpu fn modneg(x: i64, k: i64) -> i64 { (0 -% x) % k }
 @gpu fn shrneg(x: i64) -> i64 { (0 -% x) >> 3 }
 @gpu fn mixed(x: i64) -> bool { let y = x -% 50000; let z = y / 7; z < 0 }
 @gpu fn minneg(x: i64, k: i64) -> i64 {
     let m = (1 << 63) *% k;
-    if x > 5 { m / (0 -% k) } else { m % (0 -% k) }
+    if x > 5 { m / (1 -% k) } else { m % (1 -% k) }
 }
 @gpu fn shadow(x: u64) -> u64 {
     let x = x +% 1;
@@ -195,12 +195,12 @@ fn main() -> u64 uses { D, Gpu, Console } {
     for (name, extra) in [
         ("_checked", ", 3"),
         ("_wrap", ", 9223372036854775807"),
-        ("_shifts", ", 67"),
+        ("_shifts", ", 3"),
         ("_divneg", ", -3"),
         ("_modneg", ", -3"),
         ("_shrneg", ""),
         ("_mixed", ""),
-        ("_minneg", ", 1"),
+        ("_minneg", ", 3"),
         ("_shadow", ""),
         ("_keyword", ", 3"),
         ("_branch", ""),
@@ -247,6 +247,10 @@ table D { a: u64, b: u64 }
 @gpu fn divide(x: u64, k: u64) -> u64 { x / (k -% x) }
 @gpu fn looped(x: u64, k: u64) -> u64 { let mut v = k - x; for i in 0..3 { v -= 1; } v }
 @gpu fn pair(x: u64, y: u64, k: u64) -> u64 { k - x - y }
+@gpu fn shl(x: u64, k: u64) -> u64 { x << (x / k) }
+@gpu fn shr(x: i64, k: i64) -> i64 { k >> (x - 70000) }
+@gpu fn smallest(x: i64, k: i64) -> i64 { I64.MIN / (x - k) }
+@gpu fn rest(x: i64, k: i64) -> i64 { I64.MIN % (x - k) }
 fn main() -> u64 uses { D, Gpu, Io } {
     let i = Io.arg(1).parse_u64_at(0).unwrap_or(0);
     D.fill_seq(100000, 1);
@@ -259,6 +263,10 @@ fn main() -> u64 uses { D, Gpu, Io } {
     if i == 7 { D.gpu_apply(a, looped, 70003); }
     if i == 8 { D.gpu_apply2(a, b, pair, 140000); }
     if i == 9 { D.gpu_apply(a, divide, 1); }
+    if i == 10 { D.gpu_apply(a, shl, 1000); }
+    if i == 11 { D.gpu_apply(a, shr, 5); }
+    if i == 12 { D.gpu_apply(a, smallest, 70001); }
+    if i == 13 { D.gpu_apply(a, rest, 70001); }
     D.sum(a)
 }"#,
     );
@@ -272,6 +280,10 @@ fn main() -> u64 uses { D, Gpu, Io } {
         (7, "_looped", 70000, "arithmetic underflow"),
         (8, "2_pair", 70000, "arithmetic underflow"),
         (9, "_divide", 0, "division by zero"),
+        (10, "_shl", 63999, "arithmetic overflow"),
+        (11, "_shr", 0, "arithmetic overflow"),
+        (12, "_smallest", 69999, "arithmetic overflow"),
+        (13, "_rest", 69999, "arithmetic overflow"),
     ] {
         let maps = [(name, "replay", row)];
         for mode in ["cpu", "metal"] {

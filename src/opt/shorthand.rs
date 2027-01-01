@@ -2279,29 +2279,47 @@ pub(crate) fn is_empty_vec(e: &Expr) -> bool {
 
 /// The value of a calculation that only has literals, if an `i64` holds each step of it.
 fn literal_value(e: &Expr) -> Option<i128> {
+    literal_steps(e, false)
+}
+
+/// The value of the count of a shift that only has literals. It can also have bit operations, and
+/// a `u64` can hold a step of it.
+pub(crate) fn literal_count(e: &Expr) -> Option<i128> {
+    literal_steps(e, true)
+}
+
+fn literal_steps(e: &Expr, is_count: bool) -> Option<i128> {
     let value = match e {
         Expr::IntLit(value, _) => *value,
         Expr::Unary {
             op: UnaryOp::Neg,
             expr,
             ..
-        } => -literal_value(expr)?,
+        } => -literal_steps(expr, is_count)?,
         Expr::Binary { op, lhs, rhs, .. } => {
             // In `x - 1 - 1` this is the short side.
-            let rhs = literal_value(rhs)?;
-            let lhs = literal_value(lhs)?;
+            let rhs = literal_steps(rhs, is_count)?;
+            let lhs = literal_steps(lhs, is_count)?;
             match op {
                 BinOp::Add => lhs + rhs,
                 BinOp::Sub => lhs - rhs,
                 BinOp::Mul => lhs * rhs,
                 BinOp::Div => lhs.checked_div(rhs)?,
                 BinOp::Mod => lhs.checked_rem(rhs)?,
+                BinOp::BitAnd if is_count => lhs & rhs,
+                BinOp::BitOr if is_count => lhs | rhs,
+                BinOp::BitXor if is_count => lhs ^ rhs,
+                BinOp::Shl if is_count && lhs >= 0 && (0..64).contains(&rhs) => {
+                    ((lhs as u64) << rhs).into()
+                }
+                BinOp::Shr if is_count && (0..64).contains(&rhs) => lhs >> rhs,
                 _ => return None,
             }
         }
         _ => return None,
     };
-    i64::try_from(value).is_ok().then_some(value)
+    let fits = i64::try_from(value).is_ok() || is_count && u64::try_from(value).is_ok();
+    fits.then_some(value)
 }
 
 /// The value of a difference such as `0 - 7`, which no `u64` holds. With a negative operand, the

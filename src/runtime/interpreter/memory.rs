@@ -233,6 +233,7 @@ impl VirtualWorld {
                 vec.for_each_mut(|item| *item = self.copy_of(item));
                 let copy = self.new_stage(vec);
                 self.reassign(Some(v), copy)
+                    .expect("a copy has the elements of its original")
             }
             Value::ChanHandle(id) => {
                 let sent = self.chans[*id].clone();
@@ -240,6 +241,7 @@ impl VirtualWorld {
                 self.chans.push(copy);
                 let copy = Value::ChanHandle(self.chans.len() - 1);
                 self.reassign(Some(v), copy)
+                    .expect("a copy has the elements of its original")
             }
             Value::MapHandle(id) => {
                 let map = self.maps[*id].clone();
@@ -248,6 +250,7 @@ impl VirtualWorld {
                 self.maps.push(copy);
                 let copy = Value::MapHandle(self.maps.len() - 1);
                 self.reassign(Some(v), copy)
+                    .expect("a copy has the elements of its original")
             }
             Value::StrBufHandle(id) => {
                 self.strbufs.push(self.strbufs[*id].clone());

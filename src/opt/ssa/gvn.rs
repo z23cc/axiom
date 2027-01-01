@@ -255,7 +255,7 @@ impl ValueNumbering {
             (Add | WrapAdd | BitXor | BitOr, Some(0), _)
             | (Mul | WrapMul, Some(1), _)
             | (BitAnd, Some(u64::MAX), _) => Copy(b),
-            (Shl | Shr, _, Some(n)) if n & 63 == 0 => Copy(a),
+            (Shl | Shr, _, Some(0)) => Copy(a),
             (Mul | WrapMul | BitAnd, _, Some(0))
             | (Mul | WrapMul | BitAnd, Some(0), _)
             | (Mod, _, Some(1)) => ConstInt(0),

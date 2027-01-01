@@ -938,6 +938,15 @@ impl BinOp {
         }
     }
 
+    /// Whether the operation with the right operand `rhs` can stop the program.
+    pub(crate) fn can_fault(self, rhs: &Expr) -> bool {
+        match self {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => true,
+            BinOp::Shl | BinOp::Shr => !matches!(rhs, Expr::IntLit(0..=63, _)),
+            _ => false,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             BinOp::Add => "+",

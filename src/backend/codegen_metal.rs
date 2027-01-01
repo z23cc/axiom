@@ -504,25 +504,27 @@ impl Emitter {
                 if b == "0ul" || !b.ends_with("ul") {
                     self.fault_if(&format!("{b} == 0ul"));
                 }
-                // MIN / -1 is MIN and MIN % -1 is 0, as with a divisor of 1.
-                let divisor = if signed {
+                if signed {
                     let min = 1u64 << 63;
-                    self.temp(
-                        ty,
-                        &format!("({a} == {min}ul && {b} == {}ul) ? 1ul : {b}", u64::MAX),
-                    )
-                    .code
-                } else {
-                    b
-                };
+                    self.fault_if(&format!("{a} == {min}ul && {b} == {}ul", u64::MAX));
+                }
                 let op = op.as_str();
-                self.temp(ty, &format!("ulong({cast}{a} {op} {cast}{divisor})"))
+                self.temp(ty, &format!("ulong({cast}{a} {op} {cast}{b})"))
             }
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
                 self.temp(ty, &format!("{a} {} {b}", op.as_str()))
             }
-            BinOp::Shl => self.temp(ty, &format!("{a} << ({b} & 63ul)")),
-            BinOp::Shr => self.temp(ty, &format!("ulong({cast}{a} >> ({b} & 63ul))")),
+            BinOp::Shl | BinOp::Shr => {
+                if !(0..64).any(|n| b == format!("{n}ul")) {
+                    self.fault_if(&format!("{b} > 63ul"));
+                }
+                // Without the checks the kernel stays defined.
+                if op == BinOp::Shl {
+                    self.temp(ty, &format!("{a} << ({b} & 63ul)"))
+                } else {
+                    self.temp(ty, &format!("ulong({cast}{a} >> ({b} & 63ul))"))
+                }
+            }
             _ if compares => self.temp(Ty::Bool, &format!("{cast}{a} {} {cast}{b}", op.as_str())),
             _ => return Err("expression"),
         })

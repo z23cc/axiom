@@ -225,6 +225,8 @@ fn signed_checked_arithmetic_has_an_independent_safety_obligation() {
         "x * 2",
         "let mut y = x; y += 1; y",
         "let mut y = x; y -= 1; y",
+        "x / -1",
+        "x % -1",
     ] {
         let v = check(&format!(
             "fn f(x: i64) -> i64 ensures |r| {{ true }} {{ {body} }}"
@@ -233,8 +235,6 @@ fn signed_checked_arithmetic_has_an_independent_safety_obligation() {
         assert!(v.counterexample.unwrap().fault.starts_with("i64_overflow"));
     }
     for (body, expected) in [
-        ("x / -1", "-9223372036854775808"),
-        ("x % -1", "0"),
         ("x -% 1", "9223372036854775807"),
         ("x *% -1", "-9223372036854775808"),
         ("x +% -1", "9223372036854775807"),

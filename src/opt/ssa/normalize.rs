@@ -508,11 +508,7 @@ pub(super) fn can_evaluate_eagerly(e: &Expr) -> bool {
         Expr::Var(..) | Expr::BoolLit(..) | Expr::IntLit(..) | Expr::FloatLit(..) => true,
         Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => can_evaluate_eagerly(expr),
         Expr::Binary { op, lhs, rhs, .. } => {
-            !matches!(
-                op,
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
-            ) && can_evaluate_eagerly(lhs)
-                && can_evaluate_eagerly(rhs)
+            !op.can_fault(rhs) && can_evaluate_eagerly(lhs) && can_evaluate_eagerly(rhs)
         }
         _ => false,
     }

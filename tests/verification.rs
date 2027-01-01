@@ -29,6 +29,7 @@ mod ledger_sequences;
 mod loop_sums;
 mod loops;
 mod map_lookup_proofs;
+mod number_stop_proofs;
 mod octagon;
 mod option_read_proofs;
 mod order_induction;

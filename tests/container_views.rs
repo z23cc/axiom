@@ -60,7 +60,7 @@ fn exact_input_length_follows_push_and_pop_without_reusing_stale_facts() {
         fn append(mut v: Vec<u64>, x: u64) -> u64 requires { v.len() == 0 }
             ensures |r| { r == x } { v.push(x); v.wrapping_sum() }
         fn truncate(mut v: Vec<u8>) -> u64 requires { 0 == v.len() }
-            ensures |r| { r == 1 } { let x: u64 = 257; v.push(x); v.wrapping_sum() }
+            ensures |r| { r == 1 } { let x: u64 = 257; v.push(x & 255); v.wrapping_sum() }
         fn remove(mut v: Vec<u64>) -> u64 requires { v.len() == 1 }
             ensures |r| { r == 0 } { let x = v.pop(); v.wrapping_sum() }
         fn empty(mut v: Vec<u64>) -> u64 requires { v.len() == 0 }
@@ -131,7 +131,7 @@ fn guarded_sums_follow_push_and_saturating_pop() {
     verify(
         r#"module updates
         fn append(mut v: Vec<u8>) -> u64 requires { v.len() <= 15 }
-            ensures |r| { r >= 1, r <= 3826 } { let x: u64 = 257; v.push(x); v.wrapping_sum() }
+            ensures |r| { r >= 1, r <= 3826 } { let x: u64 = 257; v.push(x & 255); v.wrapping_sum() }
         fn remove(mut v: Vec<u64>) -> u64 requires { v.len() <= 1 }
             ensures |r| { r == 0 } { let x = v.pop(); v.wrapping_sum() }
         fn back_in_range(mut v: Vec<u8>) -> u64 requires { v.len() <= 17 }
@@ -367,7 +367,7 @@ fn views_never_escape_into_executable_code_or_mutation() {
 }
 
 #[test]
-fn byte_vector_literals_narrow_elements_to_u8() {
+fn byte_vector_literals_hold_each_element_as_u8() {
     for (wrong, right) in [
         (
             "module m
@@ -376,7 +376,7 @@ fn byte_vector_literals_narrow_elements_to_u8() {
              }",
             "module m
              fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 44 } {
-                 let v: Vec<u8> = [n]; v[0]
+                 let v: Vec<u8> = [n & 255]; v[0]
              }",
         ),
         (
@@ -389,7 +389,7 @@ fn byte_vector_literals_narrow_elements_to_u8() {
             "module m
              fn f(mut t: Vec<u64>, n: u64) -> u64
                  requires { t.len() == 2, n == 300 } ensures |r| { r == 0 } {
-                 let v: Vec<u8> = [n];
+                 let v: Vec<u8> = [n & 255];
                  if v[0] == 44 { 0 } else { t[5000] = 7; 0 }
              }",
         ),
@@ -399,7 +399,7 @@ fn byte_vector_literals_narrow_elements_to_u8() {
              fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 300 } { g([n]) }",
             "module m
              fn g(v: Vec<u8>) -> u64 { v[0] }
-             fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 44 } { g([n]) }",
+             fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 44 } { g([n & 255]) }",
         ),
         (
             "module m
@@ -410,7 +410,7 @@ fn byte_vector_literals_narrow_elements_to_u8() {
             "module m
              struct B { b: Vec<u8> }
              fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 44 } {
-                 let b = new B { b: [n] }; b.b[0]
+                 let b = new B { b: [n & 255] }; b.b[0]
              }",
         ),
         (
@@ -418,7 +418,7 @@ fn byte_vector_literals_narrow_elements_to_u8() {
              fn make(n: u64) -> Vec<u8> { [n] }
              fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 300 } { make(n)[0] }",
             "module m
-             fn make(n: u64) -> Vec<u8> { [n] }
+             fn make(n: u64) -> Vec<u8> { [n & 255] }
              fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 44 } { make(n)[0] }",
         ),
     ] {

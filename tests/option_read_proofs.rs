@@ -13,12 +13,12 @@ fn status(items: &str) -> (String, String) {
     (proof.status.as_str().into(), format!("{proof:?}"))
 }
 
-fn proven(items: &str) {
+pub(crate) fn proven(items: &str) {
     let (status, proof) = status(items);
     assert_eq!(status, "PROVEN", "{items}\n{proof}");
 }
 
-fn not_proven(items: &str) {
+pub(crate) fn not_proven(items: &str) {
     let (status, proof) = status(items);
     assert_ne!(status, "PROVEN", "{items}\n{proof}");
 }
