@@ -420,7 +420,8 @@ fn serve(socket_path: &Path, mut answer: impl FnMut(&str) -> (String, bool)) -> 
     let listener = listen(socket_path)?;
     let own = socket_at(socket_path);
     eprintln!(
-        "⚡ axiomd v3.2 resident engine listening on {}",
+        "⚡ axiomd {} resident engine listening on {}",
+        env!("CARGO_PKG_VERSION"),
         socket_path.display()
     );
     let (jobs, queue) = mpsc::channel();

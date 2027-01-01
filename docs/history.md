@@ -1,7 +1,7 @@
 # Historical features and measurements
 
 This archive preserves the feature notes, commands and measurements from
-earlier releases. Counts, tool requirements, command options and timings
+development snapshots before 0.1.0, which were numbered 1.0 to 3.2. Counts, tool requirements, command options and timings
 are specific to their original revisions. Paths to the examples have
 been updated. Start with the [current guide](../README.md) or
 [measure the current compiler](../bench/performance/README.md).

@@ -34,7 +34,7 @@ fits. It returns `42` for 50 available and 8 requested.
 ```axiom
 pure module pure_core
 
-fn remaining(available: u64, requested: u64) -> u64
+pub fn remaining(available: u64, requested: u64) -> u64
     ensures |r| { r <= available, if requested <= available { r == available - requested } else { r == available } }
 {
     if requested <= available { available - requested } else { available }
@@ -48,7 +48,7 @@ fn main() -> u64 {
 Try the plausible mistake of leaving stock unchanged on a successful order.
 
 ```sh
-sed 's/true => available - requested,/true => available,/' examples/pure_core.ax > wrong.ax
+sed 's/{ available - requested }/{ available }/' examples/pure_core.ax > wrong.ax
 axiom check wrong.ax --json
 ```
 
