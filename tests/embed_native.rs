@@ -191,7 +191,7 @@ fn invalid_c_signatures_fail_before_emitting_files() {
             "unsupported C ABI type 'str'",
         ),
         (
-            "type Name = str;\npub fn echo(s: Name) -> u64 { s.len() }",
+            "type Name = str;\npub fn echo(s: str) -> Name { s }",
             "echo",
             "unsupported C ABI type 'str'",
         ),
