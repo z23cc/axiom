@@ -11,7 +11,8 @@ Use `bool` for `true` or `false`, `str` for text, and `f64` for
 floating-point values. `f32` is the type of an element, as in `Vec<f32>`, which
 stores each one in 32 bits and gives an `f64` when you read it. An `extern fn`
 can also take or return an `f32`. A variable, a parameter, a field or a result
-cannot (`F32_VALUE`). A function with no result annotation returns unit,
+cannot, and no other type takes `f32` as an argument, such as `Map<u64, f32>`,
+`(f32, u64)`, `[f32; 4]` or a generic struct (`F32_VALUE`). A function with no result annotation returns unit,
 written `()` or `unit`. Use [byte operations](../cookbook/bytes.md) when
 you need to work with individual bytes.
 

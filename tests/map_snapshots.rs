@@ -64,7 +64,7 @@ fn map_snapshots_keep_the_element_type_and_insertion_order() {
                 7,
             ),
             (
-                "let mut m = Map<u64, f32>.new(); m[2] = 1.5; m[1] = 2.5;
+                "let mut m = Map<u64, f64>.new(); m[2] = 1.5; m[1] = 2.5;
                  let v = m.values(); if v[1] == 2.5 { 1 } else { 0 }",
                 1,
             ),
@@ -177,7 +177,7 @@ fn narrow_snapshots_have_a_writable_type() {
              let mut c = Map<u64, u8>.new();
              c[1] = 200;
              let bytes: Vec<u64> = c.values();
-             let mut d = Map<u64, f32>.new();
+             let mut d = Map<u64, f64>.new();
              d[1] = 1.5;
              let floats: Vec<f64> = d.values();
              if k[0] == 255 && v[0] == 65535 && keys[0] == 4294967295

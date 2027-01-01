@@ -384,8 +384,43 @@ fn an_f32_is_an_element_or_a_value_of_c() {
         ("enum E { A { x: f32 }, B }", "the field `x`"),
         ("table T { x: f32 }", "the field `x`"),
         ("trait R { fn g(self) -> f32; }", "the result of `g`"),
+        // Each of these had an `f64` in the place of the `f32`.
+        (
+            "fn f() -> f64 { let b = new Bx<f32> { x: 0.1 }; b.x }",
+            "the type `Bx<f32>`",
+        ),
+        (
+            "fn f() -> f64 { let b = new Bx<Half> { x: 0.1 }; b.x }",
+            "the type `Bx<Half>`",
+        ),
+        (
+            "fn f() -> f64 { let b = new In<f32> { b: new Bx<f64> { x: 0.1 } }; b.b.x }",
+            "the type `In<f32>`",
+        ),
+        (
+            "fn f() -> f64 { let b = new Ho<f32> { v: [0.1] }; b.v[0] }",
+            "the type `Ho<f32>`",
+        ),
+        (
+            "fn f() -> u64 { let b = new En<f32>.A { x: 0.1 }; 1 }",
+            "the type `En<f32>`",
+        ),
+        (
+            "fn f() -> u64 { let m = Map<u64, f32>.new(); 1 }",
+            "the type `Map<u64,f32>`",
+        ),
+        ("struct P { b: Bx<Bx<f32>> }", "the field `b`"),
+        ("struct P { b: Vec<Bx<Half>> }", "the field `b`"),
+        ("struct P { b: Vec<(f32, u64)> }", "the field `b`"),
+        ("struct P { b: Vec<Option<f32>> }", "the field `b`"),
+        ("struct P { b: [f32; 4] }", "the field `b`"),
+        ("struct P { b: Vec<Above> }", "the field `b`"),
     ] {
-        let source = format!("module m type Half = f32;\n{source}");
+        let source = format!(
+            "module m type Half = f32; type Above = f32 where self > 0.0;
+             struct Bx<T> {{ x: T }} struct In<T> {{ b: Bx<T> }} struct Ho<T> {{ v: Vec<T> }}
+             enum En<T> {{ A {{ x: T }}, B }}\n{source}"
+        );
         engines::no_check(&source, "F32_VALUE", what);
     }
     let allowed = "module m
@@ -395,11 +430,13 @@ fn an_f32_is_an_element_or_a_value_of_c() {
         fn first(v: Vec<f32>) -> f64 { let x = v[0]; x }
         fn same<T>(x: T) -> T { x }
         @gpu fn twice(x: f32) -> f32 { x * 2.0 }
+        struct Bx<Half> { x: Half }
+        fn boxed<Half>(x: Half) -> Bx<Half> { let y: Half = x; new Bx<Half> { x: y } }
         fn main() -> u64 {
-            let four: [f32; 4] = [0.5; 4];
+            let rows: Vec<Vec<Half>> = [[0.5]];
             let cloud = new Cloud { weights: [0.1, 1.5] };
             let found: Option<f64> = cloud.weights.find(|x| x > 1.0);
-            if same(first(cloud.weights)) == 0.1 { 1 } else { same(cloud.weights.len()) + found.map(|x| 1).unwrap_or(0) }
+            if same(first(cloud.weights)) == 0.1 { 1 } else { boxed(cloud.weights.len()).x * rows.len() + found.map(|x| 1).unwrap_or(0) }
         }";
     runs(allowed, ALL, "3");
     // The program can use the name for a type of its own.
