@@ -105,34 +105,34 @@ accept "$dir/direct" 11
 
 unimported() {
     printf 'module demo\nimport middle;\n%s\n' "$2" > "$dir/$1.ax"
-    reject "$dir/$1" "$3" 'is from a module that this module does not import' "$4"
+    reject "$dir/$1" "$3" "$4" "$5"
 }
-unimported function 'fn main() -> u64 { seven() }' 3 '[UNKNOWN_FUNCTION]'
-unimported generic 'fn main() -> u64 { same(4) }' 3 '[UNKNOWN_FUNCTION]'
-unimported extern 'fn main() -> u64 uses { Ffi } { let x: i64 = 3; let y = sanitize(labs(x)); 0 }' 3 '[UNKNOWN_FUNCTION]'
-unimported annotation 'fn main() -> u64 { let c: Cell = a_cell(); 0 }' 2 '[TYPE_MISMATCH]'
+unimported function 'fn main() -> u64 { seven() }' 3 'undefined function `seven`' '[UNKNOWN_FUNCTION]'
+unimported generic 'fn main() -> u64 { same(4) }' 3 'undefined function `same`' '[UNKNOWN_FUNCTION]'
+unimported extern 'fn main() -> u64 uses { Ffi } { let x: i64 = 3; let y = sanitize(labs(x)); 0 }' 3 'undefined function `labs`' '[UNKNOWN_FUNCTION]'
+unimported annotation 'fn main() -> u64 { let c: Cell = a_cell(); 0 }' 3 'type `Cell` is not in' '[TYPE_MISMATCH]'
 unimported parameter 'fn f(c: Cell) -> u64 { 0 }
-fn main() -> u64 { 0 }' 2 '[UNKNOWN_TYPE]'
-unimported literal 'fn main() -> u64 { let c = new Cell { n: 1 }; 0 }' 3 '[UNKNOWN_STRUCT]'
-unimported pattern 'fn main() -> u64 { match a_side() { Side.Left => 1, Side.Right => 2 } }' 3 '[TYPE_MISMATCH]'
+fn main() -> u64 { 0 }' 2 'type `Cell` is not in' '[UNKNOWN_TYPE]'
+unimported literal 'fn main() -> u64 { let c = new Cell { n: 1 }; 0 }' 3 'undefined struct `Cell`' '[UNKNOWN_STRUCT]'
+unimported pattern 'fn main() -> u64 { match a_side() { Side.Left => 1, Side.Right => 2 } }' 3 'expected Side, found no value' '[TYPE_MISMATCH]'
 unimported state 'fn f(take d: Door<Open>) -> u64 { d.v }
-fn main() -> u64 { 0 }' 2 '[UNKNOWN_TYPE]'
-unimported effect 'fn main() -> u64 uses { Log } { a_note() }' 3 '[UNDECLARED_EFFECT]'
-unimported table 'fn main() -> u64 uses { Log } { Log.len() }' 3 '[UNKNOWN_RECEIVER]'
+fn main() -> u64 { 0 }' 2 'type `Door` is not in' '[UNKNOWN_TYPE]'
+unimported effect 'fn main() -> u64 uses { Log } { a_note() }' 3 'effect `Log` is not in' '[UNDECLARED_EFFECT]'
+unimported table 'fn main() -> u64 uses { Log } { Log.len() }' 3 'effect `Log` is not in' '[UNKNOWN_RECEIVER]'
 unimported trait 'impl Sized for u64 { fn size(self) -> u64 { self } }
-fn main() -> u64 { let x: u64 = 4; x.size() }' 3 '[UNKNOWN_RECEIVER]'
+fn main() -> u64 { let x: u64 = 4; x.size() }' 3 'undefined trait `Sized`' '[UNKNOWN_RECEIVER]'
 
 # The import of the entry module does not help the module that lacks one.
 printf 'module low\nfn up() -> u64 { seven() }\n' > "$dir/low.ax"
 printf 'module demo\nimport base;\nimport low;\nfn main() -> u64 { up() }\n' > "$dir/sibling.ax"
-reject "$dir/sibling" 3 'does not import' '[UNKNOWN_FUNCTION]'
+reject "$dir/sibling" 3 'undefined function `seven`' '[UNKNOWN_FUNCTION]'
 
 # The library modules that Stage-0 links by name need no import, others do.
 printf 'module reader\nimport std_json_value;\nfn ok() -> bool { json_valid(json_value("12")) }\n' > "$dir/reader.ax"
 printf 'module demo\nimport reader;\nfn main() -> u64 { if ok() && __json_is_u64_text("12") { 5 } else { 0 } }\n' > "$dir/linked.ax"
 accept "$dir/linked" 5
 printf 'module demo\nimport reader;\nfn main() -> u64 { if json_valid(json_value("12")) { 1 } else { 0 } }\n' > "$dir/library.ax"
-reject "$dir/library" 3 'does not import' '[UNKNOWN_FUNCTION]'
+reject "$dir/library" 3 'undefined function `json_valid`' '[UNKNOWN_FUNCTION]'
 
 # Only the entry module has the `main` of the program.
 printf 'module part\nfn one() -> u64 { 1 }\nfn main() -> u64 { 9 }\n' > "$dir/part.ax"
@@ -153,11 +153,11 @@ printf 'module finder\nimport range;\nfn find() -> u64 { 40 }\nfn again() -> u64
 printf 'module demo\nimport range;\nimport search;\nfn main() -> u64 { again() + 1 }\n' > "$dir/demo.ax"
 accept "$dir/demo" 42
 printf 'module app\nimport search;\nfn main() -> u64 { span() }\n' > "$dir/hidden.ax"
-reject "$dir/hidden" 3 'does not import' '[UNKNOWN_FUNCTION]'
+reject "$dir/hidden" 3 'undefined function `span`' '[UNKNOWN_FUNCTION]'
 printf 'module ranges\nimport range;\nfn main() -> u64 { span() }\n' > "$dir/same.ax"
 reject "$dir/same" 1 'this module has two files' 'has two files'
 printf 'module range\nimport range;\nfn main() -> u64 { span() }\n' > "$dir/own.ax"
-reject "$dir/own" 1 'belongs to two modules' "own name"
+reject "$dir/own" 1 'has the name of its own module' "own name"
 printf 'module std_math\nfn one() -> u64 { 1 }\n' > "$dir/math.ax"
 printf 'module demo\nimport math;\nfn main() -> u64 { one() }\n' > "$dir/reserved.ax"
 reject "$dir/reserved" 1 'belongs to the standard library' 'standard library'

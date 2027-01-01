@@ -29,7 +29,8 @@ reproducibility for this input. It cannot establish semantic equivalence.
 
 Start at `axiomc_self.ax` for argument handling and the order of passes.
 `boot_state` holds the compiler tables and `boot_subset` lists the supported
-language features. The loader, lexer and parser populate the tables. The
+language features. The loader, lexer and parser populate the tables.
+`find_item` in `boot_names` decides which declaration a name means. The
 checker and prover validate them before the LLVM, Wasm, ARM64 or x86_64
 backend runs. The direct binary emitters share `boot_binary`. Errors go
 through `boot_diagnostics`.
@@ -115,12 +116,17 @@ are evaluated left to right and released in reverse order after the call.
 The backend supports `contains` and rejects escaping borrows and mutation
 through a borrowed parameter.
 
-A module can use its own items and those of the modules it imports directly.
-Imports are not transitive, but values keep their fields and methods where
-their type cannot be named. Library modules such as `std_json`, which the Rust
-compiler links by name, need no import. The header of a file names its module,
-and the name in the `import` can differ. Two modules cannot define the same
-name yet, and `import a::b` and `as` are unsupported.
+A module has one item for each name, whatever its kind. A name means the item
+of its own module, or else the visible one of the modules it imports directly.
+If two imports have it, write `module::name`. The prefix is the path of the
+import, its last part or the alias of `import a::b as c`, or the name in the
+header of the file, which can differ from the one in the `import`. Different
+modules can define the same names. Only the later ones then get a suffix such as
+`.m2` in the output, where the number is that of the module. Imports are not
+transitive, but values keep their fields and methods where their type cannot be
+named. Library modules such as `std_json`, which the Rust compiler links by
+name, need no import. `pub` and `priv` have no meaning for tables, traits and
+typestates yet, and `pub` in front of them is refused.
 
 Modules with explicit `pub` exports restrict which declarations importers can
 use. Fields and methods marked `priv` can only be accessed within the declaring module.

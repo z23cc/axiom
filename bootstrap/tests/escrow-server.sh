@@ -116,7 +116,7 @@ reject empty 2 'without columns'
 reject unsupported 2 'self-hosted subset'
 reject column 2 'is defined twice'
 for name in duplicate collision; do
-    reject "$name" 3 'also the name of a table'
+    reject "$name" 3 'is defined twice'
 done
 for name in caller length insert read write; do
     reject "$name" 3 'needs an effect'
