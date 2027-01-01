@@ -110,6 +110,7 @@ U64.from_bits(lo >> n)
 let mut x = b; x <<= n; x
 let mut x = b; x >>= n; x
 let k = T.insert(b); T[k].n <<= n; 0
+let mut w = [b]; w[0] <<= n; w[0]
 U64.from_bits(lo / one)
 U64.from_bits(lo % one)
 U64.from_bits(lo % -1)
@@ -149,9 +150,11 @@ for count in 64 '(60 + 4)' 18446744073709551615; do
     reject 3 '[SHIFT_RANGE] a shift by ' SHIFT_RANGE "a << $count"
 done
 reject 3 '[SHIFT_RANGE] a shift by 64 is out of range: the count must be 0 to 63' SHIFT_RANGE 'let mut x = a; x >>= 64; x'
+reject 3 '[SHIFT_RANGE] a shift by 64 is' SHIFT_RANGE 'let mut w = [a]; w[0] <<= 64; w[0]'
+reject 3 '[SHIFT_RANGE] a shift by 64 is' SHIFT_RANGE 'let mut m = Map<u64, u64>.new(); m[1] >>= 64; 0'
 reject 3 '[SHIFT_RANGE] a shift by -1 is' SHIFT_RANGE 'a >> -1'
 for value in 'let x = -a; 0' 'if -a < 3 { 1 } else { 0 }' 'let x: i64 = -a; 0' 'let x = -(a + 1); 0' 'let n = 5; let x = -n; 0'; do
-    reject 3 '[SIGN_MISMATCH] this value has the type u64, and `-` needs i64' SIGN_MISMATCH "$value"
+    reject 3 '[SIGN_MISMATCH] this value has the type u64, and this place needs i64' SIGN_MISMATCH "$value"
 done
 for value in 'let mut w: Vec<u64> = []; w.push(i); 0' 'let mut w = [a]; w[0] = i; 0' 'let w: Vec<u8> = [i]; 0' \
     'let mut m = Map<u64, u64>.new(); m[1] = i; 0' 'let mut m = Map<u64, u64>.new(); m[i] = 1; 0' \

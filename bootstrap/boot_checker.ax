@@ -2577,7 +2577,7 @@ fn expr_type(nid: u64) -> u64
             return 7;
         }
         if ty == 2 && !is_literal_calculation(inner) {
-            refuse(AstNodes[inner].tok, "[SIGN_MISMATCH] this value has the type u64, and `-` needs i64: write `I64.from_bits(x)` to keep the 64 bits");
+            refuse(AstNodes[inner].tok, "[SIGN_MISMATCH] this value has the type u64, and this place needs i64: write `I64.from_bits(x)` to keep the 64 bits: a number above I64.MAX becomes negative");
         }
         signed_context(inner);
         return 7;
@@ -3059,6 +3059,10 @@ fn check_let(nid: u64)
     }
     if ty == 18 {
         refuse_name(tok, "", " keeps a Secret value, which is not in the self-hosted subset");
+    }
+    // The count of `v[i] <<= n` is in the variable with the name `<<=`.
+    if Tokens[tok].kind == 377 || Tokens[tok].kind == 378 {
+        check_shift_count(value);
     }
     AstNodes[nid].ty = ty;
     AstNodes[nid].e = declare(tok, AstNodes[nid].a, ty);
