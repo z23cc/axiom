@@ -26,7 +26,7 @@ expect() {
 }
 
 # Use ledger's flat State, Command and Event without the nested Transition.
-sed '/^struct Transition /,$d' examples/ledger/ledger.ax > "$out/types"
+sed '/^pub struct Transition /,$d' examples/ledger/ledger.ax > "$out/types"
 cat "$out/types" - > "$out/transfer.ax" <<'AX'
 fn transfer(s: State, c: Command) -> State
     requires { c.id > s.last_id, c.from == 0, c.amount > 0,
@@ -60,7 +60,7 @@ fn bump(c: Command) -> Command
 { new Command { id: c.id, from: c.from, amount: c.amount + 1 } }
 fn main() -> u64 { 0 }
 AX
-sed 's/ensures |r| { r.id == c.id }/requires { c.id > c.amount, c.amount >= c.id } &/' \
+sed 's/ensures |r|/requires { c.id > c.amount, c.amount >= c.id } ensures |r|/' \
     "$out/overflow.ax" > "$out/impossible.ax"
 
 # Command and Event have exactly the same layout.
