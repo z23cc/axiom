@@ -12,11 +12,12 @@ import codegen;
 fn compile_file(in_path: str, out_path: str)
     uses { Source, Tokens, ParserState, AstNodes, ListItems, Params, Fns, SymTab, VerifyState, CgState, CallTmps, Io, Out, Console }
 {
-    let src = Io.read_file(in_path);
-    if src.len() == 0 {
-        Console.print("[axiomc stage-1] error: empty or unreadable input file:", in_path);
+    let found = Io.read_file(in_path);
+    if found.is_none() {
+        Console.print("[axiomc stage-1] error: cannot read input file:", in_path);
         Io.exit(1);
     }
+    let src = found.unwrap_or("");
     let tok_count = lex_source(src);
     parse_all();
     verify_all();
@@ -44,6 +45,6 @@ fn main() -> u64
         Console.print("Usage: axiomc_stage1 <input.ax> <output.ll>");
         Io.exit(1);
     }
-    compile_file(Io.arg(1), Io.arg(2));
+    compile_file(Io.arg(1).unwrap_or(""), Io.arg(2).unwrap_or(""));
     0
 }

@@ -7,7 +7,7 @@ the declarations PRELUDE, COMMON and KINDS at the start of the two scripts.
 NEW_VECTOR = "[]"
 NEW_MAPS = {"u64": "Map<u64, u64>.new()", "str": "Map<str, u64>.new()"}
 # The first input to run. Rust has no arguments for the program, so a number takes its place.
-START = "Io.arg(1).parse_u64().unwrap_or(0)"
+START = 'Io.arg(1).unwrap_or("").parse_u64().unwrap_or(0)'
 # Numbers that the methods of a text give for the numbers @.
 TEXT_USES = [
     '"abcab".byte_at_or(@, @)',

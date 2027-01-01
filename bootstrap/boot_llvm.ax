@@ -2287,6 +2287,26 @@ fn emit_text_methods()
     Out.str("  %r = insertvalue { i64, i64 } %o, i64 %n, 1\n  ret { i64, i64 } %r\n}\n");
 }
 
+// Gives the text at the pointer `%p` of a runtime function, or `None` for a null pointer.
+fn emit_found_text(name: str, param: str)
+    uses { Out }
+{
+    Out.str("declare ptr @axiom_io_try_");
+    Out.str(name);
+    Out.str("(");
+    Out.str(param);
+    Out.str(")\ndefine internal { i64, i64 } @ax.io_");
+    Out.str(name);
+    Out.str("(");
+    Out.str(param);
+    Out.str(" %x) {\n  %p = call ptr @axiom_io_try_");
+    Out.str(name);
+    Out.str("(");
+    Out.str(param);
+    Out.str(" %x)\n  %found = icmp ne ptr %p, null\n  %k = zext i1 %found to i64\n  %n = ptrtoint ptr %p to i64\n");
+    Out.str("  %o = insertvalue { i64, i64 } undef, i64 %k, 0\n  %r = insertvalue { i64, i64 } %o, i64 %n, 1\n  ret { i64, i64 } %r\n}\n");
+}
+
 fn emit_get_or(map: str, flag: str, key: str)
     uses { Out }
 {
@@ -2390,6 +2410,8 @@ fn emit_llvm_prelude()
     Out.str("  %p = getelementptr inbounds i8, ptr %s, i64 %i\n  %b = load i8, ptr %p\n  %c = zext i8 %b to i32\n");
     Out.str("  %r = call i32 @putchar(i32 %c)\n  %j = add i64 %i, 1\n  br label %next\ndone:\n  ret void\n}\n");
     emit_text_methods();
+    emit_found_text("arg", "i64");
+    emit_found_text("read_file", "ptr");
     emit_get_or("map", "i8", "i64");
     emit_get_or("smap", "i64", "ptr");
     emit_element_reads();

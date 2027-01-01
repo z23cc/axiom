@@ -493,9 +493,9 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (1, p("import nosuch;", "1"), "t:2:8: cannot read this module"),
         (1, text("fn main() -> u64 { 1 }\n"), "expected `module <name>`"),
         (1, text("module t\nfn main() -> u64 { 1 }\0\n"), "zero byte"),
-        (1, String::new(), "cannot read input"),
         // Not a program that a backend can start.
         (6, text("module t\nfn f() -> u64 { 1 }\n"), "the program has no `fn main() -> u64`"),
+        (6, String::new(), "the program has no `fn main() -> u64`"),
         (6, text("module t\nfn main() -> bool { true }\n"), "only `fn main() -> u64`"),
     ];
     let wrong: Vec<String> = rows
@@ -601,7 +601,7 @@ fn the_five_file_compiler_agrees_faults_or_refuses() {
         (3, p("", "if true { 1 } else { 2 }"), "4:13: only the block of a function has a value"),
         (3, p("", "let x = 1; x = 2; x"), "cannot mutate immutable binding `x`"),
         (3, p("fn f() -> u64 { 1 }\nfn f() -> u64 { 2 }", "1"), "3:4: `f` is defined twice"),
-        (1, String::new(), "empty or unreadable input"),
+        (2, String::new(), "expected `module`, found the end of the file"),
     ];
     for (code, source, reason) in &refusals {
         let built = compile(five_files(), "", source);
