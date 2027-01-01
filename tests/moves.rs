@@ -90,35 +90,35 @@ fn a_loop_does_not_move_a_container_that_the_next_turn_uses() {
 fn a_name_with_a_new_value_does_not_share_the_old_one() {
     gives(&[
         (
-            "let v = mk(1); let w = v; let n = eat(take v); END n + j[0]",
+            "let v = mk(1); let w = take v; let n = eat(take w); END n + j[0]",
             "79",
         ),
         (
-            "let mut v = mk(1); let w = v; v = mk(8); let n = eat(take v); END w[0] + j[0]",
+            "let mut v = mk(1); let w = take v; v = mk(8); let n = eat(take v); END w[0] + j[0]",
             "78",
         ),
         (
-            "let mut v = mk(1); let w = v; v = mk(8); let n = eat(take w); END v[0] + j[0]",
+            "let mut v = mk(1); let w = take v; v = mk(8); let n = eat(take w); END v[0] + j[0]",
             "85",
         ),
         (
-            "let v = mk(1); let mut w = mk(5); w = v; w = mk(9); let n = eat(take v); END w[0] + j[0]",
+            "let v = mk(1); let mut w = mk(5); w = v.clone(); w = mk(9); let n = eat(take v); END w[0] + j[0]",
             "86",
         ),
         (
-            "let mut a = mk(1); let mut b = mk(5); let t = a; a = b; b = t; let n = eat(take a); END b[0] + j[0]",
+            "let mut a = mk(1); let mut b = mk(5); let t = take a; a = take b; b = take t; let n = eat(take a); END b[0] + j[0]",
             "78",
         ),
         (
-            "let mut a = mk(1); let mut b = mk(5); for i in 0..3 { let t = a; a = b; b = t; } END a[0] * 100 + b[0]",
+            "let mut a = mk(1); let mut b = mk(5); for i in 0..3 { let t = take a; a = take b; b = take t; } END a[0] * 100 + b[0]",
             "501",
         ),
         (
-            "let mut w = mk(5); for i in 0..3 { let v = mk(i); let o = w; w = v; eat(take o); } END w[0] + j[0]",
+            "let mut w = mk(5); for i in 0..3 { let v = mk(i); let o = take w; w = take v; eat(take o); } END w[0] + j[0]",
             "79",
         ),
         (
-            "let v = mk(1); if v[0] == 9 { let w = v; return eat(take w); } END v[0] + j[0]",
+            "let v = mk(1); if v[0] == 9 { let w = take v; return eat(take w); } END v[0] + j[0]",
             "78",
         ),
         (
@@ -132,15 +132,15 @@ fn a_name_with_a_new_value_does_not_share_the_old_one() {
 fn swapped_containers_do_not_share() {
     gives(&[
         (
-            "let mut a = mk(5); let mut b = mk(1); if a[0] > b[0] { let t = a; a = b; b = t; } let n = eat(take a); END b[0] * 100 + j[0]",
+            "let mut a = mk(5); let mut b = mk(1); if a[0] > b[0] { let t = take a; a = take b; b = take t; } let n = eat(take a); END b[0] * 100 + j[0]",
             "577",
         ),
         (
-            "let mut a = mk(1); let mut b = mk(5); for i in 0..3 { let t = a; a = b; b = t; } let n = eat(take a); END b[0] * 100 + j[0]",
+            "let mut a = mk(1); let mut b = mk(5); for i in 0..3 { let t = take a; a = take b; b = take t; } let n = eat(take a); END b[0] * 100 + j[0]",
             "177",
         ),
         (
-            "let mut a = mk(1); let mut b = mk(2); let mut i = 0; while i < 6 { i += 1; let c = mk(a[0] + b[0]); let o = a; a = b; b = c; eat(take o); } END b[0] * 100 + j[0]",
+            "let mut a = mk(1); let mut b = mk(2); let mut i = 0; while i < 6 { i += 1; let c = mk(a[0] + b[0]); let o = take a; a = take b; b = take c; eat(take o); } END b[0] * 100 + j[0]",
             "3477",
         ),
     ]);
@@ -150,7 +150,7 @@ fn swapped_containers_do_not_share() {
 fn a_new_value_replaces_one_that_was_moved() {
     gives(&[
         (
-            "let mut a = mk(1); let t = a; eat(take t); a = mk(9); END a[0] * 100 + j[0]",
+            "let mut a = mk(1); let t = take a; eat(take t); a = mk(9); END a[0] * 100 + j[0]",
             "977",
         ),
         (
@@ -162,19 +162,19 @@ fn a_new_value_replaces_one_that_was_moved() {
             "4277",
         ),
         (
-            "let mut buf = mk(0); let c = Channel<Vec<u64>>.new(4); for i in 0..3 { buf.push(i); let full = buf; c.send(take full); buf = Vec.new(); } END let r = c.recv(); r.len() * 1000 + buf.len() * 100 + j[0]",
+            "let mut buf = mk(0); let c = Channel<Vec<u64>>.new(4); for i in 0..3 { buf.push(i); let full = take buf; c.send(take full); buf = Vec.new(); } END let r = c.recv(); r.len() * 1000 + buf.len() * 100 + j[0]",
             "3077",
         ),
         (
-            "let mut n = 0; let mut w = mk(9); for i in 0..4 { let v = mk(i); w = v; if i % 2 == 0 { n += eat(take v); END continue; } n = n * 100 + w[0]; } n",
+            "let mut n = 0; let mut w = mk(9); for i in 0..4 { let v = mk(i); w = v.clone(); if i % 2 == 0 { n += eat(take v); END continue; } n = n * 100 + w[0]; } n",
             "20303",
         ),
         (
-            "let mut w = mk(5); for i in 0..3 { let v = mk(i); w = v; eat(take v); } END j[0]",
+            "let mut w = mk(5); for i in 0..3 { let v = mk(i); w = v.clone(); eat(take v); } END j[0]",
             "77",
         ),
         (
-            "let mut w = mk(5); while w.len() > 0 { let t = mk(1); w = t; eat(take t); break; } END j[0]",
+            "let mut w = mk(5); while w.len() > 0 { let t = mk(1); w = t.clone(); eat(take t); break; } END j[0]",
             "77",
         ),
         (
@@ -192,7 +192,7 @@ fn a_move_before_continue_or_break_is_only_on_that_path() {
             "877",
         ),
         (
-            "let mut t = 0; for i in 0..4 { let v = mk(i); let w = v; if i % 2 == 0 { t += eat(take w); continue; } t += v[1] + w[0]; } END t * 100 + j[0]",
+            "let mut t = 0; for i in 0..4 { let v = mk(i); let w = v.clone(); if i % 2 == 0 { t += eat(take w); continue; } t += v[1] + w[0]; } END t * 100 + j[0]",
             "1477",
         ),
         (
@@ -507,8 +507,8 @@ fn a_handler_uses_what_is_around_it_and_can_fill_a_table() {
             6,
         ),
         (
-            "let mut v = [1, 2]; let w = v; handle grow(mut v) + Log.note(1) with Log { note(x) => w.len() }",
-            6,
+            "let mut v = [1, 2]; let w = v.clone(); handle grow(mut v) + Log.note(1) with Log { note(x) => w.len() }",
+            5,
         ),
         (
             "let mut v = [1, 2]; let g = |x| v.len() + x; handle grow(mut v) + Log.note(1) with Log { note(x) => g(x) }",
@@ -589,7 +589,7 @@ fn an_element_does_not_leave_its_container() {
         "",
         &[
             (
-                "let l = lists(); let d = [0]; let v = if true { let m = l; m.get_or(1, d) } else { l.get_or(2, d) }; v[1] * 10 + l.len()",
+                "let l = lists(); let d = [0]; let v = if true { l.get_or(1, d) } else { l.get_or(2, d) }; v[1] * 10 + l.len()",
                 81,
             ),
             (

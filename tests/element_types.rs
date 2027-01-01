@@ -206,11 +206,11 @@ fn a_literal_has_the_type_of_its_place_on_every_engine() {
                 21,
             ),
             (
-                "let n: u64 = 7; if signed([n, -2]) == 5 { 1 } else { 0 }",
+                "let n: u64 = 7; if signed([I64.from_bits(n), -2]) == 5 { 1 } else { 0 }",
                 1,
             ),
             (
-                "let n: u64 = 7; let v: Vec<i64> = [n, -2]; if v[0] + v[1] == 5 { 1 } else { 0 }",
+                "let n: u64 = 7; let v: Vec<i64> = [I64.from_bits(n), -2]; if v[0] + v[1] == 5 { 1 } else { 0 }",
                 1,
             ),
             ("let v = [new P { x: 1 }, new P { x: 7 }]; v[1].x", 7),

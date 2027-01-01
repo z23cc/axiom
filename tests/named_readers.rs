@@ -73,14 +73,14 @@ fn a_table_can_hold_another_handle_to_the_same_rows() {
 #[test]
 fn a_reader_can_outlive_a_slot_an_iteration_or_a_temporary() {
     for body in [
-        "let v = rows(); let mut a = v; let x = v.get(0); a.set(0, [1]); x.len()",
+        "let v = rows(); let mut a = take v; let x = a.get(0); a.set(0, [1]); x.len()",
         "let mut v = rows(); let x = v[0]; replace(mut v); x.len()",
         "let mut v = rows(); let x = v[0]; v = [[2]]; x.len()",
         "let x = rows().get(0); x.len()",
         "let mut v = rows(); let mut saved = Vec.new();
-         for x in v { saved = x; } v.set(0, [1]); saved.len()",
+         for x in v { saved = x.clone(); } v.set(0, [1]); saved.len()",
         "let mut v = rows(); let x = v.get(0); let mut saved = Vec.new();
-         if x.len() > 1 { saved = x; } v.set(0, [1]); saved.len()",
+         if x.len() > 1 { saved = x.clone(); } v.set(0, [1]); saved.len()",
         "let mut v = rows(); let x = v[0]; let size = |i| x.len() + i; v.set(0, [1]); size(0)",
     ] {
         let source = format!(

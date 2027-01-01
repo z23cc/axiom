@@ -65,7 +65,7 @@ const FORMS: &[(&str, u64)] = &[
         756,
     ),
     (
-        "let v = made(4); let w = v; reuse(); all(w) * 10 + k(v[2])",
+        "let v = made(4); let w = take v; reuse(); all(w) * 10 + k(w[2])",
         62,
     ),
     // Literals, arguments and results.
@@ -286,19 +286,19 @@ fn main() -> u64 uses { Mem } {
 }
 
 #[test]
-fn vector_row_ownership_through_aliases() {
+fn vector_row_ownership_after_a_move() {
     let source = BAGS.to_owned()
         + "struct Outer { inner: Bag }
 fn outer(x: u64) -> Outer { new Outer { inner: bag(x) } }
 fn snapshot_and_alias() -> u64 {
     let mut v = [outer(1), outer(2)];
-    let w = v;
+    let mut w = take v;
     let mut s = 0;
-    for b in v {
-        if s == 0 { v[1] = outer(4); }
+    for b in w {
+        if s == 0 { w[1] = outer(4); }
         s = s * 10 + b.inner.row.get(1);
     }
-    v.set(0, outer(6));
+    w.set(0, outer(6));
     s * 100 + w[0].inner.row.get(1) * 10 + w[1].inner.row.get(1)
 }
 fn main() -> u64 uses { Mem } {
@@ -311,14 +311,13 @@ fn main() -> u64 uses { Mem } {
 }
 
 #[test]
-fn vector_row_ownership_when_a_later_argument_replaces_an_aliased_element() {
+fn vector_row_ownership_when_a_later_argument_replaces_the_element() {
     let source = BAGS.to_owned()
         + "fn replace(mut v: Vec<Bag>) -> u64 { v.set(0, bag(4)); 2 }
 fn read(b: Bag, t: u64) -> u64 { b.row.get(1) * 10 + t }
 fn run() -> u64 {
     let mut v = [bag(1)];
-    let w = v;
-    read(w[0], replace(mut v))
+    read(v[0], replace(mut v))
 }
 fn main() -> u64 uses { Mem } {
     let before = Mem.live_allocs();

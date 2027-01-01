@@ -102,7 +102,7 @@ fn a_vector_used_in_the_following_iteration_keeps_its_storage() {
                     let mut v = Vec.new();
                     v.push(k);
                     total = total * 10 + prev.get(0);
-                    prev = v;
+                    prev = take v;
                 }
                 total = total * 10 + prev.get(0);
             }

@@ -115,10 +115,10 @@ fn arena_memory_cannot_be_kept_in_an_older_value() {
             "let mut v = [\"1\"]; arena { v.set(0, f\"{6}\"); } v.len()",
             "in 'v'",
         ),
-        // Another name for the same container.
+        // The container is still older than the arena under its new name.
         (
             "",
-            "let mut v = Vec<str>.new(); arena { let mut w = v; w.push(f\"{6}\"); } v.len()",
+            "let mut v = Vec<str>.new(); arena { let mut w = take v; w.push(f\"{6}\"); } 1",
             "in 'w'",
         ),
         (
@@ -443,22 +443,22 @@ fn automatic(source: &str) -> usize {
 
 #[test]
 fn an_automatic_arena_does_not_free_what_an_older_value_keeps() {
-    let fns = "fn put(mut v: Vec<str>, i: u64) { let mut w = v; w.push(f\"{i + 40}\"); }
-         fn put_all(mut v: Vec<str>, i: u64) -> u64 { let mut m = Map<u64, u64>.new(); m.set(i, 40); let mut w = v; w.push(f\"{m.get(i) + i}\"); w.len() }
+    let fns = "fn put(mut v: Vec<str>, i: u64) { v.push(f\"{i + 40}\"); }
+         fn put_all(mut v: Vec<str>, i: u64) -> u64 { let mut m = Map<u64, u64>.new(); m.set(i, 40); v.push(f\"{m.get(i) + i}\"); v.len() }
          fn add(mut v: Vec<str>, s: str) -> u64 { v.push(s); 1 }
          fn each(n: u64, mut v: Vec<str>) -> u64 { let f = |x| add(mut v, f\"{x + 40}\"); let mut t = 0; for i in 0..n { let s = f\"{i}\"; t = t + f(Str.to_u64(s)); } t }\n";
     let cases = [
-        // `w` is another name for the container.
+        // `w` has the container for a part of each round.
         (
-            "let mut v = [\"12\", \"13\"]; for i in 0..3 { let mut w = v; w[0] = f\"{i + 40}\"; } junk(); Str.to_u64(v.get(0))",
+            "let mut v = [\"12\", \"13\"]; for i in 0..3 { let mut w = take v; w[0] = f\"{i + 40}\"; v = take w; } junk(); Str.to_u64(v.get(0))",
             42,
         ),
         (
-            "let mut v = [\"12\", \"13\"]; for i in 0..3 { let mut w = v; w.push(f\"{i + 40}\"); } junk(); Str.to_u64(v.get(2))",
+            "let mut v = [\"12\", \"13\"]; for i in 0..3 { let mut w = take v; w.push(f\"{i + 40}\"); v = take w; } junk(); Str.to_u64(v.get(2))",
             40,
         ),
         (
-            "let mut m = Map<u64, str>.new(); for i in 0..3 { let mut w = m; w.set(1, f\"{i + 40}\"); } junk(); Str.to_u64(m.get(1))",
+            "let mut m = Map<u64, str>.new(); for i in 0..3 { let mut w = take m; w.set(1, f\"{i + 40}\"); m = take w; } junk(); Str.to_u64(m.get(1))",
             42,
         ),
         (
@@ -509,11 +509,11 @@ fn a_loop_that_only_keeps_numbers_has_an_automatic_arena() {
             7,
         ),
         (
-            "let w = words; let s = Str.trim(w.get(1)); n = n + Str.to_u64(s);",
+            "let w = words.clone(); let s = Str.trim(w.get(1)); n = n + Str.to_u64(s);",
             10,
         ),
         (
-            "let mut v: Vec<str> = Vec.new(); v.push(f\"{i}\"); let mut w = v; w.push(\"5\"); n = n + v.len();",
+            "let mut v: Vec<str> = Vec.new(); v.push(f\"{i}\"); let mut w = take v; w.push(\"5\"); n = n + w.len();",
             10,
         ),
         (
