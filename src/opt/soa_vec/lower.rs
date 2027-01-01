@@ -487,8 +487,8 @@ impl<'p> Lowering<'p> {
         }
     }
 
-    /// `method` on the vector `id`, or None if no vector of structs has it. Only `get` and `len`
-    /// give a value.
+    /// `method` on the vector `id`, or None if no vector of structs has it. Only `get`, `pop`
+    /// and `len` give a value.
     fn vector_method(
         &mut self,
         id: VectorId,
@@ -515,6 +515,26 @@ impl<'p> Lowering<'p> {
                 let fields = self.fields(id, value, out, is_quiet);
                 self.set(id, index, fields, span, out);
                 Expr::UnitLit(span)
+            }
+            // `Vec.pop` of the library calls it, if there is an element.
+            ("pop", None, None, None) => {
+                let len = method_call(&self.vectors[id].columns[0], "len", Vec::new(), span);
+                let last = Expr::Binary {
+                    op: BinOp::Sub,
+                    lhs: Box::new(len),
+                    rhs: Box::new(Expr::IntLit(1, span)),
+                    span,
+                };
+                let value = self.read_struct(id, last, true, span);
+                let name = self.fresh("popped");
+                let ty = TypeExpr::Named(self.vectors[id].layout.struct_name.clone());
+                out.push(bind(&name, Some(ty), value, span));
+                for column in &self.vectors[id].columns {
+                    let expr = method_call(column, "pop", Vec::new(), span);
+                    out.push(Stmt::ExprStmt { expr, span });
+                }
+                self.changed(id, Change::Replaced);
+                Expr::Var(name, span)
             }
             ("reserve", Some(mut capacity), None, None) => {
                 self.expr(&mut capacity);

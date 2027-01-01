@@ -241,6 +241,24 @@ impl LlvmCodegen<'_> {
                         .ok()?;
                         dst
                     }
+                    SsaOp::IntToBool(v) => {
+                        let v = values.get(v)?.clone();
+                        let word = self.box_ty_to_i64(&v.reg, &v.ty, body);
+                        let dst = self.tmp();
+                        writeln!(body, "  {dst} = icmp ne i64 {word}, 0").ok()?;
+                        dst
+                    }
+                    SsaOp::Load { ptr, .. } => {
+                        let dst = self.tmp();
+                        writeln!(
+                            body,
+                            "  {dst} = load {}, ptr {}",
+                            self.llvm_ty(&ty),
+                            reg(ptr)?
+                        )
+                        .ok()?;
+                        dst
+                    }
                     SsaOp::Assert { cond, fault } if values.get(cond)?.ty == TypeExpr::Bool => {
                         self.emit_assert(reg(cond)?, *fault, body);
                         "0".into()
@@ -1051,8 +1069,9 @@ impl LlvmCodegen<'_> {
             }
             SsaOp::IntToBool(v) => {
                 let x = get(v)?;
+                let word = self.box_ty_to_i64(&x.reg, &x.ty, ir);
                 let out = self.tmp();
-                ir.push_str(&format!("  {out} = icmp ne i64 {}, 0\n", x.reg));
+                ir.push_str(&format!("  {out} = icmp ne i64 {word}, 0\n"));
                 Ok(out)
             }
             SsaOp::ByteToBool(v) => {

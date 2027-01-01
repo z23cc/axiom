@@ -2630,12 +2630,12 @@ typedef struct {
     uint8_t owns_vals; // Each value is a packet of `ax_map_packet`, or 0 in a removed entry.
 } AxMap;
 
-// The direct JITs load these fields in emit_map_get and map_probe.
+// The direct JITs load these fields in map_probe.
 _Static_assert(offsetof(AxMap, ctrl) == 0 && offsetof(AxMap, entries) == 8 &&
                offsetof(AxMap, cap) == 32 && offsetof(AxMap, slots) == 40 &&
                sizeof(AxMapEntry) == 16 && offsetof(AxMapEntry, key) == 0 &&
                offsetof(AxMapEntry, val) == 8,
-               "Update the inline Map.get probes for the new table layout");
+               "Update the inline map probes for the new table layout");
 
 typedef struct {
     uint64_t hash;
@@ -2936,6 +2936,10 @@ void axiom_map_set(void* mp, uint64_t key, uint64_t val) {
     if (mp) ax_map_put((AxMap*)mp, ax_map_word(key), val, 0);
 }
 
+// The place of the value, or NULL. It holds until the map changes.
+void* axiom_map_at(void* mp, uint64_t key) { return ax_map_at((AxMap*)mp, ax_map_word(key), 0); }
+
+// Only programs of the bootstrap compiler call `get` and `has`.
 uint64_t axiom_map_get(void* mp, uint64_t key) {
     const uint64_t* val = ax_map_at((AxMap*)mp, ax_map_word(key), 0);
     return val ? *val : 0;
@@ -3006,6 +3010,8 @@ void* axiom_smap_clone(void* mp) {
 void axiom_smap_set(void* mp, const char* key, uint64_t val) {
     if (mp) ax_map_put((AxMap*)mp, ax_smap_key(key), val, 1);
 }
+
+void* axiom_smap_at(void* mp, const char* key) { return ax_map_at((AxMap*)mp, ax_smap_key(key), 1); }
 
 uint64_t axiom_smap_get(void* mp, const char* key) {
     const uint64_t* val = ax_map_at((AxMap*)mp, ax_smap_key(key), 1);

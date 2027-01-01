@@ -81,6 +81,7 @@ impl SsaFn {
                 s.dce_removed,
             )
         };
+        self.reuse_map_lookups();
         for _round in 0..2 {
             let before = progress(&self.stats);
             self.run_sccp();
@@ -110,6 +111,51 @@ impl SsaFn {
                 break;
             }
             self.modified = true;
+        }
+    }
+
+    /// `if m.has(k) { m[k] }` looks `k` up once. An entry keeps its place until something can change
+    /// a map.
+    fn reuse_map_lookups(&mut self) {
+        type Places = BTreeMap<(ValueId, ValueId), ValueId>;
+        let is_lookup = |op: &SsaOp| {
+            matches!(op, SsaOp::RuntimeCall { callee, .. }
+                if matches!(callee.as_str(), "axiom_map_at" | "axiom_smap_at"))
+        };
+        let insts = self.blocks.iter().flat_map(|bb| &bb.insts);
+        if insts.filter(|inst| is_lookup(&inst.op)).count() < 2 {
+            return;
+        }
+        let mut ends: Vec<Option<Places>> = vec![None; self.blocks.len()];
+        for id in self.compute_rpo() {
+            let bb = &mut self.blocks[id];
+            // What all ways into the block have found. The end of a loop is not known yet.
+            let mut ways = bb.preds.iter().map(|&pred| ends[pred].as_ref());
+            let mut places = ways.next().flatten().cloned().unwrap_or_default();
+            for way in ways {
+                places.retain(|key, place| way.and_then(|way| way.get(key)) == Some(place));
+            }
+            for inst in &mut bb.insts {
+                match &inst.op {
+                    SsaOp::RuntimeCall { args, .. } if is_lookup(&inst.op) => {
+                        let key = (args[0].1, args[1].1);
+                        if let Some(&place) = places.get(&key) {
+                            inst.op = SsaOp::Copy(place);
+                        } else {
+                            places.insert(key, inst.id);
+                        }
+                    }
+                    // A store writes to a slot or to a value, and moves no entry.
+                    SsaOp::Load { .. }
+                    | SsaOp::Store { .. }
+                    | SsaOp::Alloca(_)
+                    | SsaOp::FieldAddr { .. }
+                    | SsaOp::Assert { .. } => {}
+                    op if op.is_pure() => {}
+                    _ => places.clear(),
+                }
+            }
+            ends[id] = Some(places);
         }
     }
 

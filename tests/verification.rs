@@ -30,6 +30,7 @@ mod loop_sums;
 mod loops;
 mod map_lookup_proofs;
 mod octagon;
+mod option_read_proofs;
 mod order_induction;
 mod partition_execution;
 mod partition_inference;

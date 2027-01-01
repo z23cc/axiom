@@ -529,10 +529,35 @@ impl Checker<'_> {
             if !held.is_empty() {
                 let id = self.new_var(ty.clone(), false, false, false).binding_id;
                 self.lend_temporary(id, held);
-                operand.temporary = Some((id, fmt::format_expr(value)));
+                operand.temporary = Some((id, self.element_source(value, env)));
             }
         }
         operand
+    }
+
+    /// The source of `value`, with `v[i]` for a checked read of an element, which is a `get` here.
+    fn element_source(&self, value: &Expr, env: &BTreeMap<String, VarInfo>) -> String {
+        let (owner, args) = match value {
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } if method == "get" => (receiver.clone(), args),
+            Expr::MethodCallExpr {
+                receiver,
+                method,
+                args,
+                ..
+            } if method == "get" => (self.element_source(receiver, env), args),
+            _ => return fmt::format_expr(value),
+        };
+        match args.as_slice() {
+            [key] if matches!(self.owner(value, env), Owner::Container) => {
+                format!("{owner}[{}]", fmt::format_expr(&key.expr))
+            }
+            _ => fmt::format_expr(value),
+        }
     }
 
     pub(super) fn operand_roots(

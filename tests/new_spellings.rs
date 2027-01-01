@@ -17,11 +17,7 @@ fn assert_new(what: &str, code: &str) {
     } else {
         format!("module part\n{code}")
     };
-    let mut new = respell(&text).unwrap_or_else(|e| panic!("{what}: {e:?}\n{text}"));
-    // `w[1]` in a closure, where the type of `w` is not known, could be a read of a map.
-    if !text.contains("Map") {
-        new.left.retain(|left| left.code != "SYNTAX_MAP_GET");
-    }
+    let new = respell(&text).unwrap_or_else(|e| panic!("{what}: {e:?}\n{text}"));
     assert!(
         new.applied.is_empty() && new.left.is_empty(),
         "{what}: {:?} {:?}\n{text}",
@@ -169,19 +165,19 @@ fn lower(v: Vec<u64>, ids: Vec<u64>, key: u64) -> u64
         (
             "scan",
             scan,
-            scan.replace("v[i] > v[best]", "v.get(i) > v.get(best)"),
+            scan.replace("r < v.len()", "r < v.view().len()"),
         ),
         (
             "partition",
             partition,
-            partition.replace("v[ids[mid]]", "v.get(ids.get(mid))"),
+            partition.replace("r <= ids.len()", "r <= ids.view().len()"),
         ),
     ] {
         let report = infer_specs_source(new).unwrap();
         assert_eq!(report.proven_after, 1, "{name}");
         assert_new(name, &report.annotated_source);
         let refused = infer_specs_source(&old).unwrap_err();
-        assert!(refused.contains("SYNTAX_INDEX_GET"), "{name}: {refused}");
+        assert!(refused.contains("SYNTAX_VIEW"), "{name}: {refused}");
         assert_eq!(respell(&old).unwrap().text, new, "{name}");
     }
 }

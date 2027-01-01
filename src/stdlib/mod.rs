@@ -92,6 +92,16 @@ fn auto_modules() -> &'static BTreeMap<&'static str, Module> {
                     panic!("invalid embedded stdlib module {name}: {}", e.message)
                 });
                 stamp_stdlib_origin(&mut std_mod, name, true);
+                if name == "std_result" {
+                    // `Vec.pop` itself removes the element.
+                    for item in &mut std_mod.items {
+                        if let Item::Fn(f) = item
+                            && f.name == "__axiom_vec_pop"
+                        {
+                            shorthand::unmark_option_reads(&mut f.body);
+                        }
+                    }
+                }
                 m.insert(name, std_mod);
             }
         }
@@ -863,8 +873,13 @@ fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
                 out.insert(format!(".{helper}"));
             }
         }
+        if let Some(method) = option_read(method) {
+            out.insert("Option".into());
+            out.insert(NEEDS_DESUGAR.into());
+            out.insert(format!(".{method}"));
+        }
         match method.as_str() {
-            "get_opt" | "find_opt" | "find_byte_opt" => {
+            "find_opt" | "find_byte_opt" => {
                 out.insert("Option".into());
                 out.insert(format!(".{method}"));
             }

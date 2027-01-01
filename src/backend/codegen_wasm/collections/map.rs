@@ -369,11 +369,11 @@ pub(super) fn emit_set(find: u32, grow: u32, copy: Option<u32>, keys: Keys) -> V
     a.finish(&[VAL_I32; 7])
 }
 
-/// `get`, `has` or `remove`: `(map: i64, key: i64) -> (result)`, the value or whether the map had
-/// the key. The result is 0 if it did not. `free` is for the text of a key that goes away.
+/// `at` or `remove`: `(map: i64, key: i64) -> (result)`, the address of the value or whether the map
+/// had the key. The result is 0 if it did not. `free` is for the text of a key that goes away.
 pub(super) fn emit_lookup(helper: RtHelper, find: u32, free: Option<u32>, keys: Keys) -> Vec<u8> {
     let mut a = WasmAsm::new();
-    let wide = !matches!(helper, RtHelper::MapHas | RtHelper::MapRemove);
+    let wide = helper != RtHelper::MapRemove;
     // locals: 2=entry, 3=map
     a.local_get(0);
     a.local_get(1);
@@ -381,14 +381,16 @@ pub(super) fn emit_lookup(helper: RtHelper, find: u32, free: Option<u32>, keys: 
     a.call(find);
     a.local_tee(2);
     match helper {
-        RtHelper::MapGet | RtHelper::SMapGet => {
+        RtHelper::MapAt | RtHelper::SMapAt => {
             a.i32_eqz();
             a.if_void();
             a.i64_const(0);
             a.ret();
             a.end();
             a.local_get(2);
-            a.i64_load(VALUE);
+            a.i32_const(VALUE as i32);
+            a.i32_add();
+            a.i64_extend_i32_u();
             return a.finish(&[VAL_I32]);
         }
         RtHelper::MapRemove | RtHelper::SMapRemove => {

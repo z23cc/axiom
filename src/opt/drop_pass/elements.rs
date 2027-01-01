@@ -481,8 +481,9 @@ pub(super) fn template(source: &str, name: &str) -> FnDef {
         Item::Fn(f) if f.name == name => Some(f),
         _ => None,
     });
-    fns.next()
-        .expect("the source has a function for each action")
+    let mut f = (fns.next()).expect("the source has a function for each action");
+    crate::opt::shorthand::unmark_option_reads(&mut f.body);
+    f
 }
 
 /// Fills in the drop of each `was`, which has the type `elem`. It is a container if no function

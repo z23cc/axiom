@@ -1,6 +1,6 @@
 //! What the value before a method call or an index holds, by the place of the expression.
 //!
-//! `fix --syntax` needs it, because `v.get(i)` has one new spelling for a list and one for a map. Only
+//! `fix --syntax` needs it, because `x.get_opt(i)` is an old spelling only for a list and a map. Only
 //! the expressions of a `parser::Reading` have a place here: their spans have no line.
 
 use super::*;
@@ -16,8 +16,7 @@ pub(crate) type Sites = BTreeMap<Site, Option<Holds>>;
 pub(crate) enum Holds {
     /// Elements of this type.
     List(String),
-    /// Values with this zero value, if their type has one.
-    Map(Option<&'static str>),
+    Map,
     /// The new map in a place of this type.
     NewMap(String),
     Other,
@@ -86,14 +85,8 @@ impl Desugar<'_> {
         let TypeExpr::Named(name) = &ty else {
             return Some(Holds::Other);
         };
-        if let Some((_, value)) = parse_map_kv_tys(name) {
-            return Some(Holds::Map(match types.resolve(&value) {
-                TypeExpr::U64 | TypeExpr::I64 => Some("0"),
-                TypeExpr::F64 => Some("0.0"),
-                TypeExpr::Bool => Some("false"),
-                TypeExpr::Str => Some("\"\""),
-                _ => None,
-            }));
+        if parse_map_kv_tys(name).is_some() {
+            return Some(Holds::Map);
         }
         Some(match vec_elem_ty(name) {
             Some(elem) => Holds::List(type_source(&elem)),

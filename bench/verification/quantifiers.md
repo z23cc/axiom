@@ -32,7 +32,7 @@ fn query(v: Vec<u64>, x: u64) -> bool
 
 The reverse direction uses `Vec<u64>`, `get` and a different binder.
 Absence is equivalent to all elements differing from x. An arbitrary
-in-bounds k with `v.get(k) == x` witnesses both existential membership
+in-bounds k with `v[k] == x` witnesses both existential membership
 and `contains`. No fixed length or witness position is assumed.
 
 The adjacency case instantiates an orderedness assumption at k.
@@ -77,7 +77,7 @@ A proof requires clean diagnostics, no holes, the expected symbol,
 exit 0. A refutation requires exit 2, `PROOF_FAILED`, an undischarged
 obligation and a postcondition violation. A fallback requires exit 2 and
 matching `FALLBACK_SIM` verdicts. Two plain controls compare `v[k]` with
-`v.get(k)` at a valid index. Equality must prove and inequality must fail.
+`v[k]` at a valid index. Equality must prove and inequality must fail.
 
 The default mode permits unsupported verification of a target only as
 `unresolved_valid` or `unresolved_invalid`. The strict mode also fails on

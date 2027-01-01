@@ -22,7 +22,7 @@ fn main() -> u64 {
         next[1] = new Node { n: i, next: head };
         head = take next;
     }
-    head.get(1).n
+    head[1].n
 }";
 const OPTION: &str = "struct Node { n: u64, next: Option<Vec<Node>> }
 fn main() -> u64 {
@@ -85,7 +85,7 @@ fn a_tree_gives_all_of_its_memory_back() {
             let t = tree(5);
             let m = mutual(5);
             let r = rows(5);
-            t[0].n + m[0].a.get(5).n + r[0][1].n
+            t[0].n + m[0].a[5].n + r[0][1].n
         }
         fn main() -> u64 uses { Mem } {
             let before = Mem.live_allocs();

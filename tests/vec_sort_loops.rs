@@ -74,8 +74,12 @@ fn optimized(source: &str) -> SsaFn {
     let mut module = parse_module(&format!("module vectors\n{source}")).unwrap();
     link_referenced_stdlib(&mut module);
     specialize_module(&mut module);
-    let mut ssa = lower_and_optimize_module(&module);
-    let f = ssa.functions.pop().expect("loop lowered to SSA");
+    let ssa = lower_and_optimize_module(&module);
+    // The functions of the library are in the module, too.
+    let mut functions = ssa.functions.into_iter();
+    let f = functions
+        .find(|f| source.trim_start().starts_with(&format!("fn {}(", f.name)))
+        .expect("loop lowered to SSA");
     f.verify_ssa().unwrap();
     f
 }
@@ -139,8 +143,8 @@ fn shrinking_through_an_alias_keeps_the_length_and_read_check_in_the_loop() {
                 let mut i: u64 = 1;
                 let mut s: u64 = 0;
                 while i < v.len() {{
-                    other.pop();
-                    s = s +% v.get(i);
+                    let gone = other.pop();
+                    s = s +% v[i];
                     i = i + 2;
                 }}
                 s
@@ -174,7 +178,7 @@ fn shrinking_through_an_alias_keeps_the_length_and_read_check_in_the_loop() {
 
 #[test]
 fn checked_pivot_proves_partition_reads_and_writes_through_loop_exit() {
-    let f = partition("lo + 1 < hi", "let pivot: u64 = v.get(bound);", "", 1);
+    let f = partition("lo + 1 < hi", "let pivot: u64 = v[bound];", "", 1);
     assert_eq!(
         partition_reads(&f),
         [false, true, true, true],
@@ -196,13 +200,13 @@ fn checked_pivot_proves_partition_reads_and_writes_through_loop_exit() {
 #[test]
 fn partition_needs_a_dominating_pivot_and_stable_length() {
     for (pivot, resize) in [
-        ("let pivot: u64 = v.get(bound);", "v.pop();"),
+        ("let pivot: u64 = v[bound];", "let gone = v.pop();"),
         (
-            "let pivot: u64 = v.get(bound); let mut other = w;",
-            "other.pop();",
+            "let pivot: u64 = v[bound]; let mut other = w;",
+            "let gone = other.pop();",
         ),
         (
-            "let mut pivot: u64 = 0; if choose { pivot = v.get(bound); }",
+            "let mut pivot: u64 = 0; if choose { pivot = v[bound]; }",
             "",
         ),
     ] {
@@ -213,7 +217,7 @@ fn partition_needs_a_dominating_pivot_and_stable_length() {
 
 #[test]
 fn partition_index_that_can_overtake_the_scan_stays_checked() {
-    let f = partition("lo + 1 < hi", "let pivot: u64 = v.get(bound);", "", 2);
+    let f = partition("lo + 1 < hi", "let pivot: u64 = v[bound];", "", 2);
     // Only the scan at j can still use the pivot bound.
     assert!(
         matches!(partition_reads(&f).as_slice(), [false, _, false, false]),
@@ -225,7 +229,7 @@ fn partition_index_that_can_overtake_the_scan_stays_checked() {
 #[test]
 fn zero_trip_partition_keeps_the_exit_read_checked_without_an_initial_bound() {
     // The pivot can be valid while lo is already past the end of v.
-    let f = partition("choose", "let pivot: u64 = v.get(bound);", "", 1);
+    let f = partition("choose", "let pivot: u64 = v[bound];", "", 1);
     let exit = f
         .blocks
         .iter()
@@ -257,16 +261,16 @@ fn partition(guard: &str, pivot: &str, resize: &str, step: u64) -> SsaFn {
                 let mut j: u64 = lo;
                 while j < bound {{
                     {resize}
-                    let x: u64 = v.get(j);
+                    let x: u64 = v[j];
                     if x < pivot {{
-                        let y: u64 = v.get(i);
+                        let y: u64 = v[i];
                         v.set(i, x);
                         v.set(j, y);
                         i += {step};
                     }}
                     j = j + 1;
                 }}
-                let last: u64 = v.get(i);
+                let last: u64 = v[i];
                 v.set(i, pivot);
                 v.set(bound, last);
             }}

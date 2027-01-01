@@ -18,7 +18,7 @@ fn word_methods_preserve_elements() {
             _ => format!("{x} == {value}"),
         };
         let (x_lo, x_hi) = (is("x", lo), is("x", hi));
-        let popped = is("v.pop()", hi);
+        let popped = is(&format!("v.pop().unwrap_or({lo})"), hi);
         let (v12, v13, v0) = (is("v[12]", lo), is("v[13]", hi), is("v[0]", hi));
         let (w0, w1) = (is("w[0]", lo), is("w[1]", hi));
         let body = format!(
@@ -80,8 +80,8 @@ fn signed_loops_and_tails_keep_the_sign() {
         ("let v: Vec<i64> = [I64.MAX, 1]; if v.wrapping_sum() == I64.MIN { 1 } else { 0 }",1),
         ("let v = [-7, 3]; let flags: Vec<bool> = v.map(|x| x < 0);
           if flags[0] && !flags[1] && v.find(|x| x < 0) == -7 && v.find(|x| x == 0) == -1 { 1 } else { 0 }",1),
-        ("let mut v: Vec<bool> = []; if v.pop() { 0 } else { 1 }",1),
-        ("let mut v: Vec<i64> = []; if v.pop() == 0 && v.wrapping_sum() == 0 { 1 } else { 0 }",1),
+        ("let mut v: Vec<bool> = []; if v.pop().is_none() { 1 } else { 0 }",1),
+        ("let mut v: Vec<i64> = []; if v.pop().is_none() && v.wrapping_sum() == 0 { 1 } else { 0 }",1),
         ("let v = [2, 3]; if v.find(|x| x == 3) == 3 && v.wrapping_sum() == 5 { 1 } else { 0 }",1),
     ]);
 }
@@ -128,7 +128,7 @@ fn signed_vector_reads_compile_with_empty_branches_and_narrow_elements() {
 fn no_unsigned_proof_for_negative_values() {
     for expr in [
         "v.wrapping_sum() > 0",
-        "v.pop() < 0",
+        "v.pop().unwrap_or(1) < 0",
         "v.filter(|x| x < 0).count() == 0",
         "v.map(|x| x).sum() > 0",
         "v[0] == 3",

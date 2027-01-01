@@ -1,0 +1,185 @@
+//! The methods of a list and a map that give an `Option`, see `OPTION_READS`.
+
+use super::*;
+
+/// The index or the key of a read. A program cannot write this name.
+const AT: &str = "$at";
+
+/// Whether `e` names something that is stored, and can run twice.
+fn is_place(e: &Expr) -> bool {
+    match e {
+        Expr::Var(..) => true,
+        Expr::FieldAccess { expr, .. } => is_place(expr),
+        Expr::TableIndex { key, .. } => stable_operand(key),
+        Expr::MethodCall { method, args, .. } if method == "get" => {
+            args.iter().all(|arg| stable_operand(&arg.expr))
+        }
+        Expr::MethodCallExpr {
+            receiver,
+            method,
+            args,
+            ..
+        } if method == "get" => {
+            is_place(receiver) && args.iter().all(|arg| stable_operand(&arg.expr))
+        }
+        _ => false,
+    }
+}
+
+/// Lets `get` and `pop` in `b`, which the compiler wrote as a source, be its own operations.
+pub(crate) fn unmark_option_reads(b: &mut Block) {
+    fn in_expr(e: &mut Expr) {
+        if let Expr::MethodCall { method, .. } | Expr::MethodCallExpr { method, .. } = e
+            && let Some(plain) = option_read(method)
+        {
+            *method = plain.into();
+        }
+        each_part(e, &mut in_part);
+    }
+    fn in_part(part: Part<'_>) {
+        match part {
+            Part::Expr(e) => in_expr(e),
+            Part::Block(b) => unmark_option_reads(b),
+        }
+    }
+    for stmt in &mut b.stmts {
+        each_stmt_part(stmt, &mut in_part);
+    }
+    if let Some(tail) = &mut b.tail {
+        in_expr(tail);
+    }
+}
+
+impl Desugar<'_> {
+    /// Takes the mark from `method`, a name of `OPTION_READS`, if its receiver is known to be no
+    /// list and no map. The type of it is `owner`.
+    pub(super) fn settle_option_read(&self, method: &mut String, owner: Option<&TypeExpr>) {
+        let Some((plain, owner)) = option_read(method).zip(owner) else {
+            return;
+        };
+        let owner = self.decls.types.resolve(&self.known(owner)).clone();
+        if let TypeExpr::Named(name) = self.decls.place_ty(&owner)
+            && self
+                .decls
+                .methods
+                .contains_key(&(base_name(&name).into(), plain.into()))
+        {
+            *method = plain.into();
+        }
+    }
+
+    /// Replaces the call `e` of a method in `OPTION_READS` on a receiver of the type `owner`, if the
+    /// type of the elements depends on a parameter of the `impl`. `generic_fns`, which replaces the
+    /// other calls, runs before the copies of an `impl` exist.
+    pub(super) fn option_read_in_impl(
+        &mut self,
+        e: &mut Expr,
+        owner: &TypeExpr,
+    ) -> Option<TypeExpr> {
+        if self.impl_params.is_empty() {
+            return None;
+        }
+        let (Expr::MethodCall { method, .. } | Expr::MethodCallExpr { method, .. }) = &*e else {
+            return None;
+        };
+        let plain = option_read(method)?;
+        let owner = self.decls.types.resolve(&self.known(owner)).clone();
+        let TypeExpr::Named(name) = &owner else {
+            return None;
+        };
+        let (is_map, held) = match parse_map_kv_tys(name) {
+            Some((_, value)) => (true, value),
+            None => (false, vec_elem_ty(name)?),
+        };
+        let params = self.impl_params.iter();
+        let other = params
+            .map(|param| (param.clone(), TypeExpr::Unit))
+            .collect();
+        // A program with an `Option` of its own does not have the function.
+        let helper = format!("__axiom_{}_{plain}", if is_map { "map" } else { "vec" });
+        if subst_type_expr(&owner, &other) == owner || !self.decls.fns.contains_key(&helper) {
+            return None;
+        }
+        let span = e.span();
+        if let Expr::MethodCallExpr { receiver, .. } = &*e
+            && !is_place(receiver)
+        {
+            return None;
+        }
+        let (receiver, args) = match std::mem::replace(e, Expr::UnitLit(span)) {
+            Expr::MethodCall { receiver, args, .. } => (Expr::Var(receiver, span), args),
+            Expr::MethodCallExpr { receiver, args, .. } => (*receiver, args),
+            _ => unreachable!(),
+        };
+        let call = |method: &str, args: Vec<Expr>| {
+            let (method, args) = (method.into(), args.into_iter().map(CallArg::read).collect());
+            match &receiver {
+                Expr::Var(name, _) => Expr::MethodCall {
+                    receiver: name.clone(),
+                    method,
+                    args,
+                    span,
+                },
+                receiver => Expr::MethodCallExpr {
+                    receiver: Box::new(receiver.clone()),
+                    method,
+                    args,
+                    span,
+                },
+            }
+        };
+        let compare = |op, lhs, rhs| Expr::Binary {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+            span,
+        };
+        let block = |tail| Block {
+            stmts: Vec::new(),
+            tail: Some(Box::new(tail)),
+            span,
+        };
+        let mut before = Vec::new();
+        let (there, value) = match args.into_iter().next() {
+            Some(arg) => {
+                let mut at = arg.expr;
+                if !stable_operand(&at) {
+                    let at = std::mem::replace(&mut at, Expr::Var(AT.into(), span));
+                    before.push(let_stmt(AT, None, at, span));
+                }
+                let there = if is_map {
+                    call("has", vec![at.clone()])
+                } else {
+                    compare(BinOp::Lt, at.clone(), call("len", Vec::new()))
+                };
+                (there, call("get", vec![at]))
+            }
+            None => {
+                let len = call("len", Vec::new());
+                let there = compare(BinOp::Gt, len, Expr::IntLit(0, span));
+                (there, call("pop", Vec::new()))
+            }
+        };
+        let some = Expr::Call {
+            callee: "Some".into(),
+            args: vec![CallArg::read(value)],
+            span,
+        };
+        let choose = |cond, then_blk| Expr::IfExpr {
+            cond: Box::new(cond),
+            then_blk,
+            else_blk: block(Expr::Var("None".into(), span)),
+            span,
+        };
+        *e = choose(there, block(some));
+        if !before.is_empty() {
+            let value = std::mem::replace(e, Expr::UnitLit(span));
+            let mut with_index = block(value);
+            with_index.stmts = before;
+            *e = choose(Expr::BoolLit(true, span), with_index);
+        }
+        let option = TypeExpr::Named(format!("Option<{}>", held.display()));
+        self.expr(e, Some(&option));
+        Some(option)
+    }
+}

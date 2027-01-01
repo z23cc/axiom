@@ -132,7 +132,7 @@ fn each_element_of_a_literal_fits_into_the_vector_of_its_place() {
         ),
         (
             "Vec<str>",
-            "match new E.A { w: [5] } { E.A as a => a.w.get(0).len(), _ => 0 }",
+            "match new E.A { w: [5] } { E.A as a => a.w[0].len(), _ => 0 }",
         ),
         (
             "Vec<str>",
@@ -408,7 +408,7 @@ fn an_element_has_the_type_that_the_program_declares() {
             "1",
         ),
         (format!("{byte_map} let w = m[1]; w[0]"), "44"),
-        (format!("{byte_map} let w = m.get(1); w[0]"), "44"),
+        (format!("{byte_map} let w = m[1]; w[0]"), "44"),
         (format!("{byte_map} let w = m.get_or(1, [7]); w[0]"), "44"),
         (
             format!("{byte_map} let w = m.get_or(2, [298 + 1]); w[0]"),
@@ -430,13 +430,12 @@ fn an_element_has_the_type_that_the_program_declares() {
     }
     for (body, value) in [
         (
-            "let mut m = Map<u64, Vec<u8>>.new(); m[1] = [299 + 1]; let w = m.get(1); w[0]"
-                .to_string(),
+            "let mut m = Map<u64, Vec<u8>>.new(); m[1] = [299 + 1]; let w = m[1]; w[0]".to_string(),
             "44",
         ),
         (
             format!(
-                "let mut m = Map<u64, Vec<i64>>.new(); m[1] = [-4]; let w = m.get(1); {}",
+                "let mut m = Map<u64, Vec<i64>>.new(); m[1] = [-4]; let w = m[1]; {}",
                 below("w[0]")
             ),
             "1",

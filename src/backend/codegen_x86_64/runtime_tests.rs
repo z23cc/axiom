@@ -5,7 +5,10 @@ use crate::parser::parse_module;
 /// Checks the code of one function. It calls the built-in operations themselves, which the methods of
 /// a program become.
 fn check_object(function: &str, symbols: &[&str], instructions: &[&[u8]]) {
-    let module = parse_module(&format!("module probe\n{function}")).unwrap();
+    let mut module = parse_module(&format!("module probe\n{function}")).unwrap();
+    if let Item::Fn(f) = &mut module.items[0] {
+        crate::opt::shorthand::unmark_option_reads(&mut f.body);
+    }
     let Item::Fn(f) = &module.items[0] else {
         panic!("expected a function");
     };
@@ -58,7 +61,7 @@ const PMOVMSKB: &[u8] = &[0x66, 0x0f, 0xd7, 0xc8];
 fn map_get_checks_the_full_key_and_keeps_the_runtime_fallback() {
     check_object(
         "fn lookup(m: Map<u64, u64>, k: u64) -> u64 { m.get(k) }",
-        &["axiom_map_get"],
+        &["axiom_map_at"],
         &[PCMPEQB, PMOVMSKB, &[0x48, 0x39, 0x32], CALL_REL32], // cmp [rdx], rsi
     );
 }

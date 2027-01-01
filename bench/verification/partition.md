@@ -52,7 +52,7 @@ though 9 appears before that boundary.
 The ascending lower control keeps the original rank and adds
 
 ```axiom
-invariant { lo <= hi, hi <= v.len(), lo == 0 || v.get(lo - 1) < key, hi == v.len() || v.get(hi) >= key }
+invariant { lo <= hi, hi <= v.len(), lo == 0 || v[lo - 1] < key, hi == v.len() || v[hi] >= key }
 ```
 
 Initially both element checks are guarded. While the interval is nonempty,

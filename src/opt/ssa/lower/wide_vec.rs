@@ -80,8 +80,9 @@ impl FullLowerCtx<'_, '_> {
                 let op = BinOp::Div;
                 Ok(self.emit_ty(TypeExpr::U64, SsaOp::BinOp { op, lhs, rhs }, span))
             }
-            // The drop pass takes the last value off a work list, which is not empty.
-            ("__pop", []) => {
+            // The drop pass takes the last value off a work list, and `Vec.pop` of the library the
+            // last element off a vector. Both look first whether there is one.
+            ("__pop" | "pop", []) => {
                 let len = self.lower_wide_vec_method((h, vec, elem), "len", &[], span)?;
                 let one = self.emit_ty(TypeExpr::U64, SsaOp::ConstInt(1), span);
                 let last = SsaOp::BinOp {

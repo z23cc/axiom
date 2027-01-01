@@ -313,9 +313,9 @@ impl MinHeap {
         /// assert(heap.pop().is_none());
         /// ```
     pub fn pop(mut self) -> Option<u64> {
-        if self.data.len() == 0 { return None; }
+        let last = self.data.pop()?;
+        if self.data.len() == 0 { return Some(last); }
         let root = self.data[0];
-        let last = self.data.pop();
         let n = self.data.len();
         let mut i: u64 = 0;
         while i < n / 2 {
@@ -330,7 +330,7 @@ impl MinHeap {
             self.data[i] = x;
             i = child;
         }
-        if n > 0 { self.data[i] = last; }
+        self.data[i] = last;
         Some(root)
     }
 }

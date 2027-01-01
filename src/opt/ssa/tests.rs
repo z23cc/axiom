@@ -186,8 +186,9 @@ fn reentered_fill_requires_a_clear_on_every_entry_for_direct_stores() {
     }
 }
 
-fn lower_vec_sum(source: &str) -> SsaFn {
+fn lower_first(source: &str) -> SsaFn {
     let mut module = parse_module(source).unwrap();
+    crate::mono::specialize_module(&mut module);
     crate::opt::drop_pass::insert_deterministic_drops(&mut module);
     let Item::Fn(f) = &module.items[0] else {
         panic!("expected function")
@@ -231,7 +232,7 @@ fn fuse_vec_sum_accumulates_the_stored_value_from_zero_on_each_fill() {
         include_str!("../../../bench/performance/mod_fill.ax"),
         reused,
     ] {
-        let mut ssa = lower_vec_sum(source);
+        let mut ssa = lower_first(source);
         let (index, element) = instructions(&ssa)
             .find_map(|i| match i.op {
                 SsaOp::VecSet {
@@ -341,7 +342,7 @@ fn fuse_vec_sum_rejects_unproven_fills_and_other_vector_uses() {
         (7, "v.push(i);", "v.wrapping_sum()"),
         (8, "if i != 3 { v.push(i); }", "v.wrapping_sum()"),
         (8, "v.push(i);", "v.set(0, 42); v.wrapping_sum()"),
-        (8, "v.push(i);", "v.wrapping_sum() +% v.get(0)"),
+        (8, "v.push(i);", "v.wrapping_sum() +% v[0]"),
         (8, "v.push(i);", "v.wrapping_sum() +% v.len()"),
         (8, "v.push(i);", "v.wrapping_sum() +% v.wrapping_sum()"),
         (
@@ -350,7 +351,7 @@ fn fuse_vec_sum_rejects_unproven_fills_and_other_vector_uses() {
             "let s = v.wrapping_sum(); let alias = v; s +% observe(alias)",
         ),
     ] {
-        let mut ssa = lower_vec_sum(&format!(
+        let mut ssa = lower_first(&format!(
             "module rejected
             fn fill() -> u64 {{
                 let mut v = Vec.with_capacity({capacity});
@@ -666,7 +667,7 @@ fn affine_kernels_keep_the_right_lanes_and_scale_the_offset() {
         (
             "let mut acc = 7;
              for i in 0..v.len() {
-                 let x = v.get(i);
+                 let x = v[i];
                  if x < 8 {} else { acc = acc +% (x *% 5 +% 2); }
              }
              acc",
@@ -744,7 +745,7 @@ fn affine_reductions_require_safe_integer_sums_and_independent_elements() {
                 let mut n = v.len();
                 let mut acc = 7;
                 let mut i = 0;
-                while i < n {{ let x = v.get(i); {body} i = i + 1; }}
+                while i < n {{ let x = v[i]; {body} i = i + 1; }}
                 acc
             }}"
         );
@@ -852,6 +853,37 @@ fn hoisting_rewrites_both_sums_when_one_seeds_the_next() {
         ssa.verify_ssa().unwrap();
         for r in reductions.values() {
             assert_eq!(ssa.blocks[r.header].phis.len(), 3);
+        }
+    }
+}
+
+#[test]
+fn a_key_is_looked_up_again_only_after_a_change() {
+    for (body, lookups) in [
+        ("m.get_or(k, 5)", 1),
+        ("m[k]", 1),
+        ("if m.has(k) { m[k] } else { 0 }", 1),
+        ("let a = m.get_or(k, 5); let b = m.get_or(k, 6); a +% b", 1),
+        ("if m.has(k) { m.remove(k); } m.get_or(k, 0)", 2),
+        ("let a = m.get_or(k, 5); m[k +% 1] = 2; a +% m[k]", 2),
+        ("m.get_or(k, 0) +% m.get_or(k +% 1, 0)", 2),
+    ] {
+        for key in ["u64", "str"] {
+            let body = if key == "str" {
+                body.replace("k +% 1", "\"b\"")
+            } else {
+                body.to_owned()
+            };
+            let source = format!(
+                "module m fn f(n: u64, k: {key}) -> u64 {{ let mut m = Map<{key}, u64>.new(); m[k] = n; {body} }}"
+            );
+            let mut ssa = lower_first(&source);
+            ssa.run_full_ssa_pipeline();
+            ssa.verify_ssa().unwrap();
+            let found = instructions(&ssa)
+                .filter(|i| matches!(&i.op, SsaOp::RuntimeCall { callee, .. } if callee.ends_with("map_at")))
+                .count();
+            assert_eq!(found, lookups, "{source}\n{}", ssa.dump());
         }
     }
 }

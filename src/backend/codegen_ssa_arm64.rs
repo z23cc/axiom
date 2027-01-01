@@ -14,6 +14,7 @@
 //!     compare-branch fusion (`CMP/FCMP + B.cond`), and 4× hardware loop unrolling.
 
 use crate::ast::{BinOp, UnaryOp};
+use crate::opt::concurrent::CTX;
 use crate::opt::ssa::{BlockId, SsaFn, SsaInst, SsaOp, SsaType, Terminator, ValueId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -61,6 +62,7 @@ fn is_scalar_or_vec_ssa_ty(ty: &SsaType, allow_jit_rt: bool) -> bool {
                 ty,
                 SsaType::Ptr(n)
                     if n == "Vec"
+                        || n == CTX
                         || n == "Vec<f64>"
                         || n == "StrBuf"
                         || n == "str"
@@ -131,6 +133,8 @@ pub fn is_ssa_direct_arm64_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> 
                 | SsaOp::UnaryOp { .. }
                 | SsaOp::Select { .. }
                 | SsaOp::Assert { .. }
+                | SsaOp::IntToBool(_)
+                | SsaOp::Load { .. }
                 | SsaOp::Crc32Byte { .. } => {}
                 SsaOp::RuntimeCall { args, .. }
                     if allow_jit_rt
@@ -190,8 +194,8 @@ pub fn emit_ssa_fn_arm64_obj(ssa: &SsaFn) -> Option<SsaArm64Code> {
 }
 
 // AxMap and ax_swiss_hash_u64 in axiom_core.c. Probe the mirrored first
-// group only. Keep X0/X1 intact for the runtime on misses or tag collisions.
-fn emit_map_get(words: &mut Vec<u32>, fallback: u64) {
+// group only. Keep X0/X1 intact for the runtime on a group with no empty byte or a tag collision.
+pub(crate) fn map_probe(words: &mut Vec<u32>) -> usize {
     let null = words.len();
     words.push(0);
     words.push(enc_ldr_x_uoff(4, 0, 4)); // cap
@@ -207,9 +211,9 @@ fn emit_map_get(words: &mut Vec<u32>, fallback: u64) {
     words.push(0x9240_18a5); // AND X5, X5, #127
     words.push(0x3ce6_6840); // LDR Q0, [X2, X6]
     words.push(0x4e01_0ca1); // DUP V1.16B, W5
-    words.push(0x6e21_8c00); // CMEQ V0.16B, V0.16B, V1.16B
-    words.push(0x0f0c_8400); // SHRN V0.8B, V0.8H, #4 (four bits per match)
-    words.push(enc_fmov_x_from_d(7, 0));
+    words.push(0x6e21_8c01); // CMEQ V1.16B, V0.16B, V1.16B
+    words.push(0x0f0c_8421); // SHRN V1.8B, V1.8H, #4 (four bits per match)
+    words.push(enc_fmov_x_from_d(7, 1));
     let miss = words.len();
     words.push(0);
     words.push(0xdac0_00e7); // RBIT X7, X7
@@ -226,16 +230,29 @@ fn emit_map_get(words: &mut Vec<u32>, fallback: u64) {
     words.push(enc_cmp_reg(2, 1));
     let collision = words.len();
     words.push(0);
-    words.push(enc_ldr_x_uoff(0, 3, 1));
+    words.push(enc_add_imm(0, 3, 8)); // the value
     let hit = words.len();
     words.push(0);
+    // No key has the tag, and an empty byte ends the search.
+    words[miss] = enc_cbz(7, miss, words.len());
+    words.push(0x4f04_e401); // MOVI V1.16B, #AX_CTRL_EMPTY
+    words.push(0x6e21_8c00); // CMEQ V0.16B, V0.16B, V1.16B
+    words.push(0x0f0c_8400); // SHRN V0.8B, V0.8H, #4
+    words.push(enc_fmov_x_from_d(7, 0));
+    let full = words.len();
+    words.push(0);
+    words.push(enc_mov_reg(0, 31));
+    words.push(enc_b(words.len(), hit));
     let slow = words.len();
-    emit_imm64_reg(words, 16, fallback);
-    words.push(enc_blr(16));
+    words[full] = enc_cbz(7, full, slow);
     words[null] = enc_cbz(0, null, slow);
     words[empty] = enc_cbz(4, empty, slow);
-    words[miss] = enc_cbz(7, miss, slow);
     words[collision] = enc_b_cond(collision, slow, COND_NE);
+    hit
+}
+
+/// Ends the call for the other cases that follows a `map_probe`.
+pub(crate) fn map_hit(words: &mut [u32], hit: usize) {
     words[hit] = enc_b(hit, words.len());
 }
 
@@ -1002,12 +1019,7 @@ fn emit_ssa_fn_arm64_inner(
                 words[j_null] = enc_cbz(15, j_null, done);
                 words[j_done] = enc_b(j_done, done);
             }
-            SsaOp::RuntimeCall { callee, args }
-                if !obj_reloc
-                    && callee == "axiom_map_get"
-                    && args.len() == 2
-                    && matches!(inst.ty, SsaType::U64 | SsaType::I64) =>
-            {
+            SsaOp::RuntimeCall { callee, args } if callee == "axiom_map_at" && args.len() == 2 => {
                 for (rd, (_, value)) in args.iter().enumerate() {
                     let rd = rd as u32;
                     let src = mat_gpr(words, *value, rd)?;
@@ -1015,8 +1027,9 @@ fn emit_ssa_fn_arm64_inner(
                         words.push(enc_mov_reg(rd, src));
                     }
                 }
-                let (addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(callee)?;
-                emit_map_get(words, addr);
+                let hit = map_probe(words);
+                emit_rt_call(words, ext_call_patches, callee)?;
+                map_hit(words, hit);
                 if let Some(dst) = dst_opt {
                     store_gpr(words, dst, 0);
                 }
@@ -1099,6 +1112,29 @@ fn emit_ssa_fn_arm64_inner(
                         words.push(enc_csel(rd, rt, re, cc));
                         store_gpr(words, dst, rd);
                     }
+                }
+            }
+            SsaOp::IntToBool(v) => {
+                if let Some(dst) = dst_opt {
+                    let rn = mat_gpr(words, *v, 15)?;
+                    words.push(enc_cmp_imm(rn, 0));
+                    let rd = match dst {
+                        PhysLoc::Gpr(r) => r,
+                        _ => 15,
+                    };
+                    words.push(enc_cset(rd, COND_NE));
+                    store_gpr(words, dst, rd);
+                }
+            }
+            SsaOp::Load { ptr, .. } => {
+                if let Some(dst) = dst_opt {
+                    let rn = mat_gpr(words, *ptr, 15)?;
+                    let rd = match dst {
+                        PhysLoc::Gpr(r) => r,
+                        _ => 15,
+                    };
+                    words.push(enc_ldr_x_uoff(rd, rn, 0));
+                    store_gpr(words, dst, rd);
                 }
             }
             SsaOp::Assert { cond, fault } => {

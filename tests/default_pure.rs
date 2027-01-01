@@ -39,7 +39,7 @@ fn a_borrow_stays_read_only_through_other_names_and_elements() {
     for items in [
         "fn f(v: Vec<Vec<u64>>) { v[0].push(1); }",
         "fn grow(mut x: Vec<u64>) { x.push(1); } fn f(v: Vec<Vec<u64>>) { grow(mut v[0]); }",
-        "fn f(m: Map<u64, Vec<u64>>) { let mut w = m.get(1); w.push(1); }",
+        "fn f(m: Map<u64, Vec<u64>>) { let mut w = m[1]; w.push(1); }",
         "fn f(m: Map<u64, Vec<u64>>, d: Vec<u64>) { let mut w = m.get_or(1, d); w.push(1); }",
         "fn f(d: Vec<u64>) { let m = Map<u64, Vec<u64>>.new(); let mut w = m.get_or(1, d); w.push(1); }",
         "fn f(t: Tensor) { let mut w = t; w.set(0, 0, 5.0); }",
@@ -180,7 +180,7 @@ fn an_argument_cannot_change_what_an_argument_before_it_lends() {
         "keep(mut n, inc(mut n))",
         "p.count(mut n, inc(mut n))",
         "push(mut v, push(mut v, 7))",
-        "push(mut v, v.pop())",
+        "push(mut v, v.pop().unwrap_or(0))",
         "put(mut p, put(mut p, 2))",
         "put(mut p, p.put(2))",
         "add(mut p.a, inc(mut p.a))",

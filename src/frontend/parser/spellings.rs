@@ -35,12 +35,10 @@ rules! { false
     BOOL_COMPARE "SYNTAX_BOOL_COMPARE" "write `b` for `b == true`, and `!b` for `b == false`";
     BOOL_MATCH "SYNTAX_BOOL_MATCH" "write an `if` for a `match` of a `bool`";
     COMPOUND_ASSIGN "SYNTAX_COMPOUND_ASSIGN" "write `x += y` for `x = x + y`";
-    INDEX_GET "SYNTAX_INDEX_GET" "write `v[i]` for `v.get(i)`";
+    GET_OPT "SYNTAX_GET_OPT" "write `get` for `get_opt`";
     INDEX_SET "SYNTAX_INDEX_SET" "write `v[i] = x` for `v.set(i, x)`";
     LIST_NEW "SYNTAX_LIST_NEW" "write `[]` for a new `Vec`, with a type on the variable";
     LIST_TYPE "SYNTAX_LIST_TYPE" "write the type of the elements: `Vec<str>.with_capacity(n)`";
-    MAP_COMPOUND "SYNTAX_MAP_COMPOUND" "say what a missing key counts as: `m[k] = m.get_or(k, 0) + x` for `m[k] += x`";
-    MAP_GET "SYNTAX_MAP_GET" "say what a missing key gives: `m.get_or(k, 0)`";
     MAP_NEW "SYNTAX_MAP_NEW" "write the key and the value type: `Map<str, u64>.new()`";
     OPTION_PATTERN "SYNTAX_OPTION_PATTERN" "write `Some(x)`, `None`, `Ok(x)` and `Err(e)` without the type in a pattern";
     OPTION_VALUE "SYNTAX_OPTION_VALUE" "write `Some(x)`, `None`, `Ok(x)` and `Err(e)` for a value";
@@ -50,7 +48,7 @@ rules! { false
     TEXT_EQ "SYNTAX_TEXT_EQ" "write `a == b` for `Str.eq(a, b)`";
     TEXT_FIND_BYTE "SYNTAX_TEXT_FIND_BYTE" "write `s.find_byte(b, from)`, which gives an `Option`";
     TEXT_METHOD "SYNTAX_TEXT_METHOD" "call the method of the text";
-    TEXT_RANGE "SYNTAX_TEXT_RANGE" "write `s.slice_eq(a, b, t)` or `s.slices_eq(a, b, c, d)` with the ends of the parts, not their lengths";
+    TEXT_RANGE "SYNTAX_TEXT_RANGE" "write `s.slice_eq(a, b, t)` or `s.slices_eq(a, b, c, d)` with the ends of the parts, such as `n +% len`, not their lengths";
     UNIT_VALUE "SYNTAX_UNIT_VALUE" "no `()` at the end of a function without a result";
     VIEW "SYNTAX_VIEW" "no `view()` to read an element";
 }
@@ -92,16 +90,12 @@ pub struct Spelling {
 /// Parts of a text with their new text, in order.
 pub(crate) type Edits = Vec<(Range<usize>, String)>;
 
-/// The value of a missing key, in the new text of an edit.
-const ZERO: &str = "\0";
 /// The type of the elements of a new list, or of a new map, in the new text of an edit.
 const ELEMENT: &str = "\u{1}";
 
 /// The value for which an old spelling is one.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Want {
-    List,
-    Map,
     ListOrMap,
     NotMap,
     /// Nothing. Only the type of the elements is open.
@@ -160,19 +154,12 @@ impl Reading {
     /// The old spellings in `src`, which is the text of this. `sites` has the types of a module that
     /// `self.module` is a part of.
     pub fn spellings(&self, src: &str, sites: &Sites) -> Vec<Spelling> {
-        let mut by_hand = None;
         let mut found: Vec<Spelling> = (self.notes.iter())
             .filter_map(|note| {
                 let (edits, is_known) = match &note.site {
                     Some((at, want)) => {
                         let site = sites.get(&(self.file, at.start, at.end));
-                        let found = note.settle(*want, site)?;
-                        // `x.get(i)` has a note for a list and one for a map.
-                        if found.1 || by_hand.replace(at) != Some(at) {
-                            found
-                        } else {
-                            return None;
-                        }
+                        note.settle(*want, site)?
                     }
                     None => (note.edits.clone(), true),
                 };
@@ -233,12 +220,9 @@ impl Note {
             // No code of the program, or an array.
             (_, None) => return None,
             (_, Some(None)) => (self.edits.clone(), false),
-            (Want::List | Want::ListOrMap | Want::NotMap, Some(Some(Holds::List(_))))
-            | (Want::ListOrMap, Some(Some(Holds::Map(_))))
+            (Want::ListOrMap | Want::NotMap, Some(Some(Holds::List(_))))
+            | (Want::ListOrMap, Some(Some(Holds::Map)))
             | (Want::NotMap, Some(Some(Holds::Other))) => (self.edits.clone(), true),
-            (Want::Map, Some(Some(Holds::Map(zero)))) => {
-                (fill(ZERO, zero.unwrap_or_default()), zero.is_some())
-            }
             _ => return None,
         })
     }

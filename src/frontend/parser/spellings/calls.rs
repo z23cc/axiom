@@ -126,50 +126,18 @@ impl Parser {
                 }
                 self.container_read(&call, method, args);
             }
-            Expr::TableIndex { .. } | Expr::MethodCallExpr { .. } => {
-                let close = self.pos - 1;
-                let Some(open) = self.opening(close) else {
-                    return;
-                };
-                let edits = vec![
-                    (self.start(open)..self.end(open), ".get_or(".into()),
-                    (self.start(close)..self.end(close), format!(", {ZERO})")),
-                ];
-                let site = self.start(first)..self.end(close);
-                self.note(MAP_GET, edits).at(site, Want::Map);
-            }
             _ => {}
         }
     }
 
-    /// The `[` of the `]` at token `close`.
-    pub(super) fn opening(&self, close: usize) -> Option<usize> {
-        let mut depth = 0;
-        (0..=close).rev().find(|&at| {
-            match self.tokens[at].kind {
-                TokenKind::RBracket => depth += 1,
-                TokenKind::LBracket => depth -= 1,
-                _ => {}
-            }
-            depth == 0
-        })
-    }
-
     fn container_read(&mut self, call: &Call, method: &str, args: &[CallArg]) {
-        let (("get", [_]), [arg]) = ((method, args), call.args.as_slice()) else {
+        if method != "get_opt" || args.len() != 1 {
             return;
-        };
+        }
         let site = self.start(call.first)..self.end(call.close);
-        let after = self.end(arg.1)..self.end(call.close);
-        let dot = call.open - 2;
-        let edits = vec![
-            (self.start(dot)..self.end(call.open), "[".into()),
-            (after.clone(), "]".into()),
-        ];
-        self.note(INDEX_GET, edits).at(site.clone(), Want::List);
-        let name = self.start(dot + 1)..self.end(dot + 1);
-        let edits = vec![(name, "get_or".into()), (after, format!(", {ZERO})"))];
-        self.note(MAP_GET, edits).at(site, Want::Map);
+        let name = self.start(call.open - 1)..self.end(call.open - 1);
+        self.note(GET_OPT, vec![(name, "get".into())])
+            .at(site, Want::ListOrMap);
     }
 
     /// Notes the statement `v.set(i, x);` that starts with token `first`. Its `;` is the last token.

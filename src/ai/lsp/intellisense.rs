@@ -26,7 +26,7 @@ fn builtin_signature(op: &builtins::Op, receiver: &str) -> String {
         receiver,
         op.name,
         op.params.join(", "),
-        fmt::type_source(&op.result(receiver))
+        fmt::type_source(&op.source_result(receiver))
     )
 }
 

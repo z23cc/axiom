@@ -293,7 +293,8 @@ impl Draft<'_> {
 
     /// What has to stay the same about the program `text`.
     fn facts(&self, text: &str) -> Option<Facts> {
-        let module = parse_module(text).ok()?;
+        // `get_opt` is no method any more, so a program with it has errors that its new name ends.
+        let module = parse_module(&text.replace(".get_opt(", ".get(")).ok()?;
         Some(match self.workspace {
             Some((ws, name)) => Facts::of(&ws.merged_with(&[(name, &module)].into())),
             None => Facts::of(&module),

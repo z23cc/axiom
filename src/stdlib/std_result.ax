@@ -28,7 +28,7 @@ impl<T> Option<T> {
     ///
     /// ```axiom
     /// let scores = [12, 15];
-    /// assert(scores.get_opt(2).is_none());
+    /// assert(scores.get(2).is_none());
     /// ```
     pub fn is_none(self) -> bool {
         match self {
@@ -121,7 +121,7 @@ pub fn __axiom_option_map<T, U>(input: Option<T>, step: fn(T) -> U) -> Option<U>
 /// ```axiom
 /// let index: Option<u64> = Some(2);
 /// let scores = [12, 15];
-/// let score = index.and_then(|i| scores.get_opt(i));
+/// let score = index.and_then(|i| scores.get(i));
 /// assert(score.is_none());
 /// ```
 pub fn __axiom_option_and_then<T, U>(input: Option<T>, step: fn(T) -> Option<U>) -> Option<U> {
@@ -177,18 +177,35 @@ pub fn __axiom_result_map_err<T, E, F>(input: Result<T, E>, step: fn(E) -> F) ->
     }
 }
 
-/// Implements `get_opt` for indexed collections. Returns `None` for an out-of-bounds index.
+/// Implements `Vec.get`. Returns the element at an index, or `None` for an out-of-bounds index.
 ///
 /// ```axiom
 /// let scores = [12, 15];
-/// assert_eq(scores.get_opt(1).unwrap_or(0), 15);
-/// assert(scores.get_opt(scores.len()).is_none());
+/// assert_eq(scores.get(1).unwrap_or(0), 15);
+/// assert(scores.get(scores.len()).is_none());
 /// ```
-pub fn __axiom_vec_get_opt<C, T>(items: C, index: u64) -> Option<T> {
+pub fn __axiom_vec_get<C, T>(items: C, index: u64) -> Option<T> {
     if index < items.len() {
         Some(items[index])
     } else {
         None
+    }
+}
+
+/// Implements `Vec.pop`. Removes the last element and returns it, or returns `None` if there is none.
+///
+/// ```axiom
+/// let mut scores = [12, 15];
+/// assert_eq(scores.pop().unwrap_or(0), 15);
+/// assert_eq(scores.len(), 1);
+/// scores.clear();
+/// assert(scores.pop().is_none());
+/// ```
+pub fn __axiom_vec_pop<C, T>(mut items: C) -> Option<T> {
+    if items.len() == 0 {
+        None
+    } else {
+        Some(items.pop())
     }
 }
 
@@ -209,15 +226,15 @@ pub fn __axiom_vec_find_opt<C, T>(items: C, predicate: fn(T) -> bool) -> Option<
     None
 }
 
-/// Implements `Map.get_opt`. Returns the value for a present key or `None` for a missing key.
+/// Implements `Map.get`. Returns the value for a present key or `None` for a missing key.
 ///
 /// ```axiom
 /// let mut stock = Map<u64, u64>.new();
 /// stock[7] = 0;
-/// assert_eq(stock.get_opt(7).unwrap_or(99), 0);
-/// assert(stock.get_opt(8).is_none());
+/// assert_eq(stock.get(7).unwrap_or(99), 0);
+/// assert(stock.get(8).is_none());
 /// ```
-pub fn __axiom_map_get_opt<K, V>(items: Map<K, V>, key: K) -> Option<V> {
+pub fn __axiom_map_get<K, V>(items: Map<K, V>, key: K) -> Option<V> {
     if items.has(key) {
         Some(items[key])
     } else {

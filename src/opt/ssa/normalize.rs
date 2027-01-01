@@ -80,11 +80,15 @@ pub(super) fn is_map(n: &str) -> bool {
     matches!(n, "Map" | "Map<u64,u64>")
 }
 
+/// `m[k]`, which stops if `m` does not have `k`. Like `MAP_HAS`, it is no function of the runtime.
+pub(super) const MAP_READ: &str = "map_read";
+pub(super) const MAP_HAS: &str = "map_has";
+
 pub(super) fn runtime_ret_ty(symbol: &str) -> SsaType {
     match symbol {
         "axiom_map_new" => SsaType::Ptr("Map".into()),
         "axiom_map_set" | "axiom_map_drop" => SsaType::Unit,
-        "axiom_map_has" | "axiom_map_remove" => SsaType::Bool,
+        "axiom_map_remove" => SsaType::Bool,
         _ => SsaType::U64,
     }
 }
@@ -466,10 +470,10 @@ impl Normalize<'_> {
                     ("Clock", "now_ms", 0) => "axiom_time_now_ms",
                     ("Clock", "now_ns", 0) => "axiom_time_now_ns",
                     (n, "new", 0) if is_map(n) => "axiom_map_new",
-                    (_, "get", 1) if instance => "axiom_map_get",
+                    (_, "get", 1) if instance => MAP_READ,
                     (_, "set", 2) if instance => "axiom_map_set",
                     (_, "len", 0) if instance => "axiom_map_len",
-                    (_, "has", 1) if instance => "axiom_map_has",
+                    (_, "has", 1) if instance => MAP_HAS,
                     (_, "remove", 1) if instance => "axiom_map_remove",
                     (_, "__drop", 0) if instance => "axiom_map_drop",
                     _ if env.contains_key(receiver) => return None,
@@ -520,7 +524,7 @@ mod tests {
     use crate::backend::{codegen_arm64, codegen_llvm, codegen_x86_64};
     #[test]
     fn aggregate_calls_and_runtime_use_all_three_ssa_emitters() {
-        let module = crate::stdlib::parse_linked(
+        let mut module = crate::stdlib::parse_linked(
             r#"module ssa_abi
 struct Pair { x: u64, y: u64, }
 enum Maybe { None, Some { val: u64 }, }
@@ -530,8 +534,8 @@ fn unwrap(m: Maybe) -> u64 {
 }
 fn lookup(n: u64) -> u64 {
     let mut m = Map<u64, u64>.new();
-    m.set(7, n);
-    let a = m.get(7);
+    m[7] = n;
+    let a = m[7];
     if m.has(7) { return a + 1; }
     0
 }
@@ -553,10 +557,11 @@ fn main() -> u64 {
             "insertvalue %ts.Maybe",
             "phi i64",
             "call void @axiom_map_set",
-            "call i8 @axiom_map_has",
+            "call ptr @axiom_map_at",
         ] {
             assert!(ir.contains(op), "missing {op}");
         }
+        crate::mono::specialize_module(&mut module);
         let lookup = module
             .items
             .iter()

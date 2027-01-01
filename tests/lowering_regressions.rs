@@ -1393,7 +1393,7 @@ struct HolderVec { v: Vec<u64>, n: u64 }
 struct GenBox<T> { v: T }
 
 fn mkv(i: u64) -> Vec<u64> { let mut v: Vec<u64> = []; v.push(i); v }
-fn look(m: Map<u64, Vec<u64>>, k: u64) -> u64 { let a = m.get(k); a[0] }
+fn look(m: Map<u64, Vec<u64>>, k: u64) -> u64 { let a = m[k]; a[0] }
 fn mk_doc(i: u64) -> JsonDoc { Json.parse("{}") }
 fn mk_hv(i: u64) -> HolderVec { let mut v: Vec<u64> = []; v.push(i); new HolderVec { v, n: i } }
 fn hv_n(h: HolderVec) -> u64 { h.n }
@@ -1444,14 +1444,14 @@ fn main() -> u64 uses { Console, Mem, Task } {
 
     let mut mv2 = Map<u64, Vec<u64>>.new();
     mv2[1] = mkv(8);
-    let a2 = mv2.get(1);
+    let a2 = mv2[1];
     let _b2 = mkv(9);
     let c2 = a2[0];
 
     let mut mj = Map<u64, JsonDoc>.new();
     let d1 = Json.parse("{\"x\":1}");
     mj[1] = d1;
-    let d2 = mj.get(1);
+    let d2 = mj[1];
     let c3 = d2.len();
 
     // Review A P0 #3: stdlib & drop-glue calls must not be DCE'd as pure
@@ -1717,7 +1717,7 @@ fn r2_rejects_spawn_sanitize_uaf_match_bind_dup_and_stdlib_hijack() {
                 let ch = Channel<u64>.new();
                 let mut m = Map<u64, u64>.new();
                 m[0] = 7;
-                spawn { ch.send(sanitize(m.get(0))); }
+                spawn { ch.send(sanitize(m[0])); }
                 ch.recv()
             }"#,
             "CONCURRENT_SHARED_OWNED_HANDLE",
@@ -1945,7 +1945,7 @@ fn r3_spawn_for_bounds_diverging_match_types_and_container_provenance() {
             r#"module t
             fn mkv(i: u64) -> Vec<u64> { let mut v: Vec<u64> = []; v.push(i); v }
             fn f(m: Map<u64, Vec<u64>>, c: bool) -> u64 {
-                let a = if c { let t = m.get(1); t } else { mkv(2) };
+                let a = if c { let t = m[1]; t } else { mkv(2) };
                 a[0]
             }
             fn main() -> u64 { let mut m = Map<u64, Vec<u64>>.new(); m[1] = mkv(7); f(m, true) }"#,
@@ -1966,14 +1966,14 @@ fn r3_spawn_for_bounds_diverging_match_types_and_container_provenance() {
         ),
         (
             r#"module t
-            fn escape_map(m: Map<u64, Vec<u64>>) -> Vec<u64> { m.get(1) }
+            fn escape_map(m: Map<u64, Vec<u64>>) -> Vec<u64> { m[1] }
             fn main() -> u64 { 0 }"#,
             "MVS_BORROW_ESCAPE_RETURN",
         ),
         (
             r#"module t
             fn sinkv(take v: Vec<u64>) -> u64 { v[0] }
-            fn bad(m: Map<u64, Vec<u64>>) -> u64 { sinkv(take m.get(1)) }
+            fn bad(m: Map<u64, Vec<u64>>) -> u64 { sinkv(take m[1]) }
             fn main() -> u64 { 0 }"#,
             "MVS_MOVE_FROM_BORROW",
         ),
@@ -2023,7 +2023,7 @@ fn r3_spawn_for_bounds_diverging_match_types_and_container_provenance() {
         (
             r#"module t
             fn mkv(i: u64) -> Vec<u64> { let mut v: Vec<u64> = []; v.push(i); v }
-            fn f(m: Map<u64, Vec<u64>>) -> u64 { let ch = Channel<Vec<u64>>.new(); ch.send(m.get(1)); let r: Vec<u64> = ch.recv(); r[0] }
+            fn f(m: Map<u64, Vec<u64>>) -> u64 { let ch = Channel<Vec<u64>>.new(); ch.send(m[1]); let r: Vec<u64> = ch.recv(); r[0] }
             fn main() -> u64 { let mut m = Map<u64, Vec<u64>>.new(); m[1] = mkv(7); f(m) }"#,
             "MVS_MOVE_FROM_BORROW",
         ),
@@ -2171,11 +2171,11 @@ fn main() -> u64 uses { Console, Task } {
 module r3_arms
 fn mkv(i: u64) -> Vec<u64> { let mut v: Vec<u64> = []; v.push(i); v }
 fn peekv(v: Vec<u64>) -> u64 { v[0] }
-fn f_t3(m: Map<u64, Vec<u64>>, c: bool) -> u64 { let a = if c { m.get(1) } else { mkv(2) }; peekv(a) }
-fn f_t4(m: Map<u64, Vec<u64>>, c: bool) -> u64 { peekv(if c { m.get(1) } else { mkv(2) }) }
-fn f_c3(m: Map<u64, Vec<u64>>, c: bool) -> u64 { let a = if c { m.get(1) } else { m.get(1) }; peekv(a) }
-fn f_c4(m: Map<u64, Vec<u64>>) -> u64 { let a = if m.has(1) { m.get(1) } else { [] }; peekv(a) }
-fn f_b4(m: Map<u64, Vec<u64>>, k: u64) -> u64 { let a = match k { 0 => m.get(1), _ => mkv(2) }; peekv(a) }
+fn f_t3(m: Map<u64, Vec<u64>>, c: bool) -> u64 { let a = if c { m[1] } else { mkv(2) }; peekv(a) }
+fn f_t4(m: Map<u64, Vec<u64>>, c: bool) -> u64 { peekv(if c { m[1] } else { mkv(2) }) }
+fn f_c3(m: Map<u64, Vec<u64>>, c: bool) -> u64 { let a = if c { m[1] } else { m[1] }; peekv(a) }
+fn f_c4(m: Map<u64, Vec<u64>>) -> u64 { let a = if m.has(1) { m[1] } else { [] }; peekv(a) }
+fn f_b4(m: Map<u64, Vec<u64>>, k: u64) -> u64 { let a = match k { 0 => m[1], _ => mkv(2) }; peekv(a) }
 fn main() -> u64 uses { Console, Mem } {
     let mut m = Map<u64, Vec<u64>>.new();
     m[1] = mkv(7);
@@ -2187,7 +2187,7 @@ fn main() -> u64 uses { Console, Mem } {
     let mut r6: u64 = 0;
     let base = Mem.live_allocs();
     for i in 0..3 {
-        let a = if i > 0 { m.get(1) } else { mkv(2) };
+        let a = if i > 0 { m[1] } else { mkv(2) };
         r6 += peekv(a);
     }
     let r7 = f_t3(m, false) + f_t4(m, false) + f_b4(m, 1);

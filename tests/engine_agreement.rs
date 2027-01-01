@@ -933,7 +933,7 @@ fn a_vector_picked_by_an_if_is_one_of_the_two() {
              let mut s = 0;
              let mut i = 0;
              while i < a.len() {
-                 if i == 1 { let p = if c { b.pop() } else { a.pop() }; }
+                 if i == 1 { let p = if c { b.pop().unwrap_or(0) } else { a.pop().unwrap_or(0) }; }
                  s += a[i];
                  i += 1;
              }
@@ -2773,7 +2773,7 @@ fn an_if_waits_for_the_operands_on_its_left() {
         (
             "",
             "let mut v = [5, 6];
-             let s = v.pop() * 10 + if v.len() == 1 { v.push(7); 3 } else { 4 };
+             let s = v.pop().unwrap_or(0) * 10 + if v.len() == 1 { v.push(7); 3 } else { 4 };
              s * 10 + v.len()",
             632,
         ),
@@ -3248,7 +3248,7 @@ fn a_loop_over_a_vector_does_not_see_what_its_body_changes() {
         ),
         format!("{numbers} for x in v {{ let mut w = v.clone(); w[3] = 100; s += x; }} s"),
         "let mut s = 0; let mut m = Map<u64, Vec<u64>>.new(); m[0] = [1, 2, 3, 4];
-             let v = m.get(0); for x in v { let mut w = m.get(0); w[3] = 100; s += x; }
+             let v = m[0]; for x in v { let mut w = m[0]; w[3] = 100; s += x; }
              s"
         .to_string(),
         format!("{numbers} for x in v {{ s += x + set(mut v); }} s"),

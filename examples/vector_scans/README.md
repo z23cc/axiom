@@ -32,7 +32,7 @@ chosen index to be no later than any tied position. Changing the update
 from `>` to `>=` violates this obligation on repeated maxima.
 
 For `inversion`, the loop starts at one. Its lower bound protects
-`v.get(i - 1)`, and the prefix property excludes every earlier inversion.
+`v[i - 1]`, and the prefix property excludes every earlier inversion.
 This verifies the detector. It does not prove that a sorting routine
 preserves the input multiset.
 

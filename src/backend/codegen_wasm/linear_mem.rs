@@ -184,8 +184,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     "axiom_map_set" | "axiom_smap_set" | "axiom_map_packet"
                     | "axiom_smap_packet"
                         if args.len() == 3 => {}
-                    "axiom_map_get" | "axiom_map_has" | "axiom_map_remove" | "axiom_smap_get"
-                    | "axiom_smap_has" | "axiom_smap_remove"
+                    "axiom_map_at" | "axiom_map_remove" | "axiom_smap_at" | "axiom_smap_remove"
                         if args.len() == 2 => {}
                     "axiom_map_keys" | "axiom_map_values" | "axiom_smap_keys"
                     | "axiom_smap_values"

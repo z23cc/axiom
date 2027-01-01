@@ -22,10 +22,10 @@ fn a_lookup_with_a_default_agrees_with_every_change_of_the_map() {
             "m.get_or(k, 9)",
         ),
         (
-            "requires { m.has(k) } ensures |r| { r == m.get(k) }",
+            "requires { m.has(k) } ensures |r| { r == m[k] }",
             "m.get_or(k, 9)",
         ),
-        ("ensures |r| { r == m.get(k) }", "m.get_or(k, 0)"),
+        ("ensures |r| { !m.has(k) || r == m[k] }", "m.get_or(k, 0)"),
         (
             "ensures |r| { r == 9 }",
             "m.set(k, 7); m.remove(k); m.get_or(k, 9)",
@@ -70,7 +70,8 @@ fn a_wrong_contract_about_a_default_is_not_proven() {
             "requires { m.has(k) } ensures |r| { r == 9 }",
             "m.get_or(k, 9)",
         ),
-        ("ensures |r| { r == m.get(k) }", "m.get_or(k, 9)"),
+        ("ensures |r| { r == m[k] }", "m.get_or(k, 9)"),
+        ("ensures |r| { r == m[k] }", "m.get_or(k, 0)"),
         (
             "ensures |r| { r == 7 }",
             "m.set(k, 7); m.remove(k); m.get_or(k, 9)",

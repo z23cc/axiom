@@ -1016,7 +1016,12 @@ fn expr_at(e: &Expr, level: usize) -> String {
                 let text = receiver_at(&text.expr, level);
                 return format!("{text}.{method}({})", a[1..].join(", "));
             }
-            format!("{}.{}({})", generic_source(receiver), method, a.join(", "))
+            format!(
+                "{}.{}({})",
+                generic_source(receiver),
+                source_method(method),
+                a.join(", ")
+            )
         }
         Expr::MethodCallExpr {
             receiver,
@@ -1045,7 +1050,7 @@ fn expr_at(e: &Expr, level: usize) -> String {
             format!(
                 "{}.{}({})",
                 receiver_at(receiver, level),
-                method,
+                source_method(method),
                 a.join(", ")
             )
         }

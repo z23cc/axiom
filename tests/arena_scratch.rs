@@ -114,7 +114,7 @@ fn external_references_and_control_flow_keep_the_original_scope() {
     for last in [
         "let alias = v;",
         "if k > 0 { break; }",
-        "other.push(v.get(0));",
+        "other.push(v[0]);",
         "total += read(v);",
         "let mut second = Vec.new(); second = v;",
     ] {
@@ -338,7 +338,10 @@ fn scalar_builtins_in_a_long_loop_keep_the_function_arena() {
             "let mut v = Vec.new(); v.push(1);",
             "if v.contains(i) { n += 1; }",
         ),
-        ("let mut v = Vec.new();", "v.push(i); n += v.pop();"),
+        (
+            "let mut v = Vec.new();",
+            "v.push(i); n += v.pop().unwrap_or(0);",
+        ),
         (
             "let mut m = Map<u64, u64>.new();",
             "m.set(i, i); if m.remove(i) { n += 1; }",

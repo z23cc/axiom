@@ -67,19 +67,15 @@ body LIST_NEW 'write `[]`' 'let v: Vec<u64> = Vec.new(); v.len()' 'let v: Vec<u6
 body LIST_NEW 'write `[]`' 'let v = Vec<u64>.new(); v.len()' 'let v: Vec<u64> = []; v.len()'
 body LIST_NEW 'write `[]`' 'let v = Vec<u8>.new(); v.len()' 'let v: Vec<u8> = []; v.len()'
 body MAP_NEW 'write the key and the value type' 'let m = Map.new(); m.len()' 'let m = Map<u64, u64>.new(); m.len()'
-body INDEX_GET 'write `v[i]`' 'let v = [n]; v.get(0)' 'let v = [n]; v[0]'
-body INDEX_GET 'write `v[i]`' 'let v = [n]; v.clone().get(0)' 'let v = [n]; v.clone()[0]'
-old INDEX_GET 'write `v[i]`' "fn f(v: Vec<u64>) -> u64 requires { v.len() > 0, v.get(0) > 1 } { 1 } $main" \
-    "fn f(v: Vec<u64>) -> u64 requires { v.len() > 0, v[0] > 1 } { 1 } $main"
+body GET_OPT 'write `get` for `get_opt`' 'let v = [n]; v.get_opt(0).unwrap_or(1)' 'let v = [n]; v.get(0).unwrap_or(1)'
+body GET_OPT 'write `get` for `get_opt`' 'let m = Map<str, u64>.new(); m.get_opt(s).unwrap_or(1)' 'let m = Map<str, u64>.new(); m.get(s).unwrap_or(1)'
+old GET_OPT 'write `get` for `get_opt`' "fn f(v: Vec<u64>) -> u64 requires { v.get_opt(0).is_some() } { 1 } $main" \
+    "fn f(v: Vec<u64>) -> u64 requires { v.get(0).is_some() } { 1 } $main"
 body INDEX_SET 'write `v[i] = x`' 'let mut v = [n]; v.set(0, g(n)); v[0]' 'let mut v = [n]; v[0] = g(n); v[0]'
 body INDEX_SET 'write `v[i] = x`' 'let mut m = Map<str, u64>.new(); m.set(s, n); m.len()' \
     'let mut m = Map<str, u64>.new(); m[s] = n; m.len()'
 old INDEX_SET 'write `v[i] = x`' "$items impl P { fn put(mut self) { self.b.set(0, 7); self.xs.push(1); } } $main" \
     "$items impl P { fn put(mut self) { self.b[0] = 7; self.xs.push(1); } } $main"
-body MAP_GET '`m.get_or(k, 0)`' 'let m = Map<u64, u64>.new(); m.get(n)' 'let m = Map<u64, u64>.new(); m.get_or(n, 0)'
-body MAP_GET '`m.get_or(k, 0)`' 'let m = Map<str, u64>.new(); m[s]' 'let m = Map<str, u64>.new(); m.get_or(s, 0)'
-body MAP_COMPOUND '`m[k] = m.get_or(k, 0) + x`' 'let mut m = Map<str, u64>.new(); m[s] += n; m.len()' \
-    'let mut m = Map<str, u64>.new(); m[s] = m.get_or(s, 0) + n; m.len()'
 old VIEW 'no `view()`' "fn f(v: Vec<u64>) -> u64 requires { v.view().len() > 0 } { 1 } $main" \
     "fn f(v: Vec<u64>) -> u64 requires { v.len() > 0 } { 1 } $main"
 body VIEW 'no `view()`' 'let v = [n]; v.view().len()' 'let v = [n]; v.len()'
@@ -91,7 +87,7 @@ body TEXT_METHOD '`s.byte_at_or(i, 0)`' 'Str.byte_at(s, n)' 's.byte_at_or(n, 0)'
 body TEXT_METHOD '`s.parse_u64().unwrap_or(0)`' 'Str.to_u64(s)' 's.parse_u64().unwrap_or(0)'
 body TEXT_EQ 'write `a == b`' 'if Str.eq(s, t) { 1 } else { 0 }' 'if s == t { 1 } else { 0 }'
 body TEXT_CONCAT 'write `f"{a}{b}"`' 'let x = Str.concat(s, t); x.len()' 'let x = f"{s}{t}"; x.len()'
-body TEXT_RANGE '`s.slice_eq(a, b, t)`' 'if Str.eq_slice(s, n, 3, t) { 1 } else { 0 }' \
+body TEXT_RANGE '`n +% len`' 'if Str.eq_slice(s, n, 3, t) { 1 } else { 0 }' \
     'if s.slice_eq(n, n +% 3, t) { 1 } else { 0 }'
 body TEXT_RANGE '`s.slices_eq(a, b, c, d)`' 'if Str.slice_eq(s, 0, n, 0, n) { 1 } else { 0 }' \
     'if s.slices_eq(0, n, 0, n) { 1 } else { 0 }'
@@ -137,8 +133,8 @@ compiles 'if Str.eq_slice(s, n, 7 - n, t) { 1 } else { 0 }'
 compiles 'let mut v = [n]; v.set(g(n), g(1)); v[0]'
 compiles 'let mut x = n; x = x + g(x); x = 2 + x; x'
 # A method of the program can have any name.
-accepted "struct Q { n: u64 } impl Q { fn get(self, i: u64) -> u64 { i } fn set(mut self, i: u64, x: u64) { self.n = i + x; } fn view(self) -> u64 { self.n } }
-fn main() -> u64 { let mut q = new Q { n: 1 }; q.set(1, 2); q.get(1) + q.view() }"
+accepted "struct Q { n: u64 } impl Q { fn get(self, i: u64) -> u64 { i } fn get_opt(self) -> u64 { 1 } fn pop(self) -> u64 { 2 } fn set(mut self, i: u64, x: u64) { self.n = i + x; } fn view(self) -> u64 { self.n } }
+fn main() -> u64 { let mut q = new Q { n: 1 }; q.set(1, 2); q.get(1) + q.get_opt() + q.pop() + q.view() }"
 # A test and a nested block end with any statement.
 accepted "test \"t\" { assert(true); return; } fn f(c: bool) -> u64 { if c { return 1; } 2 } $main"
 

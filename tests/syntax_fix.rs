@@ -145,7 +145,7 @@ const RULES: [(&str, &str, &str); 27] = [
 ];
 
 /// The same for rules whose new spelling has another tree. These programs have to pass the checker.
-const CHECKED: [(&str, &str, &str); 26] = [
+const CHECKED: [(&str, &str, &str); 24] = [
     (
         "SYNTAX_BOOL_COMPARE",
         "fn f(a: bool, n: u64) -> bool { a == true && n > 1 && (n < 9) == false && a != false }",
@@ -167,9 +167,9 @@ const CHECKED: [(&str, &str, &str); 26] = [
         "fn f(mut v: Vec<u64>, k: u64) -> u64 { let mut n = k; n += g(k); n <<= 2; n -= (k - 1); v[k] *%= n; n }\nfn g(k: u64) -> u64 { k }",
     ),
     (
-        "SYNTAX_INDEX_GET",
-        "struct S { v: Vec<str> } fn f(s: S, v: Vec<Vec<u64>>) -> u64 { s.v.get(0).len() + v.get(1).get(2) }",
-        "struct S { v: Vec<str> } fn f(s: S, v: Vec<Vec<u64>>) -> u64 { s.v[0].len() + v[1][2] }",
+        "SYNTAX_GET_OPT",
+        "struct S { v: Vec<str> } fn f(s: S, m: Map<u64, bool>) -> bool { s.v.get_opt(0 + 1).is_some() && m.get_opt(2).unwrap_or(false) }",
+        "struct S { v: Vec<str> } fn f(s: S, m: Map<u64, bool>) -> bool { s.v.get(0 + 1).is_some() && m.get(2).unwrap_or(false) }",
     ),
     (
         "SYNTAX_INDEX_SET",
@@ -191,16 +191,6 @@ const CHECKED: [(&str, &str, &str); 26] = [
         "SYNTAX_LIST_TYPE",
         "fn f() { let a = Vec.zeroed_u8(4); let b = Vec.with_capacity_str(4); }",
         "fn f() { let a = Vec<u8>.zeroed(4); let b = Vec<str>.with_capacity(4); }",
-    ),
-    (
-        "SYNTAX_MAP_COMPOUND",
-        "struct S { m: Map<str, i64> } fn f(mut m: Map<u64, u64>, mut s: S, k: u64) { m[k + 1] += k; s.m[\"a\"] *= 2 - 1; }",
-        "struct S { m: Map<str, i64> } fn f(mut m: Map<u64, u64>, mut s: S, k: u64) { m[k + 1] = m.get_or(k + 1, 0) + k; s.m[\"a\"] = s.m.get_or(\"a\", 0) * (2 - 1); }",
-    ),
-    (
-        "SYNTAX_MAP_GET",
-        "fn f(a: Map<str, str>, b: Map<u64, bool>, c: Map<u64, f64>) -> bool { a.get(\"x\") == a[\"y\"] && b[1] && c.get(2) > 1.0 }",
-        "fn f(a: Map<str, str>, b: Map<u64, bool>, c: Map<u64, f64>) -> bool { a.get_or(\"x\", \"\") == a.get_or(\"y\", \"\") && b.get_or(1, false) && c.get_or(2, 0.0) > 1.0 }",
     ),
     (
         "SYNTAX_MAP_NEW",
@@ -340,16 +330,6 @@ fn a_change_that_is_not_safe_is_listed_and_stays() {
             "SYNTAX_INDEX_SET",
             "fn f(mut v: Vec<u64>) { v.set(g(), g()); } fn g() -> u64 { 0 }",
         ),
-        // The key would run twice.
-        (
-            "SYNTAX_MAP_COMPOUND",
-            "fn f(mut m: Map<u64, u64>) { m[g()] += 1; } fn g() -> u64 { 0 }",
-        ),
-        // There is no zero value.
-        (
-            "SYNTAX_MAP_GET",
-            "struct P { x: u64 } fn f(m: Map<u64, P>) -> u64 { m.get(1).x }",
-        ),
         // `end - a` stops the program if `end` is less.
         (
             "SYNTAX_TEXT_RANGE",
@@ -374,8 +354,8 @@ fn a_change_that_is_not_safe_is_listed_and_stays() {
             "fn f(o: Option<u64>) -> Option<u64> { match o { Option<u64>.Some as s => s, None => o } }",
         ),
         (
-            "SYNTAX_INDEX_GET",
-            "fn f() -> u64 { let v = unknown(); v.get(1) }",
+            "SYNTAX_GET_OPT",
+            "fn f() -> u64 { let v = unknown(); v.get_opt(1) }",
         ),
     ] {
         let source = format!("module app\n{source}\n");
@@ -401,23 +381,22 @@ fn a_method_of_the_program_is_no_old_spelling() {
 fn a_type_from_another_file_counts() {
     let root = temp_folder();
     let lib = "module lib\npub fn names() -> Vec<str> { [\"a\"] }\n";
-    let app =
-        "module app\nimport lib;\nfn main() -> u64 { let v = lib::names(); v.get(0).len() }\n";
+    let app = "module app\nimport lib;\nfn main() -> u64 { let v = lib::names(); v.get_opt(0).unwrap_or(\"\").len() }\n";
     support::write_files(&root, &[("lib.ax", lib), ("app.ax", app)]);
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_axiom"));
     command.args(["fix", "app.ax", "--syntax", "--write"]);
     let (status, out, err) = support::process::run(command, &root);
     assert!(status.success(), "{out}{err}");
     let text = fs::read_to_string(root.join("app.ax")).unwrap();
-    assert_eq!(text, app.replace("v.get(0)", "v[0]"));
+    assert_eq!(text, app.replace("get_opt", "get"));
     fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn code_blocks_in_markdown_change() {
-    let old = "Use `v.get(i)`.\n\n```axiom\nfn f(v: Vec<u64>) -> u64 { v.get(0) }\n```\n\n```sh\nfn f() -> () {}\n```\n\n```axiom\nv.get(0)\n```\n";
+    let old = "Use `v.get_opt(i)`.\n\n```axiom\nfn f(v: Vec<u64>) -> bool { v.get_opt(0).is_some() }\n```\n\n```sh\nfn f() -> () {}\n```\n\n```axiom\nv.get_opt(0)\n```\n";
     let fixed = respell_markdown(old);
-    assert_eq!(fixed.text, old.replacen("{ v.get(0) }", "{ v[0] }", 1));
+    assert_eq!(fixed.text, old.replacen("{ v.get_opt(0)", "{ v.get(0)", 1));
     let unread: Vec<_> = fixed.unread.iter().map(|e| e.span.line).collect();
     assert_eq!(unread, [12]);
 }
@@ -602,12 +581,12 @@ fn an_old_spelling_is_an_error_whose_fix_applies() {
 fn an_error_can_need_the_type_of_a_value() {
     for (code, source) in [
         (
-            "SYNTAX_INDEX_GET",
-            "fn main() -> u64 { let v = [7]; v.get(0) }",
+            "SYNTAX_GET_OPT",
+            "fn main() -> bool { let v = [7]; v.get_opt(0).is_some() }",
         ),
         (
-            "SYNTAX_MAP_GET",
-            "fn main() -> u64 { let m = Map<u64, u64>.new(); m[1] }",
+            "SYNTAX_GET_OPT",
+            "fn main() -> bool { let m = Map<u64, u64>.new(); m.get_opt(1).is_some() }",
         ),
         (
             "SYNTAX_TEXT_EQ",
@@ -621,14 +600,14 @@ fn an_error_can_need_the_type_of_a_value() {
 
 #[test]
 fn an_old_spelling_without_a_fix_is_a_warning() {
-    let source = "module app\nstruct P { x: u64 }\nfn f(m: Map<u64, P>) -> u64 { m[1].x }\nfn main() -> i64 { Str.find_byte(\"a\", 97, 0) }\n";
+    let source = "module app\nstruct P { x: u64 }\nfn f() -> str { Str.concat(\"a\", \"b\") }\nfn main() -> i64 { Str.find_byte(\"a\", 97, 0) }\n";
     let report = check(source, 0);
     let warnings = report["syntax_warnings"].as_array().unwrap();
     let codes: Vec<_> = warnings.iter().map(|w| &w["code"]).collect();
-    assert_eq!(codes, ["SYNTAX_MAP_GET", "SYNTAX_TEXT_FIND_BYTE"]);
+    assert_eq!(codes, ["SYNTAX_TEXT_CONCAT", "SYNTAX_TEXT_FIND_BYTE"]);
     assert!(warnings.iter().all(|w| w.get("quick_fix").is_none()));
     let (out, _) = support::cli(source, &["check"], 0);
-    assert!(out.contains("[SYNTAX_MAP_GET] main.ax:3:"), "{out}");
+    assert!(out.contains("[SYNTAX_TEXT_CONCAT] main.ax:3:"), "{out}");
 }
 
 /// `v[0] = true` is an error, so the tool leaves this `set`, and the loader has to take it.
@@ -641,9 +620,9 @@ fn an_old_spelling_that_the_tool_leaves_is_a_warning() {
     assert_eq!(warnings[0]["code"], "SYNTAX_INDEX_SET");
     assert!(warnings[0].get("quick_fix").is_none(), "{report}");
 
-    let both = main.replace("v[0] }", "v.get(0) }");
+    let both = main.replace("v[0] }", "v.get_opt(0).unwrap_or(0) }");
     let report = check(&format!("module app\n{both}\n"), 1);
-    assert_eq!(report["tier0_diagnostics"][0]["code"], "SYNTAX_INDEX_GET");
+    assert_eq!(report["tier0_diagnostics"][0]["code"], "SYNTAX_GET_OPT");
 }
 
 #[test]

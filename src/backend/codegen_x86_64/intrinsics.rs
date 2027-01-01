@@ -10,7 +10,7 @@ pub(crate) enum Tail {
 
 pub(crate) fn begin<'a>(code: &mut Vec<u8>, name: &'a str, argc: usize) -> (Option<&'a str>, Tail) {
     match (name, argc) {
-        ("axiom_map_get", 2) => (Some(name), Tail::MapHit(map_probe(code))),
+        ("axiom_map_at", 2) => (Some(name), Tail::MapHit(map_probe(code))),
         ("axiom_str_find_byte", 3) => {
             // Preserve s, byte and from across str_len with 16-byte stack alignment.
             code.extend([0x57, 0x56, 0x52, 0x50]);
@@ -71,7 +71,7 @@ fn matches_mask(c: &mut Vec<u8>) {
 }
 
 // AxMap and ax_swiss_hash_u64 in axiom_core.c. Leave RDI/RSI intact for
-// the runtime on an empty map, a missing tag or a full-key mismatch.
+// the runtime on an empty map, a group with no empty byte or a full-key mismatch.
 fn map_probe(c: &mut Vec<u8>) -> usize {
     c.extend([0x48, 0x85, 0xff]);
     let null = branch(c, 0x74);
@@ -102,9 +102,18 @@ fn map_probe(c: &mut Vec<u8>) -> usize {
     c.extend([0x48, 0xc1, 0xe1, 4, 0x48, 0x8b, 0x57, 8, 0x48, 0x01, 0xca]);
     c.extend([0x48, 0x39, 0x32]);
     let collision = branch(c, 0x75);
-    c.extend([0x48, 0x8b, 0x42, 8]);
+    c.extend([0x48, 0x8d, 0x42, 8]); // rax = the address of the value
+    let end = c.len();
     let hit = branch(c, 0xeb);
-    for site in [null, empty, miss, collision] {
+    // No key has the tag, and an empty byte ends the search.
+    bind(c, miss);
+    c.extend([0xb0, 0x80]); // mov al, AX_CTRL_EMPTY
+    splat(c);
+    matches_mask(c);
+    let full = branch(c, 0x74);
+    c.extend([0x31, 0xc0]); // xor eax, eax
+    back(c, 0xeb, end);
+    for site in [null, empty, full, collision] {
         bind(c, site);
     }
     hit

@@ -1268,15 +1268,28 @@ pub(super) fn known_vec_len(len: &str, state: &SymState, symbols: &Symbols) -> O
         }
         if let Some(pop) = len.strip_prefix("(ite ") {
             let args = split_smt_args(pop.strip_suffix(')')?);
-            let [test, "0", dec] = args.as_slice() else {
+            let [test, empty, rest] = args.as_slice() else {
                 return None;
             };
             let old = test.strip_prefix("(= ")?.strip_suffix(" 0)")?;
-            if dec.strip_prefix("(- ")?.strip_suffix(" 1)")? == old {
+            let dec = rest.strip_prefix("(- ").and_then(|s| s.strip_suffix(" 1)"));
+            if *empty == "0" && dec == Some(old) {
                 let old = previous(old)?;
                 return Some(VecLen {
                     max: old.max.saturating_sub(1),
                     ..old
+                });
+            }
+            // `v.pop()` leaves an empty vector as it is.
+            if *empty == "0" || *empty == old {
+                let rest = previous(rest)?;
+                let exact = match previous(old) {
+                    Some(old) if old.exact && old.max == 0 => return Some(old),
+                    old => rest.exact && (rest.max == 0 || old.is_some_and(|old| old.exact)),
+                };
+                return Some(VecLen {
+                    max: rest.max,
+                    exact,
                 });
             }
         }

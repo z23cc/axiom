@@ -523,11 +523,12 @@ fn infer_inlay_expr_ty(
         Expr::MethodCall {
             receiver, method, ..
         } => {
+            let method = crate::ast::source_method(method);
             let ty = types.get(receiver);
             let resolved = ty.unwrap_or(receiver);
             let (owner, module) = builtin_owner(Some(m), resolved, ty.is_some());
             if let Some(op) = builtins::lookup(owner, method, module) {
-                return Some(op.result(resolved).display());
+                return Some(op.source_result(resolved).display());
             }
             m.items
                 .iter()
@@ -535,13 +536,13 @@ fn infer_inlay_expr_ty(
                     Item::Impl(im) if im.target_ty == *resolved => im
                         .methods
                         .iter()
-                        .find(|mf| mf.name == *method)
+                        .find(|mf| mf.name == method)
                         .map(|mf| mf.ret_ty.display()),
                     _ => None,
                 })
                 .or_else(|| {
                     crate::stdlib::public_methods(resolved)
-                        .find(|f| f.name == *method)
+                        .find(|f| f.name == method)
                         .map(|f| f.ret_ty.display())
                 })
         }

@@ -26,10 +26,15 @@ fn word_range(val_ty: &TypeExpr) -> Option<Range> {
     }
 }
 
-/// Whether a missing key gives a value of type `ty`, as 0 or an empty text, and not a fault.
-fn has_zero(ty: &TypeExpr) -> bool {
+/// Why a proof stops at a read of the map `label`, whose keys it does not follow.
+pub(super) fn unknown_key(label: &str) -> String {
+    format!("a proof does not know whether the map `{label}` has the key that is read")
+}
+
+/// Whether a proof can choose between two values of type `ty` with one term.
+fn is_plain(ty: &TypeExpr) -> bool {
     match ty {
-        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => has_zero(inner),
+        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => is_plain(inner),
         TypeExpr::Named(_) | TypeExpr::Typestate(..) | TypeExpr::Union(_) => false,
         _ => true,
     }
@@ -72,12 +77,12 @@ impl SmtBuilder<'_> {
         .then(|| self.types.resolve(&val).clone())
     }
 
-    /// Whether `get` of a map of type `ty` faults without the key.
+    /// Whether `ty` is a map. A read of one stops without the key.
     pub(super) fn get_needs_key(&self, ty: &TypeExpr) -> bool {
         let TypeExpr::Named(name) = self.types.resolve(ty) else {
             return false;
         };
-        parse_map_kv_tys(name).is_some_and(|(_, val)| !has_zero(self.types.resolve(&val)))
+        parse_map_kv_tys(name).is_some()
     }
 
     /// The value of `Vec.new()` and `Map.new()`, if a proof follows this container.
@@ -314,29 +319,27 @@ impl SmtBuilder<'_> {
             } => {
                 let at = Self::word(at)?;
                 let present = self.has_key(has, len, &at, state);
-                if !has_zero(val_ty) {
-                    let key = self.label(index);
-                    self.require(
-                        format!("map key safety: {label}.get({key})"),
-                        "map_key_missing".into(),
-                        present,
-                        vec![format!(
-                            "check `{label}.has({key})` before, or use `{label}.get_or`"
-                        )],
-                        state,
-                    );
-                    return Some(self.any_elem(val_ty, state));
-                }
+                let key = self.label(index);
+                self.require(
+                    format!("map key safety: {label}[{key}]"),
+                    "map_key_missing".into(),
+                    present,
+                    vec![format!(
+                        "check `{label}.has({key})` before, or use `{label}.get_or({key}, default)`"
+                    )],
+                    state,
+                );
                 if vals.is_empty() {
                     return Some(self.any_elem(val_ty, state));
                 }
                 let raw = self.select(vals, &at, state);
-                Some(SymVal::Int(
-                    format!("(ite {present} {raw} 0)"),
-                    val_ty.clone(),
-                ))
+                Some(SymVal::Int(raw, val_ty.clone()))
             }
             other => {
+                if self.get_needs_key(&other.ty()) {
+                    self.unsupported_reason = Some(unknown_key(label));
+                    return None;
+                }
                 let elem_ty = container_elem_ty(&other.ty())?;
                 Some(self.any_elem(&elem_ty, state))
             }
@@ -623,7 +626,7 @@ impl SmtBuilder<'_> {
                     let present = self.has_key(&has, &len, &key, state);
                     Some((SymVal::Bool(present), None))
                 }
-                ("get_or", [_, _]) if has_zero(&val_ty) => {
+                ("get_or", [_, _]) if is_plain(&val_ty) => {
                     let key = Self::word(values.next()?)?;
                     let default = values.next()?;
                     let present = self.has_key(&has, &len, &key, state);

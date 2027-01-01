@@ -1172,7 +1172,7 @@ impl<'p, 'a> Resolver<'p, 'a> {
         // invoked method, without treating a free function as a method.
         if let Some(index) = self.index
             && let Expr::MethodCall { method, .. } | Expr::MethodCallExpr { method, .. } = expr
-            && let Some(ids) = index.methods.get(method.as_str())
+            && let Some(ids) = index.methods.get(source_method(method))
         {
             self.edges.extend(ids);
         }

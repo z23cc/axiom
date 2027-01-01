@@ -1847,6 +1847,11 @@ mod purity_tests {
                  }}"
             );
             let mut module = crate::parser::parse_module(&source).unwrap();
+            for item in &mut module.items {
+                if let Item::Fn(f) = item {
+                    crate::opt::shorthand::unmark_option_reads(&mut f.body);
+                }
+            }
             assert_eq!(
                 hoist_pure_loop_invariant_calls(&mut module),
                 expected,

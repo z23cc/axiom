@@ -331,7 +331,7 @@ fn refuse_text_function(tok: u64, name: u64, args: u64)
             start = ListItems[len].next;
         }
         if plain {
-            refuse_old_form(tok, "TEXT_RANGE", "write `s.slice_eq(a, b, t)` or `s.slices_eq(a, b, c, d)` with the ends of the parts, not their lengths");
+            refuse_old_form(tok, "TEXT_RANGE", "write `s.slice_eq(a, b, t)` or `s.slices_eq(a, b, c, d)` with the end of each part: `n +% len`, not its length");
         }
     }
 }
@@ -1514,7 +1514,6 @@ fn parse_element_assignment(target: u64, op: u64, value: u64) -> u64
         AstNodes[target].f = new_node(10, op, 0, 0, value);
         AstNodes[target].b = new_node(2, bracket, 0, 0, 0);
         let before = new_node(22, AstNodes[target].tok, 0, new_node(2, bracket, 0, 0, 0), 0);
-        AstNodes[before].c = op;
         AstNodes[before].d = AstNodes[target].d;
         AstNodes[target].c = new_operator(op, Tokens[op].kind - 300, before, new_node(2, op, 0, 0, 0));
     }

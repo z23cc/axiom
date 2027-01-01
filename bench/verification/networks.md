@@ -26,9 +26,9 @@ the owned vector. For each pair i < j the generator emits this exchange,
 shown for (0, 1).
 
 ```axiom
-    if v.get(0) > v.get(1) {
-        let t = v.get(0);
-        v.set(0, v.get(1));
+    if v[0] > v[1] {
+        let t = v[0];
+        v[0] = v[1];
         v.set(1, t);
     }
 ```

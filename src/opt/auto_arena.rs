@@ -443,7 +443,7 @@ fn scan_expr_escape(e: &Expr, known: &BTreeMap<&str, u64>, trips: u64, scan: &mu
             };
             scan.allocate(trips.saturating_mul(cost));
             for a in args {
-                if a.mode != ParamMode::Read {
+                if a.mode != ParamMode::Read && !is_list_pop(callee) {
                     scan.disqualified = true;
                     return;
                 }
@@ -912,9 +912,10 @@ fn scan_loop_iter_expr(
                 scan_loop_iter_expr(&a.expr, outer_tys, locals, sb_push, borrows, scan);
             }
         }
-        Expr::Call { args, .. } => {
+        Expr::Call { callee, args, .. } => {
             for a in args {
-                if a.mode != ParamMode::Read {
+                let is_local = || root_var(&a.expr).is_some_and(|v| locals.contains(v));
+                if a.mode != ParamMode::Read && !(is_list_pop(callee) && is_local()) {
                     scan.disqualified = true;
                     return;
                 }

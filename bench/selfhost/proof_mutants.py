@@ -61,6 +61,8 @@ PROOFS = {
     "short-circuit": (PROVER, "vc_open", "op == 70, guard", "op == 71, guard"),
     "question-mark": (PROVER, "vc_open", "smt_ensures(fi);", 'Out.str("true");'),
     "index-at-length": (PROVER, "vc_open", '        Out.str("(< ");\n        smt_term(index);', '        Out.str("(<= ");\n        smt_term(index);'),
+    "read-of-missing-key": (PROVER, "vc_open", "        smt_has(nid);", '        Out.str("true");'),
+    "pop-keeps-length": (PROVER, "smt_new_value", 'Out.str(" 0) 0 (- ");', 'Out.str(" 0) 0 (+ 0 ");'),
     # Calls
     "requires-of-call": (PROVER, "smt_contract", "smt_conditions(Fns[fi].req_head);", 'Out.str("true");'),
     "taken-argument": (PROVER, "smt_contract", 'smt_slot(" m", value);', 'Out.str(" "); smt_term(value);'),

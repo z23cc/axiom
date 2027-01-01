@@ -269,12 +269,12 @@ fn a_value_with_an_owner_is_moved_from_no_place() {
     ];
     let owned = [
         "m[1]",
-        "m.get(1)",
+        "m[1]",
         "p.f",
         "if n == 1 { m[1] } else { mk(5) }",
         "if n == 2 { mk(5) } else { m[1] }",
-        "if n == 1 { m.get(1) } else { mk(5) }",
-        "if n == 2 { mk(5) } else { m.get(1) }",
+        "if n == 1 { m[1] } else { mk(5) }",
+        "if n == 2 { mk(5) } else { m[1] }",
         "if n == 1 { p.f } else { mk(5) }",
         "if n == 2 { mk(5) } else { p.f }",
     ];
@@ -374,7 +374,7 @@ fn a_call_does_not_move_what_it_also_reads() {
             "let h = new H { v: mk(40) }; h.join(take h)",
             "let h = new H { v: mk(40) }; h.plus(eath(take h))",
             "let mut v = mk(40); v.push(eat(take v)); 1",
-            "let v = mk(40); v.get(eat(take v))",
+            "let v = mk(40); v[eat(take v)]",
             "let v = mk(40); handle E.two(v, take v) with E { op(v) => 1, two(w, v) => w[0] }",
         ],
     );
@@ -467,7 +467,7 @@ fn a_handler_and_the_code_it_handles_do_not_both_use_a_container_that_goes_away(
         "changes 'v', which the handled expression uses",
         &[
             "let mut v = Vec.new(); for i in 0..2000 { v.push(i); } handle read(v) with Log { note(x) => if x > 0 { v.clear(); 1 } else { 0 } }",
-            "let mut v = [1, 2]; handle pops(mut v) with Log { note(x) => v.pop() }",
+            "let mut v = [1, 2]; handle pops(mut v) with Log { note(x) => v.pop().unwrap_or(0) }",
             "let mut v = [1, 2]; handle work(v) with Log { note(x) => grow(mut v) }",
             "let mut v = [1, 2]; handle work(v) with Log { note(x) => if x == 1 { v[0] = 9; 1 } else { 0 } }",
             "let mut v = [1, 2]; let w = v; handle work(w) with Log { note(x) => grow(mut v) }",

@@ -208,8 +208,12 @@ fn written_place(nid: u64) -> u64
     if k != 250 && gives_argument(nid) {
         return new_place(2, tok, AstNodes[nid].e, 0, AstNodes[nid].ty);
     }
-    if changes_map(meaning(nid)) {
-        return new_place(2, tok, AstNodes[nid].f, 0, 16);
+    if changes_container(meaning(nid)) {
+        let mut ty: u64 = 16;
+        if meaning(nid) == 1012 {
+            ty = 5;
+        }
+        return new_place(2, tok, AstNodes[nid].f, 0, ty);
     }
     if k == 16 {
         return new_place(8, tok, AstNodes[nid].e, AstNodes[nid].f, 2);
@@ -460,8 +464,8 @@ fn smt_sort(ty: u64)
 // The meaning is the kind of the node, or 0 for none, or for the methods of a name:
 // 1001 a vector without elements, 1002 the number of rows, 1003 an arbitrary u64. Two calls for the
 // clock or for a receipt have different ones, even with the same arguments. 1004 is an empty Map,
-// which has the set of its keys, a value for each key and the number of keys. 1005 to 1010 are its
-// methods.
+// which has the set of its keys, a value for each key and the number of keys. 1005 to 1010, 1013 and
+// 1014 are its methods, 1011 and 1012 are `get` and `pop` of a vector.
 fn meaning(nid: u64) -> u64
     uses { State, Methods, Tokens, AstNodes, Params, Fns }
 {
@@ -485,9 +489,20 @@ fn meaning(nid: u64) -> u64
         if AstNodes[nid].d == 3 && AstNodes[nid].e == 1 {
             return 1002;
         }
-        if AstNodes[nid].d == 2 && same_text(Methods[AstNodes[nid].e].recv, "Map") {
-            // `m[k] = x` has no name.
-            let name = Methods[AstNodes[nid].e].name;
+        if AstNodes[nid].d != 2 {
+            return 0;
+        }
+        // `m[k] = x` has no name.
+        let name = Methods[AstNodes[nid].e].name;
+        if same_text(Methods[AstNodes[nid].e].recv, "Vec") {
+            if same_text(name, "get") {
+                return 1011;
+            }
+            if same_text(name, "pop") {
+                return 1012;
+            }
+        }
+        if same_text(Methods[AstNodes[nid].e].recv, "Map") {
             if same_text(name, "has") {
                 return 1005;
             }
@@ -505,6 +520,12 @@ fn meaning(nid: u64) -> u64
             }
             if same_text(name, "clear") {
                 return 1010;
+            }
+            if same_text(name, "get") {
+                return 1013;
+            }
+            if same_text(name, "[i]") {
+                return 1014;
             }
         }
         return 0;
@@ -524,16 +545,16 @@ fn meaning(nid: u64) -> u64
     }
     if k == 1 || k == 2 || k == 3 || k == 4 || k == 5 || k == 6 || k == 8 || k == 9 || k == 10 || k == 11
         || k == 12 || k == 13 || k == 14 || k == 15 || k == 16 || k == 20 || k == 21 || k == 25 || k == 32
-        || k == 33 || k == 41 || k == 42 || k == 43 || k == 100 || k == 101 || k == 110 || k == 111 || k == 112 || k == 113
+        || k == 33 || k == 41 || k == 42 || k == 43 || k == 100 || k == 110 || k == 111 || k == 112 || k == 113
         || (k >= 122 && k <= 126) || k == 150 || k == 151 || k == 152 || (k >= 190 && k <= 195)
-        || k == 200 || k == 241 || k == 251 || k == 270 || k == 250 || (k >= 252 && k <= 254) {
+        || k == 200 || k == 213 || k == 241 || k == 251 || k == 270 || k == 250 || (k >= 252 && k <= 254) {
         return k;
     }
     0
 }
 
-fn changes_map(k: u64) -> bool {
-    k >= 1008 && k <= 1010
+fn changes_container(k: u64) -> bool {
+    (k >= 1008 && k <= 1010) || k == 1012
 }
 
 // Why no term can have this type, or "".
@@ -740,6 +761,36 @@ fn vc_counts(fi: u64, slot: u64, index: u64, value: u64) -> u64
     opened
 }
 
+// What `pop` does to each count, in the same way. `last` is the position of the last element.
+fn vc_popped_counts(fi: u64, slot: u64, last: u64) -> u64
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
+{
+    let mut opened: u64 = 0;
+    let mut nid = Fns[fi].first_node;
+    while nid < Fns[fi].last_node {
+        if AstNodes[nid].kind == 252 && first_count(fi, nid) {
+            Out.str("(=> (or (= ");
+            smt_vec_len(slot);
+            smt_slot(" 0) (= (cnt", count_form(nid));
+            smt_slot(" (vdata s", slot);
+            Out.str(") ");
+            smt_vec_len(slot);
+            smt_operands(nid, AstNodes[nid].c, 0);
+            smt_slot(") (+ (cnt", count_form(nid));
+            smt_slot(" (vdata s", slot);
+            Out.str(") ");
+            smt_term(last);
+            smt_operands(nid, AstNodes[nid].c, 0);
+            Out.str(")");
+            smt_counts(nid, last, slot + 1);
+            Out.str("))) ");
+            opened += 1;
+        }
+        nid += 1;
+    }
+    opened
+}
+
 // False if an earlier count of the function has the same predicate and operands.
 fn first_count(fi: u64, nid: u64) -> bool
     uses { AstNodes, Fns }
@@ -786,7 +837,7 @@ fn vc_effect(fi: u64, nid: u64) -> u64
     uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
     let k = meaning(nid);
-    if k == 253 || k == 254 || changes_map(k) {
+    if k == 253 || k == 254 || changes_container(k) {
         return vc_write(fi, nid);
     }
     if k != 4 {
@@ -877,6 +928,21 @@ fn vc_write(fi: u64, nid: u64) -> u64
         Out.str(")) ");
         opened += 1;
     }
+    if k == 1012 {
+        // The result is of the vector before.
+        let slot = AstNodes[nid].f;
+        let len = length(nid, slot);
+        let last = binary(41, len, literal(len, 1));
+        smt_slot("(let ((c", nid);
+        Out.str(" (ite (= ");
+        smt_vec_len(slot);
+        Out.str(" 0) (as none (Opt Int)) (some ");
+        smt_slot("(elem s", slot);
+        Out.str(" ");
+        smt_term(last);
+        Out.str("))))) ");
+        opened += 1 + vc_popped_counts(fi, slot, last);
+    }
     if k == 253 || k == 254 {
         opened += vc_counts(fi, AstNodes[nid].f, index, value);
     }
@@ -899,7 +965,7 @@ fn written_value(nid: u64) -> u64
     if k == 254 {
         return vec_index(nid);
     }
-    if k == 1009 || k == 1010 {
+    if k == 1009 || k == 1010 || k == 1012 {
         return 0;
     }
     AstNodes[nid].c
@@ -932,6 +998,14 @@ fn smt_new_value(nid: u64)
         }
         Out.str(" ");
         smt_term(value);
+        Out.str("))");
+    } else if k == 1012 {
+        let slot = AstNodes[nid].f;
+        Out.str("(mkvec (ite (= ");
+        smt_vec_len(slot);
+        Out.str(" 0) 0 (- ");
+        smt_vec_len(slot);
+        smt_slot(" 1)) (vdata s", slot);
         Out.str("))");
     } else if k == 1010 {
         Out.str("(mkmap nokeys novalues 0)");
@@ -1007,7 +1081,11 @@ fn smt_tag_test(ty: u64)
 fn smt_valid(ty: u64)
     uses { AstNodes, Out }
 {
-    if is_option_type(ty) && !is_struct_type(option_payload(ty)) {
+    if is_option_type(ty) && option_payload(ty) == 2 {
+        Out.str("(=> ");
+        smt_tag_test(ty);
+        Out.str("x) (<= 0 (oval x) 18446744073709551615))");
+    } else if is_option_type(ty) && !is_struct_type(option_payload(ty)) {
         // No proof uses such a value, so its range is no fact.
         Out.str("true");
     } else if is_option_type(ty) {
@@ -1197,6 +1275,49 @@ fn smt_has(nid: u64)
     Out.str(")");
 }
 
+// The value of a key that the map has.
+fn smt_map_value(nid: u64)
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
+{
+    smt_slot("(mod (select (vals s", AstNodes[nid].f);
+    Out.str(") ");
+    smt_term(vec_index(nid));
+    Out.str(") 18446744073709551616)");
+}
+
+// Node 213. Its Option is a term that it uses twice.
+fn smt_option_method(nid: u64)
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
+{
+    let ty = AstNodes[nid].f;
+    smt_slot("(let ((d", nid);
+    Out.str(" ");
+    if AstNodes[nid].c == 0 {
+        smt_slot("s", AstNodes[nid].e);
+    } else {
+        smt_term(AstNodes[nid].c);
+    }
+    Out.str(")) ");
+    if AstNodes[nid].d == 1 {
+        smt_tag_test(ty);
+        smt_slot("d", nid);
+        Out.str("))");
+    } else if AstNodes[nid].d == 2 {
+        Out.str("(not ");
+        smt_tag_test(ty);
+        smt_slot("d", nid);
+        Out.str(")))");
+    } else {
+        Out.str("(ite ");
+        smt_tag_test(ty);
+        smt_slot("d", nid);
+        smt_slot(") (oval d", nid);
+        Out.str(") ");
+        smt_term(ListItems[AstNodes[nid].b].node_id);
+        Out.str("))");
+    }
+}
+
 fn smt_term(nid: u64)
     uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
 {
@@ -1249,12 +1370,30 @@ fn smt_term(nid: u64)
     } else if k == 1006 {
         Out.str("(ite ");
         smt_has(nid);
-        smt_slot(" (mod (select (vals s", AstNodes[nid].f);
-        Out.str(") ");
-        smt_term(vec_index(nid));
-        Out.str(") 18446744073709551616) ");
+        Out.str(" ");
+        smt_map_value(nid);
+        Out.str(" ");
         smt_term(second_argument(nid));
         Out.str(")");
+    } else if k == 1011 {
+        Out.str("(ite (< ");
+        smt_term(vec_index(nid));
+        Out.str(" ");
+        smt_vec_len(AstNodes[nid].f);
+        smt_slot(") (some (elem s", AstNodes[nid].f);
+        Out.str(" ");
+        smt_term(vec_index(nid));
+        Out.str(")) (as none (Opt Int)))");
+    } else if k == 1013 {
+        Out.str("(ite ");
+        smt_has(nid);
+        Out.str(" (some ");
+        smt_map_value(nid);
+        Out.str(") (as none (Opt Int)))");
+    } else if k == 1014 {
+        smt_map_value(nid);
+    } else if k == 213 {
+        smt_option_method(nid);
     } else if k == 1007 {
         smt_slot("(size s", AstNodes[nid].f);
         Out.str(")");
@@ -1356,7 +1495,7 @@ fn smt_term(nid: u64)
         smt_range_open(nid, k == 110);
         smt_term(AstNodes[nid].c);
         Out.str("))");
-    } else if k == 101 || k == 113 || k == 112 {
+    } else if k == 113 || k == 112 {
         let slot = vec_slot(nid);
         if k == 112 {
             Out.str("(exists ((pos Int)) (and (<= 0 pos) (< pos ");
@@ -1377,7 +1516,7 @@ fn smt_term(nid: u64)
             smt_term(ListItems[AstNodes[nid].b].node_id);
             Out.str(")))");
         }
-    } else if k == 4 || k == 5 || k == 1003 || k == 1009 {
+    } else if k == 4 || k == 5 || k == 1003 || k == 1009 || k == 1012 {
         // An arbitrary value of its own. Of a str this is all that the prover knows.
         Out.str("c");
         Out.u64(nid);
@@ -1675,7 +1814,7 @@ fn vc_open(nid: u64, guard: u64) -> u64
         smt_row_exists(nid, guard);
         return opened + 1;
     }
-    if k == 101 || k == 113 {
+    if k == 113 {
         let index = vec_index(nid);
         let opened = vc_open(index, guard);
         smt_claim();
@@ -1685,6 +1824,14 @@ fn vc_open(nid: u64, guard: u64) -> u64
         Out.str(" ");
         smt_vec_len(vec_slot(nid));
         Out.str(")) ");
+        return opened + 1;
+    }
+    if k == 1014 {
+        let opened = vc_open(vec_index(nid), guard);
+        smt_claim();
+        smt_guard(guard);
+        smt_has(nid);
+        Out.str(") ");
         return opened + 1;
     }
     if k == 25 || k == 152 || k == 193 {
@@ -1740,10 +1887,14 @@ fn vc_open(nid: u64, guard: u64) -> u64
         }
         return vc_call(nid, guard);
     }
-    if k != 21 && k != 1001 && k != 1003 && k != 1005 && k != 1006 && k != 1007 {
+    if k != 21 && k != 213 && k != 1001 && k != 1003 && k != 1005 && k != 1006 && k != 1007 && k != 1011 && k != 1013 {
         no_meaning(nid);
     }
-    let opened = vc_items(nid, guard);
+    let mut opened: u64 = 0;
+    if k == 213 && AstNodes[nid].c != 0 {
+        opened = vc_open(AstNodes[nid].c, guard);
+    }
+    opened += vc_items(nid, guard);
     if k == 1001 && AstNodes[nid].b != 0 {
         // The limit of the runtime for with_capacity.
         smt_claim();
@@ -2373,8 +2524,18 @@ fn is_term(nid: u64, params: u64, binder: u64) -> bool
         return is_term(AstNodes[nid].a, params, binder) && is_term(AstNodes[nid].b, params, binder)
             && is_term(AstNodes[nid].c, params, AstNodes[nid].e + 1);
     }
-    if k == 100 || k == 101 || k == 112 || k == 113 {
+    if k == 100 || k == 112 || k == 113 {
         return vec_slot(nid) < params && (k == 100 || is_term(vec_index(nid), params, binder));
+    }
+    if k == 1011 {
+        return vec_slot(nid) < params && is_term(vec_index(nid), params, binder);
+    }
+    if k == 213 {
+        if AstNodes[nid].c == 0 && AstNodes[nid].e >= params {
+            return false;
+        }
+        return (AstNodes[nid].c == 0 || is_term(AstNodes[nid].c, params, binder))
+            && (AstNodes[nid].d != 3 || is_term(ListItems[AstNodes[nid].b].node_id, params, binder));
     }
     if k == 3 || k == 33 {
         return is_term(AstNodes[nid].b, params, binder) && is_term(AstNodes[nid].c, params, binder);
@@ -2411,8 +2572,8 @@ fn same_term(x: u64, y: u64) -> bool
     uses { AstNodes, ListItems }
 {
     let k = AstNodes[x].kind;
-    if k == 101 || k == 113 {
-        return (AstNodes[y].kind == 101 || AstNodes[y].kind == 113) && vec_slot(x) == vec_slot(y)
+    if k == 113 {
+        return AstNodes[y].kind == 113 && vec_slot(x) == vec_slot(y)
             && same_term(vec_index(x), vec_index(y));
     }
     if x == 0 || AstNodes[y].kind != k || AstNodes[x].ty != AstNodes[y].ty {
@@ -2453,10 +2614,10 @@ fn has_part(nid: u64, slot: u64, term: u64) -> bool
     if same_term(nid, term) || (k == 2 && AstNodes[nid].e == slot) {
         return true;
     }
-    if (k == 100 || k == 101 || k == 112 || k == 113 || k == 252) && vec_slot(nid) == slot {
+    if (k == 100 || k == 112 || k == 113 || k == 252) && vec_slot(nid) == slot {
         return true;
     }
-    if k == 101 || k == 113 {
+    if k == 113 {
         return has_part(vec_index(nid), slot, term);
     }
     if k == 112 {
@@ -2477,7 +2638,7 @@ fn is_position(nid: u64, slot: u64) -> bool
     uses { AstNodes, ListItems }
 {
     let k = AstNodes[nid].kind;
-    if k == 101 || k == 113 {
+    if k == 113 {
         return has_part(vec_index(nid), slot, 0);
     }
     if k == 6 || k == 32 {
@@ -2518,7 +2679,7 @@ fn term_at_head(nid: u64, loop_id: u64, slot: u64, value: u64, part: u64, part_v
     if k == 1 || k == 9 || k == 200 || (k == 7 && AstNodes[nid].d == 3) || ((k == 100 || k == 252) && vec_slot(nid) != slot) {
         return nid;
     }
-    if (k == 100 || k == 101 || k == 113 || k == 252) && vec_slot(nid) == slot && AstNodes[value].kind != 2 {
+    if (k == 100 || k == 113 || k == 252) && vec_slot(nid) == slot && AstNodes[value].kind != 2 {
         return 0;
     }
     if k == 252 {
@@ -2551,7 +2712,7 @@ fn term_at_head(nid: u64, loop_id: u64, slot: u64, value: u64, part: u64, part_v
     let mut b: u64 = 0;
     let mut c: u64 = 0;
     let mut kind = k;
-    if k == 101 || k == 113 {
+    if k == 113 {
         kind = 113;
         b = term_at_head(vec_index(nid), loop_id, slot, value, part, part_value);
         if b == 0 {
@@ -2740,7 +2901,7 @@ fn reads_variable(nid: u64, slot: u64) -> bool
 {
     let k = AstNodes[nid].kind;
     ((k == 2 || k == 43 || k == 113 || k == 123) && AstNodes[nid].e == slot)
-        || ((k == 100 || k == 101 || k == 112 || k == 252) && AstNodes[nid].f == slot)
+        || ((k == 100 || k == 112 || k == 252) && AstNodes[nid].f == slot)
 }
 
 // What the function promises for its result can hold for a variable of the loop, with the counter
@@ -2779,7 +2940,7 @@ fn guess_from_result(fi: u64, loop_id: u64, counter: u64, limit: u64)
 fn guess_from_read(loop_id: u64, promise: u64, result: u64, tail: u64)
     uses { AstNodes, ListItems }
 {
-    if AstNodes[tail].kind != 101 && AstNodes[tail].kind != 113 {
+    if AstNodes[tail].kind != 113 {
         return;
     }
     let index = term_at_head(vec_index(tail), loop_id, result, 0, 0, 0);
@@ -3076,7 +3237,7 @@ fn element_at(nid: u64, slot: u64) -> u64
     uses { AstNodes, ListItems }
 {
     let k = AstNodes[nid].kind;
-    if k == 101 || k == 113 {
+    if k == 113 {
         let index = vec_index(nid);
         if reads_slot(index, slot) {
             return nid;

@@ -122,8 +122,8 @@ fn an_index_from_a_range_can_be_out_of_bounds() {
         "for i in 0..v.len() { v = [9]; s += v[i]; }",
         "for i in 0..v.len() { s += v[i]; if i == 1 { v = [9]; } }",
         "for i in 0..v.len() { v.clear(); s += v[i]; }",
-        "for i in 0..v.len() { let e = v.pop(); s = s + v[i] + e; }",
-        "for i in 0..v.len() { let e = match i { 0 => v.pop(), _ => 0 }; s = s + v[i] + e; }",
+        "for i in 0..v.len() { let e = v.pop().unwrap_or(0); s = s + v[i] + e; }",
+        "for i in 0..v.len() { let e = match i { 0 => v.pop().unwrap_or(0), _ => 0 }; s = s + v[i] + e; }",
         "for i in 0..v.len() { s = s + empty(mut v) + v[i]; }",
     ] {
         let source = format!(
@@ -326,7 +326,7 @@ fn the_body_can_change_the_vector_in_place() {
         ("for e in v { v.clear(); v.push(7); s = s * 10 + e; } s = s * 10 + v.len();", "1231"),
         ("for e in v { v.push(e); s = s * 10 + e; } s = s * 10 + v.len();", "1236"),
         ("for e in v { empty(mut v); s = s * 10 + e; }", "123"),
-        ("let g = |x| v.pop() + x; for e in v { s = s * 10 + e; g(1); } s = s * 10 + v.len();", "1230"),
+        ("let g = |x| v.pop().unwrap_or(0) + x; for e in v { s = s * 10 + e; g(1); } s = s * 10 + v.len();", "1230"),
         ("for a in v { for b in v { v[2] = b; s = s * 10 + b; } }", "123123123"),
         ("for e in v { v = mk(5); v.clear(); s = s * 10 + e; }", "123"),
         ("let mut h = new H { v: mk(4) }; for e in h.v { h.v.clear(); h.v.push(9); s = s * 10 + e; }", "456"),
@@ -388,7 +388,7 @@ fn enumerate_goes_over_the_elements_that_the_vector_had_at_the_start() {
             11223,
         ),
         (
-            "for (i, x) in v.enumerate() { let e = v.pop(); s = s * 100 + i * 10 + x + e; }",
+            "for (i, x) in v.enumerate() { let e = v.pop().unwrap_or(0); s = s * 100 + i * 10 + x + e; }",
             41424,
         ),
         (
@@ -499,7 +499,7 @@ fn a_call_in_a_loop_sees_what_the_loop_changes() {
         ("p.v.push(i); s = s * 10 + size(p.v);", "234"),
         ("grow(mut p.v, i); s = s * 10 + size(p.v);", "234"),
         (
-            "let w = [p.v.pop(), 1]; s = s * 10 + size(p.v) + w.len() - 2; p.v.push(i); p.v.push(i);",
+            "let w = [p.v.pop().unwrap_or(0), 1]; s = s * 10 + size(p.v) + w.len() - 2; p.v.push(i); p.v.push(i);",
             "12",
         ),
         // A channel changes without `mut`.
