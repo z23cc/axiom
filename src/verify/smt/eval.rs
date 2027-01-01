@@ -2461,9 +2461,7 @@ impl<'a> SmtBuilder<'a> {
                 .as_ref()
                 .is_some_and(|ty| self.get_needs_key(ty))
         {
-            self.unsupported_reason = Some(format!(
-                "a proof does not know whether the map `{root}` has the key of a `get`"
-            ));
+            self.unsupported_reason = Some(containers::unknown_key(root));
             return None;
         }
         let effects = self

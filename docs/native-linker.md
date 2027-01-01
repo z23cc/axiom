@@ -9,11 +9,10 @@ Axiom runtime.
 cat > lookup.ax <<'AX'
 module lookup
 fn main() -> u64 {
-    let mut v = Vec.new();
-    v.push(40);
-    let mut m = Map.new();
-    m.set(7, v.get(0));
-    m.get(7) + 2
+    let v = [40];
+    let mut m = Map<u64, u64>.new();
+    m[7] = v[0];
+    m[7] + 2
 }
 AX
 PATH=/nonexistent ./target/release/axiom build lookup.ax --fast -o lookup --run

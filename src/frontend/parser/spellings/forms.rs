@@ -112,49 +112,14 @@ impl Parser {
         let Some(operator) = self.token_at(operator.span.start) else {
             return;
         };
-        let place = self.range(first, operator - 1);
-        // It is a place to write to, and not a read.
-        self.spellings.retain(|n| {
-            n.rule.code != MAP_GET.code || n.site.as_ref().map(|s| &s.0) != Some(&place)
-        });
         let is_element = match target {
             Expr::TableIndex { .. } => true,
             Expr::MethodCallExpr { method, .. } => method == "$index",
             _ => false,
         };
-        let op = match &self.tokens[operator].kind {
-            TokenKind::Eq => {
-                self.compound(target, value, first, operator, is_element);
-                return;
-            }
-            TokenKind::PlusEq => BinOp::Add,
-            TokenKind::MinusEq => BinOp::Sub,
-            TokenKind::OpEq(op) => *op,
-            _ => return,
-        };
-        let Some(open) = self.opening(operator - 1).filter(|_| is_element) else {
-            return;
-        };
-        let op = op.as_str();
-        let map = self.text(self.start(first)..self.start(open));
-        let index = self.text(self.end(open)..self.start(operator - 1));
-        let read = format!("= {map}.get_or({index}, {ZERO}) {op} ");
-        let end = self.last();
-        let loose = matches!(value, Expr::Binary { .. }) && !self.is_closed(operator + 1, end - 1);
-        let (open, shut) = if loose { ("(", ")") } else { ("", "") };
-        let last = self.tokens[end - 1].span.end;
-        let edits = vec![
-            (
-                self.tokens[operator].span.start..self.tokens[operator + 1].span.start,
-                read + open,
-            ),
-            (last..last, shut.into()),
-        ];
-        // The value was computed before the read, and the key once.
-        let same = stable_operand(target) && stable_operand(value);
-        self.note(MAP_COMPOUND, edits)
-            .at(place, Want::Map)
-            .only_if(same);
+        if self.tokens[operator].kind == TokenKind::Eq {
+            self.compound(target, value, first, operator, is_element);
+        }
     }
 
     /// Notes `n = n + 1`.

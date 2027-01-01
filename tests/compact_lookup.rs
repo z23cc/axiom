@@ -9,12 +9,12 @@ fn check_lookups(element: &str, ty: &str, first: &str, target: &str, fallback: &
              v.push({first});
              v.push({target});
              let expected: {ty} = v[1];
-             let indexed: Option<{ty}> = v.get_opt(1);
+             let indexed: Option<{ty}> = v.get(1);
              let found: Option<{ty}> = v.find_opt(|x| x == {target});
              if expected != {target} {{ return 1; }}
              if indexed.unwrap_or({fallback}) != expected {{ return 2; }}
              if found.unwrap_or({fallback}) != expected {{ return 3; }}
-             if v.get_opt(v.len()).unwrap_or({fallback}) != {fallback} {{ return 4; }}
+             if v.get(v.len()).unwrap_or({fallback}) != {fallback} {{ return 4; }}
              if v.find_opt(|x| x < {first}).unwrap_or({fallback}) != {fallback} {{ return 5; }}
              42
          }}"

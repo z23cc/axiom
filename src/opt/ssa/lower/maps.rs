@@ -53,19 +53,15 @@ impl FullLowerCtx<'_, '_> {
             }
             "get" => {
                 let word = self.emit_rt(&symbol("get"), &[h, args[0]], TypeExpr::U64, span);
-                // A number, a key, a `bool` and a `str` have a value for a key that is not there.
-                let there = match unwrap_ty(&val_ty) {
-                    TypeExpr::Union(_) => Some(has(self, "has")),
-                    // The word is an address.
+                let cond = match unwrap_ty(&val_ty) {
+                    // The word is an address, and zero if the key is not there.
                     TypeExpr::Named(_) | TypeExpr::Typestate(..) => {
-                        Some(self.emit_ty(TypeExpr::Bool, SsaOp::IntToBool(word), span))
+                        self.emit_ty(TypeExpr::Bool, SsaOp::IntToBool(word), span)
                     }
-                    _ => None,
+                    _ => has(self, "has"),
                 };
-                if let Some(cond) = there {
-                    let fault = Fault::Index;
-                    self.emit_ty(TypeExpr::Unit, SsaOp::Assert { cond, fault }, span);
-                }
+                let fault = Fault::Index;
+                self.emit_ty(TypeExpr::Unit, SsaOp::Assert { cond, fault }, span);
                 self.map_value(word, &val_ty, span)
             }
             "get_or" => {
@@ -108,7 +104,7 @@ impl FullLowerCtx<'_, '_> {
             "keys" => self.emit_rt(&symbol("keys"), &[h], map_elem_vec_ty(&key_ty), span),
             "values" if packet_words.is_some() => {
                 return Err(format!(
-                    "ssa lower: line {}: a compiled program has no vector of `{}`; read the values with `get`",
+                    "ssa lower: line {}: a compiled program has no vector of `{}`; read the values with `[]`",
                     span.line,
                     written(&val_ty)
                 ));

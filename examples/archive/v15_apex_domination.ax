@@ -20,7 +20,7 @@ fn demo_collections() -> u64 {
         v.push(i + 1);
     }
     v[0] = 1000;
-    let last = v.pop();
+    let last = v.pop().unwrap_or(0);
     let vsum = v.wrapping_sum();
 
     let mut m = Map<u64, u64>.new();

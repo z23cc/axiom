@@ -125,15 +125,8 @@ impl Interpreter<'_> {
         let map = Container::Map(id);
         let stored = self.world.maps[id].get(key).cloned();
         if stored.is_none() {
-            let ty = self
-                .world
-                .elem_tys
-                .get(&map)
-                .map(|ty| self.types.resolve(ty));
-            if let Some(TypeExpr::Named(_) | TypeExpr::Typestate(..) | TypeExpr::Union(_)) = ty {
-                let missing = "the key is not in the map";
-                return Err(RuntimeFault::RuntimeError(missing.into()));
-            }
+            let missing = "the key is not in the map";
+            return Err(RuntimeFault::RuntimeError(missing.into()));
         }
         Ok(self.element(map, stored))
     }

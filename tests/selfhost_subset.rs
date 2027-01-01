@@ -265,7 +265,7 @@ fn main() -> u64 {
     let mut r = v.wrapping_sum() + m.get_or(9, 0);
     if m.has(1) { r += 100000; }
     if m.has(9) { r += 1000; }
-    let p = v.pop();
+    let p = v.pop().unwrap_or(0);
     r + p * 10000 + v.len() + m.len()
 }",
     "111180",

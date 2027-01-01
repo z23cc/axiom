@@ -103,7 +103,7 @@ For a pair use `let (first, _) = pair;`. Explicit tuple constructors select
 fields by index even when the initializer lists them out of order.
 
 Pass plain values to `assert`, `assert_eq` and `Console.print`. A scalar
-returned by `v.get(i)` is a copy. Update the container explicitly when
+returned by `v[i]` is a copy. Update the container explicitly when
 the change must persist.
 
 ## Contract names

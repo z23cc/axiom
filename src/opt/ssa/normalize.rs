@@ -466,7 +466,8 @@ impl Normalize<'_> {
                     ("Clock", "now_ms", 0) => "axiom_time_now_ms",
                     ("Clock", "now_ns", 0) => "axiom_time_now_ns",
                     (n, "new", 0) if is_map(n) => "axiom_map_new",
-                    (_, "get", 1) if instance => "axiom_map_get",
+                    // It stops without the key.
+                    (_, "get", 1) if instance => return None,
                     (_, "set", 2) if instance => "axiom_map_set",
                     (_, "len", 0) if instance => "axiom_map_len",
                     (_, "has", 1) if instance => "axiom_map_has",

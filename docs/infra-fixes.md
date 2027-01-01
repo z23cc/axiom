@@ -42,15 +42,15 @@ type of a value is not known. `axiom check --json` lists these in
 
 `axiom fix <file.ax|dir> --syntax` applies these fixes until none is left.
 Every edit keeps the comments and the layout. Most keep the syntax tree,
-too. After the others, such as `v[i]` for `v.get(i)`, the checker has to
+too. After the others, such as `v[i] = x` for `v.set(i, x)`, the checker has to
 find the same as before, and each `Option` and `Result` needs the same
 type. It proves nothing, so check the program again. Without `--write` it
 only reports. The exit code is 2 if a file does not parse or a place is
 left.
 
-Some rules need the type of a value: `m.get(k)` of a `Map` becomes
-`m.get_or(k, 0)`, with the zero value of its type. Without the type, or if
-an operand with a call would run in another order, the place is listed.
+Some rules need the type of a value: `get_opt` is an old name of `get` only
+for a `Vec` or a `Map`. Without the type, or if an operand with a call would
+run in another order, the place is listed.
 
 A folder also gives its `.rs`, `.sh` and `.md` files: the programs in Rust
 string literals, which can be templates for `format!`, in here-documents

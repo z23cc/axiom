@@ -24,15 +24,15 @@ property once that prefix includes the observed index.
 
 | Function | Result for the supplied k | Manual obligations |
 | --- | --- | ---: |
-| maximum | At least v.get(k), with best initialized to zero | 17/17 |
-| minimum | At most v.get(k), with best initialized to U64.MAX | 17/17 |
+| maximum | At least v[k], with best initialized to zero | 17/17 |
+| minimum | At most v[k], with best initialized to U64.MAX | 17/17 |
 | locate | Match x or return the length, with no earlier match at k | 19/19 |
 | copy | Preserve length and the element at k | 17/17 |
-| mask | Preserve length and set element k to the low eight bits of v.get(k) | 17/17 |
+| mask | Preserve length and set element k to the low eight bits of v[k] | 17/17 |
 
 The extrema contracts establish one-sided bounds. They do not require
 the returned value to occur in the input. The contracts observe one k
-per invocation. For example, repeatedly pushing `v.get(k)` satisfies the
+per invocation. For example, repeatedly pushing `v[k]` satisfies the
 copy postcondition. The intended implementations scan independently of k.
 
 The five bare targets remove both `invariant` and `decreases` from the

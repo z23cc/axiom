@@ -188,6 +188,7 @@ fn reentered_fill_requires_a_clear_on_every_entry_for_direct_stores() {
 
 fn lower_vec_sum(source: &str) -> SsaFn {
     let mut module = parse_module(source).unwrap();
+    crate::mono::specialize_module(&mut module);
     crate::opt::drop_pass::insert_deterministic_drops(&mut module);
     let Item::Fn(f) = &module.items[0] else {
         panic!("expected function")
@@ -341,7 +342,7 @@ fn fuse_vec_sum_rejects_unproven_fills_and_other_vector_uses() {
         (7, "v.push(i);", "v.wrapping_sum()"),
         (8, "if i != 3 { v.push(i); }", "v.wrapping_sum()"),
         (8, "v.push(i);", "v.set(0, 42); v.wrapping_sum()"),
-        (8, "v.push(i);", "v.wrapping_sum() +% v.get(0)"),
+        (8, "v.push(i);", "v.wrapping_sum() +% v[0]"),
         (8, "v.push(i);", "v.wrapping_sum() +% v.len()"),
         (8, "v.push(i);", "v.wrapping_sum() +% v.wrapping_sum()"),
         (
@@ -666,7 +667,7 @@ fn affine_kernels_keep_the_right_lanes_and_scale_the_offset() {
         (
             "let mut acc = 7;
              for i in 0..v.len() {
-                 let x = v.get(i);
+                 let x = v[i];
                  if x < 8 {} else { acc = acc +% (x *% 5 +% 2); }
              }
              acc",
@@ -744,7 +745,7 @@ fn affine_reductions_require_safe_integer_sums_and_independent_elements() {
                 let mut n = v.len();
                 let mut acc = 7;
                 let mut i = 0;
-                while i < n {{ let x = v.get(i); {body} i = i + 1; }}
+                while i < n {{ let x = v[i]; {body} i = i + 1; }}
                 acc
             }}"
         );

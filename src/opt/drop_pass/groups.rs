@@ -253,7 +253,7 @@ fn only_a_group_with_something_to_keep_has_markers() {
         group(&mut stmts, 0, Group::Statement, f.span, known);
         stmts.iter().filter(|stmt| marker(stmt).is_some()).count()
     };
-    let numbers = "let a: u64 = v.get(n) + 1; let b: u64 = f(n); v.push(a); let c = a;";
+    let numbers = "let a: u64 = v[n] + 1; let b: u64 = f(n); v.push(a); let c = a;";
     let last = "let a = n; v.push(look(mk(1)));";
     let temporary = "let a = look(mk(1)); let b = a;";
     let variable = "let a = rows; let b = n;";

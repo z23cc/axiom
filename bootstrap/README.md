@@ -113,7 +113,7 @@ busy the machine is. Only a query that hangs ends after ten minutes.
 
 The LLVM backend accepts named `Vec<u64>` values and vector literals as read-only borrows
 in ordinary functions. Contracts can use `v.view().len()` and
-`v.view().get(i)` to reason about reads. The verifier checks the index
+`v[i]` to reason about reads. The verifier checks the index
 bound on each path. A caller whose preconditions cannot be proved still
 needs runtime checks and fails strict verification.
 The caller can mutate a named vector after the call. Literal arguments

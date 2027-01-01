@@ -277,6 +277,7 @@ impl Parser {
                             span: self.site(first, bspan),
                         };
                         self.call_spellings(&expr, first);
+                        mark_option_read(&mut expr);
                         continue;
                     }
                 }
@@ -290,6 +291,7 @@ impl Parser {
                         span: self.site(first, rspan),
                     };
                     self.call_spellings(&expr, first);
+                    mark_option_read(&mut expr);
                     continue;
                 }
                 expr = Expr::FieldAccess {
@@ -1344,5 +1346,20 @@ pub(crate) fn pattern_binds(pat: &Pattern) -> Vec<&str> {
         | Pattern::Range { .. }
         | Pattern::Bool(_)
         | Pattern::Str(_) => Vec::new(),
+    }
+}
+
+/// Gives the call `e` of a method `get` or `pop` the name in `OPTION_READS`.
+fn mark_option_read(e: &mut Expr) {
+    let (Expr::MethodCall { method, args, .. } | Expr::MethodCallExpr { method, args, .. }) = e
+    else {
+        return;
+    };
+    let args = args.len();
+    let found = OPTION_READS
+        .iter()
+        .find(|read| method == read.plain && args == read.args);
+    if let Some(read) = found {
+        *method = read.marked.into();
     }
 }

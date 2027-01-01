@@ -32,6 +32,7 @@ mod map_snapshots;
 mod map_values;
 mod moves;
 mod named_readers;
+mod option_reads;
 mod ownership_order;
 mod races;
 mod reassigned_owners;

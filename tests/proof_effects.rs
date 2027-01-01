@@ -1411,7 +1411,7 @@ fn index_assignment_and_call_argument_evaluation_order() {
     // No program can ask what the function gets here.
     for source in [
         "fn add(mut v: Vec<u64>, x: u64) { v.push(x); }
-         fn f(mut v: Vec<u64>) -> u64 { add(mut v, v.pop()); v.len() }",
+         fn f(mut v: Vec<u64>) -> u64 { add(mut v, v.pop().unwrap_or(0)); v.len() }",
         "fn poke(mut v: Vec<u64>, i: u64, x: u64) requires { i < v.len() } { v[i] = x; }
          fn reset(mut v: Vec<u64>) -> u64 { v = [1]; 7 }
          fn f(mut v: Vec<u64>) requires { v.len() == 5000 } { poke(mut v, 4999, reset(mut v)); }",

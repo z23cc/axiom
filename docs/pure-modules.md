@@ -148,18 +148,18 @@ An index counts bytes. A range is a start and an exclusive end.
 
 ## Values that may be absent
 
-Use `v.get_opt(index)`, `v.find_opt(predicate)`, `map.get_opt(key)` or
+Use `v.get(index)`, `v.find_opt(predicate)`, `m.get(key)`, `v.pop()` or
 `Str.find_byte_opt(text, byte, start)` when a missing entry matters. A
 vector search returns the first matching **element**. A string search
 returns the byte **index**. Zero and negative values remain valid data.
-Compact storage reads use the same value types as `get`, so a byte
+Compact storage reads use the same value types as `v[i]`, so a byte
 lookup returns `Option<u64>` and an f32 lookup returns `Option<f64>`.
 
 ```axiom
 pure module sample
 fn main() -> u64 {
     let values = [0, 41];
-    values.get_opt(1).map(|n| n + 1).unwrap_or(0)
+    values.get(1).map(|n| n + 1).unwrap_or(0)
 }
 ```
 

@@ -6,7 +6,7 @@ mod literals;
 mod methods;
 mod tables;
 use super::maps::KeyUse;
-use crate::verify::expr_ty::{TryKind, container_elem_ty, container_method_ty};
+use crate::verify::expr_ty::{TryKind, container_elem_ty, container_method_ty, vec_elem_ty};
 
 // A closure parameter starts out with a guessed u64 type. Resolving its call to a
 // global here would bake in a different target from the one at the call site.
@@ -91,8 +91,11 @@ impl Checker<'_> {
                     "a snapshot cannot share a {} with a custom drop",
                     elem.display()
                 ),
-                vec!["read the values with `get`".into()],
+                vec!["read the values with `[]`".into()],
             );
+        }
+        if method == "pop" && !self.types.can_clone(&TypeExpr::Named(container.into())) {
+            return self.unknown_method(container, method, sym, span);
         }
         match self
             .types
@@ -120,6 +123,32 @@ impl Checker<'_> {
             self.error("CLONE_OWNED_ELEMENT", sym, span, message, vec![advice]);
             return TypeExpr::Unit;
         }
+        let is_removal = method == "pop" && vec_elem_ty(owner).is_some();
+        let reads = |name: &&str| {
+            vec_elem_ty(owner).is_some() || *name == "get" && parse_map_kv_tys(owner).is_some()
+        };
+        let read = option_read(method).filter(reads);
+        if let Some(name) = read.or(is_removal.then_some("pop")) {
+            // `opt::generic_fns` replaces a call that is right.
+            if self.types.can_clone(&TypeExpr::Named(owner.into())) {
+                let message = format!(
+                    "`{name}` of {owner} gives an `Option` of the standard library, which is not known here"
+                );
+                let advice = "give the type that hides it another name, or read with `[]`".into();
+                self.error("UNKNOWN_METHOD", sym, span, message, vec![advice]);
+                return TypeExpr::Unit;
+            }
+            let message = format!(
+                "`{name}` cannot give an element of {owner}: the `Option` would own it as well"
+            );
+            let advice = match name {
+                "get" => "check that the element is there, and read it with `[]`",
+                _ => "read the last element with `[]`",
+            };
+            self.error("OPTION_OF_OWNED", sym, span, message, vec![advice.into()]);
+            return TypeExpr::Unit;
+        }
+        let method = source_method(method);
         let checked = method.strip_suffix("_unchecked");
         let advice = match checked.filter(|name| container_method_ty(owner, name).is_some()) {
             Some(checked) => vec![format!(

@@ -183,7 +183,7 @@ impl Machine<'_> {
     fn vec(&mut self, method: &str, args: &[Val]) -> Result<Val, Stop> {
         let outside = "runtime error";
         Ok(match (method, args) {
-            ("new", _) => {
+            ("new" | "new_u8", _) => {
                 self.vecs.push(Vec::new());
                 Val::Vec(self.vecs.len() - 1)
             }
@@ -191,6 +191,7 @@ impl Machine<'_> {
                 self.vecs[*vec].push(*n);
                 Val::Unit
             }
+            ("drop" | "__drop", [Val::Vec(_)]) => Val::Unit,
             ("len", [Val::Vec(vec)]) => Val::Int(self.vecs[*vec].len() as u64),
             ("get" | "get_unchecked", [Val::Vec(vec), Val::Int(at)]) => {
                 Val::Int(*self.vecs[*vec].get(*at as usize).ok_or(outside)?)
@@ -277,9 +278,9 @@ impl Program {
                 format!("(if {cond} {{ {n} }} else {{ {other} }})")
             }
             14 => format!("({var} / {})", self.rng.of(&VARS)),
-            17 => "v.get(b % 2)".into(),
-            18 => "v.get(i % 3)".into(),
-            19 => "w.get(i % 2)".into(),
+            17 => "v[b % 2]".into(),
+            18 => "v[i % 3]".into(),
+            19 => "w[i % 2]".into(),
             20 => "v.len()".into(),
             _ => n.to_string(),
         }
@@ -479,7 +480,8 @@ struct Count {
 
 /// Runs `f`, the first item of `source`, in every form that the pass gets it in.
 fn examine(source: &str, args: &[[u64; 2]], count: &mut Count) {
-    let module = parse_module(source).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
+    let mut module = parse_module(source).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
+    crate::mono::specialize_module(&mut module);
     let Item::Fn(f) = &module.items[0] else {
         panic!("no function\n{source}")
     };
@@ -583,7 +585,8 @@ fn a_counter_that_wraps_in_an_inner_loop_counts_no_rounds() {
 
 /// The code of `f` that the backends get: the full form, and the direct form if it has one.
 fn compiled(source: &str) -> Vec<SsaFn> {
-    let module = parse_module(source).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
+    let mut module = parse_module(source).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
+    crate::mono::specialize_module(&mut module);
     let Item::Fn(f) = &module.items[0] else {
         panic!("no function\n{source}")
     };
@@ -855,7 +858,7 @@ fn these_loops_keep_their_overflow_check() {
             v.push(a); v.push(b);
             let mut s: u64 = 0;
             let mut i: u64 = 0;
-            while i < v.len() { s = s + v.get(i); i = i + 1; }
+            while i < v.len() { s = s + v[i]; i = i + 1; }
             s",
             [[MAX, 1], [MAX, 0]],
         ),

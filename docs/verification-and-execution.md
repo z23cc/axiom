@@ -35,7 +35,7 @@ A `decreases` on a function counts only the calls that the function makes of its
 
 The key of a table row is its number, and a program can compare a key with a `u64` by `<`, `<=`, `>` and `>=`. A read or write of `T[k]` in a function with a contract adds the obligation `k < T.len()`, also inside of the contract. A function that gets a key therefore needs `requires { k < T.len() }`. `T.insert(..)` takes one argument per column. A struct passed to a single-column table is the value of that column. A proof knows that `T.insert(..)` adds one row and returns its key. After any other change of the number of rows, such as `T.clear()`, it does not know the number. A caller of a function with a contract knows only what the contract says about the table. If such a function writes a cell and keeps the rows, its `ensures` needs `T.len() == old(T.len())`.
 
-`m.get(k)` of a key that the map does not have gives 0, `false` or an empty text. A struct, an enum or a container has no such value, so there a missing key is a fault. A `get` from such a map in a function with a contract adds the obligation that the map has the key. Ask `m.has(k)` before, or use `m.get_or(k, v)`. A proof follows the keys of a map if they are of type `u64`, `i64`, `Key<T>` or `str`. With `bool` keys such a `get` is not proven.
+A read `m[k]` of a key that the map does not have stops the program, also in `m[k] += x`. In a function with a contract, such a read adds the obligation that the map has the key, also inside of the contract. Ask `m.has(k)` before, or use `m.get_or(k, v)`. `m.get(k)`, `v.get(i)` and `v.pop()` give an `Option` and have no obligation: they are `None` for a missing key, for an index after the end and for an empty vector. An element that owns memory cannot go into an `Option`, so `get` and `pop` refuse a vector or a map of such elements. A proof follows the keys of a map if they are of type `u64`, `i64`, `Key<T>` or `str`. With `bool` keys such a read is not proven.
 
 A proof result is stored between runs only under a key that belongs to the user and the installed solvers (`axiom/proof.key` in `$XDG_STATE_HOME` or `~/.local/state`). A stored result without a valid seal is ignored.
 
@@ -81,7 +81,7 @@ axiom captures examples/proof_views.ax --json
 axiom prove examples/proof_views.ax --fn public_value --noninterference --json
 ```
 
-- In specifications, use `v.view().len()`, `v.view().get(i)` and `m.view().has(k)` on named read-only inputs, locals and results. The supported containers are `Vec<u64>`, `Vec<u8>` and maps with u64 keys and u64 or i64 values. Use a u64 variable or literal for the index. A vector read adds a bounds obligation. A map read follows the existing missing-key semantics. Guards and interpreter contracts lower views to ordinary reads without materializing snapshots. Executable code cannot store a view.
+- In specifications, use `v.view().len()`, `v[i]` and `m.view().has(k)` on named read-only inputs, locals and results. The supported containers are `Vec<u64>`, `Vec<u8>` and maps with u64 keys and u64 or i64 values. Use a u64 variable or literal for the index. A vector read adds a bounds obligation. A map read adds the obligation that the map has the key. Guards and interpreter contracts lower views to ordinary reads without materializing snapshots. Executable code cannot store a view.
 - Tier 1 follows signed elements through vector literals, reads and writes. An empty literal in a branch takes the declared vector type. Each indexed read still needs a bounds proof. For an unknown element of a refined integer type such as `i32`, the proof can use the full range of its underlying word. Writes still have to satisfy the refinement.
 - Tier 1 can expand a vector sum with a known length or a direct upper bound through 16 elements in `requires`. The verifier tracks length bounds through `push` and `pop` and applies the limit to the length at the sum. It tries an inductive element relationship for a zero-based identity fill followed by an indexed read. Z3 must prove the base and step before the relationship can be used.
 - `captures` summarizes declared effects, possible callback invocations in tasks or arenas, named callback effects and parameter memory that may be returned, shared or stored. Check `limitations` for unresolved generic code and merged origin bits. These are conservative summaries. An empty list does not establish purity.
@@ -294,12 +294,12 @@ and [quadratic rows](../tests/nested_inference.rs).
 ### Prove a property at an arbitrary vector index
 
 For a scan of the form `while i < v.len()` advancing by one, a read-only
-`u64` parameter `k` in a postcondition such as `r >= v.get(k)` can serve as
+`u64` parameter `k` in a postcondition such as `r >= v[k]` can serve as
 an observer. If the function returns `best`, the prefix candidate is
-`k >= i || best >= v.get(k)`. The first branch postpones the comparison
+`k >= i || best >= v[k]`. The first branch postpones the comparison
 until the loop visits that element. For a vector result the generator
 also tries `out.len() == i`. For an early return of the scan index, a
-postcondition such as `k >= r || v.get(k) != x` already supplies the guard.
+postcondition such as `k >= r || v[k] != x` already supplies the guard.
 
 The observer is an ordinary argument. A proof covers all inputs satisfying
 the declared preconditions. To conclude that **one result** covers every
@@ -518,15 +518,15 @@ The prover tracks lengths and byte counts for these vectors. Sorting and reversi
 
 Map snapshots keep insertion order. For `Map<K, V>`, `keys()` returns a vector of keys and `values()` returns a vector of values. The loop `for (k, v) in m` reads these snapshots. Signed numbers stay signed and booleans stay booleans. Snapshots use full words and retain the range checks of `Vec<u16>`, `Vec<u32>` and `Vec<i32>`, while `u8` and `f32` yield `Vec<u64>` and `Vec<f64>` respectively. To get packed storage, copy the elements into a new `Vec<u8>` or `Vec<f32>`.
 
-Each snapshot keeps a share of any container it holds, even if the map is cleared. A value with a custom `drop` cannot be shared this way. Read it with `get`. Use `get` in compiled programs for structs and enums stored in map entries as well.
+Each snapshot keeps a share of any container it holds, even if the map is cleared. A value with a custom `drop` cannot be shared this way. Read it with `m[k]`. Use `m[k]` in compiled programs for structs and enums stored in map entries as well.
 
-For a vector of containers such as `Vec<Vec<f64>>`, a call with `mut rows[i]` can mutate the row or replace it. The call evaluates the index once and writes the final row back to the original vector. An alias of the old row keeps its share. Passing a copy such as `mut rows.get(i)` for replacement reports `CHANGE_OF_COPY`.
+For a vector of containers such as `Vec<Vec<f64>>`, a call with `mut rows[i]` can mutate the row or replace it. The call evaluates the index once and writes the final row back to the original vector. An alias of the old row keeps its share.
 
 A vector owns its elements, and a map owns its values. For supported element types, when the type of `x` needs an owner (a vector, a map, a channel, or a struct or enum that has one of these or a `drop`), `v.push(x)`, `v.set(i, x)`, `v[i] = x`, `m.set(k, x)`, `m[k] = x` and the literal `[x]` move `x` into the container. A later use of `x`, or of another name for the same value, is the error `AFFINE_USE_AFTER_MOVE`. A vector or a map in a variable can get a new value after that: `rows.push(row); row = Vec.new();`.
 
 Write `let w = take v;` or `w = take v;` to move a `Vec`, `Map`, `StrBuf` or a struct to another variable. The rules are those of a `take` argument: `v` cannot be used afterward until it gets a new value, and a borrowed value, a field or an element cannot be moved. `v.clone()` makes a copy of a `Vec`, `Map` or `StrBuf` with storage of its own. A container whose elements own memory themselves has no `clone`.
 
-A value that is only borrowed cannot go into a container, because it already has an owner. The error is `MVS_MOVE_FROM_BORROW`. Borrowed values are a parameter without `take`, a field of a struct, an element (`v[i]`, `v.get(i)`), the variable of a `for` over a vector, and the parameters and captures of a closure. A variable that gets one of these with `y = x` borrows it too. Take the value over, or keep a copy:
+A value that is only borrowed cannot go into a container, because it already has an owner. The error is `MVS_MOVE_FROM_BORROW`. Borrowed values are a parameter without `take`, a field of a struct, an element (`v[i]`), the variable of a `for` over a vector, and the parameters and captures of a closure. A variable that gets one of these with `y = x` borrows it too. Take the value over, or keep a copy:
 
 ```axiom
 fn add_row(mut grid: Vec<Vec<u64>>, take row: Vec<u64>) { grid.push(row); }
@@ -548,12 +548,12 @@ A vector can also own structs with a custom `drop` and plain scalar or string fi
 
 The interpreter, JIT and native builds also support vectors of `JsonDoc`.
 
-A variable that reads an element with a custom `Drop`, including a `JsonDoc` or a struct containing such a resource, borrows it from its map or vector. Finish using it before `set`, indexed assignment, `remove`, `clear`, reassignment of the container or a call that takes it as `mut`. The checker reports `DROP_EXPIRED_BORROW` on a later read, even when the write might affect a different key or index. An argument that borrows an element must stay valid while the remaining arguments are evaluated. For example, `both(m.get(1), wipe(mut m))` is rejected. A number or string copied out before the change stays valid.
+A variable that reads an element with a custom `Drop`, including a `JsonDoc` or a struct containing such a resource, borrows it from its map or vector. Finish using it before `set`, indexed assignment, `remove`, `clear`, reassignment of the container or a call that takes it as `mut`. The checker reports `DROP_EXPIRED_BORROW` on a later read, even when the write might affect a different key or index. An argument that borrows an element must stay valid while the remaining arguments are evaluated. For example, `both(m[1], wipe(mut m))` is rejected. A number or string copied out before the change stays valid.
 
-The borrow belongs to the place that the element was read from. After `let x = s.a.get(1)`, a change of `s.b` keeps `x` valid and a change of `s.a` ends it. A row with a name is an owner of its own. After `let row = m.get(1)` and `let x = row.get(0)`, `m.remove(1)` keeps `x` valid because `row` still has it, but a change of the row itself ends `x`. `m.get(1).get(0)` has no such owner between. A method with `mut self` counts as a change of all fields. A closure changes a container when it runs, and a handler arm when the handled code does. A `while` condition also reads what the body of the turn before left. A `let` in a contract can name a borrowed element.
+The borrow belongs to the place that the element was read from. After `let x = s.a[1]`, a change of `s.b` keeps `x` valid and a change of `s.a` ends it. A row with a name is an owner of its own. After `let row = m[1]` and `let x = row[0]`, `m.remove(1)` keeps `x` valid because `row` still has it, but a change of the row itself ends `x`. `m[1][0]` has no such owner between. A method with `mut self` counts as a change of all fields. A closure changes a container when it runs, and a handler arm when the handled code does. A `while` condition also reads what the body of the turn before left. A `let` in a contract can name a borrowed element.
 
 
-A vector releases what each element owns on replacement and final release. This applies recursively to nested containers and to fields of structs and enum variants. For example, replacing a `Some(row)` in a `Vec<Option<Vec<bool>>>` releases the vector's share of `row`. Saving an element with `let x = v[i]` or `let x = v.get(i)` keeps a share of its containers until `x` leaves scope. An element that is used without a name, as in `both(v[i], wipe(mut v))` or `match v[i] { Some(row) if wipe(mut v) => row.len(), _ => 0 }`, keeps one until its statement ends if something in that statement can replace it.
+A vector releases what each element owns on replacement and final release. This applies recursively to nested containers and to fields of structs and enum variants. For example, replacing a `Some(row)` in a `Vec<Option<Vec<bool>>>` releases the vector's share of `row`. Saving an element with `let x = v[i]` keeps a share of its containers until `x` leaves scope. An element that is used without a name, as in `both(v[i], wipe(mut v))` or `match v[i] { Some(row) if wipe(mut v) => row.len(), _ => 0 }`, keeps one until its statement ends if something in that statement can replace it.
 
 A `for` loop reads the sequence from the start of the loop. Its snapshot retains shared rows until iteration ends. When an element has a custom destructor, the loop borrows the resources for all iterations. If the body can replace an element, it must exit with `break` or `return` on that path before using the borrow again. Discarding the snapshot does not run the destructors a second time.
 

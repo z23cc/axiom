@@ -17,6 +17,11 @@ pub(super) const ENTRIES: &[Entry] = &[
         "Rename the contract binding so the parameter remains visible.",
     ),
     Entry::new(
+        "OPTION_OF_OWNED",
+        "`get` or `pop` would put an element in an `Option`, but the element owns memory.",
+        "Check that the element is there, and read it with `[]`.",
+    ),
+    Entry::new(
         "PATTERN_BINDING",
         "A pattern requests an unavailable payload or binds a name inconsistently across alternatives.",
         "Bind the whole variant with `as` or split the alternatives into separate arms.",
@@ -112,6 +117,11 @@ pub(super) const ENTRIES: &[Entry] = &[
         "Apply the quick fix or run `axiom fix --syntax --write`.",
     ),
     Entry::new(
+        "SYNTAX_GET_OPT",
+        "An old spelling: write `get` for `get_opt`.",
+        "Apply the quick fix or run `axiom fix --syntax --write`.",
+    ),
+    Entry::new(
         "SYNTAX_IF_SEMICOLON",
         "An old spelling: no `;` after the block of an `if` statement.",
         "Apply the quick fix or run `axiom fix --syntax --write`.",
@@ -119,11 +129,6 @@ pub(super) const ENTRIES: &[Entry] = &[
     Entry::new(
         "SYNTAX_IMPORT_SEMICOLON",
         "An old spelling: end an `import` with `;`.",
-        "Apply the quick fix or run `axiom fix --syntax --write`.",
-    ),
-    Entry::new(
-        "SYNTAX_INDEX_GET",
-        "An old spelling: write `v[i]` for `v.get(i)`.",
         "Apply the quick fix or run `axiom fix --syntax --write`.",
     ),
     Entry::new(
@@ -139,16 +144,6 @@ pub(super) const ENTRIES: &[Entry] = &[
     Entry::new(
         "SYNTAX_LIST_TYPE",
         "An old spelling: write the type of the elements: `Vec<str>.with_capacity(n)`.",
-        "Apply the quick fix or run `axiom fix --syntax --write`.",
-    ),
-    Entry::new(
-        "SYNTAX_MAP_COMPOUND",
-        "An old spelling: say what a missing key counts as: `m[k] = m.get_or(k, 0) + x` for `m[k] += x`.",
-        "Apply the quick fix or run `axiom fix --syntax --write`.",
-    ),
-    Entry::new(
-        "SYNTAX_MAP_GET",
-        "An old spelling: say what a missing key gives: `m.get_or(k, 0)`.",
         "Apply the quick fix or run `axiom fix --syntax --write`.",
     ),
     Entry::new(

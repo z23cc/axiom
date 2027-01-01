@@ -855,6 +855,13 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     return Err(format!("[TYPE_MISMATCH] line {}: {wrong}", span.line));
                 }
             }
+            // `Vec.pop` of the library calls it, if there is an element.
+            if let (Some(elem), "pop", "Vec<f64>" | "Vec<str>") = (&element, method, n.as_str()) {
+                let val = self.emit_rt("axiom_vec_pop", &[h], TypeExpr::U64, span);
+                let to_ty = elem.clone();
+                let unbox = SsaOp::UnboxI64 { val, to_ty };
+                return Ok(self.emit_ty(elem.clone(), unbox, span));
+            }
             match n.as_str() {
                 _ if word_vec_elem(n).is_some() => {
                     let elem = element.unwrap();

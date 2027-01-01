@@ -699,7 +699,7 @@ mod tests {
                 let n = v.len();
                 let mut acc = 0;
                 for i in 0..n {{
-                    let x = v.get(i);
+                    let x = v[i];
                     acc = acc +% ({delta});
                 }}
                 acc

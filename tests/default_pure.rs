@@ -180,7 +180,7 @@ fn an_argument_cannot_change_what_an_argument_before_it_lends() {
         "keep(mut n, inc(mut n))",
         "p.count(mut n, inc(mut n))",
         "push(mut v, push(mut v, 7))",
-        "push(mut v, v.pop())",
+        "push(mut v, v.pop().unwrap_or(0))",
         "put(mut p, put(mut p, 2))",
         "put(mut p, p.put(2))",
         "add(mut p.a, inc(mut p.a))",

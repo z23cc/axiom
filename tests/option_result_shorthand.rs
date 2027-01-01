@@ -225,8 +225,8 @@ fn vec_get_opt_and_inline_map_and_then_callbacks_use_shorthand() {
         r#"module callbacks
 fn main() -> u64 {
     let v = [40];
-    if v.get_opt(1).and_then(|n| Some(n)).is_some() { return 1; }
-    let nested = v.get_opt(0).map(|n| Some(n + 1));
+    if v.get(1).and_then(|n| Some(n)).is_some() { return 1; }
+    let nested = v.get(0).map(|n| Some(n + 1));
     let inner = match nested { Some(x) => x, None => None, };
     let next = inner.and_then(|x| Some(x + 1));
     match next { Some(n) => n, None => 2, }

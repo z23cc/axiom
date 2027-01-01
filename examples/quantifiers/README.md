@@ -20,7 +20,7 @@ invariants and expressions.
   vector.
 * Compare unsigned literals, the index, captured u64 variables and elements
   of v using equality, inequality or order. Combine comparisons with
-  `!`, `&&` and `||`. Both `v[i]` and `v.get(i)` work. A range starting
+  `!`, `&&` and `||`. A range starting
   at 1 also admits the predecessor `i - 1` as an index.
 * `v.contains(x)` for a u64 variable or literal means that some position
   in the whole vector contains x. Duplicates do not affect this answer.

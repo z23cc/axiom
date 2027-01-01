@@ -285,7 +285,10 @@ impl EffectScan<'_> {
         if known.is_none()
             && !receiver.is_empty()
             && super::builtins::OPS.iter().any(|op| {
-                !op.module && op.owner != super::builtins::TABLE && op.name == method && op.mutates
+                !op.module
+                    && op.owner != super::builtins::TABLE
+                    && op.name == source_method(method)
+                    && op.mutates
             })
         {
             out.vars.insert(receiver.to_string());

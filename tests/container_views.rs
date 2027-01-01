@@ -7,7 +7,8 @@ use axiom::{
 };
 
 fn verify(source: &str, cases: &[(&str, axiom::smt::VerifyStatus)]) {
-    let m = parse_module(source).unwrap();
+    let mut m = parse_module(source).unwrap();
+    axiom::stdlib::link_referenced_stdlib(&mut m);
     let check = check_module(&m);
     assert!(!check.has_errors(), "{:?}", check.diagnostics);
     for (name, expected) in cases {
@@ -189,7 +190,7 @@ fn push_of_pop_does_not_force_an_even_sum() {
     verify(
         r#"module parity
         fn even(mut v: Vec<u64>) -> u64 requires { v.len() <= 1 }
-            ensures |r| { r % 2 == 0 } { v.push(v.pop()); v.wrapping_sum() }"#,
+            ensures |r| { r % 2 == 0 } { v.push(v.pop().unwrap_or(0)); v.wrapping_sum() }"#,
         &[("even", ProofFailed)],
     );
 }
@@ -198,7 +199,7 @@ fn push_of_pop_does_not_force_an_even_sum() {
 fn push_of_pop_restores_a_single_element() {
     let source = r#"module restore
         fn main() -> u64 ensures |r| { r == 5 } {
-            let mut v: Vec<u64> = []; v.push(5); v.push(v.pop()); v.wrapping_sum()
+            let mut v: Vec<u64> = []; v.push(5); v.push(v.pop().unwrap_or(0)); v.wrapping_sum()
         }"#;
     let module = parse_module(source).unwrap();
     let mut interp = Interpreter::new(&module, 1);
@@ -208,12 +209,13 @@ fn push_of_pop_restores_a_single_element() {
 
 #[test]
 fn get_checks_bounds_after_popping_its_index() {
-    let module = parse_module(
+    let mut module = parse_module(
         r#"module popped_index
         fn read(mut v: Vec<u64>) -> u64 requires { v.len() == 1, v[0] == 0 }
-            ensures |r| { r == 0 } { v[v.pop()] }"#,
+            ensures |r| { r == 0 } { v[v.pop().unwrap_or(0)] }"#,
     )
     .unwrap();
+    axiom::stdlib::link_referenced_stdlib(&mut module);
     let check = check_module(&module);
     assert!(!check.has_errors(), "{:?}", check.diagnostics);
     let proof = verify_single_fn(&module, "read").unwrap();
@@ -240,10 +242,10 @@ fn bounded_sums_require_a_current_unaliased_receiver() {
             v.clear(); v.wrapping_sum()
         }
         fn write(mut v: Vec<u64>) -> u64 requires { v.len() == 1 } ensures |r| { r == 0 } {
-            v[0] = v.pop(); 0
+            v[0] = v.pop().unwrap_or(0); 0
         }
         fn order(mut v: Vec<u64>) -> u64 requires { v.len() == 3, v[2] == 0, v[1] == 5 }
-            ensures |r| { r == 5 } { v.set(v.pop(), v.pop()); v.wrapping_sum() }
+            ensures |r| { r == 5 } { v.set(v.pop().unwrap_or(0), v.pop().unwrap_or(0)); v.wrapping_sum() }
         "#,
         &[
             ("copied", Proven),

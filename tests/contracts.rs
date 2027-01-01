@@ -592,7 +592,7 @@ fn vec_array_ops(x: u64) -> u64
     v.push(x);
     v[0] = 15;
     v.push(x);
-    let last = v.pop();
+    let last = v.pop().unwrap_or(0);
     v[0] + v[1] + last
 }
 

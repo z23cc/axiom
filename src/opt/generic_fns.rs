@@ -516,15 +516,23 @@ impl GenericMonomorphizer {
     // Resolve these methods before generic ADTs lose their type arguments.
     // Ordinary function specialization then handles the callback's return type.
     fn result_method(&mut self, expr: &mut Expr, env: &Env) {
-        if self.result_helpers.is_empty() {
-            return;
-        }
         let (Expr::MethodCall { method, .. } | Expr::MethodCallExpr { method, .. }) = &*expr else {
             return;
         };
+        let read = option_read(method);
+        if self.result_helpers.is_empty() && read.is_none() {
+            return;
+        }
         if !matches!(
             method.as_str(),
-            "map" | "map_err" | "and_then" | "get_opt" | "find_opt" | "find_byte_opt" | "clone"
+            "map"
+                | "map_err"
+                | "and_then"
+                | "$get"
+                | "$pop"
+                | "find_opt"
+                | "find_byte_opt"
+                | "clone"
         ) {
             return;
         }
@@ -550,12 +558,24 @@ impl GenericMonomorphizer {
                 {
                     return;
                 }
+                // The same is true for taking an element out of its container.
+                Some("Vec" | "Map") if read.is_some() && !self.types.can_clone(ty) => return,
                 Some("StrBuf") if method == "clone" => "StrBuf",
+                Some(owner) if read.is_some() && !matches!(owner, "Vec" | "Map") => {
+                    let (Expr::MethodCall { method, .. } | Expr::MethodCallExpr { method, .. }) =
+                        expr
+                    else {
+                        unreachable!()
+                    };
+                    *method = read.unwrap_or_default().into();
+                    return;
+                }
                 Some(owner @ ("Option" | "Result" | "Vec" | "Map")) => owner,
                 _ => return,
             }
         };
-        let callee = format!("__axiom_{}_{method}", owner.to_ascii_lowercase());
+        let name = source_method(method);
+        let callee = format!("__axiom_{}_{name}", owner.to_ascii_lowercase());
         if !self.result_helpers.contains(&callee) {
             return;
         }
@@ -579,7 +599,7 @@ impl GenericMonomorphizer {
             } => (Some(*receiver), method, args),
             _ => unreachable!(),
         };
-        if method != "get_opt"
+        if method != "$get"
             && let [arg] = args.as_mut_slice()
             && let Expr::Var(name, sp) = &arg.expr
             && !env.contains_key(name)
@@ -592,7 +612,11 @@ impl GenericMonomorphizer {
             };
         }
         if let Some(receiver) = receiver {
-            args.insert(0, CallArg::read(receiver));
+            let mut receiver = CallArg::read(receiver);
+            if method == "$pop" {
+                receiver.mode = ParamMode::Mut;
+            }
+            args.insert(0, receiver);
         }
         *expr = Expr::Call { callee, args, span };
     }

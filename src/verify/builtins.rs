@@ -1,7 +1,7 @@
 //! Language operations implemented directly by the engines. Linked libraries use their own declarations.
 use super::check::{parse_channel_elem_ty, parse_map_kv_tys};
 use super::expr_ty::{map_elem_vec_ty, vec_elem_ty, word_vec_elem};
-use crate::ast::{Item, Module, TypeExpr};
+use crate::ast::{Item, Module, OPTION_READS, TypeExpr};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
@@ -34,6 +34,20 @@ impl Op {
             TABLE => "Table",
             TEXT => "str",
             owner => owner,
+        }
+    }
+
+    /// What a call in a source returns. `get` and `pop` are also operations of the compiler, which
+    /// give the element itself: see `OPTION_READS`.
+    pub(crate) fn source_result(&self, receiver: &str) -> TypeExpr {
+        let result = self.result(receiver);
+        let gives_option = !self.module
+            && self.owner != "Tensor"
+            && OPTION_READS.iter().any(|read| read.plain == self.name);
+        if gives_option {
+            TypeExpr::Named(format!("Option<{}>", result.display()))
+        } else {
+            result
         }
     }
 
@@ -303,11 +317,11 @@ pub const OPS: &[Op] = &[
     op!(module "Vec", "new_f32", [], "Vec<f32>", "", false, "Create an empty vector of single-precision values."),
     op!(module "Vec", "with_capacity_f32", ["u64"], "Vec<f32>", "", false, "Create a single-precision vector with the given capacity."),
     op!(instance "Vec", "push", ["T"], "unit", "", true, "Append one element."),
-    op!(instance "Vec", "get", ["u64"], "T", "", false, "Read the element at an index."),
+    op!(instance "Vec", "get", ["u64"], "T", "", false, "Return the element at an index, or `None` after the end."),
     op!(instance "Vec", "set", ["u64", "T"], "unit", "", true, "Replace the element at an index."),
     op!(instance "Vec", "len", [], "u64", "", false, "Return the number of elements."),
     op!(instance "Vec", "reserve", ["u64"], "unit", "", true, "Reserve storage for elements."),
-    op!(instance "Vec", "pop", [], "T", "", true, "Remove and return the last element, or zero if empty."),
+    op!(instance "Vec", "pop", [], "T", "", true, "Remove the last element and return it, or `None` if there is none."),
     op!(instance "Vec", "sort", [], "unit", "", true, "Sort the elements in ascending order."),
     op!(instance "Vec", "reverse", [], "unit", "", true, "Reverse the elements in place."),
     op!(instance "Vec", "clear", [], "unit", "", true, "Remove all elements."),
@@ -324,28 +338,29 @@ pub const OPS: &[Op] = &[
     op!(instance "Vec", "all", ["Fn"], "bool", "", false, "Check whether every element satisfies a predicate."),
     op!(instance "Vec", "find", ["Fn"], "i64", "", false, "Return the first matching value or -1 if none matches."),
     op!(instance "Vec<f32>", "push", ["f64"], "unit", "", true, "Append one element."),
-    op!(instance "Vec<f32>", "get", ["u64"], "f64", "", false, "Read the element at an index."),
+    op!(instance "Vec<f32>", "get", ["u64"], "f64", "", false, "Return the element at an index, or `None` after the end."),
     op!(instance "Vec<f32>", "set", ["u64", "f64"], "unit", "", true, "Replace the element at an index."),
     op!(instance "Vec<f32>", "len", [], "u64", "", false, "Return the number of elements."),
     op!(instance "Vec<f32>", "reserve", ["u64"], "unit", "", true, "Reserve storage for elements."),
-    op!(instance "Vec<f32>", "pop", [], "f64", "", true, "Remove and return the last element, or zero if empty."),
+    op!(instance "Vec<f32>", "pop", [], "f64", "", true, "Remove the last element and return it, or `None` if there is none."),
     op!(instance "Vec<f32>", "sum", [], "f64", "", false, "Return the sum of all elements."),
     op!(instance "Vec<f32>", "bytes", [], "u64", "", false, "Return the byte size of the stored elements."),
     op!(instance "Vec<u8>", "push", ["u64"], "unit", "", true, "Append one element."),
-    op!(instance "Vec<u8>", "get", ["u64"], "u64", "", false, "Read the element at an index."),
+    op!(instance "Vec<u8>", "get", ["u64"], "u64", "", false, "Return the element at an index, or `None` after the end."),
     op!(instance "Vec<u8>", "set", ["u64", "u64"], "unit", "", true, "Replace the element at an index."),
     op!(instance "Vec<u8>", "len", [], "u64", "", false, "Return the number of elements."),
     op!(instance "Vec<u8>", "reserve", ["u64"], "unit", "", true, "Reserve storage for elements."),
-    op!(instance "Vec<u8>", "pop", [], "u64", "", true, "Remove and return the last element, or zero if empty."),
+    op!(instance "Vec<u8>", "pop", [], "u64", "", true, "Remove the last element and return it, or `None` if there is none."),
     op!(instance "Vec<u8>", "wrapping_sum", [], "u64", "", false, "Sum the elements modulo 2^64."),
     op!(instance "Vec<u8>", "bytes", [], "u64", "", false, "Return the byte size of the stored elements."),
     op!(instance "Vec<u8>", "__freeze_utf8", [], "str", "", true, "Consume validated UTF-8 bytes as a string for std_bytes."),
     op!(instance "Vec<u8>", "__copy_utf8", [], "str", "", false, "Copy validated UTF-8 bytes into a string for std_bytes."),
     op!(instance "Vec<str>", "push", ["str"], "unit", "", true, "Append one element."),
-    op!(instance "Vec<str>", "get", ["u64"], "str", "", false, "Read the element at an index."),
+    op!(instance "Vec<str>", "get", ["u64"], "str", "", false, "Return the element at an index, or `None` after the end."),
     op!(instance "Vec<str>", "set", ["u64", "str"], "unit", "", true, "Replace the element at an index."),
     op!(instance "Vec<str>", "len", [], "u64", "", false, "Return the number of elements."),
     op!(instance "Vec<str>", "reserve", ["u64"], "unit", "", true, "Reserve storage for elements."),
+    op!(instance "Vec<str>", "pop", [], "str", "", true, "Remove the last element and return it, or `None` if there is none."),
     op!(instance "Vec<str>", "sort", [], "unit", "", true, "Sort the elements in ascending order."),
     op!(instance "Vec<str>", "reverse", [], "unit", "", true, "Reverse the elements in place."),
     op!(instance "Vec<str>", "clear", [], "unit", "", true, "Remove all elements."),
@@ -353,10 +368,11 @@ pub const OPS: &[Op] = &[
     op!(instance "Vec<str>", "slice", ["u64", "u64"], "Vec<str>", "", false, "Copy elements from the start index up to the exclusive end."),
     op!(instance "Vec<str>", "join", ["str"], "str", "", false, "Join the texts with a separator."),
     op!(instance "Vec<f64>", "push", ["f64"], "unit", "", true, "Append one element."),
-    op!(instance "Vec<f64>", "get", ["u64"], "f64", "", false, "Read the element at an index."),
+    op!(instance "Vec<f64>", "get", ["u64"], "f64", "", false, "Return the element at an index, or `None` after the end."),
     op!(instance "Vec<f64>", "set", ["u64", "f64"], "unit", "", true, "Replace the element at an index."),
     op!(instance "Vec<f64>", "len", [], "u64", "", false, "Return the number of elements."),
     op!(instance "Vec<f64>", "reserve", ["u64"], "unit", "", true, "Reserve storage for elements."),
+    op!(instance "Vec<f64>", "pop", [], "f64", "", true, "Remove the last element and return it, or `None` if there is none."),
     op!(instance "Vec<f64>", "sort", [], "unit", "", true, "Sort the elements in ascending order."),
     op!(instance "Vec<f64>", "reverse", [], "unit", "", true, "Reverse the elements in place."),
     op!(instance "Vec<f64>", "clear", [], "unit", "", true, "Remove all elements."),
@@ -365,12 +381,13 @@ pub const OPS: &[Op] = &[
     op!(instance "Vec<f64>", "sum", [], "f64", "", false, "Return the sum of all elements."),
     op!(instance "Vec<f64>", "bytes", [], "u64", "", false, "Return the byte size of the stored elements."),
     op!(instance "Vec<T>", "push", ["T"], "unit", "", true, "Append one element."),
-    op!(instance "Vec<T>", "get", ["u64"], "T", "", false, "Read the element at an index."),
+    op!(instance "Vec<T>", "get", ["u64"], "T", "", false, "Return the element at an index, or `None` after the end."),
     op!(instance "Vec<T>", "set", ["u64", "T"], "unit", "", true, "Replace the element at an index."),
     op!(instance "Vec<T>", "len", [], "u64", "", false, "Return the number of elements."),
     op!(instance "Vec<T>", "reserve", ["u64"], "unit", "", true, "Reserve storage for elements."),
+    op!(instance "Vec<T>", "pop", [], "T", "", true, "Remove the last element and return it, or `None` if there is none."),
     op!(instance "Map", "set", ["K", "V"], "unit", "", true, "Insert a key and value or replace the existing value."),
-    op!(instance "Map", "get", ["K"], "V", "", false, "Look up the value for a key."),
+    op!(instance "Map", "get", ["K"], "V", "", false, "Return the value for a key, or `None` if it is missing."),
     op!(instance "Map", "get_or", ["K", "V"], "V", "", false, "Return the value for a key or the supplied default."),
     op!(instance "Map", "has", ["K"], "bool", "", false, "Check whether the key is present."),
     op!(instance "Map", "remove", ["K"], "bool", "", true, "Remove a key and report whether it was present."),

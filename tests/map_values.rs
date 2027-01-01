@@ -32,7 +32,7 @@ fn main() -> u64 {
     let there = m.get_or(key(5), new P { a: 70, b: 71 });
     let missing = m.get_or(key(500), new P { a: 70, b: 71 });
     if there.a * 100 + there.b != 510 || missing.a * 100 + missing.b != 7071 { return 3; }
-    if m.get_opt(key(6)).unwrap_or(new P { a: 1, b: 2 }).b != 12 || m.get_opt(key(500)).is_some() { return 4; }
+    if m.get(key(6)).unwrap_or(new P { a: 1, b: 2 }).b != 12 || m.get(key(500)).is_some() { return 4; }
     if !m.remove(key(7)) || m.remove(key(7)) || m.has(key(7)) || m.len() != 149 || m[key(8)].b != 16 { return 5; }
     m.clear();
     if m.len() != 0 || m.has(key(8)) { return 6; }
@@ -197,7 +197,7 @@ table U { n: u64 }
 fn main() -> u64 uses { U } {
     let mut m = Map<KEY, Key<U>>.new();
     m[key(1)] = U.insert(4); m[key(2)] = U.insert(5);
-    let found = match m.get_opt(key(1)) { Some(k) => U[k].n, None => 0 };
+    let found = match m.get(key(1)) { Some(k) => U[k].n, None => 0 };
     U[m.get(key(1))].n * 1000 + U[m[key(1)]].n * 100 + U[m.get(key(2))].n * 10 + found
 }";
     for_each_key(first_row, |source| engines::runs(source, ALL, "4454"));
@@ -339,7 +339,7 @@ fn main() -> u64 {
     m[key(1)] = new P { a: 6, b: 7 };
     m.values().len() + 41
 }";
-    let message = "line 6: a compiled program has no vector of `P`; read the values with `get`";
+    let message = "line 6: a compiled program has no vector of `P`; read the values with `[]`";
     for_each_key(source, |source| {
         engines::runs(source, &ALL[..1], "42");
         for args in &ALL[1..] {

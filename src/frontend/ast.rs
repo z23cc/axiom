@@ -1483,3 +1483,39 @@ impl Expr {
         }
     }
 }
+
+/// A method of a list or a map that gives an `Option`.
+///
+/// `get` and `pop` are also the names of the element read and the removal that the compiler itself
+/// writes, for `v[i]` and the like. They give the element, and stop the program without one. So the
+/// parser writes a call in the source with a name of its own. `opt::shorthand` or `opt::generic_fns`
+/// replaces it, as soon as the type of the receiver is known.
+pub(crate) struct OptionRead {
+    pub plain: &'static str,
+    pub marked: &'static str,
+    pub args: usize,
+}
+
+pub(crate) const OPTION_READS: [OptionRead; 2] = [
+    OptionRead {
+        plain: "get",
+        marked: "$get",
+        args: 1,
+    },
+    OptionRead {
+        plain: "pop",
+        marked: "$pop",
+        args: 0,
+    },
+];
+
+/// The name in the source of the method `name`, if it is the marked one of `OPTION_READS`.
+pub(crate) fn option_read(name: &str) -> Option<&'static str> {
+    let found = OPTION_READS.iter().find(|read| read.marked == name);
+    found.map(|read| read.plain)
+}
+
+/// The name of a method as the source has it.
+pub(crate) fn source_method(name: &str) -> &str {
+    option_read(name).unwrap_or(name)
+}

@@ -12,6 +12,7 @@
 //! The place also decides that `0 - 7` is signed. It becomes `-7` where the program needs an `i64`.
 
 mod elements;
+mod options;
 mod places;
 mod sites;
 mod texts;
@@ -27,6 +28,7 @@ use crate::verify::expr_ty::{
     DeclaredTypes, TryKind, VarTy, closure_sig, hides_fn, pipeline_elem_ty, vec_elem_arg,
     vec_elem_ty,
 };
+pub(crate) use options::unmark_option_reads;
 use places::{Callee, Known, let_stmt, read_field};
 pub(crate) use places::{check_places, is_compound_part};
 pub(crate) use sites::{Holds, Sites, site_types};
@@ -73,7 +75,10 @@ fn desugar_with(m: &mut Module, decls: &Decls) -> Vec<Diagnostic> {
         match item {
             Item::Fn(f) => desugar_fn(decls, f, None, &mut diagnostics),
             Item::Impl(im) => {
-                let this = TypeExpr::Named(im.target_ty.clone());
+                let this = (
+                    TypeExpr::Named(im.target_ty.clone()),
+                    im.type_params.clone(),
+                );
                 for f in &mut im.methods {
                     desugar_fn(decls, f, Some(&this), &mut diagnostics);
                 }
@@ -111,7 +116,13 @@ fn desugar_with(m: &mut Module, decls: &Decls) -> Vec<Diagnostic> {
     diagnostics
 }
 
-fn desugar_fn(decls: &Decls, f: &mut FnDef, this: Option<&TypeExpr>, out: &mut Vec<Diagnostic>) {
+/// `this` has the type and the type parameters of the `impl` of `f`.
+fn desugar_fn(
+    decls: &Decls,
+    f: &mut FnDef,
+    this: Option<&(TypeExpr, Vec<String>)>,
+    out: &mut Vec<Diagnostic>,
+) {
     let mut found = block_has_shorthand(&mut f.body);
     for e in contract(f) {
         found |= has_shorthand(e);
@@ -119,13 +130,15 @@ fn desugar_fn(decls: &Decls, f: &mut FnDef, this: Option<&TypeExpr>, out: &mut V
     if !found && decls.sites.is_none() {
         return;
     }
+    let impl_params = this.map_or(Vec::new(), |(_, params)| params.clone());
     let this: Subst = this
-        .map(|ty| ("Self".into(), ty.clone()))
+        .map(|(ty, _)| ("Self".into(), ty.clone()))
         .into_iter()
         .collect();
     let ret = subst_type_expr(&f.ret_ty, &this);
     let mut pass = Desugar::new(decls, f.name.clone(), Some(ret.clone()));
     pass.type_params.clone_from(&f.type_params);
+    pass.impl_params = impl_params;
     for p in &f.params {
         pass.declare(&p.name, Some(subst_type_expr(&p.ty, &this)));
     }
@@ -342,6 +355,8 @@ struct Desugar<'a> {
     /// Set by `check_places`, which runs when no shorthand is left.
     refinements: Option<&'a Refinements>,
     type_params: Vec<String>,
+    /// The type parameters of the `impl` around the function.
+    impl_params: Vec<String>,
     /// What to do right before and right after the current statement.
     before: Vec<Stmt>,
     after: Vec<Stmt>,
@@ -380,6 +395,7 @@ impl<'a> Desugar<'a> {
             diagnostics: Vec::new(),
             refinements: None,
             type_params: Vec::new(),
+            impl_params: Vec::new(),
             before: Vec::new(),
             after: Vec::new(),
             written: Vec::new(),
@@ -930,7 +946,9 @@ impl<'a> Desugar<'a> {
         }
         if let Expr::MethodCall { receiver, .. } = e
             && let Some(ty) = self.in_scope(receiver).flatten()
-            && let Some(ty) = self.text_call(e, Some(&ty))
+            && let Some(ty) = self
+                .text_call(e, Some(&ty))
+                .or_else(|| self.option_read_in_impl(e, &ty))
         {
             return Some(ty);
         }
@@ -1096,11 +1114,14 @@ impl<'a> Desugar<'a> {
                 ..
             } => match self.in_scope(receiver) {
                 Some(ty) => {
+                    self.settle_option_read(method, ty.as_ref());
                     let ty = self.method_call(ty, method, args, expected, span);
                     self.check_receiver(&Expr::Var(receiver.clone(), span), method);
                     ty
                 }
                 None => {
+                    // A function of a module or of a type.
+                    *method = source_method(method).into();
                     self.note_new_map(span, expected);
                     let ty = self.static_call(receiver, method, args, span);
                     self.empty_container(receiver, method, expected).or(ty)
@@ -1110,6 +1131,11 @@ impl<'a> Desugar<'a> {
                 let ty = self.expr(receiver, None);
                 self.note_value(span, ty.as_ref());
                 if let Some(ty) = self.text_call(e, ty.as_ref()) {
+                    return Some(ty);
+                }
+                if let Some(owner) = &ty
+                    && let Some(ty) = self.option_read_in_impl(e, owner)
+                {
                     return Some(ty);
                 }
                 let Expr::MethodCallExpr {
@@ -1126,6 +1152,7 @@ impl<'a> Desugar<'a> {
                 {
                     *method = of_container.into();
                 }
+                self.settle_option_read(method, ty.as_ref());
                 let ty = self.method_call(ty, method, args, expected, span);
                 self.check_receiver(receiver, method);
                 ty
@@ -1678,7 +1705,7 @@ impl<'a> Desugar<'a> {
         };
         if let Some((key, value)) = parse_map_kv_tys(name) {
             return match method {
-                "get_opt" => (vec![key], option(&value)),
+                "$get" => (vec![key], option(&value)),
                 "set" | "get_or" => (vec![key, value], None),
                 _ => (vec![key], None),
             };
@@ -1695,7 +1722,8 @@ impl<'a> Desugar<'a> {
             return (params, None);
         }
         match method {
-            "get_opt" => (vec![TypeExpr::U64], option(&elem)),
+            "$get" => (vec![TypeExpr::U64], option(&elem)),
+            "$pop" => (Vec::new(), option(&elem)),
             "find_opt" => (function(&elem, &TypeExpr::Bool), option(&elem)),
             "filter" | "any" | "all" | "find" => (function(&elem, &TypeExpr::Bool), None),
             "map" => (function(&elem, &self.fresh()), None),
@@ -2444,9 +2472,16 @@ fn has_shorthand(e: &mut Expr) -> bool {
         _ if is_empty_vec(e) || is_below_zero(e) || is_text_call(e) => true,
         Expr::Var(name, _)
         | Expr::Call { callee: name, .. }
-        | Expr::MethodCall { receiver: name, .. } => enum_of(name).is_some(),
+        | Expr::MethodCall { receiver: name, .. }
+            if enum_of(name).is_some() =>
+        {
+            true
+        }
+        Expr::MethodCall { method, .. } => option_read(method).is_some(),
         Expr::Match { arms, .. } => arms.iter().any(|arm| in_pattern(&arm.pattern)),
-        Expr::MethodCallExpr { method, .. } => element_method(method).is_some(),
+        Expr::MethodCallExpr { method, .. } => {
+            element_method(method).is_some() || option_read(method).is_some()
+        }
         _ => false,
     };
     if !found {

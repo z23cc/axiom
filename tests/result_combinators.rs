@@ -67,12 +67,12 @@ fn vec_get_opt_distinguishes_zero_from_an_out_of_bounds_index() {
         r#"module vec_lookup
 fn main() -> u64 {
     let mut v: Vec<u64> = [];
-    if v.get_opt(0).is_some() { return 1; }
+    if v.get(0).is_some() { return 1; }
     v.push(0);
     v.push(42);
-    if v.get_opt(0).unwrap_or(99) != 0 { return 2; }
-    if v.get_opt(v.len()).is_some() { return 3; }
-    v.get_opt(1).unwrap_or(4)
+    if v.get(0).unwrap_or(99) != 0 { return 2; }
+    if v.get(v.len()).is_some() { return 3; }
+    v.get(1).unwrap_or(4)
 }
 "#,
     );
@@ -86,9 +86,9 @@ fn main() -> u64 {
     let mut m = Map<u64, u64>.new();
     m[7] = 0;
     m[8] = 42;
-    if m.get_opt(7).unwrap_or(99) != 0 { return 1; }
-    if m.get_opt(9).is_some() { return 2; }
-    m.get_opt(8).unwrap_or(3)
+    if m.get(7).unwrap_or(99) != 0 { return 1; }
+    if m.get(9).is_some() { return 2; }
+    m.get(8).unwrap_or(3)
 }
 "#,
     );
@@ -136,9 +136,9 @@ fn map_get_opt_preserves_string_keys_and_values() {
 fn main() -> u64 {
     let mut m = Map<str, str>.new();
     m["lang"] = "Axiom";
-    let found: Option<str> = m.get_opt("lang");
+    let found: Option<str> = m.get("lang");
     if found.unwrap_or("missing") != "Axiom" { return 1; }
-    if m.get_opt("other").is_some() { return 2; }
+    if m.get("other").is_some() { return 2; }
     42
 }
 "#,

@@ -280,7 +280,7 @@ fn test_vec_growth_and_ops(n: u64) -> u64 {
         i += 1;
     }
     v[0] = 100;
-    let popped: u64 = v.pop();
+    let popped: u64 = v.pop().unwrap_or(0);
     v.wrapping_sum() + v.len() + v[1] + popped
 }
 

@@ -10,7 +10,7 @@ module v32_systems_velocity
 //      + Branchless `Select` (`CSEL`/`CMOV`) powering HeapSort & Binary Search!
 //   4. Cache-Line-Packed 16-Byte Flat `AxMap` (with full 2^64 sentinel support:
 //      `0`, `u64::MAX`, remove, re-insert) + Single-Pass RFC-8259 `Json.parse`!
-//   5. Bounds-Hoisted Direct NEON/SSE2 SIMD `for i in 0..n { acc = acc + v.get(i); }`!
+//   5. Bounds-Hoisted Direct NEON/SSE2 SIMD `for i in 0..n { acc = acc + v[i]; }`!
 // ============================================================================
 
 pub fn splitmix64_chain(n: u64, seed: u64) -> u64 {

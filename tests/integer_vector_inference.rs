@@ -258,7 +258,7 @@ fn nested_integer_vectors_with_mixed_signs_need_an_explicit_type() {
 fn unknown_generic_values_cannot_enter_default_word_vectors() {
     for arg in ["-7", "[1,2]"] {
         let source = format!(
-            "module m fn fill<T>(x: T) -> u64 {{ let mut v: Vec<u64> = []; for i in 0..3 {{ v.push(x); }} v.pop() }} fn main() -> u64 {{ fill({arg}) }}"
+            "module m fn fill<T>(x: T) -> u64 {{ let mut v: Vec<u64> = []; for i in 0..3 {{ v.push(x); }} v.pop().unwrap_or(0) }} fn main() -> u64 {{ fill({arg}) }}"
         );
         engines::no_check(&source, "TYPE_MISMATCH", "holds u64, found T");
     }

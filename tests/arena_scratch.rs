@@ -338,7 +338,10 @@ fn scalar_builtins_in_a_long_loop_keep_the_function_arena() {
             "let mut v = Vec.new(); v.push(1);",
             "if v.contains(i) { n += 1; }",
         ),
-        ("let mut v = Vec.new();", "v.push(i); n += v.pop();"),
+        (
+            "let mut v = Vec.new();",
+            "v.push(i); n += v.pop().unwrap_or(0);",
+        ),
         (
             "let mut m = Map<u64, u64>.new();",
             "m.set(i, i); if m.remove(i) { n += 1; }",
