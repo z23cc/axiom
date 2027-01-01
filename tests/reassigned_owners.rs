@@ -202,8 +202,8 @@ const KINDS: &[Row] = &[
         1,
     ),
     (
-        "fn work() -> u64 uses { Task } { let mut c: Channel<u64> = Channel.new(4);
-        for i in 0..3 { let d = c; c = Channel.new(4); d.send(i); c.send(d.recv() + 1); }
+        "fn work() -> u64 uses { Task } { let mut c: Channel<u64> = Channel.new();
+        for i in 0..3 { let d = c; c = Channel.new(); d.send(i); c.send(d.recv() + 1); }
         c.recv() }",
         3,
     ),

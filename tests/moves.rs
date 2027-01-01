@@ -162,7 +162,7 @@ fn a_new_value_replaces_one_that_was_moved() {
             "4277",
         ),
         (
-            "let mut buf = mk(0); let c = Channel<Vec<u64>>.new(4); for i in 0..3 { buf.push(i); let full = take buf; c.send(take full); buf = []; } END let r = c.recv(); r.len() * 1000 + buf.len() * 100 + j[0]",
+            "let mut buf = mk(0); let c = Channel<Vec<u64>>.new(); for i in 0..3 { buf.push(i); let full = take buf; c.send(take full); buf = []; } END let r = c.recv(); r.len() * 1000 + buf.len() * 100 + j[0]",
             "3077",
         ),
         (
@@ -261,7 +261,7 @@ fn a_value_with_an_owner_is_moved_from_no_place() {
         ),
         (
             "",
-            "let c = Channel<T>.new(4); c.send(take SRC); let r = c.recv(); r.first()",
+            "let c = Channel<T>.new(); c.send(take SRC); let r = c.recv(); r.first()",
         ),
         ("", "let w = SRC; eat(take w)"),
         ("", "(SRC).done()"),
@@ -410,7 +410,7 @@ fn a_matched_variant_only_borrows_the_value() {
             "let q = mkq(1); match q { Q.A as d => eatq(take d), Q.B => 9 }",
             "match mkq(1) { Q.A as d => eatq(take d), Q.B => 9 }",
             "let q = mkq(1); match q { Q.A as d => if 1 == 1 { let w = new W { q: d }; 1 } else { 0 }, Q.B => 9 }",
-            "let c = Channel<Q>.new(2); let q = mkq(1); match q { Q.A as d => if 1 == 1 { c.send(take d); 1 } else { 0 }, Q.B => 9 }",
+            "let c = Channel<Q>.new(); let q = mkq(1); match q { Q.A as d => if 1 == 1 { c.send(take d); 1 } else { 0 }, Q.B => 9 }",
         ],
     );
     not_owned(
@@ -664,7 +664,7 @@ fn a_value_with_one_owner_at_a_time_runs() {
     ];
     runs(&all_cases(&items, "Net", &tiers), ALL, "2");
     let tasks = [(
-        "let q = mkq(1); let c = Channel<Q>.new(2); c.send(take q); let r = c.recv(); match r { Q.A as d => d.v[1], Q.B => 9 }",
+        "let q = mkq(1); let c = Channel<Q>.new(); c.send(take q); let r = c.recv(); match r { Q.A as d => d.v[1], Q.B => 9 }",
         2,
     )];
     runs(&all_cases(&items, "Task", &tasks), ALL, "1");

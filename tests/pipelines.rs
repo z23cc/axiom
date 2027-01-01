@@ -192,19 +192,105 @@ fn a_search_compares_signed_numbers() {
         ("bool", "(-2..3).any(|x| x == 3)", "false"),
         ("bool", "(-5..0).all(|x| x < 0)", "true"),
         ("bool", "(-5..1).all(|x| x < 0)", "false"),
-        ("i64", "(-5..5).find(|x| x * x == 9)", "-3"),
-        ("i64", "(-5..5).find(|x| x * x == 7)", "-1"),
         (
             "bool",
             "let k: i64 = -2; let v = [1, 2]; v.map(|x| I64.from_bits(x) * k).any(|x| x == -4)",
             "true",
         ),
         ("bool", "(0..3).map(|x| x > 1).any(|x| x)", "true"),
-        // It gives an `i64`, whatever it searches.
-        ("i64", "(3..8).map(|x| x * x).find(|x| x > 20) - 30", "-5"),
-        ("i64", "let v = [4, 7]; v.find(|x| x > 4) - 10", "-3"),
-        ("i64", "[4, 7].filter(|x| x > 4).find(|x| x > 7)", "-1"),
     ]);
+}
+
+#[test]
+fn find_gives_the_element_in_its_own_type_or_none() {
+    let fns = "fn big(x: u64) -> bool { x > 4 }
+         struct P { a: u64, b: str }
+         struct Bag<T> { items: Vec<T> }
+         impl<T> Bag<T> {
+             fn pick(self, f: fn(T) -> bool) -> Option<T> { self.items.find(|x| f(x)) }
+         }
+         struct Own { x: u64 }
+         impl Own { fn find(self, n: u64) -> u64 { self.x + n } }
+";
+    all_give_with(
+        fns,
+        &[
+            ("i64", "(-5..5).find(|x| x * x == 9).unwrap_or(1)", "-3"),
+            // -1 is an element here, not a sign that there is none.
+            ("i64", "(-5..5).find(|x| x * x == 1).unwrap_or(7)", "-1"),
+            ("bool", "(-5..5).find(|x| x * x == 7).is_none()", "true"),
+            (
+                "u64",
+                "(3..8).map(|x| x * x).find(|x| x > 20).unwrap_or(0)",
+                "25",
+            ),
+            // The steps end with the element, before one of them divides by zero.
+            (
+                "u64",
+                "(0..5).map(|x| 10 / (3 - x)).find(|x| x > 4).unwrap_or(0)",
+                "5",
+            ),
+            (
+                "bool",
+                "[4, 7].filter(big).find(|x| x > 7).is_none()",
+                "true",
+            ),
+            ("u64", "(1..9).find(big).unwrap_or(0)", "5"),
+            (
+                "u64",
+                "let k = 2; let f = |x| x > k; [1, 2, 3].find(f).unwrap_or(0)",
+                "3",
+            ),
+            (
+                "u64",
+                "(0..4).find(|i| (0..i).find(|j| j == 1).is_some()).unwrap_or(0)",
+                "2",
+            ),
+            (
+                "f64",
+                "(0..4).map(|x| 0.5).find(|x| x > 0.1).unwrap_or(0.0)",
+                "0.5",
+            ),
+            (
+                "str",
+                "[\"a\", \"bb\"].find(|s| s.len() == 2).unwrap_or(\"\")",
+                "\"bb\"",
+            ),
+            (
+                "str",
+                "let ps = [new P { a: 1, b: \"x\" }, new P { a: 2, b: \"y\" }];
+                 match ps.find(|p| p.a == 2) { Some(p) => p.b, None => \"\" }",
+                "\"y\"",
+            ),
+            (
+                "u64",
+                "let b = new Bag<u64> { items: [3, 4] }; b.pick(|x| x > 3).unwrap_or(0)",
+                "4",
+            ),
+            ("u64", "let o = new Own { x: 3 }; o.find(4)", "7"),
+        ],
+    );
+    for (body, code, message) in [
+        (
+            "if (0..3).find(|x| x == 1) == 1 { 1 } else { 0 }",
+            "TYPE_MISMATCH",
+            "Option<u64>",
+        ),
+        (
+            "(0..3).find(|x| x + 1).unwrap_or(0)",
+            "TYPE_MISMATCH",
+            "returns bool",
+        ),
+        (
+            "[[1]].find(|x| true).unwrap_or([]).len()",
+            "OPTION_OF_OWNED",
+            "`find`",
+        ),
+    ] {
+        let source = format!("module m\nfn main() -> u64 {{ {body} }}");
+        let out = refused(&source, code);
+        assert!(out.contains(message), "{source}\n{out}");
+    }
 }
 
 #[test]
@@ -342,10 +428,6 @@ fn a_pipeline_with_the_wrong_types_is_refused() {
             "takes u64, but this step gives it i64",
         ),
         ("if (0..3).any(|x| x + 1) { 1 } else { 0 }", "returns bool"),
-        (
-            "if (0..3).map(|x| 1.5).find(|x| x > 1.0) == 1 { 1 } else { 0 }",
-            "gives f64",
-        ),
     ];
     for (body, message) in messages {
         let source = format!("module m\nfn main() -> u64 {{ {body} }}");

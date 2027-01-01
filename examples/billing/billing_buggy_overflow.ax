@@ -36,7 +36,7 @@ fn settle_unsafe(
     }
     Accounts[p.from].balance -= p.amount;
     Accounts[p.to].balance += p.amount;
-    let ts = Clock.now();
+    let ts = Clock.unix_seconds();
     let receipt_id = AuditLog.record(p.from, p.to, p.amount, ts);
     new Payment.Settled { receipt: receipt_id }
 }

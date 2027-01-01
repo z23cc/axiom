@@ -10,12 +10,12 @@ fn check_lookups(element: &str, ty: &str, first: &str, target: &str, fallback: &
              v.push({target});
              let expected: {ty} = v[1];
              let indexed: Option<{ty}> = v.get(1);
-             let found: Option<{ty}> = v.find_opt(|x| x == {target});
+             let found: Option<{ty}> = v.find(|x| x == {target});
              if expected != {target} {{ return 1; }}
              if indexed.unwrap_or({fallback}) != expected {{ return 2; }}
              if found.unwrap_or({fallback}) != expected {{ return 3; }}
              if v.get(v.len()).unwrap_or({fallback}) != {fallback} {{ return 4; }}
-             if v.find_opt(|x| x < {first}).unwrap_or({fallback}) != {fallback} {{ return 5; }}
+             if v.find(|x| x < {first}).unwrap_or({fallback}) != {fallback} {{ return 5; }}
              42
          }}"
     );
@@ -42,9 +42,9 @@ fn main() -> u64 {
     v.push(first);
     v.push(-1);
     v.push(-3);
-    let found: Option<i64> = v.find_opt(|x| x < 0);
+    let found: Option<i64> = v.find(|x| x < 0);
     if found.unwrap_or(first) != -1 { return 1; }
-    if v.find_opt(|x| x < -3).is_some() { return 2; }
+    if v.find(|x| x < -3).is_some() { return 2; }
     42
 }
 "#;

@@ -83,7 +83,7 @@ fn only_integer_vectors_offer_wrapping_sum() {
 #[test]
 fn incorrect_argument_counts_are_rejected() {
     for items in [
-        "fn f() uses { Clock } { Clock.now_ms(1); }",
+        "fn f() uses { Clock } { Clock.monotonic_ms(1); }",
         "fn f() { Tensor.zeros(1); }",
         "fn f() { let mut v: Vec<u64> = []; v.push(1, 2); }",
         "fn f() uses { Task } { Channel.new(1, 2); }",
@@ -94,7 +94,7 @@ fn incorrect_argument_counts_are_rejected() {
     }
     accepts(
         "fn f() uses { Task, Net, Console } {
-        let c = Channel.new(4);
+        let c = Channel.new();
         Net.send(1, 2, 3, 4);
         Console.print(1, 2, 3);
     }",
@@ -120,9 +120,9 @@ fn operations_require_their_effects_even_when_the_result_is_discarded() {
         ("", "Task.join_all()", "Task"),
         ("", "Mem.live_allocs()", "Mem"),
         ("", "Arena.freed_bytes()", "Mem"),
-        ("", "Clock.now_ms()", "Clock"),
-        ("", "Clock.now_ns()", "Clock"),
-        ("", "Clock.elapsed_us()", "Clock"),
+        ("", "Clock.monotonic_ms()", "Clock"),
+        ("", "Clock.monotonic_ns()", "Clock"),
+        ("", "Clock.monotonic_us()", "Clock"),
         ("", "Gpu.matmul_f32(1)", "Gpu"),
         ("", "Net.node_id()", "Net"),
         ("", "Net.send(1, 2, 3)", "Net"),
@@ -171,8 +171,8 @@ fn tests_can_call_functions_with_all_effects() {
 fn seeded_clock_replays_in_the_interpreter_and_jit() {
     let source = "module m
         fn main() -> u64 uses { Clock } {
-            let ms = Clock.now_ms();
-            let ns = Clock.now_ns();
+            let ms = Clock.monotonic_ms();
+            let ns = Clock.monotonic_ns();
             if ns / 1000000 == ms { ns } else { 0 }
         }";
     let engines: &[&[&str]] = &[

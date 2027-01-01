@@ -513,7 +513,7 @@ fn handle_sq(param: str, _body: str) -> str {
 }
 
 fn main() -> u64 uses { Net, Clock } {
-    let t0: u64 = Clock.now_ms();
+    let t0: u64 = Clock.monotonic_ms();
     let trimmed: str = "  hello-axiom-v31  ".trim_ascii();
     let sliced: str = trimmed.slice(6, 11);
     let replaced: str = trimmed.replace("-", "_");
@@ -543,7 +543,7 @@ fn main() -> u64 uses { Net, Clock } {
     }
     let post_resp: str = sanitize(Net.http_post("127.0.0.1", port, "/ping", "reactor_ok"));
     let p_ok: u64 = if post_resp == "pong=reactor_ok" { 200 } else { 0 };
-    let t1: u64 = Clock.now_ms();
+    let t1: u64 = Clock.monotonic_ms();
     let t_ok: u64 = if t1 >= t0 { 10 } else { 0 };
     s_ok + hits + p_ok + t_ok
 }

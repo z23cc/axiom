@@ -1515,7 +1515,7 @@ pub(crate) struct OptionRead {
     pub args: usize,
 }
 
-pub(crate) const OPTION_READS: [OptionRead; 2] = [
+pub(crate) const OPTION_READS: [OptionRead; 3] = [
     OptionRead {
         plain: "get",
         marked: "$get",
@@ -1525,6 +1525,12 @@ pub(crate) const OPTION_READS: [OptionRead; 2] = [
         plain: "pop",
         marked: "$pop",
         args: 0,
+    },
+    // Only the name of one that gives an `Option`.
+    OptionRead {
+        plain: "find",
+        marked: "$find",
+        args: 1,
     },
 ];
 

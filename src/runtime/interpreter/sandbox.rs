@@ -33,6 +33,7 @@ impl VirtualWorld {
             return Ok(());
         };
         let owner = op.owner;
+        let method = method.trim_start_matches('_');
         if op.effect.is_empty() && owner != "Tensor" {
             return Ok(());
         }
@@ -42,7 +43,7 @@ impl VirtualWorld {
         match (owner, method) {
             ("Fs", "read_text" | "write_text")
             | ("Io", "argc" | "arg" | "env" | "read_file" | "read_sibling")
-            | ("Clock", "now" | "now_ns" | "now_ms" | "elapsed_us")
+            | ("Clock", "unix_seconds" | "monotonic_ns" | "monotonic_ms" | "monotonic_us")
             | ("Console", "print")
             | ("Net", "node_id")
             | ("Rand", "next_u64" | "range")

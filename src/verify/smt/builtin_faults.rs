@@ -1,6 +1,8 @@
 //! Preconditions of partial builtins, on arguments that have already been evaluated.
 //! A request too large to represent fails independently of available memory.
+use super::eval::text_method;
 use super::*;
+use crate::opt::shorthand::{Demand, demand};
 use crate::verify::expr_ty::{packet_words, vec_elem_ty};
 
 impl SmtBuilder<'_> {
@@ -38,6 +40,44 @@ impl SmtBuilder<'_> {
                 );
                 return Some(());
             }
+            ("Str", _) => match demand(method) {
+                None => return Some(()),
+                Some(Demand::Pattern(nth)) => {
+                    let pattern = values.get(nth)?;
+                    let len = text_method("len", &[pattern], state);
+                    let Some(len) = len.and_then(|len| len.smt_expr()) else {
+                        self.unsupported_reason = Some(format!(
+                            "a proof does not know whether `{method}` looks for a text that is not empty"
+                        ));
+                        return None;
+                    };
+                    if len.parse::<u64>().is_ok_and(|len| len > 0) {
+                        return Some(());
+                    }
+                    self.require(
+                        format!("`{method}` needs a text that is not empty"),
+                        "empty_pattern".into(),
+                        format!("(> {len} 0)"),
+                        vec!["ensure the text to look for is not empty".into()],
+                        state,
+                    );
+                    return Some(());
+                }
+                Some(Demand::Byte(nth)) => {
+                    let byte = word(nth)?;
+                    if byte.parse::<u64>().is_ok_and(|byte| byte <= 255) {
+                        return Some(());
+                    }
+                    self.require(
+                        format!("`{method}` needs a byte"),
+                        "byte_range".into(),
+                        format!("(<= {byte} 255)"),
+                        vec!["ensure the value is at most 255".into()],
+                        state,
+                    );
+                    return Some(());
+                }
+            },
             (builtins::TABLE, "reserve") => (word(0)?, max / 8),
             (builtins::TABLE, "fill_seq") => {
                 let old = self.table_len(root, state)?.smt_expr()?;

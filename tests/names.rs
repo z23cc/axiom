@@ -563,7 +563,7 @@ fn a_table_of_the_entry_does_not_take_a_built_in_name_from_an_import() {
         pub fn code(n: u64) -> u64 {
             match half(n) { Ok(o) => o, Err(e) => 9 }
         }
-        pub fn now() -> u64 uses { Clock } { Clock.now_ms() }";
+        pub fn now() -> u64 uses { Clock } { Clock.monotonic_ms() }";
     for table in ["Result", "Clock", "Json"] {
         let main = format!(
             "module main

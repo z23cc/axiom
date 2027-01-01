@@ -379,7 +379,7 @@ unsafe extern "C" {
     pub fn axiom_hal_net_inject_fault(drop_requests: u64);
     pub fn axiom_hal_reset_real();
     pub fn axiom_hal_is_virtual() -> u64;
-    pub fn axiom_fs_read_text(path: *const i8) -> *const i8;
+    pub fn axiom_fs_find_text(path: *const i8) -> *mut c_void;
     pub fn axiom_fs_write_text(path: *const i8, content: *const i8) -> u64;
     fn axiom_console_str(s: *const i8);
     fn axiom_console_u64(v: u64);
@@ -404,7 +404,7 @@ unsafe extern "C" {
     pub fn axiom_io_argc() -> u64;
     pub fn axiom_io_arg(idx: u64) -> *const i8;
     pub fn axiom_io_read_file(path: *const i8) -> *const i8;
-    pub fn axiom_io_env(name: *const i8) -> *const i8;
+    pub fn axiom_io_find_env(name: *const i8) -> *mut c_void;
     pub fn axiom_io_exit(code: u64);
     pub fn axiom_json_get_u64(json: *const i8, key: *const i8) -> u64;
     pub fn axiom_json_get_str(json: *const i8, key: *const i8) -> *const i8;
@@ -771,7 +771,7 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_clock_now" => (axiom_clock_now as *const () as usize as u64, false),
         "axiom_rand_next_u64" => (axiom_rand_next_u64 as *const () as usize as u64, false),
         "axiom_rand_range" => (axiom_rand_range as *const () as usize as u64, false),
-        "axiom_fs_read_text" => (axiom_fs_read_text as *const () as usize as u64, false),
+        "axiom_fs_find_text" => (axiom_fs_find_text as *const () as usize as u64, false),
         "axiom_fs_write_text" => (axiom_fs_write_text as *const () as usize as u64, false),
         "axiom_console_str" => (axiom_console_str as *const () as usize as u64, false),
         "axiom_console_u64" => (axiom_console_u64 as *const () as usize as u64, false),
@@ -798,7 +798,7 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_io_argc" => (axiom_io_argc as *const () as usize as u64, false),
         "axiom_io_arg" => (axiom_io_arg as *const () as usize as u64, false),
         "axiom_io_read_file" => (axiom_io_read_file as *const () as usize as u64, false),
-        "axiom_io_env" => (axiom_io_env as *const () as usize as u64, false),
+        "axiom_io_find_env" => (axiom_io_find_env as *const () as usize as u64, false),
         "axiom_io_exit" => (axiom_io_exit as *const () as usize as u64, false),
         "axiom_json_get_u64" => (axiom_json_get_u64 as *const () as usize as u64, false),
         "axiom_json_get_str" => (axiom_json_get_str as *const () as usize as u64, false),
@@ -911,18 +911,17 @@ mod hal_tests {
             let v1 = std::ffi::CString::new("hello-dst").unwrap();
             let v2 = std::ffi::CString::new("should-fail").unwrap();
             assert_eq!(unsafe { axiom_fs_write_text(p.as_ptr(), v1.as_ptr()) }, 1);
-            let read1 = unsafe { std::ffi::CStr::from_ptr(axiom_fs_read_text(p.as_ptr())) }
-                .to_str()
-                .unwrap()
-                .to_string();
+            let read = || unsafe {
+                let text = axiom_vec_get(axiom_fs_find_text(p.as_ptr()), 0);
+                let text = std::ffi::CStr::from_ptr(text as *const std::ffi::c_char);
+                text.to_str().unwrap().to_string()
+            };
+            let read1 = read();
             assert_eq!(read1, "hello-dst");
 
             guard.inject_fs_write_fault(true);
             assert_eq!(unsafe { axiom_fs_write_text(p.as_ptr(), v2.as_ptr()) }, 0);
-            let read2 = unsafe { std::ffi::CStr::from_ptr(axiom_fs_read_text(p.as_ptr())) }
-                .to_str()
-                .unwrap()
-                .to_string();
+            let read2 = read();
             assert_eq!(read2, "hello-dst");
             guard.inject_fs_write_fault(false);
 

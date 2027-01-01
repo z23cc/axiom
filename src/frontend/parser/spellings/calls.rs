@@ -91,6 +91,10 @@ impl Parser {
                 }
                 match receiver.as_str() {
                     "Str" => self.text_function(&call, method, args),
+                    "Clock" => self.clock(&call, method, args),
+                    _ if receiver.split('<').next() == Some("Channel") => {
+                        self.channel(&call, method, args);
+                    }
                     _ if receiver.starts_with(char::is_uppercase) => {
                         self.constructor(&call, receiver, method);
                     }
@@ -131,13 +135,37 @@ impl Parser {
     }
 
     fn container_read(&mut self, call: &Call, method: &str, args: &[CallArg]) {
-        if method != "get_opt" || args.len() != 1 {
-            return;
-        }
+        let (rule, new, want) = match (method, args.len()) {
+            ("get_opt", 1) => (GET_OPT, "get", Want::ListOrMap),
+            ("find_opt", 1) => (FIND_OPT, "find", Want::Pipeline),
+            ("bytes", 0) => (BYTES, "byte_size", Want::List),
+            _ => return,
+        };
         let site = self.start(call.first)..self.end(call.close);
         let name = self.start(call.open - 1)..self.end(call.open - 1);
-        self.note(GET_OPT, vec![(name, "get".into())])
-            .at(site, Want::ListOrMap);
+        self.note(rule, vec![(name, new.into())]).at(site, want);
+    }
+
+    fn clock(&mut self, call: &Call, method: &str, args: &[CallArg]) {
+        let new = match method {
+            "now" => "unix_seconds",
+            "now_ms" => "monotonic_ms",
+            "now_ns" => "monotonic_ns",
+            "elapsed_us" => "monotonic_us",
+            _ => return,
+        };
+        if args.is_empty() {
+            let name = self.start(call.open - 1)..self.end(call.open - 1);
+            self.note(CLOCK_NAME, vec![(name, new.into())]);
+        }
+    }
+
+    fn channel(&mut self, call: &Call, method: &str, args: &[CallArg]) {
+        if let ("new", [size]) = (method, args) {
+            let inner = self.end(call.open)..self.start(call.close);
+            self.note(CHANNEL_SIZE, vec![(inner, String::new())])
+                .only_if(stable_operand(&size.expr));
+        }
     }
 
     /// Notes the statement `v.set(i, x);` that starts with token `first`. Its `;` is the last token.

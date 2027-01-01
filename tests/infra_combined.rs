@@ -74,9 +74,9 @@ fn sandbox_source(path: &Path) -> String {
 fn amount() -> u64 {{ 1 }}
 test "affected" {{
     assert_eq(amount(), 2);
-    assert(Fs.read_text({path}) == "");
+    assert(Fs.read_text({path}).is_none());
     assert(Fs.write_text({path}, "virtual"));
-    assert(Fs.read_text({path}) == "virtual");
+    assert(Fs.read_text({path}).unwrap_or("") == "virtual");
 }}
 "#,
         path = json!(path.canonicalize().unwrap())

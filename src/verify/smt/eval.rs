@@ -2566,7 +2566,7 @@ fn same_text(a: &SymVal, b: &SymVal, state: &mut SymState) -> Option<String> {
 }
 
 /// Text operations and length reads for containers with untracked contents.
-fn text_method(method: &str, args: &[&SymVal], state: &mut SymState) -> Option<SymVal> {
+pub(super) fn text_method(method: &str, args: &[&SymVal], state: &mut SymState) -> Option<SymVal> {
     match (method, args) {
         ("len", [SymVal::Text { len, .. } | SymVal::LengthOnly { len, .. }]) => {
             Some(SymVal::Int(len.clone(), TypeExpr::U64))

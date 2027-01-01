@@ -7,8 +7,11 @@ and whether you can use it again.
 
 ## Values and integer widths
 
-Use `bool` for `true` or `false`, `str` for text, and `f32` or `f64` for
-floating-point values. A function with no result annotation returns unit,
+Use `bool` for `true` or `false`, `str` for text, and `f64` for
+floating-point values. `f32` is the type of an element, as in `Vec<f32>`, which
+stores each one in 32 bits and gives an `f64` when you read it. An `extern fn`
+can also take or return an `f32`. A variable, a parameter, a field or a result
+cannot (`F32_VALUE`). A function with no result annotation returns unit,
 written `()` or `unit`. Use [byte operations](../cookbook/bytes.md) when
 you need to work with individual bytes.
 

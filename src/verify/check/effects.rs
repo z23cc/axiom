@@ -2,6 +2,7 @@
 //! effect ends in a contract that refuses it, in the `handle` around it, in the closure that has
 //! it, or in the `uses` of the function.
 use super::*;
+use crate::opt::generic_fns::source_callee;
 
 /// What a closure does when it runs.
 #[derive(Clone, Default)]
@@ -93,7 +94,8 @@ impl Checker<'_> {
 
     /// Requires the `effect` of what is called `name` here.
     pub(super) fn require_call_effect(&mut self, name: &str, effect: &str, f: &FnDef, span: Span) {
-        let name = crate::opt::generic_fns::source_callee(name);
+        let called = crate::opt::shorthand::outside_source(name);
+        let name = called.as_deref().unwrap_or_else(|| source_callee(name));
         if self.leaves_contract(effect) {
             self.contract_effect(&format!("calls '{name}', which uses `{effect}`"), f, span);
         } else if !self.takes_effect(effect, f) {

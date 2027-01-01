@@ -240,8 +240,8 @@ fn pure_axiom_bytes_tokenizer_and_mut_self_fields_zero_leak() {
 fn virtual_os_hal_deterministic_jit_and_llvm_match_interpreter() {
     let clock_rand_src = r#"module dst_hal
 fn main() -> u64 uses { Clock, Rand } {
-    let c1: u64 = Clock.now();
-    let c2: u64 = Clock.now();
+    let c1: u64 = Clock.unix_seconds();
+    let c2: u64 = Clock.unix_seconds();
     let r1: u64 = Rand.next_u64() & 65535;
     let r2: u64 = Rand.next_u64() & 65535;
     (c2 - c1) * 1000000 + (c1 % 1000) * 1000 + ((r1 ^ r2) % 997)
@@ -293,10 +293,10 @@ fn main() -> u64 uses { Clock, Rand } {
 
         let time_src = r#"module dst_time
 fn main() -> u64 uses { Clock } {
-    let t0: u64 = Clock.now_ns();
-    let t1: u64 = Clock.now_ns();
-    let ms: u64 = Clock.now_ms();
-    let us: u64 = Clock.elapsed_us();
+    let t0: u64 = Clock.monotonic_ns();
+    let t1: u64 = Clock.monotonic_ns();
+    let ms: u64 = Clock.monotonic_ms();
+    let us: u64 = Clock.monotonic_us();
     (t1 - t0) + (ms % 10000) + (us % 10000)
 }
 "#;
@@ -574,7 +574,7 @@ fn virtual_fs_hal_and_jit_sim_and_jit_test_runner() {
             r#"module vfs_dst
 fn main() -> u64 uses {{ Fs }} {{
     let ok: bool = Fs.write_text("{vfs_path}", "deterministic");
-    let got: str = sanitize(Fs.read_text("{vfs_path}"));
+    let got: str = sanitize(Fs.read_text("{vfs_path}").unwrap_or(""));
     if ok && got == "deterministic" {{ 42 }} else {{ 0 }}
 }}
 "#

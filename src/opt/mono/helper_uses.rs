@@ -241,7 +241,7 @@ mod tests {
              fn sample(x: u64) -> u64 uses { E } { let s = new S { n: x }; s.get() }
              fn read_clock() -> u64 uses { Clock } {
                  handle sample(1) with E {
-                     read(x) => if x > 5 { return x; } else { Clock.now() + x }
+                     read(x) => if x > 5 { return x; } else { Clock.unix_seconds() + x }
                  }
              }
              fn run(c: Channel) uses { Clock, Task, Console } {

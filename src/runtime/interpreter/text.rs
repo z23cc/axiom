@@ -3,6 +3,7 @@
 use super::vector::AxVec;
 use super::*;
 use crate::backend::jit_rt::*;
+use crate::opt::shorthand::{Demand, demand};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::ffi::{OsStr, c_char};
@@ -155,8 +156,8 @@ impl Value {
 }
 
 /// The bytes of a file, or nothing if it cannot be read.
-pub(super) fn read_file(path: &Path) -> Text {
-    Text::new(&std::fs::read(path).unwrap_or_default())
+pub(super) fn read_file(path: &Path) -> Option<Text> {
+    std::fs::read(path).ok().map(|bytes| Text::new(&bytes))
 }
 
 /// `bytes[start..end]`, as far as `bytes` has it.
@@ -203,6 +204,17 @@ impl VirtualWorld {
         args: &[Value],
     ) -> Result<Option<Value>, RuntimeFault> {
         let texts: [Text; 4] = std::array::from_fn(|nth| arg_text(args, nth));
+        let wrong = match demand(method) {
+            Some(Demand::Pattern(nth)) if texts[nth].bytes().is_empty() => {
+                "a text that is not empty"
+            }
+            Some(Demand::Byte(nth)) if arg_u64(args, nth) > 255 => "a byte",
+            _ => "",
+        };
+        if !wrong.is_empty() {
+            let message = format!("`{method}` needs {wrong}");
+            return Err(RuntimeFault::AssertionFailed(message));
+        }
         // SAFETY: the memory of the texts is free only after the runtime forgot them.
         unsafe { ax_str_len_remember(texts[0].as_ptr(), texts[0].bytes().len()) };
         let value = self.call_str_with(method, args, &texts);

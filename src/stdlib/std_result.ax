@@ -209,14 +209,14 @@ pub fn __axiom_vec_pop<C, T>(mut items: C) -> Option<T> {
     }
 }
 
-/// Implements `find_opt`. Returns the first matching item in index order or `None` if none match.
+/// Implements `Vec.find`. Returns the first matching item in index order or `None` if none match.
 ///
 /// ```axiom
 /// let scores = [42, 76, 90];
-/// let first_pass = scores.find_opt(|score| score >= 60);
+/// let first_pass = scores.find(|score| score >= 60);
 /// assert_eq(first_pass.unwrap_or(0), 76);
 /// ```
-pub fn __axiom_vec_find_opt<C, T>(items: C, predicate: fn(T) -> bool) -> Option<T> {
+pub fn __axiom_vec_find<C, T>(items: C, predicate: fn(T) -> bool) -> Option<T> {
     for i in 0..items.len() {
         let item: T = items[i];
         if predicate(item) {
@@ -300,7 +300,27 @@ pub fn __axiom_strbuf_clone<C>(items: C) -> StrBuf {
     copy
 }
 
-/// Implements `Str.find_byte_opt`. Searches from `start` inclusive and returns the first matching byte offset or `None`.
+/// Implements `Fs.read_text`. An empty file gives an empty text, and a file that cannot be read `None`.
+pub fn __axiom_fs_read_text(path: str) -> Option<Tainted<str>> uses { Fs } {
+    let found = Fs.__read_text(path);
+    if found.len() == 0 {
+        return None;
+    }
+    let text: Tainted<str> = found[0];
+    Some(text)
+}
+
+/// Implements `Io.env`. A variable without a value gives an empty text, and one that is not set `None`.
+pub fn __axiom_io_env(name: str) -> Option<str> uses { Io } {
+    let found = Io.__env(name);
+    if found.len() == 0 {
+        return None;
+    }
+    Some(found[0])
+}
+
+/// Implements `find_byte`. Searches from `start` inclusive and returns the first matching byte offset or `None`.
+/// A target above 255 is no byte and stops the program.
 ///
 /// ```axiom
 /// let comma = 44;
@@ -308,10 +328,6 @@ pub fn __axiom_strbuf_clone<C>(items: C) -> StrBuf {
 /// assert("a,b,c".find_byte(comma, 4).is_none());
 /// ```
 pub fn __axiom_str_find_byte_opt(text: str, target: u64, start: u64) -> Option<u64> {
-    // `Str.find_byte` only looks at the low 8 bits of the target.
-    if target > 255 {
-        return None;
-    }
     let at = Str.find_byte(text, target, start);
     if at < 0 {
         return None;
