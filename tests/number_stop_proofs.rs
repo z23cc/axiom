@@ -45,6 +45,42 @@ fn a_signed_division_needs_a_result_that_fits() {
 }
 
 #[test]
+fn a_negation_needs_a_number_above_the_smallest_one() {
+    for body in ["-x", "if x < 0 { -x } else { x }", "let y = x; -(-y)"] {
+        needs("x: i64", "x != I64.MIN", "x <= 0", "i64", body);
+    }
+    proven(
+        "fn f(x: i64) -> i64 ensures |r| { r >= 0 || x > 0 } { if x < 0 && x > I64.MIN { -x } else { 0 } }",
+    );
+    not_proven("fn f(x: i64) -> i64 ensures |r| { r <= 0 } { if x > -5 { -x } else { 0 } }");
+    proven("fn f() -> i64 ensures |r| { r == I64.MIN } { -9223372036854775808 }");
+    // A contract stops, too.
+    let claim = |low: &str| {
+        format!(
+            "fn f(x: i64) -> i64 requires {{ x {low} I64.MIN }} ensures |r| {{ r == -x }} {{ 0 -% x }}"
+        )
+    };
+    proven(&claim(">"));
+    not_proven(&claim(">="));
+}
+
+#[test]
+fn a_calculation_of_literals_has_the_value_of_a_run() {
+    for (value, right, wrong) in [
+        ("(5 -% 9) / 2", "-2", "9223372036854775806"),
+        (
+            "(1 << 63) >> 1",
+            "-4611686018427387904",
+            "4611686018427387904",
+        ),
+    ] {
+        let f = |r: &str| format!("fn f() -> i64 ensures |r| {{ r == {r} }} {{ {value} }}");
+        proven(&f(right));
+        not_proven(&f(wrong));
+    }
+}
+
+#[test]
 fn a_list_of_bytes_needs_bytes() {
     for body in [
         "let mut v: Vec<u8> = []; v.push(x); v[0]",

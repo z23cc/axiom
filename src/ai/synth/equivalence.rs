@@ -219,6 +219,13 @@ impl Encoder {
             Expr::Unary { op, expr, .. } => {
                 let v = self.expr(expr, state)?;
                 match op {
+                    UnaryOp::Neg if v.kind != Kind::Bool && op.can_fault(expr) => {
+                        let zero = Value {
+                            kind: Kind::Signed,
+                            term: ZERO.into(),
+                        };
+                        self.binary(BinOp::Sub, zero, v, state)
+                    }
                     UnaryOp::Neg if v.kind != Kind::Bool => {
                         Some(self.value(Kind::Signed, format!("(bvneg {})", v.term)))
                     }

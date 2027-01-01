@@ -414,18 +414,6 @@ impl<'a> SmtBuilder<'a> {
         Some(SymVal::Int(term, ty))
     }
 
-    /// The result of `/` or of a negation, which only `i64::MIN` can put outside of `i64`. It
-    /// wraps. A measure counts in unbounded integers.
-    fn wrapped_once(&self, ty: TypeExpr, s: String) -> SymVal {
-        if ty != TypeExpr::I64 || self.mode == Mode::Ghost {
-            return SymVal::Int(s, ty);
-        }
-        SymVal::Int(
-            format!("(let ((r! {s})) (ite (> r! {I64_MAX_STR}) (- r! {TWO_64}) r!))"),
-            ty,
-        )
-    }
-
     /// A `decreases` measure: `x + 1` stays a valid one for an `i64` `x`.
     pub(super) fn eval_measure(
         &mut self,
@@ -1849,14 +1837,28 @@ impl<'a> SmtBuilder<'a> {
                 match op {
                     UnaryOp::Not => Some(SymVal::Bool(format!("(not {})", v.smt_expr()?))),
                     UnaryOp::Neg if v.is_float_or_str() => self.fresh_val_of("opaque", expr, state),
+                    UnaryOp::Neg
+                        if let Expr::IntLit(n, _) = inner.as_ref()
+                            && *n >= 0 =>
+                    {
+                        Some(SymVal::Int(format!("(- {n})"), TypeExpr::I64))
+                    }
                     UnaryOp::Neg => {
                         let s = v.into_i64().smt_expr()?;
-                        let negated = format!("(- {s})");
-                        Some(if s.parse::<i64>().is_ok() {
-                            SymVal::Int(negated, TypeExpr::I64)
-                        } else {
-                            self.wrapped_once(TypeExpr::I64, negated)
-                        })
+                        if op.can_fault(inner) {
+                            let label = self.label(expr);
+                            self.require(
+                                format!("arithmetic safety: {label}"),
+                                format!("i64_overflow on {label}"),
+                                format!("(not (= {s} {I64_MIN_STR}))"),
+                                vec![format!(
+                                    "add precondition: {} != I64.MIN",
+                                    self.label(inner)
+                                )],
+                                state,
+                            );
+                        }
+                        Some(SymVal::Int(format!("(- {s})"), TypeExpr::I64))
                     }
                 }
             }

@@ -46,6 +46,10 @@ impl Checker<'_> {
                 continue;
             }
             let compares = method == "contains";
+            if compares && self.is_signed_as_u64(&found, elem) {
+                self.refuse_sign(&a.expr, ("i64", "u64"), f);
+                continue;
+            }
             if !compares && self.refuse_signed_elem(&a.expr, (vector, elem), &found, f, env) {
                 continue;
             }
@@ -56,6 +60,14 @@ impl Checker<'_> {
             }
         }
         types
+    }
+
+    fn is_signed_as_u64(&self, found: &TypeExpr, elem: &TypeExpr) -> bool {
+        let [found, elem] = [found, elem].map(|ty| {
+            let ty = unlabelled(self.resolve_alias(ty));
+            self.resolve_alias(&ty).clone()
+        });
+        (found, elem) == (TypeExpr::I64, TypeExpr::U64)
     }
 
     /// Whether a vector of `elem` takes a value of type `found`, or only compares with it.

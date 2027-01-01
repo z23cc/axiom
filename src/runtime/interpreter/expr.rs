@@ -48,7 +48,12 @@ impl<'a> Interpreter<'a> {
                     UnaryOp::Not => Ok(Value::Bool(!v.as_bool().unwrap_or(false))),
                     UnaryOp::Neg => match v {
                         Value::F64(f) => Ok(Value::F64(-f)),
-                        _ => self.negated(v.as_i128().unwrap_or(0)),
+                        _ => i64::try_from(-v.as_i128().unwrap_or(0))
+                            .map(Value::I64)
+                            .map_err(|_| {
+                                let text = fmt::format_expr(expr);
+                                RuntimeFault::Overflow(format!("i64_overflow on {text}"))
+                            }),
                     },
                 }
             }
@@ -555,7 +560,7 @@ impl<'a> Interpreter<'a> {
                 }
             }
             BinOp::Div => match (l.as_i128(), r.as_i128()) {
-                (Some(n), Some(-1)) if n != i64::MIN.into() => self.negated(n),
+                (Some(n), Some(-1)) if n != i64::MIN.into() => Ok(Value::I64(-n as i64)),
                 _ => eval_arith_div(&l, &r, &fmt::format_expr(expr)),
             },
             BinOp::Mod => eval_arith_mod(&l, &r, &fmt::format_expr(expr)),
@@ -564,15 +569,6 @@ impl<'a> Interpreter<'a> {
             }
             BinOp::And | BinOp::Or => unreachable!(),
         }
-    }
-
-    /// `-n` as an `i64`. The negation of `i64::MIN` does not fit and wraps, except in a measure,
-    /// which counts in unbounded integers.
-    fn negated(&self, n: i128) -> Result<Value, RuntimeFault> {
-        if self.in_measure && i64::try_from(-n).is_err() {
-            return Err(RuntimeFault::Overflow(format!("i64_overflow on -({n})")));
-        }
-        Ok(Value::I64((-n) as i64))
     }
 
     #[inline(never)]

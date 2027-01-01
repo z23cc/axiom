@@ -1537,7 +1537,7 @@ fn hoist_pure_calls_in_expr(
             false
         }
         Expr::Binary { op, lhs, rhs, .. } => walk(lhs) && walk(rhs) && !op.can_fault(rhs),
-        Expr::Unary { op, expr, .. } => walk(expr) && *op == UnaryOp::Not,
+        Expr::Unary { op, expr, .. } => walk(expr) && !op.can_fault(expr),
         Expr::FieldAccess { expr, .. } => walk(expr),
         Expr::TableIndex { key, .. } => {
             walk(key);

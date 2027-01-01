@@ -1,4 +1,4 @@
-//! A shift by 64 or more, `I64.MIN / -1` and a number above 255 in a `Vec<u8>` stop the program
+//! A shift by 64 or more, `I64.MIN / -1`, `-I64.MIN` and a number above 255 in a `Vec<u8>` stop the program
 //! like an overflow. Nothing gives a wrong number silently.
 use crate::engine_agreement::stops;
 use crate::engines::{agree_all, no_check, traps};
@@ -106,6 +106,125 @@ fn the_smallest_i64_divided_by_minus_1_stops() {
             ("if s(I64.MIN) / s(1) == I64.MIN { 1 } else { 0 }", 1),
             ("if s(I64.MIN) % s(-3) == -2 { 1 } else { 0 }", 1),
             ("if s(I64.MIN) / -2 == (1 << 62) { 1 } else { 0 }", 1),
+        ],
+    );
+}
+
+#[test]
+fn the_negative_of_the_smallest_i64_stops() {
+    let items = "
+        fn negative(x: i64) -> i64 { -x }
+        fn size(x: i64) -> i64 { if x < 0 { -x } else { x } }";
+    for body in [
+        "let a = -s(I64.MIN); 1",
+        "let x: i64 = I64.MIN; if -x < 0 { 1 } else { 2 }",
+        "let x = I64.from_bits(9223372036854775808); if -x < 0 { 1 } else { 2 }",
+        "if negative(I64.MIN) < 0 { 1 } else { 2 }",
+        "if size(s(I64.MIN)) < 0 { 1 } else { 2 }",
+        "if -(-s(I64.MIN)) < 0 { 1 } else { 2 }",
+        "if s(1) < 0 || -s(I64.MIN) < 0 { 1 } else { 2 }",
+        "let mut v: Vec<i64> = [1, 2, 3, 4, 5, 6, 7, I64.MIN, 9];
+         for i in 0..v.len() { v[i] = -v[i]; } v.len()",
+        "let v: Vec<i64> = [1, 2, 3, 4, 5, 6, 7, I64.MIN, 9]; let mut t: i64 = 0;
+         for i in 0..v.len() { t +%= -v[i]; } if t == 0 { 1 } else { 2 }",
+    ] {
+        overflows(items, body);
+    }
+    agree_all(
+        &format!("{OPAQUE} {items} fn half(x: f64) -> f64 {{ -x / 2.0 }}"),
+        "",
+        &[
+            ("if -s(I64.MAX) == I64.MIN + 1 { 1 } else { 0 }", 1),
+            ("if -s(I64.MIN + 1) == I64.MAX { 1 } else { 0 }", 1),
+            ("if 0 -% s(I64.MIN) == I64.MIN { 1 } else { 0 }", 1),
+            ("if s(1) > 0 || -s(I64.MIN) < 0 { 1 } else { 0 }", 1),
+            ("if size(s(-5)) + size(s(6)) == 11 { 1 } else { 0 }", 1),
+            (
+                "let m = s(I64.MIN); let mut t: i64 = 3; for i in 0..w(0) { t += -m; } if t == 3 { 1 } else { 0 }",
+                1,
+            ),
+            (
+                "let mut v: Vec<i64> = [1, 2, 3, 4, 5, 6, 7, 8, 9]; for i in 0..v.len() { v[i] = -v[i]; }
+                 let mut t: i64 = 0; for i in 0..v.len() { t += -v[i]; } if t == 45 { 1 } else { 0 }",
+                1,
+            ),
+            ("if half(3.0) == -1.5 { 1 } else { 0 }", 1),
+        ],
+    );
+}
+
+/// Each step of a calculation that only has literals is an `i64` where the program needs one.
+#[test]
+fn a_calculation_of_literals_outside_of_i64_is_refused() {
+    const ABOVE: &str = "9223372036854775808";
+    const BELOW: &str = "-9223372036854775809";
+    for (value, outside) in [
+        ("9223372036854775807 + 1", ABOVE),
+        ("9223372036854775807 + 1 - 1", ABOVE),
+        ("9223372036854775808 - 1", ABOVE),
+        ("18446744073709551615 / 3", "18446744073709551615"),
+        ("(1 << 62) * 2", ABOVE),
+        ("1 + (9223372036854775807 + 1)", ABOVE),
+        ("-9223372036854775808 - 1", BELOW),
+        ("0 - 9223372036854775807 - 2", BELOW),
+        ("-9223372036854775808 / -1", ABOVE),
+        ("-9223372036854775808 % -1", ABOVE),
+        ("-(-9223372036854775808)", ABOVE),
+        ("-(9223372036854775807 + 1)", ABOVE),
+        ("-I64.MIN", ABOVE),
+        ("I64.MAX + 1", ABOVE),
+        ("comptime(9223372036854775807 + 1)", ABOVE),
+    ] {
+        let words = format!("integer literal {outside} is out of range for i64");
+        for body in [
+            format!("let x: i64 = {value}; x"),
+            format!("let mut x = y; x = {value}; x"),
+            format!("f({value})"),
+            format!("let v: Vec<i64> = [{value}]; v[0]"),
+            format!("if y > 0 {{ {value} }} else {{ 0 }}"),
+            format!("y +% ({value})"),
+            format!("({value}) +% y"),
+        ] {
+            let source = format!("module m fn f(y: i64) -> i64 {{ {body} }}");
+            no_check(&source, "TYPE_MISMATCH", &words);
+            let report = axiom::check::check_module(&axiom::parser::parse_module(&source).unwrap());
+            let found = report
+                .diagnostics
+                .iter()
+                .filter(|d| d.message.contains(&words));
+            assert_eq!(found.count(), 1, "{source}: {report:?}");
+        }
+    }
+    let test = |value: &str, expected: &str| {
+        format!(
+            "let x: i64 = {value}; if x == s({expected}) && s({expected}) == {value} {{ 1 }} else {{ 0 }}"
+        )
+    };
+    let cases = [
+        ("-9223372036854775808", "I64.MIN"),
+        ("-(9223372036854775808)", "I64.MIN"),
+        ("-1 - 9223372036854775807", "I64.MIN"),
+        // These drop bits, and nothing else.
+        ("(1 << 63)", "I64.MIN"),
+        ("(3 << 63)", "I64.MIN"),
+        ("(9223372036854775807 +% 1)", "I64.MIN"),
+        // Each step is signed.
+        ("((5 -% 9) / 2)", "-2"),
+        ("((1 << 63) >> 1)", "-4611686018427387904"),
+        ("(1 - ((1 << 63) >> 1))", "4611686018427387905"),
+        ("comptime((5 -% 9) / 2)", "-2"),
+    ]
+    .map(|(value, expected)| (test(value, expected), 1));
+    let cases = cases.each_ref().map(|(body, n)| (body.as_str(), *n));
+    agree_all(OPAQUE, "", &cases);
+    // Without a place for an `i64` it is a `u64`.
+    agree_all(
+        "",
+        "",
+        &[
+            ("9223372036854775807 + 1", 1 << 63),
+            ("(1 << 63) >> 1", 1 << 62),
+            ("18446744073709551615 / 3", u64::MAX / 3),
         ],
     );
 }
@@ -298,6 +417,36 @@ fn a_list_takes_no_number_of_the_other_sign() {
             ),
             (
                 "let mut v: Vec<i64> = []; v.push(I64.from_bits(w(5))); if v[0] == 5 { 1 } else { 0 }",
+                1,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_search_compares_numbers_of_one_sign() {
+    for body in [
+        "let v: Vec<u64> = [1]; v.contains(i)",
+        "let v = [u]; v.contains(i)",
+        "let v: Vec<u64> = [1]; v.contains(-1)",
+        "let v: Vec<i64> = [1]; v.contains(u)",
+        "let v: Vec<u64> = [1]; v.any(|x| x == i)",
+        "let v: Vec<u64> = [1]; v.find(|x| x == i) >= 0",
+        "let m = Map<i64, u64>.new(); m.has(u)",
+    ] {
+        let source = format!("module m fn f(u: u64, i: i64) -> bool {{ {body} }}");
+        no_check(&source, "SIGN_MISMATCH", "has the type");
+    }
+    agree_all(
+        OPAQUE,
+        "",
+        &[
+            (
+                "let v: Vec<i64> = [s(-1), 2]; if v.contains(-1) && v.contains(2) && !v.contains(1) { 1 } else { 0 }",
+                1,
+            ),
+            (
+                "let v = [w(1), U64.MAX]; if v.contains(U64.from_bits(s(-1))) { 1 } else { 0 }",
                 1,
             ),
         ],

@@ -82,7 +82,7 @@ fn wrapping_and_signed_boundaries() {
     for (expr, expected) in [
         ("x - 1", Err("overflow")),
         ("x * -1", Err("overflow")),
-        ("-x", Ok("-9223372036854775808")),
+        ("-x", Err("overflow")),
         ("x / -1", Err("overflow")),
         ("x % -1", Err("overflow")),
         ("x >> 1", Ok("-4611686018427387904")),

@@ -506,7 +506,8 @@ impl Normalize<'_> {
 pub(super) fn can_evaluate_eagerly(e: &Expr) -> bool {
     match e {
         Expr::Var(..) | Expr::BoolLit(..) | Expr::IntLit(..) | Expr::FloatLit(..) => true,
-        Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => can_evaluate_eagerly(expr),
+        Expr::Unary { op, expr, .. } => !op.can_fault(expr) && can_evaluate_eagerly(expr),
+        Expr::FieldAccess { expr, .. } => can_evaluate_eagerly(expr),
         Expr::Binary { op, lhs, rhs, .. } => {
             !op.can_fault(rhs) && can_evaluate_eagerly(lhs) && can_evaluate_eagerly(rhs)
         }

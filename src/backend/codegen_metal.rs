@@ -366,7 +366,9 @@ impl Emitter {
                 let val = self.value(expr, env)?;
                 match op {
                     UnaryOp::Not => self.temp(Ty::Bool, &format!("!{}", val.coerce(Ty::Bool).code)),
-                    // Negation wraps on the CPU as well.
+                    UnaryOp::Neg if op.can_fault(expr) => {
+                        self.binary(BinOp::Sub, Val::new("0ul", Ty::I64), val)?
+                    }
                     UnaryOp::Neg => {
                         self.temp(Ty::I64, &format!("0ul - {}", val.coerce(Ty::I64).code))
                     }

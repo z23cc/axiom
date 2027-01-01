@@ -25,6 +25,12 @@ pub(super) trait Guards {
         self.push(ty, SsaOp::BinOp { op, lhs, rhs }, span)
     }
 
+    /// `-v` for an `i64`, as the difference that stops in the same place.
+    fn negate(&mut self, v: ValueId, span: Span) -> ValueId {
+        let zero = self.constant(SsaType::I64, 0, span);
+        self.op(SsaType::I64, BinOp::Sub, (zero, v), span)
+    }
+
     fn assert_in_range(&mut self, cond: ValueId, span: Span) {
         let fault = Fault::Overflow;
         self.push(SsaType::Unit, SsaOp::Assert { cond, fault }, span);

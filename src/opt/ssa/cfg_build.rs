@@ -19,8 +19,8 @@ fn expr_is_pure_for_dce<'a>(e: &'a Expr, pure_fns: PureFns<'_, 'a>) -> bool {
         | Expr::StrLit(_, _)
         | Expr::UnitLit(_)
         | Expr::Var(_, _) => true,
-        Expr::Unary { expr, .. }
-        | Expr::FieldAccess { expr, .. }
+        Expr::Unary { op, expr, .. } => !op.can_fault(expr) && expr_is_pure_for_dce(expr, pure_fns),
+        Expr::FieldAccess { expr, .. }
         | Expr::Sanitize { expr, .. }
         | Expr::Declassify { expr, .. }
         | Expr::Old(expr, _)
@@ -748,6 +748,9 @@ impl<'a> CfgBuilder<'a> {
             }
             Expr::Unary { op, expr, span } => {
                 let (v, vty) = self.lower_expr(expr);
+                if vty != SsaType::F64 && op.can_fault(expr) {
+                    return (self.negate(v, *span), SsaType::I64);
+                }
                 let ty = match op {
                     UnaryOp::Not => SsaType::Bool,
                     UnaryOp::Neg => {

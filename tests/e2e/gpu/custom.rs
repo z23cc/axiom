@@ -251,6 +251,7 @@ table D { a: u64, b: u64 }
 @gpu fn shr(x: i64, k: i64) -> i64 { k >> (x - 70000) }
 @gpu fn smallest(x: i64, k: i64) -> i64 { I64.MIN / (x - k) }
 @gpu fn rest(x: i64, k: i64) -> i64 { I64.MIN % (x - k) }
+@gpu fn negative(x: i64, k: i64) -> i64 { -(x +% k) }
 fn main() -> u64 uses { D, Gpu, Io } {
     let i = Io.arg(1).parse_u64_at(0).unwrap_or(0);
     D.fill_seq(100000, 1);
@@ -267,6 +268,7 @@ fn main() -> u64 uses { D, Gpu, Io } {
     if i == 11 { D.gpu_apply(a, shr, 5); }
     if i == 12 { D.gpu_apply(a, smallest, 70001); }
     if i == 13 { D.gpu_apply(a, rest, 70001); }
+    if i == 14 { D.gpu_apply(a, negative, 9223372036854705808); }
     D.sum(a)
 }"#,
     );
@@ -284,6 +286,7 @@ fn main() -> u64 uses { D, Gpu, Io } {
         (11, "_shr", 0, "arithmetic overflow"),
         (12, "_smallest", 69999, "arithmetic overflow"),
         (13, "_rest", 69999, "arithmetic overflow"),
+        (14, "_negative", 69999, "arithmetic overflow"),
     ] {
         let maps = [(name, "replay", row)];
         for mode in ["cpu", "metal"] {
