@@ -5,8 +5,10 @@ mod dispatch;
 pub(crate) use dispatch::{Resources, call_extern_runtime};
 
 use crate::ast::*;
+use crate::opt::generic_types::subst_type_expr;
 use crate::opt::shorthand;
 use crate::verify::check::Diagnostic;
+use crate::verify::expr_ty::classify_try_variants;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -230,6 +232,9 @@ pub(crate) fn linked_with_diagnostics(m: &Module) -> (Cow<'_, Module>, Vec<Diagn
 fn link(m: &mut Module, refs: Referenced) -> Vec<Diagnostic> {
     m.items.extend(refs.items);
     m.pure_modules.extend(refs.pure);
+    if !refs.hidden.is_empty() {
+        return refs.hidden;
+    }
     if refs.shorthand {
         shorthand::desugar(m)
     } else {
@@ -247,6 +252,8 @@ pub(crate) fn site_types(m: &Module) -> shorthand::Sites {
 
 struct Referenced {
     items: Vec<Item>,
+    /// The enums of the program that `items` would take for the ones of the library.
+    hidden: Vec<Diagnostic>,
     pure: BTreeSet<String>,
     /// Whether `Some(x)` or the like is in the module or in `items`.
     shorthand: bool,
@@ -256,26 +263,145 @@ struct Referenced {
 // require the same desugaring pass after linking their owner types.
 const NEEDS_DESUGAR: &str = "$desugar";
 
+/// In the references of a module that needs the enum `name` of the library, also if it has another
+/// enum of that name.
+fn library_enum(name: &str) -> String {
+    format!("$std {name}")
+}
+
+pub(crate) const HIDDEN_LIBRARY_ENUM: &str = "HIDDEN_LIBRARY_ENUM";
+
+/// The error for an enum of a program where the library needs its own one.
+pub(crate) fn hides_library_enum(own: &TypestateDef) -> Diagnostic {
+    let name = &own.name;
+    Diagnostic {
+        code: HIDDEN_LIBRARY_ENUM.into(),
+        severity: "ERROR".into(),
+        symbol: name.clone(),
+        line: own.span.line,
+        col: own.span.col,
+        message: format!(
+            "this `{name}` hides the one of the standard library, which the program also uses"
+        ),
+        suggestions: vec![format!(
+            "give this enum another name, or only the variants of the standard `{name}`"
+        )],
+        quick_fix: None,
+        auto_patches: Vec::new(),
+    }
+}
+
+/// Whether a program with `items` needs the enum `name` of the library.
+pub(crate) fn needs_library_enum(items: &[Item], name: &str) -> bool {
+    let mut m = parsed_stdlib("std_tuple").expect("embedded").clone();
+    m.items = items.to_vec();
+    references(&m).0.contains(&library_enum(name))
+}
+
+/// Whether `Some(x)` and the like can make a value of the enum `name` that `m` defines.
+pub(crate) fn has_short_forms(m: &Module, name: &str) -> bool {
+    m.items.iter().any(|item| match item {
+        Item::Typestate(ts) if ts.name == name => {
+            classify_try_variants(name, &ts.variants, &BTreeMap::new()).is_some()
+        }
+        _ => false,
+    })
+}
+
+/// Whether the enum `name` that `m` defines can be the one of the library, so that the functions of
+/// the library take it and give it. It has the same variants, and no method of it has another type
+/// than the one of the library.
+pub(crate) fn replaces_library_enum(m: &Module, name: &str) -> bool {
+    let library = parsed_stdlib("std_result").expect("embedded");
+    let find = |m: &Module| {
+        m.items.iter().find_map(|item| match item {
+            Item::Typestate(ts) if ts.name == name => Some(ts.clone()),
+            _ => None,
+        })
+    };
+    let (Some(own), Some(standard)) = (find(m), find(library)) else {
+        return false;
+    };
+    let renamed = |from: &[String]| {
+        let to = standard.type_params.iter().cloned().map(TypeExpr::Named);
+        from.iter().cloned().zip(to).collect::<BTreeMap<_, _>>()
+    };
+    let subst = renamed(&own.type_params);
+    let has_variant = |variant: &StateVariant| {
+        own.variants.iter().any(|v| {
+            let types = v.fields.iter().map(|f| subst_type_expr(&f.ty, &subst));
+            v.name == variant.name && types.eq(variant.fields.iter().map(|f| f.ty.clone()))
+        })
+    };
+    let methods = library.items.iter().filter_map(|item| match item {
+        Item::Impl(im) if im.target_ty.split('<').next() == Some(name) => Some(&im.methods),
+        _ => None,
+    });
+    let methods: Vec<_> = methods.flatten().collect();
+    let same_method = |im: &ImplDef, method: &FnDef| {
+        let subst = renamed(&im.type_params);
+        let signature = |f: &FnDef, subst: &BTreeMap<String, TypeExpr>| {
+            let params = f.params.iter().filter(|p| p.name != "self");
+            let params = params.map(|p| (subst_type_expr(&p.ty, subst), p.mode));
+            (
+                params.collect::<Vec<_>>(),
+                subst_type_expr(&f.ret_ty, subst),
+            )
+        };
+        methods.iter().filter(|f| f.name == method.name).all(|f| {
+            signature(f, &BTreeMap::new()) == signature(method, &subst)
+                && method.uses.is_empty()
+                && method.requires.is_empty()
+        })
+    };
+    own.type_params.len() == standard.type_params.len()
+        && own.variants.len() == standard.variants.len()
+        && standard.variants.iter().all(has_variant)
+        && m.items.iter().all(|item| match item {
+            Item::Impl(im) if im.target_ty.split('<').next() == Some(name) => {
+                im.methods.iter().all(|method| same_method(im, method))
+            }
+            _ => true,
+        })
+}
+
 /// What `m` needs from the library, and what these items need in turn.
 fn referenced_items(m: &Module) -> Referenced {
+    references(m).1
+}
+
+fn references(m: &Module) -> (BTreeSet<String>, Referenced) {
     let mut refs = BTreeSet::new();
     collect_refs(&m.items, &mut refs);
     loop {
         let (items, pure) = items_for(m, &refs);
         let known = refs.len();
-        collect_refs(items.iter().copied(), &mut refs);
+        collect_refs(items.iter().map(|item| &**item), &mut refs);
         if refs.len() == known {
-            return Referenced {
-                items: items.into_iter().cloned().collect(),
+            let mut of_library = BTreeSet::new();
+            collect_refs(items.iter().map(|item| &**item), &mut of_library);
+            let own = m.items.iter().filter_map(|item| match item {
+                Item::Typestate(ts) => Some(ts),
+                _ => None,
+            });
+            let hidden = own.filter(|ts| {
+                matches!(ts.name.as_str(), "Option" | "Result")
+                    && of_library.contains(&library_enum(&ts.name))
+                    && !replaces_library_enum(m, &ts.name)
+            });
+            let referenced = Referenced {
+                hidden: hidden.map(hides_library_enum).collect(),
+                items: items.into_iter().map(Cow::into_owned).collect(),
                 pure,
                 shorthand: refs.contains(NEEDS_DESUGAR),
             };
+            return (refs, referenced);
         }
     }
 }
 
 /// The library items that `refs` names and `m` does not have, and the pure modules among them.
-fn items_for(m: &Module, refs: &BTreeSet<String>) -> (Vec<&'static Item>, BTreeSet<String>) {
+fn items_for(m: &Module, refs: &BTreeSet<String>) -> (Vec<Cow<'static, Item>>, BTreeSet<String>) {
     let mut pure = BTreeSet::new();
     let mut extra = Vec::new();
 
@@ -313,19 +439,49 @@ fn items_for(m: &Module, refs: &BTreeSet<String>) -> (Vec<&'static Item>, BTreeS
                 && refs.contains(&ta.name)
                 && defined_aliases.insert(ta.name.clone())
             {
-                extra.push(item);
+                extra.push(Cow::Borrowed(item));
             }
         }
     }
 
     // Selectively link standard `Option<T>` and/or `Result<T, E>` (without clobbering any
-    // user-defined enum of the same name).
-    let want_option = refs.contains("Option") && !defined_typestates.contains("Option");
-    let want_result = refs.contains("Result") && !defined_typestates.contains("Result");
+    // user-defined enum of the same name). The functions also work with an enum of the program that
+    // can replace the one of the library.
+    let want = |name: &str| {
+        refs.contains(name)
+            && (!defined_typestates.contains(name)
+                || refs.contains(&library_enum(name)) && replaces_library_enum(m, name))
+    };
+    let (want_option, want_result) = (want("Option"), want("Result"));
     if (want_option || want_result || refs.contains(".clone"))
         && let Some(module) = parsed_stdlib("std_result")
     {
+        let own_methods = m.items.iter().filter_map(|item| match item {
+            Item::Impl(im) => Some((&im.target_ty, &im.methods)),
+            _ => None,
+        });
+        let own_methods: BTreeSet<_> = own_methods
+            .flat_map(|(ty, methods)| {
+                let owner = ty.split('<').next().unwrap_or(ty);
+                methods.iter().map(move |f| (owner, f.name.as_str()))
+            })
+            .collect();
         for item in &module.items {
+            if let Item::Impl(im) = item
+                && let Some(owner) = im.target_ty.split('<').next()
+                && im
+                    .methods
+                    .iter()
+                    .any(|f| own_methods.contains(&(owner, &f.name)))
+            {
+                if want(owner) {
+                    let mut im = im.clone();
+                    im.methods
+                        .retain(|f| !own_methods.contains(&(owner, &f.name)));
+                    extra.push(Cow::Owned(Item::Impl(im)));
+                }
+                continue;
+            }
             let keep = match item {
                 Item::Fn(f) => f
                     .name
@@ -341,14 +497,13 @@ fn items_for(m: &Module, refs: &BTreeSet<String>) -> (Vec<&'static Item>, BTreeS
                         };
                         wanted && refs.contains(&format!(".{method}"))
                     }),
-                Item::Typestate(ts) if ts.name == "Option" => want_option,
-                Item::Typestate(ts) if ts.name == "Result" => want_result,
+                Item::Typestate(ts) => want(&ts.name) && !defined_typestates.contains(&ts.name),
                 Item::Impl(im) if im.target_ty.starts_with("Option<") => want_option,
                 Item::Impl(im) if im.target_ty.starts_with("Result<") => want_result,
                 _ => false,
             };
             if keep {
-                extra.push(item);
+                extra.push(Cow::Borrowed(item));
             }
         }
     }
@@ -366,7 +521,7 @@ fn items_for(m: &Module, refs: &BTreeSet<String>) -> (Vec<&'static Item>, BTreeS
                     || (s.name == "Tuple3" && want_t3)
                     || (s.name == "Tuple4" && want_t4);
                 if keep && defined_structs.insert(s.name.clone()) {
-                    extra.push(item);
+                    extra.push(Cow::Borrowed(item));
                 }
             }
         }
@@ -411,7 +566,7 @@ fn items_for(m: &Module, refs: &BTreeSet<String>) -> (Vec<&'static Item>, BTreeS
                 Item::ExternFn(ef) if !defined_externs.insert(ef.name.clone()) => continue,
                 _ => {}
             }
-            extra.push(item);
+            extra.push(Cow::Borrowed(item));
         }
     }
     (extra, pure)
@@ -832,7 +987,7 @@ fn collect_pattern_refs(pattern: &Pattern, out: &mut BTreeSet<String>) {
             typestate, payload, ..
         } => {
             if let Some(owner) = shorthand::pattern_enum(typestate) {
-                out.insert(owner.into());
+                need_enum(owner, out);
                 out.insert(NEEDS_DESUGAR.into());
             } else {
                 if *payload {
@@ -850,13 +1005,18 @@ fn collect_pattern_refs(pattern: &Pattern, out: &mut BTreeSet<String>) {
     }
 }
 
+fn need_enum(name: &str, out: &mut BTreeSet<String>) {
+    out.insert(name.into());
+    out.insert(library_enum(name));
+}
+
 fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
     if let Expr::Var(name, _)
     | Expr::Call { callee: name, .. }
     | Expr::MethodCall { receiver: name, .. } = e
         && let Some(owner) = shorthand::enum_of(name)
     {
-        out.insert(owner.into());
+        need_enum(owner, out);
         out.insert(NEEDS_DESUGAR.into());
     }
     if shorthand::is_below_zero(e) {
@@ -869,18 +1029,18 @@ fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
         if shorthand::is_text_call(e) {
             out.insert(NEEDS_DESUGAR.into());
             if let Some(helper) = shorthand::helper_of(method) {
-                out.insert("Option".into());
+                need_enum("Option", out);
                 out.insert(format!(".{helper}"));
             }
         }
         if let Some(method) = option_read(method) {
-            out.insert("Option".into());
+            need_enum("Option", out);
             out.insert(NEEDS_DESUGAR.into());
             out.insert(format!(".{method}"));
         }
         match method.as_str() {
             "find_byte_opt" => {
-                out.insert("Option".into());
+                need_enum("Option", out);
                 out.insert(format!(".{method}"));
             }
             "map" | "map_err" | "and_then" | "clone" => {

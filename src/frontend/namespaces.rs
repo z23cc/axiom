@@ -76,12 +76,35 @@ pub(crate) fn merge_files<F: std::borrow::Borrow<SourceFile>>(
         (items, reserved, violations)
     };
     let (mut items, reserved, mut visibility_violations) = join(&program, previous);
+    // The library and the entry module can each have their own `Option`. One of the entry module
+    // that can replace the other one keeps its name.
+    let own_enums = |reserved: &mut BTreeSet<String>, items: &[Item]| {
+        for name in ["Option", "Result"] {
+            let is_type = |item: &&Item| matches!(item, Item::Struct(_) | Item::Typestate(_));
+            let own = program.definitions[entry].get(name).copied();
+            if own.filter(is_type).is_none() {
+                continue;
+            }
+            let source = &files[entry].borrow().2;
+            if crate::stdlib::replaces_library_enum(source, name) {
+                reserved.remove(name);
+            } else if !crate::stdlib::has_short_forms(source, name)
+                && crate::stdlib::needs_library_enum(items, name)
+            {
+                reserved.insert(name.into());
+            }
+        }
+    };
+    let mut reserved = reserved;
+    own_enums(&mut reserved, &items);
     let collision = reserved.iter().any(|name| program.has(entry, name));
     if collision {
         // A changed importer can force entry names to move. Recollect all
         // reservations, including those from the modules skipped above.
         let reserved = if previous.is_some() {
-            join(&program, None).1
+            let (items, mut reserved, _) = join(&program, None);
+            own_enums(&mut reserved, &items);
+            reserved
         } else {
             reserved
         };

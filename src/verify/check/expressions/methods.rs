@@ -302,25 +302,18 @@ impl Checker<'_> {
         {
             // `opt::shorthand` has replaced every other call of a method of a text.
             let helper = crate::opt::shorthand::helper_of(method);
-            let (message, hint) = match helper {
-                Some(name) if !self.fns.contains_key(&format!("__axiom_str_{name}")) => (
-                    format!(
-                        "`.{method}` gives the `Option` of the standard library, which this program replaces"
-                    ),
-                    "rename the `Option` of the program",
-                ),
-                _ => (
+            let is_missing = |name| !self.fns.contains_key(&format!("__axiom_str_{name}"));
+            if helper.is_some_and(is_missing) {
+                self.hidden_option(method, &f.name, span);
+            } else {
+                self.error(
+                    "CANNOT_INFER_TYPE",
+                    &f.name,
+                    span,
                     format!("the type of the value before `.{method}` is not known at this point"),
-                    "give the variable a type: `let text: str = ...`",
-                ),
-            };
-            self.error(
-                "CANNOT_INFER_TYPE",
-                &f.name,
-                span,
-                message,
-                vec![hint.into()],
-            );
+                    vec!["give the variable a type: `let text: str = ...`".into()],
+                );
+            }
         }
         let ret = self.container_method_ty(("str", &[]), method, &f.name, span);
         if self.in_contract {

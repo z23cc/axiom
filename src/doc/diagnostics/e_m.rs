@@ -57,6 +57,11 @@ pub(super) const ENTRIES: &[Entry] = &[
         "Annotate the kernel with `@gpu` or pass an existing `@gpu` function.",
     ),
     Entry::new(
+        "HIDDEN_LIBRARY_ENUM",
+        "An `Option` or `Result` of the program has more or other variants or methods than the standard one, which the program also uses.",
+        "Give the enum another name, or only the variants and methods of the standard one.",
+    ),
+    Entry::new(
         "IMMUTABLE_MUTATION",
         "An operation tries to change an immutable value.",
         "Declare the local with `let mut` or make the receiver a mutable parameter.",

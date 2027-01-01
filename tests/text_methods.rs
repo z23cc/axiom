@@ -296,11 +296,13 @@ fn a_call_that_is_not_right_is_refused() {
         let source = format!("module m fn main() -> u64 {{ {body} }}");
         engines::no_check(&source, code, words);
     }
+    // A method with another type than the one of the library.
     engines::no_check(
         r#"module m enum Option<T> { Some { v: T }, None }
+           impl<T> Option<T> { fn is_some(self) -> u64 { 1 } }
            fn main() -> u64 { let n = "12".parse_u64(); 0 }"#,
-        "CANNOT_INFER_TYPE",
-        "which this program replaces",
+        "HIDDEN_LIBRARY_ENUM",
+        "this `Option` hides",
     );
 }
 

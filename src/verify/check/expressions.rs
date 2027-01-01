@@ -140,6 +140,14 @@ impl Checker<'_> {
         }
     }
 
+    /// The error for `name`, which needs the `Option` of the library where the program has another
+    /// one. `check_edit` moves it to the definition.
+    pub(super) fn hidden_option(&mut self, name: &str, sym: &str, span: Span) {
+        let message =
+            format!("`{name}` gives an `Option` of the standard library, which is hidden");
+        self.error(HIDDEN_LIBRARY_ENUM, sym, span, message, Vec::new());
+    }
+
     pub(super) fn unknown_method(
         &mut self,
         owner: &str,
@@ -162,11 +170,7 @@ impl Checker<'_> {
         if let Some(name) = read.or(is_removal.then_some("pop")) {
             // `opt::generic_fns` replaces a call that is right.
             if self.types.can_clone(&TypeExpr::Named(owner.into())) {
-                let message = format!(
-                    "`{name}` of {owner} gives an `Option` of the standard library, which is not known here"
-                );
-                let advice = "give the type that hides it another name, or read with `[]`".into();
-                self.error("UNKNOWN_METHOD", sym, span, message, vec![advice]);
+                self.hidden_option(name, sym, span);
                 return TypeExpr::Unit;
             }
             let message = format!(

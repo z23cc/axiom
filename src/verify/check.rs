@@ -37,6 +37,7 @@ use crate::opt::generic_growth::{EndlessGrowth, endless_growth};
 use crate::opt::generic_types::{
     alias_cycles, subst_type_expr, unify_type_params, with_labels_in_view, written_types,
 };
+use crate::stdlib::HIDDEN_LIBRARY_ENUM;
 use crate::verify::effects::CallGraph;
 use crate::verify::{
     builtins,
@@ -155,10 +156,34 @@ pub(crate) fn check_edit<'a>(
 ) -> (CheckResult, Cow<'a, Module>) {
     let shadows = patterns::shadowed_bindings(m);
     let (linked, shorthand) = crate::stdlib::linked_with_diagnostics(m);
+    if let [hidden, ..] = &shorthand[..]
+        && hidden.code == HIDDEN_LIBRARY_ENUM
+    {
+        // The errors in the library would follow from it.
+        let mut res = check_module_linked(m, None);
+        res.diagnostics = shorthand;
+        return (res, linked);
+    }
     let unknown_types = signatures::check(&linked);
     let previous =
         previous.filter(|old| matches!(linked, Cow::Borrowed(_)) && scalar::compatible(old, m));
     let mut res = check_module_linked(&linked, previous);
+    if res
+        .diagnostics
+        .iter()
+        .any(|d| d.code == HIDDEN_LIBRARY_ENUM)
+    {
+        // The other errors can follow from it.
+        let own = m.items.iter().find_map(|item| match item {
+            Item::Typestate(ts) if ts.name == "Option" => Some(ts),
+            _ => None,
+        });
+        res.diagnostics.retain(|d| d.code == HIDDEN_LIBRARY_ENUM);
+        if let Some(own) = own {
+            res.diagnostics = vec![crate::stdlib::hides_library_enum(own)];
+        }
+        return (res, linked);
+    }
     res.diagnostics.splice(0..0, unknown_types);
     // A wrong shorthand goes on as a value of some type, so an error at the same place repeats it.
     let place = |d: &Diagnostic| (d.line, d.col, d.symbol.clone());
