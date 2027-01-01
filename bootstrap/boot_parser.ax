@@ -1258,9 +1258,12 @@ fn parse_assignment(target: u64) -> u64
     let mut value = parse_expr();
     let _sc = expect(36, "`;`");
     if kind == 8 {
-        let node = new_node(16, name, ok, AstNodes[target].b, value);
-        AstNodes[node].d = AstNodes[target].a;
-        return node;
+        // The target becomes the assignment, so that no unchecked column stays in the table.
+        AstNodes[target].kind = 16;
+        AstNodes[target].d = AstNodes[target].a;
+        AstNodes[target].a = ok;
+        AstNodes[target].c = value;
+        return target;
     }
     if ok == 55 {
         value = new_node(33, op, 72, target, value);

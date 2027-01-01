@@ -14,6 +14,8 @@ import boot_checker;
 // defined and in range, each call has the `requires` of its callee, and the result has `ensures`.
 // Calls use contracts or a checked direct constructor. A variable is `s` and its slot, and a new value
 // shadows it with `let`, so the text after a statement nests in it.
+// Each column of a table is an array `t`, shadowed in the same way by a write, and `o` is the
+// column at the start of the function. `n` is the number of rows, which no proved function changes.
 // ============================================================================
 
 fn smt_operator(op: u64) -> str {
@@ -141,20 +143,22 @@ fn opaque_effect(nid: u64) -> bool
 }
 
 fn smt_sort(ty: u64)
-    uses { Out }
+    uses { AstNodes, Out }
 {
-    if is_struct_type(ty) {
+    if is_state_type(ty) && !is_union_type(ty) {
+        smt_sort(AstNodes[state_def(ty)].d);
+    } else if is_struct_type(ty) {
         Out.str("R");
         Out.u64(struct_def(ty));
     } else if is_option_type(ty) {
         Out.str("(Opt ");
         smt_sort(option_payload(ty));
         Out.str(")");
-    } else if is_result_type(ty) {
+    } else if is_variant_type(ty) {
         Out.str("(Res ");
-        smt_sort(result_payload(ty, 1));
+        smt_sort(variant_payload(ty, 1));
         Out.str(" ");
-        smt_sort(result_payload(ty, 2));
+        smt_sort(variant_payload(ty, 2));
         Out.str(")");
     } else if ty == 3 {
         Out.str("Bool");
@@ -175,14 +179,14 @@ fn smt_selector(def: u64, at: u64)
 // The same proof can instantiate a constructor at several payload types.
 // Qualify the tester with its full signature to avoid ambiguous overloads.
 fn smt_tag_test(ty: u64)
-    uses { Out }
+    uses { AstNodes, Out }
 {
     if is_option_type(ty) {
         Out.str("((_ is (some (");
         smt_sort(option_payload(ty));
     } else {
         Out.str("((_ is (ok (");
-        smt_sort(result_payload(ty, 1));
+        smt_sort(variant_payload(ty, 1));
     }
     Out.str(") ");
     smt_sort(ty);
@@ -192,7 +196,7 @@ fn smt_tag_test(ty: u64)
 // x is locally bound to the current field or input. Only an inhabited
 // variant constrains its payload, never a selector on the opposite tag.
 fn smt_valid(ty: u64)
-    uses { Out }
+    uses { AstNodes, Out }
 {
     if is_option_type(ty) && !is_struct_type(option_payload(ty)) {
         // No proof uses such a value, so its range is no fact.
@@ -203,6 +207,16 @@ fn smt_valid(ty: u64)
         Out.str("x) (valid");
         Out.u64(struct_def(option_payload(ty)));
         Out.str(" (oval x)))");
+    } else if is_union_type(ty) {
+        Out.str("(ite ");
+        smt_tag_test(ty);
+        Out.str("x) (let ((x (value x))) ");
+        smt_valid(variant_payload(ty, 1));
+        Out.str(") (let ((x (error x))) ");
+        smt_valid(variant_payload(ty, 2));
+        Out.str("))");
+    } else if is_state_type(ty) {
+        smt_valid(AstNodes[state_def(ty)].d);
     } else if is_result_type(ty) {
         Out.str("(ite ");
         smt_tag_test(ty);
@@ -215,7 +229,7 @@ fn smt_valid(ty: u64)
         Out.str("(valid");
         Out.u64(struct_def(ty));
         Out.str(" x)");
-    } else if ty == 2 {
+    } else if ty == 2 || is_key_type(ty) {
         Out.str("(<= 0 x 18446744073709551615)");
     } else {
         Out.str("true");
@@ -226,9 +240,6 @@ fn smt_record_sorts()
     uses { AstNodes, Params, Out }
 {
     let mut def = AstNodes[0].d;
-    if def == 0 {
-        return;
-    }
     Out.str("(declare-datatypes ((Opt 1)) ((par (T) ((none) (some (oval T))))))\n");
     Out.str("(declare-datatypes ((Res 2)) ((par (T E) ((ok (value T)) (err (error E))))))\n");
     while def != 0 {
@@ -291,7 +302,7 @@ fn smt_test(nid: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
 {
     let ty = AstNodes[nid].ty;
-    if is_result_type(ty) || is_option_type(ty) {
+    if is_variant_type(ty) || is_option_type(ty) {
         smt_tag_test(ty);
     } else {
         smt_term(nid);
@@ -351,6 +362,97 @@ fn smt_match_bind(nid: u64, arm: u64) -> u64
     1
 }
 
+fn smt_array(name: str, nid: u64)
+    uses { AstNodes, Out }
+{
+    Out.str(name);
+    Out.u64(AstNodes[nid].e);
+    Out.str("_");
+    Out.u64(AstNodes[nid].f);
+}
+
+fn smt_row_count(tbl: u64)
+    uses { Out }
+{
+    Out.str("n");
+    Out.u64(tbl);
+}
+
+// Node 8 or 16: the cell before the node writes to it. Every stored value is a u64, and so is
+// every cell of the arbitrary first array, without a quantified axiom.
+fn smt_cell(nid: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
+{
+    Out.str("(mod (select ");
+    smt_array("t", nid);
+    Out.str(" ");
+    smt_term(AstNodes[nid].b);
+    Out.str(") 18446744073709551616)");
+}
+
+// True if an access before `nid`, and not before `from`, names the same column, or the same table.
+fn column_seen(from: u64, nid: u64, same_column: bool) -> bool
+    uses { AstNodes }
+{
+    let mut i = from;
+    while i < nid {
+        if same_column && is_column_access(i) && AstNodes[i].e == AstNodes[nid].e && AstNodes[i].f == AstNodes[nid].f {
+            return true;
+        }
+        if !same_column && accessed_table(i) != 0 && accessed_table(i) == accessed_table(nid) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_column_access(nid: u64) -> bool
+    uses { AstNodes }
+{
+    AstNodes[nid].kind == 8 || AstNodes[nid].kind == 16
+}
+
+// 1 + the table, or 0 for another node.
+fn accessed_table(nid: u64) -> u64
+    uses { AstNodes }
+{
+    if is_column_access(nid) {
+        return AstNodes[nid].e + 1;
+    }
+    if AstNodes[nid].kind == 7 && AstNodes[nid].d == 3 {
+        return AstNodes[nid].f + 1;
+    }
+    0
+}
+
+// In `old`, the current names stand for the columns at the start. Returns the open parentheses.
+fn smt_old(nid: u64) -> u64
+    uses { AstNodes, Out }
+{
+    let from = AstNodes[nid].b;
+    let mut i = from;
+    let mut opened: u64 = 0;
+    while i < nid {
+        if is_column_access(i) && !column_seen(from, i, true) {
+            if opened == 0 {
+                Out.str("(let (");
+                opened = 1;
+            }
+            Out.str("(");
+            smt_array("t", i);
+            Out.str(" ");
+            smt_array("o", i);
+            Out.str(")");
+        }
+        i += 1;
+    }
+    if opened == 1 {
+        Out.str(") ");
+    }
+    opened
+}
+
 fn smt_term(nid: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
 {
@@ -370,8 +472,42 @@ fn smt_term(nid: u64)
         } else {
             Out.str("false");
         }
+    } else if (k == 122 || k == 125) && is_union_type(AstNodes[nid].ty) {
+        let ty = AstNodes[nid].ty;
+        if AstNodes[nid].f == 1 {
+            Out.str("((as ok ");
+        } else {
+            Out.str("((as err ");
+        }
+        smt_sort(ty);
+        Out.str(") ");
+        AstNodes[nid].ty = variant_payload(ty, AstNodes[nid].f);
+        smt_term(nid);
+        AstNodes[nid].ty = ty;
+        Out.str(")");
     } else if k == 122 {
         smt_term(AstNodes[nid].c);
+    } else if k == 5 {
+        // Contracts cannot compare or measure a str, so nothing can follow from this value.
+        Out.str("0");
+    } else if k == 8 {
+        smt_cell(nid);
+    } else if k == 7 && AstNodes[nid].d == 3 {
+        smt_row_count(AstNodes[nid].f);
+    } else if k == 33 {
+        if AstNodes[nid].a == 72 {
+            Out.str("(mod (+ ");
+        } else {
+            Out.str("(mod (- ");
+        }
+        smt_term(AstNodes[nid].b);
+        Out.str(" ");
+        smt_term(AstNodes[nid].c);
+        Out.str(") 18446744073709551616)");
+    } else if k == 200 {
+        let opened = smt_old(nid);
+        smt_term(AstNodes[nid].a);
+        close_parens(opened);
     } else if k == 41 || k == 125 {
         let mut ty = AstNodes[nid].ty;
         if is_state_type(ty) {
@@ -548,7 +684,7 @@ fn smt_contract(call: u64, fi: u64, post: bool)
 {
     let mut arg = AstNodes[call].b;
     let has_result = Fns[fi].ret == 2 || Fns[fi].ret == 3 || Fns[fi].ret == 7
-        || is_state_type(Fns[fi].ret) || is_struct_type(Fns[fi].ret)
+        || is_state_type(Fns[fi].ret) || is_struct_type(Fns[fi].ret) || is_key_type(Fns[fi].ret)
         || is_option_type(Fns[fi].ret) || is_result_type(Fns[fi].ret);
     if arg != 0 || has_result {
         Out.str("(let (");
@@ -668,6 +804,25 @@ fn vc_open(nid: u64, guard: u64) -> u64
     if k == 112 {
         return vc_open(ListItems[AstNodes[nid].b].node_id, guard);
     }
+    if k == 33 {
+        return vc_open(AstNodes[nid].b, guard) + vc_open(AstNodes[nid].c, guard);
+    }
+    if k == 8 {
+        let opened = vc_open(AstNodes[nid].b, guard);
+        smt_row_exists(nid, guard);
+        return opened + 1;
+    }
+    if k == 200 {
+        // The guards hold for the current columns, and only the operand reads the first ones.
+        Out.str("(and ");
+        smt_guard(guard);
+        let scope = smt_old(nid);
+        let inside = vc_open(AstNodes[nid].a, 0);
+        Out.str("true");
+        close_parens(inside + scope + 1);
+        Out.str(" ");
+        return 1;
+    }
     if k == 101 || k == 113 {
         let index = vec_index(nid);
         let opened = vc_open(index, guard);
@@ -749,6 +904,77 @@ fn vc_open(nid: u64, guard: u64) -> u64
     smt_contract(nid, fi, true);
     Out.str(") ");
     opened + 2
+}
+
+// Opens the condition that the key of node 8 or 16 is a row of its table.
+fn smt_row_exists(nid: u64, guard: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Guards, Io, Out, Console }
+{
+    Out.str("(and ");
+    smt_guard(guard);
+    Out.str("(< ");
+    smt_term(AstNodes[nid].b);
+    Out.str(" ");
+    smt_row_count(AstNodes[nid].e);
+    Out.str(")) ");
+}
+
+// A write to one cell. Two keys can be equal, and a later read of the array then sees the write.
+fn vc_write(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+{
+    let op = AstNodes[nid].a;
+    let value = AstNodes[nid].c;
+    let mut opened = vc_open(AstNodes[nid].b, 0) + vc_open(value, 0);
+    smt_row_exists(nid, 0);
+    opened += 1;
+    if op == 51 || op == 52 {
+        if op == 51 {
+            Out.str("(and (<= ");
+        } else {
+            Out.str("(and (<= 0 ");
+        }
+        smt_written(nid);
+        if op == 51 {
+            Out.str(" 18446744073709551615");
+        }
+        Out.str(") ");
+        opened += 1;
+    }
+    Out.str("(let ((");
+    smt_array("t", nid);
+    Out.str(" (store ");
+    smt_array("t", nid);
+    Out.str(" ");
+    smt_term(AstNodes[nid].b);
+    Out.str(" ");
+    smt_written(nid);
+    Out.str("))) ");
+    opened + 1
+}
+
+fn smt_written(nid: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
+{
+    let op = AstNodes[nid].a;
+    if op == 50 {
+        smt_term(AstNodes[nid].c);
+        return;
+    }
+    if op == 55 {
+        Out.str("(mod (+ ");
+    } else if op == 51 {
+        Out.str("(+ ");
+    } else {
+        Out.str("(- ");
+    }
+    smt_cell(nid);
+    Out.str(" ");
+    smt_term(AstNodes[nid].c);
+    Out.str(")");
+    if op == 55 {
+        Out.str(" 18446744073709551616)");
+    }
 }
 
 fn close_parens(n: u64)
@@ -878,6 +1104,10 @@ fn vc_next(fi: u64, cur: u64, tail: u64, cont: u64)
         let opened = vc_bind(nid);
         vc_stmts(fi, next, tail, cont);
         close_parens(opened);
+    } else if k == 16 {
+        let opened = vc_write(nid);
+        vc_stmts(fi, next, tail, cont);
+        close_parens(opened);
     } else if k == 15 {
         let opened = vc_open(AstNodes[nid].a, 0);
         vc_stmts(fi, next, tail, cont);
@@ -918,10 +1148,10 @@ fn declare_const(name: str, id: u64, ty: u64)
     Out.str(name);
     Out.u64(id);
     let mut payload = ty;
-    if is_state_type(ty) {
+    if is_state_type(ty) && !is_union_type(ty) {
         payload = AstNodes[state_def(ty)].d;
     }
-    if is_struct_type(payload) || is_result_type(payload) || is_option_type(payload) {
+    if is_struct_type(payload) || is_union_type(payload) || is_result_type(payload) || is_option_type(payload) {
         Out.str(" ");
         smt_sort(payload);
         Out.str(")\n(assert (let ((x ");
@@ -1070,6 +1300,36 @@ fn check_signed_proof(fi: u64)
     }
 }
 
+// What the prover can express of a construct that it refuses in general: columns of numbers and
+// keys, the number of rows, wrapping sums of u64, and a str that a new state holds.
+fn is_modeled(nid: u64) -> bool
+    uses { AstNodes }
+{
+    let k = AstNodes[nid].kind;
+    let op = AstNodes[nid].a;
+    let number = AstNodes[nid].ty == 2 || is_key_type(AstNodes[nid].ty);
+    (k == 5 && AstNodes[nid].d == 1) || (k == 7 && AstNodes[nid].d == 3 && AstNodes[nid].e == 1)
+        || (k == 8 && number) || (k == 16 && number && (op == 50 || op == 51 || op == 52 || op == 55))
+        || (k == 33 && AstNodes[nid].ty == 2 && (op == 72 || op == 73))
+}
+
+// An invariant says nothing about the columns, so no fact about them may survive a loop.
+fn check_loop_writes(fi: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Fns, Io, Out, Console }
+{
+    let mut loops = false;
+    let mut writes = false;
+    let mut nid = Fns[fi].first_node;
+    while nid < Fns[fi].last_node {
+        loops = loops || AstNodes[nid].kind == 14;
+        writes = writes || AstNodes[nid].kind == 16;
+        nid += 1;
+    }
+    if loops && writes {
+        unproven(fi, ": the self-hosted prover cannot use a loop in a function that writes to a table");
+    }
+}
+
 // Ends with UNPROVEN if the function has a node without a meaning for the prover. Returns true if
 // it uses abstract call results. A proof is good only if each callee has a result, so each needs a
 // proof too, also without `ensures`.
@@ -1091,6 +1351,7 @@ fn check_provable(fi: u64, prefix: u64) -> bool
     if has_changed_vector(Fns[fi].param_head) || Fns[fi].ret == 5 {
         unproven(fi, ": the self-hosted prover cannot use `take`, `mut` or result vectors");
     }
+    check_loop_writes(fi);
     let mut calls = false;
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
@@ -1104,6 +1365,8 @@ fn check_provable(fi: u64, prefix: u64) -> bool
             let vec = ListItems[AstNodes[body].a].node_id;
             let stmt = ListItems[AstNodes[AstNodes[prefix].b].a].node_id;
             modeled = nid == AstNodes[vec].c || nid == AstNodes[stmt].a || nid == AstNodes[body].b;
+        } else {
+            modeled = is_modeled(nid);
         }
         if row == Constructs.len() || (!Constructs[row].proof && !modeled) {
             Out.reset();
@@ -1117,8 +1380,9 @@ fn check_provable(fi: u64, prefix: u64) -> bool
         if k == 11 && AstNodes[AstNodes[nid].a].kind == 43 {
             unproven(fi, ": the self-hosted prover cannot use struct field assignments");
         }
+        let named = is_key_type(AstNodes[nid].ty) || is_union_type(AstNodes[nid].ty);
         let vec_param = AstNodes[nid].ty == 5 && AstNodes[nid].e < Fns[fi].param_count;
-        if k == 2 && AstNodes[nid].ty != 2 && AstNodes[nid].ty != 3 && AstNodes[nid].ty != 7 && !vec_param
+        if k == 2 && AstNodes[nid].ty != 2 && AstNodes[nid].ty != 3 && AstNodes[nid].ty != 7 && !vec_param && !named
             && !is_struct_type(AstNodes[nid].ty) && !is_option_type(AstNodes[nid].ty) && !is_result_type(AstNodes[nid].ty) {
             unproven(fi, ": the self-hosted prover knows only u64, i64, bool, u64 structs and borrowed Vec<u64> variables");
         }
@@ -1149,6 +1413,29 @@ fn smt_vec_sort()
     Out.str("(declare-sort Vec 0)\n(declare-fun vlen (Vec) Int)\n(declare-fun vget (Vec Int) Int)\n");
 }
 
+fn smt_tables(fi: u64)
+    uses { AstNodes, Fns, Out }
+{
+    let from = Fns[fi].first_node;
+    let mut nid = from;
+    while nid < Fns[fi].last_node {
+        let table1 = accessed_table(nid);
+        if table1 != 0 && !column_seen(from, nid, false) {
+            declare_const("n", table1 - 1, 2);
+        }
+        if is_column_access(nid) && !column_seen(from, nid, true) {
+            Out.str("(declare-const ");
+            smt_array("o", nid);
+            Out.str(" (Array Int Int))\n(define-fun ");
+            smt_array("t", nid);
+            Out.str(" () (Array Int Int) ");
+            smt_array("o", nid);
+            Out.str(")\n");
+        }
+        nid += 1;
+    }
+}
+
 // Declare inputs and call results before assuming any preconditions.
 fn smt_declarations(fi: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
@@ -1171,6 +1458,7 @@ fn smt_declarations(fi: u64)
         slot += 1;
         p = Params[p].next;
     }
+    smt_tables(fi);
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
         if (AstNodes[nid].kind == 4 || opaque_effect(nid)) && AstNodes[nid].ty != 1 {
