@@ -132,7 +132,7 @@ fn consumer_borrows_only(op: &SsaOp, dst: ValueId, sb: ValueId, is_last_use: boo
             | "axiom_json_doc_get_u64"
             | "axiom_json_doc_get_str"
             | "axiom_json_doc_get_bool" => true,
-            "axiom_smap_get" | "axiom_smap_has" | "axiom_smap_remove" => {
+            "axiom_smap_at" | "axiom_smap_remove" => {
                 args.len() == 2 && args[0].1 != dst && args[1].1 == dst
             }
             // Both copy the key (arg 1) into their own allocation, but `set` stores
@@ -219,14 +219,12 @@ fn op_safe_while_borrowed(op: &SsaOp) -> bool {
                 | "axiom_f64_to_str"
                 | "axiom_bool_to_str"
                 | "axiom_strbuf_len"
-                | "axiom_smap_get"
-                | "axiom_smap_has"
+                | "axiom_smap_at"
                 | "axiom_smap_len"
                 | "axiom_smap_remove"
                 | "axiom_smap_set"
                 | "axiom_smap_packet"
-                | "axiom_map_get"
-                | "axiom_map_has"
+                | "axiom_map_at"
                 | "axiom_map_len"
                 | "axiom_map_remove"
                 | "axiom_vec_get"

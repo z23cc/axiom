@@ -218,6 +218,34 @@ fn main() -> u64 {
 }
 
 #[test]
+fn a_lookup_sees_removed_and_moved_entries() {
+    // The removed keys leave groups of 16 without an empty byte.
+    let source = "module m
+fn sum(m: Map<KEY, u64>, n: u64) -> u64 {
+    let mut total = 0;
+    for i in 0..n {
+        let k = key(i);
+        if m.has(k) { total += m[k] * 1000; }
+        total += m.get_or(k, 7) + m.get(k).unwrap_or(2);
+    }
+    total
+}
+fn main() -> u64 {
+    let mut m = Map<KEY, u64>.new();
+    let mut total = sum(m, 3);
+    for i in 0..400 {
+        m[key(i)] = i;
+        if i >= 9 { m.remove(key(i - 9)); }
+        if i % 40 == 0 { total += sum(m, i + 40); }
+    }
+    if m.has(key(395)) { m.remove(key(395)); total += m.get_or(key(395), 1); }
+    for i in 0..300 { m[key(i)] = 1; }
+    total + sum(m, 420)
+}";
+    for_each_key(source, |source| agree(source, 19394770));
+}
+
+#[test]
 fn a_map_with_bool_keys_holds_whole_structs() {
     agree(
         "module m

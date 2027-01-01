@@ -12,6 +12,7 @@
 //!     and 4× hardware loop unrolling!
 
 use crate::ast::{BinOp, UnaryOp};
+use crate::opt::concurrent::CTX;
 use crate::opt::ssa::{BlockId, SsaFn, SsaInst, SsaOp, SsaType, Terminator, ValueId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -57,6 +58,7 @@ fn is_scalar_or_vec_ssa_ty(ty: &SsaType, allow_jit_rt: bool) -> bool {
                 ty,
                 SsaType::Ptr(n)
                     if n == "Vec"
+                        || n == CTX
                         || n == "Vec<f64>"
                         || n == "StrBuf"
                         || n == "str"
@@ -126,6 +128,8 @@ pub fn is_ssa_direct_x86_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> bo
                 | SsaOp::UnaryOp { .. }
                 | SsaOp::Select { .. }
                 | SsaOp::Assert { .. }
+                | SsaOp::IntToBool(_)
+                | SsaOp::Load { .. }
                 | SsaOp::Crc32Byte { .. } => {}
                 SsaOp::RuntimeCall { args, .. }
                     if allow_jit_rt
@@ -944,6 +948,25 @@ fn emit_ssa_fn_x86_64_inner(
                         emit_cmovcc(code, RAX, RSI, CC_NE); // CMOVNE RAX, RSI
                     }
                     store_gpr(code, dst, RAX);
+                }
+            }
+            SsaOp::IntToBool(v) => {
+                if let Some(dst) = dst_opt {
+                    let rv = mat_gpr(code, *v, RAX)?;
+                    emit_test_rr(code, rv, rv);
+                    code.extend_from_slice(&[0x0f, 0x95, 0xc0, 0x0f, 0xb6, 0xc0]); // SETNE AL; MOVZX EAX, AL
+                    store_gpr(code, dst, RAX);
+                }
+            }
+            SsaOp::Load { ptr, .. } => {
+                if let Some(dst) = dst_opt {
+                    let rv = mat_gpr(code, *ptr, RAX)?;
+                    let rd = match dst {
+                        PhysLoc::Gpr(r) => r,
+                        _ => RAX,
+                    };
+                    emit_load_mem_off(code, rd, rv, 0);
+                    store_gpr(code, dst, rd);
                 }
             }
             SsaOp::VecLen { vec_val, .. } => {

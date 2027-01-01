@@ -219,8 +219,7 @@ fn bundle_fast_runtime(out: &Path, os: &str, cc: &str, sources: &[(&str, PathBuf
         "map_reserve",
         "map_drop",
         "map_set",
-        "map_get",
-        "map_has",
+        "map_at",
         "map_len",
     ];
     let compact = |cmd: &mut Command, apple: bool, extra: &[&str]| {

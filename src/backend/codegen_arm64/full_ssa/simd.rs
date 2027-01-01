@@ -1,6 +1,7 @@
 //! AAPCS64 C-ABI runtime calls and NEON 128-bit SIMD loops for ARM64 Full-SSA.
 
 use super::*;
+use crate::backend::codegen_ssa_arm64::{map_hit, map_probe};
 
 impl Arm64Emitter {
     pub(super) fn emit_arm64_c_runtime_call(
@@ -53,7 +54,11 @@ impl Arm64Emitter {
                 xi += 1;
             }
         }
+        let hit = (callee == "axiom_map_at").then(|| map_probe(&mut self.words));
         self.emit_ext_rt_call(callee)?;
+        if let Some(hit) = hit {
+            map_hit(&mut self.words, hit);
+        }
         if ret_f64 {
             self.emit(enc_fmov_x_from_d(0, 0));
         } else if i8_bool_ret {
