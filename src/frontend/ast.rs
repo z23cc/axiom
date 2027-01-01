@@ -306,6 +306,15 @@ impl TypeExpr {
         }
     }
 
+    /// Whether an f-string and `Console.print` can write a value of this type, which has neither
+    /// an alias nor a label. The check and the backends have this one rule.
+    pub(crate) fn has_text(&self) -> bool {
+        matches!(
+            self,
+            Self::U64 | Self::I64 | Self::F64 | Self::Bool | Self::Str | Self::Key(_)
+        )
+    }
+
     pub(crate) fn fn_signature(&self) -> Option<(Vec<TypeExpr>, TypeExpr)> {
         match self {
             Self::Fn { params, ret, .. } => Some((params.clone(), (**ret).clone())),

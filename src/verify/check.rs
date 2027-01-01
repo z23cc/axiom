@@ -418,6 +418,7 @@ fn check_module_linked(m: &Module, previous: Option<&Module>) -> CheckResult {
                 "CONTAINER_",
                 "UNSUPPORTED_MAP_KEY",
                 "UNDECLARED_EFFECT",
+                "NO_TEXT",
             ]
             .iter()
             .any(|family| d.code.starts_with(family));

@@ -11,9 +11,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
     /// Normalize a key before the backend sees a word without its table name.
     pub(super) fn printable(&mut self, val: ValueId, span: Span) -> Result<ValueId, String> {
         match self.val_ty(val) {
-            TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64 | TypeExpr::Bool | TypeExpr::Str => {
-                Ok(val)
-            }
             ty @ TypeExpr::Key(_) => {
                 let prefix = SsaOp::ConstStr(format!("{}#", ty.display()));
                 let prefix = self.emit_ty(TypeExpr::Str, prefix, span);
@@ -21,8 +18,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 let digits = self.emit_rt("axiom_u64_to_str", &[id], TypeExpr::Str, span);
                 Ok(self.emit_rt("axiom_str_concat", &[prefix, digits], TypeExpr::Str, span))
             }
+            ty if ty.has_text() => Ok(val),
             ty => Err(format!(
-                "[TYPE_MISMATCH] line {}: a value of type `{}` has no text; print its parts, which are numbers, `bool` or `str`",
+                "[NO_TEXT] line {}: a value of type `{}` has no text; print its parts, which are numbers, `bool` or `str`",
                 span.line,
                 written(&ty)
             )),

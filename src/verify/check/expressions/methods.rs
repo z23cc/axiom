@@ -203,6 +203,9 @@ impl Checker<'_> {
                 return;
             }
         }
+        if op.owner == "Console" && op.name == "print" {
+            self.refuse_no_text(found, f, arg.span());
+        }
         let Some(expected) = op.param_ty(nth) else {
             return;
         };
