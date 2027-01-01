@@ -156,7 +156,7 @@ fn a_loop_in_one_call_reuses_what_each_turn_drops() {
                 arena {
                     let mut v: Vec<u64> = []; v.push(i);
                     let mut m = Map<u64, Vec<u64>>.new(); m[0] = v;
-                    let w = m.get(0); s += w[0];
+                    let w = m[0]; s += w[0];
                 }
             }
             s
@@ -310,7 +310,7 @@ fn a_container_that_grows_in_an_arena_outlives_it() {
             let mut m = Map<u64, P>.new(); let mut s: u64 = 0;
             arena { for i in 0..n { m[i] = new P { a: i, b: i * 3 }; } }
             s += junk(n);
-            for i in 0..n { let p = m.get(i); s += p.a + p.b; }
+            for i in 0..n { let p = m[i]; s += p.a + p.b; }
             s
         }
         fn named(n: u64) -> u64 {
@@ -324,7 +324,7 @@ fn a_container_that_grows_in_an_arena_outlives_it() {
             s += junk(n);
             for i in 0..n {
                 let mut b = StrBuf.new(); b.push_u64(i);
-                let p = m.get(b.as_str()); s += p.a + p.b;
+                let p = m[b.as_str()]; s += p.a + p.b;
             }
             s
         }"#;

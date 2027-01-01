@@ -30,7 +30,7 @@ fn task_faults_are_returned_to_the_embedding_caller() {
         // entry's code mapping and fault record can be released.
         ("spawn { let x = 1 / 0; } 42", "division by zero"),
         (
-            "spawn { arena { let mut v = Vec.new(); v.push(2); let z = 1 - v.get(0); } }
+            "spawn { arena { let mut v = Vec.new(); v.push(2); let z = 1 - v[0]; } }
              Task.join_all(); 0",
             "arithmetic underflow",
         ),
@@ -96,7 +96,7 @@ fn arena_unwind_keeps_the_enclosing_frame_and_reclaims_inner_slabs() {
     let freed = unsafe { axiom_arena_freed_bytes() };
     let result = run("arena {
              let mut v = Vec.new(); v.push(18446744073709551615);
-             arena { let unused = v.get(0) + 1; }
+             arena { let unused = v[0] + 1; }
          } 42");
     assert_eq!(result, Err(JitError::Fault("arithmetic overflow".into())));
     assert_eq!(current_arena(), outer);
@@ -165,7 +165,7 @@ fn every_fault_returns_from_the_incremental_engine() {
     let mut engine = IncrementalJitEngine::new();
     for (body, fault) in [
         ("assert(false); 0", "assertion failed"),
-        ("let v: Vec<u64> = []; v.get(3)", "out of bounds"),
+        ("let v: Vec<u64> = []; v[3]", "out of bounds"),
         ("fail Odd(\"odd\"); 0", "declared failure"),
     ] {
         let source = format!("module faults\nfn main() -> u64 fails {{ Odd }} {{ {body} }}");
@@ -270,7 +270,7 @@ fn arithmetic_faults_reclaim_live_collections_after_workers_join() {
             buf.push_u64(7);
             let ch = Channel<u64>.new();
             spawn {{ ch.send(33); }}
-            let x = 18446744073709551615 + v0.get(0);
+            let x = 18446744073709551615 + v0[0];
             x
         }}"
     );

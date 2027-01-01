@@ -5,9 +5,10 @@ use axiom::smt::VerifyStatus;
 fn check(function: &str, expected: VerifyStatus) {
     let report = analyze_source(&format!("pure module push_counts\n{function}")).unwrap();
     assert!(!report.tier0.has_errors(), "{:?}", report.tier0.diagnostics);
-    let [proof] = report.tier1.as_slice() else {
-        panic!("expected one function");
-    };
+    let is_it = |name: &str| function.starts_with(&format!("fn {name}("));
+    let proof = (report.tier1.iter())
+        .find(|proof| is_it(&proof.fn_name))
+        .expect("a result for the function");
     assert_eq!(proof.status, expected, "{function}\n{proof:?}");
 }
 

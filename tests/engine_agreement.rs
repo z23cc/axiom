@@ -3248,7 +3248,7 @@ fn a_loop_over_a_vector_does_not_see_what_its_body_changes() {
         ),
         format!("{numbers} for x in v {{ let mut w = v.clone(); w[3] = 100; s += x; }} s"),
         "let mut s = 0; let mut m = Map<u64, Vec<u64>>.new(); m[0] = [1, 2, 3, 4];
-             let v = m.get(0); for x in v { let mut w = m.get(0); w[3] = 100; s += x; }
+             let v = m[0]; for x in v { let mut w = m[0]; w[3] = 100; s += x; }
              s"
         .to_string(),
         format!("{numbers} for x in v {{ s += x + set(mut v); }} s"),
@@ -3309,7 +3309,7 @@ fn a_loop_over_a_vector_does_not_see_a_change_from_another_place() {
         // These methods have the names of methods that only read a vector.
         format!("{holder} for x in h.v {{ s += x + h.sum(); }} s"),
         format!("{holder} for x in h.v {{ s += x + h.len(); }} s"),
-        format!("{holder} for x in h.v {{ s += x + h.get(1); }} s"),
+        format!("{holder} for x in h.v {{ s += x + h[1]; }} s"),
     ] {
         let source = format!(
             "module m

@@ -185,7 +185,7 @@ fn text_from_an_ended_container_is_still_there() {
         fn field() -> u64 {
             let mut m = Map<u64, T>.new();
             m[1] = new T { t: text("7"), n: 1 };
-            let t = m.get(1).t;
+            let t = m[1].t;
             read(if m.len() == 1 { t } else { "" })
         }
         fn key() -> u64 {
@@ -243,17 +243,17 @@ fn the_return_call_reads_the_element_before_its_owner_drops_it() {
         "read(x)",
         "if m.len() == 1 { read(x) } else { 0 }",
     ] {
-        trace("", &format!("{MAP} let x = m.get(1); {tail}"), &order, 1);
+        trace("", &format!("{MAP} let x = m[1]; {tail}"), &order, 1);
     }
     trace(
-        "fn last(take m: Map<u64, R>) -> u64 uses { Console } { let x = m.get(1); read(x) }",
+        "fn last(take m: Map<u64, R>) -> u64 uses { Console } { let x = m[1]; read(x) }",
         &format!("{MAP} last(take m)"),
         &order,
         1,
     );
     trace(
         "impl R { fn seen(self) -> u64 uses { Console } { read(self) } }",
-        &format!("{MAP} let x = m.get(1); x.seen()"),
+        &format!("{MAP} let x = m[1]; x.seen()"),
         &order,
         1,
     );
@@ -307,7 +307,7 @@ fn a_borrowed_tail_and_a_bound_result_stay_with_their_owners() {
         "",
         &format!(
             "{MAP}
-            if m.len() == 1 {{ m.get(1) }} else {{ m.get(2) }}
+            if m.len() == 1 {{ m[1] }} else {{ m[2] }}
             let kept = if m.len() == 1 {{ make(2) }} else {{ make(3) }};
             mark(7);
             read(kept)"
@@ -339,7 +339,7 @@ fn take_self_transfers_the_only_drop_to_the_method() {
 
 #[test]
 fn a_write_ends_borrows_of_resources_even_through_branches_and_aliases() {
-    let map = "let x = m.get(1);";
+    let map = "let x = m[1];";
     let vec = "let x = v[0];";
     for (setup, borrow, write, cause) in [
         (MAP, map, "m.clear();", "m.clear"),
@@ -353,7 +353,7 @@ fn a_write_ends_borrows_of_resources_even_through_branches_and_aliases() {
         (MAP, map, "if m.len() == 1 { m.clear(); }", "m.clear"),
         (
             MAP,
-            "let other = m; let x = other.get(1);",
+            "let other = m; let x = other[1];",
             "m.clear();",
             "m.clear",
         ),
@@ -377,7 +377,7 @@ fn a_later_argument_cannot_invalidate_an_earlier_borrow() {
         "{RESOURCE}
         fn wipe(mut m: Map<u64, R>) -> u64 uses {{ Console }} {{ m.clear(); 0 }}
         fn both(x: R, n: u64) -> u64 uses {{ Console }} {{ read(x) + n }}
-        fn main() -> u64 uses {{ Console }} {{ {MAP} both(m.get(1), wipe(mut m)) }}"
+        fn main() -> u64 uses {{ Console }} {{ {MAP} both(m[1], wipe(mut m)) }}"
     );
     let out = refused(&source, "DROP_EXPIRED_BORROW");
     assert!(out.contains("wipe(mut m)"), "{out}");
@@ -388,7 +388,7 @@ fn expired_closure(tail: &str) {
         "{RESOURCE}
         fn main() -> u64 uses {{ Console }} {{
             {MAP}
-            let r = m.get(1);
+            let r = m[1];
             let f = || read(r);
             {tail}
         }}"
@@ -411,7 +411,7 @@ fn a_nested_closure_cannot_read_a_removed_element() {
 fn a_closure_can_keep_a_number_copied_before_removal() {
     trace(
         "",
-        &format!("{MAP} let n = read(m.get(1)); let f = || n; m.remove(1); f()"),
+        &format!("{MAP} let n = read(m[1]); let f = || n; m.remove(1); f()"),
         &["make 1", "use 1", "drop 1"],
         1,
     );
@@ -421,7 +421,7 @@ fn a_closure_can_keep_a_number_copied_before_removal() {
 fn a_closure_capturing_the_map_reads_the_replacement() {
     trace(
         "",
-        &format!("{MAP} let f = || read(m.get(1)); m[1] = make(2); f()"),
+        &format!("{MAP} let f = || read(m[1]); m[1] = make(2); f()"),
         &["make 1", "make 2", "drop 1", "use 2", "drop 2"],
         2,
     );
@@ -449,11 +449,11 @@ fn a_copied_number_and_a_shared_vector_survive_clear() {
         "",
         &format!(
             "{MAP}
-            let n = read(m.get(1));
+            let n = read(m[1]);
             m.clear();
             let mut rows = Map<u64, Vec<u64>>.new();
             rows[1] = [7, 8];
-            let row = rows.get(1);
+            let row = rows[1];
             rows.clear();
             mark(n);
             n + row[1]"

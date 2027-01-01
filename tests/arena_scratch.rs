@@ -114,7 +114,7 @@ fn external_references_and_control_flow_keep_the_original_scope() {
     for last in [
         "let alias = v;",
         "if k > 0 { break; }",
-        "other.push(v.get(0));",
+        "other.push(v[0]);",
         "total += read(v);",
         "let mut second = Vec.new(); second = v;",
     ] {

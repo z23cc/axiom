@@ -261,7 +261,7 @@ fn a_map_has_a_share_of_each_container_in_it() {
         let main = "fn main() -> u64 {
     let mut m = Map<u64, Vec<u64>>.new(); fill(mut m, take mk(5));
     let mut other: u64 = 0; for i in 0..50 { let mut w = mk(77); w.push(i); other += w.len(); }
-    let a = m.get(0); let b = m.get(1); a[0] * 10 + b[0] + other - 150
+    let a = m[0]; let b = m[1]; a[0] * 10 + b[0] + other - 150
 }";
         agree(&format!("{FNS}{fill}\n{main}"), value);
     }
@@ -277,7 +277,7 @@ fn a_map_cannot_store_a_borrowed_struct() {
                  fn main() -> u64 {{
                      let mut m = Map<u64, P>.new(); fill(mut m, {mode} mp(5));
                      let mut other: u64 = 0; for i in 0..50 {{ other += len(take mk(i)); }}
-                     let p = m.get(1); ten(p.v, 1) + other - 100
+                     let p = m[1]; ten(p.v, 1) + other - 100
                  }}"
             )
         };

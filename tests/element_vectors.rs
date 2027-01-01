@@ -707,9 +707,9 @@ fn nested_rows_outlive_map_replacement_and_clear() {
 fn work() -> u64 {
     let mut m = Map<u64, Vec<Vec<bool>>>.new();
     m[1] = grid(true);
-    let original = m.get(1);
+    let original = m[1];
     m[1] = grid(false);
-    let current = m.get(1);
+    let current = m[1];
     m.clear();
     let a = original[1];
     let b = current[1];
@@ -827,7 +827,6 @@ fn what_is_not_supported_is_an_error_before_the_program_runs() {
     let items = "enum E { X { n: u64 }, Y }
 fn made() -> Vec<E> { [E.Y, new E.X { n: 1 }] }";
     for call in [
-        "pop()",
         "clear()",
         "sort()",
         "reverse()",

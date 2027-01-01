@@ -908,7 +908,7 @@ impl DeclaredTypes {
         };
         let owner = TypeExpr::Named(owner.to_string());
         self.methods
-            .get(&(base, method.to_string()))?
+            .get(&(base, source_method(method).to_string()))?
             .iter()
             .find_map(|m| {
                 let mut subst = Subst::new();
