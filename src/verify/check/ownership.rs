@@ -506,6 +506,39 @@ impl Checker<'_> {
         self.moves.moved.contains_key(&var) || self.moves.loans.is_expired(var)
     }
 
+    /// Notes what the code around `e` has moved so far, for the blocks in `e`. Returns the former
+    /// notes, which hold again after `e`.
+    pub(super) fn enter_blocks(&mut self, e: &Expr) -> BTreeSet<usize> {
+        let around = self.in_transit.clone();
+        if let Expr::IfExpr { .. }
+        | Expr::Match { .. }
+        | Expr::Handle { .. }
+        | Expr::TierRpc { .. } = e
+        {
+            let moved = self.changes.iter().skip(self.changes_before);
+            let gone = &self.moves.moved;
+            let moved = moved.filter(|(var, moved)| *moved && gone.contains_key(var));
+            self.in_transit.extend(moved.map(|(var, _)| *var));
+        }
+        around
+    }
+
+    /// Refuses a new value for the variable `var`, called `name`, while its old one is on the way to
+    /// where the program moves it, as in `f(take v, if c { v = []; 1 } else { 2 })`.
+    pub(super) fn check_not_in_transit(&mut self, name: &str, var: usize, f: &FnDef, span: Span) {
+        if self.in_transit.contains(&var) {
+            self.error(
+                "MVS_ALIASING_VIOLATION",
+                &f.name,
+                span,
+                format!("'{name}' gets a new value here, but an earlier part of the same expression moves the old one"),
+                vec![format!(
+                    "assign to '{name}' in a statement after the one that moves it"
+                )],
+            );
+        }
+    }
+
     /// Refuses a call whose `operands` lose what they hold while the call gets its other operands.
     pub(super) fn check_operands_stay(&mut self, operands: &[Operand], f: &FnDef) {
         for operand in operands {

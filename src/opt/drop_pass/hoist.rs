@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::opt::operands::{Role, is_constant, operands};
+use crate::opt::walk::{Part, expr_parts, stmt_parts};
 
 /// What an expression does with the new value of an operand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +236,28 @@ fn block_can_leave(blk: &mut Block) -> bool {
     in_stmts || blk.tail.as_deref_mut().is_some_and(can_leave)
 }
 
+/// Whether a statement in `part` gives one of the variables `names` a new value.
+fn assigns(part: Part<'_>, names: &BTreeSet<String>) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    let mut found = false;
+    match part {
+        Part::Expr(e) => expr_parts(e, &mut |part| found = found || assigns(part, names)),
+        Part::Block(blk) => {
+            for stmt in &mut blk.stmts {
+                found = found
+                    || matches!(stmt, Stmt::Assign { target: LValue::Var(name, _), .. } if names.contains(name));
+                stmt_parts(stmt, &mut |part| found = found || assigns(part, names));
+            }
+            if let Some(tail) = blk.tail.as_deref_mut() {
+                found = found || assigns(Part::Expr(tail), names);
+            }
+        }
+    }
+    found
+}
+
 /// A place check wraps its operand as `{ let x = operand; assert(...); x }`.
 /// The check is local to the expression, but its operand still runs unconditionally
 /// and its temporaries belong to the containing statement.
@@ -355,16 +378,16 @@ impl Scope<'_, '_> {
         }
     }
 
-    fn moves(&self, e: &Expr) -> bool {
+    fn moved_in(&self, e: &Expr) -> BTreeSet<String> {
         let mut moved = BTreeSet::new();
         collect_moved_in_expr(e, self.pass.ip, &self.vars.types, &mut moved);
-        !moved.is_empty()
+        moved
     }
 
     /// Whether `e` makes an owner or ends one. A jump after `e` has other owners to drop than a
     /// jump before it.
     pub(super) fn changes_owners(&self, e: &Expr) -> bool {
-        self.moves(e) || self.ctor(e, None).is_some()
+        !self.moved_in(e).is_empty() || self.ctor(e, None).is_some()
     }
 
     /// The number of operands of `e` that need a variable, and what `e` does with its operands.
@@ -381,8 +404,8 @@ impl Scope<'_, '_> {
             count = Some(replaced.len());
         }
         // The flag of a variable is cleared in front of the expression that moves it. So nothing in
-        // that expression can leave.
-        let moves = self.moves(e);
+        // that expression can leave, or give the variable a new value, which sets the flag.
+        let moved = self.moved_in(e);
         let mut owners_changed = false;
         for (nth, (operand, role)) in operands(e).into_iter().enumerate() {
             if role == Role::InPlace {
@@ -397,7 +420,8 @@ impl Scope<'_, '_> {
             {
                 count = count.max(Some(nth));
             }
-            if (moves || owners_changed) && can_leave(operand) {
+            let leaves = (!moved.is_empty() || owners_changed) && can_leave(operand);
+            if leaves || assigns(Part::Expr(operand), &moved) {
                 count = count.max(Some(nth + 1));
             }
             owners_changed |= role == Role::Value && (moves_out || self.changes_owners(operand));
