@@ -274,11 +274,12 @@ fn parse_option_payload() -> u64
     name
 }
 
-// StrBuf or `Vec` or `Map` with its parameters, after the name.
+// StrBuf or `Vec` or `Map` with its parameters, after the name. `Map.new()` has the type
+// Map<u64, u64>. The compiler itself writes it so, for the seed knows no type parameters.
 fn container_start(name: u64) -> bool
     uses { State, Tokens }
 {
-    tok_is(name, "StrBuf") || (peek_k() == 62 && (tok_is(name, "Vec") || tok_is(name, "Map")))
+    tok_is(name, "StrBuf") || (peek_k() == 38 && tok_is(name, "Map")) || (peek_k() == 62 && (tok_is(name, "Vec") || tok_is(name, "Map")))
 }
 
 fn parse_container(name: u64) -> u64
@@ -286,6 +287,9 @@ fn parse_container(name: u64) -> u64
 {
     if tok_is(name, "StrBuf") {
         return 15;
+    }
+    if peek_k() == 38 {
+        return 16;
     }
     let _lt = expect(62, "`<`");
     let elem = expect(20, "an element or key type");
@@ -985,9 +989,6 @@ fn type_name(ty: u64) -> str
     }
     if ty == 15 {
         return "StrBuf";
-    }
-    if ty == 16 {
-        return "Map<u64, u64>";
     }
     if ty == 18 {
         return "Secret<owner, str>";
