@@ -1315,16 +1315,21 @@ fn assertions_and_console_output_only_read_their_arguments() {
         ("assert_eq(v, v)", "[1]"),
         ("assert_eq(v, v)", "Some(1)"),
         ("Console.print(v)", "[1]"),
+        ("Console.print(v)", "1"),
     ] {
         for mode in ["", "take ", "mut "] {
-            let compares_containers = call.starts_with("assert_eq") && value == "[1]";
+            let refused = match (call, value) {
+                (_, "1") | (_, "Some(1)") => None,
+                ("Console.print(v)", _) => Some("NO_TEXT"),
+                _ => Some("CONTAINER_EQUALITY"),
+            };
             let call = call.replacen('v', &format!("{mode}v"), 1);
             let source =
                 format!("module m\nfn f() uses {{ Console }} {{ let v = {value}; {call}; }}");
             let result = check_module(&parse_module(&source).unwrap());
-            if mode.is_empty() && compares_containers {
+            if let ("", Some(refused)) = (mode, refused) {
                 let codes: Vec<_> = result.diagnostics.iter().map(|d| &d.code).collect();
-                assert_eq!(codes, ["CONTAINER_EQUALITY"], "{call}");
+                assert_eq!(codes, [refused], "{call}");
             } else if mode.is_empty() {
                 assert!(!result.has_errors(), "{call}: {:?}", result.diagnostics);
             } else {
