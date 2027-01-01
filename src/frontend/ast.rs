@@ -1378,8 +1378,12 @@ impl Expr {
     pub(crate) fn taken(&self) -> Option<&Expr> {
         match self {
             Expr::IfExpr {
-                then_blk, else_blk, ..
-            } if then_blk.span == else_blk.span
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } if matches!(**cond, Expr::BoolLit(true, _))
+                && then_blk.span == else_blk.span
                 && then_blk.stmts.is_empty()
                 && else_blk.stmts.is_empty() =>
             {

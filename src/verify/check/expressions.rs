@@ -191,6 +191,7 @@ impl Checker<'_> {
                     }
                 }
             }
+            Expr::TierRpc { body, .. } => self.require_signed_tail(body, f, env),
             _ if is_literal_calculation(expr) || Self::is_guess(expr, env) => {}
             _ => self.refuse_sign(expr, ("u64", "i64"), f),
         }

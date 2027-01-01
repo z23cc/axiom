@@ -185,16 +185,18 @@ impl Checker<'_> {
         let Owner::Variable(source, span) = self.owner(value, env) else {
             return;
         };
+        // `taint(v)` and the like cannot hold a `take`.
+        let movable = matches!(value, Expr::Var(..));
         let (TypeExpr::Secret(_, plain) | TypeExpr::Tainted(plain)) = self.resolve_alias(ty) else {
-            return self.check_second_name((source, span), ty, (name, mutable), f, env);
+            return self.check_second_name((source, span, movable), ty, (name, mutable), f, env);
         };
         let plain = plain.clone();
-        self.check_second_name((source, span), &plain, (name, mutable), f, env);
+        self.check_second_name((source, span, movable), &plain, (name, mutable), f, env);
     }
 
     fn check_second_name(
         &mut self,
-        (source, span): (&str, Span),
+        (source, span, movable): (&str, Span, bool),
         ty: &TypeExpr,
         (name, mutable): (&str, bool),
         f: &FnDef,
@@ -216,20 +218,21 @@ impl Checker<'_> {
             start: span.end,
             ..span
         };
-        let (advice, fix) = if self.is_owned(info) && !is_used_after(&f.body, source, span) {
-            let fix = crate::parser::QuickFix::insert(span, "take ");
-            (format!("move it with `{name} = take {source}`"), Some(fix))
-        } else if self.types.can_clone(ty) {
-            // Two containers mean the same as one only if nobody changes either.
-            let fix = (!mutable && !info.mutable)
-                .then(|| crate::parser::QuickFix::insert(at_end, ".clone()"));
-            (format!("copy it with `{name} = {source}.clone()`"), fix)
-        } else {
-            (
-                format!("use '{source}' itself, because its elements cannot be copied"),
-                None,
-            )
-        };
+        let (advice, fix) =
+            if movable && self.is_owned(info) && !is_used_after(&f.body, source, span) {
+                let fix = crate::parser::QuickFix::insert(span, "take ");
+                (format!("move it with `{name} = take {source}`"), Some(fix))
+            } else if self.types.can_clone(ty) {
+                // Two containers mean the same as one only if nobody changes either.
+                let fix = (!mutable && !info.mutable)
+                    .then(|| crate::parser::QuickFix::insert(at_end, ".clone()"));
+                (format!("copy it with `{source}.clone()`"), fix)
+            } else {
+                (
+                    format!("use '{source}' itself, because its elements cannot be copied"),
+                    None,
+                )
+            };
         self.error_with_fix("CONTAINER_ALIAS", &f.name, span, message, vec![advice], fix);
     }
 
