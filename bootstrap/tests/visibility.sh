@@ -31,7 +31,7 @@ impl Entry {
     priv fn secret(self) -> u64 { self.value }
     priv fn origin() -> u64 { 0 }
     fn total(self) -> u64 { self.secret() + self.count + Entry.origin() }
-    pub fn add(mut self, n: u64) -> unit { self.value = self.value + n; }
+    pub fn add(mut self, n: u64) { self.value += n; }
 }
 AX
 

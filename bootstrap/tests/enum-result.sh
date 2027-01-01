@@ -20,36 +20,36 @@ struct Command { id: u64, size: u64 }
 
 fn json_parse_value(kind: u64) -> Result<JsonValue, JsonReadError> {
     if kind == 1 {
-        return new Result<JsonValue, JsonReadError>.Err { error: JsonReadError.InvalidDocument };
+        return Err(JsonReadError.InvalidDocument);
     }
     let value = new JsonValue { kind };
-    new Result<JsonValue, JsonReadError>.Ok { value: value }
+    Ok(value)
 }
 fn json_read_u64(v: JsonValue) -> Result<u64, JsonReadError> {
     if v.kind == 2 { return Err(JsonReadError.Missing); }
     if v.kind == 3 {
-        return new Result<u64, JsonReadError>.Err { error: JsonReadError.ExpectedU64 };
+        return Err(JsonReadError.ExpectedU64);
     }
-    new Result<u64, JsonReadError>.Ok { value: 4294967297 }
+    Ok(4294967297)
 }
 fn json_read_bool(v: JsonValue) -> Result<bool, JsonReadError> {
     if v.kind == 4 {
-        return new Result<bool, JsonReadError>.Err { error: JsonReadError.ExpectedBool };
+        return Err(JsonReadError.ExpectedBool);
     }
-    new Result<bool, JsonReadError>.Ok { value: v.kind != 6 }
+    Ok(v.kind != 6)
 }
 fn json_read_str(v: JsonValue) -> Result<str, JsonReadError> {
     if v.kind == 5 {
-        return new Result<str, JsonReadError>.Err { error: JsonReadError.ExpectedStr };
+        return Err(JsonReadError.ExpectedStr);
     }
-    new Result<str, JsonReadError>.Ok { value: "hello" }
+    Ok("hello")
 }
 fn decode(kind: u64) -> Result<Command, JsonReadError> {
     let doc = json_parse_value(kind)?;
     let id = json_read_u64(doc)?;
     let yes = json_read_bool(doc)?;
     let text = json_read_str(doc)?;
-    let size = if yes { Str.len(text) } else { 0 };
+    let size = if yes { text.len() } else { 0 };
     Ok(new Command { id, size })
 }
 fn code(e: JsonReadError) -> u64 {
@@ -63,8 +63,8 @@ fn code(e: JsonReadError) -> u64 {
 }
 fn report(kind: u64) -> u64 {
     match decode(kind) {
-        Result<Command, JsonReadError>.Ok as ok => ok.value.id + ok.value.size,
-        Result<Command, JsonReadError>.Err as err => code(err.error),
+        Ok(ok) => ok.id + ok.size,
+        Err(err) => code(err),
     }
 }
 fn text_or(r: Result<str, JsonReadError>) -> str {
@@ -77,7 +77,7 @@ fn main() -> u64 uses { Console } {
     Console.print(report(0), report(1), report(2), report(3), report(4), report(5), report(6));
     Console.print(text_or(json_read_str(new JsonValue { kind: 0 })), text_or(json_read_str(new JsonValue { kind: 5 })));
     Console.print(code(error_or(json_read_str(new JsonValue { kind: 5 }))));
-    let n = new Result<u64, JsonReadError>.Ok { value: 42 };
+    let n: Result<u64, JsonReadError> = Ok(42);
     match n { Ok(x) => x, Err(e) => code(e) }
 }
 AX
@@ -138,15 +138,8 @@ AX
     expect "$3" "$4" "$compiler" --llvm "$out/$1.ax" "$out/rejected"
 }
 
-# Even an inactive payload must agree with the declared type.
-reject wrong_type 'fn bad() -> Result<u64, E> { new Result<u64, Other>.Ok { value: 42 } }' \
-    3 'expected Result<u64, E>, found Result<u64, Other>' RETURN_TYPE_MISMATCH
-reject wrong_value 'fn bad() -> Result<u64, E> { new Result<bool, E>.Err { error: E.Missing } }' \
-    3 'expected Result<u64, E>, found Result<bool, E>' RETURN_TYPE_MISMATCH
-reject wrong_ok 'fn bad() -> Result<u64, E> { new Result<u64, E>.Ok { value: true } }' \
+reject wrong_ok 'fn bad() -> Result<u64, E> { Ok(true) }' \
     3 'expected u64, found bool' TYPE_MISMATCH
-reject wrong_err 'fn bad() -> Result<u64, E> { new Result<u64, E>.Err { error: Other.Missing } }' \
-    3 'expected E, found Other' TYPE_MISMATCH
 reject wrong_enum 'fn bad() -> Result<u64, E> { Err(Other.Missing) }' \
     3 'expected E, found Other' TYPE_MISMATCH
 reject try_wrong 'fn bad(x: Result<bool, Other>) -> Result<u64, E> { let b = x?; Ok(1) }' \
@@ -156,19 +149,6 @@ reject try_plain 'fn bad(x: Result<str, E>) -> str { x? }' \
 reject wrong_arg 'fn read(r: Result<u64, E>) -> u64 { 0 }
 fn bad(x: Result<bool, E>) -> u64 { read(x) }' \
     3 'expected Result<u64, E>, found Result<bool, E>' TYPE_MISMATCH
-reject wrong_pattern 'fn bad(x: Result<u64, E>) -> u64 {
-    match x { Result<u64, Other>.Ok(n) => n, Err(_) => 0 }
-}' 3 'expected Result<u64, E>, found Result<u64, Other>' TYPE_MISMATCH
-
-reject bad_field 'fn bad() -> Result<u64, E> { new Result<u64, E>.Ok { error: 42 } }' \
-    2 'this variant has no field' UNKNOWN_FIELD
-reject bad_variant 'fn bad() -> Result<u64, E> { new Result<u64, E>.Fail { error: E.Missing } }' \
-    2 'unknown Result variant' UNKNOWN_VARIANT
-reject missing 'fn bad() -> Result<u64, E> { new Result<u64, E>.Ok {} }' \
-    2 'expected a Result payload field' MISSING_FIELD
-reject duplicate 'fn bad() -> Result<u64, E> { new Result<u64, E>.Ok { value: 5, value: 42 } }' \
-    2 'after one Result field' DUPLICATE_FIELD
-
 reject bad_shape 'fn bad() -> Result<i64, E> { Err(E.Missing) }' 2 'Result requires' accepted
 reject non_enum 'fn bad() -> Result<u64, u64> { Ok(1) }' 2 'Result requires' accepted
 reject arena_escape 'fn bad() { let mut x: Result<str, E> = Err(E.Missing); arena { x = Ok("escape"); } }' \

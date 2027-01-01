@@ -20,7 +20,7 @@ fn projection(program: &str, op: BinOp) -> Result<(), String> {
         Ok(())
     };
     for declaration in [
-        "let key = v.get(left);",
+        "let key = v[left];",
         "let mut p = left;",
         "let mut q = right;",
     ] {
@@ -33,7 +33,7 @@ fn projection(program: &str, op: BinOp) -> Result<(), String> {
         remove(&update)?;
     }
     let mut proof = parse_module(&erased).map_err(|e| e.message)?;
-    let input = include_str!("sort.ax").replace(") > v.get(", &format!(") {} v.get(", op.as_str()));
+    let input = include_str!("sort.ax").replace("] > v[", &format!("] {} v[", op.as_str()));
     if recognize::recognize(&input)? != op {
         return Err("comparison mismatch".into());
     }
@@ -83,7 +83,7 @@ fn projection(program: &str, op: BinOp) -> Result<(), String> {
 }
 
 pub(super) fn check(op: BinOp) -> Result<Json, String> {
-    let source = TRACK.replace(") > v.get(", &format!(") {} v.get(", op.as_str()));
+    let source = TRACK.replace("] > v[", &format!("] {} v[", op.as_str()));
     projection(&source, op)?;
     if matches!(op, BinOp::Gt | BinOp::Lt) {
         let checks = verify(&source, &["follows"])?;
@@ -98,7 +98,7 @@ pub(super) fn check(op: BinOp) -> Result<Json, String> {
         .replace("-> bool", "-> Vec<u64>")
         .replace("    ensures |r| { r }", "")
         .replace(
-            "p < q && q < v.len() && v.get(p) == key && v.get(q) == key",
+            "p < q && q < v.len() && v[p] == key && v[q] == key",
             "[p,q]",
         )
         + "\nfn replay() -> Vec<u64> { follows(take [0,0], 0, 1) }";
@@ -122,6 +122,8 @@ pub(super) fn check(op: BinOp) -> Result<Json, String> {
     if axiom::check::check_module(&module).has_errors() {
         return Err("invalid stability replay".into());
     }
+    // `v[i]` becomes a call here.
+    axiom::mono::specialize_module(&mut module);
     let mut vm = Interpreter::new(&module, 0);
     let Value::VecHandle(id) = vm.call_fn("replay", &mut []).map_err(|e| e.display())? else {
         return Err("missing tag positions".into());
@@ -143,12 +145,12 @@ mod tests {
     #[test]
     fn reject_drift_in_observers_and_execution() {
         for (from, to) in [
-            ("v.set(j, t);", "v.set(j, 0);"),
+            ("v[j] = t;", "v[j] = 0;"),
             ("let mut q = right;", "let mut q = left;"),
             ("p == j - 1", "p == j"),
             ("q == j { j - 1", "q == j { j"),
             ("j -= 1", "j -= 2"),
-            (") > v.get(", ") >= v.get("),
+            ("] > v[", "] >= v["),
         ] {
             let changed = TRACK.replace(from, to);
             assert_ne!(changed, TRACK);

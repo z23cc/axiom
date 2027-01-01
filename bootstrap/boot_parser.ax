@@ -145,70 +145,18 @@ fn parse_list(close: u64, what: str) -> u64
     head
 }
 
-// Keep the explicit type until checking, including the inactive payload.
-// Both spellings then share the same constructor and LLVM lowering.
-fn parse_result_literal() -> u64
-    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+fn refuse_old_value(tok: u64)
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
 {
-    let explicit = parse_result_payloads();
-    let _dot = expect(38, "`.` after the Result type");
-    let variant = expect(20, "`Ok` or `Err`");
-    let mut kind: u64 = 190;
-    if tok_is(variant, "Err") {
-        kind = 191;
-    } else if !tok_is(variant, "Ok") {
-        refuse_name(variant, "unknown Result variant ", "");
-    }
-    let _lb = expect(32, "`{`");
-    let field = expect(20, "a Result payload field");
-    if (kind == 190 && !tok_is(field, "value")) || (kind == 191 && !tok_is(field, "error")) {
-        refuse_name(field, "this variant has no field ", "");
-    }
-    let mut payload: u64 = 0;
-    if eat(35) {
-        payload = parse_expr();
-    } else {
-        payload = new_node(2, field, 0, 0, 0);
-    }
-    let _comma = eat(34);
-    let _rb = expect(33, "`}` after one Result field");
-    new_node(kind, variant, payload, explicit, 0)
-}
-
-fn parse_some_literal() -> u64
-    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
-{
-    let explicit = parse_option_payload();
-    let _dot = expect(38, "`.` after the Option type");
-    let variant = expect(20, "`Some`");
-    if !tok_is(variant, "Some") {
-        refuse_name(variant, "expected `Some` with a value, found ", "");
-    }
-    let _lb = expect(32, "`{`");
-    let field = expect(20, "the field `value`");
-    if !tok_is(field, "value") {
-        refuse_name(field, "this variant has no field ", "");
-    }
-    let mut payload: u64 = 0;
-    if eat(35) {
-        payload = parse_expr();
-    } else {
-        payload = new_node(2, field, 0, 0, 0);
-    }
-    let _comma = eat(34);
-    let _rb = expect(33, "`}` after one Option field");
-    new_node(151, variant, payload, explicit, 0)
+    refuse_old_form(tok, "OPTION_VALUE", "write `Some(x)`, `None`, `Ok(x)` and `Err(e)` for a value");
 }
 
 fn parse_struct_literal() -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
     let name = bump();
-    if tok_is(name, "Result") && peek_k() == 62 {
-        return parse_result_literal();
-    }
-    if tok_is(name, "Option") && peek_k() == 62 {
-        return parse_some_literal();
+    if (tok_is(name, "Result") || tok_is(name, "Option")) && peek_k() == 62 {
+        refuse_old_value(name);
     }
     let mut state: u64 = 0;
     if eat(38) {
@@ -222,6 +170,9 @@ fn parse_struct_literal() -> u64
         let mut value: u64 = 0;
         if eat(35) {
             value = parse_expr();
+            if AstNodes[value].tok == field + 2 && State[0].pos == field + 3 && AstNodes[value].kind == 2 && same_tok(field, field + 2) {
+                refuse_old_form(field, "FIELD_INIT", "write a field that takes the variable of its name once: `x` for `x: x`");
+            }
         } else {
             value = new_node(2, field, 0, 0, 0);
         }
@@ -240,12 +191,10 @@ fn parse_struct_literal() -> u64
     new_node(41, name, 0, head, 0)
 }
 
-fn parse_range_query(name: u64, args: u64) -> u64
+// The query after `(from..to)`, whose tokens are read.
+fn parse_range_query(name: u64, from: u64, to: u64) -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
-    if list_len(args) != 2 {
-        refuse(name, "Range.new requires two bounds");
-    }
     let _dot = expect(38, "`.all` or `.any`");
     let method = expect(20, "`all` or `any`");
     let mut kind: u64 = 110;
@@ -260,7 +209,7 @@ fn parse_range_query(name: u64, args: u64) -> u64
     let _close = expect(47, "`|`");
     let predicate = parse_expr();
     let _rp = expect(31, "`)`");
-    let nid = new_node(kind, name, ListItems[args].node_id, ListItems[ListItems[args].next].node_id, predicate);
+    let nid = new_node(kind, name, from, to, predicate);
     AstNodes[nid].d = binder;
     nid
 }
@@ -274,12 +223,11 @@ fn parse_option_payload() -> u64
     name
 }
 
-// StrBuf or `Vec` or `Map` with its parameters, after the name. `Map.new()` has the type
-// Map<u64, u64>. The compiler itself writes it so, for the seed knows no type parameters.
+// StrBuf or `Vec` or `Map` with its parameters, after the name.
 fn container_start(name: u64) -> bool
     uses { State, Tokens }
 {
-    tok_is(name, "StrBuf") || (peek_k() == 38 && tok_is(name, "Map")) || (peek_k() == 62 && (tok_is(name, "Vec") || tok_is(name, "Map")))
+    tok_is(name, "StrBuf") || (peek_k() == 62 && (tok_is(name, "Vec") || tok_is(name, "Map")))
 }
 
 fn parse_container(name: u64) -> u64
@@ -287,9 +235,6 @@ fn parse_container(name: u64) -> u64
 {
     if tok_is(name, "StrBuf") {
         return 15;
-    }
-    if peek_k() == 38 {
-        return 16;
     }
     let _lt = expect(62, "`<`");
     let elem = expect(20, "an element or key type");
@@ -314,6 +259,83 @@ fn parse_container(name: u64) -> u64
     ty
 }
 
+fn refuse_old_list(tok: u64)
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    refuse_old_form(tok, "LIST_NEW", "write `[]` for a new `Vec`, with a type on the variable");
+}
+
+// Whether `nid` has the same value after any other expression. Then the order does not matter.
+pub fn stable(nid: u64) -> bool
+    uses { AstNodes }
+{
+    let k = AstNodes[nid].kind;
+    if k == 6 || k == 32 {
+        return stable(AstNodes[nid].a);
+    }
+    if k == 8 || k == 22 {
+        return stable(AstNodes[nid].b);
+    }
+    if k == 3 || k == 33 {
+        return stable(AstNodes[nid].b) && stable(AstNodes[nid].c);
+    }
+    k == 1 || k == 2 || k == 5 || k == 9 || k == 43
+}
+
+// Whether `start, len` can be `start, start +% len`. The subtraction in the length `end - start`
+// can stop the program, and a range does not.
+fn is_plain_range(start: u64, len: u64) -> bool
+    uses { State, Tokens, AstNodes }
+{
+    let k = AstNodes[start].kind;
+    if k == 1 && AstNodes[start].a == 0 {
+        return true;
+    }
+    if !stable(start) || AstNodes[len].kind != 3 || AstNodes[len].a != 41 {
+        return stable(start);
+    }
+    let other = AstNodes[len].c;
+    AstNodes[other].kind != k || (k == 1 && AstNodes[other].a != AstNodes[start].a)
+        || (k == 2 && !same_tok(AstNodes[other].tok, AstNodes[start].tok))
+}
+
+// `Str.name(args)`. `Str.find_byte` has no new spelling with the same result.
+fn refuse_text_function(tok: u64, name: u64, args: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    if tok_is(name, "len") {
+        refuse_old_form(tok, "TEXT_METHOD", "write `s.len()` for `Str.len(s)`");
+    }
+    if tok_is(name, "slice") {
+        refuse_old_form(tok, "TEXT_METHOD", "write `s.slice(a, b)` for `Str.slice(s, a, b)`");
+    }
+    if tok_is(name, "byte_at") {
+        refuse_old_form(tok, "TEXT_METHOD", "write `s.byte_at_or(i, 0)` for `Str.byte_at(s, i)`");
+    }
+    if tok_is(name, "to_u64") {
+        refuse_old_form(tok, "TEXT_METHOD", "write `s.parse_u64().unwrap_or(0)` for `Str.to_u64(s)`");
+    }
+    if tok_is(name, "eq") {
+        refuse_old_form(tok, "TEXT_EQ", "write `a == b` for `Str.eq(a, b)`");
+    }
+    if tok_is(name, "concat") {
+        refuse_old_form(tok, "TEXT_CONCAT", "write `f\"{a}{b}\"` for `Str.concat(a, b)`");
+    }
+    let count = list_len(args);
+    if (tok_is(name, "eq_slice") && count == 4) || (tok_is(name, "slice_eq") && count == 5) {
+        let mut plain = true;
+        let mut start = ListItems[args].next;
+        while start != 0 && ListItems[start].next != 0 {
+            let len = ListItems[start].next;
+            plain = plain && is_plain_range(ListItems[start].node_id, ListItems[len].node_id);
+            start = ListItems[len].next;
+        }
+        if plain {
+            refuse_old_form(tok, "TEXT_RANGE", "write `s.slice_eq(a, b, t)` or `s.slices_eq(a, b, c, d)` with the ends of the parts, not their lengths");
+        }
+    }
+}
+
 fn parse_name_expr() -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
@@ -322,10 +344,12 @@ fn parse_name_expr() -> u64
         let ty = parse_container(name);
         let _dot = expect(38, "`.` after the container type");
         let constructor = expect(20, "the name of a constructor");
+        if (ty == 5 || ty == 10) && tok_is(constructor, "new") {
+            refuse_old_list(name);
+        }
         let _lp = expect(30, "`(`");
         let args = parse_list(31, "`,` or `)`");
         if ty == 5 {
-            // The same as `Vec.new()`.
             return new_node(7, name, constructor, args, list_len(args));
         }
         let call = new_node(180, name, constructor, args, list_len(args));
@@ -349,13 +373,8 @@ fn parse_name_expr() -> u64
         let _rp = expect(31, "`)` after one payload");
         return new_node(151, name, payload, 0, 0);
     }
-    if tok_is(name, "Option") && peek_k() == 62 {
-        let payload = parse_option_payload();
-        let _dot = expect(38, "`.`");
-        if !tok_is(State[0].pos, "None") || peek_k() != 20 {
-            refuse_expected("`None`");
-        }
-        return new_node(150, bump(), payload, 0, 0);
+    if (tok_is(name, "Option") || tok_is(name, "Result")) && peek_k() == 62 {
+        refuse_old_value(name);
     }
     if peek_k() == 20 && tok_is(name, "new") {
         return parse_struct_literal();
@@ -391,21 +410,23 @@ fn parse_name_expr() -> u64
         if State[0].pure_ctx == 1 && tok_is(meth, "filter") {
             return parse_count(name, meth);
         }
-        let args = parse_list(31, "`,` or `)`");
-        if tok_is(name, "Range") && tok_is(meth, "new") {
-            return parse_range_query(name, args);
+        if tok_is(meth, "new") {
+            if tok_is(name, "Vec") {
+                refuse_old_list(name);
+            }
+            if tok_is(name, "Map") {
+                refuse_old_form(name, "MAP_NEW", "write the key and the value type: `Map<str, u64>.new()`");
+            }
+            if tok_is(name, "Range") {
+                refuse_old_form(name, "RANGE_NEW", "write `(a..b)` for `Range.new(a, b)`");
+            }
         }
-        if tok_is(meth, "view") && eat(38) {
-            if State[0].pure_ctx != 1 || args != 0 {
-                refuse(meth, "only argument-free `view()` in a contract is in the self-hosted subset");
-            }
-            let read = expect(20, "`len` or `get`");
-            let _lp = expect(30, "`(`");
-            if !tok_is(read, "len") && !tok_is(read, "get") {
-                refuse(read, "expected `len` or `get` on a vector view");
-            }
-            let indices = parse_list(31, "`,` or `)`");
-            return new_node(7, name, read, indices, list_len(indices));
+        if tok_is(meth, "view") && State[0].pure_ctx == 1 {
+            refuse_old_form(meth, "VIEW", "no `view()` to read an element");
+        }
+        let args = parse_list(31, "`,` or `)`");
+        if tok_is(name, "Str") {
+            refuse_text_function(name, meth, args);
         }
         return new_node(7, name, meth, args, list_len(args));
     }
@@ -618,6 +639,11 @@ fn parse_primary() -> u64
         return new_node(21, tok, 0, items, list_len(items));
     }
     let inner = parse_expr();
+    if eat(271) {
+        let to = parse_expr();
+        let _end = expect(31, "`)`");
+        return parse_range_query(tok, inner, to);
+    }
     let _rp = expect(31, "`)`");
     if AstNodes[inner].kind == 3 || AstNodes[inner].kind == 32 || AstNodes[inner].kind == 33 {
         AstNodes[inner].d = 1;
@@ -637,7 +663,7 @@ fn parse_unary() -> u64
         out = new_node(32, tok, parse_unary(), 0, 0);
     } else {
         out = parse_primary();
-        while peek_k() == 185 || peek_k() == 38 || (peek_k() == 39 && AstNodes[out].kind == 43) {
+        while peek_k() == 185 || peek_k() == 38 || (peek_k() == 39 && can_index(out)) {
             out = parse_postfix(out);
         }
     }
@@ -645,10 +671,21 @@ fn parse_unary() -> u64
     out
 }
 
+// A field, or the result of a call. Another value ends before the `[`.
+fn can_index(value: u64) -> bool
+    uses { AstNodes }
+{
+    let k = AstNodes[value].kind;
+    k == 43 || k == 4 || k == 7 || k == 181 || k == 192 || k == 195 || k == 222
+}
+
 // What can follow a value: `?`, a field of the record before it, a method or an index.
 fn parse_postfix(value: u64) -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
+    if peek_k() == 39 && AstNodes[value].kind != 43 {
+        return parse_index(State[0].pos, value);
+    }
     if peek_k() == 39 {
         return parse_index(AstNodes[value].tok, value);
     }
@@ -733,6 +770,9 @@ fn parse_binary(level: u64) -> u64
         let rhs = parse_binary(level + 1);
         check_grouping(op, lhs);
         check_grouping(op, rhs);
+        if (Tokens[op].kind == 60 || Tokens[op].kind == 61) && AstNodes[rhs].kind == 9 && AstNodes[rhs].tok == op + 1 {
+            refuse_old_form(op, "BOOL_COMPARE", "write `b` for `b == true`, and `!b` for `b == false`");
+        }
         lhs = new_operator(op, Tokens[op].kind, lhs, rhs);
     }
     lhs
@@ -1419,20 +1459,6 @@ fn parse_for() -> u64
     new_node(270, name, from, parse_block(0), to)
 }
 
-// The operator of `+=` and the others.
-pub fn compound_operator(assign: u64) -> u64 {
-    if assign >= 51 && assign <= 54 {
-        return assign - 11;
-    }
-    if assign == 55 {
-        return 72;
-    }
-    if assign == 58 {
-        return 78;
-    }
-    assign + 19
-}
-
 fn new_operator(op: u64, code: u64, lhs: u64, rhs: u64) -> u64
     uses { AstNodes }
 {
@@ -1442,11 +1468,42 @@ fn new_operator(op: u64, code: u64, lhs: u64, rhs: u64) -> u64
     new_node(3, op, code, lhs, rhs)
 }
 
+// Whether `target = value` is `n = n + y`, which can be `n += y`. That computes `y` first.
+fn repeats_target(target: u64, op: u64, value: u64) -> bool
+    uses { State, Tokens, AstNodes }
+{
+    let k = AstNodes[value].kind;
+    let first = AstNodes[target].tok;
+    let len = op - first;
+    let sign = op + 1 + len;
+    if (k != 33 && (k != 3 || AstNodes[value].a >= 60)) || AstNodes[value].tok != sign || !stable(target) {
+        return false;
+    }
+    let mut i = first;
+    while i < op {
+        if !same_tok(i, i + len + 1) {
+            return false;
+        }
+        i += 1;
+    }
+    if stable(AstNodes[value].c) {
+        return true;
+    }
+    i = sign + 1;
+    while AstNodes[target].kind == 2 && Tokens[i].kind != 36 && !(Tokens[i].kind == 20 && same_tok(i, first)) {
+        i += 1;
+    }
+    Tokens[i].kind == 36
+}
+
 // `v[i] += x` is `let $i = i; let $x = x; v[$i] = v[$i] + $x;`, for Stage-0 evaluates `i` once and
 // `x` before it reads the element. A bracket and an operator are names that no program has.
 fn parse_element_assignment(target: u64, op: u64, value: u64) -> u64
-    uses { Tokens, AstNodes, ListItems }
+    uses { State, Tokens, AstNodes, ListItems }
 {
+    if Tokens[op].kind == 50 && repeats_target(target, op, value) {
+        AstNodes[target].e = op;
+    }
     AstNodes[target].kind = 223;
     AstNodes[target].c = value;
     if Tokens[op].kind == 50 {
@@ -1457,8 +1514,9 @@ fn parse_element_assignment(target: u64, op: u64, value: u64) -> u64
         AstNodes[target].f = new_node(10, op, 0, 0, value);
         AstNodes[target].b = new_node(2, bracket, 0, 0, 0);
         let before = new_node(22, AstNodes[target].tok, 0, new_node(2, bracket, 0, 0, 0), 0);
+        AstNodes[before].c = op;
         AstNodes[before].d = AstNodes[target].d;
-        AstNodes[target].c = new_operator(op, compound_operator(Tokens[op].kind), before, new_node(2, op, 0, 0, 0));
+        AstNodes[target].c = new_operator(op, Tokens[op].kind - 300, before, new_node(2, op, 0, 0, 0));
     }
     new_node(15, AstNodes[target].tok, target, 0, 0)
 }
@@ -1486,6 +1544,9 @@ fn parse_assignment(target: u64) -> u64
     if kind == 22 {
         return parse_element_assignment(target, op, value);
     }
+    if ok == 50 && repeats_target(target, op, value) {
+        refuse_old_form(op, "COMPOUND_ASSIGN", "write `x += y` for `x = x + y`");
+    }
     if kind == 8 {
         // The target becomes the assignment, so that no unchecked column stays in the table.
         AstNodes[target].kind = 16;
@@ -1495,7 +1556,7 @@ fn parse_assignment(target: u64) -> u64
         return target;
     }
     if ok != 50 {
-        value = new_operator(op, compound_operator(ok), target, value);
+        value = new_operator(op, ok - 300, target, value);
     }
     new_node(11, name, target, 0, value)
 }
@@ -1528,6 +1589,24 @@ fn parse_pattern() -> u64
     AstNodes[pattern].b = expect(20, "a variant name");
     AstNodes[pattern].c = 4;
     pattern
+}
+
+// Whether the arms are `true` and `false`, or one of them and `_`.
+fn is_bool_match(arms: u64) -> bool
+    uses { AstNodes, ListItems }
+{
+    let next = ListItems[arms].next;
+    if next == 0 || ListItems[next].next != 0 {
+        return false;
+    }
+    let p = AstNodes[ListItems[arms].node_id].b;
+    let q = AstNodes[ListItems[next].node_id].b;
+    if ListItems[p].next != 0 || ListItems[q].next != 0 {
+        return false;
+    }
+    let first = ListItems[p].node_id;
+    let second = ListItems[q].node_id;
+    AstNodes[first].c == 3 && (AstNodes[second].c == 0 || (AstNodes[second].c == 3 && AstNodes[second].a != AstNodes[first].a))
 }
 
 // The checker knows the type of the subject, so it compares the patterns with it.
@@ -1564,11 +1643,14 @@ fn parse_arms(tok: u64, subject: u64) -> u64
     if head == 0 {
         refuse(tok, "a `match` needs at least one arm");
     }
+    if is_bool_match(head) {
+        refuse_old_form(tok, "BOOL_MATCH", "write an `if` for a `match` of a `bool`");
+    }
     new_node(210, tok, subject, head, 0)
 }
 
 // Like an if expression, b is the true (Some) arm and c the false (None) arm.
-// d holds the optional binder, e its slot, f the explicit payload type token.
+// d holds the optional binder, e its slot.
 // The arm `_` is the last one, so it stands for the variant without an arm.
 fn parse_other_arm(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
@@ -1584,11 +1666,31 @@ fn parse_other_arm(nid: u64) -> u64
     value
 }
 
-// The name after `as` holds the whole Option. The checker permits only reads of its field.
-pub fn binds_option(nid: u64) -> bool
-    uses { State, Tokens, AstNodes }
+// The name of a variant of an Option or Result in a pattern.
+fn parse_variant_name(what: str) -> u64
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
 {
-    AstNodes[nid].d != 0 && tok_is(AstNodes[nid].d - 1, "as")
+    let variant = expect(20, what);
+    if peek_k() == 62 && (tok_is(variant, "Option") || tok_is(variant, "Result")) {
+        refuse_old_form(variant, "OPTION_PATTERN", "write `Some(x)`, `None`, `Ok(x)` and `Err(e)` without the type in a pattern");
+    }
+    variant
+}
+
+// The name of the payload after the variant, or 0 for `_`.
+fn parse_payload_name() -> u64
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    if peek_k() == 48 {
+        refuse_old_form(State[0].pos - 1, "PAYLOAD_PATTERN", "show that the pattern ignores a value: `Some(_)` for `Some`");
+    }
+    let _lp = expect(30, "`(`");
+    let mut name: u64 = 0;
+    if !eat(27) {
+        name = expect(20, "a payload name or `_`");
+    }
+    let _rp = expect(31, "`)`");
+    name
 }
 
 fn parse_option_match(tok: u64, cond: u64) -> u64
@@ -1605,18 +1707,7 @@ fn parse_option_match(tok: u64, cond: u64) -> u64
             }
             return nid;
         }
-        let mut explicit = false;
-        let mut variant = expect(20, "`Some` or `None`");
-        if tok_is(variant, "Option") {
-            let name = parse_option_payload();
-            if AstNodes[nid].f != 0 && !same_tok(name, AstNodes[nid].f) {
-                refuse(name, "inconsistent Option match payload types");
-            }
-            AstNodes[nid].f = name;
-            explicit = true;
-            let _dot = expect(38, "`.`");
-            variant = expect(20, "`Some` or `None`");
-        }
+        let variant = parse_variant_name("`Some` or `None`");
         let some = tok_is(variant, "Some");
         if !some && !tok_is(variant, "None") {
             refuse(variant, "expected `Some` or `None` in an Option match");
@@ -1624,16 +1715,8 @@ fn parse_option_match(tok: u64, cond: u64) -> u64
         if (some && AstNodes[nid].b != 0) || (!some && AstNodes[nid].c != 0) {
             refuse_name(variant, "duplicate Option match arm ", "");
         }
-        if some && eat(30) {
-            if !eat(27) {
-                AstNodes[nid].d = expect(20, "a payload name or `_`");
-            }
-            let _rp = expect(31, "`)`");
-        } else if some && !explicit {
-            refuse_expected("`(`");
-        } else if some && peek_k() == 20 && tok_is(State[0].pos, "as") {
-            let _as = bump();
-            AstNodes[nid].d = expect(20, "a variant binding");
+        if some {
+            AstNodes[nid].d = parse_payload_name();
         }
         let _arrow = expect(48, "`=>`");
         let value = parse_expr();
@@ -1667,13 +1750,7 @@ fn parse_result_match(tok: u64, cond: u64) -> u64
             }
             return nid;
         }
-        let mut variant = expect(20, "`Ok` or `Err`");
-        let mut explicit: u64 = 0;
-        if tok_is(variant, "Result") {
-            explicit = parse_result_payloads();
-            let _dot = expect(38, "`.`");
-            variant = expect(20, "`Ok` or `Err`");
-        }
+        let variant = parse_variant_name("`Ok` or `Err`");
         let ok = tok_is(variant, "Ok");
         if !ok && !tok_is(variant, "Err") {
             refuse(variant, "expected `Ok` or `Err` in a Result match");
@@ -1681,17 +1758,7 @@ fn parse_result_match(tok: u64, cond: u64) -> u64
         if (ok && AstNodes[nid].b != 0) || (!ok && AstNodes[nid].c != 0) {
             refuse_name(variant, "duplicate Result match arm ", "");
         }
-        let arm = new_node(194, variant, 0, 0, explicit);
-        if eat(30) {
-            if !eat(27) {
-                AstNodes[arm].b = expect(20, "a payload name or `_`");
-            }
-            let _rp = expect(31, "`)`");
-        } else if explicit != 0 && peek_k() == 20 && tok_is(State[0].pos, "as") {
-            let _as = bump();
-            AstNodes[arm].b = expect(20, "a variant binding");
-            if ok { AstNodes[arm].d = 1; } else { AstNodes[arm].d = 2; }
-        }
+        let arm = new_node(194, variant, 0, parse_payload_name(), 0);
         let _arrow = expect(48, "`=>`");
         AstNodes[arm].a = parse_expr();
         if ok {
@@ -1763,58 +1830,6 @@ fn parse_match() -> u64
         }
     }
     parse_arms(tok, cond)
-}
-
-// The prover reads a function-tail match with the arms `true` and `false` as an `if`.
-// Returns the match itself if it has another form.
-fn tail_bool_match(nid: u64) -> u64
-    uses { AstNodes, ListItems }
-{
-    let first = AstNodes[nid].b;
-    if AstNodes[nid].kind != 210 || ListItems[first].next == 0 || ListItems[ListItems[first].next].next != 0 {
-        return nid;
-    }
-    let one = ListItems[first].node_id;
-    let two = ListItems[ListItems[first].next].node_id;
-    let p = AstNodes[one].b;
-    let q = AstNodes[two].b;
-    let yes = ListItems[p].node_id;
-    let no = ListItems[q].node_id;
-    if ListItems[p].next != 0 || ListItems[q].next != 0 || AstNodes[yes].c != 3 || AstNodes[no].c != 3
-        || AstNodes[yes].a == AstNodes[no].a {
-        return nid;
-    }
-    let mut then_arm = one;
-    let mut else_arm = two;
-    if AstNodes[yes].a == 0 {
-        then_arm = two;
-        else_arm = one;
-    }
-    let then_blk = return_arm(then_arm);
-    let else_blk = return_arm(else_arm);
-    drop_arm(one, yes);
-    drop_arm(two, no);
-    AstNodes[nid].kind = 13;
-    AstNodes[nid].b = then_blk;
-    AstNodes[nid].c = else_blk;
-    nid
-}
-
-fn return_arm(arm: u64) -> u64
-    uses { AstNodes, ListItems }
-{
-    let tok = AstNodes[arm].tok;
-    let ret = new_node(12, tok, AstNodes[arm].a, 0, 0);
-    new_node(20, tok, append_item(0, ret), 0, 0)
-}
-
-// Both nodes stay in the table, and the prover and each backend look at every node.
-fn drop_arm(arm: u64, pattern: u64)
-    uses { AstNodes }
-{
-    AstNodes[arm].kind = 9;
-    AstNodes[arm].a = 0;
-    AstNodes[pattern].kind = 9;
 }
 
 fn parse_conditions() -> u64
@@ -1922,7 +1937,7 @@ fn parse_while(tok: u64) -> u64
     nid
 }
 
-// fn_ret is zero for nested blocks, otherwise the function result type.
+// fn_ret is zero for nested blocks and tests, otherwise the function result type.
 pub fn parse_block(fn_ret: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
 {
@@ -1948,6 +1963,9 @@ pub fn parse_block(fn_ret: u64) -> u64
                 value = parse_expr();
             }
             let _sc = expect(36, "`;`");
+            if fn_ret != 0 && peek_k() == 33 {
+                refuse_old_form(tok, "TAIL_RETURN", "end a function with its value, without `return`");
+            }
             stmt = new_node(12, tok, value, 0, 0);
         } else if k == 5 {
             stmt = parse_if();
@@ -1974,9 +1992,7 @@ pub fn parse_block(fn_ret: u64) -> u64
         } else {
             let e = parse_expr();
             let nk = peek_k();
-            if k == 26 && fn_ret > 1 && nk == 33 && AstNodes[tail_bool_match(e)].kind == 13 {
-                stmt = e;
-            } else if nk >= 50 && nk <= 58 {
+            if nk == 50 || nk > 300 {
                 stmt = parse_assignment(e);
             } else if nk == 33 {
                 result = e;
@@ -2493,8 +2509,7 @@ fn parse_result(self_ty: u64, binder: u64) -> u64
 {
     if eat(37) {
         if peek_k() == 20 && tok_is(State[0].pos, "unit") {
-            let _unit = bump();
-            return 1;
+            refuse_old_form(State[0].pos, "UNIT_RETURN", "leave out the result type of a function without a result");
         }
         if binder != 0 && peek_k() == 20 && same_tok(State[0].pos, binder) {
             let _type = bump();
@@ -2650,7 +2665,6 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
     let mut uses_head: u64 = 0;
     let mut req_head: u64 = 0;
     let mut ens_head: u64 = 0;
-    let mut ens_tail: u64 = 0;
     let mut ens_tok: u64 = 0;
     let mut seen_uses = false;
     let mut seen_req = false;
@@ -2667,25 +2681,18 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
         if k != 13 && secret_sig {
             refuse(clause, "contracts on functions with Secret parameters are not in the self-hosted subset");
         }
-        if (k == 13 && seen_uses) || (k == 14 && seen_req) {
-            refuse_name(clause, "a second ", " clause is not in the self-hosted subset");
+        if (k == 13 && seen_uses) || (k == 14 && seen_req) || (k == 15 && seen_ens) {
+            refuse_old_form(clause, "REPEATED_CLAUSE", "write one clause of a kind, with commas in it");
         }
         if k == 13 {
             seen_uses = true;
             uses_head = parse_uses();
         } else {
             if k == 15 {
-                let mut binder: u64 = 0;
+                seen_ens = true;
                 if eat(47) {
-                    binder = expect(20, "a name for the result");
+                    ens_tok = expect(20, "a name for the result");
                     let _p = expect(47, "`|`");
-                }
-                // Even an empty clause fixes the result binding for the whole function.
-                if !seen_ens {
-                    seen_ens = true;
-                    ens_tok = binder;
-                } else if (binder == 0) != (ens_tok == 0) || (binder != 0 && !same_tok(binder, ens_tok)) {
-                    refuse(clause, "every `ensures` of a function must give the result the same name");
                 }
             }
             let first = AstNodes.len();
@@ -2695,16 +2702,8 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
                 refuse_count(first);
                 seen_req = true;
                 req_head = conditions;
-            } else if conditions != 0 {
-                if ens_tail == 0 {
-                    ens_head = conditions;
-                } else {
-                    ListItems[ens_tail].next = conditions;
-                }
-                ens_tail = conditions;
-                while ListItems[ens_tail].next != 0 {
-                    ens_tail = ListItems[ens_tail].next;
-                }
+            } else {
+                ens_head = conditions;
             }
         }
     }
@@ -2720,9 +2719,10 @@ fn parse_test(mi: u64)
 {
     let tk = bump();
     let name = State[0].pos;
-    if !eat(22) {
-        check_plain(expect(20, "the name of a test"));
+    if peek_k() == 20 {
+        refuse_old_form(name, "TEST_NAME", "write the name of a test as a string");
     }
+    let _name = expect(22, "the name of a test");
     let mut other = AstNodes[0].f;
     while other != 0 {
         if AstNodes[other].d == mi && same_tok(AstNodes[other].a, name) {
@@ -2733,7 +2733,7 @@ fn parse_test(mi: u64)
     let def = new_node(271, tk, name, tk, AstNodes[0].f);
     AstNodes[def].d = mi;
     AstNodes[0].f = def;
-    let body = parse_block(1);
+    let body = parse_block(0);
     AstNodes[def].e = body;
 }
 
@@ -2841,14 +2841,18 @@ fn parse_module_head() -> u64
         let _mk = expect(1, "`module`");
     }
     check_plain(expect(20, "the name of the module"));
-    let _ms = eat(36);
+    if peek_k() == 36 {
+        refuse_old_form(State[0].pos, "MODULE_SEMICOLON", "no `;` after the module name");
+    }
     while eat(11) {
         let _in = expect(20, "the name of a module");
         if peek_k() == 20 && tok_is(State[0].pos, "as") {
             let _as = bump();
             let _alias = expect(20, "another name for the module");
         }
-        let _is = eat(36);
+        if !eat(36) {
+            refuse_old_form(State[0].pos - 1, "IMPORT_SEMICOLON", "end an `import` with `;`");
+        }
     }
     mi
 }

@@ -13,7 +13,7 @@ trap 'exit 1' HUP INT TERM
 
 {
     echo 'module demo'
-    sed -n '/^fn filled(/,/^}/p' examples/proof_views.ax | sed -E -f bootstrap/tests/elements.sed
+    sed -n '/^fn filled(/,/^}/p' examples/proof_views.ax
     echo 'fn main() -> u64 { 0 }'
 } > "$out/filled.ax"
 
@@ -24,13 +24,13 @@ fn lookup(pos: u64, cap: u64, size: u64) -> u64
     requires { pos <= cap, cap < size, size <= 37 }
     ensures |value| { pos == value }
 {
-    let mut data = Vec.new();
+    let mut data: Vec<u64> = [];
     let mut cursor: u64 = 0;
     while cursor < size {
         data.push(cursor);
         cursor += 1;
     }
-    data.get(pos)
+    data[pos]
 }
 fn main() -> u64 { 0 }
 AX

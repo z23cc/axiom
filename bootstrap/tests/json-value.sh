@@ -20,7 +20,7 @@ import std_json_value;
 fn text(raw: str) -> u64 uses { Console } {
     let v = json_value(raw);
     let s = json_as_str(v);
-    Console.print(json_valid(v), json_is_str(v), Str.len(s), s);
+    Console.print(json_valid(v), json_is_str(v), s.len(), s);
     0
 }
 
@@ -50,7 +50,7 @@ fn nested(depth: u64) -> str {
     let mut s = "0";
     let mut i: u64 = 0;
     while i < depth {
-        s = Str.concat("[", Str.concat(s, "]"));
+        s = f"[{s}]";
         i += 1;
     }
     s
@@ -79,7 +79,7 @@ fn main() -> u64 uses { Console } {
     Console.print(doc);
     let v = json_value(doc);
     let inner = json_as_str(json_field(v, "say \"hi\""));
-    Console.print(Str.len(inner), inner, json_as_u64(json_field(v, "max")), json_as_bool(json_field(v, "yes")));
+    Console.print(inner.len(), inner, json_as_u64(json_field(v, "max")), json_as_bool(json_field(v, "yes")));
     Console.print(json_valid(json_field(v, "absent")), json_as_str(json_field(v, "\u{e9}")));
 
     let list = json_value(" [1, {\"k\" : [\"x\", null]} , \"two\"] ");
@@ -115,7 +115,7 @@ impl Pair {
     fn add(mut self, b: u64) -> u64 {
         self.left.push(b);
         self.right.push(b + 300);
-        self.n = self.n + 1;
+        self.n += 1;
         self.n
     }
     fn total(self, extra: u64) -> u64 { self.n * 10 + extra }
@@ -227,7 +227,7 @@ copies='copies or moves a value with one owner'
 reject copy "$owner fn main() -> u64 { $open let c = b; 0 }" 3 "$copies"
 reject argument "$owner fn f(b: B) -> u64 { 0 } fn main() -> u64 { $open f(b) }" 3 "$copies"
 reject returned "$owner fn f() -> B { $open b } fn main() -> u64 { 0 }" 3 "$copies"
-reject nested "$owner struct C { b: B } fn main() -> u64 { $open let c = new C { b: b }; 0 }" 3 "$copies"
+reject nested "$owner struct C { b: B } fn main() -> u64 { $open let c = new C { b }; 0 }" 3 "$copies"
 reject replaced "$owner fn main() -> u64 { $open b = new B { data: Vec<u8>.with_capacity(1) }; 0 }" 3 "$copies"
 reject new_field "$owner fn main() -> u64 { $open b.data = Vec<u8>.with_capacity(1); 0 }" 3 "$copies"
 reject moved_field "$owner fn main() -> u64 { $open let d = b.data; 0 }" 3 "$copies"
@@ -235,9 +235,9 @@ reject shared_field "$owner fn main() -> u64 { $open let c = new B { data: b.dat
 reject optional "$owner fn main() -> u64 { let o = Some(new B { data: Vec<u8>.with_capacity(1) }); 0 }" 3 'a new value with one owner'
 reject immutable "$owner fn main() -> u64 { let b = new B { data: Vec<u8>.with_capacity(1) }; b.data.push(1); 0 }" \
     3 'cannot mutate immutable binding'
-reject immutable_self "$owner impl B { fn f(self) -> unit { self.data.push(1); } } fn main() -> u64 { 0 }" \
+reject immutable_self "$owner impl B { fn f(self) { self.data.push(1); } } fn main() -> u64 { 0 }" \
     3 'cannot mutate immutable binding'
-reject library_only "$owner fn main() -> u64 { $open Str.len(b.data.__copy_utf8()) }" \
+reject library_only "$owner fn main() -> u64 { $open b.data.__copy_utf8().len() }" \
     3 'is private to the standard library'
 reject element 'struct B { data: Vec<str> } fn main() -> u64 { 0 }' 2 'only Vec<u8>, Vec<u64>'
 
@@ -245,6 +245,6 @@ reject element 'struct B { data: Vec<str> } fn main() -> u64 { 0 }' 2 'only Vec<
 reject unsupported 'import std_json_value;
 fn main() -> u64 { let d = JsonObj.new(); 0 }' 2 'error: std_json:'
 reject private_helper 'import std_json_value;
-fn main() -> u64 { Str.len(__json_escape_str("a")) }' 3 'cannot access private symbol'
+fn main() -> u64 { __json_escape_str("a").len() }' 3 'cannot access private symbol'
 
 echo 'PASS std_json_value from the original sources and Vec<u8> buffer lifetimes'

@@ -10,22 +10,10 @@ fn literal(expr: &Expr) -> Option<usize> {
 }
 
 fn wire(expr: &Expr) -> Option<usize> {
-    let Expr::MethodCall {
-        receiver,
-        method,
-        args,
-        ..
-    } = expr
-    else {
-        return None;
-    };
-    let [index] = args.as_slice() else {
-        return None;
-    };
-    if receiver != "v" || method != "get" {
-        return None;
+    match expr {
+        Expr::TableIndex { table, key, .. } if table == "v" => literal(key),
+        _ => None,
     }
-    literal(&index.expr)
 }
 
 fn pair(stmt: &Stmt) -> Option<(usize, usize)> {
@@ -77,10 +65,10 @@ pub fn recognize(source: &str) -> Result<(usize, Vec<(usize, usize)>), String> {
         }
         writeln!(
             expected,
-            "if v.get({i}) > v.get({j}) {{
-            let t = v.get({i});
-            v.set({i}, v.get({j}));
-            v.set({j}, t);
+            "if v[{i}] > v[{j}] {{
+            let t = v[{i}];
+            v[{i}] = v[{j}];
+            v[{j}] = t;
         }}"
         )
         .unwrap();
@@ -114,10 +102,10 @@ pub fn recognize(source: &str) -> Result<(usize, Vec<(usize, usize)>), String> {
 mod tests {
     use super::recognize;
 
-    const SWAP: &str = "if v.get(0) > v.get(1) {
-        let t = v.get(0);
-        v.set(0, v.get(1));
-        v.set(1, t);
+    const SWAP: &str = "if v[0] > v[1] {
+        let t = v[0];
+        v[0] = v[1];
+        v[1] = t;
     }";
 
     fn network(n: usize, body: &str) -> String {
@@ -132,7 +120,7 @@ mod tests {
     #[test]
     fn preserves_order_repetitions_and_comments() {
         let next = SWAP.replace('1', "2").replace('0', "1");
-        let body = format!("{SWAP} // v.set(2, 0);\n {next}\n{SWAP}");
+        let body = format!("{SWAP} // v[2] = 0;\n {next}\n{SWAP}");
         assert_eq!(
             recognize(&network(3, &body)).unwrap(),
             (3, vec![(0, 1), (1, 2), (0, 1)])
@@ -172,18 +160,15 @@ mod tests {
             ("== 4", "== 2 + 2"),
             ("== 4 }", "== 4 } ensures { true }"),
             ("if v", "let x = 0; if v"),
-            ("if v", "if true { let v = Vec.new(); } if v"),
+            ("if v", "if true { let v: Vec<u64> = []; } if v"),
             (" > ", " >= "),
-            ("get(0) >", "get(1 - 1) >"),
-            ("let t = v.get(0)", "let t = v.get(1)"),
-            ("v.set(0,", "v.set(2,"),
-            ("v.set(1, t);", "v.set(1, v.get(0));"),
-            ("v.set(1, t);", "v.set(1, t); v.push(t);"),
-            (
-                "v.set(1, t);\n    }",
-                "v.set(1, t); } else { v.set(0, 1); }",
-            ),
-            ("\n            v\n", "\n            Vec.new()\n"),
+            ("v[0] >", "v[1 - 1] >"),
+            ("let t = v[0]", "let t = v[1]"),
+            ("    v[0] =", "    v[2] ="),
+            ("v[1] = t;", "v[1] = v[0];"),
+            ("v[1] = t;", "v[1] = t; v.push(t);"),
+            ("v[1] = t;\n    }", "v[1] = t; } else { v[0] = 1; }"),
+            ("\n            v\n", "\n            []\n"),
         ] {
             let changed = valid.replace(old, new);
             assert_ne!(valid, changed);

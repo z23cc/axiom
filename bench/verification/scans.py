@@ -9,7 +9,7 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-from threshold import infer, invoke
+from threshold import extends_clause, infer, invoke
 
 BOUND = " invariant { i <= v.len() }"
 RANK = " decreases { v.len() - i }"
@@ -17,12 +17,12 @@ RANK = " decreases { v.len() - i }"
 MAXIMUM = """pure module scans
 fn maximum(v: Vec<u64>, k: u64) -> u64
     requires { k < v.len() }
-    ensures |r| { r >= v.get(k) }
+    ensures |r| { r >= v[k] }
 {
     let mut best: u64 = 0;
     let mut i: u64 = 0;
-    while i < v.len() invariant { i <= v.len(), k >= i || best >= v.get(k) } decreases { v.len() - i } {
-        if v.get(i) > best { best = v.get(i); }
+    while i < v.len() invariant { i <= v.len(), k >= i || best >= v[k] } decreases { v.len() - i } {
+        if v[i] > best { best = v[i]; }
         i += 1;
     }
     best
@@ -32,11 +32,11 @@ fn maximum(v: Vec<u64>, k: u64) -> u64
 LOCATE = """pure module scans
 fn locate(v: Vec<u64>, x: u64, k: u64) -> u64
     requires { k < v.len() }
-    ensures |r| { r <= v.len(), r == v.len() || v.get(r) == x, k >= r || v.get(k) != x }
+    ensures |r| { r <= v.len(), r == v.len() || v[r] == x, k >= r || v[k] != x }
 {
     let mut i: u64 = 0;
-    while i < v.len() invariant { i <= v.len(), k >= i || v.get(k) != x } decreases { v.len() - i } {
-        if v.get(i) == x { return i; }
+    while i < v.len() invariant { i <= v.len(), k >= i || v[k] != x } decreases { v.len() - i } {
+        if v[i] == x { return i; }
         i += 1;
     }
     i
@@ -46,12 +46,12 @@ fn locate(v: Vec<u64>, x: u64, k: u64) -> u64
 COPY = """pure module scans
 fn copy(v: Vec<u64>, k: u64) -> Vec<u64>
     requires { k < v.len() }
-    ensures |r| { r.len() == v.len(), r.get(k) == v.get(k) }
+    ensures |r| { r.len() == v.len(), r[k] == v[k] }
 {
-    let mut out = Vec.new();
+    let mut out: Vec<u64> = [];
     let mut i: u64 = 0;
-    while i < v.len() invariant { i <= v.len(), out.len() == i, k >= i || out.get(k) == v.get(k) } decreases { v.len() - i } {
-        out.push(v.get(i));
+    while i < v.len() invariant { i <= v.len(), out.len() == i, k >= i || out[k] == v[k] } decreases { v.len() - i } {
+        out.push(v[i]);
         i += 1;
     }
     out
@@ -60,14 +60,14 @@ fn copy(v: Vec<u64>, k: u64) -> Vec<u64>
 
 MINIMUM = (
     MAXIMUM.replace("maximum", "minimum")
-    .replace(">= v.get(k)", "<= v.get(k)")
+    .replace(">= v[k]", "<= v[k]")
     .replace("best: u64 = 0", "best: u64 = U64.MAX")
     .replace("> best", "< best")
 )
 MASK = (
     COPY.replace("fn copy", "fn mask")
-    .replace("== v.get(k)", "== (v.get(k) & 255)")
-    .replace("push(v.get(i))", "push(v.get(i) & 255)")
+    .replace("== v[k]", "== (v[k] & 255)")
+    .replace("push(v[i])", "push(v[i] & 255)")
 )
 
 
@@ -120,10 +120,10 @@ def programs():
     for name, manual, old, new in (
         ("wrong_maximum", MAXIMUM, "> best", "< best"),
         ("wrong_minimum", MINIMUM, "< best", "> best"),
-        ("wrong_match", LOCATE, "v.get(i) == x", "v.get(i) != x"),
-        ("skipped_first", LOCATE, "v.get(i) == x", "i > 0 && v.get(i) == x"),
-        ("wrong_copy", COPY, "push(v.get(i))", "push(v.get(0))"),
-        ("extra_push", COPY, "out.push(v.get(i));", "out.push(v.get(i)); out.push(0);"),
+        ("wrong_match", LOCATE, "v[i] == x", "v[i] != x"),
+        ("skipped_first", LOCATE, "v[i] == x", "i > 0 && v[i] == x"),
+        ("wrong_copy", COPY, "push(v[i])", "push(v[0])"),
+        ("extra_push", COPY, "out.push(v[i]);", "out.push(v[i]); out.push(0);"),
         ("wrong_mask", MASK, "& 255);", "& 127);"),
         ("stalled", MAXIMUM, "i += 1;", "i += 0;"),
         (
@@ -180,17 +180,19 @@ def validate_edit(source, report, function):
 
     # One loop per input. Freeze everything through its original annotations.
     marker = "{\n        "
+    facts = [c["clause"] for c in clauses]
+    if len(set(facts)) != len(facts) or any(
+        not f.strip() or re.search(r"[{};]|\brequires\b", f) for f in facts
+    ):
+        raise ValueError("invalid or duplicate invariant")
+    if extends_clause(source, candidate, marker, facts):
+        return facts
     prefix, body = source.split(marker)
     prefix = prefix.rstrip()
     suffix = marker + body
     if not candidate.startswith(prefix) or not candidate.endswith(suffix):
         raise ValueError("signature, contract, annotations or code changed")
     inserted = candidate[len(prefix) : -len(suffix)]
-    facts = [c["clause"] for c in clauses]
-    if len(set(facts)) != len(facts) or any(
-        not f.strip() or re.search(r"[{};]|\brequires\b", f) for f in facts
-    ):
-        raise ValueError("invalid or duplicate invariant")
     separator = r"\s*(?:,|\}\s*invariant\s*\{)\s*"
     pattern = (
         r"\s+invariant\s*\{\s*" + separator.join(map(re.escape, facts)) + r"\s*\}\s*"

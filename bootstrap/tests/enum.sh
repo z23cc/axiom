@@ -23,9 +23,9 @@ fn probe(x: Signal) -> Signal uses { Console } {
 fn score(x: Signal) -> u64 uses { Console } {
     let weights = [7, 3, 2];
     match probe(x) {
-        Signal.Green => weights.get(0),
-        Signal.Red => weights.get(1),
-        Signal.Yellow => weights.get(2),
+        Signal.Green => weights[0],
+        Signal.Red => weights[1],
+        Signal.Yellow => weights[2],
     }
 }
 

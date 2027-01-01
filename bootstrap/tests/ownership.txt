@@ -41,7 +41,7 @@ vector match_some	4d30 4d30 4d30 6454 4d30 4d30 4d30 4d30 6454 4d30 43d5 43d5 43
 vector match_ok	4d30 4d30 4d30 6454 4d30 4d30 4d30 4d30 6454 4d30 43d5 43d5 43d5 44b0 43d5 88d5 88d5 0602 4f7d 88d5 - - - - -
 vector match_err	2d08 2d08 2d08 acc5 2d08 2d08 2d08 2d08 acc5 2d08 55bc 55bc 55bc eecb 55bc 7f5e 7f5e 4317 3a44 7f5e - - - - -
 vector match_subject	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 30d8 30d8 30d8 3f65 30d8 b2a8 b2a8 b2a8 b2a8 b2a8 - - - - -
-vector match_tail	3f65 3f65 3f65 a04d 3f65 3f65 3f65 3f65 a04d 3f65 3f65 3f65 3f65 a04d 3f65 e8c0 e8c0 e8c0 1d34 e8c0 3f65 3f65 3f65 a04d 3f65
+vector match_tail	3f65 3f65 3f65 960f 3f65 3f65 3f65 3f65 960f 3f65 3f65 3f65 3f65 960f 3f65 0d16 0d16 0d16 1d34 0d16 3f65 3f65 3f65 960f 3f65
 vector question_after	87cc 87cc 87cc 8399 87cc 87cc 87cc 87cc 8399 87cc e7e3 e7e3 e7e3 87cc e7e3 2ea9 2ea9 6f95 bab6 2ea9 - - - - -
 vector question_between	93a5 93a5 93a5 95db 93a5 93a5 93a5 93a5 95db 93a5 6ca6 6ca6 6ca6 93a5 6ca6 4729 4729 0449 c9b8 4729 - - - - -
 vector question_operand	5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 - - - - -
@@ -52,7 +52,6 @@ vector elements	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc 67bc
 vector arena	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 30d8 30d8 30d8 3f65 30d8 1d34 1d34 c706 2a6e 1d34 - - - - -
 vector nested_block	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 96b8 96b8 96b8 d79a 96b8 81b6 81b6 3b47 4180 81b6 - - - - -
 vector give	3f65 3f65 3f65 30d8 1d34 -
-vector give_return	3f65 3f65 3f65 30d8 1d34 -
 vector give_branch	2c03 2c03 2c03 16b5 2e46 -
 vector give_loop	cd14 cd14 cd14 0352 3dfc -
 vector give_other	7d3e 7d3e 7d3e 2864 3630 -
@@ -99,7 +98,7 @@ vector_take match_some	4d30 4d30 4d30 6454 4d30 4d30 4d30 4d30 6454 4d30 43d5 43
 vector_take match_ok	4d30 4d30 4d30 6454 4d30 4d30 4d30 4d30 6454 4d30 43d5 43d5 43d5 44b0 43d5 88d5 88d5 0602 4f7d 88d5 - - - - -
 vector_take match_err	2d08 2d08 2d08 acc5 2d08 2d08 2d08 2d08 acc5 2d08 55bc 55bc 55bc eecb 55bc 7f5e 7f5e 4317 3a44 7f5e - - - - -
 vector_take match_subject	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 30d8 30d8 30d8 3f65 30d8 b2a8 b2a8 b2a8 b2a8 b2a8 - - - - -
-vector_take match_tail	3f65 3f65 3f65 a04d 3f65 3f65 3f65 3f65 a04d 3f65 3f65 3f65 3f65 a04d 3f65 e8c0 e8c0 e8c0 1d34 e8c0 3f65 3f65 3f65 a04d 3f65
+vector_take match_tail	3f65 3f65 3f65 960f 3f65 3f65 3f65 3f65 960f 3f65 3f65 3f65 3f65 960f 3f65 0d16 0d16 0d16 1d34 0d16 3f65 3f65 3f65 960f 3f65
 vector_take question_after	87cc 87cc 87cc 8399 87cc 87cc 87cc 87cc 8399 87cc e7e3 e7e3 e7e3 87cc e7e3 2ea9 2ea9 6f95 bab6 2ea9 - - - - -
 vector_take question_between	93a5 93a5 93a5 95db 93a5 93a5 93a5 93a5 95db 93a5 6ca6 6ca6 6ca6 93a5 6ca6 4729 4729 0449 c9b8 4729 - - - - -
 vector_take question_operand	5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 - - - - -
@@ -110,7 +109,6 @@ vector_take elements	25a0 25a0 25a0 850a 25a0 25a0 25a0 25a0 850a 25a0 67bc 67bc
 vector_take arena	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 30d8 30d8 30d8 3f65 30d8 1d34 1d34 c706 2a6e 1d34 - - - - -
 vector_take nested_block	3f65 3f65 3f65 1d34 3f65 3f65 3f65 3f65 1d34 3f65 96b8 96b8 96b8 d79a 96b8 81b6 81b6 3b47 4180 81b6 - - - - -
 vector_take give	3f65 3f65 3f65 30d8 1d34 -
-vector_take give_return	3f65 3f65 3f65 30d8 1d34 -
 vector_take give_branch	2c03 2c03 2c03 16b5 2e46 -
 vector_take give_loop	cd14 cd14 cd14 0352 3dfc -
 vector_take give_other	7d3e 7d3e 7d3e 2864 3630 -
@@ -157,7 +155,7 @@ vector_mut match_some	4d30 4d30 4d30 6454 - 4d30 4d30 4d30 6454 - 43d5 43d5 43d5
 vector_mut match_ok	4d30 4d30 4d30 6454 - 4d30 4d30 4d30 6454 - 43d5 43d5 43d5 44b0 - 88d5 88d5 0602 4f7d - - - - - -
 vector_mut match_err	2d08 2d08 2d08 acc5 - 2d08 2d08 2d08 acc5 - 55bc 55bc 55bc eecb - 7f5e 7f5e 4317 3a44 - - - - - -
 vector_mut match_subject	3f65 3f65 3f65 1d34 - 3f65 3f65 3f65 1d34 - 30d8 30d8 30d8 3f65 - b2a8 b2a8 b2a8 b2a8 - - - - - -
-vector_mut match_tail	3f65 3f65 3f65 a04d - 3f65 3f65 3f65 a04d - 3f65 3f65 3f65 a04d - e8c0 e8c0 e8c0 1d34 - - - - - -
+vector_mut match_tail	3f65 3f65 3f65 960f - 3f65 3f65 3f65 960f - 3f65 3f65 3f65 960f - 0d16 0d16 0d16 1d34 - - - - - -
 vector_mut question_after	87cc 87cc 87cc 8399 - 87cc 87cc 87cc 8399 - e7e3 e7e3 e7e3 87cc - 2ea9 2ea9 6f95 bab6 - - - - - -
 vector_mut question_between	93a5 93a5 93a5 95db - 93a5 93a5 93a5 95db - 6ca6 6ca6 6ca6 93a5 - 4729 4729 0449 c9b8 - - - - - -
 vector_mut question_operand	5f11 5f11 5f11 5f11 - 5f11 5f11 5f11 5f11 - 5f11 5f11 5f11 5f11 - 5f11 5f11 5f11 5f11 - - - - - -
@@ -168,7 +166,6 @@ vector_mut elements	25a0 25a0 25a0 850a - 25a0 25a0 25a0 850a - 67bc 67bc 67bc 2
 vector_mut arena	3f65 3f65 3f65 1d34 - 3f65 3f65 3f65 1d34 - 30d8 30d8 30d8 3f65 - 1d34 1d34 c706 2a6e - - - - - -
 vector_mut nested_block	3f65 3f65 3f65 1d34 - 3f65 3f65 3f65 1d34 - 96b8 96b8 96b8 d79a - 81b6 81b6 3b47 4180 - - - - - -
 vector_mut give	- - - - - -
-vector_mut give_return	- - - - - -
 vector_mut give_branch	- - - - - -
 vector_mut give_loop	- - - - - -
 vector_mut give_other	- - - - - -
@@ -226,7 +223,6 @@ vector_ref elements	25a0 25a0 - - - 25a0 25a0 - - - - - - - - - - - - - - - - - 
 vector_ref arena	3f65 3f65 - - - 3f65 3f65 - - - - - - - - - - - - - - - - - -
 vector_ref nested_block	3f65 3f65 - - - 3f65 3f65 - - - - - - - - - - - - - - - - - -
 vector_ref give	- - - - - -
-vector_ref give_return	- - - - - -
 vector_ref give_branch	- - - - - -
 vector_ref give_loop	- - - - - -
 vector_ref give_other	- - - - - -
@@ -264,7 +260,7 @@ container match_some	4d30 6454 4d30 d9a3 4f7d 5205 - - -
 container match_ok	4d30 6454 4d30 d9a3 4f7d 5205 - - -
 container match_err	2d08 acc5 2d08 85ec 3a44 a3a3 - - -
 container match_subject	3f65 1d34 3f65 b2a8 b2a8 b2a8 - - -
-container match_tail	3f65 a04d 3f65 e8c0 1d34 e8c0 3f65 a04d 3f65
+container match_tail	3f65 960f 3f65 0d16 1d34 0d16 3f65 960f 3f65
 container question_after	87cc 8399 87cc bab6 bab6 3b96 - - -
 container question_between	93a5 95db 93a5 c9b8 c9b8 1f98 - - -
 container question_operand	5f11 5f11 5f11 5f11 5f11 5f11 - - -
@@ -275,7 +271,6 @@ container elements	25a0 850a 25a0 e6c6 e6c6 785c - - -
 container arena	3f65 1d34 3f65 2a6e 2a6e 005e - - -
 container nested_block	3f65 1d34 3f65 2d30 4180 095a - - -
 container give	. . . -
-container give_return	. . . -
 container give_branch	. . . -
 container give_loop	. . . -
 container give_other	. . . -
@@ -324,7 +319,6 @@ container_self elements	25a0 - - - - - - - -
 container_self arena	3f65 - - - - - - - -
 container_self nested_block	3f65 - - - - - - - -
 container_self give	- - - -
-container_self give_return	- - - -
 container_self give_branch	- - - -
 container_self give_loop	- - - -
 container_self give_other	- - - -
@@ -362,7 +356,7 @@ container_mut match_some	4d30 6454 - d9a3 4f7d - - - -
 container_mut match_ok	4d30 6454 - d9a3 4f7d - - - -
 container_mut match_err	2d08 acc5 - 85ec 3a44 - - - -
 container_mut match_subject	3f65 1d34 - b2a8 b2a8 - - - -
-container_mut match_tail	3f65 a04d - e8c0 1d34 - - - -
+container_mut match_tail	3f65 960f - 0d16 1d34 - - - -
 container_mut question_after	87cc 8399 - bab6 bab6 - - - -
 container_mut question_between	93a5 95db - c9b8 c9b8 - - - -
 container_mut question_operand	5f11 5f11 - 5f11 5f11 - - - -
@@ -417,7 +411,6 @@ container_take elements	25a0 . 25a0 . . . - - -
 container_take arena	3f65 . 3f65 . . . - - -
 container_take nested_block	3f65 . 3f65 . . . - - -
 container_take give	. . . -
-container_take give_return	. . . -
 container_take give_branch	. . . -
 container_take give_loop	. . . -
 container_take give_other	. . . -
@@ -455,7 +448,7 @@ resource match_some	1d86 397a 38a4 4018 210b ee3f c037 3aaa 8c0b
 resource match_ok	1d86 397a 38a4 4018 210b ee3f c037 3aaa 8c0b
 resource match_err	c500 7b36 2d1d c7b2 83f5 6213 6a6b 1850 b9d4
 resource match_subject	93d3 5553 8f07 0d42 0d42 0d42 75da 75da 75da
-resource match_tail	93d3 87e7 a890 b307 5553 f09c c1c5 56c9 8f07
+resource match_tail	93d3 7889 da9f a4e8 5553 e365 1007 6948 8f07
 resource question_after	5ae1 dfc6 6cb4 7e94 7dc6 b60c 88fb bcd1 1c6a
 resource question_between	59c5 91c1 3dd0 f549 04fa ddde a9a2 b53e 6ff4
 resource question_operand	cc03 cc03 cc03 cc03 cc03 cc03 8bba 8bba 8bba
@@ -466,7 +459,6 @@ resource elements	99a2 b79b 1911 3760 f226 6c65 f670 e8d5 90e7
 resource arena	93d3 5553 8f07 93d3 5553 8f07 8f07 3937 e44f
 resource nested_block	93d3 5553 8f07 93d3 5553 8f07 a872 0f9e a065
 resource give	93d3 93d3 93d3 8f07
-resource give_return	93d3 93d3 93d3 8f07
 resource give_branch	97cb 97cb 97cb 47e9
 resource give_loop	d62f d62f d62f 9331
 resource give_other	c19f c19f c19f 3da6
@@ -504,7 +496,7 @@ resource_ref match_some	1d86 397a - 4018 210b - - - -
 resource_ref match_ok	1d86 397a - 4018 210b - - - -
 resource_ref match_err	c500 7b36 - c7b2 83f5 - - - -
 resource_ref match_subject	93d3 5553 - 0d42 0d42 - - - -
-resource_ref match_tail	93d3 87e7 - b307 5553 - - - -
+resource_ref match_tail	93d3 7889 - a4e8 5553 - - - -
 resource_ref question_after	5ae1 dfc6 - 7e94 7dc6 - - - -
 resource_ref question_between	59c5 91c1 - f549 04fa - - - -
 resource_ref question_operand	cc03 cc03 - cc03 cc03 - - - -
@@ -515,7 +507,6 @@ resource_ref elements	99a2 b79b - 3760 f226 - - - -
 resource_ref arena	93d3 5553 - 93d3 5553 - - - -
 resource_ref nested_block	93d3 5553 - 93d3 5553 - - - -
 resource_ref give	- - - -
-resource_ref give_return	- - - -
 resource_ref give_branch	- - - -
 resource_ref give_loop	- - - -
 resource_ref give_other	- - - -
@@ -556,7 +547,7 @@ plain match_some	4d30 981b 6454 4538 45e8 0900 0f5b a3a3 88d5 bf11 4f7d 2558 - -
 plain match_ok	4d30 981b 6454 4538 45e8 0900 0f5b a3a3 88d5 bf11 4f7d 2558 - - - -
 plain match_err	2d08 6ceb acc5 c53f 0569 b696 0217 3219 7f5e 466d 3a44 97c9 - - - -
 plain match_subject	3f65 0e8f 1d34 b2a8 b2a8 b2a8 b2a8 b2a8 b2a8 b2a8 b2a8 b2a8 - - - -
-plain match_tail	3f65 b1af a04d 6732 8bf2 0e8f 69ea b9e3 e8c0 9752 1d34 192b 7b42 8466 a13b b2a8
+plain match_tail	3f65 59d6 960f ac6b 05a4 0e8f 52a2 4979 0d16 ea40 1d34 e2d7 574b ee6c 29c6 b2a8
 plain question_after	87cc e98f 8399 7071 e394 d280 58b8 0aed 2ea9 d1f3 bab6 298c - - - -
 plain question_between	93a5 d649 95db 5505 2c35 91b5 07ab 6ea8 4729 e53e c9b8 f80c - - - -
 plain question_operand	5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 5f11 - - - -
@@ -567,7 +558,6 @@ plain elements	25a0 0aa6 850a fee1 a015 d4b0 23f5 6b7b 8ba0 ddd2 e6c6 50fb - - -
 plain arena	3f65 0e8f 1d34 b2a8 3f65 0e8f 1d34 b2a8 1d34 39ff 2a6e a63a - - - -
 plain nested_block	3f65 0e8f 1d34 b2a8 3f65 0e8f 1d34 b2a8 81b6 6f3b 4180 f0fc - - - -
 plain give	3f65 3f65 3f65 1d34 -
-plain give_return	3f65 3f65 3f65 1d34 -
 plain give_branch	3f65 3f65 3f65 e8c0 -
 plain give_loop	3f65 3f65 3f65 2567 -
 plain give_other	3f65 3f65 3f65 a04d -
@@ -602,7 +592,7 @@ state match_some	4d30 6454 - -
 state match_ok	4d30 6454 - -
 state match_err	2d08 acc5 - -
 state match_subject	3f65 1d34 - -
-state match_tail	3f65 a04d e8c0 1d34
+state match_tail	3f65 960f 0d16 1d34
 state question_after	87cc 8399 - -
 state question_between	93a5 95db - -
 state question_operand	5f11 5f11 - -
@@ -613,7 +603,6 @@ state elements	25a0 850a - -
 state arena	3f65 1d34 - -
 state nested_block	3f65 1d34 - -
 state give	. . -
-state give_return	. . -
 state give_branch	. . -
 state give_loop	. . -
 state give_other	. . -
@@ -653,13 +642,12 @@ state_take question_after	- - - -
 state_take question_between	- - - -
 state_take question_operand	- - - -
 state_take format	- 3f65 - -
-state_take returned	- 850a - -
+state_take returned	- - - -
 state_take literal	- 850a - -
 state_take elements	- 850a - -
 state_take arena	- 1d34 - -
 state_take nested_block	- 1d34 - -
 state_take give	- - -
-state_take give_return	- - -
 state_take give_branch	- - -
 state_take give_loop	- - -
 state_take give_other	- - -
@@ -807,7 +795,7 @@ bytes match_some	6b8a 25d3 588a 20f9
 bytes match_ok	6b8a 25d3 588a 20f9
 bytes match_err	a4ff 32a9 e71c 9cf4
 bytes match_subject	b2a8 b2a8 b2a8 b2a8
-bytes match_tail	30d8 4f64 ebdc 1d34
+bytes match_tail	30d8 8ed9 c231 1d34
 bytes question_after	3af1 f69a 6f95 96bc
 bytes question_between	b7f6 9828 0449 e134
 bytes question_operand	3018 84e0 5f11 5f11

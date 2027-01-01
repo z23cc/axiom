@@ -76,7 +76,7 @@ fn ea2(n: u64, take v: Vec<u64>) -> u64 { v.push(n); v.len() * 10 + n }
         "method": "let r = bit(X.contains(@));",
         "index": "let r = X[@ % 2];",
         "push": "X.push(@); let r = 1;",
-        "set": "X.set(0, @); let r = 1;",
+        "set": "X[0] = @; let r = 1;",
         "lend_first": "let r = rd1(X, @);",
         "lend_last": "let r = rd2(@, X);",
         "lend_twice": "let r = rd3(X, @, X);",
@@ -96,14 +96,14 @@ CONTAINER = (
     """
 struct C { v: Vec<u64>, t: StrBuf, d: Vec<u8>, m: Map<u64, u64>, s: Map<str, u64>, n: u64 }
 fn mk() -> C {
-    new C { v: Vec<u64>.new(), t: StrBuf.new(), d: Vec<u8>.with_capacity(2), m: Map<u64, u64>.new(), s: Map<str, u64>.new(), n: 3 }
+    new C { v: [], t: StrBuf.new(), d: Vec<u8>.with_capacity(2), m: Map<u64, u64>.new(), s: Map<str, u64>.new(), n: 3 }
 }
 impl C {
     fn size(self) -> u64 { self.v.len() + self.n }
-    fn bump(mut self) -> u64 { self.v.push(7); self.t.push_byte(65); self.d.push(1); self.m.set(self.n, 1); self.s.set("k", 1); self.n = self.n + 1; self.n }
+    fn bump(mut self) -> u64 { self.v.push(7); self.t.push_byte(65); self.d.push(1); self.m[self.n] = 1; self.s["k"] = 1; self.n += 1; self.n }
     fn end(take self) -> u64 { self.v.len() * 10 + self.n }
     fn size1(self, k: u64) -> u64 { self.v.len() * 100 + self.n * 10 + k }
-    fn bump1(mut self, k: u64) -> u64 { self.v.push(k); self.n = self.n + k; self.n }
+    fn bump1(mut self, k: u64) -> u64 { self.v.push(k); self.n += k; self.n }
     fn end1(take self, k: u64) -> u64 { self.v.len() * 100 + self.n * 10 + k }
 }
 """,
@@ -133,9 +133,9 @@ impl Drop for D { fn drop(self) uses { Console } { Console.print("drop", self.n,
 fn mk() -> D { new D { n: 3, m: 1 } }
 impl D {
     fn size(self) -> u64 { self.n }
-    fn bump(mut self) -> u64 { self.n = self.n + 1; self.n }
+    fn bump(mut self) -> u64 { self.n += 1; self.n }
     fn size1(self, k: u64) -> u64 { self.n * 10 + k }
-    fn bump1(mut self, k: u64) -> u64 { self.n = self.n + k; self.n }
+    fn bump1(mut self, k: u64) -> u64 { self.n += k; self.n }
 }
 fn see(d: D) -> u64 { d.n * 2 }
 fn see1(d: D, k: u64) -> u64 { d.n * 10 + k }
@@ -162,10 +162,10 @@ fn mk() -> Q { new Q { n: 3, m: 1, i: new In { n: 4 } } }
 fn in1(i: In, k: u64) -> u64 { i.n * 10 + k }
 impl Q {
     fn size(self) -> u64 { self.n }
-    fn bump(mut self) -> u64 { self.n = self.n + 1; self.n }
+    fn bump(mut self) -> u64 { self.n += 1; self.n }
     fn end(take self) -> u64 { self.n * 3 }
     fn size1(self, k: u64) -> u64 { self.n * 10 + k }
-    fn bump1(mut self, k: u64) -> u64 { self.n = self.n + k; self.n }
+    fn bump1(mut self, k: u64) -> u64 { self.n += k; self.n }
     fn end1(take self, k: u64) -> u64 { self.n * 10 + k }
 }
 fn see(d: Q) -> u64 { d.n * 2 }
@@ -215,12 +215,12 @@ fn pick(take s: S<Raw>, k: u64) -> S<Open> | S<Shut> {
 MAP = (
     "",
     {"read": "X.len()", "write": "bit(X.remove(1))"},
-    {"method": "let r = bit(X.has(@));", "change": "X.set(1, @); let r = 1;"},
+    {"method": "let r = bit(X.has(@));", "change": "X[1] = @; let r = 1;"},
 )
 TEXTS = (
     "",
     {"read": "X.len()", "write": "bit(X.remove(key))"},
-    {"method": "let r = X.get_or(key, @);", "change": "X.set(key, @); let r = 1;"},
+    {"method": "let r = X.get_or(key, @);", "change": "X[key] = @; let r = 1;"},
 )
 BYTES = (
     "",
@@ -246,10 +246,10 @@ ORIGINS = {
     "state": (STATE, None, "let x = mk();", "case#(c, n)"),
     "state_take": (STATE, "fn case#(take x: S<Open>, c: bool, n: u64) -> <ret> { <body> }", "", "case#(take y, c, n)"),
     "state_union": (STATE, None, "let u = pick(take y, n);", "case#(c, n)"),
-    "map": (MAP, None, "let mut x = Map.new();", "case#(c, n)"),
+    "map": (MAP, None, "let mut x = Map<u64, u64>.new();", "case#(c, n)"),
     "map_typed": (MAP, None, "let mut x = Map<u64, u64>.new();", "case#(c, n)"),
     "texts": (TEXTS, None, 'let key = "a"; let mut x = Map<str, u64>.new();', "case#(c, n)"),
-    "bytes": (BYTES, None, "let mut x = Vec<u8>.new(); x.push(3); x.push(4);", "case#(c, n)"),
+    "bytes": (BYTES, None, "let mut x: Vec<u8> = []; x.push(3); x.push(4);", "case#(c, n)"),
     "buffer": (BUFFER, None, "let mut x = StrBuf.new();", "case#(c, n)"),
 }
 SETUP = {
@@ -290,12 +290,12 @@ PLACES = {
     "match_ok": "let a = match risk(n) { Ok(z) => A + z, Err(e) => 9 }; let b = B; a * 100 + b",
     "match_err": "let a = match risk(n) { Ok(z) => z, Err(e) => A }; let b = B; a * 100 + b",
     "match_subject": "let a = match A { 0 => 1, 3 => B, _ => 9 }; a",
-    "match_tail": "match c { true => A, false => B }",
+    "match_tail": "match n { 0 => A, _ => B }",
     "question_after": "let a = A; let q = risk(n)?; let b = B; Ok(a * 100 + b + q)",
     "question_between": "Ok(A * 100 + risk(n)? * 10 + B)",
     "question_operand": "let q = risk(A)?; let b = B; Ok(q * 100 + b)",
-    "format": 'let t = f"{A} {B}"; Str.len(t)',
-    "returned": "return A * 100 + B;",
+    "format": 'let t = f"{A} {B}"; t.len()',
+    "returned": "if n < 99 { return A * 100 + B; } 0",
     "literal": "let t = new Two { a: A, b: B }; t.a * 100 + t.b",
     "elements": "let t = [A, B]; t[0] * 100 + t[1]",
     "arena": "arena { let _a = A; } let b = B; b",
@@ -318,7 +318,6 @@ VALUES = {
 }
 GIVEN = {
     "give": "{use} X",
-    "give_return": "{use} return X;",
     "give_branch": "{use} if c {{ return X; }} {new}",
     "give_loop": "{use} let mut i: u64 = 0; while i < n {{ i += 1; if i == 2 {{ return X; }} }} {new}",
     "give_other": "{use} let other = {new}; if c {{ return other; }} X",
@@ -377,7 +376,7 @@ def cases(everything=False):
             if union and place not in ("operator", "match_tail", "if_values"):
                 continue
             if union:
-                text = {"operator": text, "match_tail": "(match c { true => A, false => B })", "if_values": "(if c { A } else { B })"}[place]
+                text = {"operator": text, "match_tail": "(match n { 0 => A, _ => B })", "if_values": "(if c { A } else { B })"}[place]
             ret = "Result<u64, Er>" if "?" in text else "u64"
             body = re.sub(r"\b[AB]\b", lambda m: a if m.group() == "A" else b, text)
             yield Case(origin, f"{place} {first} {second}", body, ret)

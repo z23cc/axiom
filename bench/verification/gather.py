@@ -10,15 +10,15 @@ from pathlib import Path
 
 from threshold import invoke
 
-BOUNDS = "Range.new(0, ids.len()).all(|i| ids[i] < v.len())"
+BOUNDS = "(0..ids.len()).all(|i| ids[i] < v.len())"
 PAIR = "k > 0, k < ids.len()"
 PREV = "v[ids[i - 1]]"
 CURR = "v[ids[i]]"
-ORDERED = f"Range.new(1, ids.len()).all(|i| {PREV} <= {CURR})"
+ORDERED = f"(1..ids.len()).all(|i| {PREV} <= {CURR})"
 AT_K = "v[ids[k - 1]] <= v[ids[k]]"
 
 
-def query(body, *pre, post="r == true", indexed=False):
+def query(body, *pre, post="r", indexed=False):
     params = "v: Vec<u64>, ids: Vec<u64>" + (", k: u64" if indexed else "")
     requires = f"    requires {{ {', '.join(pre)} }}\n" if pre else ""
     return f"""pure module gather
@@ -32,7 +32,7 @@ fn query({params}) -> bool
 
 def cases():
     expanded = (
-        f"Range.new(1, ids.len()).all(|i| ({PREV} < {CURR} || {PREV} == {CURR})"
+        f"(1..ids.len()).all(|i| ({PREV} < {CURR} || {PREV} == {CURR})"
         f" && !({PREV} > {CURR}))"
     )
     for name, source in (
@@ -69,7 +69,7 @@ def cases():
             "reverse_pair",
             query("v[ids[k - 1]] >= v[ids[k]]", BOUNDS, ORDERED, PAIR, indexed=True),
         ),
-        ("missing_bounds", query(f"Range.new(0, ids.len()).all(|i| {CURR} == {CURR})")),
+        ("missing_bounds", query(f"(0..ids.len()).all(|i| {CURR} == {CURR})")),
         ("unsafe_precondition", query(AT_K, ORDERED, PAIR, indexed=True)),
         ("unsafe_read", query("v[ids[k]] == v[ids[k]]", "k < ids.len()", indexed=True)),
         (
@@ -81,7 +81,7 @@ def cases():
                 indexed=True,
             ),
         ),
-        ("unsafe_previous", query(ORDERED.replace("new(1,", "new(0,"), BOUNDS)),
+        ("unsafe_previous", query(ORDERED.replace("(1..", "(0.."), BOUNDS)),
     ):
         yield name, "invalid", source
 

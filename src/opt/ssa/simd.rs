@@ -1125,30 +1125,26 @@ fn try_match_vec_writeback(
     };
     if let Some(op) = map_op {
         let mut u1 = used.clone();
-        if let (
-            Some((a_vec, a_slot, checked_a, read_a)),
-            Some((b_vec, b_slot, checked_b, read_b)),
-        ) = (
+        if let (Some((a_vec, a_slot, checked_a, read_a)), Some((b_vec, b_slot, checked_b, read_b))) = (
             match_vec_get(top_lhs, is_f64, &mut u1),
             match_vec_get(top_rhs, is_f64, &mut u1),
-        ) {
-            if u1.len() == prefix.len() {
-                return Some(SsaSimdKind::VecMap2 {
-                    dst_vec,
-                    dst_slot,
-                    a_vec,
-                    a_slot,
-                    b_vec,
-                    b_slot,
-                    op,
-                    is_f64,
-                    checked_dst: !dst_unchecked,
-                    checked_a,
-                    checked_b,
-                    // The first bounds fault is that of the first read.
-                    b_first: read_b < read_a,
-                });
-            }
+        ) && u1.len() == prefix.len()
+        {
+            return Some(SsaSimdKind::VecMap2 {
+                dst_vec,
+                dst_slot,
+                a_vec,
+                a_slot,
+                b_vec,
+                b_slot,
+                op,
+                is_f64,
+                checked_dst: !dst_unchecked,
+                checked_a,
+                checked_b,
+                // The first bounds fault is that of the first read.
+                b_first: read_b < read_a,
+            });
         }
     }
 

@@ -357,7 +357,7 @@ class Generator:
         )
         start = self.rng.choice(["0", "0", "1", self.value_U(scope, 0)])
         end = self.rng.choice([f"{vector}.len()"] * 3 + [self.value_U(scope, 0)])
-        return f"Range.new({start}, {end}).{self.rng.choice(['all', 'any'])}(|{k}| {what})"
+        return f"({start}..{end}).{self.rng.choice(['all', 'any'])}(|{k}| {what})"
 
     def compare(self):
         return self.rng.choice(["==", "!=", "<", "<=", ">", ">="])
@@ -656,13 +656,13 @@ class Generator:
             other = f"old({count})" if v.startswith("v") else rng.choice(["0", i])
             facts.append(f"{count} {rng.choice(['==', '==', '<=', '>='])} {other}")
         if self.chance(0.5):
-            facts.append(f"Range.new(0, {rng.choice([i, f'{v}.len()'])}).all(|k| k >= {v}.len() || {item})")
+            facts.append(f"(0..{rng.choice([i, f'{v}.len()'])}).all(|k| k >= {v}.len() || {item})")
         if v.startswith("v") and self.chance(0.6):
             facts.append(
                 rng.choice(
                     [
                         f"{v}.len() == old({v}.len())",
-                        f"Range.new({i}, old({v}.len())).all(|k| k >= {v}.len() || {v}[k] == old({v}[k]))",
+                        f"({i}..old({v}.len())).all(|k| k >= {v}.len() || {v}[k] == old({v}[k]))",
                     ]
                 )
             )
@@ -784,7 +784,7 @@ class Small(Generator):
             else:
                 end = rng.choice([i, f"{vector}.len()"])
                 value = rng.choice([*numbers, i, "k", *([f"old({vector}[k])"] if entry else [])])
-                facts.append(f"Range.new(0, {end}).all(|k| {vector}[k] {self.compare()} {value})")
+                facts.append(f"(0..{end}).all(|k| {vector}[k] {self.compare()} {value})")
                 continue
             right = f"old({left})" if entry else rng.choice(["0", "0", i])
             if entry and rng.random() < 0.3:
@@ -972,7 +972,7 @@ class Small(Generator):
             item = rng.choice([*numbers, "0", "5", f"{m}.get_or({key()},{rng.choice(['0', '3'])}) +% 1", f"{m}.len()"])
             kind = rng.randrange(14)
             if kind < 6:
-                return [f"{pad}{m}.set({key()}, {item});"]
+                return [f"{pad}{m}[{key()}] = {item};"]
             if kind < 9:
                 t = self.fresh("t")
                 return [f"{pad}let {t} = {m}.remove({key()});"]
@@ -982,11 +982,13 @@ class Small(Generator):
                 return [f"{pad}{m} = {new};"]
             if kind == 11 and not i:
                 old = self.fresh("o")
-                back = [f"{pad}{m}.set({key()}, 2);", pad + move(m, old)] if rng.random() < 0.6 else []
+                back = [f"{pad}{m}[{key()}] = 2;", pad + move(m, old)] if rng.random() < 0.6 else []
                 return [pad + move(f"let mut {old}", m), f"{pad}{m} = {new};", *back]
             if kind == 12:
                 # Without a model, so this only compares the code.
-                return [f"{pad}{m}[{key()}] {rng.choice(['=', '+='])} {rng.choice([*numbers, '2'])};"]
+                place = key()
+                old = rng.choice(["", f"{m}.get_or({place}, 0) + "])
+                return [f"{pad}{m}[{place}] = {old}{rng.choice([*numbers, '2'])};"]
             test = rng.choice([f"{m}.has({key()})", f"{rng.choice(keys)} {self.compare()} {rng.choice(keys)}", f"{m}.len() > 1"])
             return [f"{pad}if {test} {{", *change(pad + "    ", i or "0"), f"{pad}}}"]
 
@@ -1019,7 +1021,7 @@ class Small(Generator):
             args = [f"take {vector}" if ty == "V" else rng.choice(numbers) for _, ty, _ in helper.params]
             fn.body.append(f"    {helper.name}({', '.join(args)})")
             return fn
-        fn.body.append(f"    {vector}.{rng.choice(['len()', 'get(0)', 'get(1)'])}")
+        fn.body.append(f"    {vector}{rng.choice(['.len()', '[0]', '[1]'])}")
         return fn
 
 
@@ -1412,8 +1414,8 @@ class Case:
                 fn.requires.append(
                     rng.choice(
                         [
-                            f"Range.new(1, {name}.len()).all(|k| {name}[k - 1] <= {name}[k])",
-                            f"Range.new(0, {name}.len()).all(|k| {name}[k] < 9)",
+                            f"(1..{name}.len()).all(|k| {name}[k - 1] <= {name}[k])",
+                            f"(0..{name}.len()).all(|k| {name}[k] < 9)",
                         ]
                     )
                 )
@@ -1467,7 +1469,7 @@ class Case:
                 right = rng.choice([*(terms if fn.ret == "U" else []), str(rng.choice(SMALL)), "k"])
             query = rng.choice(["all", "all", "any"])
             text = (
-                f"Range.new({rng.choice([0, 0, 1])}, {count}).{query}"
+                f"({rng.choice([0, 0, 1])}..{count}).{query}"
                 f"(|k| {left} {rng.choice(compare)} {right})"
             )
             if fn.ret == "B":
