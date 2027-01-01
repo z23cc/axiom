@@ -230,6 +230,99 @@ failed literal_wrong 'fn f(x: u64) -> u64 requires { x < 9 } ensures |r| { r == 
 failed literal_overflow 'fn f(x: u64) -> u64 ensures |r| { r == 4 } { let v = [4, x + 1]; v.get(0) }'
 failed literal_bound 'fn f(x: u64) -> u64 ensures |r| { true } { let v = [4, x]; v.get(2) }'
 
+# A range has one value for each bound. An empty one leaves everything as it was.
+proved for_count 'fn f(n: u64) -> u64 ensures |r| { r == n } { let mut t = 0; for i in 0..n { t += 1; } t }'
+unproven for_count_wrong 'fn f(n: u64) -> u64 requires { n < 9 } ensures |r| { r == n + 1 } { let mut t = 0; for i in 0..n { t += 1; } t }'
+proved for_sum 'fn f(n: u64) -> u64 requires { n <= 1000 } ensures |r| { r * 2 == n * (n + 1) } { let mut t = 0; for i in 0..n { t += i + 1; } t }'
+unproven for_sum_overflow 'fn f(n: u64) -> u64 ensures |r| { true } { let mut t = 0; for i in 0..n { t += i; } t }'
+e='ensures |r| { r == 7 } { let mut t = 7; for i in a..b { t = 0; } t }'
+proved for_empty "fn f(a: u64, b: u64) -> u64 requires { b <= a } $e"
+unproven for_one "fn f(a: u64, b: u64) -> u64 requires { a < 9, b <= a + 1 } $e"
+s='fn f(a: i64, b: i64) -> i64 requires { a >= -5, b <= 5 }'
+last='{ let mut t = a; for i in a..b { t = i; } t }'
+proved for_signed "$s ensures |r| { r < b || r == a } $last"
+unproven for_signed_end "$s ensures |r| { r < b } $last"
+proved for_signed_empty 'fn f() -> i64 ensures |r| { r == 1 } { let mut t: i64 = 1; for i in 3..-3 { t = i; } t }'
+proved for_bound_once 'fn f(n: u64) -> u64 ensures |r| { r == n } { let mut m = n; let mut t = 0; for i in 0..m { m = 0; t += 1; } t }'
+unproven for_bound_changed 'fn f(n: u64) -> u64 ensures |r| { r == 0 } { let mut m = n; let mut t = 0; for i in 0..m { m = 0; t += 1; } t }'
+unproven for_bound_safe 'fn f(n: u64) -> u64 ensures |r| { r == 0 } { for i in 0..n - 1 { } 0 }'
+proved for_find 'fn f(v: Vec<u64>, x: u64) -> u64 ensures |r| { r == v.len() || (r < v.len() && v[r] == x) } { for i in 0..v.len() { if v[i] == x { return i; } } v.len() }'
+unproven for_past_end 'fn f(v: Vec<u64>) -> u64 ensures |r| { true } { let mut t = 0; for i in 0..v.len() { t = v[i + 1]; } t }'
+proved for_fill 'fn f(n: u64) -> Vec<u64> ensures |r| { r.len() == n } { let mut v = Vec.new(); for i in 0..n { v.push(i); } v }'
+proved for_nested 'fn f(n: u64) -> u64 ensures |r| { r == n } { let mut t = 0; for i in 0..n { let mut k = 0; for j in i..n { k += 1; } t += 1; } t }'
+unproven for_nested_wrong 'fn f(n: u64) -> u64 ensures |r| { r == n } { let mut t = 0; for i in 0..n { for j in i..n { t += 1; } } t }'
+f='@server fn f(x: Key<A>, n: u64) uses { A } requires { x < A.len() }'
+proved for_column "$f ensures { A[x].n == old(A[x].n) } { for i in 0..n { A[x].a = i; } }"
+unproven for_column_wrong "$f ensures { A[x].a == old(A[x].a) } { for i in 0..n { A[x].a = i; } }"
+proved for_in_while "fn f(n: u64) -> u64 ensures |r| { r == n } { let mut t = 0; while t < n invariant { t <= n } { let was = t; for j in 0..3 { } t = was + 1; } t }"
+
+# A vector is changed in place. The caller knows its old value and what the contract says.
+g='fn g(mut v: Vec<u64>, x: u64) -> u64 requires { v.len() > 0 }
+    ensures |r| { r == old(v[0]), v.len() == old(v.len()), v[0] == x } { let t = v[0]; v.set(0, x); t }'
+f='fn f(x: u64) -> u64'
+two() { check "$1" 0 'PROVEN functions: 2' "$g $2"; }
+two mut_changed "$f ensures |r| { r == x } { let mut a = [1, 2]; g(mut a, x); a[0] }"
+unproven mut_forgotten "$g $f ensures |r| { r == 1 } { let mut a = [1, 2]; g(mut a, x); a[0] }"
+unproven mut_rest "$g $f ensures |r| { r == 2 } { let mut a = [1, 2]; g(mut a, x); a[1] }"
+two mut_result "$f ensures |r| { r == x } { let mut a = [x]; let t = g(mut a, 5); t }"
+unproven mut_result_new "$g $f ensures |r| { r == 5 } { let mut a = [x]; let t = g(mut a, 5); t }"
+two mut_twice "$f ensures |r| { r == 5 } { let mut a = [x]; g(mut a, 5); let t = g(mut a, x); t }"
+unproven mut_requires "$g $f ensures |r| { true } { let mut a = Vec.new(); g(mut a, x) }"
+f='fn f(mut a: Vec<u64>, n: u64) requires { a.len() > 1 }'
+two mut_parameter "$f ensures { a.len() == old(a.len()), a[0] == n } { g(mut a, 5); g(mut a, n); }"
+unproven mut_parameter_old "$g $f ensures { a[0] == old(a[0]) } { g(mut a, 5); g(mut a, n); }"
+two mut_loop "$f ensures { a.len() == old(a.len()) } { let mut i: u64 = 0;
+    while i < n invariant { a.len() == old(a.len()) } { g(mut a, i); i += 1; } }"
+unproven mut_loop_forgotten "$g $f ensures { a[0] == old(a[0]) } { let mut i: u64 = 0;
+    while i < n invariant { a.len() > 1 } { g(mut a, i); i += 1; } }"
+two mut_for "$f ensures { a.len() == old(a.len()) } { let size = a.len(); for i in 0..n { g(mut a, i); } }"
+# The order of reads and changes inside of one expression has no model.
+unproven mut_in_expression "$g fn f(x: u64) -> u64 requires { x < 9 } ensures |r| { true } { let mut a = [x]; a[0] + g(mut a, 1) }"
+
+# A Map: which keys it has, the value of each and their number.
+f='fn f(k: u64, j: u64) -> u64'
+m='{ let mut m = Map.new(); m.set(k, 5);'
+proved map_set "$f ensures |r| { r == 5 } $m m.get_or(k, 0) }"
+failed map_set_wrong "$f ensures |r| { r == 0 } $m m.get_or(k, 0) }"
+proved map_default "$f requires { j != k } ensures |r| { r == 7 } $m m.get_or(j, 7) }"
+failed map_default_alias "$f ensures |r| { r == 7 } $m m.get_or(j, 7) }"
+proved map_overwrite "$f ensures |r| { r == 6 || j != k } $m m.set(j, 6); m.get_or(k, 0) }"
+failed map_overwrite_wrong "$f ensures |r| { r == 5 } $m m.set(j, 6); m.get_or(k, 0) }"
+proved map_self "$f ensures |r| { r == 8 } $m m.set(k, m.get_or(k, 0) + 3); m.get_or(k, 0) }"
+failed map_unsafe "$f ensures |r| { true } $m m.set(j, 18446744073709551615); m.get_or(k, 0) + 1 }"
+proved map_len "$f ensures |r| { r == 1 || (r == 2 && j != k) } $m m.set(j, 6); m.len() }"
+failed map_len_alias "$f ensures |r| { r == 2 } $m m.set(j, 6); m.len() }"
+f='fn f(k: u64, j: u64) -> bool'
+proved map_has "$f ensures |r| { r == (j == k) } $m m.has(j) }"
+failed map_has_wrong "$f ensures |r| { r } $m m.has(j) }"
+proved map_remove "$f ensures |r| { !r } $m m.remove(k); m.has(k) }"
+failed map_remove_other "$f ensures |r| { !r } $m m.remove(j); m.has(k) }"
+proved map_removed "$f ensures |r| { r == (j == k) } $m let was = m.remove(j); was }"
+failed map_removed_wrong "$f ensures |r| { !r } $m let was = m.remove(j); was }"
+proved map_remove_twice "$f ensures |r| { !r } $m let a = m.remove(k); let b = m.remove(k); b }"
+proved map_clear "$f ensures |r| { !r } $m m.clear(); m.has(k) || m.len() > 0 }"
+failed map_clear_wrong "$f ensures |r| { r } $m m.clear(); m.has(k) }"
+proved map_branch "$f ensures |r| { r || j == 0 } { let mut m = Map.new(); if j > 0 { m.set(k, 1); } m.has(k) }"
+failed map_branch_wrong "$f ensures |r| { r } { let mut m = Map.new(); if j > 0 { m.set(k, 1); } m.has(k) }"
+f='fn f(k: u64, n: u64) -> bool'
+loop="$m let mut i: u64 = 0; while i < n"
+proved map_loop "$f ensures |r| { r } $loop invariant { m.has(k) } { m.set(i, i); i += 1; } m.has(k) }"
+failed map_loop_forgotten "$f ensures |r| { r } $loop invariant { i <= n } { m.set(i, i); i += 1; } m.has(k) }"
+failed map_loop_removed "$f ensures |r| { r } $loop invariant { m.has(k) } { m.remove(i); i += 1; } m.has(k) }"
+failed map_loop_value "$f ensures |r| { r } $loop invariant { m.get_or(k, 5) == 5 } { m.set(i, i); i += 1; } true }"
+proved map_loop_kept "$f ensures |r| { r } $loop { i += 1; } m.has(k) }"
+proved map_two "$f ensures |r| { !r } $m let mut w = Map.new(); w.set(n, 1); w.clear(); m.len() != 1 || w.has(k) }"
+# The keys and values of `get` and `m[k]` have no model, and neither has a change inside of an expression.
+unproven map_get "fn f(k: u64) -> u64 ensures |r| { r == 5 } $m m.get(k) }"
+unproven map_in_condition "$f ensures |r| { true } $m if m.remove(k) { return true; } false }"
+
+# The prover knows nothing of a str, so two texts are neither equal nor different.
+t='typestate N { A { w: str, n: u64 }, B { w: str, n: u64 } }'
+proved text_kept "$t fn f(take s: N<A>) -> N<B> ensures |r| { r.n == s.n } { new N.B { w: \"x\", n: s.n } }"
+unproven text_equal "$t fn f(take s: N<A>) -> N<B> ensures |r| { r.w == s.w } { new N.B { w: \"x\", n: s.n } }"
+unproven text_different "$t fn f(take s: N<A>) -> N<B> ensures |r| { r.w != s.w } { new N.B { w: \"x\", n: s.n } }"
+unproven text_literals 'fn f() -> bool ensures |r| { r } { "a" == "b" }'
+
 # Two keys can be one row, and two tables never are.
 f='@server fn f(x: Key<A>, y: Key<A>) uses { A } requires { x < A.len(), y < A.len()'
 proved keys_differ "$f, x != y } ensures { A[x].a == 1 } { A[x].a = 1; A[y].a = 2; }"

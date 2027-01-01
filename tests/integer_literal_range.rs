@@ -170,3 +170,61 @@ fn shadowing_i64_keeps_subtraction_with_positive_if_literals_signed() {
         1,
     );
 }
+
+#[test]
+fn a_literal_in_a_byte_vector_is_at_most_255() {
+    for (items, body, number, low) in [
+        ("", "let v: Vec<u8> = [1, 300]; 0", "300", "44"),
+        ("", "let v: Vec<u8> = [-1]; 0", "-1", "255"),
+        ("", "let v: Vec<Vec<u8>> = [[256]]; 0", "256", "0"),
+        (
+            "",
+            "let mut v = Vec<u8>.new(); v.push(0x100); 0",
+            "256",
+            "0",
+        ),
+        (
+            "",
+            "let mut v: Vec<u8> = [1]; v.set(0, 999); 0",
+            "999",
+            "231",
+        ),
+        ("", "let mut v: Vec<u8> = [1]; v[0] = 300; 0", "300", "44"),
+        (
+            "type Raw = Vec<u8>;",
+            "let mut v: Raw = [1]; v[0] = 300; 0",
+            "300",
+            "44",
+        ),
+        (
+            "struct P { a: Vec<u8> }",
+            "let mut p = new P { a: [1] }; p.a.push(300); 0",
+            "300",
+            "44",
+        ),
+        ("fn f() -> Vec<u8> { [300] }", "f().len()", "300", "44"),
+        ("fn f(v: Vec<u8>) -> u64 { 0 }", "f([300])", "300", "44"),
+    ] {
+        let source = format!("module m\n{items} fn main() -> u64 {{ {body} }}");
+        let words = format!("integer literal {number} is out of range for u8");
+        engines::no_check(&source, "TYPE_MISMATCH", &words);
+        let report = engines::refused(&source, "TYPE_MISMATCH");
+        assert!(
+            report.contains(&format!("write {low} for its low 8 bits")),
+            "{report}"
+        );
+    }
+    // A computed value keeps its low 8 bits, and a compound assignment computes.
+    engines::agree_all(
+        "",
+        "",
+        &[
+            (
+                "let n = 300; let mut v: Vec<u8> = [0, 255, n, 299 + 1]; v.push(n); v[2] + v[3] + v[4]",
+                132,
+            ),
+            ("let mut v: Vec<u8> = [1]; v[0] += 300; v[0]", 45),
+            ("let v: Vec<u8> = [0, 255]; v[0] + v[1]", 255),
+        ],
+    );
+}

@@ -344,6 +344,13 @@ impl Checker<'_> {
                         vec!["evaluate it in a let binding first".into()],
                     );
                 }
+                if !compound
+                    && let LValue::Index { base, .. } = target
+                    && let Some(TypeExpr::Named(vec)) =
+                        env.get(base).map(|var| self.resolve_alias(&var.ty).clone())
+                {
+                    self.check_byte_literal(value, &vec, f);
+                }
                 // The right side can still read the old element.
                 let is_element = |base: &str| {
                     let ty = env.get(base).map(|info| &info.ty);

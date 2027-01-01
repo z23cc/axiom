@@ -115,7 +115,11 @@ impl Parser {
                                 span: op_tok.span,
                             });
                         }
-                        let value = self.parse_expr()?;
+                        let value = if op_tok.kind == TokenKind::Eq {
+                            self.parse_stored()?
+                        } else {
+                            self.parse_expr()?
+                        };
                         self.expect(&TokenKind::Semi, "';'")?;
                         if op_tok.kind != TokenKind::Eq {
                             check_compound_target(&expr, &op_tok.kind, &value)?;
@@ -241,6 +245,25 @@ impl Parser {
         }
     }
 
+    /// The value of a `let` or an assignment. `take v` ends the variable `v`, as in an argument.
+    fn parse_stored(&mut self) -> Result<Expr, ParseError> {
+        let span = self.peek().span;
+        if !self.eat(&TokenKind::Take) {
+            return self.parse_expr();
+        }
+        let value = self.parse_expr()?;
+        if !matches!(
+            value,
+            Expr::Var(..) | Expr::FieldAccess { .. } | Expr::TableIndex { .. }
+        ) {
+            return Err(ParseError {
+                message: "`take` moves the value of a variable. A new value needs no `take`".into(),
+                span,
+            });
+        }
+        Ok(value.into_taken(span))
+    }
+
     pub(super) fn parse_let_stmts(&mut self) -> Result<Vec<Stmt>, ParseError> {
         let span = self.expect(&TokenKind::Let, "'let'")?.span;
         // Tuple destructuring: `let (a, mut b, _) [: (T0, T1, T2)] = expr;`
@@ -277,7 +300,7 @@ impl Parser {
                 None
             };
             self.expect(&TokenKind::Eq, "'='")?;
-            let value = self.parse_expr()?;
+            let value = self.parse_stored()?;
             self.expect(&TokenKind::Semi, "';'")?;
 
             // Direct destructuring of a tuple literal without explicit type annotation
@@ -374,7 +397,7 @@ impl Parser {
         };
         self.expect(&TokenKind::Eq, "'='")?;
         let start = self.pos;
-        let value = self.parse_expr()?;
+        let value = self.parse_stored()?;
         // parse_primary canonicalizes Vec<u64> to Vec. Keep an explicit constructor's
         // element type on the binding so a later push cannot infer a different one.
         let ty = ty.or_else(|| {

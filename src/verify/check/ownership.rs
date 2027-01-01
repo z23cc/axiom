@@ -41,7 +41,11 @@ impl Checker<'_> {
             true => Owner::Container,
             false => Owner::Nobody,
         };
-        match Self::peel_transparent_expr(value) {
+        let value = Self::peel_transparent_expr(value);
+        if value.taken().is_some() {
+            return Owner::Nobody;
+        }
+        match value {
             Expr::Var(name, span) => Owner::Variable(name, *span),
             Expr::FieldAccess { .. } => Owner::Struct,
             Expr::TableIndex { .. } => Owner::Container,

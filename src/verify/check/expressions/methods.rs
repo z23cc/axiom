@@ -38,6 +38,7 @@ impl Checker<'_> {
             };
             if elements::keeps_value(method) {
                 self.keep_vec_element(&a.expr, elem, f, env, in_contract);
+                self.check_byte_literal(&a.expr, vec_ty, f);
             }
             // Only `u64` is a guess, and what is made of it: `-x`, `[x]`. The native backends and the
             // interpreter refuse the wrong values among these.

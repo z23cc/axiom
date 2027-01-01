@@ -100,9 +100,9 @@ fn vec_ssa_packed_u8_uses_byte_runtime_calls() {
     let src = r#"module packed_bytes
 fn main() -> u64 {
     let mut v = Vec<u8>.new();
-    v.push(300);
+    v.push(299 + 1);
     v.push(0);
-    v.set(1, 511);
+    v.set(1, 510 + 1);
     v.len() * 1000000 + v.get(0) * 1000 + v.get(1)
 }
 "#;
