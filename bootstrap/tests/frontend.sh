@@ -358,3 +358,60 @@ block public 'pub test "a" { }' 2 'after `pub`' 'cannot be `pub`'
 block call 'test named { } fn f() { named(); }' 3 'undefined function `named`' '[UNKNOWN_FUNCTION]'
 
 echo 'PASS range loops, loop exits and checked test blocks'
+
+# ---------------------------------------------------------------------------
+# An i64 context, or an i64 arm, makes both arms of an `if` value signed.
+# ---------------------------------------------------------------------------
+mkdir "$out/signed"
+dir=$out/signed
+cat > "$dir/arms.ax" <<'AX'
+module arms
+fn add(c: bool, i: i64) -> i64 { i + if c { 2 } else { 0 - 7 } }
+fn first(c: bool, i: i64) -> i64 { let x = if c { 0 - 7 } else { i }; x }
+fn second(c: bool, i: i64) -> i64 { let x = if c { i } else { 0 - 7 }; x }
+fn typed(c: bool) -> i64 { let x: i64 = if c { 2 } else { 0 - 7 }; x }
+fn tail(c: bool) -> i64 { if c { 2 } else { 0 - 7 } }
+fn bits(c: bool, i: i64, u: u64) -> i64 { let x = if c { u } else { i }; x }
+fn nested(c: bool, i: i64) -> i64 {
+    i + if c { if i < 0 { 0 - 1 } else { 4 } } else { match c { true => 1, false => 0 - 7 } }
+}
+fn less(c: bool, i: i64) -> bool { i < if c { 2 } else { 0 - 7 } }
+fn main() -> i64 uses { Console } {
+    let i: i64 = 3;
+    Console.print(add(true, i), add(false, i), first(true, i), first(false, i));
+    Console.print(second(true, i), second(false, i), typed(true), typed(false));
+    Console.print(tail(true), tail(false), bits(true, i, U64.MAX), bits(false, i, 1));
+    Console.print(nested(true, 0 - i), nested(false, i), less(true, 0 - 9), less(false, 0 - 6));
+    add(false, i)
+}
+AX
+accept "$dir/arms" '5 -4 -7 3
+3 -7 2 -7
+2 -7 -1 3
+-4 -4 true false
+-4'
+
+signed() {
+    printf 'module demo\n%s\nfn main() -> u64 { 1 }\n' "$2" > "$dir/$1.ax"
+    reject "$dir/$1" "$3" "$4" "$5"
+}
+signed arm_bool 'fn f(c: bool, i: i64) { let x = if c { i } else { true }; }' \
+    3 'expected i64, found bool' '[TYPE_MISMATCH]'
+signed arm_u64 'fn f(c: bool, i: i64) { let x: u64 = if c { i } else { 2 }; }' \
+    3 'expected u64, found i64' '[TYPE_MISMATCH]'
+signed arm_range 'fn f(c: bool, i: i64) { let x = if c { i } else { 9223372036854775808 }; }' \
+    3 'out of range for i64' 'out of range for i64'
+
+proof() {
+    printf 'module demo\nfn f(c: bool, i: i64) -> i64 requires { %s } ensures |r| { %s } { i + if c { 2 } else { 0 - 7 } }\nfn main() -> u64 { 1 }\n' \
+        "$2" "$3" > "$dir/$1.ax"
+}
+proof right 'i < 100, i > 0 - 100' 'if c { r == i + 2 } else { r == i - 7 }'
+accept "$dir/right" 1
+grep -Fq 'PROVEN functions: 1' "$dir/right.log"
+proof wrong 'i < 100, i > 0 - 100' 'r == i + 2'
+reject "$dir/wrong" 5 'Z3 Proof FAILED' 'Proof Failed'
+proof overflow 'i < 100' 'r == r'
+reject "$dir/overflow" 5 'Z3 Proof FAILED' 'Proof Failed'
+
+echo 'PASS signed arms of if values'

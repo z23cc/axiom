@@ -1002,6 +1002,89 @@ fn emit_result_arm(arm: u64, ty: u64, value: u64, index: u64) -> u64
     AstNodes[arm].a
 }
 
+// The checker admits no duplicate pattern and no value without an arm.
+fn emit_match(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let value = emit_expr(AstNodes[nid].a);
+    let end = new_label();
+    let invalid = new_label();
+    let mut other = invalid;
+    let mut cur = AstNodes[nid].b;
+    while cur != 0 {
+        let arm = ListItems[cur].node_id;
+        AstNodes[arm].f = new_label();
+        let mut item = AstNodes[arm].b;
+        while item != 0 {
+            if AstNodes[ListItems[item].node_id].c == 0 {
+                other = AstNodes[arm].f;
+            }
+            item = ListItems[item].next;
+        }
+        cur = ListItems[cur].next;
+    }
+    Out.str("  switch i64 ");
+    emit_tmp(value);
+    Out.str(", label %L");
+    Out.u64(other);
+    Out.str(" [\n");
+    cur = AstNodes[nid].b;
+    while cur != 0 {
+        let arm = ListItems[cur].node_id;
+        let mut item = AstNodes[arm].b;
+        while item != 0 {
+            let pattern = ListItems[item].node_id;
+            if AstNodes[pattern].c != 0 {
+                Out.str("    i64 ");
+                Out.u64(AstNodes[pattern].a);
+                Out.str(", label %L");
+                Out.u64(AstNodes[arm].f);
+                Out.str("\n");
+            }
+            item = ListItems[item].next;
+        }
+        cur = ListItems[cur].next;
+    }
+    Out.str("  ]\n");
+    if other == invalid {
+        emit_label(invalid);
+        Out.str("  unreachable\n");
+    }
+    let mut results = Vec.new();
+    let mut from = Vec.new();
+    cur = AstNodes[nid].b;
+    while cur != 0 {
+        let arm = ListItems[cur].node_id;
+        emit_label(AstNodes[arm].f);
+        results.push(emit_expr(AstNodes[arm].a));
+        // A nested match or `?` ends in another block than the one where the arm starts.
+        from.push(State[0].cur_lbl);
+        emit_br(end);
+        cur = ListItems[cur].next;
+    }
+    emit_label(end);
+    if AstNodes[nid].ty == 1 {
+        return 0;
+    }
+    let t = new_tmp();
+    Out.str("phi ");
+    emit_value_type(AstNodes[nid].ty);
+    let mut i: u64 = 0;
+    while i < results.len() {
+        if i > 0 {
+            Out.str(",");
+        }
+        Out.str(" [ ");
+        emit_tmp(results.get(i));
+        Out.str(", %L");
+        Out.u64(from.get(i));
+        Out.str(" ]");
+        i += 1;
+    }
+    Out.str("\n");
+    t
+}
+
 fn emit_expr(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
@@ -1153,6 +1236,9 @@ fn emit_expr(nid: u64) -> u64
         emit_arg_list(args);
         drop_call_literals(AstNodes[nid].b, args);
         return t;
+    }
+    if k == 210 {
+        return emit_match(nid);
     }
     if k == 110 || k == 111 {
         return emit_range_query(nid);
@@ -1309,39 +1395,6 @@ fn emit_ret(value: u64, live: u64)
     Out.str("\n");
 }
 
-fn emit_enum_match(nid: u64, live: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
-{
-    let value = emit_expr(AstNodes[nid].a);
-    let invalid = new_label();
-    Out.str("  switch i64 ");
-    emit_tmp(value);
-    Out.str(", label %L");
-    Out.u64(invalid);
-    Out.str(" [\n");
-    let mut cur = AstNodes[nid].b;
-    while cur != 0 {
-        let arm = ListItems[cur].node_id;
-        AstNodes[arm].f = new_label();
-        Out.str("    i64 ");
-        Out.u64(AstNodes[arm].e);
-        Out.str(", label %L");
-        Out.u64(AstNodes[arm].f);
-        Out.str("\n");
-        cur = ListItems[cur].next;
-    }
-    Out.str("  ]\n");
-    emit_label(invalid);
-    Out.str("  unreachable\n");
-    cur = AstNodes[nid].b;
-    while cur != 0 {
-        let arm = ListItems[cur].node_id;
-        emit_label(AstNodes[arm].f);
-        emit_ret(AstNodes[arm].b, live);
-        cur = ListItems[cur].next;
-    }
-}
-
 // `continue` goes to the step, not to the condition. The step cannot overflow,
 // because the variable is less than the end.
 fn emit_for(nid: u64, live: u64)
@@ -1415,9 +1468,6 @@ fn emit_block(blk: u64, outer: u64) -> bool
             }
         } else if k == 12 {
             emit_ret(AstNodes[nid].a, live);
-            return true;
-        } else if k == 62 {
-            emit_enum_match(nid, live);
             return true;
         } else if k == 13 {
             if emit_if(nid, live) {
