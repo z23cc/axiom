@@ -431,15 +431,19 @@ fn an_operator_cannot_follow_the_value_of_an_if_or_match() {
             );
         }
     }
-    let cases = [
+    let unsigned = [
         // The `if` is an operand.
         ("(if c { 5 } else { 6 }) - 1", 4, 5),
         ("(if c { 5 } else if n < 3 { 6 } else { 7 }) - 1", 4, 6),
         ("let x = if c { 5 } else { 6 } - 1; x", 4, 5),
         ("match n { 3 => if c { 5 } else { 6 } - 1, _ => 0 }", 4, 5),
         ("match n { 3 => 5, _ => 6 } + 1", 6, 6),
-        ("(if c { 5 } else { 6 }) - 1", 4, 5),
-        ("let x = if c { 5 } else { 6 } - 1; x", 4, 5),
+        ("(match c { true => 5, _ => 6 }) - 1", 4, 5),
+        ("let x = match c { true => 5, _ => 6 } - 1; x", 4, 5),
+        // The `if` has no value.
+        ("if c { v.push(1) } [1, 2].len()", 2, 2),
+    ];
+    let signed = [
         // The value is dropped.
         (
             "if c { 5 } else { 6 }; -n + if c { 1 } else { 2 } - 1",
@@ -458,18 +462,20 @@ fn an_operator_cannot_follow_the_value_of_an_if_or_match() {
         ("if c { n = 1; } else { 5 }; (n)", 1, 3),
         ("if c { return 8; } -n", 8, -3),
         ("if c { v.push(1) } -n", -3, -3),
-        ("if c { v.push(1) } (n + v.len())", 4, 3),
-        ("if c { v.push(1) } [1, 2].len()", 2, 2),
+        ("if c { v.push(1) } (n + I64.from_bits(v.len()))", 4, 3),
         ("if c { g() } else if n < 3 { g() }; -n", -3, -3),
         ("if c { 5 } else { 6 } g()", 7, 7),
     ];
+    let cases = (unsigned.map(|case| ("u64", case)).into_iter())
+        .chain(signed.map(|case| ("i64", case)))
+        .collect::<Vec<_>>();
     let functions: String = (cases.iter().enumerate())
-        .map(|(i, (code, _, _))| {
-            format!("fn f{i}(c: bool, k: i64) -> i64 {{ let mut n = k; let mut v: Vec<u64> = []; {code} }}\n")
+        .map(|(i, (ty, (code, _, _)))| {
+            format!("fn f{i}(c: bool, k: i64) -> {ty} {{ let mut n = k; let mut v = Vec<u64>.new(); {code} }}\n")
         })
         .collect();
     let checks: String = (cases.iter().enumerate())
-        .map(|(i, (_, yes, no))| {
+        .map(|(i, (_, (_, yes, no)))| {
             format!("if f{i}(true, 3) != {yes} || f{i}(false, 3) != {no} {{ return {i}; }}\n")
         })
         .collect();

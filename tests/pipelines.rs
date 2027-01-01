@@ -2,7 +2,7 @@
 //! closures give them, on every engine.
 use crate::engines;
 use crate::support;
-use engines::{ENGINES, agree, refused, runs};
+use engines::{ENGINES, agree, no_check, refused, runs};
 use support::cli;
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
@@ -80,7 +80,7 @@ fn a_pipeline_over_numbers_below_zero_is_signed() {
         // The range is not signed, but the closure is.
         (
             "i64",
-            "let v = [1, 2, 3]; let k: i64 = -3; v.map(|x| x * k).sum()",
+            "let v = [1, 2, 3]; let k: i64 = -3; v.map(|x| I64.from_bits(x) * k).sum()",
             "-18",
         ),
         (
@@ -105,10 +105,24 @@ fn a_pipeline_over_numbers_below_zero_is_signed() {
         ),
         (
             "i64",
-            "if (-2..3).sum() == 0 { (-3..0).sum() } else { (0..3).map(|x| x * 1).sum() }",
+            "if (-2..3).sum() == 0 { (-3..0).sum() } else { I64.from_bits((0..3).map(|x| x * 1).sum()) }",
             "-6",
         ),
     ]);
+    for (body, value) in [
+        (
+            "let v = [1, 2, 3]; let k: i64 = -3; v.map(|x| x * k).sum()",
+            "`x`",
+        ),
+        (
+            "if (-2..3).sum() == 0 { (-3..0).sum() } else { (0..3).map(|x| x * 1).sum() }",
+            "`(0..3).map(|x| (x * 1)).sum()`",
+        ),
+    ] {
+        let source = format!("module m\nfn f() -> i64 {{ {body} }}\nfn main() -> u64 {{ 0 }}");
+        let words = format!("{value} has the type u64, and this place needs i64");
+        no_check(&source, "SIGN_MISMATCH", &words);
+    }
 }
 
 #[test]
@@ -158,12 +172,12 @@ fn a_pipeline_calls_a_closure_in_a_variable() {
     all_give(&[
         (
             "i64",
-            "let k: i64 = -3; let f = |x| x * k; (1..4).map(f).sum()",
+            "let k: i64 = -3; let f = |x| I64.from_bits(x) * k; (1..4).map(f).sum()",
             "-18",
         ),
         (
             "i64",
-            "let k: i64 = -3; let f = |x| x * k; let g = |x| x > 1; let v = [1, 2, 3];
+            "let k: i64 = -3; let f = |x| I64.from_bits(x) * k; let g = |x| x > 1; let v = [1, 2, 3];
              v.filter(g).map(f).sum()",
             "-15",
         ),
@@ -182,7 +196,7 @@ fn a_search_compares_signed_numbers() {
         ("i64", "(-5..5).find(|x| x * x == 7)", "-1"),
         (
             "bool",
-            "let k: i64 = -2; let v = [1, 2]; v.map(|x| x * k).any(|x| x == -4)",
+            "let k: i64 = -2; let v = [1, 2]; v.map(|x| I64.from_bits(x) * k).any(|x| x == -4)",
             "true",
         ),
         ("bool", "(0..3).map(|x| x > 1).any(|x| x)", "true"),
@@ -210,7 +224,16 @@ fn a_pipeline_calls_a_function() {
             ("i64", "(-4..1).map(neg).sum()", "10"),
             ("i64", "(-4..1).fold(1, add)", "-9"),
             ("f64", "let v = [1, 2]; v.map(half).sum()", "1.0"),
-            ("u64", "let v = [3, 6]; v.filter(small).count()", "1"),
+            (
+                "u64",
+                "let v: Vec<i64> = [3, 6]; v.filter(small).count()",
+                "1",
+            ),
+            (
+                "u64",
+                "let v = [3, 6]; v.filter(|x| small(I64.from_bits(x))).count()",
+                "1",
+            ),
             ("u64", "(0..5).filter(even).map(double).sum()", "12"),
             ("i64", "over(-4, |x| x * 2)", "-14"),
             ("i64", "over(-4, neg)", "7"),
@@ -222,6 +245,20 @@ fn a_pipeline_calls_a_function() {
          fn len(s: str) -> u64 { s.len() }
          fn main() -> u64 { [1, 2].map(len).sum() }";
     refused(wrong, "TYPE_MISMATCH");
+    let unsigned =
+        format!("module m\n{fns}\nfn main() -> u64 {{ let v = [3, 6]; v.filter(small).count() }}");
+    let module = axiom::parser::parse_module(&unsigned).unwrap();
+    let found = axiom::check::check_module(&module).diagnostics;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].code, "SIGN_MISMATCH");
+    assert_eq!(
+        found[0].message,
+        "this value has the type u64, and this place needs i64"
+    );
+    let advice = "write `I64.from_bits(value)` in a closure";
+    assert!(found[0].suggestions[0].starts_with(advice), "{found:?}");
+    // The argument has no place in the program, so no text can be replaced.
+    assert!(found[0].quick_fix.is_none(), "{found:?}");
 }
 
 #[test]
@@ -232,7 +269,7 @@ fn a_vector_keeps_the_numbers_of_a_pipeline() {
              let k: i64 = -2;
              let w = (-2..3).map(|x| if x < 0 { 7 } else { 1 });
              let v = (-2..3).filter(|x| x > 0).map(|x| 5).collect();
-             if [1, 2, 3].map(|x| x * k).sum() == -12 { w.wrapping_sum() * 10 + v.len() } else { 0 }
+             if [1, 2, 3].map(|x| I64.from_bits(x) * k).sum() == -12 { w.wrapping_sum() * 10 + v.len() } else { 0 }
          }
          fn main() -> u64 uses { Mem } {
              let before = Mem.live_allocs();
@@ -520,8 +557,8 @@ fn lane_sum_shifts_masks_and_flips_across_rounds_and_tails() {
 #[test]
 fn lane_sum_shifts_a_signed_lane() {
     let sum = "fn sum(k: i64, b: i64) -> i64 {
-        let mut v = Vec.with_capacity(19);
-        for i in 0..19 { v.push(i -% 7); }
+        let mut v: Vec<i64> = Vec.with_capacity(19);
+        for i in 0..19 { v.push(I64.from_bits(i -% 7)); }
         let n = v.len();
         let mut acc = -3;
         for i in 0..n {
@@ -576,8 +613,8 @@ fn lane_sum_preserves_spilled_invariants() {
 #[test]
 fn lane_sum_accepts_signed_coefficients() {
     let sum = "fn sum(k: i64, b: i64) -> i64 {
-        let mut v = Vec.with_capacity(19);
-        for i in 0..19 { v.push(i); }
+        let mut v: Vec<i64> = Vec.with_capacity(19);
+        for i in 0..19 { v.push(I64.from_bits(i)); }
         v.map(|x| x *% k +% b).fold(-7, |a, y| a +% y)
     }";
     let value = (0i64..19).fold(-7i64, |a, x| {
@@ -695,8 +732,8 @@ fn a_pipeline_does_not_see_what_the_loop_changes() {
                 50,
             ),
             (
-                "let mut v = [10, 20, 30]; let mut w = v; let mut s = 0;
-                 for x in v.map(|x| x + 1) { w[1] = 999; w[2] = 999; s += x; }
+                "let mut v = [10, 20, 30]; let mut w = take v; let mut s = 0;
+                 for x in w.map(|x| x + 1) { w[1] = 999; w[2] = 999; s = s + x; }
                  s",
                 63,
             ),

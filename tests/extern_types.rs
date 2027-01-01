@@ -315,10 +315,12 @@ fn main() -> i64 uses { Ffi } { let db = new DbT { base: 40 }; db.base + sanitiz
         let labs = format!(
             "module m
 extern fn labs(x: i64) -> i64;
-fn f(x: u64) -> i64 uses {{ Ffi }} {{ sanitize(labs(x)) }}
+fn f(x: u64) -> i64 uses {{ Ffi }} {{ sanitize(labs(I64.from_bits(x))) }}
 fn main() -> i64 uses {{ Ffi }} {{ f({word}) }}"
         );
         engines::runs(&labs, &with_abs, value);
+        let mixed = labs.replace("I64.from_bits(x)", "x");
+        engines::no_check(&mixed, "SIGN_MISMATCH", "`x` has the type u64");
     }
 }
 

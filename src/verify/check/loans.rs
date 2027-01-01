@@ -310,6 +310,10 @@ impl Checker<'_> {
     }
 
     /// Whether a value of type `ty`, or something in a container in it, has one owner.
+    pub(super) fn reaches_resource(&self, ty: &TypeExpr) -> bool {
+        self.can_reach_resource(ty, &RefCell::default())
+    }
+
     fn can_reach_resource(&self, ty: &TypeExpr, seen: &RefCell<BTreeSet<String>>) -> bool {
         self.types.has_part(ty, &|part| {
             let in_container = container_elem_ty(part).is_some_and(|elem| {
@@ -442,7 +446,7 @@ impl Checker<'_> {
         env: &BTreeMap<String, VarInfo>,
     ) {
         let is_closure = closure_sig(&var.ty).is_some();
-        if !is_closure && !self.can_reach_resource(&var.ty, &RefCell::default()) {
+        if !is_closure && !self.reaches_resource(&var.ty) {
             return;
         }
         let held = self.held(value, env);

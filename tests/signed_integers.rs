@@ -1,3 +1,4 @@
+use crate::engines::no_check;
 use axiom::smt::{VerifyStatus, verify_module};
 use std::fs;
 use std::path::Path;
@@ -267,14 +268,14 @@ fn generic_argument_from_a_table_column() {
 
 #[test]
 fn generic_calls_with_closures_use_the_types_of_the_arguments() {
-    let known = "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; let f = |x| x + n; half(f(0)) }";
+    let known = "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; let f = |x| I64.from_bits(x) + n; half(f(0)) }";
     for source in generic_variants(known) {
         check_all(&source, -3);
     }
 
     for (same_name, expected) in [
         (
-            "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; let half = |x| x + n; half(1) }",
+            "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; let half = |x| I64.from_bits(x) + n; half(1) }",
             -6,
         ),
         (
@@ -615,16 +616,30 @@ fn signed_container_values() {
     }
 }
 
+/// The elements are `i64` where the program gives 3, and `u64` where it gives 0.
 fn check_vec_element_sign(setup: &str, expected: i128) {
-    let source = format!(
-        "fn main() -> u64 {{
-            {setup}
-            let negative = if v[0] < 0 {{ 1 }} else {{ 0 }};
-            let signed_division = if v[0] / 2 == -4 {{ 2 }} else {{ 0 }};
-            negative + signed_division
-        }}"
-    );
-    check_all(&source, expected);
+    let program = |half: &str| {
+        format!(
+            "fn main() -> u64 {{
+                {setup}
+                let negative = if v[0] < 0 {{ 1 }} else {{ 0 }};
+                let signed_division = if {half} == -4 {{ 2 }} else {{ 0 }};
+                negative + signed_division
+            }}"
+        )
+    };
+    let half = "v.get(0) / 2";
+    if expected == 0 {
+        let source = format!("module m\n{}", program(half));
+        no_check(
+            &source,
+            "SIGN_MISMATCH",
+            "`(v.get(0) / 2)` has the type u64",
+        );
+        check_all(&program(&format!("I64.from_bits({half})")), expected);
+    } else {
+        check_all(&program(half), expected);
+    }
 }
 
 #[test]
@@ -687,23 +702,31 @@ fn signed_container_reads_survive_reassignment_and_mut_calls() {
 }
 
 #[test]
-fn mixed_integer_operands_use_signed_arithmetic_and_comparison() {
+fn mixed_integer_operands_need_a_conversion_to_signed() {
     for (source, expected) in [
         (
-            "fn main() -> i64 { let n: u64 = 0 -% 7; let d: i64 = 2; n / d }",
+            "fn main() -> i64 { let n: u64 = 0 -% 7; let d: i64 = 2; N / d }",
             -3,
         ),
         (
-            "fn main() -> u64 { let n: u64 = 0 -% 7; let d: i64 = 2; if n < d { 1 } else { 0 } }",
+            "fn main() -> u64 { let n: u64 = 0 -% 7; let d: i64 = 2; if N < d { 1 } else { 0 } }",
             1,
         ),
         (
-            "fn main() -> i64 { let n: u64 = 0 -% 7; let mut d: i64 = 2; d += n; d }",
+            "fn main() -> i64 { let n: u64 = 0 -% 7; let mut d: i64 = 2; d += N; d }",
             -5,
         ),
     ] {
-        check_all(source, expected);
+        needs_from_bits(source, 'N', "n");
+        check_all(&source.replace('N', "I64.from_bits(n)"), expected);
     }
+}
+
+/// The program with the `u64` variable `name` for `place` is refused.
+fn needs_from_bits(source: &str, place: char, name: &str) {
+    let source = format!("module m\n{}", source.replace(place, name));
+    let words = format!("`{name}` has the type u64, and this place needs i64");
+    no_check(&source, "SIGN_MISMATCH", &words);
 }
 
 #[test]
@@ -807,17 +830,18 @@ fn a_handler_sees_the_variables_and_handlers_around_it() {
 #[test]
 fn mixed_integer_joins_are_signed_in_either_order() {
     for expr in [
-        "if c { a } else { b }",
-        "if c { b } else { a }",
-        "match c { true => a, false => b, }",
-        "match c { true => b, false => a, }",
+        "if c { A } else { b }",
+        "if c { b } else { A }",
+        "match c { true => A, false => b, }",
+        "match c { true => b, false => A, }",
     ] {
         let signature = "fn f(c: bool, a: u64, b: i64) -> u64";
         let main = "fn main() -> u64 { f(true, 0, 0) + f(false, 0, 0) }";
-        check(
-            &format!("{signature} {{ let z = {expr}; if z -% 1 > 3 {{ 1 }} else {{ 0 }} }} {main}"),
-            0,
-        );
+        let source =
+            format!("{signature} {{ let z = {expr}; if z -% 1 > 3 {{ 1 }} else {{ 0 }} }} {main}");
+        needs_from_bits(&source, 'A', "a");
+        check(&source.replace('A', "I64.from_bits(a)"), 0);
+        let expr = expr.replace('A', "I64.from_bits(a)");
         let invalid = format!("module m\n{signature} {{ {expr} }} {main}");
         let m = axiom::parser::parse_module(&invalid).unwrap();
         let result = axiom::check::check_module(&m);
@@ -978,7 +1002,7 @@ fn smt_proves_machine_integer_arithmetic() {
         ),
         (
             "i64",
-            "let n: u64 = 9223372036854775808; let x: i64 = n; x",
+            "let n: u64 = 9223372036854775808; let x: i64 = I64.from_bits(n); x",
             "r > 0",
             "r < 0",
         ),
@@ -1146,10 +1170,10 @@ fn smt_wraps_signed_elements_stored_in_unsigned_vectors() {
 }
 
 #[test]
-fn smt_unrolls_mixed_sign_while_conditions_with_signed_comparison() {
+fn smt_unrolls_while_conditions_on_converted_bits_with_signed_comparison() {
     let body = "let a: u64 = 18446744073709551615;
         let mut i: i64 = 0; let mut n: u64 = 0;
-        while a < i { n += 1; i -= 1; }
+        while I64.from_bits(a) < i { n += 1; i = i - 1; }
         n";
     assert_claim("", "u64", body, "r == 0", VerifyStatus::ProofFailed);
     assert_claim("", "u64", body, "r == 1", VerifyStatus::Proven);

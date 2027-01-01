@@ -33,8 +33,9 @@ impl Checker<'_> {
                 vec![]
             };
             self.error("TYPE_MISMATCH", &f.name, span, message, hints);
-        } else if !guessed {
-            self.refuse_container_equality(lty, f, span);
+        } else if !self.refuse_container_equality(lty, f, span) && guessed {
+            // A guess can be wrong about the type of a number, but not about a container.
+            self.refuse_container_equality(rty, f, span);
         }
         // The parts of the left value are read when both operands are there.
         if !self.is_owned_heap_handle_ty(lty) {
@@ -59,7 +60,7 @@ impl Checker<'_> {
 
     /// Refuses `==` on a container, also as a part of a struct or a variant. It would only ask
     /// whether both sides are the same storage.
-    fn refuse_container_equality(&mut self, ty: &TypeExpr, f: &FnDef, span: Span) {
+    fn refuse_container_equality(&mut self, ty: &TypeExpr, f: &FnDef, span: Span) -> bool {
         let ty = unlabelled(self.resolve_alias(ty));
         let kind = |part: &TypeExpr| match self.resolve_alias(part) {
             TypeExpr::Named(name) => ["Vec", "Map", "StrBuf"]
@@ -71,7 +72,7 @@ impl Checker<'_> {
             .into_iter()
             .find(|one| self.types.has_part(&ty, &|part| kind(part) == Some(*one)))
         else {
-            return;
+            return false;
         };
         let shown = ty.display();
         let message = match kind(&ty) {
@@ -90,6 +91,7 @@ impl Checker<'_> {
             message,
             vec![advice.into()],
         );
+        true
     }
 
     /// Whether `<` and the like can compare these types. A key is the number of its row, so a

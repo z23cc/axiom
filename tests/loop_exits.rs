@@ -241,15 +241,15 @@ fn an_exit_can_be_in_a_value() {
 #[test]
 fn a_view_outlives_the_block_of_its_owner() {
     let text = [
-        "let mut o = \"\"; FOR { o = b.as_str(); EXIT } } NEW s = o.byte_at_or(0, 0);",
-        "let mut o = \"\"; FOR { let t = b.as_str(); o = f\"{t}\"; EXIT } } NEW s = o.byte_at_or(0, 0);",
-        "let mut o = \"\"; FOR { o = same(b.as_str()); EXIT } } NEW s = o.byte_at_or(0, 0);",
-        "let mut o = \"\"; FOR { o = text(b); EXIT } } NEW s = o.byte_at_or(0, 0);",
-        "let mut o: Vec<str> = []; FOR { o.push(b.as_str()); EXIT } } NEW s = o[0].byte_at_or(0, 0);",
-        "let mut o: Vec<str> = []; FOR { add(mut o, b.as_str()); EXIT } } NEW s = o[0].byte_at_or(0, 0);",
-        "let mut o = new Name { s: \"\" }; FOR { o = new Name { s: b.as_str() }; EXIT } } NEW s = o.s.byte_at_or(0, 0);",
-        "let mut o = new Name { s: \"\" }; FOR { o.s = b.as_str(); EXIT } } NEW s = o.s.byte_at_or(0, 0);",
-        "let mut o = mk(0); for i in 0..3 { let v = mk(96 + i); if i == 1 { o = v; EXIT } } let z = mk(40); s = o[0] + z[0] - 40;",
+        "let mut o = \"\"; FOR { o = b.as_str(); EXIT } } NEW s = Str.byte_at(o, 0);",
+        "let mut o = \"\"; FOR { let t = b.as_str(); o = f\"{t}\"; EXIT } } NEW s = Str.byte_at(o, 0);",
+        "let mut o = \"\"; FOR { o = same(b.as_str()); EXIT } } NEW s = Str.byte_at(o, 0);",
+        "let mut o = \"\"; FOR { o = text(b); EXIT } } NEW s = Str.byte_at(o, 0);",
+        "let mut o = Vec.new_str(); FOR { o.push(b.as_str()); EXIT } } NEW s = Str.byte_at(o[0], 0);",
+        "let mut o = Vec.new_str(); FOR { add(mut o, b.as_str()); EXIT } } NEW s = Str.byte_at(o[0], 0);",
+        "let mut o = new Name { s: \"\" }; FOR { o = new Name { s: b.as_str() }; EXIT } } NEW s = Str.byte_at(o.s, 0);",
+        "let mut o = new Name { s: \"\" }; FOR { o.s = b.as_str(); EXIT } } NEW s = Str.byte_at(o.s, 0);",
+        "let mut o = mk(0); for i in 0..3 { let v = mk(96 + i); if i == 1 { o = take v; EXIT } } let z = mk(40); s = o[0] + z[0] - 40;",
         "let mut o = mk(0); for i in 0..3 { let p = new P { v: mk(96 + i), n: i }; if i == 1 { o = p.v; EXIT } } let z = mk(40); s = o[0] + z[0] - 40;",
     ];
     let cases: Vec<String> = (text.iter())
@@ -279,6 +279,8 @@ fn a_view_outlives_the_block_of_its_owner() {
     );
     runs(&source, ENGINES, &count);
     runs(&source, &[LLVM], &count);
+    let second_name = source.replace("o = take v;", "o = v;");
+    no_check(&second_name, "CONTAINER_ALIAS", "'o' and 'v'");
 
     // These are no views: numbers, new text, and text that a map copies.
     all_free(&[

@@ -210,16 +210,25 @@ fn a_closure_takes_its_arguments_in_the_types_of_its_place() {
         fn g2(g: fn(i64, u64) -> i64) -> i64 { g(5, 6) }";
     for (body, value) in [
         ("gg(|a| a - 7)", "-2"),
-        ("gv(|v| v[0] / 2)", "-3"),
-        ("gr(|a| a)", "-6"),
+        ("gv(|v| v.get(0) / 2)", "-3"),
+        ("gr(|a| I64.from_bits(a))", "-6"),
         ("g2(|a, b| a - 7)", "-2"),
-        ("let c = 7; gg(|a| a - c)", "-2"),
+        ("let c: i64 = 7; gg(|a| a - c)", "-2"),
+        ("let c = 7; gg(|a| a - I64.from_bits(c))", "-2"),
         ("let h = |a| a - 7; gg(h) * 10 + gg(h)", "-22"),
     ] {
         let source = format!("module m\n{FNS}\nfn main() -> i64 {{ {body} }}");
         runs(&source, ENGINES, value);
         runs(&source, &[LLVM], value);
     }
+    let report = refused(
+        &format!("module m\n{FNS}\nfn main() -> i64 {{ gr(|a| a) }}"),
+        "SIGN_MISMATCH",
+    );
+    assert!(
+        report.contains("hint: write `I64.from_bits(a)`"),
+        "{report}"
+    );
 }
 
 #[test]
@@ -783,7 +792,7 @@ fn a_closure_can_call_a_generic_function() {
         (
             bx,
             "i64",
-            "[1, 2, 3].fold(-10, |a, x| a + half(id(x) * 4))",
+            "[1, 2, 3].fold(-10, |a, x| a + I64.from_bits(half(id(x) * 4)))",
             "2",
         ),
         (bx, "u64", "let g = |x| half(x); 7", "7"),
@@ -814,12 +823,17 @@ fn a_closure_can_call_a_generic_function() {
         // -9 gives -7, and -7 gives -6.
         (bx, "i64", "let k = -3; twice(-9, |x| half(x) + k)", "-6"),
         // What the closure returns has a sign, because its argument has one.
-        (bx, "i64", "let g = |x, y| x + y; half(g(1, -7))", "-3"),
+        (
+            bx,
+            "i64",
+            "let g = |x, y| I64.from_bits(x) + y; half(g(1, -7))",
+            "-3",
+        ),
         (bx, "i64", "let g = |x| -1 + x; half(g(-6))", "-3"),
         (
             bx,
             "i64",
-            "let g = |x| if x > 3 { x } else { -1 }; let a = id(g(2)); a / 2 - 3",
+            "let g = |x| if x > 3 { I64.from_bits(x) } else { -1 }; let a = id(g(2)); a / 2 - 3",
             "-3",
         ),
         // h(-2) = g(g(-2)) - 100 = g(2) - 100 = -94
@@ -832,14 +846,14 @@ fn a_closure_can_call_a_generic_function() {
         (
             bx,
             "i64",
-            "let v = [1, 2, 3]; let g = |x| v.fold(0, |a, b| a + b * x); half(g(-3))",
+            "let v = [1, 2, 3]; let g = |x| v.fold(0, |a, b| a + I64.from_bits(b) * x); half(g(-3))",
             "-9",
         ),
         // half(-4) + half(-8) + half(-12) = -12
         (
             bx,
             "i64",
-            "let v = [1, 2, 3]; let g = |x| v.map(|b| half(b * x)).sum(); half(g(-4))",
+            "let v = [1, 2, 3]; let g = |x| v.map(|b| half(I64.from_bits(b) * x)).sum(); half(g(-4))",
             "-6",
         ),
         (
@@ -859,6 +873,18 @@ fn a_closure_can_call_a_generic_function() {
         "let g = |x| half(x); let a = ap(9, g); ap(-4, g)",
     ] {
         refused(&program(bx, "i64", body), "TYPE_MISMATCH");
+    }
+    for (body, name) in [
+        ("let g = |x, y| x + y; half(g(1, -7))", "x"),
+        ("let g = |x| if x > 3 { x } else { -1 }; g(2)", "x"),
+        (
+            "let v = [1, 2]; let g = |x| v.fold(0, |a, b| a + b * x); g(-3)",
+            "b",
+        ),
+    ] {
+        let report = refused(&program(bx, "i64", body), "SIGN_MISMATCH");
+        let fix = format!("hint: write `I64.from_bits({name})`");
+        assert!(report.contains(&fix), "{body}\n{report}");
     }
 }
 

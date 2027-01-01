@@ -3,7 +3,7 @@ use crate::support;
 
 use axiom::parser::parse_module;
 use axiom::runtime::{Interpreter, RuntimeFault, Value};
-use engines::{ALL, runs};
+use engines::{ALL, no_check, runs};
 
 const SOURCE: &str = r#"pure module string_checks
 type Name = str;
@@ -714,6 +714,7 @@ fn trim_removes_each_byte_that_to_u64_skips() {
 fn a_buffer_snapshot_survives_intervening_mutation_and_aliased_self_append() {
     let source = r#"module alias_borrow
         fn grow(mut sb: StrBuf) -> u64 { sb.push_str("xy"); sb.len() }
+        fn append(mut alias: StrBuf, text: str) { alias.push_str(text); }
         fn main() -> u64 {
             let mut sb = StrBuf.new();
             sb.push_str("ab");
@@ -723,12 +724,16 @@ fn a_buffer_snapshot_survives_intervening_mutation_and_aliased_self_append() {
 
             let mut big = StrBuf.with_capacity(128);
             big.push_str("ab");
-            let mut alias = big;
-            alias.push_str(big.as_str());
+            append(mut big, big.as_str());
             if big.as_str() != "abab" { return 3; }
             42
         }"#;
     runs(source, ALL, "42");
+    let second_name = source.replace(
+        "append(mut big, big.as_str());",
+        "let mut alias = big; alias.push_str(big.as_str());",
+    );
+    no_check(&second_name, "CONTAINER_ALIAS", "'alias' and 'big'");
 }
 
 #[test]

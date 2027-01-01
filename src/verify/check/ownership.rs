@@ -185,18 +185,31 @@ impl Checker<'_> {
         let Owner::Variable(source, span) = self.owner(value, env) else {
             return;
         };
+        let Some(info) = env.get(source) else {
+            return;
+        };
         // `taint(v)` and the like cannot hold a `take`.
         let movable = matches!(value, Expr::Var(..));
-        let (TypeExpr::Secret(_, plain) | TypeExpr::Tainted(plain)) = self.resolve_alias(ty) else {
-            return self.check_second_name((source, span, movable), ty, (name, mutable), f, env);
+        let [held, ty] = [&info.ty, ty].map(|ty| self.resolve_alias(ty));
+        let (plain, has_label) = match ty {
+            TypeExpr::Secret(_, plain) | TypeExpr::Tainted(plain) => (plain.as_ref().clone(), true),
+            _ => (ty.clone(), false),
         };
-        let plain = plain.clone();
-        self.check_second_name((source, span, movable), &plain, (name, mutable), f, env);
+        // A value with a label has no `clone`.
+        let copied = match (held, has_label) {
+            (TypeExpr::Secret(..) | TypeExpr::Tainted(_), true) => None,
+            (TypeExpr::Secret(..) | TypeExpr::Tainted(_), false) => Some(fmt::format_expr(value)),
+            _ => Some(source.to_string()),
+        };
+        let place = (source, span, movable);
+        self.check_second_name(place, copied, &plain, (name, mutable), f, env);
     }
 
+    /// `copied` is the expression that has a `clone`.
     fn check_second_name(
         &mut self,
         (source, span, movable): (&str, Span, bool),
+        copied: Option<String>,
         ty: &TypeExpr,
         (name, mutable): (&str, bool),
         f: &FnDef,
@@ -222,16 +235,18 @@ impl Checker<'_> {
             if movable && self.is_owned(info) && !is_used_after(&f.body, source, span) {
                 let fix = crate::parser::QuickFix::insert(span, "take ");
                 (format!("move it with `{name} = take {source}`"), Some(fix))
-            } else if self.types.can_clone(ty) {
+            } else if let Some(copied) = copied.filter(|_| self.types.can_clone(ty)) {
                 // Two containers mean the same as one only if nobody changes either.
-                let fix = (!mutable && !info.mutable)
+                let fix = (!mutable && !info.mutable && copied == source)
                     .then(|| crate::parser::QuickFix::insert(at_end, ".clone()"));
-                (format!("copy it with `{source}.clone()`"), fix)
+                (format!("copy it with `{copied}.clone()`"), fix)
             } else {
-                (
-                    format!("use '{source}' itself, because its elements cannot be copied"),
-                    None,
-                )
+                let reason = match self.types.can_clone(ty) {
+                    true => "a value with a label",
+                    false => "its elements",
+                };
+                let advice = format!("use '{source}' itself, because {reason} cannot be copied");
+                (advice, None)
             };
         self.error_with_fix("CONTAINER_ALIAS", &f.name, span, message, vec![advice], fix);
     }
@@ -376,8 +391,76 @@ impl Checker<'_> {
         if let Some(tail) = &blk.tail {
             self.leave_branch(tail, &ty, "from this block", f, env);
             self.check_outlives_block(tail, &ty, first, f, env);
+            self.check_closure_outlives(tail, &ty, (first, None), f, env);
         }
         ty
+    }
+
+    /// Whether `ty` is a closure or has one in it. A field cannot have the type of a closure, so the
+    /// name of a type shows each one.
+    fn holds_closure(ty: &TypeExpr) -> bool {
+        closure_sig(ty).is_some() || ty.display().contains("__Closure<")
+    }
+
+    /// Refuses a closure in `value` if it can use a resource that ends with the code around `value`.
+    /// That code is a block, which owns its variables from `first` on, or an arm of the `match` of
+    /// `matched`.
+    pub(super) fn check_closure_outlives(
+        &mut self,
+        value: &Expr,
+        ty: &TypeExpr,
+        (first, matched): (usize, Option<&Expr>),
+        f: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
+        // A pattern only names a part of the matched value, which ends with the `match` if it is new.
+        let is_new = matched.is_some_and(|value| matches!(self.owner(value, env), Owner::Nobody));
+        if !Self::holds_closure(ty) || (matched.is_some() && !is_new) {
+            return;
+        }
+        let (place, advice) = match matched {
+            Some(_) => (
+                "match arm",
+                "give the matched value a name before the `match`",
+            ),
+            None => ("block", "declare it before the block"),
+        };
+        let mut names = BTreeSet::new();
+        collect_free_vars_expr(value, &BTreeSet::new(), &mut names);
+        let used = names.iter().filter_map(|name| {
+            let name = name.strip_prefix("fn:").unwrap_or(name);
+            env.get_key_value(name)
+        });
+        let mut left: Vec<_> = used
+            .map(|(name, info)| (name.clone(), info.clone()))
+            .collect();
+        while let Some((name, info)) = left.pop() {
+            if info.binding_id < first {
+                continue;
+            }
+            if let Some(code) = self.closure_code.get(&info.binding_id) {
+                let inner = code.env.iter();
+                left.extend(inner.map(|(name, info)| (name.clone(), info.clone())));
+            } else if Self::holds_closure(&info.ty) {
+                // One of several closures: it can use each resource of the block.
+                let others = env.iter().filter(|(_, other)| {
+                    !Self::holds_closure(&other.ty)
+                        && !self.moves.moved.contains_key(&other.binding_id)
+                });
+                left.extend(others.map(|(name, info)| (name.clone(), info.clone())));
+            } else if (is_new || self.is_owned(&info)) && self.reaches_resource(&info.ty) {
+                self.error(
+                    "MVS_BORROW_ESCAPE_RETURN",
+                    &f.name,
+                    value.span(),
+                    format!(
+                        "cannot give a closure that can use '{name}' from this {place}, where '{name}' ends"
+                    ),
+                    vec![advice.into()],
+                );
+                break;
+            }
+        }
     }
 
     /// Refuses the element `value` of a container that ends with the block. The variables from

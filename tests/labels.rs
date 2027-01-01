@@ -265,7 +265,11 @@ fn a_labelled_vector_runs_like_a_plain_one() {
             "1",
         ),
         (
-            "fn main() -> u64 { let w = [1, 2]; let t = taint(w); let s = sanitize(t); s.len() }",
+            "fn main() -> u64 { let w = [1, 2]; let t = taint(w.clone()); let s = sanitize(t).clone(); s.len() }",
+            "2",
+        ),
+        (
+            "fn g(t: Tainted<Vec<u64>>) -> u64 { sanitize(t).len() } fn main() -> u64 { let w = [1, 2]; g(taint(w)) }",
             "2",
         ),
         (
@@ -275,6 +279,24 @@ fn a_labelled_vector_runs_like_a_plain_one() {
         ),
     ] {
         runs(items, ENGINES, value);
+    }
+    // A label does not hide a second name. A value with a label has no `clone`.
+    for (code, hint) in [
+        (
+            "let w = [1, 2]; let t = taint(w);",
+            "copy it with `w.clone()`",
+        ),
+        (
+            "let t = taint([1, 2]); let s = sanitize(t);",
+            "copy it with `sanitize(t).clone()`",
+        ),
+        (
+            "let t = taint([1, 2]); let u = t; sanitize(t).len();",
+            "use 't' itself, because a value with a label cannot be copied",
+        ),
+    ] {
+        let out = engines::refused(&format!("fn main() {{ {code} }}"), "CONTAINER_ALIAS");
+        assert!(out.contains(hint), "{code}\n{out}");
     }
 }
 
