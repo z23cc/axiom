@@ -193,7 +193,7 @@ fn main() -> u64 {
 }
 "#;
     check(body, Err("overflow"));
-    check(&body.replace(" + b.get", " +% b.get"), Ok("0"));
+    check(&body.replace(" + b[", " +% b["), Ok("0"));
 }
 
 #[test]

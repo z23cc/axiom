@@ -210,7 +210,7 @@ fn a_closure_takes_its_arguments_in_the_types_of_its_place() {
         fn g2(g: fn(i64, u64) -> i64) -> i64 { g(5, 6) }";
     for (body, value) in [
         ("gg(|a| a - 7)", "-2"),
-        ("gv(|v| v.get(0) / 2)", "-3"),
+        ("gv(|v| v[0] / 2)", "-3"),
         ("gr(|a| I64.from_bits(a))", "-6"),
         ("g2(|a, b| a - 7)", "-2"),
         ("let c: i64 = 7; gg(|a| a - c)", "-2"),

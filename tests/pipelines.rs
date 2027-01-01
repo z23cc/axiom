@@ -733,7 +733,7 @@ fn a_pipeline_does_not_see_what_the_loop_changes() {
             ),
             (
                 "let mut v = [10, 20, 30]; let mut w = take v; let mut s = 0;
-                 for x in w.map(|x| x + 1) { w[1] = 999; w[2] = 999; s = s + x; }
+                 for x in w.map(|x| x + 1) { w[1] = 999; w[2] = 999; s += x; }
                  s",
                 63,
             ),

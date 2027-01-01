@@ -53,7 +53,7 @@ fn a_program_that_is_nested_too_deep_is_refused() {
         (["match 1 { ", "(_, ", "_", ")", " => 1 }"], 2004),
         (["let f = ", "|x| ", "1", "", "; 7"], 2005),
         // Interpolation errors point at the offending parenthesis in the original source.
-        (["Str.len(f\"{", "(", "7", ")", "}\")"], 509),
+        (["f\"{", "(", "7", ")", "}\".len()"], 509),
     ] {
         let source = nested(20_000, shape);
         for command in ["check", "run"] {
@@ -88,7 +88,7 @@ fn a_program_of_400_levels_has_its_value() {
             "7",
         ),
         (["let v = [0, 2, 1]; ", "v[", "1", "]", ""], "1"),
-        (["Str.len(f\"{", "(", "789", ")", "}\")"], "3"),
+        (["f\"{", "(", "789", ")", "}\".len()"], "3"),
     ] {
         runs(&nested(400, shape), ENGINES, value);
     }
@@ -99,10 +99,7 @@ fn a_program_of_400_levels_has_its_value() {
 fn a_long_program_is_not_a_deep_one() {
     for (shape, value) in [
         (["let mut s = 0; ", "s = f(s) + 1; ", "s", "", ""], "600"),
-        (
-            ["let mut v = [1]; ", "v[0] = v[0] + 1; ", "v[0]", "", ""],
-            "601",
-        ),
+        (["let mut v = [1]; ", "v[0] += 1; ", "v[0]", "", ""], "601"),
         (
             [
                 "let mut p = new P { a: 1 }; ",
@@ -114,11 +111,11 @@ fn a_long_program_is_not_a_deep_one() {
             "601",
         ),
         (
-            ["let mut s = 0; ", "if s < 5 { s = s + 1; } ", "s", "", ""],
+            ["let mut s = 0; ", "if s < 5 { s += 1; } ", "s", "", ""],
             "5",
         ),
         (["let v = [", "f(1), ", "1", "", "]; v.len()"], "601"),
-        (["Str.len(f\"", "{f(1)}", "", "", "\")"], "600"),
+        (["f\"", "{f(1)}", "", "", "\".len()"], "600"),
     ] {
         runs(&nested(600, shape), &ENGINES[..1], value);
     }

@@ -639,7 +639,7 @@ fn texts_count_for_the_arena_that_has_them() {
          fn main() -> u64 uses { Mem } {
              let before = Arena.freed_bytes();
              arena {
-                 let parts = f\"{\\\"hello \\\"}world\".split(\" \");
+                 let parts = Str.concat(\"hello \", \"world\").split(\" \");
                  let n = parts.len();
              }
              Arena.freed_bytes() - before

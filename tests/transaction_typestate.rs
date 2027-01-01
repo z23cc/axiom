@@ -141,8 +141,8 @@ fn a_taken_ticket_must_be_consumed_on_every_path() {
         "if flag { let entry = admit(take ticket); } else {} 0",
         "if flag {} else { let entry = admit(take ticket); } 0",
         "if flag { let entry = admit(take ticket); } 0",
-        "match flag { true => admit(take ticket).seat, false => 0 }",
-        "match flag { true => 0, false => admit(take ticket).seat }",
+        "match (flag, 1) { (true, _) => admit(take ticket).seat, _ => 0 }",
+        "match (flag, 1) { (true, _) => 0, _ => admit(take ticket).seat }",
         "if flag { return 0; } admit(take ticket).seat",
         "if flag { return admit(take ticket).seat; } 0",
         "if flag { return 0; } else { return admit(take ticket).seat; }",
@@ -161,7 +161,7 @@ fn each_path_can_consume_a_different_alias_of_a_taken_ticket() {
     for body in [
         "if flag { admit(take ticket).seat } else { admit(take copy).seat }",
         "if flag { let entry = admit(take copy); } else { let entry = admit(take ticket); } 0",
-        "match flag { true => admit(take copy).seat, false => admit(take ticket).seat }",
+        "if flag { admit(take copy).seat } else { admit(take ticket).seat }",
         "if flag { return admit(take copy).seat; } admit(take ticket).seat",
     ] {
         let source = format!(

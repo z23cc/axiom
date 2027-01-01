@@ -167,7 +167,10 @@ fn a_row_ends_the_borrow_when_the_row_itself_changes() {
     let named = "let mut row = m.get(1); let r = row[0];";
     for (body, cause) in [
         ("let r = m.get(1)[0]; m.remove(1);", "m.remove"),
-        (&format!("{named} row[0] = make(5);") as &str, "row.set"),
+        (
+            &format!("{named} row[0] = make(5);") as &str,
+            "row[...] = ...",
+        ),
         (&format!("{named} m.get(1).set(0, make(5));"), "set"),
         (&format!("{named} put_row(mut m);"), "put_row"),
         (&format!("{named} m.remove(1); row = [];"), "row = ..."),
@@ -232,7 +235,7 @@ fn a_closure_still_changes_the_container_that_its_variable_had() {
     // An element can have a name of its own next to its place in the map.
     ends(
         ROWS,
-        "let mut row = m.get(1); let g = || row[0] = make(5);
+        "let mut row = m.get(1); let g = || row.set(0, make(5));
         row = [];
         let r = m.get(1)[0];
         g();
@@ -275,9 +278,9 @@ fn a_closure_cannot_take_a_resource_out_of_the_block_that_drops_it() {
             let own = make(7); let h = if m.len() == 1 { || own.id } else { || 1 }; h
         } else { || 0 }; g()",
         "let v = if true { let own = make(7); [|| own.id] } else { [|| 0] };
-         let g = v.get(0); g()",
+         let g = v[0]; g()",
         "let v = if true { let own = make(7); let w = [|| own.id]; w } else { [|| 0] };
-         let g = v.get(0); g()",
+         let g = v[0]; g()",
     ] {
         let report = refused(&program(MAP, body), "MVS_BORROW_ESCAPE_RETURN");
         assert!(
@@ -457,14 +460,14 @@ fn handled_code_cannot_read_an_element_after_an_arm_dropped_it() {
     // The closure has the row that the map still has, so the arm changes no name that the handled
     // code uses.
     let setup = &format!(
-        "{ROWS} let mut row = m.get(1); let g = || row[0] = make(5); row = [];
+        "{ROWS} let mut row = m.get(1); let g = || row.set(0, make(5)); row = [];
         let r = m.get(1)[0];"
     );
     let with = "with Ask { get(k) => if true { g(); 1 } else { 0 }, put(k) => 0 }";
     let handle = |body: &str| format!("handle {body} {with}");
     ends(setup, &handle("Ask.get(1) + read(r)"), "r", "row.set");
     ends(setup, &handle("late(r)"), "r", "row.set");
-    let element = &handle("late(m.get(1).get(0))");
+    let element = &handle("late(m.get(1)[0])");
     ends(setup, element, "m.get(1).get(0)", "row.set");
     let closure = format!("let f = || Ask.get(1) + read(r); {}", handle("f()"));
     ends(setup, &closure, "f", "row.set");
@@ -523,7 +526,7 @@ fn a_while_condition_keeps_a_borrow_that_no_later_turn_reads() {
 #[test]
 fn a_par_for_does_not_move_an_element_read_before_it() {
     let setup = "let mut v = [make(1), make(2)]; let d = v[0];";
-    let turns = "par_for i in 0..2 { v[i] = make(i + 5); }";
+    let turns = "par_for i in 0..2 { v.set(i, make(i + 5)); }";
     let source = program(setup, &format!("let n = read(d); {turns} n"));
     for args in ALL {
         let (out, _) = cli(&source, args, 0);

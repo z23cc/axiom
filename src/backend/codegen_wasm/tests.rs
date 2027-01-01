@@ -430,7 +430,8 @@ fn test_str_map_and_rich_str() -> u64 {
         res.exported_fns,
         ["test_u64_map", "test_str_map_and_rich_str"]
     );
-    assert_eq!(res.ssa_compiled_fns, 2);
+    // With the two library functions of `parse_u64` and `unwrap_or`.
+    assert_eq!(res.ssa_compiled_fns, 4);
 
     if std::process::Command::new("node")
         .arg("--version")

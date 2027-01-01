@@ -438,8 +438,8 @@ fn an_operator_cannot_follow_the_value_of_an_if_or_match() {
         ("let x = if c { 5 } else { 6 } - 1; x", 4, 5),
         ("match n { 3 => if c { 5 } else { 6 } - 1, _ => 0 }", 4, 5),
         ("match n { 3 => 5, _ => 6 } + 1", 6, 6),
-        ("(match c { true => 5, _ => 6 }) - 1", 4, 5),
-        ("let x = match c { true => 5, _ => 6 } - 1; x", 4, 5),
+        ("(match n { 3 => 5, _ => 6 }) - 1", 4, 4),
+        ("let x = match n { 3 => 5, _ => 6 } - 1; x", 4, 4),
         // The `if` has no value.
         ("if c { v.push(1) } [1, 2].len()", 2, 2),
     ];

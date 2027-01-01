@@ -628,14 +628,10 @@ fn check_vec_element_sign(setup: &str, expected: i128) {
             }}"
         )
     };
-    let half = "v.get(0) / 2";
+    let half = "v[0] / 2";
     if expected == 0 {
         let source = format!("module m\n{}", program(half));
-        no_check(
-            &source,
-            "SIGN_MISMATCH",
-            "`(v.get(0) / 2)` has the type u64",
-        );
+        no_check(&source, "SIGN_MISMATCH", "`(v[0] / 2)` has the type u64");
         check_all(&program(&format!("I64.from_bits({half})")), expected);
     } else {
         check_all(&program(half), expected);
@@ -832,8 +828,8 @@ fn mixed_integer_joins_are_signed_in_either_order() {
     for expr in [
         "if c { A } else { b }",
         "if c { b } else { A }",
-        "match c { true => A, false => b, }",
-        "match c { true => b, false => A, }",
+        "match a { 0 => A, _ => b, }",
+        "match a { 1 => b, _ => A, }",
     ] {
         let signature = "fn f(c: bool, a: u64, b: i64) -> u64";
         let main = "fn main() -> u64 { f(true, 0, 0) + f(false, 0, 0) }";
@@ -1146,12 +1142,12 @@ fn smt_wraps_signed_elements_stored_in_unsigned_vectors() {
         (
             "fn f(mut v: Vec<u64>, x: i64, a: u64, b: u64) -> u64
                  requires { x < 0, v.len() == 2 } {
-                 v[0] = x; let y = v[0]; a - b
+                 v.set(0, x); let y = v[0]; a - b
              }",
             "fn f(mut v: Vec<u64>, x: i64, a: u64, b: u64) -> u64
                  requires { x == -1, v.len() == 2, a >= b }
                  ensures |r| { v[0] == 18446744073709551615, r == a - b } {
-                 v[0] = x; let y = v[0]; a - b
+                 v.set(0, x); let y = v[0]; a - b
              }",
         ),
         (

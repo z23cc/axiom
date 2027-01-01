@@ -60,7 +60,7 @@ fn printing_tuple_patterns_preserves_wildcards_mutability_and_user_bindings() {
         ("let (_, mut y): (u64, u64) = p; y += 3; y", "5"),
         ("let (_, _) = p; 7", "7"),
         ("let own_tuple = 40; let (x, _) = p; own_tuple + x", "41"),
-        ("let tuple2_0 = p; let x = tuple2_0._1; x", "2"),
+        ("let tuple2_0 = p; let x = tuple2_0.1; x", "2"),
     ] {
         let body = body.replace("own_tuple", "__tup_0");
         let source = format!(
