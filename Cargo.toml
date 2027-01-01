@@ -40,6 +40,17 @@ tempfile = { version = "3", default-features = false }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[profile.dev]
+# Match `[profile.test]` so `cargo build` and `cargo test` share one `libaxiom` build
+# instead of compiling the 200k-line crate twice and archiving ~460 MB of debuginfo.
+debug = 0
+
+[profile.dev.build-override]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.test]
 debug = 0
 

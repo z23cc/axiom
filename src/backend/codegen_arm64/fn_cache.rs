@@ -53,7 +53,7 @@ impl Mode {
 /// The file name carries the compiler build, so new codegen never meets old code. The code in the
 /// file runs, so without a private place there is no file.
 pub fn fn_cache_disk_path() -> Option<PathBuf> {
-    let name = concat!("axiom_a64_fn_cache_", env!("AXIOM_BUILD_ID"), ".bin");
+    let name = format!("axiom_a64_fn_cache_{}.bin", crate::build_id());
     Some(own_folder().ok()?.join(name))
 }
 

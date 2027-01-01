@@ -371,7 +371,7 @@ fn g(x: bool, s: Secret<owner, bool>) -> bool { x }";
         let report = replay(&dir, &manifest, true, None);
         assert_eq!(report["module"], "m");
         assert_eq!(report["manifest_compiler"], "fixture");
-        assert_eq!(report["replay_compiler"], env!("AXIOM_BUILD_ID"));
+        assert_eq!(report["replay_compiler"], axiom::build_id());
         assert_eq!(report["obligations"], 2);
         fs::write(dir.join("1.alethe"), "changed").unwrap();
         replay(&dir, &manifest, true, Some("digest mismatch for 1.alethe"));

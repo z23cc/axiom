@@ -34,11 +34,16 @@ fn main() {
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=runtime");
     println!("cargo:rerun-if-env-changed=AXIOM_BUNDLE_LINUX_X86_64");
-    // Identifies the compiler by its sources. Caches on disk carry it, so results from an older
-    // compiler are never reused and nobody has to remember to bump a version.
-    println!("cargo:rustc-env=AXIOM_BUILD_ID={:016x}", hash_tree("src"));
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+    // Identifies the compiler by its sources. Written to a file included by one leaf module
+    // (`src/build_id.rs`) instead of `cargo:rustc-env` so an edit to `src/` does not change the
+    // compiler environment or force recompilation of unrelated modules and integration tests.
+    let build_id = format!("{:016x}", hash_tree("src"));
+    let build_id_path = out_dir.join("build_id.txt");
+    if fs::read_to_string(&build_id_path).ok().as_deref() != Some(build_id.as_str()) {
+        fs::write(&build_id_path, &build_id).expect("record the build id");
+    }
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let mac = target_os == "macos";
     if mac {

@@ -269,7 +269,7 @@ fn replay(
         report["source_checked"] = json!(true);
         report["module"] = json!(m.module);
         report["manifest_compiler"] = json!(m.compiler);
-        report["replay_compiler"] = json!(env!("AXIOM_BUILD_ID"));
+        report["replay_compiler"] = json!(crate::build_id());
     }
     Ok(report)
 }
@@ -351,7 +351,7 @@ pub(super) fn run(cmd: &str, path: &Path, args: &[String]) -> Result<Value, Stri
     if let Some(dir) = dir {
         let manifest = Manifest {
             format: FORMAT.into(),
-            compiler: env!("AXIOM_BUILD_ID").into(),
+            compiler: crate::build_id().into(),
             sources: source_digests(&ws),
             module: ws.entry_module,
             function: name.into(),

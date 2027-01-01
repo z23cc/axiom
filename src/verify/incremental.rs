@@ -75,7 +75,9 @@ const SPARE_PROOFS: usize = 1024;
 
 /// First line of the cache file. A proof is only as good as the checker that made it, so a
 /// file from another compiler build is ignored and replaced.
-const PROOF_CACHE_HEADER: &str = concat!("axiom-proof-cache\t", env!("AXIOM_BUILD_ID"));
+fn proof_cache_header() -> String {
+    format!("axiom-proof-cache\t{}", crate::build_id())
+}
 
 /// Second line of the cache file. A file that this user's compiler did not write, or wrote with
 /// another solver, is ignored and replaced, too.
@@ -217,8 +219,9 @@ impl IncrementalDb {
         let mut db = Self::new();
         let cache_file = root_dir.join(".axiom").join(PROOF_CACHE_FILE);
         if let Ok(mut text) = fs::read_to_string(cache_file) {
+            let header = proof_cache_header();
             let Some(rest) = text
-                .strip_prefix(PROOF_CACHE_HEADER)
+                .strip_prefix(header.as_str())
                 .and_then(|s| s.strip_prefix('\n'))
             else {
                 return db;
@@ -228,7 +231,7 @@ impl IncrementalDb {
             };
             let seal = seal.to_owned();
             // Restore the signed payload in place, retaining the header newline.
-            let start = PROOF_CACHE_HEADER.len() + 1;
+            let start = header.len() + 1;
             text.replace_range(start..start + seal.len() + 1, "");
             if proof_cache_seal(&text).as_deref() != Some(seal.as_str()) {
                 return db;
@@ -285,7 +288,7 @@ impl IncrementalDb {
     pub fn save_to_dir(&self, root_dir: &Path) -> Result<(), String> {
         let dir = root_dir.join(".axiom");
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let mut entries = format!("{PROOF_CACHE_HEADER}\n");
+        let mut entries = format!("{}\n", proof_cache_header());
         let start = entries.len();
         for (key, entry) in self.proof_cache.iter() {
             let name = &key.0;
