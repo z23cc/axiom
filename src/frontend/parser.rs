@@ -45,9 +45,10 @@ pub(crate) fn parse_with_tokens(src: &str) -> Result<(Module, Vec<Token>), Parse
     let mut tokens = Vec::with_capacity(parser.tokens.len() + parser.split_tokens.len());
     let mut splits = parser.split_tokens.into_iter().peekable();
     for (i, token) in parser.tokens.into_iter().enumerate() {
-        if let Some((_, mut first)) = splits.next_if(|(at, _)| *at == i) {
+        // `>>=` can be three tokens.
+        while let Some((_, mut first)) = splits.next_if(|(at, _)| *at == i) {
             first.kind = TokenKind::Gt;
-            first.span.end = token.span.start;
+            first.span.end = first.span.start + 1;
             tokens.push(first);
         }
         tokens.push(token);

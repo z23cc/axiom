@@ -139,10 +139,10 @@ fn a_compound_assignment_keeps_the_faults_and_the_proof_of_its_operator() {
 
 #[test]
 fn a_type_can_end_right_before_the_sign_of_an_assignment() {
-    engines::agree(
-        "module m fn main() -> u64 { let v: Vec<Vec<u64>>= [[1, 2]]; v.len() }",
-        1,
-    );
+    let spaced = "module m\nfn main() -> u64 { let v: Vec<Vec<u64>> = [[1, 2]]; v.len() }\n";
+    let source = spaced.replace("> =", ">=");
+    engines::agree(&source, 1);
+    assert_eq!(axiom::fmt::format_source(&source).unwrap(), spaced);
 }
 
 #[test]
