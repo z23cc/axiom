@@ -108,7 +108,7 @@ reject_llvm pop 'fn bad(v: Vec<u64>) { v.pop(); }' \
 reject_llvm alias_mut 'fn bad(v: Vec<u64>) { let mut w = v; w.push(1); }' \
     3 'copy of a container' MVS_IMMUTABLE_BORROW_AS_MUT
 reject_llvm escape 'fn bad(v: Vec<u64>) -> Vec<u64> { v }' \
-    2 'may not be the type' MVS_BORROW_ESCAPE_RETURN
+    3 'cannot return the borrowed vector' MVS_BORROW_ESCAPE_RETURN
 
 # Rust also permits a plain alias.
 reject_llvm alias_read 'fn read(v: Vec<u64>) -> u64 { let w = v; w.len() }' \

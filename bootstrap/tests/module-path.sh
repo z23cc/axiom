@@ -131,6 +131,6 @@ fn nearby() -> u64 { 42 }' > "$dir/app/transport.ax"
     reject "$dir/gateway.ax" 'standard library' 'standard library'
 
     accept examples/ledger/edge.ax 5
-    subset examples/reactor/echo.ax 2 "echo:[0-9]+:[0-9]+: expected \`=>\`, found \`as\`"
+    subset examples/reactor/echo.ax 2 "reactor:[0-9]+:[0-9]+: external function"
     echo "PASS $mode module lookup for ledger and reactor"
 done
