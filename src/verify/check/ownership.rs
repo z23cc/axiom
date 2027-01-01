@@ -410,13 +410,20 @@ impl Checker<'_> {
             if let Some(code) = self.closure_code.get(&info.binding_id) {
                 let inner = code.env.iter();
                 left.extend(inner.map(|(name, info)| (name.clone(), info.clone())));
-            } else if self.is_owned(&info) && self.type_needs_drop(&info.ty) {
+            } else if closure_sig(&info.ty).is_some() {
+                // One of several closures: it can use each resource of the block.
+                let others = env.iter().filter(|(_, other)| {
+                    closure_sig(&other.ty).is_none()
+                        && !self.moves.moved.contains_key(&other.binding_id)
+                });
+                left.extend(others.map(|(name, info)| (name.clone(), info.clone())));
+            } else if self.is_owned(&info) && self.reaches_resource(&info.ty) {
                 self.error(
                     "MVS_BORROW_ESCAPE_RETURN",
                     &f.name,
                     value.span(),
                     format!(
-                        "cannot give a closure that uses '{name}' from this block, where '{name}' ends"
+                        "cannot give a closure that can use '{name}' from this block, where '{name}' ends"
                     ),
                     vec![format!("declare '{name}' before the block")],
                 );
