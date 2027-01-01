@@ -132,8 +132,8 @@ u8_overflow:let mut h = new H { b: [1] }; h.b[0] = b; h.b[0]
 AX
 fault 101 'division by zero' 'div_by_zero: ' 'U64.from_bits(lo % (one + 1))'
 fault 102 'index 9 out of bounds (len=1)' 'index 9 out of bounds (len=1)' 'let mut v: Vec<u8> = [1]; v[9] += b; v[0]'
-fault 102 'assertion failed' 'assert' 'if "abc".find_byte(b + 97, 0).is_some() { 1 } else { 0 }'
-fault 102 'assertion failed' 'assert' 'if Str.find_byte("abc", b + 97, 0) < 0 { 1 } else { 0 }'
+fault 102 'assertion failed' 'assertion failed' 'if "abc".find_byte(b + 97, 0).is_some() { 1 } else { 0 }'
+fault 102 'assertion failed' 'assertion failed' 'if Str.find_byte("abc", b + 97, 0) < 0 { 1 } else { 0 }'
 
 # reject EXIT MESSAGE RUST BODY
 reject() {
