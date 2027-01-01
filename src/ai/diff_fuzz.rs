@@ -445,7 +445,7 @@ fn gen_nested_struct_mut(rng: &mut Rng, idx: usize) -> String {
                  i += 1;\n\
              }}\n\
              let bonus: i64 = if o.inner.b > 3.0 {{ 17 }} else {{ -11 }};\n\
-             acc + o.inner.a + bonus + (o.tag % 97)\n\
+             acc + o.inner.a + bonus + I64.from_bits(o.tag % 97)\n\
          }}\n"
     )
 }

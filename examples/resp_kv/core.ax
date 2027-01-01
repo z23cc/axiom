@@ -430,7 +430,7 @@ impl Kv {
         while i < end {
             let b = self.heap.get(i);
             if b < 48 || b > 57 { return Option<i64>.None; }
-            let digit: i64 = b - 48;
+            let digit = I64.from_bits(b - 48);
             if n < -922337203685477580 || (n == -922337203685477580 && digit > 8) {
                 return Option<i64>.None;
             }

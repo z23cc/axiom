@@ -83,8 +83,7 @@ if [ -n "${AXIOM:-}" ]; then
     for name in $invalid; do
         expect 1 'requires violated' "$AXIOM" run "$out/$name.ax"
     done
-    # Rust permits a read-only alias. The bootstrap subset rejects the copy.
-    expect 0 '=> 5$' "$AXIOM" run "$out/alias.ax"
+    expect 2 'CONTAINER_ALIAS' "$AXIOM" check "$out/alias.ax"
 fi
 
 clang -O0 -ffunction-sections -c runtime/axiom_core.c -o "$out/core.o"
