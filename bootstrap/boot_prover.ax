@@ -309,6 +309,12 @@ fn declare_place(version: str, id: u64, place: u64)
 {
     if AstNodes[place].kind != 8 {
         declare_const(version, id, AstNodes[place].ty);
+        if AstNodes[place].kind == 7 {
+            // A column needs 8 bytes for each row, the same limit as in with_capacity.
+            Out.str("(assert (<= ");
+            smt_slot(version, id);
+            Out.str(" 1152921504606846975))\n");
+        }
         return;
     }
     Out.str("(declare-const ");
@@ -2054,7 +2060,9 @@ fn smt_declarations(fi: u64)
     Guards.clear();
     let _g0 = Guards.insert(0, true, 0);
     Out.reset();
-    Out.str("(set-option :timeout 10000)\n(set-logic ALL)\n");
+    // The time only ends a query that hangs. What counts is the work, so that the answer does not
+    // depend on how busy the machine is. No proof of the examples and tests needs a tenth of it.
+    Out.str("(set-option :timeout 600000)\n(set-option :rlimit 50000000)\n(set-logic ALL)\n");
     smt_record_sorts();
     // Passing the vector itself in smt_contract binds both observations to the same input.
     if uses_vectors(fi) {
@@ -3013,7 +3021,8 @@ fn solve_formula(fi: u64, probe: u64) -> u64
     smt_header(fi);
     smt_proven_orders(fi);
     if probe != 0 {
-        Out.str("(set-option :timeout 1000)\n");
+        // Most candidates have no proof, so each of them gets less work. Twice what any proof needs.
+        Out.str("(set-option :rlimit 10000000)\n");
         Guards[0].node_id = probe;
     }
     Out.str("(assert (not ");
