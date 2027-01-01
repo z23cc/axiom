@@ -177,7 +177,9 @@ impl Checker<'_> {
                                 );
                             }
                             let moved = self.moves.moved.get(&info.binding_id);
-                            let gets_new_value = self.is_container_ty(&info.ty) && !info.linear;
+                            let is_buffer = matches!(self.resolve_alias(&info.ty), TypeExpr::Named(n) if n == "StrBuf");
+                            let gets_new_value = (is_buffer || self.is_container_ty(&info.ty))
+                                && !self.is_linear_type(&info.ty);
                             if info.moved && moved.is_none_or(|m| m.direct) && !gets_new_value {
                                 self.error(
                                     "AFFINE_USE_AFTER_MOVE",
