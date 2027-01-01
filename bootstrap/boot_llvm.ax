@@ -1745,6 +1745,45 @@ fn emit_ret(value: u64, live: u64)
     Out.str("\n");
 }
 
+// `continue` goes to the step, not to the condition. The step cannot overflow,
+// because the variable is less than the end.
+fn emit_for(nid: u64, live: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let slot = AstNodes[nid].e;
+    let from = emit_expr(AstNodes[nid].a);
+    let to = emit_expr(AstNodes[nid].c);
+    emit_store_slot(slot, 2, from);
+    let l_cond = new_label();
+    let l_body = new_label();
+    let l_step = new_label();
+    let l_end = new_label();
+    emit_br(l_cond);
+    emit_label(l_cond);
+    let now = emit_load_slot(slot, 2);
+    let more = new_tmp();
+    if AstNodes[nid].ty == 7 {
+        Out.str("icmp slt i64 ");
+    } else {
+        Out.str("icmp ult i64 ");
+    }
+    emit_tmp(now);
+    Out.str(", ");
+    emit_tmp(to);
+    Out.str("\n");
+    emit_branch_i1(more, l_body, l_end);
+    emit_label(l_body);
+    let boundary = CallTmps.len();
+    let _loop = CallTmps.insert(l_step, l_end, 18, live);
+    if !emit_block(AstNodes[nid].b, boundary) {
+        emit_br(l_step);
+    }
+    emit_label(l_step);
+    emit_store_slot(slot, 2, emit_cast("add i64 ", emit_load_slot(slot, 2), ", 1\n"));
+    emit_br(l_cond);
+    emit_label(l_end);
+}
+
 // Returns true if no path falls through to the next instruction.
 fn emit_block(blk: u64, outer: u64) -> bool
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
@@ -1805,6 +1844,8 @@ fn emit_block(blk: u64, outer: u64) -> bool
                 emit_br(l_cond);
             }
             emit_label(l_end);
+        } else if k == 270 {
+            emit_for(nid, live);
         } else if k == 160 || k == 161 {
             emit_cleanup(live, 0, k);
             return true;
