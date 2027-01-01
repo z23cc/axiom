@@ -277,12 +277,28 @@ fn a_closure_cannot_take_a_resource_out_of_the_block_that_drops_it() {
         "let g = if true {
             let own = make(7); let h = if m.len() == 1 { || own.id } else { || 1 }; h
         } else { || 0 }; g()",
+        "let v = if true { let own = make(7); [|| own.id] } else { [|| 0] };
+         let g = v.get(0); g()",
+        "let v = if true { let own = make(7); let w = [|| own.id]; w } else { [|| 0] };
+         let g = v.get(0); g()",
     ] {
         let report = refused(&program(MAP, body), "MVS_BORROW_ESCAPE_RETURN");
         assert!(
             report.contains(
                 "cannot give a closure that can use 'own' from this block, where 'own' ends"
-            ) && report.contains("hint: declare 'own' before the block"),
+            ) && report.contains("hint: declare it before the block"),
+            "{body}\n{report}"
+        );
+    }
+    for body in [
+        "let g = match make(7) { let own => || read(own) }; g()",
+        "let g = match Some(make(7)) { Some(own) => || read(own), None => || 0 }; g()",
+    ] {
+        let report = refused(&program(MAP, body), "MVS_BORROW_ESCAPE_RETURN");
+        assert!(
+            report.contains(
+                "cannot give a closure that can use 'own' from this match arm, where 'own' ends"
+            ) && report.contains("hint: give the matched value a name before the `match`"),
             "{body}\n{report}"
         );
     }
@@ -300,6 +316,11 @@ fn a_closure_cannot_take_a_resource_out_of_the_block_that_drops_it() {
         ),
         (
             "let g = if true { let own = make(7); let n = own.id; || n } else { || 0 }; g()",
+            &["drop 7", "drop 1"],
+            "7",
+        ),
+        (
+            "let r = make(7); let g = match r { let own => || own.id }; g()",
             &["drop 7", "drop 1"],
             "7",
         ),

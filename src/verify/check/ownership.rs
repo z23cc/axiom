@@ -376,24 +376,40 @@ impl Checker<'_> {
         if let Some(tail) = &blk.tail {
             self.leave_branch(tail, &ty, "from this block", f, env);
             self.check_outlives_block(tail, &ty, first, f, env);
-            self.check_closure_outlives_block(tail, &ty, first, f, env);
+            self.check_closure_outlives(tail, &ty, (first, None), f, env);
         }
         ty
     }
 
-    /// Refuses the closure `value` if it uses a resource that is dropped at the end of the block. The
-    /// variables from `first` on belong to the block.
-    fn check_closure_outlives_block(
+    /// Whether `ty` is a closure or has one in it. A field cannot have the type of a closure, so the
+    /// name of a type shows each one.
+    fn holds_closure(ty: &TypeExpr) -> bool {
+        closure_sig(ty).is_some() || ty.display().contains("__Closure<")
+    }
+
+    /// Refuses a closure in `value` if it can use a resource that ends with the code around `value`.
+    /// That code is a block, which owns its variables from `first` on, or an arm of the `match` of
+    /// `matched`.
+    pub(super) fn check_closure_outlives(
         &mut self,
         value: &Expr,
         ty: &TypeExpr,
-        first: usize,
+        (first, matched): (usize, Option<&Expr>),
         f: &FnDef,
         env: &BTreeMap<String, VarInfo>,
     ) {
-        if closure_sig(ty).is_none() {
+        // A pattern only names a part of the matched value, which ends with the `match` if it is new.
+        let is_new = matched.is_some_and(|value| matches!(self.owner(value, env), Owner::Nobody));
+        if !Self::holds_closure(ty) || (matched.is_some() && !is_new) {
             return;
         }
+        let (place, advice) = match matched {
+            Some(_) => (
+                "match arm",
+                "give the matched value a name before the `match`",
+            ),
+            None => ("block", "declare it before the block"),
+        };
         let mut names = BTreeSet::new();
         collect_free_vars_expr(value, &BTreeSet::new(), &mut names);
         let used = names.iter().filter_map(|name| {
@@ -410,24 +426,24 @@ impl Checker<'_> {
             if let Some(code) = self.closure_code.get(&info.binding_id) {
                 let inner = code.env.iter();
                 left.extend(inner.map(|(name, info)| (name.clone(), info.clone())));
-            } else if closure_sig(&info.ty).is_some() {
+            } else if Self::holds_closure(&info.ty) {
                 // One of several closures: it can use each resource of the block.
                 let others = env.iter().filter(|(_, other)| {
-                    closure_sig(&other.ty).is_none()
+                    !Self::holds_closure(&other.ty)
                         && !self.moves.moved.contains_key(&other.binding_id)
                 });
                 left.extend(others.map(|(name, info)| (name.clone(), info.clone())));
-            } else if self.is_owned(&info) && self.reaches_resource(&info.ty) {
+            } else if (is_new || self.is_owned(&info)) && self.reaches_resource(&info.ty) {
                 self.error(
                     "MVS_BORROW_ESCAPE_RETURN",
                     &f.name,
                     value.span(),
                     format!(
-                        "cannot give a closure that can use '{name}' from this block, where '{name}' ends"
+                        "cannot give a closure that can use '{name}' from this {place}, where '{name}' ends"
                     ),
-                    vec![format!("declare '{name}' before the block")],
+                    vec![advice.into()],
                 );
-                return;
+                break;
             }
         }
     }
