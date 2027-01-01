@@ -191,19 +191,12 @@ fn main() -> u64 uses {{ Console }} {{
             r#"let mut sb = StrBuf.new(); sb.push_str(f"{v}"); Console.print(sb.as_str());"#,
         ] {
             let source = program(value, print);
-            for args in &engines::ALL[1..] {
+            for args in engines::ALL {
                 let (exit, out, err) = run(&source, args);
                 let report = format!("{args:?}: {source}\n{exit:?}\nstdout: {out}\nstderr: {err}");
                 assert!(!out.lines().any(|line| line == "ran"), "{report}");
-                match exit {
-                    Some(1) => assert!(
-                        err.contains("line 8: ") && err.contains("has no text"),
-                        "{report}"
-                    ),
-                    // `check` refuses the program before the build.
-                    Some(2) => {}
-                    _ => panic!("{report}"),
-                }
+                assert_eq!(exit, Some(2), "{report}");
+                assert!((out + &err).contains("[NO_TEXT] 8:"), "{report}");
             }
         }
     }
@@ -826,4 +819,85 @@ fn long_interpolation_keeps_every_digit_across_buffer_growth() {
         "ab18446744073709551615".repeat(64)
     );
     runs(&source, ALL, "42");
+}
+
+const SHOWS: &str = r#"module shows
+struct P { a: u64, name: str }
+struct Box<T> { x: T }
+impl<T> Box<T> { fn show(self) -> str { f"{self.x}" } }
+fn show<T>(x: T) -> str { f"<{x}>" }
+fn each<T>(v: Vec<T>, text: fn(T) -> str) -> str {
+    let mut all = "";
+    for x in v { all = f"{all}{text(x)}"; }
+    all
+}
+"#;
+
+#[test]
+fn a_value_without_a_text_is_refused_where_only_a_use_tells_its_type() {
+    for (body, place, advice) in [
+        (
+            r#"let v = [1]; f"k{v.get(0)}""#,
+            "Option<u64>",
+            ".unwrap_or(..)",
+        ),
+        (
+            r#"let v = [1]; let g = |x| f"k{x}"; g(v.get(0))"#,
+            "Option<u64>",
+            ".unwrap_or(..)",
+        ),
+        (
+            r#"let g = |a| |b| f"{a}{b}"; let h = g(Some(1)); h(2)"#,
+            "Option<u64>",
+            "match",
+        ),
+        ("show([1].get(0))", "Option<u64>", ".unwrap_or(..)"),
+        (r#"let k = show("k"); show([1])"#, "Vec", "its parts"),
+        (
+            "(new Box<Option<u64>> { x: Some(1) }).show()",
+            "Option<u64>",
+            "match",
+        ),
+        (
+            r#"each([new P { a: 1, name: "n" }], |p| f"{p}")"#,
+            "P",
+            "its parts",
+        ),
+        (r#"comptime(f"{Some(1)}")"#, "Option<u64>", "match"),
+    ] {
+        let source = format!("{SHOWS}fn main() -> str {{ {body} }}");
+        let (_, out, err) = run(&source, &["check"]);
+        let report = format!("{source}\n{out}{err}");
+        assert_eq!(report.matches("[NO_TEXT]").count(), 1, "{report}");
+        let message = format!("a value of type `{place}");
+        assert!(
+            report.contains(&message) && report.contains(advice),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn a_text_is_written_where_only_a_use_tells_its_type() {
+    let source = format!(
+        r#"{SHOWS}fn id<T>(x: T) -> T {{ x }}
+fn parts<T>(v: Vec<T>, m: Map<u64, T>, b: Box<T>, d: T) -> str {{
+    let g = |x| f"{{x}}";
+    let c = g(d);
+    f"{{v[0]}}{{id(v[0])}}{{v.get(7).unwrap_or(d)}}{{m.get_or(1, d)}}{{b.x}}{{c}}"
+}}
+fn main() -> u64 {{
+    let g = |x| f"<{{x}}>";
+    let (a, b, c, d) = (g("s"), g(2.5), g(true), g(4));
+    let (e, h) = (show(1.5), show("k"));
+    let calls = f"{{a}}{{b}}{{c}}{{d}}{{e}}{{h}}";
+    let name = each([new P {{ a: 1, name: "q" }}], |p| f"{{p.a}}{{p.name}}");
+    let box = (new Box<bool> {{ x: true }}).show();
+    let words = parts(["v"], Map<u64, str>.new(), new Box<str> {{ x: "b" }}, "d");
+    let numbers = parts([1.5], Map<u64, f64>.new(), new Box<f64> {{ x: 2.5 }}, 0.5);
+    let all = f"{{calls}}|{{name}}|{{box}}|{{words}}|{{numbers}}";
+    if all == "<s><2.5><true><4><1.5><k>|1q|true|vvddbd|1.51.50.50.52.50.5" {{ 42 }} else {{ 0 }}
+}}"#
+    );
+    engines::runs(&source, engines::ALL, "42");
 }

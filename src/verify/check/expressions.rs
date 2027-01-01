@@ -6,6 +6,7 @@ mod literals;
 mod methods;
 mod tables;
 use super::maps::KeyUse;
+use crate::opt::generic_types::unlabelled;
 use crate::verify::expr_ty::{TryKind, container_elem_ty, container_method_ty, vec_elem_ty};
 
 // A closure parameter starts out with a guessed u64 type. Resolving its call to a
@@ -60,6 +61,36 @@ impl Checker<'_> {
             self.error("INFO_FLOW_SECRET_LEAK", &f.name, span, message, advice);
         }
         leaks
+    }
+
+    /// Refuses to write a value of type `ty`, if such a value has no text.
+    fn refuse_no_text(&mut self, ty: &TypeExpr, f: &FnDef, span: Span) {
+        let plain = unlabelled(self.resolve_alias(ty));
+        let plain = self.resolve_alias(&plain);
+        // The copies of a generic function show whether its `T` has a text.
+        let is_param = matches!(plain, TypeExpr::Named(n) if self.active_type_params.contains(n));
+        // An expression with an error has the type `unit`.
+        let is_reported = plain == &TypeExpr::Unit && !self.diagnostics.is_empty();
+        if plain.has_text() || is_param || is_reported {
+            return;
+        }
+        let advice = match self
+            .enum_of(plain)
+            .and_then(|name| name.split(['<', '$']).next())
+        {
+            Some("Option" | "Result") => {
+                "write the value in it: give a default with `.unwrap_or(..)`, or use `match`"
+            }
+            Some(_) => "use `match` to choose the text of each variant",
+            None => "write its parts, which are numbers, `bool` or `str`",
+        };
+        let what = match plain {
+            TypeExpr::Typestate(name, _) => format!("a value of type `{name}`"),
+            _ if closure_sig(plain).is_some() => "a closure".into(),
+            _ => format!("a value of type `{}`", plain.display()),
+        };
+        let message = format!("{what} has no text");
+        self.error("NO_TEXT", &f.name, span, message, vec![advice.into()]);
     }
 
     /// How to get a value without a label from one of type `ty`.
@@ -1252,7 +1283,9 @@ impl Checker<'_> {
                 for p in parts {
                     if let FormatPart::Expr(pe) = p {
                         let pty = self.check_expr(pe, f, active_tier, env, None, in_contract);
-                        self.refuse_secret(&pty, "into a format string", f, *span);
+                        if !self.refuse_secret(&pty, "into a format string", f, *span) {
+                            self.refuse_no_text(&pty, f, pe.span());
+                        }
                         if self.types.has_tainted(&pty) {
                             any_tainted = true;
                         }

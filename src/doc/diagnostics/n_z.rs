@@ -2,6 +2,11 @@ use super::Entry;
 
 pub(super) const ENTRIES: &[Entry] = &[
     Entry::new(
+        "NO_TEXT",
+        "An f-string or `Console.print` gets a value without a text, such as an `Option`, an enum, a struct, a vector or a map.",
+        "Write the parts of the value, which are numbers, `bool` or `str`. For an `Option` give a default with `.unwrap_or(..)` or use `match`.",
+    ),
+    Entry::new(
         "OLD_OF_LOCAL",
         "An expression in `old(...)` uses a local that did not exist at function entry.",
         "Refer to an entry parameter or table, or save the local's earlier value separately.",
