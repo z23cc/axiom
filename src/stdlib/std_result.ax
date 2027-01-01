@@ -300,7 +300,8 @@ pub fn __axiom_strbuf_clone<C>(items: C) -> StrBuf {
     copy
 }
 
-/// Implements `Str.find_byte_opt`. Searches from `start` inclusive and returns the first matching byte offset or `None`.
+/// Implements `find_byte`. Searches from `start` inclusive and returns the first matching byte offset or `None`.
+/// A target above 255 is no byte and stops the program.
 ///
 /// ```axiom
 /// let comma = 44;
@@ -308,10 +309,6 @@ pub fn __axiom_strbuf_clone<C>(items: C) -> StrBuf {
 /// assert("a,b,c".find_byte(comma, 4).is_none());
 /// ```
 pub fn __axiom_str_find_byte_opt(text: str, target: u64, start: u64) -> Option<u64> {
-    // `Str.find_byte` only looks at the low 8 bits of the target.
-    if target > 255 {
-        return None;
-    }
     let at = Str.find_byte(text, target, start);
     if at < 0 {
         return None;

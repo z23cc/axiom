@@ -62,6 +62,30 @@ pub(crate) fn is_text_call(e: &Expr) -> bool {
     }
 }
 
+/// What an operation of `Str` demands of one argument.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Demand {
+    /// Argument `.0` is a text that is not empty.
+    Pattern(usize),
+    /// Argument `.0` is a byte.
+    Byte(usize),
+}
+
+/// The demand of `Str.<name>`. The text is argument 0, also of the method.
+pub(crate) fn demand(name: &str) -> Option<Demand> {
+    Some(match name {
+        "split" | "replace" => Demand::Pattern(1),
+        "find_byte" => Demand::Byte(1),
+        _ => return None,
+    })
+}
+
+/// Whether `e` is an operation of `Str` that demands something of an argument.
+pub(crate) fn is_demanding(e: &Expr) -> bool {
+    matches!(e, Expr::MethodCall { receiver, method, .. }
+        if receiver == "Str" && demand(method).is_some())
+}
+
 /// The function of `std_result` that a text method of the name `method` needs.
 pub(crate) fn helper_of(method: &str) -> Option<&'static str> {
     match target(method)? {
@@ -71,6 +95,41 @@ pub(crate) fn helper_of(method: &str) -> Option<&'static str> {
 }
 
 impl Desugar<'_> {
+    /// Reports an argument of the operation `name` of `Str` that is written out and wrong.
+    fn check_literal(&mut self, name: &str, args: &[CallArg]) {
+        let Some(demand) = demand(name) else { return };
+        let (Demand::Pattern(nth) | Demand::Byte(nth)) = demand;
+        match (demand, args.get(nth).map(|arg| &arg.expr)) {
+            (Demand::Pattern(_), Some(Expr::StrLit(text, span))) if text.is_empty() => self.error(
+                "EMPTY_PATTERN",
+                *span,
+                format!("`{name}` needs a text that is not empty"),
+                "give the text to look for".into(),
+            ),
+            (Demand::Byte(_), Some(Expr::IntLit(n, span))) if !(0..=255).contains(n) => self.error(
+                "BYTE_RANGE",
+                *span,
+                format!("a byte is 0 to 255, found {n}"),
+                "give the value of one byte, such as 44 for a comma".into(),
+            ),
+            _ => {}
+        }
+    }
+
+    /// `check_literal` for the call `e`, if it is an operation of `Str` as the program wrote it.
+    pub(super) fn check_text_operation(&mut self, e: &Expr) {
+        if let Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } = e
+            && receiver == "Str"
+        {
+            self.check_literal(method, args);
+        }
+    }
+
     /// Replaces the method call `e` if its receiver, which has the type `receiver`, is a text or a
     /// list of texts. The result is the type of the call.
     pub(super) fn text_call(
@@ -122,6 +181,11 @@ impl Desugar<'_> {
             _ => unreachable!(),
         };
         rest.insert(0, CallArg::read(object));
+        match found {
+            Target::Op(_, name) => self.check_literal(name, &rest),
+            Target::Helper("find_byte_opt") => self.check_literal("find_byte", &rest),
+            Target::Helper(_) => {}
+        }
         *e = match (found, callee) {
             (Target::Op(module, name), _) => Expr::MethodCall {
                 receiver: module.into(),

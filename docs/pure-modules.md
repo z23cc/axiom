@@ -135,16 +135,17 @@ An index counts bytes. A range is a start and an exclusive end.
 | `s.len()` | The length in bytes |
 | `s.byte_at(i)` | The byte. An `i` that is not before the end is a runtime fault, and a proof needs `i < s.len()`. |
 | `s.byte_at_or(i, d)` | The byte, or `d` behind the end |
-| `s.slice(a, b)` | A copy of the range, cut off at the end of `s` |
+| `s.slice(a, b)` | A copy of the range, cut off at the end of `s`. It can cut a character of more than one byte in two. |
 | `s.slice_eq(a, b, t)` | Whether the range is `t`, without a copy. `false` for a range that is not in `s`. |
 | `s.slices_eq(a, b, c, d)` | Whether two ranges of `s` are the same |
 | `s.contains(t)`, `s.starts_with(t)`, `s.ends_with(t)` | `bool` |
-| `s.find_byte(b, from)` | The index as an `Option<u64>` |
+| `s.find_byte(b, from)` | The index as an `Option<u64>`. A `b` above 255 is an error, or a runtime fault if it is not a literal. |
 | `s.count_byte(b)` | The number of bytes `b` |
 | `s.parse_u64()`, `s.parse_u64_at(i)` | The number as an `Option<u64>` |
-| `s.replace(t, u)`, `s.trim_ascii()` | A new `str` |
+| `s.replace(t, u)` | A new `str`. An empty `t` is an error, or a runtime fault if it is not a literal. |
+| `s.trim_ascii()` | A new `str` |
 | `s.to_ascii_lowercase()`, `s.to_ascii_uppercase()` | A new `str` |
-| `s.split(t)`, `parts.join(t)` | A `Vec<str>`, and the text of one |
+| `s.split(t)`, `parts.join(t)` | A `Vec<str>`, and the text of one. An empty `t` of `split` is as in `replace`. |
 
 ## Values that may be absent
 

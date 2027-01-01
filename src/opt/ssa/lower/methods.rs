@@ -1,6 +1,7 @@
 //! Full-SSA builtin/stdlib method & instance method lowering.
 
 use super::*;
+use crate::opt::shorthand::{Demand, demand};
 use crate::verify::builtins::TEXT;
 use crate::verify::expr_ty::{
     converts_to_elem, only_counts, vec_elem_arg, vec_elem_ty, word_vec_elem, wrong_elem_in_closure,
@@ -41,6 +42,38 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         span: Span,
     ) -> ValueId {
         self.emit_rt(callee, args, TypeExpr::Bool, span)
+    }
+
+    /// Stops the program if an argument of an operation of `Str` is wrong.
+    fn require_argument(
+        &mut self,
+        demand: Demand,
+        args: &[CallArg],
+        values: &[ValueId],
+        span: Span,
+    ) {
+        let (Demand::Pattern(nth) | Demand::Byte(nth)) = demand;
+        // An optimization can write out more values than the program.
+        match &args[nth].expr {
+            Expr::StrLit(text, _) if !text.is_empty() => return,
+            Expr::IntLit(0..=255, _) => return,
+            _ => {}
+        }
+        let (op, value, limit) = match demand {
+            Demand::Pattern(_) => {
+                let text = &[values[nth]];
+                let len = self.emit_rt("axiom_str_len", text, TypeExpr::U64, span);
+                (BinOp::Gt, len, 0)
+            }
+            Demand::Byte(_) => {
+                let byte = self.coerce(values[nth], &TypeExpr::U64, span);
+                (BinOp::Le, byte, 255)
+            }
+        };
+        let limit = self.emit_ty(TypeExpr::U64, SsaOp::ConstInt(limit), span);
+        let cond = self.binary(&TypeExpr::Bool, op, value, limit, span);
+        let fault = Fault::Assertion;
+        self.emit_ty(TypeExpr::Unit, SsaOp::Assert { cond, fault }, span);
     }
 
     /// An operation of `TEXT`. The runtime takes a start and a length. If the end is before the
@@ -423,6 +456,10 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         let mut eval_args = Vec::with_capacity(args.len());
         for a in args {
             eval_args.push(self.lower_expr(&a.expr, env)?);
+        }
+
+        if let Some(demand) = demand(method).filter(|_| receiver == "Str") {
+            self.require_argument(demand, args, &eval_args, span);
         }
 
         // Static runtime methods

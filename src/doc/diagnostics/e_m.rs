@@ -12,6 +12,11 @@ pub(super) const ENTRIES: &[Entry] = &[
         "Declare the container with the destination type from the start, or populate a new one element by element.",
     ),
     Entry::new(
+        "EMPTY_PATTERN",
+        "`split` or `replace` looks for an empty text, which is at every place.",
+        "Give a text that is not empty.",
+    ),
+    Entry::new(
         "EMPTY_RANGE_PATTERN",
         "The range pattern matches no values.",
         "Put the smaller endpoint first, or use `..=` to match equal endpoints.",

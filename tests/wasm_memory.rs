@@ -201,7 +201,7 @@ fn a_text_made_from_the_text_of_a_buffer_stays_as_it_is() {
         fn spoil(mut b: StrBuf) { b.clear(); b.push_str("zzzzz"); }
         fn replaced(n: u64) -> u64 {
             let mut b = filled();
-            let none = b.as_str().replace("", "x");
+            let none = b.as_str().replace("zz", "x");
             let long = b.as_str().replace("longer than it", "x");
             let missing = b.as_str().replace("q", "x");
             let found = b.as_str().replace("a", "x");

@@ -318,7 +318,7 @@ fn a_buffer_snapshot_is_independent_of_its_buffer() {
         ),
         (
             "fn text() -> str {
-                 let mut b = StrBuf.new(); b.push_str(\"kept\"); b.as_str().replace(\"\", \"q\")
+                 let mut b = StrBuf.new(); b.push_str(\"kept\"); b.as_str().replace(\"x\", \"q\")
              }",
             "let s = text(); reuse(); if s == \"kept\" { 42 } else { 0 }",
         ),
@@ -470,10 +470,6 @@ fn a_text_keeps_bytes_that_are_not_utf_8() {
             97255128,
         ),
         ("let s = of(255, 128); bytes(f\"<{s}>\")", 60255128062),
-        (
-            "let p = \"é\".split(\"\"); bytes(p[0]) * 1000 + bytes(p[1])",
-            195169,
-        ),
         ("bytes(\"aé\".replace(\"é\".slice(0, 1), \"x\"))", 97120169),
         ("bytes(of(255, 65).to_ascii_lowercase())", 255097),
         ("yes(\"é\".contains(\"é\".slice(1, 2)))", 1),

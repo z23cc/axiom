@@ -1033,6 +1033,9 @@ fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
                 out.insert(format!(".{helper}"));
             }
         }
+        if shorthand::is_demanding(e) {
+            out.insert(NEEDS_DESUGAR.into());
+        }
         if let Some(method) = option_read(method) {
             need_enum("Option", out);
             out.insert(NEEDS_DESUGAR.into());
