@@ -49,6 +49,7 @@ pub(crate) fn stamp_stdlib_origin(m: &mut Module, mod_name: &str, trusted_extern
     for item in &mut m.items {
         match item {
             Item::Struct(s) => s.origin_module = origin.clone(),
+            Item::TypeAlias(t) => t.origin_module = origin.clone(),
             Item::Fn(f) => {
                 f.origin_module = origin.clone();
                 if mod_name == "std_result" && f.name == "__axiom_vec_pop" {
@@ -150,7 +151,7 @@ pub(crate) fn without_linked(mut m: Module) -> Module {
     m
 }
 
-/// The library module that `item` comes from. An enum and an alias do not know theirs.
+/// The library module that `item` comes from. An enum does not know its module, and an alias stays.
 fn library_module(item: &Item) -> Option<&str> {
     let origin = match item {
         Item::Struct(s) => &s.origin_module,
