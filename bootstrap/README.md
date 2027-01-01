@@ -29,10 +29,25 @@ reproducibility for this input. It cannot establish semantic equivalence.
 
 Start at `axiomc_self.ax` for argument handling and the order of passes.
 `boot_state` holds the compiler tables and `boot_subset` lists the supported
-language features. The loader, lexer and parser populate the tables. The
+language features. The loader, lexer and parser populate the tables.
+`find_item` in `boot_names` decides which declaration a name means. The
 checker and prover validate them before the LLVM, Wasm, ARM64 or x86_64
 backend runs. The direct binary emitters share `boot_binary`. Errors go
 through `boot_diagnostics`.
+
+Tokens, nodes and types have numbers written by hand. `build_words`,
+`build_symbols`, `build_constructs`, `build_types` and `type_name` register
+them. `check.sh` starts with `numbers.awk`, which reads the sources and refuses
+a number with two registrations, a node or token number without one, and a
+comparison with a number that an earlier branch has already taken. It does not
+see a number that is computed or that arrives in a parameter.
+
+```sh
+awk -f bootstrap/numbers.awk bootstrap/boot_*.ax
+```
+
+The cleanup stack of the LLVM backend (`CallTmps`) has its own column `entry`
+for what an entry is. Its type code only selects the function that releases it.
 
 To check the current source against an independent Rust build, run the
 following after rebuilding the bootstrap compiler. This compares the IR
@@ -84,8 +99,9 @@ order with a gap at the element that the inner loop moves. This proves that the
 insertion sort in `examples/quantifiers/ordered_sort.ax` returns a sorted
 vector of the same length. Contracts can count elements with
 `v.filter(|x| p).count()` in `ensures` and `invariant`. The predicate compares
-the element with literals and scalar parameters. Each write states how it
-changes the count, so the verifier can show that a sort loses no element. It
+the element with literals and scalar parameters. A count is at most the length of
+the vector, and a length is at most 2^60 - 1, the limit of the runtime. Each
+write states how it changes the count, so the verifier can show that a sort loses no element. It
 proves `examples/quantifiers/permutation_sort.ax` and
 `examples/stable_indices/argsort.ax` without invariants in the source. Loops with
 `break` or `continue` have no proof.
@@ -104,12 +120,17 @@ are evaluated left to right and released in reverse order after the call.
 The backend supports `contains` and rejects escaping borrows and mutation
 through a borrowed parameter.
 
-A module can use its own items and those of the modules it imports directly.
-Imports are not transitive, but values keep their fields and methods where
-their type cannot be named. Library modules such as `std_json`, which the Rust
-compiler links by name, need no import. The header of a file names its module,
-and the name in the `import` can differ. Two modules cannot define the same
-name yet, and `import a::b` and `as` are unsupported.
+A module has one item for each name, whatever its kind. A name means the item
+of its own module, or else the visible one of the modules it imports directly.
+If two imports have it, write `module::name`. The prefix is the path of the
+import, its last part or the alias of `import a::b as c`, or the name in the
+header of the file, which can differ from the one in the `import`. Different
+modules can define the same names. Only the later ones then get a suffix such as
+`.m2` in the output, where the number is that of the module. Imports are not
+transitive, but values keep their fields and methods where their type cannot be
+named. Library modules such as `std_json`, which the Rust compiler links by
+name, need no import. `pub` and `priv` have no meaning for tables, traits and
+typestates yet, and `pub` in front of them is refused.
 
 Modules with explicit `pub` exports restrict which declarations importers can
 use. Fields and methods marked `priv` can only be accessed within the declaring module.
@@ -151,7 +172,11 @@ that would let a string escape its arena. Recursive layouts are rejected. Ordina
 value. Bind a returned struct to a local variable before reading its fields.
 The prover supports nested records with `u64` leaves and optional record
 fields, including the ledger's `Option<Event>`.
-Signed proofs cover checked `i64` addition, subtraction, multiplication and comparisons of like types.
+Signed proofs cover `i64` arithmetic, negation and comparisons of like types.
+Division rounds toward zero, and a remainder has the sign of the dividend, as in
+the compiled program. The verifier proves that a divisor is not zero and that
+each result fits. So it refuses `I64.MIN / -1` and `-I64.MIN`, which wrap when
+the program runs. Operations that mix `i64` and `u64` values have no proof.
 LLVM stores optional records inline and supports exhaustive `Some` and
 `None` matches. Loop exits via `break` and `continue` release local vectors
 and close arenas up to the innermost loop boundary.

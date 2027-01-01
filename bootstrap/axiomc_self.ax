@@ -5,6 +5,7 @@ import boot_subset;
 import boot_diagnostics;
 import boot_loader;
 import boot_lexer;
+import boot_names;
 import boot_parser;
 import boot_checker;
 import boot_prover;
@@ -37,7 +38,7 @@ import boot_x86_64;
 // ============================================================================
 
 fn compile(mode: str, in_path: str, out_path: str)
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, Io, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, Io, Out, Console }
 {
     State.clear();
     let _s = State.insert("", 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false);
@@ -107,7 +108,7 @@ fn is_mode(mode: str, name: str) -> bool {
 }
 
 fn main() -> u64
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, Io, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, Io, Out, Console }
 {
     let args = Io.argc();
     let first = Io.arg(1);

@@ -25,7 +25,7 @@ fn add_token(kind: u64, start: u64, end: u64, value: u64)
     uses { State, LoadedMods, Tokens, Io, Out, Console }
 {
     let tok = Tokens.len();
-    let _t = Tokens.insert(kind, start, end - start, value, 0, false);
+    let _t = Tokens.insert(kind, start, end - start, value, 0, false, 0, 0, 0);
     if kind == 98 {
         refuse_name(tok, "", " is not in the self-hosted subset");
     }

@@ -276,6 +276,27 @@ fn wasm_checked(op: u64)
     put(11);
 }
 
+fn is_exported(fi: u64) -> bool
+    uses { Tokens, Fns }
+{
+    Fns[fi].generic_def == 0 && Tokens[Fns[fi].name_tok].twin == 0
+}
+
+fn put_export(fi: u64)
+    uses { State, Tokens, Fns, CodeBytes }
+{
+    let start = Tokens[Fns[fi].name_tok].start;
+    let len = Tokens[Fns[fi].name_tok].len;
+    put_uleb(len);
+    let mut i: u64 = 0;
+    while i < len {
+        put(Str.byte_at(State[0].text, start + i));
+        i += 1;
+    }
+    put(0);
+    put_uleb(fi);
+}
+
 fn emit_wasm_binary() -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, FnOffsets, CodeBytes, Io, Out, Console }
 {
@@ -320,24 +341,22 @@ fn emit_wasm_binary() -> u64
     put_uleb(fn_count);
     flush_wasm_section(3);
 
-    // Instances are appended after the source functions and have no unique source export name.
+    // Export names are unique. A generic instance and a function whose name an earlier module
+    // has too have none.
     let mut exported: u64 = 0;
-    while exported < fn_count && Fns[exported].generic_def == 0 {
-        exported += 1;
+    fi = 0;
+    while fi < fn_count {
+        if is_exported(fi) {
+            exported += 1;
+        }
+        fi += 1;
     }
     put_uleb(exported);
     fi = 0;
-    while fi < exported {
-        let start = Tokens[Fns[fi].name_tok].start;
-        let len = Tokens[Fns[fi].name_tok].len;
-        put_uleb(len);
-        let mut i: u64 = 0;
-        while i < len {
-            put(Str.byte_at(State[0].text, start + i));
-            i += 1;
+    while fi < fn_count {
+        if is_exported(fi) {
+            put_export(fi);
         }
-        put(0);
-        put_uleb(fi);
         fi += 1;
     }
     flush_wasm_section(7);

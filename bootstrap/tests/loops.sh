@@ -249,7 +249,6 @@ if [ -n "${AXIOM:-}" ]; then
 fi
 
 # Each variant breaks one fact of a program with a proof. The edit must change the text.
-# With a fifth argument, only this prover rejects it.
 refute() {
     name=$1
     sed "$3" "$out/$2.ax" > "$out/$name.ax"
@@ -259,7 +258,7 @@ refute() {
     fi
     expect 5 "$4" "$compiler" --llvm "$out/$name.ax" "$out/$name.ll"
     test ! -e "$out/$name.ll"
-    if [ -n "${AXIOM:-}" ] && [ "$#" -eq 4 ]; then
+    if [ -n "${AXIOM:-}" ]; then
         cp "$out/$name.ax" "$out/rust/$name.ax"
         "$AXIOM" infer-specs "$out/rust/$name.ax" --write > "$out/log" 2>&1 || true
         status=0
@@ -280,8 +279,10 @@ proves "$out/lower_only.ax" 1
 lower='UNPROVEN `lower`: the inferred loop invariants do not imply it'
 refute direction lower_only 's/if v.get(mid) < key/if v.get(mid) > key/' "$lower"
 refute inclusive lower_only 's/if v.get(mid) < key/if v.get(mid) <= key/' "$lower"
-# Rust knows that no vector is long enough for this sum to overflow.
-refute mid_overflow lower_only 's|lo + (hi - lo) / 2|(lo + hi) / 2|' "$lower" stricter
+# No vector is long enough for the sum of two positions to overflow.
+sed 's|lo + (hi - lo) / 2|(lo + hi) / 2|' "$out/lower_only.ax" > "$out/mid_sum.ax"
+grep -Fq '(lo + hi) / 2' "$out/mid_sum.ax"
+proves "$out/mid_sum.ax" 1
 refute mid_end lower_only 's|lo + (hi - lo) / 2|hi|' "$lower"
 refute stuck_low lower_only 's/lo = mid + 1/lo = mid/' "$lower"
 refute skips lower_only 's/hi = mid;/hi = mid - 1;/' "$lower"
@@ -384,7 +385,7 @@ expect 3 'in a contract or range query' "$compiler" --verify-only "$out/measured
 
 # The limit of a proof is work and not time, so a busy machine gives the same answers.
 busy=
-trap 'kill $busy 2>/dev/null; rm -rf "$out"' 0
+trap 'kill $busy 2>/dev/null || :; rm -rf "$out"' 0
 for _ in $(seq $(($(getconf _NPROCESSORS_ONLN) * 3))); do
     while :; do :; done &
     busy="$busy $!"

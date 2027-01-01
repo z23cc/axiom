@@ -16,7 +16,7 @@ import boot_state;
 //   75 &, 76 ^, 77 <<, 78 >>, 80 enum, 90 @gpu, 91 @server, 92 typestate, 93 take,
 //   94 audit, 95 declassify, 96 break, 97 continue, 99 the end, 182 durable, 200 old, 201 decreases,
 //   240 @client, 241 reactive, 242..245 f-string: its start, { and } of a hole, its end,
-//   270 in, 271 .., 272 test
+//   270 in, 271 .., 272 test, 273 :: (join_names makes one name of `a::b`)
 fn build_words()
     uses { Words }
 {
@@ -84,7 +84,7 @@ fn build_symbols()
     symbol("-=", 52);
     symbol("&&", 70);
     symbol("||", 71);
-    symbol("::", 98);
+    symbol("::", 273);
     symbol("..", 271);
     symbol("=>", 48);
     symbol("+%", 72);
@@ -236,8 +236,8 @@ fn build_methods()
     method("StrBuf", "as_str without a copy", "", 4, "", 1, "axiom_strbuf_borrow_str");
 }
 
-// Each kind of syntax node with the backends that compile it, and if the prover has a meaning for
-// it. The parser makes no other kind. Fields of a node (`tok` is its place in the source):
+// Each kind of syntax node with the backends that compile it. `meaning` in boot_prover has the kinds
+// that the prover knows. The parser makes no other kind. Fields of a node (`tok` is its place in the source):
 //    1 integer a=value                        9 bool a=0|1
 //    2 variable e=slot                        3 operator a=token kind b,c=operands
 //   32 negate a=operand                     33 wrapping or bitwise operator, fields as for 3
@@ -328,95 +328,96 @@ fn build_methods()
 fn build_constructs()
     uses { Constructs, Io, Console }
 {
-    construct(1, "an integer", true, true, true, true, true);
-    construct(9, "a bool", true, true, true, true, true);
-    construct(2, "a variable", true, true, true, true, true);
-    construct(3, "an operator", true, true, true, true, true);
-    construct(32, "unary `-` (i64)", true, false, false, false, false);
-    construct(33, "a wrapping or bitwise operator", true, false, false, false, false);
-    construct(4, "a call", true, true, true, true, true);
-    construct(5, "a string", true, false, false, false, false);
-    construct(6, "`!`", true, true, true, true, true);
-    construct(24, "`comptime`", true, true, true, true, true);
-    construct(25, "an `if` expression", true, true, true, true, true);
-    construct(7, "a method call", true, false, false, false, false);
-    construct(70, "a `gpu_apply` kernel", true, false, false, false, false);
-    construct(71, "a named callback", true, false, false, false, false);
-    construct(72, "a callback invocation", true, false, false, false, false);
-    construct(100, "a Vec parameter length", true, false, false, false, true);
-    construct(101, "a Vec parameter read", true, false, false, false, true);
-    construct(110, "a Range.all query", true, false, false, false, true);
-    construct(111, "a Range.any query", true, false, false, false, true);
-    construct(112, "a Vec parameter contains query", true, false, false, false, true);
-    construct(113, "a Vec parameter index", true, false, false, false, true);
-    construct(8, "a table column", true, false, false, false, false);
-    construct(21, "a vector", true, false, false, false, false);
-    construct(22, "an index", true, false, false, false, false);
-    construct(10, "`let`", true, true, true, true, true);
-    construct(11, "an assignment", true, true, true, true, true);
-    construct(12, "`return`", true, true, true, true, true);
-    construct(13, "`if`", true, true, true, true, true);
-    construct(14, "`while`", true, true, true, true, true);
-    construct(160, "`break`", true, false, false, false, false);
-    construct(161, "`continue`", true, false, false, false, false);
-    construct(15, "an expression", true, true, true, true, true);
-    construct(16, "an assignment to a table column", true, false, false, false, false);
-    construct(17, "`arena`", true, false, false, false, false);
-    construct(20, "a block", true, true, true, true, true);
-    construct(30, "a table", true, false, false, false, false);
-    construct(31, "an `impl`", true, false, false, false, false);
-    construct(40, "a struct", true, false, false, false, false);
-    construct(41, "a struct literal", true, false, false, false, true);
-    construct(42, "a struct field initializer", true, false, false, false, true);
-    construct(43, "a struct field", true, false, false, false, true);
-    construct(180, "a container constructor", true, false, false, false, false);
-    construct(181, "a method of a container field", true, false, false, false, false);
-    construct(150, "Option.None", true, false, false, false, true);
-    construct(151, "Option.Some", true, false, false, false, true);
-    construct(152, "an Option match", true, false, false, false, true);
-    construct(190, "Result.Ok", true, false, false, false, true);
-    construct(191, "Result.Err", true, false, false, false, true);
-    construct(192, "Result propagation", true, false, false, false, true);
-    construct(193, "a Result match", true, false, false, false, true);
-    construct(194, "a Result match arm", true, false, false, false, true);
-    construct(195, "a propagated struct field", true, false, false, false, true);
-    construct(220, "a test of a Result", true, false, false, false, false);
-    construct(221, "`unwrap_or`", true, false, false, false, false);
-    construct(60, "an enum", true, false, false, false, false);
-    construct(61, "an enum variant", true, false, false, false, false);
-    construct(210, "a `match`", true, false, false, false, false);
-    construct(211, "a match arm", true, false, false, false, false);
-    construct(212, "a match pattern", true, false, false, false, false);
-    construct(213, "a method of an Option", true, false, false, false, false);
-    construct(214, "`U64.from_bits`", true, false, false, false, false);
-    construct(215, "an enum variant with fields", true, false, false, false, false);
-    construct(120, "a typestate", true, false, false, false, true);
-    construct(121, "a typestate state", true, false, false, false, true);
-    construct(122, "a typestate constructor", true, false, false, false, true);
-    construct(123, "a typestate field", true, false, false, false, true);
-    construct(124, "`take`", true, false, false, false, true);
-    construct(125, "a typestate payload", true, false, false, false, true);
-    construct(126, "a typestate payload field", true, false, false, false, true);
-    construct(250, "`take` of a new vector", true, false, false, false, true);
-    construct(251, "a `mut` argument", true, false, false, false, false);
-    construct(252, "a count of elements", true, false, false, false, true);
-    construct(253, "a Vec<u64> write", true, false, false, false, true);
-    construct(254, "a Vec<u64> push", true, false, false, false, true);
-    construct(127, "`audit declassify`", true, false, false, false, false);
-    construct(170, "an external function", true, false, false, false, false);
-    construct(171, "an external call", true, false, false, false, false);
-    construct(173, "`AuditLog.record`", true, false, false, false, false);
-    construct(175, "`sanitize`", true, false, false, false, false);
-    construct(176, "a durable table declaration", true, true, true, true, false);
-    construct(200, "`old`", true, false, false, false, true);
-    construct(240, "`secret`", true, false, false, false, false);
-    construct(241, "a union of states", true, false, false, false, true);
-    construct(242, "an f-string", true, false, false, false, false);
-    construct(243, "a match of states", false, false, false, false, false);
-    construct(244, "a `@server` block", true, false, false, false, false);
-    construct(64, "a generic function", true, true, true, true, true);
-    construct(270, "`for`", true, false, false, false, false);
-    construct(271, "a test", true, true, true, true, true);
+    construct(0, "no node", false, false, false, false);
+    construct(1, "an integer", true, true, true, true);
+    construct(9, "a bool", true, true, true, true);
+    construct(2, "a variable", true, true, true, true);
+    construct(3, "an operator", true, true, true, true);
+    construct(32, "unary `-` (i64)", true, false, false, false);
+    construct(33, "a wrapping or bitwise operator", true, false, false, false);
+    construct(4, "a call", true, true, true, true);
+    construct(5, "a string", true, false, false, false);
+    construct(6, "`!`", true, true, true, true);
+    construct(24, "`comptime`", true, true, true, true);
+    construct(25, "an `if` expression", true, true, true, true);
+    construct(7, "a method call", true, false, false, false);
+    construct(70, "a `gpu_apply` kernel", true, false, false, false);
+    construct(71, "a named callback", true, false, false, false);
+    construct(72, "a callback invocation", true, false, false, false);
+    construct(100, "a Vec parameter length", true, false, false, false);
+    construct(101, "a Vec parameter read", true, false, false, false);
+    construct(110, "a Range.all query", true, false, false, false);
+    construct(111, "a Range.any query", true, false, false, false);
+    construct(112, "a Vec parameter contains query", true, false, false, false);
+    construct(113, "a Vec parameter index", true, false, false, false);
+    construct(8, "a table column", true, false, false, false);
+    construct(21, "a vector", true, false, false, false);
+    construct(22, "an index", true, false, false, false);
+    construct(10, "`let`", true, true, true, true);
+    construct(11, "an assignment", true, true, true, true);
+    construct(12, "`return`", true, true, true, true);
+    construct(13, "`if`", true, true, true, true);
+    construct(14, "`while`", true, true, true, true);
+    construct(160, "`break`", true, false, false, false);
+    construct(161, "`continue`", true, false, false, false);
+    construct(15, "an expression", true, true, true, true);
+    construct(16, "an assignment to a table column", true, false, false, false);
+    construct(17, "`arena`", true, false, false, false);
+    construct(20, "a block", true, true, true, true);
+    construct(30, "a table", true, false, false, false);
+    construct(31, "an `impl`", true, false, false, false);
+    construct(40, "a struct", true, false, false, false);
+    construct(41, "a struct literal", true, false, false, false);
+    construct(42, "a struct field initializer", true, false, false, false);
+    construct(43, "a struct field", true, false, false, false);
+    construct(180, "a container constructor", true, false, false, false);
+    construct(181, "a method of a container field", true, false, false, false);
+    construct(150, "Option.None", true, false, false, false);
+    construct(151, "Option.Some", true, false, false, false);
+    construct(152, "an Option match", true, false, false, false);
+    construct(190, "Result.Ok", true, false, false, false);
+    construct(191, "Result.Err", true, false, false, false);
+    construct(192, "Result propagation", true, false, false, false);
+    construct(193, "a Result match", true, false, false, false);
+    construct(194, "a Result match arm", true, false, false, false);
+    construct(195, "a propagated struct field", true, false, false, false);
+    construct(220, "a test of a Result", true, false, false, false);
+    construct(221, "`unwrap_or`", true, false, false, false);
+    construct(60, "an enum", true, false, false, false);
+    construct(61, "an enum variant", true, false, false, false);
+    construct(210, "a `match`", true, false, false, false);
+    construct(211, "a match arm", true, false, false, false);
+    construct(212, "a match pattern", true, false, false, false);
+    construct(213, "a method of an Option", true, false, false, false);
+    construct(214, "`U64.from_bits`", true, false, false, false);
+    construct(215, "an enum variant with fields", true, false, false, false);
+    construct(120, "a typestate", true, false, false, false);
+    construct(121, "a typestate state", true, false, false, false);
+    construct(122, "a typestate constructor", true, false, false, false);
+    construct(123, "a typestate field", true, false, false, false);
+    construct(124, "`take`", true, false, false, false);
+    construct(125, "a typestate payload", true, false, false, false);
+    construct(126, "a typestate payload field", true, false, false, false);
+    construct(250, "`take` of a new vector", true, false, false, false);
+    construct(251, "a `mut` argument", true, false, false, false);
+    construct(252, "a count of elements", true, false, false, false);
+    construct(253, "a Vec<u64> write", true, false, false, false);
+    construct(254, "a Vec<u64> push", true, false, false, false);
+    construct(127, "`audit declassify`", true, false, false, false);
+    construct(170, "an external function", true, false, false, false);
+    construct(171, "an external call", true, false, false, false);
+    construct(173, "`AuditLog.record`", true, false, false, false);
+    construct(175, "`sanitize`", true, false, false, false);
+    construct(176, "a durable table declaration", true, true, true, true);
+    construct(200, "`old`", true, false, false, false);
+    construct(240, "`secret`", true, false, false, false);
+    construct(241, "a union of states", true, false, false, false);
+    construct(242, "an f-string", true, false, false, false);
+    construct(243, "a match of states", false, false, false, false);
+    construct(244, "a `@server` block", true, false, false, false);
+    construct(64, "a generic function", true, true, true, true);
+    construct(270, "`for`", true, false, false, false);
+    construct(271, "a test", true, true, true, true);
 }
 
 fn word(text: str, kind: u64)
@@ -437,14 +438,14 @@ fn method(recv: str, name: str, params: str, ret: u64, needs: str, receiver: u64
     let _m = Methods.insert(recv, name, params, ret, needs, receiver, sym, ret);
 }
 
-fn construct(kind: u64, what: str, llvm: bool, wasm: bool, arm64: bool, x86_64: bool, proof: bool)
+fn construct(kind: u64, what: str, llvm: bool, wasm: bool, arm64: bool, x86_64: bool)
     uses { Constructs, Io, Console }
 {
     if construct_of(kind) != Constructs.len() {
         Console.print("[axiomc-self] duplicate construct kind", kind);
         Io.exit(1);
     }
-    let _c = Constructs.insert(kind, what, llvm, wasm, arm64, x86_64, proof);
+    let _c = Constructs.insert(kind, what, llvm, wasm, arm64, x86_64);
 }
 
 fn construct_of(kind: u64) -> u64

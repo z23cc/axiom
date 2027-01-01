@@ -4,6 +4,7 @@ import boot_state;
 import boot_diagnostics;
 import boot_loader;
 import boot_lexer;
+import boot_names;
 
 // ============================================================================
 // SECTION 5: SOA ARENA RECURSIVE-DESCENT PARSER
@@ -828,7 +829,7 @@ fn mark_references(from: u64, to: u64)
         let mut i: u64 = 0;
         while Tokens[t].kind == 20 && i < LibraryItems.len() {
             let name = LibraryItems[i].name;
-            if !LibraryItems[i].used && name != 0 && same_tok(t, name) {
+            if !LibraryItems[i].used && name != 0 && same_name(t, name) {
                 let owner = LibraryItems[i].owner;
                 if owner == 0 {
                     LibraryItems[i].used = !dotted;
@@ -899,7 +900,7 @@ fn link_library(name: str)
             i += 1;
         }
     }
-    // Close the gaps. The freed rows at the end repeat the end of the program.
+    // Close the gaps.
     let mut at = from;
     let mut i = from;
     let mut item: u64 = 0;
@@ -909,63 +910,48 @@ fn link_library(name: str)
         }
         let inside = item < LibraryItems.len() && i >= LibraryItems[item].first;
         if !inside || LibraryItems[item].live {
-            Tokens[at].kind = Tokens[i].kind;
-            Tokens[at].start = Tokens[i].start;
-            Tokens[at].len = Tokens[i].len;
-            Tokens[at].int_val = Tokens[i].int_val;
-            Tokens[at].module_id = Tokens[i].module_id;
-            Tokens[at].exported = Tokens[i].exported;
+            move_token(i, at);
             at += 1;
         }
         i += 1;
     }
-    while at < Tokens.len() {
-        Tokens[at].kind = 99;
-        Tokens[at].len = 0;
-        at += 1;
-    }
+    end_tokens(at);
 }
 
-fn check_export(tok: u64, decl: u64)
-    uses { State, LoadedMods, Tokens, Io, Out, Console }
-{
-    let owner = Tokens[decl].module_id;
-    if !can_use_module(Tokens[tok].module_id, owner) {
-        refuse_name(tok, "", " is from a module that this module does not import");
-    }
-    if owner != Tokens[tok].module_id && LoadedMods[owner].has_exports && !Tokens[decl].exported {
-        refuse_name(tok, "cannot access private symbol ", " outside its defining module");
-    }
-}
-
-fn check_type_export(tok: u64, ty: u64)
-    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
-{
-    if is_struct_type(ty) {
-        check_export(tok, AstNodes[struct_def(ty)].tok);
-    } else if is_enum_type(ty) {
-        check_export(tok, AstNodes[enum_def(ty)].tok);
-    } else if is_state_type(ty) {
-        check_export(tok, AstNodes[state_def(ty)].tok);
-    }
-}
-
+// The type that `tok` means in its module, or 0.
 fn type_code(tok: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Io, Out, Console }
 {
-    let ty = declared_type(tok);
-    check_type_export(tok, ty);
-    ty
+    let builtin = builtin_type(tok);
+    if builtin != 0 {
+        return builtin;
+    }
+    let decl = find_item(tok, 1);
+    if decl == 0 || !is_type_item(decl) {
+        return 0;
+    }
+    Tokens[decl].item
 }
 
-// The type with this name in any module, for conflicts between definitions.
-fn declared_type(tok: u64) -> u64
+fn is_type_item(decl: u64) -> bool
+    uses { Tokens }
+{
+    let kind = item_kind(decl);
+    kind == 29 || kind == 80 || kind == 92
+}
+
+// The rows of Types for the declared types have names only for diagnostics.
+fn builtin_type(tok: u64) -> u64
     uses { State, Tokens, Types }
 {
     let mut i: u64 = 0;
     while i < Types.len() {
+        let ty = Types[i].ty;
+        if is_enum_type(ty) || is_struct_type(ty) || is_state_type(ty) {
+            return 0;
+        }
         if tok_is(tok, Types[i].name) {
-            return Types[i].ty;
+            return ty;
         }
         i += 1;
     }
@@ -981,6 +967,9 @@ fn type_name(ty: u64) -> str
             return Types[i].name;
         }
         i += 1;
+    }
+    if ty == 1 {
+        return "no value";
     }
     if ty == 8 {
         return "a generic type parameter";
@@ -1002,6 +991,9 @@ fn type_name(ty: u64) -> str
     }
     if ty == 16 {
         return "Map<u64, u64>";
+    }
+    if ty == 18 {
+        return "Secret<owner, str>";
     }
     if ty == 19 {
         return "Tainted<i64>";
@@ -1234,28 +1226,17 @@ fn parse_state_type(name: u64) -> u64
     resolve_state(name, state)
 }
 
-// A typestate can name a table before its declaration. The rows of Tables are in the order of the
-// `table` tokens, so the position of the token is the position of the row.
 fn parse_key_type() -> u64
     uses { State, LoadedMods, Tokens, Io, Out, Console }
 {
     let _lt = expect(62, "`<Table>` after `Key`");
     let name = expect(20, "the name of a table");
     let _gt = expect(64, "`>`");
-    let mut row: u64 = 0;
-    let mut i: u64 = 0;
-    while i + 1 < Tokens.len() {
-        if Tokens[i].kind == 12 {
-            if same_tok(i + 1, name) {
-                check_export(name, i + 1);
-                return 100 + 2 * row;
-            }
-            row += 1;
-        }
-        i += 1;
+    let table1 = item_of(name, 12);
+    if table1 == 0 {
+        refuse_name(name, "undefined table ", "");
     }
-    refuse_name(name, "undefined table ", "");
-    0
+    100 + 2 * (table1 - 1)
 }
 
 // secret(...) has the label `owner` in Stage-0, so no value fits a column with another label.
@@ -1302,23 +1283,18 @@ fn parse_signature_type(free_fn: bool) -> u64
     if free_fn && tok_is(tok, "Option") && peek_k() == 62 {
         return resolve_option(parse_option_payload());
     }
-    let mut i: u64 = 0;
-    while i < Types.len() {
-        if tok_is(tok, Types[i].name) {
-            let ty = Types[i].ty;
-            check_type_export(tok, ty);
-            if free_fn && is_state_type(ty) {
-                return parse_state_type(tok);
-            }
-            if !Types[i].in_signature && !(free_fn && (is_enum_type(ty) || is_struct_type(ty) || ty == 17 || ty == handler_type())) {
-                refuse_name(tok, "", " may not be the type of this parameter, result or column in the self-hosted subset");
-            }
-            return ty;
-        }
-        i += 1;
+    let ty = type_code(tok);
+    if ty == 0 {
+        refuse_name(tok, "type ", " is not in the self-hosted subset");
     }
-    refuse_name(tok, "type ", " is not in the self-hosted subset");
-    0
+    if free_fn && is_state_type(ty) {
+        return parse_state_type(tok);
+    }
+    let scalar = (ty >= 2 && ty <= 4) || ty == 7;
+    if !scalar && !(free_fn && (is_enum_type(ty) || is_struct_type(ty) || ty == 17 || ty == handler_type())) {
+        refuse_name(tok, "", " may not be the type of this parameter, result or column in the self-hosted subset");
+    }
+    ty
 }
 
 fn parse_if() -> u64
@@ -1632,19 +1608,6 @@ fn parse_result_match(tok: u64, cond: u64) -> u64
     nid
 }
 
-fn is_state_family(name: u64) -> bool
-    uses { State, Tokens }
-{
-    let mut i: u64 = 0;
-    while i + 1 < Tokens.len() {
-        if Tokens[i].kind == 92 && same_tok(i + 1, name) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 // Arms of `Family.State` or `Family.State as name`. The checker knows the order of the union.
 fn parse_state_match(tok: u64, cond: u64) -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
@@ -1692,7 +1655,8 @@ fn parse_match() -> u64
         if tok_is(first, "Some") || tok_is(first, "None") || (tok_is(first, "Option") && Tokens[first + 1].kind == 62) {
             return parse_option_match(tok, cond);
         }
-        if is_state_family(first) {
+        let decl = find_item(first, 1);
+        if decl != 0 && item_kind(decl) == 92 {
             return parse_state_match(tok, cond);
         }
     }
@@ -1934,6 +1898,14 @@ fn parse_block(fn_ret: u64) -> u64
     new_node(20, lb, head, result, 0)
 }
 
+fn check_type_free(name: u64)
+    uses { State, LoadedMods, Tokens, Types, Io, Out, Console }
+{
+    if builtin_type(name) != 0 {
+        refuse_name(name, "", " is a builtin type");
+    }
+}
+
 // Signatures can name later declarations, including those in imported modules.
 // Reserve enum nodes first so structs do not consume the 80 enum type codes.
 fn register_nominal_types(keyword: u64)
@@ -1943,9 +1915,7 @@ fn register_nominal_types(keyword: u64)
     while i + 1 < Tokens.len() {
         if Tokens[i].kind == keyword && Tokens[i + 1].kind == 20 {
             let name = i + 1;
-            if declared_type(name) != 0 {
-                refuse_name(name, "", " is defined twice");
-            }
+            check_type_free(name);
             let mut ty: u64 = 0;
             if keyword == 80 {
                 ty = 19 + new_node(60, name, 0, 0, 0);
@@ -1955,6 +1925,7 @@ fn register_nominal_types(keyword: u64)
             } else {
                 ty = struct_type(new_node(40, name, 0, 0, 0));
             }
+            Tokens[name].item = ty;
             Out.reset();
             Out.slice(State[0].text, Tokens[name].start, Tokens[name].len);
             let _ty = Types.insert(Out.snapshot(), ty, false);
@@ -1979,10 +1950,9 @@ fn register_typestates()
             let _skip = bump();
         } else {
             let name = expect(20, "a typestate name");
-            if declared_type(name) != 0 {
-                refuse_name(name, "", " is defined twice");
-            }
+            check_type_free(name);
             let family = new_node(120, name, 0, 0, 0);
+            Tokens[name].item = state_type(family);
             Out.reset();
             Out.slice(State[0].text, Tokens[name].start, Tokens[name].len);
             let _ty = Types.insert(Out.snapshot(), state_type(family), false);
@@ -1990,6 +1960,7 @@ fn register_typestates()
             AstNodes[family].a = AstNodes.len();
             while peek_k() != 33 {
                 let state = expect(20, "a state name");
+                check_plain(state);
                 let mut i = AstNodes[family].a;
                 while i < AstNodes.len() {
                     if same_tok(AstNodes[i].tok, state) {
@@ -2039,7 +2010,7 @@ fn parse_enum()
 {
     let _ek = bump();
     let name = expect(20, "the name of an enum");
-    let def = enum_def(type_code(name));
+    let def = enum_def(Tokens[name].item);
     let _lb = expect(32, "`{`");
     AstNodes[def].a = Params.len();
     let mut count: u64 = 0;
@@ -2176,7 +2147,7 @@ fn parse_record(is_durable: bool)
         if count == 0 {
             refuse(name, "a struct without fields is not in the self-hosted subset");
         }
-        let def = struct_def(type_code(name));
+        let def = struct_def(Tokens[name].item);
         AstNodes[def].a = head;
         AstNodes[def].b = count;
         return;
@@ -2198,6 +2169,7 @@ fn parse_record(is_durable: bool)
 fn add_param(name: u64, ty: u64, count: u64)
     uses { State, LoadedMods, Tokens, Params, Io, Out, Console }
 {
+    check_plain(name);
     let id = Params.len();
     let _p = Params.insert(name, false, ty, 0);
     if count > 0 {
@@ -2245,6 +2217,7 @@ fn parse_param_type(self_ty: u64) -> u64
         let _secret = bump();
         let _lt = expect(62, "`<label, u64>` after `Secret`");
         let label = expect(20, "a Secret owner label");
+        check_plain(label);
         let _comma = expect(34, "`,`");
         let inner = expect(20, "`u64`");
         if !tok_is(inner, "u64") {
@@ -2515,6 +2488,7 @@ fn parse_generic(mi: u64, name: u64)
     AstNodes[0].a = def;
     let body = parse_block(ret);
     AstNodes[def].e = body;
+    Tokens[name].item = def;
 }
 
 fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
@@ -2531,6 +2505,7 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
     }
     let _fk = expect(2, "`fn`");
     let name = expect(20, "the name of a function");
+    check_plain(name);
     if eat(62) {
         if is_gpu || self_ty != 0 {
             refuse(name, "generic methods and @gpu functions are not in the self-hosted subset");
@@ -2627,6 +2602,9 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
         }
     }
     let body = parse_block(ret);
+    if self_ty == 0 {
+        Tokens[name].item = Fns.len() + 1;
+    }
     let _f = Fns.insert(name, mi, params, count, body, ret, req_head, ens_head, ens_tok, uses_head, self_ty, impl_id, 0, 0, first_node, AstNodes.len(), 0, is_gpu, 0, 0, seen_req || seen_ens, is_private, receiver);
 }
 
@@ -2636,7 +2614,7 @@ fn parse_test(mi: u64)
     let tk = bump();
     let name = State[0].pos;
     if !eat(22) {
-        let _name = expect(20, "the name of a test");
+        check_plain(expect(20, "the name of a test"));
     }
     let mut other = AstNodes[0].f;
     while other != 0 {
@@ -2660,11 +2638,14 @@ fn parse_trait()
     if tok_is(State[0].pos, "Drop") {
         refuse_name(State[0].pos, "", " is a builtin trait");
     }
-    let _t = Traits.insert(expect(20, "the name of a trait"));
+    let trait_name = expect(20, "the name of a trait");
+    Tokens[trait_name].item = trait_id + 1;
+    let _t = Traits.insert(trait_name);
     let _lb = expect(32, "`{`");
     while peek_k() != 33 {
         let _fk = expect(2, "`fn` or `}`");
         let name = expect(20, "the name of a method");
+        check_plain(name);
         let mut i: u64 = 0;
         while i < TraitFns.len() {
             if TraitFns[i].trait_id == trait_id && same_tok(TraitFns[i].name_tok, name) {
@@ -2752,10 +2733,14 @@ fn parse_module_head() -> u64
     if LoadedMods[mi].is_pure {
         let _mk = expect(1, "`module`");
     }
-    let _mn = expect(20, "the name of the module");
+    check_plain(expect(20, "the name of the module"));
     let _ms = eat(36);
     while eat(11) {
         let _in = expect(20, "the name of a module");
+        if peek_k() == 20 && tok_is(State[0].pos, "as") {
+            let _as = bump();
+            let _alias = expect(20, "another name for the module");
+        }
         let _is = eat(36);
     }
     mi
@@ -2799,11 +2784,12 @@ fn parse_extern(mi: u64)
         AstNodes[def].f = 1;
     }
     AstNodes[def].ty = ret;
+    Tokens[name].item = def;
     AstNodes[0].b = def;
 }
 
 fn parse_all()
-    uses { State, LoadedMods, Tokens, LibraryItems, Types, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Imports, LibraryItems, Types, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, Io, Out, Console }
 {
     AstNodes.clear();
     ListItems.clear();
@@ -2818,9 +2804,11 @@ fn parse_all()
     let _l0 = ListItems.insert(0, 0);
     let _p0 = Params.insert(0, false, 0, 0);
     index_exports();
+    join_names();
     link_library("std_http");
     link_library("std_json");
     link_library("std_bytes");
+    index_names();
     register_nominal_types(80);
     register_nominal_types(29);
     register_typestates();
@@ -2863,7 +2851,7 @@ fn parse_all()
         } else if k == 180 {
             parse_extern(mi);
         } else if k == 92 {
-            let family = state_def(type_code(State[0].pos + 1));
+            let family = state_def(Tokens[State[0].pos + 1].item);
             State[0].pos = AstNodes[family].c;
         } else if k == 80 {
             parse_enum();

@@ -57,16 +57,17 @@ fixture negative 'x: i64' 'ensures |r| { r >= 0 }' 'x'
 fixture impossible 'x: i64' 'requires { x < I64.MIN } ensures |r| { r == x }' 'x'
 
 fixture mul 'x: i64' 'ensures |r| { r == x }' 'x * 1'
-
-# Valid in Rust, outside the self-hosted signed proof subset.
-fixture mixed_add 'x: i64, y: u64' 'requires { y == 0 } ensures |r| { r == x }' 'x + y'
-fixture mixed_cmp 'x: i64, y: u64' 'requires { y == 0, x < y } ensures |r| { r < 0 }' 'x'
 fixture div 'x: i64' 'ensures |r| { r == x }' 'x / 1'
 fixture rem 'x: i64' 'ensures |r| { r == 0 }' 'x % 1'
 fixture negate 'x: i64' 'requires { x > I64.MIN } ensures |r| { r == 0 - x }' '-x'
 
+# Valid in Rust, outside the self-hosted signed proof subset.
+fixture mixed_add 'x: i64, y: u64' 'requires { y == 0 } ensures |r| { r == x }' 'x + y'
+fixture mixed_cmp 'x: i64, y: u64' 'requires { y == 0, x < y } ensures |r| { r < 0 }' 'x'
+
 overflows='add_max sub_min add_min sub_max post_overflow'
-unsupported='mixed_add mixed_cmp div rem negate'
+supported='mul div rem negate'
+unsupported='mixed_add mixed_cmp'
 if [ -n "${AXIOM:-}" ]; then
     expect 0 'Proven .*main#' "$AXIOM" check "$out/steps.ax"
     grep -Eq 'Proven .*increment#' "$out/log"
@@ -80,7 +81,7 @@ if [ -n "${AXIOM:-}" ]; then
     done
     expect 2 'postcondition_violated' "$AXIOM" check "$out/negative.ax"
     expect 2 'unsatisfiable_requires' "$AXIOM" check "$out/impossible.ax"
-    for name in mul $unsupported; do
+    for name in $supported $unsupported; do
         expect 0 'Proven .*step#' "$AXIOM" check "$out/$name.ax"
     done
 fi
@@ -110,7 +111,9 @@ reject impossible "Proof FAILED .*no input satisfies.*\`step\`"
 for name in call_max call_min; do
     reject "$name" "UNPROVEN \`main\`: the contracts of the functions that it calls do not imply it"
 done
-expect 0 'PROVEN functions: 1$' "$compiler" --verify-only "$out/mul.ax"
+for name in $supported; do
+    expect 0 'PROVEN functions: 1$' "$compiler" --verify-only "$out/$name.ax"
+done
 for name in $unsupported; do
     reject "$name" "UNPROVEN \`step\`.*(i64|signed)"
 done

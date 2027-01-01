@@ -10,6 +10,8 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-check.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
 
+sh bootstrap/tests/numbers.sh
+
 link_example() {
     set -- "$1.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$1"
     case $(uname -s) in
@@ -73,6 +75,6 @@ fn broken(x: u64) -> u64
 fn main() -> u64 { broken(1) }
 AX
 
-for suite in pure ensures condition match invariants vec-param signed bulk struct enum literal-drop gpu-apply record-args vec-view generic nested-records if-values quantifiers ticket transaction callback filled labels module-path loop-exit option-record record-proof ffi-types clock-audit state-fields escrow-server escrow-proof local-pre signed-proof result-record u64-limits ledger-proof str-methods str-records enum-result visibility inherent json-value frontend vecmove ffi billing containers loops proof-mix echo resp; do
+for suite in pure ensures condition match invariants vec-param signed bulk struct enum literal-drop gpu-apply record-args vec-view generic nested-records if-values quantifiers ticket transaction callback filled labels module-path loop-exit option-record record-proof ffi-types clock-audit state-fields escrow-server escrow-proof local-pre signed-proof arith-proof result-record u64-limits ledger-proof str-methods str-records enum-result visibility inherent json-value frontend vecmove ffi billing containers loops proof-mix echo resp names; do
     sh "bootstrap/tests/$suite.sh" "$compiler"
 done
