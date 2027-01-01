@@ -565,7 +565,7 @@ fn effectful(name: String, uses: Vec<String>, test: &TestDef) -> FnDef {
         fast_math: false,
         is_drop_glue: false,
         is_priv: false,
-        origin_module: None,
+        origin_module: test.origin_module.clone(),
         name,
         type_params: Vec::new(),
         type_bounds: Vec::new(),

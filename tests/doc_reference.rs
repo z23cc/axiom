@@ -5,7 +5,7 @@ use std::{fs, process::Command};
 
 const GUIDE: &str = r#"module guide
 /// Returns <value> & nothing else.
-fn identity(x: u64) -> u64 { x }
+pub fn identity(x: u64) -> u64 { x }
 fn hidden_helper() -> u64 { 42 }
 "#;
 
@@ -24,7 +24,7 @@ fn deny_missing_docs_reports_undocumented_functions_except_private_ones() {
     let flags = &["--deny-missing-docs"];
     doc(GUIDE, flags, 0);
 
-    let source = format!("{GUIDE}fn answer_for_guide() -> u64 {{ 42 }}\n");
+    let source = format!("{GUIDE}pub fn answer_for_guide() -> u64 {{ 42 }}\n");
     let (_, err) = doc(&source, flags, 1);
     assert!(err.contains("answer_for_guide"), "{err}");
     assert!(!err.contains("hidden_helper"), "{err}");
