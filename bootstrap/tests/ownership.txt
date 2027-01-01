@@ -667,40 +667,190 @@ state_union operator	121b . - -
 state_union if_values	72ee . . .
 state_union match_tail	72ee . . .
 map method	bdf2 bdf2 bdf2 bdf2 bdf2 bdf2
-map change	c706 c706 c21f c706 c706 02c3
-map sequence	bdf2
-map operator	bdf2
-map branch	bdf2
-map other_branch	bdf2
-map both_branches	bdf2
-map branch_returns	bdf2
-map other_returns	359f
-map if_value	e2b6
-map if_values	bdf2
-map condition	1d34
-map and	bdf2
-map or	bbd6
-map while	bdf2
-map while_guard	bdf2
-map while_break	bdf2
-map while_returns	bdf2
-map for	ec29
-map for_break	bdf2
-map for_continue	bdf2
-map for_bound	bdf2
-map match_arm	a0e6
-map match_arms	c519
-map match_some	f896
-map match_ok	f896
-map match_err	1651
-map match_subject	c706
-map match_tail	bdf2
-map question_after	6a48
-map question_between	446a
-map question_operand	bdf2
-map format	3f65
-map returned	bdf2
-map literal	bdf2
-map elements	bdf2
-map arena	bdf2
-map nested_block	bdf2
+map change	c706 c706 c21f c706 c706 c21f
+map sequence	bdf2 bdf2 bdf2 bdf2
+map operator	bdf2 bdf2 bdf2 bdf2
+map branch	bdf2 bdf2 bdf2 bdf2
+map other_branch	bdf2 bdf2 bdf2 bdf2
+map both_branches	bdf2 bdf2 bdf2 bdf2
+map branch_returns	bdf2 bdf2 bdf2 bdf2
+map other_returns	359f 359f 359f 359f
+map if_value	e2b6 e2b6 e2b6 e2b6
+map if_values	bdf2 bdf2 bdf2 bdf2
+map condition	1d34 1d34 1d34 1d34
+map and	bdf2 bdf2 bdf2 bdf2
+map or	bbd6 bbd6 bbd6 bbd6
+map while	bdf2 bdf2 bdf2 bdf2
+map while_guard	bdf2 bdf2 bdf2 bdf2
+map while_break	bdf2 bdf2 bdf2 bdf2
+map while_returns	bdf2 bdf2 bdf2 bdf2
+map for	ec29 ec29 ec29 ec29
+map for_break	bdf2 bdf2 bdf2 bdf2
+map for_continue	bdf2 bdf2 bdf2 bdf2
+map for_bound	bdf2 bdf2 bdf2 bdf2
+map match_arm	a0e6 a0e6 a0e6 a0e6
+map match_arms	c519 c519 c519 c519
+map match_some	f896 f896 f896 f896
+map match_ok	f896 f896 f896 f896
+map match_err	1651 1651 1651 1651
+map match_subject	c706 c706 c706 c706
+map match_tail	bdf2 bdf2 bdf2 bdf2
+map question_after	6a48 6a48 6a48 6a48
+map question_between	446a 446a 446a 446a
+map question_operand	bdf2 bdf2 bdf2 bdf2
+map format	3f65 3f65 3f65 3f65
+map returned	bdf2 bdf2 bdf2 bdf2
+map literal	bdf2 bdf2 bdf2 bdf2
+map elements	bdf2 bdf2 bdf2 bdf2
+map arena	bdf2 bdf2 bdf2 bdf2
+map nested_block	bdf2 bdf2 bdf2 bdf2
+map_typed method	bdf2 bdf2 bdf2 bdf2 bdf2 bdf2
+map_typed change	c706 c706 c21f c706 c706 c21f
+map_typed sequence	bdf2 bdf2 bdf2 bdf2
+map_typed operator	bdf2 bdf2 bdf2 bdf2
+map_typed branch	bdf2 bdf2 bdf2 bdf2
+map_typed other_branch	bdf2 bdf2 bdf2 bdf2
+map_typed both_branches	bdf2 bdf2 bdf2 bdf2
+map_typed branch_returns	bdf2 bdf2 bdf2 bdf2
+map_typed other_returns	359f 359f 359f 359f
+map_typed if_value	e2b6 e2b6 e2b6 e2b6
+map_typed if_values	bdf2 bdf2 bdf2 bdf2
+map_typed condition	1d34 1d34 1d34 1d34
+map_typed and	bdf2 bdf2 bdf2 bdf2
+map_typed or	bbd6 bbd6 bbd6 bbd6
+map_typed while	bdf2 bdf2 bdf2 bdf2
+map_typed while_guard	bdf2 bdf2 bdf2 bdf2
+map_typed while_break	bdf2 bdf2 bdf2 bdf2
+map_typed while_returns	bdf2 bdf2 bdf2 bdf2
+map_typed for	ec29 ec29 ec29 ec29
+map_typed for_break	bdf2 bdf2 bdf2 bdf2
+map_typed for_continue	bdf2 bdf2 bdf2 bdf2
+map_typed for_bound	bdf2 bdf2 bdf2 bdf2
+map_typed match_arm	a0e6 a0e6 a0e6 a0e6
+map_typed match_arms	c519 c519 c519 c519
+map_typed match_some	f896 f896 f896 f896
+map_typed match_ok	f896 f896 f896 f896
+map_typed match_err	1651 1651 1651 1651
+map_typed match_subject	c706 c706 c706 c706
+map_typed match_tail	bdf2 bdf2 bdf2 bdf2
+map_typed question_after	6a48 6a48 6a48 6a48
+map_typed question_between	446a 446a 446a 446a
+map_typed question_operand	bdf2 bdf2 bdf2 bdf2
+map_typed format	3f65 3f65 3f65 3f65
+map_typed returned	bdf2 bdf2 bdf2 bdf2
+map_typed literal	bdf2 bdf2 bdf2 bdf2
+map_typed elements	bdf2 bdf2 bdf2 bdf2
+map_typed arena	bdf2 bdf2 bdf2 bdf2
+map_typed nested_block	bdf2 bdf2 bdf2 bdf2
+texts method	bdf2 c706 2248 bdf2 c706 2248
+texts change	c706 c706 c21f c706 c706 c21f
+texts sequence	bdf2 bdf2 bdf2 bdf2
+texts operator	bdf2 bdf2 bdf2 bdf2
+texts branch	bdf2 bdf2 bdf2 bdf2
+texts other_branch	bdf2 bdf2 bdf2 bdf2
+texts both_branches	bdf2 bdf2 bdf2 bdf2
+texts branch_returns	bdf2 bdf2 bdf2 bdf2
+texts other_returns	359f 359f 359f 359f
+texts if_value	e2b6 e2b6 e2b6 e2b6
+texts if_values	bdf2 bdf2 bdf2 bdf2
+texts condition	1d34 1d34 1d34 1d34
+texts and	bdf2 bdf2 bdf2 bdf2
+texts or	bbd6 bbd6 bbd6 bbd6
+texts while	bdf2 bdf2 bdf2 bdf2
+texts while_guard	bdf2 bdf2 bdf2 bdf2
+texts while_break	bdf2 bdf2 bdf2 bdf2
+texts while_returns	bdf2 bdf2 bdf2 bdf2
+texts for	ec29 ec29 ec29 ec29
+texts for_break	bdf2 bdf2 bdf2 bdf2
+texts for_continue	bdf2 bdf2 bdf2 bdf2
+texts for_bound	bdf2 bdf2 bdf2 bdf2
+texts match_arm	a0e6 a0e6 a0e6 a0e6
+texts match_arms	c519 c519 c519 c519
+texts match_some	f896 f896 f896 f896
+texts match_ok	f896 f896 f896 f896
+texts match_err	1651 1651 1651 1651
+texts match_subject	c706 c706 c706 c706
+texts match_tail	bdf2 bdf2 bdf2 bdf2
+texts question_after	6a48 6a48 6a48 6a48
+texts question_between	446a 446a 446a 446a
+texts question_operand	bdf2 bdf2 bdf2 bdf2
+texts format	3f65 3f65 3f65 3f65
+texts returned	bdf2 bdf2 bdf2 bdf2
+texts literal	bdf2 bdf2 bdf2 bdf2
+texts elements	bdf2 bdf2 bdf2 bdf2
+texts arena	bdf2 bdf2 bdf2 bdf2
+texts nested_block	bdf2 bdf2 bdf2 bdf2
+bytes change	c706 c706 97a7 c706 c706 02c3
+bytes sequence	3018 84e0 58b7 7e50
+bytes operator	3018 84e0 58b7 7e50
+bytes branch	30d8 1d34 2864 a04d
+bytes other_branch	30d8 1d34 16b5 e8c0
+bytes both_branches	30d8 1d34 c706 3f65
+bytes branch_returns	30d8 4f64 ebdc 1d34
+bytes other_returns	5fff e155 9647 6e06
+bytes if_value	b32e 67ac 29fd e8ed
+bytes if_values	30d8 4f64 ebdc 1d34
+bytes condition	30d8 1d34 c706 3f65
+bytes and	16fe 69ea 16fe 69ea
+bytes or	0e8f 0e8f 0e8f 0e8f
+bytes while	cf2d 8ba0 9536 9536
+bytes while_guard	30d8 1d34 bdf2 bdf2
+bytes while_break	3018 84e0 58b7 7e50
+bytes while_returns	30d8 c231 8ed9 1d34
+bytes for	0865 03c2 3d78 3d78
+bytes for_break	3018 84e0 58b7 7e50
+bytes for_continue	cf2d 8ba0 9536 9536
+bytes for_bound	ffce 4a5d 4c1d a015
+bytes match_arm	44ab d325 9da3 d03f
+bytes match_arms	0979 3ccf c0d1 a4d5
+bytes match_some	6b8a 25d3 588a 20f9
+bytes match_ok	6b8a 25d3 588a 20f9
+bytes match_err	a4ff 32a9 e71c 9cf4
+bytes match_subject	b2a8 b2a8 b2a8 b2a8
+bytes match_tail	30d8 4f64 ebdc 1d34
+bytes question_after	3af1 f69a 6f95 96bc
+bytes question_between	b7f6 9828 0449 e134
+bytes question_operand	3018 84e0 5f11 5f11
+bytes format	3f65 3f65 3f65 3f65
+bytes returned	3018 84e0 58b7 7e50
+bytes literal	3018 84e0 58b7 7e50
+bytes elements	3018 84e0 58b7 7e50
+bytes arena	30d8 1d34 c706 3f65
+bytes nested_block	30d8 1d34 c5bc d79a
+buffer change	c706 c706 c21f
+buffer sequence	bdf2
+buffer operator	bdf2
+buffer branch	bdf2
+buffer other_branch	bdf2
+buffer both_branches	bdf2
+buffer branch_returns	bdf2
+buffer other_returns	359f
+buffer if_value	e2b6
+buffer if_values	bdf2
+buffer condition	1d34
+buffer and	bdf2
+buffer or	bbd6
+buffer while	bdf2
+buffer while_guard	bdf2
+buffer while_break	bdf2
+buffer while_returns	bdf2
+buffer for	ec29
+buffer for_break	bdf2
+buffer for_continue	bdf2
+buffer for_bound	bdf2
+buffer match_arm	a0e6
+buffer match_arms	c519
+buffer match_some	f896
+buffer match_ok	f896
+buffer match_err	1651
+buffer match_subject	c706
+buffer match_tail	bdf2
+buffer question_after	6a48
+buffer question_between	446a
+buffer question_operand	bdf2
+buffer format	3f65
+buffer returned	bdf2
+buffer literal	bdf2
+buffer elements	bdf2
+buffer arena	bdf2
+buffer nested_block	bdf2

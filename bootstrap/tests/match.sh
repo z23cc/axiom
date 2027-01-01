@@ -386,6 +386,33 @@ reject extra_wildcard Option\<u64\> 'match x { Some(v) => v, None => 1, _ => 0 }
     2 'no value reaches' MATCH_UNREACHABLE
 reject whole_option Option\<u64\> 'let y = match x { Option<u64>.Some as q => q, _ => x }; 0' \
     3 'variant binding requires a payload field' accepted
+# A pattern cannot use the name of a variable that is still in scope.
+hides='hides an existing binding'
+reject hides_parameter Option\<u64\> 'match x { Some(x) => x, None => 1 }' 3 "$hides" PATTERN_SHADOW
+reject hides_pattern Option\<u64\> 'match x { Some(z) => (match x { Some(z) => z, None => 4 }) + z, None => 5 }' \
+    3 "$hides" PATTERN_SHADOW
+reject hides_let Option\<u64\> 'let z = 3; match x { Option<u64>.Some as z => z.value, _ => 1 }' 3 "$hides" PATTERN_SHADOW
+reject hides_index Option\<u64\> 'let mut s: u64 = 0; for z in 0..2 { s += match x { Some(z) => z, None => 1 }; } s' \
+    3 "$hides" PATTERN_SHADOW
+reject hides_result u64 'match r(x) { Ok(z) => z, Err(x) => 1 } }
+fn r(n: u64) -> Result<u64, Color> { Ok(n)' 3 "$hides" PATTERN_SHADOW
+reject hides_variant Event 'match x { Event.Data as x => x.n, Event.End => 1 }' 3 "$hides" PATTERN_SHADOW
+# The name is free again after an arm, and a `let` may hide it.
+cat > "$out/fresh.ax" <<'AX'
+module fresh
+fn some(n: u64) -> Option<u64> { if n > 2 { return None; } Some(n) }
+fn f(c: bool) -> u64 {
+    if c { let z = 9; }
+    let a = match some(1) { Some(z) => z, None => (match some(2) { Some(z) => z, None => 4 }) };
+    let b = match some(a) { Some(z) => z + a, None => 5 };
+    let z = match some(b) { Some(z) => z * 10, None => 6 };
+    let z = z + 1;
+    z
+}
+fn main() -> u64 { f(true) }
+AX
+"$compiler" --verify-only "$out/fresh.ax" > /dev/null
+[ -z "${AXIOM:-}" ] || "$AXIOM" check "$out/fresh.ax" > /dev/null
 reject bits_of_u64 u64 'U64.from_bits(x)' \
     3 'expected i64, found u64' TYPE_MISMATCH
 

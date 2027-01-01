@@ -120,10 +120,11 @@ fn build_symbols()
     symbol("?", 185);
 }
 
-// Type codes: 1 no value, 2 u64, 3 bool, 4 str, 5 Vec, 6 Map, 7 i64, 8 the bound type in a generic signature.
+// Type codes: 1 no value, 2 u64, 3 bool, 4 str, 5 Vec, 7 i64, 8 the bound type in a generic signature.
 // 9 is a read-only fn(u64) -> u64 parameter.
 // 10 and 13..16 are containers with one owner: Vec<u8>, Vec<u64>, Map<str, u64>, StrBuf and Map<u64, u64>.
-// 5 and 6 are the older untyped local Vec and Map, which nothing else can hold.
+// 5 is the Vec<u64> of variables, parameters and results, which a call can move. 13 is the
+// one of a field or of `Vec<u64>.new()`, which stays with its `let`.
 // 18 is Secret<owner, str>, the type of a column. Only secret(...) makes one, directly for a write.
 // 17 is Ptr, an opaque address from foreign code. It can be stored and passed on, nothing else.
 // 2^60 is HttpHandler, a parameter for a named fn(str, str) -> str.
@@ -145,7 +146,7 @@ fn build_types()
     let _b = Types.insert("bool", 3, true);
     let _s = Types.insert("str", 4, true);
     let _v = Types.insert("Vec", 5, false);
-    let _m = Types.insert("Map", 6, false);
+    let _m = Types.insert("Map", 16, false);
     let _p = Types.insert("Ptr", 17, false);
     let _h = Types.insert("HttpHandler", 1152921504606846976, false);
 }
@@ -206,7 +207,7 @@ fn build_methods()
     method("Vec<u8>", "pop", "", 2, "", 2, "axiom_vec_u8_pop");
     method("Vec<u8>", "__copy_utf8", "", 4, "", 1, "axiom_vec_u8_copy_utf8");
     method("Vec<u8>", "__freeze_utf8", "", 4, "", 1, "axiom_vec_u8_freeze_utf8");
-    method("Map", "new", "", 6, "", 0, "axiom_map_new");
+    method("Map", "new", "", 16, "", 0, "axiom_map_new");
     method("Map", "set", "uu", 1, "", 2, "axiom_map_set");
     method("Map", "get", "u", 2, "", 1, "axiom_map_get");
     method("Map", "has", "u", 3, "", 1, "axiom_map_has");

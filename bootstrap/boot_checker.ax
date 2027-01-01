@@ -472,7 +472,7 @@ fn use_variable(tok: u64, sy: u64, strength: u64)
     if (strength == 3 || strength == 4) && SymTab[sy].is_mut == 0 {
         refuse_name(tok, "Stage-1 MVS Error: cannot mutate immutable binding ", "");
     }
-    if strength >= 3 && (SymTab[sy].ty == 5 || SymTab[sy].ty == 6) && SymTab[sy].arenas < State[0].arenas {
+    if strength >= 3 && SymTab[sy].ty == 5 && SymTab[sy].arenas < State[0].arenas {
         refuse_name(tok, "", " is from outside of the `arena` that changes it, which is not in the self-hosted subset");
     }
     State[0].use_count += 1;
@@ -656,7 +656,7 @@ fn check_expr_at(nid: u64, place: u64) -> u64
     check_expr(nid)
 }
 
-// A vector, a map, a container, a struct with one of them, and a struct with an
+// A vector, a container, a struct with a container, and a struct with an
 // `impl Drop` have exactly one owner, which releases them. In a wrong place the
 // value would be lost, or a copy of the handle would be released twice.
 fn check_place(nid: u64, ty: u64, place: u64)
@@ -667,7 +667,7 @@ fn check_place(nid: u64, ty: u64, place: u64)
     if is_state_type(ty) && k == 2 {
         refuse_name(tok, "cannot copy typestate variable ", "");
     }
-    let vector = ty == 5 || ty == 6;
+    let vector = ty == 5;
     let container = owns_buffer(ty);
     if !vector && !container && !owns_resource(ty) {
         return;
@@ -1067,7 +1067,7 @@ fn check_lent_method(nid: u64, sy: u64, ty: u64) -> u64
     if is_option_type(ty) && SymTab[sy].result_variant == 0 {
         return check_option_method(nid, sy);
     }
-    if ty == 5 || ty == 6 || is_container(ty) {
+    if ty == 5 || is_container(ty) {
         AstNodes[nid].d = 2;
         let ret = check_container_method(nid, sy, ty);
         if ty == 5 {
@@ -1602,7 +1602,7 @@ fn bind_variant(arm: u64, ty: u64)
         refuse(AstNodes[arm].c, "only a variant with fields can have a binding in the self-hosted subset");
     }
     AstNodes[arm].ty = fields;
-    AstNodes[arm].e = declare(AstNodes[arm].c, 0, fields);
+    AstNodes[arm].e = declare_pattern(AstNodes[arm].c, fields);
 }
 
 // The other types have one owner, or a meaning only in certain places.
@@ -1899,9 +1899,6 @@ fn container_name(ty: u64) -> str
     if ty == 13 {
         return "Vec";
     }
-    if ty == 16 {
-        return "Map";
-    }
     type_name(ty)
 }
 
@@ -2037,7 +2034,7 @@ fn check_result_arm(arm: u64, input: u64, index: u64, want: u64) -> u64
         let wrapper = AstNodes[arm].d;
         let mut ty = input;
         if wrapper == 0 { ty = variant_payload(input, index); }
-        AstNodes[arm].e = declare(AstNodes[arm].b, 0, ty);
+        AstNodes[arm].e = declare_pattern(AstNodes[arm].b, ty);
         SymTab[scope].result_variant = wrapper;
         if is_union_type(input) {
             SymTab[scope].result_variant = 3;
@@ -2090,10 +2087,10 @@ fn check_branches(nid: u64, in_loop: bool) -> u64
     } else if kind == 152 {
         let scope = SymTab.len();
         if binds_option(nid) {
-            AstNodes[nid].e = declare(AstNodes[nid].d, 0, AstNodes[guard].ty);
+            AstNodes[nid].e = declare_pattern(AstNodes[nid].d, AstNodes[guard].ty);
             SymTab[scope].result_variant = 1;
         } else if AstNodes[nid].d != 0 {
-            AstNodes[nid].e = declare(AstNodes[nid].d, 0, option_payload(AstNodes[guard].ty));
+            AstNodes[nid].e = declare_pattern(AstNodes[nid].d, option_payload(AstNodes[guard].ty));
         }
         ty = AstNodes[nid].ty;
         if ty == 0 {
@@ -2668,6 +2665,16 @@ fn declare(tok: u64, is_mut: u64, ty: u64) -> u64
     slot
 }
 
+// A name in a pattern could look like a comparison with the variable of that name.
+fn declare_pattern(tok: u64, ty: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, AstNodes, Tables, SymTab, Io, Out, Console }
+{
+    if binding_lookup(tok) != 0 {
+        refuse_name(tok, "the pattern binding ", " hides an existing binding");
+    }
+    declare(tok, 0, ty)
+}
+
 fn close_scope(from: u64)
     uses { SymTab }
 {
@@ -2733,7 +2740,7 @@ fn check_assignment(nid: u64)
     }
     let sy = sy1 - 1;
     let ty = SymTab[sy].ty;
-    if ty == 5 || ty == 6 {
+    if ty == 5 {
         refuse_name(tok, "", " is a container, and assigning one is not in the self-hosted subset");
     }
     use_variable(tok, sy, 3);
