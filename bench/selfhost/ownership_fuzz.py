@@ -81,27 +81,27 @@ fn shut(take s: S<Open>, k: u64) -> u64 { let t = new S.Shut { n: s.n +% k }; t.
 KINDS = {
     "V": {
         "new": ["[1, 2, 3]", "[@]", "[@, @]", NEW_VECTOR],
-        "read": ["X.len()", "rd(X)", "rd1(X, @)", "rd2(@, X)", "bit(X.contains(@))", "X[@ % X.len()]", "X[0]"],
-        "change": ["grow(mut X)", "gr1(mut X, @)", "two(mut X, @, Y)", "X.pop()", "!X.push(@);", "!X.clear();",
-                   "!X[0] = @;", "!X[@ % X.len()] = @;", "!X[@ % X.len()] += @ % 9;", "!X[0] *= 2;", "!X[X.pop() % X.len()] += X.len();"],
+        "read": ["X.len()", "rd(X)", "rd1(X, @)", "rd2(@, X)", "bit(X.contains(@))", "X[@ % X.len()]", "X[0]", "X.get(@).unwrap_or(@)"],
+        "change": ["grow(mut X)", "gr1(mut X, @)", "two(mut X, @, Y)", "X.pop().unwrap_or(0)", "!X.push(@);", "!X.clear();",
+                   "!X[0] = @;", "!X[@ % X.len()] = @;", "!X[@ % X.len()] += @ % 9;", "!X[0] *= 2;", "!X[X.pop().unwrap_or(0) % X.len()] += X.len();"],
         "move": ["eat(take X)", "ea1(take X, @)", "ea2(@, take X)", "both(take X, @, take Y)", "eat(same(take X))"],
     },
     "B": {
         "new": ["[]", "Vec<u8>.with_capacity(@ % 9)"],
-        "read": ["X.len()", "X[0]", "X.clone().len()"],
-        "change": ["X.pop()", "!X.push(@ % 250);", "!X.push(@ % 250);", "!X[0] = @;", "!X[@ % X.len()] += @;"],
+        "read": ["X.len()", "X[0]", "X.get(@).unwrap_or(@)", "X.clone().len()"],
+        "change": ["X.pop().unwrap_or(0)", "!X.push(@ % 250);", "!X.push(@ % 250);", "!X[0] = @;", "!X[@ % X.len()] += @;"],
         "move": [],
     },
     "T": {
         "new": [NEW_MAPS["u64"]],
-        "read": ["X.len()", "X.get_or(@, @)", "bit(X.has(@))", "X.clone().get_or(@, @)"],
-        "change": ["bit(X.remove(@))", "!X[@] = @;", "!X[@] = X.get_or(@, @) + @ % 9;", "!X[X.len()] = X.get_or(X.len(), 0);", "!X.clear();"],
+        "read": ["X.len()", "X.get_or(@, @)", "bit(X.has(@))", "X.get(@).unwrap_or(@)", "X[@]", "X.clone().get_or(@, @)"],
+        "change": ["bit(X.remove(@))", "!X[@] = @;", "!X[@] = X.get_or(@, @) + @ % 9;", "!X[@] += @ % 9;", "!X.clear();"],
         "move": [],
     },
     "W": {
         "new": [NEW_MAPS["str"]],
-        "read": ["X.len()", 'X.get_or("a", @)', 'bit(X.has("b"))', 'X.clone().get_or("b", @)'],
-        "change": ['bit(X.remove("a"))', '!X["b"] = @;', '!X["a"] = X.get_or("a", 0) + @ % 9;', "!X.clear();"],
+        "read": ["X.len()", 'X.get_or("a", @)', 'bit(X.has("b"))', 'X.get("a").unwrap_or(@)', 'X["a"]', 'X.clone().get_or("b", @)'],
+        "change": ['bit(X.remove("a"))', '!X["b"] = @;', '!X["a"] += @ % 9;', "!X.clear();"],
         "move": [],
     },
     "U": {

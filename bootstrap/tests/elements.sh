@@ -36,17 +36,32 @@ fn main() -> u64 uses { Console } {
     v[2] += v[1];
     let mut m = Map<u64, u64>.new();
     m[e("k", 5)] = e("x", 9);
-    m[5] = m.get_or(5, 0) + e("x", 1);
+    m[e("k", 5)] += e("x", 1);
     m[6] = m.get_or(6, 0) + 3;
     let mut h = new H { xs: [4, 5], m: Map<str, u64>.new(), b: [] };
     h.xs[1] = 8;
     h.xs[1] += h.xs[0];
     h.m["a"] = 3;
-    h.m["a"] = h.m.get_or("a", 0) + 4;
+    h.m["a"] += 4;
     h.b.push(7);
     h.b[0] = 255;
-    Console.print(v[0], v[1], v[2], m.get_or(5, 0), m.get_or(6, 0), m.get_or(7, 0), h.xs[1], h.m.get_or("a", 0), h.m.get_or("z", 0), h.b[0]);
+    Console.print(v[0], v[1], v[2], m.get_or(5, 0), m.get_or(6, 0), m.get_or(7, 0), h.xs[1], h.m["a"], h.m.get_or("z", 0), h.b[0]);
+    h.options();
     lists()
+}
+fn or(o: Option<u64>) -> u64 { o.unwrap_or(99) }
+impl H {
+    fn options(self) uses { Console } {
+        Console.print(or(self.xs.get(1)), or(self.xs.get(2)), or(self.b.get(0)), or(self.b.get(1)), or(self.m.get("a")), or(self.m.get("z")));
+        let mut b: Vec<u8> = [7];
+        let first = b.pop();
+        b.pop();
+        let mut v = [3, 4];
+        let mut sum = 0;
+        while v.get(0).is_some() { sum = sum * 10 + or(v.pop()); }
+        let m = Map<u64, u64>.new();
+        Console.print(or(first), or(b.pop()), b.len(), sum, or(v.pop()), or(two().get(1)), or([5].get(1)), m.get(1).is_none());
+    }
 }
 struct P { xs: Vec<u64>, b: Vec<u8> }
 fn sum(v: Vec<u64>) -> u64 { let mut s: u64 = 0; for i in 0..v.len() { s += v[i]; } s }
@@ -103,8 +118,11 @@ i 1
 x 7
 k 5
 x 9
+k 5
 x 1
 0 14 18 10 3 0 12 7 0 255
+12 99 255 99 7 99
+7 99 0 43 99 2 99 true
 0 5 0 2 18 3 0 0 0 1
 0 0 0
 3
@@ -198,6 +216,11 @@ fault 'let mut v = [1, 2]; v[2] = say(7); 0' 'index 2 out of bounds (len=2)'
 fault 'let mut v = [1, 2]; v[2] += say(7); 0' 'index 2 out of bounds (len=2)'
 fault 'let mut b: Vec<u8> = []; b[0] = say(7); 0' 'index 0 out of bounds (len=0)'
 fault 'let mut v = [1]; v[0] -= say(7); 0' 'arithmetic underflow'
+# A read of a key that the map does not have. The value of a compound assignment comes before it.
+missing='the key is not in the map'
+fault 'let m = Map<u64, u64>.new(); m[say(7)]' "$missing"
+fault 'let mut m = Map<u64, u64>.new(); m[3] = 1; m[4] += say(7); 0' "$missing"
+fault 'let mut m = Map<str, u64>.new(); m["a"] = 1; m["a"] += say(7); m["b"]' "$missing"
 
 reject() {
     printf 'module sample\n%s\n' "$2" > "$out/bad.ax"
@@ -229,7 +252,7 @@ reject 3 'struct P { xs: Vec<u64> } fn main() -> u64 { let v = [1]; while true {
 reject 3 'struct P { b: Vec<u8> } fn main() -> u64 { let b: Vec<u8> = []; arena { let p = new P { b }; } 0 }' 'outside of the `arena`'
 reject 3 'struct P { xs: Vec<u64> } fn main() -> u64 { let p = new P { xs: [] }; let v = p.xs; 0 }' 'copies or moves a value with one owner'
 reject 3 'struct P { xs: Vec<u64> } fn f(p: P) -> Vec<u64> { p.xs } fn main() -> u64 { 0 }' 'copies or moves a value with one owner'
-reject 3 'fn f(x: u64) -> u64 requires { x == 0 } { let mut m = Map<u64, u64>.new(); let mut i = x; while i < 1 invariant { m[0] == 0 } { i += 1; } i } fn main() -> u64 { 0 }' 'only an element of a Vec<u64> variable'
+reject 3 'fn f(x: u64) -> u64 requires { x == 0 } { let mut m = Map<str, u64>.new(); let mut i = x; while i < 1 invariant { m["a"] == 0 } { i += 1; } i } fn main() -> u64 { 0 }' 'only an element of a Vec<u64> or Map<u64, u64> variable'
 
 # Each false contract. Most have a true neighbor below, so that a refusal is not a missing feature.
 verify() {

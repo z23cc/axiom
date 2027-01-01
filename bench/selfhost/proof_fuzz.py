@@ -220,7 +220,7 @@ class Generator:
                 return (
                     element(vector, index)
                     if self.chance(0.7)
-                    else f"{vector}[{index}]"
+                    else f"{vector}.get({index}).unwrap_or({self.value_U(scope, 0)})"
                 )
         elif kind < 13:
             return (
@@ -753,7 +753,7 @@ class Small(Generator):
         if kind > 4:
             return [pad + update(vector, at, rng.choice(["+", "+", "+%", "-", "*"]), item)]
         if kind < 2:
-            return [pad + append(vector, item)]
+            return [pad + (append(vector, item) if rng.random() < 0.6 else f"{vector}.pop();")]
         if kind < 4:
             return [pad + store(vector, at, item)]
         old, other = self.fresh("t"), self.place(vector)
@@ -969,7 +969,7 @@ class Small(Generator):
 
         def change(pad, i=None):
             key = lambda: i if i and rng.random() < 0.6 else rng.choice(keys)
-            item = rng.choice([*numbers, "0", "5", f"{m}.get_or({key()},{rng.choice(['0', '3'])}) +% 1", f"{m}.len()"])
+            item = rng.choice([*numbers, "0", "5", f"{m}.get_or({key()},{rng.choice(['0', '3'])}) +% 1", f"{m}.len()", f"{m}[{key()}]", f"{m}.get({key()}).unwrap_or(4)"])
             kind = rng.randrange(14)
             if kind < 6:
                 return [f"{pad}{m}[{key()}] = {item};"]
@@ -986,9 +986,7 @@ class Small(Generator):
                 return [pad + move(f"let mut {old}", m), f"{pad}{m} = {new};", *back]
             if kind == 12:
                 # Without a model, so this only compares the code.
-                place = key()
-                old = rng.choice(["", f"{m}.get_or({place}, 0) + "])
-                return [f"{pad}{m}[{place}] = {old}{rng.choice([*numbers, '2'])};"]
+                return [f"{pad}{m}[{key()}] {rng.choice(['=', '+='])} {rng.choice([*numbers, '2'])};"]
             test = rng.choice([f"{m}.has({key()})", f"{rng.choice(keys)} {self.compare()} {rng.choice(keys)}", f"{m}.len() > 1"])
             return [f"{pad}if {test} {{", *change(pad + "    ", i or "0"), f"{pad}}}"]
 
@@ -1004,10 +1002,10 @@ class Small(Generator):
                 continue
             k = rng.choice(keys)
             facts = [f"{i} <= {limit}", f"{m}.len() {rng.choice(['==', '<=', '>='])} {rng.choice([i, '0', '1'])}"]
-            facts += rng.sample([f"{m}.has({k})", f"!{m}.has({k})", f"{m}.get_or({k},0) == {rng.choice([*numbers, '5', '0'])}"], rng.randrange(0, 2))
+            facts += rng.sample([f"{m}.has({k})", f"!{m}.has({k})", f"{m}.get_or({k},0) == {rng.choice([*numbers, '5', '0'])}", f"{m}.get({k}).is_none()"], rng.randrange(0, 2))
             fn.body += [f"    let mut {i}: u64 = 0;", f"    while {i} < {limit} invariant {{ {', '.join(facts)} }} {{", *body, f"        {i} += 1;", "    }"]
         k = rng.choice(keys)
-        fn.body.append("    " + rng.choice([f"{m}.len()", f"{m}.get_or({k},{rng.choice(['0', '9', numbers[1]])})", f"if {m}.has({k}) {{ 1 }} else {{ 0 }}"]))
+        fn.body.append("    " + rng.choice([f"{m}.len()", f"{m}.get_or({k},{rng.choice(['0', '9', numbers[1]])})", f"if {m}.has({k}) {{ {m}[{k}] }} else {{ 0 }}", f"{m}[{k}]"]))
         return fn
 
     def taken_vector(self, name):
@@ -1021,7 +1019,7 @@ class Small(Generator):
             args = [f"take {vector}" if ty == "V" else rng.choice(numbers) for _, ty, _ in helper.params]
             fn.body.append(f"    {helper.name}({', '.join(args)})")
             return fn
-        fn.body.append(f"    {vector}{rng.choice(['.len()', '[0]', '[1]'])}")
+        fn.body.append(f"    {vector}{rng.choice(['.len()', '[0]', '[1]', '.get(1).unwrap_or(2)'])}")
         return fn
 
 

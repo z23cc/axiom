@@ -512,7 +512,7 @@ fn main() -> u64 uses { Console } {
     let mut a = All.new(3);
     // A call that changes the containers of its receiver does so before the receiver reads them.
     Console.print(a.grow(), a.peek(a.grow()), a.v[a.grow() - 1]);
-    Console.print(a.m.get_or(3, 9), a.t.get_or("x", 8), a.m.get_or(3, 0), a.t.get_or("x", 0), a.v.pop());
+    Console.print(a.m.get_or(3, 9), a.t.get_or("x", 8), a.m.get_or(3, 0), a.t.get_or("x", 0), a.v.pop().unwrap_or(0));
     let mut i = 0;
     while i < 3000 {
         a.m[i] = i * 2;
@@ -525,7 +525,7 @@ fn main() -> u64 uses { Console } {
     Console.print(a.m.has(4000), a.t.has("kabababA"), a.m.remove(1), a.t.remove("q"), a.t.remove("kabababA"), a.t.len());
     a.b[0] = 510 + 1;
     a.v[0] = 99;
-    Console.print(a.b[0], a.b.pop(), a.v.contains(99));
+    Console.print(a.b[0], a.b.pop().unwrap_or(0), a.v.contains(99));
     a.m.clear();
     a.t.clear();
     a.v.clear();

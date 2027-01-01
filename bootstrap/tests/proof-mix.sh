@@ -110,7 +110,7 @@ edited insertion_check/stability 's/v\[j\] = t;/v[j] = v[j - 1];/'
 edited insertion_check/stability 's/p = if p == j { j - 1 }/p = if p == j { j }/'
 edited insertion_check/stability 's/j <= i, i < v.len(), v.len() == old(v.len()),/j <= i, i < v.len(),/'
 edited insertion_check/stability 's/decreases { j }/decreases { i }/'
-unproven popped "$f ensures |r| { r.len() > 1 } {
+failed popped "$f ensures |r| { r.len() > 1 } {
     $loop invariant { i <= v.len(), v.len() > 1, v.len() == old(v.len()) } { v.pop(); i += 1; } v }"
 # Both loops have no invariants in the source. The inner one moves a gap through the sorted part.
 verified examples/quantifiers/ordered_sort.ax
@@ -312,7 +312,47 @@ failed map_loop_removed "$f ensures |r| { r } $loop invariant { m.has(k) } { m.r
 failed map_loop_value "$f ensures |r| { r } $loop invariant { m.get_or(k, 5) == 5 } { m[i] = i; i += 1; } true }"
 proved map_loop_kept "$f ensures |r| { r } $loop { i += 1; } m.has(k) }"
 proved map_two "$f ensures |r| { !r } $m let mut w = Map<u64, u64>.new(); w[n] = 1; w.clear(); m.len() != 1 || w.has(k) }"
-# The keys and values of `get` and `m[k]` have no model, and neither has a change inside of an expression.
+# A read of `m[k]` needs its key, also in a compound assignment and in an invariant.
+f='fn f(k: u64, j: u64) -> u64'
+proved read "$f ensures |r| { r == 5 } $m m[k] }"
+failed read_wrong "$f ensures |r| { r == 0 } $m m[k] }"
+failed read_missing "$f ensures |r| { true } $m m[j] }"
+proved read_branch "$f ensures |r| { r == 5 || j != k } $m if m.has(j) { m[j] } else { 0 } }"
+failed read_other_branch "$f ensures |r| { true } $m if m.has(j) { 0 } else { m[j] } }"
+proved read_and "$f ensures |r| { r <= 1 } $m if m.has(j) && m[j] > 3 { 1 } else { 0 } }"
+failed read_and_after "$f ensures |r| { r <= 1 } $m if m[j] > 3 && m.has(j) { 1 } else { 0 } }"
+failed read_removed "$f ensures |r| { true } $m m.remove(j); m[k] }"
+proved compound "$f ensures |r| { r == 10 } $m m[k] *= 2; m[k] }"
+failed compound_wrong "$f ensures |r| { r == 5 } $m m[k] *= 2; m[k] }"
+failed compound_missing "$f ensures |r| { true } $m m[j] += 1; 0 }"
+proved read_invariant "$f ensures |r| { r == 5 } $m let mut i = 0; while i < j invariant { m.has(k), m[k] == 5 } { i += 1; } m[k] }"
+failed read_invariant_missing "$f ensures |r| { true } $m let mut i = 0; while i < j invariant { m[j] == 5 } { i += 1; } 0 }"
+# `get` is an Option for every key and index.
+proved map_get "$f ensures |r| { r == 5 } $m match m.get(k) { Some(x) => x, None => 0 } }"
+failed map_get_other "$f ensures |r| { r == 5 } $m match m.get(j) { Some(x) => x, None => 0 } }"
+proved map_get_none "$f ensures |r| { r == 7 } $m m.remove(k); m.get(k).unwrap_or(7) }"
+f='fn f(v: Vec<u64>, i: u64)'
+proved get "$f -> u64 ensures |r| { r == if i < v.len() { v[i] } else { 7 } } { v.get(i).unwrap_or(7) }"
+failed get_wrong "$f -> u64 ensures |r| { r == v[i] } { v.get(i).unwrap_or(7) }"
+proved get_contract "$f -> Option<u64> ensures |r| { r.is_some() == (i < v.len()), r.unwrap_or(3) == v.get(i).unwrap_or(3) } { v.get(i) }"
+failed get_contract_wrong "$f -> Option<u64> ensures |r| { r.is_none() } { v.get(i) }"
+proved get_index "$f -> u64 requires { v.get(i).is_some() } ensures |r| { r == v[i] } { v[i] }"
+failed get_no_index "$f -> u64 requires { v.get(i).is_none() } ensures |r| { true } { v[i] }"
+# `pop` takes the last element, and leaves an empty vector as it is.
+f='fn f(mut v: Vec<u64>, n: u64)'
+proved pop_length "$f ensures { v.len() == if old(v.len()) == 0 { 0 } else { old(v.len()) - 1 } } { v.pop(); }"
+failed pop_empty "$f ensures { v.len() < old(v.len()) } { v.pop(); }"
+proved pop_last "$f -> u64 requires { v.len() > 0 } ensures |r| { r == old(v[v.len() - 1]) } { let x = v.pop(); x.unwrap_or(0) }"
+failed pop_first "$f -> u64 requires { v.len() > 0 } ensures |r| { r == old(v[0]) } { let x = v.pop(); x.unwrap_or(0) }"
+proved pop_none "$f -> bool requires { v.len() == 0 } ensures |r| { r, v.len() == 0 } { let x = v.pop(); x.is_none() }"
+proved pop_keeps "$f requires { v.len() > 1 } ensures { v[0] == old(v[0]) } { v.pop(); }"
+count='v.filter(|x| x == n).count()'
+proved pop_count "$f requires { v.len() > 0, v[v.len() - 1] == n } ensures { $count + 1 == old($count) } { v.pop(); }"
+failed pop_count_wrong "$f requires { v.len() > 0 } ensures { $count + 1 == old($count) } { v.pop(); }"
+proved pop_loop "$f ensures { v.len() == 0 } { while v.len() > 0 { v.pop(); } }"
+unproven pop_in_expression "$f -> u64 ensures |r| { true } { v.pop().unwrap_or(0) }"
+f='fn f(k: u64, n: u64) -> bool'
+# A change inside of an expression has no model.
 unproven map_in_condition "$f ensures |r| { true } $m if m.remove(k) { return true; } false }"
 
 # The prover knows nothing of a str, so two texts are neither equal nor different.

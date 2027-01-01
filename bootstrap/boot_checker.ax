@@ -1047,6 +1047,9 @@ fn check_value_method(nid: u64) -> u64
 {
     let value = AstNodes[nid].d;
     let ty = check_expr_at(value, 3);
+    if State[0].pure_ctx != 0 && !is_option_type(ty) {
+        refuse_kind(AstNodes[nid].tok, 222, " in a contract or range query is not in the self-hosted subset");
+    }
     if ty == 4 {
         return check_text_method(nid, value);
     }
@@ -1164,8 +1167,6 @@ fn mark_vector_method(nid: u64)
     let meth = Methods[AstNodes[nid].e].name;
     if same_text(meth, "len") {
         AstNodes[nid].kind = 100;
-    } else if same_text(meth, "get") {
-        AstNodes[nid].kind = 101;
     } else if same_text(meth, "contains") {
         AstNodes[nid].kind = 112;
     } else if same_text(meth, "set") {
@@ -1371,8 +1372,6 @@ fn check_method(nid: u64) -> u64
         let meth = AstNodes[nid].a;
         if tok_is(meth, "len") {
             AstNodes[nid].kind = 100;
-        } else if tok_is(meth, "get") {
-            AstNodes[nid].kind = 101;
         } else if tok_is(meth, "contains") {
             AstNodes[nid].kind = 112;
         }
@@ -1381,7 +1380,10 @@ fn check_method(nid: u64) -> u64
     let text = sy1 != 0 && SymTab[sy1 - 1].ty == 4 && (tok_is(AstNodes[nid].a, "len") || tok_is(AstNodes[nid].a, "byte_at"));
     let map = sy1 != 0 && SymTab[sy1 - 1].ty == 16
         && (tok_is(AstNodes[nid].a, "has") || tok_is(AstNodes[nid].a, "get_or") || tok_is(AstNodes[nid].a, "len"));
-    if State[0].pure_ctx != 0 && AstNodes[nid].kind == 7 && !row_count && !text && !map {
+    let get = sy1 != 0 && (SymTab[sy1 - 1].ty == 5 || SymTab[sy1 - 1].ty == 16)
+        && (tok_is(AstNodes[nid].a, "get") || tok_is(AstNodes[nid].a, "get_opt"));
+    let option = sy1 != 0 && is_option_type(SymTab[sy1 - 1].ty);
+    if State[0].pure_ctx != 0 && AstNodes[nid].kind == 7 && !row_count && !text && !map && !get && !option {
         refuse(tok, "expected `len`, `get` or `contains` on a Vec<u64> in a contract or range query");
     }
     if sy1 != 0 {
@@ -1880,7 +1882,8 @@ pub fn unsupported_proof_struct(ty: u64) -> bool
             || unsupported_proof_struct(result_payload(ty, 1)) || unsupported_proof_struct(result_payload(ty, 2));
     }
     if is_option_type(ty) {
-        return !is_struct_type(option_payload(ty)) || unsupported_proof_struct(option_payload(ty));
+        let payload = option_payload(ty);
+        return payload != 2 && (!is_struct_type(payload) || unsupported_proof_struct(payload));
     }
     is_struct_type(ty) && AstNodes[struct_def(ty)].e != 0
 }
@@ -1917,7 +1920,7 @@ fn check_pure(nid: u64)
     if ctx == 1 && (k == 110 || k == 111 || k == 252 || k == 123 || k == 152 || k == 193) {
         return;
     }
-    if (ctx == 1 || ctx == 3) && !(k == 1 || k == 2 || k == 3 || k == 6 || k == 7 || k == 9 || k == 22 || k == 24 || k == 25 || k == 43) {
+    if (ctx == 1 || ctx == 3) && !(k == 1 || k == 2 || k == 3 || k == 6 || k == 7 || k == 9 || k == 22 || k == 24 || k == 25 || k == 43 || k == 222) {
         refuse_kind(AstNodes[nid].tok, k, " in a contract or range query is not in the self-hosted subset");
     }
     if ctx == 2 && !(k == 1 || k == 3 || k == 6 || k == 9 || k == 24) {
@@ -2046,15 +2049,6 @@ pub fn is_owner(ty: u64) -> bool
     is_container(ty) || (is_struct_type(ty) && owns_buffer(ty))
 }
 
-fn refuse_old_read(tok: u64, ty: u64)
-    uses { State, LoadedMods, Tokens, Io, Out, Console }
-{
-    if ty == 14 || ty == 16 {
-        refuse_old_form(tok, "MAP_GET", "say what a missing key gives: `m.get_or(k, 0)`");
-    }
-    refuse_old_form(tok, "INDEX_GET", "write `v[i]` for `v.get(i)`");
-}
-
 // The row of `v.name(args)`. An argument of `set` that is not stable has to come first.
 fn container_row(nid: u64, ty: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, AstNodes, ListItems, Io, Out, Console }
@@ -2063,12 +2057,12 @@ fn container_row(nid: u64, ty: u64) -> u64
     if tok_is(name, "view") {
         refuse_old_form(name, "VIEW", "no `view()` to read an element");
     }
+    if tok_is(name, "get_opt") {
+        refuse_old_form(name, "GET_OPT", "write `get` for `get_opt`");
+    }
     let row = find_method(nid, type_name(ty), true);
     if Methods[row].name.byte_at_or(0, 0) == 95 && !library_module(Tokens[name].module_id) {
         refuse_name(name, "method ", " is private to the standard library");
-    }
-    if tok_is(name, "get") {
-        refuse_old_read(name, ty);
     }
     let args = AstNodes[nid].b;
     if tok_is(name, "set") && AstNodes[nid].c == 2
@@ -2093,17 +2087,17 @@ fn check_container_row(nid: u64, sy: u64, row: u64) -> u64
     check_builtin(nid, row)
 }
 
-// Gives an index the form of a `get`, or an assignment to an element that of a `set`.
+// Gives an index the form of the method `[i]`, or an assignment to an element that of a `set`.
 fn check_element(nid: u64, method: str) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     let tok = AstNodes[nid].tok;
     let field = AstNodes[nid].d;
-    if State[0].pure_ctx != 0 {
-        refuse(tok, "only an element of a Vec<u64> variable is supported in a contract or range query");
-    }
     let value = field != 0 && AstNodes[field].kind != 43;
     let sy1 = sym_lookup(tok);
+    if State[0].pure_ctx != 0 && (field != 0 || SymTab[sy1 - 1].ty != 16) {
+        refuse(tok, "only an element of a Vec<u64> or Map<u64, u64> variable is supported in a contract or range query");
+    }
     if sy1 == 0 && !value {
         refuse_name(tok, "undefined variable ", "");
     }
@@ -2120,14 +2114,7 @@ fn check_element(nid: u64, method: str) -> u64
     if row == Methods.len() {
         refuse_name(tok, "", " has no elements to index");
     }
-    if ty == 14 || ty == 16 {
-        if same_text(method, "get") && AstNodes[nid].c != 0 {
-            refuse_old_form(AstNodes[nid].c, "MAP_COMPOUND", "say what a missing key counts as: `m[k] = m.get_or(k, 0) + x` for `m[k] += x`");
-        }
-        if same_text(method, "get") {
-            refuse_old_read(tok, ty);
-        }
-    } else if same_text(method, "set") && AstNodes[nid].e != 0 && AstNodes[nid].f == 0 {
+    if (ty == 5 || ty == 10) && same_text(method, "set") && AstNodes[nid].e != 0 && AstNodes[nid].f == 0 {
         refuse_old_form(AstNodes[nid].e, "COMPOUND_ASSIGN", "write `x += y` for `x = x + y`");
     }
     let args = append_item(0, AstNodes[nid].b);
@@ -2634,7 +2621,7 @@ fn expr_type(nid: u64) -> u64
         return check_element(nid, "set");
     }
     if k == 22 && (AstNodes[nid].d != 0 || (sym_lookup(tok) != 0 && SymTab[sym_lookup(tok) - 1].ty != 5)) {
-        return check_element(nid, "get");
+        return check_element(nid, "[i]");
     }
     if k == 8 {
         return check_column(nid, AstNodes[nid].a);
@@ -3377,7 +3364,7 @@ fn check_old(nid: u64)
         // A range inside or around `old` binds a number, which has no earlier value.
         let index = k == 2 && is_range_index(AstNodes[i].e);
         if ((k == 2 || k == 43 || k == 113 || k == 123) && AstNodes[i].e >= params && !index)
-            || ((k == 100 || k == 101 || k == 112 || k == 252) && AstNodes[i].f >= params) {
+            || ((k == 100 || k == 112 || k == 252 || (k == 7 && AstNodes[i].d == 2)) && AstNodes[i].f >= params) {
             refuse_name(AstNodes[i].tok, "`old` of ", ", which did not exist at the start of the function");
         }
         i += 1;
