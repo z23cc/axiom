@@ -297,12 +297,18 @@ printf 'module demo\n%s\nfn main() -> u64 { let v = [1, 2]; let mut t = 0; for i
     "$taker" > "$dir/moves.ax"
 accept "$dir/moves" 6
 
-# The prover has no model of `for`, so it accepts neither contract.
+# The prover finds the invariant of the range itself. Only one of these results is true.
 for result in n 0; do
     printf 'module demo\nfn count(n: u64) -> u64 ensures |r| { r == %s } { let mut t = 0; for i in 0..n { t = t + 1; } t }\nfn main() -> u64 { count(3) }\n' "$result" > "$dir/proof.ax"
     status=0
     "$compiler" --verify-only "$dir/proof.ax" > "$dir/log" 2>&1 || status=$?
-    if [ "$status" -ne 5 ] || ! grep -Fq 'UNPROVEN `count`: the self-hosted prover cannot use `for`' "$dir/log"; then
+    expected=5
+    text='UNPROVEN `count`: the inferred loop invariants do not imply it'
+    if [ "$result" = n ]; then
+        expected=0
+        text='PROVEN functions: 1'
+    fi
+    if [ "$status" -ne "$expected" ] || ! grep -Fq "$text" "$dir/log"; then
         echo "proof $result: got exit $status" >&2
         cat "$dir/log" >&2
         exit 1

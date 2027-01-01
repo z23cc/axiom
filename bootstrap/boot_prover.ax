@@ -195,7 +195,7 @@ fn written_place(nid: u64) -> u64
     if k == 253 || k == 254 {
         return new_place(2, tok, AstNodes[nid].f, 0, 5);
     }
-    if k == 124 && AstNodes[nid].ty == 5 {
+    if (k == 124 || k == 251) && AstNodes[nid].ty == 5 {
         return new_place(2, tok, AstNodes[nid].e, 0, 5);
     }
     if k == 16 {
@@ -307,6 +307,54 @@ fn smt_rebind(version: str, places: u64) -> u64
     }
     Out.str(") ");
     1
+}
+
+// A loop is its node 14. For a range, node 270 has one in `f` that only the prover knows: `while i
+// < high`, with the type of `i` in `ty`, which is 0 for every other loop.
+fn loop_at(nid: u64) -> u64
+    uses { AstNodes }
+{
+    if AstNodes[nid].kind == 270 {
+        return AstNodes[nid].f;
+    }
+    if AstNodes[nid].kind == 14 {
+        return nid;
+    }
+    0
+}
+
+fn find_loops(fi: u64)
+    uses { AstNodes, ListItems, Fns }
+{
+    let mut nid = Fns[fi].first_node;
+    while nid < Fns[fi].last_node {
+        if AstNodes[nid].kind == 270 {
+            let here = variable(nid, AstNodes[nid].e);
+            // No variable of the function has these slots. The first bound has the one before.
+            let high = variable(nid, Fns[fi].slots + 2 + 2 * nid);
+            let loop_id = new_node(14, AstNodes[nid].tok, binary(62, here, high), AstNodes[nid].b, 0);
+            AstNodes[loop_id].e = AstNodes[nid].c + 1;
+            AstNodes[loop_id].ty = AstNodes[nid].ty;
+            AstNodes[nid].f = loop_id;
+        }
+        let loop_id = loop_at(nid);
+        if loop_id != 0 {
+            let places = written_places(AstNodes[loop_id].e, AstNodes[loop_id].b);
+            AstNodes[loop_id].d = places;
+            if AstNodes[loop_id].ty != 0 {
+                AstNodes[loop_id].d = add_place(places, AstNodes[AstNodes[loop_id].a].b);
+            }
+        }
+        nid += 1;
+    }
+}
+
+// The value of the first bound of a range.
+fn range_start(loop_id: u64) -> u64
+    uses { AstNodes }
+{
+    let high = AstNodes[AstNodes[loop_id].a].c;
+    variable(high, AstNodes[high].e - 1)
 }
 
 fn declare_versions(version: str, places: u64)
@@ -434,7 +482,7 @@ fn meaning(nid: u64) -> u64
         || k == 12 || k == 13 || k == 14 || k == 15 || k == 16 || k == 20 || k == 21 || k == 25 || k == 32
         || k == 33 || k == 41 || k == 42 || k == 43 || k == 100 || k == 101 || k == 110 || k == 111 || k == 112 || k == 113
         || (k >= 122 && k <= 126) || k == 150 || k == 151 || k == 152 || (k >= 190 && k <= 195)
-        || k == 200 || k == 241 || k == 250 || (k >= 252 && k <= 254) {
+        || k == 200 || k == 241 || k == 251 || k == 270 || k == 250 || (k >= 252 && k <= 254) {
         return k;
     }
     0
@@ -684,14 +732,32 @@ fn smt_count_functions()
     }
 }
 
-// An expression without a value can only be a statement or the end of a block.
+// Opens a whole statement or its value. After a call, each vector that it changes is what the
+// callee leaves of its parameter, and only its contract says something of that.
 fn vc_effect(fi: u64, nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
-    if AstNodes[nid].kind == 253 || AstNodes[nid].kind == 254 {
+    let k = meaning(nid);
+    if k == 253 || k == 254 {
         return vc_write(fi, nid);
     }
-    vc_open(nid, 0)
+    if k != 4 {
+        return vc_open(nid, 0);
+    }
+    let mut opened = vc_call(nid, 0);
+    let mut cur = AstNodes[nid].b;
+    while cur != 0 {
+        let arg = ListItems[cur].node_id;
+        if AstNodes[arg].kind == 251 {
+            Out.str("(let ((");
+            smt_place(arg);
+            smt_slot(" m", arg);
+            Out.str(")) ");
+            opened += 1;
+        }
+        cur = ListItems[cur].next;
+    }
+    opened
 }
 
 // Opens what must hold for a write, and then the scope where the place has its new value.
@@ -711,7 +777,11 @@ fn vc_write(fi: u64, nid: u64) -> u64
     if index != 0 {
         opened += vc_open(index, 0);
     }
-    opened += vc_open(value, 0);
+    if k == 10 || k == 11 {
+        opened += vc_effect(fi, value);
+    } else {
+        opened += vc_open(value, 0);
+    }
     if k == 16 {
         smt_row_exists(nid, 0);
         opened += 1;
@@ -1148,7 +1218,7 @@ fn smt_term(nid: u64)
         Out.str(")");
     } else if k == 250 {
         smt_term(AstNodes[nid].a);
-    } else if k == 2 || k == 123 || k == 124 {
+    } else if k == 2 || k == 123 || k == 124 || k == 251 {
         Out.str("s");
         Out.u64(AstNodes[nid].e);
     } else if k == 21 {
@@ -1312,7 +1382,7 @@ fn smt_contract(call: u64, fi: u64, post: bool)
         while arg != 0 {
             let value = ListItems[arg].node_id;
             let k = AstNodes[value].kind;
-            if post && AstNodes[value].ty == 5 && (k == 124 || k == 250) {
+            if post && AstNodes[value].ty == 5 && (k == 124 || k == 250 || k == 251) {
                 // The callee's `old` reads the argument. What it leaves of it is unknown here.
                 smt_slot("(s", slot);
                 smt_slot(" m", value);
@@ -1413,7 +1483,7 @@ fn vc_open(nid: u64, guard: u64) -> u64
 {
     let k = meaning(nid);
     // These have a value in every state.
-    if k == 1 || k == 2 || k == 5 || k == 9 || k == 43 || k == 100 || k == 123 || k == 124
+    if k == 1 || k == 2 || k == 5 || k == 9 || k == 43 || k == 100 || k == 123 || k == 124 || k == 251
         || k == 150 || k == 252 || k == 1002 {
         return 0;
     }
@@ -1553,7 +1623,15 @@ fn vc_open(nid: u64, guard: u64) -> u64
         smt_in_range(nid, guard);
         return opened + 1;
     }
-    if k != 4 && k != 21 && k != 1001 && k != 1003 {
+    if k == 4 {
+        // The terms of an expression come after all of its effects. So a call that changes a
+        // variable of the caller must be a whole statement or its value, see vc_effect.
+        if changes_argument(nid) {
+            no_meaning(nid);
+        }
+        return vc_call(nid, guard);
+    }
+    if k != 21 && k != 1001 && k != 1003 {
         no_meaning(nid);
     }
     let opened = vc_items(nid, guard);
@@ -1566,18 +1644,7 @@ fn vc_open(nid: u64, guard: u64) -> u64
         Out.str(" longest)) ");
         return opened + 1;
     }
-    if k != 4 {
-        return opened;
-    }
-    let fi = AstNodes[nid].e;
-    smt_claim();
-    smt_guard(guard);
-    smt_contract(nid, fi, false);
-    Out.str(") (=> ");
-    smt_guard(guard);
-    smt_contract(nid, fi, true);
-    Out.str(") ");
-    opened + 2
+    opened
 }
 
 // Opens the condition that the exact result of node 3 or 32 is a value of its type.
@@ -1620,6 +1687,31 @@ fn smt_sum(nid: u64, op: u64)
     if op == 55 {
         Out.str(" 18446744073709551616)");
     }
+}
+
+fn vc_call(nid: u64, guard: u64) -> u64
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+{
+    let fi = AstNodes[nid].e;
+    let opened = vc_items(nid, guard);
+    smt_claim();
+    smt_guard(guard);
+    smt_contract(nid, fi, false);
+    Out.str(") (=> ");
+    smt_guard(guard);
+    smt_contract(nid, fi, true);
+    Out.str(") ");
+    opened + 2
+}
+
+fn changes_argument(call: u64) -> bool
+    uses { AstNodes, ListItems }
+{
+    let mut arg = AstNodes[call].b;
+    while arg != 0 && AstNodes[ListItems[arg].node_id].kind != 251 {
+        arg = ListItems[arg].next;
+    }
+    arg != 0
 }
 
 // The arguments of a call or the elements of a literal, from left to right.
@@ -1698,10 +1790,9 @@ fn vc_stmts(fi: u64, cur: u64, tail: u64, cont: u64)
 // I(head) => (guard is safe and (guard ? wp(body, I) : wp(rest, post))).
 // The head symbols are free in the negated VC, so any bad iteration is a witness.
 // The body also sees its measure at the loop head as d, to compare at its end.
-fn vc_loop(fi: u64, cur: u64, tail: u64, cont: u64)
+fn vc_loop(fi: u64, nid: u64, next: u64, tail: u64, cont: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
 {
-    let nid = ListItems[cur].node_id;
     let inv = AstNodes[nid].c;
     let cond = AstNodes[nid].a;
     let body = AstNodes[nid].b;
@@ -1735,7 +1826,7 @@ fn vc_loop(fi: u64, cur: u64, tail: u64, cont: u64)
     if has_item(inv, probed()) {
         Out.str("true");
     } else {
-        vc_stmts(fi, ListItems[cur].next, tail, cont);
+        vc_stmts(fi, next, tail, cont);
     }
     close_parens(opened);
 }
@@ -1771,6 +1862,17 @@ fn smt_invariants(nid: u64)
 fn vc_loop_end(nid: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
+    if AstNodes[nid].ty != 0 {
+        // The next value of a range. It ends by itself, and its variable is below the end here.
+        let here = AstNodes[AstNodes[nid].a].b;
+        smt_slot("(let ((s", AstNodes[here].e);
+        Out.str(" (+ ");
+        smt_term(here);
+        Out.str(" 1))) ");
+        smt_invariants(nid);
+        Out.str(")");
+        return;
+    }
     let measure = AstNodes[nid].f;
     if measure == 0 || probed() != 0 {
         smt_invariants(nid);
@@ -1839,7 +1941,24 @@ fn vc_next(fi: u64, cur: u64, tail: u64, cont: u64)
         }
         close_parens(opened + 1);
     } else if k == 14 {
-        vc_loop(fi, cur, tail, cont);
+        vc_loop(fi, nid, next, tail, cont);
+    } else if k == 270 {
+        // Each bound has one value, also if the body changes what it reads.
+        let loop_id = AstNodes[nid].f;
+        let high = AstNodes[AstNodes[loop_id].a].c;
+        let opened = vc_open(AstNodes[nid].a, 0) + vc_open(AstNodes[nid].c, 0);
+        smt_slot("(let ((s", AstNodes[range_start(loop_id)].e);
+        Out.str(" ");
+        smt_term(AstNodes[nid].a);
+        smt_slot(")(s", AstNodes[high].e);
+        Out.str(" ");
+        smt_term(AstNodes[nid].c);
+        smt_slot(")) (let ((s", AstNodes[nid].e);
+        Out.str(" ");
+        smt_term(range_start(loop_id));
+        Out.str(")) ");
+        vc_loop(fi, loop_id, next, tail, cont);
+        close_parens(opened + 2);
     } else {
         no_meaning(nid);
     }
@@ -2032,11 +2151,11 @@ fn smt_declarations(fi: u64)
         if (AstNodes[nid].kind == 4 || meaning(nid) == 1003) && AstNodes[nid].ty != 1 {
             declare_const("c", nid, AstNodes[nid].ty);
         }
-        if AstNodes[nid].ty == 5 && (AstNodes[nid].kind == 124 || AstNodes[nid].kind == 250) {
+        if AstNodes[nid].ty == 5 && (AstNodes[nid].kind == 124 || AstNodes[nid].kind == 250 || AstNodes[nid].kind == 251) {
             declare_const("m", nid, 5);
         }
-        if AstNodes[nid].kind == 14 {
-            declare_versions("h", AstNodes[nid].d);
+        if loop_at(nid) != 0 {
+            declare_versions("h", AstNodes[loop_at(nid)].d);
         }
         nid += 1;
     }
@@ -2159,7 +2278,7 @@ fn lacks_invariant(fi: u64) -> bool
 {
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
-        if AstNodes[nid].kind == 14 && AstNodes[nid].c == 0 {
+        if loop_at(nid) != 0 && AstNodes[loop_at(nid)].c == 0 {
             return true;
         }
         nid += 1;
@@ -2250,13 +2369,13 @@ fn is_position(nid: u64, slot: u64) -> bool
         || is_position(AstNodes[nid].c, slot))
 }
 
-// The `let` of a variable of the function among the nodes before `end`, or 0.
+// The `let` or `for` of a variable of the function among the nodes before `end`, or 0.
 fn let_of(slot: u64, first: u64, end: u64) -> u64
     uses { AstNodes }
 {
     let mut nid = first;
     while nid < end {
-        if AstNodes[nid].kind == 10 && AstNodes[nid].e == slot {
+        if (AstNodes[nid].kind == 10 || AstNodes[nid].kind == 270) && AstNodes[nid].e == slot {
             return nid;
         }
         nid += 1;
@@ -2294,10 +2413,14 @@ fn term_at_head(nid: u64, loop_id: u64, slot: u64, value: u64, part: u64, part_v
         if AstNodes[nid].e == slot {
             return value;
         }
-        let local = let_of(AstNodes[nid].e, AstNodes[loop_id].e, loop_id);
+        let mut local: u64 = 0;
+        if loop_id != 0 {
+            local = let_of(AstNodes[nid].e, AstNodes[loop_id].e, AstNodes[loop_id].b);
+        }
         if local == 0 {
             return nid;
         }
+        // `a` is 1 for `let mut`, and the first bound of a range.
         if AstNodes[local].a != 0 {
             return 0;
         }
@@ -2457,6 +2580,48 @@ fn guess_from_condition(fi: u64, loop_id: u64, cond: u64)
     guess_from_result(fi, loop_id, low, high);
 }
 
+// The variable moves from the first bound to the last, or stays at the first if that is greater.
+// The bound itself is the limit: the promise of the function has it, and not its value.
+fn guess_from_range(fi: u64, loop_id: u64, end: u64)
+    uses { State, Tokens, AstNodes, ListItems, Params, Fns }
+{
+    let here = AstNodes[AstNodes[loop_id].a].b;
+    let high = AstNodes[AstNodes[loop_id].a].c;
+    let low = range_start(loop_id);
+    guess(loop_id, binary(65, here, low));
+    guess(loop_id, binary(71, binary(63, here, high), binary(60, here, low)));
+    guess_from_result(fi, loop_id, here, end);
+}
+
+// A promise about only the parameters and tables can already hold in the loop.
+fn guess_from_contract(fi: u64, loop_id: u64)
+    uses { AstNodes, ListItems, Fns }
+{
+    let mut first = Fns[fi].first_node;
+    let mut post = Fns[fi].ens_head;
+    while post != 0 {
+        let promise = ListItems[post].node_id;
+        // The nodes of each clause follow those of the one before.
+        let mut nid = first;
+        while nid <= promise && !reads_variable(nid, result_slot(fi)) {
+            nid += 1;
+        }
+        if nid > promise {
+            guess(loop_id, promise);
+        }
+        first = promise + 1;
+        post = ListItems[post].next;
+    }
+}
+
+fn reads_variable(nid: u64, slot: u64) -> bool
+    uses { AstNodes }
+{
+    let k = AstNodes[nid].kind;
+    ((k == 2 || k == 43 || k == 113 || k == 123) && AstNodes[nid].e == slot)
+        || ((k == 100 || k == 101 || k == 112 || k == 252) && AstNodes[nid].f == slot)
+}
+
 // What the function promises for its result can hold for a variable of the loop, with the counter
 // for the limit, or for only the part that the counter has passed.
 fn guess_from_result(fi: u64, loop_id: u64, counter: u64, limit: u64)
@@ -2575,7 +2740,7 @@ fn guess_from_branches(fi: u64, loop_id: u64, outside: bool)
     uses { AstNodes, ListItems, Fns }
 {
     let mut nid = AstNodes[loop_id].e;
-    while nid < loop_id {
+    while nid < AstNodes[loop_id].b {
         if AstNodes[nid].kind == 13 {
             guess_from_arm(fi, loop_id, AstNodes[nid].a, AstNodes[nid].b, true, outside);
             if AstNodes[nid].c != 0 {
@@ -2742,14 +2907,16 @@ fn smt_proven_orders(fi: u64)
     }
 }
 
-// The loop whose body has this one, or 0.
+// The loop whose body has this one, or 0. The block of a body has a greater number than its nodes.
 fn parent_loop(fi: u64, loop_id: u64) -> u64
     uses { AstNodes, Fns }
 {
-    let mut nid = loop_id + 1;
+    let inside = AstNodes[loop_id].b;
+    let mut nid = inside + 1;
     while nid < Fns[fi].last_node {
-        if AstNodes[nid].kind == 14 && AstNodes[nid].e <= loop_id {
-            return nid;
+        let parent = loop_at(nid);
+        if parent != 0 && parent != loop_id && AstNodes[parent].e <= inside {
+            return parent;
         }
         nid += 1;
     }
@@ -2841,12 +3008,18 @@ fn infer_invariants(fi: u64)
     let first_item = ListItems.len();
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
-        if AstNodes[nid].kind == 14 && AstNodes[nid].c == 0 {
-            guess_from_condition(fi, nid, AstNodes[nid].a);
-            guess_from_variables(fi, nid);
-            guess_from_branches(fi, nid, false);
+        let loop_id = loop_at(nid);
+        if loop_id != 0 && AstNodes[loop_id].c == 0 {
+            if loop_id == nid {
+                guess_from_condition(fi, nid, AstNodes[nid].a);
+            } else {
+                guess_from_range(fi, loop_id, AstNodes[nid].c);
+            }
+            guess_from_contract(fi, loop_id);
+            guess_from_variables(fi, loop_id);
+            guess_from_branches(fi, loop_id, false);
             // Without an end, a loop can have any result.
-            if AstNodes[nid].f == 0 {
+            if loop_id == nid && AstNodes[nid].f == 0 {
                 unproven(fi, ": the self-hosted prover cannot use this `while` without an `invariant` or `decreases`");
             }
         }
@@ -2855,10 +3028,11 @@ fn infer_invariants(fi: u64)
     // The node of an inner loop comes before the one of its outer loop.
     while nid > Fns[fi].first_node {
         nid -= 1;
-        if AstNodes[nid].kind == 14 && (AstNodes[nid].c == 0 || AstNodes[nid].c >= first_item) {
-            let parent = parent_loop(fi, nid);
+        let loop_id = loop_at(nid);
+        if loop_id != 0 && (AstNodes[loop_id].c == 0 || AstNodes[loop_id].c >= first_item) {
+            let parent = parent_loop(fi, loop_id);
             if parent != 0 {
-                guess_from_parent(fi, nid, parent);
+                guess_from_parent(fi, loop_id, parent);
             }
         }
     }
@@ -2877,8 +3051,9 @@ fn infer_ranges(fi: u64, first_item: u64) -> bool
     let count = ListItems.len();
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
-        if AstNodes[nid].kind == 14 && (AstNodes[nid].c == 0 || AstNodes[nid].c >= first_item) {
-            guess_from_branches(fi, nid, true);
+        let loop_id = loop_at(nid);
+        if loop_id != 0 && (AstNodes[loop_id].c == 0 || AstNodes[loop_id].c >= first_item) {
+            guess_from_branches(fi, loop_id, true);
         }
         nid += 1;
     }
@@ -2898,8 +3073,8 @@ fn filter_invariants(fi: u64, first_item: u64)
         changed = false;
         let mut nid = Fns[fi].first_node;
         while nid < Fns[fi].last_node {
-            if AstNodes[nid].kind == 14 && AstNodes[nid].c >= first_item {
-                changed = keep_proven(fi, nid) || changed;
+            if loop_at(nid) != 0 && AstNodes[loop_at(nid)].c >= first_item {
+                changed = keep_proven(fi, loop_at(nid)) || changed;
             }
             nid += 1;
         }
@@ -3000,13 +3175,7 @@ fn prove(fi: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
 {
     let calls = check_provable(fi);
-    let mut nid = Fns[fi].first_node;
-    while nid < Fns[fi].last_node {
-        if AstNodes[nid].kind == 14 {
-            AstNodes[nid].d = written_places(AstNodes[nid].e, nid);
-        }
-        nid += 1;
-    }
+    find_loops(fi);
     let inferred = lacks_invariant(fi);
     let answer = solve(fi);
     if answer != 0 && inferred {
