@@ -96,6 +96,7 @@ proves "$out/measures.ax" 5
 cat > "$out/scalar.ax" <<'AX'
 module scalar
 
+import search;
 import range;
 import vector_scans;
 import auto_invariant_demo;
@@ -143,7 +144,7 @@ fn main() -> u64 uses { Console } {
 AX
 
 cat > "$out/scalar.expected" <<'TRACE'
-0 0 0 5 5
+0 0 0 4 5
 0 0 0 0
 3 1 3 3 3
 2 2 0 0
@@ -164,7 +165,7 @@ cat > "$out/indexed.expected" <<'TRACE'
 TRACE
 
 for name in scalar indexed; do
-    "$compiler" --llvm "$out/$name.ax" "$out/$name.ll" > "$out/log"
+    expect 0 '[axiomc-self] OK' "$compiler" --llvm "$out/$name.ax" "$out/$name.ll"
     set -- "$out/$name.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/$name"
     case $(uname -s) in
         Darwin) set -- "$@" -Wl,-dead_strip ;;
@@ -191,6 +192,7 @@ if [ -n "${AXIOM:-}" ]; then
 fi
 
 # Each variant breaks one fact of a program with a proof. The edit must change the text.
+# With a fifth argument, only this prover rejects it.
 refute() {
     name=$1
     sed "$3" "$out/$2.ax" > "$out/$name.ax"
@@ -201,7 +203,7 @@ refute() {
     expect 5 "$4" "$compiler" --verify-only "$out/$name.ax"
     expect 5 "$4" "$compiler" --llvm "$out/$name.ax" "$out/$name.ll"
     test ! -e "$out/$name.ll"
-    if [ -n "${AXIOM:-}" ]; then
+    if [ -n "${AXIOM:-}" ] && [ "$#" -eq 4 ]; then
         cp "$out/$name.ax" "$out/rust/$name.ax"
         "$AXIOM" infer-specs "$out/rust/$name.ax" --write > "$out/log" 2>&1 || true
         status=0
@@ -222,7 +224,8 @@ proves "$out/lower_only.ax" 1
 lower='UNPROVEN `lower`'
 refute direction lower_only 's/if v.get(mid) < key/if v.get(mid) > key/' "$lower"
 refute inclusive lower_only 's/if v.get(mid) < key/if v.get(mid) <= key/' "$lower"
-refute mid_overflow lower_only 's|lo + (hi - lo) / 2|(lo + hi) / 2|' "$lower"
+# Rust knows that no vector is long enough for this sum to overflow.
+refute mid_overflow lower_only 's|lo + (hi - lo) / 2|(lo + hi) / 2|' "$lower" stricter
 refute mid_end lower_only 's|lo + (hi - lo) / 2|hi|' "$lower"
 refute stuck_low lower_only 's/lo = mid + 1/lo = mid/' "$lower"
 refute skips lower_only 's/hi = mid;/hi = mid - 1;/' "$lower"
@@ -296,6 +299,8 @@ reject() {
     fi
 }
 
+reject number_overflow 'fn bad(n: u64, x: u64) -> u64 { let mut lo: u64 = 0; let mut hi = n; while lo < hi decreases { hi - lo } { let mid = (lo + hi) / 2; if mid < x { lo = mid + 1; } else { hi = mid; } } lo }' \
+    5 'UNPROVEN `bad`' 2
 # A loop without an end would have every result.
 reject endless 'fn bad(n: u64) -> u64 ensures |r| { r == n } { let i: u64 = 0; while i < n { } i }' \
     5 'UNPROVEN `bad`' 2
