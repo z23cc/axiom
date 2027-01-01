@@ -49,7 +49,13 @@ pub(crate) fn stamp_stdlib_origin(m: &mut Module, mod_name: &str, trusted_extern
     for item in &mut m.items {
         match item {
             Item::Struct(s) => s.origin_module = origin.clone(),
-            Item::Fn(f) => f.origin_module = origin.clone(),
+            Item::Fn(f) => {
+                f.origin_module = origin.clone();
+                if mod_name == "std_result" && f.name == "__axiom_vec_pop" {
+                    // `Vec.pop` itself removes the element.
+                    shorthand::unmark_option_reads(&mut f.body);
+                }
+            }
             Item::ExternFn(ef) => {
                 ef.origin_module = origin.clone();
                 if trusted_externs {
@@ -92,16 +98,6 @@ fn auto_modules() -> &'static BTreeMap<&'static str, Module> {
                     panic!("invalid embedded stdlib module {name}: {}", e.message)
                 });
                 stamp_stdlib_origin(&mut std_mod, name, true);
-                if name == "std_result" {
-                    // `Vec.pop` itself removes the element.
-                    for item in &mut std_mod.items {
-                        if let Item::Fn(f) = item
-                            && f.name == "__axiom_vec_pop"
-                        {
-                            shorthand::unmark_option_reads(&mut f.body);
-                        }
-                    }
-                }
                 m.insert(name, std_mod);
             }
         }
