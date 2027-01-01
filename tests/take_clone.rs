@@ -38,6 +38,101 @@ fn take_gives_the_container_a_new_owner() {
 }
 
 #[test]
+fn a_new_name_for_a_borrowed_value_only_borrows_it() {
+    let items = "struct C { v: Vec<u64> }
+        fn rows() -> Map<u64, Vec<u64>> {
+            let mut m = Map<u64, Vec<u64>>.new(); m[1] = [5]; m
+        }";
+    let list = "let mut g = [[5]];";
+    let map = "let mut m = rows();";
+    for (body, code) in [
+        ("let y = g[0]; let mut y = y; y.push(1);", "CONTAINER_ALIAS"),
+        ("let y = g[0]; let mut y = (y);", "CONTAINER_ALIAS"),
+        (
+            "let y = g[0]; let y = y; let y = y; let mut y = y;",
+            "CONTAINER_ALIAS",
+        ),
+        (
+            "for i in 0..2 { let y = g[0]; let mut y = y; y.push(1); }",
+            "CONTAINER_ALIAS",
+        ),
+        (
+            "for y in g { let y = y.clone(); let y = g[0]; let mut y = y; }",
+            "CONTAINER_ALIAS",
+        ),
+        (
+            "let y = if true { g[0] } else { g[0] }; let mut y = y;",
+            "CONTAINER_ALIAS",
+        ),
+        (
+            "let y = match g.len() { 1 => g[0], _ => g[0] }; let mut y = y;",
+            "CONTAINER_ALIAS",
+        ),
+        ("let y = m[1]; let mut y = y;", "CONTAINER_ALIAS"),
+        (
+            "let y = m.get_or(1, [1]); let mut y = y;",
+            "CONTAINER_ALIAS",
+        ),
+        (
+            "let b = [StrBuf.new()]; let y = b[0]; let mut y = y;",
+            "CONTAINER_ALIAS",
+        ),
+        (
+            "let b: Vec<Vec<u8>> = [[5]]; let y = b[0]; let mut y = y;",
+            "CONTAINER_ALIAS",
+        ),
+        // The name still borrows when it goes to another place.
+        (
+            "let y = g[0]; let y = y; let c = new C { v: y };",
+            "MVS_MOVE_FROM_BORROW",
+        ),
+        (
+            "let y = g[0]; let y = y; let h = [y];",
+            "MVS_MOVE_FROM_BORROW",
+        ),
+        (
+            "let y = g[0]; let y = y; let z = take y;",
+            "MVS_MOVE_FROM_BORROW",
+        ),
+        // A part of a struct or tuple gets no second name at all.
+        (
+            "let c = new C { v: [5] }; let y = c.v; let mut y = y;",
+            "DROP_ALIAS",
+        ),
+        (
+            "let t = ([5], 1); let y = t.0; let mut y = y;",
+            "DROP_ALIAS",
+        ),
+        (
+            "let c = [new C { v: [5] }]; let y = c[0]; let mut y = y;",
+            "DROP_ALIAS",
+        ),
+    ] {
+        let source = format!("module m\n{items}\nfn main() -> u64 {{ {list} {map} {body} 1 }}");
+        engines::refused(&source, code);
+    }
+    engines::agree_all(
+        items,
+        "",
+        &[
+            (
+                "let y = [5]; let y = y; let mut y = y; y.push(1); y.len()",
+                2,
+            ),
+            (
+                "let mut y = [5]; y = [6, 7]; let mut y = y; y.push(1); y.len()",
+                3,
+            ),
+            (&format!("{list} let y = g[0]; let y = y; y.len()"), 1),
+            (
+                &format!("{list} let y = g[0]; let mut y = y.clone(); y.push(1); g[0].len()"),
+                1,
+            ),
+        ],
+    );
+}
+
+#[test]
 fn an_immutable_name_does_not_change_at_any_depth() {
     let items = "struct B { v: Vec<Vec<u64>> }
         struct C { v: Vec<u64> }

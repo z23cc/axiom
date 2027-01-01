@@ -281,13 +281,22 @@ impl Checker<'_> {
             return;
         };
         let kind = container.split('<').next().unwrap_or(container);
-        // `let v = v;` hides the old name, but only up to the end of its block.
+        // `let v = v;` hides the old name, but only up to the end of its block. The owner of a
+        // borrowed value stays, so the new name also borrows it and cannot be mutable.
+        let is_local = info.binding_id >= self.block_from;
         let is_gone = source == name
-            && (info.binding_id >= self.block_from || self.block_depth == 1 && self.is_owned(info));
+            && match self.is_owned(info) {
+                true => is_local || self.block_depth == 1,
+                false => is_local && !mutable,
+            };
         if !matches!(kind, "Vec" | "Map" | "StrBuf") || is_gone {
             return;
         }
-        let message = if source == name {
+        let message = if source == name && is_local {
+            format!(
+                "'{name}' only borrows this {kind}, so a change of the new '{name}' would also change the value that it is from"
+            )
+        } else if source == name {
             format!(
                 "the new '{name}' and the one outside of this block would be two names of one {kind}, so a change of one would also change the other"
             )
