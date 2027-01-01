@@ -604,7 +604,7 @@ fn a_name_that_now_means_another_item_is_a_change() {
     ];
     let mut wrong = Vec::new();
     for (name, lib, both, only, expected) in rows {
-        let lib = format!("module lib;\n{lib}\n");
+        let lib = format!("module lib\n{lib}\n");
         let [old, new] = only
             .map(|o| format!("module main\nimport lib;\n{both}\n{o}\nfn main() -> u64 {{ 0 }}\n"));
         let versions = Versions::new(&two_files([&lib, &old]), &two_files([&lib, &new]));

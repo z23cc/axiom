@@ -344,7 +344,6 @@ fn a_write_ends_borrows_of_resources_even_through_branches_and_aliases() {
     for (setup, borrow, write, cause) in [
         (MAP, map, "m.clear();", "m.clear"),
         (MAP, map, "m.remove(1);", "m.remove"),
-        (MAP, map, "m[1] = make(2);", "m.set"),
         (MAP, map, "m[1] = make(2);", "m[...] = ..."),
         (MAP, map, "m = Map<u64, R>.new();", "m = ..."),
         (VEC, vec, "v.set(0, make(2));", "v.set"),
@@ -441,7 +440,7 @@ fn continue_cannot_carry_a_dropped_element_into_the_next_iteration() {
         }}"
     );
     let out = refused(&source, "DROP_EXPIRED_BORROW");
-    assert!(out.contains("'x'") && out.contains("v.set"), "{out}");
+    assert!(out.contains("'x'") && out.contains("v[...] = ..."), "{out}");
 }
 
 #[test]

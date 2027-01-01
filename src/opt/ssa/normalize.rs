@@ -530,8 +530,8 @@ fn unwrap(m: Maybe) -> u64 {
 }
 fn lookup(n: u64) -> u64 {
     let mut m = Map<u64, u64>.new();
-    m[7] = n;
-    let a = m.get_or(7, 0);
+    m.set(7, n);
+    let a = m.get(7);
     if m.has(7) { return a + 1; }
     0
 }

@@ -59,10 +59,14 @@ cargo build --locked --bin axiom
 sh bootstrap/compare-seed.sh "$PWD/target/debug/axiom" "$PWD/target/bootstrap/axiomc"
 ```
 
-The subset supports pure modules, multiple `ensures` clauses sharing one
-result binding, scalar `if` expressions in functions and contracts and exhaustive two-arm
-boolean `match` at the end of a function. The rebuild runs
+The subset supports pure modules, an `ensures` clause with several conditions for one
+result binding and `if` expressions in functions and contracts. The rebuild runs
 `examples/pure_core.ax` and checks that it returns 42.
+
+The compiler refuses each old spelling that `axiom fix --syntax` replaces. The error has
+the code of the Rust compiler, such as `SYNTAX_VIEW`, and the text to write instead. The
+few that need a decision by hand are only a warning there, and this compiler still accepts
+them. `tests/old-syntax.sh` lists both groups.
 
 Imports search the importing file’s directory for `name.ax` and
 `name/mod.ax`. A local `axiom.toml` also enables the `src` directory and
@@ -112,8 +116,8 @@ Z3 stops at a limit of work and not of time, so a proof does not depend on how
 busy the machine is. Only a query that hangs ends after ten minutes.
 
 The LLVM backend accepts named `Vec<u64>` values and vector literals as read-only borrows
-in ordinary functions. Contracts can use `v.view().len()` and
-`v.view().get(i)` to reason about reads. The verifier checks the index
+in ordinary functions. Contracts can use `v.len()` and
+`v[i]` to reason about reads. The verifier checks the index
 bound on each path. A caller whose preconditions cannot be proved still
 needs runtime checks and fails strict verification.
 The caller can mutate a named vector after the call. Literal arguments
@@ -143,8 +147,7 @@ the parts of `std_json` that the program can reach. All reachable code must be
 in the subset.
 
 A struct field or a local variable can be a `Vec<u64>`, `Vec<u8>`,
-`Map<str, u64>`, `Map<u64, u64>` or `StrBuf`. `Map.new()` is the same as
-`Map<u64, u64>.new()`. Each container has one owner, the
+`Map<str, u64>`, `Map<u64, u64>` or `StrBuf`. Each container has one owner, the
 `let` that binds its constructor or the struct around it, and is released
 exactly once on every path. A function can return a struct that owns containers
 if the result is a literal or another call. The checker rejects copying,
@@ -154,7 +157,7 @@ replacing or passing such a struct, and returning a named one.
 `let` also moves a struct that owns containers. The old variable has no value
 until it gets a new one with `v = ..`. A named container in a field of a new
 struct moves there without `take`. `v.clone()` is an independent copy of a
-container. `v[i]` and `m[k]` are `get`, `v[i] = x` and `m[k] = x` are `set`, and
+container. `m.get_or(k, d)` reads a map, and `m[k] = x` writes it.
 `v[i] += x` evaluates `i` and `x` once. `[]` is an empty `Vec<u64>` or
 `Vec<u8>`, whichever its place has. An integer literal that goes into a
 `Vec<u8>` must be at most 255. Three forms of Stage-0 are refused: moving a
@@ -233,13 +236,12 @@ builds such a variant, and `Event.Data as d => d.n` reads its fields. Enums
 with fields cannot be compared with `==`.
 
 Ordinary functions can pass and return enum values. A `match` on a `u64`, an
-`i64`, a `bool` or an enum can appear wherever an expression can,
-including as a statement. Patterns can be integers, `true`, `false`, variants,
+`i64` or an enum can appear wherever an expression can,
+including as a statement. Patterns can be integers, variants,
 alternatives joined with `|` and `_`. Each value must have exactly one arm,
 and a match on an integer needs a `_` arm. Rust only warns about some programs
-that this rule rejects. Arms can be calls without a value. The prover supports
-a function-tail match with the two arms `true` and `false` and reports any
-other form as UNPROVEN.
+that this rule rejects. Arms can be calls without a value. The prover reports
+such a match as UNPROVEN.
 
 A `str` has the methods `len`, `byte_at`, `byte_at_or`, `slice`, `slice_eq`,
 `slices_eq`, `parse_u64` and `find_byte`, and `==` and `!=` compare its bytes.
@@ -279,7 +281,7 @@ model, update it with
 `python3 bootstrap/tests/ownership.py COMPILER --rust AXIOM --write`.
 
 The verifier proves contracts on these functions. In `ensures`, a parameter
-name means its final value and `old(..)` its value on entry. Each `v.set(i, x)`
+name means its final value and `old(..)` its value on entry. Each `v[i] = x`
 is modeled as an array store with a proved index bound. After a call takes a
 vector, the caller knows only what the callee's contract states about the
 result. The compare-exchange and four-element sorting examples are proved. In
@@ -291,8 +293,7 @@ a call must be a whole statement or the value of a `let`, an assignment or a
 
 A local `Map<u64, u64>` has a model too: which keys it has, their values and how
 many they are. It covers `set`, `has`, `get_or`, `len`, `remove` and `clear`, and
-an `invariant` can use `has`, `get_or` and `len`. `get` and `m[k]` are reported
-as UNPROVEN.
+an `invariant` can use `has`, `get_or` and `len`.
 
 Variables, whole vectors, table columns and the number of rows are one kind of
 place for the verifier. At the head of a loop it forgets every place that the
@@ -357,8 +358,11 @@ As in `axiom check`, the preconditions of calls in a test are not proved.
 
 Treat `seed/axiomc.ll` as executable input. Review its source revision before
 running it. The checksum detects accidental changes but does not authenticate
-the repository. This initial seed was emitted from revision
-`b830ffa6932952415adf2f09fbd79c02d44c4584` on macOS arm64.
+the repository. This seed was emitted from revision
+`32baeddc8ba0c2a018910d2623b454ee235a6b4c` on macOS arm64. It is the first one
+that accepts the methods of text, `v[i] = x`, `take`, `clone` and `pub`. The
+seed before it, from `b830ffa6932952415adf2f09fbd79c02d44c4584`, compiles that
+revision to the same bytes.
 To reproduce it independently, use a clean checkout of that revision and
 run the following commands. Compare the resulting file with the seed in
 the current checkout using `cmp`.

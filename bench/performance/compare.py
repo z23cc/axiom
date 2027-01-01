@@ -57,9 +57,9 @@ def fixtures(folder):
     for i in range(100):
         copies.append(
             f"fn copy{i}(v: Vec<u64>) -> u64 {{ let n = v.len(); let mut out = Vec.with_capacity(n); "
-            f"for j in 0..n {{ out.push(v.get(j) +% {i}); }} out.wrapping_sum() }}"
+            f"for j in 0..n {{ out.push(v[j] +% {i}); }} out.wrapping_sum() }}"
         )
-    copies.append("fn main() -> u64 { let mut v = Vec.new(); for j in 0..64 { v.push(j); }")
+    copies.append("fn main() -> u64 { let mut v: Vec<u64> = []; for j in 0..64 { v.push(j); }")
     copies.append(" +% ".join(f"copy{i}(v)" for i in range(100)) + " }")
     (folder / "vector_loops.ax").write_text("\n".join(copies))
 
@@ -72,10 +72,10 @@ def fixtures(folder):
 fn main() -> u64 {{
     let mut answer: u64 = 0;
     arena {{
-        let mut m = Map.with_capacity({cap});
-        for i in 0..{count} {{ m.set(i, i); }}
-        m.set(7, 55);
-        answer = m.get(7) + m.len();
+        let mut m = Map<u64, u64>.with_capacity({cap});
+        for i in 0..{count} {{ m[i] = i; }}
+        m[7] = 55;
+        answer = m.get_or(7, 0) + m.len();
     }}
     answer
 }}

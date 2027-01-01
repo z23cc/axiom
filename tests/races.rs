@@ -21,7 +21,7 @@ fn by_value(x: u64) uses { T } { apply(keep, x); }
 fn eat(take b: StrBuf) -> u64 { b.len() }
 fn size(v: Vec<u64>) -> u64 { v.len() }
 fn put(mut v: Vec<u64>, i: u64, x: u64) { v[i] = x; }
-fn turns(mut v: Vec<u64>, f: fn(u64) -> u64) uses { Task } { let n = v.len(); par_for i in 0..n { v[i] = f(i); } }
+fn turns(mut v: Vec<u64>, f: fn(u64) -> u64) uses { Task } { let n = v.len(); par_for i in 0..n { v.set(i, f(i)); } }
 fn go(f: fn(u64) -> u64, c: Channel<u64>) uses { Task } { spawn { c.send(f(1)); } }
 fn pass(f: fn(u64) -> u64, c: Channel<u64>) uses { Task } { go(f, c); }
 effect Ask { fn ask(x: u64) -> u64; }
@@ -35,7 +35,7 @@ fn later(c: Channel<u64>) uses { Ask, Task } { spawn { c.send(Ask.ask(1)); } }
 fn through(n: u64) -> u64 uses { Ask, Task } { asks(n) }
 fn of(f: fn(u64) -> u64 uses { Ask }, n: u64) -> u64 uses { Ask, Task } { let mut s = 0; par_for i in 0..n reduce(+: s) { s += f(i); } s }
 fn before(n: u64) -> u64 uses { Ask, Task } { let k = Ask.ask(n); let mut s = 0; par_for i in 0..n reduce(+: s) { s += i; } s + k }
-fn into(mut v: Vec<u64>) uses { Ask, Task } { let n = v.len(); par_for i in 0..n { v[i] = Ask.ask(i); } }
+fn into(mut v: Vec<u64>) uses { Ask, Task } { let n = v.len(); par_for i in 0..n { v.set(i, Ask.ask(i)); } }
 fn rows() uses { T, Ask, Task } { let n = T.len(); par_for i in 0..n { T[i].a = Ask.ask(i); } }
 ";
 
@@ -102,10 +102,7 @@ fn a_turn_of_par_for_changes_only_what_is_its_own() {
             "V par_for i in 0..9 { let k = i; if k < 99 { let i = k % 2; v[i] = k; } } v[0]",
             "v",
         ),
-        (
-            "V par_for i in 0..9 { v[i] = v.wrapping_sum(); } v[0]",
-            "v",
-        ),
+        ("V par_for i in 0..9 { v[i] = v.wrapping_sum(); } v[0]", "v"),
         ("V par_for i in 0..9 { v[i] = size(v); } v[0]", "v"),
         (
             "V let g = |x| v[x + 1]; par_for i in 0..9 { v.set(i, g(i)); } v[0]",

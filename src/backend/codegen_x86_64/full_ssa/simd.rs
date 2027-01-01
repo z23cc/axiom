@@ -401,6 +401,7 @@ impl X86Emitter {
                 checked_dst,
                 checked_a,
                 checked_b,
+                b_first,
             } => {
                 // RCX = start, RAX = end
                 self.emit_load_rbp_neg_rcx(iv_off);
@@ -423,7 +424,8 @@ impl X86Emitter {
                         self.emit_x86_load_vec_handle_rax(layout, vec, slot);
                         self.emit_mov_rr(reg, 0);
                     }
-                    let flags = op.checked_map_flags(*checked_a, *checked_b, *checked_dst);
+                    let flags =
+                        op.checked_map_flags(*checked_a, *checked_b, *checked_dst, *b_first);
                     self.emit(&[0x41, 0xb9, flags, 0, 0, 0]); // MOV R9D, flags
                     self.emit_x86_ext_rt_call("axiom_checked_map_range")?;
                     let done = self.bind_label();
@@ -431,11 +433,14 @@ impl X86Emitter {
                     return Ok(());
                 }
 
-                if *checked_a {
-                    self.emit_x86_vec_range_check(layout, *a_vec, *a_slot);
+                let mut reads = [(checked_a, a_vec, a_slot), (checked_b, b_vec, b_slot)];
+                if *b_first {
+                    reads.reverse();
                 }
-                if *checked_b {
-                    self.emit_x86_vec_range_check(layout, *b_vec, *b_slot);
+                for (checked, vec, slot) in reads {
+                    if *checked {
+                        self.emit_x86_vec_range_check(layout, *vec, *slot);
+                    }
                 }
                 if *checked_dst {
                     self.emit_x86_vec_range_check(layout, *dst_vec, *dst_slot);

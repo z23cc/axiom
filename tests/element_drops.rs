@@ -84,7 +84,7 @@ fn gives([ty, new, size]: [&str; 3], turns: &[&str], value: usize) {
 fn a_map_and_a_channel_give_back_the_memory_of_their_values() {
     let maps = [
         "let mut m = Map<u64, T>.new(); m[1] = new(4); m[2] = new(3); size(m.get(1))",
-        "let mut m = Map<str, T>.new(); m[\"a\"] = new(4); m[\"b\"] = new(3); size(m.get_or(\"a\", 0))",
+        "let mut m = Map<str, T>.new(); m[\"a\"] = new(4); m[\"b\"] = new(3); size(m.get(\"a\"))",
         "let mut m = Map<u64, T>.new(); let x = new(4); m[1] = x; m[1] = new(4); size(m.get(1))",
         "let mut m = Map<u64, T>.new(); m[1] = new(3); m[1] = new(4); size(m[1])",
         "let mut m = Map<u64, T>.new(); let x = new(4); if m.len() == 0 { m[1] = x; } size(m.get(1))",
@@ -140,7 +140,7 @@ fn a_value_from_a_map_stays_when_the_map_drops_it() {
         gives(*ty, &turns, 4 * turns.len());
     }
     // The checker lets no variable have a struct or an enum from `m[1]`.
-    let turn = "let mut m = Map<u64, T>.new(); m[1] = new(4); let x = m.get_or(1, 0); m[1] = new(3); noise(); size(x)";
+    let turn = "let mut m = Map<u64, T>.new(); m[1] = new(4); let x = m.get(1); m[1] = new(3); noise(); size(x)";
     gives(TYPES[0], &[turn], 4);
 }
 
@@ -182,14 +182,17 @@ fn a_row_stays_when_a_closure_replaces_it() {
     let rows = "let mut v: Vec<Vec<u64>> = []; v.push(row(3));";
     let grid = "let mut v: Vec<Vec<Vec<u64>>> = []; v.push([row(3)]); v.push([row(5)]);";
     let map = "let mut m = Map<u64, Vec<Vec<u64>>>.new(); m[1] = [row(3)];";
-    let set = |place: &str| format!("if true {{ {place}[0] = row(2); noise(); 1 }} else {{ 0 }}");
+    let set = |change: &str| format!("if true {{ {change};  noise(); 1 }} else {{ 0 }}");
     let cases = [
         (rows, "cut(mut v[0])".to_string(), "v[0]"),
         (grid, "swap(mut v[0])".to_string(), "v[0][0]"),
-        (grid, set("v[0]"), "v[0][0]"),
-        (grid, set("v.get(0)"), "v.get(0).get(0)"),
-        (grid, set("(if n == 0 { v[0] } else { v[1] })"), "v[0][0]"),
-        (map, set("m.get(1)"), "m.get(1)[0]"),
+        (grid, set("v[0][0] = row(2)"), "v[0][0]"),
+        (
+            grid,
+            set("(if n == 0 { v[0] } else { v[1] }).set(0, row(2))"),
+            "v[0][0]",
+        ),
+        (map, set("m.get(1).set(0, row(2))"), "m.get(1)[0]"),
     ];
     let turns = cases.iter().flat_map(|(vars, change, read)| {
         [

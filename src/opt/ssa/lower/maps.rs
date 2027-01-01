@@ -69,6 +69,14 @@ impl FullLowerCtx<'_, '_> {
                 self.map_value(word, &val_ty, span)
             }
             "get_or" => {
+                // The runtime already gives 0 for a key that is not there.
+                let mut insts = self.blocks[self.cur_bb].insts.iter();
+                if packet_words.is_none()
+                    && insts.any(|i| i.id == args[1] && matches!(i.op, SsaOp::ConstInt(0)))
+                {
+                    let word = self.emit_rt(&symbol("get"), &[h, args[0]], TypeExpr::U64, span);
+                    return Ok(self.map_value(word, &val_ty, span));
+                }
                 let found = has(self, "has");
                 let default = self.coerce(args[1], &val_ty, span);
                 if packet_words.is_none() {

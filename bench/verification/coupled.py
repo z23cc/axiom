@@ -9,7 +9,7 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-from threshold import check, infer
+from threshold import check, extends_clause, infer
 
 # Initial term, positive stride, initial sum. Each case runs in both orders.
 CASES = {
@@ -106,13 +106,15 @@ def validate_edit(source, report):
 
     # Leave the supplied contract, annotations and either update order intact.
     marker = "{\n        "
+    facts = [c["clause"] for c in clauses]
+    if extends_clause(source, candidate, marker, facts):
+        return facts
     prefix, body = source.split(marker)
     prefix = prefix.rstrip()
     suffix = marker + body
     if not candidate.startswith(prefix) or not candidate.endswith(suffix):
         raise ValueError("original header, annotations or code changed")
     inserted = candidate[len(prefix) : -len(suffix)]
-    facts = [c["clause"] for c in clauses]
     separator = r"\s*(?:,|\}\s*invariant\s*\{)\s*"
     pattern = (
         r"\s+invariant\s*\{\s*" + separator.join(map(re.escape, facts)) + r"\s*\}\s*"

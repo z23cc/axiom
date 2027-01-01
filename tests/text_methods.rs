@@ -99,17 +99,17 @@ fn every_method_gives_what_the_rules_say() {
 
 #[test]
 fn a_number_in_a_text_has_an_option() {
-    let same = |old: &str, new: &str| {
+    let same = |new: &str| {
         format!(
             "fn same(s: str, at: u64, expected: u64, some: bool) -> u64 {{
                 let found = {new};
                 let there = match found {{ Some(_) => true, None => false }};
                 let value = found.unwrap_or(0);
-                if value == {old} && value == expected && there == some {{ 1 }} else {{ 0 }}
+                if value == expected && there == some {{ 1 }} else {{ 0 }}
             }}"
         )
     };
-    let whole = same("Str.to_u64(s)", "s.parse_u64()");
+    let whole = same("s.parse_u64()");
     engines::agree_all(
         &whole,
         "",
@@ -128,7 +128,7 @@ fn a_number_in_a_text_has_an_option() {
             (r#"same(" ", 0, 0, false)"#, 1),
         ],
     );
-    let at = same("Str.parse_u64_at(s, at)", "s.parse_u64_at(at)");
+    let at = same("s.parse_u64_at(at)");
     engines::agree_all(
         &at,
         "",
@@ -153,7 +153,7 @@ fn every_expression_that_is_a_text_has_the_methods() {
                 44,
             ),
             (
-                r#"let l = new Line { text: "a", parts: ["x", "yz"] }; l.parts.get(1).byte_at(1)"#,
+                r#"let l = new Line { text: "a", parts: ["x", "yz"] }; l.parts[1].byte_at(1)"#,
                 122,
             ),
             (
@@ -162,7 +162,7 @@ fn every_expression_that_is_a_text_has_the_methods() {
             ),
             (r#"let v = ["ab", "cd"]; v[1].slice(1, 2).byte_at(0)"#, 100),
             (
-                r#"let v = ["ab", "cd"]; v.get(0).find_byte(98, 0).unwrap_or(9)"#,
+                r#"let v = ["ab", "cd"]; v[0].find_byte(98, 0).unwrap_or(9)"#,
                 1,
             ),
             (
@@ -181,7 +181,10 @@ fn every_expression_that_is_a_text_has_the_methods() {
                 195,
             ),
             (r#"[0, 1].map(|i| "bc".byte_at(i)).sum()"#, 197),
-            (r#"let m = new Map {1: "one"}; m.get(1).byte_at(2)"#, 101),
+            (
+                r#"let m = new Map {1: "one"}; m.get_or(1, "").byte_at(2)"#,
+                101,
+            ),
             (
                 r#"let found: Option<str> = Some("xy"); match found { Some(s) => s.byte_at(1), None => 0 }"#,
                 121,

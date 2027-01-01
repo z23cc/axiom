@@ -1,8 +1,6 @@
 use crate::support;
 
-use axiom::{
-    codegen_llvm::emit_llvm_ir, parser::parse_module, stdlib::link_referenced_stdlib,
-};
+use axiom::{codegen_llvm::emit_llvm_ir, parser::parse_module, stdlib::link_referenced_stdlib};
 
 const IEEE: &str = r#"
 fn fingerprint(input: Vec<u8>) -> u64 {

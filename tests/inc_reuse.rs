@@ -8,6 +8,7 @@ use axiom::daemon::AxiomDaemonEngine;
 use axiom::jit_rt::VirtualHalGuard;
 use axiom::parser::parse_module;
 use axiom::smt::VerifyStatus;
+use axiom::stdlib::link_referenced_stdlib;
 use serde_json::{Value, json};
 use std::fs;
 
@@ -173,17 +174,20 @@ fn direct_jit_replacement_invalidates_the_daemons_linked_code() {
     let source = r#"module strings
         fn number() -> u64 { "41".parse_u64().unwrap_or(0) }
         fn main() -> u64 { number() + 1 }"#;
-    let other = parse_module(&source.replace("41", "73")).unwrap();
+    let mut other = parse_module(&source.replace("41", "73")).unwrap();
+    link_referenced_stdlib(&mut other);
 
     let first = daemon.run_source(source).unwrap();
     assert_eq!(first.value, JitValue::U64(42));
+    // Only `number` changes, and the library functions that it calls stay.
+    let one_new = (first.recompiled_fns - 1, 1);
     let replaced = daemon.jit.run_incremental(&other).unwrap();
     assert_eq!(replaced.value, JitValue::U64(74));
-    assert_eq!((replaced.cache_hits, replaced.recompiled_fns), (1, 1));
+    assert_eq!((replaced.cache_hits, replaced.recompiled_fns), one_new);
 
     let restored = daemon.run_source(source).unwrap();
     assert_eq!(restored.value, first.value);
-    assert_eq!((restored.cache_hits, restored.recompiled_fns), (1, 1));
+    assert_eq!((restored.cache_hits, restored.recompiled_fns), one_new);
 }
 
 #[test]

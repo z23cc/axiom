@@ -128,7 +128,7 @@ fn a_template_must_supply_the_concrete_type_a_builtin_requires() {
             "`get` of Vec takes u64 here, found T",
         ),
         (
-            "fn n<T>(s: T) -> u64 { s.len() }",
+            "fn n<T>(s: T) -> u64 { Str.len(s) }",
             "n",
             "`len` of Str takes str here, found T",
         ),
@@ -191,7 +191,7 @@ fn generic_arguments_and_callback_results_must_agree() {
     for (items, body, message) in [
         (
             FIRST,
-            "first([1]).len()",
+            "Str.len(first([1]))",
             "`len` of Str takes str here, found u64",
         ),
         (
@@ -206,7 +206,7 @@ fn generic_arguments_and_callback_results_must_agree() {
         ),
         (
             "fn same<T>(x: T, f: fn(T) -> u64) -> u64 { f(x) }",
-            "same(5, |x| x.len())",
+            "same(5, |x| Str.len(x))",
             "`len` of Str takes str here, found u64",
         ),
         (

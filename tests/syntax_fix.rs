@@ -204,8 +204,8 @@ const CHECKED: [(&str, &str, &str); 26] = [
     ),
     (
         "SYNTAX_MAP_NEW",
-        "fn f() { let a = Map.new(); let b = Map.with_capacity_str(3); let c = StrMap.new(); let d: Map<u64, str> = Map.new(); }",
-        "fn f() { let a = Map<u64, u64>.new(); let b = Map<str, u64>.with_capacity(3); let c = Map<str, u64>.new(); let d: Map<u64, str> = Map<u64, str>.new(); }",
+        "fn f() { let a = Map.new(); let b = Map.with_capacity_str(3); let c = StrMap.new(); let d: Map<u64, str> = Map.new(); let e: Map<u64, Vec<u64>> = Map.new(); }",
+        "fn f() { let a = Map<u64, u64>.new(); let b = Map<str, u64>.with_capacity(3); let c = Map<str, u64>.new(); let d: Map<u64, str> = Map<u64, str>.new(); let e: Map<u64, Vec<u64>> = Map<u64, Vec<u64>>.new(); }",
     ),
     (
         "SYNTAX_OPTION_PATTERN",
@@ -534,9 +534,8 @@ fn every_program_of_the_repository_has_new_spellings() {
         let source = fs::read_to_string(&path).unwrap();
         let is_template = path.extension().is_some_and(|e| e == "in");
         templates += usize::from(is_template);
-        // Some examples show a mistake. `std_result` has the functions that the new spellings call.
-        let shows_old = path.ends_with("src/stdlib/std_result.ax");
-        if !shows_old && (is_template || parse_module(&source).is_ok()) {
+        // Some examples show a mistake.
+        if is_template || parse_module(&source).is_ok() {
             let fixed = respell(&source).unwrap();
             assert!(
                 fixed.applied.is_empty(),

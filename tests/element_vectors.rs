@@ -507,7 +507,7 @@ fn main() -> u64 {
 "#;
     let out = refused(source, "DROP_EXPIRED_BORROW");
     assert!(
-        out.contains("'borrowed'") && out.contains("docs.set"),
+        out.contains("'borrowed'") && out.contains("docs[...] = ..."),
         "{out}"
     );
 }
@@ -612,7 +612,7 @@ fn iteration_cannot_read_a_holder_after_its_resource_was_replaced() {
         }}"
     );
     let out = refused(&source, "DROP_EXPIRED_BORROW");
-    assert!(out.contains("'x'") && out.contains("v.set"), "{out}");
+    assert!(out.contains("'x'") && out.contains("v[...] = ..."), "{out}");
 }
 
 #[test]

@@ -15,10 +15,7 @@ cat > "$out/choices.ax" <<'AX'
 module choices
 
 fn remaining(available: u64, requested: u64) -> u64 {
-    match requested <= available {
-        true => available - requested,
-        false => available,
-    }
+    if requested <= available { available - requested } else { available }
 }
 
 fn probe(value: bool) -> bool uses { Console } {
@@ -32,10 +29,7 @@ fn arm(value: u64) -> u64 uses { Console } {
 }
 
 fn choose(value: bool) -> u64 uses { Console } {
-    match probe(value) {
-        false => arm(2),
-        true => arm(1)
-    }
+    if !probe(value) { arm(2) } else { arm(1) }
 }
 
 fn main() -> u64 uses { Console } {
@@ -61,7 +55,7 @@ TRACE
 # The prover reads this form as an `if`.
 cat > "$out/proof.ax" <<'AX'
 module proof
-fn clamp(x: u64) -> u64 ensures |r| { r <= 9 } { match x > 9 { true => 9, false => x } }
+fn clamp(x: u64) -> u64 ensures |r| { r <= 9 } { if x > 9 { 9 } else { x } }
 fn main() -> u64 { clamp(12) }
 AX
 
@@ -70,12 +64,12 @@ cat > "$out/general.ax" <<'AX'
 module general
 enum C { A, B, D, E }
 struct P { x: u64, s: str }
-impl P { fn hit(mut self, n: u64) -> unit uses { Console } { self.x += n; Console.print("hit", n); }
- fn miss(self) -> unit uses { Console } { Console.print("miss", self.x); }
- fn go(mut self, c: C) -> unit uses { Console } { match c { C.A => self.hit(1), C.B | C.D => self.hit(2), _ => self.miss(), } } }
+impl P { fn hit(mut self, n: u64) uses { Console } { self.x += n; Console.print("hit", n); }
+ fn miss(self) uses { Console } { Console.print("miss", self.x); }
+ fn go(mut self, c: C) uses { Console } { match c { C.A => self.hit(1), C.B | C.D => self.hit(2), _ => self.miss(), } } }
 fn takes(c: C, n: u64) -> bool { match c { C.A => n <= 2, C.B => n == 1, _ => n == 2, } }
 fn code(n: u64) -> C { match n { 0x474554 => C.A, 0x494E4352 => C.B, 1 | 2 => C.D, _ => C.E } }
-fn p(x: u64) -> unit uses { Console } { Console.print("p", x); }
+fn p(x: u64) uses { Console } { Console.print("p", x); }
 fn name(c: C) -> str { match c { C.A => "a", C.B => "b", C.D | C.E => "other" } }
 fn mk(n: u64) -> P { match n { 0 => new P { x: 1, s: "one" }, _ => new P { x: n, s: "many" } } }
 fn main() -> u64 uses { Console } {
@@ -88,7 +82,7 @@ fn main() -> u64 uses { Console } {
   Console.print(k); if k == 21 { i += 2; continue; } i += 1; }
  match i { 1 => name(C.A), _ => p(7) };
  match i { 1 => 5, _ => 6 };
- match i == 5 { true => 9, false => 8 } + 1
+ (if i == 5 { 9 } else { 8 }) + 1
 }
 AX
 cat > "$out/integers.ax" <<'AX'
@@ -110,7 +104,7 @@ cat > "$out/propagate.ax" <<'AX'
 module propagate
 enum Er { X, Y }
 fn a(n: u64) -> Result<u64, Er> { if n == 0 { Err(Er.X) } else { Ok(n) } }
-fn b(n: u64) -> Result<u64, Er> { let v = [1, 2]; let r = match n { 0 => a(0)?, 1 => a(3)? + v.get(1), _ => 9 }; Ok(r) }
+fn b(n: u64) -> Result<u64, Er> { let v = [1, 2]; let r = match n { 0 => a(0)?, 1 => a(3)? + v[1], _ => 9 }; Ok(r) }
 fn e(x: Er) -> Result<u64, Er> { match x { Er.X => Ok(4), _ => Err(Er.Y) } }
 fn val(r: Result<u64, Er>) -> u64 { match r { Ok(v) => v, Err(x) => match x { Er.X => 100, Er.Y => 200 } } }
 fn main() -> u64 uses { Console } { Console.print(val(b(0)), val(b(1)), val(b(2)), val(e(Er.X)), val(e(Er.Y))); 0 }
@@ -152,10 +146,10 @@ struct Pt { x: u64, tag: str }
 enum Ev { Readable { bytes: u64, pt: Pt }, Closed, Error, Note { text: str, ok: bool, more: Option<u64> } }
 struct Srv { n: u64 }
 impl Srv { fn next(mut self) -> Ev { self.n += 1; match self.n { 1 => new Ev.Readable { bytes: 12, pt: new Pt { x: 7, tag: "pt" } }, 2 => new Ev.Note { ok: true, text: "hey", more: Some(5) }, 3 => Ev.Closed, _ => Ev.Error } }
- fn pick(self, n: u64) -> Option<i64> { if n == 0 { return Option<i64>.None; } new Option<i64>.Some { value: -4 } } }
-fn note(e: Ev) -> str { match e { Ev.Note as m => match m.ok { true => m.text, false => "off" }, Ev.Readable as r => r.pt.tag, _ => "-" } }
+ fn pick(self, n: u64) -> Option<i64> { if n == 0 { return None; } Some(-4) } }
+fn note(e: Ev) -> str { match e { Ev.Note as m => if m.ok { m.text } else { "off" }, Ev.Readable as r => r.pt.tag, _ => "-" } }
 fn fin(e: Ev) -> Result<u64, Ev> { match e { Ev.Readable as r => Ok(r.bytes), Ev.Closed => Ok(0), _ => Err(e) } }
-fn thru(e: Ev) -> Result<u64, Ev> { let v = [4, 5]; let a = fin(e)?; Ok(a + v.get(1)) }
+fn thru(e: Ev) -> Result<u64, Ev> { let v = [4, 5]; let a = fin(e)?; Ok(a + v[1]) }
 fn main() -> u64 uses { Console } {
  let mut s = new Srv { n: 0 }; let mut failed = false;
  while true { let event = s.next();
@@ -168,15 +162,15 @@ fn main() -> u64 uses { Console } {
 AX
 cat > "$out/options.ax" <<'AX'
 module options
-fn f(n: u64) -> Option<i64> { if n == 0 { return Option<i64>.None; } if n == 1 { return Some(-3); } new Option<i64>.Some { value: I64.from_bits(n) } }
+fn f(n: u64) -> Option<i64> { if n == 0 { return None; } if n == 1 { return Some(-3); } Some(I64.from_bits(n)) }
 fn b(n: u64) -> Option<bool> { if n == 0 { None } else { Some(n == 2) } }
-fn s(n: u64) -> Option<str> { match n { 0 => None, 1 => Some("x"), _ => Option<str>.None } }
+fn s(n: u64) -> Option<str> { match n { 0 => None, 1 => Some("x"), _ => None } }
 fn main() -> u64 uses { Console } {
  let f0 = f(0); let f1 = f(1); let f7 = f(7);
  Console.print(f0.is_none(), f1.unwrap_or(9), f7.unwrap_or(9), f0.unwrap_or(-4), f0.is_some());
  let o = b(2); let b0 = b(0); Console.print(o.is_none(), o.is_some(), o.unwrap_or(false), b0.unwrap_or(true));
  let t = s(1); let s0 = s(0); Console.print(t.unwrap_or("none"), s0.unwrap_or("none"));
- match f(7) { Option<i64>.Some as q => Console.print(q.value), _ => Console.print("no") };
+ match f(7) { Some(q) => Console.print(q), _ => Console.print("no") };
  match f(0) { Some(v) => Console.print(v), None => Console.print("no") };
  let r = match f(1) { Some(v) => v, _ => 5 }; Console.print(r);
  let w = match f(1) { None => "n", Some(_) => "s" }; Console.print(w);
@@ -191,7 +185,7 @@ struct Q { o: Option<u64>, p: Option<P> }
 fn f(n: u64) -> Option<P> { if n == 0 { None } else { Some(new P { x: n, y: 2 }) } }
 fn g(o: Option<P>) -> P { match o { Some(p) => p, _ => new P { x: 0, y: 0 } } }
 fn main() -> u64 uses { Console } { let a = g(f(3)); let b = g(f(0)); Console.print(a.x, b.x);
- let w = match f(5) { Option<P>.Some as s => s.value.x + s.value.y, Option<P>.None => 0 }; Console.print(w);
+ let w = match f(5) { Some(s) => s.x + s.y, None => 0 }; Console.print(w);
  let q = new Q { o: Some(4), p: f(1) }; let oo = q.o; Console.print(oo.unwrap_or(1));
  let d = f(0); let e = d.unwrap_or(a); Console.print(e.x);
  match q.p { Some(r) => Console.print(r.y), None => Console.print("none") }; 0 }
@@ -319,9 +313,9 @@ AX
     fi
 }
 
-reject non_bool u64 'match x { true => 1, false => 2, }' \
-    3 'expected bool, found u64' TYPE_MISMATCH
-reject wrong_arm bool 'match x { true => 1, false => false, }' \
+reject non_bool u64 'match x { true | false => 1, _ => 2, }' \
+    3 'expected u64, found bool' TYPE_MISMATCH
+reject wrong_arm bool 'if x { 1 } else { false }' \
     3 'expected u64, found bool' TYPE_MISMATCH
 reject missing_true bool 'match x { false => 2, }' \
     3 'non-exhaustive bool match' MATCH_NON_EXHAUSTIVE
@@ -349,7 +343,7 @@ reject same_variant Color 'match x { Color.Red | Color.Red => 1, _ => 2 }' \
     3 'duplicate enum match arm' MATCH_UNREACHABLE
 reject integer_for_variant Color 'match x { 0 => 1, _ => 2 }' \
     3 'expected Color, found u64' TYPE_MISMATCH
-reject bool_for_integer u64 'match x { true => 1, _ => 2 }' \
+reject bool_for_integer u64 'match x { true => 1, 2 => 1, _ => 2 }' \
     3 'expected u64, found bool' TYPE_MISMATCH
 reject mixed_arms u64 'let y = match x { 1 => 1, _ => true }; 0' \
     3 'expected u64, found bool' TYPE_MISMATCH
@@ -380,20 +374,18 @@ reject compared Event 'if x == Event.End { 1 } else { 0 }' \
     3 'comparing enums with fields' accepted
 reject wrong_default Option\<u64\> 'x.unwrap_or(true)' \
     3 'expected u64, found bool' TYPE_MISMATCH
-reject wrong_some u64 'let o = new Option<i64>.Some { value: true }; 0' \
+reject wrong_some u64 'let o: Option<i64> = Some(true); 0' \
     3 'expected i64, found bool' TYPE_MISMATCH
 reject no_none Option\<u64\> 'match x { Some(v) => v }' \
     2 'non-exhaustive Option match' MATCH_NON_EXHAUSTIVE
 reject extra_wildcard Option\<u64\> 'match x { Some(v) => v, None => 1, _ => 0 }' \
     2 'no value reaches' MATCH_UNREACHABLE
-reject whole_option Option\<u64\> 'let y = match x { Option<u64>.Some as q => q, _ => x }; 0' \
-    3 'variant binding requires a payload field' accepted
 # A pattern cannot use the name of a variable that is still in scope.
 hides='hides an existing binding'
 reject hides_parameter Option\<u64\> 'match x { Some(x) => x, None => 1 }' 3 "$hides" PATTERN_SHADOW
 reject hides_pattern Option\<u64\> 'match x { Some(z) => (match x { Some(z) => z, None => 4 }) + z, None => 5 }' \
     3 "$hides" PATTERN_SHADOW
-reject hides_let Option\<u64\> 'let z = 3; match x { Option<u64>.Some as z => z.value, _ => 1 }' 3 "$hides" PATTERN_SHADOW
+reject hides_let Option\<u64\> 'let z = 3; match x { Some(z) => z, _ => 1 }' 3 "$hides" PATTERN_SHADOW
 reject hides_index Option\<u64\> 'let mut s: u64 = 0; for z in 0..2 { s += match x { Some(z) => z, None => 1 }; } s' \
     3 "$hides" PATTERN_SHADOW
 reject hides_result u64 'match r(x) { Ok(z) => z, Err(x) => 1 } }
@@ -433,7 +425,7 @@ unproven general_match 5 'cannot use a match' <<'AX'
 fn pick(x: u64) -> u64 ensures |r| { r <= 9 } { match x { 1 => 9, _ => 10 } }
 AX
 unproven whole_binding 5 'counterexample found' <<'AX'
-fn f(o: Option<P>) -> u64 ensures |r| { r <= 5 } { match o { Option<P>.Some as s => s.value.x, _ => 0 } }
+fn f(o: Option<P>) -> u64 ensures |r| { r <= 5 } { match o { Some(s) => s.x, _ => 0 } }
 AX
 unproven other_arm 5 'counterexample found' <<'AX'
 fn f(o: Option<P>) -> u64 ensures |r| { r <= 5 } { match o { None => 3, _ => 6 } }
@@ -467,7 +459,7 @@ AX
 cat > "$out/proven.ax" <<'AX'
 module proven
 struct P { x: u64, y: u64 }
-fn half(o: Option<P>) -> u64 ensures |r| { r <= 9223372036854775807 } { match o { Option<P>.Some as s => s.value.x / 2, _ => 0 } }
+fn half(o: Option<P>) -> u64 ensures |r| { r <= 9223372036854775807 } { match o { Some(s) => s.x / 2, _ => 0 } }
 fn sign(o: Option<P>, i: i64) -> i64 requires { i >= 0 } ensures |r| { r >= -7 } { match o { Some(p) => i, _ => 0 - 7 } }
 fn main() -> u64 { 0 }
 AX

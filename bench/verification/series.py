@@ -9,7 +9,7 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-from threshold import check, infer
+from threshold import check, extends_clause, infer
 
 # term, left and right sides of the integer identity for the first i terms.
 # Keeping factors of two avoids division and avoids i - 1 at zero.
@@ -91,13 +91,15 @@ def validate_edit(source, report):
         raise ValueError("only proven loop invariants may be added")
 
     # Restrict edits to the gap between the handwritten annotations and body.
+    added = [c["clause"] for c in clauses]
+    if extends_clause(source, candidate, BODY, added):
+        return added
     prefix, tail = source.split(BODY)
     prefix = prefix.rstrip()
     suffix = BODY + tail
     if not candidate.startswith(prefix) or not candidate.endswith(suffix):
         raise ValueError("signature, contract, handwritten annotations or code changed")
     inserted = candidate[len(prefix) : -len(suffix)]
-    added = [c["clause"] for c in clauses]
     separator = r"\s*(?:,|\}\s*invariant\s*\{)\s*"
     pattern = (
         r"\s+invariant\s*\{\s*" + separator.join(map(re.escape, added)) + r"\s*\}\s*"

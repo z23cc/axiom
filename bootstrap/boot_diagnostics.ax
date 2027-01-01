@@ -62,6 +62,24 @@ pub fn refuse_name(tok: u64, before: str, after: str)
     refuse(tok, Out.snapshot());
 }
 
+// An old spelling whose new one means the same. The codes are those of Stage-0.
+pub fn refuse_old_at(pos: u64, code: str, message: str)
+    uses { State, LoadedMods, Io, Out, Console }
+{
+    Out.reset();
+    Out.str("[SYNTAX_");
+    Out.str(code);
+    Out.str("] old syntax: ");
+    Out.str(message);
+    refuse_at(pos, Out.snapshot());
+}
+
+pub fn refuse_old_form(tok: u64, code: str, message: str)
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    refuse_old_at(Tokens[tok].start, code, message);
+}
+
 pub fn refuse_kind(tok: u64, kind: u64, after: str)
     uses { State, LoadedMods, Tokens, Constructs, Io, Out, Console }
 {

@@ -4,10 +4,12 @@ use axiom::{
     parser::parse_module,
     runtime::interpreter::Interpreter,
     smt::{VerifyStatus::*, verify_module, verify_single_fn},
+    stdlib::link_referenced_stdlib,
 };
 
 fn verify(source: &str, cases: &[(&str, axiom::smt::VerifyStatus)]) {
-    let m = parse_module(source).unwrap();
+    let mut m = parse_module(source).unwrap();
+    link_referenced_stdlib(&mut m);
     let check = check_module(&m);
     assert!(!check.has_errors(), "{:?}", check.diagnostics);
     for (name, expected) in cases {
@@ -278,7 +280,6 @@ fn induction_proves_only_the_requested_identity_fill() {
             v[j]
         }"#;
     verify(source, &[("element", Proven)]);
-    verify(&source.replace("v.get(j)", "v[j]"), &[("element", Proven)]);
     for bad in [
         source.replace("r == j", "r != j"),
         source.replace("j < n", "j <= n"),
@@ -552,11 +553,12 @@ fn a_proof_follows_the_elements_of_an_aliased_type() {
 }
 
 #[test]
-fn a_generic_push_falls_back() {
+fn a_generic_push_changes_only_the_length() {
     verify(
         "module m
-         fn bad<T>(x: T) -> u64 ensures |r| { r == 0 } { let mut v: Vec<T> = []; v.push(x); 0 }",
-        &[("bad", FallbackSim)],
+         fn good<T>(x: T) -> u64 ensures |r| { r == 1 } { let mut v: Vec<T> = []; v.push(x); v.len() }
+         fn bad<T>(x: T) -> u64 ensures |r| { r == 0 } { let mut v: Vec<T> = []; v.push(x); v.len() }",
+        &[("good", Proven), ("bad", ProofFailed)],
     );
 }
 

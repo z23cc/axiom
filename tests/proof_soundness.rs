@@ -528,3 +528,36 @@ fn recheck_charges_for_text_growth() {
     assert_eq!(result["result"], "NOT_RUN", "{out}");
     assert!(result["reason"].as_str().unwrap().contains("steps"));
 }
+
+/// A proof does not know the text of an f-string, but each part of it runs.
+#[test]
+fn a_proof_follows_the_parts_of_an_f_string_but_not_its_text() {
+    for (function, status) in [
+        (
+            "fn f(n: u64) -> u64 ensures |r| { r == n } { let t = f\"n={n / 2}\"; n }",
+            "PROVEN",
+        ),
+        (
+            "fn f(n: u64) -> u64 ensures |r| { r == n } { let t = f\"{n + 1}\"; n }",
+            "PROOF_FAILED",
+        ),
+        (
+            "fn f(n: u64, d: u64) -> u64 ensures |r| { r == n } { let t = f\"{n / d}\"; n }",
+            "PROOF_FAILED",
+        ),
+        (
+            "fn f(n: u64) -> str ensures |r| { r == \"7\" } { f\"{n}\" }",
+            "FALLBACK_SIM",
+        ),
+        (
+            "fn f(n: u64) -> str ensures |r| { r == f\"{n}\" } { f\"{n}\" }",
+            "FALLBACK_SIM",
+        ),
+    ] {
+        let source = format!("module m\n{function}");
+        let (_, out, _) = support::outcome(&source, &[], &["check", "--json", "--no-cache"]);
+        let report: Value = serde_json::from_str(&out).unwrap();
+        let proof = &report["tier1_verifications"][0];
+        assert_eq!(proof["status"], status, "{function}: {out}");
+    }
+}

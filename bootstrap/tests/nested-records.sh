@@ -31,7 +31,7 @@ fn reverse(s: Segment) -> Segment {
     let mut copy = s;
     copy.start = s.finish;
     copy.finish = s.start;
-    return copy;
+    copy
 }
 
 fn show(s: Segment) -> u64 uses { Console } {

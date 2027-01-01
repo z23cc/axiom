@@ -46,11 +46,11 @@ fn main() -> u64 uses { Out } {
         Out.str("temp");
         let mut local = make("");
         local.body = Out.snapshot();
-        changed.state = new State { left: Str.len(local.body) };
+        changed.state = new State { left: local.body.len() };
     }
-    if changed.state.left != 4 || Str.len(original.reply.body) != 7 { return 0; }
-    if !Str.eq_slice(body_of(original), 0, 7, "code=42") { return 0; }
-    if !Str.eq_slice(copy.reply.body, 0, 4, "next") { return 0; }
+    if changed.state.left != 4 || original.reply.body.len() != 7 { return 0; }
+    if !body_of(original).slice_eq(0, 7, "code=42") { return 0; }
+    if !copy.reply.body.slice_eq(0, 4, "next") { return 0; }
     balance(copy.reply.state)
 }
 AX

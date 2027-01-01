@@ -627,7 +627,7 @@ fn these_loops_keep_no_overflow_check() {
             "fn f(t: str) -> u64 {
                 let mut s: u64 = 0;
                 let mut i: u64 = 0;
-                while i < t.len() { s += t.byte_at_or(i, 0); i += 1; }
+                while i < Str.len(t) { s += Str.byte_at(t, i); i += 1; }
                 s
             }",
             &[],

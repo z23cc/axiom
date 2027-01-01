@@ -20,7 +20,7 @@ struct Transition { state: State, event: Option<Event> }
 
 fn apply(state: State, event: Event) -> Transition {
     if state.last_id == event.id {
-        return new Transition { state: state, event: None };
+        return new Transition { state, event: None };
     }
     let next = new State {
         left: state.left - event.amount, right: state.right + event.amount,
@@ -40,8 +40,8 @@ fn amount(event: Option<Event>) -> u64 {
 
 fn show(t: Transition) -> u64 uses { Console } {
     let duplicate = match t.event {
-        Option<Event>.None => true,
-        Option<Event>.Some(_) => false,
+        None => true,
+        Some(_) => false,
     };
     let id = match t.event {
         None => 0,

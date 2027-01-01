@@ -1714,7 +1714,7 @@ fn vec_bounds_and_select(s: Scale, x: u64, neg: i64) -> u64 {
     let f1: f64 = s.bias * 2.5 + 1.25;
     let f2: f64 = (f1 * f1) - (f1 / 2.0);
     let fp_bonus: u64 = if f2 > 10.0 { 100 } else { 0 };
-    if sd == -3 { sum + fp_bonus + s.mul + s.tag.len() } else { 0 }
+    if sd == -3 { sum + fp_bonus + s.mul + Str.len(s.tag) } else { 0 }
 }
 fn main() -> u64 {
     let s = new Scale { mul: 7, bias: 3.0, tag: "ok" };

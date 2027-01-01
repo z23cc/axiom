@@ -24,7 +24,7 @@ fn apply(s: State, amount: u64) -> Result<Transition, LedgerError> uses { Consol
     if amount == 0 { return Err(new LedgerError { code: 4 }); }
     if amount > s.left { return Err(new LedgerError { code: 4294967301 }); }
     let next = new State { left: s.left - amount, right: s.right + amount };
-    Ok(new Transition { state: next, event: Some(new Event { amount: amount }) })
+    Ok(new Transition { state: next, event: Some(new Event { amount }) })
 }
 
 fn replay(a: u64, b: u64) -> Result<Transition, LedgerError> uses { Console } {
@@ -37,8 +37,8 @@ fn replay(a: u64, b: u64) -> Result<Transition, LedgerError> uses { Console } {
 
 fn balance(a: u64, b: u64) -> u64 uses { Console } {
     match replay(a, b) {
-        Result<Transition, LedgerError>.Ok as ok => ok.value.state.left,
-        Result<Transition, LedgerError>.Err as err => err.error.code,
+        Ok(ok) => ok.state.left,
+        Err(err) => err.code,
     }
 }
 
@@ -56,8 +56,8 @@ fn report(r: Result<State, LedgerError>) -> u64 {
 
 fn recover(t: Result<Transition, LedgerError>, fallback: State) -> State {
     match t {
-        Result<Transition, LedgerError>.Ok as ok => ok.value.state,
-        Result<Transition, LedgerError>.Err(_) => fallback,
+        Ok(ok) => ok.state,
+        Err(_) => fallback,
     }
 }
 
@@ -170,17 +170,9 @@ reject duplicate 'fn bad(x: Result<State, LedgerError>) -> u64 {
 reject wrong_arm 'fn bad(x: Result<State, LedgerError>) -> u64 { match x { Ok(s) => s.left, Err(_) => false } }' \
     3 'expected u64, found bool' TYPE_MISMATCH
 reject wrong_field 'fn bad(x: Result<State, LedgerError>) -> u64 {
-    match x { Result<State, LedgerError>.Ok as ok => ok.value.code, Result<State, LedgerError>.Err(_) => 0 }
+    match x { Ok(ok) => ok.code, Err(_) => 0 }
 }' \
     3 'the struct has no field' UNKNOWN_FIELD
-reject wrong_variant 'fn bad(x: Result<State, LedgerError>) -> u64 {
-    match x { Result<State, LedgerError>.Ok as ok => ok.error.code, Result<State, LedgerError>.Err(_) => 0 }
-}' \
-    3 'this variant has no field' UNKNOWN_FIELD
-reject wrong_pattern 'fn bad(x: Result<State, LedgerError>) -> u64 {
-    match x { Result<Other, LedgerError>.Ok(_) => 1, Result<Other, LedgerError>.Err(_) => 0 }
-}' \
-    3 'expected Result<State, LedgerError>, found Result<Other, LedgerError>' TYPE_MISMATCH
 
 # The input and output matches in convert use distinct Result types in one proof.
 cat > "$out/contract.ax" <<'AX'
@@ -191,11 +183,11 @@ struct Transition { state: State, id: u64 }
 fn convert(x: Result<Transition, LedgerError>) -> Result<State, LedgerError>
     ensures |out| {
         match x {
-            Result<Transition, LedgerError>.Ok as ok => match out {
-                Ok(s) => s.left == ok.value.state.left, Err(_) => false,
+            Ok(ok) => match out {
+                Ok(s) => s.left == ok.state.left, Err(_) => false,
             },
-            Result<Transition, LedgerError>.Err as err => match out {
-                Err(e) => e.code == err.error.code, Ok(_) => false,
+            Err(err) => match out {
+                Err(e) => e.code == err.code, Ok(_) => false,
             },
         }
     }
@@ -214,7 +206,7 @@ fn balance() -> u64 ensures |r| { r == 42 } {
 }
 fn main() -> u64 { 0 }
 AX
-sed 's/e\.code == err\.error\.code/e.code != err.error.code/' "$out/contract.ax" > "$out/wrong_convert.ax"
+sed 's/e\.code == err\.code/e.code != err.code/' "$out/contract.ax" > "$out/wrong_convert.ax"
 sed 's/r == e\.code/r != e.code/' "$out/contract.ax" > "$out/wrong_code.ax"
 sed 's/r == 42/r == 43/' "$out/contract.ax" > "$out/wrong_balance.ax"
 if [ -n "${AXIOM:-}" ]; then

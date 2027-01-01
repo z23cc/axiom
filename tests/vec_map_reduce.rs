@@ -5,6 +5,7 @@ use axiom::codegen_arm64::compile_to_arm64_jit_words;
 use axiom::codegen_x86_64::compile_to_x86_64_jit_bytes;
 use axiom::jit_rt::lookup_jit_runtime_symbol;
 use axiom::parser::parse_module;
+use axiom::stdlib::link_referenced_stdlib;
 
 const SOURCE: &str = r#"module vec_map_reduce
 fn reduce(a: Vec<u64>, b: Vec<u64>, n: u64, seed: u64) -> u64 {
@@ -106,5 +107,95 @@ fn checked_xor_sum_faults_in_iteration_order() {
 fn checked_maps_and_offset_reads_do_not_use_map_reduce() {
     for expr in ["a[i] + b[i]", "a[i] - b[i]", "a[i] ^ b[i +% 1]"] {
         assert_map_reduce(&support::changed(SOURCE, "a[i] ^ b[i]", expr), false);
+    }
+}
+
+/// `i += 1` and `x += y` read the constant or the value before the variable, and `i = i + 1` after it.
+#[test]
+fn compound_assignments_vectorize_like_written_out_ones() {
+    for (ty, body) in [
+        ("u64", "acc +%= i *% 3;"),
+        ("u64", "acc -%= (i ^ 3);"),
+        ("u64", "acc += a[i];"),
+        ("u64", "acc -= a[i];"),
+        ("u64", "acc +%= a[i];"),
+        ("u64", "acc += (a[i] ^ b[i]);"),
+        ("i64", "acc +%= a[i];"),
+        ("f64", "acc += (a[i] + b[i] * s);"),
+        ("f64", "acc -= (a[i] + b[i] * s);"),
+        ("u64", "a[i] += b[i];"),
+        ("u64", "a[i] -= b[i];"),
+        ("u64", "a[i] +%= b[i];"),
+        ("f64", "a[i] += b[i];"),
+        ("f64", "a[i] -= b[i];"),
+        ("f64", "a[i] += b[i] * s;"),
+    ] {
+        let one = if ty == "f64" { "1.0" } else { "1" };
+        let source = |body: &str, next: &str| {
+            format!(
+                "module sums
+fn work(mut a: Vec<{ty}>, b: Vec<{ty}>, n: u64, s: {ty}) -> {ty} {{
+    let mut acc: {ty} = s;
+    let mut i: u64 = 0;
+    while i < n {{ {body} {next} }}
+    acc
+}}
+fn main() -> u64 {{
+    let mut a: Vec<{ty}> = [{one}];
+    let b: Vec<{ty}> = [{one}];
+    work(mut a, b, 1, {one});
+    0
+}}"
+            )
+        };
+        let (target, _) = body.split_once(" ").unwrap();
+        let (op, value) = body[target.len() + 1..].split_once("= ").unwrap();
+        let written_out = format!("{target} = {target} {op} {value}");
+        let loops = |source: &str| {
+            let mut module = parse_module(source).unwrap();
+            link_referenced_stdlib(&mut module);
+            let arm = compile_to_arm64_jit_words(&module).unwrap();
+            let x86 = compile_to_x86_64_jit_bytes(&module).unwrap();
+            (arm.simd_loops_vectorized, x86.simd_loops_vectorized)
+        };
+        let old = loops(&source(&written_out, "i = i + 1;"));
+        assert_ne!(old, (0, 0), "{written_out}");
+        assert_eq!(loops(&source(body, "i += 1;")), old, "{body}");
+        assert_eq!(loops(&source(body, "i +%= 1;")), old, "{body}");
+    }
+}
+
+#[test]
+fn a_compound_assignment_reads_its_value_before_the_element() {
+    for (a, b, start, op, fault) in [
+        (3, 9, 0, "+=", "Vec index 3 out of bounds (len=3)"),
+        (9, 3, 0, "+=", "Vec index 3 out of bounds (len=3)"),
+        // Both reads are wrong in the first turn.
+        (3, 5, 6, "+=", "Vec index 6 out of bounds (len=5)"),
+        (5, 3, 6, "-=", "Vec index 6 out of bounds (len=3)"),
+        (9, 9, 0, "-=", "underflow"),
+    ] {
+        let source = format!(
+            "module order
+fn work(mut a: Vec<u64>, b: Vec<u64>, start: u64, n: u64) {{
+    let mut i = start;
+    while i < n {{ a[i] {op} b[i]; i += 1; }}
+}}
+fn main() -> u64 {{
+    let mut a: Vec<u64> = [];
+    let mut b: Vec<u64> = [];
+    for i in 0..{a} {{ a.push(7 - i % 8); }}
+    for i in 0..{b} {{ b.push(i % 8); }}
+    work(mut a, b, {start}, 9);
+    0
+}}"
+        );
+        for args in engines::ENGINES {
+            let (out, err) = support::cli(&source, args, 1);
+            assert!(
+                format!("{out}{err}").contains(fault),
+                "{args:?}: {source}\n{out}{err}"
+            );
+        }
     }
 }

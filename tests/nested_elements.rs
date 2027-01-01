@@ -22,7 +22,10 @@ fn an_element_of_any_place_can_be_read_and_written() {
         "",
         &[
             ("let l = line(); l.parts[1] * 10 + l.inner.parts[1]", 24),
-            ("let l = line(); l.counts[1] * 10 + l.rows[0][1]", 76),
+            (
+                "let l = line(); l.counts.get_or(1, 0) * 10 + l.rows[0][1]",
+                76,
+            ),
             ("let l = line(); l.parts[0] * 10 + two()[1]", 12),
             (
                 "let l = line(); l.names[1].byte_at(0) + l.parts[l.parts[0]]",
@@ -38,7 +41,7 @@ fn an_element_of_any_place_can_be_read_and_written() {
                 10,
             ),
             (
-                "let mut l = line(); l.counts[1] = 3; l.counts[1] *= 5; l.counts[1]",
+                "let mut l = line(); l.counts[1] = 3; l.counts[1] = l.counts.get_or(1, 0) * 5; l.counts.get_or(1, 0)",
                 15,
             ),
             (
