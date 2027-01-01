@@ -1,4 +1,5 @@
-//! The programs in the string literals of Rust sources and in the here-documents of shell scripts.
+//! The programs in the string literals of Rust sources, in the here-documents of shell scripts and
+//! in the code blocks of Markdown texts.
 //! An edit of a program becomes an edit of the literal, and the rest of the literal stays.
 
 use std::collections::BTreeMap;
@@ -7,7 +8,7 @@ use std::ops::Range;
 /// How a file writes the text of a program.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Code {
-    /// The file is the program, or it stands between `<<'EOF'` and `EOF`.
+    /// The file is the program, or it stands between `<<'EOF'` and `EOF`, or in Markdown.
     Plain,
     /// `r#"..."#`, with this number of `#`.
     Raw(usize),
@@ -376,6 +377,34 @@ pub(super) fn here_documents(src: &str) -> Vec<(Range<usize>, Code)> {
             if line.trim_end_matches(['\n', '\r']) == word {
                 let code = if quoted { Code::Plain } else { Code::Shell };
                 found.push((start..body, code));
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// The places of the `axiom` code blocks in a Markdown text.
+pub(super) fn code_blocks(src: &str) -> Vec<(Range<usize>, Code)> {
+    let mut found = Vec::new();
+    let mut lines = src.split_inclusive('\n');
+    let mut at = 0;
+    while let Some(line) = lines.next() {
+        at += line.len();
+        let line = line.trim();
+        let word = line.trim_start_matches('`');
+        let fence = &line[..line.len() - word.len()];
+        if fence.len() < 3 {
+            continue;
+        }
+        let start = at;
+        for line in lines.by_ref() {
+            let body = at;
+            at += line.len();
+            if line.trim() == fence {
+                if matches!(word.split_whitespace().next(), Some("axiom" | "ax")) {
+                    found.push((start..body, Code::Plain));
+                }
                 break;
             }
         }

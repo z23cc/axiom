@@ -4,14 +4,17 @@
 use crate::ast::Span;
 use crate::fmt;
 use crate::frontend::workspace::walk;
-use crate::parser::{self, ParseError, Spelling, parse_with_spellings, syntax_fix};
+use crate::frontend::workspace::{LoadedWorkspace, Sources};
+use crate::parser::{self, ParseError, Reading, Spelling, parse_module, syntax_fix};
 use crate::rewrite::{Edits, SourceChange, keeps_comments, write_respelled};
-use embedded::{Code, Decoded, here_documents, is_program, rust_strings};
+use checked::Facts;
+use embedded::{Code, Decoded, code_blocks, here_documents, is_program, rust_strings};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+mod checked;
 mod embedded;
 
 #[derive(Debug, Default)]
@@ -28,12 +31,27 @@ pub struct Respelled {
 /// The code of an edit that makes a text parse.
 const REPAIR: &str = "PARSE_ERROR";
 
-/// The module `src` with every new spelling that has the same syntax tree. An error if the text has
-/// a mistake that no fix is known for.
+/// The module `src` with new spellings. An error if the text has a mistake that no fix is known for.
 pub fn respell(src: &str) -> Result<Respelled, ParseError> {
+    respell_module(src, |_| None)
+}
+
+/// `respell` for the file `path`, whose imports have types, too.
+fn respell_file(path: &Path, src: &str) -> Result<Respelled, ParseError> {
+    respell_module(src, |text| {
+        let mut sources = Sources::disk();
+        sources.insert(path, text.into());
+        sources.load(path).ok()
+    })
+}
+
+fn respell_module(
+    src: &str,
+    load: impl Fn(&str) -> Option<LoadedWorkspace>,
+) -> Result<Respelled, ParseError> {
     let mut text = src.to_string();
     let mut repairs = 0;
-    while let Err(e) = parse_with_spellings(&text) {
+    while let Err(e) = parse_module(&text) {
         // Each of these fixes moves the error on. The limit is for a mistake in one of them.
         let fix = syntax_fix(&text, &e).filter(|_| repairs < src.len());
         let fix = fix.ok_or(e)?;
@@ -41,7 +59,7 @@ pub fn respell(src: &str) -> Result<Respelled, ParseError> {
         repairs += 1;
     }
     let mut readings = Decoded::readings(&text, Code::Plain);
-    let mut done = respell_code(&text, readings.remove(0))?;
+    let mut done = respell_code(&text, readings.remove(0), load(&text).as_ref())?;
     if repairs > 0 {
         done.applied.insert(REPAIR, repairs);
     }
@@ -51,15 +69,25 @@ pub fn respell(src: &str) -> Result<Respelled, ParseError> {
 /// A Rust source with new spellings in the programs of its string literals. A literal that is no
 /// program or does not parse stays: a test can show a mistake.
 pub fn respell_rust(src: &str) -> Respelled {
-    respell_parts(src, rust_strings(src))
+    respell_parts(src, rust_strings(src), is_program)
 }
 
 /// A shell script with new spellings in the programs of its here-documents.
 pub fn respell_shell(src: &str) -> Respelled {
-    respell_parts(src, here_documents(src))
+    respell_parts(src, here_documents(src), is_program)
 }
 
-fn respell_parts(src: &str, parts: Vec<(Range<usize>, Code)>) -> Respelled {
+/// A Markdown text with new spellings in its `axiom` code blocks. One that does not parse stays, and
+/// is in `unread`.
+pub fn respell_markdown(src: &str) -> Respelled {
+    respell_parts(src, code_blocks(src), |_| true)
+}
+
+fn respell_parts(
+    src: &str,
+    parts: Vec<(Range<usize>, Code)>,
+    is_program: fn(&str) -> bool,
+) -> Respelled {
     let mut all = Respelled::default();
     // The places in the new text. Only their offsets count until the text is complete.
     let (mut left, mut unread) = (Vec::new(), Vec::new());
@@ -75,7 +103,7 @@ fn respell_parts(src: &str, parts: Vec<(Range<usize>, Code)>) -> Respelled {
             if !is_program(&reading.text) {
                 continue;
             }
-            match respell_code(raw, reading) {
+            match respell_code(raw, reading, None) {
                 Ok(part) => {
                     done = Some(part);
                     break;
@@ -143,94 +171,158 @@ impl<'a> Lines<'a> {
     }
 }
 
-/// One round of fixes: the rule and the edits of the source for each.
-type Fixes = Vec<(&'static str, parser::Edits)>;
+/// A rule, the old text, and the edits of the source for it.
+type Fix = (&'static str, String, parser::Edits);
+
+/// A text on its way to the new spellings.
+struct Draft<'a> {
+    /// The source, and the program in it.
+    text: String,
+    reading: Decoded,
+    parsed: Reading,
+    workspace: Option<&'a LoadedWorkspace>,
+    applied: BTreeMap<&'static str, usize>,
+    /// The rules and the old texts of the fixes that would change the program.
+    refused: BTreeSet<(&'static str, String)>,
+}
 
 /// The program `raw`, which `reading` decodes. The places of the result are offsets in its text.
-fn respell_code(raw: &str, mut reading: Decoded) -> Result<Respelled, ParseError> {
-    let mut text = raw.to_string();
-    let mut applied = BTreeMap::new();
-    let parsed = parse_with_spellings(&reading.text).map_err(|mut e| {
+/// `workspace` has the module and its imports.
+fn respell_code(
+    raw: &str,
+    reading: Decoded,
+    workspace: Option<&LoadedWorkspace>,
+) -> Result<Respelled, ParseError> {
+    let parsed = Reading::new(&reading.text, 0).map_err(|mut e| {
         if reading.is_embedded() {
             e.span.start = reading.place(e.span.start);
         }
         e
-    });
-    let (mut module, mut spellings) = parsed?;
-    loop {
-        let wanted = apart(&spellings, &reading);
-        let edit = |text: &str, fixes: &[(&str, parser::Edits)]| {
-            let edits = fixes.iter().flat_map(|(_, edits)| edits.clone());
-            let new = Edits::apply_ranges(text, edits.collect()).ok()?;
-            let read = reading.again(&new)?;
-            let (parsed, spellings) = parse_with_spellings(&read.text).ok()?;
-            let same = fmt::same_program(&module, &parsed)
-                && keeps_comments(&reading.text, &read.text).is_ok();
-            same.then_some((new, read, parsed, spellings))
-        };
-        let mut next = None;
-        if wanted.is_empty() {
-            break;
-        } else if let Some(new) = edit(&text, &wanted) {
-            text.clone_from(&new.0);
-            next = Some(new);
-            for (code, _) in &wanted {
-                *applied.entry(*code).or_insert(0) += 1;
+    })?;
+    let mut draft = Draft {
+        text: raw.into(),
+        reading,
+        parsed,
+        workspace,
+        applied: BTreeMap::new(),
+        refused: BTreeSet::new(),
+    };
+    let mut spellings = draft.spellings();
+    // The strict comparison is for the fixes that keep the tree, so they go first.
+    for same_tree in [true, false, true] {
+        let mut facts = None;
+        loop {
+            let fixes = draft.fixes(&spellings, same_tree);
+            if fixes.is_empty() {
+                break;
             }
-        } else {
-            // From the end, so that the places of the other edits stay right.
-            for fix in wanted.iter().rev() {
-                if let Some(new) = edit(&text, std::slice::from_ref(fix)) {
-                    text.clone_from(&new.0);
-                    next = Some(new);
-                    *applied.entry(fix.0).or_insert(0) += 1;
-                }
+            if !same_tree && facts.is_none() {
+                facts = Some(draft.facts(&draft.reading.text));
             }
+            draft.apply(&fixes, facts.as_ref());
+            spellings = draft.spellings();
         }
-        let Some((_, read, parsed, found)) = next else {
-            break;
-        };
-        (reading, module, spellings) = (read, parsed, found);
     }
-    if reading.is_embedded() {
+    if draft.reading.is_embedded() {
         for s in &mut spellings {
-            let end = reading.place(s.span.end);
-            s.span.start = reading.place(s.span.start);
+            let end = draft.reading.place(s.span.end);
+            s.span.start = draft.reading.place(s.span.start);
             s.span.end = end.max(s.span.start);
         }
     }
     Ok(Respelled {
-        text,
-        applied,
+        text: draft.text,
+        applied: draft.applied,
         left: spellings,
         unread: Vec::new(),
     })
 }
 
-/// Fixes that do not overlap. An inner one goes before the one around it, which the next round
-/// makes again from the new text.
-fn apart(spellings: &[Spelling], reading: &Decoded) -> Fixes {
-    let mut fixes: Vec<_> = spellings
-        .iter()
-        .filter(|s| !s.edits.is_empty() && !reading.meets_hole(&(s.span.start..s.span.end)))
-        .collect();
-    fixes.sort_by_key(|s| (s.span.end, std::cmp::Reverse(s.span.start)));
-    let mut end = 0;
-    fixes.retain(|s| {
-        let free = s.span.start >= end;
-        if free {
-            end = s.span.end;
+impl Draft<'_> {
+    fn spellings(&self) -> Vec<Spelling> {
+        let types = match self.workspace {
+            Some(ws) => ws.site_types([(ws.entry_module.as_str(), &self.parsed)].into()),
+            None if self.parsed.needs_types() => crate::stdlib::site_types(&self.parsed.module),
+            None => Default::default(),
+        };
+        self.parsed.spellings(&self.reading.text, &types)
+    }
+
+    /// What has to stay the same about the program `text`.
+    fn facts(&self, text: &str) -> Option<Facts> {
+        let module = parse_module(text).ok()?;
+        Some(match self.workspace {
+            Some(ws) => {
+                let entry = [(ws.entry_module.as_str(), &module)];
+                Facts::of(&ws.merged_with(&entry.into()))
+            }
+            None => Facts::of(&module),
+        })
+    }
+
+    /// Makes as many of `fixes` as possible. `facts` are those of the program before, for fixes that
+    /// change the tree.
+    fn apply(&mut self, fixes: &[Fix], facts: Option<&Option<Facts>>) {
+        if let Some((text, reading, parsed)) = self.edited(fixes, facts) {
+            (self.text, self.reading, self.parsed) = (text, reading, parsed);
+            for (code, _, _) in fixes {
+                *self.applied.entry(code).or_insert(0) += 1;
+            }
+        } else if let [(code, old, _)] = fixes {
+            self.refused.insert((code, old.clone()));
+        } else {
+            // From the end, so that the places of the other edits stay right.
+            let (first, second) = fixes.split_at(fixes.len() / 2);
+            self.apply(second, facts);
+            self.apply(first, facts);
         }
-        free
-    });
-    let edits = |s: &&Spelling| {
-        let edits = s
-            .edits
+    }
+
+    /// The text with all of `fixes`, if it is the same program.
+    fn edited(
+        &self,
+        fixes: &[Fix],
+        facts: Option<&Option<Facts>>,
+    ) -> Option<(String, Decoded, Reading)> {
+        let edits = fixes.iter().flat_map(|(_, _, edits)| edits.clone());
+        let text = Edits::apply_ranges(&self.text, edits.collect()).ok()?;
+        let reading = self.reading.again(&text)?;
+        let parsed = Reading::new(&reading.text, 0).ok()?;
+        keeps_comments(&self.reading.text, &reading.text).ok()?;
+        let same = match facts {
+            Some(facts) => facts.is_some() && *facts == self.facts(&reading.text),
+            None => fmt::same_program(&self.parsed.module, &parsed.module),
+        };
+        same.then_some((text, reading, parsed))
+    }
+
+    /// The fixes for some of `spellings` that do not overlap. An inner one goes before the one around
+    /// it, which the next round makes again from the new text.
+    fn fixes(&self, spellings: &[Spelling], same_tree: bool) -> Vec<Fix> {
+        let reading = &self.reading;
+        let mut fixes: Vec<_> = spellings
             .iter()
-            .map(|(range, text)| reading.edit(range, text));
-        Some((s.code, edits.collect::<Option<Vec<_>>>()?))
-    };
-    fixes.iter().filter_map(edits).collect()
+            .filter(|s| s.same_tree == same_tree && !s.edits.is_empty())
+            .filter(|s| !reading.meets_hole(&(s.span.start..s.span.end)))
+            .map(|s| (s, reading.text[s.span.start..s.span.end].to_string()))
+            .filter(|(s, old)| !self.refused.contains(&(s.code, old.clone())))
+            .collect();
+        fixes.sort_by_key(|(s, _)| (s.span.end, std::cmp::Reverse(s.span.start)));
+        let mut end = 0;
+        fixes.retain(|(s, _)| {
+            let free = s.span.start >= end;
+            if free {
+                end = s.span.end;
+            }
+            free
+        });
+        let edits = |(s, old): (&Spelling, String)| {
+            let edits = s.edits.iter();
+            let edits = edits.map(|(range, text)| reading.edit(range, text));
+            Some((s.code, old, edits.collect::<Option<Vec<_>>>()?))
+        };
+        fixes.into_iter().filter_map(edits).collect()
+    }
 }
 
 /// An old spelling in the shape of a diagnostic.
@@ -286,7 +378,8 @@ struct Outcome {
     result: Result<Respelled, ParseError>,
 }
 
-/// Runs `axiom fix --syntax` for a file, or for each Axiom, Rust and shell source below a folder.
+/// Runs `axiom fix --syntax` for a file, or for each Axiom, Rust, shell and Markdown file below a
+/// folder.
 /// Returns the report and whether nothing is left to do by hand.
 pub(crate) fn run(path: &Path, write: bool, json: bool) -> Result<(String, bool), String> {
     let mut outcomes = Vec::new();
@@ -296,7 +389,8 @@ pub(crate) fn run(path: &Path, write: bool, json: bool) -> Result<(String, bool)
         let result = match path.extension().and_then(|e| e.to_str()) {
             Some("rs") => Ok(respell_rust(&old)),
             Some("sh") => Ok(respell_shell(&old)),
-            _ => respell(&old),
+            Some("md") => Ok(respell_markdown(&old)),
+            _ => respell_file(&path, &old),
         };
         outcomes.push(Outcome { path, old, result });
     }
@@ -337,7 +431,7 @@ fn sources(root: &Path) -> Result<Vec<PathBuf>, String> {
         };
         let source = path
             .extension()
-            .is_some_and(|e| e == "ax" || e == "rs" || e == "sh");
+            .is_some_and(|e| e == "ax" || e == "rs" || e == "sh" || e == "md");
         if kind.is_file() && source {
             files.push(path);
         }

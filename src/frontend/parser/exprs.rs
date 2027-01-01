@@ -142,6 +142,7 @@ impl Parser {
             }
             self.bump();
             let rhs = self.parse_binary(op.level() + 1, chain)?;
+            self.bool_compare(op, &lhs, start, &rhs);
             if let Some(group) = &mut self.grouping
                 && group.range.is_none()
                 && (group.at == operator || group.at == self.tokens[self.pos].span.start)
@@ -188,6 +189,7 @@ impl Parser {
     }
 
     pub(super) fn parse_postfix(&mut self) -> Result<Expr, ParseError> {
+        let first = self.pos;
         let mut expr = self.parse_primary()?;
         loop {
             if matches!(
@@ -250,6 +252,7 @@ impl Parser {
                     let upper_field = field.starts_with(char::is_uppercase);
                     if is_type_name(base_name) && upper_field && !self.check(&TokenKind::LParen) {
                         self.reject_implicit_constructor(bspan)?;
+                        self.option_value(base_name, &field, &[], first, self.pos - 1);
                         expr = Expr::VariantLit {
                             typestate: base_name.clone(),
                             variant: field,
@@ -271,8 +274,9 @@ impl Parser {
                             receiver: base_name.clone(),
                             method: field,
                             args,
-                            span: bspan,
+                            span: self.site(first, bspan),
                         };
+                        self.call_spellings(&expr, first);
                         continue;
                     }
                 }
@@ -283,8 +287,9 @@ impl Parser {
                         receiver: Box::new(expr),
                         method: field,
                         args,
-                        span: rspan,
+                        span: self.site(first, rspan),
                     };
+                    self.call_spellings(&expr, first);
                     continue;
                 }
                 expr = Expr::FieldAccess {
@@ -300,16 +305,17 @@ impl Parser {
                     expr = Expr::TableIndex {
                         table,
                         key: Box::new(key),
-                        span: tspan,
+                        span: self.site(first, tspan),
                     };
                 } else {
                     expr = Expr::MethodCallExpr {
                         receiver: Box::new(expr),
                         method: "$index".into(),
                         args: vec![CallArg::read(key)],
-                        span,
+                        span: self.site(first, span),
                     };
                 }
+                self.call_spellings(&expr, first);
             } else if self.check(&TokenKind::Question) {
                 let qspan = self.bump().span;
                 expr = Expr::Try {
@@ -514,8 +520,10 @@ impl Parser {
                 })
             }
             TokenKind::Match => {
-                let is_statement = self.pos == self.statement;
+                let first = self.pos;
+                let is_statement = first == self.statement;
                 let value = self.parse_match()?;
+                self.bool_match(&value, first);
                 if is_statement {
                     self.expect_no_operator_after("match")?;
                 }
@@ -686,6 +694,7 @@ impl Parser {
                         return self.with_struct_lit(true, |p| p.parse_map_lit(name, span));
                     }
                     let head = self.consumed_end();
+                    let (first, last) = (self.token_at(tok.span.start), self.pos - 1);
                     let fields = self.parse_struct_field_inits(tok.span.start, &name)?;
                     if fields.is_empty()
                         && let Some(variant) = &variant
@@ -695,6 +704,8 @@ impl Parser {
                         let end = self.consumed_end();
                         let edits = [(tok.span.start..span.start, ""), (head..end, "")];
                         self.old(spellings::UNIT_VARIANT, edits);
+                    } else if let (Some(variant), Some(first)) = (&variant, first) {
+                        self.option_value(&name, variant, &fields, first, last);
                     }
                     return Ok(match variant {
                         Some(variant) => Expr::VariantLit {
@@ -959,6 +970,7 @@ impl Parser {
         let mut arms = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             let aspan = self.peek().span;
+            let open = self.whole_variants.len();
             let pattern = self.parse_pattern()?;
             let guard = if self.eat(&TokenKind::If) {
                 Some(self.parse_expr()?)
@@ -967,6 +979,7 @@ impl Parser {
             };
             self.expect(&TokenKind::FatArrow, "'=>'")?;
             let body = self.parse_expr()?;
+            self.arm_spellings(open);
             arms.push(MatchArm {
                 pattern,
                 guard,
@@ -1033,6 +1046,7 @@ impl Parser {
     }
 
     fn parse_single_pattern(&mut self) -> Result<Pattern, ParseError> {
+        let first = self.pos;
         let tok = self.peek().clone();
         match tok.kind {
             TokenKind::Let => {
@@ -1178,6 +1192,7 @@ impl Parser {
                     ts = format!("{ts}<{joined}>");
                 }
                 self.expect(&TokenKind::Dot, "'.' before the variant name")?;
+                let variant_at = self.pos;
                 let (variant, _) = self.expect_ident("enum variant")?;
                 let (bind, payload) = if self.eat_contextual("as") {
                     (Some(self.expect_binding("whole variant binding")?.0), false)
@@ -1210,12 +1225,14 @@ impl Parser {
                 } else {
                     (None, false)
                 };
-                Ok(Pattern::Variant {
+                let pattern = Pattern::Variant {
                     typestate: ts,
                     variant,
                     bind,
                     payload,
-                })
+                };
+                self.option_pattern(&pattern, first, variant_at);
+                Ok(pattern)
             }
             _ => Err(ParseError {
                 message: format!("expected match pattern, found {:?}", tok.kind),
@@ -1281,6 +1298,9 @@ impl Parser {
                 }
                 i += 1;
                 inner.original_name = self.original_name.clone();
+                inner.source = self.source.clone();
+                inner.file = self.file;
+                inner.in_format = true;
                 inner.depth = self.depth;
                 inner.next_made_up = self.next_made_up;
                 let e = inner.parse_expr()?;
