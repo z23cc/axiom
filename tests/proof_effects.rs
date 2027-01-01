@@ -115,7 +115,7 @@ fn match_result_type_includes_unselected_arms() {
 
 #[test]
 fn vector_field_reads_preserve_signedness_and_observe_writes() {
-    for read in ["v[0]", "v.get(0)"] {
+    for read in ["v[0]", "v.get(0).unwrap_or(new P { a: -1 })"] {
         let source = format!(
             "struct P {{ a: i64 }}
              fn f(v: Vec<P>) -> bool requires {{ v.len() > 0 }} CLAIM {{ {read}.a >= 0 }}"
@@ -140,21 +140,21 @@ fn vector_field_reads_preserve_signedness_and_observe_writes() {
 
 #[test]
 fn float_vector_reads_allow_negative_values_and_bounded_branches() {
-    // Unguarded `v.get(0)` on `Vec<f64>` is now caught statically as out-of-bounds!
+    // Unguarded `v[0]` on `Vec<f64>` is now caught statically as out-of-bounds!
     assert_claim(
-        "fn f(v: Vec<f64>) -> bool CLAIM { let a = v.get(0); a >= a - a }",
+        "fn f(v: Vec<f64>) -> bool CLAIM { let a = v[0]; a >= a - a }",
         "r",
         ProofFailed,
     );
     // Once in-bounds is guaranteed, `f64` values remain opaque (may be negative/NaN -> FallbackSim).
     assert_claim(
-        "fn f(v: Vec<f64>) -> bool requires { v.len() > 0 } CLAIM { let a = v.get(0); a >= a - a }",
+        "fn f(v: Vec<f64>) -> bool requires { v.len() > 0 } CLAIM { let a = v[0]; a >= a - a }",
         "r",
         FallbackSim,
     );
     check_pairs_with(
         &[(
-            "fn f(v: Vec<f64>) -> u64 requires { v.len() >= 2 } CLAIM { if v.get(0) < v.get(1) { 1 } else { 2 } }",
+            "fn f(v: Vec<f64>) -> u64 requires { v.len() >= 2 } CLAIM { if v[0] < v[1] { 1 } else { 2 } }",
             "r == 1",
             "r <= 2",
         )],
@@ -164,12 +164,12 @@ fn float_vector_reads_allow_negative_values_and_bounded_branches() {
 
 #[test]
 fn local_map_value_type_determines_match_range() {
-    // Empty local maps return 0 on missing keys for both u64 and i64.
+    // The default is the value in an empty map.
     for ty in ["u64", "i64"] {
         let source = format!(
             "fn f(x: u64) -> {ty} CLAIM {{
                  let mut m = Map<u64,{ty}>.new();
-                 let n = match x {{ 0 => m.get(1), _ => 1 }};
+                 let n = match x {{ 0 => m.get_or(1, 0), _ => 1 }};
                  n
              }}"
         );
@@ -180,7 +180,7 @@ fn local_map_value_type_determines_match_range() {
     for (ty, status) in [("u64", Proven), ("i64", ProofFailed)] {
         let source = format!(
             "fn f(x: u64, m: Map<u64,{ty}>) -> {ty} CLAIM {{
-                 let n = match x {{ 0 => m.get(1), _ => 1 }};
+                 let n = match x {{ 0 => m.get_or(1, 0), _ => 1 }};
                  n
              }}"
         );
@@ -978,48 +978,51 @@ fn a_proof_checks_an_extern_argument_as_the_number_that_arrives() {
 }
 
 #[test]
-fn a_get_of_a_value_without_a_zero_needs_the_key() {
+fn a_read_of_a_map_needs_the_key() {
     for (map, body, status) in [
-        ("u64, K", "m.get(i);", ProofFailed),
         ("u64, K", "m[i];", ProofFailed),
-        ("u64, E", "m.get(i);", ProofFailed),
-        ("u64, Vec<u64>", "m.get(i);", ProofFailed),
-        ("u64, (u64, u64)", "m.get(i);", ProofFailed),
-        ("u64, K", "if m.has(i) { m.get(i); }", Proven),
-        ("u64, K", "if m.has(3) { m.get(4); }", ProofFailed),
-        ("u64, K", "m.set(i, k); m.get(i);", Proven),
-        ("u64, K", "m.set(i, k); m.remove(i); m.get(i);", ProofFailed),
-        ("u64, K", "m.set(3, k); m.remove(4); m.get(3);", Proven),
-        ("u64, K", "m.set(i, k); m.clear(); m.get(i);", ProofFailed),
+        ("u64, E", "m[i];", ProofFailed),
+        ("u64, Vec<u64>", "m[i];", ProofFailed),
+        ("u64, (u64, u64)", "m[i];", ProofFailed),
+        ("u64, K", "if m.has(i) { m[i]; }", Proven),
+        ("u64, K", "if m.has(3) { m[4]; }", ProofFailed),
+        ("u64, K", "m.set(i, k); m[i];", Proven),
+        ("u64, K", "m.set(i, k); m.remove(i); m[i];", ProofFailed),
+        ("u64, K", "m.set(3, k); m.remove(4); m[3];", Proven),
+        ("u64, K", "m.set(i, k); m.clear(); m[i];", ProofFailed),
         (
             "u64, K",
-            "m.set(i, k); forget(mut m, i); m.get(i);",
+            "m.set(i, k); forget(mut m, i); m[i];",
             ProofFailed,
         ),
         (
             "u64, K",
-            "m.set(i, k); let mut j = 0; while j < 4 { m.remove(j); j += 1; } m.get(i);",
+            "m.set(i, k); let mut j = 0; while j < 4 { m.remove(j); j += 1; } m[i];",
             ProofFailed,
         ),
-        ("u64, K", "h.m.get(i);", ProofFailed),
-        ("u64, K", "if h.m.has(i) { h.m.get(i); }", Proven),
+        ("u64, K", "h.m[i];", ProofFailed),
+        ("u64, K", "if h.m.has(i) { h.m[i]; }", Proven),
         ("u64, K", "m.get_or(i, k);", Proven),
-        ("str, K", r#"m.set("a", k); m.get("a");"#, Proven),
-        ("str, K", r#"m.set("a", k); m.get("b");"#, ProofFailed),
+        ("str, K", r#"m.set("a", k); m["a"];"#, Proven),
+        ("str, K", r#"m.set("a", k); m["b"];"#, ProofFailed),
         // Two texts can be equal.
-        ("str, K", "m.set(s, k); m.remove(t); m.get(s);", ProofFailed),
-        // A missing key gives 0, `false` or an empty text.
-        ("u64, u64", "m.get(i);", Proven),
-        ("u64, bool", "m.get(i);", Proven),
-        ("str, str", "m.get(s);", Proven),
-        ("i64, K", "if m.has(3) { m.get(3); }", Proven),
-        ("i64, K", "if m.has(-1) { m.get(1); }", ProofFailed),
-        ("i64, K", "m.set(-1, k); m.get(-1);", Proven),
-        ("Key<T>, K", "if m.has(a) { m.get(a); }", Proven),
-        ("Key<T>, K", "if m.has(a) { m.get(b); }", ProofFailed),
+        ("str, K", "m.set(s, k); m.remove(t); m[s];", ProofFailed),
+        // A value with a zero needs the key, too.
+        ("u64, u64", "m[i];", ProofFailed),
+        ("u64, u64", "if m.has(i) { m[i]; }", Proven),
+        ("u64, bool", "m[i];", ProofFailed),
+        ("u64, bool", "if m.has(i) { m[i]; }", Proven),
+        ("str, str", "m[s];", ProofFailed),
+        ("str, str", "if m.has(s) { m[s]; }", Proven),
+        ("i64, K", "if m.has(3) { m[3]; }", Proven),
+        ("i64, K", "if m.has(-1) { m[1]; }", ProofFailed),
+        ("i64, K", "m.set(-1, k); m[-1];", Proven),
+        ("Key<T>, K", "if m.has(a) { m[a]; }", Proven),
+        ("Key<T>, K", "if m.has(a) { m[b]; }", ProofFailed),
         // A proof does not follow these keys.
-        ("bool, K", "if m.has(true) { m.get(true); }", FallbackSim),
-        ("i64, u64", "m.get(3);", Proven),
+        ("bool, K", "if m.has(true) { m[true]; }", FallbackSim),
+        ("i64, u64", "m[3];", ProofFailed),
+        ("i64, u64", "m.set(3, 1); m[3];", Proven),
     ] {
         let source = format!(
             "module m
@@ -1287,23 +1290,23 @@ fn signed_vector_proofs_track_the_element_through_reads_and_writes() {
             "r.len() == 0 || r[0] == -7",
         ),
         (
-            "fn f(n: u64) -> i64 CLAIM { let v: Vec<i64> = [7, 2]; v.get(0) }",
+            "fn f(n: u64) -> i64 CLAIM { let v: Vec<i64> = [7, 2]; v[0] }",
             "r == 8",
             "r == 7",
         ),
         (
-            "fn f(v: Vec<i64>) -> i64 requires { v.len() > 0 } CLAIM { v.get(0) }",
+            "fn f(v: Vec<i64>) -> i64 requires { v.len() > 0 } CLAIM { v[0] }",
             "r >= 0",
             "r == v[0]",
         ),
         (
-            "fn f() -> i64 CLAIM { let v: Vec<i32> = [-7, 2]; v.get(0) / 2 }",
+            "fn f() -> i64 CLAIM { let v: Vec<i32> = [-7, 2]; v[0] / 2 }",
             "r > 2147483647",
             "r == -3",
         ),
         (
             "fn change(mut v: Vec<i64>) { v.set(0, -9); }
-             fn f() -> i64 CLAIM { let mut v: Vec<i64> = [7]; change(mut v); v.get(0) }",
+             fn f() -> i64 CLAIM { let mut v: Vec<i64> = [7]; change(mut v); v[0] }",
             "r == 7",
             "r == -9",
         ),

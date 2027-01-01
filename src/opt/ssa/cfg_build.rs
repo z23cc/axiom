@@ -830,6 +830,17 @@ impl<'a> CfgBuilder<'a> {
                     .map(|a| (a.mode, self.lower_expr(&a.expr).0))
                     .collect();
                 let runtime = callee.strip_prefix("runtime.");
+                if runtime == Some(normalize::MAP_READ) {
+                    let call = |symbol: &str| SsaOp::RuntimeCall {
+                        callee: symbol.into(),
+                        args: lowered_args.clone(),
+                    };
+                    let word = self.emit(SsaType::U64, call("axiom_map_get"), *span);
+                    let cond = self.emit(SsaType::Bool, call("axiom_map_has"), *span);
+                    let fault = Fault::Index;
+                    self.emit(SsaType::Unit, SsaOp::Assert { cond, fault }, *span);
+                    return (word, SsaType::U64);
+                }
                 let (ret_ty, pure) = match runtime {
                     Some(sym) => (normalize::runtime_ret_ty(sym), false),
                     None => self

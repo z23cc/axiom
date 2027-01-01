@@ -694,10 +694,12 @@ fn auto_inv_buggy_post(n: u64) -> u64
     acc
 }
 "#;
-    let m = parse_module(src).unwrap();
+    let mut m = parse_module(src).unwrap();
+    axiom::stdlib::link_referenced_stdlib(&mut m);
     let chk = axiom::check::check_module(&m);
     assert!(!chk.has_errors(), "{:?}", chk.diagnostics);
 
+    let proofs = smt::verify_module(&m);
     for (name, expected) in [
         ("vec_array_ops", VerifyStatus::Proven),
         ("vec_oob_bug", VerifyStatus::ProofFailed),
@@ -709,7 +711,7 @@ fn auto_inv_buggy_post(n: u64) -> u64
         ("auto_inv_countdown", VerifyStatus::Proven),
         ("auto_inv_buggy_post", VerifyStatus::FallbackSim),
     ] {
-        let v = smt::verify_single_fn(&m, name).unwrap();
+        let v = proofs.iter().find(|p| p.fn_name == name).unwrap();
         assert_eq!(v.status, expected, "fn `{name}`: {v:?}");
     }
 }
