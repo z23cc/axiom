@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Check that proof_fuzz.py finds known errors in the prover and the backend.
+"""Check that proof_fuzz.py and ownership_fuzz.py find known errors in the bootstrap compiler.
 
-Each mutant is a copy of the bootstrap compiler with one error that makes a false proof or wrong
-code possible. The fuzzer has to find something in every one of them. A mutant that survives
-shows a blind spot of the fuzzer, so that no finding for the real compiler is no evidence there.
+Each mutant is a copy of the compiler with one error that makes a false proof, wrong code or a
+wrong release possible. The fuzzer of its group has to find something in every one of them. A mutant that survives
+shows a blind spot of that fuzzer, so that no finding for the real compiler is no evidence there.
 
     python3 bench/selfhost/proof_mutants.py target/debug/axiom target/bootstrap/axiomc
 
@@ -26,7 +26,15 @@ ROOT = Path(__file__).resolve().parents[2]
 PROVER, CHECKER, LLVM = "boot_prover.ax", "boot_checker.ax", "boot_llvm.ax"
 
 # name: (file, function, snippet of it, replacement)
-MUTANTS = {
+OWNERSHIP = {
+    "use-after-move": (CHECKER, "use_variable", "if SymTab[sy].open == 0 {", "if SymTab[sy].open == 9 {"),
+    "change-while-held": (CHECKER, "use_variable", "if strength > SymTab[sy].open {", "if strength > SymTab[sy].open + 4 {"),
+    "move-of-borrowed": (CHECKER, "check_transfer", "< Fns[State[0].fn_id].param_count &&", "< 0 &&"),
+    "no-release": (LLVM, "emit_cleanup", "if entry == 2 {", "if entry == 9 {"),
+    "no-bytes-release": (LLVM, "emit_vector_drop", "axiom_vec_u8_drop(ptr ", "axiom_vec_drop(ptr "),
+    "no-destructor": (LLVM, "emit_cleanup", "if entry == 3 {", "if entry == 9 {"),
+}
+PROOFS = {
     # Arithmetic, definedness and control flow
     "sum-too-large": (PROVER, "smt_in_range", '" 18446744073709551615)"', '" 18446744073709551616)"'),
     "signed-too-large": (PROVER, "smt_in_range", '" 9223372036854775807)"', '" 9223372036854775809)"'),
@@ -62,6 +70,9 @@ MUTANTS = {
     "signed-range": (LLVM, "emit_for", "icmp slt i64", "icmp ult i64"),
     "range-end": (LLVM, "emit_for", "icmp ult i64", "icmp ule i64"),
 }
+# A local `Map.new()` has no release yet, which would be the finding for each mutant.
+KNOWN = {"ownership_fuzz.py": ["--without", "M"]}
+MUTANTS = {**PROOFS, **OWNERSHIP}
 
 
 def replace_in_function(source, function, snippet, replacement):
@@ -100,12 +111,12 @@ def build(compiler, folder, objects, mutant):
     return "does not link: " + linked.stderr[-300:] if linked.returncode != 0 else None
 
 
-def fuzz(axiom, compiler, seed, keep, *limit):
+def fuzz(script, axiom, compiler, seed, keep, *limit):
     """The output of the fuzzer, or None if it failed."""
     done = subprocess.run(
         [
-            sys.executable, str(ROOT / "bench/selfhost/proof_fuzz.py"), axiom, str(compiler),
-            "--seed", str(seed), "--first", "--keep", str(keep), *limit,
+            sys.executable, str(ROOT / f"bench/selfhost/{script}"), axiom, str(compiler),
+            "--seed", str(seed), "--first", "--keep", str(keep), *limit, *KNOWN.get(script, []),
         ],
         capture_output=True, text=True,
     )
@@ -141,7 +152,7 @@ def main():
                 ["clang", "-O1", "-ffunction-sections", "-fdata-sections", "-c", f"runtime/{unit}.c", "-o", objects[-1]],
                 cwd=ROOT, check=True,
             )
-        names, last = options.names or list(MUTANTS), -1
+        names, last = options.names or list(MUTANTS), {}
         for name in names:
             folder = Path(work) / name
             problem = build(stage1, folder, objects, MUTANTS[name])
@@ -152,7 +163,8 @@ def main():
             if options.build_only:
                 print(f"built     {name}", flush=True)
                 continue
-            lines = fuzz(axiom, folder / "axiomc", options.seed, folder / "findings", "--seconds", str(options.seconds))
+            script = "ownership_fuzz.py" if name in OWNERSHIP else "proof_fuzz.py"
+            lines = fuzz(script, axiom, folder / "axiomc", options.seed, folder / "findings", "--seconds", str(options.seconds))
             found = re.match(r"([a-z-]+): case (\d+)", lines[0]) if lines else None
             if lines is None:
                 broken.append(name)
@@ -161,14 +173,14 @@ def main():
                 survived.append(name)
                 print(f"SURVIVED  {name}: {lines[-1]}", flush=True)
             else:
-                last = max(last, int(found.group(2)))
+                last[script] = max(last.get(script, 0), int(found.group(2)) + 1)
                 print(f"found     {name}: {found.group(1)} in case {found.group(2)}", flush=True)
             shutil.rmtree(folder)
-        if last >= 0:
-            lines = fuzz(axiom, stage1, options.seed, Path(work) / "control", "--count", str(last + 1))
-            if lines is None or not lines[-1].startswith(f"{last + 1} cases, 0 findings"):
-                broken.append("control")
-                print(f"BROKEN    the compiler without an error: {lines[0] if lines else 'the fuzzer failed'}")
+        for script, count in last.items():
+            lines = fuzz(script, axiom, stage1, options.seed, Path(work) / "control", "--count", str(count))
+            if lines is None or not lines[-1].startswith(f"{count} cases, 0 findings"):
+                broken.append(script)
+                print(f"BROKEN    {script} with the compiler without an error: {lines[0] if lines else 'it failed'}")
     print(f"{len(names)} mutants, {len(survived)} survived, {len(broken)} could not be tested")
     return 2 if broken else 1 if survived else 0
 
