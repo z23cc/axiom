@@ -233,10 +233,29 @@ fn parse_option_payload() -> u64
     name
 }
 
+fn parse_byte_element()
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    let _lt = expect(62, "`<u8>` after `Vec`");
+    let elem = expect(20, "`u8` in `Vec<u8>`");
+    if !tok_is(elem, "u8") {
+        refuse(elem, "only Vec<u8> is supported as a container in a struct field");
+    }
+    let _gt = expect(64, "`>`");
+}
+
 fn parse_name_expr() -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
     let name = bump();
+    if tok_is(name, "Vec") && peek_k() == 62 && tok_is(State[0].pos + 1, "u8") {
+        parse_byte_element();
+        let _dot = expect(38, "`.` after `Vec<u8>`");
+        let constructor = expect(20, "the name of a constructor");
+        let _lp = expect(30, "`(`");
+        let args = parse_list(31, "`,` or `)`");
+        return new_node(180, name, constructor, args, list_len(args));
+    }
     if tok_is(name, "None") {
         return new_node(150, name, 0, 0, 0);
     }
@@ -281,6 +300,12 @@ fn parse_name_expr() -> u64
             let mut tail = first;
             while eat(38) {
                 let field = expect(20, "the name of a field");
+                if eat(30) {
+                    let args = parse_list(31, "`,` or `)`");
+                    let call = new_node(181, name, field, args, list_len(args));
+                    AstNodes[call].d = first;
+                    return call;
+                }
                 let next = new_node(43, name, field, 0, 0);
                 AstNodes[tail].b = next;
                 tail = next;
@@ -538,6 +563,185 @@ fn index_exports()
     }
 }
 
+// The keyword of an item that starts at `tok`, after `pub`, `priv` and `extern`.
+fn item_keyword(tok: u64) -> u64
+    uses { State, Tokens }
+{
+    let mut i = tok;
+    if Tokens[i].kind == 20 && (tok_is(i, "pub") || tok_is(i, "priv")) {
+        i += 1;
+    }
+    if Tokens[i].kind == 180 {
+        i += 1;
+    }
+    let k = Tokens[i].kind;
+    if k == 2 || k == 12 || k == 16 || k == 17 || k == 29 || k == 80 || k == 92 {
+        return i;
+    }
+    0
+}
+
+// Adds the items in from..to. An item ends where the next one starts, so text
+// that is not an item stays with the one before it. An inherent impl is not
+// one item: its methods, its head and its closing brace each have a row.
+fn index_items(from: u64, to: u64, owner: u64)
+    uses { State, Tokens, LibraryItems }
+{
+    let mut depth: u64 = 0;
+    let mut open = false;
+    let mut i = from;
+    while i < to {
+        let k = Tokens[i].kind;
+        let mut keyword: u64 = 0;
+        if depth == 0 {
+            keyword = item_keyword(i);
+        }
+        if keyword != 0 {
+            let row = LibraryItems.len();
+            if open {
+                LibraryItems[row - 1].end = i;
+            }
+            open = true;
+            if Tokens[keyword].kind == 17 && Tokens[keyword + 2].kind != 18 {
+                let mut close = keyword + 3;
+                let mut nested: u64 = 0;
+                while close < to && (nested > 0 || Tokens[close].kind != 33) {
+                    if Tokens[close].kind == 32 {
+                        nested += 1;
+                    } else if Tokens[close].kind == 33 {
+                        nested -= 1;
+                    }
+                    close += 1;
+                }
+                let _head = LibraryItems.insert(0, i, keyword + 3, keyword + 1, false, true, false);
+                index_items(keyword + 3, close, keyword + 1);
+                let _tail = LibraryItems.insert(0, close, close + 1, keyword + 1, false, true, false);
+                open = false;
+                i = close;
+            } else if Tokens[keyword].kind == 17 {
+                let _impl = LibraryItems.insert(0, i, to, keyword + 3, false, true, false);
+                i = keyword;
+            } else {
+                // `(self`, `(mut self` and `(take self` name a receiver.
+                let first = keyword + 3;
+                let receiver = owner != 0 && (tok_is(first, "self") || tok_is(first + 1, "self"));
+                let _item = LibraryItems.insert(keyword + 1, i, to, owner, receiver, false, false);
+                i = keyword;
+            }
+        } else if k == 30 || k == 32 {
+            depth += 1;
+        } else if (k == 31 || k == 33) && depth > 0 {
+            depth -= 1;
+        }
+        i += 1;
+    }
+}
+
+fn mark_references(from: u64, to: u64)
+    uses { State, Tokens, LibraryItems }
+{
+    let mut t = from;
+    while t < to {
+        let dotted = t > 1 && Tokens[t - 1].kind == 38;
+        let mut i: u64 = 0;
+        while Tokens[t].kind == 20 && i < LibraryItems.len() {
+            let name = LibraryItems[i].name;
+            if !LibraryItems[i].used && name != 0 && same_tok(t, name) {
+                let owner = LibraryItems[i].owner;
+                if owner == 0 {
+                    LibraryItems[i].used = !dotted;
+                } else if LibraryItems[i].instance {
+                    LibraryItems[i].used = dotted;
+                } else {
+                    LibraryItems[i].used = dotted && same_tok(t - 2, owner);
+                }
+            }
+            i += 1;
+        }
+        t += 1;
+    }
+}
+
+fn owner_live(owner: u64) -> bool
+    uses { State, Tokens, LibraryItems }
+{
+    let mut i: u64 = 0;
+    while i < LibraryItems.len() {
+        if LibraryItems[i].owner == 0 && same_tok(LibraryItems[i].name, owner) {
+            return LibraryItems[i].live;
+        }
+        i += 1;
+    }
+    true
+}
+
+// As in Stage-0, an unused item of std_json is not part of the program. Most of
+// the module is outside of the subset. Everything that is reachable is checked.
+// No other module is pruned, and neither is std_json as the program itself.
+fn link_library()
+    uses { State, LoadedMods, Tokens, LibraryItems }
+{
+    LibraryItems.clear();
+    let mut mi: u64 = 1;
+    while mi < LoadedMods.len()
+        && !Str.eq_slice(State[0].text, LoadedMods[mi].name_start, LoadedMods[mi].name_len, "std_json") {
+        mi += 1;
+    }
+    if mi >= LoadedMods.len() {
+        return;
+    }
+    let mut from: u64 = 0;
+    while Tokens[from].module_id != mi {
+        from += 1;
+    }
+    let mut to = from;
+    while to < Tokens.len() && Tokens[to].kind != 99 && Tokens[to].module_id == mi {
+        to += 1;
+    }
+    index_items(from, to, 0);
+    mark_references(0, from);
+    mark_references(to, Tokens.len());
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut i: u64 = 0;
+        while i < LibraryItems.len() {
+            let owner = LibraryItems[i].owner;
+            if LibraryItems[i].used && !LibraryItems[i].live && (owner == 0 || owner_live(owner)) {
+                LibraryItems[i].live = true;
+                mark_references(LibraryItems[i].first, LibraryItems[i].end);
+                changed = true;
+            }
+            i += 1;
+        }
+    }
+    // Close the gaps. The freed rows at the end repeat the end of the program.
+    let mut at = from;
+    let mut i = from;
+    let mut item: u64 = 0;
+    while i < Tokens.len() {
+        while item < LibraryItems.len() && i == LibraryItems[item].end {
+            item += 1;
+        }
+        let inside = item < LibraryItems.len() && i >= LibraryItems[item].first;
+        if !inside || LibraryItems[item].live {
+            Tokens[at].kind = Tokens[i].kind;
+            Tokens[at].start = Tokens[i].start;
+            Tokens[at].len = Tokens[i].len;
+            Tokens[at].int_val = Tokens[i].int_val;
+            Tokens[at].module_id = Tokens[i].module_id;
+            Tokens[at].exported = Tokens[i].exported;
+            at += 1;
+        }
+        i += 1;
+    }
+    while at < Tokens.len() {
+        Tokens[at].kind = 99;
+        Tokens[at].len = 0;
+        at += 1;
+    }
+}
+
 fn check_export(tok: u64, decl: u64)
     uses { State, LoadedMods, Tokens, Io, Out, Console }
 {
@@ -588,6 +792,9 @@ fn type_name(ty: u64) -> str
     }
     if ty == 9 {
         return "fn(u64) -> u64";
+    }
+    if ty == 10 {
+        return "Vec<u8>";
     }
     if ty == 19 {
         return "Tainted<i64>";
@@ -1296,6 +1503,9 @@ fn parse_fields(is_struct: bool, visibility: bool) -> u64
             let mut ty = type_code(tok);
             if tok_is(tok, "Option") && peek_k() == 62 {
                 ty = resolve_option(parse_option_payload());
+            } else if visibility && tok_is(tok, "Vec") && peek_k() == 62 {
+                parse_byte_element();
+                ty = 10;
             } else if ty != 2 && ty != 3 && ty != 4 && !is_struct_type(ty) {
                 refuse(tok, "only u64, bool, str, named structs and Option<Record> are supported as struct fields");
             }
@@ -1808,7 +2018,7 @@ fn parse_extern(mi: u64)
 }
 
 fn parse_all()
-    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, LibraryItems, Types, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, Io, Out, Console }
 {
     AstNodes.clear();
     ListItems.clear();
@@ -1823,6 +2033,7 @@ fn parse_all()
     let _l0 = ListItems.insert(0, 0);
     let _p0 = Params.insert(0, false, 0, 0);
     index_exports();
+    link_library();
     register_nominal_types(80);
     register_nominal_types(29);
     register_typestates();

@@ -123,14 +123,14 @@ fn nearby() -> u64 { 42 }' > "$dir/app/transport.ax"
     fi
 
     printf 'pure module gateway\nimport std_json_value;\nfn main() -> u64 { 42 }\n' > "$dir/gateway.ax"
-    json_error="std_json_value:15:18: expected \`for\`, found \`{\`"
-    subset "$dir/gateway.ax" 2 "$json_error"
+    # The bootstrap loader also counts std_json, which Stage-0 links by reference.
+    accept "$dir/gateway.ax" 3
     cp src/stdlib/std_json_value.ax "$dir/std_json_value.ax"
-    subset "$dir/gateway.ax" 2 "$json_error"
+    accept "$dir/gateway.ax" 3
     echo '// changed' >> "$dir/std_json_value.ax"
     reject "$dir/gateway.ax" 'standard library' 'standard library'
 
-    subset examples/ledger/edge.ax 4 "$json_error"
+    accept examples/ledger/edge.ax 5
     subset examples/reactor/echo.ax 2 "echo:[0-9]+:[0-9]+: expected \`=>\`, found \`as\`"
     echo "PASS $mode module lookup for ledger and reactor"
 done

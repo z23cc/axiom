@@ -539,12 +539,18 @@ fn find_method(nid: u64, recv: str, of_variable: bool) -> u64
     0
 }
 
-fn check_write(tok: u64, sy: u64, target_ty: u64)
-    uses { State, LoadedMods, Tokens, AstNodes, SymTab, Io, Out, Console }
+fn check_mutable(tok: u64, sy: u64)
+    uses { State, LoadedMods, Tokens, SymTab, Io, Out, Console }
 {
     if SymTab[sy].is_mut == 0 {
         refuse_name(tok, "Stage-1 MVS Error: cannot mutate immutable binding ", "");
     }
+}
+
+fn check_write(tok: u64, sy: u64, target_ty: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, SymTab, Io, Out, Console }
+{
+    check_mutable(tok, sy);
     if SymTab[sy].arenas < State[0].arenas && contains_str(target_ty) {
         refuse_name(tok, "", " would keep a str from an `arena`, which is not in the self-hosted subset");
     }
@@ -588,9 +594,7 @@ fn check_variable_method(nid: u64, sy: u64) -> u64
     if ty == 5 || ty == 6 {
         let row = find_method(nid, type_name(ty), true);
         if Methods[row].receiver == 2 {
-            if SymTab[sy].is_mut == 0 {
-                refuse_name(tok, "Stage-1 MVS Error: cannot mutate immutable binding ", "");
-            }
+            check_mutable(tok, sy);
             if SymTab[sy].arenas < State[0].arenas {
                 refuse_name(tok, "", " is from outside of the `arena` that changes it, which is not in the self-hosted subset");
             }
@@ -845,7 +849,8 @@ fn contains_str(ty: u64) -> bool
     if is_option_type(ty) {
         return contains_str(option_payload(ty));
     }
-    ty == 4 || (is_struct_type(ty) && AstNodes[struct_def(ty)].d != 0)
+    // A buffer grows in the innermost arena, so it has the same limits as a str.
+    ty == 4 || ty == 10 || (is_struct_type(ty) && AstNodes[struct_def(ty)].d != 0)
 }
 
 // A by-value layout must be acyclic, even if no function constructs it.
@@ -869,7 +874,9 @@ fn check_struct_layout(def: u64)
         } else if is_struct_type(ty) {
             check_struct_layout(struct_def(ty));
         }
-        if contains_str(ty) {
+        if ty == 10 {
+            AstNodes[def].d = 2;
+        } else if AstNodes[def].d == 0 && contains_str(ty) {
             AstNodes[def].d = 1;
         }
         if AstNodes[def].d != 0 || ty == 3 || unsupported_proof_struct(ty) {
@@ -934,6 +941,9 @@ fn check_fields(nid: u64, def: u64)
         }
         seen.set(at, 1);
         AstNodes[init].f = at;
+        if AstNodes[AstNodes[init].a].kind == 180 {
+            AstNodes[AstNodes[init].a].d = 1;
+        }
         check_expr_type(AstNodes[init].a, Params[head + at].ty);
         cur = ListItems[cur].next;
     }
@@ -1123,8 +1133,50 @@ fn check_expr(nid: u64) -> u64
     check_pure(nid);
     let ty = expr_type(nid);
     AstNodes[nid].ty = ty;
+    if owns_buffer(ty) {
+        check_owner(nid);
+    }
     leave();
     ty
+}
+
+// A struct with a Vec<u8> has one owner: the `let` that binds its literal. All
+// other values of the type would copy the handle, and both would free the buffer.
+// Method calls and field access go to the variable without a value of this type.
+fn check_owner(nid: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
+{
+    let k = AstNodes[nid].kind;
+    if (k == 41 || k == 43 || k == 180) && AstNodes[nid].d == 1 {
+        return;
+    }
+    refuse_name(AstNodes[nid].tok, "", " copies or moves a Vec<u8>, which is not in the self-hosted subset");
+}
+
+fn owns_buffer(ty: u64) -> bool
+    uses { AstNodes }
+{
+    ty == 10 || (is_struct_type(ty) && AstNodes[struct_def(ty)].d == 2)
+}
+
+fn check_buffer_method(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[nid].tok;
+    let name = AstNodes[nid].a;
+    let field = AstNodes[nid].d;
+    AstNodes[field].d = 1;
+    let ty = check_expr(field);
+    if ty != 10 {
+        refuse_name(name, "method ", " of a field is not in the self-hosted subset");
+    }
+    let row = find_method(nid, "Vec<u8>", true);
+    if Methods[row].receiver == 2 {
+        check_write(tok, sym_lookup(tok) - 1, ty);
+    } else if !library_module(Tokens[name].module_id) {
+        refuse_name(name, "method ", " is private to the standard library");
+    }
+    check_builtin(nid, row)
 }
 
 // A constructor finishes reading its payload before it consumes any prior
@@ -1434,6 +1486,12 @@ fn expr_type(nid: u64) -> u64
     if k == 7 {
         return check_method(nid);
     }
+    if k == 180 {
+        return check_builtin(nid, find_method(nid, "Vec<u8>", false));
+    }
+    if k == 181 {
+        return check_buffer_method(nid);
+    }
     if k == 8 {
         return check_column(nid, AstNodes[nid].a);
     }
@@ -1718,6 +1776,9 @@ fn check_let(nid: u64)
 {
     let value = AstNodes[nid].c;
     let annotation = AstNodes[nid].b;
+    if AstNodes[value].kind == 41 {
+        AstNodes[value].d = 1;
+    }
     let mut ty: u64 = 0;
     if annotation == 0 {
         ty = check_expr(value);
@@ -1761,6 +1822,7 @@ fn check_assignment(nid: u64)
         refuse_name(tok, "undefined variable ", "");
     }
     let sy = sy1 - 1;
+    check_mutable(tok, sy);
     let ty = SymTab[sy].ty;
     if ty == 5 || ty == 6 {
         refuse_name(tok, "", " is a container, and assigning one is not in the self-hosted subset");

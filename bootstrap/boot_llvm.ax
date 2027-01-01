@@ -239,11 +239,11 @@ fn emit_table(tbl: u64)
 
 // Row zero holds the cleanup stack for `?` in nested expressions. An
 // earlier literal argument is live while later arguments are evaluated.
-fn push_temp_vector(value: u64)
+fn push_temp_vector(value: u64, ty: u64)
     uses { CallTmps }
 {
     let head = CallTmps.len();
-    let _owner = CallTmps.insert(value, 0, 5, CallTmps[0].next);
+    let _owner = CallTmps.insert(value, 0, ty, CallTmps[0].next);
     CallTmps[0].next = head;
 }
 
@@ -264,7 +264,7 @@ fn emit_args(args: u64) -> u64
         } else {
             t = emit_expr(arg);
             if owns_vector(arg) {
-                push_temp_vector(t);
+                push_temp_vector(t, 5);
             }
         }
         let id = CallTmps.len();
@@ -1172,6 +1172,15 @@ fn emit_expr(nid: u64) -> u64
     if k == 7 || k == 100 || k == 101 || k == 112 {
         return emit_method_call(nid);
     }
+    if k == 180 {
+        let buffer = emit_runtime_call(AstNodes[nid].e, 0, emit_args(AstNodes[nid].b));
+        push_temp_vector(buffer, 10);
+        return buffer;
+    }
+    if k == 181 {
+        let args = emit_args(AstNodes[nid].b);
+        return emit_runtime_call(AstNodes[nid].e, emit_ptr(emit_expr(AstNodes[nid].d)), args);
+    }
     if k == 8 {
         let cell = emit_cell(AstNodes[nid].e, AstNodes[nid].f, emit_expr(AstNodes[nid].b));
         return emit_cast("load i64, ptr ", cell, "\n");
@@ -1181,7 +1190,7 @@ fn emit_expr(nid: u64) -> u64
         Out.str("call ptr @axiom_vec_new()\n");
         let vec_value = emit_cast("ptrtoint ptr ", vec, " to i64\n");
         let saved = CallTmps[0].next;
-        push_temp_vector(vec_value);
+        push_temp_vector(vec_value, 5);
         let mut cur = AstNodes[nid].b;
         while cur != 0 {
             let item = emit_expr(ListItems[cur].node_id);
@@ -1241,16 +1250,20 @@ fn owns_vector(nid: u64) -> bool
     k == 21 || (k == 7 && AstNodes[nid].d == 1 && AstNodes[nid].ty == 5)
 }
 
-fn emit_vector_drop(value: u64)
+fn emit_vector_drop(value: u64, ty: u64)
     uses { State, Out }
 {
     let ptr = emit_ptr(value);
-    Out.str("  call void @axiom_vec_drop(ptr ");
+    if ty == 10 {
+        Out.str("  call void @axiom_vec_u8_drop(ptr ");
+    } else {
+        Out.str("  call void @axiom_vec_drop(ptr ");
+    }
     emit_tmp(ptr);
     Out.str(")\n");
 }
 
-// The cleanup stack interleaves owned vectors (5), arena boundaries (17)
+// The cleanup stack interleaves owned vectors (5 or 10), arena boundaries (17)
 // and loops (14, with condition and end labels). A jump stops at the first
 // loop. A return crosses all loops. Fallthrough consumes only this block.
 fn emit_cleanup(live: u64, outer: u64, jump: u64)
@@ -1271,7 +1284,7 @@ fn emit_cleanup(live: u64, outer: u64, jump: u64)
         } else if kind == 17 {
             Out.str("  call void @axiom_arena_exit()\n");
         } else {
-            emit_vector_drop(CallTmps[cur].tmp_id);
+            emit_vector_drop(CallTmps[cur].tmp_id, kind);
         }
         cur = CallTmps[cur].next;
     }
@@ -1354,6 +1367,8 @@ fn emit_block(blk: u64, outer: u64) -> bool
             } else {
                 emit_store_slot(AstNodes[nid].e, AstNodes[rhs].ty, value);
             }
+            // The buffers in a literal stay on the stack until this block ends.
+            live = CallTmps[0].next;
             if owns_vector(rhs) {
                 let head = CallTmps.len();
                 let _owner = CallTmps.insert(value, 0, 5, live);
@@ -1390,7 +1405,7 @@ fn emit_block(blk: u64, outer: u64) -> bool
             let expr = AstNodes[nid].a;
             let value = emit_expr(expr);
             if owns_vector(expr) {
-                emit_vector_drop(value);
+                emit_vector_drop(value, 5);
             }
         } else if k == 16 {
             let key = emit_expr(AstNodes[nid].b);
@@ -1630,6 +1645,7 @@ fn emit_llvm_prelude()
     Out.str("declare void @axiom_arena_enter()\n");
     Out.str("declare void @axiom_arena_exit()\n");
     Out.str("declare void @axiom_vec_drop(ptr)\n");
+    Out.str("declare void @axiom_vec_u8_drop(ptr)\n");
     Out.str("declare void @axiom_fault(i32) noreturn\n");
     Out.str("@.s1_fmt = private unnamed_addr constant [29 x i8] c\"[Axiom Stage-1 Native] %llu\\0A\\00\"\n");
     Out.str("@.s1_signed_fmt = private unnamed_addr constant [29 x i8] c\"[Axiom Stage-1 Native] %lld\\0A\\00\"\n");

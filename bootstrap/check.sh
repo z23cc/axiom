@@ -49,6 +49,7 @@ check_example proof_views 16
 check_example verification/inductive_loop_proof 5050
 check_example bootstrap/bootstrap_target 3635586
 check_example bootstrap_multifile/app_main 400
+check_example ledger/edge 42
 check_example systems/silicon_10m_gpu 100000060000000
 check_example systems/soa_perf_bench 500014500000
 
@@ -72,6 +73,6 @@ fn broken(x: u64) -> u64
 fn main() -> u64 { broken(1) }
 AX
 
-for suite in pure ensures condition match invariants vec-param signed bulk struct enum literal-drop gpu-apply record-args vec-view generic nested-records if-values quantifiers ticket transaction callback filled labels module-path loop-exit option-record record-proof ffi-types clock-audit state-fields escrow-server escrow-proof local-pre signed-proof result-record u64-limits ledger-proof str-methods str-records enum-result visibility inherent; do
+for suite in pure ensures condition match invariants vec-param signed bulk struct enum literal-drop gpu-apply record-args vec-view generic nested-records if-values quantifiers ticket transaction callback filled labels module-path loop-exit option-record record-proof ffi-types clock-audit state-fields escrow-server escrow-proof local-pre signed-proof result-record u64-limits ledger-proof str-methods str-records enum-result visibility inherent json-value; do
     sh "bootstrap/tests/$suite.sh" "$compiler"
 done

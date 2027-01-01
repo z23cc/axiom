@@ -175,6 +175,15 @@ fn builtin_module(name: str) -> bool {
         || Str.eq_slice(name, 0, n, "std_tokenizer") || Str.eq_slice(name, 0, n, "std_tuple")
 }
 
+// try_module has compared each import of this name with the checkout's file.
+fn library_module(mi: u64) -> bool
+    uses { State, LoadedMods, Out }
+{
+    Out.reset();
+    Out.slice(State[0].text, LoadedMods[mi].name_start, LoadedMods[mi].name_len);
+    mi != 0 && builtin_module(Out.snapshot())
+}
+
 // The bootstrap manifest subset is one local directory dependency per line:
 // [dependencies]
 // name = { path = "../other" }
@@ -375,6 +384,13 @@ fn load_imports(mi: u64)
         LoadedMods[0].name_len = end - name;
     } else if !Str.slice_eq(State[0].text, name, end - name, LoadedMods[mi].name_start, LoadedMods[mi].name_len) {
         refuse_at(name, "the module has another name than its import");
+    }
+
+    // Stage-0 links std_json by reference. This module uses its helpers without
+    // an import, so load it here. Its name is a prefix of this module's name.
+    if Str.eq_slice(State[0].text, name, end - name, "std_json_value")
+        && !try_module("src/stdlib/std_json.ax", "std_json", name) {
+        refuse_at(name, "cannot read src/stdlib/std_json.ax, which this module uses");
     }
 
     let text = State[0].text;

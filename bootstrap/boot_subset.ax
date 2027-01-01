@@ -119,6 +119,7 @@ fn build_symbols()
 
 // Type codes: 1 no value, 2 u64, 3 bool, 4 str, 5 Vec, 6 Map, 7 i64, 8 the bound type in a generic signature.
 // 9 is a read-only fn(u64) -> u64 parameter.
+// 10 is a Vec<u8> struct field. The `let` of the struct literal owns its buffer.
 // 19 is Tainted<i64>. Only sanitize removes this marker.
 // 20..99 are nominal enums (19 + the declaration node).
 // 100 + 2*n is the key of table n, 101 + 2*n the struct declared by node n.
@@ -180,6 +181,10 @@ fn build_methods()
     let _contains = Methods.insert("Vec", "contains", "u", 3, "", 1, "axiom_vec_contains", 2);
     method("Vec", "pop", "", 2, "", 2, "axiom_vec_pop");
     method("Vec", "wrapping_sum", "", 2, "", 1, "axiom_vec_sum");
+    // Only a struct field holds a Vec<u8>, so no variable or parameter has this receiver.
+    method("Vec<u8>", "with_capacity", "u", 10, "", 0, "axiom_vec_u8_with_capacity");
+    method("Vec<u8>", "push", "u", 1, "", 2, "axiom_vec_u8_push");
+    method("Vec<u8>", "__copy_utf8", "", 4, "", 1, "axiom_vec_u8_copy_utf8");
     method("Map", "new", "", 6, "", 0, "axiom_map_new");
     method("Map", "set", "uu", 1, "", 2, "axiom_map_set");
     method("Map", "get", "u", 2, "", 1, "axiom_map_get");
@@ -215,11 +220,13 @@ fn build_methods()
 //   16 column assignment a=token kind b=key c=value d=name token e=table f=position
 //   17 arena a=block                         20 block a=statements b=result|0
 //   30 table definition                      31 trait implementation
+//  180 Vec<u8> constructor and 181 method of a Vec<u8> field: a=name token b=arguments c=count
+//      e=row of Methods d=field access (181) or 1 inside of an owning struct literal (180)
 //   40 struct definition a=fields in Params b=count c=layout check (0 fresh, 1 visiting, 2 done)
-//      d=contains str e=unsupported by prover f=next layout in SMT dependency order
-//   41 struct literal b=initializers in source order
+//      d=1 contains str, 2 owns a Vec<u8> e=unsupported by prover f=next layout in SMT dependency order
+//   41 struct literal b=initializers in source order d=1 directly bound by `let`
 //   42 field initializer a=value f=field index
-//   43 field access a=name token b=next field|0 f=field index; head c=root type e=slot
+//   43 field access a=name token b=next field|0 d=1 receiver of 181 f=field index; head c=root type e=slot
 //   60 enum definition a=variants in Params b=count
 //   61 enum variant a=tag (resolved from a dotted name, kind 43)
 //   62 tail enum match a=scrutinee b=arms
@@ -289,6 +296,8 @@ fn build_constructs()
     construct(41, "a struct literal", true, false, false, false, true);
     construct(42, "a struct field initializer", true, false, false, false, true);
     construct(43, "a struct field", true, false, false, false, true);
+    construct(180, "a Vec<u8> constructor", true, false, false, false, false);
+    construct(181, "a method of a Vec<u8> field", true, false, false, false, false);
     construct(150, "Option.None", true, false, false, false, true);
     construct(151, "Option.Some", true, false, false, false, true);
     construct(152, "an Option match", true, false, false, false, true);

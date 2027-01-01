@@ -74,6 +74,17 @@ table Tokens {
     exported: bool,
 }
 
+// The items and inherent methods of a standard library module, as token ranges.
+table LibraryItems {
+    name: u64,
+    first: u64,
+    end: u64,
+    owner: u64, // token of the type an impl or method belongs to, or 0
+    instance: bool, // a method called on a value, not on the type name
+    used: bool,
+    live: bool,
+}
+
 table AstNodes {
     kind: u64,
     tok: u64,
