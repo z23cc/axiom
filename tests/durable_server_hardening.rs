@@ -1356,7 +1356,7 @@ mod sqlite {
     // The version that made f64 columns as TEXT stored 2.5 as '0'.
     #[test]
     fn legacy_text_columns_of_f64_are_refused_because_their_values_were_lost() {
-        for ty in ["f64", "Rate", "f32"] {
+        for ty in ["f64", "Rate"] {
             let db = Database::new();
             db.open()
                 .exec("CREATE TABLE T (__key INTEGER PRIMARY KEY, id TEXT NOT NULL, rate TEXT NOT NULL); INSERT INTO T VALUES (0, '42', '0');")
@@ -1663,7 +1663,7 @@ mod sqlite {
             @server fn word(n: u32) -> u64 { n }
             @server fn signed(n: i32) -> i64 { n }
             @server fn small(n: Small) -> u64 { n }
-            @server fn float(x: f32) -> bool { x > 1.25 }
+            @server fn float(x: f64) -> bool { x > 1.25 }
         ",
         ));
         for (name, good, bad) in [
@@ -1731,8 +1731,8 @@ mod sqlite {
         let mut db = Database::new();
         let port = db.start(&module(
             "
-            @server durable table F { x: f32 }
-            @server fn add(x: f32) -> u64 uses { F } { F.insert(x); F.len() }
+            @server durable table F { x: f64 }
+            @server fn add(x: f64) -> u64 uses { F } { F.insert(x); F.len() }
         ",
         ));
         rpc(port, "add", json!([1.5]));

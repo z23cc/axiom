@@ -1949,7 +1949,7 @@ fn scale_f32_proven(mut buf: Vec<f32>, n: u64) -> u64
         invariant { n <= buf.len() }
         decreases { n - i }
     {
-        let x: f32 = buf[i];
+        let x: f64 = buf[i];
         buf[i] = x * 2.0;
         i += 1;
     }
@@ -2408,7 +2408,7 @@ ZEXTERN int gzclose(gzFile file);
     );
     assert!(rep.axiom_source.contains("pub struct MetricRow"));
     assert!(rep.axiom_source.contains("id: u32,"));
-    assert!(rep.axiom_source.contains("score: f32,"));
+    assert!(rep.axiom_source.contains("score: f64,"));
     assert!(rep.axiom_source.contains("flags: u8,"));
     assert!(rep.axiom_source.contains("impl Drop for Sqlite3"));
     assert!(rep.axiom_source.contains("impl Drop for GzFile"));
@@ -2488,7 +2488,7 @@ struct Particle {
     x: f64,
     vx: f64,
     flags: u8,
-    weight: f32,
+    weight: f64,
 }
 
 fn sum_prealloc_proven(n: u64) -> u64

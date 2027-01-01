@@ -42,6 +42,11 @@ pub(super) const ENTRIES: &[Entry] = &[
         "Remove the call and let the owner leave scope where cleanup should run.",
     ),
     Entry::new(
+        "F32_VALUE",
+        "A variable, parameter, field or result has the type `f32`, but it holds 64 bits.",
+        "Write `f64`. `f32` is the type of an element of a `Vec` and of a value of an `extern fn`.",
+    ),
+    Entry::new(
         "FFI_ABI_MISMATCH",
         "An extern declaration conflicts with another declaration or the required allocator signature.",
         "Match the parameter and return types to the C function in every declaration and use read parameters for `malloc` and `free`.",

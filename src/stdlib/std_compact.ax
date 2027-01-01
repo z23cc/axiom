@@ -12,5 +12,5 @@ pub type u16 = u64 where self <= 65535;
 pub type u32 = u64 where self <= 4294967295;
 /// A signed integer restricted to the inclusive range −2,147,483,648 through 2,147,483,647.
 pub type i32 = i64 where self >= -2147483648 && self <= 2147483647;
-/// An alias for f64 with no additional range constraint.
+/// The type of a 32-bit element, as in `Vec<f32>`, and of a 32-bit value of an `extern fn`. An element that is read is an `f64`.
 pub type f32 = f64;

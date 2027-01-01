@@ -73,6 +73,11 @@ pub struct BindgenReport {
     pub axiom_source: String,
 }
 
+/// The type of a value in the program for the type `ty` of C.
+fn value_type(ty: &str) -> &str {
+    if ty == "f32" { "f64" } else { ty }
+}
+
 fn to_pascal_case(raw: &str) -> String {
     let mut out = String::new();
     for seg in raw.split('_') {
@@ -295,7 +300,7 @@ pub(crate) fn bindgen_with_clang_flags(
         for s in structs {
             ax.push_str(&format!("pub struct {} {{\n", s.name));
             for (fname, fty) in &s.fields {
-                ax.push_str(&format!("    pub {}: {},\n", fname, fty));
+                ax.push_str(&format!("    pub {}: {},\n", fname, value_type(fty)));
             }
             ax.push_str("}\n\n");
         }
@@ -349,7 +354,7 @@ pub(crate) fn bindgen_with_clang_flags(
             let c_params: Vec<String> = ctor
                 .params
                 .iter()
-                .map(|(n, t)| format!("{}: {}", n, t))
+                .map(|(n, t)| format!("{}: {}", n, value_type(t)))
                 .collect();
             let c_args: Vec<String> = ctor.params.iter().map(|(n, _)| n.clone()).collect();
             ax.push_str(&format!(
@@ -385,7 +390,7 @@ pub(crate) fn bindgen_with_clang_flags(
                 let mut mp = vec!["self".to_string()];
                 let mut ma = vec!["self.raw".to_string()];
                 for (pn, pt) in mf.params.iter().skip(1) {
-                    mp.push(format!("{}: {}", pn, pt));
+                    mp.push(format!("{}: {}", pn, value_type(pt)));
                     ma.push(pn.clone());
                 }
                 if mf.ret_ty == "unit" {
@@ -401,7 +406,7 @@ pub(crate) fn bindgen_with_clang_flags(
                         "    pub fn {}({}) -> Tainted<{}> uses {{ Ffi }} {{\n        {}({})\n    }}\n",
                         mname,
                         mp.join(", "),
-                        mf.ret_ty,
+                        value_type(&mf.ret_ty),
                         mf.name,
                         ma.join(", ")
                     ));

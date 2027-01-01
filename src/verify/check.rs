@@ -21,6 +21,7 @@ mod purity;
 mod races;
 mod scalar;
 mod signatures;
+mod single;
 mod statements;
 mod written;
 
@@ -154,7 +155,8 @@ pub(crate) fn check_edit<'a>(
     m: &'a Module,
     previous: Option<&Module>,
 ) -> (CheckResult, Cow<'a, Module>) {
-    let shadows = patterns::shadowed_bindings(m);
+    let mut shadows = patterns::shadowed_bindings(m);
+    shadows.extend(single::values(m));
     let (linked, shorthand) = crate::stdlib::linked_with_diagnostics(m);
     if let [hidden, ..] = &shorthand[..]
         && hidden.code == HIDDEN_LIBRARY_ENUM
