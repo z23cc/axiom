@@ -3,6 +3,7 @@ module boot_parser
 import boot_state;
 import boot_diagnostics;
 import boot_lexer;
+import boot_loader;
 
 // ============================================================================
 // SECTION 5: SOA ARENA RECURSIVE-DESCENT PARSER
@@ -678,7 +679,8 @@ fn mark_references(from: u64, to: u64)
                 if owner == 0 {
                     LibraryItems[i].used = !dotted;
                 } else if LibraryItems[i].instance {
-                    LibraryItems[i].used = dotted;
+                    // `Str.slice` is not the method of a value.
+                    LibraryItems[i].used = dotted && !tok_is(t - 2, "Str");
                 } else {
                     LibraryItems[i].used = dotted && same_tok(t - 2, owner);
                 }
@@ -704,14 +706,15 @@ fn owner_live(owner: u64) -> bool
 
 // As in Stage-0, an unused item of std_json is not part of the program. Most of
 // the module is outside of the subset. Everything that is reachable is checked.
-// No other module is pruned, and neither is std_json as the program itself.
-fn link_library()
+// The same applies to std_bytes. No other module is pruned, and neither is one
+// of these two as the program itself.
+fn link_library(name: str)
     uses { State, LoadedMods, Tokens, LibraryItems }
 {
     LibraryItems.clear();
     let mut mi: u64 = 1;
     while mi < LoadedMods.len()
-        && !Str.eq_slice(State[0].text, LoadedMods[mi].name_start, LoadedMods[mi].name_len, "std_json") {
+        && !Str.eq_slice(State[0].text, LoadedMods[mi].name_start, LoadedMods[mi].name_len, name) {
         mi += 1;
     }
     if mi >= LoadedMods.len() {
@@ -914,7 +917,8 @@ fn resolve_result(name: u64) -> u64
     let err = type_code(name + 2);
     let records = is_struct_type(ok) && is_struct_type(err);
     let enum_error = is_enum_type(err) && (is_struct_type(ok) || ok == 2 || ok == 3 || ok == 4);
-    if !records && !enum_error {
+    let text = ok == 4 && is_struct_type(err);
+    if !records && !enum_error && !text {
         refuse(name, "Result requires two structs or a struct, u64, bool or str with an enum error");
     }
     4611686018427387904 + ok * 2147483648 + err
@@ -1652,6 +1656,10 @@ fn parse_param_type(self_ty: u64) -> u64
     let _vec = bump();
     let _lt = expect(62, "`<u64>` after `Vec`");
     let elem = expect(20, "`u64` in `Vec<u64>`");
+    if tok_is(elem, "u8") && library_module(Tokens[elem].module_id) {
+        let _end = expect(64, "`>`");
+        return 10;
+    }
     if !tok_is(elem, "u64") {
         refuse(elem, "only Vec<u64> parameters are in the self-hosted subset");
     }
@@ -1729,6 +1737,7 @@ fn parse_params(self_ty: u64, binder: u64) -> u64
         let takes = eat(93);
         let mutable = inherent && count == 0 && eat(4);
         let name = expect(20, "the name of a parameter");
+        let consumes = takes && inherent && count == 0 && !mutable && tok_is(name, "self");
         if self_ty != 0 && count == 0 && (!inherent || mutable || tok_is(name, "self")) {
             if !tok_is(name, "self") || peek_k() == 35 {
                 refuse(name, "a method starts with the parameter `self`");
@@ -1746,7 +1755,7 @@ fn parse_params(self_ty: u64, binder: u64) -> u64
                 add_param(name, parse_param_type(self_ty), count);
             }
         }
-        if takes != is_state_type(Params[Params.len() - 1].ty) {
+        if !consumes && takes != is_state_type(Params[Params.len() - 1].ty) {
             refuse(name, "exactly the typestate parameters require `take` in the self-hosted subset");
         }
         count += 1;
@@ -1772,6 +1781,9 @@ fn parse_result(self_ty: u64, binder: u64) -> u64
         if binder != 0 && peek_k() == 20 && same_tok(State[0].pos, binder) {
             let _type = bump();
             return 8;
+        }
+        if is_struct_type(self_ty) && peek_k() == 20 && tok_is(State[0].pos, "Result") {
+            return parse_signature_type(true);
         }
         return parse_value_type(self_ty);
     }
@@ -1876,6 +1888,8 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
         receiver = 1;
         if Tokens[Params[params].name_tok - 1].kind == 4 {
             receiver = 2;
+        } else if Tokens[Params[params].name_tok - 1].kind == 93 {
+            receiver = 3;
         }
     }
     let ret = parse_result(self_ty, 0);
@@ -2071,7 +2085,8 @@ fn parse_all()
     let _l0 = ListItems.insert(0, 0);
     let _p0 = Params.insert(0, false, 0, 0);
     index_exports();
-    link_library();
+    link_library("std_json");
+    link_library("std_bytes");
     register_nominal_types(80);
     register_nominal_types(29);
     register_typestates();

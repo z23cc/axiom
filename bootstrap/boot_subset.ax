@@ -192,6 +192,7 @@ fn build_methods()
     method("Vec<u8>", "len", "", 2, "", 1, "axiom_vec_u8_len");
     method("Vec<u8>", "pop", "", 2, "", 2, "axiom_vec_u8_pop");
     method("Vec<u8>", "__copy_utf8", "", 4, "", 1, "axiom_vec_u8_copy_utf8");
+    method("Vec<u8>", "__freeze_utf8", "", 4, "", 1, "axiom_vec_u8_freeze_utf8");
     method("Map", "new", "", 6, "", 0, "axiom_map_new");
     method("Map", "set", "uu", 1, "", 2, "axiom_map_set");
     method("Map", "get", "u", 2, "", 1, "axiom_map_get");
@@ -277,6 +278,8 @@ fn build_methods()
 //  193 Result match: a=subject b=Ok arm c=Err arm
 //  194 Result arm: a=value b=binder c=explicit type token d=wrapper index e=slot
 //  195 field after ?: a=record f=field index
+//  220 is_ok (d=1) or is_err (d=0) of a Result variable: c=its type e=slot
+//  221 unwrap_or of a Result variable: b=the other value c=its type e=slot
 //  Node zero d/e: record layout list head/tail. Record e: unsupported
 //  proof field, f: next layout in dependency order.
 fn build_constructs()
@@ -334,6 +337,8 @@ fn build_constructs()
     construct(193, "a Result match", true, false, false, false, true);
     construct(194, "a Result match arm", true, false, false, false, true);
     construct(195, "a propagated struct field", true, false, false, false, true);
+    construct(220, "a test of a Result", true, false, false, false, false);
+    construct(221, "`unwrap_or`", true, false, false, false, false);
     construct(60, "an enum", true, false, false, false, false);
     construct(61, "an enum variant", true, false, false, false, false);
     construct(62, "an enum match", true, false, false, false, false);

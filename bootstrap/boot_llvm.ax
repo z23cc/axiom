@@ -600,7 +600,7 @@ fn emit_method_call(nid: u64) -> u64
         // aliases the caller's slot, including changes made by nested calls.
         let receiver = Fns[target].receiver;
         let mut value: u64 = 0;
-        if receiver == 1 {
+        if receiver == 1 || receiver == 3 {
             value = emit_load_slot(AstNodes[nid].f, Fns[target].self_ty);
         }
         let args = emit_args(AstNodes[nid].b);
@@ -610,7 +610,7 @@ fn emit_method_call(nid: u64) -> u64
         Out.str(" ");
         emit_fn_name(target);
         Out.str("(");
-        if receiver == 1 {
+        if receiver == 1 || receiver == 3 {
             emit_value_type(Fns[target].self_ty);
             Out.str(" ");
             emit_tmp(value);
@@ -1017,6 +1017,36 @@ fn emit_result_arm(arm: u64, ty: u64, value: u64, index: u64) -> u64
     AstNodes[arm].a
 }
 
+fn emit_result_method(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let ty = AstNodes[nid].c;
+    let value = emit_load_slot(AstNodes[nid].e, ty);
+    let tag = extract_member(ty, value, 0);
+    if AstNodes[nid].kind == 220 {
+        if AstNodes[nid].d == 1 {
+            return tag;
+        }
+        return emit_cast("xor i64 ", tag, ", 1\n");
+    }
+    let other = emit_expr(AstNodes[nid].b);
+    let payload = extract_member(ty, value, 1);
+    let ok = emit_cast("icmp ne i64 ", tag, ", 0\n");
+    let t = new_tmp();
+    Out.str("select i1 ");
+    emit_tmp(ok);
+    Out.str(", ");
+    emit_value_type(AstNodes[nid].ty);
+    Out.str(" ");
+    emit_tmp(payload);
+    Out.str(", ");
+    emit_value_type(AstNodes[nid].ty);
+    Out.str(" ");
+    emit_tmp(other);
+    Out.str("\n");
+    t
+}
+
 fn emit_expr(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
@@ -1115,6 +1145,9 @@ fn emit_expr(nid: u64) -> u64
         Out.str("\n");
         emit_label(success);
         return extract_member(ty, value, 1);
+    }
+    if k == 220 || k == 221 {
+        return emit_result_method(nid);
     }
     if k == 25 || k == 152 || k == 193 {
         let guard = AstNodes[nid].a;

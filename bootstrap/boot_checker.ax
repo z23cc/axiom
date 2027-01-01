@@ -416,6 +416,13 @@ fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64) ->
         if Params[p].ty == 5 && AstNodes[arg].kind != 2 && AstNodes[arg].kind != 21 {
             refuse(AstNodes[arg].tok, "a borrowed argument must be a named Vec<u64> or a vector literal in the self-hosted subset");
         }
+        if Params[p].ty == 10 {
+            // Only std_bytes has such a parameter. It borrows the field of a struct.
+            if AstNodes[arg].kind != 43 {
+                refuse(AstNodes[arg].tok, "a Vec<u8> argument must be a field in the self-hosted subset");
+            }
+            AstNodes[arg].ty = 1;
+        }
         if Params[p].ty == 9 {
             check_callback(arg);
         } else if is_state_type(Params[p].ty) {
@@ -557,6 +564,63 @@ fn check_write(tok: u64, sy: u64, target_ty: u64)
     }
 }
 
+// `take self` ends the use of the variable. Its `let` still frees the containers
+// at the end of the block, so a path on which the call does not run is no problem.
+// After a branch the variable stays unusable, even if only one arm consumed it.
+fn consume(tok: u64, sy: u64)
+    uses { State, LoadedMods, Tokens, Fns, SymTab, Io, Out, Console }
+{
+    if SymTab[sy].slot < Fns[State[0].fn_id].param_count {
+        refuse_name(tok, "", " is a parameter, and consuming one is not in the self-hosted subset");
+    }
+    SymTab[sy].moved = true;
+}
+
+// The body of a loop is checked once, so it must not consume an outer variable.
+fn consumed_before(end: u64) -> u64
+    uses { State, SymTab }
+{
+    let mut count: u64 = 0;
+    let mut sy = State[0].sym_start;
+    while sy < end {
+        if SymTab[sy].active == 1 && SymTab[sy].moved {
+            count += 1;
+        }
+        sy += 1;
+    }
+    count
+}
+
+// A Result variable stays usable after each of these reads.
+fn check_result_method(nid: u64, sy: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let name = AstNodes[nid].a;
+    let args = AstNodes[nid].b;
+    let count = AstNodes[nid].c;
+    let ty = SymTab[sy].ty;
+    let tests = tok_is(name, "is_ok") || tok_is(name, "is_err");
+    if SymTab[sy].result_variant != 0 || (!tests && !tok_is(name, "unwrap_or")) {
+        refuse_name(name, "method ", " of a Result is not in the self-hosted subset");
+    }
+    if (tests && count != 0) || (!tests && count != 1) {
+        refuse_name(name, "", " is called with another number of arguments than it has parameters");
+    }
+    AstNodes[nid].e = SymTab[sy].slot;
+    AstNodes[nid].c = ty;
+    if tests {
+        AstNodes[nid].kind = 220;
+        if tok_is(name, "is_ok") {
+            AstNodes[nid].d = 1;
+        }
+        return 3;
+    }
+    AstNodes[nid].kind = 221;
+    AstNodes[nid].b = ListItems[args].node_id;
+    check_expr_type(AstNodes[nid].b, result_payload(ty, 1));
+    result_payload(ty, 1)
+}
+
 fn check_impl_call(nid: u64, ty: u64, sy1: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
@@ -579,6 +643,9 @@ fn check_impl_call(nid: u64, ty: u64, sy1: u64) -> u64
         if receiver == 2 {
             check_write(AstNodes[nid].tok, sy1 - 1, ty);
         }
+        if receiver == 3 {
+            consume(AstNodes[nid].tok, sy1 - 1);
+        }
         params = Params[params].next;
         count -= 1;
     }
@@ -592,6 +659,12 @@ fn check_variable_method(nid: u64, sy: u64) -> u64
     let tok = AstNodes[nid].tok;
     let ty = SymTab[sy].ty;
     AstNodes[nid].f = SymTab[sy].slot;
+    if SymTab[sy].moved {
+        refuse_name(tok, "use of moved variable ", "");
+    }
+    if is_result_type(ty) {
+        return check_result_method(nid, sy);
+    }
     if ty == 5 || ty == 6 {
         let row = find_method(nid, type_name(ty), true);
         if Methods[row].receiver == 2 {
@@ -1076,7 +1149,8 @@ fn unsupported_proof_struct(ty: u64) -> bool
     uses { AstNodes, Params }
 {
     if is_result_type(ty) {
-        return unsupported_proof_struct(result_payload(ty, 1)) || unsupported_proof_struct(result_payload(ty, 2));
+        return (result_payload(ty, 1) == 4 && is_struct_type(result_payload(ty, 2)))
+            || unsupported_proof_struct(result_payload(ty, 1)) || unsupported_proof_struct(result_payload(ty, 2));
     }
     if is_option_type(ty) {
         return unsupported_proof_struct(option_payload(ty));
@@ -1169,6 +1243,9 @@ fn owns_buffer(ty: u64) -> bool
 {
     if is_option_type(ty) {
         return owns_buffer(option_payload(ty));
+    }
+    if is_result_type(ty) {
+        return owns_buffer(result_payload(ty, 1)) || owns_buffer(result_payload(ty, 2));
     }
     is_container(ty) || (is_struct_type(ty) && AstNodes[struct_def(ty)].d >= 2)
 }
@@ -1935,6 +2012,8 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
         return check_branches(nid, in_loop) == 1;
     }
     if k == 14 {
+        let scope = SymTab.len();
+        let consumed = consumed_before(scope);
         check_expr_type(AstNodes[nid].a, 3);
         let inv = AstNodes[nid].c;
         let outer_slots = State[0].slot;
@@ -1945,6 +2024,9 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
             Fns[State[0].fn_id].proof = 1;
         }
         let _b = check_block(AstNodes[nid].b, true);
+        if consumed_before(scope) != consumed {
+            refuse(tok, "consuming an outer variable in a loop is not in the self-hosted subset");
+        }
         if inv != 0 {
             AstNodes[nid].d = loop_writes(nid, outer_slots);
         }
