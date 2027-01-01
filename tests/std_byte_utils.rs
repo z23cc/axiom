@@ -152,7 +152,7 @@ fn node_wasm() {
 
 /// The bytes are 1, 2, .. 9, so that a wrong offset or byte order gives another value.
 #[test]
-fn a_read_past_the_end_gives_0_at_every_offset() {
+fn a_read_past_the_end_gives_none_at_every_offset() {
     let mut bodies = String::new();
     let mut checks = String::new();
     for (nth, (reader, last, value)) in [
@@ -168,11 +168,11 @@ fn a_read_past_the_end_gives_0_at_every_offset() {
     {
         bodies += &format!(
             "fn case_{nth}(b: Bytes) -> u64 {{
-                 if b.{reader}({last}) != {value} {{ return 1; }}
-                 for off in {last} + 1..12 {{ if b.{reader}(off) != 0 {{ return 2; }} }}
-                 for back in 0..9 {{ if b.{reader}(U64.MAX - back) != 0 {{ return 3; }} }}
+                 if b.{reader}({last}).unwrap_or(0) != {value} {{ return 1; }}
+                 for off in {last} + 1..12 {{ if b.{reader}(off).is_some() {{ return 2; }} }}
+                 for back in 0..9 {{ if b.{reader}(U64.MAX - back).is_some() {{ return 3; }} }}
                  let none = Bytes.new();
-                 if none.{reader}(0) != 0 || none.{reader}(U64.MAX) != 0 {{ return 4; }}
+                 if none.{reader}(0).is_some() || none.{reader}(U64.MAX).is_some() {{ return 4; }}
                  0
              }}\n"
         );
