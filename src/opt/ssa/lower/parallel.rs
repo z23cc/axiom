@@ -395,7 +395,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         ssa.rebuild_cfg_edges();
         ssa.compute_dominators();
         ssa.compute_dominance_frontiers();
-        optimize_full_ssa(&mut ssa, &self.module.structs, false);
+        optimize_full_ssa(&mut ssa, self.module, false, self.added.is_some());
         Ok(Worker { ssa, extra, leaves })
     }
 
@@ -403,6 +403,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         let mut ctx = FullLowerCtx::new(self.module, self.par_counter, TypeExpr::Unit);
         ctx.worker = Some(kind);
         ctx.totals = self.totals.clone();
+        ctx.added = self.added.map(|_| 0);
         ctx
     }
 }

@@ -135,6 +135,7 @@ pub fn is_ssa_direct_arm64_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> 
                 | SsaOp::Assert { .. }
                 | SsaOp::IntToBool(_)
                 | SsaOp::Load { .. }
+                | SsaOp::Store { .. }
                 | SsaOp::Crc32Byte { .. } => {}
                 SsaOp::RuntimeCall { args, .. }
                     if allow_jit_rt
@@ -1136,6 +1137,17 @@ fn emit_ssa_fn_arm64_inner(
                     words.push(enc_ldr_x_uoff(rd, rn, 0));
                     store_gpr(words, dst, rd);
                 }
+            }
+            SsaOp::Store { ptr, val } => {
+                let rn = mat_gpr(words, *ptr, 15)?;
+                let rs = if val_types.get(val) == Some(&SsaType::F64) {
+                    let d = mat_fpr(words, *val, 5, 0)?;
+                    words.push(enc_fmov_x_from_d(0, d));
+                    0
+                } else {
+                    mat_gpr(words, *val, 0)?
+                };
+                words.push(enc_str_x_uoff(rs, rn, 0));
             }
             SsaOp::Assert { cond, fault } => {
                 let holds = emit_test(words, *cond)?;

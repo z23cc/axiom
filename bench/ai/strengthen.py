@@ -23,6 +23,13 @@ def literal(value, kind):
     raise ValueError(f"expected a {kind} literal")
 
 
+def equation(name, value, negate=False):
+    """A condition on a bool is the bool itself."""
+    if value in ("true", "false"):
+        return name if (value == "true") != negate else f"!{name}"
+    return f"{name} {'!=' if negate else '=='} {value}"
+
+
 def constraints(params, result, examples):
     if not isinstance(examples, list) or not examples:
         raise ValueError("provide independent input/expected examples")
@@ -40,10 +47,10 @@ def constraints(params, result, examples):
 
     clauses, probes = [], []
     for i, (args, expected) in enumerate(points.items()):
-        guard = " || ".join(f"({name} != {arg})" for name, arg in zip(params, args))
-        clauses.append(f"{guard} || (r == {expected})")
+        guard = " || ".join(f"({equation(name, arg, negate=True)})" for name, arg in zip(params, args))
+        clauses.append(f"{guard} || ({equation('r', expected)})")
         # A guarded ensures alone can pass vacuously outside the requires domain.
-        probes.append(f"fn example{i}() -> {result} ensures |r| {{ r == {expected} }} "
+        probes.append(f"fn example{i}() -> {result} ensures |r| {{ {equation('r', expected)} }} "
                       f"{{ solve({', '.join(args)}) }}")
     return clauses, probes
 

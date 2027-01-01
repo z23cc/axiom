@@ -12,15 +12,26 @@ use super::*;
 ///   5. Run `run_full_ssa_pipeline` (SCCP / GVN / LICM / bounds elision / Select / CopyProp+DCE).
 pub(super) fn optimize_full_ssa(
     ssa: &mut SsaFn,
-    structs: &HashMap<&str, &StructDef>,
+    module: &SsaLowering,
     allow_tco: bool,
+    split_enums: bool,
 ) {
     ssa.verify_after("lowering");
     promote_single_store_allocas(ssa);
     ssa.verify_after("promote_single_store_allocas");
-    let sroa_fired = sroa_local_structs(ssa, structs);
+    let sroa_fired = sroa_local_structs(ssa, &module.structs);
     ssa.verify_after("sroa_local_structs");
     if sroa_fired {
+        promote_single_store_allocas(ssa);
+        ssa.verify_after("promote_single_store_allocas");
+    }
+    let words = if split_enums {
+        enums::split(ssa, module)
+    } else {
+        BTreeMap::new()
+    };
+    if !words.is_empty() {
+        ssa.verify_after("enums::split");
         promote_single_store_allocas(ssa);
         ssa.verify_after("promote_single_store_allocas");
     }
@@ -32,7 +43,8 @@ pub(super) fn optimize_full_ssa(
         ssa.verify_after("eliminate_self_tail_calls");
     }
     if ssa.blocks.len() <= 1 {
-        if sroa_fired || ssa.blocks.first().is_some_and(|b| b.insts.len() > 8) {
+        if sroa_fired || !words.is_empty() || ssa.blocks.first().is_some_and(|b| b.insts.len() > 8)
+        {
             ssa.run_full_ssa_pipeline();
         }
         return;
@@ -88,7 +100,7 @@ pub(super) fn optimize_full_ssa(
             _ => {}
         }
     }
-    promote_multi_store_scalar_allocas(ssa, &simd_protected);
+    promote_multi_store_scalar_allocas(ssa, &simd_protected, &words);
     ssa.verify_after("promote_multi_store_scalar_allocas");
     if simd_loops.is_empty() {
         cache_stable_vec_handle(ssa);
@@ -540,7 +552,13 @@ fn sroa_local_structs(ssa: &mut SsaFn, structs: &HashMap<&str, &StructDef>) -> b
 /// Cytron et al. SSA promotion (`mem2reg`) for non-escaping multi-store scalar `Alloca`s
 /// (`U64` / `I64` / `F64` / `Bool`) in Full-SSA functions, turning loop counters and
 /// accumulators into real `Phi` nodes eligible for LICM/GVN/SCCP and register pinning.
-fn promote_multi_store_scalar_allocas(ssa: &mut SsaFn, protected: &BTreeSet<ValueId>) {
+///
+/// `words` are further slots of one word, such as a `str`.
+fn promote_multi_store_scalar_allocas(
+    ssa: &mut SsaFn,
+    protected: &BTreeSet<ValueId>,
+    words: &BTreeMap<ValueId, SsaType>,
+) {
     let mut alloca_tys: BTreeMap<ValueId, SsaType> = BTreeMap::new();
     for bb in &ssa.blocks {
         for inst in &bb.insts {
@@ -552,7 +570,7 @@ fn promote_multi_store_scalar_allocas(ssa: &mut SsaFn, protected: &BTreeSet<Valu
                     TypeExpr::I64 => Some(SsaType::I64),
                     TypeExpr::F64 => Some(SsaType::F64),
                     TypeExpr::Bool => Some(SsaType::Bool),
-                    _ => None,
+                    _ => words.get(&inst.id).cloned(),
                 };
                 if let Some(st) = scalar {
                     alloca_tys.insert(inst.id, st);

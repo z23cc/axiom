@@ -15,7 +15,7 @@ ENUMERATE = """
 fn main() -> u64 {
     let mut mask: u64 = 0;
     for i in 0..64 {
-        if accepts(i / 16, (i / 4) % 4, i % 4) { mask = mask | (1 << i); }
+        if accepts(i / 16, (i / 4) % 4, i % 4) { mask |= 1 << i; }
     }
     mask
 }

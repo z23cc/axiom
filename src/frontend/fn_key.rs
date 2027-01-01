@@ -16,11 +16,12 @@
 //! callers cached whenever they cannot see that body.
 
 use crate::ast::*;
+use crate::opt::ssa::opened_size;
 use crate::util::sha256::sha256_bytes;
 use crate::verify::effects::{CallGraph, changed_takes, collect_expr_calls};
 use crate::verify::smt::index::{Node, walk_block};
 use crate::verify::smt::with_own_drop;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 pub(crate) type Digest = [u8; 32];
@@ -36,10 +37,18 @@ pub(crate) struct FnKey<'a> {
 }
 
 /// Keys for machine code, one per function in module order. A caller's code depends on a
-/// callee's signature and purity.
+/// callee's signature and purity, and on the body of a callee that it contains.
 pub(crate) fn codegen_keys(m: &Module, is_pure: impl Fn(&str) -> bool) -> Vec<FnKey<'_>> {
+    let enums = m.items.iter().filter_map(|item| match item {
+        Item::Typestate(t) => Some(t.name.as_str()),
+        _ => None,
+    });
+    let enums: HashSet<_> = enums.collect();
     fn_keys(m, |f, h| {
         hash_without_body(f, h);
+        if opened_size(f, |name| enums.contains(name)).is_some() {
+            f.body.hash(h);
+        }
         is_pure(&f.name).hash(h);
         None
     })

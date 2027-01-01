@@ -20,7 +20,7 @@
   "replay_window": {
     "ensures": "if seq > high { if seq - high >= 64 { r == 1 } else { r == ((mask << (seq - high)) | 1) } } else if high - seq >= 64 { r == mask } else { r == (mask | (1 << (high - seq))) }",
     "reference": "if seq > high { let d = seq - high; if d >= 64 { 1 } else { (mask << d) | 1 } } else { let d = high - seq; if d >= 64 { mask } else { mask | (1 << d) } }",
-    "mutant": "if seq > high { let d = seq - high; if d > 64 { 1 } else { (mask << d) | 1 } } else { let d = high - seq; if d > 64 { mask } else { mask | (1 << d) } }",
+    "mutant": "if seq > high { let d = seq - high; if d >= 63 { 1 } else { (mask << d) | 1 } } else { let d = high - seq; if d >= 63 { mask } else { mask | (1 << d) } }",
     "inputs": [[0,0,0],[10,3,12],[100,1,37],[100,0,36],[100,1,34],[7,3,70],[7,6,71],[18446744073709551615,3,18446744073709551614],[0,1,18446744073709551615],[10,18446744073709551615,11]]
   },
   "lease": {

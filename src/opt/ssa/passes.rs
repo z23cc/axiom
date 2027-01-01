@@ -26,7 +26,23 @@ impl SsaInst {
     }
 }
 
+impl SsaOp {
+    /// The `str` whose length this reads.
+    pub(super) fn text_len(&self) -> Option<ValueId> {
+        match self {
+            SsaOp::RuntimeCall { callee, args } if callee == "axiom_str_len" => Some(args[0].1),
+            _ => None,
+        }
+    }
+}
+
 impl SsaFn {
+    /// No part of the language changes a `str`, but C code could.
+    pub(super) fn texts_are_fixed(&self) -> bool {
+        let mut insts = self.blocks.iter().flat_map(|bb| &bb.insts);
+        !insts.any(|inst| matches!(inst.op, SsaOp::ExternCall { .. }))
+    }
+
     /// Values of type `i64`. Comparisons, division and shifts pick signed or unsigned from
     /// their operands' types, so a pass may only replace a value by one of the same type.
     pub(super) fn i64_values(&self) -> HashSet<ValueId> {
@@ -116,43 +132,98 @@ impl SsaFn {
         }
     }
 
-    /// `if m.has(k) { m[k] }` looks `k` up once. An entry keeps its place until something can change
-    /// a map.
+    /// `if m.has(k) { m[k] }` and `m[k] += 1` look `k` up once. An entry keeps its place until
+    /// something can change a map, and a write to an entry that is there moves nothing.
     fn reuse_map_lookups(&mut self) {
-        type Places = BTreeMap<(ValueId, ValueId), ValueId>;
-        let is_lookup = |op: &SsaOp| {
-            matches!(op, SsaOp::RuntimeCall { callee, .. }
-                if matches!(callee.as_str(), "axiom_map_at" | "axiom_smap_at"))
-        };
-        let insts = self.blocks.iter().flat_map(|bb| &bb.insts);
-        if insts.filter(|inst| is_lookup(&inst.op)).count() < 2 {
+        #[derive(Clone, Copy, PartialEq)]
+        struct Place {
+            at: ValueId,
+            /// An `assert` or a branch has shown that the entry is there.
+            present: bool,
+        }
+        type Places = BTreeMap<(ValueId, ValueId), Place>;
+        let is_lookup = |callee: &str| matches!(callee, "axiom_map_at" | "axiom_smap_at");
+        let is_set = |callee: &str| matches!(callee, "axiom_map_set" | "axiom_smap_set");
+        let (mut lookups, mut sets) = (0, 0);
+        for inst in self.blocks.iter().flat_map(|bb| &bb.insts) {
+            if let SsaOp::RuntimeCall { callee, .. } = &inst.op {
+                lookups += usize::from(is_lookup(callee));
+                sets += usize::from(is_set(callee));
+            }
+        }
+        if lookups == 0 || lookups + sets < 2 {
             return;
         }
         let mut ends: Vec<Option<Places>> = vec![None; self.blocks.len()];
+        // The place that a later lookup of the same key found again, or that a condition tests.
+        let mut same: BTreeMap<ValueId, ValueId> = BTreeMap::new();
         for id in self.compute_rpo() {
+            let found = match *self.blocks[id].preds {
+                [pred] => match self.blocks[pred].term {
+                    Terminator::Branch {
+                        cond,
+                        then_bb,
+                        else_bb,
+                    } if then_bb == id && else_bb != id => same.get(&cond).copied(),
+                    _ => None,
+                },
+                _ => None,
+            };
             let bb = &mut self.blocks[id];
             // What all ways into the block have found. The end of a loop is not known yet.
             let mut ways = bb.preds.iter().map(|&pred| ends[pred].as_ref());
             let mut places = ways.next().flatten().cloned().unwrap_or_default();
             for way in ways {
-                places.retain(|key, place| way.and_then(|way| way.get(key)) == Some(place));
+                places.retain(|key, place| {
+                    let other = way.and_then(|way| way.get(key));
+                    place.present &= other.is_some_and(|other| other.present);
+                    other.is_some_and(|other| other.at == place.at)
+                });
+            }
+            for place in places.values_mut() {
+                place.present |= Some(place.at) == found;
             }
             for inst in &mut bb.insts {
                 match &inst.op {
-                    SsaOp::RuntimeCall { args, .. } if is_lookup(&inst.op) => {
+                    SsaOp::RuntimeCall { callee, args } if is_lookup(callee) => {
                         let key = (args[0].1, args[1].1);
-                        if let Some(&place) = places.get(&key) {
-                            inst.op = SsaOp::Copy(place);
+                        if let Some(place) = places.get(&key) {
+                            same.insert(inst.id, place.at);
+                            inst.op = SsaOp::Copy(place.at);
                         } else {
-                            places.insert(key, inst.id);
+                            let (at, present) = (inst.id, false);
+                            places.insert(key, Place { at, present });
                         }
                     }
-                    // A store writes to a slot or to a value, and moves no entry.
+                    SsaOp::RuntimeCall { callee, args }
+                        if is_set(callee)
+                            && places
+                                .get(&(args[0].1, args[1].1))
+                                .is_some_and(|place| place.present) =>
+                    {
+                        inst.op = SsaOp::Store {
+                            ptr: places[&(args[0].1, args[1].1)].at,
+                            val: args[2].1,
+                        };
+                    }
+                    SsaOp::IntToBool(at) => {
+                        same.insert(inst.id, same.get(at).copied().unwrap_or(*at));
+                    }
+                    SsaOp::Assert { cond, .. } => {
+                        let at = same.get(cond);
+                        if let Some(place) = places.values_mut().find(|p| Some(&p.at) == at)
+                            && std::mem::replace(&mut place.present, true)
+                        {
+                            inst.op = SsaOp::ConstUnit;
+                        }
+                    }
+                    // A store writes to a slot or to a value, and moves no entry. A division
+                    // changes nothing either; its fault stays where it is.
                     SsaOp::Load { .. }
                     | SsaOp::Store { .. }
                     | SsaOp::Alloca(_)
                     | SsaOp::FieldAddr { .. }
-                    | SsaOp::Assert { .. } => {}
+                    | SsaOp::BinOp { .. } => {}
                     op if op.is_pure() => {}
                     _ => places.clear(),
                 }
@@ -619,6 +690,26 @@ impl SsaFn {
                 }
             }
 
+            // The blocks that every turn runs before it can end or leave the loop.
+            let mut every_turn: BTreeSet<BlockId> = BTreeSet::new();
+            let reads_text = |&lb: &BlockId| {
+                (self.blocks[lb].insts.iter()).any(|inst| inst.op.text_len().is_some())
+            };
+            if direct_entry && loop_blocks.iter().any(reads_text) && self.texts_are_fixed() {
+                let ends: Vec<BlockId> = (loop_blocks.iter().copied())
+                    .filter(|&lb| {
+                        let bb = &self.blocks[lb];
+                        bb.succs.is_empty()
+                            || (bb.succs.iter())
+                                .any(|succ| *succ == header || !loop_blocks.contains(succ))
+                    })
+                    .collect();
+                every_turn.extend(
+                    (loop_blocks.iter().copied())
+                        .filter(|&lb| ends.iter().all(|&end| self.dominates(lb, end))),
+                );
+            }
+
             loop {
                 let mut loop_defs: BTreeSet<ValueId> = BTreeSet::new();
                 for &lb in loop_blocks {
@@ -643,6 +734,7 @@ impl SsaFn {
                             SsaOp::VecLen { vec_val, .. } => {
                                 (!self.is_full_ssa || lb == header) && fixed_vecs.contains(vec_val)
                             }
+                            op if op.text_len().is_some() => every_turn.contains(&lb),
                             _ if lb == header => false,
                             SsaOp::ConstStr(_) if self.is_full_ssa => false,
                             other => other.is_hoistable_pure() && !inst.may_overflow(),

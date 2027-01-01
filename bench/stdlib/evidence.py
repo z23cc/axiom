@@ -91,7 +91,10 @@ def main():
     strength = {row["function"]: row for row in report["contract_strength"]}
     functions = {}
     for v in report["tier1_verifications"]:
-        name = v["symbol"].split("#")[0].split(".")[-1]
+        symbol = v["symbol"].split("#")[0]
+        if "$" in symbol:  # the Option methods that std_math uses come from std_result
+            continue
+        name = symbol.split(".")[-1]
         row = strength.get(name)
         functions[name] = {"level": grade(v, row), "verification": v, "strength": row}
     if not functions or any(v["level"] == "L2" for v in functions.values()):
