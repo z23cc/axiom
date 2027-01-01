@@ -245,7 +245,7 @@ fn a_message_can_be_a_literal() {
             "let mut hub = new Hub { p: new Port { c: Channel.new() }, m: Map<u64, u64>.new() };
              hub.p.c.send([4, 2]); hub.p.c.send(mk(6)); hub.m[1] = [7, 3]; hub.m[2] = mk(5);
              let u: Vec<u64> = hub.p.c.recv(); let v: Vec<u64> = hub.p.c.recv();
-             u[1] * 1000 + v[0] * 100 + hub.m.get(1)[0] * 10 + hub.m.get(2)[0]",
+             u[1] * 1000 + v[0] * 100 + hub.m[1][0] * 10 + hub.m[2][0]",
             "2675",
         ),
         (
@@ -547,7 +547,7 @@ fn a_map_takes_memory_for_its_entries_and_not_for_its_capacity() {
 }
 
 #[test]
-fn a_map_without_the_key_has_only_the_zero_of_a_scalar_or_a_text() {
+fn a_read_without_the_key_stops_and_get_or_has_a_default() {
     for (ty, value) in [
         ("Post", "new Post { id: 5 }"),
         ("Light", "Light.On"),
@@ -556,29 +556,23 @@ fn a_map_without_the_key_has_only_the_zero_of_a_scalar_or_a_text() {
         ("Option<u64>", "None"),
         ("(u64, u64)", "(1, 2)"),
     ] {
-        for read in ["m[2]", "m.get(2)"] {
-            let source = format!(
-                "{DECLS}\nenum Light {{ On, Off }}
-                 fn main() -> u64 {{
-                     let mut m = Map<u64, {ty}>.new(); m[1] = {value}; let x = {read}; 7
-                 }}"
-            );
-            for args in engines::ALL {
-                let exit = if args[0] == "run" { 1 } else { 102 };
-                let (out, err) = support::cli(&source, args, exit);
-                let fault = "the key is not in the map";
-                assert!(err.contains(fault), "{args:?} {ty} {read}\n{out}{err}");
-            }
+        let source = format!(
+            "{DECLS}\nenum Light {{ On, Off }}
+             fn main() -> u64 {{
+                 let mut m = Map<u64, {ty}>.new(); m[1] = {value}; let x = m[2]; 7
+             }}"
+        );
+        for args in engines::ALL {
+            let exit = if args[0] == "run" { 1 } else { 102 };
+            let (out, err) = support::cli(&source, args, exit);
+            let fault = "the key is not in the map";
+            assert!(err.contains(fault), "{args:?} {ty}\n{out}{err}");
         }
     }
     for (ty, body, value) in [
         ("Post", "m.get_or(2, new Post { id: 4 }).id", "4"),
         ("Vec<u64>", "m.get_or(2, [4, 5]).len()", "2"),
-        (
-            "Post",
-            "m[2] = new Post { id: 5 }; m[2].id + m.get(2).id",
-            "10",
-        ),
+        ("Post", "m[2] = new Post { id: 5 }; m[2].id + m[2].id", "10"),
     ] {
         let source =
             format!("{DECLS}\nfn main() -> u64 {{ let mut m = Map<u64, {ty}>.new(); {body} }}");
@@ -1093,18 +1087,18 @@ fn a_change_of_a_copy_of_an_element_is_refused() {
         ("vs()", "v[0]", "bump(mut IT.a, 7)", "v[0].a"),
         ("vs()", "v[0]", "IT.p.inc(7)", "v[0].p.a"),
         ("vs()", "v[0]", "bump(mut IT.p.a, 7)", "v[0].p.a"),
-        ("vs()", "v.get(0)", "IT.put(7)", "v[0].a"),
-        ("vs()", "v.get(0)", "puts(mut IT, 7)", "v[0].a"),
-        ("vs()", "v.get(0)", "bump(mut IT.a, 7)", "v[0].a"),
-        ("vs()", "v.get(0)", "IT.p.inc(7)", "v[0].p.a"),
+        ("vs()", "v[0]", "IT.put(7)", "v[0].a"),
+        ("vs()", "v[0]", "puts(mut IT, 7)", "v[0].a"),
+        ("vs()", "v[0]", "bump(mut IT.a, 7)", "v[0].a"),
+        ("vs()", "v[0]", "IT.p.inc(7)", "v[0].p.a"),
         ("ms()", "v[1]", "IT.put(7)", "v[1].a"),
         ("ms()", "v[1]", "puts(mut IT, 7)", "v[1].a"),
         ("ms()", "v[1]", "bump(mut IT.a, 7)", "v[1].a"),
         ("ms()", "v[1]", "IT.p.inc(7)", "v[1].p.a"),
-        ("ms()", "v.get(1)", "IT.put(7)", "v[1].a"),
+        ("ms()", "v[1]", "IT.put(7)", "v[1].a"),
         ("[1]", "v[0]", "bump(mut IT, 7)", "v[0]"),
         ("mn()", "v[1]", "bump(mut IT, 7)", "v.get_or(1, 0)"),
-        ("mn()", "v.get(1)", "bump(mut IT, 7)", "v.get_or(1, 0)"),
+        ("mn()", "v[1]", "bump(mut IT, 7)", "v.get_or(1, 0)"),
         ("[\"a\"]", "v[0]", "name(mut IT)", "v[0].len()"),
         ("[(1, 1)]", "v[0]", "pair(mut IT)", "v[0].1"),
         ("vo()", "v[0]", "some(mut IT)", "v[0].unwrap_or(1)"),
@@ -1224,7 +1218,7 @@ fn a_change_that_reaches_its_place_is_kept() {
         ),
         // A method that only reads.
         ("let v = vs(); v[0].p.see() + v[0].p.see()", 2),
-        ("let m = ms(); m[1].p.see() + m.get(1).p.see()", 2),
+        ("let m = ms(); m[1].p.see() + m[1].p.see()", 2),
         // A variable, its fields and a tuple.
         ("let mut s = mk(); s.put(5); s.p.inc(7); s.a + s.p.a", 12),
         (
@@ -1275,7 +1269,7 @@ fn replacing_a_vector_row_releases_only_its_own_share() {
 
 #[test]
 fn replacing_a_row_through_a_copy_is_still_refused() {
-    for arg in ["m.get(0)"] {
+    for arg in ["m[0]"] {
         engines::refused(
             &format!(
                 "module m
@@ -1305,22 +1299,18 @@ fn a_row_stays_with_the_vector_read_before_later_arguments() {
 
 #[test]
 fn scalar_vector_reads_cannot_be_passed_as_mutable_places() {
-    for arg in ["a[0]", "a.get(0)"] {
-        let source = format!(
-            "module m
-             fn set(mut x: u64) {{ x = 7; }}
-             fn f() {{ let mut a = [1]; set(mut {arg}); }}"
-        );
-        let result = check_module(&parse_module(&source).unwrap());
-        assert!(
-            result
-                .diagnostics
-                .iter()
-                .any(|d| d.code == "CHANGE_OF_COPY"),
-            "{arg}: {:?}",
-            result.diagnostics
-        );
-    }
+    let source = "module m
+         fn set(mut x: u64) { x = 7; }
+         fn f() { let mut a = [1]; set(mut a[0]); }";
+    let result = check_module(&parse_module(source).unwrap());
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CHANGE_OF_COPY"),
+        "{:?}",
+        result.diagnostics
+    );
 }
 
 #[test]

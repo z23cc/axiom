@@ -139,7 +139,7 @@ fn shrinking_through_an_alias_keeps_the_length_and_read_check_in_the_loop() {
                 let mut i: u64 = 1;
                 let mut s: u64 = 0;
                 while i < v.len() {{
-                    let _ = other.pop();
+                    let gone = other.pop();
                     s = s +% v[i];
                     i = i + 2;
                 }}
@@ -196,10 +196,10 @@ fn checked_pivot_proves_partition_reads_and_writes_through_loop_exit() {
 #[test]
 fn partition_needs_a_dominating_pivot_and_stable_length() {
     for (pivot, resize) in [
-        ("let pivot: u64 = v[bound];", "let _ = v.pop();"),
+        ("let pivot: u64 = v[bound];", "let gone = v.pop();"),
         (
             "let pivot: u64 = v[bound]; let mut other = w;",
-            "let _ = other.pop();",
+            "let gone = other.pop();",
         ),
         (
             "let mut pivot: u64 = 0; if choose { pivot = v[bound]; }",

@@ -3,6 +3,8 @@ use crate::{engines, support};
 
 const ITEMS: &str = "struct P { a: u64, b: f64 }
 struct H { v: Vec<u64>, m: Map<u64, u64> }
+enum E { X { n: u64 }, Y }
+fn value(e: Option<E>) -> u64 { match e { Some(x) => match x { E.X as q => q.n, E.Y => 1 }, None => 3 } }
 struct Stack<T> { items: Vec<T> }
 impl<T> Stack<T> {
     fn pop(mut self) -> Option<T> { self.items.pop() }
@@ -41,6 +43,10 @@ fn a_read_outside_a_list_or_of_a_missing_key_gives_none() {
             (
                 "let v = [new P { a: 3, b: 1.0 }]; v.get(0).unwrap_or(new P { a: 9, b: 0.0 }).a",
                 3,
+            ),
+            (
+                "let v = [E.Y, new E.X { n: 7 }]; value(v.get(0)) * 100 + value(v.get(1)) * 10 + value(v.get(2))",
+                173,
             ),
             (
                 "let r = [[1, 2], [3]]; r[1].get(0).unwrap_or(9) * 10 + r[1].get(1).unwrap_or(9)",
@@ -94,6 +100,21 @@ fn pop_gives_the_last_element_and_none_for_an_empty_list() {
                 "let mut v = [new P { a: 3, b: 1.0 }]; let q = v.pop().unwrap_or(new P { a: 0, b: 0.0 });
                  if v.pop().is_some() || q.b != 1.0 { return 2; } q.a",
                 3,
+            ),
+            (
+                "let mut v = [E.Y, new E.X { n: 7 }]; let a = value(v.pop()); let b = value(v.pop());
+                 a * 100 + b * 10 + value(v.pop())",
+                713,
+            ),
+            (
+                "let mut v: Vec<(u64, u64)> = [(1, 2)]; let a = v.pop().unwrap_or((8, 9));
+                 let b = v.pop().unwrap_or((8, 9)); a.0 * 100 + a.1 * 10 + b.0",
+                128,
+            ),
+            (
+                "let mut v: Vec<Option<u64>> = [None, Some(3)]; let a = v.pop(); let b = v.pop();
+                 if a.is_none() || b.is_none() { return 1; } if v.pop().is_some() { return 2; } 7",
+                7,
             ),
             (
                 "let mut h = new H { v: [8], m: Map<u64, u64>.new() }; h.v.pop().unwrap_or(0) * 10 + h.v.len()",

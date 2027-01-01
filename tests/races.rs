@@ -90,7 +90,7 @@ fn a_turn_of_par_for_changes_only_what_is_its_own() {
             "b",
         ),
         // The element of all turns, of another turn, or of a variable with the same name.
-        ("V par_for i in 0..9 { v.set(0, v.get(0) + 1); } v[0]", "v"),
+        ("V par_for i in 0..9 { v.set(0, v[0] + 1); } v[0]", "v"),
         ("V par_for i in 1..9 { v.set(i, v[i - 1] + 1); } v[8]", "v"),
         ("V par_for i in 1..9 { v[i] = v[i - 1] + 1; } v[8]", "v"),
         ("V par_for i in 0..9 { v[0] += 1; } v[0]", "v"),
@@ -342,7 +342,7 @@ fn a_function_cannot_run_a_closure_in_a_task_that_outlives_what_it_uses() {
                 "v",
             ),
             (
-                "let c = Channel<u64>.new(); let b = new Bag { v: [5, 6] }; go(|x| b.v.get(x), c); c.recv()",
+                "let c = Channel<u64>.new(); let b = new Bag { v: [5, 6] }; go(|x| b.v[x], c); c.recv()",
                 "b",
             ),
             (

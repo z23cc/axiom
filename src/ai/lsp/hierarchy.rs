@@ -101,7 +101,7 @@ pub(super) fn collect_call_sites_in_block(blk: &Block, out: &mut Vec<(String, Sp
 }
 
 pub(super) fn collect_call_sites_in_expr(e: &crate::ast::Expr, out: &mut Vec<(String, Span)>) {
-    use crate::ast::Expr;
+    use crate::ast::{Expr, source_method};
     match e {
         Expr::Call { callee, args, span } => {
             let short = callee.rsplit("::").next().unwrap_or(callee);
@@ -113,7 +113,7 @@ pub(super) fn collect_call_sites_in_expr(e: &crate::ast::Expr, out: &mut Vec<(St
         Expr::MethodCall {
             method, args, span, ..
         } => {
-            out.push((method.clone(), *span));
+            out.push((source_method(method).to_string(), *span));
             for a in args {
                 collect_call_sites_in_expr(&a.expr, out);
             }
@@ -125,7 +125,7 @@ pub(super) fn collect_call_sites_in_expr(e: &crate::ast::Expr, out: &mut Vec<(St
             span,
         } => {
             collect_call_sites_in_expr(receiver, out);
-            out.push((method.clone(), *span));
+            out.push((source_method(method).to_string(), *span));
             for a in args {
                 collect_call_sites_in_expr(&a.expr, out);
             }

@@ -703,7 +703,7 @@ impl Walk<'_> {
                     Some(_) => self.value(receiver),
                     None => self.ty(&TypeExpr::parse(receiver)),
                 }
-                self.other(method, "a method");
+                self.other(source_method(method), "a method");
                 self.exprs(args.iter().map(|a| &a.expr));
             }
             Expr::MethodCallExpr {
@@ -713,7 +713,7 @@ impl Walk<'_> {
                 ..
             } => {
                 self.expr(receiver);
-                self.other(method, "a method");
+                self.other(source_method(method), "a method");
                 self.exprs(args.iter().map(|a| &a.expr));
             }
             Expr::TierRpc { body, .. } => self.block(body),

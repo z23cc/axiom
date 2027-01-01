@@ -375,7 +375,7 @@ fn every_backend_faults_where_the_interpreter_does() {
         (p("", "let mut x = 0; x -= 1; x"), 101, false),
         (p("fn h(x: u64) -> u64 requires { x > 4 } { x }", "h(3)"), 102, false),
         (table.to_owned(), 101, true),
-        (p("", "let mut v = Vec.new(); v.push(5); v.get(1)"), 102, true),
+        (p("", "let mut v = Vec.new(); v.push(5); v[1]"), 102, true),
         (p("fn at(i: u64) -> u64 { let v = [4, 5, 6]; v[i] }", "at(3)"), 102, true),
     ];
     let mut wrong = Vec::new();
