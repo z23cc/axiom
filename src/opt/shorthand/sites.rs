@@ -4,6 +4,7 @@
 //! the expressions of a `parser::Reading` have a place here: their spans have no line.
 
 use super::*;
+use crate::frontend::fmt::type_source;
 
 /// The number of the file, and the range in it.
 type Site = (usize, usize, usize);
@@ -57,7 +58,7 @@ impl Desugar<'_> {
 
     /// Notes the type of the elements of the new list at `span`.
     pub(super) fn note_elements(&self, span: Span, ty: &TypeExpr) {
-        self.note(span, Some(Holds::List(ty.display())));
+        self.note(span, Some(Holds::List(type_source(ty))));
     }
 
     /// Notes the type that its place gives to the new map at `span`.
@@ -70,7 +71,7 @@ impl Desugar<'_> {
             && let Some((key, value)) = parse_map_kv_tys(&name)
             && [&key, &value].iter().all(|ty| open_vars(ty).is_empty())
         {
-            let text = format!("Map<{}, {}>", key.display(), value.display());
+            let text = format!("Map<{}, {}>", type_source(&key), type_source(&value));
             self.note(span, Some(Holds::NewMap(text)));
         }
     }
@@ -95,7 +96,7 @@ impl Desugar<'_> {
             }));
         }
         Some(match vec_elem_ty(name) {
-            Some(elem) => Holds::List(elem.display()),
+            Some(elem) => Holds::List(type_source(&elem)),
             None => Holds::Other,
         })
     }

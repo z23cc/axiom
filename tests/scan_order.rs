@@ -1,6 +1,6 @@
 use crate::support;
 use serde_json::Value;
-use support::cli;
+use support::{changed, cli};
 
 const ARGMAX: &str = "pure module scans
 fn argmax(v: Vec<u64>, k: u64) -> u64
@@ -73,11 +73,11 @@ fn first_inversion_or_length_certifies_all_earlier_pairs() {
 #[test]
 fn wrong_witness_order_or_progress_publishes_nothing() {
     for bad in [
-        ARGMAX.replace("> v.get(best)", "< v.get(best)"),
-        ARGMAX.replace("best = i", "best = i + 1"),
-        INVERSION.replace("> v.get(i)", ">= v.get(i)"),
-        INVERSION.replace("return i;", "return i - 1;"),
-        INVERSION.replace("v.len() - i", "v.len()"),
+        changed(ARGMAX, "> v[best]", "< v[best]"),
+        changed(ARGMAX, "best = i", "best = i + 1"),
+        changed(INVERSION, "> v[i]", ">= v[i]"),
+        changed(INVERSION, "return i;", "return i - 1;"),
+        changed(INVERSION, "v.len() - i", "v.len()"),
     ] {
         let report = infer(&bad);
         assert_eq!(report["proven_after"], 0, "{report}");

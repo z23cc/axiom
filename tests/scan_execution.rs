@@ -1,3 +1,4 @@
+use crate::support::changed;
 use Value::U64;
 use axiom::infer_specs::infer_specs_source;
 use axiom::parser::parse_module;
@@ -83,7 +84,7 @@ fn size(v: Vec<u64>) -> u64 { v.len() }
 
 #[test]
 fn last_maximum_is_not_a_first_maximum() {
-    let wrong = EXAMPLE.replace("v.get(i) > v.get(best)", "v.get(i) >= v.get(best)");
+    let wrong = changed(EXAMPLE, "v[i] > v[best]", "v[i] >= v[best]");
     let report = infer_specs_source(&wrong).unwrap();
     assert_eq!(report.proven_after, 4);
     assert!(!report.inferred.iter().any(|c| c.fn_name == "argmax"));

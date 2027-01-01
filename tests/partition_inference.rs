@@ -1,7 +1,7 @@
 use crate::support;
 
 use serde_json::Value;
-use support::cli;
+use support::{changed, cli};
 
 const LOWER_BOUND: &str = "pure module partition
 fn lower_bound(v: Vec<u64>, key: u64) -> u64
@@ -84,17 +84,18 @@ fn infers_both_boundary_witnesses_without_a_written_measure() {
         .replace("mid", "pivot")
         .replace("key", "threshold")
         .replace("v:", "data:")
-        .replace("v.", "data.");
+        .replace("v.", "data.")
+        .replace("v[", "data[");
     verify(&renamed, "cut");
-    let reversed = LOWER_BOUND.replace(
-        "if v.get(mid) < key {
+    let reversed = changed(
+        LOWER_BOUND,
+        "if v[mid] < key {
             lo = mid + 1;
         } else {
             hi = mid;
         }",
-        "if v.get(mid) >= key { hi = mid; } else { lo = mid + 1; }",
+        "if v[mid] >= key { hi = mid; } else { lo = mid + 1; }",
     );
-    assert_ne!(reversed, LOWER_BOUND);
     verify(&reversed, "lower_bound");
 }
 
@@ -126,16 +127,18 @@ fn reconstructs_the_invariants_of_the_standard_library_search() {
 #[test]
 fn wrong_partition_stalled_branches_and_unsafe_reads_publish_nothing() {
     for bad in [
-        LOWER_BOUND.replace("v.get(mid) < key", "v.get(mid) <= key"),
-        LOWER_BOUND.replace("lo = mid + 1;", "lo = lo;"),
-        LOWER_BOUND.replace("hi = mid;", "hi = hi;"),
-        LOWER_BOUND.replace("lo = mid + 1;", "lo = mid;"),
-        LOWER_BOUND.replace("v.get(mid)", "v.get(hi)"),
-        LOWER_BOUND.replace("(hi - lo) / 2", "(hi - lo) / 1"),
-        LOWER_BOUND.replace("v.get(r - 1) < key", "v.get(r - 1) > key"),
-        LOWER_BOUND.replace("while lo < hi {", "while lo < hi invariant { lo < hi } {"),
-        LOWER_BOUND.replace("while lo < hi {", "while lo < hi decreases { v.len() } {"),
-    ] {
+        ("v[mid] < key", "v[mid] <= key"),
+        ("lo = mid + 1;", "lo = lo;"),
+        ("hi = mid;", "hi = hi;"),
+        ("lo = mid + 1;", "lo = mid;"),
+        ("v[mid]", "v[hi]"),
+        ("(hi - lo) / 2", "(hi - lo) / 1"),
+        ("v[r - 1] < key", "v[r - 1] > key"),
+        ("while lo < hi {", "while lo < hi invariant { lo < hi } {"),
+        ("while lo < hi {", "while lo < hi decreases { v.len() } {"),
+    ]
+    .map(|(from, to)| changed(LOWER_BOUND, from, to))
+    {
         let report = infer(&bad);
         assert_eq!(report["proven_after"], 0, "{report}");
         assert_eq!(report["inferred_count"], 0, "{report}");

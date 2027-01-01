@@ -104,11 +104,7 @@ fn checked_xor_sum_faults_in_iteration_order() {
 
 #[test]
 fn checked_maps_and_offset_reads_do_not_use_map_reduce() {
-    for expr in [
-        "a.get(i) + b.get(i)",
-        "a.get(i) - b.get(i)",
-        "a.get(i) ^ b.get(i +% 1)",
-    ] {
-        assert_map_reduce(&SOURCE.replace("a.get(i) ^ b.get(i)", expr), false);
+    for expr in ["a[i] + b[i]", "a[i] - b[i]", "a[i] ^ b[i +% 1]"] {
+        assert_map_reduce(&support::changed(SOURCE, "a[i] ^ b[i]", expr), false);
     }
 }

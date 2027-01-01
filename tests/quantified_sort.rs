@@ -1,7 +1,7 @@
 use crate::support;
 
 use serde_json::Value;
-use support::cli;
+use support::{changed, cli};
 
 const SORT: &str = include_str!("../examples/quantifiers/ordered_sort.ax");
 
@@ -14,9 +14,8 @@ fn infer(source: &str) -> Value {
 fn sort_order_is_checked_on_the_actual_annotated_function() {
     for op in [">", ">=", "<", "<="] {
         let order = if op.starts_with('<') { ">=" } else { "<=" };
-        let source = SORT
-            .replace(") > v.get(", &format!(") {op} v.get("))
-            .replace("] <= r[k]", &format!("] {order} r[k]"));
+        let source = changed(SORT, "1] > v[", &format!("1] {op} v["));
+        let source = changed(&source, "] <= r[k]", &format!("] {order} r[k]"));
         let report = infer(&source);
         assert_eq!(report["proven_after"], 1, "{report}");
         let annotated = report["annotated_source"].as_str().unwrap();
@@ -40,12 +39,11 @@ fn sort_order_is_checked_on_the_actual_annotated_function() {
 #[test]
 fn no_partial_proof_for_reversed_order_duplicates_or_bad_progress() {
     for source in [
-        SORT.replace(") > v.get(", ") < v.get("),
-        SORT.replace("] <= r[k]", "] < r[k]"),
-        SORT.replace("decreases { j }", "decreases { i }"),
-        SORT.replace("v.get(j));", "v.get(j + 1));"),
+        changed(SORT, "1] > v[", "1] < v["),
+        changed(SORT, "] <= r[k]", "] < r[k]"),
+        changed(SORT, "decreases { j }", "decreases { i }"),
+        changed(SORT, "= v[j];", "= v[j + 1];"),
     ] {
-        assert_ne!(source, SORT);
         let report = infer(&source);
         assert_eq!(report["inferred_count"], 0, "{report}");
         assert_eq!(report["annotated_source"], source);
@@ -58,10 +56,12 @@ const PERMUTATION: &str = include_str!("../examples/quantifiers/permutation_sort
 fn preserve_any_key_while_establishing_order() {
     for source in [
         PERMUTATION.to_owned(),
-        PERMUTATION
-            .replace(") > v.get(", ") <= v.get(")
-            .replace("] <= r[k]", "] >= r[k]"),
-        PERMUTATION.replace("|x| x == key", "|r| r == key"),
+        changed(
+            &changed(PERMUTATION, "1] > v[", "1] <= v["),
+            "] <= r[k]",
+            "] >= r[k]",
+        ),
+        changed(PERMUTATION, "|x| x == key", "|r| r == key"),
     ] {
         let report = infer(&source);
         assert_eq!(report["proven_after"], 1, "{report}");
@@ -76,8 +76,7 @@ fn preserve_any_key_while_establishing_order() {
 
 #[test]
 fn ordered_copy_can_lose_a_duplicate() {
-    let broken = PERMUTATION.replace("v.set(j - 1, v.get(j));", "v.set(j - 1, t);");
-    assert_ne!(broken, PERMUTATION);
+    let broken = changed(PERMUTATION, "v[j - 1] = v[j];", "v[j - 1] = t;");
     let weak = broken
         .lines()
         .filter(|line| !line.contains("filter("))

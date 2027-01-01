@@ -1007,8 +1007,13 @@ fn expr_at(e: &Expr, level: usize) -> String {
                 .iter()
                 .map(|x| format!("{}{}", x.mode.prefix(), expr_at(&x.expr, level)))
                 .collect();
-            if receiver == crate::verify::builtins::TEXT {
-                let text = receiver_at(&args[0].expr, level);
+            let text_method = match receiver.as_str() {
+                crate::verify::builtins::TEXT => Some(method.as_str()),
+                "Str" => crate::opt::shorthand::method_of(method),
+                _ => None,
+            };
+            if let (Some(method), Some(text)) = (text_method, args.first()) {
+                let text = receiver_at(&text.expr, level);
                 return format!("{text}.{method}({})", a[1..].join(", "));
             }
             format!("{}.{}({})", generic_source(receiver), method, a.join(", "))

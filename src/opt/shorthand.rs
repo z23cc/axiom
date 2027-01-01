@@ -32,7 +32,7 @@ pub(crate) use places::{check_places, is_compound_part};
 pub(crate) use sites::{Holds, Sites, site_types};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-pub(crate) use texts::{helper_of, is_text_call};
+pub(crate) use texts::{helper_of, is_text_call, method_of};
 
 /// Not the start of a name that a program can write.
 const PATTERN: &str = "$Shorthand";

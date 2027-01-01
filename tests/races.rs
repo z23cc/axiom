@@ -92,15 +92,21 @@ fn a_turn_of_par_for_changes_only_what_is_its_own() {
         // The element of all turns, of another turn, or of a variable with the same name.
         ("V par_for i in 0..9 { v.set(0, v.get(0) + 1); } v[0]", "v"),
         ("V par_for i in 1..9 { v.set(i, v[i - 1] + 1); } v[8]", "v"),
+        ("V par_for i in 1..9 { v[i] = v[i - 1] + 1; } v[8]", "v"),
+        ("V par_for i in 0..9 { v[0] += 1; } v[0]", "v"),
         (
-            "V par_for i in 0..9 { let k = i; if k < 99 { let i = k % 2; v.set(i, k); } } v[0]",
+            "let mut m = Map<u64, u64>.new(); par_for i in 0..9 { m[i] = 1; } m.len()",
+            "m",
+        ),
+        (
+            "V par_for i in 0..9 { let k = i; if k < 99 { let i = k % 2; v[i] = k; } } v[0]",
             "v",
         ),
         (
-            "V par_for i in 0..9 { v.set(i, v.wrapping_sum()); } v[0]",
+            "V par_for i in 0..9 { v[i] = v.wrapping_sum(); } v[0]",
             "v",
         ),
-        ("V par_for i in 0..9 { v.set(i, size(v)); } v[0]", "v"),
+        ("V par_for i in 0..9 { v[i] = size(v); } v[0]", "v"),
         (
             "V let g = |x| v[x + 1]; par_for i in 0..9 { v.set(i, g(i)); } v[0]",
             "v",
@@ -170,11 +176,11 @@ fn a_turn_of_par_for_changes_only_its_own_row() {
 fn turns_of_par_for_that_have_nothing_in_common_run() {
     all_run(&[
         (
-            "let mut v = [0, 0, 0]; let w = [4, 5, 6]; par_for i in 0..3 { v.set(i, w[2 - i] + v.len()); } v[0] * 100 + v[1] * 10 + v[2]",
+            "let mut v = [0, 0, 0]; let w = [4, 5, 6]; par_for i in 0..3 { v[i] = w[2 - i] + v.len(); } v[0] * 100 + v[1] * 10 + v[2]",
             987,
         ),
         (
-            "let mut v = [1, 2, 3]; par_for i in 0..3 { v.set(i, v[i] * v[i]); } v.wrapping_sum()",
+            "let mut v = [1, 2, 3]; par_for i in 0..3 { v[i] *= v[i]; } v.wrapping_sum()",
             14,
         ),
         (

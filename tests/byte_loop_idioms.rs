@@ -1,6 +1,8 @@
 use crate::support;
 
-use axiom::{codegen_llvm::emit_llvm_ir, parser::parse_module};
+use axiom::{
+    codegen_llvm::emit_llvm_ir, parser::parse_module, stdlib::link_referenced_stdlib,
+};
 
 const IEEE: &str = r#"
 fn fingerprint(input: Vec<u8>) -> u64 {
@@ -74,7 +76,8 @@ fn armor(data: Vec<u8>) -> str {
 "#;
 
 fn check_calls(source: &str, name: &str, expected: &[&str]) {
-    let module = parse_module(&format!("module byte_loops\n{source}")).unwrap();
+    let mut module = parse_module(&format!("module byte_loops\n{source}")).unwrap();
+    link_referenced_stdlib(&mut module);
     let (ir, ..) = emit_llvm_ir(&module, &Default::default()).unwrap();
     let symbol = format!("@axiom_fn_{name}(");
     let body = ir
@@ -117,7 +120,7 @@ fn crc_changes_and_observable_effects_keep_the_loop() {
         IEEE.replace("round < 8", "round < 7"),
         IEEE.replace("state ^ 0xFFFFFFFF", "state ^ 0xFFFFFFFE"),
         IEEE.replace("-> u64 {", "-> u64 uses { Console } {")
-            .replace("state = state ^", "Console.print(offset); state = state ^"),
+            .replace("state ^= input", "Console.print(offset); state ^= input"),
     ] {
         assert_ne!(source, IEEE);
         check_calls(&source, "fingerprint", &[]);
@@ -131,7 +134,9 @@ fn changed_alphabet_groups_and_tails_keep_the_loop() {
         ("c & 0x3F", "c & 0x1F"),
         ("push_str(\"==\")", "push_str(\"=\")"),
         ("(b & 0x0F) << 2;", "(b & 0x0F) << 1;"),
-        ("pos = pos + 3;", "text.push_byte(33); pos = pos + 3;"),
+        ("pos += 3;", "text.push_byte(33); pos += 3;"),
+        // Behind the alphabet, this gives another digit.
+        ("byte_at_or(fourth, 0)", "byte_at_or(fourth, 1)"),
     ] {
         let source = ENCODE.replace(from, to);
         assert_ne!(source, ENCODE);

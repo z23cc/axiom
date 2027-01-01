@@ -52,7 +52,7 @@ fn prove_both_partitions_and_their_client() {
 fn wrong_comparison_missing_order_and_stalls_cannot_certify_the_lower_bound() {
     let (lower, _) = SEARCH.split_once("fn upper").unwrap();
     for bad in [
-        lower.replace("get(mid)) < key", "get(mid)) <= key"),
+        lower.replace("v[ids[mid]] < key", "v[ids[mid]] <= key"),
         lower.replace("lo = mid + 1", "lo = mid"),
         lower.replace("v[ids[k - 1]] <= v[ids[k]]", "v[ids[k]] <= v[ids[k]]"),
         lower.replace("ids[k] < v.len()", "ids[k] <= v.len()"),

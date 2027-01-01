@@ -44,6 +44,14 @@ pub fn outcome(
     (status, out, err)
 }
 
+/// `program` with `to` for `from`, which it must have: a test of a changed program says nothing if
+/// there is no change.
+#[allow(dead_code)] // Not every test target changes a program.
+pub fn changed(program: &str, from: &str, to: &str) -> String {
+    assert!(program.contains(from), "no `{from}` in {program}");
+    program.replace(from, to)
+}
+
 /// Writes each file, also one with a folder in its name.
 pub fn write_files(root: &Path, files: &[(&str, &str)]) {
     for (name, text) in files {
