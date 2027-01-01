@@ -35,6 +35,20 @@ checker and prover validate them before the LLVM, Wasm, ARM64 or x86_64
 backend runs. The direct binary emitters share `boot_binary`. Errors go
 through `boot_diagnostics`.
 
+Tokens, nodes and types have numbers written by hand. `build_words`,
+`build_symbols`, `build_constructs`, `build_types` and `type_name` register
+them. `check.sh` starts with `numbers.awk`, which reads the sources and refuses
+a number with two registrations, a node or token number without one, and a
+comparison with a number that an earlier branch has already taken. It does not
+see a number that is computed or that arrives in a parameter.
+
+```sh
+awk -f bootstrap/numbers.awk bootstrap/boot_*.ax
+```
+
+The cleanup stack of the LLVM backend (`CallTmps`) has its own column `entry`
+for what an entry is. Its type code only selects the function that releases it.
+
 To check the current source against an independent Rust build, run the
 following after rebuilding the bootstrap compiler. This compares the IR
 emitted by both compilers for the current source, even when the checked-in

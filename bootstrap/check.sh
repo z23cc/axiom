@@ -10,6 +10,8 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-check.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
 
+sh bootstrap/tests/numbers.sh
+
 link_example() {
     set -- "$1.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$1"
     case $(uname -s) in
