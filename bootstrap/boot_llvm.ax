@@ -304,7 +304,11 @@ fn emit_arg_list(head: u64)
 fn emit_fn_name(fi: u64)
     uses { State, Tokens, Types, Fns, Out }
 {
-    if Fns[fi].self_ty != 0 {
+    if is_struct_type(Fns[fi].self_ty) {
+        Out.str("@s1_record.");
+        Out.u64(struct_def(Fns[fi].self_ty));
+        Out.str(".");
+    } else if Fns[fi].self_ty != 0 {
         Out.str("@s1_impl_");
         Out.str(type_name(Fns[fi].self_ty));
         Out.str("_");
@@ -576,6 +580,35 @@ fn emit_method_call(nid: u64) -> u64
     if class == 3 && target >= 3 {
         return emit_bulk_call(tbl, target, AstNodes[nid].b);
     }
+    if class == 4 {
+        // Snapshot self before evaluating arguments. A mut self call instead
+        // aliases the caller's slot, including changes made by nested calls.
+        let receiver = Fns[target].receiver;
+        let mut value: u64 = 0;
+        if receiver == 1 {
+            value = emit_load_slot(AstNodes[nid].f, Fns[target].self_ty);
+        }
+        let args = emit_args(AstNodes[nid].b);
+        let t = new_tmp();
+        Out.str("call ");
+        emit_value_type(Fns[target].ret);
+        Out.str(" ");
+        emit_fn_name(target);
+        Out.str("(");
+        if receiver == 1 {
+            emit_value_type(Fns[target].self_ty);
+            Out.str(" ");
+            emit_tmp(value);
+        } else if receiver == 2 {
+            Out.str("ptr %slot_");
+            Out.u64(AstNodes[nid].f);
+        }
+        if receiver != 0 && args != 0 {
+            Out.str(", ");
+        }
+        emit_arg_list(args);
+        return t;
+    }
     let args = emit_args(AstNodes[nid].b);
     if class == 1 {
         return emit_runtime_call(target, 0, args);
@@ -583,16 +616,6 @@ fn emit_method_call(nid: u64) -> u64
     if class == 2 {
         let self_ptr = emit_ptr(emit_load_slot(AstNodes[nid].f, 2));
         return emit_runtime_call(target, self_ptr, args);
-    }
-    if class == 4 {
-        let recv = CallTmps.len();
-        let _r = CallTmps.insert(emit_load_slot(AstNodes[nid].f, 2), 0, Fns[target].self_ty, args);
-        let t = new_tmp();
-        Out.str("call i64 ");
-        emit_fn_name(target);
-        Out.str("(");
-        emit_arg_list(recv);
-        return t;
     }
     if target == 0 {
         Out.str("  store i64 0, ptr ");
@@ -1416,12 +1439,17 @@ fn emit_llvm_fn(fi: u64)
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
 {
     let params = Fns[fi].param_count;
+    let mut first_local: u64 = 0;
     Out.str("define ");
     emit_value_type(Fns[fi].ret);
     Out.str(" ");
     emit_fn_name(fi);
     Out.str("(");
-    let mut i: u64 = 0;
+    if Fns[fi].receiver == 2 {
+        Out.str("ptr %slot_0");
+        first_local = 1;
+    }
+    let mut i = first_local;
     while i < params {
         if i > 0 {
             Out.str(", ");
@@ -1433,7 +1461,7 @@ fn emit_llvm_fn(fi: u64)
     }
     Out.str(") {\n");
     emit_label(new_label());
-    i = 0;
+    i = first_local;
     while i < Fns[fi].slots {
         Out.str("  %slot_");
         Out.u64(i);
@@ -1442,7 +1470,7 @@ fn emit_llvm_fn(fi: u64)
         Out.str("\n");
         i += 1;
     }
-    i = 0;
+    i = first_local;
     while i < params {
         let sy = Fns[fi].first_sym + i;
         if is_secret_type(SymTab[sy].ty) {

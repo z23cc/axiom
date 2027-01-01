@@ -25,6 +25,14 @@ pub fn make() -> Entry {
     e
 }
 pub fn read(e: Entry) -> u64 { e.value }
+
+// Methods are public unless marked `priv`, even in a module with exports.
+impl Entry {
+    priv fn secret(self) -> u64 { self.value }
+    priv fn origin() -> u64 { 0 }
+    fn total(self) -> u64 { self.secret() + self.count + Entry.origin() }
+    pub fn add(mut self, n: u64) -> unit { self.value = self.value + n; }
+}
 AX
 
 # A module without pub items retains its implicit exports.
@@ -46,6 +54,8 @@ pub fn main() -> u64 {
     let mut e = make();
     e.count = delta.n;
     let box = new Envelope { entry: e };
+    e.add(8);
+    if e.total() != 50 { return 0; }
     score(Status.Ready, box.entry)
 }
 AX
@@ -94,6 +104,10 @@ reject construct 'fn main() -> u64 { let e = new Entry { count: 1, value: 42 }; 
     PRIVATE_FIELD_ACCESS 3 'cannot construct struct'
 reject omitted 'fn main() -> u64 { let e = new Entry { count: 1 }; e.count }' \
     PRIVATE_FIELD_ACCESS 3 'cannot construct struct'
+reject method 'fn main() -> u64 { let e = make(); e.secret() }' \
+    PRIVATE_SYMBOL_ACCESS 3 'cannot call private method'
+reject static_method 'fn main() -> u64 { Entry.origin() }' \
+    PRIVATE_SYMBOL_ACCESS 3 'cannot call private method'
 reject hidden_fn 'fn main() -> u64 { initial_value() }' \
     PRIVATE_SYMBOL_ACCESS 3 'cannot access private symbol'
 reject hidden_enum 'fn main() -> u64 { let s = Internal.First; 0 }' \
@@ -101,4 +115,4 @@ reject hidden_enum 'fn main() -> u64 { let s = Internal.First; 0 }' \
 reject hidden_type 'fn get(h: Hidden) -> u64 { h.n }
 fn main() -> u64 { 0 }' PRIVATE_SYMBOL_ACCESS 2 'cannot access private symbol'
 
-echo 'PASS module exports and private struct fields'
+echo 'PASS module exports, private struct fields and methods'

@@ -478,7 +478,7 @@ fn specialize(def: u64, arg: u64) -> u64
     }
     let ret = concrete_type(AstNodes[def].ty, arg);
     let _f = Fns.insert(AstNodes[def].tok, AstNodes[def].a, params, AstNodes[def].d, 0, ret,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, def, arg, false);
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, def, arg, false, false, 0);
     fi
 }
 
@@ -539,6 +539,46 @@ fn find_method(nid: u64, recv: str, of_variable: bool) -> u64
     0
 }
 
+fn check_write(tok: u64, sy: u64, target_ty: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, SymTab, Io, Out, Console }
+{
+    if SymTab[sy].is_mut == 0 {
+        refuse_name(tok, "Stage-1 MVS Error: cannot mutate immutable binding ", "");
+    }
+    if SymTab[sy].arenas < State[0].arenas && contains_str(target_ty) {
+        refuse_name(tok, "", " would keep a str from an `arena`, which is not in the self-hosted subset");
+    }
+}
+
+fn check_impl_call(nid: u64, ty: u64, sy1: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let name = AstNodes[nid].a;
+    let fi1 = method_lookup(ty, name);
+    if fi1 == 0 {
+        refuse_name(name, "no `impl` in this program has a method ", " for this receiver type");
+    }
+    let fi = fi1 - 1;
+    if Fns[fi].is_private && Tokens[name].module_id != Fns[fi].module_id {
+        refuse_name(name, "cannot call private method ", " outside its defining module");
+    }
+    let receiver = Fns[fi].receiver;
+    if (receiver == 0) != (sy1 == 0) {
+        refuse_name(name, "wrong receiver for method ", "");
+    }
+    let mut params = Fns[fi].param_head;
+    let mut count = Fns[fi].param_count;
+    if receiver != 0 {
+        if receiver == 2 {
+            check_write(AstNodes[nid].tok, sy1 - 1, ty);
+        }
+        params = Params[params].next;
+        count -= 1;
+    }
+    AstNodes[nid].d = 4;
+    check_call(nid, name, fi, AstNodes[nid].b, AstNodes[nid].c, params, count)
+}
+
 fn check_variable_method(nid: u64, sy: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
@@ -558,13 +598,7 @@ fn check_variable_method(nid: u64, sy: u64) -> u64
         AstNodes[nid].d = 2;
         return check_builtin(nid, row);
     }
-    let fi1 = method_lookup(ty, AstNodes[nid].a);
-    if fi1 == 0 {
-        refuse_name(AstNodes[nid].a, "no `impl` in this program has a method ", " for the type of the variable");
-    }
-    let fi = fi1 - 1;
-    AstNodes[nid].d = 4;
-    check_call(nid, AstNodes[nid].a, fi, AstNodes[nid].b, AstNodes[nid].c, Params[Fns[fi].param_head].next, Fns[fi].param_count - 1)
+    check_impl_call(nid, ty, sy + 1)
 }
 
 fn check_kernel(nid: u64, arity: u64)
@@ -730,6 +764,10 @@ fn check_method(nid: u64) -> u64
     }
     if sy1 != 0 {
         return check_variable_method(nid, sy1 - 1);
+    }
+    let ty = type_code(tok);
+    if is_struct_type(ty) {
+        return check_impl_call(nid, ty, 0);
     }
     let table1 = table_lookup(tok);
     if table1 != 0 {
@@ -1723,17 +1761,12 @@ fn check_assignment(nid: u64)
         refuse_name(tok, "undefined variable ", "");
     }
     let sy = sy1 - 1;
-    if SymTab[sy].is_mut == 0 {
-        refuse_name(tok, "Stage-1 MVS Error: cannot mutate immutable binding ", "");
-    }
     let ty = SymTab[sy].ty;
     if ty == 5 || ty == 6 {
         refuse_name(tok, "", " is a container, and assigning one is not in the self-hosted subset");
     }
     let target_ty = check_expr(AstNodes[nid].a);
-    if SymTab[sy].arenas < State[0].arenas && contains_str(target_ty) {
-        refuse_name(tok, "", " would keep a str from an `arena`, which is not in the self-hosted subset");
-    }
+    check_write(tok, sy, target_ty);
     check_expr_type(AstNodes[nid].c, target_ty);
     AstNodes[nid].e = SymTab[sy].slot;
 }
@@ -2023,7 +2056,11 @@ fn check_fn(fi: u64)
     }
     let mut p = Fns[fi].param_head;
     while p != 0 {
-        let _s = declare(Params[p].name_tok, 0, Params[p].ty);
+        let mut mutable: u64 = 0;
+        if p == Fns[fi].param_head && Fns[fi].receiver == 2 {
+            mutable = 1;
+        }
+        let _s = declare(Params[p].name_tok, mutable, Params[p].ty);
         p = Params[p].next;
     }
     State[0].pure_ctx = 1;
@@ -2201,7 +2238,7 @@ fn check_all()
     while def != 0 {
         let _f = Fns.insert(AstNodes[def].tok, AstNodes[def].a, AstNodes[def].c, AstNodes[def].d,
             AstNodes[def].e, AstNodes[def].ty, 0, 0, 0, 0, 0, 0, 0, 0,
-            def + 1, AstNodes[def].e + 1, 0, false, def, 8, false);
+            def + 1, AstNodes[def].e + 1, 0, false, def, 8, false, false, 0);
         check_fn(i);
         i += 1;
         def = AstNodes[def].f;

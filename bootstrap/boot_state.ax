@@ -121,6 +121,8 @@ table Fns {
     generic_def: u64,
     type_arg: u64,
     has_contract: bool,
+    is_private: bool, // `priv` in an impl
+    receiver: u64, // 0 free or static, 1 self by value, 2 mut self by address
 }
 
 table Tables {

@@ -1362,6 +1362,15 @@ fn add_param(name: u64, ty: u64, count: u64)
 }
 
 // Only free functions may accept Secret or borrowed vector parameters.
+fn parse_value_type(self_ty: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
+{
+    if is_struct_type(self_ty) && peek_k() == 20 && is_struct_type(type_code(State[0].pos)) {
+        return type_code(bump());
+    }
+    parse_signature_type(self_ty == 0)
+}
+
 fn parse_param_type(self_ty: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
 {
@@ -1390,7 +1399,7 @@ fn parse_param_type(self_ty: u64) -> u64
         return secret_type(label);
     }
     if self_ty != 0 || peek_k() != 20 || !tok_is(State[0].pos, "Vec") {
-        return parse_signature_type(self_ty == 0);
+        return parse_value_type(self_ty);
     }
     let _vec = bump();
     let _lt = expect(62, "`<u64>` after `Vec`");
@@ -1466,16 +1475,21 @@ fn parse_params(self_ty: u64, binder: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Io, Out, Console }
 {
     let _lp = expect(30, "`(`");
+    let inherent = is_struct_type(self_ty);
     let mut count: u64 = 0;
     while peek_k() != 31 {
         let takes = eat(93);
+        let mutable = inherent && count == 0 && eat(4);
         let name = expect(20, "the name of a parameter");
-        if self_ty != 0 && count == 0 {
+        if self_ty != 0 && count == 0 && (!inherent || mutable || tok_is(name, "self")) {
             if !tok_is(name, "self") || peek_k() == 35 {
                 refuse(name, "a method starts with the parameter `self`");
             }
             add_param(name, self_ty, 0);
         } else {
+            if inherent && tok_is(name, "self") {
+                refuse(name, "the receiver must be the first parameter");
+            }
             let _cl = expect(35, "`:`");
             if binder != 0 && peek_k() == 20 && same_tok(State[0].pos, binder) {
                 let _type = bump();
@@ -1493,7 +1507,7 @@ fn parse_params(self_ty: u64, binder: u64) -> u64
         }
     }
     let _rp = bump();
-    if self_ty != 0 && count == 0 {
+    if self_ty != 0 && !inherent && count == 0 {
         refuse_expected("the parameter `self`");
     }
     count
@@ -1503,11 +1517,15 @@ fn parse_result(self_ty: u64, binder: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
 {
     if eat(37) {
+        if peek_k() == 20 && tok_is(State[0].pos, "unit") {
+            let _unit = bump();
+            return 1;
+        }
         if binder != 0 && peek_k() == 20 && same_tok(State[0].pos, binder) {
             let _type = bump();
             return 8;
         }
-        return parse_signature_type(self_ty == 0);
+        return parse_value_type(self_ty);
     }
     1
 }
@@ -1587,6 +1605,13 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
 {
     let first_node = AstNodes.len();
     let is_gpu = self_ty == 0 && eat(90);
+    let mut is_private = false;
+    if self_ty != 0 && peek_k() == 20 {
+        is_private = tok_is(State[0].pos, "priv");
+        if is_private || tok_is(State[0].pos, "pub") {
+            let _visibility = bump();
+        }
+    }
     let _fk = expect(2, "`fn`");
     let name = expect(20, "the name of a function");
     if eat(62) {
@@ -1598,6 +1623,13 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
     }
     let count = parse_params(self_ty, 0);
     let params = first_param(count);
+    let mut receiver: u64 = 0;
+    if self_ty != 0 && params != 0 && tok_is(Params[params].name_tok, "self") {
+        receiver = 1;
+        if Tokens[Params[params].name_tok - 1].kind == 4 {
+            receiver = 2;
+        }
+    }
     let ret = parse_result(self_ty, 0);
     let secret_sig = has_secret_param(params);
     if secret_sig && tok_is(name, "main") {
@@ -1625,6 +1657,9 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
     while peek_k() >= 13 && peek_k() <= 15 {
         let clause = bump();
         let k = Tokens[clause].kind;
+        if k != 13 && is_struct_type(self_ty) {
+            refuse(clause, "contracts on inherent methods are not in the self-hosted subset");
+        }
         if k != 13 && callback {
             refuse(clause, "contracts on functions with callback parameters are not in the self-hosted subset");
         }
@@ -1670,7 +1705,7 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
         }
     }
     let body = parse_block(ret);
-    let _f = Fns.insert(name, mi, params, count, body, ret, req_head, ens_head, ens_tok, uses_head, self_ty, impl_id, 0, 0, first_node, AstNodes.len(), 0, is_gpu, 0, 0, seen_req || seen_ens);
+    let _f = Fns.insert(name, mi, params, count, body, ret, req_head, ens_head, ens_tok, uses_head, self_ty, impl_id, 0, 0, first_node, AstNodes.len(), 0, is_gpu, 0, 0, seen_req || seen_ens, is_private, receiver);
 }
 
 fn parse_trait()
@@ -1706,14 +1741,20 @@ fn parse_impl(mi: u64)
     uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Fns, Impls, Io, Out, Console }
 {
     let _ik = bump();
-    let trait_tok = expect(20, "the name of a trait");
-    let _fk = expect(18, "`for`");
-    let ty = parse_signature_type(false);
-    let _i = Impls.insert(trait_tok, ty);
-    let _n = new_node(31, trait_tok, 0, 0, 0);
+    let name = expect(20, "the name of a trait or struct");
+    let mut ty = type_code(name);
+    let mut impl_id: u64 = 0;
+    if eat(18) {
+        ty = parse_signature_type(false);
+        let _i = Impls.insert(name, ty);
+        impl_id = Impls.len();
+    } else if !is_struct_type(ty) {
+        refuse(name, "an inherent impl requires a named struct");
+    }
+    let _n = new_node(31, name, 0, 0, 0);
     let _lb = expect(32, "`{`");
     while peek_k() != 33 {
-        parse_fn(mi, ty, Impls.len());
+        parse_fn(mi, ty, impl_id);
     }
     let _rb = bump();
 }
