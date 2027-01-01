@@ -619,17 +619,33 @@ fn parse_unary() -> u64
         out = new_node(32, tok, parse_unary(), 0, 0);
     } else {
         out = parse_primary();
-        if peek_k() == 185 {
-            let question = bump();
-            out = new_node(192, question, out, 0, 0);
-            while eat(38) {
-                let field = expect(20, "a field name");
-                out = new_node(195, field, out, 0, 0);
-            }
+        while peek_k() == 185 || peek_k() == 38 {
+            out = parse_postfix(out);
         }
     }
     leave();
     out
+}
+
+// What can follow any value: `?`, a field of the record before it, or a method.
+fn parse_postfix(value: u64) -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let tok = bump();
+    if Tokens[tok].kind == 185 {
+        return new_node(192, tok, value, 0, 0);
+    }
+    let name = expect(20, "the name of a field or method");
+    if eat(30) {
+        let args = parse_list(31, "`,` or `)`");
+        let call = new_node(222, name, name, args, list_len(args));
+        AstNodes[call].d = value;
+        return call;
+    }
+    if AstNodes[value].kind != 192 && AstNodes[value].kind != 195 {
+        refuse(name, "only `?` can come before a field here in the self-hosted subset");
+    }
+    new_node(195, name, value, 0, 0)
 }
 
 fn bitwise(op: u64) -> bool {

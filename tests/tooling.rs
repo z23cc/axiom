@@ -84,3 +84,4 @@ mod semantic_socket;
 mod semantic_storage;
 mod semantic_workspace;
 mod source_writers;
+mod syntax_fix;

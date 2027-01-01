@@ -30,6 +30,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from fuzz_syntax import NEW_VECTOR, START, append, appends, element, is_element, store
+
 ROOT = Path(__file__).resolve().parents[2]
 U64 = 2**64
 SMALL = [0, 1, 1, 2, 2, 3, 3, 4, 5, 7, 9]
@@ -216,7 +218,7 @@ class Generator:
                 if self.chance(0.5):
                     index = f"({index} % {vector}.len())"
                 return (
-                    f"{vector}.get({index})"
+                    element(vector, index)
                     if self.chance(0.7)
                     else f"{vector}[{index}]"
                 )
@@ -348,7 +350,7 @@ class Generator:
         k = self.fresh("k")
         what = self.rng.choice(
             [
-                f"{vector}.get({k}) {self.compare()} {self.value_U(scope, 0)}",
+                f"{element(vector, k)} {self.compare()} {self.value_U(scope, 0)}",
                 f"{vector}[{k}] {self.compare()} {k}",
                 f"{k} {self.compare()} {self.value_U(scope, 0)}",
             ]
@@ -495,11 +497,11 @@ class Generator:
             condition = self.value_B(scope, 1)
             result = self.value(self.ret, scope, 1)
             return [f"{pad}if {condition} {{ return {result}; }}"]
-        elif kind < 22 and depth > 0 and loops < 2 and not self.linear:
+        elif kind < 22 and depth > 0 and loops < 2:
             return self.loop(scope, depth, indent, loops)
         elif kind < 25 and self.taken:
             return self.change(scope, pad, loops)
-        elif kind < 28 and self.table and (loops == 0 or self.chance(0.1)):
+        elif kind < 28 and self.table:
             op = rng.choice(["=", "=", "+=", "-=", "+%="])
             if op == "=":
                 return [f"{pad}{self.cell(scope, 1)} = {self.value_U(scope, 2)};"]
@@ -548,14 +550,14 @@ class Generator:
 
     def change(self, scope, pad, loops):
         if (loops == 0 or self.can_push) and self.chance(0.4):
-            return [f"{pad}{self.taken}.push({self.value_U(scope, 2)});"]
+            return [pad + append(self.taken, self.value_U(scope, 2))]
         index = self.value_U(scope, 1)
         visits = [i for i, v in self.visits if v == self.taken and i in [n for n, _, _ in scope]]
         if visits and self.chance(0.6):
             index = self.rng.choice(visits)
         elif self.chance(0.7):
             index = f"{index} % {self.taken}.len()"
-        return [f"{pad}{self.taken}.set({index}, {self.value_U(scope, 2)});"]
+        return [pad + store(self.taken, index, self.value_U(scope, 2))]
 
     def range_loop(self, scope, depth, indent, loops):
         """Without a proof, but with the same result as in Rust."""
@@ -617,6 +619,10 @@ class Generator:
                 facts.append(f"{name} {self.compare()} {rng.choice([i, limit, '0', '3'])}")
             if self.taken and self.chance(0.7):
                 facts += self.vector_facts(i)
+            if self.table and self.chance(0.6):
+                key = self.pick(scope, "K") or str(rng.randrange(ROWS))
+                cell = f"T[{key}].{rng.choice('an')}"
+                facts.append(f"{cell} {rng.choice(['==', '==', '<=', '>='])} {rng.choice([f'old({cell})', f'old({cell})', i, '0', limit])}")
             clauses.append(f"invariant {{ {', '.join(facts)} }}")
         rng.shuffle(clauses)
         inner = list(scope) + [(i, "U", False)]
@@ -704,7 +710,7 @@ class Generator:
             if new:
                 self.taken = self.fresh("w")
                 scope.append((self.taken, "V", False))
-                fn.body.append(f"    let mut {self.taken} = Vec.new();")
+                fn.body.append(f"    let mut {self.taken} = {NEW_VECTOR};")
         self.ret = fn.ret
         for _ in range(rng.randrange(0, 3) if helper else rng.randrange(1, 6)):
             fn.body += self.statement(scope, 1 if helper else 2, 1, 0)
@@ -725,7 +731,7 @@ class Small(Generator):
         rng = self.rng
         kind = rng.randrange(6)
         if kind == 0:
-            return f"{vector}.get({self.place(vector)})"
+            return element(vector, self.place(vector))
         return rng.choice(numbers) if kind < 4 else str(rng.choice(SMALL))
 
     def place(self, vector):
@@ -737,14 +743,14 @@ class Small(Generator):
         at = counter if counter and rng.random() < 0.8 else self.place(vector)
         item = counter if counter and rng.random() < 0.3 else self.item(vector, numbers)
         if kind < 2:
-            return [f"{pad}{vector}.push({item});"]
+            return [pad + append(vector, item)]
         if kind < 4:
-            return [f"{pad}{vector}.set({at}, {item});"]
+            return [pad + store(vector, at, item)]
         old, other = self.fresh("t"), self.place(vector)
         return [
-            f"{pad}let {old} = {vector}.get({at});",
-            f"{pad}{vector}.set({at}, {vector}.get({other}));",
-            f"{pad}{vector}.set({other}, {old if rng.random() < 0.8 else item});",
+            f"{pad}let {old} = {element(vector, at)};",
+            pad + store(vector, at, element(vector, other)),
+            pad + store(vector, other, old if rng.random() < 0.8 else item),
         ]
 
     def vector_loop(self, vector, numbers, entry):
@@ -753,7 +759,7 @@ class Small(Generator):
         i = self.fresh("i")
         body = self.changes(vector, numbers, "        ", i)
         limit = str(rng.randrange(1, 4))
-        if rng.random() < 0.5 and not any(".push(" in line for line in body):
+        if rng.random() < 0.5 and not any(appends(line) for line in body):
             limit = f"{vector}.len()"
         if rng.random() < 0.3:
             body = [f"        if {rng.choice([i, *numbers])} {self.compare()} {rng.choice(SMALL)} {{", *body, "        }"]
@@ -788,7 +794,7 @@ class Small(Generator):
         entry = vector.startswith("v")
         if not entry:
             vector = self.fresh("w")
-            fn.body.append(f"    let mut {vector} = Vec.new();")
+            fn.body.append(f"    let mut {vector} = {NEW_VECTOR};")
         for _ in range(rng.randrange(1, 4)):
             helper = rng.choice(self.helpers) if self.helpers else None
             if helper and rng.random() < 0.4:
@@ -859,6 +865,35 @@ class Small(Generator):
         fn.body.append(f"    {names[-1]}")
         return fn
 
+    def rows(self, name):
+        """A loop that writes columns, of which the invariants keep only a part."""
+        rng = self.rng
+        fn, (n,) = self.start(name, "U", rng.choice(["U", "UK", "UKK"]))
+        fn.table = True
+        keys = [p for p, ty, _ in fn.params if ty == "K"] + ["0", "1"]
+        cell = lambda: f"T[{rng.choice(keys[:2])}].{rng.choice('an')}"
+        write = lambda items: f"{cell()} {rng.choice(['=', '=', '+=', '+%='])} {rng.choice(items)};"
+        limit = rng.choice([n, "2", "3"])
+        facts = [f"i <= {limit}"]
+        for _ in range(rng.randrange(0, 4)):
+            one = cell()
+            facts.append(f"{one} {rng.choice(['==', '==', '<=', '>='])} {rng.choice([f'old({one})', f'old({one})', 'i', n, '0'])}")
+            if rng.random() < 0.4 and keys[0] != "0":
+                other = f"T[{keys[1]}].{rng.choice('an')}"
+                facts[-1] = f"{keys[0]} == {keys[1]} || {other} == old({other})"
+        body = [f"        {write(['i', n, '1', '1'])}" for _ in range(rng.randrange(1, 3))]
+        if rng.random() < 0.3:
+            body = [f"        if i {self.compare()} {rng.choice(['1', n])} {{", *body, "        }"]
+        fn.body = [f"    {write([n, '0', '1'])}" for _ in range(rng.randrange(0, 2))]
+        fn.body += [
+            "    let mut i: u64 = 0;",
+            f"    while i < {limit} invariant {{ {', '.join(facts)} }} {{" if rng.random() < 0.85 else f"    while i < {limit} {{",
+            *body, "        i += 1;", "    }",
+            *[f"    {write([n, 'i'])}" for _ in range(rng.randrange(0, 2))],
+            f"    {rng.choice([cell(), 'i'])}",
+        ]
+        return fn
+
     def range_only(self, name):
         """A `for` has no proof, only code."""
         rng = self.rng
@@ -916,11 +951,7 @@ def observations(ty):
         ],
         "V": [
             "{r}.len()",
-            "(if {r}.len() > 0 { {r}.get(0) } else { 0 })",
-            "(if {r}.len() > 1 { {r}.get(1) } else { 0 })",
-            "(if {r}.len() > 2 { {r}.get(2) } else { 0 })",
-            "(if {r}.len() > 3 { {r}.get(3) } else { 0 })",
-            "(if {r}.len() > 4 { {r}.get(4) } else { 0 })",
+            *(f"(if {{r}}.len() > {i} {{ {element('{r}', i)} }} else {{ 0 }})" for i in range(5)),
         ],
     }[ty]
 
@@ -1008,7 +1039,7 @@ def restrict(rng, name, ty, value, exact):
         return [f"match {name} {{ Some(p) => {' && '.join(facts or ['true'])}, None => false }}"]
     facts = [f"{name}.len() == {len(value)}"]
     for i, item in enumerate(value):
-        facts += near(rng, f"{name}.get({i})", item, exact)
+        facts += near(rng, element(name, i), item, exact)
     return facts
 
 
@@ -1100,7 +1131,7 @@ class Case:
         if proved:
             lines += self.checkers(functions[-1])
         lines += ["fn main() -> u64 uses { Console, Io, T, W } {"]
-        lines += ["    let from = Str.to_u64(Io.arg(1));"]
+        lines += [f"    let from = {START};"]
         for i in range(ROWS):
             lines += [f"    let q{i} = T.insert(0, 0);", f"    let _w{i} = W.insert(0);"]
         for at, (fn, args, cells) in enumerate(calls):
@@ -1111,8 +1142,8 @@ class Case:
                 text = literal(ty, value)
                 if ty == "V" and not taken:
                     # A variable, as a borrowed literal has no name for the contract.
-                    lines.append("        let mut b = Vec.new();")
-                    lines += [f"        b.push({item});" for item in value]
+                    lines.append(f"        let mut b = {NEW_VECTOR};")
+                    lines += ["        " + append("b", item) for item in value]
                     names.append("b")
                     continue
                 if ty == "D":
@@ -1120,10 +1151,10 @@ class Case:
                     names.append("take s")
                     continue
                 if proved and ty == "V":
-                    lines.append("        let mut c = Vec.new();")
-                    lines += [f"        c.push({item});" for item in value]
+                    lines.append(f"        let mut c = {NEW_VECTOR};")
+                    lines += ["        " + append("c", item) for item in value]
                 if ty == "V" and not value:
-                    lines.append("        let e = Vec.new();")
+                    lines.append(f"        let e = {NEW_VECTOR};")
                     text = "take e"
                 elif ty == "V":
                     text = f"take {text}"
@@ -1180,7 +1211,7 @@ class Case:
             if code is None:
                 self.stats["a loop takes too long"] += 1
                 return None
-            source.write_text(program.replace("Str.to_u64(Io.arg(1))", str(start)))
+            source.write_text(program.replace(START, str(start)))
             code, rust = self.invoke([self.options.axiom, "run", str(source)], 20)
             if code is None or "Tier 0 S" in rust or rust.startswith("error"):
                 self.stats["Rust refuses: " + re.sub(r"'.*\d: ", "", " ".join(rust.split("\n")[:5]))[:200]] += 1
@@ -1222,7 +1253,7 @@ class Case:
         count = rng.choice([0, 0, 1, 1, 2])
         if small:
             create = rng.choice(
-                [make.vectors] * 3 + [make.loop_only, make.taken_vector, make.error, make.signed, make.range_only]
+                [make.vectors] * 3 + [make.rows, make.rows] + [make.loop_only, make.taken_vector, make.error, make.signed, make.range_only]
             )
             count = int(create in (make.taken_vector, make.error) or (create == make.vectors and rng.random() < 0.3))
         functions = []
@@ -1307,7 +1338,7 @@ class Case:
         compare = ["==", "!=", "<", "<=", ">", ">="]
         if vectors and vectors[0][1] and fn.ret == "U" and rng.random() < 0.5:
             name = vectors[0][0]
-            now = rng.choice([f"{name}.len()", f"{name}.get(0)", f"{name}.get(1)"])
+            now = rng.choice([f"{name}.len()", element(name, 0), element(name, 1)])
             other = rng.choice(["r", "r", *inputs, f"old({now})"])
             return f"{now} {rng.choice(['==', '==', *compare])} {other}"
         if vectors and rng.random() < (0.7 if fn.small else 0.3):
@@ -1428,8 +1459,7 @@ class Case:
     def attack(self, before, fn, call, result):
         rng = self.rng
         _, args, cells = call
-        # The guard of the second kind needs `||`, which a function with a state cannot have.
-        for exact in (True,) if fn.ret in "GX" else (True, False):
+        for exact in (True, False):
             requires = []
             for (name, ty, _), value in zip(fn.params, args):
                 requires += restrict(rng, name, ty, value, exact)
@@ -1554,7 +1584,7 @@ class Case:
                 found += [(f"old(T[{name}].{c})", cells[2 * value + at]) for at, c in enumerate("an")]
             if taken:
                 found.append((f"old({name}.len())", len(value)))
-                found += [(f"old({name}.get({i}))", item) for i, item in enumerate(value)]
+                found += [(f"old({element(name, i)})", item) for i, item in enumerate(value)]
         return found
 
     def unlike(self, fn, args, cells):
@@ -1565,10 +1595,10 @@ class Case:
             if not taken and ty != "K":
                 facts += restrict(rng, name, ty, value, True)
         for old, value in self.entry_values(fn, args, cells):
-            if ".get(" in old:
+            if is_element(old):
                 continue
             facts.append(f"{old} == {value}")
-        gets = [f"{o} == {v}" for o, v in self.entry_values(fn, args, cells) if ".get(" in o]
+        gets = [f"{o} == {v}" for o, v in self.entry_values(fn, args, cells) if is_element(o)]
         return f"!({' && '.join(f'({f})' for f in facts + gets)}) || " if facts + gets else ""
 
     def claim(self, before, fn, requires, ensures, reason, holds):

@@ -106,10 +106,14 @@ pub(crate) fn pass_thread() -> std::thread::Builder {
 mod fixes;
 pub use fixes::QuickFix;
 pub(crate) use fixes::syntax_fix;
+mod spellings;
+pub use spellings::Spelling;
+pub(crate) use spellings::parse_with_spellings;
 
 struct Parser {
     arrays: BTreeMap<usize, Span>,
     grouping: Option<fixes::Grouping>,
+    spellings: Vec<spellings::Note>,
     /// Original source positions indexed by decoded character, including the closing quote.
     format_positions: BTreeMap<usize, Vec<Span>>,
     tokens: Vec<Token>,
@@ -174,9 +178,11 @@ impl Parser {
         })?;
         let mut format_positions = BTreeMap::new();
         let mut prefix = None;
+        let mut spellings = Vec::new();
         for token in &mut tokens {
             let local = token.span;
             token.span = locate(local);
+            spellings.extend(Self::number_spelling(token, &src[local.start..local.end]));
             if let TokenKind::Str(text) = &token.kind
                 && prefix == Some(local.start)
                 && text.contains(['{', '}'])
@@ -225,6 +231,7 @@ impl Parser {
             depth: 0,
             height: 0,
             grouping: None,
+            spellings,
             split_tokens: Vec::new(),
             first_made_up,
             next_made_up: first_made_up,
@@ -386,9 +393,11 @@ impl Parser {
     /// Failed lookahead must also undo nested splits of `>>` and `>=`.
     fn speculate<T>(&mut self, parse: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
         let (pos, height, splits) = (self.pos, self.height, self.split_tokens.len());
+        let spellings = self.spellings.len();
         let result = parse(self);
         if result.is_none() {
             self.pos = pos;
+            self.spellings.truncate(spellings);
             self.height = height;
             for (at, original) in self.split_tokens.drain(splits..).rev() {
                 self.tokens[at] = original;

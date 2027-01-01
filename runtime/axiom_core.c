@@ -191,6 +191,10 @@ static _Noreturn void ax_index_fault(const char* access, uint64_t index, uint64_
              (unsigned long long)index, (unsigned long long)len);
 }
 
+_Noreturn void axiom_str_index_fault(uint64_t index, uint64_t len) {
+    ax_index_fault("str", index, len);
+}
+
 _Noreturn void axiom_fault(int fault) {
     switch (fault) {
     case 1: ax_fault(101, "arithmetic overflow");
@@ -915,7 +919,8 @@ static inline int ax_is_ascii_space(unsigned char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
 }
 
-uint64_t axiom_str_to_u64(const char* s) {
+// 1 and the number, or 0 if the whole text is not a number that fits in u64.
+uint64_t axiom_str_parse_u64(const char* s, uint64_t* number) {
     if (!s) return 0;
     const unsigned char* p = (const unsigned char*)s;
     const unsigned char* end = p + ax_str_size(s);
@@ -930,7 +935,15 @@ uint64_t axiom_str_to_u64(const char* s) {
         p++;
     }
     while (ax_is_ascii_space(*p)) p++;
-    return p == end ? acc : 0;
+    if (p != end) return 0;
+    *number = acc;
+    return 1;
+}
+
+uint64_t axiom_str_to_u64(const char* s) {
+    uint64_t number = 0;
+    axiom_str_parse_u64(s, &number);
+    return number;
 }
 
 // === Wave 11 Arena-Aware Mutable String Builder (`StrBuf`) ===

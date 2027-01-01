@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Check that proof_fuzz.py finds known errors in the prover and the backend.
+"""Check that proof_fuzz.py and ownership_fuzz.py find known errors in the bootstrap compiler.
 
-Each mutant is a copy of the bootstrap compiler with one error that makes a false proof or wrong
-code possible. The fuzzer has to find something in every one of them. A mutant that survives
-shows a blind spot of the fuzzer, so that no finding for the real compiler is no evidence there.
+Each mutant is a copy of the compiler with one error that makes a false proof, wrong code or a
+wrong release possible. The fuzzer of its group has to find something in every one of them. A mutant that survives
+shows a blind spot of that fuzzer, so that no finding for the real compiler is no evidence there.
 
     python3 bench/selfhost/proof_mutants.py target/debug/axiom target/bootstrap/axiomc
 
@@ -11,7 +11,7 @@ The compiler without an error then runs the same cases and must have no finding.
 
 Exit code 1 means that a mutant survived. Exit code 2 means that a mutant could not be made: its
 snippet is not in the function exactly once or the result does not compile. Then adapt MUTANTS.
-It also means that the compiler without an error has a finding.
+It also means that no program of a mutant ran, or that the compiler without an error has a finding.
 """
 
 import argparse
@@ -25,8 +25,32 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PROVER, CHECKER, LLVM = "boot_prover.ax", "boot_checker.ax", "boot_llvm.ax"
 
+
+
+def stale(version, test):
+    """The places with this property have their present value and not the one of this version."""
+    return (
+        PROVER, "smt_rebind", "smt_slot(version, cur);",
+        f"if Str.byte_at(version, 0) == {ord(version)} && AstNodes[ListItems[cur].node_id].{test} "
+        "{ smt_place(ListItems[cur].node_id); } else { smt_slot(version, cur); }",
+    )
+
+
 # name: (file, function, snippet of it, replacement)
-MUTANTS = {
+OWNERSHIP = {
+    "use-after-move": (CHECKER, "take_variable", "SymTab[sy].open = 0;",
+        "if is_state_type(SymTab[sy].ty) { SymTab[sy].open = 0; }"),
+    "move-on-one-path": (CHECKER, "merge_paths", "if SymTab[sy].open < other {", "if SymTab[sy].open > other {"),
+    "move-in-loop": (CHECKER, "enter_loop", "if SymTab[sy].open > 4 {", "if SymTab[sy].open > 5 {"),
+    "change-while-held": (CHECKER, "use_variable", "if strength > SymTab[sy].open {", "if strength > SymTab[sy].open + 4 {"),
+    "move-of-borrowed": (CHECKER, "check_transfer", "< Fns[State[0].fn_id].param_count &&", "< 0 &&"),
+    "no-release": (LLVM, "emit_cleanup", "if entry == 2 {", "if entry == 9 {"),
+    "no-release-at-break": (LLVM, "emit_cleanup", "if entry == 2 {", "if entry == 2 && jump != 160 {"),
+    "no-release-at-continue": (LLVM, "emit_cleanup", "if entry == 2 {", "if entry == 2 && jump != 161 {"),
+    "no-bytes-release": (LLVM, "emit_vector_drop", "axiom_vec_u8_drop(ptr ", "axiom_vec_drop(ptr "),
+    "no-destructor": (LLVM, "emit_cleanup", "if entry == 3 {", "if entry == 9 {"),
+}
+PROOFS = {
     # Arithmetic, definedness and control flow
     "sum-too-large": (PROVER, "smt_in_range", '" 18446744073709551615)"', '" 18446744073709551616)"'),
     "signed-too-large": (PROVER, "smt_in_range", '" 9223372036854775807)"', '" 9223372036854775809)"'),
@@ -42,15 +66,17 @@ MUTANTS = {
     "requires-of-call": (PROVER, "smt_contract", "smt_conditions(Fns[fi].req_head);", 'Out.str("true");'),
     "taken-argument": (PROVER, "smt_contract", 'smt_slot(" m", value);', 'Out.str(" "); smt_term(value);'),
     # Entry values
-    "old-vector": (PROVER, "smt_old_open", '" o"', '" s"'),
+    "old-vector": stale("o", "kind == 2"),
+    "old-column": stale("o", "kind == 8"),
     # Loops
     "invariant-at-entry": (PROVER, "vc_loop", "    smt_invariants(nid);", '    if probed() == 0 { Out.str("true"); } else { smt_invariants(nid); }'),
     "invariant-at-end": (PROVER, "vc_loop_end", "        smt_invariants(nid);", '        if probed() == 0 { Out.str("true"); } else { smt_invariants(nid); }'),
-    "loop-keeps-variable": (CHECKER, "loop_writes", "if slot < outer_slots", "if slot + 1 < outer_slots"),
-    "loop-keeps-set": (CHECKER, "loop_writes", "if k == 11 || k == 253 || k == 254", "if k == 11 || k == 254"),
-    "loop-keeps-push": (CHECKER, "loop_writes", "if k == 11 || k == 253 || k == 254", "if k == 11 || k == 253"),
+    "loop-keeps-variable": (PROVER, "written_place", "if k == 11 {", "if k == 9999 {"),
+    "loop-keeps-set": (PROVER, "written_place", "if k == 253 || k == 254 {", "if k == 254 {"),
+    "loop-keeps-push": (PROVER, "written_place", "if k == 253 || k == 254 {", "if k == 253 {"),
+    "loop-keeps-column": stale("h", "kind == 8"),
     # Vectors, their elements and counts
-    "push-length": (PROVER, "vc_push", '" 1) (store', '" 0) (store'),
+    "push-length": (PROVER, "smt_new_value", '" 1)"', '" 0)"'),
     "new-vector-length": (PROVER, "smt_term", '"(mkvec 0 blank)"', '"(mkvec 1 blank)"'),
     "contradictory-elements": (PROVER, "smt_vec_sort", "(vdata v) i) 18446744073709551615)", "(vdata v) i) 9)"),
     "count-range": (PROVER, "smt_count_functions", "(<= 0 x len) x 0)", "(< 0 x len) x 0)"),
@@ -62,6 +88,7 @@ MUTANTS = {
     "signed-range": (LLVM, "emit_for", "icmp slt i64", "icmp ult i64"),
     "range-end": (LLVM, "emit_for", "icmp ult i64", "icmp ule i64"),
 }
+MUTANTS = {**PROOFS, **OWNERSHIP}
 
 
 def replace_in_function(source, function, snippet, replacement):
@@ -100,11 +127,11 @@ def build(compiler, folder, objects, mutant):
     return "does not link: " + linked.stderr[-300:] if linked.returncode != 0 else None
 
 
-def fuzz(axiom, compiler, seed, keep, *limit):
+def fuzz(script, axiom, compiler, seed, keep, *limit):
     """The output of the fuzzer, or None if it failed."""
     done = subprocess.run(
         [
-            sys.executable, str(ROOT / "bench/selfhost/proof_fuzz.py"), axiom, str(compiler),
+            sys.executable, str(ROOT / f"bench/selfhost/{script}"), axiom, str(compiler),
             "--seed", str(seed), "--first", "--keep", str(keep), *limit,
         ],
         capture_output=True, text=True,
@@ -141,7 +168,7 @@ def main():
                 ["clang", "-O1", "-ffunction-sections", "-fdata-sections", "-c", f"runtime/{unit}.c", "-o", objects[-1]],
                 cwd=ROOT, check=True,
             )
-        names, last = options.names or list(MUTANTS), -1
+        names, last = options.names or list(MUTANTS), {}
         for name in names:
             folder = Path(work) / name
             problem = build(stage1, folder, objects, MUTANTS[name])
@@ -152,23 +179,28 @@ def main():
             if options.build_only:
                 print(f"built     {name}", flush=True)
                 continue
-            lines = fuzz(axiom, folder / "axiomc", options.seed, folder / "findings", "--seconds", str(options.seconds))
+            script = "ownership_fuzz.py" if name in OWNERSHIP else "proof_fuzz.py"
+            lines = fuzz(script, axiom, folder / "axiomc", options.seed, folder / "findings", "--seconds", str(options.seconds))
             found = re.match(r"([a-z-]+): case (\d+)", lines[0]) if lines else None
             if lines is None:
                 broken.append(name)
                 print(f"BROKEN    {name}: the fuzzer failed", flush=True)
+            elif found is None and not any(re.search(r"\d (programs|accepted by both)$", line) for line in lines):
+                # Such a mutant hides its error, for example with a refusal of the common declarations.
+                broken.append(name)
+                print(f"BROKEN    {name}: no program ran", flush=True)
             elif found is None:
                 survived.append(name)
                 print(f"SURVIVED  {name}: {lines[-1]}", flush=True)
             else:
-                last = max(last, int(found.group(2)))
+                last[script] = max(last.get(script, 0), int(found.group(2)) + 1)
                 print(f"found     {name}: {found.group(1)} in case {found.group(2)}", flush=True)
             shutil.rmtree(folder)
-        if last >= 0:
-            lines = fuzz(axiom, stage1, options.seed, Path(work) / "control", "--count", str(last + 1))
-            if lines is None or not lines[-1].startswith(f"{last + 1} cases, 0 findings"):
-                broken.append("control")
-                print(f"BROKEN    the compiler without an error: {lines[0] if lines else 'the fuzzer failed'}")
+        for script, count in last.items():
+            lines = fuzz(script, axiom, stage1, options.seed, Path(work) / "control", "--count", str(count))
+            if lines is None or not lines[-1].startswith(f"{count} cases, 0 findings"):
+                broken.append(script)
+                print(f"BROKEN    {script} with the compiler without an error: {lines[0] if lines else 'it failed'}")
     print(f"{len(names)} mutants, {len(survived)} survived, {len(broken)} could not be tested")
     return 2 if broken else 1 if survived else 0
 
