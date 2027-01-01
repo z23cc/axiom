@@ -66,9 +66,20 @@ the postcondition. In `examples/proof_views.ax`, three functions are proved.
 Strict verification can use consecutive immutable literal bindings before a call.
 The executable retains its precondition checks and returns 16.
 
-For annotated loops the verifier checks the invariant on entry, after a
-loop iteration and at exit against the remaining proof obligations.
-This establishes partial correctness. It does not prove termination.
+A `while` loop can have `invariant` clauses and one `decreases` measure of type
+`u64` or `i64`. The verifier proves that the measure stays nonnegative and gets
+smaller in each iteration. It has no effect when the program runs. A loop with
+only an `invariant` is proved partially correct, without termination.
+
+For a loop without an `invariant` the verifier guesses candidates from the
+condition, the first values of the variables, the branches and the
+postcondition. It keeps those that Z3 proves on entry and after each iteration,
+and checks them again in the proof of the function. It also has to prove that
+such a loop ends. This covers binary searches, linear scans and simple sums,
+including `examples/partition`, `examples/index_lookup/search.ax` and
+`examples/verification/auto_invariant_loop.ax`. An adjacent order in a
+precondition extends to all pairs by an induction that Z3 checks. Loops with
+`break` or `continue` and functions that change or return vectors have no proof.
 The inductive sum example must return 5050.
 
 The LLVM backend accepts named `Vec<u64>` values and vector literals as read-only borrows
