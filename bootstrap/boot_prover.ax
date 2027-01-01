@@ -508,6 +508,13 @@ fn accessed_table(nid: u64) -> u64
     0
 }
 
+// Opens what `old` reads: the table columns and the vectors at the start of the function.
+fn smt_entry(nid: u64) -> u64
+    uses { AstNodes, ListItems, Out }
+{
+    smt_old(nid) + smt_old_open(nid)
+}
+
 // In `old`, the current names stand for the columns at the start. Returns the open parentheses.
 fn smt_old(nid: u64) -> u64
     uses { AstNodes, Out }
@@ -587,7 +594,7 @@ fn smt_term(nid: u64)
         smt_term(AstNodes[nid].c);
         Out.str(") 18446744073709551616)");
     } else if k == 200 {
-        let opened = smt_old(nid);
+        let opened = smt_entry(nid);
         smt_term(AstNodes[nid].a);
         close_parens(opened);
     } else if k == 41 || k == 125 {
@@ -641,10 +648,6 @@ fn smt_term(nid: u64)
         }
         smt_term(inner);
         Out.str(")");
-    } else if k == 200 {
-        let opened = smt_old_open(nid);
-        smt_term(AstNodes[nid].a);
-        close_parens(opened);
     } else if k == 250 {
         smt_term(AstNodes[nid].a);
     } else if k == 2 || k == 123 || k == 124 {
@@ -923,7 +926,7 @@ fn vc_open(nid: u64, guard: u64) -> u64
         // Only the operand sees the entry values, not the guard or the text that follows.
         Out.str("(and ");
         smt_guard(guard);
-        let rebound = smt_old_open(nid);
+        let rebound = smt_entry(nid);
         let inside = vc_open(AstNodes[nid].a, 0);
         Out.str("true");
         close_parens(inside + rebound + 1);
@@ -961,17 +964,6 @@ fn vc_open(nid: u64, guard: u64) -> u64
         let opened = vc_open(AstNodes[nid].b, guard);
         smt_row_exists(nid, guard);
         return opened + 1;
-    }
-    if k == 200 {
-        // The guards hold for the current columns, and only the operand reads the first ones.
-        Out.str("(and ");
-        smt_guard(guard);
-        let scope = smt_old(nid);
-        let inside = vc_open(AstNodes[nid].a, 0);
-        Out.str("true");
-        close_parens(inside + scope + 1);
-        Out.str(" ");
-        return 1;
     }
     if k == 101 || k == 113 {
         let index = vec_index(nid);
