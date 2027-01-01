@@ -459,7 +459,7 @@ fn sort_problem(ty: u64) -> str
     if unsupported_proof_struct(ty) {
         return ": struct contracts require only u64 fields";
     }
-    if is_container(ty) {
+    if is_container(ty) && ty != 5 {
         return ": the self-hosted prover cannot use containers";
     }
     ""

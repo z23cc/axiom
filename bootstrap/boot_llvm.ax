@@ -1030,6 +1030,9 @@ fn emit_struct_literal(nid: u64) -> u64
     while cur != 0 {
         let init = ListItems[cur].node_id;
         let value = emit_expr(AstNodes[init].a);
+        if owns_vector(AstNodes[init].a) || moves_vector(AstNodes[init].a) {
+            push_temp_vector(value, AstNodes[AstNodes[init].a].ty);
+        }
         let t = new_tmp();
         Out.str("insertvalue ");
         emit_value_type(AstNodes[nid].ty);
@@ -1488,7 +1491,7 @@ fn emit_expr(nid: u64) -> u64
     if k == 250 {
         return emit_expr(AstNodes[nid].a);
     }
-    if k == 124 && AstNodes[nid].ty == 5 {
+    if k == 124 && is_container(AstNodes[nid].ty) {
         return emit_vector_move(nid);
     }
     if k == 2 || k == 124 || k == 251 || (k == 123 && !is_struct_type(AstNodes[nid].c)) {
@@ -1627,9 +1630,7 @@ fn emit_expr(nid: u64) -> u64
         return emit_method_call(nid);
     }
     if k == 180 {
-        let buffer = emit_runtime_call(AstNodes[nid].e, 0, emit_args(AstNodes[nid].b));
-        push_temp_vector(buffer, AstNodes[nid].ty);
-        return buffer;
+        return emit_runtime_call(AstNodes[nid].e, 0, emit_args(AstNodes[nid].b));
     }
     if k == 181 {
         borrow_texts(AstNodes[nid].b, AstNodes[nid].e);
@@ -1697,14 +1698,14 @@ fn emit_if(nid: u64, live: u64) -> bool
     false
 }
 
-// An argument that the callee drops.
+// A container that gets another owner.
 fn moves_vector(nid: u64) -> bool
     uses { AstNodes }
 {
-    AstNodes[nid].ty == 5 && (AstNodes[nid].kind == 124 || AstNodes[nid].kind == 250)
+    is_container(AstNodes[nid].ty) && (AstNodes[nid].kind == 124 || AstNodes[nid].kind == 250)
 }
 
-// The slot of a moved vector holds a null handle, which its later drop ignores.
+// The slot of a moved container holds a null handle, which its later drop ignores.
 // This covers a move on only some of the paths to the drop.
 fn emit_vector_move(nid: u64) -> u64
     uses { State, AstNodes, Out }
@@ -1889,10 +1890,10 @@ fn emit_block(blk: u64, outer: u64) -> bool
                 && owns_buffer(AstNodes[rhs].ty) {
                 push_owned_fields(value, AstNodes[rhs].ty);
             }
-            // The containers in a literal stay on the stack until this block ends.
+            // The containers in a struct stay on the stack until this block ends.
             live = CallTmps[0].next;
             if owns_vector(rhs) {
-                live = push_cleanup(2, AstNodes[nid].e, 5, live);
+                live = push_cleanup(2, AstNodes[nid].e, AstNodes[rhs].ty, live);
             }
             if k == 10 && owns_resource(AstNodes[rhs].ty) {
                 live = push_cleanup(3, AstNodes[nid].e, AstNodes[rhs].ty, live);
@@ -1936,11 +1937,7 @@ fn emit_block(blk: u64, outer: u64) -> bool
             let cell = emit_cell(AstNodes[nid].e, AstNodes[nid].f, key);
             if AstNodes[nid].a != 50 {
                 let before = emit_cast("load i64, ptr ", cell, "\n");
-                let mut op = AstNodes[nid].a - 11;
-                if AstNodes[nid].a == 55 {
-                    op = 72;
-                }
-                value = emit_arith(op, before, value, AstNodes[nid].ty == 7);
+                value = emit_arith(compound_operator(AstNodes[nid].a), before, value, AstNodes[nid].ty == 7);
             }
             Out.str("  store i64 ");
             emit_tmp(value);

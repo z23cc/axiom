@@ -322,7 +322,7 @@ fn check_expr_type(nid: u64, want: u64)
     if (is_option_type(want) && (k == 150 || k == 151 || k == 25))
         || (is_result_type(want) && (k == 190 || k == 191 || k == 25))
         || (k == 25 && (want == 2 || want == 3 || want == 7))
-        || k == 152 || k == 193 || k == 210 {
+        || (k == 21 && want == 10) || k == 152 || k == 193 || k == 210 {
         AstNodes[nid].ty = want;
     }
     let got = check_expr(nid);
@@ -442,12 +442,12 @@ fn check_effect_name(tok: u64, name: u64)
     refuse_name(tok, "", " needs an effect that the function does not declare in `uses`");
 }
 
-// A literal, Vec.new() and a call give a new vector. A named vector keeps its owner.
+// A literal, a constructor and a call give a new container. A named one keeps its owner.
 fn owns_vector(nid: u64) -> bool
     uses { AstNodes }
 {
     let k = AstNodes[nid].kind;
-    k == 21 || (AstNodes[nid].ty == 5 && (k == 4 || (k == 7 && AstNodes[nid].d == 1)))
+    is_container(AstNodes[nid].ty) && (k == 21 || k == 180 || k == 4 || (k == 7 && AstNodes[nid].d == 1))
 }
 
 // ----------------------------------------------------------------------------
@@ -472,8 +472,8 @@ fn use_variable(tok: u64, sy: u64, strength: u64)
     if (strength == 3 || strength == 4) && SymTab[sy].is_mut == 0 {
         refuse_name(tok, "Stage-1 MVS Error: cannot mutate immutable binding ", "");
     }
-    if strength >= 3 && SymTab[sy].ty == 5 && SymTab[sy].arenas < State[0].arenas {
-        refuse_name(tok, "", " is from outside of the `arena` that changes it, which is not in the self-hosted subset");
+    if strength == 5 && is_container(SymTab[sy].ty) && SymTab[sy].arenas < State[0].arenas {
+        refuse_name(tok, "", " is from outside of the `arena` that moves it, which is not in the self-hosted subset");
     }
     State[0].use_count += 1;
     SymTab[sy].last_use = State[0].use_count;
@@ -668,7 +668,7 @@ fn check_place(nid: u64, ty: u64, place: u64)
         refuse_name(tok, "cannot copy typestate variable ", "");
     }
     let vector = ty == 5;
-    let container = owns_buffer(ty);
+    let container = !vector && owns_buffer(ty);
     if !vector && !container && !owns_resource(ty) {
         return;
     }
@@ -680,6 +680,12 @@ fn check_place(nid: u64, ty: u64, place: u64)
             return;
         }
     }
+    if k == 2 && place == 5 && is_container(ty) {
+        // The struct is the new owner.
+        take_variable(tok, sym_lookup(tok) - 1);
+        AstNodes[nid].kind = 124;
+        return;
+    }
     // The owner of a struct lends its containers to a method, or to a function of std_bytes.
     if k == 43 && place == 3 {
         return;
@@ -688,7 +694,7 @@ fn check_place(nid: u64, ty: u64, place: u64)
     if new && place == 4 && container {
         refuse(tok, "a new container needs a `let` in the self-hosted subset, and this statement drops it");
     }
-    if new && (place == 1 || place == 2 || place == 4 || (place == 3 && vector) || (place == 5 && k == 180)) {
+    if new && (place == 1 || place == 2 || place == 4 || (place == 3 && vector) || (place == 5 && (vector || k == 180))) {
         return;
     }
     if new {
@@ -1115,18 +1121,18 @@ fn check_impl_call(nid: u64, ty: u64, sy1: u64) -> u64
 
 // The prover has a meaning for these methods of a Vec<u64>, but not for those of a Map.
 fn mark_vector_method(nid: u64)
-    uses { State, Tokens, AstNodes }
+    uses { Methods, AstNodes }
 {
-    let meth = AstNodes[nid].a;
-    if tok_is(meth, "len") {
+    let meth = Methods[AstNodes[nid].e].name;
+    if same_text(meth, "len") {
         AstNodes[nid].kind = 100;
-    } else if tok_is(meth, "get") {
+    } else if same_text(meth, "get") {
         AstNodes[nid].kind = 101;
-    } else if tok_is(meth, "contains") {
+    } else if same_text(meth, "contains") {
         AstNodes[nid].kind = 112;
-    } else if tok_is(meth, "set") {
+    } else if same_text(meth, "set") {
         AstNodes[nid].kind = 253;
-    } else if tok_is(meth, "push") {
+    } else if same_text(meth, "push") {
         AstNodes[nid].kind = 254;
     }
 }
@@ -1164,7 +1170,7 @@ fn check_lent_method(nid: u64, sy: u64, ty: u64) -> u64
         AstNodes[text].ty = 4;
         return check_text_method(nid, text);
     }
-    if ty == 5 || is_container(ty) {
+    if is_container(ty) {
         AstNodes[nid].d = 2;
         let ret = check_container_method(nid, sy, ty);
         if ty == 5 {
@@ -1968,7 +1974,7 @@ fn check_state_match(nid: u64)
 }
 
 fn is_container(ty: u64) -> bool {
-    ty == 10 || (ty >= 13 && ty <= 16)
+    ty == 5 || ty == 10 || (ty >= 14 && ty <= 16)
 }
 
 // A container, or a value with one inside. A named variable never gives it away or lends it.
@@ -1993,28 +1999,71 @@ fn owns_buffer(ty: u64) -> bool
     is_container(ty) || (is_struct_type(ty) && AstNodes[struct_def(ty)].d >= 2)
 }
 
-// The receiver in Methods.
-fn container_name(ty: u64) -> str
-    uses { Types }
-{
-    if ty == 13 {
-        return "Vec";
-    }
-    type_name(ty)
-}
-
 fn check_container_method(nid: u64, sy: u64, ty: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     let name = AstNodes[nid].a;
-    let row = find_method(nid, container_name(ty), true);
-    if Methods[row].receiver == 2 {
-        use_variable(AstNodes[nid].tok, sy, 3);
-    }
+    let row = find_method(nid, type_name(ty), true);
     if Str.byte_at(Methods[row].name, 0) == 95 && !library_module(Tokens[name].module_id) {
         refuse_name(name, "method ", " is private to the standard library");
     }
+    check_container_row(nid, sy, row)
+}
+
+fn check_container_row(nid: u64, sy: u64, row: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    if Methods[row].receiver == 2 {
+        use_variable(AstNodes[nid].tok, sy, 3);
+    }
     check_builtin(nid, row)
+}
+
+// Gives an index the form of a `get`, or an assignment to an element that of a `set`.
+fn check_element(nid: u64, method: str) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[nid].tok;
+    let field = AstNodes[nid].d;
+    if State[0].pure_ctx != 0 {
+        refuse(tok, "only an element of a Vec<u64> variable is supported in a contract or range query");
+    }
+    let sy1 = sym_lookup(tok);
+    if sy1 == 0 {
+        refuse_name(tok, "undefined variable ", "");
+    }
+    let sy = sy1 - 1;
+    let mut ty = SymTab[sy].ty;
+    if field != 0 {
+        ty = check_expr_at(field, 3);
+    }
+    let mut row: u64 = 0;
+    while row < Methods.len() && !(same_text(Methods[row].recv, type_name(ty)) && same_text(Methods[row].name, method)) {
+        row += 1;
+    }
+    if row == Methods.len() {
+        refuse_name(tok, "", " has no elements to index");
+    }
+    let args = append_item(0, AstNodes[nid].b);
+    if same_text(method, "set") {
+        let _value = append_item(args, AstNodes[nid].c);
+    }
+    AstNodes[nid].b = args;
+    AstNodes[nid].c = list_len(args);
+    AstNodes[nid].kind = 181;
+    if field == 0 {
+        AstNodes[nid].kind = 7;
+        AstNodes[nid].d = 2;
+        AstNodes[nid].f = SymTab[sy].slot;
+        use_variable(tok, sy, 1);
+    }
+    let held = hold(0, sy, 4);
+    let ret = check_container_row(nid, sy, row);
+    give_back(held);
+    if field == 0 && ty == 5 {
+        mark_vector_method(nid);
+    }
+    ret
 }
 
 // A struct with an `impl Drop`.
@@ -2477,7 +2526,7 @@ fn expr_type(nid: u64) -> u64
     }
     if k == 180 {
         let ty = AstNodes[nid].f;
-        let _type = check_builtin(nid, find_method(nid, container_name(ty), false));
+        let _type = check_builtin(nid, find_method(nid, type_name(ty), false));
         return ty;
     }
     if k == 181 {
@@ -2485,6 +2534,12 @@ fn expr_type(nid: u64) -> u64
     }
     if k == 222 {
         return check_value_method(nid);
+    }
+    if k == 223 {
+        return check_element(nid, "set");
+    }
+    if k == 22 && (AstNodes[nid].d != 0 || (sym_lookup(tok) != 0 && SymTab[sym_lookup(tok) - 1].ty != 5)) {
+        return check_element(nid, "get");
     }
     if k == 8 {
         return check_column(nid, AstNodes[nid].a);
@@ -2536,6 +2591,19 @@ fn expr_type(nid: u64) -> u64
         }
         let fi = fi1 - 1;
         return check_call(nid, tok, fi, AstNodes[nid].b, AstNodes[nid].c, Fns[fi].param_head, Fns[fi].param_count);
+    }
+    if k == 21 && AstNodes[nid].b == 0 {
+        // The same as the constructor of the type that `check_expr_type` wants.
+        AstNodes[nid].kind = 7;
+        AstNodes[nid].d = 1;
+        AstNodes[nid].e = row_of_symbol("axiom_vec_new");
+        if AstNodes[nid].ty != 10 {
+            return 5;
+        }
+        AstNodes[nid].kind = 180;
+        AstNodes[nid].e = row_of_symbol("axiom_vec_u8_new");
+        AstNodes[nid].f = 10;
+        return 10;
     }
     if k == 21 {
         let mut cur = AstNodes[nid].b;
@@ -2692,7 +2760,6 @@ fn expr_type(nid: u64) -> u64
         return ty;
     }
     if k == 22 {
-        check_type(tok, SymTab[sy].ty, 5);
         AstNodes[nid].kind = 113;
         let held = hold(0, sy, 4);
         check_expr_type(AstNodes[nid].b, 2);
@@ -2801,6 +2868,10 @@ fn check_let(nid: u64)
     let mut ty: u64 = 0;
     if annotation == 0 {
         ty = check_expr_at(value, 1);
+    } else if AstNodes[nid].d != 0 {
+        ty = AstNodes[nid].d;
+        State[0].place = 1;
+        check_expr_type(value, ty);
     } else {
         let fi = State[0].fn_id;
         let def = Fns[fi].generic_def;
@@ -2859,7 +2930,7 @@ fn check_assignment(nid: u64)
     let value = AstNodes[nid].c;
     let op = Tokens[AstNodes[value].tok].kind;
     let mut limit: u64 = 4;
-    if op >= 51 && op <= 55 {
+    if op >= 51 && op <= 58 {
         limit = 2;
     }
     let held = hold(0, sy, limit);

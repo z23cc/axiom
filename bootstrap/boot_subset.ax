@@ -74,6 +74,9 @@ fn build_symbols()
     uses { Symbols }
 {
     symbol("+%=", 55);
+    symbol(">>=", 58);
+    symbol("&=", 56);
+    symbol("^=", 57);
     symbol("..=", 98);
     symbol("->", 37);
     symbol("==", 60);
@@ -122,9 +125,8 @@ fn build_symbols()
 
 // Type codes: 1 no value, 2 u64, 3 bool, 4 str, 5 Vec, 7 i64, 8 the bound type in a generic signature.
 // 9 is a read-only fn(u64) -> u64 parameter.
-// 10 and 13..16 are containers with one owner: Vec<u8>, Vec<u64>, Map<str, u64>, StrBuf and Map<u64, u64>.
-// 5 is the Vec<u64> of variables, parameters and results, which a call can move. 13 is the
-// one of a field or of `Vec<u64>.new()`, which stays with its `let`.
+// 5, 10 and 14..16 are containers with one owner: Vec<u64>, Vec<u8>, Map<str, u64>, StrBuf and
+// Map<u64, u64>. A call can move a Vec<u64>. The others stay with their `let`.
 // 18 is Secret<owner, str>, the type of a column. Only secret(...) makes one, directly for a write.
 // 17 is Ptr, an opaque address from foreign code. It can be stored and passed on, nothing else.
 // 2^60 is HttpHandler, a parameter for a named fn(str, str) -> str.
@@ -263,9 +265,10 @@ fn build_methods()
 //      f=1 if the prover has shown that the order of neighbors is one of all pairs
 //  113 Vec parameter index: same fields as 22
 //    8 column a=name token b=key e=table f=position of the column
-//   21 vector b=items c=count                22 index b=index e=slot
+//   21 vector b=items c=count                22 index b=index e=slot d=0|field access f=the bracket
 //   25 if expression a=condition b=then value c=else value
-//   10 let a=mut b=type token c=value e=slot 11 assignment a=variable or field c=value e=slot
+//   10 let a=mut b=type token c=value d=type of a container e=slot
+//   11 assignment a=variable or field c=value e=slot
 //   12 return a=value|0                      13 if a=condition b=then c=else|0
 //   14 while a=condition b=body c=invariants d=places that it changes, for the prover e=first body node
 //      f=measure of `decreases`|0
@@ -315,7 +318,7 @@ fn build_methods()
 //  242 f-string: b=pieces
 //  243 match of states, fields as for 193. The checker turns it into 193 with the arms in order.
 //  244 @server { ... }: a=value b=first node inside
-//  124 is also a named Vec<u64> argument that moves to the callee: e=slot ty=5
+//  124 is also a named container that moves to a callee or into a new struct: e=slot ty=its type
 //  250 take of a new Vec<u64>: a=operand     251 `mut` argument: e=slot
 //  252 v.filter(|x| p).count() in a contract: a=method name b=first node of p c=p d=binder token e=its slot
 //      f=slot of v
@@ -331,6 +334,8 @@ fn build_methods()
 //  220 is_ok (d=1) or is_err (d=0) of a Result variable: c=its type e=slot
 //  221 unwrap_or of a Result variable: b=the other value c=its type e=slot
 //  222 method of any other expression d: fields as for 181. The checker turns it into 7 or 213.
+//  223 v[i] = x: b=index c=value d=0|field access e,f=the two `let` of `v[i] += x`, before this.
+//      The checker turns it into 7, 181 or 253.
 //  270 for loop: tok=variable a=start b=body c=end e=slot ty=u64|i64. The bounds are evaluated once.
 //  271 test: tok=`test` a=name token b=`test` c=next (head in AstNodes[0].f) d=module e=body
 //      Like a template, it is checked but never emitted.
@@ -395,6 +400,7 @@ fn build_constructs()
     construct(220, "a test of a Result", true, false, false, false);
     construct(221, "`unwrap_or`", true, false, false, false);
     construct(222, "a method of a value", true, false, false, false);
+    construct(223, "an assignment to an element", true, false, false, false);
     construct(60, "an enum", true, false, false, false);
     construct(61, "an enum variant", true, false, false, false);
     construct(210, "a `match`", true, false, false, false);
