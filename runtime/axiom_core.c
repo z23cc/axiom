@@ -3317,6 +3317,12 @@ uint64_t axiom_io_is_file(const char* path) {
     return path && stat(path, &info) == 0 && S_ISREG(info.st_mode);
 }
 
+// The one absolute path of a file or a folder, without links, `.` and `..`. Empty if there is none.
+const char* axiom_io_real_path(const char* path) {
+    char* real = path ? realpath(path, NULL) : NULL;
+    return real ? ax_str_made(real, strlen(real)) : "";
+}
+
 void* axiom_io_find_file(const char* path) {
     return ax_found_text(axiom_io_try_read_file(path));
 }

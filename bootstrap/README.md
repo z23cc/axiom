@@ -69,10 +69,12 @@ few that need a decision by hand are only a warning there, and this compiler sti
 them. `tests/old-syntax.sh` lists both groups.
 
 Imports search the importing file’s directory for `name.ax` and
-`name/mod.ax`. A local `axiom.toml` also enables the `src` directory and
-single-line relative path dependencies. Built-in modules use the checkout’s
-`src/stdlib` as a fallback. Run from the repository root. The loader compares
-paths literally and cannot distinguish empty files from missing files.
+`name/mod.ax`, as the Rust compiler does. The nearest `axiom.toml`, at most three
+directories up, adds its `src` directory, its own directory and its dependencies.
+A dependency is one line with a relative path to a directory or a file. The loader
+ignores `axiom.lock`. Built-in modules use the checkout’s `src/stdlib` as a
+fallback, so run from the repository root. Real paths identify files, so two
+spellings or links of one file are one module.
 
 The LLVM subset accepts pure, contract-free `fn(u64) -> u64` callbacks.
 A `Secret<label, u64>` parameter may only be read through an explicit

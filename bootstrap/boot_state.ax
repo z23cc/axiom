@@ -63,7 +63,9 @@ pub table LoadedMods {
     start: u64,
     head: u64,
     is_pure: bool,
-    path: str,
+    path: str, // only to find files and to name them in an error
+    key: str, // the real path, which no output may have
+    builtin: bool, // its file is the one in src/stdlib
     imports: str, // byte n is '1' if this module imports module n
     items: u64, // the name token of an item. The others follow in next_item.
 }

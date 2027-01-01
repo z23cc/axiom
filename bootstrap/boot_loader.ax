@@ -181,9 +181,10 @@ pub fn library_module(mi: u64) -> bool
     mi != 0 && builtin_module(Out.snapshot())
 }
 
-// The bootstrap manifest subset is one local directory dependency per line:
+// The bootstrap manifest subset is one local dependency per line, a directory or a file:
 // [dependencies]
 // name = { path = "../other" }
+// Another spelling that can name a dependency is refused, never skipped.
 fn horizontal_space(text: str, from: u64) -> u64 {
     let mut i = from;
     while text.byte_at_or(i, 0) == 32 || text.byte_at_or(i, 0) == 9 || text.byte_at_or(i, 0) == 13 {
@@ -214,21 +215,15 @@ fn dependency_path(dir: str, text: str, key: u64, end: u64, child: u64) -> str
     }
     let first = quote + 1;
     let mut i = first;
-    if text.slice_eq(i, i + 2, "./") { i += 2; }
-    while text.slice_eq(i, i + 3, "../") {
-        i += 3;
-    }
-    let mut part = i;
     while i < end && text.byte_at_or(i, 0) != 34 {
         let c = text.byte_at_or(i, 0);
-        if c == 47 && i > part {
-            part = i + 1;
-        } else if !is_ident_cont_byte(c) && c != 45 {
-            refuse_at(child, "expected a relative dependency directory");
+        // `-`, `.` and `/`
+        if (!is_ident_cont_byte(c) && (c < 45 || c > 47)) || (c == 47 && i == first) {
+            refuse_at(child, "expected a relative dependency path");
         }
         i += 1;
     }
-    if i == part || i == end {
+    if i == first || i == end {
         refuse_at(child, "invalid dependency path");
     }
     let tail = dependency_token(text, i + 1, "}", child);
@@ -238,13 +233,39 @@ fn dependency_path(dir: str, text: str, key: u64, end: u64, child: u64) -> str
     Out.reset();
     Out.str(dir);
     Out.slice(text, first, i - first);
-    Out.str("/");
     Out.snapshot()
 }
 
-fn dependency_dir(dir: str, text: str, name: str, child: u64) -> str
+fn is_quote(b: u64) -> bool { b == 34 || b == 39 }
+
+// Whether the section at `start` is `[dependencies]`. One for the dependency `name` alone is
+// outside the subset.
+fn dependency_section(text: str, start: u64, end: u64, name: str, child: u64) -> bool
     uses { State, LoadedMods, Io, Out, Console }
 {
+    let word = horizontal_space(text, start + 1);
+    let stop = skip_name(text, word);
+    let mut named = is_quote(text.byte_at_or(word, 0));
+    let deps = text.slice_eq(word, stop, "dependencies");
+    let after = horizontal_space(text, stop);
+    if deps && text.byte_at_or(after, 0) == 46 {
+        let key = horizontal_space(text, after + 1);
+        named = is_quote(text.byte_at_or(key, 0)) || text.slice_eq(key, skip_name(text, key), name);
+        if !named { return false; }
+    }
+    let tail = horizontal_space(text, after + 1);
+    let closed = text.byte_at_or(after, 0) == 93 && (tail >= end || text.byte_at_or(tail, 0) == 35);
+    if named || (deps && !closed) {
+        refuse_at(child, "this section of axiom.toml is outside the dependency manifest subset");
+    }
+    deps
+}
+
+// The path of the dependency `name` of the manifest `text` in `dir`, or an empty text.
+fn dependency_of(dir: str, text: str, name: str, child: u64) -> str
+    uses { State, LoadedMods, Io, Out, Console }
+{
+    let mut top = true;
     let mut deps = false;
     let mut root = "";
     let mut line: u64 = 0;
@@ -262,16 +283,14 @@ fn dependency_dir(dir: str, text: str, name: str, child: u64) -> str
             i += 1;
         }
         if b == 91 {
-            deps = text.slice_eq(start, start + 14, "[dependencies]");
-            if deps {
-                let tail = horizontal_space(text, start + 14);
-                if tail < end && text.byte_at_or(tail, 0) != 35 {
-                    refuse_at(child, "invalid dependency section");
-                }
-            }
-        } else if deps && start < end && b != 35 {
+            top = false;
+            deps = dependency_section(text, start, end, name, child);
+        } else if (top || deps) && start < end && b != 35 {
             let key = skip_name(text, start);
-            if text.slice_eq(start, key, name) {
+            if is_quote(b) || (top && text.slice_eq(start, key, "dependencies")) {
+                refuse_at(child, "this key of axiom.toml is outside the dependency manifest subset");
+            }
+            if deps && text.slice_eq(start, key, name) {
                 if root.len() > 0 {
                     refuse_at(child, "duplicate dependency in axiom.toml");
                 }
@@ -313,7 +332,7 @@ pub fn linked_module(mi: u64) -> bool
     let text = State[0].text;
     let at = LoadedMods[mi].name_start;
     let n = LoadedMods[mi].name_len;
-    LoadedMods[mi].path.slice_eq(0, 11, "src/stdlib/")
+    LoadedMods[mi].builtin
         && (text.slice_eq(at, at + n, "std_ffi") || text.slice_eq(at, at + n, "std_bytes")
             || text.slice_eq(at, at + n, "std_json") || text.slice_eq(at, at + n, "std_http")
             || text.slice_eq(at, at + n, "std_gguf") || text.slice_eq(at, at + n, "std_kv")
@@ -337,17 +356,45 @@ fn module_text(file: str) -> str {
 }
 
 extern fn axiom_io_is_file(path: str) -> u64;
+extern fn axiom_io_real_path(path: str) -> str;
+
+fn is_file(path: str) -> bool
+    uses { Ffi }
+{
+    sanitize(axiom_io_is_file(path)) != 0
+}
+
+// Empty if nothing is there.
+fn real_path(path: str) -> str
+    uses { Ffi }
+{
+    sanitize(axiom_io_real_path(path))
+}
 
 // The text of a file, or None if there is no such file. As in Stage-0, one that is there and
 // cannot be read is an error, so that no other file takes its place.
 fn read_if_file(path: str, pos: u64) -> Option<str>
     uses { State, LoadedMods, Io, Ffi, Out, Console }
 {
+    if !is_file(path) { return None; }
     let found = Io.read_file(path);
-    if found.is_none() && sanitize(axiom_io_is_file(path)) != 0 {
+    if found.is_none() {
         refuse_at(pos, path_join("cannot read the file `", path, "`"));
     }
     found
+}
+
+// The directory where the imports of a module are. As in Stage-0, it is that of the file itself
+// if a link names the module.
+fn import_dir(mi: u64) -> str
+    uses { LoadedMods, Ffi, Out }
+{
+    let dir = module_dir(LoadedMods[mi].path);
+    let real = module_dir(LoadedMods[mi].key);
+    if same_text(path_join(real_path(path_join(dir, ".", "")), "/", ""), real) {
+        return dir;
+    }
+    real
 }
 
 // Returns 1 + the module, or 0 if there is no such file. Check the resolved file, not the
@@ -356,9 +403,10 @@ fn read_if_file(path: str, pos: u64) -> Option<str>
 fn try_module(path: str, child: u64) -> u64
     uses { State, Words, LoadedMods, Io, Ffi, Out, Console }
 {
+    let key = real_path(path);
     let mut i: u64 = 0;
     while i < LoadedMods.len() {
-        if same_text(path, LoadedMods[i].path) {
+        if same_text(key, LoadedMods[i].key) {
             return i + 1;
         }
         i += 1;
@@ -373,7 +421,7 @@ fn try_module(path: str, child: u64) -> u64
     let start = Out.len();
     Out.str(file);
     State[0].text = Out.snapshot();
-    let _m = LoadedMods.insert(child, skip_name(State[0].text, child) - child, start, 0, false, path, "", 0);
+    let _m = LoadedMods.insert(child, skip_name(State[0].text, child) - child, start, 0, false, path, key, false, "", 0);
     read_head(i, file);
     i + 1
 }
@@ -386,9 +434,37 @@ fn module_in(dir: str, name: str, child: u64) -> u64
     try_module(path_join(dir, name, "/mod.ax"), child)
 }
 
+// The module of an import in a package, which is the directory `root`, or 0.
+fn package_module(root: str, name: str, child: u64) -> u64
+    uses { State, Words, LoadedMods, Io, Ffi, Out, Console }
+{
+    let source = module_in(path_join(root, "src/", ""), name, child);
+    if source != 0 { return source; }
+    module_in(root, name, child)
+}
+
+// `path` is the one in the manifest. `first` and `rest` are as in resolve_import.
+fn dependency_module(path: str, first: str, rest: str, child: u64) -> u64
+    uses { State, Words, LoadedMods, Io, Ffi, Out, Console }
+{
+    if real_path(path).len() == 0 {
+        refuse_at(child, path_join("there is nothing at the path of this dependency, `", path, "`"));
+    }
+    let mut root = path_join(path, "/", "");
+    if is_file(path) {
+        if rest.len() == 0 { return try_module(path, child); }
+        root = module_dir(path);
+    }
+    if rest.len() > 0 { return package_module(root, rest, child); }
+    let named = package_module(root, first, child);
+    if named != 0 { return named; }
+    package_module(root, "lib", child)
+}
+
 // `first` and `rest` are the parts of the import path before and after its first `::`,
-// with `/` for each further `::`. Returns 1 + the module.
-fn resolve_import(dir: str, manifest: Option<str>, first: str, rest: str, child: u64) -> u64
+// with `/` for each further `::`. The manifest is the one in `root`. Returns 1 + the module.
+// The order is that of Loader::import in src/frontend/workspace.rs.
+fn resolve_import(dir: str, root: str, manifest: Option<str>, first: str, rest: str, child: u64) -> u64
     uses { State, Words, LoadedMods, Io, Ffi, Out, Console }
 {
     let mut name = first;
@@ -398,20 +474,12 @@ fn resolve_import(dir: str, manifest: Option<str>, first: str, rest: str, child:
     let near = module_in(dir, name, child);
     if near != 0 { return near; }
     if manifest.is_some() {
-        let source = module_in(path_join(dir, "src/", ""), name, child);
-        if source != 0 { return source; }
-        let root = dependency_dir(dir, manifest.unwrap_or(""), first, child);
-        if root.len() > 0 {
-            // The first part names the dependency. Alone, it is also the module.
-            let mut inner = first;
-            if rest.len() > 0 {
-                inner = rest;
-            }
-            let nested = module_in(path_join(root, "src/", ""), inner, child);
-            if nested != 0 { return nested; }
-            let direct = module_in(root, inner, child);
-            if direct != 0 { return direct; }
-            refuse_at(child, "cannot find this dependency module");
+        let own = package_module(root, name, child);
+        if own != 0 { return own; }
+        let path = dependency_of(root, manifest.unwrap_or(""), first, child);
+        if path.len() > 0 {
+            let other = dependency_module(path, first, rest, child);
+            if other != 0 { return other; }
         }
     }
     if builtin_module(name) {
@@ -424,7 +492,7 @@ fn resolve_import(dir: str, manifest: Option<str>, first: str, rest: str, child:
 
 // Reads `[pure] module <name>`. That name identifies the module, not the one of its file.
 fn read_head(mi: u64, file: str)
-    uses { State, Words, LoadedMods, Io, Out, Console }
+    uses { State, Words, LoadedMods, Io, Ffi, Out, Console }
 {
     let mut keyword = skip_space(State[0].text, LoadedMods[mi].start);
     LoadedMods[mi].head = keyword;
@@ -459,9 +527,11 @@ fn read_head(mi: u64, file: str)
     Out.reset();
     Out.slice(State[0].text, name, len);
     let declared = Out.snapshot();
-    if mi != 0 && builtin_module(declared) {
+    if builtin_module(declared) {
         let builtin = path_join("src/stdlib/", declared, ".ax");
-        if !same_text(LoadedMods[mi].path, builtin) {
+        if same_text(LoadedMods[mi].key, real_path(builtin)) {
+            LoadedMods[mi].builtin = true;
+        } else if mi != 0 {
             let same = match Io.read_file(builtin) { Some(text) => same_text(file, text), None => false };
             if !same {
                 refuse_at(name, "this name belongs to the standard library");
@@ -530,12 +600,19 @@ fn load_imports(mi: u64)
     }
 
     let text = State[0].text;
-    let dir = module_dir(LoadedMods[mi].path);
+    let dir = import_dir(mi);
     let mut pos = skip_space(text, skip_semicolon(text, end));
     end = skip_name(text, pos);
     if !text.slice_eq(pos, end, "import") { return; }
-    // Stage-0 reads the manifest for each module with imports, even if none needs it.
-    let manifest = read_if_file(path_join(dir, "axiom.toml", ""), pos);
+    // The nearest manifest, at most three directories up. Stage-0 reads it for each module with
+    // imports, even if none needs it.
+    let mut root = dir;
+    let mut up: u64 = 0;
+    while up < 3 && !is_file(path_join(root, "axiom.toml", "")) {
+        root = path_join(root, "../", "");
+        up += 1;
+    }
+    let manifest = read_if_file(path_join(root, "axiom.toml", ""), pos);
     while text.slice_eq(pos, end, "import") {
         let child = skip_space(text, end);
         end = import_word(text, child);
@@ -566,7 +643,7 @@ fn load_imports(mi: u64)
         if after != 0 && after != 59 && after != 64 && !is_ident_start_byte(after) {
             refuse_at(next, "expected the end of the `import`");
         }
-        let target = resolve_import(dir, manifest, first, rest, child) - 1;
+        let target = resolve_import(dir, root, manifest, first, rest, child) - 1;
         mark_import(mi, target);
         add_import(mi, full, target, child);
         add_import(mi, short, target, child);
@@ -637,7 +714,7 @@ pub fn load_workspace(entry_path: str)
 {
     LoadedMods.clear();
     Imports.clear();
-    let _m = LoadedMods.insert(0, 0, 0, 0, false, entry_path, "", 0);
+    let _m = LoadedMods.insert(0, 0, 0, 0, false, entry_path, real_path(entry_path), false, "", 0);
     let found = Io.read_file(entry_path);
     if found.is_none() {
         Console.print("[axiomc-self] error: cannot read input", entry_path);
