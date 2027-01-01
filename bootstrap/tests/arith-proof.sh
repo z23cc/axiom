@@ -102,7 +102,7 @@ failed digits_up "fn f(n: i64) -> i64 requires { n > 0 } ensures |r| { r == 0 } 
     let mut i = n; while i > 0 invariant { i >= 0 } decreases { i } { i = (i + 1) / 2; } i }"
 
 # One operand of each sign, in every position.
-mixed='cannot mix i64 with u64'
+mixed='mixed signedness'
 h='fn f(x: i64, n: u64) -> i64 requires { n > 0, n < 9 }'
 check mixed_div 5 "$mixed" "$h ensures |r| { r <= 0 || x > 0 } { x / n }"
 check mixed_rem 5 "$mixed" "$h ensures |r| { r < 9 } { x % n }"
