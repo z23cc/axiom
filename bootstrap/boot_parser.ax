@@ -1003,6 +1003,9 @@ fn type_name(ty: u64) -> str
     if ty == 16 {
         return "Map<u64, u64>";
     }
+    if ty == 18 {
+        return "Secret<owner, str>";
+    }
     if ty == 19 {
         return "Tainted<i64>";
     }
