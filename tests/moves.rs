@@ -49,7 +49,7 @@ fn another_name_for_a_moved_container_cannot_be_used() {
         "let v = mk(1); let w = v; let x = v; eat(take w); x[0]",
         "let v = mk(1); let w = v; let x = w; eat(take v); x[0]",
         "let v = mk(1); let mut w = mk(5); w = v; eat(take v); w[0]",
-        "let v = mk(1); let w = v; let h = new H { v: v }; w[0]",
+        "let v = mk(1); let w = v; let h = new H { v }; w[0]",
         "let v = mk(1); let w = v; if w[0] == 1 { eat(take v); } w[0]",
         "let v = mk(1); let mut w = mk(5); if v[0] == 1 { w = v; } eat(take v); w[0]",
         "let v = mk(1); let mut w = mk(5); if v[0] == 1 { w = v; } else { w = mk(3); } eat(take w); v[0]",

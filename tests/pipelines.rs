@@ -19,7 +19,7 @@ fn all_give_with(fns: &str, cases: &[(&str, &str, &str)]) {
         .collect();
     let checks: String = (cases.iter().enumerate())
         .map(|(nth, (_, _, value))| {
-            format!("if case_{nth}() == {value} {{ ok += 1; }} else {{ return {nth}000; }}\n")
+            format!("if case_{nth}() == {value} {{ ok += 1; }} else {{ return 1{nth}000; }}\n")
         })
         .collect();
     let main = format!("fn main() -> u64 {{ let mut ok = 0; {checks} ok }}");

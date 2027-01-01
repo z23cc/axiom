@@ -93,7 +93,7 @@ fn builtins_accept_literals_conversions_and_inferred_text() {
     for (body, value) in [
         (r#"let s = taint("abc"); sanitize(s.len())"#, "3"),
         (r#"sanitize(taint("abcd").slice(1, 3).len())"#, "2"),
-        (r#"let f = |s| Str.len(s); f("ab")"#, "2"),
+        (r#"let f = |s| s.len(); f("ab")"#, "2"),
         (
             "let mut v = Vec.with_capacity(2); v.push(4); v[0] = 5; let w = v.slice(0, 1); v[0] + w[0]",
             "10",
@@ -175,7 +175,7 @@ fn generic_calls_infer_types_from_callbacks_and_later_arguments() {
     let named = format!("{SAME} fn inc(x: u64) -> u64 {{ x + 1 }}");
     for (items, body, value) in [
         (MAKE, "mk(|x| x + 1)", "4"),
-        (MAKE, r#"Str.len(mk(|x| f"ab{x}"))"#, "3"),
+        (MAKE, r#"mk(|x| f"ab{x}").len()"#, "3"),
         (SAME, "same(|x| x + 1, 4)", "5"),
         (SAME, r#"same(|s| s.slice(0, 2), "abc").len()"#, "2"),
         (&named, "same(inc, 3)", "4"),
@@ -191,7 +191,7 @@ fn generic_arguments_and_callback_results_must_agree() {
     for (items, body, message) in [
         (
             FIRST,
-            "Str.len(first([1]))",
+            "first([1]).len()",
             "`len` of Str takes str here, found u64",
         ),
         (
@@ -206,7 +206,7 @@ fn generic_arguments_and_callback_results_must_agree() {
         ),
         (
             "fn same<T>(x: T, f: fn(T) -> u64) -> u64 { f(x) }",
-            "same(5, |x| Str.len(x))",
+            "same(5, |x| x.len())",
             "`len` of Str takes str here, found u64",
         ),
         (
@@ -224,7 +224,7 @@ fn generic_arguments_and_callback_results_must_agree() {
 fn a_later_argument_constrains_the_body_and_result_of_an_earlier_closure() {
     for (call, message) in [
         (
-            "same(|x| Str.len(x), 5)",
+            "same(|x| x.len(), 5)",
             "`len` of Str takes str here, found u64",
         ),
         (r#"same(|x| "no", 5)"#, "found str"),

@@ -51,7 +51,7 @@ fn all_give(cases: &[(&str, &str, &str)]) {
         .collect();
     let checks: String = (cases.iter().enumerate())
         .map(|(nth, (_, _, value))| {
-            format!("if case_{nth}() == {value} {{ ok += 1; }} else {{ return {nth}000; }}\n")
+            format!("if case_{nth}() == {value} {{ ok += 1; }} else {{ return 1{nth}000; }}\n")
         })
         .collect();
     let uses = if bodies.contains("Mem.") {
@@ -128,7 +128,7 @@ fn a_vector_literal_holds_strings_without_a_written_type() {
         // The literal has no name.
         (
             "str",
-            r#"let p = p(); Str.join([p.s, id("8"), f"{p.n}"], ",")"#,
+            r#"let p = p(); ([p.s, id("8"), f"{p.n}"]).join(",")"#,
             r#""six,8,6""#,
         ),
         (
@@ -435,7 +435,7 @@ fn a_closure_can_make_and_index_a_vector() {
     all_give(&[
         (
             "str",
-            r#"let t = p().s; text(|x| Str.join([t, f"{x}"], "-"))"#,
+            r#"let t = p().s; text(|x| ([t, f"{x}"]).join("-"))"#,
             r#""six-1""#,
         ),
         (
@@ -445,7 +445,7 @@ fn a_closure_can_make_and_index_a_vector() {
         ),
         (
             "u64",
-            r#"let p = p(); let v = [1, 2, 3]; v.map(|x| x + Str.len(Str.join([p.s, f"{x}"], "-"))).sum()"#,
+            r#"let p = p(); let v = [1, 2, 3]; v.map(|x| x + ([p.s, f"{x}"]).join("-").len()).sum()"#,
             "21",
         ),
         (
@@ -460,7 +460,7 @@ fn a_closure_can_make_and_index_a_vector() {
         ),
         (
             "u64",
-            r#"let v = [1, 2]; v.fold(0, |a, x| a + Str.to_u64(f"{x}{a}"))"#,
+            r#"let v = [1, 2]; v.fold(0, |a, x| a + f"{x}{a}".parse_u64().unwrap_or(0))"#,
             "220",
         ),
         (
@@ -733,14 +733,14 @@ impl H { fn both(self, f: fn(u64) -> u64, take v: Vec<u64>) -> u64 { eat(take v)
         assert!(report.contains("a closure can run many times"), "{report}");
     }
     let moved = [
-        "let g = |x| new H { v: v }; g(1);",
-        "let g = |x| new K { h: new H { v: v } }; g(1);",
-        "let g = |x| new E.A { v: v }; g(1);",
+        "let g = |x| new H { v }; g(1);",
+        "let g = |x| new K { h: new H { v } }; g(1);",
+        "let g = |x| new E.A { v }; g(1);",
         "let g = |x| keep(take v); g(1);",
         "let g = |x| eat(take v); g(1);",
         "made(|x| keep(take v));",
         "let w = v; let n = w.map(|x| eat(take v)).sum();",
-        "let w = v; let n = w.filter(|x| if x > 0 { let h = new H { v: v }; true } else { false }).count();",
+        "let w = v; let n = w.filter(|x| if x > 0 { let h = new H { v }; true } else { false }).count();",
     ];
     for code in moved {
         let report = refused(&program(code), "MVS_MOVE_FROM_BORROW");
@@ -884,11 +884,11 @@ fn a_new_value_of_an_enum_moves_no_other_value() {
         "",
         &[
             (
-                "let a = new Option<u64>.Some { value: 4 }; let b = Option<u64>.None; a.unwrap_or(0) + b.unwrap_or(0)",
+                "let a = Some(4); let b = Option<u64>.None; a.unwrap_or(0) + b.unwrap_or(0)",
                 4,
             ),
             (
-                "let a = new Option<u64>.Some { value: 4 }; let b = new Option<u64>.Some { value: 0 }; a.unwrap_or(0) + b.unwrap_or(0)",
+                "let a = Some(4); let b = Some(0); a.unwrap_or(0) + b.unwrap_or(0)",
                 4,
             ),
             (
@@ -950,7 +950,7 @@ fn only_numbers_are_added_to_a_variable() {
         ),
         (
             "+=",
-            "let mut o = new Option<u64>.Some { value: 1 }; o += new Option<u64>.Some { value: 2 }; o.unwrap_or(0)",
+            "let mut o = Some(1); o += Some(2); o.unwrap_or(0)",
         ),
         ("+=", "let mut v = [\"a\"]; v[0] += \"z\"; v[0].len()"),
         (
@@ -984,7 +984,7 @@ fn only_numbers_are_added_to_a_variable() {
             ("let mut f = 1.5; f += 2.0; f -= 0.5; let mut i: i64 = 3; i -= 5; if f == 3.0 && i == -2 { 1 } else { 0 }", 1),
             ("if add(1.5, 2.5) == 4.0 { add(3, 4) } else { 0 }", 7),
             ("let s: Small = 7; let mut n: u64 = 1; n += s; n", 8),
-            ("let mut s = \"abc\"; s = Str.concat(s, \"de\"); s.len()", 5),
+            ("let mut s = \"abc\"; s = f\"{s}de\"; s.len()", 5),
         ],
     );
     let column = "module m

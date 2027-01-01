@@ -83,7 +83,7 @@ fn an_else_if_chain_is_the_value_of_its_block() {
             "fn name(n: u64) -> str {
                  if n == 1 { \"11\" } else if n == 2 { f\"{n}2\" } else { \"3344\".slice(0, 2) }
              }",
-            "Str.to_u64(name(1)) * 10000 + Str.to_u64(name(2)) * 100 + Str.to_u64(name(3))",
+            "name(1).parse_u64().unwrap_or(0) * 10000 + name(2).parse_u64().unwrap_or(0) * 100 + name(3).parse_u64().unwrap_or(0)",
             112233,
         ),
         (
@@ -107,7 +107,7 @@ fn an_else_if_chain_is_the_value_of_its_block() {
             "fn pick<T>(n: u64, a: T, b: T, c: T) -> T {
                  if n == 0 { a } else if n == 1 { b } else { c }
              }",
-            "pick(1, 10, 20, 30) + Str.to_u64(pick(2, \"1\", \"2\", \"3\"))",
+            "pick(1, 10, 20, 30) + pick(2, \"1\", \"2\", \"3\").parse_u64().unwrap_or(0)",
             23,
         ),
     ];

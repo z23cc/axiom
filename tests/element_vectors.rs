@@ -133,7 +133,7 @@ const ELEMENTS: &[[&str; 3]] = &[
     ],
     [
         "Option<u64>",
-        "if n == 0 { Option<u64>.None } else { new Option<u64>.Some { value: n } }",
+        "if n == 0 { Option<u64>.None } else { Some(n) }",
         "match x { Some(s) => s, None => 0 }",
     ],
 ];
@@ -568,7 +568,7 @@ fn a_vector_cannot_own_a_borrowed_resource_even_inside_a_holder() {
     for (param, element, value) in [
         ("r: Res", "Res", "r"),
         ("h: Holder", "Holder", "h"),
-        ("r: Res", "Holder", "new Holder { r: r }"),
+        ("r: Res", "Holder", "new Holder { r }"),
     ] {
         let borrowed = format!(
             "{RESOURCE}
@@ -586,7 +586,7 @@ fn replacing_a_holder_drops_its_resource_before_vector_exit() {
         "struct Holder { r: Res }",
         "let mut v: Vec<Holder> = [];
         let r = res(1);
-        let h = new Holder { r: r };
+        let h = new Holder { r };
         v.push(h);
         Log.insert(8);
         v.set(0, new Holder { r: res(2) });

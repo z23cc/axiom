@@ -30,7 +30,7 @@ fn no_leaks(cases: &[(&str, u64)]) -> String {
         .map(|(nth, (_, value))| {
             format!(
                 "let live_{nth} = Mem.live_allocs(); let got_{nth} = case_{nth}();
-                 if got_{nth} != {value} {{ return {nth}000000 + got_{nth}; }}
+                 if got_{nth} != {value} {{ return 1{nth}000000 + got_{nth}; }}
                  if Mem.live_allocs() != live_{nth} {{ return {nth}999999; }}\n"
             )
         })
@@ -241,14 +241,14 @@ fn an_exit_can_be_in_a_value() {
 #[test]
 fn a_view_outlives_the_block_of_its_owner() {
     let text = [
-        "let mut o = \"\"; FOR { o = b.as_str(); EXIT } } NEW s = Str.byte_at(o, 0);",
-        "let mut o = \"\"; FOR { let t = b.as_str(); o = f\"{t}\"; EXIT } } NEW s = Str.byte_at(o, 0);",
-        "let mut o = \"\"; FOR { o = same(b.as_str()); EXIT } } NEW s = Str.byte_at(o, 0);",
-        "let mut o = \"\"; FOR { o = text(b); EXIT } } NEW s = Str.byte_at(o, 0);",
-        "let mut o: Vec<str> = []; FOR { o.push(b.as_str()); EXIT } } NEW s = Str.byte_at(o[0], 0);",
-        "let mut o: Vec<str> = []; FOR { add(mut o, b.as_str()); EXIT } } NEW s = Str.byte_at(o[0], 0);",
-        "let mut o = new Name { s: \"\" }; FOR { o = new Name { s: b.as_str() }; EXIT } } NEW s = Str.byte_at(o.s, 0);",
-        "let mut o = new Name { s: \"\" }; FOR { o.s = b.as_str(); EXIT } } NEW s = Str.byte_at(o.s, 0);",
+        "let mut o = \"\"; FOR { o = b.as_str(); EXIT } } NEW s = o.byte_at_or(0, 0);",
+        "let mut o = \"\"; FOR { let t = b.as_str(); o = f\"{t}\"; EXIT } } NEW s = o.byte_at_or(0, 0);",
+        "let mut o = \"\"; FOR { o = same(b.as_str()); EXIT } } NEW s = o.byte_at_or(0, 0);",
+        "let mut o = \"\"; FOR { o = text(b); EXIT } } NEW s = o.byte_at_or(0, 0);",
+        "let mut o: Vec<str> = []; FOR { o.push(b.as_str()); EXIT } } NEW s = o[0].byte_at_or(0, 0);",
+        "let mut o: Vec<str> = []; FOR { add(mut o, b.as_str()); EXIT } } NEW s = o[0].byte_at_or(0, 0);",
+        "let mut o = new Name { s: \"\" }; FOR { o = new Name { s: b.as_str() }; EXIT } } NEW s = o.s.byte_at_or(0, 0);",
+        "let mut o = new Name { s: \"\" }; FOR { o.s = b.as_str(); EXIT } } NEW s = o.s.byte_at_or(0, 0);",
         "let mut o = mk(0); for i in 0..3 { let v = mk(96 + i); if i == 1 { o = v; EXIT } } let z = mk(40); s = o[0] + z[0] - 40;",
         "let mut o = mk(0); for i in 0..3 { let p = new P { v: mk(96 + i), n: i }; if i == 1 { o = p.v; EXIT } } let z = mk(40); s = o[0] + z[0] - 40;",
     ];
@@ -266,7 +266,7 @@ fn a_view_outlives_the_block_of_its_owner() {
         .map(|(nth, body)| format!("fn case_{nth}() -> u64 {{ let mut s = 0; {body} s }}\n"))
         .collect();
     let checks: String = (0..cases.len())
-        .map(|nth| format!("if case_{nth}() != 97 {{ return {nth}000000; }}\n"))
+        .map(|nth| format!("if case_{nth}() != 97 {{ return 1{nth}000000; }}\n"))
         .collect();
     let count = cases.len().to_string();
     let source = format!(
@@ -287,11 +287,11 @@ fn a_view_outlives_the_block_of_its_owner() {
             17,
         ),
         (
-            "let mut o = \"\"; for i in 0..5 { let p = new P { v: mk(i), n: i }; o = f\"n{p.n}\"; if i == 3 { break; } } s = Str.len(o);",
+            "let mut o = \"\"; for i in 0..5 { let p = new P { v: mk(i), n: i }; o = f\"n{p.n}\"; if i == 3 { break; } } s = o.len();",
             2,
         ),
         (
-            "let mut o = \"\"; for i in 0..5 { let mut b = StrBuf.new(); b.push_str(\"ab\"); o = Str.concat(b.as_str(), \"x\"); if i == 3 { break; } } s = Str.len(o);",
+            "let mut o = \"\"; for i in 0..5 { let mut b = StrBuf.new(); b.push_str(\"ab\"); o = f\"{b.as_str()}x\"; if i == 3 { break; } } s = o.len();",
             3,
         ),
         (
@@ -299,7 +299,7 @@ fn a_view_outlives_the_block_of_its_owner() {
             3,
         ),
         (
-            "for i in 0..5 { let mut t = \"\"; let mut b = StrBuf.new(); b.push_str(\"ab\"); t = b.as_str(); if i == 3 { continue; } s += Str.len(t); }",
+            "for i in 0..5 { let mut t = \"\"; let mut b = StrBuf.new(); b.push_str(\"ab\"); t = b.as_str(); if i == 3 { continue; } s += t.len(); }",
             8,
         ),
     ]);

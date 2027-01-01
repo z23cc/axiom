@@ -214,7 +214,7 @@ fn callbacks_cannot_use_the_callers_effects_or_change_captures() {
         "v.filter(|x| Clock.now_ns() > x);",
         "v.fold(0, |a, x| Clock.now_ns());",
         "v.any(|x| Clock.now_ns() > x);",
-        "let o = new Option<u64>.Some { value: 1 }; o.map(stamp);",
+        "let o = Some(1); o.map(stamp);",
         "let r = new Result<u64, u64>.Ok { value: 1 }; r.map(|x| Clock.now_ns());",
         "let r = new Result<u64, u64>.Err { error: 1 }; r.map_err(|x| Clock.now_ns());",
         "apply(stamp);",
@@ -295,7 +295,7 @@ fn callbacks_can_read_captures_and_use_declared_effects() {
             "25",
         ),
         (
-            "let o = new Option<u64>.Some { value: 3 }; o.map(inc).unwrap_or(0)",
+            "let o = Some(3); o.map(inc).unwrap_or(0)",
             "4",
         ),
     ] {
@@ -371,7 +371,7 @@ fn dropping_a_temporary_requires_the_drop_effect() {
         assert!(error.contains("Console"), "{error}");
     }
     let items = format!(
-        "{GUARD} fn o() -> Option<G> {{ new Option<G>.Some {{ value: mk() }} }}
+        "{GUARD} fn o() -> Option<G> {{ Some(mk()) }}
         fn f() -> Option<u64> {{ o()?; Some(1) }}"
     );
     rejects(&items, "UNDECLARED_EFFECT", "f");
@@ -595,15 +595,15 @@ fn runs_and_prints(source: &str, value: &str, printed: &str) {
 fn callback_results_are_inferred_in_dependency_order() {
     let compose = "fn comp<A, B, C>(g: fn(B) -> C, f: fn(A) -> B, a: A) -> C { g(f(a)) }";
     for (items, body, value) in [
-        (compose, r#"comp(|s| Str.len(s), |n| f"{n}!", 12)"#, "3"),
+        (compose, r#"comp(|s| s.len(), |n| f"{n}!", 12)"#, "3"),
         (
             compose,
-            r#"Str.len(comp(|s| Str.concat(s, s), |n| f"{n}!", 12))"#,
+            r#"comp(|s| f"{s}{s}", |n| f"{n}!", 12).len()"#,
             "6",
         ),
         (
             "fn comp<B, C>(g: fn(B) -> C, f: fn(u64) -> B) -> C { g(f(1)) }",
-            r#"let p: u64 = comp(|s| Str.len(s), |n| f"{n}!"); p"#,
+            r#"let p: u64 = comp(|s| s.len(), |n| f"{n}!"); p"#,
             "2",
         ),
         (
@@ -660,7 +660,7 @@ fn a_projected_field_determines_the_callback_result_type() {
         ("u64", "ap(p, |q| q.s).len()", "3"),
         (
             "u64",
-            r#"let o = new Option<P>.Some { value: p }; Str.len(o.map(|q| q.s).unwrap_or(""))"#,
+            r#"let o = Some(p); o.map(|q| q.s).unwrap_or("").len()"#,
             "3",
         ),
     ] {

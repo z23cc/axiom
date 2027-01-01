@@ -359,7 +359,7 @@ fn a_copy_of_a_generic_type_has_a_name_that_no_program_can_write() {
     for (items, body, value) in [
         (
             "struct Option__u64 { a: u64 }",
-            "let t = new Option<u64>.Some { value: 10 }; let u = new Option__u64 { a: 20 };
+            "let t = Some(10); let u = new Option__u64 { a: 20 };
              t.unwrap_or(1) + u.a",
             30,
         ),

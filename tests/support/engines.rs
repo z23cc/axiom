@@ -147,7 +147,7 @@ pub fn all_cases(items: &str, uses: &str, cases: &[(&str, u64)]) -> String {
     for (nth, (body, value)) in cases.iter().enumerate() {
         fns += &format!("fn case_{nth}() -> u64 uses {{ {uses} }} {{ {body} }}\n");
         checks += &format!(
-            "let got_{nth} = case_{nth}(); if got_{nth} != {value} {{ return {nth}000000 + got_{nth}; }}\n"
+            "let got_{nth} = case_{nth}(); if got_{nth} != {value} {{ return 1{nth}000000 + got_{nth}; }}\n"
         );
     }
     let count = cases.len();

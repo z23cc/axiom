@@ -221,7 +221,7 @@ fn multiplying_wide_loop_measures_costs_extra_steps() {
     ));
 }
 
-/// The proof does not follow `Str.trim(s)`, so only the run can check these conditions.
+/// The proof does not follow `s.trim_ascii()`, so only the run can check these conditions.
 #[test]
 fn the_interpreter_checks_the_conditions_of_a_loop() {
     let count = |start: u64, condition: &str| {
@@ -259,7 +259,7 @@ fn the_interpreter_checks_the_conditions_of_a_loop() {
         ),
         (
             count(0, "decreases { s.trim_ascii().len() }"),
-            "decreases violated: Str.len(Str.trim(s))",
+            "decreases violated: s.trim_ascii().len()",
         ),
         (walk("[1, 0, -1]"), "decreases violated: w["),
     ] {
@@ -366,7 +366,7 @@ fn enumerates(cases: &[(&str, u64)]) -> String {
         .collect();
     let checks: String = (cases.iter().enumerate())
         .map(|(nth, (_, value))| {
-            format!("let got_{nth} = case_{nth}(); if got_{nth} != {value} {{ return {nth}000000000 + got_{nth}; }}\n")
+            format!("let got_{nth} = case_{nth}(); if got_{nth} != {value} {{ return 1{nth}000000000 + got_{nth}; }}\n")
         })
         .collect();
     format!(

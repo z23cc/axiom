@@ -49,7 +49,7 @@ fn all_give(fns: &str, cases: &[(&str, u64)]) {
         .collect();
     let checks: String = (cases.iter().enumerate())
         .map(|(nth, (_, value))| {
-            format!("if case_{nth}() == {value} {{ ok += 1; }} else {{ return {nth}000; }}\n")
+            format!("if case_{nth}() == {value} {{ ok += 1; }} else {{ return 1{nth}000; }}\n")
         })
         .collect();
     let items = format!("{JUNK}{fns}{bodies}");
@@ -420,7 +420,7 @@ fn a_closure_can_run_in_an_arena() {
         &[
             ("let mut n = 0; arena { n = fill(4, |x| f\"{x}\"); } n", 10111213),
             ("let k = 3; give(3, |s| s.parse_u64().unwrap_or(0) + k)", 131415),
-            ("let mut n = 0; arena { n = Str.to_u64(pick(true, |x| f\"{x}5\")); } n", 15),
+            ("let mut n = 0; arena { n = pick(true, |x| f\"{x}5\").parse_u64().unwrap_or(0); } n", 15),
             ("let mut n = 0; let g = |x| x + 5; arena { n = inner(g); } n", 6),
             ("let mut n = 0; let c = Channel.new(2); arena { let k = 4; n = go(|x| x + k, c); } n", 5),
             ("let mut n = 0; arena { let k = 3; n = run(|x| x + k); } n", 7),
@@ -501,11 +501,11 @@ fn a_loop_that_only_keeps_numbers_has_an_automatic_arena() {
     let cases = [
         ("let s = f\"{i}\"; n += s.len();", 5),
         (
-            "let a = f\"{i}\"; let b = a; n += Str.len(Str.concat(b, a));",
+            "let a = f\"{i}\"; let b = a; n += f\"{b}{a}\".len();",
             10,
         ),
         (
-            "let s = Str.concat(words.get(i % 2), \"x\"); n += Str.to_u64(Str.slice(s, 0, 1));",
+            "let s = f\"{words.get(i % 2)}x\"; n += s.slice(0, 1).parse_u64().unwrap_or(0);",
             7,
         ),
         (

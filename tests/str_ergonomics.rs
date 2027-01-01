@@ -179,7 +179,7 @@ fn main() -> u64 uses {{ Console }} {{
         "new P { x: 5, y: 6 }",
         "(5, 6)",
         "Color.Green",
-        "new Option<u64>.Some { value: 7 }",
+        "Some(7)",
         "[5, 6]",
         "counts()",
     ] {
@@ -464,11 +464,11 @@ fn a_text_keeps_bytes_that_are_not_utf_8() {
         ("yes(of(195, 169) == \"é\")", 1),
         ("bytes(\"é\".slice(1, 2))", 169),
         (
-            "yes(Str.concat(Str.slice(\"é\", 0, 1), Str.slice(\"é\", 1, 2)) == \"é\")",
+            "yes(f\"{\\\"é\\\".slice(0, 1)}{\\\"é\\\".slice(1, 2)}\" == \"é\")",
             1,
         ),
         (
-            "bytes(Str.concat(of(255, 128), Str.slice(\"é\", 0, 1)))",
+            "bytes(f\"{of(255, 128)}{\\\"é\\\".slice(0, 1)}\")",
             255128195,
         ),
         (
@@ -512,7 +512,7 @@ fn a_zero_byte_is_a_byte_of_a_text() {
     };
     for (body, value) in [
         (
-            "s.len() * 1000 + Str.len(Str.concat(s, \"x\")) * 100 + b.len() * 10 + yes(s == \"A\")",
+            "s.len() * 1000 + f\"{s}x\".len() * 100 + b.len() * 10 + yes(s == \"A\")",
             3430,
         ),
         (
@@ -639,7 +639,7 @@ fn texts_count_for_the_arena_that_has_them() {
          fn main() -> u64 uses { Mem } {
              let before = Arena.freed_bytes();
              arena {
-                 let parts = Str.concat(\"hello \", \"world\").split(\" \");
+                 let parts = f\"{\\\"hello \\\"}world\".split(\" \");
                  let n = parts.len();
              }
              Arena.freed_bytes() - before
@@ -669,15 +669,15 @@ fn a_byte_is_found_after_a_zero_byte() {
 #[test]
 fn trim_removes_the_same_characters_on_every_engine() {
     for (body, value) in [
-        ("bytes(Str.trim(\"\u{a0}a\u{a0}\"))", 194160097194160),
-        ("bytes(Str.trim(\" \t\u{3000}a\r\n \"))", 227128128097),
-        ("Str.to_u64(\"\u{a0}7\")", 0),
+        ("bytes(\"\u{a0}a\u{a0}\".trim_ascii())", 194160097194160),
+        ("bytes(\" \t\u{3000}a\r\n \".trim_ascii())", 227128128097),
+        ("\"\u{a0}7\".parse_u64().unwrap_or(0)", 0),
     ] {
         engines::agree(&on_bytes(body), value);
     }
     for byte in [11, 12] {
         let source = on_bytes(&format!(
-            "let s = Str.concat(of({byte}, 97), of({byte}, {byte})); bytes(Str.trim(s))"
+            "let s = f\"{{of({byte}, 97)}}{{of({byte}, {byte})}}\"; bytes(s.trim_ascii())"
         ));
         let results = results(&source);
         assert!(

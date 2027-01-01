@@ -28,7 +28,7 @@ fn all_give(cases: &[(&str, &str, &str)]) {
         .collect();
     let checks: String = (cases.iter().enumerate())
         .map(|(nth, (_, _, value))| {
-            format!("if case_{nth}() == {value} {{ ok += 1; }} else {{ return {nth}000; }}\n")
+            format!("if case_{nth}() == {value} {{ ok += 1; }} else {{ return 1{nth}000; }}\n")
         })
         .collect();
     let source =
@@ -160,7 +160,7 @@ fn closures_keep_captures_across_match_arms_and_loop_bindings() {
         ),
         (
             "u64",
-            r#"let t = 7; let g = |x| Str.len(x) + t; let e = new E.A { s: "ab" }; match e { E.A as a => g(a.s), E.B => 0 }"#,
+            r#"let t = 7; let g = |x| x.len() + t; let e = new E.A { s: "ab" }; match e { E.A as a => g(a.s), E.B => 0 }"#,
             "9",
         ),
         (
@@ -264,7 +264,7 @@ fn a_closure_is_called_in_an_arena() {
             "2",
         ),
         (
-            r#"let t = "ab"; let mut r = 0; arena { let u = f"{t}{1}"; let g = |s| Str.len(f"{s}{u}"); r = g("xyz") + g(u); } r"#,
+            r#"let t = "ab"; let mut r = 0; arena { let u = f"{t}{1}"; let g = |s| f"{s}{u}".len(); r = g("xyz") + g(u); } r"#,
             "12",
         ),
         // `v` grows in the arena and is read after it.
@@ -297,7 +297,7 @@ fn a_task_calls_a_closure_that_captured_no_container() {
             "2",
         ),
         (
-            r#"let t = f"{12}"; let k = 5; let f = 1.5; let g = |s| Str.len(f"{t}{s}{f}") + k; let c = Channel<u64>.new(); spawn { c.send(g("abc")); } c.recv()"#,
+            r#"let t = f"{12}"; let k = 5; let f = 1.5; let g = |s| f"{t}{s}{f}".len() + k; let c = Channel<u64>.new(); spawn { c.send(g("abc")); } c.recv()"#,
             "13",
         ),
         // The closure keeps the `t` from where it is made.
@@ -408,7 +408,7 @@ fn a_generic_function_gets_a_closure_from_a_variable() {
             "7",
         ),
         (
-            r#"let h = |s| Str.len(f"{s}k"); let q = h; size("abc", h) * 10 + size("abcd", q)"#,
+            r#"let h = |s| f"{s}k".len(); let q = h; size("abc", h) * 10 + size("abcd", q)"#,
             "45",
         ),
         (

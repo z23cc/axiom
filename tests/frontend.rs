@@ -209,7 +209,7 @@ fn qualifying_a_constructor_preserves_the_payload() {
     for pat in ["Some(x)", "Option<u64>.Some(x)"] {
         let src = format!(
             r#"module m
-fn main() -> u64 {{ match Some(5) {{ {pat} => Str.len(f"{{x}}"), None => 0 }} }}"#
+fn main() -> u64 {{ match Some(5) {{ {pat} => f"{{x}}".len(), None => 0 }} }}"#
         );
         let (out, _) = support::cli(&src, &["run"], 0);
         assert!(out.trim_end().ends_with("=> 1"), "{out}");

@@ -292,20 +292,20 @@ fn a_message_outlives_the_function_that_sends_it() {
         (
             "str",
             "fn put(c: Channel<str>, gate: Channel, i: u64) -> u64 uses { Task } { let w = [i, i + 1]; c.send(f\"{w.wrapping_sum()}\"); i }",
-            "Str.to_u64(x)",
+            "x.parse_u64().unwrap_or(0)",
         ),
         (
             "str",
             "fn start(c: Channel<str>, gate: Channel, t: str) -> u64 uses { Task } { spawn { let go = gate.recv(); c.send(t); } 1 }
              fn put(c: Channel<str>, gate: Channel, i: u64) -> u64 uses { Task } { let w = [i, i + 1]; start(c, gate, f\"{w.wrapping_sum()}\") }",
-            "Str.to_u64(x)",
+            "x.parse_u64().unwrap_or(0)",
         ),
         (
             "str",
             "struct Office { id: u64 }
              impl Office { fn deliver(self, c: Channel<str>) -> u64 uses { Task } { c.send(f\"{self.id}\"); 1 } }
              fn put(c: Channel<str>, gate: Channel, i: u64) -> u64 uses { Task } { let o = new Office { id: i + i + 1 }; o.deliver(c) }",
-            "Str.to_u64(x)",
+            "x.parse_u64().unwrap_or(0)",
         ),
     ] {
         runs(
@@ -313,7 +313,7 @@ fn a_message_outlives_the_function_that_sends_it() {
                 "{items}
                  fn main() -> u64 uses {{ Task }} {{
                      let c: Channel<{elem}> = Channel.new(); let gate: Channel = Channel.new();
-                     let mut n = 0; for i in 0..4 {{ n += put(c, gate, Str.to_u64(f\"{{i * 10}}\")); }}
+                     let mut n = 0; for i in 0..4 {{ n += put(c, gate, f\"{{i * 10}}\".parse_u64().unwrap_or(0)); }}
                      for i in 0..4 {{ gate.send(i); }}
                      let mut s = 0; for i in 0..4 {{ let x: {elem} = c.recv(); s += {read}; }}
                      s
@@ -347,7 +347,7 @@ fn a_field_keeps_what_a_round_of_a_loop_gives_it() {
         ("p.m[i] = f\"{i}\";", "let x: str = p.m.get_or(i, \"\");"),
         ("p.c.send(f\"{i}\");", "let x: str = p.c.recv();"),
         // The vector grows, and its new memory has to stay.
-        ("p.v.push(Str.to_u64(f\"{i}\"));", "let x = f\"{p.v[i]}\";"),
+        ("p.v.push(f\"{i}\".parse_u64().unwrap_or(0));", "let x = f\"{p.v[i]}\";"),
     ] {
         runs(
             &format!(
@@ -369,10 +369,10 @@ fn a_field_keeps_what_a_round_of_a_loop_gives_it() {
 #[test]
 fn a_string_does_not_run_into_the_next_one() {
     for made in [
-        "Str.slice(text, 0, i)",
-        "Str.concat(text.slice(0, i - 1), Str.slice(text, i - 1, i))",
-        "Str.trim(padded)",
-        "Str.replace(part, \"a\", \"a\")",
+        "text.slice(0, i)",
+        "f\"{text.slice(0, i - 1)}{text.slice(i - 1, i)}\"",
+        "padded.trim_ascii()",
+        "part.replace(\"a\", \"a\")",
         "f\"{text.slice(0, i - 1)}{text.slice(i - 1, i)}\"",
     ] {
         runs(
@@ -382,7 +382,7 @@ fn a_string_does_not_run_into_the_next_one() {
                      for i in 1..27 {{
                          let part = text.slice(0, i); let padded = f\" {{part}} \";
                          arena {{
-                             let a = {made}; let b = Str.concat(\"1234567\", \"8\");
+                             let a = {made}; let b = f\"{\\\"1234567\\\"}8\";
                              if a == part && b == \"12345678\" {{ good += 1; }}
                          }}
                      }}

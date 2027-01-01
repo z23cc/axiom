@@ -68,7 +68,7 @@ fn all_give(cases: &[(&str, u64)]) {
         .collect();
     let checks: String = (cases.iter().enumerate())
         .map(|(nth, (_, value))| {
-            format!("if case_{nth}() == {value} {{ ok += 1; }} else {{ return {nth}000; }}\n")
+            format!("if case_{nth}() == {value} {{ ok += 1; }} else {{ return 1{nth}000; }}\n")
         })
         .collect();
     let effects = if bodies.contains("Mem.") {
@@ -165,7 +165,7 @@ fn a_message_that_owns_memory_has_one_owner() {
     // Vectors that are made after a transfer must not share the memory of the message.
     all_give(&[
         ("let c = Channel<List>.new(); let e = list(6); c.send(take e); let z = [9, 9]; of_list(c.recv())", 7),
-        ("let c = Channel<List>.new(); for i in 0..4 { let v = [i, 1]; c.send(new List.V { v: v }); }
+        ("let c = Channel<List>.new(); for i in 0..4 { let v = [i, 1]; c.send(new List.V { v }); }
           let mut all = 0; for i in 0..4 { let r = c.recv(); let z = [9, 9]; all = all * 10 + of_list(r); } all", 1234),
         ("let c = Channel<List>.new(); c.send(list(1)); c.send(list(2)); c.send(list(3)); c.recv(); let z = [9, 9]; of_list(c.recv())", 3),
         ("let c = Channel<List>.new(); let e = list(6); if c.len() == 0 { c.send(take e); } of_list(c.recv())", 7),
