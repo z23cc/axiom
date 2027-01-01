@@ -495,11 +495,11 @@ class Generator:
             condition = self.value_B(scope, 1)
             result = self.value(self.ret, scope, 1)
             return [f"{pad}if {condition} {{ return {result}; }}"]
-        elif kind < 22 and depth > 0 and loops < 2 and not self.linear:
+        elif kind < 22 and depth > 0 and loops < 2:
             return self.loop(scope, depth, indent, loops)
         elif kind < 25 and self.taken:
             return self.change(scope, pad, loops)
-        elif kind < 28 and self.table and (loops == 0 or self.chance(0.1)):
+        elif kind < 28 and self.table:
             op = rng.choice(["=", "=", "+=", "-=", "+%="])
             if op == "=":
                 return [f"{pad}{self.cell(scope, 1)} = {self.value_U(scope, 2)};"]
@@ -617,6 +617,10 @@ class Generator:
                 facts.append(f"{name} {self.compare()} {rng.choice([i, limit, '0', '3'])}")
             if self.taken and self.chance(0.7):
                 facts += self.vector_facts(i)
+            if self.table and self.chance(0.6):
+                key = self.pick(scope, "K") or str(rng.randrange(ROWS))
+                cell = f"T[{key}].{rng.choice('an')}"
+                facts.append(f"{cell} {rng.choice(['==', '==', '<=', '>='])} {rng.choice([f'old({cell})', f'old({cell})', i, '0', limit])}")
             clauses.append(f"invariant {{ {', '.join(facts)} }}")
         rng.shuffle(clauses)
         inner = list(scope) + [(i, "U", False)]
@@ -857,6 +861,35 @@ class Small(Generator):
             fn.body.append(f"    let x{len(names)}: i64 = {value};")
             names.append(f"x{len(names)}")
         fn.body.append(f"    {names[-1]}")
+        return fn
+
+    def rows(self, name):
+        """A loop that writes columns, of which the invariants keep only a part."""
+        rng = self.rng
+        fn, (n,) = self.start(name, "U", rng.choice(["U", "UK", "UKK"]))
+        fn.table = True
+        keys = [p for p, ty, _ in fn.params if ty == "K"] + ["0", "1"]
+        cell = lambda: f"T[{rng.choice(keys[:2])}].{rng.choice('an')}"
+        write = lambda items: f"{cell()} {rng.choice(['=', '=', '+=', '+%='])} {rng.choice(items)};"
+        limit = rng.choice([n, "2", "3"])
+        facts = [f"i <= {limit}"]
+        for _ in range(rng.randrange(0, 4)):
+            one = cell()
+            facts.append(f"{one} {rng.choice(['==', '==', '<=', '>='])} {rng.choice([f'old({one})', f'old({one})', 'i', n, '0'])}")
+            if rng.random() < 0.4 and keys[0] != "0":
+                other = f"T[{keys[1]}].{rng.choice('an')}"
+                facts[-1] = f"{keys[0]} == {keys[1]} || {other} == old({other})"
+        body = [f"        {write(['i', n, '1', '1'])}" for _ in range(rng.randrange(1, 3))]
+        if rng.random() < 0.3:
+            body = [f"        if i {self.compare()} {rng.choice(['1', n])} {{", *body, "        }"]
+        fn.body = [f"    {write([n, '0', '1'])}" for _ in range(rng.randrange(0, 2))]
+        fn.body += [
+            "    let mut i: u64 = 0;",
+            f"    while i < {limit} invariant {{ {', '.join(facts)} }} {{" if rng.random() < 0.85 else f"    while i < {limit} {{",
+            *body, "        i += 1;", "    }",
+            *[f"    {write([n, 'i'])}" for _ in range(rng.randrange(0, 2))],
+            f"    {rng.choice([cell(), 'i'])}",
+        ]
         return fn
 
     def range_only(self, name):
@@ -1222,7 +1255,7 @@ class Case:
         count = rng.choice([0, 0, 1, 1, 2])
         if small:
             create = rng.choice(
-                [make.vectors] * 3 + [make.loop_only, make.taken_vector, make.error, make.signed, make.range_only]
+                [make.vectors] * 3 + [make.rows, make.rows] + [make.loop_only, make.taken_vector, make.error, make.signed, make.range_only]
             )
             count = int(create in (make.taken_vector, make.error) or (create == make.vectors and rng.random() < 0.3))
         functions = []
@@ -1428,8 +1461,7 @@ class Case:
     def attack(self, before, fn, call, result):
         rng = self.rng
         _, args, cells = call
-        # The guard of the second kind needs `||`, which a function with a state cannot have.
-        for exact in (True,) if fn.ret in "GX" else (True, False):
+        for exact in (True, False):
             requires = []
             for (name, ty, _), value in zip(fn.params, args):
                 requires += restrict(rng, name, ty, value, exact)
