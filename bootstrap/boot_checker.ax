@@ -819,7 +819,7 @@ fn check_impl_call(nid: u64, ty: u64, sy1: u64) -> u64
         refuse_name(name, "no `impl` in this program has a method ", " for this receiver type");
     }
     let fi = fi1 - 1;
-    if AstNodes[struct_def(ty)].ty == fi1 && is_struct_type(ty) {
+    if is_struct_type(ty) && AstNodes[struct_def(ty)].ty == fi1 {
         refuse_name(name, "", " of an `impl Drop` runs only at the end of a scope");
     }
     if Fns[fi].is_private && Tokens[name].module_id != Fns[fi].module_id {
