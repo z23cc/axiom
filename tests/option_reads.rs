@@ -289,3 +289,90 @@ fn main() -> u64 { let o = new Option { x: 30 }; lib::first([4]) + o.x }",
         34,
     );
 }
+
+#[test]
+fn a_small_function_on_an_enum_does_the_same_inside_its_caller() {
+    let items = "struct P { a: u64, b: f64 }
+enum E { C, N { n: u64 }, F { f: f64, s: str } }
+fn at(v: Vec<u64>, want: u64) -> Option<u64> {
+    let mut i = 0;
+    while true {
+        if i == v.len() { break; }
+        if v[i] == want { return Some(i); }
+        i += 1;
+    }
+    None
+}
+fn part(n: u64) -> Option<str> { if n > 2 { return None; } if n == 1 { Some(\"ab\") } else { Some(\"c\") } }
+fn half(n: u64) -> Option<f64> { if n % 2 == 1 { None } else { Some(2.25) } }
+fn pair(n: u64) -> Option<P> { if n == 0 { None } else { Some(new P { a: n, b: 1.5 }) } }
+fn sort(n: u64) -> E { if n == 0 { return E.C; } if n == 1 { new E.N { n: 40 } } else { new E.F { f: 2.5, s: \"xyz\" } } }
+fn size(e: E) -> u64 { match e { E.N as x => x.n, E.F as x => x.s.len() + (if x.f > 2.0 { 100 } else { 0 }), E.C => 7 } }
+fn less(mut left: u64, n: u64) -> Option<u64> { if left < n { return None; } left -= n; Some(left) }
+fn down(n: u64) -> Option<u64> { if n == 0 { None } else if n == 1 { Some(5) } else { down(n - 1) } }
+fn check(n: u64) -> Result<u64, str> { if n > 3 { Err(\"large\") } else { Ok(n) } }
+fn twice(n: u64) -> Result<u64, str> { let x = check(n)?; let y = check(x + 1)?; Ok(x * 10 + y) }
+fn text(n: u64) -> Option<u64> { arena { let mut b = StrBuf.new(); b.push_u64(n); if b.len() > 1 { return None; } } Some(n) }
+";
+    engines::agree_all(
+        items,
+        "",
+        &[
+            (
+                "let v = [4, 5, 6]; let mut t = 0; for i in 3..8 { t = t * 10 + at(v, i).unwrap_or(9); } t",
+                90129,
+            ),
+            (
+                "let mut t = 0; for i in 0..5 { t = t * 10 + match part(i) { Some(s) => s.len(), None => 5 }; } t",
+                12155,
+            ),
+            (
+                "let mut t = 0.0; for i in 0..7 { t += half(i).unwrap_or(0.25); } if t == 9.75 { 675 } else { 1 }",
+                675,
+            ),
+            (
+                "let mut t = 0; for i in 0..3 { let p = pair(i).unwrap_or(new P { a: 8, b: 0.5 }); t = t * 10 + p.a; if p.b > 1.0 { t += 1; } } t",
+                823,
+            ),
+            (
+                "size(sort(0)) * 10000 + size(sort(1)) * 1000 + size(sort(2))",
+                110103,
+            ),
+            (
+                "let mut e = sort(0); let mut t = 0; for i in 0..3 { t = t * 1000 + size(e); e = sort(i + 1); } t",
+                7040103,
+            ),
+            (
+                "let mut left = 9; let mut n = 0; while less(mut left, 4).is_some() { n += 1; } n * 10 + left",
+                21,
+            ),
+            ("down(6).unwrap_or(1) * 10 + down(0).unwrap_or(1)", 51),
+            (
+                "let mut t = 0; for i in 1..5 { t = t * 100 + twice(i).unwrap_or(99); } t",
+                12239999,
+            ),
+            ("text(7).unwrap_or(1) * 10 + text(70).unwrap_or(1)", 71),
+            (
+                "let s = \"12,0,x,345\"; let mut pos = 0; let mut t = 0;
+                 while pos < s.len() {
+                     t = t * 1000 + s.parse_u64_at(pos).unwrap_or(777);
+                     pos = s.find_byte(44, pos).unwrap_or(s.len()) + 1;
+                 }
+                 t",
+                12000777345,
+            ),
+            (
+                "let kept = at([1, 2], 2); let other = kept; if other.is_some() { kept.unwrap_or(9) } else { 8 }",
+                1,
+            ),
+        ],
+    );
+    engines::agree_all(
+        items,
+        "Task",
+        &[(
+            "let mut left = 1; let mut t = 0; par_for i in 0..20 reduce(+: t) { t += at([3, 4], i).unwrap_or(1); } t + left",
+            20,
+        )],
+    );
+}

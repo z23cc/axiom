@@ -259,6 +259,12 @@ impl LlvmCodegen<'_> {
                         .ok()?;
                         dst
                     }
+                    SsaOp::Store { ptr, val } => {
+                        let val = values.get(val)?.clone();
+                        let word = self.box_ty_to_i64(&val.reg, &val.ty, body);
+                        writeln!(body, "  store i64 {word}, ptr {}", reg(ptr)?).ok()?;
+                        "0".into()
+                    }
                     SsaOp::Assert { cond, fault } if values.get(cond)?.ty == TypeExpr::Bool => {
                         self.emit_assert(reg(cond)?, *fault, body);
                         "0".into()

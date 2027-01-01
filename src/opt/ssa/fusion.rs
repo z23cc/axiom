@@ -11,7 +11,7 @@ impl SsaLowering<'_> {
         f: &FnDef,
         counter: &mut usize,
     ) -> Result<(SsaFn, Vec<SsaFn>, bool), String> {
-        let (mut body, mut workers) = self.lower_full_native(f, counter)?;
+        let (mut body, mut workers) = self.lower_full_direct(f, counter)?;
         let fused = body.fuse_vec_sum() > 0;
         for worker in &mut workers {
             worker.fuse_vec_sum();

@@ -249,6 +249,15 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 }
                 Ok(false)
             }
+            Stmt::Return { value, span } if !self.opened.is_empty() => {
+                let rty = self.current_ret_ty.clone();
+                let value = match value {
+                    Some(value) => Some(self.lower_expr_as(value, env, Some(&rty))?),
+                    None => None,
+                };
+                self.return_from_opened(value, *span);
+                Ok(true)
+            }
             Stmt::Return { value, span } => {
                 if let Some((next_turn, arenas)) = self.turn {
                     if let Some(value) = value {

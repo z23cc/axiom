@@ -113,7 +113,7 @@ fn main() -> u64 {
     for i in 0..16 {
         let v = solve(i / 4, i % 4);
         if v > 3 { return U64.MAX; }
-        encoded = encoded | (v << (2*i));
+        encoded |= v << (2*i);
     }
     encoded
 }

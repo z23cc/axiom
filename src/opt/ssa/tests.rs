@@ -859,14 +859,22 @@ fn hoisting_rewrites_both_sums_when_one_seeds_the_next() {
 
 #[test]
 fn a_key_is_looked_up_again_only_after_a_change() {
-    for (body, lookups) in [
-        ("m.get_or(k, 5)", 1),
-        ("m[k]", 1),
-        ("if m.has(k) { m[k] } else { 0 }", 1),
-        ("let a = m.get_or(k, 5); let b = m.get_or(k, 6); a +% b", 1),
-        ("if m.has(k) { m.remove(k); } m.get_or(k, 0)", 2),
-        ("let a = m.get_or(k, 5); m[k +% 1] = 2; a +% m[k]", 2),
-        ("m.get_or(k, 0) +% m.get_or(k +% 1, 0)", 2),
+    for (body, lookups, sets) in [
+        ("m.get_or(k, 5)", 1, 1),
+        ("m[k]", 1, 1),
+        ("if m.has(k) { m[k] } else { 0 }", 1, 1),
+        (
+            "let a = m.get_or(k, 5); let b = m.get_or(k, 6); a +% b",
+            1,
+            1,
+        ),
+        ("if m.has(k) { m.remove(k); } m.get_or(k, 0)", 2, 1),
+        ("let a = m.get_or(k, 5); m[k +% 1] = 2; a +% m[k]", 2, 2),
+        ("let a = m[k] / n; (a % n) +% m[k]", 1, 1),
+        ("m[k] += n; m[k] /= n; m[k]", 1, 1),
+        ("let a = m.get_or(k, 5); m[k] = a +% 1; a", 1, 2),
+        ("let a = m[k]; m.remove(k); m[k] = a; a", 1, 2),
+        ("m.get_or(k, 0) +% m.get_or(k +% 1, 0)", 2, 1),
     ] {
         for key in ["u64", "str"] {
             let body = if key == "str" {
@@ -880,10 +888,55 @@ fn a_key_is_looked_up_again_only_after_a_change() {
             let mut ssa = lower_first(&source);
             ssa.run_full_ssa_pipeline();
             ssa.verify_ssa().unwrap();
-            let found = instructions(&ssa)
-                .filter(|i| matches!(&i.op, SsaOp::RuntimeCall { callee, .. } if callee.ends_with("map_at")))
-                .count();
-            assert_eq!(found, lookups, "{source}\n{}", ssa.dump());
+            let calls = |name: &str| {
+                instructions(&ssa)
+                    .filter(|i| matches!(&i.op, SsaOp::RuntimeCall { callee, .. } if callee.ends_with(name)))
+                    .count()
+            };
+            let found = (calls("map_at"), calls("map_set"));
+            assert_eq!(found, (lookups, sets), "{source}\n{}", ssa.dump());
+        }
+    }
+}
+
+#[test]
+fn the_direct_backends_lower_small_functions_on_enums_in_place() {
+    for (main, calls) in [
+        ("find(n, 1).unwrap_or(n)", 0),
+        ("match find(n, 1) { Some(x) => x, None => 7 }", 0),
+        (
+            "let mut t = 0; for i in 0..n { t +%= find(i, n).unwrap_or(t); } t",
+            0,
+        ),
+        ("plain(n)", 1),
+        ("down(n).unwrap_or(1)", 1),
+    ] {
+        let source = format!(
+            "module m fn main(n: u64) -> u64 {{ {main} }}
+             fn find(a: u64, b: u64) -> Option<u64> {{ if a < b {{ return None; }} if a == 5 {{ return None; }} Some(a -% b) }}
+             fn plain(n: u64) -> u64 {{ let mut i = n; while i > 9 {{ i /= 2; }} i }}
+             fn down(n: u64) -> Option<u64> {{ if n == 0 {{ None }} else {{ down(n - 1) }} }}"
+        );
+        let mut module = parse_module(&source).unwrap();
+        crate::mono::specialize_module(&mut module);
+        let main = module.items.iter().find_map(|item| match item {
+            Item::Fn(f) if f.name == "main" => Some(f),
+            _ => None,
+        });
+        let lowering = SsaLowering::new(&module);
+        let (ssa, _, _) = lowering.lower_full_fast(main.unwrap(), &mut 0).unwrap();
+        ssa.verify_ssa().unwrap();
+        let count = |test: fn(&SsaOp) -> bool| instructions(&ssa).filter(|i| test(&i.op)).count();
+        let found = count(|op| matches!(op, SsaOp::Call { .. }));
+        assert_eq!(found, calls, "{source}\n{}", ssa.dump());
+        if calls == 0 {
+            let in_memory = count(|op| {
+                matches!(
+                    op,
+                    SsaOp::Alloca(_) | SsaOp::VariantInit { .. } | SsaOp::VariantTag { .. }
+                )
+            });
+            assert_eq!(in_memory, 0, "{source}\n{}", ssa.dump());
         }
     }
 }

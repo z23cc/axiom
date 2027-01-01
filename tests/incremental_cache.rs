@@ -144,6 +144,16 @@ fn changed_dependencies_match_a_fresh_compile() {
             (0, 2),
         ),
         (
+            "body in its caller",
+            "module m
+         enum E { A { n: u64 }, B }
+         fn g(x: u64) -> E { if x > 3 { new E.A { n: x } } else { E.B } }
+         fn main() -> u64 { match g(5) { E.A as a => a.n, E.B => 1 } }",
+            "x > 3",
+            "x > 9",
+            (0, 2),
+        ),
+        (
             "constant",
             "module m
          fn n() -> u64 { 11 }

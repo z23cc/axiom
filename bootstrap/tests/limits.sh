@@ -187,7 +187,8 @@ for value in 'let x: i64 = a; 0' 'let x: i64 = a + 1; 0' 'let x = i + a; 0' 'let
     'let x = -a; 0' 'if -a < 3 { 1 } else { 0 }' 'let x: i64 = -a; 0' 'let x = -(a + 1); 0' 'let n = 5; let x = -n; 0'; do
     reject 3 '[SIGN_MISMATCH] this value has the type u64, and this place needs i64' SIGN_MISMATCH "$value"
 done
-for value in 'let mut w: Vec<u64> = []; w.push(i); 0' 'let mut w: Vec<u64> = [a]; w[0] = i; 0' 'let w: Vec<u8> = [i]; 0'; do
+for value in 'let mut w: Vec<u64> = []; w.push(i); 0' 'let mut w: Vec<u64> = [a]; w[0] = i; 0' 'let w: Vec<u8> = [i]; 0' \
+    'if v.contains(i) { 1 } else { 0 }' 'if v.contains(-1) { 1 } else { 0 }'; do
     reject 3 'expected u64, found i64' SIGN_MISMATCH "$value"
 done
 for value in '9223372036854775807 + 1' '9223372036854775807 + 1 - 1' '9223372036854775808 - 1' '9223372036854775807 * 2' \

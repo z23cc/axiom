@@ -119,6 +119,10 @@ struct Generator<'r> {
     outdated: BTreeSet<usize>,
     /// Closures by the containers that they read or change.
     captures: BTreeMap<usize, usize>,
+    /// Containers that a closure changes.
+    changed_by_closures: BTreeSet<usize>,
+    /// Containers that the `for` loops around the current statement go through. Nothing changes them.
+    iterated: Vec<usize>,
     /// How often the current statement runs, and the sum of that for all of them.
     turns: u64,
     cost: u64,
@@ -137,6 +141,8 @@ pub(super) fn program(rng: &mut Rng, allowed: Allowed) -> (String, BTreeSet<&'st
         arenas: 0,
         outdated: BTreeSet::new(),
         captures: BTreeMap::new(),
+        changed_by_closures: BTreeSet::new(),
+        iterated: Vec::new(),
         turns: 1,
         cost: 0,
     };
@@ -335,7 +341,11 @@ impl Generator<'_> {
                     if at >= inner {
                         continue;
                     }
-                    if other.kind != Kind::Vec || !other.mutable || other.arenas != self.arenas {
+                    if other.kind != Kind::Vec
+                        || !other.mutable
+                        || other.arenas != self.arenas
+                        || self.iterated.contains(&other.id)
+                    {
                         return None;
                     }
                     refill.push(other.clone());
@@ -421,6 +431,7 @@ impl Generator<'_> {
             var.kind == Kind::Vec
                 && var.mutable
                 && var.arenas == self.arenas
+                && !self.iterated.contains(&var.id)
                 && self.moves.moved.get(&var.id) != Some(&true)
         };
         self.scope.iter().filter(can).cloned().collect()
@@ -599,6 +610,10 @@ impl Generator<'_> {
             7 => {
                 let v = self.any(Kind::Vec);
                 let v = v.filter(|v| v.mutable && self.allowed.closures_change_captures)?;
+                if self.iterated.contains(&v.id) {
+                    return None;
+                }
+                self.changed_by_closures.insert(v.id);
                 self.seen.insert("closure that changes its capture");
                 let g = self.declare("g", Kind::Closure, false);
                 self.capture(v.id);
@@ -737,12 +752,10 @@ impl Generator<'_> {
             }
             22 if depth < 3 => {
                 let v = self.any(Kind::Vec)?;
-                let stmts = self.rng.range(1, 4);
-                let turns = if self.allowed.closures_change_captures {
-                    MAX_LEN
-                } else {
-                    3
-                };
+                if self.changed_by_closures.contains(&v.id) {
+                    return None;
+                }
+                let (turns, stmts) = (3, self.rng.range(1, 4));
                 if !self.has_time_for(turns, stmts) {
                     return None;
                 }
@@ -751,7 +764,9 @@ impl Generator<'_> {
                 // read.
                 self.declare("iterated", Kind::Iterated, false);
                 self.share(self.names, v.id);
+                self.iterated.push(v.id);
                 let (e, body) = self.turns(depth, turns, stmts, Some("e"));
+                self.iterated.pop();
                 self.scope.pop();
                 format!("for {e} in {} {{\n{body}\n}}", v.name)
             }

@@ -366,6 +366,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         cargs.push((param.mode, cv));
                     }
                 }
+                if let Some(f) = self.opens(callee) {
+                    return self.open_call(f, &cargs, *span);
+                }
                 let rty = unwrap_ty(&target.ret_ty);
                 Ok(self.emit_ty(
                     rty,

@@ -130,6 +130,7 @@ pub fn is_ssa_direct_x86_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> bo
                 | SsaOp::Assert { .. }
                 | SsaOp::IntToBool(_)
                 | SsaOp::Load { .. }
+                | SsaOp::Store { .. }
                 | SsaOp::Crc32Byte { .. } => {}
                 SsaOp::RuntimeCall { args, .. }
                     if allow_jit_rt
@@ -968,6 +969,17 @@ fn emit_ssa_fn_x86_64_inner(
                     emit_load_mem_off(code, rd, rv, 0);
                     store_gpr(code, dst, rd);
                 }
+            }
+            SsaOp::Store { ptr, val } => {
+                let rv = mat_gpr(code, *ptr, RAX)?;
+                let rs = if val_types.get(val) == Some(&SsaType::F64) {
+                    let x = mat_fpr(code, *val, 0, RDX)?;
+                    emit_movq_gpr_xmm(code, RDX, x);
+                    RDX
+                } else {
+                    mat_gpr(code, *val, RDX)?
+                };
+                emit_store_mem_off(code, rv, 0, rs);
             }
             SsaOp::VecLen { vec_val, .. } => {
                 if let Some(dst) = dst_opt {

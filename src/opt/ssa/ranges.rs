@@ -171,22 +171,23 @@ impl SsaFn {
             _ => None,
         };
         let never_zero = |v: ValueId| match def(v) {
-            Some(&SsaOp::BinOp { op, lhs, rhs }) => match op {
-                BinOp::BitOr => [lhs, rhs].iter().any(|&v| {
-                    let calculated = match def(v) {
-                        Some(&SsaOp::BinOp {
-                            op: BinOp::BitXor,
-                            lhs,
-                            rhs,
-                        }) => constant(lhs)
-                            .zip(constant(rhs))
-                            .map(|(a, b)| a as u64 ^ b as u64),
-                        _ => constant(v).map(|n| n as u64),
-                    };
-                    calculated.is_some_and(|n| n != 0)
-                }),
-                _ => false,
-            },
+            Some(&SsaOp::BinOp {
+                op: BinOp::BitOr,
+                lhs,
+                rhs,
+            }) => [lhs, rhs].iter().any(|&v| {
+                let calculated = match def(v) {
+                    Some(&SsaOp::BinOp {
+                        op: BinOp::BitXor,
+                        lhs,
+                        rhs,
+                    }) => constant(lhs)
+                        .zip(constant(rhs))
+                        .map(|(a, b)| a as u64 ^ b as u64),
+                    _ => constant(v).map(|n| n as u64),
+                };
+                calculated.is_some_and(|n| n != 0)
+            }),
             _ => false,
         };
         let mut passed = Vec::new();
