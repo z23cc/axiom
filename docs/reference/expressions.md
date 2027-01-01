@@ -49,13 +49,14 @@ has no contract. Both runs return **5** because the scores are 0, 1, 2 and 2.
 Start with a literal, a name or a call such as `points(i)`. Parentheses group
 an expression, while a comma in `(x, y)` builds a tuple. Other forms include
 vector literals such as `[1, 2]`, field access `p.x`, indexing `a[i]` and
-method calls such as `v.len()`. See [Types](types.md) for the values these
+method calls such as `v.len()`. A vector or a map in any place can be indexed,
+as in `line.parts[i]` and `rows[i][j]`, also on the left side of an assignment. See [Types](types.md) for the values these
 operations accept.
 
 Use `let limit = 5;` for an immutable binding. Add `mut` to allow reassignment
 and a type after the name to specify it explicitly, as in the declaration of
 `total`. Assignment is a statement. The compound forms are `+=`, `-=`, `*=`,
-`/=` and `+%=`. Write `x = -y;` with a space to distinguish assignment of a
+`/=`, `%=`, `+%=`, `-%=`, `*%=`, `&=`, `|=`, `^=`, `<<=` and `>>=`. Write `x = -y;` with a space to distinguish assignment of a
 negative value from subtraction with `x -= y;`.
 
 Use `return value;` to leave the function early. In a function with a declared

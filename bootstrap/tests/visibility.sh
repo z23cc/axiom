@@ -115,4 +115,40 @@ reject hidden_enum 'fn main() -> u64 { let s = Internal.First; 0 }' \
 reject hidden_type 'fn get(h: Hidden) -> u64 { h.n }
 fn main() -> u64 { 0 }' PRIVATE_SYMBOL_ACCESS 2 'cannot access private symbol'
 
+# `pub` exports each kind of item, and makes the others of its module private.
+exports() {
+    printf 'module lib\n%s %s\n%s\n' "$1" "$2" 'fn hidden() -> u64 { 1 }' > "$out/lib.ax"
+    printf 'module use\nimport lib;\n%s\n' "$3" > "$out/use.ax"
+    status=0
+    "$compiler" --llvm "$out/use.ax" "$out/use.ll" > "$out/log" 2>&1 || status=$?
+    if [ "$((status > 0))" -ne "$4" ] || ! grep -Fq "$5" "$out/log"; then
+        echo "$1 $2: expected '$5', got exit $status" >&2
+        cat "$out/log" >&2
+        exit 1
+    fi
+    # Stage-0 knows no methods of a u64.
+    if [ -n "${AXIOM:-}" ] && [ "$name" != Z ]; then
+        status=0
+        "$AXIOM" check "$out/use.ax" > "$out/log" 2>&1 || status=$?
+        if [ "$((status > 0))" -ne "$4" ]; then
+            echo "$1 $2: Rust has exit $status" >&2
+            exit 1
+        fi
+    fi
+}
+while IFS='|' read -r item name use; do
+    exports pub "$item" "$use" 0 OK
+    exports pub "$item" 'fn main() -> u64 { hidden() }' 1 'private symbol `hidden`'
+    exports 'pub fn other() -> u64 { 1 }' "$item" "$use" 1 "private symbol \`$name\`"
+done <<'EOF'
+fn f() -> u64 { 1 }|f|fn main() -> u64 { f() }
+table T { a: u64 }|T|fn main() -> u64 uses { T } { T.len() }
+@server durable table T { a: u64 }|T|@server fn g() -> u64 uses { T } { T.len() } fn main() -> u64 { 0 }
+struct P { pub n: u64 }|P|fn main() -> u64 { let p = new P { n: 1 }; p.n }
+enum E { A, B }|E|fn main() -> u64 { let e = E.A; 0 }
+typestate W { A { n: u64 }, B { n: u64 } }|W|fn g(take w: W<A>) -> W<B> { new W.B { n: w.n } } fn main() -> u64 { 0 }
+trait Z { fn b(self) -> u64; }|Z|impl Z for u64 { fn b(self) -> u64 { 1 } } fn main() -> u64 { 0 }
+extern fn ext(x: u64) -> u64;|ext|fn main() -> u64 uses { Ffi } { sanitize(ext(1)) }
+EOF
+
 echo 'PASS module exports, private struct fields and methods'

@@ -13,20 +13,24 @@
 
 mod elements;
 mod places;
+mod sites;
 mod texts;
 
 use crate::ast::*;
 use crate::opt::contracts::Refinements;
 use crate::opt::generic_types::{parse_generic_inst_str, subst_type_expr, unlabelled};
 use crate::opt::walk::each_enum;
+use crate::parser::stable_operand;
 use crate::verify::builtins::{is_module, lookup};
 use crate::verify::check::{Diagnostic, parse_channel_elem_ty, parse_map_kv_tys};
 use crate::verify::expr_ty::{
     DeclaredTypes, TryKind, VarTy, closure_sig, hides_fn, pipeline_elem_ty, vec_elem_arg,
     vec_elem_ty,
 };
-use places::{Callee, Known};
+use places::{Callee, Known, let_stmt, read_field};
 pub(crate) use places::{check_places, is_compound_part};
+pub(crate) use sites::{Holds, Sites, site_types};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 pub(crate) use texts::{helper_of, is_text_call};
 
@@ -60,32 +64,35 @@ pub(crate) fn pattern_enum(typestate: &str) -> Option<&str> {
 /// Replaces every shorthand in `m`, which must have `Option` and `Result` linked. One that is
 /// wrong still becomes a value of some type, so that the module can be checked further.
 pub(crate) fn desugar(m: &mut Module) -> Vec<Diagnostic> {
-    let decls = Decls::of(m);
+    desugar_with(m, &Decls::of(m))
+}
+
+fn desugar_with(m: &mut Module, decls: &Decls) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     for item in &mut m.items {
         match item {
-            Item::Fn(f) => desugar_fn(&decls, f, None, &mut diagnostics),
+            Item::Fn(f) => desugar_fn(decls, f, None, &mut diagnostics),
             Item::Impl(im) => {
                 let this = TypeExpr::Named(im.target_ty.clone());
                 for f in &mut im.methods {
-                    desugar_fn(&decls, f, Some(&this), &mut diagnostics);
+                    desugar_fn(decls, f, Some(&this), &mut diagnostics);
                 }
             }
             Item::Test(t) => {
-                if !block_has_shorthand(&mut t.body) {
+                if decls.sites.is_none() && !block_has_shorthand(&mut t.body) {
                     continue;
                 }
-                let mut pass = Desugar::new(&decls, format!("test::{}", t.name), None);
+                let mut pass = Desugar::new(decls, format!("test::{}", t.name), None);
                 pass.block(&mut t.body, None);
                 pass.settle(0);
                 pass.write_types(&mut t.body);
                 diagnostics.append(&mut pass.diagnostics);
             }
             Item::TypeAlias(t) => {
-                if !has_shorthand(&mut t.predicate) {
+                if decls.sites.is_none() && !has_shorthand(&mut t.predicate) {
                     continue;
                 }
-                let mut pass = Desugar::new(&decls, t.name.clone(), None);
+                let mut pass = Desugar::new(decls, t.name.clone(), None);
                 pass.bind("self", Some(t.base_ty.clone()));
                 pass.expr(&mut t.predicate, Some(&TypeExpr::Bool));
                 pass.settle(0);
@@ -109,7 +116,7 @@ fn desugar_fn(decls: &Decls, f: &mut FnDef, this: Option<&TypeExpr>, out: &mut V
     for e in contract(f) {
         found |= has_shorthand(e);
     }
-    if !found {
+    if !found && decls.sites.is_none() {
         return;
     }
     let this: Subst = this
@@ -202,6 +209,8 @@ struct Decls {
     structs: BTreeMap<String, (Vec<String>, Vec<FieldDef>)>,
     enums: BTreeMap<String, Variants>,
     tables: BTreeMap<String, Vec<FieldDef>>,
+    /// What `site_types` collects.
+    sites: Option<RefCell<Sites>>,
 }
 
 fn base_name(ty: &str) -> &str {
@@ -217,6 +226,7 @@ impl Decls {
             structs: BTreeMap::new(),
             enums: BTreeMap::new(),
             tables: BTreeMap::new(),
+            sites: None,
         };
         for item in &m.items {
             match item {
@@ -670,6 +680,9 @@ impl<'a> Desugar<'a> {
                     return;
                 }
                 let found = found.map(|ty| self.known(&ty));
+                if is_vec_new(value) {
+                    self.note_elements(value.span(), &TypeExpr::U64);
+                }
                 if is_shorthand {
                     // Without it, the variable could only hold this variant.
                     *ty = found.clone();
@@ -699,6 +712,7 @@ impl<'a> Desugar<'a> {
                         self.decls.types.field(table, field).cloned()
                     }
                     LValue::Index { base, index, span } => {
+                        self.note_variable(*span, base);
                         let key = self.map_key(base);
                         let key = key.filter(|ty| places::check_store(ty, index));
                         self.place(index, key.as_ref(), Known::ToRunOnly);
@@ -808,6 +822,13 @@ impl<'a> Desugar<'a> {
         }
     }
 
+    /// Whether `[key]` is an element of a value of type `ty`.
+    fn has_elements(&self, ty: &TypeExpr) -> bool {
+        let (ty, _) = self.follow(ty);
+        matches!(self.decls.types.resolve(&ty), TypeExpr::Named(name)
+            if matches!(base_name(name), "Vec" | "Map" | "StrMap"))
+    }
+
     /// Whether `ty` is an enum, or a vector of them.
     fn holds_enum(&self, ty: &TypeExpr) -> bool {
         match self.decls.place_ty(self.decls.types.resolve(ty)) {
@@ -903,6 +924,9 @@ impl<'a> Desugar<'a> {
                 return self.construct(e, name, Some(args), span, expected);
             }
             _ => {}
+        }
+        if let Expr::MethodCall { receiver: name, .. } | Expr::TableIndex { table: name, .. } = e {
+            self.note_variable(span, name);
         }
         if let Expr::MethodCall { receiver, .. } = e
             && let Some(ty) = self.in_scope(receiver).flatten()
@@ -1077,12 +1101,14 @@ impl<'a> Desugar<'a> {
                     ty
                 }
                 None => {
+                    self.note_new_map(span, expected);
                     let ty = self.static_call(receiver, method, args, span);
                     self.empty_container(receiver, method, expected).or(ty)
                 }
             },
             Expr::MethodCallExpr { receiver, .. } => {
                 let ty = self.expr(receiver, None);
+                self.note_value(span, ty.as_ref());
                 if let Some(ty) = self.text_call(e, ty.as_ref()) {
                     return Some(ty);
                 }
@@ -1095,6 +1121,11 @@ impl<'a> Desugar<'a> {
                 else {
                     unreachable!()
                 };
+                if let Some(of_container) = element_method(method)
+                    && ty.as_ref().is_some_and(|ty| self.has_elements(ty))
+                {
+                    *method = of_container.into();
+                }
                 let ty = self.method_call(ty, method, args, expected, span);
                 self.check_receiver(receiver, method);
                 ty
@@ -2299,7 +2330,104 @@ fn make_signed(e: &mut Expr) {
 fn block_has_shorthand(b: &mut Block) -> bool {
     let mut found = false;
     each_expr(b, &mut |e| found = found || has_shorthand(e));
-    found
+    found || has_field_element(b)
+}
+
+fn has_field_element(b: &mut Block) -> bool {
+    b.stmts.iter_mut().any(|stmt| {
+        let mut found =
+            matches!(stmt, Stmt::Assign { target, .. } if indexed_field(target).is_some());
+        each_stmt_part(stmt, &mut |part| {
+            if let Part::Block(b) = part {
+                found = found || has_field_element(b);
+            }
+        });
+        found
+    })
+}
+
+/// The method of a vector or a map for `place[key]` and `place[key] = value`, as the parser writes
+/// them if `place` is not a variable.
+pub(crate) fn element_method(name: &str) -> Option<&'static str> {
+    match name {
+        "$index" => Some("get"),
+        "$set" => Some("set"),
+        _ => None,
+    }
+}
+
+/// The name of the field in the target `variable.field[key]`.
+pub(crate) fn indexed_field(target: &LValue) -> Option<&str> {
+    match target {
+        LValue::TableField { field, .. } => field.strip_prefix("$index"),
+        _ => None,
+    }
+}
+
+/// `variable.field[key] op value` as a call of `$set`. The key runs once and first, then `value`,
+/// and then the read of the old element.
+fn set_field_element(stmt: Stmt, out: &mut Vec<Stmt>) {
+    let Stmt::Assign {
+        target,
+        op,
+        mut value,
+        span,
+    } = stmt
+    else {
+        return out.push(stmt);
+    };
+    let Some(field) = indexed_field(&target).map(str::to_string) else {
+        return out.push(Stmt::Assign {
+            target,
+            op,
+            value,
+            span,
+        });
+    };
+    let LValue::TableField {
+        table,
+        mut key,
+        span: site,
+        ..
+    } = target
+    else {
+        unreachable!()
+    };
+    // A place for `site_types`.
+    let span = if site.line == 0 { site } else { span };
+    let place = read_field(&table, &field, span);
+    let element = |method: &str, args| Expr::MethodCallExpr {
+        receiver: Box::new(place.clone()),
+        method: method.into(),
+        args,
+        span,
+    };
+    if op != AssignOp::Assign {
+        let value_first = !stable_operand(&value);
+        for (name, e, first) in [
+            (places::KEY, &mut *key, value_first),
+            (places::BY, &mut value, value_first),
+        ] {
+            if !matches!(e, Expr::IntLit(..)) && (first || !stable_operand(e)) {
+                let e = std::mem::replace(e, Expr::Var(name.into(), span));
+                out.push(let_stmt(name, None, e, span));
+            }
+        }
+        value = Expr::Binary {
+            op: match op {
+                AssignOp::SubAssign => BinOp::Sub,
+                _ => BinOp::Add,
+            },
+            lhs: Box::new(element("$index", vec![CallArg::read((*key).clone())])),
+            rhs: Box::new(value),
+            span,
+        };
+    }
+    let args = vec![CallArg::read(*key), CallArg::read(value)];
+    out.push(Stmt::ExprStmt {
+        expr: element("$set", args),
+        span,
+    });
 }
 
 fn has_shorthand(e: &mut Expr) -> bool {
@@ -2318,6 +2446,7 @@ fn has_shorthand(e: &mut Expr) -> bool {
         | Expr::Call { callee: name, .. }
         | Expr::MethodCall { receiver: name, .. } => enum_of(name).is_some(),
         Expr::Match { arms, .. } => arms.iter().any(|arm| in_pattern(&arm.pattern)),
+        Expr::MethodCallExpr { method, .. } => element_method(method).is_some(),
         _ => false,
     };
     if !found {

@@ -623,6 +623,17 @@ impl SmtBuilder<'_> {
                     let present = self.has_key(&has, &len, &key, state);
                     Some((SymVal::Bool(present), None))
                 }
+                ("get_or", [_, _]) if has_zero(&val_ty) => {
+                    let key = Self::word(values.next()?)?;
+                    let default = values.next()?;
+                    let present = self.has_key(&has, &len, &key, state);
+                    let stored = if vals.is_empty() {
+                        self.any_elem(&val_ty, state)
+                    } else {
+                        SymVal::Int(self.select(&vals, &key, state), val_ty)
+                    };
+                    Some((self.either(&present, stored, default)?, None))
+                }
                 ("remove", [_]) => {
                     let key = Self::word(values.next()?)?;
                     let present = self.has_key(&has, &len, &key, state);

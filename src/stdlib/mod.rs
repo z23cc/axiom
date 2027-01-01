@@ -205,6 +205,14 @@ fn link(m: &mut Module, refs: Referenced) -> Vec<Diagnostic> {
     }
 }
 
+/// What the values in the linked `m` hold, for `fix --syntax`.
+pub(crate) fn site_types(m: &Module) -> shorthand::Sites {
+    let refs = referenced_items(m);
+    let mut linked = m.clone();
+    linked.items.extend(refs.items);
+    shorthand::site_types(&mut linked)
+}
+
 struct Referenced {
     items: Vec<Item>,
     pure: BTreeSet<String>,
@@ -717,6 +725,9 @@ fn collect_block_refs(blk: &Block, out: &mut BTreeSet<String>) {
                 if let LValue::TableField { key, .. } | LValue::Index { index: key, .. } = target {
                     collect_expr_refs(key, out);
                 }
+                if shorthand::indexed_field(target).is_some() {
+                    out.insert(NEEDS_DESUGAR.into());
+                }
                 collect_expr_refs(value, out);
             }
             Stmt::Return { value: Some(v), .. }
@@ -812,6 +823,9 @@ fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
         out.insert(NEEDS_DESUGAR.into());
     }
     if let Expr::MethodCall { method, .. } | Expr::MethodCallExpr { method, .. } = e {
+        if shorthand::element_method(method).is_some() {
+            out.insert(NEEDS_DESUGAR.into());
+        }
         if shorthand::is_text_call(e) {
             out.insert(NEEDS_DESUGAR.into());
             if let Some(helper) = shorthand::helper_of(method) {
