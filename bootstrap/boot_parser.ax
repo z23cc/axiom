@@ -233,28 +233,55 @@ fn parse_option_payload() -> u64
     name
 }
 
-fn parse_byte_element()
+// StrBuf or `Vec` or `Map` with its parameters, after the name.
+fn container_start(name: u64) -> bool
+    uses { State, Tokens }
+{
+    tok_is(name, "StrBuf") || (peek_k() == 62 && (tok_is(name, "Vec") || tok_is(name, "Map")))
+}
+
+fn parse_container(name: u64) -> u64
     uses { State, LoadedMods, Tokens, Io, Out, Console }
 {
-    let _lt = expect(62, "`<u8>` after `Vec`");
-    let elem = expect(20, "`u8` in `Vec<u8>`");
-    if !tok_is(elem, "u8") {
-        refuse(elem, "only Vec<u8> is supported as a container in a struct field");
+    if tok_is(name, "StrBuf") {
+        return 15;
+    }
+    let _lt = expect(62, "`<`");
+    let elem = expect(20, "an element or key type");
+    let mut ty: u64 = 0;
+    if tok_is(name, "Map") {
+        let _comma = expect(34, "`,`");
+        let value = expect(20, "`u64`");
+        if tok_is(value, "u64") && tok_is(elem, "str") {
+            ty = 14;
+        } else if tok_is(value, "u64") && tok_is(elem, "u64") {
+            ty = 16;
+        }
+    } else if tok_is(elem, "u8") {
+        ty = 10;
+    } else if tok_is(elem, "u64") {
+        ty = 13;
+    }
+    if ty == 0 {
+        refuse(elem, "only Vec<u8>, Vec<u64>, Map<str, u64> and Map<u64, u64> are supported as containers with a type parameter");
     }
     let _gt = expect(64, "`>`");
+    ty
 }
 
 fn parse_name_expr() -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
     let name = bump();
-    if tok_is(name, "Vec") && peek_k() == 62 && tok_is(State[0].pos + 1, "u8") {
-        parse_byte_element();
-        let _dot = expect(38, "`.` after `Vec<u8>`");
+    if container_start(name) {
+        let ty = parse_container(name);
+        let _dot = expect(38, "`.` after the container type");
         let constructor = expect(20, "the name of a constructor");
         let _lp = expect(30, "`(`");
         let args = parse_list(31, "`,` or `)`");
-        return new_node(180, name, constructor, args, list_len(args));
+        let call = new_node(180, name, constructor, args, list_len(args));
+        AstNodes[call].f = ty;
+        return call;
     }
     if tok_is(name, "None") {
         return new_node(150, name, 0, 0, 0);
@@ -795,6 +822,18 @@ fn type_name(ty: u64) -> str
     }
     if ty == 10 {
         return "Vec<u8>";
+    }
+    if ty == 13 {
+        return "Vec<u64>";
+    }
+    if ty == 14 {
+        return "Map<str, u64>";
+    }
+    if ty == 15 {
+        return "StrBuf";
+    }
+    if ty == 16 {
+        return "Map<u64, u64>";
     }
     if ty == 19 {
         return "Tainted<i64>";
@@ -1503,9 +1542,8 @@ fn parse_fields(is_struct: bool, visibility: bool) -> u64
             let mut ty = type_code(tok);
             if tok_is(tok, "Option") && peek_k() == 62 {
                 ty = resolve_option(parse_option_payload());
-            } else if visibility && tok_is(tok, "Vec") && peek_k() == 62 {
-                parse_byte_element();
-                ty = 10;
+            } else if visibility && container_start(tok) {
+                ty = parse_container(tok);
             } else if ty != 2 && ty != 3 && ty != 4 && !is_struct_type(ty) {
                 refuse(tok, "only u64, bool, str, named structs and Option<Record> are supported as struct fields");
             }
