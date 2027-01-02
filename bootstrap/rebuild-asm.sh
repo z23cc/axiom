@@ -44,17 +44,17 @@ if command -v rustc >/dev/null || command -v cargo >/dev/null; then
 fi
 shasum -a 256 -c bootstrap/seed/SHA256SUMS
 
-for unit in axiom_core ax_bytes_hw; do
+for unit in axiom_core ax_bytes_hw ax_tensor; do
     clang -O2 -ffunction-sections -fdata-sections -c "runtime/$unit.c" -o "$work/$unit.o"
 done
 
 link_ll() {
     case "$host" in
         Darwin-arm64)
-            clang -O0 -Wno-override-module "$work/axiom_core.o" "$work/ax_bytes_hw.o" "$1" -o "$2" -Wl,-dead_strip
+            clang -O0 -Wno-override-module "$work/axiom_core.o" "$work/ax_bytes_hw.o" "$work/ax_tensor.o" "$1" -o "$2" -Wl,-dead_strip
             ;;
         Linux-x86_64)
-            clang -O0 -Wno-override-module "$work/axiom_core.o" "$work/ax_bytes_hw.o" "$1" -o "$2" -Wl,--gc-sections -pthread -lm
+            clang -O0 -Wno-override-module "$work/axiom_core.o" "$work/ax_bytes_hw.o" "$work/ax_tensor.o" "$1" -o "$2" -Wl,--gc-sections -pthread -lm
             ;;
     esac
 }
@@ -63,11 +63,11 @@ link_stage() {
     case "$host" in
         Darwin-arm64)
             # ZERO LLVM, ZERO `/usr/bin/as`: direct Mach-O .o straight to system linker!
-            cc "$1" "$work/axiom_core.o" "$work/ax_bytes_hw.o" -Wl,-dead_strip -o "$2"
+            cc "$1" "$work/axiom_core.o" "$work/ax_bytes_hw.o" "$work/ax_tensor.o" -Wl,-dead_strip -o "$2"
             ;;
         Linux-x86_64)
             # ZERO LLVM, ZERO `/usr/bin/as`: direct ELF64 .o straight to system linker!
-            cc "$1" "$work/axiom_core.o" "$work/ax_bytes_hw.o" -Wl,--gc-sections -pthread -lm -o "$2"
+            cc "$1" "$work/axiom_core.o" "$work/ax_bytes_hw.o" "$work/ax_tensor.o" -Wl,--gc-sections -pthread -lm -o "$2"
             ;;
     esac
 }
@@ -89,6 +89,7 @@ sh bootstrap/check.sh "$work/second"
 
 cp -f "$work/axiom_core.o" target/bootstrap/runtime/axiom_core.o
 cp -f "$work/ax_bytes_hw.o" target/bootstrap/runtime/ax_bytes_hw.o
+cp -f "$work/ax_tensor.o" target/bootstrap/runtime/ax_tensor.o
 cp -f "$work/second" target/bootstrap/axiomc-native
 mv -f "$work/second" target/bootstrap/axiomc-asm
 echo "Native self-hosting fixed point ($mode) verified. Compiler: target/bootstrap/axiomc-native"

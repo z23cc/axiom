@@ -445,7 +445,7 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (2, p("", "1 = 2; 1"), "t:4:5: only a variable, struct field, table column or element"),
         (3, p("", "if true { 1 } else { false }"), "t:4:24: expected u64, found bool"),
         // Items.
-        (2, p("struct P { x: i64 }", "1"), "t:2:15: only u64, bool, str, Ptr, named structs and Option<Record> are supported as struct fields"),
+        (2, p("struct P { x: HttpHandler }", "1"), "t:2:15: only scalars, Tensor, Ptr, enums, named structs and Option are supported as struct fields"),
         (2, p("enum E {}", "1"), "t:2:6: an enum without variants"),
         (3, p("test \"a\" { while false decreases { 1 } { } }", "1"), "t:2:12: an `invariant` or `decreases` in a test"),
         (3, p("test \"a\" { assert(1); }", "1"), "t:2:19: expected bool, found u64"),
@@ -486,7 +486,7 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (3, text("module t\nfn main() -> u64 { let x = 1; comptime(x + 1) }\n"), "t:2:40: a variable in `comptime`"),
         (3, p("", "comptime(1 - 2)"), "arithmetic overflow in `comptime`"),
         (3, p("", "comptime(1 / 0)"), "division by zero in `comptime`"),
-        (3, p("fn g(x: u64) -> u64 { x }\nfn f(x: u64) -> u64 ensures |r| { r == g(x) } { x }", "1"), "t:3:40: a call in a contract"),
+        (3, p("fn g(x: u64) -> u64 { let y = x; y }\nfn f(x: u64) -> u64 ensures |r| { r == g(x) } { x }", "1"), "t:3:40: a call in a contract"),
         (3, p(wrong_signature, "1"), "another signature than in the trait"),
         (3, p("impl Z for u64 { fn b(self) -> u64 { 1 } }", "1"), "t:2:6: undefined trait `Z`"),
         // Input. Without a header there is no module name for the place.

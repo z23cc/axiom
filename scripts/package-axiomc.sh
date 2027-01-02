@@ -24,8 +24,9 @@ esac
 BIN="$ROOT/target/bootstrap/axiomc-native"
 RT_CORE="$ROOT/target/bootstrap/runtime/axiom_core.o"
 RT_BYTES="$ROOT/target/bootstrap/runtime/ax_bytes_hw.o"
+RT_TENSOR="$ROOT/target/bootstrap/runtime/ax_tensor.o"
 
-if [ ! -x "$BIN" ] || [ ! -f "$RT_CORE" ] || [ ! -f "$RT_BYTES" ]; then
+if [ ! -x "$BIN" ] || [ ! -f "$RT_CORE" ] || [ ! -f "$RT_BYTES" ] || [ ! -f "$RT_TENSOR" ]; then
     echo "[package-axiomc] Building native self-hosted compiler & runtime objects..." >&2
     sh "$ROOT/bootstrap/rebuild-asm.sh" >&2
 fi
@@ -38,9 +39,9 @@ mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/stdlib"
 cp -f "$BIN" "$STAGE/bin/axiomc"
 chmod 0755 "$STAGE/bin/axiomc"
 if [ "$OS" = "darwin" ] && command -v libtool >/dev/null 2>&1; then
-    libtool -static -o "$STAGE/lib/libaxiom_rt.a" "$RT_CORE" "$RT_BYTES"
+    libtool -static -o "$STAGE/lib/libaxiom_rt.a" "$RT_CORE" "$RT_BYTES" "$RT_TENSOR"
 else
-    ar rcs "$STAGE/lib/libaxiom_rt.a" "$RT_CORE" "$RT_BYTES"
+    ar rcs "$STAGE/lib/libaxiom_rt.a" "$RT_CORE" "$RT_BYTES" "$RT_TENSOR"
 fi
 cp -f "$ROOT"/src/stdlib/*.ax "$STAGE/stdlib/"
 

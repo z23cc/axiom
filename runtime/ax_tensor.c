@@ -1095,3 +1095,39 @@ void* axiom_tensor_load_gguf(const char* path) {
     axiom_gguf_drop(g);
     return t ? t : ax_tensor_alloc(0, 0);
 }
+
+static inline double ax_tensor_bits_to_f64(uint64_t b) {
+    double d;
+    memcpy(&d, &b, sizeof(d));
+    return d;
+}
+
+static inline uint64_t ax_tensor_f64_to_bits(double d) {
+    uint64_t b;
+    memcpy(&b, &d, sizeof(b));
+    return b;
+}
+
+void* axiom_tensor_fill_bits(uint64_t rows, uint64_t cols, uint64_t bits) {
+    return axiom_tensor_fill(rows, cols, ax_tensor_bits_to_f64(bits));
+}
+
+uint64_t axiom_tensor_get_bits(void* tp, uint64_t r, uint64_t c) {
+    return ax_tensor_f64_to_bits(axiom_tensor_get(tp, r, c));
+}
+
+void axiom_tensor_set_bits(void* tp, uint64_t r, uint64_t c, uint64_t bits) {
+    axiom_tensor_set(tp, r, c, ax_tensor_bits_to_f64(bits));
+}
+
+uint64_t axiom_tensor_sum_bits(void* tp) {
+    return ax_tensor_f64_to_bits(axiom_tensor_sum(tp));
+}
+
+uint64_t axiom_tensor_mse_loss_bits(void* pred_p, void* tgt_p) {
+    return ax_tensor_f64_to_bits(axiom_tensor_mse_loss(pred_p, tgt_p));
+}
+
+void axiom_tensor_sgd_step_bits(void* param_p, void* grad_p, uint64_t bits) {
+    axiom_tensor_sgd_step(param_p, grad_p, ax_tensor_bits_to_f64(bits));
+}

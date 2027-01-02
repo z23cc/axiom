@@ -570,7 +570,7 @@ fn sort_problem(ty: u64) -> str
     if contains_enum(ty) {
         return ": the self-hosted prover cannot use enums";
     }
-    if ty == 17 || ty == handler_type() || is_tainted_type(ty) {
+    if ty == tensor_type() || ty == 17 || ty == handler_type() || is_tainted_type(ty) {
         return ": the self-hosted prover cannot use Ptr, Tainted or handler values";
     }
     if owns_resource(ty) {
@@ -812,6 +812,86 @@ fn first_count(fi: u64, nid: u64) -> bool
 // an arbitrary number, and a value of it outside of 0..len stands for 0. So an empty vector counts
 // 0, also at the head of a loop or in the result of a call. The real count is one choice for `any`,
 // for which all facts of vc_counts hold as well. So these never exclude a run of the program.
+fn pure_term_ok(nid: u64) -> bool
+    uses { State, Methods, Tokens, AstNodes, Params, Fns }
+{
+    if nid == 0 || meaning(nid) == 0 {
+        return false;
+    }
+    let k = AstNodes[nid].kind;
+    if k == 1 || k == 2 || k == 9 {
+        return true;
+    }
+    if k == 6 || k == 32 {
+        return pure_term_ok(AstNodes[nid].a);
+    }
+    if k == 3 {
+        return pure_term_ok(AstNodes[nid].b) && pure_term_ok(AstNodes[nid].c);
+    }
+    if k == 25 {
+        return pure_term_ok(AstNodes[nid].a) && pure_term_ok(AstNodes[nid].b) && pure_term_ok(AstNodes[nid].c);
+    }
+    false
+}
+
+fn pure_contract_fn(fi: u64) -> bool
+    uses { State, Methods, Tokens, AstNodes, Params, Fns }
+{
+    if Fns[fi].uses_head != 0 {
+        return false;
+    }
+    let r = Fns[fi].ret;
+    if r != 2 && r != 3 && r != 7 {
+        return false;
+    }
+    let body = Fns[fi].body;
+    if AstNodes[body].a != 0 || AstNodes[body].b == 0 {
+        return false;
+    }
+    let mut p = Fns[fi].param_head;
+    while p != 0 {
+        let pt = Params[p].ty;
+        if pt != 2 && pt != 3 && pt != 7 {
+            return false;
+        }
+        p = Params[p].next;
+    }
+    pure_term_ok(AstNodes[body].b)
+}
+
+fn smt_pure_functions(fi: u64)
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
+{
+    let mut emitted = Map<u64, u64>.new();
+    let mut nid = Fns[fi].first_node;
+    while nid < Fns[fi].last_node {
+        if AstNodes[nid].kind == 4 {
+            let callee = AstNodes[nid].e;
+            if callee != fi && !emitted.has(callee) && pure_contract_fn(callee) {
+                emitted[callee] = 1;
+                smt_slot("(define-fun pf", callee);
+                Out.str(" (");
+                let mut p = Fns[callee].param_head;
+                let mut slot: u64 = 0;
+                while p != 0 {
+                    smt_slot("(s", slot);
+                    Out.str(" ");
+                    smt_sort(Params[p].ty);
+                    Out.str(")");
+                    slot += 1;
+                    p = Params[p].next;
+                }
+                Out.str(") ");
+                smt_sort(Fns[callee].ret);
+                Out.str(" ");
+                smt_term(AstNodes[Fns[callee].body].b);
+                Out.str(")\n");
+            }
+        }
+        nid += 1;
+    }
+}
+
 fn smt_count_functions()
     uses { AstNodes, Out }
 {
@@ -1519,6 +1599,20 @@ fn smt_term(nid: u64)
             smt_term(ListItems[AstNodes[nid].b].node_id);
             Out.str(")))");
         }
+    } else if k == 4 && AstNodes[nid].d == 1 && pure_contract_fn(AstNodes[nid].e) {
+        let callee = AstNodes[nid].e;
+        if AstNodes[nid].b == 0 {
+            smt_slot("pf", callee);
+        } else {
+            smt_slot("(pf", callee);
+            let mut arg = AstNodes[nid].b;
+            while arg != 0 {
+                Out.str(" ");
+                smt_term(ListItems[arg].node_id);
+                arg = ListItems[arg].next;
+            }
+            Out.str(")");
+        }
     } else if k == 4 || k == 5 || k == 1003 || k == 1009 || k == 1012 {
         // An arbitrary value of its own. Of a str this is all that the prover knows.
         Out.str("c");
@@ -1658,6 +1752,28 @@ fn smt_contract(call: u64, fi: u64, post: bool)
     }
     if !post {
         smt_conditions(Fns[fi].req_head);
+    } else if pure_contract_fn(fi) {
+        Out.str("(and ");
+        if Fns[fi].ens_head != 0 {
+            smt_facts(Fns[fi].ens_head);
+        } else {
+            Out.str("true");
+        }
+        Out.str(" (= c");
+        Out.u64(call);
+        Out.str(" ");
+        if Fns[fi].param_count == 0 {
+            smt_slot("pf", fi);
+        } else {
+            smt_slot("(pf", fi);
+            let mut pi: u64 = 0;
+            while pi < Fns[fi].param_count {
+                smt_slot(" s", pi);
+                pi += 1;
+            }
+            Out.str(")");
+        }
+        Out.str("))");
     } else if Fns[fi].ens_head != 0 {
         smt_facts(Fns[fi].ens_head);
     } else {
@@ -2432,6 +2548,7 @@ fn smt_declarations(fi: u64)
     declare_start(AstNodes[body].e, AstNodes[body].c);
     declare_versions("q", AstNodes[body].d);
     smt_count_functions();
+    smt_pure_functions(fi);
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
         if (AstNodes[nid].kind == 4 || AstNodes[nid].kind == 5 || meaning(nid) == 1003) && AstNodes[nid].ty != 1 {

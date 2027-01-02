@@ -734,6 +734,14 @@ fn parse_primary() -> u64
     if k == 20 {
         return parse_name_expr();
     }
+    if k == 185 {
+        let tok = bump();
+        let mut name_tok: u64 = 0;
+        if peek_k() == 20 {
+            name_tok = bump();
+        }
+        return new_node(283, tok, name_tok, 0, 0);
+    }
     if k == 181 {
         let tok = bump();
         let _lp = expect(30, "`(`");
@@ -1267,10 +1275,14 @@ pub fn builtin_type(tok: u64) -> u64
     uses { State, Tokens, Types }
 {
     let len = Tokens[tok].len;
-    if len != 3 && len != 4 && len != 11 {
+    if len != 3 && len != 4 && len != 6 && len != 11 {
         return 0;
     }
     let b0 = State[0].text.byte_at_or(Tokens[tok].start, 0);
+    if len == 6 {
+        if b0 == 84 && tok_is(tok, "Tensor") { return 576460752303423488; }
+        return 0;
+    }
     if len == 3 {
         if b0 == 117 && tok_is(tok, "u64") { return 2; }
         if b0 == 102 && tok_is(tok, "f64") { return 6; }
@@ -1513,6 +1525,10 @@ fn parse_tuple_type() -> u64
     intern_tuple_struct(packed, arity)
 }
 
+pub fn tensor_type() -> u64 {
+    576460752303423488
+}
+
 pub fn handler_type() -> u64 {
     1152921504606846976
 }
@@ -1550,7 +1566,7 @@ fn tainted_name(ty: u64) -> str {
 
 // The types that pass between C and this compiler in one register.
 fn is_foreign_type(ty: u64) -> bool {
-    ty == 2 || ty == 3 || ty == 4 || ty == 7 || ty == 17
+    ty == 2 || ty == 3 || ty == 4 || ty == 7 || ty == tensor_type() || ty == 17
 }
 
 pub fn is_state_type(ty: u64) -> bool {
@@ -1857,7 +1873,7 @@ fn parse_signature_type(free_fn: bool) -> u64
         return parse_state_type(tok);
     }
     let scalar = (ty >= 2 && ty <= 4) || ty == 6 || ty == 7;
-    if !scalar && !(free_fn && (is_enum_type(ty) || is_struct_type(ty) || ty == 17 || ty == handler_type())) {
+    if !scalar && !(free_fn && (is_enum_type(ty) || is_struct_type(ty) || ty == tensor_type() || ty == 17 || ty == handler_type())) {
         refuse_name(tok, "", " may not be the type of this parameter, result or column in the self-hosted subset");
     }
     ty
@@ -2906,8 +2922,8 @@ fn parse_fields(is_struct: bool, visibility: bool) -> u64
                 ty = parse_key_type();
             } else if visibility && container_start(tok) {
                 ty = parse_container(tok);
-            } else if ty != 2 && ty != 3 && ty != 4 && ty != 6 && ty != 17 && !is_struct_type(ty) {
-                refuse(tok, "only u64, bool, str, Ptr, named structs and Option<Record> are supported as struct fields");
+            } else if ty != 2 && ty != 3 && ty != 4 && ty != 6 && ty != 7 && ty != tensor_type() && ty != 17 && !is_struct_type(ty) && !is_enum_type(ty) {
+                refuse(tok, "only scalars, Tensor, Ptr, enums, named structs and Option are supported as struct fields");
             }
             add_param(col, ty, count);
             Params[Params.len() - 1].is_private = private_field;
@@ -2986,7 +3002,7 @@ fn parse_value_type(self_ty: u64) -> u64
     if is_struct_type(self_ty) && peek_k() == 20 {
         let tok = State[0].pos;
         let ty = type_code(tok);
-        free_fn = is_struct_type(ty) || is_enum_type(ty) || ty == 17 || ty == handler_type() || tok_is(tok, "Tainted")
+        free_fn = is_struct_type(ty) || is_enum_type(ty) || ty == tensor_type() || ty == 17 || ty == handler_type() || tok_is(tok, "Tainted")
             || tok_is(tok, "Option") || tok_is(tok, "Result") || generic_struct_def(tok) != 0;
     }
     parse_signature_type(free_fn)

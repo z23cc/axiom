@@ -527,6 +527,57 @@ fn x64a_drop_vec_addr(addr_reg: str, ty: u64)
     uses { State, AstNodes, Params, Out }
 {
     let t = asm_unwrap_state(ty);
+    if is_option_type(t) {
+        let pty = option_payload(t);
+        if is_owner(pty) {
+            let l_done = x64a_lbl();
+            Out.str("  sub rsp, 16\n  mov [rsp], ");
+            Out.str(addr_reg);
+            Out.str("\n  cmp qword ptr [");
+            Out.str(addr_reg);
+            Out.str("], 0\n  je .L");
+            Out.u64(l_done);
+            Out.str("\n  mov rdi, [rsp]\n  add rdi, 8\n");
+            x64a_drop_vec_addr("rdi", pty);
+            x64a_emit_lbl(l_done);
+            Out.str("  add rsp, 16\n");
+        }
+        return;
+    }
+    if is_result_type(t) {
+        let ok_ty = result_payload(t, 1);
+        let err_ty = result_payload(t, 2);
+        if is_owner(ok_ty) || is_owner(err_ty) {
+            let l_err = x64a_lbl();
+            let l_done = x64a_lbl();
+            Out.str("  sub rsp, 16\n  mov [rsp], ");
+            Out.str(addr_reg);
+            Out.str("\n  cmp qword ptr [");
+            Out.str(addr_reg);
+            Out.str("], 0\n  je .L");
+            Out.u64(l_err);
+            Out.str("\n");
+            if is_owner(ok_ty) {
+                let off = asm_field_word_off(t, 1) * 8;
+                Out.str("  mov rdi, [rsp]\n");
+                if off > 0 { Out.str("  add rdi, "); Out.u64(off); Out.str("\n"); }
+                x64a_drop_vec_addr("rdi", ok_ty);
+            }
+            Out.str("  jmp .L");
+            Out.u64(l_done);
+            Out.str("\n");
+            x64a_emit_lbl(l_err);
+            if is_owner(err_ty) {
+                let off = asm_field_word_off(t, 2) * 8;
+                Out.str("  mov rdi, [rsp]\n");
+                if off > 0 { Out.str("  add rdi, "); Out.u64(off); Out.str("\n"); }
+                x64a_drop_vec_addr("rdi", err_ty);
+            }
+            x64a_emit_lbl(l_done);
+            Out.str("  add rsp, 16\n");
+        }
+        return;
+    }
     if is_struct_type(t) {
         Out.str("  sub rsp, 16\n  mov [rsp], ");
         Out.str(addr_reg);
@@ -544,7 +595,7 @@ fn x64a_drop_vec_addr(addr_reg: str, ty: u64)
                     Out.u64(off);
                     Out.str("\n");
                 }
-                if is_struct_type(asm_unwrap_state(fty)) {
+                if is_struct_type(asm_unwrap_state(fty)) || is_option_type(fty) || is_result_type(fty) {
                     x64a_drop_vec_addr("rdi", fty);
                 } else {
                     Out.str("  mov rdi, [rdi]\n");
@@ -565,7 +616,7 @@ fn x64a_drop_vec_slot(slot: u64, ty: u64)
     uses { State, AstNodes, Params, Fns, SymTab, Out }
 {
     let t = asm_unwrap_state(ty);
-    if is_struct_type(t) {
+    if is_struct_type(t) || is_option_type(t) || is_result_type(t) {
         x64a_slot_addr(slot, "rdi");
         x64a_drop_vec_addr("rdi", t);
         return;
@@ -949,14 +1000,14 @@ fn x64a_arg_at(args: u64, idx: u64) -> u64
 }
 
 fn x64a_copies_buffer(nid: u64) -> bool
-    uses { Methods, AstNodes }
+    uses { Methods, AstNodes, Params }
 {
     ((AstNodes[nid].kind == 181 && !owns_vector(AstNodes[nid].d)) || (AstNodes[nid].kind == 7 && AstNodes[nid].d == 2))
         && same_text(Methods[AstNodes[nid].e].symbol, "axiom_strbuf_as_str")
 }
 
 fn x64a_borrow_texts(args: u64, row: u64)
-    uses { Methods, AstNodes, ListItems }
+    uses { Methods, AstNodes, ListItems, Params }
 {
     let recv = Methods[row].recv;
     if !(same_text(recv, "Str") && Methods[row].ret != 4) && !same_text(recv, "Map<str, u64>") {
@@ -1229,6 +1280,12 @@ fn x64a_invoke_call(
             Out.str("  lea rax, [rsp + ");
             Out.u64(off_sp);
             Out.str("]\n");
+            if drop_literals && owns_vector(arg_node) {
+                Out.str("  mov [rsp + ");
+                Out.u64(pushed_words * 16 + cur_drop_off);
+                Out.str("], rax\n");
+                cur_drop_off += 8;
+            }
             if owns_vector(arg_node) || x64a_moves_vector(arg_node) {
                 x64a_push_temp_owner("rax", aty);
             }
@@ -1324,10 +1381,24 @@ fn x64a_invoke_call(
             let arg_node = x64a_arg_at(args, idx);
             if owns_vector(arg_node) {
                 drop_idx -= 1;
-                Out.str("  mov rdi, [rsp + ");
-                Out.u64(ret_save + ind_bytes + drop_idx * 8);
-                Out.str("]\n");
-                x64a_emit_drop_call(AstNodes[arg_node].ty);
+                let aty = AstNodes[arg_node].ty;
+                let doff = ret_save + ind_bytes + drop_idx * 8;
+                if asm_is_indirect(aty) {
+                    Out.str("  mov rdi, [rsp + ");
+                    Out.u64(doff);
+                    Out.str("]\n");
+                    x64a_drop_vec_addr("rdi", aty);
+                } else if is_struct_type(aty) {
+                    Out.str("  lea rdi, [rsp + ");
+                    Out.u64(doff);
+                    Out.str("]\n");
+                    x64a_drop_vec_addr("rdi", aty);
+                } else {
+                    Out.str("  mov rdi, [rsp + ");
+                    Out.u64(doff);
+                    Out.str("]\n");
+                    x64a_emit_drop_call(aty);
+                }
             }
         }
         if !ret_ind {
@@ -1834,14 +1905,21 @@ fn x64a_option_method(nid: u64)
     }
     if AstNodes[nid].d == 1 || AstNodes[nid].d == 2 {
         if obytes > 0 {
-            Out.str("  mov rax, [rsp]\n  add rsp, ");
+            Out.str("  mov rax, [rsp]\n");
+            if AstNodes[nid].d == 2 { Out.str("  xor rax, 1\n"); }
+            if owns_vector(AstNodes[nid].c) {
+                Out.str("  sub rsp, 16\n  mov [rsp], rax\n  lea rdi, [rsp + 16]\n");
+                x64a_drop_vec_addr("rdi", ty);
+                Out.str("  mov rax, [rsp]\n  add rsp, 16\n");
+            }
+            Out.str("  add rsp, ");
             Out.u64(obytes);
             Out.str("\n");
         } else {
             x64a_slot_addr(AstNodes[nid].e, "r11");
             Out.str("  mov rax, [r11]\n");
+            if AstNodes[nid].d == 2 { Out.str("  xor rax, 1\n"); }
         }
-        if AstNodes[nid].d == 2 { Out.str("  xor rax, 1\n"); }
         return;
     }
     let def_node = ListItems[AstNodes[nid].b].node_id;
@@ -1884,13 +1962,67 @@ fn x64a_result_method(nid: u64)
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
 {
     let slot = AstNodes[nid].e;
+    let recv = AstNodes[nid].f;
+    let ty = AstNodes[nid].c;
     if AstNodes[nid].kind == 220 {
+        if recv != 0 {
+            let rbytes = x64a_align16(asm_type_words(ty) * 8);
+            Out.str("  sub rsp, ");
+            Out.u64(rbytes);
+            Out.str("\n  mov r10, rsp\n");
+            x64a_expr_into(recv);
+            Out.str("  mov rax, [rsp]\n");
+            if AstNodes[nid].d != 1 { Out.str("  xor rax, 1\n"); }
+            if owns_vector(recv) {
+                Out.str("  sub rsp, 16\n  mov [rsp], rax\n  lea rdi, [rsp + 16]\n");
+                x64a_drop_vec_addr("rdi", ty);
+                Out.str("  mov rax, [rsp]\n  add rsp, 16\n");
+            }
+            Out.str("  add rsp, ");
+            Out.u64(rbytes);
+            Out.str("\n");
+            return;
+        }
         x64a_slot_addr(slot, "r11");
         Out.str("  mov rax, [r11]\n");
         if AstNodes[nid].d != 1 { Out.str("  xor rax, 1\n"); }
         return;
     }
     let res_ty = AstNodes[nid].ty;
+    if recv != 0 {
+        let rbytes = x64a_align16(asm_type_words(ty) * 8);
+        if asm_is_indirect(res_ty) {
+            let l_keep = x64a_lbl();
+            Out.str("  sub rsp, 16\n  mov [rsp], r10\n  sub rsp, ");
+            Out.u64(rbytes);
+            Out.str("\n  mov r10, rsp\n");
+            x64a_expr_into(recv);
+            Out.str("  mov r10, [rsp + ");
+            Out.u64(rbytes);
+            Out.str("]\n");
+            x64a_expr_into(AstNodes[nid].b);
+            Out.str("  cmp qword ptr [rsp], 0\n  je .L");
+            Out.u64(l_keep);
+            Out.str("\n  mov r10, [rsp + ");
+            Out.u64(rbytes);
+            Out.str("]\n  lea rsi, [rsp + 8]\n");
+            x64a_memcpy("r10", "rsi", asm_type_words(res_ty));
+            x64a_emit_lbl(l_keep);
+            Out.str("  add rsp, ");
+            Out.u64(rbytes);
+            Out.str("\n  mov r10, [rsp]\n  add rsp, 16\n");
+            return;
+        }
+        Out.str("  sub rsp, ");
+        Out.u64(rbytes);
+        Out.str("\n  mov r10, rsp\n");
+        x64a_expr_into(recv);
+        x64a_expr(AstNodes[nid].b);
+        Out.str("  cmp qword ptr [rsp], 0\n  cmovne rax, [rsp + 8]\n  add rsp, ");
+        Out.u64(rbytes);
+        Out.str("\n");
+        return;
+    }
     if asm_is_indirect(res_ty) {
         let l_keep = x64a_lbl();
         Out.str("  sub rsp, 16\n  mov [rsp], r10\n");
@@ -2004,6 +2136,7 @@ fn x64a_cond_or_variant(nid: u64)
         if res_ind { Out.str("  mov r10, [rsp]\n  add rsp, 16\n"); }
         return;
     }
+    let drop_guard = owns_vector(guard);
     let gbytes = x64a_align16(asm_type_words(gty) * 8);
     Out.str("  sub rsp, ");
     Out.u64(gbytes);
@@ -2042,10 +2175,20 @@ fn x64a_cond_or_variant(nid: u64)
             x64a_store_slot(AstNodes[nid].e, "rax");
         }
     }
-    Out.str("  add rsp, ");
-    Out.u64(gbytes);
-    Out.str("\n");
-    if res_ind { Out.str("  mov r10, [rsp]\n"); }
+    if !drop_guard {
+        Out.str("  add rsp, ");
+        Out.u64(gbytes);
+        Out.str("\n");
+    }
+    if res_ind {
+        if drop_guard {
+            Out.str("  mov r10, [rsp + ");
+            Out.u64(gbytes);
+            Out.str("]\n");
+        } else {
+            Out.str("  mov r10, [rsp]\n");
+        }
+    }
     x64a_eval_any(yes_expr);
     Out.str("  jmp .L");
     Out.u64(l_end);
@@ -2080,12 +2223,35 @@ fn x64a_cond_or_variant(nid: u64)
             }
         }
     }
-    Out.str("  add rsp, ");
-    Out.u64(gbytes);
-    Out.str("\n");
-    if res_ind { Out.str("  mov r10, [rsp]\n"); }
+    if !drop_guard {
+        Out.str("  add rsp, ");
+        Out.u64(gbytes);
+        Out.str("\n");
+    }
+    if res_ind {
+        if drop_guard {
+            Out.str("  mov r10, [rsp + ");
+            Out.u64(gbytes);
+            Out.str("]\n");
+        } else {
+            Out.str("  mov r10, [rsp]\n");
+        }
+    }
     x64a_eval_any(no_expr);
     x64a_emit_lbl(l_end);
+    if drop_guard {
+        if !res_ind {
+            Out.str("  sub rsp, 16\n  mov [rsp], rax\n  mov [rsp + 8], rdx\n  lea rdi, [rsp + 16]\n");
+            x64a_drop_vec_addr("rdi", gty);
+            Out.str("  mov rax, [rsp]\n  mov rdx, [rsp + 8]\n  add rsp, 16\n");
+        } else {
+            Out.str("  mov rdi, rsp\n");
+            x64a_drop_vec_addr("rdi", gty);
+        }
+        Out.str("  add rsp, ");
+        Out.u64(gbytes);
+        Out.str("\n");
+    }
     if res_ind { Out.str("  mov r10, [rsp]\n  add rsp, 16\n"); }
 }
 
@@ -2966,8 +3132,14 @@ fn x64a_block(blk: u64, outer: u64) -> bool
             } else {
                 x64a_expr(expr);
                 if owns_vector(expr) {
-                    Out.str("  mov rdi, rax\n");
-                    x64a_emit_drop_call(ety);
+                    if is_struct_type(ety) {
+                        Out.str("  sub rsp, 16\n  mov [rsp], rax\n  mov rdi, rsp\n");
+                        x64a_drop_vec_addr("rdi", ety);
+                        Out.str("  add rsp, 16\n");
+                    } else {
+                        Out.str("  mov rdi, rax\n");
+                        x64a_emit_drop_call(ety);
+                    }
                 } else if owns_resource(ety) {
                     let drop_fi = AstNodes[struct_def(ety)].ty - 1;
                     Out.str("  mov rdi, rax\n  call ");

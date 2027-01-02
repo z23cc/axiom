@@ -426,7 +426,7 @@ pub fn asm_is_option_pair(ty: u64) -> bool
         return false;
     }
     let t = asm_unwrap_state(ty);
-    is_option_type(t) && asm_type_words(t) == 2
+    is_option_type(t) && asm_type_words(t) == 2 && !is_owner(option_payload(t))
 }
 
 // Multi-word structs, Option<MultiFieldRecord>, Result<T, E>, state unions, and
@@ -439,7 +439,7 @@ pub fn asm_is_indirect(ty: u64) -> bool
     }
     let t = asm_unwrap_state(ty);
     let w = asm_type_words(t);
-    w > 2 || (w == 2 && !is_option_type(t))
+    w > 2 || (w == 2 && !asm_is_option_pair(t))
 }
 
 // Word offset of member `idx` inside composite type `ty`.
@@ -1938,11 +1938,60 @@ fn asm_emit_drop_call(ty: u64)
     }
 }
 
-// Drops a container or recursively every container field inside a struct at `[addr_reg]`.
+// Drops a container or recursively every container field inside a struct, Option or Result at `[addr_reg]`.
 fn asm_emit_vector_drop_addr(addr_reg: u64, ty: u64)
-    uses { AstNodes, Params, Out }
+    uses { State, AstNodes, Params, Out }
 {
     let t = asm_unwrap_state(ty);
+    if is_option_type(t) {
+        let pty = option_payload(t);
+        if is_owner(pty) {
+            let l_done = asm_lbl();
+            Out.str("  str x");
+            Out.u64(addr_reg);
+            Out.str(", [sp, #-16]!\n  ldr x16, [x");
+            Out.u64(addr_reg);
+            Out.str("]\n  cbz x16, L");
+            Out.u64(l_done);
+            Out.str("\n  ldr x16, [sp]\n  add x16, x16, #8\n");
+            asm_emit_vector_drop_addr(16, pty);
+            asm_emit_label(l_done);
+            Out.str("  add sp, sp, #16\n");
+        }
+        return;
+    }
+    if is_result_type(t) {
+        let ok_ty = result_payload(t, 1);
+        let err_ty = result_payload(t, 2);
+        if is_owner(ok_ty) || is_owner(err_ty) {
+            let l_err = asm_lbl();
+            let l_done = asm_lbl();
+            Out.str("  str x");
+            Out.u64(addr_reg);
+            Out.str(", [sp, #-16]!\n  ldr x16, [x");
+            Out.u64(addr_reg);
+            Out.str("]\n  cbz x16, L");
+            Out.u64(l_err);
+            Out.str("\n");
+            if is_owner(ok_ty) {
+                Out.str("  ldr x16, [sp]\n");
+                asm_add_imm(16, 16, asm_field_word_off(t, 1) * 8);
+                asm_emit_vector_drop_addr(16, ok_ty);
+            }
+            Out.str("  b L");
+            Out.u64(l_done);
+            Out.str("\n");
+            asm_emit_label(l_err);
+            if is_owner(err_ty) {
+                Out.str("  ldr x16, [sp]\n");
+                asm_add_imm(16, 16, asm_field_word_off(t, 2) * 8);
+                asm_emit_vector_drop_addr(16, err_ty);
+            }
+            asm_emit_label(l_done);
+            Out.str("  add sp, sp, #16\n");
+        }
+        return;
+    }
     if is_struct_type(t) {
         Out.str("  str x");
         Out.u64(addr_reg);
@@ -1956,7 +2005,7 @@ fn asm_emit_vector_drop_addr(addr_reg: u64, ty: u64)
                 let off = asm_field_word_off(t, at) * 8;
                 Out.str("  ldr x16, [sp]\n");
                 asm_add_imm(16, 16, off);
-                if is_struct_type(asm_unwrap_state(fty)) {
+                if is_struct_type(asm_unwrap_state(fty)) || is_option_type(fty) || is_result_type(fty) {
                     asm_emit_vector_drop_addr(16, fty);
                 } else {
                     Out.str("  ldr x0, [x16]\n");
@@ -1977,7 +2026,7 @@ fn asm_emit_vector_drop_slot(slot: u64, ty: u64)
     uses { State, AstNodes, Params, Fns, SymTab, Out }
 {
     let t = asm_unwrap_state(ty);
-    if is_struct_type(t) {
+    if is_struct_type(t) || is_option_type(t) || is_result_type(t) {
         asm_slot_addr(slot, 16);
         asm_emit_vector_drop_addr(16, t);
         return;
@@ -2445,6 +2494,11 @@ fn asm_invoke_call(
             asm_add_sp(8, off_from_sp);
             asm_expr_into(arg_node);
             asm_add_sp(0, off_from_sp);
+            if drop_literals && owns_vector(arg_node) {
+                asm_add_sp(16, pushed_words * 16 + cur_drop_off);
+                Out.str("  str x0, [x16]\n");
+                cur_drop_off += 8;
+            }
             if owns_vector(arg_node) || asm_moves_vector(arg_node) {
                 asm_push_temp_owner(0, aty);
             }
@@ -2591,9 +2645,17 @@ fn asm_invoke_call(
             let arg_node = asm_arg_at(args, idx);
             if owns_vector(arg_node) {
                 drop_idx -= 1;
+                let aty = AstNodes[arg_node].ty;
                 asm_add_sp(16, ret_save + ind_bytes + drop_idx * 8);
-                Out.str("  ldr x0, [x16]\n");
-                asm_emit_drop_call(AstNodes[arg_node].ty);
+                if asm_is_indirect(aty) {
+                    Out.str("  ldr x16, [x16]\n");
+                    asm_emit_vector_drop_addr(16, aty);
+                } else if is_struct_type(aty) {
+                    asm_emit_vector_drop_addr(16, aty);
+                } else {
+                    Out.str("  ldr x0, [x16]\n");
+                    asm_emit_drop_call(aty);
+                }
             }
         }
         if !ret_ind {
@@ -2607,7 +2669,7 @@ fn asm_invoke_call(
 }
 
 fn asm_copies_buffer(nid: u64) -> bool
-    uses { Methods, AstNodes }
+    uses { Methods, AstNodes, Params }
 {
     ((AstNodes[nid].kind == 181 && !owns_vector(AstNodes[nid].d)) || (AstNodes[nid].kind == 7 && AstNodes[nid].d == 2))
         && same_text(Methods[AstNodes[nid].e].symbol, "axiom_strbuf_as_str")
@@ -2616,7 +2678,7 @@ fn asm_copies_buffer(nid: u64) -> bool
 // Rewrites read-only `StrBuf.as_str()` arguments into zero-copy `borrow_str`
 // when no sibling argument can mutate the buffer (matching `boot_llvm.ax`).
 fn asm_borrow_texts(args: u64, row: u64)
-    uses { Methods, AstNodes, ListItems }
+    uses { Methods, AstNodes, ListItems, Params }
 {
     let recv = Methods[row].recv;
     if !(same_text(recv, "Str") && Methods[row].ret != 4) && !same_text(recv, "Map<str, u64>") {
@@ -3191,13 +3253,21 @@ fn asm_option_method(nid: u64)
     if AstNodes[nid].d == 1 || AstNodes[nid].d == 2 {
         if opt_bytes > 0 {
             Out.str("  ldr x0, [sp]\n");
+            if AstNodes[nid].d == 2 {
+                Out.str("  eor x0, x0, #1\n");
+            }
+            if owns_vector(AstNodes[nid].c) {
+                Out.str("  str x0, [sp, #-16]!\n  add x16, sp, #16\n");
+                asm_emit_vector_drop_addr(16, ty);
+                Out.str("  ldr x0, [sp], #16\n");
+            }
             asm_sp_adjust(false, opt_bytes);
         } else {
             asm_slot_addr(AstNodes[nid].e, 16);
             Out.str("  ldr x0, [x16]\n");
-        }
-        if AstNodes[nid].d == 2 {
-            Out.str("  eor x0, x0, #1\n");
+            if AstNodes[nid].d == 2 {
+                Out.str("  eor x0, x0, #1\n");
+            }
         }
         return;
     }
@@ -3241,7 +3311,26 @@ fn asm_result_method(nid: u64)
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
 {
     let slot = AstNodes[nid].e;
+    let recv = AstNodes[nid].f;
+    let ty = AstNodes[nid].c;
     if AstNodes[nid].kind == 220 {
+        if recv != 0 {
+            let rbytes = asm_align16(asm_type_words(ty) * 8);
+            asm_sp_adjust(true, rbytes);
+            Out.str("  mov x8, sp\n");
+            asm_expr_into(recv);
+            Out.str("  ldr x0, [sp]\n");
+            if AstNodes[nid].d != 1 {
+                Out.str("  eor x0, x0, #1\n");
+            }
+            if owns_vector(recv) {
+                Out.str("  str x0, [sp, #-16]!\n  add x16, sp, #16\n");
+                asm_emit_vector_drop_addr(16, ty);
+                Out.str("  ldr x0, [sp], #16\n");
+            }
+            asm_sp_adjust(false, rbytes);
+            return;
+        }
         asm_slot_addr(slot, 16);
         Out.str("  ldr x0, [x16]\n");
         if AstNodes[nid].d != 1 {
@@ -3251,6 +3340,36 @@ fn asm_result_method(nid: u64)
     }
     // `Result.unwrap_or(default)`: evaluate default first, then overwrite with Ok payload if tag != 0!
     let res_ty = AstNodes[nid].ty;
+    if recv != 0 {
+        let rbytes = asm_align16(asm_type_words(ty) * 8);
+        if asm_is_indirect(res_ty) {
+            let l_keep = asm_lbl();
+            Out.str("  str x8, [sp, #-16]!\n");
+            asm_sp_adjust(true, rbytes);
+            Out.str("  mov x8, sp\n");
+            asm_expr_into(recv);
+            asm_add_sp(16, rbytes);
+            Out.str("  ldr x8, [x16]\n");
+            asm_expr_into(AstNodes[nid].b);
+            Out.str("  ldr x9, [sp]\n  cbz x9, L");
+            Out.u64(l_keep);
+            Out.str("\n");
+            asm_add_sp(16, rbytes);
+            Out.str("  ldr x8, [x16]\n  add x12, sp, #8\n");
+            asm_memcpy_words(8, 12, asm_type_words(res_ty));
+            asm_emit_label(l_keep);
+            asm_sp_adjust(false, rbytes);
+            Out.str("  ldr x8, [sp], #16\n");
+            return;
+        }
+        asm_sp_adjust(true, rbytes);
+        Out.str("  mov x8, sp\n");
+        asm_expr_into(recv);
+        asm_expr(AstNodes[nid].b);
+        Out.str("  ldr x9, [sp]\n  ldr x10, [sp, #8]\n  cmp x9, #0\n  csel x0, x10, x0, ne\n");
+        asm_sp_adjust(false, rbytes);
+        return;
+    }
     if asm_is_indirect(res_ty) {
         let l_keep = asm_lbl();
         Out.str("  str x8, [sp, #-16]!\n");
@@ -3372,7 +3491,8 @@ fn asm_cond_or_variant_expr(nid: u64)
         return;
     }
     // Indirect guard (`Option<Record>`, `Result<T, E>`, or state union): evaluate into stack buffer,
-    // bind payload into arm slot, pop buffer BEFORE evaluating arm body!
+    // bind payload into arm slot, pop buffer before arm unless guard is a temporary owner to drop after!
+    let drop_guard = owns_vector(guard);
     let gbytes = asm_align16(asm_type_words(gty) * 8);
     asm_sp_adjust(true, gbytes);
     Out.str("  mov x8, sp\n");
@@ -3409,9 +3529,16 @@ fn asm_cond_or_variant_expr(nid: u64)
             asm_store_slot(AstNodes[nid].e, 0);
         }
     }
-    asm_sp_adjust(false, gbytes);
+    if !drop_guard {
+        asm_sp_adjust(false, gbytes);
+    }
     if res_ind {
-        Out.str("  ldr x8, [sp]\n");
+        if drop_guard {
+            asm_add_sp(16, gbytes);
+            Out.str("  ldr x8, [x16]\n");
+        } else {
+            Out.str("  ldr x8, [sp]\n");
+        }
     }
     asm_eval_any(yes_expr);
     Out.str("  b L");
@@ -3441,12 +3568,30 @@ fn asm_cond_or_variant_expr(nid: u64)
             }
         }
     }
-    asm_sp_adjust(false, gbytes);
+    if !drop_guard {
+        asm_sp_adjust(false, gbytes);
+    }
     if res_ind {
-        Out.str("  ldr x8, [sp]\n");
+        if drop_guard {
+            asm_add_sp(16, gbytes);
+            Out.str("  ldr x8, [x16]\n");
+        } else {
+            Out.str("  ldr x8, [sp]\n");
+        }
     }
     asm_eval_any(no_expr);
     asm_emit_label(l_end);
+    if drop_guard {
+        if !res_ind {
+            Out.str("  stp x0, x1, [sp, #-16]!\n  add x16, sp, #16\n");
+            asm_emit_vector_drop_addr(16, gty);
+            Out.str("  ldp x0, x1, [sp], #16\n");
+        } else {
+            Out.str("  mov x16, sp\n");
+            asm_emit_vector_drop_addr(16, gty);
+        }
+        asm_sp_adjust(false, gbytes);
+    }
     if res_ind {
         Out.str("  ldr x8, [sp], #16\n");
     }
@@ -4349,7 +4494,7 @@ fn asm_epilogue(fi: u64)
 }
 
 fn asm_has_vec_lit_arg(args: u64) -> bool
-    uses { AstNodes, ListItems }
+    uses { AstNodes, ListItems, Params }
 {
     let mut cur = args;
     while cur != 0 {
@@ -4708,7 +4853,13 @@ fn asm_block(blk: u64, outer: u64) -> bool
             } else {
                 asm_expr(expr);
                 if owns_vector(expr) {
-                    asm_emit_drop_call(ety);
+                    if is_struct_type(ety) {
+                        Out.str("  str x0, [sp, #-16]!\n  mov x16, sp\n");
+                        asm_emit_vector_drop_addr(16, ety);
+                        Out.str("  add sp, sp, #16\n");
+                    } else {
+                        asm_emit_drop_call(ety);
+                    }
                 } else if owns_resource(ety) {
                     let drop_fi = AstNodes[struct_def(ety)].ty - 1;
                     Out.str("  bl ");

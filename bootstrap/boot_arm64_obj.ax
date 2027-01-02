@@ -885,6 +885,7 @@ fn emit_arm64_obj_inner(is_tests: bool) -> u64
 
     let mut num_digits: Vec<u64> = [];
     let mut num_words: Vec<u64> = [];
+    let mut last_lbl_word: u64 = 18446744073709551615;
 
     let mut key_buf = StrBuf.with_capacity(64);
     let mut cur_sec: u64 = 1; // 1 = __text, 2 = __const
@@ -970,9 +971,10 @@ fn emit_arm64_obj_inner(is_tests: bool) -> u64
                     num_digits.push(b0 - 48);
                     num_words.push(State[0].tmp);
                     State[0].lbl = State[0].tmp;
+                    last_lbl_word = State[0].tmp;
                 } else {
-                    if cur_sec == 1 && ObjFixups.len() > 0 && State[0].tmp > 0 {
-                        // Fallthrough `b L` elimination: if the immediately preceding insn branches to this exact label, drop it!
+                    if cur_sec == 1 && ObjFixups.len() > 0 && State[0].tmp > 0 && last_lbl_word != State[0].tmp {
+                        // Fallthrough `b L` elimination: only safe when no other label was already placed at `State[0].tmp`.
                         let lf = ObjFixups.len() - 1;
                         if ObjFixups[lf].word == State[0].tmp - 1 && ObjFixups[lf].kind == 1
                             && s.slices_eq(p, le, ObjFixups[lf].start, ObjFixups[lf].start + ObjFixups[lf].len)
@@ -985,6 +987,7 @@ fn emit_arm64_obj_inner(is_tests: bool) -> u64
                     if cur_sec == 1 {
                         off = State[0].tmp * 4;
                         State[0].lbl = State[0].tmp;
+                        last_lbl_word = State[0].tmp;
                     }
                     if cur_sec == 1 && b0 == 76 && p + 1 < le && s.byte_at_or(p + 1, 0) >= 48 && s.byte_at_or(p + 1, 0) <= 57 {
                         local_lbl[obj_parse_u64(s, p + 1, le)] = State[0].tmp;

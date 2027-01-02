@@ -1551,7 +1551,7 @@ fn main() -> u64 uses { Acc, Console } {
     assert_eq!(mcp_lines.len(), 2);
     assert_eq!(
         mcp_lines[1]["result"]["tools"].as_array().unwrap().len(),
-        12
+        17
     );
 
     // 4. Pure-Axiom LSP 3.17 stdio server (Content-Length framing)
@@ -1747,6 +1747,11 @@ fn main() -> u64
             .args([
                 obj_p.to_str().unwrap(),
                 rt_archive.to_str().unwrap(),
+                "-framework",
+                "Metal",
+                "-framework",
+                "Foundation",
+                "-lobjc",
                 "-Wl,-dead_strip",
                 "-o",
                 bin_p.to_str().unwrap(),
@@ -1872,6 +1877,372 @@ fn main() -> u64
             && lsp_text.contains("compute_v")
             && lsp_text.contains("\"label\":\"push\""),
         "unexpected LSP completion stdout:\n{lsp_text}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn v36_self_hosted_full_stdlib_aggregate_abi_holes_sim_fuzz_infer_specs() {
+    use std::process::{Command, Stdio};
+
+    let tmp_dir = temp_folder();
+    let stage1_bin = tmp_dir.join("axiomc_v36_s1");
+
+    let self_path = Path::new("bootstrap/axiomc_self.ax");
+    let ws = load_workspace(self_path).expect("load axiomc_self.ax");
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    axiom::backend::codegen_arm64::compile_to_arm64_fast_linked(&ws.merged, &stage1_bin)
+        .expect("compile stage1 fast-linked arm64");
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    axiom::backend::codegen_llvm::compile_to_native(&ws.merged, &stage1_bin, false)
+        .expect("compile stage1 llvm");
+
+    // 1. Verify ALL 14/14 stdlib modules pass --verify-only (100% stdlib coverage!)
+    let stdlibs = [
+        "std_bytes",
+        "std_codec",
+        "std_collections",
+        "std_compact",
+        "std_ffi",
+        "std_gguf",
+        "std_http",
+        "std_json",
+        "std_json_value",
+        "std_kv",
+        "std_math",
+        "std_result",
+        "std_tokenizer",
+        "std_tuple",
+    ];
+    for mod_name in stdlibs {
+        let p = tmp_dir.join(format!("use_{mod_name}.ax"));
+        std::fs::write(
+            &p,
+            format!("module use_{mod_name}\nimport {mod_name};\nfn main() -> u64 {{ 0 }}\n"),
+        )
+        .unwrap();
+        let chk = Command::new(&stage1_bin)
+            .args(["--verify-only", p.to_str().unwrap()])
+            .output()
+            .expect("verify stdlib");
+        assert!(
+            chk.status.success(),
+            "stdlib `{mod_name}` failed --verify-only:\n{}{}",
+            String::from_utf8_lossy(&chk.stdout),
+            String::from_utf8_lossy(&chk.stderr)
+        );
+    }
+
+    // 2. Live execution of std_codec + std_math (18 Z3 proofs) + std_gguf + std_kv + Tensor +
+    //    Option/Result combinators + hardened zero-LLVM aggregate ABI (payload enum, nested struct, owned Result?)
+    let full_ax = tmp_dir.join("v36_full.ax");
+    let full_src = r#"module v36_full
+
+import std_bytes;
+import std_codec;
+import std_math;
+import std_gguf;
+import std_kv;
+import std_result;
+import std_tuple;
+
+enum Shape {
+    Circle { r: u64 },
+    Box { w: u64, h: u64 },
+}
+
+struct Metrics {
+    tag: i64,
+    weight: f64,
+    opt: Option<u64>,
+    sh: Shape,
+}
+
+fn shape_score(s: Shape) -> u64 {
+    match s {
+        Shape.Circle as c => c.r * 3,
+        Shape.Box as b => b.w * b.h,
+    }
+}
+
+fn make_metrics(w: u64) -> Metrics {
+    new Metrics {
+        tag: -5,
+        weight: 2.5,
+        opt: Some(w + 1),
+        sh: new Shape.Box { w, h: 4 },
+    }
+}
+
+fn parse_csv_cell(raw: str) -> Result<u64, BytesError> {
+    let csv = Codec.csv_decode(Bytes.from_str(raw))?;
+    Ok(csv.rows() * 10 + csv.cols(0))
+}
+
+fn roundtrip_url(raw: str) -> Result<str, BytesError> {
+    let dec = Codec.url_decode(Codec.url_encode(Bytes.from_str(raw)))?;
+    dec.into_utf8()
+}
+
+fn main() -> u64
+    uses { Console, Fs }
+{
+    let b = Codec.varint_encode(300);
+    let dv = Codec.varint_decode(b).unwrap_or(0);
+    let zz = Codec.zigzag_decode(Codec.zigzag_encode(-42));
+    let ud = roundtrip_url("hi world").unwrap_or("");
+    let csv_n = parse_csv_cell("a,b\n1,2").unwrap_or(0);
+
+    let m_i64 = pow_mod(2, 5, 1000).unwrap_or(0)
+        + isqrt(81).unwrap_or(0)
+        + gcd(48, 18).unwrap_or(0)
+        + clamp(15, 0, 10).unwrap_or(0);
+    let m_val = U64.from_bits(m_i64);
+
+    let mut gg = Gguf.new();
+    gg.set_meta_u64("layers", 4);
+    let t = Tensor.fill(2, 2, 1.5);
+    let t2 = t.matmul(t);
+    let mut kv = KvStore.new();
+    let inc = kv.incr("hits", 7);
+
+    let k: u64 = 10;
+    let mapped = Some(12).map(|x| x + k).and_then(|x| Some(x * 2)).unwrap_or(0);
+    let ok_r: Result<u64, BytesError> = Ok(20);
+    let r_val = ok_r.map(|x| x + 5).unwrap_or(0);
+
+    let met = make_metrics(6);
+    let agg = shape_score(met.sh) + met.opt.unwrap_or(0);
+
+    Console.print(f"{dv} {zz} {ud} {csv_n} {m_val} {t2.sum()} {inc} {mapped} {r_val} {agg}");
+    dv + csv_n + m_val + inc + mapped + r_val + agg
+}
+"#;
+    std::fs::write(&full_ax, full_src).unwrap();
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let obj_p = tmp_dir.join("v36_arm64.o");
+        let bin_p = tmp_dir.join("v36_arm64_bin");
+        let c = Command::new(&stage1_bin)
+            .args([
+                "--obj-arm64",
+                full_ax.to_str().unwrap(),
+                obj_p.to_str().unwrap(),
+            ])
+            .output()
+            .expect("v36 --obj-arm64");
+        assert!(
+            c.status.success(),
+            "v36 --obj-arm64 failed:\n{}{}",
+            String::from_utf8_lossy(&c.stdout),
+            String::from_utf8_lossy(&c.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&c.stdout).contains("PROVEN functions: 18"),
+            "expected all 18 std_math functions Z3 proven:\n{}",
+            String::from_utf8_lossy(&c.stdout)
+        );
+        let rt_archive = axiom_rt::archive::cached_runtime_archive_path().expect("rt archive");
+        let lk = Command::new("cc")
+            .args([
+                obj_p.to_str().unwrap(),
+                rt_archive.to_str().unwrap(),
+                "-framework",
+                "Metal",
+                "-framework",
+                "Foundation",
+                "-lobjc",
+                "-Wl,-dead_strip",
+                "-o",
+                bin_p.to_str().unwrap(),
+            ])
+            .output()
+            .expect("link v36 arm64");
+        assert!(
+            lk.status.success(),
+            "link v36 failed:\n{}",
+            String::from_utf8_lossy(&lk.stderr)
+        );
+        let ex = Command::new(&bin_p).output().expect("exec v36 arm64");
+        assert!(ex.status.success());
+        let out = String::from_utf8_lossy(&ex.stdout);
+        // 300 + 22 + (32+9+6+10=57) + 7 + 44 + 25 + (24+7=31) = 486
+        assert!(
+            out.contains("300 -42 hi world 22 57 18 7 44 25 31")
+                && out.contains("[Axiom Stage-1 Native] 486"),
+            "unexpected v36 ARM64 output:\n{out}"
+        );
+    }
+
+    {
+        let x64_o = tmp_dir.join("v36_x64.o");
+        let c = Command::new(&stage1_bin)
+            .args([
+                "--obj-x86_64",
+                full_ax.to_str().unwrap(),
+                x64_o.to_str().unwrap(),
+            ])
+            .output()
+            .expect("v36 --obj-x86_64");
+        assert!(
+            c.status.success(),
+            "v36 --obj-x86_64 failed:\n{}{}",
+            String::from_utf8_lossy(&c.stdout),
+            String::from_utf8_lossy(&c.stderr)
+        );
+        let bytes = std::fs::read(&x64_o).expect("read v36 x64 .o");
+        assert_eq!(&bytes[0..4], b"\x7fELF");
+    }
+
+    // 3. Pure-Axiom Typed Holes (`holes`)
+    let holes = Command::new(&stage1_bin)
+        .args(["holes", "examples/ai_typed_holes.ax", "--json"])
+        .output()
+        .expect("axiomc holes");
+    assert!(holes.status.success());
+    let hj: serde_json::Value = serde_json::from_slice(&holes.stdout).expect("holes json");
+    assert_eq!(hj["holes"].as_array().unwrap().len(), 1);
+    assert_eq!(hj["holes"][0]["id"], "compute_fee");
+    assert_eq!(hj["holes"][0]["expected_type"], "u64");
+
+    // 4. Native compiled `sim` (shrinks `sum_upto_buggy` to minimal counterexample `11`) & `fuzz`
+    let sim = Command::new(&stage1_bin)
+        .args([
+            "sim",
+            "examples/verification/sim_counterexample.ax",
+            "--json",
+        ])
+        .output()
+        .expect("axiomc sim");
+    assert_eq!(sim.status.code(), Some(2));
+    let sj: serde_json::Value = serde_json::from_slice(&sim.stdout).expect("sim json");
+    let sres = sj["results"].as_array().unwrap();
+    assert!(sres.iter().any(|r| {
+        r["fn_name"] == "sum_upto_buggy"
+            && r["status"] == "SIM_FAILED"
+            && r["counterexample"] == serde_json::json!(["11"])
+    }));
+    assert!(
+        sres.iter()
+            .any(|r| r["fn_name"] == "sum_upto_correct" && r["status"] == "SIM_PASSED")
+    );
+
+    let fuzz = Command::new(&stage1_bin)
+        .args([
+            "fuzz",
+            "examples/verification/sim_counterexample.ax",
+            "--fn",
+            "sum_upto_correct",
+            "--iters",
+            "2000",
+            "--json",
+        ])
+        .output()
+        .expect("axiomc fuzz");
+    assert!(fuzz.status.success());
+    let fj: serde_json::Value = serde_json::from_slice(&fuzz.stdout).expect("fuzz json");
+    assert_eq!(fj["all_passed"], true);
+    assert_eq!(fj["found_bug"], false);
+
+    // 5. Native compiled distributed chaos `cluster-sim` (buggy -> exit 2, idempotent -> exit 0)
+    let cbug = Command::new(&stage1_bin)
+        .args(["cluster-sim", "examples/distributed_buggy.ax", "--json"])
+        .output()
+        .expect("axiomc cluster-sim buggy");
+    assert_eq!(cbug.status.code(), Some(2));
+    let cbj: serde_json::Value = serde_json::from_slice(&cbug.stdout).expect("csim buggy json");
+    assert_eq!(cbj["status"], "CLUSTER_BUG_FOUND");
+
+    let cok = Command::new(&stage1_bin)
+        .args([
+            "cluster-sim",
+            "examples/distributed_idempotent.ax",
+            "--json",
+        ])
+        .output()
+        .expect("axiomc cluster-sim idempotent");
+    assert!(cok.status.success());
+    let cokj: serde_json::Value = serde_json::from_slice(&cok.stdout).expect("csim ok json");
+    assert_eq!(cokj["status"], "CLUSTER_VERIFIED");
+
+    // 6. Pure-Axiom `infer-specs --write --json` + Z3 verification
+    let inf_ax = tmp_dir.join("v36_infer.ax");
+    std::fs::write(
+        &inf_ax,
+        "module v36_infer\nfn safe_div(a: u64, b: u64) -> u64 { a / b }\nfn sub_pos(a: u64, b: u64) -> u64 { a - b }\nfn main() -> u64 { safe_div(20, 4) + sub_pos(10, 3) }\n",
+    )
+    .unwrap();
+    let inf = Command::new(&stage1_bin)
+        .args(["infer-specs", inf_ax.to_str().unwrap(), "--write", "--json"])
+        .output()
+        .expect("axiomc infer-specs");
+    assert!(inf.status.success());
+    let ij: serde_json::Value = serde_json::from_slice(&inf.stdout).expect("infer-specs json");
+    assert_eq!(ij["verified"], true);
+    assert_eq!(ij["written"], true);
+    assert_eq!(ij["proven_before"], 0);
+    assert_eq!(ij["proven_after"], 2);
+    let chk_inf = Command::new(&stage1_bin)
+        .args(["--verify-only", inf_ax.to_str().unwrap()])
+        .output()
+        .expect("verify inferred specs");
+    assert!(chk_inf.status.success());
+
+    // 7. 17-tool pure-Axiom MCP server (`tools/list` + calling `axiom_holes` & `axiom_cluster_sim`)
+    let mut mcp = Command::new(&stage1_bin)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn v36 mcp");
+    {
+        use std::io::Write;
+        let stdin = mcp.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"axiom_holes","arguments":{{"path":"examples/ai_typed_holes.ax"}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"axiom_cluster_sim","arguments":{{"path":"examples/distributed_buggy.ax"}}}}}}"#
+        )
+        .unwrap();
+    }
+    let mcp_out = mcp.wait_with_output().expect("v36 mcp output");
+    assert!(mcp_out.status.success());
+    let mcp_lines: Vec<serde_json::Value> = String::from_utf8_lossy(&mcp_out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid v36 mcp json"))
+        .collect();
+    assert_eq!(mcp_lines.len(), 4);
+    assert_eq!(
+        mcp_lines[1]["result"]["tools"].as_array().unwrap().len(),
+        17
+    );
+    assert!(
+        mcp_lines[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("compute_fee")
+    );
+    assert!(
+        mcp_lines[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("CLUSTER_BUG_FOUND")
     );
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

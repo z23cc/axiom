@@ -225,14 +225,26 @@ fn make() -> u64 { 0 }'
 open='let mut b = new B { data: Vec<u8>.with_capacity(1) };'
 copies='copies or moves a value with one owner'
 reject copy "$owner fn main() -> u64 { $open let c = b; 0 }" 3 "$copies"
-reject argument "$owner fn f(b: B) -> u64 { 0 } fn main() -> u64 { $open f(b) }" 3 "$copies"
-reject returned "$owner fn f() -> B { $open b } fn main() -> u64 { 0 }" 3 "$copies"
-reject nested "$owner struct C { b: B } fn main() -> u64 { $open let c = new C { b }; 0 }" 3 "$copies"
 reject replaced "$owner fn main() -> u64 { $open b = new B { data: Vec<u8>.with_capacity(1) }; 0 }" 3 "$copies"
 reject new_field "$owner fn main() -> u64 { $open b.data = Vec<u8>.with_capacity(1); 0 }" 3 "$copies"
 reject moved_field "$owner fn main() -> u64 { $open let d = b.data; 0 }" 3 "$copies"
 reject shared_field "$owner fn main() -> u64 { $open let c = new B { data: b.data }; 0 }" 3 "$copies"
-reject optional "$owner fn main() -> u64 { let o = Some(new B { data: Vec<u8>.with_capacity(1) }); 0 }" 3 'a new value with one owner'
+# Owned-struct borrow, return, nested struct move, and Option wrapping now compile safely.
+cat > "$out/owned_moves.ax" <<'AX'
+module owned_moves
+struct B { data: Vec<u8> }
+struct C { b: B }
+fn borrow_len(b: B) -> u64 { b.data.len() }
+fn make_b() -> B { let mut b = new B { data: Vec<u8>.with_capacity(1) }; b.data.push(7); b }
+fn main() -> u64 {
+    let b = make_b();
+    let n = borrow_len(b);
+    let c = new C { b };
+    let o = Some(new B { data: Vec<u8>.with_capacity(1) });
+    if o.is_some() { n + c.b.data.len() } else { 0 }
+}
+AX
+"$compiler" --verify-only "$out/owned_moves.ax"
 reject immutable "$owner fn main() -> u64 { let b = new B { data: Vec<u8>.with_capacity(1) }; b.data.push(1); 0 }" \
     3 'cannot mutate immutable binding'
 reject immutable_self "$owner impl B { fn f(self) { self.data.push(1); } } fn main() -> u64 { 0 }" \

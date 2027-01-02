@@ -363,7 +363,7 @@ fn llvm_type(ty: u64) -> str {
     if ty == 1 {
         return "void ";
     }
-    if ty == 2 {
+    if ty == 2 || ty == 6 || ty == 7 {
         return "i64 ";
     }
     if ty == 3 {
@@ -381,7 +381,8 @@ fn emit_runtime_call(row: u64, self_ptr: u64, args: u64) -> u64
     let mut cur = args;
     let mut i: u64 = 0;
     while cur != 0 {
-        if params.byte_at_or(i, 0) == 115 {
+        let pb = params.byte_at_or(i, 0);
+        if pb == 115 || pb == 116 {
             CallTmps[cur].tmp_id = emit_ptr(CallTmps[cur].tmp_id);
         }
         cur = CallTmps[cur].next;
@@ -413,7 +414,8 @@ fn emit_runtime_call(row: u64, self_ptr: u64, args: u64) -> u64
         if i > 0 || self_ptr != 0 {
             Out.str(", ");
         }
-        if params.byte_at_or(i, 0) == 115 {
+        let pb = params.byte_at_or(i, 0);
+        if pb == 115 || pb == 116 {
             Out.str("ptr ");
         } else {
             Out.str("i64 ");
@@ -426,7 +428,7 @@ fn emit_runtime_call(row: u64, self_ptr: u64, args: u64) -> u64
     if ret == 3 {
         return emit_cast("zext i8 ", t, " to i64\n");
     }
-    if ret > 3 && !is_option_type(ret) {
+    if ret > 3 && ret != 6 && ret != 7 && !is_option_type(ret) {
         return emit_cast("ptrtoint ptr ", t, " to i64\n");
     }
     t
@@ -595,9 +597,15 @@ fn emit_option_method(nid: u64) -> u64
     }
     let tag = extract_member(ty, option, 0);
     if AstNodes[nid].d == 1 {
+        if AstNodes[nid].c != 0 && owns_vector(AstNodes[nid].c) {
+            emit_vector_drop(option, ty);
+        }
         return tag;
     }
     if AstNodes[nid].d == 2 {
+        if AstNodes[nid].c != 0 && owns_vector(AstNodes[nid].c) {
+            emit_vector_drop(option, ty);
+        }
         return emit_cast("xor i64 ", tag, ", 1\n");
     }
     // As in Stage-0, the default is evaluated for a Some too.
@@ -707,7 +715,7 @@ fn emit_bulk_call(tbl: u64, target: u64, args: u64) -> u64
 // copies its keys. They can read the buffer itself, if no other argument could
 // change it first. Stage-0 does the same in more places.
 fn borrow_texts(args: u64, row: u64)
-    uses { Methods, AstNodes, ListItems }
+    uses { Methods, AstNodes, ListItems, Params }
 {
     let recv = Methods[row].recv;
     if !(same_text(recv, "Str") && Methods[row].ret != 4) && !same_text(recv, "Map<str, u64>") {
@@ -738,7 +746,7 @@ fn borrow_texts(args: u64, row: u64)
 
 // A buffer without a name ends before the call reads the text.
 fn copies_buffer(nid: u64) -> bool
-    uses { Methods, AstNodes }
+    uses { Methods, AstNodes, Params }
 {
     ((AstNodes[nid].kind == 181 && !owns_vector(AstNodes[nid].d)) || (AstNodes[nid].kind == 7 && AstNodes[nid].d == 2))
         && same_text(Methods[AstNodes[nid].e].symbol, "axiom_strbuf_as_str")
@@ -1290,9 +1298,17 @@ fn emit_result_method(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     let ty = AstNodes[nid].c;
-    let value = emit_load_slot(AstNodes[nid].e, ty);
+    let mut value: u64 = 0;
+    if AstNodes[nid].f != 0 {
+        value = emit_expr(AstNodes[nid].f);
+    } else {
+        value = emit_load_slot(AstNodes[nid].e, ty);
+    }
     let tag = extract_member(ty, value, 0);
     if AstNodes[nid].kind == 220 {
+        if AstNodes[nid].f != 0 && owns_vector(AstNodes[nid].f) {
+            emit_vector_drop(value, ty);
+        }
         if AstNodes[nid].d == 1 {
             return tag;
         }
@@ -1340,7 +1356,7 @@ fn emit_extern_call(def: u64, args: u64) -> u64
         let ty = CallTmps[cur].ty;
         if ty == 3 {
             CallTmps[cur].tmp_id = emit_cast("trunc i64 ", CallTmps[cur].tmp_id, " to i1\n");
-        } else if ty == 4 || ty == 17 {
+        } else if ty == 4 || ty == tensor_type() || ty == 17 {
             CallTmps[cur].tmp_id = emit_ptr(CallTmps[cur].tmp_id);
         }
         cur = CallTmps[cur].next;
@@ -1378,7 +1394,7 @@ fn emit_extern_call(def: u64, args: u64) -> u64
     if ret == 3 {
         return emit_cast("zext i1 ", t, " to i64\n");
     }
-    if ret == 4 || ret == 17 {
+    if ret == 4 || ret == tensor_type() || ret == 17 {
         return emit_cast("ptrtoint ptr ", t, " to i64\n");
     }
     t
@@ -1720,9 +1736,16 @@ fn emit_expr(nid: u64) -> u64
         emit_br(l_end);
         emit_label(l_end);
         if AstNodes[nid].ty == 1 {
+            if (k == 152 || k == 193) && owns_vector(guard) {
+                emit_vector_drop(value, ty);
+            }
             return 0;
         }
-        return emit_phi(AstNodes[nid].ty, yes, yes_from, no, no_from);
+        let phi = emit_phi(AstNodes[nid].ty, yes, yes_from, no, no_from);
+        if (k == 152 || k == 193) && owns_vector(guard) {
+            emit_vector_drop(value, ty);
+        }
+        return phi;
     }
     if k == 4 || k == 72 || k == 282 {
         let args = emit_args(AstNodes[nid].b);
@@ -1926,7 +1949,7 @@ fn emit_vector_move(nid: u64) -> u64
     let value = emit_load_slot(AstNodes[nid].e, ty);
     Out.str("  store ");
     emit_value_type(ty);
-    if is_struct_type(ty) {
+    if is_struct_type(ty) || is_option_type(ty) || is_result_type(ty) {
         Out.str(" zeroinitializer, ptr %slot_");
     } else {
         Out.str(" 0, ptr %slot_");
@@ -1936,10 +1959,47 @@ fn emit_vector_move(nid: u64) -> u64
     value
 }
 
-// A container, or each one in a struct.
+// A container, or each one in a struct, Option or Result.
 fn emit_vector_drop(value: u64, ty: u64)
     uses { State, AstNodes, Params, Out }
 {
+    if is_option_type(ty) {
+        let pty = option_payload(ty);
+        if is_owner(pty) {
+            let tag = extract_member(ty, value, 0);
+            let l_drop = new_label();
+            let l_done = new_label();
+            emit_br_if(tag, l_drop, l_done);
+            emit_label(l_drop);
+            emit_vector_drop(extract_member(ty, value, 1), pty);
+            emit_br(l_done);
+            emit_label(l_done);
+        }
+        return;
+    }
+    if is_result_type(ty) {
+        let ok_ty = result_payload(ty, 1);
+        let err_ty = result_payload(ty, 2);
+        if is_owner(ok_ty) || is_owner(err_ty) {
+            let tag = extract_member(ty, value, 0);
+            let l_ok = new_label();
+            let l_err = new_label();
+            let l_done = new_label();
+            emit_br_if(tag, l_ok, l_err);
+            emit_label(l_ok);
+            if is_owner(ok_ty) {
+                emit_vector_drop(extract_member(ty, value, 1), ok_ty);
+            }
+            emit_br(l_done);
+            emit_label(l_err);
+            if is_owner(err_ty) {
+                emit_vector_drop(extract_member(ty, value, 2), err_ty);
+            }
+            emit_br(l_done);
+            emit_label(l_done);
+        }
+        return;
+    }
     if is_struct_type(ty) {
         let def = struct_def(ty);
         let mut at = AstNodes[def].b;
@@ -2476,7 +2536,8 @@ fn emit_runtime_declaration(row: u64)
         if i > 0 || receiver {
             Out.str(", ");
         }
-        if params.byte_at_or(i, 0) == 115 {
+        let pb = params.byte_at_or(i, 0);
+        if pb == 115 || pb == 116 {
             Out.str("ptr");
         } else {
             Out.str("i64");

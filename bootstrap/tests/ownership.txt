@@ -270,10 +270,10 @@ container literal	25a0 850a 25a0 e6c6 e6c6 785c - - -
 container elements	25a0 850a 25a0 e6c6 e6c6 785c - - -
 container arena	3f65 1d34 3f65 2a6e 2a6e 005e - - -
 container nested_block	3f65 1d34 3f65 2d30 4180 095a - - -
-container give	. . . -
-container give_branch	. . . -
+container give	3f65 3f65 2a6e -
+container give_branch	3f65 3f65 361c -
 container give_loop	. . . -
-container give_other	. . . -
+container give_other	3f65 3f65 6e06 -
 container_self method	e610 7644 12ea e610 7644 12ea 322d e18d 36dd - - - - - - - - -
 container_self change	- - - - - - - - - - - - - - - - - -
 container_self part	- - - - - - - - - - - - - - - - - -

@@ -36,9 +36,9 @@ link() {
     else
         set -- "$1" -o "$2" -Wl,--gc-sections -lm -pthread
     fi
-    clang -O0 -Wno-override-module "$work/axiom_core.o" "$work/ax_bytes_hw.o" "$@"
+    clang -O0 -Wno-override-module "$work/axiom_core.o" "$work/ax_bytes_hw.o" "$work/ax_tensor.o" "$@"
 }
-for unit in axiom_core ax_bytes_hw; do
+for unit in axiom_core ax_bytes_hw ax_tensor; do
     clang -O0 -ffunction-sections -fdata-sections -c "runtime/$unit.c" -o "$work/$unit.o"
 done
 

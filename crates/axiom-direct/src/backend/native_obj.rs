@@ -118,7 +118,7 @@ pub fn emit_arm64_macho_object(
     put_u64le(&mut out, 0); // addr
     put_u64le(&mut out, text_size as u64); // size
     put_u32le(&mut out, text_off); // offset
-    put_u32le(&mut out, 2); // align (2^2 = 4)
+    put_u32le(&mut out, 12); // align (2^12 = 4096, page-aligned for ADRP+ADD)
     put_u32le(&mut out, if nreloc > 0 { reloc_off } else { 0 });
     put_u32le(&mut out, nreloc);
     put_u32le(&mut out, 0x8000_0400); // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS

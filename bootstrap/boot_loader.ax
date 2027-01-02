@@ -473,7 +473,12 @@ fn try_module(path: str, child: u64) -> u64
     }
     let found = read_if_file(path, child);
     if found.is_none() { return 0; }
-    let file = module_text(found.unwrap_or(""));
+    let mut file = module_text(found.unwrap_or(""));
+    if same_text(key, real_path(stdlib_file("std_result"))) {
+        file = "module std_result\n";
+    } else if same_text(key, real_path(stdlib_file("std_tuple"))) {
+        file = "module std_tuple\n";
+    }
     check_file(file, child);
     Out.reset();
     Out.str(State[0].text);

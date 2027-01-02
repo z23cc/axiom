@@ -378,8 +378,11 @@ reject two_measures 'fn bad(n: u64) { while n > 0 decreases { n, n } { } }' 2 'a
 reject old_measure 'fn bad(n: u64) { while n > 0 decreases { old(n) } { } }' 2 '`old` outside of `ensures`' 2
 reject no_measure 'fn bad(n: u64) { while n > 0 decreases { } { } }' 2 'expected an expression' 1
 
-# The result of a call can be a new one each time, so the prover has no measure for it.
-call='fn f(n: u64) -> u64 ensures |r| { r <= n } { n } fn bad(n: u64) { let mut i = n; while i > 0 decreases { f(i) } { i -= 1; } }'
+# Pure expression calls in measures are unfolded and proved; calls with statements stay refused.
+pure_call='fn f(n: u64) -> u64 ensures |r| { r <= n } { n } fn ok_m(n: u64) { let mut i = n; while i > 0 decreases { f(i) } { i -= 1; } }'
+echo "pure module measured_pure_call $pure_call" > "$out/measured_pure_call.ax"
+proves "$out/measured_pure_call.ax" 2
+call='fn f(n: u64) -> u64 ensures |r| { r <= n } { let x = n; x } fn bad(n: u64) { let mut i = n; while i > 0 decreases { f(i) } { i -= 1; } }'
 echo "pure module measured_call $call" > "$out/measured_call.ax"
 expect 3 'in a contract or range query' "$compiler" --verify-only "$out/measured_call.ax"
 

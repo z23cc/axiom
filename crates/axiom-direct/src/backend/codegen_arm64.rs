@@ -1306,54 +1306,31 @@ impl Arm64Emitter {
             self.emit_print_int_helper("__axiom_print_i64", true);
         }
 
-        let base_off: usize = if self.jit_mode { 0 } else { 1024 };
+        let base_off: usize = if self.jit_mode || self.obj_mode {
+            0
+        } else {
+            1024
+        };
         let mut pool_map: HashMap<Vec<u8>, usize> = HashMap::new();
         let patches = std::mem::take(&mut self.str_patches);
-        if self.obj_mode {
-            for (adr_idx, raw) in patches {
-                let word_pos = if let Some(&existing) = pool_map.get(&raw) {
-                    existing
-                } else {
-                    let start_word = self.words.len();
-                    for chunk in raw.chunks(4) {
-                        let mut b = [0u8; 4];
-                        for (i, &ch) in chunk.iter().enumerate() {
-                            b[i] = ch;
-                        }
-                        self.emit(u32::from_le_bytes(b));
+        for (adr_idx, raw) in patches {
+            let word_pos = if let Some(&existing) = pool_map.get(&raw) {
+                existing
+            } else {
+                let start_word = self.words.len();
+                for chunk in raw.chunks(4) {
+                    let mut b = [0u8; 4];
+                    for (i, &ch) in chunk.iter().enumerate() {
+                        b[i] = ch;
                     }
-                    pool_map.insert(raw, start_word);
-                    start_word
-                };
-                let delta_bytes = (word_pos as i64 - adr_idx as i64) * 4;
-                if !(-(1 << 20)..(1 << 20)).contains(&delta_bytes) {
-                    return Err("fast object string literal exceeded +/-1MiB ADR range".into());
+                    self.emit(u32::from_le_bytes(b));
                 }
-                let immlo = (delta_bytes as u32) & 3;
-                let immhi = ((delta_bytes as u32) >> 2) & 0x7ffff;
-                self.words[adr_idx] = 0x1000_0000 | (immlo << 29) | (immhi << 5) | 1; // ADR X1, #delta
-                self.words[adr_idx + 1] = 0xd503_201f; // NOP
-            }
-        } else {
-            for (adr_idx, raw) in patches {
-                let word_pos = if let Some(&existing) = pool_map.get(&raw) {
-                    existing
-                } else {
-                    let start_word = self.words.len();
-                    for chunk in raw.chunks(4) {
-                        let mut b = [0u8; 4];
-                        for (i, &ch) in chunk.iter().enumerate() {
-                            b[i] = ch;
-                        }
-                        self.emit(u32::from_le_bytes(b));
-                    }
-                    pool_map.insert(raw, start_word);
-                    start_word
-                };
-                let (adrp, add) = checked_enc_adrp_add(1, base_off, adr_idx, word_pos)?;
-                self.words[adr_idx] = adrp;
-                self.words[adr_idx + 1] = add;
-            }
+                pool_map.insert(raw, start_word);
+                start_word
+            };
+            let (adrp, add) = checked_enc_adrp_add(1, base_off, adr_idx, word_pos)?;
+            self.words[adr_idx] = adrp;
+            self.words[adr_idx + 1] = add;
         }
 
         for (site, callee) in &self.call_patches {
@@ -1369,20 +1346,9 @@ impl Arm64Emitter {
                 .fn_offsets
                 .get(callee)
                 .ok_or_else(|| format!("unresolved handler function `{}`", callee))?;
-            if self.obj_mode {
-                let delta_bytes = (tgt as i64 - *site as i64) * 4;
-                if !(-(1 << 20)..(1 << 20)).contains(&delta_bytes) {
-                    return Err("fast object fn_addr exceeded +/-1MiB ADR range".into());
-                }
-                let immlo = (delta_bytes as u32) & 3;
-                let immhi = ((delta_bytes as u32) >> 2) & 0x7ffff;
-                self.words[*site] = 0x1000_0000 | (immlo << 29) | (immhi << 5); // ADR X0, #delta
-                self.words[*site + 1] = 0xd503_201f; // NOP
-            } else {
-                let (adrp, add) = checked_enc_adrp_add(0, base_off, *site, tgt)?;
-                self.words[*site] = adrp;
-                self.words[*site + 1] = add;
-            }
+            let (adrp, add) = checked_enc_adrp_add(0, base_off, *site, tgt)?;
+            self.words[*site] = adrp;
+            self.words[*site + 1] = add;
         }
         Ok(())
     }

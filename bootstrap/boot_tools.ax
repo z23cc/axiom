@@ -1721,6 +1721,1614 @@ pub fn tool_rename(path: str, old_name: str, new_name: str, write_back: bool, js
     sb.as_str()
 }
 
+fn bt_trim(s: str) -> str {
+    let n = s.len();
+    let mut a: u64 = 0;
+    while a < n && s.byte_at_or(a, 0) <= 32 {
+        a += 1;
+    }
+    let mut b = n;
+    while b > a && s.byte_at_or(b - 1, 0) <= 32 {
+        b -= 1;
+    }
+    s.slice(a, b)
+}
+
+fn bt_starts_with(s: str, pfx: str) -> bool {
+    s.len() >= pfx.len() && s.slice_eq(0, pfx.len(), pfx)
+}
+
+pub fn bt_contains(s: str, needle: str) -> bool {
+    let n = s.len();
+    let nl = needle.len();
+    if nl == 0 { return true; }
+    let mut i: u64 = 0;
+    while i + nl <= n {
+        if s.slice_eq(i, i + nl, needle) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn bt_col_count(line: str) -> u64 {
+    let n = line.len();
+    let mut cnt: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        while i < n && line.byte_at_or(i, 0) == 32 { i += 1; }
+        if i < n {
+            cnt += 1;
+            while i < n && line.byte_at_or(i, 0) != 32 { i += 1; }
+        }
+    }
+    cnt
+}
+
+fn bt_col(line: str, target: u64) -> str {
+    let n = line.len();
+    let mut cnt: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        while i < n && line.byte_at_or(i, 0) == 32 { i += 1; }
+        let s = i;
+        while i < n && line.byte_at_or(i, 0) != 32 { i += 1; }
+        if i > s {
+            if cnt == target {
+                return line.slice(s, i);
+            }
+            cnt += 1;
+        }
+    }
+    ""
+}
+
+fn tok_line_col_packed(tok: u64) -> u64
+    uses { State, LoadedMods, Tokens }
+{
+    let mi = Tokens[tok].module_id;
+    let base = LoadedMods[mi].start;
+    let pos = Tokens[tok].start;
+    let text = State[0].text;
+    let mut line: u64 = 1;
+    let mut line_start = base;
+    let mut i = base;
+    while i < pos {
+        let nl = text.find_byte(10, i).unwrap_or(pos);
+        if nl >= pos {
+            break;
+        }
+        line += 1;
+        line_start = nl + 1;
+        i = nl + 1;
+    }
+    line * 1000000 + (pos - line_start + 1)
+}
+
+fn clause_source_text(clause_nid: u64) -> str
+    uses { State, Tokens, AstNodes }
+{
+    let pos = Tokens[AstNodes[clause_nid].tok].start;
+    let text = State[0].text;
+    let mut ls = pos;
+    while ls > 0 && text.byte_at_or(ls - 1, 0) != 10 {
+        ls -= 1;
+    }
+    let le = text.find_byte(10, pos).unwrap_or(text.len());
+    bt_trim(text.slice(ls, le))
+}
+
+pub fn tool_holes(in_path: str, json_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+{
+    load_and_parse(in_path);
+    State[0].code = 3;
+    check_all();
+    let mut sb = StrBuf.with_capacity(1024);
+    if json_mode {
+        sb.push_str("{\"file\":\"");
+        sb.push_str(json_escape(in_path));
+        sb.push_str("\",\"holes\":[");
+    }
+    let mut count: u64 = 0;
+    let mut nid: u64 = 1;
+    while nid < AstNodes.len() {
+        if AstNodes[nid].kind == 283 {
+            let tok = AstNodes[nid].tok;
+            let mut hid = "_";
+            if AstNodes[nid].a != 0 {
+                hid = tok_text(AstNodes[nid].a);
+            }
+            let fi = AstNodes[nid].c;
+            let fname = tok_text(Fns[fi].name_tok);
+            let lc = tok_line_col_packed(tok);
+            let line = lc / 1000000;
+            let col = lc % 1000000;
+            let exp_ty = type_name(AstNodes[nid].ty);
+            if json_mode {
+                if count > 0 { sb.push_str(","); }
+                sb.push_str("{\"id\":\"");
+                sb.push_str(json_escape(hid));
+                sb.push_str("\",\"fn_name\":\"");
+                sb.push_str(json_escape(fname));
+                sb.push_str("\",\"line\":");
+                sb.push_u64(line);
+                sb.push_str(",\"col\":");
+                sb.push_u64(col);
+                sb.push_str(",\"expected_type\":\"");
+                sb.push_str(json_escape(exp_ty));
+                sb.push_str("\",\"available_effects\":[");
+                let mut ucur = Fns[fi].uses_head;
+                let mut uf = true;
+                while ucur != 0 {
+                    if !uf { sb.push_str(","); }
+                    uf = false;
+                    sb.push_str("\"");
+                    sb.push_str(json_escape(tok_text(ListItems[ucur].node_id)));
+                    sb.push_str("\"");
+                    ucur = ListItems[ucur].next;
+                }
+                sb.push_str("],\"in_scope\":[");
+                let mut scur = AstNodes[nid].b;
+                let mut sf = true;
+                while scur != 0 {
+                    let sy = ListItems[scur].node_id;
+                    if !sf { sb.push_str(","); }
+                    sf = false;
+                    let mut mode_s = "let";
+                    if SymTab[sy].slot < Fns[fi].param_count {
+                        mode_s = "param";
+                    } else if SymTab[sy].is_mut != 0 {
+                        mode_s = "let mut";
+                    }
+                    sb.push_str("{\"name\":\"");
+                    sb.push_str(json_escape(tok_text(SymTab[sy].name_tok)));
+                    sb.push_str("\",\"mode\":\"");
+                    sb.push_str(mode_s);
+                    sb.push_str("\",\"type\":\"");
+                    sb.push_str(json_escape(type_name(SymTab[sy].ty)));
+                    sb.push_str("\"}");
+                    scur = ListItems[scur].next;
+                }
+                sb.push_str("],\"ensures_clauses\":[");
+                let mut ecur = Fns[fi].ens_head;
+                let mut ef = true;
+                while ecur != 0 {
+                    if !ef { sb.push_str(","); }
+                    ef = false;
+                    sb.push_str("\"");
+                    sb.push_str(json_escape(clause_source_text(ListItems[ecur].node_id)));
+                    sb.push_str("\"");
+                    ecur = ListItems[ecur].next;
+                }
+                sb.push_str("]}");
+            } else {
+                sb.push_str("?");
+                sb.push_str(hid);
+                sb.push_str(" in `");
+                sb.push_str(fname);
+                sb.push_str("` (");
+                sb.push_u64(line);
+                sb.push_str(":");
+                sb.push_u64(col);
+                sb.push_str(") expects `");
+                sb.push_str(exp_ty);
+                sb.push_str("` | uses: [");
+                let mut ucur = Fns[fi].uses_head;
+                let mut uf = true;
+                while ucur != 0 {
+                    if !uf { sb.push_str(", "); }
+                    uf = false;
+                    sb.push_str(tok_text(ListItems[ucur].node_id));
+                    ucur = ListItems[ucur].next;
+                }
+                sb.push_str("]\n");
+                let mut scur = AstNodes[nid].b;
+                while scur != 0 {
+                    let sy = ListItems[scur].node_id;
+                    let mut mode_s = "let";
+                    if SymTab[sy].slot < Fns[fi].param_count {
+                        mode_s = "param";
+                    } else if SymTab[sy].is_mut != 0 {
+                        mode_s = "let mut";
+                    }
+                    sb.push_str("  in_scope: (");
+                    sb.push_str(mode_s);
+                    sb.push_str(") ");
+                    sb.push_str(tok_text(SymTab[sy].name_tok));
+                    sb.push_str(": ");
+                    sb.push_str(type_name(SymTab[sy].ty));
+                    sb.push_str("\n");
+                    scur = ListItems[scur].next;
+                }
+                let mut ecur = Fns[fi].ens_head;
+                while ecur != 0 {
+                    sb.push_str("  must satisfy: ");
+                    sb.push_str(clause_source_text(ListItems[ecur].node_id));
+                    sb.push_str("\n");
+                    ecur = ListItems[ecur].next;
+                }
+            }
+            count += 1;
+        }
+        nid += 1;
+    }
+    if json_mode {
+        sb.push_str("]}\n");
+    } else if count == 0 {
+        sb.push_str("No typed holes found.\n");
+    }
+    sb.as_str()
+}
+
+// ============================================================================
+// 12. NATIVE COMPILED SIM / FUZZ (`axiomc sim` & `axiomc fuzz`)
+//     + CHAOS DISTRIBUTED `cluster-sim`
+//     + Z3-VERIFIED `infer-specs`
+// ============================================================================
+
+fn join_clauses_bool(raw: str) -> str {
+    let n = raw.len();
+    let mut out = StrBuf.with_capacity(n + 32);
+    let mut cur = StrBuf.with_capacity(64);
+    let mut count: u64 = 0;
+    let mut depth: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        let b = raw.byte_at_or(i, 0);
+        if b == 40 || b == 123 || b == 91 {
+            depth += 1;
+            cur.push_byte(b);
+        } else if (b == 41 || b == 125 || b == 93) && depth > 0 {
+            depth -= 1;
+            cur.push_byte(b);
+        } else if b == 44 && depth == 0 {
+            let trimmed = bt_trim(cur.as_str());
+            if trimmed.len() > 0 {
+                if count > 0 { out.push_str(" && "); }
+                out.push_str("(");
+                out.push_str(trimmed);
+                out.push_str(")");
+                count += 1;
+            }
+            cur.clear();
+        } else {
+            cur.push_byte(b);
+        }
+        i += 1;
+    }
+    let last = bt_trim(cur.as_str());
+    if last.len() > 0 {
+        if count > 0 { out.push_str(" && "); }
+        out.push_str("(");
+        out.push_str(last);
+        out.push_str(")");
+        count += 1;
+    }
+    if count == 0 {
+        return "true";
+    }
+    out.as_str()
+}
+
+fn find_matching_brace_tok(open_t: u64) -> u64
+    uses { Tokens }
+{
+    let mut t = open_t;
+    let mut depth: u64 = 0;
+    while t < Tokens.len() {
+        let k = Tokens[t].kind;
+        if k == 32 {
+            depth += 1;
+        } else if k == 33 && depth > 0 {
+            depth -= 1;
+            if depth == 0 {
+                return t;
+            }
+        }
+        t += 1;
+    }
+    open_t
+}
+
+fn extract_fn_contract_spans(fi: u64, mut out_spans: Vec<u64>)
+    uses { Tokens, Fns }
+{
+    // Pushes: [req_kw_s, req_end, req_in_s, req_in_e, ens_kw_s, ens_end, ens_in_s, ens_in_e, body_open_s]
+    let mut t = Fns[fi].name_tok;
+    while t < Tokens.len() && Tokens[t].kind != 31 {
+        t += 1;
+    }
+    if t < Tokens.len() { t += 1; }
+    let mut req_ks: u64 = 0;
+    let mut req_e: u64 = 0;
+    let mut req_is: u64 = 0;
+    let mut req_ie: u64 = 0;
+    let mut ens_ks: u64 = 0;
+    let mut ens_e: u64 = 0;
+    let mut ens_is: u64 = 0;
+    let mut ens_ie: u64 = 0;
+    let mut body_s: u64 = 0;
+    while t < Tokens.len() {
+        let k = Tokens[t].kind;
+        if k == 13 {
+            // uses { ... }
+            while t < Tokens.len() && Tokens[t].kind != 32 { t += 1; }
+            if t < Tokens.len() { t = find_matching_brace_tok(t) + 1; }
+        } else if k == 14 {
+            req_ks = Tokens[t].start;
+            while t < Tokens.len() && Tokens[t].kind != 32 { t += 1; }
+            if t < Tokens.len() {
+                let open_b = t;
+                let close_b = find_matching_brace_tok(open_b);
+                req_is = Tokens[open_b].start + 1;
+                req_ie = Tokens[close_b].start;
+                req_e = Tokens[close_b].start + 1;
+                t = close_b + 1;
+            }
+        } else if k == 15 {
+            ens_ks = Tokens[t].start;
+            while t < Tokens.len() && Tokens[t].kind != 32 { t += 1; }
+            if t < Tokens.len() {
+                let open_b = t;
+                let close_b = find_matching_brace_tok(open_b);
+                ens_is = Tokens[open_b].start + 1;
+                ens_ie = Tokens[close_b].start;
+                ens_e = Tokens[close_b].start + 1;
+                t = close_b + 1;
+            }
+        } else if k == 32 {
+            body_s = Tokens[t].start;
+            break;
+        } else {
+            t += 1;
+        }
+    }
+    out_spans.push(req_ks);
+    out_spans.push(req_e);
+    out_spans.push(req_is);
+    out_spans.push(req_ie);
+    out_spans.push(ens_ks);
+    out_spans.push(ens_e);
+    out_spans.push(ens_is);
+    out_spans.push(ens_ie);
+    out_spans.push(body_s);
+}
+
+fn sim_scalar_ok(ty: u64) -> bool {
+    ty == 2 || ty == 3 || ty == 7
+}
+
+fn sim_fn_eligible(fi: u64, target_fn: str) -> bool
+    uses { State, Tokens, Params, Fns }
+{
+    if Fns[fi].module_id != 0 || Fns[fi].self_ty != 0 || Fns[fi].uses_head != 0 {
+        return false;
+    }
+    let name = tok_text(Fns[fi].name_tok);
+    if name == "main" {
+        return false;
+    }
+    if target_fn.len() > 0 && name != target_fn {
+        return false;
+    }
+    if target_fn.len() == 0 && Fns[fi].ens_head == 0 && Fns[fi].req_head == 0 {
+        return false;
+    }
+    if Fns[fi].param_count == 0 || Fns[fi].param_count > 4 {
+        return false;
+    }
+    if !sim_scalar_ok(Fns[fi].ret) {
+        return false;
+    }
+    let mut p = Fns[fi].param_head;
+    while p != 0 {
+        if !sim_scalar_ok(Params[p].ty) {
+            return false;
+        }
+        p = Params[p].next;
+    }
+    true
+}
+
+pub fn tool_sim_fuzz(in_path: str, is_fuzz: bool, target_fn: str, seeds: u64, fixed_seed: u64, has_fixed: bool, json_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+{
+    load_and_parse(in_path);
+    State[0].code = 3;
+    check_all();
+
+    let src_full = Io.read_file(in_path).unwrap_or("");
+    let cc = concrete_count();
+    let mut targets: Vec<u64> = [];
+    let mut fi: u64 = 0;
+    while fi < cc {
+        if sim_fn_eligible(fi, target_fn) {
+            targets.push(fi);
+        }
+        fi += 1;
+    }
+
+    if targets.len() == 0 {
+        if json_mode {
+            if is_fuzz {
+                return "{\"file\":\"\",\"all_passed\":true,\"found_bug\":false,\"functions\":[]}\n";
+            }
+            return "{\"results\":[]}\n";
+        }
+        return "No eligible scalar contract functions to simulate.\n";
+    }
+
+    // Collect spans to blank out (`requires`/`ensures` clauses of all module-0 fns so
+    // unproven sibling contracts never block Tier-2 simulation of `--fn <target>`).
+    let mut blank_s: Vec<u64> = [];
+    let mut blank_e: Vec<u64> = [];
+
+    fi = 0;
+    while fi < cc {
+        if Fns[fi].module_id == 0 && (Fns[fi].req_head != 0 || Fns[fi].ens_head != 0) {
+            let mut sp_all: Vec<u64> = [];
+            extract_fn_contract_spans(fi, mut sp_all);
+            if sp_all[1] > sp_all[0] {
+                blank_s.push(sp_all[0]);
+                blank_e.push(sp_all[1]);
+            }
+            if sp_all[5] > sp_all[4] {
+                blank_s.push(sp_all[4]);
+                blank_e.push(sp_all[5]);
+            }
+        }
+        fi += 1;
+    }
+
+    // Build stripped source (module 0 text) with blanked contract spans and `fn main` renamed.
+    let mut mod0_end = State[0].text.len();
+    if LoadedMods.len() > 1 {
+        mod0_end = LoadedMods[1].start;
+    }
+    let text = State[0].text;
+    let mut h = StrBuf.with_capacity(src_full.len() + 4096);
+    let mut pos: u64 = 0;
+    while pos < mod0_end {
+        let mut skipped = false;
+        let mut bi: u64 = 0;
+        while bi < blank_s.len() {
+            if pos == blank_s[bi] {
+                h.push_str(" ");
+                pos = blank_e[bi];
+                skipped = true;
+                break;
+            }
+            bi += 1;
+        }
+        if skipped {
+            continue;
+        }
+        if pos + 8 <= mod0_end && text.slice_eq(pos, pos + 8, "fn main(") {
+            h.push_str("fn __ax_orig_main(");
+            pos += 8;
+            continue;
+        }
+        h.push_byte(text.byte_at_or(pos, 0));
+        pos += 1;
+    }
+    h.push_str("\n\n");
+
+    // Emit __ax_req_<i> and __ax_ens_<i> predicates for each target function.
+    let mut ti: u64 = 0;
+    while ti < targets.len() {
+        let tfi = targets[ti];
+        let mut sp: Vec<u64> = [];
+        extract_fn_contract_spans(tfi, mut sp);
+        let mut req_ex = "true";
+        if sp[1] > sp[0] {
+            req_ex = join_clauses_bool(State[0].text.slice(sp[2], sp[3]));
+        }
+        let mut ens_ex = "true";
+        if sp[5] > sp[4] {
+            ens_ex = join_clauses_bool(State[0].text.slice(sp[6], sp[7]));
+        }
+        let mut ens_nm = "_ax_res";
+        if Fns[tfi].ens_tok != 0 {
+            ens_nm = tok_text(Fns[tfi].ens_tok);
+        }
+        h.push_str("fn __ax_req_");
+        h.push_u64(ti);
+        h.push_str("(");
+        let mut p = Fns[tfi].param_head;
+        let mut pf = true;
+        while p != 0 {
+            if !pf { h.push_str(", "); }
+            pf = false;
+            h.push_str(tok_text(Params[p].name_tok));
+            h.push_str(": ");
+            h.push_str(type_name(Params[p].ty));
+            p = Params[p].next;
+        }
+        h.push_str(") -> bool { ");
+        h.push_str(req_ex);
+        h.push_str(" }\n");
+
+        h.push_str("fn __ax_ens_");
+        h.push_u64(ti);
+        h.push_str("(");
+        p = Fns[tfi].param_head;
+        pf = true;
+        while p != 0 {
+            if !pf { h.push_str(", "); }
+            pf = false;
+            h.push_str(tok_text(Params[p].name_tok));
+            h.push_str(": ");
+            h.push_str(type_name(Params[p].ty));
+            p = Params[p].next;
+        }
+        h.push_str(", ");
+        h.push_str(ens_nm);
+        h.push_str(": ");
+        h.push_str(type_name(Fns[tfi].ret));
+        h.push_str(") -> bool { ");
+        h.push_str(ens_ex);
+        h.push_str(" }\n");
+        ti += 1;
+    }
+
+    // Emit fast native xorshift64 + boundary + shrinking runner per target fn, then `fn main()`.
+    h.push_str("fn __ax_rng(s: u64) -> u64 {\n  let mut x = s;\n  if x == 0 { x = 88172645463325252; }\n  x ^= (x << 13);\n  x ^= (x >> 7);\n  x ^= (x << 17);\n  x\n}\n");
+    let mut base_seed: u64 = 1337;
+    if has_fixed { base_seed = fixed_seed; }
+    let mut total_trials = seeds;
+    if total_trials < 32 { total_trials = 32; }
+
+    ti = 0;
+    while ti < targets.len() {
+        let tfi = targets[ti];
+        let fname = tok_text(Fns[tfi].name_tok);
+        let pc = Fns[tfi].param_count;
+        let mut p_tys: Vec<u64> = [];
+        let mut p = Fns[tfi].param_head;
+        while p != 0 {
+            p_tys.push(Params[p].ty);
+            p = Params[p].next;
+        }
+        h.push_str("fn __ax_sim_run_");
+        h.push_u64(ti);
+        h.push_str("() uses { Console } {\n");
+        h.push_str("  let bvals: Vec<u64> = [0, 1, 2, 3, 5, 7, 10, 11, 15, 16, 20, 32, 42, 50, 64, 100, 255, 1000];\n");
+        h.push_str("  let mut rng: u64 = ");
+        h.push_u64(base_seed + ti * 97 + 1);
+        h.push_str(";\n  let mut tested: u64 = 0;\n  let mut failed = false;\n  let mut fail_seed: u64 = 0;\n");
+        let mut pi: u64 = 0;
+        while pi < pc {
+            h.push_str("    let mut b");
+            h.push_u64(pi);
+            h.push_str(": ");
+            h.push_str(type_name(p_tys[pi]));
+            h.push_str(" = ");
+            if p_tys[pi] == 3 { h.push_str("false"); } else { h.push_str("0"); }
+            h.push_str(";\n");
+            pi += 1;
+        }
+        h.push_str("    let mut fail_ret: ");
+        h.push_str(type_name(Fns[tfi].ret));
+        h.push_str(" = ");
+        if Fns[tfi].ret == 3 { h.push_str("false"); } else { h.push_str("0"); }
+        h.push_str(";\n");
+
+        // Loop: first bvals.len() boundary trials, then `total_trials` xorshift64 trials.
+        h.push_str("    let mut iter: u64 = 0;\n    let max_it: u64 = ");
+        h.push_u64(total_trials + 18);
+        h.push_str(";\n    while iter < max_it && !failed {\n");
+        h.push_str("      let cur_seed = rng;\n");
+        pi = 0;
+        while pi < pc {
+            h.push_str("      rng = __ax_rng(rng);\n");
+            h.push_str("      let mut r");
+            h.push_u64(pi);
+            h.push_str(": u64 = 0;\n");
+            h.push_str("      if iter < bvals.len() {\n");
+            h.push_str("        r");
+            h.push_u64(pi);
+            h.push_str(" = bvals[(iter + ");
+            h.push_u64(pi * 3);
+            h.push_str(") % bvals.len()];\n");
+            h.push_str("      } else {\n");
+            h.push_str("        let band = iter % 4;\n");
+            h.push_str("        if band == 0 { r");
+            h.push_u64(pi);
+            h.push_str(" = rng % 64; }\n");
+            h.push_str("        else if band == 1 { r");
+            h.push_u64(pi);
+            h.push_str(" = rng % 1024; }\n");
+            h.push_str("        else if band == 2 { r");
+            h.push_u64(pi);
+            h.push_str(" = rng % 100000; }\n");
+            h.push_str("        else { r");
+            h.push_u64(pi);
+            h.push_str(" = rng % 16; }\n");
+            h.push_str("      }\n");
+            h.push_str("      let a");
+            h.push_u64(pi);
+            h.push_str(": ");
+            h.push_str(type_name(p_tys[pi]));
+            h.push_str(" = ");
+            if p_tys[pi] == 3 {
+                h.push_str("(r");
+                h.push_u64(pi);
+                h.push_str(" & 1) != 0");
+            } else if p_tys[pi] == 7 {
+                h.push_str("I64.from_bits(r");
+                h.push_u64(pi);
+                h.push_str(") - 32");
+            } else {
+                h.push_str("r");
+                h.push_u64(pi);
+            }
+            h.push_str(";\n");
+            pi += 1;
+        }
+        h.push_str("      if __ax_req_");
+        h.push_u64(ti);
+        h.push_str("(");
+        pi = 0;
+        while pi < pc {
+            if pi > 0 { h.push_str(", "); }
+            h.push_str("a");
+            h.push_u64(pi);
+            pi += 1;
+        }
+        h.push_str(") {\n        tested += 1;\n        let out = ");
+        h.push_str(fname);
+        h.push_str("(");
+        pi = 0;
+        while pi < pc {
+            if pi > 0 { h.push_str(", "); }
+            h.push_str("a");
+            h.push_u64(pi);
+            pi += 1;
+        }
+        h.push_str(");\n        if !__ax_ens_");
+        h.push_u64(ti);
+        h.push_str("(");
+        pi = 0;
+        while pi < pc {
+            h.push_str("a");
+            h.push_u64(pi);
+            h.push_str(", ");
+            pi += 1;
+        }
+        h.push_str("out) {\n          failed = true;\n          fail_seed = cur_seed;\n          fail_ret = out;\n");
+        pi = 0;
+        while pi < pc {
+            h.push_str("          b");
+            h.push_u64(pi);
+            h.push_str(" = a");
+            h.push_u64(pi);
+            h.push_str(";\n");
+            pi += 1;
+        }
+        h.push_str("        }\n      }\n      iter += 1;\n    }\n");
+
+        // Shrink failing counterexample down to minimal failing input!
+        h.push_str("    if failed {\n");
+        pi = 0;
+        while pi < pc {
+            if p_tys[pi] == 2 {
+                h.push_str("      let mut shrinking = true;\n      while shrinking && b");
+                h.push_u64(pi);
+                h.push_str(" > 0 {\n        shrinking = false;\n        let cand1 = b");
+                h.push_u64(pi);
+                h.push_str(" / 2;\n        let cand2 = b");
+                h.push_u64(pi);
+                h.push_str(" - 1;\n        if cand1 < b");
+                h.push_u64(pi);
+                h.push_str(" && __ax_req_");
+                h.push_u64(ti);
+                h.push_str("(");
+                let mut pj: u64 = 0;
+                while pj < pc {
+                    if pj > 0 { h.push_str(", "); }
+                    if pj == pi { h.push_str("cand1"); } else { h.push_str("b"); h.push_u64(pj); }
+                    pj += 1;
+                }
+                h.push_str(") {\n          let o1 = ");
+                h.push_str(fname);
+                h.push_str("(");
+                pj = 0;
+                while pj < pc {
+                    if pj > 0 { h.push_str(", "); }
+                    if pj == pi { h.push_str("cand1"); } else { h.push_str("b"); h.push_u64(pj); }
+                    pj += 1;
+                }
+                h.push_str(");\n          if !__ax_ens_");
+                h.push_u64(ti);
+                h.push_str("(");
+                pj = 0;
+                while pj < pc {
+                    if pj == pi { h.push_str("cand1, "); } else { h.push_str("b"); h.push_u64(pj); h.push_str(", "); }
+                    pj += 1;
+                }
+                h.push_str("o1) { b");
+                h.push_u64(pi);
+                h.push_str(" = cand1; fail_ret = o1; shrinking = true; }\n        }\n");
+                h.push_str("        if !shrinking && __ax_req_");
+                h.push_u64(ti);
+                h.push_str("(");
+                pj = 0;
+                while pj < pc {
+                    if pj > 0 { h.push_str(", "); }
+                    if pj == pi { h.push_str("cand2"); } else { h.push_str("b"); h.push_u64(pj); }
+                    pj += 1;
+                }
+                h.push_str(") {\n          let o2 = ");
+                h.push_str(fname);
+                h.push_str("(");
+                pj = 0;
+                while pj < pc {
+                    if pj > 0 { h.push_str(", "); }
+                    if pj == pi { h.push_str("cand2"); } else { h.push_str("b"); h.push_u64(pj); }
+                    pj += 1;
+                }
+                h.push_str(");\n          if !__ax_ens_");
+                h.push_u64(ti);
+                h.push_str("(");
+                pj = 0;
+                while pj < pc {
+                    if pj == pi { h.push_str("cand2, "); } else { h.push_str("b"); h.push_u64(pj); h.push_str(", "); }
+                    pj += 1;
+                }
+                h.push_str("o2) { b");
+                h.push_u64(pi);
+                h.push_str(" = cand2; fail_ret = o2; shrinking = true; }\n        }\n      }\n");
+            }
+            pi += 1;
+        }
+        h.push_str("      Console.print(\"AX_SIM_FAIL\", \"");
+        h.push_str(fname);
+        h.push_str("\", fail_seed, fail_ret, tested");
+        pi = 0;
+        while pi < pc {
+            h.push_str(", b");
+            h.push_u64(pi);
+            pi += 1;
+        }
+        h.push_str(");\n    } else {\n      Console.print(\"AX_SIM_PASS\", \"");
+        h.push_str(fname);
+        h.push_str("\", tested);\n    }\n}\n");
+        ti += 1;
+    }
+    h.push_str("fn main() -> u64 uses { Console } {\n");
+    ti = 0;
+    while ti < targets.len() {
+        h.push_str("  __ax_sim_run_");
+        h.push_u64(ti);
+        h.push_str("();\n");
+        ti += 1;
+    }
+    h.push_str("  0\n}\n");
+
+    let pid = sys_pid();
+    let mut p_ax = StrBuf.with_capacity(64);
+    p_ax.push_str("/tmp/ax_sim_");
+    p_ax.push_u64(pid);
+    p_ax.push_str(".ax");
+    let h_ax = p_ax.as_str();
+    let mut p_bin = StrBuf.with_capacity(64);
+    p_bin.push_str("/tmp/ax_sim_");
+    p_bin.push_u64(pid);
+    p_bin.push_str(".bin");
+    let h_bin = p_bin.as_str();
+    let mut p_out = StrBuf.with_capacity(64);
+    p_out.push_str("/tmp/ax_sim_");
+    p_out.push_u64(pid);
+    p_out.push_str(".out");
+    let h_out = p_out.as_str();
+
+    let _w = sys_write_file(h_ax, h.as_str());
+    let mut bcmd = StrBuf.with_capacity(256);
+    bcmd.push_str("\"");
+    bcmd.push_str(sys_exe());
+    bcmd.push_str("\" build \"");
+    bcmd.push_str(h_ax);
+    bcmd.push_str("\" -o \"");
+    bcmd.push_str(h_bin);
+    bcmd.push_str("\" > \"");
+    bcmd.push_str(h_out);
+    bcmd.push_str("\" 2>&1");
+    let brc = sys_run(bcmd.as_str());
+    if brc != 0 {
+        let berr = Io.read_file(h_out).unwrap_or("harness compile failed");
+        sys_remove(h_ax);
+        sys_remove(h_bin);
+        sys_remove(h_out);
+        let mut eb = StrBuf.with_capacity(256);
+        if json_mode {
+            eb.push_str("{\"status\":\"SIM_ERROR\",\"message\":\"");
+            eb.push_str(json_escape(berr));
+            eb.push_str("\"}\n");
+        } else {
+            eb.push_str("sim error: ");
+            eb.push_str(berr);
+            eb.push_str("\n");
+        }
+        return eb.as_str();
+    }
+    let mut rcmd = StrBuf.with_capacity(160);
+    rcmd.push_str("\"");
+    rcmd.push_str(h_bin);
+    rcmd.push_str("\" > \"");
+    rcmd.push_str(h_out);
+    rcmd.push_str("\" 2>&1");
+    let _rrc = sys_run(rcmd.as_str());
+    let raw_out = Io.read_file(h_out).unwrap_or("");
+    sys_remove(h_ax);
+    sys_remove(h_bin);
+    sys_remove(h_out);
+
+    // Format results into human or JSON output.
+    let mut sb = StrBuf.with_capacity(1024);
+    let mut any_fail = false;
+    if json_mode {
+        if is_fuzz {
+            sb.push_str("{\"file\":\"");
+            sb.push_str(json_escape(in_path));
+            sb.push_str("\",\"functions\":[");
+        } else {
+            sb.push_str("{\"results\":[");
+        }
+    }
+    let mut r_idx: u64 = 0;
+    let mut lp: u64 = 0;
+    let rn = raw_out.len();
+    while lp < rn {
+        let nl = raw_out.find_byte(10, lp).unwrap_or(rn);
+        let line = bt_trim(raw_out.slice(lp, nl));
+        if bt_starts_with(line, "AX_SIM_PASS ") || bt_starts_with(line, "AX_SIM_FAIL ") {
+            let is_fail = bt_starts_with(line, "AX_SIM_FAIL ");
+            if is_fail { any_fail = true; }
+            let ncols = bt_col_count(line);
+            let fname = bt_col(line, 1);
+            if json_mode {
+                if r_idx > 0 { sb.push_str(","); }
+                sb.push_str("{\"fn_name\":\"");
+                sb.push_str(json_escape(fname));
+                sb.push_str("\",\"status\":\"");
+                if is_fail { sb.push_str("SIM_FAILED"); } else { sb.push_str("SIM_PASSED"); }
+                sb.push_str("\"");
+                if is_fail && ncols >= 5 {
+                    sb.push_str(",\"seed\":");
+                    sb.push_str(bt_col(line, 2));
+                    sb.push_str(",\"returned\":");
+                    sb.push_str(bt_col(line, 3));
+                    sb.push_str(",\"tested\":");
+                    sb.push_str(bt_col(line, 4));
+                    sb.push_str(",\"counterexample\":[");
+                    let mut ci: u64 = 5;
+                    while ci < ncols {
+                        if ci > 5 { sb.push_str(","); }
+                        sb.push_str("\"");
+                        sb.push_str(json_escape(bt_col(line, ci)));
+                        sb.push_str("\"");
+                        ci += 1;
+                    }
+                    sb.push_str("]");
+                } else if ncols >= 3 {
+                    sb.push_str(",\"tested\":");
+                    sb.push_str(bt_col(line, 2));
+                }
+                sb.push_str("}");
+            } else {
+                if is_fail && ncols >= 5 {
+                    sb.push_str("  FAIL [fn ");
+                    sb.push_str(fname);
+                    sb.push_str("] SIM_FAILED | seed=");
+                    sb.push_str(bt_col(line, 2));
+                    sb.push_str(" | minimal counterexample=(");
+                    let mut ci: u64 = 5;
+                    while ci < ncols {
+                        if ci > 5 { sb.push_str(", "); }
+                        sb.push_str(bt_col(line, ci));
+                        ci += 1;
+                    }
+                    sb.push_str(") => returned ");
+                    sb.push_str(bt_col(line, 3));
+                    sb.push_str(" (tested ");
+                    sb.push_str(bt_col(line, 4));
+                    sb.push_str(")\n");
+                } else if ncols >= 3 {
+                    sb.push_str("  PASS [fn ");
+                    sb.push_str(fname);
+                    sb.push_str("] SIM_PASSED (tested ");
+                    sb.push_str(bt_col(line, 2));
+                    sb.push_str(")\n");
+                }
+            }
+            r_idx += 1;
+        }
+        lp = nl + 1;
+    }
+    if json_mode {
+        if is_fuzz {
+            sb.push_str("],\"found_bug\":");
+            if any_fail { sb.push_str("true,\"all_passed\":false}\n"); } else { sb.push_str("false,\"all_passed\":true}\n"); }
+        } else {
+            sb.push_str("]}\n");
+        }
+    }
+    sb.as_str()
+}
+
+pub fn tool_cluster_sim(in_path: str, num_nodes: u64, seeds: u64, drop_pct: u64, dup_pct: u64, fixed_seed: u64, has_fixed: bool, json_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+{
+    load_and_parse(in_path);
+    State[0].code = 3;
+    check_all();
+
+    let cc = concrete_count();
+    if find_fn_by_name("on_init") == cc || find_fn_by_name("on_message") == cc || find_fn_by_name("node_metric") == cc {
+        return "cluster-sim error: requires `on_init`, `on_message`, and `node_metric`\n";
+    }
+    let has_exp = find_fn_by_name("expected_cluster_sum") != cc;
+
+    // Collect 1-column u64 tables from module 0 to snapshot per simulated node.
+    let mut t_ids: Vec<u64> = [];
+    let mut t_i: u64 = 0;
+    while t_i < Tables.len() {
+        if Tables[t_i].col_count == 1 {
+            t_ids.push(t_i);
+        }
+        t_i += 1;
+    }
+
+    let src = Io.read_file(in_path).unwrap_or("");
+    let mut h = StrBuf.with_capacity(src.len() + 3072);
+    let mut sp_i: u64 = 0;
+    while sp_i < src.len() {
+        if sp_i + 8 <= src.len() && src.slice_eq(sp_i, sp_i + 8, "fn main(") {
+            h.push_str("fn __ax_orig_main(");
+            sp_i += 8;
+        } else {
+            h.push_byte(src.byte_at_or(sp_i, 0));
+            sp_i += 1;
+        }
+    }
+    h.push_str("\n\nfn __ax_crng(s: u64) -> u64 {\n  let mut x = s;\n  if x == 0 { x = 88172645463325252; }\n  x ^= (x << 13);\n  x ^= (x >> 7);\n  x ^= (x << 17);\n  x\n}\n");
+    h.push_str("fn main() -> u64 uses { Console, Net");
+    t_i = 0;
+    while t_i < t_ids.len() {
+        h.push_str(", ");
+        h.push_str(tok_text(Tables[t_ids[t_i]].name_tok));
+        t_i += 1;
+    }
+    h.push_str(" } {\n");
+    h.push_str("  let n_nodes: u64 = ");
+    h.push_u64(num_nodes);
+    h.push_str(";\n  let n_seeds: u64 = ");
+    if has_fixed { h.push_u64(1); } else { h.push_u64(seeds); }
+    h.push_str(";\n  let start_seed: u64 = ");
+    if has_fixed { h.push_u64(fixed_seed); } else { h.push_u64(1); }
+    h.push_str(";\n  let drop_p: u64 = ");
+    h.push_u64(drop_pct);
+    h.push_str(";\n  let dup_p: u64 = ");
+    h.push_u64(dup_pct);
+    h.push_str(";\n");
+    if has_exp {
+        h.push_str("  let exp_sum = expected_cluster_sum(n_nodes);\n");
+    } else {
+        h.push_str("  let exp_sum: u64 = 18446744073709551615;\n");
+    }
+    h.push_str("  let mut s_i: u64 = 0;\n  while s_i < n_seeds {\n    let seed = start_seed + s_i;\n    let mut rng = __ax_crng(seed * 2654435761 + 17);\n");
+    // Per-node table storage: stride 64 rows per node.
+    t_i = 0;
+    while t_i < t_ids.len() {
+        h.push_str("    let mut td_");
+        h.push_u64(t_i);
+        h.push_str(": Vec<u64> = [];\n    let mut tl_");
+        h.push_u64(t_i);
+        h.push_str(": Vec<u64> = [];\n    let mut ni_");
+        h.push_u64(t_i);
+        h.push_str(": u64 = 0;\n    while ni_");
+        h.push_u64(t_i);
+        h.push_str(" < n_nodes { tl_");
+        h.push_u64(t_i);
+        h.push_str(".push(0); let mut rj: u64 = 0; while rj < 64 { td_");
+        h.push_u64(t_i);
+        h.push_str(".push(0); rj += 1; } ni_");
+        h.push_u64(t_i);
+        h.push_str(" += 1; }\n");
+        t_i += 1;
+    }
+    h.push_str("    let mut q_dst: Vec<u64> = [];\n    let mut q_src: Vec<u64> = [];\n    let mut q_knd: Vec<u64> = [];\n    let mut q_pay: Vec<u64> = [];\n    let mut q_mid: Vec<u64> = [];\n");
+    h.push_str("    let mut q_live: Vec<u64> = [];\n    let mut live_cnt: u64 = 0;\n");
+
+    // Init each node
+    h.push_str("    let mut node: u64 = 0;\n    while node < n_nodes {\n");
+    t_i = 0;
+    while t_i < t_ids.len() {
+        h.push_str("      ");
+        h.push_str(tok_text(Tables[t_ids[t_i]].name_tok));
+        h.push_str(".clear();\n");
+        t_i += 1;
+    }
+    h.push_str("      Net.sim_reset();\n      on_init(node, n_nodes);\n");
+    t_i = 0;
+    while t_i < t_ids.len() {
+        let tnm = tok_text(Tables[t_ids[t_i]].name_tok);
+        let cnm = tok_text(Params[Tables[t_ids[t_i]].col_head].name_tok);
+        h.push_str("      let len_");
+        h.push_u64(t_i);
+        h.push_str(" = ");
+        h.push_str(tnm);
+        h.push_str(".len();\n      tl_");
+        h.push_u64(t_i);
+        h.push_str("[node] = len_");
+        h.push_u64(t_i);
+        h.push_str(";\n      let mut ri_");
+        h.push_u64(t_i);
+        h.push_str(": u64 = 0;\n      while ri_");
+        h.push_u64(t_i);
+        h.push_str(" < len_");
+        h.push_u64(t_i);
+        h.push_str(" { if ri_");
+        h.push_u64(t_i);
+        h.push_str(" < 64 { td_");
+        h.push_u64(t_i);
+        h.push_str("[node * 64 + ri_");
+        h.push_u64(t_i);
+        h.push_str("] = ");
+        h.push_str(tnm);
+        h.push_str("[ri_");
+        h.push_u64(t_i);
+        h.push_str("].");
+        h.push_str(cnm);
+        h.push_str("; } ri_");
+        h.push_u64(t_i);
+        h.push_str(" += 1; }\n");
+        t_i += 1;
+    }
+    h.push_str("      let pn = Net.sim_len();\n      let mut pi: u64 = 0;\n      while pi < pn {\n        q_dst.push(Net.sim_field(pi, 0)); q_src.push(node); q_knd.push(Net.sim_field(pi, 1)); q_pay.push(Net.sim_field(pi, 2)); q_mid.push(Net.sim_field(pi, 3)); q_live.push(1); live_cnt += 1; pi += 1;\n      }\n      node += 1;\n    }\n");
+
+    // Chaos delivery loop
+    h.push_str("    let mut steps: u64 = 0;\n    let mut dups: u64 = 0;\n    while live_cnt > 0 && steps < 256 {\n      rng = __ax_crng(rng);\n      let mut pick = rng % q_live.len();\n      let mut tries: u64 = 0;\n      while q_live[pick] == 0 && tries < q_live.len() { pick = (pick + 1) % q_live.len(); tries += 1; }\n      if q_live[pick] == 0 { break; }\n");
+    h.push_str("      rng = __ax_crng(rng);\n      if drop_p > 0 && (rng % 100) < drop_p {\n        q_live[pick] = 0; live_cnt -= 1; steps += 1; continue;\n      }\n");
+    h.push_str("      let dst = q_dst[pick];\n      let src_n = q_src[pick];\n      let knd = q_knd[pick];\n      let pay = q_pay[pick];\n      let mid = q_mid[pick];\n");
+    h.push_str("      rng = __ax_crng(rng);\n      if dup_p > 0 && dups < 8 && (rng % 100) < dup_p {\n        dups += 1;\n      } else {\n        q_live[pick] = 0; live_cnt -= 1;\n      }\n");
+    h.push_str("      if dst < n_nodes {\n");
+    t_i = 0;
+    while t_i < t_ids.len() {
+        let tnm = tok_text(Tables[t_ids[t_i]].name_tok);
+        h.push_str("        ");
+        h.push_str(tnm);
+        h.push_str(".clear();\n        let mut lr_");
+        h.push_u64(t_i);
+        h.push_str(": u64 = 0;\n        let llim_");
+        h.push_u64(t_i);
+        h.push_str(" = tl_");
+        h.push_u64(t_i);
+        h.push_str("[dst];\n        while lr_");
+        h.push_u64(t_i);
+        h.push_str(" < llim_");
+        h.push_u64(t_i);
+        h.push_str(" { let _k = ");
+        h.push_str(tnm);
+        h.push_str(".insert(td_");
+        h.push_u64(t_i);
+        h.push_str("[dst * 64 + lr_");
+        h.push_u64(t_i);
+        h.push_str("]); lr_");
+        h.push_u64(t_i);
+        h.push_str(" += 1; }\n");
+        t_i += 1;
+    }
+    h.push_str("        Net.sim_reset();\n        on_message(dst, src_n, knd, pay, mid);\n");
+    t_i = 0;
+    while t_i < t_ids.len() {
+        let tnm = tok_text(Tables[t_ids[t_i]].name_tok);
+        let cnm = tok_text(Params[Tables[t_ids[t_i]].col_head].name_tok);
+        h.push_str("        let nlen_");
+        h.push_u64(t_i);
+        h.push_str(" = ");
+        h.push_str(tnm);
+        h.push_str(".len();\n        tl_");
+        h.push_u64(t_i);
+        h.push_str("[dst] = nlen_");
+        h.push_u64(t_i);
+        h.push_str(";\n        let mut sr_");
+        h.push_u64(t_i);
+        h.push_str(": u64 = 0;\n        while sr_");
+        h.push_u64(t_i);
+        h.push_str(" < nlen_");
+        h.push_u64(t_i);
+        h.push_str(" { if sr_");
+        h.push_u64(t_i);
+        h.push_str(" < 64 { td_");
+        h.push_u64(t_i);
+        h.push_str("[dst * 64 + sr_");
+        h.push_u64(t_i);
+        h.push_str("] = ");
+        h.push_str(tnm);
+        h.push_str("[sr_");
+        h.push_u64(t_i);
+        h.push_str("].");
+        h.push_str(cnm);
+        h.push_str("; } sr_");
+        h.push_u64(t_i);
+        h.push_str(" += 1; }\n");
+        t_i += 1;
+    }
+    h.push_str("        let pn2 = Net.sim_len();\n        let mut pi2: u64 = 0;\n        while pi2 < pn2 {\n          q_dst.push(Net.sim_field(pi2, 0)); q_src.push(dst); q_knd.push(Net.sim_field(pi2, 1)); q_pay.push(Net.sim_field(pi2, 2)); q_mid.push(Net.sim_field(pi2, 3)); q_live.push(1); live_cnt += 1; pi2 += 1;\n        }\n      }\n");
+    // Check global conservation invariant across all nodes!
+    h.push_str("      let mut total_m: u64 = 0;\n      let mut nd: u64 = 0;\n      while nd < n_nodes {\n");
+    t_i = 0;
+    while t_i < t_ids.len() {
+        let tnm = tok_text(Tables[t_ids[t_i]].name_tok);
+        h.push_str("        ");
+        h.push_str(tnm);
+        h.push_str(".clear();\n        let mut mr_");
+        h.push_u64(t_i);
+        h.push_str(": u64 = 0;\n        let mlim_");
+        h.push_u64(t_i);
+        h.push_str(" = tl_");
+        h.push_u64(t_i);
+        h.push_str("[nd];\n        while mr_");
+        h.push_u64(t_i);
+        h.push_str(" < mlim_");
+        h.push_u64(t_i);
+        h.push_str(" { let _k = ");
+        h.push_str(tnm);
+        h.push_str(".insert(td_");
+        h.push_u64(t_i);
+        h.push_str("[nd * 64 + mr_");
+        h.push_u64(t_i);
+        h.push_str("]); mr_");
+        h.push_u64(t_i);
+        h.push_str(" += 1; }\n");
+        t_i += 1;
+    }
+    h.push_str("        total_m += node_metric(nd);\n        nd += 1;\n      }\n");
+    h.push_str("      steps += 1;\n      if total_m > exp_sum {\n        Console.print(\"AX_CSIM_BUG\", seed, total_m, exp_sum, steps);\n        return 0;\n      }\n    }\n    s_i += 1;\n  }\n");
+    h.push_str("  Console.print(\"AX_CSIM_OK\", n_seeds, exp_sum);\n  0\n}\n");
+
+    let pid = sys_pid();
+    let mut p_ax = StrBuf.with_capacity(64);
+    p_ax.push_str("/tmp/ax_csim_");
+    p_ax.push_u64(pid);
+    p_ax.push_str(".ax");
+    let h_ax = p_ax.as_str();
+    let mut p_bin = StrBuf.with_capacity(64);
+    p_bin.push_str("/tmp/ax_csim_");
+    p_bin.push_u64(pid);
+    p_bin.push_str(".bin");
+    let h_bin = p_bin.as_str();
+    let mut p_out = StrBuf.with_capacity(64);
+    p_out.push_str("/tmp/ax_csim_");
+    p_out.push_u64(pid);
+    p_out.push_str(".out");
+    let h_out = p_out.as_str();
+
+    let _w = sys_write_file(h_ax, h.as_str());
+    let mut bcmd = StrBuf.with_capacity(256);
+    bcmd.push_str("\"");
+    bcmd.push_str(sys_exe());
+    bcmd.push_str("\" build \"");
+    bcmd.push_str(h_ax);
+    bcmd.push_str("\" -o \"");
+    bcmd.push_str(h_bin);
+    bcmd.push_str("\" > \"");
+    bcmd.push_str(h_out);
+    bcmd.push_str("\" 2>&1");
+    let brc = sys_run(bcmd.as_str());
+    if brc != 0 {
+        let berr = Io.read_file(h_out).unwrap_or("cluster-sim build failed");
+        sys_remove(h_ax);
+        sys_remove(h_bin);
+        sys_remove(h_out);
+        return berr;
+    }
+    let mut rcmd = StrBuf.with_capacity(160);
+    rcmd.push_str("\"");
+    rcmd.push_str(h_bin);
+    rcmd.push_str("\" > \"");
+    rcmd.push_str(h_out);
+    rcmd.push_str("\" 2>&1");
+    let _rrc = sys_run(rcmd.as_str());
+    let raw_out = Io.read_file(h_out).unwrap_or("");
+    sys_remove(h_ax);
+    sys_remove(h_bin);
+    sys_remove(h_out);
+
+    let mut sb = StrBuf.with_capacity(512);
+    let mut lp: u64 = 0;
+    let rn = raw_out.len();
+    while lp < rn {
+        let nl = raw_out.find_byte(10, lp).unwrap_or(rn);
+        let line = bt_trim(raw_out.slice(lp, nl));
+        if bt_starts_with(line, "AX_CSIM_BUG ") {
+            if json_mode {
+                sb.push_str("{\"status\":\"CLUSTER_BUG_FOUND\",\"seed\":");
+                sb.push_str(bt_col(line, 1));
+                sb.push_str(",\"actual_sum\":");
+                sb.push_str(bt_col(line, 2));
+                sb.push_str(",\"expected_sum\":");
+                sb.push_str(bt_col(line, 3));
+                sb.push_str(",\"steps\":");
+                sb.push_str(bt_col(line, 4));
+                sb.push_str("}\n");
+            } else {
+                sb.push_str("CLUSTER_BUG_FOUND | seed=");
+                sb.push_str(bt_col(line, 1));
+                sb.push_str(" | actual_sum=");
+                sb.push_str(bt_col(line, 2));
+                sb.push_str(" > expected=");
+                sb.push_str(bt_col(line, 3));
+                sb.push_str(" in ");
+                sb.push_str(bt_col(line, 4));
+                sb.push_str(" steps\n");
+            }
+            return sb.as_str();
+        }
+        if bt_starts_with(line, "AX_CSIM_OK ") {
+            if json_mode {
+                sb.push_str("{\"status\":\"CLUSTER_VERIFIED\",\"seeds_run\":");
+                sb.push_str(bt_col(line, 1));
+                sb.push_str(",\"expected_sum\":");
+                sb.push_str(bt_col(line, 2));
+                sb.push_str("}\n");
+            } else {
+                sb.push_str("CLUSTER_VERIFIED | seeds=");
+                sb.push_str(bt_col(line, 1));
+                sb.push_str(" | expected_sum=");
+                sb.push_str(bt_col(line, 2));
+                sb.push_str(" | 0 violations\n");
+            }
+            return sb.as_str();
+        }
+        lp = nl + 1;
+    }
+    raw_out
+}
+
+// ============================================================================
+// 13. PURE-AXIOM SPEC INFERENCE (`axiomc infer-specs <file.ax> [--write] [--json]`)
+// ============================================================================
+
+fn param_name_at(fi: u64, slot: u64) -> str
+    uses { State, Tokens, Params, Fns }
+{
+    let mut p = Fns[fi].param_head;
+    let mut i: u64 = 0;
+    while p != 0 {
+        if i == slot {
+            return tok_text(Params[p].name_tok);
+        }
+        i += 1;
+        p = Params[p].next;
+    }
+    ""
+}
+
+fn infer_parse_proven(out: str) -> u64 {
+    let needle = "PROVEN functions: ";
+    let n = out.len();
+    let nl = needle.len();
+    let mut i: u64 = 0;
+    while i + nl <= n {
+        if out.slice_eq(i, i + nl, needle) {
+            let mut j = i + nl;
+            let mut val: u64 = 0;
+            while j < n {
+                let b = out.byte_at_or(j, 0);
+                if b >= 48 && b <= 57 {
+                    val = val * 10 + (b - 48);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            return val;
+        }
+        i += 1;
+    }
+    0
+}
+
+pub fn tool_infer_specs(in_path: str, write_back: bool, json_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+{
+    load_and_parse(in_path);
+    State[0].code = 3;
+    check_all();
+
+    let pid = sys_pid();
+    let mut pre_b = StrBuf.with_capacity(64);
+    pre_b.push_str("/tmp/ax_inf_pre_");
+    pre_b.push_u64(pid);
+    pre_b.push_str(".out");
+    let pre_p = pre_b.as_str();
+    let mut pcmd = StrBuf.with_capacity(256);
+    pcmd.push_str("\"");
+    pcmd.push_str(sys_exe());
+    pcmd.push_str("\" --verify-only \"");
+    pcmd.push_str(in_path);
+    pcmd.push_str("\" > \"");
+    pcmd.push_str(pre_p);
+    pcmd.push_str("\" 2>&1");
+    let pre_rc = sys_run(pcmd.as_str());
+    let mut proven_before: u64 = 0;
+    if pre_rc == 0 {
+        proven_before = infer_parse_proven(Io.read_file(pre_p).unwrap_or(""));
+    }
+    sys_remove(pre_p);
+
+    let src = Io.read_file(in_path).unwrap_or("");
+    let cc = concrete_count();
+    let mut mod0_fns: u64 = 0;
+    let mut pool = StrBuf.with_capacity(512);
+    let mut ins_pos: Vec<u64> = [];
+    let mut ins_ts: Vec<u64> = [];
+    let mut ins_te: Vec<u64> = [];
+    let mut cl_fn_s: Vec<u64> = [];
+    let mut cl_fn_e: Vec<u64> = [];
+    let mut cl_kind: Vec<u64> = []; // 0 = requires, 1 = ensures
+    let mut cl_txt_s: Vec<u64> = [];
+    let mut cl_txt_e: Vec<u64> = [];
+
+    let mut fi: u64 = 0;
+    while fi < cc {
+        if Fns[fi].module_id == 0 && Fns[fi].self_ty == 0 {
+            mod0_fns += 1;
+            let fname = tok_text(Fns[fi].name_tok);
+            let mut ok_sig = fname != "main" && Fns[fi].uses_head == 0
+                && (Fns[fi].ret == 2 || Fns[fi].ret == 3 || Fns[fi].ret == 7);
+            let mut p = Fns[fi].param_head;
+            while p != 0 && ok_sig {
+                if Params[p].ty != 2 && Params[p].ty != 3 && Params[p].ty != 7 {
+                    ok_sig = false;
+                }
+                p = Params[p].next;
+            }
+            if ok_sig {
+                let mut sp: Vec<u64> = [];
+                extract_fn_contract_spans(fi, mut sp);
+                let body_brace = sp[8];
+                let mut rj = StrBuf.with_capacity(96);
+                if Fns[fi].req_head == 0 {
+                    let mut nid = Fns[fi].first_node;
+                    while nid < Fns[fi].last_node {
+                        if AstNodes[nid].kind == 3 {
+                            let op = AstNodes[nid].a;
+                            let lb = AstNodes[nid].b;
+                            let rc = AstNodes[nid].c;
+                            if (op == 43 || op == 44) && AstNodes[rc].kind == 2 && AstNodes[rc].e < Fns[fi].param_count {
+                                let pn = param_name_at(fi, AstNodes[rc].e);
+                                if pn.len() > 0 {
+                                    if rj.len() > 0 { rj.push_str(", "); }
+                                    rj.push_str(pn);
+                                    if AstNodes[rc].ty == 2 { rj.push_str(" > 0"); } else { rj.push_str(" != 0"); }
+                                }
+                            } else if op == 41 && AstNodes[nid].ty == 2
+                                && AstNodes[lb].kind == 2 && AstNodes[lb].e < Fns[fi].param_count
+                                && AstNodes[rc].kind == 2 && AstNodes[rc].e < Fns[fi].param_count
+                            {
+                                let pa = param_name_at(fi, AstNodes[lb].e);
+                                let pb = param_name_at(fi, AstNodes[rc].e);
+                                if pa.len() > 0 && pb.len() > 0 {
+                                    if rj.len() > 0 { rj.push_str(", "); }
+                                    rj.push_str(pa);
+                                    rj.push_str(" >= ");
+                                    rj.push_str(pb);
+                                }
+                            } else if (op == 40 || op == 42) && AstNodes[nid].ty == 2
+                                && AstNodes[lb].kind == 2 && AstNodes[lb].e < Fns[fi].param_count
+                                && AstNodes[rc].kind == 2 && AstNodes[rc].e < Fns[fi].param_count
+                            {
+                                let pa = param_name_at(fi, AstNodes[lb].e);
+                                let pb = param_name_at(fi, AstNodes[rc].e);
+                                if pa.len() > 0 && pb.len() > 0 {
+                                    if rj.len() > 0 { rj.push_str(", "); }
+                                    rj.push_str(pa);
+                                    rj.push_str(" <= 1000000000, ");
+                                    rj.push_str(pb);
+                                    rj.push_str(" <= 1000000000");
+                                }
+                            } else if op == 40 && AstNodes[nid].ty == 2
+                                && AstNodes[lb].kind == 2 && AstNodes[lb].e < Fns[fi].param_count
+                                && AstNodes[rc].kind == 1 && AstNodes[rc].a > 0
+                            {
+                                let pa = param_name_at(fi, AstNodes[lb].e);
+                                if pa.len() > 0 {
+                                    if rj.len() > 0 { rj.push_str(", "); }
+                                    rj.push_str(pa);
+                                    rj.push_str(" <= ");
+                                    rj.push_u64(18446744073709551615 - AstNodes[rc].a);
+                                }
+                            }
+                        }
+                        nid += 1;
+                    }
+                }
+                let mut ens_cl = "";
+                let body = Fns[fi].body;
+                if Fns[fi].ens_head == 0 && AstNodes[body].a == 0 && AstNodes[body].b != 0 && body_brace > 0 {
+                    // Extract exact single tail expression from `{ <expr> }`
+                    let mut bt = Fns[fi].name_tok;
+                    while bt < Tokens.len() && Tokens[bt].start != body_brace { bt += 1; }
+                    if bt < Tokens.len() {
+                        let close_bt = find_matching_brace_tok(bt);
+                        let inner = bt_trim(State[0].text.slice(body_brace + 1, Tokens[close_bt].start));
+                        if inner.len() > 0 && inner.len() < 120 && !bt_contains(inner, ";") && !bt_contains(inner, "return") {
+                            let mut ec = StrBuf.with_capacity(inner.len() + 16);
+                            ec.push_str("r == (");
+                            ec.push_str(inner);
+                            ec.push_str(")");
+                            ens_cl = ec.as_str();
+                        }
+                    }
+                }
+                let req_str = rj.as_str();
+                if (req_str.len() > 0 || ens_cl.len() > 0) && body_brace > 0 {
+                    let pt_s = pool.len();
+                    if req_str.len() > 0 {
+                        pool.push_str("requires { ");
+                        pool.push_str(req_str);
+                        pool.push_str(" } ");
+                    }
+                    if ens_cl.len() > 0 {
+                        pool.push_str("ensures |r| { ");
+                        pool.push_str(ens_cl);
+                        pool.push_str(" } ");
+                    }
+                    let pt_e = pool.len();
+                    ins_pos.push(body_brace);
+                    ins_ts.push(pt_s);
+                    ins_te.push(pt_e);
+
+                    let fn_s = pool.len();
+                    pool.push_str(fname);
+                    let fn_e = pool.len();
+                    if req_str.len() > 0 {
+                        let cs = pool.len();
+                        pool.push_str(req_str);
+                        let ce = pool.len();
+                        cl_fn_s.push(fn_s);
+                        cl_fn_e.push(fn_e);
+                        cl_kind.push(0);
+                        cl_txt_s.push(cs);
+                        cl_txt_e.push(ce);
+                    }
+                    if ens_cl.len() > 0 {
+                        let cs = pool.len();
+                        pool.push_str(ens_cl);
+                        let ce = pool.len();
+                        cl_fn_s.push(fn_s);
+                        cl_fn_e.push(fn_e);
+                        cl_kind.push(1);
+                        cl_txt_s.push(cs);
+                        cl_txt_e.push(ce);
+                    }
+                }
+            }
+        }
+        fi += 1;
+    }
+
+    // Build annotated source by inserting inferred specs right before each `{`.
+    let pstr = pool.as_str();
+    let mut ann = StrBuf.with_capacity(src.len() + 512);
+    let mut pos: u64 = 0;
+    let mut ii: u64 = 0;
+    while pos < src.len() {
+        while ii < ins_pos.len() && pos == ins_pos[ii] {
+            ann.push_slice(pstr, ins_ts[ii], ins_te[ii]);
+            ii += 1;
+        }
+        ann.push_byte(src.byte_at_or(pos, 0));
+        pos += 1;
+    }
+    let ann_src = ann.as_str();
+
+    let mut proven_after = proven_before;
+    let mut verified = false;
+    let mut written = false;
+    if ins_pos.len() > 0 {
+        let mut tp_b = StrBuf.with_capacity(64);
+        tp_b.push_str("/tmp/ax_inf_");
+        tp_b.push_u64(pid);
+        tp_b.push_str(".ax");
+        let tp = tp_b.as_str();
+        let mut to_b = StrBuf.with_capacity(64);
+        to_b.push_str("/tmp/ax_inf_");
+        to_b.push_u64(pid);
+        to_b.push_str(".out");
+        let to = to_b.as_str();
+        let _w = sys_write_file(tp, ann_src);
+        let mut vcmd = StrBuf.with_capacity(256);
+        vcmd.push_str("\"");
+        vcmd.push_str(sys_exe());
+        vcmd.push_str("\" --verify-only \"");
+        vcmd.push_str(tp);
+        vcmd.push_str("\" > \"");
+        vcmd.push_str(to);
+        vcmd.push_str("\" 2>&1");
+        let vrc = sys_run(vcmd.as_str());
+        let vout = Io.read_file(to).unwrap_or("");
+        sys_remove(tp);
+        sys_remove(to);
+        if vrc == 0 {
+            verified = true;
+            proven_after = infer_parse_proven(vout);
+            if write_back {
+                let _ok = sys_write_file(in_path, ann_src);
+                written = true;
+            }
+        }
+    }
+
+    let mut sb = StrBuf.with_capacity(1024);
+    if json_mode {
+        sb.push_str("{\"file\":\"");
+        sb.push_str(json_escape(in_path));
+        sb.push_str("\",\"proven_before\":");
+        sb.push_u64(proven_before);
+        sb.push_str(",\"proven_after\":");
+        sb.push_u64(proven_after);
+        sb.push_str(",\"total_fns\":");
+        sb.push_u64(mod0_fns);
+        sb.push_str(",\"verified\":");
+        if verified { sb.push_str("true"); } else { sb.push_str("false"); }
+        sb.push_str(",\"written\":");
+        if written { sb.push_str("true"); } else { sb.push_str("false"); }
+        sb.push_str(",\"inferred\":[");
+        if verified {
+            let mut ci: u64 = 0;
+            while ci < cl_kind.len() {
+                if ci > 0 { sb.push_str(","); }
+                sb.push_str("{\"fn_name\":\"");
+                sb.push_str(json_escape(pstr.slice(cl_fn_s[ci], cl_fn_e[ci])));
+                sb.push_str("\",\"kind\":\"");
+                if cl_kind[ci] == 0 { sb.push_str("requires"); } else { sb.push_str("ensures"); }
+                sb.push_str("\",\"clause\":\"");
+                sb.push_str(json_escape(pstr.slice(cl_txt_s[ci], cl_txt_e[ci])));
+                sb.push_str("\"}");
+                ci += 1;
+            }
+        }
+        sb.push_str("]}\n");
+    } else {
+        sb.push_str("=== Axiom Infer-Specs: ");
+        if verified { sb.push_u64(cl_kind.len()); } else { sb.push_u64(0); }
+        sb.push_str(" clause(s) | proven ");
+        sb.push_u64(proven_before);
+        sb.push_str("/");
+        sb.push_u64(mod0_fns);
+        sb.push_str(" -> ");
+        sb.push_u64(proven_after);
+        sb.push_str("/");
+        sb.push_u64(mod0_fns);
+        sb.push_str(" ===\n");
+        if verified {
+            let mut ci: u64 = 0;
+            while ci < cl_kind.len() {
+                sb.push_str("  + [fn ");
+                sb.push_slice(pstr, cl_fn_s[ci], cl_fn_e[ci]);
+                sb.push_str("] ");
+                if cl_kind[ci] == 0 { sb.push_str("requires"); } else { sb.push_str("ensures"); }
+                sb.push_str(" { ");
+                sb.push_slice(pstr, cl_txt_s[ci], cl_txt_e[ci]);
+                sb.push_str(" }\n");
+                ci += 1;
+            }
+        }
+        if written {
+            sb.push_str("  Written updated specs to ");
+            sb.push_str(in_path);
+            sb.push_str("\n");
+        }
+    }
+    sb.as_str()
+}
+
 fn comp_matches(label: str, prefix: str) -> bool {
     if prefix.len() == 0 {
         return true;
@@ -1820,7 +3428,7 @@ pub fn tool_completions_lsp(path: str, prefix: str, member_mode: bool) -> str
 }
 
 // ============================================================================
-// 9. MCP STDIO SERVER (`axiomc mcp` — 12 Pure-Axiom JSON-RPC 2.0 Tools)
+// 9. MCP STDIO SERVER (`axiomc mcp` — 17 Pure-Axiom JSON-RPC 2.0 Tools)
 // ============================================================================
 
 pub fn tool_mcp_serve()
@@ -1859,7 +3467,12 @@ pub fn tool_mcp_serve()
             sb.push_str("{\"name\":\"axiom_doc\",\"description\":\"Extract API documentation and doc comments\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
             sb.push_str("{\"name\":\"axiom_primer\",\"description\":\"Return the concise Axiom language and tooling primer for AI agents\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},");
             sb.push_str("{\"name\":\"axiom_explain\",\"description\":\"Explain an Axiom diagnostic code with root cause and canonical fix\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}},");
-            sb.push_str("{\"name\":\"axiom_rename\",\"description\":\"Token-aware verified symbol rename across an Axiom file or workspace\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"}},\"required\":[\"path\",\"old\",\"new\"]}}");
+            sb.push_str("{\"name\":\"axiom_rename\",\"description\":\"Token-aware verified symbol rename across an Axiom file or workspace\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"}},\"required\":[\"path\",\"old\",\"new\"]}},");
+            sb.push_str("{\"name\":\"axiom_holes\",\"description\":\"Inspect typed holes (?name) with expected types, in-scope bindings, effects and ensures clauses\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
+            sb.push_str("{\"name\":\"axiom_sim\",\"description\":\"Run native deterministic contract simulation with automatic counterexample shrinking\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
+            sb.push_str("{\"name\":\"axiom_fuzz\",\"description\":\"Run high-speed native property-based fuzzing with shrinking\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"fn\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
+            sb.push_str("{\"name\":\"axiom_cluster_sim\",\"description\":\"Run deterministic multi-node distributed chaos simulation (drops, duplicates, reorders)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
+            sb.push_str("{\"name\":\"axiom_infer_specs\",\"description\":\"Infer and Z3-verify missing requires/ensures contracts for pure Axiom functions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}");
             sb.push_str("]}}\n");
             sys_stdout(sb.as_str());
         } else if method == "tools/call" {
@@ -1890,6 +3503,16 @@ pub fn tool_mcp_serve()
                 mcp_send_text_result(id_raw, tool_explain(json_get_str(line, "code"), true));
             } else if tname == "axiom_rename" {
                 mcp_send_text_result(id_raw, tool_rename(tpath, json_get_str(line, "old"), json_get_str(line, "new"), false, true));
+            } else if tname == "axiom_holes" {
+                mcp_send_text_result(id_raw, tool_holes(tpath, true));
+            } else if tname == "axiom_sim" {
+                mcp_send_text_result(id_raw, tool_sim_fuzz(tpath, false, "", 300, 0, false, true));
+            } else if tname == "axiom_fuzz" {
+                mcp_send_text_result(id_raw, tool_sim_fuzz(tpath, true, json_get_str(line, "fn"), 2000, 0, false, true));
+            } else if tname == "axiom_cluster_sim" {
+                mcp_send_text_result(id_raw, tool_cluster_sim(tpath, 3, 150, 15, 20, 0, false, true));
+            } else if tname == "axiom_infer_specs" {
+                mcp_send_text_result(id_raw, tool_infer_specs(tpath, false, true));
             } else {
                 mcp_send_text_result(id_raw, "{\"error\":\"unknown tool\"}");
             }

@@ -100,6 +100,6 @@ reject bad_write 'let mut r = new Pair { count: 1, ok: true }; r.other = 2; r.co
 reject readonly 'let r = new Pair { count: 1, ok: true }; r.count = 2; r.count' \
     3 'cannot mutate immutable binding' MVS_IMMUTABLE_WRITE
 reject duplicate_decl '1' 2 'is defined twice' 'a second field' 'count: u64, count: u64'
-reject bad_type '1' 2 'only u64, bool, str' accepted 'count: u64, ok: i64'
+reject bad_type '1' 2 'only scalars, Tensor, Ptr' accepted 'count: u64, ok: HttpHandler'
 
 echo 'PASS local named structs'

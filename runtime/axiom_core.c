@@ -6027,3 +6027,39 @@ uint64_t axiom_u64_to_f64_bits(uint64_t v) {
     memcpy(&bits, &d, sizeof(double));
     return bits;
 }
+
+typedef struct {
+    uint64_t dst;
+    uint64_t kind;
+    uint64_t payload;
+    uint64_t msg_id;
+} AxSimPacket;
+
+static AxSimPacket ax_net_sim_q[4096];
+static uint64_t ax_net_sim_q_len = 0;
+
+void axiom_net_send(uint64_t dst, uint64_t kind, uint64_t payload, uint64_t msg_id) {
+    if (ax_net_sim_q_len < 4096) {
+        ax_net_sim_q[ax_net_sim_q_len].dst = dst;
+        ax_net_sim_q[ax_net_sim_q_len].kind = kind;
+        ax_net_sim_q[ax_net_sim_q_len].payload = payload;
+        ax_net_sim_q[ax_net_sim_q_len].msg_id = msg_id;
+        ax_net_sim_q_len += 1;
+    }
+}
+
+void axiom_net_sim_reset(void) {
+    ax_net_sim_q_len = 0;
+}
+
+uint64_t axiom_net_sim_len(void) {
+    return ax_net_sim_q_len;
+}
+
+uint64_t axiom_net_sim_field(uint64_t idx, uint64_t col) {
+    if (idx >= ax_net_sim_q_len) return 0;
+    if (col == 0) return ax_net_sim_q[idx].dst;
+    if (col == 1) return ax_net_sim_q[idx].kind;
+    if (col == 2) return ax_net_sim_q[idx].payload;
+    return ax_net_sim_q[idx].msg_id;
+}

@@ -156,6 +156,7 @@ pub fn build_types()
     let _b = Types.insert("bool", 3, true);
     let _s = Types.insert("str", 4, true);
     let _v = Types.insert("Vec", 5, false);
+    let _t = Types.insert("Tensor", 576460752303423488, false);
     let _m = Types.insert("Map", 16, false);
     let _p = Types.insert("Ptr", 17, false);
     let _h = Types.insert("HttpHandler", 1152921504606846976, false);
@@ -196,6 +197,10 @@ pub fn build_methods()
     method("Clock", "monotonic_us", "", 2, "Clock", 0, "ax_platform_timer_us");
     // 2^61 + 4 is Tainted<str>.
     let _post = Methods.insert("Net", "http_post", "suss", 2305843009213693956, "Net", 0, "axiom_net_http_post", 4);
+    method("Net", "send", "uuuu", 1, "Net", 0, "axiom_net_send");
+    method("Net", "sim_reset", "", 1, "Net", 0, "axiom_net_sim_reset");
+    method("Net", "sim_len", "", 2, "Net", 0, "axiom_net_sim_len");
+    method("Net", "sim_field", "uu", 2, "Net", 0, "axiom_net_sim_field");
     method("Io", "argc", "", 2, "Io", 0, "axiom_io_argc");
     // 2^31 + 4 is Option<str>.
     method("Io", "arg", "u", 2147483652, "Io", 0, "ax.io_arg");
@@ -277,6 +282,29 @@ pub fn build_methods()
     method("Channel", "recv", "", 2, "", 1, "axiom_chan_recv");
     method("Channel", "len", "", 2, "", 1, "axiom_chan_len");
     method("Task", "join_all", "", 1, "", 0, "axiom_spawn_wait_all");
+    method("Tensor", "zeros", "uu", 576460752303423488, "", 0, "axiom_tensor_zeros");
+    method("Tensor", "fill", "uuf", 576460752303423488, "", 0, "axiom_tensor_fill_bits");
+    method("Tensor", "arange", "uu", 576460752303423488, "", 0, "axiom_tensor_arange");
+    method("Tensor", "rows", "", 2, "", 1, "axiom_tensor_rows");
+    method("Tensor", "cols", "", 2, "", 1, "axiom_tensor_cols");
+    method("Tensor", "get", "uu", 6, "", 1, "axiom_tensor_get_bits");
+    method("Tensor", "set", "uuf", 1, "", 2, "axiom_tensor_set_bits");
+    method("Tensor", "sum", "", 6, "", 1, "axiom_tensor_sum_bits");
+    method("Tensor", "add", "t", 576460752303423488, "", 1, "axiom_tensor_add");
+    method("Tensor", "matmul", "t", 576460752303423488, "", 1, "axiom_tensor_matmul");
+    method("Tensor", "gelu", "", 576460752303423488, "", 1, "axiom_tensor_gelu");
+    method("Tensor", "softmax", "", 576460752303423488, "", 1, "axiom_tensor_softmax");
+    method("Tensor", "rmsnorm", "", 576460752303423488, "", 1, "axiom_tensor_rmsnorm");
+    method("Tensor", "mse_loss", "t", 6, "", 1, "axiom_tensor_mse_loss_bits");
+    method("Tensor", "backward_mse", "t", 576460752303423488, "", 1, "axiom_tensor_backward_mse");
+    method("Tensor", "linear_backward_w", "t", 576460752303423488, "", 1, "axiom_tensor_linear_backward_w");
+    method("Tensor", "sgd_step", "tf", 1, "", 2, "axiom_tensor_sgd_step_bits");
+    method("Tensor", "quantize_q4", "", 576460752303423488, "", 1, "axiom_tensor_quantize_q4");
+    method("Tensor", "matmul_q4", "t", 576460752303423488, "", 1, "axiom_tensor_matmul_q4");
+    method("Tensor", "transpose", "", 576460752303423488, "", 1, "axiom_tensor_transpose");
+    method("Tensor", "silu", "", 576460752303423488, "", 1, "axiom_tensor_silu");
+    method("Tensor", "rope", "u", 576460752303423488, "", 1, "axiom_tensor_rope");
+    method("Tensor", "argmax", "", 2, "", 1, "axiom_tensor_argmax");
 }
 
 // Each kind of syntax node with the backends that compile it. `meaning` in boot_prover has the kinds
@@ -479,6 +507,7 @@ pub fn build_constructs()
     construct(280, "an effect declaration", true, false, false, false);
     construct(281, "an effect handle", true, false, false, false);
     construct(282, "an effect operation", true, false, false, false);
+    construct(283, "a typed hole", false, false, false, false);
 }
 
 pub fn word(text: str, kind: u64)

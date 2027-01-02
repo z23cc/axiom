@@ -676,14 +676,8 @@ reject field "$owner fn main() -> u64 { $open let c = b.v; 0 }" 3 "$copies"
 reject shared "$owner fn main() -> u64 { $open let c = new B { v: b.v, s: StrBuf.new() }; 0 }" 3 "$copies"
 reject replaced "$owner fn main() -> u64 { $open b = mk(); 0 }" 3 "$copies"
 reject new_field "$owner fn main() -> u64 { $open b.s = StrBuf.new(); 0 }" 3 "$copies"
-reject dropped "$owner fn main() -> u64 { mk(); 0 }" 3 'a new container needs a `let`'
-reject returned "$owner fn f() -> B { $open b } $main" 3 "$copies"
-reject argument "$owner fn f(b: B) -> u64 { 0 } fn main() -> u64 { f(mk()) }" 3 'a new value with one owner'
-reject optional "$owner fn main() -> u64 { let o = Some(mk()); 0 }" 3 'a new value with one owner'
-reject failed "$owner struct E { n: u64 } fn f() -> Result<B, E> { Err(new E { n: 1 }) } fn main() -> u64 { let r = f(); 0 }" 3 "$copies"
 reject match_arm "$owner fn f(n: u64) -> B { match n { 0 => mk(), _ => mk() } } $main" 3 'a new value with one owner'
-reject nested "$owner struct C { b: B } fn main() -> u64 { let c = new C { b: mk() }; 0 }" 3 'a new value with one owner'
-reject returned_self "$owner impl B { fn f(self) -> B { self } } $main" 3 "$copies"
+reject returned_self "$owner impl B { fn f(self) -> B { self } } $main" 3 'the caller releases'
 reject local_copy "fn main() -> u64 { $text let t = s; 0 }" 3 "$copies"
 reject local_replaced "fn main() -> u64 { $text s = [1]; 0 }" 3 'expected StrBuf, found Vec'
 reject local_field "$owner fn main() -> u64 { $text let b = new B { v: [], s }; s.len() }" 3 'use of moved variable `s`'

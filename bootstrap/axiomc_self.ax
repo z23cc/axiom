@@ -79,6 +79,17 @@ fn compile(mode: str, in_path: str, out_path: str, use_cache: bool)
     parse_all();
     State[0].code = 3;
     check_all();
+    let mut hnid: u64 = 1;
+    while hnid < AstNodes.len() {
+        if AstNodes[hnid].kind == 283 {
+            let mut hmsg = StrBuf.with_capacity(96);
+            hmsg.push_str("[TYPED_HOLE] unfilled typed hole `?` expects `");
+            hmsg.push_str(type_name(AstNodes[hnid].ty));
+            hmsg.push_str("` — run `axiomc holes` for completion context");
+            refuse(AstNodes[hnid].tok, hmsg.as_str());
+        }
+        hnid += 1;
+    }
     State[0].code = 5;
     let proven = prove_all();
     report_proofs(proven, is_mode(mode, "--verify-only"));
@@ -242,6 +253,15 @@ fn cli_ensure_runtime() -> bool
             return false;
         }
     }
+    let c3_mt = sys_mtime("runtime/ax_tensor.c");
+    let o3_mt = sys_mtime("target/bootstrap/runtime/ax_tensor.o");
+    if o3_mt == 0 || c3_mt > o3_mt {
+        let rc = sys_run("cc -O2 -ffunction-sections -fdata-sections -c runtime/ax_tensor.c -o target/bootstrap/runtime/ax_tensor.o");
+        if rc != 0 {
+            Console.print("error: failed compiling runtime/ax_tensor.c");
+            return false;
+        }
+    }
     true
 }
 
@@ -288,7 +308,7 @@ fn cli_link_obj(obj_path: str, out_bin: str) -> bool
         cmd.push_str(rt_a);
         cmd.push_str(" ");
     } else {
-        cmd.push_str(" target/bootstrap/runtime/axiom_core.o target/bootstrap/runtime/ax_bytes_hw.o ");
+        cmd.push_str(" target/bootstrap/runtime/axiom_core.o target/bootstrap/runtime/ax_bytes_hw.o target/bootstrap/runtime/ax_tensor.o ");
     }
     if host == "darwin-arm64" || host == "darwin-x86_64" {
         cmd.push_str("-Wl,-dead_strip -o ");
@@ -757,6 +777,106 @@ fn main() -> u64
         Io.exit(0);
         return 0;
     }
+    if args >= 3 && is_mode(first, "holes") {
+        let json_m = args >= 4 && is_mode(Io.arg(3).unwrap_or(""), "--json");
+        sys_stdout(tool_holes(Io.arg(2).unwrap_or(""), json_m));
+        Io.exit(0);
+        return 0;
+    }
+    if args >= 3 && (is_mode(first, "sim") || is_mode(first, "fuzz")) {
+        let is_fuzz = is_mode(first, "fuzz");
+        let path = Io.arg(2).unwrap_or("");
+        let mut target_fn = "";
+        let mut seeds: u64 = 300;
+        if is_fuzz { seeds = 5000; }
+        let mut fixed_seed: u64 = 0;
+        let mut has_fixed = false;
+        let mut json_m = false;
+        let mut ai: u64 = 3;
+        while ai < args {
+            let a = Io.arg(ai).unwrap_or("");
+            if is_mode(a, "--json") {
+                json_m = true;
+            } else if (is_mode(a, "--seeds") || is_mode(a, "--iters")) && ai + 1 < args {
+                ai += 1;
+                seeds = Io.arg(ai).unwrap_or("300").parse_u64().unwrap_or(seeds);
+            } else if is_mode(a, "--seed") && ai + 1 < args {
+                ai += 1;
+                fixed_seed = Io.arg(ai).unwrap_or("1").parse_u64().unwrap_or(1);
+                has_fixed = true;
+            } else if is_mode(a, "--fn") && ai + 1 < args {
+                ai += 1;
+                target_fn = Io.arg(ai).unwrap_or("");
+            }
+            ai += 1;
+        }
+        let out = tool_sim_fuzz(path, is_fuzz, target_fn, seeds, fixed_seed, has_fixed, json_m);
+        sys_stdout(out);
+        if bt_contains(out, "SIM_ERROR") {
+            Io.exit(1);
+        }
+        if bt_contains(out, "SIM_FAILED") {
+            Io.exit(2);
+        }
+        Io.exit(0);
+        return 0;
+    }
+    if args >= 3 && is_mode(first, "cluster-sim") {
+        let path = Io.arg(2).unwrap_or("");
+        let mut nodes: u64 = 3;
+        let mut seeds: u64 = 150;
+        let mut drop_p: u64 = 15;
+        let mut dup_p: u64 = 20;
+        let mut fixed_seed: u64 = 0;
+        let mut has_fixed = false;
+        let mut json_m = false;
+        let mut ai: u64 = 3;
+        while ai < args {
+            let a = Io.arg(ai).unwrap_or("");
+            if is_mode(a, "--json") {
+                json_m = true;
+            } else if is_mode(a, "--nodes") && ai + 1 < args {
+                ai += 1;
+                nodes = Io.arg(ai).unwrap_or("3").parse_u64().unwrap_or(3);
+            } else if is_mode(a, "--seeds") && ai + 1 < args {
+                ai += 1;
+                seeds = Io.arg(ai).unwrap_or("150").parse_u64().unwrap_or(150);
+            } else if is_mode(a, "--drop-pct") && ai + 1 < args {
+                ai += 1;
+                drop_p = Io.arg(ai).unwrap_or("15").parse_u64().unwrap_or(15);
+            } else if is_mode(a, "--dup-pct") && ai + 1 < args {
+                ai += 1;
+                dup_p = Io.arg(ai).unwrap_or("20").parse_u64().unwrap_or(20);
+            } else if is_mode(a, "--seed") && ai + 1 < args {
+                ai += 1;
+                fixed_seed = Io.arg(ai).unwrap_or("1").parse_u64().unwrap_or(1);
+                has_fixed = true;
+            }
+            ai += 1;
+        }
+        let out = tool_cluster_sim(path, nodes, seeds, drop_p, dup_p, fixed_seed, has_fixed, json_m);
+        sys_stdout(out);
+        if bt_contains(out, "CLUSTER_BUG_FOUND") {
+            Io.exit(2);
+        }
+        Io.exit(0);
+        return 0;
+    }
+    if args >= 3 && is_mode(first, "infer-specs") {
+        let path = Io.arg(2).unwrap_or("");
+        let mut write_m = false;
+        let mut json_m = false;
+        let mut ai: u64 = 3;
+        while ai < args {
+            let a = Io.arg(ai).unwrap_or("");
+            if is_mode(a, "--write") { write_m = true; }
+            if is_mode(a, "--json") { json_m = true; }
+            ai += 1;
+        }
+        sys_stdout(tool_infer_specs(path, write_m, json_m));
+        Io.exit(0);
+        return 0;
+    }
     if args >= 2 && is_mode(first, "primer") {
         let json_m = args >= 3 && is_mode(Io.arg(2).unwrap_or(""), "--json");
         sys_stdout(tool_primer(json_m));
@@ -808,7 +928,7 @@ fn main() -> u64
         compile(first, Io.arg(2).unwrap_or(""), Io.arg(3).unwrap_or(""), false);
         return 0;
     }
-    Console.print("Usage: axiomc <check|build|run|test|self-host|repo-map|context-pack|slice|impact|patch|diff-verify|rename|primer|explain|init|pkg|doc|fmt|fix|lsp|mcp> ... | [--cache] [--llvm|--wasm|--arm64[-cert]|--asm-arm64|--obj-arm64|--asm-x86_64|--obj-x86_64|--test-obj-arm64|--test-obj-x86_64|--x86_64[-cert]] <in.ax> <out>");
+    Console.print("Usage: axiomc <check|build|run|test|self-host|holes|sim|fuzz|cluster-sim|infer-specs|repo-map|context-pack|slice|impact|patch|diff-verify|rename|primer|explain|init|pkg|doc|fmt|fix|lsp|mcp> ... | [--cache] [--llvm|--wasm|--arm64[-cert]|--asm-arm64|--obj-arm64|--asm-x86_64|--obj-x86_64|--test-obj-arm64|--test-obj-x86_64|--x86_64[-cert]] <in.ax> <out>");
     Io.exit(1);
     1
 }
