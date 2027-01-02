@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-escrow-server.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -89,21 +90,16 @@ fi
 # A durable table lives in memory, like any other table of the process.
 expect 0 'VERIFY OK .*fns: 2$' "$compiler" --verify-only "$out/escrow.ax"
 for name in escrow reversed capability; do
-    expect 0 'tables: 1 ' "$compiler" --llvm "$out/$name.ax" "$out/$name.ll"
+    expect 0 'tables: 1 ' "$compiler" "$AX_OBJ_MODE" "$out/$name.ax" "$out/$name.o"
 done
-set -- "$out/escrow.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/escrow"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+ax_link_bin "$out/escrow" "$out/escrow.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 "$out/escrow" > "$out/actual"
 echo '[Axiom Stage-1 Native] 9750' > "$out/expected"
 diff -u "$out/expected" "$out/actual"
 
 reject() {
-    expect "$2" "$3" "$compiler" --llvm "$out/$1.ax" "$out/$1.ll"
-    if [ -e "$out/$1.ll" ]; then
+    expect "$2" "$3" "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o"
+    if [ -e "$out/$1.o" ]; then
         echo "$1: unexpected IR after rejection" >&2
         exit 1
     fi

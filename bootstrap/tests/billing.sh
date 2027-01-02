@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-billing.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -25,15 +26,9 @@ expect() {
 }
 
 build() {
-    "$compiler" --llvm "$1" "$out/$2.ll" > "$out/$2.log"
-    set -- "$2" "$out/$2.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c runtime/ax_hal.c runtime/ax_net.c -o "$out/$2"
-    name=$1
-    shift
-    case $(uname -s) in
-        Darwin) set -- "$@" -Wl,-dead_strip ;;
-        Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-    esac
-    clang -O1 -Wno-override-module "$@"
+    "$compiler" "$AX_OBJ_MODE" "$1" "$out/$2.o" > "$out/$2.log"
+    name=$2
+    ax_link_bin "$out/$name" "$out/$name.o" runtime/ax_hal.c runtime/ax_net.c
 }
 
 # The output must be $out/$2.expected, and that of Stage-0 on the same source too.
@@ -176,8 +171,8 @@ reject() {
             expect 0 'Tier 0 Safety' "$AXIOM" check "$out/$1.ax"
         fi
     fi
-    expect "$3" "$4" "$compiler" --llvm "$out/$1.ax" "$out/$1.ll"
-    test ! -e "$out/$1.ll"
+    expect "$3" "$4" "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o"
+    test ! -e "$out/$1.o"
 }
 
 A='uses { Accounts }'
@@ -265,8 +260,8 @@ expect 5 'UNPROVEN `requires` of `settle`' "$compiler" --verify-only examples/bi
 
 # $1 is the source, $2 the exact diagnostic. Stage-0 must find a counterexample too.
 unproved() {
-    expect 5 "$2" "$compiler" --llvm "$1" "$out/unproved.ll"
-    test ! -e "$out/unproved.ll"
+    expect 5 "$2" "$compiler" "$AX_OBJ_MODE" "$1" "$out/unproved.o"
+    test ! -e "$out/unproved.o"
     if [ -n "${AXIOM:-}" ]; then
         expect 2 'Proof Failed' "$AXIOM" check "$1"
     fi
@@ -306,9 +301,9 @@ broken no_old 's/== old(Accounts\[p\.from\]\.balance) - p\.amount/== Accounts[p.
 
 # The same change in another place keeps the proof, so the diagnostics above have a cause.
 proved() {
-    "$compiler" --llvm "$1" "$out/proved.ll" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
+    "$compiler" "$AX_OBJ_MODE" "$1" "$out/proved.o" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
     grep -q "PROVEN functions: $2\$" "$out/log" || { cat "$out/log" >&2; exit 1; }
-    rm "$out/proved.ll"
+    rm "$out/proved.o"
     if [ -n "${AXIOM:-}" ]; then
         expect 0 'Proven (SMT_T1)' "$AXIOM" check "$1"
         if grep -q 'Proof Failed' "$out/log"; then

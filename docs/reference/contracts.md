@@ -1,6 +1,6 @@
 # Functions and contracts
 
-A function declares its parameters and result type in the header. Between the result type and the body, `requires` states what callers must supply and `ensures` states what the function guarantees on return.
+A function or `impl` method declares its parameters and result type in the header. Between the result type and the body, `requires` states what callers must supply and `ensures` states what the function guarantees on return.
 
 ## A quota with an exact balance
 

@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-labels.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -69,21 +70,21 @@ if [ -n "${AXIOM:-}" ]; then
     rust_check plain 0 'public_value#'
 fi
 
-"$compiler" --llvm "$source_ax" "$out/public.ll"
-sed -n '/^define i64 @s1_fn_public_value(/,/^}/p' "$out/public.ll" > "$out/function"
-if ! grep -Fq '; audit declassify(s) : Secret<owner, u64>' "$out/function"; then
-    echo 'public_value: expected the audited parameter and its label in LLVM IR' >&2
+"$compiler" "$AX_ASM_MODE" "$source_ax" "$out/public.s"
+"$compiler" "$AX_OBJ_MODE" "$source_ax" "$out/public.o"
+ax_asm_fn "$out/public.s" s1_fn_public_value > "$out/function"
+if ! grep -Fq 'audit declassify' "$out/function"; then
+    echo 'public_value: expected the audited declassify marker in native asm' >&2
     cat "$out/function" >&2
     exit 1
 fi
-clang -Wno-override-module -c "$out/public.ll" -o "$out/public.o"
 
 for name in unaudited incomplete plain guard argument owner return local arithmetic call reuse; do
     status=0
-    "$compiler" --llvm "$out/$name.ax" "$out/$name.ll" > "$out/log" 2>&1 || status=$?
+    "$compiler" "$AX_OBJ_MODE" "$out/$name.ax" "$out/$name.o" > "$out/log" 2>&1 || status=$?
     if { [ "$status" -ne 2 ] && [ "$status" -ne 3 ]; } ||
-        ! grep -Fq '[axiomc-self] error:' "$out/log" || [ -e "$out/$name.ll" ]; then
-        echo "$name: expected a parse or type error without IR, got exit $status" >&2
+        ! grep -Fq '[axiomc-self] error:' "$out/log" || [ -e "$out/$name.o" ]; then
+        echo "$name: expected a parse or type error without object, got exit $status" >&2
         cat "$out/$name.ax" "$out/log" >&2
         exit 1
     fi

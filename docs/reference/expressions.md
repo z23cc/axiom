@@ -109,8 +109,10 @@ input. In `points`, the wildcard `_` handles everything left after 0 and 1.
 - Bind a value with `let n`. In `let n if n > 10 => n`, the binding is
   available in both the guard and the result. Supply a later arm for values
   that fail the guard.
-- Match tuple components with `(let x, _)` or extract a variant payload
-  with `Some(x)` for an `Option<u64>`. See [Data](../book/data.md) for constructors.
+- Match tuple components with `(let x, _)`, extract an `Option`/`Result` payload
+  with `Some(x)` / `Ok(x)` / `Err(e)`, or destructure fields of a custom enum or
+  typestate variant directly with `Event.Click { x, y }` or `Event.Resize { width: w, .. }`
+  (or bind the whole variant with `Event.Click as e`). See [Data](../book/data.md) for constructors.
 - Join alternatives with `|`, as in `0 | 1 => 0`. Each alternative must
   bind the same names.
 - Write several statements in an arm as a block, as in

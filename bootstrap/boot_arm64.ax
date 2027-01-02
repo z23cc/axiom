@@ -519,7 +519,7 @@ fn a64_code()
     }
     // A conditional branch reaches 2^18 words.
     if A64Words.len() > 262000 {
-        refuse_at(0, "the program is too large for this backend: use --llvm");
+        refuse_at(0, "the program is too large for this backend: use --obj-arm64 or --obj-x86_64");
     }
     let mut ci: u64 = 0;
     while ci < CallSites.len() {

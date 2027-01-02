@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 example=examples/systems/zero_trust_ffi.ax
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-ffi-types.XXXXXXXX")
 trap 'rm -rf "$out"' 0
@@ -35,9 +36,9 @@ reject() {
     else
         expected=3
         diagnostic=$3
-        "$compiler" --llvm "$out/$name.ax" "$out/$name.ll" > "$out/log" 2>&1 || status=$?
+        "$compiler" "$AX_OBJ_MODE" "$out/$name.ax" "$out/$name.o" > "$out/log" 2>&1 || status=$?
     fi
-    if [ "$status" -ne "$expected" ] || ! grep -Fq "$diagnostic" "$out/log" || [ -e "$out/$name.ll" ]; then
+    if [ "$status" -ne "$expected" ] || ! grep -Fq "$diagnostic" "$out/log" || [ -e "$out/$name.o" ]; then
         printf '%s %s: expected exit %s, "%s" and no IR, got exit %s\n' \
             "$mode" "$name" "$expected" "$diagnostic" "$status" >&2
         cat "$out/log" >&2
@@ -66,22 +67,16 @@ if [ -n "${AXIOM:-}" ]; then
     rejections rust
 fi
 
-"$compiler" --llvm "$example" "$out/ffi.ll"
-sed -n '/^define i64 @s1_fn_audited_abs(/,/^}/p' "$out/ffi.ll" > "$out/function"
-for call in 'call i64 @labs(i64 ' 'call i64 @__axiom_audit_next()'; do
-    if ! grep -Fq "$call" "$out/function"; then
-        echo "audited_abs: missing $call in LLVM IR" >&2
-        cat "$out/function" >&2
-        exit 1
-    fi
-done
+"$compiler" "$AX_ASM_MODE" "$example" "$out/ffi.s"
+"$compiler" "$AX_OBJ_MODE" "$example" "$out/ffi.o"
+ax_asm_fn "$out/ffi.s" s1_fn_audited_abs > "$out/function"
+if [ "$(ax_count_calls "$out/function" labs)" -lt 1 ] || ! grep -Fq "${AX_SYM_PFX}ax_audit_seq" "$out/function"; then
+    echo "audited_abs: missing labs or ax_audit_seq in native asm" >&2
+    cat "$out/function" >&2
+    exit 1
+fi
 
-set -- "$out/ffi.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/ffi"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+ax_link_bin "$out/ffi" "$out/ffi.o"
 "$out/ffi" > "$out/actual"
 echo '[Axiom Stage-1 Native] 42' > "$out/expected"
 diff -u "$out/expected" "$out/actual"

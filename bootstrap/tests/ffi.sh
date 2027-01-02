@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-ffi.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -197,20 +198,12 @@ expect() {
 build() {
     program=$1
     shift
-    set -- "$out/$program.ll" "$@" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/$program"
-    case $(uname -s) in
-        Darwin) set -- "$@" -Wl,-dead_strip ;;
-        Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-    esac
-    clang "$opt" -Wno-override-module "$@"
+    ax_link_bin "$out/$program" "$out/$program.o" "$@"
 }
 
-"$compiler" --llvm "$out/resources.ax" "$out/resources.ll" > "$out/log" || { cat "$out/log" >&2; exit 1; }
-for opt in -O0 -O2; do
-    build resources "$out/host.o"
-    "$out/resources" > "$out/actual$opt"
-done
-diff -u "$out/actual-O0" "$out/actual-O2"
+"$compiler" "$AX_OBJ_MODE" "$out/resources.ax" "$out/resources.o" > "$out/log" || { cat "$out/log" >&2; exit 1; }
+build resources "$out/host.o"
+"$out/resources" > "$out/actual-O2"
 # Only k, c and d of main are open there, and main releases them at its end.
 grep -Fxq 'live 3' "$out/actual-O2" || { cat "$out/actual-O2" >&2; exit 1; }
 test "$(grep -c '^close ' "$out/actual-O2")" -eq "$(grep -c '^drop ' "$out/actual-O2" | awk '{ print $1 + 1 }')"
@@ -235,7 +228,7 @@ fn main() -> u64 uses { Console } {
     sanitize(d.get_u64("id"))
 }
 AX
-"$compiler" --llvm "$out/document.ax" "$out/document.ll" > "$out/log" || { cat "$out/log" >&2; exit 1; }
+"$compiler" "$AX_OBJ_MODE" "$out/document.ax" "$out/document.o" > "$out/log" || { cat "$out/log" >&2; exit 1; }
 build document runtime/ax_json.c
 "$out/document" > "$out/actual"
 printf '%s\n' 'true false true false ada' '[Axiom Stage-1 Native] 42' > "$out/expected"
@@ -286,7 +279,7 @@ fn main() -> u64 uses { Net, Console } {
 }
 fn serve_it() -> u64 uses { Net } { let r = build(); r.serve(0) }
 AX
-"$compiler" --llvm "$out/web.ax" "$out/web.ll" > "$out/log" || { cat "$out/log" >&2; exit 1; }
+"$compiler" "$AX_OBJ_MODE" "$out/web.ax" "$out/web.o" > "$out/log" || { cat "$out/log" >&2; exit 1; }
 build web runtime/ax_net.c runtime/ax_hal.c
 "$out/web" > "$out/actual" 2> "$out/web.err"
 {
@@ -300,14 +293,14 @@ if [ -n "${AXIOM:-}" ]; then
     diff -u "$out/expected" "$out/reference"
 fi
 
-"$compiler" --llvm examples/ledger/native.ax "$out/native.ll" > "$out/log" || { cat "$out/log" >&2; exit 1; }
+"$compiler" "$AX_OBJ_MODE" examples/ledger/native.ax "$out/native.o" > "$out/log" || { cat "$out/log" >&2; exit 1; }
 build native runtime/ax_net.c runtime/ax_hal.c
 "$out/native" > "$out/actual"
 echo '[Axiom Stage-1 Native] 42' > "$out/expected"
 diff -u "$out/expected" "$out/actual"
 
 # Two kinds of resources from another package. The time limit ends the server.
-"$compiler" --llvm examples/reactor/echo.ax "$out/echo.ll" > "$out/log" || { cat "$out/log" >&2; exit 1; }
+"$compiler" "$AX_OBJ_MODE" examples/reactor/echo.ax "$out/echo.o" > "$out/log" || { cat "$out/log" >&2; exit 1; }
 build echo runtime/ax_net.c runtime/ax_hal.c
 "$out/echo" 100 > "$out/actual"
 sed 's/port [1-9][0-9]*$/port N/' "$out/actual" > "$out/echo.out"
@@ -321,8 +314,8 @@ module own
 struct HttpRouter { port: u64 }
 fn main() -> u64 { let r = new HttpRouter { port: 9 }; r.port }
 AX
-"$compiler" --llvm "$out/own.ax" "$out/own.ll" > "$out/log" || { cat "$out/log" >&2; exit 1; }
-if grep -Fq axiom_http_router "$out/own.ll"; then echo 'std_http is in a program that does not use it' >&2; exit 1; fi
+"$compiler" "$AX_ASM_MODE" "$out/own.ax" "$out/own.s" > "$out/log" || { cat "$out/log" >&2; exit 1; }
+if grep -Fq axiom_http_router "$out/own.s"; then echo 'std_http is in a program that does not use it' >&2; exit 1; fi
 
 # reject NAME DECLARATIONS STAGE1_EXIT STAGE1_TEXT RUST_CODE
 # The code is '-' if Rust accepts the program, and 'proof' if only its proof fails.
@@ -341,8 +334,8 @@ AX
         fi
     fi
     expect "$3" "$4" "$compiler" --verify-only "$out/$1.ax"
-    expect "$3" "$4" "$compiler" --llvm "$out/$1.ax" "$out/$1.ll"
-    test ! -e "$out/$1.ll"
+    expect "$3" "$4" "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o"
+    test ! -e "$out/$1.o"
 }
 one='with one owner'
 open='let r = Res.new(1, "r");'

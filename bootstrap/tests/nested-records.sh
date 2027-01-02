@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-nested-records.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -82,7 +83,7 @@ reject_cycle() {
     shift 3
     status=0
     "$@" > "$out/log" 2>&1 || status=$?
-    if [ "$status" -ne "$expected" ] || ! grep -Fq "$diagnostic" "$out/log" || [ -e "$out/$name.ll" ]; then
+    if [ "$status" -ne "$expected" ] || ! grep -Fq "$diagnostic" "$out/log" || [ -e "$out/$name.o" ]; then
         printf '%s: expected exit %s, "%s" and no IR, got exit %s\n' \
             "$name" "$expected" "$diagnostic" "$status" >&2
         cat "$out/log" >&2
@@ -99,18 +100,13 @@ if [ -n "${AXIOM:-}" ]; then
     done
 fi
 
-"$compiler" --llvm "$out/nested.ax" "$out/nested.ll"
-set -- "$out/nested.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/nested"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+"$compiler" "$AX_OBJ_MODE" "$out/nested.ax" "$out/nested.o"
+ax_link_bin "$out/nested" "$out/nested.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 "$out/nested" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 
 for name in direct indirect; do
-    reject_cycle "$name" 3 'recursive struct' "$compiler" --llvm "$out/$name.ax" "$out/$name.ll"
+    reject_cycle "$name" 3 'recursive struct' "$compiler" "$AX_OBJ_MODE" "$out/$name.ax" "$out/$name.o"
 done
 
 echo 'PASS nested structs by value and recursive struct rejection'

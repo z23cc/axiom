@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-io-text.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -28,13 +29,8 @@ fn main() -> u64 uses { Io, Console } {
     0
 }
 AX
-"$compiler" --llvm "$out/show.ax" "$out/show.ll" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
-set -- "$out/show.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/show"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O1 -Wno-override-module "$@"
+"$compiler" "$AX_OBJ_MODE" "$out/show.ax" "$out/show.o" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
+ax_link_bin "$out/show" "$out/show.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 programs="$out/show"
 if [ -n "${AXIOM:-}" ]; then
     "$AXIOM" build "$out/show.ax" -o "$out/rust" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
@@ -80,9 +76,9 @@ refused() {
         exit 1
     fi
 }
-refused --llvm 3 'expected str, found Option<str>' 'fn main() -> u64 uses { Io } { let x: str = Io.arg(1); x.len() }'
-refused --llvm 3 'expected str, found Option<str>' 'fn f(x: str) -> u64 { x.len() } fn main() -> u64 uses { Io } { f(Io.read_file("a")) }'
-refused --llvm 5 'UNPROVEN `f`' 'fn f() -> u64 uses { Io } ensures |r| { r == 1 } { if Io.arg(1).is_some() { 1 } else { 1 } } fn main() -> u64 uses { Io } { f() }'
+refused "$AX_OBJ_MODE" 3 'expected str, found Option<str>' 'fn main() -> u64 uses { Io } { let x: str = Io.arg(1); x.len() }'
+refused "$AX_OBJ_MODE" 3 'expected str, found Option<str>' 'fn f(x: str) -> u64 { x.len() } fn main() -> u64 uses { Io } { f(Io.read_file("a")) }'
+refused "$AX_OBJ_MODE" 5 'UNPROVEN `f`' 'fn f() -> u64 uses { Io } ensures |r| { r == 1 } { if Io.arg(1).is_some() { 1 } else { 1 } } fn main() -> u64 uses { Io } { f() }'
 for backend in --arm64 --x86_64 --wasm; do
     refused $backend 6 'is not in the subset of this backend' 'fn main() -> u64 uses { Io } { if Io.arg(1).is_some() { 1 } else { 0 } }'
 done

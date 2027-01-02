@@ -6,6 +6,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-visibility.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -62,13 +63,8 @@ if [ -n "${AXIOM:-}" ]; then
     "$AXIOM" run "$out/demo.ax" > "$out/rust"
     grep -q ' => 42$' "$out/rust"
 fi
-"$compiler" --llvm "$out/demo.ax" "$out/demo.ll"
-set -- "$out/demo.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/demo"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+"$compiler" "$AX_OBJ_MODE" "$out/demo.ax" "$out/demo.o"
+ax_link_bin "$out/demo" "$out/demo.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 "$out/demo" > "$out/actual"
 grep -Fqx '[Axiom Stage-1 Native] 42' "$out/actual"
 
@@ -84,8 +80,8 @@ reject() {
         fi
     fi
     status=0
-    "$compiler" --llvm "$out/demo.ax" "$out/rejected.ll" > "$out/log" 2>&1 || status=$?
-    if [ "$status" -ne "$4" ] || [ -e "$out/rejected.ll" ] || ! grep -Fq "$5" "$out/log"; then
+    "$compiler" "$AX_OBJ_MODE" "$out/demo.ax" "$out/rejected.o" > "$out/log" 2>&1 || status=$?
+    if [ "$status" -ne "$4" ] || [ -e "$out/rejected.o" ] || ! grep -Fq "$5" "$out/log"; then
         echo "$1: expected exit $4, '$5' and no IR, got exit $status" >&2
         cat "$out/log" >&2
         exit 1
@@ -118,7 +114,7 @@ exports() {
     printf 'module lib\n%s %s\n%s\n' "$1" "$2" 'fn hidden() -> u64 { 1 }' > "$out/lib.ax"
     printf 'module use\nimport lib;\n%s\n' "$3" > "$out/use.ax"
     status=0
-    "$compiler" --llvm "$out/use.ax" "$out/use.ll" > "$out/log" 2>&1 || status=$?
+    "$compiler" "$AX_OBJ_MODE" "$out/use.ax" "$out/use.o" > "$out/log" 2>&1 || status=$?
     if [ "$((status > 0))" -ne "$4" ] || ! grep -Fq "$5" "$out/log"; then
         echo "$1 $2: expected '$5', got exit $status" >&2
         cat "$out/log" >&2

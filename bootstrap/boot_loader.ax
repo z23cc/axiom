@@ -196,7 +196,7 @@ fn module_dir(path: str) -> str
 fn stdlib_file(name: str) -> str
     uses { Ffi, Out }
 {
-    let local = path_join("src/stdlib/", name, ".ax");
+    let local = path_join("stdlib/", name, ".ax");
     if sys_exists(local) {
         return local;
     }
@@ -219,7 +219,7 @@ fn stdlib_file(name: str) -> str
     local
 }
 
-// Keep this list in sync with MODULES in src/stdlib/mod.rs. Only these names
+// Keep this list in sync with the modules in stdlib/. Only these names
 // may fall back to the checkout's sources, relative to the working directory.
 fn builtin_module(name: str) -> bool {
     let n = name.len();
@@ -384,8 +384,8 @@ fn mark_import(mi: u64, target: u64)
 }
 
 // Stage-0 links these library modules by the names of their items, so what
-// they export needs no import. Keep the list in sync with auto_modules in
-// src/stdlib/mod.rs.
+// they export needs no import. Keep the list in sync with the standard
+// library modules under stdlib/.
 pub fn linked_module(mi: u64) -> bool
     uses { State, LoadedMods }
 {
@@ -659,14 +659,14 @@ fn load_imports(mi: u64)
     if State[0].text.slice_eq(name, end, "std_json_value") {
         let json = try_module(stdlib_file("std_json"), name);
         if json == 0 {
-            refuse_at(name, "cannot read src/stdlib/std_json.ax, which this module uses");
+            refuse_at(name, "cannot read stdlib/std_json.ax, which this module uses");
         }
         mark_import(mi, json - 1);
     }
     if State[0].text.slice_eq(name, end, "std_codec") {
         let bytes = try_module(stdlib_file("std_bytes"), name);
         if bytes == 0 {
-            refuse_at(name, "cannot read src/stdlib/std_bytes.ax, which this module uses");
+            refuse_at(name, "cannot read stdlib/std_bytes.ax, which this module uses");
         }
         mark_import(mi, bytes - 1);
     }
@@ -776,7 +776,7 @@ fn link_http()
     if !names_http(State[0].text) { return; }
     let http = try_module(path, 0);
     if http == 0 {
-        refuse_at(0, "cannot read src/stdlib/std_http.ax, which this program uses");
+        refuse_at(0, "cannot read stdlib/std_http.ax, which this program uses");
     }
     mark_import(0, http - 1);
 }

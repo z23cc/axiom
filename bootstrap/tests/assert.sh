@@ -7,25 +7,18 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-assert.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
 
-clang -O1 -ffunction-sections -c runtime/axiom_core.c -o "$out/core.o"
-clang -O1 -ffunction-sections -c runtime/ax_bytes_hw.c -o "$out/bytes.o"
 
 # run BODY EXIT MESSAGE RUST : `n` is 2 and `i` is -2, and the compiler does not know it.
 run() {
     printf 'module sample\nenum E { A, B }\nstruct S { n: u64 }\nimpl S { fn get(self, most: u64) -> u64 { assert(self.n <= most); self.n } }\nfn f(n: u64, i: i64, e: E, s: S) -> u64 { %s }\nfn main() -> u64 { f(2, -2, E.B, new S { n: 2 }) }\n' "$1" > "$out/run.ax"
-    "$compiler" --llvm "$out/run.ax" "$out/run.ll" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
-    set -- "$@" "$out/run.ll" "$out/core.o" "$out/bytes.o" -o "$out/run"
-    case $(uname -s) in
-        Darwin) set -- "$@" -Wl,-dead_strip ;;
-        Linux)  set -- "$@" -Wl,--gc-sections -pthread -lm ;;
-    esac
+    "$compiler" "$AX_OBJ_MODE" "$out/run.ax" "$out/run.o" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
     body=$1 want=$2 message=$3 rust=$4
-    shift 4
-    clang -O1 -Wno-override-module "$@"
+    ax_link_bin "$out/run" "$out/run.o"
     status=0
     "$out/run" > "$out/log" 2>&1 || status=$?
     if [ "$status" -ne "$want" ] || ! grep -Fq "$message" "$out/log"; then

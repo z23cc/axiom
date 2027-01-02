@@ -6,18 +6,14 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-text.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
 
 build() {
-    "$compiler" --llvm "$out/$1.ax" "$out/$1.ll" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
-    set -- "$out/$1.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/$1"
-    case $(uname -s) in
-        Darwin) set -- "$@" -Wl,-dead_strip ;;
-        Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-    esac
-    clang -O1 -Wno-override-module "$@"
+    "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
+    ax_link_bin "$out/$1" "$out/$1.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 }
 
 cat > "$out/text.ax" <<'AX'

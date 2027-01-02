@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 work=$(mktemp -d "${TMPDIR:-/tmp}/axiom-signed.XXXXXXXX")
 trap 'rm -rf "$work"' 0
 trap 'exit 1' HUP INT TERM
@@ -70,16 +71,9 @@ if [ -n "${AXIOM:-}" ]; then
     diff -u "$work/expected" "$work/reference"
 fi
 
-clang -ffunction-sections -c runtime/axiom_core.c -o "$work/core.o"
-clang -ffunction-sections -c runtime/ax_bytes_hw.c -o "$work/bytes.o"
 build() {
-    "$compiler" --llvm "$work/$1.ax" "$work/$1.ll"
-    set -- "$work/$1.ll" "$work/core.o" "$work/bytes.o" -o "$work/$1"
-    case $(uname -s) in
-        Darwin) set -- "$@" -Wl,-dead_strip ;;
-        Linux)  set -- "$@" -Wl,--gc-sections -pthread -lm ;;
-    esac
-    clang -O2 -Wno-override-module "$@"
+    "$compiler" "$AX_OBJ_MODE" "$work/$1.ax" "$work/$1.o"
+    ax_link_bin "$work/$1" "$work/$1.o"
 }
 
 build signed
@@ -131,7 +125,7 @@ bad_value() {
     if [ -n "${AXIOM:-}" ]; then
         expect_error 2 'TYPE_MISMATCH' "$AXIOM" check "$work/$1.ax"
     fi
-    reject "$1" 3 'i64' --llvm
+    reject "$1" 3 'i64' "$AX_OBJ_MODE"
 }
 
 bad_value too_big 9223372036854775808

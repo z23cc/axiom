@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-resp.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -26,7 +27,7 @@ expect() {
 
 # Each function with a contract in core.ax has a proof. Its loops and steps have no other.
 contracts=$(grep -c '^    ensures ' examples/resp_kv/core.ax)
-expect 0 "PROVEN functions: $contracts\$" "$compiler" --llvm examples/resp_kv/server.ax "$out/server.ll"
+expect 0 "PROVEN functions: $contracts\$" "$compiler" "$AX_OBJ_MODE" examples/resp_kv/server.ax "$out/server.o"
 
 # core NAME SED_SCRIPT: one changed contract or body of core.ax must lose its proof.
 core() {
@@ -96,14 +97,9 @@ AX
 
 link() {
     program=$1
-    set -- "$out/$1.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c runtime/ax_net.c -o "$out/$1"
-    case $(uname -s) in
-        Darwin) set -- "$@" -Wl,-dead_strip ;;
-        Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-    esac
-    clang -O1 -Wno-override-module "$@"
+    ax_link_bin "$out/$1" "$out/$1.o" runtime/axiom_core.c runtime/ax_bytes_hw.c runtime/ax_net.c
 }
-"$compiler" --llvm "$out/fault.ax" "$out/fault.ll" > "$out/log"
+"$compiler" "$AX_OBJ_MODE" "$out/fault.ax" "$out/fault.o" > "$out/log"
 link fault
 if "$out/fault" > "$out/log" 2>&1; then echo 'I64.MIN * 2 did not fault' >&2; exit 1; fi
 link server
@@ -133,7 +129,7 @@ fn main() -> u64 uses { Console } {
     x.seen.len()
 }
 AX
-"$compiler" --llvm "$out/keys.ax" "$out/keys.ll" > "$out/log" || { cat "$out/log" >&2; exit 1; }
+"$compiler" "$AX_OBJ_MODE" "$out/keys.ax" "$out/keys.o" > "$out/log" || { cat "$out/log" >&2; exit 1; }
 link keys
 "$out/keys" > "$out/actual"
 cat > "$out/expected" <<'TRACE'

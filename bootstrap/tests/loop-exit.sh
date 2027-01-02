@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-loop-exit.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -180,14 +181,14 @@ AX
         expect 2 'Needs Tier 2 Sim' "$AXIOM" check "$out/proof.ax"
         expect 0 'Tier 0 Safety' "$AXIOM" check "$out/scalar.ax"
     fi
-    expect 3 "\`$jump\` outside of a loop" "$compiler" --llvm "$out/outside.ax" "$out/rejected"
-    expect 2 "expected \`;\`" "$compiler" --llvm "$out/missing.ax" "$out/rejected"
-    expect 3 'no path reaches' "$compiler" --llvm "$out/dead.ax" "$out/rejected"
+    expect 3 "\`$jump\` outside of a loop" "$compiler" "$AX_OBJ_MODE" "$out/outside.ax" "$out/rejected"
+    expect 2 "expected \`;\`" "$compiler" "$AX_OBJ_MODE" "$out/missing.ax" "$out/rejected"
+    expect 3 'no path reaches' "$compiler" "$AX_OBJ_MODE" "$out/dead.ax" "$out/rejected"
     unproven="UNPROVEN \`main\`: the self-hosted prover cannot use \`$jump\`"
     expect 5 "$unproven" "$compiler" --verify-only "$out/proof.ax"
-    expect 5 "$unproven" "$compiler" --llvm "$out/proof.ax" "$out/rejected"
+    expect 5 "$unproven" "$compiler" "$AX_OBJ_MODE" "$out/proof.ax" "$out/rejected"
     for backend in --wasm --arm64 --x86_64; do
-        expect 6 "\`$jump\` is not in the subset of this backend: use --llvm" \
+        expect 6 "\`$jump\` is not in the subset of this backend: use --obj-arm64 or --obj-x86_64" \
             "$compiler" "$backend" "$out/scalar.ax" "$out/rejected"
     done
 done
@@ -199,18 +200,9 @@ if [ -n "${AXIOM:-}" ]; then
     diff -u "$out/results" "$out/reference"
 fi
 
-"$compiler" --llvm "$out/loops.ax" "$out/loops.ll"
-sed -e 's/@axiom_vec_new(/@trace_vec_new(/g' \
-    -e 's/@axiom_vec_drop(/@trace_vec_drop(/g' \
-    -e 's/@axiom_arena_enter(/@trace_arena_enter(/g' \
-    -e 's/@axiom_arena_exit(/@trace_arena_exit(/g' \
-    "$out/loops.ll" > "$out/traced.ll"
-set -- "$out/traced.ll" "$out/trace.c" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/loops"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+"$compiler" "$AX_ASM_MODE" "$out/loops.ax" "$out/loops.s"
+ax_trace_asm "$out/loops.s" "$out/traced.s" '(vec_(new|drop)|arena_(enter|exit))'
+ax_link_bin "$out/loops" "$out/traced.s" "$out/trace.c"
 "$out/loops" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 

@@ -2821,7 +2821,11 @@ fn x64a_expr(nid: u64)
         }
         return;
     }
-    if k == 127 { x64a_load_slot(AstNodes[nid].e, "rax"); return; }
+    if k == 127 {
+        Out.str("  # audit declassify\n");
+        x64a_load_slot(AstNodes[nid].e, "rax");
+        return;
+    }
     if k == 110 || k == 111 { x64a_range_query(nid); return; }
     if k == 242 { x64a_format(AstNodes[nid].b); return; }
     if k == 172 { x64a_assertion(AstNodes[nid].a); return; }

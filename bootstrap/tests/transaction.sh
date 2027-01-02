@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 tx=examples/typestate/transaction.ax
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-transaction.XXXXXXXX")
 trap 'rm -rf "$out"' 0
@@ -74,20 +75,15 @@ fi
 
 # The original main checks rollback returns 50 before returning commit's 42.
 expect 0 'Z3 Formal Verification: PROVEN functions: 6$' "$compiler" --verify-only "$tx"
-"$compiler" --llvm "$tx" "$out/transaction.ll"
-set -- "$out/transaction.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/transaction"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+"$compiler" "$AX_OBJ_MODE" "$tx" "$out/transaction.o"
+ax_link_bin "$out/transaction" "$out/transaction.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 "$out/transaction" > "$out/actual"
 echo '[Axiom Stage-1 Native] 42' > "$out/expected"
 diff -u "$out/expected" "$out/actual"
 
 reject() {
-    expect "$2" "$3" "$compiler" --llvm "$out/$1.ax" "$out/$1.ll"
-    if [ -e "$out/$1.ll" ]; then
+    expect "$2" "$3" "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o"
+    if [ -e "$out/$1.o" ]; then
         echo "$1: unexpected IR after rejection" >&2
         exit 1
     fi

@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-json-value.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -187,15 +188,12 @@ void trace_drop(void *v) {
 C
 
 for name in values owners; do
-    "$compiler" --llvm "$out/$name.ax" "$out/$name.ll"
-    sed -e 's/@axiom_vec_u8_with_capacity(/@trace_open(/g' -e 's/@axiom_vec_u8_drop(/@trace_drop(/g' \
-        "$out/$name.ll" > "$out/traced.ll"
-    set -- "$out/traced.ll" "$out/trace.c" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/$name"
-    case $(uname -s) in
-        Darwin) set -- "$@" -Wl,-dead_strip ;;
-        Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-    esac
-    clang -O1 -Wno-override-module "$@"
+    "$compiler" "$AX_ASM_MODE" "$out/$name.ax" "$out/$name.s"
+    sed -E \
+        -e "s/^([[:space:]]*(bl|call)[[:space:]]+${AX_SYM_PFX})axiom_vec_u8_with_capacity\$/\\1trace_open/" \
+        -e "s/^([[:space:]]*(bl|call)[[:space:]]+${AX_SYM_PFX})axiom_vec_u8_drop\$/\\1trace_drop/" \
+        "$out/$name.s" > "$out/traced.s"
+    ax_link_bin "$out/$name" "$out/traced.s" "$out/trace.c"
     "$out/$name" > "$out/$name.actual"
     grep -Fqx '[Axiom Stage-1 Native] 42' "$out/$name.actual"
     if [ -n "${AXIOM:-}" ]; then
@@ -213,8 +211,8 @@ grep -Fqx '350 310 9' "$out/owners.actual"
 reject() {
     printf 'module demo\n%s\n' "$2" > "$out/$1.ax"
     status=0
-    "$compiler" --llvm "$out/$1.ax" "$out/$1.ll" > "$out/log" 2>&1 || status=$?
-    if [ "$status" -ne "$3" ] || [ -e "$out/$1.ll" ] || ! grep -Fq "$4" "$out/log"; then
+    "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o" > "$out/log" 2>&1 || status=$?
+    if [ "$status" -ne "$3" ] || [ -e "$out/$1.o" ] || ! grep -Fq "$4" "$out/log"; then
         echo "$1: expected exit $3, '$4' and no IR, got exit $status" >&2
         cat "$out/log" >&2
         exit 1

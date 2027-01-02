@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-fns.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -54,29 +55,34 @@ if [ -n "${AXIOM:-}" ]; then
     diff -u "$out/expected" "$out/reference"
 fi
 
-"$compiler" --llvm "$out/reuse.ax" "$out/reuse.ll"
-if grep -q 'generic_.*_unused(' "$out/reuse.ll"; then
+"$compiler" "$AX_ASM_MODE" "$out/reuse.ax" "$out/reuse.s"
+"$compiler" "$AX_OBJ_MODE" "$out/reuse.ax" "$out/reuse.o"
+if grep -q 'generic_.*_unused' "$out/reuse.s"; then
     echo "unused template produced an instance" >&2
     exit 1
 fi
-# Distinct per-call clones can produce the same trace. Check shared call targets too.
-for instance in u64_id bool_id u64_choose bool_choose; do
-    if ! awk -v target="@s1_generic_${instance}(" '
-        index($0, target) && /^define / { defs++ }
-        index($0, target) && / call / { calls++ }
+# Distinct per-call clones can produce the same trace. Check shared specializations too.
+for instance in u64_id bool_id; do
+    if ! awk -v sym="${AX_SYM_PFX}s1_generic_${instance}" '
+        $0 == sym ":" { defs++ }
+        END { exit !(defs == 1) }
+    ' "$out/reuse.s"; then
+        echo "expected one specialization definition for $instance" >&2
+        exit 1
+    fi
+done
+for instance in u64_choose bool_choose; do
+    if ! awk -v sym="${AX_SYM_PFX}s1_generic_${instance}" '
+        $0 == sym ":" { defs++ }
+        $0 ~ "^[[:space:]]*(bl|call)[[:space:]]+" sym "$" { calls++ }
         END { exit !(defs == 1 && calls >= 2) }
-    ' "$out/reuse.ll"; then
+    ' "$out/reuse.s"; then
         echo "expected one definition and multiple calls for $instance" >&2
         exit 1
     fi
 done
 
-set -- "$out/reuse.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/reuse"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+ax_link_bin "$out/reuse" "$out/reuse.o"
 "$out/reuse" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 
@@ -96,8 +102,8 @@ reject() {
         fi
     fi
     status=0
-    "$compiler" --llvm "$out/$1.ax" "$out/$1.ll" > "$out/log" 2>&1 || status=$?
-    if [ "$status" -ne "$2" ] || [ -e "$out/$1.ll" ] || ! grep -Fq "$3" "$out/log"; then
+    "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o" > "$out/log" 2>&1 || status=$?
+    if [ "$status" -ne "$2" ] || [ -e "$out/$1.o" ] || ! grep -Fq "$3" "$out/log"; then
         printf '%s: expected exit %s, "%s" and no IR, got exit %s\n' "$1" "$2" "$3" "$status" >&2
         cat "$out/log" >&2
         exit 1

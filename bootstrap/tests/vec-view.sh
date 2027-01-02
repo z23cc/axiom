@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-vec-view.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -82,17 +83,12 @@ for case_name in nonempty empty; do
     path=$out/$case_name
     if [ "$case_name" = nonempty ]; then
         expect "$case_name" 0 'PROVEN functions: 1' "$compiler" --verify-only "$path.ax"
-        expect "$case_name" 0 'PROVEN functions: 1' "$compiler" --llvm "$path.ax" "$path.ll"
+        expect "$case_name" 0 'PROVEN functions: 1' "$compiler" "$AX_OBJ_MODE" "$path.ax" "$path.o"
     else
         expect "$case_name" 5 "UNPROVEN \`requires\` of \`first\`" "$compiler" --verify-only "$path.ax"
-        expect "$case_name" 0 'checked when the program runs: 1' "$compiler" --llvm "$path.ax" "$path.ll"
+        expect "$case_name" 0 'checked when the program runs: 1' "$compiler" "$AX_OBJ_MODE" "$path.ax" "$path.o"
     fi
-    set -- "$path.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$path"
-    case $(uname -s) in
-        Darwin) set -- "$@" -Wl,-dead_strip ;;
-        Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-    esac
-    clang -O0 -Wno-override-module "$@"
+    ax_link_bin "$path" "$path.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 done
 
 expect nonempty 0 '[Axiom Stage-1 Native] 5' "$out/nonempty"

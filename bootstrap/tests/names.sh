@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-names.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -61,16 +62,9 @@ AX
 }
 
 run() {
-    "$compiler" --llvm "$1.ax" "$1.ll" > "$1.log" || { cat "$1.log" >&2; exit 1; }
-    set -- "$1" "$1.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$1"
-    exe=$1
-    shift
-    case $(uname -s) in
-        Darwin) set -- "$@" -Wl,-dead_strip ;;
-        Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-    esac
-    clang -O0 -Wno-override-module "$@"
-    "$exe" > "$exe.actual"
+    "$compiler" "$AX_OBJ_MODE" "$1.ax" "$1.o" > "$1.log" || { cat "$1.log" >&2; exit 1; }
+    ax_link_bin "$1" "$1.o"
+    "$1" > "$1.actual"
 }
 
 # FILE EXPECTED: the output of both compilers, with the result in the last line.
@@ -93,15 +87,15 @@ reject() {
             exit 1
         fi
     fi
-    for mode in --llvm --verify-only; do
-        rm -f "$1.ll"
+    for mode in "$AX_OBJ_MODE" --verify-only; do
+        rm -f "$1.o"
         status=0
-        if [ "$mode" = --llvm ]; then
-            "$compiler" --llvm "$1.ax" "$1.ll" > "$1.log" 2>&1 || status=$?
+        if [ "$mode" = "$AX_OBJ_MODE" ]; then
+            "$compiler" "$AX_OBJ_MODE" "$1.ax" "$1.o" > "$1.log" 2>&1 || status=$?
         else
             "$compiler" --verify-only "$1.ax" > "$1.log" 2>&1 || status=$?
         fi
-        if [ "$status" -ne "$2" ] || [ -e "$1.ll" ] || ! grep -Fq "$3" "$1.log"; then
+        if [ "$status" -ne "$2" ] || [ -e "$1.o" ] || ! grep -Fq "$3" "$1.log"; then
             echo "$1 $mode: expected exit $2, '$3' and no IR, got exit $status" >&2
             cat "$1.log" >&2
             exit 1
@@ -167,12 +161,14 @@ kernels 33
 extern 7
 6'
 # Only names that are there twice get a suffix, and only the later ones.
-for symbol in '@s1_fn_f(' '@s1_fn_f.m1(' '@s1_fn_f.m2(' '@s1_fn_apply(' '@s1_generic_u64_id(' '@s1_generic_u64_id.m2(' \
-    '@tbl.T.col0' '@tbl.T.m2.col1' '@tbl.Q.col0'; do
-    grep -Fq "$symbol" "$dir/all.ll" || { echo "no symbol $symbol" >&2; exit 1; }
+"$compiler" "$AX_ASM_MODE" "$dir/all.ax" "$dir/all.s" > "$dir/all.asm.log" || { cat "$dir/all.asm.log" >&2; exit 1; }
+for symbol in "${AX_SYM_PFX}s1_fn_f:" "${AX_SYM_PFX}s1_fn_f_m1:" "${AX_SYM_PFX}s1_fn_f_m2:" "${AX_SYM_PFX}s1_fn_apply:" \
+    "${AX_SYM_PFX}s1_generic_u64_id:" "${AX_SYM_PFX}s1_generic_u64_id_m2:" \
+    "${AX_SYM_PFX}tbl_T_col0" "${AX_SYM_PFX}tbl_T_m2_col1" "${AX_SYM_PFX}tbl_Q_col0"; do
+    grep -Fq "$symbol" "$dir/all.s" || { echo "no symbol $symbol" >&2; exit 1; }
 done
-test "$(grep -c '^declare .*@labs(' "$dir/all.ll")" -eq 1
-if grep -E '@(s1_fn_apply|tbl\.Q)\.m[0-9]' "$dir/all.ll"; then exit 1; fi
+test "$(ax_count_calls "$dir/all.s" labs)" -ge 1
+if grep -E "(s1_fn_apply|tbl_Q)_m[0-9]" "$dir/all.s"; then exit 1; fi
 
 # Without a prefix, the own item comes first and two imported ones are an error.
 program unused 'fn main() -> u64 { b::f() * 10 + c::f() }'

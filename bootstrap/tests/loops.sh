@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-loops.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -215,13 +216,8 @@ sed 's/from < 2/from < 1/' "$out/fields.ax" > "$out/fields_bad.ax"
 sed '$d' "$out/fields.expected" > "$out/fields_bad.expected"
 
 for name in scalar indexed fields fields_bad; do
-    expect 0 '[axiomc-self] OK' "$compiler" --llvm "$out/$name.ax" "$out/$name.ll"
-    set -- "$out/$name.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/$name"
-    case $(uname -s) in
-        Darwin) set -- "$@" -Wl,-dead_strip ;;
-        Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-    esac
-    clang -O2 -Wno-override-module "$@"
+    expect 0 'OBJ OK' "$compiler" "$AX_OBJ_MODE" "$out/$name.ax" "$out/$name.o"
+    ax_link_bin "$out/$name" "$out/$name.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
     status=0
     "$out/$name" > "$out/actual" 2> "$out/log" || status=$?
     if [ "$name" = fields_bad ]; then
@@ -256,8 +252,8 @@ refute() {
         echo "$name: the edit changes nothing" >&2
         exit 1
     fi
-    expect 5 "$4" "$compiler" --llvm "$out/$name.ax" "$out/$name.ll"
-    test ! -e "$out/$name.ll"
+    expect 5 "$4" "$compiler" "$AX_OBJ_MODE" "$out/$name.ax" "$out/$name.o"
+    test ! -e "$out/$name.o"
     if [ -n "${AXIOM:-}" ]; then
         cp "$out/$name.ax" "$out/rust/$name.ax"
         "$AXIOM" infer-specs "$out/rust/$name.ax" --write > "$out/log" 2>&1 || true
@@ -342,8 +338,8 @@ reject() {
         echo 'fn main() -> u64 { 0 }'
     } > "$out/$name.ax"
     expect "$3" "$4" "$compiler" --verify-only "$out/$name.ax"
-    expect "$3" "$4" "$compiler" --llvm "$out/$name.ax" "$out/$name.ll"
-    test ! -e "$out/$name.ll"
+    expect "$3" "$4" "$compiler" "$AX_OBJ_MODE" "$out/$name.ax" "$out/$name.o"
+    test ! -e "$out/$name.o"
     if [ -n "${AXIOM:-}" ]; then
         status=0
         "$AXIOM" check "$out/$name.ax" > "$out/log" 2>&1 || status=$?

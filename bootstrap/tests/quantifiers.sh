@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-quantifiers.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -26,12 +27,7 @@ expect() {
 }
 
 link_llvm() {
-    set -- "$out/$1.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/$1"
-    case $(uname -s) in
-        Darwin) set -- "$@" -Wl,-dead_strip ;;
-        Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-    esac
-    clang -O0 -Wno-override-module "$@"
+    ax_link_bin "$out/$1" "$out/$1.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 }
 
 queries=examples/quantifiers/queries.ax
@@ -163,8 +159,8 @@ expect 5 "Proof FAILED .*counterexample found.*\`member\`" "$compiler" --verify-
 expect 5 "unsafe \`requires\`" "$compiler" --verify-only "$out/unsafe_entry.ax"
 expect 5 'Proof FAILED .*counterexample found' "$compiler" --verify-only "$out/overflow.ax"
 for name in bad_all bad_any; do
-    expect 3 'expected bool' "$compiler" --llvm "$out/$name.ax" "$out/$name.ll"
-    test ! -e "$out/$name.ll"
+    expect 3 'expected bool' "$compiler" "$AX_OBJ_MODE" "$out/$name.ax" "$out/$name.o"
+    test ! -e "$out/$name.o"
 done
 
 for src in "$queries" "$out/inversion.ax"; do
@@ -172,10 +168,10 @@ for src in "$queries" "$out/inversion.ax"; do
     name=${name%.ax}
     if [ "$src" = "$queries" ]; then
         expect 0 'PROVEN functions: 4' "$compiler" --verify-only "$src"
-        expect 0 'PROVEN functions: 4' "$compiler" --llvm "$src" "$out/$name.ll"
+        expect 0 'PROVEN functions: 4' "$compiler" "$AX_OBJ_MODE" "$src" "$out/$name.o"
     else
         expect 5 "UNPROVEN \`requires\` of \`ordered_pair\`" "$compiler" --verify-only "$src"
-        expect 0 'checked when the program runs: 1$' "$compiler" --llvm "$src" "$out/$name.ll"
+        expect 0 'checked when the program runs: 1$' "$compiler" "$AX_OBJ_MODE" "$src" "$out/$name.o"
     fi
     grep -q 'PROVEN functions: 4$' "$out/log"
     link_llvm "$name"
@@ -184,7 +180,7 @@ expect 0 '^\[Axiom Stage-1 Native\] 42$' "$out/queries"
 expect 102 'assertion failed' "$out/inversion"
 
 for name in boundaries bounds; do
-    "$compiler" --llvm "$out/$name.ax" "$out/$name.ll"
+    "$compiler" "$AX_OBJ_MODE" "$out/$name.ax" "$out/$name.o"
     link_llvm "$name"
 done
 expect 0 '^\[Axiom Stage-1 Native\] 42$' "$out/boundaries"

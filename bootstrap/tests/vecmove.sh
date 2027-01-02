@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-vecmove.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -43,13 +44,8 @@ void trace_vec_drop(void *v) {
 C
 
 link() {
-    sed 's/@axiom_vec_new(/@trace_vec_new(/g; s/@axiom_vec_drop(/@trace_vec_drop(/g' "$1.ll" > "$1.trace.ll"
-    set -- "$1.trace.ll" "$out/trace.c" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$1"
-    case $(uname -s) in
-        Darwin) set -- "$@" -Wl,-dead_strip ;;
-        Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-    esac
-    clang -O1 -Wno-override-module "$@"
+    ax_trace_asm "$1.s" "$1.trace.s" 'vec_(new|drop)'
+    ax_link_bin "$1" "$1.trace.s" "$out/trace.c"
 }
 
 # Compares the output with the Rust CLI if AXIOM is set, and with $out/NAME.expected always.
@@ -64,7 +60,7 @@ run() {
         sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
         diff -u "$out/$1.expected" "$out/reference"
     fi
-    "$compiler" --llvm "$out/$1.ax" "$out/$1.ll" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
+    "$compiler" "$AX_ASM_MODE" "$out/$1.ax" "$out/$1.s" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
     link "$out/$1"
     "$out/$1" > "$out/actual"
     diff -u "$out/$1.expected" "$out/actual"
@@ -242,8 +238,8 @@ $2
 fn main() -> u64 { 0 }
 AX
     status=0
-    "$compiler" --llvm "$out/$1.ax" "$out/$1.ll" > "$out/log" 2>&1 || status=$?
-    if [ "$status" -ne "$3" ] || [ -e "$out/$1.ll" ] || ! grep -Fq "$4" "$out/log"; then
+    "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o" > "$out/log" 2>&1 || status=$?
+    if [ "$status" -ne "$3" ] || [ -e "$out/$1.o" ] || ! grep -Fq "$4" "$out/log"; then
         printf '%s: expected exit %s and "%s", got exit %s\n' "$1" "$3" "$4" "$status" >&2
         cat "$out/log" >&2
         exit 1
@@ -308,7 +304,7 @@ AX
 for backend in --wasm --arm64 --x86_64; do
     status=0
     "$compiler" "$backend" "$out/backend.ax" "$out/backend.bin" > "$out/log" 2>&1 || status=$?
-    if [ "$status" -ne 6 ] || [ -e "$out/backend.bin" ] || ! grep -Fq 'use --llvm' "$out/log"; then
+    if [ "$status" -ne 6 ] || [ -e "$out/backend.bin" ] || ! grep -Fq 'use --obj-arm64 or --obj-x86_64' "$out/log"; then
         printf '%s: expected exit 6, got %s\n' "$backend" "$status" >&2
         cat "$out/log" >&2
         exit 1

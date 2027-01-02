@@ -6,17 +6,13 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-echo.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
 
-"$compiler" --llvm examples/reactor/echo.ax "$out/echo.ll"
-set -- "$out/echo.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c runtime/ax_net.c -o "$out/echo"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O1 -Wno-override-module "$@"
+"$compiler" "$AX_OBJ_MODE" examples/reactor/echo.ax "$out/echo.o"
+ax_link_bin "$out/echo" "$out/echo.o" runtime/axiom_core.c runtime/ax_bytes_hw.c runtime/ax_net.c
 
 # The server prints its port and stops by itself after five seconds.
 python3 - "$out/echo" <<'PY'

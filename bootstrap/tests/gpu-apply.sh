@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-gpu-apply.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -25,12 +26,7 @@ expect() {
 }
 
 link_llvm() {
-    set -- "$out/$1.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/$1"
-    case $(uname -s) in
-        Darwin) set -- "$@" -Wl,-dead_strip ;;
-        Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-    esac
-    clang -O0 -Wno-override-module "$@"
+    ax_link_bin "$out/$1" "$out/$1.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 }
 
 example=examples/systems/gpu_custom_shader.ax
@@ -98,8 +94,8 @@ if [ -n "${AXIOM:-}" ]; then
     expect 1 'requires violated' "$AXIOM" run "$out/bounds.ax"
 fi
 
-expect 0 'PROVEN functions: 1' "$compiler" "$example" "$out/shader.ll"
-"$compiler" "$out/trace.ax" "$out/trace.ll"
+expect 0 'PROVEN functions: 1' "$compiler" "$AX_OBJ_MODE" "$example" "$out/shader.o"
+"$compiler" "$AX_OBJ_MODE" "$out/trace.ax" "$out/trace.o"
 for case_name in shader trace; do
     link_llvm "$case_name"
     "$out/$case_name" > "$out/actual"
@@ -108,7 +104,7 @@ done
 
 unproven="UNPROVEN \`requires\`"
 expect 5 "$unproven" "$compiler" --verify-only "$out/bounds.ax"
-expect 0 "$unproven" "$compiler" "$out/bounds.ax" "$out/bounds.ll"
+expect 0 "$unproven" "$compiler" "$AX_OBJ_MODE" "$out/bounds.ax" "$out/bounds.o"
 link_llvm bounds
 expect 102 'assertion failed' "$out/bounds"
 
@@ -129,8 +125,8 @@ AX
             expect 2 "[$4]" "$AXIOM" check "$out/$1.ax"
         fi
     fi
-    expect 3 "$3" "$compiler" "$out/$1.ax" "$out/$1.ll"
-    if [ -e "$out/$1.ll" ]; then
+    expect 3 "$3" "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o"
+    if [ -e "$out/$1.o" ]; then
         echo "$1: unexpected IR for rejected program" >&2
         exit 1
     fi

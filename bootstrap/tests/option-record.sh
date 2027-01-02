@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-option-record.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -76,13 +77,8 @@ if [ -n "${AXIOM:-}" ]; then
     diff -u "$out/expected" "$out/reference"
 fi
 
-"$compiler" --llvm "$out/transfers.ax" "$out/transfers.ll"
-set -- "$out/transfers.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/transfers"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+"$compiler" "$AX_OBJ_MODE" "$out/transfers.ax" "$out/transfers.o"
+ax_link_bin "$out/transfers" "$out/transfers.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 "$out/transfers" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 
@@ -118,7 +114,7 @@ AX
             exit 1
         fi
     fi
-    reject "$1" --llvm "$3" "$4"
+    reject "$1" "$AX_OBJ_MODE" "$3" "$4"
 }
 
 # Event and Other have identical layouts but distinct nominal types.
@@ -170,11 +166,11 @@ if [ -n "${AXIOM:-}" ]; then
     expect 2 'postcondition_violated' "$AXIOM" check "$out/wrong_none.ax"
 fi
 expect 0 'Z3 Formal Verification: PROVEN functions: 1$' "$compiler" --verify-only "$out/contract.ax"
-expect 0 'Z3 Formal Verification: PROVEN functions: 1$' "$compiler" --llvm "$out/contract.ax" "$out/contract.ll"
+expect 0 'Z3 Formal Verification: PROVEN functions: 1$' "$compiler" "$AX_OBJ_MODE" "$out/contract.ax" "$out/contract.o"
 failure="Proof FAILED .*counterexample found.*\`amount\`"
 expect 5 "$failure" "$compiler" --verify-only "$out/wrong_none.ax"
-expect 5 "$failure" "$compiler" --llvm "$out/wrong_none.ax" "$out/wrong_none.ll"
-test ! -e "$out/wrong_none.ll"
+expect 5 "$failure" "$compiler" "$AX_OBJ_MODE" "$out/wrong_none.ax" "$out/wrong_none.o"
+test ! -e "$out/wrong_none.o"
 
 cat > "$out/signature.ax" <<'AX'
 module signature
@@ -183,7 +179,7 @@ fn relay(x: Option<Event>) -> Option<Event> { x }
 fn main() -> u64 { 0 }
 AX
 for backend in --wasm --arm64 --x86_64; do
-    reject signature "$backend" 6 'use --llvm'
+    reject signature "$backend" 6 'use --obj-arm64 or --obj-x86_64'
 done
 
 echo 'PASS Option record fields, calls and matching on transfer and replay'

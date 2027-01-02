@@ -18,7 +18,7 @@ class IndependentTests(unittest.TestCase):
         self.folder = Path(temp.name)
         self.bundle = self.folder / "min"
         self.bundle.mkdir()
-        source = (evidence.ROOT / "src/stdlib/std_math.ax").read_bytes()
+        source = (evidence.ROOT / "stdlib/std_math.ax").read_bytes()
         self.write_manifest(source)
 
     def write_manifest(self, source):
@@ -44,7 +44,7 @@ class IndependentTests(unittest.TestCase):
             check.call_args_list,
             [
                 call(
-                    "axiom", "prove", "src/stdlib/std_math.ax", "--fn", "min",
+                    "axiom", "prove", "stdlib/std_math.ax", "--fn", "min",
                     "--alethe", self.bundle, "--json",
                 ),
                 call("axiom", "replay-proof", self.bundle, "--digest", self.digest, "--json"),

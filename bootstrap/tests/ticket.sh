@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 ticket=examples/typestate/ticket.ax
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-ticket.XXXXXXXX")
 trap 'rm -rf "$out"' 0
@@ -48,13 +49,8 @@ if [ -n "${AXIOM:-}" ]; then
 fi
 
 expect 0 'Z3 Formal Verification: PROVEN functions: 2$' "$compiler" --verify-only "$ticket"
-"$compiler" --llvm "$ticket" "$out/ticket.ll"
-set -- "$out/ticket.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/ticket"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+"$compiler" "$AX_OBJ_MODE" "$ticket" "$out/ticket.o"
+ax_link_bin "$out/ticket" "$out/ticket.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 "$out/ticket" > "$out/actual"
 echo '[Axiom Stage-1 Native] 42' > "$out/expected"
 diff -u "$out/expected" "$out/actual"
@@ -67,15 +63,15 @@ reject() {
     fi
 }
 
-reject --llvm "$out/changed.ax" 5 "Proof FAILED .*for \`admit\`"
-reject --llvm "$out/missing.ax" 3 "requires \`take\`"
-reject --llvm "$out/read.ax" 3 'use of moved'
-reject --llvm "$out/twice.ax" 3 'use of moved'
+reject "$AX_OBJ_MODE" "$out/changed.ax" 5 "Proof FAILED .*for \`admit\`"
+reject "$AX_OBJ_MODE" "$out/missing.ax" 3 "requires \`take\`"
+reject "$AX_OBJ_MODE" "$out/read.ax" 3 'use of moved'
+reject "$AX_OBJ_MODE" "$out/twice.ax" 3 'use of moved'
 # Bootstrap rejects the alias at its declaration. Rust rejects the second move.
-reject --llvm "$out/copy.ax" 3 'cannot copy'
-reject --llvm "$out/state.ax" 3 'expected Ticket<Issued>, found Ticket<Admitted>'
+reject "$AX_OBJ_MODE" "$out/copy.ax" 3 'cannot copy'
+reject "$AX_OBJ_MODE" "$out/state.ax" 3 'expected Ticket<Issued>, found Ticket<Admitted>'
 for backend in --wasm --arm64 --x86_64; do
-    reject "$backend" "$ticket" 6 'use --llvm'
+    reject "$backend" "$ticket" 6 'use --obj-arm64 or --obj-x86_64'
 done
 
 echo 'PASS ticket typestate contracts, moves and LLVM execution'

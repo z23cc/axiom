@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-if-values.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -128,13 +129,8 @@ if [ -n "${AXIOM:-}" ]; then
     cases rust
 fi
 
-"$compiler" "$out/choices.ax" "$out/choices.ll"
-set -- "$out/choices.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/choices"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+"$compiler" "$AX_OBJ_MODE" "$out/choices.ax" "$out/choices.o"
+ax_link_bin "$out/choices" "$out/choices.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 "$out/choices" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 cases bootstrap

@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-record-args.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -73,13 +74,8 @@ if [ -n "${AXIOM:-}" ]; then
     diff -u "$out/expected" "$out/reference"
 fi
 
-"$compiler" --llvm "$out/records.ax" "$out/records.ll"
-set -- "$out/records.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/records"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+"$compiler" "$AX_OBJ_MODE" "$out/records.ax" "$out/records.o"
+ax_link_bin "$out/records" "$out/records.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 "$out/records" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 
@@ -113,7 +109,7 @@ AX
             exit 1
         fi
     fi
-    reject "$1" --llvm "$3" "$4"
+    reject "$1" "$AX_OBJ_MODE" "$3" "$4"
 }
 
 # Identical layouts still have distinct nominal types.
@@ -163,7 +159,7 @@ fn identity(p: Pair) -> Pair { p }
 fn main() -> u64 { 0 }
 AX
 for backend in --wasm --arm64 --x86_64; do
-    reject signature "$backend" 6 'use --llvm'
+    reject signature "$backend" 6 'use --obj-arm64 or --obj-x86_64'
 done
 
 echo 'PASS struct arguments and returns by value'

@@ -7,20 +7,13 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-module-places.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
-for unit in axiom_core ax_bytes_hw; do
-    clang -O0 -ffunction-sections -fdata-sections -c "runtime/$unit.c" -o "$out/$unit.o"
-done
 
 link() {
-    set -- "$1" "$out/axiom_core.o" "$out/ax_bytes_hw.o" -o "$2"
-    case $(uname -s) in
-        Darwin) set -- "$@" -Wl,-dead_strip ;;
-        Linux)  set -- "$@" -Wl,--gc-sections -pthread -lm ;;
-    esac
-    clang -O0 -Wno-override-module "$@"
+    ax_link_bin "$2" "$1"
 }
 
 fail() {
@@ -81,12 +74,12 @@ files() {
 
 # runs WANTED WHAT FILE: both compilers give this number, or refuse the program if it is `no`
 runs() {
-    rm -f "$out/program.ll"
+    rm -f "$out/program.o"
     status=0
-    "$compiler" --llvm "$3" "$out/program.ll" > "$out/log" 2>&1 || status=$?
+    "$compiler" "$AX_OBJ_MODE" "$3" "$out/program.o" > "$out/log" 2>&1 || status=$?
     got=no
     if [ "$status" -eq 0 ]; then
-        link "$out/program.ll" "$out/program"
+        link "$out/program.o" "$out/program"
         "$out/program" > "$out/log" 2>&1 || fail "$2: the program does not run"
         got=$(sed -n 's/^at //p' "$out/log")
     fi
@@ -250,10 +243,10 @@ for place in "$out/$count" "$out/$count/some/other/place"; do
     printf '[dependencies]\nleaf = { path = "../leaf" }\n' > "$place/a/axiom.toml"
     entry "$place/a/b/app.ax" part 'part::at()'
     runs 3 "the program in $place" "$place/a/b/app.ax"
-    mv "$out/program.ll" "$place/abs.ll"
-    (cd "$place/a" && "$compiler" --llvm b/app.ax "$place/rel.ll" > "$out/log" 2>&1) || fail 'no output for a relative path'
-    cmp "$place/abs.ll" "$place/rel.ll"
-    cmp "$out/$count/abs.ll" "$place/abs.ll"
+    mv "$out/program.o" "$place/abs.o"
+    (cd "$place/a" && "$compiler" "$AX_OBJ_MODE" b/app.ax "$place/rel.o" > "$out/log" 2>&1) || fail 'no output for a relative path'
+    cmp "$place/abs.o" "$place/rel.o"
+    cmp "$out/$count/abs.o" "$place/abs.o"
 done
 
 # What the small reader of manifests does not know is refused if it can name the dependency. It

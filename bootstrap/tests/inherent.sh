@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-inherent.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -98,13 +99,8 @@ if [ -n "${AXIOM:-}" ]; then
 fi
 
 expect 0 'VERIFY OK' "$compiler" --verify-only "$out/builder.ax"
-"$compiler" --llvm "$out/builder.ax" "$out/builder.ll"
-set -- "$out/builder.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/builder"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O2 -Wno-override-module "$@"
+"$compiler" "$AX_OBJ_MODE" "$out/builder.ax" "$out/builder.o"
+ax_link_bin "$out/builder" "$out/builder.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 "$out/builder" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 
@@ -117,8 +113,8 @@ AX
         expect "$5" "$6" "$AXIOM" check "$out/$1.ax"
     fi
     expect "$3" "$4" "$compiler" --verify-only "$out/$1.ax"
-    expect "$3" "$4" "$compiler" --llvm "$out/$1.ax" "$out/$1.ll"
-    test ! -e "$out/$1.ll"
+    expect "$3" "$4" "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o"
+    test ! -e "$out/$1.o"
 }
 
 reject immutable 'fn bad() { let b = JsonBuilder.new(); b.pair("Ada"); }' \

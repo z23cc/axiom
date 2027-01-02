@@ -3783,19 +3783,27 @@ fn asm_expr_into(nid: u64)
         let callee = AstNodes[nid].e;
         if asm_can_inline(callee) {
             let pop_bytes = asm_eval_call_args(false, 0, AstNodes[nid].b);
+            let saved_fn = State[0].fn_id;
+            State[0].fn_id = callee;
+            State[0].cur_lbl = 1;
             let pc = Fns[callee].param_count;
             let mut pi = pc;
             while pi > 0 {
                 pi -= 1;
-                Out.str("  mov x");
-                Out.u64(2 + pi);
-                Out.str(", x");
-                Out.u64(pi);
-                Out.str("\n");
+                if asm_slot_is_f64_reg(callee, pi) {
+                    Out.str("  fmov d");
+                    Out.u64(asm_slot_freg(callee, pi));
+                    Out.str(", x");
+                    Out.u64(pi);
+                    Out.str("\n");
+                } else {
+                    Out.str("  mov x");
+                    Out.u64(2 + pi);
+                    Out.str(", x");
+                    Out.u64(pi);
+                    Out.str("\n");
+                }
             }
-            let saved_fn = State[0].fn_id;
-            State[0].fn_id = callee;
-            State[0].cur_lbl = 1;
             asm_expr(AstNodes[Fns[callee].body].b);
             State[0].fn_id = saved_fn;
             State[0].cur_lbl = 0;
@@ -4191,19 +4199,27 @@ fn asm_expr(nid: u64)
         let callee = AstNodes[nid].e;
         if asm_can_inline(callee) {
             let pop_bytes = asm_eval_call_args(false, 0, AstNodes[nid].b);
+            let saved_fn = State[0].fn_id;
+            State[0].fn_id = callee;
+            State[0].cur_lbl = 1;
             let pc = Fns[callee].param_count;
             let mut pi = pc;
             while pi > 0 {
                 pi -= 1;
-                Out.str("  mov x");
-                Out.u64(2 + pi);
-                Out.str(", x");
-                Out.u64(pi);
-                Out.str("\n");
+                if asm_slot_is_f64_reg(callee, pi) {
+                    Out.str("  fmov d");
+                    Out.u64(asm_slot_freg(callee, pi));
+                    Out.str(", x");
+                    Out.u64(pi);
+                    Out.str("\n");
+                } else {
+                    Out.str("  mov x");
+                    Out.u64(2 + pi);
+                    Out.str(", x");
+                    Out.u64(pi);
+                    Out.str("\n");
+                }
             }
-            let saved_fn = State[0].fn_id;
-            State[0].fn_id = callee;
-            State[0].cur_lbl = 1;
             asm_expr(AstNodes[Fns[callee].body].b);
             State[0].fn_id = saved_fn;
             State[0].cur_lbl = 0;

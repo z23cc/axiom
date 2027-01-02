@@ -46,7 +46,7 @@ operators (`+`, `-`, `*`, `/`, `%`). In `(x +% y) * z`, the sum wraps
 before multiplication. In `x +% (y * z)`, the product must fit before
 addition. Comparisons separate the two sides, so `a +% b == c + d` is valid.
 
-Use `U64.MAX`, `U64.MIN`, `I64.MAX` and `I64.MIN`. Spell out the element
+Use `U8.MAX`..`U64.MAX` and `I32.MIN`..`I64.MAX` (and matching `.MIN`/`.MAX`) for integer limits. Spell out the element
 type in annotations, including `Vec<u64>`. A call to `Vec.new()` can
 still infer its element type.
 
@@ -109,8 +109,10 @@ the change must persist.
 
 Give an `ensures` result a name distinct from the function parameters.
 Use fresh closure parameters when reading entry values with `old`.
-For example, write `ensures { Range.new(0, v.len()).all(|i| v[i] == old(v[i])) }`.
+For example, write `ensures { (0..v.len()).all(|i| v[i] == old(v[i])) }`.
 Both loop and function `decreases` clauses need a numeric measure.
+Methods inside `impl` blocks accept the same `uses`, `fails`, `requires`,
+`ensures` and `decreases` clauses as top-level functions.
 
 ## Names and bindings
 
@@ -233,11 +235,12 @@ rule applies to `Ok(x)` and `Err(e)` on `Result`. Use
 `Option<u64>.Some as x` for the whole variant, with payload `x.value`.
 When migrating old qualified patterns, replace the parentheses around
 the binding with `as` to keep the original type and field accesses.
-For a custom enum or typestate, write `Door.Open as d` to access fields
-such as `d.id`, or just `Door.Open` to test the tag. Parentheses only
-extract the payload of `Some`, `Ok` or `Err` on Option and Result.
-A custom variant with the same name still requires `as`, for example
-`Maybe.Some as s => s.val`.
+For a custom enum or typestate, destructure fields directly with
+`Door.Open { id }` or `Door.Open { id: x, .. }`, bind the whole variant with
+`Door.Open as d` to access fields such as `d.id`, or write just `Door.Open` to
+test the tag. Parentheses only extract the payload of `Some`, `Ok` or `Err` on
+Option and Result. A custom variant with the same name still uses `{ ... }` or
+`as`, for example `Maybe.Some { val } => val` or `Maybe.Some as s => s.val`.
 
 ## Types and variant paths
 

@@ -7,18 +7,14 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-moves.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
 
 build() {
-    "$compiler" --llvm "$out/$1.ax" "$out/$1.ll" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
-    set -- "$out/$1.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/$1"
-    case $(uname -s) in
-        Darwin) set -- "$@" -Wl,-dead_strip ;;
-        Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-    esac
-    clang -O1 -Wno-override-module "$@"
+    "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
+    ax_link_bin "$out/$1" "$out/$1.o"
 }
 
 cat > "$out/moves.ax" <<'AX'
@@ -121,7 +117,8 @@ build moves
 "$out/moves" > "$out/actual"
 diff "$out/expected" "$out/actual" >&2
 # Each container must have one release, in any order. A moved variable drops a null handle.
-sed -E 's/@axiom_(vec|vec_u8|map|smap|strbuf)_(new|clone|drop)\(/@trace_\1_\2(/g' "$out/moves.ll" > "$out/traced.ll"
+"$compiler" "$AX_ASM_MODE" "$out/moves.ax" "$out/moves.s" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
+ax_trace_asm "$out/moves.s" "$out/traced.s" '(vec|vec_u8|map|smap|strbuf)_(new|clone|drop)'
 cat > "$out/trace.c" <<'C'
 #include <stdlib.h>
 static void *live[64];
@@ -145,12 +142,7 @@ static void *take(void *p) {
     void trace_##kind##_drop(void *p) { axiom_##kind##_drop(take(p)); }
 KIND(vec) KIND(vec_u8) KIND(map) KIND(smap) KIND(strbuf)
 C
-set -- "$out/traced.ll" "$out/trace.c" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/traced"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O1 -Wno-override-module "$@"
+ax_link_bin "$out/traced" "$out/traced.s" "$out/trace.c"
 "$out/traced" | diff "$out/expected" - >&2
 
 reject() {

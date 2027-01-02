@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-escrow-proof.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -60,15 +61,11 @@ fi
 proven='Z3 Formal Verification: PROVEN functions: 2$'
 expect 0 "$proven" "$compiler" --verify-only "$src"
 grep -q 'VERIFY OK | modules: 2 ' "$out/log" || { cat "$out/log" >&2; exit 1; }
-expect 0 "$proven" "$compiler" --llvm "$src" "$out/escrow.ll"
-grep -Fq 'call i64 @axiom_clock_now()' "$out/escrow.ll"
-grep -Fq 'call i64 @__axiom_audit_next()' "$out/escrow.ll"
-set -- "$out/escrow.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c runtime/ax_hal.c runtime/ax_net.c -o "$out/escrow"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+expect 0 "$proven" "$compiler" "$AX_ASM_MODE" "$src" "$out/escrow.s"
+expect 0 "$proven" "$compiler" "$AX_OBJ_MODE" "$src" "$out/escrow.o"
+test "$(ax_count_calls "$out/escrow.s" axiom_clock_now)" -ge 1
+grep -Fq "${AX_SYM_PFX}ax_audit_seq" "$out/escrow.s"
+ax_link_bin "$out/escrow" "$out/escrow.o" runtime/ax_hal.c runtime/ax_net.c
 "$out/escrow" > "$out/actual"
 printf '%s\n' "$trace" '[Axiom Stage-1 Native] 9750' > "$out/expected"
 diff -u "$out/expected" "$out/actual"
@@ -78,8 +75,8 @@ expect 5 "UNPROVEN \`requires\` of \`release_deal\`" "$compiler" --verify-only "
 failure="UNPROVEN \`release_deal\`: the contracts of the functions that it calls do not imply it"
 for name in payout rate overflow clock receipt clocks receipts; do
     expect 5 "$failure" "$compiler" --verify-only "$out/$name.ax"
-    expect 5 "$failure" "$compiler" --llvm "$out/$name.ax" "$out/rejected.ll"
-    if [ -e "$out/rejected.ll" ]; then
+    expect 5 "$failure" "$compiler" "$AX_OBJ_MODE" "$out/$name.ax" "$out/rejected.o"
+    if [ -e "$out/rejected.o" ]; then
         echo "$name: unexpected IR after rejection" >&2
         exit 1
     fi

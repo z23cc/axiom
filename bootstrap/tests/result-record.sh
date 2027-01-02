@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-result-record.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -98,13 +99,8 @@ if [ -n "${AXIOM:-}" ]; then
     diff -u "$out/expected" "$out/reference"
 fi
 
-"$compiler" --llvm "$out/replay.ax" "$out/replay.ll"
-set -- "$out/replay.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/replay"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+"$compiler" "$AX_OBJ_MODE" "$out/replay.ax" "$out/replay.o"
+ax_link_bin "$out/replay" "$out/replay.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 "$out/replay" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 
@@ -138,7 +134,7 @@ AX
             *) expect 2 "[$5]" "$AXIOM" check "$out/$1.ax" ;;
         esac
     fi
-    expect "$3" "$4" "$compiler" --llvm "$out/$1.ax" "$out/rejected"
+    expect "$3" "$4" "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/rejected"
 }
 
 # Equal layouts must not erase nominal types on either side of Result.
@@ -219,7 +215,7 @@ if [ -n "${AXIOM:-}" ]; then
     done
 fi
 expect 0 'Z3 Formal Verification: PROVEN functions: 3' "$compiler" --verify-only "$out/contract.ax"
-expect 0 'Z3 Formal Verification: PROVEN functions: 3' "$compiler" --llvm "$out/contract.ax" "$out/contract.ll"
+expect 0 'Z3 Formal Verification: PROVEN functions: 3' "$compiler" "$AX_OBJ_MODE" "$out/contract.ax" "$out/contract.o"
 for name in wrong_convert wrong_code wrong_balance; do
     case $name in
         wrong_convert) failure="Proof FAILED (counterexample found) for \`convert\`" ;;
@@ -227,7 +223,7 @@ for name in wrong_convert wrong_code wrong_balance; do
         wrong_balance) failure="UNPROVEN \`balance\`: the contracts of the functions that it calls do not imply it" ;;
     esac
     expect 5 "$failure" "$compiler" --verify-only "$out/$name.ax"
-    expect 5 "$failure" "$compiler" --llvm "$out/$name.ax" "$out/rejected"
+    expect 5 "$failure" "$compiler" "$AX_OBJ_MODE" "$out/$name.ax" "$out/rejected"
 done
 
 cat > "$out/signature.ax" <<'AX'
@@ -238,7 +234,7 @@ fn relay(x: Result<State, LedgerError>) -> Result<State, LedgerError> { x }
 fn main() -> u64 { 0 }
 AX
 for backend in --wasm --arm64 --x86_64; do
-    expect 6 'use --llvm' "$compiler" "$backend" "$out/signature.ax" "$out/rejected"
+    expect 6 'use --obj-arm64 or --obj-x86_64' "$compiler" "$backend" "$out/signature.ax" "$out/rejected"
 done
 
 echo 'PASS Result record payloads, error propagation, exhaustive match and contracts'

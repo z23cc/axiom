@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   bootstrap:
-    name: Bootstrap without Rust (${{ matrix.os }}, ${{ matrix.arch }})
+    name: Zero-Rust Pure-Assembly Self-Hosting (${{ matrix.os }}, ${{ matrix.arch }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -29,137 +29,35 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check runner architecture
         run: test "$(uname -m)" = "${{ matrix.arch }}"
-      - name: Install Z3 and Clang on Linux
+      - name: Install Z3 on Linux (ZERO Rust, ZERO Clang/LLVM)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y z3 clang
-      - name: Install Z3 and verify Apple Clang on macOS
+        run: sudo apt-get update && sudo apt-get install -y z3 && cc --version
+      - name: Install Z3 on macOS (ZERO Rust, ZERO LLVM)
         if: runner.os == 'macOS'
         run: |
           brew install z3
-          clang --version
-      - name: Rebuild and test without Rust (LLVM IR seed parity)
-        run: sh bootstrap/rebuild.sh
-      - name: Native zero-LLVM zero-as fixed-point self-hosting (--obj-arm64 / --obj-x86_64)
+          cc --version
+      - name: Pure-assembly 3-stage bit-for-bit self-hosting & full compiler test suite
+        run: sh bootstrap/rebuild-asm.sh
+      - name: Verify single-binary CLI, Z3 checks, AI tools, LSP 3.17, 17-tool MCP & packaging
         run: |
-          sh bootstrap/rebuild-asm.sh
-          ./bootstrap/axiomc check examples/ledger/edge.ax
-          ./bootstrap/axiomc check examples/ledger/edge.ax --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["status"] == "ok"'
-          ./bootstrap/axiomc run examples/ledger/edge.ax
-          ./bootstrap/axiomc repo-map examples/ledger --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert len(d["files"]) >= 1'
-          ./bootstrap/axiomc context-pack examples/bootstrap/bootstrap_target.ax --focus main --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["focus"] == "main"'
-          ./bootstrap/axiomc slice examples/bootstrap/bootstrap_target.ax main --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert len(d["slice"]) >= 4'
-          ./bootstrap/axiomc impact examples/bootstrap/bootstrap_target.ax main --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert "impacted" in d'
-          ./bootstrap/axiomc doc examples/ledger/edge.ax --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert len(d["docs"]) >= 1'
-          ./bootstrap/axiomc primer --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert "Axiom Language Primer" in d["primer"]'
-          ./bootstrap/axiomc explain SIGN_MISMATCH --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["code"] == "SIGN_MISMATCH"'
-          ./bootstrap/axiomc holes examples/ai_typed_holes.ax --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert len(d["holes"]) == 1 and d["holes"][0]["id"] == "compute_fee"'
-          (./bootstrap/axiomc sim examples/verification/sim_counterexample.ax --json || true) | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); r={x["fn_name"]:x for x in d["results"]}; assert r["sum_upto_buggy"]["counterexample"]==["11"] and r["sum_upto_correct"]["status"]=="SIM_PASSED"'
-          ./bootstrap/axiomc fuzz examples/verification/sim_counterexample.ax --fn sum_upto_correct --iters 2000 --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["all_passed"] and not d["found_bug"]'
-          (./bootstrap/axiomc cluster-sim examples/distributed_buggy.ax --json || true) | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["status"]=="CLUSTER_BUG_FOUND"'
-          ./bootstrap/axiomc cluster-sim examples/distributed_idempotent.ax --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["status"]=="CLUSTER_VERIFIED"'
-          printf 'module inf_ci\nfn div_ci(a: u64, b: u64) -> u64 { a / b }\n' > /tmp/ax_ci_inf.ax && ./bootstrap/axiomc infer-specs /tmp/ax_ci_inf.ax --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["verified"] and d["proven_after"]>=1' && rm -f /tmp/ax_ci_inf.ax
-          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' | ./bootstrap/axiomc mcp | python3 -c 'import sys,json; ls=[json.loads(l) for l in sys.stdin if l.strip()]; assert len(ls)==2 and len(ls[1]["result"]["tools"])==17'
-          python3 -c 'import subprocess; p=subprocess.Popen(["./bootstrap/axiomc","lsp"],stdin=subprocess.PIPE,stdout=subprocess.PIPE); m=lambda s:f"Content-Length: {len(s)}\r\n\r\n{s}".encode(); out,_=p.communicate(m("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")+m("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}")+m("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")); assert b"axiomc-lsp" in out and b"completionProvider" in out and p.returncode==0'
+          ./axiom check examples/ledger/edge.ax
+          ./axiom check examples/ledger/edge.ax --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["status"] == "ok"'
+          ./axiom run examples/ledger/edge.ax
+          ./axiom repo-map examples/ledger --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert len(d["files"]) >= 1'
+          ./axiom context-pack examples/bootstrap/bootstrap_target.ax --focus main --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["focus"] == "main"'
+          ./axiom slice examples/bootstrap/bootstrap_target.ax main --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert len(d["slice"]) >= 4'
+          ./axiom impact examples/bootstrap/bootstrap_target.ax main --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert "impacted" in d'
+          ./axiom doc examples/ledger/edge.ax --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert len(d["docs"]) >= 1'
+          ./axiom primer --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert "Axiom Language Primer" in d["primer"]'
+          ./axiom explain SIGN_MISMATCH --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["code"] == "SIGN_MISMATCH"'
+          ./axiom holes examples/ai_typed_holes.ax --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert len(d["holes"]) == 1 and d["holes"][0]["id"] == "compute_fee"'
+          (./axiom sim examples/verification/sim_counterexample.ax --json || true) | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); r={x["fn_name"]:x for x in d["results"]}; assert r["sum_upto_buggy"]["counterexample"]==["11"] and r["sum_upto_correct"]["status"]=="SIM_PASSED"'
+          ./axiom fuzz examples/verification/sim_counterexample.ax --fn sum_upto_correct --iters 2000 --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["all_passed"] and not d["found_bug"]'
+          (./axiom cluster-sim examples/distributed_buggy.ax --json || true) | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["status"]=="CLUSTER_BUG_FOUND"'
+          ./axiom cluster-sim examples/distributed_idempotent.ax --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["status"]=="CLUSTER_VERIFIED"'
+          printf 'module inf_ci\nfn div_ci(a: u64, b: u64) -> u64 { a / b }\n' > /tmp/ax_ci_inf.ax && ./axiom infer-specs /tmp/ax_ci_inf.ax --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["verified"] and d["proven_after"]>=1' && rm -f /tmp/ax_ci_inf.ax
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' | ./axiom mcp | python3 -c 'import sys,json; ls=[json.loads(l) for l in sys.stdin if l.strip()]; assert len(ls)==2 and len(ls[1]["result"]["tools"])==17'
+          python3 -c 'import subprocess; p=subprocess.Popen(["./axiom","lsp"],stdin=subprocess.PIPE,stdout=subprocess.PIPE); m=lambda s:f"Content-Length: {len(s)}\r\n\r\n{s}".encode(); out,_=p.communicate(m("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")+m("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}")+m("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")); assert b"axiomc-lsp" in out and b"completionProvider" in out and p.returncode==0'
           sh scripts/package-axiomc.sh /tmp/ax_ci_dist && rm -rf /tmp/ax_ci_dist
-          ./bootstrap/axiomc self-host
-
-  native-packages-linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - name: Verify native packages and loopback services on Linux x86-64
-        run: bash packages/linux/verify.sh
-
-  test-linux:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Install native dependencies (z3, clang, libsqlite3)
-        run: sudo apt-get update && sudo apt-get install -y z3 clang libsqlite3-dev libicu-dev pkg-config
-      - name: Build and run native C adapters
-        run: |
-          cargo build --locked --bin axiom
-          AXIOM="$PWD/target/debug/axiom" bash packages/example/verify.sh
-      - name: Compare the bootstrap and Rust paths and check example coverage
-        run: |
-          sh bootstrap/rebuild.sh
-          sh bootstrap/compare-seed.sh "$PWD/target/debug/axiom" "$PWD/target/bootstrap/axiomc"
-          python3 bench/selfhost/baseline.py target/debug/axiom target/bootstrap/axiomc
-      - name: Check generated agent primer
-        run: target/debug/axiom primer | diff -u docs/primer.md -
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Check runnable API documentation
-        run: |
-          cargo run --locked --bin axiom -- doc examples/devtools.ax --test --deny-missing-docs
-          target/debug/axiom doc check --stdlib --json
-          target/debug/axiom doc --stdlib --test --deny-missing-docs -o target/stdlib
-      - name: Check Book, Language Reference and Cookbook
-        run: |
-          python3 -B -m unittest discover -s docs -p test_check_guides.py
-          python3 -B docs/check_guides.py target/debug/axiom
-      - name: Validate documentation indexes against the published schema
-        run: |
-          python3 -m venv "$RUNNER_TEMP/doc-env"
-          "$RUNNER_TEMP/doc-env/bin/pip" install jsonschema==4.26.0
-          "$RUNNER_TEMP/doc-env/bin/python" docs/schema/check.py target/debug/axiom
-      - name: Check offline evaluation and evidence reporting
-        run: |
-          python3 -B -m unittest discover -s bench/ai
-          python3 -B -m unittest discover -s bench/stdlib
-          python3 -B tests/doc_sdk.py
-          python3 -B tests/semantic_git.py
-          python3 -B tests/semantic_mcp.py
-          python3 -B tests/semantic_write.py target/debug/axiom
-          python3 -B -m unittest discover -s bench/doc
-          python3 -B bench/doc/run.py offline --axiom target/debug/axiom
-      - name: Exercise native hosts and the Component Model
-        run: |
-          cargo build --locked --bin axiom
-          AXIOM="$PWD/target/debug/axiom" sh examples/embedding/smoke.sh
-          python3 -m venv "$RUNNER_TEMP/component-env"
-          "$RUNNER_TEMP/component-env/bin/pip" install wasmtime==51.0.0
-          target/debug/axiom build examples/pure_core.ax --emit component --export remaining -o "$RUNNER_TEMP/stock.wasm"
-          "$RUNNER_TEMP/component-env/bin/python" examples/embedding/component.py "$RUNNER_TEMP/stock.wasm"
-      - name: Run full test suite
-        run: cargo test --workspace --no-fail-fast -- --nocapture
-      - name: Run the tests that need SQLite
-        run: cargo test --locked --features sqlite --no-fail-fast -- durable sqlite run_db
-
-  test-macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Install Z3 and native adapter dependencies
-        run: brew install z3 pkgconf icu4c curl libpq hiredis sqlite
-      - name: Build and run all native C and Rust adapters
-        run: |
-          cargo build --locked --bin axiom
-          target/debug/axiom pkg native packages/example
-          target/debug/axiom build packages/all_native -o target/all-native
-          test "$(target/all-native)" = '[Axiom Native] true'
-      - name: Run full test suite (with Apple Silicon Metal GPU runtime)
-        run: cargo test --workspace --no-fail-fast -- --nocapture
-      - name: Replay language diagnostics, proof pairs and execution results
-        run: |
-          cargo build --locked --bin axiom
-          python3 -B bench/syntax/check.py target/debug/axiom
-      - name: Check scalar compositions on all four backends
-        run: AXIOM_COMPOSITIONS=1 cargo test --locked --test generated_backend_matrix -- --nocapture
-      - name: Check recursive typed trees and optimized ASTs
-        run: AXIOM_TYPED=1 cargo test --locked --test generated_backend_matrix -- --nocapture
-      - name: Check guarded loops on all four backends
-        run: AXIOM_GUARDS=1 cargo test --locked --test generated_backend_matrix -- --nocapture
+          ./axiom self-host

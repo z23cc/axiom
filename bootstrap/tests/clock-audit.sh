@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-clock-audit.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -59,9 +60,9 @@ reject() {
     if [ -n "${AXIOM:-}" ]; then
         expect 2 "$4" "$AXIOM" check "$out/$1.ax"
     fi
-    expect "$2" "$3" "$compiler" --llvm "$out/$1.ax" "$out/$1.ll"
-    if [ -e "$out/$1.ll" ]; then
-        echo "$1: unexpected IR after rejection" >&2
+    expect "$2" "$3" "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o"
+    if [ -e "$out/$1.o" ]; then
+        echo "$1: unexpected output after rejection" >&2
         exit 1
     fi
     if [ "$2" -eq 5 ]; then
@@ -77,15 +78,11 @@ if [ -n "${AXIOM:-}" ]; then
     diff -u "$out/expected" "$out/rust"
 fi
 
-"$compiler" --llvm "$out/demo.ax" "$out/demo.ll"
-grep -Fq 'call i64 @axiom_clock_now()' "$out/demo.ll"
-grep -Fq 'call i64 @__axiom_audit_next()' "$out/demo.ll"
-set -- "$out/demo.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c runtime/ax_hal.c runtime/ax_net.c -o "$out/demo"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+"$compiler" "$AX_ASM_MODE" "$out/demo.ax" "$out/demo.s"
+"$compiler" "$AX_OBJ_MODE" "$out/demo.ax" "$out/demo.o"
+test "$(ax_count_calls "$out/demo.s" axiom_clock_now)" -ge 1
+grep -Fq "${AX_SYM_PFX}ax_audit_seq" "$out/demo.s"
+ax_link_bin "$out/demo" "$out/demo.o" runtime/ax_hal.c runtime/ax_net.c
 before=$(date +%s)
 "$out/demo" > "$out/actual"
 after=$(date +%s)

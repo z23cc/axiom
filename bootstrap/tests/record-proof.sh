@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-record-proof.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -97,19 +98,14 @@ if [ -n "${AXIOM:-}" ]; then
 fi
 
 expect 0 'Z3 Formal Verification: PROVEN functions: 2$' "$compiler" --verify-only "$out/transfer.ax"
-expect 0 'Z3 Formal Verification: PROVEN functions: 2$' "$compiler" --llvm "$out/transfer.ax" "$out/transfer.ll"
-set -- "$out/transfer.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/transfer"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+expect 0 'Z3 Formal Verification: PROVEN functions: 2$' "$compiler" "$AX_OBJ_MODE" "$out/transfer.ax" "$out/transfer.o"
+ax_link_bin "$out/transfer" "$out/transfer.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 expect 0 '^\[Axiom Stage-1 Native\] 42$' "$out/transfer"
 
 reject() {
     expect "$2" "$3" "$compiler" --verify-only "$out/$1.ax"
-    expect "$2" "$3" "$compiler" --llvm "$out/$1.ax" "$out/$1.ll"
-    test ! -e "$out/$1.ll"
+    expect "$2" "$3" "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o"
+    test ! -e "$out/$1.o"
 }
 
 reject wrong 5 "Proof FAILED .*counterexample found.*\`transfer\`"
@@ -123,7 +119,7 @@ for name in argument_type return_type; do
 done
 reject mixed 3 'struct contracts require only u64 fields'
 expect 0 'Z3 Formal Verification: PROVEN functions: 1$' "$compiler" --verify-only "$out/nested.ax"
-expect 0 'Z3 Formal Verification: PROVEN functions: 1$' "$compiler" --llvm "$out/nested.ax" "$out/nested.ll"
+expect 0 'Z3 Formal Verification: PROVEN functions: 1$' "$compiler" "$AX_OBJ_MODE" "$out/nested.ax" "$out/nested.o"
 reject wrong_nested 5 "Proof FAILED .*counterexample found.*\`wrap\`"
 
 echo 'PASS flat and nested u64 record contracts and ledger transfer'

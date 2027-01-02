@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-struct.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -42,13 +43,8 @@ if [ -n "${AXIOM:-}" ]; then
     diff -u "$out/expected" "$out/reference"
 fi
 
-"$compiler" "$out/records.ax" "$out/records.ll"
-set -- "$out/records.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/records"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+"$compiler" "$AX_OBJ_MODE" "$out/records.ax" "$out/records.o"
+ax_link_bin "$out/records" "$out/records.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 "$out/records" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 
@@ -59,8 +55,8 @@ struct Pair { ${6:-count: u64, ok: bool} }
 fn main() -> u64 { $2 }
 AX
     status=0
-    "$compiler" "$out/$1.ax" "$out/$1.ll" > "$out/$1.log" 2>&1 || status=$?
-    if [ "$status" -ne "$3" ] || [ -e "$out/$1.ll" ] || ! grep -Fq "$4" "$out/$1.log"; then
+    "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o" > "$out/$1.log" 2>&1 || status=$?
+    if [ "$status" -ne "$3" ] || [ -e "$out/$1.o" ] || ! grep -Fq "$4" "$out/$1.log"; then
         printf '%s: expected exit %s, "%s" and no IR, got exit %s\n' "$1" "$3" "$4" "$status" >&2
         cat "$out/$1.log" >&2
         exit 1

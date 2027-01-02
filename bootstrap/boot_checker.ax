@@ -5082,31 +5082,31 @@ fn check_backend_inner(backend: u64, is_tests: bool)
             || (is_tests && Fns[fi].generic_def != 0 && AstNodes[Fns[fi].generic_def].kind == 271);
         if check_this {
             if backend != 0 && Fns[fi].is_gpu {
-                refuse_name(Fns[fi].name_tok, "@gpu fn ", " is not in the subset of this backend: use --llvm");
+                refuse_name(Fns[fi].name_tok, "@gpu fn ", " is not in the subset of this backend: use --obj-arm64 or --obj-x86_64");
             }
             if backend != 0 && has_secret_param(Fns[fi].param_head) {
-                refuse_name(Fns[fi].name_tok, "", " has a Secret parameter: use --llvm");
+                refuse_name(Fns[fi].name_tok, "", " has a Secret parameter: use --obj-arm64 or --obj-x86_64");
             }
             if backend != 0 && has_param_type(Fns[fi].param_head, 9) {
-                refuse_name(Fns[fi].name_tok, "", " has a callback parameter: use --llvm");
+                refuse_name(Fns[fi].name_tok, "", " has a callback parameter: use --obj-arm64 or --obj-x86_64");
             }
             if backend != 0 && has_param_type(Fns[fi].param_head, 5) {
-                refuse_name(Fns[fi].name_tok, "", " has a Vec<u64> parameter: use --llvm");
+                refuse_name(Fns[fi].name_tok, "", " has a Vec<u64> parameter: use --obj-arm64 or --obj-x86_64");
             }
             if backend != 0 && Fns[fi].ret == 5 {
-                refuse_name(Fns[fi].name_tok, "", " has a Vec<u64> result: use --llvm");
+                refuse_name(Fns[fi].name_tok, "", " has a Vec<u64> result: use --obj-arm64 or --obj-x86_64");
             }
             if backend != 0 && has_foreign(fi) {
-                refuse_name(Fns[fi].name_tok, "", " has a Ptr, Tainted or handler value: use --llvm");
+                refuse_name(Fns[fi].name_tok, "", " has a Ptr, Tainted or handler value: use --obj-arm64 or --obj-x86_64");
             }
             if backend != 0 && has_i64(fi) {
-                refuse(Fns[fi].name_tok, "i64 is not in the subset of this backend: use --llvm");
+                refuse(Fns[fi].name_tok, "i64 is not in the subset of this backend: use --obj-arm64 or --obj-x86_64");
             }
             if backend != 0 && has_f64(fi) {
-                refuse(Fns[fi].name_tok, "f64 is not in the subset of this backend: use --llvm");
+                refuse(Fns[fi].name_tok, "f64 is not in the subset of this backend: use --obj-arm64 or --obj-x86_64");
             }
             if (backend == 2 && Fns[fi].param_count > 8) || (backend == 3 && Fns[fi].param_count > 6) {
-                refuse_name(Fns[fi].name_tok, "", " has more parameters than this backend can pass: use --llvm");
+                refuse_name(Fns[fi].name_tok, "", " has more parameters than this backend can pass: use --obj-arm64 or --obj-x86_64");
             }
             if Fns[fi].slots > 500 {
                 refuse_name(Fns[fi].name_tok, "", " has more than 500 variables");
@@ -5130,7 +5130,7 @@ fn check_backend_inner(backend: u64, is_tests: bool)
     while nid < AstNodes.len() {
         let kind = AstNodes[nid].kind;
         if !ok_kind.has(kind) {
-            refuse_kind(AstNodes[nid].tok, kind, " is not in the subset of this backend: use --llvm");
+            refuse_kind(AstNodes[nid].tok, kind, " is not in the subset of this backend: use --obj-arm64 or --obj-x86_64");
         }
         if kind == 64 || (!is_tests && kind == 271) {
             nid = AstNodes[nid].e;

@@ -28,7 +28,7 @@ available. Keep the generated files together when copying the reference.
 `--stdlib` uses the compiler's embedded modules, always shows the public API,
 and tests examples as a caller importing each module. It takes the place of
 the input path. When developing the library, rebuild the CLI after editing
-`src/stdlib/*.ax` before checking the reference.
+`stdlib/*.ax` before checking the reference.
 
 ## Publish a project reference
 
@@ -149,16 +149,15 @@ what to do next.
   for each independent example. The renderer escapes HTML and supports
   inline code and fences, not the full Markdown language.
 - Include a normal case and a boundary case when the distinction matters.
-  The [clamp examples](../src/stdlib/std_math.ax) show how an inverted interval
+  The [clamp examples](../stdlib/std_math.ax) show how an inverted interval
   differs from a value outside a valid interval.
 - Run both `--test` and `--deny-missing-docs` before publishing. The first checks
   the examples present. The second checks that public declarations have text.
   Neither measures the accuracy of prose or requires an example for every
   symbol. Review those points alongside the implementation.
-- For a new embedded module, add it to `MODULES` in
-  [the library registry](../src/stdlib/mod.rs). Include at least one example
-  that works from an importing program. The Linux CI job builds this reference
-  from the same sources that ship in the CLI.
+- For a new standard library module, add its `.ax` file under
+  [stdlib/](../stdlib/) and register it in [bootstrap/boot_loader.ax](../bootstrap/boot_loader.ax). Include at least one example
+  that works from an importing program.
 
 ## Select tests and collect reports
 

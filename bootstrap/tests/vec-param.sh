@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-vec-param.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -49,13 +50,8 @@ if [ -n "${AXIOM:-}" ]; then
     diff -u "$out/expected" "$out/reference"
 fi
 
-"$compiler" --llvm "$out/demo.ax" "$out/demo.ll"
-set -- "$out/demo.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/demo"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+"$compiler" "$AX_OBJ_MODE" "$out/demo.ax" "$out/demo.o"
+ax_link_bin "$out/demo" "$out/demo.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 "$out/demo" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 
@@ -76,7 +72,7 @@ module $1
 $2
 fn main() -> u64 { 0 }
 AX
-    reject "$1" --llvm "$3" "$4"
+    reject "$1" "$AX_OBJ_MODE" "$3" "$4"
     if [ -n "${AXIOM:-}" ]; then
         status=0
         "$AXIOM" check "$out/$1.ax" > "$out/rust" 2>&1 || status=$?
@@ -120,7 +116,7 @@ fn unused(v: Vec<u64>) -> u64 { 1 }
 fn main() -> u64 { 0 }
 AX
 for backend in --wasm --arm64 --x86_64; do
-    reject signature "$backend" 6 'use --llvm'
+    reject signature "$backend" 6 'use --obj-arm64 or --obj-x86_64'
 done
 
 echo 'PASS read-only Vec<u64> parameters'

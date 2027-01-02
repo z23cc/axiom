@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-str-methods.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -61,19 +62,12 @@ if [ -n "${AXIOM:-}" ]; then
     expect 0 '=> 42$' "$AXIOM" run "$out/value.ax"
 fi
 expect 0 'VERIFY OK' "$compiler" --verify-only "$out/value.ax"
-"$compiler" --llvm "$out/value.ax" "$out/value.ll"
-# An i8 declaration for eq can appear to work on hosts that return booleans in a register.
-for signature in 'i64 @axiom_str_eq(ptr, ptr)' 'i64 @axiom_str_parse_u64(ptr, ptr)' \
-                 'ptr @axiom_str_concat(ptr, ptr)' 'ptr @axiom_str_slice(ptr, i64, i64)'; do
-    grep -Fxq "declare $signature" "$out/value.ll"
-    grep -Fq "call ${signature%%(*}(" "$out/value.ll"
+"$compiler" "$AX_ASM_MODE" "$out/value.ax" "$out/value.s"
+"$compiler" "$AX_OBJ_MODE" "$out/value.ax" "$out/value.o"
+for sym in axiom_str_eq axiom_str_parse_u64 axiom_str_concat axiom_str_slice; do
+    test "$(ax_count_calls "$out/value.s" "$sym")" -ge 1
 done
-set -- "$out/value.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/value"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O2 -Wno-override-module "$@"
+ax_link_bin "$out/value" "$out/value.o"
 expect 0 '^\[Axiom Stage-1 Native\] 42$' "$out/value"
 
 reject() {
@@ -82,8 +76,8 @@ reject() {
         expect 2 "$2" "$AXIOM" check "$out/bad.ax"
     fi
     expect "$3" "$4" "$compiler" --verify-only "$out/bad.ax"
-    expect "$3" "$4" "$compiler" --llvm "$out/bad.ax" "$out/bad.ll"
-    test ! -e "$out/bad.ll"
+    expect "$3" "$4" "$compiler" "$AX_OBJ_MODE" "$out/bad.ax" "$out/bad.o"
+    test ! -e "$out/bad.o"
 }
 
 reject 'fn main() -> u64 { let x = "x" == 1; 0 }' TYPE_MISMATCH 3 'expected str, found u64'

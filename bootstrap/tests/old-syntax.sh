@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-old-syntax.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -18,7 +19,7 @@ fail() {
 }
 accepted() {
     printf 'module sample\n%s\n' "$1" > "$out/new.ax"
-    "$compiler" --llvm "$out/new.ax" "$out/new.ll" > "$out/log" 2>&1 || fail 'refused' "$out/new.ax"
+    "$compiler" "$AX_OBJ_MODE" "$out/new.ax" "$out/new.o" > "$out/log" 2>&1 || fail 'refused' "$out/new.ax"
 }
 # CODE, a part of the message, the old program and the new one.
 old() {

@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-match.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -261,14 +262,9 @@ compare() {
         sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
         diff -u "$out/$1.expected" "$out/reference"
     fi
-    "$compiler" "$out/$1.ax" "$out/$1.ll" > "$out/$1.log"
+    "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o" > "$out/$1.log"
     name=$1
-    set -- "$out/$1.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/$1"
-    case $(uname -s) in
-        Darwin) set -- "$@" -Wl,-dead_strip ;;
-        Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-    esac
-    clang -O0 -Wno-override-module "$@"
+    ax_link_bin "$out/$1" "$out/$1.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
     "$out/$name" > "$out/actual"
     diff -u "$out/$name.expected" "$out/actual"
 }
@@ -288,8 +284,8 @@ fn choose(x: $2) -> u64 { $3 }
 fn main() -> u64 { 0 }
 AX
     status=0
-    "$compiler" "$out/$1.ax" "$out/$1.ll" > "$out/$1.log" 2>&1 || status=$?
-    if [ "$status" -ne "$4" ] || [ -e "$out/$1.ll" ] || ! grep -Fq "$5" "$out/$1.log"; then
+    "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o" > "$out/$1.log" 2>&1 || status=$?
+    if [ "$status" -ne "$4" ] || [ -e "$out/$1.o" ] || ! grep -Fq "$5" "$out/$1.log"; then
         printf '%s: expected exit %s, "%s" and no IR, got exit %s\n' "$1" "$4" "$5" "$status" >&2
         cat "$out/$1.log" >&2
         exit 1

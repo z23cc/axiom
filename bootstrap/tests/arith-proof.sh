@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-arith-proof.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -50,13 +51,8 @@ table() {
         done
         echo '    0 }'
     } > "$out/$type.ax"
-    "$compiler" --llvm "$out/$type.ax" "$out/$type.ll" > "$out/log" || { cat "$out/log" >&2; exit 1; }
-    case $(uname -s) in
-        Darwin) flags=-Wl,-dead_strip ;;
-        *)      flags='-ffunction-sections -Wl,--gc-sections -pthread -lm' ;;
-    esac
-    # shellcheck disable=SC2086
-    clang -O1 -Wno-override-module "$out/$type.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c $flags -o "$out/$type"
+    "$compiler" "$AX_OBJ_MODE" "$out/$type.ax" "$out/$type.o" > "$out/log" || { cat "$out/log" >&2; exit 1; }
+    ax_link_bin "$out/$type" "$out/$type.o"
     "$out/$type" > "$out/$type.out"
     awk 'NF == 4 && $1 != "[Axiom" {
         print "    " $1 " / " $2 " == " $3 ","

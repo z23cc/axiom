@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-state-fields.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -104,20 +105,15 @@ if [ -n "${AXIOM:-}" ]; then
 fi
 
 expect 0 'Z3 Formal Verification: PROVEN functions: 3$' "$compiler" --verify-only "$src"
-"$compiler" --llvm "$src" "$out/escrow.ll"
-set -- "$out/escrow.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/escrow"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+"$compiler" "$AX_OBJ_MODE" "$src" "$out/escrow.o"
+ax_link_bin "$out/escrow" "$out/escrow.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 "$out/escrow" > "$out/actual"
 echo '[Axiom Stage-1 Native] 9750' > "$out/expected"
 diff -u "$out/expected" "$out/actual"
 
 reject() {
-    expect "$2" "$3" "$compiler" --llvm "$out/$1.ax" "$out/$1.ll"
-    if [ -e "$out/$1.ll" ]; then
+    expect "$2" "$3" "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o"
+    if [ -e "$out/$1.o" ]; then
         echo "$1: unexpected IR after rejection" >&2
         exit 1
     fi

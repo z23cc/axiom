@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-callback.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -49,7 +50,7 @@ reject() {
 check() {
     printf 'module %s\n%s\n' "$1" "$5" > "$out/$1.ax"
     if [ "$driver" = bootstrap ]; then
-        reject "$1" --llvm "$2" "$3"
+        reject "$1" "$AX_OBJ_MODE" "$2" "$3"
         return
     fi
     status=0
@@ -131,18 +132,14 @@ if [ -n "${AXIOM:-}" ]; then
 fi
 
 "$compiler" --verify-only "$out/demo.ax"
-"$compiler" --llvm "$out/demo.ax" "$out/demo.ll"
+"$compiler" "$AX_ASM_MODE" "$out/demo.ax" "$out/demo.s"
+"$compiler" "$AX_OBJ_MODE" "$out/demo.ax" "$out/demo.o"
 # Ignore unrelated indirect calls in the GPU runtime helpers.
-if ! sed -n '/^define .*@s1_fn_invoke(/,/^}/p' "$out/demo.ll" | grep -Eq 'call i64 %[^ (]+\(i64 '; then
+if ! ax_asm_fn "$out/demo.s" s1_fn_invoke | grep -Eq '^[[:space:]]*(blr[[:space:]]+x|call[[:space:]]+r)'; then
     echo 'expected an indirect u64 call inside invoke' >&2
     exit 1
 fi
-set -- "$out/demo.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/demo"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+ax_link_bin "$out/demo" "$out/demo.o"
 "$out/demo" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 cases bootstrap
@@ -154,7 +151,7 @@ fn unused(cb: fn(u64) -> u64) -> u64 { 1 }
 fn main() -> u64 { 0 }
 AX
 for backend in --wasm --arm64 --x86_64; do
-    reject signature "$backend" 6 'use --llvm'
+    reject signature "$backend" 6 'use --obj-arm64 or --obj-x86_64'
 done
 
 echo 'PASS read-only fn(u64) -> u64 callbacks'

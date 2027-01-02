@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-ledger-proof.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -46,13 +47,8 @@ fi
 prove 3 --verify-only "$example/ledger.ax"
 prove 4 --verify-only "$example/replay.ax"
 grep -q 'VERIFY OK | modules: 2 ' "$out/log" || { cat "$out/log" >&2; exit 1; }
-prove 4 --llvm "$example/replay.ax" "$out/replay.ll"
-set -- "$out/replay.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/replay"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+prove 4 "$AX_OBJ_MODE" "$example/replay.ax" "$out/replay.o"
+ax_link_bin "$out/replay" "$out/replay.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 expect 0 '^\[Axiom Stage-1 Native\] 42$' "$out/replay"
 
 # Keep each mutated module next to its own unmodified dependency or caller.
@@ -70,8 +66,8 @@ reject() {
     esac
     failure="UNPROVEN \`$fn\`: the contracts of the functions that it calls do not imply it|Proof FAILED .*counterexample found.*\`$fn\`"
     expect 5 "$failure" "$compiler" --verify-only "$dir/replay.ax"
-    expect 5 "$failure" "$compiler" --llvm "$dir/replay.ax" "$dir/rejected.ll"
-    test ! -e "$dir/rejected.ll"
+    expect 5 "$failure" "$compiler" "$AX_OBJ_MODE" "$dir/replay.ax" "$dir/rejected.o"
+    test ! -e "$dir/rejected.o"
 }
 
 # The successful replay never takes the overflow path. The proof must still cover it.

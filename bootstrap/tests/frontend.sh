@@ -7,21 +7,15 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-frontend.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
 
 run() {
-    "$compiler" --llvm "$1.ax" "$1.ll" > "$1.log" || { cat "$1.log" >&2; exit 1; }
-    set -- "$1" "$1.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$1"
-    exe=$1
-    shift
-    case $(uname -s) in
-        Darwin) set -- "$@" -Wl,-dead_strip ;;
-        Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-    esac
-    clang -O0 -Wno-override-module "$@"
-    "$exe" > "$exe.actual"
+    "$compiler" "$AX_OBJ_MODE" "$1.ax" "$1.o" > "$1.log" || { cat "$1.log" >&2; exit 1; }
+    ax_link_bin "$1" "$1.o"
+    "$1" > "$1.actual"
 }
 
 # FILE EXPECTED: the output of both compilers, with the result in the last line.
@@ -44,15 +38,15 @@ reject() {
             exit 1
         fi
     fi
-    for mode in --llvm --verify-only; do
-        rm -f "$1.ll"
+    for mode in "$AX_OBJ_MODE" --verify-only; do
+        rm -f "$1.o"
         status=0
-        if [ "$mode" = --llvm ]; then
-            "$compiler" --llvm "$1.ax" "$1.ll" > "$1.log" 2>&1 || status=$?
+        if [ "$mode" = "$AX_OBJ_MODE" ]; then
+            "$compiler" "$AX_OBJ_MODE" "$1.ax" "$1.o" > "$1.log" 2>&1 || status=$?
         else
             "$compiler" --verify-only "$1.ax" > "$1.log" 2>&1 || status=$?
         fi
-        if [ "$status" -ne "$2" ] || [ -e "$1.ll" ] || ! grep -Fq "$3" "$1.log"; then
+        if [ "$status" -ne "$2" ] || [ -e "$1.o" ] || ! grep -Fq "$3" "$1.log"; then
             echo "$1 $mode: expected exit $2, '$3' and no IR, got exit $status" >&2
             cat "$1.log" >&2
             exit 1
@@ -138,8 +132,8 @@ reject "$dir/library" 3 'undefined function `json_valid`' '[UNKNOWN_FUNCTION]'
 printf 'module part\npub fn one() -> u64 { 1 }\npub fn main() -> u64 { 9 }\n' > "$dir/part.ax"
 printf 'module demo\nimport part;\nfn start() -> u64 { one() }\n' > "$dir/no_main.ax"
 status=0
-"$compiler" --llvm "$dir/no_main.ax" "$dir/no_main.ll" > "$dir/log" 2>&1 || status=$?
-if [ "$status" -ne 6 ] || [ -e "$dir/no_main.ll" ] || ! grep -Fq 'the program has no `fn main()' "$dir/log"; then
+"$compiler" "$AX_OBJ_MODE" "$dir/no_main.ax" "$dir/no_main.o" > "$dir/log" 2>&1 || status=$?
+if [ "$status" -ne 6 ] || [ -e "$dir/no_main.o" ] || ! grep -Fq 'the program has no `fn main()' "$dir/log"; then
     echo "no_main: got exit $status" >&2
     cat "$dir/log" >&2
     exit 1
@@ -259,15 +253,12 @@ void count_vec_drop(void *v) {
     axiom_vec_drop(v);
 }
 C
-sed -e '/^declare/!s/@axiom_vec_new(/@count_vec_new(/g' -e '/^declare/!s/@axiom_vec_drop(/@count_vec_drop(/g' \
-    "$dir/for.ll" > "$dir/counted.ll"
-printf 'declare ptr @count_vec_new()\ndeclare void @count_vec_drop(ptr)\n' >> "$dir/counted.ll"
-set -- "$dir/counted.ll" "$dir/count.c" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$dir/counted"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+"$compiler" "$AX_ASM_MODE" "$dir/for.ax" "$dir/for.s" > "$dir/for.asm.log" || { cat "$dir/for.asm.log" >&2; exit 1; }
+sed -E \
+    -e "s/^([[:space:]]*(bl|call)[[:space:]]+${AX_SYM_PFX})axiom_vec_new\$/\\1count_vec_new/" \
+    -e "s/^([[:space:]]*(bl|call)[[:space:]]+${AX_SYM_PFX})axiom_vec_drop\$/\\1count_vec_drop/" \
+    "$dir/for.s" > "$dir/counted.s"
+ax_link_bin "$dir/counted" "$dir/counted.s" "$dir/count.c"
 "$dir/counted" > "$dir/counted.actual" 2> "$dir/counted.log"
 diff -u "$dir/for.actual" "$dir/counted.actual"
 grep -Fqx 'vectors left: 0' "$dir/counted.log"
@@ -350,7 +341,7 @@ for name in plain tested; do
 done
 accept "$dir/plain" 42
 accept "$dir/tested" 42
-cmp "$dir/plain.ll" "$dir/tested.ll"
+cmp "$dir/plain.o" "$dir/tested.o"
 for path in examples/devtools.ax "$dir/tested.ax"; do
     "$compiler" --verify-only "$path" > "$dir/log"
     grep -Fq 'PROVEN functions: 1' "$dir/log"

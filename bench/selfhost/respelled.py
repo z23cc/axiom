@@ -21,7 +21,7 @@ builds both versions, too. A program that both versions cannot build proves litt
 and is counted as `refused`. Programs in text that did not change are not built.
 
 The compiler contains its standard library and knows `std_bytes` by its text. So a
-change of `src/stdlib` is only compared with `--new-axiom`, a compiler that was built
+change of `stdlib` is only compared with `--new-axiom`, a compiler that was built
 after it, and is `needs_new_axiom` otherwise.
 """
 
@@ -175,7 +175,7 @@ class Runner:
         if old is None:
             row.update(status="unpaired", detail="only one side has it, or not as many")
             return row
-        if name.startswith("src/stdlib/") and self.axioms[0] == self.axioms[1]:
+        if name.startswith("stdlib/") and self.axioms[0] == self.axioms[1]:
             row["status"] = "needs_new_axiom"
             return row
         folder = Path(tempfile.mkdtemp(dir=self.work))

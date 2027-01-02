@@ -40,8 +40,8 @@ def check(*args):
 def independent(ax, folder, name, count):
     """Export from this checkout and replay only the pinned, complete proof."""
     out = folder / name
-    source_hash = hashlib.sha256((ROOT / "src/stdlib/std_math.ax").read_bytes()).hexdigest()
-    proof = json.loads(check(ax, "prove", "src/stdlib/std_math.ax", "--fn", name,
+    source_hash = hashlib.sha256((ROOT / "stdlib/std_math.ax").read_bytes()).hexdigest()
+    proof = json.loads(check(ax, "prove", "stdlib/std_math.ax", "--fn", name,
                              "--alethe", out, "--json"))
     digest = proof.get("manifest_sha256")
     expected = {"function": name, "property": "tier1", "obligations": count,
@@ -84,7 +84,7 @@ def main():
             sys.exit(f"{suite} missing boundary checks {sorted(missing)}")
         boundary[suite] = {"level": "L2", "passed": passed}
 
-    report = json.loads(check(ax, "check", "src/stdlib/std_math.ax",
+    report = json.loads(check(ax, "check", "stdlib/std_math.ax",
                               "--json", "--strength", "--no-cache"))
     if report["status"] != "OK":
         sys.exit("std_math failed static checking")

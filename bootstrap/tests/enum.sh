@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-enum.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -53,15 +54,11 @@ if [ -n "${AXIOM:-}" ]; then
     diff -u "$out/expected" "$out/reference"
 fi
 
-"$compiler" --llvm "$out/traffic.ax" "$out/traffic.ll"
+"$compiler" "$AX_ASM_MODE" "$out/traffic.ax" "$out/traffic.s"
+"$compiler" "$AX_OBJ_MODE" "$out/traffic.ax" "$out/traffic.o"
 # The arms read the vector, and the block releases it once after they join.
-[ "$(grep -c 'call void @axiom_vec_drop(' "$out/traffic.ll")" -eq 1 ]
-set -- "$out/traffic.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/traffic"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+[ "$(ax_count_calls "$out/traffic.s" axiom_vec_drop)" -eq 1 ]
+ax_link_bin "$out/traffic" "$out/traffic.o"
 "$out/traffic" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 
@@ -97,7 +94,7 @@ AX
             exit 1
         fi
     fi
-    reject "$1" --llvm "$3" "$4"
+    reject "$1" "$AX_OBJ_MODE" "$3" "$4"
 }
 
 reject_llvm missing 'fn bad(x: Signal) -> u64 { match x { Signal.Green => 7, Signal.Red => 3 } }' \
@@ -136,7 +133,7 @@ fn identity(x: Signal) -> Signal { x }
 fn main() -> u64 { 0 }
 AX
 for backend in --wasm --arm64 --x86_64; do
-    reject signature "$backend" 6 'use --llvm'
+    reject signature "$backend" 6 'use --obj-arm64 or --obj-x86_64'
 done
 
 echo 'PASS payload-free enums and exhaustive tail match'

@@ -1,5 +1,25 @@
 # Axiom release notes
 
+## Unreleased — 100% Pure Self-Hosting (Zero Rust, Zero LLVM, Pure-Assembly Bootstrap)
+
+- Removed the Rust compiler workspace (`crates/`, `src/`, `Cargo.toml`, `Cargo.lock`,
+  and Cargo integration harnesses). Axiom is now built and evolved solely via its
+  pure-Axiom self-hosted compiler (`bootstrap/axiomc_self.ax`) and lightweight C runtime.
+- Removed the legacy LLVM IR backend (`bootstrap/boot_llvm.ax`, 2,845 lines) and all
+  `clang` / `.ll` dependencies across `bootstrap/rebuild-asm.sh`, `bootstrap/check.sh`,
+  all 65+ `bootstrap/tests/` suites (including the 9,514-case ownership matrix), and CI.
+- Fixed an ARM64 inline-expansion bug in `bootstrap/boot_arm64_asm.ax` where `f64`
+  parameters of inlined pure-leaf functions (e.g., generic `second<str, f64>`) were moved
+  into GPRs instead of FP registers `d2..d5`, and added `# audit declassify` emission
+  parity in `bootstrap/boot_x86_64_asm.ax`.
+- Moved all 14 standard library modules to top-level [`stdlib/`](stdlib/).
+- Replaced the Stage-0 LLVM IR seed (`axiomc.ll`) with verified pure-assembly seeds
+  for Apple Silicon (`bootstrap/seed/axiomc-darwin-arm64.s`) and Linux x86_64
+  (`bootstrap/seed/axiomc-linux-x86_64.s`), achieving zero-Rust, zero-LLVM 3-stage
+  bit-for-bit self-hosting (`stage2.o == stage3.o`).
+- Added root `./axiom` launcher, `Makefile`, and `bootstrap/update-seed.sh` for
+  advancing pure-assembly self-hosting seeds.
+
 ## 0.1.0
 
 The first release of Axiom. It is a source release. Build the compiler with

@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-local-pre.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -86,28 +87,22 @@ if [ -n "${AXIOM:-}" ]; then
     expect 2 'CONTAINER_ALIAS' "$AXIOM" check "$out/alias.ax"
 fi
 
-clang -O0 -ffunction-sections -c runtime/axiom_core.c -o "$out/core.o"
-clang -O0 -ffunction-sections -c runtime/ax_bytes_hw.c -o "$out/bytes.o"
 link_native() {
-    set -- "$out/$1.ll" "$out/core.o" "$out/bytes.o" -o "$out/$1"
-    case $(uname -s) in
-        Darwin) set -- "$@" -Wl,-dead_strip ;;
-        Linux)  set -- "$@" -Wl,--gc-sections -pthread -lm ;;
-    esac
-    clang -O0 -Wno-override-module "$@"
+    ax_link_bin "$out/$1" "$out/$1.o"
 }
 
 prove() {
     src=$out/$1.ax
     pattern="Z3 Formal Verification: PROVEN functions: $2$"
     expect 0 "$pattern" "$compiler" --verify-only "$src"
-    expect 0 "$pattern" "$compiler" --llvm "$src" "$out/$1.ll"
+    expect 0 "$pattern" "$compiler" "$AX_ASM_MODE" "$src" "$out/$1.s"
+    expect 0 "$pattern" "$compiler" "$AX_OBJ_MODE" "$src" "$out/$1.o"
     if grep -q 'UNPROVEN' "$out/log"; then
         cat "$out/log" >&2
         exit 1
     fi
     # Even proven programs retain a runtime assertion for every requires clause. `find_byte` has one.
-    if [ "$(grep -Fc 'call void @axiom_fault(i32 6)' "$out/$1.ll")" -ne "$(($3 + 1))" ]; then
+    if [ "$(grep -Ec "^[[:space:]]*(b|bl|b\.[a-z]+|jmp|call|j[a-z]+)[[:space:]]+${AX_SYM_PFX}ax_fault_6\$" "$out/$1.s")" -ne "$(($3 + 1))" ]; then
         echo "$src: expected $3 runtime precondition checks" >&2
         exit 1
     fi
@@ -127,7 +122,7 @@ for name in $invalid same; do
         *) callee=ordered_pair ;;
     esac
     expect 5 "UNPROVEN \`requires\` of \`$callee\`" "$compiler" --verify-only "$out/$name.ax"
-    expect 0 'checked when the program runs: [1-9][0-9]*$' "$compiler" --llvm "$out/$name.ax" "$out/$name.ll"
+    expect 0 'checked when the program runs: [1-9][0-9]*$' "$compiler" "$AX_OBJ_MODE" "$out/$name.ax" "$out/$name.o"
     link_native "$name"
     if [ "$name" = same ]; then
         expect 0 '^\[Axiom Stage-1 Native\] 42$' "$out/$name"

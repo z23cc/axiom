@@ -1,23 +1,25 @@
-# Build the Axiom subset compiler without Rust
+# Build the Axiom self-hosting compiler from pure assembly (Zero Rust)
 
-Run `sh bootstrap/rebuild.sh` from the repository root on macOS arm64 or
-Linux x86_64. Install Clang with opaque pointer support, a system linker,
-C headers and Z3. No Cargo build or network access is required. The script
-checks the seed digest, links it with the C runtime, then uses each compiler
-to compile the current sources again. The second and third outputs must be
-byte-identical LLVM IR. A new compiler can change the output of the old seed.
+Run `sh bootstrap/rebuild-asm.sh` (or `sh bootstrap/rebuild-asm.sh --fast` for a ~3s
+3-stage fixed-point build) from the repository root on macOS arm64 or Linux x86_64.
+Install `cc` (Clang/GCC), a system linker, C headers and Z3. No Rust, Cargo, LLVM IR
+seed, or network access is required.
 
-The rebuilt compiler runs `--verify-only` on its own source. This checks
-explicit contracts and rejects unproved preconditions at call sites. It does
-not prove correctness of functions without contracts.
+The script verifies the SHA-256 digests of the pure-assembly Stage-0 seeds
+(`bootstrap/seed/axiomc-darwin-arm64.s` and `bootstrap/seed/axiomc-linux-x86_64.s`),
+assembles Stage 0 with `cc`, then compiles the 23-module compiler through Stage 1,
+Stage 2, and Stage 3 purely via Axiom's in-memory native `.o` backends (`--obj-arm64`
+/ `--obj-x86_64`). Stage 2 and Stage 3 object files must be bit-for-bit identical.
 
-After the examples run and the rejection and contract tests pass, the script
-publishes the tested executable at `target/bootstrap/axiomc`. A failed build
-leaves the last successful executable in place.
+The rebuilt compiler runs `--verify-only` on its own source and (without `--fast`)
+executes all 65+ compiler suites in `bootstrap/check.sh`. A successful rebuild
+publishes the standalone native binary at `target/bootstrap/axiomc-native` (and
+`target/bootstrap/axiomc`), invoked via `./axiom` or `./bootstrap/axiomc`.
 
 ```sh
-target/bootstrap/axiomc examples/bootstrap/bootstrap_target.ax target/bootstrap/example.ll
-sh bootstrap/check.sh "$PWD/target/bootstrap/axiomc"
+sh bootstrap/rebuild-asm.sh --fast
+./axiom self-host
+sh bootstrap/check.sh "$PWD/target/bootstrap/axiomc-native"
 ```
 
 ### Native Self-Hosting Backends (`--obj-arm64`, `--obj-x86_64`) — Zero Rust, Zero LLVM, Zero `as`
@@ -75,45 +77,39 @@ into relocatable object files on **both** Apple Silicon and Linux x86_64 with
 # Rust-free seed rebuild -> native zero-as fixed point + check.sh -> target/bootstrap/axiomc-native
 sh bootstrap/rebuild-asm.sh
 
-# Standalone single-binary native CLI (bootstrap/axiomc execs target/bootstrap/axiomc-native)
-bootstrap/axiomc check        examples/ledger/edge.ax [--json]
-bootstrap/axiomc run          examples/ledger/edge.ax
-bootstrap/axiomc build        examples/bootstrap_multifile/app_main.ax -o ./app
-bootstrap/axiomc test         my_tests.ax
-bootstrap/axiomc self-host
-bootstrap/axiomc holes        examples/ai_typed_holes.ax [--json]
-bootstrap/axiomc sim          examples/verification/sim_counterexample.ax [--json]
-bootstrap/axiomc fuzz         examples/verification/sim_counterexample.ax --fn sum_upto_correct --iters 20000 [--json]
-bootstrap/axiomc cluster-sim  examples/distributed_buggy.ax [--json]
-bootstrap/axiomc infer-specs  my_file.ax [--write] [--json]
-bootstrap/axiomc init         my_app --name my_app
-bootstrap/axiomc pkg check    my_app --json
-bootstrap/axiomc doc          examples/ledger --json
-bootstrap/axiomc repo-map     examples/ledger --json
-bootstrap/axiomc context-pack examples/bootstrap/bootstrap_target.ax --focus main --json
-bootstrap/axiomc slice        examples/bootstrap/bootstrap_target.ax main --json
-bootstrap/axiomc impact       examples/bootstrap/bootstrap_target.ax main --json
-bootstrap/axiomc patch        my_file.ax --fn main --body "{ 42 }" --write --json
-bootstrap/axiomc rename       my_file.ax old_fn new_fn --write --json
-bootstrap/axiomc diff-verify  --json
-bootstrap/axiomc primer       [--json]
-bootstrap/axiomc explain      SIGN_MISMATCH [--json]
-bootstrap/axiomc fmt          my_file.ax --write
-bootstrap/axiomc fix          my_dir --syntax --write
-bootstrap/axiomc lsp
-bootstrap/axiomc mcp
+# Standalone single-binary native CLI (`./axiom` or `./bootstrap/axiomc`)
+./axiom check        examples/ledger/edge.ax [--json]
+./axiom run          examples/ledger/edge.ax
+./axiom build        examples/bootstrap_multifile/app_main.ax -o ./app
+./axiom test         my_tests.ax
+./axiom self-host
+./axiom holes        examples/ai_typed_holes.ax [--json]
+./axiom sim          examples/verification/sim_counterexample.ax [--json]
+./axiom fuzz         examples/verification/sim_counterexample.ax --fn sum_upto_correct --iters 20000 [--json]
+./axiom cluster-sim  examples/distributed_buggy.ax [--json]
+./axiom infer-specs  my_file.ax [--write] [--json]
+./axiom init         my_app --name my_app
+./axiom pkg check    my_app --json
+./axiom doc          examples/ledger --json
+./axiom repo-map     examples/ledger --json
+./axiom context-pack examples/bootstrap/bootstrap_target.ax --focus main --json
+./axiom slice        examples/bootstrap/bootstrap_target.ax main --json
+./axiom impact       examples/bootstrap/bootstrap_target.ax main --json
+./axiom patch        my_file.ax --fn main --body "{ 42 }" --write --json
+./axiom rename       my_file.ax old_fn new_fn --write --json
+./axiom diff-verify  --json
+./axiom primer       [--json]
+./axiom explain      SIGN_MISMATCH [--json]
+./axiom fmt          my_file.ax --write
+./axiom fix          my_dir --syntax --write
+./axiom lsp
+./axiom mcp
 sh scripts/package-axiomc.sh
-
-# Rust CLI fixed-point verification (LLVM IR, native assembly, or direct .o on arm64 & x86_64)
-axiom bootstrap
-axiom bootstrap --asm
-axiom bootstrap --obj
 ```
 
 The compiler entry point is `axiomc_self.ax`. The smaller five-file compiler
-starting at `axiomc.ax` is a separate test fixture. Neither supports every
-program accepted by the Rust implementation. A fixed point establishes
-reproducibility for this input. It cannot establish semantic equivalence.
+starting at `axiomc.ax` is a separate test fixture. A fixed point establishes
+reproducibility for this input.
 
 ## Compiler layout
 
@@ -146,32 +142,22 @@ awk -f bootstrap/numbers.awk bootstrap/boot_*.ax
 The cleanup stack of the LLVM backend (`CallTmps`) has its own column `entry`
 for what an entry is. Its type code only selects the function that releases it.
 
-To check the current source against an independent Rust build, run the
-following after rebuilding the bootstrap compiler. This compares the IR
-emitted by both compilers for the current source, even when the checked-in
-seed predates that source.
-
-```sh
-cargo build --locked --bin axiom
-sh bootstrap/compare-seed.sh "$PWD/target/debug/axiom" "$PWD/target/bootstrap/axiomc"
-```
-
 The subset supports pure modules, an `ensures` clause with several conditions for one
 result binding and `if` expressions in functions and contracts. The rebuild runs
 `examples/pure_core.ax` and checks that it returns 42.
 
-The compiler refuses each old spelling that `axiom fix --syntax` replaces. The error has
-the code of the Rust compiler, such as `SYNTAX_VIEW`, and the text to write instead. The
-few that need a decision by hand are only a warning there, and this compiler still accepts
+The compiler refuses each old spelling that `fix --syntax` replaces. The error has
+its canonical code, such as `SYNTAX_VIEW`, and the text to write instead. The
+few that need a decision by hand are only warnings, and this compiler still accepts
 them. `tests/old-syntax.sh` lists both groups.
 
 Imports search the importing file’s directory for `name.ax` and
-`name/mod.ax`, as the Rust compiler does. The nearest `axiom.toml`, at most three
+`name/mod.ax`. The nearest `axiom.toml`, at most three
 directories up, adds its `src` directory, its own directory and its dependencies.
 A dependency is one line with a relative path to a directory or a file. The loader
-ignores `axiom.lock`. Built-in modules use the checkout’s `src/stdlib` as a
-fallback, so run from the repository root. Real paths identify files, so two
-spellings or links of one file are one module.
+ignores `axiom.lock`. Built-in modules resolve from `stdlib/` (or `../stdlib/` in
+packaged installations), so run from the repository root. Real paths identify files,
+so two spellings or links of one file are one module.
 
 The LLVM subset accepts pure, contract-free `fn(u64) -> u64` callbacks.
 A `Secret<label, u64>` parameter may only be read through an explicit
@@ -463,48 +449,23 @@ available and leaves no code. In a function, `assert` and `assert_eq` end the
 program with exit code 102 if they do not hold. They are no facts for a proof, so
 a function with one is UNPROVEN where it needs a proof. As in `axiom check`, the preconditions of calls in a test are not proved.
 
-## Seed provenance
+## Pure-Assembly Seed Provenance & Advancement
 
-Treat `seed/axiomc.ll` as executable input. Review its source revision before
-running it. The checksum detects accidental changes but does not authenticate
-the repository. This seed was emitted from revision
-`8e75a089983fb038644306336a9997bbb87c255d` on macOS arm64. It is the first one
-whose `Io.read_file` and `Io.arg` give an `Option`. The seed before it, from
-`32baeddc8ba0c2a018910d2623b454ee235a6b4c`, gives these two calls another type, so
-it cannot compile that revision itself. It compiles
-`5e004d9867eefa1cef48fd8f6f6a242a9cc27b40`, where the compiler has the new types and
-its own sources still have the old ones. That compiler compiles the revision
-of this seed to the same bytes.
-To reproduce it independently, use a clean checkout of that revision and
-run the following commands. Compare the resulting file with the seed in
-the current checkout using `cmp`.
+Treat `bootstrap/seed/axiomc-darwin-arm64.s` and `bootstrap/seed/axiomc-linux-x86_64.s`
+as executable Stage-0 inputs and review their SHA-256 digests in `bootstrap/seed/SHA256SUMS`.
 
-```sh
-cargo build --locked --bin axiom
-target/debug/axiom build bootstrap/axiomc_self.ax --target native --no-cache -o target/from-rust
-target/from-rust bootstrap/axiomc_self.ax target/candidate.ll
-shasum -a 256 target/candidate.ll
-```
+Both seeds are emitted directly from the self-hosted compiler (`--asm-arm64` and
+`--asm-x86_64`) and verified to be bit-for-bit fixed points against Stage-2/Stage-3
+native `.o` self-hosting (`--obj-arm64` / `--obj-x86_64`).
 
-Keep the seed unchanged during normal development. Before adopting new
-syntax in the compiler itself, teach the existing compiler to accept it.
-Build a candidate from both the previous seed and an independent Rust build,
-compare their emitted IR and verify the fixed point on both platforms.
-Review the seed, checksum and source revision together in a dedicated change.
+To advance the pure-assembly seeds after adopting new compiler features or syntax:
 
-## Measure coverage
-
-With a Rust reference binary available, run
-`python3 bench/selfhost/baseline.py target/debug/axiom target/bootstrap/axiomc`.
-The report checks individual example paths for regressions. It counts
-nonempty IR separately from the executable checks in `check.sh`.
-
-Run the following to compare both compilers on the examples and on the programs
-in the Rust tests. It lists programs that only the bootstrap compiler accepts
-and those with another result. It currently reports two programs with an `impl`
-for `u64`, which only the bootstrap compiler supports, and one deep recursion
-that only Stage-0 optimizes.
-
-```sh
-python3 bench/selfhost/differential.py target/debug/axiom target/bootstrap/axiomc
-```
+1. Teach the current compiler to accept the new syntax/feature first, while keeping
+   `bootstrap/*.ax` compilable by the existing Stage-0 seed.
+2. Run `sh bootstrap/rebuild-asm.sh` to verify the full 3-stage bit-for-bit fixed
+   point and all 65+ compiler suites.
+3. Run `sh bootstrap/update-seed.sh` (or `make seed`) to regenerate both
+   `bootstrap/seed/axiomc-darwin-arm64.s` and `bootstrap/seed/axiomc-linux-x86_64.s`,
+   refresh `bootstrap/seed/SHA256SUMS`, and re-verify the 3-stage fixed point from
+   the new seeds.
+4. Now compiler sources in `bootstrap/*.ax` can freely use the newly supported syntax.

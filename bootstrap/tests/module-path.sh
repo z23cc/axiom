@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-module-path.XXXXXXXX")
 out=$(cd "$out" && pwd -P)
 trap 'rm -rf "$out"' 0
@@ -18,7 +19,7 @@ expect() {
     shift 2
     status=0
     "$@" > "$out/log" 2>&1 || status=$?
-    if [ "$status" -ne "$expected" ] || ! grep -Eq "$pattern" "$out/log" || [ -e "$out/rejected.ll" ]; then
+    if [ "$status" -ne "$expected" ] || ! grep -Eq "$pattern" "$out/log" || [ -e "$out/rejected.o" ]; then
         printf '%s: expected exit %s, /%s/ and no rejected IR, got exit %s\n' \
             "$*" "$expected" "$pattern" "$status" >&2
         cat "$out/log" >&2
@@ -39,7 +40,7 @@ reject() {
     if [ "$mode" = rust ]; then
         expect 1 "$3" "$AXIOM" check "$1"
     else
-        expect 1 "$2" "$compiler" --llvm "$1" "$out/rejected.ll"
+        expect 1 "$2" "$compiler" "$AX_OBJ_MODE" "$1" "$out/rejected.o"
     fi
 }
 
@@ -118,13 +119,13 @@ pub fn nearby() -> u64 { 42 }' > "$dir/app/transport.ax"
     if [ "$mode" = rust ]; then
         accept "$dir/app/echo.ax" 2
     else
-        expect 1 'dependency' "$compiler" --llvm "$dir/app/echo.ax" "$out/rejected.ll"
+        expect 1 'dependency' "$compiler" "$AX_OBJ_MODE" "$dir/app/echo.ax" "$out/rejected.o"
     fi
 
     printf 'pure module gateway\nimport std_json_value;\nfn main() -> u64 { 42 }\n' > "$dir/gateway.ax"
     # The bootstrap loader also counts std_json, which Stage-0 links by reference.
     accept "$dir/gateway.ax" 3
-    cp src/stdlib/std_json_value.ax "$dir/std_json_value.ax"
+    cp stdlib/std_json_value.ax "$dir/std_json_value.ax"
     accept "$dir/gateway.ax" 3
     echo '// changed' >> "$dir/std_json_value.ax"
     reject "$dir/gateway.ax" 'standard library' 'standard library'

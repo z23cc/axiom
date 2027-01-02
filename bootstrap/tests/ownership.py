@@ -454,8 +454,8 @@ class Runner:
     def verdict(self, item):
         number, case = item
         source = self.path(f"v{number}.ax", module([item], "fn main() -> u64 { 0 }"))
-        output = self.folder / f"v{number}.ll"
-        code, out = call(self.options.compiler, "--llvm", source, output)
+        output = self.folder / f"v{number}.o"
+        code, out = call(self.options.compiler, self.obj_mode, source, output)
         mine = "+" if code == 0 else "-"
         if (code == 0) != output.exists() or code not in (0, 2, 3):
             raise SystemExit(f"{case.name}: exit {code}\n{out}")
@@ -477,17 +477,23 @@ class Runner:
             for c, n in ARGUMENTS:
                 main.append(f'    Console.print("{number}", run{number}({c}, {n}));')
         source = self.path(f"r{family}.ax", module(numbered, "\n".join(main + ["    0", "}"])))
-        ir, binary = self.folder / f"r{family}.ll", self.folder / f"r{family}"
-        code, out = call(self.options.compiler, "--llvm", source, ir)
+        asm, binary = self.folder / f"r{family}.s", self.folder / f"r{family}"
+        code, out = call(self.options.compiler, self.asm_mode, source, asm)
         if code:
             line = re.search(r"own:(\d+):", out)
             found = re.search(r"case(\d+)", source.read_text().split("\n")[int(line.group(1)) - 1]) if line else None
             name = dict(numbered)[int(found.group(1))].name if found else "the accepted cases together"
             raise SystemExit(f"{name}: {out.splitlines()[0]}")
-        text = re.sub(r"@axiom_(vec_u8|vec|smap|map|strbuf)_(new|with_capacity|drop)\(", r"@trace_\1_\2(", ir.read_text())
-        ir.write_text(text)
+        pfx = "_" if sys.platform == "darwin" else ""
+        text = re.sub(
+            rf"^([ \t]*(?:bl|call)[ \t]+{pfx})axiom_(vec_u8|vec|smap|map|strbuf)_(new|with_capacity|drop)$",
+            r"\1trace_\2_\3",
+            asm.read_text(),
+            flags=re.M,
+        )
+        asm.write_text(text)
         link = ["-Wl,-dead_strip"] if sys.platform == "darwin" else ["-Wl,--gc-sections", "-pthread", "-lm"]
-        code, out = call("clang", "-O0", "-w", "-Wno-override-module", *self.objects, ir, "-o", binary, *link, timeout=300)
+        code, out = call("cc", *self.objects, asm, "-o", binary, *link, timeout=300)
         if code:
             raise SystemExit(out)
         code, mine = call(binary, timeout=120)
@@ -498,11 +504,13 @@ class Runner:
         return [line for line in mine.split("\n") if line and "Native" not in line], rust, code
 
     def build(self):
+        self.obj_mode = "--obj-arm64" if sys.platform == "darwin" else "--obj-x86_64"
+        self.asm_mode = "--asm-arm64" if sys.platform == "darwin" else "--asm-x86_64"
         self.objects = []
         flags = ["-O1", "-ffunction-sections", "-fdata-sections", "-c"]
         for unit in ("runtime/axiom_core.c", "runtime/ax_bytes_hw.c", self.path("trace.c", TRACE)):
             target = self.folder / (Path(unit).stem + ".o")
-            code, out = call("clang", *flags, unit, "-o", target, timeout=300)
+            code, out = call("cc", *flags, unit, "-o", target, timeout=300)
             if code:
                 raise SystemExit(out)
             self.objects.append(target)

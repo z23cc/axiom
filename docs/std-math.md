@@ -37,7 +37,7 @@ must equal their gcd.
 
 ## Verification
 
-Run `axiom check src/stdlib/std_math.ax --strength` with Z3 installed.
+Run `axiomc check stdlib/std_math.ax` with Z3 installed.
 Z3 5.3.3 discharged all 148 obligations for the 13 public functions and
 five helpers. The gcd contract checks divisibility, sign and exceptional
 cases. The modular power contract checks the domain, residue range and

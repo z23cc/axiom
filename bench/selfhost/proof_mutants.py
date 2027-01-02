@@ -108,7 +108,7 @@ def replace_in_function(source, function, snippet, replacement):
 def build(compiler, folder, objects, mutant):
     file, function, snippet, replacement = mutant
     # The imports of the compiler are relative to its sources.
-    for part in ("bootstrap", "src/stdlib"):
+    for part in ("bootstrap", "stdlib"):
         shutil.copytree(ROOT / part, folder / part)
     path = folder / "bootstrap" / file
     source, problem = replace_in_function(path.read_text(), function, snippet, replacement)

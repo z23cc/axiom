@@ -41,7 +41,7 @@ reads an ascending, already sorted vector without modifying it. It returns
 the first matching zero-based index or `None` in logarithmic time. It does
 not check the input order.
 
-Run `axiom check src/stdlib/std_collections.ax --json` to inspect the Tier 1
+Run `axiomc check stdlib/std_collections.ax --json` to inspect the Tier 1
 proof. The loop maintains `lo <= hi && hi <= values.len()` and decreases `hi - lo`.
 For every `Some(i)`, the contract guarantees an in-bounds index with
 `values[i] == key`. Either `i == 0` or the preceding element is smaller

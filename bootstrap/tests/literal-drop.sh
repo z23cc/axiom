@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-literal-drop.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -169,18 +170,9 @@ if [ -n "${AXIOM:-}" ]; then
     diff -u "$out/results" "$out/reference"
 fi
 
-"$compiler" --llvm "$out/demo.ax" "$out/demo.ll"
-sed -e 's/@axiom_vec_new(/@trace_vec_new(/g' \
-    -e 's/@axiom_vec_drop(/@trace_vec_drop(/g' \
-    -e 's/@axiom_arena_enter(/@trace_arena_enter(/g' \
-    -e 's/@axiom_arena_exit(/@trace_arena_exit(/g' \
-    "$out/demo.ll" > "$out/traced.ll"
-set -- "$out/traced.ll" "$out/trace.c" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/demo"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+"$compiler" "$AX_ASM_MODE" "$out/demo.ax" "$out/demo.s"
+ax_trace_asm "$out/demo.s" "$out/traced.s" '(vec_(new|drop)|arena_(enter|exit))'
+ax_link_bin "$out/demo" "$out/traced.s" "$out/trace.c"
 "$out/demo" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 

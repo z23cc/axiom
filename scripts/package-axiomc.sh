@@ -43,7 +43,7 @@ if [ "$OS" = "darwin" ] && command -v libtool >/dev/null 2>&1; then
 else
     ar rcs "$STAGE/lib/libaxiom_rt.a" "$RT_CORE" "$RT_BYTES" "$RT_TENSOR"
 fi
-cp -f "$ROOT"/src/stdlib/*.ax "$STAGE/stdlib/"
+cp -f "$ROOT"/stdlib/*.ax "$STAGE/stdlib/"
 
 cat > "$STAGE/README.txt" <<'EOF'
 Axiom Standalone Native Toolchain (Zero Rust, Zero LLVM, Zero External Assembler)

@@ -1,4 +1,5 @@
 /target
+/dist
 **/.axiom
 *.ll
 *.db
@@ -9,5 +10,6 @@ dist_*/
 .DS_Store
 __pycache__/
 
-# The reviewed, source-independent bootstrap input.
-!/bootstrap/seed/axiomc.ll
+# Reviewed pure-assembly Stage-0 bootstrap seeds.
+!/bootstrap/seed/axiomc-darwin-arm64.s
+!/bootstrap/seed/axiomc-linux-x86_64.s

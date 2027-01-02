@@ -9,7 +9,6 @@ import boot_names;
 import boot_parser;
 import boot_checker;
 import boot_prover;
-import boot_llvm;
 import boot_binary;
 import boot_wasm;
 import boot_arm64;
@@ -27,7 +26,7 @@ import boot_lsp;
 // Axiom Self-Hosting Fixed-Point Compiler & Standalone Zero-Rust CLI
 //
 // Low-level compiler modes (100% deterministic, used for Stage-1/2/3 fixed point):
-//   axiomc_self [--cache] [--llvm|--wasm|--arm64[-cert]|--asm-arm64|--obj-arm64|
+//   axiomc_self [--cache] [--wasm|--arm64[-cert]|--asm-arm64|--obj-arm64|
 //                --asm-x86_64[-darwin]|--obj-x86_64|--test-obj-arm64|
 //                --test-obj-x86_64|--x86_64[-cert]] <input.ax> <output>
 //   axiomc_self --verify-only <input.ax>
@@ -219,12 +218,8 @@ fn compile(mode: str, in_path: str, out_path: str, use_cache: bool)
         Console.print("[axiomc-self] X86_64 DIRECT OK | modules:", LoadedMods.len(), "| fns:", Fns.len(), "| code_bytes:", CodeBytes.len(), "| elf64_bytes:", bytes);
         return;
     }
-    check_backend(0);
-    let bytes = emit_llvm_module();
-    if !Out.write_file(out_path) {
-        output_failed(out_path);
-    }
-    Console.print("[axiomc-self] OK | tokens:", tokens, "| tables:", Tables.len(), "| fns:", Fns.len(), "| ast_nodes:", AstNodes.len(), "| llvm_ir_bytes:", bytes);
+    Console.print("error: unknown compiler mode:", mode);
+    Io.exit(1);
 }
 
 fn is_mode(mode: str, name: str) -> bool {
@@ -465,8 +460,7 @@ fn cli_self_host() -> u64
 }
 
 fn is_low_level_flag(flag: str) -> bool {
-    is_mode(flag, "--llvm")
-        || is_mode(flag, "--wasm")
+    is_mode(flag, "--wasm")
         || is_mode(flag, "--arm64")
         || is_mode(flag, "--arm64-cert")
         || is_mode(flag, "--asm-arm64")
@@ -580,12 +574,6 @@ fn main() -> u64
         if is_mode(target, "wasm") {
             if out_p.len() == 0 { out_p = cli_base_out(src, ".wasm"); }
             compile("--wasm", src, out_p, use_cache);
-            Io.exit(0);
-            return 0;
-        }
-        if is_mode(target, "llvm") {
-            if out_p.len() == 0 { out_p = cli_base_out(src, ".ll"); }
-            compile("--llvm", src, out_p, use_cache);
             Io.exit(0);
             return 0;
         }
@@ -921,14 +909,14 @@ fn main() -> u64
         return 0;
     }
     if args == 3 && !(first.byte_at_or(0, 0) == 45 && first.byte_at_or(1, 0) == 45) {
-        compile("--llvm", first, Io.arg(2).unwrap_or(""), false);
+        compile(cli_native_obj_mode(false), first, Io.arg(2).unwrap_or(""), false);
         return 0;
     }
     if args == 4 && is_low_level_flag(first) {
         compile(first, Io.arg(2).unwrap_or(""), Io.arg(3).unwrap_or(""), false);
         return 0;
     }
-    Console.print("Usage: axiomc <check|build|run|test|self-host|holes|sim|fuzz|cluster-sim|infer-specs|repo-map|context-pack|slice|impact|patch|diff-verify|rename|primer|explain|init|pkg|doc|fmt|fix|lsp|mcp> ... | [--cache] [--llvm|--wasm|--arm64[-cert]|--asm-arm64|--obj-arm64|--asm-x86_64|--obj-x86_64|--test-obj-arm64|--test-obj-x86_64|--x86_64[-cert]] <in.ax> <out>");
+    Console.print("Usage: axiomc <check|build|run|test|self-host|holes|sim|fuzz|cluster-sim|infer-specs|repo-map|context-pack|slice|impact|patch|diff-verify|rename|primer|explain|init|pkg|doc|fmt|fix|lsp|mcp> ... | [--cache] [--wasm|--arm64[-cert]|--asm-arm64|--obj-arm64|--asm-x86_64|--obj-x86_64|--test-obj-arm64|--test-obj-x86_64|--x86_64[-cert]] <in.ax> <out>");
     Io.exit(1);
     1
 }

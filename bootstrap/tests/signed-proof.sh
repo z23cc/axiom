@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-signed-proof.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -91,19 +92,14 @@ fi
 
 proven='Z3 Formal Verification: PROVEN functions: 3$'
 expect 0 "$proven" "$compiler" --verify-only "$out/steps.ax"
-expect 0 "$proven" "$compiler" --llvm "$out/steps.ax" "$out/steps.ll"
-set -- "$out/steps.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/steps"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+expect 0 "$proven" "$compiler" "$AX_OBJ_MODE" "$out/steps.ax" "$out/steps.o"
+ax_link_bin "$out/steps" "$out/steps.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 expect 0 '^\[Axiom Stage-1 Native\] 42$' "$out/steps"
 
 reject() {
     expect 5 "$2" "$compiler" --verify-only "$out/$1.ax"
-    expect 5 "$2" "$compiler" --llvm "$out/$1.ax" "$out/$1.ll"
-    test ! -e "$out/$1.ll"
+    expect 5 "$2" "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o"
+    test ! -e "$out/$1.o"
 }
 
 for name in $overflows negative; do

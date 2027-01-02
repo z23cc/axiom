@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     exit 2
 fi
 compiler=$1
+. bootstrap/tests/_native.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/axiom-u64-limits.XXXXXXXX")
 trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
@@ -75,19 +76,14 @@ fi
 
 proven='Z3 Formal Verification: PROVEN functions: 2$'
 expect 0 "$proven" "$compiler" --verify-only "$out/limits.ax"
-expect 0 "$proven" "$compiler" --llvm "$out/limits.ax" "$out/limits.ll"
-set -- "$out/limits.ll" runtime/axiom_core.c runtime/ax_bytes_hw.c -o "$out/limits"
-case $(uname -s) in
-    Darwin) set -- "$@" -Wl,-dead_strip ;;
-    Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-esac
-clang -O0 -Wno-override-module "$@"
+expect 0 "$proven" "$compiler" "$AX_OBJ_MODE" "$out/limits.ax" "$out/limits.o"
+ax_link_bin "$out/limits" "$out/limits.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 expect 0 '^\[Axiom Stage-1 Native\] 18446744073709551615$' "$out/limits"
 
 reject() {
     expect "$2" "$3" "$compiler" --verify-only "$out/$1.ax"
-    expect "$2" "$3" "$compiler" --llvm "$out/$1.ax" "$out/$1.ll"
-    test ! -e "$out/$1.ll"
+    expect "$2" "$3" "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o"
+    test ! -e "$out/$1.o"
 }
 for name in overflow underflow; do
     reject "$name" 5 "Proof FAILED .*counterexample found.*\`main\`"
