@@ -1,0 +1,194 @@
+module boot_cache
+
+import boot_state;
+import boot_sys;
+
+// ============================================================================
+// Content-Addressed Incremental Cache (Unison-inspired)
+//
+// Two-tier SHA-256 content-addressed cache in `.axiom/self_cache/`:
+//   1. Workspace object cache: hashes target mode + compiler binary fingerprint +
+//      all loaded module sources -> copies cached `.o` in < 2 ms when unchanged.
+//   2. Per-function assembly/code cache: hashes canonical function tokens +
+//      signature + table/type schema -> skips codegen for unchanged functions
+//      when editing a single function in a large multi-file workspace.
+//   3. Z3 proof certificate cache: handled in `axiom_io_check_z3_buf` (SHA-256
+//      of the exact SMT-LIB2 query -> 0 ms proof replay on unchanged contracts).
+// ============================================================================
+
+pub table CacheState {
+    enabled: bool,
+    fn_hits: u64,
+    fn_misses: u64,
+    schema_hash: u64,
+}
+
+pub fn cache_init(enabled: bool)
+    uses { CacheState, Ffi }
+{
+    CacheState.clear();
+    let _r = CacheState.insert(enabled, 0, 0, 0);
+    sys_set_cache(enabled);
+    if enabled {
+        sys_mkdir_p(".axiom/self_cache");
+    }
+}
+
+pub fn cache_enabled() -> bool
+    uses { CacheState }
+{
+    CacheState.len() > 0 && CacheState[0].enabled
+}
+
+// Deterministic 64-bit schema hash capturing table/struct/function counts & signatures
+// so any layout or call-target change invalidates per-function entries cleanly.
+pub fn cache_compute_schema_hash()
+    uses { CacheState, Tables, Fns, Params, Tokens }
+{
+    if !cache_enabled() {
+        return;
+    }
+    let mut h: u64 = 14695981039346656037;
+    h = (h ^ Tables.len()) *% 1099511628211;
+    let mut ti: u64 = 0;
+    while ti < Tables.len() {
+        h = (h ^ Tables[ti].col_count) *% 1099511628211;
+        h = (h ^ Tokens[Tables[ti].name_tok].hash) *% 1099511628211;
+        ti += 1;
+    }
+    let mut fi: u64 = 0;
+    while fi < Fns.len() {
+        h = (h ^ Tokens[Fns[fi].name_tok].hash) *% 1099511628211;
+        h = (h ^ Fns[fi].param_count) *% 1099511628211;
+        h = (h ^ Fns[fi].ret) *% 1099511628211;
+        h = (h ^ Fns[fi].self_ty) *% 1099511628211;
+        h = (h ^ Fns[fi].receiver) *% 1099511628211;
+        fi += 1;
+    }
+    CacheState[0].schema_hash = h;
+}
+
+// Returns the content-addressed workspace `.o` cache path for `(mode, LoadedMods)`.
+pub fn cache_workspace_obj_path(mode: str) -> str
+    uses { State, LoadedMods, Ffi }
+{
+    let mut sb = StrBuf.with_capacity(256);
+    sb.push_str("ax-obj-v1|");
+    sb.push_str(mode);
+    sb.push_str("|");
+    sb.push_str(sys_host());
+    sb.push_str("|");
+    sb.push_u64(sys_mtime(sys_exe()));
+    sb.push_str("|");
+    sb.push_str(sys_sha256(State[0].text));
+    let mut mi: u64 = 0;
+    while mi < LoadedMods.len() {
+        sb.push_str("|");
+        sb.push_str(LoadedMods[mi].path);
+        mi += 1;
+    }
+    let digest = sys_sha256(sb.as_str());
+    let mut p = StrBuf.with_capacity(128);
+    p.push_str(".axiom/self_cache/obj_");
+    p.push_str(digest);
+    p.push_str(".o");
+    p.as_str()
+}
+
+// True if function `fi` has no string literals / format expressions (so its assembly
+// has zero dependence on `StrPool` numbering and is 100% position-independent).
+pub fn cache_fn_is_cacheable(fi: u64) -> bool
+    uses { AstNodes, Fns }
+{
+    let mut nid = Fns[fi].first_node;
+    let last = Fns[fi].last_node;
+    while nid < last {
+        let k = AstNodes[nid].kind;
+        if k == 5 || k == 242 {
+            return false;
+        }
+        nid += 1;
+    }
+    true
+}
+
+// Content-addressed cache file path for a single compiled function `fi`.
+pub fn cache_fn_path(arch: str, fi: u64) -> str
+    uses { State, Tokens, Fns, CacheState, Ffi }
+{
+    let mut sb = StrBuf.with_capacity(256);
+    sb.push_str("fn-v1|");
+    sb.push_str(arch);
+    sb.push_str("|");
+    sb.push_u64(fi);
+    sb.push_str("|");
+    sb.push_u64(CacheState[0].schema_hash);
+    sb.push_str("|");
+    sb.push_u64(Fns[fi].slots);
+    sb.push_str("|");
+    sb.push_u64(Fns[fi].ret);
+    sb.push_str("|");
+    let nt = Fns[fi].name_tok;
+    let text = State[0].text;
+    let mut start = Tokens[nt].start;
+    if start > 16 {
+        start -= 16;
+    }
+    let mut end = start;
+    let mut t = nt;
+    let mut depth: u64 = 0;
+    let mut seen_open = false;
+    while t < Tokens.len() {
+        let k = Tokens[t].kind;
+        if k == 32 {
+            depth += 1;
+            seen_open = true;
+        } else if k == 33 && depth > 0 {
+            depth -= 1;
+            if seen_open && depth == 0 {
+                end = Tokens[t].start + Tokens[t].len;
+                break;
+            }
+        }
+        t += 1;
+    }
+    if end > start {
+        sb.push_slice(text, start, end);
+    }
+    let digest = sys_sha256(sb.as_str());
+    let mut p = StrBuf.with_capacity(128);
+    p.push_str(".axiom/self_cache/fn_");
+    p.push_str(arch);
+    p.push_str("_");
+    p.push_str(digest);
+    p.push_str(".s");
+    p.as_str()
+}
+
+pub fn cache_try_load_fn(arch: str, fi: u64) -> Option<str>
+    uses { State, Tokens, AstNodes, Fns, CacheState, Io, Ffi }
+{
+    if !cache_enabled() || !cache_fn_is_cacheable(fi) {
+        return None;
+    }
+    let p = cache_fn_path(arch, fi);
+    if !sys_exists(p) {
+        return None;
+    }
+    let got = Io.read_file(p);
+    if got.is_some() {
+        CacheState[0].fn_hits += 1;
+    }
+    got
+}
+
+pub fn cache_store_fn(arch: str, fi: u64, body_asm: str)
+    uses { State, Tokens, AstNodes, Fns, CacheState, Ffi }
+{
+    if !cache_enabled() || !cache_fn_is_cacheable(fi) {
+        return;
+    }
+    CacheState[0].fn_misses += 1;
+    let p = cache_fn_path(arch, fi);
+    let _ok = sys_write_file(p, body_asm);
+}

@@ -4,6 +4,7 @@ import boot_state;
 import boot_loader;
 import boot_binary;
 import boot_arm64_asm;
+import boot_cache;
 
 // ============================================================================
 // SECTION 14: PURE AXIOM IN-MEMORY ARM64 ASSEMBLER & MACH-O `.o` EMITTER (`--obj-arm64`)
@@ -18,17 +19,99 @@ import boot_arm64_asm;
 //     `LC_SYMTAB`, `LC_DYSYMTAB`, and `ARM64_RELOC_BRANCH26`/`PAGE21`/`PAGEOFF12`
 // ============================================================================
 
-pub table ObjFixups {
-    word: u64,
-    kind: u64,
-    start: u64,
-    len: u64,
+// Pass-1 fixup entries use `ObjFixups` from `boot_state`.
+
+fn obj_push_raw(w: u64)
+    uses { State, A64Words }
+{
+    let n = State[0].tmp;
+    if n < A64Words.len() {
+        A64Words[n].insn = w;
+    } else {
+        let _i = A64Words.insert(w);
+    }
+    State[0].tmp = n + 1;
 }
 
-fn obj_emit_word(w: u64)
-    uses { A64Words }
+// Streaming ARM64 machine-code peephole optimizer:
+//   - Drops redundant `mov xR, xR`
+//   - Fuses `str xA, [sp, #-16]!` + `ldr xB, [sp], #16` -> `mov xB, xA` (or deletes if A == B)
+//   - Forwards stack-frame `str/stur xA, [x29/sp, #K]` + `ldr/ldur xB, [x29/sp, #K]` -> `mov xB, xA` (or deletes if A == B)
+//   - Drops reverse back-to-back `mov xA, xB` + `mov xB, xA`
+fn obj_emit_word(w0: u64)
+    uses { State, A64Words, ObjFixups }
 {
-    let _i = A64Words.insert(w & 4294967295);
+    let w = w0 & 4294967295;
+    let n = State[0].tmp;
+    let is_fixup = ObjFixups.len() > 0 && ObjFixups[ObjFixups.len() - 1].word == n;
+    if is_fixup {
+        obj_push_raw(w);
+        State[0].lbl = n + 1;
+        return;
+    }
+    // 1. Delete `mov xR, xR` (where R != 31)
+    if (w & 4292935648) == 2852127712 {
+        let rd = w & 31;
+        let rm = (w / 65536) & 31;
+        if rd == rm && rd != 31 {
+            return;
+        }
+    }
+    if n > State[0].lbl {
+        let prev = A64Words[n - 1].insn;
+        // 2. Fuse `str xA, [sp, #-16]!` + `ldr xB, [sp], #16`
+        if (prev & 4294967264) == 4162785248 && (w & 4294967264) == 4165011424 {
+            let a = prev & 31;
+            let b = w & 31;
+            if a == b {
+                State[0].tmp = n - 1;
+                return;
+            }
+            A64Words[n - 1].insn = 2852127712 | (a << 16) | b;
+            return;
+        }
+        // 3. Forward unsigned-offset stack store + reload (`str xA, [x29/sp, #K]` + `ldr xB, [x29/sp, #K]`)
+        if (prev & 4290772992) == 4177526784 && (w & 4290772992) == 4181721088
+            && (prev & 4194272) == (w & 4194272)
+        {
+            let rn = (prev / 32) & 31;
+            if rn == 29 || rn == 31 {
+                let a = prev & 31;
+                let b = w & 31;
+                if a == b {
+                    return;
+                }
+                obj_push_raw(2852127712 | (a << 16) | b);
+                return;
+            }
+        }
+        // 4. Forward negative-offset frame store + reload (`stur xA, [x29, #-K]` + `ldur xB, [x29, #-K]`)
+        if (prev & 4292873216) == 4160749568 && (w & 4292873216) == 4164943872
+            && (prev & 2094048) == (w & 2094048)
+        {
+            let rn = (prev / 32) & 31;
+            if rn == 29 {
+                let a = prev & 31;
+                let b = w & 31;
+                if a == b {
+                    return;
+                }
+                obj_push_raw(2852127712 | (a << 16) | b);
+                return;
+            }
+        }
+        // 5. Delete reverse `mov xA, xB` + `mov xB, xA`
+        if (prev & 4292935648) == 2852127712 && (w & 4292935648) == 2852127712 {
+            let prd = prev & 31;
+            let prm = (prev / 65536) & 31;
+            let rd = w & 31;
+            let rm = (w / 65536) & 31;
+            if prd == rm && prm == rd && prd != 31 && prm != 31 {
+                return;
+            }
+        }
+    }
+    obj_push_raw(w);
 }
 
 fn obj_add_fixup(w: u64, kind: u64, start: u64, len: u64)
@@ -247,7 +330,7 @@ fn obj_parse_bytes(s: str, i0: u64, end: u64)
 //   kind: 1 = B26, 2 = BL26, 3 = B19, 4 = CBZ/CBNZ19, 5 = PAGE21, 6 = PAGEOFF12.
 // Dispatches by `(first_byte, second_byte, mlen)` with ZERO `slice_eq` calls on the hot path!
 fn obj_assemble_insn(s: str, p0: u64, end: u64)
-    uses { A64Words, ObjFixups }
+    uses { State, A64Words, ObjFixups }
 {
     let me = obj_tok_end(s, p0, end);
     let mlen = me - p0;
@@ -255,7 +338,7 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
     let b1 = s.byte_at_or(p0 + 1, 0);
     let b2 = s.byte_at_or(p0 + 2, 0);
     let mut p = obj_skip_ws(s, me, end);
-    let word_idx = A64Words.len();
+    let word_idx = State[0].tmp;
 
     // `ret` ('r' = 114)
     if b0 == 114 {
@@ -693,7 +776,7 @@ fn obj_resolve_num_lbl(digit: u64, forward: bool, cur_w: u64, num_digits: Vec<u6
 }
 
 fn emit_arm64_obj_inner(is_tests: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
 {
     if is_tests {
         let _asm_bytes = emit_arm64_asm_tests();
@@ -705,6 +788,8 @@ fn emit_arm64_obj_inner(is_tests: bool) -> u64
     A64Words.clear();
     CodeBytes.clear();
     ObjFixups.clear();
+    State[0].tmp = 0;
+    State[0].lbl = 0;
 
     let mut sym_map = Map<str, u64>.new();
     let mut sym_sec: Vec<u64> = [];
@@ -799,11 +884,23 @@ fn emit_arm64_obj_inner(is_tests: bool) -> u64
                 let le = line_end - 1;
                 if le - p == 1 && b0 >= 48 && b0 <= 57 {
                     num_digits.push(b0 - 48);
-                    num_words.push(A64Words.len());
+                    num_words.push(State[0].tmp);
+                    State[0].lbl = State[0].tmp;
                 } else {
+                    if cur_sec == 1 && ObjFixups.len() > 0 && State[0].tmp > 0 {
+                        // Fallthrough `b L` elimination: if the immediately preceding insn branches to this exact label, drop it!
+                        let lf = ObjFixups.len() - 1;
+                        if ObjFixups[lf].word == State[0].tmp - 1 && ObjFixups[lf].kind == 1
+                            && s.slices_eq(p, le, ObjFixups[lf].start, ObjFixups[lf].start + ObjFixups[lf].len)
+                        {
+                            State[0].tmp -= 1;
+                            ObjFixups[lf].kind = 0;
+                        }
+                    }
                     let mut off = CodeBytes.len();
                     if cur_sec == 1 {
-                        off = A64Words.len() * 4;
+                        off = State[0].tmp * 4;
+                        State[0].lbl = State[0].tmp;
                     }
                     key_buf.clear();
                     key_buf.push_slice(s, p, le);
@@ -841,6 +938,10 @@ fn emit_arm64_obj_inner(is_tests: bool) -> u64
         let fk = ObjFixups[fi].kind;
         let fs = ObjFixups[fi].start;
         let fl = ObjFixups[fi].len;
+        if fk == 0 {
+            fi += 1;
+            continue;
+        }
         if obj_is_numeric_ref(s, fs, fl) {
             let target_w = obj_resolve_num_lbl(
                 s.byte_at_or(fs, 0) - 48,
@@ -961,7 +1062,8 @@ fn emit_arm64_obj_inner(is_tests: bool) -> u64
     let seg_cmd_size: u64 = 72 + 3 * 80; // 312
     let sizeofcmds: u64 = seg_cmd_size + 24 + 24 + 80; // 440
     let text_off: u64 = (32 + sizeofcmds + 15) / 16 * 16; // 480
-    let text_size = A64Words.len() * 4;
+    let nwords = State[0].tmp;
+    let text_size = nwords * 4;
     let const_off = text_off + text_size;
     let const_size = CodeBytes.len();
     let const_addr = text_size;
@@ -1075,7 +1177,7 @@ fn emit_arm64_obj_inner(is_tests: bool) -> u64
     // Section 1 data: __TEXT,__text
     obj_pad_to(text_off);
     i = 0;
-    while i < A64Words.len() {
+    while i < nwords {
         out_u32le(A64Words[i].insn);
         i += 1;
     }
@@ -1138,13 +1240,13 @@ fn emit_arm64_obj_inner(is_tests: bool) -> u64
 }
 
 pub fn emit_arm64_obj_module() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
 {
     emit_arm64_obj_inner(false)
 }
 
 pub fn emit_arm64_obj_tests() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
 {
     emit_arm64_obj_inner(true)
 }

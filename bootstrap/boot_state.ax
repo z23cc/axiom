@@ -86,9 +86,10 @@ pub table Tokens {
     exported: bool,
     // For the name in a declaration:
     item: u64, // its type code, or the row (from 1) or node of the item
-    next_item: u64, // in the same module
+    next_item: u64, // next declaration in the same hash bucket
     twin: u64, // its module if an earlier one has an item of this name and kind
     hash: u64, // FNV-1a hash of identifier tokens for fast name matching
+    bucket_head: u64, // O(1) module+name hash bucket head (indexed by (mi*131 + hash) % Tokens.len())
 }
 
 // The items and inherent methods of a standard library module, as token ranges.
@@ -235,4 +236,11 @@ pub table FnOffsets {
 pub table CallSites {
     at: u64,
     target: u64,
+}
+
+pub table ObjFixups {
+    word: u64,
+    kind: u64,
+    start: u64,
+    len: u64,
 }

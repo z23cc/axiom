@@ -1,0 +1,897 @@
+module boot_tools
+
+import boot_state;
+import boot_subset;
+import boot_loader;
+import boot_lexer;
+import boot_parser;
+import boot_checker;
+import boot_prover;
+import boot_sys;
+
+// ============================================================================
+// Pure-Axiom Developer & AI Agent Tooling (Zero Rust)
+//
+//   - repo-map     <file.ax|dir> [--json]
+//   - context-pack <file.ax> --focus <symbol> [--hops N] [--json]
+//   - slice        <file.ax> <symbol> [--json]
+//   - fmt          <file.ax> [--write]
+//   - fix          <file.ax|dir> --syntax [--write] [--json]
+//   - mcp          (JSON-RPC 2.0 stdio server exposing native Axiom tools)
+// ============================================================================
+
+fn json_escape(s: str) -> str {
+    let n = s.len();
+    let mut out = StrBuf.with_capacity(n + 16);
+    let mut i: u64 = 0;
+    while i < n {
+        let b = s.byte_at_or(i, 0);
+        if b == 34 {
+            out.push_str("\\\"");
+        } else if b == 92 {
+            out.push_str("\\\\");
+        } else if b == 10 {
+            out.push_str("\\n");
+        } else if b == 13 {
+            out.push_str("\\r");
+        } else if b == 9 {
+            out.push_str("\\t");
+        } else if b >= 32 {
+            out.push_byte(b);
+        }
+        i += 1;
+    }
+    out.as_str()
+}
+
+fn tok_text(tok: u64) -> str
+    uses { State, Tokens }
+{
+    let st = Tokens[tok].start;
+    State[0].text.slice(st, st + Tokens[tok].len)
+}
+
+fn load_and_parse(in_path: str)
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+{
+    State.clear();
+    LoadedMods.clear();
+    Imports.clear();
+    Tokens.clear();
+    LibraryItems.clear();
+    AstNodes.clear();
+    ListItems.clear();
+    Params.clear();
+    Fns.clear();
+    Tables.clear();
+    Traits.clear();
+    TraitFns.clear();
+    Impls.clear();
+    SymTab.clear();
+    Guards.clear();
+    Conts.clear();
+    CallTmps.clear();
+    StrPool.clear();
+    let _s = State.insert("", 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0);
+    if Words.len() == 0 {
+        build_words();
+        build_symbols();
+        build_types();
+        build_methods();
+        build_constructs();
+    }
+    load_workspace(in_path);
+    State[0].code = 2;
+    let _toks = lex_source();
+    parse_all();
+}
+
+fn fn_line_of(fi: u64) -> u64
+    uses { State, LoadedMods, Tokens, Fns }
+{
+    let nt = Fns[fi].name_tok;
+    let mi = Fns[fi].module_id;
+    let base = LoadedMods[mi].start;
+    let pos = Tokens[nt].start;
+    let text = State[0].text;
+    let mut line: u64 = 1;
+    let mut i = base;
+    while i < pos {
+        let nl = text.find_byte(10, i).unwrap_or(pos);
+        if nl >= pos {
+            break;
+        }
+        line += 1;
+        i = nl + 1;
+    }
+    line
+}
+
+fn fn_source_slice(fi: u64) -> str
+    uses { State, LoadedMods, Tokens, Fns }
+{
+    let nt = Fns[fi].name_tok;
+    let mi = Fns[fi].module_id;
+    let text = State[0].text;
+    let mod_start = LoadedMods[mi].start;
+    let mut start = Tokens[nt].start;
+    while start > mod_start && text.byte_at_or(start - 1, 0) != 10 {
+        start -= 1;
+    }
+    let mut end = Tokens[nt].start + Tokens[nt].len;
+    let mut t = nt;
+    let mut depth: u64 = 0;
+    let mut seen_open = false;
+    while t < Tokens.len() {
+        let k = Tokens[t].kind;
+        if k == 32 {
+            depth += 1;
+            seen_open = true;
+        } else if k == 33 && depth > 0 {
+            depth -= 1;
+            if seen_open && depth == 0 {
+                end = Tokens[t].start + Tokens[t].len;
+                break;
+            }
+        }
+        t += 1;
+    }
+    text.slice(start, end)
+}
+
+fn fn_sig_str(fi: u64) -> str
+    uses { State, Tokens, Types, Params, Fns }
+{
+    let mut out = StrBuf.with_capacity(96);
+    if !Fns[fi].is_private {
+        out.push_str("pub ");
+    }
+    out.push_str("fn ");
+    out.push_str(tok_text(Fns[fi].name_tok));
+    out.push_str("(");
+    let mut p = Fns[fi].param_head;
+    let mut first = true;
+    while p != 0 {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        out.push_str(tok_text(Params[p].name_tok));
+        out.push_str(": ");
+        out.push_str(type_name(Params[p].ty));
+        p = Params[p].next;
+    }
+    out.push_str(")");
+    if Fns[fi].ret != 1 {
+        out.push_str(" -> ");
+        out.push_str(type_name(Fns[fi].ret));
+    }
+    out.as_str()
+}
+
+fn find_fn_by_name(name: str) -> u64
+    uses { State, Tokens, Fns }
+{
+    let cc = concrete_count();
+    let mut fi: u64 = 0;
+    while fi < cc {
+        let nt = Fns[fi].name_tok;
+        if State[0].text.slice_eq(Tokens[nt].start, Tokens[nt].start + Tokens[nt].len, name) {
+            return fi;
+        }
+        fi += 1;
+    }
+    cc
+}
+
+fn fn_calls_target(caller: u64, callee_name: str) -> bool
+    uses { State, Tokens, AstNodes, Fns }
+{
+    let mut nid = Fns[caller].first_node;
+    let last = Fns[caller].last_node;
+    let text = State[0].text;
+    while nid < last {
+        let k = AstNodes[nid].kind;
+        if k == 4 {
+            let ct = AstNodes[nid].tok;
+            if text.slice_eq(Tokens[ct].start, Tokens[ct].start + Tokens[ct].len, callee_name) {
+                return true;
+            }
+        }
+        nid += 1;
+    }
+    false
+}
+
+// ============================================================================
+// 1. REPO-MAP (`axiomc repo-map <file.ax|dir> [--json]`)
+// ============================================================================
+
+fn repo_map_file_scan(path: str, json_mode: bool) -> str
+    uses { Io }
+{
+    let src_opt = Io.read_file(path);
+    if src_opt.is_none() {
+        return "";
+    }
+    let src = src_opt.unwrap_or("");
+    let mut sb = StrBuf.with_capacity(512);
+    if json_mode {
+        sb.push_str("{\"file\":\"");
+        sb.push_str(json_escape(path));
+        sb.push_str("\",\"items\":[");
+    } else {
+        sb.push_str("FILE ");
+        sb.push_str(path);
+        sb.push_str("\n");
+    }
+    let total = src.len();
+    let mut pos: u64 = 0;
+    let mut line: u64 = 1;
+    let mut first = true;
+    while pos < total {
+        let nl = src.find_byte(10, pos).unwrap_or(total);
+        let mut p = pos;
+        while p < nl && (src.byte_at_or(p, 0) == 32 || src.byte_at_or(p, 0) == 9) {
+            p += 1;
+        }
+        if p == pos {
+            let is_decl = (p + 3 <= nl && src.slice_eq(p, p + 3, "fn "))
+                || (p + 7 <= nl && src.slice_eq(p, p + 7, "pub fn "))
+                || (p + 6 <= nl && src.slice_eq(p, p + 6, "table "))
+                || (p + 10 <= nl && src.slice_eq(p, p + 10, "pub table "))
+                || (p + 7 <= nl && src.slice_eq(p, p + 7, "struct "))
+                || (p + 11 <= nl && src.slice_eq(p, p + 11, "pub struct "))
+                || (p + 5 <= nl && src.slice_eq(p, p + 5, "enum "))
+                || (p + 9 <= nl && src.slice_eq(p, p + 9, "pub enum "))
+                || (p + 6 <= nl && src.slice_eq(p, p + 6, "trait "))
+                || (p + 10 <= nl && src.slice_eq(p, p + 10, "pub trait "))
+                || (p + 7 <= nl && src.slice_eq(p, p + 7, "module "))
+                || (p + 12 <= nl && src.slice_eq(p, p + 12, "pure module "));
+            if is_decl {
+                let mut e = nl;
+                if e > p && src.byte_at_or(e - 1, 0) == 13 {
+                    e -= 1;
+                }
+                if e > p && src.byte_at_or(e - 1, 0) == 123 {
+                    e -= 1;
+                    while e > p && src.byte_at_or(e - 1, 0) == 32 {
+                        e -= 1;
+                    }
+                }
+                if json_mode {
+                    if !first {
+                        sb.push_str(",");
+                    }
+                    first = false;
+                    sb.push_str("{\"line\":");
+                    sb.push_u64(line);
+                    sb.push_str(",\"decl\":\"");
+                    sb.push_str(json_escape(src.slice(p, e)));
+                    sb.push_str("\"}");
+                } else {
+                    sb.push_str("  L");
+                    sb.push_u64(line);
+                    sb.push_str(": ");
+                    sb.push_slice(src, p, e);
+                    sb.push_str("\n");
+                }
+            }
+        }
+        line += 1;
+        pos = nl + 1;
+    }
+    if json_mode {
+        sb.push_str("]}");
+    }
+    sb.as_str()
+}
+
+pub fn tool_repo_map(path: str, json_mode: bool) -> str
+    uses { Io, Ffi }
+{
+    let listing = sys_list_ax(path);
+    let mut sb = StrBuf.with_capacity(4096);
+    if json_mode {
+        sb.push_str("{\"root\":\"");
+        sb.push_str(json_escape(path));
+        sb.push_str("\",\"files\":[");
+    }
+    let total = listing.len();
+    let mut pos: u64 = 0;
+    let mut first = true;
+    while pos < total {
+        let nl = listing.find_byte(10, pos).unwrap_or(total);
+        if nl > pos {
+            let fp = listing.slice(pos, nl);
+            let entry = repo_map_file_scan(fp, json_mode);
+            if entry.len() > 0 {
+                if json_mode && !first {
+                    sb.push_str(",");
+                }
+                first = false;
+                sb.push_str(entry);
+            }
+        }
+        pos = nl + 1;
+    }
+    if json_mode {
+        sb.push_str("]}\n");
+    }
+    sb.as_str()
+}
+
+// ============================================================================
+// 2. CONTEXT-PACK (`axiomc context-pack <file.ax> --focus <fn> [--hops N] [--json]`)
+// ============================================================================
+
+pub fn tool_context_pack(path: str, focus: str, hops: u64, json_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+{
+    load_and_parse(path);
+    let cc = concrete_count();
+    let target = find_fn_by_name(focus);
+    if target >= cc {
+        if json_mode {
+            return "{\"error\":\"symbol not found\"}\n";
+        }
+        return "error: symbol not found\n";
+    }
+
+    // Distance array (`0` = focus, `1..=hops` = within neighborhood, `999` = outside)
+    let mut dist: Vec<u64> = [];
+    let mut i: u64 = 0;
+    while i < cc {
+        dist.push(999);
+        i += 1;
+    }
+    dist[target] = 0;
+    let mut h: u64 = 0;
+    while h < hops {
+        let mut fi: u64 = 0;
+        while fi < cc {
+            if dist[fi] == h {
+                let nt = Fns[fi].name_tok;
+                let fname = State[0].text.slice(Tokens[nt].start, Tokens[nt].start + Tokens[nt].len);
+                // Mark callers & callees
+                let mut other: u64 = 0;
+                while other < cc {
+                    if dist[other] > h + 1 {
+                        let ont = Fns[other].name_tok;
+                        let oname = State[0].text.slice(Tokens[ont].start, Tokens[ont].start + Tokens[ont].len);
+                        if fn_calls_target(other, fname) || fn_calls_target(fi, oname) {
+                            dist[other] = h + 1;
+                        }
+                    }
+                    other += 1;
+                }
+            }
+            fi += 1;
+        }
+        h += 1;
+    }
+
+    let mut sb = StrBuf.with_capacity(4096);
+    let focus_src = fn_source_slice(target);
+    let focus_line = fn_line_of(target);
+    let focus_file = LoadedMods[Fns[target].module_id].path;
+    if json_mode {
+        sb.push_str("{\"focus\":\"");
+        sb.push_str(json_escape(focus));
+        sb.push_str("\",\"file\":\"");
+        sb.push_str(json_escape(focus_file));
+        sb.push_str("\",\"line\":");
+        sb.push_u64(focus_line);
+        sb.push_str(",\"source\":\"");
+        sb.push_str(json_escape(focus_src));
+        sb.push_str("\",\"neighbors\":[");
+        let mut first = true;
+        i = 0;
+        while i < cc {
+            if i != target && dist[i] <= hops {
+                if !first {
+                    sb.push_str(",");
+                }
+                first = false;
+                sb.push_str("{\"hop\":");
+                sb.push_u64(dist[i]);
+                sb.push_str(",\"file\":\"");
+                sb.push_str(json_escape(LoadedMods[Fns[i].module_id].path));
+                sb.push_str("\",\"line\":");
+                sb.push_u64(fn_line_of(i));
+                sb.push_str(",\"sig\":\"");
+                sb.push_str(json_escape(fn_sig_str(i)));
+                sb.push_str("\"}");
+            }
+            i += 1;
+        }
+        sb.push_str("]}\n");
+    } else {
+        sb.push_str("=== Context Pack: ");
+        sb.push_str(focus);
+        sb.push_str(" (");
+        sb.push_str(focus_file);
+        sb.push_str(":");
+        sb.push_u64(focus_line);
+        sb.push_str(") ===\n");
+        sb.push_str(focus_src);
+        sb.push_str("\n\n--- Related Symbols (<= ");
+        sb.push_u64(hops);
+        sb.push_str(" hops) ---\n");
+        i = 0;
+        while i < cc {
+            if i != target && dist[i] <= hops {
+                sb.push_str("  [hop ");
+                sb.push_u64(dist[i]);
+                sb.push_str("] ");
+                sb.push_str(LoadedMods[Fns[i].module_id].path);
+                sb.push_str(":");
+                sb.push_u64(fn_line_of(i));
+                sb.push_str("  ");
+                sb.push_str(fn_sig_str(i));
+                sb.push_str("\n");
+            }
+            i += 1;
+        }
+    }
+    sb.as_str()
+}
+
+// ============================================================================
+// 3. SLICE (`axiomc slice <file.ax> <symbol> [--json]`)
+// ============================================================================
+
+pub fn tool_slice(path: str, symbol: str, json_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+{
+    load_and_parse(path);
+    let cc = concrete_count();
+    let target = find_fn_by_name(symbol);
+    if target >= cc {
+        if json_mode {
+            return "{\"error\":\"symbol not found\"}\n";
+        }
+        return "error: symbol not found\n";
+    }
+
+    // Transitive callee closure
+    let mut keep: Vec<u64> = [];
+    let mut i: u64 = 0;
+    while i < cc {
+        keep.push(0);
+        i += 1;
+    }
+    keep[target] = 1;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut fi: u64 = 0;
+        while fi < cc {
+            if keep[fi] == 1 {
+                let mut callee: u64 = 0;
+                while callee < cc {
+                    if keep[callee] == 0 {
+                        let cnt = Fns[callee].name_tok;
+                        let cname = State[0].text.slice(Tokens[cnt].start, Tokens[cnt].start + Tokens[cnt].len);
+                        if fn_calls_target(fi, cname) {
+                            keep[callee] = 1;
+                            changed = true;
+                        }
+                    }
+                    callee += 1;
+                }
+            }
+            fi += 1;
+        }
+    }
+
+    let mut sb = StrBuf.with_capacity(4096);
+    if json_mode {
+        sb.push_str("{\"symbol\":\"");
+        sb.push_str(json_escape(symbol));
+        sb.push_str("\",\"slice\":[");
+        let mut first = true;
+        i = 0;
+        while i < cc {
+            if keep[i] == 1 {
+                if !first {
+                    sb.push_str(",");
+                }
+                first = false;
+                sb.push_str("{\"file\":\"");
+                sb.push_str(json_escape(LoadedMods[Fns[i].module_id].path));
+                sb.push_str("\",\"line\":");
+                sb.push_u64(fn_line_of(i));
+                sb.push_str(",\"source\":\"");
+                sb.push_str(json_escape(fn_source_slice(i)));
+                sb.push_str("\"}");
+            }
+            i += 1;
+        }
+        sb.push_str("]}\n");
+    } else {
+        sb.push_str("=== Dependency Slice: ");
+        sb.push_str(symbol);
+        sb.push_str(" ===\n");
+        i = 0;
+        while i < cc {
+            if keep[i] == 1 {
+                sb.push_str("\n// ");
+                sb.push_str(LoadedMods[Fns[i].module_id].path);
+                sb.push_str(":");
+                sb.push_u64(fn_line_of(i));
+                sb.push_str("\n");
+                sb.push_str(fn_source_slice(i));
+                sb.push_str("\n");
+            }
+            i += 1;
+        }
+    }
+    sb.as_str()
+}
+
+// ============================================================================
+// 4. FMT (`axiomc fmt <file.ax> [--write]`)
+// ============================================================================
+
+pub fn tool_fmt_str(src: str) -> str {
+    let mut sb = StrBuf.with_capacity(src.len() + 64);
+    let total = src.len();
+    let mut pos: u64 = 0;
+    let mut depth: u64 = 0;
+    while pos < total {
+        let nl = src.find_byte(10, pos).unwrap_or(total);
+        let mut s = pos;
+        while s < nl && (src.byte_at_or(s, 0) == 32 || src.byte_at_or(s, 0) == 9) {
+            s += 1;
+        }
+        let mut e = nl;
+        while e > s && (src.byte_at_or(e - 1, 0) == 32 || src.byte_at_or(e - 1, 0) == 9 || src.byte_at_or(e - 1, 0) == 13) {
+            e -= 1;
+        }
+        if s == e {
+            if nl < total {
+                sb.push_byte(10);
+            }
+            pos = nl + 1;
+            continue;
+        }
+        // Count leading `}` to dedent this line
+        let mut lead_close: u64 = 0;
+        if src.byte_at_or(s, 0) == 125 {
+            lead_close = 1;
+        }
+        let mut indent = depth;
+        if lead_close > 0 && indent > 0 {
+            indent -= 1;
+        }
+        let mut k: u64 = 0;
+        while k < indent {
+            sb.push_str("    ");
+            k += 1;
+        }
+        sb.push_slice(src, s, e);
+        if nl < total {
+            sb.push_byte(10);
+        }
+        // Update brace depth outside string literals and `//` comments
+        let mut i = s;
+        let mut in_str = false;
+        while i < e {
+            let b = src.byte_at_or(i, 0);
+            if in_str {
+                if b == 92 && i + 1 < e {
+                    i += 1;
+                } else if b == 34 {
+                    in_str = false;
+                }
+            } else {
+                if b == 47 && i + 1 < e && src.byte_at_or(i + 1, 0) == 47 {
+                    break;
+                }
+                if b == 34 {
+                    in_str = true;
+                } else if b == 123 {
+                    depth += 1;
+                } else if b == 125 && depth > 0 {
+                    depth -= 1;
+                }
+            }
+            i += 1;
+        }
+        pos = nl + 1;
+    }
+    sb.as_str()
+}
+
+// ============================================================================
+// 5. FIX --SYNTAX (`axiomc fix <file.ax|dir> --syntax [--write] [--json]`)
+// ============================================================================
+
+fn fix_replace_all(src: str, pat: str, rep: str) -> str {
+    let n = src.len();
+    let pn = pat.len();
+    if pn == 0 || n < pn {
+        return src;
+    }
+    let mut sb = StrBuf.with_capacity(n + 32);
+    let mut i: u64 = 0;
+    let mut in_str = false;
+    while i < n {
+        let b = src.byte_at_or(i, 0);
+        if in_str {
+            sb.push_byte(b);
+            if b == 92 && i + 1 < n {
+                i += 1;
+                sb.push_byte(src.byte_at_or(i, 0));
+            } else if b == 34 {
+                in_str = false;
+            }
+            i += 1;
+        } else if b == 34 {
+            in_str = true;
+            sb.push_byte(b);
+            i += 1;
+        } else if i + pn <= n && src.slice_eq(i, i + pn, pat) {
+            sb.push_str(rep);
+            i += pn;
+        } else {
+            sb.push_byte(b);
+            i += 1;
+        }
+    }
+    sb.as_str()
+}
+
+pub fn tool_fix_syntax(path: str, write_back: bool, json_mode: bool) -> str
+    uses { Io, Ffi }
+{
+    let listing = sys_list_ax(path);
+    let total = listing.len();
+    let mut pos: u64 = 0;
+    let mut files_scanned: u64 = 0;
+    let mut files_changed: u64 = 0;
+    let mut report = StrBuf.with_capacity(512);
+    if json_mode {
+        report.push_str("{\"changed_files\":[");
+    }
+    while pos < total {
+        let nl = listing.find_byte(10, pos).unwrap_or(total);
+        if nl > pos {
+            let fp = listing.slice(pos, nl);
+            let orig_opt = Io.read_file(fp);
+            if orig_opt.is_some() {
+                files_scanned += 1;
+                let orig = orig_opt.unwrap_or("");
+                let mut cur = fix_replace_all(orig, "Vec<u64>.new()", "[]");
+                cur = fix_replace_all(cur, "Vec<u8>.new()", "[]");
+                cur = fix_replace_all(cur, "Vec.new()", "[]");
+                if cur != orig {
+                    if write_back {
+                        let _ok = sys_write_file(fp, cur);
+                    }
+                    if json_mode {
+                        if files_changed > 0 {
+                            report.push_str(",");
+                        }
+                        report.push_str("\"");
+                        report.push_str(json_escape(fp));
+                        report.push_str("\"");
+                    } else {
+                        report.push_str("  fixed: ");
+                        report.push_str(fp);
+                        report.push_str("\n");
+                    }
+                    files_changed += 1;
+                }
+            }
+        }
+        pos = nl + 1;
+    }
+    if json_mode {
+        report.push_str("],\"scanned\":");
+        report.push_u64(files_scanned);
+        report.push_str(",\"changed\":");
+        report.push_u64(files_changed);
+        report.push_str("}\n");
+    } else {
+        let mut hdr = StrBuf.with_capacity(128);
+        hdr.push_str("[axiomc fix --syntax] scanned ");
+        hdr.push_u64(files_scanned);
+        hdr.push_str(" file(s), ");
+        hdr.push_u64(files_changed);
+        hdr.push_str(" changed\n");
+        hdr.push_str(report.as_str());
+        return hdr.as_str();
+    }
+    report.as_str()
+}
+
+// ============================================================================
+// 6. MCP STDIO SERVER (`axiomc mcp` — Pure-Axiom JSON-RPC 2.0)
+// ============================================================================
+
+fn json_find_key(req: str, key: str) -> u64 {
+    let mut pat = StrBuf.with_capacity(key.len() + 4);
+    pat.push_byte(34);
+    pat.push_str(key);
+    pat.push_byte(34);
+    let needle = pat.as_str();
+    let n = req.len();
+    let nl = needle.len();
+    let mut i: u64 = 0;
+    while i + nl < n {
+        if req.slice_eq(i, i + nl, needle) {
+            let mut j = i + nl;
+            while j < n && (req.byte_at_or(j, 0) == 32 || req.byte_at_or(j, 0) == 9) {
+                j += 1;
+            }
+            if j < n && req.byte_at_or(j, 0) == 58 {
+                j += 1;
+                while j < n && (req.byte_at_or(j, 0) == 32 || req.byte_at_or(j, 0) == 9) {
+                    j += 1;
+                }
+                return j;
+            }
+        }
+        i += 1;
+    }
+    n
+}
+
+fn json_get_str(req: str, key: str) -> str {
+    let n = req.len();
+    let start = json_find_key(req, key);
+    if start >= n || req.byte_at_or(start, 0) != 34 {
+        return "";
+    }
+    let mut sb = StrBuf.with_capacity(64);
+    let mut i = start + 1;
+    while i < n {
+        let b = req.byte_at_or(i, 0);
+        if b == 34 {
+            break;
+        }
+        if b == 92 && i + 1 < n {
+            i += 1;
+            let nb = req.byte_at_or(i, 0);
+            if nb == 110 { sb.push_byte(10); }
+            else if nb == 116 { sb.push_byte(9); }
+            else if nb == 114 { sb.push_byte(13); }
+            else { sb.push_byte(nb); }
+        } else {
+            sb.push_byte(b);
+        }
+        i += 1;
+    }
+    sb.as_str()
+}
+
+fn json_get_raw_id(req: str) -> str {
+    let n = req.len();
+    let start = json_find_key(req, "id");
+    if start >= n {
+        return "null";
+    }
+    if req.byte_at_or(start, 0) == 34 {
+        let mut i = start + 1;
+        while i < n && req.byte_at_or(i, 0) != 34 {
+            if req.byte_at_or(i, 0) == 92 {
+                i += 1;
+            }
+            i += 1;
+        }
+        if i < n {
+            return req.slice(start, i + 1);
+        }
+    }
+    let mut e = start;
+    while e < n {
+        let b = req.byte_at_or(e, 0);
+        if b == 44 || b == 125 || b == 32 || b == 10 || b == 13 {
+            break;
+        }
+        e += 1;
+    }
+    req.slice(start, e)
+}
+
+fn mcp_send_text_result(id_raw: str, text: str)
+    uses { Ffi }
+{
+    let mut sb = StrBuf.with_capacity(text.len() + 128);
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+    sb.push_str(id_raw);
+    sb.push_str(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"");
+    sb.push_str(json_escape(text));
+    sb.push_str("\"}]}}\n");
+    sys_stdout(sb.as_str());
+}
+
+pub fn tool_mcp_serve()
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+{
+    let mut running = true;
+    while running {
+        let line = sys_read_line();
+        if line.len() == 0 {
+            running = false;
+            continue;
+        }
+        let method = json_get_str(line, "method");
+        let id_raw = json_get_raw_id(line);
+        if method == "initialize" {
+            let mut sb = StrBuf.with_capacity(256);
+            sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+            sb.push_str(id_raw);
+            sb.push_str(",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"axiomc-self\",\"version\":\"0.1.0\"}}}\n");
+            sys_stdout(sb.as_str());
+        } else if method == "notifications/initialized" {
+            // Notification requires no response.
+        } else if method == "tools/list" {
+            let mut sb = StrBuf.with_capacity(512);
+            sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+            sb.push_str(id_raw);
+            sb.push_str(",\"result\":{\"tools\":[");
+            sb.push_str("{\"name\":\"axiom_repo_map\",\"description\":\"Map Axiom modules, tables, structs, enums and functions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
+            sb.push_str("{\"name\":\"axiom_context_pack\",\"description\":\"Extract focused function source and caller/callee neighborhood\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"focus\":{\"type\":\"string\"}},\"required\":[\"path\",\"focus\"]}},");
+            sb.push_str("{\"name\":\"axiom_slice\",\"description\":\"Extract transitive dependency slice for a function\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"}},\"required\":[\"path\",\"symbol\"]}},");
+            sb.push_str("{\"name\":\"axiom_fmt\",\"description\":\"Format an Axiom source file canonically\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
+            sb.push_str("{\"name\":\"axiom_check\",\"description\":\"Type/MVS/effect check and Z3-verify an Axiom workspace\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}");
+            sb.push_str("]}}\n");
+            sys_stdout(sb.as_str());
+        } else if method == "tools/call" {
+            let tname = json_get_str(line, "name");
+            let tpath = json_get_str(line, "path");
+            if tname == "axiom_repo_map" {
+                let res = tool_repo_map(tpath, true);
+                mcp_send_text_result(id_raw, res);
+            } else if tname == "axiom_context_pack" {
+                let focus = json_get_str(line, "focus");
+                let res = tool_context_pack(tpath, focus, 1, true);
+                mcp_send_text_result(id_raw, res);
+            } else if tname == "axiom_slice" {
+                let sym = json_get_str(line, "symbol");
+                let res = tool_slice(tpath, sym, true);
+                mcp_send_text_result(id_raw, res);
+            } else if tname == "axiom_fmt" {
+                let src = Io.read_file(tpath).unwrap_or("");
+                let res = tool_fmt_str(src);
+                mcp_send_text_result(id_raw, res);
+            } else if tname == "axiom_check" {
+                let mut logp = StrBuf.with_capacity(64);
+                logp.push_str("/tmp/ax_mcp_chk_");
+                logp.push_u64(sys_pid());
+                logp.push_str(".log");
+                let lp = logp.as_str();
+                let mut cmd = StrBuf.with_capacity(256);
+                cmd.push_str(sys_exe());
+                cmd.push_str(" check ");
+                cmd.push_str(tpath);
+                cmd.push_str(" > ");
+                cmd.push_str(lp);
+                cmd.push_str(" 2>&1");
+                let rc = sys_run(cmd.as_str());
+                let log_txt = Io.read_file(lp).unwrap_or("");
+                sys_remove(lp);
+                let mut out_sb = StrBuf.with_capacity(log_txt.len() + 64);
+                if rc == 0 {
+                    out_sb.push_str("{\"status\":\"OK\",\"output\":\"");
+                } else {
+                    out_sb.push_str("{\"status\":\"FAILED\",\"output\":\"");
+                }
+                out_sb.push_str(json_escape(log_txt));
+                out_sb.push_str("\"}");
+                mcp_send_text_result(id_raw, out_sb.as_str());
+            } else {
+                mcp_send_text_result(id_raw, "{\"error\":\"unknown tool\"}");
+            }
+        } else if id_raw != "null" {
+            let mut sb = StrBuf.with_capacity(128);
+            sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+            sb.push_str(id_raw);
+            sb.push_str(",\"error\":{\"code\":-32601,\"message\":\"method not found\"}}\n");
+            sys_stdout(sb.as_str());
+        }
+    }
+}

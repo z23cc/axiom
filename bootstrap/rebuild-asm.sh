@@ -5,7 +5,7 @@
 #
 # Supported hosts:
 #   - Darwin-arm64 (Apple Silicon): `--obj-arm64` (direct in-memory AArch64 Mach-O `.o`)
-#   - Linux-x86_64:                 `--asm-x86_64` (System V AMD64 ELF64 assembly)
+#   - Linux-x86_64:                 `--obj-x86_64` (direct in-memory x86_64 ELF64 `.o`)
 set -eu
 cd "$(dirname "$0")/.."
 host="$(uname -s)-$(uname -m)"
@@ -16,12 +16,12 @@ case "$host" in
         need_tools="z3 clang cc"
         ;;
     Linux-x86_64)
-        mode="--asm-x86_64"
-        ext="s"
-        need_tools="z3 clang as cc"
+        mode="--obj-x86_64"
+        ext="o"
+        need_tools="z3 clang cc"
         ;;
     *)
-        echo "Supported hosts: Darwin-arm64 (--obj-arm64) and Linux-x86_64 (--asm-x86_64); got $host" >&2
+        echo "Supported hosts: Darwin-arm64 (--obj-arm64) and Linux-x86_64 (--obj-x86_64); got $host" >&2
         exit 1
         ;;
 esac
@@ -66,9 +66,8 @@ link_stage() {
             cc "$1" "$work/axiom_core.o" "$work/ax_bytes_hw.o" -Wl,-dead_strip -o "$2"
             ;;
         Linux-x86_64)
-            # ZERO LLVM: assemble System V AMD64 `.s` and link!
-            as "$1" -o "$1.o"
-            cc "$1.o" "$work/axiom_core.o" "$work/ax_bytes_hw.o" -Wl,--gc-sections -pthread -lm -o "$2"
+            # ZERO LLVM, ZERO `/usr/bin/as`: direct ELF64 .o straight to system linker!
+            cc "$1" "$work/axiom_core.o" "$work/ax_bytes_hw.o" -Wl,--gc-sections -pthread -lm -o "$2"
             ;;
     esac
 }

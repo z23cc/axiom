@@ -37,8 +37,18 @@ jobs:
         run: |
           brew install z3
           clang --version
-      - name: Rebuild and test without Rust
+      - name: Rebuild and test without Rust (LLVM IR seed parity)
         run: sh bootstrap/rebuild.sh
+      - name: Native zero-LLVM zero-as fixed-point self-hosting (--obj-arm64 / --obj-x86_64)
+        run: |
+          sh bootstrap/rebuild-asm.sh
+          ./bootstrap/axiomc check examples/ledger/edge.ax
+          ./bootstrap/axiomc run examples/ledger/edge.ax
+          ./bootstrap/axiomc repo-map examples/ledger --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert len(d["files"]) >= 1'
+          ./bootstrap/axiomc context-pack examples/bootstrap/bootstrap_target.ax --focus main --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["focus"] == "main"'
+          ./bootstrap/axiomc slice examples/bootstrap/bootstrap_target.ax main --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert len(d["slice"]) >= 4'
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' | ./bootstrap/axiomc mcp | python3 -c 'import sys,json; ls=[json.loads(l) for l in sys.stdin if l.strip()]; assert len(ls)==2 and ls[0]["id"]==1 and ls[1]["id"]==2'
+          ./bootstrap/axiomc self-host
 
   native-packages-linux:
     runs-on: ubuntu-latest

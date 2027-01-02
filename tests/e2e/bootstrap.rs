@@ -1036,6 +1036,80 @@ fn stage2_arm64_obj_self_hosting_bootstrap_converges_bit_for_bit() {
             "{src}: expected `{expected}`, got:\n{out}"
         );
     }
+
+    // Verify pure-Axiom single-binary developer & AI agent tools (repo-map, context-pack, slice, fmt, fix, mcp)!
+    let rmap = Command::new(&stage2_bin)
+        .args(["repo-map", "examples/pure_core.ax", "--json"])
+        .output()
+        .expect("stage2 repo-map");
+    assert!(rmap.status.success());
+    let rmap_json: serde_json::Value =
+        serde_json::from_slice(&rmap.stdout).expect("valid repo-map JSON");
+    assert_eq!(rmap_json["files"].as_array().map(|a| a.len()), Some(1));
+
+    let cpack = Command::new(&stage2_bin)
+        .args([
+            "context-pack",
+            "examples/bootstrap/bootstrap_target.ax",
+            "--focus",
+            "main",
+            "--json",
+        ])
+        .output()
+        .expect("stage2 context-pack");
+    assert!(cpack.status.success());
+    let cpack_json: serde_json::Value =
+        serde_json::from_slice(&cpack.stdout).expect("valid context-pack JSON");
+    assert_eq!(cpack_json["focus"], "main");
+    assert!(
+        cpack_json["neighbors"]
+            .as_array()
+            .is_some_and(|a| a.len() >= 3)
+    );
+
+    let sl = Command::new(&stage2_bin)
+        .args([
+            "slice",
+            "examples/bootstrap/bootstrap_target.ax",
+            "main",
+            "--json",
+        ])
+        .output()
+        .expect("stage2 slice");
+    assert!(sl.status.success());
+    let sl_json: serde_json::Value = serde_json::from_slice(&sl.stdout).expect("valid slice JSON");
+    assert!(sl_json["slice"].as_array().is_some_and(|a| a.len() >= 4));
+
+    let mut mcp_child = Command::new(&stage2_bin)
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn stage2 mcp");
+    {
+        use std::io::Write;
+        let stdin = mcp_child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}"
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}}"
+        )
+        .unwrap();
+    }
+    let mcp_out = mcp_child.wait_with_output().expect("mcp output");
+    assert!(mcp_out.status.success());
+    let mcp_lines: Vec<serde_json::Value> = String::from_utf8_lossy(&mcp_out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid MCP JSON-RPC line"))
+        .collect();
+    assert_eq!(mcp_lines.len(), 2);
+    assert_eq!(mcp_lines[0]["id"], 1);
+    assert_eq!(mcp_lines[1]["id"], 2);
 }
 
 #[test]
@@ -1110,20 +1184,46 @@ fn stage2_x86_64_asm_self_hosting_backend_converges_and_assembles() {
         assert!(elf.len() > 200_000 && &elf[0..4] == b"\x7fELF" && elf[4] == 2 && elf[18] == 62);
     }
 
-    // On Linux x86_64, link & execute Stage-2 natively to prove bit-for-bit x86_64 fixed point!
+    // Also emit Linux x86_64 ELF64 `.o` directly in pure Axiom (`--obj-x86_64`, ZERO LLVM, ZERO `as`!).
+    let direct_o = tmp.join("axiom_x64_direct.o");
+    let obj_gen = Command::new(&stage1_bin)
+        .args([
+            "--obj-x86_64",
+            self_path.to_str().unwrap(),
+            direct_o.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run stage1 --obj-x86_64");
+    assert!(
+        obj_gen.status.success(),
+        "Stage-1 --obj-x86_64 failed:\n{}{}",
+        String::from_utf8_lossy(&obj_gen.stdout),
+        String::from_utf8_lossy(&obj_gen.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&obj_gen.stdout).contains("[axiomc-self] X86_64 OBJ OK"),
+        "unexpected --obj-x86_64 stdout: {}",
+        String::from_utf8_lossy(&obj_gen.stdout)
+    );
+    let direct_elf = std::fs::read(&direct_o).expect("read direct x86_64 ELF64 .o");
+    assert!(
+        direct_elf.len() > 500_000
+            && &direct_elf[0..4] == b"\x7fELF"
+            && direct_elf[4] == 2
+            && direct_elf[16] == 1
+            && direct_elf[18] == 62,
+        "invalid direct ELF64 relocatable header"
+    );
+
+    // On Linux x86_64, link our direct `.o` with ZERO `as` & execute Stage-2 to prove bit-for-bit fixed point!
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         let stage2_bin = tmp.join("axiom_x64_stage2");
-        let linux_s2 = tmp.join("axiom_x64_linux_s2.s");
-        let as_res = Command::new("as")
-            .args([linux_s1.to_str().unwrap(), "-o", linux_o.to_str().unwrap()])
-            .output()
-            .expect("as linux x86_64");
-        assert!(as_res.status.success());
+        let direct_o3 = tmp.join("axiom_x64_direct_s3.o");
         let rt_archive = axiom_rt::archive::cached_runtime_archive_path().expect("runtime archive");
         let cc_res = Command::new("cc")
             .args([
-                linux_o.to_str().unwrap(),
+                direct_o.to_str().unwrap(),
                 rt_archive.to_str().unwrap(),
                 "-Wl,--gc-sections",
                 "-pthread",
@@ -1132,21 +1232,25 @@ fn stage2_x86_64_asm_self_hosting_backend_converges_and_assembles() {
                 stage2_bin.to_str().unwrap(),
             ])
             .output()
-            .expect("link linux x86_64 stage2");
-        assert!(cc_res.status.success());
+            .expect("link linux x86_64 direct stage2");
+        assert!(
+            cc_res.status.success(),
+            "cc failed on direct ELF64 .o:\n{}",
+            String::from_utf8_lossy(&cc_res.stderr)
+        );
         let s2 = Command::new(&stage2_bin)
             .args([
-                "--asm-x86_64",
+                "--obj-x86_64",
                 self_path.to_str().unwrap(),
-                linux_s2.to_str().unwrap(),
+                direct_o3.to_str().unwrap(),
             ])
             .output()
-            .expect("run linux x86_64 stage2");
+            .expect("run linux x86_64 stage2 --obj-x86_64");
         assert!(s2.status.success());
-        let bytes2 = std::fs::read(&linux_s2).expect("read stage3 linux asm");
+        let bytes3 = std::fs::read(&direct_o3).expect("read stage3 direct x86_64 .o");
         assert_eq!(
-            linux_asm, bytes2,
-            "Linux x86_64 assembly fixed point mismatch!"
+            direct_elf, bytes3,
+            "Linux x86_64 direct ELF64 .o fixed-point mismatch!"
         );
     }
 

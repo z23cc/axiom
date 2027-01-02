@@ -136,28 +136,34 @@ pub fn item_kind(decl: u64) -> u64
 pub fn item_in(mi: u64, tok: u64) -> u64
     uses { State, LoadedMods, Tokens }
 {
-    let mut decl = LoadedMods[mi].items;
-    if !is_qualified(tok) {
-        let h = Tokens[tok].hash;
-        let len = Tokens[tok].len;
-        let start = Tokens[tok].start;
-        let end = start + len;
-        let text = State[0].text;
-        while decl != 0 {
-            if Tokens[decl].hash == h && Tokens[decl].len == len {
-                let ds = Tokens[decl].start;
-                if ds == start || text.slices_eq(start, end, ds, ds + len) {
-                    return decl;
-                }
-            }
-            decl = Tokens[decl].next_item;
-        }
+    let ntoks = Tokens.len();
+    if ntoks == 0 {
         return 0;
     }
-    while decl != 0 && !same_name(tok, decl) {
+    let text = State[0].text;
+    let mut start = Tokens[tok].start;
+    let end = start + Tokens[tok].len;
+    let mut h = Tokens[tok].hash;
+    if is_qualified(tok) {
+        start = end;
+        while is_ident_cont_byte(text.byte_at_or(start - 1, 0)) {
+            start -= 1;
+        }
+        h = hash_ident(text, start, end);
+    }
+    let len = end - start;
+    let slot = (mi *% 131 +% h) % ntoks;
+    let mut decl = Tokens[slot].bucket_head;
+    while decl != 0 {
+        if Tokens[decl].module_id == mi && Tokens[decl].hash == h && Tokens[decl].len == len {
+            let ds = Tokens[decl].start;
+            if ds == start || text.slices_eq(start, end, ds, ds + len) {
+                return decl;
+            }
+        }
         decl = Tokens[decl].next_item;
     }
-    decl
+    0
 }
 
 // Enters the items of all modules before the parser resolves a name. The parser
@@ -191,8 +197,9 @@ pub fn index_names()
                 }
                 other += 1;
             }
-            Tokens[decl].next_item = LoadedMods[mi].items;
-            LoadedMods[mi].items = decl;
+            let slot = (mi *% 131 +% Tokens[decl].hash) % Tokens.len();
+            Tokens[decl].next_item = Tokens[slot].bucket_head;
+            Tokens[slot].bucket_head = decl;
             if k == 12 {
                 tables += 1;
                 Tokens[decl].item = tables;

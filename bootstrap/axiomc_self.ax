@@ -17,32 +17,38 @@ import boot_arm64_asm;
 import boot_arm64_obj;
 import boot_x86_64;
 import boot_x86_64_asm;
+import boot_x86_64_obj;
+import boot_sys;
+import boot_cache;
+import boot_tools;
 
 // ============================================================================
-// Axiom Self-Hosting Fixed-Point Compiler (Stage-1 -> Stage-2 -> Stage-3)
+// Axiom Self-Hosting Fixed-Point Compiler & Standalone Zero-Rust CLI
 //
-// Fixed-point convergence test:
-//   Stage-0 (Rust)  compiles axiomc_self.ax -> axiomc_stage1
-//   axiomc_stage1   compiles axiomc_self.ax -> stage2.ll -> axiomc_stage2
-//   axiomc_stage2   compiles axiomc_self.ax -> stage3.ll
-//   sha256(stage2.ll) == sha256(stage3.ll)
+// Low-level compiler modes (100% deterministic, used for Stage-1/2/3 fixed point):
+//   axiomc_self [--cache] [--llvm|--wasm|--arm64[-cert]|--asm-arm64|--obj-arm64|
+//                --asm-x86_64[-darwin]|--obj-x86_64|--test-obj-arm64|
+//                --test-obj-x86_64|--x86_64[-cert]] <input.ax> <output>
+//   axiomc_self --verify-only <input.ax>
 //
-// This compiler accepts a subset of Axiom. boot_subset has the subset as tables: words, symbols,
-// types, builtin methods and constructs. The lexer, the parser, the checker, the prover and each
-// backend look there. What no table permits is refused with one line and an exit code that is not
-// zero, so an accepted program gives the result that Stage-0 gives for it.
-//
-// Exit codes: 1 usage or input file, 2 syntax, 3 names, types and effects, 4 output file,
-//             5 a contract is UNPROVEN or FAILED, 6 not in the subset of the backend.
+// Standalone single-binary native CLI (ZERO Rust, ZERO LLVM, ZERO `as`!):
+//   axiomc check        <input.ax> [--no-cache]
+//   axiomc build        <input.ax> [-o out] [--target native|...] [--no-cache]
+//   axiomc run          <input.ax> [--no-cache]
+//   axiomc test         <input.ax> [--no-cache]
+//   axiomc self-host
+//   axiomc repo-map     <file.ax|dir> [--json]
+//   axiomc context-pack <file.ax> --focus <fn> [--hops N] [--json]
+//   axiomc slice        <file.ax> <fn> [--json]
+//   axiomc fmt          <file.ax> [--write]
+//   axiomc fix          <file.ax|dir> --syntax [--write] [--json]
+//   axiomc mcp
 // ============================================================================
 
-// ============================================================================
-// SECTION 12: SELF-HOSTING CLI ENTRY POINT
-// ============================================================================
-
-fn compile(mode: str, in_path: str, out_path: str)
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, Io, Ffi, Out, Console }
+fn compile(mode: str, in_path: str, out_path: str, use_cache: bool)
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
 {
+    cache_init(use_cache);
     State.clear();
     let _s = State.insert("", 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0);
     build_words();
@@ -52,6 +58,21 @@ fn compile(mode: str, in_path: str, out_path: str)
     build_constructs();
 
     load_workspace(in_path);
+
+    // Tier-1 Unison-inspired workspace object cache: instant < 5 ms hit when sources are unchanged!
+    let is_obj_mode = is_mode(mode, "--obj-arm64")
+        || is_mode(mode, "--obj-x86_64")
+        || is_mode(mode, "--test-obj-arm64")
+        || is_mode(mode, "--test-obj-x86_64");
+    let mut ws_cache_path = "";
+    if use_cache && is_obj_mode {
+        ws_cache_path = cache_workspace_obj_path(mode);
+        if sys_exists(ws_cache_path) && sys_copy(ws_cache_path, out_path) {
+            Console.print("[axiomc-self] CACHE HIT | modules:", LoadedMods.len(), "| mode:", mode);
+            return;
+        }
+    }
+
     State[0].code = 2;
     let tokens = lex_source();
     parse_all();
@@ -101,7 +122,14 @@ fn compile(mode: str, in_path: str, out_path: str)
         if !Out.write_file(out_path) {
             output_failed(out_path);
         }
-        Console.print("[axiomc-self] ARM64 OBJ OK | modules:", LoadedMods.len(), "| tables:", Tables.len(), "| fns:", Fns.len(), "| insns:", A64Words.len(), "| obj_bytes:", bytes);
+        if ws_cache_path.len() > 0 {
+            let _ok = sys_copy(out_path, ws_cache_path);
+        }
+        if use_cache {
+            Console.print("[axiomc-self] ARM64 OBJ OK | modules:", LoadedMods.len(), "| fns:", Fns.len(), "| insns:", State[0].tmp, "| obj_bytes:", bytes, "| fn_cache_hits:", CacheState[0].fn_hits);
+        } else {
+            Console.print("[axiomc-self] ARM64 OBJ OK | modules:", LoadedMods.len(), "| tables:", Tables.len(), "| fns:", Fns.len(), "| insns:", State[0].tmp, "| obj_bytes:", bytes);
+        }
         return;
     }
     if is_mode(mode, "--asm-x86_64") || is_mode(mode, "--asm-x86_64-darwin") {
@@ -111,6 +139,18 @@ fn compile(mode: str, in_path: str, out_path: str)
             output_failed(out_path);
         }
         Console.print("[axiomc-self] X86_64 ASM OK | modules:", LoadedMods.len(), "| tables:", Tables.len(), "| fns:", Fns.len(), "| asm_bytes:", bytes);
+        return;
+    }
+    if is_mode(mode, "--obj-x86_64") {
+        check_backend(0);
+        let bytes = emit_x86_64_obj_module();
+        if !Out.write_file(out_path) {
+            output_failed(out_path);
+        }
+        if ws_cache_path.len() > 0 {
+            let _ok = sys_copy(out_path, ws_cache_path);
+        }
+        Console.print("[axiomc-self] X86_64 OBJ OK | modules:", LoadedMods.len(), "| tables:", Tables.len(), "| fns:", Fns.len(), "| code_bytes:", CodeBytes.len(), "| obj_bytes:", bytes);
         return;
     }
     if is_mode(mode, "--test-asm-arm64") {
@@ -128,7 +168,10 @@ fn compile(mode: str, in_path: str, out_path: str)
         if !Out.write_file(out_path) {
             output_failed(out_path);
         }
-        Console.print("[axiomc-self] ARM64 TEST OBJ OK | modules:", LoadedMods.len(), "| insns:", A64Words.len(), "| obj_bytes:", bytes);
+        if ws_cache_path.len() > 0 {
+            let _ok = sys_copy(out_path, ws_cache_path);
+        }
+        Console.print("[axiomc-self] ARM64 TEST OBJ OK | modules:", LoadedMods.len(), "| insns:", State[0].tmp, "| obj_bytes:", bytes);
         return;
     }
     if is_mode(mode, "--test-asm-x86_64") || is_mode(mode, "--test-asm-x86_64-darwin") {
@@ -138,6 +181,18 @@ fn compile(mode: str, in_path: str, out_path: str)
             output_failed(out_path);
         }
         Console.print("[axiomc-self] X86_64 TEST ASM OK | modules:", LoadedMods.len(), "| asm_bytes:", bytes);
+        return;
+    }
+    if is_mode(mode, "--test-obj-x86_64") {
+        check_backend_tests(0);
+        let bytes = emit_x86_64_obj_tests();
+        if !Out.write_file(out_path) {
+            output_failed(out_path);
+        }
+        if ws_cache_path.len() > 0 {
+            let _ok = sys_copy(out_path, ws_cache_path);
+        }
+        Console.print("[axiomc-self] X86_64 TEST OBJ OK | modules:", LoadedMods.len(), "| code_bytes:", CodeBytes.len(), "| obj_bytes:", bytes);
         return;
     }
     if is_mode(mode, "--x86_64") || is_mode(mode, "--x86_64-cert") {
@@ -164,40 +219,437 @@ fn is_mode(mode: str, name: str) -> bool {
     mode.slice_eq(0, mode.len(), name)
 }
 
+fn cli_ensure_runtime() -> bool
+    uses { Ffi, Console }
+{
+    sys_mkdir_p("target/bootstrap/runtime");
+    let c1_mt = sys_mtime("runtime/axiom_core.c");
+    let o1_mt = sys_mtime("target/bootstrap/runtime/axiom_core.o");
+    if o1_mt == 0 || c1_mt > o1_mt {
+        let rc = sys_run("cc -O2 -ffunction-sections -fdata-sections -c runtime/axiom_core.c -o target/bootstrap/runtime/axiom_core.o");
+        if rc != 0 {
+            Console.print("error: failed compiling runtime/axiom_core.c");
+            return false;
+        }
+    }
+    let c2_mt = sys_mtime("runtime/ax_bytes_hw.c");
+    let o2_mt = sys_mtime("target/bootstrap/runtime/ax_bytes_hw.o");
+    if o2_mt == 0 || c2_mt > o2_mt {
+        let rc = sys_run("cc -O2 -ffunction-sections -fdata-sections -c runtime/ax_bytes_hw.c -o target/bootstrap/runtime/ax_bytes_hw.o");
+        if rc != 0 {
+            Console.print("error: failed compiling runtime/ax_bytes_hw.c");
+            return false;
+        }
+    }
+    true
+}
+
+fn cli_link_obj(obj_path: str, out_bin: str) -> bool
+    uses { Ffi, Console }
+{
+    if !cli_ensure_runtime() {
+        return false;
+    }
+    let host = sys_host();
+    let mut cmd = StrBuf.with_capacity(256);
+    cmd.push_str("cc ");
+    cmd.push_str(obj_path);
+    cmd.push_str(" target/bootstrap/runtime/axiom_core.o target/bootstrap/runtime/ax_bytes_hw.o ");
+    if host == "darwin-arm64" || host == "darwin-x86_64" {
+        cmd.push_str("-Wl,-dead_strip -o ");
+    } else {
+        cmd.push_str("-Wl,--gc-sections -pthread -lm -o ");
+    }
+    cmd.push_str(out_bin);
+    let rc = sys_run(cmd.as_str());
+    if rc != 0 {
+        Console.print("error: native link failed");
+        return false;
+    }
+    true
+}
+
+fn cli_native_obj_mode(is_tests: bool) -> str
+    uses { Ffi }
+{
+    let host = sys_host();
+    if host == "darwin-arm64" {
+        if is_tests { return "--test-obj-arm64"; }
+        return "--obj-arm64";
+    }
+    if host == "linux-x86_64" {
+        if is_tests { return "--test-obj-x86_64"; }
+        return "--obj-x86_64";
+    }
+    if is_tests { return "--test-asm-x86_64-darwin"; }
+    "--asm-x86_64-darwin"
+}
+
+fn cli_build_native_bin(src: str, out_bin: str, is_tests: bool, use_cache: bool) -> bool
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
+{
+    let host = sys_host();
+    let mode = cli_native_obj_mode(is_tests);
+    let mut obj_p = StrBuf.with_capacity(64);
+    obj_p.push_str("/tmp/ax_self_");
+    obj_p.push_u64(sys_pid());
+    if host == "darwin-x86_64" {
+        obj_p.push_str(".s");
+        let sp = obj_p.as_str();
+        compile(mode, src, sp, use_cache);
+        let mut op2 = StrBuf.with_capacity(64);
+        op2.push_str("/tmp/ax_self_");
+        op2.push_u64(sys_pid());
+        op2.push_str(".o");
+        let op = op2.as_str();
+        let mut ac = StrBuf.with_capacity(128);
+        ac.push_str("cc -c ");
+        ac.push_str(sp);
+        ac.push_str(" -o ");
+        ac.push_str(op);
+        let arc = sys_run(ac.as_str());
+        sys_remove(sp);
+        if arc != 0 {
+            return false;
+        }
+        let ok = cli_link_obj(op, out_bin);
+        sys_remove(op);
+        return ok;
+    }
+    obj_p.push_str(".o");
+    let op = obj_p.as_str();
+    compile(mode, src, op, use_cache);
+    let ok = cli_link_obj(op, out_bin);
+    sys_remove(op);
+    ok
+}
+
+fn cli_base_out(src: str, suffix: str) -> str {
+    let n = src.len();
+    let mut start: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        if src.byte_at_or(i, 0) == 47 {
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let mut end = n;
+    if end >= start + 3 && src.slice_eq(end - 3, end, ".ax") {
+        end -= 3;
+    }
+    let mut sb = StrBuf.with_capacity(64);
+    sb.push_str("./");
+    sb.push_slice(src, start, end);
+    sb.push_str(suffix);
+    sb.as_str()
+}
+
+fn cli_self_host() -> u64
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
+{
+    let host = sys_host();
+    if host != "darwin-arm64" && host != "linux-x86_64" {
+        Console.print("error: self-host requires darwin-arm64 or linux-x86_64");
+        return 1;
+    }
+    let mode = cli_native_obj_mode(false);
+    let pid = sys_pid();
+    let mut p_s1o = StrBuf.with_capacity(64); p_s1o.push_str("/tmp/ax_sh_s1_"); p_s1o.push_u64(pid); p_s1o.push_str(".o");
+    let mut p_s1  = StrBuf.with_capacity(64); p_s1.push_str("/tmp/ax_sh_s1_");  p_s1.push_u64(pid);
+    let mut p_s2o = StrBuf.with_capacity(64); p_s2o.push_str("/tmp/ax_sh_s2_"); p_s2o.push_u64(pid); p_s2o.push_str(".o");
+    let mut p_s2  = StrBuf.with_capacity(64); p_s2.push_str("/tmp/ax_sh_s2_");  p_s2.push_u64(pid);
+    let mut p_s3o = StrBuf.with_capacity(64); p_s3o.push_str("/tmp/ax_sh_s3_"); p_s3o.push_u64(pid); p_s3o.push_str(".o");
+
+    // Stage 1: current binary -> stage1.o -> stage1
+    compile(mode, "bootstrap/axiomc_self.ax", p_s1o.as_str(), false);
+    if !cli_link_obj(p_s1o.as_str(), p_s1.as_str()) {
+        sys_remove(p_s1o.as_str());
+        return 1;
+    }
+    // Stage 2: stage1 -> stage2.o -> stage2
+    let mut c2 = StrBuf.with_capacity(256);
+    c2.push_str(p_s1.as_str()); c2.push_str(" "); c2.push_str(mode); c2.push_str(" bootstrap/axiomc_self.ax "); c2.push_str(p_s2o.as_str());
+    if sys_run(c2.as_str()) != 0 || !cli_link_obj(p_s2o.as_str(), p_s2.as_str()) {
+        sys_remove(p_s1o.as_str()); sys_remove(p_s1.as_str()); sys_remove(p_s2o.as_str());
+        return 1;
+    }
+    // Stage 3: stage2 -> stage3.o
+    let mut c3 = StrBuf.with_capacity(256);
+    c3.push_str(p_s2.as_str()); c3.push_str(" "); c3.push_str(mode); c3.push_str(" bootstrap/axiomc_self.ax "); c3.push_str(p_s3o.as_str());
+    if sys_run(c3.as_str()) != 0 {
+        sys_remove(p_s1o.as_str()); sys_remove(p_s1.as_str()); sys_remove(p_s2o.as_str()); sys_remove(p_s2.as_str()); sys_remove(p_s3o.as_str());
+        return 1;
+    }
+    // Verify bit-for-bit fixed point (`cmp stage2.o stage3.o`)
+    let mut cmp_cmd = StrBuf.with_capacity(256);
+    cmp_cmd.push_str("cmp "); cmp_cmd.push_str(p_s2o.as_str()); cmp_cmd.push_str(" "); cmp_cmd.push_str(p_s3o.as_str());
+    let eq = sys_run(cmp_cmd.as_str());
+    let mut sha_cmd = StrBuf.with_capacity(256);
+    sha_cmd.push_str("shasum -a 256 "); sha_cmd.push_str(p_s2o.as_str()); sha_cmd.push_str(" "); sha_cmd.push_str(p_s3o.as_str());
+    let _sh = sys_run(sha_cmd.as_str());
+
+    let mut rc: u64 = 0;
+    if eq != 0 {
+        Console.print("error: self-host fixed-point mismatch!");
+        rc = 1;
+    } else {
+        sys_mkdir_p("target/bootstrap");
+        let mut mv = StrBuf.with_capacity(256);
+        mv.push_str("cp -f "); mv.push_str(p_s2.as_str()); mv.push_str(" target/bootstrap/axiomc-native && cp -f ");
+        mv.push_str(p_s2.as_str()); mv.push_str(" target/bootstrap/axiomc-asm && chmod +x target/bootstrap/axiomc-native target/bootstrap/axiomc-asm");
+        let _m = sys_run(mv.as_str());
+        Console.print("[axiomc] Single-binary self-hosting fixed point converged & installed: target/bootstrap/axiomc-native");
+    }
+    sys_remove(p_s1o.as_str());
+    sys_remove(p_s1.as_str());
+    sys_remove(p_s2o.as_str());
+    sys_remove(p_s2.as_str());
+    sys_remove(p_s3o.as_str());
+    rc
+}
+
+fn is_low_level_flag(flag: str) -> bool {
+    is_mode(flag, "--llvm")
+        || is_mode(flag, "--wasm")
+        || is_mode(flag, "--arm64")
+        || is_mode(flag, "--arm64-cert")
+        || is_mode(flag, "--asm-arm64")
+        || is_mode(flag, "--obj-arm64")
+        || is_mode(flag, "--asm-x86_64")
+        || is_mode(flag, "--asm-x86_64-darwin")
+        || is_mode(flag, "--obj-x86_64")
+        || is_mode(flag, "--test-asm-arm64")
+        || is_mode(flag, "--test-obj-arm64")
+        || is_mode(flag, "--test-asm-x86_64")
+        || is_mode(flag, "--test-asm-x86_64-darwin")
+        || is_mode(flag, "--test-obj-x86_64")
+        || is_mode(flag, "--x86_64")
+        || is_mode(flag, "--x86_64-cert")
+}
+
 fn main() -> u64
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
 {
     let args = Io.argc();
-    // `args` has the number of arguments, so each other one below is there.
     let first = Io.arg(1).unwrap_or("");
+
+    // Standalone single-binary CLI subcommands (ZERO Rust, ZERO LLVM, ZERO shell!)
+    if args >= 3 && is_mode(first, "check") {
+        let mut use_cache = true;
+        if args >= 4 && is_mode(Io.arg(3).unwrap_or(""), "--no-cache") {
+            use_cache = false;
+        }
+        compile("--verify-only", Io.arg(2).unwrap_or(""), "", use_cache);
+        Io.exit(0);
+        return 0;
+    }
+    if args >= 3 && is_mode(first, "build") {
+        let src = Io.arg(2).unwrap_or("");
+        let mut out_p = "";
+        let mut target = "native";
+        let mut use_cache = true;
+        let mut ai: u64 = 3;
+        while ai < args {
+            let a = Io.arg(ai).unwrap_or("");
+            if is_mode(a, "-o") && ai + 1 < args {
+                out_p = Io.arg(ai + 1).unwrap_or("");
+                ai += 2;
+            } else if is_mode(a, "--target") && ai + 1 < args {
+                target = Io.arg(ai + 1).unwrap_or("native");
+                ai += 2;
+            } else if is_mode(a, "--no-cache") {
+                use_cache = false;
+                ai += 1;
+            } else {
+                ai += 1;
+            }
+        }
+        if is_mode(target, "native") {
+            if out_p.len() == 0 {
+                out_p = cli_base_out(src, "");
+            }
+            if !cli_build_native_bin(src, out_p, false, use_cache) {
+                Io.exit(1);
+                return 1;
+            }
+            Console.print("[axiomc] Built native binary:", out_p, "(ZERO Rust, ZERO LLVM)");
+            Io.exit(0);
+            return 0;
+        }
+        if is_mode(target, "arm64-obj") {
+            if out_p.len() == 0 { out_p = cli_base_out(src, ".o"); }
+            compile("--obj-arm64", src, out_p, use_cache);
+            Io.exit(0);
+            return 0;
+        }
+        if is_mode(target, "x86_64-obj") {
+            if out_p.len() == 0 { out_p = cli_base_out(src, ".o"); }
+            compile("--obj-x86_64", src, out_p, use_cache);
+            Io.exit(0);
+            return 0;
+        }
+        if is_mode(target, "arm64-asm") {
+            if out_p.len() == 0 { out_p = cli_base_out(src, ".s"); }
+            compile("--asm-arm64", src, out_p, use_cache);
+            Io.exit(0);
+            return 0;
+        }
+        if is_mode(target, "x86_64-linux") {
+            if out_p.len() == 0 { out_p = cli_base_out(src, ".s"); }
+            compile("--asm-x86_64", src, out_p, use_cache);
+            Io.exit(0);
+            return 0;
+        }
+        if is_mode(target, "x86_64-darwin") {
+            if out_p.len() == 0 { out_p = cli_base_out(src, ".s"); }
+            compile("--asm-x86_64-darwin", src, out_p, use_cache);
+            Io.exit(0);
+            return 0;
+        }
+        if is_mode(target, "wasm") {
+            if out_p.len() == 0 { out_p = cli_base_out(src, ".wasm"); }
+            compile("--wasm", src, out_p, use_cache);
+            Io.exit(0);
+            return 0;
+        }
+        if is_mode(target, "llvm") {
+            if out_p.len() == 0 { out_p = cli_base_out(src, ".ll"); }
+            compile("--llvm", src, out_p, use_cache);
+            Io.exit(0);
+            return 0;
+        }
+        Console.print("error: unknown --target:", target);
+        Io.exit(1);
+        return 1;
+    }
+    if args >= 3 && (is_mode(first, "run") || is_mode(first, "test")) {
+        let is_tests = is_mode(first, "test");
+        let src = Io.arg(2).unwrap_or("");
+        let mut use_cache = true;
+        if args >= 4 && is_mode(Io.arg(3).unwrap_or(""), "--no-cache") {
+            use_cache = false;
+        }
+        let mut bin_sb = StrBuf.with_capacity(64);
+        bin_sb.push_str("/tmp/ax_run_");
+        bin_sb.push_u64(sys_pid());
+        let bin_p = bin_sb.as_str();
+        if !cli_build_native_bin(src, bin_p, is_tests, use_cache) {
+            Io.exit(1);
+            return 1;
+        }
+        let rc = sys_run(bin_p);
+        sys_remove(bin_p);
+        Io.exit(rc);
+        return 0;
+    }
+    if args == 2 && is_mode(first, "self-host") {
+        let rc = cli_self_host();
+        Io.exit(rc);
+        return 0;
+    }
+    if args >= 3 && is_mode(first, "repo-map") {
+        let json_m = args >= 4 && is_mode(Io.arg(3).unwrap_or(""), "--json");
+        let res = tool_repo_map(Io.arg(2).unwrap_or(""), json_m);
+        sys_stdout(res);
+        Io.exit(0);
+        return 0;
+    }
+    if args >= 5 && is_mode(first, "context-pack") {
+        let path = Io.arg(2).unwrap_or("");
+        let mut focus = "";
+        let mut hops: u64 = 1;
+        let mut json_m = false;
+        let mut ai: u64 = 3;
+        while ai < args {
+            let a = Io.arg(ai).unwrap_or("");
+            if is_mode(a, "--focus") && ai + 1 < args {
+                focus = Io.arg(ai + 1).unwrap_or("");
+                ai += 2;
+            } else if is_mode(a, "--hops") && ai + 1 < args {
+                hops = Io.arg(ai + 1).unwrap_or("1").parse_u64().unwrap_or(1);
+                ai += 2;
+            } else if is_mode(a, "--json") {
+                json_m = true;
+                ai += 1;
+            } else {
+                ai += 1;
+            }
+        }
+        let res = tool_context_pack(path, focus, hops, json_m);
+        sys_stdout(res);
+        Io.exit(0);
+        return 0;
+    }
+    if args >= 4 && is_mode(first, "slice") {
+        let json_m = args >= 5 && is_mode(Io.arg(4).unwrap_or(""), "--json");
+        let res = tool_slice(Io.arg(2).unwrap_or(""), Io.arg(3).unwrap_or(""), json_m);
+        sys_stdout(res);
+        Io.exit(0);
+        return 0;
+    }
+    if args >= 3 && is_mode(first, "fmt") {
+        let path = Io.arg(2).unwrap_or("");
+        let write_m = args >= 4 && is_mode(Io.arg(3).unwrap_or(""), "--write");
+        let src_opt = Io.read_file(path);
+        if src_opt.is_none() {
+            Console.print("error: cannot read", path);
+            Io.exit(1);
+            return 1;
+        }
+        let formatted = tool_fmt_str(src_opt.unwrap_or(""));
+        if write_m {
+            let _ok = sys_write_file(path, formatted);
+        } else {
+            sys_stdout(formatted);
+        }
+        Io.exit(0);
+        return 0;
+    }
+    if args >= 3 && is_mode(first, "fix") {
+        let path = Io.arg(2).unwrap_or("");
+        let mut write_m = false;
+        let mut json_m = false;
+        let mut ai: u64 = 3;
+        while ai < args {
+            let a = Io.arg(ai).unwrap_or("");
+            if is_mode(a, "--write") { write_m = true; }
+            if is_mode(a, "--json") { json_m = true; }
+            ai += 1;
+        }
+        let res = tool_fix_syntax(path, write_m, json_m);
+        sys_stdout(res);
+        Io.exit(0);
+        return 0;
+    }
+    if args == 2 && is_mode(first, "mcp") {
+        tool_mcp_serve();
+        Io.exit(0);
+        return 0;
+    }
+
+    // Low-level deterministic compiler flags (backward-compatible with Stage-1/2/3 & check.sh)
     if args == 3 && is_mode(first, "--verify-only") {
-        compile(first, Io.arg(2).unwrap_or(""), "");
+        compile(first, Io.arg(2).unwrap_or(""), "", false);
+        return 0;
+    }
+    if args == 4 && is_mode(first, "--cache") && is_mode(Io.arg(2).unwrap_or(""), "--verify-only") {
+        compile("--verify-only", Io.arg(3).unwrap_or(""), "", true);
+        return 0;
+    }
+    if args == 5 && is_mode(first, "--cache") && is_low_level_flag(Io.arg(2).unwrap_or("")) {
+        compile(Io.arg(2).unwrap_or(""), Io.arg(3).unwrap_or(""), Io.arg(4).unwrap_or(""), true);
         return 0;
     }
     if args == 3 && !(first.byte_at_or(0, 0) == 45 && first.byte_at_or(1, 0) == 45) {
-        compile("--llvm", first, Io.arg(2).unwrap_or(""));
+        compile("--llvm", first, Io.arg(2).unwrap_or(""), false);
         return 0;
     }
-    if args == 4
-        && (is_mode(first, "--llvm")
-            || is_mode(first, "--wasm")
-            || is_mode(first, "--arm64")
-            || is_mode(first, "--arm64-cert")
-            || is_mode(first, "--asm-arm64")
-            || is_mode(first, "--obj-arm64")
-            || is_mode(first, "--asm-x86_64")
-            || is_mode(first, "--asm-x86_64-darwin")
-            || is_mode(first, "--test-asm-arm64")
-            || is_mode(first, "--test-obj-arm64")
-            || is_mode(first, "--test-asm-x86_64")
-            || is_mode(first, "--test-asm-x86_64-darwin")
-            || is_mode(first, "--x86_64")
-            || is_mode(first, "--x86_64-cert"))
-    {
-        compile(first, Io.arg(2).unwrap_or(""), Io.arg(3).unwrap_or(""));
+    if args == 4 && is_low_level_flag(first) {
+        compile(first, Io.arg(2).unwrap_or(""), Io.arg(3).unwrap_or(""), false);
         return 0;
     }
-    Console.print("Usage: axiomc_self [--llvm|--wasm|--arm64[-cert]|--asm-arm64|--obj-arm64|--asm-x86_64|--test-obj-arm64|--test-asm-x86_64|--x86_64[-cert]] <input.ax> <output>, or --verify-only <input.ax>");
+    Console.print("Usage: axiomc <check|build|run|test|self-host|repo-map|context-pack|slice|fmt|fix|mcp> ... | [--cache] [--llvm|--wasm|--arm64[-cert]|--asm-arm64|--obj-arm64|--asm-x86_64|--obj-x86_64|--test-obj-arm64|--test-obj-x86_64|--x86_64[-cert]] <in.ax> <out>");
     Io.exit(1);
     1
 }

@@ -20,41 +20,52 @@ target/bootstrap/axiomc examples/bootstrap/bootstrap_target.ax target/bootstrap/
 sh bootstrap/check.sh "$PWD/target/bootstrap/axiomc"
 ```
 
-### Native Self-Hosting Backends (`--obj-arm64`, `--asm-arm64`, `--asm-x86_64`) — Zero LLVM
+### Native Self-Hosting Backends (`--obj-arm64`, `--obj-x86_64`) — Zero Rust, Zero LLVM, Zero `as`
 
-The self-hosting compiler (`axiomc_self.ax`, 18 modules, 925 functions) supports
-full LLVM-subset parity (structs, nested fields, payload enums, `Result<T, E>`,
-`?`, exhaustive `match`, `mut self`, `Drop` resources, frameless pure-leaf
-functions, bulk SoA, native `test` blocks, and platform FFI) directly in native
-assembly and machine code with **zero LLVM IR on Stage-2 or Stage-3**:
+The self-hosting compiler (`axiomc_self.ax`, 22 modules, 1,006 functions) compiles
+the full LLVM subset directly into relocatable object files on **both** Apple
+Silicon and Linux x86_64 with **zero Rust, zero LLVM, and zero `/usr/bin/as`**
+on Stage-2 and Stage-3:
 
-- **Apple Silicon (`Darwin-arm64`) — `--obj-arm64` (Zero LLVM, Zero `/usr/bin/as`)**:
-  `boot_arm64_obj.ax` is a pure-Axiom two-pass in-memory AArch64 assembler and
-  Mach-O `MH_OBJECT` (`.o`) writer. Stage-2 emits a `~945 KB` `.o` (`~112,500`
-  instructions) directly in `~0.75s` user CPU and links straight with `cc` in
-  `~20 ms`, converging bit-for-bit (`stage2.o == stage3.o`).
-- **Apple Silicon (`Darwin-arm64`) — `--asm-arm64`**:
-  `boot_arm64_asm.ax` emits human-readable ARM64 assembly (`.s`) for `/usr/bin/as`.
-- **Linux x86_64 (`Linux-x86_64`) — `--asm-x86_64`** (and `--asm-x86_64-darwin`):
-  `boot_x86_64_asm.ax` emits System V AMD64 PIE `.intel_syntax noprefix` assembly
-  for ELF64 (or Darwin Mach-O x86_64 for Rosetta 2 verification), converging
-  bit-for-bit across architectures (`arm64 host == x86_64 host`).
-- **Native Test Runner (`--test-obj-arm64` / `--test-asm-x86_64`)**:
-  Compiles and executes all `test "..." { ... }` blocks natively with per-test
+- **Apple Silicon (`Darwin-arm64`) — `--obj-arm64` (`boot_arm64_obj.ax`)**:
+  Pure-Axiom two-pass in-memory AArch64 assembler, streaming machine-code
+  peephole optimizer (eliminating self-moves, push/pop stack pairs, frame
+  store-reload stalls, and fallthrough jumps), and Mach-O `MH_OBJECT` (`.o`)
+  writer. Compiles the full 1,006-function compiler in **`~295 ms`** cold (with
+  Z3 proofs) or **`~20 ms`** warm via the SHA-256 content-addressed cache
+  (`boot_cache.ax`), converging bit-for-bit (`stage2.o == stage3.o`).
+- **Linux x86_64 (`Linux-x86_64`) — `--obj-x86_64` (`boot_x86_64_obj.ax`)**:
+  Pure-Axiom two-pass in-memory System V AMD64 assembler and ELF64 `ET_REL`
+  (`.o`) writer (`.text`, `.rodata`, `.bss`, `.note.GNU-stack`, `.rela.text`,
+  `.symtab`). Verified instruction-for-instruction and relocation-for-relocation
+  against Clang (`--target=x86_64-unknown-linux-gnu`) across all 191,000+
+  instructions and 18,900+ relocations.
+- **Native Test Runner (`--test-obj-arm64` / `--test-obj-x86_64`)**:
+  Compiles and runs every `test "..." { ... }` block natively with per-test
   table isolation.
+- **Single-Binary Native CLI & AI Tooling (`target/bootstrap/axiomc-native`, `~697 KB`)**:
+  Built-in `check`, `build`, `run`, `test`, `self-host`, plus pure-Axiom
+  developer & AI agent tools (`repo-map`, `context-pack`, `slice`, `fmt`,
+  `fix --syntax`, and a JSON-RPC 2.0 stdio `mcp` server).
 
 ```sh
-# Rust-free seed rebuild -> native fixed point + check.sh -> target/bootstrap/axiomc-native
+# Rust-free seed rebuild -> native zero-as fixed point + check.sh -> target/bootstrap/axiomc-native
 sh bootstrap/rebuild-asm.sh
 
-# Standalone zero-Rust, zero-LLVM CLI driver (build / run / check / test / self-host)
-bootstrap/axiomc check examples/ledger/edge.ax
-bootstrap/axiomc run   examples/ledger/edge.ax
-bootstrap/axiomc build examples/bootstrap_multifile/app_main.ax -o ./app
-bootstrap/axiomc test  my_tests.ax
+# Standalone single-binary native CLI (bootstrap/axiomc execs target/bootstrap/axiomc-native)
+bootstrap/axiomc check        examples/ledger/edge.ax
+bootstrap/axiomc run          examples/ledger/edge.ax
+bootstrap/axiomc build        examples/bootstrap_multifile/app_main.ax -o ./app
+bootstrap/axiomc test         my_tests.ax
 bootstrap/axiomc self-host
+bootstrap/axiomc repo-map     examples/ledger --json
+bootstrap/axiomc context-pack examples/bootstrap/bootstrap_target.ax --focus main --json
+bootstrap/axiomc slice        examples/bootstrap/bootstrap_target.ax main --json
+bootstrap/axiomc fmt          my_file.ax --write
+bootstrap/axiomc fix          my_dir --syntax --write
+bootstrap/axiomc mcp
 
-# Rust CLI fixed-point verification (LLVM IR, native assembly, or direct Mach-O .o)
+# Rust CLI fixed-point verification (LLVM IR, native assembly, or direct .o on arm64 & x86_64)
 axiom bootstrap
 axiom bootstrap --asm
 axiom bootstrap --obj
@@ -70,10 +81,13 @@ reproducibility for this input. It cannot establish semantic equivalence.
 Start at `axiomc_self.ax` for argument handling and the order of passes.
 `boot_state` holds the compiler tables and `boot_subset` lists the supported
 language features. The loader, lexer and parser populate the tables.
-`find_item` in `boot_names` decides which declaration a name means. The
-checker and prover validate them before the LLVM, Wasm, ARM64 (`boot_arm64` /
-`boot_arm64_asm` / `boot_arm64_obj`) or x86_64 (`boot_x86_64` /
-`boot_x86_64_asm`) backend runs. The direct binary emitters share
+`find_item` in `boot_names` uses an O(1) hash table (`Tokens.bucket_head`) to
+resolve declarations. The checker and prover validate them before the LLVM,
+Wasm, ARM64 (`boot_arm64` / `boot_arm64_asm` / `boot_arm64_obj`) or x86_64
+(`boot_x86_64` / `boot_x86_64_asm` / `boot_x86_64_obj`) backend runs.
+`boot_sys`, `boot_cache`, and `boot_tools` implement the standalone OS helpers,
+SHA-256 content-addressed cache, and pure-Axiom dev/AI tools (`repo-map`,
+`context-pack`, `slice`, `fmt`, `fix`, `mcp`). The direct binary emitters share
 `boot_binary`. Errors go through `boot_diagnostics`.
 
 Tokens, nodes and types have numbers written by hand. `build_words`,

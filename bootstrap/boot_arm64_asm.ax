@@ -5,6 +5,7 @@ import boot_diagnostics;
 import boot_loader;
 import boot_parser;
 import boot_checker;
+import boot_cache;
 
 // ============================================================================
 // SECTION 13: HIGH-PERFORMANCE DIRECT ARM64 (AArch64) ASSEMBLY BACKEND (`--asm-arm64`)
@@ -1695,13 +1696,25 @@ fn asm_eval_call_args(has_self: bool, self_slot: u64, args: u64) -> u64
         asm_expr(ListItems[args].node_id);
         return 0;
     }
-    // Fast path 3: two scalar arguments where arg 1 is a direct leaf -> zero stack traffic!
-    if arg_count == 2 && !has_self && !has_opt {
-        let a0 = ListItems[args].node_id;
-        let a1 = ListItems[ListItems[args].next].node_id;
-        if asm_is_direct_leaf(a1) {
-            asm_expr(a0);
-            asm_emit_direct_leaf(a1, 1);
+    // Fast path 3: 2..8 scalar arguments where trailing args `1..N-1` are direct leaves -> zero stack traffic!
+    if arg_count >= 2 && arg_count <= 8 && !has_self && !has_opt {
+        let mut tail_direct = true;
+        let mut c2 = ListItems[args].next;
+        while c2 != 0 {
+            if !asm_is_direct_leaf(ListItems[c2].node_id) {
+                tail_direct = false;
+            }
+            c2 = ListItems[c2].next;
+        }
+        if tail_direct {
+            asm_expr(ListItems[args].node_id);
+            let mut reg_i: u64 = 1;
+            c2 = ListItems[args].next;
+            while c2 != 0 {
+                asm_emit_direct_leaf(ListItems[c2].node_id, reg_i);
+                reg_i += 1;
+                c2 = ListItems[c2].next;
+            }
             return 0;
         }
     }
@@ -1711,6 +1724,30 @@ fn asm_eval_call_args(has_self: bool, self_slot: u64, args: u64) -> u64
         Out.str("  mov x1, x0\n");
         asm_load_slot(self_slot, 0);
         return 0;
+    }
+    // Fast path 5: `self` + 2..7 scalar arguments where args `1..N-1` are direct leaves -> zero stack traffic!
+    if has_self && arg_count >= 2 && arg_count <= 7 && !has_opt {
+        let mut tail_direct = true;
+        let mut c2 = ListItems[args].next;
+        while c2 != 0 {
+            if !asm_is_direct_leaf(ListItems[c2].node_id) {
+                tail_direct = false;
+            }
+            c2 = ListItems[c2].next;
+        }
+        if tail_direct {
+            asm_expr(ListItems[args].node_id);
+            Out.str("  mov x1, x0\n");
+            asm_load_slot(self_slot, 0);
+            let mut reg_i: u64 = 2;
+            c2 = ListItems[args].next;
+            while c2 != 0 {
+                asm_emit_direct_leaf(ListItems[c2].node_id, reg_i);
+                reg_i += 1;
+                c2 = ListItems[c2].next;
+            }
+            return 0;
+        }
     }
     // General path: evaluate all argument words left-to-right onto 16-byte stack slots.
     if has_self {
@@ -3896,6 +3933,7 @@ fn asm_fn(fi: u64)
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
 {
     State[0].fn_id = fi;
+    State[0].lbl = (fi + 1) * 10000;
     let is_leaf = asm_fn_is_pure_leaf(fi);
     if is_leaf {
         State[0].cur_lbl = 1;
@@ -4333,12 +4371,13 @@ fn asm_emit_str_const(id: u64, tok: u64)
 }
 
 fn emit_arm64_asm_inner(is_tests: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
 {
     let mut main_fi: u64 = 0;
     if !is_tests {
         main_fi = find_main();
     }
+    cache_compute_schema_hash();
     Out.reset();
     CallTmps.clear();
     StrPool.clear();
@@ -4354,10 +4393,38 @@ fn emit_arm64_asm_inner(is_tests: bool) -> u64
     }
 
     let cc = concrete_count();
+    let use_fn_cache = cache_enabled();
+    let mut miss_fi: Vec<u64> = [];
+    let mut miss_s: Vec<u64> = [];
+    let mut miss_e: Vec<u64> = [];
     let mut fi: u64 = 0;
     while fi < cc {
-        asm_fn(fi);
+        if use_fn_cache {
+            let cached = cache_try_load_fn("a64", fi);
+            if cached.is_some() {
+                Out.str(cached.unwrap_or(""));
+                fi += 1;
+                continue;
+            }
+            let before = Out.len();
+            asm_fn(fi);
+            if cache_fn_is_cacheable(fi) {
+                miss_fi.push(fi);
+                miss_s.push(before);
+                miss_e.push(Out.len());
+            }
+        } else {
+            asm_fn(fi);
+        }
         fi += 1;
+    }
+    if miss_fi.len() > 0 {
+        let full = Out.snapshot();
+        let mut mi: u64 = 0;
+        while mi < miss_fi.len() {
+            cache_store_fn("a64", miss_fi[mi], full.slice(miss_s[mi], miss_e[mi]));
+            mi += 1;
+        }
     }
     if is_tests {
         fi = cc;
@@ -4449,13 +4516,13 @@ fn emit_arm64_asm_inner(is_tests: bool) -> u64
 }
 
 pub fn emit_arm64_asm_module() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
 {
     emit_arm64_asm_inner(false)
 }
 
 pub fn emit_arm64_asm_tests() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
 {
     emit_arm64_asm_inner(true)
 }

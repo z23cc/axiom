@@ -6,6 +6,7 @@ import boot_loader;
 import boot_parser;
 import boot_checker;
 import boot_arm64_asm;
+import boot_cache;
 
 // ============================================================================
 // SECTION 15: HIGH-PERFORMANCE NATIVE X86_64 (AMD64) ASSEMBLY BACKEND
@@ -2621,6 +2622,7 @@ fn x64a_fn(fi: u64)
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
 {
     State[0].fn_id = fi;
+    State[0].lbl = (fi + 1) * 10000;
     State[0].tmp = x64a_temp_base(fi);
     let saved = x64a_saved_count(fi);
     let sub_b = x64a_sub_bytes(fi);
@@ -2974,12 +2976,13 @@ fn x64a_emit_str_const(id: u64, tok: u64)
 }
 
 fn emit_x86_64_asm_inner(darwin: bool, is_tests: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
 {
     let mut main_fi: u64 = 0;
     if !is_tests {
         main_fi = find_main();
     }
+    cache_compute_schema_hash();
     Out.reset();
     CallTmps.clear();
     StrPool.clear();
@@ -2996,10 +2999,38 @@ fn emit_x86_64_asm_inner(darwin: bool, is_tests: bool) -> u64
     }
 
     let cc = concrete_count();
+    let use_fn_cache = !darwin && cache_enabled();
+    let mut miss_fi: Vec<u64> = [];
+    let mut miss_s: Vec<u64> = [];
+    let mut miss_e: Vec<u64> = [];
     let mut fi: u64 = 0;
     while fi < cc {
-        x64a_fn(fi);
+        if use_fn_cache {
+            let cached = cache_try_load_fn("x64", fi);
+            if cached.is_some() {
+                Out.str(cached.unwrap_or(""));
+                fi += 1;
+                continue;
+            }
+            let before = Out.len();
+            x64a_fn(fi);
+            if cache_fn_is_cacheable(fi) {
+                miss_fi.push(fi);
+                miss_s.push(before);
+                miss_e.push(Out.len());
+            }
+        } else {
+            x64a_fn(fi);
+        }
         fi += 1;
+    }
+    if miss_fi.len() > 0 {
+        let full = Out.snapshot();
+        let mut mi: u64 = 0;
+        while mi < miss_fi.len() {
+            cache_store_fn("x64", miss_fi[mi], full.slice(miss_s[mi], miss_e[mi]));
+            mi += 1;
+        }
     }
     if is_tests {
         fi = cc;
@@ -3113,13 +3144,13 @@ fn emit_x86_64_asm_inner(darwin: bool, is_tests: bool) -> u64
 }
 
 pub fn emit_x86_64_asm_module(darwin: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
 {
     emit_x86_64_asm_inner(darwin, false)
 }
 
 pub fn emit_x86_64_asm_tests(darwin: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
 {
     emit_x86_64_asm_inner(darwin, true)
 }

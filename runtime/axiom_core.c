@@ -4,6 +4,7 @@
 #include "axiom_core.h"
 #include "axiom_events.h"
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -18,8 +19,12 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -538,7 +543,7 @@ typedef struct {
     size_t len;
 } AxStrLen;
 
-enum { AX_STR_LEN_SLOTS = 4 };
+enum { AX_STR_LEN_SLOTS = 16 };
 static __thread AxStrLen tl_str_len[AX_STR_LEN_SLOTS];
 
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -571,20 +576,33 @@ static inline AxStrLen* ax_str_len(void) {
 
 static inline AxStrLen* ax_str_len_lookup(AxStrLen* recent, const char* s) {
     if (!recent || !s) return NULL;
-    for (unsigned i = 0; i < AX_STR_LEN_SLOTS; ++i)
+    if (recent[0].ptr == s) return &recent[0];
+    if (recent[1].ptr == s) return &recent[1];
+    for (unsigned i = 2; i < AX_STR_LEN_SLOTS; ++i)
         if (recent[i].ptr == s) return &recent[i];
     return NULL;
 }
 
 static inline void ax_str_len_insert(AxStrLen* recent, const char* s, size_t len) {
-    unsigned evict = AX_STR_LEN_SLOTS - 1;
+    unsigned evict = AX_STR_LEN_SLOTS;
     for (unsigned i = 0; i < AX_STR_LEN_SLOTS; ++i) {
         if (recent[i].ptr == s) {
             evict = i;
             break;
         }
-        if (recent[i].ptr == NULL && evict == AX_STR_LEN_SLOTS - 1) {
+        if (recent[i].ptr == NULL && evict == AX_STR_LEN_SLOTS) {
             evict = i;
+        }
+    }
+    if (evict == AX_STR_LEN_SLOTS) {
+        // Never evict a large buffer (>= 64B) for a tiny string whose strlen takes ~2 ns.
+        if (len < 64) return;
+        evict = AX_STR_LEN_SLOTS - 1;
+        for (unsigned i = AX_STR_LEN_SLOTS; i > 0; --i) {
+            if (recent[i - 1].len < len) {
+                evict = i - 1;
+                break;
+            }
         }
     }
     if (evict > 0) {
@@ -3380,7 +3398,9 @@ static inline size_t ax_strlen_fast(const char* s) {
     const AxStrLen* known = ax_str_len_lookup(recent, s);
     if (known) return known->len;
     size_t len = ax_str_measure(s);
-    ax_str_len_insert(recent, s, len);
+    if (len >= 64 || recent[AX_STR_LEN_SLOTS - 1].ptr == NULL) {
+        ax_str_len_insert(recent, s, len);
+    }
     return len;
 }
 
@@ -3663,8 +3683,61 @@ static int ensure_z3_daemon(void) {
     return (g_z3_in && g_z3_out) ? 1 : 0;
 }
 
+static void ax_sha256(const uint8_t* data, size_t len, uint8_t out[32]);
+static int g_self_cache_enabled = 0;
+
+static void ax_self_mkdir_p_c(const char* path) {
+    if (!path || !*path) return;
+    char buf[1024];
+    size_t n = strlen(path);
+    if (n >= sizeof(buf)) return;
+    memcpy(buf, path, n + 1);
+    for (size_t i = 1; i < n; ++i) {
+        if (buf[i] == '/') {
+            buf[i] = '\0';
+            mkdir(buf, 0755);
+            buf[i] = '/';
+        }
+    }
+    mkdir(buf, 0755);
+}
+
+static void ax_hex_encode(const uint8_t* in, size_t n, char* out) {
+    static const char hx[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; ++i) {
+        out[i * 2] = hx[(in[i] >> 4) & 0xF];
+        out[i * 2 + 1] = hx[in[i] & 0xF];
+    }
+    out[n * 2] = '\0';
+}
+
+uint64_t axiom_self_set_cache(uint64_t enable) {
+    g_self_cache_enabled = enable ? 1 : 0;
+    if (g_self_cache_enabled) ax_self_mkdir_p_c(".axiom/self_cache");
+    return (uint64_t)g_self_cache_enabled;
+}
+
 uint64_t axiom_io_check_z3_buf(void) {
     pthread_mutex_lock(&g_out_mu);
+    int use_cache = g_self_cache_enabled || (getenv("AXIOM_SELF_CACHE") != NULL);
+    char cache_path[192];
+    cache_path[0] = '\0';
+    if (use_cache && g_out_buf && g_out_len > 0) {
+        uint8_t digest[32];
+        char hex[65];
+        ax_sha256((const uint8_t*)g_out_buf, g_out_len, digest);
+        ax_hex_encode(digest, 32, hex);
+        snprintf(cache_path, sizeof(cache_path), ".axiom/self_cache/z3_%s.res", hex);
+        FILE* cf = fopen(cache_path, "rb");
+        if (cf) {
+            int ch = fgetc(cf);
+            fclose(cf);
+            if (ch == '0' || ch == '1' || ch == '2') {
+                pthread_mutex_unlock(&g_out_mu);
+                return (uint64_t)(ch - '0');
+            }
+        }
+    }
     if (!ensure_z3_daemon()) {
         pthread_mutex_unlock(&g_out_mu);
         return 2;
@@ -3683,6 +3756,14 @@ uint64_t axiom_io_check_z3_buf(void) {
         if (result == 2) {
             if (strncmp(line, "unsat", 5) == 0) result = 0;
             else if (strncmp(line, "sat", 3) == 0) result = 1;
+        }
+    }
+    if (use_cache && cache_path[0] != '\0' && (result == 0 || result == 1)) {
+        ax_self_mkdir_p_c(".axiom/self_cache");
+        FILE* cf = fopen(cache_path, "wb");
+        if (cf) {
+            fputc((int)('0' + result), cf);
+            fclose(cf);
         }
     }
     pthread_mutex_unlock(&g_out_mu);
@@ -5618,4 +5699,236 @@ const char* axiom_str_to_upper(const char* s) {
         out[i] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : (char)c;
     }
     return ax_str_made(out, n);
+}
+
+// ============================================================================
+// Self-hosted compiler OS/FS/Cache/MCP helpers (linked via `extern fn`)
+// ============================================================================
+
+uint64_t axiom_self_run_cmd(const char* cmd) {
+    if (!cmd) return 1;
+    int st = system(cmd);
+    if (st < 0) return 127;
+    if (WIFEXITED(st)) return (uint64_t)WEXITSTATUS(st);
+    if (WIFSIGNALED(st)) return (uint64_t)(128 + WTERMSIG(st));
+    return 1;
+}
+
+const char* axiom_self_host_tag(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return "darwin-arm64";
+#elif defined(__APPLE__) && defined(__x86_64__)
+    return "darwin-x86_64";
+#elif defined(__linux__) && defined(__x86_64__)
+    return "linux-x86_64";
+#elif defined(__linux__) && defined(__aarch64__)
+    return "linux-arm64";
+#else
+    return "unknown";
+#endif
+}
+
+const char* axiom_self_exe_path(void) {
+    char buf[4096];
+    buf[0] = '\0';
+#if defined(__APPLE__)
+    uint32_t sz = (uint32_t)sizeof(buf);
+    if (_NSGetExecutablePath(buf, &sz) == 0) {
+        char realp[4096];
+        if (realpath(buf, realp)) {
+            size_t n = strlen(realp);
+            char* out = ax_alloc_str_buf(n);
+            if (out) { memcpy(out, realp, n); return ax_str_made(out, n); }
+        }
+        size_t n = strlen(buf);
+        char* out = ax_alloc_str_buf(n);
+        if (out) { memcpy(out, buf, n); return ax_str_made(out, n); }
+    }
+#elif defined(__linux__)
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        char* out = ax_alloc_str_buf((size_t)n);
+        if (out) { memcpy(out, buf, (size_t)n); return ax_str_made(out, (size_t)n); }
+    }
+#endif
+    return "";
+}
+
+uint64_t axiom_self_mkdir_p(const char* path) {
+    ax_self_mkdir_p_c(path);
+    return 0;
+}
+
+uint64_t axiom_self_file_mtime(const char* path) {
+    if (!path || !*path) return 0;
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    return st.st_mtime > 0 ? (uint64_t)st.st_mtime : 1;
+}
+
+uint64_t axiom_self_file_exists(const char* path) {
+    if (!path || !*path) return 0;
+    struct stat st;
+    return (stat(path, &st) == 0 && !S_ISDIR(st.st_mode)) ? 1 : 0;
+}
+
+uint64_t axiom_self_remove(const char* path) {
+    if (!path || !*path) return 0;
+    return remove(path) == 0 ? 1 : 0;
+}
+
+uint64_t axiom_self_copy_file(const char* src, const char* dst) {
+    if (!src || !dst) return 0;
+    FILE* in = fopen(src, "rb");
+    if (!in) return 0;
+    FILE* out = fopen(dst, "wb");
+    if (!out) { fclose(in); return 0; }
+    char buf[32768];
+    size_t n;
+    int ok = 1;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) { ok = 0; break; }
+    }
+    fclose(in);
+    if (fclose(out) != 0) ok = 0;
+    return (uint64_t)ok;
+}
+
+uint64_t axiom_self_write_str_file(const char* path, const char* content) {
+    if (!path || !content) return 0;
+    FILE* f = fopen(path, "wb");
+    if (!f) return 0;
+    size_t n = ax_strlen_fast(content);
+    int ok = (n == 0 || fwrite(content, 1, n, f) == n);
+    if (fclose(f) != 0) ok = 0;
+    return (uint64_t)ok;
+}
+
+const char* axiom_self_sha256_hex(const char* s) {
+    if (!s) s = "";
+    size_t n = ax_strlen_fast(s);
+    uint8_t digest[32];
+    ax_sha256((const uint8_t*)s, n, digest);
+    char* out = ax_alloc_str_buf(64);
+    if (!out) return "";
+    ax_hex_encode(digest, 32, out);
+    return ax_str_made(out, 64);
+}
+
+uint64_t axiom_self_temp_id(void) {
+    return (uint64_t)getpid();
+}
+
+const char* axiom_self_read_stdin_line(void) {
+    size_t cap = 4096, len = 0;
+    char* buf = (char*)malloc(cap);
+    if (!buf) return "";
+    int ch;
+    while ((ch = fgetc(stdin)) != EOF) {
+        if (len + 2 >= cap) {
+            cap *= 2;
+            char* nb = (char*)realloc(buf, cap);
+            if (!nb) { free(buf); return ""; }
+            buf = nb;
+        }
+        buf[len++] = (char)ch;
+        if (ch == '\n') break;
+    }
+    if (len == 0) { free(buf); return ""; }
+    char* out = ax_alloc_str_buf(len);
+    if (!out) { free(buf); return ""; }
+    memcpy(out, buf, len);
+    free(buf);
+    return ax_str_made(out, len);
+}
+
+uint64_t axiom_self_write_stdout_raw(const char* s) {
+    if (!s) return 0;
+    size_t n = ax_strlen_fast(s);
+    if (n > 0) (void)fwrite(s, 1, n, stdout);
+    fflush(stdout);
+    return (uint64_t)n;
+}
+
+static int ax_cmp_cstr(const void* a, const void* b) {
+    const char* sa = *(const char* const*)a;
+    const char* sb = *(const char* const*)b;
+    return strcmp(sa, sb);
+}
+
+typedef struct {
+    char** items;
+    size_t len;
+    size_t cap;
+} AxPathList;
+
+static void ax_walk_ax_dir(const char* dir, AxPathList* list) {
+    DIR* d = opendir(dir);
+    if (!d) return;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        const char* name = ent->d_name;
+        if (name[0] == '.') continue;
+        if (strcmp(name, "target") == 0 || strcmp(name, "node_modules") == 0) continue;
+        size_t dl = strlen(dir), nl = strlen(name);
+        size_t need = dl + 1 + nl + 1;
+        char* full = (char*)malloc(need);
+        if (!full) continue;
+        if (dl > 0 && dir[dl - 1] == '/') snprintf(full, need, "%s%s", dir, name);
+        else snprintf(full, need, "%s/%s", dir, name);
+        struct stat st;
+        if (stat(full, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                ax_walk_ax_dir(full, list);
+                free(full);
+            } else if (nl > 3 && strcmp(name + nl - 3, ".ax") == 0) {
+                if (list->len == list->cap) {
+                    size_t ncap = list->cap ? list->cap * 2 : 64;
+                    char** ni = (char**)realloc(list->items, ncap * sizeof(char*));
+                    if (!ni) { free(full); continue; }
+                    list->items = ni;
+                    list->cap = ncap;
+                }
+                list->items[list->len++] = full;
+            } else {
+                free(full);
+            }
+        } else {
+            free(full);
+        }
+    }
+    closedir(d);
+}
+
+const char* axiom_self_list_ax_files(const char* path) {
+    if (!path || !*path) return "";
+    struct stat st;
+    if (stat(path, &st) != 0) return "";
+    if (!S_ISDIR(st.st_mode)) {
+        size_t n = strlen(path);
+        char* out = ax_alloc_str_buf(n + 1);
+        if (!out) return "";
+        memcpy(out, path, n);
+        out[n] = '\n';
+        return ax_str_made(out, n + 1);
+    }
+    AxPathList list = { NULL, 0, 0 };
+    ax_walk_ax_dir(path, &list);
+    if (list.len > 1) qsort(list.items, list.len, sizeof(char*), ax_cmp_cstr);
+    size_t total = 0;
+    for (size_t i = 0; i < list.len; ++i) total += strlen(list.items[i]) + 1;
+    char* out = ax_alloc_str_buf(total);
+    size_t pos = 0;
+    for (size_t i = 0; i < list.len; ++i) {
+        size_t l = strlen(list.items[i]);
+        if (out) {
+            memcpy(out + pos, list.items[i], l);
+            out[pos + l] = '\n';
+            pos += l + 1;
+        }
+        free(list.items[i]);
+    }
+    free(list.items);
+    return out ? ax_str_made(out, total) : "";
 }

@@ -1,0 +1,88 @@
+module boot_sys
+
+// ============================================================================
+// POSIX / Filesystem / Process / Cache / Stdio bindings for standalone `axiomc`
+//
+// Declared as standard `extern fn` (supported by the checked-in LLVM seed,
+// Stage-0, ARM64 Mach-O `.o`, and x86_64 ELF64 `.o`), backed by `runtime/axiom_core.c`.
+// ============================================================================
+
+extern fn axiom_self_set_cache(enable: u64) -> u64;
+extern fn axiom_self_run_cmd(cmd: str) -> u64;
+extern fn axiom_self_host_tag() -> str;
+extern fn axiom_self_exe_path() -> str;
+extern fn axiom_self_mkdir_p(path: str) -> u64;
+extern fn axiom_self_file_mtime(path: str) -> u64;
+extern fn axiom_self_file_exists(path: str) -> u64;
+extern fn axiom_self_remove(path: str) -> u64;
+extern fn axiom_self_copy_file(src: str, dst: str) -> u64;
+extern fn axiom_self_write_str_file(path: str, content: str) -> u64;
+extern fn axiom_self_sha256_hex(s: str) -> str;
+extern fn axiom_self_temp_id() -> u64;
+extern fn axiom_self_read_stdin_line() -> str;
+extern fn axiom_self_write_stdout_raw(s: str) -> u64;
+extern fn axiom_self_list_ax_files(path: str) -> str;
+
+pub fn sys_set_cache(enable: bool) uses { Ffi } {
+    let mut v: u64 = 0;
+    if enable {
+        v = 1;
+    }
+    let _r = sanitize(axiom_self_set_cache(v));
+}
+
+pub fn sys_run(cmd: str) -> u64 uses { Ffi } {
+    sanitize(axiom_self_run_cmd(cmd))
+}
+
+pub fn sys_host() -> str uses { Ffi } {
+    sanitize(axiom_self_host_tag())
+}
+
+pub fn sys_exe() -> str uses { Ffi } {
+    sanitize(axiom_self_exe_path())
+}
+
+pub fn sys_mkdir_p(path: str) uses { Ffi } {
+    let _r = sanitize(axiom_self_mkdir_p(path));
+}
+
+pub fn sys_mtime(path: str) -> u64 uses { Ffi } {
+    sanitize(axiom_self_file_mtime(path))
+}
+
+pub fn sys_exists(path: str) -> bool uses { Ffi } {
+    sanitize(axiom_self_file_exists(path)) != 0
+}
+
+pub fn sys_remove(path: str) uses { Ffi } {
+    let _r = sanitize(axiom_self_remove(path));
+}
+
+pub fn sys_copy(src: str, dst: str) -> bool uses { Ffi } {
+    sanitize(axiom_self_copy_file(src, dst)) != 0
+}
+
+pub fn sys_write_file(path: str, content: str) -> bool uses { Ffi } {
+    sanitize(axiom_self_write_str_file(path, content)) != 0
+}
+
+pub fn sys_sha256(s: str) -> str uses { Ffi } {
+    sanitize(axiom_self_sha256_hex(s))
+}
+
+pub fn sys_pid() -> u64 uses { Ffi } {
+    sanitize(axiom_self_temp_id())
+}
+
+pub fn sys_read_line() -> str uses { Ffi } {
+    sanitize(axiom_self_read_stdin_line())
+}
+
+pub fn sys_stdout(s: str) uses { Ffi } {
+    let _n = sanitize(axiom_self_write_stdout_raw(s));
+}
+
+pub fn sys_list_ax(path: str) -> str uses { Ffi } {
+    sanitize(axiom_self_list_ax_files(path))
+}

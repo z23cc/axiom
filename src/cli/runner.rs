@@ -104,10 +104,15 @@ pub(super) fn run_fixed_point_bootstrap(
                     "=== Axiom Fixed-Point Self-Hosting Bootstrap (Direct ARM64 Mach-O .o, Zero LLVM & Zero `as`) ===",
                     "ARM64 OBJ",
                 )
+            } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                (
+                    Some("--obj-x86_64"),
+                    "o",
+                    "=== Axiom Fixed-Point Self-Hosting Bootstrap (Direct x86_64 ELF64 .o, Zero LLVM & Zero `as`) ===",
+                    "X86_64 OBJ",
+                )
             } else {
-                return Err(
-                    "`axiom bootstrap --obj` currently requires macOS arm64 (Apple Silicon)".into(),
-                );
+                return Err("`axiom bootstrap --obj` requires macOS arm64 or Linux x86_64".into());
             }
         }
     };
