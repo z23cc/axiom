@@ -2,9 +2,9 @@
 """
 Axiom Track-C AI-Agent Closed-Loop Verification Benchmark.
 
-Measures Axiom's native zero-dependency 18-tool MCP server + built-in SMT/Z3
-prover + MIR/BCE analyzer + AST-anchored self-healing loop across 8 real LLM
-coding tasks (all executed in PATH=/nonexistent with zero external tools).
+Measures Axiom's native zero-dependency 19-tool MCP server + built-in SMT/Z3
+prover + MIR/BCE analyzer + AST-anchored self-healing loop (`axiom_heal`) across
+14 real LLM coding & security tasks (all executed in PATH=/nonexistent with zero external tools).
 """
 import json, os, subprocess, tempfile, time
 
@@ -40,7 +40,8 @@ def main():
             {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "axiom_patch", "arguments": {"path": p1, "fn": "clamp_add", "body": "{\n  x + y\n}", "write": True}}},
             {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "axiom_check", "arguments": {"path": p1}}},
         ])
-        assert len(lines[1]["result"]["tools"]) == 18
+        assert len(lines[1]["result"]["tools"]) == 19
+        assert any(t["name"] == "axiom_heal" for t in lines[1]["result"]["tools"])
         c1 = json.loads(lines[2]["result"]["content"][0]["text"])
         assert c1["status"] == "error" and c1["code"] == "Z3_PROOF_FAILED"
         pr = json.loads(lines[3]["result"]["content"][0]["text"])
@@ -186,6 +187,60 @@ def main():
         raw_w = open(p12, "rb").read()
         assert raw_w[:4] == b"\x00asm" and b"wasi_snapshot_preview1" in raw_w and b"_start" in raw_w
         results.append((f"12. Direct Wasm32 + WASI Preview 1 ({len(raw_w)} B)", "PASS (zero-cc)", (time.perf_counter() - t0) * 1000))
+
+        # Task 13: 1-shot `axiom_heal` (19th MCP tool: syntax auto-fix + verify + shrunk counterexample + spec inference)
+        p13 = os.path.join(td, "t13_heal.ax")
+        open(p13, "w").write(
+            "module t13\n"
+            "priv fn add_ok(a: u64, b: u64) -> u64\n"
+            "  requires { a <= 50 && b <= 50 }\n"
+            "  ensures |r| { r == a + b }\n"
+            "{\n  let mut z: u64 = a + b;\n  z = z + 1;\n  z\n}\n"
+            "fn main() -> u64 { add_ok(10, 20) }\n"
+        )
+        lines13, dt13 = run_mcp([
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "axiom_heal", "arguments": {"path": p13, "write": True}}},
+        ])
+        h13 = json.loads(lines13[0]["result"]["content"][0]["text"])
+        assert h13["status"] == "HEAL_SUGGESTED" and h13["written"] is True
+        assert h13["check"]["code"] == "Z3_PROOF_FAILED"
+        assert h13["counterexamples"] is not None and h13["suggested_specs"] is not None
+        results.append(("13. 1-shot `axiom_heal` (fix + cex + spec infer)", "PASS (1 call)", dt13))
+
+        # Task 14: Pure-Axiom RFC 8446 Typestate TLS 1.3 handshake + AEAD + compile-time leak rejection
+        p14 = os.path.join(td, "t14_tls13.ax")
+        p14_bad = os.path.join(td, "t14_tls13_bad.ax")
+        p14_bin = os.path.join(td, "t14_tls13")
+        open(p14, "w").write(
+            "module t14\nimport std_crypto;\nimport std_tls13;\n"
+            "fn main() -> u64 uses { Console } {\n"
+            "  let cp = Crypto.hex_decode(\"77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a\");\n"
+            "  let sp = Crypto.hex_decode(\"5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb\");\n"
+            "  let cr = Crypto.hex_decode(\"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\");\n"
+            "  let sr = Crypto.hex_decode(\"1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100\");\n"
+            "  let ch = tls13_client_start(cp, cr);\n"
+            "  let sh = tls13_server_accept(sp, sr, ch.wire);\n"
+            "  let ce = tls13_client_finish(take ch, sh.server_hello, sh.server_finished);\n"
+            "  let se = tls13_server_finish(take sh, ce.last_data);\n"
+            "  let ce1 = tls13_seal_client(take ce, \"hello-tls13\");\n"
+            "  let se1 = tls13_open_server(take se, ce1.last_data);\n"
+            "  let ok = se1.alert == 0 && se1.last_data == \"hello-tls13\";\n"
+            "  let _c1 = tls13_close(take ce1, 0); let _c2 = tls13_close(take se1, 0);\n"
+            "  if ok { 42 } else { 1 }\n}\n"
+        )
+        open(p14_bad, "w").write(
+            "module t14b\nimport std_tls13;\n"
+            "fn main() -> u64 {\n"
+            "  let c = tls13_client_start(\"0123456789abcdef0123456789abcdef\", \"0123456789abcdef0123456789abcdef\");\n"
+            "  let _x = tls13_seal_client(take c, \"leak\"); 0\n}\n"
+        )
+        t0 = time.perf_counter()
+        subprocess.run([BIN, "build", p14, "-o", p14_bin], env=EMPTY_ENV, capture_output=True, check=True)
+        out14 = subprocess.run([p14_bin], env=EMPTY_ENV, text=True, capture_output=True, check=True).stdout
+        assert "42" in out14
+        bad14 = subprocess.run([BIN, "check", p14_bad, "--json"], env=EMPTY_ENV, text=True, capture_output=True)
+        assert bad14.returncode != 0 and "TlsConn<Established>" in (bad14.stdout + bad14.stderr)
+        results.append(("14. Pure-Axiom Typestate TLS 1.3 + leak rejected", "PASS (verified)", (time.perf_counter() - t0) * 1000))
 
     print("=" * 84)
     print("AXIOM TRACK-C AI-AGENT SELF-HEALING & VERIFICATION BENCHMARK (PATH=/nonexistent)")

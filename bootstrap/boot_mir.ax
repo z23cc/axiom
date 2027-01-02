@@ -618,7 +618,7 @@ fn mir_idx_in_vec(
     lo: Vec<u64>, hi: Vec<u64>, has_hi: Vec<u64>,
     rel_k: Vec<u64>, rel_a: Vec<u64>, rel_b: Vec<u64>, rel_c: Vec<u64>
 ) -> bool
-    uses { AstNodes }
+    uses { AstNodes, Methods }
 {
     if idx_node == 0 || AstNodes[idx_node].ty != 2 { return false; }
     let k = AstNodes[idx_node].kind;
@@ -679,6 +679,12 @@ fn mir_idx_in_vec(
                 i += 1;
             }
         }
+    }
+    // General interval upper-bound proof (covers `i + j`, `i + 16`, etc. when `len(vs) >= hi + 1`!)
+    let mut ib: Vec<u64> = [0, 0, 0];
+    mir_eval_u64_bounds(idx_node, lo, hi, has_hi, mut ib, 0);
+    if ib[2] != 0 && ib[1] < (0 -% 1) && mir_vec_len_ge(vs, ib[1] + 1, rel_k, rel_b, rel_c) {
+        return true;
     }
     false
 }
@@ -1485,6 +1491,84 @@ fn mir_opt_expr(
     }
 }
 
+fn mir_body_has_continue(nid: u64, depth: u64) -> bool
+    uses { AstNodes, ListItems }
+{
+    if nid == 0 || depth > 48 { return false; }
+    let k = AstNodes[nid].kind;
+    if k == 161 { return true; }
+    if k == 14 || k == 270 { return false; }
+    if k == 20 {
+        let mut cur = AstNodes[nid].a;
+        while cur != 0 {
+            if mir_body_has_continue(ListItems[cur].node_id, depth + 1) { return true; }
+            cur = ListItems[cur].next;
+        }
+        return false;
+    }
+    if k == 13 {
+        return mir_body_has_continue(AstNodes[nid].b, depth + 1) || mir_body_has_continue(AstNodes[nid].c, depth + 1);
+    }
+    false
+}
+
+fn mir_is_inc_stmt(stmt: u64, slot: u64) -> bool
+    uses { AstNodes }
+{
+    if stmt == 0 || AstNodes[stmt].kind != 11 || AstNodes[stmt].e != slot { return false; }
+    let rhs = AstNodes[stmt].c;
+    if AstNodes[rhs].kind != 3 || AstNodes[rhs].a != 40 || AstNodes[rhs].ty != 2 { return false; }
+    AstNodes[AstNodes[rhs].b].kind == 2 && AstNodes[AstNodes[rhs].b].e == slot
+        && mir_const_u64(AstNodes[rhs].c) && AstNodes[AstNodes[rhs].c].a >= 1
+}
+
+fn mir_count_slot_writes(nid: u64, slot: u64, in_nested_loop: bool, mut counts: Vec<u64>, depth: u64)
+    uses { AstNodes, ListItems }
+{
+    if nid == 0 || depth > 48 { return; }
+    let k = AstNodes[nid].kind;
+    if k == 10 || k == 11 {
+        if AstNodes[nid].e == slot {
+            if !in_nested_loop && mir_is_inc_stmt(nid, slot) && AstNodes[AstNodes[AstNodes[nid].c].c].a == 1 {
+                counts[0] += 1;
+            } else {
+                counts[1] += 1;
+            }
+        }
+        return;
+    }
+    if k == 20 {
+        let mut cur = AstNodes[nid].a;
+        while cur != 0 {
+            mir_count_slot_writes(ListItems[cur].node_id, slot, in_nested_loop, mut counts, depth + 1);
+            cur = ListItems[cur].next;
+        }
+        return;
+    }
+    if k == 13 {
+        mir_count_slot_writes(AstNodes[nid].b, slot, in_nested_loop, mut counts, depth + 1);
+        mir_count_slot_writes(AstNodes[nid].c, slot, in_nested_loop, mut counts, depth + 1);
+        return;
+    }
+    if k == 14 || k == 270 {
+        if k == 270 && AstNodes[nid].e == slot { counts[1] += 1; }
+        mir_count_slot_writes(AstNodes[nid].b, slot, true, mut counts, depth + 1);
+    }
+}
+
+fn mir_block_ends_with_inc(blk: u64, slot: u64) -> bool
+    uses { AstNodes, ListItems }
+{
+    if blk == 0 || AstNodes[blk].kind != 20 { return false; }
+    let mut last: u64 = 0;
+    let mut cur = AstNodes[blk].a;
+    while cur != 0 {
+        last = ListItems[cur].node_id;
+        cur = ListItems[cur].next;
+    }
+    mir_is_inc_stmt(last, slot)
+}
+
 fn mir_opt_stmt(
     nid: u64,
     mut lo: Vec<u64>, mut hi: Vec<u64>, mut has_hi: Vec<u64>,
@@ -1698,13 +1782,55 @@ fn mir_opt_stmt(
     }
 
     if k == 14 {
-        // `while cond { body }`: first kill every slot/vec/tbl mutated anywhere in loop!
+        // `while cond { body }`: snapshot pre-loop bounds for bounded monotonic counter elision!
+        let mut pre_hi = hi.clone();
+        let mut pre_hhi = has_hi.clone();
         let mut ms: Vec<u64> = []; let mut sv: Vec<u64> = []; let mut gv: Vec<u64> = [];
         let mut i: u64 = 0;
         while i < ns { ms.push(0); sv.push(0); gv.push(0); i += 1; }
         let mut misc: Vec<u64> = [0, 0];
         mir_collect_muts(AstNodes[nid].a, mut ms, mut sv, mut gv, mut misc, 0);
         mir_collect_muts(AstNodes[nid].b, mut ms, mut sv, mut gv, mut misc, 0);
+
+        let mut bounded_loop = false;
+        let wcond = AstNodes[nid].a;
+        let wbody = AstNodes[nid].b;
+        if AstNodes[wcond].kind == 3 && AstNodes[wcond].a == 62
+            && AstNodes[AstNodes[wcond].b].kind == 2 && AstNodes[AstNodes[wcond].b].ty == 2
+        {
+            let idx_s = AstNodes[AstNodes[wcond].b].e;
+            let rhs_c = AstNodes[wcond].c;
+            let mut lim_ok = false;
+            if mir_const_u64(rhs_c) && AstNodes[rhs_c].a <= 281474976710655 {
+                lim_ok = true;
+            } else if AstNodes[rhs_c].kind == 2 && AstNodes[rhs_c].e < ns && ms[AstNodes[rhs_c].e] == 0
+                && pre_hhi[AstNodes[rhs_c].e] != 0 && pre_hi[AstNodes[rhs_c].e] <= 281474976710655
+            {
+                lim_ok = true;
+            }
+            if lim_ok && idx_s < ns && mir_block_ends_with_inc(wbody, idx_s) && !mir_body_has_continue(wbody, 0) {
+                let mut wc: Vec<u64> = [0, 0];
+                mir_count_slot_writes(wbody, idx_s, false, mut wc, 0);
+                if wc[0] == 1 && wc[1] == 0 {
+                    bounded_loop = true;
+                }
+            }
+        }
+        let mut bcnt_slots: Vec<u64> = [];
+        if bounded_loop {
+            i = 0;
+            while i < ns {
+                if ms[i] != 0 && pre_hhi[i] != 0 && pre_hi[i] <= 1099511627776 {
+                    let mut wc: Vec<u64> = [0, 0];
+                    mir_count_slot_writes(wbody, i, false, mut wc, 0);
+                    if wc[0] == 1 && wc[1] == 0 {
+                        bcnt_slots.push(i);
+                    }
+                }
+                i += 1;
+            }
+        }
+
         i = 0;
         while i < ns {
             if ms[i] != 0 { mir_env_kill_slot(i, mut lo, mut hi, mut has_hi, mut nn_i64, mut nz_i64, mut rel_k, rel_a, rel_b); }
@@ -1714,6 +1840,12 @@ fn mir_opt_stmt(
         }
         if misc[0] != 0 { mir_env_kill_tbl_len(999999, true, mut rel_k, rel_b); }
         else if misc[1] != 0 { mir_env_kill_tbl_len(999999, false, mut rel_k, rel_b); }
+
+        let mut bi: u64 = 0;
+        while bi < bcnt_slots.len() {
+            mir_tighten_hi(bcnt_slots[bi], 562949953421312, mut hi, mut has_hi);
+            bi += 1;
+        }
 
         // Analyze condition under loop-invariant facts!
         mir_opt_expr(AstNodes[nid].a, mut lo, mut hi, mut has_hi, mut nn_i64, mut nz_i64, mut rel_k, mut rel_a, mut rel_b, mut rel_c, mut stats, depth + 1);

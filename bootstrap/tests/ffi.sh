@@ -222,7 +222,7 @@ fn main() -> u64 uses { Console } {
 }
 AX
 "$compiler" "$AX_OBJ_MODE" "$out/document.ax" "$out/document.o" > "$out/log" || { cat "$out/log" >&2; exit 1; }
-build document runtime/ax_json.c
+build document
 "$out/document" > "$out/actual"
 printf '%s\n' 'true false true false ada' '[Axiom Stage-1 Native] 42' > "$out/expected"
 diff -u "$out/expected" "$out/actual"
@@ -269,7 +269,7 @@ fn main() -> u64 uses { Net, Console } {
 fn serve_it() -> u64 uses { Net } { let r = build(); r.serve(0) }
 AX
 "$compiler" "$AX_OBJ_MODE" "$out/web.ax" "$out/web.o" > "$out/log" || { cat "$out/log" >&2; exit 1; }
-build web runtime/ax_net.c runtime/ax_hal.c
+build web
 "$out/web" > "$out/actual" 2> "$out/web.err"
 {
     for turn in 1 2 3; do printf '%s\n' 42:hi 100 static posted 'Not Found'; done
@@ -278,14 +278,14 @@ build web runtime/ax_net.c runtime/ax_hal.c
 diff -u "$out/expected" "$out/actual"
 
 "$compiler" "$AX_OBJ_MODE" examples/ledger/native.ax "$out/native.o" > "$out/log" || { cat "$out/log" >&2; exit 1; }
-build native runtime/ax_net.c runtime/ax_hal.c
+build native
 "$out/native" > "$out/actual"
 echo '[Axiom Stage-1 Native] 42' > "$out/expected"
 diff -u "$out/expected" "$out/actual"
 
 # Two kinds of resources from another package. The time limit ends the server.
 "$compiler" "$AX_OBJ_MODE" examples/reactor/echo.ax "$out/echo.o" > "$out/log" || { cat "$out/log" >&2; exit 1; }
-build echo runtime/ax_net.c runtime/ax_hal.c
+build echo
 "$out/echo" 100 > "$out/actual"
 sed 's/port [1-9][0-9]*$/port N/' "$out/actual" > "$out/echo.out"
 printf '%s\n' 'listening on 127.0.0.1 port N' '[Axiom Stage-1 Native] 0' > "$out/expected"

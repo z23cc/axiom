@@ -18,6 +18,7 @@ pub table State {
     element_axioms: bool, // how the prover states that the elements of a vector are u64
     place: u64, // who owns the value of the next expression, see check_place
     use_count: u64, // the uses of variables so far
+    hoist_slot: u64, // LICM hoisted Vec.data slot + 1 in x15 (0 = none)
 }
 
 pub table Words {

@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   bootstrap:
-    name: 100% Pure Self-Hosting — Zero Rust, Zero LLVM, Zero C Runtime (${{ matrix.os }}, ${{ matrix.arch }})
+    name: 100% Pure Self-Hosting — Zero Rust, Zero LLVM, Zero C (${{ matrix.os }}, ${{ matrix.arch }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -23,23 +23,28 @@ jobs:
         include:
           - os: ubuntu-latest
             arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
           - os: macos-latest
             arch: arm64
     steps:
       - uses: actions/checkout@v4
-      - name: Check runner architecture
-        run: test "$(uname -m)" = "${{ matrix.arch }}"
-      - name: Install Z3 on Linux (ZERO Rust, ZERO Clang/LLVM)
+      - name: Check runner architecture and zero-.c/.h repo invariant
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          left="$(find . \( -name '*.c' -o -name '*.h' \) -not -path './target/*' -not -path './.git/*')"
+          test -z "$left" || { echo "Unexpected C/H files in repo: $left" >&2; exit 1; }
+      - name: Install Z3 on Linux (ZERO Rust, ZERO Clang/LLVM, ZERO C runtime)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y z3 && cc --version
-      - name: Install Z3 on macOS (ZERO Rust, ZERO LLVM)
+      - name: Install Z3 on macOS (ZERO Rust, ZERO LLVM, ZERO C runtime)
         if: runner.os == 'macOS'
         run: |
           brew install z3
           cc --version
-      - name: Pure-assembly Stage-0 + zero-cc/zero-z3 Stage 1-3 executable fixed point & full test suite
+      - name: Pure-assembly Stage-0 + zero-cc/zero-z3 Stage 1-3 executable fixed point & all 64 parallel test suites
         run: sh bootstrap/rebuild-asm.sh
-      - name: Verify single-binary CLI, Z3 checks, AI tools, LSP 3.17, 17-tool MCP & packaging
+      - name: Verify single-binary CLI, Z3 checks, axiom heal, 19-tool MCP, LSP 3.17, 14/14 AI bench & packaging
         run: |
           ./axiom check examples/ledger/edge.ax
           ./axiom check examples/ledger/edge.ax --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["status"] == "ok"'
@@ -57,7 +62,63 @@ jobs:
           (./axiom cluster-sim examples/distributed_buggy.ax --json || true) | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["status"]=="CLUSTER_BUG_FOUND"'
           ./axiom cluster-sim examples/distributed_idempotent.ax --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["status"]=="CLUSTER_VERIFIED"'
           printf 'module inf_ci\nfn div_ci(a: u64, b: u64) -> u64 { a / b }\n' > /tmp/ax_ci_inf.ax && ./axiom infer-specs /tmp/ax_ci_inf.ax --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["verified"] and d["proven_after"]>=1' && rm -f /tmp/ax_ci_inf.ax
-          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' | ./axiom mcp | python3 -c 'import sys,json; ls=[json.loads(l) for l in sys.stdin if l.strip()]; assert len(ls)==2 and len(ls[1]["result"]["tools"])==17'
-          python3 -c 'import subprocess; p=subprocess.Popen(["./axiom","lsp"],stdin=subprocess.PIPE,stdout=subprocess.PIPE); m=lambda s:f"Content-Length: {len(s)}\r\n\r\n{s}".encode(); out,_=p.communicate(m("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")+m("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}")+m("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")); assert b"axiomc-lsp" in out and b"completionProvider" in out and p.returncode==0'
+          ./axiom heal examples/pure_core.ax --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["status"] == "VERIFIED"'
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' | ./axiom mcp | python3 -c 'import sys,json; ls=[json.loads(l) for l in sys.stdin if l.strip()]; assert len(ls)==2 and len(ls[1]["result"]["tools"])==19 and any(t["name"]=="axiom_heal" for t in ls[1]["result"]["tools"])'
+          python3 -c 'import subprocess; p=subprocess.Popen(["./axiom","lsp"],stdin=subprocess.PIPE,stdout=subprocess.PIPE); m=lambda s:f"Content-Length: {len(s)}\r\n\r\n{s}".encode(); out,_=p.communicate(m("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")+m("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}")+m("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"exit\",\"params\":null}")); assert b"axiomc-lsp" in out and b"completionProvider" in out and p.returncode==0'
+          python3 benchmarks/run_ai_bench.py
           sh scripts/package-axiomc.sh /tmp/ax_ci_dist && rm -rf /tmp/ax_ci_dist
           ./axiom self-host
+      - name: Cross-compile WASI Preview 1 (run live on Node.js) & Windows PE32+ full-runtime TLS 1.3 .exe
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          mkdir -p /tmp/ax_cross
+          PATH="/nonexistent" ./axiom build examples/pure_core.ax --target wasi -o /tmp/ax_cross/pure_core.wasm
+          node -e 'const fs=require("fs"),{WASI}=require("node:wasi"); const wasi=new WASI({version:"preview1"}); (async()=>{const m=await WebAssembly.compile(fs.readFileSync("/tmp/ax_cross/pure_core.wasm")); const inst=await WebAssembly.instantiate(m,wasi.getImportObject()); wasi.start(inst);})();' | grep -q '42'
+          cat > /tmp/ax_cross/win_tls13.ax <<'AX'
+          module win_tls13
+          import std_crypto;
+          import std_tls13;
+          fn main() -> u64 uses { Console } {
+              let cp = Crypto.hex_decode("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+              let sp = Crypto.hex_decode("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+              let cr = Crypto.hex_decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+              let sr = Crypto.hex_decode("1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100");
+              let ch = tls13_client_start(cp, cr);
+              let sh = tls13_server_accept(sp, sr, ch.wire);
+              let ce = tls13_client_finish(take ch, sh.server_hello, sh.server_finished);
+              let se = tls13_server_finish(take sh, ce.last_data);
+              let ce1 = tls13_seal_client(take ce, "win64-tls13-ok");
+              let se1 = tls13_open_server(take se, ce1.last_data);
+              let ok = se1.alert == 0 && se1.last_data == "win64-tls13-ok";
+              Console.print("WIN64_TLS13", se1.last_data, ok);
+              let _c1 = tls13_close(take ce1, 0);
+              let _c2 = tls13_close(take se1, 0);
+              if ok { 42 } else { 1 }
+          }
+          AX
+          PATH="/nonexistent" ./axiom build /tmp/ax_cross/win_tls13.ax --target win-x86_64-exe -o /tmp/ax_cross/win_tls13.exe
+      - name: Upload Windows PE32+ executable artifact
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: axiom-win64-pe-tls13
+          path: /tmp/ax_cross/win_tls13.exe
+
+  windows-pe-exec:
+    name: Native Windows x86_64 PE32+ Execution (Zero-cc Pure-Axiom TLS 1.3 .exe)
+    needs: bootstrap
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: axiom-win64-pe-tls13
+          path: .
+      - name: Execute zero-cc pure-Axiom PE32+ TLS 1.3 binary natively on Windows
+        shell: pwsh
+        run: |
+          $out = (.\win_tls13.exe) -join "`n"
+          Write-Output $out
+          if ($LASTEXITCODE -ne 0) { throw "Exit code $LASTEXITCODE" }
+          if ($out -notmatch "WIN64_TLS13 win64-tls13-ok true") { throw "Missing TLS 1.3 output" }
+          if ($out -notmatch "\[Axiom Stage-1 Native\] 42") { throw "Missing native return banner 42" }

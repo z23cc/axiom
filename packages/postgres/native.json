@@ -1,1 +1,0 @@
-{"sources":["postgres.c","pg_scalar.c"],"pkg_config":["libpq"],"libraries":[],"cflags":[]}

@@ -1,7 +1,0 @@
-[package]
-name = "temporal"
-version = "0.1.0"
-entry = "src/temporal.ax"
-
-[capabilities]
-allow = ["Ffi"]

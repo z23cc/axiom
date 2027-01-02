@@ -95,7 +95,7 @@ TRACE
 
 
 "$compiler" "$AX_OBJ_MODE" "$out/replay.ax" "$out/replay.o"
-ax_link_bin "$out/replay" "$out/replay.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+ax_link_bin "$out/replay" "$out/replay.o"
 "$out/replay" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 

@@ -90,7 +90,7 @@ static void *live[16];
 static unsigned depth;
 void *trace_vec_new(void) {
     static unsigned created;
-    printf("+ %u\n", ++created);
+    printf("+ %u\n", ++created); fflush(stdout);
     if (depth == sizeof live / sizeof live[0]) abort();
     void *v = axiom_vec_new();
     live[depth++] = v;
@@ -99,15 +99,15 @@ void *trace_vec_new(void) {
 void trace_vec_drop(void *v) {
     static unsigned dropped;
     if (!depth || live[--depth] != v) abort();
-    printf("- %u\n", ++dropped);
+    printf("- %u\n", ++dropped); fflush(stdout);
     axiom_vec_drop(v);
 }
 void trace_arena_enter(void) {
-    puts("+ arena");
+    puts("+ arena"); fflush(stdout);
     axiom_arena_enter();
 }
 void trace_arena_exit(void) {
-    puts("- arena");
+    puts("- arena"); fflush(stdout);
     axiom_arena_exit();
 }
 C

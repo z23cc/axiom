@@ -259,7 +259,7 @@ TRACE
 compare() {
     "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o" > "$out/$1.log"
     name=$1
-    ax_link_bin "$out/$1" "$out/$1.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+    ax_link_bin "$out/$1" "$out/$1.o"
     "$out/$name" > "$out/actual"
     diff -u "$out/$name.expected" "$out/actual"
 }

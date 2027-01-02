@@ -39,7 +39,7 @@ expect() {
 
 expect 0 'Z3 Formal Verification: PROVEN functions: 2$' "$compiler" --verify-only "$ticket"
 "$compiler" "$AX_OBJ_MODE" "$ticket" "$out/ticket.o"
-ax_link_bin "$out/ticket" "$out/ticket.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+ax_link_bin "$out/ticket" "$out/ticket.o"
 "$out/ticket" > "$out/actual"
 echo '[Axiom Stage-1 Native] 42' > "$out/expected"
 diff -u "$out/expected" "$out/actual"

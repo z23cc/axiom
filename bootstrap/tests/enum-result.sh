@@ -92,7 +92,7 @@ TRACE
 
 "$compiler" --verify-only "$out/json.ax"
 "$compiler" "$AX_OBJ_MODE" "$out/json.ax" "$out/json.o"
-ax_link_bin "$out/json" "$out/json.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+ax_link_bin "$out/json" "$out/json.o"
 "$out/json" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 

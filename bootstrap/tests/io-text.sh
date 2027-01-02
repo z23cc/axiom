@@ -30,7 +30,7 @@ fn main() -> u64 uses { Io, Console } {
 }
 AX
 "$compiler" "$AX_OBJ_MODE" "$out/show.ax" "$out/show.o" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
-ax_link_bin "$out/show" "$out/show.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+ax_link_bin "$out/show" "$out/show.o"
 programs="$out/show"
 
 none='false true - 99'

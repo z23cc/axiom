@@ -93,7 +93,7 @@ AX
 
 link() {
     program=$1
-    ax_link_bin "$out/$1" "$out/$1.o" runtime/axiom_core.c runtime/ax_bytes_hw.c runtime/ax_net.c
+    ax_link_bin "$out/$1" "$out/$1.o"
 }
 "$compiler" "$AX_OBJ_MODE" "$out/fault.ax" "$out/fault.o" > "$out/log"
 link fault

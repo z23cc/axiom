@@ -55,7 +55,7 @@ expect() {
 # The original main checks rollback returns 50 before returning commit's 42.
 expect 0 'Z3 Formal Verification: PROVEN functions: 6$' "$compiler" --verify-only "$tx"
 "$compiler" "$AX_OBJ_MODE" "$tx" "$out/transaction.o"
-ax_link_bin "$out/transaction" "$out/transaction.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+ax_link_bin "$out/transaction" "$out/transaction.o"
 "$out/transaction" > "$out/actual"
 echo '[Axiom Stage-1 Native] 42' > "$out/expected"
 diff -u "$out/expected" "$out/actual"

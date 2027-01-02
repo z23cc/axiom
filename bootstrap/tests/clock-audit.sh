@@ -72,7 +72,7 @@ reject() {
 "$compiler" "$AX_OBJ_MODE" "$out/demo.ax" "$out/demo.o"
 test "$(ax_count_calls "$out/demo.s" axiom_clock_now)" -ge 1
 grep -Fq "${AX_SYM_PFX}ax_audit_seq" "$out/demo.s"
-ax_link_bin "$out/demo" "$out/demo.o" runtime/ax_hal.c runtime/ax_net.c
+ax_link_bin "$out/demo" "$out/demo.o"
 before=$(date +%s)
 "$out/demo" > "$out/actual"
 after=$(date +%s)

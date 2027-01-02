@@ -1756,8 +1756,30 @@ fn asm_f64_arith_regs(op: u64, l: u64, r: u64)
 fn asm_compare(nid: u64)
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
+    let op = AstNodes[nid].a;
     let lhs = AstNodes[nid].b;
     let rhs = AstNodes[nid].c;
+    // Fast single-instruction `tst r, #1` for `(x & 1) == 0` / `!= 0`!
+    if (op == 60 || op == 61) && AstNodes[rhs].kind == 1 && AstNodes[rhs].a == 0
+        && AstNodes[lhs].kind == 33 && AstNodes[lhs].a == 75
+    {
+        let al = AstNodes[lhs].b;
+        let ar = AstNodes[lhs].c;
+        let mut vn: u64 = 0;
+        if AstNodes[ar].kind == 1 && AstNodes[ar].a == 1 { vn = al; }
+        else if AstNodes[al].kind == 1 && AstNodes[al].a == 1 { vn = ar; }
+        if vn != 0 {
+            let mut r = asm_reg_of(vn);
+            if r == 0 {
+                asm_expr(vn);
+                r = 0;
+            }
+            Out.str("  tst ");
+            asm_reg(r);
+            Out.str(", #1\n");
+            return;
+        }
+    }
     if AstNodes[rhs].kind == 1 && AstNodes[rhs].a < 4096 {
         let mut l = asm_reg_of(lhs);
         if l == 0 {
@@ -3226,8 +3248,17 @@ fn asm_vec_get_inline(v_slot: u64, idx_node: u64, is_u8: bool, no_bounds: bool, 
         Out.str("  mov x10, x0\n");
         ir = 10;
     }
-    let vr = asm_vec_ptr_reg(v_slot, 9);
+    let hoisted = State[0].hoist_slot == (v_slot + 1);
     if no_bounds {
+        if hoisted {
+            if is_u8 {
+                Out.str("  ldrb w"); Out.u64(dst); Out.str(", [x15, "); asm_reg(ir); Out.str("]\n");
+            } else {
+                Out.str("  ldr "); asm_reg(dst); Out.str(", [x15, "); asm_reg(ir); Out.str(", lsl #3]\n");
+            }
+            return;
+        }
+        let vr = asm_vec_ptr_reg(v_slot, 9);
         Out.str("  ldr x12, ["); asm_reg(vr); Out.str("]\n");
         if is_u8 {
             Out.str("  ldrb w"); Out.u64(dst); Out.str(", [x12, "); asm_reg(ir); Out.str("]\n");
@@ -3236,19 +3267,29 @@ fn asm_vec_get_inline(v_slot: u64, idx_node: u64, is_u8: bool, no_bounds: bool, 
         }
         return;
     }
+    let vr = asm_vec_ptr_reg(v_slot, 9);
     let l_slow = asm_lbl();
     let l_done = asm_lbl();
     Out.str("  ldr x12, ["); asm_reg(vr); Out.str(", #8]\n  cmp "); asm_reg(ir); Out.str(", x12\n  b.hs L"); Out.u64(l_slow); Out.str("\n");
-    Out.str("  ldr x12, ["); asm_reg(vr); Out.str("]\n");
-    if is_u8 {
-        Out.str("  ldrb w"); Out.u64(dst); Out.str(", [x12, "); asm_reg(ir); Out.str("]\n");
+    if hoisted {
+        if is_u8 {
+            Out.str("  ldrb w"); Out.u64(dst); Out.str(", [x15, "); asm_reg(ir); Out.str("]\n");
+        } else {
+            Out.str("  ldr "); asm_reg(dst); Out.str(", [x15, "); asm_reg(ir); Out.str(", lsl #3]\n");
+        }
     } else {
-        Out.str("  ldr "); asm_reg(dst); Out.str(", [x12, "); asm_reg(ir); Out.str(", lsl #3]\n");
+        Out.str("  ldr x12, ["); asm_reg(vr); Out.str("]\n");
+        if is_u8 {
+            Out.str("  ldrb w"); Out.u64(dst); Out.str(", [x12, "); asm_reg(ir); Out.str("]\n");
+        } else {
+            Out.str("  ldr "); asm_reg(dst); Out.str(", [x12, "); asm_reg(ir); Out.str(", lsl #3]\n");
+        }
     }
     Out.str("  b L"); Out.u64(l_done); Out.str("\n");
     asm_emit_label(l_slow);
     Out.str("  mov x0, "); asm_reg(vr); Out.str("\n  mov x1, "); asm_reg(ir); Out.str("\n");
     if is_u8 { Out.str("  bl _axiom_vec_u8_get\n"); } else { Out.str("  bl _axiom_vec_get\n"); }
+    if hoisted { Out.str("  ldr x15, ["); asm_reg(vr); Out.str("]\n"); }
     if dst != 0 { Out.str("  mov "); asm_reg(dst); Out.str(", x0\n"); }
     asm_emit_label(l_done);
 }
@@ -3287,8 +3328,19 @@ fn asm_vec_set_inline(v_slot: u64, idx_node: u64, val_node: u64, is_u8: bool, no
     if is_u8 && !is_zero && !asm_fits_byte(val_node) {
         Out.str("  cmp "); asm_reg(val_reg); Out.str(", #255\n  b.hi _ax_fault_1\n");
     }
-    let vr = asm_vec_ptr_reg(v_slot, 9);
+    let hoisted = State[0].hoist_slot == (v_slot + 1);
     if no_bounds {
+        if hoisted {
+            if is_u8 {
+                if is_zero { Out.str("  strb wzr, [x15, "); } else { Out.str("  strb w"); Out.u64(val_reg); Out.str(", [x15, "); }
+                asm_reg(ir); Out.str("]\n");
+            } else {
+                if is_zero { Out.str("  str xzr, [x15, "); } else { Out.str("  str "); asm_reg(val_reg); Out.str(", [x15, "); }
+                asm_reg(ir); Out.str(", lsl #3]\n");
+            }
+            return;
+        }
+        let vr = asm_vec_ptr_reg(v_slot, 9);
         Out.str("  ldr x12, ["); asm_reg(vr); Out.str("]\n");
         if is_u8 {
             if is_zero { Out.str("  strb wzr, [x12, "); } else { Out.str("  strb w"); Out.u64(val_reg); Out.str(", [x12, "); }
@@ -3299,22 +3351,34 @@ fn asm_vec_set_inline(v_slot: u64, idx_node: u64, val_node: u64, is_u8: bool, no
         }
         return;
     }
+    let vr = asm_vec_ptr_reg(v_slot, 9);
     let l_slow = asm_lbl();
     let l_done = asm_lbl();
     Out.str("  ldr x12, ["); asm_reg(vr); Out.str(", #8]\n  cmp "); asm_reg(ir); Out.str(", x12\n  b.hs L"); Out.u64(l_slow); Out.str("\n");
-    Out.str("  ldr x12, ["); asm_reg(vr); Out.str("]\n");
-    if is_u8 {
-        if is_zero { Out.str("  strb wzr, [x12, "); } else { Out.str("  strb w"); Out.u64(val_reg); Out.str(", [x12, "); }
-        asm_reg(ir); Out.str("]\n");
+    if hoisted {
+        if is_u8 {
+            if is_zero { Out.str("  strb wzr, [x15, "); } else { Out.str("  strb w"); Out.u64(val_reg); Out.str(", [x15, "); }
+            asm_reg(ir); Out.str("]\n");
+        } else {
+            if is_zero { Out.str("  str xzr, [x15, "); } else { Out.str("  str "); asm_reg(val_reg); Out.str(", [x15, "); }
+            asm_reg(ir); Out.str(", lsl #3]\n");
+        }
     } else {
-        if is_zero { Out.str("  str xzr, [x12, "); } else { Out.str("  str "); asm_reg(val_reg); Out.str(", [x12, "); }
-        asm_reg(ir); Out.str(", lsl #3]\n");
+        Out.str("  ldr x12, ["); asm_reg(vr); Out.str("]\n");
+        if is_u8 {
+            if is_zero { Out.str("  strb wzr, [x12, "); } else { Out.str("  strb w"); Out.u64(val_reg); Out.str(", [x12, "); }
+            asm_reg(ir); Out.str("]\n");
+        } else {
+            if is_zero { Out.str("  str xzr, [x12, "); } else { Out.str("  str "); asm_reg(val_reg); Out.str(", [x12, "); }
+            asm_reg(ir); Out.str(", lsl #3]\n");
+        }
     }
     Out.str("  b L"); Out.u64(l_done); Out.str("\n");
     asm_emit_label(l_slow);
     Out.str("  mov x0, "); asm_reg(vr); Out.str("\n  mov x1, "); asm_reg(ir);
     if is_zero { Out.str("\n  movz x2, #0\n"); } else { Out.str("\n  mov x2, "); asm_reg(val_reg); Out.str("\n"); }
     if is_u8 { Out.str("  bl _axiom_vec_u8_set\n"); } else { Out.str("  bl _axiom_vec_set\n"); }
+    if hoisted { Out.str("  ldr x15, ["); asm_reg(vr); Out.str("]\n"); }
     asm_emit_label(l_done);
 }
 
@@ -3949,6 +4013,73 @@ fn asm_extract_field_expr(nid: u64)
     asm_sp_adjust(false, rbytes);
 }
 
+// Returns true iff `nid` is a trap-free, side-effect-free scalar expression safe to speculate for `csel`.
+fn asm_is_pure_scalar(nid: u64, depth: u64) -> bool
+    uses { AstNodes, OptNodes }
+{
+    if nid == 0 || depth > 8 { return false; }
+    let ty = AstNodes[nid].ty;
+    if ty != 2 && ty != 3 && ty != 7 { return false; }
+    let k = AstNodes[nid].kind;
+    if k == 1 || k == 2 || k == 9 { return true; }
+    if k == 6 { return asm_is_pure_scalar(AstNodes[nid].a, depth + 1); }
+    if k == 33 {
+        let op = AstNodes[nid].a;
+        if (op == 77 || op == 78) && AstNodes[AstNodes[nid].c].kind != 1 { return false; }
+        return asm_is_pure_scalar(AstNodes[nid].b, depth + 1) && asm_is_pure_scalar(AstNodes[nid].c, depth + 1);
+    }
+    if k == 3 {
+        let op = AstNodes[nid].a;
+        if ty == 2 && op >= 40 && op <= 42 && (mir_opt_flags(nid) & 4) != 0 {
+            return asm_is_pure_scalar(AstNodes[nid].b, depth + 1) && asm_is_pure_scalar(AstNodes[nid].c, depth + 1);
+        }
+        if op >= 60 && op <= 65 && AstNodes[AstNodes[nid].b].ty != 6 && AstNodes[AstNodes[nid].c].ty != 6 {
+            return asm_is_pure_scalar(AstNodes[nid].b, depth + 1) && asm_is_pure_scalar(AstNodes[nid].c, depth + 1);
+        }
+    }
+    false
+}
+
+// Like `asm_is_pure_scalar`, but allows a single non-trapping bounds-elided Vec load in a condition (always executed once).
+fn asm_is_pure_cond_op(nid: u64, depth: u64) -> bool
+    uses { AstNodes, ListItems, Methods, OptNodes }
+{
+    if asm_is_pure_scalar(nid, depth) { return true; }
+    if nid == 0 || depth > 4 { return false; }
+    let k = AstNodes[nid].kind;
+    if (k == 22 || k == 113) && (mir_opt_flags(nid) & 1) != 0 {
+        return asm_is_pure_scalar(AstNodes[nid].b, depth + 1);
+    }
+    if (k == 7 || k == 100) && AstNodes[nid].d == 2 && (mir_opt_flags(nid) & 1) != 0 {
+        let sym = Methods[AstNodes[nid].e].symbol;
+        if same_text(sym, "axiom_vec_get") || same_text(sym, "axiom_vec_u8_get") {
+            return AstNodes[nid].b != 0 && asm_is_pure_scalar(ListItems[AstNodes[nid].b].node_id, depth + 1);
+        }
+    }
+    false
+}
+
+fn asm_is_csel_cmp(cond: u64) -> bool
+    uses { AstNodes, ListItems, Methods, OptNodes }
+{
+    if cond == 0 || AstNodes[cond].kind != 3 { return false; }
+    let op = AstNodes[cond].a;
+    if op < 60 || op > 65 { return false; }
+    let l = AstNodes[cond].b;
+    let r = AstNodes[cond].c;
+    if AstNodes[l].ty == 6 || AstNodes[r].ty == 6 { return false; }
+    asm_is_pure_cond_op(l, 0) && asm_is_pure_cond_op(r, 0)
+}
+
+fn asm_unwrap_single_expr(nid: u64) -> u64
+    uses { AstNodes }
+{
+    if nid != 0 && AstNodes[nid].kind == 20 && AstNodes[nid].a == 0 && AstNodes[nid].b != 0 {
+        return AstNodes[nid].b;
+    }
+    nid
+}
+
 // Unified `if` expression (`k == 25`), `Option` match (`k == 152`), and `Result`/union match (`k == 193`).
 fn asm_cond_or_variant_expr(nid: u64)
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
@@ -3956,6 +4087,21 @@ fn asm_cond_or_variant_expr(nid: u64)
     let k = AstNodes[nid].kind;
     let res_ind = asm_is_indirect(AstNodes[nid].ty);
     if k == 25 {
+        let cond = AstNodes[nid].a;
+        let b_expr = asm_unwrap_single_expr(AstNodes[nid].b);
+        let c_expr = asm_unwrap_single_expr(AstNodes[nid].c);
+        if !res_ind && !asm_is_option_pair(AstNodes[nid].ty) && asm_is_csel_cmp(cond)
+            && asm_is_pure_scalar(b_expr, 0) && asm_is_pure_scalar(c_expr, 0)
+        {
+            let signed = AstNodes[AstNodes[cond].b].ty == 7 || AstNodes[AstNodes[cond].c].ty == 7;
+            asm_expr_to(b_expr, 13);
+            asm_expr_to(c_expr, 14);
+            asm_compare(cond);
+            Out.str("  csel x0, x13, x14, ");
+            Out.str(asm_cond_str(AstNodes[cond].a, signed, false));
+            Out.str("\n");
+            return;
+        }
         let l_else = asm_lbl();
         let l_end = asm_lbl();
         if res_ind {
@@ -5171,6 +5317,187 @@ fn asm_table_assign(nid: u64)
     Out.str("  str x0, [x12]\n");
 }
 
+// Branchless ARM64 `csel` for `if cond { v = e1; } [else { v = e2; }]` on a register-allocated scalar `v`.
+fn asm_try_csel_if_stmt(nid: u64) -> bool
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
+{
+    let cond = AstNodes[nid].a;
+    if !asm_is_csel_cmp(cond) { return false; }
+    let tb = AstNodes[nid].b;
+    let eb = AstNodes[nid].c;
+    if tb == 0 || AstNodes[tb].kind != 20 || AstNodes[tb].b != 0 { return false; }
+    let ta = AstNodes[tb].a;
+    if ta == 0 || ListItems[ta].next != 0 { return false; }
+    let s1 = ListItems[ta].node_id;
+    if AstNodes[s1].kind != 11 || AstNodes[AstNodes[s1].a].kind == 43 { return false; }
+    let slot = AstNodes[s1].e;
+    let e1 = AstNodes[s1].c;
+    let rty = AstNodes[e1].ty;
+    let fi = State[0].fn_id;
+    if is_owner(rty) || asm_is_indirect(rty) || asm_is_option_pair(rty) { return false; }
+    if !asm_slot_in_reg(fi, slot) || asm_slot_is_mut_self(fi, slot) || asm_slot_is_f64_reg(fi, slot) { return false; }
+    if !asm_is_pure_scalar(e1, 0) { return false; }
+    let mut e2: u64 = 0;
+    if eb != 0 {
+        if AstNodes[eb].kind != 20 || AstNodes[eb].b != 0 { return false; }
+        let ea = AstNodes[eb].a;
+        if ea == 0 || ListItems[ea].next != 0 { return false; }
+        let s2 = ListItems[ea].node_id;
+        if AstNodes[s2].kind != 11 || AstNodes[AstNodes[s2].a].kind == 43 || AstNodes[s2].e != slot { return false; }
+        e2 = AstNodes[s2].c;
+        if !asm_is_pure_scalar(e2, 0) { return false; }
+    }
+    let vr = asm_slot_reg(slot);
+    let signed = AstNodes[AstNodes[cond].b].ty == 7 || AstNodes[AstNodes[cond].c].ty == 7;
+    asm_expr_to(e1, 13);
+    if e2 != 0 {
+        asm_expr_to(e2, 14);
+    }
+    asm_compare(cond);
+    Out.str("  csel ");
+    asm_reg(vr);
+    Out.str(", x13, ");
+    if e2 != 0 { asm_reg(14); } else { asm_reg(vr); }
+    Out.str(", ");
+    Out.str(asm_cond_str(AstNodes[cond].a, signed, false));
+    Out.str("\n");
+    true
+}
+
+// LICM helpers: detects loops safe to hoist a loop-invariant `Vec.data` pointer into `x15`.
+fn asm_loop_is_x15_safe_list(head: u64, depth: u64) -> bool
+    uses { AstNodes, ListItems, Methods, Params }
+{
+    let mut cur = head;
+    while cur != 0 {
+        if !asm_loop_is_x15_safe(ListItems[cur].node_id, depth + 1) { return false; }
+        cur = ListItems[cur].next;
+    }
+    true
+}
+
+fn asm_loop_is_x15_safe(nid: u64, depth: u64) -> bool
+    uses { AstNodes, ListItems, Methods, Params }
+{
+    if nid == 0 { return true; }
+    if depth > 32 { return false; }
+    let k = AstNodes[nid].kind;
+    if k == 1 || k == 2 || k == 9 || k == 160 || k == 161 { return true; }
+    if asm_is_indirect(AstNodes[nid].ty) { return false; }
+    if k == 3 || k == 33 {
+        return asm_loop_is_x15_safe(AstNodes[nid].b, depth + 1) && asm_loop_is_x15_safe(AstNodes[nid].c, depth + 1);
+    }
+    if k == 6 || k == 32 || k == 15 {
+        return asm_loop_is_x15_safe(AstNodes[nid].a, depth + 1);
+    }
+    if k == 10 || k == 11 {
+        if k == 11 && AstNodes[AstNodes[nid].a].kind == 43 { return false; }
+        if is_owner(AstNodes[AstNodes[nid].c].ty) { return false; }
+        return asm_loop_is_x15_safe(AstNodes[nid].c, depth + 1);
+    }
+    if k == 12 {
+        return asm_loop_is_x15_safe(AstNodes[nid].a, depth + 1);
+    }
+    if k == 20 {
+        return asm_loop_is_x15_safe_list(AstNodes[nid].a, depth + 1) && asm_loop_is_x15_safe(AstNodes[nid].b, depth + 1);
+    }
+    if k == 13 || k == 25 {
+        return asm_loop_is_x15_safe(AstNodes[nid].a, depth + 1)
+            && asm_loop_is_x15_safe(AstNodes[nid].b, depth + 1)
+            && asm_loop_is_x15_safe(AstNodes[nid].c, depth + 1);
+    }
+    if k == 14 {
+        return asm_loop_is_x15_safe(AstNodes[nid].a, depth + 1) && asm_loop_is_x15_safe(AstNodes[nid].b, depth + 1);
+    }
+    if k == 270 {
+        return asm_loop_is_x15_safe(AstNodes[nid].a, depth + 1)
+            && asm_loop_is_x15_safe(AstNodes[nid].c, depth + 1)
+            && asm_loop_is_x15_safe(AstNodes[nid].b, depth + 1);
+    }
+    if k == 22 || k == 113 {
+        return asm_loop_is_x15_safe(AstNodes[nid].b, depth + 1);
+    }
+    if (k == 7 || k == 100) && AstNodes[nid].d == 2 {
+        let sym = Methods[AstNodes[nid].e].symbol;
+        if same_text(sym, "axiom_vec_get") || same_text(sym, "axiom_vec_u8_get")
+            || same_text(sym, "axiom_vec_set") || same_text(sym, "axiom_vec_u8_set")
+            || same_text(sym, "axiom_vec_len") || same_text(sym, "axiom_vec_u8_len")
+        {
+            return asm_loop_is_x15_safe_list(AstNodes[nid].b, depth + 1);
+        }
+    }
+    false
+}
+
+fn asm_loop_first_vec(nid: u64, depth: u64) -> u64
+    uses { AstNodes, ListItems, Methods }
+{
+    if nid == 0 || depth > 32 { return 0; }
+    let k = AstNodes[nid].kind;
+    if k == 22 || k == 113 { return AstNodes[nid].e + 1; }
+    if (k == 7 || k == 100) && AstNodes[nid].d == 2 {
+        let sym = Methods[AstNodes[nid].e].symbol;
+        if same_text(sym, "axiom_vec_get") || same_text(sym, "axiom_vec_u8_get")
+            || same_text(sym, "axiom_vec_set") || same_text(sym, "axiom_vec_u8_set")
+        {
+            return AstNodes[nid].f + 1;
+        }
+    }
+    if k == 20 {
+        let mut cur = AstNodes[nid].a;
+        while cur != 0 {
+            let h = asm_loop_first_vec(ListItems[cur].node_id, depth + 1);
+            if h != 0 { return h; }
+            cur = ListItems[cur].next;
+        }
+        return asm_loop_first_vec(AstNodes[nid].b, depth + 1);
+    }
+    if k == 10 || k == 11 { return asm_loop_first_vec(AstNodes[nid].c, depth + 1); }
+    if k == 15 || k == 12 || k == 6 || k == 32 { return asm_loop_first_vec(AstNodes[nid].a, depth + 1); }
+    if k == 3 || k == 33 {
+        let h = asm_loop_first_vec(AstNodes[nid].b, depth + 1);
+        if h != 0 { return h; }
+        return asm_loop_first_vec(AstNodes[nid].c, depth + 1);
+    }
+    if k == 13 || k == 25 {
+        let h1 = asm_loop_first_vec(AstNodes[nid].a, depth + 1);
+        if h1 != 0 { return h1; }
+        let h2 = asm_loop_first_vec(AstNodes[nid].b, depth + 1);
+        if h2 != 0 { return h2; }
+        return asm_loop_first_vec(AstNodes[nid].c, depth + 1);
+    }
+    if k == 14 || k == 270 {
+        let h1 = asm_loop_first_vec(AstNodes[nid].a, depth + 1);
+        if h1 != 0 { return h1; }
+        return asm_loop_first_vec(AstNodes[nid].b, depth + 1);
+    }
+    0
+}
+
+fn asm_loop_slot_unmodified(nid: u64, slot: u64, depth: u64) -> bool
+    uses { AstNodes, ListItems }
+{
+    if nid == 0 || depth > 32 { return true; }
+    let k = AstNodes[nid].kind;
+    if (k == 10 || k == 11) && AstNodes[nid].e == slot { return false; }
+    if k == 20 {
+        let mut cur = AstNodes[nid].a;
+        while cur != 0 {
+            if !asm_loop_slot_unmodified(ListItems[cur].node_id, slot, depth + 1) { return false; }
+            cur = ListItems[cur].next;
+        }
+        return asm_loop_slot_unmodified(AstNodes[nid].b, slot, depth + 1);
+    }
+    if k == 13 || k == 25 {
+        return asm_loop_slot_unmodified(AstNodes[nid].b, slot, depth + 1)
+            && asm_loop_slot_unmodified(AstNodes[nid].c, slot, depth + 1);
+    }
+    if k == 14 || k == 270 {
+        return asm_loop_slot_unmodified(AstNodes[nid].b, slot, depth + 1);
+    }
+    true
+}
+
 fn asm_block(blk: u64, outer: u64) -> bool
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
@@ -5306,6 +5633,10 @@ fn asm_block(blk: u64, outer: u64) -> bool
             asm_ret(AstNodes[nid].a, live);
             return true;
         } else if k == 13 {
+            if asm_try_csel_if_stmt(nid) {
+                cur = ListItems[cur].next;
+                continue;
+            }
             let l_else = asm_lbl();
             let l_end = asm_lbl();
             let else_blk = AstNodes[nid].c;
@@ -5328,17 +5659,40 @@ fn asm_block(blk: u64, outer: u64) -> bool
                 asm_emit_label(l_end);
             }
         } else if k == 14 {
+            let mut hoisted_here: u64 = 0;
+            if State[0].hoist_slot == 0 && asm_loop_is_x15_safe(AstNodes[nid].a, 0) && asm_loop_is_x15_safe(AstNodes[nid].b, 0) {
+                let cand = asm_loop_first_vec(AstNodes[nid].b, 0);
+                let cand2 = if cand != 0 { cand } else { asm_loop_first_vec(AstNodes[nid].a, 0) };
+                if cand2 != 0 && asm_loop_slot_unmodified(AstNodes[nid].b, cand2 - 1, 0) {
+                    let hvr = asm_vec_ptr_reg(cand2 - 1, 9);
+                    Out.str("  ldr x15, ["); asm_reg(hvr); Out.str("]\n");
+                    State[0].hoist_slot = cand2;
+                    hoisted_here = cand2;
+                }
+            }
             let l_cond = asm_lbl();
             let l_end = asm_lbl();
-            asm_emit_label(l_cond);
-            asm_branch_false(AstNodes[nid].a, l_end);
-            let boundary = asm_push_loop(l_cond, l_end, live);
-            if !asm_block(AstNodes[nid].b, boundary) {
-                Out.str("  b L");
-                Out.u64(l_cond);
-                Out.str("\n");
+            if asm_is_csel_cmp(AstNodes[nid].a) {
+                let l_body = asm_lbl();
+                asm_branch_false(AstNodes[nid].a, l_end);
+                asm_emit_label(l_body);
+                let boundary = asm_push_loop(l_cond, l_end, live);
+                let _be = asm_block(AstNodes[nid].b, boundary);
+                asm_emit_label(l_cond);
+                asm_branch_true(AstNodes[nid].a, l_body);
+                asm_emit_label(l_end);
+            } else {
+                asm_emit_label(l_cond);
+                asm_branch_false(AstNodes[nid].a, l_end);
+                let boundary = asm_push_loop(l_cond, l_end, live);
+                if !asm_block(AstNodes[nid].b, boundary) {
+                    Out.str("  b L");
+                    Out.u64(l_cond);
+                    Out.str("\n");
+                }
+                asm_emit_label(l_end);
             }
-            asm_emit_label(l_end);
+            if hoisted_here != 0 { State[0].hoist_slot = 0; }
         } else if k == 270 {
             let slot = AstNodes[nid].e;
             let in_reg = asm_slot_in_reg(State[0].fn_id, slot);
@@ -5354,6 +5708,16 @@ fn asm_block(blk: u64, outer: u64) -> bool
             }
             asm_expr(AstNodes[nid].c);
             Out.str("  str x0, [sp, #-16]!\n");
+            let mut hoisted_here: u64 = 0;
+            if State[0].hoist_slot == 0 && asm_loop_is_x15_safe(AstNodes[nid].b, 0) {
+                let cand = asm_loop_first_vec(AstNodes[nid].b, 0);
+                if cand != 0 && (cand - 1) != slot && asm_loop_slot_unmodified(AstNodes[nid].b, cand - 1, 0) {
+                    let hvr = asm_vec_ptr_reg(cand - 1, 9);
+                    Out.str("  ldr x15, ["); asm_reg(hvr); Out.str("]\n");
+                    State[0].hoist_slot = cand;
+                    hoisted_here = cand;
+                }
+            }
             asm_emit_label(l_cond);
             Out.str("  ldr x9, [sp]\n");
             if in_reg {
@@ -5394,6 +5758,7 @@ fn asm_block(blk: u64, outer: u64) -> bool
             Out.str("\n");
             asm_emit_label(l_end);
             Out.str("  add sp, sp, #16\n");
+            if hoisted_here != 0 { State[0].hoist_slot = 0; }
         } else if k == 160 || k == 161 {
             asm_emit_cleanup(live, 0, k);
             return true;
@@ -5470,6 +5835,14 @@ fn asm_fn(fi: u64)
         mir_assign_regs_linear_scan(fi, 10, true);
     }
     State[0].tmp = asm_temp_spill_base(fi);
+    let ntok = Fns[fi].name_tok;
+    if Tokens[ntok].kind == 20 && Tokens[ntok].len > 7
+        && State[0].text.slice_eq(Tokens[ntok].start, Tokens[ntok].start + 7, "__axrt_")
+    {
+        Out.str(".globl ");
+        asm_fn_sym(fi);
+        Out.str("\n");
+    }
     Out.str(".p2align 2\n");
     asm_fn_sym(fi);
     Out.str(":\n");
@@ -5856,8 +6229,13 @@ fn asm_emit_prelude(is_linux: bool)
     Out.str(".p2align 2\n_ax_mem_argv:\n  adrp x9, _ax_rt_argv@PAGE\n  ldr x0, [x9, _ax_rt_argv@PAGEOFF]\n  ret\n");
     Out.str(".p2align 2\n_ax_mem_envp:\n  adrp x9, _ax_rt_envp@PAGE\n  ldr x0, [x9, _ax_rt_envp@PAGEOFF]\n  ret\n");
     Out.str(".p2align 2\n_ax_mem_apple:\n  adrp x9, _ax_rt_apple@PAGE\n  ldr x0, [x9, _ax_rt_apple@PAGEOFF]\n  ret\n");
-    Out.str(".p2align 2\n_ax_mem_rt_base:\n  adrp x0, _ax_rt_globals@PAGE\n  add x0, x0, _ax_rt_globals@PAGEOFF\n  ret\n");
+    if is_linux {
+        Out.str(".p2align 2\n_ax_mem_rt_base:\n  adrp x0, _ax_rt_globals@PAGE\n  add x0, x0, _ax_rt_globals@PAGEOFF\n  movz x10, #2\n  str x10, [x0, #8000]\n  ret\n");
+    } else {
+        Out.str(".p2align 2\n_ax_mem_rt_base:\n  adrp x0, _ax_rt_globals@PAGE\n  add x0, x0, _ax_rt_globals@PAGEOFF\n  ret\n");
+    }
     Out.str(".p2align 2\n_ax_mem_call1:\n  stp x29, x30, [sp, #-16]!\n  mov x29, sp\n  mov x9, x0\n  mov x0, x1\n  blr x9\n  ldp x29, x30, [sp], #16\n  ret\n");
+    Out.str(".p2align 2\n_ax_mem_call2:\n  stp x29, x30, [sp, #-16]!\n  mov x29, sp\n  mov x9, x0\n  mov x0, x1\n  mov x1, x2\n  blr x9\n  ldp x29, x30, [sp], #16\n  ret\n");
 
     // Map / Vec Option & default wrappers.
     Out.str("\n.p2align 2\n_ax_map_get_or:\n");
@@ -5979,11 +6357,14 @@ fn asm_emit_str_const(id: u64, tok: u64)
     Out.str("0\n");
 }
 
-fn emit_arm64_asm_inner(is_tests: bool, is_linux: bool) -> u64
+// `mode`: 0 = normal executable/object, 1 = test runner, 2 = standalone runtime library (no `_main`)
+fn emit_arm64_asm_inner(mode: u64, is_linux: bool) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
 {
+    let is_tests = mode == 1;
+    let is_rt = mode == 2;
     let mut main_fi: u64 = 0;
-    if !is_tests {
+    if mode == 0 {
         main_fi = find_main();
     }
     cache_compute_schema_hash();
@@ -6045,6 +6426,7 @@ fn emit_arm64_asm_inner(is_tests: bool, is_linux: bool) -> u64
         }
     }
 
+    if !is_rt {
     // `_main(w0 = argc, x1 = argv, x2 = envp, x3 = apple)` entry point.
     Out.str(".globl _main\n.p2align 2\n_main:\n");
     Out.str("  stp x29, x30, [sp, #-16]!\n  mov x29, sp\n  stp x19, x20, [sp, #-16]!\n");
@@ -6102,6 +6484,7 @@ fn emit_arm64_asm_inner(is_tests: bool, is_linux: bool) -> u64
             Out.str("  bl _ax_print_u64\n");
         }
         Out.str("  bl _ax_print_nl\n  mov w0, #0\n  ldp x19, x20, [sp], #16\n  ldp x29, x30, [sp], #16\n  ret\n\n");
+    }
     }
 
     // Read-only constant pool for strings (lossless for any byte sequence).
@@ -6219,25 +6602,37 @@ fn asm_write_linux_gas(s: str)
 pub fn emit_arm64_asm_module() -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
 {
-    emit_arm64_asm_inner(false, false)
+    emit_arm64_asm_inner(0, false)
 }
 
 pub fn emit_arm64_asm_tests() -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
 {
-    emit_arm64_asm_inner(true, false)
+    emit_arm64_asm_inner(1, false)
+}
+
+pub fn emit_arm64_rt_asm(is_linux: bool) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
+{
+    if is_linux {
+        let _n = emit_arm64_asm_inner(2, true);
+        let raw = Out.snapshot();
+        asm_write_linux_gas(raw);
+        return Out.len();
+    }
+    emit_arm64_asm_inner(2, false)
 }
 
 pub fn emit_linux_arm64_asm_raw(is_tests: bool) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
 {
-    emit_arm64_asm_inner(is_tests, true)
+    emit_arm64_asm_inner(if is_tests { 1 } else { 0 }, true)
 }
 
 pub fn emit_linux_arm64_asm_module() -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
 {
-    let _n = emit_arm64_asm_inner(false, true);
+    let _n = emit_arm64_asm_inner(0, true);
     let raw = Out.snapshot();
     asm_write_linux_gas(raw);
     Out.len()

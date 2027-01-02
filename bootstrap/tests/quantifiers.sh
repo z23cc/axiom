@@ -27,7 +27,7 @@ expect() {
 }
 
 link_llvm() {
-    ax_link_bin "$out/$1" "$out/$1.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+    ax_link_bin "$out/$1" "$out/$1.o"
 }
 
 queries=examples/quantifiers/queries.ax

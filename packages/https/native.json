@@ -1,1 +1,0 @@
-{"sources":["https.c","request.c"],"pkg_config":["libcurl >= 8.14.1"],"libraries":[],"cflags":[]}

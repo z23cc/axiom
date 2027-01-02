@@ -73,7 +73,7 @@ TRACE
 
 
 "$compiler" "$AX_OBJ_MODE" "$out/transfers.ax" "$out/transfers.o"
-ax_link_bin "$out/transfers" "$out/transfers.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+ax_link_bin "$out/transfers" "$out/transfers.o"
 "$out/transfers" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 

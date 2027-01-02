@@ -65,7 +65,7 @@ fn compile(mode: str, in_path: str, out_path: str, use_cache: bool)
 {
     cache_init(use_cache);
     reset_compiler_tables();
-    let _s = State.insert("", 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0);
+    let _s = State.insert("", 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, 0);
     build_words();
     build_symbols();
     build_types();
@@ -185,6 +185,33 @@ fn compile(mode: str, in_path: str, out_path: str, use_cache: bool)
         } else {
             Console.print("[axiomc-self] ARM64 OBJ OK | modules:", LoadedMods.len(), "| tables:", Tables.len(), "| fns:", Fns.len(), "| insns:", State[0].tmp, "| obj_bytes:", bytes);
         }
+        return;
+    }
+    if is_mode(mode, "--rt-obj-arm64") {
+        check_backend_tests(0);
+        let bytes = emit_arm64_rt_obj();
+        if !Out.write_file(out_path) {
+            output_failed(out_path);
+        }
+        Console.print("[axiomc-self] ARM64 RT OBJ OK | fns:", Fns.len(), "| obj_bytes:", bytes);
+        return;
+    }
+    if is_mode(mode, "--rt-obj-x86_64") {
+        check_backend_tests(0);
+        let bytes = emit_x86_64_rt_obj();
+        if !Out.write_file(out_path) {
+            output_failed(out_path);
+        }
+        Console.print("[axiomc-self] X86_64 RT OBJ OK | fns:", Fns.len(), "| obj_bytes:", bytes);
+        return;
+    }
+    if is_mode(mode, "--rt-asm-linux-arm64") {
+        check_backend_tests(0);
+        let bytes = emit_arm64_rt_asm(true);
+        if !Out.write_file(out_path) {
+            output_failed(out_path);
+        }
+        Console.print("[axiomc-self] LINUX ARM64 RT ASM OK | fns:", Fns.len(), "| asm_bytes:", bytes);
         return;
     }
     if is_mode(mode, "--asm-linux-arm64") {
@@ -346,30 +373,25 @@ fn cli_ensure_runtime() -> bool
     uses { Ffi, Console }
 {
     sys_mkdir_p("target/bootstrap/runtime");
-    let c1_mt = sys_mtime("runtime/axiom_core.c");
-    let o1_mt = sys_mtime("target/bootstrap/runtime/axiom_core.o");
-    if o1_mt == 0 || c1_mt > o1_mt {
-        let rc = sys_run("cc -O2 -ffunction-sections -fdata-sections -c runtime/axiom_core.c -o target/bootstrap/runtime/axiom_core.o");
-        if rc != 0 {
-            Console.print("error: failed compiling runtime/axiom_core.c");
-            return false;
+    let src_mt = sys_mtime("bootstrap/boot_rt.ax");
+    let obj_mt = sys_mtime("target/bootstrap/runtime/boot_rt.o");
+    if obj_mt == 0 || src_mt > obj_mt {
+        let exe = sys_exe();
+        let host = sys_host();
+        let mut cmd = StrBuf.with_capacity(256);
+        if host == "darwin-arm64" {
+            cmd.push_str(exe);
+            cmd.push_str(" --rt-obj-arm64 bootstrap/boot_rt.ax target/bootstrap/runtime/boot_rt.o >/dev/null");
+        } else if host == "linux-x86_64" {
+            cmd.push_str(exe);
+            cmd.push_str(" --rt-obj-x86_64 bootstrap/boot_rt.ax target/bootstrap/runtime/boot_rt.o >/dev/null");
+        } else {
+            cmd.push_str(exe);
+            cmd.push_str(" --rt-asm-linux-arm64 bootstrap/boot_rt.ax target/bootstrap/runtime/boot_rt.s >/dev/null && cc -c target/bootstrap/runtime/boot_rt.s -o target/bootstrap/runtime/boot_rt.o");
         }
-    }
-    let c2_mt = sys_mtime("runtime/ax_bytes_hw.c");
-    let o2_mt = sys_mtime("target/bootstrap/runtime/ax_bytes_hw.o");
-    if o2_mt == 0 || c2_mt > o2_mt {
-        let rc = sys_run("cc -O2 -ffunction-sections -fdata-sections -c runtime/ax_bytes_hw.c -o target/bootstrap/runtime/ax_bytes_hw.o");
+        let rc = sys_run(cmd.as_str());
         if rc != 0 {
-            Console.print("error: failed compiling runtime/ax_bytes_hw.c");
-            return false;
-        }
-    }
-    let c3_mt = sys_mtime("runtime/ax_tensor.c");
-    let o3_mt = sys_mtime("target/bootstrap/runtime/ax_tensor.o");
-    if o3_mt == 0 || c3_mt > o3_mt {
-        let rc = sys_run("cc -O2 -ffunction-sections -fdata-sections -c runtime/ax_tensor.c -o target/bootstrap/runtime/ax_tensor.o");
-        if rc != 0 {
-            Console.print("error: failed compiling runtime/ax_tensor.c");
+            Console.print("error: failed building pure-Axiom runtime object target/bootstrap/runtime/boot_rt.o");
             return false;
         }
     }
@@ -419,7 +441,7 @@ fn cli_link_obj(obj_path: str, out_bin: str) -> bool
         cmd.push_str(rt_a);
         cmd.push_str(" ");
     } else {
-        cmd.push_str(" target/bootstrap/runtime/axiom_core.o target/bootstrap/runtime/ax_bytes_hw.o target/bootstrap/runtime/ax_tensor.o ");
+        cmd.push_str(" target/bootstrap/runtime/boot_rt.o ");
     }
     if host == "darwin-arm64" || host == "darwin-x86_64" {
         cmd.push_str("-Wl,-dead_strip -o ");
@@ -447,6 +469,9 @@ fn cli_native_obj_mode(is_tests: bool) -> str
         if is_tests { return "--test-obj-x86_64"; }
         return "--obj-x86_64";
     }
+    if host == "linux-arm64" {
+        return "--asm-linux-arm64";
+    }
     if is_tests { return "--test-asm-x86_64-darwin"; }
     "--asm-x86_64-darwin"
 }
@@ -463,7 +488,7 @@ fn cli_try_direct_exe(src: str, out_bin: str, is_tests: bool) -> bool
     }
     cache_init(false);
     reset_compiler_tables();
-    let _s = State.insert("", 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0);
+    let _s = State.insert("", 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, 0);
     build_words();
     build_symbols();
     build_types();
@@ -525,7 +550,7 @@ fn cli_build_native_bin(src: str, out_bin: str, is_tests: bool, use_cache: bool)
     let mut obj_p = StrBuf.with_capacity(64);
     obj_p.push_str("/tmp/ax_self_");
     obj_p.push_u64(sys_pid());
-    if host == "darwin-x86_64" {
+    if host == "darwin-x86_64" || host == "linux-arm64" {
         obj_p.push_str(".s");
         let sp = obj_p.as_str();
         compile(mode, src, sp, use_cache);
@@ -649,6 +674,9 @@ fn is_low_level_flag(flag: str) -> bool {
         || is_mode(flag, "--asm-arm64")
         || is_mode(flag, "--asm-linux-arm64")
         || is_mode(flag, "--obj-arm64")
+        || is_mode(flag, "--rt-obj-arm64")
+        || is_mode(flag, "--rt-obj-x86_64")
+        || is_mode(flag, "--rt-asm-linux-arm64")
         || is_mode(flag, "--exe-arm64")
         || is_mode(flag, "--exe-linux-arm64")
         || is_mode(flag, "--test-exe-linux-arm64")
@@ -1092,6 +1120,26 @@ fn main() -> u64
         Io.exit(0);
         return 0;
     }
+    if args >= 3 && is_mode(first, "heal") {
+        let path = Io.arg(2).unwrap_or("");
+        let mut write_m = false;
+        let mut json_m = false;
+        let mut ai: u64 = 3;
+        while ai < args {
+            let a = Io.arg(ai).unwrap_or("");
+            if is_mode(a, "--write") { write_m = true; }
+            if is_mode(a, "--json") { json_m = true; }
+            ai += 1;
+        }
+        let out = tool_heal(path, write_m, json_m);
+        sys_stdout(out);
+        if bt_contains(out, "\"status\":\"VERIFIED\"") || bt_contains(out, "Axiom Heal [VERIFIED]") {
+            Io.exit(0);
+            return 0;
+        }
+        Io.exit(1);
+        return 1;
+    }
     if args >= 2 && is_mode(first, "primer") {
         let json_m = args >= 3 && is_mode(Io.arg(2).unwrap_or(""), "--json");
         sys_stdout(tool_primer(json_m));
@@ -1143,7 +1191,7 @@ fn main() -> u64
         compile(first, Io.arg(2).unwrap_or(""), Io.arg(3).unwrap_or(""), false);
         return 0;
     }
-    Console.print("Usage: axiomc <check|build|run|test|self-host|holes|sim|fuzz|cluster-sim|infer-specs|repo-map|context-pack|slice|impact|patch|diff-verify|rename|primer|explain|init|pkg|doc|fmt|fix|lsp|mcp> ... | [--cache] [--wasm|--arm64[-cert]|--asm-arm64|--obj-arm64|--asm-x86_64|--obj-x86_64|--test-obj-arm64|--test-obj-x86_64|--x86_64[-cert]] <in.ax> <out>");
+    Console.print("Usage: axiomc <check|build|run|test|self-host|heal|mir|holes|sim|fuzz|cluster-sim|infer-specs|repo-map|context-pack|slice|impact|patch|diff-verify|rename|primer|explain|init|pkg|doc|fmt|fix|lsp|mcp> ... | [--cache] [--wasm|--arm64[-cert]|--asm-arm64|--obj-arm64|--asm-x86_64|--obj-x86_64|--test-obj-arm64|--test-obj-x86_64|--x86_64[-cert]] <in.ax> <out>");
     Io.exit(1);
     1
 }

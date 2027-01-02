@@ -217,7 +217,7 @@ sed '$d' "$out/fields.expected" > "$out/fields_bad.expected"
 
 for name in scalar indexed fields fields_bad; do
     expect 0 'OBJ OK' "$compiler" "$AX_OBJ_MODE" "$out/$name.ax" "$out/$name.o"
-    ax_link_bin "$out/$name" "$out/$name.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+    ax_link_bin "$out/$name" "$out/$name.o"
     status=0
     "$out/$name" > "$out/actual" 2> "$out/log" || status=$?
     if [ "$name" = fields_bad ]; then

@@ -93,7 +93,7 @@ reject_cycle() {
 
 
 "$compiler" "$AX_OBJ_MODE" "$out/nested.ax" "$out/nested.o"
-ax_link_bin "$out/nested" "$out/nested.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+ax_link_bin "$out/nested" "$out/nested.o"
 "$out/nested" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 

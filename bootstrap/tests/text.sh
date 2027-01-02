@@ -13,7 +13,7 @@ trap 'exit 1' HUP INT TERM
 
 build() {
     "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
-    ax_link_bin "$out/$1" "$out/$1.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+    ax_link_bin "$out/$1" "$out/$1.o"
 }
 
 cat > "$out/text.ax" <<'AX'

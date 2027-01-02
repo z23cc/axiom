@@ -243,6 +243,7 @@ pub fn build_methods()
     method("RawMem", "is_darwin", "", 3, "", 0, "ax.mem_is_darwin");
     method("RawMem", "rt_base", "", 2, "", 0, "ax.mem_rt_base");
     method("RawMem", "call1", "uu", 1, "", 0, "ax.mem_call1");
+    method("RawMem", "call2", "uuu", 2, "", 0, "ax.mem_call2");
     method("Vec", "new", "", 5, "", 0, "axiom_vec_new");
     method("Vec", "push", "u", 1, "", 2, "axiom_vec_push");
     // No program can write the name `[i]`. It is the read of `v[i]` and `m[k]`, which ends the

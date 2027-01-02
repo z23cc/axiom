@@ -1,4 +1,5 @@
 #!/bin/sh
 # Top-level launcher for the pure-Axiom zero-Rust compiler CLI.
 set -eu
-exec "$(dirname "$0")/bootstrap/axiomc" "$@"
+case "$0" in */*) _dir=${0%/*} ;; *) _dir=. ;; esac
+exec "$_dir/bootstrap/axiomc" "$@"

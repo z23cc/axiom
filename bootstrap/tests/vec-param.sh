@@ -46,7 +46,7 @@ TRACE
 
 
 "$compiler" "$AX_OBJ_MODE" "$out/demo.ax" "$out/demo.o"
-ax_link_bin "$out/demo" "$out/demo.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+ax_link_bin "$out/demo" "$out/demo.o"
 "$out/demo" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 

@@ -258,7 +258,7 @@ fn builtin_module(name: str) -> bool {
     let n = name.len();
     name.slice_eq(0, n, "std_bytes") || name.slice_eq(0, n, "std_codec")
         || name.slice_eq(0, n, "std_collections") || name.slice_eq(0, n, "std_compact")
-        || name.slice_eq(0, n, "std_crypto") || name.slice_eq(0, n, "std_ffi") || name.slice_eq(0, n, "std_gguf")
+        || name.slice_eq(0, n, "std_crypto") || name.slice_eq(0, n, "std_tls13") || name.slice_eq(0, n, "std_ffi") || name.slice_eq(0, n, "std_gguf")
         || name.slice_eq(0, n, "std_http") || name.slice_eq(0, n, "std_json")
         || name.slice_eq(0, n, "std_json_value") || name.slice_eq(0, n, "std_kv")
         || name.slice_eq(0, n, "std_math") || name.slice_eq(0, n, "std_result")
@@ -430,7 +430,7 @@ pub fn linked_module(mi: u64) -> bool
             || text.slice_eq(at, at + n, "std_json") || text.slice_eq(at, at + n, "std_http")
             || text.slice_eq(at, at + n, "std_gguf") || text.slice_eq(at, at + n, "std_kv")
             || text.slice_eq(at, at + n, "std_tokenizer") || text.slice_eq(at, at + n, "std_result")
-            || text.slice_eq(at, at + n, "std_compact") || text.slice_eq(at, at + n, "std_crypto") || text.slice_eq(at, at + n, "std_tuple"))
+            || text.slice_eq(at, at + n, "std_compact") || text.slice_eq(at, at + n, "std_crypto") || text.slice_eq(at, at + n, "std_tls13") || text.slice_eq(at, at + n, "std_tuple"))
 }
 
 // Only direct imports count, as in Stage-0.

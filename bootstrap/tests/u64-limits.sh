@@ -66,7 +66,7 @@ AX
 proven='Z3 Formal Verification: PROVEN functions: 2$'
 expect 0 "$proven" "$compiler" --verify-only "$out/limits.ax"
 expect 0 "$proven" "$compiler" "$AX_OBJ_MODE" "$out/limits.ax" "$out/limits.o"
-ax_link_bin "$out/limits" "$out/limits.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+ax_link_bin "$out/limits" "$out/limits.o"
 expect 0 '^\[Axiom Stage-1 Native\] 18446744073709551615$' "$out/limits"
 
 reject() {

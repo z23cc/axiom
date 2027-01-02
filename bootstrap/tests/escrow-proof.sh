@@ -53,7 +53,7 @@ expect 0 "$proven" "$compiler" "$AX_ASM_MODE" "$src" "$out/escrow.s"
 expect 0 "$proven" "$compiler" "$AX_OBJ_MODE" "$src" "$out/escrow.o"
 test "$(ax_count_calls "$out/escrow.s" axiom_clock_now)" -ge 1
 grep -Fq "${AX_SYM_PFX}ax_audit_seq" "$out/escrow.s"
-ax_link_bin "$out/escrow" "$out/escrow.o" runtime/ax_hal.c runtime/ax_net.c
+ax_link_bin "$out/escrow" "$out/escrow.o"
 "$out/escrow" > "$out/actual"
 printf '%s\n' "$trace" '[Axiom Stage-1 Native] 9750' > "$out/expected"
 diff -u "$out/expected" "$out/actual"

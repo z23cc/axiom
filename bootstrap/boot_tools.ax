@@ -77,7 +77,7 @@ fn load_and_parse(in_path: str)
     Conts.clear();
     CallTmps.clear();
     StrPool.clear();
-    let _s = State.insert("", 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0);
+    let _s = State.insert("", 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, 0);
     if Words.len() == 0 {
         build_words();
         build_symbols();
@@ -3707,8 +3707,71 @@ pub fn tool_mir(in_path: str, as_json: bool) -> str
     mir_dump_report(as_json)
 }
 
+fn tool_trim_nl(s: str) -> str {
+    let mut n = s.len();
+    while n > 0 && (s.byte_at_or(n - 1, 0) == 10 || s.byte_at_or(n - 1, 0) == 13) {
+        n -= 1;
+    }
+    if n == 0 { return "null"; }
+    s.slice(0, n)
+}
+
+pub fn tool_heal(path: str, write_back: bool, json_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, Io, Ffi, Out, Console }
+{
+    let fix_raw = tool_trim_nl(tool_fix_syntax(path, write_back, true));
+    let chk_raw = tool_trim_nl(tool_check_json(path));
+    let is_ok = diag_has_substr(chk_raw, "\"status\":\"ok\"");
+    let is_proof_fail = !is_ok && (diag_has_substr(chk_raw, "Z3_PROOF_FAILED") || diag_has_substr(chk_raw, "Proof FAILED") || diag_has_substr(chk_raw, "UNPROVEN"));
+
+    let mut sim_raw = "null";
+    let mut specs_raw = "null";
+    let mut status = "NEEDS_FIX";
+    if is_ok {
+        status = "VERIFIED";
+    } else if is_proof_fail {
+        status = "HEAL_SUGGESTED";
+        sim_raw = tool_trim_nl(tool_sim_fuzz(path, false, "", 200, 0, false, true));
+        specs_raw = tool_trim_nl(tool_infer_specs(path, false, true));
+    }
+
+    let mut sb = StrBuf.with_capacity(fix_raw.len() + chk_raw.len() + sim_raw.len() + specs_raw.len() + 256);
+    if json_mode {
+        sb.push_str("{\"status\":\"");
+        sb.push_str(status);
+        sb.push_str("\",\"path\":\"");
+        sb.push_str(tool_json_escape(path));
+        sb.push_str("\",\"written\":");
+        sb.push_str(if write_back { "true" } else { "false" });
+        sb.push_str(",\"syntax_fix\":");
+        sb.push_str(fix_raw);
+        sb.push_str(",\"check\":");
+        sb.push_str(chk_raw);
+        sb.push_str(",\"counterexamples\":");
+        sb.push_str(sim_raw);
+        sb.push_str(",\"suggested_specs\":");
+        sb.push_str(specs_raw);
+        sb.push_str("}\n");
+    } else {
+        sb.push_str("Axiom Heal [");
+        sb.push_str(status);
+        sb.push_str("]: ");
+        sb.push_str(path);
+        sb.push_str("\n  check: ");
+        sb.push_str(chk_raw);
+        if is_proof_fail {
+            sb.push_str("\n  counterexamples: ");
+            sb.push_str(sim_raw);
+            sb.push_str("\n  suggested_specs: ");
+            sb.push_str(specs_raw);
+        }
+        sb.push_str("\n");
+    }
+    sb.as_str()
+}
+
 // ============================================================================
-// 9. MCP STDIO SERVER (`axiomc mcp` — 18 Pure-Axiom JSON-RPC 2.0 Tools)
+// 9. MCP STDIO SERVER (`axiomc mcp` — 19 Pure-Axiom JSON-RPC 2.0 Tools)
 // ============================================================================
 
 pub fn tool_mcp_serve()
@@ -3753,7 +3816,8 @@ pub fn tool_mcp_serve()
             sb.push_str("{\"name\":\"axiom_fuzz\",\"description\":\"Run high-speed native property-based fuzzing with shrinking\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"fn\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
             sb.push_str("{\"name\":\"axiom_cluster_sim\",\"description\":\"Run deterministic multi-node distributed chaos simulation (drops, duplicates, reorders)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
             sb.push_str("{\"name\":\"axiom_infer_specs\",\"description\":\"Infer and Z3-verify missing requires/ensures contracts for pure Axiom functions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
-            sb.push_str("{\"name\":\"axiom_mir\",\"description\":\"Lower to flat-table Typed SSA MIR and report Octagon/Interval BCE, overflow, and div0 check elisions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}");
+            sb.push_str("{\"name\":\"axiom_mir\",\"description\":\"Lower to flat-table Typed SSA MIR and report Octagon/Interval BCE, overflow, and div0 check elisions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
+            sb.push_str("{\"name\":\"axiom_heal\",\"description\":\"One-shot AI self-healing loop: syntax fix + check/verify + automatic counterexample extraction and spec inference on proof failures\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"write\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}}");
             sb.push_str("]}}\n");
             sys_stdout(sb.as_str());
         } else if method == "tools/call" {
@@ -3797,6 +3861,9 @@ pub fn tool_mcp_serve()
                 mcp_send_text_result(id_raw, tool_infer_specs(tpath, false, true));
             } else if tname == "axiom_mir" {
                 mcp_send_text_result(id_raw, tool_mir(tpath, true));
+            } else if tname == "axiom_heal" {
+                let do_write = diag_has_substr(line, "\"write\":true") || diag_has_substr(line, "\"write\": true");
+                mcp_send_text_result(id_raw, tool_heal(tpath, do_write, true));
             } else {
                 mcp_send_text_result(id_raw, "{\"error\":\"unknown tool\"}");
             }

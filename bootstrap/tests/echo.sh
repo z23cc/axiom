@@ -12,7 +12,7 @@ trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
 
 "$compiler" "$AX_OBJ_MODE" examples/reactor/echo.ax "$out/echo.o"
-ax_link_bin "$out/echo" "$out/echo.o" runtime/axiom_core.c runtime/ax_bytes_hw.c runtime/ax_net.c
+ax_link_bin "$out/echo" "$out/echo.o"
 
 # The server prints its port and stops by itself after five seconds.
 python3 - "$out/echo" <<'PY'

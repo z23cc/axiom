@@ -85,7 +85,7 @@ sed 's/r\.state\.left/r.state.right/' "$out/nested.ax" > "$out/wrong_nested.ax"
 
 expect 0 'Z3 Formal Verification: PROVEN functions: 2$' "$compiler" --verify-only "$out/transfer.ax"
 expect 0 'Z3 Formal Verification: PROVEN functions: 2$' "$compiler" "$AX_OBJ_MODE" "$out/transfer.ax" "$out/transfer.o"
-ax_link_bin "$out/transfer" "$out/transfer.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+ax_link_bin "$out/transfer" "$out/transfer.o"
 expect 0 '^\[Axiom Stage-1 Native\] 42$' "$out/transfer"
 
 reject() {

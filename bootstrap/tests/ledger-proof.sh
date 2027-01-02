@@ -41,7 +41,7 @@ prove 3 --verify-only "$example/ledger.ax"
 prove 4 --verify-only "$example/replay.ax"
 grep -q 'VERIFY OK | modules: 2 ' "$out/log" || { cat "$out/log" >&2; exit 1; }
 prove 4 "$AX_OBJ_MODE" "$example/replay.ax" "$out/replay.o"
-ax_link_bin "$out/replay" "$out/replay.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+ax_link_bin "$out/replay" "$out/replay.o"
 expect 0 '^\[Axiom Stage-1 Native\] 42$' "$out/replay"
 
 # Keep each mutated module next to its own unmodified dependency or caller.

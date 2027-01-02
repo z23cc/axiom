@@ -114,7 +114,7 @@ cases() {
 
 
 "$compiler" "$AX_OBJ_MODE" "$out/choices.ax" "$out/choices.o"
-ax_link_bin "$out/choices" "$out/choices.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+ax_link_bin "$out/choices" "$out/choices.o"
 "$out/choices" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 cases

@@ -72,7 +72,7 @@ TRACE
 
 
 "$compiler" "$AX_OBJ_MODE" "$out/bulk.ax" "$out/bulk.o"
-ax_link_bin "$out/bulk" "$out/bulk.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+ax_link_bin "$out/bulk" "$out/bulk.o"
 "$out/bulk" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 

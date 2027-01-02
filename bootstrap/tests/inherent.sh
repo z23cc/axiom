@@ -95,7 +95,7 @@ expect() {
 
 expect 0 'VERIFY OK' "$compiler" --verify-only "$out/builder.ax"
 "$compiler" "$AX_OBJ_MODE" "$out/builder.ax" "$out/builder.o"
-ax_link_bin "$out/builder" "$out/builder.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+ax_link_bin "$out/builder" "$out/builder.o"
 "$out/builder" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
 

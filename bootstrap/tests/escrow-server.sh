@@ -74,7 +74,7 @@ expect 0 'VERIFY OK .*fns: 2$' "$compiler" --verify-only "$out/escrow.ax"
 for name in escrow reversed capability; do
     expect 0 'tables: 1 ' "$compiler" "$AX_OBJ_MODE" "$out/$name.ax" "$out/$name.o"
 done
-ax_link_bin "$out/escrow" "$out/escrow.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+ax_link_bin "$out/escrow" "$out/escrow.o"
 "$out/escrow" > "$out/actual"
 echo '[Axiom Stage-1 Native] 9750' > "$out/expected"
 diff -u "$out/expected" "$out/actual"

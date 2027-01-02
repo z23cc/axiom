@@ -70,7 +70,7 @@ expect() {
 }
 
 expect 0 'PROVEN functions: 1$' "$compiler" "$AX_OBJ_MODE" "$out/replies.ax" "$out/replies.o"
-ax_link_bin "$out/replies" "$out/replies.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+ax_link_bin "$out/replies" "$out/replies.o"
 expect 0 '^\[Axiom Stage-1 Native\] 42$' "$out/replies"
 
 reject() {

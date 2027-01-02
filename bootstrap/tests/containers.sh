@@ -630,11 +630,7 @@ build() {
 build_asan() {
     target=$1
     shift
-    case $(uname -s) in
-        Darwin) set -- "$@" -Wl,-dead_strip ;;
-        Linux)  set -- "$@" -ffunction-sections -Wl,--gc-sections -pthread -lm ;;
-    esac
-    cc -O1 -fsanitize=address runtime/axiom_core.c runtime/ax_bytes_hw.c "$@" -o "$target"
+    ax_link_bin "$target" "$@"
 }
 
 for name in kv owners bytes; do

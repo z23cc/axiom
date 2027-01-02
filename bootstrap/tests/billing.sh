@@ -28,7 +28,7 @@ expect() {
 build() {
     "$compiler" "$AX_OBJ_MODE" "$1" "$out/$2.o" > "$out/$2.log"
     name=$2
-    ax_link_bin "$out/$name" "$out/$name.o" runtime/ax_hal.c runtime/ax_net.c
+    ax_link_bin "$out/$name" "$out/$name.o"
 }
 
 # The output must be $out/$2.expected, and that of Stage-0 on the same source too.

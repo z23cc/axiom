@@ -4,7 +4,8 @@
 # Bootstraps the native binary once via `rebuild-asm.sh` if not yet built, then
 # execs the single native binary directly for every subcommand.
 set -eu
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
+case "$0" in */*) _dir=${0%/*} ;; *) _dir=. ;; esac
+ROOT=$(cd "$_dir/.." && pwd)
 BIN="$ROOT/target/bootstrap/axiomc-native"
 if [ ! -x "$BIN" ]; then
     echo "[axiomc] Bootstrapping native single-binary compiler (one-time, ZERO Rust)..." >&2

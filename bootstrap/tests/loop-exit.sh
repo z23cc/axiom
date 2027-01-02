@@ -79,15 +79,15 @@ void *trace_vec_new(void) {
 }
 void trace_vec_drop(void *v) {
     if (!depth || live[depth - 1] != v) abort();
-    printf("- vec %u\n", depth--);
+    printf("- vec %u\n", depth--); fflush(stdout);
     axiom_vec_drop(v);
 }
 void trace_arena_enter(void) {
-    puts("+ arena");
+    puts("+ arena"); fflush(stdout);
     axiom_arena_enter();
 }
 void trace_arena_exit(void) {
-    puts("- arena");
+    puts("- arena"); fflush(stdout);
     axiom_arena_exit();
 }
 C

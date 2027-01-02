@@ -1,7 +1,0 @@
-[package]
-name = "https"
-version = "0.1.0"
-entry = "src/https.ax"
-
-[capabilities]
-allow = ["Ffi"]

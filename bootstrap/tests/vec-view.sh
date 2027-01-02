@@ -79,7 +79,7 @@ for case_name in nonempty empty; do
         expect "$case_name" 5 "UNPROVEN \`requires\` of \`first\`" "$compiler" --verify-only "$path.ax"
         expect "$case_name" 0 'checked when the program runs: 1' "$compiler" "$AX_OBJ_MODE" "$path.ax" "$path.o"
     fi
-    ax_link_bin "$path" "$path.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
+    ax_link_bin "$path" "$path.o"
 done
 
 expect nonempty 0 '[Axiom Stage-1 Native] 5' "$out/nonempty"

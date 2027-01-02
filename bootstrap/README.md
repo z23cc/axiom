@@ -26,12 +26,12 @@ sh bootstrap/check.sh "$PWD/target/bootstrap/axiomc-native"
 
 ### Pure Self-Hosting Architecture (`boot_rt.ax`, `boot_smt.ax`, `--exe-arm64`, `--exe-x86_64`)
 
-The self-hosting compiler (`axiomc_self.ax`, 24 modules, 1,218 functions) compiles
-itself and the full language—including **100% (14/14) of the standard library**
-(`std_bytes`, `std_codec`, `std_collections`, `std_compact`, `std_ffi`, `std_gguf`,
+The self-hosting compiler (`axiomc_self.ax`, 25 modules) compiles
+itself and the full language—including **100% (16/16) of the standard library**
+(`std_bytes`, `std_codec`, `std_collections`, `std_compact`, `std_crypto`, `std_ffi`, `std_gguf`,
 `std_http`, `std_json`, `std_json_value`, `std_kv`, `std_math` with all 18 pure
-contract functions Z3-proven, `std_result`, `std_tokenizer`, `std_tuple`),
-**native `Tensor` (`runtime/ax_tensor.c`)**, **native IEEE-754 `f64` floating-point**,
+contract functions Z3-proven, `std_result`, `std_tls13`, `std_tokenizer`, `std_tuple`),
+**native IEEE-754 `f64` floating-point**,
 **multi-type-parameter generics (`<T, U, ...>`, up to 4 parameters across `u64`,
 `i64`, `f64`, `bool`, `str`)**, **`type` aliases & generic structs**,
 **`Option`/`Result` combinators (`.map`, `.and_then`, `.map_err`) & `?`**,
@@ -44,16 +44,17 @@ files (`--obj-arm64` / `--obj-x86_64`) on **both** Apple Silicon and Linux x86_6
 **zero Rust, zero LLVM, zero C runtime linked into the compiler, zero `cc`/`as`/`ld`,
 and zero external `z3`** on Stage 1–3:
 
-- **Pure-Axiom Runtime (`boot_rt.ax`) + Zero-`cc` User Executables + Minimal Portable Shim (`runtime/ax_sys_shim.c`)**:
-  All compiler and standard user-program runtime primitives—direct kernel `mmap` chunk
-  allocator, O(1) length-headed strings (`trim`/`replace`/`split`/`to_lower`/`to_upper`/concat),
-  `Vec<u64>`, `Vec<u8>`, `Map<u64, u64>`, `Map<str, u64>` (with tombstone removal & clone),
-  `StrBuf`, `Out`, FIPS 180-4 SHA-256, Apple Silicon Mach-O ad-hoc CodeDirectory signing,
-  IEEE-754 `f64` parser & formatter, buffered stdout, directory traversal, `realpath`,
-  `fork`/`execve`/`wait4`, and Z3 fallback pipes—are written in 100% pure Axiom using
-  `RawMem` intrinsics (`svc #0x80` on Darwin arm64 / `syscall` on Linux x86_64). `./axiom build`,
-  `run`, and `test` auto-link `boot_rt.ax` to emit standalone zero-C executables directly
-  (~32 ms build, automatic C-runtime fallback only for FFI/`Net`/`Tensor`/`Channel`).
+- **100% Pure-Axiom Runtime (`boot_rt.ax`, Zero `.c`/`.h` Files in Repo)**:
+  All compiler and user-program runtime primitives—segregated power-of-2 free-list &
+  direct kernel `mmap`/`munmap` allocator, real `arena` slab reclamation, O(1) length-headed
+  strings (`trim`/`replace`/`split`/`to_lower`/`to_upper`/concat), `Vec<u64>`, `Vec<u8>`,
+  `Map<u64, u64>`, `Map<str, u64>`, `StrBuf`, `Out`, FIPS 180-4 SHA-256, Apple Silicon
+  Mach-O ad-hoc CodeDirectory signing, IEEE-754 `f64` parser & formatter, POSIX TCP/HTTP
+  with `kqueue`/`signalfd4` signal shutdown, `CancelScope`, `JsonDoc`, `HttpRouter`,
+  `Channel`/`spawn`, directory traversal, `realpath`, `fork`/`execve`/`wait4`, and Z3
+  fallback pipes—are written in 100% pure Axiom (`boot_rt.ax`), self-compiled into
+  `boot_rt.o` via `--rt-obj-*` or embedded directly into zero-`cc` executables on
+  Darwin arm64, Linux x86_64, Linux arm64, and Windows x86_64 PE32+.
 - **Built-in Pure-Axiom Multi-Variable SMT Solver (`boot_smt.ax`)**:
   Sound decision procedure for quantifier-free Boolean + multi-variable linear integer
   arithmetic (up to 8 Int vars, 8 Bool vars, `ite`, constant multiplication, `Option<Int>`,

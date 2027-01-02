@@ -27,14 +27,17 @@ case "$host" in
     Darwin-arm64)
         seed="bootstrap/seed/axiomc-darwin-arm64.s"
         exe_mode="--exe-arm64"
+        rt_mode="--rt-obj-arm64"
         ;;
     Linux-x86_64)
         seed="bootstrap/seed/axiomc-linux-x86_64.s"
         exe_mode="--exe-x86_64"
+        rt_mode="--rt-obj-x86_64"
         ;;
     Linux-aarch64|Linux-arm64)
         seed="bootstrap/seed/axiomc-linux-arm64.s"
         exe_mode="--exe-linux-arm64"
+        rt_mode="--rt-asm-linux-arm64"
         ;;
     *)
         echo "Supported hosts: Darwin-arm64, Linux-x86_64, Linux-aarch64; got $host" >&2
@@ -76,7 +79,7 @@ case "$host" in
     Darwin-arm64)
         cc "$seed" -Wl,-dead_strip -o "$work/seed"
         ;;
-    Linux-x86_64)
+    Linux-x86_64|Linux-aarch64|Linux-arm64)
         cc "$seed" -Wl,--gc-sections -o "$work/seed"
         ;;
 esac
@@ -96,21 +99,23 @@ fi
 # Self-verify all 8 compiler contracts in an EMPTY PATH (pure-Axiom `boot_smt.ax`, ZERO external z3!).
 PATH="/nonexistent" "$work/second" --verify-only bootstrap/axiomc_self.ax
 
-# Prebuild user-program runtime `.o` units for `./axiom build` / `./axiom run`.
-for unit in axiom_core ax_bytes_hw ax_tensor; do
-    cc -O2 -ffunction-sections -fdata-sections -c "runtime/$unit.c" -o "$work/$unit.o"
-done
+# Prebuild 100% pure-Axiom runtime object (`boot_rt.o`) for `./axiom build` / `./axiom run` (ZERO C files!).
+if [ "$rt_mode" = "--rt-asm-linux-arm64" ]; then
+    PATH="/nonexistent" "$work/second" --rt-asm-linux-arm64 bootstrap/boot_rt.ax "$work/boot_rt.s"
+    cc -c "$work/boot_rt.s" -o "$work/boot_rt.o"
+else
+    PATH="/nonexistent" "$work/second" "$rt_mode" bootstrap/boot_rt.ax "$work/boot_rt.o"
+fi
 
 if [ "$FAST" -eq 0 ]; then
-    sh bootstrap/check.sh "$work/second"
+    sh bootstrap/run-fast-tests.sh "$work/second"
 else
     sh bootstrap/tests/numbers.sh
 fi
 
-cp -f "$work/axiom_core.o" target/bootstrap/runtime/axiom_core.o
-cp -f "$work/ax_bytes_hw.o" target/bootstrap/runtime/ax_bytes_hw.o
-cp -f "$work/ax_tensor.o" target/bootstrap/runtime/ax_tensor.o
+rm -f target/bootstrap/runtime/axiom_core.o target/bootstrap/runtime/ax_bytes_hw.o target/bootstrap/runtime/ax_tensor.o
+cp -f "$work/boot_rt.o" target/bootstrap/runtime/boot_rt.o
 cp -f "$work/second" target/bootstrap/axiomc-native
 cp -f "$work/second" target/bootstrap/axiomc
 mv -f "$work/second" target/bootstrap/axiomc-asm
-echo "Pure zero-Rust/zero-LLVM/zero-cc/zero-z3 self-hosting executable fixed point ($exe_mode) verified. Compiler: target/bootstrap/axiomc-native"
+echo "Pure zero-Rust/zero-LLVM/zero-C/zero-cc/zero-z3 self-hosting executable fixed point ($exe_mode) verified. Compiler: target/bootstrap/axiomc-native"

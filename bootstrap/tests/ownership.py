@@ -20,6 +20,7 @@ import concurrent.futures
 import hashlib
 import itertools
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -492,16 +493,33 @@ class Runner:
         return [line for line in mine.split("\n") if line and "Native" not in line], code
 
     def build(self):
-        self.obj_mode = "--obj-arm64" if sys.platform == "darwin" else "--obj-x86_64"
-        self.asm_mode = "--asm-arm64" if sys.platform == "darwin" else "--asm-x86_64"
+        mach = platform.machine()
+        if sys.platform == "darwin":
+            self.obj_mode, self.asm_mode, rt_mode = "--obj-arm64", "--asm-arm64", "--rt-obj-arm64"
+        elif mach in ("aarch64", "arm64"):
+            self.obj_mode, self.asm_mode, rt_mode = "--asm-linux-arm64", "--asm-linux-arm64", "--rt-asm-linux-arm64"
+        else:
+            self.obj_mode, self.asm_mode, rt_mode = "--obj-x86_64", "--asm-x86_64", "--rt-obj-x86_64"
         self.objects = []
-        flags = ["-O1", "-ffunction-sections", "-fdata-sections", "-c"]
-        for unit in ("runtime/axiom_core.c", "runtime/ax_bytes_hw.c", self.path("trace.c", TRACE)):
-            target = self.folder / (Path(unit).stem + ".o")
-            code, out = call("cc", *flags, unit, "-o", target, timeout=300)
+        rt_obj = self.folder / "boot_rt.o"
+        if rt_mode == "--rt-asm-linux-arm64":
+            rt_asm = self.folder / "boot_rt.s"
+            code, out = call(self.options.compiler, rt_mode, "bootstrap/boot_rt.ax", rt_asm, timeout=300)
             if code:
                 raise SystemExit(out)
-            self.objects.append(target)
+            code, out = call("cc", "-c", rt_asm, "-o", rt_obj, timeout=300)
+            if code:
+                raise SystemExit(out)
+        else:
+            code, out = call(self.options.compiler, rt_mode, "bootstrap/boot_rt.ax", rt_obj, timeout=300)
+            if code:
+                raise SystemExit(out)
+        self.objects.append(rt_obj)
+        trace_obj = self.folder / "trace.o"
+        code, out = call("cc", "-O1", "-ffunction-sections", "-fdata-sections", "-c", self.path("trace.c", TRACE), "-o", trace_obj, timeout=300)
+        if code:
+            raise SystemExit(out)
+        self.objects.append(trace_obj)
 
 
 def digest(lines):

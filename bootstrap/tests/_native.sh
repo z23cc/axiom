@@ -1,20 +1,29 @@
 #!/bin/sh
-# Shared zero-LLVM native test helpers for bootstrap/check.sh and bootstrap/tests/*.sh.
-# Compiles Axiom sources via the self-hosted native object/assembly backend
-# (`--obj-arm64` / `--obj-x86_64`, `--asm-arm64` / `--asm-x86_64`) and links with `cc`.
+# Shared zero-LLVM, zero-C-runtime native test helpers for bootstrap/check.sh and bootstrap/tests/*.sh.
+# Compiles Axiom sources via the self-hosted native object/assembly backend and links against the
+# 100% pure-Axiom runtime object (`boot_rt.o`, self-compiled from `bootstrap/boot_rt.ax`!).
 
 case "$(uname -s)-$(uname -m)" in
     Darwin-arm64)
         AX_OBJ_MODE="--obj-arm64"
         AX_ASM_MODE="--asm-arm64"
+        AX_RT_MODE="--rt-obj-arm64"
         AX_SYM_PFX="_"
         AX_HOST_OS="Darwin"
         ;;
     Linux-x86_64)
         AX_OBJ_MODE="--obj-x86_64"
         AX_ASM_MODE="--asm-x86_64"
+        AX_RT_MODE="--rt-obj-x86_64"
         AX_SYM_PFX=""
         AX_HOST_OS="Linux"
+        ;;
+    Linux-aarch64|Linux-arm64)
+        AX_OBJ_MODE="--asm-linux-arm64"
+        AX_ASM_MODE="--asm-linux-arm64"
+        AX_RT_MODE="--rt-asm-linux-arm64"
+        AX_SYM_PFX=""
+        AX_HOST_OS="Linux-arm64"
         ;;
     *)
         echo "Unsupported native test host: $(uname -s)-$(uname -m)" >&2
@@ -27,40 +36,44 @@ AX_RT_CACHE="${AX_RT_CACHE:-$AX_REPO_ROOT/target/bootstrap/test-rt}"
 
 ax_ensure_rt() {
     mkdir -p "$AX_RT_CACHE"
-    for unit in "$@"; do
-        src="$AX_REPO_ROOT/runtime/$unit.c"
-        obj="$AX_RT_CACHE/$unit.o"
-        if [ ! -f "$obj" ] || [ "$src" -nt "$obj" ] || [ "$AX_REPO_ROOT/runtime/axiom_core.h" -nt "$obj" ]; then
-            tmp="$AX_RT_CACHE/$unit.$$.o"
-            cc -O1 -ffunction-sections -fdata-sections -c "$src" -o "$tmp"
-            mv -f "$tmp" "$obj"
+    rt_src="$AX_REPO_ROOT/bootstrap/boot_rt.ax"
+    rt_obj="$AX_RT_CACHE/boot_rt.o"
+    rt_bin="${compiler:-$AX_REPO_ROOT/target/bootstrap/axiomc-native}"
+    if [ ! -f "$rt_obj" ] || [ "$rt_src" -nt "$rt_obj" ] || [ "$rt_bin" -nt "$rt_obj" ]; then
+        tmp="$AX_RT_CACHE/boot_rt.$$.o"
+        if [ "$AX_HOST_OS" = "Linux-arm64" ]; then
+            tmps="$AX_RT_CACHE/boot_rt.$$.s"
+            "$rt_bin" "$AX_RT_MODE" "$rt_src" "$tmps" >/dev/null
+            cc -c "$tmps" -o "$tmp"
+            rm -f "$tmps"
+        else
+            "$rt_bin" "$AX_RT_MODE" "$rt_src" "$tmp" >/dev/null
         fi
-    done
+        mv -f "$tmp" "$rt_obj"
+    fi
 }
 
-# Link an already-compiled .o or .s file with cached runtime units (and optional extra .o/.c/flags).
-# Usage: ax_link_bin OUT_BIN OBJ_OR_ASM [runtime/foo.c | extra.o | extra.c | -flag ...]
+# Link an already-compiled .o or .s file with our pure-Axiom self-compiled boot_rt.o.
+# Usage: ax_link_bin OUT_BIN OBJ_OR_ASM [extra.o | extra.c | -flag ...]
 ax_link_bin() {
     ax_out=$1
     shift
-    ax_ensure_rt axiom_core ax_bytes_hw
-    ax_objs="$AX_RT_CACHE/axiom_core.o $AX_RT_CACHE/ax_bytes_hw.o"
-    # Map any runtime/*.c arguments to cached .o files so we don't recompile C runtime every test.
-    ax_args=""
-    # Build positional list without eval by iterating over "$@"
+    ax_ensure_rt
+    ax_objs="$AX_RT_CACHE/boot_rt.o"
     ax_n=$#
     ax_i=0
     while [ "$ax_i" -lt "$ax_n" ]; do
         ax_arg=$1
         shift
         case "$ax_arg" in
-            runtime/axiom_core.c|runtime/ax_bytes_hw.c)
-                ;;
-            runtime/*.c)
-                ax_u=${ax_arg#runtime/}
-                ax_u=${ax_u%.c}
-                ax_ensure_rt "$ax_u"
-                set -- "$@" "$AX_RT_CACHE/$ax_u.o"
+            *.o)
+                if [ "$AX_HOST_OS" = "Linux-arm64" ] && head -c 1 "$ax_arg" 2>/dev/null | grep -q '[.\t a-zA-Z]'; then
+                    # On Linux-arm64 AX_OBJ_MODE emits .s text into the .o path; assemble cleanly.
+                    cp "$ax_arg" "$ax_arg.s"
+                    set -- "$@" "$ax_arg.s"
+                else
+                    set -- "$@" "$ax_arg"
+                fi
                 ;;
             *)
                 set -- "$@" "$ax_arg"
@@ -72,7 +85,7 @@ ax_link_bin() {
         Darwin)
             cc "$@" $ax_objs -Wl,-dead_strip -o "$ax_out"
             ;;
-        Linux)
+        Linux|Linux-arm64)
             cc "$@" $ax_objs -Wl,--gc-sections -pthread -lm -o "$ax_out"
             ;;
     esac

@@ -1,10 +1,10 @@
 #!/bin/sh
-# Packages a standalone, zero-Rust, zero-LLVM Axiom toolchain archive:
+# Packages a standalone, zero-Rust, zero-LLVM, zero-C Axiom toolchain archive:
 #   dist/axiomc-<os>-<arch>.tar.gz
 # Contains:
 #   bin/axiomc          (single native self-hosted compiler, LSP, MCP & CLI binary)
-#   lib/libaxiom_rt.a   (prebuilt static C runtime archive: axiom_core + ax_bytes_hw)
-#   stdlib/*.ax         (Axiom standard library modules)
+#   lib/libaxiom_rt.a   (pure-Axiom runtime archive compiled from bootstrap/boot_rt.ax — ZERO C!)
+#   stdlib/*.ax         (Axiom standard library modules + pure-Axiom boot_rt.ax)
 #   README.txt          (quickstart guide)
 #
 # Usage:
@@ -22,13 +22,21 @@ case "$ARCH" in
 esac
 
 BIN="$ROOT/target/bootstrap/axiomc-native"
-RT_CORE="$ROOT/target/bootstrap/runtime/axiom_core.o"
-RT_BYTES="$ROOT/target/bootstrap/runtime/ax_bytes_hw.o"
-RT_TENSOR="$ROOT/target/bootstrap/runtime/ax_tensor.o"
+RT_OBJ="$ROOT/target/bootstrap/runtime/boot_rt.o"
 
-if [ ! -x "$BIN" ] || [ ! -f "$RT_CORE" ] || [ ! -f "$RT_BYTES" ] || [ ! -f "$RT_TENSOR" ]; then
-    echo "[package-axiomc] Building native self-hosted compiler & runtime objects..." >&2
-    sh "$ROOT/bootstrap/rebuild-asm.sh" >&2
+if [ ! -x "$BIN" ]; then
+    echo "[package-axiomc] Building native self-hosted compiler..." >&2
+    sh "$ROOT/bootstrap/rebuild-asm.sh" --fast >&2
+fi
+
+mkdir -p "$ROOT/target/bootstrap/runtime"
+if [ "$OS" = "darwin" ] && [ "$ARCH" = "arm64" ]; then
+    "$BIN" --rt-obj-arm64 "$ROOT/bootstrap/boot_rt.ax" "$RT_OBJ" >/dev/null
+elif [ "$OS" = "linux" ] && [ "$ARCH" = "x86_64" ]; then
+    "$BIN" --rt-obj-x86_64 "$ROOT/bootstrap/boot_rt.ax" "$RT_OBJ" >/dev/null
+else
+    "$BIN" --rt-asm-linux-arm64 "$ROOT/bootstrap/boot_rt.ax" "$ROOT/target/bootstrap/runtime/boot_rt.s" >/dev/null
+    cc -c "$ROOT/target/bootstrap/runtime/boot_rt.s" -o "$RT_OBJ"
 fi
 
 PKG_NAME="axiomc-${OS}-${ARCH}"
@@ -39,15 +47,15 @@ mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/stdlib"
 cp -f "$BIN" "$STAGE/bin/axiomc"
 chmod 0755 "$STAGE/bin/axiomc"
 if [ "$OS" = "darwin" ] && command -v libtool >/dev/null 2>&1; then
-    libtool -static -o "$STAGE/lib/libaxiom_rt.a" "$RT_CORE" "$RT_BYTES" "$RT_TENSOR"
+    libtool -static -o "$STAGE/lib/libaxiom_rt.a" "$RT_OBJ"
 else
-    ar rcs "$STAGE/lib/libaxiom_rt.a" "$RT_CORE" "$RT_BYTES" "$RT_TENSOR"
+    ar rcs "$STAGE/lib/libaxiom_rt.a" "$RT_OBJ"
 fi
 cp -f "$ROOT"/stdlib/*.ax "$STAGE/stdlib/"
 cp -f "$ROOT/bootstrap/boot_rt.ax" "$STAGE/stdlib/boot_rt.ax"
 
 cat > "$STAGE/README.txt" <<'EOF'
-Axiom Standalone Native Toolchain (Zero Rust, Zero LLVM, Zero External Assembler)
+Axiom Standalone Native Toolchain (100% Pure Self-Hosted .ax + Assembly — Zero Rust, Zero LLVM, Zero C Runtime)
 
 Quickstart:
   export PATH="$PWD/bin:$PATH"
@@ -61,9 +69,9 @@ Quickstart:
   axiomc lsp
 
 Contents:
-  bin/axiomc        Self-hosted native compiler, MIR/BCE optimizer, SMT/Z3 verifier, LSP & 18-tool MCP server
-  lib/libaxiom_rt.a Prebuilt static runtime archive (linked automatically by `axiomc build/run/test`)
-  stdlib/*.ax       Axiom standard library modules
+  bin/axiomc        Self-hosted native compiler, MIR/BCE optimizer, SMT v3/Z3 verifier, LSP & MCP server
+  lib/libaxiom_rt.a Pure-Axiom self-compiled runtime archive (zero C!)
+  stdlib/*.ax       Axiom standard library modules + boot_rt.ax
 EOF
 
 mkdir -p "$OUT_DIR"

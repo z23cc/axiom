@@ -424,6 +424,7 @@ fn __cr_fe_zero() -> Vec<u64> {
 }
 
 fn __cr_fe_carry(mut a: Vec<u64>) {
+    if a.len() < 16 { return; }
     let mut p: u64 = 0;
     while p < 2 {
         let mut i: u64 = 0;
@@ -441,6 +442,7 @@ fn __cr_fe_carry(mut a: Vec<u64>) {
 }
 
 fn __cr_fe_add(a: Vec<u64>, b: Vec<u64>, mut out: Vec<u64>) {
+    if a.len() < 16 || b.len() < 16 || out.len() < 16 { return; }
     let mut i: u64 = 0;
     while i < 16 {
         out[i] = a[i] +% b[i];
@@ -450,6 +452,7 @@ fn __cr_fe_add(a: Vec<u64>, b: Vec<u64>, mut out: Vec<u64>) {
 }
 
 fn __cr_fe_sub(a: Vec<u64>, b: Vec<u64>, mut out: Vec<u64>) {
+    if a.len() < 16 || b.len() < 16 || out.len() < 16 { return; }
     // Add 4*(2^255 - 19) so every unsigned limb difference is strictly >= 0.
     out[0] = (a[0] +% 262068) -% b[0];
     let mut i: u64 = 1;
@@ -462,6 +465,7 @@ fn __cr_fe_sub(a: Vec<u64>, b: Vec<u64>, mut out: Vec<u64>) {
 }
 
 fn __cr_fe_mul(a: Vec<u64>, b: Vec<u64>, mut out: Vec<u64>, mut tmp: Vec<u64>) {
+    if a.len() < 16 || b.len() < 16 || out.len() < 16 || tmp.len() < 31 { return; }
     let mut i: u64 = 0;
     while i < 31 { tmp[i] = 0; i += 1; }
     i = 0;
@@ -484,6 +488,7 @@ fn __cr_fe_mul(a: Vec<u64>, b: Vec<u64>, mut out: Vec<u64>, mut tmp: Vec<u64>) {
 }
 
 fn __cr_fe_cswap(mut a: Vec<u64>, mut b: Vec<u64>, swap_bit: u64) {
+    if a.len() < 16 || b.len() < 16 { return; }
     let mask = 0 -% (swap_bit & 1);
     let mut i: u64 = 0;
     while i < 16 {
