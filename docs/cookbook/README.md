@@ -17,9 +17,7 @@ if `axiom` or `z3` is missing.
   against an imported contract.
 - [Build an HTTP response](../std-http.md) or [decode JSON](../std-json-value.md)
   before adding network effects.
-- [Export a function for another language](../embedding.md) and test it
-  from the host.
-- [Check a proposed edit in a private session](../semantic-sessions.md)
-  and inspect the callers affected by the edit.
+- [Check a proposed edit in a private session](../post-text-substrate.md)
+  using `./axiom session`, `./axiom capsule`, and `./axiom apply` with `SpecHash` locking.
 
 [The Axiom Book](../book/README.md) · [Language Reference](../reference/README.md) · [All documentation](../README.md)

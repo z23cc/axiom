@@ -50,7 +50,7 @@ test "exactly at the limit" {
 
 ## Public signatures
 
-Import the module in each heading, e.g. `import std_math;`. A second name denotes the receiver type. Call `Bytes.from_str("ok")` then `b.len()`. Signatures omit contracts. Inspect dependencies with `axiom context-pack . --focus main --bodies focus_only`.
+Import the module in each heading, e.g. `import std_math;`. A second name denotes the receiver type. Call `Bytes.from_str("ok")` then `b.len()`. Signatures omit contracts. Inspect contract-only dependencies with `./axiom capsule FILE TARGET --json`.
 
 ### std_math
 

@@ -1,9 +1,8 @@
 # Axiom Language Reference
 
 Use this guide when reading or changing an `.ax` file. It covers the core
-language. For signatures in the installed standard library, use
-[`axiom doc` queries](../doc-queries.md) or the
-[offline API browser](../devtools.md#browse-the-built-in-api).
+language. For standard library signatures, run `./axiom doc stdlib/<mod>.ax --json`
+or inspect the [standard library guides](../README.md#standard-library-guides).
 
 | Question | Where to look |
 | --- | --- |
@@ -21,9 +20,9 @@ declared effects. Then read `requires` for the caller's obligations and
 `ensures` for what the implementation promises. Check the verification
 result for that function before relying on the promise.
 
-For the boundary between a proof, a simulation and an execution result,
-see [verification and execution](../verification-and-execution.md).
-For dependency selection across packages, see
-[package resolution](../package-resolution.md).
+For semantic graph hashing, contract strength auditing, and agent tooling,
+see [Post-Text Agent Substrate](../post-text-substrate.md).
+For local path-dependency packages, see
+[Pure-Axiom Packages](../../packages/README.md).
 
 [The Axiom Book](../book/README.md) · [Cookbook](../cookbook/README.md) · [All documentation](../README.md)

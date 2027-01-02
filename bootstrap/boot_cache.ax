@@ -2,18 +2,21 @@ module boot_cache
 
 import boot_state;
 import boot_sys;
+import boot_graph;
 
 // ============================================================================
-// Content-Addressed Incremental Cache (Unison-inspired)
+// Content-Addressed Incremental Cache (Dual-Tier SpecHash x ImplHash)
 //
-// Two-tier SHA-256 content-addressed cache in `.axiom/self_cache/`:
-//   1. Workspace object cache: hashes target mode + compiler binary fingerprint +
-//      all loaded module sources -> copies cached `.o` in < 2 ms when unchanged.
-//   2. Per-function assembly/code cache: hashes canonical function tokens +
-//      signature + table/type schema -> skips codegen for unchanged functions
-//      when editing a single function in a large multi-file workspace.
-//   3. Z3 proof certificate cache: handled in `axiom_io_check_z3_buf` (SHA-256
-//      of the exact SMT-LIB2 query -> 0 ms proof replay on unchanged contracts).
+// Three-tier SHA-256 content-addressed cache:
+//   1. Workspace object cache (`.axiom/self_cache/`): hashes target mode +
+//      compiler binary fingerprint + all loaded module sources -> copies `.o`
+//      in < 2 ms when unchanged.
+//   2. Per-function assembly/code cache (`.axiom/self_cache/`): keyed by
+//      canonical De Bruijn `SpecHash + ImplHash` + symbol name + table schema ->
+//      immune to comments, whitespace, and local variable renames!
+//   3. Spec-addressed proof witness cache (`.axiom/graph/proofs/`): keyed
+//      PURELY by `(SpecHash, ImplHash)` -> refactoring a callee body under an
+//      unchanged `SpecHash` gives 0-ms proof cache hits across all callers!
 // ============================================================================
 
 pub table CacheState {
@@ -21,16 +24,18 @@ pub table CacheState {
     fn_hits: u64,
     fn_misses: u64,
     schema_hash: u64,
+    proof_hits: u64,
 }
 
 pub fn cache_init(enabled: bool)
     uses { CacheState, Ffi }
 {
     CacheState.clear();
-    let _r = CacheState.insert(enabled, 0, 0, 0);
+    let _r = CacheState.insert(enabled, 0, 0, 0, 0);
     sys_set_cache(enabled);
     if enabled {
         sys_mkdir_p(".axiom/self_cache");
+        sys_mkdir_p(".axiom/graph/proofs");
     }
 }
 
@@ -40,10 +45,22 @@ pub fn cache_enabled() -> bool
     CacheState.len() > 0 && CacheState[0].enabled
 }
 
+fn cache_mix_str(h0: u64, s: str) -> u64 {
+    let mut h = h0;
+    let mut i: u64 = 0;
+    while i < s.len() {
+        h = (h ^ s.byte_at_or(i, 0)) *% 1099511628211;
+        i += 1;
+    }
+    h
+}
+
 // Deterministic 64-bit schema hash capturing table/struct/function counts & signatures
 // so any layout or call-target change invalidates per-function entries cleanly.
+// Uses canonical De Bruijn `(SpecHash, ImplHash)` for tiny inlinable leaf functions
+// so comments, whitespace, and local variable renames never bust unrelated caches!
 pub fn cache_compute_schema_hash()
-    uses { CacheState, Tables, Fns, Params, Tokens, AstNodes }
+    uses { CacheState, Tables, Fns, Params, Tokens, AstNodes, GraphNodes }
 {
     if !cache_enabled() {
         return;
@@ -68,11 +85,15 @@ pub fn cache_compute_schema_hash()
         if Fns[fi].param_count <= 4 && Fns[fi].slots == Fns[fi].param_count
             && Fns[fi].last_node - Fns[fi].first_node <= 24
         {
-            let mut nid = Fns[fi].first_node;
-            while nid < Fns[fi].last_node {
-                h = (h ^ AstNodes[nid].kind) *% 1099511628211;
-                h = (h ^ AstNodes[nid].a) *% 1099511628211;
-                nid += 1;
+            if fi < GraphNodes.len() && GraphNodes[fi].impl_hash.len() > 0 {
+                h = cache_mix_str(h, GraphNodes[fi].spec_hash);
+                h = cache_mix_str(h, GraphNodes[fi].impl_hash);
+            } else {
+                let mut nid = Fns[fi].first_node;
+                while nid < Fns[fi].last_node {
+                    h = (h ^ AstNodes[nid].kind) *% 1099511628211;
+                    nid += 1;
+                }
             }
         }
         fi += 1;
@@ -125,11 +146,13 @@ pub fn cache_fn_is_cacheable(fi: u64) -> bool
 }
 
 // Content-addressed cache file path for a single compiled function `fi`.
+// Prefers canonical De Bruijn `(SpecHash, ImplHash)` from `GraphNodes` when
+// available (immune to comments, whitespace, and local variable renames!).
 pub fn cache_fn_path(arch: str, fi: u64) -> str
-    uses { State, Tokens, Fns, CacheState, Ffi }
+    uses { State, Tokens, Fns, CacheState, GraphNodes, Ffi }
 {
     let mut sb = StrBuf.with_capacity(256);
-    sb.push_str("fn-v2|");
+    sb.push_str("fn-v4|");
     sb.push_str(arch);
     sb.push_str("|");
     sb.push_u64(fi);
@@ -140,32 +163,40 @@ pub fn cache_fn_path(arch: str, fi: u64) -> str
     sb.push_str("|");
     sb.push_u64(Fns[fi].ret);
     sb.push_str("|");
-    let nt = Fns[fi].name_tok;
-    let text = State[0].text;
-    let mut start = Tokens[nt].start;
-    if start > 16 {
-        start -= 16;
-    }
-    let mut end = start;
-    let mut t = nt;
-    let mut depth: u64 = 0;
-    let mut seen_open = false;
-    while t < Tokens.len() {
-        let k = Tokens[t].kind;
-        if k == 32 {
-            depth += 1;
-            seen_open = true;
-        } else if k == 33 && depth > 0 {
-            depth -= 1;
-            if seen_open && depth == 0 {
-                end = Tokens[t].start + Tokens[t].len;
-                break;
-            }
+    let sh = graph_spec_hash(fi);
+    let ih = graph_impl_hash(fi);
+    if sh.len() > 0 && ih.len() > 0 {
+        sb.push_str(sh);
+        sb.push_str("|");
+        sb.push_str(ih);
+    } else {
+        let nt = Fns[fi].name_tok;
+        let text = State[0].text;
+        let mut start = Tokens[nt].start;
+        if start > 16 {
+            start -= 16;
         }
-        t += 1;
-    }
-    if end > start {
-        sb.push_slice(text, start, end);
+        let mut end = start;
+        let mut t = nt;
+        let mut depth: u64 = 0;
+        let mut seen_open = false;
+        while t < Tokens.len() {
+            let k = Tokens[t].kind;
+            if k == 32 {
+                depth += 1;
+                seen_open = true;
+            } else if k == 33 && depth > 0 {
+                depth -= 1;
+                if seen_open && depth == 0 {
+                    end = Tokens[t].start + Tokens[t].len;
+                    break;
+                }
+            }
+            t += 1;
+        }
+        if end > start {
+            sb.push_slice(text, start, end);
+        }
     }
     let digest = sys_sha256(sb.as_str());
     let mut p = StrBuf.with_capacity(128);
@@ -178,7 +209,7 @@ pub fn cache_fn_path(arch: str, fi: u64) -> str
 }
 
 pub fn cache_try_load_fn(arch: str, fi: u64) -> Option<str>
-    uses { State, Tokens, AstNodes, Fns, CacheState, Io, Ffi }
+    uses { State, Tokens, AstNodes, Fns, CacheState, GraphNodes, Io, Ffi }
 {
     if !cache_enabled() || !cache_fn_is_cacheable(fi) {
         return None;
@@ -195,7 +226,7 @@ pub fn cache_try_load_fn(arch: str, fi: u64) -> Option<str>
 }
 
 pub fn cache_store_fn(arch: str, fi: u64, body_asm: str)
-    uses { State, Tokens, AstNodes, Fns, CacheState, Ffi }
+    uses { State, Tokens, AstNodes, Fns, CacheState, GraphNodes, Ffi }
 {
     if !cache_enabled() || !cache_fn_is_cacheable(fi) {
         return;

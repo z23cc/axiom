@@ -4125,7 +4125,7 @@ fn x64a_emit_str_const(id: u64, tok: u64)
 
 // `mode`: 0 = normal executable/object, 1 = test runner, 2 = standalone runtime library (no `main`), 3 = Windows PE32+ full-runtime
 fn emit_x86_64_asm_inner(darwin: bool, mode: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     let is_tests = mode == 1;
     let is_rt = mode == 2;
@@ -4343,25 +4343,25 @@ fn emit_x86_64_asm_inner(darwin: bool, mode: u64) -> u64
 }
 
 pub fn emit_x86_64_asm_module(darwin: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_x86_64_asm_inner(darwin, 0)
 }
 
 pub fn emit_x86_64_asm_tests(darwin: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_x86_64_asm_inner(darwin, 1)
 }
 
 pub fn emit_x86_64_rt_asm(darwin: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_x86_64_asm_inner(darwin, 2)
 }
 
 pub fn emit_x86_64_win_asm_module() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     let _n = emit_x86_64_asm_inner(false, 3);
     emit_x86_64_win_start();

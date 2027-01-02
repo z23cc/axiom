@@ -1,20 +1,16 @@
-# Proof and analysis tools
+# AI Tools, MCP & Language Pitfalls
 
-Use MCP `tools/list` for argument schemas. The following example calls the in-process prover with a complete source string.
+Start the pure-Axiom MCP server with `./axiom mcp --v2` (recommended **5-primitive converged profile** — `axiom_map`, `axiom_capsule`, `axiom_apply`, `axiom_propose_spec`, `axiom_audit`, ~63% lower schema overhead with Spec Vault isolation) or `./axiom mcp` (legacy 19-tool compatibility profile). See [Post-Text Agent Substrate](post-text-substrate.md) for the full dual-hash semantic graph, distinguishing-trace audit, and `./axiom session` multi-agent protocol.
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"axiom_prove","arguments":{"source":"module demo\nfn f(x: u64) -> u64 ensures |r| { r == x } { x }","fn":"f"}}}
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"axiom_capsule","arguments":{"path":"examples/ai_typed_holes.ax","target":"?todo","budget":4000}}}
 ```
 
-Parse the JSON text in `result.content[0].text`. Check for `error` before using the report. Both `axiom_prove` and `axiom_captures` require complete, well-typed source. They reject extra arguments, including paths, and never run a supplied command.
+Parse the JSON text in `result.content[0].text`. Check `status` / `code` before acting on the reply.
 
 ## Local package context
 
-When working in a checkout, start with `axiom pkg inspect . --json` to
-read the dependency graph, lock status and native trust requirements
-offline. Use `axiom pkg --help --json` to identify commands that can write
-files, fetch packages or compile adapters. See the [package CLI contract](package-resolution.md#agents-and-automation)
-for error codes and recovery steps.
+When working in a checkout, check package dependencies with `./axiom pkg check . --json` and inspect workspace structure with `./axiom graph FILE --json` or `./axiom repo-map DIR --json` (all run offline in `PATH="/nonexistent"`). See [Pure-Axiom Packages](../packages/README.md) for path dependency layout.
 
 ## Logical and numeric expressions
 
@@ -300,116 +296,22 @@ status separately. A successful exit can still include warnings or holes.
 Use the ordinary local check for the full report. Incremental summaries,
 daemon replies and MCP tool errors have their own envelopes.
 
-## Choose the check
+## Choose the right check & agent primitive
 
-- **Postcondition** — `axiom_prove` requires `fn` and an `ensures` clause for ordinary Tier 1 proof. A successful result identifies the function, property, `PROVEN` status and positive obligation count. Supported functions are pure, scalar and loop-free, with read-only parameters, no calls and no failure clauses.
-- **Public return** — Set `noninterference: true` for `prove --noninterference`. The verifier compares implementations with identical public inputs and independent `Secret` values, ignoring the target's postconditions. At least one secret parameter and no preconditions are required. The check covers public return equality and arithmetic safety. Timing, resource use and concurrent observations are outside its scope.
-- **Portable evidence** — `--alethe` is CLI-only. For example, run `axiom prove examples/proof_views.ax --fn public_value --noninterference --alethe NEW_DIR --json` with a fresh output directory, cvc5 and Carcara. An MCP proof produces no bundle. See [evidence and replay](certificates.md#per-function-alethe-evidence).
-- **Captures** — Pass a program to `axiom_captures` for the same conservative report as `axiom captures FILE --json`. Inspect effects, callback uses, parameter escapes and limitations. Empty summaries cannot establish purity.
-- **Typed holes** — `axiom_holes` defaults to static inspection. Add `live: true` for `holes --live` using test blocks, or provide `fn` and `inputs` for named samples. Each bounded run stops at its first hole, completes or faults. Methods, external calls, spawned tasks and arenas are unsupported.
-- **Contract strength** — Set `check_strength: true` on `axiom_check`, `axiom_infer_specs` or `axiom_audit_diff` for `--strength`. Inspect `contract_strength` for vacuity, surviving mutations and truncation. These bounded scalar checks cannot establish completeness. Warnings leave ordinary verification unchanged but fail the strength-enabled audit of the proposed module.
-
-## Editor behavior
-
-Hover over a top-level function or request code actions at its line. Functions with typed holes show live sampling guidance. Other functions show analysis commands and proof prerequisites. Replace `FILE` and `NEW_DIR` manually. These hints do not certify eligibility or run the commands. The corresponding `source.axiom.guidance` actions are disabled and contain neither edits nor executable commands. Clients that hide disabled actions can use hover. Existing synthesis, inference and repair actions remain separate.
+- **Semantic graph & spec-first diff** — `./axiom graph FILE [--write] --json` computes De Bruijn alpha-equivalent `SpecHash`, `ImplHash`, and `WitnessHash` for every function; `./axiom audit OLD NEW --json` isolates `spec_changed` from `impl_only_changed` (zero upstream re-proof when `SpecHash` is preserved).
+- **Contract-only Hole Capsule** — `./axiom capsule FILE TARGET [--budget N] --json` (MCP v2 `axiom_capsule`) returns only the focus function, typed hole context (including inside linear `typestate` functions), and callee `SpecNode` signatures/contracts without callee bodies.
+- **Spec-Vault-locked edits** — `./axiom apply FILE --op fill_hole|replace_body|add_fn --target T --code C [--write] --json` (MCP v2 `axiom_apply`) verifies the full multi-file workspace via in-memory `VfsOverlay` and rejects unauthorized `SpecHash` changes with `SPEC_MUTATION_FORBIDDEN`.
+- **Isolated contract proposals** — `./axiom propose-spec FILE --fn FN --code CODE` (MCP v2 `axiom_propose_spec`) evaluates proposed contract changes without writing to disk, reporting caller blast radius and anti-spec-hacking findings.
+- **Anti-spec-hacking & distinguishing traces** — `./axiom spec-audit FILE [--fn FN] --json` (MCP v2 `axiom_audit`) runs 100% locally in `boot_smt.ax` (zero Z3) to classify contracts as `TIGHT_CATEGORICAL`, `UNDER_SPECIFIED`, `WEAK_TRIVIAL` (with concrete trivial witness), or `VACUOUS_REQUIRES`, and synthesizes concrete `{ inputs, legal_output_a, legal_output_b }` distinguishing traces when multiple outputs satisfy `ensures`.
+- **Multi-agent transactional sessions** — `./axiom session` keeps the multi-file workspace in memory with isolated agent drafts (`begin`), dense RLVR step telemetry (`apply`), and automatic semantic rebase/merge across concurrent agents editing disjoint functions or disjoint typed holes (`commit`).
+- **One-shot self-healing & simulation** — `./axiom heal FILE --write --json`, `./axiom sim FILE --json`, `./axiom fuzz FILE --fn FN --json`, `./axiom cluster-sim FILE --json`, and `./axiom mir FILE --json`.
 
 ## Short agent workflow
 
-Start with [`axiom primer`](primer.md). Pick a [profile and report
-budget](infra-mcp.md), then request [contract views](infra-primer.md) with
-`bodies: "focus_only"`. Review [mechanical fixes](infra-fixes.md) against
-the checked revision. [Proof advice](infra-proof.md) includes candidate
-contracts for human review. A change to the accepted input domain can
-affect callers even if the local check passes.
+1. Start with [`./axiom primer`](primer.md) and `./axiom mcp --v2` (5 tools: `axiom_map`, `axiom_capsule`, `axiom_apply`, `axiom_propose_spec`, `axiom_audit`).
+2. Call `axiom_map` to discover symbols, `SpecHash`es, and open typed holes (`?name`).
+3. Call `axiom_capsule` on a target hole or function to fetch minimal contract-only context plus live `spec_audit`.
+4. Fill holes or update bodies via `axiom_apply` (or `./axiom session` for multi-agent swarms); `SpecHash` remains locked against silent weakening.
+5. For intentional contract changes, submit through `axiom_propose_spec` and review the caller impact and distinguishing-trace report before committing.
 
-## Choose the source once
-
-A tool that accepts Axiom source can read it from an active draft or a disk
-file. These are alternative argument objects for `axiom_check`.
-
-```jsonl
-{"source":"module demo\nfn f() -> u64 { 1 }"}
-{"workspace_root":"/work/shop","file_path":"src/main.ax"}
-{"session":"pricing"}
-```
-
-Use a relative `.ax` file inside the workspace. Disk requests load imports
-using the compiler's disk loader. Keep a session open for repeated edits.
-A session sees its own accepted changes, even before a commit. Check, test,
-proof and JIT link imports from the selected file. Pass `file_path` to
-select another draft file. Omitting it selects the entry. A read does not pin a symbol for conflict detection.
-
-`axiom_patch` and `axiom_fix` return proposals. To change the private draft
-use the session's editing operations. Publish with `commit` and explicitly
-use `flush` for a disk workspace.
-
-## Semantic sessions over MCP
-
-Keep one `axiom mcp` process open. In the default profile, call
-`axiom_session` with the [session request](semantic-sessions.md#requests)
-in `arguments`. For example, send these JSON-RPC lines in order.
-
-```jsonl
-{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"axiom_session","arguments":{"op":"open_workspace","root":"/work/shop"}}}
-{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"axiom_session","arguments":{"op":"begin","session":"pricing"}}}
-{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"axiom_check","arguments":{"session":"pricing","compact":true}}}
-```
-
-Use `axiom mcp --profile full` for specialized tools and the individual
-`axiom_session_<op>` tools. Omit `op` when calling an individual tool.
-The following example uses a fresh process with that profile.
-
-```jsonl
-{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"axiom_session_open","arguments":{"source":"module demo\nfn f() -> u64 { 1 }"}}}
-{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"axiom_session_begin","arguments":{"session":"a"}}}
-{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"axiom_session_patch","arguments":{"session":"a","kind":"replace_body","fn_name":"f","code":"{ 2 }"}}}
-{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"axiom_session_impact","arguments":{"session":"a"}}}
-{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"axiom_session_preview","arguments":{"session":"a"}}}
-```
-
-Parse `result.content[0].text` as the session JSON reply. Pass the preview's
-`head_revision` and `digest` as `expected_head` and `expected_digest` to
-`axiom_session_commit` with the same session name. Session errors retain
-their error codes and set `isError`. Invalid MCP arguments can instead return
-JSON-RPC error -32602. The MCP worker owns one in-memory workspace.
-Stopping or losing the worker loses its drafts and head. Save committed
-work with `axiom_session_checkpoint` and use `axiom_session_restore` on a
-fresh worker. Commits do not write source files.
-
-Use MCP only with trusted clients and code. The standalone `axiom_test`
-tool accepts a draft via `session` even without `--allow-tests`.
-Use `axiom mcp --profile full --allow-tests` on Unix for `axiom_session_test`.
-This session operation runs tests in a fresh worker
-with access to host resources. A completed but unsuccessful test run sets
-`isError` and returns `ok: true` with `success: false`. See
-[candidate tests](semantic-sessions.md#test-the-candidate-on-the-server)
-for the commit guards and isolation limits.
-
-## Can two results satisfy the same contract?
-
-Use `axiom check FILE.ax --strength --json` or set `check_strength: true`
-in the MCP check. Inspect `contract_strength[].determinacy`. For example,
-
-```axiom
-module choices
-fn f(x: u64) -> u64 ensures |r| { r == x || r == 999 } { x }
-```
-
-The implementation passes, and the bounded mutations can all be rejected
-or equivalent. The separate query still finds a permitted input such as
-`998` with two acceptable results, `998` and `999`.
-
-- `multiple` includes `inputs` and two distinct `results` as strings.
-  A specification may intentionally allow a choice, so this does not
-  trigger a warning or change the audit decision.
-- `unique` proves at most one permitted result per legal input under the
-  verifier's scalar semantics. It cannot establish that the intended
-  requirements were chosen or that execution terminates.
-- `inconclusive` includes unsupported contracts, missing witnesses, solver
-  limits and exhausted budgets. A result-dependent arithmetic fault can
-  also prevent classification.
-
-For eligible proven read-only scalar functions the query keeps the input
-constraints, replaces the implementation with two arbitrary result values
-and checks that distinct values cannot both satisfy all postconditions.
-It runs after mutation checks using the remaining 64-probe module budget.
+See [Post-Text Agent Substrate](post-text-substrate.md) for full protocol details and [sdk/axiom_rlvr.py](../sdk/axiom_rlvr.py) for the RLVR environment wrapper.

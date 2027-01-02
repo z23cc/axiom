@@ -1,5 +1,7 @@
 module boot_smt
 
+import boot_state;
+
 // ============================================================================
 // PURE-AXIOM BUILT-IN SMT-LIB2 SOLVER v3 (`boot_smt.ax`)
 //
@@ -2304,9 +2306,106 @@ fn smt_tableau(
     ret_code
 }
 
-// Attempts to decide an SMT-LIB2 script in pure Axiom.
-// Returns: 0 = unsat, 1 = sat, 2 = outside built-in fragment (fall back to Z3).
-pub fn smt_try_solve(script: str) -> u64 {
+fn smt_record_model(
+    script: str,
+    env_s: Vec<u64>, env_e: Vec<u64>, env_v: Vec<u64>,
+    used: Vec<u64>,
+    xv_hi: Vec<u64>, xv_lo: Vec<u64>,
+    b_val: Vec<u64>, b_mask: u64, use_mask: bool
+)
+    uses { SmtModel }
+{
+    SmtModel.clear();
+    let icnt = used[0];
+    let bcnt = used[1];
+    let mut ei: u64 = 0;
+    while ei < env_v.len() {
+        let ev = env_v[ei];
+        let vname = script.slice(env_s[ei], env_e[ei]);
+        if ev >= 1000000 && ev < 2000000 {
+            let iid = ev - 1000000;
+            let mut hi: u64 = 0;
+            let mut lo: u64 = 0;
+            let mut j: u64 = 0;
+            while j < icnt {
+                if used[11 + j] == iid {
+                    hi = xv_hi[j];
+                    lo = xv_lo[j];
+                    break;
+                }
+                j += 1;
+            }
+            let _m = SmtModel.insert(vname, false, hi, lo);
+        } else if ev >= 2000000 && ev < 3000000 {
+            let bid = ev - 2000000;
+            let mut bv: u64 = 0;
+            let mut j: u64 = 0;
+            while j < bcnt {
+                if used[3 + j] == bid {
+                    if use_mask {
+                        bv = (b_mask >> j) & 1;
+                    } else {
+                        bv = b_val[j];
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            let _m = SmtModel.insert(vname, true, 0, bv);
+        }
+        ei += 1;
+    }
+}
+
+pub fn smt_model_has(name: str) -> bool
+    uses { SmtModel }
+{
+    let mut i: u64 = 0;
+    while i < SmtModel.len() {
+        if SmtModel[i].name == name {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn smt_model_val_str(name: str) -> str
+    uses { SmtModel }
+{
+    let mut i: u64 = 0;
+    while i < SmtModel.len() {
+        if SmtModel[i].name == name {
+            if SmtModel[i].is_bool {
+                if SmtModel[i].val_lo != 0 { return "true"; }
+                return "false";
+            }
+            let hi = SmtModel[i].val_hi;
+            let lo = SmtModel[i].val_lo;
+            let mut sb = StrBuf.with_capacity(32);
+            if s128_is_neg(hi) {
+                sb.push_str("-");
+                let alo = s128_neg_lo(lo);
+                sb.push_u64(alo);
+            } else {
+                sb.push_u64(lo);
+            }
+            return sb.as_str();
+        }
+        i += 1;
+    }
+    "0"
+}
+
+// Unified pure-Axiom QF_LIA + Bool + ITE + Arrays + Bounded-Quantifier solver core.
+// Returns: 0 = unsat, 1 = sat (populating `SmtModel` when `record_model` is true),
+// 2 = outside built-in fragment (caller may fall back to Z3).
+fn smt_solve_core(script: str, record_model: bool) -> u64
+    uses { SmtModel }
+{
+    if record_model {
+        SmtModel.clear();
+    }
     let n = script.len();
     if n == 0 || n > 65536 {
         return 2;
@@ -2441,7 +2540,17 @@ pub fn smt_try_solve(script: str) -> u64 {
     }
 
     if !saw_check { return 2; }
-    if root == 0 { return 1; }
+    let mut xv_hi: Vec<u64> = [];
+    let mut xv_lo: Vec<u64> = [];
+    let mut b_val: Vec<u64> = [];
+    let mut vi: u64 = 0;
+    while vi < 8 { xv_hi.push(0); xv_lo.push(0); b_val.push(0); vi += 1; }
+    if root == 0 {
+        if record_model {
+            smt_record_model(script, env_s, env_e, env_v, used, xv_hi, xv_lo, b_val, 0, false);
+        }
+        return 1;
+    }
 
     // Conjoin sound modulo bounds/identities, Array Congruence axioms, and Mod Congruence axioms!
     let mut ei_a: u64 = 0;
@@ -2486,16 +2595,12 @@ pub fn smt_try_solve(script: str) -> u64 {
 
     let mut v_hi: Vec<u64> = [];
     let mut v_lo: Vec<u64> = [];
-    let mut vi: u64 = 0;
+    vi = 0;
     while vi <= root {
         v_hi.push(0);
         v_lo.push(0);
         vi += 1;
     }
-    let mut xv_hi: Vec<u64> = [];
-    let mut xv_lo: Vec<u64> = [];
-    vi = 0;
-    while vi < 8 { xv_hi.push(0); xv_lo.push(0); vi += 1; }
 
     // Fast path 1: pure Boolean (0 Int vars, <= 6 Bool vars).
     if icnt == 0 && bcnt <= 6 {
@@ -2503,7 +2608,11 @@ pub fn smt_try_solve(script: str) -> u64 {
         let mut bm: u64 = 0;
         while bm < masks {
             if smt_eval_dag_multi(nk, na, nb, nc, root, xv_hi, xv_lo, bm, mut v_hi, mut v_lo) {
-                return if overapprox { 2 } else { 1 };
+                if overapprox { return 2; }
+                if record_model {
+                    smt_record_model(script, env_s, env_e, env_v, used, xv_hi, xv_lo, b_val, bm, true);
+                }
+                return 1;
             }
             bm += 1;
         }
@@ -2543,7 +2652,11 @@ pub fn smt_try_solve(script: str) -> u64 {
                     let mut bm: u64 = 0;
                     while bm < masks {
                         if smt_eval_dag_multi(nk, na, nb, nc, root, xv_hi, xv_lo, bm, mut v_hi, mut v_lo) {
-                            return if overapprox { 2 } else { 1 };
+                            if overapprox { return 2; }
+                            if record_model {
+                                smt_record_model(script, env_s, env_e, env_v, used, xv_hi, xv_lo, b_val, bm, true);
+                            }
+                            return 1;
                         }
                         bm += 1;
                     }
@@ -2559,9 +2672,6 @@ pub fn smt_try_solve(script: str) -> u64 {
     let mut wl_pol: Vec<u64> = [];
     wl_node.push(root);
     wl_pol.push(1);
-    let mut b_val: Vec<u64> = [];
-    vi = 0;
-    while vi < 8 { b_val.push(0); vi += 1; }
     let mut ite_pick: Vec<u64> = [];
     vi = 0;
     while vi <= root { ite_pick.push(0); vi += 1; }
@@ -2577,17 +2687,38 @@ pub fn smt_try_solve(script: str) -> u64 {
         mut xv_hi, mut xv_lo, mut v_hi, mut v_lo, 0
     );
     if overapprox && tab_res == 1 { return 2; }
+    if record_model && tab_res == 1 {
+        smt_record_model(script, env_s, env_e, env_v, used, xv_hi, xv_lo, b_val, 0, false);
+    }
     tab_res
 }
 
-// Primary entry point for `boot_prover.ax`: decides QF_LIA + Bool + ITE obligations locally in
-// pure Axiom with ZERO external `z3` calls, and falls back to `z3` for quantified/array/nonlinear formulas.
-pub fn smt_check_buf() -> u64
-    uses { Io, Out }
+// Attempts to decide an SMT-LIB2 script in pure Axiom.
+// Returns: 0 = unsat, 1 = sat, 2 = outside built-in fragment (fall back to Z3).
+pub fn smt_try_solve(script: str) -> u64
+    uses { SmtModel }
 {
-    let local = smt_try_solve(Out.snapshot());
+    smt_solve_core(script, false)
+}
+
+// Same decision procedure as `smt_try_solve`, additionally populating `SmtModel`
+// whenever the formula is SAT (`return 1`), 100% pure Axiom zero-Z3.
+pub fn smt_solve_with_model(script: str) -> u64
+    uses { SmtModel }
+{
+    smt_solve_core(script, true)
+}
+
+// Primary entry point for `boot_prover.ax`: decides QF_LIA + Bool + ITE obligations locally in
+// pure Axiom with ZERO external `z3` calls (and populates `SmtModel` on SAT so counterexamples
+// are available immediately at 0 extra cost), falling back to `z3` only outside the built-in fragment.
+pub fn smt_check_buf() -> u64
+    uses { SmtModel, Io, Out }
+{
+    let local = smt_solve_core(Out.snapshot(), true);
     if local == 0 || local == 1 {
         return local;
     }
+    SmtModel.clear();
     Io.check_z3_buf()
 }

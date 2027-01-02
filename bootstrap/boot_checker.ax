@@ -774,9 +774,28 @@ fn enter_loop() -> u64
 }
 
 // The function ends here, so it must have passed on its typestates.
-fn check_consumed()
-    uses { State, LoadedMods, Tokens, Fns, SymTab, Io, Out, Console }
+// An unfilled typed hole (`kind == 283`) defers linearity enforcement until filled,
+// matching Hazel-style typed holes so `axiom holes`/`axiom capsule` can inspect linear protocols.
+fn fn_has_typed_hole(fi: u64) -> bool
+    uses { AstNodes, Fns }
 {
+    let mut nid = Fns[fi].first_node;
+    let last = Fns[fi].last_node;
+    while nid < last {
+        if AstNodes[nid].kind == 283 {
+            return true;
+        }
+        nid += 1;
+    }
+    false
+}
+
+fn check_consumed()
+    uses { State, LoadedMods, Tokens, AstNodes, Fns, SymTab, Io, Out, Console }
+{
+    if fn_has_typed_hole(State[0].fn_id) {
+        return;
+    }
     let mut sy = State[0].sym_start;
     while sy < SymTab.len() {
         if must_consume(sy) && SymTab[sy].open != 0 {

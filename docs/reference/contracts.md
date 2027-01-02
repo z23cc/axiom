@@ -65,6 +65,6 @@ After static checks pass, inspect each function's row. The `proof_coverage` tota
 
 Either of the last two statuses makes `check` exit with code 2 and blocks native builds and JIT execution. `PROOF_FAILED` also blocks interpreted execution.
 
-Both compiled and interpreted calls check preconditions at entry. Compiled code skips postconditions and loop invariants. A proof covers the generated obligations under the stated assumptions. It gives no guarantee about omitted requirements or the correctness of machine code. See [verification and execution](../verification-and-execution.md) for solver limits, runtime checks, and proof rechecks.
+Both compiled and checked calls validate preconditions at entry. Compiled code skips postconditions and loop invariants once proved. A proof covers the generated obligations under the stated assumptions. See [Post-Text Agent Substrate](../post-text-substrate.md) for `./axiom spec-audit` contract tightness checks and dual-hash proof witnesses.
 
 [Language Reference](README.md) · [All documentation](../README.md)

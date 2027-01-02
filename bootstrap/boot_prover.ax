@@ -8,6 +8,8 @@ import boot_lexer;
 import boot_parser;
 import boot_checker;
 import boot_smt;
+import boot_graph;
+import boot_cache;
 
 // ============================================================================
 // SECTION 7: Z3 SMT-LIB2 CONTRACT PROVER
@@ -2620,7 +2622,7 @@ fn smt_header(fi: u64)
 
 // Ends the compiler if no input has `requires`. Returns false without an answer from Z3.
 fn has_input(fi: u64) -> bool
-    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, SmtModel, Io, Out, Console }
 {
     // Check evaluation before assuming truth. Only previous clauses can
     // justify a read or arithmetic operation in the next precondition.
@@ -3322,7 +3324,7 @@ fn smt_pair(nid: u64)
 // Z3 makes no inductions. So prove that the order of neighbors gives the order of the pair
 // (first, first + 1), and the one of (first, last) also the one of (first, last + 1).
 fn prove_orders(fi: u64)
-    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, SmtModel, Io, Out, Console }
 {
     let mut cur = Fns[fi].req_head;
     while cur != 0 {
@@ -3461,7 +3463,7 @@ fn guess_gaps(fi: u64, loop_id: u64, all: u64)
 }
 
 fn infer_invariants(fi: u64)
-    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, SmtModel, Io, Out, Console }
 {
     let first_item = ListItems.len();
     let mut nid = Fns[fi].first_node;
@@ -3501,7 +3503,7 @@ fn infer_invariants(fi: u64)
 // A quantifier makes each query harder, so this is only for a contract with a range that has no
 // proof yet. Returns false if there is nothing to add.
 fn infer_ranges(fi: u64, first_item: u64) -> bool
-    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, SmtModel, Io, Out, Console }
 {
     if !has_range(fi) {
         return false;
@@ -3524,7 +3526,7 @@ fn infer_ranges(fi: u64, first_item: u64) -> bool
 
 // A candidate can depend on one that is gone, so look at all of them until each one holds.
 fn filter_invariants(fi: u64, first_item: u64)
-    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, SmtModel, Io, Out, Console }
 {
     let mut changed = true;
     while changed {
@@ -3541,7 +3543,7 @@ fn filter_invariants(fi: u64, first_item: u64)
 
 // Removes each candidate without a proof. Returns true if there was one.
 fn keep_proven(fi: u64, loop_id: u64) -> bool
-    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, SmtModel, Io, Out, Console }
 {
     let mut removed = false;
     let mut last: u64 = 0;
@@ -3565,7 +3567,7 @@ fn keep_proven(fi: u64, loop_id: u64) -> bool
 
 // 0 proven, 1 a counterexample, 2 no answer.
 fn solve(fi: u64) -> u64
-    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, SmtModel, Io, Out, Console }
 {
     if Fns[fi].req_head != 0 && !has_input(fi) {
         return 2;
@@ -3587,7 +3589,7 @@ fn solve(fi: u64) -> u64
 // each iteration keeps it if all invariants of all loops hold before.
 // Only a formula without axioms can have a `counterexample`, which is of no use for guessed invariants.
 fn solve_body(fi: u64, probe: u64, counterexample: bool) -> u64
-    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, SmtModel, Io, Out, Console }
 {
     if uses_type(fi, 5) && has_range(fi) {
         State[0].element_axioms = true;
@@ -3611,7 +3613,7 @@ fn has_range(fi: u64) -> bool
 }
 
 fn solve_formula(fi: u64, probe: u64) -> u64
-    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, SmtModel, Io, Out, Console }
 {
     Conts.clear();
     let _c0 = Conts.insert(0, 0, 0, 0);
@@ -3639,10 +3641,61 @@ fn has_range_loop(fi: u64) -> bool
     nid < Fns[fi].last_node
 }
 
+fn format_counterexample(fi: u64) -> str
+    uses { State, Tokens, AstNodes, ListItems, Params, Fns, SmtModel }
+{
+    if SmtModel.len() == 0 {
+        return "";
+    }
+    let mut sb = StrBuf.with_capacity(96);
+    let mut p = Fns[fi].param_head;
+    let mut slot: u64 = 0;
+    let mut first = true;
+    while p != 0 {
+        let ty = Params[p].ty;
+        if ty == 2 || ty == 3 || ty == 7 {
+            let cp = changed_param(fi, slot);
+            let mut key_sb = StrBuf.with_capacity(16);
+            if cp != 0 {
+                key_sb.push_str("o");
+                key_sb.push_u64(cp);
+            } else {
+                key_sb.push_str("s");
+                key_sb.push_u64(slot);
+            }
+            let key = key_sb.as_str();
+            if smt_model_has(key) {
+                if first {
+                    sb.push_str(" [counterexample: ");
+                    first = false;
+                } else {
+                    sb.push_str(", ");
+                }
+                let nt = Params[p].name_tok;
+                sb.push_slice(State[0].text, Tokens[nt].start, Tokens[nt].start + Tokens[nt].len);
+                sb.push_str("=");
+                sb.push_str(smt_model_val_str(key));
+            }
+        }
+        slot += 1;
+        p = Params[p].next;
+    }
+    if !first {
+        sb.push_str("]");
+        return sb.as_str();
+    }
+    ""
+}
+
 fn prove(fi: u64)
-    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
 {
     let calls = check_provable(fi);
+    if cache_enabled() && graph_proof_cache_hit(fi) {
+        CacheState[0].proof_hits += 1;
+        graph_refresh_witness(fi, "PROVEN");
+        return;
+    }
     find_loops(fi);
     let inferred = lacks_invariant(fi);
     let answer = solve(fi);
@@ -3653,11 +3706,13 @@ fn prove(fi: u64)
         // The state at the head of a loop can be one that no run reaches.
         unproven(fi, ": the inferred loop invariants do not imply it, write an `invariant`");
     } else if answer == 1 && !calls {
-        refuse_name(Fns[fi].name_tok, "Stage-2 Z3 Proof FAILED (counterexample found) for ", "");
+        refuse_name(Fns[fi].name_tok, "Stage-2 Z3 Proof FAILED (counterexample found) for ", format_counterexample(fi));
     } else if answer == 1 {
         unproven(fi, ": the contracts of the functions that it calls do not imply it");
     } else if answer != 0 {
         unproven(fi, ": no answer from Z3 (not installed, unknown or out of time)");
+    } else if cache_enabled() {
+        graph_proof_cache_store(fi);
     }
 }
 
@@ -3665,7 +3720,7 @@ fn prove(fi: u64)
 // already marked functions with invariants. `proof` is 1 for a function that needs a
 // proof and 2 for one that has it.
 pub fn prove_all() -> u64
-    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
 {
     let mut proven: u64 = 0;
     let mut fi: u64 = 0;
@@ -3699,7 +3754,7 @@ pub fn prove_all() -> u64
 
 // The other functions have no proof, but a `requires` that nothing satisfies is an error in each.
 fn check_inputs()
-    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, SmtModel, Io, Out, Console }
 {
     let mut fi: u64 = 0;
     while fi < concrete_count() {
@@ -3890,7 +3945,7 @@ fn taken_constructor(fi: u64, slot: u64) -> u64
 
 // Prove argument safety and the precondition for all inputs of the caller.
 fn prove_call_inputs(fi: u64, call: u64) -> bool
-    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, SmtModel, Io, Out, Console }
 {
     // The entry value of a vector says nothing about it after a write.
     if has_enum(fi) || has_changed_vector(Fns[fi].param_head) {
@@ -3941,7 +3996,7 @@ fn prove_call_inputs(fi: u64, call: u64) -> bool
 }
 
 pub fn report_proofs(proven: u64, verify_only: bool)
-    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, SmtModel, Io, Out, Console }
 {
     let mut count: u64 = 0;
     let mut fi: u64 = 0;
@@ -3973,4 +4028,81 @@ pub fn report_proofs(proven: u64, verify_only: bool)
     if count > 0 {
         Console.print("[axiomc-self] UNPROVEN `requires` at calls from functions without `ensures`, checked when the program runs:", count);
     }
+}
+
+// ============================================================================
+// Public SMT contract emitters for `boot_spec_audit.ax` (anti-spec-hacking)
+// ============================================================================
+
+pub fn prover_is_scalar_ty(ty: u64) -> bool {
+    ty == 2 || ty == 3 || ty == 7
+}
+
+pub fn prover_spec_is_auditable(fi: u64) -> bool
+    uses { State, Methods, Tokens, AstNodes, ListItems, Params, Fns }
+{
+    if !prover_is_scalar_ty(Fns[fi].ret) {
+        return false;
+    }
+    if Fns[fi].param_count > 6 {
+        return false;
+    }
+    let mut p = Fns[fi].param_head;
+    while p != 0 {
+        if !prover_is_scalar_ty(Params[p].ty) {
+            return false;
+        }
+        p = Params[p].next;
+    }
+    let mut cur = Fns[fi].req_head;
+    while cur != 0 {
+        if !is_term(ListItems[cur].node_id, Fns[fi].param_count, 0) {
+            return false;
+        }
+        cur = ListItems[cur].next;
+    }
+    let res_lim = if Fns[fi].ens_tok != 0 { Fns[fi].param_count + 1 } else { Fns[fi].param_count };
+    cur = Fns[fi].ens_head;
+    while cur != 0 {
+        if !is_term(ListItems[cur].node_id, res_lim, 0) {
+            return false;
+        }
+        cur = ListItems[cur].next;
+    }
+    true
+}
+
+pub fn prover_emit_scalar_preamble(fi: u64)
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+{
+    Guards.clear();
+    let _g0 = Guards.insert(0, true, 0);
+    Out.reset();
+    Out.str("(set-logic ALL)\n");
+    smt_signed_division();
+    let mut p = Fns[fi].param_head;
+    let mut slot: u64 = 0;
+    while p != 0 {
+        declare_const("s", slot, Params[p].ty);
+        slot += 1;
+        p = Params[p].next;
+    }
+}
+
+pub fn prover_emit_declare(prefix: str, id: u64, ty: u64)
+    uses { AstNodes, Out }
+{
+    declare_const(prefix, id, ty);
+}
+
+pub fn prover_emit_req_facts(fi: u64)
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+{
+    smt_facts(Fns[fi].req_head);
+}
+
+pub fn prover_emit_ens_facts(fi: u64)
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+{
+    smt_facts(Fns[fi].ens_head);
 }

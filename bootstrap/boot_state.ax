@@ -289,3 +289,79 @@ pub table OptNodes {
     flags: u64,
     cval: u64,
 }
+
+// In-memory virtual filesystem overlay for zero-/tmp multi-file draft verification
+// and transactional semantic sessions (preserves real workspace import directories).
+pub table VfsOverlay {
+    path: str,
+    real_key: str,
+    content: str,
+}
+
+// Dual-tier Content-Addressed Semantic Graph (SpecHash x ImplHash x WitnessHash):
+//   - `spec_hash`: canonical De Bruijn alpha-equivalent hash of signature + modes +
+//     sorted `uses` effects + `requires`/`ensures` (embedding callee `spec_hash`es).
+//   - `impl_hash`: canonical De Bruijn alpha-equivalent hash of function body ABT
+//     (embedding callee `spec_hash`es — zero upstream cascade when callee bodies change!).
+//   - `witness_hash`: hash binding `(spec_hash, impl_hash, proof_status)` for offline replay.
+pub table GraphNodes {
+    fn_id: u64,
+    module_path: str,
+    symbol: str,
+    spec_hash: str,
+    impl_hash: str,
+    witness_hash: str,
+    proof_status: str,
+    has_holes: bool,
+    dep_specs: str,
+}
+
+// Concrete satisfying model extracted by built-in `boot_smt.ax` (for counterexamples
+// and minimal distinguishing traces in `boot_spec_audit.ax`, 100% zero-Z3).
+pub table SmtModel {
+    name: str,
+    is_bool: bool,
+    val_hi: u64,
+    val_lo: u64,
+}
+
+// Resident transactional semantic session tables (`bootstrap/boot_session.ax`).
+pub table SessConfig {
+    entry_path: str,
+    head_rev: u64,
+    is_open: bool,
+}
+
+pub table SessHead {
+    path: str,
+    content: str,
+    rev: u64,
+}
+
+pub table SessSymHead {
+    symbol: str,
+    file_path: str,
+    spec_hash: str,
+    impl_hash: str,
+    rev: u64,
+}
+
+pub table SessMeta {
+    name: str,
+    base_rev: u64,
+    active: bool,
+}
+
+pub table SessDraft {
+    sess_name: str,
+    path: str,
+    content: str,
+}
+
+pub table SessOps {
+    sess_name: str,
+    op: str,
+    target: str,
+    fn_name: str,
+    code: str,
+}

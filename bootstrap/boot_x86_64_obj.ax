@@ -1176,7 +1176,7 @@ fn x64o_pe_shdr(name: str, vsz: u64, rva: u64, rawsz: u64, rawoff: u64, chars: u
 // `src_mode`: 0 = normal, 1 = tests, 2 = runtime-only library (no `main`)
 // `exe_mode`: 0 = ELF64 .o, 1 = Linux x86_64 static ELF64 exe, 2 = Windows x86_64 PE32+ .exe
 fn emit_x86_64_obj_inner(src_mode: u64, exe_mode: u64, strict_exe: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     if exe_mode == 2 {
         let _asm_bytes = emit_x86_64_win_asm_module();
@@ -1992,43 +1992,43 @@ fn emit_x86_64_obj_inner(src_mode: u64, exe_mode: u64, strict_exe: bool) -> u64
 }
 
 pub fn emit_x86_64_obj_module() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_x86_64_obj_inner(0, 0, true)
 }
 
 pub fn emit_x86_64_obj_tests() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_x86_64_obj_inner(1, 0, true)
 }
 
 pub fn emit_x86_64_rt_obj() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_x86_64_obj_inner(2, 0, true)
 }
 
 pub fn emit_x86_64_exe_module() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_x86_64_obj_inner(0, 1, true)
 }
 
 pub fn emit_x86_64_exe_tests() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_x86_64_obj_inner(1, 1, true)
 }
 
 pub fn emit_x86_64_exe_try(is_tests: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_x86_64_obj_inner(if is_tests { 1 } else { 0 }, 1, false)
 }
 
 pub fn emit_x86_64_pe_exe_module() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_x86_64_obj_inner(0, 2, true)
 }

@@ -21,8 +21,11 @@ import boot_x86_64;
 import boot_x86_64_asm;
 import boot_x86_64_obj;
 import boot_sys;
+import boot_graph;
 import boot_cache;
+import boot_spec_audit;
 import boot_tools;
+import boot_session;
 import boot_lsp;
 
 // ============================================================================
@@ -49,7 +52,7 @@ import boot_lsp;
 // ============================================================================
 
 fn reset_compiler_tables()
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, MirFns, MirBlocks, MirInsts, OptNodes }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, MirFns, MirBlocks, MirInsts, OptNodes, GraphNodes }
 {
     State.clear(); Words.clear(); Symbols.clear(); Types.clear(); Methods.clear();
     Constructs.clear(); LoadedMods.clear(); Imports.clear(); Tokens.clear(); LibraryItems.clear();
@@ -57,11 +60,11 @@ fn reset_compiler_tables()
     Traits.clear(); TraitFns.clear(); Impls.clear(); SymTab.clear(); Guards.clear(); Conts.clear();
     CallTmps.clear(); StrPool.clear(); CodeBytes.clear(); A64Words.clear(); FnOffsets.clear();
     CallSites.clear(); ObjFixups.clear(); X64Mem.clear();
-    MirFns.clear(); MirBlocks.clear(); MirInsts.clear(); OptNodes.clear();
+    MirFns.clear(); MirBlocks.clear(); MirInsts.clear(); OptNodes.clear(); GraphNodes.clear();
 }
 
 fn compile(mode: str, in_path: str, out_path: str, use_cache: bool)
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, MirFns, MirBlocks, MirInsts, OptNodes, CacheState, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
 {
     cache_init(use_cache);
     reset_compiler_tables();
@@ -115,11 +118,18 @@ fn compile(mode: str, in_path: str, out_path: str, use_cache: bool)
         hnid += 1;
     }
     State[0].code = 5;
+    if use_cache {
+        graph_build_all(false);
+    }
     let proven = prove_all();
     report_proofs(proven, is_mode(mode, "--verify-only"));
 
     if is_mode(mode, "--verify-only") {
-        Console.print("[axiomc-self] VERIFY OK | modules:", LoadedMods.len(), "| tokens:", tokens, "| fns:", Fns.len());
+        if use_cache {
+            Console.print("[axiomc-self] VERIFY OK | modules:", LoadedMods.len(), "| tokens:", tokens, "| fns:", Fns.len(), "| proof_cache_hits:", CacheState[0].proof_hits);
+        } else {
+            Console.print("[axiomc-self] VERIFY OK | modules:", LoadedMods.len(), "| tokens:", tokens, "| fns:", Fns.len());
+        }
         return;
     }
     if is_exe_mode {
@@ -482,7 +492,7 @@ fn cli_native_obj_mode(is_tests: bool) -> str
 }
 
 fn cli_try_direct_exe(src: str, out_bin: str, is_tests: bool) -> bool
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, MirFns, MirBlocks, MirInsts, OptNodes, CacheState, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
 {
     let host = sys_host();
     if host != "darwin-arm64" && host != "linux-x86_64" && host != "linux-arm64" {
@@ -545,7 +555,7 @@ fn cli_try_direct_exe(src: str, out_bin: str, is_tests: bool) -> bool
 }
 
 fn cli_build_native_bin(src: str, out_bin: str, is_tests: bool, use_cache: bool) -> bool
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, MirFns, MirBlocks, MirInsts, OptNodes, CacheState, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
 {
     if cli_try_direct_exe(src, out_bin, is_tests) {
         return true;
@@ -608,7 +618,7 @@ fn cli_base_out(src: str, suffix: str) -> str {
 }
 
 fn cli_self_host() -> u64
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, MirFns, MirBlocks, MirInsts, OptNodes, CacheState, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
 {
     let host = sys_host();
     if host != "darwin-arm64" && host != "linux-x86_64" && host != "linux-arm64" {
@@ -702,10 +712,136 @@ fn is_low_level_flag(flag: str) -> bool {
 }
 
 fn main() -> u64
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, MirFns, MirBlocks, MirInsts, OptNodes, CacheState, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, AuditSnap, AuditDiff, SmtModel, SessConfig, SessHead, SessSymHead, SessMeta, SessDraft, SessOps, Io, Ffi, Out, Console }
 {
     let args = Io.argc();
     let first = Io.arg(1).unwrap_or("");
+
+    // Virtual filesystem overlay for crash-isolated multi-file draft verification & sessions.
+    if args >= 5 && is_mode(first, "--overlay") {
+        let ov_path = Io.arg(2).unwrap_or("");
+        vfs_load_manifest(ov_path);
+        let sub = Io.arg(3).unwrap_or("");
+        let target = Io.arg(4).unwrap_or("");
+        if is_mode(sub, "--verify-only") {
+            compile("--verify-only", target, "", true);
+            return 0;
+        }
+        if is_mode(sub, "--verify-only-nocache") {
+            compile("--verify-only", target, "", false);
+            return 0;
+        }
+        if is_mode(sub, "graph") {
+            let mut json_m = false;
+            let mut write_m = false;
+            let mut ai: u64 = 5;
+            while ai < args {
+                let a = Io.arg(ai).unwrap_or("");
+                if is_mode(a, "--json") { json_m = true; }
+                if is_mode(a, "--write") { write_m = true; }
+                ai += 1;
+            }
+            sys_stdout(tool_graph(target, write_m, json_m));
+            Io.exit(0);
+            return 0;
+        }
+    }
+
+    // Dual-tier SpecHash x ImplHash x WitnessHash semantic graph & spec-first audit diff.
+    if args >= 3 && is_mode(first, "graph") {
+        let path = Io.arg(2).unwrap_or("");
+        let mut write_m = false;
+        let mut json_m = false;
+        let mut ai: u64 = 3;
+        while ai < args {
+            let a = Io.arg(ai).unwrap_or("");
+            if is_mode(a, "--write") { write_m = true; }
+            if is_mode(a, "--json") { json_m = true; }
+            ai += 1;
+        }
+        sys_stdout(tool_graph(path, write_m, json_m));
+        Io.exit(0);
+        return 0;
+    }
+    if args >= 4 && is_mode(first, "audit") {
+        let old_p = Io.arg(2).unwrap_or("");
+        let new_p = Io.arg(3).unwrap_or("");
+        let json_m = args >= 5 && is_mode(Io.arg(4).unwrap_or(""), "--json");
+        sys_stdout(tool_audit_diff(old_p, new_p, json_m));
+        Io.exit(0);
+        return 0;
+    }
+    if args >= 3 && is_mode(first, "spec-audit") {
+        let path = Io.arg(2).unwrap_or("");
+        let mut target_fn = "";
+        let mut json_m = false;
+        let mut ai: u64 = 3;
+        while ai < args {
+            let a = Io.arg(ai).unwrap_or("");
+            if is_mode(a, "--json") { json_m = true; ai += 1; }
+            else if is_mode(a, "--fn") && ai + 1 < args { target_fn = Io.arg(ai + 1).unwrap_or(""); ai += 2; }
+            else { ai += 1; }
+        }
+        sys_stdout(tool_spec_audit(path, target_fn, json_m));
+        Io.exit(0);
+        return 0;
+    }
+    if args >= 4 && is_mode(first, "capsule") {
+        let path = Io.arg(2).unwrap_or("");
+        let target = Io.arg(3).unwrap_or("");
+        let mut budget: u64 = 4000;
+        let mut json_m = true;
+        let mut ai: u64 = 4;
+        while ai < args {
+            let a = Io.arg(ai).unwrap_or("");
+            if is_mode(a, "--budget") && ai + 1 < args { budget = Io.arg(ai + 1).unwrap_or("4000").parse_u64().unwrap_or(4000); ai += 2; }
+            else if is_mode(a, "--json") { json_m = true; ai += 1; }
+            else { ai += 1; }
+        }
+        sys_stdout(tool_capsule(path, target, budget, json_m));
+        Io.exit(0);
+        return 0;
+    }
+    if args >= 3 && is_mode(first, "apply") {
+        let path = Io.arg(2).unwrap_or("");
+        let mut op = "fill_hole";
+        let mut target = "_";
+        let mut code = "";
+        let mut allow_sp = false;
+        let mut write_m = false;
+        let mut json_m = true;
+        let mut ai: u64 = 3;
+        while ai < args {
+            let a = Io.arg(ai).unwrap_or("");
+            if is_mode(a, "--op") && ai + 1 < args { op = Io.arg(ai + 1).unwrap_or("fill_hole"); ai += 2; }
+            else if is_mode(a, "--target") && ai + 1 < args { target = Io.arg(ai + 1).unwrap_or("_"); ai += 2; }
+            else if is_mode(a, "--code") && ai + 1 < args { code = Io.arg(ai + 1).unwrap_or(""); ai += 2; }
+            else if is_mode(a, "--allow-spec-change") { allow_sp = true; ai += 1; }
+            else if is_mode(a, "--write") { write_m = true; ai += 1; }
+            else if is_mode(a, "--json") { json_m = true; ai += 1; }
+            else { ai += 1; }
+        }
+        let out = tool_apply(path, op, target, code, allow_sp, write_m, json_m);
+        sys_stdout(out);
+        if bt_contains(out, "\"status\":\"ok\"") { Io.exit(0); return 0; }
+        Io.exit(1);
+        return 1;
+    }
+    if args >= 5 && is_mode(first, "propose-spec") {
+        let path = Io.arg(2).unwrap_or("");
+        let mut fn_n = "";
+        let mut code = "";
+        let mut ai: u64 = 3;
+        while ai < args {
+            let a = Io.arg(ai).unwrap_or("");
+            if is_mode(a, "--fn") && ai + 1 < args { fn_n = Io.arg(ai + 1).unwrap_or(""); ai += 2; }
+            else if is_mode(a, "--code") && ai + 1 < args { code = Io.arg(ai + 1).unwrap_or(""); ai += 2; }
+            else { ai += 1; }
+        }
+        sys_stdout(tool_propose_spec(path, fn_n, code));
+        Io.exit(0);
+        return 0;
+    }
 
     // Standalone single-binary CLI subcommands (ZERO Rust, ZERO LLVM, ZERO shell!)
     if args >= 3 && is_mode(first, "check") {
@@ -934,8 +1070,14 @@ fn main() -> u64
         Io.exit(0);
         return 0;
     }
-    if args == 2 && is_mode(first, "mcp") {
-        tool_mcp_serve();
+    if args >= 2 && is_mode(first, "session") {
+        tool_session_serve();
+        Io.exit(0);
+        return 0;
+    }
+    if args >= 2 && is_mode(first, "mcp") {
+        let v2_m = args >= 3 && is_mode(Io.arg(2).unwrap_or(""), "--v2");
+        tool_mcp_serve_mode(v2_m);
         Io.exit(0);
         return 0;
     }
@@ -1196,7 +1338,7 @@ fn main() -> u64
         compile(first, Io.arg(2).unwrap_or(""), Io.arg(3).unwrap_or(""), false);
         return 0;
     }
-    Console.print("Usage: axiomc <check|build|run|test|self-host|heal|mir|holes|sim|fuzz|cluster-sim|infer-specs|repo-map|context-pack|slice|impact|patch|diff-verify|rename|primer|explain|init|pkg|doc|fmt|fix|lsp|mcp> ... | [--cache] [--wasm|--arm64[-cert]|--asm-arm64|--obj-arm64|--asm-x86_64|--obj-x86_64|--test-obj-arm64|--test-obj-x86_64|--x86_64[-cert]] <in.ax> <out>");
+    Console.print("Usage: axiomc <check|build|run|test|self-host|graph|audit|spec-audit|capsule|apply|propose-spec|session|heal|mir|holes|sim|fuzz|cluster-sim|infer-specs|repo-map|context-pack|slice|impact|patch|diff-verify|rename|primer|explain|init|pkg|doc|fmt|fix|lsp|mcp [--v2]> ... | [--overlay OV] [--cache] [--wasm|--arm64[-cert]|--asm-arm64|--obj-arm64|--asm-x86_64|--obj-x86_64|--test-obj-arm64|--test-obj-x86_64|--x86_64[-cert]] <in.ax> <out>");
     Io.exit(1);
     1
 }

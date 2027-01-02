@@ -4,7 +4,7 @@ This archive preserves the feature notes, commands and measurements from
 development snapshots before 0.1.0, which were numbered 1.0 to 3.2. Counts, tool requirements, command options and timings
 are specific to their original revisions. Paths to the examples have
 been updated. Start with the [current guide](../README.md) or
-[measure the current compiler](../bench/performance/README.md).
+[native benchmarks](../benchmarks/run_bench.sh).
 
 ## Core Capabilities
 
@@ -93,7 +93,7 @@ been updated. Start with the [current guide](../README.md) or
   - **Multi-Route Native POSIX `HttpRouter` (`HttpRouter.new`/`route`/`serve`)**: Zero-dependency `AF_INET` multi-route HTTP/1.1 server with ephemeral port `0`, exact path dispatch, `200 OK`/`404 Not Found`, and Zero-Trust `Tainted<str>` client reads.
   - **Zero-Cost String Interpolation (`f"tier={x}, ok={flag}"`) & `match` Variable Binding + `if` Guards**: Type-safe `f"..."` interpolation enforcing `INFO_FLOW_SECRET_LEAK` and `Tainted` propagation, plus `match x { v if v >= 90 => ... }` across Interpreter, LLVM, ARM64 JIT, and x86_64 JIT!
 - **Proof-Carrying Native Binaries (`--cert` / `axiom verify-bin`) & Autonomous AI Verification Loop (`axiom verify-loop` / MCP `axiom_verify_loop`) (`src/ai/cert.rs`)**:
-  - **Signed native binaries** use `axiom build <file.ax> --cert --sign-key seed.bin` and `axiom verify-bin <binary> --trusted-key public.bin`. The Ed25519 signature authenticates the binary digest and the compiler’s report. Check the per-function Tier 1 results separately. [Certificate format and trust policy](certificates.md).
+  - **Signed native binaries** used `axiom build <file.ax> --cert --sign-key seed.bin` and `axiom verify-bin <binary> --trusted-key public.bin` in the legacy Rust prototype (superseded by content-addressed `WitnessHash` in [post-text-substrate.md](post-text-substrate.md)).
   - **Single-Call Autonomous AI Verification Loop (`axiom verify-loop` / MCP `axiom_verify_loop`)**: Runs Auto-Fix → Spec Synth (`?synth`) → Tier 0 → Multi-Core Z3 → Embedded Tests → `--jit` Concolic Fuzzing (100K+ execs) → AI Performance Oracle → Proof Certificate Metadata in **one call (`53 ms`)**!
 - **Full Cross-Platform Linux x86_64 `--jit` Parity (`src/backend/codegen_x86_64.rs`)**:
   - Register-flattened `struct` (`RAX`/`RDX`/`RCX`/`R8`), payload `enum`/`match` with `Pattern::Bind` & `if` guards, direct-mapped 2048-slot L1 `@memo` hardware cache, `arena`, `f"..."`, `GGUF`/`KvCache`/`HttpRouter`, and SSE2 `f64` — verified live on **Linux x86_64 `ubuntu-latest` CI** alongside Apple Silicon `macos-latest`!
@@ -140,7 +140,7 @@ been updated. Start with the [current guide](../README.md) or
 - **Apple Silicon Metal 3 Hardware Tensor-Core Transformer & Dual-Column `@gpu fn` (`Gpu.flash_attention_f16` / `transformer_block_f16` / `softmax` / `matmul_f16_relu` / `rmsnorm` / `mlp_f16`)**:
   - **Hardware `simdgroup_half8x8` FlashAttention-2 (`Gpu.flash_attention_f16`, $D=64, B_r=32, B_c=32$, $O(N)$ DRAM, ZERO $O(N^2)$ matrix!)**: 4-simdgroup hardware MMA + warp-shuffle online softmax — **`N=2048` in `0.523 ms` (`2.05 TFLOPS`)**, **`N=4096` in `0.878–1.150 ms` (`3.74–4.89 TFLOPS`)**!
   - **Single-CommandBuffer Full Transformer Block (`Gpu.transformer_block_f16`)**: Fuses `RMSNorm → Simdgroup FlashAttention-2 → Residual → RMSNorm → GeLU FFN → Residual` in ONE GPU submission — **`N=2048` in `0.193 ms` (`5.55 TFLOPS`)**, **`N=4096` in `0.738 ms` (`5.82 TFLOPS`)**!
-  - **Dual-column maps** use `Table.gpu_apply2` to update a column from two inputs. See [custom GPU maps](verification-and-execution.md#custom-gpu-maps) for execution and fault handling.
+  - **Dual-column maps** used `Table.gpu_apply2` to update a column from two inputs in the historical Rust snapshot.
   - **Single-CommandBuffer 2-Stage `Gpu.softmax`**: **`4.19M` floats in `0.430 ms` (`78.0 GB/s`)**!
   - **Single-Pass Fused `Gpu.matmul_f16_relu`**: **`2048×2048` in `1.282 ms` (`13.40 TFLOPS` end-to-end)**, **`4096×4096` in `11.14 ms` (`12.34 TFLOPS` sustained end-to-end)**; pure `Gpu.matmul_f16` hits **`9.02 ms` (`15.23 TFLOPS`)**!
   - **Fused `Gpu.matmul_f16_gelu` (`4096×4096`: `17.31 ms` / `7.94 TFLOPS`)**, **2-Stage Single-CommandBuffer `Gpu.rmsnorm` (`4.19M` floats in `0.192 ms` = `175 GB/s`!)**, and **Single-CommandBuffer 2-Layer Transformer `Gpu.mlp_f16` (`2048×2048`: `4.643 ms` = `7.40 TFLOPS`)**!
@@ -249,7 +249,7 @@ docs/DESIGN.md                 # Full Axiom language architecture specification
 | **Zero-LLVM `MAP_JIT` Full App (`v16_singularity.ax`: Refinements + `Vec` + 3 Closures + `Json`/`Str` + Metal 3 GPU)** | **`0.236 ms` (`236 µs`) compile** (340 insns, ZERO LLVM/clang/ld/disk I/O!) \| Pure scalar `v14_zero_latency_jit.ax`: **`1.58 µs`** run! |
 | **Apple M5 Max Metal 3 `simdgroup_half8x8` FlashAttention-2 ($D=64, O(N)$ DRAM)** | `N=2048`: **`0.523 ms`** (**2.05 TFLOPS**) \| `N=4096`: **`0.878–1.150 ms`** (**3.74–4.89 TFLOPS**, 3.5× faster than v1.5!) |
 | **Apple M5 Max Single-CB Full Transformer Block (`Gpu.transformer_block_f16`)** | `N=2048`: **`0.193 ms`** (**5.55 TFLOPS**) \| `N=4096`: **`0.738 ms`** (**5.82 TFLOPS**, sub-ms full 4K Transformer layer!) |
-| **Dual-column maps** (`Table.gpu_apply2`) | The historical 2.76 ms result for 10M rows predates first-fault checking. Use [the crossover benchmark](../bench/performance/README.md) to measure the current implementation. |
+| **Dual-column maps** (`Table.gpu_apply2`) | The historical 2.76 ms result for 10M rows predates first-fault checking. Use [benchmarks/run_bench.sh](../benchmarks/run_bench.sh) to measure the current implementation. |
 | **Zero-Data-Race GCD `par_for` vs Sequential `for` (10M rows)** | `135.27 ms` → **`23.83 ms`** (**5.68× speedup**, bit-exact identical, ZERO `Arc<Mutex<T>>`, 0 ms Tier 0 race proof!) |
 | **Zero-GC Arena `Vec` (1M + NEON `sum`) + `Map` (100K set/get)** | **`11.19 ms`** end-to-end native execution (zero GC pauses, zero lifetime annotations) |
 | **Apple M5 Max Metal 3 Single-CB `Gpu.softmax` (4.19M fp32)** | **`0.430 ms`** (**78.0 GB/s**) |

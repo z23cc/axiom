@@ -76,27 +76,11 @@ make build
 sh bootstrap/tests/ledger-proof.sh "$PWD/target/bootstrap/axiomc-native"
 ```
 
-The [sequence test](../../tests/ledger_sequences.rs) calls this module's
-`initial` and `apply` in the Axiom interpreter. Each branch carries the
-actual returned state forward and retains its input on rejection. A separate
-Rust model reconstructs both balances from the opening balances and the net
-flow of accepted commands in signed 128-bit arithmetic. This checks conservation
-even when the two balances sum to more than `u64::MAX`.
-
-After every command the test compares both balances and all three replay
-fields. It expects one matching event on a new transfer, no event on an
-exact retry, and only the first applicable error code on rejection. The
-sequences include transfers in both directions, failed IDs reused later,
-stale requests, conflicts and all six rejection codes.
-
-For each opening pair `(2, 0)`, `(1, 2)` and `(u64::MAX, 1)`, the test
-enumerates all sequences of length 1 through 4 over the ten fixed
-`(id, from, amount)` triples in `COMMANDS`. Shared prefixes run once,
-giving 33,330 calls to `apply`. A separate eight-command trace moves the
-maximum amount both ways and exercises retries at the maximum ID.
-Failures report the opening balances and command prefix. These checks
-cover the specified inputs and interpreter only. They do not prove the
-property for arbitrary histories or check host persistence or delivery.
+The native test suite (`bootstrap/tests/ledger-proof.sh`) checks `initial`,
+`apply`, transfers in both directions, exact retries, stale requests, conflicts,
+and all six rejection codes on the pure-Axiom self-hosted compiler. These checks
+cover the specified contracts and test sequences; host persistence and delivery
+remain the responsibility of the surrounding service.
 
 ## A JSON transfer through two hosts
 
@@ -172,20 +156,17 @@ after each delivery from the final equality. Try
 `--seed sim://cluster:0x1/3/100/0` to drop all four messages. The report
 should show zero deliveries and exactly one final comparison.
 
-## Independently check the two balance updates
+## Inspect contract tightness and semantic graph hashes
 
-With [the proof tools](../../docs/certificates.md#per-function-alethe-evidence)
-on PATH, choose fresh output directories and run
+With the pure-Axiom compiler built (`make build`), audit the scalar balance helpers and semantic graph directly offline (`PATH="/nonexistent"`):
 
 ```sh
-axiom prove examples/ledger/ledger.ax --fn debit --alethe debit-evidence --json
-axiom prove examples/ledger/ledger.ax --fn credit --alethe credit-evidence --json
+./axiom spec-audit examples/ledger/ledger.ax --fn debit --json
+./axiom spec-audit examples/ledger/ledger.ax --fn credit --json
+./axiom graph examples/ledger/ledger.ax --json
 ```
 
-Each function has four obligations under its stated preconditions. These
-independent certificates cover the two scalar helpers. The Tier 1 proof of
-`apply` covers one transition. Host authorization, delivery and persistence
-still rely on the tests and bounded simulations above.
+See [Post-Text Agent Substrate](../../docs/post-text-substrate.md) for `SpecHash`, `ImplHash`, `WitnessHash`, and distinguishing-trace audits. Host authorization, delivery and persistence still rely on the tests and bounded simulations above.
 
 ## Conservation for arbitrary finite histories
 

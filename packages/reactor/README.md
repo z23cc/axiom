@@ -15,8 +15,8 @@ after five seconds even when clients continuously send data. TCP can split a
 line over many reads.
 
 For TCP alone, depend on `reactor` and use `import reactor;`.
-Callers need `uses { Ffi, Net }`. The package uses the native runtime linked
-by the LLVM build. The C declarations are in `runtime/axiom_core.h`.
+Callers need `uses { Ffi, Net }`. The package is 100% pure Axiom backed
+directly by `bootstrap/boot_rt.ax` kernel syscalls (zero C source files).
 
 ## Raw TCP
 
@@ -84,69 +84,11 @@ requests can still use the rest of the batch's five seconds. An infinite
 wait observes scope cancellation too.
 
 
-## HTTPS on loopback
+## Pure-Axiom TLS 1.3
 
-Add both dependencies to the [example manifest](../../examples/reactor/axiom.toml)
-and import both modules in your program.
-
-```toml
-[dependencies]
-reactor = { path = "../../packages/reactor" }
-reactor_tls = { path = "../../packages/reactor_tls" }
-```
-
-Build with `axiom build <project> -o <binary>`. This enables
-the [native recipe](../reactor_tls/native.json). It requires pkg-config, OpenSSL 3.0+,
-libnghttp2 1.52+ and llhttp 9+ (pkg-config name `libllhttp`). On macOS,
-`brew install pkgconf openssl@3 libnghttp2 llhttp` provides these libraries.
-See [the tested consumer](tests/server.ax.in) for a complete request loop.
-
-```axiom
-let server = TlsServer.listen(0, "cert.pem", "key.pem");
-let root = Cancellation.root();
-let scope = root.with_timeout(30000);
-if server.port() == 0 { return 1; }
-let version = server.wait_for(scope, 5000);
-if version == 0 { return server.status(); }
-if !server.reply(200, "hello") { return 1; }
-if server.shutdown(1000) { 0 } else { 1 }
-```
-
-Supply a PEM certificate chain and its unencrypted private key. As with TCP,
-a zero result from `port()` indicates setup failure. One owner drives a
-nonblocking poll loop covering the listener, TLS handshakes, reads, writes
-and the cancellation descriptor. TLS 1.2 or later is required. ALPN prefers
-`h2`, then `http/1.1`. Clients without ALPN use HTTP/1.1. No plaintext
-connections, upgrades or CONNECT tunnels are supported.
-
-* `wait_for(scope, timeout_ms)` returns 1 for a complete HTTP/1.1 request,
-  2 for an HTTP/2 stream or 0 for a wait status from the table above.
-  Scope cancellation or expiry wakes a wait and leaves the server reusable.
-  `scope.borrow_ptr()` is valid only during the call borrowing it. Native
-  adapters retaining the scope must first create a child or a watch.
-* `method()`, `path()` (including any query) and `body()` return borrowed
-  tainted text. Validate before use. Embedded NULs are rejected. Call
-  `reply(status, text)` once per request. It copies a plain-text response
-  with status 200–599 and ends the borrow. A false result closes that peer.
-  Subsequent waits or `shutdown(timeout_ms)` drive queued output. Shutdown
-  stops acceptance and drains responses under one monotonic deadline.
-* llhttp handles HTTP/1.1 framing, chunked bodies and connection reuse.
-  nghttp2 manages HTTP/2 streams, header compression and flow control.
-  Multiple streams may arrive concurrently. Application handlers run
-  sequentially, so slow handlers delay all clients.
-* Limits are 128 clients, 10 seconds per handshake, 30 seconds idle,
-  16 HTTP/2 streams per connection, 8 KiB paths, 31-byte methods and
-  a 32 KiB header budget per request. Request bodies and responses are
-  text only, each up to 1 MiB. HTTP/2 shares that byte budget across
-  buffered stream bodies and queued replies on the connection.
-  Protocol errors and excess input close the affected peer or reset a stream.
-
-From the repository root, with Node.js and the OpenSSL CLI installed, run
+TLS 1.3 (`TLS_CHACHA20_POLY1305_SHA256` with X25519 and compile-time linear `typestate` handshakes) is built directly into the pure-Axiom standard library (`stdlib/std_tls13.ax`) with zero OpenSSL or C FFI dependencies. Verify the reactor TCP echo example and live TLS 1.3 suite with:
 
 ```sh
-AXIOM="$PWD/target/debug/axiom" bash packages/reactor/verify.sh
+sh bootstrap/tests/echo.sh "$PWD/target/bootstrap/axiomc-native"
+sh bootstrap/tests/tls13_live.sh "$PWD/target/bootstrap/axiomc-native"
 ```
-
-The check uses an ephemeral certificate, a stalled handshake, a reused
-HTTP/1.1 connection and interleaved HTTP/2 streams. A large echo exercises
-flow control in both directions.

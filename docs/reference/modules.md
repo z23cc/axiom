@@ -82,9 +82,9 @@ the qualifier in that file. An alias is useful when two modules export
 the same name. Import each module you use directly. Importing a module
 doesn't bring its own imports into scope.
 
-For a separate package, add a dependency under `[dependencies]` in the
-manifest. See [package resolution](../package-resolution.md) for local
-paths, Git sources and registries.
+For a separate package, add a path dependency under `[dependencies]` in the
+manifest (`dep = { path = "../dep_pkg" }`). See
+[Pure-Axiom Packages](../../packages/README.md) for layout examples.
 
 ## Track effects through calls
 

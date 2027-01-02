@@ -1,109 +1,83 @@
 # Getting started with Axiom
 
-You'll run a small calculator, introduce a mistake in its addition function
-and use the compiler's counterexample to write a test.
+You will build the pure-Axiom self-hosted compiler, verify and run a contract-checked program, introduce a bug to inspect the prover's counterexample, and test the post-text agent workflow.
 
-## Run your first program
+## 1. Build and run your first program
 
-From the repository root, follow the [build instructions](../README.md) to
-put `axiom` on your PATH. Check that `z3` is on your PATH too. In a directory
-where `sums` doesn't already exist, run the following commands. Stay in the
-parent directory of `sums` throughout this guide.
+From the repository root, build the zero-Rust, zero-LLVM, zero-C compiler (`make build`, ~3s) and verify [`examples/pure_core.ax`](../examples/pure_core.ax) (runs completely offline without needing `z3` on `PATH`):
 
 ```sh
-axiom init sums
-axiom run sums
-axiom check sums
+make build
+./axiom check examples/pure_core.ax --json
+./axiom run examples/pure_core.ax
 ```
 
-Look for `=> 42` in the run output. Open `sums/src/main.ax` and find
-`u::add_safe(19, 23)`. The line `import util as u;` tells you where to look
-for the function. In `sums/src/util.ax` you'll find its contract and body.
+Look for `"status":"ok"` with `"proven":1` in `check --json` and `42` in `run`.
+
+To scaffold a new workspace project:
+
+```sh
+./axiom init sums --name sums
+./axiom check sums/src/main.ax --json
+./axiom run sums/src/main.ax
+./axiom test sums/src/main.ax
+```
+
+## 2. Inspect a contract and break the proof
+
+Save a small contract-checked module as `calc.ax`:
 
 ```axiom
+module calc
+
 pub fn add_safe(a: u64, b: u64) -> u64
-    requires { a <= 1000000, b <= 1000000 }
+    requires { a <= 1000000 && b <= 1000000 }
     ensures |r| { r == a + b }
 {
     a + b
 }
-```
 
-The caller must satisfy `requires`. Both arguments are unsigned integers
-and each can be at most one million. Within those bounds the sum fits in
-a `u64`. The function must satisfy `ensures`, where `r` names the return
-value. The check should report both `util__add_safe` and `main` as proven.
+fn main() -> u64 {
+    add_safe(19, 23)
+}
 
-## Read a failed proof
-
-In `sums/src/util.ax`, change **only the last expression** from `a + b` to
-`a + a`. Leave the promise in `ensures` intact. Save and check again.
-
-```sh
-axiom check sums
-```
-
-This command should fail. Find the failed function and read these lines
-from its report.
-
-```text
-violated: ensures[0]: (r == (a + b))
-fault:    postcondition_violated
-minimal_counterexample:
-  a = 0
-  b = 1
-```
-
-Both inputs are legal. The body returns `0 + 0`, but the first
-postcondition (`ensures[0]`) promises `0 + 1`. The checker found a smaller
-example than the one in `main`.
-
-Why can `main` still say `Proven`? Its proof relies on the contract of
-`add_safe`. Axiom skips the execution recheck of `main` while that dependency
-is unproven. Read the result for the whole package before trusting the caller.
-
-## Fix the body and keep the example
-
-Restore `a + b` in the body. Restricting the inputs to equal numbers would
-hide the mistake and rule out the original call with 19 and 23.
-
-Append this test to `sums/src/main.ax`, alongside `smoke_add`.
-
-```axiom
 test "unequal_inputs" {
-    assert_eq(u::add_safe(0, 1), 1);
+    assert_eq(add_safe(0, 1), 1);
 }
 ```
 
-```sh
-axiom check sums --incremental
-axiom test sums
-```
-
-The incremental check can reuse earlier proof results. Look for both
-functions to pass and the test runner to report `2 passed; 0 failed`.
-The new test records the exact input that exposed the bug. The contract
-covers every pair in the declared range.
-
-## Generate API docs with a runnable example
-
-In `sums/src/util.ax`, insert these lines directly above `pub fn add_safe`.
-
-````axiom
-/// Add two values, each at most one million.
-///
-/// ```axiom
-/// assert_eq(add_safe(0, 1), 1);
-/// ```
-````
-
-The example runs inside `util`, so it calls `add_safe` directly.
+Verify and test it:
 
 ```sh
-axiom doc sums --test -o api
+./axiom check calc.ax --json
+./axiom test calc.ax
+./axiom spec-audit calc.ax --json
 ```
 
-Look for `doc tests: 1 passed`, then open `api/index.html` locally and find
-`add_safe`. See [developer tools](devtools.md) for more documentation
-options and test reports, or try [Axiom Ledger](../examples/ledger/README.md)
-to see how a pure function updates balances.
+`spec-audit` confirms `"verdict":"TIGHT_CATEGORICAL"` (the postcondition uniquely determines the return value for every valid input).
+
+Now replace `a + b` in the body with `a + a` (keeping `ensures` intact) and run:
+
+```sh
+./axiom check calc.ax --json
+./axiom heal calc.ax --json
+```
+
+`check` fails with `"code":"Z3_PROOF_FAILED"`, and `heal` automatically runs deterministic simulation to shrink a failing input counterexample while reporting `"spec_locked":true`.
+
+## 3. Try the post-text agent loop (`capsule`, `apply`, `graph`)
+
+Restore `a + b` or replace the body with a typed hole `?sum` and run:
+
+```sh
+./axiom capsule calc.ax ?sum --json
+./axiom apply calc.ax --op fill_hole --target ?sum --code "a + b" --write --json
+./axiom graph calc.ax --json
+./axiom doc calc.ax --json
+```
+
+- `capsule` returns the hole's expected type, in-scope bindings, contracts, and contract-only dependency specs.
+- `apply` fills `?sum` in place via an in-memory multi-file VFS overlay, checks that `SpecHash` was not mutated, proves the contract, and writes only on verification success.
+- `graph` outputs the alpha-equivalent `SpecHash`, `ImplHash`, and `WitnessHash` for each function.
+
+Next steps: read [Post-Text Agent Substrate](post-text-substrate.md), [The Axiom Book](book/README.md), or explore [Axiom Ledger](../examples/ledger/README.md).

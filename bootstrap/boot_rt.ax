@@ -34,6 +34,7 @@ module boot_rt
 //   8024        alloc_lock   8032 stdout_lock   8040 spawn_lock
 //   8048        spawn_handles  8056 spawn_len   8064 spawn_cap
 //   8072        sha_k_lock
+//   8088        temp_id_seq (monotonic counter for collision-free temp paths)
 
 fn rt_g_get(off: u64) -> u64 { RawMem.load64(RawMem.rt_base() + off) }
 fn rt_g_set(off: u64, v: u64) { RawMem.store64(RawMem.rt_base() + off, v); }
@@ -2853,7 +2854,9 @@ pub fn __axrt_axiom_self_exe_path() -> u64 {
 }
 
 pub fn __axrt_axiom_self_temp_id() -> u64 {
-    rt_sys_getpid()
+    let seq = rt_g_get(8088) + 1;
+    rt_g_set(8088, seq);
+    rt_sys_getpid() * 100000 + (seq % 100000)
 }
 
 pub fn __axrt_axiom_self_set_cache(enable: u64) -> u64 {

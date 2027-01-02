@@ -21,44 +21,37 @@ fn main() -> u64 {
 }
 ```
 
-## Locate the public symbol
+## Locate the public symbol and inspect its contract capsule
 
 ```sh
-axiom doc search net --path billing.ax --public-only --json
-axiom doc show billing::net --path billing.ax --public-only --json
+./axiom graph billing.ax --json
+./axiom capsule billing.ax net --json
 ```
 
-Check the exit status before parsing stdout. Expect schema
-`axiom.doc.query.v1` and a result with path `billing::net`. If there are
-several candidates, match the module and signature before choosing one.
-Here the parameters are both `u64`, so swapping the balance and fee
-would still type-check. Preserve their order.
+Check the exit status before parsing stdout. `graph` provides the stable
+`SpecHash`, `ImplHash`, and `WitnessHash` for `net`. `capsule` returns its
+signature, `requires`/`ensures` clauses, contract-only dependency specs, and
+live anti-spec-hacking verdict. Here both parameters are `u64`, so preserve
+their order carefully.
 
 ## Verify the clause that matters
 
 ```sh
-axiom doc contracts billing::net --path billing.ax --public-only --verify --json
-axiom check billing.ax --json
-axiom run billing.ax
+./axiom spec-audit billing.ax --fn net --json
+./axiom check billing.ax --json
+./axiom run billing.ax
 ```
 
-The contract query returns `verification` equal to `proven` and two
-postconditions. The first alone would permit returning the original
-balance for every call. The second specifies the result on both sides
-of the boundary. In the check report, look for the `billing.net#` symbol
-in `tier1_verifications` with status `PROVEN`. The `UNCHECKED` row for
-`main` belongs to the example caller. The run returns `0`.
+`spec-audit` checks whether the contract is `TIGHT_CATEGORICAL` or admits
+multiple legal outputs (`UNDER_SPECIFIED` / `WEAK_TRIVIAL` with a concrete
+distinguishing trace). The first postcondition alone (`r <= balance`) would
+permit `return 0` for every call; the second specifies the exact result on
+both sides of the boundary. `check --json` proves `net`, and `run` returns `0`.
 
-If verification is missing or reports `not_checked`, retain the declaration
-as a candidate and obtain a check for the same source revision. If you
-need an excessive fee to leave the balance unchanged, reject this candidate
-even with a successful proof. Its policy differs from yours.
+If you need an excessive fee to leave the balance unchanged, reject this
+candidate even with a successful proof — its specification differs from yours.
 
-When reporting the decision, include the file, symbol, relevant clause and
-verification status. Keep the sample call separate so the next reader can
-tell which behavior was observed and which was proved.
-
-See [API queries](../doc-queries.md) for result limits and
-[functions and contracts](../reference/contracts.md) for the caller's obligations.
+See [Post-Text Agent Substrate](../post-text-substrate.md) for `spec-audit`
+and [functions and contracts](../reference/contracts.md) for caller obligations.
 
 [Cookbook](README.md) · [All documentation](../README.md)

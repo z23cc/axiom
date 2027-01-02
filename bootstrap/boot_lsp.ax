@@ -189,7 +189,7 @@ fn lsp_line_count(src: str) -> u64 {
 }
 
 pub fn tool_lsp_serve()
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, Io, Ffi, Out, Console }
 {
     let mut running = true;
     while running {

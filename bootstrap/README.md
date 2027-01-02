@@ -26,11 +26,11 @@ sh bootstrap/check.sh "$PWD/target/bootstrap/axiomc-native"
 
 ### Pure Self-Hosting Architecture (`boot_rt.ax`, `boot_smt.ax`, `--exe-arm64`, `--exe-x86_64`)
 
-The self-hosting compiler (`axiomc_self.ax`, 25 modules) compiles
-itself and the full language—including **100% (16/16) of the standard library**
+The self-hosting compiler (`axiomc_self.ax`, 28 modules) compiles
+itself and the full language—including **100% (18/18) of the standard library**
 (`std_bytes`, `std_codec`, `std_collections`, `std_compact`, `std_crypto`, `std_ffi`, `std_gguf`,
 `std_http`, `std_json`, `std_json_value`, `std_kv`, `std_math` with all 18 pure
-contract functions Z3-proven, `std_result`, `std_tls13`, `std_tokenizer`, `std_tuple`),
+contract functions Z3-proven, `std_result`, `std_sync`, `std_thread`, `std_tls13`, `std_tokenizer`, `std_tuple`),
 **native IEEE-754 `f64` floating-point**,
 **multi-type-parameter generics (`<T, U, ...>`, up to 4 parameters across `u64`,
 `i64`, `f64`, `bool`, `str`)**, **`type` aliases & generic structs**,
@@ -80,16 +80,18 @@ and zero external `z3`** on Stage 1–3:
 - **Native Test Runner (`--test-obj-arm64` / `--test-obj-x86_64`)**:
   Compiles and runs every `test "..." { ... }` block natively with per-test
   table isolation.
-- **Single-Binary Native CLI, LSP 3.17, 17-Tool MCP & Standalone Bundle (`target/bootstrap/axiomc-native`)**:
-  Built-in `check [--json]`, `build`, `run`, `test`, `self-host`, `holes`,
+- **Single-Binary Native CLI, LSP 3.17, Post-Text Substrate, MCP (`--v2` 5-Tool & Legacy 19-Tool) & Standalone Bundle (`target/bootstrap/axiomc-native`)**:
+  Built-in `check [--json]`, `build`, `run`, `test`, `self-host`, `graph`, `audit`,
+  `spec-audit`, `capsule`, `apply`, `propose-spec`, `session`, `heal`, `mir`, `holes`,
   `sim`, `fuzz`, `cluster-sim`, `infer-specs`, `init`,
   `pkg check`, `doc`, `primer`, `explain <CODE>`, `rename`, `lsp` (pure-Axiom
   LSP 3.17 over stdio with live diagnostics, hover, go-to-definition, document
   symbols, formatting, and `textDocument/completion`), plus pure-Axiom AI agent
   tools (`repo-map`, `context-pack`, `slice`, `impact`, `patch`, `diff-verify`,
-  `fmt`, `fix --syntax`, and a **17-tool** JSON-RPC 2.0 stdio `mcp` server).
+  `fmt`, `fix --syntax`, and JSON-RPC 2.0 stdio `mcp` server with **5-tool `--v2`**
+  converged mode and **19-tool** legacy mode).
   Run `sh scripts/package-axiomc.sh` to build a self-contained zero-Rust tarball
-  (`bin/axiomc` + `lib/libaxiom_rt.a` + `stdlib/*.ax`).
+  (`bin/axiomc` + `runtime/boot_rt.o` + `stdlib/*.ax`).
 
 ```sh
 # Rust-free seed rebuild -> native zero-as fixed point + check.sh -> target/bootstrap/axiomc-native
@@ -138,11 +140,13 @@ resolve declarations. The checker and prover (`boot_prover` + built-in `boot_smt
 validate them before the Wasm (`boot_wasm`), ARM64 (`boot_arm64` / `boot_arm64_asm` /
 `boot_arm64_obj`) or x86_64 (`boot_x86_64` / `boot_x86_64_asm` / `boot_x86_64_obj`)
 backend runs. `boot_rt` provides the self-hosted runtime and kernel syscall engine.
-`boot_sys`, `boot_cache`, `boot_tools`, and `boot_lsp` implement the standalone
-OS helpers, SHA-256 content-addressed cache, pure-Axiom dev/AI tools (`check --json`,
-`holes`, `sim`, `fuzz`, `cluster-sim`, `infer-specs`,
+`boot_sys`, `boot_graph`, `boot_cache`, `boot_spec_audit`, `boot_tools`, `boot_session`, and `boot_lsp` implement the standalone
+OS helpers, De Bruijn `SpecHash × ImplHash × WitnessHash` dual-hash semantic graph & proof cache,
+anti-spec-hacking distinguishing-trace engine, pure-Axiom dev/AI tools (`check --json`,
+`graph`, `audit`, `spec-audit`, `capsule`, `apply`, `propose-spec`, `heal`, `mir`, `holes`, `sim`, `fuzz`, `cluster-sim`, `infer-specs`,
 `repo-map`, `context-pack`, `slice`, `impact`, `patch`, `diff-verify`, `rename`,
-`primer`, `explain`, `fmt`, `fix`, `init`, `pkg`, `doc`, 17-tool `mcp`), and
+`primer`, `explain`, `fmt`, `fix`, `init`, `pkg`, `doc`, 5-tool `mcp --v2` & 19-tool `mcp`),
+the resident multi-agent transactional `session` server, and
 the stdio LSP 3.17 server (`lsp` with `textDocument/completion`). The direct binary emitters share
 `boot_binary`. Errors go through `boot_diagnostics`.
 

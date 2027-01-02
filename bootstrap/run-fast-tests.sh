@@ -42,7 +42,7 @@ SUITES = [
     "enum-result", "visibility", "inherent", "json-value", "frontend", "vecmove",
     "ffi", "billing", "containers", "loops", "proof-mix", "echo", "resp", "names",
     "old-syntax", "ownership", "threads", "hw_crypto", "mir_opt",
-    "backtrace", "tls13_live", "wasm_vec",
+    "backtrace", "tls13_live", "wasm_vec", "post_text_substrate",
 ]
 
 t0 = time.perf_counter()

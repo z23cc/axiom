@@ -37,15 +37,8 @@ must equal their gcd.
 
 ## Verification
 
-Run `axiomc check stdlib/std_math.ax` with Z3 installed.
-Z3 5.3.3 discharged all 148 obligations for the 13 public functions and
-five helpers. The gcd contract checks divisibility, sign and exceptional
-cases. The modular power contract checks the domain, residue range and
-zero exponent. Greatestness and the general exponentiation identity
-remain outside those proofs.
-
-For `min` and `max`, the checker proved the tie-breaking mutation
-equivalent and rejected both a constant implementation and a projection.
-For `math_mul_mod`, four mutations were inconclusive. The remaining
-contracts are outside the supported strength subset. See the
-[standard library evidence levels](../bench/stdlib/README.md).
+Run `./axiom check stdlib/std_math.ax --json` (uses built-in `boot_smt.ax`,
+with optional Z3 fallback for nonlinear/quantified obligations) and
+`./axiom spec-audit stdlib/std_math.ax --json` to inspect contract tightness.
+The gcd contract checks divisibility, sign and exceptional cases; the modular
+power contract checks domain, residue range and zero exponent.

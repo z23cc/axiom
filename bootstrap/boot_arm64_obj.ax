@@ -1132,7 +1132,7 @@ fn obj_resolve_num_lbl(digit: u64, forward: bool, cur_w: u64, num_digits: Vec<u6
 }
 
 fn emit_arm64_obj_inner(mode: u64, is_exe: bool, strict_exe: bool, is_linux: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     if mode == 2 {
         let _asm_bytes = emit_arm64_rt_asm(false);
@@ -2018,55 +2018,55 @@ fn emit_arm64_obj_inner(mode: u64, is_exe: bool, strict_exe: bool, is_linux: boo
 }
 
 pub fn emit_arm64_obj_module() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_arm64_obj_inner(0, false, true, false)
 }
 
 pub fn emit_arm64_obj_tests() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_arm64_obj_inner(1, false, true, false)
 }
 
 pub fn emit_arm64_rt_obj() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_arm64_obj_inner(2, false, true, false)
 }
 
 pub fn emit_arm64_exe_module() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_arm64_obj_inner(0, true, true, false)
 }
 
 pub fn emit_arm64_exe_tests() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_arm64_obj_inner(1, true, true, false)
 }
 
 pub fn emit_arm64_exe_try(is_tests: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_arm64_obj_inner(if is_tests { 1 } else { 0 }, true, false, false)
 }
 
 pub fn emit_linux_arm64_exe_module() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_arm64_obj_inner(0, true, true, true)
 }
 
 pub fn emit_linux_arm64_exe_tests() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_arm64_obj_inner(1, true, true, true)
 }
 
 pub fn emit_linux_arm64_exe_try(is_tests: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_arm64_obj_inner(if is_tests { 1 } else { 0 }, true, false, true)
 }

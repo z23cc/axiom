@@ -465,11 +465,95 @@ fn real_path(path: str) -> str
     sanitize(axiom_io_real_path(path))
 }
 
+// ============================================================================
+// In-memory VFS overlay (`--overlay <manifest>` / transactional sessions)
+// Manifest format (length-prefixed, binary/newline safe):
+//   <path_len>:<path>\n<content_len>:<content>\n...
+// ============================================================================
+
+pub fn vfs_clear()
+    uses { VfsOverlay }
+{
+    VfsOverlay.clear();
+}
+
+pub fn vfs_put(path: str, content: str)
+    uses { VfsOverlay, Ffi }
+{
+    let rk = real_path(path);
+    let mut i: u64 = 0;
+    while i < VfsOverlay.len() {
+        if same_text(VfsOverlay[i].path, path) || (rk.len() > 0 && same_text(VfsOverlay[i].real_key, rk)) {
+            VfsOverlay[i].content = content;
+            return;
+        }
+        i += 1;
+    }
+    let _r = VfsOverlay.insert(path, rk, content);
+}
+
+pub fn vfs_load_manifest(manifest_path: str)
+    uses { VfsOverlay, Io, Ffi }
+{
+    VfsOverlay.clear();
+    let raw_opt = Io.read_file(manifest_path);
+    if raw_opt.is_none() {
+        return;
+    }
+    let raw = raw_opt.unwrap_or("");
+    let n = raw.len();
+    let mut pos: u64 = 0;
+    while pos < n {
+        while pos < n && (raw.byte_at_or(pos, 0) == 10 || raw.byte_at_or(pos, 0) == 13) {
+            pos += 1;
+        }
+        if pos >= n { break; }
+        let c1 = raw.find_byte(58, pos).unwrap_or(n);
+        if c1 >= n { break; }
+        let plen = raw.slice(pos, c1).parse_u64().unwrap_or(0);
+        let ps = c1 + 1;
+        if ps + plen > n { break; }
+        let fpath = raw.slice(ps, ps + plen);
+        pos = ps + plen;
+        if pos < n && raw.byte_at_or(pos, 0) == 10 { pos += 1; }
+        let c2 = raw.find_byte(58, pos).unwrap_or(n);
+        if c2 >= n { break; }
+        let clen = raw.slice(pos, c2).parse_u64().unwrap_or(0);
+        let cs = c2 + 1;
+        if cs + clen > n { break; }
+        let fcontent = raw.slice(cs, cs + clen);
+        pos = cs + clen;
+        if pos < n && raw.byte_at_or(pos, 0) == 10 { pos += 1; }
+        vfs_put(fpath, fcontent);
+    }
+}
+
+pub fn vfs_lookup(path: str) -> Option<str>
+    uses { VfsOverlay, Ffi }
+{
+    if VfsOverlay.len() == 0 {
+        return None;
+    }
+    let rk = real_path(path);
+    let mut i: u64 = 0;
+    while i < VfsOverlay.len() {
+        if same_text(VfsOverlay[i].path, path) || (rk.len() > 0 && same_text(VfsOverlay[i].real_key, rk)) {
+            return Some(VfsOverlay[i].content);
+        }
+        i += 1;
+    }
+    None
+}
+
 // The text of a file, or None if there is no such file. As in Stage-0, one that is there and
 // cannot be read is an error, so that no other file takes its place.
 fn read_if_file(path: str, pos: u64) -> Option<str>
-    uses { State, LoadedMods, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, VfsOverlay, Io, Ffi, Out, Console }
 {
+    let ov = vfs_lookup(path);
+    if ov.is_some() {
+        return ov;
+    }
     if !is_file(path) { return None; }
     let found = Io.read_file(path);
     if found.is_none() {
@@ -495,9 +579,12 @@ fn import_dir(mi: u64) -> str
 // requested name. The queue includes in-progress modules, so repeated edges and cycles
 // never append a file twice.
 fn try_module(path: str, child: u64) -> u64
-    uses { State, Words, LoadedMods, Io, Ffi, Out, Console }
+    uses { State, Words, LoadedMods, VfsOverlay, Io, Ffi, Out, Console }
 {
-    let key = real_path(path);
+    let mut key = real_path(path);
+    if key.len() == 0 && vfs_lookup(path).is_some() {
+        key = path;
+    }
     let mut i: u64 = 0;
     while i < LoadedMods.len() {
         if same_text(key, LoadedMods[i].key) {
@@ -526,7 +613,7 @@ fn try_module(path: str, child: u64) -> u64
 }
 
 fn module_in(dir: str, name: str, child: u64) -> u64
-    uses { State, Words, LoadedMods, Io, Ffi, Out, Console }
+    uses { State, Words, LoadedMods, VfsOverlay, Io, Ffi, Out, Console }
 {
     let file = try_module(path_join(dir, name, ".ax"), child);
     if file != 0 { return file; }
@@ -535,7 +622,7 @@ fn module_in(dir: str, name: str, child: u64) -> u64
 
 // The module of an import in a package, which is the directory `root`, or 0.
 fn package_module(root: str, name: str, child: u64) -> u64
-    uses { State, Words, LoadedMods, Io, Ffi, Out, Console }
+    uses { State, Words, LoadedMods, VfsOverlay, Io, Ffi, Out, Console }
 {
     let source = module_in(path_join(root, "src/", ""), name, child);
     if source != 0 { return source; }
@@ -544,7 +631,7 @@ fn package_module(root: str, name: str, child: u64) -> u64
 
 // `path` is the one in the manifest. `first` and `rest` are as in resolve_import.
 fn dependency_module(path: str, first: str, rest: str, child: u64) -> u64
-    uses { State, Words, LoadedMods, Io, Ffi, Out, Console }
+    uses { State, Words, LoadedMods, VfsOverlay, Io, Ffi, Out, Console }
 {
     if real_path(path).len() == 0 {
         refuse_at(child, path_join("there is nothing at the path of this dependency, `", path, "`"));
@@ -564,7 +651,7 @@ fn dependency_module(path: str, first: str, rest: str, child: u64) -> u64
 // with `/` for each further `::`. The manifest is the one in `root`. Returns 1 + the module.
 // The order is that of Loader::import in src/frontend/workspace.rs.
 fn resolve_import(dir: str, root: str, manifest: Option<str>, first: str, rest: str, child: u64) -> u64
-    uses { State, Words, LoadedMods, Io, Ffi, Out, Console }
+    uses { State, Words, LoadedMods, VfsOverlay, Io, Ffi, Out, Console }
 {
     let mut name = first;
     if rest.len() > 0 {
@@ -683,7 +770,7 @@ fn import_word(text: str, at: u64) -> u64
 
 // Appends the files that the module imports and that are not loaded yet.
 fn load_imports(mi: u64)
-    uses { State, Words, LoadedMods, Imports, Io, Ffi, Out, Console }
+    uses { State, Words, LoadedMods, Imports, VfsOverlay, Io, Ffi, Out, Console }
 {
     let name = LoadedMods[mi].name_start;
     let mut end = name + LoadedMods[mi].name_len;
@@ -797,7 +884,7 @@ fn names_http(text: str) -> bool {
 }
 
 fn link_http()
-    uses { State, Words, LoadedMods, Io, Ffi, Out, Console }
+    uses { State, Words, LoadedMods, VfsOverlay, Io, Ffi, Out, Console }
 {
     let path = stdlib_file("std_http");
     let mut i: u64 = 0;
@@ -816,7 +903,7 @@ fn link_http()
 }
 
 pub fn link_boot_rt() -> bool
-    uses { State, Words, LoadedMods, Io, Ffi, Out, Console }
+    uses { State, Words, LoadedMods, VfsOverlay, Io, Ffi, Out, Console }
 {
     let mut i: u64 = 0;
     while i < LoadedMods.len() {
@@ -833,12 +920,17 @@ pub fn link_boot_rt() -> bool
 }
 
 pub fn load_workspace(entry_path: str)
-    uses { State, Words, LoadedMods, Imports, Io, Ffi, Out, Console }
+    uses { State, Words, LoadedMods, Imports, VfsOverlay, Io, Ffi, Out, Console }
 {
     LoadedMods.clear();
     Imports.clear();
-    let _m = LoadedMods.insert(0, 0, 0, 0, false, entry_path, real_path(entry_path), false, "", 0);
-    let found = Io.read_file(entry_path);
+    let mut entry_key = real_path(entry_path);
+    if entry_key.len() == 0 && vfs_lookup(entry_path).is_some() {
+        entry_key = entry_path;
+    }
+    let _m = LoadedMods.insert(0, 0, 0, 0, false, entry_path, entry_key, false, "", 0);
+    let ov = vfs_lookup(entry_path);
+    let found = if ov.is_some() { ov } else { Io.read_file(entry_path) };
     if found.is_none() {
         Console.print("[axiomc-self] error: cannot read input", entry_path);
         Io.exit(1);

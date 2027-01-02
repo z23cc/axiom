@@ -1,0 +1,303 @@
+module boot_spec_audit
+
+import boot_state;
+import boot_subset;
+import boot_loader;
+import boot_parser;
+import boot_checker;
+import boot_smt;
+import boot_prover;
+import boot_graph;
+import boot_sys;
+
+// ============================================================================
+// Anti-Spec-Hacking & Minimal Distinguishing-Trace Engine (`axiom spec-audit`)
+//
+// Runs 100% locally in pure Axiom (zero external Z3!) using `boot_smt.ax`:
+//   1. VACUOUS_REQUIRES: checks whether `requires` has ANY valid input (SAT).
+//      An UNSAT precondition allows ANY broken implementation to vacuously prove!
+//   2. TRIVIAL_ENSURES: tests whether trivial implementations (`return 0`,
+//      `return 1`, `return true/false`, or returning input `p0`) satisfy
+//      `requires => ensures` for ALL inputs.
+//   3. UNDER_SPECIFIED + Distinguishing Trace Synthesis:
+//      Checks `exists x, ra, rb. requires(x) && ensures(x, ra) && ensures(x, rb) && ra != rb`.
+//      - UNSAT => `TIGHT_CATEGORICAL` (unique legal output for every valid input!)
+//      - SAT   => Extracts a concrete `(inputs, legal_output_a, legal_output_b)`
+//                 model directly from `SmtModel` and produces an actionable
+//                 human disambiguation question!
+// ============================================================================
+
+fn sa_tok_text(tok: u64) -> str
+    uses { State, Tokens }
+{
+    if tok == 0 || tok >= Tokens.len() { return ""; }
+    let s = Tokens[tok].start;
+    let e = s + Tokens[tok].len;
+    if e > State[0].text.len() { return ""; }
+    State[0].text.slice(s, e)
+}
+
+fn sa_json_escape(s: str) -> str {
+    let mut sb = StrBuf.with_capacity(s.len() + 16);
+    let mut i: u64 = 0;
+    while i < s.len() {
+        let b = s.byte_at_or(i, 0);
+        if b == 34 { sb.push_str("\\\""); }
+        else if b == 92 { sb.push_str("\\\\"); }
+        else if b == 10 { sb.push_str("\\n"); }
+        else if b == 13 { sb.push_str("\\r"); }
+        else if b == 9 { sb.push_str("\\t"); }
+        else { sb.push_byte(b); }
+        i += 1;
+    }
+    sb.as_str()
+}
+
+fn sa_test_trivial_expr(fi: u64, rhs_smt: str) -> bool
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, SmtModel, Io, Out, Console }
+{
+    let res_slot = result_slot(fi);
+    prover_emit_scalar_preamble(fi);
+    prover_emit_declare("s", res_slot, Fns[fi].ret);
+    if Fns[fi].req_head != 0 {
+        Out.str("(assert ");
+        prover_emit_req_facts(fi);
+        Out.str(")\n");
+    }
+    Out.str("(assert (= s");
+    Out.u64(res_slot);
+    Out.str(" ");
+    Out.str(rhs_smt);
+    Out.str("))\n(assert (not ");
+    prover_emit_ens_facts(fi);
+    Out.str("))\n(check-sat)\n");
+    smt_check_buf() == 0
+}
+
+fn sa_find_trivial_witness(fi: u64) -> str
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, SmtModel, Io, Out, Console }
+{
+    let rty = Fns[fi].ret;
+    if rty == 3 {
+        if sa_test_trivial_expr(fi, "true") { return "return true"; }
+        if sa_test_trivial_expr(fi, "false") { return "return false"; }
+    } else if rty == 2 || rty == 7 {
+        if sa_test_trivial_expr(fi, "0") { return "return 0"; }
+        if sa_test_trivial_expr(fi, "1") { return "return 1"; }
+    }
+    let mut p = Fns[fi].param_head;
+    let mut slot: u64 = 0;
+    while p != 0 {
+        if Params[p].ty == rty {
+            let mut sref = StrBuf.with_capacity(16);
+            sref.push_str("s");
+            sref.push_u64(slot);
+            if sa_test_trivial_expr(fi, sref.as_str()) {
+                let mut w = StrBuf.with_capacity(32);
+                w.push_str("return ");
+                w.push_str(sa_tok_text(Params[p].name_tok));
+                return w.as_str();
+            }
+        }
+        slot += 1;
+        p = Params[p].next;
+    }
+    ""
+}
+
+fn sa_audit_one_json(fi: u64) -> str
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, GraphNodes, SmtModel, Io, Out, Console }
+{
+    let fname = sa_tok_text(Fns[fi].name_tok);
+    let sh = graph_spec_hash(fi);
+    let mut sb = StrBuf.with_capacity(512);
+    sb.push_str("{\"symbol\":\"");
+    sb.push_str(sa_json_escape(fname));
+    sb.push_str("\",\"spec_hash\":\"");
+    sb.push_str(sh);
+    sb.push_str("\"");
+
+    if Fns[fi].req_head == 0 && Fns[fi].ens_head == 0 {
+        sb.push_str(",\"verdict\":\"NO_CONTRACT\",\"risk\":\"medium\",\"vacuous\":false,\"trivial_witness\":null,\"distinguishing_trace\":null}");
+        return sb.as_str();
+    }
+    if !prover_spec_is_auditable(fi) {
+        sb.push_str(",\"verdict\":\"OUTSIDE_SCALAR_FRAGMENT\",\"risk\":\"info\",\"vacuous\":false,\"trivial_witness\":null,\"distinguishing_trace\":null}");
+        return sb.as_str();
+    }
+
+    // 1. Vacuous precondition check: exists x. requires(x)?
+    if Fns[fi].req_head != 0 {
+        prover_emit_scalar_preamble(fi);
+        Out.str("(assert ");
+        prover_emit_req_facts(fi);
+        Out.str(")\n(check-sat)\n");
+        let req_sat = smt_check_buf();
+        if req_sat == 0 {
+            sb.push_str(",\"verdict\":\"VACUOUS_REQUIRES\",\"risk\":\"critical\",\"vacuous\":true,\"trivial_witness\":\"ANY_BODY_VACUOUSLY_PROVES\",\"distinguishing_trace\":null,\"hint\":\"Precondition is unsatisfiable (UNSAT): no valid input exists, so any broken body would pass verification.\"}");
+            return sb.as_str();
+        }
+    }
+
+    if Fns[fi].ens_head == 0 || Fns[fi].ens_tok == 0 {
+        sb.push_str(",\"verdict\":\"MISSING_POSTCONDITION\",\"risk\":\"medium\",\"vacuous\":false,\"trivial_witness\":null,\"distinguishing_trace\":null,\"hint\":\"Function declares requires without ensures |r|; add a postcondition to prevent unconstrained outputs.\"}");
+        return sb.as_str();
+    }
+
+    // 2. Distinguishing-trace / functional determinism check:
+    //    exists x, ra0, rb0. requires(x) && ensures(x, ra0) && ensures(x, rb0) && ra0 != rb0
+    let res_slot = result_slot(fi);
+    prover_emit_scalar_preamble(fi);
+    prover_emit_declare("ra", 0, Fns[fi].ret);
+    prover_emit_declare("rb", 0, Fns[fi].ret);
+    if Fns[fi].req_head != 0 {
+        Out.str("(assert ");
+        prover_emit_req_facts(fi);
+        Out.str(")\n");
+    }
+    Out.str("(assert (let ((s");
+    Out.u64(res_slot);
+    Out.str(" ra0)) ");
+    prover_emit_ens_facts(fi);
+    Out.str("))\n(assert (let ((s");
+    Out.u64(res_slot);
+    Out.str(" rb0)) ");
+    prover_emit_ens_facts(fi);
+    Out.str("))\n(assert (not (= ra0 rb0)))\n(check-sat)\n");
+    let dt_script = Out.snapshot();
+    let dt_res = smt_solve_with_model(dt_script);
+
+    if dt_res == 0 {
+        sb.push_str(",\"verdict\":\"TIGHT_CATEGORICAL\",\"risk\":\"none\",\"vacuous\":false,\"trivial_witness\":null,\"distinguishing_trace\":null,\"hint\":\"Spec uniquely determines the return value for every valid input (impossible to spec-hack).\"}");
+        return sb.as_str();
+    }
+
+    // Record distinguishing trace model BEFORE calling sa_find_trivial_witness (which touches Out).
+    let mut in_sb = StrBuf.with_capacity(128);
+    let mut q_sb = StrBuf.with_capacity(256);
+    let out_a = smt_model_val_str("ra0");
+    let out_b = smt_model_val_str("rb0");
+    in_sb.push_str("{");
+    q_sb.push_str("On input (");
+    let mut p = Fns[fi].param_head;
+    let mut slot: u64 = 0;
+    while p != 0 {
+        if slot > 0 {
+            in_sb.push_str(",");
+            q_sb.push_str(", ");
+        }
+        let pname = sa_tok_text(Params[p].name_tok);
+        let mut sref = StrBuf.with_capacity(16);
+        sref.push_str("s");
+        sref.push_u64(slot);
+        let pval = smt_model_val_str(sref.as_str());
+        in_sb.push_str("\"");
+        in_sb.push_str(sa_json_escape(pname));
+        in_sb.push_str("\":");
+        in_sb.push_str(pval);
+        q_sb.push_str(pname);
+        q_sb.push_str("=");
+        q_sb.push_str(pval);
+        slot += 1;
+        p = Params[p].next;
+    }
+    in_sb.push_str("}");
+    q_sb.push_str("), the current spec legally allows BOTH `");
+    q_sb.push_str(out_a);
+    q_sb.push_str("` and `");
+    q_sb.push_str(out_b);
+    q_sb.push_str("`. Tighten `ensures` to pick the intended behavior.");
+
+    // 3. Trivial-witness check (only meaningful when spec is NOT already tight categorical).
+    let triv = sa_find_trivial_witness(fi);
+    if dt_res == 1 {
+        if triv.len() > 0 {
+            sb.push_str(",\"verdict\":\"WEAK_TRIVIAL\",\"risk\":\"high\",\"vacuous\":false,\"trivial_witness\":\"");
+            sb.push_str(sa_json_escape(triv));
+            sb.push_str("\"");
+        } else {
+            sb.push_str(",\"verdict\":\"UNDER_SPECIFIED\",\"risk\":\"medium\",\"vacuous\":false,\"trivial_witness\":null");
+        }
+        sb.push_str(",\"distinguishing_trace\":{\"inputs\":");
+        sb.push_str(in_sb.as_str());
+        sb.push_str(",\"legal_output_a\":");
+        sb.push_str(out_a);
+        sb.push_str(",\"legal_output_b\":");
+        sb.push_str(out_b);
+        sb.push_str(",\"disambiguation_question\":\"");
+        sb.push_str(sa_json_escape(q_sb.as_str()));
+        sb.push_str("\"}}");
+        return sb.as_str();
+    }
+
+    // dt_res == 2 (outside built-in model solver): still report triviality if detected!
+    if triv.len() > 0 {
+        sb.push_str(",\"verdict\":\"WEAK_TRIVIAL\",\"risk\":\"high\",\"vacuous\":false,\"trivial_witness\":\"");
+        sb.push_str(sa_json_escape(triv));
+        sb.push_str("\",\"distinguishing_trace\":null}");
+    } else {
+        sb.push_str(",\"verdict\":\"UNKNOWN\",\"risk\":\"info\",\"vacuous\":false,\"trivial_witness\":null,\"distinguishing_trace\":null}");
+    }
+    sb.as_str()
+}
+
+// Audits all functions (or a single `target_fn` if non-empty) after `check_all()` + `graph_build_all()`.
+pub fn spec_audit_run(entry_path: str, target_fn: str, json_mode: bool) -> str
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, GraphNodes, SmtModel, Io, Out, Console }
+{
+    let cc = concrete_count();
+    let mut sb = StrBuf.with_capacity(2048);
+    let mut tight: u64 = 0;
+    let mut weak: u64 = 0;
+    let mut under: u64 = 0;
+    let mut vacuous: u64 = 0;
+    let mut items_sb = StrBuf.with_capacity(2048);
+    let mut first = true;
+    let mut fi: u64 = 0;
+    while fi < cc {
+        let fname = sa_tok_text(Fns[fi].name_tok);
+        let skip_main = target_fn.len() == 0 && fname == "main" && !Fns[fi].has_contract;
+        if !skip_main && (target_fn.len() == 0 || fname == target_fn) {
+            let item = sa_audit_one_json(fi);
+            if item.contains("\"VACUOUS_REQUIRES\"") { vacuous += 1; }
+            else if item.contains("\"WEAK_TRIVIAL\"") { weak += 1; }
+            else if item.contains("\"UNDER_SPECIFIED\"") { under += 1; }
+            else if item.contains("\"TIGHT_CATEGORICAL\"") { tight += 1; }
+            if !first { items_sb.push_str(","); }
+            first = false;
+            items_sb.push_str(item);
+        }
+        fi += 1;
+    }
+
+    if json_mode {
+        sb.push_str("{\"schema\":\"axiom.spec_audit.v1\",\"entry\":\"");
+        sb.push_str(sa_json_escape(entry_path));
+        sb.push_str("\",\"summary\":{\"tight\":");
+        sb.push_u64(tight);
+        sb.push_str(",\"under_specified\":");
+        sb.push_u64(under);
+        sb.push_str(",\"weak_trivial\":");
+        sb.push_u64(weak);
+        sb.push_str(",\"vacuous\":");
+        sb.push_u64(vacuous);
+        sb.push_str("},\"functions\":[");
+        sb.push_str(items_sb.as_str());
+        sb.push_str("]}\n");
+    } else {
+        sb.push_str("=== Axiom Anti-Spec-Hacking Audit (");
+        sb.push_str(entry_path);
+        sb.push_str(") ===\n  tight_categorical=");
+        sb.push_u64(tight);
+        sb.push_str(" | under_specified=");
+        sb.push_u64(under);
+        sb.push_str(" | weak_trivial=");
+        sb.push_u64(weak);
+        sb.push_str(" | vacuous=");
+        sb.push_u64(vacuous);
+        sb.push_str("\n  details: ");
+        sb.push_str(items_sb.as_str());
+        sb.push_str("\n");
+    }
+    sb.as_str()
+}

@@ -53,9 +53,10 @@ fn main() -> u64 { complement(25) }
 Run `axiom check percent.ax --json`. Both functions are `PROVEN`.
 Even without an explicit contract, `main` has to establish that 25 is a
 valid percentage. The parameter bound protects the subtraction, and the
-result must satisfy the bound again. Run `axiom run percent.ax` to see
-`=> 75`. See [verification policy](../verification-and-execution.md#verification-policy)
-for how conditions apply to writes and container elements.
+result must satisfy the bound again. Run `./axiom run percent.ax` to see
+`75`. See [functions and contracts](contracts.md) and
+[Post-Text Agent Substrate](../post-text-substrate.md) for how conditions apply
+and how `./axiom spec-audit` verifies contract strength.
 
 ## Aggregates and generic types
 

@@ -8,6 +8,9 @@ import boot_parser;
 import boot_checker;
 import boot_prover;
 import boot_mir;
+import boot_graph;
+import boot_cache;
+import boot_spec_audit;
 import boot_sys;
 
 // ============================================================================
@@ -57,7 +60,7 @@ fn tok_text(tok: u64) -> str
 }
 
 fn load_and_parse(in_path: str)
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, Io, Ffi, Out, Console }
 {
     State.clear();
     LoadedMods.clear();
@@ -77,14 +80,15 @@ fn load_and_parse(in_path: str)
     Conts.clear();
     CallTmps.clear();
     StrPool.clear();
+    Types.clear();
     let _s = State.insert("", 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, 0);
     if Words.len() == 0 {
         build_words();
         build_symbols();
-        build_types();
         build_methods();
         build_constructs();
     }
+    build_types();
     load_workspace(in_path);
     State[0].code = 2;
     let _toks = lex_source();
@@ -113,7 +117,7 @@ fn fn_line_of(fi: u64) -> u64
 }
 
 fn fn_source_slice(fi: u64) -> str
-    uses { State, LoadedMods, Tokens, Fns }
+    uses { State, LoadedMods, Tokens, AstNodes, Fns }
 {
     let nt = Fns[fi].name_tok;
     let mi = Fns[fi].module_id;
@@ -124,7 +128,7 @@ fn fn_source_slice(fi: u64) -> str
         start -= 1;
     }
     let mut end = Tokens[nt].start + Tokens[nt].len;
-    let mut t = nt;
+    let mut t = if Fns[fi].body != 0 { AstNodes[Fns[fi].body].tok } else { nt };
     let mut depth: u64 = 0;
     let mut seen_open = false;
     while t < Tokens.len() {
@@ -189,19 +193,15 @@ fn find_fn_by_name(name: str) -> u64
     cc
 }
 
-fn fn_calls_target(caller: u64, callee_name: str) -> bool
-    uses { State, Tokens, AstNodes, Fns }
+fn fn_calls_fi(caller: u64, callee_fi: u64) -> bool
+    uses { AstNodes, Fns }
 {
     let mut nid = Fns[caller].first_node;
     let last = Fns[caller].last_node;
-    let text = State[0].text;
     while nid < last {
         let k = AstNodes[nid].kind;
-        if k == 4 {
-            let ct = AstNodes[nid].tok;
-            if text.slice_eq(Tokens[ct].start, Tokens[ct].start + Tokens[ct].len, callee_name) {
-                return true;
-            }
+        if (k == 4 || (k == 7 && AstNodes[nid].d == 4)) && AstNodes[nid].e == callee_fi {
+            return true;
         }
         nid += 1;
     }
@@ -331,9 +331,11 @@ pub fn tool_repo_map(path: str, json_mode: bool) -> str
 // ============================================================================
 
 pub fn tool_context_pack(path: str, focus: str, hops: u64, json_mode: bool) -> str
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, Io, Ffi, Out, Console }
 {
     load_and_parse(path);
+    State[0].code = 3;
+    check_all();
     let cc = concrete_count();
     let target = find_fn_by_name(focus);
     if target >= cc {
@@ -356,15 +358,11 @@ pub fn tool_context_pack(path: str, focus: str, hops: u64, json_mode: bool) -> s
         let mut fi: u64 = 0;
         while fi < cc {
             if dist[fi] == h {
-                let nt = Fns[fi].name_tok;
-                let fname = State[0].text.slice(Tokens[nt].start, Tokens[nt].start + Tokens[nt].len);
-                // Mark callers & callees
+                // Mark resolved callers & callees via checked AST call edges
                 let mut other: u64 = 0;
                 while other < cc {
                     if dist[other] > h + 1 {
-                        let ont = Fns[other].name_tok;
-                        let oname = State[0].text.slice(Tokens[ont].start, Tokens[ont].start + Tokens[ont].len);
-                        if fn_calls_target(other, fname) || fn_calls_target(fi, oname) {
+                        if fn_calls_fi(other, fi) || fn_calls_fi(fi, other) {
                             dist[other] = h + 1;
                         }
                     }
@@ -447,9 +445,11 @@ pub fn tool_context_pack(path: str, focus: str, hops: u64, json_mode: bool) -> s
 // ============================================================================
 
 pub fn tool_slice(path: str, symbol: str, json_mode: bool) -> str
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, Io, Ffi, Out, Console }
 {
     load_and_parse(path);
+    State[0].code = 3;
+    check_all();
     let cc = concrete_count();
     let target = find_fn_by_name(symbol);
     if target >= cc {
@@ -459,7 +459,7 @@ pub fn tool_slice(path: str, symbol: str, json_mode: bool) -> str
         return "error: symbol not found\n";
     }
 
-    // Transitive callee closure
+    // Transitive callee closure over resolved AST call edges
     let mut keep: Vec<u64> = [];
     let mut i: u64 = 0;
     while i < cc {
@@ -475,13 +475,9 @@ pub fn tool_slice(path: str, symbol: str, json_mode: bool) -> str
             if keep[fi] == 1 {
                 let mut callee: u64 = 0;
                 while callee < cc {
-                    if keep[callee] == 0 {
-                        let cnt = Fns[callee].name_tok;
-                        let cname = State[0].text.slice(Tokens[cnt].start, Tokens[cnt].start + Tokens[cnt].len);
-                        if fn_calls_target(fi, cname) {
-                            keep[callee] = 1;
-                            changed = true;
-                        }
+                    if keep[callee] == 0 && fn_calls_fi(fi, callee) {
+                        keep[callee] = 1;
+                        changed = true;
                     }
                     callee += 1;
                 }
@@ -790,32 +786,83 @@ pub fn tool_fix_syntax(path: str, write_back: bool, json_mode: bool) -> str
 // 6. MCP STDIO SERVER (`axiomc mcp` — Pure-Axiom JSON-RPC 2.0)
 // ============================================================================
 
+// Lexically sound JSON key finder: skips over ALL string literal values (respecting `\"`
+// and `\\` escapes) so keys appearing inside `"code":"...\"op\":..."` NEVER hijack parsing!
 fn json_find_key(req: str, key: str) -> u64 {
-    let mut pat = StrBuf.with_capacity(key.len() + 4);
-    pat.push_byte(34);
-    pat.push_str(key);
-    pat.push_byte(34);
-    let needle = pat.as_str();
     let n = req.len();
-    let nl = needle.len();
+    let kl = key.len();
     let mut i: u64 = 0;
-    while i + nl < n {
-        if req.slice_eq(i, i + nl, needle) {
-            let mut j = i + nl;
-            while j < n && (req.byte_at_or(j, 0) == 32 || req.byte_at_or(j, 0) == 9) {
-                j += 1;
-            }
-            if j < n && req.byte_at_or(j, 0) == 58 {
-                j += 1;
-                while j < n && (req.byte_at_or(j, 0) == 32 || req.byte_at_or(j, 0) == 9) {
-                    j += 1;
+    while i < n {
+        let b = req.byte_at_or(i, 0);
+        if b == 34 {
+            let s0 = i + 1;
+            let mut j = s0;
+            let mut has_esc = false;
+            while j < n {
+                let cj = req.byte_at_or(j, 0);
+                if cj == 92 && j + 1 < n {
+                    has_esc = true;
+                    j += 2;
+                    continue;
                 }
-                return j;
+                if cj == 34 {
+                    break;
+                }
+                j += 1;
             }
+            if j >= n {
+                return n;
+            }
+            // Check whether this string literal is followed by `:` (i.e. it is a JSON object key).
+            let mut k = j + 1;
+            while k < n {
+                let ck = req.byte_at_or(k, 0);
+                if ck == 32 || ck == 9 || ck == 10 || ck == 13 {
+                    k += 1;
+                } else {
+                    break;
+                }
+            }
+            if k < n && req.byte_at_or(k, 0) == 58 {
+                if !has_esc && j - s0 == kl && req.slice_eq(s0, j, key) {
+                    k += 1;
+                    while k < n {
+                        let ck = req.byte_at_or(k, 0);
+                        if ck == 32 || ck == 9 || ck == 10 || ck == 13 {
+                            k += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    return k;
+                }
+            }
+            i = j + 1;
+            continue;
         }
         i += 1;
     }
     n
+}
+
+fn json_get_bool(req: str, key: str) -> bool {
+    let n = req.len();
+    let p = json_find_key(req, key);
+    p + 4 <= n && req.slice_eq(p, p + 4, "true")
+}
+
+fn json_get_u64(req: str, key: str) -> u64 {
+    let n = req.len();
+    let p = json_find_key(req, key);
+    if p >= n { return 0; }
+    let mut e = p;
+    while e < n && req.byte_at_or(e, 0) >= 48 && req.byte_at_or(e, 0) <= 57 {
+        e += 1;
+    }
+    if e > p {
+        return req.slice(p, e).parse_u64().unwrap_or(0);
+    }
+    0
 }
 
 fn json_get_str(req: str, key: str) -> str {
@@ -895,6 +942,14 @@ pub fn tool_json_get_str(req: str, key: str) -> str {
     json_get_str(req, key)
 }
 
+pub fn tool_json_get_bool(req: str, key: str) -> bool {
+    json_get_bool(req, key)
+}
+
+pub fn tool_json_get_u64(req: str, key: str) -> u64 {
+    json_get_u64(req, key)
+}
+
 pub fn tool_json_get_raw_id(req: str) -> str {
     json_get_raw_id(req)
 }
@@ -964,6 +1019,8 @@ fn diag_extract_bracket_code(msg: str) -> str {
 fn diag_classify_code(rc: u64, msg: str) -> str {
     let br = diag_extract_bracket_code(msg);
     if br.len() > 0 { return br; }
+    if rc == 2 { return "PARSE_ERROR"; }
+    if rc == 1 { return "MODULE_ERROR"; }
     if diag_has_substr(msg, "Proof FAILED") { return "Z3_PROOF_FAILED"; }
     if diag_has_substr(msg, "UNPROVEN") { return "UNPROVEN"; }
     if diag_has_substr(msg, "needs an effect") || diag_has_substr(msg, "undeclared effect") { return "UNDECLARED_EFFECT"; }
@@ -974,8 +1031,6 @@ fn diag_classify_code(rc: u64, msg: str) -> str {
     if diag_has_substr(msg, "private symbol") { return "VISIBILITY_ERROR"; }
     if diag_has_substr(msg, "expected ") && diag_has_substr(msg, "found ") { return "TYPE_MISMATCH"; }
     if diag_has_substr(msg, "unknown ") || diag_has_substr(msg, "cannot find") { return "UNDEFINED_SYMBOL"; }
-    if rc == 2 { return "PARSE_ERROR"; }
-    if rc == 1 { return "MODULE_ERROR"; }
     "CHECK_ERROR"
 }
 
@@ -988,10 +1043,10 @@ fn diag_hint_for(code: str) -> str {
         return "Run `axiom fix <path> --syntax --write` to rewrite into canonical Axiom syntax.";
     }
     if code == "TYPED_HOLE" {
-        return "Run `axiom holes <path> --json` for expected type and in-scope bindings, then fill via `axiom patch`.";
+        return "Run `axiom capsule <path> --target ?hole --json` for expected type, bindings, and callee contracts, then fill via `axiom apply`.";
     }
     if code == "Z3_PROOF_FAILED" {
-        return "Run `axiom sim <path> --json` to get a minimal concrete counterexample, then tighten `requires` or fix the body.";
+        return "Inspect the native SMT counterexample (or run `axiom sim <path> --json`), then fix the body or propose a spec update via `axiom propose-spec`.";
     }
     if code == "UNPROVEN" {
         return "Add loop `invariant` / `decreases` clauses or run `axiom infer-specs <path> --write --json`.";
@@ -1026,11 +1081,25 @@ fn diag_hint_for(code: str) -> str {
     "Run `axiom explain <CODE>` or `axiom primer` for detailed guidance."
 }
 
-fn diag_read_source_line(path: str, target_line: u64) -> str
-    uses { Io }
-{
-    if target_line == 0 { return ""; }
-    let src = Io.read_file(path).unwrap_or("");
+fn sh_quote(s: str) -> str {
+    let mut sb = StrBuf.with_capacity(s.len() + 8);
+    sb.push_byte(39);
+    let mut i: u64 = 0;
+    while i < s.len() {
+        let b = s.byte_at_or(i, 0);
+        if b == 39 {
+            sb.push_str("'\\''");
+        } else {
+            sb.push_byte(b);
+        }
+        i += 1;
+    }
+    sb.push_byte(39);
+    sb.as_str()
+}
+
+fn diag_read_line_from_text(src: str, target_line: u64) -> str {
+    if target_line == 0 || src.len() == 0 { return ""; }
     let n = src.len();
     let mut cur_line: u64 = 1;
     let mut start: u64 = 0;
@@ -1055,7 +1124,112 @@ fn diag_read_source_line(path: str, target_line: u64) -> str
     ""
 }
 
-pub fn tool_check_json(path: str) -> str
+fn diag_path_matches_mod(p: str, diag_mod: str) -> bool {
+    if diag_mod.len() == 0 { return false; }
+    if p == diag_mod { return true; }
+    let mut suf = StrBuf.with_capacity(diag_mod.len() + 4);
+    suf.push_str(diag_mod);
+    suf.push_str(".ax");
+    let suf_s = suf.as_str();
+    let pl = p.len();
+    let sl = suf_s.len();
+    if pl == sl && p == suf_s { return true; }
+    if pl > sl && p.byte_at_or(pl - sl - 1, 0) == 47 && p.slice_eq(pl - sl, pl, suf_s) {
+        return true;
+    }
+    false
+}
+
+fn diag_lookup_overlay_text(ov_path: str, entry_path: str, diag_mod: str) -> str
+    uses { Io }
+{
+    if ov_path.len() == 0 { return ""; }
+    let raw = Io.read_file(ov_path).unwrap_or("");
+    let n = raw.len();
+    let mut pos: u64 = 0;
+    let mut entry_fallback = "";
+    while pos < n {
+        let c1 = raw.find_byte(58, pos).unwrap_or(n);
+        if c1 >= n { break; }
+        let plen = raw.slice(pos, c1).parse_u64().unwrap_or(0);
+        let pstart = c1 + 1;
+        let pend = pstart + plen;
+        if pend >= n { break; }
+        let p = raw.slice(pstart, pend);
+        let mut npos = pend;
+        if npos < n && raw.byte_at_or(npos, 0) == 10 { npos += 1; }
+        let c2 = raw.find_byte(58, npos).unwrap_or(n);
+        if c2 >= n { break; }
+        let clen = raw.slice(npos, c2).parse_u64().unwrap_or(0);
+        let cstart = c2 + 1;
+        let cend = cstart + clen;
+        if cend > n { break; }
+        let content = raw.slice(cstart, cend);
+        if diag_path_matches_mod(p, diag_mod) {
+            return content;
+        }
+        if p == entry_path {
+            entry_fallback = content;
+        }
+        pos = cend;
+        if pos < n && raw.byte_at_or(pos, 0) == 10 { pos += 1; }
+    }
+    entry_fallback
+}
+
+fn diag_read_source_line(entry_path: str, ov_path: str, diag_mod: str, target_line: u64) -> str
+    uses { Io }
+{
+    if target_line == 0 { return ""; }
+    let ov_txt = diag_lookup_overlay_text(ov_path, entry_path, diag_mod);
+    if ov_txt.len() > 0 {
+        return diag_read_line_from_text(ov_txt, target_line);
+    }
+    // Resolve sibling `<dir>/<diag_mod>.ax` when diagnostic is in an imported module.
+    if diag_mod.len() > 0 && !diag_path_matches_mod(entry_path, diag_mod) {
+        let mut last_slash: u64 = 0;
+        let mut has_slash = false;
+        let mut i: u64 = 0;
+        while i < entry_path.len() {
+            if entry_path.byte_at_or(i, 0) == 47 {
+                last_slash = i;
+                has_slash = true;
+            }
+            i += 1;
+        }
+        let mut mp = StrBuf.with_capacity(entry_path.len() + diag_mod.len() + 8);
+        if has_slash {
+            mp.push_slice(entry_path, 0, last_slash + 1);
+        }
+        mp.push_str(diag_mod);
+        mp.push_str(".ax");
+        let mod_src = Io.read_file(mp.as_str()).unwrap_or("");
+        if mod_src.len() > 0 {
+            return diag_read_line_from_text(mod_src, target_line);
+        }
+    }
+    diag_read_line_from_text(Io.read_file(entry_path).unwrap_or(""), target_line)
+}
+
+fn diag_extract_counterexample(msg: str) -> str {
+    let marker = "[counterexample: ";
+    let ml = marker.len();
+    let n = msg.len();
+    let mut i: u64 = 0;
+    while i + ml <= n {
+        if msg.slice_eq(i, i + ml, marker) {
+            let s = i + ml;
+            let e = msg.find_byte(93, s).unwrap_or(n);
+            if e > s {
+                return msg.slice(s, e);
+            }
+        }
+        i += 1;
+    }
+    ""
+}
+
+pub fn tool_check_with_overlay(entry_path: str, ov_path: str) -> str
     uses { Io, Ffi }
 {
     let mut logp = StrBuf.with_capacity(64);
@@ -1063,12 +1237,18 @@ pub fn tool_check_json(path: str) -> str
     logp.push_u64(sys_pid());
     logp.push_str(".log");
     let lp = logp.as_str();
-    let mut cmd = StrBuf.with_capacity(256);
-    cmd.push_str(sys_exe());
-    cmd.push_str(" --cache --verify-only ");
-    cmd.push_str(path);
+    let mut cmd = StrBuf.with_capacity(384);
+    cmd.push_str(sh_quote(sys_exe()));
+    if ov_path.len() > 0 {
+        cmd.push_str(" --overlay ");
+        cmd.push_str(sh_quote(ov_path));
+        cmd.push_str(" --verify-only ");
+    } else {
+        cmd.push_str(" --cache --verify-only ");
+    }
+    cmd.push_str(sh_quote(entry_path));
     cmd.push_str(" > ");
-    cmd.push_str(lp);
+    cmd.push_str(sh_quote(lp));
     cmd.push_str(" 2>&1");
     let rc = sys_run(cmd.as_str());
     let log_txt = Io.read_file(lp).unwrap_or("");
@@ -1078,6 +1258,7 @@ pub fn tool_check_json(path: str) -> str
     let mods = parse_first_u64_after(log_txt, "modules:");
     let toks = parse_first_u64_after(log_txt, "tokens:");
     let fns_n = parse_first_u64_after(log_txt, "fns:");
+    let proof_hits = parse_first_u64_after(log_txt, "proof_cache_hits:");
 
     let mut sb = StrBuf.with_capacity(log_txt.len() + 512);
     if rc == 0 {
@@ -1089,11 +1270,12 @@ pub fn tool_check_json(path: str) -> str
         sb.push_u64(fns_n);
         sb.push_str(",\"proven\":");
         sb.push_u64(proven);
+        sb.push_str(",\"proof_cache_hits\":");
+        sb.push_u64(proof_hits);
         sb.push_str(",\"diagnostics\":[]}\n");
         return sb.as_str();
     }
 
-    // Parse first diagnostic line `[axiomc-self] error: mod:line:col: msg`
     let mut diag_mod = "";
     let mut diag_line: u64 = 1;
     let mut diag_col: u64 = 1;
@@ -1130,12 +1312,14 @@ pub fn tool_check_json(path: str) -> str
     let code = diag_classify_code(rc, diag_msg);
     let hint = diag_hint_for(code);
     let auto_fix = diag_is_auto_fixable(code);
-    let src_line = diag_read_source_line(path, diag_line);
+    let src_line = diag_read_source_line(entry_path, ov_path, diag_mod, diag_line);
+    let cex = diag_extract_counterexample(diag_msg);
     let esc_mod = json_escape(diag_mod);
     let esc_code = json_escape(code);
     let esc_msg = json_escape(diag_msg);
     let esc_hint = json_escape(hint);
     let esc_src = json_escape(src_line);
+    let esc_cex = json_escape(cex);
 
     sb.push_str("{\"status\":\"error\",\"exit_code\":");
     sb.push_u64(rc);
@@ -1151,6 +1335,8 @@ pub fn tool_check_json(path: str) -> str
     sb.push_u64(diag_col);
     sb.push_str(",\"message\":\"");
     sb.push_str(esc_msg);
+    sb.push_str("\",\"counterexample\":\"");
+    sb.push_str(esc_cex);
     sb.push_str("\",\"source_line\":\"");
     sb.push_str(esc_src);
     sb.push_str("\",\"hint\":\"");
@@ -1167,6 +1353,8 @@ pub fn tool_check_json(path: str) -> str
     sb.push_u64(diag_col);
     sb.push_str(",\"message\":\"");
     sb.push_str(esc_msg);
+    sb.push_str("\",\"counterexample\":\"");
+    sb.push_str(esc_cex);
     sb.push_str("\",\"source_line\":\"");
     sb.push_str(esc_src);
     sb.push_str("\",\"hint\":\"");
@@ -1177,8 +1365,14 @@ pub fn tool_check_json(path: str) -> str
     sb.as_str()
 }
 
+pub fn tool_check_json(path: str) -> str
+    uses { Io, Ffi }
+{
+    tool_check_with_overlay(path, "")
+}
+
 pub fn tool_symbol_lookup(path: str, word: str) -> str
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, Io, Ffi, Out, Console }
 {
     if word.len() == 0 {
         return "";
@@ -1213,7 +1407,7 @@ pub fn tool_symbol_lookup(path: str, word: str) -> str
 }
 
 pub fn tool_symbol_location(path: str, word: str) -> str
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, Io, Ffi, Out, Console }
 {
     if word.len() == 0 {
         return "";
@@ -1232,7 +1426,7 @@ pub fn tool_symbol_location(path: str, word: str) -> str
 }
 
 pub fn tool_doc_symbols_lsp(path: str) -> str
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, Io, Ffi, Out, Console }
 {
     load_and_parse(path);
     let cc = concrete_count();
@@ -1268,9 +1462,11 @@ pub fn tool_doc_symbols_lsp(path: str) -> str
 
 // Transitive caller blast-radius analysis (`axiomc impact <file.ax> <symbol> [--json]`).
 pub fn tool_impact(path: str, symbol: str, json_mode: bool) -> str
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, Io, Ffi, Out, Console }
 {
     load_and_parse(path);
+    State[0].code = 3;
+    check_all();
     let cc = concrete_count();
     let target = find_fn_by_name(symbol);
     if target >= cc {
@@ -1292,10 +1488,9 @@ pub fn tool_impact(path: str, symbol: str, json_mode: bool) -> str
         let mut callee: u64 = 0;
         while callee < cc {
             if depth[callee] < 999 {
-                let cname = tok_text(Fns[callee].name_tok);
                 let mut caller: u64 = 0;
                 while caller < cc {
-                    if depth[caller] > depth[callee] + 1 && fn_calls_target(caller, cname) {
+                    if depth[caller] > depth[callee] + 1 && fn_calls_fi(caller, callee) {
                         depth[caller] = depth[callee] + 1;
                         changed = true;
                     }
@@ -1392,72 +1587,39 @@ pub fn tool_impact(path: str, symbol: str, json_mode: bool) -> str
 }
 
 // AST-anchored verified function body patching (`axiomc patch <file.ax> --fn <name> --body <body> [--write] [--json]`).
+// Delegates to the canonical structural edit engine (`tool_plan_edit`) + VFS overlay verification!
 pub fn tool_patch(path: str, fn_name: str, new_body: str, write_back: bool, json_mode: bool) -> str
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, GraphNodes, Io, Ffi, Out, Console }
 {
-    load_and_parse(path);
-    let cc = concrete_count();
-    let fi = find_fn_by_name(fn_name);
-    if fi >= cc {
+    let mut err_out: Vec<u64> = [0];
+    let mut tfi_out: Vec<u64> = [0];
+    let patched_str = tool_plan_edit(path, "replace_body", fn_name, new_body, mut err_out, mut tfi_out);
+    if err_out[0] != 0 {
+        let emsg = if err_out[0] == 2 {
+            "function not found"
+        } else if err_out[0] == 5 {
+            "unbalanced braces in replacement body (Spec Vault boundary violation)"
+        } else {
+            "could not locate function body"
+        };
         if json_mode {
-            return "{\"status\":\"error\",\"message\":\"function not found\"}\n";
+            let mut eb = StrBuf.with_capacity(128);
+            eb.push_str("{\"status\":\"error\",\"message\":\"");
+            eb.push_str(emsg);
+            eb.push_str("\"}\n");
+            return eb.as_str();
         }
-        return "error: function not found\n";
+        let mut eb = StrBuf.with_capacity(128);
+        eb.push_str("error: ");
+        eb.push_str(emsg);
+        eb.push_str("\n");
+        return eb.as_str();
     }
-    let mi = Fns[fi].module_id;
-    let mod_path = LoadedMods[mi].path;
-    let mod_start = LoadedMods[mi].start;
-    let orig = Io.read_file(mod_path).unwrap_or("");
-    let mut t = if Fns[fi].body != 0 { AstNodes[Fns[fi].body].tok } else { Fns[fi].name_tok };
-    let mut open_pos: u64 = 0;
-    let mut close_pos: u64 = 0;
-    let mut depth: u64 = 0;
-    let mut seen_open = false;
-    while t < Tokens.len() {
-        let k = Tokens[t].kind;
-        if k == 32 {
-            if !seen_open {
-                open_pos = Tokens[t].start - mod_start;
-                seen_open = true;
-            }
-            depth += 1;
-        } else if k == 33 && depth > 0 {
-            depth -= 1;
-            if seen_open && depth == 0 {
-                close_pos = Tokens[t].start + Tokens[t].len - mod_start;
-                break;
-            }
-        }
-        t += 1;
-    }
-    if !seen_open || close_pos <= open_pos || close_pos > orig.len() {
-        if json_mode {
-            return "{\"status\":\"error\",\"message\":\"could not locate function body\"}\n";
-        }
-        return "error: could not locate function body\n";
-    }
-    let mut patched = StrBuf.with_capacity(orig.len() + new_body.len() + 16);
-    patched.push_slice(orig, 0, open_pos);
-    let nb_s = new_body.byte_at_or(0, 0);
-    if nb_s == 123 {
-        patched.push_str(new_body);
-    } else {
-        patched.push_str("{\n    ");
-        patched.push_str(new_body);
-        patched.push_str("\n}");
-    }
-    patched.push_slice(orig, close_pos, orig.len());
-    let patched_str = patched.as_str();
-
-    // Verify patched file before writing (when patching single-file or entry module)
-    let mut tmp_p = StrBuf.with_capacity(64);
-    tmp_p.push_str("/tmp/ax_patch_");
-    tmp_p.push_u64(sys_pid());
-    tmp_p.push_str(".ax");
-    let tp = tmp_p.as_str();
-    let _w = sys_write_file(tp, patched_str);
-    let chk = tool_check_json(tp);
-    sys_remove(tp);
+    let fi = tfi_out[0];
+    let mod_path = LoadedMods[Fns[fi].module_id].path;
+    let op_str = write_single_overlay(mod_path, patched_str);
+    let chk = tool_check_with_overlay(path, op_str);
+    sys_remove(op_str);
     let ok_chk = tool_json_get_str(chk, "status") == "ok";
     let mut written = false;
     if write_back && ok_chk {
@@ -2117,7 +2279,7 @@ fn clause_source_text(clause_nid: u64) -> str
 }
 
 pub fn tool_holes(in_path: str, json_mode: bool) -> str
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, Io, Ffi, Out, Console }
 {
     load_and_parse(in_path);
     State[0].code = 3;
@@ -2430,7 +2592,7 @@ fn sim_fn_eligible(fi: u64, target_fn: str) -> bool
 }
 
 pub fn tool_sim_fuzz(in_path: str, is_fuzz: bool, target_fn: str, seeds: u64, fixed_seed: u64, has_fixed: bool, json_mode: bool) -> str
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, Io, Ffi, Out, Console }
 {
     load_and_parse(in_path);
     State[0].code = 3;
@@ -2822,16 +2984,15 @@ pub fn tool_sim_fuzz(in_path: str, is_fuzz: bool, target_fn: str, seeds: u64, fi
     let h_out = p_out.as_str();
 
     let _w = sys_write_file(h_ax, h.as_str());
-    let mut bcmd = StrBuf.with_capacity(256);
-    bcmd.push_str("\"");
-    bcmd.push_str(sys_exe());
-    bcmd.push_str("\" build \"");
-    bcmd.push_str(h_ax);
-    bcmd.push_str("\" -o \"");
-    bcmd.push_str(h_bin);
-    bcmd.push_str("\" > \"");
-    bcmd.push_str(h_out);
-    bcmd.push_str("\" 2>&1");
+    let mut bcmd = StrBuf.with_capacity(320);
+    bcmd.push_str(sh_quote(sys_exe()));
+    bcmd.push_str(" build ");
+    bcmd.push_str(sh_quote(h_ax));
+    bcmd.push_str(" -o ");
+    bcmd.push_str(sh_quote(h_bin));
+    bcmd.push_str(" > ");
+    bcmd.push_str(sh_quote(h_out));
+    bcmd.push_str(" 2>&1");
     let brc = sys_run(bcmd.as_str());
     if brc != 0 {
         let berr = Io.read_file(h_out).unwrap_or("harness compile failed");
@@ -2850,12 +3011,11 @@ pub fn tool_sim_fuzz(in_path: str, is_fuzz: bool, target_fn: str, seeds: u64, fi
         }
         return eb.as_str();
     }
-    let mut rcmd = StrBuf.with_capacity(160);
-    rcmd.push_str("\"");
-    rcmd.push_str(h_bin);
-    rcmd.push_str("\" > \"");
-    rcmd.push_str(h_out);
-    rcmd.push_str("\" 2>&1");
+    let mut rcmd = StrBuf.with_capacity(220);
+    rcmd.push_str(sh_quote(h_bin));
+    rcmd.push_str(" > ");
+    rcmd.push_str(sh_quote(h_out));
+    rcmd.push_str(" 2>&1");
     let _rrc = sys_run(rcmd.as_str());
     let raw_out = Io.read_file(h_out).unwrap_or("");
     sys_remove(h_ax);
@@ -2956,7 +3116,7 @@ pub fn tool_sim_fuzz(in_path: str, is_fuzz: bool, target_fn: str, seeds: u64, fi
 }
 
 pub fn tool_cluster_sim(in_path: str, num_nodes: u64, seeds: u64, drop_pct: u64, dup_pct: u64, fixed_seed: u64, has_fixed: bool, json_mode: bool) -> str
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, Io, Ffi, Out, Console }
 {
     load_and_parse(in_path);
     State[0].code = 3;
@@ -3205,16 +3365,15 @@ pub fn tool_cluster_sim(in_path: str, num_nodes: u64, seeds: u64, drop_pct: u64,
     let h_out = p_out.as_str();
 
     let _w = sys_write_file(h_ax, h.as_str());
-    let mut bcmd = StrBuf.with_capacity(256);
-    bcmd.push_str("\"");
-    bcmd.push_str(sys_exe());
-    bcmd.push_str("\" build \"");
-    bcmd.push_str(h_ax);
-    bcmd.push_str("\" -o \"");
-    bcmd.push_str(h_bin);
-    bcmd.push_str("\" > \"");
-    bcmd.push_str(h_out);
-    bcmd.push_str("\" 2>&1");
+    let mut bcmd = StrBuf.with_capacity(320);
+    bcmd.push_str(sh_quote(sys_exe()));
+    bcmd.push_str(" build ");
+    bcmd.push_str(sh_quote(h_ax));
+    bcmd.push_str(" -o ");
+    bcmd.push_str(sh_quote(h_bin));
+    bcmd.push_str(" > ");
+    bcmd.push_str(sh_quote(h_out));
+    bcmd.push_str(" 2>&1");
     let brc = sys_run(bcmd.as_str());
     if brc != 0 {
         let berr = Io.read_file(h_out).unwrap_or("cluster-sim build failed");
@@ -3223,12 +3382,11 @@ pub fn tool_cluster_sim(in_path: str, num_nodes: u64, seeds: u64, drop_pct: u64,
         sys_remove(h_out);
         return berr;
     }
-    let mut rcmd = StrBuf.with_capacity(160);
-    rcmd.push_str("\"");
-    rcmd.push_str(h_bin);
-    rcmd.push_str("\" > \"");
-    rcmd.push_str(h_out);
-    rcmd.push_str("\" 2>&1");
+    let mut rcmd = StrBuf.with_capacity(220);
+    rcmd.push_str(sh_quote(h_bin));
+    rcmd.push_str(" > ");
+    rcmd.push_str(sh_quote(h_out));
+    rcmd.push_str(" 2>&1");
     let _rrc = sys_run(rcmd.as_str());
     let raw_out = Io.read_file(h_out).unwrap_or("");
     sys_remove(h_ax);
@@ -3331,7 +3489,7 @@ fn infer_parse_proven(out: str) -> u64 {
 }
 
 pub fn tool_infer_specs(in_path: str, write_back: bool, json_mode: bool) -> str
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, Io, Ffi, Out, Console }
 {
     load_and_parse(in_path);
     State[0].code = 3;
@@ -3343,14 +3501,13 @@ pub fn tool_infer_specs(in_path: str, write_back: bool, json_mode: bool) -> str
     pre_b.push_u64(pid);
     pre_b.push_str(".out");
     let pre_p = pre_b.as_str();
-    let mut pcmd = StrBuf.with_capacity(256);
-    pcmd.push_str("\"");
-    pcmd.push_str(sys_exe());
-    pcmd.push_str("\" --verify-only \"");
-    pcmd.push_str(in_path);
-    pcmd.push_str("\" > \"");
-    pcmd.push_str(pre_p);
-    pcmd.push_str("\" 2>&1");
+    let mut pcmd = StrBuf.with_capacity(320);
+    pcmd.push_str(sh_quote(sys_exe()));
+    pcmd.push_str(" --verify-only ");
+    pcmd.push_str(sh_quote(in_path));
+    pcmd.push_str(" > ");
+    pcmd.push_str(sh_quote(pre_p));
+    pcmd.push_str(" 2>&1");
     let pre_rc = sys_run(pcmd.as_str());
     let mut proven_before: u64 = 0;
     if pre_rc == 0 {
@@ -3529,32 +3686,12 @@ pub fn tool_infer_specs(in_path: str, write_back: bool, json_mode: bool) -> str
     let mut verified = false;
     let mut written = false;
     if ins_pos.len() > 0 {
-        let mut tp_b = StrBuf.with_capacity(64);
-        tp_b.push_str("/tmp/ax_inf_");
-        tp_b.push_u64(pid);
-        tp_b.push_str(".ax");
-        let tp = tp_b.as_str();
-        let mut to_b = StrBuf.with_capacity(64);
-        to_b.push_str("/tmp/ax_inf_");
-        to_b.push_u64(pid);
-        to_b.push_str(".out");
-        let to = to_b.as_str();
-        let _w = sys_write_file(tp, ann_src);
-        let mut vcmd = StrBuf.with_capacity(256);
-        vcmd.push_str("\"");
-        vcmd.push_str(sys_exe());
-        vcmd.push_str("\" --verify-only \"");
-        vcmd.push_str(tp);
-        vcmd.push_str("\" > \"");
-        vcmd.push_str(to);
-        vcmd.push_str("\" 2>&1");
-        let vrc = sys_run(vcmd.as_str());
-        let vout = Io.read_file(to).unwrap_or("");
-        sys_remove(tp);
-        sys_remove(to);
-        if vrc == 0 {
+        let ov_inf = write_single_overlay(in_path, ann_src);
+        let chk_inf = tool_check_with_overlay(in_path, ov_inf);
+        sys_remove(ov_inf);
+        if tool_json_get_str(chk_inf, "status") == "ok" {
             verified = true;
-            proven_after = infer_parse_proven(vout);
+            proven_after = parse_first_u64_after(chk_inf, "\"proven\":");
             if write_back {
                 let _ok = sys_write_file(in_path, ann_src);
                 written = true;
@@ -3634,7 +3771,7 @@ fn comp_matches(label: str, prefix: str) -> bool {
 }
 
 pub fn tool_completions_lsp(path: str, prefix: str, member_mode: bool) -> str
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, Io, Ffi, Out, Console }
 {
     let mut sb = StrBuf.with_capacity(2048);
     sb.push_str("[");
@@ -3729,7 +3866,7 @@ pub fn tool_completions_lsp(path: str, prefix: str, member_mode: bool) -> str
 // ============================================================================
 
 pub fn tool_mir(in_path: str, as_json: bool) -> str
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     load_and_parse(in_path);
     State[0].code = 3;
@@ -3748,7 +3885,7 @@ fn tool_trim_nl(s: str) -> str {
 }
 
 pub fn tool_heal(path: str, write_back: bool, json_mode: bool) -> str
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
 {
     let fix_raw = tool_trim_nl(tool_fix_syntax(path, write_back, true));
     let chk_raw = tool_trim_nl(tool_check_json(path));
@@ -3757,16 +3894,19 @@ pub fn tool_heal(path: str, write_back: bool, json_mode: bool) -> str
 
     let mut sim_raw = "null";
     let mut specs_raw = "null";
+    let mut audit_raw = "null";
     let mut status = "NEEDS_FIX";
     if is_ok {
         status = "VERIFIED";
+        audit_raw = tool_trim_nl(tool_spec_audit(path, "", true));
     } else if is_proof_fail {
         status = "HEAL_SUGGESTED";
         sim_raw = tool_trim_nl(tool_sim_fuzz(path, false, "", 200, 0, false, true));
         specs_raw = tool_trim_nl(tool_infer_specs(path, false, true));
+        audit_raw = tool_trim_nl(tool_spec_audit(path, "", true));
     }
 
-    let mut sb = StrBuf.with_capacity(fix_raw.len() + chk_raw.len() + sim_raw.len() + specs_raw.len() + 256);
+    let mut sb = StrBuf.with_capacity(fix_raw.len() + chk_raw.len() + sim_raw.len() + specs_raw.len() + audit_raw.len() + 320);
     if json_mode {
         sb.push_str("{\"status\":\"");
         sb.push_str(status);
@@ -3774,7 +3914,7 @@ pub fn tool_heal(path: str, write_back: bool, json_mode: bool) -> str
         sb.push_str(tool_json_escape(path));
         sb.push_str("\",\"written\":");
         sb.push_str(if write_back { "true" } else { "false" });
-        sb.push_str(",\"syntax_fix\":");
+        sb.push_str(",\"spec_locked\":true,\"spec_policy\":\"Fix implementation to satisfy locked SpecHash; use axiom_propose_spec for explicit human-audited contract changes.\",\"syntax_fix\":");
         sb.push_str(fix_raw);
         sb.push_str(",\"check\":");
         sb.push_str(chk_raw);
@@ -3782,19 +3922,21 @@ pub fn tool_heal(path: str, write_back: bool, json_mode: bool) -> str
         sb.push_str(sim_raw);
         sb.push_str(",\"suggested_specs\":");
         sb.push_str(specs_raw);
+        sb.push_str(",\"spec_audit\":");
+        sb.push_str(audit_raw);
         sb.push_str("}\n");
     } else {
         sb.push_str("Axiom Heal [");
         sb.push_str(status);
-        sb.push_str("]: ");
+        sb.push_str("] (spec_locked=true): ");
         sb.push_str(path);
         sb.push_str("\n  check: ");
         sb.push_str(chk_raw);
         if is_proof_fail {
             sb.push_str("\n  counterexamples: ");
             sb.push_str(sim_raw);
-            sb.push_str("\n  suggested_specs: ");
-            sb.push_str(specs_raw);
+            sb.push_str("\n  spec_audit: ");
+            sb.push_str(audit_raw);
         }
         sb.push_str("\n");
     }
@@ -3802,11 +3944,941 @@ pub fn tool_heal(path: str, write_back: bool, json_mode: bool) -> str
 }
 
 // ============================================================================
-// 9. MCP STDIO SERVER (`axiomc mcp` — 19 Pure-Axiom JSON-RPC 2.0 Tools)
+// 8c. DUAL-HASH SEMANTIC GRAPH (`axiom graph`) & SPEC-FIRST AUDIT (`axiom audit`)
 // ============================================================================
 
-pub fn tool_mcp_serve()
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, Io, Ffi, Out, Console }
+pub fn tool_graph(path: str, write_store: bool, json_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, Io, Ffi, Out, Console }
+{
+    cache_init(true);
+    load_and_parse(path);
+    State[0].code = 3;
+    check_all();
+    let mut has_any_hole = false;
+    let mut hnid: u64 = 1;
+    while hnid < AstNodes.len() {
+        if AstNodes[hnid].kind == 283 {
+            has_any_hole = true;
+            break;
+        }
+        hnid += 1;
+    }
+    graph_build_all(false);
+    if !has_any_hole {
+        // Record proven status from Spec-Addressed proof cache if already proven.
+        let mut fi: u64 = 0;
+        while fi < GraphNodes.len() {
+            if Fns[fi].ens_head != 0 && graph_proof_cache_hit(fi) {
+                graph_refresh_witness(fi, "PROVEN");
+            }
+            fi += 1;
+        }
+    }
+    if write_store {
+        graph_persist_store();
+    }
+    if json_mode {
+        return graph_dump_json(path);
+    }
+    graph_dump_text(path)
+}
+
+pub fn tool_audit_diff(old_path: str, new_path: str, json_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, AuditSnap, AuditDiff, Io, Ffi, Out, Console }
+{
+    cache_init(true);
+    load_and_parse(old_path);
+    State[0].code = 3;
+    check_all();
+    graph_build_all(false);
+    AuditSnap.clear();
+    AuditDiff.clear();
+    let mut i: u64 = 0;
+    while i < GraphNodes.len() {
+        if GraphNodes[i].symbol.len() > 0 {
+            let _s = AuditSnap.insert(GraphNodes[i].symbol, GraphNodes[i].spec_hash, GraphNodes[i].impl_hash);
+        }
+        i += 1;
+    }
+
+    load_and_parse(new_path);
+    State[0].code = 3;
+    check_all();
+    graph_build_all(false);
+
+    let mut ni: u64 = 0;
+    while ni < GraphNodes.len() {
+        let sym = GraphNodes[ni].symbol;
+        if sym.len() == 0 {
+            ni += 1;
+            continue;
+        }
+        let nsh = GraphNodes[ni].spec_hash;
+        let nih = GraphNodes[ni].impl_hash;
+        let mut found = false;
+        let mut oi: u64 = 0;
+        while oi < AuditSnap.len() {
+            if AuditSnap[oi].symbol == sym {
+                found = true;
+                if AuditSnap[oi].spec_hash != nsh {
+                    let _d1 = AuditDiff.insert(1, sym);
+                } else if AuditSnap[oi].impl_hash != nih {
+                    let _d2 = AuditDiff.insert(2, sym);
+                } else {
+                    let _d3 = AuditDiff.insert(3, sym);
+                }
+                break;
+            }
+            oi += 1;
+        }
+        if !found {
+            let _d4 = AuditDiff.insert(4, sym);
+        }
+        ni += 1;
+    }
+
+    let mut oi2: u64 = 0;
+    while oi2 < AuditSnap.len() {
+        let osym = AuditSnap[oi2].symbol;
+        let mut still_here = false;
+        let mut nj: u64 = 0;
+        while nj < GraphNodes.len() {
+            if GraphNodes[nj].symbol == osym {
+                still_here = true;
+                break;
+            }
+            nj += 1;
+        }
+        if !still_here {
+            let _d5 = AuditDiff.insert(5, osym);
+        }
+        oi2 += 1;
+    }
+
+    let sc_cnt = graph_count_audit_bucket(1);
+    let io_cnt = graph_count_audit_bucket(2);
+    let uc_cnt = graph_count_audit_bucket(3);
+    let ad_cnt = graph_count_audit_bucket(4);
+    let rm_cnt = graph_count_audit_bucket(5);
+    let review_required = sc_cnt > 0 || ad_cnt > 0 || rm_cnt > 0;
+
+    Out.reset();
+    if json_mode {
+        Out.str("{\"schema\":\"axiom.audit.v1\",\"old\":\"");
+        Out.str(json_escape(old_path));
+        Out.str("\",\"new\":\"");
+        Out.str(json_escape(new_path));
+        Out.str("\",\"human_spec_review_required\":");
+        if review_required { Out.str("true"); } else { Out.str("false"); }
+        Out.str(",\"upstream_reprove_needed\":");
+        Out.u64(sc_cnt);
+        Out.str(",\"spec_changed\":");
+        graph_emit_audit_bucket(1);
+        Out.str(",\"impl_only_changed\":");
+        graph_emit_audit_bucket(2);
+        Out.str(",\"unchanged\":");
+        graph_emit_audit_bucket(3);
+        Out.str(",\"added\":");
+        graph_emit_audit_bucket(4);
+        Out.str(",\"removed\":");
+        graph_emit_audit_bucket(5);
+        Out.str("}\n");
+    } else {
+        Out.str("=== Axiom Spec-First Audit Diff ===\n");
+        Out.str("  human_spec_review_required: ");
+        if review_required { Out.str("YES\n"); } else { Out.str("NO (all SpecHashes unchanged!)\n"); }
+        Out.str("  spec_changed: "); Out.u64(sc_cnt); Out.str("\n");
+        Out.str("  impl_only_changed: "); Out.u64(io_cnt); Out.str("\n");
+        Out.str("  unchanged: "); Out.u64(uc_cnt); Out.str("\n");
+        Out.str("  added: "); Out.u64(ad_cnt); Out.str("\n");
+        Out.str("  removed: "); Out.u64(rm_cnt); Out.str("\n");
+    }
+    Out.snapshot()
+}
+
+// ============================================================================
+// 8d. ANTI-SPEC-HACKING (`axiom spec-audit`), HOLE CAPSULE (`axiom capsule`),
+//     VERIFIED SPEC-LOCKED APPLY (`axiom apply`), & SPEC PROPOSALS
+// ============================================================================
+
+pub fn tool_spec_audit(path: str, target_fn: str, json_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
+{
+    load_and_parse(path);
+    State[0].code = 3;
+    check_all();
+    graph_build_all(false);
+    spec_audit_run(path, target_fn, json_mode)
+}
+
+fn cap_strip_qmark(s: str) -> str {
+    if s.len() > 0 && s.byte_at_or(0, 0) == 63 {
+        return s.slice(1, s.len());
+    }
+    s
+}
+
+// Contract-only, token-budgeted Hole/Symbol Capsule (`axiom capsule`).
+// Gives the Agent ONLY the focus body + hole context + callee `SpecNode`s (ZERO callee bodies!).
+pub fn tool_capsule(path: str, target: str, budget_tokens: u64, json_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
+{
+    load_and_parse(path);
+    State[0].code = 3;
+    check_all();
+    graph_build_all(false);
+    let cc = concrete_count();
+    let clean_t = cap_strip_qmark(target);
+
+    // 1. Resolve focus function by symbol name OR by typed hole `?name`.
+    let mut focus_fi = find_fn_by_name(clean_t);
+    let mut matched_hole_nid: u64 = 0;
+    if focus_fi >= cc {
+        let mut hnid: u64 = 1;
+        while hnid < AstNodes.len() {
+            if AstNodes[hnid].kind == 283 {
+                let mut hid = "_";
+                if AstNodes[hnid].a != 0 { hid = tok_text(AstNodes[hnid].a); }
+                if clean_t.len() == 0 || clean_t == "_" || hid == clean_t {
+                    focus_fi = AstNodes[hnid].c;
+                    matched_hole_nid = hnid;
+                    break;
+                }
+            }
+            hnid += 1;
+        }
+    }
+    if focus_fi >= cc {
+        return "{\"schema\":\"axiom.capsule.v1\",\"error\":\"target symbol or typed hole not found\"}\n";
+    }
+
+    let focus_name = tok_text(Fns[focus_fi].name_tok);
+    let focus_file = LoadedMods[Fns[focus_fi].module_id].path;
+    let focus_src = fn_source_slice(focus_fi);
+    let focus_sig = fn_sig_str(focus_fi);
+
+    // 2. Collect transitive callees via resolved AST call nodes (`kind == 4`), NOT fragile text grep.
+    let mut dep_mark: Vec<u64> = [];
+    let mut di: u64 = 0;
+    while di < cc { dep_mark.push(0); di += 1; }
+    dep_mark[focus_fi] = 1;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut fi: u64 = 0;
+        while fi < cc {
+            if dep_mark[fi] == 1 {
+                let mut nid = Fns[fi].first_node;
+                while nid < Fns[fi].last_node {
+                    let nk = AstNodes[nid].kind;
+                    if (nk == 4 || (nk == 7 && AstNodes[nid].d == 4)) && AstNodes[nid].e < cc {
+                        let ce = AstNodes[nid].e;
+                        if dep_mark[ce] == 0 {
+                            dep_mark[ce] = 1;
+                            changed = true;
+                        }
+                    }
+                    nid += 1;
+                }
+            }
+            fi += 1;
+        }
+    }
+
+    // 3. Collect direct callers via resolved AST call nodes.
+    let mut caller_mark: Vec<u64> = [];
+    di = 0;
+    while di < cc { caller_mark.push(0); di += 1; }
+    let mut cfi: u64 = 0;
+    while cfi < cc {
+        if cfi != focus_fi {
+            let mut nid = Fns[cfi].first_node;
+            while nid < Fns[cfi].last_node {
+                let nk = AstNodes[nid].kind;
+                if (nk == 4 || (nk == 7 && AstNodes[nid].d == 4)) && AstNodes[nid].e == focus_fi {
+                    caller_mark[cfi] = 1;
+                    break;
+                }
+                nid += 1;
+            }
+        }
+        cfi += 1;
+    }
+
+    // 4. Run anti-spec-hacking audit on focus function while GraphNodes & AST are live.
+    let audit_json = tool_trim_nl(spec_audit_run(path, focus_name, true));
+
+    let max_bytes = if budget_tokens > 0 { budget_tokens * 4 } else { 16000 };
+    let mut sb = StrBuf.with_capacity(4096);
+    sb.push_str("{\"schema\":\"axiom.capsule.v1\",\"target\":\"");
+    sb.push_str(json_escape(target));
+    sb.push_str("\",\"budget_tokens\":");
+    sb.push_u64(if budget_tokens > 0 { budget_tokens } else { 4000 });
+    sb.push_str(",\"focus\":{\"symbol\":\"");
+    sb.push_str(json_escape(focus_name));
+    sb.push_str("\",\"file\":\"");
+    sb.push_str(json_escape(focus_file));
+    sb.push_str("\",\"line\":");
+    sb.push_u64(fn_line_of(focus_fi));
+    sb.push_str(",\"spec_hash\":\"");
+    sb.push_str(graph_spec_hash(focus_fi));
+    sb.push_str("\",\"impl_hash\":\"");
+    sb.push_str(graph_impl_hash(focus_fi));
+    sb.push_str("\",\"witness_hash\":\"");
+    sb.push_str(graph_witness_hash(focus_fi));
+    sb.push_str("\",\"signature\":\"");
+    sb.push_str(json_escape(focus_sig));
+    sb.push_str("\",\"uses\":[");
+    let mut ucur = Fns[focus_fi].uses_head;
+    let mut uf = true;
+    while ucur != 0 && ucur < ListItems.len() {
+        if !uf { sb.push_str(","); }
+        uf = false;
+        sb.push_str("\""); sb.push_str(json_escape(tok_text(ListItems[ucur].node_id))); sb.push_str("\"");
+        ucur = ListItems[ucur].next;
+    }
+    sb.push_str("],\"requires\":[");
+    let mut rcur = Fns[focus_fi].req_head;
+    let mut rf = true;
+    while rcur != 0 && rcur < ListItems.len() {
+        if !rf { sb.push_str(","); }
+        rf = false;
+        sb.push_str("\""); sb.push_str(json_escape(clause_source_text(ListItems[rcur].node_id))); sb.push_str("\"");
+        rcur = ListItems[rcur].next;
+    }
+    sb.push_str("],\"ensures\":[");
+    let mut ecur = Fns[focus_fi].ens_head;
+    let mut ef = true;
+    while ecur != 0 && ecur < ListItems.len() {
+        if !ef { sb.push_str(","); }
+        ef = false;
+        sb.push_str("\""); sb.push_str(json_escape(clause_source_text(ListItems[ecur].node_id))); sb.push_str("\"");
+        ecur = ListItems[ecur].next;
+    }
+    sb.push_str("],\"source\":\"");
+    sb.push_str(json_escape(focus_src));
+    sb.push_str("\"},\"holes\":[");
+
+    let mut hcnt: u64 = 0;
+    let mut nid = Fns[focus_fi].first_node;
+    while nid < Fns[focus_fi].last_node {
+        if AstNodes[nid].kind == 283 {
+            if hcnt > 0 { sb.push_str(","); }
+            let mut hid = "_";
+            if AstNodes[nid].a != 0 { hid = tok_text(AstNodes[nid].a); }
+            let lc = tok_line_col_packed(AstNodes[nid].tok);
+            sb.push_str("{\"id\":\"");
+            sb.push_str(json_escape(hid));
+            sb.push_str("\",\"matched\":");
+            if nid == matched_hole_nid { sb.push_str("true"); } else { sb.push_str("false"); }
+            sb.push_str(",\"line\":");
+            sb.push_u64(lc / 1000000);
+            sb.push_str(",\"col\":");
+            sb.push_u64(lc % 1000000);
+            sb.push_str(",\"expected_type\":\"");
+            sb.push_str(json_escape(type_name(AstNodes[nid].ty)));
+            sb.push_str("\",\"in_scope\":[");
+            let mut scur = AstNodes[nid].b;
+            let mut sf = true;
+            while scur != 0 {
+                let sy = ListItems[scur].node_id;
+                if !sf { sb.push_str(","); }
+                sf = false;
+                let mut ms = "let";
+                if SymTab[sy].slot < Fns[focus_fi].param_count { ms = "param"; }
+                else if SymTab[sy].is_mut != 0 { ms = "let mut"; }
+                sb.push_str("{\"name\":\"");
+                sb.push_str(json_escape(tok_text(SymTab[sy].name_tok)));
+                sb.push_str("\",\"mode\":\"");
+                sb.push_str(ms);
+                sb.push_str("\",\"type\":\"");
+                sb.push_str(json_escape(type_name(SymTab[sy].ty)));
+                sb.push_str("\"}");
+                scur = ListItems[scur].next;
+            }
+            sb.push_str("]}");
+            hcnt += 1;
+        }
+        nid += 1;
+    }
+
+    // Emit CONTRACT-ONLY dependency SpecNodes (NO callee bodies -> huge token savings!).
+    sb.push_str("],\"dep_specs\":[");
+    let mut df = true;
+    let mut truncated = false;
+    let mut dfi: u64 = 0;
+    while dfi < cc {
+        if dep_mark[dfi] == 1 && dfi != focus_fi {
+            if sb.len() + 256 > max_bytes {
+                truncated = true;
+                break;
+            }
+            if !df { sb.push_str(","); }
+            df = false;
+            sb.push_str("{\"symbol\":\"");
+            sb.push_str(json_escape(tok_text(Fns[dfi].name_tok)));
+            sb.push_str("\",\"file\":\"");
+            sb.push_str(json_escape(LoadedMods[Fns[dfi].module_id].path));
+            sb.push_str("\",\"spec_hash\":\"");
+            sb.push_str(graph_spec_hash(dfi));
+            sb.push_str("\",\"signature\":\"");
+            sb.push_str(json_escape(fn_sig_str(dfi)));
+            sb.push_str("\",\"requires\":[");
+            let mut drc = Fns[dfi].req_head;
+            let mut drf = true;
+            while drc != 0 && drc < ListItems.len() {
+                if !drf { sb.push_str(","); }
+                drf = false;
+                sb.push_str("\""); sb.push_str(json_escape(clause_source_text(ListItems[drc].node_id))); sb.push_str("\"");
+                drc = ListItems[drc].next;
+            }
+            sb.push_str("],\"ensures\":[");
+            let mut dec = Fns[dfi].ens_head;
+            let mut def = true;
+            while dec != 0 && dec < ListItems.len() {
+                if !def { sb.push_str(","); }
+                def = false;
+                sb.push_str("\""); sb.push_str(json_escape(clause_source_text(ListItems[dec].node_id))); sb.push_str("\"");
+                dec = ListItems[dec].next;
+            }
+            sb.push_str("]}");
+        }
+        dfi += 1;
+    }
+
+    sb.push_str("],\"callers\":[");
+    let mut cf = true;
+    cfi = 0;
+    while cfi < cc {
+        if caller_mark[cfi] == 1 {
+            if !cf { sb.push_str(","); }
+            cf = false;
+            sb.push_str("{\"symbol\":\"");
+            sb.push_str(json_escape(tok_text(Fns[cfi].name_tok)));
+            sb.push_str("\",\"spec_hash\":\"");
+            sb.push_str(graph_spec_hash(cfi));
+            sb.push_str("\"}");
+        }
+        cfi += 1;
+    }
+    sb.push_str("],\"truncated\":");
+    if truncated { sb.push_str("true"); } else { sb.push_str("false"); }
+    sb.push_str(",\"estimated_tokens\":");
+    sb.push_u64((sb.len() + audit_json.len()) / 4 + 1);
+    sb.push_str(",\"spec_audit\":");
+    sb.push_str(audit_json);
+    sb.push_str("}\n");
+
+    if json_mode {
+        return sb.as_str();
+    }
+    sb.as_str()
+}
+
+// Helper: write a single-file VFS overlay manifest for crash-isolated multi-file verification.
+pub fn write_single_overlay(mod_path: str, content: str) -> str
+    uses { Ffi }
+{
+    let mut ov_p = StrBuf.with_capacity(64);
+    ov_p.push_str("/tmp/ax_ov_");
+    ov_p.push_u64(sys_pid());
+    ov_p.push_str(".ov");
+    let op_str = ov_p.as_str();
+    let mut ov_buf = StrBuf.with_capacity(mod_path.len() + content.len() + 32);
+    ov_buf.push_u64(mod_path.len());
+    ov_buf.push_str(":");
+    ov_buf.push_str(mod_path);
+    ov_buf.push_str("\n");
+    ov_buf.push_u64(content.len());
+    ov_buf.push_str(":");
+    ov_buf.push_str(content);
+    ov_buf.push_str("\n");
+    let _w = sys_write_file(op_str, ov_buf.as_str());
+    op_str
+}
+
+// Helper: write the full active `VfsOverlay` table to a manifest file.
+pub fn write_vfs_overlay_manifest() -> str
+    uses { VfsOverlay, Ffi }
+{
+    let mut ov_p = StrBuf.with_capacity(64);
+    ov_p.push_str("/tmp/ax_vfs_");
+    ov_p.push_u64(sys_pid());
+    ov_p.push_str(".ov");
+    let op_str = ov_p.as_str();
+    let mut total: u64 = 64;
+    let mut i: u64 = 0;
+    while i < VfsOverlay.len() {
+        total += VfsOverlay[i].path.len() + VfsOverlay[i].content.len() + 32;
+        i += 1;
+    }
+    let mut buf = StrBuf.with_capacity(total);
+    i = 0;
+    while i < VfsOverlay.len() {
+        buf.push_u64(VfsOverlay[i].path.len());
+        buf.push_str(":");
+        buf.push_str(VfsOverlay[i].path);
+        buf.push_str("\n");
+        buf.push_u64(VfsOverlay[i].content.len());
+        buf.push_str(":");
+        buf.push_str(VfsOverlay[i].content);
+        buf.push_str("\n");
+        i += 1;
+    }
+    let _w = sys_write_file(op_str, buf.as_str());
+    op_str
+}
+
+// Lexically checks that a code payload NEVER escapes its enclosing body block
+// (ignoring strings & comments): rejects any unmatched `}` (negative depth) or
+// trailing code after closing a `replace_body`'s outer `{ ... }` block.
+// Ordinary truncated syntax (e.g. unclosed `{`) is allowed through to the parser
+// so it produces `PARSE_ERROR` rather than a false-positive `SPEC_MUTATION_FORBIDDEN`.
+fn edit_braces_safe(code: str, expect_single_outer_block: bool) -> bool {
+    let n = code.len();
+    let mut depth: u64 = 0;
+    let mut closed_outer = false;
+    let mut i: u64 = 0;
+    while i < n {
+        let b = code.byte_at_or(i, 0);
+        // Line comment `//`
+        if b == 47 && i + 1 < n && code.byte_at_or(i + 1, 0) == 47 {
+            i += 2;
+            while i < n && code.byte_at_or(i, 0) != 10 { i += 1; }
+            continue;
+        }
+        // Block comment `/* ... */`
+        if b == 47 && i + 1 < n && code.byte_at_or(i + 1, 0) == 42 {
+            i += 2;
+            while i + 1 < n && !(code.byte_at_or(i, 0) == 42 && code.byte_at_or(i + 1, 0) == 47) { i += 1; }
+            if i + 1 < n { i += 2; } else { i = n; }
+            continue;
+        }
+        // String literal `"..."`
+        if b == 34 {
+            i += 1;
+            while i < n {
+                let c = code.byte_at_or(i, 0);
+                if c == 92 && i + 1 < n { i += 2; continue; }
+                if c == 34 { i += 1; break; }
+                i += 1;
+            }
+            continue;
+        }
+        if closed_outer {
+            if b != 32 && b != 9 && b != 10 && b != 13 {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == 123 {
+            depth += 1;
+        } else if b == 125 {
+            if depth == 0 {
+                return false;
+            }
+            depth -= 1;
+            if expect_single_outer_block && depth == 0 {
+                closed_outer = true;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+// Canonical structural edit planner shared by `tool_patch`, `tool_apply`, and `boot_session.ax`.
+// Evaluates against the currently-active `VfsOverlay` (or disk).
+// `err_out[0]`: 0=ok, 1=HOLE_NOT_FOUND, 2=SYMBOL_NOT_FOUND, 3=SPAN_ERROR,
+//               4=UNKNOWN_OP, 5=SPEC_MUTATION_FORBIDDEN (brace boundary escape).
+pub fn tool_plan_edit(
+    entry_path: str, op: str, target: str, code: str,
+    mut err_out: Vec<u64>, mut tfi_out: Vec<u64>
+) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, GraphNodes, Io, Ffi, Out, Console }
+{
+    load_and_parse(entry_path);
+    State[0].code = 3;
+    check_all();
+    graph_build_all(false);
+    let cc = concrete_count();
+
+    if op == "fill_hole" {
+        if !edit_braces_safe(code, false) {
+            err_out[0] = 5;
+            return "";
+        }
+        let want = cap_strip_qmark(target);
+        let mut hnid: u64 = 1;
+        let mut found_h: u64 = 0;
+        while hnid < AstNodes.len() {
+            if AstNodes[hnid].kind == 283 {
+                let mut hid = "_";
+                if AstNodes[hnid].a != 0 { hid = tok_text(AstNodes[hnid].a); }
+                if want.len() == 0 || want == "_" || hid == want {
+                    found_h = hnid;
+                    break;
+                }
+            }
+            hnid += 1;
+        }
+        if found_h == 0 {
+            err_out[0] = 1;
+            return "";
+        }
+        let fi = AstNodes[found_h].c;
+        tfi_out[0] = fi;
+        let mi = Fns[fi].module_id;
+        let mod_path = LoadedMods[mi].path;
+        let mod_start = LoadedMods[mi].start;
+        let ov_cur = vfs_lookup(mod_path);
+        let orig = if ov_cur.is_some() { ov_cur.unwrap_or("") } else { Io.read_file(mod_path).unwrap_or("") };
+        let qtok = AstNodes[found_h].tok;
+        let ntok = AstNodes[found_h].a;
+        let hs = Tokens[qtok].start - mod_start;
+        let he = if ntok != 0 {
+            Tokens[ntok].start + Tokens[ntok].len - mod_start
+        } else {
+            Tokens[qtok].start + Tokens[qtok].len - mod_start
+        };
+        if he <= hs || he > orig.len() {
+            err_out[0] = 3;
+            return "";
+        }
+        let mut psb = StrBuf.with_capacity(orig.len() + code.len() + 8);
+        psb.push_slice(orig, 0, hs);
+        psb.push_str(code);
+        psb.push_slice(orig, he, orig.len());
+        return psb.as_str();
+    }
+
+    if op == "replace_body" {
+        let trimmed = bt_trim(code);
+        let starts_brace = trimmed.len() > 0 && trimmed.byte_at_or(0, 0) == 123;
+        if !edit_braces_safe(trimmed, starts_brace) {
+            err_out[0] = 5;
+            return "";
+        }
+        let fi = find_fn_by_name(target);
+        if fi >= cc {
+            err_out[0] = 2;
+            return "";
+        }
+        tfi_out[0] = fi;
+        let mi = Fns[fi].module_id;
+        let mod_path = LoadedMods[mi].path;
+        let mod_start = LoadedMods[mi].start;
+        let ov_cur = vfs_lookup(mod_path);
+        let orig = if ov_cur.is_some() { ov_cur.unwrap_or("") } else { Io.read_file(mod_path).unwrap_or("") };
+        let mut t = if Fns[fi].body != 0 { AstNodes[Fns[fi].body].tok } else { Fns[fi].name_tok };
+        let mut open_pos: u64 = 0;
+        let mut close_pos: u64 = 0;
+        let mut depth: u64 = 0;
+        let mut seen_open = false;
+        while t < Tokens.len() {
+            let k = Tokens[t].kind;
+            if k == 32 {
+                if !seen_open { open_pos = Tokens[t].start - mod_start; seen_open = true; }
+                depth += 1;
+            } else if k == 33 && depth > 0 {
+                depth -= 1;
+                if seen_open && depth == 0 {
+                    close_pos = Tokens[t].start + Tokens[t].len - mod_start;
+                    break;
+                }
+            }
+            t += 1;
+        }
+        if !seen_open || close_pos <= open_pos || close_pos > orig.len() {
+            err_out[0] = 3;
+            return "";
+        }
+        let mut psb = StrBuf.with_capacity(orig.len() + trimmed.len() + 16);
+        psb.push_slice(orig, 0, open_pos);
+        if starts_brace {
+            psb.push_str(trimmed);
+        } else {
+            psb.push_str("{\n    ");
+            psb.push_str(trimmed);
+            psb.push_str("\n}");
+        }
+        psb.push_slice(orig, close_pos, orig.len());
+        return psb.as_str();
+    }
+
+    if op == "add_fn" {
+        tfi_out[0] = 0;
+        let ov_cur = vfs_lookup(entry_path);
+        let orig = if ov_cur.is_some() { ov_cur.unwrap_or("") } else { Io.read_file(entry_path).unwrap_or("") };
+        let mut psb = StrBuf.with_capacity(orig.len() + code.len() + 8);
+        psb.push_str(orig);
+        psb.push_str("\n");
+        psb.push_str(code);
+        psb.push_str("\n");
+        return psb.as_str();
+    }
+
+    err_out[0] = 4;
+    ""
+}
+
+// Atomic, Spec-Vault-locked apply primitive (`axiom apply`):
+//   - op = "fill_hole"    : replaces ONLY `?target` in place (zero whole-body rewrite!)
+//   - op = "replace_body" : replaces `{ ... }` of function `target`
+//   - op = "add_fn"       : appends a new function declaration to the entry module
+// Verifies the entire multi-file workspace via VFS overlay; hard-rejects unauthorized
+// `SpecHash` mutations (`SPEC_MUTATION_FORBIDDEN`) unless `allow_spec_change` is true.
+pub fn tool_apply(path: str, op: str, target: str, code: str, allow_spec_change: bool, write_back: bool, json_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
+{
+    let mut err_out: Vec<u64> = [0];
+    let mut tfi_out: Vec<u64> = [0];
+    let patched_str = tool_plan_edit(path, op, target, code, mut err_out, mut tfi_out);
+    if err_out[0] != 0 {
+        if err_out[0] == 5 {
+            return "{\"status\":\"rejected\",\"code\":\"SPEC_MUTATION_FORBIDDEN\",\"message\":\"unbalanced braces cannot escape function body boundary\",\"written\":false,\"hint\":\"Spec Vault blocked boundary escape. Use axiom_propose_spec for contract changes.\"}\n";
+        }
+        let ecode = if err_out[0] == 1 { "HOLE_NOT_FOUND" } else if err_out[0] == 2 { "SYMBOL_NOT_FOUND" } else if err_out[0] == 3 { "SPAN_ERROR" } else { "UNKNOWN_OP" };
+        let mut eb = StrBuf.with_capacity(160);
+        eb.push_str("{\"status\":\"error\",\"code\":\"");
+        eb.push_str(ecode);
+        eb.push_str("\",\"written\":false}\n");
+        return eb.as_str();
+    }
+
+    let target_fi = tfi_out[0];
+    let mut mod_path = path;
+    let mut target_fn_name = target;
+    let mut old_spec_hash = "";
+    let mut old_impl_hash = "";
+    if op != "add_fn" && target_fi < Fns.len() {
+        mod_path = LoadedMods[Fns[target_fi].module_id].path;
+        target_fn_name = tok_text(Fns[target_fi].name_tok);
+        old_spec_hash = graph_spec_hash(target_fi);
+        old_impl_hash = graph_impl_hash(target_fi);
+    }
+
+    // 1. Crash-isolated multi-file verification via VFS overlay (zero /tmp import breakage!).
+    let ov_file = write_single_overlay(mod_path, patched_str);
+    let chk = tool_check_with_overlay(path, ov_file);
+    let exit_code = parse_first_u64_after(chk, "\"exit_code\":");
+    let ok_chk = tool_json_get_str(chk, "status") == "ok";
+    let diag_code = tool_json_get_str(chk, "code");
+    let proof_hits = parse_first_u64_after(chk, "\"proof_cache_hits\":");
+    let type_ok = ok_chk || exit_code == 5 || diag_code == "TYPED_HOLE";
+
+    // 2. Spec Vault enforcement: verify new SpecHash matches old SpecHash whenever type_ok!
+    let mut new_spec_hash = old_spec_hash;
+    let mut new_impl_hash = old_impl_hash;
+    let mut spec_preserved = true;
+    let mut spec_blocked = false;
+    if type_ok && (op == "fill_hole" || op == "replace_body") {
+        vfs_clear();
+        vfs_put(mod_path, patched_str);
+        load_and_parse(path);
+        State[0].code = 3;
+        check_all();
+        graph_build_all(false);
+        let nfi = find_fn_by_name(target_fn_name);
+        if nfi < concrete_count() {
+            new_spec_hash = graph_spec_hash(nfi);
+            new_impl_hash = graph_impl_hash(nfi);
+            if old_spec_hash.len() > 0 && new_spec_hash != old_spec_hash {
+                spec_preserved = false;
+                if !allow_spec_change {
+                    spec_blocked = true;
+                }
+            }
+        }
+        vfs_clear();
+    }
+    sys_remove(ov_file);
+
+    let mut written = false;
+    if write_back && ok_chk && !spec_blocked {
+        written = sys_write_file(mod_path, patched_str);
+    }
+
+    let mut sb = StrBuf.with_capacity(chk.len() + 512);
+    if spec_blocked {
+        sb.push_str("{\"status\":\"rejected\",\"code\":\"SPEC_MUTATION_FORBIDDEN\",\"op\":\"");
+        sb.push_str(json_escape(op));
+        sb.push_str("\",\"fn\":\"");
+        sb.push_str(json_escape(target_fn_name));
+        sb.push_str("\",\"old_spec_hash\":\"");
+        sb.push_str(old_spec_hash);
+        sb.push_str("\",\"new_spec_hash\":\"");
+        sb.push_str(new_spec_hash);
+        sb.push_str("\",\"written\":false,\"hint\":\"Spec Vault blocked unauthorized contract change. Use axiom_propose_spec for human-audited Spec updates.\"}\n");
+        return sb.as_str();
+    }
+
+    sb.push_str("{\"status\":\"");
+    if ok_chk { sb.push_str("ok"); } else { sb.push_str("rejected"); }
+    sb.push_str("\",\"op\":\"");
+    sb.push_str(json_escape(op));
+    sb.push_str("\",\"file\":\"");
+    sb.push_str(json_escape(mod_path));
+    sb.push_str("\",\"fn\":\"");
+    sb.push_str(json_escape(target_fn_name));
+    sb.push_str("\",\"verified\":");
+    if ok_chk { sb.push_str("true"); } else { sb.push_str("false"); }
+    sb.push_str(",\"written\":");
+    if written { sb.push_str("true"); } else { sb.push_str("false"); }
+    sb.push_str(",\"spec_hash_preserved\":");
+    if spec_preserved { sb.push_str("true"); } else { sb.push_str("false"); }
+    sb.push_str(",\"spec_hash\":\"");
+    sb.push_str(new_spec_hash);
+    sb.push_str("\",\"old_impl_hash\":\"");
+    sb.push_str(old_impl_hash);
+    sb.push_str("\",\"new_impl_hash\":\"");
+    sb.push_str(new_impl_hash);
+    sb.push_str("\",\"proof_cache_hits\":");
+    sb.push_u64(proof_hits);
+    sb.push_str(",\"check\":");
+    sb.push_str(tool_trim_nl(chk));
+    sb.push_str("}\n");
+    if json_mode {
+        return sb.as_str();
+    }
+    sb.as_str()
+}
+
+// Isolated Spec Proposal channel (`axiom_propose_spec`):
+// NEVER silently writes to disk; computes old vs new SpecHash, impacted callers,
+// and runs anti-spec-hacking distinguishing-trace checks on the proposed spec!
+// Works identically on disk files AND inside multi-file VFS session drafts!
+pub fn tool_propose_spec(path: str, fn_name: str, new_fn_code: str) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
+{
+    load_and_parse(path);
+    State[0].code = 3;
+    check_all();
+    graph_build_all(false);
+    let cc = concrete_count();
+    let fi = find_fn_by_name(fn_name);
+    if fi >= cc {
+        return "{\"status\":\"error\",\"code\":\"SYMBOL_NOT_FOUND\",\"message\":\"function not found\"}\n";
+    }
+    let old_sh = graph_spec_hash(fi);
+    let mi = Fns[fi].module_id;
+    let mod_path = LoadedMods[mi].path;
+    let mod_start = LoadedMods[mi].start;
+    let ov_cur = vfs_lookup(mod_path);
+    let orig = if ov_cur.is_some() { ov_cur.unwrap_or("") } else { Io.read_file(mod_path).unwrap_or("") };
+
+    // Collect direct callers via resolved AST call edges (blast radius of SpecHash change).
+    let mut callers_sb = StrBuf.with_capacity(256);
+    callers_sb.push_str("[");
+    let mut cf = true;
+    let mut cfi: u64 = 0;
+    while cfi < cc {
+        if cfi != fi && fn_calls_fi(cfi, fi) {
+            if !cf { callers_sb.push_str(","); }
+            cf = false;
+            callers_sb.push_str("\"");
+            callers_sb.push_str(json_escape(tok_text(Fns[cfi].name_tok)));
+            callers_sb.push_str("\"");
+        }
+        cfi += 1;
+    }
+    callers_sb.push_str("]");
+
+    // Replace entire function declaration span in memory to evaluate proposed Spec.
+    let mut start_t = Fns[fi].name_tok;
+    while start_t > 0 && Tokens[start_t - 1].kind != 33 && Tokens[start_t - 1].kind != 36 && Tokens[start_t - 1].kind != 1 {
+        let pk = Tokens[start_t - 1].kind;
+        if pk == 2 || pk == 90 || pk == 20 {
+            start_t -= 1;
+            if pk == 2 { break; }
+        } else {
+            break;
+        }
+    }
+    if start_t > 0 && tok_text(start_t - 1) == "pub" {
+        start_t -= 1;
+    }
+    let fn_s = Tokens[start_t].start - mod_start;
+    let mut end_t = if Fns[fi].body != 0 { AstNodes[Fns[fi].body].tok } else { Fns[fi].name_tok };
+    let mut depth: u64 = 0;
+    let mut seen_open = false;
+    let mut fn_e: u64 = 0;
+    while end_t < Tokens.len() {
+        let tk = Tokens[end_t].kind;
+        if tk == 32 { seen_open = true; depth += 1; }
+        else if tk == 33 && depth > 0 {
+            depth -= 1;
+            if seen_open && depth == 0 {
+                fn_e = Tokens[end_t].start + Tokens[end_t].len - mod_start;
+                break;
+            }
+        }
+        end_t += 1;
+    }
+    if fn_e <= fn_s || fn_e > orig.len() {
+        return "{\"status\":\"error\",\"code\":\"FN_SPAN_ERROR\"}\n";
+    }
+    let mut proposed = StrBuf.with_capacity(orig.len() + new_fn_code.len() + 16);
+    proposed.push_slice(orig, 0, fn_s);
+    proposed.push_str(new_fn_code);
+    proposed.push_slice(orig, fn_e, orig.len());
+    let prop_str = proposed.as_str();
+
+    vfs_put(mod_path, prop_str);
+    let ov_file = write_vfs_overlay_manifest();
+    let chk = tool_check_with_overlay(path, ov_file);
+    let ok_chk = tool_json_get_str(chk, "status") == "ok";
+    sys_remove(ov_file);
+
+    let mut new_sh = old_sh;
+    let mut audit_json = "null";
+    let mut is_vacuous = false;
+    if ok_chk {
+        load_and_parse(path);
+        State[0].code = 3;
+        check_all();
+        graph_build_all(false);
+        let nfi = find_fn_by_name(fn_name);
+        if nfi < concrete_count() {
+            new_sh = graph_spec_hash(nfi);
+        }
+        audit_json = tool_trim_nl(spec_audit_run(path, fn_name, true));
+        is_vacuous = diag_has_substr(audit_json, "\"VACUOUS_REQUIRES\"");
+    }
+    vfs_clear();
+
+    let mut status = "PENDING_HUMAN_AUDIT";
+    if !ok_chk { status = "REJECTED_CHECK_FAILED"; }
+    else if is_vacuous { status = "REJECTED_VACUOUS_SPEC"; }
+
+    let mut sb = StrBuf.with_capacity(chk.len() + audit_json.len() + 512);
+    sb.push_str("{\"schema\":\"axiom.spec_proposal.v1\",\"status\":\"");
+    sb.push_str(status);
+    sb.push_str("\",\"written\":false,\"fn\":\"");
+    sb.push_str(json_escape(fn_name));
+    sb.push_str("\",\"old_spec_hash\":\"");
+    sb.push_str(old_sh);
+    sb.push_str("\",\"new_spec_hash\":\"");
+    sb.push_str(new_sh);
+    sb.push_str("\",\"spec_changed\":");
+    if old_sh != new_sh { sb.push_str("true"); } else { sb.push_str("false"); }
+    sb.push_str(",\"impacted_callers\":");
+    sb.push_str(callers_sb.as_str());
+    sb.push_str(",\"spec_audit\":");
+    sb.push_str(audit_json);
+    sb.push_str(",\"check\":");
+    sb.push_str(tool_trim_nl(chk));
+    sb.push_str("}\n");
+    sb.as_str()
+}
+
+// ============================================================================
+// 9. MCP STDIO SERVER (`axiomc mcp` legacy 19-tool & `axiomc mcp --v2` 5-tool)
+// ============================================================================
+
+pub fn tool_mcp_serve_mode(v2_mode: bool)
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, AuditSnap, AuditDiff, SmtModel, Io, Ffi, Out, Console }
 {
     let mut running = true;
     while running {
@@ -3821,7 +4893,7 @@ pub fn tool_mcp_serve()
             let mut sb = StrBuf.with_capacity(256);
             sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
             sb.push_str(id_raw);
-            sb.push_str(",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"axiomc-self\",\"version\":\"0.3.0\"}}}\n");
+            sb.push_str(",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"axiomc-self\",\"version\":\"0.4.0\"}}}\n");
             sys_stdout(sb.as_str());
         } else if method == "notifications/initialized" {
             // Notification requires no response.
@@ -3830,31 +4902,59 @@ pub fn tool_mcp_serve()
             sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
             sb.push_str(id_raw);
             sb.push_str(",\"result\":{\"tools\":[");
-            sb.push_str("{\"name\":\"axiom_check\",\"description\":\"Type/MVS/effect check and Z3-verify an Axiom workspace (structured JSON)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
-            sb.push_str("{\"name\":\"axiom_repo_map\",\"description\":\"Map Axiom modules, tables, structs, enums and functions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
-            sb.push_str("{\"name\":\"axiom_context_pack\",\"description\":\"Extract focused function source and caller/callee neighborhood\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"focus\":{\"type\":\"string\"}},\"required\":[\"path\",\"focus\"]}},");
-            sb.push_str("{\"name\":\"axiom_slice\",\"description\":\"Extract transitive dependency slice for a function\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"}},\"required\":[\"path\",\"symbol\"]}},");
-            sb.push_str("{\"name\":\"axiom_impact\",\"description\":\"Compute transitive caller blast radius for a symbol\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"}},\"required\":[\"path\",\"symbol\"]}},");
-            sb.push_str("{\"name\":\"axiom_patch\",\"description\":\"AST-anchored verified function body patch (pass write:true to apply after verification)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"fn\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"},\"write\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"fn\",\"body\"]}},");
-            sb.push_str("{\"name\":\"axiom_diff_verify\",\"description\":\"Compare signatures and Z3 proof counts across two revisions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"}},\"required\":[\"old\",\"new\"]}},");
-            sb.push_str("{\"name\":\"axiom_fmt\",\"description\":\"Format an Axiom source file canonically\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
-            sb.push_str("{\"name\":\"axiom_doc\",\"description\":\"Extract API documentation and doc comments\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
-            sb.push_str("{\"name\":\"axiom_primer\",\"description\":\"Return the concise Axiom language and tooling primer for AI agents\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},");
-            sb.push_str("{\"name\":\"axiom_explain\",\"description\":\"Explain an Axiom diagnostic code with root cause and canonical fix\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}},");
-            sb.push_str("{\"name\":\"axiom_rename\",\"description\":\"Token-aware verified symbol rename across an Axiom file or workspace\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"}},\"required\":[\"path\",\"old\",\"new\"]}},");
-            sb.push_str("{\"name\":\"axiom_holes\",\"description\":\"Inspect typed holes (?name) with expected types, in-scope bindings, effects and ensures clauses\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
-            sb.push_str("{\"name\":\"axiom_sim\",\"description\":\"Run native deterministic contract simulation with automatic counterexample shrinking\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
-            sb.push_str("{\"name\":\"axiom_fuzz\",\"description\":\"Run high-speed native property-based fuzzing with shrinking\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"fn\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
-            sb.push_str("{\"name\":\"axiom_cluster_sim\",\"description\":\"Run deterministic multi-node distributed chaos simulation (drops, duplicates, reorders)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
-            sb.push_str("{\"name\":\"axiom_infer_specs\",\"description\":\"Infer and Z3-verify missing requires/ensures contracts for pure Axiom functions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
-            sb.push_str("{\"name\":\"axiom_mir\",\"description\":\"Lower to flat-table Typed SSA MIR and report Octagon/Interval BCE, overflow, and div0 check elisions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
-            sb.push_str("{\"name\":\"axiom_heal\",\"description\":\"One-shot AI self-healing loop: syntax fix + check/verify + automatic counterexample extraction and spec inference on proof failures\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"write\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}}");
+            if v2_mode {
+                // 5-Primitive Converged Agent Protocol (~75% lower MCP schema overhead + Spec Vault isolation!)
+                sb.push_str("{\"name\":\"axiom_map\",\"description\":\"List workspace semantic graph (SpecHash/ImplHash/WitnessHash) and open typed holes\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
+                sb.push_str("{\"name\":\"axiom_capsule\",\"description\":\"Extract contract-only, token-budgeted Hole/Symbol Capsule (focus + holes + callee SpecNodes without callee bodies + spec_audit)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"budget\":{\"type\":\"integer\"}},\"required\":[\"path\",\"target\"]}},");
+                sb.push_str("{\"name\":\"axiom_apply\",\"description\":\"Atomic verified edit (op: fill_hole|replace_body|add_fn) via multi-file VFS overlay with SpecHash lock\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"op\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"write\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"op\",\"target\",\"code\"]}},");
+                sb.push_str("{\"name\":\"axiom_propose_spec\",\"description\":\"Propose a contract/spec update for human audit with blast-radius impact and anti-spec-hacking distinguishing traces (never writes silently)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"fn\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"}},\"required\":[\"path\",\"fn\",\"code\"]}},");
+                sb.push_str("{\"name\":\"axiom_audit\",\"description\":\"Run Spec-first diff (old+new) or anti-spec-hacking distinguishing-trace audit (path)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"},\"fn\":{\"type\":\"string\"}}}}");
+            } else {
+                sb.push_str("{\"name\":\"axiom_check\",\"description\":\"Type/MVS/effect check and Z3-verify an Axiom workspace (structured JSON)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
+                sb.push_str("{\"name\":\"axiom_repo_map\",\"description\":\"Map Axiom modules, tables, structs, enums and functions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
+                sb.push_str("{\"name\":\"axiom_context_pack\",\"description\":\"Extract focused function source and caller/callee neighborhood\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"focus\":{\"type\":\"string\"}},\"required\":[\"path\",\"focus\"]}},");
+                sb.push_str("{\"name\":\"axiom_slice\",\"description\":\"Extract transitive dependency slice for a function\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"}},\"required\":[\"path\",\"symbol\"]}},");
+                sb.push_str("{\"name\":\"axiom_impact\",\"description\":\"Compute transitive caller blast radius for a symbol\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"}},\"required\":[\"path\",\"symbol\"]}},");
+                sb.push_str("{\"name\":\"axiom_patch\",\"description\":\"AST-anchored verified function body patch (pass write:true to apply after verification)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"fn\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"},\"write\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"fn\",\"body\"]}},");
+                sb.push_str("{\"name\":\"axiom_diff_verify\",\"description\":\"Compare signatures and Z3 proof counts across two revisions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"}},\"required\":[\"old\",\"new\"]}},");
+                sb.push_str("{\"name\":\"axiom_fmt\",\"description\":\"Format an Axiom source file canonically\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
+                sb.push_str("{\"name\":\"axiom_doc\",\"description\":\"Extract API documentation and doc comments\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
+                sb.push_str("{\"name\":\"axiom_primer\",\"description\":\"Return the concise Axiom language and tooling primer for AI agents\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},");
+                sb.push_str("{\"name\":\"axiom_explain\",\"description\":\"Explain an Axiom diagnostic code with root cause and canonical fix\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}},");
+                sb.push_str("{\"name\":\"axiom_rename\",\"description\":\"Token-aware verified symbol rename across an Axiom file or workspace\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"}},\"required\":[\"path\",\"old\",\"new\"]}},");
+                sb.push_str("{\"name\":\"axiom_holes\",\"description\":\"Inspect typed holes (?name) with expected types, in-scope bindings, effects and ensures clauses\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
+                sb.push_str("{\"name\":\"axiom_sim\",\"description\":\"Run native deterministic contract simulation with automatic counterexample shrinking\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
+                sb.push_str("{\"name\":\"axiom_fuzz\",\"description\":\"Run high-speed native property-based fuzzing with shrinking\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"fn\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
+                sb.push_str("{\"name\":\"axiom_cluster_sim\",\"description\":\"Run deterministic multi-node distributed chaos simulation (drops, duplicates, reorders)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
+                sb.push_str("{\"name\":\"axiom_infer_specs\",\"description\":\"Infer and Z3-verify missing requires/ensures contracts for pure Axiom functions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
+                sb.push_str("{\"name\":\"axiom_mir\",\"description\":\"Lower to flat-table Typed SSA MIR and report Octagon/Interval BCE, overflow, and div0 check elisions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
+                sb.push_str("{\"name\":\"axiom_heal\",\"description\":\"One-shot AI self-healing loop: syntax fix + check/verify + automatic counterexample extraction and spec audit\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"write\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}}");
+            }
             sb.push_str("]}}\n");
             sys_stdout(sb.as_str());
         } else if method == "tools/call" {
             let tname = json_get_str(line, "name");
             let tpath = json_get_str(line, "path");
-            if tname == "axiom_check" {
+            if tname == "axiom_map" {
+                mcp_send_text_result(id_raw, tool_graph(tpath, false, true));
+            } else if tname == "axiom_capsule" {
+                let bgt = json_get_u64(line, "budget");
+                mcp_send_text_result(id_raw, tool_capsule(tpath, json_get_str(line, "target"), bgt, true));
+            } else if tname == "axiom_apply" {
+                let do_write = json_get_bool(line, "write");
+                let allow_sp = json_get_bool(line, "allow_spec_change");
+                mcp_send_text_result(id_raw, tool_apply(tpath, json_get_str(line, "op"), json_get_str(line, "target"), json_get_str(line, "code"), allow_sp, do_write, true));
+            } else if tname == "axiom_propose_spec" {
+                mcp_send_text_result(id_raw, tool_propose_spec(tpath, json_get_str(line, "fn"), json_get_str(line, "code")));
+            } else if tname == "axiom_audit" {
+                let old_p = json_get_str(line, "old");
+                let new_p = json_get_str(line, "new");
+                if old_p.len() > 0 && new_p.len() > 0 {
+                    mcp_send_text_result(id_raw, tool_audit_diff(old_p, new_p, true));
+                } else {
+                    mcp_send_text_result(id_raw, tool_spec_audit(tpath, json_get_str(line, "fn"), true));
+                }
+            } else if tname == "axiom_check" {
                 mcp_send_text_result(id_raw, tool_check_json(tpath));
             } else if tname == "axiom_repo_map" {
                 mcp_send_text_result(id_raw, tool_repo_map(tpath, true));
@@ -3865,7 +4965,7 @@ pub fn tool_mcp_serve()
             } else if tname == "axiom_impact" {
                 mcp_send_text_result(id_raw, tool_impact(tpath, json_get_str(line, "symbol"), true));
             } else if tname == "axiom_patch" {
-                let do_write = diag_has_substr(line, "\"write\":true") || diag_has_substr(line, "\"write\": true");
+                let do_write = json_get_bool(line, "write");
                 mcp_send_text_result(id_raw, tool_patch(tpath, json_get_str(line, "fn"), json_get_str(line, "body"), do_write, true));
             } else if tname == "axiom_diff_verify" {
                 mcp_send_text_result(id_raw, tool_diff_verify(json_get_str(line, "old"), json_get_str(line, "new"), true));
@@ -3893,7 +4993,7 @@ pub fn tool_mcp_serve()
             } else if tname == "axiom_mir" {
                 mcp_send_text_result(id_raw, tool_mir(tpath, true));
             } else if tname == "axiom_heal" {
-                let do_write = diag_has_substr(line, "\"write\":true") || diag_has_substr(line, "\"write\": true");
+                let do_write = json_get_bool(line, "write");
                 mcp_send_text_result(id_raw, tool_heal(tpath, do_write, true));
             } else {
                 mcp_send_text_result(id_raw, "{\"error\":\"unknown tool\"}");
@@ -3906,4 +5006,28 @@ pub fn tool_mcp_serve()
             sys_stdout(sb.as_str());
         }
     }
+}
+
+pub fn tool_parse_u64_after(text: str, marker: str) -> u64 {
+    parse_first_u64_after(text, marker)
+}
+
+pub fn tool_has_substr(s: str, pat: str) -> bool {
+    diag_has_substr(s, pat)
+}
+
+pub fn tool_trim_nl_pub(s: str) -> str {
+    tool_trim_nl(s)
+}
+
+pub fn tool_load_and_parse(in_path: str)
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, Io, Ffi, Out, Console }
+{
+    load_and_parse(in_path);
+}
+
+pub fn tool_mcp_serve()
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, AuditSnap, AuditDiff, SmtModel, Io, Ffi, Out, Console }
+{
+    tool_mcp_serve_mode(false);
 }

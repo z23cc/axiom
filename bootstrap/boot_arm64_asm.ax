@@ -6754,7 +6754,7 @@ fn asm_emit_str_const(id: u64, tok: u64)
 
 // `mode`: 0 = normal executable/object, 1 = test runner, 2 = standalone runtime library (no `_main`)
 fn emit_arm64_asm_inner(mode: u64, is_linux: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     let is_tests = mode == 1;
     let is_rt = mode == 2;
@@ -7013,19 +7013,19 @@ fn asm_write_linux_gas(s: str)
 }
 
 pub fn emit_arm64_asm_module() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_arm64_asm_inner(0, false)
 }
 
 pub fn emit_arm64_asm_tests() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_arm64_asm_inner(1, false)
 }
 
 pub fn emit_arm64_rt_asm(is_linux: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     if is_linux {
         let _n = emit_arm64_asm_inner(2, true);
@@ -7037,13 +7037,13 @@ pub fn emit_arm64_rt_asm(is_linux: bool) -> u64
 }
 
 pub fn emit_linux_arm64_asm_raw(is_tests: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     emit_arm64_asm_inner(if is_tests { 1 } else { 0 }, true)
 }
 
 pub fn emit_linux_arm64_asm_module() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     let _n = emit_arm64_asm_inner(0, true);
     let raw = Out.snapshot();

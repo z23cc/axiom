@@ -87,9 +87,7 @@ Cargo as shown in the [README](README.md).
   Declarations are private unless they start with `pub`.
 - Contracts with `requires` and `ensures`, checked by Z3. A failed proof
   prints a counterexample, and `axiom check` runs each proven function on
-  sample inputs to test the proof itself. Read the
-  [verification policy](docs/verification-and-execution.md) for the meaning
-  of each verdict.
+  sample inputs to test the proof itself.
 - An interpreter, native builds through LLVM, a JIT, direct machine code
   with `--fast`, and WebAssembly.
 - A [bootstrap compiler](bootstrap/README.md) for a subset of the language.
@@ -116,8 +114,9 @@ Rust and Cargo, Z3, Clang and the SQLite development libraries.
 - WebAssembly has no `Vec<f32>` and no `pop` on `Vec<u8>`.
 - The bootstrap compiler does not read `axiom.lock`, and it does not prove
   function bodies that have only `requires`.
-- No AI model has been measured writing Axiom yet. The
-  [AI benchmark](bench/ai/README.md) ships with handwritten fixtures.
+- No AI model had been measured writing Axiom in 0.1.0 (superseded by
+  [benchmarks/run_ai_bench.py](benchmarks/run_ai_bench.py) and
+  [benchmarks/run_llm_eval.py](benchmarks/run_llm_eval.py)).
 
 ### Earlier version numbers
 

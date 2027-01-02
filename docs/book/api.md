@@ -28,43 +28,38 @@ fn main() -> bool {
 }
 ```
 
-## Check the promise and the examples
+## Check the promise and audit contract strength
 
 ```sh
-axiom check booking.ax --json
-axiom run booking.ax
-axiom doc booking.ax --public-only --test --deny-missing-docs -o api
+./axiom check booking.ax --json
+./axiom run booking.ax
+./axiom spec-audit booking.ax --json
+./axiom doc booking.ax --json
 ```
 
-The check reports `PROVEN` for `fits`. The run returns `true` for the
-empty group. The last command tests both calls in the comment and writes
-`api/index.html`. Open it and look for `fits`. Declaring it `pub` makes the
-unmarked `main` private in this module, so a public reader sees only the
-function it can call.
+The check reports `"status":"ok"` with `fits` proven, `run` returns `true` for the
+empty group, `spec-audit` confirms `"verdict":"TIGHT_CATEGORICAL"`, and `doc --json`
+extracts the API docstrings and signatures.
 
 ## Inspect the API as an agent would
 
 ```sh
-axiom doc search fits --path booking.ax --public-only --json
-axiom doc contracts booking::fits --path booking.ax --public-only --verify --json
-axiom doc examples booking::fits --path booking.ax --public-only --json
+./axiom graph booking.ax --json
+./axiom capsule booking.ax fits --json
 ```
 
-Use the same file and visibility filter throughout. Check the command's
-exit status and the JSON schema (`axiom.doc.query.v1`), then match the
-qualified name before using a result. The contracts query should return
-`verification` equal to `proven` alongside the clause for `fits`.
-The examples query retrieves source text. The earlier `--test`
-command is what executed those assertions.
+`graph` exposes the canonical `SpecHash`, `ImplHash`, and `WitnessHash` for `fits`,
+while `capsule` returns a compact contract-only context bundle (signature, contracts,
+callee `SpecNode`s without callee bodies, and live `spec_audit`).
 
 **Try a policy change.** Suppose groups of zero must now be rejected.
-Changing the implementation alone breaks the contract at `(0, 0)`, even
-though neither example in the comment mentions zero. Update the promise
-and the implementation together, add the empty group to the examples,
-then rerun all three checks. The entry point should now return `false`.
+Changing the implementation alone breaks the contract at `(0, 0)`. Update the
+contract through `./axiom propose-spec` (to inspect caller blast radius and
+distinguishing traces) alongside the implementation, then rerun `./axiom check`
+and `./axiom run`.
 
-For an existing project, follow the [API query guide](../doc-queries.md)
-to handle ambiguous names and limited context. To split the program into
-several files, follow [Getting started](../getting-started.md).
+For the full agent workflow, see [Post-Text Agent Substrate](../post-text-substrate.md)
+and [AI Tools & MCP](../ai-tools.md). To split the program into several files,
+follow [Getting started](../getting-started.md).
 
 [The Axiom Book](README.md) · [Language Reference](../reference/README.md) · [Cookbook](../cookbook/README.md)
