@@ -4003,40 +4003,50 @@ pub fn find_main() -> u64
 
 // Refuses each syntax node that the backend does not compile. Backends: 0 LLVM, 1 wasm, 2 arm64,
 // 3 x86_64.
-pub fn check_backend(backend: u64)
+fn check_backend_inner(backend: u64, is_tests: bool)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, Params, Fns, Io, Out, Console }
 {
     State[0].code = 6;
-    let _m = find_main();
+    if !is_tests {
+        let _m = find_main();
+    }
     let count = concrete_count();
+    let mut limit = count;
+    if is_tests {
+        limit = Fns.len();
+    }
     let mut fi: u64 = 0;
-    while fi < count {
-        if backend != 0 && Fns[fi].is_gpu {
-            refuse_name(Fns[fi].name_tok, "@gpu fn ", " is not in the subset of this backend: use --llvm");
-        }
-        if backend != 0 && has_secret_param(Fns[fi].param_head) {
-            refuse_name(Fns[fi].name_tok, "", " has a Secret parameter: use --llvm");
-        }
-        if backend != 0 && has_param_type(Fns[fi].param_head, 9) {
-            refuse_name(Fns[fi].name_tok, "", " has a callback parameter: use --llvm");
-        }
-        if backend != 0 && has_param_type(Fns[fi].param_head, 5) {
-            refuse_name(Fns[fi].name_tok, "", " has a Vec<u64> parameter: use --llvm");
-        }
-        if backend != 0 && Fns[fi].ret == 5 {
-            refuse_name(Fns[fi].name_tok, "", " has a Vec<u64> result: use --llvm");
-        }
-        if backend != 0 && has_foreign(fi) {
-            refuse_name(Fns[fi].name_tok, "", " has a Ptr, Tainted or handler value: use --llvm");
-        }
-        if backend != 0 && has_i64(fi) {
-            refuse(Fns[fi].name_tok, "i64 is not in the subset of this backend: use --llvm");
-        }
-        if (backend == 2 && Fns[fi].param_count > 8) || (backend == 3 && Fns[fi].param_count > 6) {
-            refuse_name(Fns[fi].name_tok, "", " has more parameters than this backend can pass: use --llvm");
-        }
-        if Fns[fi].slots > 500 {
-            refuse_name(Fns[fi].name_tok, "", " has more than 500 variables");
+    while fi < limit {
+        let check_this = fi < count
+            || (is_tests && Fns[fi].generic_def != 0 && AstNodes[Fns[fi].generic_def].kind == 271);
+        if check_this {
+            if backend != 0 && Fns[fi].is_gpu {
+                refuse_name(Fns[fi].name_tok, "@gpu fn ", " is not in the subset of this backend: use --llvm");
+            }
+            if backend != 0 && has_secret_param(Fns[fi].param_head) {
+                refuse_name(Fns[fi].name_tok, "", " has a Secret parameter: use --llvm");
+            }
+            if backend != 0 && has_param_type(Fns[fi].param_head, 9) {
+                refuse_name(Fns[fi].name_tok, "", " has a callback parameter: use --llvm");
+            }
+            if backend != 0 && has_param_type(Fns[fi].param_head, 5) {
+                refuse_name(Fns[fi].name_tok, "", " has a Vec<u64> parameter: use --llvm");
+            }
+            if backend != 0 && Fns[fi].ret == 5 {
+                refuse_name(Fns[fi].name_tok, "", " has a Vec<u64> result: use --llvm");
+            }
+            if backend != 0 && has_foreign(fi) {
+                refuse_name(Fns[fi].name_tok, "", " has a Ptr, Tainted or handler value: use --llvm");
+            }
+            if backend != 0 && has_i64(fi) {
+                refuse(Fns[fi].name_tok, "i64 is not in the subset of this backend: use --llvm");
+            }
+            if (backend == 2 && Fns[fi].param_count > 8) || (backend == 3 && Fns[fi].param_count > 6) {
+                refuse_name(Fns[fi].name_tok, "", " has more parameters than this backend can pass: use --llvm");
+            }
+            if Fns[fi].slots > 500 {
+                refuse_name(Fns[fi].name_tok, "", " has more than 500 variables");
+            }
         }
         fi += 1;
     }
@@ -4054,11 +4064,23 @@ pub fn check_backend(backend: u64)
         if !ok {
             refuse_kind(AstNodes[nid].tok, kind, " is not in the subset of this backend: use --llvm");
         }
-        if kind == 64 || kind == 271 {
+        if kind == 64 || (!is_tests && kind == 271) {
             nid = AstNodes[nid].e;
         }
         nid += 1;
     }
+}
+
+pub fn check_backend(backend: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, Params, Fns, Io, Out, Console }
+{
+    check_backend_inner(backend, false);
+}
+
+pub fn check_backend_tests(backend: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, Params, Fns, Io, Out, Console }
+{
+    check_backend_inner(backend, true);
 }
 
 // A backend that meets a node which it does not know. `check_backend` leaves none.

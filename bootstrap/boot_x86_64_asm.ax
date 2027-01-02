@@ -1,0 +1,3125 @@
+module boot_x86_64_asm
+
+import boot_state;
+import boot_diagnostics;
+import boot_loader;
+import boot_parser;
+import boot_checker;
+import boot_arm64_asm;
+
+// ============================================================================
+// SECTION 15: HIGH-PERFORMANCE NATIVE X86_64 (AMD64) ASSEMBLY BACKEND
+// (`--asm-x86_64` for Linux ELF64, `--asm-x86_64-darwin` for macOS x86_64)
+//
+// Full-subset self-hosting x86_64 System V AMD64 assembly emitter (ZERO LLVM):
+//   - `.intel_syntax noprefix` with RIP-relative PIE addressing
+//   - Callee-saved register allocation (`rbx`, `r12`..`r15`) for scalar slots 0..4
+//   - 16-byte aligned stack frames (`rsp % 16 == 0` at every `call`)
+//   - Full value types: structs, nested fields, `mut self`, `Drop` resources,
+//     payload enums, `Option`, `Result<T, E>`, `?`, exhaustive `match`, SoA bulk ops
+//   - Inline checked x86_64 arithmetic (`add/jc`, `sub/jc`, `mul/jo`, `imul/jo`, `div`/`idiv`)
+// ============================================================================
+
+fn x64a_darwin() -> bool
+    uses { State }
+{
+    State[0].cur_lbl == 2
+}
+
+fn x64a_pfx()
+    uses { State, Out }
+{
+    if x64a_darwin() {
+        Out.byte(95);
+    }
+}
+
+fn x64a_tok(tok: u64)
+    uses { State, Tokens, Out }
+{
+    Out.slice(State[0].text, Tokens[tok].start, Tokens[tok].len);
+}
+
+fn x64a_twin(decl: u64)
+    uses { Tokens, Out }
+{
+    if Tokens[decl].twin != 0 {
+        Out.str("_m");
+        Out.u64(Tokens[decl].twin);
+    }
+}
+
+fn x64a_lbl() -> u64
+    uses { State }
+{
+    let l = State[0].lbl + 1;
+    State[0].lbl = l;
+    l
+}
+
+fn x64a_emit_lbl(l: u64)
+    uses { Out }
+{
+    Out.str(".L");
+    Out.u64(l);
+    Out.str(":\n");
+}
+
+fn x64a_reg_name(slot: u64) -> str {
+    if slot == 0 { return "rbx"; }
+    if slot == 1 { return "r12"; }
+    if slot == 2 { return "r13"; }
+    if slot == 3 { return "r14"; }
+    "r15"
+}
+
+fn x64a_arg_reg(i: u64) -> str {
+    if i == 0 { return "rdi"; }
+    if i == 1 { return "rsi"; }
+    if i == 2 { return "rdx"; }
+    if i == 3 { return "rcx"; }
+    if i == 4 { return "r8"; }
+    "r9"
+}
+
+fn x64a_fn_sym(fi: u64)
+    uses { State, Tokens, Types, Fns, Out }
+{
+    x64a_pfx();
+    if Fns[fi].generic_def != 0 && Fns[fi].type_arg == 8 {
+        Out.str("s1_test_");
+        Out.u64(fi);
+        return;
+    }
+    if is_struct_type(Fns[fi].self_ty) {
+        Out.str("s1_record_");
+        Out.u64(struct_def(Fns[fi].self_ty));
+        Out.str("_");
+    } else if Fns[fi].self_ty != 0 {
+        Out.str("s1_impl_");
+        Out.str(type_name(Fns[fi].self_ty));
+        Out.str("_");
+    } else if Fns[fi].generic_def != 0 {
+        Out.str("s1_generic_");
+        Out.str(type_name(Fns[fi].type_arg));
+        Out.str("_");
+    } else {
+        Out.str("s1_fn_");
+    }
+    x64a_tok(Fns[fi].name_tok);
+    x64a_twin(Fns[fi].name_tok);
+}
+
+fn x64a_table_sym(tbl: u64, suffix: str)
+    uses { State, Tokens, Tables, Out }
+{
+    x64a_pfx();
+    Out.str("tbl_");
+    x64a_tok(Tables[tbl].name_tok);
+    x64a_twin(Tables[tbl].name_tok);
+    Out.str(suffix);
+}
+
+fn x64a_table_col_sym(tbl: u64, col: u64)
+    uses { State, Tokens, Tables, Out }
+{
+    x64a_table_sym(tbl, "_col");
+    Out.u64(col);
+}
+
+fn x64a_rt_sym(sym: str)
+    uses { State, Out }
+{
+    x64a_pfx();
+    let mut i: u64 = 0;
+    while i < sym.len() {
+        let b = sym.byte_at_or(i, 0);
+        if b == 46 {
+            Out.byte(95);
+        } else {
+            Out.byte(b);
+        }
+        i += 1;
+    }
+}
+
+fn x64a_align16(bytes: u64) -> u64 {
+    (bytes + 15) / 16 * 16
+}
+
+fn x64a_imm(reg: str, value: u64)
+    uses { Out }
+{
+    if value == 0 {
+        Out.str("  xor ");
+        if same_text(reg, "rax") { Out.str("eax, eax\n"); }
+        else if same_text(reg, "rbx") { Out.str("ebx, ebx\n"); }
+        else if same_text(reg, "rcx") { Out.str("ecx, ecx\n"); }
+        else if same_text(reg, "rdx") { Out.str("edx, edx\n"); }
+        else if same_text(reg, "rdi") { Out.str("edi, edi\n"); }
+        else if same_text(reg, "rsi") { Out.str("esi, esi\n"); }
+        else {
+            Out.str(reg);
+            Out.str(", ");
+            Out.str(reg);
+            Out.str("\n");
+        }
+        return;
+    }
+    if value < 2147483648 {
+        Out.str("  mov ");
+        Out.str(reg);
+        Out.str(", ");
+        Out.u64(value);
+        Out.str("\n");
+        return;
+    }
+    Out.str("  movabs ");
+    Out.str(reg);
+    Out.str(", ");
+    Out.u64(value);
+    Out.str("\n");
+}
+
+// ============================================================================
+// SLOT & FRAME ALLOCATION (rbx, r12..r15 for scalar slots 0..4)
+// ============================================================================
+
+fn x64a_slot_ty(fi: u64, slot: u64) -> u64
+    uses { Fns, SymTab }
+{
+    SymTab[Fns[fi].first_sym + slot].ty
+}
+
+fn x64a_slot_is_mut_self(fi: u64, slot: u64) -> bool
+    uses { Fns }
+{
+    Fns[fi].receiver == 2 && slot == 0
+}
+
+fn x64a_slot_in_reg(fi: u64, slot: u64) -> bool
+    uses { AstNodes, Params, Fns, SymTab }
+{
+    if x64a_slot_is_mut_self(fi, slot) {
+        return true;
+    }
+    if slot >= 5 {
+        return false;
+    }
+    let ty = asm_unwrap_state(x64a_slot_ty(fi, slot));
+    asm_type_words(ty) == 1 && !is_struct_type(ty)
+}
+
+fn x64a_slot_bytes(fi: u64, slot: u64) -> u64
+    uses { AstNodes, Params, Fns, SymTab }
+{
+    if x64a_slot_in_reg(fi, slot) {
+        return 0;
+    }
+    asm_type_words(x64a_slot_ty(fi, slot)) * 8
+}
+
+fn x64a_saved_count(fi: u64) -> u64
+    uses { AstNodes, Params, Fns, SymTab }
+{
+    let mut n: u64 = 0;
+    let mut s: u64 = 0;
+    while s < Fns[fi].slots && s < 5 {
+        if x64a_slot_in_reg(fi, s) {
+            n = s + 1;
+        }
+        s += 1;
+    }
+    n
+}
+
+fn x64a_sret_bytes(fi: u64) -> u64
+    uses { AstNodes, Params, Fns }
+{
+    if asm_is_indirect(Fns[fi].ret) {
+        return 8;
+    }
+    0
+}
+
+fn x64a_sret_off(fi: u64) -> u64
+    uses { AstNodes, Params, Fns, SymTab }
+{
+    x64a_saved_count(fi) * 8 + 8
+}
+
+fn x64a_slot_off(fi: u64, slot: u64) -> u64
+    uses { AstNodes, Params, Fns, SymTab }
+{
+    let mut off = x64a_saved_count(fi) * 8 + x64a_sret_bytes(fi);
+    let mut s: u64 = 0;
+    while s <= slot {
+        off += x64a_slot_bytes(fi, s);
+        s += 1;
+    }
+    off
+}
+
+fn x64a_temp_base(fi: u64) -> u64
+    uses { AstNodes, Params, Fns, SymTab }
+{
+    let mut off = x64a_saved_count(fi) * 8 + x64a_sret_bytes(fi);
+    let mut s: u64 = 0;
+    while s < Fns[fi].slots {
+        off += x64a_slot_bytes(fi, s);
+        s += 1;
+    }
+    off
+}
+
+// Sub-rsp bytes so that `(saved_count * 8 + sub_bytes) % 16 == 0` (rsp stays 16B aligned!).
+fn x64a_sub_bytes(fi: u64) -> u64
+    uses { AstNodes, Params, Fns, SymTab }
+{
+    let saved = x64a_saved_count(fi) * 8;
+    let mut extra: u64 = 0;
+    if is_result_type(Fns[fi].ret) {
+        extra = 512;
+    }
+    let total = x64a_temp_base(fi) + extra;
+    let aligned = x64a_align16(total);
+    aligned - saved
+}
+
+fn x64a_slot_addr(slot: u64, dst: str)
+    uses { State, AstNodes, Params, Fns, SymTab, Out }
+{
+    let fi = State[0].fn_id;
+    if x64a_slot_is_mut_self(fi, slot) {
+        if !same_text(dst, "rbx") {
+            Out.str("  mov ");
+            Out.str(dst);
+            Out.str(", rbx\n");
+        }
+        return;
+    }
+    Out.str("  lea ");
+    Out.str(dst);
+    Out.str(", [rbp - ");
+    Out.u64(x64a_slot_off(fi, slot));
+    Out.str("]\n");
+}
+
+// Copies `words` 64-bit words from `[src]` to `[dst]` using `rcx` (and `r8`/`r9` for loops).
+fn x64a_memcpy(dst: str, src: str, words: u64)
+    uses { State, Out }
+{
+    if words == 0 {
+        return;
+    }
+    if words <= 6 {
+        let mut i: u64 = 0;
+        while i < words {
+            Out.str("  mov rcx, [");
+            Out.str(src);
+            if i > 0 {
+                Out.str(" + ");
+                Out.u64(i * 8);
+            }
+            Out.str("]\n  mov [");
+            Out.str(dst);
+            if i > 0 {
+                Out.str(" + ");
+                Out.u64(i * 8);
+            }
+            Out.str("], rcx\n");
+            i += 1;
+        }
+        return;
+    }
+    Out.str("  mov r8, ");
+    Out.str(src);
+    Out.str("\n  mov r9, ");
+    Out.str(dst);
+    Out.str("\n  mov rcx, ");
+    Out.u64(words);
+    Out.str("\n");
+    let l = x64a_lbl();
+    x64a_emit_lbl(l);
+    Out.str("  mov rax, [r8]\n  mov [r9], rax\n  add r8, 8\n  add r9, 8\n  dec rcx\n  jnz .L");
+    Out.u64(l);
+    Out.str("\n");
+}
+
+fn x64a_zero(dst: str, words: u64)
+    uses { State, Out }
+{
+    if words == 0 {
+        return;
+    }
+    if words <= 8 {
+        let mut i: u64 = 0;
+        while i < words {
+            Out.str("  mov qword ptr [");
+            Out.str(dst);
+            if i > 0 {
+                Out.str(" + ");
+                Out.u64(i * 8);
+            }
+            Out.str("], 0\n");
+            i += 1;
+        }
+        return;
+    }
+    Out.str("  mov r9, ");
+    Out.str(dst);
+    Out.str("\n  mov rcx, ");
+    Out.u64(words);
+    Out.str("\n");
+    let l = x64a_lbl();
+    x64a_emit_lbl(l);
+    Out.str("  mov qword ptr [r9], 0\n  add r9, 8\n  dec rcx\n  jnz .L");
+    Out.u64(l);
+    Out.str("\n");
+}
+
+fn x64a_load_slot(slot: u64, dst: str)
+    uses { State, AstNodes, Params, Fns, SymTab, Out }
+{
+    let fi = State[0].fn_id;
+    let ty = x64a_slot_ty(fi, slot);
+    if x64a_slot_is_mut_self(fi, slot) {
+        if asm_is_option_pair(ty) {
+            Out.str("  mov rax, [rbx]\n  mov rdx, [rbx + 8]\n");
+        } else {
+            Out.str("  mov ");
+            Out.str(dst);
+            Out.str(", [rbx]\n");
+        }
+        return;
+    }
+    if asm_is_option_pair(ty) {
+        let off = x64a_slot_off(fi, slot);
+        Out.str("  mov rax, [rbp - ");
+        Out.u64(off);
+        Out.str("]\n  mov rdx, [rbp - ");
+        Out.u64(off - 8);
+        Out.str("]\n");
+        return;
+    }
+    if x64a_slot_in_reg(fi, slot) {
+        let r = x64a_reg_name(slot);
+        if !same_text(dst, r) {
+            Out.str("  mov ");
+            Out.str(dst);
+            Out.str(", ");
+            Out.str(r);
+            Out.str("\n");
+        }
+        return;
+    }
+    Out.str("  mov ");
+    Out.str(dst);
+    Out.str(", [rbp - ");
+    Out.u64(x64a_slot_off(fi, slot));
+    Out.str("]\n");
+}
+
+fn x64a_store_slot(slot: u64, src: str)
+    uses { State, AstNodes, Params, Fns, SymTab, Out }
+{
+    let fi = State[0].fn_id;
+    let ty = x64a_slot_ty(fi, slot);
+    if x64a_slot_is_mut_self(fi, slot) {
+        if asm_is_option_pair(ty) {
+            Out.str("  mov [rbx], rax\n  mov [rbx + 8], rdx\n");
+        } else {
+            Out.str("  mov [rbx], ");
+            Out.str(src);
+            Out.str("\n");
+        }
+        return;
+    }
+    if asm_is_option_pair(ty) {
+        let off = x64a_slot_off(fi, slot);
+        Out.str("  mov [rbp - ");
+        Out.u64(off);
+        Out.str("], rax\n  mov [rbp - ");
+        Out.u64(off - 8);
+        Out.str("], rdx\n");
+        return;
+    }
+    if x64a_slot_in_reg(fi, slot) {
+        let r = x64a_reg_name(slot);
+        if !same_text(r, src) {
+            Out.str("  mov ");
+            Out.str(r);
+            Out.str(", ");
+            Out.str(src);
+            Out.str("\n");
+        }
+        return;
+    }
+    Out.str("  mov [rbp - ");
+    Out.u64(x64a_slot_off(fi, slot));
+    Out.str("], ");
+    Out.str(src);
+    Out.str("\n");
+}
+
+fn x64a_clear_slot(slot: u64)
+    uses { State, AstNodes, Params, Fns, SymTab, Out }
+{
+    let fi = State[0].fn_id;
+    if x64a_slot_in_reg(fi, slot) && !x64a_slot_is_mut_self(fi, slot) {
+        x64a_imm(x64a_reg_name(slot), 0);
+        return;
+    }
+    x64a_slot_addr(slot, "rdi");
+    x64a_zero("rdi", asm_type_words(x64a_slot_ty(fi, slot)));
+}
+
+// ============================================================================
+// CLEANUP STACK (`CallTmps`)
+// ============================================================================
+
+fn x64a_push_cleanup(entry: u64, value: u64, ty: u64, live: u64) -> u64
+    uses { CallTmps }
+{
+    let head = CallTmps.len();
+    let _e = CallTmps.insert(entry, value, 0, ty, live);
+    head
+}
+
+fn x64a_push_loop(l_cont: u64, l_end: u64, live: u64) -> u64
+    uses { CallTmps }
+{
+    let head = x64a_push_cleanup(5, l_cont, 0, live);
+    CallTmps[head].fn_ref = l_end;
+    head
+}
+
+fn x64a_moves_vector(nid: u64) -> bool
+    uses { AstNodes, Params }
+{
+    is_owner(AstNodes[nid].ty) && (AstNodes[nid].kind == 124 || AstNodes[nid].kind == 250)
+}
+
+fn x64a_emit_drop_call(ty: u64)
+    uses { State, Out }
+{
+    Out.str("  call ");
+    x64a_pfx();
+    if ty == 10 { Out.str("axiom_vec_u8_drop\n"); }
+    else if ty == 14 { Out.str("axiom_smap_drop\n"); }
+    else if ty == 15 { Out.str("axiom_strbuf_drop\n"); }
+    else if ty == 16 { Out.str("axiom_map_drop\n"); }
+    else { Out.str("axiom_vec_drop\n"); }
+}
+
+fn x64a_drop_vec_addr(addr_reg: str, ty: u64)
+    uses { State, AstNodes, Params, Out }
+{
+    let t = asm_unwrap_state(ty);
+    if is_struct_type(t) {
+        Out.str("  sub rsp, 16\n  mov [rsp], ");
+        Out.str(addr_reg);
+        Out.str("\n");
+        let def = struct_def(t);
+        let mut at = AstNodes[def].b;
+        while at > 0 {
+            at -= 1;
+            let fty = Params[AstNodes[def].a + at].ty;
+            if is_owner(fty) {
+                let off = asm_field_word_off(t, at) * 8;
+                Out.str("  mov rdi, [rsp]\n");
+                if off > 0 {
+                    Out.str("  add rdi, ");
+                    Out.u64(off);
+                    Out.str("\n");
+                }
+                if is_struct_type(asm_unwrap_state(fty)) {
+                    x64a_drop_vec_addr("rdi", fty);
+                } else {
+                    Out.str("  mov rdi, [rdi]\n");
+                    x64a_emit_drop_call(fty);
+                }
+            }
+        }
+        Out.str("  add rsp, 16\n");
+        return;
+    }
+    Out.str("  mov rdi, [");
+    Out.str(addr_reg);
+    Out.str("]\n");
+    x64a_emit_drop_call(t);
+}
+
+fn x64a_drop_vec_slot(slot: u64, ty: u64)
+    uses { State, AstNodes, Params, Fns, SymTab, Out }
+{
+    let t = asm_unwrap_state(ty);
+    if is_struct_type(t) {
+        x64a_slot_addr(slot, "rdi");
+        x64a_drop_vec_addr("rdi", t);
+        return;
+    }
+    x64a_load_slot(slot, "rdi");
+    x64a_emit_drop_call(t);
+}
+
+fn x64a_drop_resource_slot(slot: u64, ty: u64)
+    uses { State, Tokens, Types, AstNodes, Params, Fns, SymTab, Out }
+{
+    let drop_fi = AstNodes[struct_def(ty)].ty - 1;
+    if asm_is_indirect(ty) {
+        x64a_slot_addr(slot, "rdi");
+    } else {
+        x64a_load_slot(slot, "rdi");
+    }
+    Out.str("  call ");
+    x64a_fn_sym(drop_fi);
+    Out.str("\n");
+}
+
+fn x64a_push_temp_owner(src: str, ty: u64)
+    uses { State, AstNodes, Params, Fns, CallTmps, Out }
+{
+    if !is_result_type(Fns[State[0].fn_id].ret) {
+        return;
+    }
+    let words = asm_type_words(ty);
+    let off = State[0].tmp + words * 8;
+    State[0].tmp = off;
+    if asm_is_indirect(ty) {
+        Out.str("  lea r11, [rbp - ");
+        Out.u64(off);
+        Out.str("]\n");
+        x64a_memcpy("r11", src, words);
+    } else {
+        Out.str("  mov [rbp - ");
+        Out.u64(off);
+        Out.str("], ");
+        Out.str(src);
+        Out.str("\n");
+    }
+    CallTmps[0].next = x64a_push_cleanup(1, off, ty, CallTmps[0].next);
+}
+
+fn x64a_has_cleanup(live: u64, outer: u64) -> bool
+    uses { CallTmps }
+{
+    let mut cur = live;
+    while cur != outer {
+        let e = CallTmps[cur].entry;
+        if e == 1 || e == 2 || e == 3 || e == 4 {
+            return true;
+        }
+        cur = CallTmps[cur].next;
+    }
+    false
+}
+
+fn x64a_emit_cleanup(live: u64, outer: u64, jump: u64)
+    uses { State, Tokens, Types, AstNodes, Params, Fns, SymTab, CallTmps, Out }
+{
+    let mut cur = live;
+    while cur != outer {
+        let e = CallTmps[cur].entry;
+        let val = CallTmps[cur].tmp_id;
+        let ty = CallTmps[cur].ty;
+        if e == 1 {
+            Out.str("  lea rdi, [rbp - ");
+            Out.u64(val);
+            Out.str("]\n");
+            x64a_drop_vec_addr("rdi", ty);
+        } else if e == 2 {
+            x64a_drop_vec_slot(val, ty);
+        } else if e == 3 {
+            x64a_drop_resource_slot(val, ty);
+        } else if e == 4 {
+            Out.str("  call ");
+            x64a_pfx();
+            Out.str("axiom_arena_exit\n");
+        } else if e == 5 && jump == 160 {
+            Out.str("  jmp .L");
+            Out.u64(CallTmps[cur].fn_ref);
+            Out.str("\n");
+            return;
+        } else if e == 5 && jump == 161 {
+            Out.str("  jmp .L");
+            Out.u64(val);
+            Out.str("\n");
+            return;
+        }
+        cur = CallTmps[cur].next;
+    }
+}
+
+fn x64a_resource_entry(value: u64, live: u64) -> u64
+    uses { AstNodes, CallTmps }
+{
+    if value == 0 || AstNodes[value].kind != 2 || !owns_resource(AstNodes[value].ty) {
+        return 0;
+    }
+    let mut cur = live;
+    while cur != 0 && !(CallTmps[cur].entry == 3 && CallTmps[cur].tmp_id == AstNodes[value].e) {
+        cur = CallTmps[cur].next;
+    }
+    cur
+}
+
+// ============================================================================
+// CONDITIONS, BRANCHES & INLINE CHECKED ARITHMETIC
+// ============================================================================
+
+fn x64a_cc(op: u64, signed: bool, opposite: bool) -> str {
+    if op == 60 { if opposite { return "ne"; } return "e"; }
+    if op == 61 { if opposite { return "e"; } return "ne"; }
+    if signed {
+        if op == 62 { if opposite { return "ge"; } return "l"; }
+        if op == 63 { if opposite { return "g"; } return "le"; }
+        if op == 64 { if opposite { return "le"; } return "g"; }
+        if opposite { return "l"; }
+        return "ge";
+    }
+    if op == 62 { if opposite { return "ae"; } return "b"; }
+    if op == 63 { if opposite { return "a"; } return "be"; }
+    if op == 64 { if opposite { return "be"; } return "a"; }
+    if opposite { return "b"; }
+    "ae"
+}
+
+fn x64a_compare(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let lhs = AstNodes[nid].b;
+    let rhs = AstNodes[nid].c;
+    if AstNodes[rhs].kind == 1 && AstNodes[rhs].a < 2147483648 {
+        x64a_expr(lhs);
+        Out.str("  cmp rax, ");
+        Out.u64(AstNodes[rhs].a);
+        Out.str("\n");
+        return;
+    }
+    x64a_expr(lhs);
+    Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+    x64a_expr(rhs);
+    Out.str("  mov rcx, rax\n  mov rax, [rsp]\n  add rsp, 16\n  cmp rax, rcx\n");
+}
+
+fn x64a_branch_true(cond: u64, lbl: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let k = AstNodes[cond].kind;
+    if k == 3 {
+        let op = AstNodes[cond].a;
+        if op == 71 {
+            x64a_branch_true(AstNodes[cond].b, lbl);
+            x64a_branch_true(AstNodes[cond].c, lbl);
+            return;
+        }
+        if op == 70 {
+            let l_skip = x64a_lbl();
+            x64a_branch_false(AstNodes[cond].b, l_skip);
+            x64a_branch_true(AstNodes[cond].c, lbl);
+            x64a_emit_lbl(l_skip);
+            return;
+        }
+        if op >= 60 && op <= 65 {
+            let signed = AstNodes[AstNodes[cond].b].ty == 7 || AstNodes[AstNodes[cond].c].ty == 7;
+            x64a_compare(cond);
+            Out.str("  j");
+            Out.str(x64a_cc(op, signed, false));
+            Out.str(" .L");
+            Out.u64(lbl);
+            Out.str("\n");
+            return;
+        }
+    }
+    if k == 6 {
+        x64a_branch_false(AstNodes[cond].a, lbl);
+        return;
+    }
+    x64a_expr(cond);
+    Out.str("  test rax, rax\n  jnz .L");
+    Out.u64(lbl);
+    Out.str("\n");
+}
+
+fn x64a_branch_false(cond: u64, lbl: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let k = AstNodes[cond].kind;
+    if k == 3 {
+        let op = AstNodes[cond].a;
+        if op == 70 {
+            x64a_branch_false(AstNodes[cond].b, lbl);
+            x64a_branch_false(AstNodes[cond].c, lbl);
+            return;
+        }
+        if op == 71 {
+            let l_yes = x64a_lbl();
+            x64a_branch_true(AstNodes[cond].b, l_yes);
+            x64a_branch_false(AstNodes[cond].c, lbl);
+            x64a_emit_lbl(l_yes);
+            return;
+        }
+        if op >= 60 && op <= 65 {
+            let signed = AstNodes[AstNodes[cond].b].ty == 7 || AstNodes[AstNodes[cond].c].ty == 7;
+            x64a_compare(cond);
+            Out.str("  j");
+            Out.str(x64a_cc(op, signed, true));
+            Out.str(" .L");
+            Out.u64(lbl);
+            Out.str("\n");
+            return;
+        }
+    }
+    if k == 6 {
+        x64a_branch_true(AstNodes[cond].a, lbl);
+        return;
+    }
+    x64a_expr(cond);
+    Out.str("  test rax, rax\n  jz .L");
+    Out.u64(lbl);
+    Out.str("\n");
+}
+
+// Operands in `rax` (lhs) and `rcx` (rhs), result in `rax`.
+fn x64a_arith_regs(op: u64, signed: bool, rhs_lit: bool)
+    uses { State, Out }
+{
+    if op > 44 {
+        if (op == 77 || op == 78) && !rhs_lit {
+            Out.str("  cmp rcx, 63\n  ja ");
+            x64a_pfx();
+            Out.str("ax_fault_1\n");
+        }
+        if op == 72 { Out.str("  add rax, rcx\n"); }
+        else if op == 73 { Out.str("  sub rax, rcx\n"); }
+        else if op == 74 { Out.str("  imul rax, rcx\n"); }
+        else if op == 75 { Out.str("  and rax, rcx\n"); }
+        else if op == 47 { Out.str("  or rax, rcx\n"); }
+        else if op == 76 { Out.str("  xor rax, rcx\n"); }
+        else if op == 77 { Out.str("  shl rax, cl\n"); }
+        else if signed { Out.str("  sar rax, cl\n"); }
+        else { Out.str("  shr rax, cl\n"); }
+        return;
+    }
+    if signed {
+        if op == 40 {
+            Out.str("  add rax, rcx\n  jo ");
+            x64a_pfx();
+            Out.str("ax_fault_1\n");
+            return;
+        }
+        if op == 41 {
+            Out.str("  sub rax, rcx\n  jo ");
+            x64a_pfx();
+            Out.str("ax_fault_1\n");
+            return;
+        }
+        if op == 42 {
+            Out.str("  imul rax, rcx\n  jo ");
+            x64a_pfx();
+            Out.str("ax_fault_1\n");
+            return;
+        }
+        Out.str("  test rcx, rcx\n  jz ");
+        x64a_pfx();
+        Out.str("ax_fault_3\n  cmp rcx, -1\n  jne 1f\n  movabs rdx, -9223372036854775808\n  cmp rax, rdx\n  je ");
+        x64a_pfx();
+        Out.str("ax_fault_1\n1:\n  cqo\n  idiv rcx\n");
+        if op == 44 {
+            Out.str("  mov rax, rdx\n");
+        }
+        return;
+    }
+    if op == 40 {
+        Out.str("  add rax, rcx\n  jc ");
+        x64a_pfx();
+        Out.str("ax_fault_1\n");
+        return;
+    }
+    if op == 41 {
+        Out.str("  sub rax, rcx\n  jc ");
+        x64a_pfx();
+        Out.str("ax_fault_2\n");
+        return;
+    }
+    if op == 42 {
+        Out.str("  mul rcx\n  jo ");
+        x64a_pfx();
+        Out.str("ax_fault_1\n");
+        return;
+    }
+    Out.str("  test rcx, rcx\n  jz ");
+    x64a_pfx();
+    Out.str("ax_fault_3\n  xor edx, edx\n  div rcx\n");
+    if op == 44 {
+        Out.str("  mov rax, rdx\n");
+    }
+}
+
+fn x64a_arith(op: u64, lhs: u64, rhs: u64, signed: bool)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    if (op == 40 || op == 41) && AstNodes[rhs].kind == 1 && AstNodes[rhs].a < 2147483648 {
+        x64a_expr(lhs);
+        if op == 40 {
+            Out.str("  add rax, ");
+            Out.u64(AstNodes[rhs].a);
+            if signed { Out.str("\n  jo "); } else { Out.str("\n  jc "); }
+            x64a_pfx();
+            Out.str("ax_fault_1\n");
+        } else {
+            Out.str("  sub rax, ");
+            Out.u64(AstNodes[rhs].a);
+            if signed { Out.str("\n  jo "); x64a_pfx(); Out.str("ax_fault_1\n"); }
+            else { Out.str("\n  jc "); x64a_pfx(); Out.str("ax_fault_2\n"); }
+        }
+        return;
+    }
+    x64a_expr(lhs);
+    Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+    x64a_expr(rhs);
+    Out.str("  mov rcx, rax\n  mov rax, [rsp]\n  add rsp, 16\n");
+    x64a_arith_regs(op, signed, AstNodes[rhs].kind == 1);
+}
+
+// ============================================================================
+// CALL INVOCATION (System V AMD64: rdi, rsi, rdx, rcx, r8, r9 + stack; r10 = sret)
+// ============================================================================
+
+fn x64a_arg_at(args: u64, idx: u64) -> u64
+    uses { ListItems }
+{
+    let mut cur = args;
+    let mut i: u64 = 0;
+    while i < idx {
+        cur = ListItems[cur].next;
+        i += 1;
+    }
+    ListItems[cur].node_id
+}
+
+fn x64a_copies_buffer(nid: u64) -> bool
+    uses { Methods, AstNodes }
+{
+    ((AstNodes[nid].kind == 181 && !owns_vector(AstNodes[nid].d)) || (AstNodes[nid].kind == 7 && AstNodes[nid].d == 2))
+        && same_text(Methods[AstNodes[nid].e].symbol, "axiom_strbuf_as_str")
+}
+
+fn x64a_borrow_texts(args: u64, row: u64)
+    uses { Methods, AstNodes, ListItems }
+{
+    let recv = Methods[row].recv;
+    if !(same_text(recv, "Str") && Methods[row].ret != 4) && !same_text(recv, "Map<str, u64>") {
+        return;
+    }
+    let mut cur = args;
+    while cur != 0 {
+        let arg = ListItems[cur].node_id;
+        let k = AstNodes[arg].kind;
+        if k != 1 && k != 2 && k != 5 && k != 9 && k != 43 && !x64a_copies_buffer(arg) {
+            return;
+        }
+        cur = ListItems[cur].next;
+    }
+    let mut borrow: u64 = 0;
+    while !same_text(Methods[borrow].symbol, "axiom_strbuf_borrow_str") {
+        borrow += 1;
+    }
+    cur = args;
+    while cur != 0 {
+        let arg = ListItems[cur].node_id;
+        if x64a_copies_buffer(arg) {
+            AstNodes[arg].e = borrow;
+        }
+        cur = ListItems[cur].next;
+    }
+}
+
+fn x64a_fits_byte(nid: u64) -> bool
+    uses { Methods, AstNodes }
+{
+    let k = AstNodes[nid].kind;
+    if k == 1 { return AstNodes[nid].a <= 255; }
+    if k == 33 && AstNodes[nid].a == 75 { return x64a_fits_byte(AstNodes[nid].b) || x64a_fits_byte(AstNodes[nid].c); }
+    if k == 3 && AstNodes[nid].a == 44 {
+        let d = AstNodes[nid].c;
+        return AstNodes[nid].ty == 2 && AstNodes[d].kind == 1 && AstNodes[d].a <= 256;
+    }
+    ((k == 7 && AstNodes[nid].d == 2) || k == 181) && same_text(Methods[AstNodes[nid].e].symbol, "axiom_vec_u8_get")
+}
+
+fn x64a_check_u8_byte(row: u64, args: u64, argc: u64)
+    uses { State, Methods, AstNodes, ListItems, Out }
+{
+    if !same_text(Methods[row].recv, "Vec<u8>") || Methods[row].ret != 1 || argc == 0 {
+        return;
+    }
+    let mut cur = args;
+    while ListItems[cur].next != 0 {
+        cur = ListItems[cur].next;
+    }
+    if !x64a_fits_byte(ListItems[cur].node_id) {
+        Out.str("  cmp ");
+        Out.str(x64a_arg_reg(argc));
+        Out.str(", 255\n  ja ");
+        x64a_pfx();
+        Out.str("ax_fault_1\n");
+    }
+}
+
+fn x64a_emit_call_insn(call_kind: u64, target: u64)
+    uses { State, Tokens, Types, Methods, AstNodes, Fns, Tables, SymTab, Params, Out }
+{
+    if call_kind == 0 {
+        Out.str("  call ");
+        x64a_fn_sym(target);
+        Out.str("\n");
+    } else if call_kind == 1 {
+        Out.str("  call ");
+        x64a_rt_sym(Methods[target].symbol);
+        Out.str("\n");
+    } else if call_kind == 2 {
+        x64a_load_slot(target, "r11");
+        Out.str("  call r11\n");
+    } else if call_kind == 3 {
+        Out.str("  call ");
+        x64a_pfx();
+        x64a_tok(AstNodes[target].tok);
+        Out.str("\n");
+    } else {
+        Out.str("  call ");
+        x64a_table_sym(target, "_insert\n");
+    }
+}
+
+fn x64a_invoke_call(
+    call_kind: u64,
+    target: u64,
+    recv_mode: u64,
+    self_slot: u64,
+    self_ty: u64,
+    args: u64,
+    ret_ty: u64,
+    drop_literals: bool,
+    check_u8_row: u64
+)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let ret_ind = asm_is_indirect(ret_ty);
+    let mut self_ind = false;
+    let mut self_opt = false;
+    if recv_mode == 1 {
+        self_ind = asm_is_indirect(self_ty);
+        self_opt = asm_is_option_pair(self_ty);
+    }
+    let mut total_words: u64 = 0;
+    let mut ind_bytes: u64 = 0;
+    let mut drop_count: u64 = 0;
+    if recv_mode != 0 {
+        if self_opt { total_words = 2; } else { total_words = 1; }
+        if self_ind { ind_bytes += x64a_align16(asm_type_words(self_ty) * 8); }
+    }
+    let mut cur = args;
+    while cur != 0 {
+        let arg_node = ListItems[cur].node_id;
+        let aty = AstNodes[arg_node].ty;
+        if asm_is_indirect(aty) {
+            total_words += 1;
+            ind_bytes += x64a_align16(asm_type_words(aty) * 8);
+        } else if asm_is_option_pair(aty) {
+            total_words += 2;
+        } else {
+            total_words += 1;
+        }
+        if drop_literals && owns_vector(arg_node) {
+            drop_count += 1;
+        }
+        cur = ListItems[cur].next;
+    }
+
+    if ret_ind {
+        Out.str("  sub rsp, 16\n  mov [rsp], r10\n");
+    }
+    let drop_bytes = x64a_align16(drop_count * 8);
+    let buf_total = ind_bytes + drop_bytes;
+    if buf_total > 0 {
+        Out.str("  sub rsp, ");
+        Out.u64(buf_total);
+        Out.str("\n");
+    }
+
+    let saved_tmps = CallTmps[0].next;
+    let saved_tmp_cursor = State[0].tmp;
+    let mut pushed_words: u64 = 0;
+    let mut cur_ind_off: u64 = 0;
+    let mut cur_drop_off = ind_bytes;
+
+    if recv_mode == 1 {
+        if self_ind {
+            let b = x64a_align16(asm_type_words(self_ty) * 8);
+            Out.str("  lea r10, [rsp + ");
+            Out.u64(cur_ind_off);
+            Out.str("]\n");
+            x64a_slot_addr(self_slot, "rsi");
+            x64a_memcpy("r10", "rsi", asm_type_words(self_ty));
+            Out.str("  lea rax, [rsp + ");
+            Out.u64(cur_ind_off);
+            Out.str("]\n  sub rsp, 16\n  mov [rsp], rax\n");
+            cur_ind_off += b;
+            pushed_words += 1;
+        } else if self_opt {
+            x64a_load_slot(self_slot, "rax");
+            Out.str("  sub rsp, 16\n  mov [rsp], rax\n  sub rsp, 16\n  mov [rsp], rdx\n");
+            pushed_words += 2;
+        } else {
+            x64a_load_slot(self_slot, "rax");
+            Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+            pushed_words += 1;
+        }
+    } else if recv_mode == 2 {
+        x64a_slot_addr(self_slot, "rax");
+        Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+        pushed_words += 1;
+    }
+
+    cur = args;
+    while cur != 0 {
+        let arg_node = ListItems[cur].node_id;
+        let aty = AstNodes[arg_node].ty;
+        if asm_is_indirect(aty) {
+            let b = x64a_align16(asm_type_words(aty) * 8);
+            let off_sp = pushed_words * 16 + cur_ind_off;
+            Out.str("  lea r10, [rsp + ");
+            Out.u64(off_sp);
+            Out.str("]\n");
+            x64a_expr_into(arg_node);
+            Out.str("  lea rax, [rsp + ");
+            Out.u64(off_sp);
+            Out.str("]\n");
+            if owns_vector(arg_node) || x64a_moves_vector(arg_node) {
+                x64a_push_temp_owner("rax", aty);
+            }
+            Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+            cur_ind_off += b;
+            pushed_words += 1;
+        } else {
+            x64a_expr(arg_node);
+            if drop_literals && owns_vector(arg_node) {
+                Out.str("  mov [rsp + ");
+                Out.u64(pushed_words * 16 + cur_drop_off);
+                Out.str("], rax\n");
+                cur_drop_off += 8;
+            }
+            if owns_vector(arg_node) || x64a_moves_vector(arg_node) {
+                x64a_push_temp_owner("rax", aty);
+            }
+            Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+            pushed_words += 1;
+            if asm_is_option_pair(aty) {
+                Out.str("  sub rsp, 16\n  mov [rsp], rdx\n");
+                pushed_words += 1;
+            }
+        }
+        cur = ListItems[cur].next;
+    }
+    CallTmps[0].next = saved_tmps;
+    State[0].tmp = saved_tmp_cursor;
+
+    let mut stack_pop: u64 = 0;
+    if total_words <= 6 {
+        let mut i = total_words;
+        while i > 0 {
+            i -= 1;
+            Out.str("  mov ");
+            Out.str(x64a_arg_reg(i));
+            Out.str(", [rsp]\n  add rsp, 16\n");
+        }
+    } else {
+        let stack_args = total_words - 6;
+        let stack_bytes = x64a_align16(stack_args * 8);
+        Out.str("  sub rsp, ");
+        Out.u64(stack_bytes);
+        Out.str("\n");
+        let mut i: u64 = 6;
+        while i < total_words {
+            let src_off = stack_bytes + (total_words - 1 - i) * 16;
+            let dst_off = (i - 6) * 8;
+            Out.str("  mov r11, [rsp + ");
+            Out.u64(src_off);
+            Out.str("]\n  mov [rsp + ");
+            Out.u64(dst_off);
+            Out.str("], r11\n");
+            i += 1;
+        }
+        i = 0;
+        while i < 6 {
+            let src_off = stack_bytes + (total_words - 1 - i) * 16;
+            Out.str("  mov ");
+            Out.str(x64a_arg_reg(i));
+            Out.str(", [rsp + ");
+            Out.u64(src_off);
+            Out.str("]\n");
+            i += 1;
+        }
+        stack_pop = stack_bytes + total_words * 16;
+    }
+    if check_u8_row != 0 {
+        x64a_check_u8_byte(check_u8_row - 1, args, list_len(args));
+    }
+    if ret_ind {
+        Out.str("  mov r10, [rsp + ");
+        Out.u64(stack_pop + buf_total);
+        Out.str("]\n");
+    }
+    x64a_emit_call_insn(call_kind, target);
+    if stack_pop > 0 {
+        Out.str("  add rsp, ");
+        Out.u64(stack_pop);
+        Out.str("\n");
+    }
+    if drop_count > 0 {
+        let mut ret_save: u64 = 0;
+        if !ret_ind {
+            Out.str("  sub rsp, 16\n  mov [rsp], rax\n  mov [rsp + 8], rdx\n");
+            ret_save = 16;
+        }
+        let argc = list_len(args);
+        let mut drop_idx = drop_count;
+        let mut idx = argc;
+        while idx > 0 {
+            idx -= 1;
+            let arg_node = x64a_arg_at(args, idx);
+            if owns_vector(arg_node) {
+                drop_idx -= 1;
+                Out.str("  mov rdi, [rsp + ");
+                Out.u64(ret_save + ind_bytes + drop_idx * 8);
+                Out.str("]\n");
+                x64a_emit_drop_call(AstNodes[arg_node].ty);
+            }
+        }
+        if !ret_ind {
+            Out.str("  mov rax, [rsp]\n  mov rdx, [rsp + 8]\n  add rsp, 16\n");
+        }
+    }
+    if buf_total > 0 {
+        Out.str("  add rsp, ");
+        Out.u64(buf_total);
+        Out.str("\n");
+    }
+    if ret_ind {
+        Out.str("  add rsp, 16\n");
+    }
+}
+
+// ============================================================================
+// PRINT, BULK SOA, METHODS & COMPOSITE EXPRESSIONS
+// ============================================================================
+
+fn x64a_print(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let args = AstNodes[nid].b;
+    let argc = list_len(args);
+    let mut cur = args;
+    while cur != 0 {
+        x64a_expr(ListItems[cur].node_id);
+        Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+        cur = ListItems[cur].next;
+    }
+    let mut i: u64 = 0;
+    while i < argc {
+        if i > 0 {
+            Out.str("  call ");
+            x64a_pfx();
+            Out.str("ax_print_sp\n");
+        }
+        let node = x64a_arg_at(args, i);
+        let ty = AstNodes[node].ty;
+        Out.str("  mov rdi, [rsp + ");
+        Out.u64((argc - 1 - i) * 16);
+        Out.str("]\n  call ");
+        x64a_pfx();
+        if ty == 2 { Out.str("ax_print_u64\n"); }
+        else if ty == 7 { Out.str("ax_print_i64\n"); }
+        else if ty == 3 { Out.str("ax_print_bool\n"); }
+        else { Out.str("ax_print_str\n"); }
+        i += 1;
+    }
+    if argc > 0 {
+        Out.str("  add rsp, ");
+        Out.u64(argc * 16);
+        Out.str("\n");
+    }
+    Out.str("  call ");
+    x64a_pfx();
+    Out.str("ax_print_nl\n");
+}
+
+fn x64a_bulk_call(tbl: u64, target: u64, args: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    if target == 3 {
+        let a0 = ListItems[args].node_id;
+        let a1 = ListItems[ListItems[args].next].node_id;
+        x64a_expr(a0);
+        Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+        x64a_expr(a1);
+        Out.str("  mov r8, rax\n  mov rcx, [rsp]\n  add rsp, 16\n  lea rdi, [rip + ");
+        x64a_table_col_sym(tbl, 0);
+        Out.str("]\n  lea rsi, [rip + ");
+        x64a_table_sym(tbl, "_len]\n  lea rdx, [rip + ");
+        x64a_table_sym(tbl, "_cap]\n  call ");
+        x64a_pfx();
+        Out.str("ax_fill_seq\n");
+        return;
+    }
+    if target == 6 {
+        Out.str("  mov rdi, [rip + ");
+        x64a_table_col_sym(tbl, 0);
+        Out.str("]\n  mov rsi, [rip + ");
+        x64a_table_sym(tbl, "_len]\n  call ");
+        x64a_pfx();
+        Out.str("axiom_parallel_sum_u64\n");
+        return;
+    }
+    let mut vargs = ListItems[args].next;
+    let mut kernel: u64 = 0;
+    if target == 7 {
+        kernel = AstNodes[ListItems[vargs].node_id].e;
+        vargs = ListItems[vargs].next;
+    }
+    if target == 4 {
+        x64a_expr(ListItems[vargs].node_id);
+        Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+        x64a_expr(ListItems[ListItems[vargs].next].node_id);
+        Out.str("  mov rcx, rax\n  mov rdx, [rsp]\n  add rsp, 16\n");
+    } else if target == 5 {
+        x64a_expr(ListItems[vargs].node_id);
+        Out.str("  mov rcx, rax\n  mov rdx, 1\n");
+    } else {
+        if Fns[kernel].param_count >= 2 {
+            x64a_expr(ListItems[vargs].node_id);
+            Out.str("  mov rcx, rax\n");
+        }
+        Out.str("  lea rdi, [rip + ");
+        x64a_fn_sym(kernel);
+        Out.str("]\n  mov rsi, [rip + ");
+        x64a_table_col_sym(tbl, 0);
+        Out.str("]\n  mov rdx, [rip + ");
+        x64a_table_sym(tbl, "_len]\n  call ");
+        x64a_pfx();
+        Out.str("ax_apply");
+        Out.u64(Fns[kernel].param_count);
+        Out.str("\n");
+        return;
+    }
+    Out.str("  mov rdi, [rip + ");
+    x64a_table_col_sym(tbl, 0);
+    Out.str("]\n  mov rsi, [rip + ");
+    x64a_table_sym(tbl, "_len]\n  call ");
+    x64a_pfx();
+    Out.str("ax_map\n");
+}
+
+fn x64a_method_call(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let class = AstNodes[nid].d;
+    let target = AstNodes[nid].e;
+    let tbl = AstNodes[nid].f;
+    if class == 5 { x64a_print(nid); return; }
+    if class == 3 {
+        if target == 0 {
+            Out.str("  mov qword ptr [rip + ");
+            x64a_table_sym(tbl, "_len], 0\n");
+            return;
+        }
+        if target == 1 {
+            Out.str("  mov rax, [rip + ");
+            x64a_table_sym(tbl, "_len]\n");
+            return;
+        }
+        if target == 2 {
+            x64a_invoke_call(4, tbl, 0, 0, 0, AstNodes[nid].b, 2, false, 0);
+            return;
+        }
+        if target >= 3 && target <= 7 {
+            x64a_bulk_call(tbl, target, AstNodes[nid].b);
+            return;
+        }
+        refuse_node(nid);
+        return;
+    }
+    if class == 1 {
+        x64a_borrow_texts(AstNodes[nid].b, target);
+        x64a_invoke_call(1, target, 0, 0, 0, AstNodes[nid].b, Methods[target].abi_ret, false, 0);
+        if Methods[target].abi_ret == 3 { Out.str("  and rax, 1\n"); }
+        if tbl == 1 { Out.str("  xor rax, 1\n"); }
+        return;
+    }
+    if class == 2 {
+        x64a_borrow_texts(AstNodes[nid].b, target);
+        x64a_invoke_call(1, target, 1, tbl, 2, AstNodes[nid].b, Methods[target].abi_ret, false, target + 1);
+        if Methods[target].abi_ret == 3 { Out.str("  and rax, 1\n"); }
+        return;
+    }
+    if class == 4 {
+        let receiver = Fns[target].receiver;
+        let mut rmode: u64 = 0;
+        if receiver == 1 || receiver == 3 { rmode = 1; }
+        else if receiver == 2 { rmode = 2; }
+        x64a_invoke_call(0, target, rmode, tbl, Fns[target].self_ty, AstNodes[nid].b, Fns[target].ret, true, 0);
+        return;
+    }
+    refuse_node(nid);
+}
+
+fn x64a_eval_any(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    if asm_is_indirect(AstNodes[nid].ty) {
+        x64a_expr_into(nid);
+    } else {
+        x64a_expr(nid);
+    }
+}
+
+fn x64a_field_addr(nid: u64, dst: str)
+    uses { State, AstNodes, Params, Fns, SymTab, Out }
+{
+    let mut off: u64 = 0;
+    let mut cur = nid;
+    let mut cur_ty = AstNodes[nid].c;
+    while cur != 0 {
+        let f = AstNodes[cur].f;
+        off += asm_field_word_off(cur_ty, f) * 8;
+        cur_ty = asm_field_type(cur_ty, f);
+        cur = AstNodes[cur].b;
+    }
+    x64a_slot_addr(AstNodes[nid].e, dst);
+    if off > 0 {
+        Out.str("  add ");
+        Out.str(dst);
+        Out.str(", ");
+        Out.u64(off);
+        Out.str("\n");
+    }
+}
+
+fn x64a_struct_lit(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let ty = AstNodes[nid].ty;
+    if !asm_is_indirect(ty) {
+        let init = ListItems[AstNodes[nid].b].node_id;
+        x64a_expr(AstNodes[init].a);
+        return;
+    }
+    Out.str("  sub rsp, 16\n  mov [rsp], r10\n");
+    let saved_tmps = CallTmps[0].next;
+    let saved_tmp = State[0].tmp;
+    let mut cur = AstNodes[nid].b;
+    while cur != 0 {
+        let init = ListItems[cur].node_id;
+        let val = AstNodes[init].a;
+        let fty = AstNodes[val].ty;
+        let off = asm_field_word_off(ty, AstNodes[init].f) * 8;
+        if asm_is_indirect(fty) {
+            Out.str("  mov r10, [rsp]\n");
+            if off > 0 { Out.str("  add r10, "); Out.u64(off); Out.str("\n"); }
+            x64a_expr_into(val);
+            if owns_vector(val) || x64a_moves_vector(val) {
+                Out.str("  mov rdi, [rsp]\n");
+                if off > 0 { Out.str("  add rdi, "); Out.u64(off); Out.str("\n"); }
+                x64a_push_temp_owner("rdi", fty);
+            }
+        } else if asm_is_option_pair(fty) {
+            x64a_expr(val);
+            Out.str("  mov r11, [rsp]\n  mov [r11 + ");
+            Out.u64(off);
+            Out.str("], rax\n  mov [r11 + ");
+            Out.u64(off + 8);
+            Out.str("], rdx\n");
+        } else {
+            x64a_expr(val);
+            if owns_vector(val) || x64a_moves_vector(val) {
+                x64a_push_temp_owner("rax", fty);
+            }
+            Out.str("  mov r11, [rsp]\n  mov [r11 + ");
+            Out.u64(off);
+            Out.str("], rax\n");
+        }
+        cur = ListItems[cur].next;
+    }
+    CallTmps[0].next = saved_tmps;
+    State[0].tmp = saved_tmp;
+    Out.str("  mov r10, [rsp]\n  add rsp, 16\n");
+}
+
+fn x64a_tagged(ty: u64, idx: u64, payload_nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    if !asm_is_indirect(ty) {
+        if idx == 0 {
+            Out.str("  xor eax, eax\n  xor edx, edx\n");
+            return;
+        }
+        x64a_expr(payload_nid);
+        Out.str("  mov rdx, rax\n  mov eax, 1\n");
+        return;
+    }
+    x64a_zero("r10", asm_type_words(ty));
+    if idx == 1 {
+        Out.str("  mov qword ptr [r10], 1\n");
+    }
+    if idx == 0 {
+        return;
+    }
+    let off = asm_field_word_off(ty, idx) * 8;
+    let pty = asm_field_type(ty, idx);
+    Out.str("  sub rsp, 16\n  mov [rsp], r10\n");
+    if asm_is_indirect(pty) {
+        if off > 0 { Out.str("  add r10, "); Out.u64(off); Out.str("\n"); }
+        x64a_expr_into(payload_nid);
+    } else if asm_is_option_pair(pty) {
+        x64a_expr(payload_nid);
+        Out.str("  mov r11, [rsp]\n  mov [r11 + ");
+        Out.u64(off);
+        Out.str("], rax\n  mov [r11 + ");
+        Out.u64(off + 8);
+        Out.str("], rdx\n");
+    } else {
+        x64a_expr(payload_nid);
+        Out.str("  mov r11, [rsp]\n  mov [r11 + ");
+        Out.u64(off);
+        Out.str("], rax\n");
+    }
+    Out.str("  mov r10, [rsp]\n  add rsp, 16\n");
+}
+
+fn x64a_union(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let ty = AstNodes[nid].ty;
+    let idx = AstNodes[nid].f;
+    x64a_zero("r10", asm_type_words(ty));
+    if idx == 1 { Out.str("  mov qword ptr [r10], 1\n"); }
+    let off = asm_field_word_off(ty, idx) * 8;
+    let pty = variant_payload(ty, idx);
+    AstNodes[nid].ty = pty;
+    Out.str("  sub rsp, 16\n  mov [rsp], r10\n");
+    if asm_is_indirect(pty) {
+        if off > 0 { Out.str("  add r10, "); Out.u64(off); Out.str("\n"); }
+        x64a_expr_into(nid);
+    } else {
+        x64a_expr(nid);
+        Out.str("  mov r11, [rsp]\n  mov [r11 + ");
+        Out.u64(off);
+        Out.str("], rax\n");
+    }
+    Out.str("  mov r10, [rsp]\n  add rsp, 16\n");
+    AstNodes[nid].ty = ty;
+}
+
+fn x64a_variant_lit(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let ty = AstNodes[nid].ty;
+    let tag = AstNodes[nid].c;
+    let rec = AstNodes[nid].a;
+    let rty = AstNodes[rec].ty;
+    let off = asm_field_word_off(ty, tag + 1) * 8;
+    x64a_zero("r10", asm_type_words(ty));
+    Out.str("  mov qword ptr [r10], ");
+    Out.u64(tag);
+    Out.str("\n  sub rsp, 16\n  mov [rsp], r10\n");
+    if asm_is_indirect(rty) {
+        if off > 0 { Out.str("  add r10, "); Out.u64(off); Out.str("\n"); }
+        x64a_struct_lit(rec);
+    } else {
+        x64a_struct_lit(rec);
+        Out.str("  mov r11, [rsp]\n  mov [r11 + ");
+        Out.u64(off);
+        Out.str("], rax\n");
+    }
+    Out.str("  mov r10, [rsp]\n  add rsp, 16\n");
+}
+
+fn x64a_try(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let fi = State[0].fn_id;
+    let input = AstNodes[nid].a;
+    let in_ty = AstNodes[input].ty;
+    let ret_ty = AstNodes[nid].b;
+    let ok_ty = AstNodes[nid].ty;
+    let ok_ind = asm_is_indirect(ok_ty);
+    let in_bytes = x64a_align16(asm_type_words(in_ty) * 8);
+    if ok_ind {
+        Out.str("  sub rsp, 16\n  mov [rsp], r10\n");
+    }
+    Out.str("  sub rsp, ");
+    Out.u64(in_bytes);
+    Out.str("\n  mov r10, rsp\n");
+    x64a_expr_into(input);
+    let l_ok = x64a_lbl();
+    Out.str("  cmp qword ptr [rsp], 0\n  jne .L");
+    Out.u64(l_ok);
+    Out.str("\n");
+
+    // Err path: copy Err payload into caller's sret, unwind live owners, return!
+    let sret_off = x64a_sret_off(fi);
+    Out.str("  mov r11, [rbp - ");
+    Out.u64(sret_off);
+    Out.str("]\n");
+    x64a_zero("r11", asm_type_words(ret_ty));
+    let err_words = asm_type_words(variant_payload(in_ty, 2));
+    let in_err_off = asm_field_word_off(in_ty, 2) * 8;
+    let ret_err_off = asm_field_word_off(ret_ty, 2) * 8;
+    Out.str("  mov rdi, [rbp - ");
+    Out.u64(sret_off);
+    Out.str("]\n  add rdi, ");
+    Out.u64(ret_err_off);
+    Out.str("\n  lea rsi, [rsp + ");
+    Out.u64(in_err_off);
+    Out.str("]\n");
+    x64a_memcpy("rdi", "rsi", err_words);
+    Out.str("  add rsp, ");
+    Out.u64(in_bytes);
+    Out.str("\n");
+    if ok_ind { Out.str("  add rsp, 16\n"); }
+    x64a_emit_cleanup(CallTmps[0].next, 0, 0);
+    x64a_epilogue(fi);
+
+    x64a_emit_lbl(l_ok);
+    if ok_ind {
+        Out.str("  mov r10, [rsp + ");
+        Out.u64(in_bytes);
+        Out.str("]\n  lea rsi, [rsp + 8]\n");
+        x64a_memcpy("r10", "rsi", asm_type_words(ok_ty));
+        Out.str("  add rsp, ");
+        Out.u64(in_bytes);
+        Out.str("\n  mov r10, [rsp]\n  add rsp, 16\n");
+    } else if asm_is_option_pair(ok_ty) {
+        Out.str("  mov rax, [rsp + 8]\n  mov rdx, [rsp + 16]\n  add rsp, ");
+        Out.u64(in_bytes);
+        Out.str("\n");
+    } else {
+        Out.str("  mov rax, [rsp + 8]\n  add rsp, ");
+        Out.u64(in_bytes);
+        Out.str("\n");
+    }
+}
+
+fn x64a_option_method(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let ty = AstNodes[nid].f;
+    if !asm_is_indirect(ty) {
+        if AstNodes[nid].c != 0 { x64a_expr(AstNodes[nid].c); }
+        else { x64a_load_slot(AstNodes[nid].e, "rax"); }
+        if AstNodes[nid].d == 1 { return; }
+        if AstNodes[nid].d == 2 { Out.str("  xor rax, 1\n"); return; }
+        Out.str("  sub rsp, 16\n  mov [rsp], rax\n  mov [rsp + 8], rdx\n");
+        x64a_expr(ListItems[AstNodes[nid].b].node_id);
+        Out.str("  cmp qword ptr [rsp], 0\n  cmovne rax, [rsp + 8]\n  add rsp, 16\n");
+        return;
+    }
+    let res_ind = asm_is_indirect(AstNodes[nid].ty);
+    if AstNodes[nid].d == 3 && res_ind {
+        Out.str("  sub rsp, 16\n  mov [rsp], r10\n");
+    }
+    let mut obytes: u64 = 0;
+    if AstNodes[nid].c != 0 {
+        obytes = x64a_align16(asm_type_words(ty) * 8);
+        Out.str("  sub rsp, ");
+        Out.u64(obytes);
+        Out.str("\n  mov r10, rsp\n");
+        x64a_expr_into(AstNodes[nid].c);
+    }
+    if AstNodes[nid].d == 1 || AstNodes[nid].d == 2 {
+        if obytes > 0 {
+            Out.str("  mov rax, [rsp]\n  add rsp, ");
+            Out.u64(obytes);
+            Out.str("\n");
+        } else {
+            x64a_slot_addr(AstNodes[nid].e, "r11");
+            Out.str("  mov rax, [r11]\n");
+        }
+        if AstNodes[nid].d == 2 { Out.str("  xor rax, 1\n"); }
+        return;
+    }
+    let def_node = ListItems[AstNodes[nid].b].node_id;
+    let l_keep = x64a_lbl();
+    if res_ind {
+        Out.str("  mov r10, [rsp + ");
+        Out.u64(obytes);
+        Out.str("]\n");
+        x64a_expr_into(def_node);
+        if obytes > 0 {
+            Out.str("  cmp qword ptr [rsp], 0\n  je .L");
+            Out.u64(l_keep);
+            Out.str("\n  mov r10, [rsp + ");
+            Out.u64(obytes);
+            Out.str("]\n  lea rsi, [rsp + 8]\n");
+        } else {
+            x64a_slot_addr(AstNodes[nid].e, "rsi");
+            Out.str("  cmp qword ptr [rsi], 0\n  je .L");
+            Out.u64(l_keep);
+            Out.str("\n  mov r10, [rsp]\n  add rsi, 8\n");
+        }
+        x64a_memcpy("r10", "rsi", asm_type_words(AstNodes[nid].ty));
+        x64a_emit_lbl(l_keep);
+        if obytes > 0 { Out.str("  add rsp, "); Out.u64(obytes); Out.str("\n"); }
+        Out.str("  mov r10, [rsp]\n  add rsp, 16\n");
+    } else {
+        x64a_expr(def_node);
+        if obytes > 0 {
+            Out.str("  cmp qword ptr [rsp], 0\n  cmovne rax, [rsp + 8]\n  add rsp, ");
+            Out.u64(obytes);
+            Out.str("\n");
+        } else {
+            x64a_slot_addr(AstNodes[nid].e, "r11");
+            Out.str("  cmp qword ptr [r11], 0\n  cmovne rax, [r11 + 8]\n");
+        }
+    }
+}
+
+fn x64a_result_method(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let slot = AstNodes[nid].e;
+    if AstNodes[nid].kind == 220 {
+        x64a_slot_addr(slot, "r11");
+        Out.str("  mov rax, [r11]\n");
+        if AstNodes[nid].d != 1 { Out.str("  xor rax, 1\n"); }
+        return;
+    }
+    let res_ty = AstNodes[nid].ty;
+    if asm_is_indirect(res_ty) {
+        let l_keep = x64a_lbl();
+        Out.str("  sub rsp, 16\n  mov [rsp], r10\n");
+        x64a_expr_into(AstNodes[nid].b);
+        x64a_slot_addr(slot, "rsi");
+        Out.str("  cmp qword ptr [rsi], 0\n  je .L");
+        Out.u64(l_keep);
+        Out.str("\n  mov r10, [rsp]\n  add rsi, 8\n");
+        x64a_memcpy("r10", "rsi", asm_type_words(res_ty));
+        x64a_emit_lbl(l_keep);
+        Out.str("  mov r10, [rsp]\n  add rsp, 16\n");
+        return;
+    }
+    x64a_expr(AstNodes[nid].b);
+    x64a_slot_addr(slot, "r11");
+    Out.str("  cmp qword ptr [r11], 0\n  cmovne rax, [r11 + 8]\n");
+}
+
+fn x64a_extract_field(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let rec = AstNodes[nid].a;
+    let rty = AstNodes[rec].ty;
+    let fty = AstNodes[nid].ty;
+    if !asm_is_indirect(rty) {
+        x64a_expr(rec);
+        return;
+    }
+    let off = asm_field_word_off(rty, AstNodes[nid].f) * 8;
+    let rbytes = x64a_align16(asm_type_words(rty) * 8);
+    if asm_is_indirect(fty) {
+        Out.str("  sub rsp, 16\n  mov [rsp], r10\n  sub rsp, ");
+        Out.u64(rbytes);
+        Out.str("\n  mov r10, rsp\n");
+        x64a_expr_into(rec);
+        Out.str("  mov r10, [rsp + ");
+        Out.u64(rbytes);
+        Out.str("]\n  lea rsi, [rsp + ");
+        Out.u64(off);
+        Out.str("]\n");
+        x64a_memcpy("r10", "rsi", asm_type_words(fty));
+        Out.str("  add rsp, ");
+        Out.u64(rbytes);
+        Out.str("\n  mov r10, [rsp]\n  add rsp, 16\n");
+        return;
+    }
+    Out.str("  sub rsp, ");
+    Out.u64(rbytes);
+    Out.str("\n  mov r10, rsp\n");
+    x64a_expr_into(rec);
+    if asm_is_option_pair(fty) {
+        Out.str("  mov rax, [rsp + ");
+        Out.u64(off);
+        Out.str("]\n  mov rdx, [rsp + ");
+        Out.u64(off + 8);
+        Out.str("]\n");
+    } else {
+        Out.str("  mov rax, [rsp + ");
+        Out.u64(off);
+        Out.str("]\n");
+    }
+    Out.str("  add rsp, ");
+    Out.u64(rbytes);
+    Out.str("\n");
+}
+
+fn x64a_cond_or_variant(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let k = AstNodes[nid].kind;
+    let res_ind = asm_is_indirect(AstNodes[nid].ty);
+    if k == 25 {
+        let l_else = x64a_lbl();
+        let l_end = x64a_lbl();
+        if res_ind { Out.str("  sub rsp, 16\n  mov [rsp], r10\n"); }
+        x64a_branch_false(AstNodes[nid].a, l_else);
+        if res_ind { Out.str("  mov r10, [rsp]\n"); }
+        x64a_eval_any(AstNodes[nid].b);
+        Out.str("  jmp .L");
+        Out.u64(l_end);
+        Out.str("\n");
+        x64a_emit_lbl(l_else);
+        if res_ind { Out.str("  mov r10, [rsp]\n"); }
+        x64a_eval_any(AstNodes[nid].c);
+        x64a_emit_lbl(l_end);
+        if res_ind { Out.str("  mov r10, [rsp]\n  add rsp, 16\n"); }
+        return;
+    }
+    let guard = AstNodes[nid].a;
+    let gty = AstNodes[guard].ty;
+    let l_else = x64a_lbl();
+    let l_end = x64a_lbl();
+    if res_ind { Out.str("  sub rsp, 16\n  mov [rsp], r10\n"); }
+    if k == 152 && !asm_is_indirect(gty) {
+        x64a_expr(guard);
+        Out.str("  test rax, rax\n  jz .L");
+        Out.u64(l_else);
+        Out.str("\n");
+        if AstNodes[nid].d != 0 {
+            x64a_store_slot(AstNodes[nid].e, "rdx");
+        }
+        if res_ind { Out.str("  mov r10, [rsp]\n"); }
+        x64a_eval_any(AstNodes[nid].b);
+        Out.str("  jmp .L");
+        Out.u64(l_end);
+        Out.str("\n");
+        x64a_emit_lbl(l_else);
+        if res_ind { Out.str("  mov r10, [rsp]\n"); }
+        x64a_eval_any(AstNodes[nid].c);
+        x64a_emit_lbl(l_end);
+        if res_ind { Out.str("  mov r10, [rsp]\n  add rsp, 16\n"); }
+        return;
+    }
+    let gbytes = x64a_align16(asm_type_words(gty) * 8);
+    Out.str("  sub rsp, ");
+    Out.u64(gbytes);
+    Out.str("\n  mov r10, rsp\n");
+    x64a_expr_into(guard);
+    Out.str("  cmp qword ptr [rsp], 0\n  je .L");
+    Out.u64(l_else);
+    Out.str("\n");
+
+    let mut yes_expr = AstNodes[nid].b;
+    if k == 193 {
+        let arm = yes_expr;
+        yes_expr = AstNodes[arm].a;
+        if AstNodes[arm].b != 0 {
+            let pty = variant_payload(gty, 1);
+            if asm_is_indirect(pty) {
+                x64a_slot_addr(AstNodes[arm].e, "rdi");
+                Out.str("  lea rsi, [rsp + 8]\n");
+                x64a_memcpy("rdi", "rsi", asm_type_words(pty));
+            } else if asm_is_option_pair(pty) {
+                Out.str("  mov rax, [rsp + 8]\n  mov rdx, [rsp + 16]\n");
+                x64a_store_slot(AstNodes[arm].e, "rax");
+            } else {
+                Out.str("  mov rax, [rsp + 8]\n");
+                x64a_store_slot(AstNodes[arm].e, "rax");
+            }
+        }
+    } else if AstNodes[nid].d != 0 {
+        let pty = option_payload(gty);
+        if asm_is_indirect(pty) {
+            x64a_slot_addr(AstNodes[nid].e, "rdi");
+            Out.str("  lea rsi, [rsp + 8]\n");
+            x64a_memcpy("rdi", "rsi", asm_type_words(pty));
+        } else {
+            Out.str("  mov rax, [rsp + 8]\n");
+            x64a_store_slot(AstNodes[nid].e, "rax");
+        }
+    }
+    Out.str("  add rsp, ");
+    Out.u64(gbytes);
+    Out.str("\n");
+    if res_ind { Out.str("  mov r10, [rsp]\n"); }
+    x64a_eval_any(yes_expr);
+    Out.str("  jmp .L");
+    Out.u64(l_end);
+    Out.str("\n");
+
+    x64a_emit_lbl(l_else);
+    let mut no_expr = AstNodes[nid].c;
+    if k == 193 {
+        let arm = no_expr;
+        no_expr = AstNodes[arm].a;
+        if AstNodes[arm].b != 0 {
+            let pty = variant_payload(gty, 2);
+            let off = asm_field_word_off(gty, 2) * 8;
+            if asm_is_indirect(pty) {
+                x64a_slot_addr(AstNodes[arm].e, "rdi");
+                Out.str("  lea rsi, [rsp + ");
+                Out.u64(off);
+                Out.str("]\n");
+                x64a_memcpy("rdi", "rsi", asm_type_words(pty));
+            } else if asm_is_option_pair(pty) {
+                Out.str("  mov rax, [rsp + ");
+                Out.u64(off);
+                Out.str("]\n  mov rdx, [rsp + ");
+                Out.u64(off + 8);
+                Out.str("]\n");
+                x64a_store_slot(AstNodes[arm].e, "rax");
+            } else {
+                Out.str("  mov rax, [rsp + ");
+                Out.u64(off);
+                Out.str("]\n");
+                x64a_store_slot(AstNodes[arm].e, "rax");
+            }
+        }
+    }
+    Out.str("  add rsp, ");
+    Out.u64(gbytes);
+    Out.str("\n");
+    if res_ind { Out.str("  mov r10, [rsp]\n"); }
+    x64a_eval_any(no_expr);
+    x64a_emit_lbl(l_end);
+    if res_ind { Out.str("  mov r10, [rsp]\n  add rsp, 16\n"); }
+}
+
+fn x64a_match(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let subj = AstNodes[nid].a;
+    let sty = AstNodes[subj].ty;
+    let pay = has_payloads(sty);
+    let res_ind = asm_is_indirect(AstNodes[nid].ty);
+    if res_ind { Out.str("  sub rsp, 16\n  mov [rsp], r10\n"); }
+    let mut sbytes: u64 = 0;
+    if pay {
+        sbytes = x64a_align16(asm_type_words(sty) * 8);
+        Out.str("  sub rsp, ");
+        Out.u64(sbytes);
+        Out.str("\n  mov r10, rsp\n");
+        x64a_expr_into(subj);
+        Out.str("  mov rax, [rsp]\n");
+    } else {
+        x64a_expr(subj);
+    }
+    let l_end = x64a_lbl();
+    let mut other: u64 = 0;
+    let mut cur = AstNodes[nid].b;
+    while cur != 0 {
+        let arm = ListItems[cur].node_id;
+        AstNodes[arm].f = x64a_lbl();
+        let mut item = AstNodes[arm].b;
+        while item != 0 {
+            if AstNodes[ListItems[item].node_id].c == 0 {
+                other = AstNodes[arm].f;
+            }
+            item = ListItems[item].next;
+        }
+        cur = ListItems[cur].next;
+    }
+    cur = AstNodes[nid].b;
+    while cur != 0 {
+        let arm = ListItems[cur].node_id;
+        let mut item = AstNodes[arm].b;
+        while item != 0 {
+            let pat = ListItems[item].node_id;
+            if AstNodes[pat].c != 0 {
+                let pv = AstNodes[pat].a;
+                if pv < 2147483648 {
+                    Out.str("  cmp rax, ");
+                    Out.u64(pv);
+                    Out.str("\n");
+                } else {
+                    x64a_imm("rcx", pv);
+                    Out.str("  cmp rax, rcx\n");
+                }
+                Out.str("  je .L");
+                Out.u64(AstNodes[arm].f);
+                Out.str("\n");
+            }
+            item = ListItems[item].next;
+        }
+        cur = ListItems[cur].next;
+    }
+    if other != 0 {
+        Out.str("  jmp .L");
+        Out.u64(other);
+        Out.str("\n");
+    } else {
+        Out.str("  jmp ");
+        x64a_pfx();
+        Out.str("ax_fault_6\n");
+    }
+    cur = AstNodes[nid].b;
+    while cur != 0 {
+        let arm = ListItems[cur].node_id;
+        x64a_emit_lbl(AstNodes[arm].f);
+        if pay && AstNodes[arm].c != 0 {
+            let member = AstNodes[ListItems[AstNodes[arm].b].node_id].a + 1;
+            let off = asm_field_word_off(sty, member) * 8;
+            let fty = AstNodes[arm].ty;
+            if asm_is_indirect(fty) {
+                x64a_slot_addr(AstNodes[arm].e, "rdi");
+                Out.str("  lea rsi, [rsp + ");
+                Out.u64(off);
+                Out.str("]\n");
+                x64a_memcpy("rdi", "rsi", asm_type_words(fty));
+            } else {
+                Out.str("  mov rax, [rsp + ");
+                Out.u64(off);
+                Out.str("]\n");
+                x64a_store_slot(AstNodes[arm].e, "rax");
+            }
+        }
+        if sbytes > 0 { Out.str("  add rsp, "); Out.u64(sbytes); Out.str("\n"); }
+        if res_ind { Out.str("  mov r10, [rsp]\n"); }
+        x64a_eval_any(AstNodes[arm].a);
+        Out.str("  jmp .L");
+        Out.u64(l_end);
+        Out.str("\n");
+        cur = ListItems[cur].next;
+    }
+    x64a_emit_lbl(l_end);
+    if res_ind { Out.str("  mov r10, [rsp]\n  add rsp, 16\n"); }
+}
+
+fn x64a_assertion(cond: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let l_ok = x64a_lbl();
+    x64a_branch_true(cond, l_ok);
+    Out.str("  jmp ");
+    x64a_pfx();
+    Out.str("ax_fault_6\n");
+    x64a_emit_lbl(l_ok);
+}
+
+fn x64a_range_query(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let all = AstNodes[nid].kind == 110;
+    let slot = AstNodes[nid].e;
+    let l_cond = x64a_lbl();
+    let l_fail = x64a_lbl();
+    let l_done = x64a_lbl();
+    let l_exit = x64a_lbl();
+    x64a_expr(AstNodes[nid].a);
+    x64a_store_slot(slot, "rax");
+    x64a_expr(AstNodes[nid].b);
+    Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+    x64a_emit_lbl(l_cond);
+    x64a_load_slot(slot, "rax");
+    Out.str("  cmp rax, [rsp]\n  jae .L");
+    Out.u64(l_done);
+    Out.str("\n");
+    if all { x64a_branch_false(AstNodes[nid].c, l_fail); }
+    else { x64a_branch_true(AstNodes[nid].c, l_fail); }
+    x64a_load_slot(slot, "rax");
+    Out.str("  inc rax\n");
+    x64a_store_slot(slot, "rax");
+    Out.str("  jmp .L");
+    Out.u64(l_cond);
+    Out.str("\n");
+    x64a_emit_lbl(l_fail);
+    if all { Out.str("  xor eax, eax\n"); } else { Out.str("  mov eax, 1\n"); }
+    Out.str("  add rsp, 16\n  jmp .L");
+    Out.u64(l_exit);
+    Out.str("\n");
+    x64a_emit_lbl(l_done);
+    if all { Out.str("  mov eax, 1\n"); } else { Out.str("  xor eax, eax\n"); }
+    Out.str("  add rsp, 16\n");
+    x64a_emit_lbl(l_exit);
+}
+
+fn x64a_format(pieces: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    Out.str("  lea rax, [rip + .L_empty]\n");
+    let mut cur = pieces;
+    while cur != 0 {
+        Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+        let piece = ListItems[cur].node_id;
+        let ty = AstNodes[piece].ty;
+        x64a_expr(piece);
+        if ty == 2 { Out.str("  mov rdi, rax\n  call "); x64a_pfx(); Out.str("axiom_u64_to_str\n"); }
+        else if ty == 7 { Out.str("  mov rdi, rax\n  call "); x64a_pfx(); Out.str("axiom_i64_to_str\n"); }
+        else if ty == 3 { Out.str("  mov rdi, rax\n  call "); x64a_pfx(); Out.str("axiom_bool_to_str\n"); }
+        Out.str("  mov rsi, rax\n  mov rdi, [rsp]\n  add rsp, 16\n  call ");
+        x64a_pfx();
+        Out.str("axiom_str_concat\n");
+        cur = ListItems[cur].next;
+    }
+}
+
+fn x64a_expr_into(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let k = AstNodes[nid].kind;
+    let ty = AstNodes[nid].ty;
+    if k == 250 || k == 175 || k == 214 || k == 240 || k == 244 { x64a_expr_into(AstNodes[nid].a); return; }
+    if (k == 122 || k == 125) && is_union_type(ty) { x64a_union(nid); return; }
+    if k == 122 { x64a_expr_into(AstNodes[nid].c); return; }
+    if k == 41 || k == 125 { x64a_struct_lit(nid); return; }
+    if k == 61 && has_payloads(ty) {
+        x64a_zero("r10", asm_type_words(ty));
+        Out.str("  mov qword ptr [r10], ");
+        Out.u64(AstNodes[nid].a);
+        Out.str("\n");
+        return;
+    }
+    if k == 215 { x64a_variant_lit(nid); return; }
+    if k == 2 || k == 124 || k == 251 || (k == 123 && !is_struct_type(AstNodes[nid].c)) {
+        let slot = AstNodes[nid].e;
+        x64a_slot_addr(slot, "rsi");
+        x64a_memcpy("r10", "rsi", asm_type_words(ty));
+        if k == 124 && is_owner(ty) { x64a_clear_slot(slot); }
+        return;
+    }
+    if k == 43 || k == 123 {
+        x64a_field_addr(nid, "rsi");
+        x64a_memcpy("r10", "rsi", asm_type_words(ty));
+        return;
+    }
+    if k == 195 { x64a_extract_field(nid); return; }
+    if k == 150 { x64a_tagged(ty, 0, 0); return; }
+    if k == 151 || k == 190 || k == 191 {
+        let mut idx: u64 = 1;
+        if k == 191 { idx = 2; }
+        x64a_tagged(ty, idx, AstNodes[nid].a);
+        return;
+    }
+    if k == 192 { x64a_try(nid); return; }
+    if k == 213 { x64a_option_method(nid); return; }
+    if k == 221 { x64a_result_method(nid); return; }
+    if k == 25 || k == 152 || k == 193 { x64a_cond_or_variant(nid); return; }
+    if k == 210 { x64a_match(nid); return; }
+    if k == 4 { x64a_invoke_call(0, AstNodes[nid].e, 0, 0, 0, AstNodes[nid].b, ty, true, 0); return; }
+    if k == 72 { x64a_invoke_call(2, AstNodes[nid].e, 0, 0, 0, AstNodes[nid].b, ty, true, 0); return; }
+    if k == 7 || k == 100 || k == 112 || k == 253 || k == 254 { x64a_method_call(nid); return; }
+    refuse_node(nid);
+}
+
+fn x64a_expr(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let k = AstNodes[nid].kind;
+    let ty = AstNodes[nid].ty;
+    if k == 1 || k == 9 || k == 61 { x64a_imm("rax", AstNodes[nid].a); return; }
+    if k == 2 || k == 124 || k == 251 || (k == 123 && !is_struct_type(AstNodes[nid].c)) {
+        let slot = AstNodes[nid].e;
+        x64a_load_slot(slot, "rax");
+        if k == 124 && is_owner(ty) { x64a_clear_slot(slot); }
+        return;
+    }
+    if k == 250 || k == 175 || k == 214 || k == 240 || k == 244 { x64a_expr(AstNodes[nid].a); return; }
+    if k == 122 { x64a_expr(AstNodes[nid].c); return; }
+    if k == 41 || k == 125 { x64a_struct_lit(nid); return; }
+    if k == 43 || k == 123 {
+        x64a_field_addr(nid, "r11");
+        if asm_is_option_pair(ty) {
+            Out.str("  mov rax, [r11]\n  mov rdx, [r11 + 8]\n");
+        } else {
+            Out.str("  mov rax, [r11]\n");
+        }
+        return;
+    }
+    if k == 195 { x64a_extract_field(nid); return; }
+    if k == 5 {
+        let id = StrPool.len();
+        let _s = StrPool.insert(AstNodes[nid].tok);
+        Out.str("  lea rax, [rip + .Lstr_");
+        Out.u64(id);
+        Out.str("]\n");
+        return;
+    }
+    if k == 6 {
+        x64a_expr(AstNodes[nid].a);
+        Out.str("  xor rax, 1\n");
+        return;
+    }
+    if k == 32 {
+        x64a_expr(AstNodes[nid].a);
+        Out.str("  neg rax\n  jo ");
+        x64a_pfx();
+        Out.str("ax_fault_1\n");
+        return;
+    }
+    if k == 3 || k == 33 {
+        let op = AstNodes[nid].a;
+        if op == 70 || op == 71 {
+            let l_end = x64a_lbl();
+            x64a_expr(AstNodes[nid].b);
+            Out.str("  test rax, rax\n");
+            if op == 70 { Out.str("  jz .L"); } else { Out.str("  jnz .L"); }
+            Out.u64(l_end);
+            Out.str("\n");
+            x64a_expr(AstNodes[nid].c);
+            x64a_emit_lbl(l_end);
+            return;
+        }
+        if op <= 44 || k == 33 {
+            x64a_arith(op, AstNodes[nid].b, AstNodes[nid].c, ty == 7);
+            return;
+        }
+        let signed = AstNodes[AstNodes[nid].b].ty == 7 || AstNodes[AstNodes[nid].c].ty == 7;
+        x64a_compare(nid);
+        Out.str("  set");
+        Out.str(x64a_cc(op, signed, false));
+        Out.str(" al\n  movzx rax, al\n");
+        return;
+    }
+    if k == 25 || k == 152 || k == 193 { x64a_cond_or_variant(nid); return; }
+    if k == 210 { x64a_match(nid); return; }
+    if k == 192 { x64a_try(nid); return; }
+    if k == 220 || k == 221 { x64a_result_method(nid); return; }
+    if k == 4 { x64a_invoke_call(0, AstNodes[nid].e, 0, 0, 0, AstNodes[nid].b, ty, true, 0); return; }
+    if k == 71 {
+        Out.str("  lea rax, [rip + ");
+        x64a_fn_sym(AstNodes[nid].e);
+        Out.str("]\n");
+        return;
+    }
+    if k == 72 { x64a_invoke_call(2, AstNodes[nid].e, 0, 0, 0, AstNodes[nid].b, ty, true, 0); return; }
+    if k == 7 || k == 100 || k == 112 || k == 253 || k == 254 { x64a_method_call(nid); return; }
+    if k == 180 {
+        let row = AstNodes[nid].e;
+        x64a_invoke_call(1, row, 0, 0, 0, AstNodes[nid].b, Methods[row].abi_ret, false, 0);
+        return;
+    }
+    if k == 8 {
+        let tbl = AstNodes[nid].e;
+        let col = AstNodes[nid].f;
+        x64a_expr(AstNodes[nid].b);
+        Out.str("  cmp rax, [rip + ");
+        x64a_table_sym(tbl, "_len]\n  jae ");
+        x64a_pfx();
+        Out.str("ax_fault_4\n  mov r11, [rip + ");
+        x64a_table_col_sym(tbl, col);
+        Out.str("]\n  mov rax, [r11 + rax*8]\n");
+        return;
+    }
+    if k == 21 {
+        let is_u8 = ty == 10;
+        Out.str("  call ");
+        x64a_pfx();
+        if is_u8 { Out.str("axiom_vec_u8_new\n"); } else { Out.str("axiom_vec_new\n"); }
+        let saved_tmps = CallTmps[0].next;
+        let saved_tmp = State[0].tmp;
+        x64a_push_temp_owner("rax", ty);
+        let mut cur = AstNodes[nid].b;
+        while cur != 0 {
+            Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+            x64a_expr(ListItems[cur].node_id);
+            Out.str("  mov rsi, rax\n  mov rdi, [rsp]\n");
+            if is_u8 {
+                if !x64a_fits_byte(ListItems[cur].node_id) {
+                    Out.str("  cmp rsi, 255\n  ja ");
+                    x64a_pfx();
+                    Out.str("ax_fault_1\n");
+                }
+                Out.str("  call ");
+                x64a_pfx();
+                Out.str("axiom_vec_u8_push\n");
+            } else {
+                Out.str("  call ");
+                x64a_pfx();
+                Out.str("axiom_vec_push\n");
+            }
+            Out.str("  mov rax, [rsp]\n  add rsp, 16\n");
+            cur = ListItems[cur].next;
+        }
+        CallTmps[0].next = saved_tmps;
+        State[0].tmp = saved_tmp;
+        return;
+    }
+    if k == 22 || k == 113 {
+        x64a_expr(AstNodes[nid].b);
+        Out.str("  mov rsi, rax\n");
+        x64a_load_slot(AstNodes[nid].e, "rdi");
+        Out.str("  call ");
+        x64a_pfx();
+        Out.str("axiom_vec_get\n");
+        return;
+    }
+    if k == 150 { x64a_tagged(ty, 0, 0); return; }
+    if k == 151 { x64a_tagged(ty, 1, AstNodes[nid].a); return; }
+    if k == 213 { x64a_option_method(nid); return; }
+    if k == 171 {
+        let def = AstNodes[nid].e;
+        x64a_invoke_call(3, def, 0, 0, 0, AstNodes[nid].b, AstNodes[def].ty, false, 0);
+        if AstNodes[def].ty == 3 { Out.str("  and rax, 1\n"); }
+        return;
+    }
+    if k == 173 {
+        let mut cur = AstNodes[nid].b;
+        while cur != 0 {
+            x64a_expr(ListItems[cur].node_id);
+            cur = ListItems[cur].next;
+        }
+        Out.str("  mov rax, [rip + ");
+        x64a_pfx();
+        Out.str("ax_audit_seq]\n  inc rax\n  mov [rip + ");
+        x64a_pfx();
+        Out.str("ax_audit_seq], rax\n");
+        return;
+    }
+    if k == 181 {
+        let owner = AstNodes[nid].d;
+        let is_new = owns_vector(owner);
+        let row = AstNodes[nid].e;
+        let saved_tmps = CallTmps[0].next;
+        let saved_tmp = State[0].tmp;
+        if is_new {
+            x64a_expr(owner);
+            x64a_push_temp_owner("rax", AstNodes[owner].ty);
+            Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+        }
+        x64a_borrow_texts(AstNodes[nid].b, row);
+        let args = AstNodes[nid].b;
+        let argc = list_len(args);
+        let mut cur = args;
+        while cur != 0 {
+            let arg_node = ListItems[cur].node_id;
+            x64a_expr(arg_node);
+            if owns_vector(arg_node) || x64a_moves_vector(arg_node) {
+                x64a_push_temp_owner("rax", AstNodes[arg_node].ty);
+            }
+            Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+            cur = ListItems[cur].next;
+        }
+        CallTmps[0].next = saved_tmps;
+        State[0].tmp = saved_tmp;
+        if !is_new {
+            x64a_expr(owner);
+            Out.str("  mov r11, rax\n");
+        }
+        let mut i = argc;
+        while i > 0 {
+            Out.str("  mov ");
+            Out.str(x64a_arg_reg(i));
+            Out.str(", [rsp]\n  add rsp, 16\n");
+            i -= 1;
+        }
+        x64a_check_u8_byte(row, args, argc);
+        if is_new { Out.str("  mov rdi, [rsp]\n"); } else { Out.str("  mov rdi, r11\n"); }
+        Out.str("  call ");
+        x64a_rt_sym(Methods[row].symbol);
+        Out.str("\n");
+        if Methods[row].abi_ret == 3 { Out.str("  and rax, 1\n"); }
+        if is_new {
+            Out.str("  sub rsp, 16\n  mov [rsp], rax\n  mov [rsp + 8], rdx\n  mov rdi, [rsp + 16]\n");
+            x64a_emit_drop_call(AstNodes[owner].ty);
+            Out.str("  mov rax, [rsp]\n  mov rdx, [rsp + 8]\n  add rsp, 32\n");
+        }
+        return;
+    }
+    if k == 127 { x64a_load_slot(AstNodes[nid].e, "rax"); return; }
+    if k == 110 || k == 111 { x64a_range_query(nid); return; }
+    if k == 242 { x64a_format(AstNodes[nid].b); return; }
+    if k == 172 { x64a_assertion(AstNodes[nid].a); return; }
+    refuse_node(nid);
+}
+
+// ============================================================================
+// STATEMENTS, BLOCKS & FUNCTIONS
+// ============================================================================
+
+fn x64a_epilogue(fi: u64)
+    uses { AstNodes, Params, Fns, SymTab, Out }
+{
+    let n = x64a_saved_count(fi);
+    if n > 0 {
+        Out.str("  lea rsp, [rbp - ");
+        Out.u64(n * 8);
+        Out.str("]\n");
+    } else {
+        Out.str("  mov rsp, rbp\n");
+    }
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        Out.str("  pop ");
+        Out.str(x64a_reg_name(i));
+        Out.str("\n");
+    }
+    Out.str("  pop rbp\n  ret\n");
+}
+
+fn x64a_ret(value: u64, live: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let fi = State[0].fn_id;
+    let has_clean = x64a_has_cleanup(live, 0);
+    let ret_ind = value != 0 && asm_is_indirect(AstNodes[value].ty);
+    if value != 0 {
+        if ret_ind {
+            Out.str("  mov r10, [rbp - ");
+            Out.u64(x64a_sret_off(fi));
+            Out.str("]\n");
+            x64a_expr_into(value);
+        } else if AstNodes[value].ty == 5 && AstNodes[value].kind == 2 {
+            x64a_load_slot(AstNodes[value].e, "rax");
+            x64a_clear_slot(AstNodes[value].e);
+        } else {
+            x64a_expr(value);
+        }
+    } else {
+        Out.str("  xor eax, eax\n");
+    }
+    let given = x64a_resource_entry(value, live);
+    if given != 0 { CallTmps[given].entry = 6; }
+    if has_clean {
+        if !ret_ind {
+            Out.str("  sub rsp, 16\n  mov [rsp], rax\n  mov [rsp + 8], rdx\n");
+        }
+        x64a_emit_cleanup(live, 0, 0);
+        if !ret_ind {
+            Out.str("  mov rax, [rsp]\n  mov rdx, [rsp + 8]\n  add rsp, 16\n");
+        }
+    }
+    if given != 0 { CallTmps[given].entry = 3; }
+    x64a_epilogue(fi);
+}
+
+fn x64a_table_assign(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let tbl = AstNodes[nid].e;
+    let col = AstNodes[nid].f;
+    let op = AstNodes[nid].a;
+    x64a_expr(AstNodes[nid].b);
+    Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+    x64a_expr(AstNodes[nid].c);
+    Out.str("  mov rcx, rax\n  mov rax, [rsp]\n  add rsp, 16\n  cmp rax, [rip + ");
+    x64a_table_sym(tbl, "_len]\n  jae ");
+    x64a_pfx();
+    Out.str("ax_fault_4\n  mov r11, [rip + ");
+    x64a_table_col_sym(tbl, col);
+    Out.str("]\n  lea r11, [r11 + rax*8]\n");
+    if op == 50 {
+        Out.str("  mov [r11], rcx\n");
+        return;
+    }
+    Out.str("  mov rax, [r11]\n");
+    x64a_arith_regs(op - 300, AstNodes[nid].ty == 7, AstNodes[AstNodes[nid].c].kind == 1);
+    Out.str("  mov [r11], rax\n");
+}
+
+fn x64a_block(blk: u64, outer: u64) -> bool
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let mut live = outer;
+    let mut cur = AstNodes[blk].a;
+    while cur != 0 {
+        let nid = ListItems[cur].node_id;
+        let k = AstNodes[nid].kind;
+        CallTmps[0].next = live;
+        if k == 10 || k == 11 {
+            let rhs = AstNodes[nid].c;
+            let rty = AstNodes[rhs].ty;
+            let slot = AstNodes[nid].e;
+            let owner = is_owner(rty);
+            if k == 11 && AstNodes[AstNodes[nid].a].kind == 43 {
+                let lhs = AstNodes[nid].a;
+                if asm_is_indirect(rty) {
+                    let b = x64a_align16(asm_type_words(rty) * 8);
+                    Out.str("  sub rsp, ");
+                    Out.u64(b);
+                    Out.str("\n  mov r10, rsp\n");
+                    x64a_expr_into(rhs);
+                    if owner {
+                        x64a_field_addr(lhs, "rdi");
+                        x64a_drop_vec_addr("rdi", rty);
+                    }
+                    x64a_field_addr(lhs, "rdi");
+                    Out.str("  mov rsi, rsp\n");
+                    x64a_memcpy("rdi", "rsi", asm_type_words(rty));
+                    Out.str("  add rsp, ");
+                    Out.u64(b);
+                    Out.str("\n");
+                } else if asm_is_option_pair(rty) {
+                    x64a_expr(rhs);
+                    x64a_field_addr(lhs, "r11");
+                    Out.str("  mov [r11], rax\n  mov [r11 + 8], rdx\n");
+                } else {
+                    x64a_expr(rhs);
+                    if owner {
+                        Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+                        x64a_field_addr(lhs, "rdi");
+                        x64a_drop_vec_addr("rdi", rty);
+                        Out.str("  mov rax, [rsp]\n  add rsp, 16\n");
+                    }
+                    x64a_field_addr(lhs, "r11");
+                    Out.str("  mov [r11], rax\n");
+                }
+            } else if asm_is_indirect(rty) {
+                if k == 10 {
+                    x64a_slot_addr(slot, "r10");
+                    x64a_expr_into(rhs);
+                } else {
+                    let b = x64a_align16(asm_type_words(rty) * 8);
+                    Out.str("  sub rsp, ");
+                    Out.u64(b);
+                    Out.str("\n  mov r10, rsp\n");
+                    x64a_expr_into(rhs);
+                    if owner { x64a_drop_vec_slot(slot, rty); }
+                    x64a_slot_addr(slot, "rdi");
+                    Out.str("  mov rsi, rsp\n");
+                    x64a_memcpy("rdi", "rsi", asm_type_words(rty));
+                    Out.str("  add rsp, ");
+                    Out.u64(b);
+                    Out.str("\n");
+                }
+            } else {
+                x64a_expr(rhs);
+                if k == 11 && owner {
+                    Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+                    x64a_drop_vec_slot(slot, rty);
+                    Out.str("  mov rax, [rsp]\n  add rsp, 16\n");
+                }
+                x64a_store_slot(slot, "rax");
+            }
+            if k == 10 && owner { live = x64a_push_cleanup(2, slot, rty, live); }
+            if k == 10 && owns_resource(rty) { live = x64a_push_cleanup(3, slot, rty, live); }
+        } else if k == 12 {
+            x64a_ret(AstNodes[nid].a, live);
+            return true;
+        } else if k == 13 {
+            let l_else = x64a_lbl();
+            let l_end = x64a_lbl();
+            let else_blk = AstNodes[nid].c;
+            x64a_branch_false(AstNodes[nid].a, l_else);
+            let then_ends = x64a_block(AstNodes[nid].b, live);
+            if !then_ends && else_blk != 0 {
+                Out.str("  jmp .L");
+                Out.u64(l_end);
+                Out.str("\n");
+            }
+            x64a_emit_lbl(l_else);
+            let mut else_ends = false;
+            if else_blk != 0 { else_ends = x64a_block(else_blk, live); }
+            if then_ends && else_ends { return true; }
+            if else_blk != 0 { x64a_emit_lbl(l_end); }
+        } else if k == 14 {
+            let l_cond = x64a_lbl();
+            let l_end = x64a_lbl();
+            x64a_emit_lbl(l_cond);
+            x64a_branch_false(AstNodes[nid].a, l_end);
+            let boundary = x64a_push_loop(l_cond, l_end, live);
+            if !x64a_block(AstNodes[nid].b, boundary) {
+                Out.str("  jmp .L");
+                Out.u64(l_cond);
+                Out.str("\n");
+            }
+            x64a_emit_lbl(l_end);
+        } else if k == 270 {
+            let slot = AstNodes[nid].e;
+            let l_cond = x64a_lbl();
+            let l_step = x64a_lbl();
+            let l_end = x64a_lbl();
+            x64a_expr(AstNodes[nid].a);
+            x64a_store_slot(slot, "rax");
+            x64a_expr(AstNodes[nid].c);
+            Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+            x64a_emit_lbl(l_cond);
+            x64a_load_slot(slot, "rax");
+            Out.str("  cmp rax, [rsp]\n");
+            if AstNodes[nid].ty == 7 { Out.str("  jge .L"); } else { Out.str("  jae .L"); }
+            Out.u64(l_end);
+            Out.str("\n");
+            let boundary = x64a_push_loop(l_step, l_end, live);
+            if !x64a_block(AstNodes[nid].b, boundary) {
+                Out.str("  jmp .L");
+                Out.u64(l_step);
+                Out.str("\n");
+            }
+            x64a_emit_lbl(l_step);
+            x64a_load_slot(slot, "rax");
+            Out.str("  inc rax\n");
+            x64a_store_slot(slot, "rax");
+            Out.str("  jmp .L");
+            Out.u64(l_cond);
+            Out.str("\n");
+            x64a_emit_lbl(l_end);
+            Out.str("  add rsp, 16\n");
+        } else if k == 160 || k == 161 {
+            x64a_emit_cleanup(live, 0, k);
+            return true;
+        } else if k == 15 {
+            let expr = AstNodes[nid].a;
+            let ety = AstNodes[expr].ty;
+            if asm_is_indirect(ety) {
+                let b = x64a_align16(asm_type_words(ety) * 8);
+                Out.str("  sub rsp, ");
+                Out.u64(b);
+                Out.str("\n  mov r10, rsp\n");
+                x64a_expr_into(expr);
+                if owns_resource(ety) {
+                    let drop_fi = AstNodes[struct_def(ety)].ty - 1;
+                    Out.str("  mov rdi, rsp\n  call ");
+                    x64a_fn_sym(drop_fi);
+                    Out.str("\n");
+                } else if is_owner(ety) {
+                    Out.str("  mov rdi, rsp\n");
+                    x64a_drop_vec_addr("rdi", ety);
+                }
+                Out.str("  add rsp, ");
+                Out.u64(b);
+                Out.str("\n");
+            } else {
+                x64a_expr(expr);
+                if owns_vector(expr) {
+                    Out.str("  mov rdi, rax\n");
+                    x64a_emit_drop_call(ety);
+                } else if owns_resource(ety) {
+                    let drop_fi = AstNodes[struct_def(ety)].ty - 1;
+                    Out.str("  mov rdi, rax\n  call ");
+                    x64a_fn_sym(drop_fi);
+                    Out.str("\n");
+                }
+            }
+        } else if k == 16 {
+            x64a_table_assign(nid);
+        } else if k == 17 {
+            Out.str("  call ");
+            x64a_pfx();
+            Out.str("axiom_arena_enter\n");
+            let boundary = x64a_push_cleanup(4, 0, 0, live);
+            if x64a_block(AstNodes[nid].a, boundary) { return true; }
+            x64a_emit_cleanup(boundary, live, 0);
+        } else {
+            refuse_node(nid);
+        }
+        cur = ListItems[cur].next;
+    }
+    CallTmps[0].next = live;
+    let result = AstNodes[blk].b;
+    if result != 0 {
+        if AstNodes[result].ty != 1 {
+            x64a_ret(result, live);
+            return true;
+        }
+        x64a_expr(result);
+    }
+    x64a_emit_cleanup(live, outer, 0);
+    false
+}
+
+fn x64a_fn(fi: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    State[0].fn_id = fi;
+    State[0].tmp = x64a_temp_base(fi);
+    let saved = x64a_saved_count(fi);
+    let sub_b = x64a_sub_bytes(fi);
+    Out.str(".p2align 4\n");
+    x64a_fn_sym(fi);
+    Out.str(":\n  push rbp\n  mov rbp, rsp\n");
+    let mut i: u64 = 0;
+    while i < saved {
+        Out.str("  push ");
+        Out.str(x64a_reg_name(i));
+        Out.str("\n");
+        i += 1;
+    }
+    if sub_b > 0 {
+        Out.str("  sub rsp, ");
+        Out.u64(sub_b);
+        Out.str("\n");
+    }
+    if asm_is_indirect(Fns[fi].ret) {
+        Out.str("  mov [rbp - ");
+        Out.u64(x64a_sret_off(fi));
+        Out.str("], r10\n");
+    }
+    // Save incoming System V AMD64 params (`rdi, rsi, rdx, rcx, r8, r9`, then `[rbp + 16 + ...]`).
+    let pc = Fns[fi].param_count;
+    let mut reg: u64 = 0;
+    i = 0;
+    while i < pc {
+        let ty = x64a_slot_ty(fi, i);
+        if x64a_slot_is_mut_self(fi, i) {
+            Out.str("  mov rbx, rdi\n");
+            reg += 1;
+        } else if asm_is_option_pair(ty) {
+            if reg < 6 { Out.str("  mov rax, "); Out.str(x64a_arg_reg(reg)); Out.str("\n"); }
+            else { Out.str("  mov rax, [rbp + "); Out.u64(16 + (reg - 6) * 8); Out.str("]\n"); }
+            if reg + 1 < 6 { Out.str("  mov r11, "); Out.str(x64a_arg_reg(reg + 1)); Out.str("\n"); }
+            else { Out.str("  mov r11, [rbp + "); Out.u64(16 + (reg - 5) * 8); Out.str("]\n"); }
+            let off = x64a_slot_off(fi, i);
+            Out.str("  mov [rbp - ");
+            Out.u64(off);
+            Out.str("], rax\n  mov [rbp - ");
+            Out.u64(off - 8);
+            Out.str("], r11\n");
+            reg += 2;
+        } else if asm_is_indirect(ty) {
+            // Preserve caller-saved arg registers by saving r8/r9/rcx only if needed:
+            // Use `r10`/`r11` loop-free when possible; for >6 words save arg regs first!
+            if reg < 6 {
+                Out.str("  mov r10, ");
+                Out.str(x64a_arg_reg(reg));
+                Out.str("\n");
+            } else {
+                Out.str("  mov r10, [rbp + ");
+                Out.u64(16 + (reg - 6) * 8);
+                Out.str("]\n");
+            }
+            let off = x64a_slot_off(fi, i);
+            let words = asm_type_words(ty);
+            let mut w: u64 = 0;
+            while w < words {
+                Out.str("  mov rax, [r10 + ");
+                Out.u64(w * 8);
+                Out.str("]\n  mov [rbp - ");
+                Out.u64(off - w * 8);
+                Out.str("], rax\n");
+                w += 1;
+            }
+            reg += 1;
+        } else {
+            if reg < 6 {
+                x64a_store_slot(i, x64a_arg_reg(reg));
+            } else {
+                Out.str("  mov rax, [rbp + ");
+                Out.u64(16 + (reg - 6) * 8);
+                Out.str("]\n");
+                x64a_store_slot(i, "rax");
+            }
+            reg += 1;
+        }
+        i += 1;
+    }
+
+    let mut cur = Fns[fi].req_head;
+    while cur != 0 {
+        x64a_assertion(ListItems[cur].node_id);
+        cur = ListItems[cur].next;
+    }
+    let mut live: u64 = 0;
+    i = 0;
+    cur = Fns[fi].param_head;
+    while cur != 0 {
+        if vector_mode(cur) == 93 {
+            live = x64a_push_cleanup(2, i, 5, live);
+        }
+        i += 1;
+        cur = Params[cur].next;
+    }
+    if !x64a_block(Fns[fi].body, live) {
+        x64a_emit_cleanup(live, 0, 0);
+        Out.str("  xor eax, eax\n");
+        x64a_epilogue(fi);
+    }
+    Out.str("\n");
+}
+
+// ============================================================================
+// TABLE INSERT HELPERS, PRELUDE & MODULE DRIVER
+// ============================================================================
+
+fn x64a_emit_table_insert(tbl: u64)
+    uses { State, Tokens, Tables, Out }
+{
+    let cols = Tables[tbl].col_count;
+    let l_write = x64a_lbl();
+    Out.str(".p2align 4\n");
+    x64a_table_sym(tbl, "_insert:\n");
+    Out.str("  push rbp\n  mov rbp, rsp\n  mov r10, [rip + ");
+    x64a_table_sym(tbl, "_len]\n  mov r11, [rip + ");
+    x64a_table_sym(tbl, "_cap]\n  cmp r10, r11\n  jb .L");
+    Out.u64(l_write);
+    Out.str("\n  push rbx\n  push r12\n  push r13\n  push r14\n  sub rsp, 48\n");
+    Out.str("  mov [rsp], rdi\n  mov [rsp + 8], rsi\n  mov [rsp + 16], rdx\n  mov [rsp + 24], rcx\n  mov [rsp + 32], r8\n  mov [rsp + 40], r9\n");
+    Out.str("  mov rbx, r10\n  mov r12, r11\n  mov r13, r12\n  shl r13, 1\n  mov r14, 1024\n  test r12, r12\n  cmove r13, r14\n");
+    let mut i: u64 = 0;
+    while i < cols {
+        Out.str("  mov rdi, [rip + ");
+        x64a_table_col_sym(tbl, i);
+        Out.str("]\n  mov rsi, r12\n  shl rsi, 3\n  mov rdx, r13\n  shl rdx, 3\n  call ");
+        x64a_pfx();
+        Out.str("axiom_realloc_aligned\n  mov [rip + ");
+        x64a_table_col_sym(tbl, i);
+        Out.str("], rax\n");
+        i += 1;
+    }
+    Out.str("  mov [rip + ");
+    x64a_table_sym(tbl, "_cap], r13\n  mov r10, rbx\n");
+    Out.str("  mov rdi, [rsp]\n  mov rsi, [rsp + 8]\n  mov rdx, [rsp + 16]\n  mov rcx, [rsp + 24]\n  mov r8, [rsp + 32]\n  mov r9, [rsp + 40]\n");
+    Out.str("  add rsp, 48\n  pop r14\n  pop r13\n  pop r12\n  pop rbx\n");
+    x64a_emit_lbl(l_write);
+    i = 0;
+    while i < cols {
+        Out.str("  mov r11, [rip + ");
+        x64a_table_col_sym(tbl, i);
+        Out.str("]\n");
+        if i < 6 {
+            Out.str("  mov [r11 + r10*8], ");
+            Out.str(x64a_arg_reg(i));
+            Out.str("\n");
+        } else {
+            Out.str("  mov rax, [rbp + ");
+            Out.u64(16 + (i - 6) * 8);
+            Out.str("]\n  mov [r11 + r10*8], rax\n");
+        }
+        i += 1;
+    }
+    Out.str("  mov rax, r10\n  inc r10\n  mov [rip + ");
+    x64a_table_sym(tbl, "_len], r10\n  pop rbp\n  ret\n\n");
+}
+
+fn x64a_emit_table_bss(tbl: u64)
+    uses { State, Tokens, Tables, Out }
+{
+    let cols = Tables[tbl].col_count;
+    if x64a_darwin() {
+        Out.str(".zerofill __DATA,__bss,");
+        x64a_table_sym(tbl, "_len,8,3\n.zerofill __DATA,__bss,");
+        x64a_table_sym(tbl, "_cap,8,3\n");
+        let mut i: u64 = 0;
+        while i < cols {
+            Out.str(".zerofill __DATA,__bss,");
+            x64a_table_col_sym(tbl, i);
+            Out.str(",8,3\n");
+            i += 1;
+        }
+        return;
+    }
+    Out.str(".lcomm ");
+    x64a_table_sym(tbl, "_len, 8\n.lcomm ");
+    x64a_table_sym(tbl, "_cap, 8\n");
+    let mut i: u64 = 0;
+    while i < cols {
+        Out.str(".lcomm ");
+        x64a_table_col_sym(tbl, i);
+        Out.str(", 8\n");
+        i += 1;
+    }
+}
+
+fn x64a_emit_prelude()
+    uses { State, Out }
+{
+    Out.str("# Emitted by Axiom Native x86_64 Assembly Backend (boot_x86_64_asm.ax)\n");
+    Out.str(".intel_syntax noprefix\n");
+    if x64a_darwin() {
+        Out.str(".section __TEXT,__text,regular,pure_instructions\n\n");
+    } else {
+        Out.str(".text\n\n");
+    }
+    let mut code: u64 = 1;
+    while code <= 8 {
+        Out.str(".p2align 4\n");
+        x64a_pfx();
+        Out.str("ax_fault_");
+        Out.u64(code);
+        Out.str(":\n  mov edi, ");
+        Out.u64(code);
+        Out.str("\n  jmp ");
+        x64a_pfx();
+        Out.str("axiom_fault\n");
+        code += 1;
+    }
+
+    // Print helpers (zero varargs!)
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_print_str:\n");
+    Out.str("  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  push r13\n  sub rsp, 8\n");
+    Out.str("  mov rbx, rdi\n  call "); x64a_pfx(); Out.str("axiom_str_len\n  mov r12, rax\n  xor r13d, r13d\n");
+    Out.str("1:\n  cmp r13, r12\n  jae 2f\n  movzx edi, byte ptr [rbx + r13]\n  call "); x64a_pfx(); Out.str("putchar\n  inc r13\n  jmp 1b\n");
+    Out.str("2:\n  add rsp, 8\n  pop r13\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_print_u64:\n");
+    Out.str("  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  sub rsp, 32\n");
+    Out.str("  lea rbx, [rsp + 32]\n  mov r12, rbx\n  mov rax, rdi\n  mov rcx, 10\n");
+    Out.str("1:\n  xor edx, edx\n  div rcx\n  add dl, 48\n  dec rbx\n  mov [rbx], dl\n  test rax, rax\n  jnz 1b\n");
+    Out.str("2:\n  cmp rbx, r12\n  jae 3f\n  movzx edi, byte ptr [rbx]\n  inc rbx\n  call "); x64a_pfx(); Out.str("putchar\n  jmp 2b\n");
+    Out.str("3:\n  add rsp, 32\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_print_i64:\n");
+    Out.str("  push rbp\n  mov rbp, rsp\n  push rbx\n  sub rsp, 8\n");
+    Out.str("  mov rbx, rdi\n  test rbx, rbx\n  jge 1f\n  neg rbx\n  mov edi, 45\n  call "); x64a_pfx(); Out.str("putchar\n");
+    Out.str("1:\n  mov rdi, rbx\n  call "); x64a_pfx(); Out.str("ax_print_u64\n  add rsp, 8\n  pop rbx\n  pop rbp\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_print_bool:\n");
+    Out.str("  lea rax, [rip + .L_true]\n  lea rcx, [rip + .L_false]\n  test rdi, rdi\n  cmove rax, rcx\n  mov rdi, rax\n  jmp ");
+    x64a_pfx(); Out.str("ax_print_str\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_print_sp:\n  mov edi, 32\n  jmp "); x64a_pfx(); Out.str("putchar\n");
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_print_nl:\n  mov edi, 10\n  jmp "); x64a_pfx(); Out.str("putchar\n");
+
+    // Text, Io, Vec, Map helpers
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_str_byte_at:\n");
+    Out.str("  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  mov rbx, rdi\n  mov r12, rsi\n  call "); x64a_pfx(); Out.str("axiom_str_len\n");
+    Out.str("  cmp r12, rax\n  jb 1f\n  mov rdi, r12\n  mov rsi, rax\n  call "); x64a_pfx(); Out.str("axiom_str_index_fault\n");
+    Out.str("1:\n  movzx rax, byte ptr [rbx + r12]\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_str_byte_at_or:\n");
+    Out.str("  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  push r13\n  sub rsp, 8\n");
+    Out.str("  mov rbx, rdi\n  mov r12, rsi\n  mov r13, rdx\n  call "); x64a_pfx(); Out.str("axiom_str_len\n");
+    Out.str("  cmp r12, rax\n  jae 1f\n  movzx rax, byte ptr [rbx + r12]\n  jmp 2f\n1:\n  mov rax, r13\n2:\n  add rsp, 8\n  pop r13\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_str_slice_eq:\n  sub rdx, rsi\n  jmp "); x64a_pfx(); Out.str("axiom_str_eq_slice\n");
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_str_slices_eq:\n  sub rdx, rsi\n  sub r8, rcx\n  cmp rdx, r8\n  jne 1f\n  jmp "); x64a_pfx(); Out.str("axiom_str_slice_eq\n1:\n  xor eax, eax\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_str_parse_u64:\n");
+    Out.str("  push rbp\n  mov rbp, rsp\n  sub rsp, 16\n  mov qword ptr [rsp], 0\n  mov rsi, rsp\n  call "); x64a_pfx(); Out.str("axiom_str_parse_u64\n");
+    Out.str("  mov rdx, [rsp]\n  add rsp, 16\n  pop rbp\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_str_find_index:\n  cmp rsi, 256\n  jae "); x64a_pfx(); Out.str("ax_fault_6\n  jmp "); x64a_pfx(); Out.str("axiom_str_find_byte\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_str_find_byte:\n  push rbp\n  mov rbp, rsp\n  call "); x64a_pfx(); Out.str("ax_str_find_index\n");
+    Out.str("  xor edx, edx\n  test rax, rax\n  cmovge rdx, rax\n  setge al\n  movzx rax, al\n  pop rbp\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_io_arg:\n  push rbp\n  mov rbp, rsp\n  call "); x64a_pfx(); Out.str("axiom_io_try_arg\n");
+    Out.str("  mov rdx, rax\n  test rdx, rdx\n  setne al\n  movzx rax, al\n  pop rbp\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_io_read_file:\n  push rbp\n  mov rbp, rsp\n  call "); x64a_pfx(); Out.str("axiom_io_try_read_file\n");
+    Out.str("  mov rdx, rax\n  test rdx, rdx\n  setne al\n  movzx rax, al\n  pop rbp\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_map_get_or:\n");
+    Out.str("  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  push r13\n  sub rsp, 8\n  mov rbx, rdi\n  mov r12, rsi\n  mov r13, rdx\n");
+    Out.str("  call "); x64a_pfx(); Out.str("axiom_map_has\n  test al, 1\n  jz 1f\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_map_get\n  jmp 2f\n1:\n  mov rax, r13\n2:\n  add rsp, 8\n  pop r13\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_smap_get_or:\n");
+    Out.str("  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  push r13\n  sub rsp, 8\n  mov rbx, rdi\n  mov r12, rsi\n  mov r13, rdx\n");
+    Out.str("  call "); x64a_pfx(); Out.str("axiom_smap_has\n  test rax, rax\n  jz 1f\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_smap_get\n  jmp 2f\n1:\n  mov rax, r13\n2:\n  add rsp, 8\n  pop r13\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_vec_get:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  mov rbx, rdi\n  mov r12, rsi\n  call "); x64a_pfx(); Out.str("axiom_vec_len\n");
+    Out.str("  cmp r12, rax\n  jae 1f\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_vec_get\n  mov rdx, rax\n  mov eax, 1\n  jmp 2f\n1:\n  xor eax, eax\n  xor edx, edx\n2:\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_vec_u8_get:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  mov rbx, rdi\n  mov r12, rsi\n  call "); x64a_pfx(); Out.str("axiom_vec_u8_len\n");
+    Out.str("  cmp r12, rax\n  jae 1f\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_vec_u8_get\n  mov rdx, rax\n  mov eax, 1\n  jmp 2f\n1:\n  xor eax, eax\n  xor edx, edx\n2:\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_vec_pop:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  sub rsp, 8\n  mov rbx, rdi\n  call "); x64a_pfx(); Out.str("axiom_vec_len\n");
+    Out.str("  test rax, rax\n  jz 1f\n  mov rdi, rbx\n  call "); x64a_pfx(); Out.str("axiom_vec_pop\n  mov rdx, rax\n  mov eax, 1\n  jmp 2f\n1:\n  xor eax, eax\n  xor edx, edx\n2:\n  add rsp, 8\n  pop rbx\n  pop rbp\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_vec_u8_pop:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  sub rsp, 8\n  mov rbx, rdi\n  call "); x64a_pfx(); Out.str("axiom_vec_u8_len\n");
+    Out.str("  test rax, rax\n  jz 1f\n  mov rdi, rbx\n  call "); x64a_pfx(); Out.str("axiom_vec_u8_pop\n  mov rdx, rax\n  mov eax, 1\n  jmp 2f\n1:\n  xor eax, eax\n  xor edx, edx\n2:\n  add rsp, 8\n  pop rbx\n  pop rbp\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_map_get:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  mov rbx, rdi\n  mov r12, rsi\n  call "); x64a_pfx(); Out.str("axiom_map_has\n");
+    Out.str("  test al, 1\n  jz 1f\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_map_get\n  mov rdx, rax\n  mov eax, 1\n  jmp 2f\n1:\n  xor eax, eax\n  xor edx, edx\n2:\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_map_read:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  mov rbx, rdi\n  mov r12, rsi\n  call "); x64a_pfx(); Out.str("axiom_map_has\n");
+    Out.str("  test al, 1\n  jz "); x64a_pfx(); Out.str("ax_fault_8\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_map_get\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_smap_get:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  mov rbx, rdi\n  mov r12, rsi\n  call "); x64a_pfx(); Out.str("axiom_smap_has\n");
+    Out.str("  test rax, rax\n  jz 1f\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_smap_get\n  mov rdx, rax\n  mov eax, 1\n  jmp 2f\n1:\n  xor eax, eax\n  xor edx, edx\n2:\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_smap_read:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  mov rbx, rdi\n  mov r12, rsi\n  call "); x64a_pfx(); Out.str("axiom_smap_has\n");
+    Out.str("  test rax, rax\n  jz "); x64a_pfx(); Out.str("ax_fault_8\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_smap_get\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+
+    // Bulk SoA helpers
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_fill_seq:\n");
+    Out.str("  test rcx, rcx\n  jz 3f\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  push r13\n  push r14\n  push r15\n  sub rsp, 8\n");
+    Out.str("  mov rbx, rdi\n  mov r12, rsi\n  mov r13, rdx\n  mov r14, rcx\n  mov r15, r8\n  mov r9, [r12]\n");
+    Out.str("  movabs rax, 1152921504606846975\n  sub rax, r9\n  cmp r14, rax\n  ja "); x64a_pfx(); Out.str("ax_fault_5\n");
+    Out.str("  lea rdx, [r9 + r14]\n  mov rsi, [r13]\n  cmp rdx, rsi\n  jbe 1f\n  mov rdi, [rbx]\n  mov rcx, 8\n  call "); x64a_pfx(); Out.str("axiom_table_realloc_col\n");
+    Out.str("  mov [rbx], rax\n  mov r9, [r12]\n  lea rdx, [r9 + r14]\n  mov [r13], rdx\n");
+    Out.str("1:\n  mov r9, [r12]\n  mov rdi, [rbx]\n  lea rdi, [rdi + r9*8]\n  xor ecx, ecx\n  mov rax, r15\n");
+    Out.str("2:\n  cmp rcx, r14\n  jae 4f\n  mov [rdi + rcx*8], rax\n  inc rax\n  inc rcx\n  jmp 2b\n");
+    Out.str("4:\n  add r9, r14\n  mov [r12], r9\n  add rsp, 8\n  pop r15\n  pop r14\n  pop r13\n  pop r12\n  pop rbx\n  pop rbp\n3:\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_map:\n");
+    Out.str("  xor r8d, r8d\n1:\n  cmp r8, rsi\n  jae 2f\n  mov rax, [rdi + r8*8]\n  imul rax, rdx\n  add rax, rcx\n  mov [rdi + r8*8], rax\n  inc r8\n  jmp 1b\n2:\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_apply1:\n");
+    Out.str("  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  push r13\n  push r14\n");
+    Out.str("  mov rbx, rdi\n  mov r12, rsi\n  mov r13, rdx\n  xor r14d, r14d\n");
+    Out.str("1:\n  cmp r14, r13\n  jae 2f\n  mov rdi, [r12 + r14*8]\n  call rbx\n  mov [r12 + r14*8], rax\n  inc r14\n  jmp 1b\n");
+    Out.str("2:\n  pop r14\n  pop r13\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_apply2:\n");
+    Out.str("  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  push r13\n  push r14\n  push r15\n  sub rsp, 8\n");
+    Out.str("  mov rbx, rdi\n  mov r12, rsi\n  mov r13, rdx\n  mov r15, rcx\n  xor r14d, r14d\n");
+    Out.str("1:\n  cmp r14, r13\n  jae 2f\n  mov rdi, [r12 + r14*8]\n  mov rsi, r15\n  call rbx\n  mov [r12 + r14*8], rax\n  inc r14\n  jmp 1b\n");
+    Out.str("2:\n  add rsp, 8\n  pop r15\n  pop r14\n  pop r13\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n\n");
+}
+
+fn x64a_emit_str_const(id: u64, tok: u64)
+    uses { State, Tokens, Out }
+{
+    let text = State[0].text;
+    let start = Tokens[tok].start;
+    let end = start + Tokens[tok].len;
+    Out.str(".Lstr_");
+    Out.u64(id);
+    Out.str(":\n  .byte ");
+    let mut i = start;
+    while i < end {
+        let mut b = text.byte_at_or(i, 0);
+        if b == 92 {
+            i += 1;
+            b = text.byte_at_or(i, 0);
+            if b == 110 { b = 10; }
+            else if b == 116 { b = 9; }
+            else if b == 114 { b = 13; }
+        }
+        Out.u64(b);
+        Out.str(", ");
+        i += 1;
+    }
+    Out.str("0\n");
+}
+
+fn emit_x86_64_asm_inner(darwin: bool, is_tests: bool) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let mut main_fi: u64 = 0;
+    if !is_tests {
+        main_fi = find_main();
+    }
+    Out.reset();
+    CallTmps.clear();
+    StrPool.clear();
+    State[0].lbl = 0;
+    if darwin { State[0].cur_lbl = 2; } else { State[0].cur_lbl = 0; }
+    let _c0 = CallTmps.insert(0, 0, 0, 0, 0);
+
+    x64a_emit_prelude();
+
+    let mut ti: u64 = 0;
+    while ti < Tables.len() {
+        x64a_emit_table_insert(ti);
+        ti += 1;
+    }
+
+    let cc = concrete_count();
+    let mut fi: u64 = 0;
+    while fi < cc {
+        x64a_fn(fi);
+        fi += 1;
+    }
+    if is_tests {
+        fi = cc;
+        while fi < Fns.len() {
+            if Fns[fi].generic_def != 0 && AstNodes[Fns[fi].generic_def].kind == 271 {
+                x64a_fn(fi);
+            }
+            fi += 1;
+        }
+    }
+
+    Out.str(".globl ");
+    x64a_pfx();
+    Out.str("main\n.p2align 4\n");
+    x64a_pfx();
+    Out.str("main:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  sub rsp, 8\n  call ");
+    x64a_pfx();
+    Out.str("axiom_io_set_args\n");
+    if is_tests {
+        let mut passed: u64 = 0;
+        fi = Fns.len();
+        while fi > cc {
+            fi -= 1;
+            if Fns[fi].generic_def != 0 && AstNodes[Fns[fi].generic_def].kind == 271 {
+                ti = 0;
+                while ti < Tables.len() {
+                    Out.str("  mov qword ptr [rip + ");
+                    x64a_table_sym(ti, "_len], 0\n");
+                    ti += 1;
+                }
+                Out.str("  call ");
+                x64a_fn_sym(fi);
+                Out.str("\n");
+                let sid = StrPool.len();
+                let _sp = StrPool.insert(AstNodes[Fns[fi].generic_def].a);
+                Out.str("  lea rdi, [rip + .L_test_pass]\n  call ");
+                x64a_pfx();
+                Out.str("ax_print_str\n  lea rdi, [rip + .Lstr_");
+                Out.u64(sid);
+                Out.str("]\n  call ");
+                x64a_pfx();
+                Out.str("ax_print_str\n  call ");
+                x64a_pfx();
+                Out.str("ax_print_nl\n");
+                passed += 1;
+            }
+        }
+        Out.str("  call ");
+        x64a_pfx();
+        Out.str("axiom_program_end\n  lea rdi, [rip + .L_test_sum]\n  call ");
+        x64a_pfx();
+        Out.str("ax_print_str\n  mov rdi, ");
+        Out.u64(passed);
+        Out.str("\n  call ");
+        x64a_pfx();
+        Out.str("ax_print_u64\n  lea rdi, [rip + .L_test_tail]\n  call ");
+        x64a_pfx();
+        Out.str("ax_print_str\n  call ");
+        x64a_pfx();
+        Out.str("ax_print_nl\n  xor eax, eax\n  add rsp, 8\n  pop rbx\n  pop rbp\n  ret\n\n");
+    } else {
+        Out.str("  call ");
+        x64a_fn_sym(main_fi);
+        Out.str("\n  mov rbx, rax\n  call ");
+        x64a_pfx();
+        Out.str("axiom_program_end\n  lea rdi, [rip + .L_banner]\n  call ");
+        x64a_pfx();
+        Out.str("ax_print_str\n  mov rdi, rbx\n  call ");
+        x64a_pfx();
+        if Fns[main_fi].ret == 7 { Out.str("ax_print_i64\n"); } else { Out.str("ax_print_u64\n"); }
+        Out.str("  call ");
+        x64a_pfx();
+        Out.str("ax_print_nl\n  xor eax, eax\n  add rsp, 8\n  pop rbx\n  pop rbp\n  ret\n\n");
+    }
+
+    if darwin {
+        Out.str(".section __TEXT,__const\n");
+    } else {
+        Out.str(".section .rodata\n");
+    }
+    Out.str(".L_banner:\n  .asciz \"[Axiom Stage-1 Native] \"\n");
+    if is_tests {
+        Out.str(".L_test_pass:\n  .asciz \"  PASS \"\n");
+        Out.str(".L_test_sum:\n  .asciz \"test result: \"\n");
+        Out.str(".L_test_tail:\n  .asciz \" passed; 0 failed\"\n");
+    }
+    Out.str(".L_true:\n  .asciz \"true\"\n");
+    Out.str(".L_false:\n  .asciz \"false\"\n");
+    Out.str(".L_empty:\n  .asciz \"\"\n");
+    let mut si: u64 = 0;
+    while si < StrPool.len() {
+        x64a_emit_str_const(si, StrPool[si].tok_idx);
+        si += 1;
+    }
+
+    if darwin {
+        Out.str("\n.zerofill __DATA,__bss,_ax_audit_seq,8,3\n");
+    } else {
+        Out.str("\n.bss\n.lcomm ax_audit_seq, 8\n");
+    }
+    ti = 0;
+    while ti < Tables.len() {
+        x64a_emit_table_bss(ti);
+        ti += 1;
+    }
+    if !darwin {
+        Out.str("\n.section .note.GNU-stack,\"\",@progbits\n");
+    }
+    State[0].cur_lbl = 0;
+    Out.len()
+}
+
+pub fn emit_x86_64_asm_module(darwin: bool) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    emit_x86_64_asm_inner(darwin, false)
+}
+
+pub fn emit_x86_64_asm_tests(darwin: bool) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    emit_x86_64_asm_inner(darwin, true)
+}

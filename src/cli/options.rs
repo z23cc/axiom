@@ -137,7 +137,7 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
         "serve" => (1..=1, &[("--port", Port), ("--db", Text)]),
         "studio" => (0..=0, &[("--port", Port)]),
         "daemon" => (0..=0, &[("--socket", Text), ("--cache-dir", Text)]),
-        "bootstrap" => (0..=1, &[("--asm", Switch)]),
+        "bootstrap" => (0..=1, &[("--asm", Switch), ("--obj", Switch)]),
         "inspect-debug" => (1..=1, &[("--pc", Hex), ("--json", Switch)]),
         "check" => (
             1..=1,
@@ -556,6 +556,9 @@ pub(super) fn arrange(command: &str, words: &[String]) -> Result<Option<Vec<Stri
         return Err(
             "doc --json exports the index only; omit -o, --test and --deny-missing-docs".into(),
         );
+    }
+    if command == "bootstrap" && seen.contains(&"--asm") && seen.contains(&"--obj") {
+        return Err("choose only one of --asm or --obj".into());
     }
     if command == "bench"
         && (!arguments.is_empty() || !options.is_empty())

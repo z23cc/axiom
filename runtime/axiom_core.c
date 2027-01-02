@@ -1131,7 +1131,7 @@ void axiom_strbuf_push_str(void* sbp, const char* s) {
 void axiom_strbuf_push_slice(void* sbp, const char* s, uint64_t start, uint64_t end) {
     AxStrBuf* sb = (AxStrBuf*)sbp;
     if (!sb || !s || end <= start) return;
-    size_t slen = ax_str_size(s);
+    size_t slen = ax_strlen_fast(s);
     if (start >= slen) return;
     if (end > slen) end = (uint64_t)slen;
     uint64_t n = end - start;
@@ -5489,7 +5489,7 @@ const char* axiom_bool_to_str(uint64_t v) {
 
 // === v3.1 Production Stdlib: Str.slice/trim/starts_with/ends_with/replace + Clock.now_ms/ns ===
 const char* axiom_str_slice(const char* s, uint64_t start, uint64_t end) {
-    size_t len = ax_str_size(s);
+    size_t len = ax_strlen_fast(s);
     if (start >= len || end <= start) return "";
     size_t clamped_end = end > len ? len : (size_t)end;
     size_t n = clamped_end - (size_t)start;

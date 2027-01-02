@@ -60,6 +60,11 @@ fn asm_reg(r: u64)
 fn asm_fn_sym(fi: u64)
     uses { State, Tokens, Types, Fns, Out }
 {
+    if Fns[fi].generic_def != 0 && Fns[fi].type_arg == 8 {
+        Out.str("_s1_test_");
+        Out.u64(fi);
+        return;
+    }
     if is_struct_type(Fns[fi].self_ty) {
         Out.str("_s1_record_");
         Out.u64(struct_def(Fns[fi].self_ty));
@@ -349,7 +354,7 @@ fn asm_zero_words(dst_reg: u64, words: u64)
 // UNIFIED COMPOSITE TYPE LAYOUT (STRUCTS, PAYLOAD ENUMS, OPTIONS, RESULTS, UNIONS)
 // ============================================================================
 
-fn asm_unwrap_state(ty: u64) -> u64
+pub fn asm_unwrap_state(ty: u64) -> u64
     uses { AstNodes }
 {
     if ty < 20 {
@@ -362,7 +367,7 @@ fn asm_unwrap_state(ty: u64) -> u64
 }
 
 // Exact number of 64-bit words occupied by a value of type `ty`.
-fn asm_type_words(ty: u64) -> u64
+pub fn asm_type_words(ty: u64) -> u64
     uses { AstNodes, Params }
 {
     if ty < 20 {
@@ -404,7 +409,7 @@ fn asm_type_words(ty: u64) -> u64
 
 // 2-word `Option<scalar>` (or `Option<1-word struct>`) travels in `(x0, x1)` matching
 // the runtime Option helpers (`_ax_io_arg`, `_ax_vec_get`, `_ax_map_get`, etc.).
-fn asm_is_option_pair(ty: u64) -> bool
+pub fn asm_is_option_pair(ty: u64) -> bool
     uses { AstNodes, Params }
 {
     if ty < 20 {
@@ -416,7 +421,7 @@ fn asm_is_option_pair(ty: u64) -> bool
 
 // Multi-word structs, Option<MultiFieldRecord>, Result<T, E>, state unions, and
 // payload enums travel via indirect memory buffers (`x8` sret on return, stack copy ptr on call).
-fn asm_is_indirect(ty: u64) -> bool
+pub fn asm_is_indirect(ty: u64) -> bool
     uses { AstNodes, Params }
 {
     if ty < 20 {
@@ -428,7 +433,7 @@ fn asm_is_indirect(ty: u64) -> bool
 }
 
 // Word offset of member `idx` inside composite type `ty`.
-fn asm_field_word_off(ty: u64, idx: u64) -> u64
+pub fn asm_field_word_off(ty: u64, idx: u64) -> u64
     uses { AstNodes, Params }
 {
     let t = asm_unwrap_state(ty);
@@ -472,7 +477,7 @@ fn asm_field_word_off(ty: u64, idx: u64) -> u64
     0
 }
 
-fn asm_field_type(ty: u64, idx: u64) -> u64
+pub fn asm_field_type(ty: u64, idx: u64) -> u64
     uses { AstNodes, Params }
 {
     let t = asm_unwrap_state(ty);
@@ -4327,10 +4332,13 @@ fn asm_emit_str_const(id: u64, tok: u64)
     Out.str("0\n");
 }
 
-pub fn emit_arm64_asm_module() -> u64
+fn emit_arm64_asm_inner(is_tests: bool) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
 {
-    let main_fi = find_main();
+    let mut main_fi: u64 = 0;
+    if !is_tests {
+        main_fi = find_main();
+    }
     Out.reset();
     CallTmps.clear();
     StrPool.clear();
@@ -4345,29 +4353,80 @@ pub fn emit_arm64_asm_module() -> u64
         ti += 1;
     }
 
+    let cc = concrete_count();
     let mut fi: u64 = 0;
-    while fi < concrete_count() {
+    while fi < cc {
         asm_fn(fi);
         fi += 1;
     }
+    if is_tests {
+        fi = cc;
+        while fi < Fns.len() {
+            if Fns[fi].generic_def != 0 && AstNodes[Fns[fi].generic_def].kind == 271 {
+                asm_fn(fi);
+            }
+            fi += 1;
+        }
+    }
 
-    // `_main(w0 = argc, x1 = argv)` entry point matching Stage-1 output format.
+    // `_main(w0 = argc, x1 = argv)` entry point.
     Out.str(".globl _main\n.p2align 2\n_main:\n");
     Out.str("  stp x29, x30, [sp, #-16]!\n  mov x29, sp\n  stp x19, x20, [sp, #-16]!\n");
-    Out.str("  bl _axiom_io_set_args\n  bl ");
-    asm_fn_sym(main_fi);
-    Out.str("\n  mov x19, x0\n  bl _axiom_program_end\n");
-    Out.str("  adrp x0, L_banner@PAGE\n  add x0, x0, L_banner@PAGEOFF\n  bl _ax_print_str\n  mov x0, x19\n");
-    if Fns[main_fi].ret == 7 {
-        Out.str("  bl _ax_print_i64\n");
-    } else {
+    Out.str("  bl _axiom_io_set_args\n");
+    if is_tests {
+        let mut passed: u64 = 0;
+        fi = Fns.len();
+        while fi > cc {
+            fi -= 1;
+            if Fns[fi].generic_def != 0 && AstNodes[Fns[fi].generic_def].kind == 271 {
+                ti = 0;
+                while ti < Tables.len() {
+                    Out.str("  adrp x9, ");
+                    asm_table_sym(ti, "_len@PAGE\n  str xzr, [x9, ");
+                    asm_table_sym(ti, "_len@PAGEOFF]\n");
+                    ti += 1;
+                }
+                Out.str("  bl ");
+                asm_fn_sym(fi);
+                Out.str("\n");
+                let sid = StrPool.len();
+                let _sp = StrPool.insert(AstNodes[Fns[fi].generic_def].a);
+                Out.str("  adrp x0, L_test_pass@PAGE\n  add x0, x0, L_test_pass@PAGEOFF\n  bl _ax_print_str\n");
+                Out.str("  adrp x0, Lstr_");
+                Out.u64(sid);
+                Out.str("@PAGE\n  add x0, x0, Lstr_");
+                Out.u64(sid);
+                Out.str("@PAGEOFF\n  bl _ax_print_str\n  bl _ax_print_nl\n");
+                passed += 1;
+            }
+        }
+        Out.str("  bl _axiom_program_end\n");
+        Out.str("  adrp x0, L_test_sum@PAGE\n  add x0, x0, L_test_sum@PAGEOFF\n  bl _ax_print_str\n");
+        asm_imm(0, passed);
         Out.str("  bl _ax_print_u64\n");
+        Out.str("  adrp x0, L_test_tail@PAGE\n  add x0, x0, L_test_tail@PAGEOFF\n  bl _ax_print_str\n");
+        Out.str("  bl _ax_print_nl\n  mov w0, #0\n  ldp x19, x20, [sp], #16\n  ldp x29, x30, [sp], #16\n  ret\n\n");
+    } else {
+        Out.str("  bl ");
+        asm_fn_sym(main_fi);
+        Out.str("\n  mov x19, x0\n  bl _axiom_program_end\n");
+        Out.str("  adrp x0, L_banner@PAGE\n  add x0, x0, L_banner@PAGEOFF\n  bl _ax_print_str\n  mov x0, x19\n");
+        if Fns[main_fi].ret == 7 {
+            Out.str("  bl _ax_print_i64\n");
+        } else {
+            Out.str("  bl _ax_print_u64\n");
+        }
+        Out.str("  bl _ax_print_nl\n  mov w0, #0\n  ldp x19, x20, [sp], #16\n  ldp x29, x30, [sp], #16\n  ret\n\n");
     }
-    Out.str("  bl _ax_print_nl\n  mov w0, #0\n  ldp x19, x20, [sp], #16\n  ldp x29, x30, [sp], #16\n  ret\n\n");
 
     // Read-only constant pool for strings (lossless for any byte sequence).
     Out.str(".section __TEXT,__const\n");
     Out.str("L_banner:\n  .asciz \"[Axiom Stage-1 Native] \"\n");
+    if is_tests {
+        Out.str("L_test_pass:\n  .asciz \"  PASS \"\n");
+        Out.str("L_test_sum:\n  .asciz \"test result: \"\n");
+        Out.str("L_test_tail:\n  .asciz \" passed; 0 failed\"\n");
+    }
     Out.str("L_true:\n  .asciz \"true\"\n");
     Out.str("L_false:\n  .asciz \"false\"\n");
     Out.str("L_empty:\n  .asciz \"\"\n");
@@ -4387,4 +4446,16 @@ pub fn emit_arm64_asm_module() -> u64
         }
     }
     Out.len()
+}
+
+pub fn emit_arm64_asm_module() -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    emit_arm64_asm_inner(false)
+}
+
+pub fn emit_arm64_asm_tests() -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    emit_arm64_asm_inner(true)
 }

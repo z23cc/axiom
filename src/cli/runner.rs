@@ -20,23 +20,23 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
-fn link_arm64_asm_with_runtime(asm_path: &Path, out_bin: &Path) -> Result<(), String> {
-    let obj_path = asm_path.with_extension("o");
-    let as_out = Command::new("as")
-        .args([asm_path.as_os_str(), "-o".as_ref(), obj_path.as_os_str()])
-        .output()
-        .map_err(|e| format!("failed running assembler `as`: {e}"))?;
-    if !as_out.status.success() {
-        return Err(format!(
-            "assembler failed on {}:\n{}",
-            asm_path.display(),
-            String::from_utf8_lossy(&as_out.stderr)
-        ));
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BootstrapMode {
+    Llvm,
+    Asm,
+    Obj,
+}
+
+fn link_object_with_runtime(obj_path: &Path, out_bin: &Path) -> Result<(), String> {
     let mut cc = Command::new("cc");
-    cc.arg(&obj_path);
+    cc.arg(obj_path);
     axiom_rt::archive::link_archive(&mut cc, false, false)?;
-    cc.args(["-Wl,-dead_strip", "-o"]).arg(out_bin);
+    if cfg!(target_os = "macos") {
+        cc.arg("-Wl,-dead_strip");
+    } else if cfg!(target_os = "linux") {
+        cc.args(["-Wl,--gc-sections", "-pthread", "-lm"]);
+    }
+    cc.arg("-o").arg(out_bin);
     let cc_out = cc
         .output()
         .map_err(|e| format!("failed running linker `cc`: {e}"))?;
@@ -50,18 +50,69 @@ fn link_arm64_asm_with_runtime(asm_path: &Path, out_bin: &Path) -> Result<(), St
     Ok(())
 }
 
-pub(super) fn run_fixed_point_bootstrap(self_path: &Path, use_asm: bool) -> Result<(), String> {
-    if use_asm && !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        return Err(
-            "`axiom bootstrap --asm` currently requires macOS arm64 (Apple Silicon)".into(),
-        );
+fn link_native_asm_with_runtime(asm_path: &Path, out_bin: &Path) -> Result<(), String> {
+    let obj_path = asm_path.with_extension("o");
+    let as_out = Command::new("as")
+        .args([asm_path.as_os_str(), "-o".as_ref(), obj_path.as_os_str()])
+        .output()
+        .map_err(|e| format!("failed running assembler `as`: {e}"))?;
+    if !as_out.status.success() {
+        return Err(format!(
+            "assembler failed on {}:\n{}",
+            asm_path.display(),
+            String::from_utf8_lossy(&as_out.stderr)
+        ));
     }
+    link_object_with_runtime(&obj_path, out_bin)
+}
+
+pub(super) fn run_fixed_point_bootstrap(
+    self_path: &Path,
+    mode: BootstrapMode,
+) -> Result<(), String> {
+    let (flag, ext, banner, stage_kind): (Option<&str>, &str, &str, &str) = match mode {
+        BootstrapMode::Llvm => (
+            None,
+            "ll",
+            "=== Axiom Fixed-Point Self-Hosting Bootstrap ===",
+            "IR",
+        ),
+        BootstrapMode::Asm => {
+            if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                (
+                    Some("--asm-arm64"),
+                    "s",
+                    "=== Axiom Fixed-Point Self-Hosting Bootstrap (Native ARM64 Assembly) ===",
+                    "ARM64 ASM",
+                )
+            } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                (
+                    Some("--asm-x86_64"),
+                    "s",
+                    "=== Axiom Fixed-Point Self-Hosting Bootstrap (Native x86_64 Assembly) ===",
+                    "X86_64 ASM",
+                )
+            } else {
+                return Err("`axiom bootstrap --asm` requires macOS arm64 or Linux x86_64".into());
+            }
+        }
+        BootstrapMode::Obj => {
+            if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                (
+                    Some("--obj-arm64"),
+                    "o",
+                    "=== Axiom Fixed-Point Self-Hosting Bootstrap (Direct ARM64 Mach-O .o, Zero LLVM & Zero `as`) ===",
+                    "ARM64 OBJ",
+                )
+            } else {
+                return Err(
+                    "`axiom bootstrap --obj` currently requires macOS arm64 (Apple Silicon)".into(),
+                );
+            }
+        }
+    };
     let t_total = Instant::now();
-    if use_asm {
-        println!("=== Axiom Fixed-Point Self-Hosting Bootstrap (Native ARM64 Assembly) ===");
-    } else {
-        println!("=== Axiom Fixed-Point Self-Hosting Bootstrap ===");
-    }
+    println!("{banner}");
     println!("Source: {}", self_path.display());
 
     let ws = load_workspace(self_path)?;
@@ -86,7 +137,6 @@ pub(super) fn run_fixed_point_bootstrap(self_path: &Path, use_asm: bool) -> Resu
 
     let scratch = Scratch::new()?;
     let stage1_bin = scratch.path().join("stage1");
-    let ext = if use_asm { "s" } else { "ll" };
     let stage2_out = scratch.path().join(format!("stage2.{ext}"));
     let stage2_bin = scratch.path().join("stage2");
     let stage3_out = scratch.path().join(format!("stage3.{ext}"));
@@ -121,8 +171,8 @@ pub(super) fn run_fixed_point_bootstrap(self_path: &Path, use_asm: bool) -> Resu
 
     let t1 = Instant::now();
     let mut s1_cmd = Command::new(&stage1_bin);
-    if use_asm {
-        s1_cmd.arg("--asm-arm64");
+    if let Some(f) = flag {
+        s1_cmd.arg(f);
     }
     let s1 = s1_cmd
         .args([self_path.to_str().unwrap(), stage2_out.to_str().unwrap()])
@@ -141,31 +191,40 @@ pub(super) fn run_fixed_point_bootstrap(self_path: &Path, use_asm: bool) -> Resu
         .filter(|l| l.starts_with("[axiomc-self]"))
         .collect::<Vec<_>>()
         .join(" | ");
-    let stage_kind = if use_asm { "ARM64 ASM" } else { "IR" };
     println!(
         "  [Stage-1 -> Stage-2 {stage_kind}] {} ({} ms)",
         s1_summary, s1_ms
     );
 
     let t_link = Instant::now();
-    if use_asm {
-        link_arm64_asm_with_runtime(&stage2_out, &stage2_bin)?;
-        println!(
-            "  [Stage-2 Assemble+Link] Built native axiomc_stage2 (ZERO LLVM) in {} ms",
-            t_link.elapsed().as_millis()
-        );
-    } else {
-        link_llvm_ir_with_runtime_level(&stage2_out, &stage2_bin, "-O0", false)?;
-        println!(
-            "  [Stage-2 Link] Linked native axiomc_stage2 in {} ms",
-            t_link.elapsed().as_millis()
-        );
+    match mode {
+        BootstrapMode::Obj => {
+            link_object_with_runtime(&stage2_out, &stage2_bin)?;
+            println!(
+                "  [Stage-2 Link] Linked native axiomc_stage2 (ZERO LLVM, ZERO `as`) in {} ms",
+                t_link.elapsed().as_millis()
+            );
+        }
+        BootstrapMode::Asm => {
+            link_native_asm_with_runtime(&stage2_out, &stage2_bin)?;
+            println!(
+                "  [Stage-2 Assemble+Link] Built native axiomc_stage2 (ZERO LLVM) in {} ms",
+                t_link.elapsed().as_millis()
+            );
+        }
+        BootstrapMode::Llvm => {
+            link_llvm_ir_with_runtime_level(&stage2_out, &stage2_bin, "-O0", false)?;
+            println!(
+                "  [Stage-2 Link] Linked native axiomc_stage2 in {} ms",
+                t_link.elapsed().as_millis()
+            );
+        }
     }
 
     let t2 = Instant::now();
     let mut s2_cmd = Command::new(&stage2_bin);
-    if use_asm {
-        s2_cmd.arg("--asm-arm64");
+    if let Some(f) = flag {
+        s2_cmd.arg(f);
     }
     let s2 = s2_cmd
         .args([self_path.to_str().unwrap(), stage3_out.to_str().unwrap()])

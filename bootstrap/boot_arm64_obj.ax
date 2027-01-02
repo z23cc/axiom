@@ -1,0 +1,1150 @@
+module boot_arm64_obj
+
+import boot_state;
+import boot_loader;
+import boot_binary;
+import boot_arm64_asm;
+
+// ============================================================================
+// SECTION 14: PURE AXIOM IN-MEMORY ARM64 ASSEMBLER & MACH-O `.o` EMITTER (`--obj-arm64`)
+//
+// Assembles the ARM64 assembly emitted by `boot_arm64_asm.ax` directly in memory
+// into a standard Apple Silicon 64-bit relocatable Mach-O object (`.o`, `MH_OBJECT`)
+// with ZERO LLVM and ZERO `/usr/bin/as`:
+//   - Encodes all AArch64 instructions emitted by `boot_arm64_asm.ax`
+//   - Resolves internal branches (`b`, `bl`, `b.<cc>`, `cbz`, `cbnz`, numeric `1f`/`1b`)
+//     in place with zero relocations
+//   - Emits `__TEXT,__text`, `__TEXT,__const`, `__DATA,__bss`, `LC_BUILD_VERSION`,
+//     `LC_SYMTAB`, `LC_DYSYMTAB`, and `ARM64_RELOC_BRANCH26`/`PAGE21`/`PAGEOFF12`
+// ============================================================================
+
+pub table ObjFixups {
+    word: u64,
+    kind: u64,
+    start: u64,
+    len: u64,
+}
+
+fn obj_emit_word(w: u64)
+    uses { A64Words }
+{
+    let _i = A64Words.insert(w & 4294967295);
+}
+
+fn obj_add_fixup(w: u64, kind: u64, start: u64, len: u64)
+    uses { ObjFixups }
+{
+    let _f = ObjFixups.insert(w, kind, start, len);
+}
+
+fn obj_skip_ws(s: str, i0: u64, end: u64) -> u64 {
+    let mut i = i0;
+    while i < end {
+        let b = s.byte_at_or(i, 0);
+        if b == 32 || b == 9 {
+            i += 1;
+        } else {
+            return i;
+        }
+    }
+    i
+}
+
+fn obj_skip_sep(s: str, i0: u64, end: u64) -> u64 {
+    let mut i = i0;
+    while i < end {
+        let b = s.byte_at_or(i, 0);
+        if b == 32 || b == 9 || b == 44 {
+            i += 1;
+        } else {
+            return i;
+        }
+    }
+    i
+}
+
+fn obj_tok_end(s: str, i0: u64, end: u64) -> u64 {
+    let mut i = i0;
+    while i < end {
+        let b = s.byte_at_or(i, 0);
+        if b == 32 || b == 9 || b == 44 || b == 91 || b == 93 || b == 33 || b == 10 || b == 13 {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn obj_parse_u64(s: str, i0: u64, end: u64) -> u64 {
+    let mut i = i0;
+    let mut v: u64 = 0;
+    while i < end {
+        let b = s.byte_at_or(i, 0);
+        if b >= 48 && b <= 57 {
+            v = v * 10 + (b - 48);
+            i += 1;
+        } else {
+            return v;
+        }
+    }
+    v
+}
+
+// Parses a register token (`x0..x30`, `w0..w30`, `sp`, `xzr`, `wzr`) ->
+//   `reg_num (0..31) + (is_sp ? 64 : 0) + (is_w ? 128 : 0)`.
+fn obj_parse_reg(s: str, start: u64, end: u64) -> u64 {
+    let b0 = s.byte_at_or(start, 0);
+    let len = end - start;
+    if len == 2 && b0 == 115 && s.byte_at_or(start + 1, 0) == 112 {
+        return 31 + 64;
+    }
+    if len == 3 && s.byte_at_or(start + 1, 0) == 122 && s.byte_at_or(start + 2, 0) == 114 {
+        if b0 == 119 {
+            return 31 + 128;
+        }
+        return 31;
+    }
+    let num = obj_parse_u64(s, start + 1, end);
+    if b0 == 119 {
+        return num + 128;
+    }
+    num
+}
+
+// Parses `#imm` or `#-imm` -> returns `(mag * 2 + (is_neg ? 1 : 0))`.
+fn obj_parse_imm(s: str, start: u64, end: u64) -> u64 {
+    let mut i = start;
+    if i < end && s.byte_at_or(i, 0) == 35 {
+        i += 1;
+    }
+    let mut neg: u64 = 0;
+    if i < end && s.byte_at_or(i, 0) == 45 {
+        neg = 1;
+        i += 1;
+    }
+    obj_parse_u64(s, i, end) * 2 + neg
+}
+
+fn obj_simm9(enc_imm: u64) -> u64 {
+    let mag = enc_imm / 2;
+    if enc_imm % 2 == 1 {
+        return (512 - mag) & 511;
+    }
+    mag & 511
+}
+
+fn obj_simm7_scaled(enc_imm: u64) -> u64 {
+    let words = enc_imm / 2 / 8;
+    if enc_imm % 2 == 1 {
+        return (128 - words) & 127;
+    }
+    words & 127
+}
+
+fn obj_cond_code(s: str, start: u64, end: u64) -> u64 {
+    let b0 = s.byte_at_or(start, 0);
+    let b1 = s.byte_at_or(start + 1, 0);
+    if b0 == 101 && b1 == 113 { return 0; } // eq
+    if b0 == 110 && b1 == 101 { return 1; } // ne
+    if (b0 == 99 && b1 == 115) || (b0 == 104 && b1 == 115) { return 2; } // cs / hs
+    if (b0 == 99 && b1 == 99) || (b0 == 108 && b1 == 111) { return 3; } // cc / lo
+    if b0 == 109 && b1 == 105 { return 4; } // mi
+    if b0 == 112 && b1 == 108 { return 5; } // pl
+    if b0 == 118 && b1 == 115 { return 6; } // vs
+    if b0 == 118 && b1 == 99 { return 7; } // vc
+    if b0 == 104 && b1 == 105 { return 8; } // hi
+    if b0 == 108 && b1 == 115 { return 9; } // ls
+    if b0 == 103 && b1 == 101 { return 10; } // ge
+    if b0 == 108 && b1 == 116 { return 11; } // lt
+    if b0 == 103 && b1 == 116 { return 12; } // gt
+    13 // le
+}
+
+fn obj_find_char(s: str, i0: u64, end: u64, ch: u64) -> u64 {
+    let mut i = i0;
+    while i < end {
+        if s.byte_at_or(i, 0) == ch {
+            return i;
+        }
+        i += 1;
+    }
+    end
+}
+
+fn obj_out_padded(name: str, width: u64)
+    uses { Out }
+{
+    let n = name.len();
+    let mut i: u64 = 0;
+    while i < width {
+        if i < n {
+            Out.byte(name.byte_at_or(i, 0));
+        } else {
+            Out.byte(0);
+        }
+        i += 1;
+    }
+}
+
+fn obj_out_u16le(v: u64)
+    uses { Out }
+{
+    Out.byte(v % 256);
+    Out.byte(v / 256 % 256);
+}
+
+fn obj_pad_to(target: u64)
+    uses { Out }
+{
+    while Out.len() < target {
+        Out.byte(0);
+    }
+}
+
+// Decodes `.asciz "..."` into `CodeBytes`.
+fn obj_parse_asciz(s: str, start: u64, end: u64)
+    uses { CodeBytes }
+{
+    let q0 = obj_find_char(s, start, end, 34);
+    let mut i = q0 + 1;
+    while i < end {
+        let mut b = s.byte_at_or(i, 0);
+        if b == 34 {
+            put(0);
+            return;
+        }
+        if b == 92 {
+            i += 1;
+            b = s.byte_at_or(i, 0);
+            if b == 110 { b = 10; }
+            else if b == 116 { b = 9; }
+            else if b == 114 { b = 13; }
+        }
+        put(b);
+        i += 1;
+    }
+    put(0);
+}
+
+// Decodes `.byte b0, b1, ...` into `CodeBytes`.
+fn obj_parse_bytes(s: str, i0: u64, end: u64)
+    uses { CodeBytes }
+{
+    let mut i = i0;
+    while i < end {
+        i = obj_skip_sep(s, i, end);
+        if i >= end {
+            return;
+        }
+        let te = obj_tok_end(s, i, end);
+        put(obj_parse_u64(s, i, te));
+        i = te;
+    }
+}
+
+// Encodes a single AArch64 instruction line `[p0..end]` into `A64Words` and appends
+// any label/relocation fixup to `ObjFixups`:
+//   kind: 1 = B26, 2 = BL26, 3 = B19, 4 = CBZ/CBNZ19, 5 = PAGE21, 6 = PAGEOFF12.
+// Dispatches by `(first_byte, second_byte, mlen)` with ZERO `slice_eq` calls on the hot path!
+fn obj_assemble_insn(s: str, p0: u64, end: u64)
+    uses { A64Words, ObjFixups }
+{
+    let me = obj_tok_end(s, p0, end);
+    let mlen = me - p0;
+    let b0 = s.byte_at_or(p0, 0);
+    let b1 = s.byte_at_or(p0 + 1, 0);
+    let b2 = s.byte_at_or(p0 + 2, 0);
+    let mut p = obj_skip_ws(s, me, end);
+    let word_idx = A64Words.len();
+
+    // `ret` ('r' = 114)
+    if b0 == 114 {
+        obj_emit_word(3596551104); // 0xd65f03c0
+        return;
+    }
+
+    // `b`, `bl`, `blr`, `b.<cc>` ('b' = 98)
+    if b0 == 98 {
+        if mlen == 1 {
+            let te = obj_tok_end(s, p, end);
+            obj_emit_word(335544320); // 0x14000000
+            obj_add_fixup(word_idx, 1, p, te - p);
+            return;
+        }
+        if b1 == 46 {
+            let cond = obj_cond_code(s, p0 + 2, me);
+            let te = obj_tok_end(s, p, end);
+            obj_emit_word(1409286144 | cond); // 0x54000000
+            obj_add_fixup(word_idx, 3, p, te - p);
+            return;
+        }
+        if mlen == 2 {
+            let te = obj_tok_end(s, p, end);
+            obj_emit_word(2483027968); // 0x94000000 bl
+            obj_add_fixup(word_idx, 2, p, te - p);
+            return;
+        }
+        let te = obj_tok_end(s, p, end);
+        let rn = obj_parse_reg(s, p, te) & 31;
+        obj_emit_word(3594452992 | (rn << 5)); // 0xd63f0000 blr
+        return;
+    }
+
+    // `cbz`, `cbnz`, `cmp`, `cmn`, `cset`, `csel` ('c' = 99)
+    if b0 == 99 {
+        if b1 == 98 {
+            // cbz / cbnz
+            let t0 = obj_tok_end(s, p, end);
+            let rt = obj_parse_reg(s, p, t0) & 31;
+            p = obj_skip_sep(s, t0, end);
+            let t1 = obj_tok_end(s, p, end);
+            let mut base: u64 = 3019898880; // 0xb4000000 cbz
+            if mlen == 4 {
+                base = 3036676096; // 0xb5000000 cbnz
+            }
+            obj_emit_word(base | rt);
+            obj_add_fixup(word_idx, 4, p, t1 - p);
+            return;
+        }
+        if b1 == 109 {
+            // cmp / cmn
+            let t0 = obj_tok_end(s, p, end);
+            let rn = obj_parse_reg(s, p, t0) & 31;
+            p = obj_skip_sep(s, t0, end);
+            let t1 = obj_tok_end(s, p, end);
+            if s.byte_at_or(p, 0) == 35 {
+                let imm12 = obj_parse_imm(s, p, t1) / 2;
+                let mut base: u64 = 4043309087; // 0xf100001f cmp
+                if b2 == 110 {
+                    base = 2969567263; // 0xb100001f cmn
+                }
+                obj_emit_word(base | (imm12 << 10) | (rn << 5));
+                return;
+            }
+            let rm = obj_parse_reg(s, p, t1) & 31;
+            let mut sh_bits: u64 = 0;
+            p = obj_skip_sep(s, t1, end);
+            if p < end {
+                let t2 = obj_tok_end(s, p, end);
+                let sb0 = s.byte_at_or(p, 0);
+                let mut stype: u64 = 0;
+                if sb0 == 97 { stype = 2; } // asr
+                else if sb0 == 108 && s.byte_at_or(p + 1, 0) == 115 && s.byte_at_or(p + 2, 0) == 114 { stype = 1; } // lsr
+                p = obj_skip_sep(s, t2, end);
+                let t3 = obj_tok_end(s, p, end);
+                let sh = obj_parse_imm(s, p, t3) / 2;
+                sh_bits = (stype << 22) | (sh << 10);
+            }
+            obj_emit_word(3942645791 | sh_bits | (rm << 16) | (rn << 5));
+            return;
+        }
+        // cset / csel
+        let t0 = obj_tok_end(s, p, end);
+        let rd = obj_parse_reg(s, p, t0) & 31;
+        p = obj_skip_sep(s, t0, end);
+        let t1 = obj_tok_end(s, p, end);
+        if s.byte_at_or(p0 + 3, 0) == 116 {
+            let cond = obj_cond_code(s, p, t1) ^ 1;
+            obj_emit_word(2594113504 | (cond << 12) | rd); // 0x9a9f07e0 cset
+            return;
+        }
+        let rn = obj_parse_reg(s, p, t1) & 31;
+        p = obj_skip_sep(s, t1, end);
+        let t2 = obj_tok_end(s, p, end);
+        let rm = obj_parse_reg(s, p, t2) & 31;
+        p = obj_skip_sep(s, t2, end);
+        let t3 = obj_tok_end(s, p, end);
+        let cond = obj_cond_code(s, p, t3);
+        obj_emit_word(2592079872 | (rm << 16) | (cond << 12) | (rn << 5) | rd); // 0x9a800000 csel
+        return;
+    }
+
+    // `adrp` ('a' = 97, 'd' = 100, 'r' = 114)
+    if b0 == 97 && b1 == 100 && b2 == 114 {
+        let t0 = obj_tok_end(s, p, end);
+        let rd = obj_parse_reg(s, p, t0) & 31;
+        p = obj_skip_sep(s, t0, end);
+        let at = obj_find_char(s, p, end, 64);
+        obj_emit_word(2415919104 | rd); // 0x90000000
+        obj_add_fixup(word_idx, 5, p, at - p);
+        return;
+    }
+
+    // `mov`, `movz`, `movk` ('m' = 109, 'o' = 111)
+    if b0 == 109 && b1 == 111 {
+        let t0 = obj_tok_end(s, p, end);
+        let rd_raw = obj_parse_reg(s, p, t0);
+        let rd = rd_raw & 31;
+        let rd_sp = (rd_raw & 64) != 0;
+        let rd_w = (rd_raw & 128) != 0;
+        p = obj_skip_sep(s, t0, end);
+        let t1 = obj_tok_end(s, p, end);
+        if s.byte_at_or(p, 0) == 35 {
+            let imm16 = obj_parse_imm(s, p, t1) / 2;
+            let mut hw: u64 = 0;
+            p = obj_skip_sep(s, t1, end);
+            if p < end {
+                let t2 = obj_tok_end(s, p, end);
+                p = obj_skip_sep(s, t2, end);
+                let t3 = obj_tok_end(s, p, end);
+                hw = obj_parse_imm(s, p, t3) / 2 / 16;
+            }
+            let mut base: u64 = 3531603968; // 0xd2800000 movz x
+            if rd_w {
+                base = 1384120320; // 0x52800000 movz w
+            }
+            if mlen == 4 && s.byte_at_or(p0 + 3, 0) == 107 {
+                base = 4068474880; // 0xf2800000 movk x
+            }
+            obj_emit_word(base | (hw << 21) | (imm16 << 5) | rd);
+            return;
+        }
+        let rn_raw = obj_parse_reg(s, p, t1);
+        let rn = rn_raw & 31;
+        let rn_sp = (rn_raw & 64) != 0;
+        if rd_sp || rn_sp {
+            obj_emit_word(2432696320 | (rn << 5) | rd); // 0x91000000
+        } else {
+            obj_emit_word(2852127712 | (rn << 16) | rd); // 0xaa0003e0
+        }
+        return;
+    }
+
+    // `neg`, `negs` ('n' = 110)
+    if b0 == 110 {
+        let t0 = obj_tok_end(s, p, end);
+        let rd = obj_parse_reg(s, p, t0) & 31;
+        p = obj_skip_sep(s, t0, end);
+        let t1 = obj_tok_end(s, p, end);
+        let rm = obj_parse_reg(s, p, t1) & 31;
+        let mut base: u64 = 3405775840; // 0xcb0003e0 neg
+        if mlen == 4 {
+            base = 3942646752; // 0xeb0003e0 negs
+        }
+        obj_emit_word(base | (rm << 16) | rd);
+        return;
+    }
+
+    // `ldp` / `stp` (`ldp`: 'l','d','p'; `stp`: 's','t','p')
+    if b2 == 112 && ((b0 == 108 && b1 == 100) || (b0 == 115 && b1 == 116)) {
+        let is_load = b0 == 108;
+        let t0 = obj_tok_end(s, p, end);
+        let rt1 = obj_parse_reg(s, p, t0) & 31;
+        p = obj_skip_sep(s, t0, end);
+        let t1 = obj_tok_end(s, p, end);
+        let rt2 = obj_parse_reg(s, p, t1) & 31;
+        let lb = obj_find_char(s, t1, end, 91);
+        let rb = obj_find_char(s, lb + 1, end, 93);
+        let p_in = obj_skip_ws(s, lb + 1, rb);
+        let t_rn = obj_tok_end(s, p_in, rb);
+        let rn = obj_parse_reg(s, p_in, t_rn) & 31;
+        let p_in2 = obj_skip_sep(s, t_rn, rb);
+        let p_after = obj_skip_sep(s, rb + 1, end);
+        let mut imm7: u64 = 0;
+        let mut base: u64 = 2835349504; // 0xa9000000 stp
+        if is_load {
+            base = 2839543808; // 0xa9400000 ldp
+        }
+        if rb + 1 < end && s.byte_at_or(rb + 1, 0) == 33 {
+            let ti = obj_tok_end(s, p_in2, rb);
+            imm7 = obj_simm7_scaled(obj_parse_imm(s, p_in2, ti));
+            if is_load { base = 2847932416; } else { base = 2843738112; }
+        } else if p_after < end {
+            let ti = obj_tok_end(s, p_after, end);
+            imm7 = obj_simm7_scaled(obj_parse_imm(s, p_after, ti));
+            if is_load { base = 2831155200; } else { base = 2826960896; }
+        } else if p_in2 < rb {
+            let ti = obj_tok_end(s, p_in2, rb);
+            imm7 = obj_simm7_scaled(obj_parse_imm(s, p_in2, ti));
+        }
+        obj_emit_word(base | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt1);
+        return;
+    }
+
+    // `ldr`, `ldrb`, `ldur`, `str`, `strb`, `stur`
+    if (b0 == 108 && b1 == 100) || (b0 == 115 && b1 == 116) {
+        let is_load = b0 == 108;
+        let is_byte = mlen == 4 && s.byte_at_or(p0 + 3, 0) == 98;
+        let is_unscaled = b2 == 117;
+        let t0 = obj_tok_end(s, p, end);
+        let rt = obj_parse_reg(s, p, t0) & 31;
+        let lb = obj_find_char(s, t0, end, 91);
+        let rb = obj_find_char(s, lb + 1, end, 93);
+        let p_in = obj_skip_ws(s, lb + 1, rb);
+        let t_rn = obj_tok_end(s, p_in, rb);
+        let rn = obj_parse_reg(s, p_in, t_rn) & 31;
+        let p_in2 = obj_skip_sep(s, t_rn, rb);
+        let p_after = obj_skip_sep(s, rb + 1, end);
+
+        if rb + 1 < end && s.byte_at_or(rb + 1, 0) == 33 {
+            let ti = obj_tok_end(s, p_in2, rb);
+            let s9 = obj_simm9(obj_parse_imm(s, p_in2, ti));
+            let mut base: u64 = 4160752640; // 0xf8000c00
+            if is_byte && is_load { base = 943721472; }
+            else if is_byte { base = 939527168; }
+            else if is_load { base = 4164946944; }
+            obj_emit_word(base | (s9 << 12) | (rn << 5) | rt);
+            return;
+        }
+        if p_after < end {
+            let ti = obj_tok_end(s, p_after, end);
+            let s9 = obj_simm9(obj_parse_imm(s, p_after, ti));
+            let mut base: u64 = 4160750592; // 0xf8000400
+            if is_byte && is_load { base = 943719424; }
+            else if is_byte { base = 939525120; }
+            else if is_load { base = 4164944896; }
+            obj_emit_word(base | (s9 << 12) | (rn << 5) | rt);
+            return;
+        }
+        if is_unscaled {
+            let ti = obj_tok_end(s, p_in2, rb);
+            let s9 = obj_simm9(obj_parse_imm(s, p_in2, ti));
+            let mut base: u64 = 4160749568; // 0xf8000000
+            if is_load { base = 4164943872; }
+            obj_emit_word(base | (s9 << 12) | (rn << 5) | rt);
+            return;
+        }
+        if p_in2 >= rb {
+            let mut base: u64 = 4177526784; // 0xf9000000
+            if is_byte && is_load { base = 960495616; }
+            else if is_byte { base = 956301312; }
+            else if is_load { base = 4181721088; }
+            obj_emit_word(base | (rn << 5) | rt);
+            return;
+        }
+        if s.byte_at_or(p_in2, 0) == 35 {
+            let ti = obj_tok_end(s, p_in2, rb);
+            let imm = obj_parse_imm(s, p_in2, ti) / 2;
+            if is_byte {
+                let mut base: u64 = 956301312;
+                if is_load { base = 960495616; }
+                obj_emit_word(base | (imm << 10) | (rn << 5) | rt);
+            } else {
+                let mut base: u64 = 4177526784;
+                if is_load { base = 4181721088; }
+                obj_emit_word(base | ((imm / 8) << 10) | (rn << 5) | rt);
+            }
+            return;
+        }
+        let at = obj_find_char(s, p_in2, rb, 64);
+        if at < rb {
+            let mut base: u64 = 4177526784;
+            if is_load { base = 4181721088; }
+            obj_emit_word(base | (rn << 5) | rt);
+            obj_add_fixup(word_idx, 6, p_in2, at - p_in2);
+            return;
+        }
+        let t_rm = obj_tok_end(s, p_in2, rb);
+        let rm = obj_parse_reg(s, p_in2, t_rm) & 31;
+        if is_byte {
+            let mut base: u64 = 941647872;
+            if is_load { base = 945842176; }
+            obj_emit_word(base | (rm << 16) | (rn << 5) | rt);
+        } else {
+            let mut base: u64 = 4162877440;
+            if is_load { base = 4167071744; }
+            obj_emit_word(base | (rm << 16) | (rn << 5) | rt);
+        }
+        return;
+    }
+
+    // 3-operand & 4-operand ALU instructions
+    let t0 = obj_tok_end(s, p, end);
+    let rd_raw = obj_parse_reg(s, p, t0);
+    let rd = rd_raw & 31;
+    let rd_sp = (rd_raw & 64) != 0;
+    p = obj_skip_sep(s, t0, end);
+    let t1 = obj_tok_end(s, p, end);
+    let rn_raw = obj_parse_reg(s, p, t1);
+    let rn = rn_raw & 31;
+    let rn_sp = (rn_raw & 64) != 0;
+    p = obj_skip_sep(s, t1, end);
+    let t2 = obj_tok_end(s, p, end);
+
+    // `add`, `adds`, `sub`, `subs`
+    if (b0 == 97 && b1 == 100) || (b0 == 115 && b1 == 117) {
+        let is_sub = b0 == 115;
+        let is_flags = mlen == 4;
+        let at = obj_find_char(s, p, t2, 64);
+        if at < t2 {
+            obj_emit_word(2432696320 | (rn << 5) | rd); // 0x91000000
+            obj_add_fixup(word_idx, 6, p, at - p);
+            return;
+        }
+        if s.byte_at_or(p, 0) == 35 {
+            let imm12 = obj_parse_imm(s, p, t2) / 2;
+            let mut base: u64 = 2432696320;
+            if is_sub && is_flags { base = 4043309056; }
+            else if is_sub { base = 3506438144; }
+            else if is_flags { base = 2969567232; }
+            obj_emit_word(base | (imm12 << 10) | (rn << 5) | rd);
+            return;
+        }
+        let rm = obj_parse_reg(s, p, t2) & 31;
+        let mut sh: u64 = 0;
+        p = obj_skip_sep(s, t2, end);
+        if p < end {
+            let t3 = obj_tok_end(s, p, end);
+            p = obj_skip_sep(s, t3, end);
+            let t4 = obj_tok_end(s, p, end);
+            sh = obj_parse_imm(s, p, t4) / 2;
+        }
+        if (rd_sp || rn_sp) && !is_flags {
+            let mut base: u64 = 2334154752;
+            if is_sub { base = 3407896576; }
+            obj_emit_word(base | (rm << 16) | (sh << 10) | (rn << 5) | rd);
+            return;
+        }
+        let mut base: u64 = 2332033024;
+        if is_sub && is_flags { base = 3942645760; }
+        else if is_sub { base = 3405774848; }
+        else if is_flags { base = 2868903936; }
+        obj_emit_word(base | (rm << 16) | (sh << 10) | (rn << 5) | rd);
+        return;
+    }
+
+    // `and`, `orr`, `eor`
+    if (b0 == 97 && b1 == 110) || b0 == 111 || b0 == 101 {
+        if s.byte_at_or(p, 0) == 35 {
+            let mut base: u64 = 2453667840; // 0x92400000 and #1
+            if b0 == 101 { base = 3527409664; } // 0xd2400000 eor #1
+            obj_emit_word(base | (rn << 5) | rd);
+            return;
+        }
+        let rm = obj_parse_reg(s, p, t2) & 31;
+        let mut base: u64 = 2315255808; // and
+        if b0 == 111 { base = 2852126720; } // orr
+        else if b0 == 101 { base = 3388997632; } // eor
+        obj_emit_word(base | (rm << 16) | (rn << 5) | rd);
+        return;
+    }
+
+    // `lsl`, `lsr`, `asr`
+    if (b0 == 108 && b1 == 115) || (b0 == 97 && b1 == 115) {
+        if s.byte_at_or(p, 0) == 35 {
+            let sh = obj_parse_imm(s, p, t2) / 2;
+            if b0 == 108 && b2 == 108 {
+                let immr = (64 - sh) % 64;
+                let imms = 63 - sh;
+                obj_emit_word(3544186880 | (immr << 16) | (imms << 10) | (rn << 5) | rd);
+            } else if b0 == 108 {
+                obj_emit_word(3544251392 | (sh << 16) | (rn << 5) | rd);
+            } else {
+                obj_emit_word(2470509568 | (sh << 16) | (rn << 5) | rd);
+            }
+            return;
+        }
+        let rm = obj_parse_reg(s, p, t2) & 31;
+        let mut base: u64 = 2596282368; // lslv
+        if b0 == 108 && b2 == 114 { base = 2596283392; } // lsrv
+        else if b0 == 97 { base = 2596284416; } // asrv
+        obj_emit_word(base | (rm << 16) | (rn << 5) | rd);
+        return;
+    }
+
+    // `mul`, `umulh`, `smulh`, `udiv`, `sdiv`, `madd`, `msub`
+    let rm = obj_parse_reg(s, p, t2) & 31;
+    if b0 == 109 && (b1 == 97 || b1 == 115) {
+        p = obj_skip_sep(s, t2, end);
+        let t3 = obj_tok_end(s, p, end);
+        let ra = obj_parse_reg(s, p, t3) & 31;
+        let mut base: u64 = 2600468480; // madd
+        if b1 == 115 { base = 2600501248; } // msub
+        obj_emit_word(base | (rm << 16) | (ra << 10) | (rn << 5) | rd);
+        return;
+    }
+    let mut base: u64 = 2600500224; // mul
+    if b0 == 117 && b1 == 109 { base = 2613083136; } // umulh
+    else if b0 == 115 && b1 == 109 { base = 2604694528; } // smulh
+    else if b0 == 117 { base = 2596276224; } // udiv
+    else if b0 == 115 { base = 2596277248; } // sdiv
+    obj_emit_word(base | (rm << 16) | (rn << 5) | rd);
+}
+
+fn obj_is_numeric_ref(s: str, start: u64, len: u64) -> bool {
+    if len != 2 {
+        return false;
+    }
+    let b0 = s.byte_at_or(start, 0);
+    let b1 = s.byte_at_or(start + 1, 0);
+    b0 >= 48 && b0 <= 57 && (b1 == 102 || b1 == 98)
+}
+
+fn obj_resolve_num_lbl(digit: u64, forward: bool, cur_w: u64, num_digits: Vec<u64>, num_words: Vec<u64>) -> u64 {
+    let n = num_digits.len();
+    if forward {
+        let mut i: u64 = 0;
+        while i < n {
+            if num_digits[i] == digit && num_words[i] > cur_w {
+                return num_words[i];
+            }
+            i += 1;
+        }
+        return cur_w;
+    }
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        if num_digits[i] == digit && num_words[i] <= cur_w {
+            return num_words[i];
+        }
+    }
+    cur_w
+}
+
+fn emit_arm64_obj_inner(is_tests: bool) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, Io, Out, Console }
+{
+    if is_tests {
+        let _asm_bytes = emit_arm64_asm_tests();
+    } else {
+        let _asm_bytes = emit_arm64_asm_module();
+    }
+    let s = Out.snapshot();
+    Out.reset();
+    A64Words.clear();
+    CodeBytes.clear();
+    ObjFixups.clear();
+
+    let mut sym_map = Map<str, u64>.new();
+    let mut sym_sec: Vec<u64> = [];
+    let mut sym_off: Vec<u64> = [];
+    let mut sym_globl: Vec<u64> = [];
+    let mut sym_name_s: Vec<u64> = [];
+    let mut sym_name_l: Vec<u64> = [];
+    let mut sym_used: Vec<u64> = [];
+
+    let mut num_digits: Vec<u64> = [];
+    let mut num_words: Vec<u64> = [];
+
+    let mut key_buf = StrBuf.with_capacity(64);
+    let mut cur_sec: u64 = 1; // 1 = __text, 2 = __const
+    let mut bss_size: u64 = 0;
+    let total = s.len();
+    let mut pos: u64 = 0;
+
+    // Pass 1: parse sections, labels, constants, BSS, and assemble AArch64 instructions.
+    while pos < total {
+        let nl = s.find_byte(10, pos).unwrap_or(total);
+        let mut line_end = nl;
+        if line_end > pos && s.byte_at_or(line_end - 1, 0) == 13 {
+            line_end -= 1;
+        }
+        let p = obj_skip_ws(s, pos, line_end);
+        if p < line_end && s.byte_at_or(p, 0) != 59 {
+            let b0 = s.byte_at_or(p, 0);
+            if b0 == 46 {
+                // Directive dispatched by second byte (`.s`/.g/.z/.a/.b/.p)
+                let de = obj_tok_end(s, p, line_end);
+                let arg = obj_skip_ws(s, de, line_end);
+                let d1 = s.byte_at_or(p + 1, 0);
+                if d1 == 115 {
+                    // .section
+                    if s.byte_at_or(arg + 9, 0) == 99 {
+                        cur_sec = 2; // __TEXT,__const
+                    } else {
+                        cur_sec = 1;
+                    }
+                } else if d1 == 103 {
+                    // .globl
+                    let ge = obj_tok_end(s, arg, line_end);
+                    key_buf.clear();
+                    key_buf.push_slice(s, arg, ge);
+                    let id1 = sym_map.get_or(key_buf.as_str(), 0);
+                    if id1 == 0 {
+                        let id = sym_sec.len();
+                        sym_sec.push(0);
+                        sym_off.push(0);
+                        sym_globl.push(1);
+                        sym_name_s.push(arg);
+                        sym_name_l.push(ge - arg);
+                        sym_used.push(1);
+                        sym_map[key_buf.as_str()] = id + 1;
+                    } else {
+                        sym_globl[id1 - 1] = 1;
+                        sym_used[id1 - 1] = 1;
+                    }
+                } else if d1 == 122 {
+                    // .zerofill __DATA,__bss,<sym>,<size>,<align>
+                    let c1 = obj_find_char(s, arg, line_end, 44);
+                    let c2 = obj_find_char(s, c1 + 1, line_end, 44);
+                    let c3 = obj_find_char(s, c2 + 1, line_end, 44);
+                    let c4 = obj_find_char(s, c3 + 1, line_end, 44);
+                    let zname_s = c2 + 1;
+                    let zname_e = c3;
+                    let zsize = obj_parse_u64(s, c3 + 1, c4);
+                    let zalign = obj_parse_u64(s, c4 + 1, line_end);
+                    let align_b = 1 << zalign;
+                    bss_size = (bss_size + align_b - 1) / align_b * align_b;
+                    key_buf.clear();
+                    key_buf.push_slice(s, zname_s, zname_e);
+                    let id = sym_sec.len();
+                    sym_sec.push(3);
+                    sym_off.push(bss_size);
+                    sym_globl.push(0);
+                    sym_name_s.push(zname_s);
+                    sym_name_l.push(zname_e - zname_s);
+                    sym_used.push(0);
+                    sym_map[key_buf.as_str()] = id + 1;
+                    bss_size += zsize;
+                } else if d1 == 97 {
+                    // .asciz
+                    obj_parse_asciz(s, arg, line_end);
+                } else if d1 == 98 {
+                    // .byte
+                    obj_parse_bytes(s, arg, line_end);
+                }
+            } else if s.byte_at_or(line_end - 1, 0) == 58 {
+                // Label (`1:` or `_s1_fn_foo:` or `Lstr_0:`)
+                let le = line_end - 1;
+                if le - p == 1 && b0 >= 48 && b0 <= 57 {
+                    num_digits.push(b0 - 48);
+                    num_words.push(A64Words.len());
+                } else {
+                    let mut off = CodeBytes.len();
+                    if cur_sec == 1 {
+                        off = A64Words.len() * 4;
+                    }
+                    key_buf.clear();
+                    key_buf.push_slice(s, p, le);
+                    let id1 = sym_map.get_or(key_buf.as_str(), 0);
+                    if id1 == 0 {
+                        let id = sym_sec.len();
+                        sym_sec.push(cur_sec);
+                        sym_off.push(off);
+                        sym_globl.push(0);
+                        sym_name_s.push(p);
+                        sym_name_l.push(le - p);
+                        sym_used.push(0);
+                        sym_map[key_buf.as_str()] = id + 1;
+                    } else {
+                        sym_sec[id1 - 1] = cur_sec;
+                        sym_off[id1 - 1] = off;
+                    }
+                }
+            } else if cur_sec == 1 {
+                obj_assemble_insn(s, p, line_end);
+            }
+        }
+        pos = nl + 1;
+    }
+
+    // Pass 2: resolve internal branches in-place and collect Mach-O relocations + symbols.
+    let mut rel_addr: Vec<u64> = [];
+    let mut rel_sym: Vec<u64> = [];
+    let mut rel_rtype: Vec<u64> = []; // 2 = BR26, 3 = PAGE21, 4 = PAGEOFF12
+
+    let nfx = ObjFixups.len();
+    let mut fi: u64 = 0;
+    while fi < nfx {
+        let w = ObjFixups[fi].word;
+        let fk = ObjFixups[fi].kind;
+        let fs = ObjFixups[fi].start;
+        let fl = ObjFixups[fi].len;
+        if obj_is_numeric_ref(s, fs, fl) {
+            let target_w = obj_resolve_num_lbl(
+                s.byte_at_or(fs, 0) - 48,
+                s.byte_at_or(fs + 1, 0) == 102,
+                w,
+                num_digits,
+                num_words
+            );
+            let diff = target_w -% w;
+            if fk == 1 || fk == 2 {
+                A64Words[w].insn |= diff & 67108863;
+            } else {
+                A64Words[w].insn |= (diff & 524287) << 5;
+            }
+        } else {
+            key_buf.clear();
+            key_buf.push_slice(s, fs, fs + fl);
+            let mut id1 = sym_map.get_or(key_buf.as_str(), 0);
+            if id1 == 0 {
+                // Undefined external symbol (`_axiom_*`, `_putchar`, `extern fn`)
+                let id = sym_sec.len();
+                sym_sec.push(0);
+                sym_off.push(0);
+                sym_globl.push(0);
+                sym_name_s.push(fs);
+                sym_name_l.push(fl);
+                sym_used.push(1);
+                sym_map[key_buf.as_str()] = id + 1;
+                id1 = id + 1;
+            }
+            let sid = id1 - 1;
+            if fk <= 4 && sym_sec[sid] == 1 {
+                // Internal `__TEXT,__text` branch/call: patch directly with zero relocation!
+                let target_w = sym_off[sid] / 4;
+                let diff = target_w -% w;
+                if fk == 1 || fk == 2 {
+                    A64Words[w].insn |= diff & 67108863;
+                } else {
+                    A64Words[w].insn |= (diff & 524287) << 5;
+                }
+            } else {
+                sym_used[sid] = 1;
+                rel_addr.push(w * 4);
+                rel_sym.push(sid);
+                if fk <= 2 {
+                    rel_rtype.push(2); // ARM64_RELOC_BRANCH26
+                } else if fk == 5 {
+                    rel_rtype.push(3); // ARM64_RELOC_PAGE21
+                } else {
+                    rel_rtype.push(4); // ARM64_RELOC_PAGEOFF12
+                }
+            }
+        }
+        fi += 1;
+    }
+
+    // Group used Mach-O symbols in canonical order:
+    //   0..nlocal: local defined (sec != 0 && globl == 0)
+    //   nlocal..nlocal+nextdef: external defined (sec != 0 && globl == 1)
+    //   ..nsyms: external undefined (sec == 0)
+    let total_syms = sym_sec.len();
+    let mut macho_idx: Vec<u64> = [];
+    let mut i: u64 = 0;
+    while i < total_syms {
+        macho_idx.push(0);
+        i += 1;
+    }
+    let mut ordered_syms: Vec<u64> = [];
+    let mut nlocal: u64 = 0;
+    let mut nextdef: u64 = 0;
+    let mut nundef: u64 = 0;
+    i = 0;
+    while i < total_syms {
+        if sym_used[i] != 0 && sym_sec[i] != 0 && sym_globl[i] == 0 {
+            macho_idx[i] = ordered_syms.len();
+            ordered_syms.push(i);
+            nlocal += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < total_syms {
+        if sym_used[i] != 0 && sym_sec[i] != 0 && sym_globl[i] != 0 {
+            macho_idx[i] = ordered_syms.len();
+            ordered_syms.push(i);
+            nextdef += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < total_syms {
+        if sym_used[i] != 0 && sym_sec[i] == 0 {
+            macho_idx[i] = ordered_syms.len();
+            ordered_syms.push(i);
+            nundef += 1;
+        }
+        i += 1;
+    }
+
+    // Build Mach-O string table (leading NUL byte + null-terminated symbol names, 4-byte padded).
+    let nsyms = ordered_syms.len();
+    let mut strtab = StrBuf.with_capacity(nsyms * 24 + 16);
+    strtab.push_byte(0);
+    let mut sym_strx: Vec<u64> = [];
+    i = 0;
+    while i < nsyms {
+        let sid = ordered_syms[i];
+        sym_strx.push(strtab.len());
+        strtab.push_slice(s, sym_name_s[sid], sym_name_s[sid] + sym_name_l[sid]);
+        strtab.push_byte(0);
+        i += 1;
+    }
+    while strtab.len() % 4 != 0 {
+        strtab.push_byte(0);
+    }
+
+    // Compute Mach-O section layout & file offsets.
+    let seg_cmd_size: u64 = 72 + 3 * 80; // 312
+    let sizeofcmds: u64 = seg_cmd_size + 24 + 24 + 80; // 440
+    let text_off: u64 = (32 + sizeofcmds + 15) / 16 * 16; // 480
+    let text_size = A64Words.len() * 4;
+    let const_off = text_off + text_size;
+    let const_size = CodeBytes.len();
+    let const_addr = text_size;
+    let bss_addr = (const_addr + const_size + 7) / 8 * 8;
+    let nreloc = rel_addr.len();
+    let reloc_off = (const_off + const_size + 7) / 8 * 8;
+    let symoff = (reloc_off + nreloc * 8 + 7) / 8 * 8;
+    let stroff = symoff + nsyms * 16;
+    let strsize = strtab.len();
+
+    // 1. mach_header_64 (32 bytes)
+    out_u32le(4277009103); // 0xfeedfacf MH_MAGIC_64
+    out_u32le(16777228); // 0x0100000c CPU_TYPE_ARM64
+    out_u32le(0); // CPU_SUBTYPE_ARM64_ALL
+    out_u32le(1); // MH_OBJECT
+    out_u32le(4); // ncmds
+    out_u32le(sizeofcmds);
+    out_u32le(0); // flags
+    out_u32le(0); // reserved
+
+    // 2. LC_SEGMENT_64 (312 bytes, 3 sections)
+    out_u32le(25); // 0x19 LC_SEGMENT_64
+    out_u32le(seg_cmd_size);
+    obj_out_padded("", 16);
+    out_u64le(0); // vmaddr
+    out_u64le(bss_addr + bss_size); // vmsize
+    out_u64le(text_off); // fileoff
+    out_u64le(text_size + const_size); // filesize
+    out_u32le(7); // maxprot
+    out_u32le(7); // initprot
+    out_u32le(3); // nsects
+    out_u32le(0); // flags
+
+    // Section 1: __TEXT,__text
+    obj_out_padded("__text", 16);
+    obj_out_padded("__TEXT", 16);
+    out_u64le(0); // addr
+    out_u64le(text_size);
+    out_u32le(text_off);
+    out_u32le(2); // align 2^2 = 4
+    if nreloc > 0 {
+        out_u32le(reloc_off);
+    } else {
+        out_u32le(0);
+    }
+    out_u32le(nreloc);
+    out_u32le(2147484672); // 0x80000400 PURE_INSTRUCTIONS | SOME_INSTRUCTIONS
+    out_u32le(0);
+    out_u32le(0);
+    out_u32le(0);
+
+    // Section 2: __TEXT,__const
+    obj_out_padded("__const", 16);
+    obj_out_padded("__TEXT", 16);
+    out_u64le(const_addr);
+    out_u64le(const_size);
+    out_u32le(const_off);
+    out_u32le(0); // align 1
+    out_u32le(0);
+    out_u32le(0);
+    out_u32le(0); // S_REGULAR
+    out_u32le(0);
+    out_u32le(0);
+    out_u32le(0);
+
+    // Section 3: __DATA,__bss
+    obj_out_padded("__bss", 16);
+    obj_out_padded("__DATA", 16);
+    out_u64le(bss_addr);
+    out_u64le(bss_size);
+    out_u32le(0); // zerofill has offset 0
+    out_u32le(3); // align 2^3 = 8
+    out_u32le(0);
+    out_u32le(0);
+    out_u32le(1); // S_ZEROFILL
+    out_u32le(0);
+    out_u32le(0);
+    out_u32le(0);
+
+    // 3. LC_BUILD_VERSION (24 bytes, macOS 14.0)
+    out_u32le(50); // 0x32
+    out_u32le(24);
+    out_u32le(1); // PLATFORM_MACOS
+    out_u32le(917504); // 0x000e0000 macOS 14.0.0
+    out_u32le(917504); // sdk 14.0.0
+    out_u32le(0); // ntools
+
+    // 4. LC_SYMTAB (24 bytes)
+    out_u32le(2);
+    out_u32le(24);
+    out_u32le(symoff);
+    out_u32le(nsyms);
+    out_u32le(stroff);
+    out_u32le(strsize);
+
+    // 5. LC_DYSYMTAB (80 bytes)
+    out_u32le(11); // 0x0b
+    out_u32le(80);
+    out_u32le(0); // ilocalsym
+    out_u32le(nlocal);
+    out_u32le(nlocal); // iextdefsym
+    out_u32le(nextdef);
+    out_u32le(nlocal + nextdef); // iundefsym
+    out_u32le(nundef);
+    let mut z: u64 = 0;
+    while z < 12 {
+        out_u32le(0);
+        z += 1;
+    }
+
+    // Section 1 data: __TEXT,__text
+    obj_pad_to(text_off);
+    i = 0;
+    while i < A64Words.len() {
+        out_u32le(A64Words[i].insn);
+        i += 1;
+    }
+
+    // Section 2 data: __TEXT,__const
+    out_code_bytes(0, const_size);
+
+    // Relocations (`nreloc * 8` bytes)
+    obj_pad_to(reloc_off);
+    i = 0;
+    while i < nreloc {
+        out_u32le(rel_addr[i]);
+        let msym = macho_idx[rel_sym[i]] & 16777215;
+        let rt = rel_rtype[i];
+        let mut flags: u64 = 754974720; // 0x2d000000 BRANCH26 (type=2, ext=1, len=2, pcrel=1)
+        if rt == 3 {
+            flags = 1023410176; // 0x3d000000 PAGE21 (type=3, ext=1, len=2, pcrel=1)
+        } else if rt == 4 {
+            flags = 1275068416; // 0x4c000000 PAGEOFF12 (type=4, ext=1, len=2, pcrel=0)
+        }
+        out_u32le(msym | flags);
+        i += 1;
+    }
+
+    // Symbol table (`nsyms * 16` bytes)
+    obj_pad_to(symoff);
+    i = 0;
+    while i < nsyms {
+        let sid = ordered_syms[i];
+        let sec = sym_sec[sid];
+        out_u32le(sym_strx[i]);
+        if sec == 0 {
+            Out.byte(1); // N_EXT | N_UNDF
+            Out.byte(0);
+            obj_out_u16le(0);
+            out_u64le(0);
+        } else {
+            if sym_globl[sid] != 0 {
+                Out.byte(15); // N_EXT | N_SECT
+            } else {
+                Out.byte(14); // N_SECT (local)
+            }
+            Out.byte(sec);
+            obj_out_u16le(0);
+            let mut val = sym_off[sid];
+            if sec == 2 {
+                val += const_addr;
+            } else if sec == 3 {
+                val += bss_addr;
+            }
+            out_u64le(val);
+        }
+        i += 1;
+    }
+
+    // String table
+    let str_bytes = strtab.as_str();
+    Out.slice(str_bytes, 0, strsize);
+    Out.len()
+}
+
+pub fn emit_arm64_obj_module() -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, Io, Out, Console }
+{
+    emit_arm64_obj_inner(false)
+}
+
+pub fn emit_arm64_obj_tests() -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, Io, Out, Console }
+{
+    emit_arm64_obj_inner(true)
+}

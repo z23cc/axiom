@@ -14,7 +14,9 @@ import boot_binary;
 import boot_wasm;
 import boot_arm64;
 import boot_arm64_asm;
+import boot_arm64_obj;
 import boot_x86_64;
+import boot_x86_64_asm;
 
 // ============================================================================
 // Axiom Self-Hosting Fixed-Point Compiler (Stage-1 -> Stage-2 -> Stage-3)
@@ -39,7 +41,7 @@ import boot_x86_64;
 // ============================================================================
 
 fn compile(mode: str, in_path: str, out_path: str)
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, Io, Ffi, Out, Console }
 {
     State.clear();
     let _s = State.insert("", 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0);
@@ -93,6 +95,51 @@ fn compile(mode: str, in_path: str, out_path: str)
         Console.print("[axiomc-self] ARM64 ASM OK | modules:", LoadedMods.len(), "| tables:", Tables.len(), "| fns:", Fns.len(), "| asm_bytes:", bytes);
         return;
     }
+    if is_mode(mode, "--obj-arm64") {
+        check_backend(0);
+        let bytes = emit_arm64_obj_module();
+        if !Out.write_file(out_path) {
+            output_failed(out_path);
+        }
+        Console.print("[axiomc-self] ARM64 OBJ OK | modules:", LoadedMods.len(), "| tables:", Tables.len(), "| fns:", Fns.len(), "| insns:", A64Words.len(), "| obj_bytes:", bytes);
+        return;
+    }
+    if is_mode(mode, "--asm-x86_64") || is_mode(mode, "--asm-x86_64-darwin") {
+        check_backend(0);
+        let bytes = emit_x86_64_asm_module(is_mode(mode, "--asm-x86_64-darwin"));
+        if !Out.write_file(out_path) {
+            output_failed(out_path);
+        }
+        Console.print("[axiomc-self] X86_64 ASM OK | modules:", LoadedMods.len(), "| tables:", Tables.len(), "| fns:", Fns.len(), "| asm_bytes:", bytes);
+        return;
+    }
+    if is_mode(mode, "--test-asm-arm64") {
+        check_backend_tests(0);
+        let bytes = emit_arm64_asm_tests();
+        if !Out.write_file(out_path) {
+            output_failed(out_path);
+        }
+        Console.print("[axiomc-self] ARM64 TEST ASM OK | modules:", LoadedMods.len(), "| asm_bytes:", bytes);
+        return;
+    }
+    if is_mode(mode, "--test-obj-arm64") {
+        check_backend_tests(0);
+        let bytes = emit_arm64_obj_tests();
+        if !Out.write_file(out_path) {
+            output_failed(out_path);
+        }
+        Console.print("[axiomc-self] ARM64 TEST OBJ OK | modules:", LoadedMods.len(), "| insns:", A64Words.len(), "| obj_bytes:", bytes);
+        return;
+    }
+    if is_mode(mode, "--test-asm-x86_64") || is_mode(mode, "--test-asm-x86_64-darwin") {
+        check_backend_tests(0);
+        let bytes = emit_x86_64_asm_tests(is_mode(mode, "--test-asm-x86_64-darwin"));
+        if !Out.write_file(out_path) {
+            output_failed(out_path);
+        }
+        Console.print("[axiomc-self] X86_64 TEST ASM OK | modules:", LoadedMods.len(), "| asm_bytes:", bytes);
+        return;
+    }
     if is_mode(mode, "--x86_64") || is_mode(mode, "--x86_64-cert") {
         check_backend(3);
         let bytes = emit_x86_64_elf();
@@ -118,7 +165,7 @@ fn is_mode(mode: str, name: str) -> bool {
 }
 
 fn main() -> u64
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, Io, Ffi, Out, Console }
 {
     let args = Io.argc();
     // `args` has the number of arguments, so each other one below is there.
@@ -137,13 +184,20 @@ fn main() -> u64
             || is_mode(first, "--arm64")
             || is_mode(first, "--arm64-cert")
             || is_mode(first, "--asm-arm64")
+            || is_mode(first, "--obj-arm64")
+            || is_mode(first, "--asm-x86_64")
+            || is_mode(first, "--asm-x86_64-darwin")
+            || is_mode(first, "--test-asm-arm64")
+            || is_mode(first, "--test-obj-arm64")
+            || is_mode(first, "--test-asm-x86_64")
+            || is_mode(first, "--test-asm-x86_64-darwin")
             || is_mode(first, "--x86_64")
             || is_mode(first, "--x86_64-cert"))
     {
         compile(first, Io.arg(2).unwrap_or(""), Io.arg(3).unwrap_or(""));
         return 0;
     }
-    Console.print("Usage: axiomc_self [--llvm|--wasm|--arm64[-cert]|--asm-arm64|--x86_64[-cert]] <input.ax> <output>, or --verify-only <input.ax>");
+    Console.print("Usage: axiomc_self [--llvm|--wasm|--arm64[-cert]|--asm-arm64|--obj-arm64|--asm-x86_64|--test-obj-arm64|--test-asm-x86_64|--x86_64[-cert]] <input.ax> <output>, or --verify-only <input.ax>");
     Io.exit(1);
     1
 }

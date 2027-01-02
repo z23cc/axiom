@@ -1,0 +1,239 @@
+#!/bin/sh
+# Standalone ZERO-Rust, ZERO-LLVM Axiom CLI driver powered by the self-hosted compiler.
+#
+# Usage:
+#   bootstrap/axiomc build <input.ax> [-o <output>] [--target native|arm64-obj|arm64-asm|x86_64-linux|x86_64-darwin|wasm|llvm]
+#   bootstrap/axiomc run   <input.ax> [-- <args...>]
+#   bootstrap/axiomc check <input.ax>
+#   bootstrap/axiomc test  <input.ax>
+#   bootstrap/axiomc self-host
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+HOST="$(uname -s)-$(uname -m)"
+COMPILER="$ROOT/target/bootstrap/axiomc-native"
+RT_DIR="$ROOT/target/bootstrap/runtime"
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: bootstrap/axiomc <command> [args]
+
+Commands (ZERO Rust, ZERO LLVM):
+  build <input.ax> [-o out] [--target native|arm64-obj|arm64-asm|x86_64-linux|x86_64-darwin|wasm|llvm]
+      Compile an Axiom program to a native executable (or target artifact).
+  run   <input.ax> [-- <args...>]
+      Compile natively and execute immediately.
+  check <input.ax>
+      Parse, type/MVS/effect check, and Z3-verify contracts without codegen.
+  test  <input.ax>
+      Compile and run every `test "..." { ... }` block natively.
+  self-host
+      Rebuild target/bootstrap/axiomc-native from bootstrap/axiomc_self.ax
+      using only itself (ZERO Rust, ZERO LLVM, ZERO `as` on Apple Silicon)
+      and prove bit-for-bit fixed-point convergence.
+EOF
+    exit 1
+}
+
+ensure_runtime() {
+    mkdir -p "$RT_DIR"
+    for unit in axiom_core ax_bytes_hw; do
+        src="$ROOT/runtime/$unit.c"
+        obj="$RT_DIR/$unit.o"
+        if [ ! -f "$obj" ] || [ "$src" -nt "$obj" ]; then
+            cc -O2 -ffunction-sections -fdata-sections -c "$src" -o "$obj"
+        fi
+    done
+}
+
+ensure_compiler() {
+    if [ -x "$COMPILER" ]; then
+        return 0
+    fi
+    if [ -x "$ROOT/target/bootstrap/axiomc-asm" ]; then
+        COMPILER="$ROOT/target/bootstrap/axiomc-asm"
+        return 0
+    fi
+    echo "[axiomc] Bootstrapping native self-hosted compiler (one-time, ZERO Rust)..." >&2
+    sh "$ROOT/bootstrap/rebuild-asm.sh" >&2
+    COMPILER="$ROOT/target/bootstrap/axiomc-native"
+}
+
+link_obj_native() {
+    obj_in="$1"
+    bin_out="$2"
+    ensure_runtime
+    case "$HOST" in
+        Darwin-*)
+            cc "$obj_in" "$RT_DIR/axiom_core.o" "$RT_DIR/ax_bytes_hw.o" -Wl,-dead_strip -o "$bin_out"
+            ;;
+        Linux-*)
+            cc "$obj_in" "$RT_DIR/axiom_core.o" "$RT_DIR/ax_bytes_hw.o" -Wl,--gc-sections -pthread -lm -o "$bin_out"
+            ;;
+        *)
+            echo "Unsupported host for native link: $HOST" >&2
+            exit 1
+            ;;
+    esac
+}
+
+compile_native_bin() {
+    src="$1"
+    bin_out="$2"
+    test_mode="$3"
+    tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/axiomc-build.XXXXXXXX")
+    trap 'rm -rf "$tmp_dir"' EXIT
+    case "$HOST" in
+        Darwin-arm64)
+            if [ "$test_mode" = "1" ]; then
+                "$COMPILER" --test-obj-arm64 "$src" "$tmp_dir/out.o" >/dev/null
+            else
+                "$COMPILER" --obj-arm64 "$src" "$tmp_dir/out.o" >/dev/null
+            fi
+            link_obj_native "$tmp_dir/out.o" "$bin_out"
+            ;;
+        Linux-x86_64)
+            if [ "$test_mode" = "1" ]; then
+                "$COMPILER" --test-asm-x86_64 "$src" "$tmp_dir/out.s" >/dev/null
+            else
+                "$COMPILER" --asm-x86_64 "$src" "$tmp_dir/out.s" >/dev/null
+            fi
+            as "$tmp_dir/out.s" -o "$tmp_dir/out.o"
+            link_obj_native "$tmp_dir/out.o" "$bin_out"
+            ;;
+        Darwin-x86_64)
+            if [ "$test_mode" = "1" ]; then
+                "$COMPILER" --test-asm-x86_64-darwin "$src" "$tmp_dir/out.s" >/dev/null
+            else
+                "$COMPILER" --asm-x86_64-darwin "$src" "$tmp_dir/out.s" >/dev/null
+            fi
+            cc -c "$tmp_dir/out.s" -o "$tmp_dir/out.o"
+            link_obj_native "$tmp_dir/out.o" "$bin_out"
+            ;;
+        *)
+            echo "Unsupported host for native compilation: $HOST" >&2
+            exit 1
+            ;;
+    esac
+    rm -rf "$tmp_dir"
+    trap - EXIT
+}
+
+[ "$#" -ge 1 ] || usage
+CMD="$1"
+shift
+
+case "$CMD" in
+    check)
+        [ "$#" -eq 1 ] || usage
+        ensure_compiler
+        exec "$COMPILER" --verify-only "$1"
+        ;;
+    build)
+        [ "$#" -ge 1 ] || usage
+        SRC="$1"
+        shift
+        OUT=""
+        TARGET="native"
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                -o)
+                    [ "$#" -ge 2 ] || usage
+                    OUT="$2"
+                    shift 2
+                    ;;
+                --target)
+                    [ "$#" -ge 2 ] || usage
+                    TARGET="$2"
+                    shift 2
+                    ;;
+                *)
+                    echo "Unknown option: $1" >&2
+                    usage
+                    ;;
+            esac
+        done
+        ensure_compiler
+        if [ -z "$OUT" ]; then
+            base=$(basename "$SRC" .ax)
+            case "$TARGET" in
+                native) OUT="./$base" ;;
+                arm64-obj) OUT="./$base.o" ;;
+                arm64-asm|x86_64-linux|x86_64-darwin) OUT="./$base.s" ;;
+                wasm) OUT="./$base.wasm" ;;
+                llvm) OUT="./$base.ll" ;;
+                *) echo "Unknown target: $TARGET" >&2; exit 1 ;;
+            esac
+        fi
+        case "$TARGET" in
+            native)
+                compile_native_bin "$SRC" "$OUT" 0
+                echo "[axiomc] Built native binary: $OUT ($HOST, ZERO Rust, ZERO LLVM)"
+                ;;
+            arm64-obj)     "$COMPILER" --obj-arm64 "$SRC" "$OUT" ;;
+            arm64-asm)     "$COMPILER" --asm-arm64 "$SRC" "$OUT" ;;
+            x86_64-linux)  "$COMPILER" --asm-x86_64 "$SRC" "$OUT" ;;
+            x86_64-darwin) "$COMPILER" --asm-x86_64-darwin "$SRC" "$OUT" ;;
+            wasm)          "$COMPILER" --wasm "$SRC" "$OUT" ;;
+            llvm)          "$COMPILER" --llvm "$SRC" "$OUT" ;;
+            *) echo "Unknown target: $TARGET" >&2; exit 1 ;;
+        esac
+        ;;
+    run)
+        [ "$#" -ge 1 ] || usage
+        SRC="$1"
+        shift
+        if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then
+            shift
+        fi
+        ensure_compiler
+        run_dir=$(mktemp -d "${TMPDIR:-/tmp}/axiomc-run.XXXXXXXX")
+        trap 'rm -rf "$run_dir"' EXIT
+        compile_native_bin "$SRC" "$run_dir/app" 0
+        "$run_dir/app" "$@"
+        ;;
+    test)
+        [ "$#" -eq 1 ] || usage
+        SRC="$1"
+        ensure_compiler
+        test_dir=$(mktemp -d "${TMPDIR:-/tmp}/axiomc-test.XXXXXXXX")
+        trap 'rm -rf "$test_dir"' EXIT
+        compile_native_bin "$SRC" "$test_dir/tests" 1
+        "$test_dir/tests"
+        ;;
+    self-host)
+        [ "$#" -eq 0 ] || usage
+        ensure_compiler
+        ensure_runtime
+        sh_dir=$(mktemp -d "${TMPDIR:-/tmp}/axiomc-selfhost.XXXXXXXX")
+        trap 'rm -rf "$sh_dir"' EXIT
+        case "$HOST" in
+            Darwin-arm64)
+                "$COMPILER" --obj-arm64 "$ROOT/bootstrap/axiomc_self.ax" "$sh_dir/stage2.o"
+                link_obj_native "$sh_dir/stage2.o" "$sh_dir/stage2"
+                "$sh_dir/stage2" --obj-arm64 "$ROOT/bootstrap/axiomc_self.ax" "$sh_dir/stage3.o"
+                cmp "$sh_dir/stage2.o" "$sh_dir/stage3.o"
+                shasum -a 256 "$sh_dir/stage2.o" "$sh_dir/stage3.o"
+                ;;
+            Linux-x86_64)
+                "$COMPILER" --asm-x86_64 "$ROOT/bootstrap/axiomc_self.ax" "$sh_dir/stage2.s"
+                as "$sh_dir/stage2.s" -o "$sh_dir/stage2.o"
+                link_obj_native "$sh_dir/stage2.o" "$sh_dir/stage2"
+                "$sh_dir/stage2" --asm-x86_64 "$ROOT/bootstrap/axiomc_self.ax" "$sh_dir/stage3.s"
+                cmp "$sh_dir/stage2.s" "$sh_dir/stage3.s"
+                shasum -a 256 "$sh_dir/stage2.s" "$sh_dir/stage3.s"
+                ;;
+            *)
+                echo "Unsupported host for self-host: $HOST" >&2
+                exit 1
+                ;;
+        esac
+        mkdir -p "$ROOT/target/bootstrap"
+        cp -f "$sh_dir/stage2" "$ROOT/target/bootstrap/axiomc-native"
+        cp -f "$sh_dir/stage2" "$ROOT/target/bootstrap/axiomc-asm"
+        echo "[axiomc] Self-hosting fixed point converged & installed: $ROOT/target/bootstrap/axiomc-native"
+        ;;
+    *)
+        usage
+        ;;
+esac

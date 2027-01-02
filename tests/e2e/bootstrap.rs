@@ -840,3 +840,345 @@ fn stage2_arm64_asm_self_hosting_bootstrap_converges_bit_for_bit() {
         );
     }
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn stage2_arm64_obj_self_hosting_bootstrap_converges_bit_for_bit() {
+    let self_path = Path::new("bootstrap/axiomc_self.ax");
+    let ws = load_workspace(self_path).expect("load axiomc_self.ax");
+    let rep = acp::analyze_module(&ws.merged);
+    assert!(
+        !rep.tier0.has_errors(),
+        "axiomc_self.ax Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+
+    let tmp = temp_folder();
+    let stage1_bin = tmp.join("axiom_obj_stage1");
+    let stage2_o = tmp.join("axiom_obj_stage2.o");
+    let stage2_bin = tmp.join("axiom_obj_stage2");
+    let stage3_o = tmp.join("axiom_obj_stage3.o");
+
+    // Stage-0 -> Stage-1 using built-in ARM64 fast linker (ZERO LLVM!)
+    axiom::backend::codegen_arm64::compile_to_arm64_fast_linked(&ws.merged, &stage1_bin)
+        .expect("Stage-0 fast-link axiomc_stage1");
+
+    // Stage-1 -> Stage-2 direct Mach-O `.o` (ZERO LLVM, ZERO `/usr/bin/as`!)
+    let s1 = Command::new(&stage1_bin)
+        .args([
+            "--obj-arm64",
+            self_path.to_str().unwrap(),
+            stage2_o.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run stage1 --obj-arm64");
+    assert!(
+        s1.status.success(),
+        "Stage-1 --obj-arm64 failed:\n{}{}",
+        String::from_utf8_lossy(&s1.stdout),
+        String::from_utf8_lossy(&s1.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&s1.stdout).contains("[axiomc-self] ARM64 OBJ OK"),
+        "unexpected Stage-1 stdout: {}",
+        String::from_utf8_lossy(&s1.stdout)
+    );
+
+    // Link stage2.o directly with cached C runtime archive (ZERO LLVM, ZERO `as`!)
+    let rt_archive = axiom_rt::archive::cached_runtime_archive_path().expect("runtime archive");
+    let cc_res = Command::new("cc")
+        .args([
+            stage2_o.to_str().unwrap(),
+            rt_archive.to_str().unwrap(),
+            "-Wl,-dead_strip",
+            "-o",
+            stage2_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("link stage2.o");
+    assert!(
+        cc_res.status.success(),
+        "cc failed on self-emitted Mach-O .o:\n{}",
+        String::from_utf8_lossy(&cc_res.stderr)
+    );
+
+    // Stage-2 compiles itself directly to stage3.o (ZERO LLVM, ZERO `as`!)
+    let s2 = Command::new(&stage2_bin)
+        .args([
+            "--obj-arm64",
+            self_path.to_str().unwrap(),
+            stage3_o.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run stage2 --obj-arm64");
+    assert!(
+        s2.status.success(),
+        "Stage-2 --obj-arm64 failed:\n{}{}",
+        String::from_utf8_lossy(&s2.stdout),
+        String::from_utf8_lossy(&s2.stderr)
+    );
+
+    let bytes2 = std::fs::read(&stage2_o).expect("read stage2.o");
+    let bytes3 = std::fs::read(&stage3_o).expect("read stage3.o");
+    assert!(bytes2.len() > 500_000, "unexpectedly small stage2.o");
+    assert_eq!(&bytes2[0..4], &[0xCF, 0xFA, 0xED, 0xFE]); // MH_MAGIC_64
+    assert_eq!(
+        sha256_hex(&bytes2),
+        sha256_hex(&bytes3),
+        "Direct ARM64 Mach-O `.o` fixed-point SHA-256 mismatch!"
+    );
+    assert_eq!(
+        bytes2, bytes3,
+        "stage2.o and stage3.o must be byte-identical"
+    );
+
+    // Verify native `--test-obj-arm64` runner compiles & executes isolated tests!
+    let test_ax = tmp.join("native_tests.ax");
+    let test_o = tmp.join("native_tests.o");
+    let test_bin = tmp.join("native_tests_bin");
+    std::fs::write(
+        &test_ax,
+        "module native_tests\n\
+         table Box { v: u64 }\n\
+         test \"first\" { let _r = Box.insert(7); assert(Box.len() == 1); assert(Box[0].v == 7); }\n\
+         test \"isolated\" { assert(Box.len() == 0); }\n",
+    )
+    .unwrap();
+    let tc = Command::new(&stage2_bin)
+        .args([
+            "--test-obj-arm64",
+            test_ax.to_str().unwrap(),
+            test_o.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile native tests");
+    assert!(
+        tc.status.success(),
+        "stage2 --test-obj-arm64 failed:\n{}",
+        String::from_utf8_lossy(&tc.stdout)
+    );
+    let tl = Command::new("cc")
+        .args([
+            test_o.to_str().unwrap(),
+            rt_archive.to_str().unwrap(),
+            "-Wl,-dead_strip",
+            "-o",
+            test_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("link native tests");
+    assert!(
+        tl.status.success(),
+        "link native tests failed:\n{}",
+        String::from_utf8_lossy(&tl.stderr)
+    );
+    let tr = Command::new(&test_bin).output().expect("run native tests");
+    assert!(tr.status.success(), "native test binary failed");
+    let tout = String::from_utf8_lossy(&tr.stdout);
+    assert!(
+        tout.contains("PASS first")
+            && tout.contains("PASS isolated")
+            && tout.contains("test result: 2 passed; 0 failed"),
+        "unexpected native test output:\n{tout}"
+    );
+
+    // Stage-2 compiles flagship examples directly to Mach-O `.o` (ZERO LLVM, ZERO `as`!)
+    for (src, expected) in [
+        (
+            "examples/bootstrap/bootstrap_target.ax",
+            "[Axiom Stage-1 Native] 3635586",
+        ),
+        (
+            "examples/bootstrap_multifile/app_main.ax",
+            "[Axiom Stage-1 Native] 400",
+        ),
+        ("examples/ledger/edge.ax", "[Axiom Stage-1 Native] 42"),
+        (
+            "examples/systems/silicon_10m_gpu.ax",
+            "[Axiom Stage-1 Native] 100000060000000",
+        ),
+        (
+            "examples/systems/soa_perf_bench.ax",
+            "[Axiom Stage-1 Native] 500014500000",
+        ),
+    ] {
+        let ex_o = tmp.join("ex_obj.o");
+        let ex_bin = tmp.join("ex_obj_bin");
+        let c = Command::new(&stage2_bin)
+            .args(["--obj-arm64", src, ex_o.to_str().unwrap()])
+            .output()
+            .expect("compile example via --obj-arm64");
+        assert!(
+            c.status.success(),
+            "failed compiling {src}:\n{}",
+            String::from_utf8_lossy(&c.stdout)
+        );
+        let l = Command::new("cc")
+            .args([
+                ex_o.to_str().unwrap(),
+                rt_archive.to_str().unwrap(),
+                "-Wl,-dead_strip",
+                "-o",
+                ex_bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("cc example");
+        assert!(
+            l.status.success(),
+            "cc {src}: {}",
+            String::from_utf8_lossy(&l.stderr)
+        );
+        let r = Command::new(&ex_bin).output().expect("run example");
+        assert!(r.status.success(), "run {src} failed");
+        let out = String::from_utf8_lossy(&r.stdout);
+        assert!(
+            out.contains(expected),
+            "{src}: expected `{expected}`, got:\n{out}"
+        );
+    }
+}
+
+#[test]
+fn stage2_x86_64_asm_self_hosting_backend_converges_and_assembles() {
+    let self_path = Path::new("bootstrap/axiomc_self.ax");
+    let ws = load_workspace(self_path).expect("load axiomc_self.ax");
+    let rep = acp::analyze_module(&ws.merged);
+    assert!(
+        !rep.tier0.has_errors(),
+        "axiomc_self.ax Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+
+    let tmp = temp_folder();
+    let stage1_bin = tmp.join("axiom_x64_stage1");
+    let linux_s1 = tmp.join("axiom_x64_linux_s1.s");
+    let linux_o = tmp.join("axiom_x64_linux.o");
+
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        axiom::backend::codegen_arm64::compile_to_arm64_fast_linked(&ws.merged, &stage1_bin)
+            .expect("Stage-0 fast-link arm64");
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        axiom::backend::codegen_x86_64::compile_to_x86_64_fast_linked(&ws.merged, &stage1_bin)
+            .expect("Stage-0 fast-link x86_64");
+    } else {
+        compile_to_native(&ws.merged, &BTreeSet::new(), &stage1_bin, false)
+            .expect("Stage-0 compile");
+    }
+
+    // Emit full self-hosting compiler as Linux System V AMD64 ELF64 assembly (`--asm-x86_64`).
+    let x64_gen = Command::new(&stage1_bin)
+        .args([
+            "--asm-x86_64",
+            self_path.to_str().unwrap(),
+            linux_s1.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run stage1 --asm-x86_64");
+    assert!(
+        x64_gen.status.success(),
+        "Stage-1 --asm-x86_64 failed:\n{}{}",
+        String::from_utf8_lossy(&x64_gen.stdout),
+        String::from_utf8_lossy(&x64_gen.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&x64_gen.stdout).contains("[axiomc-self] X86_64 ASM OK"),
+        "unexpected --asm-x86_64 stdout: {}",
+        String::from_utf8_lossy(&x64_gen.stdout)
+    );
+    let linux_asm = std::fs::read(&linux_s1).expect("read linux x86_64 asm");
+    assert!(linux_asm.len() > 1_000_000, "unexpectedly small x86_64 asm");
+    let asm_head = String::from_utf8_lossy(&linux_asm[..256]);
+    assert!(asm_head.contains(".intel_syntax noprefix"));
+
+    // Cross-assemble into a genuine Linux ELF64 x86-64 relocatable object when clang supports it.
+    let xasm = Command::new("clang")
+        .args([
+            "--target=x86_64-unknown-linux-gnu",
+            "-c",
+            linux_s1.to_str().unwrap(),
+            "-o",
+            linux_o.to_str().unwrap(),
+        ])
+        .output();
+    if let Ok(res) = xasm {
+        assert!(
+            res.status.success(),
+            "clang x86_64-unknown-linux-gnu failed:\n{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let elf = std::fs::read(&linux_o).expect("read linux x86_64 .o");
+        assert!(elf.len() > 200_000 && &elf[0..4] == b"\x7fELF" && elf[4] == 2 && elf[18] == 62);
+    }
+
+    // On Linux x86_64, link & execute Stage-2 natively to prove bit-for-bit x86_64 fixed point!
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let stage2_bin = tmp.join("axiom_x64_stage2");
+        let linux_s2 = tmp.join("axiom_x64_linux_s2.s");
+        let as_res = Command::new("as")
+            .args([linux_s1.to_str().unwrap(), "-o", linux_o.to_str().unwrap()])
+            .output()
+            .expect("as linux x86_64");
+        assert!(as_res.status.success());
+        let rt_archive = axiom_rt::archive::cached_runtime_archive_path().expect("runtime archive");
+        let cc_res = Command::new("cc")
+            .args([
+                linux_o.to_str().unwrap(),
+                rt_archive.to_str().unwrap(),
+                "-Wl,--gc-sections",
+                "-pthread",
+                "-lm",
+                "-o",
+                stage2_bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("link linux x86_64 stage2");
+        assert!(cc_res.status.success());
+        let s2 = Command::new(&stage2_bin)
+            .args([
+                "--asm-x86_64",
+                self_path.to_str().unwrap(),
+                linux_s2.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run linux x86_64 stage2");
+        assert!(s2.status.success());
+        let bytes2 = std::fs::read(&linux_s2).expect("read stage3 linux asm");
+        assert_eq!(
+            linux_asm, bytes2,
+            "Linux x86_64 assembly fixed point mismatch!"
+        );
+    }
+
+    // On macOS, also verify Darwin x86_64 assembly (`--asm-x86_64-darwin`) assembles cleanly.
+    #[cfg(target_os = "macos")]
+    {
+        let darwin_s = tmp.join("axiom_x64_darwin.s");
+        let darwin_o = tmp.join("axiom_x64_darwin.o");
+        let dg = Command::new(&stage1_bin)
+            .args([
+                "--asm-x86_64-darwin",
+                self_path.to_str().unwrap(),
+                darwin_s.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run stage1 --asm-x86_64-darwin");
+        assert!(dg.status.success());
+        let da = Command::new("clang")
+            .args([
+                "-arch",
+                "x86_64",
+                "-c",
+                darwin_s.to_str().unwrap(),
+                "-o",
+                darwin_o.to_str().unwrap(),
+            ])
+            .output()
+            .expect("assemble darwin x86_64");
+        assert!(
+            da.status.success(),
+            "clang -arch x86_64 failed:\n{}",
+            String::from_utf8_lossy(&da.stderr)
+        );
+    }
+}
