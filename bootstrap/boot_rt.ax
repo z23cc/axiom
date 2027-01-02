@@ -30,15 +30,18 @@ module boot_rt
 fn rt_g_get(off: u64) -> u64 { RawMem.load64(RawMem.rt_base() + off) }
 fn rt_g_set(off: u64, v: u64) { RawMem.store64(RawMem.rt_base() + off, v); }
 fn rt_is_err(r: u64) -> bool { r >= (0 -% 4096) }
+fn rt_is_linux_arm64() -> bool { !RawMem.is_darwin() && rt_g_get(8000) == 2 }
 
 // ----------------------------------------------------------------------------
-// 1. OS Kernel Syscall Abstraction (Darwin ARM64 & Linux x86_64)
+// 1. OS Kernel Syscall Abstraction (Darwin ARM64, Linux x86_64 & Linux ARM64)
 // ----------------------------------------------------------------------------
 
 fn rt_sys_exit(code: u64) {
     rt_stdout_flush();
     if RawMem.is_darwin() {
         let _r = RawMem.syscall(1, code, 0, 0, 0, 0);
+    } else if rt_is_linux_arm64() {
+        let _r = RawMem.syscall(94, code, 0, 0, 0, 0);
     } else {
         let _r = RawMem.syscall(231, code, 0, 0, 0, 0);
     }
@@ -48,12 +51,18 @@ fn rt_sys_read(fd: u64, buf: u64, n: u64) -> u64 {
     if RawMem.is_darwin() {
         return RawMem.syscall(3, fd, buf, n, 0, 0);
     }
+    if rt_is_linux_arm64() {
+        return RawMem.syscall(63, fd, buf, n, 0, 0);
+    }
     RawMem.syscall(0, fd, buf, n, 0, 0)
 }
 
 fn rt_sys_write(fd: u64, buf: u64, n: u64) -> u64 {
     if RawMem.is_darwin() {
         return RawMem.syscall(4, fd, buf, n, 0, 0);
+    }
+    if rt_is_linux_arm64() {
+        return RawMem.syscall(64, fd, buf, n, 0, 0);
     }
     RawMem.syscall(1, fd, buf, n, 0, 0)
 }
@@ -75,6 +84,9 @@ fn rt_sys_open_rd(path: u64) -> u64 {
         return RawMem.syscall(5, path, 0, 0, 0, 0);
     }
     let at_fdcwd: u64 = 0 -% 100;
+    if rt_is_linux_arm64() {
+        return RawMem.syscall(56, at_fdcwd, path, 0, 0, 0);
+    }
     RawMem.syscall(257, at_fdcwd, path, 0, 0, 0)
 }
 
@@ -83,12 +95,17 @@ fn rt_sys_open_wr(path: u64, mode: u64) -> u64 {
         return RawMem.syscall(5, path, 1537, mode, 0, 0);
     }
     let at_fdcwd: u64 = 0 -% 100;
+    if rt_is_linux_arm64() {
+        return RawMem.syscall(56, at_fdcwd, path, 577, mode, 0);
+    }
     RawMem.syscall(257, at_fdcwd, path, 577, mode, 0)
 }
 
 fn rt_sys_close(fd: u64) {
     if RawMem.is_darwin() {
         let _r = RawMem.syscall(6, fd, 0, 0, 0, 0);
+    } else if rt_is_linux_arm64() {
+        let _r = RawMem.syscall(57, fd, 0, 0, 0, 0);
     } else {
         let _r = RawMem.syscall(3, fd, 0, 0, 0, 0);
     }
@@ -98,6 +115,10 @@ fn rt_sys_stat(path: u64, st_buf: u64) -> u64 {
     if RawMem.is_darwin() {
         return RawMem.syscall(338, path, st_buf, 0, 0, 0);
     }
+    if rt_is_linux_arm64() {
+        let at_fdcwd: u64 = 0 -% 100;
+        return RawMem.syscall(79, at_fdcwd, path, st_buf, 0, 0);
+    }
     RawMem.syscall(4, path, st_buf, 0, 0, 0)
 }
 
@@ -105,12 +126,18 @@ fn rt_sys_fstat(fd: u64, st_buf: u64) -> u64 {
     if RawMem.is_darwin() {
         return RawMem.syscall(339, fd, st_buf, 0, 0, 0);
     }
+    if rt_is_linux_arm64() {
+        return RawMem.syscall(80, fd, st_buf, 0, 0, 0);
+    }
     RawMem.syscall(5, fd, st_buf, 0, 0, 0)
 }
 
 fn rt_stat_mode(st_buf: u64) -> u64 {
     if RawMem.is_darwin() {
         return RawMem.load8(st_buf + 4) | (RawMem.load8(st_buf + 5) << 8);
+    }
+    if rt_is_linux_arm64() {
+        return RawMem.load64(st_buf + 16) & 4294967295;
     }
     RawMem.load64(st_buf + 24) & 4294967295
 }
@@ -134,12 +161,17 @@ fn rt_sys_mmap(len: u64) -> u64 {
     if RawMem.is_darwin() {
         return RawMem.syscall(197, 0, len, 3, 4098, neg1);
     }
+    if rt_is_linux_arm64() {
+        return RawMem.syscall(222, 0, len, 3, 34, neg1);
+    }
     RawMem.syscall(9, 0, len, 3, 34, neg1)
 }
 
 fn rt_sys_munmap(addr: u64, len: u64) {
     if RawMem.is_darwin() {
         let _r = RawMem.syscall(73, addr, len, 0, 0, 0);
+    } else if rt_is_linux_arm64() {
+        let _r = RawMem.syscall(215, addr, len, 0, 0, 0);
     } else {
         let _r = RawMem.syscall(11, addr, len, 0, 0, 0);
     }
@@ -149,12 +181,20 @@ fn rt_sys_mkdir(path: u64, mode: u64) -> u64 {
     if RawMem.is_darwin() {
         return RawMem.syscall(136, path, mode, 0, 0, 0);
     }
+    if rt_is_linux_arm64() {
+        let at_fdcwd: u64 = 0 -% 100;
+        return RawMem.syscall(34, at_fdcwd, path, mode, 0, 0);
+    }
     RawMem.syscall(83, path, mode, 0, 0, 0)
 }
 
 fn rt_sys_unlink(path: u64) -> u64 {
     if RawMem.is_darwin() {
         return RawMem.syscall(10, path, 0, 0, 0, 0);
+    }
+    if rt_is_linux_arm64() {
+        let at_fdcwd: u64 = 0 -% 100;
+        return RawMem.syscall(35, at_fdcwd, path, 0, 0, 0);
     }
     RawMem.syscall(87, path, 0, 0, 0, 0)
 }
@@ -163,6 +203,10 @@ fn rt_sys_chmod(path: u64, mode: u64) -> u64 {
     if RawMem.is_darwin() {
         return RawMem.syscall(15, path, mode, 0, 0, 0);
     }
+    if rt_is_linux_arm64() {
+        let at_fdcwd: u64 = 0 -% 100;
+        return RawMem.syscall(53, at_fdcwd, path, mode, 0, 0);
+    }
     RawMem.syscall(90, path, mode, 0, 0, 0)
 }
 
@@ -170,24 +214,37 @@ fn rt_sys_getpid() -> u64 {
     if RawMem.is_darwin() {
         return RawMem.syscall(20, 0, 0, 0, 0, 0);
     }
+    if rt_is_linux_arm64() {
+        return RawMem.syscall(172, 0, 0, 0, 0, 0);
+    }
     RawMem.syscall(39, 0, 0, 0, 0, 0)
 }
 
 fn rt_sys_dup2(oldfd: u64, newfd: u64) {
     if RawMem.is_darwin() {
         let _r = RawMem.syscall(90, oldfd, newfd, 0, 0, 0);
+    } else if rt_is_linux_arm64() {
+        if oldfd != newfd {
+            let _r = RawMem.syscall(24, oldfd, newfd, 0, 0, 0);
+        }
     } else {
         let _r = RawMem.syscall(33, oldfd, newfd, 0, 0, 0);
     }
 }
 
 fn rt_sys_execve(path: u64, argv: u64, envp: u64) -> u64 {
+    if rt_is_linux_arm64() {
+        return RawMem.syscall(221, path, argv, envp, 0, 0);
+    }
     RawMem.syscall(59, path, argv, envp, 0, 0)
 }
 
 fn rt_sys_wait4(pid: u64, st_ptr: u64) -> u64 {
     if RawMem.is_darwin() {
         return RawMem.syscall(7, pid, st_ptr, 0, 0, 0);
+    }
+    if rt_is_linux_arm64() {
+        return RawMem.syscall(260, pid, st_ptr, 0, 0, 0);
     }
     RawMem.syscall(61, pid, st_ptr, 0, 0, 0)
 }
@@ -1911,7 +1968,11 @@ fn rt_normalize_path(p: u64, plen: u64) -> u64 {
     let mut flen = plen;
     if plen == 0 || RawMem.load8(p) != 47 {
         let cwd = rt_alloc(4096);
-        let r = RawMem.syscall(79, cwd, 4096, 0, 0, 0); // Linux SYS_getcwd=79
+        let r = if rt_is_linux_arm64() {
+            RawMem.syscall(17, cwd, 4096, 0, 0, 0) // Linux AArch64 SYS_getcwd=17
+        } else {
+            RawMem.syscall(79, cwd, 4096, 0, 0, 0) // Linux x86_64 SYS_getcwd=79
+        };
         if !rt_is_err(r) && r > 0 {
             let mut cl: u64 = 0;
             while RawMem.load8(cwd + cl) != 0 { cl += 1; }
@@ -1991,8 +2052,13 @@ pub fn __axrt_axiom_io_real_path(path: u64) -> u64 {
     let mut cur = rt_normalize_path(path, rt_str_len_raw(path));
     let mut hops: u64 = 0;
     let lbuf = rt_alloc(4096);
+    let at_fdcwd: u64 = 0 -% 100;
     while hops < 16 {
-        let rl = RawMem.syscall(89, cur, lbuf, 4095, 0, 0); // SYS_readlink=89
+        let rl = if rt_is_linux_arm64() {
+            RawMem.syscall(78, at_fdcwd, cur, lbuf, 4095, 0) // Linux AArch64 SYS_readlinkat=78
+        } else {
+            RawMem.syscall(89, cur, lbuf, 4095, 0, 0) // Linux x86_64 SYS_readlink=89
+        };
         if rt_is_err(rl) || rl == 0 { break; }
         RawMem.store8(lbuf + rl, 0);
         if RawMem.load8(lbuf) == 47 {
@@ -2074,6 +2140,9 @@ pub fn __axrt_axiom_self_host_tag() -> u64 {
     if RawMem.is_darwin() {
         return RawMem.str_addr("darwin-arm64");
     }
+    if rt_is_linux_arm64() {
+        return RawMem.str_addr("linux-arm64");
+    }
     RawMem.str_addr("linux-x86_64")
 }
 
@@ -2096,7 +2165,12 @@ pub fn __axrt_axiom_self_exe_path() -> u64 {
         return rt_alloc_str(0);
     }
     let buf = rt_alloc(4096);
-    let r = RawMem.syscall(89, RawMem.str_addr("/proc/self/exe"), buf, 4095, 0, 0);
+    let at_fdcwd: u64 = 0 -% 100;
+    let r = if rt_is_linux_arm64() {
+        RawMem.syscall(78, at_fdcwd, RawMem.str_addr("/proc/self/exe"), buf, 4095, 0)
+    } else {
+        RawMem.syscall(89, RawMem.str_addr("/proc/self/exe"), buf, 4095, 0, 0)
+    };
     if rt_is_err(r) || r == 0 { return rt_alloc_str(0); }
     let out = rt_alloc_str(r);
     rt_memcpy(out, buf, r);
@@ -2187,6 +2261,8 @@ fn rt_walk_ax(dir: u64, list_v: u64) {
         let mut n: u64 = 0;
         if is_darw {
             n = RawMem.syscall(344, fd, dbuf, 8192, basep, 0);
+        } else if rt_is_linux_arm64() {
+            n = RawMem.syscall(61, fd, dbuf, 8192, 0, 0); // Linux AArch64 SYS_getdents64=61
         } else {
             n = RawMem.syscall(217, fd, dbuf, 8192, 0, 0);
         }
@@ -2522,4 +2598,503 @@ pub fn __axrt_axiom_io_check_z3_buf() -> u64 {
         }
     }
     result
+}
+
+// ============================================================================
+// 11. PURE-AXIOM CLOCK & MULTI-CLIENT POSIX TCP SERVER (ZERO C / ZERO LIBC!)
+//
+// Supports Darwin ARM64, Linux x86_64, and Linux ARM64 via direct kernel syscalls:
+//   - Clock.unix_seconds() / Clock.monotonic_us()
+//   - axiom_tcp_{listen,port,limits,status,wait,input,reply,hangup,shutdown,close}
+// Enables networked servers (RESP KV, HTTP/1.1, Echo) to compile & run in PATH=/nonexistent!
+// ============================================================================
+
+fn rt_store32(addr: u64, v: u64) {
+    RawMem.store8(addr, v & 255);
+    RawMem.store8(addr + 1, (v >> 8) & 255);
+    RawMem.store8(addr + 2, (v >> 16) & 255);
+    RawMem.store8(addr + 3, (v >> 24) & 255);
+}
+
+fn rt_store16(addr: u64, v: u64) {
+    RawMem.store8(addr, v & 255);
+    RawMem.store8(addr + 1, (v >> 8) & 255);
+}
+
+fn rt_load16(addr: u64) -> u64 {
+    RawMem.load8(addr) | (RawMem.load8(addr + 1) << 8)
+}
+
+fn rt_memmove_down(dst: u64, src: u64, n: u64) {
+    let mut i: u64 = 0;
+    while i < n {
+        RawMem.store8(dst + i, RawMem.load8(src + i));
+        i += 1;
+    }
+}
+
+pub fn __axrt_axiom_clock_now() -> u64 {
+    let tv = RawMem.rt_base() + 6368;
+    RawMem.store64(tv, 0);
+    RawMem.store64(tv + 8, 0);
+    if RawMem.is_darwin() {
+        let _r = RawMem.syscall(116, tv, 0, 0, 0, 0); // SYS_gettimeofday
+        return RawMem.load64(tv);
+    }
+    if rt_is_linux_arm64() {
+        let _r = RawMem.syscall(113, 0, tv, 0, 0, 0); // clock_gettime(CLOCK_REALTIME)
+        return RawMem.load64(tv);
+    }
+    let _r = RawMem.syscall(228, 0, tv, 0, 0, 0); // Linux x86_64 clock_gettime(CLOCK_REALTIME)
+    RawMem.load64(tv)
+}
+
+pub fn __axrt_ax_platform_timer_us() -> u64 {
+    let tv = RawMem.rt_base() + 6368;
+    RawMem.store64(tv, 0);
+    RawMem.store64(tv + 8, 0);
+    if RawMem.is_darwin() {
+        let _r = RawMem.syscall(116, tv, 0, 0, 0, 0);
+        let sec = RawMem.load64(tv);
+        let usec = RawMem.load64(tv + 8) & 4294967295;
+        return sec *% 1000000 +% usec;
+    }
+    if rt_is_linux_arm64() {
+        let _r = RawMem.syscall(113, 1, tv, 0, 0, 0); // CLOCK_MONOTONIC
+    } else {
+        let _r = RawMem.syscall(228, 1, tv, 0, 0, 0); // CLOCK_MONOTONIC
+    }
+    let sec = RawMem.load64(tv);
+    let nsec = RawMem.load64(tv + 8);
+    sec *% 1000000 +% (nsec / 1000)
+}
+
+fn rt_sys_socket_tcp() -> u64 {
+    if RawMem.is_darwin() {
+        return RawMem.syscall(97, 2, 1, 0, 0, 0); // socket(AF_INET=2, SOCK_STREAM=1, 0)
+    }
+    if rt_is_linux_arm64() {
+        return RawMem.syscall(198, 2, 1, 0, 0, 0);
+    }
+    RawMem.syscall(41, 2, 1, 0, 0, 0)
+}
+
+fn rt_sys_setsockopt(fd: u64, level: u64, opt: u64, valp: u64, vlen: u64) -> u64 {
+    if RawMem.is_darwin() {
+        return RawMem.syscall(105, fd, level, opt, valp, vlen);
+    }
+    if rt_is_linux_arm64() {
+        return RawMem.syscall(208, fd, level, opt, valp, vlen);
+    }
+    RawMem.syscall(54, fd, level, opt, valp, vlen)
+}
+
+fn rt_sys_bind(fd: u64, addr: u64, alen: u64) -> u64 {
+    if RawMem.is_darwin() {
+        return RawMem.syscall(104, fd, addr, alen, 0, 0);
+    }
+    if rt_is_linux_arm64() {
+        return RawMem.syscall(200, fd, addr, alen, 0, 0);
+    }
+    RawMem.syscall(49, fd, addr, alen, 0, 0)
+}
+
+fn rt_sys_listen(fd: u64, backlog: u64) -> u64 {
+    if RawMem.is_darwin() {
+        return RawMem.syscall(106, fd, backlog, 0, 0, 0);
+    }
+    if rt_is_linux_arm64() {
+        return RawMem.syscall(201, fd, backlog, 0, 0, 0);
+    }
+    RawMem.syscall(50, fd, backlog, 0, 0, 0)
+}
+
+fn rt_sys_getsockname(fd: u64, addr: u64, lenp: u64) -> u64 {
+    if RawMem.is_darwin() {
+        return RawMem.syscall(32, fd, addr, lenp, 0, 0);
+    }
+    if rt_is_linux_arm64() {
+        return RawMem.syscall(204, fd, addr, lenp, 0, 0);
+    }
+    RawMem.syscall(51, fd, addr, lenp, 0, 0)
+}
+
+fn rt_sys_accept(fd: u64) -> u64 {
+    if RawMem.is_darwin() {
+        return RawMem.syscall(30, fd, 0, 0, 0, 0);
+    }
+    if rt_is_linux_arm64() {
+        return RawMem.syscall(202, fd, 0, 0, 0, 0);
+    }
+    RawMem.syscall(43, fd, 0, 0, 0, 0)
+}
+
+fn rt_sys_shutdown_fd(fd: u64, how: u64) {
+    if RawMem.is_darwin() {
+        let _r = RawMem.syscall(134, fd, how, 0, 0, 0);
+    } else if rt_is_linux_arm64() {
+        let _r = RawMem.syscall(210, fd, how, 0, 0, 0);
+    } else {
+        let _r = RawMem.syscall(48, fd, how, 0, 0, 0);
+    }
+}
+
+fn rt_sys_poll(fds: u64, nfds: u64, timeout_ms: u64) -> u64 {
+    if RawMem.is_darwin() {
+        return RawMem.syscall(230, fds, nfds, timeout_ms, 0, 0);
+    }
+    if rt_is_linux_arm64() {
+        let ts = RawMem.rt_base() + 6384;
+        RawMem.store64(ts, timeout_ms / 1000);
+        RawMem.store64(ts + 8, (timeout_ms % 1000) * 1000000);
+        return RawMem.syscall(73, fds, nfds, ts, 0, 8); // ppoll
+    }
+    RawMem.syscall(7, fds, nfds, timeout_ms, 0, 0)
+}
+
+fn rt_tcp_send_all(fd: u64, buf: u64, n: u64) -> bool {
+    let mut off: u64 = 0;
+    let is_d = RawMem.is_darwin();
+    let is_la = rt_is_linux_arm64();
+    while off < n {
+        let w = if is_d {
+            rt_sys_write(fd, buf + off, n - off)
+        } else if is_la {
+            RawMem.syscall(206, fd, buf + off, n - off, 16384, 0) // sendto(..., MSG_NOSIGNAL)
+        } else {
+            RawMem.syscall(44, fd, buf + off, n - off, 16384, 0) // sendto(..., MSG_NOSIGNAL)
+        };
+        if rt_is_err(w) {
+            if w == (0 -% 4) { continue; } // EINTR
+            return false;
+        }
+        if w == 0 { return false; }
+        off += w;
+    }
+    true
+}
+
+fn rt_tcp_drop_client(sp: u64, ci: u64) {
+    let neg1: u64 = 0 -% 1;
+    let fds = RawMem.load64(sp + 64);
+    let lens = RawMem.load64(sp + 80);
+    let need = RawMem.load64(sp + 104);
+    let fd = RawMem.load64(fds + ci * 8);
+    if fd != neg1 {
+        rt_sys_close(fd);
+        RawMem.store64(fds + ci * 8, neg1);
+    }
+    RawMem.store64(lens + ci * 8, 0);
+    RawMem.store64(need + ci * 8, 0);
+}
+
+pub fn __axrt_axiom_tcp_listen(port: u64) -> u64 {
+    let neg1: u64 = 0 -% 1;
+    let sp = rt_alloc(128);
+    RawMem.store64(sp, neg1);       // listen_fd
+    RawMem.store64(sp + 8, 0);      // bound_port
+    RawMem.store64(sp + 16, 999);   // active_idx
+    RawMem.store64(sp + 24, 64);    // max_clients
+    RawMem.store64(sp + 32, 1048576); // max_input (1 MiB)
+    RawMem.store64(sp + 40, 1048576); // max_output (1 MiB)
+    RawMem.store64(sp + 48, 0);     // status
+    RawMem.store64(sp + 56, 0);     // next_rr
+    let fds = rt_alloc(512);
+    let bufs = rt_alloc(512);
+    let lens = rt_alloc(512);
+    let caps = rt_alloc(512);
+    let pollp = rt_alloc(528);
+    let need = rt_alloc(512);
+    let mut i: u64 = 0;
+    while i < 64 {
+        RawMem.store64(fds + i * 8, neg1);
+        i += 1;
+    }
+    RawMem.store64(sp + 64, fds);
+    RawMem.store64(sp + 72, bufs);
+    RawMem.store64(sp + 80, lens);
+    RawMem.store64(sp + 88, caps);
+    RawMem.store64(sp + 96, pollp);
+    RawMem.store64(sp + 104, need);
+
+    let lfd = rt_sys_socket_tcp();
+    if rt_is_err(lfd) {
+        RawMem.store64(sp + 48, 1);
+        return sp;
+    }
+    let one = rt_alloc(8);
+    rt_store32(one, 1);
+    let sol = if RawMem.is_darwin() { 65535 } else { 1 };
+    let reuse = if RawMem.is_darwin() { 4 } else { 2 };
+    let _s1 = rt_sys_setsockopt(lfd, sol, reuse, one, 4);
+
+    // sockaddr_in for 127.0.0.1:port
+    let sa = rt_alloc(32);
+    if RawMem.is_darwin() {
+        RawMem.store8(sa, 16); // sin_len
+        RawMem.store8(sa + 1, 2); // AF_INET
+    } else {
+        RawMem.store8(sa, 2); // AF_INET
+        RawMem.store8(sa + 1, 0);
+    }
+    RawMem.store8(sa + 2, (port >> 8) & 255);
+    RawMem.store8(sa + 3, port & 255);
+    RawMem.store8(sa + 4, 127);
+    RawMem.store8(sa + 5, 0);
+    RawMem.store8(sa + 6, 0);
+    RawMem.store8(sa + 7, 1);
+
+    if rt_is_err(rt_sys_bind(lfd, sa, 16)) {
+        rt_sys_close(lfd);
+        RawMem.store64(sp + 48, 2);
+        return sp;
+    }
+    if rt_is_err(rt_sys_listen(lfd, 128)) {
+        rt_sys_close(lfd);
+        RawMem.store64(sp + 48, 3);
+        return sp;
+    }
+    let alen = rt_alloc(8);
+    rt_store32(alen, 16);
+    let _gn = rt_sys_getsockname(lfd, sa, alen);
+    let bport = (RawMem.load8(sa + 2) << 8) | RawMem.load8(sa + 3);
+    RawMem.store64(sp, lfd);
+    RawMem.store64(sp + 8, bport);
+    sp
+}
+
+pub fn __axrt_axiom_tcp_port(sp: u64) -> u64 {
+    if sp == 0 { return 0; }
+    RawMem.load64(sp + 8)
+}
+
+pub fn __axrt_axiom_tcp_limits(sp: u64, clients: u64, input: u64, output: u64) -> u64 {
+    if sp == 0 { return 0; }
+    if clients > 0 { RawMem.store64(sp + 24, if clients < 64 { clients } else { 64 }); }
+    if input > 0 { RawMem.store64(sp + 32, input); }
+    if output > 0 { RawMem.store64(sp + 40, output); }
+    1
+}
+
+pub fn __axrt_axiom_tcp_status(sp: u64) -> u64 {
+    if sp == 0 { return 1; }
+    RawMem.load64(sp + 48)
+}
+
+pub fn __axrt_axiom_tcp_wait(sp: u64) -> u64 {
+    let neg1: u64 = 0 -% 1;
+    if sp == 0 { return 0; }
+    let lfd = RawMem.load64(sp);
+    if lfd == neg1 { return 0; }
+    let max_c = RawMem.load64(sp + 24);
+    let max_in = RawMem.load64(sp + 32);
+    let fds = RawMem.load64(sp + 64);
+    let bufs = RawMem.load64(sp + 72);
+    let lens = RawMem.load64(sp + 80);
+    let caps = RawMem.load64(sp + 88);
+    let pollp = RawMem.load64(sp + 96);
+    let need = RawMem.load64(sp + 104);
+    let pmap = rt_alloc(528);
+
+    // 1. Serve any client that already has unread pipelined bytes ready!
+    let rr = RawMem.load64(sp + 56);
+    let mut k: u64 = 0;
+    while k < max_c {
+        let ci = (rr + k) % max_c;
+        if RawMem.load64(fds + ci * 8) != neg1 && RawMem.load64(lens + ci * 8) > 0 && RawMem.load64(need + ci * 8) == 0 {
+            RawMem.store64(sp + 16, ci);
+            RawMem.store64(sp + 56, (ci + 1) % max_c);
+            return RawMem.load64(lens + ci * 8);
+        }
+        k += 1;
+    }
+
+    // 2. Poll listen socket + all connected clients until data arrives.
+    while true {
+        let mut np: u64 = 0;
+        rt_store32(pollp, lfd);
+        rt_store16(pollp + 4, 1); // POLLIN
+        rt_store16(pollp + 6, 0);
+        RawMem.store64(pmap, 999);
+        np = 1;
+        let mut ci: u64 = 0;
+        while ci < max_c {
+            let cfd = RawMem.load64(fds + ci * 8);
+            if cfd != neg1 {
+                rt_store32(pollp + np * 8, cfd);
+                rt_store16(pollp + np * 8 + 4, 1); // POLLIN
+                rt_store16(pollp + np * 8 + 6, 0);
+                RawMem.store64(pmap + np * 8, ci);
+                np += 1;
+            }
+            ci += 1;
+        }
+        let pr = rt_sys_poll(pollp, np, 1000);
+        if rt_is_err(pr) {
+            if pr == (0 -% 4) { continue; }
+            return 0;
+        }
+        if pr == 0 { continue; }
+
+        // Accept new client if listen_fd is readable.
+        let lrev = rt_load16(pollp + 6);
+        if (lrev & 1) != 0 {
+            let cfd = rt_sys_accept(lfd);
+            if !rt_is_err(cfd) {
+                if RawMem.is_darwin() {
+                    let one = RawMem.rt_base() + 6400;
+                    rt_store32(one, 1);
+                    let _ns = rt_sys_setsockopt(cfd, 65535, 4130, one, 4); // SO_NOSIGPIPE
+                }
+                let mut placed = false;
+                ci = 0;
+                while ci < max_c {
+                    if RawMem.load64(fds + ci * 8) == neg1 {
+                        RawMem.store64(fds + ci * 8, cfd);
+                        RawMem.store64(lens + ci * 8, 0);
+                        RawMem.store64(need + ci * 8, 0);
+                        if RawMem.load64(bufs + ci * 8) == 0 {
+                            RawMem.store64(bufs + ci * 8, rt_alloc(8192));
+                            RawMem.store64(caps + ci * 8, 8192);
+                        }
+                        placed = true;
+                        break;
+                    }
+                    ci += 1;
+                }
+                if !placed { rt_sys_close(cfd); }
+            }
+        }
+
+        // Service readable clients.
+        let mut pi: u64 = 1;
+        while pi < np {
+            let rev = rt_load16(pollp + pi * 8 + 6);
+            if rev != 0 {
+                let cidx = RawMem.load64(pmap + pi * 8);
+                let cfd = RawMem.load64(fds + cidx * 8);
+                let cur_len = RawMem.load64(lens + cidx * 8);
+                let mut cur_cap = RawMem.load64(caps + cidx * 8);
+                let mut buf = RawMem.load64(bufs + cidx * 8);
+                if cur_len >= max_in {
+                    rt_tcp_drop_client(sp, cidx);
+                    pi += 1;
+                    continue;
+                }
+                if cur_cap - cur_len < 4096 && cur_cap < max_in {
+                    let mut ncap = cur_cap * 2;
+                    if ncap > max_in { ncap = max_in; }
+                    buf = rt_realloc(buf, cur_len, ncap);
+                    RawMem.store64(bufs + cidx * 8, buf);
+                    RawMem.store64(caps + cidx * 8, ncap);
+                    cur_cap = ncap;
+                }
+                let avail = cur_cap - cur_len;
+                let r = rt_sys_read(cfd, buf + cur_len, avail);
+                if rt_is_err(r) || r == 0 {
+                    rt_tcp_drop_client(sp, cidx);
+                } else {
+                    let nlen = cur_len + r;
+                    RawMem.store64(lens + cidx * 8, nlen);
+                    RawMem.store64(need + cidx * 8, 0);
+                    RawMem.store64(sp + 16, cidx);
+                    RawMem.store64(sp + 56, (cidx + 1) % max_c);
+                    return nlen;
+                }
+            }
+            pi += 1;
+        }
+    }
+    0
+}
+
+pub fn __axrt_axiom_tcp_input(sp: u64) -> u64 {
+    if sp == 0 { return rt_alloc_str(0); }
+    let ci = RawMem.load64(sp + 16);
+    if ci >= 64 { return rt_alloc_str(0); }
+    let buf = RawMem.load64(RawMem.load64(sp + 72) + ci * 8);
+    let len = RawMem.load64(RawMem.load64(sp + 80) + ci * 8);
+    if buf == 0 || len == 0 { return rt_alloc_str(0); }
+    // Stop at first NUL byte so callers detect embedded zero bytes by comparing `input.len() < unread`.
+    let mut slen: u64 = 0;
+    while slen < len && RawMem.load8(buf + slen) != 0 {
+        slen += 1;
+    }
+    let out = rt_alloc_str(slen);
+    if slen > 0 { rt_memcpy(out, buf, slen); }
+    out
+}
+
+pub fn __axrt_axiom_tcp_reply(sp: u64, used: u64, reply: u64) {
+    let neg1: u64 = 0 -% 1;
+    if sp == 0 { return; }
+    let ci = RawMem.load64(sp + 16);
+    if ci >= 64 { return; }
+    let fds = RawMem.load64(sp + 64);
+    let bufs = RawMem.load64(sp + 72);
+    let lens = RawMem.load64(sp + 80);
+    let need = RawMem.load64(sp + 104);
+    let cfd = RawMem.load64(fds + ci * 8);
+    if cfd == neg1 { return; }
+    if reply != 0 {
+        let rlen = rt_str_len_raw(reply);
+        if rlen > 0 {
+            if !rt_tcp_send_all(cfd, reply, rlen) {
+                rt_tcp_drop_client(sp, ci);
+                return;
+            }
+        }
+    }
+    let cur_len = RawMem.load64(lens + ci * 8);
+    if used >= cur_len {
+        RawMem.store64(lens + ci * 8, 0);
+        RawMem.store64(need + ci * 8, 0);
+    } else if used > 0 {
+        let rem = cur_len - used;
+        let buf = RawMem.load64(bufs + ci * 8);
+        rt_memmove_down(buf, buf + used, rem);
+        RawMem.store64(lens + ci * 8, rem);
+        RawMem.store64(need + ci * 8, 0);
+    } else {
+        RawMem.store64(need + ci * 8, 1);
+    }
+}
+
+pub fn __axrt_axiom_tcp_hangup(sp: u64, reply: u64) {
+    let neg1: u64 = 0 -% 1;
+    if sp == 0 { return; }
+    let ci = RawMem.load64(sp + 16);
+    if ci >= 64 { return; }
+    let fds = RawMem.load64(sp + 64);
+    let cfd = RawMem.load64(fds + ci * 8);
+    if cfd == neg1 { return; }
+    if reply != 0 {
+        let rlen = rt_str_len_raw(reply);
+        if rlen > 0 {
+            let _ok = rt_tcp_send_all(cfd, reply, rlen);
+        }
+    }
+    rt_sys_shutdown_fd(cfd, 1);
+    rt_tcp_drop_client(sp, ci);
+}
+
+pub fn __axrt_axiom_tcp_shutdown(sp: u64, _timeout_ms: u64) -> u64 {
+    __axrt_axiom_tcp_close(sp);
+    0
+}
+
+pub fn __axrt_axiom_tcp_close(sp: u64) {
+    let neg1: u64 = 0 -% 1;
+    if sp == 0 { return; }
+    let mut ci: u64 = 0;
+    while ci < 64 {
+        rt_tcp_drop_client(sp, ci);
+        ci += 1;
+    }
+    let lfd = RawMem.load64(sp);
+    if lfd != neg1 {
+        rt_sys_close(lfd);
+        RawMem.store64(sp, neg1);
+    }
+    RawMem.store64(sp + 8, 0);
 }

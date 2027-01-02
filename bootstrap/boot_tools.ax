@@ -7,6 +7,7 @@ import boot_lexer;
 import boot_parser;
 import boot_checker;
 import boot_prover;
+import boot_mir;
 import boot_sys;
 
 // ============================================================================
@@ -3693,11 +3694,25 @@ pub fn tool_completions_lsp(path: str, prefix: str, member_mode: bool) -> str
 }
 
 // ============================================================================
-// 9. MCP STDIO SERVER (`axiomc mcp` — 17 Pure-Axiom JSON-RPC 2.0 Tools)
+// 8b. MIR & Proof-Guided Optimization Inspector (`axiomc mir` / MCP `axiom_mir`)
+// ============================================================================
+
+pub fn tool_mir(in_path: str, as_json: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, Io, Ffi, Out, Console }
+{
+    load_and_parse(in_path);
+    State[0].code = 3;
+    check_all();
+    mir_optimize_all();
+    mir_dump_report(as_json)
+}
+
+// ============================================================================
+// 9. MCP STDIO SERVER (`axiomc mcp` — 18 Pure-Axiom JSON-RPC 2.0 Tools)
 // ============================================================================
 
 pub fn tool_mcp_serve()
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, Io, Ffi, Out, Console }
 {
     let mut running = true;
     while running {
@@ -3737,7 +3752,8 @@ pub fn tool_mcp_serve()
             sb.push_str("{\"name\":\"axiom_sim\",\"description\":\"Run native deterministic contract simulation with automatic counterexample shrinking\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
             sb.push_str("{\"name\":\"axiom_fuzz\",\"description\":\"Run high-speed native property-based fuzzing with shrinking\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"fn\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
             sb.push_str("{\"name\":\"axiom_cluster_sim\",\"description\":\"Run deterministic multi-node distributed chaos simulation (drops, duplicates, reorders)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
-            sb.push_str("{\"name\":\"axiom_infer_specs\",\"description\":\"Infer and Z3-verify missing requires/ensures contracts for pure Axiom functions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}");
+            sb.push_str("{\"name\":\"axiom_infer_specs\",\"description\":\"Infer and Z3-verify missing requires/ensures contracts for pure Axiom functions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
+            sb.push_str("{\"name\":\"axiom_mir\",\"description\":\"Lower to flat-table Typed SSA MIR and report Octagon/Interval BCE, overflow, and div0 check elisions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}");
             sb.push_str("]}}\n");
             sys_stdout(sb.as_str());
         } else if method == "tools/call" {
@@ -3779,6 +3795,8 @@ pub fn tool_mcp_serve()
                 mcp_send_text_result(id_raw, tool_cluster_sim(tpath, 3, 150, 15, 20, 0, false, true));
             } else if tname == "axiom_infer_specs" {
                 mcp_send_text_result(id_raw, tool_infer_specs(tpath, false, true));
+            } else if tname == "axiom_mir" {
+                mcp_send_text_result(id_raw, tool_mir(tpath, true));
             } else {
                 mcp_send_text_result(id_raw, "{\"error\":\"unknown tool\"}");
             }

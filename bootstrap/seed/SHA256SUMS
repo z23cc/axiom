@@ -1,2 +1,3 @@
-3a87d238deed497089821e6ec62e9bedba3d53893af7a228dae80e88aa0550cf  bootstrap/seed/axiomc-darwin-arm64.s
-15486aedb7b70cad1b43361324b4043197ba2082489ef7ec3e55e269826d963e  bootstrap/seed/axiomc-linux-x86_64.s
+39d54f2dd5af9ed50e7737665dafa345494d26e67fc2b11b897ca709b9cb4de4  bootstrap/seed/axiomc-darwin-arm64.s
+e628e094463c443c85d24ddbe59f57f24dfe48e0c2cb3bc3e3751b71436ff9fc  bootstrap/seed/axiomc-linux-x86_64.s
+16f8c4f41ad71ca6e8db86c3999aa2d7726e24c89a8ec017a25084e9d6f9c4f0  bootstrap/seed/axiomc-linux-arm64.s

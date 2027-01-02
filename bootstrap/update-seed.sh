@@ -1,7 +1,7 @@
 #!/bin/sh
-# Regenerate both pure-assembly Stage-0 seeds (`axiomc-darwin-arm64.s` and
-# `axiomc-linux-x86_64.s`) from the current verified self-hosted compiler and
-# refresh `bootstrap/seed/SHA256SUMS`.
+# Regenerate all three pure-assembly Stage-0 seeds (`axiomc-darwin-arm64.s`,
+# `axiomc-linux-x86_64.s`, and `axiomc-linux-arm64.s`) from the current verified
+# self-hosted compiler and refresh `bootstrap/seed/SHA256SUMS`.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -15,14 +15,16 @@ trap 'rm -rf "$work"' EXIT
 
 "$BIN" --asm-arm64 bootstrap/axiomc_self.ax "$work/axiomc-darwin-arm64.s"
 "$BIN" --asm-x86_64 bootstrap/axiomc_self.ax "$work/axiomc-linux-x86_64.s"
+"$BIN" --asm-linux-arm64 bootstrap/axiomc_self.ax "$work/axiomc-linux-arm64.s"
 
 mv -f "$work/axiomc-darwin-arm64.s" bootstrap/seed/axiomc-darwin-arm64.s
 mv -f "$work/axiomc-linux-x86_64.s" bootstrap/seed/axiomc-linux-x86_64.s
+mv -f "$work/axiomc-linux-arm64.s" bootstrap/seed/axiomc-linux-arm64.s
 
 if command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 bootstrap/seed/axiomc-darwin-arm64.s bootstrap/seed/axiomc-linux-x86_64.s > bootstrap/seed/SHA256SUMS
+    shasum -a 256 bootstrap/seed/axiomc-darwin-arm64.s bootstrap/seed/axiomc-linux-x86_64.s bootstrap/seed/axiomc-linux-arm64.s > bootstrap/seed/SHA256SUMS
 else
-    sha256sum bootstrap/seed/axiomc-darwin-arm64.s bootstrap/seed/axiomc-linux-x86_64.s > bootstrap/seed/SHA256SUMS
+    sha256sum bootstrap/seed/axiomc-darwin-arm64.s bootstrap/seed/axiomc-linux-x86_64.s bootstrap/seed/axiomc-linux-arm64.s > bootstrap/seed/SHA256SUMS
 fi
 
 # Prove the newly written assembly seeds converge bit-for-bit on this host.

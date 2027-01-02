@@ -6,6 +6,7 @@ import boot_loader;
 import boot_parser;
 import boot_checker;
 import boot_arm64_asm;
+import boot_mir;
 import boot_cache;
 
 // ============================================================================
@@ -778,7 +779,7 @@ fn x64a_f64_arith_regs(op: u64)
 }
 
 fn x64a_f64_compare(op: u64, lhs: u64, rhs: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     x64a_expr(lhs);
     Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
@@ -800,7 +801,7 @@ fn x64a_f64_compare(op: u64, lhs: u64, rhs: u64)
 }
 
 fn x64a_compare(nid: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let lhs = AstNodes[nid].b;
     let rhs = AstNodes[nid].c;
@@ -818,7 +819,7 @@ fn x64a_compare(nid: u64)
 }
 
 fn x64a_branch_true(cond: u64, lbl: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let k = AstNodes[cond].kind;
     if k == 3 {
@@ -857,7 +858,7 @@ fn x64a_branch_true(cond: u64, lbl: u64)
 }
 
 fn x64a_branch_false(cond: u64, lbl: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let k = AstNodes[cond].kind;
     if k == 3 {
@@ -896,9 +897,11 @@ fn x64a_branch_false(cond: u64, lbl: u64)
 }
 
 // Operands in `rax` (lhs) and `rcx` (rhs), result in `rax`.
-fn x64a_arith_regs(op: u64, signed: bool, rhs_lit: bool)
+fn x64a_arith_regs(op: u64, signed: bool, rhs_lit: bool, opt_fl: u64)
     uses { State, Out }
 {
+    let no_ovf = (opt_fl & 4) != 0;
+    let no_div0 = (opt_fl & 2) != 0;
     if op > 44 {
         if (op == 77 || op == 78) && !rhs_lit {
             Out.str("  cmp rcx, 63\n  ja ");
@@ -935,45 +938,54 @@ fn x64a_arith_regs(op: u64, signed: bool, rhs_lit: bool)
             Out.str("ax_fault_1\n");
             return;
         }
-        Out.str("  test rcx, rcx\n  jz ");
-        x64a_pfx();
-        Out.str("ax_fault_3\n  cmp rcx, -1\n  jne 1f\n  movabs rdx, -9223372036854775808\n  cmp rax, rdx\n  je ");
-        x64a_pfx();
-        Out.str("ax_fault_1\n1:\n  cqo\n  idiv rcx\n");
+        if !no_div0 {
+            Out.str("  test rcx, rcx\n  jz ");
+            x64a_pfx();
+            Out.str("ax_fault_3\n  cmp rcx, -1\n  jne 1f\n  movabs rdx, -9223372036854775808\n  cmp rax, rdx\n  je ");
+            x64a_pfx();
+            Out.str("ax_fault_1\n1:\n");
+        }
+        Out.str("  cqo\n  idiv rcx\n");
         if op == 44 {
             Out.str("  mov rax, rdx\n");
         }
         return;
     }
     if op == 40 {
-        Out.str("  add rax, rcx\n  jc ");
-        x64a_pfx();
-        Out.str("ax_fault_1\n");
+        Out.str("  add rax, rcx\n");
+        if !no_ovf { Out.str("  jc "); x64a_pfx(); Out.str("ax_fault_1\n"); }
         return;
     }
     if op == 41 {
-        Out.str("  sub rax, rcx\n  jc ");
-        x64a_pfx();
-        Out.str("ax_fault_2\n");
+        Out.str("  sub rax, rcx\n");
+        if !no_ovf { Out.str("  jc "); x64a_pfx(); Out.str("ax_fault_2\n"); }
         return;
     }
     if op == 42 {
-        Out.str("  mul rcx\n  jo ");
-        x64a_pfx();
-        Out.str("ax_fault_1\n");
+        if no_ovf {
+            Out.str("  imul rax, rcx\n");
+        } else {
+            Out.str("  mul rcx\n  jo ");
+            x64a_pfx();
+            Out.str("ax_fault_1\n");
+        }
         return;
     }
-    Out.str("  test rcx, rcx\n  jz ");
-    x64a_pfx();
-    Out.str("ax_fault_3\n  xor edx, edx\n  div rcx\n");
+    if !no_div0 {
+        Out.str("  test rcx, rcx\n  jz ");
+        x64a_pfx();
+        Out.str("ax_fault_3\n");
+    }
+    Out.str("  xor edx, edx\n  div rcx\n");
     if op == 44 {
         Out.str("  mov rax, rdx\n");
     }
 }
 
-fn x64a_arith(op: u64, lhs: u64, rhs: u64, signed: bool)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+fn x64a_arith(op: u64, lhs: u64, rhs: u64, signed: bool, opt_fl: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
+    let no_ovf = (opt_fl & 4) != 0;
     // 1. Constant-constant folding for safe unsigned integer literals!
     if !signed && AstNodes[lhs].kind == 1 && AstNodes[rhs].kind == 1 {
         let a = AstNodes[lhs].a;
@@ -1021,8 +1033,11 @@ fn x64a_arith(op: u64, lhs: u64, rhs: u64, signed: bool)
                 }
                 if op == 42 {
                     x64a_expr(lhs);
-                    Out.str("  mov rdx, rax\n  shr rdx, "); Out.u64(64 - sh);
-                    Out.str("\n  jnz "); x64a_pfx(); Out.str("ax_fault_1\n  shl rax, "); Out.u64(sh); Out.str("\n");
+                    if !no_ovf {
+                        Out.str("  mov rdx, rax\n  shr rdx, "); Out.u64(64 - sh);
+                        Out.str("\n  jnz "); x64a_pfx(); Out.str("ax_fault_1\n");
+                    }
+                    Out.str("  shl rax, "); Out.u64(sh); Out.str("\n");
                     return;
                 }
             }
@@ -1051,14 +1066,22 @@ fn x64a_arith(op: u64, lhs: u64, rhs: u64, signed: bool)
         if op == 40 {
             Out.str("  add rax, ");
             Out.u64(AstNodes[rhs].a);
-            if signed { Out.str("\n  jo "); } else { Out.str("\n  jc "); }
-            x64a_pfx();
-            Out.str("ax_fault_1\n");
+            if !(!signed && no_ovf) {
+                if signed { Out.str("\n  jo "); } else { Out.str("\n  jc "); }
+                x64a_pfx();
+                Out.str("ax_fault_1\n");
+            } else {
+                Out.str("\n");
+            }
         } else {
             Out.str("  sub rax, ");
             Out.u64(AstNodes[rhs].a);
-            if signed { Out.str("\n  jo "); x64a_pfx(); Out.str("ax_fault_1\n"); }
-            else { Out.str("\n  jc "); x64a_pfx(); Out.str("ax_fault_2\n"); }
+            if !(!signed && no_ovf) {
+                if signed { Out.str("\n  jo "); x64a_pfx(); Out.str("ax_fault_1\n"); }
+                else { Out.str("\n  jc "); x64a_pfx(); Out.str("ax_fault_2\n"); }
+            } else {
+                Out.str("\n");
+            }
         }
         return;
     }
@@ -1066,7 +1089,7 @@ fn x64a_arith(op: u64, lhs: u64, rhs: u64, signed: bool)
     if AstNodes[rhs].kind == 1 {
         x64a_expr(lhs);
         x64a_imm("rcx", AstNodes[rhs].a);
-        x64a_arith_regs(op, signed, true);
+        x64a_arith_regs(op, signed, true, opt_fl);
         return;
     }
     let fi = State[0].fn_id;
@@ -1075,14 +1098,14 @@ fn x64a_arith(op: u64, lhs: u64, rhs: u64, signed: bool)
         Out.str("  mov rcx, ");
         Out.str(x64a_slot_reg(fi, AstNodes[rhs].e));
         Out.str("\n");
-        x64a_arith_regs(op, signed, false);
+        x64a_arith_regs(op, signed, false, opt_fl);
         return;
     }
     x64a_expr(lhs);
     Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
     x64a_expr(rhs);
     Out.str("  mov rcx, rax\n  mov rax, [rsp]\n  add rsp, 16\n");
-    x64a_arith_regs(op, signed, AstNodes[rhs].kind == 1);
+    x64a_arith_regs(op, signed, AstNodes[rhs].kind == 1, opt_fl);
 }
 
 // ============================================================================
@@ -1238,7 +1261,7 @@ fn x64a_invoke_call(
     drop_literals: bool,
     check_u8_row: u64
 )
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let ret_ind = asm_is_indirect(ret_ty);
     let mut self_ind = false;
@@ -1522,7 +1545,7 @@ fn x64a_invoke_call(
 // ============================================================================
 
 fn x64a_print(nid: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let args = AstNodes[nid].b;
     let argc = list_len(args);
@@ -1563,7 +1586,7 @@ fn x64a_print(nid: u64)
 }
 
 fn x64a_bulk_call(tbl: u64, target: u64, args: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     if target == 3 {
         let a0 = ListItems[args].node_id;
@@ -1628,8 +1651,62 @@ fn x64a_bulk_call(tbl: u64, target: u64, args: u64)
     Out.str("ax_map\n");
 }
 
+fn x64a_vec_get_inline(v_slot: u64, idx_node: u64, is_u8: bool, no_bounds: bool)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
+{
+    x64a_expr(idx_node);
+    x64a_load_slot(v_slot, "r11");
+    if no_bounds {
+        Out.str("  mov r11, [r11]\n");
+        if is_u8 { Out.str("  movzx rax, byte ptr [r11 + rax]\n"); }
+        else { Out.str("  mov rax, [r11 + rax*8]\n"); }
+        return;
+    }
+    let l_slow = x64a_lbl();
+    let l_done = x64a_lbl();
+    Out.str("  cmp rax, [r11 + 8]\n  jae .L"); Out.u64(l_slow); Out.str("\n");
+    Out.str("  mov r11, [r11]\n");
+    if is_u8 { Out.str("  movzx rax, byte ptr [r11 + rax]\n"); }
+    else { Out.str("  mov rax, [r11 + rax*8]\n"); }
+    Out.str("  jmp .L"); Out.u64(l_done); Out.str("\n");
+    x64a_emit_lbl(l_slow);
+    Out.str("  mov rdi, r11\n  mov rsi, rax\n  call "); x64a_pfx();
+    if is_u8 { Out.str("axiom_vec_u8_get\n"); } else { Out.str("axiom_vec_get\n"); }
+    x64a_emit_lbl(l_done);
+}
+
+fn x64a_vec_set_inline(v_slot: u64, idx_node: u64, val_node: u64, is_u8: bool, no_bounds: bool)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
+{
+    x64a_expr(idx_node);
+    Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+    x64a_expr(val_node);
+    Out.str("  mov rcx, [rsp]\n  add rsp, 16\n");
+    if is_u8 && !x64a_fits_byte(val_node) {
+        Out.str("  cmp rax, 255\n  ja "); x64a_pfx(); Out.str("ax_fault_1\n");
+    }
+    x64a_load_slot(v_slot, "r11");
+    if no_bounds {
+        Out.str("  mov r11, [r11]\n");
+        if is_u8 { Out.str("  mov byte ptr [r11 + rcx], al\n"); }
+        else { Out.str("  mov [r11 + rcx*8], rax\n"); }
+        return;
+    }
+    let l_slow = x64a_lbl();
+    let l_done = x64a_lbl();
+    Out.str("  cmp rcx, [r11 + 8]\n  jae .L"); Out.u64(l_slow); Out.str("\n");
+    Out.str("  mov r11, [r11]\n");
+    if is_u8 { Out.str("  mov byte ptr [r11 + rcx], al\n"); }
+    else { Out.str("  mov [r11 + rcx*8], rax\n"); }
+    Out.str("  jmp .L"); Out.u64(l_done); Out.str("\n");
+    x64a_emit_lbl(l_slow);
+    Out.str("  mov rdi, r11\n  mov rsi, rcx\n  mov rdx, rax\n  call "); x64a_pfx();
+    if is_u8 { Out.str("axiom_vec_u8_set\n"); } else { Out.str("axiom_vec_set\n"); }
+    x64a_emit_lbl(l_done);
+}
+
 fn x64a_method_call(nid: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let class = AstNodes[nid].d;
     let target = AstNodes[nid].e;
@@ -1665,6 +1742,21 @@ fn x64a_method_call(nid: u64)
         return;
     }
     if class == 2 {
+        let sym = Methods[target].symbol;
+        if same_text(sym, "axiom_vec_len") || same_text(sym, "axiom_vec_u8_len") {
+            x64a_load_slot(tbl, "r11");
+            Out.str("  mov rax, [r11 + 8]\n");
+            return;
+        }
+        if same_text(sym, "axiom_vec_get") || same_text(sym, "axiom_vec_u8_get") {
+            x64a_vec_get_inline(tbl, ListItems[AstNodes[nid].b].node_id, same_text(sym, "axiom_vec_u8_get"), (mir_opt_flags(nid) & 1) != 0);
+            return;
+        }
+        if same_text(sym, "axiom_vec_set") || same_text(sym, "axiom_vec_u8_set") {
+            let a0 = AstNodes[nid].b;
+            x64a_vec_set_inline(tbl, ListItems[a0].node_id, ListItems[ListItems[a0].next].node_id, same_text(sym, "axiom_vec_u8_set"), (mir_opt_flags(nid) & 1) != 0);
+            return;
+        }
         x64a_borrow_texts(AstNodes[nid].b, target);
         x64a_invoke_call(1, target, 1, tbl, 2, AstNodes[nid].b, Methods[target].abi_ret, false, target + 1);
         if Methods[target].abi_ret == 3 { Out.str("  and rax, 1\n"); }
@@ -1682,7 +1774,7 @@ fn x64a_method_call(nid: u64)
 }
 
 fn x64a_eval_any(nid: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     if asm_is_indirect(AstNodes[nid].ty) {
         x64a_expr_into(nid);
@@ -1714,7 +1806,7 @@ fn x64a_field_addr(nid: u64, dst: str)
 }
 
 fn x64a_struct_lit(nid: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let ty = AstNodes[nid].ty;
     if !asm_is_indirect(ty) {
@@ -1764,7 +1856,7 @@ fn x64a_struct_lit(nid: u64)
 }
 
 fn x64a_tagged(ty: u64, idx: u64, payload_nid: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     if !asm_is_indirect(ty) {
         if idx == 0 {
@@ -1805,7 +1897,7 @@ fn x64a_tagged(ty: u64, idx: u64, payload_nid: u64)
 }
 
 fn x64a_union(nid: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let ty = AstNodes[nid].ty;
     let idx = AstNodes[nid].f;
@@ -1829,7 +1921,7 @@ fn x64a_union(nid: u64)
 }
 
 fn x64a_variant_lit(nid: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let ty = AstNodes[nid].ty;
     let tag = AstNodes[nid].c;
@@ -1853,7 +1945,7 @@ fn x64a_variant_lit(nid: u64)
 }
 
 fn x64a_try(nid: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let fi = State[0].fn_id;
     let input = AstNodes[nid].a;
@@ -1980,7 +2072,7 @@ fn x64a_try(nid: u64)
 }
 
 fn x64a_option_method(nid: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let ty = AstNodes[nid].f;
     if !asm_is_indirect(ty) {
@@ -2061,7 +2153,7 @@ fn x64a_option_method(nid: u64)
 }
 
 fn x64a_result_method(nid: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let slot = AstNodes[nid].e;
     let recv = AstNodes[nid].f;
@@ -2144,7 +2236,7 @@ fn x64a_result_method(nid: u64)
 }
 
 fn x64a_extract_field(nid: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let rec = AstNodes[nid].a;
     let rty = AstNodes[rec].ty;
@@ -2192,7 +2284,7 @@ fn x64a_extract_field(nid: u64)
 }
 
 fn x64a_cond_or_variant(nid: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let k = AstNodes[nid].kind;
     let res_ind = asm_is_indirect(AstNodes[nid].ty);
@@ -2358,7 +2450,7 @@ fn x64a_cond_or_variant(nid: u64)
 }
 
 fn x64a_match(nid: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let subj = AstNodes[nid].a;
     let sty = AstNodes[subj].ty;
@@ -2458,7 +2550,7 @@ fn x64a_match(nid: u64)
 }
 
 fn x64a_assertion(cond: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let l_ok = x64a_lbl();
     x64a_branch_true(cond, l_ok);
@@ -2469,7 +2561,7 @@ fn x64a_assertion(cond: u64)
 }
 
 fn x64a_range_query(nid: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let all = AstNodes[nid].kind == 110;
     let slot = AstNodes[nid].e;
@@ -2506,7 +2598,7 @@ fn x64a_range_query(nid: u64)
 }
 
 fn x64a_format(pieces: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     Out.str("  lea rax, [rip + .L_empty]\n");
     let mut cur = pieces;
@@ -2527,7 +2619,7 @@ fn x64a_format(pieces: u64)
 }
 
 fn x64a_expr_into(nid: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let k = AstNodes[nid].kind;
     let ty = AstNodes[nid].ty;
@@ -2629,7 +2721,7 @@ fn x64a_expr_into(nid: u64)
 }
 
 fn x64a_expr(nid: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let k = AstNodes[nid].kind;
     let ty = AstNodes[nid].ty;
@@ -2714,7 +2806,7 @@ fn x64a_expr(nid: u64)
             return;
         }
         if op <= 44 || k == 33 {
-            x64a_arith(op, AstNodes[nid].b, AstNodes[nid].c, ty == 7);
+            x64a_arith(op, AstNodes[nid].b, AstNodes[nid].c, ty == 7, mir_opt_flags(nid));
             return;
         }
         let signed = AstNodes[AstNodes[nid].b].ty == 7 || AstNodes[AstNodes[nid].c].ty == 7;
@@ -2800,10 +2892,13 @@ fn x64a_expr(nid: u64)
         let tbl = AstNodes[nid].e;
         let col = AstNodes[nid].f;
         x64a_expr(AstNodes[nid].b);
-        Out.str("  cmp rax, [rip + ");
-        x64a_table_sym(tbl, "_len]\n  jae ");
-        x64a_pfx();
-        Out.str("ax_fault_4\n  mov r11, [rip + ");
+        if (mir_opt_flags(nid) & 1) == 0 {
+            Out.str("  cmp rax, [rip + ");
+            x64a_table_sym(tbl, "_len]\n  jae ");
+            x64a_pfx();
+            Out.str("ax_fault_4\n");
+        }
+        Out.str("  mov r11, [rip + ");
         x64a_table_col_sym(tbl, col);
         Out.str("]\n  mov rax, [r11 + rax*8]\n");
         return;
@@ -2843,12 +2938,7 @@ fn x64a_expr(nid: u64)
         return;
     }
     if k == 22 || k == 113 {
-        x64a_expr(AstNodes[nid].b);
-        Out.str("  mov rsi, rax\n");
-        x64a_load_slot(AstNodes[nid].e, "rdi");
-        Out.str("  call ");
-        x64a_pfx();
-        Out.str("axiom_vec_get\n");
+        x64a_vec_get_inline(AstNodes[nid].e, AstNodes[nid].b, false, (mir_opt_flags(nid) & 1) != 0);
         return;
     }
     if k == 150 { x64a_tagged(ty, 0, 0); return; }
@@ -2960,7 +3050,7 @@ fn x64a_epilogue(fi: u64)
 }
 
 fn x64a_ret(value: u64, live: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let fi = State[0].fn_id;
     let has_clean = x64a_has_cleanup(live, 0);
@@ -2996,7 +3086,7 @@ fn x64a_ret(value: u64, live: u64)
 }
 
 fn x64a_table_assign(nid: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let tbl = AstNodes[nid].e;
     let col = AstNodes[nid].f;
@@ -3004,10 +3094,14 @@ fn x64a_table_assign(nid: u64)
     x64a_expr(AstNodes[nid].b);
     Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
     x64a_expr(AstNodes[nid].c);
-    Out.str("  mov rcx, rax\n  mov rax, [rsp]\n  add rsp, 16\n  cmp rax, [rip + ");
-    x64a_table_sym(tbl, "_len]\n  jae ");
-    x64a_pfx();
-    Out.str("ax_fault_4\n  mov r11, [rip + ");
+    Out.str("  mov rcx, rax\n  mov rax, [rsp]\n  add rsp, 16\n");
+    if (mir_opt_flags(nid) & 1) == 0 {
+        Out.str("  cmp rax, [rip + ");
+        x64a_table_sym(tbl, "_len]\n  jae ");
+        x64a_pfx();
+        Out.str("ax_fault_4\n");
+    }
+    Out.str("  mov r11, [rip + ");
     x64a_table_col_sym(tbl, col);
     Out.str("]\n  lea r11, [r11 + rax*8]\n");
     if op == 50 {
@@ -3018,13 +3112,13 @@ fn x64a_table_assign(nid: u64)
     if AstNodes[nid].ty == 6 {
         x64a_f64_arith_regs(op - 300);
     } else {
-        x64a_arith_regs(op - 300, AstNodes[nid].ty == 7, AstNodes[AstNodes[nid].c].kind == 1);
+        x64a_arith_regs(op - 300, AstNodes[nid].ty == 7, AstNodes[AstNodes[nid].c].kind == 1, 0);
     }
     Out.str("  mov [r11], rax\n");
 }
 
 fn x64a_block(blk: u64, outer: u64) -> bool
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let mut live = outer;
     let mut cur = AstNodes[blk].a;
@@ -3281,11 +3375,11 @@ fn x64a_block(blk: u64, outer: u64) -> bool
 }
 
 fn x64a_fn(fi: u64)
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     State[0].fn_id = fi;
     State[0].lbl = (fi + 1) * 10000;
-    asm_assign_hot_regs(fi, 5, false);
+    mir_assign_regs_linear_scan(fi, 5, false);
     State[0].tmp = x64a_temp_base(fi);
     let saved = x64a_saved_count(fi);
     let sub_b = x64a_sub_bytes(fi);
@@ -3676,7 +3770,7 @@ fn x64a_emit_str_const(id: u64, tok: u64)
 }
 
 fn emit_x86_64_asm_inner(darwin: bool, is_tests: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
 {
     let mut main_fi: u64 = 0;
     if !is_tests {
@@ -3882,13 +3976,13 @@ fn emit_x86_64_asm_inner(darwin: bool, is_tests: bool) -> u64
 }
 
 pub fn emit_x86_64_asm_module(darwin: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
 {
     emit_x86_64_asm_inner(darwin, false)
 }
 
 pub fn emit_x86_64_asm_tests(darwin: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
 {
     emit_x86_64_asm_inner(darwin, true)
 }

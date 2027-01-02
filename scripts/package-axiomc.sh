@@ -61,7 +61,7 @@ Quickstart:
   axiomc lsp
 
 Contents:
-  bin/axiomc        Self-hosted native compiler, Z3 verifier, formatter, LSP & 12-tool MCP server
+  bin/axiomc        Self-hosted native compiler, MIR/BCE optimizer, SMT/Z3 verifier, LSP & 18-tool MCP server
   lib/libaxiom_rt.a Prebuilt static runtime archive (linked automatically by `axiomc build/run/test`)
   stdlib/*.ax       Axiom standard library modules
 EOF

@@ -1,0 +1,271 @@
+module std_crypto
+
+// ============================================================================
+// Pure-Axiom Cryptographic & Integrity Primitives (`stdlib/std_crypto.ax`)
+//
+// Zero C, zero FFI, zero GC — runs identically on macOS ARM64, Linux x86_64,
+// Linux ARM64, and WebAssembly (`wasm32`):
+//   - Crypto.sha256_hex(s: str) -> str                  (FIPS 180-4 SHA-256)
+//   - Crypto.hmac_sha256_hex(key: str, msg: str) -> str (RFC 2104 HMAC-SHA256)
+//   - Crypto.crc32c(s: str) -> u64                      (Castagnoli CRC-32C)
+//   - Crypto.base64_encode(s: str) -> str               (RFC 4648 Base64)
+//   - Crypto.base64_decode(s: str) -> str               (RFC 4648 Base64)
+//   - Crypto.ct_eq(a: str, b: str) -> bool              (Constant-time equality)
+// ============================================================================
+
+fn __cr_rotr32(x: u64, n: u64) -> u64
+    requires { n > 0 && n < 32 }
+{
+    let v = x & 4294967295;
+    ((v >> n) | (v << (32 - n))) & 4294967295
+}
+
+fn __cr_hex_digit(n: u64) -> u64
+    requires { n < 16 }
+    ensures |r| { (r >= 48 && r <= 57) || (r >= 97 && r <= 102) }
+{
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+fn __cr_sha256_raw(s: str) -> str {
+    let n = s.len();
+    let bit_len = n *% 8;
+    let mut padded: Vec<u8> = Vec<u8>.with_capacity(n + 72);
+    let mut i: u64 = 0;
+    while i < n {
+        padded.push(s.byte_at_or(i, 0));
+        i += 1;
+    }
+    padded.push(128);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    let mut sh: u64 = 56;
+    while true {
+        padded.push((bit_len >> sh) & 255);
+        if sh == 0 { break; }
+        sh -= 8;
+    }
+
+    let k: Vec<u64> = [
+        1116352408, 1899447441, 3049323471, 3921009573,
+        961987163, 1508970993, 2453635748, 2870763221,
+        3624381080, 310598401, 607225278, 1426881987,
+        1925078388, 2162078206, 2614888103, 3248222580,
+        3835390401, 4022224774, 264347078, 604807628,
+        770255983, 1249150122, 1555081692, 1996064986,
+        2554220882, 2821834349, 2952996808, 3210313671,
+        3336571891, 3584528711, 113926993, 338241895,
+        666307205, 773529912, 1294757372, 1396182291,
+        1695183700, 1986661051, 2177026350, 2456956037,
+        2730485921, 2820302411, 3259730800, 3345764771,
+        3516065817, 3600352804, 4094571909, 275423344,
+        430227734, 506948616, 659060556, 883997877,
+        958139571, 1322822218, 1537002063, 1747873779,
+        1955562222, 2024104815, 2227730452, 2361852424,
+        2428436474, 2756734187, 3204031479, 3329325298
+    ];
+    let mut h: Vec<u64> = [
+        1779033703, 3144134277, 1013904242, 2773480762,
+        1359893119, 2600822924, 528734635, 1541459225
+    ];
+    let mut w: Vec<u64> = Vec.with_capacity(64);
+    i = 0;
+    while i < 64 { w.push(0); i += 1; }
+
+    let total = padded.len();
+    let mut blk: u64 = 0;
+    while blk + 64 <= total {
+        let mut t: u64 = 0;
+        while t < 16 {
+            let p = blk + t * 4;
+            w[t] = (padded[p] << 24) | (padded[p + 1] << 16) | (padded[p + 2] << 8) | padded[p + 3];
+            t += 1;
+        }
+        while t < 64 {
+            let w15 = w[t - 15];
+            let s0 = __cr_rotr32(w15, 7) ^ __cr_rotr32(w15, 18) ^ (w15 >> 3);
+            let w2 = w[t - 2];
+            let s1 = __cr_rotr32(w2, 17) ^ __cr_rotr32(w2, 19) ^ (w2 >> 10);
+            w[t] = (w[t - 16] +% s0 +% w[t - 7] +% s1) & 4294967295;
+            t += 1;
+        }
+        let mut a = h[0]; let mut b = h[1]; let mut c = h[2]; let mut d = h[3];
+        let mut e = h[4]; let mut f = h[5]; let mut g = h[6]; let mut hh = h[7];
+        t = 0;
+        while t < 64 {
+            let s1 = __cr_rotr32(e, 6) ^ __cr_rotr32(e, 11) ^ __cr_rotr32(e, 25);
+            let ch = (e & f) ^ ((e ^ 4294967295) & g);
+            let t1 = (hh +% s1 +% ch +% k[t] +% w[t]) & 4294967295;
+            let s0 = __cr_rotr32(a, 2) ^ __cr_rotr32(a, 13) ^ __cr_rotr32(a, 22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = (s0 +% maj) & 4294967295;
+            hh = g; g = f; f = e; e = (d +% t1) & 4294967295;
+            d = c; c = b; b = a; a = (t1 +% t2) & 4294967295;
+            t += 1;
+        }
+        h[0] = (h[0] +% a) & 4294967295;
+        h[1] = (h[1] +% b) & 4294967295;
+        h[2] = (h[2] +% c) & 4294967295;
+        h[3] = (h[3] +% d) & 4294967295;
+        h[4] = (h[4] +% e) & 4294967295;
+        h[5] = (h[5] +% f) & 4294967295;
+        h[6] = (h[6] +% g) & 4294967295;
+        h[7] = (h[7] +% hh) & 4294967295;
+        blk += 64;
+    }
+
+    let mut sb = StrBuf.with_capacity(32);
+    let mut hi: u64 = 0;
+    while hi < 8 {
+        let word = h[hi];
+        sb.push_byte((word >> 24) & 255);
+        sb.push_byte((word >> 16) & 255);
+        sb.push_byte((word >> 8) & 255);
+        sb.push_byte(word & 255);
+        hi += 1;
+    }
+    sb.as_str()
+}
+
+fn __cr_raw_to_hex(raw: str) -> str {
+    let n = raw.len();
+    let mut sb = StrBuf.with_capacity(n * 2);
+    let mut i: u64 = 0;
+    while i < n {
+        let b = raw.byte_at_or(i, 0);
+        sb.push_byte(__cr_hex_digit((b >> 4) & 15));
+        sb.push_byte(__cr_hex_digit(b & 15));
+        i += 1;
+    }
+    sb.as_str()
+}
+
+fn __cr_b64_val(b: u64) -> u64 {
+    if b >= 65 && b <= 90 { return b - 65; }
+    if b >= 97 && b <= 122 { return b - 71; }
+    if b >= 48 && b <= 57 { return b + 4; }
+    if b == 43 { return 62; }
+    if b == 47 { return 63; }
+    255
+}
+
+pub struct Crypto {
+    _unused: u64,
+}
+
+impl Crypto {
+    /// Computes the lowercase 64-hex-character FIPS 180-4 SHA-256 digest of `s`.
+    pub fn sha256_hex(s: str) -> str {
+        __cr_raw_to_hex(__cr_sha256_raw(s))
+    }
+
+    /// Computes the RFC 2104 HMAC-SHA256 hex MAC of `msg` under `key`.
+    pub fn hmac_sha256_hex(key: str, msg: str) -> str {
+        let ksrc = if key.len() > 64 { __cr_sha256_raw(key) } else { key };
+        let mut kblk: Vec<u8> = Vec<u8>.with_capacity(64);
+        let mut i: u64 = 0;
+        while i < ksrc.len() {
+            kblk.push(ksrc.byte_at_or(i, 0));
+            i += 1;
+        }
+        while kblk.len() < 64 {
+            kblk.push(0);
+        }
+
+        let mlen = msg.len();
+        let mut inner = StrBuf.with_capacity(64 + mlen);
+        i = 0;
+        while i < 64 { inner.push_byte(kblk[i] ^ 54); i += 1; }
+        inner.push_str(msg);
+        let ih = __cr_sha256_raw(inner.as_str());
+
+        let mut outer = StrBuf.with_capacity(96);
+        i = 0;
+        while i < 64 { outer.push_byte(kblk[i] ^ 92); i += 1; }
+        i = 0;
+        while i < ih.len() { outer.push_byte(ih.byte_at_or(i, 0)); i += 1; }
+        __cr_raw_to_hex(__cr_sha256_raw(outer.as_str()))
+    }
+
+    /// Computes the Castagnoli CRC-32C checksum (polynomial 0x82F63B78) of `s`.
+    pub fn crc32c(s: str) -> u64 {
+        let n = s.len();
+        let mut crc: u64 = 4294967295;
+        let mut i: u64 = 0;
+        while i < n {
+            crc ^= s.byte_at_or(i, 0);
+            let mut b: u64 = 0;
+            while b < 8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 2197175160;
+                } else {
+                    crc >>= 1;
+                }
+                b += 1;
+            }
+            i += 1;
+        }
+        crc ^ 4294967295
+    }
+
+    /// Encodes `s` into standard RFC 4648 Base64 with `=` padding.
+    pub fn base64_encode(s: str) -> str {
+        let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let n = s.len();
+        let mut sb = StrBuf.with_capacity((n + 2) / 3 * 4 + 4);
+        let mut i: u64 = 0;
+        while i < n {
+            let b0 = s.byte_at_or(i, 0);
+            let has1 = i + 1 < n;
+            let has2 = i + 2 < n;
+            let b1 = if has1 { s.byte_at_or(i + 1, 0) } else { 0 };
+            let b2 = if has2 { s.byte_at_or(i + 2, 0) } else { 0 };
+            let v = (b0 << 16) | (b1 << 8) | b2;
+            sb.push_byte(alpha.byte_at_or((v >> 18) & 63, 65));
+            sb.push_byte(alpha.byte_at_or((v >> 12) & 63, 65));
+            if has1 { sb.push_byte(alpha.byte_at_or((v >> 6) & 63, 65)); } else { sb.push_byte(61); }
+            if has2 { sb.push_byte(alpha.byte_at_or(v & 63, 65)); } else { sb.push_byte(61); }
+            i += 3;
+        }
+        sb.as_str()
+    }
+
+    /// Decodes standard RFC 4648 Base64 text, ignoring whitespace and padding.
+    pub fn base64_decode(s: str) -> str {
+        let n = s.len();
+        let mut sb = StrBuf.with_capacity(n * 3 / 4 + 4);
+        let mut acc: u64 = 0;
+        let mut bits: u64 = 0;
+        let mut i: u64 = 0;
+        while i < n {
+            let c = s.byte_at_or(i, 0);
+            if c == 61 { break; }
+            let v = __cr_b64_val(c);
+            if v < 64 {
+                acc = (acc << 6) | v;
+                bits += 6;
+                if bits >= 8 {
+                    bits -= 8;
+                    sb.push_byte((acc >> bits) & 255);
+                }
+            }
+            i += 1;
+        }
+        sb.as_str()
+    }
+
+    /// Constant-time string comparison (never short-circuits on byte mismatch).
+    pub fn ct_eq(a: str, b: str) -> bool {
+        let la = a.len();
+        let lb = b.len();
+        let mut diff = la ^ lb;
+        let lim = if la < lb { la } else { lb };
+        let mut i: u64 = 0;
+        while i < lim {
+            diff |= a.byte_at_or(i, 0) ^ b.byte_at_or(i, 0);
+            i += 1;
+        }
+        diff == 0
+    }
+}

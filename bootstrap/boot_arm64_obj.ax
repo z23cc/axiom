@@ -351,8 +351,33 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
 
     // `svc #0x80` ('s' = 115, 'v' = 118, 'c' = 99)
     if b0 == 115 && b1 == 118 && b2 == 99 {
-        obj_emit_word(3556773889); // 0xd4001001
+        if p < end && s.slice_eq(p, end, "#0") {
+            obj_emit_word(3556769793); // 0xd4000001 svc #0 (Linux AArch64)
+        } else {
+            obj_emit_word(3556773889); // 0xd4001001 svc #0x80 (Darwin ARM64)
+        }
         return;
+    }
+
+    // ARM64 NEON 128-bit SIMD vector reduction instructions (`_ax_neon_sum_u64`):
+    //   `eor v0.16b, v0.16b, v0.16b`, `ldr q1, [x0], #16`, `add v0.2d, v0.2d, v1.2d`, `addp d0, v0.2d`
+    if b0 == 101 && b1 == 111 && b2 == 114 && p < end && s.byte_at_or(p, 0) == 118 {
+        obj_emit_word(1847598080); // 0x6e201c00 eor v0.16b, v0.16b, v0.16b
+        return;
+    }
+    if b0 == 108 && b1 == 100 && b2 == 114 && p < end && s.byte_at_or(p, 0) == 113 {
+        obj_emit_word(1019282433); // 0x3cc10401 ldr q1, [x0], #16
+        return;
+    }
+    if b0 == 97 && b1 == 100 && b2 == 100 {
+        if mlen == 4 && s.byte_at_or(p0 + 3, 0) == 112 {
+            obj_emit_word(1592899584); // 0x5ef1b800 addp d0, v0.2d
+            return;
+        }
+        if mlen == 3 && p < end && s.byte_at_or(p, 0) == 118 {
+            obj_emit_word(1323402240); // 0x4ee18400 add v0.2d, v0.2d, v1.2d
+            return;
+        }
     }
 
     // `b`, `bl`, `blr`, `b.<cc>` ('b' = 98)
@@ -875,10 +900,12 @@ fn obj_resolve_num_lbl(digit: u64, forward: bool, cur_w: u64, num_digits: Vec<u6
     cur_w
 }
 
-fn emit_arm64_obj_inner(is_tests: bool, is_exe: bool, strict_exe: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+fn emit_arm64_obj_inner(is_tests: bool, is_exe: bool, strict_exe: bool, is_linux: bool) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
 {
-    if is_tests {
+    if is_linux {
+        let _asm_bytes = emit_linux_arm64_asm_raw(is_tests);
+    } else if is_tests {
         let _asm_bytes = emit_arm64_asm_tests();
     } else {
         let _asm_bytes = emit_arm64_asm_module();
@@ -1112,6 +1139,108 @@ fn emit_arm64_obj_inner(is_tests: bool, is_exe: bool, strict_exe: bool) -> u64
             }
         }
         fi += 1;
+    }
+
+    // Direct standalone static Linux AArch64 ELF64 executable (`--exe-linux-arm64`, ZERO `cc`/`ld`/`libc`!).
+    if is_exe && is_linux {
+        let nwords = State[0].tmp;
+        let base_va: u64 = 4194304; // 0x400000
+        let text_off: u64 = 4096;
+        let text_size = nwords * 4;
+        let const_off = (text_off + text_size + 15) / 16 * 16;
+        let const_size = CodeBytes.len();
+        let text_seg_end = (const_off + const_size + 4095) / 4096 * 4096;
+        let bss_va = base_va + text_seg_end;
+        let mut bss_memsz = (bss_size + 4095) / 4096 * 4096;
+        if bss_memsz == 0 { bss_memsz = 4096; }
+
+        let nreloc = rel_addr.len();
+        let mut ri: u64 = 0;
+        while ri < nreloc {
+            let sid = rel_sym[ri];
+            let sec = sym_sec[sid];
+            if sec == 0 {
+                if !strict_exe { return 0; }
+                let mut ubuf = StrBuf.with_capacity(64);
+                ubuf.push_slice(s, sym_name_s[sid], sym_name_s[sid] + sym_name_l[sid]);
+                Console.print("error: --exe-linux-arm64 unresolved symbol:", ubuf.as_str());
+                Io.exit(1);
+                return 0;
+            }
+            let mut target_va = base_va + text_off + sym_off[sid];
+            if sec == 2 { target_va = base_va + const_off + sym_off[sid]; }
+            else if sec == 3 { target_va = bss_va + sym_off[sid]; }
+            let w = rel_addr[ri] / 4;
+            let pc_va = base_va + text_off + rel_addr[ri];
+            let rt = rel_rtype[ri];
+            if rt == 2 {
+                let diff = (sym_off[sid] / 4) -% w;
+                A64Words[w].insn |= diff & 67108863;
+            } else if rt == 3 {
+                let pdiff = (target_va / 4096) -% (pc_va / 4096);
+                let immlo = pdiff & 3;
+                let immhi = (pdiff >> 2) & 524287;
+                A64Words[w].insn |= (immlo << 29) | (immhi << 5);
+            } else if rt == 4 {
+                let insn = A64Words[w].insn;
+                let mut off12 = target_va & 4095;
+                if (insn & 4286578688) != 2432696320 {
+                    off12 /= 8;
+                }
+                A64Words[w].insn = insn | ((off12 & 4095) << 10);
+            }
+            ri += 1;
+        }
+
+        let start_id1 = sym_map.get_or("_ax_elf_start", 0);
+        if start_id1 == 0 {
+            Console.print("error: --exe-linux-arm64 missing _ax_elf_start symbol");
+            Io.exit(1);
+            return 0;
+        }
+        let entry_va = base_va + text_off + sym_off[start_id1 - 1];
+
+        // 1. Elf64_Ehdr (64 bytes, ET_EXEC, EM_AARCH64 = 183, 2 program headers)
+        Out.byte(127); Out.byte(69); Out.byte(76); Out.byte(70);
+        Out.byte(2); Out.byte(1); Out.byte(1); Out.byte(0);
+        out_u64le(0);
+        obj_out_u16le(2); // ET_EXEC
+        obj_out_u16le(183); // EM_AARCH64
+        out_u32le(1);
+        out_u64le(entry_va);
+        out_u64le(64); // e_phoff
+        out_u64le(0); // e_shoff
+        out_u32le(0);
+        obj_out_u16le(64); // e_ehsize
+        obj_out_u16le(56); // e_phentsize
+        obj_out_u16le(2); // e_phnum
+        obj_out_u16le(0); obj_out_u16le(0); obj_out_u16le(0);
+
+        // 2. Phdr[0]: PT_LOAD RX (headers + .text + .rodata)
+        out_u32le(1); out_u32le(5);
+        out_u64le(0);
+        out_u64le(base_va); out_u64le(base_va);
+        out_u64le(const_off + const_size);
+        out_u64le(const_off + const_size);
+        out_u64le(4096);
+
+        // 3. Phdr[1]: PT_LOAD RW (.bss zero-filled)
+        out_u32le(1); out_u32le(6);
+        out_u64le(text_seg_end);
+        out_u64le(bss_va); out_u64le(bss_va);
+        out_u64le(0); out_u64le(bss_memsz);
+        out_u64le(4096);
+
+        obj_pad_to(text_off);
+        let mut wi: u64 = 0;
+        while wi < nwords {
+            out_u32le(A64Words[wi].insn);
+            wi += 1;
+        }
+        obj_pad_to(const_off);
+        out_code_bytes(0, const_size);
+        obj_pad_to(text_seg_end);
+        return Out.len();
     }
 
     // Direct standalone Apple Silicon Mach-O executable (`--exe-arm64`, ZERO `cc`, ZERO `ld`!).
@@ -1512,31 +1641,49 @@ fn emit_arm64_obj_inner(is_tests: bool, is_exe: bool, strict_exe: bool) -> u64
 }
 
 pub fn emit_arm64_obj_module() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
 {
-    emit_arm64_obj_inner(false, false, true)
+    emit_arm64_obj_inner(false, false, true, false)
 }
 
 pub fn emit_arm64_obj_tests() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
 {
-    emit_arm64_obj_inner(true, false, true)
+    emit_arm64_obj_inner(true, false, true, false)
 }
 
 pub fn emit_arm64_exe_module() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
 {
-    emit_arm64_obj_inner(false, true, true)
+    emit_arm64_obj_inner(false, true, true, false)
 }
 
 pub fn emit_arm64_exe_tests() -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
 {
-    emit_arm64_obj_inner(true, true, true)
+    emit_arm64_obj_inner(true, true, true, false)
 }
 
 pub fn emit_arm64_exe_try(is_tests: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
 {
-    emit_arm64_obj_inner(is_tests, true, false)
+    emit_arm64_obj_inner(is_tests, true, false, false)
+}
+
+pub fn emit_linux_arm64_exe_module() -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+{
+    emit_arm64_obj_inner(false, true, true, true)
+}
+
+pub fn emit_linux_arm64_exe_tests() -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+{
+    emit_arm64_obj_inner(true, true, true, true)
+}
+
+pub fn emit_linux_arm64_exe_try(is_tests: bool) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+{
+    emit_arm64_obj_inner(is_tests, true, false, true)
 }

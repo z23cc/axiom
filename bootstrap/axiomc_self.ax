@@ -11,6 +11,7 @@ import boot_parser;
 import boot_checker;
 import boot_smt;
 import boot_prover;
+import boot_mir;
 import boot_binary;
 import boot_wasm;
 import boot_arm64;
@@ -48,7 +49,7 @@ import boot_lsp;
 // ============================================================================
 
 fn reset_compiler_tables()
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, MirFns, MirBlocks, MirInsts, OptNodes }
 {
     State.clear(); Words.clear(); Symbols.clear(); Types.clear(); Methods.clear();
     Constructs.clear(); LoadedMods.clear(); Imports.clear(); Tokens.clear(); LibraryItems.clear();
@@ -56,10 +57,11 @@ fn reset_compiler_tables()
     Traits.clear(); TraitFns.clear(); Impls.clear(); SymTab.clear(); Guards.clear(); Conts.clear();
     CallTmps.clear(); StrPool.clear(); CodeBytes.clear(); A64Words.clear(); FnOffsets.clear();
     CallSites.clear(); ObjFixups.clear(); X64Mem.clear();
+    MirFns.clear(); MirBlocks.clear(); MirInsts.clear(); OptNodes.clear();
 }
 
 fn compile(mode: str, in_path: str, out_path: str, use_cache: bool)
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, MirFns, MirBlocks, MirInsts, OptNodes, CacheState, Io, Ffi, Out, Console }
 {
     cache_init(use_cache);
     reset_compiler_tables();
@@ -72,8 +74,10 @@ fn compile(mode: str, in_path: str, out_path: str, use_cache: bool)
 
     load_workspace(in_path);
     let is_exe_mode = is_mode(mode, "--exe-arm64")
+        || is_mode(mode, "--exe-linux-arm64")
         || is_mode(mode, "--exe-x86_64")
         || is_mode(mode, "--test-exe-arm64")
+        || is_mode(mode, "--test-exe-linux-arm64")
         || is_mode(mode, "--test-exe-x86_64");
     if is_exe_mode {
         let _rt_ok = link_boot_rt();
@@ -115,6 +119,16 @@ fn compile(mode: str, in_path: str, out_path: str, use_cache: bool)
 
     if is_mode(mode, "--verify-only") {
         Console.print("[axiomc-self] VERIFY OK | modules:", LoadedMods.len(), "| tokens:", tokens, "| fns:", Fns.len());
+        return;
+    }
+    mir_optimize_all();
+    if is_mode(mode, "--mir") {
+        Out.reset();
+        Out.str(mir_dump_report(false));
+        if !Out.write_file(out_path) {
+            output_failed(out_path);
+        }
+        Console.print("[axiomc-self] MIR OK | fns:", MirFns.len(), "| insts:", MirInsts.len());
         return;
     }
     if is_mode(mode, "--wasm") {
@@ -161,6 +175,33 @@ fn compile(mode: str, in_path: str, out_path: str, use_cache: bool)
         } else {
             Console.print("[axiomc-self] ARM64 OBJ OK | modules:", LoadedMods.len(), "| tables:", Tables.len(), "| fns:", Fns.len(), "| insns:", State[0].tmp, "| obj_bytes:", bytes);
         }
+        return;
+    }
+    if is_mode(mode, "--asm-linux-arm64") {
+        check_backend(0);
+        let bytes = emit_linux_arm64_asm_module();
+        if !Out.write_file(out_path) {
+            output_failed(out_path);
+        }
+        Console.print("[axiomc-self] LINUX ARM64 ASM OK | modules:", LoadedMods.len(), "| tables:", Tables.len(), "| fns:", Fns.len(), "| asm_bytes:", bytes);
+        return;
+    }
+    if is_mode(mode, "--exe-linux-arm64") {
+        check_backend(0);
+        let bytes = emit_linux_arm64_exe_module();
+        if !Out.write_exec_file(out_path) {
+            output_failed(out_path);
+        }
+        Console.print("[axiomc-self] LINUX ARM64 EXE OK | modules:", LoadedMods.len(), "| tables:", Tables.len(), "| fns:", Fns.len(), "| insns:", State[0].tmp, "| exe_bytes:", bytes);
+        return;
+    }
+    if is_mode(mode, "--test-exe-linux-arm64") {
+        check_backend_tests(0);
+        let bytes = emit_linux_arm64_exe_tests();
+        if !Out.write_exec_file(out_path) {
+            output_failed(out_path);
+        }
+        Console.print("[axiomc-self] LINUX ARM64 TEST EXE OK | modules:", LoadedMods.len(), "| insns:", State[0].tmp, "| exe_bytes:", bytes);
         return;
     }
     if is_mode(mode, "--exe-arm64") {
@@ -392,10 +433,10 @@ fn cli_native_obj_mode(is_tests: bool) -> str
 }
 
 fn cli_try_direct_exe(src: str, out_bin: str, is_tests: bool) -> bool
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, MirFns, MirBlocks, MirInsts, OptNodes, CacheState, Io, Ffi, Out, Console }
 {
     let host = sys_host();
-    if host != "darwin-arm64" && host != "linux-x86_64" {
+    if host != "darwin-arm64" && host != "linux-x86_64" && host != "linux-arm64" {
         return false;
     }
     if boot_rt_file().len() == 0 {
@@ -432,6 +473,7 @@ fn cli_try_direct_exe(src: str, out_bin: str, is_tests: bool) -> bool
     State[0].code = 5;
     let proven = prove_all();
     report_proofs(proven, false);
+    mir_optimize_all();
     if is_tests {
         check_backend_tests(0);
     } else {
@@ -439,6 +481,8 @@ fn cli_try_direct_exe(src: str, out_bin: str, is_tests: bool) -> bool
     }
     let bytes = if host == "darwin-arm64" {
         emit_arm64_exe_try(is_tests)
+    } else if host == "linux-arm64" {
+        emit_linux_arm64_exe_try(is_tests)
     } else {
         emit_x86_64_exe_try(is_tests)
     };
@@ -452,7 +496,7 @@ fn cli_try_direct_exe(src: str, out_bin: str, is_tests: bool) -> bool
 }
 
 fn cli_build_native_bin(src: str, out_bin: str, is_tests: bool, use_cache: bool) -> bool
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, MirFns, MirBlocks, MirInsts, OptNodes, CacheState, Io, Ffi, Out, Console }
 {
     if cli_try_direct_exe(src, out_bin, is_tests) {
         return true;
@@ -515,14 +559,20 @@ fn cli_base_out(src: str, suffix: str) -> str {
 }
 
 fn cli_self_host() -> u64
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, MirFns, MirBlocks, MirInsts, OptNodes, CacheState, Io, Ffi, Out, Console }
 {
     let host = sys_host();
-    if host != "darwin-arm64" && host != "linux-x86_64" {
-        Console.print("error: self-host requires darwin-arm64 or linux-x86_64");
+    if host != "darwin-arm64" && host != "linux-x86_64" && host != "linux-arm64" {
+        Console.print("error: self-host requires darwin-arm64, linux-x86_64, or linux-arm64");
         return 1;
     }
-    let exe_mode = if host == "darwin-arm64" { "--exe-arm64" } else { "--exe-x86_64" };
+    let exe_mode = if host == "darwin-arm64" {
+        "--exe-arm64"
+    } else if host == "linux-arm64" {
+        "--exe-linux-arm64"
+    } else {
+        "--exe-x86_64"
+    };
     let pid = sys_pid();
     let mut p_s1 = StrBuf.with_capacity(64); p_s1.push_str("/tmp/ax_sh_s1_"); p_s1.push_u64(pid);
     let mut p_s2 = StrBuf.with_capacity(64); p_s2.push_str("/tmp/ax_sh_s2_"); p_s2.push_u64(pid);
@@ -572,12 +622,16 @@ fn cli_self_host() -> u64
 }
 
 fn is_low_level_flag(flag: str) -> bool {
-    is_mode(flag, "--wasm")
+    is_mode(flag, "--mir")
+        || is_mode(flag, "--wasm")
         || is_mode(flag, "--arm64")
         || is_mode(flag, "--arm64-cert")
         || is_mode(flag, "--asm-arm64")
+        || is_mode(flag, "--asm-linux-arm64")
         || is_mode(flag, "--obj-arm64")
         || is_mode(flag, "--exe-arm64")
+        || is_mode(flag, "--exe-linux-arm64")
+        || is_mode(flag, "--test-exe-linux-arm64")
         || is_mode(flag, "--asm-x86_64")
         || is_mode(flag, "--asm-x86_64-darwin")
         || is_mode(flag, "--obj-x86_64")
@@ -594,7 +648,7 @@ fn is_low_level_flag(flag: str) -> bool {
 }
 
 fn main() -> u64
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, MirFns, MirBlocks, MirInsts, OptNodes, CacheState, Io, Ffi, Out, Console }
 {
     let args = Io.argc();
     let first = Io.arg(1).unwrap_or("");
@@ -990,6 +1044,12 @@ fn main() -> u64
             ai += 1;
         }
         sys_stdout(tool_infer_specs(path, write_m, json_m));
+        Io.exit(0);
+        return 0;
+    }
+    if args >= 3 && is_mode(first, "mir") {
+        let json_m = args >= 4 && is_mode(Io.arg(3).unwrap_or(""), "--json");
+        sys_stdout(tool_mir(Io.arg(2).unwrap_or(""), json_m));
         Io.exit(0);
         return 0;
     }

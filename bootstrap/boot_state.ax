@@ -244,3 +244,46 @@ pub table ObjFixups {
     start: u64,
     len: u64,
 }
+
+// Flat-table Typed SSA MIR (one row per function, basic block, and SSA instruction).
+pub table MirFns {
+    fn_id: u64,
+    first_blk: u64,
+    blk_count: u64,
+    first_inst: u64,
+    inst_count: u64,
+    bce_elided: u64,
+    ovf_elided: u64,
+    div_elided: u64,
+    reg_shared: u64,
+}
+
+pub table MirBlocks {
+    fn_id: u64,
+    first_inst: u64,
+    inst_count: u64,
+    succ_a: u64,
+    succ_b: u64,
+}
+
+// op: 1 Const, 2 LoadSlot, 3 StoreSlot, 4 BinOp, 5 UnOp, 6 VecLen, 7 VecGet, 8 VecSet,
+//     9 Call, 10 Branch, 11 Jump, 12 Ret, 13 TblRead, 14 TblWrite
+pub table MirInsts {
+    op: u64,
+    vty: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    ast_nid: u64,
+    flags: u64,
+}
+
+// Per-AstNode proven optimization metadata (1:1 with AstNodes):
+//   flags bit 1: OPT_NO_BOUNDS (proven 0 <= idx < len)
+//   flags bit 2: OPT_NO_DIV0   (proven divisor != 0, and for i64 not MIN/-1)
+//   flags bit 4: OPT_NO_OVF    (proven checked +/-/* cannot overflow/underflow)
+//   flags bit 8: OPT_CONST_VAL (proven compile-time u64 constant in `cval`)
+pub table OptNodes {
+    flags: u64,
+    cval: u64,
+}

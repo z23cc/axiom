@@ -10,6 +10,7 @@
 # Supported hosts:
 #   - Darwin-arm64 (Apple Silicon): bootstrap/seed/axiomc-darwin-arm64.s + `--exe-arm64`
 #   - Linux-x86_64:                 bootstrap/seed/axiomc-linux-x86_64.s + `--exe-x86_64`
+#   - Linux-aarch64 / Linux-arm64:  bootstrap/seed/axiomc-linux-arm64.s  + `--exe-linux-arm64`
 #
 # Pass `--fast` to verify the full 3-stage bit-for-bit executable fixed point (`second == third`)
 # + `--verify-only` (in an empty PATH!) + `numbers.awk` without running `bootstrap/check.sh`.
@@ -31,8 +32,12 @@ case "$host" in
         seed="bootstrap/seed/axiomc-linux-x86_64.s"
         exe_mode="--exe-x86_64"
         ;;
+    Linux-aarch64|Linux-arm64)
+        seed="bootstrap/seed/axiomc-linux-arm64.s"
+        exe_mode="--exe-linux-arm64"
+        ;;
     *)
-        echo "Supported hosts: Darwin-arm64 (--exe-arm64) and Linux-x86_64 (--exe-x86_64); got $host" >&2
+        echo "Supported hosts: Darwin-arm64, Linux-x86_64, Linux-aarch64; got $host" >&2
         exit 1
         ;;
 esac
