@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to also check against the Rust CLI.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -51,27 +51,6 @@ expect() {
     fi
 }
 
-if [ -n "${AXIOM:-}" ]; then
-    expect 0 'Proven .*begin#' "$AXIOM" check "$tx"
-    for fn in prepare commit rollback settle main; do
-        grep -q "Proven .*$fn#" "$out/log" || { cat "$out/log" >&2; exit 1; }
-    done
-    expect 0 ' => 42$' "$AXIOM" run "$tx"
-    for fn in prepare commit rollback settle; do
-        expect 2 "Proof Failed .*$fn#" "$AXIOM" check "$out/$fn.ax"
-    done
-    expect 2 'AFFINE_MISSING_TAKE' "$AXIOM" check "$out/missing.ax"
-    expect 2 'AFFINE_USE_AFTER_MOVE' "$AXIOM" check "$out/twice.ax"
-    expect 2 'AFFINE_USE_AFTER_MOVE' "$AXIOM" check "$out/read.ax"
-    expect 2 'TYPE_MISMATCH' "$AXIOM" check "$out/early.ax"
-    expect 2 'TYPE_MISMATCH' "$AXIOM" check "$out/late.ax"
-    for name in omitted one_arm one_branch; do
-        expect 2 'LINEAR_UNCONSUMED_STATE' "$AXIOM" check "$out/$name.ax"
-    done
-    for name in no_commit no_rollback; do
-        expect 0 'Proven .*settle#' "$AXIOM" check "$out/$name.ax"
-    done
-fi
 
 # The original main checks rollback returns 50 before returning commit's 42.
 expect 0 'Z3 Formal Verification: PROVEN functions: 6$' "$compiler" --verify-only "$tx"

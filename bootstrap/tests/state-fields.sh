@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to also check against the Rust CLI.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -83,26 +83,6 @@ expect() {
     fi
 }
 
-if [ -n "${AXIOM:-}" ]; then
-    expect 0 'Proven .*release_deal#' "$AXIOM" check "$src"
-    for fn in settle main; do
-        grep -q "Proven .*$fn#" "$out/log" || { cat "$out/log" >&2; exit 1; }
-    done
-    expect 0 ' => 9750$' "$AXIOM" run "$src"
-    expect 1 'a second field' "$AXIOM" check "$out/decl.ax"
-    expect 2 'MISSING_FIELD' "$AXIOM" check "$out/missing.ax"
-    expect 2 'DUPLICATE_FIELD' "$AXIOM" check "$out/duplicate.ax"
-    for name in extra read; do
-        expect 2 'UNKNOWN_FIELD' "$AXIOM" check "$out/$name.ax"
-    done
-    expect 2 'TYPE_MISMATCH' "$AXIOM" check "$out/state.ax"
-    expect 2 'AFFINE_USE_AFTER_MOVE' "$AXIOM" check "$out/twice.ax"
-    expect 2 'call precondition .*settle' "$AXIOM" check "$out/pre.ax"
-    for name in post conservation; do
-        expect 2 'Proof Failed .*release_deal#' "$AXIOM" check "$out/$name.ax"
-    done
-    expect 2 'Proof Failed .*main#' "$AXIOM" check "$out/caller.ax"
-fi
 
 expect 0 'Z3 Formal Verification: PROVEN functions: 3$' "$compiler" --verify-only "$src"
 "$compiler" "$AX_OBJ_MODE" "$src" "$out/escrow.o"
@@ -144,9 +124,6 @@ fn unwrap(take s: T<S>) -> T<Done> ensures |out| { out.n == s.item } {
 }
 fn main() -> u64 { let s = new T.S { item: Some(new P { n: 42 }) }; let d = unwrap(take s); d.n }
 AX
-if [ -n "${AXIOM:-}" ]; then
-    expect 2 'TYPE_MISMATCH' "$AXIOM" check "$out/optional.ax"
-fi
 expect 2 'a state requires one u64 or struct field' "$compiler" --verify-only "$out/optional.ax"
 reject optional 2 'a state requires one u64 or struct field'
 

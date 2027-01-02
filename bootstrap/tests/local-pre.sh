@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -74,18 +74,6 @@ pair branch 'let data = [1, 2, 3]; let mut k: u64 = 1; if flag { k = 3; }' k
 pair same 'let mut data = [1, 2, 3]; data[2] = 3;' 1
 
 invalid='left right past_end empty pop unknown zero length inversion set push branch'
-if [ -n "${AXIOM:-}" ]; then
-    expect 0 'Proven .*first#' "$AXIOM" check "$views"
-    expect 0 'Proven .*ordered_pair#' "$AXIOM" check "$queries"
-    expect 0 '=> 16$' "$AXIOM" run "$views"
-    for name in queries last same; do
-        expect 0 '=> 42$' "$AXIOM" run "$out/$name.ax"
-    done
-    for name in $invalid; do
-        expect 1 'requires violated' "$AXIOM" run "$out/$name.ax"
-    done
-    expect 2 'CONTAINER_ALIAS' "$AXIOM" check "$out/alias.ax"
-fi
 
 link_native() {
     ax_link_bin "$out/$1" "$out/$1.o"

@@ -1,5 +1,5 @@
 #!/bin/sh
-# From the repository root. Set AXIOM to check the same fixtures with the Rust CLI.
+# From the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -73,28 +73,18 @@ fn choose(flag: bool, x: u64) -> $3
 fn main() -> u64 { 0 }
 AX
     status=0
-    if [ "$driver" = rust ]; then
-        output=$("$AXIOM" check "$out/$1.ax" 2>&1) || status=$?
-        case "$2:$status:$output" in
-            proven:0:*'Proven ('*|counterexample:2:*'Proof Failed ('*) return ;;
-            type:2:*'[TYPE_MISMATCH]'*|guard:2:*'[COND_NOT_BOOL]'*) return ;;
-            missing:1:*"expected 'else'"*|missing:2:*'[MISSING_RETURN]'*) return ;;
-        esac
-    else
-        output=$("$compiler" --verify-only "$out/$1.ax" 2>&1) || status=$?
-        case "$2:$status:$output" in
-            proven:0:*'Z3 Formal Verification: PROVEN functions: 1'*) return ;;
-            counterexample:5:*'Proof FAILED (counterexample found)'*) return ;;
-            type:3:*'expected '*'found '*|guard:3:*'expected bool, found u64'*) return ;;
-            missing:[23]:*'[axiomc-self] error:'*) return ;;
-        esac
-    fi
-    printf '%s %s: expected %s, got exit %s\n%s\n' "$driver" "$1" "$2" "$status" "$output" >&2
+    output=$("$compiler" --verify-only "$out/$1.ax" 2>&1) || status=$?
+    case "$2:$status:$output" in
+        proven:0:*'Z3 Formal Verification: PROVEN functions: 1'*) return ;;
+        counterexample:5:*'Proof FAILED (counterexample found)'*) return ;;
+        type:3:*'expected '*'found '*|guard:3:*'expected bool, found u64'*) return ;;
+        missing:[23]:*'[axiomc-self] error:'*) return ;;
+    esac
+    printf '%s: expected %s, got exit %s\n%s\n' "$1" "$2" "$status" "$output" >&2
     exit 1
 }
 
 cases() {
-    driver=$1
     # Keep the implementation independent of the conditional in each contract.
     check precondition proven 'u64
         requires { x == (if flag { 4 } else { 9 }) }
@@ -122,16 +112,10 @@ cases() {
     check missing_contract missing 'u64 ensures |r| { r == (if flag { x }) } { x }'
 }
 
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" run "$out/choices.ax" > "$out/rust"
-    sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
-    diff -u "$out/expected" "$out/reference"
-    cases rust
-fi
 
 "$compiler" "$AX_OBJ_MODE" "$out/choices.ax" "$out/choices.o"
 ax_link_bin "$out/choices" "$out/choices.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 "$out/choices" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
-cases bootstrap
+cases
 echo 'PASS if values'

@@ -113,8 +113,7 @@ sh bootstrap/rebuild-asm.sh
 sh scripts/package-axiomc.sh
 ```
 
-The compiler entry point is `axiomc_self.ax`. The smaller five-file compiler
-starting at `axiomc.ax` is a separate test fixture. A fixed point establishes
+The compiler entry point is `axiomc_self.ax`. A fixed point establishes
 reproducibility for this input.
 
 ## Compiler layout
@@ -123,9 +122,10 @@ Start at `axiomc_self.ax` for argument handling and the order of passes.
 `boot_state` holds the compiler tables and `boot_subset` lists the supported
 language features. The loader, lexer and parser populate the tables.
 `find_item` in `boot_names` uses an O(1) hash table (`Tokens.bucket_head`) to
-resolve declarations. The checker and prover validate them before the LLVM,
-Wasm, ARM64 (`boot_arm64` / `boot_arm64_asm` / `boot_arm64_obj`) or x86_64
-(`boot_x86_64` / `boot_x86_64_asm` / `boot_x86_64_obj`) backend runs.
+resolve declarations. The checker and prover (`boot_prover` + built-in `boot_smt`)
+validate them before the Wasm (`boot_wasm`), ARM64 (`boot_arm64` / `boot_arm64_asm` /
+`boot_arm64_obj`) or x86_64 (`boot_x86_64` / `boot_x86_64_asm` / `boot_x86_64_obj`)
+backend runs. `boot_rt` provides the self-hosted runtime and kernel syscall engine.
 `boot_sys`, `boot_cache`, `boot_tools`, and `boot_lsp` implement the standalone
 OS helpers, SHA-256 content-addressed cache, pure-Axiom dev/AI tools (`check --json`,
 `holes`, `sim`, `fuzz`, `cluster-sim`, `infer-specs`,
@@ -318,8 +318,7 @@ returns 42. The echo server in `examples/reactor/echo.ax` also runs natively.
 The key-value server in `examples/resp_kv/server.ax` compiles unchanged. All
 six functions with contracts in its core are proved, and other calls check
 their preconditions when the program runs. `bootstrap/tests/resp.sh` sends it
-pipelined, split, binary and malformed requests over TCP. With `AXIOM` set, the
-test expects the replies of the server that the Rust compiler builds. A
+pipelined, split, binary and malformed requests over TCP. A
 `StrBuf.as_str()` that is only read by a `Str` function or as the key of a
 `Map<str, u64>` does not copy the text. Use an `arena` around other uses in a
 long loop.
@@ -372,11 +371,10 @@ loop lowers it while it needs the variable, a move leaves none, and after
 alternative paths the smallest one counts. `use_variable` in `boot_checker.ax` is
 the only place that finds a conflict. Types differ in three properties: who may
 give a value away (`check_transfer`), where a value may go (`check_place`) and
-what each path must consume (`must_consume`). `tests/ownership.py` tries every
-kind of owned variable in every place with each pair of uses. The table next to
-it has the verdict and output of the Rust compiler. After a change of the
-model, update it with
-`python3 bootstrap/tests/ownership.py COMPILER --rust AXIOM --write`.
+what each path must consume (`must_consume`). `tests/ownership.py` tries every kind of owned variable in every place with each
+pair of uses. `ownership.txt` records the expected verdict and output digest for
+all 9,514 cases. After a change of the model, update it with
+`python3 bootstrap/tests/ownership.py COMPILER --write`.
 
 The verifier proves contracts on these functions. In `ensures`, a parameter
 name means its final value and `old(..)` its value on entry. Each `v[i] = x`

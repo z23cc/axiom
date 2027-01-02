@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to also check against the Rust CLI.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -257,11 +257,6 @@ ok 1
 TRACE
 
 compare() {
-    if [ -n "${AXIOM:-}" ]; then
-        "$AXIOM" run "$out/$1.ax" > "$out/rust" 2> "$out/rust.log"
-        sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
-        diff -u "$out/$1.expected" "$out/reference"
-    fi
     "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o" > "$out/$1.log"
     name=$1
     ax_link_bin "$out/$1" "$out/$1.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
@@ -289,23 +284,6 @@ AX
         printf '%s: expected exit %s, "%s" and no IR, got exit %s\n' "$1" "$4" "$5" "$status" >&2
         cat "$out/$1.log" >&2
         exit 1
-    fi
-    if [ -n "${AXIOM:-}" ]; then
-        # Rust reports duplicate arms as unreachable but accepts the program.
-        status=0
-        "$AXIOM" check "$out/$1.ax" > "$out/rust" 2>&1 || status=$?
-        if [ "$6" = syntax ]; then
-            [ "$status" -ne 0 ] && grep -Fq 'parse error' "$out/rust" || { cat "$out/rust" >&2; exit 1; }
-            return
-        fi
-        case $6 in
-            accepted|MATCH_UNREACHABLE) expected=0 ;;
-            *) expected=2 ;;
-        esac
-        if [ "$status" -ne "$expected" ] || { [ "$6" != accepted ] && ! grep -Fq "[$6]" "$out/rust"; }; then
-            cat "$out/rust" >&2
-            exit 1
-        fi
     fi
 }
 
@@ -402,7 +380,6 @@ fn f(c: bool) -> u64 {
 fn main() -> u64 { f(true) }
 AX
 "$compiler" --verify-only "$out/fresh.ax" > /dev/null
-[ -z "${AXIOM:-}" ] || "$AXIOM" check "$out/fresh.ax" > /dev/null
 reject bits_of_u64 u64 'U64.from_bits(x)' \
     3 'SIGN_MISMATCH' SIGN_MISMATCH
 

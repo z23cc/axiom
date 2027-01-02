@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to also check against the Rust CLI.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -36,17 +36,6 @@ expect() {
     fi
 }
 
-if [ -n "${AXIOM:-}" ]; then
-    expect 0 'Proven .*admit#' "$AXIOM" check "$ticket"
-    grep -q 'Proven .*main#' "$out/log" || { cat "$out/log" >&2; exit 1; }
-    expect 0 ' => 42$' "$AXIOM" run "$ticket"
-    expect 2 'Proof Failed .*admit#' "$AXIOM" check "$out/changed.ax"
-    expect 2 'AFFINE_MISSING_TAKE' "$AXIOM" check "$out/missing.ax"
-    expect 2 'AFFINE_USE_AFTER_MOVE' "$AXIOM" check "$out/read.ax"
-    expect 2 'AFFINE_USE_AFTER_MOVE' "$AXIOM" check "$out/twice.ax"
-    expect 2 'AFFINE_USE_AFTER_MOVE' "$AXIOM" check "$out/copy.ax"
-    expect 2 'TYPE_MISMATCH' "$AXIOM" check "$out/state.ax"
-fi
 
 expect 0 'Z3 Formal Verification: PROVEN functions: 2$' "$compiler" --verify-only "$ticket"
 "$compiler" "$AX_OBJ_MODE" "$ticket" "$out/ticket.o"

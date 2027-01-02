@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -82,20 +82,6 @@ fn main() -> u64 { 0 }
 AX
 sed 's/r\.state\.left/r.state.right/' "$out/nested.ax" > "$out/wrong_nested.ax"
 
-if [ -n "${AXIOM:-}" ]; then
-    expect 0 'Proven .*main#' "$AXIOM" check "$out/transfer.ax"
-    expect 0 '=> 42$' "$AXIOM" run "$out/transfer.ax"
-    expect 2 'postcondition_violated' "$AXIOM" check "$out/wrong.ax"
-    expect 2 'callee_precondition_violated' "$AXIOM" check "$out/stale.ax"
-    expect 2 'postcondition_violated' "$AXIOM" check "$out/result.ax"
-    expect 2 'u64_overflow' "$AXIOM" check "$out/overflow.ax"
-    expect 2 'unsatisfiable_requires' "$AXIOM" check "$out/impossible.ax"
-    expect 2 '\[TYPE_MISMATCH\]' "$AXIOM" check "$out/argument_type.ax"
-    expect 2 '\[RETURN_TYPE_MISMATCH\]' "$AXIOM" check "$out/return_type.ax"
-    expect 0 'Proven .*get#' "$AXIOM" check "$out/mixed.ax"
-    expect 0 'Proven .*wrap#' "$AXIOM" check "$out/nested.ax"
-    expect 2 'postcondition_violated' "$AXIOM" check "$out/wrong_nested.ax"
-fi
 
 expect 0 'Z3 Formal Verification: PROVEN functions: 2$' "$compiler" --verify-only "$out/transfer.ax"
 expect 0 'Z3 Formal Verification: PROVEN functions: 2$' "$compiler" "$AX_OBJ_MODE" "$out/transfer.ax" "$out/transfer.o"

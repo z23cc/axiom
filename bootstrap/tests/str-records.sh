@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to also check against the Rust CLI.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -69,9 +69,6 @@ expect() {
     fi
 }
 
-if [ -n "${AXIOM:-}" ]; then
-    expect 0 ' => 42$' "$AXIOM" run "$out/replies.ax"
-fi
 expect 0 'PROVEN functions: 1$' "$compiler" "$AX_OBJ_MODE" "$out/replies.ax" "$out/replies.o"
 ax_link_bin "$out/replies" "$out/replies.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 expect 0 '^\[Axiom Stage-1 Native\] 42$' "$out/replies"
@@ -81,9 +78,6 @@ reject() {
 $2
 fn main() -> u64 { 0 }
 AX
-    if [ -n "${AXIOM:-}" ]; then
-        expect "$5" "$6" "$AXIOM" check "$out/$1.ax"
-    fi
     expect "$3" "$4" "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o"
     test ! -e "$out/$1.o"
 }

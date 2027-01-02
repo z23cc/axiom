@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to also check against the Rust CLI.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -68,11 +68,6 @@ cat > "$out/expected" <<'TRACE'
 [Axiom Stage-1 Native] 42
 TRACE
 
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" run "$out/records.ax" > "$out/rust"
-    sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
-    diff -u "$out/expected" "$out/reference"
-fi
 
 "$compiler" "$AX_OBJ_MODE" "$out/records.ax" "$out/records.o"
 ax_link_bin "$out/records" "$out/records.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
@@ -98,17 +93,6 @@ struct Pair { n: u64 }
 $2
 $main
 AX
-    if [ -n "${AXIOM:-}" ]; then
-        status=0
-        "$AXIOM" check "$out/$1.ax" > "$out/rust" 2>&1 || status=$?
-        expected=2
-        if [ "$5" = accepted ]; then expected=0; fi
-        if [ "$status" -ne "$expected" ] || { [ "$5" != accepted ] && ! grep -Fq "[$5]" "$out/rust"; }; then
-            printf '%s: expected Rust %s, got exit %s\n' "$1" "$5" "$status" >&2
-            cat "$out/rust" >&2
-            exit 1
-        fi
-    fi
     reject "$1" "$AX_OBJ_MODE" "$3" "$4"
 }
 
@@ -138,7 +122,6 @@ fn make() -> Pair ensures |r| { r.n == 1 } { new Pair { n: 1 } }
 fn main() -> u64 ensures |r| { r == 1 } { let p = make(); read(p, 1) }
 AX
 "$compiler" --verify-only "$out/contracts.ax"
-if [ -n "${AXIOM:-}" ]; then "$AXIOM" check "$out/contracts.ax" > "$out/log"; fi
 reject_llvm column 'table Rows { p: Pair }' 2 'may not be the type' accepted
 reject_llvm trait_arg 'trait Sink { fn read(self, p: Pair) -> u64; }' 2 'may not be the type' accepted
 reject_llvm trait_ret 'trait Source { fn get(self) -> Pair; }' 2 'may not be the type' accepted
@@ -150,7 +133,6 @@ impl Read for Pair { fn get(self) -> u64 { self.n } }
 fn main() -> u64 { let p = new Pair { n: 7 }; p.get() }
 AX
 "$compiler" --verify-only "$out/trait_impl.ax"
-if [ -n "${AXIOM:-}" ]; then "$AXIOM" check "$out/trait_impl.ax" > "$out/log"; fi
 
 cat > "$out/signature.ax" <<'AX'
 module signature

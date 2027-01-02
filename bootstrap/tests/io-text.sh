@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 # `Io.read_file` and `Io.arg` give None for what is not there and Some("") for an empty one.
 set -eu
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -32,10 +32,6 @@ AX
 "$compiler" "$AX_OBJ_MODE" "$out/show.ax" "$out/show.o" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
 ax_link_bin "$out/show" "$out/show.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 programs="$out/show"
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" build "$out/show.ax" -o "$out/rust" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
-    programs="$programs $out/rust"
-fi
 
 none='false true - 99'
 # shows FIRST LAST [ARGUMENT...] : the lines for the first argument and for the file in the second one
@@ -92,15 +88,6 @@ loads() {
         echo "$3: expected exit $1 and '$2', got exit $status" >&2
         cat "$out/log" >&2
         exit 1
-    fi
-    if [ -n "${AXIOM:-}" ]; then
-        status=0
-        "$AXIOM" check "$out/$3" > "$out/log" 2>&1 || status=$?
-        if { [ "$1" -eq 0 ] && [ "$status" -ne 0 ]; } || { [ "$1" -ne 0 ] && [ "$status" -eq 0 ]; }; then
-            echo "$3: Rust exits with $status" >&2
-            cat "$out/log" >&2
-            exit 1
-        fi
     fi
 }
 : > "$out/blank.ax"

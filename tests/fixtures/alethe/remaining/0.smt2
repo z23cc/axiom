@@ -1,8 +1,0 @@
-(set-logic QF_LIA)
-(declare-const available Int)
-(declare-const requested Int)
-(assert (and (>= available 0) (<= available 18446744073709551615)))
-(assert (and (>= requested 0) (<= requested 18446744073709551615)))
-(assert (<= requested available))
-(assert (not (>= (- available requested) 0)))
-(check-sat)

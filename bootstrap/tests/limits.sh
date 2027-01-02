@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 # The limits of a shift, of an i64 division, of an i64
 # negation, of a calculation of literals, of a byte in a Vec<u8> and of the byte that `find_byte`
 # looks for.
@@ -92,10 +92,6 @@ EOF
 build values
 "$out/values" > "$out/actual"
 sed '$d' "$out/actual" | diff "$out/expected" - >&2
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" run "$out/values.ax" > "$out/actual"
-    sed '$d' "$out/actual" | diff "$out/expected" - >&2
-fi
 
 # fault EXIT MESSAGE RUST BODY : `n` is 64, `b` is 256, `lo` is I64.MIN and `one` is -1, and the
 # compiler does not know it.
@@ -108,13 +104,6 @@ fault() {
         echo "expected exit $1 and '$2', got exit $status: $4" >&2
         cat "$out/log" >&2
         exit 1
-    fi
-    if [ -n "${AXIOM:-}" ]; then
-        if "$AXIOM" run "$out/fault.ax" > "$out/log" 2>&1 || ! grep -Fq "$3" "$out/log"; then
-            echo "expected '$3' from Rust: $4" >&2
-            cat "$out/log" >&2
-            exit 1
-        fi
     fi
 }
 while IFS=: read -r kind body; do
@@ -156,13 +145,6 @@ reject() {
         echo "expected exit $1 and '$2', got exit $status: $4" >&2
         cat "$out/log" >&2
         exit 1
-    fi
-    if [ -n "${AXIOM:-}" ]; then
-        if "$AXIOM" check "$out/bad.ax" > "$out/log" 2>&1 || ! grep -Fq "$3" "$out/log"; then
-            echo "expected '$3' from Rust: $4" >&2
-            cat "$out/log" >&2
-            exit 1
-        fi
     fi
 }
 for count in 64 '(60 + 4)' '(1 << 6)' '(1 | 64)' '(0 - 1)' '(5 - 3 - 3)' 18446744073709551615 '(1 << 63)' \

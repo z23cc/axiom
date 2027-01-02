@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -27,12 +27,6 @@ check() {
 # disprove a contract.
 proved() {
     check "$1" 0 'PROVEN functions: 1' "$2"
-    if [ -n "${AXIOM:-}" ] && ! "$AXIOM" check "$out/$1.ax" > "$out/log" 2>&1 \
-        && ! grep -Fq 'Needs Tier 2 Sim' "$out/log"; then
-        echo "$1: Rust refuses it" >&2
-        cat "$out/log" >&2
-        exit 1
-    fi
 }
 failed() { check "$1" 5 'Proof FAILED' "$2"; }
 

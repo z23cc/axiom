@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -230,19 +230,6 @@ for name in scalar indexed fields fields_bad; do
 done
 
 # Rust also proves the facts, but only `infer-specs` adds them to a loop with a measure.
-if [ -n "${AXIOM:-}" ]; then
-    mkdir "$out/rust"
-    cp "$out"/*.ax "$out/rust/"
-    for name in search index_lookup vector_scans; do
-        "$AXIOM" infer-specs "$out/rust/$name.ax" --write > "$out/log"
-        expect 0 'Proven (SMT_T1)' "$AXIOM" check "$out/rust/$name.ax"
-    done
-    for name in scalar indexed fields; do
-        "$AXIOM" run "$out/rust/$name.ax" > "$out/log"
-        sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/log" > "$out/actual"
-        diff -u "$out/$name.expected" "$out/actual"
-    done
-fi
 
 # Each variant breaks one fact of a program with a proof. The edit must change the text.
 refute() {
@@ -254,17 +241,6 @@ refute() {
     fi
     expect 5 "$4" "$compiler" "$AX_OBJ_MODE" "$out/$name.ax" "$out/$name.o"
     test ! -e "$out/$name.o"
-    if [ -n "${AXIOM:-}" ]; then
-        cp "$out/$name.ax" "$out/rust/$name.ax"
-        "$AXIOM" infer-specs "$out/rust/$name.ax" --write > "$out/log" 2>&1 || true
-        status=0
-        "$AXIOM" check "$out/rust/$name.ax" > "$out/log" 2>&1 || status=$?
-        if [ "$status" -ne 2 ]; then
-            printf '%s: expected Rust to exit with 2, got %s\n' "$name" "$status" >&2
-            cat "$out/log" >&2
-            exit 1
-        fi
-    fi
 }
 
 {
@@ -340,15 +316,6 @@ reject() {
     expect "$3" "$4" "$compiler" --verify-only "$out/$name.ax"
     expect "$3" "$4" "$compiler" "$AX_OBJ_MODE" "$out/$name.ax" "$out/$name.o"
     test ! -e "$out/$name.o"
-    if [ -n "${AXIOM:-}" ]; then
-        status=0
-        "$AXIOM" check "$out/$name.ax" > "$out/log" 2>&1 || status=$?
-        if [ "$status" -ne "$5" ]; then
-            printf '%s: expected Rust to exit with %s, got %s\n' "$name" "$5" "$status" >&2
-            cat "$out/log" >&2
-            exit 1
-        fi
-    fi
 }
 
 reject number_overflow 'fn bad(n: u64, x: u64) -> u64 { let mut lo: u64 = 0; let mut hi = n; while lo < hi decreases { hi - lo } { let mid = (lo + hi) / 2; if mid < x { lo = mid + 1; } else { hi = mid; } } lo }' \

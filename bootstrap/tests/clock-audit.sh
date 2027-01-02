@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -57,9 +57,6 @@ expect() {
 
 reject() {
     printf 'module demo\n%s\n' "$5" > "$out/$1.ax"
-    if [ -n "${AXIOM:-}" ]; then
-        expect 2 "$4" "$AXIOM" check "$out/$1.ax"
-    fi
     expect "$2" "$3" "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o"
     if [ -e "$out/$1.o" ]; then
         echo "$1: unexpected output after rejection" >&2
@@ -70,13 +67,6 @@ reject() {
     fi
 }
 
-if [ -n "${AXIOM:-}" ]; then
-    expect 0 'Tier 0 Safety .*PASSED' "$AXIOM" check "$out/demo.ax"
-    expect 0 'audit_entries=3\] => 3$' "$AXIOM" run "$out/demo.ax"
-    # The interpreter uses its own clock. Compare only the deterministic trace.
-    sed '1d; $s/^.* => /[Axiom Stage-1 Native] /' "$out/log" > "$out/rust"
-    diff -u "$out/expected" "$out/rust"
-fi
 
 "$compiler" "$AX_ASM_MODE" "$out/demo.ax" "$out/demo.s"
 "$compiler" "$AX_OBJ_MODE" "$out/demo.ax" "$out/demo.o"

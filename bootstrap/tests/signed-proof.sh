@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -69,26 +69,6 @@ fixture mixed_cmp 'x: i64, y: u64' 'requires { y == 0, x < y } ensures |r| { r <
 overflows='add_max sub_min add_min sub_max post_overflow'
 supported='mul div rem negate'
 mixed='mixed_add mixed_cmp'
-if [ -n "${AXIOM:-}" ]; then
-    expect 0 'Proven .*main#' "$AXIOM" check "$out/steps.ax"
-    grep -Eq 'Proven .*increment#' "$out/log"
-    grep -Eq 'Proven .*decrement#' "$out/log"
-    expect 0 '=> 42$' "$AXIOM" run "$out/steps.ax"
-    for name in call_max call_min; do
-        expect 2 'callee_precondition_violated' "$AXIOM" check "$out/$name.ax"
-    done
-    for name in $overflows; do
-        expect 2 'i64_overflow' "$AXIOM" check "$out/$name.ax"
-    done
-    expect 2 'postcondition_violated' "$AXIOM" check "$out/negative.ax"
-    expect 2 'unsatisfiable_requires' "$AXIOM" check "$out/impossible.ax"
-    for name in $supported; do
-        expect 0 'Proven .*step#' "$AXIOM" check "$out/$name.ax"
-    done
-    for name in $mixed; do
-        expect 2 'SIGN_MISMATCH' "$AXIOM" check "$out/$name.ax"
-    done
-fi
 
 proven='Z3 Formal Verification: PROVEN functions: 3$'
 expect 0 "$proven" "$compiler" --verify-only "$out/steps.ax"

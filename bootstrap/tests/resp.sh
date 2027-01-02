@@ -1,6 +1,5 @@
 #!/bin/sh
 # Run from the repository root. Serves real loopback clients with examples/resp_kv/server.ax.
-# Set AXIOM to send the same bytes to the server that the Rust CLI builds.
 set -eu
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     echo 'Usage: sh bootstrap/tests/resp.sh ABS_COMPILER' >&2
@@ -40,7 +39,6 @@ core() {
     fi
     if cmp -s "$out/$1.ax" "$out/$1.good"; then echo "$1: nothing changed by $2" >&2; exit 1; fi
     expect 5 "Proof FAILED .*\`$1\`" "$compiler" --verify-only "$out/$1.ax"
-    if [ -n "${AXIOM:-}" ]; then expect 2 'Proof Failed|violated|overflow' "$AXIOM" check "$out/$1.ax"; fi
 }
 for name in payload_fits append_digit append_negative_digit block_size; do
     core "$name" ''
@@ -69,10 +67,8 @@ product() {
         "$2" "$3" "$4" > "$out/product.ax"
     if [ "$1" = good ]; then
         expect 0 'PROVEN functions: 1$' "$compiler" --verify-only "$out/product.ax"
-        if [ -n "${AXIOM:-}" ]; then expect 0 'Proven' "$AXIOM" check "$out/product.ax"; fi
     else
         expect 5 'Proof FAILED|UNPROVEN' "$compiler" --verify-only "$out/product.ax"
-        if [ -n "${AXIOM:-}" ]; then expect 2 'overflow|violated' "$AXIOM" check "$out/product.ax"; fi
     fi
 }
 product good 'x >= -4611686018427387904, x <= 4611686018427387903' 'r == x + x' 'x * 2'
@@ -141,11 +137,6 @@ true 5 114
 [Axiom Stage-1 Native] 1
 TRACE
 diff -u "$out/expected" "$out/actual"
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" build "$out/keys.ax" --target native --no-cache -o "$out/rust" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
-    "$out/rust" | sed '$s/^\[Axiom Native\]/[Axiom Stage-1 Native]/' > "$out/reference"
-    diff -u "$out/expected" "$out/reference"
-fi
 
 # Nothing proves the loops of a test, so a wrong measure there must not pass.
 cat > "$out/measure.ax" <<'AX'
@@ -160,13 +151,8 @@ for loop in 'for i in 0..2' 'while true'; do
     printf 'module again\nimport std_bytes;\nfn main() -> u64 { let mut b = Bytes.new(); %s { let t = b.into_utf8(); } 0 }\n' \
         "$loop" > "$out/again.ax"
     expect 3 'still uses' "$compiler" --verify-only "$out/again.ax"
-    if [ -n "${AXIOM:-}" ]; then expect 2 'AFFINE_USE_AFTER_MOVE' "$AXIOM" check "$out/again.ax"; fi
 done
 
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" build examples/resp_kv/server.ax --target native --no-cache -o "$out/rust" > "$out/log" 2>&1 ||
-        { cat "$out/log" >&2; exit 1; }
-fi
 
 cat > "$out/drive.py" <<'PY'
 import os
@@ -396,6 +382,5 @@ if len(served) != 1:
     sys.exit(f"the servers counted other numbers of commands: {served}")
 PY
 set -- "$out/server"
-if [ -n "${AXIOM:-}" ]; then set -- "$@" "$out/rust"; fi
 python3 "$out/drive.py" "$@"
 echo 'PASS RESP server over loopback TCP, its contracts and i64 products'

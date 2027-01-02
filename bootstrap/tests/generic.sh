@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to also check against the Rust CLI.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -49,11 +49,6 @@ cat > "$out/expected" <<'TRACE'
 [Axiom Stage-1 Native] 42
 TRACE
 
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" run "$out/reuse.ax" > "$out/rust"
-    sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
-    diff -u "$out/expected" "$out/reference"
-fi
 
 "$compiler" "$AX_ASM_MODE" "$out/reuse.ax" "$out/reuse.s"
 "$compiler" "$AX_OBJ_MODE" "$out/reuse.ax" "$out/reuse.o"
@@ -88,19 +83,6 @@ diff -u "$out/expected" "$out/actual"
 
 reject() {
     printf 'module %s\n%s\n' "$1" "$5" > "$out/$1.ax"
-    if [ -n "${AXIOM:-}" ]; then
-        status=0
-        "$AXIOM" check "$out/$1.ax" > "$out/rust" 2>&1 || status=$?
-        case $4 in
-            accepted) expected=0 ;;
-            *) expected=2 ;;
-        esac
-        if [ "$status" -ne "$expected" ] || { [ "$4" != accepted ] && ! grep -Fq "[$4]" "$out/rust"; }; then
-            printf '%s: expected Rust %s, got exit %s\n' "$1" "$4" "$status" >&2
-            cat "$out/rust" >&2
-            exit 1
-        fi
-    fi
     status=0
     "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o" > "$out/log" 2>&1 || status=$?
     if [ "$status" -ne "$2" ] || [ -e "$out/$1.o" ] || ! grep -Fq "$3" "$out/log"; then

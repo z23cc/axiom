@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -90,11 +90,6 @@ hello bad
 [Axiom Stage-1 Native] 42
 TRACE
 
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" run "$out/json.ax" > "$out/rust"
-    sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
-    diff -u "$out/expected" "$out/reference"
-fi
 "$compiler" --verify-only "$out/json.ax"
 "$compiler" "$AX_OBJ_MODE" "$out/json.ax" "$out/json.o"
 ax_link_bin "$out/json" "$out/json.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
@@ -123,13 +118,6 @@ enum Other { Missing, Invalid }
 $2
 fn main() -> u64 { 0 }
 AX
-    if [ -n "${AXIOM:-}" ]; then
-        if [ "$5" = accepted ]; then
-            expect 0 'Tier 0 Safety' "$AXIOM" check "$out/$1.ax"
-        else
-            expect 2 "[$5]" "$AXIOM" check "$out/$1.ax"
-        fi
-    fi
     expect "$3" "$4" "$compiler" --verify-only "$out/$1.ax"
     expect "$3" "$4" "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/rejected"
 }

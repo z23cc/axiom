@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -208,13 +208,6 @@ build resources "$out/host.o"
 grep -Fxq 'live 3' "$out/actual-O2" || { cat "$out/actual-O2" >&2; exit 1; }
 test "$(grep -c '^close ' "$out/actual-O2")" -eq "$(grep -c '^drop ' "$out/actual-O2" | awk '{ print $1 + 1 }')"
 
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" build "$out/resources.ax" --target native --no-cache --link-object "$out/host.o" -o "$out/rust" > "$out/log" 2>&1 ||
-        { cat "$out/log" >&2; exit 1; }
-    "$out/rust" > "$out/rust.out"
-    sed '$s/^\[Axiom Native\]/[Axiom Stage-1 Native]/' "$out/rust.out" > "$out/reference"
-    diff -u "$out/reference" "$out/actual-O2"
-fi
 
 # The library's own declarations: a JsonDoc needs no effect to open, read or release.
 cat > "$out/document.ax" <<'AX'
@@ -233,10 +226,6 @@ build document runtime/ax_json.c
 "$out/document" > "$out/actual"
 printf '%s\n' 'true false true false ada' '[Axiom Stage-1 Native] 42' > "$out/expected"
 diff -u "$out/expected" "$out/actual"
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" run "$out/document.ax" | sed '$s/^.* => /[Axiom Stage-1 Native] /' > "$out/reference"
-    diff -u "$out/expected" "$out/reference"
-fi
 
 # Handlers run on the threads of a server, after the scope of its router has ended.
 cat > "$out/web.ax" <<'AX'
@@ -287,11 +276,6 @@ build web runtime/ax_net.c runtime/ax_hal.c
     printf '%s\n' 'a:b true' 'closed 0' '[Axiom Stage-1 Native] 7'
 } > "$out/expected"
 diff -u "$out/expected" "$out/actual"
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" build "$out/web.ax" --target native --no-cache -o "$out/rust" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
-    "$out/rust" 2> /dev/null | sed '$s/^\[Axiom Native\]/[Axiom Stage-1 Native]/' > "$out/reference"
-    diff -u "$out/expected" "$out/reference"
-fi
 
 "$compiler" "$AX_OBJ_MODE" examples/ledger/native.ax "$out/native.o" > "$out/log" || { cat "$out/log" >&2; exit 1; }
 build native runtime/ax_net.c runtime/ax_hal.c
@@ -324,15 +308,6 @@ reject() {
 $2
 fn main() -> u64 { 0 }
 AX
-    if [ -n "${AXIOM:-}" ]; then
-        if [ "$5" = - ]; then
-            expect 0 '' "$AXIOM" check "$out/$1.ax"
-        elif [ "$5" = proof ]; then
-            expect 2 'Proof Failed' "$AXIOM" check "$out/$1.ax"
-        else
-            expect 2 "[$5]" "$AXIOM" check "$out/$1.ax"
-        fi
-    fi
     expect "$3" "$4" "$compiler" --verify-only "$out/$1.ax"
     expect "$3" "$4" "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o"
     test ! -e "$out/$1.o"

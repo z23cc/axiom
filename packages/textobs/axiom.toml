@@ -1,7 +1,0 @@
-[package]
-name = "textobs"
-version = "0.1.0"
-entry = "src/textobs.ax"
-
-[capabilities]
-allow = ["Ffi"]

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -648,11 +648,6 @@ for name in kv owners bytes; do
     ASAN_OPTIONS=detect_leaks=0 "$out/checked" > "$out/$name.checked"
     cmp "$out/$name.actual" "$out/$name.checked"
     grep -Fqx '[Axiom Stage-1 Native] 42' "$out/$name.actual"
-    if [ -n "${AXIOM:-}" ]; then
-        "$AXIOM" run "$out/$name.ax" > "$out/rust"
-        sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
-        diff -a -u "$out/reference" "$out/$name.actual"
-    fi
 done
 # Without Rust, check a few lines.
 grep -Fqx 'true 3568 110' "$out/kv.actual"
@@ -666,10 +661,6 @@ reject() {
     if [ "$status" -ne "$3" ] || [ -e "$out/$1.o" ] || ! grep -Fq "$4" "$out/log"; then
         echo "$1: expected exit $3, '$4' and no IR, got exit $status" >&2
         cat "$out/log" >&2
-        exit 1
-    fi
-    if [ -n "${AXIOM:-}" ] && [ "${5:-}" = both ] && "$AXIOM" check "$out/$1.ax" > "$out/log" 2>&1; then
-        echo "$1: Rust accepts this program" >&2
         exit 1
     fi
 }

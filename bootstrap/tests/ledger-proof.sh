@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -36,13 +36,6 @@ prove() {
     fi
 }
 
-if [ -n "${AXIOM:-}" ]; then
-    expect 0 'Proven .*replay#' "$AXIOM" check "$example/replay.ax"
-    for fn in debit credit apply; do
-        grep -q "Proven .*ledger__${fn}#" "$out/log" || { cat "$out/log" >&2; exit 1; }
-    done
-    expect 0 ' => 42$' "$AXIOM" run "$example/replay.ax"
-fi
 
 prove 3 --verify-only "$example/ledger.ax"
 prove 4 --verify-only "$example/replay.ax"
@@ -57,9 +50,6 @@ reject() {
     mkdir "$dir"
     cp "$example/ledger.ax" "$example/replay.ax" "$dir/"
     sed "$3" "$example/$2.ax" > "$dir/$2.ax"
-    if [ -n "${AXIOM:-}" ]; then
-        expect 2 "${4:-postcondition_violated}" "$AXIOM" check "$dir/replay.ax"
-    fi
     case $2 in
         ledger) fn=apply ;;
         replay) fn=replay ;;

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -170,17 +170,6 @@ module scalar
 fn main() -> u64 { while false { $jump; } 0 }
 AX
 
-    if [ -n "${AXIOM:-}" ]; then
-        case $jump in
-            break) code=BREAK_OUTSIDE_LOOP ;;
-            continue) code=CONTINUE_OUTSIDE_LOOP ;;
-        esac
-        expect 2 "[$code]" "$AXIOM" check "$out/outside.ax"
-        expect 1 "expected ';'" "$AXIOM" check "$out/missing.ax"
-        expect 0 'Tier 0 Safety' "$AXIOM" check "$out/dead.ax"
-        expect 2 'Needs Tier 2 Sim' "$AXIOM" check "$out/proof.ax"
-        expect 0 'Tier 0 Safety' "$AXIOM" check "$out/scalar.ax"
-    fi
     expect 3 "\`$jump\` outside of a loop" "$compiler" "$AX_OBJ_MODE" "$out/outside.ax" "$out/rejected"
     expect 2 "expected \`;\`" "$compiler" "$AX_OBJ_MODE" "$out/missing.ax" "$out/rejected"
     expect 3 'no path reaches' "$compiler" "$AX_OBJ_MODE" "$out/dead.ax" "$out/rejected"
@@ -193,12 +182,6 @@ AX
     done
 done
 
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" run "$out/loops.ax" > "$out/rust"
-    sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
-    sed '/^[+-] /d' "$out/expected" > "$out/results"
-    diff -u "$out/results" "$out/reference"
-fi
 
 "$compiler" "$AX_ASM_MODE" "$out/loops.ax" "$out/loops.s"
 ax_trace_asm "$out/loops.s" "$out/traced.s" '(vec_(new|drop)|arena_(enter|exit))'

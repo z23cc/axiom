@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to also check against the Rust CLI.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -71,11 +71,6 @@ cat > "$out/expected" <<'TRACE'
 [Axiom Stage-1 Native] 42
 TRACE
 
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" run "$out/transfers.ax" > "$out/rust"
-    sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
-    diff -u "$out/expected" "$out/reference"
-fi
 
 "$compiler" "$AX_OBJ_MODE" "$out/transfers.ax" "$out/transfers.o"
 ax_link_bin "$out/transfers" "$out/transfers.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
@@ -101,19 +96,6 @@ struct Other { amount: u64 }
 $2
 fn main() -> u64 { 0 }
 AX
-    if [ -n "${AXIOM:-}" ]; then
-        status=0
-        "$AXIOM" check "$out/$1.ax" > "$out/rust" 2>&1 || status=$?
-        case $5 in
-            accepted|MATCH_UNREACHABLE) expected=0 ;;
-            *) expected=2 ;;
-        esac
-        if [ "$status" -ne "$expected" ] || { [ "$5" != accepted ] && ! grep -Fq "[$5]" "$out/rust"; }; then
-            printf '%s: expected Rust %s, got exit %s\n' "$1" "$5" "$status" >&2
-            cat "$out/rust" >&2
-            exit 1
-        fi
-    fi
     reject "$1" "$AX_OBJ_MODE" "$3" "$4"
 }
 
@@ -161,10 +143,6 @@ expect() {
     fi
 }
 
-if [ -n "${AXIOM:-}" ]; then
-    expect 0 'Proven .*amount#' "$AXIOM" check "$out/contract.ax"
-    expect 2 'postcondition_violated' "$AXIOM" check "$out/wrong_none.ax"
-fi
 expect 0 'Z3 Formal Verification: PROVEN functions: 1$' "$compiler" --verify-only "$out/contract.ax"
 expect 0 'Z3 Formal Verification: PROVEN functions: 1$' "$compiler" "$AX_OBJ_MODE" "$out/contract.ax" "$out/contract.o"
 failure="Proof FAILED .*counterexample found.*\`amount\`"

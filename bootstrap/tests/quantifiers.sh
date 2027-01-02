@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -134,23 +134,6 @@ fn f(v: Vec<u64>) -> bool
 fn main() -> u64 { 0 }
 AX
 
-if [ -n "${AXIOM:-}" ]; then
-    expect 0 '=> 42$' "$AXIOM" run "$queries"
-    expect 0 'Proven .*member#' "$AXIOM" check "$out/contracts.ax"
-    expect 0 'Proven .*single#' "$AXIOM" check "$out/domains.ax"
-    expect 0 '=> 42$' "$AXIOM" run "$out/boundaries.ax"
-    expect 1 'out of bounds' "$AXIOM" run "$out/bounds.ax"
-    expect 1 'requires violated' "$AXIOM" run "$out/inversion.ax"
-    expect 2 'unsatisfiable_requires' "$AXIOM" check "$out/impossible.ax"
-    expect 2 'postcondition_violated' "$AXIOM" check "$out/wrong.ax"
-    # Rust leaves both safety obligations for simulation.
-    for name in unsafe_entry overflow; do
-        expect 2 'Needs Tier 2 Sim .*f#' "$AXIOM" check "$out/$name.ax"
-    done
-    for name in bad_all bad_any; do
-        expect 2 '\[TYPE_MISMATCH\].*returns bool' "$AXIOM" check "$out/$name.ax"
-    done
-fi
 
 expect 0 'PROVEN functions: 4$' "$compiler" --verify-only "$out/contracts.ax"
 expect 0 'PROVEN functions: 2$' "$compiler" --verify-only "$out/domains.ax"

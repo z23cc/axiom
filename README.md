@@ -59,11 +59,11 @@ fn main() -> u64 {
 
 ## Repository Layout
 
-- [`bootstrap/`](bootstrap/) — Pure-Axiom self-hosted compiler (`axiomc_self.ax`, 23 modules), direct ARM64/x86_64 assembly & `.o` emitters, pure-assembly Stage-0 seeds (`bootstrap/seed/`), and 65+ standalone compiler test suites (`bootstrap/tests/`).
+- [`bootstrap/`](bootstrap/) — Pure-Axiom self-hosted compiler (`axiomc_self.ax`, 24 modules), direct ARM64/x86_64 executable & `.o` emitters, pure-Axiom runtime (`boot_rt.ax`), built-in SMT solver (`boot_smt.ax`), pure-assembly Stage-0 seeds (`bootstrap/seed/`), and 65+ standalone compiler test suites (`bootstrap/tests/`).
 - [`stdlib/`](stdlib/) — 14 standard library modules (`std_bytes`, `std_codec`, `std_collections`, `std_compact`, `std_ffi`, `std_gguf`, `std_http`, `std_json`, `std_json_value`, `std_kv`, `std_math`, `std_result`, `std_tokenizer`, `std_tuple`).
-- [`runtime/`](runtime/) — Lightweight C runtime (`axiom_core.c`, `ax_bytes_hw.c`, `ax_tensor.c`, networking/HAL).
+- [`runtime/`](runtime/) — Lightweight C user-program runtime (`axiom_core.c`, `ax_bytes_hw.c`, `ax_tensor.c`, `ax_net.c`, `ax_hal.c`, `ax_json.c`) plus the ~110-line portable POSIX shim (`ax_sys_shim.c`).
 - [`examples/`](examples/) — Verified showcases including the [Axiom Ledger](examples/ledger/README.md), [Typestate](examples/typestate/README.md), and [RESP KV server](examples/resp_kv/).
-- [`packages/`](packages/) — Native integration packages (SQLite, PostgreSQL, Redis, HTTPS, OS I/O, processes, temporal, reactor).
+- [`packages/`](packages/) — Native C FFI & runtime integration packages (`reactor`, `reactor_tls`, `osio`, `proc`, `temporal`, `https`, `postgres`, `sqlite`, `redis`).
 - [`docs/`](docs/) — Language specification, agent primer, reference guides, and verification guides.
 
 [Language Design](docs/DESIGN.md) · [Self-Hosting Guide](bootstrap/README.md) · [Release Notes](CHANGELOG.md) · [MIT License](LICENSE)

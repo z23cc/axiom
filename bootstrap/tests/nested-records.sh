@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to also check against the Rust CLI.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -91,14 +91,6 @@ reject_cycle() {
     fi
 }
 
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" run "$out/nested.ax" > "$out/rust"
-    sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
-    diff -u "$out/expected" "$out/reference"
-    for name in direct indirect; do
-        reject_cycle "$name" 2 '[RECURSIVE_STRUCT]' "$AXIOM" check "$out/$name.ax"
-    done
-fi
 
 "$compiler" "$AX_OBJ_MODE" "$out/nested.ax" "$out/nested.o"
 ax_link_bin "$out/nested" "$out/nested.o" runtime/axiom_core.c runtime/ax_bytes_hw.c

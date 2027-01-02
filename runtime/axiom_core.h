@@ -125,7 +125,7 @@ static inline int ax_share_last(uint32_t* shares) {
     __atomic_store_n(shares, 0, __ATOMIC_RELAXED);
     return 1;
 }
-// Stops the program. The numbers are those of `Fault` in src/backend/integer.rs and of ax_table.c.
+// Stops the program with a runtime fault code (overflow, division by zero, bounds, etc.).
 _Noreturn void axiom_fault(int fault);
 
 typedef void (*axiom_par_chunk_fn)(uint64_t lo, uint64_t hi, void* ctx);

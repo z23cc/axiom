@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -92,11 +92,6 @@ expect() {
     fi
 }
 
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" run "$out/builder.ax" > "$out/rust"
-    sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
-    diff -u "$out/expected" "$out/reference"
-fi
 
 expect 0 'VERIFY OK' "$compiler" --verify-only "$out/builder.ax"
 "$compiler" "$AX_OBJ_MODE" "$out/builder.ax" "$out/builder.o"
@@ -109,9 +104,6 @@ reject() {
 $2
 fn main() -> u64 { 0 }
 AX
-    if [ -n "${AXIOM:-}" ]; then
-        expect "$5" "$6" "$AXIOM" check "$out/$1.ax"
-    fi
     expect "$3" "$4" "$compiler" --verify-only "$out/$1.ax"
     expect "$3" "$4" "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o"
     test ! -e "$out/$1.o"

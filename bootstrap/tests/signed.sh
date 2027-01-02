@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to also check the stage-0 interpreter.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -65,11 +65,6 @@ true true false false
 [Axiom Stage-1 Native] -7
 TRACE
 
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" run "$work/signed.ax" > "$work/rust"
-    sed '$s/^.* => /[Axiom Stage-1 Native] /' "$work/rust" > "$work/reference"
-    diff -u "$work/expected" "$work/reference"
-fi
 
 build() {
     "$compiler" "$AX_OBJ_MODE" "$work/$1.ax" "$work/$1.o"
@@ -95,9 +90,6 @@ expect_error() {
 
 fault() {
     printf 'module %s\nfn main() -> i64 { let x: i64 = %s; x %s }\n' "$1" "$2" "$3" > "$work/$1.ax"
-    if [ -n "${AXIOM:-}" ]; then
-        expect_error 1 "$4" "$AXIOM" run "$work/$1.ax"
-    fi
     build "$1"
     expect_error 101 "Axiom Panic.*$5" "$work/$1"
 }
@@ -122,9 +114,6 @@ reject() {
 
 bad_value() {
     printf 'module %s\nfn main() -> i64 { let x: i64 = %s; x }\n' "$1" "$2" > "$work/$1.ax"
-    if [ -n "${AXIOM:-}" ]; then
-        expect_error 2 'TYPE_MISMATCH' "$AXIOM" check "$work/$1.ax"
-    fi
     reject "$1" 3 'i64' "$AX_OBJ_MODE"
 }
 

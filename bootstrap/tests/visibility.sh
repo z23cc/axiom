@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM for the Rust reference checks.
+# Run from the repository root.
 set -eu
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     echo 'Usage: sh bootstrap/tests/visibility.sh ABS_COMPILER' >&2
@@ -59,10 +59,6 @@ pub fn main() -> u64 {
 }
 AX
 
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" run "$out/demo.ax" > "$out/rust"
-    grep -q ' => 42$' "$out/rust"
-fi
 "$compiler" "$AX_OBJ_MODE" "$out/demo.ax" "$out/demo.o"
 ax_link_bin "$out/demo" "$out/demo.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
 "$out/demo" > "$out/actual"
@@ -70,15 +66,6 @@ grep -Fqx '[Axiom Stage-1 Native] 42' "$out/actual"
 
 reject() {
     printf 'module demo\nimport store;\n%s\n' "$2" > "$out/demo.ax"
-    if [ -n "${AXIOM:-}" ]; then
-        status=0
-        "$AXIOM" check "$out/demo.ax" > "$out/log" 2>&1 || status=$?
-        if [ "$status" -ne 2 ] || ! grep -Fq "[$3]" "$out/log"; then
-            echo "$1: expected Rust $3, got exit $status" >&2
-            cat "$out/log" >&2
-            exit 1
-        fi
-    fi
     status=0
     "$compiler" "$AX_OBJ_MODE" "$out/demo.ax" "$out/rejected.o" > "$out/log" 2>&1 || status=$?
     if [ "$status" -ne "$4" ] || [ -e "$out/rejected.o" ] || ! grep -Fq "$5" "$out/log"; then
@@ -121,14 +108,6 @@ exports() {
         exit 1
     fi
     # Stage-0 knows no methods of a u64.
-    if [ -n "${AXIOM:-}" ] && [ "$name" != Z ]; then
-        status=0
-        "$AXIOM" check "$out/use.ax" > "$out/log" 2>&1 || status=$?
-        if [ "$((status > 0))" -ne "$4" ]; then
-            echo "$1 $2: Rust has exit $status" >&2
-            exit 1
-        fi
-    fi
 }
 while IFS='|' read -r item name use; do
     exports pub "$item" "$use" 0 OK

@@ -4,17 +4,15 @@
 Each case is a small function with one owned variable X. In the first group a call
 holds X while one of its arguments uses X again. In the second group a use of X
 in some place comes before another use. `ownership.txt` has a line for each variable
-and place, with one word for each case in the order of `cases`: `-` if Rust refuses
-it, `.` if only the bootstrap compiler refuses it, or else a digest of what it prints.
+and place, with one word for each case in the order of `cases`: `-` or `.` if the
+compiler refuses it, or else a digest of what it prints.
 
-    ownership.py COMPILER              compare the bootstrap compiler with the file
-    ownership.py COMPILER --rust AXIOM also compare the Rust compiler with the file
-    ownership.py COMPILER --rust AXIOM --write
-    ownership.py COMPILER --rust AXIOM --all    every pair of uses, not in the file
+    ownership.py COMPILER          compare the self-hosted compiler with the file
+    ownership.py COMPILER --write  regenerate ownership.txt
+    ownership.py COMPILER --all    every pair of uses, not in the file
 
-A case that Rust refuses must never pass. The functions that both accept run with
-every argument. They must print what Rust prints, and release each vector and
-resource once.
+Every accepted function runs with every argument and must release each vector
+and resource once.
 """
 
 import argparse
@@ -459,15 +457,9 @@ class Runner:
         mine = "+" if code == 0 else "-"
         if (code == 0) != output.exists() or code not in (0, 2, 3):
             raise SystemExit(f"{case.name}: exit {code}\n{out}")
-        rust = None
-        if self.options.rust:
-            code, text = call(self.options.rust, "check", source)
-            rust = "+" if code == 0 else "-"
-            if code and "✗" not in text:
-                raise SystemExit(f"{case.name}: Rust says\n{text}\n{source.read_text()}")
-            self.reasons[number] = (out.strip().split("\n")[0], " ".join(re.findall(r"✗ (.*)", text))[:160])
+        self.reasons[number] = out.strip().split("\n")[0]
         output.unlink(missing_ok=True)
-        return rust, mine
+        return mine
 
     def run(self, family, numbered):
         """The printed lines of the cases, which all belong to one family."""
@@ -497,11 +489,7 @@ class Runner:
         if code:
             raise SystemExit(out)
         code, mine = call(binary, timeout=120)
-        rust = None
-        if self.options.rust:
-            _, text = call(self.options.rust, "run", source, timeout=300)
-            rust = [line for line in text.split("\n") if re.match(r"drop |\d+ \d", line)]
-        return [line for line in mine.split("\n") if line and "Native" not in line], rust, code
+        return [line for line in mine.split("\n") if line and "Native" not in line], code
 
     def build(self):
         self.obj_mode = "--obj-arm64" if sys.platform == "darwin" else "--obj-x86_64"
@@ -548,10 +536,8 @@ def split(lines, numbers):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("compiler", type=Path)
-    parser.add_argument("--rust", type=Path)
     parser.add_argument("--write", action="store_true")
     parser.add_argument("--show", help="print the program of each case whose name contains this")
-    parser.add_argument("--strict", action="store_true", help="list what only the bootstrap compiler refuses")
     parser.add_argument("--all", action="store_true")
     options = parser.parse_args()
     everything = list(enumerate(cases(options.all)))
@@ -574,52 +560,45 @@ def main():
         runner = Runner(options, folder)
         runner.reasons = {}
         runner.build()
-        # A family that either compiler refuses as a whole would hide all of its cases.
+        # A family that the compiler refuses as a whole would hide all of its cases.
         for index, (family, _, _, _) in enumerate(ORIGINS.values()):
             source = runner.path(f"f{index}.ax", f"module own\n{COMMON}{family[0]}\nfn main() -> u64 {{ 0 }}")
-            for command in [(options.compiler, "--verify-only")] + ([(options.rust, "check")] if options.rust else []):
-                code, out = call(*command, source)
-                if code:
-                    raise SystemExit(out)
+            code, out = call(options.compiler, "--verify-only", source)
+            if code:
+                raise SystemExit(out)
         # The accepted cases of the table are compiled together below.
-        single = [x for x in everything if options.rust or table[x[0]] in "-."]
+        single = [x for x in everything if not compared or table[x[0]] in "-."]
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
             verdicts = dict(zip([n for n, _ in single], pool.map(runner.verdict, single)))
             accepted = {}
             for number, case in everything:
                 old = table.get(number)
-                rust, mine = verdicts.get(number, ("+", "+"))
-                if rust is None:
-                    rust = "-" if old == "-" else "+"
-                if rust == "-" and mine == "+":
-                    problems.append(f"accepted, but Rust refuses it: {case.name}: {runner.reasons.get(number, '')}")
-                if options.strict and rust == "+" and mine == "-":
-                    print(f"strict: {case.name}: {runner.reasons.get(number, ('',))[0]}")
-                words[number] = "-" if rust == "-" else "." if mine == "-" else "+"
+                mine = verdicts.get(number, "+")
+                if mine == "-":
+                    words[number] = old if old in "-." else "-"
+                else:
+                    words[number] = "+"
                 if old is not None and words[number] != (old if old in "-." else "+"):
                     problems.append(f"{case.name}: {words[number]}, but the table has {old}")
-                if (rust, mine) == ("+", "+"):
+                if mine == "+":
                     accepted.setdefault(list(ORIGINS).index(case.origin), []).append((number, case))
             runs = list(pool.map(lambda x: (x[1], *runner.run(*x)), accepted.items()))
-        for numbered, mine, rust, code in runs:
+        for numbered, mine, code in runs:
             own, rest = split(mine, [n for n, _ in numbered])
             if code or rest:
                 problems.append(f"{numbered[0][1].origin}: exit {code}, {rest}, after {mine[-3:]}")
-            reference = split(rust, [n for n, _ in numbered])[0] if rust is not None else None
             for number, case in numbered:
                 words[number] = digest(own[number])
                 if len([x for x in own[number] if x[0] == "="]) != len(ARGUMENTS):
                     problems.append(f"{case.name}: incomplete output")
-                if reference is not None and reference[number] != own[number]:
-                    problems.append(f"{case.name}: prints {own[number]}, Rust {reference[number]}")
                 if compared and words[number] != table[number]:
                     problems.append(f"{case.name}: prints {own[number]}, which is not in the table")
     for problem in problems:
         print(problem)
-    refused, strict = (sum(w == c for w in words.values()) for c in "-.")
+    refused = sum(w in "-." for w in words.values())
     print(
-        f"{len(words)} cases: {len(words) - refused - strict} accepted and run, {refused} refused by both, "
-        f"{strict} refused by the bootstrap compiler only, {len(problems)} problems"
+        f"{len(words)} cases: {len(words) - refused} accepted and run, {refused} refused, "
+        f"{len(problems)} problems"
     )
     if options.write and not problems:
         TABLE.write_text("".join(f"{k}\t{' '.join(words[n] for n in v)}\n" for k, v in groups.items()))

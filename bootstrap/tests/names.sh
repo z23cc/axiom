@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -69,24 +69,12 @@ run() {
 
 # FILE EXPECTED: the output of both compilers, with the result in the last line.
 accept() {
-    if [ -n "${AXIOM:-}" ]; then
-        "$AXIOM" run "$1.ax" > "$1.rust"
-        sed '$s/^.* => /[Axiom Stage-1 Native] /' "$1.rust" > "$1.reference"
-        printf '%s\n' "$2" | sed '$s/^/[Axiom Stage-1 Native] /' | diff -u - "$1.reference"
-    fi
     run "$1"
     printf '%s\n' "$2" | sed '$s/^/[Axiom Stage-1 Native] /' | diff -u - "$1.actual"
 }
 
 # FILE EXIT DIAGNOSTIC RUST_DIAGNOSTIC
 reject() {
-    if [ -n "${AXIOM:-}" ]; then
-        if "$AXIOM" check "$1.ax" > "$1.log" 2>&1 || ! grep -Fq "$4" "$1.log"; then
-            echo "$1: expected Rust to report '$4'" >&2
-            cat "$1.log" >&2
-            exit 1
-        fi
-    fi
     for mode in "$AX_OBJ_MODE" --verify-only; do
         rm -f "$1.o"
         status=0
@@ -203,7 +191,6 @@ use local_prefix 'fn main() -> u64 { let b::g = 1; 1 }' 3 'a declaration cannot 
 # ---------------------------------------------------------------------------
 proven() {
     program "$1" "$2"
-    if [ -n "${AXIOM:-}" ]; then "$AXIOM" check "$dir/$1.ax" > "$dir/$1.log"; fi
     "$compiler" --verify-only "$dir/$1.ax" > "$dir/$1.log"
     grep -Fq "PROVEN functions: $3" "$dir/$1.log"
 }

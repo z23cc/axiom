@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -48,18 +48,9 @@ link() {
     ax_link_bin "$1" "$1.trace.s" "$out/trace.c"
 }
 
-# Compares the output with the Rust CLI if AXIOM is set, and with $out/NAME.expected always.
+# Compares the output with $out/NAME.expected.
 # With `infer`, Rust first writes the loop invariants down that it needs for a proof.
 run() {
-    if [ -n "${AXIOM:-}" ]; then
-        cp "$out/$1.ax" "$out/reference.ax"
-        if [ "${2:-}" = infer ]; then
-            "$AXIOM" infer-specs "$out/reference.ax" --write > "$out/log"
-        fi
-        "$AXIOM" run "$out/reference.ax" > "$out/rust"
-        sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
-        diff -u "$out/$1.expected" "$out/reference"
-    fi
     "$compiler" "$AX_ASM_MODE" "$out/$1.ax" "$out/$1.s" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
     link "$out/$1"
     "$out/$1" > "$out/actual"
@@ -244,16 +235,6 @@ AX
         cat "$out/log" >&2
         exit 1
     fi
-    if [ -n "${AXIOM:-}" ]; then
-        status=0
-        "$AXIOM" check "$out/$1.ax" > "$out/rust" 2>&1 || status=$?
-        case $5 in accepted) ok=0 ;; *) ok=2 ;; esac
-        if [ "$status" -ne "$ok" ] || { [ "$ok" -eq 2 ] && ! grep -Fq "$5" "$out/rust"; }; then
-            printf '%s: expected Rust %s, got exit %s\n' "$1" "$5" "$status" >&2
-            cat "$out/rust" >&2
-            exit 1
-        fi
-    fi
 }
 
 moved='use of moved variable `v`'
@@ -311,8 +292,7 @@ for backend in --wasm --arm64 --x86_64; do
     fi
 done
 
-# $1 is the exit code of --verify-only and $2 its output. Rust must agree if AXIOM is set:
-# $4 is 0 if it proves the program, else 2.
+# $1 is the exit code of --verify-only and $2 its output.
 verify() {
     status=0
     "$compiler" --verify-only "$3" > "$out/log" 2>&1 || status=$?
@@ -320,15 +300,6 @@ verify() {
         printf '%s: expected exit %s and "%s", got exit %s\n' "$3" "$1" "$2" "$status" >&2
         cat "$out/log" "$3" >&2
         exit 1
-    fi
-    if [ -n "${AXIOM:-}" ]; then
-        status=0
-        "$AXIOM" check "$3" > "$out/rust" 2>&1 || status=$?
-        if [ "$status" -ne "$4" ]; then
-            printf '%s: expected Rust exit %s, got %s\n' "$3" "$4" "$status" >&2
-            cat "$out/rust" "$3" >&2
-            exit 1
-        fi
     fi
 }
 

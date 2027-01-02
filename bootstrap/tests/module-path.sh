@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to also check against the Rust CLI.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -29,34 +29,20 @@ expect() {
 
 # Each successful lookup supplies a function absent from the lower-priority file.
 accept() {
-    if [ "$mode" = rust ]; then
-        expect 0 ' => 42$' "$AXIOM" run "$1"
-    else
-        expect 0 "VERIFY OK .*modules: $2 " "$compiler" --verify-only "$1"
-    fi
+    expect 0 "VERIFY OK .*modules: $2 " "$compiler" --verify-only "$1"
 }
 
 reject() {
-    if [ "$mode" = rust ]; then
-        expect 1 "$3" "$AXIOM" check "$1"
-    else
-        expect 1 "$2" "$compiler" "$AX_OBJ_MODE" "$1" "$out/rejected.o"
-    fi
+    expect 1 "$2" "$compiler" "$AX_OBJ_MODE" "$1" "$out/rejected.o"
 }
 
 # The server does not return 42, so only check its sources.
 checked() {
-    if [ "$mode" = rust ]; then
-        expect 0 "Loaded multi-file workspace \($2 modules\)" "$AXIOM" check "$1"
-    else
-        expect 0 "VERIFY OK .*modules: $2 " "$compiler" --verify-only "$1"
-    fi
+    expect 0 "VERIFY OK .*modules: $2 " "$compiler" --verify-only "$1"
 }
 
-for mode in rust bootstrap; do
-    if [ "$mode" = rust ] && [ -z "${AXIOM:-}" ]; then continue; fi
-    dir=$out/$mode
-    mkdir -p "$dir/app" "$dir/vendor/src"
+dir=$out/bootstrap
+mkdir -p "$dir/app" "$dir/vendor/src"
 
     # Like edge -> ledger, gateway -> ledger, with a repeated import and a cycle.
     cat > "$dir/edge.ax" <<'AX'
@@ -116,14 +102,9 @@ pub fn nearby() -> u64 { 42 }' > "$dir/app/transport.ax"
     cp "$dir/package" "$dir/app/axiom.toml"
     printf 'transport = { path = "%s/vendor" }\n' "$dir" >> "$dir/app/axiom.toml"
     printf 'module echo\nimport transport;\nfn main() -> u64 { remote() }\n' > "$dir/app/echo.ax"
-    if [ "$mode" = rust ]; then
-        accept "$dir/app/echo.ax" 2
-    else
-        expect 1 'dependency' "$compiler" "$AX_OBJ_MODE" "$dir/app/echo.ax" "$out/rejected.o"
-    fi
+    expect 1 'dependency' "$compiler" "$AX_OBJ_MODE" "$dir/app/echo.ax" "$out/rejected.o"
 
     printf 'pure module gateway\nimport std_json_value;\nfn main() -> u64 { 42 }\n' > "$dir/gateway.ax"
-    # The bootstrap loader also counts std_json, which Stage-0 links by reference.
     accept "$dir/gateway.ax" 3
     cp stdlib/std_json_value.ax "$dir/std_json_value.ax"
     accept "$dir/gateway.ax" 3
@@ -132,5 +113,4 @@ pub fn nearby() -> u64 { 42 }' > "$dir/app/transport.ax"
 
     accept examples/ledger/edge.ax 5
     checked examples/reactor/echo.ax 2
-    echo "PASS $mode module lookup for ledger and reactor"
-done
+    echo "PASS module lookup for ledger and reactor"

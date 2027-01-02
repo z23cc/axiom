@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -73,15 +73,6 @@ expect() {
 
 invalid='wrong_post missing weak past_end short_loop'
 unsupported='start step payload reversed twice nonempty overwritten other'
-if [ -n "${AXIOM:-}" ]; then
-    for name in filled lookup; do
-        expect 0 "Proven (SMT_T1)  $name#" "$AXIOM" check "$out/$name.ax"
-    done
-    expect 2 'vec bounds safety: data[pos]' "$AXIOM" check "$out/equality.ax"
-    for name in $invalid $unsupported; do
-        expect 2 'Needs Tier 2 Sim  filled#' "$AXIOM" check "$out/$name.ax"
-    done
-fi
 
 for name in filled lookup; do
     expect 0 'Z3 Formal Verification: PROVEN functions: 1' "$compiler" --verify-only "$out/$name.ax"

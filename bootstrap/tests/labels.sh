@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -43,32 +43,6 @@ flow arithmetic 's +% 1'
 flow call 'identity(s)'
 # Declassification releases the expression result only.
 flow reuse 'let k = audit declassify(s); s'
-
-rust_check() {
-    status=0
-    "$AXIOM" check "$out/$1.ax" > "$out/log" 2>&1 || status=$?
-    if [ "$status" -ne "$2" ] || ! grep -Fq "$3" "$out/log"; then
-        echo "$1: expected Rust exit $2 and '$3', got exit $status" >&2
-        cat "$out/log" >&2
-        exit 1
-    fi
-}
-
-if [ -n "${AXIOM:-}" ]; then
-    rust_check public 0 'public_value#'
-    rust_check unaudited 1 'unexpected token Declassify'
-    rust_check incomplete 1 "expected 'declassify'"
-    rust_check guard 2 '[COND_NOT_BOOL]'
-    rust_check call 2 '[INFO_FLOW_SECRET_LEAK]'
-    for name in return reuse; do
-        rust_check "$name" 2 '[RETURN_TYPE_MISMATCH]'
-    done
-    for name in argument owner local arithmetic; do
-        rust_check "$name" 2 '[TYPE_MISMATCH]'
-    done
-    # Rust permits declassifying a plain value. Bootstrap requires a Secret parameter.
-    rust_check plain 0 'public_value#'
-fi
 
 "$compiler" "$AX_ASM_MODE" "$source_ax" "$out/public.s"
 "$compiler" "$AX_OBJ_MODE" "$source_ax" "$out/public.o"

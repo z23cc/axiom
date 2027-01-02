@@ -1,9 +1,0 @@
-module bios
-
-extern fn bare_naked(code: str) uses { Ffi };
-
-// SeaBIOS loads this sector at 0x7c00. QEMU's generic loader places
-// x86_64.elf at 1 MiB. Identity-map the first 2 MiB with one large page.
-fn _start() uses { Ffi } {
-    bare_naked(".code16\ncli\ncld\nxorw %ax, %ax\nmovw %ax, %ds\nmovw %ax, %es\ninb $0x92, %al\norb $2, %al\noutb %al, $0x92\nxorl %eax, %eax\nmovw $0x1000, %di\nmovw $3072, %cx\nrep stosl\nmovl $0x2003, 0x1000\nmovl $0x3003, 0x2000\nmovl $0x83, 0x3000\nlgdt boot_gdtr\nmovl $0x20, %eax\nmovl %eax, %cr4\nmovl $0x1000, %eax\nmovl %eax, %cr3\nmovl $0xc0000080, %ecx\nrdmsr\norl $0x100, %eax\nwrmsr\nmovl %cr0, %eax\norl $0x80000001, %eax\nmovl %eax, %cr0\nljmpl $8, $0x100000\n.balign 8\nboot_gdt: .quad 0, 0x00af9a000000ffff\nboot_gdtr: .word 15\n.long boot_gdt\n.code64");
-}

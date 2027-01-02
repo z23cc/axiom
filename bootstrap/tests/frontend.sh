@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -20,24 +20,12 @@ run() {
 
 # FILE EXPECTED: the output of both compilers, with the result in the last line.
 accept() {
-    if [ -n "${AXIOM:-}" ]; then
-        "$AXIOM" run "$1.ax" > "$1.rust"
-        sed '$s/^.* => /[Axiom Stage-1 Native] /' "$1.rust" > "$1.reference"
-        printf '%s\n' "$2" | sed '$s/^/[Axiom Stage-1 Native] /' | diff -u - "$1.reference"
-    fi
     run "$1"
     printf '%s\n' "$2" | sed '$s/^/[Axiom Stage-1 Native] /' | diff -u - "$1.actual"
 }
 
 # FILE EXIT DIAGNOSTIC RUST_DIAGNOSTIC
 reject() {
-    if [ -n "${AXIOM:-}" ]; then
-        if "$AXIOM" check "$1.ax" > "$1.log" 2>&1 || ! grep -Fq "$4" "$1.log"; then
-            echo "$1: expected Rust to report '$4'" >&2
-            cat "$1.log" >&2
-            exit 1
-        fi
-    fi
     for mode in "$AX_OBJ_MODE" --verify-only; do
         rm -f "$1.o"
         status=0
@@ -422,7 +410,7 @@ reject "$dir/overflow" 5 'Z3 Proof FAILED' 'Proof Failed'
 echo 'PASS signed arms of if values'
 
 # ---------------------------------------------------------------------------
-# Programs that only Stage-0 refused, found by bench/selfhost/differential.py.
+# Discarded comparisons, compound writes, shadowing, and reserved names.
 # ---------------------------------------------------------------------------
 mkdir "$out/refused"
 dir=$out/refused
@@ -457,13 +445,9 @@ for name in u8 i32 f32 unit BytesError; do
     refused "struct_$name" "struct $name { v: u64 }
 fn main() -> u64 { let x = new $name { v: 3 }; x.v }" 3 'is also a builtin or trait name' ''
 done
-# `axiom check` accepts this one and the program faults.
-(
-    AXIOM=
-    refused enum_library 'enum Bytes { A, B }
+refused enum_library 'enum Bytes { A, B }
 fn main() -> u64 { let e = Bytes.A; match e { Bytes.A => 1, Bytes.B => 2 } }' \
-        3 'is also the name of a library type' ''
-)
+    3 'is also the name of a library type' ''
 refused enum_lower 'enum side { A, B }
 fn main() -> u64 { let e = side.A; 1 }' 3 'must start with a capital letter' '[UNKNOWN_VAR]'
 refused variant_lower 'enum Side { left, Right }

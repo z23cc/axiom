@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to also check against the Rust CLI.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -37,11 +37,6 @@ cat > "$out/expected" <<'TRACE'
 [Axiom Stage-1 Native] 42
 TRACE
 
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" run "$out/records.ax" > "$out/rust"
-    sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
-    diff -u "$out/expected" "$out/reference"
-fi
 
 "$compiler" "$AX_OBJ_MODE" "$out/records.ax" "$out/records.o"
 ax_link_bin "$out/records" "$out/records.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
@@ -60,20 +55,6 @@ AX
         printf '%s: expected exit %s, "%s" and no IR, got exit %s\n' "$1" "$3" "$4" "$status" >&2
         cat "$out/$1.log" >&2
         exit 1
-    fi
-    if [ -n "${AXIOM:-}" ]; then
-        status=0
-        "$AXIOM" check "$out/$1.ax" > "$out/rust" 2>&1 || status=$?
-        case $5 in
-            accepted) expected=0 ;;
-            'a second field') expected=1 ;;
-            *) expected=2 ;;
-        esac
-        if [ "$status" -ne "$expected" ] || { [ "$5" != accepted ] && ! grep -Fq "$5" "$out/rust"; }; then
-            printf '%s: Rust check expected exit %s and "%s", got exit %s\n' "$1" "$expected" "$5" "$status" >&2
-            cat "$out/rust" >&2
-            exit 1
-        fi
     fi
 }
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -45,18 +45,6 @@ expect() {
 }
 
 trace='Seller payout: 9750 | Platform fee: 250'
-if [ -n "${AXIOM:-}" ]; then
-    expect 0 'Proven .*release_deal#' "$AXIOM" check "$src"
-    grep -q 'Proven .*fees__calc_fee#' "$out/log" || { cat "$out/log" >&2; exit 1; }
-    expect 0 'audit_entries=1\] => 9750$' "$AXIOM" run "$src"
-    grep -Fxq "$trace" "$out/log" || { cat "$out/log" >&2; exit 1; }
-    expect 2 'postcondition_violated' "$AXIOM" check "$out/payout.ax"
-    expect 2 'call precondition .*fees__calc_fee' "$AXIOM" check "$out/rate.ax"
-    expect 1 'requires violated: .*d\.amount > 0' "$AXIOM" run "$out/zero.ax"
-    for name in overflow clock receipt clocks receipts; do
-        expect 2 'Needs Tier 2 Sim .*release_deal#' "$AXIOM" check "$out/$name.ax"
-    done
-fi
 
 proven='Z3 Formal Verification: PROVEN functions: 2$'
 expect 0 "$proven" "$compiler" --verify-only "$src"

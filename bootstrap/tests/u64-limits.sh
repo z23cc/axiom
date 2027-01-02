@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM for the Stage-0 comparison.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -62,17 +62,6 @@ module result
 fn main() -> u64 ensures |U64| { U64 == 42 } { 42 }
 AX
 
-if [ -n "${AXIOM:-}" ]; then
-    expect 0 'Proven .*credit#' "$AXIOM" check "$out/limits.ax"
-    grep -Eq 'Proven .*main#' "$out/log"
-    expect 0 '=> 18446744073709551615$' "$AXIOM" run "$out/limits.ax"
-    for name in overflow underflow; do
-        expect 2 "u64_$name" "$AXIOM" check "$out/$name.ax"
-    done
-    for name in local param result; do
-        expect 2 "RESERVED_SYMBOL.*\`U64\`" "$AXIOM" check "$out/$name.ax"
-    done
-fi
 
 proven='Z3 Formal Verification: PROVEN functions: 2$'
 expect 0 "$proven" "$compiler" --verify-only "$out/limits.ax"
@@ -94,8 +83,5 @@ done
 for literal in 0x 0x_1 0xff_ 0x1__a 0x1g 0o8 0b12 1__0 0x10000000000000000; do
     printf 'module malformed\nfn main() -> u64 { %s }\n' "$literal" > "$out/$literal.ax"
     reject "$literal" 2 'malformed:2:20:'
-    if [ -n "${AXIOM:-}" ]; then
-        expect 1 'parse error' "$AXIOM" check "$out/$literal.ax"
-    fi
 done
 echo 'PASS unsigned limits, ledger credit and reserved bindings'

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -36,11 +36,6 @@ run() {
     build "$1" "$2"
     "$out/$2" > "$out/$2.actual"
     diff -u "$out/$2.expected" "$out/$2.actual"
-    if [ -n "${AXIOM:-}" ]; then
-        "$AXIOM" run "$1" > "$out/rust"
-        sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
-        diff -u "$out/$2.expected" "$out/reference"
-    fi
 }
 
 cat > "$out/billing_proven.expected" <<'TRACE'
@@ -144,10 +139,6 @@ fault() {
         echo "$1: expected a runtime fault" >&2
         exit 1
     fi
-    if [ -n "${AXIOM:-}" ] && "$AXIOM" run "$out/$1.ax" > "$out/log" 2>&1; then
-        echo "$1: Stage-0 has no fault" >&2
-        exit 1
-    fi
 }
 fault broken_requires <<'AX'
 fn left(k: Key<Accounts>) -> u64 uses { Accounts } requires { Accounts[k].uses_left == 3 } { 1 }
@@ -164,13 +155,6 @@ AX
 reject() {
     { cat "$out/types"; echo "$2"; } > "$out/$1.ax"
     case $2 in *'fn main'*) ;; *) echo 'fn main() -> u64 { 0 }' >> "$out/$1.ax" ;; esac
-    if [ -n "${AXIOM:-}" ]; then
-        if [ "$#" -eq 6 ]; then
-            expect "$5" "$6" "$AXIOM" check "$out/$1.ax"
-        else
-            expect 0 'Tier 0 Safety' "$AXIOM" check "$out/$1.ax"
-        fi
-    fi
     expect "$3" "$4" "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o"
     test ! -e "$out/$1.o"
 }
@@ -262,9 +246,6 @@ expect 5 'UNPROVEN `requires` of `settle`' "$compiler" --verify-only examples/bi
 unproved() {
     expect 5 "$2" "$compiler" "$AX_OBJ_MODE" "$1" "$out/unproved.o"
     test ! -e "$out/unproved.o"
-    if [ -n "${AXIOM:-}" ]; then
-        expect 2 'Proof Failed' "$AXIOM" check "$1"
-    fi
 }
 
 # Clock and AuditLog give arbitrary values, so the report of a counterexample names calls. An
@@ -304,13 +285,6 @@ proved() {
     "$compiler" "$AX_OBJ_MODE" "$1" "$out/proved.o" > "$out/log" 2>&1 || { cat "$out/log" >&2; exit 1; }
     grep -q "PROVEN functions: $2\$" "$out/log" || { cat "$out/log" >&2; exit 1; }
     rm "$out/proved.o"
-    if [ -n "${AXIOM:-}" ]; then
-        expect 0 'Proven (SMT_T1)' "$AXIOM" check "$1"
-        if grep -q 'Proof Failed' "$out/log"; then
-            cat "$out/log" >&2
-            exit 1
-        fi
-    fi
 }
 mutate move_back 's/^        return new Payment\.Rejected { reason: "balance/        Accounts[p.from].balance -= 1; Accounts[p.from].balance += 1;&/'
 proved "$out/move_back.ax" 1

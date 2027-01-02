@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to also check against the Rust CLI.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -44,11 +44,6 @@ false
 [Axiom Stage-1 Native] 42
 TRACE
 
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" run "$out/demo.ax" > "$out/rust"
-    sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
-    diff -u "$out/expected" "$out/reference"
-fi
 
 "$compiler" "$AX_OBJ_MODE" "$out/demo.ax" "$out/demo.o"
 ax_link_bin "$out/demo" "$out/demo.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
@@ -73,20 +68,6 @@ $2
 fn main() -> u64 { 0 }
 AX
     reject "$1" "$AX_OBJ_MODE" "$3" "$4"
-    if [ -n "${AXIOM:-}" ]; then
-        status=0
-        "$AXIOM" check "$out/$1.ax" > "$out/rust" 2>&1 || status=$?
-        case $5 in
-            accepted) expected=0; diagnostic='' ;;
-            syntax) expected=1; diagnostic='expected type name' ;;
-            *) expected=2; diagnostic="[$5]" ;;
-        esac
-        if [ "$status" -ne "$expected" ] || { [ -n "$diagnostic" ] && ! grep -Fq "$diagnostic" "$out/rust"; }; then
-            printf '%s: expected Rust %s, got exit %s\n' "$1" "$5" "$status" >&2
-            cat "$out/rust" >&2
-            exit 1
-        fi
-    fi
 }
 
 # String tokens carry the same text as identifiers after lexing.

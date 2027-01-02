@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -29,25 +29,18 @@ sed 's/let clean =/let clean: u64 =/' "$example" > "$out/clean_type.ax"
 reject() {
     name=$1
     status=0
-    if [ "$mode" = rust ]; then
-        expected=2
-        diagnostic="[$2]"
-        "$AXIOM" check "$out/$name.ax" > "$out/log" 2>&1 || status=$?
-    else
-        expected=3
-        diagnostic=$3
-        "$compiler" "$AX_OBJ_MODE" "$out/$name.ax" "$out/$name.o" > "$out/log" 2>&1 || status=$?
-    fi
+    expected=3
+    diagnostic=$3
+    "$compiler" "$AX_OBJ_MODE" "$out/$name.ax" "$out/$name.o" > "$out/log" 2>&1 || status=$?
     if [ "$status" -ne "$expected" ] || ! grep -Fq "$diagnostic" "$out/log" || [ -e "$out/$name.o" ]; then
-        printf '%s %s: expected exit %s, "%s" and no IR, got exit %s\n' \
-            "$mode" "$name" "$expected" "$diagnostic" "$status" >&2
+        printf '%s: expected exit %s, "%s" and no object, got exit %s\n' \
+            "$name" "$expected" "$diagnostic" "$status" >&2
         cat "$out/log" >&2
         exit 1
     fi
 }
 
 rejections() {
-    mode=$1
     for fn in audited_abs main; do
         reject "${fn}_no_ffi" UNDECLARED_EFFECT 'needs an effect'
         reject "${fn}_no_audit" UNDECLARED_EFFECT 'needs an effect'
@@ -59,13 +52,6 @@ rejections() {
     reject clean_type TYPE_MISMATCH 'expected u64, found i64'
 }
 
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" build "$example" --target native -o "$out/rust"
-    "$out/rust" > "$out/reference"
-    echo '[Axiom Native] 42' > "$out/expected"
-    diff -u "$out/expected" "$out/reference"
-    rejections rust
-fi
 
 "$compiler" "$AX_ASM_MODE" "$example" "$out/ffi.s"
 "$compiler" "$AX_OBJ_MODE" "$example" "$out/ffi.o"
@@ -80,6 +66,6 @@ ax_link_bin "$out/ffi" "$out/ffi.o"
 "$out/ffi" > "$out/actual"
 echo '[Axiom Stage-1 Native] 42' > "$out/expected"
 diff -u "$out/expected" "$out/actual"
-rejections bootstrap
+rejections
 
-echo 'PASS zero-trust FFI effects, tainted returns, explicit sanitize and LLVM execution'
+echo 'PASS zero-trust FFI effects, tainted returns, explicit sanitize and native execution'

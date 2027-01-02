@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -70,11 +70,6 @@ wrapped rows 0 3 6
 [Axiom Stage-1 Native] 9
 TRACE
 
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" run "$out/bulk.ax" > "$out/rust"
-    sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
-    diff -u "$out/expected" "$out/reference"
-fi
 
 "$compiler" "$AX_OBJ_MODE" "$out/bulk.ax" "$out/bulk.o"
 ax_link_bin "$out/bulk" "$out/bulk.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
@@ -87,19 +82,6 @@ module $1
 table Ledger { ${5-amount: u64,} }
 fn main() -> u64 uses { ${6-Ledger} } { $2 }
 AX
-    if [ -n "${AXIOM:-}" ]; then
-        status=0
-        "$AXIOM" check "$out/$1.ax" > "$out/rust" 2>&1 || status=$?
-        case $4 in
-            accepted) expected=0 ;;
-            *) expected=2 ;;
-        esac
-        if [ "$status" -ne "$expected" ] || { [ "$4" != accepted ] && ! grep -Fq "[$4]" "$out/rust"; }; then
-            printf '%s: expected Rust %s, got exit %s\n' "$1" "$4" "$status" >&2
-            cat "$out/rust" >&2
-            exit 1
-        fi
-    fi
     status=0
     "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o" > "$out/log" 2>&1 || status=$?
     if [ "$status" -ne 3 ] || [ -e "$out/$1.o" ] || ! grep -Fq "$3" "$out/log"; then

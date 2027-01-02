@@ -1,6 +1,6 @@
 #!/bin/sh
 # Run from the repository root. Each old spelling is refused with the code that Stage-0 has for it
-# and the new one, which compiles. Set AXIOM to check the codes of the Rust CLI too.
+# and the new one, which compiles.
 set -eu
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
     echo 'Usage: sh bootstrap/tests/old-syntax.sh ABS_COMPILER' >&2
@@ -26,10 +26,6 @@ old() {
     printf 'module sample\n%s\n' "$3" > "$out/old.ax"
     "$compiler" --verify-only "$out/old.ax" > "$out/log" 2>&1 && fail "expected $1" "$out/old.ax"
     grep -F "[SYNTAX_$1] old syntax: " "$out/log" | grep -Fq "$2" || fail "expected $1 with '$2'" "$out/old.ax"
-    if [ -n "${AXIOM:-}" ]; then
-        "$AXIOM" check "$out/old.ax" > "$out/log" 2>&1 || true
-        grep -Fq "[SYNTAX_$1]" "$out/log" || fail "expected $1 from Rust" "$out/old.ax"
-    fi
     accepted "$4"
 }
 # The same for the body of a function.

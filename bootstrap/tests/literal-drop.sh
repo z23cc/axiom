@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -163,12 +163,6 @@ after 42 7
 [Axiom Stage-1 Native] 7
 TRACE
 
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" run "$out/demo.ax" > "$out/rust"
-    sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
-    sed '/^[+-] /d' "$out/expected" > "$out/results"
-    diff -u "$out/results" "$out/reference"
-fi
 
 "$compiler" "$AX_ASM_MODE" "$out/demo.ax" "$out/demo.s"
 ax_trace_asm "$out/demo.s" "$out/traced.s" '(vec_(new|drop)|arena_(enter|exit))'

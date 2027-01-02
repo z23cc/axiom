@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -196,11 +196,6 @@ for name in values owners; do
     ax_link_bin "$out/$name" "$out/traced.s" "$out/trace.c"
     "$out/$name" > "$out/$name.actual"
     grep -Fqx '[Axiom Stage-1 Native] 42' "$out/$name.actual"
-    if [ -n "${AXIOM:-}" ]; then
-        "$AXIOM" run "$out/$name.ax" > "$out/rust"
-        sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
-        diff -u "$out/reference" "$out/$name.actual"
-    fi
 done
 # Without Rust, check the decoded text and the writer.
 grep -Fqx "true true 10 $(printf 'A\303\251\342\202\254\360\237\230\200')" "$out/values.actual"

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -62,15 +62,6 @@ expect() {
     fi
 }
 
-if [ -n "${AXIOM:-}" ]; then
-    expect first 0 'Proven (SMT_T1)  first#' "$AXIOM" check "$out/first.ax"
-    expect missing 2 'v.len = 0' "$AXIOM" check "$out/missing.ax"
-    expect wrong 2 'postcondition_violated' "$AXIOM" check "$out/wrong.ax"
-    expect second 2 'vec bounds safety: v[1]' "$AXIOM" check "$out/second.ax"
-    expect forward 0 'Proven (SMT_T1)  forward#' "$AXIOM" check "$out/forward.ax"
-    expect nonempty 0 '=> 5' "$AXIOM" run "$out/nonempty.ax"
-    expect empty 1 'requires violated' "$AXIOM" run "$out/empty.ax"
-fi
 
 expect first 0 'PROVEN functions: 1' "$compiler" --verify-only "$out/first.ax"
 for case_name in missing wrong second; do

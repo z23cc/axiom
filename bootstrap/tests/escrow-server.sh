@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to also check against the Rust CLI.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -68,24 +68,6 @@ expect() {
     fi
 }
 
-if [ -n "${AXIOM:-}" ]; then
-    expect 0 'Proven .*release_deal#' "$AXIOM" check "$out/escrow.ax"
-    expect 0 ' => 9750$' "$AXIOM" run "$out/escrow.ax"
-    # Rust also accepts declarations and effects outside the bootstrap subset.
-    for name in reversed bare ordinary empty unsupported capability; do
-        expect 0 'Tier 0 Safety .*PASSED' "$AXIOM" check "$out/$name.ax"
-    done
-    for name in repeated mixed; do
-        expect 1 'only one tier' "$AXIOM" check "$out/$name.ax"
-    done
-    expect 1 'a second field' "$AXIOM" check "$out/column.ax"
-    for name in duplicate collision; do
-        expect 2 'DUPLICATE_DEFINITION' "$AXIOM" check "$out/$name.ax"
-    done
-    for name in caller length insert read write; do
-        expect 2 'UNDECLARED_EFFECT' "$AXIOM" check "$out/$name.ax"
-    done
-fi
 
 # A durable table lives in memory, like any other table of the process.
 expect 0 'VERIFY OK .*fns: 2$' "$compiler" --verify-only "$out/escrow.ax"

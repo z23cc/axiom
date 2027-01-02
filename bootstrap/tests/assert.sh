@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 # `assert` and `assert_eq` in functions: a check when the program runs, and nothing for a proof.
 set -eu
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -26,14 +26,6 @@ run() {
         cat "$out/log" >&2
         exit 1
     fi
-    if [ -n "${AXIOM:-}" ]; then
-        "$AXIOM" run "$out/run.ax" > "$out/log" 2>&1 || true
-        if ! grep -Fq "$rust" "$out/log"; then
-            echo "expected '$rust' from Rust: $body" >&2
-            cat "$out/log" >&2
-            exit 1
-        fi
-    fi
 }
 run 'assert(n == 2); assert(i < 0 && !(n > 2)); s.get(2)' 0 'Native] 2' '=> 2'
 run 'assert_eq(n, 2); assert_eq(i, -2); assert_eq(f"a{n}", "a2"); assert_eq(n == 2, true); assert_eq(e, E.B); 7' 0 'Native] 7' '=> 7'
@@ -49,11 +41,6 @@ refused() {
     "$compiler" --verify-only "$out/bad.ax" > "$out/log" 2>&1 || status=$?
     if [ "$status" -ne "$1" ] || ! grep -Fq "$2" "$out/log"; then
         echo "expected exit $1 and '$2', got exit $status: $3" >&2
-        cat "$out/log" >&2
-        exit 1
-    fi
-    if [ -n "${AXIOM:-}" ] && "$AXIOM" check "$out/bad.ax" > "$out/log" 2>&1; then
-        echo "Rust accepts it: $3" >&2
         cat "$out/log" >&2
         exit 1
     fi

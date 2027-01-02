@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to also check against the Rust CLI.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -49,23 +49,7 @@ reject() {
 
 check() {
     printf 'module %s\n%s\n' "$1" "$5" > "$out/$1.ax"
-    if [ "$driver" = bootstrap ]; then
-        reject "$1" "$AX_OBJ_MODE" "$2" "$3"
-        return
-    fi
-    status=0
-    "$AXIOM" check "$out/$1.ax" > "$out/log" 2>&1 || status=$?
-    case $4 in
-        accepted) expected=0; diagnostic='' ;;
-        syntax) expected=1; diagnostic='function types are only allowed' ;;
-        unproven) expected=2; diagnostic='Needs Tier 2 Sim' ;;
-        *) expected=2; diagnostic="[$4]" ;;
-    esac
-    if [ "$status" -ne "$expected" ] || { [ -n "$diagnostic" ] && ! grep -Fq "$diagnostic" "$out/log"; }; then
-        printf '%s: expected Rust %s, got exit %s\n' "$1" "$4" "$status" >&2
-        cat "$out/log" >&2
-        exit 1
-    fi
+    reject "$1" "$AX_OBJ_MODE" "$2" "$3"
 }
 
 # Even a caller with Console cannot pass an effectful target to a pure parameter.
@@ -76,7 +60,6 @@ fn main() -> u64 uses { Console } { invoke(target, 0) }"
 }
 
 cases() {
-    driver=$1
     target arg_type TYPE_MISMATCH '(x: bool) -> u64 { 0 }'
     target result_type TYPE_MISMATCH '(x: u64) -> bool { true }'
     target arity TYPE_MISMATCH '(x: u64, y: u64) -> u64 { x }'
@@ -124,12 +107,6 @@ $twice
 fn main() -> u64 ensures |r| { r == 42 } { invoke(twice, 21) }"
 }
 
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" run "$out/demo.ax" > "$out/rust"
-    sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
-    diff -u "$out/expected" "$out/reference"
-    cases rust
-fi
 
 "$compiler" --verify-only "$out/demo.ax"
 "$compiler" "$AX_ASM_MODE" "$out/demo.ax" "$out/demo.s"
@@ -142,7 +119,7 @@ fi
 ax_link_bin "$out/demo" "$out/demo.o"
 "$out/demo" > "$out/actual"
 diff -u "$out/expected" "$out/actual"
-cases bootstrap
+cases
 
 # The signature alone must gate other backends, even without a call or a function value.
 cat > "$out/signature.ax" <<'AX'

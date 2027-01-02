@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -93,11 +93,6 @@ done 18
 [Axiom Stage-1 Native] 42
 TRACE
 
-if [ -n "${AXIOM:-}" ]; then
-    "$AXIOM" run "$out/replay.ax" > "$out/rust"
-    sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/reference"
-    diff -u "$out/expected" "$out/reference"
-fi
 
 "$compiler" "$AX_OBJ_MODE" "$out/replay.ax" "$out/replay.o"
 ax_link_bin "$out/replay" "$out/replay.o" runtime/axiom_core.c runtime/ax_bytes_hw.c
@@ -127,13 +122,6 @@ struct Other { left: u64 }
 $2
 fn main() -> u64 { 0 }
 AX
-    if [ -n "${AXIOM:-}" ]; then
-        case $5 in
-            accepted) expect 0 'Tier 0 Safety' "$AXIOM" check "$out/$1.ax" ;;
-            MATCH_UNREACHABLE) expect 0 "[$5]" "$AXIOM" check "$out/$1.ax" ;;
-            *) expect 2 "[$5]" "$AXIOM" check "$out/$1.ax" ;;
-        esac
-    fi
     expect "$3" "$4" "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/rejected"
 }
 
@@ -205,15 +193,6 @@ AX
 sed 's/e\.code == err\.code/e.code != err.code/' "$out/contract.ax" > "$out/wrong_convert.ax"
 sed 's/r == e\.code/r != e.code/' "$out/contract.ax" > "$out/wrong_code.ax"
 sed 's/r == 42/r == 43/' "$out/contract.ax" > "$out/wrong_balance.ax"
-if [ -n "${AXIOM:-}" ]; then
-    expect 0 'Proven' "$AXIOM" check "$out/contract.ax"
-    for fn in convert read balance; do
-        grep -q "Proven .*$fn#" "$out/log" || { cat "$out/log" >&2; exit 1; }
-    done
-    for name in wrong_convert wrong_code wrong_balance; do
-        expect 2 'postcondition_violated' "$AXIOM" check "$out/$name.ax"
-    done
-fi
 expect 0 'Z3 Formal Verification: PROVEN functions: 3' "$compiler" --verify-only "$out/contract.ax"
 expect 0 'Z3 Formal Verification: PROVEN functions: 3' "$compiler" "$AX_OBJ_MODE" "$out/contract.ax" "$out/contract.o"
 for name in wrong_convert wrong_code wrong_balance; do

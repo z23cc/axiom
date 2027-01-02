@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to also check against the Rust CLI.
+# Run from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -82,17 +82,6 @@ fn main() -> u64 uses { Ledger } {
 }
 AX
 
-if [ -n "${AXIOM:-}" ]; then
-    # The million-row example exceeds the interpreter's step limit.
-    "$AXIOM" build "$example" --target native --no-cache -o "$out/reference"
-    "$out/reference" > "$out/rust"
-    sed '$s/^\[Axiom Native\]/[Axiom Stage-1 Native]/' "$out/rust" > "$out/actual"
-    diff -u "$out/shader.expected" "$out/actual"
-    "$AXIOM" run "$out/trace.ax" > "$out/rust"
-    sed '$s/^.* => /[Axiom Stage-1 Native] /' "$out/rust" > "$out/actual"
-    diff -u "$out/trace.expected" "$out/actual"
-    expect 1 'requires violated' "$AXIOM" run "$out/bounds.ax"
-fi
 
 expect 0 'PROVEN functions: 1' "$compiler" "$AX_OBJ_MODE" "$example" "$out/shader.o"
 "$compiler" "$AX_OBJ_MODE" "$out/trace.ax" "$out/trace.o"
@@ -118,13 +107,6 @@ table Ledger { ${6-amount: u64,} }
 ${5-$unary}
 fn main() -> u64 uses { ${7-Ledger} } { $2 }
 AX
-    if [ -n "${AXIOM:-}" ]; then
-        if [ "$4" = accepted ]; then
-            "$AXIOM" check "$out/$1.ax" > /dev/null
-        else
-            expect 2 "[$4]" "$AXIOM" check "$out/$1.ax"
-        fi
-    fi
     expect 3 "$3" "$compiler" "$AX_OBJ_MODE" "$out/$1.ax" "$out/$1.o"
     if [ -e "$out/$1.o" ]; then
         echo "$1: unexpected IR for rejected program" >&2

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root. Set AXIOM to compare with the Rust CLI too.
+# Run from the repository root.
 # Which file an import takes. Each module gives another number, so the output names the file.
 set -eu
 if [ "$#" -ne 1 ] || [ "${1#/}" = "$1" ] || [ ! -f "$1" ] || [ ! -x "$1" ]; then
@@ -84,13 +84,6 @@ runs() {
         got=$(sed -n 's/^at //p' "$out/log")
     fi
     [ "$got" = "$1" ] || fail "$2: expected $1, got $got"
-    if [ -n "${AXIOM:-}" ]; then
-        status=0
-        "$AXIOM" run "$3" > "$out/log" 2>&1 || status=$?
-        got=no
-        if [ "$status" -eq 0 ]; then got=$(sed -n 's/^at //p' "$out/log"); fi
-        [ "$got" = "${4:-$1}" ] || fail "$2: expected ${4:-$1} from Rust, got $got"
-    fi
 }
 
 # entry FILE IMPORT EXPRESSION
